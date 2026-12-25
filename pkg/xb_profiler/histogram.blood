@@ -1,0 +1,227 @@
+/// Zero-allocation fixed-bucket log-linear HDR latency histogram.
+///
+/// Covers `0` ns up to `2^37 - 1` ns (~137 s) with 16 linear sub-buckets per
+/// power-of-two octave (`<= 6.25%` relative bucket width) across 544 fixed `u64` slots.
+namespace xb_profiler
+
+priv const SUB_BITS: u64 = 4u64
+priv const SUB_BUCKETS: u64 = 16u64
+priv const LINEAR_LIMIT: u64 = 16u64
+priv const MAX_OCTAVE_SHIFT: u64 = 33u64
+pub const BUCKET_COUNT: u64 = 544u64
+
+/// Maps a duration (nanoseconds) into its fixed bucket index in `0..BUCKET_COUNT`.
+pub fn bucket_index(value: u64) -> u64 {
+    if value < LINEAR_LIMIT {
+        return value
+    }
+    let msb = 63u64 - std.u64.leading_zeros(value)
+    let octave = msb - SUB_BITS
+    if octave >= MAX_OCTAVE_SHIFT {
+        return BUCKET_COUNT - 1u64
+    }
+    let sub = (value >> (msb - SUB_BITS)) & (SUB_BUCKETS - 1u64)
+    SUB_BUCKETS + octave * SUB_BUCKETS + sub
+}
+
+/// Returns inclusive `(lo, hi)` bounds for bucket `idx` (clamped for overflow/out-of-range).
+pub fn bucket_bounds(idx: u64) -> (u64, u64) {
+    if idx >= BUCKET_COUNT {
+        return (std.u64.MAX, std.u64.MAX)
+    }
+    if idx < SUB_BUCKETS {
+        return (idx, idx)
+    }
+    let rel = idx - SUB_BUCKETS
+    let octave = rel / SUB_BUCKETS
+    let sub = rel % SUB_BUCKETS
+    let msb = octave + SUB_BITS
+    let base = 1u64 << msb
+    let step = 1u64 << (msb - SUB_BITS)
+    let lo = base + sub * step
+    let hi = lo + (step - 1u64)
+    (lo, hi)
+}
+
+priv fn bucket_midpoint(idx: u64) -> f64 {
+    let (lo, hi) = bucket_bounds(idx)
+    0.5 * (lo.to_f64() + hi.to_f64())
+}
+
+pub struct HistogramSnapshot {
+    pub count: u64,
+    pub sum: u64,
+    pub min: u64,
+    pub max: u64,
+    pub mean: f64,
+    pub p50: f64,
+    pub p90: f64,
+    pub p95: f64,
+    pub p99: f64,
+    pub p999: f64,
+}
+
+pub fn HistogramSnapshot.empty() -> HistogramSnapshot {
+    HistogramSnapshot {
+        count: 0u64,
+        sum: 0u64,
+        min: 0u64,
+        max: 0u64,
+        mean: 0.0,
+        p50: 0.0,
+        p90: 0.0,
+        p95: 0.0,
+        p99: 0.0,
+        p999: 0.0,
+    }
+}
+
+/// Single-writer fixed-bucket HDR histogram backed by a preallocated `Vec<u64>`.
+/// `record` performs zero heap allocations.
+pub struct HdrHistogram {
+    priv buckets: Vec<u64>,
+    priv count: u64,
+    priv sum_hi: u64,
+    priv sum_lo: u64,
+    priv min: u64,
+    priv max: u64,
+}
+
+pub fn HdrHistogram.new() -> HdrHistogram {
+    let buckets: Vec<u64> = Vec.with_capacity(BUCKET_COUNT)
+    for _ in 0..BUCKET_COUNT {
+        buckets.push(0u64)
+    }
+    HdrHistogram {
+        buckets: move buckets,
+        count: 0u64,
+        sum_hi: 0u64,
+        sum_lo: 0u64,
+        min: std.u64.MAX,
+        max: 0u64,
+    }
+}
+
+/// Records one sample value without allocating.
+pub fn record(mut h: HdrHistogram, value: u64) {
+    let idx = bucket_index(value)
+    h.buckets[idx] = h.buckets[idx] + 1u64
+    h.count += 1u64
+    let (lo, carry) = std.u64.add_carry(h.sum_lo, value, 0u64)
+    h.sum_lo = lo
+    h.sum_hi += carry
+    if value < h.min {
+        h.min = value
+    }
+    if value > h.max {
+        h.max = value
+    }
+}
+
+pub fn reset(mut h: HdrHistogram) {
+    for i in 0..BUCKET_COUNT {
+        h.buckets[i] = 0u64
+    }
+    h.count = 0u64
+    h.sum_hi = 0u64
+    h.sum_lo = 0u64
+    h.min = std.u64.MAX
+    h.max = 0u64
+}
+
+pub fn count(h: HdrHistogram) -> u64 {
+    h.count
+}
+
+pub fn min(h: HdrHistogram) -> u64 {
+    if h.count == 0u64 { 0u64 } else { h.min }
+}
+
+pub fn max(h: HdrHistogram) -> u64 {
+    h.max
+}
+
+priv fn sum_f64(hi: u64, lo: u64) -> f64 {
+    hi.to_f64() * 18446744073709551616.0 + lo.to_f64()
+}
+
+pub fn mean(h: HdrHistogram) -> f64 {
+    if h.count == 0u64 {
+        0.0
+    } else {
+        sum_f64(h.sum_hi, h.sum_lo) / h.count.to_f64()
+    }
+}
+
+pub fn sum_sat(h: HdrHistogram) -> u64 {
+    if h.sum_hi > 0u64 { std.u64.MAX } else { h.sum_lo }
+}
+
+/// Computes quantile `q` in `[0.0, 1.0]` (e.g. `0.95` for p95).
+pub fn quantile(h: HdrHistogram, q: f64) -> f64 {
+    if h.count == 0u64 {
+        return 0.0
+    }
+    let qc = if q < 0.0 { 0.0 } else if q > 1.0 { 1.0 } else { q }
+    let clamped_min = if h.min == std.u64.MAX { 0u64 } else { h.min }
+    if qc == 0.0 {
+        return clamped_min.to_f64()
+    }
+    let target_raw = std.f64.ceil(qc * h.count.to_f64()).to_u64()
+    let target = if target_raw == 0u64 {
+        1u64
+    } else if target_raw > h.count {
+        h.count
+    } else {
+        target_raw
+    }
+    let running: u64 = 0u64
+    for i in 0..BUCKET_COUNT {
+        let c = h.buckets[i]
+        if c == 0u64 {
+            continue
+        }
+        running += c
+        if running >= target {
+            let mid = bucket_midpoint(i)
+            let lo_f = clamped_min.to_f64()
+            let hi_f = if h.max < clamped_min { clamped_min.to_f64() } else { h.max.to_f64() }
+            if mid < lo_f {
+                return lo_f
+            }
+            if mid > hi_f {
+                return hi_f
+            }
+            return mid
+        }
+    }
+    h.max.to_f64()
+}
+
+pub fn percentile(h: HdrHistogram, p: f64) -> f64 {
+    quantile(h, p / 100.0)
+}
+
+pub fn snapshot(h: HdrHistogram) -> HistogramSnapshot {
+    if h.count == 0u64 {
+        return HistogramSnapshot.empty()
+    }
+    HistogramSnapshot {
+        count: h.count,
+        sum: sum_sat(h),
+        min: min(h),
+        max: h.max,
+        mean: mean(h),
+        p50: quantile(h, 0.50),
+        p90: quantile(h, 0.90),
+        p95: quantile(h, 0.95),
+        p99: quantile(h, 0.99),
+        p999: quantile(h, 0.999),
+    }
+}
+
+pub fn snapshot_and_reset(mut h: HdrHistogram) -> HistogramSnapshot {
+    let snap = snapshot(h)
+    reset(mut h)
+    snap
+}

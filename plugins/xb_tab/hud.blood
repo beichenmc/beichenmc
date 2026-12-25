@@ -1,0 +1,970 @@
+/// Configuration, placeholder substitution, team sorting, bossbar evaluation,
+/// zero-redundancy diff cache, and HUD emission helpers for `xb_tab`.
+///
+/// All persistent runtime state lives in `HotPluginContext` (`kv`, `lists`,
+/// `counters`, `persisted_data`) so viewer state and toggles survive live
+/// `/xreload` swaps. Every string stored into `ctx` is wrapped with
+/// `xb_api.own_str(...)` so unloading an old `.so` never leaves dangling pointers.
+namespace xb_tab
+
+pub const PLUGIN_VERSION: str = "0.1.0"
+
+// Persistent config keys stored in `ctx.persisted_data` (and cached in `ctx.kv`).
+pub const CFG_HEADER_FRAMES: str = "cfg:header_frames"
+pub const CFG_FOOTER_FRAMES: str = "cfg:footer_frames"
+pub const CFG_FRAME_TICKS: str = "cfg:frame_ticks"
+pub const CFG_SB_ENABLED: str = "cfg:sb_enabled"
+pub const CFG_SB_TITLE: str = "cfg:sb_title"
+pub const CFG_SB_LINES: str = "cfg:sb_lines"
+pub const CFG_BB_ENABLED: str = "cfg:bb_enabled"
+pub const CFG_BB_ID: str = "cfg:bb_id"
+pub const CFG_BB_TITLE: str = "cfg:bb_title"
+pub const CFG_BB_COLOR: str = "cfg:bb_color"
+pub const CFG_BB_STYLE: str = "cfg:bb_style"
+pub const CFG_BB_PROGRESS: str = "cfg:bb_progress"
+pub const CFG_HIDE_WORLDS: str = "cfg:hide_worlds"
+pub const CFG_MAX_PLAYERS: str = "cfg:max_players"
+
+// Built-in clean default configuration values.
+pub const DEFAULT_HEADER_FRAMES: str = "§6§lXBeichen Network\n§7Online: §f%online% §8| §7World: §e%world%||§e§lXBeichen Network\n§7Online: §f%online% §8| §7HP: §c%health%"
+pub const DEFAULT_FOOTER_FRAMES: str = "§7Welcome, §f%player% §8| §7Pos: §a%x%, %y%, %z%||§7Rank: %prefix%§f%player%%suffix%"
+pub const DEFAULT_FRAME_TICKS: str = "60"
+pub const DEFAULT_SB_ENABLED: str = "true"
+pub const DEFAULT_SB_TITLE: str = "§6§lXBeichen"
+pub const DEFAULT_SB_LINES: str = "§7Player: §f%player%||§7World: §e%world%||§7Online: §a%online%||§7HP: §c%health%||§7Pos: §b%x%, %y%, %z%"
+pub const DEFAULT_BB_ENABLED: str = "true"
+pub const DEFAULT_BB_ID: str = "xb_tab_main"
+pub const DEFAULT_BB_TITLE: str = "§6Welcome, §f%player% §8| §aOnline: %online%"
+pub const DEFAULT_BB_COLOR: str = "yellow"
+pub const DEFAULT_BB_STYLE: str = "progress"
+pub const DEFAULT_BB_PROGRESS: str = "online"
+pub const DEFAULT_HIDE_WORLDS: str = ""
+pub const DEFAULT_MAX_PLAYERS: str = "20"
+
+// Runtime state keys in `HotPluginContext`.
+pub const KEY_VERSION: str = "tab:version"
+pub const KEY_RELOADS: str = "tab:reloads"
+pub const KEY_VIEWERS: str = "tab:viewers"
+
+// Legacy team color ordinals (Minecraft protocol 0..15).
+pub const TEAM_COLOR_GOLD: u8 = 6u8
+pub const TEAM_COLOR_BLUE: u8 = 9u8
+pub const TEAM_COLOR_RED: u8 = 12u8
+pub const TEAM_COLOR_WHITE: u8 = 15u8
+
+pub const MAX_SIDEBAR_LINES: u64 = 15u64
+pub const MAX_HEALTH_TENTHS: u64 = 200u64
+
+/// Resolved snapshot for a single online viewer used to expand placeholders and emit HUD actions.
+@derive(Show)
+pub struct ViewerSnapshot {
+    pub id: u64,
+    pub name: str,
+    pub world: str,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub health_tenths: u64,
+    pub op_level: u8,
+    pub raw_prefix: str,
+    pub raw_suffix: str,
+}
+
+/// Resolved group and scoreboard team metadata for deterministic tab sorting and nametags.
+@derive(Show)
+pub struct ResolvedTeam {
+    pub group: str,
+    pub team_name: str,
+    pub display_name: str,
+    pub prefix: str,
+    pub suffix: str,
+    pub color: u8,
+    pub nametag_vis: u8,
+}
+
+/// ASCII-lowercases `s` while leaving non-ASCII UTF-8 bytes unchanged.
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Strips optional leading `"minecraft:"` prefix for concise player-facing world display.
+pub fn short_world_name(world: str) -> str {
+    let trimmed = world.trim()
+    if trimmed.is_empty() {
+        return "world"
+    }
+    if trimmed.starts_with("minecraft:") {
+        let tail: view str = trimmed[10u64..trimmed.len()]
+        return xb_api.own_str(tail)
+    }
+    trimmed.clone()
+}
+
+/// Floors a floating-point coordinate to an `i32` block coordinate.
+pub fn floor_to_i32(v: f64) -> i32 {
+    if !(v == v) {
+        return 0
+    }
+    let t = v.to_i64()
+    if v < t.to_f64() {
+        (t - 1i64).to_i32()
+    } else {
+        t.to_i32()
+    }
+}
+
+/// Converts a health float to clamped tenths (`20.0 -> 200`).
+pub fn health_to_tenths(health: f32) -> u64 {
+    let d = health.to_f64()
+    if !(d == d) || d <= 0.0 {
+        return 0u64
+    }
+    let scaled = d * 10.0 + 0.5
+    if scaled > 100000.0 {
+        100000u64
+    } else {
+        scaled.to_u64()
+    }
+}
+
+/// Formats integer tenths as decimal string (`195 -> "19.5"`).
+pub fn format_tenths(tenths: u64) -> str {
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "$whole.$frac"
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_i32_opt(s: str) -> Option<i32> {
+    try {
+        .Some(std.num.parse_i64(s.trim())?.to_i32())
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(s.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn parse_bool_default(s: str, fallback: bool) -> bool {
+    let low = to_ascii_lower(s.trim())
+    if low == "true" || low == "on" || low == "1" || low == "yes" {
+        return true
+    }
+    if low == "false" || low == "off" || low == "0" || low == "no" {
+        return false
+    }
+    fallback
+}
+
+priv fn unescape_newlines(raw: str) -> str {
+    if !raw.contains("\\n") {
+        return raw.clone()
+    }
+    raw.replace("\\n", "\n")
+}
+
+/// Parses a BossBar color name into its protocol ordinal.
+pub fn parse_bossbar_color(raw: str) -> u8 {
+    let low = to_ascii_lower(raw.trim())
+    if low == "pink" { return xb_api.BOSSBAR_COLOR_PINK }
+    if low == "blue" { return xb_api.BOSSBAR_COLOR_BLUE }
+    if low == "red" { return xb_api.BOSSBAR_COLOR_RED }
+    if low == "green" { return xb_api.BOSSBAR_COLOR_GREEN }
+    if low == "purple" { return xb_api.BOSSBAR_COLOR_PURPLE }
+    if low == "white" { return xb_api.BOSSBAR_COLOR_WHITE }
+    xb_api.BOSSBAR_COLOR_YELLOW
+}
+
+/// Parses a BossBar overlay style name into its protocol ordinal.
+pub fn parse_bossbar_style(raw: str) -> u8 {
+    let low = to_ascii_lower(raw.trim())
+    if low == "notched_6" || low == "notched-6" || low == "segmented_6" || low == "segmented-6" || low == "6" {
+        return xb_api.BOSSBAR_STYLE_NOTCHED_6
+    }
+    if low == "notched_10" || low == "notched-10" || low == "segmented_10" || low == "segmented-10" || low == "10" {
+        return xb_api.BOSSBAR_STYLE_NOTCHED_10
+    }
+    if low == "notched_12" || low == "notched-12" || low == "segmented_12" || low == "segmented-12" || low == "12" {
+        return xb_api.BOSSBAR_STYLE_NOTCHED_12
+    }
+    if low == "notched_20" || low == "notched-20" || low == "segmented_20" || low == "segmented-20" || low == "20" {
+        return xb_api.BOSSBAR_STYLE_NOTCHED_20
+    }
+    xb_api.BOSSBAR_STYLE_PROGRESS
+}
+
+/// Evaluates a bossbar progress expression (`"online"`, `"health"`, or static float `0.0..=1.0`),
+/// quantized to integer thousandths (`0..=1000`) to suppress float-noise churn.
+pub fn eval_bossbar_progress_milli(
+    expr: str,
+    players_online: u64,
+    max_players: u64,
+    health_tenths: u64,
+) -> u64 {
+    let low = to_ascii_lower(expr.trim())
+    if low == "online" {
+        if max_players == 0u64 {
+            return 1000u64
+        }
+        if players_online >= max_players {
+            return 1000u64
+        }
+        return (players_online * 1000u64) / max_players
+    }
+    if low == "health" {
+        if health_tenths >= MAX_HEALTH_TENTHS {
+            return 1000u64
+        }
+        return (health_tenths * 1000u64) / MAX_HEALTH_TENTHS
+    }
+    match parse_f64_opt(low) {
+        .Some(v) => {
+            if !(v == v) {
+                return 1000u64
+            }
+            if v <= 0.0 {
+                return 0u64
+            }
+            if v >= 1.0 {
+                return 1000u64
+            }
+            let milli = (v * 1000.0 + 0.5).to_u64()
+            if milli > 1000u64 { 1000u64 } else { milli }
+        },
+        .None => 1000u64,
+    }
+}
+
+/// Converts quantized thousandths (`0..=1000`) back to an `f32` in `[0.0, 1.0]`.
+pub fn milli_to_progress_f32(milli: u64) -> f32 {
+    let clamped = if milli > 1000u64 { 1000u64 } else { milli }
+    (clamped.to_f64() / 1000.0).to_f32()
+}
+
+/// Returns `true` when `world_name` appears in the comma-separated `hide_worlds_csv` list.
+pub fn is_world_nametag_hidden(hide_worlds_csv: str, world_name: str) -> bool {
+    let trimmed_csv = hide_worlds_csv.trim()
+    if trimmed_csv.is_empty() {
+        return false
+    }
+    let full_low = to_ascii_lower(world_name.trim())
+    let short_low = to_ascii_lower(short_world_name(world_name))
+    let entries = trimmed_csv.split(",")
+    for i in 0u64..entries.len() {
+        let raw = entries[i].trim()
+        if raw.is_empty() {
+            continue
+        }
+        let e_full = to_ascii_lower(raw)
+        let e_short = to_ascii_lower(short_world_name(raw))
+        if e_full == full_low || e_short == short_low {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves group, sortable team name, prefix/suffix, color, and nametag visibility.
+pub fn resolve_team(
+    op_level: u8,
+    raw_prefix: str,
+    raw_suffix: str,
+    world_name: str,
+    hide_worlds_csv: str,
+) -> ResolvedTeam {
+    let pre_low = to_ascii_lower(raw_prefix)
+    let is_admin = op_level >= 2u8 || pre_low.contains("admin") || pre_low.contains("owner")
+    let is_mod = !is_admin && pre_low.contains("mod")
+    let is_vip = !is_admin && !is_mod && pre_low.contains("vip")
+
+    let group: str = if is_admin {
+        "admin"
+    } else if is_mod {
+        "mod"
+    } else if is_vip {
+        "vip"
+    } else {
+        "default"
+    }
+    let team_name: str = if is_admin {
+        "00_admin"
+    } else if is_mod {
+        "10_mod"
+    } else if is_vip {
+        "20_vip"
+    } else {
+        "50_default"
+    }
+    let display_name: str = if is_admin {
+        "Admin"
+    } else if is_mod {
+        "Mod"
+    } else if is_vip {
+        "VIP"
+    } else {
+        "Default"
+    }
+    let color: u8 = if is_admin {
+        TEAM_COLOR_RED
+    } else if is_mod {
+        TEAM_COLOR_BLUE
+    } else if is_vip {
+        TEAM_COLOR_GOLD
+    } else {
+        TEAM_COLOR_WHITE
+    }
+    let prefix: str = if !raw_prefix.is_empty() {
+        raw_prefix.clone()
+    } else if is_admin {
+        "[Admin] "
+    } else if is_mod {
+        "[Mod] "
+    } else if is_vip {
+        "[VIP] "
+    } else {
+        ""
+    }
+    let nametag_vis: u8 = if is_world_nametag_hidden(hide_worlds_csv, world_name) {
+        xb_api.NAMETAG_NEVER
+    } else {
+        xb_api.NAMETAG_ALWAYS
+    }
+
+    ResolvedTeam {
+        group,
+        team_name,
+        display_name,
+        prefix,
+        suffix: raw_suffix.clone(),
+        color,
+        nametag_vis,
+    }
+}
+
+/// Expands `%player%`, `%world%`, `%online%`, `%x%`, `%y%`, `%z%`, `%health%`,
+/// `%prefix%`, and `%suffix%` placeholders in a single byte pass.
+/// Unterminated or unknown `%...%` sequences are preserved verbatim.
+pub fn expand_placeholders(
+    template: str,
+    snap: ViewerSnapshot,
+    players_online: u64,
+    eff_prefix: str,
+    eff_suffix: str,
+) -> str {
+    if !template.contains("%") {
+        return template.clone()
+    }
+    let n = template.len()
+    let out = std.bytes.Bytes.with_capacity(n + 24u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b = template.byte(i)
+        if b == 37u8 && i + 1u64 < n {
+            let found_opt: Option<u64> = try {
+                .Some(template.find_from("%", i + 1u64)?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            if found_opt is .Some(end_idx) {
+                let key: view str = template[(i + 1u64)..end_idx]
+                if key == "player" {
+                    out.push_str(snap.name)
+                    i = end_idx + 1u64
+                    continue
+                }
+                if key == "world" {
+                    out.push_str(short_world_name(snap.world))
+                    i = end_idx + 1u64
+                    continue
+                }
+                if key == "online" {
+                    out.push_u64(players_online)
+                    i = end_idx + 1u64
+                    continue
+                }
+                if key == "x" {
+                    out.push_i64(snap.x.to_i64())
+                    i = end_idx + 1u64
+                    continue
+                }
+                if key == "y" {
+                    out.push_i64(snap.y.to_i64())
+                    i = end_idx + 1u64
+                    continue
+                }
+                if key == "z" {
+                    out.push_i64(snap.z.to_i64())
+                    i = end_idx + 1u64
+                    continue
+                }
+                if key == "health" {
+                    out.push_str(format_tenths(snap.health_tenths))
+                    i = end_idx + 1u64
+                    continue
+                }
+                if key == "prefix" {
+                    out.push_str(eff_prefix)
+                    i = end_idx + 1u64
+                    continue
+                }
+                if key == "suffix" {
+                    out.push_str(eff_suffix)
+                    i = end_idx + 1u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Computes the deterministic animation frame index for `tick`.
+pub fn compute_frame_index(tick: u64, frame_count: u64, frame_ticks: u64) -> u64 {
+    if frame_count <= 1u64 {
+        return 0u64
+    }
+    let dur = if frame_ticks == 0u64 { 1u64 } else { frame_ticks }
+    (tick / dur) % frame_count
+}
+
+// ---------------------------------------------------------------------------
+// State key helpers
+// ---------------------------------------------------------------------------
+
+priv fn key_sb_toggle(player_id: u64) -> str {
+    "toggle:sb:$player_id"
+}
+
+priv fn key_bb_toggle(player_id: u64) -> str {
+    "toggle:bb:$player_id"
+}
+
+priv fn key_name_to_id(lower_name: str) -> str {
+    "tab:nid:$lower_name"
+}
+
+priv fn key_v_name(id: u64) -> str { "tab:v:name:$id" }
+priv fn key_v_world(id: u64) -> str { "tab:v:world:$id" }
+priv fn key_v_x(id: u64) -> str { "tab:v:x:$id" }
+priv fn key_v_y(id: u64) -> str { "tab:v:y:$id" }
+priv fn key_v_z(id: u64) -> str { "tab:v:z:$id" }
+priv fn key_v_hp(id: u64) -> str { "tab:v:hp:$id" }
+priv fn key_v_op(id: u64) -> str { "tab:v:op:$id" }
+priv fn key_v_pre(id: u64) -> str { "tab:v:pre:$id" }
+priv fn key_v_suf(id: u64) -> str { "tab:v:suf:$id" }
+
+priv fn key_diff_h(id: u64) -> str { "tab:dh:$id" }
+priv fn key_diff_f(id: u64) -> str { "tab:df:$id" }
+priv fn key_diff_sb(id: u64) -> str { "tab:dsb:$id" }
+priv fn key_diff_bb(id: u64) -> str { "tab:dbb:$id" }
+priv fn key_diff_bb_id(id: u64) -> str { "tab:dbb_id:$id" }
+priv fn key_diff_tm(id: u64) -> str { "tab:dtm:$id" }
+
+priv fn kv_equals(ctx: xb_api.HotPluginContext, key: str, expected: str) -> bool {
+    match ctx.kv.get_view(key) {
+        .Some(v) => v == expected,
+        .None => false,
+    }
+}
+
+priv fn set_kv(mut ctx: xb_api.HotPluginContext, key: str, val: str) {
+    ctx.kv.insert(xb_api.own_str(key), xb_api.own_str(val))
+}
+
+priv fn cfg_value(ctx: xb_api.HotPluginContext, key: str, fallback: str) -> str {
+    match ctx.kv.lookup(key) {
+        .Some(v) => {
+            if v.is_empty() && key != CFG_HIDE_WORLDS {
+                fallback.clone()
+            } else {
+                v
+            }
+        },
+        .None => fallback.clone(),
+    }
+}
+
+priv fn load_cfg_key(mut ctx: xb_api.HotPluginContext, key: str, fallback: str) {
+    let val = match ctx.get_persisted_data(key) {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+    set_kv(mut ctx, key, val)
+}
+
+/// Loads all configuration keys from `ctx.persisted_data` into `ctx.kv` with safe defaults.
+pub fn load_config(mut ctx: xb_api.HotPluginContext) {
+    set_kv(mut ctx, KEY_VERSION, PLUGIN_VERSION)
+    load_cfg_key(mut ctx, CFG_HEADER_FRAMES, DEFAULT_HEADER_FRAMES)
+    load_cfg_key(mut ctx, CFG_FOOTER_FRAMES, DEFAULT_FOOTER_FRAMES)
+    load_cfg_key(mut ctx, CFG_FRAME_TICKS, DEFAULT_FRAME_TICKS)
+    load_cfg_key(mut ctx, CFG_SB_ENABLED, DEFAULT_SB_ENABLED)
+    load_cfg_key(mut ctx, CFG_SB_TITLE, DEFAULT_SB_TITLE)
+    load_cfg_key(mut ctx, CFG_SB_LINES, DEFAULT_SB_LINES)
+    load_cfg_key(mut ctx, CFG_BB_ENABLED, DEFAULT_BB_ENABLED)
+    load_cfg_key(mut ctx, CFG_BB_ID, DEFAULT_BB_ID)
+    load_cfg_key(mut ctx, CFG_BB_TITLE, DEFAULT_BB_TITLE)
+    load_cfg_key(mut ctx, CFG_BB_COLOR, DEFAULT_BB_COLOR)
+    load_cfg_key(mut ctx, CFG_BB_STYLE, DEFAULT_BB_STYLE)
+    load_cfg_key(mut ctx, CFG_BB_PROGRESS, DEFAULT_BB_PROGRESS)
+    load_cfg_key(mut ctx, CFG_HIDE_WORLDS, DEFAULT_HIDE_WORLDS)
+    load_cfg_key(mut ctx, CFG_MAX_PLAYERS, DEFAULT_MAX_PLAYERS)
+}
+
+// ---------------------------------------------------------------------------
+// Persisted per-player toggle helpers
+// ---------------------------------------------------------------------------
+
+/// Returns whether the sidebar scoreboard is enabled for `player_id` (defaults to `true`).
+pub fn is_player_scoreboard_enabled(ctx: xb_api.HotPluginContext, player_id: u64) -> bool {
+    match ctx.get_persisted_data(key_sb_toggle(player_id)) {
+        .Some(v) => parse_bool_default(v, true),
+        .None => true,
+    }
+}
+
+/// Persists the player's sidebar toggle via `emit_save_plugin_data`.
+pub fn set_player_scoreboard_enabled(mut ctx: xb_api.HotPluginContext, player_id: u64, enabled: bool) {
+    let val = if enabled { "true" } else { "false" }
+    ctx.emit_save_plugin_data(key_sb_toggle(player_id), val)
+}
+
+/// Returns whether the bossbar is enabled for `player_id` (defaults to `true`).
+pub fn is_player_bossbar_enabled(ctx: xb_api.HotPluginContext, player_id: u64) -> bool {
+    match ctx.get_persisted_data(key_bb_toggle(player_id)) {
+        .Some(v) => parse_bool_default(v, true),
+        .None => true,
+    }
+}
+
+/// Persists the player's bossbar toggle via `emit_save_plugin_data`.
+pub fn set_player_bossbar_enabled(mut ctx: xb_api.HotPluginContext, player_id: u64, enabled: bool) {
+    let val = if enabled { "true" } else { "false" }
+    ctx.emit_save_plugin_data(key_bb_toggle(player_id), val)
+}
+
+// ---------------------------------------------------------------------------
+// Viewer snapshot & diff cache management
+// ---------------------------------------------------------------------------
+
+/// Captures a `ViewerSnapshot` from the active event fields on `ctx`.
+pub fn snapshot_from_actor(ctx: xb_api.HotPluginContext) -> ViewerSnapshot {
+    let world = if ctx.world_name.is_empty() { "world" } else { ctx.world_name.clone() }
+    ViewerSnapshot {
+        id: ctx.actor_id,
+        name: ctx.actor_name.clone(),
+        world,
+        x: floor_to_i32(ctx.pos_x),
+        y: floor_to_i32(ctx.pos_y),
+        z: floor_to_i32(ctx.pos_z),
+        health_tenths: health_to_tenths(ctx.actor_health),
+        op_level: ctx.actor_op_level,
+        raw_prefix: ctx.meta_prefix.clone(),
+        raw_suffix: ctx.meta_suffix.clone(),
+    }
+}
+
+/// Stores or updates a viewer's snapshot in `ctx.kv` and registers their ID in `tab:viewers`.
+pub fn record_viewer_snapshot(mut ctx: xb_api.HotPluginContext, snap: ViewerSnapshot) {
+    if snap.id == 0u64 {
+        return
+    }
+    let id_str = "${snap.id}"
+    let list: Vec<str> = match ctx.lists.remove(KEY_VIEWERS) {
+        .Some(existing) => existing,
+        .None => Vec.with_capacity(8u64),
+    }
+    if !list.contains(id_str) {
+        list.push(xb_api.own_str(id_str))
+    }
+    ctx.lists.insert(xb_api.own_str(KEY_VIEWERS), move list)
+
+    // Remove stale lowercase name mapping if this player renamed.
+    let prev_name = ctx.kv.lookup(key_v_name(snap.id)) ?? ""
+    if !prev_name.is_empty() && prev_name != snap.name {
+        let _ = ctx.kv.remove(key_name_to_id(to_ascii_lower(prev_name)))
+    }
+
+    set_kv(mut ctx, key_v_name(snap.id), snap.name)
+    set_kv(mut ctx, key_v_world(snap.id), snap.world)
+    set_kv(mut ctx, key_v_x(snap.id), "${snap.x}")
+    set_kv(mut ctx, key_v_y(snap.id), "${snap.y}")
+    set_kv(mut ctx, key_v_z(snap.id), "${snap.z}")
+    set_kv(mut ctx, key_v_hp(snap.id), "${snap.health_tenths}")
+    set_kv(mut ctx, key_v_op(snap.id), "${snap.op_level.to_u64()}")
+    set_kv(mut ctx, key_v_pre(snap.id), snap.raw_prefix)
+    set_kv(mut ctx, key_v_suf(snap.id), snap.raw_suffix)
+
+    if !snap.name.is_empty() {
+        let lower = to_ascii_lower(snap.name)
+        set_kv(mut ctx, key_name_to_id(lower), id_str)
+    }
+}
+
+/// Loads a cached `ViewerSnapshot` for `player_id` from `ctx.kv`.
+pub fn load_viewer_snapshot(ctx: xb_api.HotPluginContext, player_id: u64) -> Option<ViewerSnapshot> {
+    let name = ctx.kv.lookup(key_v_name(player_id)) ?? ""
+    if name.is_empty() && !ctx.kv.contains(key_v_world(player_id)) {
+        return .None
+    }
+    let world = ctx.kv.lookup(key_v_world(player_id)) ?? "world"
+    let x = parse_i32_opt(ctx.kv.lookup(key_v_x(player_id)) ?? "0") ?? 0
+    let y = parse_i32_opt(ctx.kv.lookup(key_v_y(player_id)) ?? "0") ?? 0
+    let z = parse_i32_opt(ctx.kv.lookup(key_v_z(player_id)) ?? "0") ?? 0
+    let health_tenths = parse_u64_opt(ctx.kv.lookup(key_v_hp(player_id)) ?? "200") ?? 200u64
+    let op_u64 = parse_u64_opt(ctx.kv.lookup(key_v_op(player_id)) ?? "0") ?? 0u64
+    let op_level = if op_u64 > 255u64 { 255u8 } else { op_u64.to_u8() }
+    let raw_prefix = ctx.kv.lookup(key_v_pre(player_id)) ?? ""
+    let raw_suffix = ctx.kv.lookup(key_v_suf(player_id)) ?? ""
+    .Some(ViewerSnapshot {
+        id: player_id,
+        name,
+        world,
+        x,
+        y,
+        z,
+        health_tenths,
+        op_level,
+        raw_prefix,
+        raw_suffix,
+    })
+}
+
+/// Looks up a tracked online viewer ID by case-insensitive player name.
+pub fn find_viewer_id_by_name(ctx: xb_api.HotPluginContext, name: str) -> Option<u64> {
+    let lower = to_ascii_lower(name.trim())
+    if lower.is_empty() {
+        return .None
+    }
+    let raw_id = ctx.kv.lookup(key_name_to_id(lower)) ?? ""
+    if raw_id.is_empty() {
+        return .None
+    }
+    parse_u64_opt(raw_id)
+}
+
+/// Clears the diff cache entries for a single viewer so the next refresh re-emits all HUD parts.
+pub fn clear_viewer_diff(mut ctx: xb_api.HotPluginContext, player_id: u64) {
+    let _ = ctx.kv.remove(key_diff_h(player_id))
+    let _ = ctx.kv.remove(key_diff_f(player_id))
+    let _ = ctx.kv.remove(key_diff_sb(player_id))
+    let _ = ctx.kv.remove(key_diff_bb(player_id))
+    let _ = ctx.kv.remove(key_diff_bb_id(player_id))
+    let _ = ctx.kv.remove(key_diff_tm(player_id))
+}
+
+/// Removes a viewer's snapshot, name mapping, viewer list entry, and diff cache on quit.
+/// Persisted per-player toggles in `ctx.persisted_data` are intentionally preserved.
+pub fn remove_viewer(mut ctx: xb_api.HotPluginContext, player_id: u64, fallback_name: str) {
+    if player_id == 0u64 {
+        return
+    }
+    let id_str = "$player_id"
+    if ctx.lists.remove(KEY_VIEWERS) is .Some(existing) {
+        let kept: Vec<str> = Vec.with_capacity(existing.len())
+        for i in 0u64..existing.len() {
+            if existing[i] != id_str {
+                kept.push(xb_api.own_str(existing[i]))
+            }
+        }
+        if !kept.is_empty() {
+            ctx.lists.insert(xb_api.own_str(KEY_VIEWERS), move kept)
+        }
+    }
+
+    let stored_name = ctx.kv.lookup(key_v_name(player_id)) ?? ""
+    if !stored_name.is_empty() {
+        let _ = ctx.kv.remove(key_name_to_id(to_ascii_lower(stored_name)))
+    }
+    if !fallback_name.is_empty() {
+        let _ = ctx.kv.remove(key_name_to_id(to_ascii_lower(fallback_name)))
+    }
+
+    let _ = ctx.kv.remove(key_v_name(player_id))
+    let _ = ctx.kv.remove(key_v_world(player_id))
+    let _ = ctx.kv.remove(key_v_x(player_id))
+    let _ = ctx.kv.remove(key_v_y(player_id))
+    let _ = ctx.kv.remove(key_v_z(player_id))
+    let _ = ctx.kv.remove(key_v_hp(player_id))
+    let _ = ctx.kv.remove(key_v_op(player_id))
+    let _ = ctx.kv.remove(key_v_pre(player_id))
+    let _ = ctx.kv.remove(key_v_suf(player_id))
+    clear_viewer_diff(mut ctx, player_id)
+}
+
+/// Returns all currently tracked viewer IDs as a local owned `Vec<u64>`.
+pub fn tracked_viewer_ids(ctx: xb_api.HotPluginContext) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if ctx.lists.get_view(KEY_VIEWERS) is .Some(list) {
+        for i in 0u64..list.len() {
+            if parse_u64_opt(list[i]) is .Some(pid) {
+                if pid != 0u64 {
+                    out.push(pid)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Clears diff cache entries for all tracked viewers.
+pub fn clear_all_diffs(mut ctx: xb_api.HotPluginContext) {
+    let ids = tracked_viewer_ids(ctx)
+    for i in 0u64..ids.len() {
+        clear_viewer_diff(mut ctx, ids[i])
+    }
+}
+
+/// Returns the number of currently tracked viewers.
+pub fn tracked_viewer_count(ctx: xb_api.HotPluginContext) -> u64 {
+    match ctx.lists.get_view(KEY_VIEWERS) {
+        .Some(v) => v.len(),
+        .None => 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Digest builders & diff-gated HUD emitter
+// ---------------------------------------------------------------------------
+
+priv fn encode_sidebar_digest(title: str, lines: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str("1|")
+    out.push_u64(title.len())
+    out.push_byte(58u8)
+    out.push_str(title)
+    out.push_byte(124u8)
+    out.push_u64(lines.len())
+    for i in 0u64..lines.len() {
+        out.push_byte(124u8)
+        out.push_u64(lines[i].len())
+        out.push_byte(58u8)
+        out.push_str(lines[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn encode_bossbar_digest(bar_id: str, title: str, milli: u64, color: u8, style: u8) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str("1|")
+    out.push_u64(bar_id.len())
+    out.push_byte(58u8)
+    out.push_str(bar_id)
+    out.push_byte(124u8)
+    out.push_u64(title.len())
+    out.push_byte(58u8)
+    out.push_str(title)
+    out.push_byte(124u8)
+    out.push_u64(milli)
+    out.push_byte(124u8)
+    out.push_u64(color.to_u64())
+    out.push_byte(124u8)
+    out.push_u64(style.to_u64())
+    out.into_str_lossy()
+}
+
+priv fn encode_team_digest(team: ResolvedTeam, member_name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_u64(team.team_name.len())
+    out.push_byte(58u8)
+    out.push_str(team.team_name)
+    out.push_byte(124u8)
+    out.push_u64(team.display_name.len())
+    out.push_byte(58u8)
+    out.push_str(team.display_name)
+    out.push_byte(124u8)
+    out.push_u64(team.prefix.len())
+    out.push_byte(58u8)
+    out.push_str(team.prefix)
+    out.push_byte(124u8)
+    out.push_u64(team.suffix.len())
+    out.push_byte(58u8)
+    out.push_str(team.suffix)
+    out.push_byte(124u8)
+    out.push_u64(team.color.to_u64())
+    out.push_byte(124u8)
+    out.push_u64(team.nametag_vis.to_u64())
+    out.push_byte(124u8)
+    out.push_u64(member_name.len())
+    out.push_byte(58u8)
+    out.push_str(member_name)
+    out.into_str_lossy()
+}
+
+/// Returns the active header/footer animation frame index for the current tick.
+pub fn current_hf_frame_index(ctx: xb_api.HotPluginContext) -> u64 {
+    let raw_h = cfg_value(ctx, CFG_HEADER_FRAMES, DEFAULT_HEADER_FRAMES)
+    let raw_f = cfg_value(ctx, CFG_FOOTER_FRAMES, DEFAULT_FOOTER_FRAMES)
+    let h_frames = raw_h.split("||")
+    let f_frames = raw_f.split("||")
+    let count = if h_frames.len() >= f_frames.len() { h_frames.len() } else { f_frames.len() }
+    let frame_ticks = parse_u64_opt(cfg_value(ctx, CFG_FRAME_TICKS, DEFAULT_FRAME_TICKS)) ?? 60u64
+    compute_frame_index(ctx.tick, count, frame_ticks)
+}
+
+/// Evaluates and emits only changed HUD actions (header/footer, team, sidebar, bossbar)
+/// for `snap` using per-viewer digest diffing in `ctx.kv`.
+pub fn refresh_viewer_hud(mut ctx: xb_api.HotPluginContext, snap: ViewerSnapshot) {
+    if snap.id == 0u64 {
+        return
+    }
+    let online = ctx.players_online
+    let hide_worlds = cfg_value(ctx, CFG_HIDE_WORLDS, DEFAULT_HIDE_WORLDS)
+    let team = resolve_team(snap.op_level, snap.raw_prefix, snap.raw_suffix, snap.world, hide_worlds)
+
+    // 1. Tab header & footer (animated multi-frame with diff check)
+    let raw_h = cfg_value(ctx, CFG_HEADER_FRAMES, DEFAULT_HEADER_FRAMES)
+    let raw_f = cfg_value(ctx, CFG_FOOTER_FRAMES, DEFAULT_FOOTER_FRAMES)
+    let h_frames = raw_h.split("||")
+    let f_frames = raw_f.split("||")
+    let frame_ticks = parse_u64_opt(cfg_value(ctx, CFG_FRAME_TICKS, DEFAULT_FRAME_TICKS)) ?? 60u64
+    let frame_count = if h_frames.len() >= f_frames.len() { h_frames.len() } else { f_frames.len() }
+    let frame_idx = compute_frame_index(ctx.tick, frame_count, frame_ticks)
+
+    let h_tpl = if h_frames.is_empty() {
+        ""
+    } else {
+        unescape_newlines(h_frames[frame_idx % h_frames.len()])
+    }
+    let f_tpl = if f_frames.is_empty() {
+        ""
+    } else {
+        unescape_newlines(f_frames[frame_idx % f_frames.len()])
+    }
+    let header = expand_placeholders(h_tpl, snap, online, team.prefix, team.suffix)
+    let footer = expand_placeholders(f_tpl, snap, online, team.prefix, team.suffix)
+    let dh_key = key_diff_h(snap.id)
+    let df_key = key_diff_f(snap.id)
+    if !kv_equals(ctx, dh_key, header) || !kv_equals(ctx, df_key, footer) {
+        set_kv(mut ctx, dh_key, header)
+        set_kv(mut ctx, df_key, footer)
+        ctx.emit_set_tab_header_footer(snap.id, header, footer)
+    }
+
+    // 2. Group-sorted nametag team metadata (diff-gated)
+    if !snap.name.is_empty() {
+        let tm_digest = encode_team_digest(team, snap.name)
+        let dtm_key = key_diff_tm(snap.id)
+        if !kv_equals(ctx, dtm_key, tm_digest) {
+            set_kv(mut ctx, dtm_key, tm_digest)
+            let members: Vec<str> = [snap.name.clone()]
+            ctx.emit_set_team_meta(
+                team.team_name,
+                team.display_name,
+                team.prefix,
+                team.suffix,
+                team.color,
+                team.nametag_vis,
+                members.view_of(),
+            )
+        }
+    }
+
+    // 3. Sidebar scoreboard (respects global config + per-player /sb toggle, diff-gated)
+    let sb_global = parse_bool_default(cfg_value(ctx, CFG_SB_ENABLED, DEFAULT_SB_ENABLED), true)
+    let sb_player = is_player_scoreboard_enabled(ctx, snap.id)
+    let dsb_key = key_diff_sb(snap.id)
+    if !sb_global || !sb_player {
+        if !kv_equals(ctx, dsb_key, "0") {
+            set_kv(mut ctx, dsb_key, "0")
+            let empty_lines: Vec<str> = []
+            ctx.emit_set_sidebar_lines(snap.id, "", empty_lines.view_of())
+        }
+    } else {
+        let sb_title_tpl = cfg_value(ctx, CFG_SB_TITLE, DEFAULT_SB_TITLE)
+        let sb_title = expand_placeholders(sb_title_tpl, snap, online, team.prefix, team.suffix)
+        let raw_lines = cfg_value(ctx, CFG_SB_LINES, DEFAULT_SB_LINES)
+        let split_lines = raw_lines.split("||")
+        let limit = if split_lines.len() > MAX_SIDEBAR_LINES { MAX_SIDEBAR_LINES } else { split_lines.len() }
+        let expanded_lines: Vec<str> = Vec.with_capacity(limit)
+        for i in 0u64..limit {
+            expanded_lines.push(expand_placeholders(split_lines[i], snap, online, team.prefix, team.suffix))
+        }
+        let sb_digest = encode_sidebar_digest(sb_title, expanded_lines.view_of())
+        if !kv_equals(ctx, dsb_key, sb_digest) {
+            set_kv(mut ctx, dsb_key, sb_digest)
+            ctx.emit_set_sidebar_lines(snap.id, sb_title, expanded_lines.view_of())
+        }
+    }
+
+    // 4. Bossbar (respects global config + per-player /tab bossbar toggle, diff-gated)
+    let bb_global = parse_bool_default(cfg_value(ctx, CFG_BB_ENABLED, DEFAULT_BB_ENABLED), true)
+    let bb_player = is_player_bossbar_enabled(ctx, snap.id)
+    let dbb_key = key_diff_bb(snap.id)
+    let dbb_id_key = key_diff_bb_id(snap.id)
+    let prev_bar_id = ctx.kv.lookup(dbb_id_key) ?? ""
+    if !bb_global || !bb_player {
+        if !prev_bar_id.is_empty() {
+            ctx.emit_remove_boss_bar(snap.id, prev_bar_id)
+            let _ = ctx.kv.remove(dbb_id_key)
+        }
+        if !kv_equals(ctx, dbb_key, "0") {
+            set_kv(mut ctx, dbb_key, "0")
+        }
+    } else {
+        let bar_id = cfg_value(ctx, CFG_BB_ID, DEFAULT_BB_ID)
+        if !prev_bar_id.is_empty() && prev_bar_id != bar_id {
+            ctx.emit_remove_boss_bar(snap.id, prev_bar_id)
+        }
+        let bb_title_tpl = cfg_value(ctx, CFG_BB_TITLE, DEFAULT_BB_TITLE)
+        let bb_title = expand_placeholders(bb_title_tpl, snap, online, team.prefix, team.suffix)
+        let color = parse_bossbar_color(cfg_value(ctx, CFG_BB_COLOR, DEFAULT_BB_COLOR))
+        let style = parse_bossbar_style(cfg_value(ctx, CFG_BB_STYLE, DEFAULT_BB_STYLE))
+        let max_players = parse_u64_opt(cfg_value(ctx, CFG_MAX_PLAYERS, DEFAULT_MAX_PLAYERS)) ?? 20u64
+        let prog_expr = cfg_value(ctx, CFG_BB_PROGRESS, DEFAULT_BB_PROGRESS)
+        let milli = eval_bossbar_progress_milli(prog_expr, online, max_players, snap.health_tenths)
+        let bb_digest = encode_bossbar_digest(bar_id, bb_title, milli, color, style)
+        if !kv_equals(ctx, dbb_key, bb_digest) {
+            set_kv(mut ctx, dbb_key, bb_digest)
+            set_kv(mut ctx, dbb_id_key, bar_id)
+            ctx.emit_set_boss_bar(snap.id, bar_id, bb_title, milli_to_progress_f32(milli), color, style)
+        }
+    }
+}
+
+/// Refreshes all tracked online viewers using their cached snapshots and the current tick/online count.
+pub fn refresh_all_tracked_viewers(mut ctx: xb_api.HotPluginContext) {
+    let ids = tracked_viewer_ids(ctx)
+    for i in 0u64..ids.len() {
+        if load_viewer_snapshot(ctx, ids[i]) is .Some(snap) {
+            refresh_viewer_hud(mut ctx, snap)
+        }
+    }
+}
+
+/// Formats a concise diagnostic summary for `/tab debug [player]`.
+pub fn format_debug_report(ctx: xb_api.HotPluginContext, snap: ViewerSnapshot) -> str {
+    let hide_worlds = cfg_value(ctx, CFG_HIDE_WORLDS, DEFAULT_HIDE_WORLDS)
+    let team = resolve_team(snap.op_level, snap.raw_prefix, snap.raw_suffix, snap.world, hide_worlds)
+    let vis_label = if team.nametag_vis == xb_api.NAMETAG_NEVER { "never" } else { "always" }
+    let sb_on = is_player_scoreboard_enabled(ctx, snap.id)
+    let bb_on = is_player_bossbar_enabled(ctx, snap.id)
+    let frame_idx = current_hf_frame_index(ctx)
+    let world_disp = short_world_name(snap.world)
+    "[tab] player=${snap.name} group=${team.group} team=${team.team_name} nametag=$vis_label sidebar=$sb_on bossbar=$bb_on hf_frame=$frame_idx world=$world_disp"
+}

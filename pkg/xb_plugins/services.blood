@@ -1,0 +1,281 @@
+/// Reusable in-memory host state stores and Blood layers backing `xb_api`
+/// scoreboard, plugin storage, and scheduler capabilities.
+namespace xb_plugins
+
+// ---------------------------------------------------------------------------
+// ScoreboardStore + ScoreboardApi.InMemory
+// ---------------------------------------------------------------------------
+
+priv const I64_MAX: i64 = 9223372036854775807i64
+priv const I64_MIN: i64 = -9223372036854775807i64 - 1i64
+priv const U64_MAX: u64 = 18446744073709551615u64
+
+priv fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > (I64_MAX - b) {
+        I64_MAX
+    } else if b < 0i64 && a < (I64_MIN - b) {
+        I64_MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > (U64_MAX - a) {
+        U64_MAX
+    } else {
+        a + b
+    }
+}
+
+priv fn make_objective_prefix(objective: str) -> str {
+    "${objective.len()}:$objective:"
+}
+
+priv fn make_score_key(objective: str, player: str) -> str {
+    "${objective.len()}:$objective:$player"
+}
+
+pub struct ScoreboardStore {
+    pub scores: Map<str, i64>,
+}
+
+pub fn ScoreboardStore.new() -> ScoreboardStore {
+    ScoreboardStore {
+        scores: Map.new(),
+    }
+}
+
+pub fn ScoreboardStore.set_score(
+    mut store: ScoreboardStore,
+    objective: str,
+    player: str,
+    value: i64,
+) {
+    let key = make_score_key(objective, player)
+    store.scores.insert(move key, value)
+}
+
+pub fn ScoreboardStore.get_score(
+    store: ScoreboardStore,
+    objective: str,
+    player: str,
+) -> Option<i64> {
+    let key = make_score_key(objective, player)
+    store.scores.lookup(key)
+}
+
+pub fn ScoreboardStore.add_score(
+    mut store: ScoreboardStore,
+    objective: str,
+    player: str,
+    delta: i64,
+) -> i64 {
+    let key = make_score_key(objective, player)
+    let cur = store.scores.lookup(key) ?? 0i64
+    let next = saturating_add_i64(cur, delta)
+    store.scores.insert(move key, next)
+    next
+}
+
+pub fn ScoreboardStore.clear_objective(mut store: ScoreboardStore, objective: str) {
+    if store.scores.is_empty() { return }
+    let prefix = make_objective_prefix(objective)
+    let to_remove: Vec<str> = []
+    for k in store.scores.keys_view() {
+        if k.starts_with(prefix) {
+            to_remove.push(k.clone())
+        }
+    }
+    for k in to_remove {
+        let _ = store.scores.remove(k)
+    }
+}
+
+pub layer ScoreboardApi.InMemory(
+    store: std.sync.Shared<std.sync.Mutex<ScoreboardStore>>,
+): xb_api.ScoreboardApi {
+    fn set_score(objective: str, player: str, value: i64) {
+        std.sync.Shared.with_mutex(store) { mut s =>
+            s.set_score(objective, player, value)
+        }
+    }
+    fn get_score(objective: str, player: str) -> Option<i64> {
+        std.sync.Shared.with_mutex(store) { mut s =>
+            s.get_score(objective, player)
+        }
+    }
+    fn add_score(objective: str, player: str, delta: i64) -> i64 {
+        std.sync.Shared.with_mutex(store) { mut s =>
+            s.add_score(objective, player, delta)
+        }
+    }
+    fn clear_objective(objective: str) {
+        std.sync.Shared.with_mutex(store) { mut s =>
+            s.clear_objective(objective)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PluginStorageStore + PluginStorage.InMemory
+// ---------------------------------------------------------------------------
+
+pub struct PluginStorageStore {
+    pub kv: Map<str, str>,
+}
+
+pub fn PluginStorageStore.new() -> PluginStorageStore {
+    PluginStorageStore {
+        kv: Map.new(),
+    }
+}
+
+pub fn PluginStorageStore.get(store: PluginStorageStore, key: str) -> Option<str> {
+    store.kv.lookup(key)
+}
+
+pub fn PluginStorageStore.set(mut store: PluginStorageStore, key: str, value: str) {
+    store.kv.insert(key.clone(), value.clone())
+}
+
+pub fn PluginStorageStore.delete(mut store: PluginStorageStore, key: str) -> bool {
+    store.kv.remove(key).is_some()
+}
+
+pub layer PluginStorage.InMemory(
+    store: std.sync.Shared<std.sync.Mutex<PluginStorageStore>>,
+): xb_api.PluginStorage {
+    fn get(key: str) -> Option<str> {
+        std.sync.Shared.with_mutex(store) { mut s =>
+            s.get(key)
+        }
+    }
+    fn set(key: str, value: str) {
+        std.sync.Shared.with_mutex(store) { mut s =>
+            s.set(key, value)
+        }
+    }
+    fn delete(key: str) -> bool {
+        std.sync.Shared.with_mutex(store) { mut s =>
+            s.delete(key)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SchedulerStore + SchedulerApi.InMemory
+// ---------------------------------------------------------------------------
+
+pub struct SchedulerStore {
+    pub next_id: u64,
+    pub tasks: Vec<xb_api.ScheduledTask>,
+}
+
+pub fn SchedulerStore.new() -> SchedulerStore {
+    SchedulerStore {
+        next_id: 1u64,
+        tasks: Vec.with_capacity(16),
+    }
+}
+
+pub fn SchedulerStore.schedule_after(
+    mut store: SchedulerStore,
+    current_tick: u64,
+    delay_ticks: u64,
+    tag: str,
+) -> u64 {
+    let task_id = store.next_id
+    store.next_id = saturating_add_u64(store.next_id, 1u64)
+    let due_tick = saturating_add_u64(current_tick, delay_ticks)
+    store.tasks.push(xb_api.ScheduledTask {
+        task_id,
+        due_tick,
+        tag: tag.clone(),
+    })
+    task_id
+}
+
+pub fn SchedulerStore.cancel_task(mut store: SchedulerStore, task_id: u64) -> bool {
+    let n = store.tasks.len()
+    let found = false
+    let keep: Vec<xb_api.ScheduledTask> = Vec.with_capacity(n)
+    let old = std.mem.replace(mut store.tasks, [])
+    for task in move old {
+        if !found && task.task_id == task_id {
+            found = true
+        } else {
+            keep.push(move task)
+        }
+    }
+    store.tasks = move keep
+    found
+}
+
+pub fn SchedulerStore.pop_due_tasks(
+    mut store: SchedulerStore,
+    tick: u64,
+    mut out: Vec<xb_api.ScheduledTask>,
+) {
+    if store.tasks.is_empty() { return }
+    let has_due = for i in 0..store.tasks.len() {
+        if store.tasks[i].due_tick <= tick {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_due { return }
+    let start = out.len()
+    let keep: Vec<xb_api.ScheduledTask> = []
+    let old = std.mem.replace(mut store.tasks, [])
+    for task in move old {
+        if task.due_tick <= tick {
+            out.push(move task)
+        } else {
+            keep.push(move task)
+        }
+    }
+    store.tasks = move keep
+
+    // Deterministic ascending order by `(due_tick, task_id)` for newly popped tasks.
+    let end = out.len()
+    if end > start + 1u64 {
+        let items = out.items.slice_mut(0, end)
+        for i in (start + 1u64)..end {
+            let j = i
+            while j > start {
+                let prev_due = items[j - 1u64].due_tick
+                let prev_id = items[j - 1u64].task_id
+                let cur_due = items[j].due_tick
+                let cur_id = items[j].task_id
+                let out_of_order = prev_due > cur_due
+                    || (prev_due == cur_due && prev_id > cur_id)
+                if !out_of_order {
+                    break
+                }
+                let dummy = xb_api.ScheduledTask { task_id: 0u64, due_tick: 0u64, tag: "" }
+                let cur_task = std.mem.replace(mut items[j], move dummy)
+                let prev_task = std.mem.replace(mut items[j - 1u64], move cur_task)
+                items[j] = move prev_task
+                j -= 1u64
+            }
+        }
+    }
+}
+
+pub layer SchedulerApi.InMemory(
+    store: std.sync.Shared<std.sync.Mutex<SchedulerStore>>,
+    current_tick: u64,
+): xb_api.SchedulerApi {
+    fn schedule_after(delay_ticks: u64, tag: str) -> u64 {
+        std.sync.Shared.with_mutex(store) { mut s =>
+            s.schedule_after(current_tick, delay_ticks, tag)
+        }
+    }
+    fn cancel_task(task_id: u64) -> bool {
+        std.sync.Shared.with_mutex(store) { mut s =>
+            s.cancel_task(task_id)
+        }
+    }
+}

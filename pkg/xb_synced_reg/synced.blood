@@ -1,0 +1,615 @@
+/// Synchronized registry loader for MC 26.4 `vanilla-data/data/synced_registries.json`.
+///
+/// Each entry's SNBT payload is parsed and pre-encoded once into rootless MC 26.4
+/// network NBT bytes (`NbtIo.writeAnyTag`), ready to stream directly inside
+/// `minecraft:registry_data` packets with zero per-player re-encoding.
+namespace xb_synced_reg
+
+@derive(Eq, Show)
+pub enum SyncedError {
+    Io { path: str, message: str }
+    Malformed { path: str, message: str }
+    MissingField { path: str, field: str }
+    SnbtParse { registry: str, entry: str, message: str }
+    NbtEncode { registry: str, entry: str, message: str }
+}
+
+/// A single entry inside a synchronized registry.
+/// `nbt_bytes` holds pre-encoded rootless network NBT (`0x0A...` compound, `0x09...` list, etc.),
+/// or `.None` when data is omitted (e.g. known-pack entries).
+pub struct SyncedEntry {
+    pub id: str,
+    pub nbt_bytes: Option<Vec<u8>>,
+}
+
+/// A synchronized registry in vanilla wire order.
+pub struct SyncedRegistry {
+    pub registry_id: str,
+    pub entries: Vec<SyncedEntry>,
+}
+
+/// All synchronized registries in wire send order.
+pub struct SyncedRegistries {
+    pub registries: Vec<SyncedRegistry>,
+}
+
+priv fn read_synced_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { SyncedError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { path: path.clone(), message: "failed to read file" },
+    }
+}
+
+priv fn decode_key(bytes: [u8], path: str) -> str fails { SyncedError } {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .Malformed { path: path.clone(), message: "invalid UTF-8 object key" },
+    }
+}
+
+priv fn encode_snbt_entry(registry: str, entry: str, snbt: str) -> Option<Vec<u8>> fails { SyncedError } {
+    if snbt.is_empty() {
+        return .None
+    }
+    let tag = try {
+        xb_nbt.parse_snbt(snbt)?
+    } catch {
+        err => fail .SnbtParse {
+            registry: registry.clone(),
+            entry: entry.clone(),
+            message: std.text.show(err),
+        },
+    }
+    let buf = std.bytes.Bytes.new()
+    try {
+        xb_nbt.encode_network_tag(tag, mut buf)?
+    } catch {
+        err => fail .NbtEncode {
+            registry: registry.clone(),
+            entry: entry.clone(),
+            message: std.text.show(err),
+        },
+    }
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn parse_entry(mut p: std.json.Pull, path: str, registry_id: str) -> SyncedEntry fails { SyncedError } {
+    try {
+        p.enter_object()?
+    } catch {
+        std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "registry entry must be object" },
+    }
+
+    let name: Option<str> = .None
+    let data_snbt: Option<str> = .None
+
+    loop {
+        let key_opt = try {
+            p.next_field_key()?
+        } catch {
+            std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid entry field key" },
+        }
+        let .Some(key) = key_opt else { break }
+        if xb_data.key_eq(key, "name") {
+            let v = try {
+                p.read_str()?
+            } catch {
+                std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid entry name" },
+            }
+            name = .Some(v)
+        } else if xb_data.key_eq(key, "data") {
+            let k = try {
+                p.peek_kind()?
+            } catch {
+                std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid entry data" },
+            }
+            if k is .Null {
+                try {
+                    p.read_null()?
+                } catch {
+                    std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid entry data null" },
+                }
+                data_snbt = .None
+            } else {
+                let v = try {
+                    p.read_str()?
+                } catch {
+                    std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid entry data string" },
+                }
+                if !v.is_empty() {
+                    data_snbt = .Some(v)
+                } else {
+                    data_snbt = .None
+                }
+            }
+        } else {
+            try {
+                p.skip_value()?
+            } catch {
+                std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid entry field value" },
+            }
+        }
+    }
+
+    let .Some(entry_id) = name else { fail .MissingField { path: path.clone(), field: "entries[].name" } }
+    let nbt_bytes: Option<Vec<u8>> = match data_snbt {
+        .Some(snbt) => encode_snbt_entry(registry_id, entry_id, snbt)?,
+        .None => .None,
+    }
+    SyncedEntry { id: entry_id, nbt_bytes }
+}
+
+priv fn parse_registry(mut p: std.json.Pull, path: str) -> SyncedRegistry fails { SyncedError } {
+    try {
+        p.enter_object()?
+    } catch {
+        std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "registry item must be object" },
+    }
+
+    let name: Option<str> = .None
+    let entries: Vec<SyncedEntry> = []
+    let saw_entries = false
+
+    loop {
+        let key_opt = try {
+            p.next_field_key()?
+        } catch {
+            std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid registry field key" },
+        }
+        let .Some(key) = key_opt else { break }
+        if xb_data.key_eq(key, "name") {
+            let v = try {
+                p.read_str()?
+            } catch {
+                std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid registry name" },
+            }
+            name = .Some(v)
+        } else if xb_data.key_eq(key, "entries") {
+            saw_entries = true
+            try {
+                p.enter_array()?
+            } catch {
+                std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "registry entries must be array" },
+            }
+            let reg_label = match name {
+                .Some(n) => n.clone(),
+                .None => "<unknown>",
+            }
+            loop {
+                let kind_opt = try {
+                    p.next_elem_kind()?
+                } catch {
+                    std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid registry entry element" },
+                }
+                if kind_opt.is_none() {
+                    break
+                }
+                let entry = parse_entry(mut p, path, reg_label)?
+                entries.push(move entry)
+            }
+        } else {
+            try {
+                p.skip_value()?
+            } catch {
+                std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid registry field value" },
+            }
+        }
+    }
+
+    let .Some(registry_id) = name else { fail .MissingField { path: path.clone(), field: "registries[].name" } }
+    if !saw_entries {
+        fail .MissingField { path: path.clone(), field: "registries[].entries" }
+    }
+    SyncedRegistry { registry_id, entries }
+}
+
+/// Loads and pre-encodes `<vanilla_data_root>/data/synced_registries.json`.
+pub fn SyncedRegistries.load(vanilla_data_root: str) -> SyncedRegistries needs { std.sys.Fs } fails { SyncedError } {
+    let path = xb_data.join_path(xb_data.join_path(vanilla_data_root, "data"), "synced_registries.json")
+    let bytes = read_synced_bytes(path)?
+    SyncedRegistries.parse_bytes(bytes.view_of(), path)?
+}
+
+/// Parses and pre-encodes a JSON string matching `synced_registries.json`.
+pub fn SyncedRegistries.parse(json_text: str) -> SyncedRegistries fails { SyncedError } {
+    let bytes = std.bytes.of_str(json_text)
+    SyncedRegistries.parse_bytes(bytes.view_of(), "<memory>")?
+}
+
+/// Parses and pre-encodes UTF-8 JSON bytes matching `synced_registries.json`.
+pub fn SyncedRegistries.parse_bytes(bytes: [u8], path: str) -> SyncedRegistries fails { SyncedError } {
+    let p = std.json.Pull.new(bytes)
+    try {
+        p.enter_object()?
+    } catch {
+        std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "expected top-level object" },
+    }
+
+    let registries: Vec<SyncedRegistry> = Vec.with_capacity(40)
+    let saw_registries = false
+
+    loop {
+        let key_opt = try {
+            p.next_field_key()?
+        } catch {
+            std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid top-level key" },
+        }
+        let .Some(key) = key_opt else { break }
+        if xb_data.key_eq(key, "registries") {
+            saw_registries = true
+            try {
+                p.enter_array()?
+            } catch {
+                std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "registries must be array" },
+            }
+            loop {
+                let kind_opt = try {
+                    p.next_elem_kind()?
+                } catch {
+                    std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid registries element" },
+                }
+                if kind_opt.is_none() {
+                    break
+                }
+                let reg = parse_registry(mut p, path)?
+                registries.push(move reg)
+            }
+        } else {
+            let _ = decode_key(key, path)?
+            try {
+                p.skip_value()?
+            } catch {
+                std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid top-level field value" },
+            }
+        }
+    }
+
+    if !saw_registries {
+        fail .MissingField { path: path.clone(), field: "registries" }
+    }
+    SyncedRegistries { registries }
+}
+
+pub fn SyncedRegistries.registry_count(sr: SyncedRegistries) -> u64 {
+    sr.registries.len()
+}
+
+pub fn SyncedRegistries.total_entry_count(sr: SyncedRegistries) -> u64 {
+    let sum: u64 = 0
+    for i in 0..sr.registries.len() {
+        sum += sr.registries[i].entries.len()
+    }
+    sum
+}
+
+/// Primary MC 26.4.1 data-driven registry IDs commonly extended by mods.
+pub const REG_BIOME: str = "minecraft:worldgen/biome"
+pub const REG_ENCHANTMENT: str = "minecraft:enchantment"
+pub const REG_DAMAGE_TYPE: str = "minecraft:damage_type"
+pub const REG_JUKEBOX_SONG: str = "minecraft:jukebox_song"
+pub const REG_PAINTING_VARIANT: str = "minecraft:painting_variant"
+
+/// Returns `true` iff `entry_id` belongs to the `minecraft:` namespace (or omits a `:` prefix).
+pub fn is_vanilla_entry_id(entry_id: str) -> bool {
+    entry_id.starts_with("minecraft:") || !entry_id.contains(":")
+}
+
+/// Normalizes a bare registry path (e.g. `"enchantment"`) to `"minecraft:enchantment"`.
+pub fn normalize_registry_id(id: str) -> str {
+    if id.contains(":") {
+        id.clone()
+    } else {
+        "minecraft:$id"
+    }
+}
+
+priv fn is_valid_ns_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+}
+
+priv fn is_valid_path_char(b: u8) -> bool {
+    is_valid_ns_char(b) || b == 47u8
+}
+
+priv fn validate_entry_id(registry_id: str, entry_id: str) fails { SyncedError } {
+    if entry_id.is_empty() {
+        fail .Malformed { path: registry_id.clone(), message: "entry id must not be empty" }
+    }
+    let raw = std.bytes.of_str(entry_id)
+    let bs = raw.view_of()
+    let colon_opt: Option<u64> = .None
+    for i in 0..bs.len() {
+        if bs[i] == 58u8 {
+            colon_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(colon) = colon_opt else {
+        fail .Malformed { path: registry_id.clone(), message: "entry id must be namespaced (ns:path): $entry_id" }
+    }
+    if colon == 0 || colon + 1 >= bs.len() {
+        fail .Malformed { path: registry_id.clone(), message: "entry id namespace and path must be non-empty: $entry_id" }
+    }
+    for i in 0..colon {
+        if !is_valid_ns_char(bs[i]) {
+            fail .Malformed { path: registry_id.clone(), message: "invalid character in entry id namespace: $entry_id" }
+        }
+    }
+    for i in (colon + 1)..bs.len() {
+        if !is_valid_path_char(bs[i]) {
+            fail .Malformed { path: registry_id.clone(), message: "invalid character in entry id path: $entry_id" }
+        }
+    }
+}
+
+/// Returns the index of `id` in `sr.registries`. Normalizes bare paths to `minecraft:<id>`.
+pub fn SyncedRegistries.find_registry(sr: SyncedRegistries, id: str) -> Option<u64> {
+    for i in 0..sr.registries.len() {
+        if sr.registries[i].registry_id == id {
+            return .Some(i)
+        }
+    }
+    if id.contains(":") {
+        return .None
+    }
+    let qualified = "minecraft:$id"
+    for i in 0..sr.registries.len() {
+        if sr.registries[i].registry_id == qualified {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns the wire index of `entry_id` within `registry_id` (used for `Login` dimension_type and chunk biomes).
+/// Normalizes bare paths to `minecraft:<id>`.
+pub fn SyncedRegistries.entry_index(sr: SyncedRegistries, registry_id: str, entry_id: str) -> Option<u32> {
+    let .Some(ridx) = sr.find_registry(registry_id) else { return .None }
+    let entries = sr.registries[ridx].entries.view_of()
+    for i in 0..entries.len() {
+        if entries[i].id == entry_id {
+            return .Some(i.to_u32())
+        }
+    }
+    if entry_id.contains(":") {
+        return .None
+    }
+    let qualified = "minecraft:$entry_id"
+    for i in 0..entries.len() {
+        if entries[i].id == qualified {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Returns `true` iff `entry_id` exists within `registry_id`.
+pub fn SyncedRegistries.has_entry(sr: SyncedRegistries, registry_id: str, entry_id: str) -> bool {
+    sr.entry_index(registry_id, entry_id).is_some()
+}
+
+/// Inserts or updates a synchronized registry entry using pre-encoded rootless network NBT bytes.
+///
+/// Creates the registry if `normalize_registry_id(registry_id)` is not yet present.
+/// Updates `nbt_bytes` in place if `entry_id` already exists (preserving its wire index);
+/// otherwise appends at the end so existing vanilla wire indices never shift.
+pub fn SyncedRegistries.upsert_entry_nbt(mut sr: SyncedRegistries, registry_id: str, entry_id: str, nbt_bytes: Option<Vec<u8>>) -> u32 fails { SyncedError } {
+    let norm_reg = normalize_registry_id(registry_id)
+    validate_entry_id(norm_reg, entry_id)?
+
+    let validated: Option<Vec<u8>> = match nbt_bytes {
+        .Some(bytes) => {
+            if bytes.len() == 0 {
+                fail .NbtEncode {
+                    registry: norm_reg.clone(),
+                    entry: entry_id.clone(),
+                    message: "empty network NBT payload",
+                }
+            }
+            let consumed = try {
+                xb_nbt.validate_network_tag(bytes.view_of(), 0u64, xb_nbt.MAX_DEPTH)?
+            } catch {
+                err => fail .NbtEncode {
+                    registry: norm_reg.clone(),
+                    entry: entry_id.clone(),
+                    message: std.text.show(err),
+                },
+            }
+            if consumed != bytes.len() {
+                fail .NbtEncode {
+                    registry: norm_reg.clone(),
+                    entry: entry_id.clone(),
+                    message: "trailing bytes after network NBT tag",
+                }
+            }
+            .Some(bytes.clone())
+        },
+        .None => .None,
+    }
+
+    let ridx: u64 = match sr.find_registry(norm_reg) {
+        .Some(i) => i,
+        .None => {
+            sr.registries.push(SyncedRegistry { registry_id: norm_reg.clone(), entries: [] })
+            sr.registries.len() - 1
+        },
+    }
+
+    for i in 0..sr.registries[ridx].entries.len() {
+        if sr.registries[ridx].entries[i].id == entry_id {
+            sr.registries[ridx].entries[i].nbt_bytes = validated
+            return i.to_u32()
+        }
+    }
+
+    let idx = sr.registries[ridx].entries.len().to_u32()
+    sr.registries[ridx].entries.push(SyncedEntry { id: entry_id.clone(), nbt_bytes: validated })
+    idx
+}
+
+/// Inserts or updates a synchronized registry entry by parsing SNBT and pre-encoding rootless
+/// MC 26.4.1 network NBT bytes.
+///
+/// Creates the registry if `normalize_registry_id(registry_id)` is not yet present.
+/// Updates in place when `entry_id` already exists (preserving its wire index);
+/// otherwise appends at the end so existing vanilla wire indices never shift.
+pub fn SyncedRegistries.upsert_entry_snbt(mut sr: SyncedRegistries, registry_id: str, entry_id: str, snbt: str) -> u32 fails { SyncedError } {
+    let norm_reg = normalize_registry_id(registry_id)
+    validate_entry_id(norm_reg, entry_id)?
+    let nbt_bytes = encode_snbt_entry(norm_reg, entry_id, snbt)?
+    sr.upsert_entry_nbt(norm_reg, entry_id, nbt_bytes)?
+}
+
+/// Registers or updates a mod biome in `minecraft:worldgen/biome`.
+pub fn SyncedRegistries.register_mod_biome(mut sr: SyncedRegistries, id: str, snbt: str) -> u32 fails { SyncedError } {
+    sr.upsert_entry_snbt(REG_BIOME, id, snbt)?
+}
+
+/// Registers or updates a mod enchantment in `minecraft:enchantment`.
+pub fn SyncedRegistries.register_mod_enchantment(mut sr: SyncedRegistries, id: str, snbt: str) -> u32 fails { SyncedError } {
+    sr.upsert_entry_snbt(REG_ENCHANTMENT, id, snbt)?
+}
+
+/// Registers or updates a mod damage type in `minecraft:damage_type`.
+pub fn SyncedRegistries.register_mod_damage_type(mut sr: SyncedRegistries, id: str, snbt: str) -> u32 fails { SyncedError } {
+    sr.upsert_entry_snbt(REG_DAMAGE_TYPE, id, snbt)?
+}
+
+/// Registers or updates a mod jukebox song in `minecraft:jukebox_song`.
+pub fn SyncedRegistries.register_mod_jukebox_song(mut sr: SyncedRegistries, id: str, snbt: str) -> u32 fails { SyncedError } {
+    sr.upsert_entry_snbt(REG_JUKEBOX_SONG, id, snbt)?
+}
+
+/// Registers or updates a mod painting variant in `minecraft:painting_variant`.
+pub fn SyncedRegistries.register_mod_painting(mut sr: SyncedRegistries, id: str, snbt: str) -> u32 fails { SyncedError } {
+    sr.upsert_entry_snbt(REG_PAINTING_VARIANT, id, snbt)?
+}
+
+/// Counts all non-vanilla (`!is_vanilla_entry_id`) entries across all synchronized registries.
+pub fn SyncedRegistries.mod_entry_count(sr: SyncedRegistries) -> u64 {
+    let count: u64 = 0
+    for i in 0..sr.registries.len() {
+        let entries = sr.registries[i].entries.view_of()
+        for j in 0..entries.len() {
+            if !is_vanilla_entry_id(entries[j].id) {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+/// Returns `(registry_id, entry_id, wire_index)` for all non-vanilla entries across all registries.
+pub fn SyncedRegistries.list_mod_entries(sr: SyncedRegistries) -> Vec<(str, str, u32)> {
+    let out: Vec<(str, str, u32)> = []
+    for i in 0..sr.registries.len() {
+        let reg_id = sr.registries[i].registry_id
+        let entries = sr.registries[i].entries.view_of()
+        for j in 0..entries.len() {
+            if !is_vanilla_entry_id(entries[j].id) {
+                out.push((reg_id.clone(), entries[j].id.clone(), j.to_u32()))
+            }
+        }
+    }
+    out
+}
+
+priv fn fallback_entry(registry_id: str, entry_id: str, snbt: str) -> SyncedEntry {
+    let nbt_bytes: Option<Vec<u8>> = try {
+        encode_snbt_entry(registry_id, entry_id, snbt)?
+    } catch {
+        SyncedError.Io { .. } => .None,
+        SyncedError.Malformed { .. } => .None,
+        SyncedError.MissingField { .. } => .None,
+        SyncedError.SnbtParse { .. } => .None,
+        SyncedError.NbtEncode { .. } => .None,
+    }
+    SyncedEntry { id: entry_id.clone(), nbt_bytes }
+}
+
+/// Pure in-memory fallback containing minimal valid MC 26.4 core registries
+/// (`dimension_type`, `worldgen/biome`, `damage_type`, `chat_type`, `world_clock`, `timeline`)
+/// so deterministic simulation tests without disk `vanilla-data/` complete Configuration.
+pub fn SyncedRegistries.minimal_overworld_fallback() -> SyncedRegistries {
+    let registries: Vec<SyncedRegistry> = []
+
+    let dims: Vec<SyncedEntry> = []
+    dims.push(fallback_entry(
+        "minecraft:dimension_type",
+        "minecraft:overworld",
+        """
+        {ambient_light:0.0f,coordinate_scale:1.0d,default_clock:"minecraft:overworld",has_ceiling:0b,has_ender_dragon_fight:0b,has_skylight:1b,height:384,infiniburn:"#minecraft:infiniburn_overworld",logical_height:384,min_y:-64,monster_spawn_block_light_limit:0,monster_spawn_light_level:{max_inclusive:7,min_inclusive:0,type:"minecraft:uniform"},timelines:"#minecraft:in_overworld"}
+        """,
+    ))
+    dims.push(fallback_entry(
+        "minecraft:dimension_type",
+        "minecraft:the_nether",
+        """
+        {ambient_light:0.1f,coordinate_scale:8.0d,default_clock:"minecraft:overworld",has_ceiling:1b,has_ender_dragon_fight:0b,has_skylight:0b,height:256,infiniburn:"#minecraft:infiniburn_nether",logical_height:128,min_y:0,monster_spawn_block_light_limit:15,monster_spawn_light_level:{max_inclusive:7,min_inclusive:0,type:"minecraft:uniform"},timelines:"#minecraft:in_nether"}
+        """,
+    ))
+    dims.push(fallback_entry(
+        "minecraft:dimension_type",
+        "minecraft:the_end",
+        """
+        {ambient_light:0.0f,coordinate_scale:1.0d,default_clock:"minecraft:overworld",has_ceiling:0b,has_ender_dragon_fight:1b,has_skylight:0b,height:256,infiniburn:"#minecraft:infiniburn_end",logical_height:256,min_y:0,monster_spawn_block_light_limit:0,monster_spawn_light_level:{max_inclusive:7,min_inclusive:0,type:"minecraft:uniform"},timelines:"#minecraft:in_end"}
+        """,
+    ))
+    registries.push(SyncedRegistry { registry_id: "minecraft:dimension_type", entries: dims })
+
+    let biomes: Vec<SyncedEntry> = []
+    biomes.push(fallback_entry(
+        "minecraft:worldgen/biome",
+        "minecraft:plains",
+        """
+        {attributes:{"minecraft:visual/sky_color":"#78a7ff"},downfall:0.4f,effects:{water_color:"#3f76e4"},has_precipitation:1b,temperature:0.8f}
+        """,
+    ))
+    biomes.push(fallback_entry(
+        "minecraft:worldgen/biome",
+        "minecraft:nether_wastes",
+        """
+        {attributes:{"minecraft:visual/sky_color":"#000000"},downfall:0.0f,effects:{water_color:"#3f76e4"},has_precipitation:0b,temperature:2.0f}
+        """,
+    ))
+    biomes.push(fallback_entry(
+        "minecraft:worldgen/biome",
+        "minecraft:the_end",
+        """
+        {attributes:{"minecraft:visual/sky_color":"#000000"},downfall:0.5f,effects:{water_color:"#3f76e4"},has_precipitation:0b,temperature:0.5f}
+        """,
+    ))
+    registries.push(SyncedRegistry { registry_id: "minecraft:worldgen/biome", entries: biomes })
+
+    let damage: Vec<SyncedEntry> = []
+    damage.push(fallback_entry(
+        "minecraft:damage_type",
+        "minecraft:generic",
+        """
+        {exhaustion:0.0f,message_id:"generic",scaling:"when_caused_by_living_non_player"}
+        """,
+    ))
+    registries.push(SyncedRegistry { registry_id: "minecraft:damage_type", entries: damage })
+
+    let chat: Vec<SyncedEntry> = []
+    chat.push(fallback_entry(
+        "minecraft:chat_type",
+        "minecraft:chat",
+        """
+        {chat:{parameters:["sender","content"],translation_key:"chat.type.text"},narration:{parameters:["sender","content"],translation_key:"chat.type.text.narrate"}}
+        """,
+    ))
+    registries.push(SyncedRegistry { registry_id: "minecraft:chat_type", entries: chat })
+
+    let clocks: Vec<SyncedEntry> = []
+    clocks.push(fallback_entry("minecraft:world_clock", "minecraft:overworld", "{}"))
+    registries.push(SyncedRegistry { registry_id: "minecraft:world_clock", entries: clocks })
+
+    let timelines: Vec<SyncedEntry> = []
+    timelines.push(fallback_entry("minecraft:timeline", "minecraft:day", "{}"))
+    registries.push(SyncedRegistry { registry_id: "minecraft:timeline", entries: timelines })
+
+    SyncedRegistries { registries }
+}

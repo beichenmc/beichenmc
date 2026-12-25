@@ -1,0 +1,85 @@
+/// `ServerboundEditBookPacket` handler: writable book page updates and signing.
+namespace xb_server
+
+priv fn book_clamp_chars(raw: str, max_chars: u64) -> str {
+    if raw.len() <= max_chars {
+        return raw.clone()
+    }
+    let end = raw.floor_char_boundary(max_chars)
+    raw[0..end].clone()
+}
+
+pub fn handle_edit_book_pkt(
+    mut srv: ServerState,
+    conn_raw: u64,
+    eb: xb_proto.EditBook,
+) needs { xb_net.NetTransport } {
+    let flat: u64 = if eb.slot >= 0 && eb.slot <= 8 {
+        xb_menu.SLOT_HOTBAR_START + eb.slot.to_u64()
+    } else if eb.slot == 40 {
+        xb_menu.SLOT_OFFHAND
+    } else {
+        return
+    }
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if s.vitals.dead || s.vitals.gamemode == .Spectator || flat >= s.inventory.slots.len() {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let stack = xb_menu.clone_stack(s.inventory.slots[flat])
+    let name = item_name_by_id(srv, stack.item_id)
+    if name != "minecraft:writable_book" {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    if eb.pages.len() > 100u64 {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let pages: Vec<str> = Vec.with_capacity(eb.pages.len())
+    for i in 0..eb.pages.len() {
+        pages.push(book_clamp_chars(eb.pages[i], 1024u64))
+    }
+    if eb.title is .Some(title_raw) {
+        let title = book_clamp_chars(title_raw, 32u64)
+        let .Some(written_id) = resolve_item_id(srv, "minecraft:written_book") else {
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        let written = xb_menu.clone_stack(stack)
+        written.item_id = written_id
+        written.max_stack = 16u8
+        let _ = written.components.remove("minecraft:writable_book_content")
+        let content = xb_nbt.NbtCompound.new()
+        let title_rec = xb_nbt.NbtCompound.new()
+        title_rec.put_str("raw", title.clone())
+        content.put_compound("title", move title_rec)
+        content.put_str("author", s.name.clone())
+        content.put_int("generation", 0i32)
+        let page_list = xb_nbt.NbtList.with_capacity(pages.len())
+        for i in 0..pages.len() {
+            let rec = xb_nbt.NbtCompound.new()
+            rec.put_str("raw", pages[i].clone())
+            page_list.push(.Compound(move rec))
+        }
+        content.put_list("pages", move page_list)
+        written.components.insert("minecraft:written_book_content", .Compound(move content))
+        s.inventory.slots[flat] = move written
+    } else {
+        let content = xb_nbt.NbtCompound.new()
+        let page_list = xb_nbt.NbtList.with_capacity(pages.len())
+        for i in 0..pages.len() {
+            let rec = xb_nbt.NbtCompound.new()
+            rec.put_str("raw", pages[i].clone())
+            page_list.push(.Compound(move rec))
+        }
+        content.put_list("pages", move page_list)
+        stack.components.insert("minecraft:writable_book_content", .Compound(move content))
+        s.inventory.slots[flat] = move stack
+    }
+    let _ = xb_menu.bump_state(mut s.inventory)
+    let updated = xb_menu.clone_stack(s.inventory.slots[flat])
+    let _ = send_container_slot(mut srv, s.conn_id, s.inventory.state_id, flat.to_i16(), updated)
+    broadcast_player_equipment_slot(mut srv, s, flat)
+    srv.sessions.insert(conn_raw, move s)
+}

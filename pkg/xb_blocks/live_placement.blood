@@ -1,0 +1,493 @@
+/// Live server adapter bridging `xb_data` / `xb_loot` / `xb_world_core.WorldMap`
+/// directly onto the shared `xb_blocks` `oplp_*` placement engine and
+/// `ObuFacts`/`ObuLevel`/`obu_*` update engine (reusing `ObuFacts.from_registry`
+/// and `live_updates.blood`'s zero-copy `WorldMap` swap).
+/// Zero JSON, zero filesystem I/O, zero synthetic fixtures, `caps: []`.
+namespace xb_blocks
+
+// Flag constants matching `OBU_FLAG_*` in `block_update.blood`.
+priv const LP_FLAG_NEIGHBORS: u32 = 1u32
+priv const LP_FLAG_ALL: u32 = 3u32
+priv const LP_FLAG_KNOWN_SHAPE: u32 = 16u32
+priv const LP_FLAG_CLEAR_33: u32 = 0xFFFFFFDEu32
+
+// Default bounding-box radii used only for read-only borrowed `WorldMap` queries.
+priv const LP_QUERY_RADIUS_XZ: i32 = 2i32
+priv const LP_QUERY_RADIUS_Y: i32 = 2i32
+
+// Vanilla player pose ids (mirrors `xb_proto.POSE_*`; `xb_blocks` has no proto dep).
+pub const LP_POSE_STANDING: i32 = 0i32
+pub const LP_POSE_SLEEPING: i32 = 2i32
+pub const LP_POSE_CROUCHING: i32 = 5i32
+pub const LP_POSE_LONG_JUMPING: i32 = 6i32
+pub const LP_POSE_DYING: i32 = 7i32
+
+/// Live click/actor context for `live_plan_and_place_on_level`.
+pub struct LivePlacementInput {
+    pub clicked_pos: xb_math.BlockPos,
+    pub face: i32,
+    pub cursor_x: f32,
+    pub cursor_y: f32,
+    pub cursor_z: f32,
+    pub inside: bool,
+    pub player_x: f64,
+    pub player_y: f64,
+    pub player_z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub pose: i32,
+    pub sneaking: bool,
+    pub creative: bool,
+    pub op: bool,
+    pub item_name: str,
+    pub block_name: str,
+}
+
+// ---------------------------------------------------------------------------
+// Building `ObuFacts` from live registries (delegates to `ObuFacts.from_registry`)
+// ---------------------------------------------------------------------------
+
+/// Builds `ObuFacts` from loaded live registries without JSON or fixture files.
+/// Delegates directly to `ObuFacts.from_registry`, additionally resolving
+/// `minecraft:fluid` tag members via real `fluid_names` when supplied.
+pub fn live_build_obu_facts(
+    reg: xb_data.BlockRegistry,
+    tags_opt: Option<view xb_data.TagRegistry>,
+    items_opt: Option<view xb_data.ItemRegistry>,
+    loot_opt: Option<view xb_loot.LootTableRegistry>,
+    fluid_names: [str],
+) -> ObuFacts {
+    let facts = ObuFacts.from_registry(reg, tags_opt, items_opt, loot_opt)
+    if fluid_names.len() > 0u64 {
+        if tags_opt is .Some(tags) {
+            if tags.by_registry.get_view("minecraft:fluid") is .Some(fmap) {
+                let rebuilt: Map<str, Vec<str>> = Map.new()
+                let keys = fmap.keys_view()
+                for i in 0..keys.len() {
+                    let tk = keys[i]
+                    if fmap.get_view(tk) is .Some(entry) {
+                        let names: Vec<str> = Vec.with_capacity(entry.ids.len())
+                        let idv = entry.ids.view_of()
+                        for j in 0..idv.len() {
+                            let id = idv[j].to_u64()
+                            if id < fluid_names.len() {
+                                names.push(fluid_names[id].clone())
+                            }
+                        }
+                        rebuilt.insert(tk.clone(), move names)
+                    }
+                }
+                facts.fluid_tags = move rebuilt
+            }
+        }
+    }
+    facts
+}
+
+// ---------------------------------------------------------------------------
+// Read-only neighborhood snapshots for borrowed `WorldMap` query callers
+// ---------------------------------------------------------------------------
+
+priv fn lp_seed_cell(mut l: ObuLevel, world: xb_world_core.WorldMap, pos: xb_math.BlockPos) {
+    let key = pos.pack_long()
+    if l.touched.contains(key) || l.before.contains(key) {
+        return
+    }
+    let st = world.get_block(pos)
+    l.record_before(pos.x, pos.y, pos.z, st)
+    if st != 0u32 {
+        l.set_raw(pos.x, pos.y, pos.z, st)
+    }
+}
+
+priv fn lp_ensure_box(
+    mut l: ObuLevel,
+    world: xb_world_core.WorldMap,
+    min_pos: xb_math.BlockPos,
+    max_pos: xb_math.BlockPos,
+) {
+    let y = min_pos.y
+    while y <= max_pos.y {
+        let z = min_pos.z
+        while z <= max_pos.z {
+            let x = min_pos.x
+            while x <= max_pos.x {
+                lp_seed_cell(mut l, world, xb_math.BlockPos.new(x, y, z))
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+}
+
+priv fn lp_ensure_radius(
+    mut l: ObuLevel,
+    world: xb_world_core.WorldMap,
+    center: xb_math.BlockPos,
+    radius_xz: i32,
+    radius_y: i32,
+) {
+    lp_ensure_box(
+        mut l,
+        world,
+        xb_math.BlockPos.new(center.x - radius_xz, center.y - radius_y, center.z - radius_xz),
+        xb_math.BlockPos.new(center.x + radius_xz, center.y + radius_y, center.z + radius_xz),
+    )
+}
+
+priv fn lp_snapshot_query_level(
+    world: xb_world_core.WorldMap,
+    center: xb_math.BlockPos,
+    radius_xz: i32,
+    radius_y: i32,
+    dim_name: str,
+    time: i64,
+    seed: i64,
+    raining: bool,
+    thundering: bool,
+) -> ObuLevel {
+    let l = obu_level_new(seed, dim_name, 15u8, 0u8, raining, thundering, time)
+    lp_ensure_radius(mut l, world, center, radius_xz, radius_y)
+    l
+}
+
+// ---------------------------------------------------------------------------
+// Pose-aware collision fit check reusing `oplp_placement_fits` / `obu_shape_boxes`
+// ---------------------------------------------------------------------------
+
+priv fn lp_aabb_intersects(
+    ax0: f64, ay0: f64, az0: f64, ax1: f64, ay1: f64, az1: f64,
+    bx0: f64, by0: f64, bz0: f64, bx1: f64, by1: f64, bz1: f64,
+) -> bool {
+    ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0 && az0 < bz1 && az1 > bz0
+}
+
+/// Exact player bounding-box fit check using the actor's pose and sneaking state.
+/// Delegates standing/crouching/long-jump to `oplp_placement_fits`, and checks
+/// compact poses (swimming, fall-flying, spin-attack, sleeping, dying) against
+/// `obu_shape_boxes`.
+pub fn live_placement_fits(
+    facts: ObuFacts,
+    state: u32,
+    pos: xb_math.BlockPos,
+    px: f64,
+    py: f64,
+    pz: f64,
+    pose: i32,
+    sneaking: bool,
+) -> bool {
+    if pose == LP_POSE_CROUCHING || (pose == LP_POSE_STANDING && sneaking) {
+        return oplp_placement_fits(facts, state, pos.x, pos.y, pos.z, px, py, pz, true)
+    }
+    if pose == LP_POSE_STANDING || pose == LP_POSE_LONG_JUMPING {
+        return oplp_placement_fits(facts, state, pos.x, pos.y, pos.z, px, py, pz, false)
+    }
+    let boxes = obu_shape_boxes(facts, state)
+    if boxes.len() == 0u64 {
+        return true
+    }
+    let (half, height): (f64, f64) = if pose == LP_POSE_SLEEPING || pose == LP_POSE_DYING {
+        (0.1f64, 0.2f64)
+    } else {
+        (0.3f64, 0.6f64)
+    }
+    let ex0 = px - half
+    let ey0 = py
+    let ez0 = pz - half
+    let ex1 = px + half
+    let ey1 = py + height
+    let ez1 = pz + half
+    let bx = pos.x.to_f64()
+    let by = pos.y.to_f64()
+    let bz = pos.z.to_f64()
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        if lp_aabb_intersects(
+            bx + b.min_x, by + b.min_y, bz + b.min_z,
+            bx + b.max_x, by + b.max_y, bz + b.max_z,
+            ex0, ey0, ez0, ex1, ey1, ez1,
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Read-only query helpers (for borrowed `WorldMap` callers)
+// ---------------------------------------------------------------------------
+
+pub fn live_can_survive_state(
+    world: xb_world_core.WorldMap,
+    facts: ObuFacts,
+    pos: xb_math.BlockPos,
+    state: u32,
+    dim_name: str,
+    time: i64,
+    seed: i64,
+    raining: bool,
+    thundering: bool,
+) -> bool {
+    let l = lp_snapshot_query_level(world, pos, LP_QUERY_RADIUS_XZ, LP_QUERY_RADIUS_Y, dim_name, time, seed, raining, thundering)
+    oplp_can_survive_state(facts, l, state, pos.x, pos.y, pos.z)
+}
+
+/// Checks and computes a same-block click merge (slabs, candles, pickles, eggs,
+/// snow layers, leaf litter, pink petals, wildflowers, multiface) using `oplp_*`.
+pub fn live_try_merge_clicked(
+    world: xb_world_core.WorldMap,
+    facts: ObuFacts,
+    clicked_pos: xb_math.BlockPos,
+    clicked_state: u32,
+    place_state: u32,
+    face: i32,
+    cursor_y: f32,
+    yaw: f32,
+    pitch: f32,
+    sneaking: bool,
+    dim_name: str,
+    time: i64,
+    seed: i64,
+    raining: bool,
+    thundering: bool,
+) -> (bool, u32) {
+    if obu_is_air(facts, clicked_state) || obu_is_air(facts, place_state) {
+        return (false, 0u32)
+    }
+    let cname = obu_state_name(facts, clicked_state)
+    let pname = obu_state_name(facts, place_state)
+    if cname != pname || cname == "minecraft:scaffolding" {
+        return (false, 0u32)
+    }
+    let item_name = match oplp_block_item(facts, cname) {
+        .Some(it) => it,
+        .None => return (false, 0u32),
+    }
+    if !oplp_can_be_replaced(facts, clicked_state, item_name, true, face, cursor_y.to_f64(), sneaking) {
+        return (false, 0u32)
+    }
+    let l = lp_snapshot_query_level(world, clicked_pos, 1i32, 1i32, dim_name, time, seed, raining, thundering)
+    l.set_raw(clicked_pos.x, clicked_pos.y, clicked_pos.z, clicked_state)
+    let ctx = OplpCtx {
+        px: clicked_pos.x,
+        py: clicked_pos.y,
+        pz: clicked_pos.z,
+        hx: clicked_pos.x,
+        hy: clicked_pos.y,
+        hz: clicked_pos.z,
+        replacing: true,
+        face,
+        cur_x: 0.5f64,
+        cur_y: cursor_y.to_f64(),
+        cur_z: 0.5f64,
+        yaw,
+        x_rot: pitch,
+        secondary: sneaking,
+        block_name: cname,
+        item_name,
+    }
+    match oplp_state_for_placement(mut l, facts, ctx) {
+        .Some(ns) => if ns != clicked_state { (true, ns) } else { (false, 0u32) },
+        .None => (false, 0u32),
+    }
+}
+
+/// Computes the exact placement state and optional second-part position/state
+/// (doors, beds, double-high plants) via `oplp_get_placement_state`.
+pub fn live_build_placed_state(
+    world: xb_world_core.WorldMap,
+    facts: ObuFacts,
+    base_state: u32,
+    target: xb_math.BlockPos,
+    old_target_state: u32,
+    face: i32,
+    cursor_x: f32,
+    cursor_y: f32,
+    cursor_z: f32,
+    yaw: f32,
+    pitch: f32,
+    sneaking: bool,
+    replacing: bool,
+    dim_name: str,
+    time: i64,
+    seed: i64,
+    raining: bool,
+    thundering: bool,
+) -> (u32, xb_math.BlockPos, u32) {
+    if obu_is_air(facts, base_state) {
+        return (0u32, target, 0u32)
+    }
+    let bname = obu_state_name(facts, base_state)
+    let item_name = match oplp_block_item(facts, bname) {
+        .Some(it) => it,
+        .None => bname.clone(),
+    }
+    let l = lp_snapshot_query_level(world, target, LP_QUERY_RADIUS_XZ, LP_QUERY_RADIUS_Y, dim_name, time, seed, raining, thundering)
+    l.set_raw(target.x, target.y, target.z, old_target_state)
+    let (dx, dy, dz) = obu_dir_step(face)
+    let hx = if replacing { target.x } else { target.x - dx }
+    let hy = if replacing { target.y } else { target.y - dy }
+    let hz = if replacing { target.z } else { target.z - dz }
+    let ctx = OplpCtx {
+        px: target.x,
+        py: target.y,
+        pz: target.z,
+        hx,
+        hy,
+        hz,
+        replacing,
+        face,
+        cur_x: cursor_x.to_f64(),
+        cur_y: cursor_y.to_f64(),
+        cur_z: cursor_z.to_f64(),
+        yaw,
+        x_rot: pitch,
+        secondary: sneaking,
+        block_name: bname,
+        item_name,
+    }
+    let .Some(placed) = oplp_get_placement_state(mut l, facts, ctx) else {
+        return (0u32, target, 0u32)
+    }
+    let placed_name = obu_state_name(facts, placed)
+    if obu_tag_has(facts.block_tags, "minecraft:doors", placed_name, 0u32) {
+        let upper_pos = target.offset(0, 1, 0)
+        let upper = obu_with_prop(facts, placed, "half", "upper")
+        upper = oplp_waterlog(facts, l, upper, upper_pos.x, upper_pos.y, upper_pos.z)
+        return (placed, upper_pos, upper)
+    }
+    if placed_name.ends_with("_bed") {
+        let f = obu_facing_idx(facts, placed)
+        if f >= 2i32 {
+            let (fx, fy, fz) = obu_dir_step(f)
+            let head_pos = target.offset(fx, fy, fz)
+            let head_st = obu_with_prop(facts, placed, "part", "head")
+            return (placed, head_pos, head_st)
+        }
+        return (0u32, target, 0u32)
+    }
+    if oplp_is_double_high(facts, placed_name) {
+        let upper_pos = target.offset(0, 1, 0)
+        let upper = obu_with_prop(facts, obu_default_state(facts, placed_name), "half", "upper")
+        upper = oplp_waterlog(facts, l, upper, upper_pos.x, upper_pos.y, upper_pos.z)
+        return (placed, upper_pos, upper)
+    }
+    (placed, target, 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Persistent live `ObuLevel` entrypoints (for StageLive's `obu_level`)
+// ---------------------------------------------------------------------------
+
+/// Runs `oplp_plan_item_placement` -> `live_placement_fits` (pose-aware) ->
+/// `oplp_place_block_tail` directly on a caller-owned live `ObuLevel` whose
+/// `l.world` is already swapped in. Preserves persistent `bt`/`ft`, pistons,
+/// comparator outputs, and RNG across ticks.
+/// Returns `(accepted, placed_pos, placed_state, merged_existing, standing_name)`.
+pub fn live_plan_and_place_on_level(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    input: view LivePlacementInput,
+) -> (bool, xb_math.BlockPos, u32, bool, str) {
+    let block_name = if input.block_name != "" {
+        input.block_name.clone()
+    } else {
+        match oplp_block_for_item(facts, input.item_name) {
+            .Some(bn) => bn,
+            .None => return (false, input.clicked_pos, 0u32, false, ""),
+        }
+    }
+    let click = OplpClick {
+        hx: input.clicked_pos.x,
+        hy: input.clicked_pos.y,
+        hz: input.clicked_pos.z,
+        face: input.face,
+        cur_x: input.cursor_x.to_f64(),
+        cur_y: input.cursor_y.to_f64(),
+        cur_z: input.cursor_z.to_f64(),
+        inside: input.inside,
+        yaw: input.yaw,
+        x_rot: input.pitch,
+        sneak: input.sneaking,
+        item_name: input.item_name.clone(),
+        block_name: block_name.clone(),
+        can_gm: input.creative && input.op,
+    }
+    let .Some(plan) = oplp_plan_item_placement(mut l, facts, click) else {
+        return (false, input.clicked_pos, 0u32, false, block_name)
+    }
+    let placed_pos = xb_math.BlockPos.new(plan.px, plan.py, plan.pz)
+    if !live_placement_fits(
+        facts,
+        plan.state,
+        placed_pos,
+        input.player_x,
+        input.player_y,
+        input.player_z,
+        input.pose,
+        input.sneaking,
+    ) {
+        return (false, placed_pos, 0u32, false, block_name)
+    }
+    let before_target = l.get_block(plan.px, plan.py, plan.pz)
+    let merged_existing = !obu_is_air(facts, before_target)
+        && obu_state_name(facts, before_target) == obu_state_name(facts, plan.state)
+    let changes_before = l.changes.len()
+    oplp_place_block_tail(mut l, facts, plan, block_name)
+    if l.live && l.changes.len() == changes_before {
+        return (false, placed_pos, 0u32, false, block_name)
+    }
+    let final_state = l.get_block(plan.px, plan.py, plan.pz)
+    (true, placed_pos, final_state, merged_existing, block_name)
+}
+
+/// Applies a single state mutation directly on a caller-owned live `ObuLevel`
+/// via `oplp_set_block`. Returns `true` when `new_state != old_state`.
+pub fn live_set_block_on_level(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    pos: xb_math.BlockPos,
+    new_state: u32,
+    flags: u32,
+) -> bool {
+    if l.get_block(pos.x, pos.y, pos.z) == new_state {
+        return false
+    }
+    let _ = oplp_set_block(mut l, facts, pos.x, pos.y, pos.z, new_state, flags)
+    !l.changes.is_empty()
+}
+
+/// Runs the shared neighbor/indirect-shape update queue directly on a
+/// caller-owned live `ObuLevel` around `origin` (already holding its new state).
+pub fn live_propagate_on_level(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    origin: xb_math.BlockPos,
+    flags: u32,
+) {
+    let cur_state = l.get_block(origin.x, origin.y, origin.z)
+    let cur_name = obu_state_name(facts, cur_state)
+    let effective_flags = if flags == 0u32 { LP_FLAG_ALL } else { flags }
+    if (effective_flags & LP_FLAG_NEIGHBORS) != 0u32 {
+        oplp_update_neighbors_at(mut l, facts, origin.x, origin.y, origin.z, cur_name)
+        if obu_has_analog_output(facts, cur_state) {
+            let top = l.ncount == 0u32
+            if top { l.ncount = 1u32 }
+            obu_update_neighbour_for_output_signal(mut l, facts, origin.x, origin.y, origin.z, cur_state, 0u32)
+            if top { oplp_nq_run(mut l, facts) }
+        }
+    }
+    if (effective_flags & LP_FLAG_KNOWN_SHAPE) == 0u32 {
+        let nf = effective_flags & LP_FLAG_CLEAR_33
+        let top = l.ncount == 0u32
+        if top { l.ncount = 1u32 }
+        obu_update_indirect_neighbour_shapes(mut l, facts, origin.x, origin.y, origin.z, cur_state, nf, 0u32)
+        oplp_update_neighbour_shapes(mut l, facts, origin.x, origin.y, origin.z, cur_state, nf)
+        if top { oplp_nq_run(mut l, facts) }
+    }
+}
+
+pub fn lp_default_update_flags() -> u32 {
+    LP_FLAG_ALL
+}

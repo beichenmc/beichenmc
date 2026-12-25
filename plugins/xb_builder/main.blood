@@ -1,0 +1,190 @@
+/// Tier-B hot-reloadable pure-Blood MIT region editor, clipboard, brushes,
+/// pattern/mask, and undo/redo plugin (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// All strings stored into `HotPluginContext` or emitted as `PluginAction`s
+/// are heap-copied via `xb_api.own_str(...)` so unloading an old `.so` via
+/// `dlclose` never leaves dangling pointers into `.rodata`.
+namespace xb_builder
+
+pub const PLUGIN_VERSION_LABEL: str = "0.1.0"
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn is_builder_command(cmd: str) -> bool {
+    match cmd {
+        "wand" => true,
+        "pos1" => true,
+        "pos2" => true,
+        "sel" => true,
+        "size" => true,
+        "expand" => true,
+        "contract" => true,
+        "shift" => true,
+        "outset" => true,
+        "inset" => true,
+        "count" => true,
+        "distr" => true,
+        "set" => true,
+        "replace" => true,
+        "walls" => true,
+        "faces" => true,
+        "outline" => true,
+        "hollow" => true,
+        "center" => true,
+        "sphere" => true,
+        "hsphere" => true,
+        "cyl" => true,
+        "hcyl" => true,
+        "pyramid" => true,
+        "hpyramid" => true,
+        "drain" => true,
+        "extinguish" => true,
+        "removenear" => true,
+        "replacenear" => true,
+        "stack" => true,
+        "move" => true,
+        "undo" => true,
+        "redo" => true,
+        "copy" => true,
+        "cut" => true,
+        "paste" => true,
+        "rotate" => true,
+        "flip" => true,
+        "brush" => true,
+        "mask" => true,
+        "cancel" => true,
+        _ => false,
+    }
+}
+
+priv fn tokenize_args(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = raw.trim().split(" ")
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let trimmed = ctx.text_arg.trim()
+    let body = if trimmed.starts_with("//") {
+        trimmed[2u64..trimmed.len()].trim()
+    } else if trimmed.starts_with("/") {
+        trimmed[1u64..trimmed.len()].trim()
+    } else {
+        // Server's `normalize_command` strips one leading `/` from `PLAY_SB_CHAT_COMMAND`,
+        // so player `//pos1` arrives as `/pos1` and `/pos1` arrives bare as `pos1`.
+        trimmed
+    }
+    let tokens = tokenize_args(body)
+    if tokens.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let cmd = to_lower_ascii(tokens[0])
+    if !is_builder_command(cmd) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    if ctx.actor_op_level < BUILDER_OP_LEVEL {
+        reply(mut ctx, "[Builder] Permission denied: requires operator level 2.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let lower = to_lower_ascii(ctx.actor_name.trim())
+    if lower.is_empty() {
+        reply(mut ctx, "[Builder] Missing player identity.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let args: Vec<str> = Vec.with_capacity(if tokens.len() > 1u64 { tokens.len() - 1u64 } else { 0u64 })
+    for i in 1u64..tokens.len() {
+        args.push(tokens[i].clone())
+    }
+    let handled = dispatch_selection_cmd(mut ctx, lower, cmd, args.view_of())
+        || dispatch_ops_cmd(mut ctx, lower, cmd, args.view_of())
+        || dispatch_clipboard_cmd(mut ctx, lower, cmd, args.view_of())
+    if !handled {
+        ctx.handled_command = false
+        ctx.cancel_event = false
+        return xb_api.HOT_RET_ALLOW
+    }
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_interact(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.actor_op_level < BUILDER_OP_LEVEL {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let lower = to_lower_ascii(ctx.actor_name.trim())
+    if lower.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let text_l = to_lower_ascii(ctx.text_arg.trim())
+    let chan_l = to_lower_ascii(ctx.channel.trim())
+    let is_wand = text_l.contains("wooden_axe") || chan_l.contains("wooden_axe")
+    if is_wand {
+        let is_right = if text_l.contains("right") || chan_l.contains("right") {
+            true
+        } else if text_l.contains("left") || chan_l.contains("left") {
+            false
+        } else {
+            ctx.int_arg != 0i64
+        }
+        handle_wand_interact(mut ctx, lower, is_right)
+        ctx.cancel_event = true
+        return xb_api.HOT_RET_CANCEL
+    }
+    if handle_brush_interact(mut ctx, lower) {
+        ctx.cancel_event = true
+        return xb_api.HOT_RET_CANCEL
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+/// Pure, deterministic builder event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1u64
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ctx.kv.insert(xb_api.own_str("version"), xb_api.own_str(PLUGIN_VERSION_LABEL))
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_INTERACT {
+        return handle_interact(mut ctx)
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

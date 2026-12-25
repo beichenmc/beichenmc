@@ -1,0 +1,1775 @@
+/// Spear components: piercing stab, kinetic charge, reach and attack animation.
+namespace xb_server
+
+pub const SPEAR_STAB_CHARGE_TOLERANCE: i32 = 5
+pub const KINETIC_USE_DURATION: i32 = 72000
+pub const SPEAR_HIT_FEEDBACK_TICKS: i64 = 10
+
+@derive(Copy, Show)
+pub struct SpearAttackRange {
+    pub min_reach: f32,
+    pub max_reach: f32,
+    pub min_creative_reach: f32,
+    pub max_creative_reach: f32,
+    pub hitbox_margin: f32,
+    pub mob_factor: f32,
+}
+
+pub fn SpearAttackRange.default_for(interaction_range: f32) -> SpearAttackRange {
+    SpearAttackRange {
+        min_reach: 0.0f32,
+        max_reach: interaction_range,
+        min_creative_reach: 0.0f32,
+        max_creative_reach: interaction_range,
+        hitbox_margin: 0.0f32,
+        mob_factor: 1.0f32,
+    }
+}
+
+pub fn SpearAttackRange.effective_min(r: SpearAttackRange, is_player: bool, creative: bool) -> f32 {
+    if is_player {
+        if creative { r.min_creative_reach } else { r.min_reach }
+    } else {
+        r.min_reach * r.mob_factor
+    }
+}
+
+pub fn SpearAttackRange.effective_max(r: SpearAttackRange, is_player: bool, creative: bool) -> f32 {
+    if is_player {
+        if creative { r.max_creative_reach } else { r.max_reach }
+    } else {
+        r.max_reach * r.mob_factor
+    }
+}
+
+@derive(Copy, Show)
+pub struct SpearKineticCondition {
+    pub max_duration_ticks: i32,
+    pub min_speed: f32,
+    pub min_relative_speed: f32,
+}
+
+pub fn SpearKineticCondition.test(
+    c: SpearKineticCondition,
+    ticks_used: i32,
+    attacker_speed: f64,
+    relative_speed: f64,
+    entity_factor: f64,
+) -> bool {
+    ticks_used <= c.max_duration_ticks
+        && attacker_speed >= c.min_speed.to_f64() * entity_factor
+        && relative_speed >= c.min_relative_speed.to_f64() * entity_factor
+}
+
+@derive(Copy, Show)
+pub struct SpearKineticWeapon {
+    pub contact_cooldown_ticks: i32,
+    pub delay_ticks: i32,
+    pub dismount_conditions: Option<SpearKineticCondition>,
+    pub knockback_conditions: Option<SpearKineticCondition>,
+    pub damage_conditions: Option<SpearKineticCondition>,
+    pub forward_movement: f32,
+    pub damage_multiplier: f32,
+}
+
+pub fn SpearKineticWeapon.compute_damage_use_duration(k: SpearKineticWeapon) -> i32 {
+    let extra = match k.damage_conditions {
+        .Some(c) => c.max_duration_ticks,
+        .None => 0,
+    }
+    k.delay_ticks + extra
+}
+
+@derive(Copy, Show)
+pub struct SpearPiercingWeapon {
+    pub deals_knockback: bool,
+    pub dismounts: bool,
+}
+
+@derive(Copy, Show)
+pub struct SpearAttackAnimation {
+    pub kind: i32,
+    pub duration: i32,
+}
+
+pub fn SpearAttackAnimation.default() -> SpearAttackAnimation {
+    SpearAttackAnimation { kind: xb_proto.SWING_ANIMATION_WHACK, duration: 6i32 }
+}
+
+@derive(Copy, Show)
+pub struct SpearComponents {
+    pub kinetic: Option<SpearKineticWeapon>,
+    pub piercing: Option<SpearPiercingWeapon>,
+    pub attack_range: Option<SpearAttackRange>,
+    pub attack_animation: Option<SpearAttackAnimation>,
+}
+
+pub fn SpearComponents.empty() -> SpearComponents {
+    SpearComponents {
+        kinetic: .None,
+        piercing: .None,
+        attack_range: .None,
+        attack_animation: .None,
+    }
+}
+
+pub fn SpearComponents.is_kinetic(c: SpearComponents) -> bool {
+    c.kinetic.is_some()
+}
+
+pub fn SpearComponents.is_piercing(c: SpearComponents) -> bool {
+    c.piercing.is_some()
+}
+
+pub fn SpearComponents.range_with(c: SpearComponents, interaction_range: f32) -> SpearAttackRange {
+    match c.attack_range {
+        .Some(r) => r,
+        .None => SpearAttackRange.default_for(interaction_range),
+    }
+}
+
+pub fn SpearComponents.attack_animation(c: SpearComponents) -> SpearAttackAnimation {
+    match c.attack_animation {
+        .Some(a) => a,
+        .None => SpearAttackAnimation.default(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Component parsing
+// ---------------------------------------------------------------------------
+
+priv fn nbt_number_f64(tag: view xb_nbt.NbtTag) -> Option<f64> {
+    match tag {
+        .Byte(v) => .Some(v.to_f64()),
+        .Short(v) => .Some(v.to_f64()),
+        .Int(v) => .Some(v.to_f64()),
+        .Long(v) => .Some(v.to_f64()),
+        .Float(v) => .Some(v.to_f64()),
+        .Double(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn compound_f32(c: view xb_nbt.NbtCompound, key: str, fallback: f32) -> f32 {
+    if c.get_view(key) is .Some(t) {
+        if nbt_number_f64(t) is .Some(v) {
+            return v.to_f32()
+        }
+    }
+    fallback
+}
+
+priv fn compound_i32(c: view xb_nbt.NbtCompound, key: str, fallback: i32) -> i32 {
+    if c.get_view(key) is .Some(t) {
+        match t {
+            .Int(v) => return v,
+            .Long(v) => return v.to_i32(),
+            .Short(v) => return v.to_i32(),
+            .Byte(v) => return v.to_i32(),
+            _ => {}
+        }
+    }
+    fallback
+}
+
+priv fn compound_bool(c: view xb_nbt.NbtCompound, key: str, fallback: bool) -> bool {
+    if c.get_bool(key) is .Some(b) {
+        return b
+    }
+    fallback
+}
+
+priv fn parse_condition_c(c: view xb_nbt.NbtCompound) -> Option<SpearKineticCondition> {
+    let .Some(max_ticks) = c.get_int("max_duration_ticks") else { return .None }
+    .Some(SpearKineticCondition {
+        max_duration_ticks: max_ticks,
+        min_speed: compound_f32(c, "min_speed", 0.0f32),
+        min_relative_speed: compound_f32(c, "min_relative_speed", 0.0f32),
+    })
+}
+
+priv fn parse_kinetic_c(c: view xb_nbt.NbtCompound) -> Option<SpearKineticWeapon> {
+    let dismount: Option<SpearKineticCondition> = .None
+    if c.get_view("dismount_conditions") is .Some(t) {
+        match t {
+            .Compound(sc) => dismount = parse_condition_c(sc),
+            _ => {}
+        }
+    }
+    let knockback: Option<SpearKineticCondition> = .None
+    if c.get_view("knockback_conditions") is .Some(t) {
+        match t {
+            .Compound(sc) => knockback = parse_condition_c(sc),
+            _ => {}
+        }
+    }
+    let damage: Option<SpearKineticCondition> = .None
+    if c.get_view("damage_conditions") is .Some(t) {
+        match t {
+            .Compound(sc) => damage = parse_condition_c(sc),
+            _ => {}
+        }
+    }
+    .Some(SpearKineticWeapon {
+        contact_cooldown_ticks: compound_i32(c, "contact_cooldown_ticks", 10i32),
+        delay_ticks: compound_i32(c, "delay_ticks", 0i32),
+        dismount_conditions: dismount,
+        knockback_conditions: knockback,
+        damage_conditions: damage,
+        forward_movement: compound_f32(c, "forward_movement", 0.0f32),
+        damage_multiplier: compound_f32(c, "damage_multiplier", 1.0f32),
+    })
+}
+
+priv fn parse_piercing_c(c: view xb_nbt.NbtCompound) -> Option<SpearPiercingWeapon> {
+    .Some(SpearPiercingWeapon {
+        deals_knockback: compound_bool(c, "deals_knockback", true),
+        dismounts: compound_bool(c, "dismounts", false),
+    })
+}
+
+priv fn parse_range_c(c: view xb_nbt.NbtCompound) -> Option<SpearAttackRange> {
+    .Some(SpearAttackRange {
+        min_reach: compound_f32(c, "min_reach", 0.0f32),
+        max_reach: compound_f32(c, "max_reach", 3.0f32),
+        min_creative_reach: compound_f32(c, "min_creative_reach", 0.0f32),
+        max_creative_reach: compound_f32(c, "max_creative_reach", 5.0f32),
+        hitbox_margin: compound_f32(c, "hitbox_margin", 0.3f32),
+        mob_factor: compound_f32(c, "mob_factor", 1.0f32),
+    })
+}
+
+priv fn parse_animation_c(c: view xb_nbt.NbtCompound) -> Option<SpearAttackAnimation> {
+    let kind = xb_proto.SWING_ANIMATION_WHACK
+    if c.get_str("type") is .Some(t) {
+        if t == "none" {
+            kind = xb_proto.SWING_ANIMATION_NONE
+        } else if t == "stab" {
+            kind = xb_proto.SWING_ANIMATION_STAB
+        }
+    }
+    .Some(SpearAttackAnimation {
+        kind,
+        duration: compound_i32(c, "duration", xb_proto.SWING_ANIMATION_DEFAULT_DURATION),
+    })
+}
+
+priv fn parse_spear_compound(c: view xb_nbt.NbtCompound) -> SpearComponents {
+    let out = SpearComponents.empty()
+    if c.get_view("minecraft:kinetic_weapon") is .Some(t) {
+        match t {
+            .Compound(sc) => { out.kinetic = parse_kinetic_c(sc) },
+            _ => {}
+        }
+    }
+    if c.get_view("minecraft:piercing_weapon") is .Some(t) {
+        match t {
+            .Compound(sc) => { out.piercing = parse_piercing_c(sc) },
+            _ => {}
+        }
+    }
+    if c.get_view("minecraft:attack_range") is .Some(t) {
+        match t {
+            .Compound(sc) => { out.attack_range = parse_range_c(sc) },
+            _ => {}
+        }
+    }
+    if c.get_view("minecraft:attack_animation") is .Some(t) {
+        match t {
+            .Compound(sc) => { out.attack_animation = parse_animation_c(sc) },
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Parses the default components of every item once, indexed by item id.
+pub fn load_spear_components(components: [xb_nbt.NbtCompound]) -> Vec<SpearComponents> {
+    let out: Vec<SpearComponents> = Vec.with_capacity(components.len())
+    for i in 0..components.len() {
+        out.push(parse_spear_compound(components[i]))
+    }
+    out
+}
+
+/// Resolves a held stack's spear components: cached item defaults overlaid by stack patches.
+pub fn resolve_spear(srv: ServerState, stack: xb_menu.ItemStack) -> SpearComponents {
+    let idx = stack.item_id.to_u64()
+    let out = SpearComponents.empty()
+    if idx < srv.spear_components.len() {
+        out = srv.spear_components[idx]
+    }
+    if stack.components.get_view("minecraft:kinetic_weapon") is .Some(t) {
+        match t {
+            .Compound(c) => { out.kinetic = parse_kinetic_c(c) },
+            _ => { out.kinetic = .None },
+        }
+    }
+    if stack.components.get_view("minecraft:piercing_weapon") is .Some(t) {
+        match t {
+            .Compound(c) => { out.piercing = parse_piercing_c(c) },
+            _ => { out.piercing = .None },
+        }
+    }
+    if stack.components.get_view("minecraft:attack_range") is .Some(t) {
+        match t {
+            .Compound(c) => { out.attack_range = parse_range_c(c) },
+            _ => { out.attack_range = .None },
+        }
+    }
+    if stack.components.get_view("minecraft:attack_animation") is .Some(t) {
+        match t {
+            .Compound(c) => { out.attack_animation = parse_animation_c(c) },
+            _ => { out.attack_animation = .None },
+        }
+    }
+    out
+}
+
+pub fn is_piercing_weapon(srv: ServerState, stack: xb_menu.ItemStack) -> bool {
+    item_has_component(srv, stack, "minecraft:piercing_weapon")
+}
+
+pub fn is_kinetic_weapon(srv: ServerState, stack: xb_menu.ItemStack) -> bool {
+    item_has_component(srv, stack, "minecraft:kinetic_weapon")
+}
+
+pub fn minimum_attack_charge(srv: ServerState, stack: xb_menu.ItemStack) -> f32 {
+    if stack.components.get_view("minecraft:minimum_attack_charge") is .Some(t) {
+        if nbt_number_f64(t) is .Some(v) {
+            let f = v.to_f32()
+            if std.f32.is_finite(f) {
+                return xb_math.clamp_finite_f32(f, 0.0f32, 1.0f32)
+            }
+        }
+        return 0.0f32
+    }
+    if srv.item_components.get_view(stack.item_id.to_u64()) is .Some(c) {
+        if c.get_view("minecraft:minimum_attack_charge") is .Some(t) {
+            if nbt_number_f64(t) is .Some(v) {
+                return v.to_f32()
+            }
+        }
+    }
+    0.0f32
+}
+
+pub fn cannot_attack_with_item(
+    min_charge: f32,
+    attack_strength_ticks: i32,
+    tolerance: i32,
+    attack_strength_delay: f32,
+) -> bool {
+    if min_charge <= 0.0f32 {
+        return false
+    }
+    let optimistic = (attack_strength_ticks + tolerance).to_f32() / attack_strength_delay
+    optimistic < min_charge
+}
+
+pub fn attack_strength_delay(attack_speed: f64) -> f32 {
+    if attack_speed <= 0.0 {
+        return 4.0f32
+    }
+    (1.0 / attack_speed * 20.0).to_f32()
+}
+
+priv fn component_string_field(
+    srv: ServerState,
+    stack: xb_menu.ItemStack,
+    comp: str,
+    field: str,
+) -> str {
+    if stack.components.get_view(comp) is .Some(t) {
+        match t {
+            .Compound(c) => {
+                if c.get_str(field) is .Some(v) {
+                    return v
+                }
+                return ""
+            },
+            _ => return "",
+        }
+    }
+    if srv.item_components.get_view(stack.item_id.to_u64()) is .Some(c) {
+        if c.get_view(comp) is .Some(t) {
+            match t {
+                .Compound(sc) => {
+                    if sc.get_str(field) is .Some(v) {
+                        return v
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    ""
+}
+
+pub fn piercing_sound(srv: ServerState, stack: xb_menu.ItemStack, field: str) -> str {
+    component_string_field(srv, stack, "minecraft:piercing_weapon", field)
+}
+
+pub fn kinetic_sound(srv: ServerState, stack: xb_menu.ItemStack, field: str) -> str {
+    component_string_field(srv, stack, "minecraft:kinetic_weapon", field)
+}
+
+fn kinetic_use_duration(srv: ServerState, stack: xb_menu.ItemStack) -> i32 {
+    if item_component_tag(srv, stack, "minecraft:use_duration") is .Some(t) {
+        if nbt_number_f64(t) is .Some(v) {
+            return v.to_i32()
+        }
+    }
+    KINETIC_USE_DURATION
+}
+
+/// `computeDamageUseDuration` for the mob spear goal, or 0 when not a kinetic weapon.
+pub fn spear_attack_ticks(srv: ServerState, stack: xb_menu.ItemStack) -> i32 {
+    let comps = resolve_spear(srv, stack)
+    match comps.kinetic {
+        .Some(k) => k.compute_damage_use_duration(),
+        .None => 0i32,
+    }
+}
+
+priv fn clamp_spear_wear(item_damage_per_attack: i32) -> i32 {
+    if item_damage_per_attack < 1i32 { 1i32 } else { item_damage_per_attack }
+}
+
+priv fn spear_wear_amount(srv: ServerState, stack: xb_menu.ItemStack, using_this_hand: bool) -> i32 {
+    if stack.components.get_view("minecraft:weapon") is .Some(t) {
+        match t {
+            .Compound(c) => return clamp_spear_wear(compound_i32(c, "item_damage_per_attack", 1i32)),
+            _ => return 0i32,
+        }
+    }
+    if srv.item_components.get_view(stack.item_id.to_u64()) is .Some(c) {
+        if c.get_view("minecraft:weapon") is .Some(t) {
+            match t {
+                .Compound(wc) => return clamp_spear_wear(compound_i32(wc, "item_damage_per_attack", 1i32)),
+                _ => return 0i32,
+            }
+        }
+    }
+    if using_this_hand { 1i32 } else { 0i32 }
+}
+
+// ---------------------------------------------------------------------------
+// Attacker state and ray cast
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show)
+pub struct SpearAttacker {
+    pub id: i32,
+    pub conn_raw: u64,
+    pub dim: u8,
+    pub pos_x: f64,
+    pub pos_y: f64,
+    pub pos_z: f64,
+    pub eye_x: f64,
+    pub eye_y: f64,
+    pub eye_z: f64,
+    pub look_x: f64,
+    pub look_y: f64,
+    pub look_z: f64,
+    pub yaw: f32,
+    pub delta_x: f64,
+    pub delta_y: f64,
+    pub delta_z: f64,
+    pub known_x: f64,
+    pub known_y: f64,
+    pub known_z: f64,
+    pub is_player: bool,
+    pub creative: bool,
+    pub attack_damage: f32,
+    pub base_attack_damage: f32,
+    pub interaction_range: f32,
+    pub attack_knockback: f32,
+    pub comps: SpearComponents,
+    pub using_this_hand: bool,
+    pub strength_scale: f32,
+    pub hand: i32,
+}
+
+pub fn SpearAttacker.attack_range(a: SpearAttacker) -> SpearAttackRange {
+    a.comps.range_with(a.interaction_range)
+}
+
+@derive(Copy, Show)
+pub struct StabOutcome {
+    pub hit: bool,
+    pub living: bool,
+    pub knocked: bool,
+}
+
+priv fn dot3(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    ax * bx + ay * by + az * bz
+}
+
+priv fn dist_sq3(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    let dx = ax - bx
+    let dy = ay - by
+    let dz = az - bz
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn spear_block_clip(
+    srv: ServerState,
+    ax: f64,
+    ay: f64,
+    az: f64,
+    bx: f64,
+    by: f64,
+    bz: f64,
+) -> Option<(f64, f64, f64)> {
+    let dx = bx - ax
+    let dy = by - ay
+    let dz = bz - az
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+    if dist <= 1.0e-9 {
+        return .None
+    }
+    let ux = dx / dist
+    let uy = dy / dist
+    let uz = dz / dist
+    if wi_raycast_block(srv, ax, ay, az, ux, uy, uz, dist, false) is .Some(hit) {
+        let hx = hit.pos.x.to_f64() + hit.cursor_x.to_f64()
+        let hy = hit.pos.y.to_f64() + hit.cursor_y.to_f64()
+        let hz = hit.pos.z.to_f64() + hit.cursor_z.to_f64()
+        return .Some((hx, hy, hz))
+    }
+    .None
+}
+
+priv fn point_in_box(
+    px: f64,
+    py: f64,
+    pz: f64,
+    minx: f64,
+    miny: f64,
+    minz: f64,
+    maxx: f64,
+    maxy: f64,
+    maxz: f64,
+) -> bool {
+    px >= minx && px < maxx && py >= miny && py < maxy && pz >= minz && pz < maxz
+}
+
+priv fn clip_segment_box(
+    ax: f64,
+    ay: f64,
+    az: f64,
+    bx: f64,
+    by: f64,
+    bz: f64,
+    minx: f64,
+    miny: f64,
+    minz: f64,
+    maxx: f64,
+    maxy: f64,
+    maxz: f64,
+) -> Option<(f64, f64, f64)> {
+    let dx = bx - ax
+    let dy = by - ay
+    let dz = bz - az
+    let tmin = 0.0
+    let tmax = 1.0
+    if dx.abs() < 1.0e-12 {
+        if ax < minx || ax > maxx {
+            return .None
+        }
+    } else {
+        let t1 = (minx - ax) / dx
+        let t2 = (maxx - ax) / dx
+        if t1 > t2 {
+            let tmp = t1
+            t1 = t2
+            t2 = tmp
+        }
+        if t1 > tmin { tmin = t1 }
+        if t2 < tmax { tmax = t2 }
+        if tmin > tmax { return .None }
+    }
+    if dy.abs() < 1.0e-12 {
+        if ay < miny || ay > maxy {
+            return .None
+        }
+    } else {
+        let t1 = (miny - ay) / dy
+        let t2 = (maxy - ay) / dy
+        if t1 > t2 {
+            let tmp = t1
+            t1 = t2
+            t2 = tmp
+        }
+        if t1 > tmin { tmin = t1 }
+        if t2 < tmax { tmax = t2 }
+        if tmin > tmax { return .None }
+    }
+    if dz.abs() < 1.0e-12 {
+        if az < minz || az > maxz {
+            return .None
+        }
+    } else {
+        let t1 = (minz - az) / dz
+        let t2 = (maxz - az) / dz
+        if t1 > t2 {
+            let tmp = t1
+            t1 = t2
+            t2 = tmp
+        }
+        if t1 > tmin { tmin = t1 }
+        if t2 < tmax { tmax = t2 }
+        if tmin > tmax { return .None }
+    }
+    if tmin < 0.0 { tmin = 0.0 }
+    if tmax > 1.0 { tmax = 1.0 }
+    .Some((ax + dx * tmin, ay + dy * tmin, az + dz * tmin))
+}
+
+priv fn spear_hit_point(
+    srv: ServerState,
+    minx: f64,
+    miny: f64,
+    minz: f64,
+    maxx: f64,
+    maxy: f64,
+    maxz: f64,
+    margin: f64,
+    fx: f64,
+    fy: f64,
+    fz: f64,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+) -> Option<(f64, f64, f64)> {
+    if point_in_box(fx, fy, fz, minx, miny, minz, maxx, maxy, maxz) {
+        return .Some((fx, fy, fz))
+    }
+    if clip_segment_box(fx, fy, fz, tx, ty, tz, minx, miny, minz, maxx, maxy, maxz) is .Some(p) {
+        return .Some(p)
+    }
+    if margin <= 0.0 {
+        return .None
+    }
+    let .Some(outside) = clip_segment_box(
+        fx, fy, fz, tx, ty, tz,
+        minx - margin, miny - margin, minz - margin,
+        maxx + margin, maxy + margin, maxz + margin,
+    ) else { return .None }
+    let cx = (minx + maxx) * 0.5
+    let cy = (miny + maxy) * 0.5
+    let cz = (minz + maxz) * 0.5
+    let towards = (cx, cy, cz)
+    if spear_block_clip(srv, outside.0, outside.1, outside.2, cx, cy, cz) is .Some(p) {
+        towards = p
+    }
+    clip_segment_box(
+        outside.0, outside.1, outside.2,
+        towards.0, towards.1, towards.2,
+        minx, miny, minz, maxx, maxy, maxz,
+    )
+}
+
+priv fn root_vehicle(srv: ServerState, eid: i32) -> i32 {
+    let cur = eid
+    loop (steps: u32 = 0u32) {
+        if steps >= 32u32 { break }
+        let .Some(v) = srv.stage8.rider_vehicle.lookup(cur) else { break }
+        cur = v.cast_signed()
+        continue(steps + 1u32)
+    }
+    cur
+}
+
+priv fn same_vehicle(srv: ServerState, a: i32, b: i32) -> bool {
+    root_vehicle(srv, a) == root_vehicle(srv, b)
+}
+
+priv fn player_hit_eligible(srv: ServerState, att: SpearAttacker, conn_raw: u64) -> bool {
+    if conn_raw == att.conn_raw { return false }
+    let .Some(p) = srv.sessions.get_view(conn_raw) else { return false }
+    if !p.loaded || p.vitals.dead || p.vitals.gamemode == .Spectator { return false }
+    if s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw)) != att.dim { return false }
+    if att.is_player && !srv.stage7.gamerules.pvp { return false }
+    !same_vehicle(srv, att.id, p.entity_id)
+}
+priv fn mob_hit_eligible(srv: ServerState, ueid: u32) -> bool {
+    let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { return false }
+    let .Some(row) = srv.stage8.mobs.row_of(ueid) else { return false }
+    let v = srv.stage8.mobs.hot.view_of()
+    if row >= srv.stage8.mobs.hot.len() { return false }
+    if !v.alive[row] || v.hp[row] <= 0.0f32 { return false }
+    let _ = kind
+    true
+}
+
+/// Entities along the spear ray, ordered players, mobs, then other extras.
+pub fn ray_hits(srv: ServerState, att: SpearAttacker) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let reach = att.attack_range()
+    let min_r = reach.effective_min(att.is_player, att.creative).to_f64()
+    let max_r = reach.effective_max(att.is_player, att.creative).to_f64()
+    let fx = att.eye_x + att.look_x * min_r
+    let fy = att.eye_y + att.look_y * min_r
+    let fz = att.eye_z + att.look_z * min_r
+    let movement = dot3(att.delta_x, att.delta_y, att.delta_z, att.look_x, att.look_y, att.look_z)
+    let extra = if movement > 0.0 { movement } else { 0.0 }
+    let tx0 = att.eye_x + att.look_x * (max_r + extra)
+    let ty0 = att.eye_y + att.look_y * (max_r + extra)
+    let tz0 = att.eye_z + att.look_z * (max_r + extra)
+    let tx = tx0
+    let ty = ty0
+    let tz = tz0
+    if spear_block_clip(srv, att.eye_x, att.eye_y, att.eye_z, tx, ty, tz) is .Some(loc) {
+        tx = loc.0
+        ty = loc.1
+        tz = loc.2
+        if dist_sq3(att.eye_x, att.eye_y, att.eye_z, loc.0, loc.1, loc.2)
+            < dist_sq3(att.eye_x, att.eye_y, att.eye_z, fx, fy, fz)
+        {
+            return out
+        }
+    }
+    let margin = reach.hitbox_margin.to_f64()
+    let minx = std.f64.min(fx, tx) - margin - 1.0
+    let maxx = std.f64.max(fx, tx) + margin + 1.0
+    let miny = std.f64.min(fy, ty) - margin - 1.0
+    let maxy = std.f64.max(fy, ty) + margin + 1.0
+    let minz = std.f64.min(fz, tz) - margin - 1.0
+    let maxz = std.f64.max(fz, tz) + margin + 1.0
+
+    // Players first.
+    let pconns = srv.play_conns.items_view()
+    for i in 0..pconns.len() {
+        let conn = pconns[i]
+        if !player_hit_eligible(srv, att, conn) { continue }
+        let .Some(p) = srv.sessions.get_view(conn) else { continue }
+        let h = if p.sneaking { 1.5 } else { 1.8 }
+        let pminx = p.x - 0.3
+        let pminy = p.y
+        let pminz = p.z - 0.3
+        let pmaxx = p.x + 0.3
+        let pmaxy = p.y + h
+        let pmaxz = p.z + 0.3
+        if pmaxx < minx || pminx > maxx || pmaxy < miny || pminy > maxy || pmaxz < minz || pminz > maxz {
+            continue
+        }
+        if spear_hit_point(
+            srv, pminx, pminy, pminz, pmaxx, pmaxy, pmaxz, margin,
+            fx, fy, fz, tx, ty, tz,
+        ) is .Some(_) {
+            out.push(p.entity_id)
+        }
+    }
+
+    // Mobs.
+    let mob_ids: Vec<u32> = []
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        let n = srv.stage8.mobs.hot.len()
+        for i in 0..n {
+            if !v.alive[i] || v.hp[i] <= 0.0f32 { continue }
+            let eid = v.entity_id[i]
+            if eid.cast_signed() == att.id { continue }
+            if (srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8) != att.dim { continue }
+            let mx = v.x[i]
+            let mz = v.z[i]
+            if mx < minx - 2.0 || mx > maxx + 2.0 || mz < minz - 2.0 || mz > maxz + 2.0 {
+                continue
+            }
+            mob_ids.push(eid)
+        }
+    }
+    for i in 0..mob_ids.len() {
+        let ueid = mob_ids[i]
+        let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { continue }
+        if same_vehicle(srv, att.id, ueid.cast_signed()) { continue }
+        let spec = xb_mobs.mob_spec(kind)
+        let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(ueid) else { continue }
+        let hw = spec.width * 0.5
+        let bminx = mx - hw
+        let bminy = my
+        let bminz = mz - hw
+        let bmaxx = mx + hw
+        let bmaxy = my + spec.height
+        let bmaxz = mz + hw
+        if bmaxx < minx || bminx > maxx || bmaxy < miny || bminy > maxy || bmaxz < minz || bminz > maxz {
+            continue
+        }
+        if spear_hit_point(
+            srv, bminx, bminy, bminz, bmaxx, bmaxy, bmaxz, margin,
+            fx, fy, fz, tx, ty, tz,
+        ) is .Some(_) {
+            out.push(ueid.cast_signed())
+        }
+    }
+
+    // Extra entities: armor stands, end crystals, slimes.
+    let extra_ids: Vec<i32> = []
+    {
+        for i in 0..srv.stage8.extras.len() {
+            let e = srv.stage8.extras[i]
+            if !e.alive || e.dim != att.dim { continue }
+            if e.kind != S8_EXTRA_ARMOR_STAND && e.kind != S8_EXTRA_END_CRYSTAL
+                && e.kind != S8_EXTRA_SLIME && e.kind != S8_EXTRA_MAGMA_CUBE
+            {
+                continue
+            }
+            if e.entity_id == att.id || same_vehicle(srv, att.id, e.entity_id) { continue }
+            extra_ids.push(e.entity_id)
+        }
+    }
+    for i in 0..extra_ids.len() {
+        let eid = extra_ids[i]
+        let found = false
+        let ex = S8ExtraEntity {
+            entity_id: 0, kind: 0, dim: 0,
+            x: 0.0, y: 0.0, z: 0.0,
+            vx: 0.0, vy: 0.0, vz: 0.0,
+            yaw: 0.0f32, pitch: 0.0f32,
+            on_ground: false, age: 0, fuse: 0, size: 1,
+            no_ai: false, in_ground: false, alive: false,
+        }
+        for j in 0..srv.stage8.extras.len() {
+            let c = srv.stage8.extras[j]
+            if c.entity_id == eid && c.alive {
+                ex = c
+                found = true
+                break
+            }
+        }
+        if !found { continue }
+        let bb = s8_extra_aabb(ex)
+        if bb.max_x < minx || bb.min_x > maxx || bb.max_y < miny || bb.min_y > maxy
+            || bb.max_z < minz || bb.min_z > maxz
+        {
+            continue
+        }
+        if spear_hit_point(
+            srv, bb.min_x, bb.min_y, bb.min_z, bb.max_x, bb.max_y, bb.max_z, margin,
+            fx, fy, fz, tx, ty, tz,
+        ) is .Some(_) {
+            out.push(eid)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Sound and packet helpers
+// ---------------------------------------------------------------------------
+
+priv fn broadcast_spear_sound(
+    mut srv: ServerState,
+    name: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) needs { xb_net.NetTransport } {
+    if name.is_empty() {
+        return
+    }
+    broadcast_sound(mut srv, name, xb_proto.SOUND_SRC_PLAYERS, x, y, z, 1.0f32, 1.0f32, .None)
+}
+
+priv fn broadcast_swing_anim(
+    mut srv: ServerState,
+    eid: i32,
+    hand: i32,
+    anim: SpearAttackAnimation,
+    exclude_conn: Option<u64>,
+) needs { xb_net.NetTransport } {
+    let duration = modified_swing_duration_for(srv, eid, anim.duration)
+    srv.writer.clear()
+    xb_proto.SwingAnimation {
+        entity_id: eid,
+        hand,
+        animation_type: anim.kind,
+        duration,
+    }.encode(mut srv.writer)
+    match exclude_conn {
+        .Some(raw) => broadcast_except(mut srv, raw, xb_proto.PLAY_CB_SWING_ANIMATION),
+        .None => broadcast_all_play(mut srv, xb_proto.PLAY_CB_SWING_ANIMATION),
+    }
+}
+
+priv fn modified_swing_duration_for(srv: ServerState, eid: i32, base: i32) -> i32 {
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            let haste = xb_player.get_effect(s.vitals.effects, .Haste)
+            let conduit = xb_player.get_effect(s.vitals.effects, .ConduitPower)
+            let fatigue = xb_player.get_effect(s.vitals.effects, .MiningFatigue)
+            if haste.is_some() || conduit.is_some() {
+                let amp = -1i32
+                if haste is .Some(h) { amp = h.amplifier.to_i32() }
+                if conduit is .Some(c) {
+                    if c.amplifier.to_i32() > amp { amp = c.amplifier.to_i32() }
+                }
+                return base - (1 + amp)
+            } else if fatigue is .Some(f) {
+                return base + (1 + f.amplifier.to_i32()) * 2
+            }
+        }
+    }
+    base
+}
+
+priv fn broadcast_entity_event_id(
+    mut srv: ServerState,
+    eid: i32,
+    event_id: i8,
+    dim: u8,
+    x: f64,
+    z: f64,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.EntityEvent { entity_id: eid, event_id }.encode(mut srv.writer)
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let _ = dim
+    let _ = x
+    let _ = z
+    tr_broadcast_to_trackers(mut srv, eid, xb_proto.PLAY_CB_ENTITY_EVENT)
+}
+
+/// 5-tick attack-charge tolerance gate, then stab animation and sound.
+pub fn handle_stab(mut srv: ServerState, mut s: Session, conn_raw: u64) needs { xb_net.NetTransport } {
+    if !s.loaded || s.vitals.dead || s.vitals.gamemode == .Spectator {
+        return
+    }
+    let sel = xb_menu.selected_slot_index(s.inventory)
+    if sel >= s.inventory.slots.len() {
+        return
+    }
+    let stack = xb_menu.clone_stack(s.inventory.slots[sel])
+    if xb_menu.is_empty(stack) {
+        return
+    }
+    let comps = resolve_spear(srv, stack)
+    let .Some(piercing) = comps.piercing else { return }
+    let weapon = weapon_stats_of(srv, stack)
+    let attack_speed = weapon.attack_speed.to_f64()
+    let ticks = if s.ticks_since_attack > 2147483647u32 { 2147483647i32 } else { s.ticks_since_attack.to_i32() }
+    if cannot_attack_with_item(
+        minimum_attack_charge(srv, stack),
+        ticks,
+        SPEAR_STAB_CHARGE_TOLERANCE,
+        attack_strength_delay(attack_speed),
+    ) {
+        return
+    }
+    let att = player_attacker(srv, s, conn_raw, stack, comps)
+    let hits = ray_hits(srv, att)
+    let att_name_str = s.name.clone()
+    let hit_something = false
+    for i in 0..hits.len() {
+        let outcome = stab_attack(
+            mut srv, att, stack, hits[i], att.attack_damage, true,
+            piercing.deals_knockback, piercing.dismounts, conn_raw, att_name_str,
+        )
+        if outcome.hit {
+            hit_something = true
+            if att.is_player && outcome.living {
+                let wear = spear_wear_amount(srv, stack, att.using_this_hand)
+                if wear > 0 {
+                    wear_attacker_weapon(mut srv, mut s, sel, wear.to_u16())
+                }
+            }
+            if att.is_player && !s.vitals.gamemode.is_invulnerable() {
+                xb_player.add_exhaustion(mut s.vitals.food, 0.1f32)
+            }
+            if outcome.knocked && att.is_player {
+                s.vel_x = s.vel_x * 0.6
+                s.vel_z = s.vel_z * 0.6
+                s.sprinting = false
+            }
+        }
+    }
+    s.ticks_since_attack = 0u32
+    post_piercing_attack(mut srv, mut s, sel)
+    if hit_something {
+        broadcast_spear_sound(mut srv, piercing_sound(srv, stack, "hit_sound"), att.pos_x, att.pos_y, att.pos_z)
+    }
+    broadcast_spear_sound(mut srv, piercing_sound(srv, stack, "sound"), att.pos_x, att.pos_y, att.pos_z)
+    broadcast_swing_anim(mut srv, att.id, att.hand, att.comps.attack_animation(), .Some(conn_raw))
+}
+
+pub fn player_attacker(
+    srv: ServerState,
+    s: Session,
+    conn_raw: u64,
+    stack: xb_menu.ItemStack,
+    comps: SpearComponents,
+) -> SpearAttacker {
+    let weapon = weapon_stats_of(srv, stack)
+    let (lx, ly, lz) = wi_view_vector(s.yaw, s.pitch)
+    let interaction_range = attr_value_with_base(srv, s, "minecraft:entity_interaction_range", 3.0).to_f32()
+    let attack_knockback = attr_value_with_base(srv, s, "minecraft:attack_knockback", 0.0).to_f32()
+    let scale = xb_combat.attack_strength_scale(s.ticks_since_attack, weapon.attack_speed)
+    let using = s.is_using_item && s.use_item_hand == 0
+    SpearAttacker {
+        id: s.entity_id,
+        conn_raw,
+        dim: s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw)),
+        pos_x: s.x,
+        pos_y: s.y,
+        pos_z: s.z,
+        eye_x: s.x,
+        eye_y: s.y + PLAYER_EYE_HEIGHT,
+        eye_z: s.z,
+        look_x: lx,
+        look_y: ly,
+        look_z: lz,
+        yaw: s.yaw,
+        delta_x: s.vel_x,
+        delta_y: s.vel_y,
+        delta_z: s.vel_z,
+        known_x: s.vx_horiz,
+        known_y: 0.0,
+        known_z: s.vz_horiz,
+        is_player: true,
+        creative: s.vitals.gamemode == .Creative,
+        attack_damage: weapon.base_damage,
+        base_attack_damage: 1.0f32,
+        interaction_range,
+        attack_knockback,
+        comps,
+        using_this_hand: using,
+        strength_scale: scale,
+        hand: 0i32,
+    }
+}
+
+pub fn mob_attacker(
+    srv: ServerState,
+    eid: i32,
+    stack: xb_menu.ItemStack,
+    comps: SpearComponents,
+) -> Option<SpearAttacker> {
+    let ueid = eid.cast_unsigned()
+    let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { return .None }
+    let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(ueid) else { return .None }
+    let .Some(row) = srv.stage8.mobs.row_of(ueid) else { return .None }
+    let yaw = 0.0f32
+    let pitch = 0.0f32
+    let kx = 0.0
+    let ky = 0.0
+    let kz = 0.0
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        if row < srv.stage8.mobs.hot.len() {
+            yaw = v.yaw[row]
+            pitch = v.pitch[row]
+            kx = v.last_dx[row]
+            ky = v.last_dy[row]
+            kz = v.last_dz[row]
+        }
+    }
+        if srv.stage8.mobs.spear_state.lookup(ueid) is .Some(st) {
+            if st.using && st.has_aim {
+                yaw = st.aim_yaw
+                pitch = st.aim_pitch
+            }
+        }
+        let spec = xb_mobs.mob_spec(kind)
+        let (lx, ly, lz) = wi_view_vector(yaw, pitch)
+    let bonus = srv.stage8.mobs.equipment_attack.lookup(ueid) ?? 0.0f32
+    let base_dmg = spec.attack_damage
+    return .Some(SpearAttacker {
+        id: eid,
+        conn_raw: 0u64,
+        dim: srv.stage8.entity_dims.lookup(eid) ?? 0u8,
+        pos_x: mx,
+        pos_y: my,
+        pos_z: mz,
+        eye_x: mx,
+        eye_y: my + spec.height * 0.85,
+        eye_z: mz,
+        look_x: lx,
+        look_y: ly,
+        look_z: lz,
+        yaw,
+        delta_x: kx,
+        delta_y: ky,
+        delta_z: kz,
+        known_x: kx,
+        known_y: ky,
+        known_z: kz,
+        is_player: false,
+        creative: false,
+        attack_damage: base_dmg + bonus,
+        base_attack_damage: base_dmg,
+        interaction_range: 3.0f32,
+        attack_knockback: 0.0f32,
+        comps,
+        using_this_hand: true,
+        strength_scale: 1.0f32,
+        hand: 0i32,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Damage application
+// ---------------------------------------------------------------------------
+
+priv fn wear_attacker_weapon(mut srv: ServerState, mut s: Session, slot: u64, amount: u16) needs { xb_net.NetTransport } {
+    if s.vitals.gamemode.is_invulnerable() || slot >= s.inventory.slots.len() {
+        return
+    }
+    if xb_menu.is_empty(s.inventory.slots[slot]) || s.inventory.slots[slot].max_damage == 0u16 {
+        return
+    }
+    let broke = cf_damage_item_slot_session(mut srv, mut s, slot, amount)
+    let _ = xb_menu.bump_state(mut s.inventory)
+    let updated = xb_menu.clone_stack(s.inventory.slots[slot])
+    let _ = send_container_slot(mut srv, s.conn_id, s.inventory.state_id, slot.to_i16(), updated)
+    broadcast_player_equipment(mut srv, s, true)
+    if broke {
+        sync_player_attributes_if_changed(mut srv, mut s)
+    }
+}
+
+priv fn wear_target_armor(mut srv: ServerState, mut s: Session, raw_damage: f32) needs { xb_net.NetTransport } {
+    if s.vitals.gamemode != .Survival {
+        return
+    }
+    let arm_f = std.f32.max(1.0f32, xb_math.floor_f32(raw_damage / 4.0f32).to_f32())
+    let arm_dmg = if arm_f > 65535.0f32 { 65535u16 } else { arm_f.to_u16() }
+    let any = false
+    for slot in xb_menu.SLOT_ARMOR_START..=xb_menu.SLOT_ARMOR_END {
+        let as_st = s.inventory.slots[slot]
+        if !xb_menu.is_empty(as_st) && as_st.max_damage > 0u16 {
+            let _ = cf_damage_item_slot_session(mut srv, mut s, slot, arm_dmg)
+            any = true
+        }
+    }
+    if any {
+        let _ = xb_menu.bump_state(mut s.inventory)
+        for slot in xb_menu.SLOT_ARMOR_START..=xb_menu.SLOT_ARMOR_END {
+            let upd = xb_menu.clone_stack(s.inventory.slots[slot])
+            let _ = send_container_slot(mut srv, s.conn_id, s.inventory.state_id, slot.to_i16(), upd)
+        }
+        broadcast_player_equipment(mut srv, s, false)
+        sync_player_attributes_if_changed(mut srv, mut s)
+    }
+}
+
+priv fn knockback_player_velocity(
+    mut srv: ServerState,
+    amount: f32,
+    yaw: f32,
+    kb_res: f64,
+    on_ground: bool,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+) -> (f64, f64, f64) {
+    let power = amount.to_f64() * (1.0 - kb_res)
+    if power <= 0.0 {
+        return (vx, vy, vz)
+    }
+    let yaw_rad = yaw * xb_math.DEG_TO_RAD
+    let xd = xb_math.sin_f32(yaw_rad).to_f64()
+    let zd = -xb_math.cos_f32(yaw_rad).to_f64()
+    if xd * xd + zd * zd < 9.999999747378752e-6 {
+        xd = (srv.stage8.rng.next_double() - srv.stage8.rng.next_double()) * 0.01
+        zd = (srv.stage8.rng.next_double() - srv.stage8.rng.next_double()) * 0.01
+    }
+    let len = (xd * xd + zd * zd).sqrt()
+    let nx = xd / len * power
+    let nz = zd / len * power
+    let ny = if on_ground {
+        let cur_vy = if vy == 0.0 { -0.0784000015258789 } else { vy }
+        let up = cur_vy / 2.0 + power
+        if up > 0.4 { 0.4 } else { up }
+    } else {
+        vy
+    }
+    let out: (f64, f64, f64) = (vx / 2.0 - nx, ny, vz / 2.0 - nz)
+    out
+}
+
+priv fn mob_knockback_dirs(yaw: f32) -> (f64, f64) {
+    let yaw_rad = yaw * xb_math.DEG_TO_RAD
+    (-xb_math.sin_f32(yaw_rad).to_f64(), xb_math.cos_f32(yaw_rad).to_f64())
+}
+
+fn cannot_be_dismounted_target(srv: ServerState, target: i32) -> bool {
+    let _ = srv
+    // Only interaction entities carry the tag; they are not damageable here.
+    let _ = target
+    false
+}
+
+pub fn stab_attack(
+    mut srv: ServerState,
+    att: SpearAttacker,
+    stack: xb_menu.ItemStack,
+    target: i32,
+    base_damage: f32,
+    deals_damage: bool,
+    deals_knockback: bool,
+    dismounts: bool,
+    attacker_conn_raw: u64,
+    attacker_name: str,
+) -> StabOutcome needs { xb_net.NetTransport } {
+    let outcome = StabOutcome { hit: false, living: false, knocked: false }
+    let reg = srv.stage7.loot_reg.enchantments
+    let target_conn_opt = find_conn_by_entity_id(srv, target)
+    if target_conn_opt is .Some(target_conn) {
+        let .Some(tgt_s) = srv.sessions.remove(target_conn) else { return outcome }
+        if tgt_s.vitals.dead || tgt_s.vitals.gamemode == .Spectator {
+            srv.sessions.insert(target_conn, move tgt_s)
+            return outcome
+        }
+        outcome.living = true
+        let magic = weapon_damage_bonus(reg, stack, 0u8)
+        let base = if att.is_player && !att.using_this_hand {
+            base_damage * (0.2f32 + att.strength_scale * att.strength_scale * 0.8f32)
+        } else {
+            base_damage
+        }
+        let magic_boost = if att.is_player && !att.using_this_hand {
+            magic * att.strength_scale
+        } else {
+            magic
+        }
+        let total = if deals_damage { base + magic_boost } else { 0.0f32 }
+        let hurt = session_hurt_state(srv, tgt_s)
+        let armor = armor_profile_for_damage(srv, tgt_s, .Spear)
+        armor.armor_effectiveness_bonus = weapon_armor_effectiveness(reg, stack)
+        let kb_res = armor.knockback_resistance.to_f64()
+        let blocks = session_blocks_attacks(srv, tgt_s, .Spear)
+        let shield: xb_combat.ShieldContext = if session_shield_blocks(srv, tgt_s, .Spear, att.pos_x, att.pos_z) {
+            .FrontalBlock
+        } else {
+            .None
+        }
+        let res = xb_combat.apply_hurt_with_iframes_blocks(hurt, total, .Spear, armor, blocks, shield)
+        if !deals_damage {
+            res.applied = false
+        }
+        let applied = res.applied && total > 0.0f32
+        if applied || res.blocked_by_shield {
+            let tgt_name = tgt_s.name.clone()
+            let src_pos = xb_proto.WireVec3 { x: att.pos_x, y: att.pos_y, z: att.pos_z }
+            let death_msg = if attacker_name.is_empty() {
+                "$tgt_name was speared"
+            } else {
+                "$tgt_name was speared by $attacker_name"
+            }
+            apply_hurt_resolution_to_session(
+                mut srv, mut tgt_s, res, .Spear, att.id, att.id,
+                .Some(src_pos), att.yaw, death_msg,
+            )
+            if res.applied && !res.blocked_by_shield {
+                wear_target_armor(mut srv, mut tgt_s, total)
+            }
+            broadcast_sound(mut srv, "minecraft:entity.player.hurt", xb_proto.SOUND_SRC_PLAYERS, tgt_s.x, tgt_s.y, tgt_s.z, 1.0f32, 1.0f32, .None)
+            outcome.hit = true
+        }
+        if deals_knockback {
+            let old_on_ground = tgt_s.on_ground
+            let mv = knockback_player_velocity(
+                mut srv, 0.4f32, att.yaw, kb_res, old_on_ground,
+                tgt_s.vel_x, tgt_s.vel_y, tgt_s.vel_z,
+            )
+            tgt_s.vel_x = mv.0
+            tgt_s.vel_y = mv.1
+            tgt_s.vel_z = mv.2
+            send_entity_motion_all(mut srv, tgt_s.entity_id, mv.0, mv.1, mv.2)
+            let attr = att.attack_knockback / 2.0f32
+            if attr > 0.0f32 {
+                let mv2 = knockback_player_velocity(
+                    mut srv, attr, att.yaw, kb_res, old_on_ground,
+                    tgt_s.vel_x, tgt_s.vel_y, tgt_s.vel_z,
+                )
+                tgt_s.vel_x = mv2.0
+                tgt_s.vel_y = mv2.1
+                tgt_s.vel_z = mv2.2
+                send_entity_motion_all(mut srv, tgt_s.entity_id, mv2.0, mv2.1, mv2.2)
+            }
+            outcome.hit = true
+            outcome.knocked = true
+        }
+        if dismounts && srv.stage8.rider_vehicle.contains(target) && !cannot_be_dismounted_target(srv, target) {
+            let _ = s8_dismount_entity(mut srv, target, true, true)
+            outcome.hit = true
+        }
+        srv.sessions.insert(target_conn, move tgt_s)
+        return outcome
+    }
+
+    let ueid = target.cast_unsigned()
+    if srv.stage8.mobs.kind_of(ueid) is .Some(kind) {
+        outcome.living = true
+        let target_class = mob_damage_class(xb_mobs.mob_spec(kind).registry_name)
+        let magic = weapon_damage_bonus(reg, stack, target_class)
+        let base = if att.is_player && !att.using_this_hand {
+            base_damage * (0.2f32 + att.strength_scale * att.strength_scale * 0.8f32)
+        } else {
+            base_damage
+        }
+        let magic_boost = if att.is_player && !att.using_this_hand {
+            magic * att.strength_scale
+        } else {
+            magic
+        }
+        let total = if deals_damage { base + magic_boost } else { 0.0f32 }
+        let pos_opt = srv.stage8.mobs.pos_of(ueid)
+        let (mx, my, mz) = match pos_opt {
+            .Some(p) => p,
+            .None => (att.pos_x, att.pos_y, att.pos_z),
+        }
+        if deals_damage && total > 0.0f32 {
+            let r = hurt_mob(mut srv, ueid, MobHit {
+                amount: total,
+                kind: .Spear,
+                attacker: att.id,
+                direct: att.id,
+                from_x: att.pos_x,
+                from_z: att.pos_z,
+            })
+            if r.applied {
+                s8_broadcast_mob_hurt(mut srv, ueid, kind, mx, my, mz, r.remaining_hp, r.died)
+                outcome.hit = true
+            }
+        }
+        if deals_knockback {
+            if srv.stage8.mobs.row_of(ueid).is_some() {
+                let (fx, fz) = mob_knockback_dirs(att.yaw)
+                srv.stage8.mobs.knockback(ueid, 0.4, fx, fz)
+                let attr = att.attack_knockback / 2.0f32
+                if attr > 0.0f32 {
+                    srv.stage8.mobs.knockback(ueid, attr.to_f64(), fx, fz)
+                }
+                outcome.hit = true
+                outcome.knocked = true
+            }
+        }
+        if dismounts && srv.stage8.rider_vehicle.contains(target) && !cannot_be_dismounted_target(srv, target) {
+            let _ = s8_dismount_entity(mut srv, target, true, true)
+            outcome.hit = true
+        }
+        return outcome
+    }
+
+    // Extra entities.
+    let idx: i64 = -1i64
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.entity_id == target && e.alive {
+            idx = i.to_i64()
+            break
+        }
+    }
+    if idx < 0i64 {
+        return outcome
+    }
+    let ex = srv.stage8.extras[idx.to_u64()]
+    if ex.kind == S8_EXTRA_SLIME || ex.kind == S8_EXTRA_MAGMA_CUBE {
+        outcome.living = true
+        if deals_damage {
+            let magic = weapon_damage_bonus(reg, stack, 0u8)
+            let base = if att.is_player && !att.using_this_hand {
+                base_damage * (0.2f32 + att.strength_scale * att.strength_scale * 0.8f32)
+            } else {
+                base_damage
+            }
+            let magic_boost = if att.is_player && !att.using_this_hand {
+                magic * att.strength_scale
+            } else {
+                magic
+            }
+            let total = base + magic_boost
+            if s8_damage_extra_entity(mut srv, target, total, .Spear, attacker_conn_raw, att.id) {
+                outcome.hit = true
+            }
+        }
+        if deals_knockback {
+            outcome.hit = true
+            outcome.knocked = true
+        }
+        return outcome
+    }
+    if ex.kind == S8_EXTRA_ARMOR_STAND {
+        outcome.living = true
+        if att.creative {
+            let e = ex
+            decor_drop_stack(mut srv, e.x, e.y + 0.5, e.z, decor_stack_from_name(mut srv, "minecraft:armor_stand"))
+            decor_remove_extra(mut srv, target)
+            outcome.hit = true
+            return outcome
+        }
+        let nbt = decor_get_nbt(srv, target)
+        let last_hit = nbt.get_long("spear_last_hit") ?? -100i64
+        let now = srv.tick.to_i64()
+        if last_hit >= 0i64 && now - last_hit <= 5i64 {
+            let e = ex
+            decor_drop_stack(mut srv, e.x, e.y + 0.5, e.z, decor_stack_from_name(mut srv, "minecraft:armor_stand"))
+            if nbt.get_compound("equipment") is .Some(eq0) {
+                let eq = xb_nbt.clone_compound(eq0)
+                let names = ["mainhand", "offhand", "feet", "legs", "chest", "head", "body"]
+                for i in 0..7u64 {
+                    if decor_nbt_item(srv, eq, names[i]) is .Some(st) {
+                        decor_drop_stack(mut srv, e.x, e.y + 0.5, e.z, st)
+                    }
+                }
+            }
+            decor_remove_extra(mut srv, target)
+        } else if !deals_knockback && !deals_damage {
+            return outcome
+        } else {
+            let upd = decor_get_nbt(srv, target)
+            upd.put_long("spear_last_hit", now)
+            decor_put_nbt(mut srv, target, upd)
+            broadcast_entity_event_id(mut srv, target, 32i8, ex.dim, ex.x, ex.z)
+        }
+        outcome.hit = true
+        if deals_knockback {
+            outcome.knocked = true
+        }
+        return outcome
+    }
+    if ex.kind == S8_EXTRA_END_CRYSTAL {
+        if deals_damage || deals_knockback {
+            let dim = ex.dim
+            let x = ex.x
+            let y = ex.y
+            let z = ex.z
+            srv.stage8.extras[idx.to_u64()].alive = false
+            let _ = srv.stage8.last_sent_extra_pos.remove(target)
+            let _ = srv.stage8.extra_meta.remove(target)
+            s8_broadcast_extra_remove(mut srv, target, dim, x, z)
+            let spear_drop_all = !srv.stage7.gamerules.block_explosion_drop_decay
+            let blast = Blast.normal(dim, x, y, z, 6.0f32)
+            blast.attacker = att.id
+            blast.drop_all = spear_drop_all
+            let _ = explode(mut srv, blast)
+            outcome.hit = true
+        }
+        return outcome
+    }
+    outcome
+}
+
+// ---------------------------------------------------------------------------
+// Kinetic charge
+// ---------------------------------------------------------------------------
+
+priv fn contact_key(attacker: i32, target: i32) -> i64 {
+    let hi = attacker.cast_unsigned().to_u64() << 32u64
+    let lo = target.cast_unsigned().to_u64()
+    (hi | lo).cast_signed()
+}
+
+priv fn remember_stabbed(mut srv: ServerState, attacker: i32, target: i32) {
+    let key = contact_key(attacker, target)
+    srv.stage8.mobs.spear_contacts.insert(key, srv.tick)
+}
+
+priv fn recently_stabbed(srv: ServerState, attacker: i32, target: i32, allowed: i32) -> bool {
+    if allowed <= 0 {
+        return false
+    }
+    let key = contact_key(attacker, target)
+    let .Some(last) = srv.stage8.mobs.spear_contacts.lookup(key) else { return false }
+    srv.tick.saturating_sub(last) < allowed.to_u64()
+}
+
+pub fn clear_contacts(mut srv: ServerState, attacker: i32) {
+    let keys = srv.stage8.mobs.spear_contacts.keys_view()
+    let hi = attacker.cast_unsigned().to_u64() << 32u64
+    let remove: Vec<i64> = []
+    for i in 0..keys.len() {
+        if (keys[i].cast_unsigned() & 0xFFFFFFFF00000000u64) == hi {
+            remove.push(keys[i])
+        }
+    }
+    for i in 0..remove.len() {
+        let _ = srv.stage8.mobs.spear_contacts.remove(remove[i])
+    }
+}
+
+priv fn living_stabbed_count(srv: ServerState, attacker: i32) -> i32 {
+    let keys = srv.stage8.mobs.spear_contacts.keys_view()
+    let hi = attacker.cast_unsigned().to_u64() << 32u64
+    let count = 0i32
+    for i in 0..keys.len() {
+        let k = keys[i].cast_unsigned()
+        if (k & 0xFFFFFFFF00000000u64) != hi { continue }
+        let target = (k & 0xFFFFFFFFu64).to_u32().cast_signed()
+        if find_conn_by_entity_id(srv, target).is_some() || srv.stage8.mobs.contains(target.cast_unsigned()) {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn target_known_speed(srv: ServerState, target: i32) -> (f64, f64, f64) {
+    if find_conn_by_entity_id(srv, target) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(p) {
+            return (p.vx_horiz, 0.0, p.vz_horiz)
+        }
+    }
+    let ueid = target.cast_unsigned()
+    if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        let v = srv.stage8.mobs.hot.view_of()
+        if row < srv.stage8.mobs.hot.len() {
+            return (v.vx[row], v.vy[row], v.vz[row])
+        }
+    }
+    (0.0, 0.0, 0.0)
+}
+
+priv fn charge_loop_player(
+    mut srv: ServerState,
+    mut s: Session,
+    att: SpearAttacker,
+    stack: xb_menu.ItemStack,
+    kinetic: SpearKineticWeapon,
+    ticks_remaining: i32,
+    sel: u64,
+    conn_raw: u64,
+    attacker_name: str,
+) -> bool needs { xb_net.NetTransport } {
+    let duration = kinetic_use_duration(srv, stack)
+    let ticks_used = duration - ticks_remaining
+    if ticks_used < kinetic.delay_ticks {
+        return false
+    }
+    ticks_used -= kinetic.delay_ticks
+    let ax = att.known_x * 20.0
+    let ay = att.known_y * 20.0
+    let az = att.known_z * 20.0
+    let attacker_speed = dot3(ax, ay, az, att.look_x, att.look_y, att.look_z)
+    let factor = 1.0f64
+    let hits = ray_hits(srv, att)
+    let affected = false
+    for i in 0..hits.len() {
+        let target = hits[i]
+        if recently_stabbed(srv, att.id, target, kinetic.contact_cooldown_ticks) {
+            continue
+        }
+        remember_stabbed(mut srv, att.id, target)
+        let ts = target_known_speed(srv, target)
+        let target_speed = dot3(ts.0 * 20.0, ts.1 * 20.0, ts.2 * 20.0, att.look_x, att.look_y, att.look_z)
+        let rel = attacker_speed - target_speed
+        let relative_speed = if rel > 0.0 { rel } else { 0.0 }
+        let dismount = false
+        if kinetic.dismount_conditions is .Some(c) {
+            dismount = c.test(ticks_used, attacker_speed, relative_speed, factor)
+        }
+        let knockback = false
+        if kinetic.knockback_conditions is .Some(c) {
+            knockback = c.test(ticks_used, attacker_speed, relative_speed, factor)
+        }
+        let damage = false
+        if kinetic.damage_conditions is .Some(c) {
+            damage = c.test(ticks_used, attacker_speed, relative_speed, factor)
+        }
+        if !(dismount || knockback || damage) {
+            continue
+        }
+        let bonus = (relative_speed * kinetic.damage_multiplier.to_f64()).floor().to_f32()
+        let dmg = att.base_attack_damage + bonus
+        let outcome = stab_attack(
+            mut srv, att, stack, target, dmg, damage, knockback, dismount, conn_raw, attacker_name,
+        )
+        if outcome.hit {
+            affected = true
+            if outcome.living {
+                let wear = spear_wear_amount(srv, stack, att.using_this_hand)
+                if wear > 0 {
+                    wear_attacker_weapon(mut srv, mut s, sel, wear.to_u16())
+                }
+            }
+            if !s.vitals.gamemode.is_invulnerable() {
+                xb_player.add_exhaustion(mut s.vitals.food, 0.1f32)
+            }
+            if outcome.knocked {
+                s.vel_x = s.vel_x * 0.6
+                s.vel_z = s.vel_z * 0.6
+                s.sprinting = false
+            }
+        }
+    }
+    affected
+}
+
+/// Player use-tick of a held kinetic spear: `ItemStack.onUseTick`.
+pub fn charge_player_tick(
+    mut srv: ServerState,
+    mut s: Session,
+    conn_raw: u64,
+    ticks_remaining: i32,
+) needs { xb_net.NetTransport } {
+    if !s.loaded || s.vitals.dead || s.vitals.gamemode == .Spectator {
+        return
+    }
+    let hand = s.use_item_hand
+    let slot = if hand == 1 { xb_menu.SLOT_OFFHAND } else { xb_menu.selected_slot_index(s.inventory) }
+    if slot >= s.inventory.slots.len() {
+        return
+    }
+    let stack = xb_menu.clone_stack(s.inventory.slots[slot])
+    if xb_menu.is_empty(stack) {
+        return
+    }
+    let comps = resolve_spear(srv, stack)
+    let .Some(kinetic) = comps.kinetic else { return }
+    let att = player_attacker(srv, s, conn_raw, stack, comps)
+    let name = s.name.clone()
+    let affected = charge_loop_player(
+        mut srv, mut s, att, stack, kinetic, ticks_remaining, slot, conn_raw, name,
+    )
+    if affected {
+        broadcast_entity_event_id(mut srv, att.id, 2i8, att.dim, att.pos_x, att.pos_z)
+        let count = living_stabbed_count(srv, att.id)
+        cf_spear_mobs_hit(mut srv, conn_raw, count)
+    }
+}
+
+/// Charges every mob currently using a kinetic spear.
+pub fn tick_mob_charges(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let ueids: Vec<u32> = []
+    {
+        let keys = srv.stage8.mobs.spear_state.keys_view()
+        for i in 0..keys.len() {
+            let eid = keys[i]
+            let st = srv.stage8.mobs.spear_state.lookup(eid) ?? xb_mobs.SpearMobState.new()
+            if st.using && st.ticks_used > 0 {
+                ueids.push(eid)
+            }
+        }
+    }
+    for i in 0..ueids.len() {
+        let ueid = ueids[i]
+        if !srv.stage8.mobs.contains(ueid) { continue }
+        let .Some(st) = srv.stage8.mobs.spear_state.lookup(ueid) else { continue }
+        if !st.using { continue }
+        let .Some(stack) = s7_entity_slot_stack(srv, ueid.cast_signed(), "mainhand") else { continue }
+        let comps = resolve_spear(srv, stack)
+        let .Some(kinetic) = comps.kinetic else { continue }
+        let .Some(att) = mob_attacker(srv, ueid.cast_signed(), stack, comps) else { continue }
+        let duration = kinetic_use_duration(srv, stack)
+        let elapsed = if st.ticks_used > 0 { st.ticks_used - 1 } else { 0 }
+        let ticks_remaining = duration - elapsed
+        let ticks_used_eff = duration - ticks_remaining
+        if ticks_used_eff < kinetic.delay_ticks { continue }
+        ticks_used_eff -= kinetic.delay_ticks
+        let ax = att.known_x * 20.0
+        let ay = att.known_y * 20.0
+        let az = att.known_z * 20.0
+        let attacker_speed = dot3(ax, ay, az, att.look_x, att.look_y, att.look_z)
+        let factor = 0.2f64
+        let hits = ray_hits(srv, att)
+        let affected = false
+        for h in 0..hits.len() {
+            let target = hits[h]
+            if recently_stabbed(srv, att.id, target, kinetic.contact_cooldown_ticks) {
+                continue
+            }
+            remember_stabbed(mut srv, att.id, target)
+            let ts = target_known_speed(srv, target)
+            let target_speed = dot3(ts.0 * 20.0, ts.1 * 20.0, ts.2 * 20.0, att.look_x, att.look_y, att.look_z)
+            let rel = attacker_speed - target_speed
+            let relative_speed = if rel > 0.0 { rel } else { 0.0 }
+            let dismount = false
+            if kinetic.dismount_conditions is .Some(c) {
+                dismount = c.test(ticks_used_eff, attacker_speed, relative_speed, factor)
+            }
+            let knockback = false
+            if kinetic.knockback_conditions is .Some(c) {
+                knockback = c.test(ticks_used_eff, attacker_speed, relative_speed, factor)
+            }
+            let damage = false
+            if kinetic.damage_conditions is .Some(c) {
+                damage = c.test(ticks_used_eff, attacker_speed, relative_speed, factor)
+            }
+            if !(dismount || knockback || damage) {
+                continue
+            }
+            let bonus = (relative_speed * kinetic.damage_multiplier.to_f64()).floor().to_f32()
+            let dmg = att.base_attack_damage + bonus
+            let name = s7_entity_display_name(srv, att.id)
+            let outcome = stab_attack(
+                mut srv, att, stack, target, dmg, damage, knockback, dismount, 0u64, name,
+            )
+            if outcome.hit {
+                affected = true
+            }
+        }
+        if affected {
+            broadcast_entity_event_id(mut srv, att.id, 2i8, att.dim, att.pos_x, att.pos_z)
+        }
+    }
+}
+
+/// Charge-start sound and contact-map reset for a player kinetic use.
+pub fn start_kinetic_use_player(
+    mut srv: ServerState,
+    mut s: Session,
+    hand: i32,
+    slot: u64,
+    stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    if s.is_using_item {
+        broadcast_spear_sound(mut srv, kinetic_sound(srv, stack, "sound"), s.x, s.y, s.z)
+        return
+    }
+    let dur = kinetic_use_duration(srv, stack)
+    clear_contacts(mut srv, s.entity_id)
+    s.is_using_item = true
+    s.shield_blocking = false
+    s.use_item_hand = hand
+    s.use_item_slot = slot.to_u8()
+    s.use_item_total_ticks = dur
+    s.use_item_ticks_remaining = dur
+    s.use_item_elapsed = 0
+    sync_session_to_entity_table(mut srv, s)
+    flush_player_metadata_if_dirty(mut srv, mut s)
+    broadcast_spear_sound(mut srv, kinetic_sound(srv, stack, "sound"), s.x, s.y, s.z)
+}
+
+// ---------------------------------------------------------------------------
+// Post-piercing (lunge) effects
+// ---------------------------------------------------------------------------
+
+pub fn post_piercing_attack(mut srv: ServerState, mut s: Session, sel: u64) needs { xb_net.NetTransport } {
+    if sel >= s.inventory.slots.len() {
+        return
+    }
+    let stack = xb_menu.clone_stack(s.inventory.slots[sel])
+    if xb_menu.is_empty(stack) {
+        return
+    }
+    let weapon_name = item_name_by_id(srv, stack.item_id)
+    let reg = srv.stage7.loot_reg.enchantments
+    let lunge = lunge_impulse_for(reg, stack)
+    if lunge <= 0.0f32 || !weapon_name.ends_with("_spear") {
+        return
+    }
+    let yaw_rad = s.yaw * xb_math.DEG_TO_RAD
+    let lx = -xb_math.sin_f32(yaw_rad).to_f64() * lunge.to_f64()
+    let lz = xb_math.cos_f32(yaw_rad).to_f64() * lunge.to_f64()
+    s.vel_x += lx
+    s.vel_z += lz
+    let lunge_vy = if s.on_ground && s.vel_y == 0.0 { -0.0784000015258789 } else { s.vel_y }
+    srv.writer.clear()
+    xb_proto.SetEntityMotion {
+        id: s.entity_id,
+        vx: s.vel_x,
+        vy: lunge_vy,
+        vz: s.vel_z,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_SET_ENTITY_MOTION)
+    xb_player.add_exhaustion(mut s.vitals.food, 4.0f32)
+    if s.vitals.gamemode == .Survival {
+        let _ = cf_damage_item_slot_session(mut srv, mut s, sel, 1u16)
+    }
+    broadcast_sound(mut srv, "minecraft:item.spear.lunge_1", xb_proto.SOUND_SRC_PLAYERS, s.x, s.y, s.z, 1.0f32, 1.0f32, .None)
+}

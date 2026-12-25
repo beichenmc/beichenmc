@@ -1,0 +1,657 @@
+/// Canonical mob natural despawn evaluation engine (`caps: []`).
+namespace xb_entity
+
+// ---------------------------------------------------------------------------
+// despawn
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct OsdPos {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+priv struct OsdMob {
+    type_name: str,
+    x: f64,
+    center_y: f64,
+    z: f64,
+    height: f32,
+    rng_state: u64,
+    no_action: i32,
+    persistence_required: bool,
+    custom_name: bool,
+    vehicle: bool,
+    leash: bool,
+    bucket: bool,
+    tick_count: i32,
+    tame: bool,
+    trusting: bool,
+    jockey: bool,
+    in_raid: bool,
+    patrolling: bool,
+    patrol_leader: bool,
+    converting: bool,
+    xp: i32,
+    carried: bool,
+    body_item: bool,
+    removed: bool,
+}
+
+@overflow(wrap)
+priv fn osd_mix64(z: u64) -> u64 {
+    let zz = z
+    zz = (zz ^ (zz >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    zz = (zz ^ (zz >> 27u64)) * 0x94D049BB133111EBu64
+    zz ^ (zz >> 31u64)
+}
+
+@overflow(wrap)
+priv fn osd_rng_next(mut mob: OsdMob) -> u64 {
+    mob.rng_state += 0x9E3779B97F4A7C15u64
+    osd_mix64(mob.rng_state)
+}
+
+@overflow(wrap)
+priv fn osd_mul128(x: u64, b: u64) -> (u64, u64) {
+    let a_lo = x & 4294967295u64
+    let a_hi = x >> 32u64
+    let b_lo = b & 4294967295u64
+    let b_hi = b >> 32u64
+    let p0 = a_lo * b_lo
+    let p1 = a_lo * b_hi
+    let p2 = a_hi * b_lo
+    let p3 = a_hi * b_hi
+    let mid = (p0 >> 32u64) + (p1 & 4294967295u64) + (p2 & 4294967295u64)
+    let low = (p0 & 4294967295u64) | (mid << 32u64)
+    let high = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid >> 32u64)
+    (low, high)
+}
+
+@overflow(wrap)
+priv fn osd_next_int_bounded(mut mob: OsdMob, bound: i32) -> i32 {
+    if bound <= 0i32 {
+        return 0i32
+    }
+    let b = bound.to_u64()
+    let x = osd_rng_next(mut mob)
+    let r0 = osd_mul128(x, b)
+    let low = r0.0
+    let high = r0.1
+    if low < b {
+        let threshold = (0u64 - b) % b
+        while low < threshold {
+            x = osd_rng_next(mut mob)
+            let r = osd_mul128(x, b)
+            low = r.0
+            high = r.1
+        }
+    }
+    high.to_i32()
+}
+
+priv fn osd_mob_height(ty: str) -> f32 {
+    if ty == "minecraft:zombie" || ty == "minecraft:zombie_villager" || ty == "minecraft:zombified_piglin"
+        || ty == "minecraft:pillager" || ty == "minecraft:vindicator" || ty == "minecraft:evoker"
+        || ty == "minecraft:witch" || ty == "minecraft:piglin" || ty == "minecraft:piglin_brute"
+        || ty == "minecraft:villager" {
+        return 1.95f32
+    }
+    if ty == "minecraft:spider" {
+        return 0.9f32
+    }
+    if ty == "minecraft:creeper" {
+        return 1.7f32
+    }
+    if ty == "minecraft:cod" {
+        return 0.3f32
+    }
+    if ty == "minecraft:axolotl" {
+        return 0.42f32
+    }
+    if ty == "minecraft:allay" {
+        return 0.6f32
+    }
+    if ty == "minecraft:bat" {
+        return 0.9f32
+    }
+    if ty == "minecraft:squid" {
+        return 0.8f32
+    }
+    if ty == "minecraft:warden" || ty == "minecraft:enderman" {
+        return 2.9f32
+    }
+    if ty == "minecraft:horse" || ty == "minecraft:zombie_horse" {
+        return 1.6f32
+    }
+    if ty == "minecraft:copper_golem" {
+        return 0.98f32
+    }
+    if ty == "minecraft:iron_golem" {
+        return 2.7f32
+    }
+    if ty == "minecraft:snow_golem" {
+        return 1.9f32
+    }
+    if ty == "minecraft:hoglin" {
+        return 1.4f32
+    }
+    if ty == "minecraft:skeleton" || ty == "minecraft:stray" {
+        return 1.99f32
+    }
+    if ty == "minecraft:ravager" {
+        return 2.2f32
+    }
+    if ty == "minecraft:wither" {
+        return 3.5f32
+    }
+    if ty == "minecraft:shulker" {
+        return 1.0f32
+    }
+    if ty == "minecraft:elder_guardian" {
+        return 1.9975f32
+    }
+    if ty == "minecraft:guardian" {
+        return 0.85f32
+    }
+    if ty == "minecraft:sulfur_cube" {
+        return 0.49f32
+    }
+    if ty == "minecraft:salmon" || ty == "minecraft:tropical_fish" {
+        return 0.4f32
+    }
+    if ty == "minecraft:pufferfish" {
+        return 0.7f32
+    }
+    if ty == "minecraft:cat" || ty == "minecraft:ocelot" || ty == "minecraft:chicken" {
+        return 0.7f32
+    }
+    if ty == "minecraft:wolf" {
+        return 0.85f32
+    }
+    if ty == "minecraft:parrot" {
+        return 0.9f32
+    }
+    if ty == "minecraft:nautilus" || ty == "minecraft:zombie_nautilus" {
+        return 0.95f32
+    }
+    if ty == "minecraft:camel_husk" {
+        return 2.375f32
+    }
+    1.95f32
+}
+
+priv fn osd_mob_allowed_peaceful(ty: str) -> bool {
+    if ty == "minecraft:blaze" || ty == "minecraft:bogged" || ty == "minecraft:breeze"
+        || ty == "minecraft:cave_spider" || ty == "minecraft:creaking" || ty == "minecraft:creeper"
+        || ty == "minecraft:drowned" || ty == "minecraft:elder_guardian" || ty == "minecraft:enderman"
+        || ty == "minecraft:endermite" || ty == "minecraft:evoker" || ty == "minecraft:frostbite"
+        || ty == "minecraft:ghast" || ty == "minecraft:giant" || ty == "minecraft:guardian"
+        || ty == "minecraft:hoglin" || ty == "minecraft:husk" || ty == "minecraft:illusioner"
+        || ty == "minecraft:magma_cube" || ty == "minecraft:parched" || ty == "minecraft:phantom"
+        || ty == "minecraft:piglin_brute" || ty == "minecraft:pillager" || ty == "minecraft:ravager"
+        || ty == "minecraft:silverfish" || ty == "minecraft:skeleton" || ty == "minecraft:slime"
+        || ty == "minecraft:spider" || ty == "minecraft:stray" || ty == "minecraft:vex"
+        || ty == "minecraft:vindicator" || ty == "minecraft:warden" || ty == "minecraft:witch"
+        || ty == "minecraft:wither" || ty == "minecraft:wither_skeleton" || ty == "minecraft:zoglin"
+        || ty == "minecraft:zombie" || ty == "minecraft:zombie_villager" || ty == "minecraft:zombified_piglin" {
+        return false
+    }
+    true
+}
+
+priv fn osd_mob_water_ambient(ty: str) -> bool {
+    ty == "minecraft:cod" || ty == "minecraft:salmon" || ty == "minecraft:tropical_fish" || ty == "minecraft:pufferfish"
+}
+
+priv fn osd_mob_is_raider(ty: str) -> bool {
+    ty == "minecraft:vindicator" || ty == "minecraft:pillager" || ty == "minecraft:evoker"
+        || ty == "minecraft:illusioner" || ty == "minecraft:witch" || ty == "minecraft:ravager"
+}
+
+priv fn osd_mob_new(ty: str, x: f64, y: f64, z: f64, seed: u64, no_action: i32, persist: bool, bucket: bool) -> OsdMob {
+    let h = osd_mob_height(ty)
+    let half = h.to_f64() / 2.0
+    OsdMob {
+        type_name: ty.clone(),
+        x,
+        center_y: y + half,
+        z,
+        height: h,
+        rng_state: seed,
+        no_action,
+        persistence_required: persist,
+        custom_name: false,
+        vehicle: false,
+        leash: false,
+        bucket,
+        tick_count: 0i32,
+        tame: false,
+        trusting: false,
+        jockey: false,
+        in_raid: false,
+        patrolling: false,
+        patrol_leader: false,
+        converting: false,
+        xp: 0i32,
+        carried: false,
+        body_item: false,
+        removed: false,
+    }
+}
+
+priv fn osd_mob_is_persistent(mob: OsdMob) -> bool {
+    if mob.persistence_required || mob.vehicle || mob.leash {
+        return true
+    }
+    if mob.in_raid && osd_mob_is_raider(mob.type_name) {
+        return true
+    }
+    if mob.bucket {
+        let ty = mob.type_name
+        if ty == "minecraft:axolotl" || ty == "minecraft:cod" || ty == "minecraft:salmon"
+            || ty == "minecraft:tropical_fish" || ty == "minecraft:pufferfish" {
+            return true
+        }
+    }
+    if mob.type_name == "minecraft:nautilus" && mob.tame {
+        return true
+    }
+    if mob.type_name == "minecraft:enderman" && mob.carried {
+        return true
+    }
+    if mob.type_name == "minecraft:sulfur_cube" && (mob.bucket || mob.body_item) {
+        return true
+    }
+    false
+}
+
+priv fn osd_mob_remove_far(mob: OsdMob, tick_count: i32, dist_sqr: f64) -> bool {
+    let ty = mob.type_name
+    if osd_mob_is_raider(ty) {
+        return !mob.in_raid && (!mob.patrolling || dist_sqr > 16384.0)
+    }
+    if ty == "minecraft:chicken" {
+        return mob.jockey
+    }
+    if ty == "minecraft:cat" {
+        return !mob.tame && tick_count > 2400
+    }
+    if ty == "minecraft:ocelot" {
+        return !mob.trusting && tick_count > 2400
+    }
+    if ty == "minecraft:axolotl" {
+        return !mob.bucket && !mob.custom_name
+    }
+    if ty == "minecraft:cod" || ty == "minecraft:salmon" || ty == "minecraft:tropical_fish"
+        || ty == "minecraft:pufferfish" {
+        return !mob.bucket && !mob.custom_name
+    }
+    if ty == "minecraft:sheep" || ty == "minecraft:cow" || ty == "minecraft:mooshroom"
+        || ty == "minecraft:pig" || ty == "minecraft:rabbit" || ty == "minecraft:wolf"
+        || ty == "minecraft:fox" || ty == "minecraft:parrot" || ty == "minecraft:goat"
+        || ty == "minecraft:frog" || ty == "minecraft:armadillo" || ty == "minecraft:turtle"
+        || ty == "minecraft:polar_bear" || ty == "minecraft:panda" {
+        return false
+    }
+    if ty == "minecraft:villager" {
+        return false
+    }
+    if ty == "minecraft:zombie_villager" {
+        return !mob.converting && mob.xp == 0i32
+    }
+    if ty == "minecraft:bee" || ty == "minecraft:sniffer" {
+        return false
+    }
+    if ty == "minecraft:iron_golem" || ty == "minecraft:snow_golem" || ty == "minecraft:copper_golem"
+        || ty == "minecraft:shulker" {
+        return false
+    }
+    if ty == "minecraft:nautilus" || ty == "minecraft:zombie_nautilus" {
+        return true
+    }
+    if ty == "minecraft:camel_husk" {
+        return true
+    }
+    if ty == "minecraft:zombie_horse" {
+        return true
+    }
+    if ty == "minecraft:wandering_trader" {
+        return false
+    }
+    if ty == "minecraft:warden" {
+        return false
+    }
+    if ty == "minecraft:allay" {
+        return false
+    }
+    if ty == "minecraft:horse" || ty == "minecraft:donkey" || ty == "minecraft:mule"
+        || ty == "minecraft:skeleton_horse" || ty == "minecraft:llama"
+        || ty == "minecraft:trader_llama" || ty == "minecraft:camel" {
+        return false
+    }
+    true
+}
+
+priv fn osd_mob_apply_state(mut mob: OsdMob, state: str) {
+    if state == "named" {
+        mob.custom_name = true
+        return
+    }
+    if state == "tagged" {
+        mob.custom_name = true
+        mob.persistence_required = true
+        return
+    }
+    if state == "leashed" {
+        mob.leash = true
+        return
+    }
+    if state == "passenger" {
+        mob.vehicle = true
+        return
+    }
+    if state == "tame" {
+        if mob.type_name == "minecraft:cat" || mob.type_name == "minecraft:wolf" {
+            mob.tame = true
+        }
+        return
+    }
+    if state == "trusting" {
+        if mob.type_name == "minecraft:ocelot" {
+            mob.trusting = true
+        }
+        return
+    }
+    if state == "jockey" {
+        if mob.type_name == "minecraft:chicken" {
+            mob.jockey = true
+        }
+        return
+    }
+    if state == "in_raid" {
+        if osd_mob_is_raider(mob.type_name) {
+            mob.in_raid = true
+        }
+        return
+    }
+    if state == "patrolling" {
+        if osd_mob_is_raider(mob.type_name) {
+            mob.patrolling = true
+        }
+        return
+    }
+    if state == "patrol_leader" {
+        if osd_mob_is_raider(mob.type_name) {
+            mob.patrol_leader = true
+            mob.patrolling = true
+        }
+        return
+    }
+    if state == "converting" {
+        if mob.type_name == "minecraft:zombie_villager" {
+            mob.converting = true
+        }
+        return
+    }
+    if state == "xp" {
+        if mob.type_name == "minecraft:zombie_villager" {
+            mob.xp = 20i32
+        }
+        return
+    }
+    if state == "carried" {
+        if mob.type_name == "minecraft:enderman" {
+            mob.carried = true
+        }
+        return
+    }
+}
+
+priv fn osd_is_pick_state(state: str) -> bool {
+    state == "gold" || state == "loved" || state == "equipped" || state == "body_item"
+}
+
+priv fn osd_mob_apply_pick(mut mob: OsdMob, state: str) {
+    let ty = mob.type_name
+    if ty == "minecraft:sulfur_cube" {
+        mob.body_item = true
+        return
+    }
+    if ty == "minecraft:piglin" || ty == "minecraft:piglin_brute" {
+        if state == "loved" || state == "equipped" || state == "body_item" {
+            mob.persistence_required = true
+        }
+        return
+    }
+    // equipment::pick_up_item equips the stack and sets persistenceRequired.
+    mob.persistence_required = true
+}
+
+priv fn osd_mob_check(mut mob: OsdMob, peaceful: bool, active_players: Vec<OsdPos>) {
+    if mob.type_name == "minecraft:wither" {
+        if peaceful {
+            mob.removed = true
+        } else {
+            mob.no_action = 0i32
+        }
+        return
+    }
+    if peaceful && !osd_mob_allowed_peaceful(mob.type_name) {
+        mob.removed = true
+        return
+    }
+    if active_players.len() == 0u64 {
+        return
+    }
+    let half = mob.height.to_f64() / 2.0
+    let feet_y = mob.center_y - half
+    let best = std.f64.INFINITY
+    let i: u64 = 0
+    while i < active_players.len() {
+        let p = active_players[i]
+        let dx = p.x - mob.x
+        let dy = p.y - feet_y
+        let dz = p.z - mob.z
+        let d = dx * dx + dy * dy + dz * dz
+        if d < best {
+            best = d
+        }
+        i += 1u64
+    }
+    let d2 = if best <= 16384.0 { best } else { std.f64.INFINITY }
+    let persist = osd_mob_is_persistent(mob)
+    let remove_far = osd_mob_remove_far(mob, mob.tick_count, d2)
+    let hard = if osd_mob_water_ambient(mob.type_name) { 64.0 } else { 128.0 }
+    let hard_sqr = hard * hard
+    if !persist && d2 > hard_sqr && remove_far {
+        mob.removed = true
+        return
+    }
+    let rolled = false
+    if !persist && mob.no_action > 600i32 {
+        if osd_next_int_bounded(mut mob, 800i32) == 0i32 {
+            rolled = true
+        }
+    }
+    if rolled && d2 > 1024.0 && remove_far {
+        mob.removed = true
+        return
+    } else if d2 < 1024.0 {
+        mob.no_action = 0i32
+    }
+}
+
+priv fn osd_despawn_run_case(c: std.json.Cursor, mut out: std.bytes.Bytes) -> Result<(), str> {
+    let peaceful = osd_req_flag(c, "peaceful")?
+    let players_c = match osd_field(c, "players") {
+        .Some(pc) => {
+            let k = try { pc.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+            if k != std.json.Kind.Array {
+                return .Err("no players")
+            }
+            pc
+        },
+        .None => return .Err("no players"),
+    }
+    let pcount: u64 = 0u64
+    loop {
+        if osd_idx(players_c, pcount).is_some() {
+            pcount += 1u64
+        } else {
+            break
+        }
+    }
+    if pcount > 4u64 {
+        return .Err("${pcount} players, 4 slots")
+    }
+    let active_players: Vec<OsdPos> = []
+    let slot: u64 = 0u64
+    while slot < 4u64 {
+        if slot < pcount {
+            let p = match osd_idx(players_c, slot) { .Some(v) => v, .None => return .Err("no players") }
+            let px = osd_req_f64(p, "x")?
+            let py = osd_req_f64(p, "y")?
+            let pz = osd_req_f64(p, "z")?
+            let spectator = osd_req_flag(p, "spectator")?
+            if !spectator {
+                active_players.push(OsdPos { x: px, y: py, z: pz })
+            }
+        }
+        slot += 1u64
+    }
+    let mobs_c = match osd_field(c, "mobs") {
+        .Some(mc) => {
+            let k = try { mc.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+            if k != std.json.Kind.Array {
+                return .Err("no mobs")
+            }
+            mc
+        },
+        .None => return .Err("no mobs"),
+    }
+    let mobs: Vec<OsdMob> = []
+    let mi: u64 = 0u64
+    loop {
+        let m_opt = osd_idx(mobs_c, mi)
+        let .Some(m) = m_opt else { break }
+        let ty = match osd_opt_str(m, "type") {
+            .Some(t) => t,
+            .None => return .Err("no type"),
+        }
+        let bucket = osd_req_flag(m, "bucket")?
+        let mx = osd_req_f64(m, "x")?
+        let my = osd_req_f64(m, "y")?
+        let mz = osd_req_f64(m, "z")?
+        let seed = match osd_opt_i64(m, "seed") {
+            .Some(v) => {
+                if v < 0i64 {
+                    return .Err("no seed")
+                }
+                v.to_u64()
+            },
+            .None => return .Err("no seed"),
+        }
+        let no_action = match osd_opt_i64(m, "no_action") {
+            .Some(v) => v.to_i32(),
+            .None => return .Err("no no_action"),
+        }
+        let persist = osd_req_flag(m, "persist")?
+        let mob = osd_mob_new(ty, mx, my, mz, seed, no_action, persist, bucket)
+        let states: Vec<str> = []
+        match osd_field(m, "states") {
+            .Some(sc) => {
+                let sk = try { sc.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+                if sk == std.json.Kind.Array {
+                    let si: u64 = 0u64
+                    loop {
+                        let se_opt = osd_idx(sc, si)
+                        let .Some(se) = se_opt else { break }
+                        if osd_jstr_val(se) is .Some(s) {
+                            states.push(s.clone())
+                        }
+                        si += 1u64
+                    }
+                }
+            },
+            .None => {},
+        }
+        let tick = match osd_opt_i64(m, "tick") {
+            .Some(v) => v.to_i32(),
+            .None => 0i32,
+        }
+        if states.len() > 0u64 || tick != 0i32 {
+            let si: u64 = 0u64
+            while si < states.len() {
+                if osd_is_pick_state(states[si]) {
+                    mob.tick_count = 0i32
+                    osd_mob_apply_pick(mut mob, states[si])
+                }
+                si += 1u64
+            }
+            mob.tick_count = tick
+            si = 0u64
+            while si < states.len() {
+                if !osd_is_pick_state(states[si]) {
+                    osd_mob_apply_state(mut mob, states[si])
+                }
+                si += 1u64
+            }
+        }
+        mobs.push(move mob)
+        mi += 1u64
+    }
+    let ticks = match osd_opt_i64(c, "ticks") {
+        .Some(v) => {
+            if v < 0i64 {
+                return .Err("no ticks")
+            }
+            v.to_u64()
+        },
+        .None => return .Err("no ticks"),
+    }
+    let t: u64 = 0u64
+    while t < ticks {
+        let i: u64 = 0u64
+        while i < mobs.len() {
+            if mobs[i].removed {
+                i += 1u64
+                continue
+            }
+            osd_mob_check(mut mobs[i], peaceful, active_players)
+            let removed = mobs[i].removed
+            out.push_str("t ${t} m ${i} ${osd_b01(removed)} ${mobs[i].no_action}\n")
+            i += 1u64
+        }
+        t += 1u64
+    }
+    .Ok(())
+}
+
+
+/// Execute all JSONL `despawn` cases and return the formatted report text (pure, zero IO).
+pub fn run_despawn_jsonl(text: str) -> str {
+    let lines = text.lines()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128u64)
+    let index: u64 = 0u64
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let line = lines[li]
+        if !line.trim().is_empty() {
+            out.push_str("case ${index}\n")
+            index += 1u64
+            let line_bytes = std.bytes.of_str(line)
+            let c = std.json.Cursor.new(line_bytes.view_of())
+            match osd_cursor_kind(c) {
+                .Err(e) => out.push_str("error ${e}\n"),
+                .Ok(_) => match osd_despawn_run_case(c, mut out) {
+                    .Ok(_) => {},
+                    .Err(e) => out.push_str("error ${e}\n"),
+                },
+            }
+        }
+        li += 1u64
+    }
+    out.to_str() ?? ""
+}

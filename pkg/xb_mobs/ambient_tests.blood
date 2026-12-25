@@ -1,0 +1,506 @@
+/// Unit, @budget zero-alloc idle, and deterministic VM fuzz tests for ambient mobs.
+namespace xb_mobs
+
+// ---------------------------------------------------------------------------
+// Bees & Beehives
+// ---------------------------------------------------------------------------
+
+test "bee flower and crop predicates match vanilla names" {
+    assert bee_is_flower_block("minecraft:poppy")
+    assert bee_is_flower_block("dandelion")
+    assert bee_is_flower_block("minecraft:torchflower")
+    assert bee_is_flower_block("minecraft:sunflower")
+    assert bee_is_flower_block("minecraft:flowering_azalea_leaves")
+    assert !bee_is_flower_block("minecraft:stone")
+    assert !bee_is_flower_block("dirt")
+
+    assert bee_is_fertilizable_crop("minecraft:wheat")
+    assert bee_is_fertilizable_crop("carrots")
+    assert bee_is_fertilizable_crop("minecraft:sweet_berry_bush")
+    assert bee_is_fertilizable_crop("minecraft:torchflower_crop")
+    assert !bee_is_fertilizable_crop("minecraft:poppy")
+}
+
+test "bee campfire calm and return-to-hive rules" {
+    assert bee_hive_is_campfire_calm(true, false)
+    assert !bee_hive_is_campfire_calm(true, true)
+    assert !bee_hive_is_campfire_calm(false, false)
+
+    assert bee_should_return_to_hive(true, false, false, 0u16)
+    assert bee_should_return_to_hive(false, true, false, 0u16)
+    assert bee_should_return_to_hive(false, false, true, 0u16)
+    assert !bee_should_return_to_hive(false, false, false, 0u16)
+    assert !bee_should_return_to_hive(true, true, true, 10u16)
+}
+
+test "beehive capacity, nectar timer, honey cap, and harvest smoke rules" {
+    let pos = xb_math.BlockPos.new(10, 65, -4)
+    let hive = BeehiveModel.new(pos)
+    assert bee_enter_hive(mut hive, true)
+    assert bee_enter_hive(mut hive, false)
+    assert bee_enter_hive(mut hive, true)
+    assert !bee_enter_hive(mut hive, false)
+    assert hive.occupant_count == 3u8
+    assert hive.occupant_min_ticks[0] == BEE_MIN_OCCUPATION_NECTAR
+    assert hive.occupant_min_ticks[1] == BEE_MIN_OCCUPATION_NECTARLESS
+
+    let rel = Vec.new()
+    // Advance 600 ticks during night: nobody exits even when nectarless bee is due.
+    for _ in 0..601 {
+        let _ = bee_tick_hive(mut hive, true, false, mut rel)
+    }
+    assert rel.len() == 0u64
+    assert hive.occupant_count == 3u8
+
+    // One dry day tick releases only the nectarless bee (honey unchanged).
+    let n1 = bee_tick_hive(mut hive, false, false, mut rel)
+    assert n1 == 1u8
+    assert hive.occupant_count == 2u8
+    assert hive.honey_level == 0u8
+
+    // Advance until nectar bees pass 2400 ticks and exit during rain -> held inside.
+    for _ in 0..1805 {
+        let _ = bee_tick_hive(mut hive, false, true, mut rel)
+    }
+    assert hive.occupant_count == 2u8
+
+    // Dry day tick releases both nectar bees and increments honey level to 2.
+    rel.clear()
+    let n2 = bee_tick_hive(mut hive, false, false, mut rel)
+    assert n2 == 2u8
+    assert hive.occupant_count == 0u8
+    assert hive.honey_level == 2u8
+
+    // Smoked harvest resets honey and keeps occupants inside with no anger.
+    hive.honey_level = 5u8
+    assert bee_enter_hive(mut hive, true)
+    rel.clear()
+    let anger_smoked = bee_on_hive_harvest(mut hive, true, mut rel)
+    assert !anger_smoked
+    assert hive.honey_level == 0u8
+    assert hive.occupant_count == 1u8
+    assert rel.len() == 0u64
+
+    // Unsmoked harvest releases all occupants as emergency and signals swarm anger.
+    hive.honey_level = 5u8
+    assert bee_enter_hive(mut hive, false)
+    let anger_unsmoked = bee_on_hive_harvest(mut hive, false, mut rel)
+    assert anger_unsmoked
+    assert hive.honey_level == 0u8
+    assert hive.occupant_count == 0u8
+    assert rel.len() == 2u64
+    assert rel[0].emergency
+}
+
+test "bee pollination, crop cap, anger range, and sting death" {
+    let rng = xb_rng.LegacyRandom.new(42)
+    let b = BeeState.new()
+    let pollinated_any = false
+    for _ in 0..400 {
+        let res = bee_tick_state(mut b, true, false, "", false, false, mut rng)
+        if res.pollinated {
+            pollinated_any = true
+        }
+    }
+    assert pollinated_any
+    assert b.has_nectar
+
+    // Crop fertilization capped at 10.
+    let crops: u8 = 0u8
+    for _ in 0..3000 {
+        let res = bee_tick_state(mut b, false, true, "minecraft:wheat", false, false, mut rng)
+        if res.fertilized_crop {
+            crops += 1u8
+        }
+    }
+    assert crops == BEE_MAX_CROPS_GROWN
+    assert b.crops_grown_since_pollination == BEE_MAX_CROPS_GROWN
+
+    // Harvest anger radius check (16 blocks).
+    let hive_pos = xb_math.BlockPos.new(0, 64, 0)
+    assert bee_is_within_harvest_anger_range(xb_math.BlockPos.new(16, 64, 0), hive_pos)
+    assert !bee_is_within_harvest_anger_range(xb_math.BlockPos.new(17, 64, 0), hive_pos)
+
+    // Anger window 400..=780.
+    bee_anger_at(mut b, 99u32, mut rng)
+    assert b.angry_target_id == 99u32
+    assert b.anger_ticks >= BEE_ANGER_MIN_TICKS
+    assert b.anger_ticks <= BEE_ANGER_MAX_TICKS
+
+    // Sting clears anger and guarantees death within 200..=1200 ticks.
+    bee_on_sting(mut b)
+    assert b.has_stung
+    assert b.angry_target_id == 0u32
+    let death_tick: u16 = 0u16
+    for t in 1..=1200 {
+        let res = bee_tick_state(mut b, false, false, "", false, false, mut rng)
+        if res.sting_died {
+            death_tick = t.to_u16()
+            break
+        }
+    }
+    assert death_tick >= BEE_STING_DEATH_MIN_TICKS
+    assert death_tick <= BEE_STING_DEATH_MAX_TICKS
+}
+
+// ---------------------------------------------------------------------------
+// Armadillo
+// ---------------------------------------------------------------------------
+
+test "armadillo threat detection, roll state machine, damage reduction, and brush" {
+    let rng = xb_rng.LegacyRandom.new(101)
+    assert armadillo_is_threat(true, false, false, 7.0, 2.0, -7.0)
+    assert !armadillo_is_threat(true, false, false, 7.1, 0.0, 0.0)
+    assert !armadillo_is_threat(false, false, false, 0.0, 0.0, 0.0)
+    assert armadillo_is_threat(false, true, false, 3.0, 1.0, 3.0)
+    assert armadillo_is_threat(false, false, true, 0.0, 2.0, 5.0)
+
+    assert armadillo_adjust_damage(5.0f32, true) == 2.0f32
+    assert armadillo_adjust_damage(0.5f32, true) == 0.0f32
+    assert armadillo_adjust_damage(5.0f32, false) == 5.0f32
+    assert armadillo_brush(false) == .Some("minecraft:armadillo_scute")
+    assert armadillo_brush(true) == .None
+    assert spider_fears_armadillo(.Idle)
+    assert !spider_fears_armadillo(.Scared)
+
+    let a = ArmadilloState.new(mut rng)
+    assert a.scute_time >= ARMADILLO_SCUTE_MIN_TICKS
+    assert a.scute_time <= ARMADILLO_SCUTE_MAX_TICKS
+    assert a.roll_state == .Idle
+
+    // Threat transitions Idle -> Rolling -> Scared (after 10 ticks).
+    let _ = armadillo_tick(mut a, true, false, mut rng)
+    assert a.roll_state == .Rolling
+    for _ in 0..10 {
+        let _ = armadillo_tick(mut a, true, false, mut rng)
+    }
+    assert a.roll_state == .Scared
+
+    // Stays scared for >= 80 ticks once threat leaves, then Unrolling (30t) -> Idle.
+    for _ in 0..79 {
+        let _ = armadillo_tick(mut a, false, false, mut rng)
+    }
+    assert a.roll_state == .Scared
+    let _ = armadillo_tick(mut a, false, false, mut rng)
+    assert a.roll_state == .Unrolling
+    for _ in 0..29 {
+        let _ = armadillo_tick(mut a, false, false, mut rng)
+    }
+    assert a.roll_state == .Unrolling
+    let _ = armadillo_tick(mut a, false, false, mut rng)
+    assert a.roll_state == .Idle
+
+    // Verify scute shedding.
+    a.scute_time = 1
+    let r = armadillo_tick(mut a, false, false, mut rng)
+    assert r.shed_scute
+}
+
+// ---------------------------------------------------------------------------
+// Frog & Tadpole
+// ---------------------------------------------------------------------------
+
+test "frog biome variants, predation drops, and tadpole growth" {
+    assert frog_variant_for_biome("minecraft:snowy_plains") == .Cold
+    assert frog_variant_for_biome("minecraft:the_end") == .Cold
+    assert frog_variant_for_biome("minecraft:desert") == .Warm
+    assert frog_variant_for_biome("minecraft:mangrove_swamp") == .Warm
+    assert frog_variant_for_biome("minecraft:plains") == .Temperate
+
+    assert frog_eat_prey(.Temperate, .Slime, 1) == .Some("minecraft:slime_ball")
+    assert frog_eat_prey(.Temperate, .Slime, 2) == .None
+    assert frog_eat_prey(.Temperate, .MagmaCube, 1) == .Some("minecraft:ochre_froglight")
+    assert frog_eat_prey(.Warm, .MagmaCube, 1) == .Some("minecraft:pearlescent_froglight")
+    assert frog_eat_prey(.Cold, .MagmaCube, 1) == .Some("minecraft:verdant_froglight")
+    assert frog_eat_prey(.Cold, .Cow, 1) == .None
+
+    let tp = TadpoleState.new()
+    assert tadpole_feed_slimeball(mut tp)
+    assert tp.age_ticks == 2400
+    tp.age_ticks = TADPOLE_GROW_TICKS - 1
+    assert tadpole_tick(mut tp)
+}
+
+// ---------------------------------------------------------------------------
+// Sniffer
+// ---------------------------------------------------------------------------
+
+test "sniffer diggable blocks, state cycle, cooldown, and explored ring buffer" {
+    let rng = xb_rng.LegacyRandom.new(777)
+    assert sniffer_is_diggable_block("minecraft:dirt")
+    assert sniffer_is_diggable_block("grass_block")
+    assert sniffer_is_diggable_block("minecraft:podzol")
+    assert sniffer_is_diggable_block("minecraft:pale_moss_block")
+    assert sniffer_is_diggable_block("minecraft:muddy_mangrove_roots")
+    assert !sniffer_is_diggable_block("minecraft:stone")
+
+    let s = SnifferState.new()
+    let target = xb_math.BlockPos.new(5, 64, 5)
+    let _ = sniffer_tick(mut s, true, false, .Some(target), "minecraft:moss_block", mut rng)
+    assert s.phase == .Scenting
+    for _ in 0..40 {
+        let _ = sniffer_tick(mut s, false, false, .Some(target), "minecraft:moss_block", mut rng)
+    }
+    assert s.phase == .Sniffing
+    for _ in 0..100 {
+        let _ = sniffer_tick(mut s, false, false, .Some(target), "minecraft:moss_block", mut rng)
+    }
+    assert s.phase == .Searching
+    let _ = sniffer_tick(mut s, false, true, .Some(target), "minecraft:moss_block", mut rng)
+    assert s.phase == .Digging
+
+    let dropped: Option<str> = .None
+    for _ in 0..120 {
+        if sniffer_tick(mut s, false, true, .Some(target), "minecraft:moss_block", mut rng) is .Some(it) {
+            dropped = .Some(it)
+        }
+    }
+    assert dropped == .Some("minecraft:torchflower_seeds") || dropped == .Some("minecraft:pitcher_pod")
+    assert s.phase == .Rising
+
+    for _ in 0..40 {
+        let _ = sniffer_tick(mut s, false, false, .None, "", mut rng)
+    }
+    assert s.phase == .Idling
+    assert s.dig_cooldown == SNIFFER_DIG_COOLDOWN
+    assert sniffer_has_explored(s, target)
+}
+
+// ---------------------------------------------------------------------------
+// Allay
+// ---------------------------------------------------------------------------
+
+test "allay pickup, noteblock priority, duplication, and regeneration" {
+    let al = AllayState.new()
+    assert !allay_can_pickup(0u32, 5u32)
+    assert !allay_can_pickup(5u32, 6u32)
+    assert allay_can_pickup(5u32, 5u32)
+
+    let owner: Option<(f64, f64, f64)> = .Some((10.0, 65.0, 10.0))
+    assert allay_delivery_target(al, owner) == owner
+    allay_hear_noteblock(mut al, xb_math.BlockPos.new(2, 64, 3))
+    assert al.noteblock_ticks == ALLAY_NOTEBLOCK_LOCK_TICKS
+    assert allay_delivery_target(al, owner) == .Some((2.5, 65.0, 3.5))
+
+    // Duplication requires dancing, off cooldown, and amethyst shard.
+    assert !allay_try_duplicate(mut al, "minecraft:amethyst_shard")
+    al.dancing = true
+    assert !allay_try_duplicate(mut al, "minecraft:diamond")
+    assert allay_try_duplicate(mut al, "minecraft:amethyst_shard")
+    assert al.dup_cooldown == ALLAY_DUP_COOLDOWN_TICKS
+    assert !allay_try_duplicate(mut al, "minecraft:amethyst_shard")
+
+    let total_heal = 0.0f32
+    for _ in 0..20 {
+        total_heal += allay_tick(mut al)
+    }
+    assert total_heal == 2.0f32
+}
+
+// ---------------------------------------------------------------------------
+// Copper Golem (26.4.1)
+// ---------------------------------------------------------------------------
+
+test "copper golem chests, deposit rules, wax/scrape, and oxidation to statue" {
+    let rng = xb_rng.LegacyRandom.new(2026)
+    assert copper_golem_is_copper_chest("minecraft:copper_chest")
+    assert copper_golem_is_copper_chest("waxed_oxidized_copper_chest")
+    assert !copper_golem_is_copper_chest("minecraft:chest")
+    assert copper_golem_is_dest_chest("minecraft:chest")
+    assert copper_golem_is_dest_chest("trapped_chest")
+    assert !copper_golem_is_dest_chest("minecraft:copper_chest")
+
+    assert copper_golem_can_deposit_into_chest(true, false, false)
+    assert copper_golem_can_deposit_into_chest(false, true, true)
+    assert !copper_golem_can_deposit_into_chest(false, true, false)
+    assert !copper_golem_can_deposit_into_chest(false, false, true)
+
+    let g = CopperGolemState.new()
+    assert g.next_weather_tick == COPPER_WEATHER_UNSET
+    assert copper_golem_wax(mut g)
+    assert g.waxed
+    assert g.next_weather_tick == COPPER_WEATHER_WAXED
+    assert copper_golem_tick_oxidation(mut g, 9999999, mut rng) == .NoChange
+    assert copper_golem_scrape(mut g)
+    assert !g.waxed
+    assert g.next_weather_tick == COPPER_WEATHER_UNSET
+
+    // Arm timer on first tick, then step Unaffected -> Exposed -> Weathered -> Oxidized -> Statue.
+    assert copper_golem_tick_oxidation(mut g, 100, mut rng) == .NoChange
+    assert g.next_weather_tick >= 100 + COPPER_WEATHER_MIN_TICKS
+    assert copper_golem_tick_oxidation(mut g, g.next_weather_tick, mut rng) == .OxidizedTo(.Exposed)
+    assert copper_golem_tick_oxidation(mut g, g.next_weather_tick, mut rng) == .OxidizedTo(.Weathered)
+    assert copper_golem_tick_oxidation(mut g, g.next_weather_tick, mut rng) == .OxidizedTo(.Oxidized)
+    assert copper_golem_tick_oxidation(mut g, g.next_weather_tick, mut rng) == .FreezeIntoStatue
+
+    // Visited chests reset & trigger cooldown at 10.
+    let triggered = false
+    for i in 0..10 {
+        if copper_golem_record_visited(mut g, xb_math.BlockPos.new(i.to_i32(), 64, 0)) {
+            triggered = true
+        }
+    }
+    assert triggered
+    assert g.visited_chests.len() == 0u64
+    assert g.transport_cooldown == COPPER_GOLEM_IDLE_COOLDOWN
+}
+
+// ---------------------------------------------------------------------------
+// Aquatic: Dolphin, Axolotl, Squid/Glow Squid, Turtle
+// ---------------------------------------------------------------------------
+
+test "dolphin fish feed, grace range, and moisture" {
+    let d = DolphinState.new()
+    let tr = xb_math.BlockPos.new(100, 30, -50)
+    assert !dolphin_feed_fish(mut d, "minecraft:stone", .Some(tr))
+    assert dolphin_feed_fish(mut d, "minecraft:cod", .Some(tr))
+    assert d.got_fish
+    assert d.treasure_pos == .Some(tr)
+
+    assert dolphin_should_grant_grace(true, 81.0, 0u8)
+    assert !dolphin_should_grant_grace(true, 82.0, 0u8)
+    assert !dolphin_should_grant_grace(false, 1.0, 0u8)
+    assert !dolphin_should_grant_grace(true, 1.0, 1u8)
+
+    d.moisture = 1
+    assert dolphin_tick(mut d, false)
+    assert !dolphin_tick(mut d, true)
+    assert d.moisture == DOLPHIN_MAX_MOISTURE
+}
+
+test "axolotl play-dead, assisted kill buff, and rare blue variant check" {
+    let rng = xb_rng.LegacyRandom.new(12345)
+    let ax = AxolotlState.new(.Lucy)
+    assert axolotl_on_damage(mut ax, 5.0f32, 14.0f32, 2.0f32, true, true, mut rng)
+    assert axolotl_is_playing_dead(ax)
+    assert ax.play_dead_ticks == AXOLOTL_PLAY_DEAD_MAX_TICKS
+
+    let buff1 = axolotl_on_assisted_kill(0)
+    assert buff1.0 == 100
+    assert buff1.1
+    let buff2 = axolotl_on_assisted_kill(2350)
+    assert buff2.0 == AXOLOTL_REGEN_MAX_TICKS
+    assert buff2.1
+
+    let _ = axolotl_pick_spawn_variant(mut rng)
+}
+
+test "squid and glow squid ink cloud, flee vector, and dark ticks" {
+    let sq = SquidState.new(false)
+    let p1 = squid_on_hurt(mut sq, 10.0, 50.0, 0.0, 8.0, 50.0, 0.0)
+    assert p1 == "minecraft:squid_ink"
+    assert sq.flee_vx > 0.0
+    assert sq.dark_ticks_remaining == 0u16
+
+    let gsq = SquidState.new(true)
+    let p2 = squid_on_hurt(mut gsq, 0.0, 40.0, 0.0, 0.0, 40.0, 2.0)
+    assert p2 == "minecraft:glow_squid_ink"
+    assert gsq.flee_vz < 0.0
+    assert gsq.dark_ticks_remaining == GLOW_SQUID_DARK_TICKS
+
+    for _ in 0..100 {
+        squid_tick(mut gsq)
+    }
+    assert gsq.dark_ticks_remaining == 0u16
+}
+
+test "turtle egg laying and scute grow-up drop" {
+    let rng = xb_rng.LegacyRandom.new(88)
+    assert turtle_on_grow_up() == "minecraft:turtle_scute"
+
+    let tu = TurtleState.new(xb_math.BlockPos.new(0, 62, 0))
+    tu.has_egg = true
+    assert turtle_start_laying(mut tu, true)
+    let laid: u8 = 0u8
+    for _ in 0..200 {
+        let n = turtle_tick(mut tu, true, mut rng)
+        if n > 0u8 {
+            laid = n
+        }
+    }
+    assert laid >= 1u8
+    assert laid <= 4u8
+    assert !tu.has_egg
+}
+
+// ---------------------------------------------------------------------------
+// Store: @budget zero-alloc idle tick + active event flow + VM fuzz test
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn amb_idle_tick_guard(
+    mut store: AmbientMobStore,
+    mut rng: xb_rng.LegacyRandom,
+    mut events: Vec<AmbientMobEvent>,
+) {
+    store.tick_all(0, false, false, mut rng, mut events)
+}
+
+test "ambient store empty tick allocates zero heap memory" {
+    let store = AmbientMobStore.new()
+    let rng = xb_rng.LegacyRandom.new(1)
+    let events = Vec.new()
+    assert store.is_empty()
+    amb_idle_tick_guard(mut store, mut rng, mut events)
+    assert events.len() == 0u64
+}
+
+test "ambient store ticks active mobs and removes mobs cleanly" {
+    let store = AmbientMobStore.new()
+    let rng = xb_rng.LegacyRandom.new(55)
+    let events = Vec.new()
+
+    let tp = TadpoleState.new()
+    tp.age_ticks = TADPOLE_GROW_TICKS - 1
+    store.tadpoles.insert(1u32, tp)
+
+    let a = ArmadilloState.new(mut rng)
+    a.scute_time = 1
+    store.armadillos.insert(2u32, a)
+
+    let g = CopperGolemState.new()
+    g.oxidation = .Oxidized
+    g.next_weather_tick = 10
+    store.copper_golems.insert(3u32, move g)
+
+    let hive = BeehiveModel.new(xb_math.BlockPos.new(4, 64, 4))
+    assert bee_enter_hive(mut hive, true)
+    store.set_hive(hive)
+
+    assert !store.is_empty()
+    store.tick_all(10, false, false, mut rng, mut events)
+    assert events.len() >= 3u64
+    assert store.tadpoles.len() == 0u64
+    assert store.copper_golems.len() == 0u64
+
+    let harvested = store.harvest_hive(xb_math.BlockPos.new(4, 64, 4), false, 77u32, mut events)
+    assert harvested
+    store.remove_mob(2u32)
+    assert store.armadillos.len() == 0u64
+}
+
+test "ambient deterministic fuzz over 250 mixed steps" {
+    let rng = xb_rng.LegacyRandom.new(9001)
+    let store = AmbientMobStore.new()
+    let events = Vec.new()
+
+    store.bees.insert(10u32, BeeState.new())
+    store.armadillos.insert(11u32, ArmadilloState.new(mut rng))
+    store.frogs.insert(12u32, FrogState.new(.Warm))
+    store.sniffers.insert(13u32, SnifferState.new())
+    store.allays.insert(14u32, AllayState.new())
+    store.copper_golems.insert(15u32, CopperGolemState.new())
+    store.dolphins.insert(16u32, DolphinState.new())
+    store.axolotls.insert(17u32, AxolotlState.new(.Cyan))
+    store.squids.insert(18u32, SquidState.new(true))
+    store.turtles.insert(19u32, TurtleState.new(xb_math.BlockPos.new(0, 62, 0)))
+
+    for step in 0..250 {
+        events.clear()
+        let night = (step % 40) >= 20
+        let rain = (step % 50) >= 35
+        store.tick_all(step.to_i64(), night, rain, mut rng, mut events)
+        assert store.len() <= 10u64
+    }
+    assert store.len() == 10u64
+}

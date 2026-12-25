@@ -1,0 +1,474 @@
+/// Unit tests, zero-alloc `@budget` guard, real `vanilla-data/` advancement loader check,
+/// and pure-Blood VM fuzz invariants for `xb_rules`.
+namespace xb_rules
+
+// ---------------------------------------------------------------------------
+// GameRules Tests
+// ---------------------------------------------------------------------------
+
+test "gamerules vanilla defaults match MC 26.4" {
+    let gr = GameRules.default()
+    assert gr.get_bool("doDaylightCycle") == .Some(true)
+    assert gr.get_bool("doWeatherCycle") == .Some(true)
+    assert gr.get_bool("doMobSpawning") == .Some(true)
+    assert gr.get_bool("doTileDrops") == .Some(true)
+    assert gr.get_bool("doEntityDrops") == .Some(true)
+    assert gr.get_bool("keepInventory") == .Some(false)
+    assert gr.get_bool("naturalRegeneration") == .Some(true)
+    assert gr.get_bool("pvp") == .Some(true)
+    assert gr.get_bool("fallDamage") == .Some(true)
+    assert gr.get_bool("fireDamage") == .Some(true)
+    assert gr.get_bool("drowningDamage") == .Some(true)
+    assert gr.get_bool("freezeDamage") == .Some(true)
+    assert gr.get_bool("doFireTick") == .Some(true)
+    assert gr.get_bool("mobGriefing") == .Some(true)
+    assert gr.get_bool("showDeathMessages") == .Some(true)
+    assert gr.get_bool("doImmediateRespawn") == .Some(false)
+    assert gr.get_int("randomTickSpeed") == .Some(3)
+    assert gr.get_int("spawnRadius") == .Some(10)
+    assert gr.get_int("maxEntityCramming") == .Some(24)
+    assert gr.get_int("playersSleepingPercentage") == .Some(100)
+    assert gr.get_int("maxCommandChainLength") == .Some(65536)
+    assert gr.get_bool("unknownRule").is_none()
+    assert gr.get_int("keepInventory").is_none()
+    assert GameRules.all_names().len() == 35
+}
+
+test "gamerules set_by_name and get_by_name handle valid and invalid inputs" {
+    let gr = GameRules.default()
+    assert gr.get_by_name("keepInventory") == .Some("false")
+    assert gr.get_by_name("randomTickSpeed") == .Some("3")
+    assert gr.get_by_name("nonExistent").is_none()
+
+    assert gr.set_by_name("keepInventory", "true") == .Ok("true")
+    assert gr.keep_inventory
+    assert gr.set_by_name("keepInventory", "maybe").is_err()
+
+    assert gr.set_by_name("playersSleepingPercentage", "50") == .Ok("50")
+    assert gr.players_sleeping_percentage == 50
+    assert gr.set_by_name("randomTickSpeed", "0") == .Ok("0")
+    assert gr.random_tick_speed == 0
+    assert gr.set_by_name("randomTickSpeed", "-1").is_err()
+    assert gr.set_by_name("spawnRadius", "not_an_int").is_err()
+    assert gr.set_by_name("noSuchRule", "true").is_err()
+}
+
+// ---------------------------------------------------------------------------
+// WorldBorder Tests & Zero-Alloc @budget Guard
+// ---------------------------------------------------------------------------
+
+test "worldborder lerp interpolation and clamping" {
+    let wb = WorldBorder.default()
+    assert wb.current_size(0) == 59999968.0
+    assert wb.damage_per_block == 0.2
+    assert wb.damage_safe_zone == 5.0
+    assert wb.warning_blocks == 5
+    assert wb.warning_time == 15
+
+    wb.set_size(100.0)
+    assert wb.current_size(0) == 100.0
+    wb.start_lerp(50.0, 100, 10)
+    assert wb.current_size(5) == 100.0
+    assert wb.current_size(10) == 100.0
+    assert wb.is_shrinking(10)
+    assert !wb.is_expanding(10)
+    assert wb.current_size(60) == 75.0
+    assert wb.current_size(110) == 50.0
+    assert !wb.is_shrinking(110)
+
+    // Mid-transition retarget starts from current interpolated size.
+    wb.start_lerp(200.0, 100, 10)
+    assert wb.current_size(60) == 150.0
+    assert wb.is_expanding(60)
+    assert wb.current_size(110) == 200.0
+
+    // Clamp to [1.0, 59_999_968.0]
+    wb.set_size(0.25)
+    assert wb.current_size(0) == 1.0
+    wb.set_size(999999999.0)
+    assert wb.current_size(0) == 59999968.0
+
+    // NaN must clamp cleanly to lower bound (never leak NaN).
+    let nan = 0.0 / 0.0
+    wb.set_size(nan)
+    assert wb.current_size(0) == WORLD_BORDER_MIN_SIZE
+    let wb_nan = WorldBorder.with_center_and_size(0.0, 0.0, nan)
+    assert wb_nan.current_size(0) == WORLD_BORDER_MIN_SIZE
+    let wb_ok = WorldBorder.with_center_and_size(0.0, 0.0, 100.0)
+    let (nx, nz) = wb_ok.clamp_inside(0, nan, nan)
+    assert nx == -50.0 && nz == -50.0
+}
+
+test "worldborder distance_outside, damage_for_pos, and clamp_inside" {
+    let wb = WorldBorder.with_center_and_size(10.0, -20.0, 100.0)
+    // Border spans x in [-40, 60], z in [-70, 30]
+    assert wb.is_inside(0, 10.0, -20.0)
+    assert wb.distance_outside(0, 60.0, -20.0) == 0.0
+    assert wb.damage_for_pos(0, 60.0, -20.0) == 0.0f32
+
+    // 4 blocks outside: inside default 5-block safe zone -> 0 damage
+    assert wb.distance_outside(0, 64.0, -20.0) == 4.0
+    assert wb.damage_for_pos(0, 64.0, -20.0) == 0.0f32
+
+    // 15 blocks outside: (15 - 5) * 0.2 = 2.0 damage
+    assert wb.distance_outside(0, 75.0, -20.0) == 15.0
+    let dmg = wb.damage_for_pos(0, 75.0, -20.0)
+    assert dmg > 1.99f32 && dmg < 2.01f32
+
+    let (cx, cz) = wb.clamp_inside(0, 100.0, -100.0)
+    assert cx == 60.0
+    assert cz == -70.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bench_border_damage_zero_alloc(wb: WorldBorder, tick: u64, x: f64, z: f64) -> f32 {
+    wb.damage_for_pos(tick, x, z)
+}
+
+test "worldborder damage_for_pos satisfies @budget(max_heap_allocs: 0)" {
+    let wb = WorldBorder.with_center_and_size(0.0, 0.0, 200.0)
+    wb.start_lerp(100.0, 1000, 0)
+    let d1 = bench_border_damage_zero_alloc(wb, 500, 0.0, 0.0)
+    let d2 = bench_border_damage_zero_alloc(wb, 500, 90.0, 0.0)
+    assert d1 == 0.0f32
+    // At tick 500 size=150 (half=75), x=90 -> dist=15, (15-5)*0.2 = 2.0
+    assert d2 > 1.99f32 && d2 < 2.01f32
+}
+
+// ---------------------------------------------------------------------------
+// Daylight Cycle, Sleep Skipping & Weather Tests
+// ---------------------------------------------------------------------------
+
+test "daylight cycle wraps at 24000 and respects do_daylight_cycle" {
+    let t = WorldTime.new(0, 23999)
+    t.tick_time(true)
+    assert t.world_age == 1
+    assert t.day_time == 0
+
+    t.tick_time(false)
+    assert t.world_age == 2
+    assert t.day_time == 0
+
+    assert !is_night(12541)
+    assert is_night(12542)
+    assert is_night(18000)
+    assert is_night(23459)
+    assert !is_night(23460)
+
+    t.day_time = 15000
+    t.skip_night_on_sleep()
+    assert t.day_time == 0
+}
+
+test "can_sleep_skip vanilla percentage edge cases" {
+    // Empty server or no sleepers never skips.
+    assert !can_sleep_skip(0, 0, 0)
+    assert !can_sleep_skip(0, 10, 0)
+    assert !can_sleep_skip(0, 10, 50)
+    // 0% -> 1 sleeper suffices.
+    assert can_sleep_skip(1, 100, 0)
+    // 50% -> ceil(online / 2).
+    assert !can_sleep_skip(1, 3, 50)
+    assert can_sleep_skip(2, 3, 50)
+    assert can_sleep_skip(2, 4, 50)
+    // 100% -> everyone must sleep.
+    assert !can_sleep_skip(3, 4, 100)
+    assert can_sleep_skip(4, 4, 100)
+    // > 100% -> never skips even when everyone sleeps.
+    assert !can_sleep_skip(4, 4, 101)
+}
+
+test "weather transitions and rain/thunder level smoothing" {
+    let rng = xb_rng.LegacyRandom.new(12345)
+    let w = WeatherState.default()
+
+    // Frozen weather cycle keeps flags steady while smoothing levels.
+    w.set_rain(5)
+    for _ in 0..10 {
+        let ev = w.tick_weather(false, mut rng)
+        assert ev == .None
+    }
+    assert w.rain_time == 5
+    assert w.rain_level > 0.09f32 && w.rain_level < 0.11f32
+    assert w.thunder_level == 0.0f32
+
+    // Transition to clear after rain_time expires.
+    w.set_rain(1)
+    let ev_clear = w.tick_weather(true, mut rng)
+    assert ev_clear == .Clear
+    assert !w.raining
+
+    // Thunder forces rain and thunder levels upward, clamped to 1.0.
+    w.set_thunder(500)
+    for _ in 0..120 {
+        let _ = w.tick_weather(true, mut rng)
+    }
+    assert w.rain_level == 1.0f32
+    assert w.thunder_level == 1.0f32
+
+    // Sleeping clears active storm when do_weather_cycle is true.
+    w.reset_on_sleep(true)
+    assert !w.raining
+    assert !w.thundering
+
+    // Deterministic replay check.
+    let r1 = xb_rng.LegacyRandom.new(999)
+    let r2 = xb_rng.LegacyRandom.new(999)
+    let a = WeatherState.default()
+    let b = WeatherState.default()
+    for _ in 0..50 {
+        let _ = a.tick_weather(true, mut r1)
+        let _ = b.tick_weather(true, mut r2)
+    }
+    assert a.rain_time == b.rain_time
+    assert a.thunder_time == b.thunder_time
+    assert a.raining == b.raining
+    assert a.thundering == b.thundering
+}
+
+// ---------------------------------------------------------------------------
+// Scoreboard, Team, Bossbar & Storage Tests
+// ---------------------------------------------------------------------------
+
+test "scoreboard operations including division and modulo by zero safety" {
+    let sb = ScoreboardSystem.new()
+    assert sb.add_objective("kills", "playerKillCount", "Kills")
+    assert !sb.add_objective("kills", "dummy", "Dup")
+    assert sb.set_display_slot(.Sidebar, "kills")
+    assert sb.get_display_slot(.Sidebar) == .Some("kills")
+
+    assert sb.set_score("kills", "alice", 10)
+    assert sb.set_score("kills", "bob", 3)
+    assert sb.set_score("kills", "zero", 0)
+
+    assert sb.add_score("kills", "alice", 5) == .Some(15)
+    assert sb.remove_score("kills", "alice", 2) == .Some(13)
+
+    assert sb.apply_operation("kills", "alice", .Div, "kills", "zero")
+    assert sb.get_score("kills", "alice") == .Some(13)
+    assert sb.apply_operation("kills", "alice", .Mod, "kills", "zero")
+    assert sb.get_score("kills", "alice") == .Some(13)
+
+    assert sb.apply_operation("kills", "alice", .Div, "kills", "bob")
+    assert sb.get_score("kills", "alice") == .Some(4)
+    assert sb.apply_operation("kills", "alice", .Mul, "kills", "bob")
+    assert sb.get_score("kills", "alice") == .Some(12)
+    assert sb.apply_operation("kills", "alice", .Swap, "kills", "bob")
+    assert sb.get_score("kills", "alice") == .Some(3)
+    assert sb.get_score("kills", "bob") == .Some(12)
+    assert sb.apply_operation("kills", "alice", .Max, "kills", "bob")
+    assert sb.get_score("kills", "alice") == .Some(12)
+    assert sb.set_score("kills", "bob", 5)
+    assert sb.apply_operation("kills", "alice", .Min, "kills", "bob")
+    assert sb.get_score("kills", "alice") == .Some(5)
+
+    assert sb.reset_score("kills", "bob")
+    assert sb.get_score("kills", "bob").is_none()
+    assert sb.remove_objective("kills")
+    assert sb.get_display_slot(.Sidebar).is_none()
+}
+
+test "teams enforce single membership per member" {
+    let sb = ScoreboardSystem.new()
+    assert sb.add_team("red")
+    assert sb.add_team("blue")
+    assert !sb.add_team("red")
+
+    assert sb.add_team_member("red", "steve")
+    assert sb.team_of("steve") == .Some("red")
+
+    assert sb.add_team_member("blue", "steve")
+    assert sb.team_of("steve") == .Some("blue")
+    let .Some(red_view) = sb.get_team_view("red") else { assert false; return }
+    assert !red_view.members.contains("steve")
+    let .Some(blue_view) = sb.get_team_view("blue") else { assert false; return }
+    assert blue_view.members.contains("steve")
+
+    assert sb.remove_team("blue")
+    assert sb.team_of("steve").is_none()
+}
+
+test "bossbars and command storage round-trip" {
+    let sb = ScoreboardSystem.new()
+    assert sb.add_bossbar("minecraft:event", "Event")
+    assert sb.set_bossbar_max("minecraft:event", 200)
+    assert sb.set_bossbar_value("minecraft:event", 250)
+    assert sb.set_bossbar_color("minecraft:event", .Red)
+    assert sb.set_bossbar_style("minecraft:event", .Notched10)
+    assert sb.set_bossbar_visible("minecraft:event", false)
+    assert sb.add_bossbar_player("minecraft:event", "alex")
+
+    let .Some(bar) = sb.get_bossbar_view("minecraft:event") else { assert false; return }
+    assert bar.value == 200
+    assert bar.max == 200
+    assert bar.color == .Red
+    assert bar.style == .Notched10
+    assert !bar.visible
+    assert bar.players.contains("alex")
+
+    assert sb.remove_bossbar_player("minecraft:event", "alex")
+    assert sb.remove_bossbar("minecraft:event")
+
+    let nbt = xb_nbt.NbtCompound.new()
+    nbt.put_int("score", 42)
+    nbt.put_str("tag", "ok")
+    sb.set_storage("minecraft:state", move nbt)
+    let .Some(loaded) = sb.get_storage("minecraft:state") else { assert false; return }
+    assert loaded.get_int("score") == .Some(42)
+    assert loaded.get_str("tag") == .Some("ok")
+    assert sb.remove_storage("minecraft:state")
+    assert sb.get_storage_view("minecraft:state").is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Advancements & Recipe Book Tests
+// ---------------------------------------------------------------------------
+
+test "advancements builtin criteria, requirements OR-group, revoke, and recipes" {
+    let reg = AdvancementRegistry.default_builtin()
+    assert reg.contains("minecraft:story/root")
+    assert reg.contains("minecraft:end/kill_dragon")
+
+    let prog = PlayerProgress.new()
+    assert !prog.is_completed("minecraft:story/mine_stone")
+    assert prog.grant_criterion(reg, "minecraft:story/mine_stone", "get_stone")
+    assert prog.is_completed("minecraft:story/mine_stone")
+    assert prog.completed_count() == 1
+
+    // OR requirement group: any one diamond armor piece completes shiny_gear.
+    assert prog.grant_criterion(reg, "minecraft:story/shiny_gear", "diamond_helmet")
+    assert prog.is_completed("minecraft:story/shiny_gear")
+    assert prog.revoke_criterion(reg, "minecraft:story/shiny_gear", "diamond_helmet")
+    assert !prog.is_completed("minecraft:story/shiny_gear")
+
+    assert prog.grant_advancement(reg, "minecraft:end/kill_dragon")
+    assert !prog.grant_advancement(reg, "minecraft:end/kill_dragon")
+    assert prog.revoke_advancement("minecraft:end/kill_dragon")
+    assert !prog.is_completed("minecraft:end/kill_dragon")
+
+    assert prog.unlock_recipe("minecraft:crafting_table")
+    assert !prog.unlock_recipe("minecraft:crafting_table")
+    assert prog.has_recipe("minecraft:crafting_table")
+    assert prog.recipe_count() == 1
+    assert prog.revoke_recipe("minecraft:crafting_table")
+    assert !prog.has_recipe("minecraft:crafting_table")
+}
+
+test "advancements load real vanilla-data/advancements/ when present" {
+    provide { std.sys.SystemFs } {
+        let root = "vanilla-data"
+        let has_dir = try {
+            std.sys.Fs.exists(std.path.join(root, "advancements/advancement/story/root.json"))?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !has_dir {
+            return
+        }
+        let reg = AdvancementRegistry.load_from_vanilla_data(root)
+        assert reg.len() > 100
+        let .Some(story_root) = reg.get_view("minecraft:story/root") else {
+            assert false
+            return
+        }
+        assert story_root.parent.is_none()
+        assert story_root.title == "advancements.story.root.title"
+        assert !story_root.criteria.is_empty()
+
+        let .Some(shiny) = reg.get_view("minecraft:story/shiny_gear") else {
+            assert false
+            return
+        }
+        assert shiny.parent == .Some("minecraft:story/mine_diamond")
+        assert shiny.criteria.len() == 4
+        assert shiny.requirements.len() == 1
+
+        let prog = PlayerProgress.new()
+        assert prog.grant_criterion(reg, "minecraft:story/shiny_gear", "diamond_boots")
+        assert prog.is_completed("minecraft:story/shiny_gear")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood VM Fuzz Test
+// ---------------------------------------------------------------------------
+
+test "fuzz xb_rules invariants (worldborder, time, weather, scoreboard)" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let wb = WorldBorder.default()
+    let t = WorldTime.default()
+    let w = WeatherState.default()
+    let rng = xb_rng.LegacyRandom.new(seed.cast_signed())
+    let sb = ScoreboardSystem.new()
+    let _ = sb.add_objective("obj", "dummy", "Obj")
+    let _ = sb.add_team("t0")
+    let _ = sb.add_team("t1")
+
+    let steps = random.uint_span(1, 24)
+    for _ in 0..steps {
+        let action = random.pick(5)
+        match action {
+            0 => {
+                let target = random.int_span(-100, 100000000).to_f64()
+                let dur = random.uint_span(0, 200)
+                let now = random.uint_span(0, 500)
+                wb.start_lerp(target, dur, now)
+                let sz = wb.current_size(now + random.uint_span(0, 250))
+                assert sz >= WORLD_BORDER_MIN_SIZE && sz <= WORLD_BORDER_MAX_SIZE
+                let px = random.int_span(-50000, 50000).to_f64()
+                let pz = random.int_span(-50000, 50000).to_f64()
+                assert wb.damage_for_pos(now, px, pz) >= 0.0f32
+                let (cx, cz) = wb.clamp_inside(now, px, pz)
+                assert wb.is_inside(now, cx, cz)
+            }
+            1 => {
+                let cycle = random.bool()
+                t.tick_time(cycle)
+                assert t.day_time >= 0 && t.day_time < TICKS_PER_DAY
+                let sleeping = random.uint_span(0, 20)
+                let online = random.uint_span(0, 20)
+                let pct = random.int_span(-10, 120).to_i32()
+                let ok = can_sleep_skip(sleeping, online, pct)
+                if pct > 100 || online == 0 || sleeping == 0 {
+                    assert !ok
+                }
+            }
+            2 => {
+                let _ = w.tick_weather(random.bool(), mut rng)
+                assert w.rain_level >= 0.0f32 && w.rain_level <= 1.0f32
+                assert w.thunder_level >= 0.0f32 && w.thunder_level <= 1.0f32
+            }
+            3 => {
+                let a = random.int_span(-1000, 1000).to_i32()
+                let b = random.int_span(-1000, 1000).to_i32()
+                let _ = sb.set_score("obj", "a", a)
+                let _ = sb.set_score("obj", "b", b)
+                let op_idx = random.pick(9)
+                let op: ScoreOp = match op_idx {
+                    0 => .Add,
+                    1 => .Sub,
+                    2 => .Mul,
+                    3 => .Div,
+                    4 => .Mod,
+                    5 => .Assign,
+                    6 => .Min,
+                    7 => .Max,
+                    _ => .Swap,
+                }
+                assert sb.apply_operation("obj", "a", op, "obj", "b")
+            }
+            _ => {
+                let team_name = if random.bool() { "t0" } else { "t1" }
+                let other_name = if team_name == "t0" { "t1" } else { "t0" }
+                let member = if random.bool() { "m0" } else { "m1" }
+                assert sb.add_team_member(team_name, member)
+                assert sb.team_of(member) == .Some(team_name)
+                if sb.get_team_view(other_name) is .Some(other) {
+                    assert !other.members.contains(member)
+                }
+            }
+        }
+    }
+}

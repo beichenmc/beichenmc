@@ -1,0 +1,352 @@
+/// Tier-B hot-reloadable PvP combat tagging plugin for XBeichen (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// Commands:
+///   /combattag status [player] | /ct status [player]
+///   /combattag tag <player> [seconds] | /ct tag <player> [seconds]   (op 2+)
+///   /combattag untag <player> | /ct untag <player>                   (op 2+)
+///   /combattag reload | /ct reload                                   (op 2+)
+///   /combattag help | /ct help
+namespace xb_combattag
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn reply_handled(mut ctx: xb_api.HotPluginContext, text: str) -> i32 {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    ctx.reply_text = xb_api.own_str(text)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn usage_text() -> str {
+    "Usage: /combattag <status [player]|tag <player> [seconds]|untag <player>|reload|help> (alias: /ct)"
+}
+
+priv fn resolve_command_target_id(ctx: xb_api.HotPluginContext, player_name: str) -> u64 {
+    let target_key = to_ascii_lower(player_name.trim())
+    if target_key.is_empty() {
+        return 0u64
+    }
+    if ctx.target_id != 0u64 && to_ascii_lower(ctx.target_name.trim()) == target_key {
+        return ctx.target_id
+    }
+    let cached = lookup_player_id(ctx, player_name)
+    if cached != 0u64 {
+        return cached
+    }
+    if ctx.actor_id != 0u64 && to_ascii_lower(ctx.actor_name.trim()) == target_key {
+        return ctx.actor_id
+    }
+    0u64
+}
+
+priv fn handle_status(mut ctx: xb_api.HotPluginContext, arg: str) -> i32 {
+    let (explicit_name, _rest) = split_first_word_raw(arg)
+    let query_name = if explicit_name.is_empty() {
+        ctx.actor_name.trim()
+    } else {
+        explicit_name
+    }
+    if query_name.is_empty() {
+        return reply_handled(mut ctx, "[Combat] Usage: /ct status [player]")
+    }
+    match get_tag_by_name(ctx, query_name) {
+        .Some(entry) => {
+            if entry.expiry_tick > ctx.tick {
+                let secs = remaining_secs_for(entry.expiry_tick, ctx.tick)
+                let opp_part = if entry.opponent.is_empty() {
+                    ""
+                } else {
+                    " (opponent: ${entry.opponent})"
+                }
+                return reply_handled(
+                    mut ctx,
+                    "[Combat] ${entry.name} is in combat for ${secs}s$opp_part.",
+                )
+            }
+            reply_handled(mut ctx, "[Combat] ${entry.name} is not in combat.")
+        }
+        .None => reply_handled(mut ctx, "[Combat] $query_name is not in combat."),
+    }
+}
+
+priv fn handle_manual_tag(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    if ctx.actor_op_level < 2u8 {
+        return reply_handled(mut ctx, "[Combat] Permission denied (requires op level 2+).")
+    }
+    let (target_name, rest) = split_first_word_raw(args)
+    if target_name.is_empty() {
+        return reply_handled(mut ctx, "[Combat] Usage: /ct tag <player> [seconds]")
+    }
+    let (secs_arg, _extra) = split_first_word_raw(rest)
+    let duration_secs = if secs_arg.is_empty() {
+        get_duration_secs(ctx)
+    } else {
+        match parse_u64_safe(secs_arg) {
+            .Some(n) => clamp_duration_secs(n),
+            .None => {
+                return reply_handled(mut ctx, "[Combat] Invalid duration '$secs_arg' (expected seconds).")
+            }
+        }
+    }
+    let target_id = resolve_command_target_id(ctx, target_name)
+    let duration_ticks = duration_secs * TICKS_PER_SECOND
+    let _ = apply_tag(mut ctx, target_id, target_name, "", duration_ticks, false)
+    reply_handled(mut ctx, "[Combat] Tagged $target_name for ${duration_secs}s.")
+}
+
+priv fn handle_manual_untag(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    if ctx.actor_op_level < 2u8 {
+        return reply_handled(mut ctx, "[Combat] Permission denied (requires op level 2+).")
+    }
+    let (target_name, _rest) = split_first_word_raw(args)
+    if target_name.is_empty() {
+        return reply_handled(mut ctx, "[Combat] Usage: /ct untag <player>")
+    }
+    clear_kept_tag(mut ctx, target_name)
+    match untag_player(mut ctx, target_name, true) {
+        .Some(prev) => reply_handled(mut ctx, "[Combat] Untagged ${prev.name}."),
+        .None => reply_handled(mut ctx, "[Combat] $target_name is not in combat."),
+    }
+}
+
+priv fn handle_reload_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.actor_op_level < 2u8 {
+        return reply_handled(mut ctx, "[Combat] Permission denied (requires op level 2+).")
+    }
+    reload_config(mut ctx)
+    let reloads = reload_count(ctx) + 1i64
+    ctx.counters.insert(xb_api.own_str(KEY_RELOADS), reloads)
+    let dur = get_duration_secs(ctx)
+    let logout = get_logout_action(ctx)
+    let active = tagged_count(ctx)
+    reply_handled(
+        mut ctx,
+        "[Combat] Reloaded v$PLUGIN_VERSION (duration=${dur}s, logout=$logout, active=$active, reloads=$reloads).",
+    )
+}
+
+priv fn handle_combattag_command(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    let (sub, rest) = split_first_word_lower(args)
+    if sub.is_empty() || sub == "help" {
+        return reply_handled(mut ctx, usage_text())
+    }
+    if sub == "status" {
+        return handle_status(mut ctx, rest)
+    }
+    if sub == "tag" {
+        return handle_manual_tag(mut ctx, rest)
+    }
+    if sub == "untag" {
+        return handle_manual_untag(mut ctx, rest)
+    }
+    if sub == "reload" {
+        return handle_reload_command(mut ctx)
+    }
+    reply_handled(mut ctx, usage_text())
+}
+
+priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let (raw_cmd, args) = split_first_word_raw(ctx.text_arg)
+    let cmd = normalize_command_name(raw_cmd)
+    if cmd.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if !ctx.actor_name.trim().is_empty() && ctx.actor_id != 0u64 {
+        record_player_id(mut ctx, ctx.actor_name, ctx.actor_id)
+    }
+    if cmd == "combattag" || cmd == "ct" {
+        return handle_combattag_command(mut ctx, args)
+    }
+    // Check blocked commands while actor is actively combat-tagged.
+    if is_op_bypass_enabled(ctx) && ctx.actor_op_level >= 2u8 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    match get_tag_by_name(ctx, ctx.actor_name) {
+        .Some(entry) => {
+            if entry.expiry_tick > ctx.tick && is_command_blocked(ctx, cmd) {
+                let secs = remaining_secs_for(entry.expiry_tick, ctx.tick)
+                ctx.handled_command = true
+                ctx.cancel_event = true
+                ctx.cancel_reason = xb_api.own_str("combat_tagged")
+                ctx.reply_text = xb_api.own_str("[Combat] You cannot use /$cmd while in combat (${secs}s left).")
+                return xb_api.HOT_RET_CANCEL
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+        .None => xb_api.HOT_RET_ALLOW,
+    }
+}
+
+priv fn handle_player_damage(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let victim_name = ctx.actor_name.trim()
+    let attacker_name = ctx.target_name.trim()
+    if victim_name.is_empty() || attacker_name.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if to_ascii_lower(victim_name) == to_ascii_lower(attacker_name) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    // Ignore creative (1) and spectator (3) gamemodes.
+    if ctx.actor_gamemode == 1u8 || ctx.actor_gamemode == 3u8 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if is_world_disabled(ctx, ctx.world_name) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if is_op_bypass_enabled(ctx) && ctx.actor_op_level >= 2u8 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let duration_ticks = get_duration_secs(ctx) * TICKS_PER_SECOND
+    let _ = apply_tag(mut ctx, ctx.actor_id, victim_name, attacker_name, duration_ticks, true)
+    let _ = apply_tag(mut ctx, ctx.target_id, attacker_name, victim_name, duration_ticks, true)
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn handle_player_quit(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let name = ctx.actor_name.trim()
+    if name.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    remove_player_id(mut ctx, name)
+    let .Some(entry) = get_tag_by_name(ctx, name) else {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let target_id = if ctx.actor_id != 0u64 { ctx.actor_id } else { entry.player_id }
+    let display_name = xb_api.own_str(name)
+    if ctx.tick >= entry.expiry_tick {
+        let _ = untag_by_key(mut ctx, entry.key, true)
+        return xb_api.HOT_RET_ALLOW
+    }
+    let mode = get_logout_action(ctx)
+    if mode == "kill" {
+        let _ = untag_by_key(mut ctx, entry.key, false)
+        ctx.emit_set_health(target_id, 0.0f32, 0)
+        ctx.emit_broadcast("$display_name logged out during combat!")
+        ctx.emit_remove_boss_bar(target_id, BOSSBAR_ID)
+        let penalties = logout_penalty_count(ctx) + 1i64
+        ctx.counters.insert(xb_api.own_str(KEY_LOGOUT_PENALTIES), penalties)
+    } else if mode == "commands" {
+        let _ = untag_by_key(mut ctx, entry.key, false)
+        let cmds = get_logout_commands(ctx)
+        for i in 0u64..cmds.len() {
+            let expanded = expand_logout_command(cmds[i], display_name, entry.opponent)
+            if !expanded.trim().is_empty() {
+                ctx.emit_run_console_command(expanded)
+            }
+        }
+        ctx.emit_remove_boss_bar(target_id, BOSSBAR_ID)
+        let penalties = logout_penalty_count(ctx) + 1i64
+        ctx.counters.insert(xb_api.own_str(KEY_LOGOUT_PENALTIES), penalties)
+    } else if mode == "keep-tag" {
+        let rem_ticks = entry.expiry_tick - ctx.tick
+        stash_kept_tag(mut ctx, entry, rem_ticks)
+        let _ = untag_by_key(mut ctx, entry.key, false)
+        ctx.emit_remove_boss_bar(target_id, BOSSBAR_ID)
+    } else {
+        let _ = untag_by_key(mut ctx, entry.key, false)
+        ctx.emit_remove_boss_bar(target_id, BOSSBAR_ID)
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn handle_player_join(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let name = ctx.actor_name.trim()
+    if name.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.actor_id != 0u64 {
+        record_player_id(mut ctx, name, ctx.actor_id)
+    }
+    if take_kept_tag(mut ctx, name) is .Some(kept) {
+        let rem_secs = remaining_secs_for(ctx.tick + kept.remaining_ticks, ctx.tick)
+        let _ = apply_tag(mut ctx, ctx.actor_id, name, kept.opponent, kept.remaining_ticks, false)
+        ctx.emit_message(ctx.actor_id, "[Combat] Your combat tag resumed (${rem_secs}s remaining).")
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn handle_player_death(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let name = ctx.actor_name.trim()
+    if name.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    clear_kept_tag(mut ctx, name)
+    let _ = untag_player(mut ctx, name, true)
+    xb_api.HOT_RET_ALLOW
+}
+
+/// Pure, deterministic event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1u64
+
+    // Fast path: zero allocations when off the 1 Hz interval or when no player is tagged.
+    if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+        if (ctx.tick % TICKS_PER_SECOND) != 0u64 {
+            return xb_api.HOT_RET_ALLOW
+        }
+        if tagged_count(ctx) <= 0i64 {
+            return xb_api.HOT_RET_ALLOW
+        }
+        process_countdown_tick(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        ensure_default_config(mut ctx)
+        reload_config(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        reload_config(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE {
+        return handle_player_damage(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        return handle_player_quit(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+        return handle_player_join(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DEATH {
+        return handle_player_death(mut ctx)
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

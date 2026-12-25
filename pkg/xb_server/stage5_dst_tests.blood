@@ -1,0 +1,824 @@
+/// Deterministic Stage 5 DST integration & 100-player stress tests verifying:
+/// 1. Full 2-player PvP loop over `NetTransport.Loopback`: diamond sword + armor mitigation,
+///    frontal shield block, axe 100-tick shield disable, Totem of Undying, lethal kill +
+///    exact ground drop conservation + auto-pickup + respawn, and 2x2 crafting (`oak_log -> planks -> sticks`).
+/// 2. 100-player combat + inventory + live `xb_demo_hot` reload DST stress test with
+///    strict item conservation across all 100 players + ground stacks.
+/// 3. `@budget(max_heap_allocs: 0)` check on core SoA physics + melee resolution hot step.
+namespace xb_server
+
+priv fn s5_send_move_pos_rot(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.MovePlayerPosRot {
+        x,
+        y,
+        z,
+        y_rot: yaw,
+        x_rot: pitch,
+        on_ground: true,
+        horizontal_collision: false,
+    }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_MOVE_PLAYER_POS_ROT, w)
+}
+
+priv fn s5_send_attack(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    target_eid: i32,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.Attack { entity_id: target_eid }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_ATTACK, w)
+}
+
+priv fn s5_send_use_item(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    hand: i32,
+    yaw: f32,
+    pitch: f32,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.UseItem { hand, sequence: 1, y_rot: yaw, x_rot: pitch }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_USE_ITEM, w)
+}
+
+priv fn s5_send_player_action(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    action: i32,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.PlayerAction {
+        action,
+        pos: xb_math.BlockPos.ZERO,
+        direction: 0u8,
+        sequence: 1,
+    }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_PLAYER_ACTION, w)
+}
+
+priv fn s5_send_carried_item(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    slot: i16,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.SetCarriedItem { slot }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_SET_CARRIED_ITEM, w)
+}
+
+priv fn s5_send_client_command(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    action: i32,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.ClientCommand { action }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_CLIENT_COMMAND, w)
+}
+
+priv fn s5_send_container_click(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    slot: i16,
+    button: i8,
+    input_mode: i32,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.ContainerClick {
+        container_id: 0,
+        state_id: 0,
+        slot_num: slot,
+        button_num: button,
+        container_input: input_mode,
+        changed_slots: [],
+        carried_item: .Empty,
+    }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_CONTAINER_CLICK, w)
+}
+
+priv fn s5_count_pkt(frames: [Vec<u8>], want: i32) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..frames.len() {
+        let res: Option<i32> = try {
+            let (pid, _) = read_pkt_id(frames[i].view_of())?
+            .Some(pid)
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if res is .Some(pid) {
+            if pid == want {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+@overflow(wrap)
+priv fn s5_next_rng(mut s: u64) -> u64 {
+    let x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+priv layer S5HotLoaderSim(st: std.sync.Shared<std.sync.Mutex<SimHotState>>): xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let h = if path == SIM_PATH_V1 {
+                SIM_LIB_V1
+            } else if path == SIM_PATH_V2 {
+                SIM_LIB_V2
+            } else {
+                s.last_err = "simulated file not found: $path"
+                return 0u64
+            }
+            s.open_count += 1u64
+            h
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 {
+        xb_api.HOT_ABI_VERSION
+    }
+    fn resolve_on_event(lib: u64) -> u64 {
+        if lib == SIM_LIB_V1 || lib == SIM_LIB_V2 { lib } else { 0u64 }
+    }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if fn_ptr == SIM_LIB_V2 {
+                sim_handle_event_v2(mut ctx)
+            } else {
+                xb_demo_hot.handle_event(mut ctx)
+            }
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.close_count += 1u64
+            0i32
+        }
+    }
+    fn last_error() -> str {
+        std.sync.Shared.with_mutex(st) { mut s => s.last_err.clone() }
+    }
+}
+
+test "stage5 dst 2-player pvp shield axe totem death drop conservation respawn and 2x2 craft" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let alice_join = drain_s2c(hub, alice)
+        let bob_join = drain_s2c(hub, bob)
+        assert s5_count_pkt(alice_join.view_of(), xb_proto.PLAY_CB_SET_HEALTH) >= 1u64
+        assert s5_count_pkt(alice_join.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) >= 1u64
+        assert s5_count_pkt(bob_join.view_of(), xb_proto.PLAY_CB_SET_HEALTH) >= 1u64
+
+        let bob_eid = match srv.sessions.get_view(bob.raw) {
+            .Some(bs) => bs.entity_id,
+            .None => 0,
+        }
+        assert bob_eid > 0
+
+        // Position Alice at (0.5, -60, 0.5) facing +X, Bob at (2.5, -60, 0.5) facing -X (yaw=90).
+        s5_send_move_pos_rot(hub, alice, 0.5, -60.0, 0.5, -90.0f32, 0.0f32)
+        s5_send_move_pos_rot(hub, bob, 2.5, -60.0, 0.5, 90.0f32, 0.0f32)
+        step_tick(mut srv, .Some(0u64))
+
+        // Equip & diamond sword melee hit.
+        let (rg1, _) = handle_rcon_command(mut srv, "xgive Alice minecraft:diamond_sword 1 36")
+        assert rg1 == "Gave Alice minecraft:diamond_sword x1 (slot=36)"
+        let (req1, _) = handle_rcon_command(mut srv, "xequip Bob diamond_armor")
+        assert req1 == "Equipped Bob diamond_armor"
+        s5_send_carried_item(hub, alice, 0i16)
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, bob)
+
+        s5_send_attack(hub, alice, bob_eid)
+        step_tick(mut srv, .Some(0u64))
+        let bob_hit = drain_s2c(hub, bob)
+        assert s5_count_pkt(bob_hit.view_of(), xb_proto.PLAY_CB_HURT_ANIMATION) == 1u64
+        assert s5_count_pkt(bob_hit.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64
+        assert s5_count_pkt(bob_hit.view_of(), xb_proto.PLAY_CB_SET_ENTITY_MOTION) == 1u64
+        assert s5_count_pkt(bob_hit.view_of(), xb_proto.PLAY_CB_SET_HEALTH) >= 1u64
+        let (h_after_hit, _) = handle_rcon_command(mut srv, "xhealth Bob")
+        if srv.sessions.get_view(bob.raw) is .Some(bs_hit) {
+            assert bs_hit.vitals.health < 20.0f32
+        } else {
+            assert false
+        }
+        assert !h_after_hit.contains("hp=20 ") && !h_after_hit.contains("hp=20.0 ")
+
+        // Shield frontal block (0 damage) + Axe 100t disable.
+        let (rh, _) = handle_rcon_command(mut srv, "xheal Bob")
+        assert rh == "Healed Bob"
+        let _ = handle_rcon_command(mut srv, "xgive Bob minecraft:shield 1 45")
+        s5_send_use_item(hub, bob, 1, 90.0f32, 0.0f32)
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, bob)
+
+        // Advance past attack cooldown & i-frames.
+        for _ in 0..25 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        s5_send_attack(hub, alice, bob_eid)
+        step_tick(mut srv, .Some(0u64))
+        let bob_blk = drain_s2c(hub, bob)
+        assert s5_count_pkt(bob_blk.view_of(), xb_proto.PLAY_CB_ENTITY_EVENT) >= 1u64
+        if srv.sessions.get_view(bob.raw) is .Some(bs_blk) {
+            assert bs_blk.vitals.health == 20.0f32
+        } else {
+            assert false
+        }
+        let (h_blk, _) = handle_rcon_command(mut srv, "xhealth Bob")
+        assert h_blk.contains("hp=20") && !h_blk.contains("hp=200")
+
+        // Switch Alice to diamond_axe and break Bob's shield.
+        let _ = handle_rcon_command(mut srv, "xgive Alice minecraft:diamond_axe 1 36")
+        for _ in 0..25 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let _ = drain_s2c(hub, bob)
+        s5_send_attack(hub, alice, bob_eid)
+        step_tick(mut srv, .Some(0u64))
+        let bob_dis = drain_s2c(hub, bob)
+        assert s5_count_pkt(bob_dis.view_of(), xb_proto.PLAY_CB_COOLDOWN) == 1u64
+
+        // Totem of Undying saves lethal damage (hp=1, abs=8, totem consumed).
+        s5_send_player_action(hub, bob, xb_proto.PLAYER_ACTION_RELEASE_USE_ITEM)
+        let _ = handle_rcon_command(mut srv, "xequip Bob clear")
+        let _ = handle_rcon_command(mut srv, "xgive Bob minecraft:totem_of_undying 1 45")
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, bob)
+        let (rd_tot, _) = handle_rcon_command(mut srv, "xdamage Bob 25.0 player_attack")
+        assert rd_tot.contains("totem=true") && rd_tot.contains("dead=false") && rd_tot.contains("hp=1")
+        let bob_tot = drain_s2c(hub, bob)
+        assert s5_count_pkt(bob_tot.view_of(), xb_proto.PLAY_CB_ENTITY_EVENT) >= 1u64
+        assert s5_count_pkt(bob_tot.view_of(), xb_proto.PLAY_CB_UPDATE_MOB_EFFECT) >= 3u64
+        let (inv_tot, _) = handle_rcon_command(mut srv, "xinv Bob")
+        assert inv_tot.contains("offhand_count=0")
+
+        // Lethal kill + exact ground drop conservation + pickup + respawn.
+        for _ in 0..25 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let _ = handle_rcon_command(mut srv, "xgive Bob minecraft:diamond 5 37")
+        let before_death_total = total_conserved_items(srv)
+        let _ = drain_s2c(hub, bob)
+        let (rd_kill, _) = handle_rcon_command(mut srv, "xdamage Bob 50.0 player_attack")
+        assert rd_kill.contains("dead=true")
+        let bob_kill = drain_s2c(hub, bob)
+        assert s5_count_pkt(bob_kill.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_KILL) == 1u64
+        let (inv_dead, _) = handle_rcon_command(mut srv, "xinv Bob")
+        assert inv_dead.contains("total=0 ")
+        assert total_conserved_items(srv) == before_death_total
+
+        // Walk Alice to Bob's death spot and wait for pickup_delay (40 ticks) to expire,
+        // then step onto the first drop, which flew off in a random direction.
+        s5_send_move_pos_rot(hub, alice, 2.5, -60.0, 0.5, 0.0f32, 0.0f32)
+        for _ in 0..45 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let drop_at: Option<(f64, f64, f64)> = .None
+        {
+            let v = srv.entities.rows.view_of()
+            for row in 0..srv.entities.rows.len() {
+                if v.alive[row] && v.kind[row] == xb_entity.EntityKind.DroppedItem {
+                    drop_at = .Some((v.x[row], v.y[row], v.z[row]))
+                    break
+                }
+            }
+        }
+        assert drop_at.is_some()
+        if drop_at is .Some(at) {
+            s5_send_move_pos_rot(hub, alice, at.0, at.1, at.2, 0.0f32, 0.0f32)
+        }
+        for _ in 0..2 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let alice_pick = drain_s2c(hub, alice)
+        assert s5_count_pkt(alice_pick.view_of(), xb_proto.PLAY_CB_TAKE_ITEM_ENTITY) >= 1u64
+        assert total_conserved_items(srv) == before_death_total
+
+        // Respawn Bob.
+        let _ = drain_s2c(hub, bob)
+        s5_send_client_command(hub, bob, xb_proto.CLIENT_CMD_PERFORM_RESPAWN)
+        step_tick(mut srv, .Some(0u64))
+        let bob_resp = drain_s2c(hub, bob)
+        assert s5_count_pkt(bob_resp.view_of(), xb_proto.PLAY_CB_RESPAWN) == 1u64
+        let (h_resp, _) = handle_rcon_command(mut srv, "xhealth Bob")
+        assert h_resp.contains("dead=false") && h_resp.contains("hp=20")
+
+        // 2x2 crafting: oak_log -> 4 oak_planks -> 4 sticks via ContainerClick wire packets
+        // (use hotbar slots 41/42/43 so Bob's picked-up drops in 37..=39 are untouched).
+        let _ = handle_rcon_command(mut srv, "xgive Alice minecraft:oak_log 2 41")
+        step_tick(mut srv, .Some(0u64))
+        let total_before_craft = total_conserved_items(srv)
+        // Pickup 2 logs from slot 41, right-click 1 into craft slot 1, return 1 to slot 41.
+        s5_send_container_click(hub, alice, 41i16, 0i8, xb_proto.CONTAINER_INPUT_PICKUP)
+        s5_send_container_click(hub, alice, 1i16, 1i8, xb_proto.CONTAINER_INPUT_PICKUP)
+        s5_send_container_click(hub, alice, 41i16, 0i8, xb_proto.CONTAINER_INPUT_PICKUP)
+        // Take crafted 4 oak_planks from slot 0 into cursor, place in slot 42.
+        s5_send_container_click(hub, alice, 0i16, 0i8, xb_proto.CONTAINER_INPUT_PICKUP)
+        s5_send_container_click(hub, alice, 42i16, 0i8, xb_proto.CONTAINER_INPUT_PICKUP)
+        step_tick(mut srv, .Some(0u64))
+        // 1 log consumed -> 4 planks produced => net +3 items, zero phantom preview!
+        assert total_conserved_items(srv) == total_before_craft + 3u64
+
+        // Now craft 2 planks (slots 1 and 3) -> 4 sticks.
+        s5_send_container_click(hub, alice, 42i16, 0i8, xb_proto.CONTAINER_INPUT_PICKUP)
+        s5_send_container_click(hub, alice, 1i16, 1i8, xb_proto.CONTAINER_INPUT_PICKUP)
+        s5_send_container_click(hub, alice, 3i16, 1i8, xb_proto.CONTAINER_INPUT_PICKUP)
+        s5_send_container_click(hub, alice, 42i16, 0i8, xb_proto.CONTAINER_INPUT_PICKUP)
+        s5_send_container_click(hub, alice, 0i16, 0i8, xb_proto.CONTAINER_INPUT_PICKUP)
+        s5_send_container_click(hub, alice, 43i16, 0i8, xb_proto.CONTAINER_INPUT_PICKUP)
+        step_tick(mut srv, .Some(0u64))
+        // 2 planks consumed -> 4 sticks produced => net +2 items!
+        assert total_conserved_items(srv) == total_before_craft + 5u64
+        if srv.sessions.get_view(alice.raw) is .Some(a_s) {
+            assert a_s.inventory.slots[43].item_id == xb_menu.FALLBACK_STICK
+            assert a_s.inventory.slots[43].count == 4u8
+            assert xb_menu.is_empty(a_s.inventory.slots[0])
+        } else {
+            assert false
+        }
+    }
+
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage5 dst 100-player pvp inventory and live hot-reload stress test" {
+    let sim = std.sync.Shared.new_mutex(SimHotState { open_count: 0u64, close_count: 0u64, last_err: "" })
+    let sim_lay = sim.share()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    cfg.max_players = 128u32
+    let srv = ServerState.minimal(move cfg)
+
+    provide { std.sys.MemFs, S5HotLoaderSim(sim_lay), xb_net.NetTransport.Loopback(hub_lay) } {
+        // Load Tier-B hot-reloadable plugin `arena` v1.
+        let (load_r, _) = handle_rcon_command(mut srv, "xload arena $SIM_PATH_V1")
+        assert load_r.starts_with("Loaded")
+
+        let conns: Vec<xb_net.ConnId> = Vec.with_capacity(100)
+        let eids: Vec<i32> = Vec.with_capacity(100)
+        for i in 0..100u64 {
+            let cid = join_offline_player(mut srv, hub, "P$i")
+            conns.push(cid)
+            if srv.sessions.get_view(cid.raw) is .Some(ps) {
+                eids.push(ps.entity_id)
+            } else {
+                assert false
+            }
+            // Give each player starting combat kit + 4 oak logs + 8 diamonds.
+            let _ = handle_rcon_command(mut srv, "xgive P$i minecraft:diamond_sword 1 36")
+            let _ = handle_rcon_command(mut srv, "xgive P$i minecraft:shield 1 45")
+            let _ = handle_rcon_command(mut srv, "xgive P$i minecraft:diamond 8 37")
+            let _ = handle_rcon_command(mut srv, "xgive P$i minecraft:oak_log 4 38")
+            let _ = handle_rcon_command(mut srv, "xgive P$i minecraft:totem_of_undying 1 39")
+        }
+        assert srv.play_player_count() == 100u64
+        assert srv.entities.live_count() >= 100u64
+
+        let expected_total = total_conserved_items(srv)
+        let rng: u64 = 0x5EED_51A9_2640_0001u64
+        let reloads: u64 = 0u64
+
+        for round in 0..20u64 {
+            // Live hot-reload `arena` mid-battle every 7 rounds.
+            if round == 7u64 || round == 14u64 {
+                let target_path = if round == 7u64 { SIM_PATH_V2 } else { SIM_PATH_V1 }
+                let (rl, _) = handle_rcon_command(mut srv, "xreload arena $target_path")
+                assert rl.starts_with("Reloaded")
+                reloads += 1u64
+            }
+
+            for j in 0..25u64 {
+                let idx_a = s5_next_rng(mut rng) % 100u64
+                let idx_b = (idx_a + 1u64 + (s5_next_rng(mut rng) % 99u64)) % 100u64
+                let ca = conns[idx_a]
+                let cb = conns[idx_b]
+                let eb = eids[idx_b]
+                let action_roll = s5_next_rng(mut rng) % 6u64
+                if action_roll == 0u64 {
+                    s5_send_attack(hub, ca, eb)
+                } else if action_roll == 1u64 {
+                    s5_send_use_item(hub, cb, 1, 0.0f32, 0.0f32)
+                } else if action_roll == 2u64 {
+                    s5_send_player_action(hub, ca, xb_proto.PLAYER_ACTION_SWAP_ITEM_WITH_OFFHAND)
+                } else if action_roll == 3u64 {
+                    s5_send_player_action(hub, ca, xb_proto.PLAYER_ACTION_DROP_ITEM)
+                } else if action_roll == 4u64 {
+                    // Lethal damage on random player followed by respawn.
+                    if j % 5u64 == 0u64 {
+                        let (rd_c, _) = handle_rcon_command(mut srv, "xdamage P$idx_b 40.0 player_attack")
+                        if rd_c.contains("totem=true") {
+                            expected_total -= 1u64
+                        }
+                        s5_send_client_command(hub, cb, xb_proto.CLIENT_CMD_PERFORM_RESPAWN)
+                    } else {
+                        s5_send_player_action(hub, cb, xb_proto.PLAYER_ACTION_RELEASE_USE_ITEM)
+                    }
+                } else {
+                    s5_send_carried_item(hub, ca, (j % 3u64).to_i16())
+                }
+            }
+
+            // Advance 1 tick and drain loopback outboxes to keep Hub memory lean.
+            step_tick(mut srv, .Some(0u64))
+            for k in 0..100u64 {
+                let _ = drain_s2c(hub, conns[k])
+            }
+
+            // Strict exact item conservation (accounting only for consumed totems).
+            assert total_conserved_items(srv) == expected_total
+        }
+
+        // Wait until all dropped items have valid ground state and verify final exact conservation.
+        let before_final_ticks = total_conserved_items(srv)
+        for _ in 0..45 {
+            step_tick(mut srv, .Some(0u64))
+            for k in 0..100u64 {
+                let _ = drain_s2c(hub, conns[k])
+            }
+        }
+        assert total_conserved_items(srv) == before_final_ticks
+        assert reloads == 2u64
+        assert srv.play_player_count() == 100u64
+
+        // Disconnect all 100 players and confirm every player entity handle is despawned
+        // and no player cursor items vanish (each player's inventory + remaining ground == total).
+        let disconnected_inv: u64 = 0u64
+        for k in 0..100u64 {
+            if srv.sessions.get_view(conns[k].raw) is .Some(ps) {
+                disconnected_inv += xb_menu.total_item_count(ps.inventory)
+            }
+            xb_net.client_close(hub, conns[k])
+        }
+        step_tick(mut srv, .Some(0u64))
+        assert srv.play_player_count() == 0u64
+        assert srv.entities.live_count() == srv.ground_stacks.len()
+        assert disconnected_inv + total_conserved_items(srv) == before_final_ticks
+    }
+
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+    std.sync.Shared.release_mutex(move sim_lay)
+    std.sync.Shared.release_mutex(move sim)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn s5_hot_step_zero_alloc(
+    mut tbl: xb_entity.EntityTable,
+    att: xb_combat.AttackerState,
+    tgt: xb_combat.TargetState,
+) -> f32 {
+    let _ = xb_entity.step_free_entities_simd(mut tbl, 0.04, 0.98, 0.0)
+    let r = xb_combat.resolve_melee_attack(att, tgt)
+    r.resolution.final_damage
+}
+
+test "stage5 zero-alloc budget on soa simd physics and melee step" {
+    let tbl = xb_entity.EntityTable.with_capacity(64)
+    for i in 0..64u64 {
+        let _ = tbl.spawn(xb_entity.EntityRow {
+            entity_id: (i + 1).to_i32(),
+            gen: 1u32,
+            kind: .DroppedItem,
+            alive: true,
+            x: i.to_f64(), y: 10.0, z: 0.0,
+            vx: 0.1, vy: 0.0, vz: 0.0,
+            yaw: 0.0f32, pitch: 0.0f32,
+            half_w: 0.25, height: 0.5,
+            health: 5.0f32, max_health: 5.0f32, absorption: 0.0f32,
+            flags: 0u16, hurt_time: 0u8, invuln_ticks: 0u8,
+            on_ground: false, age_ticks: 0u32, owner_entity_id: 0,
+            item_id: 1u32, item_count: 1u8, pickup_delay: 0u16,
+        })
+    }
+    let att = xb_combat.AttackerState {
+        x: 0.0, y: 0.0, z: 0.0, yaw: 0.0f32, vx: 0.0, vz: 0.0,
+        on_ground: true, fall_distance: 0.0, sprinting: false, in_water: false,
+        on_ladder: false, blind: false, ticks_since_last_attack: 20u32,
+        weapon: xb_combat.weapon_stats_by_name("diamond_sword"),
+        sharpness_level: 2u8, knockback_level: 0u8,
+        fire_aspect_level: 0u8, sweeping_level: 0u8,
+        strength_bonus: 0.0f32, weakness_penalty: 0.0f32,
+        enchant_bonus: 0.0f32, fall_bonus: 0.0f32,
+    }
+    let tgt = xb_combat.TargetState {
+        entity_id: 2, x: 0.0, y: 0.0, z: 2.0, yaw: 180.0f32,
+        hurt: xb_combat.HurtState {
+            health: 20.0f32, max_health: 20.0f32, absorption: 0.0f32,
+            invuln_ticks: 0u8, last_hurt_raw: 0.0f32, has_totem: false,
+            shield_blocking: false, shield_cooldown_ticks: 0u16, is_creative_or_spectator: false,
+        },
+        armor: xb_combat.ArmorProfile.new(20.0f32, 8.0f32, 0.0f32, 0u8, 0u8),
+        blocks: xb_combat.BlocksAttacks.default(),
+    }
+    let dmg = s5_hot_step_zero_alloc(mut tbl, att, tgt)
+    assert dmg > 0.0f32
+}
+
+priv fn s5_send_move_pos(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    x: f64,
+    y: f64,
+    z: f64,
+    on_ground: bool,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.MovePlayerPos {
+        x,
+        y,
+        z,
+        on_ground,
+        horizontal_collision: false,
+    }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_MOVE_PLAYER_POS, w)
+}
+
+priv fn s5_send_status_only(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    on_ground: bool,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.MovePlayerStatusOnly {
+        on_ground,
+        horizontal_collision: false,
+    }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_MOVE_PLAYER_STATUS_ONLY, w)
+}
+
+priv fn s5_send_player_input(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    flags: u8,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.PlayerInput { flags }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_PLAYER_INPUT, w)
+}
+
+test "stage5 regression guards: chunk-crossing drop dead spectator pearl fall wither despawn void armor shield" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        let bob_eid = match srv.sessions.get_view(bob.raw) {
+            .Some(bs) => bs.entity_id,
+            .None => 0,
+        }
+        let alice_eid = match srv.sessions.get_view(alice.raw) {
+            .Some(as) => as.entity_id,
+            .None => 0,
+        }
+
+        // 1. C1: Dropped item spawned in chunk (0,0) crossing into chunk (1,0) is picked up.
+        let drop_eid = spawn_ground_item(
+            mut srv,
+            15.5, -59.0, 0.5,
+            0.8, 0.0, 0.0,
+            move xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 3u8, 64u8),
+            0u16,
+        )
+        for _ in 0..12 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let drop_x = 0.0
+        let drop_y = 0.0
+        if srv.entities.slot_by_entity_id(drop_eid) is .Some(d_slot) {
+            let dv = srv.entities.rows.view_of()
+            drop_x = dv.x[d_slot.to_u64()]
+            drop_y = dv.y[d_slot.to_u64()]
+        } else {
+            assert false
+        }
+        assert drop_x >= 18.0
+        s5_send_move_pos_rot(hub, alice, drop_x, drop_y, 0.5, 0.0f32, 0.0f32)
+        step_tick(mut srv, .Some(0u64))
+        if srv.sessions.get_view(alice.raw) is .Some(a1) {
+            assert xb_menu.total_item_count(a1.inventory) == 3u64
+        } else {
+            assert false
+        }
+
+        // 2. C5: StatusOnly(on_ground=true) cannot wipe accumulated fall distance.
+        s5_send_move_pos(hub, alice, 0.5, -50.0, 0.5, false)
+        step_tick(mut srv, .Some(0u64))
+        s5_send_move_pos(hub, alice, 0.5, -60.0, 0.5, false)
+        step_tick(mut srv, .Some(0u64))
+        s5_send_status_only(hub, alice, true)
+        step_tick(mut srv, .Some(0u64))
+        if srv.sessions.get_view(alice.raw) is .Some(a2) {
+            assert a2.vitals.health < 20.0f32
+        } else {
+            assert false
+        }
+        let _ = handle_rcon_command(mut srv, "xheal Alice")
+
+        // 3. C4: Spectator cannot attack, be attacked, use items, drop/swap, click inv, or pick up.
+        let _ = handle_rcon_command(mut srv, "xgamemode Bob spectator")
+        let _ = handle_rcon_command(mut srv, "xgive Bob minecraft:golden_apple 1 36")
+        s5_send_move_pos_rot(hub, alice, 0.5, -60.0, 0.5, -90.0f32, 0.0f32)
+        s5_send_move_pos_rot(hub, bob, 2.5, -60.0, 0.5, 90.0f32, 0.0f32)
+        step_tick(mut srv, .Some(0u64))
+        s5_send_attack(hub, bob, alice_eid)
+        s5_send_attack(hub, alice, bob_eid)
+        s5_send_use_item(hub, bob, 0, 90.0f32, 0.0f32)
+        s5_send_player_action(hub, bob, xb_proto.PLAYER_ACTION_DROP_ITEM)
+        s5_send_container_click(hub, bob, 36i16, 0i8, xb_proto.CONTAINER_INPUT_PICKUP)
+        let _ = spawn_ground_item(
+            mut srv, 2.5, -60.0, 0.5, 0.0, 0.0, 0.0,
+            move xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 2u8, 64u8),
+            0u16,
+        )
+        step_tick(mut srv, .Some(0u64))
+        if srv.sessions.get_view(alice.raw) is .Some(a3) {
+            assert a3.vitals.health == 20.0f32
+        } else {
+            assert false
+        }
+        if srv.sessions.get_view(bob.raw) is .Some(b3) {
+            assert b3.vitals.health == 20.0f32
+            assert xb_menu.total_item_count(b3.inventory) == 1u64
+            assert xb_menu.is_empty(b3.inventory.cursor)
+        } else {
+            assert false
+        }
+        let _ = handle_rcon_command(mut srv, "xgamemode Bob survival")
+
+        // 4. C6: Wither lethal tick triggers Totem and clears active Poison effect.
+        let _ = handle_rcon_command(mut srv, "xgive Bob minecraft:totem_of_undying 1 45")
+        let _ = handle_rcon_command(mut srv, "xeffect Bob poison 0 400")
+        let _ = handle_rcon_command(mut srv, "xeffect Bob wither 1 400")
+        if srv.sessions.remove(bob.raw) is .Some(bs_w) {
+            bs_w.vitals.health = 1.0f32
+            srv.sessions.insert(bob.raw, move bs_w)
+        }
+        let _ = drain_s2c(hub, bob)
+        for _ in 0..45 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        let bob_w = drain_s2c(hub, bob)
+        assert s5_count_pkt(bob_w.view_of(), xb_proto.PLAY_CB_REMOVE_MOB_EFFECT) >= 1u64
+        assert s5_count_pkt(bob_w.view_of(), xb_proto.PLAY_CB_UPDATE_MOB_EFFECT) >= 3u64
+        if srv.sessions.get_view(bob.raw) is .Some(b4) {
+            assert !b4.vitals.dead
+            assert !xb_player.has(b4.vitals.effects, .Poison)
+            assert xb_player.has(b4.vitals.effects, .Regeneration)
+            assert xb_player.has(b4.vitals.effects, .FireResistance)
+        } else {
+            assert false
+        }
+
+        // 5. C2 + C3: Dead player guards + pending EnderPearl cancelled on death.
+        if srv.sessions.remove(bob.raw) is .Some(bs_p) {
+            bs_p.inventory.slots[36] = xb_menu.ItemStack.new(FALLBACK_ENDER_PEARL, 2u8, 16u8)
+            bs_p.inventory.selected = 0u8
+            srv.sessions.insert(bob.raw, move bs_p)
+        }
+        s5_send_use_item(hub, bob, 0, 90.0f32, -20.0f32)
+        step_tick(mut srv, .Some(0u64))
+        assert !srv.projectiles.is_empty()
+        let (rd_dead, _) = handle_rcon_command(mut srv, "xdamage Bob 50.0 void")
+        assert rd_dead.contains("dead=true")
+        assert srv.projectiles.is_empty()
+        s5_send_move_pos(hub, bob, 40.5, -60.0, 40.5, true)
+        s5_send_player_input(hub, bob, xb_proto.INPUT_SPRINT)
+        s5_send_carried_item(hub, bob, 5i16)
+        step_tick(mut srv, .Some(0u64))
+        if srv.sessions.get_view(bob.raw) is .Some(b5) {
+            assert b5.x == 2.5 && b5.z == 0.5
+            assert !b5.sprinting
+            assert b5.inventory.selected == 0u8
+        } else {
+            assert false
+        }
+        s5_send_client_command(hub, bob, xb_proto.CLIENT_CMD_PERFORM_RESPAWN)
+        step_tick(mut srv, .Some(0u64))
+
+        // 6. LOW: PlayerInput clears sprinting when INPUT_SPRINT bit is unset.
+        s5_send_player_input(hub, bob, xb_proto.INPUT_SPRINT)
+        step_tick(mut srv, .Some(0u64))
+        if srv.sessions.get_view(bob.raw) is .Some(b6a) {
+            assert b6a.sprinting
+        } else {
+            assert false
+        }
+        s5_send_player_input(hub, bob, 0u8)
+        step_tick(mut srv, .Some(0u64))
+        if srv.sessions.get_view(bob.raw) is .Some(b6b) {
+            assert !b6b.sprinting
+        } else {
+            assert false
+        }
+
+        // 7. M13: Non-armor item with Protection in armor slot 5 grants zero EPF.
+        if srv.sessions.remove(bob.raw) is .Some(bs_ar) {
+            let fake_armor = xb_menu.ItemStack.new(xb_menu.FALLBACK_STICK, 1u8, 64u8)
+            xb_menu.set_enchant(mut fake_armor, .Protection, 4u8)
+            bs_ar.inventory.slots[xb_menu.SLOT_ARMOR_START] = move fake_armor
+            srv.sessions.insert(bob.raw, move bs_ar)
+        }
+        if srv.sessions.get_view(bob.raw) is .Some(b7) {
+            let prof = armor_profile_for_session(srv, b7)
+            assert prof.armor == 0.0f32 && prof.protection_epf == 0u8
+        } else {
+            assert false
+        }
+
+        // 8. LOW: Shield durability is deducted on frontal block.
+        let _ = handle_rcon_command(mut srv, "xgive Bob minecraft:shield 1 45")
+        let _ = handle_rcon_command(mut srv, "xgive Alice minecraft:diamond_sword 1 36")
+        s5_send_move_pos_rot(hub, alice, 0.5, -60.0, 0.5, -90.0f32, 0.0f32)
+        s5_send_move_pos_rot(hub, bob, 2.5, -60.0, 0.5, 90.0f32, 0.0f32)
+        s5_send_use_item(hub, bob, 1, 90.0f32, 0.0f32)
+        for _ in 0..25 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        s5_send_attack(hub, alice, bob_eid)
+        step_tick(mut srv, .Some(0u64))
+        if srv.sessions.get_view(bob.raw) is .Some(b8) {
+            assert b8.inventory.slots[xb_menu.SLOT_OFFHAND].damage > 0u16
+        } else {
+            assert false
+        }
+
+        // 9. C5: VOID_Y_LIMIT deals 4.0 void damage even in Creative mode.
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice creative")
+        let _ = handle_rcon_command(mut srv, "xheal Alice")
+        s5_send_move_pos(hub, alice, 0.5, -135.0, 0.5, false)
+        for _ in 0..12 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        if srv.sessions.get_view(alice.raw) is .Some(a9) {
+            assert a9.vitals.health <= 16.0f32
+        } else {
+            assert false
+        }
+
+        // 10. M8: DroppedItem despawns at age_ticks >= 6000.
+        let old_eid = spawn_ground_item(
+            mut srv, 12.0, -60.0, 12.0, 0.0, 0.0, 0.0,
+            move xb_menu.ItemStack.new(xb_menu.FALLBACK_APPLE, 1u8, 64u8),
+            0u16,
+        )
+        step_tick(mut srv, .Some(0u64))
+        let _ = drain_s2c(hub, bob)
+        if srv.entities.slot_by_entity_id(old_eid) is .Some(old_slot) {
+            let mv = srv.entities.rows.view_of_mut()
+            mv.age_ticks[old_slot.to_u64()] = 5999u32
+        } else {
+            assert false
+        }
+        let _ = drain_s2c(hub, bob)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.ground_stacks.get_view(old_eid).is_none()
+        assert srv.entities.slot_by_entity_id(old_eid).is_none()
+        let bob_desp = drain_s2c(hub, bob)
+        assert s5_count_pkt(bob_desp.view_of(), xb_proto.PLAY_CB_REMOVE_ENTITIES) >= 1u64
+    }
+
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

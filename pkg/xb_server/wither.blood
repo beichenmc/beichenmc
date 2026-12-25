@@ -1,0 +1,1607 @@
+/// WitherBoss live simulation: goals/targets, flying movement, invulnerability
+/// explosion, block destruction, skulls, boss bar, and nether-star drops.
+namespace xb_server
+
+pub const WITHER_INVUL_TICKS: i32 = 220
+pub const WITHER_POWER: f64 = 7.0
+const WITHER_HALF_HEIGHT: f64 = 1.75
+const WITHER_EYE_HEIGHT: f64 = 2.9750001
+const WITHER_HALF_WIDTH: f64 = 0.45
+const WITHER_HEIGHT: f64 = 3.5
+const WITHER_SKULL_HALF: f64 = 0.15625
+const WITHER_BAR_PACKET_ID: i32 = 10
+const WITHER_PLAYER_EYE: f64 = 1.62
+const WITHER_BAR_HI: u64 = 0x5749544845520000u64
+const WITHER_BAR_LO: u64 = 0x424F535342415200u64
+
+priv fn with_block_name(srv: ServerState, st: u32) -> str {
+    smp_state_block_name(srv, st)
+}
+
+priv fn wither_bar_uuid(eid: u32) -> xb_proto.Uuid {
+    let hi = WITHER_BAR_HI | (eid.to_u64() & 0xFFFFu64)
+    let lo = WITHER_BAR_LO ^ (eid.to_u64() << 8)
+    xb_proto.Uuid.new(hi, lo)
+}
+
+priv fn wither_is_friend(kind: xb_mobs.MobKind) -> bool {
+    match kind {
+        .Wither | .Zombie | .Drowned | .ZombifiedPiglin | .ZombieVillager
+        | .Skeleton | .Stray | .WitherSkeleton | .Phantom | .Husk | .Bogged | .Parched
+        | .SkeletonHorse | .ZombieHorse => true,
+        _ => false,
+    }
+}
+
+priv fn wither_los(srv: ServerState, dim: u8, ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> bool {
+    if dim == srv.active_dim {
+        return xb_ai.has_line_of_sight(srv.world, srv.stage8.node_table, ax, ay, az, bx, by, bz)
+    }
+    if dim == 1u8 {
+        return xb_ai.has_line_of_sight(srv.stage10.nether_world, srv.stage8.node_table, ax, ay, az, bx, by, bz)
+    }
+    xb_ai.has_line_of_sight(srv.stage10.end_world, srv.stage8.node_table, ax, ay, az, bx, by, bz)
+}
+
+/// Reference `entity_pos`: player eye position, mob bounding-box center.
+priv fn wither_target_pos(srv: ServerState, dim: u8, id: i32) -> Option<(f64, f64, f64)> {
+    if id <= 0 {
+        return .None
+    }
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if srv.sessions.get_view(cid) is .Some(p) {
+            if p.entity_id == id {
+                if p.vitals.dead {
+                    return .None
+                }
+                if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+                    return .None
+                }
+                return .Some((p.x, p.y + WITHER_PLAYER_EYE, p.z))
+            }
+        }
+    }
+    let ueid = id.cast_unsigned()
+    if srv.stage8.mobs.contains(ueid) {
+        if (srv.stage8.entity_dims.lookup(id) ?? 0u8) != dim {
+            return .None
+        }
+        if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+            let v = srv.stage8.mobs.hot.view_of()
+            if row >= srv.stage8.mobs.hot.len() || !v.alive[row] {
+                return .None
+            }
+            let .Some(kind) = xb_mobs.MobKind.from_id(v.kind_id[row]) else { return .None }
+            let h = xb_mobs.mob_spec(kind).height
+            return .Some((v.x[row], v.y[row] + h / 2.0, v.z[row]))
+        }
+    }
+    .None
+}
+
+priv fn wither_target_feet(srv: ServerState, dim: u8, id: i32) -> Option<(f64, f64, f64)> {
+    if id <= 0 {
+        return .None
+    }
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if srv.sessions.get_view(cid) is .Some(p) {
+            if p.entity_id == id {
+                if p.vitals.dead || p.vitals.gamemode == .Creative || p.vitals.gamemode == .Spectator {
+                    return .None
+                }
+                if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+                    return .None
+                }
+                return .Some((p.x, p.y, p.z))
+            }
+        }
+    }
+    let ueid = id.cast_unsigned()
+    if srv.stage8.mobs.contains(ueid) {
+        if (srv.stage8.entity_dims.lookup(id) ?? 0u8) != dim {
+            return .None
+        }
+        if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+            let v = srv.stage8.mobs.hot.view_of()
+            if row >= srv.stage8.mobs.hot.len() || !v.alive[row] {
+                return .None
+            }
+            let .Some(kind) = xb_mobs.MobKind.from_id(v.kind_id[row]) else { return .None }
+            if wither_is_friend(kind) {
+                return .None
+            }
+            return .Some((v.x[row], v.y[row], v.z[row]))
+        }
+    }
+    .None
+}
+
+priv fn wither_head_valid(srv: ServerState, dim: u8, self_eid: i32, target: i32, cx: f64, cy: f64, cz: f64) -> Option<i32> {
+    if target <= 0 {
+        return .None
+    }
+    if wither_target_feet(srv, dim, target) is .None {
+        // Side heads accept creative players too (only dead/level/distance gate).
+        let ids = srv.play_conns.items_view()
+        for i in 0..ids.len() {
+            let cid = ids[i]
+            if srv.sessions.get_view(cid) is .Some(p) {
+                if p.entity_id == target {
+                    if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+                        return .None
+                    }
+                    if p.vitals.dead {
+                        return .None
+                    }
+                    let dx = cx - p.x
+                    let dy = cy - p.y
+                    let dz = cz - p.z
+                    if dx * dx + dy * dy + dz * dz > 900.0 {
+                        return .None
+                    }
+                    return .Some(target)
+                }
+            }
+        }
+        return .None
+    }
+    let .Some((tx, ty, tz)) = wither_target_feet(srv, dim, target) else { return .None }
+    let dx = cx - tx
+    let dy = cy - ty
+    let dz = cz - tz
+    if dx * dx + dy * dy + dz * dz > 900.0 {
+        return .None
+    }
+    let _ = self_eid
+    .Some(target)
+}
+
+priv fn wither_nearby_targets(srv: ServerState, dim: u8, self_eid: i32, cx: f64, cy: f64, cz: f64) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if srv.sessions.get_view(cid) is .Some(p) {
+            if p.vitals.dead {
+                continue
+            }
+            if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+                continue
+            }
+            if (p.x - cx).abs() <= 20.0 && (p.y - cy).abs() <= 8.0 && (p.z - cz).abs() <= 20.0 {
+                out.push(p.entity_id)
+            }
+        }
+    }
+    let n = srv.stage8.mobs.hot.len()
+    let v = srv.stage8.mobs.hot.view_of()
+    for i in 0..n {
+        if !v.alive[i] {
+            continue
+        }
+        let eid = v.entity_id[i]
+        if eid.cast_signed() == self_eid {
+            continue
+        }
+        if (srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8) != dim {
+            continue
+        }
+        let .Some(kind) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
+        if wither_is_friend(kind) {
+            continue
+        }
+        if v.hp[i] <= 0.0f32 {
+            continue
+        }
+        if (v.x[i] - cx).abs() <= 20.0 && (v.y[i] - cy).abs() <= 8.0 && (v.z[i] - cz).abs() <= 20.0 {
+            out.push(eid.cast_signed())
+        }
+    }
+    out
+}
+
+priv fn wither_is_valid_body_target(srv: ServerState, dim: u8, target: i32, mx: f64, my: f64, mz: f64) -> bool {
+    let .Some((tx, ty, tz)) = wither_target_feet(srv, dim, target) else { return false }
+    let dx = mx - tx
+    let dy = my - ty
+    let dz = mz - tz
+    if dx * dx + dy * dy + dz * dz > 1600.0 {
+        return false
+    }
+    true
+}
+
+priv fn wither_nearest_target(srv: ServerState, dim: u8, self_eid: i32, mx: f64, my: f64, mz: f64) -> i32 {
+    let eye_x = mx
+    let eye_y = my + WITHER_EYE_HEIGHT
+    let eye_z = mz
+    let best_id: i32 = 0
+    let best_d: f64 = std.f64.INFINITY
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if srv.sessions.get_view(cid) is .Some(p) {
+            if p.vitals.dead || p.vitals.gamemode == .Creative || p.vitals.gamemode == .Spectator {
+                continue
+            }
+            if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+                continue
+            }
+            let dx = eye_x - p.x
+            let dy = eye_y - p.y
+            let dz = eye_z - p.z
+            let d = dx * dx + dy * dy + dz * dz
+            if d > 1600.0 || d >= best_d {
+                continue
+            }
+            if !wither_los(srv, dim, eye_x, eye_y, eye_z, p.x, p.y + WITHER_PLAYER_EYE, p.z) {
+                continue
+            }
+            best_d = d
+            best_id = p.entity_id
+        }
+    }
+    let n = srv.stage8.mobs.hot.len()
+    let v = srv.stage8.mobs.hot.view_of()
+    for i in 0..n {
+        if !v.alive[i] {
+            continue
+        }
+        let eid = v.entity_id[i]
+        if eid.cast_signed() == self_eid {
+            continue
+        }
+        if (srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8) != dim {
+            continue
+        }
+        let .Some(kind) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
+        if wither_is_friend(kind) || v.hp[i] <= 0.0f32 {
+            continue
+        }
+        let spec = xb_mobs.mob_spec(kind)
+        let dx = eye_x - v.x[i]
+        let dy = eye_y - v.y[i]
+        let dz = eye_z - v.z[i]
+        let d = dx * dx + dy * dy + dz * dz
+        if d > 1600.0 || d >= best_d {
+            continue
+        }
+        if !wither_los(srv, dim, eye_x, eye_y, eye_z, v.x[i], v.y[i] + spec.height * 0.85, v.z[i]) {
+            continue
+        }
+        best_d = d
+        best_id = eid.cast_signed()
+    }
+    best_id
+}
+
+priv fn wither_broadcast_meta(mut srv: ServerState, ueid: u32, dim: u8, mx: f64, mz: f64, idx: u8, val: i32) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    let b = xb_proto.EntityDataBuilder.new()
+    b.push_varint(idx, val)
+    b.finish(ueid.cast_signed()).encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, ueid.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_DATA)
+}
+
+priv fn wither_bar_name_ok(mut srv: ServerState) -> bool {
+    let c = xb_nbt.NbtCompound.new()
+    c.put_str("translate", "entity.minecraft.wither")
+    let ok = try {
+        srv.writer.write_nbt_network_tag(.Compound(c))?
+        true
+    } catch {
+        xb_proto.ProtoError.UnexpectedEof
+        | xb_proto.ProtoError.VarIntTooLong
+        | xb_proto.ProtoError.StringTooLong
+        | xb_proto.ProtoError.InvalidUtf8
+        | xb_proto.ProtoError.InvalidPacketId(_)
+        | xb_proto.ProtoError.PacketTooLarge
+        | xb_proto.ProtoError.DecompressError
+        | xb_proto.ProtoError.InvalidForwarding
+        | xb_proto.ProtoError.Nbt(_)
+        | xb_proto.ProtoError.InvalidData(_) => false,
+    }
+    ok
+}
+
+priv fn wither_bar_add(mut srv: ServerState, ueid: u32, dim: u8, mx: f64, mz: f64, progress: f32) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.write_uuid(wither_bar_uuid(ueid))
+    srv.writer.write_varint(0)
+    if !wither_bar_name_ok(mut srv) {
+        srv.writer.clear()
+        return
+    }
+    srv.writer.write_f32_be(progress)
+    srv.writer.write_varint(5)
+    srv.writer.write_varint(0)
+    srv.writer.write_u8(1u8)
+    s8_broadcast_to_viewers_dim(mut srv, dim, mx, mz, WITHER_BAR_PACKET_ID)
+}
+
+priv fn wither_bar_update(mut srv: ServerState, ueid: u32, dim: u8, mx: f64, mz: f64, progress: f32) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.write_uuid(wither_bar_uuid(ueid))
+    srv.writer.write_varint(2)
+    srv.writer.write_f32_be(progress)
+    s8_broadcast_to_viewers_dim(mut srv, dim, mx, mz, WITHER_BAR_PACKET_ID)
+}
+
+priv fn wither_bar_remove(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.write_uuid(wither_bar_uuid(ueid))
+    srv.writer.write_varint(1)
+    broadcast_all_play(mut srv, WITHER_BAR_PACKET_ID)
+}
+
+priv fn wither_bar_sync(mut srv: ServerState, ueid: u32, dim: u8, mx: f64, mz: f64, progress: f32, st: xb_mobs.WitherMemory) -> xb_mobs.WitherMemory needs { xb_net.NetTransport } {
+    let out = st
+    if !out.bar_sent {
+        wither_bar_add(mut srv, ueid, dim, mx, mz, progress)
+        out.bar_sent = true
+        out.bar_progress = progress
+        return out
+    }
+    if progress != out.bar_progress {
+        wither_bar_update(mut srv, ueid, dim, mx, mz, progress)
+        out.bar_progress = progress
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Block destruction and explosions
+// ---------------------------------------------------------------------------
+
+priv fn wither_drop_block(mut srv: ServerState, st: u32, bx: i32, by: i32, bz: i32) needs { xb_net.NetTransport } {
+    let drop_name = srv.stage6.blocks.drop_item_name(st)
+    if drop_name.is_empty() || drop_name == "minecraft:air" {
+        return
+    }
+    let item_opt = new_item_stack_by_name(srv, drop_name, 1u8)
+    let .Some(stack) = item_opt else { return }
+    let _ = drop_from_block(mut srv, xb_math.BlockPos.new(bx, by, bz), move stack)
+}
+
+priv fn wither_break_box(mut srv: ServerState, dim: u8, cx: f64, cy: f64, cz: f64) needs { xb_net.NetTransport } {
+    let bx = floor_to_i32(cx)
+    let by = floor_to_i32(cy)
+    let bz = floor_to_i32(cz)
+    let half = 1i32
+    let tall = 3i32
+    let to_break: Vec<xb_math.BlockPos> = []
+    for x in (bx - half)..=(bx + half) {
+        for y in by..=(by + tall) {
+            for z in (bz - half)..=(bz + half) {
+                let bp = xb_math.BlockPos.new(x, y, z)
+                let st = s8_dim_block(srv, dim, bp)
+                if st == 0u32 {
+                    continue
+                }
+                let name = with_block_name(srv, st)
+                if smp_is_wither_immune_name(name) {
+                    continue
+                }
+                to_break.push(bp)
+            }
+        }
+    }
+    let destroyed = false
+    for i in 0..to_break.len() {
+        let bp = to_break[i]
+        let st = s8_dim_block(srv, dim, bp)
+        if st == 0u32 {
+            continue
+        }
+        if smp_set_block_dim(mut srv, dim, bp, 0u32) {
+            destroyed = true
+            if srv.stage7.gamerules.do_tile_drops {
+                wither_drop_block(mut srv, st, bp.x, bp.y, bp.z)
+            }
+        }
+    }
+    if destroyed {
+        srv.writer.clear()
+        xb_proto.LevelEvent {
+            event_type: 1022,
+            pos: xb_math.BlockPos.new(bx, by, bz),
+            data: 0,
+            global: false,
+        }.encode(mut srv.writer)
+        s8_broadcast_to_viewers_dim(mut srv, dim, cx, cz, xb_proto.PLAY_CB_LEVEL_EVENT)
+    }
+}
+
+priv fn wither_blast_resistance(srv: ServerState, st: u32) -> f32 {
+    if st == 0u32 {
+        return 0.0f32
+    }
+    xb_survival.blast_resistance_for_state(srv.stage6.blocks, srv.stage6.fluids.table, st)
+}
+
+priv fn wither_explode(
+    mut srv: ServerState,
+    dim: u8,
+    ex: f64,
+    ey: f64,
+    ez: f64,
+    power: f64,
+    mob_griefing: bool,
+    drop_decay: bool,
+    owner_eid: i32,
+    source_eid: i32,
+) needs { xb_net.NetTransport } {
+    let radius = power.to_f32()
+    let blast = Blast.normal(dim, ex, ey, ez, radius)
+    blast.source = source_eid
+    blast.attacker = owner_eid
+    blast.breaks_blocks = mob_griefing
+    game_event_dispatch(mut srv, dim, GE_EXPLODE, ex, ey, ez, source_eid)
+    let pushes = blast_all(mut srv, blast)
+    // Reached positions for the client's particles, about what the rays of a blast at ground level touch.
+    let broken = (radius * radius * radius * 18.0f32).to_u32()
+    // Blocks via reference ray algorithm.
+    if mob_griefing {
+        let ray_rng = xb_rng.LegacyRandom.new(srv.stage8.rng.next_long())
+        let rng = ray_rng
+        let r2 = radius.to_f64()
+        let step_len = 0.30000001192092896f64
+        let decay = 0.22500001f32
+        let seen: Map<i64, u8> = Map.new()
+        let blocks: Vec<xb_math.BlockPos> = []
+        for xx in 0i32..16i32 {
+            for yy in 0i32..16i32 {
+                for zz in 0i32..16i32 {
+                    if xx != 0 && xx != 15 && yy != 0 && yy != 15 && zz != 0 && zz != 15 {
+                        continue
+                    }
+                    let xd = ((xx.to_f32() / 15.0f32 * 2.0f32) - 1.0f32).to_f64()
+                    let yd = ((yy.to_f32() / 15.0f32 * 2.0f32) - 1.0f32).to_f64()
+                    let zd = ((zz.to_f32() / 15.0f32 * 2.0f32) - 1.0f32).to_f64()
+                    let d = (xd * xd + yd * yd + zd * zd).sqrt()
+                    xd /= d
+                    yd /= d
+                    zd /= d
+                    let sx = xd * step_len
+                    let sy = yd * step_len
+                    let sz = zd * step_len
+                    let remaining = r2 * (0.7 + rng.next_float().to_f64() * 0.6)
+                    let xp = ex
+                    let yp = ey
+                    let zp = ez
+                    let guard = 0i32
+                    while remaining > 0.0 && guard < 256 {
+                        guard += 1
+                        let bp = xb_math.BlockPos.new(floor_to_i32(xp), floor_to_i32(yp), floor_to_i32(zp))
+                        let st = s8_dim_block(srv, dim, bp)
+                        if st != 0u32 {
+                            let resist = wither_blast_resistance(srv, st)
+                            if resist > 0.0f32 {
+                                remaining -= ((resist + 0.3f32) * 0.3f32).to_f64()
+                            }
+                            if remaining > 0.0 {
+                                let name = with_block_name(srv, st)
+                                if !smp_is_wither_immune_name(name) && !seen.contains(bp.pack_long()) {
+                                    seen.insert(bp.pack_long(), 0u8)
+                                    blocks.push(bp)
+                                }
+                            }
+                        }
+                        xp += sx
+                        yp += sy
+                        zp += sz
+                        remaining -= decay.to_f64()
+                    }
+                }
+            }
+        }
+        let drops = BlastDrops.new()
+        for i in 0..blocks.len() {
+            let bp = blocks[i]
+            let st = s8_dim_block(srv, dim, bp)
+            if st == 0u32 {
+                continue
+            }
+            let name = with_block_name(srv, st)
+            if smp_is_wither_immune_name(name) {
+                continue
+            }
+            let resist = wither_blast_resistance(srv, st)
+            if resist >= 3600000.0f32 {
+                continue
+            }
+            let drop = true
+            if drop_decay {
+                drop = rng.next_float() < (1.0f32 / radius)
+            }
+            if smp_set_block_dim(mut srv, dim, bp, 0u32) {
+                if drop {
+                    blast_drops_add(srv, mut drops, srv.stage6.blocks.drop_item_name(st), bp)
+                }
+            }
+        }
+        let pending = srv.stage8.pending_dim
+        srv.stage8.pending_dim = dim
+        blast_drops_spawn(mut srv, drops)
+        srv.stage8.pending_dim = pending
+    }
+    blast_send(mut srv, blast, broken, pushes)
+}
+
+// ---------------------------------------------------------------------------
+// Wither skulls
+// ---------------------------------------------------------------------------
+
+priv fn wither_velocity_rotations(vx: f64, vy: f64, vz: f64) -> (f32, f32) {
+    let sd = (vx * vx + vz * vz).sqrt()
+    let yaw = (xb_ai.atan2(vx, vz) * 57.2957763671875).to_f32()
+    let pitch = (xb_ai.atan2(vy, sd) * 57.2957763671875).to_f32()
+    (yaw, pitch)
+}
+
+priv fn wither_spawn_skull(
+    mut srv: ServerState,
+    dim: u8,
+    head: u64,
+    owner_eid: i32,
+    mx: f64,
+    center_y: f64,
+    mz: f64,
+    body_rot: f32,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    dangerous: bool,
+) needs { xb_net.NetTransport } {
+    let hx: f64 = if head == 0u64 {
+        mx
+    } else {
+        let angle = (body_rot + 180.0f32 * (head.to_f32() - 1.0f32)) * 0.017453292f32
+        mx + (angle.to_f64().cos().to_f32().to_f64()) * 1.3
+    }
+    let hy: f64 = center_y + if head == 0u64 { 3.0 } else { 2.2 }
+    let hz: f64 = if head == 0u64 {
+        mz
+    } else {
+        let angle = (body_rot + 180.0f32 * (head.to_f32() - 1.0f32)) * 0.017453292f32
+        mz + (angle.to_f64().sin().to_f32().to_f64()) * 1.3
+    }
+    // Level event 1024 at the reference center block position.
+    srv.writer.clear()
+    xb_proto.LevelEvent {
+        event_type: 1024,
+        pos: xb_math.BlockPos.new(floor_to_i32(mx), floor_to_i32(center_y), floor_to_i32(mz)),
+        data: 0,
+        global: false,
+    }.encode(mut srv.writer)
+    s8_broadcast_to_viewers_dim(mut srv, dim, mx, mz, xb_proto.PLAY_CB_LEVEL_EVENT)
+    let dx = tx - hx
+    let dy = ty - hy
+    let dz = tz - hz
+    let len = (dx * dx + dy * dy + dz * dz).sqrt()
+    if len == 0.0 {
+        return
+    }
+    let vx = dx / len * 0.1
+    let vy = dy / len * 0.1
+    let vz = dz / len * 0.1
+    let (yaw, pitch) = wither_velocity_rotations(vx, vy, vz)
+    let eid = srv.next_entity_id
+    srv.next_entity_id += 1
+    let e = S8ExtraEntity {
+        entity_id: eid,
+        kind: S8_EXTRA_WITHER_SKULL,
+        dim,
+        x: hx,
+        y: hy - WITHER_SKULL_HALF,
+        z: hz,
+        vx,
+        vy,
+        vz,
+        yaw,
+        pitch,
+        on_ground: false,
+        age: 0u32,
+        fuse: if dangerous { 1 } else { 0 },
+        size: 0,
+        no_ai: false,
+        in_ground: false,
+        alive: true,
+    }
+    if dim != 0u8 {
+        srv.stage8.entity_dims.insert(eid, dim)
+    }
+    let m = s8_extra_meta_default(S8_EXTRA_WITHER_SKULL)
+    m.owner_eid = owner_eid
+    s8_extra_meta_put(mut srv, eid, m)
+    srv.stage8.extras.push(e)
+}
+
+priv fn wither_apply_wither_effect_to_player(mut srv: ServerState, cid: u64, duration: i32) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(cid) else { return }
+    if !s.vitals.dead && s.vitals.gamemode != .Spectator {
+        let inst = xb_player.EffectInstance.new(.Wither, 1u8, duration)
+        xb_player.apply(mut s.vitals.effects, inst)
+        let _ = send_update_mob_effect(mut srv, s.conn_id, s.entity_id, inst)
+    }
+    srv.sessions.insert(cid, move s)
+}
+
+priv fn wither_skull_hit_player(mut srv: ServerState, cid: u64, peid: i32, owner_eid: i32, sx: f64, sy: f64, sz: f64, hl: bool) needs { xb_net.NetTransport } {
+    let dmg = if hl { 8.0f32 } else { 5.0f32 }
+    s8_apply_mob_damage_to_player(
+        mut srv,
+        peid,
+        dmg,
+        .PlayerAttack,
+        owner_eid,
+        .Some(xb_proto.WireVec3 { x: sx, y: sy, z: sz }),
+        false,
+        false,
+        "was shot by a wither skull",
+    )
+    let secs: i32 = if srv.stage8.difficulty == 2u8 {
+        10
+    } else if srv.stage8.difficulty == 3u8 {
+        40
+    } else {
+        0
+    }
+    if secs > 0 {
+        wither_apply_wither_effect_to_player(mut srv, cid, secs * 20)
+    }
+}
+
+priv fn wither_skull_explode(mut srv: ServerState, eid: i32, dim: u8, x: f64, y: f64, z: f64, owner_eid: i32) needs { xb_net.NetTransport } {
+    let mob_griefing = srv.stage7.gamerules.mob_griefing
+    wither_explode(mut srv, dim, x, y, z, 1.0, mob_griefing, true, owner_eid, eid)
+}
+
+pub fn s8_tick_wither_skull(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { xb_net.NetTransport } {
+    srv.stage8.phys_dim = e.dim
+    if !e.alive {
+        return e
+    }
+    let m0 = s8_extra_meta_of(srv, e.entity_id, e.kind)
+    let m = m0
+    let owner = m.owner_eid
+    let dangerous = e.fuse == 1
+    let vx = e.vx
+    let vy = e.vy
+    let vz = e.vz
+    let speed = (vx * vx + vy * vy + vz * vz).sqrt()
+    if speed > 0.0 {
+        let s = 0.1 / speed
+        vx += vx * s
+        vy += vy * s
+        vz += vz * s
+    }
+    let box0 = xb_math.Aabb.new(e.x - WITHER_SKULL_HALF, e.y, e.z - WITHER_SKULL_HALF, e.x + WITHER_SKULL_HALF, e.y + 0.3125, e.z + WITHER_SKULL_HALF)
+    let in_water = s8_box_in_water(srv, box0)
+    let inertia: f64 = if in_water {
+        0.800000011920929
+    } else if dangerous {
+        0.73
+    } else {
+        0.949999988079071
+    }
+    vx *= inertia
+    vy *= inertia
+    vz *= inertia
+    // Owner alive check.
+    let owner_alive = if owner == 0 {
+        true
+    } else if srv.stage8.mobs.contains(owner.cast_unsigned()) {
+        if srv.stage8.mobs.row_of(owner.cast_unsigned()) is .Some(row) {
+            let v = srv.stage8.mobs.hot.view_of()
+            row < srv.stage8.mobs.hot.len() && v.alive[row]
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if !owner_alive {
+        e.alive = false
+        srv.stage8.phys_dim = 0u8
+        return e
+    }
+    let hit_block = s8_ray_clip(srv, e.x, e.y, e.z, vx, vy, vz)
+    let seg_dx = vx
+    let seg_dy = vy
+    let seg_dz = vz
+    // Player hit.
+    let ids = s8_take_conn_ids(mut srv)
+    let hit_player_cid: u64 = 0u64
+    let hit_player_eid: i32 = 0i32
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        let pbox: Option<xb_math.Aabb> = match srv.sessions.get_view(cid) {
+            .Some(p) => {
+                if p.vitals.dead || p.vitals.gamemode == .Spectator {
+                    .None
+                } else if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != e.dim {
+                    .None
+                } else if p.entity_id == owner {
+                    .None
+                } else {
+                    .Some(xb_math.Aabb.new(
+                        p.x - xb_player.PLAYER_HALF_WIDTH,
+                        p.y,
+                        p.z - xb_player.PLAYER_HALF_WIDTH,
+                        p.x + xb_player.PLAYER_HALF_WIDTH,
+                        p.y + xb_player.PLAYER_HEIGHT,
+                        p.z + xb_player.PLAYER_HALF_WIDTH,
+                    ))
+                }
+            },
+            .None => .None,
+        }
+        if pbox is .Some(pb) {
+            if s8_segment_hits_box(e.x, e.y, e.z, seg_dx, seg_dy, seg_dz, pb) {
+                hit_player_cid = cid
+                if srv.sessions.get_view(cid) is .Some(ps) {
+                    hit_player_eid = ps.entity_id
+                }
+                break
+            }
+        }
+    }
+    // Mob hit.
+    let hit_mob_eid: u32 = 0u32
+    let hit_mob_pos: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let mn = srv.stage8.mobs.hot.len()
+    let mv = srv.stage8.mobs.hot.view_of()
+    for i in 0..mn {
+        if !mv.alive[i] {
+            continue
+        }
+        let meid = mv.entity_id[i]
+        if meid.cast_signed() == owner {
+            continue
+        }
+        if (srv.stage8.entity_dims.lookup(meid.cast_signed()) ?? 0u8) != e.dim {
+            continue
+        }
+        let .Some(kind) = xb_mobs.MobKind.from_id(mv.kind_id[i]) else { continue }
+        let spec = xb_mobs.mob_spec(kind)
+        let hw = spec.width * 0.5
+        let boxm = xb_math.Aabb.new(mv.x[i] - hw, mv.y[i], mv.z[i] - hw, mv.x[i] + hw, mv.y[i] + spec.height, mv.z[i] + hw)
+        if s8_segment_hits_box(e.x, e.y, e.z, seg_dx, seg_dy, seg_dz, boxm) {
+            hit_mob_eid = meid
+            hit_mob_pos = (mv.x[i], mv.y[i], mv.z[i])
+            break
+        }
+    }
+    srv.stage8.conn_ids_buf = move ids
+    let hit_any = hit_block.is_some() || hit_player_eid != 0 || hit_mob_eid != 0u32
+    // Move.
+    if !hit_any {
+        e.x += vx
+        e.y += vy
+        e.z += vz
+    } else if hit_block is .Some(h) {
+        let (hx, hy, hz, _dir) = h
+        e.x = hx
+        e.y = hy
+        e.z = hz
+    }
+    e.vx = vx
+    e.vy = vy
+    e.vz = vz
+    e.age += 1u32
+    if hit_player_eid != 0 {
+        let hl = owner != 0
+        let (sx, sy, sz) = (e.x, e.y, e.z)
+        wither_skull_hit_player(mut srv, hit_player_cid, hit_player_eid, owner, sx, sy, sz, hl)
+    } else if hit_mob_eid != 0u32 {
+        let dmg = if owner != 0 { 8.0f32 } else { 5.0f32 }
+        let _ = hurt_mob(mut srv, hit_mob_eid, MobHit {
+            amount: dmg, kind: .PlayerAttack, attacker: owner, from_x: hit_mob_pos.0, from_z: hit_mob_pos.2,
+        })
+        let secs: i32 = if srv.stage8.difficulty == 2u8 {
+            10
+        } else if srv.stage8.difficulty == 3u8 {
+            40
+        } else {
+            0
+        }
+        let _ = secs
+    }
+    if hit_any {
+        let (ex, ey, ez) = (e.x, e.y, e.z)
+        wither_skull_explode(mut srv, e.entity_id, e.dim, ex, ey, ez, owner)
+        e.alive = false
+    }
+    s8_extra_meta_put(mut srv, e.entity_id, m)
+    srv.stage8.phys_dim = 0u8
+    e
+}
+
+// ---------------------------------------------------------------------------
+// Nether star drops with extended lifetime
+// ---------------------------------------------------------------------------
+
+priv fn wither_spawn_star(mut srv: ServerState, deid: u32, x: f64, y: f64, z: f64) needs { xb_net.NetTransport } {
+    let stack_opt = new_item_stack_by_name(srv, "minecraft:nether_star", 1u8)
+    let .Some(stack) = stack_opt else { return }
+    let vx = srv.stage8.rng.next_double() * 0.2 - 0.1
+    let vz = srv.stage8.rng.next_double() * 0.2 - 0.1
+    let eid = spawn_ground_item(mut srv, x, y, z, vx, 0.2, vz, move stack, 10u16)
+    if eid >= 0 {
+        srv.stage8.mobs.wither_stars.insert(eid, 0u32)
+    }
+    let _ = deid
+}
+
+priv fn wither_tick_stars(mut srv: ServerState) {
+    if srv.stage8.mobs.wither_stars.is_empty() {
+        return
+    }
+    let keys = srv.stage8.mobs.wither_stars.keys_view()
+    let buf: Vec<i32> = []
+    for i in 0..keys.len() {
+        buf.push(keys[i])
+    }
+    for i in 0..buf.len() {
+        let eid = buf[i]
+        let elapsed = srv.stage8.mobs.wither_stars.lookup(eid) ?? 0u32
+        let slot_opt = srv.entities.slot_by_entity_id(eid)
+        if slot_opt is .None {
+            let _ = srv.stage8.mobs.wither_stars.remove(eid)
+            continue
+        }
+        let slot = slot_opt ?? 0u32
+        let slot_u = slot.to_u64()
+        let alive = srv.entities.rows.view_of().alive[slot_u]
+        if !alive {
+            let _ = srv.stage8.mobs.wither_stars.remove(eid)
+            continue
+        }
+        if elapsed < 6000u32 {
+            let v = srv.entities.rows.view_of_mut()
+            v.age_ticks[slot_u] = 0u32
+            srv.stage8.mobs.wither_stars.insert(eid, elapsed + 1u32)
+        } else {
+            let _ = srv.stage8.mobs.wither_stars.remove(eid)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Random flying position and movement helpers
+// ---------------------------------------------------------------------------
+
+priv fn wither_first_rand_float(mut r: xb_rng.LegacyRandom) -> (f32, xb_rng.LegacyRandom) {
+    let v = r.next_float()
+    (v, r)
+}
+
+priv fn wither_pick_flying_pos(
+    srv: ServerState,
+    dim: u8,
+    mx: f64,
+    my: f64,
+    mz: f64,
+    xdir: f64,
+    zdir: f64,
+    mut rng_in: xb_rng.LegacyRandom,
+) -> Option<(f64, f64, f64, xb_rng.LegacyRandom)> {
+    let rng = rng_in
+    let center = xb_ai.atan2(zdir, xdir) - 1.5707963705062866
+    // HoverRandomPos: 10 attempts.
+    for _ in 0..10u64 {
+        let yrad = center + (2.0 * rng.next_float().to_f64() - 1.0) * 1.5707963705062866
+        let dist = rng.next_double().sqrt() * 8.0 * 1.4142135623730951
+        let xt = -dist * yrad.sin()
+        let zt = dist * yrad.cos()
+        if xt.abs() > 8.0 || zt.abs() > 8.0 {
+            continue
+        }
+        let yt = rng.next_int_bounded(15) - 7
+        let bx = floor_to_i32(xt + mx)
+        let by = floor_to_i32(yt.to_f64() + my)
+        let bz = floor_to_i32(zt + mz)
+        if by < -64 || by >= 320 {
+            continue
+        }
+        let below_ok = if dim == srv.active_dim {
+            s8_phys_block(srv, xb_math.BlockPos.new(bx, by - 1, bz)) != 0u32
+        } else {
+            s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, by - 1, bz)) != 0u32
+        }
+        if !below_ok {
+            continue
+        }
+        // moveUpToAboveSolid up = 1..3
+        let up = rng.next_int_bounded(3) + 1
+        let y = by
+        let solid_here = true
+        let g: i32 = 0
+        while g < 64 {
+            g += 1
+            let st = s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, y, bz))
+            let solid = st != 0u32
+            if !solid {
+                break
+            }
+            y += 1
+        }
+        let first = y
+        let k = 0
+        while k < up {
+            k += 1
+            if y <= 320 {
+                y += 1
+                if s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, y, bz)) != 0u32 {
+                    y -= 1
+                    break
+                }
+            }
+        }
+        let _ = first
+        let _ = solid_here
+        let _ = g
+        let st = s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, y, bz))
+        let nm = with_block_name(srv, st)
+        if nm == "minecraft:water" || nm == "minecraft:lava" {
+            continue
+        }
+        return .Some((bx.to_f64() + 0.5, y.to_f64(), bz.to_f64() + 0.5, rng))
+    }
+    // AirAndWaterRandomPos: 10 attempts.
+    let rng2 = rng
+    for _ in 0..10u64 {
+        let yrad = center + (2.0 * rng2.next_float().to_f64() - 1.0) * 1.5707963705062866
+        let dist = rng2.next_double().sqrt() * 8.0 * 1.4142135623730951
+        let xt = -dist * yrad.sin()
+        let zt = dist * yrad.cos()
+        if xt.abs() > 8.0 || zt.abs() > 8.0 {
+            continue
+        }
+        let yt = rng2.next_int_bounded(9) - 6
+        let bx = floor_to_i32(xt + mx)
+        let by = floor_to_i32(yt.to_f64() + my)
+        let bz = floor_to_i32(zt + mz)
+        if by < -64 || by >= 320 {
+            continue
+        }
+        let g: i32 = 0
+        while g < 64 && s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, by, bz)) != 0u32 {
+            g += 1
+            by += 1
+        }
+        let st = s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, by, bz))
+        let nm = with_block_name(srv, st)
+        if nm == "minecraft:water" || nm == "minecraft:lava" {
+            continue
+        }
+        return .Some((bx.to_f64() + 0.5, by.to_f64(), bz.to_f64() + 0.5, rng2))
+    }
+    let _ = rng_in
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Per-tick WitherBoss
+// ---------------------------------------------------------------------------
+
+pub fn wither_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+    // Extended-lifetime star age emulation (age -6000 in the reference).
+    wither_tick_stars(mut srv)
+    // Drain deaths and spawn nether stars / remove boss bars.
+    let deaths = std.mem.replace(mut srv.stage8.mobs.wither_deaths, [])
+    for i in 0..deaths.len() {
+        let d = deaths[i]
+        wither_spawn_star(mut srv, d.0, d.1, d.2, d.3)
+        wither_bar_remove(mut srv, d.0)
+    }
+    srv.stage8.mobs.wither_deaths = move deaths
+    srv.stage8.mobs.wither_deaths.clear()
+    if srv.stage8.mobs.is_empty() {
+        return
+    }
+    let buf = std.mem.replace(mut srv.stage8.smp_ids_buf, [])
+    buf.clear()
+    {
+        let n = srv.stage8.mobs.hot.len()
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..n {
+            if !v.alive[i] {
+                continue
+            }
+            if v.kind_id[i] == xb_mobs.MobKind.Wither.to_id() {
+                buf.push(v.entity_id[i])
+            }
+        }
+    }
+    for i in 0..buf.len() {
+        let ueid = buf[i]
+        wither_tick_one(mut srv, ueid)
+    }
+    buf.clear()
+    srv.stage8.smp_ids_buf = move buf
+}
+
+priv fn wither_tick_one(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
+    let Some((mx, my, mz, vx, vy, vz, yaw, pitch, hp, max_hp)) = wither_row_snapshot(srv, ueid) else {
+        return
+    }
+    let dim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+    let wcount = (srv.stage8.mobs.tick_counts.lookup(ueid) ?? 0u32) + 1u32
+    srv.stage8.mobs.tick_counts.insert(ueid, wcount)
+    // Peaceful check_despawn.
+    if srv.stage8.difficulty == 0u8 {
+        if srv.stage8.mobs.despawn_mob(ueid) {
+            s8_broadcast_mob_remove_at(mut srv, ueid, mx, mz)
+            s8_cleanup_entity_state(mut srv, ueid.cast_signed())
+        }
+        return
+    }
+    let st: xb_mobs.WitherMemory = match srv.stage8.mobs.wither_state.lookup(ueid) {
+        .Some(s) => s,
+        .None => {
+            let seed = srv.stage8.rng.next_long()
+            let ns = xb_mobs.WitherMemory.new(seed)
+            let inv0 = smp_extra_get_i32(srv, ueid, "Invul") ?? 0
+            ns.invul = inv0
+            ns.meta_inv = inv0
+            ns
+        },
+    };
+    srv.stage8.mobs.wither_invul.insert(ueid, if st.invul > 0 { st.invul.cast_unsigned() } else { 0u32 })
+    let no_ai = srv.stage7.entity_no_ai.contains(ueid.cast_signed())
+    let center_y = my + WITHER_HALF_HEIGHT
+    let powered = hp <= max_hp / 2.0f32
+
+    // ---- pre_tick movement override ----
+    let dm_x = vx
+    let dm_y = vy * 0.6
+    let dm_z = vz
+    if st.target_a > 0 && st.invul <= 0 {
+        if wither_target_pos(srv, dim, st.target_a) is .Some(tp) {
+            let tp_y = tp.1
+            if center_y < tp_y || (!powered && center_y < tp_y + 5.0) {
+                let yd = dm_y
+                yd = std.f64.max(yd, 0.0)
+                yd += 0.3 - yd * 0.6000000238418579
+                dm_y = yd
+            }
+            let dx = tp.0 - mx
+            let dz = tp.2 - mz
+            if dx * dx + dz * dz > 9.0 {
+                let len = (dx * dx + dz * dz).sqrt()
+                let nx = dx / len
+                let nz = dz / len
+                dm_x = dm_x + nx * 0.3 - dm_x * 0.6
+                dm_z = dm_z + nz * 0.3 - dm_z * 0.6
+            }
+        }
+    }
+    let yaw_new = yaw
+    if dm_x * dm_x + dm_z * dm_z > 0.05 {
+        yaw_new = (xb_ai.atan2(dm_z, dm_x).to_f32()) * 57.295776f32 - 90.0f32
+    }
+    if no_ai {
+        if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+            if row < srv.stage8.mobs.hot.len() {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.vx[row] = dm_x
+                v.vy[row] = dm_y
+                v.vz[row] = dm_z
+                v.yaw[row] = yaw_new
+            }
+        }
+        srv.stage8.mobs.wither_state.insert(ueid, st)
+        return
+    }
+
+    // ---- invulnerable branch ----
+    if st.invul > 0 {
+        let new_count = st.invul - 1
+        let progress = 1.0f32 - new_count.to_f32() / WITHER_INVUL_TICKS.to_f32()
+        if new_count <= 0 {
+            let mob_griefing = srv.stage7.gamerules.mob_griefing
+            wither_explode(mut srv, dim, mx, center_y + WITHER_HALF_HEIGHT, mz, WITHER_POWER, mob_griefing, true, ueid.cast_signed(), ueid.cast_signed())
+            broadcast_level_event(
+                mut srv,
+                1023,
+                xb_math.BlockPos.new(floor_to_i32(mx), floor_to_i32(my), floor_to_i32(mz)),
+                0,
+                true,
+                .None,
+            )
+        }
+        st.invul = new_count
+        smp_extra_set_i32(mut srv, ueid, "Invul", new_count)
+        srv.stage8.mobs.wither_invul.insert(ueid, if new_count > 0 { new_count.cast_unsigned() } else { 0u32 })
+        if new_count == 0 {
+            let _ = srv.stage8.mobs.wither_invul.remove(ueid)
+        }
+        if wcount % 10u32 == 0u32 && hp < max_hp {
+            if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+                if row < srv.stage8.mobs.hot.len() {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    v.hp[row] = std.f32.min(max_hp, hp + 10.0f32)
+                }
+            }
+        }
+        st = wither_bar_sync(mut srv, ueid, dim, mx, mz, progress, st)
+        st = wither_meta_sync(mut srv, ueid, dim, mx, mz, st)
+        if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+            if row < srv.stage8.mobs.hot.len() {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.vx[row] = dm_x
+                v.vy[row] = dm_y
+                v.vz[row] = dm_z
+                v.yaw[row] = yaw_new
+            }
+        }
+        srv.stage8.mobs.wither_state.insert(ueid, st)
+        return
+    }
+
+    // ---- active pre_tick ----
+    // Heal every 20 ticks.
+    if wcount % 20u32 == 0u32 && hp < max_hp {
+        if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+            if row < srv.stage8.mobs.hot.len() {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.hp[row] = std.f32.min(max_hp, hp + 1.0f32)
+            }
+        }
+    }
+    // Mirror live target into head A.
+    let live_target: i32 = if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            srv.stage8.mobs.hot.view_of().target_entity_id[row].cast_signed()
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+    st.target_a = live_target
+
+    // ---- head targeting + shooting ----
+    let rng = st.rng
+    let difficulty_ok = srv.stage8.difficulty == 2u8 || srv.stage8.difficulty == 3u8
+    let shots: Vec<(u64, f64, f64, f64, bool)> = Vec.with_capacity(4)
+    for hi in 0u64..2u64 {
+        let which = hi + 1u64
+        let next_v = if which == 1u64 { st.next_b } else { st.next_c }
+        if wcount.cast_signed() < next_v {
+            continue
+        }
+        let rolled = wcount.cast_signed() + 10 + rng.next_int_bounded(10)
+        if which == 1u64 {
+            st.next_b = rolled
+        } else {
+            st.next_c = rolled
+        }
+        if difficulty_ok {
+            let idle = if which == 1u64 { st.idle_b } else { st.idle_c }
+            if which == 1u64 {
+                st.idle_b = idle + 1
+            } else {
+                st.idle_c = idle + 1
+            }
+            if idle > 15 {
+                let xt = mx + rng.next_double() * 20.0 - 10.0
+                let yt = center_y + rng.next_double() * 10.0 - 5.0
+                let zt = mz + rng.next_double() * 20.0 - 10.0
+                shots.push((which, xt, yt, zt, true))
+                if which == 1u64 {
+                    st.idle_b = 0
+                } else {
+                    st.idle_c = 0
+                }
+            }
+        }
+        let head_t = if which == 1u64 { st.target_b } else { st.target_c }
+        let valid = wither_head_valid(srv, dim, ueid.cast_signed(), head_t, mx, center_y, mz)
+        if valid is .Some(t) {
+            if wither_target_pos(srv, dim, t) is .Some(tp) {
+                shots.push((which, tp.0, tp.1 + 1.0, tp.2, false))
+            }
+            let nt = wcount.cast_signed() + 40 + rng.next_int_bounded(20)
+            if which == 1u64 {
+                st.next_b = nt
+                st.idle_b = 0
+            } else {
+                st.next_c = nt
+                st.idle_c = 0
+            }
+        } else {
+            if which == 1u64 {
+                st.target_b = 0
+            } else {
+                st.target_c = 0
+            }
+            let cands = wither_nearby_targets(srv, dim, ueid.cast_signed(), mx, center_y, mz)
+            if !cands.is_empty() {
+                    let pick_idx = rng.next_int_bounded(cands.len().to_i32())
+                    let pick = cands[pick_idx.cast_unsigned().to_u64()]
+                if which == 1u64 {
+                    st.target_b = pick
+                } else {
+                    st.target_c = pick
+                }
+            }
+        }
+    }
+    // Main head RangedAttackGoal.
+    if wcount.cast_signed() >= st.main_next {
+        if live_target > 0 {
+            if wither_target_pos(srv, dim, live_target) is .Some(tp) {
+                let dx = mx - tp.0
+                let dz = mz - tp.2
+                if dx * dx + dz * dz <= 400.0 {
+                    let dangerous = rng.next_float() < 0.001f32
+                    shots.push((0u64, tp.0, tp.1, tp.2, dangerous))
+                    st.main_next = wcount.cast_signed() + 40
+                }
+            }
+        }
+    }
+    st.rng = rng
+    let body_rot = yaw_new
+    for si in 0..shots.len() {
+        let s = shots[si]
+        wither_spawn_skull(
+            mut srv,
+            dim,
+            s.0,
+            ueid.cast_signed(),
+            mx,
+            center_y,
+            mz,
+            body_rot,
+            s.1,
+            s.2,
+            s.3,
+            s.4,
+        )
+    }
+
+    // ---- block destruction countdown ----
+    if st.destroy_blocks > 0 {
+        let next_tick = st.destroy_blocks - 1
+        if next_tick == 0 && srv.stage7.gamerules.mob_griefing {
+            wither_break_box(mut srv, dim, mx, center_y, mz)
+        }
+        st.destroy_blocks = next_tick
+    }
+
+    // ---- goals (full tick every other tick, like GoalSelector) ----
+    let full_tick = (((wcount.cast_signed().wrapping_add(ueid.cast_signed())) % 2) == 0) || wcount <= 1u32
+    if full_tick {
+        // Target selector: hurt-by priority 1 then nearest attackable priority 2.
+        let cur_target: i32 = live_target
+        if st.last_hurt_by != 0 {
+            let hb = st.last_hurt_by
+            if wither_is_valid_body_target(srv, dim, hb, mx, my, mz) {
+                cur_target = hb
+                st.last_hurt_by = 0
+            } else {
+                st.last_hurt_by = 0
+            }
+        } else if cur_target != 0 {
+            if !wither_is_valid_body_target(srv, dim, cur_target, mx, my, mz) {
+                cur_target = 0
+            }
+        }
+        if cur_target == 0 {
+            let found = wither_nearest_target(srv, dim, ueid.cast_signed(), mx, my, mz)
+            if found != 0 {
+                cur_target = found
+            }
+        }
+        if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+            if row < srv.stage8.mobs.hot.len() {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.target_entity_id[row] = cur_target.cast_unsigned()
+            }
+        }
+        st.target_a = cur_target
+        // Random flying stroll goal (WaterAvoidingRandomFlyingGoal).
+        if st.nav_has {
+            let ddx = st.nav_x - mx
+            let ddy = st.nav_y - my
+            let ddz = st.nav_z - mz
+            if ddx * ddx + ddz * ddz < 0.25 && ddy.abs() < 0.75 {
+                st.nav_has = false
+            }
+        } else {
+            let bound = 60
+            if st.rng.next_int_bounded(bound) == 0 {
+                let pitch_now = if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+                    if row < srv.stage8.mobs.hot.len() { srv.stage8.mobs.hot.view_of().pitch[row] } else { 0.0f32 }
+                } else { 0.0f32 }
+                let yawr = yaw_new.to_f64() * 0.017453292f64
+                let pitchr = pitch_now.to_f64() * 0.017453292f64
+                let vxdir = -yawr.sin() * pitchr.cos()
+                let vzdir = yawr.cos() * pitchr.cos()
+                let picked = wither_pick_flying_pos(srv, dim, mx, my, mz, vxdir, vzdir, mut st.rng)
+                if picked is .Some(p) {
+                    st.nav_has = true
+                    st.nav_x = p.0
+                    st.nav_y = p.1
+                    st.nav_z = p.2
+                    st.rng = p.3
+                }
+            }
+        }
+        // Look goals: random look and look at player (cosmetic steering direction).
+        if wcount.to_u64() >= st.look_until && st.rng.next_float() < 0.02f32 {
+            let hold = st.rng.next_int_bounded(20).cast_unsigned().to_u64()
+            st.look_until = wcount.to_u64() + 20u64 + hold
+            st.look_yaw = st.rng.next_int_bounded(360).to_f32()
+            st.look_pitch = st.rng.next_int_bounded(61).to_f32() - 30.0f32
+        }
+    }
+
+    // ---- controls: FlyingMoveControl ----
+    let yya: f64 = 0.0
+    let zza: f64 = 0.0
+    let x_rot = pitch
+    if st.nav_has {
+        let xd = st.nav_x - mx
+        let yd = st.nav_y - my
+        let zd = st.nav_z - mz
+        let dd = xd * xd + yd * yd + zd * zd
+        if dd >= xb_ai.MIN_SPEED_SQR {
+            let target_yaw = (xb_ai.atan2(zd, xd) * 57.2957763671875).to_f32() - 90.0f32
+            yaw_new = xb_ai.rotlerp(yaw_new, target_yaw, 90.0f32)
+            let speed = 0.6f64
+            zza = speed
+            let sd = (xd * xd + zd * zd).sqrt()
+            if yd.abs() > 9.999999747378752e-6 || sd > 9.999999747378752e-6 {
+                let x_rot_d = (-(xb_ai.atan2(yd, sd) * 57.2957763671875)).to_f32()
+                x_rot = xb_ai.rotlerp(x_rot, x_rot_d, 10.0f32)
+                if yd > 9.999999747378752e-6 {
+                    yya = speed
+                } else if yd < -9.999999747378752e-6 {
+                    yya = -speed
+                }
+            }
+        }
+    }
+    // Look control toward the stored random heading while idle.
+    if wcount.to_u64() < st.look_until && !st.nav_has {
+        yaw_new = xb_ai.rotlerp(yaw_new, st.look_yaw, 10.0f32)
+        x_rot = xb_ai.rotlerp(x_rot, st.look_pitch, 10.0f32)
+    }
+
+    // ---- travel_flying ----
+    let tvx = dm_x
+    let tvy = dm_y
+    let tvz = dm_z
+    let in_len_sq = yya * yya + zza * zza
+    if in_len_sq >= 1.0000000116860974e-7 {
+        let sy0 = yya
+        let sz0 = zza
+        if in_len_sq > 1.0 {
+            let l = in_len_sq.sqrt()
+            sy0 = yya / l
+            sz0 = zza / l
+        }
+        let sy = sy0 * 0.02
+        let sz = sz0 * 0.02
+        let ang = yaw_new * 0.017453292f32
+        let sin = (ang.to_f64()).sin().to_f32().to_f64()
+        let cos = (ang.to_f64()).cos().to_f32().to_f64()
+        tvx -= sz * sin
+        tvy += sy
+        tvz += sz * cos
+    }
+    // collide and drag
+    srv.stage8.phys_dim = dim
+    let box = xb_math.Aabb.new(mx - WITHER_HALF_WIDTH, my, mz - WITHER_HALF_WIDTH, mx + WITHER_HALF_WIDTH, my + WITHER_HEIGHT, mz + WITHER_HALF_WIDTH)
+    let in_water = s8_box_in_water(srv, box)
+    let drag: f64 = if in_water {
+        0.800000011920929
+    } else {
+        0.9100000262260437
+    }
+    let mv = s8_sweep_aabb_ctx(
+        srv,
+        box,
+        tvx,
+        tvy,
+        tvz,
+        s8_ctx_moving(my),
+    )
+    let nx = mx
+    let ny = my
+    let nz = mz
+    if s8_should_apply_move(tvx, tvy, tvz, mv.x, mv.y, mv.z) {
+        nx += mv.x
+        ny += mv.y
+        nz += mv.z
+    }
+    let feet_state = s8_dim_block(srv, dim, xb_math.BlockPos.new(floor_to_i32(nx), floor_to_i32(ny), floor_to_i32(nz)))
+    let sf = srv.stage8.node_table.speed_factor(feet_state).to_f64()
+    if sf != 1.0 {
+        tvx *= sf
+        tvz *= sf
+    }
+    tvx *= drag
+    tvy *= drag
+    tvz *= drag
+    srv.stage8.phys_dim = 0u8
+
+    // ---- write row + bar/meta ----
+    if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.x[row] = nx
+            v.y[row] = ny
+            v.z[row] = nz
+            v.vx[row] = tvx
+            v.vy[row] = tvy
+            v.vz[row] = tvz
+            v.yaw[row] = yaw_new
+            v.pitch[row] = x_rot
+            v.on_ground[row] = mv.on_ground
+        }
+    }
+    let health_now = if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() { srv.stage8.mobs.hot.view_of().hp[row] } else { 0.0f32 }
+    } else { 0.0f32 }
+    let progress = if max_hp > 0.0f32 { health_now / max_hp } else { 0.0f32 }
+    st = wither_bar_sync(mut srv, ueid, dim, nx, nz, progress, st)
+    st = wither_meta_sync(mut srv, ueid, dim, nx, nz, st)
+    srv.stage8.mobs.wither_state.insert(ueid, st)
+}
+
+priv fn wither_row_snapshot(srv: ServerState, ueid: u32) -> Option<(f64, f64, f64, f64, f64, f64, f32, f32, f32, f32)> {
+    let .Some(row) = srv.stage8.mobs.row_of(ueid) else { return .None }
+    let v = srv.stage8.mobs.hot.view_of()
+    if row >= srv.stage8.mobs.hot.len() || !v.alive[row] {
+        return .None
+    }
+    .Some((
+        v.x[row],
+        v.y[row],
+        v.z[row],
+        v.vx[row],
+        v.vy[row],
+        v.vz[row],
+        v.yaw[row],
+        v.pitch[row],
+        v.hp[row],
+        v.max_hp[row],
+    ))
+}
+
+priv fn wither_meta_sync(mut srv: ServerState, ueid: u32, dim: u8, mx: f64, mz: f64, st: xb_mobs.WitherMemory) -> xb_mobs.WitherMemory needs { xb_net.NetTransport } {
+    let out = st
+    if !out.meta_ready {
+        wither_broadcast_meta(mut srv, ueid, dim, mx, mz, 16u8, out.target_a)
+        wither_broadcast_meta(mut srv, ueid, dim, mx, mz, 17u8, out.target_b)
+        wither_broadcast_meta(mut srv, ueid, dim, mx, mz, 18u8, out.target_c)
+        wither_broadcast_meta(mut srv, ueid, dim, mx, mz, 19u8, out.invul)
+        out.meta_ready = true
+        out.meta_a = out.target_a
+        out.meta_b = out.target_b
+        out.meta_c = out.target_c
+        out.meta_inv = out.invul
+        return out
+    }
+    if out.target_a != out.meta_a {
+        wither_broadcast_meta(mut srv, ueid, dim, mx, mz, 16u8, out.target_a)
+        out.meta_a = out.target_a
+    }
+    if out.target_b != out.meta_b {
+        wither_broadcast_meta(mut srv, ueid, dim, mx, mz, 17u8, out.target_b)
+        out.meta_b = out.target_b
+    }
+    if out.target_c != out.meta_c {
+        wither_broadcast_meta(mut srv, ueid, dim, mx, mz, 18u8, out.target_c)
+        out.meta_c = out.target_c
+    }
+    if out.invul != out.meta_inv {
+        wither_broadcast_meta(mut srv, ueid, dim, mx, mz, 19u8, out.invul)
+        out.meta_inv = out.invul
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// check_spawn: soul sand + wither skulls pattern
+// ---------------------------------------------------------------------------
+
+priv fn wither_is_soul_base(srv: ServerState, dim: u8, x: i32, y: i32, z: i32) -> bool {
+    let name = with_block_name(srv, s8_dim_block(srv, dim, xb_math.BlockPos.new(x, y, z)))
+    let short = if name.starts_with("minecraft:") { name[10..name.len()].clone() } else { name.clone() }
+    short == "soul_sand" || short == "soul_soil"
+}
+
+priv fn wither_is_skull_block(srv: ServerState, dim: u8, x: i32, y: i32, z: i32) -> bool {
+    let name = with_block_name(srv, s8_dim_block(srv, dim, xb_math.BlockPos.new(x, y, z)))
+    let short = if name.starts_with("minecraft:") { name[10..name.len()].clone() } else { name.clone() }
+    short == "wither_skeleton_skull" || short == "wither_skeleton_wall_skull"
+}
+
+pub fn wither_can_spawn_base(srv: ServerState, dim: u8, x: i32, y: i32, z: i32) -> bool {
+    if y < -62 {
+        return false
+    }
+    if !wither_is_soul_base(srv, dim, x - 1, y, z) { return false }
+    if !wither_is_soul_base(srv, dim, x, y, z) { return false }
+    if !wither_is_soul_base(srv, dim, x + 1, y, z) { return false }
+    if !wither_is_soul_base(srv, dim, x - 1, y - 1, z) { return false }
+    if !wither_is_soul_base(srv, dim, x + 1, y - 1, z) { return false }
+    let c = with_block_name(srv, s8_dim_block(srv, dim, xb_math.BlockPos.new(x, y - 1, z)))
+    let cs = if c.starts_with("minecraft:") { c[10..c.len()].clone() } else { c.clone() }
+    cs == "air"
+}
+
+pub fn wither_check_spawn(mut srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> bool needs { xb_net.NetTransport } {
+    if srv.stage8.difficulty == 0u8 {
+        return false
+    }
+    let st = s8_dim_block(srv, dim, pos)
+    let name = with_block_name(srv, st)
+    let short = if name.starts_with("minecraft:") { name[10..name.len()].clone() } else { name.clone() }
+    if short != "wither_skeleton_skull" && short != "wither_skeleton_wall_skull" {
+        return false
+    }
+    // pattern: skull at (x,y+1,z) with base around y; try pattern origin below skull.
+    let bx = pos.x
+    let by = pos.y - 1
+    let bz = pos.z
+    if !wither_is_skull_block(srv, dim, bx - 1, pos.y, bz) { return false }
+    if !wither_is_skull_block(srv, dim, bx, pos.y, bz) { return false }
+    if !wither_is_skull_block(srv, dim, bx + 1, pos.y, bz) { return false }
+    if !wither_is_soul_base(srv, dim, bx - 1, by, bz) { return false }
+    if !wither_is_soul_base(srv, dim, bx, by, bz) { return false }
+    if !wither_is_soul_base(srv, dim, bx + 1, by, bz) { return false }
+    if !wither_is_soul_base(srv, dim, bx - 1, by - 1, bz) { return false }
+    if !wither_is_soul_base(srv, dim, bx + 1, by - 1, bz) { return false }
+    let b1 = with_block_name(srv, s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, by - 1, bz)))
+    let b1s = if b1.starts_with("minecraft:") { b1[10..b1.len()].clone() } else { b1.clone() }
+    if b1s != "air" {
+        return false
+    }
+    // Clear pattern blocks and spawn an invulnerable wither at the bottom sand +0.5/+0.55.
+    let spawn_x = bx.to_f64() + 0.5
+    let spawn_y = (by - 1).to_f64() + 0.55
+    let spawn_z = bz.to_f64() + 0.5
+    // Pattern cells: 3 skulls, 5 base blocks, 1 air beneath.
+    for dx in -1i32..=1i32 {
+        let _ = smp_set_block_dim(mut srv, dim, xb_math.BlockPos.new(bx + dx, pos.y, bz), 0u32)
+        let _ = smp_set_block_dim(mut srv, dim, xb_math.BlockPos.new(bx + dx, by, bz), 0u32)
+        let _ = smp_set_block_dim(mut srv, dim, xb_math.BlockPos.new(bx + dx, by - 1, bz), 0u32)
+    }
+    let eid = summon_mob(mut srv, "minecraft:wither", spawn_x, spawn_y, spawn_z)
+    if eid is .Err(_) {
+        return false
+    }
+    let seid = srv.stage8.last_summon_eid
+    if seid >= 0 {
+        let ueid = seid.cast_unsigned()
+        let seed = srv.stage8.rng.next_long()
+        let st = xb_mobs.WitherMemory.new(seed)
+        st.invul = WITHER_INVUL_TICKS
+        st.meta_inv = WITHER_INVUL_TICKS
+        srv.stage8.mobs.wither_state.insert(ueid, st)
+        srv.stage8.mobs.wither_invul.insert(ueid, WITHER_INVUL_TICKS.cast_unsigned())
+        smp_extra_set_i32(mut srv, ueid, "Invul", WITHER_INVUL_TICKS)
+        if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+            if row < srv.stage8.mobs.hot.len() {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                let max_hp = v.max_hp[row]
+                v.hp[row] = max_hp / 3.0f32
+            }
+        }
+        return true
+    }
+    true
+}
+

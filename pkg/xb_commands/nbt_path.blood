@@ -1,0 +1,693 @@
+/// Minecraft NBT path parsing, matching, and mutation for `/data` and `/execute if data`.
+namespace xb_commands
+
+/// One element of a parsed NBT path.
+pub enum NbtPathStep {
+    Key(str)
+    /// List position; negative counts from the end.
+    Index(i64)
+    Filter(xb_nbt.NbtCompound)
+}
+
+/// Parsed NBT path. `root_filter` holds a leading `{...}` compound filter
+/// (`execute if data block ... {cooking_time_spent:0}`).
+pub struct NbtPath {
+    pub raw: str,
+    pub steps: Vec<NbtPathStep>,
+    pub root_filter: Option<xb_nbt.NbtCompound>,
+}
+
+/// Operation for `/data modify`.
+@derive(Copy, Eq, Show)
+pub enum NbtModifyOp {
+    Set
+    Append
+    Prepend
+    Insert(u64)
+    Merge
+}
+
+priv fn np_slice(s: str, a: u64, b: u64) -> str {
+    let n = s.len()
+    let lo = if a > n { n } else { a }
+    let hi = if b > n { n } else { b }
+    if hi <= lo {
+        return ""
+    }
+    s[s.floor_char_boundary(lo)..s.floor_char_boundary(hi)].clone()
+}
+
+priv fn np_err(pos: u64, move msg: str) -> ParseError {
+    ParseError.new(move msg, pos)
+}
+
+/// Finds the index of the bracket/brace closing the one at `start`.
+priv fn np_find_close(s: str, start: u64, open_b: u8, close_b: u8) -> Option<u64> {
+    let n = s.len()
+    let depth: u64 = 0u64
+    let in_str: u8 = 0u8
+    let esc = false
+    loop (i: u64 = start) {
+        if i >= n {
+            break .None
+        }
+        let b = s.byte(i)
+        if in_str != 0u8 {
+            if esc {
+                esc = false
+            } else if b == 92u8 {
+                esc = true
+            } else if b == in_str {
+                in_str = 0u8
+            }
+            continue(i + 1u64)
+        }
+        if b == 34u8 || b == 39u8 {
+            in_str = b
+            continue(i + 1u64)
+        }
+        if b == open_b {
+            depth += 1u64
+        } else if b == close_b {
+            if depth == 0u64 {
+                break .Some(i)
+            }
+            depth -= 1u64
+        }
+        continue(i + 1u64)
+    }
+}
+
+/// Parses an NBT path (`a.b[0].c`, `Items[{id:"minecraft:stone"}]`, `{foo:1}`).
+priv fn np_parse_quoted_key(s: str, start: u64) -> (str, u64) fails { ParseError } {
+    let quote = s.byte(start)
+    let n = s.len()
+    let out = std.bytes.Bytes.new()
+    loop (i: u64 = start + 1u64) {
+        if i >= n {
+            fail np_err(start, "Invalid NBT path element")
+        }
+        let b = s.byte(i)
+        if b == quote {
+            let text = out.into_str() catch {
+                std.Malformed { .. } => { fail np_err(start, "Invalid NBT path element") },
+            }
+            break (move text, i + 1u64)
+        }
+        if b == 92u8 { // backslash escape
+            if i + 1u64 >= n {
+                fail np_err(start, "Invalid NBT path element")
+            }
+            let e = s.byte(i + 1u64)
+            let decoded = match e {
+                98u8 => 8u8,
+                102u8 => 12u8,
+                110u8 => 10u8,
+                114u8 => 13u8,
+                116u8 => 9u8,
+                _ => e,
+            }
+            out.push_byte(decoded)
+            continue(i + 2u64)
+        }
+        out.push_byte(b)
+        continue(i + 1u64)
+    }
+}
+
+pub fn parse_nbt_path(raw: str) -> NbtPath fails { ParseError } {
+    let s = raw.trim()
+    let steps: Vec<NbtPathStep> = []
+    let root_filter: Option<xb_nbt.NbtCompound> = .None
+    if s.is_empty() {
+        return NbtPath { raw: s.clone(), steps: move steps, root_filter: root_filter }
+    }
+    if s.byte(0u64) == 123u8 {
+        let parsed_opt: Option<(xb_nbt.NbtTag, u64)> = try {
+            .Some(xb_nbt.parse_snbt_prefix(s)?)
+        } catch {
+            err => {
+                match err {
+                    .SnbtError { pos, message } => {
+                        fail np_err(pos, "Invalid SNBT: $message")
+                    },
+                    _ => fail np_err(0u64, "Invalid SNBT path filter"),
+                }
+            },
+        }
+        let .Some((tag, used)) = parsed_opt else {
+            fail np_err(0u64, "Invalid SNBT path filter")
+        }
+        match move tag {
+            .Compound(c) => {
+                root_filter = .Some(move c)
+            },
+            _ => fail np_err(0u64, "Invalid NBT path element"),
+        }
+        let rest = np_slice(s, used, s.len()).trim()
+        if !rest.is_empty() {
+            fail np_err(used, "Invalid NBT path element")
+        }
+        return NbtPath { raw: s.clone(), steps: move steps, root_filter: move root_filter }
+    }
+    let n = s.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b == 46u8 { // '.'
+            continue(i + 1u64)
+        }
+        if b == 91u8 { // '['
+            let .Some(close) = np_find_close(s, i + 1u64, 91u8, 93u8) else {
+                fail np_err(i, "Invalid NBT path element")
+            }
+            let inner = np_slice(s, i + 1u64, close).trim()
+            if inner.is_empty() {
+                // `[]` selects every element, as an empty filter does.
+                steps.push(.Filter(xb_nbt.NbtCompound.new()))
+                continue(close + 1u64)
+            }
+            if inner.byte(0u64) == 123u8 { // '{'
+                let comp_opt: Option<xb_nbt.NbtCompound> = try {
+                    .Some(xb_nbt.parse_snbt_compound(inner)?)
+                } catch {
+                    err => {
+                        match err {
+                            .SnbtError { pos, message } => {
+                                fail np_err(i + 1u64 + pos, "Invalid SNBT: $message")
+                            },
+                            _ => fail np_err(i, "Invalid NBT path filter"),
+                        }
+                    },
+                }
+                let .Some(comp) = comp_opt else {
+                    fail np_err(i, "Invalid NBT path filter")
+                }
+                steps.push(.Filter(move comp))
+            } else {
+                let negative = inner.byte(0u64) == 45u8 // '-'
+                let digits = if negative { np_slice(inner, 1u64, inner.len()) } else { inner.clone() }
+                let idx_opt: Option<u64> = try {
+                    .Some(std.num.parse_u64(digits)?)
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => .None,
+                }
+                let .Some(idx) = idx_opt else {
+                    fail np_err(i + 1u64, "Invalid NBT path element")
+                }
+                if idx > 2147483647u64 {
+                    fail np_err(i + 1u64, "Invalid NBT path element")
+                }
+                steps.push(.Index(if negative { -(idx.to_i64()) } else { idx.to_i64() }))
+            }
+            continue(close + 1u64)
+        }
+        let start = i
+        let j = i
+        let key = ""
+        if s.byte(i) == 34u8 || s.byte(i) == 39u8 { // quoted key
+            let parsed = np_parse_quoted_key(s, i)?
+            j = parsed.1
+            key = move parsed.0
+            if j < n && s.byte(j) != 46u8 && s.byte(j) != 91u8 {
+                fail np_err(j, "Invalid NBT path element")
+            }
+        } else {
+            while j < n && s.byte(j) != 46u8 && s.byte(j) != 91u8 {
+                j += 1u64
+            }
+            if j == start {
+                fail np_err(i, "Invalid NBT path element")
+            }
+            key = np_slice(s, start, j)
+        }
+        steps.push(.Key(move key))
+        continue(j)
+    }
+    if steps.is_empty() {
+        fail np_err(0u64, "Invalid NBT path element")
+    }
+    NbtPath { raw: s.clone(), steps: move steps, root_filter: root_filter }
+}
+
+/// Position in a list of `len` elements that index step `n` names; `len` when it is out of range.
+priv fn np_list_pos(n: i64, len: u64) -> u64 {
+    let at = if n < 0i64 { n + len.to_i64() } else { n }
+    if at < 0i64 || at.to_u64() >= len { len } else { at.to_u64() }
+}
+
+priv fn np_filter_matches(filter: xb_nbt.NbtCompound, element: Option<view xb_nbt.NbtTag>) -> bool {
+    filter.is_empty() || xb_nbt.compare_nbt(.Compound(xb_nbt.clone_compound(filter)), element)
+}
+
+priv fn np_step_get(
+    move tag: xb_nbt.NbtTag,
+    steps: [NbtPathStep],
+    idx: u64,
+    mut out: Vec<xb_nbt.NbtTag>,
+) {
+    if idx >= steps.len() {
+        out.push(move tag)
+        return
+    }
+    match steps[idx] {
+        .Key(k) => {
+            match move tag {
+                .Compound(c) => {
+                    if c.get_cloned(k) is .Some(child) {
+                        np_step_get(move child, steps, idx + 1u64, mut out)
+                    }
+                },
+                _ => {},
+            }
+        },
+        .Index(at) => {
+            match move tag {
+                .List(l) => {
+                    if l.get_cloned(np_list_pos(at, l.items.len())) is .Some(child) {
+                        np_step_get(move child, steps, idx + 1u64, mut out)
+                    }
+                },
+                .IntArray(v) => {
+                    let pos = np_list_pos(at, v.len())
+                    if pos < v.len() {
+                        np_step_get(.Int(v[pos]), steps, idx + 1u64, mut out)
+                    }
+                },
+                _ => {},
+            }
+        },
+        .Filter(f) => {
+            match move tag {
+                .List(l) => {
+                    for i in 0..l.items.len() {
+                        if np_filter_matches(f, l.get_view(i)) {
+                            if l.get_cloned(i) is .Some(child) {
+                                np_step_get(move child, steps, idx + 1u64, mut out)
+                            }
+                        }
+                    }
+                },
+                .Compound(c) => {
+                    let probe = xb_nbt.NbtTag.Compound(xb_nbt.clone_compound(c))
+                    if xb_nbt.compare_nbt(.Compound(xb_nbt.clone_compound(f)), .Some(probe)) {
+                        np_step_get(.Compound(c), steps, idx + 1u64, mut out)
+                    }
+                },
+                _ => {},
+            }
+        },
+    }
+}
+
+/// Returns every tag matched by the path (in document order).
+pub fn NbtPath.get(p: NbtPath, root: xb_nbt.NbtCompound) -> Vec<xb_nbt.NbtTag> {
+    let out: Vec<xb_nbt.NbtTag> = []
+    let rf_opt: Option<xb_nbt.NbtCompound> = match p.root_filter {
+        .Some(f) => .Some(xb_nbt.clone_compound(f)),
+        .None => .None,
+    }
+    if rf_opt is .Some(f) {
+        let probe = xb_nbt.NbtTag.Compound(xb_nbt.clone_compound(root))
+        if xb_nbt.compare_nbt(.Compound(f), .Some(probe)) {
+            out.push(.Compound(xb_nbt.clone_compound(root)))
+        }
+        return out
+    }
+    if p.steps.is_empty() {
+        out.push(.Compound(xb_nbt.clone_compound(root)))
+        return out
+    }
+    np_step_get(.Compound(xb_nbt.clone_compound(root)), p.steps.view_of(), 0u64, mut out)
+    out
+}
+
+/// Number of tags matched by the path.
+pub fn NbtPath.count_matching(p: NbtPath, root: xb_nbt.NbtCompound) -> u64 {
+    p.get(root).len()
+}
+
+/// Returns true when any tag matches the path.
+pub fn NbtPath.exists(p: NbtPath, root: xb_nbt.NbtCompound) -> bool {
+    !p.get(root).is_empty()
+}
+
+/// Recursively merges `src` into `dst` (compound-into-compound, otherwise replace).
+/// Returns true when `dst` changed.
+pub fn merge_compound(mut dst: xb_nbt.NbtCompound, src: xb_nbt.NbtCompound) -> bool {
+    let before = xb_nbt.clone_compound(dst)
+    merge_compound_raw(mut dst, src)
+    !xb_nbt.compounds_equal_unordered(before, dst)
+}
+
+priv fn merge_compound_raw(mut dst: xb_nbt.NbtCompound, src: xb_nbt.NbtCompound) {
+    let keys = src.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let .Some(v) = src.get_cloned(k) else { continue }
+        let existing_opt = dst.get_cloned(k)
+        if existing_opt is .Some(ev) {
+            match ev {
+                .Compound(d) => {
+                    match v {
+                        .Compound(s) => {
+                            merge_compound_raw(mut d, s)
+                            dst.insert(k.clone(), .Compound(move d))
+                        },
+                        other => {
+                            dst.insert(k.clone(), move other)
+                        },
+                    }
+                },
+                _ => {
+                    dst.insert(k.clone(), move v)
+                },
+            }
+        } else {
+            dst.insert(k.clone(), move v)
+        }
+    }
+}
+
+priv fn np_list_insert(mut l: xb_nbt.NbtList, at: u64, move value: xb_nbt.NbtTag) -> bool {
+    let n = l.items.len()
+    if at > n {
+        return false
+    }
+    l.items.push(.End)
+    loop (i: u64 = n) {
+        if i <= at {
+            break
+        }
+        let prev = xb_nbt.clone_tag(l.items[i - 1u64])
+        l.items[i] = move prev
+        continue(i - 1u64)
+    }
+    l.items[at] = move value
+    true
+}
+
+priv fn np_apply_op(
+    move existing: xb_nbt.NbtTag,
+    op: NbtModifyOp,
+    move value: xb_nbt.NbtTag,
+) -> (xb_nbt.NbtTag, u64) {
+    match op {
+        .Set => (move value, 1u64),
+        .Merge => match move existing {
+            .Compound(d) => match move value {
+                .Compound(s) => {
+                    let changed = merge_compound(mut d, s)
+                    (.Compound(move d), if changed { 1u64 } else { 0u64 })
+                },
+                other => (move other, 1u64),
+            },
+            _ => (move value, 1u64),
+        },
+        .Append => match move existing {
+            .List(l) => {
+                l.push(move value)
+                (.List(move l), 1u64)
+            },
+            other => (move other, 0u64),
+        },
+        .Prepend => match move existing {
+            .List(l) => {
+                let ok = np_list_insert(mut l, 0u64, move value)
+                (.List(move l), if ok { 1u64 } else { 0u64 })
+            },
+            other => (move other, 0u64),
+        },
+        .Insert(at) => match move existing {
+            .List(l) => {
+                let ok = np_list_insert(mut l, at, move value)
+                (.List(move l), if ok { 1u64 } else { 0u64 })
+            },
+            other => (move other, 0u64),
+        },
+    }
+}
+
+priv fn np_modify_at(
+    move tag: xb_nbt.NbtTag,
+    steps: [NbtPathStep],
+    idx: u64,
+    op: NbtModifyOp,
+    move value: xb_nbt.NbtTag,
+) -> (xb_nbt.NbtTag, u64) {
+    if idx >= steps.len() {
+        return np_apply_op(move tag, op, move value)
+    }
+    match steps[idx] {
+        .Key(k) => {
+            match move tag {
+                .Compound(c) => {
+                    if idx + 1u64 == steps.len() {
+                        let existing = c.get_cloned(k) ?? .End
+                        let (newv, cnt) = np_apply_op(move existing, op, move value)
+                        if cnt > 0u64 {
+                            c.insert(k.clone(), move newv)
+                        }
+                        return (.Compound(move c), cnt)
+                    }
+                    let .Some(child) = c.get_cloned(k) else {
+                        return (.Compound(move c), 0u64)
+                    }
+                    let (nchild, cnt) = np_modify_at(move child, steps, idx + 1u64, op, move value)
+                    if cnt > 0u64 {
+                        c.insert(k.clone(), move nchild)
+                    }
+                    (.Compound(move c), cnt)
+                },
+                other => (move other, 0u64),
+            }
+        },
+        .Index(at) => {
+            match move tag {
+                .List(l) => {
+                    let n = np_list_pos(at, l.items.len())
+                    if idx + 1u64 == steps.len() {
+                        if n < l.items.len() {
+                            let existing = l.get_cloned(n) ?? .End
+                            let (newv, cnt) = np_apply_op(move existing, op, move value)
+                            if cnt > 0u64 {
+                                l.items[n] = move newv
+                            }
+                            return (.List(move l), cnt)
+                        }
+                        return (.List(move l), 0u64)
+                    }
+                    let .Some(child) = l.get_cloned(n) else {
+                        return (.List(move l), 0u64)
+                    }
+                    let (nchild, cnt) = np_modify_at(move child, steps, idx + 1u64, op, move value)
+                    if cnt > 0u64 {
+                        l.items[n] = move nchild
+                    }
+                    (.List(move l), cnt)
+                },
+                other => (move other, 0u64),
+            }
+        },
+        .Filter(f) => {
+            match move tag {
+                .List(l) => {
+                    let total: u64 = 0u64
+                    if idx + 1u64 == steps.len() {
+                        for i in 0..l.items.len() {
+                            if np_filter_matches(f, l.get_view(i)) {
+                                let existing = l.get_cloned(i) ?? .End
+                                let (newv, cnt) = np_apply_op(move existing, op, xb_nbt.clone_tag(value))
+                                if cnt > 0u64 {
+                                    l.items[i] = move newv
+                                    total += cnt
+                                }
+                            }
+                        }
+                    } else {
+                        for i in 0..l.items.len() {
+                            if np_filter_matches(f, l.get_view(i)) {
+                                let child = xb_nbt.clone_tag(l.items[i])
+                                let (nchild, cnt) = np_modify_at(move child, steps, idx + 1u64, op, xb_nbt.clone_tag(value))
+                                if cnt > 0u64 {
+                                    l.items[i] = move nchild
+                                    total += cnt
+                                }
+                            }
+                        }
+                    }
+                    (.List(move l), total)
+                },
+                .Compound(c) => {
+                    let probe = xb_nbt.NbtTag.Compound(xb_nbt.clone_compound(c))
+                    if xb_nbt.compare_nbt(.Compound(xb_nbt.clone_compound(f)), .Some(probe)) {
+                        let inner = xb_nbt.clone_compound(c)
+                        return np_modify_at(.Compound(move inner), steps, idx + 1u64, op, move value)
+                    }
+                    (.Compound(move c), 0u64)
+                },
+                other => (move other, 0u64),
+            }
+        },
+    }
+}
+
+/// Applies `/data modify <op> <value>` at `p`. Returns the number of modified tags.
+pub fn NbtPath.modify(p: NbtPath, mut root: xb_nbt.NbtCompound, op: NbtModifyOp, move value: xb_nbt.NbtTag) -> u64 {
+    let rf_opt: Option<xb_nbt.NbtCompound> = match p.root_filter {
+        .Some(f) => .Some(xb_nbt.clone_compound(f)),
+        .None => .None,
+    }
+    if rf_opt is .Some(f) {
+        let probe = xb_nbt.NbtTag.Compound(xb_nbt.clone_compound(root))
+        if xb_nbt.compare_nbt(.Compound(f), .Some(probe)) {
+            let (nr, cnt) = np_modify_at(.Compound(xb_nbt.clone_compound(root)), p.steps.view_of(), 0u64, op, move value)
+            match move nr {
+                .Compound(c) => root = move c,
+                _ => {},
+            }
+            return cnt
+        }
+        return 0u64
+    }
+    if p.steps.is_empty() {
+        return 0u64
+    }
+    let (nr, cnt) = np_modify_at(.Compound(xb_nbt.clone_compound(root)), p.steps.view_of(), 0u64, op, move value)
+    match move nr {
+        .Compound(c) => root = move c,
+        _ => {},
+    }
+    cnt
+}
+
+priv fn np_remove_at(
+    move tag: xb_nbt.NbtTag,
+    steps: [NbtPathStep],
+    idx: u64,
+) -> (xb_nbt.NbtTag, u64) {
+    if idx >= steps.len() {
+        return (tag, 0u64)
+    }
+    match steps[idx] {
+        .Key(k) => {
+            match move tag {
+                .Compound(c) => {
+                    if idx + 1u64 == steps.len() {
+                        if c.remove(k) is .Some(_) {
+                            return (.Compound(move c), 1u64)
+                        }
+                        return (.Compound(move c), 0u64)
+                    }
+                    let .Some(child) = c.get_cloned(k) else {
+                        return (.Compound(move c), 0u64)
+                    }
+                    let (nchild, cnt) = np_remove_at(move child, steps, idx + 1u64)
+                    if cnt > 0u64 {
+                        c.insert(k.clone(), move nchild)
+                    }
+                    (.Compound(move c), cnt)
+                },
+                other => (move other, 0u64),
+            }
+        },
+        .Index(at) => {
+            match move tag {
+                .List(l) => {
+                    let n = np_list_pos(at, l.items.len())
+                    if idx + 1u64 == steps.len() {
+                        if n < l.items.len() {
+                            let len = l.items.len()
+                            let last = len - 1u64
+                            let _ = l.items.pop() catch { NotFound => .End }
+                            loop (i: u64 = n) {
+                                if i >= last {
+                                    break
+                                }
+                                let nxt = xb_nbt.clone_tag(l.items[i + 1u64])
+                                l.items[i] = move nxt
+                                continue(i + 1u64)
+                            }
+                            return (.List(move l), 1u64)
+                        }
+                        return (.List(move l), 0u64)
+                    }
+                    let .Some(child) = l.get_cloned(n) else {
+                        return (.List(move l), 0u64)
+                    }
+                    let (nchild, cnt) = np_remove_at(move child, steps, idx + 1u64)
+                    if cnt > 0u64 {
+                        l.items[n] = move nchild
+                    }
+                    (.List(move l), cnt)
+                },
+                other => (move other, 0u64),
+            }
+        },
+        .Filter(f) => {
+            match move tag {
+                .List(l) => {
+                    if idx + 1u64 == steps.len() {
+                        let out = xb_nbt.NbtList.new()
+                        let removed: u64 = 0u64
+                        for i in 0..l.items.len() {
+                            if np_filter_matches(f, l.get_view(i)) {
+                                removed += 1u64
+                            } else {
+                                out.push(xb_nbt.clone_tag(l.items[i]))
+                            }
+                        }
+                        return (.List(move out), removed)
+                    }
+                    let total: u64 = 0u64
+                    for i in 0..l.items.len() {
+                        if np_filter_matches(f, l.get_view(i)) {
+                            let child = xb_nbt.clone_tag(l.items[i])
+                            let (nchild, cnt) = np_remove_at(move child, steps, idx + 1u64)
+                            if cnt > 0u64 {
+                                l.items[i] = move nchild
+                                total += cnt
+                            }
+                        }
+                    }
+                    (.List(move l), total)
+                },
+                .Compound(c) => {
+                    let probe = xb_nbt.NbtTag.Compound(xb_nbt.clone_compound(c))
+                    if xb_nbt.compare_nbt(.Compound(xb_nbt.clone_compound(f)), .Some(probe)) {
+                        let inner = xb_nbt.clone_compound(c)
+                        return np_remove_at(.Compound(move inner), steps, idx + 1u64)
+                    }
+                    (.Compound(move c), 0u64)
+                },
+                other => (move other, 0u64),
+            }
+        },
+    }
+}
+
+/// Removes every tag matched by `p` from `root`. Returns the number removed.
+pub fn NbtPath.remove(p: NbtPath, mut root: xb_nbt.NbtCompound) -> u64 {
+    let rf_opt: Option<xb_nbt.NbtCompound> = match p.root_filter {
+        .Some(f) => .Some(xb_nbt.clone_compound(f)),
+        .None => .None,
+    }
+    if rf_opt is .Some(f) {
+        let probe = xb_nbt.NbtTag.Compound(xb_nbt.clone_compound(root))
+        if xb_nbt.compare_nbt(.Compound(f), .Some(probe)) {
+            return 1u64
+        }
+        return 0u64
+    }
+    if p.steps.is_empty() {
+        return 0u64
+    }
+    let (nr, cnt) = np_remove_at(.Compound(xb_nbt.clone_compound(root)), p.steps.view_of(), 0u64)
+    match move nr {
+        .Compound(c) => root = move c,
+        _ => {},
+    }
+    cnt
+}

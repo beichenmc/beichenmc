@@ -1,0 +1,795 @@
+/// Tier-B hot-reloadable multi-world and cuboid portal management plugin (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// Handles `/mv`, `/worlds`, `/mvp`, world lifecycle actions, gamerules, weather/time,
+/// per-world PvP cancellation, wand selection, and chunk-indexed portal triggers with
+/// zero idle overhead when no portals exist or all worlds allow PvP.
+namespace xb_worlds
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn reply_cancel(mut ctx: xb_api.HotPluginContext, msg: str) -> i32 {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    ctx.reply_text = xb_api.own_str(msg)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn split_command(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if body.is_empty() {
+        return ("", "")
+    }
+    try {
+        let idx = body.find(" ")?
+        (to_ascii_lower(body[0..idx]), body[idx..body.len()].trim())
+    } catch {
+        NotFound { .. } => (to_ascii_lower(body), ""),
+    }
+}
+
+priv fn require_op(mut ctx: xb_api.HotPluginContext, prefix: str) -> bool {
+    if ctx.actor_op_level < 2u8 {
+        let _ = reply_cancel(mut ctx, "$prefix Permission denied (requires op level 2+).")
+        return false
+    }
+    true
+}
+
+priv fn handle_portal_command(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    let tokens = split_tokens(args)
+    if tokens.is_empty() {
+        return reply_cancel(
+            mut ctx,
+            "[Portals] Usage: /mvp <wand|pos1|pos2|create|remove|list|info|modify>",
+        )
+    }
+    let sub = to_ascii_lower(tokens[0])
+
+    if sub == "list" {
+        return reply_cancel(mut ctx, format_portal_list(ctx))
+    }
+
+    if sub == "info" {
+        if tokens.len() < 2u64 {
+            return reply_cancel(mut ctx, "[Portals] Usage: /mvp info <name>")
+        }
+        let .Some(p) = get_portal(ctx, tokens[1]) else {
+            return reply_cancel(mut ctx, "[Portals] Unknown portal '${tokens[1]}'.")
+        }
+        return reply_cancel(mut ctx, format_portal_info(ctx, p))
+    }
+
+    if sub == "wand" {
+        if !require_op(mut ctx, "[Portals]") {
+            return xb_api.HOT_RET_CANCEL
+        }
+        set_wand_enabled(mut ctx, ctx.actor_id, true)
+        ctx.emit_give_item(ctx.actor_id, "minecraft:wooden_axe", 1u8)
+        return reply_cancel(
+            mut ctx,
+            "[Portals] Wand enabled (wooden_axe given). Left-click for pos1, right-click for pos2.",
+        )
+    }
+
+    if sub == "pos1" || sub == "pos2" {
+        if !require_op(mut ctx, "[Portals]") {
+            return xb_api.HOT_RET_CANCEL
+        }
+        let wn = normalize_world_lookup(ctx.world_name)
+        let bx = floor_to_i32(ctx.pos_x)
+        let by = floor_to_i32(ctx.pos_y)
+        let bz = floor_to_i32(ctx.pos_z)
+        if tokens.len() >= 4u64 {
+            let .Some(px) = parse_f64_safe(tokens[1]) else {
+                return reply_cancel(mut ctx, "[Portals] Invalid x coordinate '${tokens[1]}'.")
+            }
+            let .Some(py) = parse_f64_safe(tokens[2]) else {
+                return reply_cancel(mut ctx, "[Portals] Invalid y coordinate '${tokens[2]}'.")
+            }
+            let .Some(pz) = parse_f64_safe(tokens[3]) else {
+                return reply_cancel(mut ctx, "[Portals] Invalid z coordinate '${tokens[3]}'.")
+            }
+            bx = floor_to_i32(px)
+            by = floor_to_i32(py)
+            bz = floor_to_i32(pz)
+        }
+        if sub == "pos1" {
+            set_pos1(mut ctx, ctx.actor_id, wn, bx, by, bz)
+            return reply_cancel(mut ctx, "[Portals] pos1 set to $wn ($bx, $by, $bz).")
+        }
+        set_pos2(mut ctx, ctx.actor_id, wn, bx, by, bz)
+        return reply_cancel(mut ctx, "[Portals] pos2 set to $wn ($bx, $by, $bz).")
+    }
+
+    if sub == "create" {
+        if !require_op(mut ctx, "[Portals]") {
+            return xb_api.HOT_RET_CANCEL
+        }
+        if tokens.len() < 3u64 {
+            return reply_cancel(mut ctx, "[Portals] Usage: /mvp create <name> <dest_world> [x y z]")
+        }
+        let .Some(pname) = validate_portal_name(tokens[1]) else {
+            return reply_cancel(mut ctx, "[Portals] Invalid portal name '${tokens[1]}'.")
+        }
+        if get_portal(ctx, pname).is_some() {
+            return reply_cancel(mut ctx, "[Portals] Portal '$pname' already exists.")
+        }
+        let .Some(p1) = get_pos1(ctx, ctx.actor_id) else {
+            return reply_cancel(mut ctx, "[Portals] Set pos1 first with /mvp pos1 or wand.")
+        }
+        let .Some(p2) = get_pos2(ctx, ctx.actor_id) else {
+            return reply_cancel(mut ctx, "[Portals] Set pos2 first with /mvp pos2 or wand.")
+        }
+        if p1.world != p2.world {
+            return reply_cancel(mut ctx, "[Portals] pos1 and pos2 must be in the same world.")
+        }
+        let .Some(dest_world) = validate_world_name(tokens[2]) else {
+            return reply_cancel(mut ctx, "[Portals] Invalid destination world '${tokens[2]}'.")
+        }
+        let has_exact = false
+        let dx = 0.0
+        let dy = 0.0
+        let dz = 0.0
+        if tokens.len() >= 6u64 {
+            let .Some(px) = parse_f64_safe(tokens[3]) else {
+                return reply_cancel(mut ctx, "[Portals] Invalid destination x coordinate.")
+            }
+            let .Some(py) = parse_f64_safe(tokens[4]) else {
+                return reply_cancel(mut ctx, "[Portals] Invalid destination y coordinate.")
+            }
+            let .Some(pz) = parse_f64_safe(tokens[5]) else {
+                return reply_cancel(mut ctx, "[Portals] Invalid destination z coordinate.")
+            }
+            has_exact = true
+            dx = px
+            dy = py
+            dz = pz
+        }
+        let min_x = if p1.x <= p2.x { p1.x } else { p2.x }
+        let max_x = if p1.x >= p2.x { p1.x } else { p2.x }
+        let min_y = if p1.y <= p2.y { p1.y } else { p2.y }
+        let max_y = if p1.y >= p2.y { p1.y } else { p2.y }
+        let min_z = if p1.z <= p2.z { p1.z } else { p2.z }
+        let max_z = if p1.z >= p2.z { p1.z } else { p2.z }
+        let rec = PortalRecord {
+            name: xb_api.own_str(pname),
+            world: xb_api.own_str(p1.world),
+            min_x,
+            min_y,
+            min_z,
+            max_x,
+            max_y,
+            max_z,
+            dest_world: xb_api.own_str(dest_world),
+            has_exact,
+            dest_x: dx,
+            dest_y: dy,
+            dest_z: dz,
+            cooldown_ticks: DEFAULT_PORTAL_COOLDOWN_TICKS,
+        }
+        save_portal(mut ctx, rec, true)
+        return reply_cancel(mut ctx, "[Portals] Created portal '$pname' -> $dest_world.")
+    }
+
+    if sub == "remove" {
+        if !require_op(mut ctx, "[Portals]") {
+            return xb_api.HOT_RET_CANCEL
+        }
+        if tokens.len() < 2u64 {
+            return reply_cancel(mut ctx, "[Portals] Usage: /mvp remove <name>")
+        }
+        if !remove_portal(mut ctx, tokens[1]) {
+            return reply_cancel(mut ctx, "[Portals] Unknown portal '${tokens[1]}'.")
+        }
+        return reply_cancel(mut ctx, "[Portals] Removed portal '${to_ascii_lower(tokens[1])}'.")
+    }
+
+    if sub == "modify" {
+        if !require_op(mut ctx, "[Portals]") {
+            return xb_api.HOT_RET_CANCEL
+        }
+        if tokens.len() < 4u64 {
+            return reply_cancel(mut ctx, "[Portals] Usage: /mvp modify <name> <dest|cooldown|perm> <val>")
+        }
+        let .Some(p) = get_portal(ctx, tokens[1]) else {
+            return reply_cancel(mut ctx, "[Portals] Unknown portal '${tokens[1]}'.")
+        }
+        let prop = to_ascii_lower(tokens[2])
+        let val = tokens[3]
+        if prop == "dest" {
+            let .Some(dest) = parse_portal_dest(val) else {
+                return reply_cancel(mut ctx, "[Portals] Invalid destination '$val'.")
+            }
+            let (dw, exact, dx, dy, dz) = dest
+            let updated = PortalRecord {
+                name: xb_api.own_str(p.name),
+                world: xb_api.own_str(p.world),
+                min_x: p.min_x,
+                min_y: p.min_y,
+                min_z: p.min_z,
+                max_x: p.max_x,
+                max_y: p.max_y,
+                max_z: p.max_z,
+                dest_world: xb_api.own_str(dw),
+                has_exact: exact,
+                dest_x: dx,
+                dest_y: dy,
+                dest_z: dz,
+                cooldown_ticks: p.cooldown_ticks,
+            }
+            save_portal(mut ctx, updated, true)
+            return reply_cancel(mut ctx, "[Portals] Updated destination for '${p.name}' to $val.")
+        }
+        if prop == "cooldown" {
+            let .Some(ticks) = parse_i64_safe(val) else {
+                return reply_cancel(mut ctx, "[Portals] Invalid cooldown ticks '$val'.")
+            }
+            if ticks < 0i64 {
+                return reply_cancel(mut ctx, "[Portals] Cooldown ticks must be >= 0.")
+            }
+            let updated = PortalRecord {
+                name: xb_api.own_str(p.name),
+                world: xb_api.own_str(p.world),
+                min_x: p.min_x,
+                min_y: p.min_y,
+                min_z: p.min_z,
+                max_x: p.max_x,
+                max_y: p.max_y,
+                max_z: p.max_z,
+                dest_world: xb_api.own_str(p.dest_world),
+                has_exact: p.has_exact,
+                dest_x: p.dest_x,
+                dest_y: p.dest_y,
+                dest_z: p.dest_z,
+                cooldown_ticks: ticks,
+            }
+            save_portal(mut ctx, updated, true)
+            return reply_cancel(mut ctx, "[Portals] Updated cooldown for '${p.name}' to ${ticks}t.")
+        }
+        if prop == "perm" {
+            let low = to_ascii_lower(val)
+            let cleared = low == "none" || low == "clear" || low == "-"
+            let next_perm = if cleared { "" } else { val.trim() }
+            set_portal_perm(mut ctx, p.name, next_perm, true)
+            let label = if cleared { "(none)" } else { next_perm }
+            return reply_cancel(mut ctx, "[Portals] Updated permission for '${p.name}' to $label.")
+        }
+        return reply_cancel(mut ctx, "[Portals] Unknown property '$prop'. Use dest, cooldown, or perm.")
+    }
+
+    reply_cancel(
+        mut ctx,
+        "[Portals] Usage: /mvp <wand|pos1|pos2|create|remove|list|info|modify>",
+    )
+}
+
+priv fn handle_world_command(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    let tokens = split_tokens(args)
+    if tokens.is_empty() {
+        return reply_cancel(
+            mut ctx,
+            "[Worlds] Usage: /mv <list|info|create|import|unload|tp|setspawn|spawn|modify|gamerule|portal|reload>",
+        )
+    }
+    let sub = to_ascii_lower(tokens[0])
+
+    if sub == "portal" {
+        let rest = join_tokens_from(tokens.view_of(), 1u64)
+        return handle_portal_command(mut ctx, rest)
+    }
+
+    if sub == "help" {
+        return reply_cancel(
+            mut ctx,
+            "[Worlds] Commands: list, info, create, import, unload, tp, setspawn, spawn, modify, gamerule, portal, reload",
+        )
+    }
+
+    if sub == "list" {
+        return reply_cancel(mut ctx, format_world_list(ctx))
+    }
+
+    if sub == "info" {
+        let target = if tokens.len() >= 2u64 { tokens[1] } else { ctx.world_name }
+        let .Some(w) = get_world(ctx, target) else {
+            return reply_cancel(mut ctx, "[Worlds] Unknown world '${normalize_world_lookup(target)}'.")
+        }
+        return reply_cancel(mut ctx, format_world_info(ctx, w))
+    }
+
+    if sub == "create" {
+        if !require_op(mut ctx, "[Worlds]") {
+            return xb_api.HOT_RET_CANCEL
+        }
+        if tokens.len() < 2u64 {
+            return reply_cancel(mut ctx, "[Worlds] Usage: /mv create <name> [normal|nether|end|void] [flat|vanilla|void] [seed]")
+        }
+        let .Some(wname) = validate_world_name(tokens[1]) else {
+            return reply_cancel(mut ctx, "[Worlds] Invalid world name '${tokens[1]}'.")
+        }
+        if world_exists(ctx, wname) {
+            return reply_cancel(mut ctx, "[Worlds] World '$wname' already exists.")
+        }
+        let env = "normal"
+        if tokens.len() >= 3u64 {
+            let .Some(parsed_env) = parse_world_env(tokens[2]) else {
+                return reply_cancel(mut ctx, "[Worlds] Invalid environment '${tokens[2]}'.")
+            }
+            env = parsed_env
+        }
+        let gen = if env == "void" { "void" } else { "vanilla" }
+        if tokens.len() >= 4u64 {
+            let .Some(parsed_gen) = parse_world_generator(tokens[3]) else {
+                return reply_cancel(mut ctx, "[Worlds] Invalid generator '${tokens[3]}'.")
+            }
+            gen = parsed_gen
+        }
+        let seed: i64 = 0i64
+        if tokens.len() >= 5u64 {
+            let .Some(parsed_seed) = parse_i64_safe(tokens[4]) else {
+                return reply_cancel(mut ctx, "[Worlds] Invalid seed '${tokens[4]}'.")
+            }
+            seed = parsed_seed
+        }
+        let rec = WorldRecord {
+            name: xb_api.own_str(wname),
+            env: xb_api.own_str(env),
+            generator: xb_api.own_str(gen),
+            seed,
+            spawn_x: 0.5,
+            spawn_y: 64.0,
+            spawn_z: 0.5,
+            pvp: true,
+            gamemode: GM_NONE,
+            weather: xb_api.own_str("clear"),
+            time_ticks: 6000i64,
+            difficulty: xb_api.own_str("normal"),
+        }
+        save_world(mut ctx, rec, true)
+        ctx.emit_create_world(wname, env, gen, seed)
+        return reply_cancel(mut ctx, "[Worlds] Created world '$wname' (env=$env gen=$gen seed=$seed).")
+    }
+
+    if sub == "import" {
+        if !require_op(mut ctx, "[Worlds]") {
+            return xb_api.HOT_RET_CANCEL
+        }
+        if tokens.len() < 2u64 {
+            return reply_cancel(mut ctx, "[Worlds] Usage: /mv import <name> [env]")
+        }
+        let .Some(wname) = validate_world_name(tokens[1]) else {
+            return reply_cancel(mut ctx, "[Worlds] Invalid world name '${tokens[1]}'.")
+        }
+        if world_exists(ctx, wname) {
+            return reply_cancel(mut ctx, "[Worlds] World '$wname' is already managed.")
+        }
+        let env = "normal"
+        if tokens.len() >= 3u64 {
+            let .Some(parsed_env) = parse_world_env(tokens[2]) else {
+                return reply_cancel(mut ctx, "[Worlds] Invalid environment '${tokens[2]}'.")
+            }
+            env = parsed_env
+        }
+        let gen = if env == "void" { "void" } else { "vanilla" }
+        let rec = WorldRecord {
+            name: xb_api.own_str(wname),
+            env: xb_api.own_str(env),
+            generator: xb_api.own_str(gen),
+            seed: 0i64,
+            spawn_x: 0.5,
+            spawn_y: 64.0,
+            spawn_z: 0.5,
+            pvp: true,
+            gamemode: GM_NONE,
+            weather: xb_api.own_str("clear"),
+            time_ticks: 6000i64,
+            difficulty: xb_api.own_str("normal"),
+        }
+        save_world(mut ctx, rec, true)
+        ctx.emit_create_world(wname, env, gen, 0i64)
+        return reply_cancel(mut ctx, "[Worlds] Imported world '$wname' (env=$env).")
+    }
+
+    if sub == "unload" {
+        if !require_op(mut ctx, "[Worlds]") {
+            return xb_api.HOT_RET_CANCEL
+        }
+        if tokens.len() < 2u64 {
+            return reply_cancel(mut ctx, "[Worlds] Usage: /mv unload <world>")
+        }
+        let .Some(wname) = validate_world_name(tokens[1]) else {
+            return reply_cancel(mut ctx, "[Worlds] Invalid world name '${tokens[1]}'.")
+        }
+        if wname == DEFAULT_WORLD_NAME {
+            return reply_cancel(mut ctx, "[Worlds] Cannot unload default world 'world'.")
+        }
+        if !world_exists(ctx, wname) {
+            return reply_cancel(mut ctx, "[Worlds] Unknown world '$wname'.")
+        }
+        remove_world(mut ctx, wname)
+        ctx.emit_unload_world(wname)
+        return reply_cancel(mut ctx, "[Worlds] Unloaded world '$wname'.")
+    }
+
+    if sub == "tp" {
+        if tokens.len() < 2u64 {
+            return reply_cancel(mut ctx, "[Worlds] Usage: /mv tp <world> [player]")
+        }
+        let target_world = normalize_world_lookup(tokens[1])
+        let .Some(w) = get_world(ctx, target_world) else {
+            return reply_cancel(mut ctx, "[Worlds] Unknown world '$target_world'.")
+        }
+        let dest_player_id = ctx.actor_id
+        let tp_other = false
+        if tokens.len() >= 3u64 {
+            let pname = tokens[2]
+            if to_ascii_lower(pname) != to_ascii_lower(ctx.actor_name) {
+                if !require_op(mut ctx, "[Worlds]") {
+                    return xb_api.HOT_RET_CANCEL
+                }
+                if ctx.target_id == 0u64 {
+                    return reply_cancel(mut ctx, "[Worlds] Target player '$pname' is unavailable.")
+                }
+                if !ctx.target_name.is_empty() && to_ascii_lower(ctx.target_name) != to_ascii_lower(pname) {
+                    return reply_cancel(mut ctx, "[Worlds] Target player mismatch for '$pname'.")
+                }
+                dest_player_id = ctx.target_id
+                tp_other = true
+            }
+        }
+        ctx.emit_teleport_world(dest_player_id, w.name, w.spawn_x, w.spawn_y, w.spawn_z, 0.0f32, 0.0f32)
+        if w.gamemode != GM_NONE {
+            ctx.emit_set_gamemode(dest_player_id, w.gamemode)
+        }
+        if tp_other {
+            return reply_cancel(mut ctx, "[Worlds] Teleported ${tokens[2]} to '${w.name}'.")
+        }
+        return reply_cancel(mut ctx, "[Worlds] Teleported to '${w.name}'.")
+    }
+
+    if sub == "setspawn" {
+        if !require_op(mut ctx, "[Worlds]") {
+            return xb_api.HOT_RET_CANCEL
+        }
+        let wn = normalize_world_lookup(ctx.world_name)
+        let .Some(w) = get_world(ctx, wn) else {
+            return reply_cancel(mut ctx, "[Worlds] Unknown world '$wn'.")
+        }
+        let updated = WorldRecord {
+            name: xb_api.own_str(w.name),
+            env: xb_api.own_str(w.env),
+            generator: xb_api.own_str(w.generator),
+            seed: w.seed,
+            spawn_x: ctx.pos_x,
+            spawn_y: ctx.pos_y,
+            spawn_z: ctx.pos_z,
+            pvp: w.pvp,
+            gamemode: w.gamemode,
+            weather: xb_api.own_str(w.weather),
+            time_ticks: w.time_ticks,
+            difficulty: xb_api.own_str(w.difficulty),
+        }
+        save_world(mut ctx, updated, true)
+        return reply_cancel(
+            mut ctx,
+            "[Worlds] Spawn for '$wn' set to (${ctx.pos_x}, ${ctx.pos_y}, ${ctx.pos_z}).",
+        )
+    }
+
+    if sub == "spawn" {
+        let target = if tokens.len() >= 2u64 { tokens[1] } else { ctx.world_name }
+        let .Some(w) = get_world(ctx, target) else {
+            return reply_cancel(mut ctx, "[Worlds] Unknown world '${normalize_world_lookup(target)}'.")
+        }
+        ctx.emit_teleport_world(ctx.actor_id, w.name, w.spawn_x, w.spawn_y, w.spawn_z, 0.0f32, 0.0f32)
+        return reply_cancel(mut ctx, "[Worlds] Teleported to spawn of '${w.name}'.")
+    }
+
+    if sub == "modify" {
+        if !require_op(mut ctx, "[Worlds]") {
+            return xb_api.HOT_RET_CANCEL
+        }
+        if tokens.len() < 3u64 {
+            return reply_cancel(
+                mut ctx,
+                "[Worlds] Usage: /mv modify <pvp|gamemode|weather|time|alias|difficulty> <val> [world]",
+            )
+        }
+        let prop = to_ascii_lower(tokens[1])
+        let val = tokens[2]
+        let target = if tokens.len() >= 4u64 { tokens[3] } else { ctx.world_name }
+        let .Some(w) = get_world(ctx, target) else {
+            return reply_cancel(mut ctx, "[Worlds] Unknown world '${normalize_world_lookup(target)}'.")
+        }
+
+        if prop == "pvp" {
+            let .Some(pvp_val) = parse_bool_safe(val) else {
+                return reply_cancel(mut ctx, "[Worlds] Invalid pvp value '$val'. Use true or false.")
+            }
+            let updated = WorldRecord {
+                name: xb_api.own_str(w.name),
+                env: xb_api.own_str(w.env),
+                generator: xb_api.own_str(w.generator),
+                seed: w.seed,
+                spawn_x: w.spawn_x,
+                spawn_y: w.spawn_y,
+                spawn_z: w.spawn_z,
+                pvp: pvp_val,
+                gamemode: w.gamemode,
+                weather: xb_api.own_str(w.weather),
+                time_ticks: w.time_ticks,
+                difficulty: xb_api.own_str(w.difficulty),
+            }
+            save_world(mut ctx, updated, true)
+            return reply_cancel(mut ctx, "[Worlds] Set pvp=$pvp_val for '${w.name}'.")
+        }
+
+        if prop == "gamemode" {
+            let .Some(gm) = parse_world_gamemode(val) else {
+                return reply_cancel(mut ctx, "[Worlds] Invalid gamemode '$val'.")
+            }
+            let updated = WorldRecord {
+                name: xb_api.own_str(w.name),
+                env: xb_api.own_str(w.env),
+                generator: xb_api.own_str(w.generator),
+                seed: w.seed,
+                spawn_x: w.spawn_x,
+                spawn_y: w.spawn_y,
+                spawn_z: w.spawn_z,
+                pvp: w.pvp,
+                gamemode: gm,
+                weather: xb_api.own_str(w.weather),
+                time_ticks: w.time_ticks,
+                difficulty: xb_api.own_str(w.difficulty),
+            }
+            save_world(mut ctx, updated, true)
+            return reply_cancel(mut ctx, "[Worlds] Set gamemode=${gamemode_name(gm)} for '${w.name}'.")
+        }
+
+        if prop == "weather" {
+            let .Some(weather) = parse_world_weather(val) else {
+                return reply_cancel(mut ctx, "[Worlds] Invalid weather '$val'. Use clear, rain, or thunder.")
+            }
+            let updated = WorldRecord {
+                name: xb_api.own_str(w.name),
+                env: xb_api.own_str(w.env),
+                generator: xb_api.own_str(w.generator),
+                seed: w.seed,
+                spawn_x: w.spawn_x,
+                spawn_y: w.spawn_y,
+                spawn_z: w.spawn_z,
+                pvp: w.pvp,
+                gamemode: w.gamemode,
+                weather: xb_api.own_str(weather),
+                time_ticks: w.time_ticks,
+                difficulty: xb_api.own_str(w.difficulty),
+            }
+            save_world(mut ctx, updated, true)
+            ctx.emit_set_world_time_weather(w.name, w.time_ticks, weather, 6000)
+            return reply_cancel(mut ctx, "[Worlds] Set weather=$weather for '${w.name}'.")
+        }
+
+        if prop == "time" {
+            let .Some(time_ticks) = parse_world_time(val) else {
+                return reply_cancel(mut ctx, "[Worlds] Invalid time '$val'.")
+            }
+            let updated = WorldRecord {
+                name: xb_api.own_str(w.name),
+                env: xb_api.own_str(w.env),
+                generator: xb_api.own_str(w.generator),
+                seed: w.seed,
+                spawn_x: w.spawn_x,
+                spawn_y: w.spawn_y,
+                spawn_z: w.spawn_z,
+                pvp: w.pvp,
+                gamemode: w.gamemode,
+                weather: xb_api.own_str(w.weather),
+                time_ticks,
+                difficulty: xb_api.own_str(w.difficulty),
+            }
+            save_world(mut ctx, updated, true)
+            ctx.emit_set_world_time_weather(w.name, time_ticks, w.weather, 0)
+            return reply_cancel(mut ctx, "[Worlds] Set time=$time_ticks for '${w.name}'.")
+        }
+
+        if prop == "alias" {
+            let low = to_ascii_lower(val)
+            let cleared = low == "none" || low == "clear" || low == "-"
+            let next_alias = if cleared { "" } else { val }
+            set_world_alias(mut ctx, w.name, next_alias, true)
+            let label = if cleared { "(none)" } else { next_alias }
+            return reply_cancel(mut ctx, "[Worlds] Set alias=$label for '${w.name}'.")
+        }
+
+        if prop == "difficulty" {
+            let .Some(diff) = parse_world_difficulty(val) else {
+                return reply_cancel(mut ctx, "[Worlds] Invalid difficulty '$val'.")
+            }
+            let updated = WorldRecord {
+                name: xb_api.own_str(w.name),
+                env: xb_api.own_str(w.env),
+                generator: xb_api.own_str(w.generator),
+                seed: w.seed,
+                spawn_x: w.spawn_x,
+                spawn_y: w.spawn_y,
+                spawn_z: w.spawn_z,
+                pvp: w.pvp,
+                gamemode: w.gamemode,
+                weather: xb_api.own_str(w.weather),
+                time_ticks: w.time_ticks,
+                difficulty: xb_api.own_str(diff),
+            }
+            save_world(mut ctx, updated, true)
+            return reply_cancel(mut ctx, "[Worlds] Set difficulty=$diff for '${w.name}'.")
+        }
+
+        return reply_cancel(
+            mut ctx,
+            "[Worlds] Unknown property '$prop'. Use pvp, gamemode, weather, time, alias, or difficulty.",
+        )
+    }
+
+    if sub == "gamerule" {
+        if tokens.len() < 2u64 {
+            return reply_cancel(mut ctx, "[Worlds] Usage: /mv gamerule <rule> [value] [world]")
+        }
+        let rule = tokens[1]
+        if !is_valid_gamerule_name(rule) {
+            return reply_cancel(mut ctx, "[Worlds] Invalid gamerule name '$rule'.")
+        }
+        if tokens.len() == 2u64 {
+            let wn = normalize_world_lookup(ctx.world_name)
+            if !world_exists(ctx, wn) {
+                return reply_cancel(mut ctx, "[Worlds] Unknown world '$wn'.")
+            }
+            match get_world_gamerule(ctx, wn, rule) {
+                .Some(v) => return reply_cancel(mut ctx, "[Worlds] Gamerule $rule in '$wn' = $v."),
+                .None => return reply_cancel(mut ctx, "[Worlds] Gamerule $rule is unset in '$wn'."),
+            }
+        }
+        if !require_op(mut ctx, "[Worlds]") {
+            return xb_api.HOT_RET_CANCEL
+        }
+        let val = tokens[2]
+        let target = if tokens.len() >= 4u64 { tokens[3] } else { ctx.world_name }
+        let wn = normalize_world_lookup(target)
+        if !world_exists(ctx, wn) {
+            return reply_cancel(mut ctx, "[Worlds] Unknown world '$wn'.")
+        }
+        set_world_gamerule(mut ctx, wn, rule, val, true)
+        ctx.emit_set_world_gamerule(wn, rule, val)
+        return reply_cancel(mut ctx, "[Worlds] Set gamerule $rule=$val in '$wn'.")
+    }
+
+    if sub == "reload" {
+        if !require_op(mut ctx, "[Worlds]") {
+            return xb_api.HOT_RET_CANCEL
+        }
+        let wc = load_persisted_worlds(mut ctx)
+        let pc = load_persisted_portals(mut ctx)
+        let reloads = (ctx.counters.lookup(KEY_RELOADS) ?? 0i64) + 1i64
+        ctx.counters.insert(xb_api.own_str(KEY_RELOADS), reloads)
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        return reply_cancel(
+            mut ctx,
+            "[Worlds] Reloaded v$PLUGIN_VERSION (worlds=$wc portals=$pc reloads=$reloads).",
+        )
+    }
+
+    reply_cancel(
+        mut ctx,
+        "[Worlds] Unknown subcommand '$sub'. Use /mv help.",
+    )
+}
+
+priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let (cmd, args) = split_command(ctx.text_arg)
+    if cmd == "mv" || cmd == "worlds" {
+        return handle_world_command(mut ctx, args)
+    }
+    if cmd == "mvp" {
+        return handle_portal_command(mut ctx, args)
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn handle_interact(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let wand_active = is_wand_enabled(ctx, ctx.actor_id)
+    let holding_axe = ctx.actor_op_level >= 2u8 && is_holding_wooden_axe(ctx.actor_inventory_snap)
+    if !wand_active && !holding_axe {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let wn = normalize_world_lookup(ctx.world_name)
+    let is_second = ctx.click_button == 1 || ctx.int_arg == 1i64
+    if is_second {
+        set_pos2(mut ctx, ctx.actor_id, wn, ctx.block_x, ctx.block_y, ctx.block_z)
+        ctx.cancel_event = true
+        ctx.reply_text = xb_api.own_str("[Portals] pos2 set to $wn (${ctx.block_x}, ${ctx.block_y}, ${ctx.block_z}).")
+        return xb_api.HOT_RET_CANCEL
+    }
+    set_pos1(mut ctx, ctx.actor_id, wn, ctx.block_x, ctx.block_y, ctx.block_z)
+    ctx.cancel_event = true
+    ctx.reply_text = xb_api.own_str("[Portals] pos1 set to $wn (${ctx.block_x}, ${ctx.block_y}, ${ctx.block_z}).")
+    xb_api.HOT_RET_CANCEL
+}
+
+/// Pure, deterministic event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        let _ = load_persisted_worlds(mut ctx)
+        let _ = load_persisted_portals(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        ensure_default_world(mut ctx)
+        sync_pvp_disabled_count(mut ctx)
+        let count = list_portal_names(ctx).len().cast_signed()
+        ctx.counters.insert(xb_api.own_str(KEY_PORTAL_COUNT), count)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_MOVE {
+        if !has_portals(ctx) {
+            return xb_api.HOT_RET_ALLOW
+        }
+        return check_portal_move(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE {
+        if pvp_disabled_count(ctx) == 0i64 {
+            return xb_api.HOT_RET_ALLOW
+        }
+        let wn = normalize_world_lookup(ctx.world_name)
+        if !is_world_pvp_enabled(ctx, wn) {
+            ctx.cancel_event = true
+            ctx.cancel_reason = xb_api.own_str("world_pvp_disabled")
+            return xb_api.HOT_RET_CANCEL
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_INTERACT {
+        return handle_interact(mut ctx)
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

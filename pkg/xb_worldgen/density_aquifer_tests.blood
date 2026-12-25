@@ -1,0 +1,297 @@
+/// Tests for Vanilla MC 26.4.1 `NoiseChunk264`, `NoiseAquifer`, `OreVeinifier`,
+/// zero-alloc `NoiseChunkScratch` reuse, and backward-compatible `terrain.blood` APIs.
+namespace xb_worldgen
+
+const DA_TEST_VANILLA_ROOT: str = "vanilla-data"
+const DA_TEST_FIXTURE_DIR: str = "tests/fixtures"
+
+priv fn da_test_vanilla_ok() -> bool needs { std.sys.Fs } {
+    let a = try { std.sys.Fs.exists(DA_TEST_VANILLA_ROOT)? } catch { std.sys.IoError { .. } => false }
+    let b = try { std.sys.Fs.exists(DA_TEST_FIXTURE_DIR)? } catch { std.sys.IoError { .. } => false }
+    a && b
+}
+
+@budget(max_heap_allocs: 0)
+priv fn da_zero_alloc_interpolated_eval(
+    nc: NoiseChunk264,
+    sc: NoiseChunkScratch,
+) -> f32 {
+    let acc: f32 = 0.0f32
+    for ly in 0u64..16u64 {
+        for lx in 0u64..16u64 {
+            for lz in 0u64..16u64 {
+                acc += nc.interpolated_density(sc, lx, ly, lz)
+            }
+        }
+    }
+    acc
+}
+
+test "da_noise_chunk_and_aquifer_vanilla_264_chunk_0_0" {
+    provide { std.sys.SystemFs } {
+    if !da_test_vanilla_ok() { return }
+    let pack = try { xb_worldgen_noise.NoisePack264.load_from_vanilla_data(DA_TEST_VANILLA_ROOT)? } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => { assert false; return },
+    }
+    let rs = try { xb_worldgen_noise.RandomState264.create(pack, "minecraft:overworld", 20260930)? } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => { assert false; return },
+    }
+    let blocks = WorldgenBlocks.default_fallback()
+    let picker = FluidPicker.new(rs.sea_level, blocks.water, blocks.water, blocks.lava, blocks.air)
+    let sc = NoiseChunkScratch.new(picker, rs.aquifer_random)
+    let vb = OreVeinBlocks.from_worldgen(blocks)
+    let beard = BeardifierGrid264.none()
+    let chunk = fill_chunk_vanilla_264(
+        rs, 0, 0, blocks.stone, blocks.water, blocks.water, blocks.lava, blocks.air, vb, beard, mut sc,
+    )
+    assert chunk.min_y == -64
+    assert chunk.sections.len() == 24
+    let solid: u64 = 0
+    let water_count: u64 = 0
+    for wy in -64i32..128i32 {
+        for lz in 0u64..16u64 {
+            for lx in 0u64..16u64 {
+                let st = chunk.get_block(lx, wy, lz)
+                if st == blocks.stone || st == blocks.iron_ore || st == blocks.copper_ore {
+                    solid += 1
+                } else if st == blocks.water {
+                    water_count += 1
+                }
+            }
+        }
+    }
+    assert solid > 1000
+    assert water_count >= 0
+
+    // Zero-alloc interpolation check over the already-warmed scratch buffer.
+    let nc = NoiseChunk264.for_chunk(0, 0, rs)
+    let interp_sum = da_zero_alloc_interpolated_eval(nc, sc)
+    assert std.f32.is_finite(interp_sum)
+    }
+}
+
+test "da_fluid_picker_and_disabled_aquifer" {
+    let blocks = WorldgenBlocks.default_fallback()
+    let picker = FluidPicker.new(63, blocks.water, blocks.water, blocks.lava, blocks.air)
+    let deep = picker.compute_fluid(0, -55, 0)
+    assert deep.fluid_level == -54
+    assert deep.fluid_type == blocks.lava
+    let sea = picker.compute_fluid(0, 40, 0)
+    assert sea.fluid_level == 63
+    assert sea.fluid_type == blocks.water
+    assert aquifer_disabled_substance(0.5, 0, 40, 0, picker).is_none()
+    assert aquifer_disabled_substance(-0.5, 0, 40, 0, picker) == .Some(blocks.water)
+    assert aquifer_disabled_substance(-0.5, 0, 80, 0, picker) == .Some(blocks.air)
+}
+
+test "da_backward_compat_terrain_constants_and_fill" {
+    assert OVERWORLD_SEA_LEVEL == 63
+    assert OVERWORLD_LAVA_LEVEL == -54
+    assert NETHER_LAVA_LEVEL == 31
+    let gen = WorldGenerator.overworld(42)
+    let chunk = generate_chunk(gen, 0, 0).chunk
+    assert chunk.min_y == -64
+    assert chunk.sections.len() == 24
+}
+
+test "da_base_height_exact_rust_fixture_parity" {
+    provide { std.sys.SystemFs } {
+    if !da_test_vanilla_ok() { return }
+    let pack = try { xb_worldgen_noise.NoisePack264.load_from_vanilla_data(DA_TEST_VANILLA_ROOT)? } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => { assert false; return },
+    }
+    let blocks = WorldgenBlocks.default_fallback()
+    let seeds: [i64; 4] = [20260930, 0, -1, 123456789]
+    let modes: [str; 2] = ["WORLD_SURFACE_WG", "OCEAN_FLOOR_WG"]
+    let matched: u64 = 0
+    let checked: u64 = 0
+    for si in 0u64..4u64 {
+        let seed = seeds[si]
+        let rs = try { xb_worldgen_noise.RandomState264.create(pack, "minecraft:overworld", seed)? } catch {
+            xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => { assert false; return },
+        }
+        let picker = FluidPicker.new(rs.sea_level, blocks.water, blocks.water, blocks.lava, blocks.air)
+        let sc = NoiseChunkScratch.new(picker, rs.aquifer_random)
+        for mi in 0u64..2u64 {
+            let mode = modes[mi]
+            let is_ocean = mi == 1
+            let fbytes = try { std.sys.Fs.read("$DA_TEST_FIXTURE_DIR/base-height-$seed-$mode.json")? } catch {
+                std.sys.IoError { .. } => { assert false; return },
+            }
+            let root = std.json.Cursor.new(fbytes.view_of())
+            let vals = try { root.field("values")? } catch {
+                std.json.Bad { .. } => { assert false; return },
+            }
+            let idx: u64 = 0
+            loop () {
+                let oe = try { vals.next_elem()? } catch {
+                    std.json.Bad { .. } => { assert false; break },
+                }
+                match oe {
+                    .None => break,
+                    .Some(ec) => {
+                        let x = try { ec.i64_or("x", 0i64)? } catch { std.json.Bad { .. } => 0i64 }.to_i32()
+                        let z = try { ec.i64_or("z", 0i64)? } catch { std.json.Bad { .. } => 0i64 }.to_i32()
+                        let exp_y = try { ec.i64_or("y", 0i64)? } catch { std.json.Bad { .. } => 0i64 }.to_i32()
+                        let got_y = get_base_height_264(
+                            rs, x, z, is_ocean, blocks.stone, blocks.water, blocks.water, blocks.lava, blocks.air, mut sc,
+                        )
+                        if got_y != exp_y {
+                            let _ = dbg("BASE_HEIGHT MISMATCH seed=$seed mode=$mode i=$idx ($x,$z) got=$got_y exp=$exp_y")
+                            assert false
+                        }
+                        matched += 1
+                        checked += 1
+                        idx += 1
+                        if idx >= 16 { break }
+                        continue()
+                    },
+                }
+            }
+            assert idx == 16
+        }
+    }
+    assert matched == checked && checked == 128
+    let _ = dbg("da_base_height matched=$matched/$checked exact across all 4 seeds x 2 heightmaps")
+    }
+}
+
+test "da_cached_eval_matches_uncached_bit_for_bit" {
+    provide { std.sys.SystemFs } {
+    if !da_test_vanilla_ok() { return }
+    let pack = try { xb_worldgen_noise.NoisePack264.load_from_vanilla_data(DA_TEST_VANILLA_ROOT)? } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => { assert false; return },
+    }
+    let rs = try { xb_worldgen_noise.RandomState264.create(pack, "minecraft:overworld", 20260930)? } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => { assert false; return },
+    }
+    let cache = xb_worldgen_noise.DfEvalCache264.new(512)
+    let split = rs.match_overworld_final_split()
+    assert split.is_some()
+    let checked: u64 = 0
+    for dx in 0i32..4i32 {
+        for dz in 0i32..4i32 {
+            let bx = dx * 7 - 12
+            let bz = dz * 11 + 5
+            for dy in 0i32..6i32 {
+                let by = -48 + dy * 31
+                let uncached = rs.eval_router_field("final_density", bx, by, bz)
+                let cached = rs.eval_final_density_cached(bx, by, bz, 0.0f32, mut cache)
+                assert std.f32.to_bits(cached) == std.f32.to_bits(uncached)
+                checked += 1
+            }
+        }
+    }
+    assert checked == 96
+
+    // Verify 64-slot interp_slots cache matches uncached bit-for-bit on noodle & ore_vein graphs,
+    // and cached preliminary_surface_level matches uncached exactly.
+    let vcache = xb_worldgen_noise.DfEvalCache264.new(128)
+    let pcache = xb_worldgen_noise.DfEvalCache264.new(256)
+    let vein_checked: u64 = 0
+    for dx in 0i32..4i32 {
+        for dz in 0i32..4i32 {
+            let bx = dx * 5 - 3
+            let bz = dz * 5 + 1
+            let p_uncached = rs.preliminary_surface_level(bx, bz)
+            let p_cached = rs.preliminary_surface_level_cached(bx, bz, mut pcache)
+            assert p_cached == p_uncached
+            for dy in 0i32..10i32 {
+                let by = -58 + dy * 11
+                if rs.ore_vein_fields.get_view("vein_toggle") is .Some(vt) {
+                    let u = vt.compute(bx, by, bz)
+                    let c = vt.compute_cached(bx, by, bz, 0.0f32, mut vcache)
+                    assert std.f32.to_bits(c) == std.f32.to_bits(u)
+                    vein_checked += 1
+                }
+            }
+        }
+    }
+    let cc_cache = xb_worldgen_noise.DfEvalCache264.new(128)
+    let ci_cache = xb_worldgen_noise.DfEvalCache264.new(128)
+    let cr_cache = xb_worldgen_noise.DfEvalCache264.new(128)
+    for dy in 0i32..12i32 {
+        let by = -56 + dy * 9
+        let bx = 17 + (dy & 3)
+        let bz = -23 + ((dy >> 1) & 3)
+        if rs.ore_vein_fields.get_view("vein_copper_density") is .Some(vc) {
+            assert std.f32.to_bits(vc.compute_cached(bx, by, bz, 0.0f32, mut cc_cache)) == std.f32.to_bits(vc.compute(bx, by, bz))
+        }
+        if rs.ore_vein_fields.get_view("vein_iron_density") is .Some(vi) {
+            assert std.f32.to_bits(vi.compute_cached(bx, by, bz, 0.0f32, mut ci_cache)) == std.f32.to_bits(vi.compute(bx, by, bz))
+        }
+        if rs.ore_vein_fields.get_view("vein_richness") is .Some(vr) {
+            assert std.f32.to_bits(vr.compute_cached(bx, by, bz, 0.0f32, mut cr_cache)) == std.f32.to_bits(vr.compute(bx, by, bz))
+        }
+    }
+    assert vein_checked == 160
+    }
+}
+
+test "da_cell_skip_matches_scalar_reference_bit_for_bit" {
+    provide { std.sys.SystemFs } {
+    if !da_test_vanilla_ok() { return }
+    let pack = try { xb_worldgen_noise.NoisePack264.load_from_vanilla_data(DA_TEST_VANILLA_ROOT)? } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => { assert false; return },
+    }
+    let rs = try { xb_worldgen_noise.RandomState264.create(pack, "minecraft:overworld", 20260930)? } catch {
+        xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => { assert false; return },
+    }
+    let split = rs.match_overworld_final_split()
+    assert split is .Some(_)
+    let opt_fdf = rs.router_fields.get_view("final_density")
+    let opt_vt = rs.ore_vein_fields.get_view("vein_toggle")
+    let n_skip_ok = false
+    let v_skip_ok = false
+    if split is .Some(sp) {
+        if opt_fdf is .Some(fdf) {
+            n_skip_ok = fdf.match_range_upscale_skip(sp.right_node).is_some()
+        }
+    }
+    if opt_vt is .Some(vt) {
+        v_skip_ok = vt.match_root_upscale_484().is_some()
+    }
+    assert n_skip_ok
+    assert v_skip_ok
+
+    // Build chunk (0,0) with fast convex cell-skip path.
+    let blocks = WorldgenBlocks.default_fallback()
+    let picker = FluidPicker.new(rs.sea_level, blocks.water, blocks.water, blocks.lava, blocks.air)
+    let sc = NoiseChunkScratch.new(picker, rs.aquifer_random)
+    let vb = OreVeinBlocks.from_worldgen(blocks)
+    let fast_chunk = fill_chunk_vanilla_264(
+        rs, 0, 0, blocks.stone, blocks.water, blocks.water, blocks.lava, blocks.air, vb, BeardifierGrid264.none(), mut sc,
+    )
+
+    // Compare against unskipped reference evaluation across representative columns
+    // spanning deep slate/ore veins (-64..-8), copper veins (0..50), aquifers, and surface/sky.
+    let ref_aq = NoiseAquifer.new(SampleVolume.chunk(0, 0, rs.min_y, rs.height), rs.aquifer_random, picker, 128)
+    let checked: u64 = 0
+    for ix in 0i32..4i32 {
+        let lx = (ix * 5).to_u64()
+        let wx = lx.to_i32()
+        for iz in 0i32..4i32 {
+            let lz = (iz * 5).to_u64()
+            let wz = lz.to_i32()
+            for wy in -64i32..112i32 {
+                let dens = rs.eval_final_density_with_beardifier(wx, wy, wz, 0.0f32)
+                let exp_st = match ref_aq.compute_substance(wx, wy, wz, dens.to_f64(), rs) {
+                    .Some(fl) => fl,
+                    .None => match ore_veinifier_block(rs, vb, wx, wy, wz) {
+                        .Some(ob) => ob,
+                        .None => blocks.stone,
+                    },
+                }
+                let got_st = fast_chunk.get_block(lx, wy, lz)
+                if got_st != exp_st {
+                    let _ = dbg("CELL_SKIP MISMATCH ($wx,$wy,$wz) got=$got_st exp=$exp_st dens=$dens")
+                    assert false
+                }
+                checked += 1
+            }
+        }
+    }
+    assert checked == 16 * 176
+    let _ = dbg("da_cell_skip matched=$checked/$checked exact blocks (noodle+ore_vein+bulk_fill)")
+    }
+}

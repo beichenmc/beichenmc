@@ -1,0 +1,1559 @@
+/// MC 26.4 serverbound play packet handlers outside the core movement /
+/// inventory dispatch: admin, query, ping, spectator, pick-item, command
+/// suggestions, hashed container-click correction, and item particle helper.
+///
+/// Reference behaviour mirrors BeichenMC's `crates/server/src/play.rs`:
+/// - implemented: pick item (block/entity), ping request/pong echo, change
+///   game mode (OP 2+), signed chat command (same path as unsigned), set
+///   command block (creative + OP 2+), spectator action / teleport to entity
+///   (spectator camera), resource pack response, command suggestions.
+/// - knowingly ignored with the same reason as the reference: chat ack,
+///   chat session update, cookie response, configuration acknowledged, change/
+///   lock difficulty, debug subscription request, block/entity tag query,
+///   jigsaw generate/set, structure block, test block / test instance block
+///   action, command minecart, game rule, custom click action (no dialog game
+///   mode listener).
+namespace xb_server
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+/// The bytes as text; `.None` when they are not valid UTF-8.
+priv fn pe_text(data: [u8]) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(data)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Records client brand (`minecraft:brand`) and plugin channel registration
+/// (`minecraft:register` / `unregister`) on the session, mirroring the
+/// reference's `apply_channel_change` + `brand_from_payload`.
+pub fn play_record_client_payload(
+    mut srv: ServerState,
+    conn_raw: u64,
+    channel: str,
+    data: [u8],
+) {
+    if channel != "minecraft:brand" && channel != "minecraft:register" && channel != "minecraft:unregister" {
+        return
+    }
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if channel == "minecraft:brand" {
+        // `BrandPayload`: a `Utf8String`; fall back to the whole payload when
+        // the string prefix is malformed.
+        let prefixed: Option<str> = try {
+            let pr = xb_proto.PacketReader.new(data)
+            .Some(pr.read_str(xb_proto.DEFAULT_MAX_STRING_UNITS)?)
+        } catch {
+            err => { let _ = err; .None }
+        }
+        let brand = prefixed ?? pe_text(data) ?? ""
+        if !brand.is_empty() {
+            s.brand = brand
+        }
+    } else {
+        // `minecraft:register` / `unregister`: NUL-separated channel names.
+        let adding = channel == "minecraft:register"
+        let start: u64 = 0u64
+        let n = data.len()
+        let i: u64 = 0u64
+        while i <= n {
+            if i == n || data[i] == 0u8 {
+                if i > start {
+                    let name = pe_text(data[start..i]) ?? ""
+                    if !name.is_empty() {
+                        if adding {
+                            let known = false
+                            for k in 0..s.plugin_channels.len() {
+                                if s.plugin_channels[k] == name {
+                                    known = true
+                                }
+                            }
+                            if !known {
+                                s.plugin_channels.push(name)
+                            }
+                        } else {
+                            let out: Vec<str> = Vec.with_capacity(s.plugin_channels.len())
+                            for k in 0..s.plugin_channels.len() {
+                                if s.plugin_channels[k] != name {
+                                    out.push(s.plugin_channels[k].clone())
+                                }
+                            }
+                            s.plugin_channels = move out
+                        }
+                    }
+                }
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+    srv.sessions.insert(conn_raw, move s)
+}
+
+/// Handles one serverbound play packet owned by `play_extra.blood`. The caller
+/// passes the removed session; this reinserts it before dispatching.
+pub fn play_extra_dispatch(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    move s: Session,
+    pkt_id: i32,
+    mut r: xb_proto.PacketReader,
+) needs { std.sys.Fs, xb_plugins.HotLoader, xb_net.NetTransport } {
+    let conn_raw = conn_id.raw
+    srv.sessions.insert(conn_raw, move s)
+
+    // --- ping request -> pong echo ---
+    if pkt_id == xb_proto.PLAY_SB_PING_REQUEST {
+        let p_opt: Option<xb_proto.SbPingRequest> = try {
+            .Some(xb_proto.SbPingRequest.decode(mut r)?)
+        } catch {
+            err => {
+                srv.log_line("ping request decode error: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if p_opt is .Some(p) {
+            srv.writer.clear()
+            xb_proto.PlayPongResponse { time: p.time }.encode(mut srv.writer)
+            let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_PONG_RESPONSE)
+        }
+        return
+    }
+    if pkt_id == xb_proto.PLAY_SB_PONG {
+        // Anticheat-only in the reference (no gameplay effect).
+                return
+    }
+
+    // --- change game mode (OP 2+) ---
+    if pkt_id == xb_proto.PLAY_SB_CHANGE_GAME_MODE {
+        let gm_opt: Option<xb_proto.SbChangeGameMode> = try {
+            .Some(xb_proto.SbChangeGameMode.decode(mut r)?)
+        } catch {
+            err => {
+                srv.log_line("change game mode decode error: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if gm_opt is .Some(gm) {
+            play_change_game_mode(mut srv, conn_raw, gm.game_type)
+        }
+        return
+    }
+
+    // --- signed chat command shares the unsigned command path ---
+    if pkt_id == xb_proto.PLAY_SB_CHAT_COMMAND_SIGNED {
+        let cc_opt: Option<xb_proto.SbChatCommandSigned> = try {
+            .Some(xb_proto.SbChatCommandSigned.decode(mut r)?)
+        } catch {
+            err => {
+                srv.log_line("signed chat command decode error: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if cc_opt is .Some(cc) {
+            play_dispatch_signed_command(mut srv, conn_id, cc.command)
+        }
+        return
+    }
+
+    // --- pick item ---
+    if pkt_id == xb_proto.PLAY_SB_PICK_ITEM_FROM_BLOCK {
+        let p_opt: Option<xb_proto.SbPickItemFromBlock> = try {
+            .Some(xb_proto.SbPickItemFromBlock.decode(mut r)?)
+        } catch {
+            err => {
+                srv.log_line("pick item block decode error: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if p_opt is .Some(p) {
+            play_pick_item_block(mut srv, conn_raw, p.pos, p.include_data)
+        }
+        return
+    }
+    if pkt_id == xb_proto.PLAY_SB_PICK_ITEM_FROM_ENTITY {
+        let p_opt: Option<xb_proto.SbPickItemFromEntity> = try {
+            .Some(xb_proto.SbPickItemFromEntity.decode(mut r)?)
+        } catch {
+            err => {
+                srv.log_line("pick item entity decode error: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if p_opt is .Some(p) {
+            play_pick_item_entity(mut srv, conn_raw, p.id, p.include_data)
+        }
+        return
+    }
+
+    // --- set command block (creative + OP 2+) ---
+    if pkt_id == xb_proto.PLAY_SB_SET_COMMAND_BLOCK {
+        let cb_opt: Option<xb_proto.SbSetCommandBlock> = try {
+            .Some(xb_proto.SbSetCommandBlock.decode(mut r)?)
+        } catch {
+            err => {
+                srv.log_line("set command block decode error: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if cb_opt is .Some(cb) {
+            play_set_command_block(mut srv, conn_raw, cb)
+        }
+        return
+    }
+
+    // --- spectator camera / teleport ---
+    if pkt_id == xb_proto.PLAY_SB_SPECTATOR_ACTION {
+        let sa_opt: Option<xb_proto.SbSpectatorAction> = try {
+            .Some(xb_proto.SbSpectatorAction.decode(mut r)?)
+        } catch {
+            err => {
+                srv.log_line("spectator action decode error: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if sa_opt is .Some(sa) {
+            play_spectator_action(mut srv, conn_raw, sa.spectate_entity_id)
+        }
+        return
+    }
+    if pkt_id == xb_proto.PLAY_SB_TELEPORT_TO_ENTITY {
+        let tt_opt: Option<xb_proto.SbTeleportToEntity> = try {
+            .Some(xb_proto.SbTeleportToEntity.decode(mut r)?)
+        } catch {
+            err => {
+                srv.log_line("teleport to entity decode error: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if tt_opt is .Some(tt) {
+            play_teleport_to_entity(mut srv, conn_raw, tt.uuid)
+        }
+        return
+    }
+
+    // --- resource pack response ---
+    if pkt_id == xb_proto.PLAY_SB_RESOURCE_PACK {
+        let rp_opt: Option<xb_proto.SbResourcePack> = try {
+            .Some(xb_proto.SbResourcePack.decode(mut r)?)
+        } catch {
+            err => {
+                srv.log_line("resource pack decode error: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if rp_opt is .Some(rp) {
+            // The reference forwards the status to plugins when a game mode
+            // listens and disconnects a decline only when a resource pack is
+            // configured as required. Blood has no required-pack config and no
+            // resource-pack plugin event, so the status is accepted and dropped.
+            let _ = rp.action
+        }
+        return
+    }
+
+    // --- knowingly ignored (same no-op reason as the reference) ---
+    if pkt_id == xb_proto.PLAY_SB_CHAT_ACK {
+        return
+    }
+    if pkt_id == xb_proto.PLAY_SB_CHAT_SESSION_UPDATE {
+        // Reference: empty arm (`ServerboundPlay::ChatSessionUpdate(_) => {}`).
+        return
+    }
+    if pkt_id == xb_proto.PLAY_SB_CHANGE_DIFFICULTY
+        || pkt_id == xb_proto.PLAY_SB_LOCK_DIFFICULTY {
+        // Reference: `ChangeDifficulty(_) | LockDifficulty(_) => {}`.
+        return
+    }
+    if pkt_id == xb_proto.PLAY_SB_BLOCK_ENTITY_TAG_QUERY
+        || pkt_id == xb_proto.PLAY_SB_ENTITY_TAG_QUERY
+        || pkt_id == xb_proto.PLAY_SB_CONFIGURATION_ACKNOWLEDGED
+        || pkt_id == xb_proto.PLAY_SB_COOKIE_RESPONSE
+        || pkt_id == xb_proto.PLAY_SB_DEBUG_SUBSCRIPTION_REQUEST
+        || pkt_id == xb_proto.PLAY_SB_JIGSAW_GENERATE
+        || pkt_id == xb_proto.PLAY_SB_SET_COMMAND_MINECART
+        || pkt_id == xb_proto.PLAY_SB_SET_GAME_RULE
+        || pkt_id == xb_proto.PLAY_SB_SET_JIGSAW_BLOCK
+        || pkt_id == xb_proto.PLAY_SB_SET_STRUCTURE_BLOCK
+        || pkt_id == xb_proto.PLAY_SB_SET_TEST_BLOCK
+        || pkt_id == xb_proto.PLAY_SB_TEST_INSTANCE_BLOCK_ACTION
+        || pkt_id == xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION {
+        // Reference no-op sinks: debug/query/admin packets the reference does
+        // not implement; structure/jigsaw/test block editing is likewise a
+        // no-op in the reference.
+        return
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Change game mode
+// ---------------------------------------------------------------------------
+
+pub fn play_change_game_mode(mut srv: ServerState, conn_raw: u64, game_type: i32) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if s.op_level < 2u8 {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let raw_u8 = game_type.to_u8()
+    let mode_opt = xb_player.GameMode.from_wire_u8(raw_u8)
+    let .Some(mode) = mode_opt else {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    s.vitals.gamemode = mode
+    let _ = send_player_abilities_for_mode(mut srv, s.conn_id, mode)
+    broadcast_game_mode(mut srv, s)
+    srv.writer.clear()
+    xb_proto.GameEvent { event: 3u8, param: mode.to_wire_u8().to_f32() }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_GAME_EVENT)
+    sync_player_attributes_if_changed(mut srv, mut s)
+    flush_player_metadata_if_dirty(mut srv, mut s)
+    let self_eid = s.entity_id
+    srv.sessions.insert(conn_raw, move s)
+    spectator_on_gamemode_change(mut srv, conn_raw, self_eid, mode)
+}
+
+// ---------------------------------------------------------------------------
+// Signed chat command
+// ---------------------------------------------------------------------------
+
+priv fn play_dispatch_signed_command(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    command: str,
+) needs { std.sys.Fs, xb_plugins.HotLoader, xb_net.NetTransport } {
+    dim_leave(mut srv)
+    let .Some(s) = srv.sessions.remove(conn_id.raw) else { return }
+    let cmd_name = s.name.clone()
+    let cmd_x = s.x
+    let cmd_y = s.y
+    let cmd_z = s.z
+    let cmd_yaw = s.yaw
+    let cmd_pitch = s.pitch
+    let snap = player_snapshot_from_session(s)
+    srv.sessions.insert(conn_id.raw, move s)
+    let handled = dispatch_plugin_command(mut srv, snap, command)
+    if !handled && srv.sessions.contains(conn_id.raw) {
+        handle_builtin_player_command(
+            mut srv,
+            conn_id,
+            cmd_name,
+            cmd_x,
+            cmd_y,
+            cmd_z,
+            cmd_yaw,
+            cmd_pitch,
+            command,
+        )
+    }
+    flush_pending_console_cmds(mut srv)
+}
+
+// ---------------------------------------------------------------------------
+// Pick item (block / entity) and hotbar selection
+// ---------------------------------------------------------------------------
+
+pub fn play_pick_item_block(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pos: xb_math.BlockPos,
+    include_data: bool,
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if s.vitals.dead {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    if !menu_within_block_range(s, pos) {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let state = srv.world.get_block(pos)
+    if state == 0u32 {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let bname = s6_block_name_for_state(srv, state)
+    if bname == "minecraft:air" || bname == "minecraft:cave_air" || bname == "minecraft:void_air" {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let bare = component_bare_name(bname)
+    let item_name = play_pick_block_item_name(bare)
+    let creative = s.vitals.gamemode == .Creative
+    let comps_opt: Option<xb_nbt.NbtCompound> = if include_data && creative {
+        if srv.stage6.block_entities.get_view(pos) is .Some(be) {
+            let items_v: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+                .Some(r) => .Some(r),
+                .None => .None,
+            }
+            let be_comp = xb_block_entities.encode_block_entity_nbt(pos, be, items_v)
+            let _ = be_comp.remove("x")
+            let _ = be_comp.remove("y")
+            let _ = be_comp.remove("z")
+            let _ = be_comp.remove("keepPacked")
+            .Some(move be_comp)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    play_pick_item_stack(mut srv, move s, item_name, comps_opt, conn_raw)
+}
+
+priv fn component_bare_name(name: str) -> str {
+    if name.starts_with("minecraft:") {
+        return name[10u64..name.len()].clone()
+    }
+    name.clone()
+}
+
+/// `Block.getCloneItemStack` special cases (stems, saplings, crops, potted
+/// plants, candles on cakes, vine bodies).
+priv fn play_pick_block_item_name(bare: str) -> str {
+    if bare == "attached_pumpkin_stem" || bare == "pumpkin_stem" {
+        return "minecraft:pumpkin_seeds"
+    }
+    if bare == "attached_melon_stem" || bare == "melon_stem" {
+        return "minecraft:melon_seeds"
+    }
+    if bare == "bamboo_sapling" {
+        return "minecraft:bamboo"
+    }
+    if bare == "wheat" {
+        return "minecraft:wheat_seeds"
+    }
+    if bare == "carrots" {
+        return "minecraft:carrot"
+    }
+    if bare == "potatoes" {
+        return "minecraft:potato"
+    }
+    if bare == "beetroots" {
+        return "minecraft:beetroot_seeds"
+    }
+    if bare == "torchflower_crop" {
+        return "minecraft:torchflower_seeds"
+    }
+    if bare == "pitcher_crop" {
+        return "minecraft:pitcher_pod"
+    }
+    if bare == "cave_vines" || bare == "cave_vines_plant" {
+        return "minecraft:glow_berries"
+    }
+    if bare == "twisting_vines_plant" {
+        return "minecraft:twisting_vines"
+    }
+    if bare == "weeping_vines_plant" {
+        return "minecraft:weeping_vines"
+    }
+    if bare.ends_with("_candle_cake") {
+        return "minecraft:cake"
+    }
+    if bare.starts_with("potted_") {
+        return "minecraft:${bare[7u64..bare.len()]}"
+    }
+    "minecraft:$bare"
+}
+
+pub fn play_pick_item_entity(
+    mut srv: ServerState,
+    conn_raw: u64,
+    target_id: i32,
+    include_data: bool,
+) needs { xb_net.NetTransport } {
+    let _ = include_data
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if s.vitals.dead {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    if target_id <= 0 {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    if !play_within_entity_range(srv, s, target_id) {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let item_name = ""
+    let self_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
+    let target_player_dim = play_player_dim_for_entity(srv, target_id)
+    if target_player_dim is .Some(pdim) {
+        if pdim == self_dim {
+            // `minecraft:player` has no spawn egg and no pick item.
+            item_name = ""
+        }
+    } else if srv.stage8.mobs.kind_of(target_id.cast_unsigned()) is .Some(kind) {
+        let md = srv.stage8.entity_dims.lookup(target_id) ?? 0u8
+        if md == self_dim {
+            let spec = xb_mobs.mob_spec(kind)
+            let ename = spec.registry_name.clone()
+            let eb = component_bare_name(ename)
+            let egg = "minecraft:${eb}_spawn_egg"
+            if item_exists_by_name(srv, egg) {
+                item_name = egg
+            } else if item_exists_by_name(srv, ename) {
+                item_name = ename.clone()
+            }
+        }
+    }
+    if item_name.is_empty() {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    play_pick_item_stack(mut srv, move s, item_name, .None, conn_raw)
+}
+
+priv fn item_exists_by_name(srv: ServerState, name: str) -> bool {
+    if srv.item_registry is .Some(reg) {
+        if reg.id_by_name(name) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// Dimension byte of a player entity id, if it names a session; `.None` for
+/// non-player entities.
+priv fn play_player_dim_for_entity(srv: ServerState, entity_id: i32) -> Option<u8> {
+    let keys = srv.sessions.keys_view()
+    for i in 0..keys.len() {
+        if srv.sessions.get_view(keys[i]) is .Some(ps) {
+            if ps.entity_id == entity_id {
+                return .Some(s8_dim_to_u8(stage10_player_dim(srv.stage10, keys[i])))
+            }
+        }
+    }
+    .None
+}
+
+priv fn play_stack_same(a: xb_menu.ItemStack, b: xb_menu.ItemStack) -> bool {
+    if xb_menu.is_empty(a) && xb_menu.is_empty(b) {
+        return true
+    }
+    if xb_menu.is_empty(a) || xb_menu.is_empty(b) {
+        return false
+    }
+    if a.item_id != b.item_id || a.count != b.count || a.damage != b.damage {
+        return false
+    }
+    if a.max_damage != b.max_damage || a.potion_id != b.potion_id {
+        return false
+    }
+    if a.enchants.len() != b.enchants.len() {
+        return false
+    }
+    for i in 0..a.enchants.len() {
+        let ea_opt = a.enchants.get_view(i)
+        let eb_opt = b.enchants.get_view(i)
+        if ea_opt is .Some(ea) {
+            if eb_opt is .Some(eb) {
+                if ea.name != eb.name || ea.level != eb.level {
+                    return false
+                }
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    if a.components.len() != b.components.len() {
+        return false
+    }
+    if a.components.len() == 0u64 {
+        return true
+    }
+    xb_nbt.compounds_equal_unordered(a.components, b.components)
+}
+
+/// `Inventory.findSlotMatchingItem` (9..45) and hotbar selection, then
+/// inventory/equipment sync.
+priv fn play_pick_item_stack(
+    mut srv: ServerState,
+    move s: Session,
+    item_name: str,
+    comps_opt: Option<xb_nbt.NbtCompound>,
+    conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    let st_opt = new_item_stack_by_name(srv, item_name, 1u8)
+    let .Some(picked0) = st_opt else {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let picked = picked0
+    if comps_opt is .Some(cc) {
+        picked.components = xb_nbt.clone_compound(cc)
+    }
+    let creative = s.vitals.gamemode == .Creative
+    // findSlotMatchingItem across main inventory + hotbar (9..45).
+    let found_i: i64 = -1i64
+    for i in 9u64..45u64 {
+        if play_stack_same(s.inventory.slots[i], picked) {
+            found_i = i.to_i64()
+            break
+        }
+    }
+    let changed_a: i64 = -1i64
+    let changed_b: i64 = -1i64
+    let selected_now = s.inventory.selected
+    if found_i >= 0i64 {
+        let fi = found_i.to_u64()
+        if fi >= xb_menu.SLOT_HOTBAR_START {
+            selected_now = (fi - xb_menu.SLOT_HOTBAR_START).to_u8()
+            let _ = xb_menu.select_hotbar(mut s.inventory, selected_now)
+        } else {
+            let hb = play_suitable_hotbar_slot(s)
+            selected_now = hb
+            let target_i = xb_menu.SLOT_HOTBAR_START + hb.to_u64()
+            let found_st = std.mem.replace(mut s.inventory.slots[fi], xb_menu.ItemStack.empty())
+            let hb_st = std.mem.replace(mut s.inventory.slots[target_i], found_st)
+            s.inventory.slots[fi] = hb_st
+            let _ = xb_menu.select_hotbar(mut s.inventory, hb)
+            changed_a = target_i.to_i64()
+            changed_b = fi.to_i64()
+        }
+    } else if creative {
+        let hb = play_suitable_hotbar_slot(s)
+        selected_now = hb
+        let target_i = xb_menu.SLOT_HOTBAR_START + hb.to_u64()
+        s.inventory.slots[target_i] = picked
+        let _ = xb_menu.select_hotbar(mut s.inventory, hb)
+        changed_a = target_i.to_i64()
+    } else {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let _ = xb_menu.bump_state(mut s.inventory)
+    // Held-slot sync (`SetHeldSlot`).
+    let _ = send_set_held_slot(mut srv, s.conn_id, selected_now.to_i8())
+    // Changed container slots (`broadcast_inventory` equivalent).
+    if changed_a >= 0i64 {
+        let ai = changed_a.to_u64()
+        let _ = send_rich_container_slot(mut srv, s.conn_id, 0, s.inventory.state_id, ai.to_i16(), s.inventory.slots[ai])
+    }
+    if changed_b >= 0i64 {
+        let bi = changed_b.to_u64()
+        let _ = send_rich_container_slot(mut srv, s.conn_id, 0, s.inventory.state_id, bi.to_i16(), s.inventory.slots[bi])
+    }
+    broadcast_player_equipment(mut srv, s, false)
+    sync_player_attributes_if_changed(mut srv, mut s)
+    flush_player_metadata_if_dirty(mut srv, mut s)
+    srv.sessions.insert(conn_raw, move s)
+}
+
+priv fn play_suitable_hotbar_slot(s: Session) -> u8 {
+    let base = if s.inventory.selected > 8u8 { 8u8 } else { s.inventory.selected }
+    // First empty hotbar slot scanning from the current selection.
+    for off in 0u64..9u64 {
+        let hb = ((base.to_u64() + off) % 9u64).to_u8()
+        let idx = xb_menu.SLOT_HOTBAR_START + hb.to_u64()
+        if xb_menu.is_empty(s.inventory.slots[idx]) {
+            return hb
+        }
+    }
+    // Else first unenchanted hotbar slot.
+    for off in 0u64..9u64 {
+        let hb = ((base.to_u64() + off) % 9u64).to_u8()
+        let idx = xb_menu.SLOT_HOTBAR_START + hb.to_u64()
+        if !xb_menu.has_any_enchantments(s.inventory.slots[idx]) {
+            return hb
+        }
+    }
+    base
+}
+
+// ---------------------------------------------------------------------------
+// Set command block
+// ---------------------------------------------------------------------------
+
+pub fn play_set_command_block(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pkt: xb_proto.SbSetCommandBlock,
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if s.op_level < 2u8 || s.vitals.gamemode != .Creative {
+        let _ = send_system_chat(mut srv, s.conn_id, "Must be an opped player in creative mode", .None, false)
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let pos = pkt.pos
+    let state = srv.world.get_block(pos)
+    let bname = s6_block_name_for_state(srv, state)
+    if !(bname == "minecraft:command_block"
+        || bname == "minecraft:repeating_command_block"
+        || bname == "minecraft:chain_command_block") {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let base = if pkt.mode == 0 {
+        "minecraft:chain_command_block"
+    } else if pkt.mode == 1 {
+        "minecraft:repeating_command_block"
+    } else {
+        "minecraft:command_block"
+    }
+    if play_command_block_next_state(srv, state, base, pkt.conditional) is .Some(next_state) {
+        if next_state != state {
+            let _ = set_block_and_propagate(mut srv, pos, next_state)
+        }
+    }
+    // Broadcasting a block-entity update would need a command-block block
+    // entity; Blood's block entity store has no command-block variant yet, so
+    // the command text itself is not retained server-side.
+    if !pkt.command.is_empty() {
+        let _ = send_system_chat(mut srv, s.conn_id, "Command set: ${pkt.command}", .None, false)
+    }
+    srv.sessions.insert(conn_raw, move s)
+}
+
+// ---------------------------------------------------------------------------
+// Spectator camera / teleport to entity
+// ---------------------------------------------------------------------------
+
+/// Returns true when `conn_raw` is a loaded, living spectator player.
+pub fn is_loaded_spectator(srv: ServerState, conn_raw: u64) -> bool {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.loaded && !s.vitals.dead && s.vitals.gamemode == .Spectator,
+        .None => false,
+    }
+}
+
+/// Resolves a live entity's `(dim, x, y, z, yaw, pitch, valid_spectate_target)`.
+/// Player targets are marked invalid when dead or in Spectator mode.
+pub fn spectator_target_pose(
+    srv: ServerState,
+    target_eid: i32,
+) -> Option<(u8, f64, f64, f64, f32, f32, bool)> {
+    if target_eid <= 0 {
+        return .None
+    }
+    if srv.entity_to_conn.lookup(target_eid) is .Some(tc) {
+        if srv.sessions.get_view(tc) is .Some(ts) {
+            let dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, tc))
+            let valid = !ts.vitals.dead && ts.vitals.gamemode != .Spectator
+            return .Some((dim, ts.x, ts.y, ts.z, ts.yaw, ts.pitch, valid))
+        }
+        return .None
+    }
+    let ueid = target_eid.cast_unsigned()
+    if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        let v = srv.stage8.mobs.hot.view_of()
+        if row < srv.stage8.mobs.hot.len() && v.alive[row] {
+            let dim = srv.stage8.entity_dims.lookup(target_eid) ?? 0u8
+            return .Some((dim, v.x[row], v.y[row], v.z[row], v.yaw[row], v.pitch[row], true))
+        }
+        return .None
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.entity_id == target_eid && e.alive {
+            return .Some((e.dim, e.x, e.y, e.z, e.yaw, e.pitch, true))
+        }
+    }
+    if srv.entities.slot_by_entity_id(target_eid) is .Some(slot) {
+        let v = srv.entities.rows.view_of()
+        let idx = slot.to_u64()
+        if idx < srv.entities.rows.len() && v.alive[idx] {
+            let dim = if v.kind[idx] == .DroppedItem {
+                srv.stage8.tracking.item_dims.lookup(target_eid) ?? 0u8
+            } else {
+                srv.stage8.entity_dims.lookup(target_eid) ?? 0u8
+            }
+            return .Some((dim, v.x[idx], v.y[idx], v.z[idx], v.yaw[idx], v.pitch[idx], true))
+        }
+    }
+    .None
+}
+
+/// Clears any active spectator camera target for `conn_raw` and sends
+/// `ClientboundSetCamera(self_entity_id)` if the player was spectating or `force_send`.
+pub fn spectator_clear_camera(
+    mut srv: ServerState,
+    conn_raw: u64,
+    force_send: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let was_spectating = srv.spectate_targets.remove(conn_raw).is_some()
+    if !was_spectating && !force_send {
+        return false
+    }
+    let self_eid = match srv.sessions.get_view(conn_raw) {
+        .Some(s) => s.entity_id,
+        .None => 0,
+    }
+    if self_eid <= 0 {
+        return was_spectating
+    }
+    srv.writer.clear()
+    xb_proto.SetCamera { entity_id: self_eid }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, xb_proto.PLAY_CB_SET_CAMERA)
+    true
+}
+
+/// Detaches every spectator currently watching `target_eid` back to their own POV.
+pub fn spectator_on_target_gone(
+    mut srv: ServerState,
+    target_eid: i32,
+) needs { xb_net.NetTransport } {
+    if target_eid <= 0 || srv.spectate_targets.is_empty() {
+        return
+    }
+    let watchers: Vec<u64> = []
+    let keys = srv.spectate_targets.keys_view()
+    for i in 0..keys.len() {
+        let cid = keys[i]
+        if (srv.spectate_targets.lookup(cid) ?? 0) == target_eid {
+            watchers.push(cid)
+        }
+    }
+    for i in 0..watchers.len() {
+        let _ = spectator_clear_camera(mut srv, watchers[i], false)
+    }
+}
+
+/// Enforces camera exit when `conn_raw` changes gamemode:
+/// leaving Spectator detaches self; entering Spectator detaches watchers.
+pub fn spectator_on_gamemode_change(
+    mut srv: ServerState,
+    conn_raw: u64,
+    entity_id: i32,
+    new_mode: xb_player.GameMode,
+) needs { xb_net.NetTransport } {
+    if new_mode == .Spectator {
+        spectator_on_target_gone(mut srv, entity_id)
+    } else {
+        let _ = spectator_clear_camera(mut srv, conn_raw, false)
+    }
+}
+
+/// Attaches a spectator's camera to `target_eid` after validating self/spectator/dim/range.
+pub fn spectator_enter_pov(
+    mut srv: ServerState,
+    conn_raw: u64,
+    target_eid: i32,
+    check_range: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let (self_eid, sx, sy, sz, loaded_ok): (i32, f64, f64, f64, bool) = match srv.sessions.get_view(conn_raw) {
+        .Some(s) => (s.entity_id, s.x, s.y, s.z, s.loaded && !s.vitals.dead && s.vitals.gamemode == .Spectator),
+        .None => (0i32, 0.0f64, 0.0f64, 0.0f64, false),
+    }
+    if !loaded_ok || target_eid <= 0 || target_eid == self_eid {
+        return false
+    }
+    let self_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
+    let .Some(pose) = spectator_target_pose(srv, target_eid) else {
+        return false
+    }
+    let (tdim, tx, ty, tz, _tyaw, _tpitch, valid) = pose
+    if !valid || tdim != self_dim {
+        return false
+    }
+    if check_range {
+        if !srv.stage7.world_border.is_inside(srv.tick, sx, sz) {
+            return false
+        }
+        let dx = sx - tx
+        let dy = sy - ty
+        let dz = sz - tz
+        if dx * dx + dy * dy + dz * dz > 64.0 {
+            return false
+        }
+    }
+    srv.spectate_targets.insert(conn_raw, target_eid)
+    srv.writer.clear()
+    xb_proto.SetCamera { entity_id: target_eid }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, xb_proto.PLAY_CB_SET_CAMERA)
+    true
+}
+
+/// Keeps every active spectator's server position and loaded chunks synced to its target,
+/// and resets the camera to self when the target or spectator becomes invalid.
+pub fn tick_spectator_cameras(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    if srv.spectate_targets.is_empty() {
+        return
+    }
+    let spec_conns: Vec<u64> = []
+    let keys = srv.spectate_targets.keys_view()
+    for i in 0..keys.len() {
+        spec_conns.push(keys[i])
+    }
+    for i in 0..spec_conns.len() {
+        let cid = spec_conns[i]
+        let target_eid = srv.spectate_targets.lookup(cid) ?? 0
+        let (self_eid, self_ok) = match srv.sessions.get_view(cid) {
+            .Some(s) => (s.entity_id, s.loaded && !s.vitals.dead && s.vitals.gamemode == .Spectator),
+            .None => {
+                let _ = srv.spectate_targets.remove(cid)
+                continue
+            },
+        }
+        if !self_ok || target_eid <= 0 || target_eid == self_eid {
+            let _ = spectator_clear_camera(mut srv, cid, false)
+            continue
+        }
+        let self_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+        let .Some(pose) = spectator_target_pose(srv, target_eid) else {
+            let _ = spectator_clear_camera(mut srv, cid, false)
+            continue
+        }
+        let (tdim, tx, ty, tz, tyaw, tpitch, valid) = pose
+        if !valid || tdim != self_dim {
+            let _ = spectator_clear_camera(mut srv, cid, false)
+            continue
+        }
+        let moved_chunk = false
+        if srv.sessions.remove(cid) is .Some(s) {
+            let old_cx = floor_to_i32(s.x) >> 4
+            let old_cz = floor_to_i32(s.z) >> 4
+            let new_cx = floor_to_i32(tx) >> 4
+            let new_cz = floor_to_i32(tz) >> 4
+            moved_chunk = old_cx != new_cx || old_cz != new_cz
+            s.x = tx
+            s.y = ty
+            s.z = tz
+            s.last_tick_x = tx
+            s.last_tick_y = ty
+            s.last_tick_z = tz
+            s.yaw = tyaw
+            s.pitch = tpitch
+            players_cache_update_pose(mut srv.players_cache, cid, s.x, s.y, s.z, s.yaw, s.pitch, s.on_ground)
+            sync_session_to_entity_table(mut srv, s)
+            srv.sessions.insert(cid, move s)
+        }
+        if moved_chunk {
+            handle_player_chunk_center_change(mut srv, xb_net.ConnId { raw: cid }, tx, ty, tz)
+        }
+    }
+}
+
+pub fn play_spectator_action(
+    mut srv: ServerState,
+    conn_raw: u64,
+    target_opt: Option<i32>,
+) needs { xb_net.NetTransport } {
+    let .Some(target) = target_opt else {
+        // Reference `handleSpectatorAction`: `None` returns without a change.
+        return
+    };
+    let _ = spectator_enter_pov(mut srv, conn_raw, target, true)
+}
+
+/// Entity interaction-range check covering both mobs (`menu_within_entity_range`)
+/// and other players (8-block radius, matching the menu helper's square).
+priv fn play_within_entity_range(srv: ServerState, s: Session, entity_id: i32) -> bool {
+    if play_player_dim_for_entity(srv, entity_id) is .Some(_) {
+        let keys = srv.sessions.keys_view()
+        for i in 0..keys.len() {
+            if srv.sessions.get_view(keys[i]) is .Some(ps) {
+                if ps.entity_id == entity_id {
+                    let dx = s.x - ps.x
+                    let dy = s.y - ps.y
+                    let dz = s.z - ps.z
+                    return dx * dx + dy * dy + dz * dz <= 64.0
+                }
+            }
+        }
+        return false
+    }
+    menu_within_entity_range(srv, s, entity_id)
+}
+
+/// Computes the command-block state for `base` keeping the current `facing`
+/// and applying the requested `conditional` flag.
+priv fn play_command_block_next_state(
+    srv: ServerState,
+    state: u32,
+    base: str,
+    conditional: bool,
+) -> Option<u32> {
+    let facing: str = ""
+    let regs_opt: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let .Some(reg) = regs_opt else { return .None }
+    if xb_data.BlockRegistry.state_props(reg, state) is .Some(props) {
+        for i in 0..props.len() {
+            let pair = props[i]
+            if pair.0 == "facing" {
+                facing = pair.1.clone()
+            }
+        }
+    }
+    let props: Map<str, str> = Map.new()
+    if !facing.is_empty() {
+        props.insert("facing", facing.clone())
+    }
+    let cond_val = if conditional { "true" } else { "false" }
+    props.insert("conditional", cond_val.clone())
+    xb_data.BlockRegistry.state_from_name_and_props(reg, base, props)
+}
+
+priv fn play_conn_for_uuid(srv: ServerState, u: xb_proto.Uuid) -> u64 {
+    let keys = srv.sessions.keys_view()
+    for i in 0..keys.len() {
+        if srv.sessions.get_view(keys[i]) is .Some(ps) {
+            if ps.uuid.hi == u.hi && ps.uuid.lo == u.lo {
+                return keys[i]
+            }
+        }
+    }
+    0u64
+}
+
+priv fn play_mob_for_uuid(srv: ServerState, u: xb_proto.Uuid, self_dim: u8) -> i64 {
+    let mob_keys = srv.stage8.mobs.id_to_row.keys_view()
+    for i in 0..mob_keys.len() {
+        let ueid = mob_keys[i]
+        let eu = entity_uuid(srv, ueid)
+        if eu.hi == u.hi && eu.lo == u.lo {
+            let md = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+            if md == self_dim {
+                return ueid.to_i64()
+            }
+        }
+    }
+    -1i64
+}
+
+pub fn play_teleport_to_entity(
+    mut srv: ServerState,
+    conn_raw: u64,
+    uuid: xb_proto.Uuid,
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if !s.loaded || s.vitals.gamemode != .Spectator {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    // Resolve a player by UUID first.
+    let target_conn = play_conn_for_uuid(srv, uuid)
+    if target_conn != 0u64 {
+        let tx = 0.0f64
+        let ty = 0.0f64
+        let tz = 0.0f64
+        let tyaw = 0.0f32
+        let tpitch = 0.0f32
+        if srv.sessions.get_view(target_conn) is .Some(ps) {
+            tx = ps.x
+            ty = ps.y
+            tz = ps.z
+            tyaw = ps.yaw
+            tpitch = ps.pitch
+        }
+        // Reset the camera to self before moving (reference `setCamera(this)`).
+        let _ = srv.spectate_targets.remove(conn_raw)
+        srv.writer.clear()
+        xb_proto.SetCamera { entity_id: s.entity_id }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_SET_CAMERA)
+        let st = s
+        s8_teleport_session(mut srv, mut st, tx, ty, tz, tyaw, tpitch, 0i32)
+        srv.sessions.insert(conn_raw, move st)
+        return
+    }
+    // Resolve a mob by UUID within the same dimension.
+    let self_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
+    let found_eid = play_mob_for_uuid(srv, uuid, self_dim)
+    if found_eid < 0i64 {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let ueid = found_eid.cast_unsigned().to_u32()
+    let .Some(mp) = srv.stage8.mobs.pos_of(ueid) else {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    };
+    let _ = srv.spectate_targets.remove(conn_raw)
+    srv.writer.clear()
+    xb_proto.SetCamera { entity_id: s.entity_id }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_SET_CAMERA)
+    let st = s
+    let cur_yaw = st.yaw
+    let cur_pitch = st.pitch
+    s8_teleport_session(mut srv, mut st, mp.0, mp.1, mp.2, cur_yaw, cur_pitch, 0i32)
+    srv.sessions.insert(conn_raw, move st)
+}
+
+// ---------------------------------------------------------------------------
+// Command suggestions (command tree + selectors/players/registries)
+// ---------------------------------------------------------------------------
+
+pub fn play_handle_command_suggestion(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    tid: i32,
+    txt: str,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let op = match srv.sessions.get_view(conn_id.raw) {
+        .Some(ps) => ac_op_level(srv, ps),
+        .None => 0u8,
+    }
+    let slash_txt = if txt.starts_with("/") { txt.clone() } else { "/${txt}" }
+    let matches: Vec<str> = s7_suggest_completions(srv, slash_txt, op)
+    play_augment_suggestions(srv, txt, mut matches)
+    if op == 0u8 {
+        play_filter_op_roots(mut matches, txt)
+    }
+    if !srv.hot_plugins.is_empty() {
+        let actor = match build_actor_meta_by_conn(srv, conn_id.raw) {
+            .Some(m) => m,
+            .None => xb_plugins.HotActorMeta.empty(),
+        }
+        let actions = take_actions_buf(mut srv)
+        matches = srv.hot_plugins.dispatch_tab_complete(
+            srv.tick,
+            srv.play_conns.len(),
+            actor,
+            txt,
+            matches.view_of(),
+            mut actions,
+        )
+        apply_and_restore_actions(mut srv, move actions)
+    }
+    // The replacement span is UTF-16 based (`CommandSuggestions`: start + length).
+    let body = if txt.starts_with("/") {
+        txt[1u64..txt.len()].clone()
+    } else {
+        txt.clone()
+    }
+    let slash_units: u64 = if txt.starts_with("/") { 1u64 } else { 0u64 }
+    let n = body.len()
+    let last_space: i64 = -1i64
+    let i: u64 = 0u64
+    while i < n {
+        if body.byte(i) == 32u8 {
+            last_space = i.to_i64()
+        }
+        i += 1u64
+    }
+    let prefix_start: u64 = if last_space >= 0i64 { last_space.to_u64() + 1u64 } else { 0u64 }
+    let start_pos: i32 = (slash_units + xb_proto.utf16_unit_count(body[0u64..prefix_start])).to_i32()
+    let len_i32: i32 = xb_proto.utf16_unit_count(body[prefix_start..n]).to_i32()
+    let start_out = if matches.is_empty() { 0i32 } else { start_pos }
+    let len_out = if matches.is_empty() { 0i32 } else { len_i32 }
+    srv.writer.clear()
+    srv.writer.write_varint(tid)
+    srv.writer.write_varint(start_out)
+    srv.writer.write_varint(len_out)
+    srv.writer.write_varint(matches.len().to_i32())
+    for i in 0..matches.len() {
+        srv.writer.write_str(matches[i])
+        srv.writer.write_bool(false)
+    }
+    let _ = send_packet_from_writer(mut srv, conn_id, PLAY_CB_COMMAND_SUGGESTIONS_ID)
+}
+
+priv fn play_push_suggestion(mut out: Vec<str>, cand: str, prefix: str) {
+    if !cand.starts_with(prefix) {
+        return
+    }
+    for i in 0..out.len() {
+        if out[i] == cand {
+            return
+        }
+    }
+    out.push(cand.clone())
+}
+
+priv fn play_token_in_list(list: str, tok: str) -> bool {
+    xb_proto.table_index(list, tok) >= 0
+}
+
+priv fn play_suggest_table(mut out: Vec<str>, table: str, prefix: str, namespaced: bool) {
+    let n: u64 = 2000u64
+    let i: u64 = 0u64
+    while i < n {
+        let tok = xb_proto.table_token(table, i)
+        if tok.is_empty() {
+            break
+        }
+        if namespaced {
+            play_push_suggestion(mut out, "minecraft:$tok", prefix)
+        } else {
+            play_push_suggestion(mut out, tok, prefix)
+        }
+        i += 1u64
+    }
+}
+
+priv fn play_suggest_synced(srv: ServerState, registry: str, prefix: str, mut out: Vec<str>) {
+    for i in 0..srv.synced_registries.registries.len() {
+        let reg = srv.synced_registries.registries[i]
+        if reg.registry_id == registry {
+            for j in 0..reg.entries.len() {
+                let name = reg.entries[j].id
+                play_push_suggestion(mut out, name, prefix)
+            }
+            return
+        }
+    }
+}
+
+/// Adds dynamic completion candidates (entity selectors, online player names,
+/// item/block/entity/effect/enchantment/attribute/biome registry names) to the
+/// static command-tree suggestions.
+pub fn play_augment_suggestions(srv: ServerState, txt: str, mut out: Vec<str>) {
+    let body = if txt.starts_with("/") {
+        txt[1u64..txt.len()].clone()
+    } else {
+        txt.clone()
+    }
+    let n = body.len()
+    let last_space: i64 = -1i64
+    let first_space: i64 = -1i64
+    let spaces_before: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = body.byte(i)
+        if b == 32u8 {
+            if first_space < 0i64 {
+                first_space = i.to_i64()
+            }
+            last_space = i.to_i64()
+        }
+        i += 1u64
+    }
+    let prefix_start: u64 = if last_space >= 0i64 { last_space.to_u64() + 1u64 } else { 0u64 }
+    let prefix = body[prefix_start..n]
+    if first_space < 0i64 && prefix_start == 0u64 {
+        // Completing the root command name: static roots are already present.
+        return
+    }
+    let root_end: u64 = if first_space >= 0i64 { first_space.to_u64() } else { n }
+    let root = body[0u64..root_end]
+    // arg_idx: number of completed tokens before the current prefix.
+    let j: u64 = 0u64
+    while j < prefix_start {
+        if body.byte(j) == 32u8 {
+            spaces_before += 1u64
+        }
+        j += 1u64
+    }
+    let arg_idx = spaces_before
+
+    // Extra command roots and their literal sub-arguments.
+    if arg_idx == 0u64 {
+        let xroots = xb_commands.extra_command_roots()
+        for xi in 0..xroots.len() {
+            play_push_suggestion(mut out, xroots[xi].clone(), prefix)
+        }
+    }
+    if arg_idx == 2u64 && root == "title" {
+        let sub = ["title", "subtitle", "actionbar", "times", "clear", "reset"]
+        for k in 0..6u64 {
+            play_push_suggestion(mut out, sub[k].clone(), prefix)
+        }
+    }
+    // Selector token suggestions whenever the prefix starts with '@'.
+    if prefix.starts_with("@") {
+        let sels = ["@a", "@e", "@p", "@r", "@s"]
+        for k in 0..5u64 {
+            play_push_suggestion(mut out, sels[k].clone(), prefix)
+        }
+    }
+    // Online player names for entity/player arguments.
+    let entity_roots = "give,clear,kill,gamemode,effect,enchant,xp,experience,spawnpoint,spectate,damage,tp,teleport,attribute,ride,tag,team,bossbar,data,title,tellraw,msg,tell,w"
+    let entity_arg = false
+    if arg_idx >= 1u64 && play_token_in_list(entity_roots, root) {
+        if arg_idx == 1u64 {
+            entity_arg = true
+        } else if arg_idx == 2u64 {
+            if root == "effect" || root == "tp" || root == "teleport" || root == "ride" {
+                entity_arg = true
+            }
+        }
+    }
+    if entity_arg {
+        let keys = srv.sessions.keys_view()
+        for k in 0..keys.len() {
+            if srv.sessions.get_view(keys[k]) is .Some(ps) {
+                if ps.loaded {
+                    play_push_suggestion(mut out, ps.name.clone(), prefix)
+                }
+            }
+        }
+        let sels = ["@a", "@e", "@p", "@r", "@s"]
+        for k in 0..5u64 {
+            play_push_suggestion(mut out, sels[k].clone(), prefix)
+        }
+    }
+    // Item registry names.
+    if (arg_idx == 2u64 && (root == "give" || root == "clear")) || (arg_idx == 1u64 && root == "give") {
+        if srv.item_registry is .Some(reg) {
+            for k in 0..reg.items.len() {
+                if reg.items.get_view(k) is .Some(rec) {
+                    play_push_suggestion(mut out, rec.name.clone(), prefix)
+                }
+            }
+        }
+    }
+    // Block registry names.
+    if (arg_idx == 1u64 && root == "setblock") || (arg_idx == 7u64 && root == "fill") {
+        if srv.block_registry is .Some(reg) {
+            for k in 0..reg.blocks.len() {
+                if reg.blocks.get_view(k) is .Some(rec) {
+                    play_push_suggestion(mut out, rec.name.clone(), prefix)
+                }
+            }
+        }
+    }
+    // Entity type registry names (/summon).
+    if arg_idx == 1u64 && root == "summon" {
+        play_suggest_table(mut out, xb_proto.ENTITY_TYPE_NAMES, prefix, true)
+    }
+    // Mob effects (/effect give|clear <targets> <effect>).
+    if arg_idx == 3u64 && root == "effect" {
+        play_suggest_table(mut out, xb_proto.MOB_EFFECT_NAMES, prefix, true)
+    }
+    // Enchantments (/enchant <targets> <enchantment>).
+    if arg_idx == 2u64 && root == "enchant" {
+        play_suggest_synced(srv, "minecraft:enchantment", prefix, mut out)
+    }
+    // Attributes (/attribute <target> <attribute>).
+    if (arg_idx == 2u64 || arg_idx == 3u64) && root == "attribute" {
+        play_suggest_table(mut out, xb_proto.ATTRIBUTE_NAMES, prefix, true)
+    }
+    // Biomes (/fillbiome <pos> <biome>).
+    if arg_idx == 1u64 && root == "fillbiome" {
+        play_suggest_synced(srv, "minecraft:worldgen/biome", prefix, mut out)
+    }
+    // Dimensions (/execute in <dimension>).
+    if arg_idx == 2u64 && root == "execute" && body.starts_with("execute in ") {
+        play_suggest_synced(srv, "minecraft:dimension_type", prefix, mut out)
+    }
+}
+
+priv fn play_filter_op_roots(mut out: Vec<str>, txt: str) {
+    let body = if txt.starts_with("/") {
+        txt[1u64..txt.len()].clone()
+    } else {
+        txt.clone()
+    }
+    // Only filter when completing the first token.
+    for i in 0..body.len() {
+        if body.byte(i) == 32u8 {
+            return
+        }
+    }
+    let admin = "stop,save-all,save-off,save-on,op,deop,ban,ban-ip,pardon,pardon-ip,whitelist,reload,datapack,debug,function,schedule,perf,spreadplayers"
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < out.len() {
+        if play_token_in_list(admin, out[i]) {
+            // compact in place
+            let j = i
+            while j + 1u64 < out.len() {
+                out[j] = out[j + 1u64].clone()
+                j += 1u64
+            }
+            out.truncate(out.len() - 1u64)
+        } else {
+            i += 1u64
+        }
+    }
+    let _ = w
+}
+
+// ---------------------------------------------------------------------------
+// Hashed CONTAINER_CLICK correction (container 0 / player inventory)
+// ---------------------------------------------------------------------------
+
+/// Wire stacks for every slot of the player inventory menu (slot 0 is the
+/// live 2x2 crafting preview) in slot order 0..46.
+pub fn play_inventory_wire_slots(
+    srv: ServerState,
+    inv: xb_menu.PlayerInventory,
+) -> Vec<xb_proto.WireItemStack> {
+    let items: Vec<xb_proto.WireItemStack> = Vec.with_capacity(xb_menu.INV_SLOT_COUNT)
+    let grid: Vec<xb_menu.ItemStack> = [
+        xb_menu.clone_stack(inv.slots[1]),
+        xb_menu.clone_stack(inv.slots[2]),
+        xb_menu.clone_stack(inv.slots[3]),
+        xb_menu.clone_stack(inv.slots[4]),
+    ]
+    let preview = xb_menu.match_crafting_grid(srv.recipes, 2, 2, grid.view_of()) ?? xb_menu.ItemStack.empty()
+    items.push(to_wire_item_stack(srv, preview))
+    for i in 1..xb_menu.INV_SLOT_COUNT {
+        items.push(to_wire_item_stack(srv, inv.slots[i]))
+    }
+    items
+}
+
+priv fn play_preview_stack_from_slots(srv: ServerState, slots: Vec<xb_menu.ItemStack>) -> xb_menu.ItemStack {
+    if slots.len() < 5u64 {
+        return xb_menu.ItemStack.empty()
+    }
+    let grid: Vec<xb_menu.ItemStack> = [
+        xb_menu.clone_stack(slots[1]),
+        xb_menu.clone_stack(slots[2]),
+        xb_menu.clone_stack(slots[3]),
+        xb_menu.clone_stack(slots[4]),
+    ]
+    xb_menu.match_crafting_grid(srv.recipes, 2, 2, grid.view_of()) ?? xb_menu.ItemStack.empty()
+}
+
+priv fn play_list_has(refs: Vec<i32>, v: i32) -> bool {
+    for i in 0..refs.len() {
+        if refs[i] == v {
+            return true
+        }
+    }
+    false
+}
+
+priv fn play_send_slot_correction(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    container_id: i32,
+    state_id: i32,
+    slot_i: i32,
+    stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let wire = to_wire_item_stack(srv, stack)
+    srv.writer.clear()
+    xb_proto.ContainerSetSlot {
+        container_id,
+        state_id,
+        slot: slot_i.to_i16(),
+        stack: wire_stack_clone(wire),
+    }.encode(mut srv.writer)
+    menu_remote_set_slot(mut srv, conn_id.raw, container_id, slot_i, wire)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CONTAINER_SET_SLOT)
+}
+
+priv fn play_send_cursor_correction(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let wire = to_wire_item_stack(srv, stack)
+    srv.writer.clear()
+    xb_proto.SetCursorItem { contents: wire_stack_clone(wire) }.encode(mut srv.writer)
+    menu_remote_set_cursor(mut srv, conn_id.raw, wire)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_CURSOR_ITEM)
+}
+
+/// Compares the client's hashed `changed_slots` / `carried_item` claims with
+/// the server's post-click inventory. Sends `ContainerSetSlot` only for slots
+/// that differ from what the client claims (or that the server changed and the
+/// client did not claim) and `SetCursorItem` only when the carried claim
+/// disagrees. `full_resync` (state id mismatch) sends the whole content.
+pub fn click_inventory_corrections(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    pkt: xb_proto.ContainerClick,
+    before_slots: Vec<xb_menu.ItemStack>,
+    before_carried: xb_menu.ItemStack,
+    inv: xb_menu.PlayerInventory,
+    full_resync: bool,
+) needs { xb_net.NetTransport } {
+    let state_id = inv.state_id
+    if full_resync {
+        let items = play_inventory_wire_slots(srv, inv)
+        let carried = to_wire_item_stack(srv, inv.cursor)
+        let pkt = xb_proto.ContainerSetContent {
+            container_id: 0,
+            state_id,
+            items: move items,
+            carried,
+        }
+        srv.writer.clear()
+        pkt.encode(mut srv.writer)
+        menu_remote_store(mut srv, conn_id.raw, 0, state_id, pkt.items.view_of(), pkt.carried)
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CONTAINER_SET_CONTENT)
+        return
+    }
+    let preview_after = play_preview_from_inventory(srv, inv)
+    let sent: Vec<i32> = Vec.with_capacity(8)
+    let claimed_ok: Vec<i32> = Vec.with_capacity(8)
+
+    // 1. Verify every slot the client claims to have predicted.
+    let nch = pkt.changed_slots.len()
+    for i in 0..nch {
+        let entry_opt = pkt.changed_slots.get_view(i)
+        if entry_opt is .Some(entry) {
+            let slot_i = entry.slot.to_i32()
+            if slot_i < 0 || slot_i.to_u64() >= xb_menu.INV_SLOT_COUNT {
+                continue
+            }
+            let ours_item: xb_menu.ItemStack = if slot_i == 0 {
+                xb_menu.clone_stack(preview_after)
+            } else {
+                xb_menu.clone_stack(inv.slots[slot_i.to_u64()])
+            }
+            let ours_wire = to_wire_item_stack(srv, ours_item)
+            let matched = play_matches_hashed(srv, ours_wire, entry.stack)
+            if matched {
+                claimed_ok.push(slot_i)
+            } else {
+                play_send_slot_correction(mut srv, conn_id, 0, state_id, slot_i, ours_item)
+                sent.push(slot_i)
+            }
+        }
+    }
+
+    // 2. Slots the server changed that the client did not claim correctly.
+    let preview_before = play_preview_stack_from_slots(srv, before_slots)
+    for idx in 0..xb_menu.INV_SLOT_COUNT {
+        let idx_i = idx.to_i32()
+        if play_list_has(claimed_ok, idx_i) || play_list_has(sent, idx_i) {
+            continue
+        }
+        let changed: bool = if idx == 0u64 {
+            !play_stack_same(preview_before, preview_after)
+        } else {
+            !play_stack_same(before_slots[idx], inv.slots[idx])
+        }
+        if changed {
+            let ours_item: xb_menu.ItemStack = if idx == 0u64 {
+                xb_menu.clone_stack(preview_after)
+            } else {
+                xb_menu.clone_stack(inv.slots[idx])
+            }
+            play_send_slot_correction(mut srv, conn_id, 0, state_id, idx_i, ours_item)
+            sent.push(idx_i)
+        }
+    }
+
+    // 3. Carried item claim.
+    let carried_wire = to_wire_item_stack(srv, inv.cursor)
+    let carried_ok = play_matches_hashed(srv, carried_wire, pkt.carried_item)
+    let _ = before_carried
+    if !carried_ok {
+        play_send_cursor_correction(mut srv, conn_id, inv.cursor)
+    }
+}
+
+/// Hashed-stack comparison with the server's component registries.
+priv fn play_matches_hashed(
+    srv: ServerState,
+    wire: xb_proto.WireItemStack,
+    hs: xb_proto.HashedStack,
+) -> bool {
+    let items_v: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let blocks_v: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let synced_v: Option<view xb_synced_reg.SyncedRegistries> = some_synced_view(srv.synced_registries)
+    xb_proto.WireItemStack.matches_hashed(wire, hs, items_v, blocks_v, synced_v)
+}
+
+/// Live 2x2 crafting preview for the player inventory's current grid.
+priv fn play_preview_from_inventory(srv: ServerState, inv: xb_menu.PlayerInventory) -> xb_menu.ItemStack {
+    let grid: Vec<xb_menu.ItemStack> = [
+        xb_menu.clone_stack(inv.slots[1]),
+        xb_menu.clone_stack(inv.slots[2]),
+        xb_menu.clone_stack(inv.slots[3]),
+        xb_menu.clone_stack(inv.slots[4]),
+    ]
+    xb_menu.match_crafting_grid(srv.recipes, 2, 2, grid.view_of()) ?? xb_menu.ItemStack.empty()
+}
+

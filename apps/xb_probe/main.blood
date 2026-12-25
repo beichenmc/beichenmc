@@ -1,0 +1,3929 @@
+/// Differential parity probe CLI for XBeichen Stage 1 (`xb_math`, `xb_rng`, `xb_nbt`, `xb_data`).
+namespace xb_probe
+
+const PROBE_VERSION: str = "xbeichen-probe 0.1.0 mc=26.4 protocol=778"
+
+// ---------------------------------------------------------------------------
+// Formatting & hashing helpers
+// ---------------------------------------------------------------------------
+
+fn fnv_init() -> u64 {
+    14695981039346656037u64
+}
+
+@overflow(wrap)
+fn fnv_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 1099511628211u64
+}
+
+@overflow(wrap)
+fn fnv_u32_le(h: u64, v: u32) -> u64 {
+    let x = fnv_byte(h, (v & 255u32).to_u8())
+    x = fnv_byte(x, ((v >> 8u32) & 255u32).to_u8())
+    x = fnv_byte(x, ((v >> 16u32) & 255u32).to_u8())
+    fnv_byte(x, ((v >> 24u32) & 255u32).to_u8())
+}
+
+@overflow(wrap)
+fn fnv_u64_le(h: u64, v: u64) -> u64 {
+    let x = h
+    for i in 0..8u64 {
+        x = fnv_byte(x, ((v >> (i * 8u64)) & 255u64).to_u8())
+    }
+    x
+}
+
+fn hex_nibble(n: u64) -> u8 {
+    let d = (n & 15u64).to_u8()
+    if d < 10u8 { 48u8 + d } else { 87u8 + d }
+}
+
+fn fmt_hex_u64(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        out.push_byte(hex_nibble(v >> shift))
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+fn write_stdout(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stdout write error")
+        },
+    }
+}
+
+fn write_stderr_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+fn opt_u32_str(v: Option<u32>) -> str {
+    match v {
+        .Some(x) => "$x",
+        .None => "none",
+    }
+}
+
+fn opt_str_or(v: Option<str>, fallback: str) -> str {
+    match v {
+        .Some(x) => x.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+@overflow(wrap)
+fn wrap_mul_u64(a: u64, b: u64) -> u64 {
+    a * b
+}
+
+@overflow(wrap)
+fn splitmix_next(mut state: u64) -> u64 {
+    state += 0x9e3779b97f4a7c15u64
+    let z = state
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31)
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: math <seed>
+// ---------------------------------------------------------------------------
+
+fn emit_block_pos(mut out: std.bytes.Bytes, x: i32, y: i32, z: i32) {
+    let p = xb_math.BlockPos.new(x, y, z)
+    let packed = p.pack_long()
+    let rt = xb_math.BlockPos.unpack_long(packed)
+    let cp = p.chunk_pos()
+    let sp = p.section_pos()
+    out.push_str("block_pos x=$x y=$y z=$z packed=$packed rx=${rt.x} ry=${rt.y} rz=${rt.z} cx=${cp.x} cz=${cp.z} sx=${sp.x} sy=${sp.y} sz=${sp.z}\n")
+}
+
+fn emit_chunk_pos(mut out: std.bytes.Bytes, x: i32, z: i32) {
+    let c = xb_math.ChunkPos.new(x, z)
+    let packed = c.pack_long()
+    let rt = xb_math.ChunkPos.unpack_long(packed)
+    out.push_str("chunk_pos x=$x z=$z packed=$packed rx=${rt.x} rz=${rt.z} regx=${c.region_x()} regz=${c.region_z()} lx=${c.local_x()} lz=${c.local_z()}\n")
+}
+
+fn emit_section_pos(mut out: std.bytes.Bytes, x: i32, y: i32, z: i32) {
+    let s = xb_math.SectionPos.new(x, y, z)
+    let packed = s.pack_long()
+    let rt = xb_math.SectionPos.unpack_long(packed)
+    let ctr = s.center()
+    out.push_str("section_pos x=$x y=$y z=$z packed=$packed rx=${rt.x} ry=${rt.y} rz=${rt.z} cx=${ctr.x} cy=${ctr.y} cz=${ctr.z}\n")
+}
+
+@overflow(wrap)
+fn sign_extend_i32(raw: u64, bits: u32) -> i32 {
+    let shift = 64u32 - bits
+    ((raw << shift.to_u64()).cast_signed() >> shift.to_i64()).to_i32()
+}
+
+fn run_math(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len() != 1 {
+        write_stderr_line("usage: xb_probe math <seed>")
+        return 2u8
+    }
+    let seed = try {
+        std.num.parse_i64(args[0])?
+    } catch {
+        std.Malformed { .. } => {
+            write_stderr_line("invalid seed: ${args[0]}")
+            return 2u8
+        },
+        std.Overflow { .. } => {
+            write_stderr_line("seed out of range: ${args[0]}")
+            return 2u8
+        },
+    }
+
+    let out = std.bytes.Bytes.with_capacity(8192)
+    out.push_str("math_seed=$seed\n")
+
+    // Boundary BlockPos values (26-bit X/Z, 12-bit Y)
+    emit_block_pos(mut out, 0, 0, 0)
+    emit_block_pos(mut out, 1, -1, 1)
+    emit_block_pos(mut out, 33554431, 2047, 33554431)
+    emit_block_pos(mut out, -33554432, -2048, -33554432)
+    emit_block_pos(mut out, -1234567, 319, 9876543)
+
+    let rng = seed.cast_unsigned()
+    for _ in 0..8 {
+        let bx = sign_extend_i32(splitmix_next(mut rng), 26u32)
+        let by = sign_extend_i32(splitmix_next(mut rng), 12u32)
+        let bz = sign_extend_i32(splitmix_next(mut rng), 26u32)
+        emit_block_pos(mut out, bx, by, bz)
+    }
+
+    // ChunkPos boundary + seeded
+    emit_chunk_pos(mut out, 0, 0)
+    emit_chunk_pos(mut out, -1, -1)
+    emit_chunk_pos(mut out, 1875000, -1875000)
+    emit_chunk_pos(mut out, std.i32.MAX, std.i32.MIN)
+    for _ in 0..6 {
+        let cx = splitmix_next(mut rng).to_u32().cast_signed()
+        let cz = splitmix_next(mut rng).to_u32().cast_signed()
+        emit_chunk_pos(mut out, cx, cz)
+    }
+
+    // SectionPos boundary + seeded (22-bit X/Z, 20-bit Y)
+    emit_section_pos(mut out, 0, 0, 0)
+    emit_section_pos(mut out, -1, -1, -1)
+    emit_section_pos(mut out, 2097151, 524287, 2097151)
+    emit_section_pos(mut out, -2097152, -524288, -2097152)
+    for _ in 0..6 {
+        let sx = sign_extend_i32(splitmix_next(mut rng), 22u32)
+        let sy = sign_extend_i32(splitmix_next(mut rng), 20u32)
+        let sz = sign_extend_i32(splitmix_next(mut rng), 22u32)
+        emit_section_pos(mut out, sx, sy, sz)
+    }
+
+    // SinTable FNV-1a digest over IEEE-754 f32 LE bytes for all 65536 entries
+    let table = xb_math.SinTable.build()
+    let digest = fnv_init()
+    for i in 0..table.entries.len() {
+        digest = fnv_u32_le(digest, std.f32.to_bits(table.entries[i]))
+    }
+    let hex_digest = fmt_hex_u64(digest)
+    out.push_str("sin_table len=${table.entries.len()} fnv1a=$hex_digest\n")
+
+    // Sampled trig calls
+    let angles: Vec<f64> = [0.0, 0.5, 1.5707963267948966, 3.141592653589793, -2.356194490192345, 100.25]
+    for i in 0..angles.len() {
+        let a = angles[i]
+        let s_bits = std.f32.to_bits(table.sin(a))
+        let c_bits = std.f32.to_bits(table.cos(a))
+        let sf_bits = std.f32.to_bits(table.sin_f32(a.to_f32()))
+        let cf_bits = std.f32.to_bits(table.cos_f32(a.to_f32()))
+        out.push_str("trig idx=$i sin=$s_bits cos=$c_bits sin32=$sf_bits cos32=$cf_bits\n")
+    }
+
+    // AABB size & clip checks
+    let obs = xb_math.Aabb.new(2.0, 0.0, 0.0, 3.0, 2.0, 2.0)
+    let mov = xb_math.Aabb.new(0.0, 0.25, 0.5, 1.0, 1.75, 1.5)
+    let sz_bits = std.f64.to_bits(mov.size())
+    let clip_pos_x = std.f64.to_bits(obs.clip_x(mov, 5.0))
+    let clip_neg_x = std.f64.to_bits(obs.clip_x(xb_math.Aabb.new(4.0, 0.25, 0.5, 5.0, 1.75, 1.5), -5.0))
+    let clip_y_miss = std.f64.to_bits(obs.clip_y(mov, 3.0))
+    let obs_y = xb_math.Aabb.new(0.0, 3.0, 0.0, 2.0, 4.0, 2.0)
+    let clip_pos_y = std.f64.to_bits(obs_y.clip_y(mov, 4.0))
+    let obs_z = xb_math.Aabb.new(0.0, 0.0, 2.5, 2.0, 2.0, 3.5)
+    let clip_pos_z = std.f64.to_bits(obs_z.clip_z(mov, 5.0))
+    let obs_sz_bits = std.f64.to_bits(obs.size())
+    out.push_str("aabb obs_size=$obs_sz_bits mov_size=$sz_bits cx_pos=$clip_pos_x cx_neg=$clip_neg_x cy_miss=$clip_y_miss cy_pos=$clip_pos_y cz_pos=$clip_pos_z\n")
+
+    // Seeded AABB clip check
+    let dx_s = ((splitmix_next(mut rng) & 1023u64).to_f64() / 64.0) - 8.0
+    let dy_s = ((splitmix_next(mut rng) & 1023u64).to_f64() / 64.0) - 8.0
+    let dz_s = ((splitmix_next(mut rng) & 1023u64).to_f64() / 64.0) - 8.0
+    let scx = std.f64.to_bits(obs.clip_x(mov, dx_s))
+    let scy = std.f64.to_bits(obs_y.clip_y(mov, dy_s))
+    let scz = std.f64.to_bits(obs_z.clip_z(mov, dz_s))
+    let dx_bits = std.f64.to_bits(dx_s)
+    let dy_bits = std.f64.to_bits(dy_s)
+    let dz_bits = std.f64.to_bits(dz_s)
+    out.push_str("aabb_seeded dx=$dx_bits dy=$dy_bits dz=$dz_bits cx=$scx cy=$scy cz=$scz\n")
+
+    // Palette bit-packing across widths 1..=15
+    let count: u64 = 128
+    for bits in 1u32..=15u32 {
+        let mask = (1u32 << bits) - 1u32
+        let vals: Vec<u32> = Vec.with_capacity(count)
+        let prng = rng ^ wrap_mul_u64(bits.to_u64(), 0x9e3779b97f4a7c15u64)
+        for i in 0..count {
+            let v = if i == 0 { 0u32 } else if i == 1 { mask } else { (splitmix_next(mut prng).to_u32()) & mask }
+            vals.push(v)
+        }
+        let words = xb_math.packed_u64_len(bits, count)
+        let packed: Vec<u64> = Vec.with_capacity(words)
+        for _ in 0..words {
+            packed.push(0u64)
+        }
+        let written = xb_math.pack_u64_array(bits, vals.view_of(), mut packed.items.slice_mut(0, words))
+        let unpacked: Vec<u32> = Vec.with_capacity(count)
+        for _ in 0..count {
+            unpacked.push(0u32)
+        }
+        let read_n = xb_math.unpack_u64_array(bits, packed.view_of(), count, mut unpacked.items.slice_mut(0, count))
+        let ok = (written == words) && (read_n == count)
+        if ok {
+            for i in 0..count {
+                if unpacked[i] != vals[i] || xb_math.get_packed_u64(bits, packed.view_of(), i) != vals[i] {
+                    ok = false
+                    break
+                }
+            }
+        }
+        let p_hash = fnv_init()
+        for w in 0..words {
+            p_hash = fnv_u64_le(p_hash, packed[w])
+        }
+        // Mutate one entry with set_packed_u64 and hash again
+        let target_idx = ((bits.to_u64() * 7u64) + 3u64) % count
+        let new_val = (vals[target_idx] ^ mask) & mask
+        xb_math.set_packed_u64(bits, mut packed.items.slice_mut(0, words), target_idx, new_val)
+        let got_after = xb_math.get_packed_u64(bits, packed.view_of(), target_idx)
+        if got_after != new_val {
+            ok = false
+        }
+        let m_hash = fnv_init()
+        for w in 0..words {
+            m_hash = fnv_u64_le(m_hash, packed[w])
+        }
+        let p_hex = fmt_hex_u64(p_hash)
+        let m_hex = fmt_hex_u64(m_hash)
+        let ok_s = bool_str(ok)
+        out.push_str("palette bits=$bits count=$count words=$words ok=$ok_s fnv1a=$p_hex mut_idx=$target_idx mut_val=$new_val mut_fnv1a=$m_hex\n")
+    }
+
+    // Mth helpers
+    let fl_neg = xb_math.floor_f64(-1.25)
+    let fl_pos = xb_math.floor_f64(2.75)
+    let cl_neg = xb_math.ceil_f64(-1.25)
+    let cl_pos = xb_math.ceil_f64(2.25)
+    let wd_bits = std.f32.to_bits(xb_math.wrap_degrees_f32(545.5f32))
+    let wd_neg_bits = std.f32.to_bits(xb_math.wrap_degrees_f32(-190.25f32))
+    let fis_bits = std.f64.to_bits(xb_math.fast_inv_sqrt(4.0))
+    out.push_str("mth fl_neg=$fl_neg fl_pos=$fl_pos cl_neg=$cl_neg cl_pos=$cl_pos wd=$wd_bits wd_neg=$wd_neg_bits fis4=$fis_bits\n")
+
+    write_stdout(out.to_str() ?? "")
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: rng-trace <seed> <draws> <out_trace_path>
+// ---------------------------------------------------------------------------
+
+fn trace_random_source_step(
+    mut src: xb_rng.RandomSource,
+    step: u64,
+    at: str,
+) needs { xb_rng.DrawTracer } {
+    let op = step % 9u64
+    match src {
+        .Legacy(r) => {
+            let local = r
+            match op {
+                0u64 => { let _ = xb_rng.traced_legacy_next_int(mut local, at) },
+                1u64 => { let _ = xb_rng.traced_legacy_next_int_bounded(mut local, 4, at) },
+                2u64 => { let _ = xb_rng.traced_legacy_next_int_bounded(mut local, 7, at) },
+                3u64 => { let _ = xb_rng.traced_legacy_next_int_bounded(mut local, 100, at) },
+                4u64 => { let _ = xb_rng.traced_legacy_next_long(mut local, at) },
+                5u64 => { let _ = xb_rng.traced_legacy_next_bool(mut local, at) },
+                6u64 => { let _ = xb_rng.traced_legacy_next_float(mut local, at) },
+                7u64 => { let _ = xb_rng.traced_legacy_next_double(mut local, at) },
+                _ => { let _ = xb_rng.traced_legacy_next_gaussian(mut local, at) },
+            }
+            src = xb_rng.RandomSource.Legacy(local)
+        },
+        .Xoroshiro(r) => {
+            let local = r
+            match op {
+                0u64 => { let _ = xb_rng.traced_xoro_next_int(mut local, at) },
+                1u64 => { let _ = xb_rng.traced_xoro_next_int_bounded(mut local, 4, at) },
+                2u64 => { let _ = xb_rng.traced_xoro_next_int_bounded(mut local, 7, at) },
+                3u64 => { let _ = xb_rng.traced_xoro_next_int_bounded(mut local, 100, at) },
+                4u64 => { let _ = xb_rng.traced_xoro_next_long(mut local, at) },
+                5u64 => { let _ = xb_rng.traced_xoro_next_bool(mut local, at) },
+                6u64 => { let _ = xb_rng.traced_xoro_next_float(mut local, at) },
+                7u64 => { let _ = xb_rng.traced_xoro_next_double(mut local, at) },
+                _ => { let _ = xb_rng.traced_xoro_next_gaussian(mut local, at) },
+            }
+            src = xb_rng.RandomSource.Xoroshiro(local)
+        },
+    }
+}
+
+fn emit_rng_draws(seed: i64, draws: u64) needs { xb_rng.DrawTracer } {
+    xb_rng.DrawTracer.set_case(0)
+    xb_rng.DrawTracer.set_dim("minecraft:overworld")
+    xb_rng.DrawTracer.set_sub("random")
+
+    let leg = xb_rng.LegacyRandom.new(seed)
+    let xoro = xb_rng.XoroshiroRandom.new(seed)
+
+    let leg_parent = xb_rng.LegacyRandom.new(seed)
+    let leg_fac = leg_parent.fork_positional()
+    let pos_leg_at = leg_fac.at(12, 64, -34)
+    let pos_leg_hash = leg_fac.from_hash_of("octave_-7")
+    let pos_leg_seed = leg_fac.from_seed(seed ^ 0x5A5A)
+
+    let xoro_parent = xb_rng.XoroshiroRandom.new(seed)
+    let xoro_fac = xoro_parent.fork_positional()
+    let pos_xoro_at = xoro_fac.at(12, 64, -34)
+    let pos_xoro_hash = xoro_fac.from_hash_of("minecraft:overworld")
+    let pos_xoro_seed = xoro_fac.from_seed(seed ^ 0x5A5A)
+
+    let wg_deco = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    let deco_seed = wg_deco.set_decoration_seed(seed, 3, -5)
+    let wg_feat = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    wg_feat.set_feature_seed(deco_seed, 2, 4)
+    let wg_large = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    wg_large.set_large_feature_seed(seed, 3, -5)
+    let wg_salt = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    wg_salt.set_large_feature_with_salt(seed, 3, -5, 14357617)
+
+    let bit_widths = [32u32, 31u32, 24u32, 16u32, 1u32]
+
+    for i in 0..draws {
+        xb_rng.DrawTracer.set_tick(i.cast_signed())
+
+        // LegacyRandom stream
+        xb_rng.DrawTracer.set_subj("legacy")
+        xb_rng.DrawTracer.set_stream("legacy")
+        let op = i % 9u64
+        match op {
+            0u64 => { let _ = xb_rng.traced_legacy_next_int(mut leg, "xb_probe/main.blood:leg") },
+            1u64 => { let _ = xb_rng.traced_legacy_next_int_bounded(mut leg, 4, "xb_probe/main.blood:leg") },
+            2u64 => { let _ = xb_rng.traced_legacy_next_int_bounded(mut leg, 7, "xb_probe/main.blood:leg") },
+            3u64 => { let _ = xb_rng.traced_legacy_next_int_bounded(mut leg, 100, "xb_probe/main.blood:leg") },
+            4u64 => { let _ = xb_rng.traced_legacy_next_long(mut leg, "xb_probe/main.blood:leg") },
+            5u64 => { let _ = xb_rng.traced_legacy_next_bool(mut leg, "xb_probe/main.blood:leg") },
+            6u64 => { let _ = xb_rng.traced_legacy_next_float(mut leg, "xb_probe/main.blood:leg") },
+            7u64 => { let _ = xb_rng.traced_legacy_next_double(mut leg, "xb_probe/main.blood:leg") },
+            _ => { let _ = xb_rng.traced_legacy_next_gaussian(mut leg, "xb_probe/main.blood:leg") },
+        }
+
+        // XoroshiroRandom stream
+        xb_rng.DrawTracer.set_subj("xoroshiro")
+        xb_rng.DrawTracer.set_stream("xoroshiro")
+        match op {
+            0u64 => { let _ = xb_rng.traced_xoro_next_int(mut xoro, "xb_probe/main.blood:xoro") },
+            1u64 => { let _ = xb_rng.traced_xoro_next_int_bounded(mut xoro, 4, "xb_probe/main.blood:xoro") },
+            2u64 => { let _ = xb_rng.traced_xoro_next_int_bounded(mut xoro, 7, "xb_probe/main.blood:xoro") },
+            3u64 => { let _ = xb_rng.traced_xoro_next_int_bounded(mut xoro, 100, "xb_probe/main.blood:xoro") },
+            4u64 => { let _ = xb_rng.traced_xoro_next_long(mut xoro, "xb_probe/main.blood:xoro") },
+            5u64 => { let _ = xb_rng.traced_xoro_next_bool(mut xoro, "xb_probe/main.blood:xoro") },
+            6u64 => { let _ = xb_rng.traced_xoro_next_float(mut xoro, "xb_probe/main.blood:xoro") },
+            7u64 => { let _ = xb_rng.traced_xoro_next_double(mut xoro, "xb_probe/main.blood:xoro") },
+            _ => { let _ = xb_rng.traced_xoro_next_gaussian(mut xoro, "xb_probe/main.blood:xoro") },
+        }
+
+        // PositionalRandomFactory streams (legacy & xoroshiro)
+        xb_rng.DrawTracer.set_subj("pos_legacy_at")
+        xb_rng.DrawTracer.set_stream("positional_legacy")
+        trace_random_source_step(mut pos_leg_at, i, "xb_probe/main.blood:pla")
+
+        xb_rng.DrawTracer.set_subj("pos_legacy_hash")
+        xb_rng.DrawTracer.set_stream("positional_legacy")
+        trace_random_source_step(mut pos_leg_hash, i, "xb_probe/main.blood:plh")
+
+        xb_rng.DrawTracer.set_subj("pos_legacy_seed")
+        xb_rng.DrawTracer.set_stream("positional_legacy")
+        trace_random_source_step(mut pos_leg_seed, i, "xb_probe/main.blood:pls")
+
+        xb_rng.DrawTracer.set_subj("pos_xoro_at")
+        xb_rng.DrawTracer.set_stream("positional_xoro")
+        trace_random_source_step(mut pos_xoro_at, i, "xb_probe/main.blood:pxa")
+
+        xb_rng.DrawTracer.set_subj("pos_xoro_hash")
+        xb_rng.DrawTracer.set_stream("positional_xoro")
+        trace_random_source_step(mut pos_xoro_hash, i, "xb_probe/main.blood:pxh")
+
+        xb_rng.DrawTracer.set_subj("pos_xoro_seed")
+        xb_rng.DrawTracer.set_stream("positional_xoro")
+        trace_random_source_step(mut pos_xoro_seed, i, "xb_probe/main.blood:pxs")
+
+        // WorldgenRandom streams
+        let bits = bit_widths[i % bit_widths.len()]
+        xb_rng.DrawTracer.set_subj("wg_deco")
+        xb_rng.DrawTracer.set_stream("worldgen")
+        let _ = xb_rng.traced_worldgen_next(mut wg_deco, bits, "xb_probe/main.blood:wgd")
+
+        xb_rng.DrawTracer.set_subj("wg_feat")
+        xb_rng.DrawTracer.set_stream("worldgen")
+        let _ = xb_rng.traced_worldgen_next(mut wg_feat, bits, "xb_probe/main.blood:wgf")
+
+        xb_rng.DrawTracer.set_subj("wg_large")
+        xb_rng.DrawTracer.set_stream("worldgen")
+        let _ = xb_rng.traced_worldgen_next(mut wg_large, bits, "xb_probe/main.blood:wgl")
+
+        xb_rng.DrawTracer.set_subj("wg_salt")
+        xb_rng.DrawTracer.set_stream("worldgen")
+        let _ = xb_rng.traced_worldgen_next(mut wg_salt, bits, "xb_probe/main.blood:wgs")
+    }
+}
+
+fn run_rng_trace(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3 {
+        write_stderr_line("usage: xb_probe rng-trace <seed> <draws> <out_trace_path>")
+        return 2u8
+    }
+    let seed = try {
+        std.num.parse_i64(args[0])?
+    } catch {
+        std.Malformed { .. } => {
+            write_stderr_line("invalid seed: ${args[0]}")
+            return 2u8
+        },
+        std.Overflow { .. } => {
+            write_stderr_line("seed out of range: ${args[0]}")
+            return 2u8
+        },
+    }
+    let draws = try {
+        std.num.parse_u64(args[1])?
+    } catch {
+        std.Malformed { .. } => {
+            write_stderr_line("invalid draws: ${args[1]}")
+            return 2u8
+        },
+        std.Overflow { .. } => {
+            write_stderr_line("draws out of range: ${args[1]}")
+            return 2u8
+        },
+    }
+    let out_path = args[2]
+
+    let state = std.sync.Shared.new_mutex(xb_rng.DrawTraceState.new())
+    let state_for_layer = state.share()
+    provide { xb_rng.DrawTracer.Buffer(state_for_layer) } {
+        emit_rng_draws(seed, draws)
+    }
+    std.sync.Shared.release_mutex(move state_for_layer)
+
+    let buf = std.bytes.Bytes.with_capacity(draws * 128 * 12 + 32)
+    buf.push_str("case 0\n")
+    let count: u64 = 0
+    std.sync.Shared.with_mutex(state) { mut s =>
+        count = s.records.len()
+        for i in 0..count {
+            buf.push_str(s.records[i].to_line())
+            buf.push_byte(10u8)
+        }
+    }
+    std.sync.Shared.release_mutex(move state)
+
+    let text = buf.to_str() ?? ""
+    try {
+        std.sys.write_text(out_path, text)?
+    } catch {
+        std.sys.IoError { .. } => {
+            write_stderr_line("failed writing trace: $out_path")
+            return 1u8
+        },
+    }
+
+    // Print deterministic summary including RandomSupport helpers
+    let st13 = xb_rng.mix_stafford13(seed.cast_unsigned()).cast_signed()
+    let up = xb_rng.upgrade_seed_to_128bit(seed)
+    let md5_ow = xb_rng.seed_from_hash_of("minecraft:overworld")
+    let jh = xb_rng.java_string_hash("octave_-7")
+    let bs = xb_rng.block_seed(12, 64, -34)
+    write_stdout("rng_trace seed=$seed draws=$draws records=$count stafford13=$st13 up_lo=${up.lo} up_hi=${up.hi} md5_ow_lo=${md5_ow.lo} md5_ow_hi=${md5_ow.hi} java_hash=$jh block_seed=$bs\n")
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: nbt <mode> <in_path> [out_path]
+// ---------------------------------------------------------------------------
+
+fn read_all_file(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("failed reading file: $path"),
+    }
+}
+
+fn write_all_file(path: str, data: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, data)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("failed writing file: $path"),
+    }
+}
+
+fn emit_nbt_out(
+    out_path: Option<str>,
+    encoded: Vec<u8>,
+    fallback_snbt: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match out_path {
+        .Some(p) => {
+            match write_all_file(p, encoded) {
+                .Ok(_) => 0u8,
+                .Err(msg) => {
+                    write_stderr_line(msg)
+                    1u8
+                },
+            }
+        },
+        .None => {
+            write_stdout("$fallback_snbt\n")
+            0u8
+        },
+    }
+}
+
+fn run_nbt(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 || args.len() > 3 {
+        write_stderr_line("usage: xb_probe nbt <mode> <in_path> [out_path]")
+        return 2u8
+    }
+    let mode = args[0]
+    let in_path = args[1]
+    let out_path: Option<str> = if args.len() == 3 { .Some(args[2].clone()) } else { .None }
+
+    if mode == "snbt-canonical" {
+        let text = try {
+            std.sys.Fs.read_text(in_path)?
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr_line("failed reading text file: $in_path")
+                return 1u8
+            },
+            std.Malformed { .. } => {
+                write_stderr_line("invalid utf8 in file: $in_path")
+                return 1u8
+            },
+        }
+        let parsed = try {
+            xb_nbt.parse_snbt(text)?
+        } catch {
+            e => {
+                write_stderr_line("snbt error: ${std.text.show(e)}")
+                return 1u8
+            },
+        }
+        let canon = xb_nbt.to_snbt_sorted(parsed)
+        write_stdout("$canon\n")
+        return 0u8
+    }
+
+    let raw = match read_all_file(in_path) {
+        .Ok(b) => b,
+        .Err(msg) => {
+            write_stderr_line(msg)
+            return 1u8
+        },
+    }
+    let view = raw.view_of()
+
+    if mode == "validate-network" {
+        let n = try {
+            xb_nbt.validate_network(view)?
+        } catch {
+            e => {
+                write_stderr_line("invalid network nbt: ${std.text.show(e)}")
+                return 1u8
+            },
+        }
+        write_stdout("ok $n\n")
+        return 0u8
+    }
+
+    if mode == "validate-named" {
+        let n = try {
+            xb_nbt.validate_named(view)?
+        } catch {
+            e => {
+                write_stderr_line("invalid named nbt: ${std.text.show(e)}")
+                return 1u8
+            },
+        }
+        write_stdout("ok $n\n")
+        return 0u8
+    }
+
+    if mode == "roundtrip-named" {
+        let decoded = try {
+            xb_nbt.decode_named(view)?
+        } catch {
+            e => {
+                write_stderr_line("decode named error: ${std.text.show(e)}")
+                return 1u8
+            },
+        }
+        match out_path {
+            .Some(p) => {
+                let buf = std.bytes.Bytes.new()
+                try {
+                    xb_nbt.encode_named(decoded.name, decoded.root, mut buf)?
+                } catch {
+                    e => {
+                        write_stderr_line("encode named error: ${std.text.show(e)}")
+                        return 1u8
+                    },
+                }
+                emit_nbt_out(.Some(p), std.bytes.Bytes.into_vec(move buf), "")
+            },
+            .None => {
+                let snbt = xb_nbt.to_snbt_sorted(xb_nbt.NbtTag.Compound(decoded.root))
+                write_stdout("$snbt\n")
+                0u8
+            },
+        }
+    } else if mode == "roundtrip-network" {
+        let decoded = try {
+            xb_nbt.decode_network(view)?
+        } catch {
+            e => {
+                write_stderr_line("decode network error: ${std.text.show(e)}")
+                return 1u8
+            },
+        }
+        match out_path {
+            .Some(p) => {
+                let buf = std.bytes.Bytes.new()
+                try {
+                    xb_nbt.encode_network(decoded, mut buf)?
+                } catch {
+                    e => {
+                        write_stderr_line("encode network error: ${std.text.show(e)}")
+                        return 1u8
+                    },
+                }
+                emit_nbt_out(.Some(p), std.bytes.Bytes.into_vec(move buf), "")
+            },
+            .None => {
+                let snbt = xb_nbt.to_snbt_sorted(xb_nbt.NbtTag.Compound(decoded))
+                write_stdout("$snbt\n")
+                0u8
+            },
+        }
+    } else if mode == "roundtrip-zlib" {
+        let decoded = try {
+            xb_nbt.decode_named_auto(view)?
+        } catch {
+            e => {
+                write_stderr_line("decode auto error: ${std.text.show(e)}")
+                return 1u8
+            },
+        }
+        match out_path {
+            .Some(p) => {
+                let enc = try {
+                    xb_nbt.encode_named_zlib(decoded.name, decoded.root)?
+                } catch {
+                    e => {
+                        write_stderr_line("encode zlib error: ${std.text.show(e)}")
+                        return 1u8
+                    },
+                }
+                emit_nbt_out(.Some(p), enc, "")
+            },
+            .None => {
+                let snbt = xb_nbt.to_snbt_sorted(xb_nbt.NbtTag.Compound(decoded.root))
+                write_stdout("$snbt\n")
+                0u8
+            },
+        }
+    } else if mode == "roundtrip-gzip" {
+        let decoded = try {
+            xb_nbt.decode_named_auto(view)?
+        } catch {
+            e => {
+                write_stderr_line("decode auto error: ${std.text.show(e)}")
+                return 1u8
+            },
+        }
+        match out_path {
+            .Some(p) => {
+                let enc = try {
+                    xb_nbt.encode_named_gzip(decoded.name, decoded.root)?
+                } catch {
+                    e => {
+                        write_stderr_line("encode gzip error: ${std.text.show(e)}")
+                        return 1u8
+                    },
+                }
+                emit_nbt_out(.Some(p), enc, "")
+            },
+            .None => {
+                let snbt = xb_nbt.to_snbt_sorted(xb_nbt.NbtTag.Compound(decoded.root))
+                write_stdout("$snbt\n")
+                0u8
+            },
+        }
+    } else {
+        write_stderr_line("unknown nbt mode: $mode")
+        2u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: data <vanilla_data_dir> <cmd> [args...]
+// ---------------------------------------------------------------------------
+
+fn parse_packet_state(s: str) -> Option<xb_data.PacketState> {
+    if s == "handshake" { return .Some(.Handshake) }
+    if s == "status" { return .Some(.Status) }
+    if s == "login" { return .Some(.Login) }
+    if s == "configuration" { return .Some(.Configuration) }
+    if s == "play" { return .Some(.Play) }
+    .None
+}
+
+fn parse_packet_dir(s: str) -> Option<xb_data.PacketDirection> {
+    if s == "clientbound" { return .Some(.Clientbound) }
+    if s == "serverbound" { return .Some(.Serverbound) }
+    .None
+}
+
+fn packet_state_name(s: xb_data.PacketState) -> str {
+    match s {
+        .Handshake => "handshake",
+        .Status => "status",
+        .Login => "login",
+        .Configuration => "configuration",
+        .Play => "play",
+    }
+}
+
+fn packet_dir_name(d: xb_data.PacketDirection) -> str {
+    match d {
+        .Clientbound => "clientbound",
+        .Serverbound => "serverbound",
+    }
+}
+
+fn add_sample_idx(mut idxs: Vec<u64>, idx: u64, limit: u64) {
+    if limit == 0 || idx >= limit {
+        return
+    }
+    for i in 0..idxs.len() {
+        if idxs[i] == idx {
+            return
+        }
+    }
+    idxs.push(idx)
+}
+
+fn build_sample_indices(limit: u64, seed: u64, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if limit == 0 {
+        return out
+    }
+    add_sample_idx(mut out, 0, limit)
+    add_sample_idx(mut out, 1, limit)
+    add_sample_idx(mut out, limit / 2, limit)
+    add_sample_idx(mut out, limit - 1, limit)
+    let st = seed
+    for _ in 0..count {
+        let idx = splitmix_next(mut st) % limit
+        add_sample_idx(mut out, idx, limit)
+    }
+    out
+}
+
+fn emit_data_summary(d: xb_data.VanillaData) -> str {
+    let sum = d.summary()
+    let reg_entries = d.registries.total_entry_count()
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"version\":")
+    std.json.push_str(mut out, sum.version_name)
+    out.push_str(",\"protocol_version\":${sum.protocol_version}")
+    out.push_str(",\"world_version\":${sum.world_version}")
+    out.push_str(",\"block_count\":${sum.block_count}")
+    out.push_str(",\"state_count\":${sum.state_count}")
+    out.push_str(",\"item_count\":${sum.item_count}")
+    out.push_str(",\"entity_count\":${sum.entity_count}")
+    out.push_str(",\"packet_count\":${sum.packet_count}")
+    out.push_str(",\"registry_count\":${sum.registry_count}")
+    out.push_str(",\"registry_entry_count\":$reg_entries")
+    out.push_str(",\"tag_registry_count\":${sum.tag_registry_count}")
+    out.push_str(",\"tag_count\":${sum.tag_count}}\n")
+    out.to_str() ?? "{}\n"
+}
+
+fn emit_verify_dump(d: xb_data.VanillaData, seed: u64, samples: u64) -> str {
+    let sum = d.summary()
+    let reg_entries = d.registries.total_entry_count()
+    let out = std.bytes.Bytes.with_capacity(65536)
+
+    out.push_str("meta name=${d.meta.name} id=${d.meta.id} protocol=${d.meta.protocol_version} world=${d.meta.world_version} stable=${bool_str(d.meta.stable)} resource_pack=${d.meta.resource_pack_version} data_pack=${d.meta.data_pack_version}\n")
+    out.push_str("counts blocks=${sum.block_count} states=${sum.state_count} items=${sum.item_count} entities=${sum.entity_count} packets=${sum.packet_count} registries=${sum.registry_count} registry_entries=$reg_entries tag_registries=${sum.tag_registry_count} tags=${sum.tag_count}\n")
+
+    // Blocks (boundary + sampled)
+    let b_idxs = build_sample_indices(sum.block_count, seed ^ 11u64, samples)
+    for i in 0..b_idxs.len() {
+        let idx = b_idxs[i]
+        let b = d.blocks.blocks[idx]
+        let fb = std.f32.to_bits(b.friction)
+        let sb = std.f32.to_bits(b.speed_factor)
+        let jb = std.f32.to_bits(b.jump_factor)
+        let erb = std.f32.to_bits(b.explosion_resistance)
+        let brb = std.f32.to_bits(b.bounce_restitution)
+        let hbe = bool_str(b.has_block_entity)
+        out.push_str("block id=${b.id} name=${b.name} default=${b.default_state_id} min=${b.min_state_id} max=${b.max_state_id} friction=$fb speed=$sb jump=$jb exp_res=$erb bounce=$brb be=$hbe props=${b.property_keys.len()}\n")
+    }
+
+    // Block states (boundary + sampled + state_from_name_and_props round-trip)
+    let s_idxs = build_sample_indices(sum.state_count, seed ^ 23u64, samples * 2)
+    for i in 0..s_idxs.len() {
+        let sid = s_idxs[i].to_u32()
+        let .Some(st) = d.blocks.state_by_id(sid) else { continue }
+        let b = d.blocks.blocks[st.block_id.to_u64()]
+        let formatted = opt_str_or(d.blocks.format_state(sid), "")
+        let props_map: Map<str, str> = Map.new()
+        if d.blocks.state_props(sid) is .Some(plist) {
+            for pi in 0..plist.len() {
+                let (pk, pv) = plist[pi]
+                props_map.insert(pk.clone(), pv.clone())
+            }
+        }
+        let rt_id = opt_u32_str(d.blocks.state_from_name_and_props(b.name, props_map))
+        let ds = std.f32.to_bits(st.destroy_speed)
+        let er = std.f32.to_bits(st.explosion_resistance)
+        out.push_str("state id=$sid block_id=${st.block_id} destroy=$ds exp_res=$er light=${st.light_emission} damp=${st.light_damp} air=${bool_str(st.is_air)} solid=${bool_str(st.is_solid)} motion=${bool_str(st.blocks_motion)} occ=${bool_str(st.occludes)} rep=${bool_str(st.replaceable)} liq=${bool_str(st.liquid)} rt=${bool_str(st.random_tick)} rt_id=$rt_id fmt=$formatted\n")
+    }
+
+    // Items (boundary + sampled)
+    let i_idxs = build_sample_indices(sum.item_count, seed ^ 37u64, samples)
+    for i in 0..i_idxs.len() {
+        let it = d.items.items[i_idxs[i]]
+        let bid = opt_u32_str(it.block_id)
+        out.push_str("item id=${it.id} name=${it.name} max_stack=${it.max_stack_size} block_id=$bid\n")
+    }
+
+    // Entities (ALL entities)
+    for i in 0..d.entities.entities.len() {
+        let e = d.entities.entities[i]
+        let wb = std.f32.to_bits(e.width)
+        let hb = std.f32.to_bits(e.height)
+        let ehb = std.f32.to_bits(e.eye_height)
+        out.push_str("entity id=${e.id} name=${e.name} w=$wb h=$hb eh=$ehb cat=${e.category} track=${e.client_tracking_range} interval=${e.update_interval} fire=${bool_str(e.fire_immune)} summon=${bool_str(e.can_summon)} ser=${bool_str(e.can_serialize)}\n")
+    }
+
+    // Packets (ALL 10 table counts + ALL packets)
+    let p_states = [
+        xb_data.PacketState.Handshake,
+        xb_data.PacketState.Status,
+        xb_data.PacketState.Login,
+        xb_data.PacketState.Configuration,
+        xb_data.PacketState.Play,
+    ]
+    let p_dirs = [xb_data.PacketDirection.Clientbound, xb_data.PacketDirection.Serverbound]
+    for si in 0..p_states.len() {
+        let st = p_states[si]
+        let sname = packet_state_name(st)
+        for di in 0..p_dirs.len() {
+            let dr = p_dirs[di]
+            let dname = packet_dir_name(dr)
+            let cnt = d.packets.count(st, dr)
+            out.push_str("packet_table state=$sname dir=$dname count=$cnt\n")
+            let slot = si * 2 + di
+            let tbl = d.packets.tables[slot]
+            for pid in 0..tbl.by_id.len() {
+                let .Some(pname) = tbl.by_id[pid] else { continue }
+                let rt = opt_u32_str(d.packets.id(st, dr, pname))
+                out.push_str("packet state=$sname dir=$dname id=$pid name=$pname rt_id=$rt\n")
+            }
+        }
+    }
+
+    // Registries (ALL 97 counts + protocol_id + first/last entry round-trips)
+    for i in 0..d.registries.registries.len() {
+        let reg = d.registries.registries[i]
+        out.push_str("reg name=${reg.name} protocol_id=${reg.protocol_id} count=${reg.count}\n")
+        let n = reg.by_id.len()
+        if n > 0 {
+            let first_idx: Option<u64> = .None
+            let last_idx: Option<u64> = .None
+            for j in 0..n {
+                if reg.by_id[j].is_some() {
+                    if first_idx.is_none() {
+                        first_idx = .Some(j)
+                    }
+                    last_idx = .Some(j)
+                }
+            }
+            if first_idx is .Some(fi) {
+                if reg.by_id[fi] is .Some(ename) {
+                    let rt = opt_u32_str(d.registries.id(reg.name, ename))
+                    out.push_str("reg_entry reg=${reg.name} id=$fi name=$ename rt_id=$rt\n")
+                }
+            }
+            if last_idx is .Some(li) {
+                let already = match first_idx { .Some(fi) => fi == li, .None => false }
+                if !already {
+                    if reg.by_id[li] is .Some(ename) {
+                        let rt = opt_u32_str(d.registries.id(reg.name, ename))
+                        out.push_str("reg_entry reg=${reg.name} id=$li name=$ename rt_id=$rt\n")
+                    }
+                }
+            }
+        }
+    }
+
+    // Tags (ALL 16 registry counts + sampled tags from every registry)
+    let rkeys = d.tags.by_registry.keys_view()
+    for ri in 0..rkeys.len() {
+        let rname = rkeys[ri]
+        let .Some(tmap) = d.tags.by_registry.get_view(rname) else { continue }
+        out.push_str("tag_reg name=$rname count=${tmap.len()}\n")
+        let tkeys = tmap.keys_view()
+        let step = if tkeys.len() > 8 { tkeys.len() / 8 } else { 1 }
+        let ti: u64 = 0
+        while ti < tkeys.len() {
+            let tname = tkeys[ti]
+            if tmap.get_view(tname) is .Some(te) {
+                let tlen = te.ids.len()
+                let first_id: i64 = if tlen > 0 { te.ids[0].to_i64() } else { -1 }
+                let last_id: i64 = if tlen > 0 { te.ids[tlen - 1].to_i64() } else { -1 }
+                let c_first = if tlen > 0 { bool_str(d.tags.tag_contains(rname, tname, te.ids[0])) } else { "false" }
+                let c_last = if tlen > 0 { bool_str(d.tags.tag_contains(rname, tname, te.ids[tlen - 1])) } else { "false" }
+                let c_miss = bool_str(d.tags.tag_contains(rname, tname, 999999u32))
+                out.push_str("tag reg=$rname name=$tname len=$tlen first=$first_id last=$last_id c_first=$c_first c_last=$c_last c_miss=$c_miss\n")
+            }
+            ti += step
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+fn run_data(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        write_stderr_line("usage: xb_probe data <vanilla_data_dir> <cmd> [args...]")
+        return 2u8
+    }
+    let root = args[0]
+    let cmd = args[1]
+
+    let data = try {
+        xb_data.VanillaData.load(root)?
+    } catch {
+        e => {
+            write_stderr_line("data load error: ${std.text.show(e)}")
+            return 1u8
+        },
+    }
+
+    if cmd == "summary" {
+        write_stdout(emit_data_summary(data))
+        0u8
+    } else if cmd == "verify-dump" {
+        let seed: u64 = if args.len() >= 3 {
+            try { std.num.parse_u64(args[2])? } catch {
+                std.Malformed { .. } => { write_stderr_line("invalid seed"); return 2u8 },
+                std.Overflow { .. } => { write_stderr_line("seed overflow"); return 2u8 },
+            }
+        } else {
+            42u64
+        }
+        let samples: u64 = if args.len() >= 4 {
+            try { std.num.parse_u64(args[3])? } catch {
+                std.Malformed { .. } => { write_stderr_line("invalid samples"); return 2u8 },
+                std.Overflow { .. } => { write_stderr_line("samples overflow"); return 2u8 },
+            }
+        } else {
+            64u64
+        }
+        write_stdout(emit_verify_dump(data, seed, samples))
+        0u8
+    } else if cmd == "lookup-state" {
+        if args.len() != 3 {
+            write_stderr_line("usage: xb_probe data <dir> lookup-state <state_id>")
+            return 2u8
+        }
+        let sid = try {
+            std.num.parse_u32(args[2])?
+        } catch {
+            std.Malformed { .. } => { write_stderr_line("invalid state_id"); return 2u8 },
+            std.Overflow { .. } => { write_stderr_line("state_id overflow"); return 2u8 },
+        }
+        let .Some(st) = data.blocks.state_by_id(sid) else {
+            write_stderr_line("state not found: $sid")
+            return 1u8
+        }
+        let b = data.blocks.blocks[st.block_id.to_u64()]
+        let formatted = opt_str_or(data.blocks.format_state(sid), "")
+        let ds = std.f32.to_bits(st.destroy_speed)
+        let er = std.f32.to_bits(st.explosion_resistance)
+        write_stdout("state id=$sid block_id=${st.block_id} name=${b.name} fmt=$formatted destroy=$ds exp_res=$er light=${st.light_emission} damp=${st.light_damp} air=${bool_str(st.is_air)} solid=${bool_str(st.is_solid)} motion=${bool_str(st.blocks_motion)} occ=${bool_str(st.occludes)} rep=${bool_str(st.replaceable)} liq=${bool_str(st.liquid)} rt=${bool_str(st.random_tick)}\n")
+        0u8
+    } else if cmd == "lookup-block" {
+        if args.len() != 3 {
+            write_stderr_line("usage: xb_probe data <dir> lookup-block <name>")
+            return 2u8
+        }
+        let .Some(b) = data.blocks.block_by_name(args[2]) else {
+            write_stderr_line("block not found: ${args[2]}")
+            return 1u8
+        }
+        let fb = std.f32.to_bits(b.friction)
+        let sb = std.f32.to_bits(b.speed_factor)
+        let jb = std.f32.to_bits(b.jump_factor)
+        let erb = std.f32.to_bits(b.explosion_resistance)
+        let brb = std.f32.to_bits(b.bounce_restitution)
+        write_stdout("block id=${b.id} name=${b.name} default=${b.default_state_id} min=${b.min_state_id} max=${b.max_state_id} friction=$fb speed=$sb jump=$jb exp_res=$erb bounce=$brb be=${bool_str(b.has_block_entity)} props=${b.property_keys.len()}\n")
+        0u8
+    } else if cmd == "lookup-packet" {
+        if args.len() != 5 {
+            write_stderr_line("usage: xb_probe data <dir> lookup-packet <state> <dir> <name>")
+            return 2u8
+        }
+        let .Some(st) = parse_packet_state(args[2]) else {
+            write_stderr_line("invalid packet state: ${args[2]}")
+            return 2u8
+        }
+        let .Some(dr) = parse_packet_dir(args[3]) else {
+            write_stderr_line("invalid packet dir: ${args[3]}")
+            return 2u8
+        }
+        let .Some(pid) = data.packets.id(st, dr, args[4]) else {
+            write_stderr_line("packet not found: ${args[2]} ${args[3]} ${args[4]}")
+            return 1u8
+        }
+        write_stdout("$pid\n")
+        0u8
+    } else if cmd == "lookup-tag" {
+        if args.len() != 5 {
+            write_stderr_line("usage: xb_probe data <dir> lookup-tag <registry> <tag> <id>")
+            return 2u8
+        }
+        let id = try {
+            std.num.parse_u32(args[4])?
+        } catch {
+            std.Malformed { .. } => { write_stderr_line("invalid tag id"); return 2u8 },
+            std.Overflow { .. } => { write_stderr_line("tag id overflow"); return 2u8 },
+        }
+        let found = data.tags.tag_contains(args[2], args[3], id)
+        write_stdout("${bool_str(found)}\n")
+        0u8
+    } else {
+        write_stderr_line("unknown data subcommand: $cmd")
+        2u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: light [--vanilla-data <dir>]
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct LightProbeIds {
+    air: u32,
+    bedrock: u32,
+    dirt: u32,
+    grass: u32,
+    stone: u32,
+    water: u32,
+    oak_leaves: u32,
+    glass: u32,
+    tinted_glass: u32,
+    torch: u32,
+    glowstone: u32,
+}
+
+fn light_set_and_update(
+    mut world: xb_world_core.WorldMap,
+    mut eng: xb_light.LightEngine,
+    pos: xb_math.BlockPos,
+    new_state: u32,
+) {
+    let old = world.set_block(pos, new_state)
+    eng.on_block_changed(world, pos, old, new_state)
+    let _ = eng.run_updates(world)
+}
+
+fn light_expect_eq(case_name: str, label: str, got: u8, want: u8) -> Result<(), str> {
+    if got != want {
+        return .Err("FAIL light_parity case=$case_name check=$label got=$got want=$want")
+    }
+    .Ok(())
+}
+
+fn light_expect_true(case_name: str, label: str, cond: bool) -> Result<(), str> {
+    if !cond {
+        return .Err("FAIL light_parity case=$case_name check=$label condition=false")
+    }
+    .Ok(())
+}
+
+fn make_light_probe_env(vanilla_data_dir: Option<str>) -> Result<(LightProbeIds, xb_light.LightOpacityTable, bool), str> needs { std.sys.Fs } {
+    if vanilla_data_dir is .Some(dir) {
+        let blocks = try {
+            xb_data.BlockRegistry.load(dir)?
+        } catch {
+            e => return .Err("failed to load blocks from $dir: ${std.text.show(e)}"),
+        }
+        let air = blocks.default_state_id("minecraft:air") ?? return .Err("missing minecraft:air")
+        let bedrock = blocks.default_state_id("minecraft:bedrock") ?? return .Err("missing minecraft:bedrock")
+        let dirt = blocks.default_state_id("minecraft:dirt") ?? return .Err("missing minecraft:dirt")
+        let grass = blocks.default_state_id("minecraft:grass_block") ?? return .Err("missing minecraft:grass_block")
+        let stone = blocks.default_state_id("minecraft:stone") ?? return .Err("missing minecraft:stone")
+        let water = blocks.default_state_id("minecraft:water") ?? return .Err("missing minecraft:water")
+        let oak_leaves = blocks.default_state_id("minecraft:oak_leaves") ?? return .Err("missing minecraft:oak_leaves")
+        let glass = blocks.default_state_id("minecraft:glass") ?? return .Err("missing minecraft:glass")
+        let tinted_glass = blocks.default_state_id("minecraft:tinted_glass") ?? return .Err("missing minecraft:tinted_glass")
+        let torch = blocks.default_state_id("minecraft:torch") ?? return .Err("missing minecraft:torch")
+        let glowstone = blocks.default_state_id("minecraft:glowstone") ?? return .Err("missing minecraft:glowstone")
+        let tbl = xb_light.LightOpacityTable.from_registry(blocks)
+        let ids = LightProbeIds { air, bedrock, dirt, grass, stone, water, oak_leaves, glass, tinted_glass, torch, glowstone }
+        return .Ok((ids, move tbl, true))
+    }
+
+    let tbl = xb_light.LightOpacityTable.default_flat()
+    let ids = LightProbeIds {
+        air: 0u32,
+        bedrock: 1u32,
+        stone: 2u32,
+        grass: 9u32,
+        dirt: 10u32,
+        water: 11u32,
+        oak_leaves: 12u32,
+        glass: 13u32,
+        tinted_glass: 14u32,
+        torch: 50u32,
+        glowstone: 89u32,
+    }
+    tbl.set_state_props(ids.bedrock, 0u8, 15u8, false)
+    tbl.set_state_props(ids.stone, 0u8, 15u8, false)
+    tbl.set_state_props(ids.grass, 0u8, 15u8, false)
+    tbl.set_state_props(ids.dirt, 0u8, 15u8, false)
+    tbl.set_state_props(ids.water, 0u8, 1u8, false)
+    tbl.set_state_props(ids.oak_leaves, 0u8, 1u8, false)
+    tbl.set_state_props(ids.glass, 0u8, 0u8, true)
+    tbl.set_state_props(ids.tinted_glass, 0u8, 15u8, false)
+    tbl.set_state_props(ids.torch, 14u8, 0u8, true)
+    tbl.set_state_props(ids.glowstone, 15u8, 15u8, false)
+    .Ok((ids, move tbl, false))
+}
+
+fn clone_light_opacity_for_probe(src: xb_light.LightOpacityTable, ids: LightProbeIds) -> xb_light.LightOpacityTable {
+    let tbl = xb_light.LightOpacityTable.default_flat()
+    let list: Vec<u32> = [
+        ids.air, ids.bedrock, ids.dirt, ids.grass, ids.stone,
+        ids.water, ids.oak_leaves, ids.glass, ids.tinted_glass, ids.torch, ids.glowstone,
+    ]
+    for i in 0..list.len() {
+        let sid = list[i]
+        tbl.set_state_props(sid, src.emission(sid), src.damp(sid), src.sky_down(sid))
+    }
+    tbl
+}
+
+fn run_light_case_1(ids: LightProbeIds, src_tbl: xb_light.LightOpacityTable) -> Result<(), str> {
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(ids.bedrock, ids.dirt, ids.grass, 0u32)
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_flat(cp, spec)
+    let eng = xb_light.LightEngine.overworld(clone_light_opacity_for_probe(src_tbl, ids))
+    eng.init_chunk(world, cp)
+    light_expect_eq("flat_sky", "above_surface", eng.sky_light_at(xb_math.BlockPos.new(8, -60, 8)), 15u8)?
+    light_expect_eq("flat_sky", "high_sky", eng.sky_light_at(xb_math.BlockPos.new(0, 128, 15)), 15u8)?
+    light_expect_eq("flat_sky", "grass_inside", eng.sky_light_at(xb_math.BlockPos.new(8, -61, 8)), 0u8)?
+    light_expect_eq("flat_sky", "dirt_under", eng.sky_light_at(xb_math.BlockPos.new(8, -62, 8)), 0u8)?
+    light_expect_eq("flat_sky", "bedrock_under", eng.sky_light_at(xb_math.BlockPos.new(8, -64, 8)), 0u8)?
+    light_expect_eq("flat_sky", "block_zero", eng.block_light_at(xb_math.BlockPos.new(8, -60, 8)), 0u8)?
+    .Ok(())
+}
+
+fn run_light_case_2(ids: LightProbeIds, src_tbl: xb_light.LightOpacityTable) -> Result<(), str> {
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(ids.bedrock, ids.dirt, ids.grass, 0u32)
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_flat(cp, spec)
+    // Build a 1-block-thick stone overhang at y = -58 covering x = 4..=12, z = 4..=12.
+    for z in 4i32..=12i32 {
+        for x in 4i32..=12i32 {
+            let _ = world.set_block(xb_math.BlockPos.new(x, -58, z), ids.stone)
+        }
+    }
+    let eng = xb_light.LightEngine.overworld(clone_light_opacity_for_probe(src_tbl, ids))
+    eng.init_chunk(world, cp)
+    // At y = -59 directly below overhang, open sky is at x=3 and x=13 (sky=15).
+    // Lateral decay proceeds Manhattan-style: x=4 -> 14, x=5 -> 13, x=6 -> 12, x=8 -> 10.
+    light_expect_eq("overhang_shadow", "outside", eng.sky_light_at(xb_math.BlockPos.new(3, -59, 8)), 15u8)?
+    light_expect_eq("overhang_shadow", "edge_1", eng.sky_light_at(xb_math.BlockPos.new(4, -59, 8)), 14u8)?
+    light_expect_eq("overhang_shadow", "edge_2", eng.sky_light_at(xb_math.BlockPos.new(5, -59, 8)), 13u8)?
+    light_expect_eq("overhang_shadow", "center", eng.sky_light_at(xb_math.BlockPos.new(8, -59, 8)), 10u8)?
+    light_expect_eq("overhang_shadow", "above_roof", eng.sky_light_at(xb_math.BlockPos.new(8, -57, 8)), 15u8)?
+    .Ok(())
+}
+
+fn run_light_case_3(ids: LightProbeIds, src_tbl: xb_light.LightOpacityTable) -> Result<(), str> {
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(ids.bedrock, ids.dirt, ids.grass, 0u32)
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_flat(cp, spec)
+    let eng = xb_light.LightEngine.overworld(clone_light_opacity_for_probe(src_tbl, ids))
+    eng.init_chunk(world, cp)
+
+    // Water column: damp=1, sky_down=false -> 14, 13, 12
+    light_set_and_update(mut world, mut eng, xb_math.BlockPos.new(2, -56, 8), ids.water)
+    light_set_and_update(mut world, mut eng, xb_math.BlockPos.new(2, -57, 8), ids.water)
+    light_set_and_update(mut world, mut eng, xb_math.BlockPos.new(2, -58, 8), ids.water)
+    // Oak leaves block: damp=1, sky_down=false -> 14
+    light_set_and_update(mut world, mut eng, xb_math.BlockPos.new(5, -56, 8), ids.oak_leaves)
+    // Glass block: damp=0, sky_down=true -> straight 15 through
+    light_set_and_update(mut world, mut eng, xb_math.BlockPos.new(8, -56, 8), ids.glass)
+    // Tinted glass block: damp=15 -> 0 directly inside and shadowed underneath
+    light_set_and_update(mut world, mut eng, xb_math.BlockPos.new(11, -56, 8), ids.tinted_glass)
+
+    // Check vertical skylight inside each isolated column (verify against table props too).
+    let water_tbl = src_tbl.damp(ids.water)
+    let leaves_tbl = src_tbl.damp(ids.oak_leaves)
+    light_expect_eq("translucent", "water_damp", water_tbl, 1u8)?
+    light_expect_eq("translucent", "leaves_damp", leaves_tbl, 1u8)?
+    light_expect_eq("translucent", "glass_damp", src_tbl.damp(ids.glass), 0u8)?
+    light_expect_true("translucent", "glass_sky_down", src_tbl.sky_down(ids.glass))?
+    light_expect_eq("translucent", "tinted_damp", src_tbl.damp(ids.tinted_glass), 15u8)?
+    light_expect_eq("translucent", "water_top", eng.sky_light_at(xb_math.BlockPos.new(2, -56, 8)), 14u8)?
+    light_expect_eq("translucent", "leaves_top", eng.sky_light_at(xb_math.BlockPos.new(5, -56, 8)), 14u8)?
+    light_expect_eq("translucent", "glass_below", eng.sky_light_at(xb_math.BlockPos.new(8, -57, 8)), 15u8)?
+    light_expect_eq("translucent", "tinted_inside", eng.sky_light_at(xb_math.BlockPos.new(11, -56, 8)), 0u8)?
+    .Ok(())
+}
+
+fn run_light_case_4(ids: LightProbeIds, src_tbl: xb_light.LightOpacityTable) -> Result<(), str> {
+    let world = xb_world_core.WorldMap.new()
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_void(cp, xb_world_core.OVERWORLD_MIN_Y, xb_world_core.OVERWORLD_SECTIONS, 0u32)
+    // Solid stone cave from x=2..=13, y=-52..-46, z=2..=13 hollowed out at x=3..=12, y=-51..-47, z=3..=12.
+    for y in -52i32..=-46i32 {
+        for z in 2i32..=13i32 {
+            for x in 2i32..=13i32 {
+                let is_wall = x == 2 || x == 13 || y == -52 || y == -46 || z == 2 || z == 13
+                if is_wall {
+                    let _ = world.set_block(xb_math.BlockPos.new(x, y, z), ids.stone)
+                }
+            }
+        }
+    }
+    let eng = xb_light.LightEngine.overworld(clone_light_opacity_for_probe(src_tbl, ids))
+    eng.init_chunk(world, cp)
+    let tp = xb_math.BlockPos.new(7, -50, 7)
+    light_set_and_update(mut world, mut eng, tp, ids.torch)
+    light_expect_eq("cave_torch", "at_torch", eng.block_light_at(tp), 14u8)?
+    light_expect_eq("cave_torch", "dist_1", eng.block_light_at(xb_math.BlockPos.new(8, -50, 7)), 13u8)?
+    light_expect_eq("cave_torch", "dist_3", eng.block_light_at(xb_math.BlockPos.new(10, -50, 7)), 11u8)?
+    light_expect_eq("cave_torch", "dist_4_diag", eng.block_light_at(xb_math.BlockPos.new(9, -50, 9)), 10u8)?
+    light_expect_eq("cave_torch", "sky_zero_in_cave", eng.sky_light_at(tp), 0u8)?
+
+    light_set_and_update(mut world, mut eng, tp, ids.air)
+    light_expect_eq("cave_torch", "removed_0", eng.block_light_at(tp), 0u8)?
+    light_expect_eq("cave_torch", "removed_dist_1", eng.block_light_at(xb_math.BlockPos.new(8, -50, 7)), 0u8)?
+    light_expect_eq("cave_torch", "removed_dist_3", eng.block_light_at(xb_math.BlockPos.new(10, -50, 7)), 0u8)?
+    .Ok(())
+}
+
+fn run_light_case_5(ids: LightProbeIds, src_tbl: xb_light.LightOpacityTable) -> Result<(), str> {
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(ids.bedrock, ids.dirt, ids.grass, 0u32)
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_flat(cp, spec)
+    let eng = xb_light.LightEngine.overworld(clone_light_opacity_for_probe(src_tbl, ids))
+    eng.init_chunk(world, cp)
+
+    let g = xb_math.BlockPos.new(6, -60, 8)
+    let t1 = xb_math.BlockPos.new(7, -60, 8)
+    let t2 = xb_math.BlockPos.new(10, -60, 8)
+    light_set_and_update(mut world, mut eng, g, ids.glowstone)
+    light_set_and_update(mut world, mut eng, t1, ids.torch)
+    light_set_and_update(mut world, mut eng, t2, ids.torch)
+
+    light_expect_eq("overlap_emit", "glow_15", eng.block_light_at(g), 15u8)?
+    light_expect_eq("overlap_emit", "t1_14", eng.block_light_at(t1), 14u8)?
+    light_expect_eq("overlap_emit", "t2_14", eng.block_light_at(t2), 14u8)?
+
+    // Removing t1 preserves glowstone (15 at g, 14 at t1) and t2 (14 at t2, 13 at x=9).
+    light_set_and_update(mut world, mut eng, t1, ids.air)
+    light_expect_eq("overlap_emit", "after_rm_t1_glow", eng.block_light_at(g), 15u8)?
+    light_expect_eq("overlap_emit", "after_rm_t1_at_t1", eng.block_light_at(t1), 14u8)?
+    light_expect_eq("overlap_emit", "after_rm_t1_at_mid", eng.block_light_at(xb_math.BlockPos.new(8, -60, 8)), 13u8)?
+    light_expect_eq("overlap_emit", "after_rm_t1_at_t2", eng.block_light_at(t2), 14u8)?
+
+    // Removing t2 preserves glowstone contribution at x=9 (15 - 3 = 12).
+    light_set_and_update(mut world, mut eng, t2, ids.air)
+    light_expect_eq("overlap_emit", "after_rm_t2_at_9", eng.block_light_at(xb_math.BlockPos.new(9, -60, 8)), 12u8)?
+    light_expect_eq("overlap_emit", "after_rm_t2_at_10", eng.block_light_at(t2), 11u8)?
+    .Ok(())
+}
+
+fn run_light_case_6(ids: LightProbeIds, src_tbl: xb_light.LightOpacityTable) -> Result<(), str> {
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(ids.bedrock, ids.dirt, ids.grass, 0u32)
+    let c0 = xb_math.ChunkPos.new(0, 0)
+    let c1 = xb_math.ChunkPos.new(1, 0)
+    let _ = world.get_or_generate_flat(c0, spec)
+    let _ = world.get_or_generate_flat(c1, spec)
+    let eng = xb_light.LightEngine.overworld(clone_light_opacity_for_probe(src_tbl, ids))
+    eng.init_chunk(world, c0)
+    eng.init_chunk(world, c1)
+    let _ = eng.take_dirty_chunks()
+
+    let tp = xb_math.BlockPos.new(15, -60, 8)
+    light_set_and_update(mut world, mut eng, tp, ids.torch)
+    let dirty = eng.take_dirty_chunks()
+    let saw_c1 = for i in 0..dirty.len() {
+        if dirty[i].pos == c1 && dirty[i].block_mask != 0u64 {
+            break true
+        }
+    } else {
+        false
+    }
+    light_expect_true("cross_chunk_torch", "neighbor_dirty", saw_c1)?
+    light_expect_eq("cross_chunk_torch", "x15", eng.block_light_at(xb_math.BlockPos.new(15, -60, 8)), 14u8)?
+    light_expect_eq("cross_chunk_torch", "x16", eng.block_light_at(xb_math.BlockPos.new(16, -60, 8)), 13u8)?
+    light_expect_eq("cross_chunk_torch", "x28", eng.block_light_at(xb_math.BlockPos.new(28, -60, 8)), 1u8)?
+    light_expect_eq("cross_chunk_torch", "x29", eng.block_light_at(xb_math.BlockPos.new(29, -60, 8)), 0u8)?
+
+    light_set_and_update(mut world, mut eng, tp, ids.air)
+    light_expect_eq("cross_chunk_torch", "rm_x16", eng.block_light_at(xb_math.BlockPos.new(16, -60, 8)), 0u8)?
+    light_expect_eq("cross_chunk_torch", "rm_x28", eng.block_light_at(xb_math.BlockPos.new(28, -60, 8)), 0u8)?
+    .Ok(())
+}
+
+fn run_light_case_7(ids: LightProbeIds, src_tbl: xb_light.LightOpacityTable) -> Result<(), str> {
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(ids.bedrock, ids.dirt, ids.grass, 0u32)
+    let c0 = xb_math.ChunkPos.new(0, 0)
+    let c1 = xb_math.ChunkPos.new(1, 0)
+    let _ = world.get_or_generate_flat(c0, spec)
+    let _ = world.get_or_generate_flat(c1, spec)
+    let eng = xb_light.LightEngine.overworld(clone_light_opacity_for_probe(src_tbl, ids))
+    eng.init_chunk(world, c0)
+    eng.init_chunk(world, c1)
+    let _ = eng.take_dirty_chunks()
+
+    // Place a 3x3 stone roof at y = -58 straddling the x=15 | x=16 chunk border (x=14..=16, z=7..=9).
+    for z in 7i32..=9i32 {
+        for x in 14i32..=16i32 {
+            light_set_and_update(mut world, mut eng, xb_math.BlockPos.new(x, -58, z), ids.stone)
+        }
+    }
+    light_expect_eq("border_roof", "shadow_x15", eng.sky_light_at(xb_math.BlockPos.new(15, -59, 8)), 13u8)?
+    light_expect_eq("border_roof", "shadow_x16", eng.sky_light_at(xb_math.BlockPos.new(16, -59, 8)), 14u8)?
+
+    // Break the roof and verify skylight restores cleanly to 15 on both sides.
+    for z in 7i32..=9i32 {
+        for x in 14i32..=16i32 {
+            light_set_and_update(mut world, mut eng, xb_math.BlockPos.new(x, -58, z), ids.air)
+        }
+    }
+    light_expect_eq("border_roof", "restored_x15", eng.sky_light_at(xb_math.BlockPos.new(15, -59, 8)), 15u8)?
+    light_expect_eq("border_roof", "restored_x16", eng.sky_light_at(xb_math.BlockPos.new(16, -59, 8)), 15u8)?
+    .Ok(())
+}
+
+fn run_light_case_8(ids: LightProbeIds, src_tbl: xb_light.LightOpacityTable) -> Result<(), str> {
+    let world_n = xb_world_core.WorldMap.new()
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world_n.get_or_generate_void(cp, 0i32, 16u64, 0u32)
+    let _ = world_n.set_block(xb_math.BlockPos.new(8, 64, 8), ids.torch)
+    let nether = xb_light.LightEngine.new(0i32, 16u64, false, clone_light_opacity_for_probe(src_tbl, ids))
+    nether.init_chunk(world_n, cp)
+    light_expect_eq("nether_end", "nether_sky_air", nether.sky_light_at(xb_math.BlockPos.new(8, 128, 8)), 0u8)?
+    light_expect_eq("nether_end", "nether_sky_above", nether.sky_light_at(xb_math.BlockPos.new(8, 300, 8)), 0u8)?
+    light_expect_eq("nether_end", "nether_torch", nether.block_light_at(xb_math.BlockPos.new(8, 64, 8)), 14u8)?
+    light_expect_eq("nether_end", "nether_torch_adj", nether.block_light_at(xb_math.BlockPos.new(9, 64, 8)), 13u8)?
+
+    let world_e = xb_world_core.WorldMap.new()
+    let _ = world_e.get_or_generate_void(cp, 0i32, 16u64, 0u32)
+    let end_eng = xb_light.LightEngine.new(0i32, 16u64, true, clone_light_opacity_for_probe(src_tbl, ids))
+    end_eng.init_chunk(world_e, cp)
+    light_expect_true("nether_end", "end_has_skylight", end_eng.has_skylight())?
+    light_expect_eq("nether_end", "end_sky_15", end_eng.sky_light_at(xb_math.BlockPos.new(8, 64, 8)), 15u8)?
+    .Ok(())
+}
+
+fn run_light(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let vanilla_dir: Option<str> = .None
+    loop (i: u64 = 0) {
+        if i >= args.len() {
+            break
+        }
+        let flag = args[i]
+        if flag == "--vanilla-data" {
+            if i + 1 >= args.len() {
+                write_stderr_line("usage: xb_probe light [--vanilla-data <dir>]")
+                return 2u8
+            }
+            vanilla_dir = .Some(args[i + 1].clone())
+            continue(i + 2)
+        } else {
+            write_stderr_line("usage: xb_probe light [--vanilla-data <dir>]")
+            return 2u8
+        }
+    }
+
+    let (ids, tbl, used_vd) = match make_light_probe_env(vanilla_dir) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            write_stderr_line(msg)
+            return 1u8
+        },
+    }
+
+    let r1 = run_light_case_1(ids, tbl)
+    if r1 is .Err(m) { write_stderr_line(m); return 1u8 }
+    let r2 = run_light_case_2(ids, tbl)
+    if r2 is .Err(m) { write_stderr_line(m); return 1u8 }
+    let r3 = run_light_case_3(ids, tbl)
+    if r3 is .Err(m) { write_stderr_line(m); return 1u8 }
+    let r4 = run_light_case_4(ids, tbl)
+    if r4 is .Err(m) { write_stderr_line(m); return 1u8 }
+    let r5 = run_light_case_5(ids, tbl)
+    if r5 is .Err(m) { write_stderr_line(m); return 1u8 }
+    let r6 = run_light_case_6(ids, tbl)
+    if r6 is .Err(m) { write_stderr_line(m); return 1u8 }
+    let r7 = run_light_case_7(ids, tbl)
+    if r7 is .Err(m) { write_stderr_line(m); return 1u8 }
+    let r8 = run_light_case_8(ids, tbl)
+    if r8 is .Err(m) { write_stderr_line(m); return 1u8 }
+
+    let vd_label = if used_vd { "yes" } else { "no" }
+    write_stdout("PASS light_parity cases=8/8 vanilla_data=$vd_label\n")
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: pvp [--vanilla-data <dir>]
+// ---------------------------------------------------------------------------
+
+struct PvpProbeEnv {
+    used_vd: bool,
+    recipes: xb_menu.RecipeBook,
+    blocks: xb_player.BlockPhysicsTable,
+    solid_state: u32,
+    water_state: u32,
+    ice_state: u32,
+    soulsand_state: u32,
+    cobweb_state: u32,
+    hay_state: u32,
+    oak_log_id: u32,
+    oak_planks_id: u32,
+    stick_id: u32,
+    diamond_id: u32,
+    diamond_sword_id: u32,
+    raw_iron_id: u32,
+    iron_ingot_id: u32,
+    coal_id: u32,
+    lapis_id: u32,
+    iron_sword_id: u32,
+    nether_wart_id: u32,
+    sugar_id: u32,
+    blaze_powder_id: u32,
+    potion_id: u32,
+}
+
+fn pvp_expect_true(case_name: str, check: str, ok: bool) -> Result<(), str> {
+    if !ok {
+        return .Err("FAIL pvp_parity case=$case_name check=$check")
+    }
+    .Ok(())
+}
+
+fn pvp_expect_f32(case_name: str, check: str, got: f32, want: f32, eps: f32) -> Result<(), str> {
+    let diff = (got - want).abs()
+    if !std.f32.is_finite(got) || diff > eps {
+        return .Err("FAIL pvp_parity case=$case_name check=$check got=$got want=$want")
+    }
+    .Ok(())
+}
+
+fn pvp_expect_f64(case_name: str, check: str, got: f64, want: f64, eps: f64) -> Result<(), str> {
+    let diff = (got - want).abs()
+    if !std.f64.is_finite(got) || diff > eps {
+        return .Err("FAIL pvp_parity case=$case_name check=$check got=$got want=$want")
+    }
+    .Ok(())
+}
+
+fn make_pvp_probe_env(vanilla_dir: Option<str>) -> Result<PvpProbeEnv, str> needs { std.sys.Fs } {
+    if vanilla_dir is .Some(dir) {
+        let items = try {
+            xb_data.ItemRegistry.load(dir)?
+        } catch {
+            e => return .Err("failed to load items from $dir: ${std.text.show(e)}"),
+        }
+        let blocks_reg = try {
+            xb_data.BlockRegistry.load(dir)?
+        } catch {
+            e => return .Err("failed to load blocks from $dir: ${std.text.show(e)}"),
+        }
+        let recipes = xb_menu.RecipeBook.load_from_vanilla_data(dir, items)
+        let blocks = xb_player.BlockPhysicsTable.from_registry(blocks_reg)
+        let solid_state = blocks_reg.default_state_id("minecraft:stone") ?? return .Err("missing minecraft:stone")
+        let water_state = blocks_reg.default_state_id("minecraft:water") ?? return .Err("missing minecraft:water")
+        let ice_state = blocks_reg.default_state_id("minecraft:ice") ?? return .Err("missing minecraft:ice")
+        let soulsand_state = blocks_reg.default_state_id("minecraft:soul_sand") ?? return .Err("missing minecraft:soul_sand")
+        let cobweb_state = blocks_reg.default_state_id("minecraft:cobweb") ?? return .Err("missing minecraft:cobweb")
+        let hay_state = blocks_reg.default_state_id("minecraft:hay_block") ?? return .Err("missing minecraft:hay_block")
+        let oak_log_id = items.id_by_name("minecraft:oak_log") ?? return .Err("missing minecraft:oak_log")
+        let oak_planks_id = items.id_by_name("minecraft:oak_planks") ?? return .Err("missing minecraft:oak_planks")
+        let stick_id = items.id_by_name("minecraft:stick") ?? return .Err("missing minecraft:stick")
+        let diamond_id = items.id_by_name("minecraft:diamond") ?? return .Err("missing minecraft:diamond")
+        let diamond_sword_id = items.id_by_name("minecraft:diamond_sword") ?? return .Err("missing minecraft:diamond_sword")
+        let raw_iron_id = items.id_by_name("minecraft:raw_iron") ?? return .Err("missing minecraft:raw_iron")
+        let iron_ingot_id = items.id_by_name("minecraft:iron_ingot") ?? return .Err("missing minecraft:iron_ingot")
+        let coal_id = items.id_by_name("minecraft:coal") ?? return .Err("missing minecraft:coal")
+        let lapis_id = items.id_by_name("minecraft:lapis_lazuli") ?? return .Err("missing minecraft:lapis_lazuli")
+        let iron_sword_id = items.id_by_name("minecraft:iron_sword") ?? return .Err("missing minecraft:iron_sword")
+        let nether_wart_id = items.id_by_name("minecraft:nether_wart") ?? return .Err("missing minecraft:nether_wart")
+        let sugar_id = items.id_by_name("minecraft:sugar") ?? return .Err("missing minecraft:sugar")
+        let blaze_powder_id = items.id_by_name("minecraft:blaze_powder") ?? return .Err("missing minecraft:blaze_powder")
+        let potion_id = items.id_by_name("minecraft:potion") ?? return .Err("missing minecraft:potion")
+        return .Ok(PvpProbeEnv {
+            used_vd: true,
+            recipes: move recipes,
+            blocks: move blocks,
+            solid_state,
+            water_state,
+            ice_state,
+            soulsand_state,
+            cobweb_state,
+            hay_state,
+            oak_log_id,
+            oak_planks_id,
+            stick_id,
+            diamond_id,
+            diamond_sword_id,
+            raw_iron_id,
+            iron_ingot_id,
+            coal_id,
+            lapis_id,
+            iron_sword_id,
+            nether_wart_id,
+            sugar_id,
+            blaze_powder_id,
+            potion_id,
+        })
+    }
+
+    let blocks = xb_player.BlockPhysicsTable.empty(16)
+    let solid_state = 1u32
+    let water_state = 2u32
+    let ice_state = 3u32
+    let soulsand_state = 4u32
+    let cobweb_state = 5u32
+    let hay_state = 6u32
+    blocks.set_state(solid_state, xb_player.BlockPhysicsFlags.solid())
+    blocks.set_state(water_state, xb_player.BlockPhysicsFlags {
+        blocks_motion: false, is_water: true, is_ladder: false, is_cobweb: false,
+        is_ice: false, is_blue_ice: false, is_soulsand: false, is_hay_bale: false,
+        friction: xb_player.DEFAULT_FRICTION, block_height: 0.0,
+    })
+    blocks.set_state(ice_state, xb_player.BlockPhysicsFlags {
+        blocks_motion: true, is_water: false, is_ladder: false, is_cobweb: false,
+        is_ice: true, is_blue_ice: false, is_soulsand: false, is_hay_bale: false,
+        friction: xb_player.ICE_FRICTION, block_height: 1.0,
+    })
+    blocks.set_state(soulsand_state, xb_player.BlockPhysicsFlags {
+        blocks_motion: true, is_water: false, is_ladder: false, is_cobweb: false,
+        is_ice: false, is_blue_ice: false, is_soulsand: true, is_hay_bale: false,
+        friction: xb_player.DEFAULT_FRICTION, block_height: 1.0,
+    })
+    blocks.set_state(cobweb_state, xb_player.BlockPhysicsFlags {
+        blocks_motion: false, is_water: false, is_ladder: false, is_cobweb: true,
+        is_ice: false, is_blue_ice: false, is_soulsand: false, is_hay_bale: false,
+        friction: xb_player.DEFAULT_FRICTION, block_height: 0.0,
+    })
+    blocks.set_state(hay_state, xb_player.BlockPhysicsFlags {
+        blocks_motion: true, is_water: false, is_ladder: false, is_cobweb: false,
+        is_ice: false, is_blue_ice: false, is_soulsand: false, is_hay_bale: true,
+        friction: xb_player.DEFAULT_FRICTION, block_height: 1.0,
+    })
+    .Ok(PvpProbeEnv {
+        used_vd: false,
+        recipes: xb_menu.RecipeBook.default_pvp_fallback(),
+        blocks: move blocks,
+        solid_state,
+        water_state,
+        ice_state,
+        soulsand_state,
+        cobweb_state,
+        hay_state,
+        oak_log_id: xb_menu.FALLBACK_OAK_LOG,
+        oak_planks_id: xb_menu.FALLBACK_OAK_PLANKS,
+        stick_id: xb_menu.FALLBACK_STICK,
+        diamond_id: xb_menu.FALLBACK_DIAMOND,
+        diamond_sword_id: xb_menu.FALLBACK_DIAMOND_SWORD,
+        raw_iron_id: xb_menu.FALLBACK_RAW_IRON,
+        iron_ingot_id: xb_menu.FALLBACK_IRON_INGOT,
+        coal_id: xb_menu.FALLBACK_COAL,
+        lapis_id: xb_menu.FALLBACK_LAPIS_LAZULI,
+        iron_sword_id: xb_menu.FALLBACK_IRON_SWORD,
+        nether_wart_id: xb_menu.FALLBACK_NETHER_WART,
+        sugar_id: xb_menu.FALLBACK_SUGAR,
+        blaze_powder_id: xb_menu.FALLBACK_BLAZE_POWDER,
+        potion_id: 1u32,
+    })
+}
+
+fn pvp_case_1_melee_and_armor() -> Result<(), str> {
+    let dsword = xb_combat.weapon_stats_by_name("minecraft:diamond_sword")
+    pvp_expect_f32("melee_armor", "dsword_dmg", dsword.base_damage, 7.0f32, 0.001f32)?
+    pvp_expect_f32("melee_armor", "dsword_spd", dsword.attack_speed, 1.6f32, 0.001f32)?
+
+    // Full cooldown scale == 1.0 at >= 13 ticks (period = 12.5).
+    let full_scale = xb_combat.attack_strength_scale(20u32, 1.6f32)
+    pvp_expect_f32("melee_armor", "full_scale", full_scale, 1.0f32, 0.001f32)?
+    let partial_scale = xb_combat.attack_strength_scale(0u32, 1.6f32)
+    pvp_expect_f32("melee_armor", "partial_scale", partial_scale, 0.04f32, 0.001f32)?
+
+    // Crit 1.5x BEFORE Sharpness V (+3.0): 7.0 * 1.5 + 3.0 = 13.5
+    let att = xb_combat.AttackerState {
+        x: 0.0, y: 1.0, z: 0.0, yaw: 0.0f32, vx: 0.0, vz: 0.0,
+        on_ground: false, fall_distance: 0.5, sprinting: false, in_water: false,
+        on_ladder: false, blind: false, ticks_since_last_attack: 20u32,
+        weapon: dsword, sharpness_level: 5u8, knockback_level: 0u8,
+        fire_aspect_level: 0u8, sweeping_level: 0u8,
+        strength_bonus: 0.0f32, weakness_penalty: 0.0f32, enchant_bonus: 0.0f32, fall_bonus: 0.0f32,
+    }
+    let tgt = xb_combat.TargetState {
+        entity_id: 2, x: 0.0, y: 0.0, z: 2.0, yaw: 180.0f32,
+        hurt: xb_combat.HurtState {
+            health: 20.0f32, max_health: 20.0f32, absorption: 0.0f32,
+            invuln_ticks: 0u8, last_hurt_raw: 0.0f32, has_totem: false,
+            shield_blocking: false, shield_cooldown_ticks: 0u16, is_creative_or_spectator: false,
+        },
+        armor: xb_combat.ArmorProfile.empty(),
+        blocks: xb_combat.BlocksAttacks.default(),
+    }
+    let crit_res = xb_combat.resolve_melee_attack(att, tgt)
+    pvp_expect_true("melee_armor", "is_crit", crit_res.is_crit)?
+    pvp_expect_f32("melee_armor", "crit_sharp_raw", crit_res.raw_damage, 13.5f32, 0.001f32)?
+
+    // Full diamond (20/8) vs Netherite (20/12) armor stats sum check.
+    let (dh, dt1, _) = xb_combat.armor_stats_by_name("diamond_helmet")
+    let (dc, dt2, _) = xb_combat.armor_stats_by_name("diamond_chestplate")
+    let (dl, dt3, _) = xb_combat.armor_stats_by_name("diamond_leggings")
+    let (db, dt4, _) = xb_combat.armor_stats_by_name("diamond_boots")
+    let dia_armor = dh + dc + dl + db
+    let dia_tough = dt1 + dt2 + dt3 + dt4
+    pvp_expect_f32("melee_armor", "dia_armor", dia_armor, 20.0f32, 0.001f32)?
+    pvp_expect_f32("melee_armor", "dia_tough", dia_tough, 8.0f32, 0.001f32)?
+
+    let (nh, nt1, nk1) = xb_combat.armor_stats_by_name("netherite_helmet")
+    let (nc, nt2, nk2) = xb_combat.armor_stats_by_name("netherite_chestplate")
+    let (nl, nt3, nk3) = xb_combat.armor_stats_by_name("netherite_leggings")
+    let (nb, nt4, nk4) = xb_combat.armor_stats_by_name("netherite_boots")
+    let neth_armor = nh + nc + nl + nb
+    let neth_tough = nt1 + nt2 + nt3 + nt4
+    let neth_kb = nk1 + nk2 + nk3 + nk4
+    pvp_expect_f32("melee_armor", "neth_armor", neth_armor, 20.0f32, 0.001f32)?
+    pvp_expect_f32("melee_armor", "neth_tough", neth_tough, 12.0f32, 0.001f32)?
+    pvp_expect_f32("melee_armor", "neth_kb", neth_kb, 0.4f32, 0.001f32)?
+
+    let dia_prof = xb_combat.ArmorProfile.new(dia_armor, dia_tough, 0.0f32, 1u8, 16u8)
+    let neth_prof = xb_combat.ArmorProfile.new(neth_armor, neth_tough, neth_kb, 1u8, 16u8)
+    let dmg_dia = xb_combat.mitigate_damage(10.0f32, xb_combat.DamageKind.PlayerAttack, dia_prof)
+    let dmg_neth = xb_combat.mitigate_damage(10.0f32, xb_combat.DamageKind.PlayerAttack, neth_prof)
+    pvp_expect_true("melee_armor", "neth_mitigates_more", dmg_neth < dmg_dia && dmg_neth > 0.0f32)?
+    .Ok(())
+}
+
+fn pvp_case_2_iframes_shield_totem() -> Result<(), str> {
+    let base_hurt = xb_combat.HurtState {
+        health: 20.0f32, max_health: 20.0f32, absorption: 0.0f32,
+        invuln_ticks: 0u8, last_hurt_raw: 0.0f32, has_totem: false,
+        shield_blocking: false, shield_cooldown_ticks: 0u16, is_creative_or_spectator: false,
+    }
+    let hit1 = xb_combat.apply_hurt_with_iframes(base_hurt, 6.0f32, xb_combat.DamageKind.PlayerAttack, xb_combat.ArmorProfile.empty(), .None)
+    pvp_expect_true("iframes_shield_totem", "hit1_applied", hit1.applied)?
+    pvp_expect_f32("iframes_shield_totem", "hit1_hp", hit1.new_health, 14.0f32, 0.001f32)?
+
+    let h_after = xb_combat.HurtState {
+        health: hit1.new_health, max_health: 20.0f32, absorption: 0.0f32,
+        invuln_ticks: hit1.new_invuln_ticks, last_hurt_raw: hit1.new_last_hurt_raw,
+        has_totem: false, shield_blocking: false, shield_cooldown_ticks: 0u16, is_creative_or_spectator: false,
+    }
+    // Weaker hit during i-frame rejected.
+    let rej = xb_combat.apply_hurt_with_iframes(h_after, 4.0f32, xb_combat.DamageKind.PlayerAttack, xb_combat.ArmorProfile.empty(), .None)
+    pvp_expect_true("iframes_shield_totem", "iframe_reject", !rej.applied)?
+    // Stronger hit during i-frame applies ONLY delta (10 - 6 = 4).
+    let ovr = xb_combat.apply_hurt_with_iframes(h_after, 10.0f32, xb_combat.DamageKind.PlayerAttack, xb_combat.ArmorProfile.empty(), .None)
+    pvp_expect_true("iframes_shield_totem", "iframe_delta_applied", ovr.applied)?
+    pvp_expect_f32("iframes_shield_totem", "iframe_delta_dmg", ovr.final_damage, 4.0f32, 0.001f32)?
+    pvp_expect_f32("iframes_shield_totem", "iframe_delta_hp", ovr.new_health, 10.0f32, 0.001f32)?
+
+    // Shield frontal block vs backstab + axe 100t disable.
+    let front_ok = xb_combat.is_shield_blocking(true, 0u16, xb_combat.DamageKind.PlayerAttack, 0.0f32, 0.0, 0.0, 0.0, 2.0)
+    let back_ok = xb_combat.is_shield_blocking(true, 0u16, xb_combat.DamageKind.PlayerAttack, 0.0f32, 0.0, 0.0, 0.0, -2.0)
+    pvp_expect_true("iframes_shield_totem", "shield_front", front_ok)?
+    pvp_expect_true("iframes_shield_totem", "shield_backstab", !back_ok)?
+
+    let axe = xb_combat.weapon_stats_by_name("minecraft:diamond_axe")
+    let att_axe = xb_combat.AttackerState {
+        x: 0.0, y: 0.0, z: 2.0, yaw: 180.0f32, vx: 0.0, vz: 0.0,
+        on_ground: true, fall_distance: 0.0, sprinting: false, in_water: false,
+        on_ladder: false, blind: false, ticks_since_last_attack: 30u32,
+        weapon: axe, sharpness_level: 0u8, knockback_level: 0u8,
+        fire_aspect_level: 0u8, sweeping_level: 0u8,
+        strength_bonus: 0.0f32, weakness_penalty: 0.0f32, enchant_bonus: 0.0f32, fall_bonus: 0.0f32,
+    }
+    let tgt_sh = xb_combat.TargetState {
+        entity_id: 2, x: 0.0, y: 0.0, z: 0.0, yaw: 0.0f32,
+        hurt: xb_combat.HurtState {
+            health: 20.0f32, max_health: 20.0f32, absorption: 0.0f32,
+            invuln_ticks: 0u8, last_hurt_raw: 0.0f32, has_totem: false,
+            shield_blocking: true, shield_cooldown_ticks: 0u16, is_creative_or_spectator: false,
+        },
+        armor: xb_combat.ArmorProfile.empty(),
+        blocks: xb_combat.BlocksAttacks.default(),
+    }
+    let axe_res = xb_combat.resolve_melee_attack(att_axe, tgt_sh)
+    pvp_expect_true("iframes_shield_totem", "axe_blocked", axe_res.resolution.blocked_by_shield)?
+    pvp_expect_true("iframes_shield_totem", "axe_disabled", axe_res.resolution.shield_disabled)?
+    pvp_expect_true("iframes_shield_totem", "axe_cd_100", axe_res.target_hurt.shield_cooldown_ticks == 100u16)?
+
+    // Totem saves lethal melee -> hp=1.0, abs=8.0; Void still kills!
+    let totem_hurt = xb_combat.HurtState {
+        health: 5.0f32, max_health: 20.0f32, absorption: 0.0f32,
+        invuln_ticks: 0u8, last_hurt_raw: 0.0f32, has_totem: true,
+        shield_blocking: false, shield_cooldown_ticks: 0u16, is_creative_or_spectator: false,
+    }
+    let saved = xb_combat.apply_hurt_with_iframes(totem_hurt, 50.0f32, xb_combat.DamageKind.PlayerAttack, xb_combat.ArmorProfile.empty(), .None)
+    pvp_expect_true("iframes_shield_totem", "totem_triggered", saved.totem_triggered && !saved.died)?
+    pvp_expect_f32("iframes_shield_totem", "totem_hp", saved.new_health, 1.0f32, 0.001f32)?
+    pvp_expect_f32("iframes_shield_totem", "totem_abs", saved.new_absorption, 8.0f32, 0.001f32)?
+
+    let void_kill = xb_combat.apply_hurt_with_iframes(totem_hurt, 50.0f32, xb_combat.DamageKind.Void, xb_combat.ArmorProfile.empty(), .None)
+    pvp_expect_true("iframes_shield_totem", "void_kills_totem", !void_kill.totem_triggered && void_kill.died)?
+    .Ok(())
+}
+
+fn pvp_case_3_projectiles() -> Result<(), str> {
+    pvp_expect_f64("projectiles", "bow_full_vel", xb_combat.bow_charge_velocity(20u32), 3.0, 0.0001)?
+    pvp_expect_true("projectiles", "bow_crit_20", xb_combat.bow_is_crit(20u32) && !xb_combat.bow_is_crit(10u32))?
+
+    let world = xb_world_core.WorldMap.new()
+    let arrow = xb_combat.spawn_projectile(.Arrow, 1, 0.0, 1.0, 0.0, 0.0f32, 0.0f32, 3.0, 0u8, 0u8, true, 0u8)
+    let tgt = xb_combat.TargetHitbox.new(2, xb_math.Aabb.new(-0.3, 0.0, 1.5, 0.3, 1.8, 2.1))
+    let ahit = xb_combat.step_projectile(mut arrow, world, [tgt], .None)
+    pvp_expect_true("projectiles", "arrow_swept_hit", ahit.kind == xb_combat.HitKind.Entity && ahit.entity_id == 2 && ahit.damage >= 6.0f32)?
+
+    // Ender pearl hits solid floor and emits 5.0 fall damage.
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_void(cp, -64, 24, 0u32)
+    let _ = world.set_block(xb_math.BlockPos.new(0, 0, 2), 1u32)
+    let pearl = xb_combat.spawn_projectile(.EnderPearl, 1, 0.5, 1.2, 2.5, 0.0f32, 90.0f32, 1.5, 0u8, 0u8, false, 0u8)
+    let phit = xb_combat.step_projectile(mut pearl, world, [], .None)
+    pvp_expect_true("projectiles", "pearl_hit", phit.kind == xb_combat.HitKind.Block)?
+    pvp_expect_f32("projectiles", "pearl_dmg", phit.ender_pearl_damage, 5.0f32, 0.001f32)?
+
+    // Splash potion attenuation: 1.0 at center, 0.5 at 2m, 0.0 at >= 4m.
+    pvp_expect_f32("projectiles", "splash_0", xb_combat.splash_potion_attenuation(0.0), 1.0f32, 0.001f32)?
+    pvp_expect_f32("projectiles", "splash_2", xb_combat.splash_potion_attenuation(2.0), 0.5f32, 0.001f32)?
+    pvp_expect_f32("projectiles", "splash_4", xb_combat.splash_potion_attenuation(4.0), 0.0f32, 0.001f32)?
+    .Ok(())
+}
+
+fn pvp_case_4_player_physics_and_vitals(env: PvpProbeEnv) -> Result<(), str> {
+    let world = xb_world_core.WorldMap.new()
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_void(cp, -64, 24, 0u32)
+    for z in -2i32..=12i32 {
+        for x in -2i32..=12i32 {
+            let _ = world.set_block(xb_math.BlockPos.new(x, 0, z), env.solid_state)
+        }
+    }
+    let food = xb_player.FoodStats.new()
+    let eff = xb_player.EffectSet.new()
+
+    // Walk vs sprint distance over 10 ticks.
+    let b_walk = xb_player.PlayerBody.new(0.5, 1.0, 0.5)
+    b_walk.on_ground = true
+    let b_sprint = xb_player.PlayerBody.new(0.5, 1.0, 0.5)
+    b_sprint.on_ground = true
+    for _ in 0..10 {
+        let _ = xb_player.step_player_physics(mut b_walk, xb_player.MoveInput { forward: 1.0f32, strafe: 0.0f32, jump: false, sneak: false, sprint: false, yaw: 0.0f32, pitch: 0.0f32, elytra_active: false }, eff, food, .Survival, world, env.blocks)
+        let _ = xb_player.step_player_physics(mut b_sprint, xb_player.MoveInput { forward: 1.0f32, strafe: 0.0f32, jump: false, sneak: false, sprint: true, yaw: 0.0f32, pitch: 0.0f32, elytra_active: false }, eff, food, .Survival, world, env.blocks)
+    }
+    pvp_expect_true("physics_vitals", "sprint_faster_than_walk", b_sprint.z > b_walk.z * 1.2)?
+
+    // Jump raises Y.
+    let b_jump = xb_player.PlayerBody.new(0.5, 1.0, 0.5)
+    b_jump.on_ground = true
+    let _ = xb_player.step_player_physics(mut b_jump, xb_player.MoveInput { forward: 0.0f32, strafe: 0.0f32, jump: true, sneak: false, sprint: false, yaw: 0.0f32, pitch: 0.0f32, elytra_active: false }, eff, food, .Survival, world, env.blocks)
+    pvp_expect_true("physics_vitals", "jump_up", b_jump.y > 1.3)?
+
+    // Sneak edge clamp prevents stepping off isolated block at (5,0,5).
+    let w_edge = xb_world_core.WorldMap.new()
+    let _ = w_edge.get_or_generate_void(cp, -64, 24, 0u32)
+    let _ = w_edge.set_block(xb_math.BlockPos.new(5, 0, 5), env.solid_state)
+    let b_sn = xb_player.PlayerBody.new(5.5, 1.0, 5.5)
+    b_sn.on_ground = true
+    for _ in 0..30 {
+        let _ = xb_player.step_player_physics(mut b_sn, xb_player.MoveInput { forward: 1.0f32, strafe: 0.0f32, jump: false, sneak: true, sprint: false, yaw: 0.0f32, pitch: 0.0f32, elytra_active: false }, eff, food, .Survival, w_edge, env.blocks)
+    }
+    pvp_expect_true("physics_vitals", "sneak_edge_clamp", b_sn.y == 1.0 && b_sn.z <= 6.35)?
+
+    // Water / ice / soulsand / cobweb flags.
+    let _ = world.set_block(xb_math.BlockPos.new(2, 1, 2), env.water_state)
+    let b_wat = xb_player.PlayerBody.new(2.5, 1.0, 2.5)
+    let _ = xb_player.step_player_physics(mut b_wat, xb_player.MoveInput.idle(), eff, food, .Survival, world, env.blocks)
+    pvp_expect_true("physics_vitals", "water_detected", b_wat.in_water)?
+
+    let _ = world.set_block(xb_math.BlockPos.new(4, 1, 2), env.cobweb_state)
+    let b_web = xb_player.PlayerBody.new(4.5, 1.0, 2.5)
+    b_web.vz = 1.0
+    let _ = xb_player.step_player_physics(mut b_web, xb_player.MoveInput.idle(), eff, food, .Survival, world, env.blocks)
+    pvp_expect_true("physics_vitals", "cobweb_slows", b_web.in_cobweb && b_web.vz < 0.3)?
+
+    let _ = world.set_block(xb_math.BlockPos.new(6, 0, 2), env.ice_state)
+    let _ = world.set_block(xb_math.BlockPos.new(8, 0, 2), env.soulsand_state)
+    let b_ice = xb_player.PlayerBody.new(6.5, 1.0, 2.5)
+    b_ice.on_ground = true
+    b_ice.vx = 0.5
+    let _ = xb_player.step_player_physics(mut b_ice, xb_player.MoveInput.idle(), eff, food, .Survival, world, env.blocks)
+    let b_soul = xb_player.PlayerBody.new(8.5, 1.0, 2.5)
+    b_soul.on_ground = true
+    let _ = xb_player.step_player_physics(mut b_soul, xb_player.MoveInput { forward: 1.0f32, strafe: 0.0f32, jump: false, sneak: false, sprint: false, yaw: 0.0f32, pitch: 0.0f32, elytra_active: false }, eff, food, .Survival, world, env.blocks)
+    pvp_expect_true("physics_vitals", "ice_slides_soulsand_slows", b_ice.vx > 0.4 && b_soul.vz < b_walk.vz)?
+
+    // Fall damage with JumpBoost & hay bale reduction (10m fall: raw=7, JumpBoost II -> 5, hay -> 1.4).
+    let b_fall = xb_player.PlayerBody.new(10.5, 1.2, 10.5)
+    b_fall.fall_distance = 10.0
+    b_fall.vy = -0.8
+    let _ = world.set_block(xb_math.BlockPos.new(10, 0, 10), env.hay_state)
+    let eff_jb = xb_player.EffectSet.new()
+    xb_player.apply(mut eff_jb, xb_player.EffectInstance.new(.JumpBoost, 1u8, 200))
+    let fstep = xb_player.step_player_physics(mut b_fall, xb_player.MoveInput.idle(), eff_jb, food, .Survival, world, env.blocks)
+    pvp_expect_true("physics_vitals", "fall_landed_hay_jb", fstep.landed && fstep.fall_damage > 0.9f32 && fstep.fall_damage < 1.5f32)?
+
+    // Hunger regen / starve + Poison stops at 1.0 + Wither kills.
+    let v_regen = xb_player.PlayerVitals.new(.Survival)
+    v_regen.health = 10.0f32
+    let exp_buf: Vec<xb_player.EffectKind> = Vec.with_capacity(16)
+    for _ in 0..20 {
+        let _ = xb_player.tick_vitals(mut v_regen, xb_player.VitalsTickInput { in_water_eyes: false, difficulty: xb_player.DIFFICULTY_NORMAL, natural_regen: true }, mut exp_buf)
+    }
+    pvp_expect_true("physics_vitals", "hunger_regen", v_regen.health > 10.0f32)?
+
+    let v_starve = xb_player.PlayerVitals.new(.Survival)
+    v_starve.food.food = 0
+    v_starve.food.saturation = 0.0f32
+    for _ in 0..85 {
+        let _ = xb_player.tick_vitals(mut v_starve, xb_player.VitalsTickInput { in_water_eyes: false, difficulty: xb_player.DIFFICULTY_HARD, natural_regen: false }, mut exp_buf)
+    }
+    pvp_expect_true("physics_vitals", "starve_hurts", v_starve.health < 20.0f32)?
+
+    let v_poi = xb_player.PlayerVitals.new(.Survival)
+    v_poi.health = 3.0f32
+    xb_player.apply(mut v_poi.effects, xb_player.EffectInstance.new(.Poison, 2u8, 200))
+    for _ in 0..80 {
+        let _ = xb_player.tick_vitals(mut v_poi, xb_player.VitalsTickInput { in_water_eyes: false, difficulty: xb_player.DIFFICULTY_NORMAL, natural_regen: false }, mut exp_buf)
+    }
+    pvp_expect_true("physics_vitals", "poison_floors_1", !v_poi.dead && v_poi.health == 1.0f32)?
+
+    let v_wit = xb_player.PlayerVitals.new(.Survival)
+    v_wit.health = 3.0f32
+    xb_player.apply(mut v_wit.effects, xb_player.EffectInstance.new(.Wither, 2u8, 200))
+    for _ in 0..100 {
+        let _ = xb_player.tick_vitals(mut v_wit, xb_player.VitalsTickInput { in_water_eyes: false, difficulty: xb_player.DIFFICULTY_NORMAL, natural_regen: false }, mut exp_buf)
+    }
+    pvp_expect_true("physics_vitals", "wither_kills", v_wit.dead && v_wit.health == 0.0f32)?
+    .Ok(())
+}
+
+fn pvp_case_5_inventory_crafting_containers(env: PvpProbeEnv) -> Result<(), str> {
+    let inv = xb_menu.PlayerInventory.new()
+    let rem = xb_menu.give_item(mut inv, move xb_menu.ItemStack.new(env.oak_log_id, 1u8, 64u8))
+    pvp_expect_true("inv_craft", "give_log_no_overflow", xb_menu.is_empty(rem))?
+
+    // Transactional click + conservation.
+    let _ = xb_menu.apply_click(mut inv, 36i16, 0i8, .Pickup)
+    pvp_expect_true("inv_craft", "cursor_holds_log", xb_menu.total_item_count(inv) == 1u64)?
+    let disc_drop = xb_menu.return_cursor_or_drop(mut inv)
+    pvp_expect_true("inv_craft", "return_cursor_conserved", disc_drop.is_none() && xb_menu.total_item_count(inv) == 1u64)?
+
+    // Crafting chain: oak_log -> 4 oak_planks -> 4 sticks -> diamond_sword.
+    let g1: Vec<xb_menu.ItemStack> = [
+        xb_menu.ItemStack.new(env.oak_log_id, 1u8, 64u8), xb_menu.ItemStack.empty(),
+        xb_menu.ItemStack.empty(), xb_menu.ItemStack.empty(),
+    ]
+    let r1 = xb_menu.craft_take_result(env.recipes, 2, 2, mut g1)
+    pvp_expect_true("inv_craft", "craft_oak_planks", r1 is .Some(s1) && s1.item_id == env.oak_planks_id && s1.count == 4u8)?
+
+    let g2: Vec<xb_menu.ItemStack> = [
+        xb_menu.ItemStack.new(env.oak_planks_id, 1u8, 64u8), xb_menu.ItemStack.empty(),
+        xb_menu.ItemStack.new(env.oak_planks_id, 1u8, 64u8), xb_menu.ItemStack.empty(),
+    ]
+    let r2 = xb_menu.craft_take_result(env.recipes, 2, 2, mut g2)
+    pvp_expect_true("inv_craft", "craft_sticks", r2 is .Some(s2) && s2.item_id == env.stick_id && s2.count == 4u8)?
+
+    let g3: Vec<xb_menu.ItemStack> = [
+        xb_menu.ItemStack.new(env.diamond_id, 1u8, 64u8), xb_menu.ItemStack.empty(), xb_menu.ItemStack.empty(),
+        xb_menu.ItemStack.new(env.diamond_id, 1u8, 64u8), xb_menu.ItemStack.empty(), xb_menu.ItemStack.empty(),
+        xb_menu.ItemStack.new(env.stick_id, 1u8, 64u8), xb_menu.ItemStack.empty(), xb_menu.ItemStack.empty(),
+    ]
+    let r3 = xb_menu.craft_take_result(env.recipes, 3, 3, mut g3)
+    pvp_expect_true("inv_craft", "craft_diamond_sword", r3 is .Some(s3) && s3.item_id == env.diamond_sword_id && s3.count == 1u8)?
+
+    // Chest transfer conservation.
+    let chest = xb_menu.ChestContainer.new(27)
+    let _ = xb_menu.give_item(mut inv, move xb_menu.ItemStack.new(env.diamond_id, 10u8, 64u8))
+    let before_total = xb_menu.total_item_count(inv) + xb_menu.total_chest_items(chest)
+    let _ = xb_menu.shift_click_to_chest(mut inv, xb_menu.SLOT_HOTBAR_START, mut chest)
+    let after_total = xb_menu.total_item_count(inv) + xb_menu.total_chest_items(chest)
+    pvp_expect_true("inv_craft", "chest_conserved", before_total == after_total)?
+
+    // Furnace smelting.
+    let furn = xb_menu.FurnaceSession.new()
+    furn.input = xb_menu.ItemStack.new(env.raw_iron_id, 1u8, 64u8)
+    furn.fuel = xb_menu.ItemStack.new(env.coal_id, 1u8, 64u8)
+    let smelted = false
+    for _ in 0..220 {
+        if xb_menu.tick_furnace(mut furn, env.recipes) {
+            smelted = true
+        }
+    }
+    pvp_expect_true("inv_craft", "furnace_smelts", smelted && furn.output.item_id == env.iron_ingot_id && furn.output.count == 1u8)?
+
+    // Anvil combine.
+    let anv = xb_menu.AnvilSession.new()
+    let sw1 = xb_menu.ItemStack.new_tool(env.diamond_sword_id, 1561u16)
+    xb_menu.set_enchant(mut sw1, .Sharpness, 2u8)
+    let sw2 = xb_menu.ItemStack.new_tool(env.diamond_sword_id, 1561u16)
+    xb_menu.set_enchant(mut sw2, .Sharpness, 2u8)
+    anv.left = move sw1
+    anv.right = move sw2
+    if env.recipes.engine is .Some(eng) {
+        xb_menu.recompute_anvil_with_registries(mut anv, eng.ench_reg, eng.tags, eng.items, "", false)
+    } else if env.used_vd {
+        return .Err("FAIL pvp_parity case=inv_craft check=anvil_sharp3 missing_engine_registries")
+    } else {
+        let anv_reg = xb_menu.EnchantmentRegistry.new()
+        let anv_sharp = xb_menu.EnchantDef.new("minecraft:sharpness", 5, 10, 1)
+        anv_sharp.min_cost_base = 1
+        anv_sharp.min_cost_per_level = 11
+        anv_sharp.max_cost_base = 21
+        anv_sharp.max_cost_per_level = 11
+        anv_sharp.supported_ids.push(env.diamond_sword_id)
+        anv_sharp.supported_names.push("minecraft:diamond_sword")
+        anv_reg.defs.push(move anv_sharp)
+        anv_reg.by_name.insert("minecraft:sharpness", 0)
+        let anv_names_len = env.diamond_sword_id.to_u64() + 1u64
+        for _ in 0u64..anv_names_len {
+            anv_reg.item_names.push("")
+        }
+        anv_reg.item_ids.insert("minecraft:diamond_sword", env.diamond_sword_id)
+        anv_reg.item_names[env.diamond_sword_id.to_u64()] = "minecraft:diamond_sword"
+        xb_menu.recompute_anvil(mut anv, anv_reg, "", false)
+    }
+    let lvls: u32 = 30u32
+    let anv_out = xb_menu.take_anvil_result(mut anv, mut lvls)
+    pvp_expect_true("inv_craft", "anvil_sharp3", anv_out is .Some(ao) && xb_menu.enchant_level(ao, .Sharpness) == 3u8)?
+
+    // Enchanting table.
+    let enc = xb_menu.EnchantingSession.new(42i64)
+    enc.item = xb_menu.ItemStack.new_tool(env.iron_sword_id, 250u16)
+    enc.lapis = xb_menu.ItemStack.new(env.lapis_id, 10u8, 64u8)
+    enc.bookshelf_count = 15u8
+    let enc_reg = xb_menu.EnchantmentRegistry.new()
+    let sharp = xb_menu.EnchantDef.new("minecraft:sharpness", 5, 10, 1)
+    sharp.min_cost_base = 1
+    sharp.min_cost_per_level = 11
+    sharp.max_cost_base = 21
+    sharp.max_cost_per_level = 11
+    sharp.supported_ids.push(env.iron_sword_id)
+    sharp.primary_ids.push(env.iron_sword_id)
+    enc_reg.defs.push(move sharp)
+    enc_reg.by_name.insert("minecraft:sharpness", 0)
+    enc_reg.tag_ids.insert("minecraft:in_enchanting_table", [0])
+    let ench_len = env.iron_sword_id.to_u64() + 1u64
+    for _ in 0u64..ench_len {
+        enc_reg.enchantability.push(-1)
+    }
+    enc_reg.enchantability[env.iron_sword_id.to_u64()] = 14
+    xb_menu.roll_enchant_offers(mut enc, enc_reg)
+    let enc_ok = xb_menu.apply_enchant_offer(mut enc, enc_reg, 0, mut lvls)
+    pvp_expect_true("inv_craft", "enchant_applied", enc_ok && !enc.item.enchants.is_empty())?
+
+    // Brewing stand (water + nether_wart -> awkward -> speed with sugar).
+    let brew = xb_menu.BrewingSession.new()
+    brew.bottles[0] = xb_menu.ItemStack.new_potion(env.potion_id, xb_menu.POTION_WATER)
+    brew.ingredient = xb_menu.ItemStack.new(env.nether_wart_id, 1u8, 64u8)
+    brew.blaze_powder_id = env.blaze_powder_id
+    brew.blaze_powder = xb_menu.ItemStack.new(env.blaze_powder_id, 1u8, 64u8)
+    let b1_ok = false
+    for _ in 0..410 {
+        if xb_menu.tick_brewing(mut brew, env.recipes) {
+            b1_ok = true
+        }
+    }
+    pvp_expect_true("inv_craft", "brew_awkward", b1_ok && brew.bottles[0].potion_id == xb_menu.POTION_AWKWARD)?
+    brew.ingredient = xb_menu.ItemStack.new(env.sugar_id, 1u8, 64u8)
+    let b2_ok = false
+    for _ in 0..410 {
+        if xb_menu.tick_brewing(mut brew, env.recipes) {
+            b2_ok = true
+        }
+    }
+    pvp_expect_true("inv_craft", "brew_speed", b2_ok && brew.bottles[0].potion_id == xb_menu.POTION_SPEED)?
+
+    // Death drop conservation.
+    let inv_cnt = xb_menu.total_item_count(inv)
+    let dropped = xb_menu.drop_all_on_death(mut inv)
+    let drop_sum: u64 = 0
+    for i in 0..dropped.len() {
+        drop_sum += dropped[i].count.to_u64()
+    }
+    pvp_expect_true("inv_craft", "death_drop_conserved", drop_sum == inv_cnt && xb_menu.total_item_count(inv) == 0u64)?
+    .Ok(())
+}
+
+fn pvp_case_6_soa_spatial_tracker() -> Result<(), str> {
+    let tbl = xb_entity.EntityTable.with_capacity(500)
+    let grid = xb_entity.SpatialGrid.with_capacity(500, 64)
+    let tracker = xb_entity.EntityTracker.with_capacity(500, 4)
+
+    for i in 0..500u64 {
+        let eid = (i + 1).to_i32()
+        let x = (i % 25).to_f64() * 8.0
+        let z = (i / 25).to_f64() * 8.0
+        let h = tbl.spawn(xb_entity.EntityRow {
+            entity_id: eid,
+            gen: 1u32,
+            kind: .DroppedItem,
+            alive: true,
+            x, y: 10.0, z,
+            vx: 0.1, vy: 0.0, vz: 0.0,
+            yaw: 0.0f32, pitch: 0.0f32,
+            half_w: 0.25, height: 0.5,
+            health: 5.0f32, max_health: 5.0f32, absorption: 0.0f32,
+            flags: 0u16, hurt_time: 0u8, invuln_ticks: 0u8,
+            on_ground: false, age_ticks: 0u32, owner_entity_id: 0,
+            item_id: 1u32, item_count: 1u8, pickup_delay: 0u16,
+        })
+        grid.insert(h.slot, x, z)
+    }
+
+    let moved = xb_entity.step_free_entities_simd(mut tbl, 0.04, 0.98, 0.0)
+    pvp_expect_true("soa_spatial_tracker", "moved_500", moved == 500u64)?
+
+    // SpatialGrid returns strictly nearby subset (far smaller than 500).
+    let near: Vec<u32> = []
+    grid.query_aabb(tbl, xb_math.Aabb.new(-2.0, -5.0, -2.0, 10.0, 20.0, 10.0), -1, mut near)
+    pvp_expect_true("soa_spatial_tracker", "spatial_nearby_subset", near.len() > 0 && near.len() < 16)?
+
+    // Diff-before-send tracker emits 500 deltas on first flush, 0 on steady state.
+    let deltas: Vec<xb_entity.EntityDelta> = Vec.with_capacity(500)
+    tracker.compute_deltas(tbl, mut deltas)
+    pvp_expect_true("soa_spatial_tracker", "initial_deltas_500", deltas.len() == 500u64)?
+    deltas.clear()
+    tracker.compute_deltas(tbl, mut deltas)
+    pvp_expect_true("soa_spatial_tracker", "diff_steady_0", deltas.len() == 0u64)?
+    .Ok(())
+}
+
+fn subcmd_pvp(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let vanilla_dir: Option<str> = .None
+    loop (i: u64 = 0) {
+        if i >= args.len() {
+            break
+        }
+        let flag = args[i]
+        if flag == "--vanilla-data" {
+            if i + 1 >= args.len() {
+                write_stderr_line("usage: xb_probe pvp [--vanilla-data <dir>]")
+                return 2u8
+            }
+            vanilla_dir = .Some(args[i + 1].clone())
+            continue(i + 2)
+        } else {
+            write_stderr_line("usage: xb_probe pvp [--vanilla-data <dir>]")
+            return 2u8
+        }
+    }
+
+    let env = match make_pvp_probe_env(vanilla_dir) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            write_stderr_line(msg)
+            return 1u8
+        },
+    }
+
+    if pvp_case_1_melee_and_armor() is .Err(m) { write_stderr_line(m); return 1u8 }
+    if pvp_case_2_iframes_shield_totem() is .Err(m) { write_stderr_line(m); return 1u8 }
+    if pvp_case_3_projectiles() is .Err(m) { write_stderr_line(m); return 1u8 }
+    if pvp_case_4_player_physics_and_vitals(env) is .Err(m) { write_stderr_line(m); return 1u8 }
+    if pvp_case_5_inventory_crafting_containers(env) is .Err(m) { write_stderr_line(m); return 1u8 }
+    if pvp_case_6_soa_spatial_tracker() is .Err(m) { write_stderr_line(m); return 1u8 }
+
+    let vd_label = if env.used_vd { "yes" } else { "no" }
+    write_stdout("PASS pvp_parity cases=6/6 vanilla_data=$vd_label\n")
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: stage6 [--vanilla-data <path>]
+// ---------------------------------------------------------------------------
+
+fn s6_case_line(name: str, ok: bool, detail: str) -> str {
+    let p = bool_str(ok)
+    if detail.is_empty() {
+        "stage6_case name=$name pass=$p\n"
+    } else {
+        "stage6_case name=$name pass=$p $detail\n"
+    }
+}
+
+fn s6_load_registries(vanilla_dir: Option<str>) -> Result<(bool, Option<xb_data.BlockRegistry>, Option<xb_data.ItemRegistry>, Option<xb_data.TagRegistry>, xb_menu.RecipeBook), str> needs { std.sys.Fs } {
+    if vanilla_dir is .Some(dir) {
+        let blocks = try {
+            xb_data.BlockRegistry.load(dir)?
+        } catch {
+            e => return .Err("failed to load blocks from $dir: ${std.text.show(e)}"),
+        }
+        let items = try {
+            xb_data.ItemRegistry.load(dir)?
+        } catch {
+            e => return .Err("failed to load items from $dir: ${std.text.show(e)}"),
+        }
+        let tags = try {
+            xb_data.TagRegistry.load(dir)?
+        } catch {
+            e => return .Err("failed to load tags from $dir: ${std.text.show(e)}"),
+        }
+        let recipes = xb_menu.RecipeBook.load_from_vanilla_data(dir, items)
+        return .Ok((true, .Some(move blocks), .Some(move items), .Some(move tags), move recipes))
+    }
+    .Ok((false, .None, .None, .None, xb_menu.RecipeBook.default_pvp_fallback()))
+}
+
+fn s6_case_blocks_harvest_falling(blocks_reg: Option<view xb_data.BlockRegistry>) -> (bool, str) {
+    let tbl = match blocks_reg {
+        .Some(reg) => xb_blocks.BlockSemanticsTable.from_registry(reg),
+        .None => xb_blocks.BlockSemanticsTable.default_fallback(),
+    }
+    // Harvest check: stone requires pickaxe; wooden pickaxe harvests stone, hand does not.
+    let stone_meta = tbl.meta(tbl.ids.stone)
+    let hand_ok = xb_blocks.can_harvest_drops(stone_meta, .Hand, .None)
+    let pick_ok = xb_blocks.can_harvest_drops(stone_meta, .Pickaxe, .Wood)
+    let dia_meta = tbl.meta(tbl.ids.diamond_ore)
+    let wood_dia_ok = xb_blocks.can_harvest_drops(dia_meta, .Pickaxe, .Wood)
+    let iron_dia_ok = xb_blocks.can_harvest_drops(dia_meta, .Pickaxe, .Iron)
+
+    // Falling sand check: drops from y=-56 onto floor at y=-61 -> lands at y=-60.
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(tbl.ids.bedrock, tbl.ids.dirt, tbl.ids.stone, 0u32)
+    let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(0, 0), spec)
+    let start_pos = xb_math.BlockPos.new(4, -56, 0)
+    let _ = world.set_block_checked(start_pos, tbl.ids.sand)
+    let .Some(fb) = xb_blocks.check_spawn_falling(mut world, tbl, start_pos) else {
+        return (false, "err=spawn_falling_none")
+    }
+    let landed_y = -999
+    for _ in 0..40 {
+        let res = xb_blocks.step_falling_block(mut fb, mut world, tbl)
+        if res is .Landed { pos, state_id: _, anvil_damage: _ } {
+            landed_y = pos.y
+            break
+        }
+    }
+    let ok = !hand_ok && pick_ok && !wood_dia_ok && iron_dia_ok
+        && landed_y == -60
+        && world.get_block(start_pos) == tbl.ids.air
+        && world.get_block(xb_math.BlockPos.new(4, -60, 0)) == tbl.ids.sand
+    (ok, "landed_y=$landed_y")
+}
+
+fn s6_case_fluid_flow_interactions(
+    blocks_reg: Option<view xb_data.BlockRegistry>,
+    tags_reg: Option<view xb_data.TagRegistry>,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> (bool, str) {
+    if blocks_reg is .Some(reg) {
+        let .Some(stone_st) = reg.default_state_id("minecraft:stone") else {
+            return (false, "err=missing_stone_state")
+        }
+        let .Some(lava_st) = reg.default_state_id("minecraft:lava") else {
+            return (false, "err=missing_lava_state")
+        }
+        let .Some(water_st) = reg.default_state_id("minecraft:water") else {
+            return (false, "err=missing_water_state")
+        }
+        let .Some(obs_id) = reg.default_state_id("minecraft:obsidian") else {
+            return (false, "err=missing_obsidian_state")
+        }
+        let facts = xb_blocks.ObuFacts.from_registry(reg, tags_reg, items_reg, .None)
+        let world = xb_world_core.WorldMap.new()
+        let spec = xb_world_core.FlatSpec.classic_overworld(stone_st, stone_st, stone_st, 0u32)
+        let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(0, 0), spec)
+        let lvl = xb_blocks.obu_live_level_new(0i64, "minecraft:overworld", false, false, 0i64)
+        xb_blocks.obu_live_swap_in_world(mut lvl, move world)
+        xb_blocks.obu_live_sync_env(mut lvl, "minecraft:overworld", 0i64, false, false)
+
+        let lava_pos = xb_math.BlockPos.new(8, -60, 0)
+        let water_pos = xb_math.BlockPos.new(9, -60, 0)
+        let old_lava = lvl.get_block_at(lava_pos)
+        if !lvl.set_raw_checked(lava_pos.x, lava_pos.y, lava_pos.z, lava_st) {
+            return (false, "err=place_lava_failed")
+        }
+        xb_blocks.obu_live_on_block_mutated(mut lvl, facts, lava_pos, old_lava, lava_st, 3u32)
+
+        let old_water = lvl.get_block_at(water_pos)
+        if !lvl.set_raw_checked(water_pos.x, water_pos.y, water_pos.z, water_st) {
+            return (false, "err=place_water_failed")
+        }
+        xb_blocks.obu_live_on_block_mutated(mut lvl, facts, water_pos, old_water, water_st, 3u32)
+
+        // Vanilla converts lava adjacent to water immediately on neighbor update,
+        // before scheduled fluid ticks run.
+        let immediate_obs = lvl.get_block_at(lava_pos) == obs_id
+        for t in 1i64..=20i64 {
+            let _ = xb_blocks.obu_live_step_tick(mut lvl, facts, t)
+        }
+        let world_out = xb_blocks.obu_live_swap_out_world(mut lvl)
+        let changes = xb_blocks.obu_live_take_changes(mut lvl)
+        let got_lava_pos = world_out.get_block(lava_pos)
+        let is_obs = got_lava_pos == obs_id
+        let result_name = if !is_obs {
+            "state_$got_lava_pos"
+        } else if !immediate_obs {
+            "deferred_obsidian"
+        } else {
+            "obsidian"
+        }
+        return (immediate_obs && is_obs && !changes.is_empty(), "result=$result_name")
+    }
+
+    let tbl = xb_fluids.FluidTable.symbolic_default()
+    let obs_id = tbl.obsidian_state
+    let eng = xb_fluids.FluidEngine.new(xb_fluids.FluidDimensionRules.overworld(), move tbl)
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(eng.table.stone_state, eng.table.stone_state, eng.table.stone_state, 0u32)
+    let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(0, 0), spec)
+
+    let changes: Vec<xb_fluids.FluidBlockChange> = []
+    let lava_pos = xb_math.BlockPos.new(8, -60, 0)
+    let water_pos = xb_math.BlockPos.new(9, -60, 0)
+    let _ = eng.place_fluid(mut world, lava_pos, .Lava, 0u64, mut changes)
+    let _ = eng.place_fluid(mut world, water_pos, .Water, 0u64, mut changes)
+    for t in 1u64..=20u64 {
+        let _ = eng.step_tick(mut world, t, mut changes)
+    }
+    let got_lava_pos = world.get_block(lava_pos)
+    let is_obs = got_lava_pos == obs_id
+    let result_name = if is_obs { "obsidian" } else { "state_$got_lava_pos" }
+    (is_obs && !changes.is_empty(), "result=$result_name")
+}
+
+fn s6_resolve_rs_state(
+    blocks_reg: Option<view xb_data.BlockRegistry>,
+    name: str,
+    props: [(str, str)],
+    fb: u32,
+) -> u32 {
+    if blocks_reg is .Some(reg) {
+        let m: Map<str, str> = Map.new()
+        for i in 0..props.len() {
+            m.insert(props[i].0.clone(), props[i].1.clone())
+        }
+        if reg.state_from_name_and_props(name, m) is .Some(sid) {
+            return sid
+        }
+        if reg.default_state_id(name) is .Some(sid) {
+            return sid
+        }
+    }
+    fb
+}
+
+fn s6_case_redstone_repeater_piston_observer(blocks_reg: Option<view xb_data.BlockRegistry>) -> (bool, str) {
+    let tbl = match blocks_reg {
+        .Some(reg) => xb_redstone.RedstoneTable.from_registry(reg),
+        .None => xb_redstone.RedstoneTable.symbolic(),
+    }
+    let eng = xb_redstone.RedstoneEngine.new(move tbl)
+    let world = xb_world_core.WorldMap.new()
+
+    let stone_st = match blocks_reg {
+        .Some(reg) => reg.default_state_id("minecraft:stone") ?? xb_redstone.SYM_STONE,
+        .None => xb_redstone.SYM_STONE,
+    }
+    let spec = xb_world_core.FlatSpec.classic_overworld(stone_st, stone_st, stone_st, 0u32)
+    let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(0, 0), spec)
+
+    let lever_st = s6_resolve_rs_state(blocks_reg, "minecraft:lever", [("face", "floor"), ("facing", "east"), ("powered", "false")], xb_redstone.sym_lever_id(xb_redstone.ATTACH_FLOOR, .East, false))
+    let wire_st = s6_resolve_rs_state(blocks_reg, "minecraft:redstone_wire", [("power", "0")], xb_redstone.sym_wire_id(0u8))
+    let rep_st = s6_resolve_rs_state(blocks_reg, "minecraft:repeater", [("facing", "west"), ("delay", "1"), ("locked", "false"), ("powered", "false")], xb_redstone.sym_repeater_id(.West, 1u8, false, .Unlocked))
+    let lamp_st = s6_resolve_rs_state(blocks_reg, "minecraft:redstone_lamp", [("lit", "false")], xb_redstone.sym_lamp_id(false))
+    let piston_st = s6_resolve_rs_state(blocks_reg, "minecraft:piston", [("facing", "east"), ("extended", "false")], xb_redstone.sym_piston_id(.East, false))
+    let obs_st = s6_resolve_rs_state(blocks_reg, "minecraft:observer", [("facing", "north"), ("powered", "false")], xb_redstone.sym_observer_id(.North, false))
+
+    let lever_pos = xb_math.BlockPos.new(0, -60, 0)
+    let wire1_pos = xb_math.BlockPos.new(1, -60, 0)
+    let rep_pos = xb_math.BlockPos.new(2, -60, 0)
+    let wire2_pos = xb_math.BlockPos.new(3, -60, 0)
+    let lamp_pos = xb_math.BlockPos.new(4, -60, 0)
+    let piston_pos = xb_math.BlockPos.new(0, -60, 1)
+    // Observer facing North watches the repeater at (2, -60, 0) flip powered false->true.
+    let obs_pos = xb_math.BlockPos.new(2, -60, 1)
+
+    let _ = world.set_block_checked(lever_pos, lever_st)
+    let _ = world.set_block_checked(wire1_pos, wire_st)
+    let _ = world.set_block_checked(rep_pos, rep_st)
+    let _ = world.set_block_checked(wire2_pos, wire_st)
+    let _ = world.set_block_checked(lamp_pos, lamp_st)
+    let _ = world.set_block_checked(piston_pos, piston_st)
+    let _ = world.set_block_checked(obs_pos, obs_st)
+
+    let events: Vec<xb_redstone.RedstoneEvent> = []
+    let _ = eng.toggle_lever(mut world, lever_pos, 0u64, mut events)
+    let obs_pulsed = false
+    for t in 1u64..=8u64 {
+        let _ = xb_redstone.step_redstone_tick(mut eng, mut world, t, mut events)
+        if eng.table.info(world.get_block(obs_pos)).lit {
+            obs_pulsed = true
+        }
+    }
+    let lamp_pwr = xb_redstone.best_neighbor_signal(eng, world, lamp_pos)
+    let lamp_lit = eng.table.info(world.get_block(lamp_pos)).lit
+
+    let piston_ok = xb_redstone.execute_piston(mut eng, mut world, piston_pos, true, 10u64, mut events)
+    let ok = lamp_lit && lamp_pwr > 0u8 && piston_ok && obs_pulsed
+    (ok, "power=$lamp_pwr lamp=$lamp_lit piston=$piston_ok obs=$obs_pulsed")
+}
+
+fn s6_case_hopper_8t_7t_chain(recipes: xb_menu.RecipeBook) -> (bool, str) {
+    let world = xb_world_core.WorldMap.new()
+    let store = xb_block_entities.BlockEntityStore.new()
+    let h1_pos = xb_math.BlockPos.new(0, 64, 0)
+    let h2_pos = xb_math.BlockPos.new(1, 64, 0)
+    let h1 = xb_block_entities.HopperBe.new(5u8) // East -> h2_pos
+    h1.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_COBBLESTONE, 4u8, 64u8)
+    let h2 = xb_block_entities.HopperBe.new(0u8)
+    store.insert(h1_pos, .Hopper(move h1))
+    store.insert(h2_pos, .Hopper(move h2))
+
+    let events: Vec<xb_block_entities.BeTickEvent> = []
+    store.tick_all(world, recipes, 1u64, mut events)
+    let cd_after_t1 = match store.get_view(h2_pos) {
+        .Some(.Hopper(h)) => h.transfer_cooldown,
+        _ => -1,
+    }
+    let moved_in_t1 = match store.get_view(h2_pos) {
+        .Some(be) => be.total_items() == 1u64,
+        .None => false,
+    }
+    let ok = moved_in_t1 && (cd_after_t1 == xb_block_entities.HOPPER_TRANSFER_COOLDOWN || cd_after_t1 == xb_block_entities.HOPPER_CHAIN_COOLDOWN)
+    (ok, "cooldown=$cd_after_t1")
+}
+
+fn s6_case_furnace_smelt_200t_100t(
+    items_reg: Option<view xb_data.ItemRegistry>,
+    recipes: xb_menu.RecipeBook,
+) -> (bool, str) {
+    let (raw_iron_id, coal_id) = match items_reg {
+        .Some(reg) => (
+            reg.id_by_name("minecraft:raw_iron") ?? xb_menu.FALLBACK_RAW_IRON,
+            reg.id_by_name("minecraft:coal") ?? xb_menu.FALLBACK_COAL,
+        ),
+        .None => (xb_menu.FALLBACK_RAW_IRON, xb_menu.FALLBACK_COAL),
+    }
+
+    let reg_f = xb_block_entities.FurnaceBe.new(.Regular)
+    reg_f.input = xb_menu.ItemStack.new(raw_iron_id, 1u8, 64u8)
+    reg_f.fuel = xb_menu.ItemStack.new(coal_id, 1u8, 64u8)
+    let reg_smelt_tick = 0u32
+    for t in 1u32..=220u32 {
+        let out = xb_block_entities.tick_furnace_be(mut reg_f, recipes)
+        if out.smelted_one {
+            reg_smelt_tick = t
+            break
+        }
+    }
+
+    let blast_f = xb_block_entities.FurnaceBe.new(.Blast)
+    blast_f.input = xb_menu.ItemStack.new(raw_iron_id, 1u8, 64u8)
+    blast_f.fuel = xb_menu.ItemStack.new(coal_id, 1u8, 64u8)
+    let blast_smelt_tick = 0u32
+    for t in 1u32..=120u32 {
+        let out = xb_block_entities.tick_furnace_be(mut blast_f, recipes)
+        if out.smelted_one {
+            blast_smelt_tick = t
+            break
+        }
+    }
+
+    // Tick 1 ignites fuel and advances cookingProgress (ticks 1..=200 / 1..=100).
+    let ok = reg_smelt_tick == 200u32 && blast_smelt_tick == 100u32
+    (ok, "smelt=$reg_smelt_tick blast=$blast_smelt_tick")
+}
+
+fn s6_case_be_anvil_roundtrip(
+    blocks_reg: Option<view xb_data.BlockRegistry>,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> (bool, str) {
+    let raw_iron_id = match items_reg {
+        .Some(reg) => reg.id_by_name("minecraft:raw_iron") ?? xb_menu.FALLBACK_RAW_IRON,
+        .None => xb_menu.FALLBACK_RAW_IRON,
+    }
+    let cpos = xb_math.ChunkPos.new(0, 0)
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(1u32, 2u32, 3u32, 0u32)
+    let _ = world.get_or_generate_flat(cpos, spec)
+    let .Some(col) = world.chunks.remove(cpos.pack_long()) else {
+        return (false, "roundtrip=missing_chunk")
+    }
+
+    let src = xb_block_entities.BlockEntityStore.new()
+    let chest_pos = xb_math.BlockPos.new(2, -60, 2)
+    let chest = xb_block_entities.ContainerBe.new()
+    chest.slots[0] = xb_menu.ItemStack.new(raw_iron_id, 12u8, 64u8)
+    let furnace_pos = xb_math.BlockPos.new(3, -60, 2)
+    let furn = xb_block_entities.FurnaceBe.new(.Regular)
+    furn.input = xb_menu.ItemStack.new(raw_iron_id, 5u8, 64u8)
+    furn.cook_time = 42u32
+    src.insert(chest_pos, .Chest(move chest))
+    src.insert(furnace_pos, .Furnace(move furn))
+
+    let exported = src.export_chunk_nbt(cpos, items_reg)
+    let root = xb_anvil.encode_chunk_nbt(
+        col,
+        .None,
+        0i64,
+        1i64,
+        xb_anvil.DEFAULT_CHUNK_STATUS,
+        exported.view_of(),
+        blocks_reg,
+        ["minecraft:plains"],
+    )
+    let rec_opt: Option<xb_anvil.LoadedChunkRecord> = try {
+        .Some(xb_anvil.decode_chunk_nbt(root, blocks_reg, ["minecraft:plains"])?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let .Some(rec) = rec_opt else {
+        return (false, "roundtrip=decode_err")
+    }
+
+    let dst = xb_block_entities.BlockEntityStore.new()
+    dst.import_chunk_nbt(cpos, rec.block_entities.view_of(), items_reg)
+    let chest_items = match dst.get_view(chest_pos) {
+        .Some(be) => be.total_items(),
+        .None => 0u64,
+    }
+    let furn_cook = match dst.get_view(furnace_pos) {
+        .Some(.Furnace(f)) => f.cook_time,
+        _ => 0u32,
+    }
+    let ok = dst.len() == 2u64 && chest_items == 12u64 && furn_cook == 42u32
+    (ok, "roundtrip=${if ok { "ok" } else { "fail" }}")
+}
+
+fn run_stage6(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let vanilla_dir: Option<str> = .None
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        if args[i] == "--vanilla-data" {
+            if i + 1 >= args.len() {
+                write_stderr_line("usage: xb_probe stage6 [--vanilla-data <path>]")
+                return 2u8
+            }
+            vanilla_dir = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            write_stderr_line("unknown option for stage6: ${args[i]}")
+            return 2u8
+        }
+    }
+
+    let loaded = match s6_load_registries(vanilla_dir) {
+        .Ok(v) => v,
+        .Err(m) => {
+            write_stderr_line(m)
+            return 1u8
+        },
+    }
+    let (used_vd, blocks_opt, items_opt, tags_opt, recipes) = loaded
+    let blocks_view: Option<view xb_data.BlockRegistry> = match blocks_opt {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let items_view: Option<view xb_data.ItemRegistry> = match items_opt {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let tags_view: Option<view xb_data.TagRegistry> = match tags_opt {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+
+    let (ok1, d1) = s6_case_blocks_harvest_falling(blocks_view)
+    let (ok2, d2) = s6_case_fluid_flow_interactions(blocks_view, tags_view, items_view)
+    let (ok3, d3) = s6_case_redstone_repeater_piston_observer(blocks_view)
+    let (ok4, d4) = s6_case_hopper_8t_7t_chain(recipes)
+    let (ok5, d5) = s6_case_furnace_smelt_200t_100t(items_view, recipes)
+    let (ok6, d6) = s6_case_be_anvil_roundtrip(blocks_view, items_view)
+
+    let passed: u64 = 0u64
+    if ok1 { passed += 1u64 }
+    if ok2 { passed += 1u64 }
+    if ok3 { passed += 1u64 }
+    if ok4 { passed += 1u64 }
+    if ok5 { passed += 1u64 }
+    if ok6 { passed += 1u64 }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str(s6_case_line("blocks_harvest_falling", ok1, d1))
+    out.push_str(s6_case_line("fluid_flow_interactions", ok2, d2))
+    out.push_str(s6_case_line("redstone_repeater_piston_observer", ok3, d3))
+    out.push_str(s6_case_line("hopper_8t_7t_chain", ok4, d4))
+    out.push_str(s6_case_line("furnace_smelt_200t_100t", ok5, d5))
+    out.push_str(s6_case_line("be_anvil_roundtrip", ok6, d6))
+    let vd_label = if used_vd { "yes" } else { "no" }
+    out.push_str("stage6_summary passed=$passed total=6 vanilla_data=$vd_label\n")
+    write_stdout(out.to_str() ?? "")
+    if passed == 6u64 { 0u8 } else { 1u8 }
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: stage7 [--vanilla-data <path>]
+// ---------------------------------------------------------------------------
+
+fn s7_case_line(name: str, ok: bool, detail: str) -> str {
+    let p = if ok { "true" } else { "false" }
+    "stage7_case name=$name pass=$p $detail\n"
+}
+
+fn s7_count_item(out: [xb_menu.ItemStack], item_id: u32) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..out.len() {
+        if out[i].item_id == item_id {
+            total += out[i].count.to_u64()
+        }
+    }
+    total
+}
+
+fn s7_case_loot_fortune_silk() -> (bool, str) {
+    let reg = xb_loot.LootTableRegistry.default_builtin()
+    let dia_id = xb_loot.fallback_item_id("minecraft:diamond")
+    let ore_id = xb_loot.fallback_item_id("minecraft:diamond_ore")
+
+    let ctx_silk = xb_loot.LootContext.default()
+    ctx_silk.silk_touch = true
+    let out_silk: Vec<xb_menu.ItemStack> = []
+    let rng_silk = xb_rng.LegacyRandom.new(777)
+    xb_loot.roll_loot_table(reg, "minecraft:blocks/diamond_ore", ctx_silk, .None, mut rng_silk, mut out_silk)
+    let silk_ok = s7_count_item(out_silk.view_of(), ore_id) == 1u64
+
+    let ctx_f3 = xb_loot.LootContext.default()
+    ctx_f3.fortune_level = 3u8
+    let out_f3: Vec<xb_menu.ItemStack> = []
+    let rng_f3 = xb_rng.LegacyRandom.new(2026)
+    let sum: u64 = 0u64
+    for _ in 0..200 {
+        out_f3.clear()
+        xb_loot.roll_loot_table(reg, "minecraft:blocks/diamond_ore", ctx_f3, .None, mut rng_f3, mut out_f3)
+        sum += s7_count_item(out_f3.view_of(), dia_id)
+    }
+    let f3_ok = sum > 260u64
+    let ok = silk_ok && f3_ok
+    (ok, "silk=$silk_ok f3_sum=$sum")
+}
+
+fn s7_case_loot_vanilla_load(vanilla_dir: Option<str>) -> (bool, str) needs { std.sys.Fs } {
+    if vanilla_dir is .Some(dir) {
+        let reg = xb_loot.LootTableRegistry.load_from_vanilla_data(dir)
+        let ok = reg.len() >= 100u64
+        return (ok, "tables=${reg.len()} vanilla_data=yes")
+    }
+    let reg = xb_loot.LootTableRegistry.default_builtin()
+    let ok = reg.len() > 0u64
+    (ok, "tables=${reg.len()} vanilla_data=no")
+}
+
+fn s7_case_brigadier_parse_selectors() -> (bool, str) {
+    let parsed_ok = try {
+        let _ = xb_commands.parse_command("/execute as @a[name=Alice] run scoreboard players add @s kills 2")?
+        let _ = xb_commands.parse_command("/setblock 0 65 0 minecraft:stone")?
+        let _ = xb_commands.parse_command("/tick query")?
+        true
+    } catch {
+        xb_commands.ParseError { message: _, cursor: _ } => false,
+    }
+    let sel_ok = try {
+        let sel = xb_commands.parse_selector_str("@a[name=Alice,distance=..10]")?
+        let cands: Vec<xb_commands.SelectorCandidate> = [
+            xb_commands.SelectorCandidate {
+                entity_id: 1,
+                name: "Alice",
+                entity_type: "minecraft:player",
+                is_player: true,
+                x: 2.0,
+                y: 64.0,
+                z: 0.0,
+                width: 0.6,
+                height: 1.8,
+                gamemode: "survival",
+                team: "",
+                tags: [],
+                scores: Map.new(),
+            },
+            xb_commands.SelectorCandidate {
+                entity_id: 2,
+                name: "Bob",
+                entity_type: "minecraft:player",
+                is_player: true,
+                x: 50.0,
+                y: 64.0,
+                z: 0.0,
+                width: 0.6,
+                height: 1.8,
+                gamemode: "survival",
+                team: "",
+                tags: [],
+                scores: Map.new(),
+            },
+        ]
+        let matched = xb_commands.resolve_selector(sel, -1, 0.0, 64.0, 0.0, cands.view_of(), 42u64)
+        matched.len() == 1u64 && matched[0] == 1
+    } catch {
+        xb_commands.ParseError { message: _, cursor: _ } => false,
+    }
+    let ok = parsed_ok && sel_ok
+    (ok, "parse=$parsed_ok sel=$sel_ok")
+}
+
+fn s7_case_tick_controller_freeze_step_sprint() -> (bool, str) {
+    let tc = xb_commands.TickController.new()
+    let normal_ok = tc.should_step_world_tick()
+    tc.apply(.Freeze)
+    let frozen_ok = !tc.should_step_world_tick()
+    tc.apply(.Step(2u32))
+    let s1 = tc.should_step_world_tick()
+    let s2 = tc.should_step_world_tick()
+    let s3 = !tc.should_step_world_tick()
+    tc.apply(.Sprint(2u32))
+    let sp1 = tc.should_step_world_tick()
+    let sp2 = tc.should_step_world_tick()
+    let sp3 = !tc.should_step_world_tick()
+    tc.apply(.Rate(40.0f32))
+    let rate_ok = tc.tick_rate == 40.0f32
+    tc.apply(.Unfreeze)
+    let unfreeze_ok = tc.should_step_world_tick()
+    let ok = normal_ok && frozen_ok && s1 && s2 && s3 && sp1 && sp2 && sp3 && rate_ok && unfreeze_ok
+    (ok, "rate=${tc.tick_rate}")
+}
+
+fn s7_case_worldborder_damage_shrink() -> (bool, str) {
+    let wb = xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, 100.0)
+    let inside_ok = wb.is_inside(0u64, 40.0, 0.0) && wb.damage_for_pos(0u64, 40.0, 0.0) == 0.0f32
+    wb.start_lerp(20.0, 80u64, 0u64)
+    let mid_sz = wb.current_size(40u64)
+    let shrink_ok = mid_sz > 59.0 && mid_sz < 61.0
+    let dmg = wb.damage_for_pos(80u64, 30.0, 0.0)
+    let dmg_ok = dmg > 2.9f32 && dmg < 3.1f32
+    let ok = inside_ok && shrink_ok && dmg_ok
+    (ok, "mid=$mid_sz dmg=$dmg")
+}
+
+fn s7_case_advancements_scoreboard(vanilla_dir: Option<str>) -> (bool, str) needs { std.sys.Fs } {
+    let adv_reg = match vanilla_dir {
+        .Some(dir) => {
+            let loaded = xb_rules.AdvancementRegistry.load_from_vanilla_data(dir)
+            if loaded.len() > 0u64 { move loaded } else { xb_rules.AdvancementRegistry.default_builtin() }
+        },
+        .None => xb_rules.AdvancementRegistry.default_builtin(),
+    }
+    let builtin = xb_rules.AdvancementRegistry.default_builtin()
+    let prog = xb_rules.PlayerProgress.new()
+    let newly_done = prog.grant_criterion(builtin, "minecraft:story/mine_stone", "get_stone")
+    let adv_ok = newly_done && prog.is_completed("minecraft:story/mine_stone") && adv_reg.len() > 0u64
+
+    let sb = xb_rules.ScoreboardSystem.new()
+    let _ = sb.add_objective("kills", "dummy", "Kills")
+    let _ = sb.set_score("kills", "Alice", 5)
+    let _ = sb.add_score("kills", "Alice", 3)
+    let sc = sb.get_score("kills", "Alice") ?? 0
+    let sb_ok = sc == 8
+
+    let ok = adv_ok && sb_ok
+    (ok, "adv_defs=${adv_reg.len()} score=$sc")
+}
+
+fn run_stage7(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let vanilla_dir: Option<str> = .None
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        if args[i] == "--vanilla-data" {
+            if i + 1 >= args.len() {
+                write_stderr_line("usage: xb_probe stage7 [--vanilla-data <path>]")
+                return 2u8
+            }
+            vanilla_dir = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            write_stderr_line("unknown option for stage7: ${args[i]}")
+            return 2u8
+        }
+    }
+
+    let (ok1, d1) = s7_case_loot_fortune_silk()
+    let (ok2, d2) = s7_case_loot_vanilla_load(vanilla_dir)
+    let (ok3, d3) = s7_case_brigadier_parse_selectors()
+    let (ok4, d4) = s7_case_tick_controller_freeze_step_sprint()
+    let (ok5, d5) = s7_case_worldborder_damage_shrink()
+    let (ok6, d6) = s7_case_advancements_scoreboard(vanilla_dir)
+
+    let passed: u64 = 0u64
+    if ok1 { passed += 1u64 }
+    if ok2 { passed += 1u64 }
+    if ok3 { passed += 1u64 }
+    if ok4 { passed += 1u64 }
+    if ok5 { passed += 1u64 }
+    if ok6 { passed += 1u64 }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str(s7_case_line("loot_fortune_silk", ok1, d1))
+    out.push_str(s7_case_line("loot_vanilla_load", ok2, d2))
+    out.push_str(s7_case_line("brigadier_parse_selectors", ok3, d3))
+    out.push_str(s7_case_line("tick_controller_freeze_step_sprint", ok4, d4))
+    out.push_str(s7_case_line("worldborder_damage_shrink", ok5, d5))
+    out.push_str(s7_case_line("advancements_scoreboard", ok6, d6))
+    out.push_str("stage7_summary passed=$passed total=6\n")
+    write_stdout(out.to_str() ?? "")
+    if passed == 6u64 { 0u8 } else { 1u8 }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 8 parity & 500-mob performance probe
+// ---------------------------------------------------------------------------
+
+fn s8_fmt_fixed_3(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = (av * 1000.0 + 0.5).to_i64()
+    let whole = scaled / 1000i64
+    let frac = scaled % 1000i64
+    let sign = if neg && scaled > 0i64 { "-" } else { "" }
+    if frac < 10i64 {
+        "$sign$whole.00$frac"
+    } else if frac < 100i64 {
+        "$sign$whole.0$frac"
+    } else {
+        "$sign$whole.$frac"
+    }
+}
+
+fn s8_case_line(name: str, ok: bool, detail: str) -> str {
+    let flag = if ok { "true" } else { "false" }
+    if detail.is_empty() {
+        "stage8_case name=$name pass=$flag\n"
+    } else {
+        "stage8_case name=$name pass=$flag $detail\n"
+    }
+}
+
+fn s8_build_flat_world(min_cx: i32, max_cx: i32, min_cz: i32, max_cz: i32) -> xb_world_core.WorldMap {
+    let w = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(1u32, 10u32, 9u32, 0u32)
+    for cz in min_cz..=max_cz {
+        for cx in min_cx..=max_cx {
+            let cp = xb_math.ChunkPos.new(cx, cz)
+            let _ = w.get_or_generate_flat(cp, spec)
+        }
+    }
+    w
+}
+
+fn s8_default_nav_table() -> xb_ai.PathNodeTable {
+    let t = xb_ai.PathNodeTable.empty(64)
+    for id in 1u32..64u32 {
+        t.set_node(id, .Blocked)
+    }
+    t
+}
+
+fn s8_case_astar_obstacles_doors() -> (bool, str) {
+    let w = s8_build_flat_world(-1, 1, -1, 1)
+    let nav = xb_ai.PathNodeTable.empty(64)
+    nav.set_node(0u32, .Open)
+    nav.set_node(1u32, .Blocked)
+    nav.set_node(2u32, .Blocked)
+    nav.set_node(9u32, .Blocked)
+    nav.set_node(10u32, .Blocked)
+    nav.set_node(20u32, .DoorOpen)
+
+    // Solid stone wall along x=3 from z=-3..=3 with an open doorway at z=2 (y=-60,-59).
+    for z in (-3i32)..=3i32 {
+        if z == 2 {
+            let _ = w.set_block(xb_math.BlockPos.new(3, -60, z), 20u32)
+        } else {
+            let _ = w.set_block(xb_math.BlockPos.new(3, -60, z), 2u32)
+            let _ = w.set_block(xb_math.BlockPos.new(3, -59, z), 2u32)
+        }
+    }
+
+    let pf = xb_ai.Pathfinder.new(512u32)
+    let start = xb_math.BlockPos.new(0, -60, 0)
+    let goal = xb_math.BlockPos.new(6, -60, 0)
+    let path = xb_ai.find_path(mut pf, w, nav, start, goal, xb_ai.MobPathCaps.land(), 3)
+    let ok = path.reaches_target() && path.len() > 6u64
+    (ok, "nodes=${path.len()} reaches=${path.reaches_target()}")
+}
+
+fn s8_case_mob_ai_chase_attack() -> (bool, str) {
+    let w = s8_build_flat_world(-1, 1, -1, 1)
+    let nav = s8_default_nav_table()
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(101, 0i64)
+    let mobs = xb_mobs.MobWorld.new()
+    let zid = mobs.spawn_mob(.Zombie, 5.5, -60.0, 0.5)
+    let players: Vec<xb_mobs.PlayerSnapshot> = [xb_mobs.PlayerSnapshot.new(1u32, 0.5, -60.0, 0.5)]
+    let init_x = match mobs.pos_of(zid) {
+        .Some((x, _, _)) => x,
+        .None => 5.5,
+    }
+
+    let hit_count: u64 = 0u64
+    for t in 1u64..80u64 {
+        let evs = xb_mobs.step_mobs_tick_with_nav(
+            mut mobs,
+            w,
+            nav,
+            players.view_of(),
+            false,
+            2u8,
+            rules,
+            loot_reg,
+            mut rng,
+            t,
+        )
+        hit_count += evs.melee_hit_count()
+    }
+    let end_x = match mobs.pos_of(zid) {
+        .Some((x, _, _)) => x,
+        .None => init_x,
+    }
+    let moved = end_x < init_x - 1.0
+    let ok = moved && hit_count >= 1u64
+    (ok, "moved=$moved hits=$hit_count")
+}
+
+fn s8_case_creeper_fuse_and_loot(vanilla_dir: Option<str>) -> (bool, str) needs { std.sys.Fs } {
+    let w = s8_build_flat_world(-1, 1, -1, 1)
+    let nav = s8_default_nav_table()
+    let loot_reg = match vanilla_dir {
+        .Some(dir) => {
+            let loaded = xb_loot.LootTableRegistry.load_from_vanilla_data(dir)
+            if loaded.len() > 0u64 { move loaded } else { xb_loot.LootTableRegistry.default_builtin() }
+        },
+        .None => xb_loot.LootTableRegistry.default_builtin(),
+    }
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(2026, 0i64)
+    let mobs = xb_mobs.MobWorld.new()
+    let _ = mobs.spawn_mob(.Creeper, 1.5, -60.0, 0.5)
+    let players: Vec<xb_mobs.PlayerSnapshot> = [xb_mobs.PlayerSnapshot.new(1u32, 0.5, -60.0, 0.5)]
+
+    let exploded: u64 = 0u64
+    for t in 1u64..40u64 {
+        let evs = xb_mobs.step_mobs_tick_with_nav(
+            mut mobs,
+            w,
+            nav,
+            players.view_of(),
+            false,
+            2u8,
+            rules,
+            loot_reg,
+            mut rng,
+            t,
+        )
+        exploded += evs.creeper_explode_count()
+    }
+
+    // Kill several zombies so RNG reliably rolls at least one loot drop.
+    let total_drops: u64 = 0u64
+    let killed_all = true
+    for _ in 0..8 {
+        let zid = mobs.spawn_mob(.Zombie, 0.5, -60.0, 0.5)
+        let res = xb_mobs.damage_mob(
+            mut mobs,
+            zid,
+            100.0f32,
+            .PlayerAttack,
+            1u32,
+            0.0,
+            0.0,
+            loot_reg,
+            mut rng,
+        )
+        if !res.died {
+            killed_all = false
+        }
+        total_drops += res.drops.len()
+    }
+
+    let ok = exploded >= 1u64 && killed_all && total_drops >= 1u64
+    (ok, "exploded=$exploded drops=$total_drops")
+}
+
+fn s8_case_villager_trade_restock() -> (bool, str) {
+    let v = xb_mobs.VillagerData.with_job_site(.Farmer, xb_math.BlockPos.new(0, -60, 0))
+    v.offers.push(xb_mobs.MerchantOffer.new("minecraft:wheat", 20, "minecraft:emerald", 1, 16u32, 2u32, 0.05f32))
+    if v.offers.is_empty() {
+        return (false, "offers=0")
+    }
+    let max_uses = v.offers[0].max_uses
+    let trades_ok: u32 = 0u32
+    for _ in 0..max_uses {
+        if xb_mobs.execute_trade(mut v, 0u64, "00000000-0000-0000-0000-000000000001", true) is .Ok { .. } {
+            trades_ok += 1u32
+        }
+    }
+    let out_of_stock = match xb_mobs.execute_trade(mut v, 0u64, "00000000-0000-0000-0000-000000000001", true) {
+        .OutOfStock => true,
+        _ => false,
+    }
+    let restocked = xb_mobs.restock_villager(mut v, xb_mobs.VILLAGER_DAY_TICKS + 100u64)
+    let trade_after = match xb_mobs.execute_trade(mut v, 0u64, "00000000-0000-0000-0000-000000000001", true) {
+        .Ok { .. } => true,
+        _ => false,
+    }
+    let ok = trades_ok == max_uses && out_of_stock && restocked && trade_after
+    (ok, "trades=$trades_ok restocked=$restocked")
+}
+
+fn s8_case_natural_spawn_mobcap() -> (bool, str) {
+    let mobs = xb_mobs.MobWorld.new()
+    let spawner = xb_mobs.MobSpawnerEngine.new(289u64)
+    let rules = xb_rules.GameRules.default()
+    let players: Vec<xb_mobs.PlayerSnapshot> = [xb_mobs.PlayerSnapshot.new(1u32, 0.0, -60.0, 0.0)]
+
+    let cap_ok = spawner.category_cap(.Monster) == 70u32
+
+    let too_close = spawner.evaluate_spawn(
+        mobs,
+        players.view_of(),
+        xb_mobs.SpawnCandidate {
+            kind: .Zombie,
+            pos: xb_math.BlockPos.new(8, -60, 0),
+            block_light: 0u8,
+            sky_light: 0u8,
+            is_night: true,
+            surface_solid: true,
+        },
+        rules,
+        2u8,
+    ) == .TooCloseToPlayer
+
+    let too_bright = spawner.evaluate_spawn(
+        mobs,
+        players.view_of(),
+        xb_mobs.SpawnCandidate {
+            kind: .Zombie,
+            pos: xb_math.BlockPos.new(40, -60, 0),
+            block_light: 7u8,
+            sky_light: 0u8,
+            is_night: true,
+            surface_solid: true,
+        },
+        rules,
+        2u8,
+    ) == .TooBright
+
+    let valid_opt = spawner.try_spawn(
+        mut mobs,
+        players.view_of(),
+        xb_mobs.SpawnCandidate {
+            kind: .Zombie,
+            pos: xb_math.BlockPos.new(40, -60, 0),
+            block_light: 0u8,
+            sky_light: 0u8,
+            is_night: true,
+            surface_solid: true,
+        },
+        rules,
+        2u8,
+    )
+
+    // Fill remaining monster cap to 70 and assert 71st spawn is rejected.
+    while mobs.count_in_category(.Monster) < 70u32 {
+        let _ = mobs.spawn_mob(.Zombie, 45.0, -60.0, 0.0)
+    }
+    let cap_rejected = spawner.evaluate_spawn(
+        mobs,
+        players.view_of(),
+        xb_mobs.SpawnCandidate {
+            kind: .Skeleton,
+            pos: xb_math.BlockPos.new(48, -60, 0),
+            block_light: 0u8,
+            sky_light: 0u8,
+            is_night: true,
+            surface_solid: true,
+        },
+        rules,
+        2u8,
+    ) == .MobCapReached
+
+    let ok = cap_ok && too_close && too_bright && valid_opt.is_some() && cap_rejected
+    (ok, "cap=70")
+}
+
+fn s8_case_perf_500_mobs_tick() -> (bool, f64, str) needs { std.sys.Clock } {
+    let w = s8_build_flat_world(-2, 2, -2, 2)
+    // Add scattered stone pillars/walls so active mobs navigate around real obstacles.
+    let gz: i32 = -12
+    while gz <= 12 {
+        if gz != 0 && gz != 1 && gz != -1 {
+            let _ = w.set_block_checked(xb_math.BlockPos.new(4, -60, gz), 1u32)
+            let _ = w.set_block_checked(xb_math.BlockPos.new(-4, -60, gz), 1u32)
+        }
+        gz += 1
+    }
+    let nav = s8_default_nav_table()
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(500, 0i64)
+    let mobs = xb_mobs.MobWorld.with_capacity(500)
+
+    for i in 0..500u64 {
+        let row = (i / 25u64).to_f64() - 10.0
+        let col = (i % 25u64).to_f64() - 12.0
+        let kind: xb_mobs.MobKind = match i % 5u64 {
+            0u64 => .Zombie,
+            1u64 => .Skeleton,
+            2u64 => .Creeper,
+            3u64 => .Villager,
+            _ => .Cow,
+        }
+        // Pack all 500 mobs inside [-12, 12] x [-10, 10] active radius around players.
+        let mx = col * 1.0 + 0.5
+        let mz = row * 1.0 + 0.5
+        let _ = mobs.spawn_mob(kind, mx, -60.0, mz)
+    }
+    let mob_count = mobs.len()
+    let players: Vec<xb_mobs.PlayerSnapshot> = [
+        xb_mobs.PlayerSnapshot.new(1u32, 0.5, -60.0, 0.5),
+        xb_mobs.PlayerSnapshot.new(2u32, 6.5, -60.0, -4.5),
+    ]
+
+    let ticks: u64 = 20u64
+    let timer = std.time.Timer.start()
+    for t in 1u64..=ticks {
+        let _ = xb_mobs.step_mobs_tick_with_nav(
+            mut mobs,
+            w,
+            nav,
+            players.view_of(),
+            false,
+            2u8,
+            rules,
+            loot_reg,
+            mut rng,
+            t,
+        )
+    }
+    let elapsed_ns = timer.elapsed_ns()
+    let mspt = elapsed_ns.to_f64() / 1000000.0 / ticks.to_f64()
+    let ok = mob_count == 500u64 && mspt >= 0.0 && mspt < 50.0
+    (ok, mspt, "ticks=$ticks mspt=${s8_fmt_fixed_3(mspt)}")
+}
+
+fn run_stage8(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let vanilla_dir: Option<str> = .None
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        if args[i] == "--vanilla-data" {
+            if i + 1 >= args.len() {
+                write_stderr_line("usage: xb_probe stage8 [--vanilla-data <path>]")
+                return 2u8
+            }
+            vanilla_dir = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            write_stderr_line("unknown option for stage8: ${args[i]}")
+            return 2u8
+        }
+    }
+
+    let (ok1, d1) = s8_case_astar_obstacles_doors()
+    let (ok2, d2) = s8_case_mob_ai_chase_attack()
+    let (ok3, d3) = s8_case_creeper_fuse_and_loot(vanilla_dir)
+    let (ok4, d4) = s8_case_villager_trade_restock()
+    let (ok5, d5) = s8_case_natural_spawn_mobcap()
+    let (ok6, mspt, d6) = s8_case_perf_500_mobs_tick()
+
+    let passed: u64 = 0u64
+    if ok1 { passed += 1u64 }
+    if ok2 { passed += 1u64 }
+    if ok3 { passed += 1u64 }
+    if ok4 { passed += 1u64 }
+    if ok5 { passed += 1u64 }
+    if ok6 { passed += 1u64 }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str(s8_case_line("astar_obstacles_doors", ok1, d1))
+    out.push_str(s8_case_line("mob_ai_chase_attack", ok2, d2))
+    out.push_str(s8_case_line("creeper_fuse_and_loot", ok3, d3))
+    out.push_str(s8_case_line("villager_trade_restock", ok4, d4))
+    out.push_str(s8_case_line("natural_spawn_mobcap", ok5, d5))
+    out.push_str(s8_case_line("perf_500_mobs_tick", ok6, d6))
+    out.push_str("perf_500_mobs mspt=${s8_fmt_fixed_3(mspt)} mobs=500\n")
+    out.push_str("stage8_summary passed=$passed total=6\n")
+    write_stdout(out.to_str() ?? "")
+    if passed == 6u64 { 0u8 } else { 1u8 }
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: worldgen --seed <seed> [--vanilla-data <path>]
+// ---------------------------------------------------------------------------
+
+fn wg_case_line(name: str, ok: bool, detail: str) -> str {
+    let ps = bool_str(ok)
+    if detail.is_empty() {
+        "worldgen_case name=$name pass=$ps\n"
+    } else {
+        "worldgen_case name=$name pass=$ps $detail\n"
+    }
+}
+
+fn wg_fmt_fixed_2(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = (av * 100.0 + 0.5).to_i64()
+    let whole = scaled / 100i64
+    let frac = scaled % 100i64
+    let sign = if neg && scaled > 0i64 { "-" } else { "" }
+    if frac < 10i64 {
+        "$sign$whole.0$frac"
+    } else {
+        "$sign$whole.$frac"
+    }
+}
+
+fn wg_clone_blocks(b: xb_worldgen.WorldgenBlocks) -> xb_worldgen.WorldgenBlocks {
+    xb_worldgen.WorldgenBlocks {
+        air: b.air,
+        stone: b.stone,
+        deepslate: b.deepslate,
+        bedrock: b.bedrock,
+        water: b.water,
+        lava: b.lava,
+        grass_block: b.grass_block,
+        dirt: b.dirt,
+        sand: b.sand,
+        sandstone: b.sandstone,
+        red_sand: b.red_sand,
+        gravel: b.gravel,
+        snow_block: b.snow_block,
+        ice: b.ice,
+        packed_ice: b.packed_ice,
+        netherrack: b.netherrack,
+        soul_sand: b.soul_sand,
+        soul_soil: b.soul_soil,
+        basalt: b.basalt,
+        blackstone: b.blackstone,
+        crimson_nylium: b.crimson_nylium,
+        warped_nylium: b.warped_nylium,
+        glowstone: b.glowstone,
+        end_stone: b.end_stone,
+        obsidian: b.obsidian,
+        oak_log: b.oak_log,
+        oak_leaves: b.oak_leaves,
+        birch_log: b.birch_log,
+        birch_leaves: b.birch_leaves,
+        spruce_log: b.spruce_log,
+        spruce_leaves: b.spruce_leaves,
+        coal_ore: b.coal_ore,
+        iron_ore: b.iron_ore,
+        copper_ore: b.copper_ore,
+        gold_ore: b.gold_ore,
+        redstone_ore: b.redstone_ore,
+        lapis_ore: b.lapis_ore,
+        diamond_ore: b.diamond_ore,
+        deepslate_diamond_ore: b.deepslate_diamond_ore,
+        ancient_debris: b.ancient_debris,
+        nether_quartz_ore: b.nether_quartz_ore,
+        cobblestone: b.cobblestone,
+        stone_bricks: b.stone_bricks,
+        oak_planks: b.oak_planks,
+        nether_bricks: b.nether_bricks,
+        purpur_block: b.purpur_block,
+        chest: b.chest,
+        spawner: b.spawner,
+        tuff_bricks: b.tuff_bricks,
+        sculk: b.sculk,
+    }
+}
+
+fn wg_case_noise_improved_perlin_blended(seed: i64) -> (bool, str) {
+    let r1 = xb_rng.XoroshiroRandom.new(seed)
+    let r2 = xb_rng.XoroshiroRandom.new(seed)
+    let imp1 = xb_worldgen_noise.ImprovedNoise.from_xoroshiro(mut r1)
+    let imp2 = xb_worldgen_noise.ImprovedNoise.from_xoroshiro(mut r2)
+    let imp_v1 = imp1.sample(12.34, 64.5, -23.75)
+    let imp_v2 = imp2.sample(12.34, 64.5, -23.75)
+    let fade_ok = xb_worldgen_noise.fade(0.0) == 0.0
+        && xb_worldgen_noise.fade(0.5) == 0.5
+        && xb_worldgen_noise.fade(1.0) == 1.0
+
+    let pr1 = xb_rng.RandomSource.xoroshiro(seed)
+    let pr2 = xb_rng.RandomSource.xoroshiro(seed)
+    let p1 = xb_worldgen_noise.PerlinNoise.create(mut pr1, -4, [1.0, 1.0, 2.0, 0.0, 1.0])
+    let p2 = xb_worldgen_noise.PerlinNoise.create(mut pr2, -4, [1.0, 1.0, 2.0, 0.0, 1.0])
+    let pv1 = p1.sample(16.25, 48.5, -9.75)
+    let pv2 = p2.sample(16.25, 48.5, -9.75)
+
+    let nr1 = xb_rng.RandomSource.xoroshiro(seed)
+    let nr2 = xb_rng.RandomSource.xoroshiro(seed)
+    let nn1 = xb_worldgen_noise.NormalNoise.create(mut nr1, -6, [1.0, 1.0, 1.0])
+    let nn2 = xb_worldgen_noise.NormalNoise.create(mut nr2, -6, [1.0, 1.0, 1.0])
+    let nv1 = nn1.sample(100.0, 32.0, -50.0)
+    let nv2 = nn2.sample(100.0, 32.0, -50.0)
+
+    let br1 = xb_rng.RandomSource.legacy(seed)
+    let br2 = xb_rng.RandomSource.legacy(seed)
+    let b1 = xb_worldgen_noise.BlendedNoise.create(mut br1, 0.25, 0.125, 80.0, 160.0, 8.0)
+    let b2 = xb_worldgen_noise.BlendedNoise.create(mut br2, 0.25, 0.125, 80.0, 160.0, 8.0)
+    let bv1 = b1.sample(16, 64, -24)
+    let bv2 = b2.sample(16, 64, -24)
+
+    let ei = xb_worldgen_noise.EndIslands.new(seed)
+    let ev = ei.sample(0, 0)
+
+    let ok = fade_ok
+        && imp_v1 == imp_v2 && std.f64.is_finite(imp_v1) && imp_v1.abs() <= 2.0
+        && pv1 == pv2 && std.f64.is_finite(pv1)
+        && nv1 == nv2 && std.f64.is_finite(nv1)
+        && bv1 == bv2 && std.f64.is_finite(bv1) && bv1.abs() < 10.0
+        && std.f64.is_finite(ev)
+    (ok, "fade=$fade_ok imp=${wg_fmt_fixed_2(imp_v1)} blended=${wg_fmt_fixed_2(bv1)}")
+}
+
+fn wg_case_overworld_chunk_determinism(
+    seed: i64,
+    blocks: xb_worldgen.WorldgenBlocks,
+) -> (bool, u64, str) {
+    let gen1 = xb_worldgen.WorldGenerator.new(seed, xb_worldgen.DimensionKind.Overworld, wg_clone_blocks(blocks))
+    let gen2 = xb_worldgen.WorldGenerator.new(seed, xb_worldgen.DimensionKind.Overworld, wg_clone_blocks(blocks))
+    let c0_a = xb_worldgen.generate_chunk(gen1, 0, 0)
+    let c0_b = xb_worldgen.generate_chunk(gen2, 0, 0)
+    let c1_a = xb_worldgen.generate_chunk(gen1, 1, -1)
+    let c1_b = xb_worldgen.generate_chunk(gen2, 1, -1)
+
+    let b = gen1.blocks
+    let bedrock_ok = true
+    let sky_ok = true
+    for lz in 0..16u64 {
+        for lx in 0..16u64 {
+            if c0_a.chunk.get_block(lx, -64, lz) != b.bedrock {
+                bedrock_ok = false
+            }
+            if c0_a.chunk.get_block(lx, 319, lz) != b.air {
+                sky_ok = false
+            }
+        }
+    }
+    let deepslate_count: u64 = 0u64
+    loop (wy: i32 = -50) {
+        if wy >= -8 { break }
+        for lz in 0..16u64 {
+            for lx in 0..16u64 {
+                if c0_a.chunk.get_block(lx, wy, lz) == b.deepslate {
+                    deepslate_count += 1u64
+                }
+            }
+        }
+        continue(wy + 1)
+    }
+    let det_ok = c0_a.fingerprint == c0_b.fingerprint
+        && c1_a.fingerprint == c1_b.fingerprint
+        && c0_a.fingerprint != c1_a.fingerprint
+        && c0_a.primary_biome == c0_b.primary_biome
+    let spawn_y = xb_worldgen.find_safe_spawn_y(gen1, 0, 0)
+    let ok = det_ok && bedrock_ok && sky_ok && deepslate_count > 500u64 && spawn_y >= xb_worldgen.OVERWORLD_SEA_LEVEL
+    let bname = xb_worldgen.biome_name_from_id(c0_a.primary_biome)
+    (ok, c0_a.fingerprint, "biome=$bname spawn_y=$spawn_y deepslate=$deepslate_count")
+}
+
+fn wg_case_nether_ceiling_lava(
+    seed: i64,
+    blocks: xb_worldgen.WorldgenBlocks,
+) -> (bool, u64, str) {
+    let gen = xb_worldgen.WorldGenerator.new(seed, xb_worldgen.DimensionKind.Nether, wg_clone_blocks(blocks))
+    let c_a = xb_worldgen.generate_chunk(gen, 0, 0)
+    let c_b = xb_worldgen.generate_chunk(gen, 0, 0)
+    let b = gen.blocks
+
+    let floor_ok = true
+    let ceiling_ok = true
+    for lz in 0..16u64 {
+        for lx in 0..16u64 {
+            if c_a.chunk.get_block(lx, 0, lz) != b.bedrock { floor_ok = false }
+            if c_a.chunk.get_block(lx, 127, lz) != b.bedrock { ceiling_ok = false }
+        }
+    }
+    let netherrack_count: u64 = 0u64
+    loop (wy: i32 = 5) {
+        if wy >= 122 { break }
+        for lz in 0..16u64 {
+            for lx in 0..16u64 {
+                if c_a.chunk.get_block(lx, wy, lz) == b.netherrack {
+                    netherrack_count += 1u64
+                }
+            }
+        }
+        continue(wy + 1)
+    }
+    let saw_lava = false
+    loop (cz: i32 = -2) {
+        if cz > 2 || saw_lava { break }
+        loop (cx: i32 = -2) {
+            if cx > 2 || saw_lava { break }
+            let nc = if cx == 0 && cz == 0 {
+                xb_worldgen.generate_chunk(gen, 0, 0)
+            } else {
+                xb_worldgen.generate_chunk(gen, cx, cz)
+            }
+            loop (wy: i32 = 10) {
+                if wy >= xb_worldgen.NETHER_LAVA_LEVEL { break }
+                for lz in 0..16u64 {
+                    for lx in 0..16u64 {
+                        if nc.chunk.get_block(lx, wy, lz) == b.lava {
+                            saw_lava = true
+                        }
+                    }
+                }
+                continue(wy + 1)
+            }
+            continue(cx + 1)
+        }
+        continue(cz + 1)
+    }
+    let ok = (c_a.fingerprint == c_b.fingerprint) && floor_ok && ceiling_ok && netherrack_count > 500u64 && saw_lava
+    (ok, c_a.fingerprint, "netherrack=$netherrack_count lava=$saw_lava")
+}
+
+fn wg_case_end_islands_pillars(
+    seed: i64,
+    blocks: xb_worldgen.WorldgenBlocks,
+) -> (bool, u64, str) {
+    let gen = xb_worldgen.WorldGenerator.new(seed, xb_worldgen.DimensionKind.TheEnd, wg_clone_blocks(blocks))
+    let b = gen.blocks
+    let center = xb_worldgen.generate_chunk(gen, 0, 0)
+    let end_stone_count: u64 = 0u64
+    loop (wy: i32 = 20) {
+        if wy >= 80 { break }
+        if center.chunk.get_block(0, wy, 0) == b.end_stone {
+            end_stone_count += 1u64
+        }
+        continue(wy + 1)
+    }
+    let pillars = xb_worldgen.end_obsidian_pillars(seed)
+    let pillars_ok = pillars.len() == 10u64
+    let pillar_obs_ok = false
+    if pillars_ok {
+        let p0 = pillars[0]
+        let d2 = p0.x * p0.x + p0.z * p0.z
+        if d2 >= 42 * 42 && d2 <= 44 * 44 {
+            let pchunk = xb_worldgen.generate_chunk(gen, p0.x >> 4, p0.z >> 4)
+            let plx = (p0.x & 15).to_u64()
+            let plz = (p0.z & 15).to_u64()
+            pillar_obs_ok = pchunk.chunk.get_block(plx, 70, plz) == b.obsidian
+        }
+    }
+    let void_c = xb_worldgen.generate_chunk(gen, 12, 0)
+    let void_ok = true
+    for si in 0..void_c.chunk.sections.len() {
+        if !void_c.chunk.sections[si].has_only_air() {
+            void_ok = false
+        }
+    }
+    let ok = end_stone_count > 0u64 && pillars_ok && pillar_obs_ok && void_ok
+    (ok, center.fingerprint, "pillars=${pillars.len()} end_stone=$end_stone_count void_ok=$void_ok")
+}
+
+fn wg_case_biomes_and_structures(
+    seed: i64,
+    blocks: xb_worldgen.WorldgenBlocks,
+) -> (bool, str) {
+    let ow = xb_worldgen.WorldGenerator.new(seed, xb_worldgen.DimensionKind.Overworld, wg_clone_blocks(blocks))
+    let seen_biomes: Set<u32> = Set.new()
+    for gz in 0..6 {
+        for gx in 0..6 {
+            let cx = gx.to_i32() * 16 - 48
+            let cz = gz.to_i32() * 16 - 48
+            let bname = xb_worldgen_noise.sample_biome(ow.sampler, ow.router, cx * 4, 16, cz * 4)
+            let _ = seen_biomes.insert(xb_worldgen.biome_id_from_name(bname))
+        }
+    }
+    let v1 = xb_worldgen.locate_nearest_structure(seed, xb_worldgen.DimensionKind.Overworld, xb_worldgen.StructureKind.Village, 0, 0, 64)
+    let v2 = xb_worldgen.locate_nearest_structure(seed, xb_worldgen.DimensionKind.Overworld, xb_worldgen.StructureKind.Village, 0, 0, 64)
+    let sh = xb_worldgen.locate_nearest_structure(seed, xb_worldgen.DimensionKind.Overworld, xb_worldgen.StructureKind.Stronghold, 0, 0, 64)
+    let nf = xb_worldgen.locate_nearest_structure(seed, xb_worldgen.DimensionKind.Nether, xb_worldgen.StructureKind.NetherFortress, 0, 0, 64)
+    let ec = xb_worldgen.locate_nearest_structure(seed, xb_worldgen.DimensionKind.TheEnd, xb_worldgen.StructureKind.EndCity, 0, 0, 128)
+
+    let village_stamped = false
+    if v1 is .Some(vp) {
+        let vc = xb_worldgen.generate_chunk(ow, vp.x, vp.z)
+        village_stamped = vc.structures.contains(xb_worldgen.StructureKind.Village) && vc.chest_markers.len() > 0u64
+    }
+    let ok = seen_biomes.len() >= 3u64
+        && v1 == v2 && v1.is_some() && village_stamped
+        && sh.is_some() && nf.is_some() && ec.is_some()
+    (ok, "biomes=${seen_biomes.len()} village_stamped=$village_stamped")
+}
+
+fn wg_case_bounded_gen_throughput(
+    seed: i64,
+    blocks: xb_worldgen.WorldgenBlocks,
+) -> (bool, str) needs { std.sys.Clock } {
+    let gen = xb_worldgen.WorldGenerator.new(seed, xb_worldgen.DimensionKind.Overworld, wg_clone_blocks(blocks))
+    let sched = xb_worldgen.ChunkGenScheduler.new(2u64)
+    let focus = xb_math.ChunkPos.new(0, 0)
+    sched.enqueue(xb_math.ChunkPos.new(3, 3))
+    sched.enqueue(xb_math.ChunkPos.new(1, 0))
+    sched.enqueue(xb_math.ChunkPos.new(0, 0))
+    sched.enqueue(xb_math.ChunkPos.new(1, 0))
+    sched.enqueue(xb_math.ChunkPos.new(0, 1))
+    sched.enqueue(xb_math.ChunkPos.new(2, 0))
+    sched.enqueue(xb_math.ChunkPos.new(0, 2))
+    let queued = sched.pending_count()
+
+    let timer = std.time.Timer.start()
+    let b1 = sched.step(gen, focus)
+    let b2 = sched.step(gen, focus)
+    let b3 = sched.step(gen, focus)
+    let elapsed_ms = timer.elapsed_ns().to_f64() / 1_000_000.0
+
+    let order_ok = b1.len() == 2u64
+        && b1[0].chunk.pos == xb_math.ChunkPos.new(0, 0)
+        && b1[1].chunk.pos == xb_math.ChunkPos.new(0, 1)
+        && b2.len() == 2u64
+        && b3.len() == 2u64
+        && sched.pending_count() == 0u64
+    let fp_ok = b1[0].fingerprint != 0u64 && b2[0].fingerprint != 0u64 && b3[0].fingerprint != 0u64
+    let ok = queued == 6u64 && order_ok && fp_ok && elapsed_ms >= 0.0
+    (ok, "chunks=6 max_per_tick=2 ms=${wg_fmt_fixed_2(elapsed_ms)}")
+}
+
+fn run_worldgen(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let seed: Option<i64> = .None
+    let vanilla_dir: Option<str> = .None
+    let i: u64 = 0u64
+    loop {
+        if i >= args.len() { break }
+        if args[i] == "--seed" {
+            if i + 1 >= args.len() {
+                write_stderr_line("usage: xb_probe worldgen --seed <seed> [--vanilla-data <path>]")
+                return 2u8
+            }
+            let parsed = try {
+                std.num.parse_i64(args[i + 1])?
+            } catch {
+                std.Malformed { .. } => {
+                    write_stderr_line("invalid --seed value: ${args[i + 1]}")
+                    return 2u8
+                },
+                std.Overflow { .. } => {
+                    write_stderr_line("seed out of range: ${args[i + 1]}")
+                    return 2u8
+                },
+            }
+            seed = .Some(parsed)
+            i += 2
+        } else if args[i] == "--vanilla-data" {
+            if i + 1 >= args.len() {
+                write_stderr_line("usage: xb_probe worldgen --seed <seed> [--vanilla-data <path>]")
+                return 2u8
+            }
+            vanilla_dir = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            write_stderr_line("unknown option for worldgen: ${args[i]}")
+            return 2u8
+        }
+    }
+    let seed_val = seed ?? 424242i64
+
+    let blocks = xb_worldgen.WorldgenBlocks.default_fallback()
+    if vanilla_dir is .Some(dir) {
+        let vd_opt: Option<xb_data.VanillaData> = try {
+            .Some(xb_data.VanillaData.load(dir)?)
+        } catch {
+            err => {
+                write_stderr_line("error: failed to load vanilla-data from $dir: ${std.text.show(err)}")
+                .None
+            },
+        }
+        let .Some(vd) = vd_opt else {
+            return 1u8
+        }
+        blocks = xb_worldgen.WorldgenBlocks.from_registry(vd.blocks)
+    }
+
+    let (ok1, d1) = wg_case_noise_improved_perlin_blended(seed_val)
+    let (ok2, ow_fp, d2) = wg_case_overworld_chunk_determinism(seed_val, blocks)
+    let (ok3, nether_fp, d3) = wg_case_nether_ceiling_lava(seed_val, blocks)
+    let (ok4, end_fp, d4) = wg_case_end_islands_pillars(seed_val, blocks)
+    let (ok5, d5) = wg_case_biomes_and_structures(seed_val, blocks)
+    let (ok6, d6) = wg_case_bounded_gen_throughput(seed_val, blocks)
+
+    let passed: u64 = 0u64
+    if ok1 { passed += 1u64 }
+    if ok2 { passed += 1u64 }
+    if ok3 { passed += 1u64 }
+    if ok4 { passed += 1u64 }
+    if ok5 { passed += 1u64 }
+    if ok6 { passed += 1u64 }
+
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str(wg_case_line("noise_improved_perlin_blended", ok1, d1))
+    out.push_str(wg_case_line("overworld_chunk_determinism", ok2, d2))
+    out.push_str(wg_case_line("nether_ceiling_lava", ok3, d3))
+    out.push_str(wg_case_line("end_islands_pillars", ok4, d4))
+    out.push_str(wg_case_line("biomes_and_structures", ok5, d5))
+    out.push_str(wg_case_line("bounded_gen_throughput", ok6, d6))
+    out.push_str("worldgen_fingerprint dim=overworld seed=$seed_val hash=${fmt_hex_u64(ow_fp)}\n")
+    out.push_str("worldgen_fingerprint dim=nether seed=$seed_val hash=${fmt_hex_u64(nether_fp)}\n")
+    out.push_str("worldgen_fingerprint dim=the_end seed=$seed_val hash=${fmt_hex_u64(end_fp)}\n")
+    out.push_str("worldgen_summary passed=$passed total=6\n")
+    write_stdout(out.to_str() ?? "")
+    if passed == 6u64 { 0u8 } else { 1u8 }
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: stage10 [--vanilla-data <path>]
+// ---------------------------------------------------------------------------
+
+fn s10_probe_case_line(name: str, ok: bool, detail: str) -> str {
+    let flag = if ok { "true" } else { "false" }
+    if detail.is_empty() {
+        "stage10_case name=$name pass=$flag\n"
+    } else {
+        "stage10_case name=$name pass=$flag $detail\n"
+    }
+}
+
+fn s10_probe_nether_portal_8to1_link() -> (bool, str) {
+    let border = xb_rules.WorldBorder.default()
+    let (nx, nz) = xb_survival.scale_nether_coords(80.0, -64.0, .Overworld, .Nether, border)
+    let (ox, oz) = xb_survival.scale_nether_coords(nx, nz, .Nether, .Overworld, border)
+    let scale_ok = (nx - 10.0).abs() < 1.0e-6 && (nz + 8.0).abs() < 1.0e-6
+        && (ox - 80.0).abs() < 1.0e-6 && (oz + 64.0).abs() < 1.0e-6
+
+    let nether_world = xb_world_core.WorldMap.new()
+    let obs = 49u32
+    let portal = 90u32
+    let dest1 = xb_survival.find_or_create_nether_portal(
+        mut nether_world,
+        10,
+        64,
+        -8,
+        xb_survival.NETHER_PORTAL_SEARCH_RADIUS_NETHER,
+        obs,
+        portal,
+        0u32,
+    )
+    let dest2 = xb_survival.find_or_create_nether_portal(
+        mut nether_world,
+        12,
+        64,
+        -8,
+        xb_survival.NETHER_PORTAL_SEARCH_RADIUS_NETHER,
+        obs,
+        portal,
+        0u32,
+    )
+    // A created Nether portal spans 2 interior blocks along X (`dest1.x` and `dest1.x + 1`),
+    // so searching from `12` links to the nearest portal block (`11`, on the same portal).
+    let link_ok = dest1.created_new && !dest2.created_new
+        && (dest2.x == dest1.x || dest2.x == dest1.x + 1)
+        && dest2.y == dest1.y && dest2.z == dest1.z
+    (scale_ok && link_ok, "scale=8 linked=${dest2.x},${dest2.y},${dest2.z}")
+}
+
+fn s10_probe_end_portal_platform() -> (bool, str) {
+    let end_world = xb_world_core.WorldMap.new()
+    let obs = 49u32
+    let landing = xb_survival.build_end_obsidian_platform(mut end_world, obs, 0u32)
+    let pos_ok = landing.x == xb_survival.END_PLATFORM_X
+        && landing.y == xb_survival.END_PLATFORM_Y
+        && landing.z == xb_survival.END_PLATFORM_Z
+    let floor_ok = end_world.get_block(xb_math.BlockPos.new(100, 48, 0)) == obs
+        && end_world.get_block(xb_math.BlockPos.new(98, 48, -2)) == obs
+        && end_world.get_block(xb_math.BlockPos.new(102, 48, 2)) == obs
+    let air_ok = end_world.get_block(xb_math.BlockPos.new(100, 49, 0)) == 0u32
+        && end_world.get_block(xb_math.BlockPos.new(100, 51, 0)) == 0u32
+    (pos_ok && floor_ok && air_ok, "platform=${landing.x},${landing.y},${landing.z}")
+}
+
+fn s10_probe_explosion_raycast_knockback() -> (bool, str) {
+    let world = xb_world_core.WorldMap.new()
+    let sem = xb_blocks.BlockSemanticsTable.default_fallback()
+    let fluids = xb_fluids.FluidTable.symbolic_default()
+    let spec_flat = xb_world_core.FlatSpec.classic_overworld(sem.ids.bedrock, sem.ids.dirt, sem.ids.grass_block, 1u32)
+    let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(0, 0), spec_flat)
+    let target = xb_survival.ExplosionEntityTarget {
+        entity_id: 7u32,
+        aabb: xb_math.Aabb.new(2.7, -60.0, 0.0, 3.3, -58.2, 0.6),
+        eye_y: -58.38,
+        armor: xb_combat.ArmorProfile.empty(),
+    }
+    let exp_spec = xb_survival.ExplosionSpec {
+        center_x: 0.5,
+        center_y: -59.5,
+        center_z: 0.5,
+        power: 4.0f32,
+        source_entity_id: 0u32,
+        causes_fire: false,
+        break_blocks: true,
+        drop_all_blocks: false,
+    }
+    let rng = xb_rng.LegacyRandom.new(12345i64)
+    let res = xb_survival.resolve_explosion(mut world, exp_spec, sem, fluids, [target], 51u32, mut rng)
+    let destroyed = res.broken_blocks.len()
+    let kb_ok = !res.entity_hits.is_empty() && res.entity_hits[0].mitigated_damage > 0.0f32
+        && res.entity_hits[0].knockback.x > 0.0
+    (destroyed > 0 && kb_ok, "destroyed=$destroyed hits=${res.entity_hits.len()}")
+}
+
+fn s10_probe_fishing_open_water_loot(vanilla_dir: Option<str>) -> (bool, str) needs { std.sys.Fs } {
+    let fluids = xb_fluids.FluidTable.symbolic_default()
+    let water = fluids.water_state_for_level(0u8)
+    let world = xb_world_core.WorldMap.new()
+    let _ = world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), 0, 16, 0u32)
+    for dx in 0..5 {
+        for dz in 0..5 {
+            let x = dx.to_i32() + 2
+            let z = dz.to_i32() + 2
+            let _ = world.set_block(xb_math.BlockPos.new(x, 60, z), water)
+            let _ = world.set_block(xb_math.BlockPos.new(x, 61, z), water)
+        }
+    }
+    let open = xb_survival.check_open_water(world, 4, 62, 4, fluids)
+    let loot_reg = match vanilla_dir {
+        .Some(dir) => {
+            let loaded = xb_loot.LootTableRegistry.load_from_vanilla_data(dir)
+            if loaded.len() > 0u64 { loaded } else { xb_loot.LootTableRegistry.default_builtin() }
+        },
+        .None => xb_loot.LootTableRegistry.default_builtin(),
+    }
+    let bobber = xb_survival.FishingBobber.new(1u32, 1u32, 4.5, 62.0, 4.5, open, 1u8, 1u8)
+    bobber.hooked = true
+    let rng = xb_loot.LootRandom.new(999i64, 0i64)
+    let catch = xb_survival.reel_in_bobber(bobber, loot_reg, .None, mut rng)
+    (open && catch.caught && !catch.items.is_empty(), "open_water=$open items=${catch.items.len()}")
+}
+
+fn s10_probe_map_state_dirty_rect() -> (bool, str) {
+    let m = xb_survival.MapState.new(1u32, 0, 0, 0u8, .Overworld)
+    let _ = m.set_pixel(10u8, 20u8, 4u8)
+    let _ = m.set_pixel(13u8, 23u8, 8u8)
+    let patch_opt = m.consume_dirty_patch()
+    let second_opt = m.consume_dirty_patch()
+    match patch_opt {
+        .Some(p) => {
+            let ok = p.min_x == 10u8 && p.min_z == 20u8
+                && p.width == 4u8 && p.height == 4u8
+                && p.pixels.len() == 16 && second_opt.is_none()
+            (ok, "dirty_px=${p.pixels.len()}")
+        },
+        .None => (false, "dirty_px=0"),
+    }
+}
+
+fn s10_probe_raid_waves_and_trial_vault(vanilla_dir: Option<str>) -> (bool, str) needs { std.sys.Fs } {
+    let raid = xb_survival.RaidState.start(1u32, xb_math.BlockPos.new(0, 64, 0), 2u8, 1u8)
+    let next_eid: u32 = 100u32
+    let w1 = raid.spawn_next_wave(mut next_eid)
+    let raid_ok = raid.current_wave == 1u8 && raid.total_waves == 5u8 && !w1.is_empty() && !raid.raiders_alive.is_empty()
+
+    let loot_reg = match vanilla_dir {
+        .Some(dir) => {
+            let loaded = xb_loot.LootTableRegistry.load_from_vanilla_data(dir)
+            if loaded.len() > 0u64 { loaded } else { xb_loot.LootTableRegistry.default_builtin() }
+        },
+        .None => xb_loot.LootTableRegistry.default_builtin(),
+    }
+    let sp = xb_survival.TrialSpawnerState.new(xb_math.BlockPos.new(4, 64, 4), 2u32, false)
+    let spawned = sp.activate_with_players([1u32], false)
+    let vault = xb_survival.VaultState.new(xb_math.BlockPos.new(6, 64, 4), false)
+    let rng = xb_loot.LootRandom.new(777i64, 0i64)
+    let r1 = xb_survival.try_unlock_vault(mut vault, 1u32, true, loot_reg, .None, mut rng)
+    let r2 = xb_survival.try_unlock_vault(mut vault, 1u32, true, loot_reg, .None, mut rng)
+    let vault_ok = spawned == 2u32 && (r1 is .Unlocked(_)) && (r2 is .AlreadyRewarded)
+    (raid_ok && vault_ok, "waves=${raid.total_waves} raiders=${raid.raiders_alive.len()}")
+}
+
+fn run_stage10(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let vanilla_dir: Option<str> = .None
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        if args[i] == "--vanilla-data" {
+            if i + 1 >= args.len() {
+                write_stderr_line("usage: xb_probe stage10 [--vanilla-data <path>]")
+                return 2u8
+            }
+            vanilla_dir = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            write_stderr_line("unknown option for stage10: ${args[i]}")
+            return 2u8
+        }
+    }
+
+    let (ok1, d1) = s10_probe_nether_portal_8to1_link()
+    let (ok2, d2) = s10_probe_end_portal_platform()
+    let (ok3, d3) = s10_probe_explosion_raycast_knockback()
+    let (ok4, d4) = s10_probe_fishing_open_water_loot(vanilla_dir)
+    let (ok5, d5) = s10_probe_map_state_dirty_rect()
+    let (ok6, d6) = s10_probe_raid_waves_and_trial_vault(vanilla_dir)
+
+    let passed: u64 = 0u64
+    if ok1 { passed += 1u64 }
+    if ok2 { passed += 1u64 }
+    if ok3 { passed += 1u64 }
+    if ok4 { passed += 1u64 }
+    if ok5 { passed += 1u64 }
+    if ok6 { passed += 1u64 }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str(s10_probe_case_line("nether_portal_8to1_link", ok1, d1))
+    out.push_str(s10_probe_case_line("end_portal_platform", ok2, d2))
+    out.push_str(s10_probe_case_line("explosion_raycast_knockback", ok3, d3))
+    out.push_str(s10_probe_case_line("fishing_open_water_loot", ok4, d4))
+    out.push_str(s10_probe_case_line("map_state_dirty_rect", ok5, d5))
+    out.push_str(s10_probe_case_line("raid_waves_and_trial_vault", ok6, d6))
+    out.push_str("stage10_summary passed=$passed total=6\n")
+    write_stdout(out.to_str() ?? "")
+    if passed == 6u64 { 0u8 } else { 1u8 }
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoint & dispatch
+// ---------------------------------------------------------------------------
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() {
+        write_stderr_line("usage: xb_probe <version|math|rng-trace|nbt|data|light|pvp|stage6|stage7|stage8|stage10|worldgen> ...")
+        return 2u8
+    }
+    let cmd = args[0]
+    let rest = args[1..args.len()]
+    if cmd == "version" {
+        write_stdout("$PROBE_VERSION\n")
+        0u8
+    } else if cmd == "math" {
+        run_math(rest)
+    } else if cmd == "rng-trace" {
+        run_rng_trace(rest)
+    } else if cmd == "nbt" {
+        run_nbt(rest)
+    } else if cmd == "data" {
+        run_data(rest)
+    } else if cmd == "light" {
+        if rest.len() == 3 {
+            run_oracle_light_v2(rest)
+        } else {
+            run_light(rest)
+        }
+    } else if cmd == "place" {
+        run_oracle_place(rest)
+    } else if cmd == "pvp" {
+        subcmd_pvp(rest)
+    } else if cmd == "stage6" {
+        run_stage6(rest)
+    } else if cmd == "stage7" {
+        run_stage7(rest)
+    } else if cmd == "stage10" {
+        run_stage10(rest)
+    } else if cmd == "combat" {
+        run_oracle_combat(rest)
+    } else if cmd == "durability" {
+        run_oracle_durability(rest)
+    } else if cmd == "deathmsg" {
+        run_oracle_deathmsg(rest)
+    } else if cmd == "menu_click" {
+        run_oracle_menu_click(rest)
+    } else if cmd == "recipe" {
+        run_oracle_recipe(rest)
+    } else if cmd == "usetiming" {
+        run_oracle_usetiming(rest)
+    } else if cmd == "effect" {
+        run_oracle_effect(rest)
+    } else if cmd == "fall" {
+        run_oracle_fall(rest)
+    } else if cmd == "dig" {
+        run_oracle_dig(rest)
+    } else if cmd == "projectile" {
+        run_oracle_projectile(rest)
+    } else if cmd == "xp" {
+        run_oracle_xp(rest)
+    } else if cmd == "border" {
+        run_oracle_border(rest)
+    } else if cmd == "weather" {
+        run_oracle_weather(rest)
+    } else if cmd == "block_update" {
+        run_oracle_block_update(rest)
+    } else if cmd == "brew" {
+        run_oracle_brew(rest)
+    } else if cmd == "enchant" {
+        run_oracle_enchant(rest)
+    } else if cmd == "item" {
+        run_oracle_item(rest)
+    } else if cmd == "loot" {
+        run_oracle_loot(rest)
+    } else if cmd == "explosion" {
+        run_oracle_explosion(rest)
+    } else if cmd == "splash" {
+        run_oracle_splash(rest)
+    } else if cmd == "portal" {
+        run_oracle_portal(rest)
+    } else if cmd == "move" {
+        run_oracle_move(rest)
+    } else if cmd == "entity_move" {
+        run_oracle_entity_move(rest)
+    } else if cmd == "entity_sync" {
+        run_oracle_entity_sync(rest)
+    } else if cmd == "despawn" {
+        run_oracle_despawn(rest)
+    } else if cmd == "waypoint" {
+        run_oracle_waypoint(rest)
+    } else if cmd == "mob_combat" {
+        run_oracle_mob_combat(rest)
+    } else if cmd == "targeting" {
+        run_oracle_targeting(rest)
+    } else if cmd == "spawner" {
+        run_oracle_spawner(rest)
+    } else if cmd == "path" {
+        run_oracle_path(rest)
+    } else if cmd == "follow" {
+        run_oracle_follow(rest)
+    } else if cmd == "spawn" {
+        run_oracle_spawn(rest)
+    } else if cmd == "spawn-geometry" {
+        run_oracle_spawn_geometry(rest)
+    } else if cmd == "command_parse" {
+        run_oracle_command_parse(rest)
+    } else if cmd == "command_exec" {
+        run_oracle_command_exec(rest)
+    } else {
+        write_stderr_line("unknown command: $cmd")
+        2u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if !args.is_empty() && args[0] == "stage8" {
+            run_stage8(args[1..args.len()])
+        } else if !args.is_empty() && args[0] == "worldgen" {
+            run_worldgen(args[1..args.len()])
+        } else {
+            run_cli(args.view_of())
+        }
+    }
+}

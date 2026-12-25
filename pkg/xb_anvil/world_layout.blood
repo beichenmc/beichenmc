@@ -1,0 +1,294 @@
+/// Vanilla 26.4.1 world directory layout (`dimensions/minecraft/<dim>`) with
+/// legacy flat-layout detection and generic SavedData file helpers.
+namespace xb_anvil
+
+pub const DIMENSIONS_REL: str = "dimensions/minecraft"
+pub const OVERWORLD_DIM_REL: str = "dimensions/minecraft/overworld"
+pub const NETHER_DIM_REL: str = "dimensions/minecraft/the_nether"
+pub const THE_END_DIM_REL: str = "dimensions/minecraft/the_end"
+
+/// Resolved directories for one dimension.
+pub struct DimensionDirs {
+    pub name: str,
+    pub dir: str,
+    pub region_dir: str,
+    pub entities_dir: str,
+    pub poi_dir: str,
+    pub data_dir: str,
+}
+
+priv fn make_dim_dirs(name: str, dir: str) -> DimensionDirs {
+    let region_dir = std.path.join(dir, "region")
+    let entities_dir = std.path.join(dir, "entities")
+    let poi_dir = std.path.join(dir, "poi")
+    let data_parent = std.path.join(dir, "data")
+    let data_dir = std.path.join(data_parent, "minecraft")
+    DimensionDirs {
+        name: name.clone(),
+        dir: dir.clone(),
+        region_dir,
+        entities_dir,
+        poi_dir,
+        data_dir,
+    }
+}
+
+/// Resolved vanilla 26.4.1 (or legacy flat) world layout.
+pub struct WorldLayout {
+    pub root_dir: str,
+    pub legacy_flat: bool,
+    pub overworld: DimensionDirs,
+    pub nether: DimensionDirs,
+    pub the_end: DimensionDirs,
+    pub shared_data_dir: str,
+    pub players_data_dir: str,
+    pub players_advancements_dir: str,
+    pub players_stats_dir: str,
+}
+
+/// Resolves the world layout. Vanilla layout is the default; the legacy flat
+/// layout is used only when `<root>/region` exists and `<root>/dimensions` does not.
+pub fn WorldLayout.resolve(root_dir: str) -> WorldLayout needs { std.sys.Fs } fails { AnvilError } {
+    let flat_region = file_exists(std.path.join(root_dir, "region"))?
+    let has_dimensions = file_exists(std.path.join(root_dir, "dimensions"))?
+    let legacy_flat = flat_region && !has_dimensions
+
+    let overworld_dir = if legacy_flat {
+        root_dir.clone()
+    } else {
+        std.path.join(root_dir, OVERWORLD_DIM_REL)
+    }
+    let nether_dir = if legacy_flat {
+        root_dir.clone()
+    } else {
+        std.path.join(root_dir, NETHER_DIM_REL)
+    }
+    let end_dir = if legacy_flat {
+        root_dir.clone()
+    } else {
+        std.path.join(root_dir, THE_END_DIM_REL)
+    }
+
+    let shared_data_dir = std.path.join(root_dir, "data/minecraft")
+    let players_dir = std.path.join(root_dir, "players")
+    let players_data_dir = std.path.join(players_dir, "data")
+    let players_advancements_dir = std.path.join(players_dir, "advancements")
+    let players_stats_dir = std.path.join(players_dir, "stats")
+
+    WorldLayout {
+        root_dir: root_dir.clone(),
+        legacy_flat,
+        overworld: make_dim_dirs("minecraft:overworld", overworld_dir),
+        nether: make_dim_dirs("minecraft:the_nether", nether_dir),
+        the_end: make_dim_dirs("minecraft:the_end", end_dir),
+        shared_data_dir,
+        players_data_dir,
+        players_advancements_dir,
+        players_stats_dir,
+    }
+}
+
+/// Returns the resolved directory set for a dimension code (`0` overworld,
+/// `1` nether, `2` the_end).
+priv fn clone_dim_dirs(d: DimensionDirs) -> DimensionDirs {
+    DimensionDirs {
+        name: d.name.clone(),
+        dir: d.dir.clone(),
+        region_dir: d.region_dir.clone(),
+        entities_dir: d.entities_dir.clone(),
+        poi_dir: d.poi_dir.clone(),
+        data_dir: d.data_dir.clone(),
+    }
+}
+
+pub fn WorldLayout.dim_dirs(layout: WorldLayout, dim_code: u8) -> DimensionDirs {
+    if dim_code == 1u8 {
+        clone_dim_dirs(layout.nether)
+    } else if dim_code == 2u8 {
+        clone_dim_dirs(layout.the_end)
+    } else {
+        clone_dim_dirs(layout.overworld)
+    }
+}
+
+priv fn ensure_dim_dirs(d: DimensionDirs) needs { std.sys.Fs } fails { AnvilError } {
+    ensure_dir_all(d.dir)?
+    ensure_dir_all(d.region_dir)?
+    ensure_dir_all(d.entities_dir)?
+    ensure_dir_all(d.poi_dir)?
+    ensure_dir_all(d.data_dir)?
+}
+
+/// Creates every directory a world needs for its resolved layout.
+pub fn WorldLayout.ensure_dirs(layout: WorldLayout) needs { std.sys.Fs } fails { AnvilError } {
+    ensure_dir_all(layout.root_dir)?
+    ensure_dim_dirs(layout.overworld)?
+    ensure_dim_dirs(layout.nether)?
+    ensure_dim_dirs(layout.the_end)?
+    ensure_dir_all(layout.shared_data_dir)?
+    ensure_dir_all(layout.players_data_dir)?
+    ensure_dir_all(layout.players_advancements_dir)?
+    ensure_dir_all(layout.players_stats_dir)?
+}
+
+/// Reads a gzip/zlib/raw named NBT file; `.None` when missing or undecodable.
+pub fn read_named_root_file(path: str) -> Option<xb_nbt.NamedNbt> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return .None }
+    if !exists {
+        return .None
+    }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    let named = xb_nbt.decode_named_auto(bytes.view_of()) catch { xb_nbt.NbtError.UnexpectedEof
+    | xb_nbt.NbtError.InvalidTagId(_)
+    | xb_nbt.NbtError.InvalidMutf8(_)
+    | xb_nbt.NbtError.StringTooLong(_)
+    | xb_nbt.NbtError.RootNotCompound
+    | xb_nbt.NbtError.ListMissingType
+    | xb_nbt.NbtError.NegativeListLength(_)
+    | xb_nbt.NbtError.NegativeArrayLength(_)
+    | xb_nbt.NbtError.QuotaExceeded { .. }
+    | xb_nbt.NbtError.DepthExceeded(_)
+    | xb_nbt.NbtError.InflateError(_)
+    | xb_nbt.NbtError.SnbtError { .. } => return .None }
+    .Some(move named)
+}
+
+/// Atomically writes a gzip-compressed named NBT root to `path`.
+pub fn write_named_gzip_atomic(
+    path: str,
+    root_name: str,
+    root: xb_nbt.NbtCompound,
+) needs { std.sys.Fs } fails { AnvilError } {
+    let gz = xb_nbt.encode_named_gzip(root_name, root) catch {
+        err => { fail .Nbt(err) }
+    }
+    atomic_write_file(path, move gz)?
+}
+
+/// Reads a SavedData file at `path` and returns its `data` compound (or the
+/// root compound for a legacy unwrapped file).
+pub fn read_saved_data_file(path: str) -> Option<xb_nbt.NbtCompound> needs { std.sys.Fs } {
+    let .Some(named) = read_named_root_file(path) else { return .None }
+    let root = named.root
+    if root.get_compound("data") is .Some(d) {
+        return .Some(d)
+    }
+    .Some(root)
+}
+
+/// Writes a SavedData file at `path` as `{data: <data>, DataVersion: <version>}`.
+pub fn write_saved_data_file(
+    path: str,
+    move data: xb_nbt.NbtCompound,
+    data_version: i32,
+) needs { std.sys.Fs } fails { AnvilError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            ensure_dir_all(parent)?
+        }
+    }
+    let root = xb_nbt.NbtCompound.new()
+    root.put_compound("data", data)
+    root.put_int("DataVersion", data_version)
+    write_named_gzip_atomic(path, "", root)?
+}
+
+/// Read-modify-writes a SavedData file at `path`: keys in `overlay` replace
+/// same-named keys, every other key in the existing `data` compound survives
+/// with its original NBT type and value.
+pub fn write_saved_data_file_merged(
+    path: str,
+    overlay: xb_nbt.NbtCompound,
+    data_version: i32,
+) needs { std.sys.Fs } fails { AnvilError } {
+    let data = match read_saved_data_file(path) {
+        .Some(existing) => existing,
+        .None => {
+            if file_exists(path)? {
+                std.sys.Fs.rename(path, "${path}.corrupt") catch {
+                    err => { fail .Io(std.text.show(err)) }
+                }
+            }
+            xb_nbt.NbtCompound.new()
+        },
+    }
+    let keys = overlay.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if overlay.get_cloned(k) is .Some(tag) {
+            data.insert(k.clone(), move tag)
+        }
+    }
+    write_saved_data_file(path, move data, data_version)?
+}
+
+/// Reads a SavedData file under `root_dir` at `rel_path`.
+pub fn read_saved_data(root_dir: str, rel_path: str) -> Option<xb_nbt.NbtCompound> needs { std.sys.Fs } {
+    read_saved_data_file(std.path.join(root_dir, rel_path))
+}
+
+/// Writes a SavedData file under `root_dir` at `rel_path`.
+pub fn write_saved_data(
+    root_dir: str,
+    rel_path: str,
+    move data: xb_nbt.NbtCompound,
+    data_version: i32,
+) needs { std.sys.Fs } fails { AnvilError } {
+    write_saved_data_file(std.path.join(root_dir, rel_path), move data, data_version)?
+}
+
+/// Merges an overlay SavedData compound under `root_dir` at `rel_path`.
+pub fn write_saved_data_merged(
+    root_dir: str,
+    rel_path: str,
+    overlay: xb_nbt.NbtCompound,
+    data_version: i32,
+) needs { std.sys.Fs } fails { AnvilError } {
+    write_saved_data_file_merged(std.path.join(root_dir, rel_path), overlay, data_version)?
+}
+
+/// Reads the overworld clock's `total_ticks` from `data/minecraft/world_clocks.dat`.
+pub fn read_world_clocks_overworld_ticks(root_dir: str) -> Option<i64> needs { std.sys.Fs } {
+    let .Some(data) = read_saved_data(root_dir, "data/minecraft/world_clocks.dat") else {
+        return .None
+    }
+    let .Some(ow) = data.get_compound("minecraft:overworld") else {
+        return .None
+    }
+    ow.get_long("total_ticks")
+}
+
+/// Reads the world seed from `data/minecraft/world_gen_settings.dat`.
+pub fn read_world_gen_settings_seed(root_dir: str) -> Option<i64> needs { std.sys.Fs } {
+    let .Some(data) = read_saved_data(root_dir, "data/minecraft/world_gen_settings.dat") else {
+        return .None
+    }
+    data.get_long("seed")
+}
+
+/// Updates `data/minecraft/world_gen_settings.dat`'s `seed` while preserving
+/// every other key in the file.
+pub fn write_world_gen_settings_seed(
+    root_dir: str,
+    seed: i64,
+) needs { std.sys.Fs } fails { AnvilError } {
+    let path = std.path.join(root_dir, "data/minecraft/world_gen_settings.dat")
+    let data = match read_saved_data_file(path) {
+        .Some(existing) => existing,
+        .None => {
+            if file_exists(path)? {
+                std.sys.Fs.rename(path, "${path}.corrupt") catch {
+                    err => { fail .Io(std.text.show(err)) }
+                }
+            }
+            xb_nbt.NbtCompound.new()
+        },
+    }
+    data.put_long("seed", seed)
+    write_saved_data_file(path, move data, MC_26_4_1_DATA_VERSION)?
+}

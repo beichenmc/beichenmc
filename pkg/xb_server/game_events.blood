@@ -1,0 +1,891 @@
+/// Game-event dispatch and sculk vibration system.
+/// Listeners are block-position sculk sensors/calibrated sensors/shriekers
+/// (warden/allay checked from the mob table when a section is hot), indexed by
+/// a section-neighbourhood bitmask so a dispatch with no listener nearby costs
+/// one map lookup. One pending vibration per listener, travel time = floor(distance),
+/// wool/carpet occlusion, sneaking/item dampening, and distance-scaled power.
+namespace xb_server
+
+pub const GE_STEP: u8 = 1u8
+pub const GE_HIT_GROUND: u8 = 2u8
+pub const GE_PROJECTILE_SHOOT: u8 = 3u8
+pub const GE_ITEM_INTERACT_FINISH: u8 = 4u8
+pub const GE_ENTITY_ACTION: u8 = 5u8
+pub const GE_EQUIP: u8 = 6u8
+pub const GE_ENTITY_INTERACT: u8 = 7u8
+pub const GE_SHEAR: u8 = 8u8
+pub const GE_ENTITY_MOUNT: u8 = 9u8
+pub const GE_ENTITY_DAMAGE: u8 = 10u8
+pub const GE_DRINK: u8 = 11u8
+pub const GE_EAT: u8 = 12u8
+pub const GE_CONTAINER_CLOSE: u8 = 13u8
+pub const GE_BLOCK_CLOSE: u8 = 14u8
+pub const GE_BLOCK_DEACTIVATE: u8 = 15u8
+pub const GE_BLOCK_DETACH: u8 = 16u8
+pub const GE_CONTAINER_OPEN: u8 = 17u8
+pub const GE_BLOCK_OPEN: u8 = 18u8
+pub const GE_BLOCK_ACTIVATE: u8 = 19u8
+pub const GE_BLOCK_ATTACH: u8 = 20u8
+pub const GE_PRIME_FUSE: u8 = 21u8
+pub const GE_NOTE_BLOCK_PLAY: u8 = 22u8
+pub const GE_BLOCK_CHANGE: u8 = 23u8
+pub const GE_BLOCK_DESTROY: u8 = 24u8
+pub const GE_FLUID_PICKUP: u8 = 25u8
+pub const GE_BLOCK_PLACE: u8 = 26u8
+pub const GE_FLUID_PLACE: u8 = 27u8
+pub const GE_ENTITY_PLACE: u8 = 28u8
+pub const GE_LIGHTNING_STRIKE: u8 = 29u8
+pub const GE_TELEPORT: u8 = 30u8
+pub const GE_ENTITY_DIE: u8 = 31u8
+pub const GE_EXPLODE: u8 = 32u8
+pub const GE_SWIM: u8 = 33u8
+pub const GE_FLAP: u8 = 34u8
+pub const GE_PROJECTILE_LAND: u8 = 35u8
+pub const GE_ITEM_INTERACT_START: u8 = 36u8
+pub const GE_ENTITY_DISMOUNT: u8 = 37u8
+pub const GE_UNEQUIP: u8 = 38u8
+pub const GE_INSTRUMENT_PLAY: u8 = 39u8
+pub const GE_SPLASH: u8 = 40u8
+pub const GE_BOUNCE: u8 = 41u8
+pub const GE_SCULK_SENSOR_TENDRILS_CLICKING: u8 = 42u8
+pub const GE_SHRIEK: u8 = 43u8
+pub const GE_ELYTRA_GLIDE: u8 = 44u8
+
+pub const GE_LISTENER_SENSOR: u8 = 1u8
+pub const GE_LISTENER_CALIBRATED: u8 = 2u8
+pub const GE_LISTENER_SHRIEKER: u8 = 4u8
+pub const GE_LISTENER_CATALYST: u8 = 8u8
+
+@derive(Copy)
+pub struct S6GameVibration {
+    pub event: u8,
+    pub source_eid: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub distance: f32,
+    pub remaining: i32,
+}
+
+pub fn game_event_frequency(event: u8) -> u8 {
+    if event == GE_STEP || event == GE_SWIM || event == GE_FLAP { return 1u8 }
+    if event == GE_PROJECTILE_LAND || event == GE_HIT_GROUND || event == GE_SPLASH || event == GE_BOUNCE { return 2u8 }
+    if event == GE_ITEM_INTERACT_FINISH || event == GE_PROJECTILE_SHOOT || event == GE_INSTRUMENT_PLAY { return 3u8 }
+    if event == GE_ENTITY_ACTION || event == GE_ELYTRA_GLIDE || event == GE_UNEQUIP { return 4u8 }
+    if event == GE_ENTITY_DISMOUNT || event == GE_EQUIP { return 5u8 }
+    if event == GE_ENTITY_INTERACT || event == GE_SHEAR || event == GE_ENTITY_MOUNT { return 6u8 }
+    if event == GE_ENTITY_DAMAGE { return 7u8 }
+    if event == GE_DRINK || event == GE_EAT { return 8u8 }
+    if event == GE_CONTAINER_CLOSE || event == GE_BLOCK_CLOSE || event == GE_BLOCK_DEACTIVATE || event == GE_BLOCK_DETACH { return 9u8 }
+    if event == GE_CONTAINER_OPEN || event == GE_BLOCK_OPEN || event == GE_BLOCK_ACTIVATE || event == GE_BLOCK_ATTACH || event == GE_PRIME_FUSE || event == GE_NOTE_BLOCK_PLAY { return 10u8 }
+    if event == GE_BLOCK_CHANGE { return 11u8 }
+    if event == GE_BLOCK_DESTROY || event == GE_FLUID_PICKUP { return 12u8 }
+    if event == GE_BLOCK_PLACE || event == GE_FLUID_PLACE { return 13u8 }
+    if event == GE_ENTITY_PLACE || event == GE_LIGHTNING_STRIKE || event == GE_TELEPORT { return 14u8 }
+    if event == GE_ENTITY_DIE || event == GE_EXPLODE { return 15u8 }
+    0u8
+}
+
+priv fn ge_is_ignored_when_sneaking(event: u8) -> bool {
+    event == GE_STEP || event == GE_SWIM || event == GE_FLAP || event == GE_PROJECTILE_SHOOT
+        || event == GE_ITEM_INTERACT_FINISH || event == GE_ENTITY_ACTION || event == GE_EQUIP
+}
+
+priv fn ge_section_key(x: f64, y: f64, z: f64) -> i64 {
+    let bp = xb_math.BlockPos.new(xb_math.floor_f64(x), xb_math.floor_f64(y), xb_math.floor_f64(z))
+    xb_math.SectionPos.from_block(bp).pack_long()
+}
+
+priv fn ge_mark_state(mut st: Stage6State, pos: xb_math.BlockPos, bit: u32) {
+    let sp = xb_math.SectionPos.from_block(pos)
+    for dx in -1i32..=1i32 {
+        for dy in -1i32..=1i32 {
+            for dz in -1i32..=1i32 {
+                let key = xb_math.SectionPos.new(sp.x + dx, sp.y + dy, sp.z + dz).pack_long()
+                let cur = st.game_sections.lookup(key) ?? 0u32
+                st.game_sections.insert(key, cur | bit)
+            }
+        }
+    }
+}
+
+priv fn ge_mark_neighborhood(mut srv: ServerState, pos: xb_math.BlockPos, bit: u32) {
+    ge_mark_state(mut srv.stage6, pos, bit)
+}
+
+priv fn ge_rebuild_state(mut st: Stage6State) {
+    st.game_sections.clear()
+    let keys: Vec<i64> = Vec.new()
+    let kv = st.game_listeners.keys_view()
+    for i in 0..kv.len() {
+        keys.push(kv[i])
+    }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let kind = st.game_listeners.lookup(key) ?? 0u8
+        if kind != 0u8 {
+            ge_mark_state(mut st, xb_math.BlockPos.unpack_long(key), kind.to_u32())
+        }
+    }
+}
+
+priv fn ge_rebuild_sections(mut srv: ServerState) {
+    ge_rebuild_state(mut srv.stage6)
+}
+
+priv fn ge_listener_remove_state(mut st: Stage6State, pos: xb_math.BlockPos) {
+    let key = pos.pack_long()
+    if st.game_listeners.remove(key) is .Some(_) {
+        let _ = st.game_vibrations.remove(key)
+        ge_rebuild_state(mut st)
+    }
+}
+
+priv fn ge_listener_remove(mut srv: ServerState, pos: xb_math.BlockPos) {
+    ge_listener_remove_state(mut srv.stage6, pos)
+}
+
+priv fn ge_listener_add_state(mut st: Stage6State, pos: xb_math.BlockPos, kind: u8) {
+    let key = pos.pack_long()
+    let old = st.game_listeners.lookup(key) ?? 0u8
+    if old == kind {
+        return
+    }
+    if old != 0u8 {
+        let _ = st.game_listeners.remove(key)
+    }
+    st.game_listeners.insert(key, kind)
+    ge_mark_state(mut st, pos, kind.to_u32())
+}
+
+priv fn ge_listener_add(mut srv: ServerState, pos: xb_math.BlockPos, kind: u8) {
+    ge_listener_add_state(mut srv.stage6, pos, kind)
+}
+
+priv fn ge_listener_kind_tbl(tbl: xb_blocks.BlockSemanticsTable, st: u32) -> u8 {
+    let mask = tbl.sensor_mask_of(st)
+    if (mask & xb_blocks.SENSOR_CALIBRATED_SCULK_SENSOR) != 0u32 { return GE_LISTENER_CALIBRATED }
+    if (mask & xb_blocks.SENSOR_SCULK_SENSOR) != 0u32 { return GE_LISTENER_SENSOR }
+    if (mask & xb_blocks.SENSOR_SCULK_SHRIEKER) != 0u32 { return GE_LISTENER_SHRIEKER }
+    if (mask & xb_blocks.SENSOR_SCULK_CATALYST) != 0u32 { return GE_LISTENER_CATALYST }
+    0u8
+}
+
+priv fn ge_listener_kind(srv: ServerState, st: u32) -> u8 {
+    ge_listener_kind_tbl(srv.stage6.blocks, st)
+}
+
+/// Scans one chunk column with the palette shortcut: sections whose palette
+/// holds no listener state are skipped without touching individual cells.
+priv fn ge_index_chunk_col(col: view xb_world_core.ChunkColumn, mut st: Stage6State, cpos: xb_math.ChunkPos) {
+    let base_x = cpos.min_block_x()
+    let base_z = cpos.min_block_z()
+    let nsec = col.sections.len()
+    for si in 0..nsec {
+        let sec = col.sections[si]
+        if sec.has_only_air() {
+            continue
+        }
+        let base_y = col.min_y + (si.to_i32() * 16)
+        let single = sec.blocks.single_value()
+        if single is .Some(only_state) {
+            let kind = ge_listener_kind_tbl(st.blocks, only_state)
+            if kind != 0u8 {
+                for ly in 0..16i32 {
+                    for lz in 0..16i32 {
+                        for lx in 0..16i32 {
+                            let p = xb_math.BlockPos.new(base_x + lx, base_y + ly, base_z + lz)
+                            ge_listener_add_state(mut st, p, kind)
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        // Indirect: inspect the small palette first. Direct: no palette, scan cells.
+        let plen = sec.blocks.palette_len()
+        let maybe = if plen > 0u64 {
+            let found = false
+            for pi in 0..plen {
+                if sec.blocks.palette_entry(pi) is .Some(s) {
+                    if ge_listener_kind_tbl(st.blocks, s) != 0u8 {
+                        found = true
+                        break
+                    }
+                }
+            }
+            found
+        } else {
+            true
+        }
+        if !maybe {
+            continue
+        }
+        for idx in 0..4096u64 {
+            let s = sec.blocks.get_at(idx)
+            if s == 0u32 {
+                continue
+            }
+            let kind = ge_listener_kind_tbl(st.blocks, s)
+            if kind == 0u8 {
+                continue
+            }
+            let lx = (idx & 15u64).to_i32()
+            let lz = ((idx >> 4u64) & 15u64).to_i32()
+            let ly = ((idx >> 8u64) & 15u64).to_i32()
+            let p = xb_math.BlockPos.new(base_x + lx, base_y + ly, base_z + lz)
+            ge_listener_add_state(mut st, p, kind)
+        }
+    }
+}
+
+/// Indexes the sculk listeners (sensors, shriekers, catalysts) of an already
+/// inserted chunk in the active dimension.
+pub fn game_event_index_chunk(mut srv: ServerState, cpos: xb_math.ChunkPos) {
+    if srv.world.get_chunk_view(cpos) is .Some(col) {
+        ge_index_chunk_col(col, mut srv.stage6, cpos)
+    }
+}
+
+/// Indexes a chunk during world creation before `ServerState` exists.
+pub fn game_event_index_chunk_for_init(world: xb_world_core.WorldMap, mut st: Stage6State, cpos: xb_math.ChunkPos) {
+    if world.get_chunk_view(cpos) is .Some(col) {
+        ge_index_chunk_col(col, mut st, cpos)
+    }
+}
+
+/// Drops listener entries, pending vibrations, and catalyst cursors of an
+/// unloaded chunk from the active dimension's Stage 6 state.
+pub fn game_event_unload_chunk(mut srv: ServerState, cpos: xb_math.ChunkPos) {
+    if !srv.stage6.game_listeners.is_empty() {
+        let lkeys: Vec<i64> = Vec.new()
+        {
+            let kv = srv.stage6.game_listeners.keys_view()
+            for i in 0..kv.len() {
+                let key = kv[i]
+                if xb_math.BlockPos.unpack_long(key).chunk_pos() == cpos {
+                    lkeys.push(key)
+                }
+            }
+        }
+        if !lkeys.is_empty() {
+            for i in 0..lkeys.len() {
+                let key = lkeys[i]
+                let _ = srv.stage6.game_listeners.remove(key)
+                let _ = srv.stage6.game_vibrations.remove(key)
+            }
+            ge_rebuild_state(mut srv.stage6)
+        }
+    }
+    if !srv.stage6.game_vibrations.is_empty() {
+        let vkeys: Vec<i64> = Vec.new()
+        {
+            let kv = srv.stage6.game_vibrations.keys_view()
+            for i in 0..kv.len() {
+                let key = kv[i]
+                if xb_math.BlockPos.unpack_long(key).chunk_pos() == cpos {
+                    vkeys.push(key)
+                }
+            }
+        }
+        for i in 0..vkeys.len() {
+            let _ = srv.stage6.game_vibrations.remove(vkeys[i])
+        }
+    }
+    sc_unload_chunk_state(mut srv, cpos)
+}
+
+/// Called from the sensor mutation hook: maintains the listener index and
+/// emits BLOCK_PLACE / BLOCK_DESTROY / BLOCK_CHANGE events.
+pub fn game_event_block_mutated(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    new_state: u32,
+) needs { xb_net.NetTransport } {
+    if old_state == new_state {
+        return
+    }
+    let old_kind = ge_listener_kind(srv, old_state)
+    let new_kind = ge_listener_kind(srv, new_state)
+    if old_kind != new_kind {
+        if old_kind != 0u8 {
+            ge_listener_remove(mut srv, pos)
+        }
+        if new_kind != 0u8 {
+            ge_listener_add(mut srv, pos, new_kind)
+        }
+    }
+    // Block place/destroy/change game events are posted only by the actions
+    // that emit them in vanilla (player placement/breaking and block handlers),
+    // not by arbitrary setBlock/setblock/fill mutations.
+}
+
+priv fn ge_occluded(srv: ServerState, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> bool {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let dz = z1 - z0
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+    if dist <= 0.5 {
+        return false
+    }
+    let steps = dist / 0.5
+    let step_i = 1i32
+    let count = steps.to_i32()
+    while step_i < count {
+        let t = step_i.to_f64() / count.to_f64()
+        let bp = xb_math.BlockPos.new(
+            xb_math.floor_f64(x0 + dx * t),
+            xb_math.floor_f64(y0 + dy * t),
+            xb_math.floor_f64(z0 + dz * t),
+        )
+        let st = srv.world.get_block(bp)
+        if st != 0u32 {
+            let n = s6_block_name_for_state(srv, st)
+            if n.contains("wool") || n.ends_with("_carpet") {
+                return true
+            }
+        }
+        step_i += 1i32
+    }
+    false
+}
+
+priv fn ge_source_world(srv: ServerState, source_eid: i32, event: u8) -> i32 {
+    // Returns 0 = ok, 1 = ignore, 2 = ignore + avoid_vibration advancement.
+    if source_eid <= 0 {
+        return 0
+    }
+    if find_conn_by_entity_id(srv, source_eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if s.vitals.gamemode == .Spectator || srv.vanished_players.contains(cid) {
+                return 1
+            }
+            if s.sneaking && ge_is_ignored_when_sneaking(event) {
+                return 2
+            }
+        }
+        return 0
+    }
+    let ueid = source_eid.cast_unsigned()
+    if srv.stage8.mobs.kind_of(ueid) is .Some(k) {
+        if k == .Warden {
+            return 1
+        }
+        return 0
+    }
+    if srv.entities.rows.len() != 0u64 {
+        let v = srv.entities.rows.view_of()
+        for i in 0..srv.entities.rows.len() {
+            if v.entity_id[i] == source_eid && v.kind[i] == xb_entity.EntityKind.DroppedItem {
+                return 1
+            }
+        }
+    }
+    0
+}
+
+pub fn game_event_dispatch(
+    mut srv: ServerState,
+    dim: u8,
+    event: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    source_eid: i32,
+) needs { xb_net.NetTransport } {
+    let _ = game_event_dispatch_core(mut srv, dim, event, x, y, z, source_eid, false)
+}
+
+/// Posts `event` and returns true when a sculk catalyst consumed the death.
+pub fn game_event_dispatch_death(
+    mut srv: ServerState,
+    dim: u8,
+    event: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    source_eid: i32,
+) -> bool needs { xb_net.NetTransport } {
+    game_event_dispatch_core(mut srv, dim, event, x, y, z, source_eid, true)
+}
+
+priv fn game_event_dispatch_core(
+    mut srv: ServerState,
+    dim: u8,
+    event: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    source_eid: i32,
+    force_living: bool,
+) -> bool needs { xb_net.NetTransport } {
+    if dim != srv.active_dim {
+        if dim != 0u8 && dim_enter(mut srv, dim_of_code(dim)) {
+            let r = game_event_dispatch_active(mut srv, event, x, y, z, source_eid, force_living)
+            dim_leave(mut srv)
+            return r
+        }
+        return false
+    }
+    game_event_dispatch_active(mut srv, event, x, y, z, source_eid, force_living)
+}
+
+priv fn game_event_dispatch_active(
+    mut srv: ServerState,
+    event: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    source_eid: i32,
+    force_living: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let freq = game_event_frequency(event)
+    if freq == 0u8 && event != GE_SCULK_SENSOR_TENDRILS_CLICKING {
+        return false
+    }
+    // One map lookup: no listener section in the 3x3x3 neighbourhood means no work.
+    let origin_section = ge_section_key(x, y, z)
+    let mask = srv.stage6.game_sections.lookup(origin_section) ?? 0u32
+    let want_allay = event == GE_NOTE_BLOCK_PLAY
+    let want_warden = !srv.stage8.mobs.is_empty()
+    if mask == 0u32 && !want_allay && !want_warden {
+        return false
+    }
+    let src_check = ge_source_world(srv, source_eid, event)
+    if src_check == 1 {
+        return false
+    }
+    if src_check == 2 {
+        if find_conn_by_entity_id(srv, source_eid) is .Some(cid) {
+            adv_on_player_only(mut srv, cid, xb_advancements.TriggerKind.AvoidVibration)
+        }
+        return false
+    }
+    if want_warden {
+        ge_anger_wardens(mut srv, event, x, y, z, source_eid)
+    }
+    let consumed = false
+    let cat_key: i64 = 0i64
+    let cat_dist: f64 = 0.0
+    if mask != 0u32 {
+        let keys: Vec<i64> = Vec.new()
+        let kv = srv.stage6.game_listeners.keys_view()
+        for i in 0..kv.len() {
+            keys.push(kv[i])
+        }
+        for i in 0..keys.len() {
+            let lkey = keys[i]
+            let kind = srv.stage6.game_listeners.lookup(lkey) ?? 0u8
+            if kind == 0u8 {
+                continue
+            }
+            let pos = xb_math.BlockPos.unpack_long(lkey)
+            let cx = pos.x.to_f64() + 0.5
+            let cy = pos.y.to_f64() + 0.5
+            let cz = pos.z.to_f64() + 0.5
+            let ddx = cx - x
+            let ddy = cy - y
+            let ddz = cz - z
+            let dist = (ddx * ddx + ddy * ddy + ddz * ddz).sqrt()
+            let radius: f64 = if kind == GE_LISTENER_CALIBRATED { 16.0 } else { 8.0 }
+            if dist > radius {
+                continue
+            }
+            if kind == GE_LISTENER_CATALYST {
+                // Catalysts react synchronously to living ENTITY_DIE events within 8 blocks.
+                if event == GE_ENTITY_DIE && source_eid > 0 && (force_living || ge_source_is_living(srv, source_eid)) {
+                    if cat_key == 0i64 || dist < cat_dist {
+                        cat_key = lkey
+                        cat_dist = dist
+                    }
+                }
+                continue
+            }
+            if kind == GE_LISTENER_SHRIEKER {
+                // Shriekers only listen to a sensor clicking event from a player source.
+                if event != GE_SCULK_SENSOR_TENDRILS_CLICKING {
+                    continue
+                }
+                if source_eid <= 0 || find_conn_by_entity_id(srv, source_eid) is .None {
+                    continue
+                }
+            }
+            let st = srv.world.get_block(pos)
+            if (es_mask(srv, st) & xb_blocks.SENSOR_SCULK_SENSOR) != 0u32
+                || (es_mask(srv, st) & xb_blocks.SENSOR_CALIBRATED_SCULK_SENSOR) != 0u32 {
+                // Sensors ignore events with no vibration frequency.
+                if freq == 0u8 {
+                    continue
+                }
+                if pos.x == xb_math.floor_f64(x) && pos.y == xb_math.floor_f64(y) && pos.z == xb_math.floor_f64(z)
+                    && (event == GE_BLOCK_PLACE || event == GE_BLOCK_DESTROY) {
+                    continue
+                }
+                if kind == GE_LISTENER_CALIBRATED {
+                    let back = es_sensor_back_signal(srv, pos, st)
+                    if back != 0 && back != freq.to_i32() {
+                        continue
+                    }
+                }
+            }
+            if ge_occluded(srv, x, y, z, cx, cy, cz) {
+                continue
+            }
+            if srv.stage6.game_vibrations.contains(lkey) {
+                continue
+            }
+            let travel = dist.to_f32().floor().to_i32()
+            srv.stage6.game_vibrations.insert(lkey, S6GameVibration {
+                event,
+                source_eid,
+                x,
+                y,
+                z,
+                distance: dist.to_f32(),
+                remaining: travel,
+            })
+            ge_send_vibration_particle(mut srv, pos, source_eid, travel, x, y, z)
+        }
+    }
+    if cat_key != 0i64 {
+        let cat_pos = xb_math.BlockPos.unpack_long(cat_key)
+        if sc_catalyst_consume_death(mut srv, cat_pos, x, y, z, source_eid) {
+            consumed = true
+        }
+    }
+    if want_allay {
+        // Allay listeners live among the mobs; only note-block events pay for this scan.
+        if !srv.stage8.mobs.is_empty() {
+            let n = srv.stage8.mobs.hot.len()
+            let ax: f64 = 0.0
+            let ay: f64 = 0.0
+            let az: f64 = 0.0
+            let found = false
+            {
+                let v = srv.stage8.mobs.hot.view_of()
+                for i in 0..n {
+                    if !v.alive[i] || v.kind_id[i] != xb_mobs.MobKind.Allay.to_id() {
+                        continue
+                    }
+                    let dx = v.x[i] - x
+                    let dy = v.y[i] - y
+                    let dz = v.z[i] - z
+                    if dx * dx + dy * dy + dz * dz <= 256.0 {
+                        ax = v.x[i]
+                        ay = v.y[i]
+                        az = v.z[i]
+                        found = true
+                        break
+                    }
+                }
+            }
+            if found {
+                broadcast_sound(
+                    mut srv,
+                    "minecraft:entity.allay.item_thrown",
+                    xb_proto.SOUND_SRC_NEUTRAL,
+                    ax,
+                    ay,
+                    az,
+                    0.6f32,
+                    1.0f32,
+                    .None,
+                )
+            }
+        }
+    }
+    consumed
+}
+
+/// Applies one vibration to every live Warden within the 16-block listener
+/// radius: 35 anger from a player, 10 from a projectile owner (35 while the
+/// 100-tick recent-projectile window is armed), a 40-tick cooldown, and the
+/// disturbance location while the warden is not yet angry.
+priv fn ge_anger_wardens(
+    mut srv: ServerState,
+    event: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    source_eid: i32,
+) {
+    let _ = event
+    if source_eid <= 0 {
+        return
+    }
+    let target_eid: i32 = 0i32
+    let from_projectile = false
+    if find_conn_by_entity_id(srv, source_eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(ps) {
+            if ps.vitals.gamemode != .Spectator && ps.vitals.gamemode != .Creative {
+                target_eid = source_eid
+            }
+        }
+    } else {
+        let owner = ge_projectile_owner(srv, source_eid)
+        if owner > 0 {
+            if find_conn_by_entity_id(srv, owner) is .Some(cid) {
+                if srv.sessions.get_view(cid) is .Some(ps) {
+                    if ps.vitals.gamemode != .Spectator && ps.vitals.gamemode != .Creative {
+                        target_eid = owner
+                        from_projectile = true
+                    }
+                }
+            }
+        }
+    }
+    if target_eid <= 0 {
+        return
+    }
+    let n = srv.stage8.mobs.hot.len()
+    if n == 0u64 {
+        return
+    }
+    let warden_kind_id = xb_mobs.MobKind.Warden.to_id()
+    let warden_eye = 2.3
+    let edims = srv.stage8.entity_dims
+    let cds = srv.stage8.warden_vibration_cooldown
+    let recents = srv.stage8.warden_recent_projectile
+    let active_dim = srv.active_dim
+    let now = srv.tick
+    let hit: Vec<(u32, u16)> = Vec.new()
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..n {
+            if !v.alive[i] || v.kind_id[i] != warden_kind_id {
+                continue
+            }
+            let wd = edims.lookup(v.entity_id[i].cast_signed()) ?? 0u8
+            if wd != active_dim {
+                continue
+            }
+            let dx = v.x[i] - x
+            let dy = (v.y[i] + warden_eye) - y
+            let dz = v.z[i] - z
+            if dx * dx + dy * dy + dz * dz > 256.0 {
+                continue
+            }
+            if (cds.lookup(v.entity_id[i]) ?? 0u64) > now {
+                continue
+            }
+            let amt: u16 = if from_projectile {
+                let recent = (recents.lookup(v.entity_id[i]) ?? 0u64) >= now
+                if recent { 35u16 } else { 10u16 }
+            } else {
+                35u16
+            }
+            hit.push((v.entity_id[i], amt))
+        }
+    }
+    for i in 0..hit.len() {
+        let wid = hit[i].0
+        let amt = hit[i].1
+        srv.stage8.warden_vibration_cooldown.insert(wid, srv.tick + 40u64)
+        if from_projectile {
+            srv.stage8.warden_recent_projectile.insert(wid, srv.tick + 100u64)
+        }
+        let prev = srv.stage8.mobs.warden_anger.lookup(wid) ?? 0u16
+        let _ = xb_mobs.add_warden_anger(mut srv.stage8.mobs, wid, amt, target_eid.cast_unsigned())
+        if prev < xb_mobs.WARDEN_ANGRY_THRESHOLD {
+            let bp = xb_math.BlockPos.new(
+                xb_math.floor_f64(x),
+                xb_math.floor_f64(y),
+                xb_math.floor_f64(z),
+            )
+            srv.stage8.warden_disturbance.insert(wid, bp.pack_long())
+        }
+    }
+}
+
+priv fn ge_source_is_living(srv: ServerState, source_eid: i32) -> bool {
+    if find_conn_by_entity_id(srv, source_eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(ps) {
+            return !ps.vitals.dead
+        }
+        return true
+    }
+    if srv.stage8.mobs.kind_of(source_eid.cast_unsigned()) is .Some(k) {
+        return k != .Boat && k != .Minecart
+    }
+    false
+}
+
+priv fn ge_projectile_owner(srv: ServerState, projectile_eid: i32) -> i32 {
+    if srv.entities.rows.len() != 0u64 {
+        let v = srv.entities.rows.view_of()
+        for i in 0..srv.entities.rows.len() {
+            if v.entity_id[i] == projectile_eid {
+                return v.owner_entity_id[i]
+            }
+        }
+    }
+    if srv.stage8.extra_meta.lookup(projectile_eid) is .Some(meta) {
+        return meta.owner_eid
+    }
+    -1
+}
+
+priv fn ge_is_world_entity(srv: ServerState, eid: i32) -> bool {
+    if eid <= 0 {
+        return false
+    }
+    if find_conn_by_entity_id(srv, eid).is_some() {
+        return true
+    }
+    if srv.stage8.mobs.contains(eid.cast_unsigned()) {
+        return true
+    }
+    if srv.entities.rows.len() != 0u64 {
+        let v = srv.entities.rows.view_of()
+        for i in 0..srv.entities.rows.len() {
+            if v.entity_id[i] == eid && v.alive[i] {
+                return true
+            }
+        }
+    }
+    for i in 0..srv.stage8.extras.len() {
+        if srv.stage8.extras[i].entity_id == eid && srv.stage8.extras[i].alive {
+            return true
+        }
+    }
+    false
+}
+
+/// Sends the travelling `minecraft:vibration` particle (type 59) from the
+/// listener to nearby players in the active dimension.
+priv fn ge_send_vibration_particle(
+    mut srv: ServerState,
+    listener_pos: xb_math.BlockPos,
+    source_eid: i32,
+    arrival: i32,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let lx = listener_pos.x.to_f64() + 0.5
+    let ly = listener_pos.y.to_f64() + 0.5
+    let lz = listener_pos.z.to_f64() + 0.5
+    srv.writer.clear()
+    srv.writer.write_varint(59)
+    if ge_is_world_entity(srv, source_eid) {
+        srv.writer.write_varint(1)
+        srv.writer.write_varint(source_eid)
+        srv.writer.write_f32_be(oy.to_f32())
+        srv.writer.write_varint(arrival)
+    } else {
+        srv.writer.write_varint(0)
+        let bp = xb_math.BlockPos.new(
+            xb_math.floor_f64(ox),
+            xb_math.floor_f64(oy),
+            xb_math.floor_f64(oz),
+        )
+        srv.writer.write_position(bp)
+        srv.writer.write_varint(arrival)
+    }
+    srv.writer.write_bool(false)
+    srv.writer.write_bool(false)
+    srv.writer.write_f64_be(lx)
+    srv.writer.write_f64_be(ly)
+    srv.writer.write_f64_be(lz)
+    srv.writer.write_f32_be(0.0f32)
+    srv.writer.write_f32_be(0.0f32)
+    srv.writer.write_f32_be(0.0f32)
+    srv.writer.write_f32_be(0.0f32)
+    srv.writer.write_f32_be(0.0f32)
+    srv.writer.write_f32_be(0.0f32)
+    srv.writer.write_varint(1)
+    srv.writer.write_varint(0)
+    let targets = snapshot_play_conns(srv)
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    buf.clear()
+    xb_compat.encode_varint(PLAY_CB_LEVEL_PARTICLES.cast_unsigned(), mut buf)
+    buf.push_bytes(srv.writer.view_of())
+    for i in 0..targets.len() {
+        let cid = targets[i]
+        let hears = match srv.sessions.get_view(cid) {
+            .Some(ps) => {
+                let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+                let dx = ps.x - lx
+                let dy = ps.y - ly
+                let dz = ps.z - lz
+                pdim == srv.active_dim && dx * dx + dy * dy + dz * dz <= 1024.0
+            },
+            .None => false,
+        }
+        if hears {
+            let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, buf.view_of())
+        }
+    }
+    srv.tx_buf = move buf
+}
+
+priv fn ge_deliver(mut srv: ServerState, pos: xb_math.BlockPos, vib: S6GameVibration) needs { xb_net.NetTransport } {
+    let st = srv.world.get_block(pos)
+    let mask = es_mask(srv, st)
+    if (mask & (xb_blocks.SENSOR_SCULK_SENSOR | xb_blocks.SENSOR_CALIBRATED_SCULK_SENSOR)) != 0u32 {
+        let radius: f64 = if (mask & xb_blocks.SENSOR_CALIBRATED_SCULK_SENSOR) != 0u32 { 16.0 } else { 8.0 }
+        let sub = xb_math.floor_f64((15.0 / radius) * vib.distance.to_f64())
+        let pwr = 15 - sub
+        let power = if pwr < 1 { 1 } else { pwr }
+        es_sculk_activate(mut srv, pos, st, power, game_event_frequency(vib.event), vib.source_eid)
+    } else if (mask & xb_blocks.SENSOR_SCULK_SHRIEKER) != 0u32 {
+        if !es_prop_true(srv, st, "shrieking") {
+            let key = pos.pack_long()
+            let cur = srv.stage8.shriekers.lookup(key) ?? (0u32, 0u8)
+            if cur.0 == 0u32 {
+                let can_summon = es_prop_true(srv, st, "can_summon")
+                let warn: u8 = 0u8
+                if can_summon && srv.stage8.difficulty != 0u8 && srv.difficulty != 0u8 {
+                    if !smp_has_warden_near(srv, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5) {
+                        if vib.source_eid > 0 && find_conn_by_entity_id(srv, vib.source_eid) is .Some(cid) {
+                            let prev = srv.stage10.warden_warn.lookup(cid) ?? 0u8
+                            warn = if prev < 4u8 { prev + 1u8 } else { 4u8 }
+                            srv.stage10.warden_warn.insert(cid, warn)
+                        }
+                    }
+                }
+                smp_set_shrieker_state(mut srv, pos, true)
+                srv.stage8.shriekers.insert(key, (SMP_SHRIEKING_TICKS, warn))
+            }
+        }
+    }
+}
+
+/// Advances pending vibrations; called once per tick from `es_tick`.
+pub fn game_event_tick(mut srv: ServerState, cur_tick: u64) needs { xb_net.NetTransport } {
+    let _ = cur_tick
+    if srv.stage6.game_vibrations.is_empty() {
+        return
+    }
+    let keys: Vec<i64> = Vec.new()
+    let kv = srv.stage6.game_vibrations.keys_view()
+    for i in 0..kv.len() {
+        keys.push(kv[i])
+    }
+    for i in 0..keys.len() {
+        let lkey = keys[i]
+        let vib = match srv.stage6.game_vibrations.lookup(lkey) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if vib.remaining > 1 {
+            srv.stage6.game_vibrations.insert(lkey, S6GameVibration {
+                event: vib.event,
+                source_eid: vib.source_eid,
+                x: vib.x,
+                y: vib.y,
+                z: vib.z,
+                distance: vib.distance,
+                remaining: vib.remaining - 1,
+            })
+            continue
+        }
+        let _ = srv.stage6.game_vibrations.remove(lkey)
+        let pos = xb_math.BlockPos.unpack_long(lkey)
+        ge_deliver(mut srv, pos, vib)
+    }
+}

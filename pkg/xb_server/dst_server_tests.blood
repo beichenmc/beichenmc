@@ -1,0 +1,562 @@
+/// Unit tests and 50-player full DST simulation for `xb_server`.
+namespace xb_server
+
+priv fn encode_c2s(packet_id: i32, w: xb_proto.PacketWriter) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(5 + w.len())
+    xb_compat.encode_varint(packet_id.cast_unsigned(), mut out)
+    out.push_bytes(w.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn send_c2s(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    packet_id: i32,
+    w: xb_proto.PacketWriter,
+) {
+    let bytes = encode_c2s(packet_id, w)
+    xb_net.client_send_raw_frame(hub, id, bytes.view_of())
+}
+
+priv fn send_c2s_empty(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    packet_id: i32,
+) {
+    let w = xb_proto.PacketWriter.new()
+    send_c2s(hub, id, packet_id, w)
+}
+
+priv fn drain_s2c(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    loop {
+        match xb_net.client_recv_frame(hub, id) {
+            .Some(f) => out.push(move f),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn read_pkt_id(frame: [u8]) -> (i32, xb_proto.PacketReader) fails { xb_proto.ProtoError } {
+    let r = xb_proto.PacketReader.new(frame)
+    let pid = r.read_varint()?
+    (pid, r)
+}
+
+priv fn has_packet_id(frames: [Vec<u8>], want: i32) -> bool {
+    for i in 0..frames.len() {
+        let res: Option<i32> = try {
+            let (pid, _) = read_pkt_id(frames[i].view_of())?
+            .Some(pid)
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if res is .Some(pid) {
+            if pid == want {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Captures outbound frames even after `LoopbackHub.disconnect` removes a connection
+/// so negative tests can assert the exact `LoginDisconnect` packet bytes.
+priv struct CaptureTap {
+    frames: Map<u64, Vec<Vec<u8>>>,
+}
+
+priv fn CaptureTap.new() -> CaptureTap {
+    CaptureTap { frames: Map.new() }
+}
+
+priv fn CaptureTap.record(mut tap: CaptureTap, id: xb_net.ConnId, payload: [u8]) {
+    let owned: Vec<u8> = Vec.with_capacity(payload.len())
+    if payload.len() > 0 {
+        owned.push_bytes(payload)
+    }
+    if tap.frames.remove(id.raw) is .Some(list) {
+        list.push(move owned)
+        tap.frames.insert(id.raw, move list)
+    } else {
+        tap.frames.insert(id.raw, [move owned])
+    }
+}
+
+priv fn CaptureTap.take(mut tap: CaptureTap, id: xb_net.ConnId) -> Vec<Vec<u8>> {
+    tap.frames.remove(id.raw) ?? []
+}
+
+priv layer CapturingLoopback(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    tap: std.sync.Shared<std.sync.Mutex<CaptureTap>>,
+): xb_net.NetTransport {
+    fn local_port() -> u16 {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.local_port()
+        }
+    }
+    fn conn_count() -> u64 {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.conn_count()
+        }
+    }
+    fn poll_events(timeout_ns: Option<u64>, mut out: Vec<xb_net.NetEvent>) -> u64 fails { xb_net.NetError } {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.poll_events(timeout_ns, mut out)?
+        }
+    }
+    fn send_frame(id: xb_net.ConnId, payload: [u8]) fails { xb_net.NetError } {
+        std.sync.Shared.with_mutex(tap) { mut t => t.record(id, payload) }
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.send_frame(id, payload)?
+        }
+    }
+    fn set_compression(id: xb_net.ConnId, threshold: i32) fails { xb_net.NetError } {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.set_compression(id, threshold)?
+        }
+    }
+    fn disconnect(id: xb_net.ConnId, reason: str) {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.disconnect(id, reason)
+        }
+    }
+    fn shutdown() {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.shutdown()
+        }
+    }
+}
+
+test "eula gate creates template, detects declined/accepted, and supports cli bypass" {
+    provide { std.sys.MemFs } {
+        let dir = "/eula_test"
+        // 1. Missing file creates template and returns CreatedTemplate.
+        let st1 = check_or_create_eula(dir, false)?
+        assert st1 == .CreatedTemplate
+        let written = std.sys.Fs.read_text("/eula_test/eula.txt")?
+        assert written.contains("eula=false")
+
+        // 2. Existing eula=false returns Declined.
+        let st2 = check_or_create_eula(dir, false)?
+        assert st2 == .Declined
+
+        // 3. CLI accept bypasses file.
+        let st3 = check_or_create_eula(dir, true)?
+        assert st3 == .Accepted
+
+        // 4. Case-insensitive eula=TRUE with comments returns Accepted.
+        std.sys.write_text("/eula_test/eula.txt", "# comment\n  EULA = TrUe  \n")?
+        let st4 = check_or_create_eula(dir, false)?
+        assert st4 == .Accepted
+
+        // 5. Trailing override eula=false returns Declined.
+        std.sys.write_text("/eula_test/eula.txt", "eula=true\neula=false\n")?
+        let st5 = check_or_create_eula(dir, false)?
+        assert st5 == .Declined
+    }
+}
+
+test "status ping pong and protocol mismatch login disconnect" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_layer = hub.share()
+    let tap = std.sync.Shared.new_mutex(CaptureTap.new())
+    let tap_layer = tap.share()
+    let test_err: Option<xb_proto.ProtoError> = try {
+        provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, CapturingLoopback(hub_layer, tap_layer) } {
+            // Status client
+            let c_status = xb_net.client_connect(hub, "127.0.0.1:40001")
+            let w = xb_proto.PacketWriter.new()
+            xb_proto.Intention {
+                protocol_version: xb_proto.PROTOCOL_VERSION,
+                server_address: "localhost",
+                server_port: 25565,
+                next_state: xb_proto.INTENT_STATUS,
+            }.encode(mut w)
+            send_c2s(hub, c_status, xb_proto.HANDSHAKE_SB_INTENTION, w)
+            send_c2s_empty(hub, c_status, xb_proto.STATUS_SB_STATUS_REQUEST)
+            w.clear()
+            xb_proto.PingRequest { time: 123456789 }.encode(mut w)
+            send_c2s(hub, c_status, xb_proto.STATUS_SB_PING_REQUEST, w)
+
+            // Protocol mismatch client
+            let c_bad = xb_net.client_connect(hub, "127.0.0.1:40002")
+            w.clear()
+            xb_proto.Intention {
+                protocol_version: 770,
+                server_address: "localhost",
+                server_port: 25565,
+                next_state: xb_proto.INTENT_LOGIN,
+            }.encode(mut w)
+            send_c2s(hub, c_bad, xb_proto.HANDSHAKE_SB_INTENTION, w)
+
+            step_tick(mut srv, .Some(0u64))
+
+            let status_frames = drain_s2c(hub, c_status)
+            assert status_frames.len() == 2
+            let (p0, r0) = read_pkt_id(status_frames[0].view_of())?
+            assert p0 == xb_proto.STATUS_CB_STATUS_RESPONSE
+            let sr = xb_proto.StatusResponse.decode(mut r0)?
+            assert sr.status_json.contains("\"protocol\":778")
+            assert sr.status_json.contains("\"name\":\"26.4\"")
+            assert sr.status_json.contains("\"online\":0")
+
+            let (p1, r1) = read_pkt_id(status_frames[1].view_of())?
+            assert p1 == xb_proto.STATUS_CB_PONG_RESPONSE
+            let pr = xb_proto.PongResponse.decode(mut r1)?
+            assert pr.time == 123456789
+
+            // LoopbackHub.disconnect drops s2c_frames immediately; verify via CaptureTap
+            let bad_frames = std.sync.Shared.with_mutex(tap) { mut t => t.take(c_bad) }
+            assert bad_frames.len() == 1
+            let (bp0, br0) = read_pkt_id(bad_frames[0].view_of())?
+            assert bp0 == xb_proto.LOGIN_CB_DISCONNECT
+            let disc = xb_proto.LoginDisconnect.decode(mut br0)?
+            assert disc.reason_json.contains("26.4")
+            assert xb_net.is_client_disconnected(hub, c_bad)
+
+            xb_net.client_close(hub, c_status)
+            step_tick(mut srv, .Some(0u64))
+            assert srv.conn_count() == 0
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    std.sync.Shared.release_mutex(move tap_layer)
+    std.sync.Shared.release_mutex(move tap)
+    std.sync.Shared.release_mutex(move hub_layer)
+    std.sync.Shared.release_mutex(move hub)
+    assert test_err.is_none()
+}
+
+test "velocity modern v4 rejects tampered mac and wrong secret" {
+    let secret = "super-secret-velocity-key"
+    let cfg = ServerConfig.default()
+    cfg.forwarding = .Modern
+    cfg.velocity_secret = secret.clone()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_layer = hub.share()
+    let tap = std.sync.Shared.new_mutex(CaptureTap.new())
+    let tap_layer = tap.share()
+    let test_err: Option<xb_proto.ProtoError> = try {
+        provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, CapturingLoopback(hub_layer, tap_layer) } {
+            let c_tamper = xb_net.client_connect(hub, "127.0.0.1:41001")
+            let c_wrong = xb_net.client_connect(hub, "127.0.0.1:41002")
+
+            let w = xb_proto.PacketWriter.new()
+            xb_proto.Intention {
+                protocol_version: xb_proto.PROTOCOL_VERSION,
+                server_address: "localhost",
+                server_port: 25565,
+                next_state: xb_proto.INTENT_LOGIN,
+            }.encode(mut w)
+            send_c2s(hub, c_tamper, xb_proto.HANDSHAKE_SB_INTENTION, w)
+            send_c2s(hub, c_wrong, xb_proto.HANDSHAKE_SB_INTENTION, w)
+
+            w.clear()
+            xb_proto.Hello { name: "Mallory", uuid: xb_proto.Uuid.nil() }.encode(mut w)
+            send_c2s(hub, c_tamper, xb_proto.LOGIN_SB_HELLO, w)
+            send_c2s(hub, c_wrong, xb_proto.LOGIN_SB_HELLO, w)
+
+            step_tick(mut srv, .Some(0u64))
+
+            let tf = drain_s2c(hub, c_tamper)
+            assert tf.len() == 1
+            let (tid, tr) = read_pkt_id(tf[0].view_of())?
+            assert tid == xb_proto.LOGIN_CB_CUSTOM_QUERY
+            let tq = xb_proto.CustomQuery.decode(mut tr)?
+            assert tq.channel == xb_proto.VELOCITY_CHANNEL
+
+            let wf = drain_s2c(hub, c_wrong)
+            assert wf.len() == 1
+            let (wid, wr) = read_pkt_id(wf[0].view_of())?
+            assert wid == xb_proto.LOGIN_CB_CUSTOM_QUERY
+            let wq = xb_proto.CustomQuery.decode(mut wr)?
+
+            // Tampered MAC payload
+            let good_payload = xb_proto.build_modern_forwarding_payload(
+                std.bytes.of_str(secret).view_of(),
+                4u8,
+                "203.0.113.10",
+                xb_proto.Uuid.offline_player("Mallory"),
+                "Mallory",
+                [],
+            )
+            good_payload[0] = good_payload[0] ^ 0xFF
+            w.clear()
+            xb_proto.CustomQueryAnswer { msg_id: tq.msg_id, payload: .Some(move good_payload) }.encode(mut w)
+            send_c2s(hub, c_tamper, xb_proto.LOGIN_SB_CUSTOM_QUERY_ANSWER, w)
+
+            // Wrong secret payload
+            let wrong_payload = xb_proto.build_modern_forwarding_payload(
+                std.bytes.of_str("wrong-secret").view_of(),
+                4u8,
+                "203.0.113.11",
+                xb_proto.Uuid.offline_player("Mallory"),
+                "Mallory",
+                [],
+            )
+            w.clear()
+            xb_proto.CustomQueryAnswer { msg_id: wq.msg_id, payload: .Some(move wrong_payload) }.encode(mut w)
+            send_c2s(hub, c_wrong, xb_proto.LOGIN_SB_CUSTOM_QUERY_ANSWER, w)
+
+            step_tick(mut srv, .Some(0u64))
+
+            let tamper_sent = std.sync.Shared.with_mutex(tap) { mut t => t.take(c_tamper) }
+            let wrong_sent = std.sync.Shared.with_mutex(tap) { mut t => t.take(c_wrong) }
+            assert has_packet_id(tamper_sent.view_of(), xb_proto.LOGIN_CB_DISCONNECT)
+            assert has_packet_id(wrong_sent.view_of(), xb_proto.LOGIN_CB_DISCONNECT)
+            assert xb_net.is_client_disconnected(hub, c_tamper)
+            assert xb_net.is_client_disconnected(hub, c_wrong)
+            assert srv.play_player_count() == 0
+            assert srv.conn_count() == 0
+        }
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    std.sync.Shared.release_mutex(move tap_layer)
+    std.sync.Shared.release_mutex(move tap)
+    std.sync.Shared.release_mutex(move hub_layer)
+    std.sync.Shared.release_mutex(move hub)
+    assert test_err.is_none()
+}
+
+test "dst 50-player velocity v4 compression config play move chat keepalive rcon disconnect" {
+    let secret = "dst-velocity-secret-26-4"
+    let n_players: u64 = 50
+    let cfg = ServerConfig.default()
+    cfg.forwarding = .Modern
+    cfg.velocity_secret = secret.clone()
+    cfg.compression_threshold = 256
+    cfg.view_distance = 1u8
+    cfg.max_players = 100u32
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_layer = hub.share()
+    let secret_bytes = std.bytes.of_str(secret)
+
+    let dst_err: Option<str> = try {
+        provide { xb_plugins.HotLoader.Noop, std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_net.NetTransport.Loopback(hub_layer) } {
+            let eula = check_or_create_eula("/dst_srv", true)?
+            assert eula == .Accepted
+
+            let conns: Vec<xb_net.ConnId> = Vec.with_capacity(n_players)
+            let w = xb_proto.PacketWriter.new()
+
+            // 1. Connect 50 clients and send Intention + Hello
+            for i in 0..n_players {
+                let cid = xb_net.client_connect(hub, "10.0.0.${i + 1}:50000")
+                conns.push(cid)
+                w.clear()
+                xb_proto.Intention {
+                    protocol_version: xb_proto.PROTOCOL_VERSION,
+                    server_address: "proxy.local",
+                    server_port: 25565,
+                    next_state: xb_proto.INTENT_LOGIN,
+                }.encode(mut w)
+                send_c2s(hub, cid, xb_proto.HANDSHAKE_SB_INTENTION, w)
+
+                w.clear()
+                xb_proto.Hello {
+                    name: "Bot$i",
+                    uuid: xb_proto.Uuid.nil(),
+                }.encode(mut w)
+                send_c2s(hub, cid, xb_proto.LOGIN_SB_HELLO, w)
+            }
+            step_tick(mut srv, .Some(0u64))
+
+            // 2. Answer Velocity Modern v4 CustomQuery for all 50 clients
+            for i in 0..n_players {
+                let cid = conns[i]
+                let frames = drain_s2c(hub, cid)
+                assert frames.len() == 1
+                let (qid, qr) = read_pkt_id(frames[0].view_of())?
+                assert qid == xb_proto.LOGIN_CB_CUSTOM_QUERY
+                let q = xb_proto.CustomQuery.decode(mut qr)?
+                let payload = xb_proto.build_modern_forwarding_payload(
+                    secret_bytes.view_of(),
+                    4u8,
+                    "198.51.100.$i",
+                    xb_proto.Uuid.offline_player("Bot$i"),
+                    "Bot$i",
+                    [],
+                )
+                w.clear()
+                xb_proto.CustomQueryAnswer { msg_id: q.msg_id, payload: .Some(move payload) }.encode(mut w)
+                send_c2s(hub, cid, xb_proto.LOGIN_SB_CUSTOM_QUERY_ANSWER, w)
+            }
+            step_tick(mut srv, .Some(0u64))
+
+            // 3. Verify SetupCompression + LoginFinished (compression NOT active yet!), send LoginAcknowledged
+            for i in 0..n_players {
+                let cid = conns[i]
+                let frames = drain_s2c(hub, cid)
+                assert has_packet_id(frames.view_of(), xb_proto.LOGIN_CB_SETUP_COMPRESSION)
+                assert has_packet_id(frames.view_of(), xb_proto.LOGIN_CB_LOGIN_FINISHED)
+                if srv.sessions.get_view(cid.raw) is .Some(sess) {
+                    assert !sess.compression_enabled
+                    assert sess.pending_compression_threshold == 256
+                }
+                send_c2s_empty(hub, cid, xb_proto.LOGIN_SB_LOGIN_ACKNOWLEDGED)
+            }
+            step_tick(mut srv, .Some(0u64))
+
+            // 4. Verify compression is now active + SelectKnownPacks, reply with minecraft:core:26.4
+            for i in 0..n_players {
+                let cid = conns[i]
+                if srv.sessions.get_view(cid.raw) is .Some(sess) {
+                    assert sess.compression_enabled
+                }
+                let frames = drain_s2c(hub, cid)
+                assert has_packet_id(frames.view_of(), xb_proto.CONFIG_CB_SELECT_KNOWN_PACKS)
+                w.clear()
+                xb_proto.SelectKnownPacks {
+                    known_packs: [xb_proto.KnownPack { r#namespace: "minecraft", id: "core", version: "26.4" }],
+                }.encode(mut w)
+                send_c2s(hub, cid, xb_proto.CONFIG_SB_SELECT_KNOWN_PACKS, w)
+            }
+            step_tick(mut srv, .Some(0u64))
+
+            // 5. Verify RegistryData + FinishConfiguration, reply FinishConfiguration
+            for i in 0..n_players {
+                let cid = conns[i]
+                let frames = drain_s2c(hub, cid)
+                assert has_packet_id(frames.view_of(), xb_proto.CONFIG_CB_REGISTRY_DATA)
+                assert has_packet_id(frames.view_of(), xb_proto.CONFIG_CB_FINISH_CONFIGURATION)
+                send_c2s_empty(hub, cid, xb_proto.CONFIG_SB_FINISH_CONFIGURATION)
+            }
+            step_tick(mut srv, .Some(0u64))
+
+            // 6. All 50 players must be in Play and have received Login + ChunkBatch + PlayerPosition
+            assert srv.play_player_count() == n_players
+            for i in 0..n_players {
+                let cid = conns[i]
+                let frames = drain_s2c(hub, cid)
+                assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_LOGIN)
+                assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_START)
+                assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT)
+                assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED)
+                assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_PLAYER_POSITION)
+                assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_PLAYER_INFO_UPDATE)
+
+                // Accept teleportation + PlayerLoaded
+                w.clear()
+                xb_proto.AcceptTeleportation { id: 1, x: 0.5, y: -60.0, z: 0.5, y_rot: 0.0, x_rot: 0.0 }.encode(mut w)
+                send_c2s(hub, cid, xb_proto.PLAY_SB_ACCEPT_TELEPORTATION, w)
+                send_c2s_empty(hub, cid, xb_proto.PLAY_SB_PLAYER_LOADED)
+            }
+            step_tick(mut srv, .Some(0u64))
+
+            // 7. Movement diff-before-send check: idle MovePlayerStatusOnly sends 0 EntityPositionSync
+            w.clear()
+            xb_proto.MovePlayerStatusOnly { on_ground: true, horizontal_collision: false }.encode(mut w)
+            send_c2s(hub, conns[0], xb_proto.PLAY_SB_MOVE_PLAYER_STATUS_ONLY, w)
+            step_tick(mut srv, .Some(0u64))
+            assert !has_packet_id(drain_s2c(hub, conns[1]).view_of(), xb_proto.PLAY_CB_ENTITY_POSITION_SYNC)
+
+            // Moving player 0 broadcasts EntityPositionSync + RotateHead to all other 49 players
+            w.clear()
+            xb_proto.MovePlayerPosRot {
+                x: 12.5,
+                y: -60.0,
+                z: -3.25,
+                y_rot: 90.0,
+                x_rot: 10.0,
+                on_ground: true,
+                horizontal_collision: false,
+            }.encode(mut w)
+            send_c2s(hub, conns[0], xb_proto.PLAY_SB_MOVE_PLAYER_POS_ROT, w)
+            step_tick(mut srv, .Some(0u64))
+            for i in 1..n_players {
+                let frames = drain_s2c(hub, conns[i])
+                assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_ENTITY_POSITION_SYNC)
+                assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_ROTATE_HEAD)
+            }
+
+            // 8. Chat broadcast from player 0 reaches all 50 players
+            w.clear()
+            xb_proto.Chat {
+                message: "hello dst",
+                timestamp: 1000,
+                salt: 0,
+                signature: .None,
+                last_seen_offset: 0,
+                last_seen_acknowledged: [0u8, 0u8, 0u8],
+                last_seen_checksum: 0,
+            }.encode(mut w)
+            send_c2s(hub, conns[0], xb_proto.PLAY_SB_CHAT, w)
+            step_tick(mut srv, .Some(0u64))
+            for i in 0..n_players {
+                let frames = drain_s2c(hub, conns[i])
+                assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_PLAYER_CHAT)
+            }
+
+            // 9. Keepalive cycle: advance to KEEPALIVE_INTERVAL_TICKS and answer all
+            for _ in 0..KEEPALIVE_INTERVAL_TICKS {
+                step_tick(mut srv, .Some(0u64))
+            }
+            for i in 0..n_players {
+                let frames = drain_s2c(hub, conns[i])
+                let answered = false
+                for j in 0..frames.len() {
+                    let (pid, pr) = read_pkt_id(frames[j].view_of())?
+                    if pid == xb_proto.PLAY_CB_KEEP_ALIVE {
+                        let ka = xb_proto.PlayKeepAlive.decode(mut pr)?
+                        w.clear()
+                        xb_proto.PlayKeepAliveSb { id: ka.id }.encode(mut w)
+                        send_c2s(hub, conns[i], xb_proto.PLAY_SB_KEEP_ALIVE, w)
+                        answered = true
+                    }
+                }
+                assert answered
+            }
+            step_tick(mut srv, .Some(0u64))
+            assert srv.play_player_count() == n_players
+
+            // 10. RCON list and say
+            let (list_reply, stop1) = handle_rcon_command(mut srv, "list")
+            assert !stop1
+            assert list_reply.contains("50 of a max of 100")
+            assert list_reply.contains("Bot0")
+            let (say_reply, stop2) = handle_rcon_command(mut srv, "say ping")
+            assert !stop2
+            assert say_reply == ""
+            for i in 0..n_players {
+                assert has_packet_id(drain_s2c(hub, conns[i]).view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT)
+            }
+
+            // 11. Disconnect all 50 clients cleanly
+            for i in 0..n_players {
+                xb_net.client_close(hub, conns[i])
+            }
+            step_tick(mut srv, .Some(0u64))
+            assert srv.play_player_count() == 0
+            assert srv.conn_count() == 0
+        }
+        .None
+    } catch {
+        std.sys.IoError { .. } => .Some("io error"),
+        xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+            | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+            | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+            | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+            | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .Some("proto error"),
+    }
+    std.sync.Shared.release_mutex(move hub_layer)
+    std.sync.Shared.release_mutex(move hub)
+    assert dst_err.is_none()
+}

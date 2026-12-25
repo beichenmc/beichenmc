@@ -1,0 +1,793 @@
+/// Pure formatters and file/proc exporters for folded stacks, `beichen-profile/1` JSON,
+/// self-contained interactive HTML flamegraphs, Prometheus 0.0.4 `/metrics`, and Linux `VmRSS`.
+namespace xb_profiler
+
+priv fn is_bad_float(x: f64) -> bool {
+    std.f64.is_nan(x) || std.f64.is_infinite(x)
+}
+
+priv fn push_fixed_f64(mut b: std.text.Builder, raw: f64, decimals: u64) {
+    let x = if is_bad_float(raw) { 0.0 } else { raw }
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scale: u64 = loop (i: u64 = 0u64, acc: u64 = 1u64) {
+        if i >= decimals {
+            break acc
+        }
+        continue(i + 1u64, acc * 10u64)
+    }
+    let scaled_f = std.f64.round(ax * scale.to_f64())
+    let scaled = if scaled_f <= 0.0 {
+        0u64
+    } else if scaled_f >= 18446744073709551615.0 {
+        std.u64.MAX
+    } else {
+        scaled_f.to_u64()
+    }
+    if neg && scaled > 0u64 {
+        b.push_str("-")
+    }
+    let whole = scaled / scale
+    let frac = scaled % scale
+    b.push_u64(whole)
+    if decimals > 0u64 {
+        b.push_str(".")
+        let rem_div: u64 = scale / 10u64
+        loop (d: u64 = rem_div) {
+            if d == 0u64 {
+                break
+            }
+            let digit = (frac / d) % 10u64
+            b.push_u64(digit)
+            continue(d / 10u64)
+        }
+    }
+}
+
+priv fn push_json_str(mut b: std.text.Builder, s: str) {
+    b.push_str("\"")
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let ch = bytes[i]
+        if ch == 34u8 {
+            b.push_str("\\\"")
+        } else if ch == 92u8 {
+            b.push_str("\\\\")
+        } else if ch == 10u8 {
+            b.push_str("\\n")
+        } else if ch == 13u8 {
+            b.push_str("\\r")
+        } else if ch == 9u8 {
+            b.push_str("\\t")
+        } else if ch < 32u8 {
+            b.push_str("\\u00")
+            b.push_hex(ch.to_u64(), 2u64, .Lower)
+        } else if ch == 60u8 && i + 1u64 < bytes.len() && bytes[i + 1u64] == 47u8 {
+            // Escape `</` as `<\/` so JSON embedded in `<script>` can never break out.
+            b.push_str("<\\")
+        } else {
+            b.push_str(s[i..i + 1u64])
+        }
+    }
+    b.push_str("\"")
+}
+
+priv fn push_html_escaped(mut b: std.text.Builder, s: str) {
+    let bytes: [u8] = s
+    let start: u64 = 0u64
+    for i in 0..bytes.len() {
+        let ch = bytes[i]
+        let rep: Option<str> = if ch == 38u8 {
+            .Some("&amp;")
+        } else if ch == 60u8 {
+            .Some("&lt;")
+        } else if ch == 62u8 {
+            .Some("&gt;")
+        } else if ch == 34u8 {
+            .Some("&quot;")
+        } else if ch == 39u8 {
+            .Some("&#39;")
+        } else {
+            .None
+        }
+        if rep is .Some(esc) {
+            if i > start {
+                b.push_str(s[start..i])
+            }
+            b.push_str(esc)
+            start = i + 1u64
+        }
+    }
+    if start < bytes.len() {
+        b.push_str(s[start..bytes.len()])
+    }
+}
+
+priv fn push_prom_escaped(mut b: std.text.Builder, s: str) {
+    let bytes: [u8] = s
+    let start: u64 = 0u64
+    for i in 0..bytes.len() {
+        let ch = bytes[i]
+        let rep: Option<str> = if ch == 92u8 {
+            .Some("\\\\")
+        } else if ch == 34u8 {
+            .Some("\\\"")
+        } else if ch == 10u8 {
+            .Some("\\n")
+        } else {
+            .None
+        }
+        if rep is .Some(esc) {
+            if i > start {
+                b.push_str(s[start..i])
+            }
+            b.push_str(esc)
+            start = i + 1u64
+        }
+    }
+    if start < bytes.len() {
+        b.push_str(s[start..bytes.len()])
+    }
+}
+
+priv struct FoldedEntry {
+    stack: str,
+    us: u64,
+}
+
+priv fn build_node_path(p: TickProfiler, tick_i: u64, node_i: u64, node_count: u64) -> str {
+    let parts: Vec<str> = Vec.with_capacity(MAX_SPAN_DEPTH)
+    loop (cur: u64 = node_i, steps: u64 = 0u64) {
+        if cur >= node_count || steps >= MAX_SPAN_DEPTH {
+            break
+        }
+        let n = retained_node_at(p, tick_i, cur)
+        parts.push(span_name(p, n.span_id))
+        if n.parent_idx == NO_PARENT {
+            break
+        }
+        continue(n.parent_idx.to_u64(), steps + 1u64)
+    }
+    let b = std.text.Builder.with_capacity(64u64)
+    let plen = parts.len()
+    for i in 0..plen {
+        if i > 0u64 {
+            b.push_str(";")
+        }
+        b.push_str(parts[plen - 1u64 - i])
+    }
+    b.finish()
+}
+
+priv fn cmp_str_asc(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..min_len {
+        if ab[i] < bb[i] {
+            return .Less
+        }
+        if ab[i] > bb[i] {
+            return .Greater
+        }
+    }
+    if ab.len() < bb.len() {
+        .Less
+    } else if ab.len() > bb.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn collect_folded_entries(p: TickProfiler) -> Vec<FoldedEntry> {
+    let acc_ns: Map<str, u64> = Map.new()
+    let ticks_n = retained_tick_count(p)
+    for ti in 0..ticks_n {
+        let .Some(sample) = retained_tick_at(p, ti) else { continue }
+        let nc = sample.node_count.to_u64()
+        for ni in 0..nc {
+            let node = retained_node_at(p, ti, ni)
+            if node.self_ns == 0u64 {
+                continue
+            }
+            let path = build_node_path(p, ti, ni, nc)
+            let prev = acc_ns.lookup(path) ?? 0u64
+            acc_ns.insert(move path, prev + node.self_ns)
+        }
+    }
+    let keys_v = acc_ns.keys_view()
+    let keys: Vec<str> = Vec.with_capacity(keys_v.len())
+    for i in 0..keys_v.len() {
+        keys.push(keys_v[i].clone())
+    }
+    keys.sort_by(cmp_str_asc)
+    let out: Vec<FoldedEntry> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let ns = acc_ns.lookup(k) ?? 0u64
+        let us = (ns + 500u64) / 1000u64
+        if us > 0u64 {
+            out.push(FoldedEntry { stack: move k, us: us })
+        }
+    }
+    out
+}
+
+/// Renders aggregated folded stacks (`root;child;leaf <us>\n`), deterministically sorted.
+pub fn render_folded_stacks(p: TickProfiler) -> str {
+    let entries = collect_folded_entries(p)
+    let b = std.text.Builder.with_capacity(256u64 + entries.len() * 48u64)
+    for i in 0..entries.len() {
+        b.push_str(entries[i].stack)
+        b.push_str(" ")
+        b.push_u64(entries[i].us)
+        b.push_str("\n")
+    }
+    b.finish()
+}
+
+// Aggregated call-tree structure for `beichen-profile/1` JSON & HTML flamegraph.
+priv struct TreeNode {
+    name_idx: u64,
+    self_us: u64,
+    total_us: u64,
+    children: Vec<u64>,
+}
+
+priv struct TreeBuilder {
+    strings: Vec<str>,
+    string_idx: Map<str, u64>,
+    sources: Vec<str>,
+    source_idx: Map<str, u64>,
+    frame_source: Vec<u64>,
+    nodes: Vec<TreeNode>,
+    roots: Vec<u64>,
+}
+
+priv fn TreeBuilder.new() -> TreeBuilder {
+    TreeBuilder {
+        strings: Vec.new(),
+        string_idx: Map.new(),
+        sources: Vec.new(),
+        source_idx: Map.new(),
+        frame_source: Vec.new(),
+        nodes: Vec.new(),
+        roots: Vec.new(),
+    }
+}
+
+priv fn intern_source(mut tb: TreeBuilder, src: str) -> u64 {
+    if tb.source_idx.lookup(src) is .Some(id) {
+        return id
+    }
+    let id = tb.sources.len()
+    tb.sources.push(src.clone())
+    tb.source_idx.insert(src.clone(), id)
+    id
+}
+
+priv fn intern_frame(mut tb: TreeBuilder, name: str, src: str) -> u64 {
+    let si = intern_source(mut tb, src)
+    if tb.string_idx.lookup(name) is .Some(id) {
+        return id
+    }
+    let id = tb.strings.len()
+    tb.strings.push(name.clone())
+    tb.string_idx.insert(name.clone(), id)
+    tb.frame_source.push(si)
+    id
+}
+
+priv fn find_or_add_child(mut tb: TreeBuilder, parent_opt: Option<u64>, name_idx: u64) -> u64 {
+    let existing: Option<u64> = match parent_opt {
+        .None => {
+            loop (i: u64 = 0u64) {
+                if i >= tb.roots.len() {
+                    break .None
+                }
+                let nid = tb.roots[i]
+                if tb.nodes[nid].name_idx == name_idx {
+                    break .Some(nid)
+                }
+                continue(i + 1u64)
+            }
+        },
+        .Some(pid) => {
+            let clen = tb.nodes[pid].children.len()
+            loop (i: u64 = 0u64) {
+                if i >= clen {
+                    break .None
+                }
+                let nid = tb.nodes[pid].children[i]
+                if tb.nodes[nid].name_idx == name_idx {
+                    break .Some(nid)
+                }
+                continue(i + 1u64)
+            }
+        },
+    }
+    if existing is .Some(found) {
+        return found
+    }
+    let new_id = tb.nodes.len()
+    tb.nodes.push(TreeNode {
+        name_idx: name_idx,
+        self_us: 0u64,
+        total_us: 0u64,
+        children: Vec.new(),
+    })
+    match parent_opt {
+        .None => tb.roots.push(new_id),
+        .Some(pid) => tb.nodes[pid].children.push(new_id),
+    }
+    new_id
+}
+
+priv fn build_aggregated_tree(p: TickProfiler) -> TreeBuilder {
+    let tb = TreeBuilder.new()
+    let ticks_n = retained_tick_count(p)
+    let id_map: Vec<u64> = Vec.with_capacity(MAX_NODES_PER_TICK)
+    for ti in 0..ticks_n {
+        let .Some(sample) = retained_tick_at(p, ti) else { continue }
+        let nc = sample.node_count.to_u64()
+        id_map.clear()
+        for ni in 0..nc {
+            let node = retained_node_at(p, ti, ni)
+            let sname = span_name(p, node.span_id)
+            let ssrc = subsystem_from_index(node.subsystem_idx.to_u64()).as_str()
+            let name_idx = intern_frame(mut tb, sname, ssrc)
+            let parent_opt: Option<u64> = if node.parent_idx == NO_PARENT {
+                .None
+            } else {
+                let pi = node.parent_idx.to_u64()
+                if pi < id_map.len() { .Some(id_map[pi]) } else { .None }
+            }
+            let tid = find_or_add_child(mut tb, parent_opt, name_idx)
+            id_map.push(tid)
+            let self_us = (node.self_ns + 500u64) / 1000u64
+            let tot_us = (node.total_ns + 500u64) / 1000u64
+            tb.nodes[tid].self_us = tb.nodes[tid].self_us + self_us
+            tb.nodes[tid].total_us = tb.nodes[tid].total_us + tot_us
+        }
+    }
+    tb
+}
+
+priv fn write_tree_node_json(mut b: std.text.Builder, tb: TreeBuilder, nid: u64, depth: u64) {
+    if nid >= tb.nodes.len() || depth > MAX_SPAN_DEPTH + 2u64 {
+        b.push_str("[0,0,0,[]]")
+        return
+    }
+    let node = tb.nodes[nid]
+    b.push_str("[")
+    b.push_u64(node.name_idx)
+    b.push_str(",")
+    b.push_u64(node.self_us)
+    b.push_str(",")
+    b.push_u64(node.total_us)
+    b.push_str(",[")
+    let clen = node.children.len()
+    let order: Vec<u64> = Vec.with_capacity(clen)
+    for i in 0..clen {
+        order.push(node.children[i])
+    }
+    // Sort children by total_us descending (small insertion sort; clen <= MAX_NODES_PER_TICK).
+    for i in 1..clen {
+        let key = order[i]
+        let key_tot = tb.nodes[key].total_us
+        let pos = loop (j: u64 = i) {
+            if j == 0u64 {
+                break 0u64
+            }
+            if tb.nodes[order[j - 1u64]].total_us >= key_tot {
+                break j
+            }
+            order[j] = order[j - 1u64]
+            continue(j - 1u64)
+        }
+        order[pos] = key
+    }
+    for i in 0..clen {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        write_tree_node_json(mut b, tb, order[i], depth + 1u64)
+    }
+    b.push_str("]]")
+}
+
+/// Renders a `beichen-profile/1`-compatible JSON summary with TPS, MSPT, subsystems,
+/// worst spikes, folded stacks, and interned call tree.
+pub fn render_profile_json(p: TickProfiler) -> str {
+    let mspt = mspt_summary(p)
+    let subs = subsystem_breakdown(p)
+    let spikes = worst_spikes(p)
+    let folded = collect_folded_entries(p)
+    let tb = build_aggregated_tree(p)
+    let rss_mb = p.rss_bytes / (1024u64 * 1024u64)
+
+    let b = std.text.Builder.with_capacity(2048u64)
+    b.push_str("{\"format\":\"beichen-profile/1\",\"meta\":{\"players\":")
+    b.push_u64(p.players_online.to_u64())
+    b.push_str(",\"entities\":")
+    b.push_u64(p.entities_total.to_u64())
+    b.push_str(",\"chunks_loaded\":")
+    b.push_u64(p.chunks_loaded.to_u64())
+    b.push_str(",\"rss_bytes\":")
+    b.push_u64(p.rss_bytes)
+    b.push_str(",\"rss_mb\":")
+    b.push_u64(rss_mb)
+    b.push_str(",\"tick_count\":")
+    b.push_u64(p.total_ticks)
+    b.push_str(",\"over_budget_ticks\":")
+    b.push_u64(p.over_budget_ticks)
+    b.push_str("},\"tps\":{\"s1\":")
+    push_fixed_f64(mut b, mspt.tps_1s, 2u64)
+    b.push_str(",\"s5\":")
+    push_fixed_f64(mut b, mspt.tps_5s, 2u64)
+    b.push_str(",\"m1\":")
+    push_fixed_f64(mut b, mspt.tps_1m, 2u64)
+    b.push_str(",\"estimated\":")
+    push_fixed_f64(mut b, mspt.estimated_tps, 2u64)
+    b.push_str("},\"mspt\":{\"min\":")
+    push_fixed_f64(mut b, mspt.min_ms, 3u64)
+    b.push_str(",\"median\":")
+    push_fixed_f64(mut b, mspt.p50_ms, 3u64)
+    b.push_str(",\"p50\":")
+    push_fixed_f64(mut b, mspt.p50_ms, 3u64)
+    b.push_str(",\"p95\":")
+    push_fixed_f64(mut b, mspt.p95_ms, 3u64)
+    b.push_str(",\"p99\":")
+    push_fixed_f64(mut b, mspt.p99_ms, 3u64)
+    b.push_str(",\"max\":")
+    push_fixed_f64(mut b, mspt.max_ms, 3u64)
+    b.push_str(",\"mean\":")
+    push_fixed_f64(mut b, mspt.mean_ms, 3u64)
+    b.push_str("},\"subsystems\":[")
+    for i in 0..subs.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        let s = subs[i]
+        b.push_str("{\"subsystem\":")
+        push_json_str(mut b, s.name)
+        b.push_str(",\"total_ns\":")
+        b.push_u64(s.total_ns)
+        b.push_str(",\"avg_ms\":")
+        push_fixed_f64(mut b, s.avg_ms, 3u64)
+        b.push_str(",\"max_ms\":")
+        push_fixed_f64(mut b, s.max_ms, 3u64)
+        b.push_str(",\"p95_ms\":")
+        push_fixed_f64(mut b, s.p95_ms, 3u64)
+        b.push_str(",\"p99_ms\":")
+        push_fixed_f64(mut b, s.p99_ms, 3u64)
+        b.push_str(",\"pct_of_tick\":")
+        push_fixed_f64(mut b, s.pct_of_tick, 2u64)
+        b.push_str(",\"calls\":")
+        b.push_u64(s.calls)
+        b.push_str("}")
+    }
+    b.push_str("],\"phases\":[")
+    for i in 0..subs.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        let s = subs[i]
+        b.push_str("{\"id\":")
+        b.push_u64(i)
+        b.push_str(",\"name\":")
+        push_json_str(mut b, s.name)
+        b.push_str(",\"wall_ms_avg\":")
+        push_fixed_f64(mut b, s.avg_ms, 3u64)
+        b.push_str(",\"wall_ms_max\":")
+        push_fixed_f64(mut b, s.max_ms, 3u64)
+        b.push_str(",\"pct\":")
+        push_fixed_f64(mut b, s.pct_of_tick, 2u64)
+        b.push_str("}")
+    }
+    b.push_str("],\"spikes\":[")
+    for i in 0..spikes.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        let sp = spikes[i]
+        b.push_str("{\"tick\":")
+        b.push_u64(sp.tick_no)
+        b.push_str(",\"wall_ms\":")
+        push_fixed_f64(mut b, sp.wall_ms, 3u64)
+        b.push_str(",\"cpu_ms\":")
+        push_fixed_f64(mut b, sp.cpu_ms, 3u64)
+        b.push_str(",\"dominant_phase\":")
+        push_json_str(mut b, sp.dominant_phase)
+        b.push_str(",\"players\":")
+        b.push_u64(sp.players.to_u64())
+        b.push_str(",\"entities\":")
+        b.push_u64(sp.entities.to_u64())
+        b.push_str(",\"chunks_loaded\":")
+        b.push_u64(sp.chunks_loaded.to_u64())
+        b.push_str("}")
+    }
+    b.push_str("],\"strings\":[")
+    for i in 0..tb.strings.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        push_json_str(mut b, tb.strings[i])
+    }
+    b.push_str("],\"frame_source\":[")
+    for i in 0..tb.frame_source.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        b.push_u64(tb.frame_source[i])
+    }
+    b.push_str("],\"sources\":[")
+    for i in 0..tb.sources.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        push_json_str(mut b, tb.sources[i])
+    }
+    b.push_str("],\"tree\":[")
+    for i in 0..tb.roots.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        write_tree_node_json(mut b, tb, tb.roots[i], 0u64)
+    }
+    b.push_str("],\"folded\":[")
+    for i in 0..folded.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        b.push_str("{\"stack\":")
+        push_json_str(mut b, folded[i].stack)
+        b.push_str(",\"us\":")
+        b.push_u64(folded[i].us)
+        b.push_str("}")
+    }
+    b.push_str("]}")
+    b.finish()
+}
+
+/// Renders a self-contained MIT-original interactive HTML flamegraph viewer
+/// with zero external URLs, zoom/click-to-focus, search filter, reset, hover tooltips,
+/// MSPT/TPS header cards, subsystem breakdown table, and worst-tick table.
+pub fn render_flamegraph_html(p: TickProfiler, title: str) -> str {
+    let data_json = render_profile_json(p)
+    let b = std.text.Builder.with_capacity(data_json.len() + 8192u64)
+    b.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+    b.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>")
+    push_html_escaped(mut b, title)
+    b.push_str("</title>\n<style>\n")
+    b.push_str(":root{--bg:#f5f6f8;--fg:#1d2229;--muted:#5e6773;--card:#fff;--border:#d7dce2;--accent:#2f6fb3;--hi:#ffde59;--row:#eef2f6}\n")
+    b.push_str("@media(prefers-color-scheme:dark){:root{--bg:#12151a;--fg:#d8dde4;--muted:#8d96a2;--card:#1b2027;--border:#2d343e;--accent:#61a0e8;--hi:#8c6f00;--row:#232933}}\n")
+    b.push_str("*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}\n")
+    b.push_str(".wrap{max-width:1360px;margin:0 auto;padding:16px 18px 48px}\n")
+    b.push_str("h1{margin:0 0 10px;font-size:18px}h2{margin:18px 0 8px;font-size:14px}\n")
+    b.push_str(".cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:10px;margin-bottom:14px}\n")
+    b.push_str(".card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:10px 12px}\n")
+    b.push_str(".label{font-size:11px;text-transform:uppercase;color:var(--muted);letter-spacing:.04em}\n")
+    b.push_str(".val{font-size:18px;font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums}\n")
+    b.push_str(".panel{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:14px}\n")
+    b.push_str(".bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}\n")
+    b.push_str("input[type=search],button{background:var(--card);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:5px 10px;font-size:13px}\n")
+    b.push_str("input[type=search]{min-width:240px}button{cursor:pointer}button:hover{background:var(--row)}\n")
+    b.push_str("#match-info{color:var(--muted);font-size:12px;margin-left:auto}\n")
+    b.push_str("#fg-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:6px;background:var(--bg);padding:6px}\n")
+    b.push_str("#fg-svg{display:block;width:100%}.frame rect{cursor:pointer;stroke:var(--bg);stroke-width:.8}.frame rect:hover{opacity:.86}\n")
+    b.push_str(".frame text{font:11px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#111;pointer-events:none}\n")
+    b.push_str("table{border-collapse:collapse;width:100%;font-size:12.5px}th,td{border:1px solid var(--border);padding:5px 8px;text-align:right;font-variant-numeric:tabular-nums}\n")
+    b.push_str("th{background:var(--row)}th:first-child,td:first-child{text-align:left}\n")
+    b.push_str("#tip{position:fixed;display:none;pointer-events:none;z-index:99;background:var(--card);border:1px solid var(--border);border-radius:6px;padding:7px 10px;font-size:12px;box-shadow:0 3px 10px rgba(0,0,0,.22);max-width:420px}\n")
+    b.push_str("</style>\n</head>\n<body>\n<div class=\"wrap\">\n<h1>")
+    push_html_escaped(mut b, title)
+    b.push_str("</h1>\n<div class=\"cards\" id=\"cards\"></div>\n")
+    b.push_str("<div class=\"panel\">\n<div class=\"bar\">\n")
+    b.push_str("<input id=\"search\" type=\"search\" placeholder=\"Filter spans (e.g. mobs, chunks)\">\n")
+    b.push_str("<button id=\"reset-btn\" type=\"button\">Reset zoom</button>\n")
+    b.push_str("<span id=\"match-info\"></span>\n</div>\n")
+    b.push_str("<div id=\"fg-wrap\"><svg id=\"fg-svg\" xmlns=\"http://www.w3.org/2000/svg\"></svg></div>\n</div>\n")
+    b.push_str("<div class=\"panel\"><h2>Subsystem Breakdown</h2><table id=\"sub-tbl\"><thead><tr><th>Subsystem</th><th>Calls</th><th>Avg (ms)</th><th>P95 (ms)</th><th>P99 (ms)</th><th>Max (ms)</th><th>Share %</th></tr></thead><tbody></tbody></table></div>\n")
+    b.push_str("<div class=\"panel\"><h2>Worst Ticks (Spikes)</h2><table id=\"spike-tbl\"><thead><tr><th>Tick</th><th>Wall (ms)</th><th>CPU (ms)</th><th>Dominant</th><th>Players</th><th>Chunks</th><th>Entities</th></tr></thead><tbody></tbody></table></div>\n")
+    b.push_str("</div>\n<div id=\"tip\"></div>\n<script type=\"application/json\" id=\"profile-data\">")
+    b.push_str(data_json)
+    b.push_str("</script>\n<script>\n")
+    b.push_str("(function(){\n")
+    b.push_str("const data=JSON.parse(document.getElementById('profile-data').textContent);\n")
+    b.push_str("const strings=data.strings||[],frameSrc=data.frame_source||[],sources=data.sources||[];\n")
+    b.push_str("const cardHost=document.getElementById('cards');\n")
+    b.push_str("function addCard(k,v){const d=document.createElement('div');d.className='card';d.innerHTML='<div class=\"label\">'+k+'</div><div class=\"val\">'+v+'</div>';cardHost.appendChild(d);}\n")
+    b.push_str("const m=data.mspt||{},t=data.tps||{},meta=data.meta||{};\n")
+    b.push_str("addCard('MSPT p50',Number(m.p50||0).toFixed(2)+' ms');\n")
+    b.push_str("addCard('MSPT p95',Number(m.p95||0).toFixed(2)+' ms');\n")
+    b.push_str("addCard('MSPT p99',Number(m.p99||0).toFixed(2)+' ms');\n")
+    b.push_str("addCard('MSPT max',Number(m.max||0).toFixed(2)+' ms');\n")
+    b.push_str("addCard('TPS 1s / 1m',Number(t.s1||20).toFixed(1)+' / '+Number(t.m1||20).toFixed(1));\n")
+    b.push_str("addCard('Over budget',String(meta.over_budget_ticks||0));\n")
+    b.push_str("addCard('Players',String(meta.players||0));\n")
+    b.push_str("addCard('Chunks / Entities',String(meta.chunks_loaded||0)+' / '+String(meta.entities||0));\n")
+    b.push_str("addCard('RSS',String(meta.rss_mb||0)+' MB');\n")
+    b.push_str("const subBody=document.querySelector('#sub-tbl tbody');\n")
+    b.push_str("(data.subsystems||[]).slice().sort((a,b)=>b.total_ns-a.total_ns).forEach(s=>{\n")
+    b.push_str("const tr=document.createElement('tr');\n")
+    b.push_str("tr.innerHTML='<td>'+esc(s.subsystem)+'</td><td>'+s.calls+'</td><td>'+s.avg_ms.toFixed(3)+'</td><td>'+s.p95_ms.toFixed(3)+'</td><td>'+s.p99_ms.toFixed(3)+'</td><td>'+s.max_ms.toFixed(3)+'</td><td>'+s.pct_of_tick.toFixed(2)+'</td>';\n")
+    b.push_str("subBody.appendChild(tr);});\n")
+    b.push_str("const spBody=document.querySelector('#spike-tbl tbody');\n")
+    b.push_str("(data.spikes||[]).forEach(s=>{\n")
+    b.push_str("const tr=document.createElement('tr');\n")
+    b.push_str("tr.innerHTML='<td>'+s.tick+'</td><td>'+s.wall_ms.toFixed(3)+'</td><td>'+s.cpu_ms.toFixed(3)+'</td><td>'+esc(s.dominant_phase)+'</td><td>'+s.players+'</td><td>'+s.chunks_loaded+'</td><td>'+s.entities+'</td>';\n")
+    b.push_str("spBody.appendChild(tr);});\n")
+    b.push_str("function esc(s){return String(s).replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));}\n")
+    b.push_str("function colorFor(src,hit){if(hit)return '#c46bff';let h=2166136261;for(let i=0;i<src.length;i++){h^=src.charCodeAt(i);h=Math.imul(h,16777619);}const hue=12+(Math.abs(h)%44);const light=62+(Math.abs(h>>5)%16);return 'hsl('+hue+',82%,'+light+'%)';}\n")
+    b.push_str("const svg=document.getElementById('fg-svg'),tip=document.getElementById('tip'),search=document.getElementById('search'),matchInfo=document.getElementById('match-info');\n")
+    b.push_str("const roots=data.tree||[];let focus=null,query='';\n")
+    b.push_str("function rootTotal(arr){let s=0;for(const n of arr)s+=(n[2]||0);return s;}\n")
+    b.push_str("const grandTotal=Math.max(1,rootTotal(roots));\n")
+    b.push_str("function render(){const W=1280,ROW=22;const items=focus?[focus]:roots;const baseTotal=Math.max(1,rootTotal(items));let maxD=0,matchedUs=0;\n")
+    b.push_str("const rects=[];function walk(node,depth,x0,w){const name=strings[node[0]]||'?';const src=sources[frameSrc[node[0]]]||'other';const selfUs=node[1]||0,totUs=node[2]||0;if(totUs<=0)return;\n")
+    b.push_str("const hit=query.length>0&&(name.toLowerCase().includes(query)||src.toLowerCase().includes(query));if(hit)matchedUs+=selfUs;\n")
+    b.push_str("if(depth>maxD)maxD=depth;rects.push({node,name,src,selfUs,totUs,depth,x:x0,w,hit});\n")
+    b.push_str("let cx=x0;const kids=node[3]||[];for(const k of kids){const kw=w*(k[2]||0)/totUs;if(kw>=0.8){walk(k,depth+1,cx,kw);}cx+=kw;}}\n")
+    b.push_str("let rx=0;for(const r of items){const rw=W*(r[2]||0)/baseTotal;walk(r,0,rx,rw);rx+=rw;}\n")
+    b.push_str("const H=(maxD+1)*ROW+6;svg.setAttribute('viewBox','0 0 '+W+' '+H);svg.setAttribute('height',String(H));svg.innerHTML='';\n")
+    b.push_str("const ns='http://www.w3.org/2000/svg';\n")
+    b.push_str("for(const f of rects){const g=document.createElementNS(ns,'g');g.setAttribute('class','frame');\n")
+    b.push_str("const rect=document.createElementNS(ns,'rect');rect.setAttribute('x',f.x.toFixed(1));rect.setAttribute('y',String(f.depth*ROW+2));rect.setAttribute('width',Math.max(1,f.w).toFixed(1));rect.setAttribute('height',String(ROW-2));rect.setAttribute('rx','2');rect.setAttribute('fill',colorFor(f.src,f.hit));g.appendChild(rect);\n")
+    b.push_str("if(f.w>42){const tx=document.createElementNS(ns,'text');tx.setAttribute('x',(f.x+4).toFixed(1));tx.setAttribute('y',String(f.depth*ROW+15));const maxC=Math.max(2,Math.floor((f.w-8)/6.6));tx.textContent=f.name.length>maxC?f.name.slice(0,maxC-1)+'…':f.name;g.appendChild(tx);}\n")
+    b.push_str("g.addEventListener('click',()=>{focus=f.node;render();});\n")
+    b.push_str("g.addEventListener('mousemove',ev=>{tip.style.display='block';tip.style.left=Math.min(window.innerWidth-320,ev.clientX+14)+'px';tip.style.top=(ev.clientY+14)+'px';const pAll=(f.totUs/grandTotal*100).toFixed(2),pFoc=(f.totUs/baseTotal*100).toFixed(2);tip.innerHTML='<b>'+esc(f.name)+'</b> ('+esc(f.src)+')<br>Total: '+(f.totUs/1000).toFixed(3)+' ms ('+pFoc+'% view, '+pAll+'% all)<br>Self: '+(f.selfUs/1000).toFixed(3)+' ms';});\n")
+    b.push_str("g.addEventListener('mouseleave',()=>{tip.style.display='none';});svg.appendChild(g);}\n")
+    b.push_str("matchInfo.textContent=query?('Matched self: '+(matchedUs/1000).toFixed(3)+' ms ('+(matchedUs/grandTotal*100).toFixed(2)+'%)'):(focus?'Focused view — click Reset zoom to restore':'Click any frame to zoom');}\n")
+    b.push_str("search.addEventListener('input',()=>{query=search.value.trim().toLowerCase();render();});\n")
+    b.push_str("document.getElementById('reset-btn').addEventListener('click',()=>{focus=null;search.value='';query='';render();});\n")
+    b.push_str("render();\n})();\n</script>\n</body>\n</html>\n")
+    b.finish()
+}
+
+/// Writes the self-contained interactive HTML flamegraph to `path`.
+pub fn write_flamegraph_html(
+    p: TickProfiler,
+    title: str,
+    path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, render_flamegraph_html(p, title))?
+}
+
+/// Writes aggregated folded stacks (`root;child;leaf <us>`) to `path`.
+pub fn write_folded_stacks(
+    p: TickProfiler,
+    path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, render_folded_stacks(p))?
+}
+
+/// Writes the `beichen-profile/1` JSON summary to `path`.
+pub fn write_profile_json(
+    p: TickProfiler,
+    path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, render_profile_json(p))?
+}
+
+/// Renders Prometheus text exposition (`0.0.4`) with all required `beichen_*` metric families.
+pub fn render_prometheus(p: TickProfiler) -> str {
+    let m = mspt_summary(p)
+    let subs = subsystem_breakdown(p)
+    let b = std.text.Builder.with_capacity(2048u64)
+
+    b.push_str("# HELP beichen_mspt_ms Tick duration summary in milliseconds.\n")
+    b.push_str("# TYPE beichen_mspt_ms summary\n")
+    b.push_str("beichen_mspt_ms{quantile=\"0.5\"} ")
+    push_fixed_f64(mut b, m.p50_ms, 3u64)
+    b.push_str("\nbeichen_mspt_ms{quantile=\"0.95\"} ")
+    push_fixed_f64(mut b, m.p95_ms, 3u64)
+    b.push_str("\nbeichen_mspt_ms{quantile=\"0.99\"} ")
+    push_fixed_f64(mut b, m.p99_ms, 3u64)
+    b.push_str("\nbeichen_mspt_ms_max ")
+    push_fixed_f64(mut b, m.max_ms, 3u64)
+    b.push_str("\nbeichen_mspt_ms_mean ")
+    push_fixed_f64(mut b, m.mean_ms, 3u64)
+    b.push_str("\nbeichen_mspt_ms_count ")
+    b.push_u64(m.count)
+    b.push_str("\nbeichen_mspt_ms_sum ")
+    push_fixed_f64(mut b, m.sum_ms, 3u64)
+    b.push_str("\n")
+
+    b.push_str("# HELP beichen_tps Estimated server ticks per second (capped at 20).\n")
+    b.push_str("# TYPE beichen_tps gauge\nbeichen_tps ")
+    push_fixed_f64(mut b, m.estimated_tps, 3u64)
+    b.push_str("\n")
+
+    b.push_str("# HELP beichen_tick_total Total ticks recorded.\n")
+    b.push_str("# TYPE beichen_tick_total counter\nbeichen_tick_total ")
+    b.push_u64(p.total_ticks)
+    b.push_str("\n")
+
+    b.push_str("# HELP beichen_tick_over_budget_total Ticks exceeding the tick budget.\n")
+    b.push_str("# TYPE beichen_tick_over_budget_total counter\nbeichen_tick_over_budget_total ")
+    b.push_u64(p.over_budget_ticks)
+    b.push_str("\n")
+
+    b.push_str("# HELP beichen_players_online Online player count.\n")
+    b.push_str("# TYPE beichen_players_online gauge\nbeichen_players_online ")
+    b.push_u64(p.players_online.to_u64())
+    b.push_str("\n")
+
+    b.push_str("# HELP beichen_chunks_loaded Currently loaded chunk count.\n")
+    b.push_str("# TYPE beichen_chunks_loaded gauge\nbeichen_chunks_loaded ")
+    b.push_u64(p.chunks_loaded.to_u64())
+    b.push_str("\n")
+
+    b.push_str("# HELP beichen_entities_total Total active entity count.\n")
+    b.push_str("# TYPE beichen_entities_total gauge\nbeichen_entities_total ")
+    b.push_u64(p.entities_total.to_u64())
+    b.push_str("\n")
+
+    b.push_str("# HELP beichen_rss_bytes Process resident set size in bytes.\n")
+    b.push_str("# TYPE beichen_rss_bytes gauge\nbeichen_rss_bytes ")
+    b.push_u64(p.rss_bytes)
+    b.push_str("\n")
+
+    b.push_str("# HELP beichen_subsystem_mspt_ms Per-subsystem average duration per tick in milliseconds.\n")
+    b.push_str("# TYPE beichen_subsystem_mspt_ms gauge\n")
+    for i in 0..subs.len() {
+        let s = subs[i]
+        b.push_str("beichen_subsystem_mspt_ms{subsystem=\"")
+        push_prom_escaped(mut b, s.name)
+        b.push_str("\"} ")
+        push_fixed_f64(mut b, s.avg_ms, 3u64)
+        b.push_str("\n")
+    }
+    b.finish()
+}
+
+/// Parses `VmRSS:` (in kB) from Linux `/proc/self/status` text and returns bytes.
+/// Returns `0` if missing or malformed.
+pub fn parse_vm_rss_bytes(status_text: str) -> u64 {
+    let lines = status_text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if !line.starts_with("VmRSS:") {
+            continue
+        }
+        let rest = line[6..line.len()].trim()
+        let bytes: [u8] = rest
+        let end_idx = loop (j: u64 = 0u64) {
+            if j >= bytes.len() {
+                break j
+            }
+            let c = bytes[j]
+            if c < 48u8 || c > 57u8 {
+                break j
+            }
+            continue(j + 1u64)
+        }
+        if end_idx == 0u64 {
+            return 0u64
+        }
+        let kb = try {
+            std.num.parse_u64(rest[0..end_idx])?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0u64,
+        }
+        return if kb > std.u64.MAX / 1024u64 { std.u64.MAX } else { kb * 1024u64 }
+    }
+    0u64
+}
+
+/// Reads `/proc/self/status` safely and returns resident memory in bytes (`0` if unavailable).
+pub fn sample_rss_bytes_proc() -> u64 needs { std.sys.Fs } {
+    try {
+        let txt = std.sys.Fs.read_text("/proc/self/status")?
+        parse_vm_rss_bytes(txt)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => 0u64,
+    }
+}
+
+/// Samples `/proc/self/status` and stores the result into `p.rss_bytes`.
+pub fn refresh_rss_proc(mut p: TickProfiler) needs { std.sys.Fs } {
+    p.rss_bytes = sample_rss_bytes_proc()
+}

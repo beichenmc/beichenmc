@@ -1,0 +1,942 @@
+/// Minimal, strict TOML parser (flat node arena, zero external dependencies).
+/// Supports comments, bare/quoted/dotted keys, standard tables, array-of-tables,
+/// inline tables, arrays, basic/literal/multiline strings with Unicode escapes,
+/// booleans, decimal/hex/oct/bin integers, and float literals.
+/// Error messages report line numbers and never echo raw input lines or values.
+namespace xb_config
+
+pub const MAX_TOML_BYTES: u64 = 1_048_576u64
+pub const MAX_TOML_DEPTH: u64 = 32u64
+pub const MAX_TOML_NODES: u64 = 8_192u64
+
+pub struct TomlEntry {
+    pub key: str
+    pub node: u64
+}
+
+pub enum TomlNodeKind {
+    Str(str)
+    Int(i64)
+    Float(str)
+    Bool(bool)
+    Array(Vec<u64>)
+    Table(Vec<TomlEntry>)
+}
+
+@derive(Copy)
+priv struct TomlMeta {
+    explicit: bool
+    dotted: bool
+    sealed: bool
+    is_array_table: bool
+}
+
+pub struct TomlDoc {
+    pub nodes: Vec<TomlNodeKind>
+    metas: Vec<TomlMeta>
+    pub root: u64
+}
+
+priv struct TomlCursor {
+    text: str
+    len: u64
+    pos: u64
+    line: u64
+}
+
+priv fn toml_new_doc() -> TomlDoc {
+    let nodes: Vec<TomlNodeKind> = [TomlNodeKind.Table([])]
+    let metas: Vec<TomlMeta> = [TomlMeta { explicit: false, dotted: false, sealed: false, is_array_table: false }]
+    TomlDoc { nodes: move nodes, metas: move metas, root: 0u64 }
+}
+
+priv fn toml_push_node(mut doc: TomlDoc, move kind: TomlNodeKind, explicit: bool, dotted: bool, sealed: bool, is_array_table: bool, line: u64) -> Result<u64, str> {
+    if doc.nodes.len() >= MAX_TOML_NODES {
+        return .Err("server.toml line $line: document exceeds maximum node limit")
+    }
+    let id = doc.nodes.len()
+    doc.nodes.push(move kind)
+    doc.metas.push(TomlMeta { explicit, dotted, sealed, is_array_table })
+    .Ok(id)
+}
+
+priv fn toml_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn toml_is_bare_key_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+}
+
+priv fn toml_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn toml_hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a').to_u32() + 10u32)
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A').to_u32() + 10u32)
+    } else {
+        .None
+    }
+}
+
+priv fn toml_push_utf8(mut out: std.bytes.Bytes, cp: u32) -> Result<(), str> {
+    if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        return .Err("invalid Unicode scalar value")
+    }
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    .Ok(())
+}
+
+priv fn toml_skip_ws(mut c: TomlCursor) {
+    while c.pos < c.len && toml_is_ws(c.text.byte(c.pos)) {
+        c.pos += 1u64
+    }
+}
+
+priv fn toml_consume_newline(mut c: TomlCursor) -> bool {
+    if c.pos >= c.len {
+        return false
+    }
+    let b = c.text.byte(c.pos)
+    if b == '\n' {
+        c.pos += 1u64
+        c.line += 1u64
+        true
+    } else if b == '\r' {
+        c.pos += 1u64
+        if c.pos < c.len && c.text.byte(c.pos) == '\n' {
+            c.pos += 1u64
+        }
+        c.line += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn toml_skip_comment(mut c: TomlCursor) {
+    if c.pos < c.len && c.text.byte(c.pos) == '#' {
+        c.pos += 1u64
+        while c.pos < c.len {
+            let b = c.text.byte(c.pos)
+            if b == '\n' || b == '\r' {
+                break
+            }
+            c.pos += 1u64
+        }
+    }
+}
+
+priv fn toml_skip_ws_comments_newlines(mut c: TomlCursor) {
+    loop {
+        toml_skip_ws(mut c)
+        if c.pos < c.len && c.text.byte(c.pos) == '#' {
+            toml_skip_comment(mut c)
+        }
+        if !toml_consume_newline(mut c) {
+            break
+        }
+    }
+}
+
+priv fn toml_parse_escape(mut c: TomlCursor, mut out: std.bytes.Bytes, allow_line_trim: bool) -> Result<(), str> {
+    let start_line = c.line
+    if c.pos >= c.len {
+        return .Err("server.toml line $start_line: unterminated escape sequence")
+    }
+    let b = c.text.byte(c.pos)
+    if allow_line_trim && (b == ' ' || b == '\t' || b == '\n' || b == '\r') {
+        let saw_nl = false
+        while c.pos < c.len && toml_is_ws(c.text.byte(c.pos)) {
+            c.pos += 1u64
+        }
+        if toml_consume_newline(mut c) {
+            saw_nl = true
+        }
+        if !saw_nl {
+            return .Err("server.toml line $start_line: invalid escape sequence")
+        }
+        loop {
+            while c.pos < c.len && toml_is_ws(c.text.byte(c.pos)) {
+                c.pos += 1u64
+            }
+            if !toml_consume_newline(mut c) {
+                break
+            }
+        }
+        return .Ok(())
+    }
+    c.pos += 1u64
+    if b == 'b' {
+        out.push_byte(8u8)
+    } else if b == 't' {
+        out.push_byte('\t')
+    } else if b == 'n' {
+        out.push_byte('\n')
+    } else if b == 'f' {
+        out.push_byte(12u8)
+    } else if b == 'r' {
+        out.push_byte('\r')
+    } else if b == '"' {
+        out.push_byte('"')
+    } else if b == '\\' {
+        out.push_byte('\\')
+    } else if b == 'u' || b == 'U' {
+        let count: u64 = if b == 'u' { 4u64 } else { 8u64 }
+        if c.pos + count > c.len {
+            return .Err("server.toml line $start_line: truncated unicode escape")
+        }
+        let cp: u32 = 0u32
+        for _ in 0u64..count {
+            let .Some(d) = toml_hex_digit(c.text.byte(c.pos)) else {
+                return .Err("server.toml line $start_line: invalid unicode escape")
+            }
+            cp = (cp << 4u32) | d
+            c.pos += 1u64
+        }
+        if toml_push_utf8(mut out, cp) is .Err(_) {
+            return .Err("server.toml line $start_line: invalid unicode scalar")
+        }
+    } else {
+        return .Err("server.toml line $start_line: invalid escape sequence")
+    }
+    .Ok(())
+}
+
+priv fn toml_parse_basic_string(mut c: TomlCursor) -> Result<str, str> {
+    let start_line = c.line
+    c.pos += 1u64
+    let is_multi = c.pos + 1u64 < c.len && c.text.byte(c.pos) == '"' && c.text.byte(c.pos + 1u64) == '"'
+    if is_multi {
+        c.pos += 2u64
+        let _ = toml_consume_newline(mut c)
+    }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    if is_multi {
+        loop {
+            if c.pos >= c.len {
+                return .Err("server.toml line $start_line: unterminated multiline basic string")
+            }
+            let b = c.text.byte(c.pos)
+            if b == '"' {
+                let qcount: u64 = 0u64
+                while c.pos + qcount < c.len && c.text.byte(c.pos + qcount) == '"' {
+                    qcount += 1u64
+                }
+                if qcount >= 3u64 {
+                    if qcount > 5u64 {
+                        return .Err("server.toml line ${c.line}: too many closing quotes in multiline string")
+                    }
+                    let extra = qcount - 3u64
+                    for _ in 0u64..extra {
+                        out.push_byte('"')
+                    }
+                    c.pos += qcount
+                    break
+                }
+                for _ in 0u64..qcount {
+                    out.push_byte('"')
+                }
+                c.pos += qcount
+                continue
+            }
+            if b == '\\' {
+                c.pos += 1u64
+                toml_parse_escape(mut c, mut out, true)?
+                continue
+            }
+            if b == '\r' || b == '\n' {
+                let _ = toml_consume_newline(mut c)
+                out.push_byte('\n')
+                continue
+            }
+            if b < 32u8 && b != '\t' {
+                return .Err("server.toml line ${c.line}: invalid control character in string")
+            }
+            out.push_byte(b)
+            c.pos += 1u64
+        }
+    } else {
+        loop {
+            if c.pos >= c.len {
+                return .Err("server.toml line $start_line: unterminated basic string")
+            }
+            let b = c.text.byte(c.pos)
+            if b == '"' {
+                c.pos += 1u64
+                break
+            }
+            if b == '\\' {
+                c.pos += 1u64
+                toml_parse_escape(mut c, mut out, false)?
+                continue
+            }
+            if b == '\n' || b == '\r' {
+                return .Err("server.toml line $start_line: newline in single-line basic string")
+            }
+            if b < 32u8 && b != '\t' {
+                return .Err("server.toml line $start_line: invalid control character in string")
+            }
+            out.push_byte(b)
+            c.pos += 1u64
+        }
+    }
+    let res: Result<str, str> = try {
+        .Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err("server.toml line $start_line: invalid UTF-8 in string"),
+    }
+    res
+}
+
+priv fn toml_parse_literal_string(mut c: TomlCursor) -> Result<str, str> {
+    let start_line = c.line
+    c.pos += 1u64
+    let is_multi = c.pos + 1u64 < c.len && c.text.byte(c.pos) == '\'' && c.text.byte(c.pos + 1u64) == '\''
+    if is_multi {
+        c.pos += 2u64
+        let _ = toml_consume_newline(mut c)
+    }
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    if is_multi {
+        loop {
+            if c.pos >= c.len {
+                return .Err("server.toml line $start_line: unterminated multiline literal string")
+            }
+            let b = c.text.byte(c.pos)
+            if b == '\'' {
+                let qcount: u64 = 0u64
+                while c.pos + qcount < c.len && c.text.byte(c.pos + qcount) == '\'' {
+                    qcount += 1u64
+                }
+                if qcount >= 3u64 {
+                    if qcount > 5u64 {
+                        return .Err("server.toml line ${c.line}: too many closing quotes in multiline literal string")
+                    }
+                    let extra = qcount - 3u64
+                    for _ in 0u64..extra {
+                        out.push_byte('\'')
+                    }
+                    c.pos += qcount
+                    break
+                }
+                for _ in 0u64..qcount {
+                    out.push_byte('\'')
+                }
+                c.pos += qcount
+                continue
+            }
+            if b == '\r' || b == '\n' {
+                let _ = toml_consume_newline(mut c)
+                out.push_byte('\n')
+                continue
+            }
+            if b < 32u8 && b != '\t' {
+                return .Err("server.toml line ${c.line}: invalid control character in string")
+            }
+            out.push_byte(b)
+            c.pos += 1u64
+        }
+    } else {
+        loop {
+            if c.pos >= c.len {
+                return .Err("server.toml line $start_line: unterminated literal string")
+            }
+            let b = c.text.byte(c.pos)
+            if b == '\'' {
+                c.pos += 1u64
+                break
+            }
+            if b == '\n' || b == '\r' {
+                return .Err("server.toml line $start_line: newline in single-line literal string")
+            }
+            if b < 32u8 && b != '\t' {
+                return .Err("server.toml line $start_line: invalid control character in string")
+            }
+            out.push_byte(b)
+            c.pos += 1u64
+        }
+    }
+    let res: Result<str, str> = try {
+        .Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err("server.toml line $start_line: invalid UTF-8 in string"),
+    }
+    res
+}
+
+priv fn toml_parse_key_segment(mut c: TomlCursor) -> Result<str, str> {
+    toml_skip_ws(mut c)
+    if c.pos >= c.len {
+        return .Err("server.toml line ${c.line}: expected key")
+    }
+    let b = c.text.byte(c.pos)
+    if b == '"' {
+        if c.pos + 2u64 < c.len && c.text.byte(c.pos + 1u64) == '"' && c.text.byte(c.pos + 2u64) == '"' {
+            return .Err("server.toml line ${c.line}: multiline string cannot be used as a key")
+        }
+        toml_parse_basic_string(mut c)
+    } else if b == '\'' {
+        if c.pos + 2u64 < c.len && c.text.byte(c.pos + 1u64) == '\'' && c.text.byte(c.pos + 2u64) == '\'' {
+            return .Err("server.toml line ${c.line}: multiline literal string cannot be used as a key")
+        }
+        toml_parse_literal_string(mut c)
+    } else if toml_is_bare_key_byte(b) {
+        let start = c.pos
+        while c.pos < c.len && toml_is_bare_key_byte(c.text.byte(c.pos)) {
+            c.pos += 1u64
+        }
+        let seg: view str = c.text[start..c.pos]
+        .Ok(seg.to_owned())
+    } else {
+        .Err("server.toml line ${c.line}: invalid key character")
+    }
+}
+
+priv fn toml_parse_key_path(mut c: TomlCursor) -> Result<Vec<str>, str> {
+    let parts: Vec<str> = []
+    loop {
+        let seg = toml_parse_key_segment(mut c)?
+        parts.push(move seg)
+        if parts.len() > MAX_TOML_DEPTH {
+            return .Err("server.toml line ${c.line}: key nesting exceeds maximum depth")
+        }
+        toml_skip_ws(mut c)
+        if c.pos < c.len && c.text.byte(c.pos) == '.' {
+            c.pos += 1u64
+            continue
+        }
+        break
+    }
+    .Ok(move parts)
+}
+
+priv fn toml_find_child(doc: TomlDoc, tbl_id: u64, key: str) -> Option<u64> {
+    match doc.nodes[tbl_id] {
+        .Table(entries) => {
+            for i in 0u64..entries.len() {
+                if entries[i].key == key {
+                    return .Some(entries[i].node)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn toml_insert_entry(mut doc: TomlDoc, tbl_id: u64, key: str, node_id: u64, line: u64) -> Result<(), str> {
+    let holder = std.mem.replace(mut doc.nodes[tbl_id], .Bool(false))
+    match move holder {
+        .Table(entries) => {
+            for i in 0u64..entries.len() {
+                if entries[i].key == key {
+                    doc.nodes[tbl_id] = .Table(move entries)
+                    return .Err("server.toml line $line: duplicate key")
+                }
+            }
+            entries.push(TomlEntry { key: key.clone(), node: node_id })
+            doc.nodes[tbl_id] = .Table(move entries)
+            .Ok(())
+        },
+        other => {
+            doc.nodes[tbl_id] = move other
+            .Err("server.toml line $line: expected table")
+        },
+    }
+}
+
+priv fn toml_step_table(mut doc: TomlDoc, parent_id: u64, key: str, as_header: bool, is_final: bool, line: u64) -> Result<u64, str> {
+    let existing = toml_find_child(doc, parent_id, key)
+    match existing {
+        .None => {
+            if doc.metas[parent_id].sealed {
+                return .Err("server.toml line $line: cannot modify inline table")
+            }
+            let new_id = toml_push_node(mut doc, .Table([]), as_header && is_final, !as_header, false, false, line)?
+            toml_insert_entry(mut doc, parent_id, key, new_id, line)?
+            .Ok(new_id)
+        },
+        .Some(child_id) => {
+            let meta = doc.metas[child_id]
+            match doc.nodes[child_id] {
+                .Table(_) => {
+                    if meta.sealed {
+                        return .Err("server.toml line $line: cannot extend inline table")
+                    }
+                    if is_final {
+                        if as_header {
+                            if meta.explicit || meta.dotted {
+                                return .Err("server.toml line $line: duplicate table header")
+                            }
+                            doc.metas[child_id].explicit = true
+                        } else {
+                            if meta.explicit {
+                                return .Err("server.toml line $line: cannot define dotted key in explicit table")
+                            }
+                            doc.metas[child_id].dotted = true
+                        }
+                    }
+                    .Ok(child_id)
+                },
+                .Array(elems) => {
+                    if !meta.is_array_table || elems.is_empty() {
+                        return .Err("server.toml line $line: key already defined as non-table")
+                    }
+                    let last_id = elems[elems.len() - 1u64]
+                    .Ok(last_id)
+                },
+                _ => .Err("server.toml line $line: key already defined as non-table"),
+            }
+        },
+    }
+}
+
+priv fn toml_define_table_header(mut doc: TomlDoc, path: [str], is_array: bool, line: u64) -> Result<u64, str> {
+    let cur = doc.root
+    if path.is_empty() {
+        return .Err("server.toml line $line: empty table header")
+    }
+    let last_idx = path.len() - 1u64
+    for i in 0u64..last_idx {
+        cur = toml_step_table(mut doc, cur, path[i], true, false, line)?
+    }
+    let leaf = path[last_idx]
+    if !is_array {
+        return toml_step_table(mut doc, cur, leaf, true, true, line)
+    }
+    let existing = toml_find_child(doc, cur, leaf)
+    match existing {
+        .None => {
+            let tbl_id = toml_push_node(mut doc, .Table([]), true, false, false, false, line)?
+            let arr_id = toml_push_node(mut doc, .Array([tbl_id]), false, false, false, true, line)?
+            toml_insert_entry(mut doc, cur, leaf, arr_id, line)?
+            .Ok(tbl_id)
+        },
+        .Some(arr_id) => {
+            if !doc.metas[arr_id].is_array_table {
+                return .Err("server.toml line $line: cannot redefine key as array of tables")
+            }
+            let tbl_id = toml_push_node(mut doc, .Table([]), true, false, false, false, line)?
+            let holder = std.mem.replace(mut doc.nodes[arr_id], .Bool(false))
+            match move holder {
+                .Array(elems) => {
+                    elems.push(tbl_id)
+                    doc.nodes[arr_id] = .Array(move elems)
+                    .Ok(tbl_id)
+                },
+                other => {
+                    doc.nodes[arr_id] = move other
+                    .Err("server.toml line $line: expected array of tables")
+                },
+            }
+        },
+    }
+}
+
+priv fn toml_assign_dotted(mut doc: TomlDoc, base_tbl: u64, path: [str], val_id: u64, line: u64) -> Result<(), str> {
+    if path.is_empty() {
+        return .Err("server.toml line $line: empty key")
+    }
+    let cur = base_tbl
+    let last_idx = path.len() - 1u64
+    for i in 0u64..last_idx {
+        cur = toml_step_table(mut doc, cur, path[i], false, false, line)?
+    }
+    toml_insert_entry(mut doc, cur, path[last_idx], val_id, line)
+}
+
+priv fn toml_parse_radix_int(raw: str, base: u64, line: u64) -> Result<i64, str> {
+    if raw.is_empty() {
+        return .Err("server.toml line $line: invalid integer literal")
+    }
+    let acc: u64 = 0u64
+    let max_pos: u64 = 9_223_372_036_854_775_807u64
+    let prev_us = true
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == '_' {
+            if prev_us || i + 1u64 >= raw.len() {
+                return .Err("server.toml line $line: invalid underscore in integer")
+            }
+            prev_us = true
+            continue
+        }
+        prev_us = false
+        let d_opt: Option<u32> = if base == 16u64 {
+            toml_hex_digit(b)
+        } else if b >= '0' && b < ('0' + base.to_u8()) {
+            .Some((b - '0').to_u32())
+        } else {
+            .None
+        }
+        let .Some(d) = d_opt else {
+            return .Err("server.toml line $line: invalid digit in integer")
+        }
+        let du = d.to_u64()
+        if acc > (max_pos - du) / base {
+            return .Err("server.toml line $line: integer overflow")
+        }
+        acc = acc * base + du
+    }
+    .Ok(acc.to_i64())
+}
+
+priv fn toml_parse_decimal_int(raw: str, line: u64) -> Result<i64, str> {
+    if raw.is_empty() {
+        return .Err("server.toml line $line: invalid integer literal")
+    }
+    let neg = false
+    let start: u64 = 0u64
+    let first = raw.byte(0u64)
+    if first == '-' {
+        neg = true
+        start = 1u64
+    } else if first == '+' {
+        start = 1u64
+    }
+    if start >= raw.len() {
+        return .Err("server.toml line $line: invalid integer literal")
+    }
+    let body_len = raw.len() - start
+    if body_len > 1u64 && raw.byte(start) == '0' {
+        return .Err("server.toml line $line: leading zero in integer literal")
+    }
+    let limit: u64 = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+    let acc: u64 = 0u64
+    let prev_us = true
+    for i in start..raw.len() {
+        let b = raw.byte(i)
+        if b == '_' {
+            if prev_us || i + 1u64 >= raw.len() {
+                return .Err("server.toml line $line: invalid underscore in integer")
+            }
+            prev_us = true
+            continue
+        }
+        if !toml_is_digit(b) {
+            return .Err("server.toml line $line: invalid integer literal")
+        }
+        prev_us = false
+        let du = (b - '0').to_u64()
+        if acc > (limit - du) / 10u64 {
+            return .Err("server.toml line $line: integer overflow")
+        }
+        acc = acc * 10u64 + du
+    }
+    if neg {
+        if acc == 9_223_372_036_854_775_808u64 {
+            .Ok(-9_223_372_036_854_775_807i64 - 1i64)
+        } else {
+            .Ok(0i64 - acc.to_i64())
+        }
+    } else {
+        .Ok(acc.to_i64())
+    }
+}
+
+priv fn toml_parse_bare_value(mut c: TomlCursor, mut doc: TomlDoc) -> Result<u64, str> {
+    let line = c.line
+    let start = c.pos
+    while c.pos < c.len {
+        let b = c.text.byte(c.pos)
+        if toml_is_ws(b) || b == '\n' || b == '\r' || b == '#' || b == ',' || b == ']' || b == '}' {
+            break
+        }
+        c.pos += 1u64
+    }
+    let raw: view str = c.text[start..c.pos]
+    if raw.is_empty() {
+        return .Err("server.toml line $line: expected value")
+    }
+    if raw == "true" {
+        return toml_push_node(mut doc, .Bool(true), false, false, false, false, line)
+    }
+    if raw == "false" {
+        return toml_push_node(mut doc, .Bool(false), false, false, false, false, line)
+    }
+    if raw == "inf" || raw == "+inf" || raw == "-inf" || raw == "nan" || raw == "+nan" || raw == "-nan" {
+        return toml_push_node(mut doc, .Float(raw.to_owned()), false, false, false, false, line)
+    }
+    if raw.len() > 2u64 && raw.byte(0u64) == '0' {
+        let p = raw.byte(1u64)
+        let tail: view str = raw[2u64..raw.len()]
+        if p == 'x' {
+            let v = toml_parse_radix_int(tail.to_owned(), 16u64, line)?
+            return toml_push_node(mut doc, .Int(v), false, false, false, false, line)
+        } else if p == 'o' {
+            let v = toml_parse_radix_int(tail.to_owned(), 8u64, line)?
+            return toml_push_node(mut doc, .Int(v), false, false, false, false, line)
+        } else if p == 'b' {
+            let v = toml_parse_radix_int(tail.to_owned(), 2u64, line)?
+            return toml_push_node(mut doc, .Int(v), false, false, false, false, line)
+        }
+    }
+    let is_float = false
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == '.' || b == 'e' || b == 'E' {
+            is_float = true
+        } else if b == ':' {
+            return .Err("server.toml line $line: unsupported datetime or unquoted colon value")
+        }
+    }
+    if is_float {
+        let fstr = raw.to_owned()
+        let cleaned = std.bytes.Bytes.with_capacity(fstr.len())
+        for i in 0u64..fstr.len() {
+            let b = fstr.byte(i)
+            if b != '_' {
+                cleaned.push_byte(b)
+            }
+        }
+        let check_res: Result<str, str> = try {
+            .Ok(cleaned.to_str()?)
+        } catch {
+            std.Malformed { .. } => .Err("server.toml line $line: invalid float literal"),
+        }
+        let check_s = check_res?
+        let ok_res: Result<bool, str> = try {
+            let _ = std.num.parse_f64(check_s)?
+            .Ok(true)
+        } catch {
+            std.Malformed { .. } => .Err("server.toml line $line: invalid float literal"),
+        }
+        let _ = ok_res?
+        return toml_push_node(mut doc, .Float(fstr), false, false, false, false, line)
+    }
+    let v = toml_parse_decimal_int(raw.to_owned(), line)?
+    toml_push_node(mut doc, .Int(v), false, false, false, false, line)
+}
+
+priv fn toml_parse_value(mut c: TomlCursor, mut doc: TomlDoc, depth: u64) -> Result<u64, str> {
+    if depth > MAX_TOML_DEPTH {
+        return .Err("server.toml line ${c.line}: nesting exceeds maximum depth")
+    }
+    toml_skip_ws(mut c)
+    if c.pos >= c.len {
+        return .Err("server.toml line ${c.line}: expected value")
+    }
+    let line = c.line
+    let b = c.text.byte(c.pos)
+    if b == '"' {
+        let s = toml_parse_basic_string(mut c)?
+        toml_push_node(mut doc, .Str(move s), false, false, false, false, line)
+    } else if b == '\'' {
+        let s = toml_parse_literal_string(mut c)?
+        toml_push_node(mut doc, .Str(move s), false, false, false, false, line)
+    } else if b == '[' {
+        c.pos += 1u64
+        let elems: Vec<u64> = []
+        loop {
+            toml_skip_ws_comments_newlines(mut c)
+            if c.pos >= c.len {
+                return .Err("server.toml line $line: unterminated array")
+            }
+            if c.text.byte(c.pos) == ']' {
+                c.pos += 1u64
+                break
+            }
+            let item_id = toml_parse_value(mut c, mut doc, depth + 1u64)?
+            elems.push(item_id)
+            toml_skip_ws_comments_newlines(mut c)
+            if c.pos >= c.len {
+                return .Err("server.toml line $line: unterminated array")
+            }
+            let sep = c.text.byte(c.pos)
+            if sep == ',' {
+                c.pos += 1u64
+                continue
+            } else if sep == ']' {
+                c.pos += 1u64
+                break
+            } else {
+                return .Err("server.toml line ${c.line}: expected ',' or ']' in array")
+            }
+        }
+        toml_push_node(mut doc, .Array(move elems), false, false, false, false, line)
+    } else if b == '{' {
+        c.pos += 1u64
+        let tbl_id = toml_push_node(mut doc, .Table([]), false, false, false, false, line)?
+        toml_skip_ws(mut c)
+        if c.pos < c.len && c.text.byte(c.pos) == '}' {
+            c.pos += 1u64
+            doc.metas[tbl_id].sealed = true
+            return .Ok(tbl_id)
+        }
+        loop {
+            toml_skip_ws(mut c)
+            if c.pos >= c.len {
+                return .Err("server.toml line $line: unterminated inline table")
+            }
+            let kp = toml_parse_key_path(mut c)?
+            toml_skip_ws(mut c)
+            if c.pos >= c.len || c.text.byte(c.pos) != '=' {
+                return .Err("server.toml line ${c.line}: expected '=' in inline table")
+            }
+            c.pos += 1u64
+            let val_id = toml_parse_value(mut c, mut doc, depth + 1u64)?
+            toml_assign_dotted(mut doc, tbl_id, kp.view_of(), val_id, c.line)?
+            toml_skip_ws(mut c)
+            if c.pos >= c.len {
+                return .Err("server.toml line $line: unterminated inline table")
+            }
+            let sep = c.text.byte(c.pos)
+            if sep == ',' {
+                c.pos += 1u64
+                toml_skip_ws(mut c)
+                if c.pos < c.len && c.text.byte(c.pos) == '}' {
+                    return .Err("server.toml line ${c.line}: trailing comma not allowed in inline table")
+                }
+                continue
+            } else if sep == '}' {
+                c.pos += 1u64
+                break
+            } else {
+                return .Err("server.toml line ${c.line}: expected ',' or '}' in inline table")
+            }
+        }
+        doc.metas[tbl_id].sealed = true
+        .Ok(tbl_id)
+    } else {
+        toml_parse_bare_value(mut c, mut doc)
+    }
+}
+
+priv fn toml_strip_bom(text: str) -> str {
+    if text.len() >= 3u64 && text.byte(0u64) == 0xEFu8 && text.byte(1u64) == 0xBBu8 && text.byte(2u64) == 0xBFu8 {
+        text[3u64..text.len()].clone()
+    } else {
+        text.clone()
+    }
+}
+
+/// Parses TOML text into a flat-arena `TomlDoc`. Errors never include raw values.
+pub fn parse_toml(raw_text: str) -> Result<TomlDoc, str> {
+    if raw_text.len() > MAX_TOML_BYTES {
+        return .Err("server.toml exceeds maximum size (${MAX_TOML_BYTES} bytes)")
+    }
+    let text = toml_strip_bom(raw_text)
+    let text_len = text.len()
+    let c = TomlCursor { text: move text, len: text_len, pos: 0u64, line: 1u64 }
+    let doc = toml_new_doc()
+    let cur_tbl: u64 = doc.root
+
+    loop {
+        toml_skip_ws_comments_newlines(mut c)
+        if c.pos >= c.len {
+            break
+        }
+        let line = c.line
+        let b = c.text.byte(c.pos)
+        if b == '[' {
+            c.pos += 1u64
+            let is_array = c.pos < c.len && c.text.byte(c.pos) == '['
+            if is_array {
+                c.pos += 1u64
+            }
+            let kp = toml_parse_key_path(mut c)?
+            toml_skip_ws(mut c)
+            if is_array {
+                if c.pos + 1u64 >= c.len || c.text.byte(c.pos) != ']' || c.text.byte(c.pos + 1u64) != ']' {
+                    return .Err("server.toml line $line: expected ']]' closing array table header")
+                }
+                c.pos += 2u64
+            } else {
+                if c.pos >= c.len || c.text.byte(c.pos) != ']' {
+                    return .Err("server.toml line $line: expected ']' closing table header")
+                }
+                c.pos += 1u64
+            }
+            toml_skip_ws(mut c)
+            toml_skip_comment(mut c)
+            if c.pos < c.len && !toml_consume_newline(mut c) {
+                return .Err("server.toml line $line: unexpected trailing content after table header")
+            }
+            cur_tbl = toml_define_table_header(mut doc, kp.view_of(), is_array, line)?
+            continue
+        }
+        let kp = toml_parse_key_path(mut c)?
+        toml_skip_ws(mut c)
+        if c.pos >= c.len || c.text.byte(c.pos) != '=' {
+            return .Err("server.toml line $line: expected '=' after key")
+        }
+        c.pos += 1u64
+        let val_id = toml_parse_value(mut c, mut doc, 0u64)?
+        toml_assign_dotted(mut doc, cur_tbl, kp.view_of(), val_id, line)?
+        toml_skip_ws(mut c)
+        toml_skip_comment(mut c)
+        if c.pos < c.len && !toml_consume_newline(mut c) {
+            return .Err("server.toml line $line: unexpected trailing content after value")
+        }
+    }
+    .Ok(move doc)
+}
+
+pub fn toml_get_child(doc: TomlDoc, tbl_id: u64, key: str) -> Option<u64> {
+    toml_find_child(doc, tbl_id, key)
+}
+
+pub fn toml_get_str(doc: TomlDoc, node_id: u64) -> Option<str> {
+    match doc.nodes[node_id] {
+        .Str(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn toml_get_i64(doc: TomlDoc, node_id: u64) -> Option<i64> {
+    match doc.nodes[node_id] {
+        .Int(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn toml_get_bool(doc: TomlDoc, node_id: u64) -> Option<bool> {
+    match doc.nodes[node_id] {
+        .Bool(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn toml_is_table(doc: TomlDoc, node_id: u64) -> bool {
+    doc.nodes[node_id] is .Table(_)
+}
+
+pub fn toml_get_str_array(doc: TomlDoc, node_id: u64) -> Result<Vec<str>, str> {
+    match doc.nodes[node_id] {
+        .Array(elems) => {
+            let out: Vec<str> = Vec.with_capacity(elems.len())
+            for i in 0u64..elems.len() {
+                let .Some(s) = toml_get_str(doc, elems[i]) else {
+                    return .Err("expected array of strings")
+                }
+                out.push(move s)
+            }
+            .Ok(move out)
+        },
+        _ => .Err("expected array of strings"),
+    }
+}

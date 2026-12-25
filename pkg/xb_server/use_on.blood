@@ -1,0 +1,2257 @@
+/// Item-on-block and block-right-click dispatch (`Item.useOn`, `Block.useItemOn`
+/// and `useWithoutItem`) for players. Called from `wi_use_item_on_inner`.
+namespace xb_server
+
+// ---------------------------------------------------------------------------
+// Shared feedback helpers
+// ---------------------------------------------------------------------------
+
+priv fn uo_sound_for(
+    mut srv: ServerState,
+    sound: str,
+    pos: xb_math.BlockPos,
+    pitch: f32,
+    exclude_conn: Option<u64>,
+) needs { xb_net.NetTransport } {
+    let _ = broadcast_sound(
+        mut srv,
+        sound,
+        xb_proto.SOUND_SRC_BLOCKS,
+        pos.x.to_f64() + 0.5,
+        pos.y.to_f64() + 0.5,
+        pos.z.to_f64() + 0.5,
+        1.0f32,
+        pitch,
+        exclude_conn,
+    )
+}
+
+priv fn uo_sound(mut srv: ServerState, sound: str, pos: xb_math.BlockPos, pitch: f32) needs { xb_net.NetTransport } {
+    uo_sound_for(mut srv, sound, pos, pitch, .None)
+}
+
+priv fn uo_consume_one(mut srv: ServerState, mut s: Session, slot_idx: u64) needs { xb_net.NetTransport } {
+    if s.vitals.gamemode != .Creative && slot_idx < s.inventory.slots.len() {
+        let _ = xb_menu.consume_from_slot(mut s.inventory, slot_idx, 1u8)
+    }
+    wi_cauldron_sync_slot(mut srv, mut s)
+}
+
+priv fn uo_damage_tool(mut srv: ServerState, mut s: Session, slot_idx: u64, held: str) needs { xb_net.NetTransport } {
+    if s.vitals.gamemode == .Survival && slot_idx < s.inventory.slots.len() {
+        let holder = s.name.clone()
+        let broke = xb_menu.apply_damage(mut s.inventory.slots[slot_idx], 1u16)
+        if broke {
+            award_item_broken_holder(mut srv, holder, held)
+        }
+    }
+    wi_cauldron_sync_slot(mut srv, mut s)
+}
+
+priv fn uo_used(mut srv: ServerState, holder: str, item_name: str) needs { xb_net.NetTransport } {
+    award_item_used_holder(mut srv, holder, item_name)
+}
+
+priv fn uo_tag_has(srv: ServerState, tag: str, block_id: u32) -> bool {
+    if srv.tags is .Some(tags) {
+        return tags.tag_contains("minecraft:block", tag, block_id)
+    }
+    false
+}
+
+priv fn uo_item_tag_has(srv: ServerState, tag: str, item_id: u32) -> bool {
+    if srv.tags is .Some(tags) {
+        return tags.tag_contains("minecraft:item", tag, item_id)
+    }
+    false
+}
+
+priv fn uo_strip_mc(raw: str) -> str {
+    if raw.starts_with("minecraft:") {
+        raw[10..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn uo_sound_family(bare: str) -> u8 {
+    if bare.starts_with("iron_") {
+        4u8
+    } else if bare.contains("copper_") {
+        5u8
+    } else if bare.starts_with("cherry_") {
+        1u8
+    } else if bare.starts_with("bamboo_") {
+        2u8
+    } else if bare.starts_with("crimson_") || bare.starts_with("warped_") {
+        3u8
+    } else {
+        0u8
+    }
+}
+
+priv fn uo_door_sound(bare: str, open: bool) -> str {
+    let fam = uo_sound_family(bare)
+    if fam == 4u8 {
+        if open { "minecraft:block.iron_door.open" } else { "minecraft:block.iron_door.close" }
+    } else if fam == 5u8 {
+        if open { "minecraft:block.copper_door.open" } else { "minecraft:block.copper_door.close" }
+    } else if fam == 1u8 {
+        if open { "minecraft:block.cherry_wood_door.open" } else { "minecraft:block.cherry_wood_door.close" }
+    } else if fam == 2u8 {
+        if open { "minecraft:block.bamboo_wood_door.open" } else { "minecraft:block.bamboo_wood_door.close" }
+    } else if fam == 3u8 {
+        if open { "minecraft:block.nether_wood_door.open" } else { "minecraft:block.nether_wood_door.close" }
+    } else if open {
+        "minecraft:block.wooden_door.open"
+    } else {
+        "minecraft:block.wooden_door.close"
+    }
+}
+
+priv fn uo_trapdoor_sound(bare: str, open: bool) -> str {
+    let fam = uo_sound_family(bare)
+    if fam == 4u8 {
+        if open { "minecraft:block.iron_trapdoor.open" } else { "minecraft:block.iron_trapdoor.close" }
+    } else if fam == 5u8 {
+        if open { "minecraft:block.copper_trapdoor.open" } else { "minecraft:block.copper_trapdoor.close" }
+    } else if fam == 1u8 {
+        if open { "minecraft:block.cherry_wood_trapdoor.open" } else { "minecraft:block.cherry_wood_trapdoor.close" }
+    } else if fam == 2u8 {
+        if open { "minecraft:block.bamboo_wood_trapdoor.open" } else { "minecraft:block.bamboo_wood_trapdoor.close" }
+    } else if fam == 3u8 {
+        if open { "minecraft:block.nether_wood_trapdoor.open" } else { "minecraft:block.nether_wood_trapdoor.close" }
+    } else if open {
+        "minecraft:block.wooden_trapdoor.open"
+    } else {
+        "minecraft:block.wooden_trapdoor.close"
+    }
+}
+
+priv fn uo_gate_sound(bare: str, open: bool) -> str {
+    let fam = uo_sound_family(bare)
+    if fam == 1u8 {
+        if open { "minecraft:block.cherry_wood_fence_gate.open" } else { "minecraft:block.cherry_wood_fence_gate.close" }
+    } else if fam == 2u8 {
+        if open { "minecraft:block.bamboo_wood_fence_gate.open" } else { "minecraft:block.bamboo_wood_fence_gate.close" }
+    } else if fam == 3u8 {
+        if open { "minecraft:block.nether_wood_fence_gate.open" } else { "minecraft:block.nether_wood_fence_gate.close" }
+    } else if open {
+        "minecraft:block.fence_gate.open"
+    } else {
+        "minecraft:block.fence_gate.close"
+    }
+}
+
+priv fn uo_button_sound(bare: str, pressed: bool) -> str {
+    if bare == "stone_button" || bare == "polished_blackstone_button" {
+        if pressed { "minecraft:block.stone_button.click_on" } else { "minecraft:block.stone_button.click_off" }
+    } else if bare == "cherry_button" {
+        if pressed { "minecraft:block.cherry_wood_button.click_on" } else { "minecraft:block.cherry_wood_button.click_off" }
+    } else if bare == "crimson_button" || bare == "warped_button" {
+        if pressed { "minecraft:block.nether_wood_button.click_on" } else { "minecraft:block.nether_wood_button.click_off" }
+    } else if bare == "bamboo_button" {
+        if pressed { "minecraft:block.bamboo_wood_button.click_on" } else { "minecraft:block.bamboo_wood_button.click_off" }
+    } else if pressed {
+        "minecraft:block.wooden_button.click_on"
+    } else {
+        "minecraft:block.wooden_button.click_off"
+    }
+}
+
+priv fn uo_section(relative: f32, max_sections: i32) -> i32 {
+    let targeted = relative * 16.0f32
+    let size = 16.0f32 / max_sections.to_f32()
+    let s = (targeted / size).to_i32()
+    if s < 0i32 { 0i32 } else if s >= max_sections { max_sections - 1i32 } else { s }
+}
+
+/// `SelectableSlotContainer.getHitSlot`: `(row, columns)` grid on the block's facing face.
+priv fn uo_hit_slot(uio: xb_proto.UseItemOn, state: u32, facing_opt: Option<str>, rows: i32, columns: i32) -> Option<i64> {
+    let .Some(facing_name) = facing_opt else { return .None }
+    let .Some(bd) = wi_dir_from_name(facing_name) else { return .None }
+    let face = wi_face_direction(uio.block_hit.direction)
+    if face != bd || face == xb_math.Direction.Up || face == xb_math.Direction.Down {
+        return .None
+    }
+    let dx = face.step_x()
+    let dy = face.step_y()
+    let dz = face.step_z()
+    let bx = uio.block_hit.pos.x + dx
+    let by = uio.block_hit.pos.y + dy
+    let bz = uio.block_hit.pos.z + dz
+    let rx = (uio.block_hit.pos.x.to_f64() + uio.block_hit.cursor_x.to_f64()) - bx.to_f64()
+    let ry = (uio.block_hit.pos.y.to_f64() + uio.block_hit.cursor_y.to_f64()) - by.to_f64()
+    let rz = (uio.block_hit.pos.z.to_f64() + uio.block_hit.cursor_z.to_f64()) - bz.to_f64()
+    let (cx, cy): (f32, f32) = if face == xb_math.Direction.North {
+        ((1.0f64 - rx).to_f32(), ry.to_f32())
+    } else if face == xb_math.Direction.South {
+        (rx.to_f32(), ry.to_f32())
+    } else if face == xb_math.Direction.West {
+        (rz.to_f32(), ry.to_f32())
+    } else {
+        ((1.0f64 - rz).to_f32(), ry.to_f32())
+    }
+    let row = uo_section(1.0f32 - cy, rows)
+    let col = uo_section(cx, columns)
+    .Some(col.to_i64() + row.to_i64() * columns.to_i64())
+}
+
+// ---------------------------------------------------------------------------
+// Transformers: axe strip / scrape / wax-off, hoe till, shovel flatten, honeycomb wax
+// ---------------------------------------------------------------------------
+
+priv fn uo_axe_strip_name(name: str) -> str {
+    let bare = uo_strip_mc(name)
+    if bare.starts_with("stripped_") {
+        return ""
+    }
+    if bare.ends_with("_log") || bare.ends_with("_wood") || bare.ends_with("_stem")
+        || bare.ends_with("_hyphae") || bare == "bamboo_block"
+    {
+        return "minecraft:stripped_$bare"
+    }
+    ""
+}
+
+priv fn uo_axe_scrape_name(name: str) -> str {
+    let bare = uo_strip_mc(name)
+    if bare.starts_with("exposed_") {
+        let rest = bare[8..bare.len()].clone()
+        if rest == "copper" {
+            return "minecraft:copper_block"
+        }
+        return "minecraft:$rest"
+    }
+    if bare.starts_with("weathered_") {
+        let rest = bare[10..bare.len()].clone()
+        return "minecraft:exposed_$rest"
+    }
+    if bare.starts_with("oxidized_") {
+        let rest = bare[9..bare.len()].clone()
+        return "minecraft:weathered_$rest"
+    }
+    ""
+}
+
+priv fn uo_axe_wax_off_name(name: str) -> str {
+    let bare = uo_strip_mc(name)
+    if bare.starts_with("waxed_") {
+        let rest = bare[6..bare.len()].clone()
+        return "minecraft:$rest"
+    }
+    ""
+}
+
+priv fn uo_honeycomb_wax_name(name: str) -> str {
+    let bare = uo_strip_mc(name)
+    if bare.contains("copper") && !bare.starts_with("waxed_") {
+        return "minecraft:waxed_$bare"
+    }
+    ""
+}
+
+priv fn uo_do_transform(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+    state: u32,
+    slot_idx: u64,
+    target_name: str,
+    sound: str,
+    item_name: str,
+    exclude_actor: bool,
+) -> bool needs { xb_net.NetTransport } {
+    if target_name == "" {
+        return false
+    }
+    if srv.stage6.blocks.default_state_of(target_name) is .None {
+        return false
+    }
+    let ns = match srv.stage6.blocks.with_properties_of(state, target_name) {
+        .Some(ns) => ns,
+        .None => return false,
+    }
+    let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+    let excl: Option<u64> = if exclude_actor { .Some(s.conn_id.raw) } else { .None }
+    uo_sound_for(mut srv, sound, pos, 1.0f32, excl)
+    let holder = s.name.clone()
+    uo_used(mut srv, holder, item_name)
+    uo_damage_tool(mut srv, mut s, slot_idx, item_name)
+    true
+}
+
+priv fn uo_try_hoe(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+    state: u32,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    item_name: str,
+) -> bool needs { xb_net.NetTransport } {
+    let bid = srv.stage6.blocks.block_id_of_state(state)
+    if !uo_tag_has(srv, "minecraft:turns_into_farmland", bid) {
+        return false
+    }
+    let _ = uio
+    let above = srv.world.get_block(pos.offset(0, 1, 0))
+    if !srv.stage6.blocks.meta(above).is_air {
+        return false
+    }
+    let target = match s6_resolve_block_state(srv, "minecraft:farmland") {
+        .Some(pair) => pair.1,
+        .None => return false,
+    }
+    let ns = s6_state_with_prop(srv, target, "moisture", "0") ?? target
+    let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+    uo_sound_for(mut srv, "minecraft:item.hoe.till", pos, 1.0f32, .Some(s.conn_id.raw))
+    let holder = s.name.clone()
+    uo_used(mut srv, holder, item_name)
+    uo_damage_tool(mut srv, mut s, slot_idx, item_name)
+    true
+}
+
+priv fn uo_try_shovel(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+    state: u32,
+    slot_idx: u64,
+    item_name: str,
+) -> bool needs { xb_net.NetTransport } {
+    let bid = srv.stage6.blocks.block_id_of_state(state)
+    if !uo_tag_has(srv, "minecraft:turns_into_dirt_path", bid) {
+        return false
+    }
+    let above = srv.world.get_block(pos.offset(0, 1, 0))
+    if !srv.stage6.blocks.meta(above).is_air {
+        return false
+    }
+    let target = match s6_resolve_block_state(srv, "minecraft:dirt_path") {
+        .Some(pair) => pair.1,
+        .None => return false,
+    }
+    let _ = pr_set_block_diff(mut srv, pos, target, .Some(s.conn_id.raw), s.entity_id)
+    uo_sound_for(mut srv, "minecraft:item.shovel.flatten", pos, 1.0f32, .Some(s.conn_id.raw))
+    let holder = s.name.clone()
+    uo_used(mut srv, holder, item_name)
+    uo_damage_tool(mut srv, mut s, slot_idx, item_name)
+    true
+}
+
+priv fn uo_try_honeycomb(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+    state: u32,
+    slot_idx: u64,
+    item_name: str,
+) -> bool needs { xb_net.NetTransport } {
+    let name = s6_block_name_for_state(srv, state)
+    let waxed = uo_honeycomb_wax_name(name)
+    if waxed != "" {
+        if uo_do_transform(
+            mut srv,
+            mut s,
+            pos,
+            state,
+            slot_idx,
+            waxed,
+            "minecraft:item.honeycomb.wax_on",
+            item_name,
+            true,
+        ) {
+            uo_consume_one(mut srv, mut s, slot_idx)
+            return true
+        }
+        return false
+    }
+    if name.ends_with("_sign") {
+        let updated = false
+        if srv.stage6.block_entities.get_view(pos) is .Some(be) {
+            if be is .Sign(sg) {
+                if !sg.waxed {
+                    let snew = xb_block_entities.SignBe {
+                        front_lines: uo_clone_lines(sg.front_lines.view_of()),
+                        back_lines: uo_clone_lines(sg.back_lines),
+                        front_color: sg.front_color.clone(),
+                        back_color: sg.back_color.clone(),
+                        front_glowing: sg.front_glowing,
+                        back_glowing: sg.back_glowing,
+                        waxed: true,
+                        glowing: sg.glowing,
+                        extra: xb_nbt.clone_compound(sg.extra),
+                    }
+                    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Sign(move snew))
+                    updated = true
+                }
+            }
+        }
+        if updated {
+            uo_sound(mut srv, "minecraft:item.honeycomb.wax_on", pos, 1.0f32)
+            uo_consume_one(mut srv, mut s, slot_idx)
+            let holder = s.name.clone()
+            uo_used(mut srv, holder, item_name)
+            return true
+        }
+    }
+    false
+}
+
+priv fn uo_clone_lines(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Flint and steel / fire charge
+// ---------------------------------------------------------------------------
+
+priv fn uo_try_flint(
+    mut srv: ServerState,
+    mut s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    item_name: str,
+    fire_charge: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let pos = uio.block_hit.pos
+    let state = srv.world.get_block(pos)
+    let name = s6_block_name_for_state(srv, state)
+    if (name.ends_with("campfire") || name.ends_with("candle") || name.ends_with("candle_cake"))
+        && s6_prop_value(srv, state, "lit") is .Some("false")
+        && !s6_prop_bool(srv, state, "waterlogged")
+    {
+        if s6_state_with_prop(srv, state, "lit", "true") is .Some(ns) {
+            let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+            let snd = if fire_charge { "minecraft:item.firecharge.use" } else { "minecraft:item.flintandsteel.use" }
+            uo_sound_for(mut srv, snd, pos, 1.0f32, .Some(s.conn_id.raw))
+            let holder = s.name.clone()
+            uo_used(mut srv, holder, item_name)
+            if fire_charge {
+                uo_consume_one(mut srv, mut s, slot_idx)
+            } else {
+                uo_damage_tool(mut srv, mut s, slot_idx, item_name)
+            }
+            return true
+        }
+        return true
+    }
+    if name == "minecraft:tnt" {
+        let nbt = xb_nbt.NbtCompound.new()
+        nbt.put_int("fuse", 80)
+        let sx = pos.x.to_f64() + 0.5
+        let sy = pos.y.to_f64()
+        let sz = pos.z.to_f64() + 0.5
+        let _ = s8_summon_extra(mut srv, "minecraft:tnt", sx, sy, sz, .Some(move nbt))
+        let air = srv.stage6.blocks.ids.air
+        let _ = pr_set_block_diff(mut srv, pos, air, .None, s.entity_id)
+        uo_sound(mut srv, "minecraft:entity.tnt.primed", pos, 1.0f32)
+        if fire_charge {
+            uo_consume_one(mut srv, mut s, slot_idx)
+        } else {
+            uo_damage_tool(mut srv, mut s, slot_idx, item_name)
+        }
+        return true
+    }
+    let face = wi_face_direction(uio.block_hit.direction)
+    let rel = pos.offset_dir(face, 1)
+    let rel_state = srv.world.get_block(rel)
+    if !srv.stage6.blocks.meta(rel_state).is_air {
+        return true
+    }
+    let below = srv.world.get_block(rel.offset(0, -1, 0))
+    let below_id = srv.stage6.blocks.block_id_of_state(below)
+    let soul = if srv.tags is .Some(_) {
+        uo_tag_has(srv, "minecraft:soul_fire_base_blocks", below_id)
+    } else {
+        let bname = s6_block_name_for_state(srv, below)
+        bname == "minecraft:soul_sand" || bname == "minecraft:soul_soil"
+    }
+    let fire_name = if soul { "minecraft:soul_fire" } else { "minecraft:fire" }
+    let fire_state = match s6_resolve_block_state(srv, fire_name) {
+        .Some(pair) => pair.1,
+        .None => 0u32,
+    }
+    if fire_state == 0u32 || fire_state == srv.stage6.blocks.ids.air {
+        return true
+    }
+    if !pr_can_survive_live(srv, rel, fire_state) {
+        return true
+    }
+    let _ = pr_set_block_diff(mut srv, rel, fire_state, .Some(s.conn_id.raw), s.entity_id)
+    let snd = if fire_charge { "minecraft:item.firecharge.use" } else { "minecraft:item.flintandsteel.use" }
+    uo_sound_for(mut srv, snd, rel, 1.0f32, .Some(s.conn_id.raw))
+    if fire_charge {
+        uo_consume_one(mut srv, mut s, slot_idx)
+    } else {
+        uo_damage_tool(mut srv, mut s, slot_idx, item_name)
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Shears
+// ---------------------------------------------------------------------------
+
+priv fn uo_try_shears(
+    mut srv: ServerState,
+    mut s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    item_name: str,
+) -> bool needs { xb_net.NetTransport } {
+    let pos = uio.block_hit.pos
+    let state = srv.world.get_block(pos)
+    let name = s6_block_name_for_state(srv, state)
+    if name == "minecraft:pumpkin" {
+        let face = wi_face_direction(uio.block_hit.direction)
+        let fdir = if face == xb_math.Direction.Up || face == xb_math.Direction.Down {
+            wi_yaw_direction(s.yaw).opposite()
+        } else {
+            face
+        }
+        if s6_resolve_block_state(srv, "minecraft:carved_pumpkin") is .Some(pair) {
+            let wanted = s6_state_with_prop(srv, pair.1, "facing", wi_dir_name(fdir)) ?? pair.1
+            let _ = pr_set_block_diff(mut srv, pos, wanted, .Some(s.conn_id.raw), s.entity_id)
+            uo_sound(mut srv, "minecraft:block.pumpkin.carve", pos, 1.0f32)
+            let sdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+            game_event_dispatch(mut srv, sdim, GE_SHEAR, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, s.entity_id)
+            uo_damage_tool(mut srv, mut s, slot_idx, item_name)
+            return true
+        }
+    }
+    if name == "minecraft:kelp" || name == "minecraft:twisting_vines" || name == "minecraft:weeping_vines"
+        || name == "minecraft:cave_vines" || name == "minecraft:cave_vines_plant"
+    {
+        let age = s6_prop_i32(srv, state, "age")
+        if age < 25i32 {
+            if s6_state_with_prop(srv, state, "age", "25") is .Some(ns) {
+                let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+                uo_sound_for(mut srv, "minecraft:block.growing_plant.crop", pos, 1.0f32, .Some(s.conn_id.raw))
+                let sdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+                game_event_dispatch(mut srv, sdim, GE_SHEAR, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, s.entity_id)
+                uo_damage_tool(mut srv, mut s, slot_idx, item_name)
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Bone meal
+// ---------------------------------------------------------------------------
+
+priv fn uo_apply_edits(mut srv: ServerState, mut edits: Vec<xb_blocks.BlockEditEvent>) needs { xb_net.NetTransport } {
+    pr_apply_edits_diff(mut srv, edits.view_of(), .None, 0i32)
+    edits.clear()
+}
+
+priv fn uo_bonemeal_block(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+) -> bool needs { xb_net.NetTransport } {
+    let name = s6_block_name_for_state(srv, state)
+    let rng = srv.stage6.random_tick_rng
+    let bare = uo_strip_mc(name)
+    // Crops.
+    if bare == "wheat" || bare == "carrots" || bare == "potatoes" || bare == "beetroots"
+        || bare == "torchflower_crop"
+    {
+        let max_age: i32 = if bare == "beetroots" || bare == "torchflower_crop" { 3i32 } else { 7i32 }
+        let age = s6_prop_i32(srv, state, "age")
+        if age >= max_age {
+            srv.stage6.random_tick_rng = rng
+            return false
+        }
+        let inc = rng.next_int_bounded(4) + 2i32
+        if bare == "beetroots" {
+            inc = inc / 3i32
+        } else if bare == "torchflower_crop" {
+            inc = 1i32
+        }
+        let new_age = if age + inc > max_age { max_age } else { age + inc }
+        srv.stage6.random_tick_rng = rng
+        if bare == "torchflower_crop" && new_age >= 3i32 {
+            if s6_resolve_block_state(srv, "minecraft:torchflower") is .Some(pair) {
+                let _ = pr_set_block_diff(mut srv, pos, pair.1, .None, 0i32)
+                return true
+            }
+        }
+        if s6_state_with_prop(srv, state, "age", "$new_age") is .Some(ns) {
+            let _ = pr_set_block_diff(mut srv, pos, ns, .None, 0i32)
+            return true
+        }
+        return false
+    }
+    // Stems.
+    if bare == "pumpkin_stem" || bare == "melon_stem" {
+        let age = s6_prop_i32(srv, state, "age")
+        if age >= 7i32 {
+            srv.stage6.random_tick_rng = rng
+            return false
+        }
+        let inc = rng.next_int_bounded(4) + 2i32
+        srv.stage6.random_tick_rng = rng
+        let new_age = if age + inc > 7i32 { 7i32 } else { age + inc }
+        if s6_state_with_prop(srv, state, "age", "$new_age") is .Some(ns) {
+            let _ = pr_set_block_diff(mut srv, pos, ns, .None, 0i32)
+            return true
+        }
+        return false
+    }
+    // Saplings, propagule, azalea.
+    if bare.ends_with("_sapling") || bare == "azalea" || bare == "flowering_azalea"
+        || bare == "mangrove_propagule"
+    {
+        if bare == "mangrove_propagule" && s6_prop_bool(srv, state, "hanging") {
+            let age = s6_prop_i32(srv, state, "age")
+            if age < 4i32 {
+                let nv = age + 1i32
+                srv.stage6.random_tick_rng = rng
+                if s6_state_with_prop(srv, state, "age", "$nv") is .Some(ns) {
+                    let _ = pr_set_block_diff(mut srv, pos, ns, .None, 0i32)
+                    return true
+                }
+                return false
+            }
+            return false
+        }
+        let valid = xb_blocks.sapling_can_grow(
+            mut srv.world, srv.stage6.blocks, srv.tree_features, pos, state, mut rng,
+        )
+        let min_h = xb_blocks.sapling_min_height(srv.tree_features, state, srv.stage6.blocks)
+        let headroom_ok = !xb_blocks.tg_outside_build_height(srv.world, pos.offset(0, min_h + 1i32, 0))
+        srv.stage6.random_tick_rng = rng
+        if !valid || !headroom_ok {
+            return false
+        }
+        if rng.next_float() < 0.45f32 {
+            let edits: Vec<xb_blocks.BlockEditEvent> = []
+            xb_blocks.bonemeal_grow_sapling(
+                mut srv.world, srv.stage6.blocks, srv.tree_features, pos, state, mut rng, mut edits,
+            )
+            srv.stage6.random_tick_rng = rng
+            if !edits.is_empty() {
+                uo_apply_edits(mut srv, mut edits)
+            }
+        } else {
+            srv.stage6.random_tick_rng = rng
+        }
+        return true
+    }
+    if bare == "sweet_berry_bush" {
+        srv.stage6.random_tick_rng = rng
+        let age = s6_prop_i32(srv, state, "age")
+        if age < 3i32 {
+            let nv = age + 1i32
+            if s6_state_with_prop(srv, state, "age", "$nv") is .Some(ns) {
+                let _ = pr_set_block_diff(mut srv, pos, ns, .None, 0i32)
+                return true
+            }
+        }
+        return false
+    }
+    if bare == "cocoa" {
+        srv.stage6.random_tick_rng = rng
+        let age = s6_prop_i32(srv, state, "age")
+        if age < 2i32 {
+            let nv = age + 1i32
+            if s6_state_with_prop(srv, state, "age", "$nv") is .Some(ns) {
+                let _ = pr_set_block_diff(mut srv, pos, ns, .None, 0i32)
+                return true
+            }
+        }
+        return false
+    }
+    if bare == "nether_wart" || bare == "kelp" || bare == "cave_vines" || bare == "twisting_vines"
+        || bare == "weeping_vines" || bare == "pitcher_crop"
+    {
+        srv.stage6.random_tick_rng = rng
+        let age = s6_prop_i32(srv, state, "age")
+        let max_age: i32 = if bare == "nether_wart" { 3i32 } else if bare == "pitcher_crop" { 4i32 } else { 25i32 }
+        if age >= max_age {
+            return false
+        }
+        let nv = age + 1i32
+        if s6_state_with_prop(srv, state, "age", "$nv") is .Some(ns) {
+            let _ = pr_set_block_diff(mut srv, pos, ns, .None, 0i32)
+            if bare == "pitcher_crop" && nv >= 3i32 {
+                let above = pos.offset(0, 1, 0)
+                let upper = s6_state_with_prop(srv, ns, "half", "upper") ?? ns
+                let _ = pr_set_block_diff(mut srv, above, upper, .None, 0i32)
+            }
+            return true
+        }
+        return false
+    }
+    if bare == "small_dripleaf" {
+        srv.stage6.random_tick_rng = rng
+        if s6_resolve_block_state(srv, "minecraft:big_dripleaf") is .Some(pair) {
+            let facing = s6_prop_value(srv, state, "facing") ?? "north"
+            let lower = s6_state_with_prop(srv, pair.1, "facing", facing) ?? pair.1
+            lower = s6_state_with_prop(srv, lower, "half", "lower") ?? lower
+            let upper = s6_state_with_prop(srv, lower, "half", "upper") ?? lower
+            let _ = pr_set_block_diff(mut srv, pos, lower, .None, 0i32)
+            let _ = pr_set_block_diff(mut srv, pos.offset(0, 1, 0), upper, .None, 0i32)
+            return true
+        }
+        return false
+    }
+    if bare == "grass_block" {
+        let above = pos.offset(0, 1, 0)
+        if !srv.stage6.blocks.meta(srv.world.get_block(above)).is_air
+            || xb_blocks.tg_outside_build_height(srv.world, above)
+        {
+            srv.stage6.random_tick_rng = rng
+            return false
+        }
+        let edits: Vec<xb_blocks.BlockEditEvent> = []
+        xb_blocks.grass_bonemeal_at(
+            mut srv.world, srv.stage6.blocks, srv.tree_features, pos, mut rng, mut edits,
+        )
+        srv.stage6.random_tick_rng = rng
+        if !edits.is_empty() {
+            uo_apply_edits(mut srv, mut edits)
+        }
+        return true
+    }
+    if bare == "moss_block" || bare == "pale_moss_block" {
+        let above = pos.offset(0, 1, 0)
+        if !srv.stage6.blocks.meta(srv.world.get_block(above)).is_air {
+            srv.stage6.random_tick_rng = rng
+            return false
+        }
+        let edits: Vec<xb_blocks.BlockEditEvent> = []
+        let _ = xb_blocks.moss_bonemeal_at(
+            mut srv.world,
+            srv.stage6.blocks,
+            srv.tree_features,
+            pos,
+            bare == "pale_moss_block",
+            mut rng,
+            mut edits,
+        )
+        srv.stage6.random_tick_rng = rng
+        if !edits.is_empty() {
+            uo_apply_edits(mut srv, mut edits)
+        }
+        return true
+    }
+    if bare == "rooted_dirt" {
+        let below = pos.offset(0, -1, 0)
+        if !srv.stage6.blocks.meta(srv.world.get_block(below)).is_air {
+            srv.stage6.random_tick_rng = rng
+            return false
+        }
+        if s6_resolve_block_state(srv, "minecraft:hanging_roots") is .Some(pair) {
+            srv.stage6.random_tick_rng = rng
+            let _ = pr_set_block_diff(mut srv, below, pair.1, .None, 0i32)
+            return true
+        }
+        srv.stage6.random_tick_rng = rng
+        return false
+    }
+    if bare == "crimson_fungus" || bare == "warped_fungus" {
+        let crimson = bare == "crimson_fungus"
+        let required = if crimson { "minecraft:crimson_nylium" } else { "minecraft:warped_nylium" }
+        let below_name = s6_block_name_for_state(srv, srv.world.get_block(pos.offset(0, -1, 0)))
+        let above = pos.offset(0, 1, 0)
+        if below_name != required || xb_blocks.tg_outside_build_height(srv.world, above) {
+            srv.stage6.random_tick_rng = rng
+            return false
+        }
+        if rng.next_float() < 0.4f32 {
+            let edits: Vec<xb_blocks.BlockEditEvent> = []
+            let _ = xb_blocks.fungus_bonemeal_at(
+                mut srv.world,
+                srv.stage6.blocks,
+                srv.tree_features,
+                pos,
+                crimson,
+                mut rng,
+                mut edits,
+            )
+            srv.stage6.random_tick_rng = rng
+            if !edits.is_empty() {
+                uo_apply_edits(mut srv, mut edits)
+            }
+        } else {
+            srv.stage6.random_tick_rng = rng
+        }
+        return true
+    }
+    if bare == "brown_mushroom" || bare == "red_mushroom" {
+        let min_h = xb_blocks.mushroom_min_height(srv.tree_features, state, srv.stage6.blocks)
+        if min_h <= 0i32 || xb_blocks.tg_outside_build_height(srv.world, pos.offset(0, min_h, 0)) {
+            srv.stage6.random_tick_rng = rng
+            return false
+        }
+        if rng.next_float() < 0.4f32 {
+            let edits: Vec<xb_blocks.BlockEditEvent> = []
+            let _ = xb_blocks.grow_huge_mushroom_at(
+                mut srv.world,
+                srv.stage6.blocks,
+                srv.tree_features,
+                pos,
+                state,
+                mut rng,
+                mut edits,
+            )
+            srv.stage6.random_tick_rng = rng
+            if !edits.is_empty() {
+                uo_apply_edits(mut srv, mut edits)
+            }
+        } else {
+            srv.stage6.random_tick_rng = rng
+        }
+        return true
+    }
+    if bare == "crimson_nylium" || bare == "warped_nylium" {
+        let above = pos.offset(0, 1, 0)
+        if !srv.stage6.blocks.meta(srv.world.get_block(above)).is_air
+            || xb_blocks.tg_outside_build_height(srv.world, above)
+        {
+            srv.stage6.random_tick_rng = rng
+            return false
+        }
+        let edits: Vec<xb_blocks.BlockEditEvent> = []
+        let _ = xb_blocks.nylium_bonemeal_at(
+            mut srv.world,
+            srv.stage6.blocks,
+            srv.tree_features,
+            pos,
+            mut rng,
+            mut edits,
+        )
+        srv.stage6.random_tick_rng = rng
+        if !edits.is_empty() {
+            uo_apply_edits(mut srv, mut edits)
+        }
+        return true
+    }
+    if bare == "sugar_cane" {
+        srv.stage6.random_tick_rng = rng
+        let above = pos.offset(0, 1, 0)
+        if !srv.stage6.blocks.meta(srv.world.get_block(above)).is_air {
+            return false
+        }
+        let cane = match s6_resolve_block_state(srv, "minecraft:sugar_cane") {
+            .Some(pair) => pair.1,
+            .None => return false,
+        }
+        let _ = pr_set_block_diff(mut srv, above, cane, .None, 0i32)
+        return true
+    }
+    srv.stage6.random_tick_rng = rng
+    false
+}
+
+priv fn uo_try_bonemeal(
+    mut srv: ServerState,
+    mut s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    item_name: str,
+) -> bool needs { xb_net.NetTransport } {
+    let pos = uio.block_hit.pos
+    let state = srv.world.get_block(pos)
+    let changed = uo_bonemeal_block(mut srv, pos, state)
+    if changed {
+        broadcast_level_event(mut srv, 1505, pos, 15, false, .None)
+        let new_state = srv.world.get_block(pos)
+        broadcast_level_event(mut srv, 2001, pos, new_state.cast_signed(), false, .None)
+        uo_sound(mut srv, "minecraft:item.bone_meal.use", pos, 1.0f32)
+        uo_consume_one(mut srv, mut s, slot_idx)
+        let holder = s.name.clone()
+        uo_used(mut srv, holder, item_name)
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// Ender eye / end portal
+// ---------------------------------------------------------------------------
+
+priv fn uo_end_frame_ready(srv: ServerState, cx: i32, cy: i32, cz: i32) -> bool {
+    for d in -1i32..=1i32 {
+        let north = xb_math.BlockPos.new(cx + d, cy, cz - 2i32)
+        let south = xb_math.BlockPos.new(cx + d, cy, cz + 2i32)
+        let west = xb_math.BlockPos.new(cx - 2i32, cy, cz + d)
+        let east = xb_math.BlockPos.new(cx + 2i32, cy, cz + d)
+        if !uo_frame_ok(srv, north, "south") { return false }
+        if !uo_frame_ok(srv, south, "north") { return false }
+        if !uo_frame_ok(srv, west, "east") { return false }
+        if !uo_frame_ok(srv, east, "west") { return false }
+    }
+    true
+}
+
+priv fn uo_frame_ok(srv: ServerState, pos: xb_math.BlockPos, facing: str) -> bool {
+    let st = srv.world.get_block(pos)
+    if !s6_state_name_is(srv, st, "minecraft:end_portal_frame") {
+        return false
+    }
+    if !s6_prop_bool(srv, st, "eye") {
+        return false
+    }
+    let fv = s6_prop_value(srv, st, "facing")
+    if fv is .Some(f) {
+        return f == facing
+    }
+    false
+}
+
+priv fn uo_try_end_portal(mut srv: ServerState, frame_pos: xb_math.BlockPos) -> bool needs { xb_net.NetTransport } {
+    let end_portal = match s6_resolve_block_state(srv, "minecraft:end_portal") {
+        .Some(pair) => pair.1,
+        .None => return false,
+    }
+    // The 5x5 frame ring: the clicked frame lies on one of the four sides at offset 2.
+    for side in 0..4u32 {
+        for d in -1i32..=1i32 {
+            let (cx, cz): (i32, i32) = if side == 0u32 {
+                (frame_pos.x + 2i32, frame_pos.z + d)
+            } else if side == 1u32 {
+                (frame_pos.x - 2i32, frame_pos.z + d)
+            } else if side == 2u32 {
+                (frame_pos.x + d, frame_pos.z + 2i32)
+            } else {
+                (frame_pos.x + d, frame_pos.z - 2i32)
+            }
+            if uo_end_frame_ready(srv, cx, frame_pos.y, cz) {
+                for dx in -1i32..=1i32 {
+                    for dz in -1i32..=1i32 {
+                        let p = xb_math.BlockPos.new(cx + dx, frame_pos.y, cz + dz)
+                        let _ = pr_set_block_diff(mut srv, p, end_portal, .None, 0i32)
+                    }
+                }
+                let center = xb_math.BlockPos.new(cx, frame_pos.y, cz)
+                broadcast_level_event(mut srv, 1038, center, 0, true, .None)
+                srv.stage10.portal_count += 1u32
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn uo_try_ender_eye(
+    mut srv: ServerState,
+    mut s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    item_name: str,
+) -> bool needs { xb_net.NetTransport } {
+    let pos = uio.block_hit.pos
+    let state = srv.world.get_block(pos)
+    let name = s6_block_name_for_state(srv, state)
+    if name != "minecraft:end_portal_frame" || s6_prop_bool(srv, state, "eye") {
+        return false
+    }
+    if s6_state_with_prop(srv, state, "eye", "true") is .Some(ns) {
+        let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+        broadcast_level_event(mut srv, 1503, pos, 0, false, .None)
+        uo_sound(mut srv, "minecraft:block.end_portal_frame.fill", pos, 1.0f32)
+        uo_consume_one(mut srv, mut s, slot_idx)
+        let holder = s.name.clone()
+        uo_used(mut srv, holder, item_name)
+        let _ = uo_try_end_portal(mut srv, pos)
+        return true
+    }
+    false
+}
+
+priv fn uo_note_pitch(note: i32) -> f32 {
+    match note {
+        0 => 0.5f32,
+        1 => 0.52973155f32,
+        2 => 0.5612310f32,
+        3 => 0.59460354f32,
+        4 => 0.62996054f32,
+        5 => 0.6674199f32,
+        6 => 0.70710677f32,
+        7 => 0.74915355f32,
+        8 => 0.7937005f32,
+        9 => 0.8408964f32,
+        10 => 0.8908987f32,
+        11 => 0.9438743f32,
+        12 => 1.0f32,
+        13 => 1.0594631f32,
+        14 => 1.1224620f32,
+        15 => 1.1892071f32,
+        16 => 1.2599211f32,
+        17 => 1.3348398f32,
+        18 => 1.4142135f32,
+        19 => 1.4983071f32,
+        20 => 1.5874010f32,
+        21 => 1.6817929f32,
+        22 => 1.7817974f32,
+        23 => 1.8877486f32,
+        24 => 2.0f32,
+        _ => 1.0f32,
+    }
+}
+
+priv fn uo_note_sound(inst: str) -> str {
+    match inst {
+        "harp" => "minecraft:block.note_block.harp",
+        "basedrum" => "minecraft:block.note_block.basedrum",
+        "snare" => "minecraft:block.note_block.snare",
+        "hat" => "minecraft:block.note_block.hat",
+        "bass" => "minecraft:block.note_block.bass",
+        "flute" => "minecraft:block.note_block.flute",
+        "bell" => "minecraft:block.note_block.bell",
+        "guitar" => "minecraft:block.note_block.guitar",
+        "chime" => "minecraft:block.note_block.chime",
+        "xylophone" => "minecraft:block.note_block.xylophone",
+        "iron_xylophone" => "minecraft:block.note_block.iron_xylophone",
+        "cow_bell" => "minecraft:block.note_block.cow_bell",
+        "didgeridoo" => "minecraft:block.note_block.didgeridoo",
+        "bit" => "minecraft:block.note_block.bit",
+        "banjo" => "minecraft:block.note_block.banjo",
+        "pling" => "minecraft:block.note_block.pling",
+        "trumpet" => "minecraft:block.note_block.trumpet",
+        "trumpet_exposed" => "minecraft:block.note_block.trumpet_exposed",
+        "trumpet_oxidized" => "minecraft:block.note_block.trumpet_oxidized",
+        "trumpet_weathered" => "minecraft:block.note_block.trumpet_weathered",
+        "zombie" => "minecraft:block.note_block.imitate.zombie",
+        "skeleton" => "minecraft:block.note_block.imitate.skeleton",
+        "creeper" => "minecraft:block.note_block.imitate.creeper",
+        "dragon" => "minecraft:block.note_block.imitate.ender_dragon",
+        "wither_skeleton" => "minecraft:block.note_block.imitate.wither_skeleton",
+        "piglin" => "minecraft:block.note_block.imitate.piglin",
+        _ => "minecraft:block.note_block.harp",
+    }
+}
+
+priv fn uo_note_is_tunable(inst: str) -> bool {
+    match inst {
+        "zombie" | "skeleton" | "creeper" | "dragon" | "wither_skeleton" | "piglin" | "custom_head" => false,
+        _ => true,
+    }
+}
+
+priv fn uo_note_works_above(inst: str) -> bool {
+    match inst {
+        "zombie" | "skeleton" | "creeper" | "dragon" | "wither_skeleton" | "piglin" | "custom_head" => true,
+        _ => false,
+    }
+}
+
+priv fn uo_jukebox_song_id(srv: ServerState, record: xb_menu.ItemStack) -> i32 {
+    if xb_menu.is_empty(record) {
+        return 0
+    }
+    let item_name = menu_item_name(srv, record.item_id)
+    let bare = uo_strip_mc(item_name)
+    if !bare.starts_with("music_disc_") {
+        return 0
+    }
+    let song = bare[11..bare.len()].clone()
+    match srv.synced_registries.entry_index("minecraft:jukebox_song", "minecraft:$song") {
+        .Some(idx) => idx.cast_signed(),
+        .None => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Music discs / jukebox
+// ---------------------------------------------------------------------------
+
+priv fn uo_try_music_disc(
+    mut srv: ServerState,
+    mut s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    item_name: str,
+) -> bool needs { xb_net.NetTransport } {
+    let pos = uio.block_hit.pos
+    let name = s6_block_name_for_state(srv, srv.world.get_block(pos))
+    if name != "minecraft:jukebox" {
+        return false
+    }
+    let existing: Option<xb_block_entities.JukeboxBe> = .None
+    if srv.stage6.block_entities.get_view(pos) is .Some(be) {
+        if be is .Jukebox(j) {
+            existing = .Some(xb_block_entities.JukeboxBe {
+                record_item: xb_menu.clone_stack(j.record_item),
+                ticks_since_song_started: j.ticks_since_song_started,
+                playing: j.playing,
+                comparator_signal: j.comparator_signal,
+                extra: xb_nbt.clone_compound(j.extra),
+            })
+        }
+    }
+    if existing is .Some(jb) {
+        if !xb_menu.is_empty(jb.record_item) {
+            let old = xb_menu.clone_stack(jb.record_item)
+            let j = jb
+            xb_block_entities.jukebox_eject_record(mut j)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Jukebox(move j))
+            let state_now = srv.world.get_block(pos)
+            if s6_state_with_prop(srv, state_now, "has_record", "false") is .Some(ns) {
+                let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+            }
+            broadcast_level_event(mut srv, 1011, pos, 0, false, .None)
+            wi_spawn_drop_at(
+                mut srv,
+                pos.x.to_f64() + 0.5,
+                pos.y.to_f64() + 1.0,
+                pos.z.to_f64() + 0.5,
+                move old,
+            )
+            uo_sound(mut srv, "minecraft:block.jukebox.eject", pos, 1.0f32)
+            return true
+        }
+        let j = jb
+        let rec = xb_menu.clone_stack(s.inventory.slots[slot_idx])
+        let song_id = uo_jukebox_song_id(srv, rec)
+        xb_block_entities.jukebox_insert_record(mut j, move rec, 1u8)
+        srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Jukebox(move j))
+        let state_now = srv.world.get_block(pos)
+        if s6_state_with_prop(srv, state_now, "has_record", "true") is .Some(ns) {
+            let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+        }
+        broadcast_level_event(mut srv, 1010, pos, song_id, false, .None)
+        broadcast_sound(
+            mut srv,
+            "minecraft:block.jukebox.insert",
+            xb_proto.SOUND_SRC_BLOCKS,
+            pos.x.to_f64() + 0.5,
+            pos.y.to_f64() + 0.5,
+            pos.z.to_f64() + 0.5,
+            2.0f32,
+            1.0f32,
+            .None,
+        )
+        uo_consume_one(mut srv, mut s, slot_idx)
+        let holder = s.name.clone()
+        award_custom_holder(mut srv, holder.clone(), "minecraft:play_record")
+        uo_used(mut srv, holder, item_name)
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Compass on lodestone
+// ---------------------------------------------------------------------------
+
+priv fn uo_try_lodestone(
+    mut srv: ServerState,
+    mut s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    item_name: str,
+) -> bool needs { xb_net.NetTransport } {
+    if item_name != "minecraft:compass" {
+        return false
+    }
+    let pos = uio.block_hit.pos
+    let name = s6_block_name_for_state(srv, srv.world.get_block(pos))
+    if name != "minecraft:lodestone" {
+        return false
+    }
+    if slot_idx >= s.inventory.slots.len() {
+        return false
+    }
+    let dim_name = if srv.active_dim == 1u8 {
+        "minecraft:the_nether"
+    } else if srv.active_dim == 2u8 {
+        "minecraft:the_end"
+    } else {
+        "minecraft:overworld"
+    }
+    let tracker = xb_nbt.NbtCompound.new()
+    let target = xb_nbt.NbtCompound.new()
+    target.put_str("dimension", dim_name)
+    let pvec: Vec<i32> = [pos.x, pos.y, pos.z]
+    target.put_int_array("pos", move pvec)
+    tracker.put_compound("target", move target)
+    tracker.put_bool("tracked", true)
+    s.inventory.slots[slot_idx].components.put_compound("minecraft:lodestone_tracker", move tracker)
+    wi_cauldron_sync_slot(mut srv, mut s)
+    let holder = s.name.clone()
+    uo_used(mut srv, holder, item_name)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Dyes / ink / glow ink on signs
+// ---------------------------------------------------------------------------
+
+priv fn uo_try_sign_color(
+    mut srv: ServerState,
+    mut s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    item_name: str,
+) -> bool needs { xb_net.NetTransport } {
+    if item_name != "minecraft:ink_sac" && item_name != "minecraft:glow_ink_sac" && !item_name.ends_with("_dye") {
+        return false
+    }
+    let pos = uio.block_hit.pos
+    let name = s6_block_name_for_state(srv, srv.world.get_block(pos))
+    if !name.ends_with("_sign") {
+        return false
+    }
+    let updated = false
+    if srv.stage6.block_entities.get_view(pos) is .Some(be) {
+        if be is .Sign(sg) {
+            let bare = uo_strip_mc(item_name)
+            let new_color = sg.front_color.clone()
+            let new_glow_f = sg.front_glowing
+            let new_glow_b = sg.back_glowing
+            if item_name.ends_with("_dye") {
+                new_color = bare[0..(bare.len() - 4u64)].clone()
+            } else if item_name == "minecraft:ink_sac" {
+                new_glow_f = false
+                new_glow_b = false
+            } else if item_name == "minecraft:glow_ink_sac" {
+                new_glow_f = true
+                new_glow_b = true
+            }
+            let snew = xb_block_entities.SignBe {
+                front_lines: uo_clone_lines(sg.front_lines.view_of()),
+                back_lines: uo_clone_lines(sg.back_lines),
+                front_color: new_color.clone(),
+                back_color: new_color,
+                front_glowing: new_glow_f,
+                back_glowing: new_glow_b,
+                waxed: sg.waxed,
+                glowing: new_glow_f || new_glow_b,
+                extra: xb_nbt.clone_compound(sg.extra),
+            }
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Sign(move snew))
+            stage6_broadcast_be_at(mut srv, pos)
+            updated = true
+        }
+    }
+    if updated {
+        let snd = if item_name == "minecraft:glow_ink_sac" {
+            "minecraft:item.glow_ink_sac.use"
+        } else if item_name == "minecraft:ink_sac" {
+            "minecraft:item.ink_sac.use"
+        } else {
+            "minecraft:item.dye.use"
+        }
+        uo_sound(mut srv, snd, pos, 1.0f32)
+        uo_consume_one(mut srv, mut s, slot_idx)
+        let holder = s.name.clone()
+        uo_used(mut srv, holder, item_name)
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Boats, rafts, minecarts, water lily
+// ---------------------------------------------------------------------------
+
+priv fn uo_try_minecart(
+    mut srv: ServerState,
+    mut s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    item_name: str,
+) -> bool needs { xb_net.NetTransport } {
+    let bare = uo_strip_mc(item_name)
+    if bare != "minecart" && !bare.ends_with("_minecart") {
+        return false
+    }
+    let pos = uio.block_hit.pos
+    let state = srv.world.get_block(pos)
+    if !srv.stage6.blocks.state_has_tag(state, xb_blocks.BTAG_RAILS) {
+        return true
+    }
+    let offset: f64 = 0.0
+    if s6_prop_value(srv, state, "shape") is .Some(shape) {
+        if shape.starts_with("ascending") {
+            offset = 0.5
+        }
+    }
+    let sx = pos.x.to_f64() + 0.5
+    let sy = pos.y.to_f64() + 0.0625 + offset
+    let sz = pos.z.to_f64() + 0.5
+    if summon_mob(mut srv, item_name, sx, sy, sz) is .Err(_) {
+        return true
+    }
+    uo_consume_one(mut srv, mut s, slot_idx)
+    let holder = s.name.clone()
+    uo_used(mut srv, holder, item_name)
+    true
+}
+
+priv fn uo_try_water_lily(
+    mut srv: ServerState,
+    mut s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    item_name: str,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
+    if item_name != "minecraft:lily_pad" {
+        return false
+    }
+    let _ = pr_place_block_live(mut srv, mut s, uio, slot_idx, item_name, false)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Item dispatcher (`Item.useOn`)
+// ---------------------------------------------------------------------------
+
+/// `ScaffoldingBlockItem`: delegates directly to the shared `oplp_plan_item_placement`
+/// scaffolding walk, distance-7 refusal, pose-aware fit check, and diff-based apply.
+priv fn uo_try_scaffolding(
+    mut srv: ServerState,
+    mut s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    item_name: str,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
+    let _ = pr_place_block_live(mut srv, mut s, uio, slot_idx, item_name, false)
+    true
+}
+
+/// Returns `true` when the item-on-block interaction was consumed.
+pub fn wi_use_on_item(
+    mut srv: ServerState,
+    mut s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    item_name: str,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
+    if item_name == "" || item_name == "minecraft:air" {
+        return false
+    }
+    if decor_try_use_on(mut srv, mut s, uio, slot_idx, item_name) {
+        return true
+    }
+    let bare = uo_strip_mc(item_name)
+    if item_name == "minecraft:scaffolding" {
+        return uo_try_scaffolding(mut srv, mut s, uio, slot_idx, item_name)
+    }
+    if item_name == "minecraft:flint_and_steel" {
+        return uo_try_flint(mut srv, mut s, uio, slot_idx, item_name, false)
+    }
+    if item_name == "minecraft:fire_charge" {
+        return uo_try_flint(mut srv, mut s, uio, slot_idx, item_name, true)
+    }
+    if item_name == "minecraft:bone_meal" {
+        return uo_try_bonemeal(mut srv, mut s, uio, slot_idx, item_name)
+    }
+    if item_name == "minecraft:ender_eye" {
+        return uo_try_ender_eye(mut srv, mut s, uio, slot_idx, item_name)
+    }
+    if bare.ends_with("_axe") {
+        let pos = uio.block_hit.pos
+        let state = srv.world.get_block(pos)
+        let name = s6_block_name_for_state(srv, state)
+        let stripped = uo_axe_strip_name(name)
+        if stripped != "" {
+            return uo_do_transform(mut srv, mut s, pos, state, slot_idx, stripped, "minecraft:item.axe.strip", item_name, true)
+        }
+        let scraped = uo_axe_scrape_name(name)
+        if scraped != "" {
+            return uo_do_transform(mut srv, mut s, pos, state, slot_idx, scraped, "minecraft:item.axe.scrape", item_name, true)
+        }
+        let waxoff = uo_axe_wax_off_name(name)
+        if waxoff != "" {
+            return uo_do_transform(mut srv, mut s, pos, state, slot_idx, waxoff, "minecraft:item.axe.wax_off", item_name, true)
+        }
+        return false
+    }
+    if bare.ends_with("_hoe") {
+        let pos = uio.block_hit.pos
+        let state = srv.world.get_block(pos)
+        if uo_try_hoe(mut srv, mut s, pos, state, uio, slot_idx, item_name) {
+            return true
+        }
+        // Coarse dirt -> dirt is also a hoe transform.
+        let name = s6_block_name_for_state(srv, state)
+        if name == "minecraft:coarse_dirt" && srv.stage6.blocks.meta(srv.world.get_block(pos.offset(0, 1, 0))).is_air {
+            if s6_resolve_block_state(srv, "minecraft:dirt") is .Some(pair) {
+                let _ = pr_set_block_diff(mut srv, pos, pair.1, .Some(s.conn_id.raw), s.entity_id)
+                uo_sound_for(mut srv, "minecraft:item.hoe.till", pos, 1.0f32, .Some(s.conn_id.raw))
+                let holder = s.name.clone()
+                uo_used(mut srv, holder, item_name)
+                uo_damage_tool(mut srv, mut s, slot_idx, item_name)
+                return true
+            }
+        }
+        return false
+    }
+    if bare.ends_with("_shovel") {
+        let pos = uio.block_hit.pos
+        let state = srv.world.get_block(pos)
+        if uo_try_shovel(mut srv, mut s, pos, state, slot_idx, item_name) {
+            return true
+        }
+        // Campfire dousing is also ShovelItem behaviour.
+        let name = s6_block_name_for_state(srv, state)
+        if name.ends_with("campfire") && s6_prop_bool(srv, state, "lit") {
+            broadcast_level_event(mut srv, 1009, pos, 0, false, .Some(s.conn_id.raw))
+            if s6_state_with_prop(srv, state, "lit", "false") is .Some(ns) {
+                let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+            }
+            uo_damage_tool(mut srv, mut s, slot_idx, item_name)
+            return true
+        }
+        return false
+    }
+    if item_name == "minecraft:shears" {
+        return uo_try_shears(mut srv, mut s, uio, slot_idx, item_name)
+    }
+    if item_name == "minecraft:honeycomb" {
+        let pos = uio.block_hit.pos
+        let state = srv.world.get_block(pos)
+        return uo_try_honeycomb(mut srv, mut s, pos, state, slot_idx, item_name)
+    }
+    if item_name.starts_with("minecraft:music_disc_") {
+        return uo_try_music_disc(mut srv, mut s, uio, slot_idx, item_name)
+    }
+    if item_name == "minecraft:compass" {
+        return uo_try_lodestone(mut srv, mut s, uio, slot_idx, item_name)
+    }
+    if item_name == "minecraft:ink_sac" || item_name == "minecraft:glow_ink_sac" || item_name.ends_with("_dye") {
+        return uo_try_sign_color(mut srv, mut s, uio, slot_idx, item_name)
+    }
+    if bare == "minecart" || bare.ends_with("_minecart") {
+        return uo_try_minecart(mut srv, mut s, uio, slot_idx, item_name)
+    }
+    if item_name == "minecraft:lily_pad" {
+        return uo_try_water_lily(mut srv, mut s, uio, slot_idx, item_name)
+    }
+    if item_name == "minecraft:brush" {
+        let bname0 = s6_block_name_for_state(srv, srv.world.get_block(uio.block_hit.pos))
+        if bname0 == "minecraft:suspicious_sand" || bname0 == "minecraft:suspicious_gravel" {
+            return start_brush_block(mut srv, s.conn_id.raw, mut s, uio.block_hit.pos, uio.hand, slot_idx)
+        }
+    }
+    if item_name == "minecraft:lead" {
+        let bname0 = s6_block_name_for_state(srv, srv.world.get_block(uio.block_hit.pos))
+        let b0 = uo_strip_mc(bname0)
+        if b0.ends_with("_fence") || b0 == "fence" || b0 == "nether_brick_fence" {
+            return lead_use_on_fence(mut srv, mut s, uio.block_hit.pos, slot_idx)
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Block use without item dispatch (doors, redstone components, containers...)
+// ---------------------------------------------------------------------------
+
+/// Plays the note stored in the note block `state` at `pos` (silent when covered).
+priv fn uo_play_note(mut srv: ServerState, s: Session, pos: xb_math.BlockPos, state: u32) needs { xb_net.NetTransport } {
+    let inst = s6_prop_value(srv, state, "instrument") ?? "harp"
+    let above = srv.world.get_block(pos.offset(0, 1, 0))
+    if !uo_note_works_above(inst) && !srv.stage6.blocks.meta(above).is_air {
+        return
+    }
+    let pitch = if uo_note_is_tunable(inst) { uo_note_pitch(s6_prop_i32(srv, state, "note")) } else { 1.0f32 }
+    let x = pos.x.to_f64() + 0.5
+    let y = pos.y.to_f64() + 0.5
+    let z = pos.z.to_f64() + 0.5
+    broadcast_sound(mut srv, uo_note_sound(inst), xb_proto.SOUND_SRC_RECORDS, x, y, z, 3.0f32, pitch, .None)
+    let bid = srv.stage6.blocks.block_id_of_state(state)
+    s6_broadcast_block_event(mut srv, xb_redstone.BlockEvent { pos, block_id: bid, b0: 0u8, b1: 0u8 })
+    let ndim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+    game_event_dispatch(mut srv, ndim, GE_NOTE_BLOCK_PLAY, x, y, z, s.entity_id)
+}
+
+/// Moves a dragon egg to a random free block nearby.
+priv fn uo_teleport_dragon_egg(mut srv: ServerState, pos: xb_math.BlockPos, state: u32) needs { xb_net.NetTransport } {
+    let rng = srv.stage6.random_tick_rng
+    let moved = false
+    let target = pos
+    for _ in 0..1000 {
+        let tx = pos.x + rng.next_int_bounded(16) - rng.next_int_bounded(16)
+        let ty = pos.y + rng.next_int_bounded(8) - rng.next_int_bounded(8)
+        let tz = pos.z + rng.next_int_bounded(16) - rng.next_int_bounded(16)
+        if ty < -64i32 || ty >= 320i32 {
+            continue
+        }
+        if !srv.stage7.world_border.is_inside(srv.tick, tx.to_f64() + 0.5f64, tz.to_f64() + 0.5f64) {
+            continue
+        }
+        let cand = xb_math.BlockPos.new(tx, ty, tz)
+        if srv.stage6.blocks.meta(srv.world.get_block(cand)).is_air {
+            target = cand
+            moved = true
+            break
+        }
+    }
+    srv.stage6.random_tick_rng = rng
+    if moved {
+        let _ = pr_set_block_diff(mut srv, pos, srv.stage6.blocks.ids.air, .None, 0i32)
+        let _ = pr_set_block_diff(mut srv, target, state, .None, 0i32)
+        broadcast_level_event(mut srv, 2003, pos, 0, false, .None)
+    }
+}
+
+/// The block's reaction to a player starting to dig it (not in creative mode).
+pub fn uo_attack_block(
+    mut srv: ServerState,
+    s: Session,
+    pos: xb_math.BlockPos,
+    state: u32,
+    bare: str,
+) needs { xb_net.NetTransport } {
+    if bare == "note_block" {
+        uo_play_note(mut srv, s, pos, state)
+        award_custom_holder(mut srv, s.name.clone(), "minecraft:play_noteblock")
+    } else if bare == "redstone_ore" || bare == "deepslate_redstone_ore" {
+        if s6_state_with_prop(srv, state, "lit", "true") is .Some(ns) {
+            if ns != state {
+                let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+            }
+        }
+    } else if bare == "dragon_egg" {
+        uo_teleport_dragon_egg(mut srv, pos, state)
+    }
+}
+
+/// Returns `true` when the block right-click interaction was consumed.
+pub fn wi_use_block_interact(
+    mut srv: ServerState,
+    mut s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    item_name: str,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
+    let pos = uio.block_hit.pos
+    let state = srv.world.get_block(pos)
+    let name = s6_block_name_for_state(srv, state)
+    let bare = uo_strip_mc(name)
+    // Iron doors and iron trapdoors cannot be toggled by hand.
+    if bare == "iron_door" || bare == "iron_trapdoor" {
+        return false
+    }
+    // Doors, trapdoors, fence gates: toggle open via shared dispatch (syncs door partner half).
+    if bare.ends_with("_door") || bare.ends_with("_trapdoor") || bare.ends_with("_fence_gate") {
+        let open = s6_prop_bool(srv, state, "open")
+        let next_opt = if open {
+            s6_state_with_prop(srv, state, "open", "false")
+        } else {
+            s6_state_with_prop(srv, state, "open", "true")
+        }
+        if next_opt is .Some(ns) {
+            let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+            let sound = if bare.ends_with("_door") {
+                uo_door_sound(bare, !open)
+            } else if bare.ends_with("_trapdoor") {
+                uo_trapdoor_sound(bare, !open)
+            } else {
+                uo_gate_sound(bare, !open)
+            }
+            uo_sound_for(mut srv, sound, pos, 1.0f32, .Some(s.conn_id.raw))
+            return true
+        }
+        return false
+    }
+    // Buttons and levers: toggle powered and schedule/clear.
+    if bare.ends_with("_button") {
+        let powered = s6_prop_bool(srv, state, "powered")
+        if !powered {
+            if s6_state_with_prop(srv, state, "powered", "true") is .Some(ns) {
+                let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+                let sound = uo_button_sound(bare, true)
+                uo_sound_for(mut srv, sound, pos, 1.0f32, .Some(s.conn_id.raw))
+                let due = srv.tick + 20u64
+                srv.stage6.arrow_buttons.insert(pos.pack_long(), due)
+                return true
+            }
+        }
+        return true
+    }
+    if bare == "lever" {
+        let powered = s6_prop_bool(srv, state, "powered")
+        let val = if powered { "false" } else { "true" }
+        if s6_state_with_prop(srv, state, "powered", val) is .Some(ns) {
+            let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+            if powered {
+                uo_sound_for(mut srv, "minecraft:block.lever.click", pos, 0.5f32, .Some(s.conn_id.raw))
+            } else {
+                uo_sound_for(mut srv, "minecraft:block.lever.click", pos, 0.6f32, .Some(s.conn_id.raw))
+            }
+            return true
+        }
+        return true
+    }
+
+    // A right click raises the note by one and plays it; a left click only plays it.
+    if bare == "note_block" {
+        let note = s6_prop_i32(srv, state, "note")
+        let next_note = if note >= 24i32 { 0i32 } else { note + 1i32 }
+        if s6_state_with_prop(srv, state, "note", "$next_note") is .Some(ns) {
+            let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+            uo_play_note(mut srv, s, pos, ns)
+            award_custom_holder(mut srv, s.name.clone(), "minecraft:tune_noteblock")
+        }
+        return true
+    }
+    if bare == "daylight_detector" {
+        let inv = s6_prop_bool(srv, state, "inverted")
+        let val = if inv { "false" } else { "true" }
+        if s6_state_with_prop(srv, state, "inverted", val) is .Some(ns) {
+            let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+            return true
+        }
+        return true
+    }
+    if bare == "repeater" {
+        let delay = s6_prop_i32(srv, state, "delay")
+        let next = if delay >= 4i32 { 1i32 } else { delay + 1i32 }
+        if s6_state_with_prop(srv, state, "delay", "$next") is .Some(ns) {
+            let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+            uo_sound_for(mut srv, "minecraft:block.repeater.click", pos, 1.0f32, .Some(s.conn_id.raw))
+            return true
+        }
+        return true
+    }
+    if bare == "comparator" {
+        let mode = s6_prop_value(srv, state, "mode") ?? "compare"
+        let next = if mode == "compare" { "subtract" } else { "compare" }
+        if s6_state_with_prop(srv, state, "mode", next) is .Some(ns) {
+            let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+            uo_sound_for(mut srv, "minecraft:block.comparator.click", pos, 1.0f32, .Some(s.conn_id.raw))
+            return true
+        }
+        return true
+    }
+    // Bell: ring via the existing stage 6 timeline.
+    if bare == "bell" {
+        let now = srv.tick
+        s6_bell_ring(mut srv, pos, now)
+        award_custom_holder(mut srv, s.name.clone(), "minecraft:bell_ring")
+        return true
+    }
+    // Sweet berries harvest: age >= 2 resets to 1 and drops berries.
+    if bare == "sweet_berry_bush" {
+        let age = s6_prop_i32(srv, state, "age")
+        if age >= 2i32 {
+            let count = if age >= 3i32 { 2i32 } else { 1i32 }
+            if s6_state_with_prop(srv, state, "age", "1") is .Some(ns) {
+                let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+                if new_item_stack_by_name(srv, "minecraft:sweet_berries", count.to_u8()) is .Some(st) {
+                    let leftover = xb_menu.give_item(mut s.inventory, move st)
+                    if !xb_menu.is_empty(leftover) {
+                        wi_spawn_drop_from_player(mut srv, s, move leftover)
+                    }
+                    wi_cauldron_sync_slot(mut srv, mut s)
+                }
+            }
+        }
+        return true
+    }
+    // Cave vines berries harvest.
+    if bare == "cave_vines" || bare == "cave_vines_plant" {
+        if s6_prop_bool(srv, state, "berries") {
+            if s6_state_with_prop(srv, state, "berries", "false") is .Some(ns) {
+                let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+                if new_item_stack_by_name(srv, "minecraft:glow_berries", 1u8) is .Some(st) {
+                    let leftover = xb_menu.give_item(mut s.inventory, move st)
+                    if !xb_menu.is_empty(leftover) {
+                        wi_spawn_drop_from_player(mut srv, s, move leftover)
+                    }
+                    wi_cauldron_sync_slot(mut srv, mut s)
+                }
+            }
+            return true
+        }
+        return false
+    }
+    // Jukebox: eject a disc when present; inserting is handled by the item dispatcher.
+    if bare == "jukebox" {
+        if srv.stage6.block_entities.get_view(pos) is .Some(be) {
+            if be is .Jukebox(j) {
+                if !xb_menu.is_empty(j.record_item) {
+                    let old = xb_menu.clone_stack(j.record_item)
+                    let jcopy = xb_block_entities.JukeboxBe {
+                        record_item: xb_menu.clone_stack(j.record_item),
+                        ticks_since_song_started: j.ticks_since_song_started,
+                        playing: j.playing,
+                        comparator_signal: j.comparator_signal,
+                        extra: xb_nbt.clone_compound(j.extra),
+                    }
+                    xb_block_entities.jukebox_eject_record(mut jcopy)
+                    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Jukebox(move jcopy))
+                    let state_now2 = srv.world.get_block(pos)
+                    if s6_state_with_prop(srv, state_now2, "has_record", "false") is .Some(ns) {
+                        let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+                    }
+                    broadcast_level_event(mut srv, 1011, pos, 0, false, .None)
+                    wi_spawn_drop_at(
+                        mut srv,
+                        pos.x.to_f64() + 0.5,
+                        pos.y.to_f64() + 1.0,
+                        pos.z.to_f64() + 0.5,
+                        move old,
+                    )
+                    uo_sound(mut srv, "minecraft:block.jukebox.eject", pos, 1.0f32)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    // Redstone ore lights when clicked (the random tick unlights it again).
+    if bare == "redstone_ore" || bare == "deepslate_redstone_ore" {
+        if s6_prop_value(srv, state, "lit") is .Some("false") {
+            if s6_state_with_prop(srv, state, "lit", "true") is .Some(ns) {
+                let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+            }
+        }
+        return true
+    }
+    // Redstone wire dot/cross toggle (all sides none <-> all sides side) when nothing connects.
+    if bare == "redstone_wire" && item_name == "" {
+        let all_none = s6_prop_value(srv, state, "north") is .Some("none")
+            && s6_prop_value(srv, state, "east") is .Some("none")
+            && s6_prop_value(srv, state, "south") is .Some("none")
+            && s6_prop_value(srv, state, "west") is .Some("none")
+        let all_side = s6_prop_value(srv, state, "north") is .Some("side")
+            && s6_prop_value(srv, state, "east") is .Some("side")
+            && s6_prop_value(srv, state, "south") is .Some("side")
+            && s6_prop_value(srv, state, "west") is .Some("side")
+        if all_none || all_side {
+            let nv = if all_none { "side" } else { "none" }
+            let mut_st = state
+            if s6_state_with_prop(srv, mut_st, "north", nv) is .Some(v1) { mut_st = v1 }
+            if s6_state_with_prop(srv, mut_st, "east", nv) is .Some(v2) { mut_st = v2 }
+            if s6_state_with_prop(srv, mut_st, "south", nv) is .Some(v3) { mut_st = v3 }
+            if s6_state_with_prop(srv, mut_st, "west", nv) is .Some(v4) { mut_st = v4 }
+            if mut_st != state {
+                let _ = pr_set_block_diff(mut srv, pos, mut_st, .Some(s.conn_id.raw), s.entity_id)
+                return true
+            }
+        }
+        return false
+    }
+    // Chiselled bookshelf: insert a book on an empty slot, else take a book out.
+    if bare == "chiseled_bookshelf" {
+        let facing_opt = s6_prop_value(srv, state, "facing")
+        let hit_slot_opt = uo_hit_slot(uio, state, facing_opt, 2i32, 3i32)
+        if hit_slot_opt is .None {
+            return false
+        }
+        let idx = hit_slot_opt ?? 0i64
+        let occ_key = "slot_${idx}_occupied"
+        let occ = (s6_prop_value(srv, state, occ_key) ?? "false") == "true"
+        let held_id: u32 = if slot_idx < s.inventory.slots.len() { s.inventory.slots[slot_idx].item_id } else { 0u32 }
+        let is_book = item_name != "" && uo_item_tag_has(srv, "minecraft:bookshelf_books", held_id)
+        if item_name != "" && is_book && !occ {
+            if s6_state_with_prop(srv, state, occ_key, "true") is .Some(ns) {
+                let si = idx.to_u64()
+                let held = xb_menu.clone_stack(s.inventory.slots[slot_idx])
+                let book = xb_menu.clone_stack(held)
+                book.count = 1u8
+                let old_slots: Vec<xb_menu.ItemStack> = Vec.with_capacity(6)
+                let extra: xb_nbt.NbtCompound = xb_nbt.NbtCompound.new()
+                if srv.stage6.block_entities.get_view(pos) is .Some(be) {
+                    if be is .ChiseledBookshelf(b) {
+                        for i in 0..b.slots.len() {
+                            old_slots.push(xb_menu.clone_stack(b.slots[i]))
+                        }
+                        extra = xb_nbt.clone_compound(b.extra)
+                    }
+                }
+                while old_slots.len() < 6u64 {
+                    old_slots.push(xb_menu.ItemStack.empty())
+                }
+                if si < old_slots.len() {
+                    old_slots[si] = book
+                }
+                let bnew = xb_block_entities.BookshelfBe {
+                    slots: move old_slots,
+                    last_interacted_slot: idx.to_i32(),
+                    extra: move extra,
+                }
+                srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.ChiseledBookshelf(move bnew))
+                let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+                stage6_broadcast_be_at(mut srv, pos)
+                let sound = if item_name == "minecraft:enchanted_book" {
+                    "minecraft:block.chiseled_bookshelf.insert.enchanted"
+                } else {
+                    "minecraft:block.chiseled_bookshelf.insert"
+                }
+                uo_sound(mut srv, sound, pos, 1.0f32)
+                let holder = s.name.clone()
+                uo_used(mut srv, holder, item_name)
+                uo_consume_one(mut srv, mut s, slot_idx)
+                return true
+            }
+            return true
+        }
+        if !occ {
+            return true
+        }
+        if srv.stage6.block_entities.get_view(pos) is .Some(be) {
+            if be is .ChiseledBookshelf(b) {
+                let si = idx.to_u64()
+                if si < b.slots.len() && !xb_menu.is_empty(b.slots[si]) {
+                    let stack = xb_menu.clone_stack(b.slots[si])
+                    let slots_new: Vec<xb_menu.ItemStack> = Vec.with_capacity(b.slots.len())
+                    for i in 0..b.slots.len() {
+                        if i == si {
+                            slots_new.push(xb_menu.ItemStack.empty())
+                        } else {
+                            slots_new.push(xb_menu.clone_stack(b.slots[i]))
+                        }
+                    }
+                    let bnew = xb_block_entities.BookshelfBe {
+                        slots: move slots_new,
+                        last_interacted_slot: idx.to_i32(),
+                        extra: xb_nbt.clone_compound(b.extra),
+                    }
+                    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.ChiseledBookshelf(move bnew))
+                    let occ_key = "slot_${idx}_occupied"
+                    if s6_state_with_prop(srv, state, occ_key, "false") is .Some(ns0) {
+                        let _ = pr_set_block_diff(mut srv, pos, ns0, .Some(s.conn_id.raw), s.entity_id)
+                    }
+                    stage6_broadcast_be_at(mut srv, pos)
+                    let leftover = xb_menu.give_item(mut s.inventory, move stack)
+                    if !xb_menu.is_empty(leftover) {
+                        wi_spawn_drop_from_player(mut srv, s, move leftover)
+                    }
+                    wi_cauldron_sync_slot(mut srv, mut s)
+                    uo_sound(mut srv, "minecraft:block.chiseled_bookshelf.take", pos, 1.0f32)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    // Decorated pot: take the stored item when clicked empty-handed.
+    if bare == "decorated_pot" {
+        if srv.stage6.block_entities.get_view(pos) is .Some(be) {
+            if be is .DecoratedPot(p) {
+                if !xb_menu.is_empty(p.item) {
+                    let stack = xb_menu.clone_stack(p.item)
+                    let pnew = xb_block_entities.DecoratedPotBe {
+                        item: xb_menu.ItemStack.empty(),
+                        sherds: uo_clone_lines(p.sherds.view_of()),
+                        extra: xb_nbt.clone_compound(p.extra),
+                    }
+                    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.DecoratedPot(move pnew))
+                    stage6_broadcast_be_at(mut srv, pos)
+                    let leftover = xb_menu.give_item(mut s.inventory, move stack)
+                    if !xb_menu.is_empty(leftover) {
+                        wi_spawn_drop_from_player(mut srv, s, move leftover)
+                    }
+                    wi_cauldron_sync_slot(mut srv, mut s)
+                    uo_sound(mut srv, "minecraft:block.decorated_pot.insert", pos, 1.0f32)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    // Beehive: empty-hand / bottle / shears interactions.
+    if bare == "beehive" || bare == "bee_nest" {
+        let honey = s6_prop_i32(srv, state, "honey_level")
+        if item_name == "minecraft:shears" {
+            if honey >= 5i32 {
+                if s6_state_with_prop(srv, state, "honey_level", "0") is .Some(ns) {
+                    let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+                    cf_hive_harvest(mut srv, pos, s.conn_id.raw, s.entity_id)
+                    if new_item_stack_by_name(srv, "minecraft:honeycomb", 3u8) is .Some(st) {
+                        let leftover = xb_menu.give_item(mut s.inventory, move st)
+                        if !xb_menu.is_empty(leftover) {
+                            wi_spawn_drop_from_player(mut srv, s, move leftover)
+                        }
+                    }
+                    uo_damage_tool(mut srv, mut s, slot_idx, item_name)
+                    return true
+                }
+            }
+            return false
+        }
+        if item_name == "minecraft:glass_bottle" && honey >= 5i32 {
+            if s6_state_with_prop(srv, state, "honey_level", "0") is .Some(ns) {
+                let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+                cf_hive_harvest(mut srv, pos, s.conn_id.raw, s.entity_id)
+                if new_item_stack_by_name(srv, "minecraft:honey_bottle", 1u8) is .Some(hb) {
+                    wi_filled_result(mut srv, mut s, slot_idx, move hb)
+                }
+                uo_sound(mut srv, "minecraft:item.bottle.fill", pos, 1.0f32)
+                return true
+            }
+        }
+        return false
+    }
+    // Respawn anchor: charge with glowstone; use empty hand in wrong dimension explodes.
+    if bare == "respawn_anchor" {
+        let charges = s6_prop_i32(srv, state, "charges")
+        if item_name == "minecraft:glowstone" {
+            if charges < 4i32 {
+                let nv = charges + 1i32
+                if s6_state_with_prop(srv, state, "charges", "$nv") is .Some(ns) {
+                    let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+                    uo_sound(mut srv, "minecraft:block.respawn_anchor.charge", pos, 1.0f32)
+                    uo_consume_one(mut srv, mut s, slot_idx)
+                    return true
+                }
+            }
+            return true
+        }
+        if item_name == "" && charges > 0i32 {
+            if srv.active_dim != 0u8 {
+                // Use in the Nether: explode with fire, destroying the anchor.
+                let ex = pos.x.to_f64() + 0.5
+                let ey = pos.y.to_f64() + 0.5
+                let ez = pos.z.to_f64() + 0.5
+                let _ = s10_cmd_explode(mut srv, ex, ey, ez, 5.0)
+                let air = srv.stage6.blocks.ids.air
+                if s6_state_name_is(srv, srv.world.get_block(pos), "minecraft:respawn_anchor") {
+                    let _ = pr_set_block_diff(mut srv, pos, air, .None, s.entity_id)
+                }
+                return true
+            }
+            broadcast_level_event(mut srv, 1048, pos, 0, false, .None)
+            return true
+        }
+        return false
+    }
+    // Cake: a candle on an untouched cake swaps in the candle cake, else an empty
+    // hand eats a slice when cake remains.
+    if bare == "cake" {
+        let bites = s6_prop_i32(srv, state, "bites")
+        let is_candle_item = item_name == "minecraft:candle" || item_name.ends_with("_candle")
+        if bites == 0i32 && is_candle_item {
+            let candle_bare = uo_strip_mc(item_name)
+            if s6_resolve_block_state(srv, "minecraft:${candle_bare}_cake") is .Some(pair) {
+                let _ = pr_set_block_diff(mut srv, pos, pair.1, .Some(s.conn_id.raw), s.entity_id)
+                uo_sound(mut srv, "minecraft:block.cake.add_candle", pos, 1.0f32)
+                let holder = s.name.clone()
+                uo_used(mut srv, holder, item_name)
+                uo_consume_one(mut srv, mut s, slot_idx)
+                return true
+            }
+        }
+        let cake_can_eat = s.vitals.gamemode == .Creative || s.vitals.gamemode == .Spectator
+            || s.vitals.food.food < xb_player.MAX_FOOD_LEVEL
+        if !cake_can_eat {
+            return true
+        }
+        if bites < 6i32 {
+            let nv = bites + 1i32
+            if s6_state_with_prop(srv, state, "bites", "$nv") is .Some(ns) {
+                let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+                xb_player.eat(mut s.vitals.food, 2i32, 0.1f32)
+                let _ = send_set_health(mut srv, s.conn_id, s.vitals)
+                uo_sound(mut srv, "minecraft:entity.generic.eat", pos, 1.0f32)
+                award_custom_holder(mut srv, s.name.clone(), "minecraft:eat_cake_slice")
+                return true
+            }
+        } else {
+            let _ = pr_set_block_diff(mut srv, pos, srv.stage6.blocks.ids.air, .Some(s.conn_id.raw), s.entity_id)
+            xb_player.eat(mut s.vitals.food, 2i32, 0.1f32)
+            let _ = send_set_health(mut srv, s.conn_id, s.vitals)
+            uo_sound(mut srv, "minecraft:entity.generic.eat", pos, 1.0f32)
+            award_custom_holder(mut srv, s.name.clone(), "minecraft:eat_cake_slice")
+            return true
+        }
+        return true
+    }
+    // Plain candle: empty-hand extinguishes a lit candle.
+    if item_name == "" && (bare == "candle" || bare.ends_with("_candle")) {
+        if s6_prop_value(srv, state, "lit") is .Some("true") {
+            if s6_state_with_prop(srv, state, "lit", "false") is .Some(ns) {
+                let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+                uo_sound_for(mut srv, "minecraft:block.candle.extinguish", pos, 1.0f32, .Some(s.conn_id.raw))
+            }
+            return true
+        }
+    }
+    // Candle cake: empty-hand on the candle extinguishes when lit; otherwise eats the first
+    // bite and drops the candle.
+    if bare == "candle_cake" || bare.ends_with("_candle_cake") {
+        if item_name != "" {
+            return false
+        }
+        if uio.block_hit.cursor_y > 0.5f32 {
+            if s6_prop_value(srv, state, "lit") is .Some("true") {
+                if s6_state_with_prop(srv, state, "lit", "false") is .Some(ns) {
+                    let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
+                    uo_sound_for(mut srv, "minecraft:block.candle.extinguish", pos, 1.0f32, .Some(s.conn_id.raw))
+                }
+            }
+            return true
+        }
+        let candle_cake_can_eat = s.vitals.gamemode == .Creative || s.vitals.gamemode == .Spectator
+            || s.vitals.food.food < xb_player.MAX_FOOD_LEVEL
+        if !candle_cake_can_eat {
+            return true
+        }
+        if s6_resolve_block_state(srv, "minecraft:cake") is .Some(pair) {
+            let first = s6_state_with_prop(srv, pair.1, "bites", "1") ?? pair.1
+            let _ = pr_set_block_diff(mut srv, pos, first, .Some(s.conn_id.raw), s.entity_id)
+            xb_player.eat(mut s.vitals.food, 2i32, 0.1f32)
+            let _ = send_set_health(mut srv, s.conn_id, s.vitals)
+            award_custom_holder(mut srv, s.name.clone(), "minecraft:eat_cake_slice")
+            let candle_name = bare[0..(bare.len() - 5u64)].clone()
+            if new_item_stack_by_name(srv, "minecraft:$candle_name", 1u8) is .Some(st) {
+                wi_spawn_drop_at(
+                    mut srv,
+                    pos.x.to_f64() + 0.5,
+                    pos.y.to_f64() + 0.5,
+                    pos.z.to_f64() + 0.5,
+                    move st,
+                )
+            }
+            uo_sound(mut srv, "minecraft:entity.generic.eat", pos, 1.0f32)
+            return true
+        }
+        return true
+    }
+    // Dragon egg: teleport when clicked.
+    if bare == "dragon_egg" {
+        uo_teleport_dragon_egg(mut srv, pos, state)
+        return true
+    }
+    // Cauldrons: empty bucket / bottle / potion / wash handled by wi_use_cauldron earlier.
+    // Flower pot: put a plant in when holding one.
+    if bare == "flower_pot" {
+        if item_name == "" {
+            return false
+        }
+        let plant = uo_strip_mc(item_name).clone()
+        let potted = if plant == "azalea" {
+            "minecraft:potted_azalea_bush"
+        } else if plant == "flowering_azalea" {
+            "minecraft:potted_flowering_azalea_bush"
+        } else {
+            "minecraft:potted_${plant}"
+        }
+        if s6_resolve_block_state(srv, potted) is .Some(pair) {
+            let _ = pr_set_block_diff(mut srv, pos, pair.1, .Some(s.conn_id.raw), s.entity_id)
+            uo_sound(mut srv, "minecraft:block.flower_pot.add", pos, 1.0f32)
+            award_custom_holder(mut srv, s.name.clone(), "minecraft:pot_flower")
+            uo_consume_one(mut srv, mut s, slot_idx)
+            return true
+        }
+        return false
+    }
+    if bare.starts_with("potted_") {
+        let plant = bare[7..bare.len()].clone()
+        if s6_resolve_block_state(srv, "minecraft:flower_pot") is .Some(pair) {
+            if new_item_stack_by_name(srv, "minecraft:$plant", 1u8) is .Some(st) {
+                let _ = pr_set_block_diff(mut srv, pos, pair.1, .Some(s.conn_id.raw), s.entity_id)
+                wi_spawn_drop_at(
+                    mut srv,
+                    pos.x.to_f64() + 0.5,
+                    pos.y.to_f64() + 0.5,
+                    pos.z.to_f64() + 0.5,
+                    move st,
+                )
+                uo_sound(mut srv, "minecraft:block.flower_pot.remove", pos, 1.0f32)
+                return true
+            }
+        }
+        return false
+    }
+    // Beds outside the Overworld explode.
+    if bare.ends_with("_bed") {
+        if srv.active_dim != 0u8 {
+            let _ = pr_set_block_diff(mut srv, pos, srv.stage6.blocks.ids.air, .None, s.entity_id)
+            broadcast_level_event(mut srv, 2000, pos, 0, false, .None)
+            return true
+        }
+        return false
+    }
+    // Sign editing (`SignBlock.useWithoutItem`): opens the face the player stands on.
+    if bare.ends_with("_sign") {
+        let waxed = if srv.stage6.block_entities.get_view(pos) is .Some(be) {
+            if be is .Sign(sg) {
+                sg.waxed
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if waxed {
+            uo_sound(mut srv, "minecraft:block.sign.waxed_interact_fail", pos, 1.0f32)
+            return true
+        }
+        let other = uo_sign_editor_at(mut srv, pos)
+        if other is .Some(oc) {
+            if oc != s.conn_id.raw {
+                return false
+            }
+        }
+        let is_front = uo_sign_is_front(srv, s, pos, state)
+        uo_open_sign_editor(mut srv, mut s, pos, is_front)
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Sign editor / sign update
+// ---------------------------------------------------------------------------
+
+priv fn uo_sign_editor_at(mut srv: ServerState, pos: xb_math.BlockPos) -> Option<u64> {
+    let pkey = pos.pack_long()
+    let keys: Vec<u64> = Vec.with_capacity(4)
+    {
+        let kv = srv.stage6.sign_editors.keys_view()
+        for i in 0..kv.len() {
+            keys.push(kv[i])
+        }
+    }
+    for i in 0..keys.len() {
+        let conn = keys[i]
+        let target = srv.stage6.sign_editors.lookup(conn) ?? 0i64
+        if target != pkey {
+            continue
+        }
+        let stale = false
+        if srv.sessions.get_view(conn) is .Some(se) {
+            let cx = pos.x.to_f64() + 0.5
+            let cy = pos.y.to_f64() + 0.5
+            let cz = pos.z.to_f64() + 0.5
+            let dx = se.x - cx
+            let dy = se.y - cy
+            let dz = se.z - cz
+            if dx * dx + dy * dy + dz * dz > 8.5 * 8.5 {
+                stale = true
+            }
+        } else {
+            stale = true
+        }
+        if stale {
+            let _ = srv.stage6.sign_editors.remove(conn)
+            continue
+        }
+        return .Some(conn)
+    }
+    .None
+}
+
+priv fn uo_sign_is_front(srv: ServerState, s: Session, pos: xb_math.BlockPos, state: u32) -> bool {
+    let name = s6_block_name_for_state(srv, state)
+    let bare = uo_strip_mc(name)
+    let sign_yaw: f64 = 0.0f64
+    let ox: f64 = 0.0f64
+    let oz: f64 = 0.0f64
+    if bare.ends_with("_wall_sign") || bare.ends_with("_wall_hanging_sign") {
+        let facing = s6_prop_value(srv, state, "facing") ?? "north"
+        if facing == "north" {
+            sign_yaw = 180.0f64
+            ox = 0.0f64
+            oz = -0.375f64
+        } else if facing == "south" {
+            sign_yaw = 0.0f64
+            ox = 0.0f64
+            oz = 0.375f64
+        } else if facing == "west" {
+            sign_yaw = 90.0f64
+            ox = -0.375f64
+            oz = 0.0f64
+        } else {
+            sign_yaw = 270.0f64
+            ox = 0.375f64
+            oz = 0.0f64
+        }
+    } else {
+        let rot = s6_prop_i32(srv, state, "rotation")
+        let deg = rot.to_f64() * 22.5f64
+        sign_yaw = if deg >= 180.0f64 { deg - 360.0f64 } else { deg }
+        ox = 0.0f64
+        oz = 0.0f64
+    }
+    let dx = s.x - (pos.x.to_f64() + 0.5f64 + ox)
+    let dz = s.z - (pos.z.to_f64() + 0.5f64 + oz)
+    let player_yaw = xb_ai.atan2(dz, dx) * 57.2957763671875f64 - 90.0f64
+    let diff = (sign_yaw - player_yaw) % 360.0f64
+    if diff > 180.0f64 {
+        diff = diff - 360.0f64
+    } else if diff < -180.0f64 {
+        diff = diff + 360.0f64
+    }
+    diff.abs() <= 90.0f64
+}
+
+pub fn uo_open_sign_editor(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+    is_front: bool,
+) needs { xb_net.NetTransport } {
+    let slot = if is_front { xb_proto.SIGN_TEXT_SLOT_FRONT } else { xb_proto.SIGN_TEXT_SLOT_BACK }
+    srv.writer.clear()
+    xb_proto.OpenSignEditor { pos, slot }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_OPEN_SIGN_EDITOR)
+    let _ = srv.stage6.sign_editors.insert(s.conn_id.raw, pos.pack_long())
+}
+
+priv fn uo_four_lines(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(4)
+    for i in 0..4u64 {
+        if i < src.len() {
+            out.push(src[i].clone())
+        } else {
+            out.push("")
+        }
+    }
+    out
+}
+
+/// `ServerboundSignUpdatePacket` handler (`SignBlockEntity.updateSignText`).
+pub fn handle_sign_update_pkt(
+    mut srv: ServerState,
+    conn_raw: u64,
+    su: xb_proto.SignUpdate,
+) needs { xb_net.NetTransport } {
+    let pkey = su.pos.pack_long()
+    let .Some(editor_pos) = srv.stage6.sign_editors.lookup(conn_raw) else { return }
+    if editor_pos != pkey {
+        return
+    }
+    if srv.sessions.get_view(conn_raw) is .None {
+        let _ = srv.stage6.sign_editors.remove(conn_raw)
+        return
+    }
+    let state = srv.world.get_block(su.pos)
+    let name = s6_block_name_for_state(srv, state)
+    if !(name == "minecraft:sign" || name.ends_with("_sign") || name == "minecraft:hanging_sign" || name.ends_with("_hanging_sign")) {
+        let _ = srv.stage6.sign_editors.remove(conn_raw)
+        return
+    }
+    let done = false
+    if srv.stage6.block_entities.get_view(su.pos) is .Some(be) {
+        if be is .Sign(sg) && !sg.waxed {
+            let lines = uo_four_lines(su.lines)
+            let front = if su.slot == xb_proto.SIGN_TEXT_SLOT_FRONT { lines } else { uo_clone_lines(sg.front_lines.view_of()) }
+            let back = if su.slot == xb_proto.SIGN_TEXT_SLOT_FRONT { uo_clone_lines(sg.back_lines.view_of()) } else { uo_four_lines(su.lines) }
+            let snew = xb_block_entities.SignBe {
+                front_lines: front,
+                back_lines: back,
+                front_color: sg.front_color.clone(),
+                back_color: sg.back_color.clone(),
+                front_glowing: sg.front_glowing,
+                back_glowing: sg.back_glowing,
+                waxed: sg.waxed,
+                glowing: sg.glowing,
+                extra: xb_nbt.clone_compound(sg.extra),
+            }
+            srv.stage6.block_entities.insert(su.pos, xb_block_entities.BlockEntity.Sign(move snew))
+            done = true
+        }
+    }
+    let _ = srv.stage6.sign_editors.remove(conn_raw)
+    if done {
+        stage6_mark_chunk_dirty(mut srv, su.pos.chunk_pos())
+        stage6_broadcast_be_at(mut srv, su.pos)
+    }
+}

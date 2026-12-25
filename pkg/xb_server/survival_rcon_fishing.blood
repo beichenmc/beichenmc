@@ -1,0 +1,1101 @@
+/// Stage 10 RCON commands, live fishing, leash knots, brushables, and splash effects.
+namespace xb_server
+
+// ---------------------------------------------------------------------------
+// RCON Command Implementations
+// ---------------------------------------------------------------------------
+
+priv fn s10_cmd_portal(
+    mut srv: ServerState,
+    player_name: str,
+    dim_arg: str,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    let .Some(to_dim) = s10_parse_dim_arg(dim_arg) else {
+        return "Error: unknown dimension '$dim_arg' (expected overworld, nether, or the_end)"
+    }
+    let .Some(conn_raw) = find_conn_by_name(srv, player_name) else {
+        return "Error: player not found: $player_name"
+    }
+    let from_dim = stage10_player_dim(srv.stage10, conn_raw)
+    let via_end_exit = from_dim == .TheEnd && to_dim == .Overworld
+    s10_portal_transfer(mut srv, conn_raw, to_dim, via_end_exit, false)
+}
+
+priv fn s10_cmd_explode(
+    mut srv: ServerState,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    power_f64: f64,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    let bx = floor_to_i32(cx)
+    let by = floor_to_i32(cy)
+    let bz = floor_to_i32(cz)
+    if bx < -S10_MAX_WORLD_COORD || bx > S10_MAX_WORLD_COORD {
+        return "Error: x=$bx out of bounds"
+    }
+    if bz < -S10_MAX_WORLD_COORD || bz > S10_MAX_WORLD_COORD {
+        return "Error: z=$bz out of bounds"
+    }
+    if by < srv.light.min_y() || by >= srv.light.max_y() {
+        return "Error: y=$by out of bounds [${srv.light.min_y()}..${srv.light.max_y()})"
+    }
+    let power = power_f64.to_f32()
+    if power < S10_MIN_EXPLOSION_POWER || power > S10_MAX_EXPLOSION_POWER {
+        return "Error: power=${s10_fmt_f64_1(power_f64)} out of range [0.1..=32.0]"
+    }
+
+    ensure_chunk_loaded(mut srv, xb_math.BlockPos.new(bx, by, bz).chunk_pos())
+
+    let targets: Vec<xb_survival.ExplosionEntityTarget> = []
+    let p_ids = snapshot_play_conns(srv)
+    for i in 0..p_ids.len() {
+        let cid = p_ids[i]
+        if stage10_player_dim(srv.stage10, cid) != .Overworld {
+            continue
+        }
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if !s.vitals.dead {
+                let aabb = xb_math.Aabb.new(s.x - 0.3, s.y, s.z - 0.3, s.x + 0.3, s.y + 1.8, s.z + 0.3)
+                let armor = armor_profile_for_damage(srv, s, .Explosion)
+                targets.push(xb_survival.ExplosionEntityTarget {
+                    entity_id: s.entity_id.cast_unsigned(),
+                    aabb,
+                    eye_y: s.y + 1.62,
+                    armor,
+                })
+            }
+        }
+    }
+
+    let spec = xb_survival.ExplosionSpec {
+        center_x: cx,
+        center_y: cy,
+        center_z: cz,
+        power,
+        source_entity_id: 0u32,
+        causes_fire: false,
+        break_blocks: false,
+        drop_all_blocks: false,
+    }
+    let exp_rng = xb_rng.LegacyRandom.new(srv.stage10.rng.next_long())
+    let res = xb_survival.resolve_explosion(
+        mut srv.world,
+        spec,
+        srv.stage6.blocks,
+        srv.stage6.fluids.table,
+        targets.view_of(),
+        srv.stage10.fire_state_id,
+        mut exp_rng,
+    )
+
+    // Break blocks here so we capture each block's real old_state for lighting and remove any BE.
+    let air_id = srv.stage6.blocks.ids.air
+    let destroyed: u64 = 0
+    for i in 0..res.affected_blocks.len() {
+        let bp = res.affected_blocks[i]
+        let old_state = srv.world.get_block(bp)
+        if old_state == air_id {
+            continue
+        }
+        let resist = xb_survival.blast_resistance_for_state(srv.stage6.blocks, srv.stage6.fluids.table, old_state)
+        if resist >= xb_survival.EXPLOSION_RESIST_UNBREAKABLE_THRESHOLD {
+            continue
+        }
+        let _ = srv.world.set_block(bp, air_id)
+        let _ = s6_remove_replaced_be(mut srv, bp, "minecraft:air")
+        stage6_broadcast_block_update(mut srv, bp, air_id)
+        stage6_update_light_for_change(mut srv, bp, old_state, air_id)
+        destroyed += 1
+    }
+    let affected = res.entity_hits.len()
+    for i in 0..affected {
+        let hit = res.entity_hits[i]
+        let eid = hit.entity_id.cast_signed()
+        let .Some(conn_raw) = find_conn_by_entity_id(srv, eid) else { continue }
+        let .Some(s) = srv.sessions.remove(conn_raw) else { continue }
+        let vulnerable = s.vitals.gamemode == .Survival || s.vitals.gamemode == .Adventure
+        if vulnerable && (hit.knockback.x != 0.0 || hit.knockback.y != 0.0 || hit.knockback.z != 0.0) {
+            srv.writer.clear()
+            xb_proto.SetEntityMotion {
+                id: s.entity_id,
+                vx: hit.knockback.x,
+                vy: hit.knockback.y,
+                vz: hit.knockback.z,
+            }.encode(mut srv.writer)
+            let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_SET_ENTITY_MOTION)
+            tr_broadcast_to_trackers(mut srv, s.entity_id, xb_proto.PLAY_CB_SET_ENTITY_MOTION)
+        }
+        if vulnerable && hit.mitigated_damage > 0.0f32 && !s.vitals.dead {
+            let hurt = session_hurt_state(srv, s)
+            let armor = armor_profile_for_damage(srv, s, .Explosion)
+            let dmg_res = xb_combat.apply_hurt_with_iframes(hurt, hit.raw_damage, .Explosion, armor, .None)
+            let pname = s.name.clone()
+            apply_hurt_resolution_to_session(
+                mut srv,
+                mut s,
+                dmg_res,
+                .Explosion,
+                -1,
+                -1,
+                .Some(xb_proto.WireVec3 { x: cx, y: cy, z: cz }),
+                0.0f32,
+                "$pname blew up",
+            )
+        }
+        srv.sessions.insert(conn_raw, move s)
+    }
+
+    "Explode x=${s10_fmt_f64_1(cx)} y=${s10_fmt_f64_1(cy)} z=${s10_fmt_f64_1(cz)} power=${s10_fmt_f64_1(power_f64)} destroyed=$destroyed affected=$affected"
+}
+
+priv fn s10_fallback_fishing_item_name(id: u32) -> str {
+    let names: Vec<str> = [
+        "minecraft:cod",
+        "minecraft:salmon",
+        "minecraft:tropical_fish",
+        "minecraft:pufferfish",
+        "minecraft:lily_pad",
+        "minecraft:stick",
+        "minecraft:string",
+        "minecraft:bone",
+        "minecraft:leather_boots",
+        "minecraft:name_tag",
+        "minecraft:saddle",
+        "minecraft:nautilus_shell",
+        "minecraft:book",
+    ]
+    for i in 0..names.len() {
+        if xb_loot.fallback_item_id(names[i]) == id {
+            return names[i].clone()
+        }
+    }
+    ""
+}
+
+priv fn s10_cmd_fish(
+    mut srv: ServerState,
+    player_name: str,
+) -> str needs { xb_net.NetTransport } {
+    let .Some(conn_raw) = find_conn_by_name(srv, player_name) else {
+        return "Error: player not found: $player_name"
+    }
+    let .Some(s) = srv.sessions.remove(conn_raw) else {
+        return "Error: player session missing: $player_name"
+    }
+    let bx = floor_to_i32(s.x)
+    let by = floor_to_i32(s.y)
+    let bz = floor_to_i32(s.z)
+    let pdim = stage10_player_dim(srv.stage10, conn_raw)
+    let open_water = match pdim {
+        .Overworld => xb_survival.check_open_water(srv.world, bx, by, bz, srv.stage6.fluids.table),
+        .Nether => false,
+        .TheEnd => xb_survival.check_open_water(srv.stage10.end_world, bx, by, bz, srv.stage6.fluids.table),
+    }
+
+    let bobber = xb_survival.FishingBobber.new(
+        s.entity_id.cast_unsigned(),
+        s.entity_id.cast_unsigned(),
+        s.x,
+        s.y,
+        s.z,
+        open_water,
+        0u8,
+        0u8,
+    )
+    bobber.hooked = true
+
+    let item_reg_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let catch = xb_survival.reel_in_bobber(
+        bobber,
+        srv.stage7.loot_reg,
+        item_reg_view,
+        mut srv.stage8.loot_rng,
+    )
+
+    let caught_name = "none"
+    let caught_count: u8 = 0u8
+    let caught_xp: u32 = 0u32
+    if catch.caught && !catch.items.is_empty() {
+        let first = catch.items[0]
+        caught_count = first.count
+        caught_xp = catch.xp
+        let resolved = item_name_by_id(srv, first.item_id)
+        if !resolved.is_empty() {
+            caught_name = resolved
+        } else if srv.item_registry.is_none() {
+            let fb = s10_fallback_fishing_item_name(first.item_id)
+            caught_name = if !fb.is_empty() { fb } else { "unknown" }
+        } else {
+            caught_name = "unknown"
+        }
+        for i in 0..catch.items.len() {
+            let st = xb_menu.clone_stack(catch.items[i])
+            let _ = xb_menu.give_item(mut s.inventory, move st)
+        }
+        let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+    }
+
+    let pname = s.name.clone()
+    srv.sessions.insert(conn_raw, move s)
+
+    "Fish player=$pname item=$caught_name count=$caught_count xp=$caught_xp open_water=${s10_bool_str(open_water)}"
+}
+
+priv fn s10_cmd_raid_start(
+    mut srv: ServerState,
+    x_str: str,
+    y_str: str,
+    z_str: str,
+) -> str {
+    let .Some(bx) = parse_i32_arg(x_str) else {
+        return "Error: invalid x: $x_str"
+    }
+    let .Some(by) = parse_i32_arg(y_str) else {
+        return "Error: invalid y: $y_str"
+    }
+    let .Some(bz) = parse_i32_arg(z_str) else {
+        return "Error: invalid z: $z_str"
+    }
+    if bx < -S10_MAX_WORLD_COORD || bx > S10_MAX_WORLD_COORD {
+        return "Error: x=$bx out of bounds"
+    }
+    if bz < -S10_MAX_WORLD_COORD || bz > S10_MAX_WORLD_COORD {
+        return "Error: z=$bz out of bounds"
+    }
+    if by < srv.light.min_y() || by >= srv.light.max_y() {
+        return "Error: y=$by out of bounds [${srv.light.min_y()}..${srv.light.max_y()})"
+    }
+
+    s10_prune_finished_raids(mut srv.stage10)
+    if srv.stage10.raids.len() >= MAX_S10_ACTIVE_RAIDS {
+        return "Error: maximum active raids ($MAX_S10_ACTIVE_RAIDS) reached"
+    }
+
+    let diff = if srv.stage8.difficulty == 0u8 { 2u8 } else { srv.stage8.difficulty }
+    let raid_id = srv.stage10.next_raid_id
+    srv.stage10.next_raid_id += 1u32
+    let raid = xb_survival.RaidState.start(raid_id, xb_math.BlockPos.new(bx, by, bz), diff, 1u8)
+    let _ = raid.spawn_next_wave(mut srv.stage10.next_raider_eid)
+    let wave = raid.current_wave
+    let max_waves = raid.total_waves
+    let raiders = raid.raiders_alive.len()
+    srv.stage10.raids.push(move raid)
+
+    "RaidStarted id=$raid_id x=$bx y=$by z=$bz wave=$wave max_waves=$max_waves raiders=$raiders"
+}
+
+priv fn s10_cmd_status(srv: ServerState) -> str {
+    let active_raids: u64 = 0
+    let max_wave: u8 = 0u8
+    for i in 0..srv.stage10.raids.len() {
+        if srv.stage10.raids[i].status == .Ongoing {
+            active_raids += 1
+            if srv.stage10.raids[i].current_wave > max_wave {
+                max_wave = srv.stage10.raids[i].current_wave
+            }
+        }
+    }
+    let any_spawner_active = false
+    for i in 0..srv.stage10.trial_spawners.len() {
+        if srv.stage10.trial_spawners[i].state == .Active {
+            any_spawner_active = true
+        }
+    }
+    let vault_count = srv.stage10.vaults.len()
+    let vault_active = false
+    for i in 0..srv.stage10.vaults.len() {
+        let vpos = srv.stage10.vaults[i].pos
+        let vst = srv.world.get_block(vpos)
+        if s6_prop_value(srv, vst, "vault_state") is .Some(vn) {
+            if vn == "active" {
+                vault_active = true
+            }
+        }
+    }
+    let vstate = if vault_count == 0 {
+        "none"
+    } else if vault_active || any_spawner_active {
+        "active"
+    } else {
+        "inactive"
+    }
+    "S10Status raids=$active_raids raid_wave=$max_wave trial_vaults=$vault_count vault_state=$vstate active_maps=${srv.stage10.maps.len()} portals=${srv.stage10.portal_count}"
+}
+
+/// Handles Stage 10 survival RCON commands (`s10_portal`, `s10_explode`, `s10_fish`,
+/// `s10_raid_start`, `s10_status`). Returns `.None` when `trimmed` is not a Stage 10 command.
+pub fn handle_stage10_rcon_command(
+    mut srv: ServerState,
+    trimmed: str,
+) -> Option<str> needs { std.sys.Fs, xb_net.NetTransport } {
+    if trimmed == "s10_status" {
+        return .Some(s10_cmd_status(srv))
+    }
+    if trimmed == "s10_portal" || trimmed.starts_with("s10_portal ") {
+        let toks = split_ws_tokens(trimmed)
+        if toks.len() != 3 {
+            return .Some("Usage: s10_portal <player> <overworld|nether|the_end>")
+        }
+        return .Some(s10_cmd_portal(mut srv, toks[1], toks[2]))
+    }
+    if trimmed == "s10_explode" || trimmed.starts_with("s10_explode ") {
+        let toks = split_ws_tokens(trimmed)
+        if toks.len() != 5 {
+            return .Some("Usage: s10_explode <x> <y> <z> <power>")
+        }
+        let .Some(cx) = s10_parse_f64_arg(toks[1]) else {
+            return .Some("Error: invalid x: ${toks[1]}")
+        }
+        let .Some(cy) = s10_parse_f64_arg(toks[2]) else {
+            return .Some("Error: invalid y: ${toks[2]}")
+        }
+        let .Some(cz) = s10_parse_f64_arg(toks[3]) else {
+            return .Some("Error: invalid z: ${toks[3]}")
+        }
+        let .Some(power_f64) = s10_parse_f64_arg(toks[4]) else {
+            return .Some("Error: invalid power: ${toks[4]}")
+        }
+        return .Some(s10_cmd_explode(mut srv, cx, cy, cz, power_f64))
+    }
+    if trimmed == "s10_fish" || trimmed.starts_with("s10_fish ") {
+        let toks = split_ws_tokens(trimmed)
+        if toks.len() != 2 {
+            return .Some("Usage: s10_fish <player>")
+        }
+        return .Some(s10_cmd_fish(mut srv, toks[1]))
+    }
+    if trimmed == "s10_raid_start" || trimmed.starts_with("s10_raid_start ") {
+        let toks = split_ws_tokens(trimmed)
+        if toks.len() != 4 {
+            return .Some("Usage: s10_raid_start <x> <y> <z>")
+        }
+        return .Some(s10_cmd_raid_start(mut srv, toks[1], toks[2], toks[3]))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Live fishing
+// ---------------------------------------------------------------------------
+
+/// Right-click use of a fishing rod: casts a bobber or reels in the existing one.
+pub fn s10_fishing_rod_use(
+    mut srv: ServerState,
+    mut s: Session,
+    rod_slot: u64,
+    hand: i32,
+) -> bool needs { xb_net.NetTransport } {
+    let _ = hand
+    // Look for an existing bobber owned by this player.
+    let owned_key: i32 = 0i32
+    let fkeys = srv.stage10.fishing.keys_view()
+    for i in 0..fkeys.len() {
+        let k = fkeys[i]
+        if srv.stage10.fishing.lookup(k) is .Some(st) {
+            if st.bobber.owner_id == s.entity_id.cast_unsigned() {
+                owned_key = k
+                break
+            }
+        }
+    }
+    if owned_key != 0i32 {
+        let .Some(st) = srv.stage10.fishing.remove(owned_key) else { return false }
+        // Remove the bobber entity from Stage 8 extras (tick loop broadcasts remove).
+        for i in 0..srv.stage8.extras.len() {
+            if srv.stage8.extras[i].entity_id == owned_key {
+                srv.stage8.extras[i].alive = false
+            }
+        }
+        let bx = st.bobber.x
+        let by = st.bobber.y
+        let bz = st.bobber.z
+        if st.hooked_eid != 0 {
+            let rod_hook = if rod_slot < s.inventory.slots.len() {
+                xb_menu.clone_stack(s.inventory.slots[rod_slot])
+            } else {
+                xb_menu.ItemStack.empty()
+            }
+            let no_loot: Vec<xb_menu.ItemStack> = []
+            adv_on_fishing_hooked_session(mut srv, s, rod_hook, st.hooked_eid, no_loot.view_of())
+            // Pull the hooked entity toward the player.
+            if find_conn_by_entity_id(srv, st.hooked_eid) is .Some(hcid) {
+                if srv.sessions.remove(hcid) is .Some(hs) {
+                    if !hs.vitals.dead {
+                        hs.x = s.x + (hs.x - s.x) * 0.1
+                        hs.y = s.y + 0.5
+                        hs.z = s.z + (hs.z - s.z) * 0.1
+                        sync_session_to_entity_table(mut srv, hs)
+                        broadcast_sound(mut srv, "minecraft:entity.fishing_bobber.retrieve", xb_proto.SOUND_SRC_NEUTRAL, bx, by, bz, 1.0f32, 1.0f32, .None)
+                    }
+                    srv.sessions.insert(hcid, move hs)
+                }
+            } else {
+                let ueid = st.hooked_eid.cast_unsigned()
+                if srv.stage8.mobs.contains(ueid) {
+                    let _ = srv.stage8.mobs.set_pos(ueid, s.x, s.y + 0.5, s.z)
+                }
+                broadcast_sound(mut srv, "minecraft:entity.fishing_bobber.retrieve", xb_proto.SOUND_SRC_NEUTRAL, bx, by, bz, 1.0f32, 1.0f32, .None)
+            }
+        } else if st.bobber.hooked {
+            let item_reg_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+                .Some(reg) => .Some(reg),
+                .None => .None,
+            }
+            let rng = srv.stage8.loot_rng
+            let catch = xb_survival.reel_in_bobber(
+                st.bobber,
+                srv.stage7.loot_reg,
+                item_reg_view,
+                mut rng,
+            )
+            srv.stage8.loot_rng = rng
+            if catch.caught && !catch.items.is_empty() {
+                award_custom_holder(mut srv, s.name, "minecraft:fish_caught")
+                let rod_hook = if rod_slot < s.inventory.slots.len() {
+                    xb_menu.clone_stack(s.inventory.slots[rod_slot])
+                } else {
+                    xb_menu.ItemStack.empty()
+                }
+                adv_on_fishing_hooked_session(mut srv, s, rod_hook, -1i32, catch.items.view_of())
+                for i in 0..catch.items.len() {
+                    let item_st = xb_menu.clone_stack(catch.items[i])
+                    let overflow = xb_menu.give_item(mut s.inventory, move item_st)
+                    if !xb_menu.is_empty(overflow) {
+                        let _ = throw_item(mut srv, s, move overflow)
+                    }
+                }
+                let _ = xb_menu.bump_state(mut s.inventory)
+                let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+                broadcast_player_equipment(mut srv, s, false)
+                if catch.xp > 0u32 {
+                    spawn_xp_orbs(mut srv, s.x, s.y + 0.5, s.z, catch.xp.to_i32())
+                }
+            }
+            broadcast_sound(mut srv, "minecraft:entity.fishing_bobber.retrieve", xb_proto.SOUND_SRC_NEUTRAL, bx, by, bz, 1.0f32, 1.0f32, .None)
+        } else {
+            broadcast_sound(mut srv, "minecraft:entity.fishing_bobber.retrieve", xb_proto.SOUND_SRC_NEUTRAL, bx, by, bz, 1.0f32, 1.0f32, .None)
+        }
+        // Rod durability 1 (Unbreaking chance).
+        let _ = damage_held_tool(mut srv, mut s, rod_slot, 1u16)
+        return true
+    }
+    if rod_slot >= s.inventory.slots.len() {
+        return false
+    }
+    let rod = xb_menu.clone_stack(s.inventory.slots[rod_slot])
+    let lure = xb_menu.enchant_level_named(rod, "minecraft:lure")
+    let luck = xb_menu.enchant_level_named(rod, "minecraft:luck_of_the_sea")
+    let pdim = stage10_player_dim(srv.stage10, s.conn_id.raw)
+    let bx = floor_to_i32(s.x)
+    let by = floor_to_i32(s.y)
+    let bz = floor_to_i32(s.z)
+    let open_water = match pdim {
+        .Overworld => xb_survival.check_open_water(srv.world, bx, by, bz, srv.stage6.fluids.table),
+        .Nether => false,
+        .TheEnd => xb_survival.check_open_water(srv.stage10.end_world, bx, by, bz, srv.stage6.fluids.table),
+    }
+    let (dx, dy, dz) = wi_view_vector(s.yaw, s.pitch)
+    let sp_y = s.y + PLAYER_EYE_HEIGHT - 0.1
+    let r = srv.stage8.rng
+    let r1 = r.next_float()
+    let r2 = r.next_float()
+    let r3 = r.next_float()
+    srv.stage8.rng = r
+    let motion = xb_nbt.NbtList.new()
+    motion.push(.Double(dx * 1.5 + (r1.to_f64() - 0.5) * 0.4))
+    motion.push(.Double(dy * 1.5 + 0.2 + r2.to_f64() * 0.2))
+    motion.push(.Double(dz * 1.5 + (r3.to_f64() - 0.5) * 0.4))
+    let nbt = xb_nbt.NbtCompound.new()
+    nbt.put_list("Motion", move motion)
+    nbt.put_int("User", s.entity_id)
+    let prev_dim = srv.stage8.pending_dim
+    srv.stage8.pending_dim = s8_dim_to_u8(pdim)
+    let res = s8_summon_extra(mut srv, "minecraft:fishing_bobber", s.x, sp_y, s.z, .Some(move nbt))
+    srv.stage8.pending_dim = prev_dim
+    if res is .Err(_) {
+        return false
+    }
+    let bob_eid = srv.stage8.last_summon_eid
+    let bob = xb_survival.FishingBobber.new(
+        bob_eid.cast_unsigned(),
+        s.entity_id.cast_unsigned(),
+        s.x,
+        sp_y,
+        s.z,
+        open_water,
+        luck,
+        lure,
+    )
+    srv.stage10.fishing.insert(bob_eid, S10FishingState { bobber: bob, hooked_eid: 0i32, has_bite: false })
+    broadcast_sound(mut srv, "minecraft:entity.fishing_bobber.throw", xb_proto.SOUND_SRC_NEUTRAL, s.x, s.y + 1.0, s.z, 0.5f32, 0.4f32 / (srv.stage8.rng.next_float() * 0.4f32 + 0.8f32) + 0.8f32, .None)
+    award_item_used_holder(mut srv, s.name, "minecraft:fishing_rod")
+    true
+}
+
+/// Per-tick fishing bobber entity update, called from the Stage 8 extra tick loop.
+pub fn s10_fishing_extra_tick(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { xb_net.NetTransport } {
+    let .Some(st0) = srv.stage10.fishing.remove(e.entity_id) else {
+        e.alive = false
+        return e
+    }
+    let st = st0
+    let in_water = e.age > 0u32 && s8_is_water_at_pos(srv, e.x, e.y, e.z)
+    if in_water {
+        e.vx *= 0.8
+        e.vz *= 0.8
+        e.vy = 0.0
+        e.x += e.vx
+        e.z += e.vz
+    } else {
+        let dx = e.vx
+        let dy = (e.vy - 0.03) * 0.99
+        let dz = e.vz
+        e.vx = dx * 0.99
+        e.vy = dy
+        e.vz = dz * 0.99
+        e.x += e.vx
+        e.y += e.vy
+        e.z += e.vz
+        if e.on_ground {
+            e.vx = 0.0
+            e.vy = 0.0
+            e.vz = 0.0
+        }
+    }
+    e.age += 1u32
+    st.bobber.x = e.x
+    st.bobber.y = e.y
+    st.bobber.z = e.z
+    if in_water && st.hooked_eid == 0i32 {
+        if st.bobber.hooked {
+            st.bobber.bite_ticks -= 1
+            if st.bobber.bite_ticks <= 0 {
+                st.bobber.hooked = false
+                st.bobber.bite_ticks = 0
+                st.bobber.wait_ticks = xb_survival.roll_fishing_wait_ticks(st.bobber.lure, mut srv.stage8.loot_rng)
+                st.has_bite = false
+            }
+        } else {
+            if st.bobber.wait_ticks <= 0 {
+                st.bobber.wait_ticks = xb_survival.roll_fishing_wait_ticks(st.bobber.lure, mut srv.stage8.loot_rng)
+            } else {
+                st.bobber.wait_ticks -= 1
+            }
+            if st.bobber.wait_ticks <= 0 {
+                st.bobber.hooked = true
+                st.bobber.bite_ticks = xb_survival.FISHING_BITE_MIN_TICKS + srv.stage8.loot_rng.next_int_bounded(xb_survival.FISHING_BITE_MAX_TICKS - xb_survival.FISHING_BITE_MIN_TICKS + 1)
+                st.has_bite = true
+                broadcast_sound(mut srv, "minecraft:entity.fishing_bobber.splash", xb_proto.SOUND_SRC_NEUTRAL, e.x, e.y, e.z, 1.0f32, 1.0f32, .None)
+            }
+        }
+    }
+    // Hook nearby entities while the bobber is flying or floating.
+    if st.hooked_eid == 0i32 && !st.bobber.hooked {
+        let box = xb_math.Aabb.new(e.x - 0.5, e.y - 0.5, e.z - 0.5, e.x + 0.5, e.y + 0.5, e.z + 0.5)
+        let ids = snapshot_play_conns(srv)
+        for i in 0..ids.len() {
+            let cid = ids[i]
+            let peid: i32 = 0
+            let hit = false
+            if srv.sessions.get_view(cid) is .Some(p) {
+                if p.entity_id != st.bobber.owner_id.cast_signed() && !p.vitals.dead {
+                    let pb = xb_math.Aabb.new(
+                        p.x - xb_player.PLAYER_HALF_WIDTH,
+                        p.y,
+                        p.z - xb_player.PLAYER_HALF_WIDTH,
+                        p.x + xb_player.PLAYER_HALF_WIDTH,
+                        p.y + xb_player.PLAYER_HEIGHT,
+                        p.z + xb_player.PLAYER_HALF_WIDTH,
+                    )
+                    if pb.min_x < box.max_x && pb.max_x > box.min_x
+                        && pb.min_y < box.max_y && pb.max_y > box.min_y
+                        && pb.min_z < box.max_z && pb.max_z > box.min_z {
+                        peid = p.entity_id
+                        hit = true
+                    }
+                }
+            }
+            if hit {
+                st.hooked_eid = peid
+                e.vx = 0.0
+                e.vy = 0.0
+                e.vz = 0.0
+                break
+            }
+        }
+        if st.hooked_eid == 0i32 {
+            let n = srv.stage8.mobs.hot.len()
+            for mi in 0..n {
+                let meid: u32 = 0u32
+                let mx: f64 = 0.0
+                let my: f64 = 0.0
+                let mz: f64 = 0.0
+                let mh: f64 = 0.0
+                let hit = false
+                {
+                    let v = srv.stage8.mobs.hot.view_of()
+                    if mi < srv.stage8.mobs.hot.len() && v.alive[mi] {
+                        meid = v.entity_id[mi]
+                        mx = v.x[mi]
+                        my = v.y[mi]
+                        mz = v.z[mi]
+                        mh = 0.8
+                        if (srv.stage8.entity_dims.lookup(meid.cast_signed()) ?? 0u8) == e.dim {
+                            hit = mx + 0.5 > box.min_x && mx - 0.5 < box.max_x
+                                && mz + 0.5 > box.min_z && mz - 0.5 < box.max_z
+                                && my + mh > box.min_y && my < box.max_y
+                        }
+                    }
+                }
+                if hit {
+                    st.hooked_eid = meid.cast_signed()
+                    e.vx = 0.0
+                    e.vy = 0.0
+                    e.vz = 0.0
+                    break
+                }
+            }
+        }
+    }
+    // Owner left or moved far away: drop the bobber.
+    let owner_ok = s8_player_pos_owned(srv, st.bobber.owner_id.cast_signed()) is .Some(_)
+    if !owner_ok {
+        e.alive = false
+        return e
+    }
+    srv.stage10.fishing.insert(e.entity_id, st)
+    e
+}
+
+/// Prunes fishing bobbers whose extras vanished.
+priv fn s10_tick_fishing(mut srv: ServerState) {
+    if srv.stage10.fishing.is_empty() {
+        return
+    }
+    let keys = srv.stage10.fishing.keys_view()
+    let dead: Vec<i32> = []
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let found = for j in 0..srv.stage8.extras.len() {
+            if srv.stage8.extras[j].entity_id == k && srv.stage8.extras[j].alive {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            dead.push(k)
+        }
+    }
+    for i in 0..dead.len() {
+        let _ = srv.stage10.fishing.remove(dead[i])
+    }
+}
+
+/// `LeadItem.useOn` on a fence: ties every mob leashed to the player to a new
+/// `minecraft:leash_knot` extra entity at the fence block.
+pub fn lead_use_on_fence(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+    slot: u64,
+) -> bool needs { xb_net.NetTransport } {
+    let owner_id = s.entity_id.cast_unsigned()
+    let tied: Vec<u32> = []
+    let ks = srv.stage8.mobs.leashed_to.keys_view()
+    for i in 0..ks.len() {
+        if (srv.stage8.mobs.leashed_to.lookup(ks[i]) ?? 0u32) == owner_id {
+            tied.push(ks[i])
+        }
+    }
+    if tied.is_empty() {
+        return false
+    }
+    let kx = pos.x.to_f64() + 0.5
+    let ky = pos.y.to_f64() + 0.5
+    let kz = pos.z.to_f64() + 0.5
+    let prev_dim = srv.stage8.pending_dim
+    srv.stage8.pending_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+    let res = s8_summon_extra(mut srv, "minecraft:leash_knot", kx, ky, kz, .None)
+    srv.stage8.pending_dim = prev_dim
+    if res is .Err(_) || srv.stage8.last_summon_eid <= 0i32 {
+        return false
+    }
+    let knot_id = srv.stage8.last_summon_eid.cast_unsigned()
+    for i in 0..tied.len() {
+        srv.stage8.mobs.leashed_to.insert(tied[i], knot_id)
+    }
+    if s.vitals.gamemode != .Creative {
+        let _ = consume_one_in_slot(mut srv, mut s, slot, .None)
+    }
+    broadcast_sound(mut srv, "minecraft:item.lead.tied", xb_proto.SOUND_SRC_NEUTRAL, kx, ky, kz, 1.0f32, 1.0f32, .None)
+    award_item_used_holder(mut srv, s.name, "minecraft:lead")
+    true
+}
+
+/// Pulls mobs tied to fence leash-knot extras; breaks leashes beyond 10 blocks.
+priv fn s10_tick_leash_knots(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.extras.is_empty() || srv.stage8.mobs.leashed_to.is_empty() {
+        return
+    }
+    let has_knot = for i in 0..srv.stage8.extras.len() {
+        let ex = srv.stage8.extras[i]
+        if ex.alive && ex.kind == S8_EXTRA_LEASH_KNOT {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_knot {
+        return
+    }
+    let knots: Map<u32, (f64, f64, f64)> = Map.new()
+    for i in 0..srv.stage8.extras.len() {
+        let ex = srv.stage8.extras[i]
+        if ex.alive && ex.kind == S8_EXTRA_LEASH_KNOT {
+            knots.insert(ex.entity_id.cast_unsigned(), (ex.x, ex.y, ex.z))
+        }
+    }
+    let mobs_keys = srv.stage8.mobs.leashed_to.keys_view()
+    let broken: Vec<u32> = []
+    for ki in 0..mobs_keys.len() {
+        let meid = mobs_keys[ki]
+        let holder = srv.stage8.mobs.leashed_to.lookup(meid) ?? 0u32
+        if knots.lookup(holder) is .Some(kp) {
+            if srv.stage8.mobs.row_of(meid) is .Some(row) {
+                let n = srv.stage8.mobs.hot.len()
+                if row < n {
+                    let at = srv.stage8.mobs.hot.view_of()
+                    let mx = at.x[row]
+                    let my = at.y[row]
+                    let mz = at.z[row]
+                    let dx = kp.0 - mx
+                    let dy = kp.1 - my
+                    let dz = kp.2 - mz
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+                    if dist > 10.0 {
+                        broken.push(meid)
+                    } else if dist > 5.0 {
+                        let pull = 0.08 * (dist - 5.0)
+                        let inv = if dist > 1.0e-6 { 1.0 / dist } else { 0.0 }
+                        let v = srv.stage8.mobs.hot.view_of_mut()
+                        v.vx[row] += dx * inv * pull
+                        v.vz[row] += dz * inv * pull
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..broken.len() {
+        let meid = broken[i]
+        let _ = srv.stage8.mobs.leashed_to.remove(meid)
+        if srv.stage8.mobs.pos_of(meid) is .Some(mp) {
+            if new_item_stack_by_name(srv, "minecraft:lead", 1u8) is .Some(st) {
+                let _ = drop_at(mut srv, mp.0, mp.1 + 1.0, mp.2, move st)
+            }
+        }
+        broadcast_sound(mut srv, "minecraft:item.lead.untied", xb_proto.SOUND_SRC_NEUTRAL, 0.0, 0.0, 0.0, 1.0f32, 1.0f32, .None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Brushable suspicious sand / gravel
+// ---------------------------------------------------------------------------
+
+/// Starts a 200-tick brush use against a suspicious sand/gravel block.
+pub fn start_brush_block(
+    mut srv: ServerState,
+    conn_raw: u64,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+    hand: i32,
+    slot_idx: u64,
+) -> bool needs { xb_net.NetTransport } {
+    if slot_idx >= s.inventory.slots.len() {
+        return false
+    }
+    let name = item_name_by_id(srv, s.inventory.slots[slot_idx].item_id)
+    if name != "minecraft:brush" {
+        return false
+    }
+    let st = srv.world.get_block(pos)
+    let bname = s6_block_name_for_state(srv, st)
+    if bname != "minecraft:suspicious_sand" && bname != "minecraft:suspicious_gravel" {
+        return false
+    }
+    s.is_using_item = true
+    s.shield_blocking = false
+    s.use_item_hand = hand
+    s.use_item_slot = slot_idx.to_u8()
+    s.use_item_total_ticks = 200
+    s.use_item_ticks_remaining = 200
+    s.use_item_elapsed = 0
+    srv.stage10.brush_targets.insert(conn_raw, pos.pack_long())
+    sync_session_to_entity_table(mut srv, s)
+    flush_player_metadata_if_dirty(mut srv, mut s)
+    true
+}
+
+priv fn s10_brush_completion_state(count: i32) -> i32 {
+    if count <= 0 { 0 }
+    else if count < 3 { 1 }
+    else if count < 6 { 2 }
+    else { 3 }
+}
+
+priv fn s10_brush_sound(block_name: str) -> str {
+    if block_name == "minecraft:suspicious_sand" {
+        "minecraft:item.brush.brushing.sand"
+    } else if block_name == "minecraft:suspicious_gravel" {
+        "minecraft:item.brush.brushing.gravel"
+    } else {
+        "minecraft:item.brush.brushing.generic"
+    }
+}
+
+priv fn s10_brush_table_for(block_name: str, pos: xb_math.BlockPos) -> str {
+    let _ = pos
+    if block_name == "minecraft:suspicious_gravel" {
+        "minecraft:archaeology/trail_ruins_common"
+    } else {
+        "minecraft:archaeology/desert_pyramid"
+    }
+}
+
+/// One brush-use tick. Called every server tick while a player uses a brush;
+/// returns false when the use should end (block no longer brushable/missing).
+pub fn use_brush_tick(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pos: xb_math.BlockPos,
+) -> bool needs { xb_net.NetTransport } {
+    let elapsed: i32 = match srv.stage10.brush_elapsed.lookup(conn_raw) {
+        .Some(v) => v,
+        .None => match srv.sessions.get_view(conn_raw) {
+            .Some(p) => p.use_item_elapsed,
+            .None => 0,
+        },
+    }
+    let st = srv.world.get_block(pos)
+    let bname = s6_block_name_for_state(srv, st)
+    if bname != "minecraft:suspicious_sand" && bname != "minecraft:suspicious_gravel" {
+        let _ = srv.stage10.brush_targets.remove(conn_raw)
+        return false
+    }
+    if (elapsed % 10) != 5 {
+        return true
+    }
+    broadcast_sound(
+        mut srv,
+        s10_brush_sound(bname),
+        xb_proto.SOUND_SRC_BLOCKS,
+        pos.x.to_f64() + 0.5,
+        pos.y.to_f64() + 0.5,
+        pos.z.to_f64() + 0.5,
+        1.0f32,
+        1.0f32,
+        .Some(conn_raw),
+    )
+    let key = pos.pack_long()
+    let now = srv.tick
+    let dim = stage10_player_dim(srv.stage10, conn_raw)
+    let b = srv.stage10.brushables.remove(key) ?? S10Brushable {
+        dim: s8_dim_to_u8(dim),
+        progress: 0,
+        dusted: 0,
+        resets_at: 0,
+        cooldown_end: 0,
+    }
+    if now < b.cooldown_end {
+        srv.stage10.brushables.insert(key, b)
+        return true
+    }
+    b.cooldown_end = now + 10u64
+    b.resets_at = now + 40u64
+    let prev_state = s10_brush_completion_state(b.progress)
+    b.progress += 1
+    if b.progress >= 10 {
+        // brushingCompleted: roll loot, drop it, levelEvent 3008, turnsInto.
+        let table = s10_brush_table_for(bname, pos)
+        let items_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+            .Some(reg) => .Some(reg),
+            .None => .None,
+        }
+        let drops: Vec<xb_menu.ItemStack> = []
+        let rng = srv.stage8.loot_rng
+        xb_loot.roll_loot(
+            srv.stage7.loot_reg,
+            table,
+            xb_loot.LootContext.default(),
+            items_view,
+            mut rng,
+            mut drops,
+        )
+        srv.stage8.loot_rng = rng
+        for i in 0..drops.len() {
+            let ist = xb_menu.clone_stack(drops[i])
+            if xb_menu.is_empty(ist) {
+                continue
+            }
+            let split = (srv.stage8.rng.next_int_bounded(21) + 10).to_u8()
+            let count = if ist.count < split { ist.count } else { split }
+            let out = xb_menu.clone_stack(ist)
+            out.count = count
+            let _ = spawn_ground_item(
+                mut srv,
+                pos.x.to_f64() + 0.5,
+                pos.y.to_f64() + 0.625,
+                pos.z.to_f64() + 0.5,
+                0.0,
+                0.0,
+                0.0,
+                move out,
+                0u16,
+            )
+        }
+        broadcast_level_event(mut srv, 3008, pos, st.cast_signed(), false, .None)
+        let turns_into = if bname == "minecraft:suspicious_gravel" { "minecraft:gravel" } else { "minecraft:sand" }
+        if s6_resolve_block_state(srv, turns_into) is .Some(ts) {
+            s6_apply_block_state(mut srv, pos, ts.1)
+        }
+        let _ = srv.stage10.brushables.remove(key)
+        // Spend one brush durability on completion.
+        if srv.sessions.remove(conn_raw) is .Some(ps) {
+            if ps.vitals.gamemode != .Creative {
+                let slot = if ps.use_item_hand == 1 { xb_menu.SLOT_OFFHAND } else { ps.use_item_slot.to_u64() }
+                let _ = damage_held_tool(mut srv, mut ps, slot, 1u16)
+            }
+            srv.sessions.insert(conn_raw, move ps)
+        }
+        return false
+    }
+    let new_state = s10_brush_completion_state(b.progress)
+    if new_state != prev_state {
+        b.dusted = new_state
+        if s6_state_with_prop(srv, st, "dusted", "${new_state}") is .Some(ns) {
+            if ns != st {
+                s6_apply_block_state(mut srv, pos, ns)
+            }
+        }
+    }
+    srv.stage10.brushables.insert(key, b)
+    true
+}
+
+/// Decay half-brushed blocks and reset them when the player stops.
+priv fn s10_tick_brushables(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage10.brushables.is_empty() {
+        return
+    }
+    let keys = srv.stage10.brushables.keys()
+    let now = srv.tick
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if srv.stage10.brushables.lookup(key) is .Some(b0) {
+            let b = b0
+            if b.progress <= 0 {
+                let _ = srv.stage10.brushables.remove(key)
+                continue
+            }
+            if now >= b.resets_at {
+                let prev = s10_brush_completion_state(b.progress)
+                let next = if b.progress - 2 < 0 { 0 } else { b.progress - 2 }
+                b.progress = next
+                b.resets_at = now + 4u64
+                let new_stage = s10_brush_completion_state(b.progress)
+                if new_stage != prev {
+                    let pos = xb_math.BlockPos.unpack_long(key)
+                    let st = srv.world.get_block(pos)
+                    if s6_state_with_prop(srv, st, "dusted", "${new_stage}") is .Some(ns) {
+                        if ns != st {
+                            s6_apply_block_state(mut srv, pos, ns)
+                        }
+                    }
+                }
+                if b.progress == 0 {
+                    let _ = srv.stage10.brushables.remove(key)
+                } else {
+                    srv.stage10.brushables.insert(key, b)
+                }
+            }
+        }
+    }
+}
+
+/// Applies a splash potion explosion at `(x,y,z)` in dimension `dim`.
+pub fn s10_apply_splash_at(
+    mut srv: ServerState,
+    dim: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    potion_id: u8,
+) needs { xb_net.NetTransport } {
+    et_bottle_shatters(mut srv, x, y, z, potion_id)
+    if potion_id == 0u8 {
+        return
+    }
+    let ids = snapshot_play_conns(srv)
+    for pi in 0..ids.len() {
+        let cid = ids[pi]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+            continue
+        }
+        let hit = false
+        if srv.sessions.get_view(cid) is .Some(p) {
+            let dx = p.x - x
+            let dy = (p.y + 0.9) - y
+            let dz = p.z - z
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+            hit = xb_combat.splash_potion_attenuation(dist) > 0.0f32
+        }
+        if hit {
+            if srv.sessions.remove(cid) is .Some(ps) {
+                if !ps.vitals.dead {
+                    let dx = ps.x - x
+                    let dy = (ps.y + 0.9) - y
+                    let dz = ps.z - z
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+                    let atten = xb_combat.splash_potion_attenuation(dist)
+                    if atten > 0.0f32 {
+                        let st = potion_stack_for_id(srv, potion_id)
+                        apply_potion_contents_to_session(mut srv, mut ps, st, atten, true)
+                    }
+                }
+                srv.sessions.insert(cid, move ps)
+            }
+        }
+    }
+    let mob_n = srv.stage8.mobs.hot.len()
+    for mi in 0..mob_n {
+        let meid: u32 = 0u32
+        let mx: f64 = 0.0
+        let my: f64 = 0.0
+        let mz: f64 = 0.0
+        let ok = false
+        {
+            let v = srv.stage8.mobs.hot.view_of()
+            if mi < srv.stage8.mobs.hot.len() && v.alive[mi] {
+                meid = v.entity_id[mi]
+                if (srv.stage8.entity_dims.lookup(meid.cast_signed()) ?? 0u8) == dim {
+                    mx = v.x[mi]
+                    my = v.y[mi] + 0.5
+                    mz = v.z[mi]
+                    ok = true
+                }
+            }
+        }
+        if ok {
+            let dx = mx - x
+            let dy = my - y
+            let dz = mz - z
+            if dx * dx + dy * dy + dz * dz <= 16.0 {
+                apply_tipped_arrow_to_mob(mut srv, meid, potion_id)
+            }
+        }
+    }
+}

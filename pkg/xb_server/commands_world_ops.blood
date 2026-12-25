@@ -1,0 +1,2767 @@
+/// Stage 7 world/item/summon command executors: tick, gamerule, worldborder, forceload,
+/// spawnpoint, clone, item modifiers/replace, enchant, spectate, summon, and falling blocks.
+namespace xb_server
+
+// ---------------------------------------------------------------------------
+// Subcommand executors
+// ---------------------------------------------------------------------------
+
+/// Tells every client the tick rate and whether the world is frozen.
+priv fn s7_broadcast_ticking_state(mut srv: ServerState) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.TickingState {
+        tick_rate: srv.stage7.tick_ctrl.tick_rate,
+        frozen: srv.stage7.tick_ctrl.frozen,
+    }.encode(mut srv.writer)
+    broadcast_all_play(mut srv, xb_proto.PLAY_CB_TICKING_STATE)
+}
+
+priv fn s7_broadcast_ticking_step(mut srv: ServerState) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.TickingStep {
+        tick_steps: srv.stage7.tick_ctrl.step_ticks_remaining.cast_signed(),
+    }.encode(mut srv.writer)
+    broadcast_all_play(mut srv, xb_proto.PLAY_CB_TICKING_STEP)
+}
+
+/// Sends the current tick state to a player who just joined.
+pub fn s7_send_ticking_state_to(mut srv: ServerState, conn_id: xb_net.ConnId) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.TickingState {
+        tick_rate: srv.stage7.tick_ctrl.tick_rate,
+        frozen: srv.stage7.tick_ctrl.frozen,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_TICKING_STATE)
+    srv.writer.clear()
+    xb_proto.TickingStep {
+        tick_steps: srv.stage7.tick_ctrl.step_ticks_remaining.cast_signed(),
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_TICKING_STEP)
+}
+
+/// Finishes a sprint: reports its speed to operators' chat and the log, as `tick sprint` does.
+pub fn s7_finish_sprint(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let ticks = srv.stage7.sprint_ticks_run
+    if ticks == 0u32 {
+        return
+    }
+    let ms = srv.stage7.sprint_ms / ticks.to_f64()
+    let tps = if ms > 0.0 { (1000.0 / ms).to_i64() } else { 0i64 }
+    srv.stage7.sprint_ticks_run = 0u32
+    srv.stage7.sprint_ms = 0.0
+    let msg = "Sprint completed with $tps ticks per second, or ${s7_fmt2(ms)} ms per tick"
+    srv.log_line(msg)
+    let n = srv.play_conns.len()
+    for i in 0..n {
+        let cid = srv.play_conns.items_view()[i]
+        let is_op = match srv.sessions.get_view(cid) {
+            .Some(ps) => ps.op_level >= 2u8,
+            .None => false,
+        }
+        if is_op {
+            let _ = send_system_chat(mut srv, xb_net.ConnId { raw: cid }, msg, .None, false)
+        }
+    }
+}
+
+priv fn s7_tick_query(srv: ServerState) -> str {
+    let tc = srv.stage7.tick_ctrl
+    let (mean, p50, p95, p99, samples) = srv.tick_time_stats()
+    let target = tc.ms_per_tick()
+    let rate = s10_fmt_f64_1(tc.tick_rate.to_f64())
+    let avg = s10_fmt_f64_1(mean)
+    let tail = "Percentiles: P50: ${s10_fmt_f64_1(p50)}ms P95: ${s10_fmt_f64_1(p95)}ms P99: ${s10_fmt_f64_1(p99)}ms. Sample: $samples"
+    if tc.is_sprinting() {
+        return "The game is sprinting\nTarget tick rate: $rate per second (ignored, reference only).\nAverage time per tick: ${avg}ms\n$tail"
+    }
+    let status = if tc.frozen {
+        "The game is frozen"
+    } else if mean > target {
+        "The game is running, but can't keep up with the target tick rate"
+    } else {
+        "The game is running normally"
+    }
+    "$status\nTarget tick rate: $rate per second.\nAverage time per tick: ${avg}ms (Target: ${s10_fmt_f64_1(target)}ms)\n$tail"
+}
+
+/// Length of a timeline in ticks: 0 for one that never repeats, -1 for an unknown name.
+priv fn s7_timeline_period(name: str) -> i64 {
+    match name {
+        "minecraft:day" | "minecraft:villager_schedule" => 24000,
+        "minecraft:moon" => 192000,
+        "minecraft:early_game" => 0,
+        _ => -1,
+    }
+}
+
+priv fn exec_s7_tick(
+    mut srv: ServerState,
+    cmd: xb_commands.TickCmd,
+    ctx: CmdExecCtx,
+) -> str needs { xb_net.NetTransport } {
+    let was_sprinting = srv.stage7.tick_ctrl.is_sprinting()
+    match cmd {
+        .Query => s7_tick_query(srv),
+        .Rate(rate) => {
+            srv.stage7.tick_ctrl.apply(.Rate(rate))
+            s7_broadcast_ticking_state(mut srv)
+            "Set the target tick rate to ${s10_fmt_f64_1(srv.stage7.tick_ctrl.tick_rate.to_f64())} per second"
+        },
+        .Freeze => {
+            srv.stage7.tick_ctrl.apply(.Freeze)
+            if was_sprinting {
+                s7_finish_sprint(mut srv)
+            }
+            s7_broadcast_ticking_state(mut srv)
+            "The game is frozen"
+        },
+        .Unfreeze => {
+            srv.stage7.tick_ctrl.apply(.Unfreeze)
+            s7_broadcast_ticking_state(mut srv)
+            "The game is running normally"
+        },
+        .Step(n) => {
+            if !srv.stage7.tick_ctrl.frozen {
+                return "Unable to step the game - the game must be frozen first"
+            }
+            srv.stage7.tick_ctrl.apply(.Step(n))
+            s7_broadcast_ticking_step(mut srv)
+            // `server.blood` explicitly silences console `tick step`; broadcast the
+            // genuine translated `chat.type.admin` op notification here when allowed.
+            if ctx.is_rcon && access_broadcast_console_to_ops(srv) && srv.stage7.gamerules.send_command_feedback {
+                let step_tc = xb_proto.TextComponent.translatable(
+                    "commands.tick.step.success",
+                    [xb_proto.TextComponent.plain("$n")],
+                )
+                s7_broadcast_admin_tc(mut srv, .None, "Server", move step_tc)
+            }
+            "Stepping $n tick(s)"
+        },
+        .StepStop => {
+            if srv.stage7.tick_ctrl.step_ticks_remaining == 0u32 {
+                return "No tick step in progress"
+            }
+            srv.stage7.tick_ctrl.apply(.StepStop)
+            s7_broadcast_ticking_step(mut srv)
+            "Interrupted the current tick step"
+        },
+        .Sprint(n) => {
+            if was_sprinting {
+                s7_finish_sprint(mut srv)
+            }
+            srv.stage7.tick_ctrl.apply(.Sprint(n))
+            "The game is sprinting"
+        },
+        .SprintStop => {
+            if !was_sprinting {
+                return "No tick sprint in progress"
+            }
+            srv.stage7.tick_ctrl.apply(.SprintStop)
+            s7_finish_sprint(mut srv)
+            "Interrupted the current tick sprint"
+        },
+    }
+}
+
+/// Canonical camelCase gamerule -> MC 26.4 snake_case id used in replies.
+priv fn s7_gamerule_display(canonical: str) -> str {
+    match canonical {
+        "doDaylightCycle" => "advance_time",
+        "doWeatherCycle" => "advance_weather",
+        "spawnMonsters" => "spawn_monsters",
+        "spawnPhantoms" => "spawn_phantoms",
+        "spawnPatrols" => "spawn_patrols",
+        "spawnWanderingTraders" => "spawn_wandering_traders",
+        "spawnerBlocksWork" => "spawner_blocks_work",
+        "doMobSpawning" => "spawn_mobs",
+        "naturalRegeneration" => "natural_health_regeneration",
+        "randomTickSpeed" => "random_tick_speed",
+        "mobGriefing" => "mob_griefing",
+        "doTileDrops" => "block_drops",
+        "doEntityDrops" => "entity_drops",
+        "keepInventory" => "keep_inventory",
+        "fallDamage" => "fall_damage",
+        "fireDamage" => "fire_damage",
+        "drowningDamage" => "drowning_damage",
+        "freezeDamage" => "freeze_damage",
+        "showDeathMessages" => "show_death_messages",
+        "doImmediateRespawn" => "immediate_respawn",
+        "spawnRadius" => "respawn_radius",
+        "maxEntityCramming" => "max_entity_cramming",
+        "playersSleepingPercentage" => "players_sleeping_percentage",
+        "maxCommandChainLength" => "max_command_sequence_length",
+        "maxBlockModifications" => "max_block_modifications",
+        _ => canonical.clone(),
+    }
+}
+
+priv fn exec_s7_gamerule(
+    mut srv: ServerState,
+    name: str,
+    value: Option<str>,
+    ctx: CmdExecCtx,
+) -> str {
+    let raw_name = name.trim()
+    let bare = if raw_name.starts_with("minecraft:") {
+        raw_name[10u64..raw_name.len()].clone()
+    } else {
+        raw_name.clone()
+    }
+    for i in 0..bare.len() {
+        let c = bare.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            return "Incorrect argument for command"
+        }
+    }
+    let canonical = xb_rules.normalize_gamerule_name(bare)
+    let display = bare.clone()
+    match value {
+        .None => match srv.stage7.gamerules.get_by_name(canonical) {
+            .Some(v) => s7_reply_tr_tc(
+                mut srv,
+                ctx,
+                "commands.gamerule.query",
+                [xb_proto.TextComponent.plain(display), xb_proto.TextComponent.plain(v)],
+                "Game rule $display is currently set to $v",
+                false,
+            ),
+            .None => "Incorrect argument for command",
+        },
+        .Some(vstr) => {
+            if srv.stage7.gamerules.get_by_name(canonical) is .None {
+                return "Incorrect argument for command"
+            }
+            let current = srv.stage7.gamerules.get_by_name(canonical) ?? ""
+            match srv.stage7.gamerules.set_by_name(canonical, vstr) {
+                .Ok(new_val) => {
+                    if new_val == current {
+                        s7_reply_tr_tc(
+                            mut srv,
+                            ctx,
+                            "commands.gamerule.not_set",
+                            [xb_proto.TextComponent.plain(display), xb_proto.TextComponent.plain(new_val)],
+                            "Game rule $display is already set to $new_val",
+                            true,
+                        )
+                    } else {
+                        s7_reply_tr_tc(
+                            mut srv,
+                            ctx,
+                            "commands.gamerule.set",
+                            [xb_proto.TextComponent.plain(display), xb_proto.TextComponent.plain(new_val)],
+                            "Game rule $display is now set to $new_val",
+                            false,
+                        )
+                    }
+                },
+                .Err(err) => "Invalid value for gamerule $name: $err",
+            }
+        },
+    }
+}
+
+priv fn s7_wb_size_text(v: f64) -> str {
+    let b = std.text.Builder.with_capacity(24u64)
+    let r = ((v * 10.0) + 0.5).floor() / 10.0
+    let whole = r.floor()
+    b.push_i64(whole.to_i64())
+    b.push_str(".")
+    let frac = ((r - whole) * 10.0 + 0.5).to_i64()
+    if frac >= 10i64 {
+        b.push_str("0")
+    } else {
+        b.push_i64(frac)
+    }
+    b.finish()
+}
+
+priv fn s7_wb_ticks_text(ticks: i64) -> str {
+    let secs = ticks.to_f64() / 20.0
+    s8_fmt_fixed_2(secs)
+}
+
+priv fn exec_s7_worldborder(
+    mut srv: ServerState,
+    wb_cmd: xb_commands.WorldBorderCmd,
+    ctx: CmdExecCtx,
+) -> str needs { xb_net.NetTransport } {
+    match wb_cmd {
+        .Get => {
+            let sz = srv.stage7.world_border.current_size(srv.tick)
+            let shown = xb_math.floor_f64(sz + 0.5).to_i64()
+            s7_tr(srv, "commands.worldborder.get", ["$shown"])
+        },
+        .Set { size, time_sec } => {
+            let cur = srv.stage7.world_border.current_size(srv.tick)
+            if cur == size {
+                return s7_tr(srv, "commands.worldborder.set.failed.nochange", [])
+            }
+            let ticks = time_sec.to_i64()
+            if ticks > 0i64 {
+                srv.stage7.world_border.start_lerp(size, time_sec, srv.tick)
+                wb_broadcast_sync(mut srv, 0)
+                let key = if size > cur {
+                    "commands.worldborder.set.grow"
+                } else {
+                    "commands.worldborder.set.shrink"
+                }
+                return s7_tr(srv, key, [s7_wb_size_text(size), s7_wb_ticks_text(ticks)])
+            }
+            srv.stage7.world_border.set_size(size)
+            wb_broadcast_sync(mut srv, 0)
+            s7_tr(srv, "commands.worldborder.set.immediate", [s7_wb_size_text(size)])
+        },
+        .Add { delta, time_sec } => {
+            let cur = srv.stage7.world_border.current_size(srv.tick)
+            let target = cur + delta
+            if delta == 0.0 && time_sec == 0u64 {
+                return s7_tr(srv, "commands.worldborder.set.failed.nochange", [])
+            }
+            let wb = srv.stage7.world_border
+            let rem: u64 = if wb.lerp_duration_ticks > 0u64 && srv.tick >= wb.lerp_start_tick {
+                let elapsed = srv.tick - wb.lerp_start_tick
+                if elapsed < wb.lerp_duration_ticks {
+                    wb.lerp_duration_ticks - elapsed
+                } else {
+                    0u64
+                }
+            } else {
+                0u64
+            }
+            let dur = rem + time_sec
+            if dur > 0u64 {
+                srv.stage7.world_border.start_lerp(target, dur, srv.tick)
+                wb_broadcast_sync(mut srv, 0)
+                let key = if target > cur {
+                    "commands.worldborder.set.grow"
+                } else {
+                    "commands.worldborder.set.shrink"
+                }
+                return s7_tr(srv, key, [s7_wb_size_text(target), s7_wb_ticks_text(dur.to_i64())])
+            }
+            srv.stage7.world_border.set_size(target)
+            wb_broadcast_sync(mut srv, 0)
+            s7_tr(srv, "commands.worldborder.set.immediate", [s7_wb_size_text(target)])
+        },
+        .Center { x, z } => {
+            let cx = if x.mode == xb_commands.CoordMode.Absolute && x.value == x.value.floor() {
+                xb_math.floor_f64(x.value).to_f64() + 0.5
+            } else {
+                x.resolve(ctx.ox)
+            }
+            let cz = if z.mode == xb_commands.CoordMode.Absolute && z.value == z.value.floor() {
+                xb_math.floor_f64(z.value).to_f64() + 0.5
+            } else {
+                z.resolve(ctx.oz)
+            }
+            if srv.stage7.world_border.center_x == cx && srv.stage7.world_border.center_z == cz {
+                return s7_tr(srv, "commands.worldborder.center.failed", [])
+            }
+            srv.stage7.world_border.center_x = cx
+            srv.stage7.world_border.center_z = cz
+            wb_broadcast_sync(mut srv, 1)
+            s7_tr(srv, "commands.worldborder.center.success", [s8_fmt_fixed_2(cx), s8_fmt_fixed_2(cz)])
+        },
+        .DamageAmount(amt) => {
+            let v = if amt < 0.0 { 0.0 } else { amt }
+            if srv.stage7.world_border.damage_per_block == v {
+                return s7_tr(srv, "commands.worldborder.damage.amount.failed", [])
+            }
+            srv.stage7.world_border.damage_per_block = v
+            s7_tr(srv, "commands.worldborder.damage.amount.success", [s8_fmt_fixed_2(v)])
+        },
+        .DamageBuffer(buf) => {
+            let v = if buf < 0.0 { 0.0 } else { buf }
+            if srv.stage7.world_border.damage_safe_zone == v {
+                return s7_tr(srv, "commands.worldborder.damage.buffer.failed", [])
+            }
+            srv.stage7.world_border.damage_safe_zone = v
+            s7_tr(srv, "commands.worldborder.damage.buffer.success", [s8_fmt_fixed_2(v)])
+        },
+        .WarningDistance(d) => {
+            let v = if d < 0 { 0 } else { d }
+            if srv.stage7.world_border.warning_blocks == v {
+                return s7_tr(srv, "commands.worldborder.warning.distance.failed", [])
+            }
+            srv.stage7.world_border.warning_blocks = v
+            wb_broadcast_sync(mut srv, 2)
+            s7_tr(srv, "commands.worldborder.warning.distance.success", ["$v"])
+        },
+        .WarningTime(t) => {
+            let v = if t < 0 { 0 } else { t }
+            if srv.stage7.world_border.warning_time == v {
+                return s7_tr(srv, "commands.worldborder.warning.time.failed", [])
+            }
+            srv.stage7.world_border.warning_time = v
+            wb_broadcast_sync(mut srv, 3)
+            s7_tr(srv, "commands.worldborder.warning.time.success", [s7_wb_ticks_text(v.to_i64())])
+        },
+    }
+}
+
+
+priv fn exec_s7_forceload(
+    mut srv: ServerState,
+    cmd: xb_commands.ForceloadCmd,
+    ctx: CmdExecCtx,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    if cmd is .RemoveAll && ctx.dim == .Overworld {
+        if srv.stage7.forced_chunks.get_view(0i64) is .Some(set) {
+            let items = set.items_view()
+            let cps: Vec<xb_math.ChunkPos> = []
+            for i in 0..items.len() {
+                cps.push(xb_math.ChunkPos.unpack_long(items[i]))
+            }
+            for i in 0..cps.len() {
+                let _ = srv.tickets.remove_ticket(cps[i], .Forced)
+            }
+        }
+    }
+    cb_forceload_ast(mut srv, ctx.dim, cmd)
+}
+
+priv fn exec_s7_forceload_rel(
+    mut srv: ServerState,
+    cmd: xb_commands.ForceloadRelCmd,
+    ctx: CmdExecCtx,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    let resolved = match cmd {
+        .Add { x1, z1, x2, z2 } => xb_commands.ForceloadCmd.Add {
+            x1: floor_to_i32(x1.resolve(ctx.ox)),
+            z1: floor_to_i32(z1.resolve(ctx.oz)),
+            x2: floor_to_i32(x2.resolve(ctx.ox)),
+            z2: floor_to_i32(z2.resolve(ctx.oz)),
+        },
+        .Remove { x1, z1, x2, z2 } => xb_commands.ForceloadCmd.Remove {
+            x1: floor_to_i32(x1.resolve(ctx.ox)),
+            z1: floor_to_i32(z1.resolve(ctx.oz)),
+            x2: floor_to_i32(x2.resolve(ctx.ox)),
+            z2: floor_to_i32(z2.resolve(ctx.oz)),
+        },
+        .QueryPos { x, z } => xb_commands.ForceloadCmd.QueryPos {
+            x: floor_to_i32(x.resolve(ctx.ox)),
+            z: floor_to_i32(z.resolve(ctx.oz)),
+        },
+    }
+    exec_s7_forceload(mut srv, resolved, ctx)
+}
+
+priv fn s7_dim_id_name(dim: xb_survival.SurvivalDim) -> str {
+    match dim {
+        .Overworld => "minecraft:overworld",
+        .Nether => "minecraft:the_nether",
+        .TheEnd => "minecraft:the_end",
+    }
+}
+
+priv fn exec_s7_spawnpoint(
+    mut srv: ServerState,
+    targets: Option<xb_commands.EntitySelector>,
+    pos: Option<xb_commands.Coord3>,
+    angle: Option<(f32, f32)>,
+    ctx: CmdExecCtx,
+) -> str {
+    let conns: Vec<u64> = match targets {
+        .Some(sel) => resolve_target_conns(mut srv, sel, ctx),
+        .None => if ctx.origin_id >= 0 {
+            match find_conn_by_entity_id(srv, ctx.origin_id) {
+                .Some(c) => [c],
+                .None => [],
+            }
+        } else {
+            []
+        },
+    }
+    if conns.is_empty() {
+        return "No player was found"
+    }
+    let bpos = match pos {
+        .Some(c) => s7_resolve_block_pos(c, ctx),
+        .None => xb_math.BlockPos.new(floor_to_i32(ctx.ox), floor_to_i32(ctx.oy), floor_to_i32(ctx.oz)),
+    }
+    let yaw = match angle {
+        .Some((yy, _)) => yy,
+        .None => ctx.yaw,
+    }
+    let pitch = match angle {
+        .Some((_, pp)) => pp,
+        .None => ctx.pitch,
+    }
+    for i in 0..conns.len() {
+        srv.stage7.respawn_points.insert(conns[i], (ctx.dim, bpos.x, bpos.y, bpos.z, yaw))
+        let _ = srv.stage7.respawn_forced.insert(conns[i])
+    }
+    let first_name = match srv.sessions.get_view(conns[0]) {
+        .Some(s) => s.name.clone(),
+        .None => "",
+    }
+    let dimname = s7_dim_id_name(ctx.dim)
+    if conns.len() == 1u64 {
+        "Set spawn point to ${bpos.x}, ${bpos.y}, ${bpos.z} [$yaw, $pitch] in $dimname for $first_name"
+    } else {
+        "Set spawn point to ${bpos.x}, ${bpos.y}, ${bpos.z} [$yaw, $pitch] in $dimname for ${conns.len()} players"
+    }
+}
+
+priv fn exec_s7_clone_full(
+    mut srv: ServerState,
+    from: xb_commands.Coord3,
+    to: xb_commands.Coord3,
+    dest: xb_commands.Coord3,
+    masked: bool,
+    mode: str,
+    move filter: Option<str>,
+    ctx: CmdExecCtx,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    let reply = exec_s7_clone(mut srv, from, to, dest, masked, filter, ctx)
+    if reply.starts_with("Successfully cloned") && mode == "move" {
+        let fp = s7_resolve_block_pos(from, ctx)
+        let tp = s7_resolve_block_pos(to, ctx)
+        let minx = s7_min_i32(fp.x, tp.x)
+        let maxx = s7_max_i32(fp.x, tp.x)
+        let miny = s7_min_i32(fp.y, tp.y)
+        let maxy = s7_max_i32(fp.y, tp.y)
+        let minz = s7_min_i32(fp.z, tp.z)
+        let maxz = s7_max_i32(fp.z, tp.z)
+        for z in minz..=maxz {
+            for y in miny..=maxy {
+                for x in minx..=maxx {
+                    let p = xb_math.BlockPos.new(x, y, z)
+                    s6_apply_block_state(mut srv, p, 0u32)
+                }
+            }
+        }
+    }
+    reply
+}
+
+priv fn s7_apply_item_modifier(mut st: xb_menu.ItemStack, modifier: str) -> bool {
+    let n = if modifier.starts_with("minecraft:") {
+        modifier[10..modifier.len()].clone()
+    } else {
+        modifier.clone()
+    }
+    match n {
+        "set_count" => {
+            if !xb_menu.is_empty(st) {
+                st.count = 1u8
+            }
+            true
+        },
+        "set_damage" => {
+            st.damage = 0u16
+            true
+        },
+        "set_name" | "copy_name" | "set_components" | "set_enchantments" | "set_potion" => true,
+        _ => false,
+    }
+}
+
+/// Copies a source stack into each target's slot (`item replace ... from`).
+priv fn exec_s7_item_replace_entity_from(
+    mut srv: ServerState,
+    targets: xb_commands.EntitySelector,
+    slot: str,
+    src: xb_commands.EntitySelector,
+    src_slot: str,
+    count: u32,
+    ctx: CmdExecCtx,
+) -> str needs { xb_net.NetTransport } {
+    let _ = count
+    let eids = resolve_selector_entities(mut srv, targets, ctx)
+    if eids.is_empty() {
+        return "No entity was found"
+    }
+    let seids = resolve_selector_entities(mut srv, src, ctx)
+    if seids.is_empty() {
+        return "No entity was found"
+    }
+    let source_stack: Option<xb_menu.ItemStack> = .None
+    if find_conn_by_entity_id(srv, seids[0]) is .Some(scid) {
+        if s7_parse_enderchest_slot(src_slot) is .Some(ec_idx) {
+            source_stack = s7_get_enderchest_slot(srv, scid, ec_idx)
+        } else if srv.sessions.get_view(scid) is .Some(ss) {
+            if s7_parse_item_slot(src_slot, ss.inventory) is .Some(sidx) {
+                source_stack = .Some(xb_menu.clone_stack(ss.inventory.slots[sidx]))
+            }
+        }
+    } else {
+        source_stack = s7_entity_slot_stack(srv, seids[0], src_slot)
+    }
+    let .Some(stack) = source_stack else {
+        let norm_src = if src_slot.contains(":") { src_slot.clone() } else { "minecraft:$src_slot" }
+        return "Can't find element '$norm_src' in registry 'minecraft:slot_source'"
+    }
+    let replaced: u64 = 0u64
+    let last_name = ""
+    for i in 0..eids.len() {
+        let eid = eids[i]
+        if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+            if s7_parse_enderchest_slot(slot) is .Some(ec_idx) {
+                if srv.sessions.get_view(cid) is .Some(ss) {
+                    last_name = ss.name.clone()
+                }
+                let _ = s7_set_enderchest_slot(mut srv, cid, ec_idx, xb_menu.clone_stack(stack))
+                replaced += 1u64
+                continue
+            }
+            let .Some(s) = srv.sessions.remove(cid) else { continue }
+            last_name = s.name.clone()
+            let slot_opt = s7_parse_item_slot(slot, s.inventory)
+            let .Some(idx) = slot_opt else {
+                srv.sessions.insert(cid, move s)
+                let norm_slot = if slot.contains(":") { slot.clone() } else { "minecraft:$slot" }
+                return "Can't find element '$norm_slot' in registry 'minecraft:slot_source'"
+            }
+            let is_equip_slot = idx == xb_menu.selected_slot_index(s.inventory)
+                || idx == xb_menu.SLOT_OFFHAND
+                || (idx >= xb_menu.SLOT_ARMOR_START && idx <= xb_menu.SLOT_ARMOR_END)
+            s.inventory.slots[idx] = xb_menu.clone_stack(stack)
+            let _ = xb_menu.bump_state(mut s.inventory)
+            let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+            sync_session_to_entity_table(mut srv, s)
+            srv.sessions.insert(cid, move s)
+            if is_equip_slot {
+                s7_sync_player_equipment_slot(mut srv, cid, eid, idx)
+            }
+            replaced += 1u64
+        }
+    }
+    if replaced == 0u64 {
+        return "No entity was found"
+    }
+    if replaced == 1u64 {
+        "Replaced 1 slot(s) on $last_name"
+    } else {
+        "Replaced slot(s) on $replaced entities"
+    }
+}
+
+priv fn exec_s7_item_replace_block_from(
+    mut srv: ServerState,
+    pos: xb_commands.Coord3,
+    slot: str,
+    src_pos: xb_commands.Coord3,
+    src_slot: str,
+    count: u32,
+    ctx: CmdExecCtx,
+) -> str {
+    let _ = count
+    let entered = dim_enter(mut srv, ctx.dim)
+    let bpos = s7_resolve_block_pos(pos, ctx)
+    let sbpos = s7_resolve_block_pos(src_pos, ctx)
+    let source_stack: Option<xb_menu.ItemStack> = .None
+    if srv.stage6.block_entities.remove(sbpos) is .Some(be) {
+        match be {
+            .Chest(c) => {
+                if s7_container_slot_index(src_slot, c.slots.len()) is .Some(idx) {
+                    source_stack = .Some(xb_menu.clone_stack(c.slots[idx]))
+                }
+                srv.stage6.block_entities.insert(sbpos, xb_block_entities.BlockEntity.Chest(move c))
+            },
+            other => {
+                srv.stage6.block_entities.insert(sbpos, move other)
+            },
+        }
+    }
+    let .Some(stack) = source_stack else {
+        if entered {
+            dim_leave(mut srv)
+        }
+        return "Target position ${sbpos.x}, ${sbpos.y}, ${sbpos.z} is not a container"
+    }
+    let reply = if srv.stage6.block_entities.remove(bpos) is .Some(be) {
+        let ok = false
+        match move be {
+            .Chest(c) => {
+                if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                    c.slots[idx] = move stack
+                    ok = true
+                }
+                srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Chest(move c))
+            },
+            .Barrel(c) => {
+                if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                    c.slots[idx] = move stack
+                    ok = true
+                }
+                srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Barrel(move c))
+            },
+            other => {
+                srv.stage6.block_entities.insert(bpos, move other)
+            },
+        }
+        if ok {
+            stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos())
+            "Replaced 1 slot(s) at ${bpos.x}, ${bpos.y}, ${bpos.z}"
+        } else {
+            "Target position ${bpos.x}, ${bpos.y}, ${bpos.z} is not a container"
+        }
+    } else {
+        "Target position ${bpos.x}, ${bpos.y}, ${bpos.z} is not a container"
+    }
+    if entered {
+        dim_leave(mut srv)
+    }
+    reply
+}
+
+priv fn s7_first_token(raw: str) -> str {
+    let s = raw.trim()
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 {
+            return s[0..i].clone()
+        }
+        i += 1u64
+    }
+    s.clone()
+}
+
+priv fn exec_s7_item_modify_entity(
+    mut srv: ServerState,
+    targets: xb_commands.EntitySelector,
+    slot: str,
+    modifier: str,
+    ctx: CmdExecCtx,
+) -> str {
+    let _ = srv
+    let _ = targets
+    let _ = slot
+    let _ = ctx
+    let mid = s7_norm_id(s7_first_token(modifier))
+    "Can't find element '$mid' in registry 'minecraft:item_modifier'"
+}
+
+priv fn exec_s7_item_modify_block(
+    mut srv: ServerState,
+    pos: xb_commands.Coord3,
+    slot: str,
+    modifier: str,
+    ctx: CmdExecCtx,
+) -> str {
+    let _ = srv
+    let _ = pos
+    let _ = slot
+    let _ = ctx
+    let mid = s7_norm_id(s7_first_token(modifier))
+    "Can't find element '$mid' in registry 'minecraft:item_modifier'"
+}
+
+/// Runs in the active dimension, which is `ctx.dim`.
+priv fn exec_s7_item_modify_block_here(
+    mut srv: ServerState,
+    pos: xb_commands.Coord3,
+    slot: str,
+    modifier: str,
+    ctx: CmdExecCtx,
+) -> str {
+    let bpos = s7_resolve_block_pos(pos, ctx)
+    if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) {
+        return "That position is not loaded"
+    }
+    let .Some(be) = srv.stage6.block_entities.remove(bpos) else {
+        return "Target position ${bpos.x}, ${bpos.y}, ${bpos.z} is not a container"
+    }
+    let modified = false
+    match move be {
+        .Chest(c) => {
+            if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                let cur = xb_menu.clone_stack(c.slots[idx])
+                if !xb_menu.is_empty(cur) && s7_apply_item_modifier(mut cur, modifier) {
+                    c.slots[idx] = move cur
+                    modified = true
+                }
+            }
+            srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Chest(move c))
+        },
+        .Barrel(c) => {
+            if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                let cur = xb_menu.clone_stack(c.slots[idx])
+                if !xb_menu.is_empty(cur) && s7_apply_item_modifier(mut cur, modifier) {
+                    c.slots[idx] = move cur
+                    modified = true
+                }
+            }
+            srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Barrel(move c))
+        },
+        .ShulkerBox(c) => {
+            if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                let cur = xb_menu.clone_stack(c.slots[idx])
+                if !xb_menu.is_empty(cur) && s7_apply_item_modifier(mut cur, modifier) {
+                    c.slots[idx] = move cur
+                    modified = true
+                }
+            }
+            srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.ShulkerBox(move c))
+        },
+        .Hopper(h) => {
+            if s7_container_slot_index(slot, h.slots.len()) is .Some(idx) {
+                let cur = xb_menu.clone_stack(h.slots[idx])
+                if !xb_menu.is_empty(cur) && s7_apply_item_modifier(mut cur, modifier) {
+                    h.slots[idx] = move cur
+                    modified = true
+                }
+            }
+            srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Hopper(move h))
+        },
+        .Furnace(f) => {
+            if s7_container_slot_index(slot, 3u64) is .Some(idx) {
+                if idx == 0u64 {
+                    let cur = xb_menu.clone_stack(f.input)
+                    if !xb_menu.is_empty(cur) && s7_apply_item_modifier(mut cur, modifier) {
+                        f.input = move cur
+                        modified = true
+                    }
+                } else if idx == 1u64 {
+                    let cur = xb_menu.clone_stack(f.fuel)
+                    if !xb_menu.is_empty(cur) && s7_apply_item_modifier(mut cur, modifier) {
+                        f.fuel = move cur
+                        modified = true
+                    }
+                } else {
+                    let cur = xb_menu.clone_stack(f.output)
+                    if !xb_menu.is_empty(cur) && s7_apply_item_modifier(mut cur, modifier) {
+                        f.output = move cur
+                        modified = true
+                    }
+                }
+            }
+            srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Furnace(move f))
+        },
+        other => {
+            srv.stage6.block_entities.insert(bpos, move other)
+        },
+    }
+    if !modified {
+        return "No targets accepted items into the specified slots"
+    }
+    stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos())
+    "Modified 1 slot(s) at ${bpos.x}, ${bpos.y}, ${bpos.z}"
+}
+
+
+priv fn s7_store_typed_tag(kind: str, value: i64) -> xb_nbt.NbtTag {
+    match kind {
+        "byte" => .Byte(value.to_i32().to_i8()),
+        "short" => .Short(value.to_i32().to_i16()),
+        "long" => .Long(value),
+        "float" => .Float(value.to_f32()),
+        "double" => .Double(value.to_f64()),
+        _ => .Int(value.to_i32()),
+    }
+}
+
+/// `BlockInput.place`'s block-entity step: merges `nbt` over the block entity's
+/// current save (keeping `id`/`x`/`y`/`z` from the block) and dirties the chunk.
+/// Trial spawners keep their config in `stage10.trial_spawners`.
+priv fn s7_merge_block_entity_nbt(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    bpos: xb_math.BlockPos,
+    nbt: xb_nbt.NbtCompound,
+) -> bool {
+    let state_id = cmd_world_get_block(srv, dim, bpos)
+    let bname = s6_block_name_for_state(srv, state_id)
+    if bname == "minecraft:vault" {
+        let changed = s10_vault_apply_nbt(mut srv, bpos, nbt, false)
+        if changed {
+            stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos())
+        }
+        return changed
+    }
+    if bname == "minecraft:trial_spawner" {
+        if s10_trial_apply_nbt_ex(mut srv, bpos, nbt, false) {
+            stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos())
+            return true
+        }
+        return false
+    }
+    if srv.stage6.block_entities.get_view(bpos) is .None {
+        return false
+    }
+    let comp = s7_data_block_compound(srv, dim, bpos)
+    let changed = xb_commands.merge_compound(mut comp, nbt)
+    if !changed {
+        return false
+    }
+    // `keep_block_entity_keys`: `id`/`x`/`y`/`z` stay the block's.
+    let be_name: str = match srv.stage6.block_entities.get_view(bpos) {
+        .Some(be) => be.registry_name(),
+        .None => bname.clone(),
+    }
+    comp.put_str("id", move be_name)
+    comp.put_int("x", bpos.x)
+    comp.put_int("y", bpos.y)
+    comp.put_int("z", bpos.z)
+    let dec_opt = xb_block_entities.decode_block_entity_nbt(comp, items_reg_view(srv))
+    let .Some((dpos, be)) = dec_opt else {
+        return false
+    }
+    srv.stage6.block_entities.insert(dpos, move be)
+    stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos())
+    xb_block_entities.BlockEntityStore.touch(mut srv.stage6.block_entities)
+    true
+}
+
+/// Validates a `<filter>` block predicate (`[#]name[props]{snbt}`) argument.
+/// Returns the error reply, or `.None` when the predicate is well formed.
+priv fn s7_validate_block_predicate(srv: ServerState, raw_spec: str) -> Option<str> {
+    let (head, _nbt) = s7_split_block_spec(raw_spec)
+    let spec = head.trim()
+    if spec.is_empty() {
+        return .Some("Expected block predicate")
+    }
+    if spec.starts_with("#") {
+        let body = spec[1..spec.len()].trim()
+        let (base_name, _props) = s7_parse_block_props(body)
+        let full = if base_name.contains(":") { base_name.clone() } else { "minecraft:$base_name" }
+        if srv.tags is .Some(tags) {
+            if tags.tag_ids("minecraft:block", full) is .Some(_) {
+                return .None
+            }
+        }
+        return .Some("Unknown block tag '#$base_name'")
+    }
+    if s7_resolve_block_spec(srv, raw_spec) is .None {
+        return .Some("Unknown block: $raw_spec")
+    }
+    .None
+}
+
+/// Saturating `sx * sy * sz` (vanilla `saturating_mul` area for the fill/clone cap).
+priv fn s7_area_saturating(sx: i64, sy: i64, sz: i64) -> i64 {
+    if sx <= 0i64 || sy <= 0i64 || sz <= 0i64 {
+        return 0i64
+    }
+    if sx > std.i64.MAX / sy {
+        return std.i64.MAX
+    }
+    let xy = sx * sy
+    if xy > std.i64.MAX / sz {
+        return std.i64.MAX
+    }
+    xy * sz
+}
+
+priv fn exec_s7_setblock(
+    mut srv: ServerState,
+    pos: xb_commands.Coord3,
+    block_spec: str,
+    mode: xb_commands.SetBlockMode,
+    ctx: CmdExecCtx,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    let entered = dim_enter(mut srv, ctx.dim)
+    let reply = exec_s7_setblock_here(mut srv, pos, block_spec, mode, ctx)
+    if entered {
+        dim_leave(mut srv)
+    }
+    reply
+}
+
+/// Runs in the active dimension, which is `ctx.dim`.
+priv fn exec_s7_setblock_here(
+    mut srv: ServerState,
+    pos: xb_commands.Coord3,
+    block_spec: str,
+    mode: xb_commands.SetBlockMode,
+    ctx: CmdExecCtx,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    let bpos = s7_resolve_block_pos(pos, ctx)
+    if !s7_valid_block_xz(bpos.x, bpos.z) {
+        return "Failed: position (${bpos.x}, ${bpos.y}, ${bpos.z}) is out of world bounds"
+    }
+    if bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
+        return "Failed: y=${bpos.y} is out of world bounds"
+    }
+    let .Some((resolved_name, new_state)) = s7_resolve_block_spec(srv, block_spec) else {
+        return "Unknown block type '${s7_norm_id(block_spec.trim())}'"
+    }
+    let (_, set_nbt) = s7_split_block_spec(block_spec)
+    ensure_chunk_loaded(mut srv, bpos.chunk_pos())
+    let old_state = srv.world.get_block(bpos)
+    if mode == xb_commands.SetBlockMode.Keep && old_state != 0u32 {
+        return "Could not set the block"
+    }
+    if old_state == new_state && mode != xb_commands.SetBlockMode.Destroy {
+        return "Could not set the block"
+    }
+    let place_state = new_state
+    if !block_spec.contains("instrument=") && s6_block_name_for_state(srv, new_state) == "minecraft:note_block" {
+        let above = srv.world.get_block(bpos.offset(0, 1, 0))
+        let above_inst = srv.stage6.blocks.state_instrument_of(above)
+        let inst = if above_inst >= 16u8 {
+            above_inst
+        } else {
+            let below = srv.world.get_block(bpos.offset(0, -1, 0))
+            let binst = srv.stage6.blocks.state_instrument_of(below)
+            if binst >= 16u8 { 0u8 } else { binst }
+        }
+        if s6_state_with_prop(srv, new_state, "instrument", xb_data.instrument_name(inst)) is .Some(ns) {
+            place_state = ns
+        }
+    }
+    let destroy = mode == xb_commands.SetBlockMode.Destroy
+    if destroy {
+        s7_drop_destroyed_block(mut srv, bpos, old_state)
+    }
+    srv.stage6.silent_replace = !destroy
+    s6_place_and_broadcast(mut srv, bpos, place_state)
+    srv.stage6.silent_replace = false
+    wi_apply_neighbor_shape_updates(mut srv, bpos)
+    if set_nbt is .Some(tag) {
+        let _ = s7_merge_block_entity_nbt(mut srv, ctx.dim, bpos, tag)
+    }
+    let _ = resolved_name
+    "Changed the block at ${bpos.x}, ${bpos.y}, ${bpos.z}"
+}
+
+/// Drops what `destroy` mode breaks at `pos`: a shulker box keeps its contents, other blocks
+/// drop their item.
+priv fn s7_drop_destroyed_block(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+) needs { xb_net.NetTransport } {
+    if state != 0u32 {
+        broadcast_level_event(mut srv, 2001, pos, state.cast_signed(), false, .None)
+    }
+    if s6_block_name_for_state(srv, state).ends_with("shulker_box") {
+        s6_break_shulker_box(mut srv, pos, state, false)
+        return
+    }
+    if !srv.stage7.gamerules.do_tile_drops {
+        return
+    }
+    let drop_name = srv.stage6.blocks.drop_item_name(state)
+    if drop_name.is_empty() || drop_name == "minecraft:air" {
+        return
+    }
+    if new_item_stack_by_name(srv, drop_name, 1u8) is .Some(st) {
+        s6_drop_stack(mut srv, pos, move st)
+    }
+}
+
+priv fn exec_s7_fill(
+    mut srv: ServerState,
+    from: xb_commands.Coord3,
+    to: xb_commands.Coord3,
+    block_spec: str,
+    mode: xb_commands.FillMode,
+    filter: Option<str>,
+    ctx: CmdExecCtx,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    let entered = dim_enter(mut srv, ctx.dim)
+    let reply = exec_s7_fill_here(mut srv, from, to, block_spec, mode, filter, ctx)
+    if entered {
+        dim_leave(mut srv)
+    }
+    reply
+}
+
+/// Runs in the active dimension, which is `ctx.dim`.
+priv fn exec_s7_fill_here(
+    mut srv: ServerState,
+    from: xb_commands.Coord3,
+    to: xb_commands.Coord3,
+    block_spec: str,
+    mode: xb_commands.FillMode,
+    filter: Option<str>,
+    ctx: CmdExecCtx,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    let p1 = s7_resolve_block_pos(from, ctx)
+    let p2 = s7_resolve_block_pos(to, ctx)
+    let min_x = s7_min_i32(p1.x, p2.x)
+    let max_x = s7_max_i32(p1.x, p2.x)
+    let min_y = s7_min_i32(p1.y, p2.y)
+    let max_y = s7_max_i32(p1.y, p2.y)
+    let min_z = s7_min_i32(p1.z, p2.z)
+    let max_z = s7_max_i32(p1.z, p2.z)
+    if !s7_valid_block_xz(min_x, min_z) || !s7_valid_block_xz(max_x, max_z) {
+        return "Failed: fill region is out of world bounds"
+    }
+    if min_y < srv.light.min_y() || max_y >= srv.light.max_y() {
+        return "Failed: fill region is out of world bounds"
+    }
+    let sx = max_x.to_i64() - min_x.to_i64() + 1i64
+    let sy = max_y.to_i64() - min_y.to_i64() + 1i64
+    let sz = max_z.to_i64() - min_z.to_i64() + 1i64
+    let area = s7_area_saturating(sx, sy, sz)
+    let limit = srv.stage7.gamerules.max_block_modifications.to_i64()
+    if area > limit {
+        return "The number of blocks in the area ($area) is too large (max $limit)"
+    }
+    let unloaded = s7_count_unloaded_chunks_in_box(srv, min_x, max_x, min_z, max_z, MAX_S7_UNLOADED_CHUNKS)
+    if unloaded > MAX_S7_UNLOADED_CHUNKS {
+        return "Failed: too many unloaded chunks in fill region (maximum $MAX_S7_UNLOADED_CHUNKS)"
+    }
+    let .Some((_, new_state)) = s7_resolve_block_spec(srv, block_spec) else {
+        return "Unknown block type '${s7_norm_id(block_spec.trim())}'"
+    }
+    let (_, fill_nbt) = s7_split_block_spec(block_spec)
+    let filter_spec: Option<str> = match filter {
+        .Some(fspec) => {
+            match s7_validate_block_predicate(srv, fspec) {
+                .Some(err) => return err,
+                .None => .Some(fspec.clone()),
+            }
+        },
+        .None => .None,
+    }
+    let cmin_x = min_x >> 4
+    let cmax_x = max_x >> 4
+    let cmin_z = min_z >> 4
+    let cmax_z = max_z >> 4
+    for cz in cmin_z..=cmax_z {
+        for cx in cmin_x..=cmax_x {
+            ensure_chunk_loaded(mut srv, xb_math.ChunkPos.new(cx, cz))
+        }
+    }
+    let changed: u64 = 0u64
+    let changed_positions: Vec<xb_math.BlockPos> = Vec.new()
+    for by in min_y..=max_y {
+        for bz in min_z..=max_z {
+            for bx in min_x..=max_x {
+                let on_shell = bx == min_x || bx == max_x || by == min_y || by == max_y || bz == min_z || bz == max_z
+                let place_state = match mode {
+                    .Hollow => if on_shell { new_state } else { 0u32 },
+                    .Outline => if on_shell { new_state } else { continue },
+                    _ => new_state,
+                }
+                let bpos = xb_math.BlockPos.new(bx, by, bz)
+                let old_st = srv.world.get_block(bpos)
+                if mode == xb_commands.FillMode.Keep && old_st != 0u32 {
+                    continue
+                }
+                if filter_spec is .Some(fs) {
+                    if !s7_block_predicate_matches(srv, ctx.dim, bpos, fs) { continue }
+                }
+                let cell_changed = old_st != place_state || mode == xb_commands.FillMode.Destroy
+                if cell_changed && mode == xb_commands.FillMode.Destroy {
+                    s7_drop_destroyed_block(mut srv, bpos, old_st)
+                }
+                if cell_changed {
+                    let _ = srv.world.set_block_checked(bpos, place_state)
+                    stage6_update_light_for_change(mut srv, bpos, old_st, place_state)
+                    stage6_broadcast_block_update(mut srv, bpos, place_state)
+                    srv.stage6.silent_replace = mode != xb_commands.FillMode.Destroy
+                    stage6_on_block_mutated(mut srv, bpos, old_st, place_state)
+                    srv.stage6.silent_replace = false
+                }
+                if fill_nbt is .Some(tag) {
+                    if place_state == new_state {
+                        if s7_merge_block_entity_nbt(mut srv, ctx.dim, bpos, xb_nbt.clone_compound(tag)) {
+                            cell_changed = true
+                        }
+                    }
+                }
+                if cell_changed {
+                    changed_positions.push(bpos)
+                    changed += 1u64
+                }
+            }
+        }
+    }
+    for ci in 0..changed_positions.len() {
+        let cpos = changed_positions[ci]
+        wi_apply_neighbor_shape_updates(mut srv, cpos)
+    }
+    if changed == 0u64 {
+        return "No blocks were filled"
+    }
+    "Successfully filled $changed block(s)"
+}
+
+priv fn exec_s7_clone(
+    mut srv: ServerState,
+    from: xb_commands.Coord3,
+    to: xb_commands.Coord3,
+    dest: xb_commands.Coord3,
+    masked: bool,
+    filter: Option<str>,
+    ctx: CmdExecCtx,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    let entered = dim_enter(mut srv, ctx.dim)
+    let reply = exec_s7_clone_here(mut srv, from, to, dest, masked, filter, ctx)
+    if entered {
+        dim_leave(mut srv)
+    }
+    reply
+}
+
+/// Runs in the active dimension, which is `ctx.dim`.
+priv fn exec_s7_clone_here(
+    mut srv: ServerState,
+    from: xb_commands.Coord3,
+    to: xb_commands.Coord3,
+    dest: xb_commands.Coord3,
+    masked: bool,
+    filter: Option<str>,
+    ctx: CmdExecCtx,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    let p1 = s7_resolve_block_pos(from, ctx)
+    let p2 = s7_resolve_block_pos(to, ctx)
+    let dst = s7_resolve_block_pos(dest, ctx)
+    let min_x = s7_min_i32(p1.x, p2.x)
+    let max_x = s7_max_i32(p1.x, p2.x)
+    let min_y = s7_min_i32(p1.y, p2.y)
+    let max_y = s7_max_i32(p1.y, p2.y)
+    let min_z = s7_min_i32(p1.z, p2.z)
+    let max_z = s7_max_i32(p1.z, p2.z)
+    if !s7_valid_block_xz(min_x, min_z) || !s7_valid_block_xz(max_x, max_z) {
+        return "Failed: clone region is out of world bounds"
+    }
+    let sx_i64 = max_x.to_i64() - min_x.to_i64() + 1i64
+    let sy_i64 = max_y.to_i64() - min_y.to_i64() + 1i64
+    let sz_i64 = max_z.to_i64() - min_z.to_i64() + 1i64
+    let vol = s7_area_saturating(sx_i64, sy_i64, sz_i64)
+    let limit = srv.stage7.gamerules.max_block_modifications.to_i64()
+    if vol > limit {
+        return "Too many blocks in the specified area (maximum $limit, specified $vol)"
+    }
+    let max_xz = MAX_WORLD_COORD.to_i64()
+    let dst_max_x = dst.x.to_i64() + sx_i64 - 1i64
+    let dst_max_y = dst.y.to_i64() + sy_i64 - 1i64
+    let dst_max_z = dst.z.to_i64() + sz_i64 - 1i64
+    if dst.x.to_i64() < -max_xz || dst_max_x > max_xz
+        || dst.z.to_i64() < -max_xz || dst_max_z > max_xz {
+        return "Failed: clone destination is out of world bounds"
+    }
+    if min_x.to_i64() <= dst_max_x && dst.x.to_i64() <= max_x.to_i64()
+        && min_y.to_i64() <= dst_max_y && dst.y.to_i64() <= max_y.to_i64()
+        && min_z.to_i64() <= dst_max_z && dst.z.to_i64() <= max_z.to_i64() {
+        return "The source and destination areas cannot overlap"
+    }
+    if min_y < srv.light.min_y() || max_y >= srv.light.max_y()
+        || dst.y < srv.light.min_y() || dst_max_y >= srv.light.max_y().to_i64() {
+        return "Failed: clone region is out of world bounds"
+    }
+    let src_unloaded = s7_count_unloaded_chunks_in_box(srv, min_x, max_x, min_z, max_z, MAX_S7_UNLOADED_CHUNKS)
+    if src_unloaded > MAX_S7_UNLOADED_CHUNKS {
+        return "Failed: too many unloaded chunks in clone source (maximum $MAX_S7_UNLOADED_CHUNKS)"
+    }
+    let dst_unloaded = s7_count_unloaded_chunks_in_box(srv, dst.x, dst_max_x.to_i32(), dst.z, dst_max_z.to_i32(), MAX_S7_UNLOADED_CHUNKS)
+    if dst_unloaded > MAX_S7_UNLOADED_CHUNKS {
+        return "Failed: too many unloaded chunks in clone destination (maximum $MAX_S7_UNLOADED_CHUNKS)"
+    }
+    let sx = sx_i64.to_i32()
+    let sy = sy_i64.to_i32()
+    let sz = sz_i64.to_i32()
+    let filter_spec: Option<str> = match filter {
+        .Some(fspec) => {
+            match s7_validate_block_predicate(srv, fspec) {
+                .Some(err) => return err,
+                .None => .Some(fspec.clone()),
+            }
+        },
+        .None => .None,
+    }
+    let snapshot: Vec<u32> = Vec.with_capacity(vol.to_u64())
+    let kept: Vec<bool> = Vec.with_capacity(vol.to_u64())
+    for dy in 0..sy {
+        for dz in 0..sz {
+            for dx in 0..sx {
+                let spos = xb_math.BlockPos.new(min_x + dx, min_y + dy, min_z + dz)
+                ensure_chunk_loaded(mut srv, spos.chunk_pos())
+                let keep = match filter_spec {
+                    .Some(fs) => s7_block_predicate_matches(srv, ctx.dim, spos, fs),
+                    .None => true,
+                }
+                kept.push(keep)
+                snapshot.push(srv.world.get_block(spos))
+            }
+        }
+    }
+    let copied: u64 = 0u64
+    let idx: u64 = 0u64
+    for dy in 0..sy {
+        for dz in 0..sz {
+            for dx in 0..sx {
+                let new_st = snapshot[idx]
+                let keep_cell = kept[idx]
+                idx += 1u64
+                if !keep_cell {
+                    continue
+                }
+                if masked && new_st == 0u32 {
+                    continue
+                }
+                let dpos = xb_math.BlockPos.new(dst.x + dx, dst.y + dy, dst.z + dz)
+                ensure_chunk_loaded(mut srv, dpos.chunk_pos())
+                let old_st = srv.world.get_block(dpos)
+                if old_st != new_st {
+                    let _ = srv.world.set_block_checked(dpos, new_st)
+                    stage6_update_light_for_change(mut srv, dpos, old_st, new_st)
+                    stage6_broadcast_block_update(mut srv, dpos, new_st)
+                }
+                copied += 1u64
+            }
+        }
+    }
+    if copied == 0u64 {
+        return "No blocks were cloned"
+    }
+    "Successfully cloned $copied block(s)"
+}
+
+priv fn s7_clamp_weather_duration(dur: Option<u32>) -> i32 {
+    match dur {
+        .Some(v) => if v > S7_I32_MAX_U32 { S7_I32_MAX_U32.to_i32() } else { v.to_i32() },
+        .None => DEFAULT_WEATHER_DURATION,
+    }
+}
+
+
+priv fn exec_s7_enchant(
+    mut srv: ServerState,
+    targets: xb_commands.EntitySelector,
+    enchantment: str,
+    level: u32,
+    ctx: CmdExecCtx,
+) -> str needs { xb_net.NetTransport } {
+    let def_max: i32 = -1
+    let def_name: str = ""
+    if srv.stage7.loot_reg.enchantments.get_def(enchantment) is .Some(d) {
+        def_max = d.max_level
+        def_name = d.name.clone()
+    }
+    if def_max < 0 {
+        return "Unknown enchantment: $enchantment"
+    }
+    let def_max_u32: u32 = if def_max < 0 { 0u32 } else { def_max.to_u32() }
+    if level > def_max_u32 {
+        return "$level is higher than the maximum level of $def_max supported by that enchantment"
+    }
+    let lvl_i32 = level.to_i32()
+    let conns = resolve_target_conns(mut srv, targets, ctx)
+    if conns.is_empty() {
+        return "No entity was found"
+    }
+    let single = conns.len() == 1u64
+    let applied: u64 = 0u64
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        let .Some(s) = srv.sessions.remove(cid) else { continue }
+        let sl = xb_menu.selected_slot_index(s.inventory)
+        let has_item = sl < s.inventory.slots.len() && !xb_menu.is_empty(s.inventory.slots[sl])
+        if !has_item {
+            if single {
+                let tname = s.name.clone()
+                srv.sessions.insert(cid, move s)
+                return "$tname is not holding any item"
+            }
+            srv.sessions.insert(cid, move s)
+            continue
+        }
+        let stack = xb_menu.clone_stack(s.inventory.slots[sl])
+        let supported = srv.stage7.loot_reg.enchantments.is_supported_item(def_name, stack.item_id)
+        let compatible = s7_enchant_is_compatible(srv.stage7.loot_reg.enchantments, stack, def_name)
+        if supported && compatible {
+            if level > 0u32 {
+                let lvl_u8: u8 = if level > 255u32 { 255u8 } else { level.to_u8() }
+                xb_menu.set_enchant_named(mut s.inventory.slots[sl], def_name, lvl_u8)
+                let _ = xb_menu.bump_state(mut s.inventory)
+                let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+                sync_session_to_entity_table(mut srv, s)
+            }
+            applied += 1u64
+            srv.sessions.insert(cid, move s)
+        } else if single {
+            let hover = s7_item_display_name(srv, stack)
+            srv.sessions.insert(cid, move s)
+            return "$hover cannot support that enchantment"
+        } else {
+            srv.sessions.insert(cid, move s)
+        }
+    }
+    if applied == 0u64 {
+        return "Nothing changed. Targets either have no item in their hands or the enchantment could not be applied"
+    }
+    let full = s7_enchant_full_name(def_name, lvl_i32, def_max)
+    if single && conns.len() == 1u64 {
+        let tname = ""
+        if srv.sessions.get_view(conns[0]) is .Some(s) {
+            tname = s.name.clone()
+        }
+        return "Applied enchantment $full to $tname's item"
+    }
+    "Applied enchantment $full to $applied entities"
+}
+
+priv fn s7_parse_enderchest_slot(raw: str) -> Option<u64> {
+    let low = xb_commands.ascii_lower_str(raw.trim())
+    if !low.starts_with("enderchest.") {
+        return .None
+    }
+    let n_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(low[11..low.len()])?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    let .Some(n) = n_opt else { return .None }
+    if n <= 26u64 { .Some(n) } else { .None }
+}
+
+priv fn s7_set_enderchest_slot(
+    mut srv: ServerState,
+    conn_raw: u64,
+    idx: u64,
+    stack: xb_menu.ItemStack,
+) -> bool {
+    if idx > 26u64 {
+        return false
+    }
+    let chest = match srv.ender_chests.remove(conn_raw) {
+        .Some(ec) => ec,
+        .None => xb_menu.EnderChestContainer.new(),
+    }
+    if idx < chest.slots.len() {
+        chest.slots[idx] = xb_menu.clone_stack(stack)
+    }
+    srv.ender_chests.insert(conn_raw, move chest)
+    true
+}
+
+priv fn s7_get_enderchest_slot(
+    srv: ServerState,
+    conn_raw: u64,
+    idx: u64,
+) -> Option<xb_menu.ItemStack> {
+    if idx > 26u64 {
+        return .None
+    }
+    if srv.ender_chests.get_view(conn_raw) is .Some(chest) {
+        if idx < chest.slots.len() {
+            if chest.slots.get_cloned(idx) is .Some(st) {
+                return .Some(st)
+            }
+        }
+        return .None
+    }
+    .Some(xb_menu.ItemStack.empty())
+}
+
+priv fn s7_expand_item_slots(slot: str, for_block: bool) -> Vec<str> {
+    let low = xb_commands.ascii_lower_str(slot.trim())
+    let out: Vec<str> = []
+    if low == "hotbar.*" {
+        for i in 0u64..9u64 {
+            out.push("hotbar.$i")
+        }
+    } else if low == "inventory.*" {
+        for i in 0u64..27u64 {
+            out.push("inventory.$i")
+        }
+    } else if low == "enderchest.*" {
+        for i in 0u64..27u64 {
+            out.push("enderchest.$i")
+        }
+    } else if low == "armor.*" {
+        out.push("armor.head")
+        out.push("armor.chest")
+        out.push("armor.legs")
+        out.push("armor.feet")
+    } else if low == "weapon.*" {
+        out.push("weapon.mainhand")
+        out.push("weapon.offhand")
+    } else if low == "container.*" || low == "contents" {
+        let _ = for_block
+        let cap: u64 = 54u64
+        for i in 0u64..cap {
+            out.push("container.$i")
+        }
+    } else {
+        out.push(slot.trim().clone())
+    }
+    out
+}
+
+priv fn s7_try_exec_spectate(
+    mut srv: ServerState,
+    tail: str,
+    ctx: CmdExecCtx,
+) -> Option<str> needs { xb_net.NetTransport } {
+    let trimmed = tail.trim()
+    let body = if trimmed.starts_with("/") { trimmed[1..trimmed.len()].trim() } else { trimmed }
+    if body.is_empty() {
+        return .None
+    }
+    let sp_opt: Option<u64> = try { .Some(body.find(" ")?) } catch { NotFound { .. } => .None }
+    let root_raw = match sp_opt {
+        .Some(sp) => body[0..sp].clone(),
+        .None => body.clone(),
+    }
+    let root = xb_commands.ascii_lower_str(root_raw)
+    if root != "spectate" {
+        return .None
+    }
+    if !ctx.is_rcon && ctx.op_level < 2u8 {
+        return .Some("Failed: permission denied for spectate")
+    }
+    let .Some(caller_cid) = find_conn_by_entity_id(srv, ctx.origin_id) else {
+        return .Some("A player is required to run this command here")
+    }
+    let (caller_name, caller_spec): (str, bool) = match srv.sessions.get_view(caller_cid) {
+        .Some(cs) => (cs.name.clone(), cs.vitals.gamemode == .Spectator),
+        .None => return .Some("No player was found"),
+    }
+    if !caller_spec {
+        return .Some("$caller_name is not in spectator mode")
+    }
+    let rest = match sp_opt {
+        .Some(sp) => body[(sp + 1u64)..body.len()].trim(),
+        .None => "",
+    }
+    if rest.is_empty() {
+        let _ = spectator_clear_camera(mut srv, caller_cid, true)
+        return .Some("No longer spectating an entity")
+    }
+    let r = xb_commands.CmdReader.new(rest)
+    let sel_opt: Option<xb_commands.EntitySelector> = try {
+        .Some(xb_commands.parse_selector(mut r)?)
+    } catch {
+        xb_commands.ParseError { message, cursor: _ } => {
+            return .Some("Syntax error in spectate: $message")
+        },
+    }
+    let .Some(sel) = sel_opt else { return .Some("No entity was found") }
+    let eids = resolve_selector_entities(mut srv, sel, ctx)
+    if eids.is_empty() {
+        return .Some("No entity was found")
+    }
+    let target_eid = eids[0]
+    if target_eid == ctx.origin_id {
+        return .Some("Cannot spectate yourself")
+    }
+    let tname = s7_entity_display_name(srv, target_eid)
+    if find_conn_by_entity_id(srv, target_eid) is .Some(tcid) {
+        if srv.sessions.get_view(tcid) is .Some(ts) {
+            if ts.vitals.gamemode == .Spectator {
+                return .Some("Cannot spectate a spectator")
+            }
+        }
+    }
+    if !spectator_enter_pov(mut srv, caller_cid, target_eid, false) {
+        return .Some("Cannot spectate $tname")
+    }
+    .Some("Now spectating $tname")
+}
+
+priv fn s7_parse_item_slot(raw: str, inv: xb_menu.PlayerInventory) -> Option<u64> {
+    let low = xb_commands.ascii_lower_str(raw.trim())
+    if low == "weapon.mainhand" || low == "weapon" {
+        return .Some(xb_menu.selected_slot_index(inv))
+    }
+    if low == "weapon.offhand" || low == "offhand" {
+        return .Some(xb_menu.SLOT_OFFHAND)
+    }
+    if low == "armor.head" || low == "head" {
+        return .Some(xb_menu.SLOT_ARMOR_START)
+    }
+    if low == "armor.chest" || low == "chest" {
+        return .Some(xb_menu.SLOT_ARMOR_START + 1u64)
+    }
+    if low == "armor.legs" || low == "legs" {
+        return .Some(xb_menu.SLOT_ARMOR_START + 2u64)
+    }
+    if low == "armor.feet" || low == "feet" {
+        return .Some(xb_menu.SLOT_ARMOR_START + 3u64)
+    }
+    if low.starts_with("hotbar.") {
+        let n_opt: Option<u64> = try {
+            .Some(std.num.parse_u64(low[7..low.len()])?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None,
+        }
+        let .Some(n) = n_opt else { return .None }
+        if n > 8u64 { return .None }
+        return .Some(xb_menu.SLOT_HOTBAR_START + n)
+    }
+    if low.starts_with("inventory.") {
+        let n_opt: Option<u64> = try {
+            .Some(std.num.parse_u64(low[10..low.len()])?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None,
+        }
+        let .Some(n) = n_opt else { return .None }
+        if n > 26u64 { return .None }
+        return .Some(xb_menu.SLOT_MAIN_START + n)
+    }
+    let n_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(low)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    let .Some(n) = n_opt else { return .None }
+    if n < xb_menu.INV_SLOT_COUNT {
+        .Some(n)
+    } else {
+        .None
+    }
+}
+
+priv fn exec_s7_item_replace_entity(
+    mut srv: ServerState,
+    targets: xb_commands.EntitySelector,
+    slot: str,
+    item: str,
+    count: u32,
+    ctx: CmdExecCtx,
+) -> str needs { xb_net.NetTransport } {
+    let eids = resolve_selector_entities(mut srv, targets, ctx)
+    if eids.is_empty() {
+        return "No entity was found"
+    }
+    let spec_err = s7_item_spec_error(srv, item)
+    if !spec_err.is_empty() {
+        return spec_err
+    }
+    let qty = if count == 0u32 {
+        1u32
+    } else if count > 99u32 {
+        99u32
+    } else {
+        count
+    }
+    let st_opt = s7_parse_item_spec(srv, item, qty)
+    let .Some(new_stack) = st_opt else {
+        return "Unknown item '$item'"
+    }
+    let stack_limit = xb_menu.max_stack_size(new_stack).to_i32()
+    if new_stack.count.to_i32() > stack_limit {
+        return "${item} can only stack up to $stack_limit"
+    }
+    let known_item = !xb_menu.is_empty(new_stack)
+    let disp = if known_item { s7_item_display_name(srv, new_stack) } else { "" }
+    let replaced: u64 = 0u64
+    let last_name = ""
+    for i in 0..eids.len() {
+        let eid = eids[i]
+        if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+            if s7_parse_enderchest_slot(slot) is .Some(ec_idx) {
+                if srv.sessions.get_view(cid) is .Some(ss) {
+                    last_name = ss.name.clone()
+                }
+                let _ = s7_set_enderchest_slot(mut srv, cid, ec_idx, xb_menu.clone_stack(new_stack))
+                replaced += 1u64
+                continue
+            }
+            let .Some(s) = srv.sessions.remove(cid) else { continue }
+            last_name = s.name.clone()
+            let slot_opt = s7_parse_item_slot(slot, s.inventory)
+            let .Some(slot_idx) = slot_opt else {
+                srv.sessions.insert(cid, move s)
+                let norm_slot = if slot.contains(":") { slot.clone() } else { "minecraft:$slot" }
+                return "Can't find element '$norm_slot' in registry 'minecraft:slot_source'"
+            }
+            let is_equip_slot = slot_idx == xb_menu.selected_slot_index(s.inventory)
+                || slot_idx == xb_menu.SLOT_OFFHAND
+                || (slot_idx >= xb_menu.SLOT_ARMOR_START && slot_idx <= xb_menu.SLOT_ARMOR_END)
+            s.inventory.slots[slot_idx] = xb_menu.clone_stack(new_stack)
+            let _ = xb_menu.bump_state(mut s.inventory)
+            let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+            let low_slot = xb_commands.ascii_lower_str(slot.trim())
+            if known_item && (low_slot.starts_with("armor.") || (low_slot == "weapon.offhand" && item_name_by_id(srv, new_stack.item_id) == "minecraft:shield")) {
+                let iname = item_name_by_id(srv, new_stack.item_id)
+                let esnd = if iname.contains("elytra") {
+                    "minecraft:item.armor.equip_elytra"
+                } else if iname.contains("diamond_") {
+                    "minecraft:item.armor.equip_diamond"
+                } else {
+                    "minecraft:item.armor.equip_generic"
+                }
+                broadcast_sound(mut srv, esnd, xb_proto.SOUND_SRC_PLAYERS, s.x, s.y + 1.0, s.z, 1.0f32, 1.0f32, .None)
+            }
+            sync_session_to_entity_table(mut srv, s)
+            srv.sessions.insert(cid, move s)
+            if is_equip_slot {
+                s7_sync_player_equipment_slot(mut srv, cid, eid, slot_idx)
+            }
+            replaced += 1u64
+        } else {
+            let ueid = eid.cast_unsigned()
+            let low = xb_commands.ascii_lower_str(slot.trim())
+            if low == "saddle" || low == "armor.body" {
+                let s6slot = if low == "saddle" { "saddle" } else { "body" }
+                let iname = item_name_by_id(srv, new_stack.item_id)
+                s8_set_mob_equipment_slot(mut srv, ueid, s6slot, iname, 2.0f32)
+                send_mob_metadata_and_equipment(mut srv, ueid)
+                last_name = s7_entity_display_name(srv, eid)
+                replaced += 1u64
+                continue
+            }
+            if !low.starts_with("container.") {
+                return "The target does not have slot $slot"
+            }
+            let .Some(idx) = s7_container_slot_index(low, 256u64) else {
+                let norm_slot = if slot.contains(":") { slot.clone() } else { "minecraft:$slot" }
+                return "Can't find element '$norm_slot' in registry 'minecraft:slot_source'"
+            }
+            let is_cart = srv.stage8.vehicle_kinds.lookup(ueid) is .Some(_)
+            if is_cart || srv.stage6.cart_items.contains(eid) {
+                let name = s7_entity_display_name(srv, eid)
+                if s6_cart_replace_slot(mut srv, eid, idx, xb_menu.clone_stack(new_stack)) {
+                    s8_veh_sync_container(mut srv, ueid)
+                    last_name = name
+                    replaced += 1u64
+                }
+                continue
+            }
+            return "The target does not have slot $slot"
+        }
+    }
+    if replaced == 0u64 {
+        return "No entity was found"
+    }
+    if replaced == 1u64 {
+        if known_item {
+            "Replaced 1 slot(s) on $last_name with [$disp]"
+        } else {
+            "Replaced 1 slot(s) on $last_name"
+        }
+    } else if known_item {
+        "Replaced slot(s) on $replaced entities with [$disp]"
+    } else {
+        "Replaced slot(s) on $replaced entities"
+    }
+}
+
+priv fn s7_container_slot_index(slot: str, max_slots: u64) -> Option<u64> {
+    let low = xb_commands.ascii_lower_str(slot.trim())
+    let suffix = if low.starts_with("container.") {
+        low[10..low.len()].clone()
+    } else {
+        low.clone()
+    }
+    let n_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(suffix)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    let .Some(n) = n_opt else { return .None }
+    if n >= max_slots {
+        .None
+    } else {
+        .Some(n)
+    }
+}
+
+priv fn exec_s7_item_replace_block(
+    mut srv: ServerState,
+    pos: xb_commands.Coord3,
+    slot: str,
+    item: str,
+    count: u32,
+    ctx: CmdExecCtx,
+) -> str {
+    let entered = dim_enter(mut srv, ctx.dim)
+    let reply = exec_s7_item_replace_block_here(mut srv, pos, slot, item, count, ctx)
+    if entered {
+        dim_leave(mut srv)
+    }
+    reply
+}
+
+/// Runs in the active dimension, which is `ctx.dim`.
+priv fn exec_s7_item_replace_block_here(
+    mut srv: ServerState,
+    pos: xb_commands.Coord3,
+    slot: str,
+    item: str,
+    count: u32,
+    ctx: CmdExecCtx,
+) -> str {
+    let bpos = s7_resolve_block_pos(pos, ctx)
+    if !s7_valid_block_xz(bpos.x, bpos.z) || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
+        return "That position is out of this world!"
+    }
+    if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) {
+        return "That position is not loaded"
+    }
+    let spec_err = s7_item_spec_error(srv, item)
+    if !spec_err.is_empty() {
+        return spec_err
+    }
+    let qty = if count == 0u32 {
+        1u32
+    } else if count > 99u32 {
+        99u32
+    } else {
+        count
+    }
+    let st_opt = s7_parse_item_spec(srv, item, qty)
+    let .Some(new_stack) = st_opt else {
+        return "Unknown item '$item'"
+    }
+    let stack_limit = xb_menu.max_stack_size(new_stack).to_i32()
+    if new_stack.count.to_i32() > stack_limit {
+        return "${item} can only stack up to $stack_limit"
+    }
+    let known_item = !xb_menu.is_empty(new_stack)
+    let disp = if known_item { s7_item_display_name(srv, new_stack) } else { "" }
+    let state_id = cmd_world_get_block(srv, ctx.dim, bpos)
+    let bname = s6_block_name_for_state(srv, state_id)
+    if srv.stage6.block_entities.get_view(bpos).is_none() {
+        if bname == "minecraft:chest" || bname == "minecraft:trapped_chest" {
+            srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Chest(xb_block_entities.ContainerBe.new()))
+        } else if bname == "minecraft:barrel" {
+            srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Barrel(xb_block_entities.ContainerBe.new()))
+        } else if bname.contains("shulker_box") {
+            srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.ShulkerBox(xb_block_entities.ContainerBe.new()))
+        } else if bname == "minecraft:hopper" {
+            srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Hopper(xb_block_entities.HopperBe.new(0u8)))
+        } else if bname == "minecraft:furnace" {
+            srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Furnace(xb_block_entities.FurnaceBe.new(.Regular)))
+        } else if bname == "minecraft:blast_furnace" {
+            srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Furnace(xb_block_entities.FurnaceBe.new(.Blast)))
+        } else if bname == "minecraft:smoker" {
+            srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Furnace(xb_block_entities.FurnaceBe.new(.Smoker)))
+        } else if bname == "minecraft:brewing_stand" {
+            srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.BrewingStand(xb_menu.BrewingSession.new()))
+        } else if bname == "minecraft:dispenser" {
+            srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Dispenser(xb_block_entities.DispenserBe.new()))
+        } else if bname == "minecraft:dropper" {
+            srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Dropper(xb_block_entities.DispenserBe.new()))
+        } else if bname == "minecraft:crafter" {
+            srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Crafter(xb_block_entities.CrafterBe.new()))
+        }
+    }
+    let replaced = false
+    if srv.stage6.block_entities.remove(bpos) is .Some(owned) {
+        match move owned {
+            .Chest(c) => {
+                if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                    c.slots[idx] = xb_menu.clone_stack(new_stack)
+                    replaced = true
+                }
+                srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Chest(move c))
+            },
+            .Barrel(c) => {
+                if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                    c.slots[idx] = xb_menu.clone_stack(new_stack)
+                    replaced = true
+                }
+                srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Barrel(move c))
+            },
+            .ShulkerBox(c) => {
+                if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                    c.slots[idx] = xb_menu.clone_stack(new_stack)
+                    replaced = true
+                }
+                srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.ShulkerBox(move c))
+            },
+            .Hopper(h) => {
+                if s7_container_slot_index(slot, h.slots.len()) is .Some(idx) {
+                    h.slots[idx] = xb_menu.clone_stack(new_stack)
+                    replaced = true
+                }
+                srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Hopper(move h))
+            },
+            .Furnace(f) => {
+                if s7_container_slot_index(slot, 3u64) is .Some(idx) {
+                    if idx == 0u64 {
+                        xb_block_entities.furnace_set_input(mut f, mut xb_menu.clone_stack(new_stack))
+                    } else if idx == 1u64 {
+                        f.fuel = xb_menu.clone_stack(new_stack)
+                    } else {
+                        f.output = xb_menu.clone_stack(new_stack)
+                    }
+                    replaced = true
+                }
+                srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Furnace(move f))
+            },
+            .BrewingStand(bs) => {
+                if s7_container_slot_index(slot, 5u64) is .Some(idx) {
+                    if idx < 3u64 {
+                        while bs.bottles.len() <= idx {
+                            bs.bottles.push(xb_menu.ItemStack.empty())
+                        }
+                        bs.bottles[idx] = xb_menu.clone_stack(new_stack)
+                        replaced = true
+                    } else if idx == 3u64 {
+                        bs.ingredient = xb_menu.clone_stack(new_stack)
+                        replaced = true
+                    } else if idx == 4u64 {
+                        bs.blaze_powder = xb_menu.clone_stack(new_stack)
+                        replaced = true
+                    }
+                }
+                srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.BrewingStand(move bs))
+            },
+            .Dispenser(d) => {
+                if s7_container_slot_index(slot, d.slots.len()) is .Some(idx) {
+                    d.slots[idx] = xb_menu.clone_stack(new_stack)
+                    replaced = true
+                }
+                srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Dispenser(move d))
+            },
+            .Dropper(d) => {
+                if s7_container_slot_index(slot, d.slots.len()) is .Some(idx) {
+                    d.slots[idx] = xb_menu.clone_stack(new_stack)
+                    replaced = true
+                }
+                srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Dropper(move d))
+            },
+            .Crafter(c) => {
+                if s7_container_slot_index(slot, c.slots.len()) is .Some(idx) {
+                    c.slots[idx] = xb_menu.clone_stack(new_stack)
+                    replaced = true
+                }
+                srv.stage6.block_entities.insert(bpos, xb_block_entities.BlockEntity.Crafter(move c))
+            },
+            other => {
+                srv.stage6.block_entities.insert(bpos, move other)
+            },
+        }
+    }
+    if !replaced {
+        return "Target position ${bpos.x}, ${bpos.y}, ${bpos.z} is not a container"
+    }
+    stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos())
+    if known_item {
+        "Replaced 1 slot(s) at ${bpos.x}, ${bpos.y}, ${bpos.z} with [$disp]"
+    } else {
+        "Replaced 1 slot(s) at ${bpos.x}, ${bpos.y}, ${bpos.z}"
+    }
+}
+
+priv fn s7_nbt_list_f64(l: xb_nbt.NbtList, idx: u64) -> Option<f64> {
+    let .Some(tag) = l.get_cloned(idx) else { return .None }
+    tag.as_f64()
+}
+
+priv fn s7_is_extra_summon_name(norm: str) -> bool {
+    s8_extra_kind_from_name(norm) is .Some(_)
+}
+
+priv fn s7_summon_item_stack(srv: ServerState, nbt_opt: Option<xb_nbt.NbtCompound>) -> xb_menu.ItemStack {
+    let item_name = "minecraft:air"
+    let count: u8 = 1u8
+    if nbt_opt is .Some(comp) {
+        if comp.get_compound("Item") is .Some(ic) {
+            if ic.get_str("id") is .Some(nm) {
+                item_name = nm
+            }
+            if ic.get_int("count") is .Some(c) {
+                if c > 0i32 {
+                    count = if c > 255i32 { 255u8 } else { c.to_u8() }
+                }
+            }
+        }
+    }
+    if new_item_stack_by_name(srv, item_name, count) is .Some(st) {
+        return st
+    }
+    xb_menu.ItemStack.new(1u32, count, 64u8)
+}
+
+priv fn s7_apply_summon_nbt(mut srv: ServerState, eid: u32, comp: xb_nbt.NbtCompound) {
+    let eid_i = eid.cast_signed()
+    if comp.get_list("Tags") is .Some(list) {
+        let tset: Set<str> = match srv.stage7.entity_tags.remove(eid_i) {
+            .Some(existing) => move existing,
+            .None => Set.new(),
+        }
+        for i in 0..list.len() {
+            if list.get_str(i) is .Some(t) {
+                let _ = tset.insert(move t)
+            }
+        }
+        if !tset.is_empty() {
+            srv.stage7.entity_tags.insert(eid_i, move tset)
+        }
+    }
+    if comp.get_short("Fire") is .Some(ft) && ft > 0i16 {
+        srv.stage8.mobs.set_fire_ticks(eid, ft.to_i32())
+    }
+    if comp.get_bool("NoAI") is .Some(no_ai) {
+        if no_ai {
+            let _ = srv.stage7.entity_no_ai.insert(eid_i)
+        } else {
+            let _ = srv.stage7.entity_no_ai.remove(eid_i)
+        }
+    }
+    if comp.get_bool("Invulnerable") is .Some(inv) {
+        if inv {
+            let _ = srv.stage7.entity_invulnerable.insert(eid_i)
+        } else {
+            let _ = srv.stage7.entity_invulnerable.remove(eid_i)
+        }
+    }
+    if comp.get_list("Motion") is .Some(list) {
+        if list.len() >= 3u64 {
+            let mvx = s7_nbt_list_f64(list, 0u64) ?? 0.0
+            let mvy = s7_nbt_list_f64(list, 1u64) ?? 0.0
+            let mvz = s7_nbt_list_f64(list, 2u64) ?? 0.0
+            if srv.stage8.mobs.row_of(eid) is .Some(row) {
+                if row < srv.stage8.mobs.hot.len() {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    v.vx[row] = mvx
+                    v.vy[row] = mvy
+                    v.vz[row] = mvz
+                }
+            }
+        }
+    }
+    if comp.get_cloned("Health") is .Some(tag) {
+        if tag.as_f64() is .Some(h) {
+            if srv.stage8.mobs.row_of(eid) is .Some(row) {
+                if row < srv.stage8.mobs.hot.len() {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    let max_hp = v.max_hp[row]
+                    let nh = if h < 0.0 { 0.0f32 } else { h.to_f32() }
+                    v.hp[row] = if max_hp > 0.0f32 && nh > max_hp { max_hp } else { nh }
+                }
+            }
+        }
+    }
+    if srv.stage8.vehicle_tnt_fuse.lookup(eid) is .Some(_) {
+        srv.stage8.vehicle_tnt_fuse.insert(eid, s7_nbt_num(comp, "fuse", -1.0).to_i32())
+    }
+    if comp.get_bool("PersistenceRequired") is .Some(pers) {
+        let _ = srv.stage8.mobs.set_persistent(eid, pers)
+    }
+    if srv.stage8.mobs.kind_of(eid) is .Some(.Creeper) {
+        let cs = srv.stage8.mobs.creeper_state_of(eid)
+        let changed = false
+        if comp.get_bool("powered") is .Some(v) {
+            if cs.powered != v {
+                cs.powered = v
+                changed = true
+            }
+        }
+        // The reference only applies a true `ignited` flag; it cannot defuse.
+        if comp.get_bool("ignited") is .Some(v) {
+            if v && !cs.ignited {
+                cs.ignited = true
+                changed = true
+            }
+        }
+        if comp.contains("Fuse") {
+            let raw = s7_nbt_num(comp, "Fuse", 30.0).to_i32()
+            let nf: u8 = if raw < 0 { 0u8 } else if raw > 255 { 255u8 } else { raw.to_u8() }
+            if cs.fuse_length != nf {
+                cs.fuse_length = nf
+                changed = true
+            }
+        }
+        if comp.contains("ExplosionRadius") {
+            let raw = s7_nbt_num(comp, "ExplosionRadius", 3.0).to_i32()
+            let nr: i32 = if raw > 127 { 127i32 } else if raw < -128 { -128i32 } else { raw }
+            if cs.explosion_radius != nr {
+                cs.explosion_radius = nr
+                changed = true
+            }
+        }
+        if changed {
+            srv.stage8.mobs.set_creeper_state(eid, cs)
+        }
+    }
+    if comp.get_bool("IsBaby") is .Some(baby) {
+        if baby {
+            if srv.stage8.mobs.row_of(eid) is .Some(row) {
+                if row < srv.stage8.mobs.hot.len() {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    v.age_ticks[row] = -24000i32
+                }
+            }
+        }
+    }
+    if comp.get_compound("VillagerData") is .Some(vd) {
+        let cur = match srv.stage8.mobs.villagers.remove(eid) {
+            .Some(c) => c,
+            .None => xb_mobs.VillagerData.new(.None),
+        }
+        {
+            if vd.get_str("profession") is .Some(pn) {
+                let prof = s7_villager_profession_from_name(pn)
+                cur.profession = prof
+                if comp.get_compound("Offers") is .None {
+                    let vr = tr_villager_variant(srv, eid)
+                    let rng_v = trading_seed_rng(mut srv)
+                    cur.offers = trading_generate_level_offers(srv, prof, 1u8, vr, mut rng_v)
+                }
+            }
+            if vd.get_int("level") is .Some(lv) {
+                if lv >= 1 && lv <= 5 {
+                    cur.level = lv.to_u8()
+                }
+            }
+            if comp.get_int("Xp") is .Some(xp_val) {
+                if xp_val >= 0 {
+                    cur.xp = xp_val.to_u32()
+                }
+            }
+            if comp.get_long("LastRestock") is .Some(lr_val) {
+                if lr_val >= 0i64 {
+                    cur.last_restock_tick = lr_val.cast_unsigned()
+                }
+            } else if comp.get_int("LastRestock") is .Some(lr_i) {
+                if lr_i >= 0 {
+                    cur.last_restock_tick = lr_i.cast_unsigned().to_u64()
+                }
+            }
+            if comp.get_int("RestocksToday") is .Some(rt_val) {
+                if rt_val >= 0 && rt_val <= 255 {
+                    cur.restocks_today = rt_val.to_u8()
+                }
+            }
+            if comp.get_list("Gossips") is .Some(gl) {
+                cur.gossip_major_positive.clear()
+                cur.gossip_minor_positive.clear()
+                cur.gossip_trading.clear()
+                for gi in 0..gl.len() {
+                    if gl.get_compound(gi) is .Some(gc) {
+                        if gc.get_str("Type") is .Some(gt) && gc.get_int_array("Target") is .Some(tua) {
+                            let gv = gc.get_int("Value") ?? 0
+                            if s7_gossip_ints_uuid(mut tua) is .Some(gu) {
+                                let gkey = gu.to_dashed_str()
+                                if gt == "major_positive" {
+                                    cur.gossip_major_positive.insert(gkey.clone(), gv)
+                                } else if gt == "minor_positive" {
+                                    cur.gossip_minor_positive.insert(gkey.clone(), gv)
+                                } else if gt == "trading" {
+                                    cur.gossip_trading.insert(gkey.clone(), gv)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if comp.get_compound("Offers") is .Some(offers) {
+                if offers.get_list("Recipes") is .Some(rl) {
+                    let out: Vec<xb_mobs.MerchantOffer> = []
+                    for i in 0..rl.len() {
+                        if rl.get_compound(i) is .Some(rc) {
+                            if s7_parse_offer_nbt(rc, srv) is .Some(offer) {
+                                out.push(move offer)
+                            }
+                        }
+                    }
+                    if !out.is_empty() {
+                        cur.offers = move out
+                    }
+                }
+            }
+            srv.stage8.mobs.villagers.insert(eid, move cur)
+        }
+    } else if comp.get_compound("Offers") is .Some(offers) {
+        let cur = match srv.stage8.mobs.villagers.remove(eid) {
+            .Some(c) => c,
+            .None => xb_mobs.VillagerData.new(.None),
+        }
+        {
+            if offers.get_list("Recipes") is .Some(rl) {
+                let out: Vec<xb_mobs.MerchantOffer> = []
+                for i in 0..rl.len() {
+                    if rl.get_compound(i) is .Some(rc) {
+                        if s7_parse_offer_nbt(rc, srv) is .Some(offer) {
+                            out.push(move offer)
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    cur.offers = move out
+                }
+            }
+            srv.stage8.mobs.villagers.insert(eid, move cur)
+        }
+    }
+    if comp.get_int_array("leash") is .Some(larr) {
+        if larr.len() >= 3u64 {
+            let lx = larr[0]
+            let ly = larr[1]
+            let lz = larr[2]
+            let want_dim = srv.stage8.pending_dim
+            let knot_id: i32 = 0i32
+            for i in 0..srv.stage8.extras.len() {
+                let ex = srv.stage8.extras[i]
+                if ex.alive && ex.kind == S8_EXTRA_LEASH_KNOT && ex.dim == want_dim
+                    && xb_math.floor_f64(ex.x) == lx
+                    && xb_math.floor_f64(ex.y) == ly
+                    && xb_math.floor_f64(ex.z) == lz
+                {
+                    knot_id = ex.entity_id
+                    break
+                }
+            }
+            if knot_id == 0i32 {
+                let prev_dim = srv.stage8.pending_dim
+                srv.stage8.pending_dim = want_dim
+                let kres = s8_load_extra_nbt(mut srv, "minecraft:leash_knot", lx.to_f64() + 0.5, ly.to_f64() + 0.5, lz.to_f64() + 0.5, .None)
+                srv.stage8.pending_dim = prev_dim
+                if kres is .Ok(k) {
+                    knot_id = k
+                }
+            }
+            if knot_id > 0i32 {
+                srv.stage8.mobs.leashed_to.insert(eid, knot_id.cast_unsigned())
+            }
+        }
+    }
+    if srv.stage8.vehicle_kinds.lookup(eid) is .Some(_) {
+        pb_apply_vehicle_items_nbt(mut srv, eid, comp)
+    }
+    // Preserve the whole summon compound for `/data get entity` fields with no
+    // dedicated live slot yet (equipment, CustomName, StrayConversionTime, ...).
+    let merged = xb_nbt.NbtCompound.new()
+    if srv.stage8.mob_nbt_extra.remove(eid) is .Some(old) {
+        let ok = old.keys_view()
+        for i in 0..ok.len() {
+            if ok[i] == "Passengers" {
+                continue
+            }
+            if old.get_cloned(ok[i]) is .Some(tag) {
+                merged.insert(ok[i].clone(), move tag)
+            }
+        }
+    }
+    // Live Vanilla 26.4.1 ignores legacy `carriedBlockState` on summon/data merge;
+    // omit it from incoming `comp` while preserving any live `old` value written by
+    // `enderman.blood` during gameplay.
+    let is_enderman = srv.stage8.mobs.kind_of(eid) is .Some(.Enderman)
+    let ck = comp.keys_view()
+    for i in 0..ck.len() {
+        if ck[i] == "Passengers" || (is_enderman && ck[i] == "carriedBlockState") {
+            continue
+        }
+        if comp.get_cloned(ck[i]) is .Some(tag) {
+            merged.insert(ck[i].clone(), move tag)
+        }
+    }
+    srv.stage8.mob_nbt_extra.insert(eid, move merged)
+    s8_refresh_mob_equipment_stats(mut srv, eid)
+}
+
+/// `minecraft:<profession>` → `VillagerProfession`.
+pub fn s7_villager_profession_from_name(raw: str) -> xb_mobs.VillagerProfession {
+    let n = if raw.starts_with("minecraft:") { raw[10..raw.len()] } else { raw }
+    match n {
+        "farmer" => .Farmer,
+        "librarian" => .Librarian,
+        "armorer" => .Armorer,
+        "weaponsmith" => .Weaponsmith,
+        "toolsmith" => .Toolsmith,
+        "cleric" => .Cleric,
+        "fletcher" => .Fletcher,
+        "butcher" => .Butcher,
+        "cartographer" => .Cartographer,
+        "fisherman" => .Fisherman,
+        "leatherworker" => .Leatherworker,
+        "mason" => .Mason,
+        "shepherd" => .Shepherd,
+        "nitwit" => .Nitwit,
+        _ => .None,
+    }
+}
+
+priv fn s7_parse_offer_nbt(rc: xb_nbt.NbtCompound, srv: ServerState) -> Option<xb_mobs.MerchantOffer> {
+    let .Some(buy) = rc.get_compound("buy") else { return .None }
+    let .Some(sell) = rc.get_compound("sell") else { return .None }
+    let .Some(sell_id) = sell.get_str("id") else { return .None }
+    let buy_id = buy.get_str("id") ?? "minecraft:air"
+    let buy_count = buy.get_int("count") ?? 1
+    let sell_count = sell.get_int("count") ?? 1
+    let uses = rc.get_int("uses") ?? 0
+    let max_uses = rc.get_int("maxUses") ?? 1
+    let xp = rc.get_int("xp") ?? 0
+    let mult = rc.get_float("priceMultiplier") ?? 0.0f32
+    let demand = rc.get_int("demand") ?? 0
+    let special = rc.get_int("specialPrice") ?? 0
+    let reward = rc.get_byte("rewardExp") ?? 1i8
+    let buy_b_id = ""
+    let buy_b_count = 0i32
+    if rc.get_compound("buyB") is .Some(bb) {
+        buy_b_id = bb.get_str("id") ?? ""
+        buy_b_count = bb.get_int("count") ?? 0
+    }
+    let offer = xb_mobs.MerchantOffer.new(
+        buy_id,
+        buy_count,
+        sell_id,
+        sell_count,
+        if max_uses < 0 { 0u32 } else { max_uses.to_u32() },
+        if xp < 0 { 0u32 } else { xp.to_u32() },
+        mult,
+    )
+    offer.buy_b_item = buy_b_id
+    offer.buy_b_count = buy_b_count
+    offer.sell_stack = s7_nbt_item_stack(srv, sell)
+    offer.uses = if uses < 0 { 0u32 } else { uses.to_u32() }
+    offer.demand = demand
+    offer.special_price_diff = special
+    offer.reward_exp = reward != 0i8
+    .Some(move offer)
+}
+
+/// Summons the entity described by `entity_type`/`nbt` at `(x, y, z)`, then every
+/// entry of its `Passengers` list at the same position with its own compound and
+/// mounts it; recursively. The reply names only the root entity.
+pub fn exec_s7_summon_at(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    entity_type: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    nbt: Option<xb_nbt.NbtCompound>,
+) -> (str, bool) needs { xb_net.NetTransport } {
+    let (msg, failed, eid) = s7_summon_tree_at(mut srv, dim, entity_type, x, y, z, nbt, 0u32)
+    let _ = eid
+    (msg, failed)
+}
+
+priv fn s7_summon_tree_at(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    entity_type: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    nbt: Option<xb_nbt.NbtCompound>,
+    depth: u32,
+) -> (str, bool, i32) needs { xb_net.NetTransport } {
+    let passengers: Vec<xb_nbt.NbtCompound> = []
+    if nbt is .Some(comp0) {
+        if comp0.get_list("Passengers") is .Some(plist) {
+            for i in 0..plist.len() {
+                let .Some(pc) = plist.get_compound(i) else { continue }
+                passengers.push(pc)
+            }
+        }
+    }
+    let res = s7_summon_root_at(mut srv, dim, entity_type, x, y, z, nbt)
+    let msg = res.0
+    let failed = res.1
+    let root_eid = res.2
+    if failed || root_eid <= 0 {
+        return (msg, failed, root_eid)
+    }
+    if depth < 64u32 {
+        for pi in 0..passengers.len() {
+            let child = passengers[pi]
+            let .Some(child_id) = child.get_str("id") else { continue }
+            let cres = s7_summon_tree_at(
+                mut srv,
+                dim,
+                child_id,
+                x, y, z,
+                .Some(xb_nbt.clone_compound(child)),
+                depth + 1u32,
+            )
+            let ceid = cres.2
+            if !cres.1 && ceid > 0 {
+                let _ = s8_mount_entity(mut srv, ceid, root_eid)
+            }
+        }
+    }
+    (msg, failed, root_eid)
+}
+
+priv fn s7_summon_root_at(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    entity_type: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    nbt: Option<xb_nbt.NbtCompound>,
+) -> (str, bool, i32) needs { xb_net.NetTransport } {
+    let sx = x
+    let sy = y
+    let sz = z
+    let norm_type = if entity_type.contains(":") { entity_type.clone() } else { "minecraft:$entity_type" }
+    if norm_type == "minecraft:player" || norm_type == "minecraft:fishing_bobber" {
+        return ("Can't summon entity of type $norm_type", true, -1i32)
+    }
+    if norm_type == "minecraft:falling_block" {
+        let msg = s7_summon_falling_block(mut srv, sx, sy, sz, nbt)
+        let feid = srv.next_entity_id - 1i32
+        s8_set_entity_dim(mut srv, feid, dim)
+        srv.stage8.last_summon_eid = feid
+        return (msg, false, feid)
+    }
+    if norm_type == "minecraft:lightning_bolt" {
+        srv.stage7.lightning_bolts.push(S7LightningBolt {
+            dim: dim,
+            x: sx,
+            y: sy,
+            z: sz,
+            cause: -1i32,
+            visual_only: false,
+        })
+        let ldim = s8_dim_to_u8(dim)
+        game_event_dispatch(mut srv, ldim, GE_LIGHTNING_STRIKE, sx, sy, sz, -1i32)
+        return ("Summoned new Lightning Bolt", false, -1i32)
+    }
+    if norm_type == "minecraft:item" {
+        let stack = s7_summon_item_stack(srv, nbt)
+        let item_disp = s7_item_display_name(srv, xb_menu.clone_stack(stack))
+        let ivx = 0.0
+        let ivy = 0.0
+        let ivz = 0.0
+        if nbt is .Some(comp) {
+            if comp.get_list("Motion") is .Some(list) {
+                if list.len() >= 3u64 {
+                    ivx = s7_nbt_list_f64(list, 0u64) ?? 0.0
+                    ivy = s7_nbt_list_f64(list, 1u64) ?? 0.0
+                    ivz = s7_nbt_list_f64(list, 2u64) ?? 0.0
+                }
+            }
+        }
+        let ieid = spawn_ground_item(mut srv, sx, sy, sz, ivx, ivy, ivz, move stack, 0u16)
+        s8_set_entity_dim(mut srv, ieid, dim)
+        if nbt is .Some(comp) {
+            if srv.entities.slot_by_entity_id(ieid) is .Some(slot) {
+                let idx = slot.to_u64()
+                let v = srv.entities.rows.view_of_mut()
+                if idx < v.age_ticks.len() {
+                    let age_v = s7_nbt_num(comp, "Age", 0.0).to_i32()
+                    v.age_ticks[idx] = if age_v < 0 { 0u32 } else { age_v.to_u32() }
+                    if comp.contains("PickupDelay") {
+                        let pd = s7_nbt_num(comp, "PickupDelay", 0.0).to_i32()
+                        v.pickup_delay[idx] = if pd < 0 { xb_entity.NEVER_PICKED_UP } else if pd > 32767 { 32767u16 } else { pd.to_u16() }
+                    }
+                }
+            }
+            s7_apply_summon_nbt(mut srv, ieid.cast_unsigned(), comp)
+        }
+        srv.stage8.last_summon_eid = ieid
+        return ("Summoned new $item_disp", false, ieid)
+    }
+    if norm_type == "minecraft:experience_orb" {
+        let oval: i32 = 1
+        let ovx = 0.0
+        let ovy = 0.0
+        let ovz = 0.0
+        if nbt is .Some(comp) {
+            if comp.get_short("Value") is .Some(v) {
+                oval = v.to_i32()
+            } else if comp.get_int("Value") is .Some(v) {
+                oval = v
+            }
+            if comp.get_list("Motion") is .Some(list) {
+                if list.len() >= 3u64 {
+                    ovx = s7_nbt_list_f64(list, 0u64) ?? 0.0
+                    ovy = s7_nbt_list_f64(list, 1u64) ?? 0.0
+                    ovz = s7_nbt_list_f64(list, 2u64) ?? 0.0
+                }
+            }
+        }
+        let prev_odim = srv.stage8.pending_dim
+        srv.stage8.pending_dim = s8_dim_to_u8(dim)
+        spawn_xp_orb_raw(mut srv, sx, sy, sz, oval, ovx, ovy, ovz)
+        srv.stage8.pending_dim = prev_odim
+        let oeid = srv.next_entity_id - 1i32
+        s8_set_entity_dim(mut srv, oeid, dim)
+        if nbt is .Some(comp) {
+            s7_apply_summon_nbt(mut srv, oeid.cast_unsigned(), comp)
+        }
+        srv.stage8.last_summon_eid = oeid
+        return ("Summoned new Experience Orb", false, oeid)
+    }
+    if s7_is_extra_summon_name(norm_type) {
+        let prev_edim = srv.stage8.pending_dim
+        srv.stage8.pending_dim = s8_dim_to_u8(dim)
+        let eres = s8_summon_extra(mut srv, norm_type, sx, sy, sz, nbt)
+        srv.stage8.pending_dim = prev_edim
+        return match eres {
+            .Ok(_msg) => {
+                let seid = srv.stage8.last_summon_eid
+                s8_set_entity_dim(mut srv, seid, dim)
+                if seid >= 0 && nbt is .Some(comp) {
+                    srv.stage7.extra_summon_nbt.insert(seid.cast_unsigned(), xb_nbt.clone_compound(comp))
+                }
+                let disp = if norm_type == "minecraft:spectral_arrow" {
+                    s7_entity_type_display_name(srv, norm_type)
+                } else {
+                    s7_entity_display_name(srv, seid)
+                }
+                ("Summoned new $disp", false, seid)
+            },
+            .Err(err) => (err, false, -1i32),
+        }
+    }
+    match summon_mob_raw(mut srv, entity_type, sx, sy, sz) {
+        .Ok(pair) => {
+            let eid_u = pair.1
+            let eid_i = eid_u.cast_signed()
+            s8_set_entity_dim(mut srv, eid_i, dim)
+            let dim_u8 = s8_dim_to_u8(dim)
+            if nbt is .Some(comp) {
+                s7_apply_summon_nbt(mut srv, eid_u, comp)
+            } else if srv.stage8.mobs.kind_of(eid_u) is .Some(k) {
+                s8_finalize_spawn(mut srv, eid_u, k, dim_u8, sx, sy, sz, .Command)
+            }
+            s8_announce_summoned(mut srv, eid_u)
+            if srv.stage8.mobs.kind_of(eid_u) is .Some(k2) {
+                s8_spawn_jockey_for(mut srv, eid_u, k2, dim_u8, sx, sy, sz)
+            }
+            let disp = s7_entity_display_name(srv, eid_i)
+            ("Summoned new $disp", false, eid_i)
+        },
+        .Err(err) => {
+            let _ = err
+            ("Can't find element '$norm_type' of type 'minecraft:entity_type'", true, -1i32)
+        },
+    }
+}
+
+/// Vanilla display name of a block registry id (`block.minecraft.<path>`).
+pub fn s7_block_display_name(srv: ServerState, raw: str) -> str {
+    let norm = if raw.contains(":") { raw.clone() } else { "minecraft:$raw" }
+    let n = if norm.starts_with("minecraft:") {
+        norm[10..norm.len()].clone()
+    } else {
+        norm.clone()
+    }
+    let key = "block.minecraft.$n"
+    if srv.stage7.lang.get_cloned(key) is .Some(v) {
+        return v
+    }
+    s7_title_case(raw)
+}
+
+/// Summons a falling-block entity at feet position `(x, y, z)` from the optional
+/// `/summon ... {BlockState, Motion, Tags}` NBT compound.
+priv fn s7_summon_falling_block(
+    mut srv: ServerState,
+    x: f64,
+    y: f64,
+    z: f64,
+    nbt_opt: Option<xb_nbt.NbtCompound>,
+) -> str {
+    let block_name = "minecraft:sand"
+    let vx: f64 = 0.0
+    let vy: f64 = 0.0
+    let vz: f64 = 0.0
+    let eid = srv.next_entity_id
+    srv.next_entity_id += 1
+    if srv.stage8.pending_dim != 0u8 {
+        srv.stage8.entity_dims.insert(eid, srv.stage8.pending_dim)
+    }
+    if nbt_opt is .Some(comp) {
+        if comp.get_compound("BlockState") is .Some(bs) {
+            if bs.get_str("Name") is .Some(nm) {
+                block_name = nm.clone()
+            }
+        }
+        if comp.get_list("Motion") is .Some(list) {
+            if list.len() >= 3u64 {
+                vx = s7_nbt_list_f64(list, 0u64) ?? 0.0
+                vy = s7_nbt_list_f64(list, 1u64) ?? 0.0
+                vz = s7_nbt_list_f64(list, 2u64) ?? 0.0
+            }
+        }
+        s7_apply_summon_nbt(mut srv, eid.cast_unsigned(), comp)
+    }
+    let .Some((_, state_id)) = s7_resolve_block_spec(srv, block_name) else {
+        return "Unknown block: $block_name"
+    }
+    let meta = srv.stage6.blocks.meta(state_id)
+    srv.stage7.falling_blocks.push(S7FallingBlock {
+        entity_id: eid,
+        pos_x: x,
+        pos_y: y,
+        pos_z: z,
+        vel_x: vx,
+        vel_y: vy,
+        vel_z: vz,
+        state_id,
+        start_y: y,
+        fall_ticks: 0u32,
+        hurt_entities: xb_blocks.falling_block_hurts_entities(meta.kind),
+        alive: true,
+    })
+    let block_label = s7_block_display_name(srv, block_name)
+    "Summoned new Falling $block_label"
+}
+
+/// Restores a falling-block entity from saved NBT without summon-time RNG/tags side effects.
+pub fn s7_load_falling_block_nbt(mut srv: ServerState, comp: xb_nbt.NbtCompound) -> Option<i32> {
+    let px: f64 = 0.0
+    let py: f64 = 0.0
+    let pz: f64 = 0.0
+    if comp.get_list("Pos") is .Some(pl) {
+        if pl.len() >= 3u64 {
+            px = s7_nbt_list_f64(pl, 0u64) ?? 0.0
+            py = s7_nbt_list_f64(pl, 1u64) ?? 0.0
+            pz = s7_nbt_list_f64(pl, 2u64) ?? 0.0
+        }
+    }
+    let mx: f64 = 0.0
+    let my: f64 = 0.0
+    let mz: f64 = 0.0
+    if comp.get_list("Motion") is .Some(ml) {
+        if ml.len() >= 3u64 {
+            mx = s7_nbt_list_f64(ml, 0u64) ?? 0.0
+            my = s7_nbt_list_f64(ml, 1u64) ?? 0.0
+            mz = s7_nbt_list_f64(ml, 2u64) ?? 0.0
+        }
+    }
+    let pos = (px, py, pz)
+    let motion = (mx, my, mz)
+    let bname = match comp.get_compound("BlockState") {
+        .Some(bs) => match bs.get_str("Name") {
+            .Some(n) => n.clone(),
+            .None => "minecraft:sand",
+        },
+        .None => "minecraft:sand",
+    }
+    let .Some((_, state_id)) = s7_resolve_block_spec(srv, bname) else { return .None }
+    let eid = srv.next_entity_id
+    srv.next_entity_id += 1
+    let start_y = pos.1 + (comp.get_float("FallDistance") ?? 0.0f32).to_f64()
+    let ft = s7_nbt_num(comp, "Time", 0.0).to_i32()
+    let hurt = comp.get_bool("HurtEntities") ?? xb_blocks.falling_block_hurts_entities(srv.stage6.blocks.meta(state_id).kind)
+    srv.stage7.falling_blocks.push(S7FallingBlock {
+        entity_id: eid,
+        pos_x: pos.0, pos_y: pos.1, pos_z: pos.2,
+        vel_x: motion.0, vel_y: motion.1, vel_z: motion.2,
+        state_id,
+        start_y,
+        fall_ticks: if ft < 0 { 0u32 } else { ft.to_u32() },
+        hurt_entities: hurt,
+        alive: true,
+    })
+    .Some(eid)
+}
+
+priv fn s7_falling_solid(srv: ServerState, bx: i32, by: i32, bz: i32) -> bool {
+    let st = srv.world.get_block(xb_math.BlockPos.new(bx, by, bz))
+    if srv.block_registry is .Some(reg) {
+        return reg.shapes.boxes(st).len() > 0u64
+    }
+    let meta = srv.stage6.blocks.meta(st)
+    meta.solid_support && !meta.is_air
+}
+
+priv fn s7_clip_falling_y(srv: ServerState, moving: xb_math.Aabb, dy: f64) -> f64 {
+    s8_clip_axis(srv, moving, dy, 1u8, s8_ctx_none())
+}
+
+priv fn s7_clip_falling_x(srv: ServerState, moving: xb_math.Aabb, dx: f64) -> f64 {
+    s8_clip_axis(srv, moving, dx, 0u8, s8_ctx_none())
+}
+
+priv fn s7_clip_falling_z(srv: ServerState, moving: xb_math.Aabb, dz: f64) -> f64 {
+    s8_clip_axis(srv, moving, dz, 2u8, s8_ctx_none())
+}
+
+/// Advances one falling-block entity by one server tick (vanilla gravity `-0.04`,
+/// AABB move, `0.98` drag, grounded bounce, landing block placement + discard).
+priv fn s7_step_one_falling_block(
+    mut srv: ServerState,
+    mut fb: S7FallingBlock,
+) -> S7FallingBlock needs { xb_net.NetTransport } {
+    fb.vel_y = fb.vel_y - 0.04
+    let half: f64 = 0.49
+    let height: f64 = 0.98
+    let box_y = xb_math.Aabb.new(
+        fb.pos_x - half,
+        fb.pos_y,
+        fb.pos_z - half,
+        fb.pos_x + half,
+        fb.pos_y + height,
+        fb.pos_z + half,
+    )
+    let dy = s7_clip_falling_y(srv, box_y, fb.vel_y)
+    let on_ground = fb.vel_y < -xb_math.COLLIDE_EPS && dy > fb.vel_y
+    let moved_y = fb.pos_y + dy
+    let box_x = xb_math.Aabb.new(
+        fb.pos_x - half,
+        moved_y,
+        fb.pos_z - half,
+        fb.pos_x + half,
+        moved_y + height,
+        fb.pos_z + half,
+    )
+    let dx = s7_clip_falling_x(srv, box_x, fb.vel_x)
+    let moved_x = fb.pos_x + dx
+    let box_z = xb_math.Aabb.new(
+        moved_x - half,
+        moved_y,
+        fb.pos_z - half,
+        moved_x + half,
+        moved_y + height,
+        fb.pos_z + half,
+    )
+    let dz = s7_clip_falling_z(srv, box_z, fb.vel_z)
+    let moved_z = fb.pos_z + dz
+    fb.pos_x = moved_x
+    fb.pos_y = moved_y
+    fb.pos_z = moved_z
+    fb.vel_x = fb.vel_x * 0.98
+    fb.vel_y = fb.vel_y * 0.98
+    fb.vel_z = fb.vel_z * 0.98
+    if on_ground {
+        fb.vel_x = fb.vel_x * 0.7
+        fb.vel_y = fb.vel_y * -0.5
+        fb.vel_z = fb.vel_z * 0.7
+    }
+    fb.fall_ticks += 1u32
+    if on_ground {
+        let bx = xb_math.floor_f64(fb.pos_x)
+        let by = xb_math.floor_f64(fb.pos_y)
+        let bz = xb_math.floor_f64(fb.pos_z)
+        let pos = xb_math.BlockPos.new(bx, by, bz)
+        let cur = srv.world.get_block(pos)
+        if xb_blocks.can_fall_through(srv.stage6.blocks, cur) {
+            let _ = srv.world.set_block_checked(pos, fb.state_id)
+            stage6_update_light_for_change(mut srv, pos, cur, fb.state_id)
+            stage6_broadcast_block_update(mut srv, pos, fb.state_id)
+        }
+        fb.alive = false
+    }
+    fb
+}
+
+priv fn s7_step_falling_blocks(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let n = srv.stage7.falling_blocks.len()
+    if n == 0u64 {
+        return
+    }
+    let write_idx: u64 = 0u64
+    for i in 0..n {
+        let fb = srv.stage7.falling_blocks[i].clone()
+        if !fb.alive {
+            continue
+        }
+        let away = dim_enter(mut srv, dim_of_code(srv.stage8.entity_dims.lookup(fb.entity_id) ?? 0u8))
+        let next_fb = s7_step_one_falling_block(mut srv, mut fb)
+        if away {
+            dim_leave(mut srv)
+        }
+        if next_fb.alive {
+            srv.stage7.falling_blocks[write_idx] = next_fb
+            write_idx += 1u64
+        } else {
+            let _ = srv.stage7.entity_tags.remove(fb.entity_id)
+            let _ = srv.stage7.entity_no_ai.remove(fb.entity_id)
+            let _ = srv.stage7.entity_invulnerable.remove(fb.entity_id)
+        }
+    }
+    while srv.stage7.falling_blocks.len() > write_idx {
+        let _ = srv.stage7.falling_blocks.pop() catch { NotFound { .. } => break }
+    }
+}
+
+priv fn s7_kill_falling_block(mut srv: ServerState, eid: i32) -> bool {
+    let n = srv.stage7.falling_blocks.len()
+    let found: bool = false
+    for i in 0..n {
+        if srv.stage7.falling_blocks[i].entity_id == eid && srv.stage7.falling_blocks[i].alive {
+            srv.stage7.falling_blocks[i].alive = false
+            found = true
+        }
+    }
+    if found {
+        let _ = srv.stage7.entity_tags.remove(eid)
+        let _ = srv.stage7.entity_no_ai.remove(eid)
+        let _ = srv.stage7.entity_invulnerable.remove(eid)
+    }
+    found
+}
+

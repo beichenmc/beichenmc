@@ -1,0 +1,1433 @@
+/// Stage 6 RCON commands, explosion block application, and live `xb_blocks` adapter.
+namespace xb_server
+
+// ---------------------------------------------------------------------------
+// Block name <-> state ID helpers for Stage 6 RCON
+// ---------------------------------------------------------------------------
+
+priv fn strip_mc_prefix(raw: str) -> str {
+    if raw.starts_with("minecraft:") { raw[10..raw.len()].clone() } else { raw.clone() }
+}
+
+priv fn s6_resolve_block_state(srv: ServerState, raw_name: str) -> Option<(str, u32)> {
+    let bare = strip_mc_prefix(raw_name)
+    let full = if raw_name.contains(":") { raw_name.clone() } else { "minecraft:$raw_name" }
+    if srv.block_registry is .Some(reg) {
+        if reg.default_state_id(full) is .Some(sid) {
+            return .Some((full, sid))
+        }
+    }
+    match bare {
+        "air" => .Some(("minecraft:air", 0u32)),
+        "stone" => .Some(("minecraft:stone", srv.stage6.blocks.ids.stone)),
+        "cobblestone" => .Some(("minecraft:cobblestone", srv.stage6.fluids.table.cobblestone_state)),
+        "obsidian" => .Some(("minecraft:obsidian", srv.stage6.fluids.table.obsidian_state)),
+        "dirt" => .Some(("minecraft:dirt", srv.stage6.blocks.ids.dirt)),
+        "grass_block" => .Some(("minecraft:grass_block", srv.stage6.blocks.ids.grass_block)),
+        "bedrock" => .Some(("minecraft:bedrock", srv.stage6.blocks.ids.bedrock)),
+        "sand" => .Some(("minecraft:sand", srv.stage6.blocks.ids.sand)),
+        "red_sand" => .Some(("minecraft:red_sand", srv.stage6.blocks.ids.red_sand)),
+        "gravel" => .Some(("minecraft:gravel", srv.stage6.blocks.ids.gravel)),
+        "anvil" => .Some(("minecraft:anvil", srv.stage6.blocks.ids.anvil)),
+        "water" => .Some(("minecraft:water", srv.stage6.fluids.table.water_state_for_level(0u8))),
+        "lava" => .Some(("minecraft:lava", srv.stage6.fluids.table.lava_state_for_level(0u8))),
+        "redstone_wire" => .Some(("minecraft:redstone_wire", xb_redstone.sym_wire_id(0u8))),
+        "redstone_lamp" => .Some(("minecraft:redstone_lamp", xb_redstone.sym_lamp_id(false))),
+        "redstone_block" => .Some(("minecraft:redstone_block", xb_redstone.SYM_REDSTONE_BLOCK)),
+        "lever" => .Some(("minecraft:lever", xb_redstone.sym_lever_id(xb_redstone.ATTACH_FLOOR, xb_math.Direction.East, false))),
+        "repeater" => .Some(("minecraft:repeater", xb_redstone.sym_repeater_id(xb_math.Direction.West, 1u8, false, xb_redstone.RepeaterLock.Unlocked))),
+        "chest" => .Some(("minecraft:chest", xb_redstone.SYM_CHEST)),
+        "hopper" => .Some(("minecraft:hopper", xb_redstone.SYM_CHEST)),
+        "furnace" => .Some(("minecraft:furnace", xb_redstone.SYM_FURNACE)),
+        _ => .None,
+    }
+}
+
+priv fn s6_block_name_for_state(srv: ServerState, state_id: u32) -> str {
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(state_id) is .Some(srec) {
+            if reg.block_by_id(srec.block_id) is .Some(rec) {
+                return rec.name.clone()
+            }
+        }
+    }
+    if state_id == 0u32 {
+        return "minecraft:air"
+    }
+    // Check fluid table first when running in symbolic fallback mode.
+    let fs = srv.stage6.fluids.table.fluid_of(state_id)
+    if fs.kind == xb_fluids.FluidKind.Water {
+        return "minecraft:water"
+    }
+    if fs.kind == xb_fluids.FluidKind.Lava {
+        return "minecraft:lava"
+    }
+    if state_id == srv.stage6.fluids.table.obsidian_state {
+        return "minecraft:obsidian"
+    }
+    if state_id == srv.stage6.fluids.table.cobblestone_state {
+        return "minecraft:cobblestone"
+    }
+    if state_id == srv.stage6.blocks.ids.sand {
+        return "minecraft:sand"
+    }
+    if state_id == srv.stage6.blocks.ids.red_sand {
+        return "minecraft:red_sand"
+    }
+    if state_id == srv.stage6.blocks.ids.gravel {
+        return "minecraft:gravel"
+    }
+    if state_id == srv.stage6.blocks.ids.anvil {
+        return "minecraft:anvil"
+    }
+    if state_id == srv.stage6.blocks.ids.stone {
+        return "minecraft:stone"
+    }
+    if state_id == srv.stage6.blocks.ids.dirt {
+        return "minecraft:dirt"
+    }
+    if state_id == srv.stage6.blocks.ids.grass_block {
+        return "minecraft:grass_block"
+    }
+    if state_id == srv.stage6.blocks.ids.bedrock {
+        return "minecraft:bedrock"
+    }
+    let rsi = srv.stage6.redstone.table.info(state_id)
+    match rsi.kind {
+        .RedstoneLamp => "minecraft:redstone_lamp",
+        .Lever => "minecraft:lever",
+        .Repeater => "minecraft:repeater",
+        .RedstoneWire => "minecraft:redstone_wire",
+        .RedstoneBlock => "minecraft:redstone_block",
+        _ => "minecraft:stone",
+    }
+}
+
+priv fn s6_rs_power_and_lit(srv: ServerState, pos: xb_math.BlockPos) -> (u8, bool) {
+    let st = srv.world.get_block(pos)
+    let info = srv.stage6.redstone.table.info(st)
+    let pwr = xb_redstone.best_neighbor_signal(srv.stage6.redstone, srv.world, pos)
+    if (info.kind == xb_redstone.RedstoneKind.RedstoneWire || info.kind == xb_redstone.RedstoneKind.RedstoneBlock) && info.power > pwr {
+        pwr = info.power
+    }
+    let powered = pwr > 0u8 || info.lit
+    (pwr, powered)
+}
+
+priv fn s6_resolve_demo_rs_state(
+    srv: ServerState,
+    name: str,
+    props: Map<str, str>,
+    fallback: u32,
+) -> u32 {
+    if srv.block_registry is .Some(reg) {
+        if reg.state_from_name_and_props(name, props) is .Some(sid) {
+            return sid
+        }
+        if reg.default_state_id(name) is .Some(sid) {
+            return sid
+        }
+    }
+    fallback
+}
+
+priv fn s6_place_and_broadcast(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    new_state: u32,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    ensure_chunk_loaded(mut srv, pos.chunk_pos())
+    let old_state = srv.world.get_block(pos)
+    if old_state == new_state {
+        return
+    }
+    if srv.world.set_block_checked(pos, new_state) {
+        stage6_update_light_for_change(mut srv, pos, old_state, new_state)
+        stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+        srv.stage6.block_updates_pending = true
+        stage6_on_block_mutated(mut srv, pos, old_state, new_state)
+    }
+}
+
+/// The block drops of one explosion. Equal items share stacks of at most 16, each lying where
+/// its first block was.
+pub struct BlastDrops {
+    names: Vec<str>,
+    positions: Vec<xb_math.BlockPos>,
+    counts: Vec<u32>,
+    caps: Vec<u32>,
+    /// Item name -> index of its stack that still has room.
+    open: Map<str, u64>,
+}
+
+pub fn BlastDrops.new() -> BlastDrops {
+    BlastDrops { names: [], positions: [], counts: [], caps: [], open: Map.new() }
+}
+
+pub fn blast_drops_add(srv: ServerState, mut drops: BlastDrops, item: str, pos: xb_math.BlockPos) {
+    if item.is_empty() || item == "minecraft:air" {
+        return
+    }
+    if drops.open.lookup(item) is .Some(i) && drops.counts[i] < drops.caps[i] {
+        drops.counts[i] += 1u32
+        return
+    }
+    let .Some(probe) = new_item_stack_by_name(srv, item, 1u8) else { return }
+    drops.open.insert(item.clone(), drops.names.len())
+    drops.names.push(item.clone())
+    drops.positions.push(pos)
+    drops.counts.push(1u32)
+    drops.caps.push(if probe.max_stack < 16u8 { probe.max_stack.to_u32() } else { 16u32 })
+}
+
+pub fn blast_drops_spawn(mut srv: ServerState, drops: BlastDrops) needs { xb_net.NetTransport } {
+    for i in 0..drops.names.len() {
+        if new_item_stack_by_name(srv, drops.names[i], drops.counts[i].to_u8()) is .Some(st) {
+            let p = drops.positions[i]
+            wi_spawn_drop_at(mut srv, p.x.to_f64() + 0.5, p.y.to_f64() + 0.5, p.z.to_f64() + 0.5, move st)
+        }
+    }
+}
+
+/// Applies vanilla explosion block destruction, drops, and fire placement in the active dimension.
+priv fn s6_apply_explosion_blocks(
+    mut srv: ServerState,
+    dim: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    power: f32,
+    source_eid: i32,
+    causes_fire: bool,
+    drop_all: bool,
+) -> u32 needs { xb_net.NetTransport } {
+    if dim != srv.active_dim || power <= 0.0f32 {
+        return 0u32
+    }
+    let spec = xb_survival.ExplosionSpec {
+        center_x: x,
+        center_y: y,
+        center_z: z,
+        power,
+        source_entity_id: if source_eid > 0 { source_eid.cast_unsigned() } else { 0u32 },
+        causes_fire,
+        break_blocks: true,
+        drop_all_blocks: drop_all,
+    }
+    let empty_targets: Vec<xb_survival.ExplosionEntityTarget> = []
+    let exp_rng = srv.stage6.random_tick_rng
+    let res = xb_survival.resolve_explosion(
+        mut srv.world,
+        spec,
+        srv.stage6.blocks,
+        srv.stage6.fluids.table,
+        empty_targets.view_of(),
+        srv.stage10.fire_state_id,
+        mut exp_rng,
+    )
+    srv.stage6.random_tick_rng = res.rng_out
+    let air = srv.stage6.blocks.ids.air
+    let fire = srv.stage10.fire_state_id
+    for i in 0..res.broken_blocks.len() {
+        let bp = res.broken_blocks[i]
+        let old = res.broken_states[i]
+        stage6_update_light_for_change(mut srv, bp, old, air)
+        stage6_mark_chunk_dirty(mut srv, bp.chunk_pos())
+        srv.stage6.block_updates_pending = true
+        stage6_on_block_mutated(mut srv, bp, old, air)
+    }
+    for i in 0..res.fires_placed.len() {
+        let bp = res.fires_placed[i]
+        stage6_update_light_for_change(mut srv, bp, air, fire)
+        stage6_mark_chunk_dirty(mut srv, bp.chunk_pos())
+        srv.stage6.block_updates_pending = true
+        stage6_on_block_mutated(mut srv, bp, air, fire)
+    }
+    if !srv.stage6.obu_ready {
+        for i in 0..res.broken_blocks.len() {
+            wi_apply_neighbor_shape_updates(mut srv, res.broken_blocks[i])
+        }
+    }
+    let drops = BlastDrops.new()
+    // Blocks are worked off in random order, which decides where each pile lands.
+    let order: Vec<u64> = []
+    for i in 0..res.drops.len() {
+        order.push(i)
+    }
+    for i in 1..order.len() {
+        let j = srv.stage8.rng.next_int_bounded(i.to_i32() + 1i32).to_u64()
+        let held = order[i]
+        order[i] = order[j]
+        order[j] = held
+    }
+    for i in 0..order.len() {
+        let d = res.drops[order[i]]
+        if s6_block_name_for_state(srv, d.state_id) != "minecraft:tnt" {
+            blast_drops_add(srv, mut drops, d.item_name, d.pos)
+        }
+    }
+    blast_drops_spawn(mut srv, drops)
+    let _ = srv.world.drain_dirty_batches()
+    res.affected_blocks.len().to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Stage 6 RCON command dispatcher (exact 1:1 contract with tools/stage6_e2e.py)
+// ---------------------------------------------------------------------------
+
+pub fn handle_stage6_rcon_command(
+    mut srv: ServerState,
+    trimmed: str,
+) -> Option<str> needs { std.sys.Fs, xb_net.NetTransport } {
+    if trimmed == "s6_place" || trimmed.starts_with("s6_place ") {
+        let toks = split_ws_tokens(trimmed)
+        if toks.len() != 5 {
+            return .Some("Usage: s6_place <x> <y> <z> <block>")
+        }
+        let .Some(bx) = parse_i32_arg(toks[1]) else { return .Some("Invalid x: ${toks[1]}") }
+        let .Some(by) = parse_i32_arg(toks[2]) else { return .Some("Invalid y: ${toks[2]}") }
+        let .Some(bz) = parse_i32_arg(toks[3]) else { return .Some("Invalid z: ${toks[3]}") }
+        if validate_s6_bounds(srv, bx, by, bz) is .Some(err) {
+            return .Some(err)
+        }
+        let .Some((resolved_name, state_id)) = s6_resolve_block_state(srv, toks[4]) else {
+            return .Some("Unknown block: ${toks[4]}")
+        }
+        let pos = xb_math.BlockPos.new(bx, by, bz)
+        ensure_chunk_loaded(mut srv, pos.chunk_pos())
+        let removed_be = s6_remove_replaced_be(mut srv, pos, resolved_name)
+
+        let bare = strip_mc_prefix(resolved_name)
+        if bare == "water" || bare == "lava" {
+            if s6_live_ensure(mut srv) {
+                let old_state = srv.world.get_block(pos)
+                if old_state != state_id && srv.world.set_block_checked(pos, state_id) {
+                    stage6_update_light_for_change(mut srv, pos, old_state, state_id)
+                    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                    srv.stage6.block_updates_pending = true
+                    stage6_on_block_mutated(mut srv, pos, old_state, state_id)
+                }
+                stage6_broadcast_block_update(mut srv, pos, state_id)
+                stage6_emit_dirty_batches_as_block_updates(mut srv)
+            } else {
+                let fkind = if bare == "water" { xb_fluids.FluidKind.Water } else { xb_fluids.FluidKind.Lava }
+                let changes = std.mem.replace(mut srv.stage6.fluid_changes_buf, [])
+                changes.clear()
+                let _ = srv.stage6.fluids.place_fluid(mut srv.world, pos, fkind, srv.tick, mut changes)
+                for i in 0..changes.len() {
+                    let ch = changes[i]
+                    stage6_update_light_for_change(mut srv, ch.pos, ch.old_state, ch.new_state)
+                }
+                changes.clear()
+                srv.stage6.fluid_changes_buf = move changes
+                if removed_be {
+                    srv.stage6.redstone.notify_block_changed(mut srv.world, pos, srv.tick)
+                }
+                stage6_emit_dirty_batches_as_block_updates(mut srv)
+            }
+        } else {
+            let old_state = srv.world.get_block(pos)
+            let changed = old_state != state_id && srv.world.set_block_checked(pos, state_id)
+            if s6_live_ensure(mut srv) {
+                if changed {
+                    stage6_update_light_for_change(mut srv, pos, old_state, state_id)
+                    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                    srv.stage6.block_updates_pending = true
+                    stage6_on_block_mutated(mut srv, pos, old_state, state_id)
+                }
+                stage6_broadcast_block_update(mut srv, pos, state_id)
+                stage6_emit_dirty_batches_as_block_updates(mut srv)
+            } else {
+                // Check falling-block conversion BEFORE broadcasting or notifying redstone.
+                let spawned_fb = xb_blocks.check_spawn_falling(mut srv.world, srv.stage6.blocks, pos)
+                if spawned_fb is .Some(fb) {
+                    srv.stage6.falling_blocks.push(fb)
+                    if old_state != 0u32 {
+                        stage6_update_light_for_change(mut srv, pos, old_state, 0u32)
+                        stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                        srv.stage6.block_updates_pending = true
+                    }
+                } else {
+                    stage6_update_light_for_change(mut srv, pos, old_state, state_id)
+                    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                    srv.stage6.block_updates_pending = true
+                }
+                if srv.stage6.use_real_registry_ids {
+                    srv.stage6.fluids.notify_block_changed(srv.world, pos, srv.tick)
+                    srv.stage6.fluids.notify_neighbors(srv.world, pos, srv.tick)
+                }
+                srv.stage6.redstone.notify_block_changed(mut srv.world, pos, srv.tick)
+                let placed_now = srv.world.get_block(pos)
+                s6_track_block_change(mut srv, pos, old_state, placed_now)
+                // If placing air/pass-through, drop any unsupported gravity blocks directly above.
+                if xb_blocks.can_fall_through(srv.stage6.blocks, state_id) {
+                    let up_y = by + 1
+                    loop {
+                        if up_y >= srv.light.max_y() {
+                            break
+                        }
+                        let up_pos = xb_math.BlockPos.new(bx, up_y, bz)
+                        let up_old = srv.world.get_block(up_pos)
+                        if xb_blocks.check_spawn_falling(mut srv.world, srv.stage6.blocks, up_pos) is .Some(ufb) {
+                            srv.stage6.falling_blocks.push(ufb)
+                            stage6_update_light_for_change(mut srv, up_pos, up_old, 0u32)
+                            srv.stage6.redstone.notify_block_changed(mut srv.world, up_pos, srv.tick)
+                            up_y += 1
+                        } else {
+                            break
+                        }
+                    }
+                }
+                stage6_emit_dirty_batches_as_block_updates(mut srv)
+            }
+        }
+        return .Some("s6_place x=$bx y=$by z=$bz block=$resolved_name state=$state_id")
+    }
+
+    if trimmed == "s6_get" || trimmed.starts_with("s6_get ") {
+        let toks = split_ws_tokens(trimmed)
+        if toks.len() != 4 {
+            return .Some("Usage: s6_get <x> <y> <z>")
+        }
+        let .Some(bx) = parse_i32_arg(toks[1]) else { return .Some("Invalid x: ${toks[1]}") }
+        let .Some(by) = parse_i32_arg(toks[2]) else { return .Some("Invalid y: ${toks[2]}") }
+        let .Some(bz) = parse_i32_arg(toks[3]) else { return .Some("Invalid z: ${toks[3]}") }
+        if validate_s6_bounds(srv, bx, by, bz) is .Some(err) {
+            return .Some(err)
+        }
+        let pos = xb_math.BlockPos.new(bx, by, bz)
+        if srv.world.get_chunk_view(pos.chunk_pos()).is_none() {
+            return .Some("s6_get x=$bx y=$by z=$bz block=minecraft:air state=0")
+        }
+        let state_id = srv.world.get_block(pos)
+        let name = s6_block_name_for_state(srv, state_id)
+        return .Some("s6_get x=$bx y=$by z=$bz block=$name state=$state_id")
+    }
+
+    if trimmed == "s6_step" || trimmed.starts_with("s6_step ") {
+        let toks = split_ws_tokens(trimmed)
+        if toks.len() != 2 {
+            return .Some("Usage: s6_step <ticks>")
+        }
+        let .Some(raw_n) = parse_i32_arg(toks[1]) else { return .Some("Invalid ticks: ${toks[1]}") }
+        let n = if raw_n < 1 { 1 } else if raw_n > MAX_S6_STEP_TICKS { MAX_S6_STEP_TICKS } else { raw_n }
+        for _ in 0..n {
+            srv.tick += 1u64
+            step_stage6_tick(mut srv)
+            stage6_flush_block_updates(mut srv)
+        }
+        return .Some("s6_step ticks=$n tick=${srv.tick}")
+    }
+
+    if trimmed == "s6_redstone_power" || trimmed.starts_with("s6_redstone_power ") {
+        let toks = split_ws_tokens(trimmed)
+        if toks.len() != 4 {
+            return .Some("Usage: s6_redstone_power <x> <y> <z>")
+        }
+        let .Some(bx) = parse_i32_arg(toks[1]) else { return .Some("Invalid x: ${toks[1]}") }
+        let .Some(by) = parse_i32_arg(toks[2]) else { return .Some("Invalid y: ${toks[2]}") }
+        let .Some(bz) = parse_i32_arg(toks[3]) else { return .Some("Invalid z: ${toks[3]}") }
+        if validate_s6_bounds(srv, bx, by, bz) is .Some(err) {
+            return .Some(err)
+        }
+        let pos = xb_math.BlockPos.new(bx, by, bz)
+        if srv.world.get_chunk_view(pos.chunk_pos()).is_none() {
+            return .Some("s6_redstone_power x=$bx y=$by z=$bz power=0 powered=false")
+        }
+        let (pwr, powered) = s6_rs_power_and_lit(srv, pos)
+        let p_str = if powered { "true" } else { "false" }
+        return .Some("s6_redstone_power x=$bx y=$by z=$bz power=$pwr powered=$p_str")
+    }
+
+    if trimmed == "s6_redstone_demo" {
+        let y = srv.flat_spec.surface_y()
+        let z = 4
+        let lever_pos = xb_math.BlockPos.new(0, y, z)
+        let wire1_pos = xb_math.BlockPos.new(1, y, z)
+        let rep_pos = xb_math.BlockPos.new(2, y, z)
+        let wire2_pos = xb_math.BlockPos.new(3, y, z)
+        let lamp_pos = xb_math.BlockPos.new(4, y, z)
+
+        let lp: Map<str, str> = Map.new()
+        lp.insert("face", "floor")
+        lp.insert("facing", "east")
+        lp.insert("powered", "false")
+        let lever_st = s6_resolve_demo_rs_state(srv, "minecraft:lever", lp, xb_redstone.sym_lever_id(xb_redstone.ATTACH_FLOOR, xb_math.Direction.East, false))
+
+        let wp: Map<str, str> = Map.new()
+        wp.insert("power", "0")
+        wp.insert("east", "side")
+        wp.insert("west", "side")
+        let wire_st = s6_resolve_demo_rs_state(srv, "minecraft:redstone_wire", wp, xb_redstone.sym_wire_id(0u8))
+
+        let rp: Map<str, str> = Map.new()
+        rp.insert("facing", "west")
+        rp.insert("delay", "1")
+        rp.insert("locked", "false")
+        rp.insert("powered", "false")
+        let rep_st = s6_resolve_demo_rs_state(srv, "minecraft:repeater", rp, xb_redstone.sym_repeater_id(xb_math.Direction.West, 1u8, false, xb_redstone.RepeaterLock.Unlocked))
+
+        let mp: Map<str, str> = Map.new()
+        mp.insert("lit", "false")
+        let lamp_st = s6_resolve_demo_rs_state(srv, "minecraft:redstone_lamp", mp, xb_redstone.sym_lamp_id(false))
+
+        s6_place_and_broadcast(mut srv, lever_pos, lever_st)
+        s6_place_and_broadcast(mut srv, wire1_pos, wire_st)
+        s6_place_and_broadcast(mut srv, rep_pos, rep_st)
+        s6_place_and_broadcast(mut srv, wire2_pos, wire_st)
+        s6_place_and_broadcast(mut srv, lamp_pos, lamp_st)
+
+        if s6_live_ensure(mut srv) {
+            let lp_on: Map<str, str> = Map.new()
+            lp_on.insert("face", "floor")
+            lp_on.insert("facing", "east")
+            lp_on.insert("powered", "true")
+            let lever_on_st = s6_resolve_demo_rs_state(srv, "minecraft:lever", lp_on, xb_redstone.sym_lever_id(xb_redstone.ATTACH_FLOOR, xb_math.Direction.East, true))
+            s6_place_and_broadcast(mut srv, lever_pos, lever_on_st)
+        } else {
+            let rs_events = std.mem.replace(mut srv.stage6.redstone_events_buf, [])
+            rs_events.clear()
+            let _ = srv.stage6.redstone.toggle_lever(mut srv.world, lever_pos, srv.tick, mut rs_events)
+            rs_events.clear()
+            srv.stage6.redstone_events_buf = move rs_events
+        }
+        stage6_emit_dirty_batches_as_block_updates(mut srv)
+
+        // Advance past repeater delay=1 (2 game ticks) + wire/lamp propagation.
+        for _ in 0..6 {
+            srv.tick += 1u64
+            step_stage6_tick(mut srv)
+            stage6_flush_block_updates(mut srv)
+        }
+
+        let (pwr, powered) = s6_rs_power_and_lit(srv, lamp_pos)
+        let ok_str = if powered && pwr > 0u8 { "true" } else { "false" }
+        let p_str = if powered { "true" } else { "false" }
+        return .Some("s6_redstone_demo ok=$ok_str lever=0,$y,$z lamp=4,$y,$z power=$pwr powered=$p_str")
+    }
+
+    if trimmed == "s6_be_demo" {
+        let base_y = srv.flat_spec.surface_y()
+        let x = 12
+        let z = 0
+        let furnace_pos = xb_math.BlockPos.new(x, base_y, z)
+        let hopper_pos = xb_math.BlockPos.new(x, base_y + 1, z)
+        let chest_pos = xb_math.BlockPos.new(x, base_y + 2, z)
+
+        if s6_resolve_block_state(srv, "minecraft:furnace") is .Some((_, fst)) {
+            s6_place_and_broadcast(mut srv, furnace_pos, fst)
+        }
+        if s6_resolve_block_state(srv, "minecraft:hopper") is .Some((_, hst)) {
+            s6_place_and_broadcast(mut srv, hopper_pos, hst)
+        }
+        if s6_resolve_block_state(srv, "minecraft:chest") is .Some((_, cst)) {
+            s6_place_and_broadcast(mut srv, chest_pos, cst)
+        }
+
+        let chest = xb_block_entities.ContainerBe.new()
+        let raw_iron_opt = new_item_stack_by_name(srv, "minecraft:raw_iron", 16u8)
+        let iron_stack = match move raw_iron_opt {
+            .Some(st) => move st,
+            .None => xb_menu.ItemStack.new(xb_menu.FALLBACK_RAW_IRON, 16u8, 64u8),
+        }
+        chest.slots[0] = move iron_stack
+
+        let hopper = xb_block_entities.HopperBe.new(0u8)
+
+        let furnace = xb_block_entities.FurnaceBe.new(.Regular)
+        let coal_opt = new_item_stack_by_name(srv, "minecraft:coal", 4u8)
+        let coal_stack = match move coal_opt {
+            .Some(st) => move st,
+            .None => xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 4u8, 64u8),
+        }
+        furnace.fuel = move coal_stack
+
+        let start_chest_items = chest.total_items()
+        srv.stage6.block_entities.insert(chest_pos, xb_block_entities.BlockEntity.Chest(move chest))
+        srv.stage6.block_entities.insert(hopper_pos, xb_block_entities.BlockEntity.Hopper(move hopper))
+        srv.stage6.block_entities.insert(furnace_pos, xb_block_entities.BlockEntity.Furnace(move furnace))
+        stage6_mark_chunk_dirty(mut srv, chest_pos.chunk_pos())
+
+        // Tick 41 ticks so hopper pulls from chest (t=0), pushes into furnace.input (t=8+),
+        // and furnace lights and accumulates cook progress (> 20t, < 200t). Ending on the
+        // t=40 transfer leaves a full 8-tick cooldown persisted, so a cold restart does not
+        // immediately move another item on its first tick.
+        for _ in 0..41 {
+            srv.tick += 1u64
+            step_stage6_tick(mut srv)
+        }
+
+        let end_chest_items = match srv.stage6.block_entities.get_view(chest_pos) {
+            .Some(be) => be.total_items(),
+            .None => 0u64,
+        }
+        let transferred: u64 = if start_chest_items >= end_chest_items {
+            start_chest_items - end_chest_items
+        } else {
+            0u64
+        }
+        let smelt_progress: u32 = match srv.stage6.block_entities.get_view(furnace_pos) {
+            .Some(be) => match be {
+                .Furnace(f) => f.cook_time,
+                _ => 0u32,
+            },
+            .None => 0u32,
+        }
+        let ok_str = if transferred >= 1u64 && smelt_progress >= 1u32 { "true" } else { "false" }
+        return .Some("s6_be_demo ok=$ok_str chest=${chest_pos.x},${chest_pos.y},${chest_pos.z} hopper=${hopper_pos.x},${hopper_pos.y},${hopper_pos.z} furnace=${furnace_pos.x},${furnace_pos.y},${furnace_pos.z} transferred=$transferred smelt_progress=$smelt_progress")
+    }
+
+    if trimmed == "s6_be_info" || trimmed.starts_with("s6_be_info ") {
+        let toks = split_ws_tokens(trimmed)
+        if toks.len() != 4 {
+            return .Some("Usage: s6_be_info <x> <y> <z>")
+        }
+        let .Some(bx) = parse_i32_arg(toks[1]) else { return .Some("Invalid x: ${toks[1]}") }
+        let .Some(by) = parse_i32_arg(toks[2]) else { return .Some("Invalid y: ${toks[2]}") }
+        let .Some(bz) = parse_i32_arg(toks[3]) else { return .Some("Invalid z: ${toks[3]}") }
+        if validate_s6_bounds(srv, bx, by, bz) is .Some(err) {
+            return .Some(err)
+        }
+        let pos = xb_math.BlockPos.new(bx, by, bz)
+        if srv.world.get_chunk_view(pos.chunk_pos()).is_none() {
+            return .Some("s6_be_info x=$bx y=$by z=$bz kind=none items=0 progress=0 burn=0")
+        }
+        let .Some(be) = srv.stage6.block_entities.get_view(pos) else {
+            return .Some("s6_be_info x=$bx y=$by z=$bz kind=none items=0 progress=0 burn=0")
+        }
+        let kind = be.registry_name()
+        let items = be.total_items()
+        let (progress, burn): (u32, u32) = match be {
+            .Furnace(f) => (f.cook_time, f.burn_time),
+            _ => (0u32, 0u32),
+        }
+        return .Some("s6_be_info x=$bx y=$by z=$bz kind=$kind items=$items progress=$progress burn=$burn")
+    }
+
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Verified live `xb_blocks` (`ObuFacts` / `ObuLevel`) adapter helpers
+// ---------------------------------------------------------------------------
+
+priv fn s6_live_dim_name(dim: u8) -> str {
+    if dim == 1u8 {
+        "minecraft:the_nether"
+    } else if dim == 2u8 {
+        "minecraft:the_end"
+    } else {
+        "minecraft:overworld"
+    }
+}
+
+priv fn s6_live_env(srv: ServerState) -> xb_blocks.ObuLiveEnv {
+    let (min_y, max_y): (i32, i32) = if srv.active_dim == 1u8 || srv.active_dim == 2u8 {
+        (0i32, 256i32)
+    } else {
+        (-64i32, 320i32)
+    }
+    xb_blocks.ObuLiveEnv {
+        dim_min_y: min_y,
+        dim_max_y: max_y,
+        difficulty_id: srv.stage8.difficulty.to_i32(),
+        do_fire_tick: srv.stage7.gamerules.do_fire_tick,
+        any_player: !srv.play_conns.is_empty(),
+    }
+}
+
+/// Lazily builds `ObuFacts` and a persistent per-dimension `ObuLevel` once from the real
+/// loaded `BlockRegistry`, `TagRegistry`, `ItemRegistry`, and `LootTableRegistry`.
+/// Returns `false` when running in symbolic fallback or partial-registry unit tests.
+pub fn s6_live_ensure(mut srv: ServerState) -> bool {
+    if srv.stage6.obu_ready {
+        return true
+    }
+    if !srv.stage6.use_real_registry_ids {
+        return false
+    }
+    let has_reg = srv.block_registry is .Some(_)
+    let has_tags = srv.tags is .Some(_)
+    if !has_reg || !has_tags {
+        return false
+    }
+    let tags_view: Option<view xb_data.TagRegistry> = match srv.tags {
+        .Some(t) => .Some(t),
+        .None => .None,
+    }
+    let items_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(ir) => .Some(ir),
+        .None => .None,
+    }
+    let facts_opt: Option<xb_blocks.ObuFacts> = match srv.block_registry {
+        .Some(reg) => .Some(xb_blocks.ObuFacts.from_registry(
+            reg,
+            tags_view,
+            items_view,
+            .Some(srv.stage7.loot_reg),
+        )),
+        .None => .None,
+    }
+    let .Some(facts) = move facts_opt else { return false }
+    let seed = srv.level_dat.seed ^ 0x4F42554C49564500i64 ^ srv.active_dim.to_i64()
+    let lvl = xb_blocks.obu_live_level_new(
+        seed,
+        s6_live_dim_name(srv.active_dim),
+        srv.stage7.weather.raining,
+        srv.stage7.weather.thundering,
+        srv.tick.to_i64(),
+    )
+    xb_blocks.obu_live_set_fire_env(mut lvl, s6_live_env(srv), false, true)
+    srv.stage6.obu_facts = .Some(move facts)
+    srv.stage6.obu_level = .Some(move lvl)
+    srv.stage6.obu_ready = true
+    true
+}
+
+priv fn s6_item_name_by_id(srv: ServerState, item_id: u32) -> str {
+    if srv.item_registry is .Some(ireg) {
+        if ireg.by_id(item_id) is .Some(rec) {
+            return rec.name.clone()
+        }
+    }
+    ""
+}
+
+priv fn s6_push_live_slot(
+    srv: ServerState,
+    slot: u32,
+    st: xb_menu.ItemStack,
+    mut out: Vec<(u32, str, i32)>,
+) {
+    if xb_menu.is_empty(st) {
+        return
+    }
+    let name = s6_item_name_by_id(srv, st.item_id)
+    if !name.is_empty() && name != "minecraft:air" {
+        out.push((slot, name, st.count.to_i32()))
+    }
+}
+
+priv fn s6_collect_be_slots(srv: ServerState, pos: xb_math.BlockPos) -> Vec<(u32, str, i32)> {
+    let out: Vec<(u32, str, i32)> = []
+    let .Some(be) = srv.stage6.block_entities.get_view(pos) else { return out }
+    match be {
+        .Chest(c) | .Barrel(c) | .ShulkerBox(c) => {
+            for i in 0..c.slots.len() {
+                s6_push_live_slot(srv, i.to_u32(), c.slots[i], mut out)
+            }
+        },
+        .Hopper(h) => {
+            for i in 0..h.slots.len() {
+                s6_push_live_slot(srv, i.to_u32(), h.slots[i], mut out)
+            }
+        },
+        .Furnace(f) => {
+            s6_push_live_slot(srv, 0u32, f.input, mut out)
+            s6_push_live_slot(srv, 1u32, f.fuel, mut out)
+            s6_push_live_slot(srv, 2u32, f.output, mut out)
+        },
+        .Dispenser(d) | .Dropper(d) => {
+            for i in 0..d.slots.len() {
+                s6_push_live_slot(srv, i.to_u32(), d.slots[i], mut out)
+            }
+        },
+        .Crafter(cr) => {
+            for i in 0..cr.slots.len() {
+                s6_push_live_slot(srv, i.to_u32(), cr.slots[i], mut out)
+            }
+        },
+        .DecoratedPot(dp) => {
+            s6_push_live_slot(srv, 0u32, dp.item, mut out)
+        },
+        .Lectern(le) => {
+            s6_push_live_slot(srv, 0u32, le.book, mut out)
+        },
+        .Jukebox(jb) => {
+            s6_push_live_slot(srv, 0u32, jb.record_item, mut out)
+        },
+        .BrewingStand(bs) => {
+            for i in 0..bs.bottles.len() {
+                s6_push_live_slot(srv, i.to_u32(), bs.bottles[i], mut out)
+            }
+            s6_push_live_slot(srv, 3u32, bs.ingredient, mut out)
+            s6_push_live_slot(srv, 4u32, bs.blaze_powder, mut out)
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn s6_live_sync_container(mut srv: ServerState, pos: xb_math.BlockPos) {
+    if !srv.stage6.obu_ready {
+        return
+    }
+    let slots = s6_collect_be_slots(srv, pos)
+    if std.mem.replace(mut srv.stage6.obu_level, .None) is .Some(lvl) {
+        if slots.is_empty() {
+            xb_blocks.obu_live_clear_container(mut lvl, pos)
+        } else {
+            xb_blocks.obu_live_set_container(mut lvl, pos, slots.view_of())
+        }
+        srv.stage6.obu_level = .Some(move lvl)
+    }
+}
+
+priv fn s6_live_game_event_id(name: str) -> u8 {
+    match name {
+        "minecraft:block_destroy" => GE_BLOCK_DESTROY,
+        "minecraft:block_activate" => GE_BLOCK_ACTIVATE,
+        "minecraft:block_deactivate" => GE_BLOCK_DEACTIVATE,
+        "minecraft:block_open" => GE_BLOCK_OPEN,
+        "minecraft:block_close" => GE_BLOCK_CLOSE,
+        "minecraft:prime_fuse" => GE_PRIME_FUSE,
+        "minecraft:note_block_play" => GE_NOTE_BLOCK_PLAY,
+        "minecraft:block_change" => GE_BLOCK_CHANGE,
+        "minecraft:block_place" => GE_BLOCK_PLACE,
+        "minecraft:block_attach" => GE_BLOCK_ATTACH,
+        "minecraft:block_detach" => GE_BLOCK_DETACH,
+        _ => 0u8,
+    }
+}
+
+priv fn s6_live_moving_push_to_redstone(p: xb_blocks.ObuLiveMovingPush) -> xb_redstone.MovingPush {
+    let dir = xb_math.Direction.from_index(p.direction.to_u8()) ?? xb_math.Direction.North
+    xb_redstone.MovingPush {
+        pos: p.pos,
+        moved: p.moved_state,
+        direction: dir,
+        extending: p.extending,
+        source: p.source,
+        progress: p.progress,
+        new_progress: p.new_progress,
+    }
+}
+
+priv fn s6_live_be_sync(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    new_state: u32,
+) needs { xb_net.NetTransport } {
+    let cur_tick = srv.tick
+    if srv.stage6.use_real_registry_ids {
+        let new_fs = srv.stage6.fluids.table.fluid_of(new_state)
+        let old_fs = srv.stage6.fluids.table.fluid_of(old_state)
+        s6_arm_coral(mut srv, pos)
+        if !old_fs.is_empty() && new_fs.is_empty() {
+            for i in 0..6u64 {
+                s6_arm_coral(mut srv, pos.offset_dir(xb_blocks.update_shape_order_at(i), 1))
+            }
+        }
+    }
+    if s6_state_name_is(srv, new_state, "minecraft:frosted_ice") {
+        let pkey = pos.pack_long()
+        if srv.stage6.frosted_ice_due.lookup(pkey) is .None {
+            let rng = srv.stage6.random_tick_rng
+            let delay = 60u64 + rng.next_int_bounded(61).to_u64()
+            srv.stage6.random_tick_rng = rng
+            let _ = srv.stage6.frosted_ice_due.insert(pkey, cur_tick + delay)
+        }
+    } else if srv.stage6.frosted_ice_due.lookup(pos.pack_long()) is .Some(_) {
+        let _ = srv.stage6.frosted_ice_due.remove(pos.pack_long())
+    }
+    let new_name = s6_block_name_for_state(srv, new_state)
+    let old_name_m = s6_block_name_for_state(srv, old_state)
+    if old_name_m != new_name {
+        if old_name_m == "minecraft:beacon" {
+            broadcast_sound(mut srv, "minecraft:block.beacon.deactivate", xb_proto.SOUND_SRC_BLOCKS, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, 1.0f32, 1.0f32, .None)
+        }
+        menu_block_disappeared(mut srv, pos, old_name_m)
+    }
+    let be_name = s6_be_registry_name(new_name)
+    let existing_be_name: str = match srv.stage6.block_entities.get_view(pos) {
+        .Some(be) => be.registry_name(),
+        .None => "",
+    }
+    if !existing_be_name.is_empty() && (be_name.is_empty() || existing_be_name != be_name) {
+        let pkey = pos.pack_long()
+        if srv.stage6.block_entities.remove(pos) is .Some(removed) {
+            if !srv.stage6.silent_replace {
+                s6_drop_be_contents(mut srv, pos, old_state, move removed)
+            }
+        }
+        let _ = srv.stage6.last_comp_signals.remove(pkey)
+        let _ = srv.stage6.redstone.comparator_overrides.remove(pkey)
+        stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    } else if !be_name.is_empty() && existing_be_name.is_empty() {
+        if s6_create_block_entity(mut srv, pos, new_name, new_state) {
+            stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+        }
+    }
+    if new_name == "minecraft:chest" || new_name == "minecraft:trapped_chest" {
+        if s6_chest_double_pair(srv, pos, new_state) is .Some((px, pz, _)) {
+            stage6_broadcast_be_at(mut srv, pos)
+            let partner = xb_math.BlockPos.new(px, pos.y, pz)
+            let pst = srv.world.get_block(partner)
+            if s6_chest_double_pair(srv, partner, pst).is_some() {
+                stage6_broadcast_be_at(mut srv, partner)
+            }
+        }
+    }
+    if new_name.contains("sign") || new_name == "minecraft:chiseled_bookshelf"
+        || new_name == "minecraft:decorated_pot" || new_name.contains("banner") || new_name.contains("head")
+        || new_name.contains("skull") || new_name.contains("campfire") || new_name == "minecraft:conduit"
+        || new_name.contains("spawner") || new_name == "minecraft:vault" || new_name == "minecraft:end_gateway"
+        || new_name == "minecraft:jigsaw" || new_name == "minecraft:structure_block"
+        || new_name == "minecraft:brushable_block" || new_name == "minecraft:creaking_heart"
+        || new_name == "minecraft:shelf" || new_name.ends_with("_shelf")
+        || new_name.contains("copper_golem_statue") || new_name.contains("test_block")
+        || new_name == "minecraft:beehive" || new_name == "minecraft:bee_nest" || new_name == "minecraft:bell"
+    {
+        stage6_broadcast_be_at(mut srv, pos)
+    }
+}
+
+priv fn s6_live_reapply_overrides(
+    mut lvl: xb_blocks.ObuLevel,
+    facts: xb_blocks.ObuFacts,
+    overrides: Map<i64, u8>,
+) {
+    if overrides.is_empty() {
+        return
+    }
+    let keys = overrides.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let sig = overrides.lookup(k) ?? 0u8
+        if sig > 0u8 {
+            xb_blocks.obu_live_apply_override_signal(
+                mut lvl,
+                facts,
+                xb_math.BlockPos.unpack_long(k),
+                sig.to_i32(),
+            )
+        }
+    }
+}
+
+priv fn s6_live_flush_deltas_full(
+    mut srv: ServerState,
+    move changes: Vec<(xb_math.BlockPos, u32, u32)>,
+    move events: Vec<xb_blocks.ObuLiveEvent>,
+    move fire_events: Vec<xb_blocks.ObuFireEvent>,
+    move drop_events: Vec<xb_blocks.ObuDropOutcome>,
+    move block_events: Vec<xb_blocks.ObuLiveBlockEvent>,
+    move pushes: Vec<xb_blocks.ObuLiveMovingPush>,
+) needs { xb_net.NetTransport } {
+    if changes.is_empty()
+        && events.is_empty()
+        && fire_events.is_empty()
+        && drop_events.is_empty()
+        && block_events.is_empty()
+        && pushes.is_empty()
+    {
+        return
+    }
+    srv.stage6.live_flush_depth += 1u32
+    let rang_bells: Vec<i64> = []
+    for i in 0..changes.len() {
+        let (pos, old_state, new_state) = changes[i]
+        stage6_update_light_for_change(mut srv, pos, old_state, new_state)
+        stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+        srv.stage6.block_updates_pending = true
+        s6_live_be_sync(mut srv, pos, old_state, new_state)
+        s6_track_block_change_core(mut srv, pos, old_state, new_state, false)
+        if s6_state_name_is(srv, new_state, "minecraft:bell")
+            && !s6_prop_bool(srv, old_state, "powered")
+            && s6_prop_bool(srv, new_state, "powered")
+        {
+            rang_bells.push(pos.pack_long())
+        }
+    }
+    for i in 0..rang_bells.len() {
+        s6_bell_ring(mut srv, xb_math.BlockPos.unpack_long(rang_bells[i]), srv.tick)
+    }
+    for i in 0..block_events.len() {
+        let bev = block_events[i]
+        if bev.block_name == "minecraft:bell"
+            && bev.b0 == 1u8
+            && srv.stage6.bell_resonations.contains(bev.pos.pack_long())
+        {
+            continue
+        }
+        let bid = srv.stage6.blocks.block_id_of_name(bev.block_name)
+        s6_broadcast_block_event(mut srv, xb_redstone.BlockEvent {
+            pos: bev.pos,
+            block_id: bid,
+            b0: bev.b0,
+            b1: bev.b1,
+        })
+    }
+    for i in 0..events.len() {
+        match events[i] {
+            .LevelEvent { event, pos, data } => {
+                broadcast_level_event(mut srv, event, pos, data, false, .None)
+                if event == 1001 {
+                    let st = srv.world.get_block(pos)
+                    let bname = s6_block_name_for_state(srv, st)
+                    if bname == "minecraft:dispenser" || bname == "minecraft:dropper" {
+                        let is_dropper = bname == "minecraft:dropper"
+                        let facing = match s6_prop_value(srv, st, "facing") {
+                            .Some(f) => match f {
+                                "down" => xb_math.Direction.Down,
+                                "up" => xb_math.Direction.Up,
+                                "south" => xb_math.Direction.South,
+                                "west" => xb_math.Direction.West,
+                                "east" => xb_math.Direction.East,
+                                _ => xb_math.Direction.North,
+                            },
+                            .None => xb_math.Direction.North,
+                        }
+                        s6_dispense_from(mut srv, pos, is_dropper, facing)
+                        s6_live_sync_container(mut srv, pos)
+                        if is_dropper {
+                            s6_live_sync_container(mut srv, pos.offset_dir(facing, 1))
+                        }
+                    }
+                } else if event == 1050 {
+                    let st = srv.world.get_block(pos)
+                    if s6_state_name_is(srv, st, "minecraft:crafter") {
+                        s6_crafter_dispense_from(mut srv, pos)
+                        s6_live_sync_container(mut srv, pos)
+                        let front = match s6_prop_value(srv, st, "orientation") {
+                            .Some(o) => s6_orientation_front(o),
+                            .None => xb_math.Direction.North,
+                        }
+                        s6_live_sync_container(mut srv, pos.offset_dir(front, 1))
+                    }
+                }
+            },
+            .Sound { pos, name } => {
+                if name == "minecraft:block.bell.use" && !rang_bells.is_empty() {
+                    let pkey = pos.pack_long()
+                    let dup = for bi in 0..rang_bells.len() {
+                        if rang_bells[bi] == pkey {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if dup {
+                        continue
+                    }
+                }
+                let (vol, pitch): (f32, f32) = if name == "minecraft:block.piston.extend"
+                    || name == "minecraft:block.piston.contract"
+                {
+                    (0.5f32, 0.6f32)
+                } else {
+                    (1.0f32, 1.0f32)
+                }
+                broadcast_sound(
+                    mut srv,
+                    name,
+                    xb_proto.SOUND_SRC_BLOCKS,
+                    pos.x.to_f64() + 0.5,
+                    pos.y.to_f64() + 0.5,
+                    pos.z.to_f64() + 0.5,
+                    vol,
+                    pitch,
+                    .None,
+                )
+            },
+            .GameEvent { pos, name } => {
+                let gid = s6_live_game_event_id(name)
+                if gid != 0u8 {
+                    game_event_dispatch(
+                        mut srv,
+                        srv.active_dim,
+                        gid,
+                        pos.x.to_f64() + 0.5,
+                        pos.y.to_f64() + 0.5,
+                        pos.z.to_f64() + 0.5,
+                        0,
+                    )
+                }
+            },
+            .SpawnEntity { pos, name, state } => {
+                if name == "minecraft:item" {
+                    continue
+                }
+                if name == "minecraft:tnt" {
+                    let dup = for fi in 0..fire_events.len() {
+                        if fire_events[fi] is .PrimeTnt { x, y, z, .. } {
+                            if x == pos.x && y == pos.y && z == pos.z {
+                                break true
+                            }
+                        }
+                    } else {
+                        false
+                    }
+                    if !dup {
+                        let nbt = xb_nbt.NbtCompound.new()
+                        nbt.put_int("fuse", 80)
+                        let _ = s8_summon_extra(
+                            mut srv,
+                            "minecraft:tnt",
+                            pos.x.to_f64() + 0.5,
+                            pos.y.to_f64(),
+                            pos.z.to_f64() + 0.5,
+                            .Some(move nbt),
+                        )
+                    }
+                } else if name == "minecraft:falling_block" {
+                    if state != 0u32 {
+                        let fx = pos.x.to_f64() + 0.5
+                        let fy = pos.y.to_f64()
+                        let fz = pos.z.to_f64() + 0.5
+                        let dup = for bi in 0..srv.stage6.falling_blocks.len() {
+                            let fb = srv.stage6.falling_blocks[bi]
+                            if fb.alive && fb.fall_ticks == 0u32 && fb.pos_x == fx && fb.pos_y == fy && fb.pos_z == fz {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !dup {
+                            srv.stage6.falling_blocks.push(xb_blocks.FallingBlockEntity {
+                                pos_x: fx,
+                                pos_y: fy,
+                                pos_z: fz,
+                                vy: 0.0,
+                                state_id: state,
+                                start_y: fy,
+                                fall_ticks: 0u32,
+                                hurt_entities: xb_blocks.falling_block_hurts_entities(srv.stage6.blocks.meta(state).kind),
+                                alive: true,
+                            })
+                        }
+                    }
+                } else if name == "minecraft:turtle" {
+                    s6_rt_spawn_mob_at(
+                        mut srv,
+                        "minecraft:turtle",
+                        pos.x.to_f64() + 0.5,
+                        pos.y.to_f64(),
+                        pos.z.to_f64() + 0.5,
+                        .Breeding,
+                    )
+                } else if name == "minecraft:zombified_piglin" {
+                    if srv.stage7.gamerules.do_mob_spawning && srv.stage7.gamerules.spawn_monsters
+                        && srv.stage8.difficulty > 0u8 && srv.active_dim == 0u8
+                    {
+                        s6_rt_spawn_mob_at(
+                            mut srv,
+                            "minecraft:zombified_piglin",
+                            pos.x.to_f64() + 0.5,
+                            pos.y.to_f64(),
+                            pos.z.to_f64() + 0.5,
+                            .Natural,
+                        )
+                    }
+                }
+            },
+        }
+    }
+    for i in 0..fire_events.len() {
+        match fire_events[i] {
+            .ScheduleFireTick { .. } => {},
+            .PrimeTnt { x, y, z, launch_angle } => {
+                let _ = launch_angle
+                let nbt = xb_nbt.NbtCompound.new()
+                nbt.put_int("fuse", 80)
+                let _ = s8_summon_extra(
+                    mut srv,
+                    "minecraft:tnt",
+                    x.to_f64() + 0.5,
+                    y.to_f64(),
+                    z.to_f64() + 0.5,
+                    .Some(move nbt),
+                )
+            },
+            .Sound { x, y, z, name } => {
+                broadcast_sound(
+                    mut srv,
+                    name,
+                    xb_proto.SOUND_SRC_BLOCKS,
+                    x.to_f64() + 0.5,
+                    y.to_f64() + 0.5,
+                    z.to_f64() + 0.5,
+                    1.0f32,
+                    1.0f32,
+                    .None,
+                )
+            },
+            .GameEvent { x, y, z, name } => {
+                let gid = s6_live_game_event_id(name)
+                if gid != 0u8 {
+                    game_event_dispatch(
+                        mut srv,
+                        srv.active_dim,
+                        gid,
+                        x.to_f64() + 0.5,
+                        y.to_f64() + 0.5,
+                        z.to_f64() + 0.5,
+                        0,
+                    )
+                }
+            },
+        }
+    }
+    for i in 0..drop_events.len() {
+        match drop_events[i] {
+            .LootRoll { .. } => {},
+            .ItemEntity(ev) => {
+                if srv.stage7.gamerules.do_tile_drops && ev.count > 0i32 {
+                    if srv.item_registry is .Some(ireg) {
+                        if ireg.by_name(ev.item_name) is .Some(rec) {
+                            let max_st: u8 = if rec.max_stack_size == 0u8 { 64u8 } else { rec.max_stack_size }
+                            let rem = ev.count
+                            while rem > 0i32 {
+                                let take = if rem > max_st.to_i32() { max_st.to_i32() } else { rem }
+                                rem -= take
+                                s6_drop_stack(
+                                    mut srv,
+                                    xb_math.BlockPos.new(ev.x, ev.y, ev.z),
+                                    xb_menu.ItemStack.new(rec.id, take.to_u8(), max_st),
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    for i in 0..pushes.len() {
+        s6_push_moving_piston_entities(mut srv, s6_live_moving_push_to_redstone(pushes[i]))
+    }
+    srv.stage6.live_flush_depth -= 1u32
+}
+
+/// Runs the verified `ObuLevel` post-write mutation pipeline on `srv.world` by move (zero copy).
+pub fn s6_live_on_block_mutated(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    new_state: u32,
+) needs { xb_net.NetTransport } {
+    if old_state == new_state || !s6_live_ensure(mut srv) {
+        return
+    }
+    let .Some(facts) = std.mem.replace(mut srv.stage6.obu_facts, .None) else { return }
+    let .Some(lvl) = std.mem.replace(mut srv.stage6.obu_level, .None) else {
+        srv.stage6.obu_facts = .Some(move facts)
+        return
+    }
+    let env = s6_live_env(srv)
+    let world_in = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
+    xb_blocks.obu_live_swap_in_world(mut lvl, move world_in)
+    xb_blocks.obu_live_sync_env(
+        mut lvl,
+        s6_live_dim_name(srv.active_dim),
+        srv.tick.to_i64(),
+        srv.stage7.weather.raining,
+        srv.stage7.weather.thundering,
+    )
+    xb_blocks.obu_live_set_fire_env(mut lvl, env, false, true)
+    xb_blocks.obu_live_on_block_mutated(mut lvl, facts, pos, old_state, new_state, 3u32)
+    if s6_state_name_is(srv, new_state, "minecraft:observer")
+        && !s6_state_name_is(srv, old_state, "minecraft:observer")
+    {
+        xb_blocks.obu_live_schedule_observer_placed(mut lvl, facts, pos)
+    }
+    s6_live_reapply_overrides(mut lvl, facts, srv.stage6.redstone.comparator_overrides)
+    xb_blocks.obu_live_sync_comparator_outputs(
+        lvl,
+        mut srv.stage6.redstone.comparator_outputs,
+    )
+    let world_out = xb_blocks.obu_live_swap_out_world(mut lvl)
+    srv.world = move world_out
+    let changes = xb_blocks.obu_live_take_changes(mut lvl)
+    let events = xb_blocks.obu_live_take_events(mut lvl)
+    let fire_events = xb_blocks.obu_live_take_fire_events(mut lvl)
+    let drop_events = xb_blocks.obu_live_take_drop_events(mut lvl)
+    srv.stage6.obu_facts = .Some(move facts)
+    srv.stage6.obu_level = .Some(move lvl)
+    s6_live_flush_deltas_full(
+        mut srv,
+        move changes,
+        move events,
+        move fire_events,
+        move drop_events,
+        [],
+        [],
+    )
+}
+
+/// Runs one tick of scheduled block/fluid ticks, block events, and moving pistons through
+/// the verified `ObuLevel` core on `srv.world` by move (zero copy, zero-alloc when idle).
+pub fn s6_live_step_tick(
+    mut srv: ServerState,
+    cur_tick: u64,
+) needs { xb_net.NetTransport } {
+    if !s6_live_ensure(mut srv) {
+        return
+    }
+    let .Some(facts) = std.mem.replace(mut srv.stage6.obu_facts, .None) else { return }
+    let .Some(lvl) = std.mem.replace(mut srv.stage6.obu_level, .None) else {
+        srv.stage6.obu_facts = .Some(move facts)
+        return
+    }
+    if !xb_blocks.obu_live_has_pending_work(lvl) {
+        srv.stage6.obu_facts = .Some(move facts)
+        srv.stage6.obu_level = .Some(move lvl)
+        return
+    }
+    let env = s6_live_env(srv)
+    let world_in = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
+    xb_blocks.obu_live_swap_in_world(mut lvl, move world_in)
+    xb_blocks.obu_live_sync_env(
+        mut lvl,
+        s6_live_dim_name(srv.active_dim),
+        cur_tick.to_i64(),
+        srv.stage7.weather.raining,
+        srv.stage7.weather.thundering,
+    )
+    xb_blocks.obu_live_set_fire_env(mut lvl, env, false, true)
+    let (block_events, pushes) = xb_blocks.obu_live_step_tick(mut lvl, facts, cur_tick.to_i64())
+    let had_delta = !lvl.changes.is_empty()
+        || !lvl.live_events.is_empty()
+        || !lvl.fire_events.is_empty()
+        || !lvl.drop_events.is_empty()
+        || !block_events.is_empty()
+        || !pushes.is_empty()
+    if had_delta {
+        s6_live_reapply_overrides(mut lvl, facts, srv.stage6.redstone.comparator_overrides)
+        xb_blocks.obu_live_sync_comparator_outputs(
+            lvl,
+            mut srv.stage6.redstone.comparator_outputs,
+        )
+    }
+    let world_out = xb_blocks.obu_live_swap_out_world(mut lvl)
+    srv.world = move world_out
+    if !had_delta {
+        srv.stage6.obu_facts = .Some(move facts)
+        srv.stage6.obu_level = .Some(move lvl)
+        return
+    }
+    let changes = xb_blocks.obu_live_take_changes(mut lvl)
+    let events = xb_blocks.obu_live_take_events(mut lvl)
+    let fire_events = xb_blocks.obu_live_take_fire_events(mut lvl)
+    let drop_events = xb_blocks.obu_live_take_drop_events(mut lvl)
+    srv.stage6.obu_facts = .Some(move facts)
+    srv.stage6.obu_level = .Some(move lvl)
+    s6_live_flush_deltas_full(
+        mut srv,
+        move changes,
+        move events,
+        move fire_events,
+        move drop_events,
+        move block_events,
+        move pushes,
+    )
+}
+
+/// Runs random ticks across all active `(chunk, section_mask)` pairs in a single `WorldMap` move swap.
+priv fn s6_live_run_random_ticks(
+    mut srv: ServerState,
+    work: [(xb_math.ChunkPos, u64)],
+    speed: u32,
+) needs { xb_net.NetTransport } {
+    if work.is_empty() || speed == 0u32 || !s6_live_ensure(mut srv) {
+        return
+    }
+    let env = s6_live_env(srv)
+    let .Some(facts) = std.mem.replace(mut srv.stage6.obu_facts, .None) else { return }
+    let .Some(lvl) = std.mem.replace(mut srv.stage6.obu_level, .None) else {
+        srv.stage6.obu_facts = .Some(move facts)
+        return
+    }
+    let world_in = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
+    xb_blocks.obu_live_swap_in_world(mut lvl, move world_in)
+    xb_blocks.obu_live_sync_env(
+        mut lvl,
+        s6_live_dim_name(srv.active_dim),
+        srv.tick.to_i64(),
+        srv.stage7.weather.raining,
+        srv.stage7.weather.thundering,
+    )
+    let saved_fire_env = lvl.fire_env
+    xb_blocks.obu_live_set_fire_env(mut lvl, env, false, true)
+    for wi in 0..work.len() {
+        let (cpos, mask) = work[wi]
+        if mask == 0u64 {
+            continue
+        }
+        let (need_light, rem_mask, cur_si, cur_rem) = xb_blocks.obu_live_chunk_random_ticks_lazy(mut lvl, facts, cpos, mask, speed)
+        if need_light {
+            let light_view: Option<view xb_world_core.ChunkLightData> = srv.light.get_chunk_light(cpos)
+            xb_blocks.obu_live_chunk_random_ticks_resume(mut lvl, facts, cpos, rem_mask, cur_si, cur_rem, speed, light_view)
+        }
+    }
+    lvl.fire_env = saved_fire_env
+    let had_delta = !lvl.changes.is_empty()
+        || !lvl.live_events.is_empty()
+        || !lvl.fire_events.is_empty()
+        || !lvl.drop_events.is_empty()
+    if had_delta {
+        s6_live_reapply_overrides(mut lvl, facts, srv.stage6.redstone.comparator_overrides)
+        xb_blocks.obu_live_sync_comparator_outputs(
+            lvl,
+            mut srv.stage6.redstone.comparator_outputs,
+        )
+    }
+    let world_out = xb_blocks.obu_live_swap_out_world(mut lvl)
+    srv.world = move world_out
+    if !had_delta {
+        srv.stage6.obu_facts = .Some(move facts)
+        srv.stage6.obu_level = .Some(move lvl)
+        return
+    }
+    let changes = xb_blocks.obu_live_take_changes(mut lvl)
+    let events = xb_blocks.obu_live_take_events(mut lvl)
+    let fire_events = xb_blocks.obu_live_take_fire_events(mut lvl)
+    let drop_events = xb_blocks.obu_live_take_drop_events(mut lvl)
+    srv.stage6.obu_facts = .Some(move facts)
+    srv.stage6.obu_level = .Some(move lvl)
+    s6_live_flush_deltas_full(
+        mut srv,
+        move changes,
+        move events,
+        move fire_events,
+        move drop_events,
+        [],
+        [],
+    )
+}
+
+/// Evaluates redstone lock state for all hoppers in a single `WorldMap` move swap.
+priv fn s6_live_eval_hopper_locks(
+    mut srv: ServerState,
+    hopper_keys: [i64],
+    cur_tick: u64,
+    mut out_locks: Map<i64, bool>,
+) {
+    if hopper_keys.is_empty() || !s6_live_ensure(mut srv) {
+        return
+    }
+    let .Some(facts) = std.mem.replace(mut srv.stage6.obu_facts, .None) else { return }
+    let .Some(lvl) = std.mem.replace(mut srv.stage6.obu_level, .None) else {
+        srv.stage6.obu_facts = .Some(move facts)
+        return
+    }
+    let world_in = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
+    xb_blocks.obu_live_swap_in_world(mut lvl, move world_in)
+    xb_blocks.obu_live_sync_env(
+        mut lvl,
+        s6_live_dim_name(srv.active_dim),
+        cur_tick.to_i64(),
+        srv.stage7.weather.raining,
+        srv.stage7.weather.thundering,
+    )
+    for i in 0..hopper_keys.len() {
+        let pkey = hopper_keys[i]
+        let pos = xb_math.BlockPos.unpack_long(pkey)
+        out_locks.insert(pkey, xb_blocks.obu_live_has_neighbor_signal(lvl, facts, pos))
+    }
+    let world_out = xb_blocks.obu_live_swap_out_world(mut lvl)
+    srv.world = move world_out
+    srv.stage6.obu_facts = .Some(move facts)
+    srv.stage6.obu_level = .Some(move lvl)
+}
+

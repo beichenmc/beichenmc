@@ -1,0 +1,682 @@
+/// Recipe-book state, display table construction, and recipe-advancement
+/// inventory unlock rules for `xb_menu`.
+namespace xb_menu
+
+/// One `RecipeDisplayEntry` in `RecipeManager.allDisplays`, sorted by recipe id.
+pub struct RecipeDisplayRef {
+    pub recipe_id: str,
+    /// 0 shapeless, 1 shaped, 2 furnace, 3 stonecutter, 4 smithing.
+    pub kind: u8,
+    /// Cooking kind for `kind == 2`: 0 smelting, 1 blasting, 2 smoking, 3 campfire.
+    pub cook_kind: u8,
+    /// Index into the recipe-book table for `kind`.
+    pub idx: u32,
+    pub category: str,
+    /// Sequential recipe group id (`-1` = no group).
+    pub group_id: i32,
+    pub show_notification: bool,
+    /// Sub-display index for recipes that emit several displays (transmute counts).
+    pub sub: u8,
+}
+
+/// Per-player recipe book: known recipes, highlighted (`toBeDisplayed`) recipes,
+/// and the four book GUI/filter setting pairs.
+pub struct PlayerRecipeBook {
+    pub known: Map<str, bool>,
+    pub highlight: Map<str, bool>,
+    pub crafting_open: bool,
+    pub crafting_filtering: bool,
+    pub furnace_open: bool,
+    pub furnace_filtering: bool,
+    pub blasting_open: bool,
+    pub blasting_filtering: bool,
+    pub smoker_open: bool,
+    pub smoker_filtering: bool,
+    /// Inventory `state_id` last checked for recipe-advancement unlocks.
+    pub last_inv_state: i32,
+    /// Newly unlocked recipe ids awaiting the `recipe_unlocked` advancement trigger.
+    pub pending: Vec<str>,
+    /// Crafted/smelted recipe ids awaiting the `recipe_crafted` advancement trigger.
+    pub pending_crafted: Vec<str>,
+}
+
+pub fn PlayerRecipeBook.new() -> PlayerRecipeBook {
+    PlayerRecipeBook {
+        known: Map.new(),
+        highlight: Map.new(),
+        crafting_open: false,
+        crafting_filtering: false,
+        furnace_open: false,
+        furnace_filtering: false,
+        blasting_open: false,
+        blasting_filtering: false,
+        smoker_open: false,
+        smoker_filtering: false,
+        last_inv_state: -1i32,
+        pending: [],
+        pending_crafted: [],
+    }
+}
+
+pub fn PlayerRecipeBook.knows(rb: PlayerRecipeBook, id: str) -> bool {
+    rb.known.lookup(id) ?? false
+}
+
+pub fn PlayerRecipeBook.to_nbt(rb: PlayerRecipeBook) -> xb_nbt.NbtCompound {
+    let comp = xb_nbt.NbtCompound.new()
+    let recipes = xb_nbt.NbtList.with_capacity(rb.known.len())
+    let keys = rb.known.keys_view()
+    for i in 0..keys.len() {
+        if rb.known.lookup(keys[i]) ?? false {
+            recipes.push(xb_nbt.NbtTag.String(keys[i].clone()))
+        }
+    }
+    comp.put_list("recipes", move recipes)
+    let shown = xb_nbt.NbtList.with_capacity(rb.highlight.len())
+    let hkeys = rb.highlight.keys_view()
+    for i in 0..hkeys.len() {
+        if rb.highlight.lookup(hkeys[i]) ?? false {
+            shown.push(xb_nbt.NbtTag.String(hkeys[i].clone()))
+        }
+    }
+    comp.put_list("toBeDisplayed", move shown)
+    if rb.crafting_open {
+        comp.put_byte("isGuiOpen", 1i8)
+    }
+    if rb.crafting_filtering {
+        comp.put_byte("isFilteringCraftable", 1i8)
+    }
+    if rb.furnace_open {
+        comp.put_byte("isFurnaceGuiOpen", 1i8)
+    }
+    if rb.furnace_filtering {
+        comp.put_byte("isFurnaceFilteringCraftable", 1i8)
+    }
+    if rb.blasting_open {
+        comp.put_byte("isBlastingFurnaceGuiOpen", 1i8)
+    }
+    if rb.blasting_filtering {
+        comp.put_byte("isBlastingFurnaceFilteringCraftable", 1i8)
+    }
+    if rb.smoker_open {
+        comp.put_byte("isSmokerGuiOpen", 1i8)
+    }
+    if rb.smoker_filtering {
+        comp.put_byte("isSmokerFilteringCraftable", 1i8)
+    }
+    comp
+}
+
+pub fn PlayerRecipeBook.from_nbt(comp: xb_nbt.NbtCompound) -> PlayerRecipeBook {
+    let rb = PlayerRecipeBook.new()
+    if comp.get_list("recipes") is .Some(list) {
+        for i in 0..list.len() {
+            if list.get_str(i) is .Some(id) {
+                if !id.is_empty() {
+                    rb.known.insert(id, true)
+                }
+            }
+        }
+    }
+    if comp.get_list("toBeDisplayed") is .Some(list) {
+        for i in 0..list.len() {
+            if list.get_str(i) is .Some(id) {
+                if !id.is_empty() && (rb.known.lookup(id) ?? false) {
+                    rb.highlight.insert(id, true)
+                }
+            }
+        }
+    }
+    rb.crafting_open = comp.get_bool("isGuiOpen") ?? false
+    rb.crafting_filtering = comp.get_bool("isFilteringCraftable") ?? false
+    rb.furnace_open = comp.get_bool("isFurnaceGuiOpen") ?? false
+    rb.furnace_filtering = comp.get_bool("isFurnaceFilteringCraftable") ?? false
+    rb.blasting_open = comp.get_bool("isBlastingFurnaceGuiOpen") ?? false
+    rb.blasting_filtering = comp.get_bool("isBlastingFurnaceFilteringCraftable") ?? false
+    rb.smoker_open = comp.get_bool("isSmokerGuiOpen") ?? false
+    rb.smoker_filtering = comp.get_bool("isSmokerFilteringCraftable") ?? false
+    rb
+}
+
+struct RbRawDisplay {
+    pub recipe_id: str,
+    pub kind: u8,
+    pub cook_kind: u8,
+    pub idx: u32,
+    pub category: str,
+    pub group: str,
+    pub show_notification: bool,
+    pub sub: u8,
+}
+
+priv fn rb_meta_category(book: RecipeBook, id: str) -> str {
+    if book.meta.get_view(id) is .Some(m) {
+        if !m.category.is_empty() {
+            return m.category.clone()
+        }
+    }
+    "misc"
+}
+
+priv fn rb_meta_group(book: RecipeBook, id: str) -> str {
+    if book.meta.get_view(id) is .Some(m) {
+        return m.group.clone()
+    }
+    ""
+}
+
+priv fn rb_meta_show(book: RecipeBook, id: str) -> bool {
+    if book.meta.get_view(id) is .Some(m) {
+        return m.show_notification
+    }
+    true
+}
+
+priv fn rb_cooking_category(cook_kind: u8, cat: str) -> str {
+    if cook_kind == 0u8 {
+        if cat == "blocks" {
+            return "furnace_blocks"
+        }
+        if cat == "food" {
+            return "furnace_food"
+        }
+        return "furnace_misc"
+    }
+    if cook_kind == 1u8 {
+        if cat == "blocks" {
+            return "blast_furnace_blocks"
+        }
+        return "blast_furnace_misc"
+    }
+    if cook_kind == 2u8 {
+        return "smoker_food"
+    }
+    "campfire"
+}
+
+priv fn rb_raw_cmp(a: RbRawDisplay, b: RbRawDisplay) -> Ordering {
+    if a.recipe_id < b.recipe_id {
+        return Ordering.Less
+    }
+    if a.recipe_id > b.recipe_id {
+        return Ordering.Greater
+    }
+    if a.kind < b.kind {
+        return Ordering.Less
+    }
+    if a.kind > b.kind {
+        return Ordering.Greater
+    }
+    if a.idx < b.idx {
+        return Ordering.Less
+    }
+    if a.idx > b.idx {
+        return Ordering.Greater
+    }
+    if a.sub < b.sub {
+        return Ordering.Less
+    }
+    if a.sub > b.sub {
+        return Ordering.Greater
+    }
+    Ordering.Equal
+}
+
+/// Builds the sorted display table, group ids, and recipe->display index.
+pub fn rb_build_displays(mut book: RecipeBook) {
+    let raw: Vec<RbRawDisplay> = Vec.with_capacity(2500)
+    for i in 0..book.shaped.len() {
+        let id = book.shaped[i].id.clone()
+        raw.push(RbRawDisplay {
+            recipe_id: id.clone(),
+            kind: 1u8,
+            cook_kind: 0u8,
+            idx: i.to_u32(),
+            category: rb_meta_category(book, id),
+            group: rb_meta_group(book, id),
+            show_notification: rb_meta_show(book, id),
+            sub: 0u8,
+        })
+    }
+    for i in 0..book.shapeless.len() {
+        let id = book.shapeless[i].id.clone()
+        raw.push(RbRawDisplay {
+            recipe_id: id.clone(),
+            kind: 0u8,
+            cook_kind: 0u8,
+            idx: i.to_u32(),
+            category: rb_meta_category(book, id),
+            group: rb_meta_group(book, id),
+            show_notification: rb_meta_show(book, id),
+            sub: 0u8,
+        })
+    }
+    for i in 0..book.smithing.len() {
+        let id = book.smithing[i].id.clone()
+        raw.push(RbRawDisplay {
+            recipe_id: id.clone(),
+            kind: 4u8,
+            cook_kind: 0u8,
+            idx: i.to_u32(),
+            category: "smithing",
+            group: rb_meta_group(book, id),
+            show_notification: rb_meta_show(book, id),
+            sub: 0u8,
+        })
+    }
+    for i in 0..book.transmutes.len() {
+        let id = book.transmutes[i].id.clone()
+        let span = book.transmutes[i].material_max - book.transmutes[i].material_min + 1
+        if span > 0 {
+            let n = if span > 255 { 255 } else { span }
+            for sub in 0..n {
+                raw.push(RbRawDisplay {
+                    recipe_id: id.clone(),
+                    kind: 5u8,
+                    cook_kind: 0u8,
+                    idx: i.to_u32(),
+                    category: rb_meta_category(book, id),
+                    group: rb_meta_group(book, id),
+                    show_notification: rb_meta_show(book, id),
+                    sub: sub.to_u8(),
+                })
+            }
+        }
+    }
+    for i in 0..book.dyes.len() {
+        let id = book.dyes[i].id.clone()
+        raw.push(RbRawDisplay {
+            recipe_id: id.clone(),
+            kind: 6u8,
+            cook_kind: 0u8,
+            idx: i.to_u32(),
+            category: rb_meta_category(book, id),
+            group: rb_meta_group(book, id),
+            show_notification: rb_meta_show(book, id),
+            sub: 0u8,
+        })
+    }
+    for i in 0..book.imbues.len() {
+        let id = book.imbues[i].id.clone()
+        raw.push(RbRawDisplay {
+            recipe_id: id.clone(),
+            kind: 7u8,
+            cook_kind: 0u8,
+            idx: i.to_u32(),
+            category: rb_meta_category(book, id),
+            group: rb_meta_group(book, id),
+            show_notification: rb_meta_show(book, id),
+            sub: 0u8,
+        })
+    }
+    // Cooking: smelting 0, blasting 1, smoking 2, campfire 3.
+    for i in 0..book.smelting.len() {
+        let id = book.smelting[i].id.clone()
+        let cat = rb_cooking_category(0u8, rb_meta_category(book, id))
+        raw.push(RbRawDisplay {
+            recipe_id: id.clone(),
+            kind: 2u8,
+            cook_kind: 0u8,
+            idx: i.to_u32(),
+            category: cat,
+            group: rb_meta_group(book, id),
+            show_notification: rb_meta_show(book, id),
+            sub: 0u8,
+        })
+    }
+    for i in 0..book.blasting.len() {
+        let id = book.blasting[i].id.clone()
+        let cat = rb_cooking_category(1u8, rb_meta_category(book, id))
+        raw.push(RbRawDisplay {
+            recipe_id: id.clone(),
+            kind: 2u8,
+            cook_kind: 1u8,
+            idx: i.to_u32(),
+            category: cat,
+            group: rb_meta_group(book, id),
+            show_notification: rb_meta_show(book, id),
+            sub: 0u8,
+        })
+    }
+    for i in 0..book.smoking.len() {
+        let id = book.smoking[i].id.clone()
+        let cat = rb_cooking_category(2u8, rb_meta_category(book, id))
+        raw.push(RbRawDisplay {
+            recipe_id: id.clone(),
+            kind: 2u8,
+            cook_kind: 2u8,
+            idx: i.to_u32(),
+            category: cat,
+            group: rb_meta_group(book, id),
+            show_notification: rb_meta_show(book, id),
+            sub: 0u8,
+        })
+    }
+    for i in 0..book.campfire.len() {
+        let id = book.campfire[i].id.clone()
+        let cat = rb_cooking_category(3u8, rb_meta_category(book, id))
+        raw.push(RbRawDisplay {
+            recipe_id: id.clone(),
+            kind: 2u8,
+            cook_kind: 3u8,
+            idx: i.to_u32(),
+            category: cat,
+            group: rb_meta_group(book, id),
+            show_notification: rb_meta_show(book, id),
+            sub: 0u8,
+        })
+    }
+    // Stonecutting rows are duplicated per input item; one display per recipe id.
+    let seen_stone: Map<str, bool> = Map.new()
+    for i in 0..book.stonecutting.len() {
+        let id = book.stonecutting[i].id.clone()
+        if seen_stone.lookup(id) ?? false {
+            continue
+        }
+        seen_stone.insert(id.clone(), true)
+        raw.push(RbRawDisplay {
+            recipe_id: id,
+            kind: 3u8,
+            cook_kind: 0u8,
+            idx: i.to_u32(),
+            category: "stonecutter",
+            group: "",
+            show_notification: true,
+            sub: 0u8,
+        })
+    }
+    raw.sort_by { a, b => rb_raw_cmp(a, b) }
+    book.displays.clear()
+    book.display_by_recipe.clear()
+    let groups: Map<str, i32> = Map.new()
+    for i in 0..raw.len() {
+        let r = raw[i]
+        let gid: i32 = if r.group.is_empty() {
+            -1i32
+        } else if groups.lookup(r.group) is .Some(v) {
+            v
+        } else {
+            let next = groups.len().to_i32()
+            groups.insert(r.group.clone(), next)
+            next
+        }
+        let did = i.to_i32()
+        let recipe_id = r.recipe_id.clone()
+        book.displays.push(RecipeDisplayRef {
+            recipe_id: recipe_id.clone(),
+            kind: r.kind,
+            cook_kind: r.cook_kind,
+            idx: r.idx,
+            category: r.category,
+            group_id: gid,
+            show_notification: r.show_notification,
+            sub: r.sub,
+        })
+        let existing = book.display_by_recipe.remove(recipe_id)
+        let vec = match existing {
+            .Some(v) => v,
+            .None => [],
+        }
+        vec.push(did)
+        book.display_by_recipe.insert(recipe_id, move vec)
+    }
+}
+
+priv fn rb_resolve_spec(
+    spec: str,
+    items: xb_data.ItemRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+    mut out: Vec<u32>,
+) {
+    if spec.is_empty() {
+        return
+    }
+    if spec.starts_with("#") {
+        let tag_name = spec[1..spec.len()]
+        if tags is .Some(treg) {
+            if treg.tag_ids("minecraft:item", tag_name) is .Some(ids) {
+                for i in 0..ids.len() {
+                    let id = ids[i]
+                    let dup = false
+                    for j in 0..out.len() {
+                        if out[j] == id {
+                            dup = true
+                            break
+                        }
+                    }
+                    if !dup {
+                        out.push(id)
+                    }
+                }
+            }
+        }
+        return
+    }
+    if items.id_by_name(spec) is .Some(id) {
+        let dup = false
+        for j in 0..out.len() {
+            if out[j] == id {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            out.push(id)
+        }
+    }
+}
+
+priv fn rb_parse_adv_unlock(
+    text: str,
+    items: xb_data.ItemRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+    mut book: RecipeBook,
+) {
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return,
+    }
+    let unlock_ids: Vec<u32> = Vec.new()
+    if val.get_view("criteria") is .Some(cv) {
+        match cv {
+            .Object { keys, .. } => {
+                for i in 0..keys.len() {
+                    let cname = keys[i].clone()
+                    if cv.get_view(cname) is .Some(cobj) {
+                        let mut_trig = ""
+                        if cobj.get_view("trigger") is .Some(tv) {
+                            if tv.as_str() is .Some(ts) {
+                                mut_trig = ts
+                            }
+                        }
+                        if mut_trig == "minecraft:inventory_changed" {
+                            if cobj.get_view("conditions") is .Some(cond) {
+                                if cond.get_view("items") is .Some(items_val) {
+                                    match items_val {
+                                        .List { items: preds } => {
+                                            for pi in 0..preds.len() {
+                                                if preds[pi].get_view("items") is .Some(iv) {
+                                                    if iv.as_str() is .Some(s) {
+                                                        rb_resolve_spec(s, items, tags, mut unlock_ids)
+                                                    } else {
+                                                        match iv {
+                                                            .List { items: specs } => {
+                                                                for si in 0..specs.len() {
+                                                                    if specs[si].as_str() is .Some(s) {
+                                                                        rb_resolve_spec(s, items, tags, mut unlock_ids)
+                                                                    }
+                                                                }
+                                                            },
+                                                            _ => {},
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        _ => {},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if unlock_ids.is_empty() {
+        return
+    }
+    let reward_ids: Vec<str> = Vec.new()
+    if val.get_view("rewards") is .Some(rw) {
+        if rw.get_view("recipes") is .Some(rv) {
+            match rv {
+                .List { items: list } => {
+                    for i in 0..list.len() {
+                        if list[i].as_str() is .Some(s) {
+                            reward_ids.push(s.clone())
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    for ri in 0..reward_ids.len() {
+        let rid = reward_ids[ri]
+        let merged: Vec<u32> = book.unlock_items.remove(rid) ?? []
+        for ii in 0..unlock_ids.len() {
+            let id = unlock_ids[ii]
+            let dup = false
+            for j in 0..merged.len() {
+                if merged[j] == id {
+                    dup = true
+                    break
+                }
+            }
+            if !dup {
+                merged.push(id)
+            }
+        }
+        book.unlock_items.insert(rid.clone(), move merged)
+    }
+}
+
+priv fn rb_load_adv_dir(
+    dir_path: str,
+    items: xb_data.ItemRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+    mut book: RecipeBook,
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir_path) catch {
+        std.sys.IoError { .. } => return,
+    }
+    for entry in entries.view_of() {
+        let full = std.path.join(dir_path, entry.name)
+        match entry.kind {
+            .Dir => rb_load_adv_dir(full, items, tags, mut book),
+            .File => {
+                if entry.name.ends_with(".json") {
+                    let text_opt: Option<str> = try {
+                        .Some(std.sys.Fs.read_text(full)?)
+                    } catch {
+                        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+                    }
+                    if text_opt is .Some(text) {
+                        rb_parse_adv_unlock(text, items, tags, mut book)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Loads `recipe_book_category` protocol ids from `data/registries.json` and
+/// the recipe-advancement inventory-unlock rules from `advancements/`.
+pub fn rb_load_extra_data(
+    mut book: RecipeBook,
+    root_dir: str,
+    items: xb_data.ItemRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+) needs { std.sys.Fs } {
+    let regs_opt: Option<xb_data.ProtocolRegistries> = try {
+        .Some(xb_data.ProtocolRegistries.load(root_dir)?)
+    } catch {
+        xb_data.DataError.Io { .. } => .None,
+        xb_data.DataError.Malformed { .. } => .None,
+        xb_data.DataError.MissingField { .. } => .None,
+        xb_data.DataError.InvalidSchema { .. } => .None,
+        xb_data.DataError.NotFound { .. } => .None,
+    }
+    if regs_opt is .Some(regs) {
+        if regs.registry_by_name("minecraft:recipe_book_category") is .Some(reg) {
+            let keys = reg.by_name.keys_view()
+            for i in 0..keys.len() {
+                if reg.by_name.lookup(keys[i]) is .Some(pid) {
+                    let category = pid.to_i32()
+                    let name = keys[i].clone()
+                    book.category_ids.insert(move name, category)
+                }
+            }
+        }
+    }
+    if book.category_ids.is_empty() {
+        // Registry fallback (only used when registries.json is unavailable).
+        book.category_ids.insert("minecraft:crafting_building_blocks", 0)
+        book.category_ids.insert("minecraft:crafting_redstone", 1)
+        book.category_ids.insert("minecraft:crafting_equipment", 2)
+        book.category_ids.insert("minecraft:crafting_misc", 3)
+        book.category_ids.insert("minecraft:furnace_food", 4)
+        book.category_ids.insert("minecraft:furnace_blocks", 5)
+        book.category_ids.insert("minecraft:furnace_misc", 6)
+        book.category_ids.insert("minecraft:blast_furnace_blocks", 7)
+        book.category_ids.insert("minecraft:blast_furnace_misc", 8)
+        book.category_ids.insert("minecraft:smoker_food", 9)
+        book.category_ids.insert("minecraft:stonecutter", 10)
+        book.category_ids.insert("minecraft:smithing", 11)
+        book.category_ids.insert("minecraft:campfire", 12)
+    }
+    let adv_root = std.path.join(root_dir, "advancements/advancement/recipes")
+    let exists = try { std.sys.Fs.exists(adv_root)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        rb_load_adv_dir(adv_root, items, tags, mut book)
+    }
+    // Reverse item -> recipes index.
+    book.item_unlocks.clear()
+    let rkeys = book.unlock_items.keys_view()
+    for i in 0..rkeys.len() {
+        let rid = rkeys[i].clone()
+        if book.unlock_items.get_view(rid) is .Some(items_list) {
+            for j in 0..items_list.len() {
+                let iid = items_list[j]
+                let existing = book.item_unlocks.remove(iid)
+                let list = match existing {
+                    .Some(v) => v,
+                    .None => [],
+                }
+                let dup = false
+                for k in 0..list.len() {
+                    if list[k] == rid {
+                        dup = true
+                        break
+                    }
+                }
+                if !dup {
+                    list.push(rid.clone())
+                }
+                book.item_unlocks.insert(iid, move list)
+            }
+        }
+    }
+}
+
+pub fn RecipeBook.category_id(book: RecipeBook, name: str) -> i32 {
+    if book.category_ids.lookup(name) is .Some(v) {
+        return v
+    }
+    let full = "minecraft:$name"
+    if book.category_ids.lookup(full) is .Some(v) {
+        return v
+    }
+    3i32
+}

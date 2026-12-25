@@ -1,0 +1,1121 @@
+/// MC 26.4 Anvil `block_entities` NBT compound encoder and decoder.
+/// Zero host capabilities (`caps: []`).
+namespace xb_block_entities
+
+// ---------------------------------------------------------------------------
+// ItemStack NBT helpers
+// ---------------------------------------------------------------------------
+
+priv fn item_name_for_id(item_id: u32, items_reg: Option<view xb_data.ItemRegistry>) -> str {
+    if items_reg is .Some(reg) {
+        if reg.by_id(item_id) is .Some(rec) {
+            return rec.name.clone()
+        }
+    }
+    "xbeichen:item_$item_id"
+}
+
+priv fn item_id_and_max_for_name(name: str, items_reg: Option<view xb_data.ItemRegistry>) -> (u32, u8) {
+    if items_reg is .Some(reg) {
+        if reg.by_name(name) is .Some(rec) {
+            let cap = if rec.max_stack_size == 0u8 { 1u8 } else { rec.max_stack_size }
+            return (rec.id, cap)
+        }
+    }
+    if name.starts_with("xbeichen:item_") {
+        let suffix = name[14..name.len()]
+        let parsed = try {
+            std.num.parse_u64(suffix)?
+        } catch {
+            std.Malformed { .. } => { return (0u32, 64u8) },
+            std.Overflow { .. } => { return (0u32, 64u8) },
+        }
+        return (parsed.to_u32(), 64u8)
+    }
+    (0u32, 64u8)
+}
+
+/// Maps the internal symbolic `ItemStack.potion_id` to its vanilla potion
+/// registry name (`minecraft:potion` registry).
+pub fn potion_name_for_id(id: u8) -> str {
+    xb_menu.potion_name_of(id)
+}
+
+/// Reverse of [`potion_name_for_id`]; unknown names map to `0` (no potion).
+pub fn potion_id_for_name(name: str) -> u8 {
+    xb_menu.potion_id_of(name)
+}
+
+priv fn encode_item_compound(
+    stack: xb_menu.ItemStack,
+    slot: Option<u8>,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> xb_nbt.NbtCompound {
+    let comp = xb_nbt.NbtCompound.new()
+    if slot is .Some(s) {
+        comp.put_byte("Slot", s.to_i8())
+    }
+    comp.put_str("id", item_name_for_id(stack.item_id, items_reg))
+    comp.put_int("count", stack.count.to_i32())
+    let comps = xb_nbt.NbtCompound.new()
+    if stack.damage > 0u16 {
+        comps.put_int("minecraft:damage", stack.damage.to_i32())
+    }
+    let ckeys = stack.components.keys_view()
+    for i in 0..ckeys.len() {
+        let k = ckeys[i]
+        // The typed damage field is authoritative when it is set.
+        if k == "minecraft:damage" && stack.damage > 0u16 {
+            continue
+        }
+        if stack.components.get_cloned(k) is .Some(tag) {
+            comps.insert(k.clone(), move tag)
+        }
+    }
+    if stack.potion_id > 0u8 && !comps.contains("minecraft:potion_contents") {
+        let pname = potion_name_for_id(stack.potion_id)
+        if !pname.is_empty() {
+            let pc = xb_nbt.NbtCompound.new()
+            pc.put_str("potion", pname)
+            comps.put_compound("minecraft:potion_contents", move pc)
+        }
+    }
+    let iname = item_name_for_id(stack.item_id, items_reg)
+    xb_menu.encode_enchant_component(mut comps, stack, iname)
+    if !comps.is_empty() {
+        comp.put_compound("components", move comps)
+    }
+    comp
+}
+
+priv fn decode_item_compound(
+    comp: xb_nbt.NbtCompound,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> (u8, xb_menu.ItemStack) {
+    let slot: u8 = match comp.get_byte("Slot") {
+        .Some(b) => b.to_u8(),
+        .None => 0u8,
+    }
+    let .Some(id_name) = comp.get_str("id") else {
+        return (slot, xb_menu.ItemStack.empty())
+    }
+    let (item_id, reg_max) = item_id_and_max_for_name(id_name, items_reg)
+    if item_id == 0u32 {
+        return (slot, xb_menu.ItemStack.empty())
+    }
+    let raw_count: i32 = match comp.get_int("count") {
+        .Some(v) => v,
+        .None => match comp.get_byte("Count") {
+            .Some(b) => b.to_i32(),
+            .None => 0,
+        },
+    }
+    if raw_count <= 0 {
+        return (slot, xb_menu.ItemStack.empty())
+    }
+    let count = if raw_count > 255 { 255u8 } else { raw_count.to_u8() }
+    let max_stack = match comp.get_byte("max_stack") {
+        .Some(b) => if b.to_u8() == 0u8 { reg_max } else { b.to_u8() },
+        .None => reg_max,
+    }
+    let stack = xb_menu.ItemStack.new(item_id, count, max_stack)
+    if count > stack.max_stack {
+        stack.max_stack = count
+        stack.count = count
+    }
+    if comp.get_short("damage") is .Some(d) {
+        stack.damage = d.to_u16()
+    }
+    let default_max = xb_menu.default_max_damage(id_name)
+    if default_max > 0u16 {
+        stack.max_damage = default_max
+    }
+    if comp.get_short("max_damage") is .Some(md) {
+        stack.max_damage = md.to_u16()
+    }
+    if comp.get_compound("components") is .Some(comps) {
+        let ckeys = comps.keys_view()
+        for i in 0..ckeys.len() {
+            let k = ckeys[i]
+            if k == "minecraft:damage" {
+                if comps.get_view(k) is .Some(tag) {
+                    if tag.as_f64() is .Some(dv) {
+                        if dv >= 0.0 {
+                            stack.damage = dv.to_u16()
+                        }
+                    }
+                }
+                continue
+            }
+            if comps.get_cloned(k) is .Some(tag) {
+                stack.components.insert(k.clone(), move tag)
+            }
+        }
+        if stack.components.get_compound("minecraft:potion_contents") is .Some(pc) {
+            if pc.get_str("potion") is .Some(pn) {
+                stack.potion_id = potion_id_for_name(pn)
+            }
+        } else if stack.components.get_str("minecraft:potion_contents") is .Some(pn) {
+            stack.potion_id = potion_id_for_name(pn)
+        }
+    }
+    if comp.get_byte("potion_id") is .Some(p) {
+        if stack.potion_id == 0u8 {
+            stack.potion_id = p.to_u8()
+        }
+    }
+    xb_menu.extract_typed_item_components(mut stack)
+    (slot, move stack)
+}
+
+priv fn encode_items_list(
+    slots: [xb_menu.ItemStack],
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> xb_nbt.NbtList {
+    let list = xb_nbt.NbtList.new()
+    for i in 0..slots.len() {
+        let s = slots[i]
+        if !xb_menu.is_empty(s) {
+            list.push(.Compound(encode_item_compound(s, .Some(i.to_u8()), items_reg)))
+        }
+    }
+    list
+}
+
+priv fn decode_items_into(
+    list: xb_nbt.NbtList,
+    mut slots: Vec<xb_menu.ItemStack>,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) {
+    for i in 0..list.len() {
+        if list.get_compound(i) is .Some(icomp) {
+            let (slot, stack) = decode_item_compound(icomp, items_reg)
+            let idx = slot.to_u64()
+            if idx < slots.len() && !xb_menu.is_empty(stack) {
+                slots[idx] = move stack
+            }
+        }
+    }
+}
+
+priv fn encode_sign_side(lines: [str], glowing: bool, color: str) -> xb_nbt.NbtCompound {
+    let side = xb_nbt.NbtCompound.new()
+    side.put_bool("has_glowing_text", glowing)
+    let col: str = if color.is_empty() { "black" } else { color.clone() }
+    side.put_str("color", move col)
+    let msgs = xb_nbt.NbtList.with_capacity(SIGN_LINES)
+    for i in 0..SIGN_LINES {
+        if i < lines.len() {
+            msgs.push(.String(lines[i].clone()))
+        } else {
+            msgs.push(.String(""))
+        }
+    }
+    side.put_list("messages", move msgs)
+    side
+}
+
+priv fn decode_sign_side(side: xb_nbt.NbtCompound) -> (Vec<str>, bool, str) {
+    let glowing = side.get_bool("has_glowing_text") ?? false
+    let color: str = match side.get_str("color") {
+        .Some(c) => if c.is_empty() { "black" } else { c.clone() },
+        .None => "black",
+    }
+    let lines: Vec<str> = ["", "", "", ""]
+    if side.get_list("messages") is .Some(msgs) {
+        for i in 0..SIGN_LINES {
+            if i < msgs.len() {
+                if msgs.get_str(i) is .Some(s) {
+                    lines[i] = move s
+                }
+            }
+        }
+    }
+    (move lines, glowing, move color)
+}
+
+priv fn key_in(keys: [str], k: str) -> bool {
+    for i in 0..keys.len() {
+        if keys[i] == k {
+            return true
+        }
+    }
+    false
+}
+
+/// Captures every key of `comp` that this build does not model, skipping the
+/// `id`/`x`/`y`/`z`/`keepPacked` scaffold and the caller's modelled/private keys.
+priv fn capture_be_extra(comp: xb_nbt.NbtCompound, skip: [str]) -> xb_nbt.NbtCompound {
+    let out = xb_nbt.NbtCompound.new()
+    let keys = comp.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == "id" || k == "x" || k == "y" || k == "z" || k == "keepPacked" {
+            continue
+        }
+        if key_in(skip, k) {
+            continue
+        }
+        if comp.get_cloned(k) is .Some(tag) {
+            out.insert(k.clone(), move tag)
+        }
+    }
+    out
+}
+
+/// Adds every unmodelled key from `extra` that the modelled output does not
+/// already carry. Modelled keys win.
+pub fn overlay_extra_compound(mut base: xb_nbt.NbtCompound, extra: xb_nbt.NbtCompound) {
+    let keys = extra.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if !base.contains(k) {
+            if extra.get_cloned(k) is .Some(tag) {
+                base.insert(k.clone(), move tag)
+            }
+        }
+    }
+}
+
+priv fn beacon_effect_name(id: u8) -> str {
+    match id {
+        1u8 => "minecraft:speed",
+        3u8 => "minecraft:haste",
+        5u8 => "minecraft:strength",
+        8u8 => "minecraft:jump_boost",
+        10u8 => "minecraft:regeneration",
+        11u8 => "minecraft:resistance",
+        _ => "",
+    }
+}
+
+priv fn beacon_effect_id(name: str) -> Option<u8> {
+    match name {
+        "minecraft:speed" | "speed" => .Some(1u8),
+        "minecraft:haste" | "haste" => .Some(3u8),
+        "minecraft:strength" | "strength" => .Some(5u8),
+        "minecraft:jump_boost" => .Some(8u8),
+        "minecraft:regeneration" | "regeneration" => .Some(10u8),
+        "minecraft:resistance" | "resistance" => .Some(11u8),
+        _ => .None,
+    }
+}
+
+priv fn sherd_side_key(i: u64) -> str {
+    match i {
+        0u64 => "back",
+        1u64 => "left",
+        2u64 => "right",
+        _ => "front",
+    }
+}
+
+priv fn encode_container_fields(
+    mut comp: xb_nbt.NbtCompound,
+    c: ContainerBe,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) {
+    comp.put_list("Items", encode_items_list(c.slots.view_of(), items_reg))
+    if !c.custom_name.is_empty() {
+        comp.put_str("CustomName", c.custom_name.clone())
+    }
+    if !c.lock.is_empty() {
+        comp.put_str("lock", c.lock.clone())
+    }
+}
+
+priv fn decode_container_be(
+    comp: xb_nbt.NbtCompound,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> ContainerBe {
+    let c = ContainerBe.new()
+    if comp.get_list("Items") is .Some(list) {
+        decode_items_into(list, mut c.slots, items_reg)
+    }
+    if comp.get_str("CustomName") is .Some(name) {
+        c.custom_name = move name
+    }
+    if comp.get_str("lock") is .Some(lk) {
+        c.lock = move lk
+    }
+    c.extra = capture_be_extra(comp, ["Items", "CustomName", "lock"])
+    c
+}
+
+priv fn nbt_int_or_short_or_byte(comp: xb_nbt.NbtCompound, key: str) -> Option<i32> {
+    if comp.get_int(key) is .Some(v) {
+        return .Some(v)
+    }
+    if comp.get_short(key) is .Some(v) {
+        return .Some(v.to_i32())
+    }
+    if comp.get_byte(key) is .Some(v) {
+        return .Some(v.to_i32())
+    }
+    .None
+}
+
+priv fn encode_brewing_items(
+    s: xb_menu.BrewingSession,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> xb_nbt.NbtList {
+    let list = xb_nbt.NbtList.new()
+    for i in 0..3u64 {
+        if !xb_menu.is_empty(s.bottles[i]) {
+            list.push(.Compound(encode_item_compound(s.bottles[i], .Some(i.to_u8()), items_reg)))
+        }
+    }
+    if !xb_menu.is_empty(s.ingredient) {
+        list.push(.Compound(encode_item_compound(s.ingredient, .Some(3u8), items_reg)))
+    }
+    if !xb_menu.is_empty(s.blaze_powder) {
+        list.push(.Compound(encode_item_compound(s.blaze_powder, .Some(4u8), items_reg)))
+    }
+    list
+}
+
+/// Encodes a brewing stand into its vanilla `saveAdditional` fields
+/// (`BrewTime` count-down, `total_brew_time`, `Fuel`, `total_fuel`,
+/// `speed_multiplier`, `Items`).
+pub fn encode_brewing_nbt(
+    s: xb_menu.BrewingSession,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> xb_nbt.NbtCompound {
+    let comp = xb_nbt.NbtCompound.new()
+    let remaining = if s.brew_time > 0u32 && s.brew_total >= s.brew_time {
+        s.brew_total - s.brew_time + 1u32
+    } else {
+        0u32
+    }
+    comp.put_int("BrewTime", remaining.cast_signed())
+    comp.put_int("total_brew_time", s.brew_total.cast_signed())
+    comp.put_int("Fuel", s.fuel_charges.to_i32())
+    comp.put_int("total_fuel", s.fuel_total.to_i32())
+    comp.put_float("speed_multiplier", s.speed_multiplier)
+    comp.put_list("Items", encode_brewing_items(s, items_reg))
+    comp
+}
+
+/// Decodes vanilla brewing stand NBT (`BrewingStandBlockEntity.loadAdditional`).
+/// Accepts both `Int` and legacy `Short` `BrewTime`, and `Int`/`Byte` `Fuel`.
+pub fn decode_brewing_nbt(
+    comp: xb_nbt.NbtCompound,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> xb_menu.BrewingSession {
+    let s = xb_menu.BrewingSession.new()
+    if comp.get_list("Items") is .Some(list) {
+        for i in 0..list.len() {
+            if list.get_compound(i) is .Some(ic) {
+                let (slot, stack) = decode_item_compound(ic, items_reg)
+                if !xb_menu.is_empty(stack) {
+                    if slot == 0u8 {
+                        s.bottles[0] = move stack
+                    } else if slot == 1u8 {
+                        s.bottles[1] = move stack
+                    } else if slot == 2u8 {
+                        s.bottles[2] = move stack
+                    } else if slot == 3u8 {
+                        s.ingredient = move stack
+                    } else if slot == 4u8 {
+                        s.blaze_powder_id = stack.item_id
+                        s.blaze_powder = move stack
+                    }
+                }
+            }
+        }
+    }
+    let total_brew: i32 = match comp.get_int("total_brew_time") {
+        .Some(v) => if v <= 0 { 400 } else { v },
+        .None => 400,
+    }
+    s.brew_total = total_brew.to_u32()
+    let remaining: i32 = nbt_int_or_short_or_byte(comp, "BrewTime") ?? 0
+    if remaining > 0 {
+        let elapsed = total_brew - remaining + 1
+        s.brew_time = if elapsed < 1 {
+            1u32
+        } else if elapsed > total_brew {
+            total_brew.to_u32()
+        } else {
+            elapsed.to_u32()
+        }
+        s.ingredient_id = s.ingredient.item_id
+    } else {
+        s.brew_time = 0u32
+    }
+    let fuel_raw: i32 = nbt_int_or_short_or_byte(comp, "Fuel") ?? 0
+    s.fuel_charges = if fuel_raw < 0 {
+        0u8
+    } else if fuel_raw > 255 {
+        255u8
+    } else {
+        fuel_raw.to_u8()
+    }
+    let total_fuel: i32 = match comp.get_int("total_fuel") {
+        .Some(v) => if v <= 0 { 20 } else { v },
+        .None => 20,
+    }
+    s.fuel_total = if total_fuel > 255 { 255u8 } else { total_fuel.to_u8() }
+    s.speed_multiplier = comp.get_float("speed_multiplier") ?? 1.0f32
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Public BlockEntity Anvil NBT codec
+// ---------------------------------------------------------------------------
+
+/// Encodes the `CampfireBlockEntity.getUpdateTag` compound sent to clients:
+/// `Items` is always written (even empty) and the cook arrays are omitted.
+pub fn encode_campfire_update_tag(
+    c: CampfireBe,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> xb_nbt.NbtCompound {
+    let out = xb_nbt.NbtCompound.new()
+    out.put_list("Items", encode_items_list(c.items.view_of(), items_reg))
+    out
+}
+
+priv fn block_entity_extra(be: BlockEntity) -> xb_nbt.NbtCompound {
+    match be {
+        .Chest(c) | .Barrel(c) | .ShulkerBox(c) => xb_nbt.clone_compound(c.extra),
+        .Hopper(h) => xb_nbt.clone_compound(h.extra),
+        .Furnace(f) => xb_nbt.clone_compound(f.extra),
+        .Campfire(c) => xb_nbt.clone_compound(c.extra),
+        .Spawner(sp) => xb_nbt.clone_compound(sp.extra),
+        .Sign(s) => xb_nbt.clone_compound(s.extra),
+        .Beacon(b) => xb_nbt.clone_compound(b.extra),
+        .Conduit(c) => xb_nbt.clone_compound(c.extra),
+        .Jukebox(j) => xb_nbt.clone_compound(j.extra),
+        .BrewingStand(s) => xb_nbt.clone_compound(s.extra),
+        .Dispenser(d) | .Dropper(d) => xb_nbt.clone_compound(d.extra),
+        .Crafter(c) => xb_nbt.clone_compound(c.extra),
+        .DecoratedPot(p) => xb_nbt.clone_compound(p.extra),
+        .Lectern(l) => xb_nbt.clone_compound(l.extra),
+        .ChiseledBookshelf(b) => xb_nbt.clone_compound(b.extra),
+        .Beehive(h) => xb_nbt.clone_compound(h.extra),
+        .Banner(b) => xb_nbt.clone_compound(b.extra),
+    }
+}
+
+/// Encodes a block entity at `pos` into an MC 26.4 Anvil `block_entities` compound.
+pub fn encode_block_entity_nbt(
+    pos: xb_math.BlockPos,
+    be: BlockEntity,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> xb_nbt.NbtCompound {
+    let comp = xb_nbt.NbtCompound.new()
+    comp.put_str("id", be.registry_name())
+    comp.put_int("x", pos.x)
+    comp.put_int("y", pos.y)
+    comp.put_int("z", pos.z)
+
+    match be {
+        .Chest(c) | .Barrel(c) | .ShulkerBox(c) => {
+            encode_container_fields(mut comp, c, items_reg)
+        },
+        .Hopper(h) => {
+            comp.put_list("Items", encode_items_list(h.slots.view_of(), items_reg))
+            comp.put_int("TransferCooldown", h.transfer_cooldown)
+            if !h.custom_name.is_empty() {
+                comp.put_str("CustomName", h.custom_name.clone())
+            }
+        },
+        .Furnace(f) => {
+            let list = xb_nbt.NbtList.new()
+            if !xb_menu.is_empty(f.input) {
+                list.push(.Compound(encode_item_compound(f.input, .Some(0u8), items_reg)))
+            }
+            if !xb_menu.is_empty(f.fuel) {
+                list.push(.Compound(encode_item_compound(f.fuel, .Some(1u8), items_reg)))
+            }
+            if !xb_menu.is_empty(f.output) {
+                list.push(.Compound(encode_item_compound(f.output, .Some(2u8), items_reg)))
+            }
+            comp.put_list("Items", move list)
+            comp.put_int("lit_time_remaining", f.burn_time.cast_signed())
+            comp.put_int("lit_total_time", f.burn_duration.cast_signed())
+            comp.put_int("cooking_time_spent", f.cook_time.cast_signed())
+            comp.put_int("cooking_total_time", f.cook_total.cast_signed())
+            comp.put_float("speed_multiplier", f.speed_multiplier)
+            if !f.custom_name.is_empty() {
+                comp.put_str("CustomName", f.custom_name.clone())
+            }
+            if !f.lock.is_empty() {
+                comp.put_str("lock", f.lock.clone())
+            }
+        },
+        .Campfire(c) => {
+            comp.put_list("Items", encode_items_list(c.items.view_of(), items_reg))
+            let times: Vec<i32> = [c.cooking_progress[0], c.cooking_progress[1], c.cooking_progress[2], c.cooking_progress[3]]
+            let totals: Vec<i32> = [c.cooking_time[0], c.cooking_time[1], c.cooking_time[2], c.cooking_time[3]]
+            comp.put_int_array("CookingTimes", move times)
+            comp.put_int_array("CookingTotalTimes", move totals)
+        },
+        .Spawner(sp) => {
+            comp.put_short("Delay", sp.delay)
+            comp.put_short("MinSpawnDelay", sp.min_delay)
+            comp.put_short("MaxSpawnDelay", sp.max_delay)
+            comp.put_short("SpawnCount", sp.spawn_count)
+            comp.put_short("MaxNearbyEntities", sp.max_nearby)
+            comp.put_short("RequiredPlayerRange", sp.required_player_range)
+            comp.put_short("SpawnRange", sp.spawn_range)
+            let spawn_data = if sp.spawn_data.is_empty() {
+                let entity_comp = xb_nbt.NbtCompound.new()
+                entity_comp.put_str("id", sp.entity_type.clone())
+                let sd = xb_nbt.NbtCompound.new()
+                sd.put_compound("entity", move entity_comp)
+                sd
+            } else {
+                let sd = xb_nbt.clone_compound(sp.spawn_data)
+                let entity_comp = match sd.get_compound("entity") {
+                    .Some(ec) => ec,
+                    .None => xb_nbt.NbtCompound.new(),
+                }
+                entity_comp.put_str("id", sp.entity_type.clone())
+                sd.put_compound("entity", move entity_comp)
+                sd
+            }
+            comp.put_compound("SpawnData", move spawn_data)
+        },
+        .Sign(s) => {
+            comp.put_bool("is_waxed", s.waxed)
+            let legacy_glow = !s.front_glowing && !s.back_glowing && s.glowing
+            let fg = s.front_glowing || legacy_glow
+            let bg = s.back_glowing || legacy_glow
+            comp.put_compound("front_text", encode_sign_side(s.front_lines.view_of(), fg, s.front_color))
+            comp.put_compound("back_text", encode_sign_side(s.back_lines.view_of(), bg, s.back_color))
+        },
+        .Beacon(b) => {
+            comp.put_int("Levels", b.levels.to_i32())
+            if b.primary_effect is .Some(pe) {
+                let name = beacon_effect_name(pe)
+                if !name.is_empty() {
+                    comp.put_str("primary_effect", name)
+                }
+            }
+            if b.secondary_effect is .Some(se) {
+                let name = beacon_effect_name(se)
+                if !name.is_empty() {
+                    comp.put_str("secondary_effect", name)
+                }
+            }
+            if !b.custom_name.is_empty() {
+                comp.put_str("CustomName", b.custom_name.clone())
+            }
+            if !b.lock.is_empty() {
+                comp.put_str("lock", b.lock.clone())
+            }
+        },
+        .Conduit(_) => {
+        },
+        .Jukebox(j) => {
+            if !xb_menu.is_empty(j.record_item) {
+                comp.put_compound("RecordItem", encode_item_compound(j.record_item, .None, items_reg))
+            }
+            if j.playing {
+                comp.put_long("ticks_since_song_started", j.ticks_since_song_started.cast_signed())
+            }
+        },
+        .BrewingStand(s) => {
+            let bw = encode_brewing_nbt(s, items_reg)
+            let keys = bw.keys_view()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if bw.get_cloned(k) is .Some(tag) {
+                    comp.insert(k.clone(), move tag)
+                }
+            }
+        },
+        .Dispenser(d) | .Dropper(d) => {
+            comp.put_list("Items", encode_items_list(d.slots.view_of(), items_reg))
+            if !d.custom_name.is_empty() {
+                comp.put_str("CustomName", d.custom_name.clone())
+            }
+            if !d.lock.is_empty() {
+                comp.put_str("lock", d.lock.clone())
+            }
+        },
+        .Crafter(c) => {
+            comp.put_list("Items", encode_items_list(c.slots.view_of(), items_reg))
+            let disabled: Vec<i32> = []
+            for i in 0..9u64 {
+                if c.slot_disabled(i) {
+                    disabled.push(i.to_i32())
+                }
+            }
+            comp.put_int_array("disabled_slots", move disabled)
+            comp.put_int("triggered", if c.triggered { 1 } else { 0 })
+            let ticks = if c.crafting_ticks_remaining < 0 { 0 } else { c.crafting_ticks_remaining }
+            comp.put_int("crafting_ticks_remaining", ticks)
+            if !c.custom_name.is_empty() {
+                comp.put_str("CustomName", c.custom_name.clone())
+            }
+            if !c.lock.is_empty() {
+                comp.put_str("lock", c.lock.clone())
+            }
+        },
+        .DecoratedPot(p) => {
+            if !xb_menu.is_empty(p.item) {
+                comp.put_compound("item", encode_item_compound(p.item, .None, items_reg))
+            }
+            let any_sherd = false
+            for i in 0..4u64 {
+                if i < p.sherds.len() && !p.sherds[i].is_empty() {
+                    any_sherd = true
+                }
+            }
+            if any_sherd {
+                let sherds = xb_nbt.NbtCompound.new()
+                for i in 0..4u64 {
+                    if i < p.sherds.len() && !p.sherds[i].is_empty() {
+                        let tmpl = xb_nbt.NbtCompound.new()
+                        tmpl.put_str("id", p.sherds[i].clone())
+                        sherds.put_compound(sherd_side_key(i), move tmpl)
+                    }
+                }
+                comp.put_compound("sherds", move sherds)
+            }
+        },
+        .Lectern(l) => {
+            if !xb_menu.is_empty(l.book) {
+                comp.put_compound("Book", encode_item_compound(l.book, .None, items_reg))
+                comp.put_int("Page", l.page)
+            }
+        },
+        .ChiseledBookshelf(b) => {
+            comp.put_list("Items", encode_items_list(b.slots.view_of(), items_reg))
+            comp.put_int("last_interacted_slot", b.last_interacted_slot)
+        },
+        .Beehive(h) => {
+            if !h.bees.is_empty() {
+                let list = xb_nbt.NbtList.new()
+                for i in 0..h.bees.len() {
+                    let c = xb_nbt.NbtCompound.new()
+                    c.put_compound("entity_data", xb_nbt.clone_compound(h.bees[i].entity_nbt))
+                    c.put_int("ticks_in_hive", h.bees[i].ticks_in_hive)
+                    c.put_int("min_ticks_in_hive", h.bees[i].min_ticks_in_hive)
+                    list.push(.Compound(move c))
+                }
+                comp.put_list("bees", move list)
+            }
+            if h.flower_pos is .Some(p) {
+                let arr: Vec<i32> = [p.x, p.y, p.z]
+                comp.put_int_array("flower_pos", move arr)
+            }
+        },
+        .Banner(b) => {
+            if !b.patterns.is_empty() {
+                let list = xb_nbt.NbtList.new()
+                for i in 0..b.patterns.len() {
+                    let c = xb_nbt.NbtCompound.new()
+                    c.put_str("pattern", b.patterns[i].0.clone())
+                    c.put_str("color", b.patterns[i].1.clone())
+                    list.push(.Compound(move c))
+                }
+                comp.put_list("patterns", move list)
+            }
+            if !b.custom_name.is_empty() {
+                comp.put_str("CustomName", b.custom_name.clone())
+            }
+        },
+    }
+
+    let extra = block_entity_extra(be)
+    if !extra.is_empty() {
+        overlay_extra_compound(mut comp, extra)
+    }
+    if !comp.contains("components") {
+        comp.put_compound("components", xb_nbt.NbtCompound.new())
+    }
+    if !comp.contains("RecipesUsed") {
+        match be {
+            .Furnace(_) => comp.put_compound("RecipesUsed", xb_nbt.NbtCompound.new()),
+            _ => {},
+        }
+    }
+    comp
+}
+
+/// Decodes an MC 26.4 Anvil `block_entities` compound into `(BlockPos, BlockEntity)`.
+/// Returns `.None` if `id`, `x`, `y`, or `z` is missing or `id` is unknown.
+pub fn decode_block_entity_nbt(
+    comp: xb_nbt.NbtCompound,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> Option<(xb_math.BlockPos, BlockEntity)> {
+    let .Some(id_str) = comp.get_str("id") else { return .None }
+    let .Some(x) = comp.get_int("x") else { return .None }
+    let .Some(y) = comp.get_int("y") else { return .None }
+    let .Some(z) = comp.get_int("z") else { return .None }
+    let .Some(kind) = BlockEntityKind.from_registry_name(id_str) else { return .None }
+    let pos = xb_math.BlockPos.new(x, y, z)
+
+    let be = match kind {
+        .Chest => BlockEntity.Chest(decode_container_be(comp, items_reg)),
+        .Barrel => BlockEntity.Barrel(decode_container_be(comp, items_reg)),
+        .ShulkerBox => BlockEntity.ShulkerBox(decode_container_be(comp, items_reg)),
+        .Hopper => {
+            let h = HopperBe.new(0u8)
+            if comp.get_list("Items") is .Some(list) {
+                decode_items_into(list, mut h.slots, items_reg)
+            }
+            if comp.get_int("TransferCooldown") is .Some(cd) {
+                h.transfer_cooldown = cd
+            }
+            if comp.get_str("CustomName") is .Some(name) {
+                h.custom_name = move name
+            }
+            h.extra = capture_be_extra(comp, [
+                "Items", "TransferCooldown", "CustomName",
+                "facing", "last_ticked", "redstone_locked",
+            ])
+            BlockEntity.Hopper(move h)
+        },
+        .Furnace | .BlastFurnace | .Smoker => {
+            let variant = match kind {
+                .BlastFurnace => FurnaceVariant.Blast,
+                .Smoker => FurnaceVariant.Smoker,
+                _ => FurnaceVariant.Regular,
+            }
+            let f = FurnaceBe.new(variant)
+            if comp.get_list("Items") is .Some(list) {
+                for i in 0..list.len() {
+                    if list.get_compound(i) is .Some(icomp) {
+                        let (slot, stack) = decode_item_compound(icomp, items_reg)
+                        if !xb_menu.is_empty(stack) {
+                            if slot == 0u8 {
+                                f.input = move stack
+                            } else if slot == 1u8 {
+                                f.fuel = move stack
+                            } else if slot == 2u8 {
+                                f.output = move stack
+                            }
+                        }
+                    }
+                }
+            }
+            if nbt_int_or_short_or_byte(comp, "lit_time_remaining") is .Some(v) {
+                f.burn_time = if v < 0 { 0u32 } else { v.to_u32() }
+            }
+            if nbt_int_or_short_or_byte(comp, "lit_total_time") is .Some(v) {
+                f.burn_duration = if v < 0 { 0u32 } else { v.to_u32() }
+            }
+            if nbt_int_or_short_or_byte(comp, "cooking_time_spent") is .Some(v) {
+                f.cook_time = if v < 0 { 0u32 } else { v.to_u32() }
+            }
+            if nbt_int_or_short_or_byte(comp, "cooking_total_time") is .Some(v) {
+                f.cook_total = if v < 0 { 0u32 } else { v.to_u32() }
+            }
+            if comp.get_str("CustomName") is .Some(name) {
+                f.custom_name = move name
+            }
+            if comp.get_str("lock") is .Some(lk) {
+                f.lock = move lk
+            }
+            f.speed_multiplier = comp.get_float("speed_multiplier") ?? 1.0f32
+            f.extra = capture_be_extra(comp, [
+                "Items", "lit_time_remaining", "lit_total_time",
+                "cooking_time_spent", "cooking_total_time", "CustomName",
+                "lock", "stored_xp", "speed_multiplier",
+            ])
+            f.lit = f.burn_time > 0u32
+            BlockEntity.Furnace(move f)
+        },
+        .Campfire => {
+            let c = CampfireBe.new()
+            if comp.get_list("Items") is .Some(list) {
+                decode_items_into(list, mut c.items, items_reg)
+            }
+            if comp.get_int_array("CookingTimes") is .Some(arr) {
+                for i in 0..arr.len() {
+                    if i < CAMPFIRE_SLOTS {
+                        c.cooking_progress[i] = arr[i]
+                    }
+                }
+            }
+            if comp.get_int_array("CookingTotalTimes") is .Some(arr) {
+                for i in 0..arr.len() {
+                    if i < CAMPFIRE_SLOTS {
+                        c.cooking_time[i] = arr[i]
+                    }
+                }
+            }
+            c.extra = capture_be_extra(comp, ["Items", "CookingTimes", "CookingTotalTimes"])
+            BlockEntity.Campfire(move c)
+        },
+        .Spawner => {
+            let entity_type = ""
+            if comp.get_compound("SpawnData") is .Some(sd) {
+                if sd.get_compound("entity") is .Some(ec) {
+                    if ec.get_str("id") is .Some(et) {
+                        entity_type = move et
+                    }
+                }
+            }
+            let sp = SpawnerBe.new(move entity_type)
+            if comp.get_compound("SpawnData") is .Some(sd) {
+                sp.spawn_data = move sd
+            }
+            if nbt_int_or_short_or_byte(comp, "Delay") is .Some(v) { sp.delay = v.to_i16() }
+            if nbt_int_or_short_or_byte(comp, "MinSpawnDelay") is .Some(v) { sp.min_delay = v.to_i16() }
+            if nbt_int_or_short_or_byte(comp, "MaxSpawnDelay") is .Some(v) { sp.max_delay = v.to_i16() }
+            if nbt_int_or_short_or_byte(comp, "SpawnCount") is .Some(v) { sp.spawn_count = v.to_i16() }
+            if nbt_int_or_short_or_byte(comp, "MaxNearbyEntities") is .Some(v) { sp.max_nearby = v.to_i16() }
+            if nbt_int_or_short_or_byte(comp, "RequiredPlayerRange") is .Some(v) { sp.required_player_range = v.to_i16() }
+            if nbt_int_or_short_or_byte(comp, "SpawnRange") is .Some(v) { sp.spawn_range = v.to_i16() }
+            sp.extra = capture_be_extra(comp, [
+                "Delay", "MinSpawnDelay", "MaxSpawnDelay", "SpawnCount",
+                "MaxNearbyEntities", "RequiredPlayerRange", "SpawnRange", "SpawnData",
+            ])
+            BlockEntity.Spawner(move sp)
+        },
+        .Sign => {
+            let waxed = comp.get_bool("is_waxed") ?? false
+            let (front_lines, fglow, fcolor) = match comp.get_compound("front_text") {
+                .Some(fc) => decode_sign_side(fc),
+                .None => {
+                    let empty_f: Vec<str> = ["", "", "", ""]
+                    (move empty_f, false, "black")
+                },
+            }
+            let (back_lines, bglow, bcolor) = match comp.get_compound("back_text") {
+                .Some(bc) => decode_sign_side(bc),
+                .None => {
+                    let empty_b: Vec<str> = ["", "", "", ""]
+                    (move empty_b, false, "black")
+                },
+            }
+            BlockEntity.Sign(SignBe {
+                front_lines,
+                back_lines,
+                front_color: fcolor,
+                back_color: bcolor,
+                front_glowing: fglow,
+                back_glowing: bglow,
+                waxed,
+                glowing: fglow || bglow,
+                extra: capture_be_extra(comp, ["is_waxed", "front_text", "back_text"]),
+            })
+        },
+        .Beacon => {
+            let b = BeaconBe.new()
+            b.extra = capture_be_extra(comp, ["Levels", "levels", "CustomName", "lock"])
+            let lv_opt: Option<i32> = match comp.get_int("Levels") {
+                .Some(v) => .Some(v),
+                .None => comp.get_int("levels"),
+            }
+            if lv_opt is .Some(lv) {
+                b.levels = if lv < 0 { 0u8 } else if lv > 4 { 4u8 } else { lv.to_u8() }
+            }
+            if comp.get_byte("primary_effect") is .Some(pe) {
+                b.primary_effect = .Some(pe.to_u8())
+                let _ = b.extra.remove("primary_effect")
+            } else if comp.get_str("primary_effect") is .Some(name) {
+                if beacon_effect_id(name) is .Some(id) {
+                    b.primary_effect = .Some(id)
+                    let _ = b.extra.remove("primary_effect")
+                }
+            }
+            if comp.get_byte("secondary_effect") is .Some(se) {
+                b.secondary_effect = .Some(se.to_u8())
+                let _ = b.extra.remove("secondary_effect")
+            } else if comp.get_str("secondary_effect") is .Some(name) {
+                if beacon_effect_id(name) is .Some(id) {
+                    b.secondary_effect = .Some(id)
+                    let _ = b.extra.remove("secondary_effect")
+                }
+            }
+            if comp.get_str("CustomName") is .Some(name) {
+                b.custom_name = move name
+            }
+            if comp.get_str("lock") is .Some(lk) {
+                b.lock = move lk
+            }
+            BlockEntity.Beacon(move b)
+        },
+        .Conduit => {
+            let c = ConduitBe.new()
+            BlockEntity.Conduit(move c)
+        },
+        .Jukebox => {
+            let j = JukeboxBe.new()
+            if comp.get_compound("RecordItem") is .Some(rc) {
+                let (_, stack) = decode_item_compound(rc, items_reg)
+                j.record_item = move stack
+            }
+            if comp.get_long("ticks_since_song_started") is .Some(ts) {
+                j.ticks_since_song_started = if ts < 0i64 { 0u64 } else { ts.cast_unsigned() }
+                j.playing = true
+            }
+            j.extra = capture_be_extra(comp, [
+                "RecordItem", "ticks_since_song_started", "playing", "comparator_signal",
+            ])
+            BlockEntity.Jukebox(move j)
+        },
+        .BrewingStand => {
+            let bs = decode_brewing_nbt(comp, items_reg)
+            bs.extra = capture_be_extra(comp, [
+                "Items", "BrewTime", "total_brew_time", "Fuel", "total_fuel", "speed_multiplier",
+            ])
+            BlockEntity.BrewingStand(move bs)
+        },
+        .Dispenser => {
+            let d = DispenserBe.new()
+            if comp.get_list("Items") is .Some(list) {
+                decode_items_into(list, mut d.slots, items_reg)
+            }
+            if comp.get_str("CustomName") is .Some(name) {
+                d.custom_name = move name
+            }
+            if comp.get_str("lock") is .Some(lk) {
+                d.lock = move lk
+            }
+            d.extra = capture_be_extra(comp, ["Items", "CustomName", "lock"])
+            BlockEntity.Dispenser(move d)
+        },
+        .Dropper => {
+            let d = DispenserBe.new()
+            if comp.get_list("Items") is .Some(list) {
+                decode_items_into(list, mut d.slots, items_reg)
+            }
+            if comp.get_str("CustomName") is .Some(name) {
+                d.custom_name = move name
+            }
+            if comp.get_str("lock") is .Some(lk) {
+                d.lock = move lk
+            }
+            d.extra = capture_be_extra(comp, ["Items", "CustomName", "lock"])
+            BlockEntity.Dropper(move d)
+        },
+        .Crafter => {
+            let c = CrafterBe.new()
+            if comp.get_list("Items") is .Some(list) {
+                decode_items_into(list, mut c.slots, items_reg)
+            }
+            if comp.get_int_array("disabled_slots") is .Some(arr) {
+                let mask: u16 = 0u16
+                for i in 0..arr.len() {
+                    let v = arr[i]
+                    if v >= 0 && v < 9 {
+                        mask = mask | (1u16 << v.to_u16())
+                    }
+                }
+                c.disabled_slots = mask
+            }
+            c.triggered = (comp.get_int("triggered") ?? 0) != 0
+            c.crafting_ticks_remaining = comp.get_int("crafting_ticks_remaining") ?? 0
+            if comp.get_str("CustomName") is .Some(name) {
+                c.custom_name = move name
+            }
+            if comp.get_str("lock") is .Some(lk) {
+                c.lock = move lk
+            }
+            c.extra = capture_be_extra(comp, [
+                "Items", "disabled_slots", "triggered", "crafting_ticks_remaining",
+                "CustomName", "lock",
+            ])
+            BlockEntity.Crafter(move c)
+        },
+        .DecoratedPot => {
+            let p = DecoratedPotBe.new()
+            if comp.get_compound("item") is .Some(ic) {
+                let (_, stack) = decode_item_compound(ic, items_reg)
+                p.item = move stack
+            }
+            if comp.get_compound("sherds") is .Some(sc) {
+                for i in 0..4u64 {
+                    let side_key = sherd_side_key(i)
+                    if sc.get_compound(side_key) is .Some(side) {
+                        if side.get_str("id") is .Some(name) {
+                            p.sherds[i] = move name
+                        } else {
+                            p.sherds[i] = "minecraft:brick"
+                        }
+                    } else if sc.get_str(side_key) is .Some(name) {
+                        p.sherds[i] = move name
+                    }
+                }
+            } else if comp.get_list("sherds") is .Some(list) {
+                for i in 0..4u64 {
+                    if i < list.len() {
+                        if list.get_str(i) is .Some(name) {
+                            p.sherds[i] = move name
+                        } else {
+                            p.sherds[i] = "minecraft:brick"
+                        }
+                    } else {
+                        p.sherds[i] = "minecraft:brick"
+                    }
+                }
+            }
+            p.extra = capture_be_extra(comp, ["item", "sherds"])
+            BlockEntity.DecoratedPot(move p)
+        },
+        .Lectern => {
+            let l = LecternBe.new()
+            if comp.get_compound("Book") is .Some(bc) {
+                let (_, stack) = decode_item_compound(bc, items_reg)
+                l.book = move stack
+                l.page = comp.get_int("Page") ?? 0
+            }
+            l.extra = capture_be_extra(comp, ["Book", "Page"])
+            BlockEntity.Lectern(move l)
+        },
+        .ChiseledBookshelf => {
+            let b = BookshelfBe.new()
+            if comp.get_list("Items") is .Some(list) {
+                decode_items_into(list, mut b.slots, items_reg)
+            }
+            b.last_interacted_slot = comp.get_int("last_interacted_slot") ?? -1
+            b.extra = capture_be_extra(comp, ["Items", "last_interacted_slot"])
+            BlockEntity.ChiseledBookshelf(move b)
+        },
+        .Beehive => {
+            let h = BeehiveBe.new()
+            if comp.get_list("bees") is .Some(list) {
+                for i in 0..list.len() {
+                    if list.get_compound(i) is .Some(entry) {
+                        if entry.get_compound("entity_data") is .Some(en) {
+                            let ticks = entry.get_int("ticks_in_hive") ?? 0
+                            let min_ticks = entry.get_int("min_ticks_in_hive") ?? 600
+                            h.bees.push(BeeOccupant {
+                                entity_nbt: xb_nbt.clone_compound(en),
+                                ticks_in_hive: ticks,
+                                min_ticks_in_hive: min_ticks,
+                            })
+                        }
+                    }
+                }
+            }
+            if comp.get_int_array("flower_pos") is .Some(ua) {
+                if ua.len() >= 3u64 {
+                    h.flower_pos = .Some(xb_math.BlockPos.new(ua[0], ua[1], ua[2]))
+                }
+            }
+            h.extra = capture_be_extra(comp, ["bees", "flower_pos"])
+            BlockEntity.Beehive(move h)
+        },
+        .Banner => {
+            let b = BannerBe.new()
+            let modern = comp.get_list("patterns")
+            let plist_opt = if modern.is_some() { modern } else { comp.get_list("Patterns") }
+            if plist_opt is .Some(list) {
+                for i in 0..list.len() {
+                    if list.get_compound(i) is .Some(entry) {
+                        let pat = entry.get_str("pattern") ?? ""
+                        let col = entry.get_str("color") ?? ""
+                        if !pat.is_empty() {
+                            b.patterns.push((pat, col))
+                        }
+                    }
+                }
+            }
+            if comp.get_str("CustomName") is .Some(name) {
+                b.custom_name = move name
+            }
+            b.extra = capture_be_extra(comp, ["patterns", "Patterns", "CustomName"])
+            BlockEntity.Banner(move b)
+        },
+    }
+
+    .Some((pos, move be))
+}

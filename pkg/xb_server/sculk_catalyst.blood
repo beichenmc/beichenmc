@@ -1,0 +1,902 @@
+/// Sculk catalyst charge cursors and the sculk spreader.
+///
+/// Mirrors the reference spreader rules: charges of at most 1000 split into
+/// at most 32 cursors at the death position, a 40-tick cursor update delay,
+/// sculk growth every charge_decay_rate draws with a 10-charge cost and a
+/// 4-block no-growth radius, decay penalty scaled by distance, vein
+/// multiface spreading, and shimmer reset after 8 ticks.
+namespace xb_server
+
+pub const SC_MAX_CHARGE: i32 = 1000
+pub const SC_MAX_CURSORS: u64 = 32u64
+pub const SC_MAX_CURSOR_DISTANCE: i32 = 1024
+pub const SC_GROWTH_SPAWN_COST: i32 = 10
+pub const SC_NO_GROWTH_RADIUS: i32 = 4
+pub const SC_CHARGE_DECAY_RATE: i32 = 10
+pub const SC_ADDITIONAL_DECAY_RATE: i32 = 5
+pub const SC_PULSE_TICKS: u64 = 8u64
+pub const SC_LEVEL_EVENT_CHARGE: i32 = 3006
+
+@derive(Copy)
+pub struct SculkCursor {
+    pub pos: xb_math.BlockPos,
+    pub charge: i32,
+    pub update_delay: i32,
+    pub decay_delay: i32,
+    /// Exposed vein faces bitmask, `-1` when the cursor has none recorded.
+    pub facings: i32,
+}
+
+pub fn SculkCursor.new(pos: xb_math.BlockPos, charge: i32) -> SculkCursor {
+    SculkCursor {
+        pos,
+        charge,
+        update_delay: 0,
+        decay_delay: 1,
+        facings: -1i32,
+    }
+}
+
+priv fn sc_dir_name(dir: u8) -> str {
+    match dir {
+        0u8 => "down",
+        1u8 => "up",
+        2u8 => "north",
+        3u8 => "south",
+        4u8 => "west",
+        _ => "east",
+    }
+}
+
+priv fn sc_step(pos: xb_math.BlockPos, dir: u8) -> xb_math.BlockPos {
+    match dir {
+        0u8 => xb_math.BlockPos.new(pos.x, pos.y - 1i32, pos.z),
+        1u8 => xb_math.BlockPos.new(pos.x, pos.y + 1i32, pos.z),
+        2u8 => xb_math.BlockPos.new(pos.x, pos.y, pos.z - 1i32),
+        3u8 => xb_math.BlockPos.new(pos.x, pos.y, pos.z + 1i32),
+        4u8 => xb_math.BlockPos.new(pos.x - 1i32, pos.y, pos.z),
+        _ => xb_math.BlockPos.new(pos.x + 1i32, pos.y, pos.z),
+    }
+}
+
+priv fn sc_manhattan(a: xb_math.BlockPos, b: xb_math.BlockPos) -> i32 {
+    let dx = if a.x >= b.x { a.x - b.x } else { b.x - a.x }
+    let dy = if a.y >= b.y { a.y - b.y } else { b.y - a.y }
+    let dz = if a.z >= b.z { a.z - b.z } else { b.z - a.z }
+    dx + dy + dz
+}
+
+priv fn sc_chest_dist(a: xb_math.BlockPos, b: xb_math.BlockPos) -> i32 {
+    let dx = if a.x >= b.x { a.x - b.x } else { b.x - a.x }
+    let dy = if a.y >= b.y { a.y - b.y } else { b.y - a.y }
+    let dz = if a.z >= b.z { a.z - b.z } else { b.z - a.z }
+    let m = if dx > dy { dx } else { dy }
+    if m > dz { m } else { dz }
+}
+
+priv fn sc_dist_sqr(a: xb_math.BlockPos, b: xb_math.BlockPos) -> i64 {
+    let dx = (a.x - b.x).to_i64()
+    let dy = (a.y - b.y).to_i64()
+    let dz = (a.z - b.z).to_i64()
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn sc_name(srv: ServerState, st: u32) -> str {
+    s6_block_name_for_state(srv, st)
+}
+
+priv fn sc_is_air(srv: ServerState, st: u32) -> bool {
+    srv.stage6.blocks.meta(st).is_air
+}
+
+priv fn sc_default_state(srv: ServerState, name: str) -> u32 {
+    if s6_resolve_block_state(srv, name) is .Some(pair) {
+        return pair.1
+    }
+    0u32
+}
+
+priv fn sc_in_tag(srv: ServerState, tag: str, st: u32) -> bool {
+    if srv.tags is .Some(tags) {
+        let bid = srv.stage6.blocks.block_id_of_state(st)
+        return tags.tag_contains("minecraft:block", tag, bid)
+    }
+    false
+}
+
+priv fn sc_set_block(mut srv: ServerState, pos: xb_math.BlockPos, new_state: u32) needs { xb_net.NetTransport } {
+    let old = srv.world.get_block(pos)
+    if old == new_state {
+        return
+    }
+    if set_block_and_propagate(mut srv, pos, new_state) {
+        stage6_on_block_mutated(mut srv, pos, old, new_state)
+    }
+}
+
+priv fn sc_sound(mut srv: ServerState, pos: xb_math.BlockPos, name: str, volume: f32, pitch: f32) needs { xb_net.NetTransport } {
+    broadcast_sound(
+        mut srv,
+        name,
+        xb_proto.SOUND_SRC_BLOCKS,
+        pos.x.to_f64() + 0.5,
+        pos.y.to_f64() + 0.5,
+        pos.z.to_f64() + 0.5,
+        volume,
+        pitch,
+        .None,
+    )
+}
+
+priv fn sc_face_sturdy(srv: ServerState, pos: xb_math.BlockPos, dir: u8) -> bool {
+    let st = srv.world.get_block(pos)
+    srv.stage6.blocks.face_sturdy_full(st, dir)
+}
+
+priv fn sc_behaviour(srv: ServerState, st: u32) -> u8 {
+    let n = sc_name(srv, st)
+    if n == "minecraft:sculk" { return 1u8 }
+    if n == "minecraft:sculk_vein" { return 2u8 }
+    0u8
+}
+
+priv fn sc_is_sculk_behaviour(srv: ServerState, st: u32) -> bool {
+    sc_behaviour(srv, st) != 0u8
+}
+
+priv fn sc_available_faces(srv: ServerState, st: u32) -> u8 {
+    let faces = 0u8
+    for d in 0u8..6u8 {
+        if srv.stage6.blocks.state_prop_is(st, sc_dir_name(d), "true") {
+            faces = faces | (1u8 << d)
+        }
+    }
+    faces
+}
+
+priv fn sc_has_face(srv: ServerState, st: u32, face: u8) -> bool {
+    (sc_available_faces(srv, st) & (1u8 << face)) != 0u8
+}
+
+priv fn sc_can_attach_to(srv: ServerState, dir: u8, neighbour_pos: xb_math.BlockPos) -> bool {
+    sc_face_sturdy(srv, neighbour_pos, dir ^ 1u8)
+}
+
+priv fn sc_shuffled_dirs(mut srv: ServerState) -> Vec<u8> {
+    let list: Vec<u8> = Vec.with_capacity(6)
+    for d in 0u8..6u8 {
+        list.push(d)
+    }
+    let i = list.len()
+    while i > 1u64 {
+        let swap_to = srv.stage8.rng.next_int_bounded(i.to_i32()).to_u64()
+        let tmp = list[i - 1u64]
+        list[i - 1u64] = list[swap_to]
+        list[swap_to] = tmp
+        i -= 1u64
+    }
+    list
+}
+
+priv fn sc_shuffled_neighbours(mut srv: ServerState) -> Vec<(i32, i32, i32)> {
+    let list: Vec<(i32, i32, i32)> = Vec.with_capacity(18)
+    for z in -1i32..=1i32 {
+        for y in -1i32..=1i32 {
+            for x in -1i32..=1i32 {
+                if (x == 0i32 || y == 0i32 || z == 0i32) && !(x == 0i32 && y == 0i32 && z == 0i32) {
+                    list.push((x, y, z))
+                }
+            }
+        }
+    }
+    let i = list.len()
+    while i > 1u64 {
+        let swap_to = srv.stage8.rng.next_int_bounded(i.to_i32()).to_u64()
+        let tmp = list[i - 1u64]
+        list[i - 1u64] = list[swap_to]
+        list[swap_to] = tmp
+        i -= 1u64
+    }
+    list
+}
+
+// ---------------------------------------------------------------------------
+// Multiface sculk vein spreader
+// ---------------------------------------------------------------------------
+
+priv fn sc_is_valid_state_for_placement(
+    srv: ServerState,
+    old: u32,
+    placement: xb_math.BlockPos,
+    dir: u8,
+) -> bool {
+    if sc_name(srv, old) == "minecraft:sculk_vein" && sc_has_face(srv, old, dir) {
+        return false
+    }
+    sc_can_attach_to(srv, dir, sc_step(placement, dir))
+}
+
+priv fn sc_state_can_be_replaced(
+    srv: ServerState,
+    source: xb_math.BlockPos,
+    placement: xb_math.BlockPos,
+    placement_dir: u8,
+    existing: u32,
+) -> bool {
+    let against = sc_name(srv, srv.world.get_block(sc_step(placement, placement_dir)))
+    if against == "minecraft:sculk" || against == "minecraft:sculk_catalyst" || against == "minecraft:moving_piston" {
+        return false
+    }
+    if sc_manhattan(source, placement) == 2 {
+        let neighbour = sc_step(source, placement_dir ^ 1u8)
+        if sc_face_sturdy(srv, neighbour, placement_dir) {
+            return false
+        }
+    }
+    let meta = srv.stage6.blocks.meta(existing)
+    if meta.liquid && sc_name(srv, existing) != "minecraft:water" {
+        return false
+    }
+    if sc_in_tag(srv, "minecraft:fire", existing) {
+        return false
+    }
+    if meta.replaceable {
+        return true
+    }
+    let n = sc_name(srv, existing)
+    sc_is_air(srv, existing) || n == "minecraft:sculk_vein" || n == "minecraft:water"
+}
+
+priv fn sc_can_spread_into(
+    srv: ServerState,
+    source: xb_math.BlockPos,
+    placement: xb_math.BlockPos,
+    face: u8,
+) -> bool {
+    let existing = srv.world.get_block(placement)
+    sc_state_can_be_replaced(srv, source, placement, face, existing)
+        && sc_is_valid_state_for_placement(srv, existing, placement, face)
+}
+
+priv fn sc_state_for_placement(
+    srv: ServerState,
+    old: u32,
+    placement: xb_math.BlockPos,
+    dir: u8,
+) -> Option<u32> {
+    if !sc_is_valid_state_for_placement(srv, old, placement, dir) {
+        return .None
+    }
+    let vein = sc_default_state(srv, "minecraft:sculk_vein")
+    let base = if sc_name(srv, old) == "minecraft:sculk_vein" {
+        old
+    } else if sc_name(srv, old) == "minecraft:water" {
+        srv.stage6.blocks.with_prop(vein, "waterlogged", "true") ?? vein
+    } else {
+        vein
+    }
+    srv.stage6.blocks.with_prop(base, sc_dir_name(dir), "true")
+}
+
+priv fn sc_spread_pos(
+    source: xb_math.BlockPos,
+    spread_dir: u8,
+    from_face: u8,
+    spread_type: u8,
+) -> (xb_math.BlockPos, u8) {
+    if spread_type == 1u8 {
+        return (source, spread_dir)
+    }
+    if spread_type == 2u8 {
+        return (sc_step(source, spread_dir), from_face)
+    }
+    (sc_step(sc_step(source, spread_dir), from_face), spread_dir ^ 1u8)
+}
+
+priv fn sc_get_spread_from_face_toward_direction(
+    srv: ServerState,
+    types_mask: u8,
+    state: u32,
+    source: xb_math.BlockPos,
+    from: u8,
+    spread_dir: u8,
+) -> Option<(xb_math.BlockPos, u8)> {
+    if spread_dir / 2u8 == from / 2u8 {
+        return .None
+    }
+    let allows = sc_name(srv, state) != "minecraft:sculk_vein"
+        || (sc_has_face(srv, state, from) && !sc_has_face(srv, state, spread_dir))
+    if !allows {
+        return .None
+    }
+    let order: [u8; 3] = [1u8, 2u8, 4u8]
+    for i in 0..3u64 {
+        let t = order[i]
+        if (types_mask & t) == 0u8 {
+            continue
+        }
+        let sp = sc_spread_pos(source, spread_dir, from, t)
+        if sc_can_spread_into(srv, source, sp.0, sp.1) {
+            return .Some(sp)
+        }
+    }
+    .None
+}
+
+priv fn sc_spread_from_face_toward_direction(
+    mut srv: ServerState,
+    types_mask: u8,
+    state: u32,
+    source: xb_math.BlockPos,
+    from: u8,
+    spread_dir: u8,
+) -> bool needs { xb_net.NetTransport } {
+    if sc_get_spread_from_face_toward_direction(srv, types_mask, state, source, from, spread_dir) is .Some(sp) {
+        let old = srv.world.get_block(sp.0)
+        if sc_state_for_placement(srv, old, sp.0, sp.1) is .Some(next) {
+            sc_set_block(mut srv, sp.0, next)
+            return true
+        }
+    }
+    false
+}
+
+priv fn sc_spread_all(
+    mut srv: ServerState,
+    types_mask: u8,
+    state: u32,
+    pos: xb_math.BlockPos,
+) -> bool needs { xb_net.NetTransport } {
+    let total = 0u64
+    let vein = sc_name(srv, state) == "minecraft:sculk_vein"
+    for from in 0u8..6u8 {
+        if vein && !sc_has_face(srv, state, from) {
+            continue
+        }
+        for dir in 0u8..6u8 {
+            if sc_spread_from_face_toward_direction(mut srv, types_mask, state, pos, from, dir) {
+                total += 1u64
+            }
+        }
+    }
+    total > 0u64
+}
+
+priv fn sc_regrow(mut srv: ServerState, pos: xb_math.BlockPos, existing: u32, faces: u8) -> bool needs { xb_net.NetTransport } {
+    let state_next = sc_default_state(srv, "minecraft:sculk_vein")
+    let has_one = false
+    for dir in 0u8..6u8 {
+        if (faces & (1u8 << dir)) != 0u8 && sc_can_attach_to(srv, dir, sc_step(pos, dir)) {
+            state_next = srv.stage6.blocks.with_prop(state_next, sc_dir_name(dir), "true") ?? state_next
+            has_one = true
+        }
+    }
+    if !has_one {
+        return false
+    }
+    if srv.stage6.blocks.meta(existing).liquid {
+        state_next = srv.stage6.blocks.with_prop(state_next, "waterlogged", "true") ?? state_next
+    }
+    sc_set_block(mut srv, pos, state_next)
+    true
+}
+
+priv fn sc_vein_on_discharged(mut srv: ServerState, state: u32, pos: xb_math.BlockPos) needs { xb_net.NetTransport } {
+    if sc_name(srv, state) != "minecraft:sculk_vein" {
+        return
+    }
+    let faces_left = sc_available_faces(srv, state)
+    for d in 0u8..6u8 {
+        if (faces_left & (1u8 << d)) == 0u8 {
+            continue
+        }
+        let neighbour = sc_step(pos, d)
+        if sc_name(srv, srv.world.get_block(neighbour)) == "minecraft:sculk" {
+            faces_left = faces_left ^ (1u8 << d)
+        }
+    }
+    let next_state = state
+    for d in 0u8..6u8 {
+        let val = if (faces_left & (1u8 << d)) != 0u8 { "true" } else { "false" }
+        next_state = srv.stage6.blocks.with_prop(next_state, sc_dir_name(d), val) ?? next_state
+    }
+    if faces_left == 0u8 {
+        if srv.stage6.blocks.state_prop_is(state, "waterlogged", "true") {
+            next_state = sc_default_state(srv, "minecraft:water")
+        } else {
+            next_state = 0u32
+        }
+    }
+    sc_set_block(mut srv, pos, next_state)
+}
+
+priv fn sc_attempt_place_sculk(mut srv: ServerState, pos: xb_math.BlockPos) -> bool needs { xb_net.NetTransport } {
+    let state = srv.world.get_block(pos)
+    let faces = sc_available_faces(srv, state)
+    let order = sc_shuffled_dirs(mut srv)
+    for oi in 0..order.len() {
+        let support = order[oi]
+        if (faces & (1u8 << support)) == 0u8 {
+            continue
+        }
+        let support_pos = sc_step(pos, support)
+        if !sc_in_tag(srv, "minecraft:sculk_replaceable", srv.world.get_block(support_pos)) {
+            continue
+        }
+        let sculk = sc_default_state(srv, "minecraft:sculk")
+        sc_set_block(mut srv, support_pos, sculk)
+        sc_sound(mut srv, support_pos, "minecraft:block.sculk.spread", 1.0f32, 1.0f32)
+        let _ = sc_spread_all(mut srv, 7u8, sculk, support_pos)
+        let skip = support ^ 1u8
+        for dir in 0u8..6u8 {
+            if dir == skip {
+                continue
+            }
+            let vein_pos = sc_step(support_pos, dir)
+            let possible = srv.world.get_block(vein_pos)
+            if sc_name(srv, possible) == "minecraft:sculk_vein" {
+                sc_vein_on_discharged(mut srv, possible, vein_pos)
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn sc_attempt_spread_vein(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+    facings: i32,
+) -> bool needs { xb_net.NetTransport } {
+    let beh = sc_behaviour(srv, state)
+    if beh != 0u8 {
+        return sc_spread_all(mut srv, 7u8, state, pos)
+    }
+    if facings < 0i32 {
+        return sc_spread_all(mut srv, 1u8, state, pos)
+    }
+    let faces = (facings & 255i32).to_u8()
+    if faces != 0u8 {
+        let n = sc_name(srv, state)
+        if !(sc_is_air(srv, state) || n == "minecraft:water") {
+            return false
+        }
+        return sc_regrow(mut srv, pos, state, faces)
+    }
+    sc_spread_all(mut srv, 7u8, state, pos)
+}
+
+// ---------------------------------------------------------------------------
+// Cursor state machine
+// ---------------------------------------------------------------------------
+
+priv fn sc_can_place_growth(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    let above = srv.world.get_block(sc_step(pos, 1u8))
+    let open = sc_is_air(srv, above) || sc_name(srv, above) == "minecraft:water"
+    if !open {
+        return false
+    }
+    let count = 0i32
+    for y in pos.y..=(pos.y + 2i32) {
+        for z in (pos.z - 4i32)..=(pos.z + 4i32) {
+            for x in (pos.x - 4i32)..=(pos.x + 4i32) {
+                let n = sc_name(srv, srv.world.get_block(xb_math.BlockPos.new(x, y, z)))
+                if n == "minecraft:sculk_sensor" || n == "minecraft:sculk_shrieker" {
+                    count += 1i32
+                }
+                if count > 2i32 {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn sc_random_growth_state(mut srv: ServerState, pos: xb_math.BlockPos) -> u32 {
+    let st = if srv.stage8.rng.next_int_bounded(11) == 0 {
+        let sk = sc_default_state(srv, "minecraft:sculk_shrieker")
+        srv.stage6.blocks.with_prop(sk, "can_summon", "false") ?? sk
+    } else {
+        sc_default_state(srv, "minecraft:sculk_sensor")
+    }
+    if srv.stage6.blocks.state_prop(st, "waterlogged") is .Some(_) {
+        if srv.stage6.blocks.meta(srv.world.get_block(pos)).liquid {
+            return srv.stage6.blocks.with_prop(st, "waterlogged", "true") ?? st
+        }
+    }
+    st
+}
+
+priv fn sc_decay_penalty(pos: xb_math.BlockPos, origin: xb_math.BlockPos, charge: i32) -> i32 {
+    let r = SC_NO_GROWTH_RADIUS
+    let d64: f64 = sc_dist_sqr(pos, origin).to_f64()
+    let dist = d64.sqrt().to_f32()
+    let inner = dist - r.to_f32()
+    let outer_sq = inner * inner
+    let span = (24i32 - r).to_f32()
+    let max_reach_sq = span * span
+    let raw_factor = outer_sq / max_reach_sq
+    let factor = if raw_factor > 1.0f32 { 1.0f32 } else { raw_factor }
+    let penalty_f = charge.to_f32() * factor * 0.5f32
+    let penalty = xb_math.floor_f32(penalty_f)
+    if penalty < 1i32 { 1i32 } else { penalty }
+}
+
+priv fn sc_vein_attempt_use_charge(
+    mut srv: ServerState,
+    cur: SculkCursor,
+    spread_veins: bool,
+) -> i32 needs { xb_net.NetTransport } {
+    if spread_veins && sc_attempt_place_sculk(mut srv, cur.pos) {
+        return cur.charge - 1i32
+    }
+    if srv.stage8.rng.next_int_bounded(SC_CHARGE_DECAY_RATE) == 0 {
+        return (cur.charge.to_f32() * 0.5f32).floor().to_i32()
+    }
+    cur.charge
+}
+
+priv fn sc_attempt_use_charge(
+    mut srv: ServerState,
+    cur: SculkCursor,
+    origin: xb_math.BlockPos,
+    state: u32,
+    beh: u8,
+    spread_veins: bool,
+) -> i32 needs { xb_net.NetTransport } {
+    if beh == 0u8 {
+        return if cur.decay_delay > 0i32 { cur.charge } else { 0i32 }
+    }
+    if beh == 2u8 {
+        return sc_vein_attempt_use_charge(mut srv, cur, spread_veins)
+    }
+    let charge = cur.charge
+    if charge == 0i32 || srv.stage8.rng.next_int_bounded(SC_CHARGE_DECAY_RATE) != 0 {
+        return charge
+    }
+    let charge_pos = cur.pos
+    let close_r = SC_NO_GROWTH_RADIUS.to_i64()
+    let is_close = sc_dist_sqr(charge_pos, origin) < (close_r * close_r)
+    if !is_close && sc_can_place_growth(srv, charge_pos) {
+        if srv.stage8.rng.next_int_bounded(SC_GROWTH_SPAWN_COST) < charge {
+            let growth_pos = sc_step(charge_pos, 1u8)
+            let growth = sc_random_growth_state(mut srv, growth_pos)
+            sc_set_block(mut srv, growth_pos, growth)
+            let sound = if sc_name(srv, growth) == "minecraft:sculk_shrieker" {
+                "minecraft:block.sculk_shrieker.place"
+            } else {
+                "minecraft:block.sculk_sensor.place"
+            }
+            sc_sound(mut srv, charge_pos, sound, 1.0f32, 1.0f32)
+        }
+        let left = charge - SC_GROWTH_SPAWN_COST
+        return if left < 0i32 { 0i32 } else { left }
+    }
+    let _ = state
+    if srv.stage8.rng.next_int_bounded(SC_ADDITIONAL_DECAY_RATE) != 0 {
+        return charge
+    }
+    let penalty = if is_close { 1i32 } else { sc_decay_penalty(charge_pos, origin, charge) }
+    charge - penalty
+}
+
+priv fn sc_has_substrate_access(srv: ServerState, state: u32, pos: xb_math.BlockPos) -> bool {
+    if sc_name(srv, state) != "minecraft:sculk_vein" {
+        return false
+    }
+    let faces = sc_available_faces(srv, state)
+    for d in 0u8..6u8 {
+        if (faces & (1u8 << d)) != 0u8 {
+            let nb = srv.world.get_block(sc_step(pos, d))
+            if sc_in_tag(srv, "minecraft:sculk_replaceable", nb) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sc_face_open(srv: ServerState, from: xb_math.BlockPos, dir: u8) -> bool {
+    let spot = sc_step(from, dir)
+    !sc_face_sturdy(srv, spot, dir ^ 1u8)
+}
+
+priv fn sc_is_movement_unobstructed(srv: ServerState, from: xb_math.BlockPos, to: xb_math.BlockPos) -> bool {
+    if sc_manhattan(from, to) == 1 {
+        return true
+    }
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let dz = to.z - from.z
+    let dir_x: u8 = if dx < 0i32 { 4u8 } else { 5u8 }
+    let dir_y: u8 = if dy < 0i32 { 0u8 } else { 1u8 }
+    let dir_z: u8 = if dz < 0i32 { 2u8 } else { 3u8 }
+    if dx == 0i32 {
+        sc_face_open(srv, from, dir_y) || sc_face_open(srv, from, dir_z)
+    } else if dy == 0i32 {
+        sc_face_open(srv, from, dir_x) || sc_face_open(srv, from, dir_z)
+    } else {
+        sc_face_open(srv, from, dir_x) || sc_face_open(srv, from, dir_y)
+    }
+}
+
+priv fn sc_get_valid_movement_pos(mut srv: ServerState, pos: xb_math.BlockPos) -> Option<xb_math.BlockPos> {
+    let order = sc_shuffled_neighbours(mut srv)
+    let move_pos = pos
+    for i in 0..order.len() {
+        let off = order[i]
+        let nb = xb_math.BlockPos.new(pos.x + off.0, pos.y + off.1, pos.z + off.2)
+        let transferee = srv.world.get_block(nb)
+        if sc_is_sculk_behaviour(srv, transferee) && sc_is_movement_unobstructed(srv, pos, nb) {
+            move_pos = nb
+            if sc_has_substrate_access(srv, transferee, nb) {
+                break
+            }
+        }
+    }
+    if move_pos == pos {
+        .None
+    } else {
+        .Some(move_pos)
+    }
+}
+
+priv fn sc_cursor_update(
+    mut srv: ServerState,
+    cur: SculkCursor,
+    origin: xb_math.BlockPos,
+) -> SculkCursor needs { xb_net.NetTransport } {
+    if cur.charge <= 0i32 {
+        return cur
+    }
+    if !srv.world.contains_chunk(cur.pos.chunk_pos()) {
+        return cur
+    }
+    if cur.update_delay > 0i32 {
+        let next = cur
+        next.update_delay -= 1i32
+        return next
+    }
+    let cur_state = srv.world.get_block(cur.pos)
+    let cur_beh = sc_behaviour(srv, cur_state)
+    if sc_attempt_spread_vein(mut srv, cur.pos, cur_state, cur.facings) {
+        if cur_beh != 1u8 {
+            cur_state = srv.world.get_block(cur.pos)
+            cur_beh = sc_behaviour(srv, cur_state)
+        }
+        sc_sound(mut srv, cur.pos, "minecraft:block.sculk.spread", 1.0f32, 1.0f32)
+    }
+    let next = cur
+    next.charge = sc_attempt_use_charge(mut srv, cur, origin, cur_state, cur_beh, true)
+    if next.charge <= 0i32 {
+        sc_on_discharged(mut srv, cur_state, cur.pos, cur_beh)
+        return next
+    }
+    if sc_get_valid_movement_pos(mut srv, cur.pos) is .Some(transfer) {
+        sc_on_discharged(mut srv, cur_state, cur.pos, cur_beh)
+        next.pos = transfer
+        cur_state = srv.world.get_block(transfer)
+    }
+    if sc_is_sculk_behaviour(srv, cur_state) {
+        next.facings = sc_available_faces(srv, cur_state).to_i32()
+    }
+    if cur_beh == 0u8 {
+        let dd = next.decay_delay - 1i32
+        next.decay_delay = if dd < 0i32 { 0i32 } else { dd }
+    } else {
+        next.decay_delay = 1i32
+    }
+    next.update_delay = 1i32
+    next
+}
+
+priv fn sc_on_discharged(
+    mut srv: ServerState,
+    state: u32,
+    pos: xb_math.BlockPos,
+    beh: u8,
+) needs { xb_net.NetTransport } {
+    if beh == 2u8 {
+        sc_vein_on_discharged(mut srv, state, pos)
+    }
+}
+
+priv fn sc_update_cursors(
+    mut srv: ServerState,
+    cursors: Vec<SculkCursor>,
+    origin: xb_math.BlockPos,
+) -> Vec<SculkCursor> needs { xb_net.NetTransport } {
+    let processed: Vec<SculkCursor> = Vec.new()
+    for ci in 0..cursors.len() {
+        let cur0 = cursors[ci]
+        if sc_chest_dist(cur0.pos, origin) > SC_MAX_CURSOR_DISTANCE {
+            continue
+        }
+        let cur = sc_cursor_update(mut srv, cur0, origin)
+        if cur.charge <= 0i32 {
+            broadcast_level_event(mut srv, SC_LEVEL_EVENT_CHARGE, cur.pos, 0, false, .None)
+            continue
+        }
+        let cp = cur.pos
+        let slot: i64 = -1i64
+        for mi in 0..processed.len() {
+            if processed[mi].pos == cp {
+                slot = mi.to_i64()
+                break
+            }
+        }
+        if slot < 0i64 {
+            processed.push(cur)
+        } else {
+            let idx = slot.to_u64()
+            let base = processed[idx]
+            if cur.charge + base.charge <= SC_MAX_CHARGE {
+                base.charge += cur.charge
+                if cur.update_delay < base.update_delay {
+                    base.update_delay = cur.update_delay
+                }
+                processed[idx] = base
+            } else {
+                processed.push(cur)
+            }
+        }
+    }
+    processed
+}
+
+// ---------------------------------------------------------------------------
+// Catalyst block-entity behaviour
+// ---------------------------------------------------------------------------
+
+pub fn sc_add_cursors(mut srv: ServerState, cat_pos: xb_math.BlockPos, start: xb_math.BlockPos, charge: i32) {
+    if charge <= 0i32 {
+        return
+    }
+    let pk = cat_pos.pack_long()
+    let list: Vec<SculkCursor> = match srv.stage6.sculk_catalysts.lookup(pk) {
+        .Some(v) => v,
+        .None => Vec.new(),
+    }
+    let remaining = charge
+    while remaining > 0i32 {
+        let piece = if remaining > SC_MAX_CHARGE { SC_MAX_CHARGE } else { remaining }
+        if list.len() < SC_MAX_CURSORS {
+            list.push(SculkCursor.new(start, piece))
+        }
+        remaining -= piece
+    }
+    srv.stage6.sculk_catalysts.insert(pk, move list)
+}
+
+/// Called by the ENTITY_DIE dispatch when a catalyst within 8 blocks consumed
+/// a living entity's death. Returns true for the first catalyst (experience is
+/// consumed and no XP orbs spawn).
+pub fn sc_catalyst_consume_death(
+    mut srv: ServerState,
+    cat_pos: xb_math.BlockPos,
+    x: f64,
+    y: f64,
+    z: f64,
+    source_eid: i32,
+) -> bool needs { xb_net.NetTransport } {
+    let st = srv.world.get_block(cat_pos)
+    if sc_name(srv, st) != "minecraft:sculk_catalyst" {
+        return false
+    }
+    let xp_reward = 0i32
+    if srv.stage8.mobs.kind_of(source_eid.cast_unsigned()) is .Some(mk) {
+        if mk != .Boat && mk != .Minecart {
+            xp_reward = xb_mobs.mob_spec(mk).xp_reward.to_i32()
+        }
+    } else {
+        // A dying player: the caller worked out the reward.
+        xp_reward = srv.stage8.dying_player_xp
+    }
+    if xp_reward > 0i32 {
+        let start = xb_math.BlockPos.new(
+            xb_math.floor_f64(x),
+            xb_math.floor_f64(y + 0.5),
+            xb_math.floor_f64(z),
+        )
+        sc_add_cursors(mut srv, cat_pos, start, xp_reward)
+    }
+    if srv.stage6.blocks.with_prop(st, "bloom", "true") is .Some(bs) {
+        sc_set_block(mut srv, cat_pos, bs)
+    }
+    let roll = srv.stage8.rng.next_float()
+    sc_sound(
+        mut srv,
+        cat_pos,
+        "minecraft:block.sculk_catalyst.bloom",
+        2.0f32,
+        0.6f32 + roll * 0.4f32,
+    )
+    srv.stage6.sculk_bloom_due.insert(cat_pos.pack_long(), srv.tick + SC_PULSE_TICKS)
+    true
+}
+
+pub fn sc_catalyst_tick(mut srv: ServerState, cur_tick: u64) needs { xb_net.NetTransport } {
+    if !srv.stage6.sculk_bloom_due.is_empty() {
+        let due: Vec<i64> = Vec.new()
+        {
+            let kv = srv.stage6.sculk_bloom_due.keys_view()
+            for i in 0..kv.len() {
+                let pk = kv[i]
+                if (srv.stage6.sculk_bloom_due.lookup(pk) ?? u64.MAX) <= cur_tick {
+                    due.push(pk)
+                }
+            }
+        }
+        for i in 0..due.len() {
+            let pk = due[i]
+            let _ = srv.stage6.sculk_bloom_due.remove(pk)
+            let pos = xb_math.BlockPos.unpack_long(pk)
+            let st = srv.world.get_block(pos)
+            if sc_name(srv, st) == "minecraft:sculk_catalyst" {
+                if srv.stage6.blocks.with_prop(st, "bloom", "false") is .Some(ns) {
+                    sc_set_block(mut srv, pos, ns)
+                }
+            }
+        }
+    }
+    if srv.stage6.sculk_catalysts.is_empty() {
+        return
+    }
+    let keys: Vec<i64> = Vec.new()
+    {
+        let kv = srv.stage6.sculk_catalysts.keys_view()
+        for i in 0..kv.len() {
+            keys.push(kv[i])
+        }
+    }
+    for i in 0..keys.len() {
+        let pk = keys[i]
+        let pos = xb_math.BlockPos.unpack_long(pk)
+        if !srv.world.contains_chunk(pos.chunk_pos()) {
+            continue
+        }
+        let cursors: Vec<SculkCursor> = match srv.stage6.sculk_catalysts.lookup(pk) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if cursors.len() == 0u64 {
+            continue
+        }
+        let updated = sc_update_cursors(mut srv, cursors, pos)
+        srv.stage6.sculk_catalysts.insert(pk, move updated)
+    }
+}
+
+/// Drops catalyst cursors and pending bloom resets for an unloaded chunk.
+pub fn sc_unload_chunk_state(mut srv: ServerState, cpos: xb_math.ChunkPos) {
+    if !srv.stage6.sculk_catalysts.is_empty() {
+        let keys: Vec<i64> = Vec.new()
+        {
+            let kv = srv.stage6.sculk_catalysts.keys_view()
+            for i in 0..kv.len() {
+                if xb_math.BlockPos.unpack_long(kv[i]).chunk_pos() == cpos {
+                    keys.push(kv[i])
+                }
+            }
+        }
+        for i in 0..keys.len() {
+            let _ = srv.stage6.sculk_catalysts.remove(keys[i])
+        }
+    }
+    if !srv.stage6.sculk_bloom_due.is_empty() {
+        let keys: Vec<i64> = Vec.new()
+        {
+            let kv = srv.stage6.sculk_bloom_due.keys_view()
+            for i in 0..kv.len() {
+                if xb_math.BlockPos.unpack_long(kv[i]).chunk_pos() == cpos {
+                    keys.push(kv[i])
+                }
+            }
+        }
+        for i in 0..keys.len() {
+            let _ = srv.stage6.sculk_bloom_due.remove(keys[i])
+        }
+    }
+}

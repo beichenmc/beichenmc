@@ -1,0 +1,1468 @@
+/// Data-driven enchantment registry and vanilla enchantment rules for `xb_menu`.
+/// The registry is built once at startup from the synchronized
+/// `minecraft:enchantment` registry plus the item/tag data, so every roll,
+/// offer, anvil and grindstone operation reads the same table.
+namespace xb_menu
+
+pub struct EnchantDef {
+    pub name: str,
+    pub max_level: i32,
+    pub weight: i32,
+    pub anvil_cost: i32,
+    pub min_cost_base: i32,
+    pub min_cost_per_level: i32,
+    pub max_cost_base: i32,
+    pub max_cost_per_level: i32,
+    /// Raw `exclusive_set` entries (`#tag` or direct id).
+    pub exclusive_raw: Vec<str>,
+    /// Resolved exclusive-set names.
+    pub exclusive_names: Vec<str>,
+    /// Raw `supported_items` / `primary_items` holder set reference.
+    pub supported_ref: str,
+    pub primary_ref: str,
+    /// Resolved item ids and names for the supported/primary sets.
+    pub supported_ids: Vec<u32>,
+    pub primary_ids: Vec<u32>,
+    pub supported_names: Vec<str>,
+    pub primary_names: Vec<str>,
+    /// `slots` (`EquipmentSlotGroup` names).
+    pub slots: Vec<str>,
+    /// Raw `effects` component map.
+    pub effects: xb_nbt.NbtCompound,
+    /// Decoded `minecraft:attributes` effects (data-driven attribute modifiers).
+    pub attr_effects: Vec<EnchantAttrEffect>,
+    /// Decoded `minecraft:damage_protection` effects.
+    pub protection: Vec<EnchantProtectionAmount>,
+    /// Decoded `minecraft:damage` bonuses.
+    pub damage_bonus: Vec<EnchantDamageAmount>,
+    pub knockback_amounts: Vec<f32>,
+    pub smash_amounts: Vec<f32>,
+    pub armor_effectiveness_amounts: Vec<f32>,
+    pub unbreaking_armor_chance: Vec<f32>,
+    pub unbreaking_chance: Vec<f32>,
+    pub thorns_chance: Vec<f32>,
+    pub bane_slowness_sec: Vec<f32>,
+    pub fire_aspect_sec: Vec<f32>,
+    pub wind_burst_knockback: Vec<f32>,
+    pub soul_speed_move: Vec<f32>,
+    pub soul_speed_durability_chance: Vec<f32>,
+    pub frost_radius: Vec<f32>,
+    pub lunge_impulse: Vec<f32>,
+}
+
+pub struct EnchantAttrEffect {
+    pub attribute: str,
+    pub id: str,
+    pub operation: u8,
+    pub amounts: Vec<f32>,
+}
+
+pub struct EnchantProtectionAmount {
+    pub kind: u8,
+    pub amounts: Vec<f32>,
+}
+
+pub struct EnchantDamageAmount {
+    pub kind: u8,
+    pub amounts: Vec<f32>,
+}
+
+pub fn EnchantDef.new(
+    name: str,
+    max_level: i32,
+    weight: i32,
+    anvil_cost: i32,
+) -> EnchantDef {
+    EnchantDef {
+        name: name.clone(),
+        max_level,
+        weight,
+        anvil_cost,
+        min_cost_base: 0,
+        min_cost_per_level: 0,
+        max_cost_base: 0,
+        max_cost_per_level: 0,
+        exclusive_raw: [],
+        exclusive_names: [],
+        supported_ref: "",
+        primary_ref: "",
+        supported_ids: [],
+        primary_ids: [],
+        supported_names: [],
+        primary_names: [],
+        slots: [],
+        effects: xb_nbt.NbtCompound.new(),
+        attr_effects: [],
+        protection: [],
+        damage_bonus: [],
+        knockback_amounts: [],
+        smash_amounts: [],
+        armor_effectiveness_amounts: [],
+        unbreaking_armor_chance: [],
+        unbreaking_chance: [],
+        thorns_chance: [],
+        bane_slowness_sec: [],
+        fire_aspect_sec: [],
+        wind_burst_knockback: [],
+        soul_speed_move: [],
+        soul_speed_durability_chance: [],
+        frost_radius: [],
+        lunge_impulse: [],
+    }
+}
+
+pub fn enchant_def_min_cost(d: view EnchantDef, level: i32) -> i32 {
+    d.min_cost_base + (level - 1) * d.min_cost_per_level
+}
+
+pub fn enchant_def_max_cost(d: view EnchantDef, level: i32) -> i32 {
+    d.max_cost_base + (level - 1) * d.max_cost_per_level
+}
+
+/// One weighted selection result: synced registry id + level.
+@derive(Copy, Eq, Show)
+pub struct EnchantPick {
+    pub id: i32,
+    pub level: i32,
+}
+
+pub struct EnchantmentRegistry {
+    /// Definitions in `minecraft:enchantment` registry (wire id) order.
+    pub defs: Vec<EnchantDef>,
+    pub by_name: Map<str, i32>,
+    /// Enchantment tags (`minecraft:in_enchanting_table`, `minecraft:curse`,
+    /// `minecraft:exclusive_set/*`, `minecraft:on_random_loot`, ...) as id lists
+    /// in tag order.
+    pub tag_ids: Map<str, Vec<i32>>,
+    pub curse_ids: Vec<i32>,
+    pub item_names: Vec<str>,
+    pub item_ids: Map<str, u32>,
+    /// `minecraft:enchantable.value` per item id, `-1` when the component is absent.
+    pub enchantability: Vec<i32>,
+    /// `minecraft:repairable.items` per item id (resolved item ids and names).
+    pub repairable_ids: Vec<Vec<u32>>,
+    pub repairable_names: Vec<Vec<str>>,
+    /// Parsed default item component metadata per item id (single source for anvil/grindstone/enchanting/hurt).
+    pub item_defaults: Vec<ItemDefaults>,
+}
+
+pub fn EnchantmentRegistry.new() -> EnchantmentRegistry {
+    EnchantmentRegistry {
+        defs: [],
+        by_name: Map.new(),
+        tag_ids: Map.new(),
+        curse_ids: [],
+        item_names: [],
+        item_ids: Map.new(),
+        enchantability: [],
+        repairable_ids: [],
+        repairable_names: [],
+        item_defaults: [],
+    }
+}
+
+/// Normalizes an enchantment/tag/item reference to `namespace:path`.
+pub fn enchant_norm_ref(raw: str) -> str {
+    let r = raw.trim()
+    if r.starts_with("#") {
+        return enchant_norm_ref(r[1..r.len()])
+    }
+    if r.contains(":") {
+        return r.clone()
+    }
+    "minecraft:$r"
+}
+
+priv fn normalize_tag_key(raw: str) -> str {
+    let name = if raw.starts_with("#") { raw[1..raw.len()] } else { raw[0..raw.len()] }
+    if name.contains(":") { name.clone() } else { "minecraft:$name" }
+}
+
+priv fn nbt_i32_or(comp: xb_nbt.NbtCompound, key: str, fallback: i32) -> i32 {
+    if comp.get_view(key) is .Some(tag) {
+        return match tag {
+            .Byte(v) => v.to_i32(),
+            .Short(v) => v.to_i32(),
+            .Int(v) => v,
+            .Long(v) => v.to_i32(),
+            .Float(v) => v.to_i32(),
+            .Double(v) => v.to_i32(),
+            _ => fallback,
+        }
+    }
+    fallback
+}
+
+priv fn decode_entry_nbt(bytes: [u8]) -> Option<xb_nbt.NbtCompound> {
+    try {
+        .Some(xb_nbt.decode_network(bytes)?)
+    } catch {
+        xb_nbt.NbtError.UnexpectedEof
+        | xb_nbt.NbtError.InvalidTagId(_)
+        | xb_nbt.NbtError.InvalidMutf8(_)
+        | xb_nbt.NbtError.StringTooLong(_)
+        | xb_nbt.NbtError.RootNotCompound
+        | xb_nbt.NbtError.ListMissingType
+        | xb_nbt.NbtError.NegativeListLength(_)
+        | xb_nbt.NbtError.NegativeArrayLength(_)
+        | xb_nbt.NbtError.QuotaExceeded { .. }
+        | xb_nbt.NbtError.DepthExceeded(_)
+        | xb_nbt.NbtError.InflateError(_)
+        | xb_nbt.NbtError.SnbtError { .. } => .None,
+    }
+}
+
+fn lv_any_f32(tag: view xb_nbt.NbtTag) -> f32 {
+    match tag {
+        .Byte(v) => v.to_f32(),
+        .Short(v) => v.to_f32(),
+        .Int(v) => v.to_f32(),
+        .Long(v) => v.to_f32(),
+        .Float(v) => v,
+        .Double(v) => v.to_f32(),
+        _ => 0.0f32,
+    }
+}
+
+fn lv_field_f32(c: xb_nbt.NbtCompound, key: str) -> f32 {
+    if c.get_view(key) is .Some(t) {
+        return lv_any_f32(t)
+    }
+    0.0f32
+}
+
+fn pow_f32_pos(base: f32, exp: f32) -> f32 {
+    if exp == 0.0f32 {
+        return 1.0f32
+    }
+    if exp == 1.0f32 {
+        return base
+    }
+    if base <= 0.0f32 {
+        return 0.0f32
+    }
+    let n = exp.floor()
+    let r = 1.0f32
+    let b = base
+    let e = n.to_i32()
+    while e > 0i32 {
+        if (e & 1i32) == 1i32 {
+            r *= b
+        }
+        b *= b
+        e = e >> 1
+    }
+    let frac = exp - n
+    if frac > 0.0f32 {
+        // ln(base) with power-of-two range reduction.
+        let x = base
+        let k: i32 = 0i32
+        while x > 2.0f32 {
+            x *= 0.5f32
+            k += 1i32
+        }
+        while x < 1.0f32 {
+            x *= 2.0f32
+            k -= 1i32
+        }
+        let y = (x - 1.0f32) / (x + 1.0f32)
+        let y2 = y * y
+        let term = y
+        let ln_x = y
+        for j in 1..=8i32 {
+            term *= y2
+            ln_x += term / (2i32 * j + 1i32).to_f32()
+        }
+        ln_x *= 2.0f32
+        let ln_base = ln_x + k.to_f32() * 0.6931472f32
+        let z = frac * ln_base
+        let ez = z.floor()
+        let zi = ez.to_i32()
+        let frac_z = z - ez
+        let ex = 1.0f32
+        let term_z = 1.0f32
+        for j in 1..=12i32 {
+            term_z *= frac_z / j.to_f32()
+            ex += term_z
+        }
+        if zi > 0i32 {
+            for _ in 0..zi {
+                ex *= 2.0f32
+            }
+        } else if zi < 0i32 {
+            for _ in 0..(-zi) {
+                ex *= 0.5f32
+            }
+        }
+        r *= ex
+    }
+    if std.f32.is_finite(r) { r } else { 0.0f32 }
+}
+
+fn eval_level_value(tag: view xb_nbt.NbtTag, level: i32) -> f32 {
+    match tag {
+        .Compound(c) => {
+            let raw_ty = c.get_str("type") ?? "constant"
+            let ty = if raw_ty.starts_with("minecraft:") {
+                raw_ty[10..raw_ty.len()].clone()
+            } else {
+                raw_ty.clone()
+            }
+            if ty == "linear" {
+                lv_field_f32(c, "base") + lv_field_f32(c, "per_level_above_first") * (level - 1i32).to_f32()
+            } else if ty == "clamped" {
+                let inner = match c.get_view("value") {
+                    .Some(v) => eval_level_value(v, level),
+                    .None => 0.0f32,
+                }
+                let lo = lv_field_f32(c, "min")
+                let hi = lv_field_f32(c, "max")
+                if inner < lo { lo } else if inner > hi { hi } else { inner }
+            } else if ty == "fraction" {
+                let num = match c.get_view("numerator") {
+                    .Some(v) => eval_level_value(v, level),
+                    .None => 0.0f32,
+                }
+                let den = match c.get_view("denominator") {
+                    .Some(v) => eval_level_value(v, level),
+                    .None => 0.0f32,
+                }
+                if den == 0.0f32 { 0.0f32 } else { num / den }
+            } else if ty == "levels_squared" {
+                (level * level).to_f32() + lv_field_f32(c, "added")
+            } else if ty == "lookup" {
+                let found = false
+                let out = 0.0f32
+                if c.get_list("values") is .Some(vals) {
+                    if level >= 1i32 && level.to_u64() <= vals.len() {
+                        if vals.get_view((level - 1i32).to_u64()) is .Some(v) {
+                            out = lv_any_f32(v)
+                            found = true
+                        }
+                    }
+                }
+                if found {
+                    out
+                } else if c.get_view("fallback") is .Some(f) {
+                    eval_level_value(f, level)
+                } else {
+                    0.0f32
+                }
+            } else if ty == "exponent" {
+                let b = match c.get_view("base") {
+                    .Some(v) => eval_level_value(v, level),
+                    .None => 0.0f32,
+                }
+                let p = match c.get_view("power") {
+                    .Some(v) => eval_level_value(v, level),
+                    .None => 0.0f32,
+                }
+                pow_f32_pos(b, p)
+            } else if ty == "enchantment_level" {
+                match c.get_view("amount") {
+                    .Some(v) => eval_level_value(v, level),
+                    .None => 0.0f32,
+                }
+            } else {
+                lv_field_f32(c, "value")
+            }
+        },
+        _ => lv_any_f32(tag),
+    }
+}
+
+fn build_level_amounts(tag: view xb_nbt.NbtTag, max_level: i32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for lv in 1i32..=max_level {
+        out.push(eval_level_value(tag, lv))
+    }
+    move out
+}
+
+fn protection_kind(entry: xb_nbt.NbtCompound) -> u8 {
+    if entry.get_compound("requirements") is .Some(req) {
+        if req.get_compound("predicate") is .Some(pred) {
+            if pred.get_list("tags") is .Some(tags) {
+                for i in 0..tags.len() {
+                    if tags.get_compound(i) is .Some(tc) {
+                        if tc.get_str("id") is .Some(id) {
+                            if id.contains("is_explosion") { return 1u8 }
+                            if id.contains("is_fire") { return 2u8 }
+                            if id.contains("is_projectile") { return 3u8 }
+                            if id.contains("is_fall") { return 4u8 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0u8
+}
+
+fn damage_bonus_kind(entry: xb_nbt.NbtCompound) -> u8 {
+    if entry.get_compound("requirements") is .Some(req) {
+        if req.get_str("entity") is .Some(_) {
+            if req.get_compound("predicate") is .Some(pred) {
+                if pred.get_str("minecraft:entity_type") is .Some(t) {
+                    if t.contains("sensitive_to_smite") { return 1u8 }
+                    if t.contains("sensitive_to_bane_of_arthropods") { return 2u8 }
+                    if t.contains("sensitive_to_impaling") { return 3u8 }
+                }
+            }
+        }
+    }
+    0u8
+}
+
+priv fn parse_enchant_effects(mut d: EnchantDef) {
+    let max_lv = d.max_level
+    if d.effects.get_list("minecraft:attributes") is .Some(list) {
+        for i in 0..list.len() {
+            if list.get_compound(i) is .Some(e) {
+                let attribute = e.get_str("attribute") ?? ""
+                let id = e.get_str("id") ?? ""
+                let op_s = e.get_str("operation") ?? ""
+                let op = if op_s == "add_multiplied_base" {
+                    1u8
+                } else if op_s == "add_multiplied_total" {
+                    2u8
+                } else {
+                    0u8
+                }
+                if e.get_view("amount") is .Some(av) {
+                    d.attr_effects.push(EnchantAttrEffect {
+                        attribute,
+                        id,
+                        operation: op,
+                        amounts: build_level_amounts(av, max_lv),
+                    })
+                }
+            }
+        }
+    }
+    if d.effects.get_list("minecraft:damage_protection") is .Some(list) {
+        for i in 0..list.len() {
+            if list.get_compound(i) is .Some(entry) {
+                let kind = protection_kind(entry)
+                if entry.get_compound("effect") is .Some(eff) {
+                    if eff.get_view("value") is .Some(v) {
+                        d.protection.push(EnchantProtectionAmount { kind, amounts: build_level_amounts(v, max_lv) })
+                    }
+                }
+            }
+        }
+    }
+    if d.effects.get_list("minecraft:damage") is .Some(list) {
+        for i in 0..list.len() {
+            if list.get_compound(i) is .Some(entry) {
+                let kind = damage_bonus_kind(entry)
+                if entry.get_compound("effect") is .Some(eff) {
+                    if eff.get_view("value") is .Some(v) {
+                        d.damage_bonus.push(EnchantDamageAmount { kind, amounts: build_level_amounts(v, max_lv) })
+                    }
+                }
+            }
+        }
+    }
+    let single_list = ["minecraft:knockback", "minecraft:smash_damage_per_fallen_block", "minecraft:armor_effectiveness"]
+    for s in 0..single_list.len() {
+        let key = single_list[s]
+        if d.effects.get_list(key) is .Some(list) {
+            if list.get_compound(0) is .Some(entry) {
+                if entry.get_compound("effect") is .Some(eff) {
+                    if eff.get_view("value") is .Some(v) {
+                        let amounts = build_level_amounts(v, max_lv)
+                        if key == "minecraft:knockback" {
+                            for j in 0..amounts.len() { d.knockback_amounts.push(amounts[j]) }
+                        } else if key == "minecraft:smash_damage_per_fallen_block" {
+                            for j in 0..amounts.len() { d.smash_amounts.push(amounts[j]) }
+                        } else {
+                            for j in 0..amounts.len() { d.armor_effectiveness_amounts.push(amounts[j]) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if d.effects.get_list("minecraft:item_damage") is .Some(list) {
+        for i in 0..list.len() {
+            if list.get_compound(i) is .Some(entry) {
+                let armor = false
+                let inverted = false
+                if entry.get_compound("requirements") is .Some(req) {
+                    if req.get_compound("term") is .Some(_) {
+                        inverted = true
+                    }
+                    if req.get_compound("predicate") is .Some(pred) {
+                        if pred.get_str("items") is .Some(items) {
+                            if items.contains("armor") { armor = true }
+                        }
+                    }
+                }
+                let _ = inverted
+                if entry.get_compound("effect") is .Some(eff) {
+                    if eff.get_view("chance") is .Some(chance) {
+                        let amounts = build_level_amounts(chance, max_lv)
+                        if armor {
+                            for j in 0..amounts.len() { d.unbreaking_armor_chance.push(amounts[j]) }
+                        } else {
+                            for j in 0..amounts.len() { d.unbreaking_chance.push(amounts[j]) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if d.effects.get_list("minecraft:post_attack") is .Some(list) {
+        for i in 0..list.len() {
+            if list.get_compound(i) is .Some(entry) {
+                if entry.get_compound("effect") is .Some(eff) {
+                    let etype = eff.get_str("type") ?? ""
+                    if etype == "minecraft:apply_mob_effect" {
+                        if eff.get_str("to_apply") is .Some(t) && t.contains("slowness") {
+                            if eff.get_view("max_duration") is .Some(v) {
+                                let amounts = build_level_amounts(v, max_lv)
+                                for j in 0..amounts.len() { d.bane_slowness_sec.push(amounts[j]) }
+                            }
+                        }
+                    } else if etype == "minecraft:ignite" {
+                        if eff.get_view("duration") is .Some(v) {
+                            let amounts = build_level_amounts(v, max_lv)
+                            for j in 0..amounts.len() { d.fire_aspect_sec.push(amounts[j]) }
+                        }
+                    } else if etype == "minecraft:explode" {
+                        if eff.get_view("knockback_multiplier") is .Some(v) {
+                            let amounts = build_level_amounts(v, max_lv)
+                            for j in 0..amounts.len() { d.wind_burst_knockback.push(amounts[j]) }
+                        }
+                    } else if etype == "minecraft:all_of" {
+                        if entry.get_compound("requirements") is .Some(req) {
+                            if req.get_compound("chance") is .Some(ch) {
+                                if ch.get_view("amount") is .Some(v) {
+                                    let amounts = build_level_amounts(v, max_lv)
+                                    for j in 0..amounts.len() { d.thorns_chance.push(amounts[j]) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if d.effects.get_list("minecraft:post_piercing_attack") is .Some(list) {
+        if list.get_compound(0) is .Some(entry) {
+            if entry.get_compound("effect") is .Some(eff) {
+                if eff.get_list("effects") is .Some(inner) {
+                    for i in 0..inner.len() {
+                        if inner.get_compound(i) is .Some(c) {
+                            if (c.get_str("type") ?? "") == "minecraft:apply_impulse" {
+                                if c.get_view("magnitude") is .Some(v) {
+                                    let amounts = build_level_amounts(v, max_lv)
+                                    for j in 0..amounts.len() { d.lunge_impulse.push(amounts[j]) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if d.effects.get_list("minecraft:location_changed") is .Some(list) {
+        for i in 0..list.len() {
+            if list.get_compound(i) is .Some(entry) {
+                if entry.get_compound("effect") is .Some(eff) {
+                    let etype = eff.get_str("type") ?? ""
+                    if etype == "minecraft:all_of" {
+                        if eff.get_list("effects") is .Some(inner) {
+                            for j in 0..inner.len() {
+                                if inner.get_compound(j) is .Some(c) {
+                                    if (c.get_str("type") ?? "") == "minecraft:attribute" {
+                                        if (c.get_str("attribute") ?? "") == "minecraft:movement_speed" {
+                                            if c.get_view("amount") is .Some(v) {
+                                                let amounts = build_level_amounts(v, max_lv)
+                                                for k in 0..amounts.len() { d.soul_speed_move.push(amounts[k]) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if etype == "minecraft:replace_disk" {
+                        if eff.get_view("radius") is .Some(v) {
+                            let amounts = build_level_amounts(v, max_lv)
+                            for k in 0..amounts.len() { d.frost_radius.push(amounts[k]) }
+                        }
+                    } else if etype == "minecraft:change_item_damage" {
+                        let amounts: Vec<f32> = []
+                        for lv in 1i32..=max_lv {
+                            amounts.push(0.04f32 * lv.to_f32())
+                        }
+                        for k in 0..amounts.len() { d.soul_speed_durability_chance.push(amounts[k]) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_enchant_def(name: str, data: xb_nbt.NbtCompound) -> EnchantDef {
+    let d = EnchantDef.new(
+        name,
+        nbt_i32_or(data, "max_level", 1),
+        nbt_i32_or(data, "weight", 1),
+        nbt_i32_or(data, "anvil_cost", 0),
+    )
+    let min_b = 0
+    let min_p = 0
+    let max_b = 0
+    let max_p = 0
+    if data.get_compound("min_cost") is .Some(c) {
+        min_b = nbt_i32_or(c, "base", 0)
+        min_p = nbt_i32_or(c, "per_level_above_first", 0)
+    }
+    if data.get_compound("max_cost") is .Some(c) {
+        max_b = nbt_i32_or(c, "base", 0)
+        max_p = nbt_i32_or(c, "per_level_above_first", 0)
+    }
+    d.min_cost_base = min_b
+    d.min_cost_per_level = min_p
+    d.max_cost_base = max_b
+    d.max_cost_per_level = max_p
+    if data.get_str("supported_items") is .Some(v) {
+        d.supported_ref = v
+    }
+    if data.get_str("primary_items") is .Some(v) {
+        d.primary_ref = v
+    }
+    if data.get_list("slots") is .Some(slots) {
+        for i in 0..slots.len() {
+            if slots.get_str(i) is .Some(s) {
+                d.slots.push(s)
+            }
+        }
+    }
+    match data.get_view("exclusive_set") {
+        .Some(.String(s)) => d.exclusive_raw.push(s.clone()),
+        .Some(.List(l)) => {
+            for i in 0..l.len() {
+                if l.get_str(i) is .Some(s) {
+                    d.exclusive_raw.push(s)
+                }
+            }
+        },
+        _ => {},
+    }
+    if data.get_compound("effects") is .Some(fx) {
+        d.effects = move fx
+        parse_enchant_effects(mut d)
+    }
+    d
+}
+
+priv fn resolve_item_ref(
+    ref_raw: str,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+    item_names: [str],
+) -> (Vec<u32>, Vec<str>) {
+    let ids: Vec<u32> = []
+    let names: Vec<str> = []
+    let r = ref_raw.trim()
+    if r.is_empty() {
+        return (move ids, move names)
+    }
+    if r.starts_with("#") {
+        let tag_name = normalize_tag_key(r)
+        if tags is .Some(tags_reg) {
+            if tags_reg.tag_ids("minecraft:item", tag_name) is .Some(tids) {
+                for i in 0..tids.len() {
+                    let id = tids[i]
+                    ids.push(id)
+                    let idx = id.to_u64()
+                    if idx < item_names.len() {
+                        names.push(item_names[idx].clone())
+                    }
+                }
+            }
+        }
+    } else {
+        let full = enchant_norm_ref(r)
+        names.push(full.clone())
+        if items is .Some(items_reg) {
+            if items_reg.id_by_name(full) is .Some(id) {
+                ids.push(id)
+            }
+        }
+    }
+    (move ids, move names)
+}
+
+/// Builds the registry once from `minecraft:enchantment` synchronized registry
+/// entries plus item/tag data.
+pub fn EnchantmentRegistry.load_from(
+    sr: view xb_synced_reg.SyncedRegistries,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+) -> EnchantmentRegistry {
+    let reg = EnchantmentRegistry.new()
+
+    // Item records: names, ids, parsed SNBT defaults, enchantability, full repairable sets.
+    if items is .Some(items_reg) {
+        for i in 0..items_reg.items.len() {
+            if items_reg.items.get_view(i) is .Some(rec) {
+                reg.item_names.push(rec.name.clone())
+                reg.item_ids.insert(rec.name.clone(), rec.id)
+                let defaults = item_defaults_from_record(rec)
+                let ench = if defaults.has_enchantable { defaults.enchantable } else { -1 }
+                reg.enchantability.push(ench)
+                let rep_ids: Vec<u32> = []
+                let rep_names: Vec<str> = []
+                for r_i in 0..defaults.repairable.len() {
+                    let (rids, rnames) = resolve_item_ref(defaults.repairable[r_i], items, tags, reg.item_names.view_of())
+                    for j in 0..rids.len() {
+                        rep_ids.push(rids[j])
+                    }
+                    for j in 0..rnames.len() {
+                        rep_names.push(rnames[j].clone())
+                    }
+                }
+                reg.repairable_ids.push(move rep_ids)
+                reg.repairable_names.push(move rep_names)
+                reg.item_defaults.push(move defaults)
+            }
+        }
+    }
+
+    // Enchantment tag membership, in tag order (normalized to `minecraft:<path>`).
+    if tags is .Some(tags_reg) {
+        if tags_reg.by_registry.get_view("minecraft:enchantment") is .Some(tmap) {
+            let keys = tmap.keys_view()
+            for i in 0..keys.len() {
+                let key = keys[i]
+                if tmap.get_view(key) is .Some(entry) {
+                    let ids: Vec<i32> = []
+                    for j in 0..entry.ids.len() {
+                        ids.push(entry.ids[j].cast_signed())
+                    }
+                    reg.tag_ids.insert(normalize_tag_key(key), move ids)
+                }
+            }
+        }
+    }
+
+    // Enchantment definitions in synced registry (wire id) order.
+    if sr.find_registry("minecraft:enchantment") is .Some(ridx) {
+        if sr.registries.get_view(ridx) is .Some(sreg) {
+            for i in 0..sreg.entries.len() {
+                if sreg.entries.get_view(i) is .Some(entry) {
+                    let def_name = entry.id.clone()
+                    let decoded: Option<xb_nbt.NbtCompound> = match entry.nbt_bytes {
+                        .Some(raw) => decode_entry_nbt(raw.view_of()),
+                        .None => .None,
+                    }
+                    if decoded is .Some(data) {
+                        let def = parse_enchant_def(def_name, data)
+                        let id = reg.defs.len().to_i32()
+                        reg.by_name.insert(def_name, id)
+                        reg.defs.push(move def)
+                    }
+                }
+            }
+        }
+    }
+
+    // Resolve supported/primary item sets.
+    for i in 0..reg.defs.len() {
+        let sref = reg.defs[i].supported_ref.clone()
+        let pref = reg.defs[i].primary_ref.clone()
+        let (sids, snames) = resolve_item_ref(sref, items, tags, reg.item_names.view_of())
+        reg.defs[i].supported_ids = move sids
+        reg.defs[i].supported_names = move snames
+        if !pref.is_empty() {
+            let (pids, pnames) = resolve_item_ref(pref, items, tags, reg.item_names.view_of())
+            reg.defs[i].primary_ids = move pids
+            reg.defs[i].primary_names = move pnames
+        }
+    }
+
+    // Resolve exclusive sets to enchantment names.
+    for i in 0..reg.defs.len() {
+        let raws: Vec<str> = []
+        for j in 0..reg.defs[i].exclusive_raw.len() {
+            raws.push(reg.defs[i].exclusive_raw[j].clone())
+        }
+        for j in 0..raws.len() {
+            let raw = raws[j]
+            if raw.starts_with("#") {
+                let key = normalize_tag_key(raw)
+                if reg.tag_ids.get_view(key) is .Some(ids) {
+                    for k in 0..ids.len() {
+                        let ename = ""
+                        if reg.defs.get_view(ids[k].to_u64()) is .Some(d) {
+                            ename = d.name.clone()
+                        }
+                        if !ename.is_empty() {
+                            reg.defs[i].exclusive_names.push(ename)
+                        }
+                    }
+                }
+            } else {
+                let n = enchant_norm_ref(raw)
+                reg.defs[i].exclusive_names.push(n)
+            }
+        }
+    }
+
+    if reg.tag_ids.get_view("minecraft:curse") is .Some(ids) {
+        for i in 0..ids.len() {
+            reg.curse_ids.push(ids[i])
+        }
+    }
+
+    move reg
+}
+
+/// Parses `synced_registries.json` bytes via `xb_synced_reg` and builds the
+/// shared `EnchantmentRegistry` using the exact same `load_from` pipeline as
+/// the live server.
+pub fn EnchantmentRegistry.load_from_synced_json(
+    bytes: [u8],
+    path: str,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+) -> EnchantmentRegistry fails { xb_synced_reg.SyncedError } {
+    let sr = xb_synced_reg.SyncedRegistries.parse_bytes(bytes, path)?
+    EnchantmentRegistry.load_from(sr, items, tags)
+}
+
+pub fn EnchantmentRegistry.defaults_of(reg: EnchantmentRegistry, item_id: u32) -> Option<view ItemDefaults> {
+    reg.item_defaults.get_view(item_id.to_u64())
+}
+
+pub fn EnchantmentRegistry.is_enchantable_stack(
+    reg: EnchantmentRegistry,
+    item_id: u32,
+    has_enchants: bool,
+    enchants_empty: bool,
+) -> bool {
+    if item_id == 0u32 {
+        return false
+    }
+    if reg.defaults_of(item_id) is .Some(d) {
+        if !d.has_enchantable {
+            return false
+        }
+        return if has_enchants { enchants_empty } else { d.enchantments_empty }
+    }
+    reg.enchantability_of(item_id) >= 0 && !has_enchants
+}
+
+/// True when `def.slots` matches equipment slot name (`head`, `chest`, `legs`,
+/// `feet`, `mainhand`, `offhand`).
+pub fn enchant_def_matches_slot(d: view EnchantDef, slot: str) -> bool {
+    for i in 0..d.slots.len() {
+        let g = d.slots[i]
+        if g == "any" {
+            return true
+        }
+        if g == "armor" && (slot == "head" || slot == "chest" || slot == "legs" || slot == "feet") {
+            return true
+        }
+        if g == "hand" && (slot == "mainhand" || slot == "offhand") {
+            return true
+        }
+        if g == slot {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether a holder-set reference (`#tag` or direct item id) matches `item_id`/`item_name`.
+pub fn enchant_ref_accepts_item(
+    tags: xb_data.TagRegistry,
+    reference: str,
+    item_id: u32,
+    item_name: str,
+) -> bool {
+    if reference.starts_with("#") {
+        let tag = reference[1u64..reference.len()].clone()
+        return tags.tag_contains("minecraft:item", tag, item_id)
+    }
+    if reference == item_name {
+        return true
+    }
+    if !reference.contains(":") && "minecraft:$reference" == item_name {
+        return true
+    }
+    false
+}
+
+pub fn EnchantmentRegistry.def_at(reg: EnchantmentRegistry, id: i32) -> Option<view EnchantDef> {
+    if id < 0 {
+        return .None
+    }
+    reg.defs.get_view(id.to_u64())
+}
+
+pub fn EnchantmentRegistry.id_of(reg: EnchantmentRegistry, name: str) -> Option<i32> {
+    let full = enchant_norm_ref(name)
+    reg.by_name.lookup(full)
+}
+
+pub fn EnchantmentRegistry.get_def(reg: EnchantmentRegistry, name: str) -> Option<view EnchantDef> {
+    let .Some(id) = reg.id_of(name) else { return .None }
+    reg.defs.get_view(id.to_u64())
+}
+
+pub fn EnchantmentRegistry.name_of(reg: EnchantmentRegistry, id: i32) -> Option<str> {
+    if id < 0 {
+        return .None
+    }
+    if reg.defs.get_view(id.to_u64()) is .Some(d) {
+        return .Some(d.name.clone())
+    }
+    .None
+}
+
+pub fn EnchantmentRegistry.item_name(reg: EnchantmentRegistry, item_id: u32) -> str {
+    if reg.item_names.get_view(item_id.to_u64()) is .Some(n) {
+        return n.to_owned()
+    }
+    ""
+}
+
+pub fn EnchantmentRegistry.item_id(reg: EnchantmentRegistry, name: str) -> Option<u32> {
+    let full = enchant_norm_ref(name)
+    if reg.item_ids.lookup(full) is .Some(id) {
+        return .Some(id)
+    }
+    .None
+}
+
+pub fn EnchantmentRegistry.is_plain_book(reg: EnchantmentRegistry, item_id: u32) -> bool {
+    reg.item_name(item_id) == "minecraft:book"
+}
+
+pub fn EnchantmentRegistry.is_enchanted_book(reg: EnchantmentRegistry, item_id: u32) -> bool {
+    reg.item_name(item_id) == "minecraft:enchanted_book"
+}
+
+/// `minecraft:enchantable.value` of an item; `-1` when absent.
+pub fn EnchantmentRegistry.enchantability_of(reg: EnchantmentRegistry, item_id: u32) -> i32 {
+    let idx = item_id.to_u64()
+    if idx < reg.enchantability.len() {
+        return reg.enchantability[idx]
+    }
+    if reg.is_plain_book(item_id) {
+        return 1
+    }
+    -1
+}
+
+fn list_has_u32(xs: [u32], v: u32) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == v {
+            return true
+        }
+    }
+    false
+}
+
+fn list_has_str(xs: [str], v: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == v {
+            return true
+        }
+    }
+    false
+}
+
+fn def_supported(d: view EnchantDef, item_id: u32, item_name: str) -> bool {
+    if item_id != 0u32 && list_has_u32(d.supported_ids, item_id) {
+        return true
+    }
+    if !item_name.is_empty() && list_has_str(d.supported_names, item_name) {
+        return true
+    }
+    false
+}
+
+fn def_primary(d: view EnchantDef, item_id: u32, item_name: str) -> bool {
+    if !def_supported(d, item_id, item_name) {
+        return false
+    }
+    if d.primary_ref.is_empty() {
+        return true
+    }
+    if item_id != 0u32 && list_has_u32(d.primary_ids, item_id) {
+        return true
+    }
+    if !item_name.is_empty() && list_has_str(d.primary_names, item_name) {
+        return true
+    }
+    false
+}
+
+pub fn EnchantmentRegistry.is_supported_item(reg: EnchantmentRegistry, name: str, item_id: u32) -> bool {
+    let .Some(d) = reg.get_def(name) else { return false }
+    def_supported(d, item_id, reg.item_name(item_id))
+}
+
+pub fn EnchantmentRegistry.is_primary_item(reg: EnchantmentRegistry, name: str, item_id: u32) -> bool {
+    let .Some(d) = reg.get_def(name) else { return false }
+    def_primary(d, item_id, reg.item_name(item_id))
+}
+
+pub fn EnchantmentRegistry.def_supported_item(reg: EnchantmentRegistry, id: i32, item_id: u32) -> bool {
+    let .Some(d) = reg.def_at(id) else { return false }
+    def_supported(d, item_id, reg.item_name(item_id))
+}
+
+pub fn EnchantmentRegistry.compatible(reg: EnchantmentRegistry, a: i32, b: i32) -> bool {
+    if a == b {
+        return false
+    }
+    if reg.def_at(a) is .Some(da) {
+        if reg.def_at(b) is .Some(db) {
+            return !list_has_str(da.exclusive_names, db.name)
+                && !list_has_str(db.exclusive_names, da.name)
+        }
+    }
+    true
+}
+
+pub fn EnchantmentRegistry.compatible_names(reg: EnchantmentRegistry, a: str, b: str) -> bool {
+    let af = enchant_norm_ref(a)
+    let bf = enchant_norm_ref(b)
+    if af == bf {
+        return false
+    }
+    let .Some(ai) = reg.id_of(af) else { return true }
+    let .Some(bi) = reg.id_of(bf) else { return true }
+    reg.compatible(ai, bi)
+}
+
+pub fn EnchantmentRegistry.is_curse(reg: EnchantmentRegistry, id: i32) -> bool {
+    for i in 0..reg.curse_ids.len() {
+        if reg.curse_ids[i] == id {
+            return true
+        }
+    }
+    if reg.def_at(id) is .Some(d) {
+        return d.name.ends_with("_curse")
+    }
+    false
+}
+
+pub fn EnchantmentRegistry.is_curse_name(reg: EnchantmentRegistry, name: str) -> bool {
+    if reg.id_of(name) is .Some(id) {
+        return reg.is_curse(id)
+    }
+    let n = enchant_norm_ref(name)
+    n.ends_with("_curse")
+}
+
+/// All enchantment ids of a tag in tag order.
+pub fn EnchantmentRegistry.tag_enchantments(reg: EnchantmentRegistry, raw_tag: str) -> Vec<i32> {
+    let key = normalize_tag_key(raw_tag)
+    let out: Vec<i32> = []
+    if reg.tag_ids.get_view(key) is .Some(ids) {
+        for i in 0..ids.len() {
+            out.push(ids[i])
+        }
+    }
+    move out
+}
+
+/// Candidate ids for a loot `options` holder set.
+pub fn EnchantmentRegistry.option_candidates(reg: EnchantmentRegistry, tag_or_none: Option<str>, names: [str]) -> Vec<i32> {
+    let out: Vec<i32> = []
+    if tag_or_none is .Some(tag) {
+        let ids = reg.tag_enchantments(tag)
+        for i in 0..ids.len() {
+            out.push(ids[i])
+        }
+        return move out
+    }
+    if names.len() > 0 {
+        for i in 0..names.len() {
+            let raw = names[i]
+            if raw.starts_with("#") {
+                let ids = reg.tag_enchantments(raw)
+                for j in 0..ids.len() {
+                    out.push(ids[j])
+                }
+            } else if reg.id_of(raw) is .Some(id) {
+                out.push(id)
+            }
+        }
+        return move out
+    }
+    for i in 0..reg.defs.len() {
+        out.push(i.to_i32())
+    }
+    move out
+}
+
+/// `EnchantmentHelper.getAvailableEnchantmentResults`: candidates in stream
+/// order at the highest level whose `[min_cost, max_cost]` band contains `value`.
+pub fn available_enchantment_results(
+    reg: EnchantmentRegistry,
+    value: i32,
+    item_id: u32,
+    is_book: bool,
+    candidates: [i32],
+) -> Vec<EnchantPick> {
+    let out: Vec<EnchantPick> = []
+    let item_name = reg.item_name(item_id)
+    for i in 0..candidates.len() {
+        let cid = candidates[i]
+        let .Some(d) = reg.def_at(cid) else { continue }
+        if !(is_book || def_primary(d, item_id, item_name)) {
+            continue
+        }
+        let level = d.max_level
+        while level >= 1 {
+            if value >= enchant_def_min_cost(d, level) && value <= enchant_def_max_cost(d, level) {
+                out.push(EnchantPick { id: cid, level })
+                break
+            }
+            level -= 1
+        }
+    }
+    move out
+}
+
+/// `WeightedRandom.getRandomItem`: total weight, `nextInt(total)`, walk order.
+fn weighted_enchantment_pick(
+    reg: EnchantmentRegistry,
+    mut rng: xb_rng.RandomSource,
+    list: [EnchantPick],
+) -> Option<EnchantPick> {
+    let total: i64 = 0
+    for i in 0..list.len() {
+        let w: i32 = match reg.def_at(list[i].id) {
+            .Some(d) => if d.weight < 0 { 0 } else { d.weight },
+            .None => 0,
+        }
+        total += w.to_i64()
+    }
+    if total <= 0 {
+        return .None
+    }
+    let bound = if total > 2147483647i64 { 2147483647i32 } else { total.to_i32() }
+    let roll0 = rng.next_int_bounded(bound)
+    let roll = roll0.to_i64()
+    for i in 0..list.len() {
+        let w: i32 = match reg.def_at(list[i].id) {
+            .Some(d) => if d.weight < 0 { 0 } else { d.weight },
+            .None => 0,
+        }
+        if roll < w.to_i64() {
+            return .Some(list[i])
+        }
+        roll -= w.to_i64()
+    }
+    .None
+}
+
+fn round_positive_f32_i32(v: f32) -> i32 {
+    let rounded = std.f32.round(v)
+    if rounded <= -2147483648.0f32 {
+        return -2147483648
+    }
+    if rounded >= 2147483647.0f32 {
+        return 2147483647
+    }
+    rounded.to_i32()
+}
+
+/// `EnchantRandomlyFunction`: picks one candidate uniformly (filtering by
+/// `supported_items` when `only_compatible && !is_book`) and draws level `1..=max_level`.
+pub fn enchant_randomly(
+    reg: EnchantmentRegistry,
+    mut rng: xb_rng.RandomSource,
+    item_id: u32,
+    is_book: bool,
+    candidates: [i32],
+    only_compatible: bool,
+) -> Option<EnchantPick> {
+    let check_compat = !is_book && only_compatible
+    let kept: Vec<i32> = []
+    for i in 0..candidates.len() {
+        let cid = candidates[i]
+        if !check_compat || reg.def_supported_item(cid, item_id) {
+            kept.push(cid)
+        }
+    }
+    if kept.is_empty() {
+        return .None
+    }
+    let pick_i = rng.next_int_bounded(kept.len().to_i32())
+    let pi = if pick_i < 0 { 0u64 } else { pick_i.to_u64() }
+    let pi = if pi >= kept.len() { kept.len() - 1u64 } else { pi }
+    let cid = kept[pi]
+    let max_level = match reg.def_at(cid) {
+        .Some(d) => if d.max_level < 1 { 1 } else { d.max_level },
+        .None => 1,
+    }
+    let level = if max_level <= 1 { 1 } else { 1 + rng.next_int_bounded(max_level) }
+    .Some(EnchantPick { id: cid, level })
+}
+
+/// Counts valid enchantment-power bookshelves around `(cx, cy, cz)`.
+pub fn count_enchant_bookshelves(
+    cells: Map<i64, u32>,
+    tags: xb_data.TagRegistry,
+    air_id: u32,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+) -> i32 {
+    let count = 0
+    for ox in -2i32..=2i32 {
+        for oy in 0i32..=1i32 {
+            for oz in -2i32..=2i32 {
+                if ox.abs() != 2 && oz.abs() != 2 {
+                    continue
+                }
+                let shelf_id = cells.lookup(item_cell_key(cx + ox, cy + oy, cz + oz)) ?? air_id
+                let mid_id = cells.lookup(item_cell_key(cx + ox / 2, cy + oy, cz + oz / 2)) ?? air_id
+                if tags.tag_contains("minecraft:block", "enchantment_power_provider", shelf_id)
+                    && tags.tag_contains("minecraft:block", "enchantment_power_transmitter", mid_id)
+                {
+                    count += 1
+                }
+            }
+        }
+    }
+    count
+}
+
+/// `EnchantmentHelper.getEnchantmentCost`: single-source slot cost draw.
+pub fn enchant_offer_cost_at(
+    mut rng: xb_rng.RandomSource,
+    slot: i32,
+    shelves_in: i32,
+    enchantable: bool,
+) -> i32 {
+    if !enchantable {
+        return 0
+    }
+    let shelves = if shelves_in > 15 { 15 } else if shelves_in < 0 { 0 } else { shelves_in }
+    let raw = rng.next_int_bounded(8) + 1 + (shelves >> 1) + rng.next_int_bounded(shelves + 1)
+    let cost0 = if slot == 0 {
+        let v = raw / 3
+        if v < 1 { 1 } else { v }
+    } else if slot == 1 {
+        raw * 2 / 3 + 1
+    } else {
+        let s2 = shelves * 2
+        if raw > s2 { raw } else { s2 }
+    }
+    if cost0 < slot + 1 { 0 } else { cost0 }
+}
+
+/// `EnchantmentMenu.getEnchantmentList`: reseeds `seed + slot`, selects
+/// enchantments, drops one when enchanting a plain book with multiple picks,
+/// and returns both the list and the advanced RNG (used for clue draws).
+pub fn enchant_offer_list(
+    reg: EnchantmentRegistry,
+    item_id: u32,
+    cost: i32,
+    seed: i32,
+    slot: i32,
+) -> (Vec<EnchantPick>, xb_rng.RandomSource) {
+    let adj = enchant_wrap_add_i32(seed, slot)
+    let r = xb_rng.RandomSource.legacy(adj.to_i64())
+    let out: Vec<EnchantPick> = []
+    let ench = reg.enchantability_of(item_id)
+    if item_id == 0u32 || cost <= 0 || ench < 0 {
+        return (move out, r)
+    }
+    let candidates = reg.tag_enchantments("minecraft:in_enchanting_table")
+    let is_book = reg.is_plain_book(item_id)
+    let list = select_enchantment(reg, mut r, ench, item_id, is_book, cost, candidates.view_of())
+    if is_book && list.len() > 1 {
+        let drop_i = r.next_int_bounded(list.len().to_i32())
+        let di = if drop_i < 0 { 0u64 } else { drop_i.to_u64() }
+        if di >= list.len() {
+            di = list.len() - 1u64
+        }
+        let kept: Vec<EnchantPick> = []
+        for j in 0..list.len() {
+            if j != di {
+                kept.push(list[j])
+            }
+        }
+        list = move kept
+    }
+    (move list, r)
+}
+
+/// `EnchantmentHelper.selectEnchantment`: exact vanilla draw order.
+/// `enchantability` is `-1` when the item has no `minecraft:enchantable` component.
+pub fn select_enchantment(
+    reg: EnchantmentRegistry,
+    mut rng: xb_rng.RandomSource,
+    enchantability: i32,
+    item_id: u32,
+    is_book: bool,
+    cost: i32,
+    candidates: [i32],
+) -> Vec<EnchantPick> {
+    let results: Vec<EnchantPick> = []
+    if enchantability < 0 {
+        return move results
+    }
+    let widen = enchantability / 4 + 1
+    let c0 = cost + 1 + rng.next_int_bounded(widen) + rng.next_int_bounded(widen)
+    let span = (rng.next_float() + rng.next_float() - 1.0f32) * 0.15f32
+    let adjusted = c0.to_f32() + c0.to_f32() * span
+    let rounded = round_positive_f32_i32(adjusted)
+    let c = if rounded < 1 { 1 } else { rounded }
+
+    let available = available_enchantment_results(reg, c, item_id, is_book, candidates)
+    if available.is_empty() {
+        return move results
+    }
+    if weighted_enchantment_pick(reg, mut rng, available.view_of()) is .Some(first) {
+        results.push(first)
+        let last_id = first.id
+        while rng.next_int_bounded(50) <= c {
+            let kept: Vec<EnchantPick> = []
+            for i in 0..available.len() {
+                let e = available[i]
+                if reg.compatible(last_id, e.id) {
+                    kept.push(e)
+                }
+            }
+            available = move kept
+            if available.is_empty() {
+                break
+            }
+            if weighted_enchantment_pick(reg, mut rng, available.view_of()) is .Some(pick) {
+                results.push(pick)
+                last_id = pick.id
+            }
+            c = c / 2
+        }
+    }
+    move results
+}
+
+@overflow(wrap)
+pub fn enchant_wrap_add_i32(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn EnchantmentPick.name(reg: EnchantmentRegistry, p: EnchantPick) -> str {
+    reg.name_of(p.id) ?? ""
+}
+
+/// `EnchantmentMenu.slotsChanged` costs + clues for the three buttons.
+/// Returns the offers (`level_cost`, clue id/level) in button order.
+pub fn compute_enchant_offers(
+    reg: EnchantmentRegistry,
+    item_id: u32,
+    has_enchants: bool,
+    shelves_in: u8,
+    seed: i64,
+) -> Vec<EnchantOffer> {
+    let offers: Vec<EnchantOffer> = []
+    let present = reg.is_enchantable_stack(item_id, has_enchants, !has_enchants) && item_id != 0u32
+    if !present {
+        for _ in 0..3 {
+            offers.push(EnchantOffer { level_cost: 0u32, clue_id: -1i32, clue_level: 0u8 })
+        }
+        return move offers
+    }
+    let shelves = if shelves_in > 15u8 { 15i32 } else { shelves_in.to_i32() }
+    let rng = xb_rng.RandomSource.legacy(seed)
+    let costs: Vec<i32> = []
+    for tier in 0..3i32 {
+        costs.push(enchant_offer_cost_at(mut rng, tier, shelves, true))
+    }
+    let seed32 = seed.to_i32()
+    for tier in 0..3i32 {
+        let cost = costs[tier.to_u64()]
+        let clue_id: i32 = -1
+        let clue_level: i32 = 0
+        if cost > 0 {
+            let (list, r) = enchant_offer_list(reg, item_id, cost, seed32, tier)
+            if !list.is_empty() {
+                let pick = r.next_int_bounded(list.len().to_i32())
+                let pi = if pick < 0 { 0u64 } else { pick.to_u64() }
+                if pi >= list.len() {
+                    pi = list.len() - 1u64
+                }
+                if list.get_view(pi) is .Some(p) {
+                    clue_id = p.id
+                    clue_level = p.level
+                }
+            }
+        }
+        offers.push(EnchantOffer {
+            level_cost: if cost > 0 { cost.to_u32() } else { 0u32 },
+            clue_id,
+            clue_level: if clue_level < 0 { 0u8 } else if clue_level > 255 { 255u8 } else { clue_level.to_u8() },
+        })
+    }
+    move offers
+}
+
+/// `EnchantmentMenu.getEnchantmentList`: reseed seed+slot, select, drop one
+/// offer for a plain book when more than one was chosen.
+pub fn selected_enchantments(
+    reg: EnchantmentRegistry,
+    item_id: u32,
+    has_enchants: bool,
+    cost: i32,
+    seed: i64,
+    slot: i32,
+) -> Vec<EnchantPick> {
+    if item_id == 0u32 || has_enchants || cost <= 0 {
+        return []
+    }
+    let (list, _rng) = enchant_offer_list(reg, item_id, cost, seed.to_i32(), slot)
+    move list
+}
+
+/// Re-rolls a player's enchantment seed after a successful enchant.
+pub fn reroll_enchant_seed(seed: i32) -> i32 {
+    let r = xb_rng.RandomSource.legacy(seed.to_i64())
+    let n = r.next_int() & 0x7fffffff
+    if n <= 0 { 1 } else { n }
+}
+
+/// Level of `name` on `stack` (`0` when absent). Covers every enchantment,
+/// including ones that were loaded from raw `minecraft:enchantments` /
+/// `minecraft:stored_enchantments` components.
+pub fn level_of(stack: ItemStack, name: str) -> i32 {
+    let needle = enchant_norm_ref(name)
+    for i in 0..stack.enchants.len() {
+        if stack.enchants.get_view(i) is .Some(e) {
+            if e.name == needle {
+                return e.level.to_i32()
+            }
+        }
+    }
+    if stack.components.get_compound("minecraft:enchantments") is .Some(ec) {
+        if ec.get_int(needle) is .Some(v) {
+            return v
+        }
+        if ec.get_int(name) is .Some(v) {
+            return v
+        }
+    }
+    if stack.components.get_compound("minecraft:stored_enchantments") is .Some(ec) {
+        if ec.get_int(needle) is .Some(v) {
+            return v
+        }
+        if ec.get_int(name) is .Some(v) {
+            return v
+        }
+    }
+    0
+}

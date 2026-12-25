@@ -1,0 +1,266 @@
+/// Versioned, length-checked control-plane messages exchanged during a
+/// zero-drop hot restart: Supervisor <-> Worker and Worker A <-> Worker B
+/// over an anonymous Unix socketpair.
+namespace xb_hot_restart
+
+/// Magic header pinning the XBeichen hot-restart binary envelope.
+pub const HANDOFF_MAGIC: [u8; 8] = [0x42u8, 0x43u8, 0x48u8, 0x4fu8, 0x54u8, 0x52u8, 0x30u8, 0x31u8]
+
+/// Snapshot and control-frame schema version.
+pub const HANDOFF_SCHEMA_VERSION: u8 = 1u8
+
+/// Maximum FDs in one `SCM_RIGHTS` batch (Linux `SCM_MAX_FD` is 253).
+pub const MAX_FDS_PER_BATCH: u64 = 200u64
+
+/// Defensive cap on a serialized control frame body (16 MiB).
+pub const MAX_CONTROL_FRAME_BYTES: u64 = 16_777_216u64
+
+@derive(Eq, Show, Copy)
+pub enum HotRestartError {
+    Syscall(i32)
+    FrameTooLarge
+    TooManyFds
+    Truncated
+    Closed
+    BadMagic
+    UnsupportedVersion(u8)
+    BadMessage(u8)
+    BadUtf8
+    CrcMismatch(u32)
+    InvalidSnapshot
+    InvalidLength
+    BufferTooLarge
+}
+
+pub const MSG_HELLO: u8 = 1u8
+pub const MSG_LISTENER_FDS: u8 = 2u8
+pub const MSG_SNAPSHOT_BLOB: u8 = 3u8
+pub const MSG_CLIENT_FD_BATCH: u8 = 4u8
+pub const MSG_END_OF_TRANSFER: u8 = 5u8
+pub const MSG_TAKEOVER_ACK: u8 = 6u8
+pub const MSG_REJECT: u8 = 7u8
+
+/// Direct Worker A (old) <-> Worker B (new) handoff messages, plus the
+/// supervisor's takeover ack/reject.
+@derive(Eq, Show)
+pub enum HandoffMsg {
+    Hello { protocol_version: i32, generation: u64, freeze_start_unix_ms: u64 }
+    ListenerFds { has_game: bool, has_rcon: bool }
+    SnapshotBlob { uncompressed_len: u64, crc32: u32 }
+    ClientFdBatch { conn_ids: Vec<u64> }
+    EndOfTransfer { total_clients: u64 }
+    TakeoverAck { elapsed_ms: u64, adopted_players: u64 }
+    Reject { reason: str }
+}
+
+@derive(Copy)
+priv struct ControlReader {
+    data: [u8],
+    pos: u64,
+}
+
+priv fn ControlReader.new(data: [u8]) -> ControlReader {
+    ControlReader { data, pos: 0 }
+}
+
+priv fn ControlReader.remaining(r: ControlReader) -> u64 {
+    r.data.len() - r.pos
+}
+
+priv fn ControlReader.u8(mut r: ControlReader) -> u8 fails { HotRestartError } {
+    if r.pos >= r.data.len() {
+        fail .Truncated
+    }
+    let v = r.data[r.pos]
+    r.pos += 1
+    v
+}
+
+priv fn ControlReader.u32_le(mut r: ControlReader) -> u32 fails { HotRestartError } {
+    if r.remaining() < 4 {
+        fail .Truncated
+    }
+    let b0 = r.data[r.pos].to_u32()
+    let b1 = r.data[r.pos + 1].to_u32()
+    let b2 = r.data[r.pos + 2].to_u32()
+    let b3 = r.data[r.pos + 3].to_u32()
+    r.pos += 4
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn ControlReader.i32_le(mut r: ControlReader) -> i32 fails { HotRestartError } {
+    r.u32_le()?.cast_signed()
+}
+
+priv fn ControlReader.u64_le(mut r: ControlReader) -> u64 fails { HotRestartError } {
+    if r.remaining() < 8 {
+        fail .Truncated
+    }
+    let lo = r.u32_le()?.to_u64()
+    let hi = r.u32_le()?.to_u64()
+    lo | (hi << 32)
+}
+
+priv fn ControlReader.take(mut r: ControlReader, n: u64) -> [u8] fails { HotRestartError } {
+    if n > r.remaining() {
+        fail .Truncated
+    }
+    let start = r.pos
+    r.pos += n
+    r.data[start..(start + n)]
+}
+
+priv fn ControlReader.str(mut r: ControlReader) -> str fails { HotRestartError } {
+    let n = r.u32_le()?.to_u64()
+    let raw = r.take(n)?
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => { fail .BadUtf8 },
+    }
+}
+
+/// Encodes a control message body (without the transport length prefix):
+/// `[8-byte magic][u8 schema_version][u8 tag][payload]`.
+pub fn encode_control(msg: HandoffMsg) -> Vec<u8> fails { HotRestartError } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..8 {
+        out.push_byte(HANDOFF_MAGIC[i])
+    }
+    out.push_byte(HANDOFF_SCHEMA_VERSION)
+    match msg {
+        .Hello { protocol_version, generation, freeze_start_unix_ms } => {
+            out.push_byte(MSG_HELLO)
+            out.push_u32_le(protocol_version.cast_unsigned())
+            out.push_u64_le(generation)
+            out.push_u64_le(freeze_start_unix_ms)
+        },
+        .ListenerFds { has_game, has_rcon } => {
+            out.push_byte(MSG_LISTENER_FDS)
+            let flags: u8 = (if has_game { 1u8 } else { 0u8 }) | (if has_rcon { 2u8 } else { 0u8 })
+            out.push_byte(flags)
+        },
+        .SnapshotBlob { uncompressed_len, crc32 } => {
+            out.push_byte(MSG_SNAPSHOT_BLOB)
+            out.push_u64_le(uncompressed_len)
+            out.push_u32_le(crc32)
+        },
+        .ClientFdBatch { conn_ids } => {
+            out.push_byte(MSG_CLIENT_FD_BATCH)
+            if conn_ids.len() > MAX_FDS_PER_BATCH {
+                fail .TooManyFds
+            }
+            out.push_u32_le(conn_ids.len().to_u32())
+            for i in 0..conn_ids.len() {
+                out.push_u64_le(conn_ids[i])
+            }
+        },
+        .EndOfTransfer { total_clients } => {
+            out.push_byte(MSG_END_OF_TRANSFER)
+            out.push_u64_le(total_clients)
+        },
+        .TakeoverAck { elapsed_ms, adopted_players } => {
+            out.push_byte(MSG_TAKEOVER_ACK)
+            out.push_u64_le(elapsed_ms)
+            out.push_u64_le(adopted_players)
+        },
+        .Reject { reason } => {
+            out.push_byte(MSG_REJECT)
+            if reason.len() > 4096u64 {
+                fail .InvalidLength
+            }
+            out.push_u32_le(reason.len().to_u32())
+            out.push_str(reason)
+        },
+    }
+    let body = std.bytes.Bytes.into_vec(move out)
+    if body.len() > MAX_CONTROL_FRAME_BYTES {
+        fail .FrameTooLarge
+    }
+    body
+}
+
+/// Decodes and validates a control message body. Rejects wrong magic,
+/// unsupported schema versions, bad tags, trailing bytes and truncation.
+pub fn decode_control(body: [u8]) -> HandoffMsg fails { HotRestartError } {
+    if body.len() > MAX_CONTROL_FRAME_BYTES {
+        fail .FrameTooLarge
+    }
+    if body.len() < 10u64 {
+        fail .Truncated
+    }
+    for i in 0..8 {
+        if body[i] != HANDOFF_MAGIC[i] {
+            fail .BadMagic
+        }
+    }
+    let version = body[8]
+    if version != HANDOFF_SCHEMA_VERSION {
+        fail .UnsupportedVersion(version)
+    }
+    let tag = body[9]
+    let payload = body[10..body.len()]
+    let r = ControlReader.new(payload)
+    if tag == MSG_HELLO {
+        let protocol_version = r.i32_le()?
+        let generation = r.u64_le()?
+        let freeze_start_unix_ms = r.u64_le()?
+        if r.remaining() != 0u64 {
+            fail .InvalidLength
+        }
+        return .Hello { protocol_version, generation, freeze_start_unix_ms }
+    }
+    if tag == MSG_LISTENER_FDS {
+        let flags = r.u8()?
+        if r.remaining() != 0u64 {
+            fail .InvalidLength
+        }
+        return .ListenerFds { has_game: (flags & 1u8) != 0u8, has_rcon: (flags & 2u8) != 0u8 }
+    }
+    if tag == MSG_SNAPSHOT_BLOB {
+        let uncompressed_len = r.u64_le()?
+        let crc32 = r.u32_le()?
+        if r.remaining() != 0u64 {
+            fail .InvalidLength
+        }
+        return .SnapshotBlob { uncompressed_len, crc32 }
+    }
+    if tag == MSG_CLIENT_FD_BATCH {
+        let n = r.u32_le()?.to_u64()
+        if n > MAX_FDS_PER_BATCH {
+            fail .TooManyFds
+        }
+        if n > r.remaining() / 8u64 {
+            fail .Truncated
+        }
+        let conn_ids: Vec<u64> = Vec.with_capacity(n)
+        for _ in 0..n {
+            conn_ids.push(r.u64_le()?)
+        }
+        if r.remaining() != 0u64 {
+            fail .InvalidLength
+        }
+        return .ClientFdBatch { conn_ids }
+    }
+    if tag == MSG_END_OF_TRANSFER {
+        let total_clients = r.u64_le()?
+        if r.remaining() != 0u64 {
+            fail .InvalidLength
+        }
+        return .EndOfTransfer { total_clients }
+    }
+    if tag == MSG_TAKEOVER_ACK {
+        let elapsed_ms = r.u64_le()?
+        let adopted_players = r.u64_le()?
+        if r.remaining() != 0u64 {
+            fail .InvalidLength
+        }
+        return .TakeoverAck { elapsed_ms, adopted_players }
+    }
+    if tag == MSG_REJECT {
+        let reason = r.str()?
+        if r.remaining() != 0u64 {
+            fail .InvalidLength
+        }
+        return .Reject { reason }
+    }
+    fail .BadMessage(tag)
+}

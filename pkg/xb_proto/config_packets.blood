@@ -1,0 +1,408 @@
+/// MC 26.4 (protocol 778) Configuration phase packets and shared structs.
+namespace xb_proto
+
+// ---- Packet IDs (verified against vanilla-data/data/packets.json for protocol 778) ----
+
+pub const CONFIG_CB_COOKIE_REQUEST: i32 = 0
+pub const CONFIG_CB_CUSTOM_PAYLOAD: i32 = 1
+pub const CONFIG_CB_DISCONNECT: i32 = 2
+pub const CONFIG_CB_FINISH_CONFIGURATION: i32 = 3
+pub const CONFIG_CB_KEEP_ALIVE: i32 = 4
+pub const CONFIG_CB_PING: i32 = 5
+pub const CONFIG_CB_RESET_CHAT: i32 = 6
+pub const CONFIG_CB_REGISTRY_DATA: i32 = 7
+pub const CONFIG_CB_UPDATE_ENABLED_FEATURES: i32 = 13
+pub const CONFIG_CB_UPDATE_TAGS: i32 = 14
+pub const CONFIG_CB_SELECT_KNOWN_PACKS: i32 = 15
+
+pub const CONFIG_SB_CLIENT_INFORMATION: i32 = 0
+pub const CONFIG_SB_COOKIE_RESPONSE: i32 = 1
+pub const CONFIG_SB_CUSTOM_PAYLOAD: i32 = 2
+pub const CONFIG_SB_FINISH_CONFIGURATION: i32 = 3
+pub const CONFIG_SB_KEEP_ALIVE: i32 = 4
+pub const CONFIG_SB_PONG: i32 = 5
+pub const CONFIG_SB_RESOURCE_PACK: i32 = 6
+pub const CONFIG_SB_SELECT_KNOWN_PACKS: i32 = 7
+
+pub const MAX_KNOWN_PACKS_SB: u64 = 64
+pub const MAX_COOKIE_PAYLOAD: u64 = 5120
+pub const MAX_CUSTOM_PAYLOAD_SB: u64 = 32767
+
+// ---- Shared Configuration / Play types ----
+
+@derive(Eq, Show)
+pub struct KnownPack {
+    pub r#namespace: str,
+    pub id: str,
+    pub version: str,
+}
+
+pub fn KnownPack.encode(p: KnownPack, mut w: PacketWriter) {
+    w.write_str(p.r#namespace)
+    w.write_str(p.id)
+    w.write_str(p.version)
+}
+
+pub fn KnownPack.decode(mut r: PacketReader) -> KnownPack fails { ProtoError } {
+    let r#namespace = r.read_str(DEFAULT_MAX_STRING_UNITS)?
+    let id = r.read_str(DEFAULT_MAX_STRING_UNITS)?
+    let version = r.read_str(DEFAULT_MAX_STRING_UNITS)?
+    KnownPack { r#namespace, id, version }
+}
+
+@derive(Eq, Show)
+pub struct ClientInformation {
+    pub language: str,
+    pub view_distance: i8,
+    pub chat_visibility: i32,
+    pub chat_colors: bool,
+    pub model_customisation: u8,
+    pub main_hand: i32,
+    pub text_filtering_enabled: bool,
+    pub allows_listing: bool,
+    pub particle_status: i32,
+}
+
+pub fn ClientInformation.encode(p: ClientInformation, mut w: PacketWriter) {
+    w.write_str(p.language)
+    w.write_i8(p.view_distance)
+    w.write_varint(p.chat_visibility)
+    w.write_bool(p.chat_colors)
+    w.write_u8(p.model_customisation)
+    w.write_varint(p.main_hand)
+    w.write_bool(p.text_filtering_enabled)
+    w.write_bool(p.allows_listing)
+    w.write_varint(p.particle_status)
+}
+
+priv fn wrap_enum(val: i32, modulus: i32) -> i32 {
+    let m = val % modulus
+    if m < 0 { m + modulus } else { m }
+}
+
+pub fn ClientInformation.decode(mut r: PacketReader) -> ClientInformation fails { ProtoError } {
+    let language = r.read_str(16)?
+    let view_distance = r.read_i8()?
+    let chat_visibility = wrap_enum(r.read_varint()?, 3)
+    let chat_colors = r.read_bool()?
+    let model_customisation = r.read_u8()?
+    let main_hand_raw = r.read_varint()?
+    let main_hand = if main_hand_raw >= 0 && main_hand_raw < 2 { main_hand_raw } else { 0 }
+    let text_filtering_enabled = r.read_bool()?
+    let allows_listing = r.read_bool()?
+    let particle_status = wrap_enum(r.read_varint()?, 3)
+    ClientInformation {
+        language,
+        view_distance,
+        chat_visibility,
+        chat_colors,
+        model_customisation,
+        main_hand,
+        text_filtering_enabled,
+        allows_listing,
+        particle_status,
+    }
+}
+
+@derive(Eq, Show)
+pub struct RegistryEntry {
+    pub entry_id: str,
+    /// Optional raw network-NBT encoded bytes (without leading bool flag).
+    pub data: Option<Vec<u8>>,
+}
+
+@derive(Eq, Show)
+pub struct TagEntry {
+    pub name: str,
+    pub ids: Vec<i32>,
+}
+
+@derive(Eq, Show)
+pub struct RegistryTags {
+    pub registry: str,
+    pub tags: Vec<TagEntry>,
+}
+
+// ---- Configuration (CB) ----
+
+@derive(Eq, Show)
+pub struct ConfigDisconnect {
+    pub reason: TextComponent,
+}
+
+pub fn ConfigDisconnect.encode(p: ConfigDisconnect, mut w: PacketWriter) fails { ProtoError } {
+    w.write_text_component(p.reason)?
+}
+
+pub fn ConfigDisconnect.decode(mut r: PacketReader) -> ConfigDisconnect fails { ProtoError } {
+    let tag = r.read_nbt_network_tag()?
+    ConfigDisconnect { reason: text_component_from_nbt(tag)? }
+}
+
+/// Decodes a minimal `TextComponent` from an MC 26.4 NBT tag (String or Compound).
+pub fn text_component_from_nbt(tag: xb_nbt.NbtTag) -> TextComponent fails { ProtoError } {
+    match tag {
+        .String(s) => TextComponent.plain(s),
+        .Compound(comp) => {
+            let text = comp.get_str("text") ?? ""
+            let color = comp.get_str("color")
+            let bold: Option<bool> = match comp.get_byte("bold") {
+                .Some(b) => .Some(b != 0),
+                .None => .None,
+            }
+            let italic: Option<bool> = match comp.get_byte("italic") {
+                .Some(b) => .Some(b != 0),
+                .None => .None,
+            }
+            let extra: Vec<TextComponent> = []
+            if comp.get_list("extra") is .Some(list) {
+                for i in 0..list.len() {
+                    if list.get_cloned(i) is .Some(child) {
+                        extra.push(text_component_from_nbt(child)?)
+                    }
+                }
+            }
+            TextComponent { text, color, bold, italic, extra: move extra, translate: .None, translate_with: [] }
+        },
+        _ => { fail .InvalidData("text component must be NBT string or compound") },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FinishConfiguration {}
+
+pub fn FinishConfiguration.encode(_p: FinishConfiguration, mut _w: PacketWriter) {}
+
+pub fn FinishConfiguration.decode(mut _r: PacketReader) -> FinishConfiguration {
+    FinishConfiguration {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConfigKeepAlive {
+    pub id: i64,
+}
+
+pub fn ConfigKeepAlive.encode(p: ConfigKeepAlive, mut w: PacketWriter) {
+    w.write_i64_be(p.id)
+}
+
+pub fn ConfigKeepAlive.decode(mut r: PacketReader) -> ConfigKeepAlive fails { ProtoError } {
+    ConfigKeepAlive { id: r.read_i64_be()? }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConfigPing {
+    pub id: i32,
+}
+
+pub fn ConfigPing.encode(p: ConfigPing, mut w: PacketWriter) {
+    w.write_i32_be(p.id)
+}
+
+pub fn ConfigPing.decode(mut r: PacketReader) -> ConfigPing fails { ProtoError } {
+    ConfigPing { id: r.read_i32_be()? }
+}
+
+@derive(Eq, Show)
+pub struct RegistryData {
+    pub registry_id: str,
+    pub entries: Vec<RegistryEntry>,
+}
+
+pub fn RegistryData.encode(p: RegistryData, mut w: PacketWriter) {
+    w.write_str(p.registry_id)
+    w.write_varint(p.entries.len().to_i32())
+    for i in 0..p.entries.len() {
+        w.write_str(p.entries[i].entry_id)
+        match p.entries[i].data {
+            .Some(raw) => {
+                w.write_bool(true)
+                w.write_bytes(raw.view_of())
+            },
+            .None => {
+                w.write_bool(false)
+            },
+        }
+    }
+}
+
+pub fn RegistryData.decode(mut r: PacketReader) -> RegistryData fails { ProtoError } {
+    let registry_id = r.read_str(DEFAULT_MAX_STRING_UNITS)?
+    let count = r.read_varint()?
+    if count < 0 || count.to_u64() > r.remaining() {
+        fail .PacketTooLarge
+    }
+    let n = count.to_u64()
+    let entries: Vec<RegistryEntry> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let entry_id = r.read_str(DEFAULT_MAX_STRING_UNITS)?
+        let has_data = r.read_bool()?
+        let data: Option<Vec<u8>> = if has_data {
+            let start = r.position()
+            let tag = r.read_nbt_network_tag()?
+            let end = r.position()
+            // Re-encode canonical raw network NBT bytes so caller gets exact wire bytes.
+            let tmp = PacketWriter.with_capacity(if end > start { end - start } else { 16 })
+            tmp.write_nbt_network_tag(tag)?
+            .Some(tmp.into_vec())
+        } else {
+            .None
+        }
+        entries.push(RegistryEntry { entry_id, data })
+    }
+    RegistryData { registry_id, entries: move entries }
+}
+
+@derive(Eq, Show)
+pub struct UpdateTags {
+    pub registries: Vec<RegistryTags>,
+}
+
+pub fn UpdateTags.encode(p: UpdateTags, mut w: PacketWriter) {
+    w.write_varint(p.registries.len().to_i32())
+    for i in 0..p.registries.len() {
+        w.write_str(p.registries[i].registry)
+        w.write_varint(p.registries[i].tags.len().to_i32())
+        for j in 0..p.registries[i].tags.len() {
+            w.write_str(p.registries[i].tags[j].name)
+            w.write_varint_array(p.registries[i].tags[j].ids.view_of())
+        }
+    }
+}
+
+pub fn UpdateTags.decode(mut r: PacketReader) -> UpdateTags fails { ProtoError } {
+    let reg_count = r.read_varint()?
+    if reg_count < 0 || reg_count.to_u64() > r.remaining() {
+        fail .PacketTooLarge
+    }
+    let rn = reg_count.to_u64()
+    let registries: Vec<RegistryTags> = Vec.with_capacity(rn)
+    for _ in 0..rn {
+        let registry = r.read_str(DEFAULT_MAX_STRING_UNITS)?
+        let tag_count = r.read_varint()?
+        if tag_count < 0 || tag_count.to_u64() > r.remaining() {
+            fail .PacketTooLarge
+        }
+        let tn = tag_count.to_u64()
+        let tags: Vec<TagEntry> = Vec.with_capacity(tn)
+        for _ in 0..tn {
+            let name = r.read_str(DEFAULT_MAX_STRING_UNITS)?
+            let ids = r.read_varint_array(r.remaining())?
+            tags.push(TagEntry { name, ids: move ids })
+        }
+        registries.push(RegistryTags { registry, tags: move tags })
+    }
+    UpdateTags { registries: move registries }
+}
+
+@derive(Eq, Show)
+pub struct SelectKnownPacks {
+    pub known_packs: Vec<KnownPack>,
+}
+
+pub fn SelectKnownPacks.encode(p: SelectKnownPacks, mut w: PacketWriter) {
+    w.write_varint(p.known_packs.len().to_i32())
+    for i in 0..p.known_packs.len() {
+        p.known_packs[i].encode(mut w)
+    }
+}
+
+pub fn SelectKnownPacks.decode(mut r: PacketReader) -> SelectKnownPacks fails { ProtoError } {
+    let count = r.read_varint()?
+    if count < 0 || count.to_u64() > r.remaining() {
+        fail .PacketTooLarge
+    }
+    let n = count.to_u64()
+    let known_packs: Vec<KnownPack> = Vec.with_capacity(n)
+    for _ in 0..n {
+        known_packs.push(KnownPack.decode(mut r)?)
+    }
+    SelectKnownPacks { known_packs: move known_packs }
+}
+
+pub fn SelectKnownPacks.decode_serverbound(mut r: PacketReader) -> SelectKnownPacks fails { ProtoError } {
+    let count = r.read_varint()?
+    if count < 0 || count.to_u64() > MAX_KNOWN_PACKS_SB {
+        fail .PacketTooLarge
+    }
+    let n = count.to_u64()
+    let known_packs: Vec<KnownPack> = Vec.with_capacity(n)
+    for _ in 0..n {
+        known_packs.push(KnownPack.decode(mut r)?)
+    }
+    SelectKnownPacks { known_packs: move known_packs }
+}
+
+// ---- Configuration (SB) ----
+
+@derive(Eq, Show)
+pub struct CookieResponse {
+    pub key: str,
+    pub payload: Option<Vec<u8>>,
+}
+
+pub fn CookieResponse.encode(p: CookieResponse, mut w: PacketWriter) {
+    w.write_str(p.key)
+    match p.payload {
+        .Some(bytes) => {
+            w.write_bool(true)
+            w.write_byte_array(bytes.view_of())
+        },
+        .None => {
+            w.write_bool(false)
+        },
+    }
+}
+
+pub fn CookieResponse.decode(mut r: PacketReader) -> CookieResponse fails { ProtoError } {
+    let key = r.read_str(DEFAULT_MAX_STRING_UNITS)?
+    let present = r.read_bool()?
+    let payload: Option<Vec<u8>> = if present {
+        let slice = r.read_byte_array(MAX_COOKIE_PAYLOAD)?
+        let v: Vec<u8> = Vec.with_capacity(slice.len())
+        for i in 0..slice.len() {
+            v.push(slice[i])
+        }
+        .Some(move v)
+    } else {
+        .None
+    }
+    CookieResponse { key, payload }
+}
+
+@derive(Eq, Show)
+pub struct CustomPayload {
+    pub channel: str,
+    pub data: Vec<u8>,
+}
+
+pub fn CustomPayload.encode(p: CustomPayload, mut w: PacketWriter) {
+    w.write_str(p.channel)
+    w.write_bytes(p.data.view_of())
+}
+
+pub fn CustomPayload.decode(mut r: PacketReader) -> CustomPayload fails { ProtoError } {
+    let channel = r.read_str(DEFAULT_MAX_STRING_UNITS)?
+    let rest = r.read_remaining()
+    if rest.len() > MAX_CUSTOM_PAYLOAD_SB {
+        fail .PacketTooLarge
+    }
+    let data: Vec<u8> = Vec.with_capacity(rest.len())
+    for i in 0..rest.len() {
+        data.push(rest[i])
+    }
+    CustomPayload { channel, data: move data }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ConfigPong {
+    pub id: i32,
+}
+
+pub fn ConfigPong.encode(p: ConfigPong, mut w: PacketWriter) {
+    w.write_i32_be(p.id)
+}
+
+pub fn ConfigPong.decode(mut r: PacketReader) -> ConfigPong fails { ProtoError } {
+    ConfigPong { id: r.read_i32_be()? }
+}

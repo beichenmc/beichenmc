@@ -1,0 +1,568 @@
+/// Pure vanilla 26.4.1 explosion parity engine.
+/// Zero host capabilities (`caps: []`).
+namespace xb_survival
+
+// ---------------------------------------------------------------------------
+// Explosion probe
+// ---------------------------------------------------------------------------
+
+priv struct OlpExplosionCalc {
+    kind: i32,
+    anchor: xb_math.BlockPos,
+    water: bool,
+    damages_entities: bool,
+    knockback_multiplier: f32,
+    simple: bool,
+    immune_wind: bool,
+}
+
+priv fn olp_calc_default() -> OlpExplosionCalc {
+    OlpExplosionCalc { kind: 0i32, anchor: xb_math.BlockPos.new(0, 0, 0), water: false, damages_entities: true, knockback_multiplier: 1.0f32, simple: false, immune_wind: false }
+}
+
+priv fn olp_calc_of(case: std.json.Cursor) -> Result<OlpExplosionCalc, str> {
+    let .Some(x) = xb_loot.olp_field(case, "explosion") else { return .Err("no explosion") }
+    let .Some(radc) = xb_loot.olp_field(x, "radius") else { return .Err("no radius") }
+    let _ = xb_loot.olp_f64(radc) ?? return .Err("no radius")
+    let calc_name = xb_loot.olp_opt_str(x, "calc") ?? ""
+    let water = xb_loot.olp_opt_bool(x, "water") ?? false
+    let anchor = xb_math.BlockPos.new(0, 0, 0)
+    if xb_loot.olp_field(x, "anchor") is .Some(ac) {
+        let ax = match xb_loot.olp_idx(ac, 0u64) { .Some(c) => xb_loot.olp_f64(c) ?? 0.0, .None => 0.0 }
+        let ay = match xb_loot.olp_idx(ac, 1u64) { .Some(c) => xb_loot.olp_f64(c) ?? 0.0, .None => 0.0 }
+        let az = match xb_loot.olp_idx(ac, 2u64) { .Some(c) => xb_loot.olp_f64(c) ?? 0.0, .None => 0.0 }
+        anchor = xb_math.BlockPos.new(xb_math.floor_f64(ax), xb_math.floor_f64(ay), xb_math.floor_f64(az))
+    }
+    if calc_name == "default" { return .Ok(olp_calc_default()) }
+    if calc_name == "wind" {
+        return .Ok(OlpExplosionCalc { kind: 0i32, anchor, water, damages_entities: false, knockback_multiplier: 1.22f32, simple: true, immune_wind: true })
+    }
+    if calc_name == "breeze" {
+        return .Ok(OlpExplosionCalc { kind: 0i32, anchor, water, damages_entities: false, knockback_multiplier: 1.0f32, simple: true, immune_wind: true })
+    }
+    if calc_name == "portal" {
+        return .Ok(OlpExplosionCalc { kind: 3i32, anchor, water, damages_entities: true, knockback_multiplier: 1.0f32, simple: false, immune_wind: false })
+    }
+    if calc_name == "anchor" {
+        return .Ok(OlpExplosionCalc { kind: 1i32, anchor, water, damages_entities: true, knockback_multiplier: 1.0f32, simple: false, immune_wind: false })
+    }
+    if calc_name == "minecart" {
+        return .Ok(OlpExplosionCalc { kind: 2i32, anchor, water, damages_entities: true, knockback_multiplier: 1.0f32, simple: false, immune_wind: false })
+    }
+    if calc_name == "wither" {
+        return .Ok(OlpExplosionCalc { kind: 4i32, anchor, water, damages_entities: true, knockback_multiplier: 1.0f32, simple: false, immune_wind: false })
+    }
+    .Err("calculator ${calc_name}")
+}
+
+priv fn olp_calc_block_res(
+    data: xb_loot.OlpData,
+    facts: xb_loot.OlpFacts,
+    c: OlpExplosionCalc,
+    sid: u32,
+    fluid_res: f32,
+    pos: xb_math.BlockPos,
+    above_sid: u32,
+) -> Option<f32> {
+    if c.kind == 1i32 && c.water && c.anchor.x == pos.x && c.anchor.y == pos.y && c.anchor.z == pos.z {
+        return .Some(100.0f32)
+    }
+    let name = xb_loot.olp_state_name(facts, sid)
+    let is_air = xb_loot.olp_state_air(facts, sid)
+    let base: Option<f32> = if c.immune_wind {
+        if xb_loot.olp_tag_block(data, "blocks_wind_charge_explosions", name) { .Some(3600000.0f32) } else { .None }
+    } else if is_air && fluid_res == 0.0f32 {
+        .None
+    } else {
+        let br = xb_loot.olp_block_resistance(data, name)
+        let m = if br > fluid_res { br } else { fluid_res }
+        .Some(m)
+    }
+    if c.kind == 2i32 {
+        let an = xb_loot.olp_state_name(facts, above_sid)
+        if xb_loot.olp_tag_block(data, "rails", name) || xb_loot.olp_tag_block(data, "rails", an) {
+            return match base { .Some(_) => .Some(0.0f32), .None => .None }
+        }
+    }
+    if c.kind == 4i32 {
+        return match base {
+            .Some(r) => if !is_air && !xb_loot.olp_tag_block(data, "wither_immune", name) {
+                .Some(if r < 0.8f32 { r } else { 0.8f32 })
+            } else { .Some(r) },
+            .None => .None,
+        }
+    }
+    if c.kind == 3i32 && name == "minecraft:nether_portal" {
+        return .None
+    }
+    base
+}
+
+priv fn olp_should_block_explode(data: xb_loot.OlpData, facts: xb_loot.OlpFacts, c: OlpExplosionCalc, sid: u32, above_sid: u32) -> bool {
+    let name = xb_loot.olp_state_name(facts, sid)
+    if c.kind == 2i32 {
+        let an = xb_loot.olp_state_name(facts, above_sid)
+        return !(xb_loot.olp_tag_block(data, "rails", name) || xb_loot.olp_tag_block(data, "rails", an))
+    }
+    if c.kind == 3i32 && name == "minecraft:nether_portal" { return false }
+    true
+}
+
+priv fn olp_calculate_exploded(
+    mut rng: xb_rng.LegacyRandom,
+    data: xb_loot.OlpData,
+    facts: xb_loot.OlpFacts,
+    world: xb_loot.OlpWorld,
+    center: xb_math.Vec3,
+    radius: f32,
+    c: OlpExplosionCalc,
+    min_y: i32,
+    max_y: i32,
+    fluid_water: bool,
+) -> (Vec<(i32, i32, i32)>, xb_rng.LegacyRandom) {
+    let out: Vec<(i32, i32, i32)> = []
+    let seen: Map<i64, bool> = Map.new()
+    for xx in 0..16i32 {
+        for yy in 0..16i32 {
+            for zz in 0..16i32 {
+                if xx != 0 && xx != 15 && yy != 0 && yy != 15 && zz != 0 && zz != 15 { continue }
+                let fx = (xx.to_f32() / 15.0f32 * 2.0f32 - 1.0f32).to_f64()
+                let fy = (yy.to_f32() / 15.0f32 * 2.0f32 - 1.0f32).to_f64()
+                let fz = (zz.to_f32() / 15.0f32 * 2.0f32 - 1.0f32).to_f64()
+                let d = (fx * fx + fy * fy + fz * fz).sqrt()
+                let sx = fx / d * 0.30000001192092896
+                let sy = fy / d * 0.30000001192092896
+                let sz = fz / d * 0.30000001192092896
+                let remaining = radius * (0.7f32 + rng.next_float() * 0.6f32)
+                let xp = center.x
+                let yp = center.y
+                let zp = center.z
+                while remaining > 0.0f32 {
+                    let bx = xb_math.floor_f64(xp)
+                    let by = xb_math.floor_f64(yp)
+                    let bz = xb_math.floor_f64(zp)
+                    if by < min_y || by >= max_y || bx < -30000000 || bx >= 30000000 || bz < -30000000 || bz >= 30000000 {
+                        break
+                    }
+                    let sid = xb_loot.olp_world_get(world, bx, by, bz)
+                    let above = xb_loot.olp_world_get(world, bx, by + 1i32, bz)
+                    let fluid_res = if fluid_water && xb_loot.olp_state_fluid(facts, sid) { 100.0f32 } else { 0.0f32 }
+                    let pos = xb_math.BlockPos.new(bx, by, bz)
+                    let res = olp_calc_block_res(data, facts, c, sid, fluid_res, pos, above)
+                    match res {
+                        .Some(r) => remaining -= (r + 0.3f32) * 0.3f32,
+                        .None => {}
+                    }
+                    if remaining > 0.0f32 && olp_should_block_explode(data, facts, c, sid, above) {
+                        let key = pos.pack_long()
+                        if seen.lookup(key) is .None {
+                            seen.insert(key, true)
+                            out.push((bx, by, bz))
+                        }
+                    }
+                    xp += sx
+                    yp += sy
+                    zp += sz
+                    remaining -= 0.22500001f32
+                }
+            }
+        }
+    }
+    (xb_loot.olp_hash_set_order(out), rng)
+}
+
+priv fn olp_shuffle_positions(move list: Vec<(i32, i32, i32)>, mut rng: xb_rng.LegacyRandom) -> (Vec<(i32, i32, i32)>, xb_rng.LegacyRandom) {
+    let n = list.len().to_i32()
+    let i = n
+    while i >= 2i32 {
+        let swap_to = rng.next_int_bounded(i)
+        let a = (i - 1i32).to_u64()
+        let b = swap_to.to_u64()
+        let tmp = list[a]
+        list[a] = list[b]
+        list[b] = tmp
+        i -= 1i32
+    }
+    (list, rng)
+}
+
+priv fn olp_get_seen_percent(
+    data: xb_loot.OlpData,
+    facts: xb_loot.OlpFacts,
+    shapes: xb_loot.OlpShapes,
+    world: xb_loot.OlpWorld,
+    center: xb_math.Vec3,
+    bb: xb_math.Aabb,
+) -> f32 {
+    let xs = 1.0 / ((bb.max_x - bb.min_x) * 2.0 + 1.0)
+    let ys = 1.0 / ((bb.max_y - bb.min_y) * 2.0 + 1.0)
+    let zs = 1.0 / ((bb.max_z - bb.min_z) * 2.0 + 1.0)
+    let xo = (1.0 - (1.0 / xs).floor() * xs) / 2.0
+    let zo = (1.0 - (1.0 / zs).floor() * zs) / 2.0
+    let hits = 0u32
+    let count = 0u32
+    let xx: f64 = 0.0
+    while xx <= 1.0 {
+        let yy: f64 = 0.0
+        while yy <= 1.0 {
+            let zz: f64 = 0.0
+            while zz <= 1.0 {
+                let x = bb.min_x + xx * (bb.max_x - bb.min_x)
+                let y = bb.min_y + yy * (bb.max_y - bb.min_y)
+                let z = bb.min_z + zz * (bb.max_z - bb.min_z)
+                if xb_loot.olp_clip_free(data, facts, shapes, world, xb_math.Vec3.new(x + xo, y, z + zo), center) {
+                    hits += 1u32
+                }
+                count += 1u32
+                zz += zs
+            }
+            yy += ys
+        }
+        xx += xs
+    }
+    if count == 0u32 { 0.0f32 } else { hits.to_f32() / count.to_f32() }
+}
+
+
+priv fn olp_entity_damage(radius: f32, distance: f64, exposure: f32) -> f32 {
+    let double_radius = radius * 2.0f32
+    let dist = distance / double_radius.to_f64()
+    let pow = (1.0 - dist) * exposure.to_f64()
+    ((pow * pow + pow) / 2.0 * 7.0 * double_radius.to_f64() + 1.0).to_f32()
+}
+
+priv fn olp_hurt_entity(
+    c: OlpExplosionCalc,
+    center: xb_math.Vec3,
+    radius: f32,
+    distance: f64,
+    entity_pos: xb_math.Vec3,
+    eye_pos: xb_math.Vec3,
+    is_tnt: bool,
+    is_living: bool,
+    kb_resist: f64,
+    exposure: f32,
+) -> Option<(xb_math.Vec3, Option<f32>)> {
+    if radius < 1.0e-5f32 { return .None }
+    let double_radius = radius * 2.0f32
+    let dist = distance / double_radius.to_f64()
+    if dist > 1.0 { return .None }
+    let origin = if is_tnt { entity_pos } else { eye_pos }
+    let dx = origin.x - center.x
+    let dy = origin.y - center.y
+    let dz = origin.z - center.z
+    let len = (dx * dx + dy * dy + dz * dz).sqrt()
+    let nx = if len < 9.999999747378752e-6 { 0.0 } else { dx / len }
+    let ny = if len < 9.999999747378752e-6 { 0.0 } else { dy / len }
+    let nz = if len < 9.999999747378752e-6 { 0.0 } else { dz / len }
+    let ex = exposure
+    if !c.damages_entities && c.knockback_multiplier == 0.0f32 { ex = 0.0f32 }
+    let damage: Option<f32> = if c.damages_entities { .Some(olp_entity_damage(radius, distance, ex)) } else { .None }
+    let kr = if is_living { kb_resist } else { 0.0 }
+    let kb_power = (1.0 - dist) * ex.to_f64() * c.knockback_multiplier.to_f64() * (1.0 - kr)
+    .Some((xb_math.Vec3.new(nx * kb_power, ny * kb_power, nz * kb_power), damage))
+}
+
+priv fn olp_explosion_dims(data: xb_loot.OlpData, kind: str) -> Result<(str, f32, f32, f32), str> {
+    if kind == "zombie" {
+        let d = xb_loot.olp_entity_dims(data, "minecraft:zombie")
+        return .Ok(("minecraft:zombie", d.0, d.1, d.2))
+    }
+    if kind == "item" {
+        let d = xb_loot.olp_entity_dims(data, "minecraft:item")
+        return .Ok(("minecraft:item", d.0, d.1, d.2))
+    }
+    if kind == "orb" {
+        let d = xb_loot.olp_entity_dims(data, "minecraft:experience_orb")
+        return .Ok(("minecraft:experience_orb", d.0, d.1, d.2))
+    }
+    if kind == "tnt" {
+        let d = xb_loot.olp_entity_dims(data, "minecraft:tnt")
+        return .Ok(("minecraft:tnt", d.0, d.1, d.2))
+    }
+    .Err("entity ${kind}")
+}
+
+priv fn olp_explosion_case(
+    case: std.json.Cursor,
+    data: xb_loot.OlpData,
+    facts: xb_loot.OlpFacts,
+    shapes: xb_loot.OlpShapes,
+    mut out: std.bytes.Bytes,
+) -> Result<(), str> {
+    let mode = xb_loot.olp_opt_str(case, "mode") ?? ""
+    let .Some(x) = xb_loot.olp_field(case, "explosion") else { return .Err("no explosion") }
+    let center = match xb_loot.olp_field(x, "center") {
+        .Some(cc) => xb_math.Vec3.new(
+            match xb_loot.olp_idx(cc, 0u64) { .Some(v) => xb_loot.olp_f64(v) ?? 0.0, .None => 0.0 },
+            match xb_loot.olp_idx(cc, 1u64) { .Some(v) => xb_loot.olp_f64(v) ?? 0.0, .None => 0.0 },
+            match xb_loot.olp_idx(cc, 2u64) { .Some(v) => xb_loot.olp_f64(v) ?? 0.0, .None => 0.0 },
+        ),
+        .None => xb_math.Vec3.new(0.0, 0.0, 0.0),
+    }
+    let .Some(radc) = xb_loot.olp_field(x, "radius") else { return .Err("no radius") }
+    let radius = (xb_loot.olp_f64(radc) ?? 0.0).to_f32()
+    let c = olp_calc_of(case)?
+    let world = xb_loot.olp_world_new(facts)
+    xb_loot.olp_world_install(mut world, xb_loot.olp_field(case, "cells"))?
+    let dim = xb_loot.olp_opt_str(case, "dimension") ?? "minecraft:overworld"
+    let min_y = if dim == "minecraft:the_nether" { 0i32 } else { -64i32 }
+    let max_y = if dim == "minecraft:the_nether" { 128i32 } else { 320i32 }
+    let seed = xb_loot.olp_opt_i64(case, "seed") ?? 0i64
+    let rng0 = xb_rng.LegacyRandom.new(seed)
+    if mode == "blocks" {
+        let (blocks, rng) = olp_calculate_exploded(mut rng0, data, facts, world, center, radius, c, min_y, max_y, true)
+        out.push_str("blocks ${blocks.len()}")
+        for i in 0..blocks.len() {
+            out.push_str(" ${blocks[i].0},${blocks[i].1},${blocks[i].2}")
+        }
+        out.push_byte(10u8)
+        out.push_str("rng ${rng.next_long()}")
+        out.push_byte(10u8)
+        return .Ok(())
+    }
+    if mode == "entities" {
+        if xb_loot.olp_field(x, "entities") is .Some(arr) {
+            let cur = arr
+            let idx = 0u64
+            loop {
+                let .Some(e) = xb_loot.olp_next_elem(mut cur) else { break }
+                let kind = xb_loot.olp_opt_str(e, "kind") ?? ""
+                let (_, w, h, eh) = olp_explosion_dims(data, kind)?
+                let pos = match xb_loot.olp_field(e, "pos") {
+                    .Some(pc) => xb_math.Vec3.new(
+                        match xb_loot.olp_idx(pc, 0u64) { .Some(v) => xb_loot.olp_f64(v) ?? 0.0, .None => 0.0 },
+                        match xb_loot.olp_idx(pc, 1u64) { .Some(v) => xb_loot.olp_f64(v) ?? 0.0, .None => 0.0 },
+                        match xb_loot.olp_idx(pc, 2u64) { .Some(v) => xb_loot.olp_f64(v) ?? 0.0, .None => 0.0 },
+                    ),
+                    .None => xb_math.Vec3.new(0.0, 0.0, 0.0),
+                }
+                let at = if kind == "orb" {
+                    let centre = xb_math.Vec3.new(pos.x, pos.y + 0.25, pos.z)
+                    let free = xb_loot.olp_unstuck_orb_center(shapes, facts, world, centre)
+                    if free.x == centre.x && free.y == centre.y && free.z == centre.z {
+                        pos
+                    } else {
+                        xb_math.Vec3.new(free.x, free.y - 0.25, free.z)
+                    }
+                } else {
+                    pos
+                }
+                let half = (w / 2.0f32).to_f64()
+                let bb = xb_math.Aabb.new(at.x - half, at.y, at.z - half, at.x + half, at.y + h.to_f64(), at.z + half)
+                let eye = xb_math.Vec3.new(at.x, at.y + eh.to_f64(), at.z)
+                let dx = at.x - center.x
+                let dy = at.y - center.y
+                let dz = at.z - center.z
+                let distance = (dx * dx + dy * dy + dz * dz).sqrt()
+                let seen = olp_get_seen_percent(data, facts, shapes, world, center, bb)
+                let is_tnt = kind == "tnt"
+                let is_living = kind == "zombie"
+                let kb_res = if is_living { xb_loot.olp_opt_f64(e, "kb_resistance") ?? 0.0 } else { 0.0 }
+                let hit = olp_hurt_entity(c, center, radius, distance, at, eye, is_tnt, is_living, kb_res, seen)
+                let damage: Option<f32> = if c.damages_entities { .Some(olp_entity_damage(radius, distance, seen)) } else { .None }
+                let kb = xb_math.Vec3.new(0.0, 0.0, 0.0)
+                let has_hit = false
+                if hit is .Some(hv) {
+                    let (kv, _) = hv
+                    kb = xb_math.Vec3.new(0.0 + kv.x, 0.0 + kv.y, 0.0 + kv.z)
+                    has_hit = true
+                }
+                let gone = (kind == "item" || kind == "orb") && has_hit && damage is .Some(dv) && ((5.0f32 - dv).to_i32()) <= 0
+                let dmg_text = match damage { .Some(dv) => xb_loot.olp_hex32(dv), .None => "-" }
+                out.push_str("e ${idx} bb=${xb_loot.olp_hex64(bb.min_x)},${xb_loot.olp_hex64(bb.min_y)},${xb_loot.olp_hex64(bb.min_z)},${xb_loot.olp_hex64(bb.max_x)},${xb_loot.olp_hex64(bb.max_y)},${xb_loot.olp_hex64(bb.max_z)} seen=${xb_loot.olp_hex32(seen)} dmg=${dmg_text} kb=${xb_loot.olp_hex64(kb.x)},${xb_loot.olp_hex64(kb.y)},${xb_loot.olp_hex64(kb.z)} gone=${xb_loot.olp_b01(gone)}")
+                out.push_byte(10u8)
+                idx += 1u64
+            }
+        }
+        return .Ok(())
+    }
+    if mode == "blast" {
+        let bcenter = if (xb_loot.olp_opt_str(x, "source_kind") ?? "") == "tnt" {
+            let td = xb_loot.olp_entity_dims(data, "minecraft:tnt")
+            xb_math.Vec3.new(center.x, center.y + td.1.to_f64() * 0.0625, center.z)
+        } else {
+            center
+        }
+        let (blocks0, rng) = olp_calculate_exploded(mut rng0, data, facts, world, bcenter, radius, c, min_y, max_y, false)
+        out.push_str("blocks ${blocks0.len()}")
+        for i in 0..blocks0.len() { out.push_str(" ${blocks0[i].0},${blocks0[i].1},${blocks0[i].2}") }
+        out.push_byte(10u8)
+        let (blocks, rng2) = olp_shuffle_positions(move blocks0, mut rng)
+        out.push_str("interact ${blocks.len()}")
+        for i in 0..blocks.len() { out.push_str(" ${blocks[i].0},${blocks[i].1},${blocks[i].2}") }
+        out.push_byte(10u8)
+        let .Some(ents) = xb_loot.olp_field(x, "entities") else { return .Err("no targets") }
+        let target_kb: Vec<(bool, xb_math.Vec3)> = []
+        let tcur = ents
+        loop {
+            let .Some(e) = xb_loot.olp_next_elem(mut tcur) else { break }
+            let kind = xb_loot.olp_opt_str(e, "kind") ?? ""
+            let pos = match xb_loot.olp_field(e, "pos") {
+                .Some(pc) => xb_math.Vec3.new(
+                    match xb_loot.olp_idx(pc, 0u64) { .Some(v) => xb_loot.olp_f64(v) ?? 0.0, .None => 0.0 },
+                    match xb_loot.olp_idx(pc, 1u64) { .Some(v) => xb_loot.olp_f64(v) ?? 0.0, .None => 0.0 },
+                    match xb_loot.olp_idx(pc, 2u64) { .Some(v) => xb_loot.olp_f64(v) ?? 0.0, .None => 0.0 },
+                ),
+                .None => xb_math.Vec3.new(0.0, 0.0, 0.0),
+            }
+            let name = if kind == "tnt" { "minecraft:tnt" } else { "minecraft:item" }
+            let (w, h, eh) = xb_loot.olp_entity_dims(data, name)
+            let half = (w / 2.0f32).to_f64()
+            let bb = xb_math.Aabb.new(pos.x - half, pos.y, pos.z - half, pos.x + half, pos.y + h.to_f64(), pos.z + half)
+            let eye = xb_math.Vec3.new(pos.x, pos.y + eh.to_f64(), pos.z)
+            let dx = pos.x - bcenter.x
+            let dy = pos.y - bcenter.y
+            let dz = pos.z - bcenter.z
+            let distance = (dx * dx + dy * dy + dz * dz).sqrt()
+            let seen = olp_get_seen_percent(data, facts, shapes, world, bcenter, bb)
+            let hit = olp_hurt_entity(c, bcenter, radius, distance, pos, eye, kind == "tnt", false, 0.0, seen)
+            if hit is .Some(hv) {
+                let (kv, dmg_opt) = hv
+                let gone = kind != "tnt" && (dmg_opt is .Some(dv)) && ((5.0f32 - dv).to_i32()) <= 0
+                if gone {
+                    target_kb.push((true, xb_math.Vec3.new(0.0, 0.0, 0.0)))
+                } else {
+                    target_kb.push((false, xb_math.Vec3.new(0.0 + kv.x, 0.0 + kv.y, 0.0 + kv.z)))
+                }
+            } else {
+                target_kb.push((false, xb_math.Vec3.new(0.0, 0.0, 0.0)))
+            }
+        }
+        let fire = xb_loot.olp_opt_bool(x, "fire") ?? false
+        let decay = (xb_loot.olp_opt_str(x, "interaction") ?? "") == "decay"
+        let before: Map<i64, u32> = Map.new()
+        if xb_loot.olp_field(case, "cells") is .Some(cells) {
+            let ccur = cells
+            loop {
+                let .Some(cell) = xb_loot.olp_next_elem(mut ccur) else { break }
+                let .Some(c0) = xb_loot.olp_idx(cell, 0u64) else { continue }
+                let .Some(c1) = xb_loot.olp_idx(cell, 1u64) else { continue }
+                let .Some(c2) = xb_loot.olp_idx(cell, 2u64) else { continue }
+                let .Some(c3) = xb_loot.olp_idx(cell, 3u64) else { continue }
+                let sid = (xb_loot.olp_i64(c3) ?? 0i64).to_u32()
+                if !xb_loot.olp_state_air(facts, sid) {
+                    before.insert(xb_math.BlockPos.new((xb_loot.olp_i64(c0) ?? 0i64).to_i32(), (xb_loot.olp_i64(c1) ?? 0i64).to_i32(), (xb_loot.olp_i64(c2) ?? 0i64).to_i32()).pack_long(), sid)
+                }
+            }
+        }
+        let air = facts.defaults.lookup("minecraft:air") ?? 0u32
+        let fire_id = facts.defaults.lookup("minecraft:fire") ?? 0u32
+        let soul_fire_id = facts.defaults.lookup("minecraft:soul_fire") ?? fire_id
+        let drops: Vec<(i32, i32, i32, str, i32)> = []
+        let seq_rngs: Map<str, xb_rng.XoroshiroRandom> = Map.new()
+        for i in 0..blocks.len() {
+            let (bx, by, bz) = blocks[i]
+            let sid = xb_loot.olp_world_get(world, bx, by, bz)
+            if xb_loot.olp_state_air(facts, sid) { continue }
+            let name = xb_loot.olp_state_name(facts, sid)
+            let drop_name = if name == "minecraft:stone" { "minecraft:cobblestone" }
+                else if name == "minecraft:glass" { "" }
+                else if name == "minecraft:tnt" { "" } else { name.clone() }
+            let keep = true
+            if decay && drop_name.len() > 0u64 {
+                let seq_key = "minecraft:blocks/${xb_loot.olp_bare(name)}"
+                let r = match seq_rngs.lookup(seq_key) {
+                    .Some(x) => x,
+                    .None => xb_loot.olp_named_sequence(seq_key, 0i64),
+                }
+                let f = r.next_float()
+                seq_rngs.insert(seq_key, r)
+                keep = f <= (1.0f32 / radius)
+            }
+            if keep && drop_name.len() > 0u64 {
+                let merged = false
+                for j in 0..drops.len() {
+                    let d = drops[j]
+                    if d.3 == drop_name && d.4 < 16i32 {
+                        drops[j] = (d.0, d.1, d.2, d.3, d.4 + 1i32)
+                        merged = true
+                        break
+                    }
+                }
+                if !merged {
+                    drops.push((bx, by, bz, drop_name, 1i32))
+                }
+            }
+            xb_loot.olp_world_set(mut world, bx, by, bz, air)
+        }
+        // `Block.popResource` scatter: three `level.random.nextDouble()` per spawned drop stack.
+        for _ in 0..drops.len() {
+            let _ = rng2.next_double()
+            let _ = rng2.next_double()
+            let _ = rng2.next_double()
+        }
+        if fire {
+            for i in 0..blocks.len() {
+                let (bx, by, bz) = blocks[i]
+                if rng2.next_int_bounded(3i32) == 0 {
+                    let sid_now = xb_loot.olp_world_get(world, bx, by, bz)
+                    let below = xb_loot.olp_world_get(world, bx, by - 1i32, bz)
+                    let bn = xb_loot.olp_state_name(facts, below)
+                    if xb_loot.olp_state_air(facts, sid_now) && xb_loot.olp_state_solid_render(shapes, below) {
+                        let fs = if bn == "minecraft:soul_soil" || bn == "minecraft:soul_sand" { soul_fire_id } else { fire_id }
+                        xb_loot.olp_world_set(mut world, bx, by, bz, fs)
+                        // `FireBlock.onPlace` draws the first scheduled tick delay from `level.random`.
+                        if fs == fire_id { let _ = rng2.next_int_bounded(10i32) }
+                    }
+                }
+            }
+        }
+        for i in 0..blocks.len() {
+            let (bx, by, bz) = blocks[i]
+            let key = xb_math.BlockPos.new(bx, by, bz).pack_long()
+            let was = before.lookup(key) ?? air
+            let now = xb_loot.olp_world_get(world, bx, by, bz)
+            if !xb_loot.olp_state_air(facts, was) && was != now {
+                out.push_str("destroy ${bx},${by},${bz}")
+                out.push_byte(10u8)
+            }
+            if now == fire_id || now == soul_fire_id {
+                out.push_str("fire ${bx},${by},${bz} ${now}")
+                out.push_byte(10u8)
+            }
+        }
+        for i in 0..drops.len() {
+            let d = drops[i]
+            out.push_str("drop ${d.0},${d.1},${d.2} ${d.3} ${d.4}")
+            out.push_byte(10u8)
+        }
+        for i in 0..target_kb.len() {
+            let (gone, kb) = target_kb[i]
+            out.push_str("target ${i} gone=${xb_loot.olp_b01(gone)} kb=${xb_loot.olp_hex64(kb.x)},${xb_loot.olp_hex64(kb.y)},${xb_loot.olp_hex64(kb.z)}")
+            out.push_byte(10u8)
+        }
+        out.push_str("rng ${rng2.next_long()}")
+        out.push_byte(10u8)
+        return .Ok(())
+    }
+    .Err("mode ${mode}")
+}
+
+pub fn olp_run_explosion_jsonl(
+    cases_text: str,
+    data: xb_loot.OlpData,
+    facts: xb_loot.OlpFacts,
+    shapes: xb_loot.OlpShapes,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let lines = cases_text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        out.push_str("case ${i}")
+        out.push_byte(10u8)
+        if line.trim().is_empty() { continue }
+        let bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(bytes.view_of())
+        if !xb_loot.olp_json_ok(c) {
+            out.push_str("error json")
+            out.push_byte(10u8)
+            continue
+        }
+        match olp_explosion_case(c, data, facts, shapes, mut out) {
+            .Ok(_) => {},
+            .Err(e) => { out.push_str("error ${e}"); out.push_byte(10u8) },
+        }
+    }
+    out.into_str_lossy()
+}

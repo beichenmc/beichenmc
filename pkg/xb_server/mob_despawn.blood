@@ -1,0 +1,121 @@
+/// Removal of mobs that are far from every player, once per tick before the mobs act.
+namespace xb_server
+
+/// Whether distance alone may remove this kind of mob. Farm animals, golems, villagers and
+/// other residents stay however far the players go.
+priv fn leaves_when_far(mut srv: ServerState, ueid: u32, kind: xb_mobs.MobKind) -> bool {
+    match kind {
+        .Cow | .Pig | .Sheep | .Horse | .Bee | .Wolf | .Armadillo | .Camel | .Donkey | .Fox | .Frog
+        | .Goat | .HappyGhast | .Llama | .TraderLlama | .Mooshroom | .Mule | .Panda | .Parrot
+        | .PolarBear | .Rabbit | .SkeletonHorse | .Sniffer | .Strider | .Turtle
+        | .Villager | .WanderingTrader | .Allay | .Warden
+        | .IronGolem | .SnowGolem | .CopperGolem | .Shulker
+        | .EnderDragon | .Wither | .Boat | .Minecart => false,
+        .Chicken => srv.stage8.vehicle_passengers.contains(ueid),
+        .Cat | .Ocelot => {
+            if srv.stage8.mobs.tame_owners.contains(ueid) {
+                return false
+            }
+            if srv.stage8.mobs.first_seen.lookup(ueid) is .Some(since) {
+                return srv.tick > since + 2400u64
+            }
+            srv.stage8.mobs.first_seen.insert(ueid, srv.tick)
+            false
+        },
+        .ZombieVillager => !srv.stage8.mobs.convert_time.contains(ueid),
+        _ => true,
+    }
+}
+
+/// Monsters lose patience three times as fast in bright places.
+priv fn is_bright_at(srv: ServerState, dim: u8, sky_darken: i32, x: f64, y: f64, z: f64) -> bool {
+    let pos = xb_math.BlockPos.new(xb_math.floor_f64(x), xb_math.floor_f64(y + 1.0), xb_math.floor_f64(z))
+    let sky = ns_sky_light(srv, dim, pos) - sky_darken
+    let light = ns_block_light(srv, dim, pos)
+    (if sky > light { sky } else { light }) > 12
+}
+
+/// Removes mobs beyond the despawn distance at once, and mobs that stood idle for more than 30
+/// seconds over 32 blocks away with a chance of 1 in 800 per tick. Players in spectator mode
+/// don't keep mobs. Mobs near a player, and mobs that must stay, count as active.
+pub fn mob_despawn_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.mobs.is_empty() || srv.play_conns.is_empty() {
+        return
+    }
+    let near = std.mem.replace(mut srv.stage8.despawn_players_buf, [])
+    near.clear()
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        if srv.sessions.get_view(ids[i]) is .Some(s) && s.vitals.gamemode != .Spectator {
+            near.push((s8_dim_to_u8(stage10_player_dim(srv.stage10, ids[i])), s.x, s.y, s.z))
+        }
+    }
+    let darken = ns_sky_darken(srv)
+    let i: u64 = srv.stage8.mobs.hot.len()
+    while i > 0u64 {
+        i -= 1u64
+        if i >= srv.stage8.mobs.hot.len() {
+            continue
+        }
+        let v = srv.stage8.mobs.hot.view_of()
+        if !v.alive[i] {
+            continue
+        }
+        let ueid = v.entity_id[i]
+        let (x, y, z) = (v.x[i], v.y[i], v.z[i])
+        let idle = v.no_action_ticks[i]
+        let stays = v.persistent[i]
+        let .Some(kind) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
+        let eid = ueid.cast_signed()
+        let heart_linked = kind == .Creaking
+            && match srv.stage8.hostile_store.creakings.get_view(ueid) {
+                .Some(cs) => cs.heart_pos.is_some(),
+                .None => false,
+            }
+        let allay_holding = kind == .Allay
+            && match srv.stage8.ambient_store.allays.get_view(ueid) {
+                .Some(al) => al.held_item_id != 0u32,
+                .None => false,
+            }
+        if stays || srv.stage8.rider_vehicle.contains(eid) || srv.stage8.mobs.leashed_to.contains(ueid)
+            || heart_linked || allay_holding
+            || (kind == .Enderman && enderman_carried_state(srv, ueid) != 0u32)
+        {
+            srv.stage8.mobs.set_idle_ticks(ueid, 0u32)
+            continue
+        }
+        let dim = srv.stage8.entity_dims.lookup(eid) ?? 0u8
+        let best = -1.0f64
+        for p in 0..near.len() {
+            let (pdim, px, py, pz) = near[p]
+            if pdim == dim {
+                let d2 = (px - x) * (px - x) + (py - y) * (py - y) + (pz - z) * (pz - z)
+                if best < 0.0 || d2 < best {
+                    best = d2
+                }
+            }
+        }
+        if best < 0.0 {
+            continue
+        }
+        let category = xb_mobs.mob_spec(kind).category
+        let far = category.despawn_distance()
+        let soft = xb_mobs.MOB_SOFT_DESPAWN_DISTANCE * xb_mobs.MOB_SOFT_DESPAWN_DISTANCE
+        let leave = if best > far * far {
+            leaves_when_far(mut srv, ueid, kind)
+        } else {
+            best > soft && idle > xb_mobs.SOFT_DESPAWN_NO_ACTION_TICKS
+                && xb_mobs.mob_roll(ueid, srv.tick + 271u64, 800u64) == 0u64
+                && leaves_when_far(mut srv, ueid, kind)
+        }
+        if leave {
+            s8_remove_live_mob(mut srv, ueid, x, z)
+        } else if best < soft {
+            srv.stage8.mobs.set_idle_ticks(ueid, 0u32)
+        } else if category == .Monster && is_bright_at(srv, dim, darken, x, y, z) {
+            srv.stage8.mobs.set_idle_ticks(ueid, idle + 2u32)
+        }
+    }
+    near.clear()
+    srv.stage8.despawn_players_buf = move near
+}

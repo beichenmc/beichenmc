@@ -1,0 +1,1040 @@
+/// Loader for `vanilla-data/data/blocks.json`.
+namespace xb_data
+
+pub struct BlockRecord {
+    pub id: u32,
+    pub name: str,
+    pub item: Option<str>,
+    pub default_state_id: u32,
+    pub min_state_id: u32,
+    pub max_state_id: u32,
+    pub friction: f32,
+    pub speed_factor: f32,
+    pub jump_factor: f32,
+    pub explosion_resistance: f32,
+    pub bounce_restitution: f32,
+    pub has_block_entity: bool,
+    pub property_keys: Vec<str>,
+    pub property_values: Vec<Vec<str>>,
+}
+
+/// Sentinel `CollisionShapes.state_shape` entry for a state with no collision shape.
+pub const NO_SHAPE_DATA: u32 = 0xFFFFFFFFu32
+
+/// Special collision-shape kinds whose boxes depend on per-entity context.
+pub const SHAPE_SPECIAL_NONE: u8 = 0u8
+pub const SHAPE_SPECIAL_MOVING_PISTON: u8 = 1u8
+pub const SHAPE_SPECIAL_SCAFFOLDING: u8 = 2u8
+pub const SHAPE_SPECIAL_POWDER_SNOW: u8 = 3u8
+pub const SHAPE_SPECIAL_LAVA: u8 = 4u8
+
+/// One block-local collision box (`[x0, y0, z0, x1, y1, z1]`).
+@derive(Copy)
+pub struct BlockBox {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub min_z: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub max_z: f64,
+}
+
+/// Standalone collision-shape table: flat box storage, per-shape `(start, end)`
+/// offsets, and per-state shape index / offset limit / special-kind arrays.
+/// `default()` holds only the unit full-cube shape used for solid fallback states.
+pub struct CollisionShapes {
+    pub flat_boxes: Vec<BlockBox>,
+    pub ranges: Vec<(u32, u32)>,
+    pub state_shape: Vec<u32>,
+    /// `0` = no column offset, `1` = clamp `0.25`, `2` = clamp `0.125`.
+    pub state_offset: Vec<u8>,
+    /// `SHAPE_SPECIAL_*` per state.
+    pub state_special: Vec<u8>,
+    /// True when the state's collision boxes extend outside `[0, 1]^3`.
+    pub state_large: Vec<bool>,
+    /// Scaffolding with `bottom=true` and `distance != 0`.
+    pub state_scaffold_unstable: Vec<bool>,
+    /// Lava state with `level=0` (source block).
+    pub state_lava_source: Vec<bool>,
+    pub unit_shape: u32,
+}
+
+pub fn CollisionShapes.default() -> CollisionShapes {
+    let boxes: Vec<BlockBox> = Vec.with_capacity(1)
+    boxes.push(BlockBox { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 })
+    let ranges: Vec<(u32, u32)> = Vec.with_capacity(1)
+    ranges.push((0u32, 1u32))
+    CollisionShapes {
+        flat_boxes: boxes,
+        ranges,
+        state_shape: [],
+        state_offset: [],
+        state_special: [],
+        state_large: [],
+        state_scaffold_unstable: [],
+        state_lava_source: [],
+        unit_shape: 0u32,
+    }
+}
+
+pub fn CollisionShapes.duplicate(sh: CollisionShapes) -> CollisionShapes {
+    let boxes: Vec<BlockBox> = Vec.with_capacity(sh.flat_boxes.len())
+    let box_view = sh.flat_boxes.view_of()
+    for i in 0..box_view.len() {
+        boxes.push(box_view[i])
+    }
+    let ranges: Vec<(u32, u32)> = Vec.with_capacity(sh.ranges.len())
+    let range_view = sh.ranges.view_of()
+    for i in 0..range_view.len() {
+        ranges.push(range_view[i])
+    }
+    let state_shape: Vec<u32> = Vec.with_capacity(sh.state_shape.len())
+    let shape_view = sh.state_shape.view_of()
+    for i in 0..shape_view.len() {
+        state_shape.push(shape_view[i])
+    }
+    let state_offset: Vec<u8> = Vec.with_capacity(sh.state_offset.len())
+    let off_view = sh.state_offset.view_of()
+    for i in 0..off_view.len() {
+        state_offset.push(off_view[i])
+    }
+    let state_special: Vec<u8> = Vec.with_capacity(sh.state_special.len())
+    let spec_view = sh.state_special.view_of()
+    for i in 0..spec_view.len() {
+        state_special.push(spec_view[i])
+    }
+    let state_large: Vec<bool> = Vec.with_capacity(sh.state_large.len())
+    let large_view = sh.state_large.view_of()
+    for i in 0..large_view.len() {
+        state_large.push(large_view[i])
+    }
+    let state_scaffold_unstable: Vec<bool> = Vec.with_capacity(sh.state_scaffold_unstable.len())
+    let scaf_view = sh.state_scaffold_unstable.view_of()
+    for i in 0..scaf_view.len() {
+        state_scaffold_unstable.push(scaf_view[i])
+    }
+    let state_lava_source: Vec<bool> = Vec.with_capacity(sh.state_lava_source.len())
+    let lava_view = sh.state_lava_source.view_of()
+    for i in 0..lava_view.len() {
+        state_lava_source.push(lava_view[i])
+    }
+    CollisionShapes {
+        flat_boxes: boxes, ranges, state_shape, state_offset, state_special, state_large,
+        state_scaffold_unstable, state_lava_source, unit_shape: sh.unit_shape,
+    }
+}
+
+/// Collision shape boxes of `state_id` as a borrowed slice of `sh.flat_boxes`.
+pub fn CollisionShapes.boxes(sh: CollisionShapes, state_id: u32) -> [BlockBox] {
+    let si = state_id.to_u64()
+    if si >= sh.state_shape.len() {
+        return sh.flat_boxes.view_of()[0u64..0u64]
+    }
+    let idx = sh.state_shape[si]
+    if idx == NO_SHAPE_DATA {
+        return sh.flat_boxes.view_of()[0u64..0u64]
+    }
+    let i = idx.to_u64()
+    if i >= sh.ranges.len() {
+        return sh.flat_boxes.view_of()[0u64..0u64]
+    }
+    let range = sh.ranges[i]
+    let start = range.0.to_u64()
+    let end = range.1.to_u64()
+    if start >= end || end > sh.flat_boxes.len() {
+        return sh.flat_boxes.view_of()[0u64..0u64]
+    }
+    sh.flat_boxes.view_of()[start..end]
+}
+
+pub fn CollisionShapes.shape_index(sh: CollisionShapes, state_id: u32) -> u32 {
+    let si = state_id.to_u64()
+    if si >= sh.state_shape.len() {
+        return NO_SHAPE_DATA
+    }
+    sh.state_shape[si]
+}
+
+pub fn CollisionShapes.special(sh: CollisionShapes, state_id: u32) -> u8 {
+    let si = state_id.to_u64()
+    if si >= sh.state_special.len() {
+        return SHAPE_SPECIAL_NONE
+    }
+    sh.state_special[si]
+}
+
+pub fn CollisionShapes.is_large(sh: CollisionShapes, state_id: u32) -> bool {
+    let si = state_id.to_u64()
+    if si >= sh.state_large.len() {
+        return false
+    }
+    sh.state_large[si]
+}
+
+pub fn CollisionShapes.scaffold_unstable(sh: CollisionShapes, state_id: u32) -> bool {
+    let si = state_id.to_u64()
+    if si >= sh.state_scaffold_unstable.len() {
+        return false
+    }
+    sh.state_scaffold_unstable[si]
+}
+
+pub fn CollisionShapes.lava_source(sh: CollisionShapes, state_id: u32) -> bool {
+    let si = state_id.to_u64()
+    if si >= sh.state_lava_source.len() {
+        return false
+    }
+    sh.state_lava_source[si]
+}
+
+/// `BlockState.shape_offset_delta(x, z)`: column translation relative to the
+/// extracted shape baked at offset `(0, 0)`.
+pub fn CollisionShapes.offset_delta(sh: CollisionShapes, state_id: u32, x: i32, z: i32) -> (f64, f64) {
+    let si = state_id.to_u64()
+    if si >= sh.state_offset.len() {
+        return (0.0, 0.0)
+    }
+    let mode = sh.state_offset[si]
+    if mode == 0u8 {
+        return (0.0, 0.0)
+    }
+    let limit: f64 = if mode == 2u8 { 0.125 } else { 0.25 }
+    let seed = block_seed_local(x, 0i32, z)
+    let ox = shape_offset_axis(seed, 0i64, limit)
+    let oz = shape_offset_axis(seed, 8i64, limit)
+    let base = block_seed_local(0i32, 0i32, 0i32)
+    let bx = shape_offset_axis(base, 0i64, limit)
+    let bz = shape_offset_axis(base, 8i64, limit)
+    (ox - bx, oz - bz)
+}
+
+@derive(Copy)
+pub struct BlockStateRecord {
+    pub block_id: u32,
+    pub destroy_speed: f32,
+    pub explosion_resistance: f32,
+    pub light_emission: u8,
+    pub light_damp: u8,
+    pub sky_down: bool,
+    pub is_air: bool,
+    pub is_solid: bool,
+    pub blocks_motion: bool,
+    pub occludes: bool,
+    pub redstone_conductor: bool,
+    pub replaceable: bool,
+    pub liquid: bool,
+    pub random_tick: bool,
+    /// Index into `BlockRegistry.shape_ranges`; `NO_SHAPE_DATA` means empty.
+    pub collision_shape: u32,
+    /// `BlockBehaviour.OffsetType` present on this state (bamboo, dripstone, ...).
+    pub has_offset: bool,
+    /// Context-dependent collision kind (`SHAPE_SPECIAL_*`).
+    pub special_shape: u8,
+    pub instrument: u8,
+}
+
+pub struct BlockRegistry {
+    pub blocks: Vec<BlockRecord>,
+    pub states: Vec<BlockStateRecord>,
+    pub by_name: Map<str, u32>,
+    pub shapes: CollisionShapes,
+}
+
+priv struct StateFieldCols {
+    destroy_speed: i64,
+    explosion_resistance: i64,
+    light: i64,
+    light_damp: i64,
+    sky_down: i64,
+    occludes: i64,
+    solid: i64,
+    blocks_motion: i64,
+    redstone_conductor: i64,
+    random_tick: i64,
+    air: i64,
+    replaceable: i64,
+    liquid: i64,
+    collision: i64,
+    offset: i64,
+    instrument: i64,
+    ready: bool,
+}
+
+priv fn StateFieldCols.empty() -> StateFieldCols {
+    StateFieldCols {
+        destroy_speed: -1,
+        explosion_resistance: -1,
+        light: -1,
+        light_damp: -1,
+        sky_down: -1,
+        occludes: -1,
+        solid: -1,
+        blocks_motion: -1,
+        redstone_conductor: -1,
+        random_tick: -1,
+        air: -1,
+        replaceable: -1,
+        liquid: -1,
+        collision: -1,
+        offset: -1,
+        instrument: -1,
+        ready: false,
+    }
+}
+
+pub fn BlockRegistry.load(root: str) -> BlockRegistry needs { std.sys.Fs } fails { DataError } {
+    let path = join_path(join_path(root, "data"), "blocks.json")
+    let bytes = read_file_bytes(path)?
+    BlockRegistry.parse(bytes.view_of(), path)?
+}
+
+pub fn BlockRegistry.parse(bytes: [u8], path: str) -> BlockRegistry fails { DataError } {
+    let p = std.json.Pull.new(bytes)
+    try { p.enter_object()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "expected top-level object" } }
+
+    let cols = StateFieldCols.empty()
+    let blocks: Vec<BlockRecord> = Vec.with_capacity(1400)
+    let states: Vec<BlockStateRecord> = Vec.with_capacity(38000)
+    let by_name: Map<str, u32> = Map.new()
+    let shape_boxes: Vec<BlockBox> = Vec.with_capacity(2800)
+    let shape_ranges: Vec<(u32, u32)> = Vec.with_capacity(1024)
+    let saw_blocks = false
+    let saw_states = false
+    let saw_shapes = false
+
+    loop {
+        let key_opt = try { p.next_field_key()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid blocks.json key" } }
+        let .Some(key) = key_opt else { break }
+        if key_eq(key, "state_fields") {
+            cols = parse_state_fields(mut p, path)?
+        } else if key_eq(key, "shapes") {
+            saw_shapes = true
+            try { p.enter_array()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "shapes must be an array" } }
+            loop {
+                let kind_opt = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid shapes element" } }
+                if kind_opt.is_none() {
+                    break
+                }
+                let start = shape_boxes.len().to_u32()
+                try { p.enter_array()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "shape entry must be an array" } }
+                loop {
+                    let box_opt = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid shape box" } }
+                    if box_opt.is_none() {
+                        break
+                    }
+                    let b = parse_block_box(mut p, path)?
+                    shape_boxes.push(b)
+                }
+                shape_ranges.push((start, shape_boxes.len().to_u32()))
+            }
+        } else if key_eq(key, "blocks") {
+            saw_blocks = true
+            try { p.enter_array()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "blocks must be an array" } }
+            loop {
+                let kind_opt = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid blocks element" } }
+                if kind_opt.is_none() {
+                    break
+                }
+                let rec = parse_block_record(mut p, path)?
+                if rec.id.to_u64() != blocks.len() {
+                    fail .InvalidSchema { path: path.clone(), message: "block ids must be dense and contiguous" }
+                }
+                by_name.insert(rec.name.clone(), rec.id)
+                blocks.push(move rec)
+            }
+        } else if key_eq(key, "states") {
+            if !cols.ready {
+                fail .InvalidSchema { path: path.clone(), message: "state_fields must precede states" }
+            }
+            saw_states = true
+            try { p.enter_array()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "states must be an array" } }
+            loop {
+                let kind_opt = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid states element" } }
+                if kind_opt.is_none() {
+                    break
+                }
+                let st = parse_block_state_row(mut p, cols, path)?
+                states.push(st)
+            }
+        } else {
+            try { p.skip_value()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid blocks.json value" } }
+        }
+    }
+
+    if !saw_blocks {
+        fail .MissingField { path: path.clone(), field: "blocks" }
+    }
+    if !saw_states {
+        fail .MissingField { path: path.clone(), field: "states" }
+    }
+
+    // Unit full-cube shape used when a state has no extracted collision shape.
+    let unit_shape = shape_ranges.len().to_u32()
+    let unit_start = shape_boxes.len()
+    shape_boxes.push(BlockBox { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 })
+    shape_ranges.push((unit_start.to_u32(), shape_boxes.len().to_u32()))
+    let shape_count = if saw_shapes { shape_ranges.len() - 1u64 } else { 0u64 }
+
+    let state_len = states.len()
+    let range_large: Vec<bool> = Vec.with_capacity(shape_ranges.len())
+    for i in 0..shape_ranges.len() {
+        let range = shape_ranges[i]
+        let large = false
+        for bi in range.0.to_u64()..range.1.to_u64() {
+            let b = shape_boxes[bi]
+            if b.min_x < 0.0 || b.min_y < 0.0 || b.min_z < 0.0 || b.max_x > 1.0 || b.max_y > 1.0 || b.max_z > 1.0 {
+                large = true
+            }
+        }
+        range_large.push(large)
+    }
+    let state_shape: Vec<u32> = Vec.with_capacity(state_len)
+    let state_offset: Vec<u8> = Vec.with_capacity(state_len)
+    let state_special: Vec<u8> = Vec.with_capacity(state_len)
+    let state_large: Vec<bool> = Vec.with_capacity(state_len)
+    let state_scaffold_unstable: Vec<bool> = Vec.with_capacity(state_len)
+    let state_lava_source: Vec<bool> = Vec.with_capacity(state_len)
+    for _ in 0..state_len {
+        state_shape.push(NO_SHAPE_DATA)
+        state_offset.push(0u8)
+        state_special.push(SHAPE_SPECIAL_NONE)
+        state_large.push(false)
+        state_scaffold_unstable.push(false)
+        state_lava_source.push(false)
+    }
+    for i in 0..blocks.len() {
+        let min_id = blocks[i].min_state_id.to_u64()
+        let max_id = blocks[i].max_state_id.to_u64()
+        let def_id = blocks[i].default_state_id.to_u64()
+        if min_id > max_id || max_id >= state_len {
+            fail .InvalidSchema { path: path.clone(), message: "block state range out of bounds" }
+        }
+        if def_id < min_id || def_id > max_id {
+            fail .InvalidSchema { path: path.clone(), message: "default_state out of range" }
+        }
+        let bid = blocks[i].id
+        let bname = blocks[i].name
+        let special_shape = if bname == "minecraft:moving_piston" {
+            SHAPE_SPECIAL_MOVING_PISTON
+        } else if bname == "minecraft:scaffolding" {
+            SHAPE_SPECIAL_SCAFFOLDING
+        } else if bname == "minecraft:powder_snow" {
+            SHAPE_SPECIAL_POWDER_SNOW
+        } else if bname == "minecraft:lava" {
+            SHAPE_SPECIAL_LAVA
+        } else {
+            SHAPE_SPECIAL_NONE
+        }
+        let offset_mode: u8 = if bname == "minecraft:pointed_dripstone" || bname == "minecraft:sulfur_spike" {
+            2u8
+        } else {
+            1u8
+        }
+        for sid in min_id..=max_id {
+            let s = states[sid]
+            let shape_idx = if s.collision_shape != NO_SHAPE_DATA && s.collision_shape.to_u64() < shape_count {
+                s.collision_shape
+            } else if s.is_solid && !s.is_air && !s.liquid {
+                unit_shape
+            } else {
+                NO_SHAPE_DATA
+            }
+            states[sid] = BlockStateRecord {
+                block_id: bid,
+                destroy_speed: s.destroy_speed,
+                explosion_resistance: s.explosion_resistance,
+                light_emission: s.light_emission,
+                light_damp: s.light_damp,
+                sky_down: s.sky_down,
+                is_air: s.is_air,
+                is_solid: s.is_solid,
+                blocks_motion: s.blocks_motion,
+                occludes: s.occludes,
+                redstone_conductor: s.redstone_conductor,
+                replaceable: s.replaceable,
+                liquid: s.liquid,
+                random_tick: s.random_tick,
+                collision_shape: shape_idx,
+                has_offset: s.has_offset,
+                special_shape,
+                instrument: s.instrument,
+            }
+            let sid_u = sid
+            state_shape[sid_u] = shape_idx
+            state_offset[sid_u] = if s.has_offset { offset_mode } else { 0u8 }
+            state_special[sid_u] = special_shape
+            if shape_idx != NO_SHAPE_DATA && shape_idx.to_u64() < range_large.len() {
+                state_large[sid_u] = range_large[shape_idx.to_u64()]
+            }
+            if special_shape == SHAPE_SPECIAL_SCAFFOLDING || special_shape == SHAPE_SPECIAL_LAVA {
+                if decode_radix_digits(blocks[i], sid.to_u32()) is .Some(digits) {
+                    let bottom = false
+                    let dist_nonzero = false
+                    let level_zero = false
+                    for k in 0..blocks[i].property_keys.len() {
+                        let key = blocks[i].property_keys[k]
+                        let val = blocks[i].property_values[k][digits[k]]
+                        if key == "bottom" && val == "true" {
+                            bottom = true
+                        } else if key == "distance" && val != "0" {
+                            dist_nonzero = true
+                        } else if key == "level" && val == "0" {
+                            level_zero = true
+                        }
+                    }
+                    if special_shape == SHAPE_SPECIAL_SCAFFOLDING {
+                        state_scaffold_unstable[sid_u] = bottom && dist_nonzero
+                    } else {
+                        state_lava_source[sid_u] = level_zero
+                    }
+                }
+            }
+        }
+    }
+
+    let shapes = CollisionShapes {
+        flat_boxes: shape_boxes, ranges: shape_ranges, state_shape, state_offset, state_special, state_large,
+        state_scaffold_unstable, state_lava_source, unit_shape,
+    }
+    BlockRegistry { blocks, states, by_name, shapes }
+}
+
+priv fn parse_state_fields(mut p: std.json.Pull, path: str) -> StateFieldCols fails { DataError } {
+    try { p.enter_array()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "state_fields must be an array" } }
+    let cols = StateFieldCols.empty()
+    loop (idx: i64 = 0) {
+        let kind_opt = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state_fields element" } }
+        if kind_opt.is_none() {
+            break
+        }
+        let name = try { p.read_str()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "state_fields entry must be string" } }
+        if name == "destroy_speed" {
+            cols.destroy_speed = idx
+        } else if name == "explosion_resistance" {
+            cols.explosion_resistance = idx
+        } else if name == "light" {
+            cols.light = idx
+        } else if name == "light_damp" {
+            cols.light_damp = idx
+        } else if name == "sky_down" {
+            cols.sky_down = idx
+        } else if name == "occludes" {
+            cols.occludes = idx
+        } else if name == "solid" {
+            cols.solid = idx
+        } else if name == "blocks_motion" {
+            cols.blocks_motion = idx
+        } else if name == "redstone_conductor" {
+            cols.redstone_conductor = idx
+        } else if name == "random_tick" {
+            cols.random_tick = idx
+        } else if name == "air" {
+            cols.air = idx
+        } else if name == "replaceable" {
+            cols.replaceable = idx
+        } else if name == "liquid" {
+            cols.liquid = idx
+        } else if name == "collision" {
+            cols.collision = idx
+        } else if name == "offset" {
+            cols.offset = idx
+        } else if name == "instrument" {
+            cols.instrument = idx
+        }
+        continue(idx + 1)
+    }
+    if cols.destroy_speed < 0 || cols.explosion_resistance < 0 || cols.light < 0 || cols.light_damp < 0 ||
+       cols.occludes < 0 || cols.solid < 0 || cols.blocks_motion < 0 || cols.random_tick < 0 ||
+       cols.air < 0 || cols.replaceable < 0 || cols.liquid < 0 {
+        fail .InvalidSchema { path: path.clone(), message: "state_fields missing required column" }
+    }
+    cols.ready = true
+    cols
+}
+
+priv fn parse_block_record(mut p: std.json.Pull, path: str) -> BlockRecord fails { DataError } {
+    try { p.enter_object()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "block entry must be object" } }
+    let id: Option<u32> = .None
+    let name: Option<str> = .None
+    let item: Option<str> = .None
+    let default_state_id: Option<u32> = .None
+    let min_state_id: Option<u32> = .None
+    let max_state_id: Option<u32> = .None
+    let friction: f32 = 0.6
+    let speed_factor: f32 = 1.0
+    let jump_factor: f32 = 1.0
+    let explosion_resistance: f32 = 0.0
+    let bounce_restitution: f32 = 0.0
+    let has_block_entity = false
+    let property_keys: Vec<str> = []
+    let property_values: Vec<Vec<str>> = []
+
+    loop {
+        let key_opt = try { p.next_field_key()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid block key" } }
+        let .Some(key) = key_opt else { break }
+        if key_eq(key, "id") {
+            let v = try { p.read_u64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid block id" } }
+            id = .Some(expect_u32(v, path, "id")?)
+        } else if key_eq(key, "name") {
+            let v = try { p.read_str()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid block name" } }
+            name = .Some(v)
+        } else if key_eq(key, "item") {
+            let k = try { p.peek_kind()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid block item" } }
+            if k is .Null {
+                try { p.read_null()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid block item null" } }
+                item = .None
+            } else {
+                let v = try { p.read_str()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid block item" } }
+                item = .Some(v)
+            }
+        } else if key_eq(key, "default_state") {
+            let v = try { p.read_u64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid default_state" } }
+            default_state_id = .Some(expect_u32(v, path, "default_state")?)
+        } else if key_eq(key, "state_min") {
+            let v = try { p.read_u64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state_min" } }
+            min_state_id = .Some(expect_u32(v, path, "state_min")?)
+        } else if key_eq(key, "state_max") {
+            let v = try { p.read_u64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state_max" } }
+            max_state_id = .Some(expect_u32(v, path, "state_max")?)
+        } else if key_eq(key, "friction") {
+            let v = try { p.read_f64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid friction" } }
+            friction = v.to_f32()
+        } else if key_eq(key, "speed_factor") {
+            let v = try { p.read_f64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid speed_factor" } }
+            speed_factor = v.to_f32()
+        } else if key_eq(key, "jump_factor") {
+            let v = try { p.read_f64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid jump_factor" } }
+            jump_factor = v.to_f32()
+        } else if key_eq(key, "explosion_resistance") {
+            let v = try { p.read_f64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid explosion_resistance" } }
+            explosion_resistance = v.to_f32()
+        } else if key_eq(key, "bounce_restitution") {
+            let v = try { p.read_f64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid bounce_restitution" } }
+            bounce_restitution = v.to_f32()
+        } else if key_eq(key, "has_block_entity") {
+            has_block_entity = try { p.read_bool()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid has_block_entity" } }
+        } else if key_eq(key, "property_keys") {
+            property_keys = parse_str_array(mut p, path, "property_keys")?
+        } else if key_eq(key, "property_values") {
+            try { p.enter_array()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "property_values must be array" } }
+            loop {
+                let kind_opt = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid property_values element" } }
+                if kind_opt.is_none() {
+                    break
+                }
+                let vals = parse_str_array(mut p, path, "property_values[]")?
+                property_values.push(move vals)
+            }
+        } else {
+            try { p.skip_value()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid block field value" } }
+        }
+    }
+
+    let .Some(id_val) = id else { fail .MissingField { path: path.clone(), field: "id" } }
+    let .Some(name_val) = name else { fail .MissingField { path: path.clone(), field: "name" } }
+    let .Some(def_val) = default_state_id else { fail .MissingField { path: path.clone(), field: "default_state" } }
+    let .Some(min_val) = min_state_id else { fail .MissingField { path: path.clone(), field: "state_min" } }
+    let .Some(max_val) = max_state_id else { fail .MissingField { path: path.clone(), field: "state_max" } }
+    if property_keys.len() != property_values.len() {
+        fail .InvalidSchema { path: path.clone(), message: "property_keys and property_values length mismatch" }
+    }
+
+    BlockRecord {
+        id: id_val,
+        name: name_val,
+        item,
+        default_state_id: def_val,
+        min_state_id: min_val,
+        max_state_id: max_val,
+        friction,
+        speed_factor,
+        jump_factor,
+        explosion_resistance,
+        bounce_restitution,
+        has_block_entity,
+        property_keys,
+        property_values,
+    }
+}
+
+priv fn parse_str_array(mut p: std.json.Pull, path: str, field: str) -> Vec<str> fails { DataError } {
+    try { p.enter_array()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "$field must be array" } }
+    let out: Vec<str> = []
+    loop {
+        let kind_opt = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid $field element" } }
+        if kind_opt.is_none() {
+            break
+        }
+        let s = try { p.read_str()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "$field element must be string" } }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn parse_block_box(mut p: std.json.Pull, path: str) -> BlockBox fails { DataError } {
+    try { p.enter_array()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "shape box must be an array" } }
+    let min_x: f64 = 0.0
+    let min_y: f64 = 0.0
+    let min_z: f64 = 0.0
+    let max_x: f64 = 0.0
+    let max_y: f64 = 0.0
+    let max_z: f64 = 0.0
+    let count: i64 = 0
+    loop {
+        let kind_opt = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid shape box element" } }
+        if kind_opt.is_none() {
+            break
+        }
+        let v = try { p.read_f64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "shape box coordinate must be a number" } }
+        if count == 0i64 {
+            min_x = v
+        } else if count == 1i64 {
+            min_y = v
+        } else if count == 2i64 {
+            min_z = v
+        } else if count == 3i64 {
+            max_x = v
+        } else if count == 4i64 {
+            max_y = v
+        } else if count == 5i64 {
+            max_z = v
+        }
+        count += 1
+    }
+    if count != 6i64 {
+        fail .InvalidSchema { path: path.clone(), message: "shape box must have 6 coordinates" }
+    }
+    BlockBox { min_x, min_y, min_z, max_x, max_y, max_z }
+}
+
+priv fn parse_block_state_row(mut p: std.json.Pull, cols: StateFieldCols, path: str) -> BlockStateRecord fails { DataError } {
+    try { p.enter_array()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "state row must be array" } }
+    let destroy_speed: f32 = 0.0
+    let explosion_resistance: f32 = 0.0
+    let light_emission: u8 = 0u8
+    let light_damp: u8 = 0u8
+    let sky_down = false
+    let has_sky_down = false
+    let is_air = false
+    let is_solid = false
+    let blocks_motion = false
+    let occludes = false
+    let redstone_conductor = false
+    let has_redstone_conductor = false
+    let replaceable = false
+    let liquid = false
+    let random_tick = false
+    let collision_shape: u32 = NO_SHAPE_DATA
+    let has_offset = false
+    let instrument: u8 = 0u8
+
+    loop (col: i64 = 0) {
+        let kind_opt = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state row element" } }
+        if kind_opt.is_none() {
+            break
+        }
+        if col == cols.destroy_speed {
+            let v = try { p.read_f64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state destroy_speed" } }
+            destroy_speed = v.to_f32()
+        } else if col == cols.explosion_resistance {
+            let v = try { p.read_f64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state explosion_resistance" } }
+            explosion_resistance = v.to_f32()
+        } else if col == cols.light {
+            let v = try { p.read_u64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state light" } }
+            light_emission = expect_u8(v, path, "light")?
+        } else if col == cols.light_damp {
+            let v = try { p.read_u64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state light_damp" } }
+            light_damp = expect_u8(v, path, "light_damp")?
+        } else if col == cols.sky_down {
+            sky_down = try { p.read_bool()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state sky_down" } }
+            has_sky_down = true
+        } else if col == cols.occludes {
+            occludes = try { p.read_bool()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state occludes" } }
+        } else if col == cols.solid {
+            is_solid = try { p.read_bool()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state solid" } }
+        } else if col == cols.blocks_motion {
+            blocks_motion = try { p.read_bool()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state blocks_motion" } }
+        } else if col == cols.redstone_conductor {
+            redstone_conductor = try { p.read_bool()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state redstone_conductor" } }
+            has_redstone_conductor = true
+        } else if col == cols.instrument {
+            let raw_inst = try { p.read_str()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state instrument" } }
+            instrument = instrument_id(raw_inst)
+        } else if col == cols.random_tick {
+            random_tick = try { p.read_bool()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state random_tick" } }
+        } else if col == cols.air {
+            is_air = try { p.read_bool()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state air" } }
+        } else if col == cols.replaceable {
+            replaceable = try { p.read_bool()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state replaceable" } }
+        } else if col == cols.liquid {
+            liquid = try { p.read_bool()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state liquid" } }
+        } else if col == cols.collision {
+            let v = try { p.read_u64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state collision" } }
+            collision_shape = expect_u32(v, path, "collision")?
+        } else if col == cols.offset {
+            has_offset = try { p.read_bool()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state offset" } }
+        } else {
+            try { p.skip_value()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid state column value" } }
+        }
+        continue(col + 1)
+    }
+
+    let final_sky_down = if has_sky_down { sky_down } else { light_damp == 0u8 && !occludes }
+    let final_redstone_conductor = if has_redstone_conductor { redstone_conductor } else { occludes && blocks_motion }
+    BlockStateRecord {
+        block_id: 0u32,
+        destroy_speed,
+        explosion_resistance,
+        light_emission,
+        light_damp,
+        sky_down: final_sky_down,
+        is_air,
+        is_solid,
+        blocks_motion,
+        occludes,
+        redstone_conductor: final_redstone_conductor,
+        replaceable,
+        liquid,
+        random_tick,
+        collision_shape,
+        has_offset,
+        special_shape: SHAPE_SPECIAL_NONE,
+        instrument,
+    }
+}
+
+pub fn BlockRegistry.block_count(r: BlockRegistry) -> u64 {
+    r.blocks.len()
+}
+
+pub fn BlockRegistry.state_count(r: BlockRegistry) -> u64 {
+    r.states.len()
+}
+
+pub fn BlockRegistry.block_by_id(r: BlockRegistry, id: u32) -> Option<view BlockRecord> {
+    r.blocks.get_view(id.to_u64())
+}
+
+pub fn BlockRegistry.block_id_by_name(r: BlockRegistry, name: str) -> Option<u32> {
+    if r.by_name.lookup(name) is .Some(v) {
+        return .Some(v)
+    }
+    if name.contains(":") {
+        return .None
+    }
+    r.by_name.lookup("minecraft:$name")
+}
+
+pub fn BlockRegistry.block_by_name(r: BlockRegistry, name: str) -> Option<view BlockRecord> {
+    let .Some(id) = r.block_id_by_name(name) else { return .None }
+    r.blocks.get_view(id.to_u64())
+}
+
+pub fn BlockRegistry.state_by_id(r: BlockRegistry, id: u32) -> Option<BlockStateRecord> {
+    r.states.get_cloned(id.to_u64())
+}
+
+/// Collision shape boxes of `state_id` as a borrowed slice of `r.shapes.flat_boxes`.
+pub fn BlockRegistry.collision_boxes(r: BlockRegistry, state_id: u32) -> [BlockBox] {
+    r.shapes.boxes(state_id)
+}
+
+/// `BlockState.shape_offset_delta(x, z)`.
+pub fn BlockRegistry.shape_offset_delta(r: BlockRegistry, state_id: u32, x: i32, z: i32) -> (f64, f64) {
+    r.shapes.offset_delta(state_id, x, z)
+}
+
+/// Context-dependent collision kind of `state_id` (`SHAPE_SPECIAL_*`).
+pub fn BlockRegistry.special_shape(r: BlockRegistry, state_id: u32) -> u8 {
+    r.shapes.special(state_id)
+}
+
+pub fn BlockRegistry.scaffold_unstable(r: BlockRegistry, state_id: u32) -> bool {
+    r.shapes.scaffold_unstable(state_id)
+}
+
+pub fn BlockRegistry.lava_source(r: BlockRegistry, state_id: u32) -> bool {
+    r.shapes.lava_source(state_id)
+}
+
+priv fn shape_offset_axis(seed: i64, shift: i64, limit: f64) -> f64 {
+    let raw = ((((seed >> shift) & 15i64).to_f64() / 15.0) - 0.5) * 0.5
+    if raw < -limit {
+        -limit
+    } else if raw > limit {
+        limit
+    } else {
+        raw
+    }
+}
+
+/// `Mth.getSeed(x, y, z)` (shared mixing constants for positional randomness).
+@overflow(wrap)
+priv fn block_seed_local(x: i32, y: i32, z: i32) -> i64 {
+    let s = (x * 3129871).to_i64() ^ (z.to_i64() * 116129781) ^ y.to_i64()
+    let mixed = s * s * 42317861 + s * 11
+    mixed >> 16
+}
+
+pub fn BlockRegistry.default_state_id(r: BlockRegistry, name: str) -> Option<u32> {
+    let .Some(id) = r.block_id_by_name(name) else { return .None }
+    let .Some(b) = r.blocks.get_view(id.to_u64()) else { return .None }
+    .Some(b.default_state_id)
+}
+
+priv fn decode_radix_digits(b: BlockRecord, state_id: u32) -> Option<Vec<u64>> {
+    if state_id < b.min_state_id || state_id > b.max_state_id {
+        return .None
+    }
+    let n = b.property_keys.len()
+    let digits: Vec<u64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        digits.push(0)
+    }
+    let rem = (state_id - b.min_state_id).to_u64()
+    loop (i: u64 = n) {
+        if i == 0 {
+            break
+        }
+        let idx = i - 1
+        let base = b.property_values[idx].len()
+        if base == 0 {
+            return .None
+        }
+        digits[idx] = rem % base
+        rem = rem / base
+        continue(idx)
+    }
+    .Some(digits)
+}
+
+pub fn BlockRegistry.state_props(r: BlockRegistry, state_id: u32) -> Option<Vec<(str, str)>> {
+    let .Some(st) = r.state_by_id(state_id) else { return .None }
+    let .Some(b) = r.blocks.get_view(st.block_id.to_u64()) else { return .None }
+    let .Some(digits) = decode_radix_digits(b, state_id) else { return .None }
+    let out: Vec<(str, str)> = Vec.with_capacity(b.property_keys.len())
+    for i in 0..b.property_keys.len() {
+        out.push((b.property_keys[i].clone(), b.property_values[i][digits[i]].clone()))
+    }
+    .Some(out)
+}
+
+pub fn BlockRegistry.format_state(r: BlockRegistry, state_id: u32) -> Option<str> {
+    let .Some(st) = r.state_by_id(state_id) else { return .None }
+    let .Some(b) = r.blocks.get_view(st.block_id.to_u64()) else { return .None }
+    if b.property_keys.is_empty() {
+        return .Some(b.name.clone())
+    }
+    let .Some(digits) = decode_radix_digits(b, state_id) else { return .None }
+    let out = b.name.clone()
+    out.push("[")
+    for i in 0..b.property_keys.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(b.property_keys[i])
+        out.push("=")
+        out.push(b.property_values[i][digits[i]])
+    }
+    out.push("]")
+    .Some(out)
+}
+
+/// Resolves a block state id from block name and full or partial property overrides.
+/// Unspecified properties default to the block's default state.
+pub fn BlockRegistry.state_from_name_and_props(r: BlockRegistry, name: str, props: Map<str, str>) -> Option<u32> {
+    let .Some(bid) = r.block_id_by_name(name) else { return .None }
+    let .Some(b) = r.blocks.get_view(bid.to_u64()) else { return .None }
+    if props.len() == 0 {
+        return .Some(b.default_state_id)
+    }
+    let .Some(digits) = decode_radix_digits(b, b.default_state_id) else { return .None }
+    let keys = props.keys_view()
+    for ki in 0..keys.len() {
+        let pk = keys[ki]
+        let .Some(pv) = props.lookup(pk) else { return .None }
+        let found_key = false
+        for bi in 0..b.property_keys.len() {
+            if b.property_keys[bi] == pk {
+                found_key = true
+                let found_val = for vi in 0..b.property_values[bi].len() {
+                    if b.property_values[bi][vi] == pv {
+                        digits[bi] = vi
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found_val {
+                    return .None
+                }
+                break
+            }
+        }
+        if !found_key {
+            return .None
+        }
+    }
+    let offset: u64 = 0
+    for i in 0..b.property_keys.len() {
+        offset = offset * b.property_values[i].len() + digits[i]
+    }
+    let result = b.min_state_id.to_u64() + offset
+    if result > b.max_state_id.to_u64() {
+        return .None
+    }
+    .Some(result.to_u32())
+}
+
+/// Note-block instrument enum id from the vanilla block state `instrument` column.
+pub fn instrument_id(raw: str) -> u8 {
+    if raw == "basedrum" { 1u8 }
+    else if raw == "snare" { 2u8 }
+    else if raw == "hat" { 3u8 }
+    else if raw == "bass" { 4u8 }
+    else if raw == "flute" { 5u8 }
+    else if raw == "bell" { 6u8 }
+    else if raw == "guitar" { 7u8 }
+    else if raw == "chime" { 8u8 }
+    else if raw == "xylophone" { 9u8 }
+    else if raw == "iron_xylophone" { 10u8 }
+    else if raw == "cow_bell" { 11u8 }
+    else if raw == "didgeridoo" { 12u8 }
+    else if raw == "bit" { 13u8 }
+    else if raw == "banjo" { 14u8 }
+    else if raw == "pling" { 15u8 }
+    else if raw == "zombie" { 16u8 }
+    else if raw == "skeleton" { 17u8 }
+    else if raw == "creeper" { 18u8 }
+    else if raw == "dragon" { 19u8 }
+    else if raw == "wither_skeleton" { 20u8 }
+    else if raw == "piglin" { 21u8 }
+    else if raw == "custom_head" { 22u8 }
+    else { 0u8 }
+}
+
+pub fn instrument_name(id: u8) -> str {
+    if id == 1u8 { "basedrum" }
+    else if id == 2u8 { "snare" }
+    else if id == 3u8 { "hat" }
+    else if id == 4u8 { "bass" }
+    else if id == 5u8 { "flute" }
+    else if id == 6u8 { "bell" }
+    else if id == 7u8 { "guitar" }
+    else if id == 8u8 { "chime" }
+    else if id == 9u8 { "xylophone" }
+    else if id == 10u8 { "iron_xylophone" }
+    else if id == 11u8 { "cow_bell" }
+    else if id == 12u8 { "didgeridoo" }
+    else if id == 13u8 { "bit" }
+    else if id == 14u8 { "banjo" }
+    else if id == 15u8 { "pling" }
+    else if id == 16u8 { "zombie" }
+    else if id == 17u8 { "skeleton" }
+    else if id == 18u8 { "creeper" }
+    else if id == 19u8 { "dragon" }
+    else if id == 20u8 { "wither_skeleton" }
+    else if id == 21u8 { "piglin" }
+    else if id == 22u8 { "custom_head" }
+    else { "harp" }
+}

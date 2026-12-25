@@ -1,0 +1,982 @@
+/// Movement of living mobs: turning toward a wanted point, acceleration, collision with step-up,
+/// friction, gravity, fluids, fall distance, and overlapping mobs pushing each other apart.
+namespace xb_mobs
+
+priv const GRAVITY: f64 = 0.08
+/// `0.98f32`, `0.91f32`, `0.8f32` and `0.02f32` widened: vanilla multiplies by the float value.
+priv const VERTICAL_DRAG: f64 = 0.9800000190734863
+priv const AIR_DRAG: f32 = 0.91f32
+priv const WATER_DRAG: f64 = 0.800000011920929
+priv const LOW_ACCELERATION: f64 = 0.019999999552965164
+/// Flying mobs have about twice their walking speed.
+priv const FLIGHT_ACCELERATION: f64 = 0.2
+priv const JUMP_VELOCITY: f64 = 0.41999998688697815
+priv const SWIM_UP: f64 = 0.03999999910593033
+priv const STEP_HEIGHT: f64 = 0.6
+priv const MIN_SPEED: f64 = 0.003
+priv const TOUCH: f64 = 1.0e-7
+/// `EntityCollisionContext.isAbove` tolerance (`STEP_EPS` as f32 widened).
+priv const STEP_EPS: f64 = 9.999999747378752e-6
+priv const COLLISION_EPS: f64 = 1.0e-5
+/// Ticks between two checks of whether a melee chase may start.
+priv const MELEE_START_INTERVAL: u64 = 20
+
+/// Point a mob walks toward during the current tick, with its speed attribute after modifiers.
+@derive(Copy)
+pub struct MoveIntent {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub speed: f64,
+}
+
+@derive(Copy)
+pub struct MobBox {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub min_z: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub max_z: f64,
+}
+
+/// Asks the mob to walk toward a point on its next movement step.
+pub fn mob_walk_to(mut mobs: MobWorld, entity_id: u32, x: f64, y: f64, z: f64, speed: f64) {
+    mobs.move_intents.insert(entity_id, MoveIntent { x, y, z, speed })
+}
+
+/// Roll in `0..bound` for this mob and tick, independent of the shared loot random stream.
+pub fn mob_roll(entity_id: u32, tick: u64, bound: u64) -> u64 {
+    let h = (tick ^ (entity_id.to_u64() << 32)).wrapping_mul(0x9E3779B97F4A7C15u64)
+    let mixed = (h ^ (h >> 29)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    (mixed >> 33) % bound
+}
+
+/// Mobs that hover: gravity and step-up do not apply to them.
+priv fn is_flying(kind: MobKind) -> bool {
+    kind == .Ghast || kind == .HappyGhast || kind == .Phantom || kind == .Bee || kind == .Blaze
+        || kind == .Bat || kind == .Allay || kind == .Vex || kind == .Parrot
+}
+
+/// Mobs whose movement is computed elsewhere.
+priv fn moves_itself(kind: MobKind) -> bool {
+    kind == .Wither || kind == .EnderDragon || kind == .Shulker || mob_spec(kind).is_vehicle
+}
+
+priv fn is_aquatic(kind: MobKind) -> bool {
+    let c = mob_spec(kind).category
+    c == .WaterCreature || c == .WaterAmbient || c == .UndergroundWater
+        || kind == .Axolotl || kind == .Guardian || kind == .ElderGuardian || kind == .Drowned
+        || kind == .GlowSquid || kind == .Salmon || kind == .TropicalFish || kind == .Pufferfish
+        || kind == .Tadpole || kind == .Dolphin || kind == .Nautilus || kind == .ZombieNautilus
+        || kind == .Turtle
+}
+
+priv fn ignores_fall_damage(kind: MobKind) -> bool {
+    kind == .Chicken || kind == .Cat || kind == .IronGolem || kind == .Shulker || is_flying(kind)
+}
+
+/// Whether a mob may start chasing its target now. A mob that is not chasing asks at most every
+/// 20 ticks; once it chases it keeps going until `melee_stop`.
+priv fn melee_may_chase(mut mobs: MobWorld, eid: u32, now: u64) -> bool {
+    let (last, active) = mobs.melee_gate.lookup(eid) ?? (0u64, false)
+    if active {
+        return true
+    }
+    if now < last + MELEE_START_INTERVAL {
+        return false
+    }
+    mobs.melee_gate.insert(eid, (now, true))
+    true
+}
+
+priv fn melee_stop(mut mobs: MobWorld, eid: u32) {
+    if mobs.melee_gate.lookup(eid) is .Some((last, active)) {
+        if active {
+            mobs.melee_gate.insert(eid, (last, false))
+        }
+    }
+}
+
+/// Sine of the angle table entry `i` of 65536, rounded to `f32` as vanilla's table is.
+priv fn table_sin(i: i32) -> f64 {
+    let idx = i & 65535
+    (idx.to_f64() * 3.141592653589793 * 2.0 / 65536.0).sin().to_f32().to_f64()
+}
+
+/// `(sin, cos)` of a yaw in degrees.
+priv fn yaw_sin_cos(yaw: f32) -> (f64, f64) {
+    let scaled = yaw * xb_ai.DEG_TO_RAD_F32 * 10430.378f32
+    (table_sin(scaled.to_i32_sat()), table_sin((scaled + 16384.0f32).to_i32_sat()))
+}
+
+priv fn ranges_overlap(a_min: f64, a_max: f64, b_min: f64, b_max: f64) -> bool {
+    a_max > b_min + TOUCH && a_min < b_max - TOUCH
+}
+
+/// Shortens a move of `b` along one axis (0 = x, 1 = y, 2 = z) at the first obstacle.
+priv fn clip_axis(obstacles: [MobBox], b: MobBox, axis: u8, move_by: f64) -> f64 {
+    if move_by.abs() < TOUCH {
+        return 0.0
+    }
+    let d = move_by
+    for i in 0..obstacles.len() {
+        let o = obstacles[i]
+        let hit = if axis == 0u8 {
+            ranges_overlap(b.min_y, b.max_y, o.min_y, o.max_y) && ranges_overlap(b.min_z, b.max_z, o.min_z, o.max_z)
+        } else if axis == 1u8 {
+            ranges_overlap(b.min_x, b.max_x, o.min_x, o.max_x) && ranges_overlap(b.min_z, b.max_z, o.min_z, o.max_z)
+        } else {
+            ranges_overlap(b.min_x, b.max_x, o.min_x, o.max_x) && ranges_overlap(b.min_y, b.max_y, o.min_y, o.max_y)
+        }
+        if !hit {
+            continue
+        }
+        let (b_lo, b_hi, o_lo, o_hi): (f64, f64, f64, f64) = if axis == 0u8 {
+            (b.min_x, b.max_x, o.min_x, o.max_x)
+        } else if axis == 1u8 {
+            (b.min_y, b.max_y, o.min_y, o.max_y)
+        } else {
+            (b.min_z, b.max_z, o.min_z, o.max_z)
+        }
+        if d > 0.0 && b_hi <= o_lo + TOUCH {
+            d = std.f64.min(d, o_lo - b_hi)
+        } else if d < 0.0 && b_lo >= o_hi - TOUCH {
+            d = std.f64.max(d, o_hi - b_lo)
+        }
+    }
+    if d.abs() < TOUCH { 0.0 } else { d }
+}
+
+priv fn shifted(b: MobBox, dx: f64, dy: f64, dz: f64) -> MobBox {
+    MobBox {
+        min_x: b.min_x + dx,
+        min_y: b.min_y + dy,
+        min_z: b.min_z + dz,
+        max_x: b.max_x + dx,
+        max_y: b.max_y + dy,
+        max_z: b.max_z + dz,
+    }
+}
+
+/// Moves `b` vertically first, then along the longer horizontal axis, then the other.
+priv fn collide(obstacles: [MobBox], b: MobBox, dx: f64, dy: f64, dz: f64) -> (f64, f64, f64) {
+    let my = clip_axis(obstacles, b, 1u8, dy)
+    let raised = shifted(b, 0.0, my, 0.0)
+    if dx.abs() < dz.abs() {
+        let mz = clip_axis(obstacles, raised, 2u8, dz)
+        let mx = clip_axis(obstacles, shifted(raised, 0.0, 0.0, mz), 0u8, dx)
+        return (mx, my, mz)
+    }
+    let mx = clip_axis(obstacles, raised, 0u8, dx)
+    let mz = clip_axis(obstacles, shifted(raised, mx, 0.0, 0.0), 2u8, dz)
+    (mx, my, mz)
+}
+
+/// Fast block read inside a pre-resolved single chunk column.
+@inline
+priv fn chunk_get_block_fast(col: xb_world_core.ChunkColumn, world_x: i32, world_y: i32, world_z: i32) -> u32 {
+    col.get_block((world_x & 15).to_u64(), world_y, (world_z & 15).to_u64())
+}
+
+/// Pushes one block's collision box(es) into `out`.
+priv fn push_obstacle_block(
+    world: xb_world_core.WorldMap,
+    table: xb_ai.PathNodeTable,
+    state: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+    has_shapes: bool,
+    ctx_bottom: f64,
+    can_stand_on_lava: bool,
+    dim_filter: i32,
+    mut out: Vec<MobBox>,
+) {
+    let bx = x.to_f64()
+    let by = y.to_f64()
+    let bz = z.to_f64()
+    if !has_shapes {
+        let node = table.get(state)
+        let top = table.top(state).to_f64()
+        if node == .Fence {
+            top = 1.5
+        } else if top <= 0.0 && node == .DoorClosed {
+            top = 1.0
+        }
+        if top <= 0.0 {
+            return
+        }
+        out.push(MobBox {
+            min_x: bx,
+            min_y: by,
+            min_z: bz,
+            max_x: bx + 1.0,
+            max_y: by + top,
+            max_z: bz + 1.0,
+        })
+        return
+    }
+    let special = table.shapes.special(state)
+    if special == xb_data.SHAPE_SPECIAL_SCAFFOLDING {
+        if ctx_bottom > by + 1.0 - STEP_EPS {
+            let boxes = table.shapes.boxes(state)
+            let (odx, odz) = table.shapes.offset_delta(state, x, z)
+            for i in 0..boxes.len() {
+                let part = boxes[i]
+                out.push(MobBox {
+                    min_x: bx + odx + part.min_x,
+                    min_y: by + part.min_y,
+                    min_z: bz + odz + part.min_z,
+                    max_x: bx + odx + part.max_x,
+                    max_y: by + part.max_y,
+                    max_z: bz + odz + part.max_z,
+                })
+            }
+        } else if table.shapes.scaffold_unstable(state) && ctx_bottom > by - STEP_EPS {
+            out.push(MobBox {
+                min_x: bx,
+                min_y: by,
+                min_z: bz,
+                max_x: bx + 1.0,
+                max_y: by + 0.125,
+                max_z: bz + 1.0,
+            })
+        }
+        return
+    }
+    if special == xb_data.SHAPE_SPECIAL_POWDER_SNOW {
+        return
+    }
+    if special == xb_data.SHAPE_SPECIAL_LAVA {
+        if can_stand_on_lava && table.shapes.lava_source(state)
+            && ctx_bottom > by + 0.5 - STEP_EPS
+        {
+            let above = world.get_block(xb_math.BlockPos.new(x, y + 1, z))
+            let above_lava = table.shapes.special(above) == xb_data.SHAPE_SPECIAL_LAVA
+            if !above_lava {
+                out.push(MobBox {
+                    min_x: bx,
+                    min_y: by,
+                    min_z: bz,
+                    max_x: bx + 1.0,
+                    max_y: by + 0.5,
+                    max_z: bz + 1.0,
+                })
+            }
+        }
+        return
+    }
+    if special == xb_data.SHAPE_SPECIAL_MOVING_PISTON {
+        if dim_filter < 0 || dim_filter == table.piston_dim.to_i32() {
+            let key = xb_math.BlockPos.new(x, y, z).pack_long()
+            for i in 0..table.piston_boxes.len() {
+                let pb = table.piston_boxes[i]
+                if pb.0 == key {
+                    let a = pb.1
+                    out.push(MobBox {
+                        min_x: a.min_x,
+                        min_y: a.min_y,
+                        min_z: a.min_z,
+                        max_x: a.max_x,
+                        max_y: a.max_y,
+                        max_z: a.max_z,
+                    })
+                }
+            }
+        }
+        return
+    }
+    let boxes = table.shapes.boxes(state)
+    if boxes.len() == 0u64 {
+        return
+    }
+    let (odx, odz) = table.shapes.offset_delta(state, x, z)
+    for i in 0..boxes.len() {
+        let part = boxes[i]
+        out.push(MobBox {
+            min_x: bx + odx + part.min_x,
+            min_y: by + part.min_y,
+            min_z: bz + odz + part.min_z,
+            max_x: bx + odx + part.max_x,
+            max_y: by + part.max_y,
+            max_z: bz + odz + part.max_z,
+        })
+    }
+}
+
+/// Collects the solid block boxes a move of `b` can touch, reusing `out`.
+priv fn gather_obstacles(
+    world: xb_world_core.WorldMap,
+    table: xb_ai.PathNodeTable,
+    b: MobBox,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    ctx_bottom: f64,
+    can_stand_on_lava: bool,
+    dim_filter: i32,
+    mut out: Vec<MobBox>,
+) {
+    out.clear()
+    let x0 = xb_math.floor_f64(b.min_x + std.f64.min(dx, 0.0) - TOUCH)
+    let x1 = xb_math.floor_f64(b.max_x + std.f64.max(dx, 0.0) + TOUCH)
+    let y0 = xb_math.floor_f64(b.min_y + std.f64.min(dy, 0.0) - TOUCH) - 1
+    let y1 = xb_math.floor_f64(b.max_y + std.f64.max(dy, STEP_HEIGHT) + TOUCH)
+    let z0 = xb_math.floor_f64(b.min_z + std.f64.min(dz, 0.0) - TOUCH)
+    let z1 = xb_math.floor_f64(b.max_z + std.f64.max(dz, 0.0) + TOUCH)
+    let has_shapes = table.shapes.state_shape.len() > 0
+    if (x0 >> 4) == (x1 >> 4) && (z0 >> 4) == (z1 >> 4) {
+        let ckey = xb_math.ChunkPos.new(x0 >> 4, z0 >> 4).pack_long()
+        let .Some(col) = world.chunks.get_view(ckey) else { return }
+        let min_y = col.min_y
+        let nsec = col.sections.len()
+        for y in y0..(y1 + 1) {
+            let rel = y.to_i64() - min_y.to_i64()
+            if rel < 0 { continue }
+            let rel_u = rel.to_u64()
+            let si = rel_u >> 4
+            if si >= nsec { continue }
+            let sec = col.sections[si]
+            if sec.has_only_air() { continue }
+            let ly = rel_u & 15
+            for z in z0..(z1 + 1) {
+                let lz = (z & 15).to_u64()
+                for x in x0..(x1 + 1) {
+                    let state = sec.get_block((x & 15).to_u64(), ly, lz)
+                    if state == 0u32 { continue }
+                    push_obstacle_block(world, table, state, x, y, z, has_shapes, ctx_bottom, can_stand_on_lava, dim_filter, mut out)
+                }
+            }
+        }
+        return
+    }
+    let last_ckey: i64 = 0
+    let has_last = false
+    for y in y0..(y1 + 1) {
+        for z in z0..(z1 + 1) {
+            for x in x0..(x1 + 1) {
+                let pos = xb_math.BlockPos.new(x, y, z)
+                let state = world.get_block(pos)
+                if state == 0u32 {
+                    continue
+                }
+                let _ = (last_ckey, has_last)
+                push_obstacle_block(world, table, state, x, y, z, has_shapes, ctx_bottom, can_stand_on_lava, dim_filter, mut out)
+            }
+        }
+    }
+}
+
+/// `collide`, then the lowest step of at most 0.6 blocks that lets a grounded mob get further.
+priv fn collide_with_step(
+    obstacles: [MobBox],
+    b: MobBox,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    was_on_ground: bool,
+    can_step: bool,
+) -> (f64, f64, f64) {
+    let (mx, my, mz) = collide(obstacles, b, dx, dy, dz)
+    let blocked = mx != dx || mz != dz
+    let lands = my != dy && dy < 0.0
+    if !can_step || !blocked || !(was_on_ground || lands) {
+        return (mx, my, mz)
+    }
+    let base = if was_on_ground { b } else { shifted(b, 0.0, my, 0.0) }
+    let tried: f64 = 0.0
+    loop {
+        // Next obstacle top above the last one tried.
+        let rise: f64 = STEP_HEIGHT + 1.0
+        for i in 0..obstacles.len() {
+            let h = obstacles[i].max_y - base.min_y
+            if h > tried + TOUCH && h < rise {
+                rise = h
+            }
+        }
+        if rise > STEP_HEIGHT + TOUCH {
+            break
+        }
+        let (sx, sy, sz) = collide(obstacles, base, dx, rise, dz)
+        if sx * sx + sz * sz > mx * mx + mz * mz {
+            return (sx, sy + (base.min_y - b.min_y), sz)
+        }
+        tried = rise
+    }
+    (mx, my, mz)
+}
+
+/// Whether the box touches no block and no cell that holds any liquid.
+priv fn box_is_free(
+    world: xb_world_core.WorldMap,
+    table: xb_ai.PathNodeTable,
+    b: MobBox,
+    dim_filter: i32,
+    mut obstacles: Vec<MobBox>,
+) -> bool {
+    let x0 = xb_math.floor_f64(b.min_x)
+    let x1 = xb_math.floor_f64(b.max_x)
+    let y0 = xb_math.floor_f64(b.min_y)
+    let y1 = xb_math.floor_f64(b.max_y)
+    let z0 = xb_math.floor_f64(b.min_z)
+    let z1 = xb_math.floor_f64(b.max_z)
+    let cx0 = x0 >> 4
+    let cx1 = x1 >> 4
+    let cz0 = z0 >> 4
+    let cz1 = z1 >> 4
+    for cx in cx0..=cx1 {
+        let bx_lo = if cx == cx0 { x0 } else { cx << 4 }
+        let bx_hi = if cx == cx1 { x1 } else { (cx << 4) + 15 }
+        for cz in cz0..=cz1 {
+            let .Some(col) = world.chunks.get_view(xb_math.ChunkPos.new(cx, cz).pack_long()) else {
+                continue
+            }
+            let bz_lo = if cz == cz0 { z0 } else { cz << 4 }
+            let bz_hi = if cz == cz1 { z1 } else { (cz << 4) + 15 }
+            for bx in bx_lo..=bx_hi {
+                let lx = (bx & 15).to_u64()
+                for bz in bz_lo..=bz_hi {
+                    let lz = (bz & 15).to_u64()
+                    for by in y0..=y1 {
+                        if table.fluid_amount(col.get_block(lx, by, lz)) > 0u8 {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    gather_obstacles(world, table, b, 0.0, 0.0, 0.0, b.min_y, false, dim_filter, mut obstacles)
+    for i in 0..obstacles.len() {
+        let o = obstacles[i]
+        if o.min_x < b.max_x - TOUCH && o.max_x > b.min_x + TOUCH && o.min_y < b.max_y - TOUCH && o.max_y > b.min_y + TOUCH
+            && o.min_z < b.max_z - TOUCH && o.max_z > b.min_z + TOUCH
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// Fluid at `pos`: amount `1..=8` (0 = none), falling, lava.
+priv fn fluid_at(
+    world: xb_world_core.WorldMap,
+    table: xb_ai.PathNodeTable,
+    pos: xb_math.BlockPos,
+) -> (u8, bool, bool) {
+    let state = world.get_block(pos)
+    (table.fluid_amount(state), table.fluid_falling(state), table.fluid_lava(state))
+}
+
+priv fn own_height(amount: u8) -> f64 {
+    amount.to_f64() / 9.0
+}
+
+/// Direction the fluid at `pos` flows, as a unit vector (zero when still).
+priv fn fluid_flow(
+    world: xb_world_core.WorldMap,
+    table: xb_ai.PathNodeTable,
+    pos: xb_math.BlockPos,
+    amount: u8,
+    falling: bool,
+    lava: bool,
+) -> (f64, f64, f64) {
+    let fx: f64 = 0.0
+    let fz: f64 = 0.0
+    let walled = false
+    for side in 0..4 {
+        let (sx, sz): (i32, i32) = if side == 0 { (1, 0) } else if side == 1 { (-1, 0) } else if side == 2 { (0, 1) } else { (0, -1) }
+        let np = pos.offset(sx, 0, sz)
+        let nstate = world.get_block(np)
+        let na = table.fluid_amount(nstate)
+        let nl = table.fluid_lava(nstate)
+        let solid = table.top(nstate) > 0.0f32
+        walled = walled || solid
+        let diff: f64 = 0.0
+        if na == 0u8 {
+            if !solid {
+                let (ba, _, bl) = fluid_at(world, table, np.offset(0, -1, 0))
+                if ba > 0u8 && bl == lava {
+                    diff = own_height(amount) - (own_height(ba) - 0.8888888955116272)
+                }
+            }
+        } else if nl == lava {
+            diff = own_height(amount) - own_height(na)
+        }
+        fx += sx.to_f64() * diff
+        fz += sz.to_f64() * diff
+    }
+    let fy: f64 = 0.0
+    let len = (fx * fx + fz * fz).sqrt()
+    if falling && walled {
+        if len > 1.0e-5 {
+            fx = fx / len
+            fz = fz / len
+        }
+        fy = -6.0
+    }
+    let total = (fx * fx + fy * fy + fz * fz).sqrt()
+    if total < 1.0e-5 {
+        return (0.0, 0.0, 0.0)
+    }
+    (fx / total, fy / total, fz / total)
+}
+
+/// Depth and mean current of the water or lava a body stands in.
+@derive(Copy)
+priv struct FluidContact {
+    depth: f64,
+    lava: bool,
+    fx: f64,
+    fy: f64,
+    fz: f64,
+    cells: u32,
+}
+
+priv fn fluid_contact(
+    world: xb_world_core.WorldMap,
+    table: xb_ai.PathNodeTable,
+    b: MobBox,
+) -> FluidContact {
+    let c = FluidContact { depth: 0.0, lava: false, fx: 0.0, fy: 0.0, fz: 0.0, cells: 0u32 }
+    let y_floor = b.min_y + 0.001
+    let y0 = xb_math.floor_f64(y_floor)
+    let y1 = xb_math.floor_f64(b.max_y - 0.001)
+    let z0 = xb_math.floor_f64(b.min_z + 0.001)
+    let z1 = xb_math.floor_f64(b.max_z - 0.001)
+    let x0 = xb_math.floor_f64(b.min_x + 0.001)
+    let x1 = xb_math.floor_f64(b.max_x - 0.001)
+    if (x0 >> 4) == (x1 >> 4) && (z0 >> 4) == (z1 >> 4) {
+        let ckey = xb_math.ChunkPos.new(x0 >> 4, z0 >> 4).pack_long()
+        let .Some(col) = world.chunks.get_view(ckey) else { return c }
+        let min_y = col.min_y
+        let nsec = col.sections.len()
+        for y in y0..(y1 + 1) {
+            let rel = y.to_i64() - min_y.to_i64()
+            if rel < 0 { continue }
+            let rel_u = rel.to_u64()
+            let si = rel_u >> 4
+            if si >= nsec { continue }
+            let sec = col.sections[si]
+            if sec.has_only_air() { continue }
+            let ly = rel_u & 15
+            for z in z0..(z1 + 1) {
+                let lz = (z & 15).to_u64()
+                for x in x0..(x1 + 1) {
+                    let state = sec.get_block((x & 15).to_u64(), ly, lz)
+                    if state == 0u32 { continue }
+                    let amount = table.fluid_amount(state)
+                    if amount == 0u8 { continue }
+                    let falling = table.fluid_falling(state)
+                    let lava = table.fluid_lava(state)
+                    let pos = xb_math.BlockPos.new(x, y, z)
+                    let above_st = chunk_get_block_fast(col, x, y + 1, z)
+                    let above = table.fluid_amount(above_st)
+                    let above_lava = table.fluid_lava(above_st)
+                    let height = if above > 0u8 && above_lava == lava { 1.0 } else { own_height(amount) }
+                    let surface = y.to_f64() + height
+                    if surface < y_floor { continue }
+                    c.depth = std.f64.max(c.depth, surface - y_floor)
+                    c.lava = lava
+                    let (fx, fy, fz) = fluid_flow(world, table, pos, amount, falling, lava)
+                    let scale = if c.depth < 0.4 { c.depth } else { 1.0 }
+                    c.fx += fx * scale
+                    c.fy += fy * scale
+                    c.fz += fz * scale
+                    c.cells += 1u32
+                }
+            }
+        }
+        return c
+    }
+    for y in y0..(y1 + 1) {
+        for z in z0..(z1 + 1) {
+            for x in x0..(x1 + 1) {
+                let pos = xb_math.BlockPos.new(x, y, z)
+                let (amount, falling, lava) = fluid_at(world, table, pos)
+                if amount == 0u8 {
+                    continue
+                }
+                let (above, _, above_lava) = fluid_at(world, table, pos.offset(0, 1, 0))
+                let height = if above > 0u8 && above_lava == lava { 1.0 } else { own_height(amount) }
+                let surface = y.to_f64() + height
+                if surface < y_floor {
+                    continue
+                }
+                c.depth = std.f64.max(c.depth, surface - y_floor)
+                c.lava = lava
+                let (fx, fy, fz) = fluid_flow(world, table, pos, amount, falling, lava)
+                let scale = if c.depth < 0.4 { c.depth } else { 1.0 }
+                c.fx += fx * scale
+                c.fy += fy * scale
+                c.fz += fz * scale
+                c.cells += 1u32
+            }
+        }
+    }
+    c
+}
+
+/// Velocity the water or lava around a body adds this tick (`nether` lava runs faster).
+pub fn current_at(
+    world: xb_world_core.WorldMap,
+    table: xb_ai.PathNodeTable,
+    b: MobBox,
+    vx: f64,
+    vz: f64,
+    nether: bool,
+) -> (f64, f64, f64) {
+    current_push(fluid_contact(world, table, b), vx, vz, nether)
+}
+
+/// Velocity a current adds to a body.
+priv fn current_push(c: FluidContact, vx: f64, vz: f64, nether: bool) -> (f64, f64, f64) {
+    let len = (c.fx * c.fx + c.fy * c.fy + c.fz * c.fz).sqrt()
+    if c.cells == 0u32 || len <= 0.0 {
+        return (0.0, 0.0, 0.0)
+    }
+    let strength = if !c.lava { 0.014 } else if nether { 0.007 } else { 0.0023333333333333335 }
+    let px = c.fx / len * strength
+    let py = c.fy / len * strength
+    let pz = c.fz / len * strength
+    if vx.abs() < MIN_SPEED && vz.abs() < MIN_SPEED && strength < 0.0045000000000000005 {
+        let up = 0.0045000000000000005 / strength
+        return (px * up, py * up, pz * up)
+    }
+    (px, py, pz)
+}
+
+/// Moves every AI-driven mob of one dimension by one tick and applies fall damage.
+priv fn travel_mobs(
+    mut mobs: MobWorld,
+    world: xb_world_core.WorldMap,
+    table: xb_ai.PathNodeTable,
+    no_ai_ids: [i32],
+    dim_filter: i32,
+    dims: Map<i32, u8>,
+    current_tick: u64,
+    loot_reg: xb_loot.LootTableRegistry,
+    mut rng: xb_loot.LootRandom,
+    mut out: MobTickEvents,
+) {
+    let obstacles = std.mem.replace(mut mobs.box_buf, [])
+    let falls: Vec<(u32, f64)> = []
+    let n = mobs.hot.len()
+    let has_dims = !dims.is_empty()
+    let has_riders = !mobs.rider_of.is_empty()
+    let has_no_ai = !no_ai_ids.is_empty()
+    let v = mobs.hot.view_of_mut()
+    for j in 0..n {
+        v.last_dx[j] = 0.0
+        v.last_dy[j] = 0.0
+        v.last_dz[j] = 0.0
+    }
+    for i in 0..n {
+        if !v.alive[i] {
+            continue
+        }
+        let eid = v.entity_id[i]
+        if dim_filter >= 0 && (if has_dims { dims.lookup(eid.cast_signed()) ?? 0u8 } else { 0u8 }).to_i32() != dim_filter {
+            continue
+        }
+        let .Some(kind) = MobKind.from_id(v.kind_id[i]) else { continue }
+        let x = v.x[i]
+        let y = v.y[i]
+        let z = v.z[i]
+        let vx = v.vx[i]
+        let vy = v.vy[i]
+        let vz = v.vz[i]
+        let yaw = v.yaw[i]
+        let on_ground = v.on_ground[i]
+        let intent: Option<MoveIntent> = if mobs.move_intents.is_empty() { .None } else { mobs.move_intents.remove(eid) }
+        if moves_itself(kind) || (has_no_ai && mob_no_ai(no_ai_ids, eid)) || (has_riders && mobs.rider_of.contains(eid)) {
+            continue
+        }
+        let feet_x = xb_math.floor_f64(x)
+        let feet_y = xb_math.floor_f64(y)
+        let feet_z = xb_math.floor_f64(z)
+        let ckey = xb_math.ChunkPos.new(feet_x >> 4, feet_z >> 4).pack_long()
+        let .Some(feet_col) = world.chunks.get_view(ckey) else {
+            continue
+        }
+
+        let spec = mob_spec(kind)
+        let half = spec.width.to_f32().to_f64() * 0.5
+        let body = MobBox {
+            min_x: x - half,
+            min_y: y,
+            min_z: z - half,
+            max_x: x + half,
+            max_y: y + spec.height.to_f32().to_f64(),
+            max_z: z + half,
+        }
+        let flying = is_flying(kind)
+        let aquatic = is_aquatic(kind)
+        let fluid = fluid_contact(world, table, body)
+        let in_fluid = fluid.depth > 0.0
+        if in_fluid && !aquatic && !(kind == .Strider && fluid.lava) {
+            let (px, py, pz) = current_push(fluid, vx, vz, dim_filter == 1)
+            vx += px
+            vy += py
+            vz += pz
+        }
+
+        // Steering: turn at most 90 degrees toward the wanted point and push forward.
+        let speed: f32 = 0.0f32
+        let wants_jump = false
+        let climb: f64 = 0.0
+        if intent is .Some(to) {
+            let dx = to.x - x
+            let dy = to.y - y
+            let dz = to.z - z
+            if dx * dx + dy * dy + dz * dz >= xb_ai.MIN_SPEED_SQR {
+                let target_yaw = (xb_ai.atan2(dz, dx) * xb_ai.RAD_TO_DEG_F64).to_f32() - 90.0f32
+                yaw = xb_ai.rotlerp(yaw, target_yaw, 90.0f32)
+                speed = to.speed.to_f32()
+                climb = dy
+                let feet_state = chunk_get_block_fast(feet_col, feet_x, feet_y, feet_z)
+                let feet_top = table.top(feet_state).to_f64()
+                let feet_node = table.get(feet_state)
+                let near = dx * dx + dz * dz < std.f64.max(1.0, spec.width)
+                wants_jump = (dy > STEP_HEIGHT && near)
+                    || (feet_top > 0.0 && y < feet_y.to_f64() + feet_top
+                        && feet_node != .Fence && feet_node != .DoorClosed)
+            }
+        }
+        // Every mob but the golem paddles upward to keep its head above the surface.
+        if in_fluid && !flying && !aquatic && kind != .IronGolem && !(kind == .Strider && fluid.lava) && (!on_ground || fluid.depth > 0.4) {
+            if mob_roll(eid, current_tick, 10) < 8 {
+                vy += SWIM_UP
+            }
+        } else if wants_jump && on_ground && !flying {
+            vy = JUMP_VELOCITY
+        }
+
+        let forward = speed.to_f64()
+        let ground_state = chunk_get_block_fast(feet_col, feet_x, xb_math.floor_f64(y - 0.500001), feet_z)
+        let friction = if on_ground { table.friction(ground_state) } else { 1.0f32 }
+        let swims = in_fluid && !flying
+        if forward > 0.0 {
+            let accel = if swims || (!on_ground && !flying) {
+                LOW_ACCELERATION
+            } else if flying {
+                forward * FLIGHT_ACCELERATION
+            } else {
+                (speed * (0.21600002f32 / (friction * friction * friction))).to_f64()
+            }
+            let (s, c) = yaw_sin_cos(yaw)
+            vx -= forward * accel * s
+            vz += forward * accel * c
+            if (flying || (aquatic && in_fluid)) && climb != 0.0 {
+                vy += std.f64.max(-1.0, std.f64.min(1.0, climb)) * forward * forward * FLIGHT_ACCELERATION
+            }
+        }
+
+        // Checked after walking has added its push, so a mob held in place stays put.
+        if vx.abs() < MIN_SPEED { vx = 0.0 }
+        if vy.abs() < MIN_SPEED { vy = 0.0 }
+        if vz.abs() < MIN_SPEED { vz = 0.0 }
+        gather_obstacles(
+            world, table, body, vx, vy, vz, body.min_y, false, dim_filter, mut obstacles,
+        )
+        let (mx, my, mz) = collide_with_step(obstacles.view_of(), body, vx, vy, vz, on_ground, !flying)
+        let hit_x = (mx - vx).abs() > COLLISION_EPS
+        let hit_z = (mz - vz).abs() > COLLISION_EPS
+        let hit_y = my != vy
+        let falling = vy <= 0.0
+        let lands = hit_y && vy < 0.0
+        x += mx
+        y += my
+        z += mz
+        if hit_x { vx = 0.0 }
+        if hit_z { vz = 0.0 }
+        if hit_y { vy = 0.0 }
+        let nfx = xb_math.floor_f64(x)
+        let nfy = xb_math.floor_f64(y - 0.500001)
+        let nfz = xb_math.floor_f64(z)
+        let sf_state = if (nfx >> 4) == (feet_x >> 4) && (nfz >> 4) == (feet_z >> 4) {
+            chunk_get_block_fast(feet_col, nfx, nfy, nfz)
+        } else {
+            world.get_block(xb_math.BlockPos.new(nfx, nfy, nfz))
+        }
+        let speed_factor = table.speed_factor(sf_state).to_f64()
+        if speed_factor != 1.0 && lands {
+            vx *= speed_factor
+            vz *= speed_factor
+        }
+
+        if flying || (aquatic && in_fluid) {
+            let drag = AIR_DRAG.to_f64()
+            vx *= drag
+            vy *= drag
+            vz *= drag
+        } else if swims {
+            let drag = if fluid.lava { 0.5 } else { WATER_DRAG }
+            vx *= drag
+            vz *= drag
+            vy *= if fluid.lava && fluid.depth > 0.4 { 0.5 } else { WATER_DRAG }
+            if fluid.lava && fluid.depth > 0.4 {
+                vy -= GRAVITY / 4.0
+            } else if falling && (vy - 0.005).abs() >= MIN_SPEED && (vy - GRAVITY / 16.0).abs() < MIN_SPEED {
+                vy = -MIN_SPEED
+            } else {
+                vy -= GRAVITY / 16.0
+                if fluid.lava {
+                    vy -= GRAVITY / 4.0
+                }
+            }
+            // Climb out at a shore: only where the body fits higher up, clear of every wet cell.
+            if hit_x || hit_z {
+                let lift = MobBox {
+                    min_x: x - half + vx,
+                    min_y: body.min_y + vy + STEP_HEIGHT,
+                    min_z: z - half + vz,
+                    max_x: x + half + vx,
+                    max_y: body.max_y + vy + STEP_HEIGHT,
+                    max_z: z + half + vz,
+                }
+                if box_is_free(world, table, lift, dim_filter, mut obstacles) {
+                    vy = 0.30000001192092896
+                }
+            }
+        } else {
+            let drag = (friction * AIR_DRAG).to_f64()
+            vx *= drag
+            vz *= drag
+            vy = (vy - GRAVITY) * VERTICAL_DRAG
+        }
+        // Strider walks on lava (`Strider`): buoy it at the lava surface.
+        if kind == .Strider && fluid.lava {
+            vy = 0.02
+        }
+
+        if in_fluid || flying {
+            if !mobs.fall_distance.is_empty() {
+                let _ = mobs.fall_distance.remove(eid)
+            }
+        } else if lands {
+            if mobs.fall_distance.remove(eid) is .Some(d) {
+                let total = d - my
+                if total > 3.0 && !ignores_fall_damage(kind) {
+                    falls.push((eid, total))
+                }
+            }
+        } else if my < 0.0 {
+            mobs.fall_distance.insert(eid, (mobs.fall_distance.lookup(eid) ?? 0.0) - my)
+        }
+
+        v.x[i] = x
+        v.y[i] = y
+        v.z[i] = z
+        v.vx[i] = vx
+        v.vy[i] = vy
+        v.vz[i] = vz
+        v.last_dx[i] = mx
+        v.last_dy[i] = my
+        v.last_dz[i] = mz
+        v.yaw[i] = yaw
+        v.on_ground[i] = lands
+    }
+    obstacles.clear()
+    mobs.box_buf = move obstacles
+
+    for i in 0..falls.len() {
+        let (eid, dist) = falls[i]
+        let .Some((px, py, pz)) = mobs.pos_of(eid) else { continue }
+        let .Some(kind) = mobs.kind_of(eid) else { continue }
+        let damage = (dist - 3.0).ceil().to_f32()
+        let hurt = damage_mob(mut mobs, eid, damage, .Fall, 0u32, px, pz, loot_reg, mut rng)
+        if hurt.died {
+            out.events.push(.MobDied {
+                entity_id: eid,
+                kind,
+                pos: (px, py, pz),
+                killer_id: 0u32,
+                xp: 0u32,
+                drops: move hurt.drops,
+            })
+        }
+    }
+}
+
+/// Pushes overlapping mobs apart. Each of the two mobs pushes once per tick, so a pair moves twice.
+/// Rows are swept in x order, so only close neighbours are compared.
+priv fn push_mobs_apart(
+    mut mobs: MobWorld,
+    dim_filter: i32,
+    dims: Map<i32, u8>,
+) {
+    let n = mobs.hot.len()
+    if n < 2 {
+        return
+    }
+    let order = std.mem.replace(mut mobs.push_buf, [])
+    order.clear()
+    let has_dims = !dims.is_empty()
+    let widest: f64 = 0.0
+    let v = mobs.hot.view_of_mut()
+    for i in 0..n {
+        if !v.alive[i] {
+            continue
+        }
+        let .Some(kind) = MobKind.from_id(v.kind_id[i]) else { continue }
+        let spec = mob_spec(kind)
+        if spec.is_vehicle || kind == .EnderDragon || kind == .Shulker {
+            continue
+        }
+        if dim_filter >= 0 && (if has_dims { dims.lookup(v.entity_id[i].cast_signed()) ?? 0u8 } else { 0u8 }).to_i32() != dim_filter {
+            continue
+        }
+        widest = std.f64.max(widest, spec.width)
+        // Sort key: x in 1/64 blocks above, row index below.
+        order.push(((xb_math.floor_f64(v.x[i] * 64.0).to_i64() + 2147483648i64) << 24i64) | i.to_i64())
+    }
+    let count = order.len()
+    if count < 2u64 {
+        order.clear()
+        mobs.push_buf = move order
+        return
+    }
+    order.sort()
+    let row_mask: i64 = 16777215
+    let max_dx = widest + 0.04
+    for a in 0..count {
+        let ra = (order[a] & row_mask).to_u64()
+        let .Some(ka) = MobKind.from_id(v.kind_id[ra]) else { continue }
+        let sa = mob_spec(ka)
+        let xa = v.x[ra]
+        let ya = v.y[ra]
+        let za = v.z[ra]
+        let ya_top = ya + sa.height
+        let wa = sa.width.to_f32().to_f64()
+        for b in (a + 1u64)..count {
+            let rb = (order[b] & row_mask).to_u64()
+            let dx = v.x[rb] - xa
+            if dx > max_dx {
+                break
+            }
+            let .Some(kb) = MobKind.from_id(v.kind_id[rb]) else { continue }
+            let sb = mob_spec(kb)
+            let reach = (wa + sb.width.to_f32().to_f64()) * 0.5
+            let dz = v.z[rb] - za
+            let yb = v.y[rb]
+            if dx.abs() >= reach || dz.abs() >= reach
+                || ya >= yb + sb.height || yb >= ya_top {
+                continue
+            }
+            let longest = std.f64.max(dx.abs(), dz.abs())
+            if longest < 0.009999999776482582 {
+                continue
+            }
+            let root = longest.sqrt()
+            let scale = std.f64.min(1.0 / root, 1.0) / root * 0.05000000074505806 * 2.0
+            v.vx[ra] -= dx * scale
+            v.vz[ra] -= dz * scale
+            v.vx[rb] += dx * scale
+            v.vz[rb] += dz * scale
+        }
+    }
+    order.clear()
+    mobs.push_buf = move order
+}

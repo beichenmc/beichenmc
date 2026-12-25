@@ -1,0 +1,435 @@
+/// Native addon server hook entrypoints (tick, events, commands, tab complete).
+namespace xb_native_host
+
+/// Folds a later addon's event verdict into an accumulated verdict: `cancelled`
+/// and suppression flags OR together, while the latest non-`None` override wins.
+pub fn merge_outcomes(
+    move acc: xb_native_abi.NativeEventOutcome,
+    next: xb_native_abi.NativeEventOutcome,
+) -> xb_native_abi.NativeEventOutcome {
+    if next.cancelled {
+        acc.cancelled = true
+    }
+    match next.message {
+        .Some(v) => { acc.message = .Some(v.clone()) },
+        .None => {},
+    }
+    match next.command_name {
+        .Some(v) => { acc.command_name = .Some(v.clone()) },
+        .None => {},
+    }
+    match next.command_args {
+        .Some(v) => { acc.command_args = .Some(v.clone()) },
+        .None => {},
+    }
+    match next.amount {
+        .Some(v) => { acc.amount = .Some(v) },
+        .None => {},
+    }
+    match next.food_level {
+        .Some(v) => { acc.food_level = .Some(v) },
+        .None => {},
+    }
+    match next.drops_b64 {
+        .Some(v) => { acc.drops_b64 = .Some(v.clone()) },
+        .None => {},
+    }
+    if next.suppress_drops {
+        acc.suppress_drops = true
+    }
+    if next.suppress_death_message {
+        acc.suppress_death_message = true
+    }
+    match next.death_message_json {
+        .Some(v) => { acc.death_message_json = .Some(v.clone()) },
+        .None => {},
+    }
+    match next.dropped_xp {
+        .Some(v) => { acc.dropped_xp = .Some(v) },
+        .None => {},
+    }
+    match next.stack_b64 {
+        .Some(v) => { acc.stack_b64 = .Some(v.clone()) },
+        .None => {},
+    }
+    if next.clear_result {
+        acc.clear_result = true
+    }
+    match next.current_b64 {
+        .Some(v) => { acc.current_b64 = .Some(v.clone()) },
+        .None => {},
+    }
+    match next.cursor_b64 {
+        .Some(v) => { acc.cursor_b64 = .Some(v.clone()) },
+        .None => {},
+    }
+    match next.blocks {
+        .Some(v) => { acc.blocks = .Some(v.clone()) },
+        .None => {},
+    }
+    match next.enchants {
+        .Some(v) => { acc.enchants = .Some(v.clone()) },
+        .None => {},
+    }
+    match next.potion_duration {
+        .Some(v) => { acc.potion_duration = .Some(v) },
+        .None => {},
+    }
+    match next.potion_amplifier {
+        .Some(v) => { acc.potion_amplifier = .Some(v) },
+        .None => {},
+    }
+    match next.explosion_radius {
+        .Some(v) => { acc.explosion_radius = .Some(v) },
+        .None => {},
+    }
+    match next.explosion_fire {
+        .Some(v) => { acc.explosion_fire = .Some(v) },
+        .None => {},
+    }
+    match next.respawn_location {
+        .Some(v) => { acc.respawn_location = .Some(v.clone()) },
+        .None => {},
+    }
+    if next.respawn_spectator {
+        acc.respawn_spectator = true
+    }
+    match next.anvil_cost {
+        .Some(v) => { acc.anvil_cost = .Some(v) },
+        .None => {},
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Pure test-callable hook dispatchers
+// ---------------------------------------------------------------------------
+
+/// Drives `on_tick` for every enabled addon that is not idle (`cached_mask != 0`
+/// or it registered at least one command). Refreshes each addon's listened event
+/// mask every 20 ticks and returns the combined mask published to the server.
+pub fn dispatch_tick(host_box: u64, srv_box: u64, tick: u64) -> u64 needs { NativeDl } {
+    if host_box == 0u64 {
+        return 0u64
+    }
+    let snap_opt = std.hot.try_with_box_mut<NativeAddonManager, Vec<(u64, u64)>>(host_box) { mut mgr =>
+        let items: Vec<(u64, u64)> = []
+        for i in 0..mgr.addons.len() {
+            let enabled = mgr.addons[i].enabled
+            let mask = mgr.addons[i].cached_mask
+            let has_cmd = mgr.addons[i].state.registered_commands.len() > 0u64
+            if enabled && (mask != 0u64 || has_cmd) {
+                items.push((i, mgr.addons[i].slot_id))
+            }
+        }
+        items
+    }
+    let snapshot = match snap_opt {
+        .Some(v) => v,
+        .None => return 0u64,
+    }
+    for i in 0..snapshot.len() {
+        let addon_idx = snapshot[i].0
+        let slot_id = snapshot[i].1
+        if slot_id == 0u64 {
+            continue
+        }
+        let ctx_box = std.hot.box_new<ScopedHostCtx>(ScopedHostCtx {
+            srv_box,
+            mgr_box: host_box,
+            addon_idx,
+        })
+        native_dl_on_tick(slot_id, ctx_box, tick)
+        let _scoped = std.hot.box_into_inner<ScopedHostCtx>(ctx_box)
+    }
+    let combined_opt = std.hot.try_with_box_mut<NativeAddonManager, u64>(host_box) { mut mgr =>
+        if (tick % 20u64) == 0u64 {
+            refresh_manager_mask(mut mgr)
+        } else {
+            mgr.cached_combined_mask
+        }
+    }
+    match combined_opt {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}
+
+/// Dispatches one server event (identified by its 64-bit mask bit) to every
+/// enabled addon listening to it and merges all returned outcomes in order.
+pub fn dispatch_event_raw(
+    host_box: u64,
+    srv_box: u64,
+    bit: u64,
+    payload: [u8],
+) -> Option<xb_native_abi.NativeEventOutcome> needs { NativeDl } {
+    if host_box == 0u64 || bit == 0u64 {
+        return .None
+    }
+    let snap_opt = std.hot.try_with_box_mut<NativeAddonManager, Vec<(u64, u64)>>(host_box) { mut mgr =>
+        let items: Vec<(u64, u64)> = []
+        for i in 0..mgr.addons.len() {
+            let enabled = mgr.addons[i].enabled
+            let mask = mgr.addons[i].cached_mask
+            if enabled && (mask & bit) != 0u64 {
+                items.push((i, mgr.addons[i].slot_id))
+            }
+        }
+        items
+    }
+    let snapshot = match snap_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let kind = xb_native_abi.event_kind_from_mask(bit)
+    let acc = xb_native_abi.NativeEventOutcome.default()
+    let has_outcome = false
+    for i in 0..snapshot.len() {
+        let addon_idx = snapshot[i].0
+        let slot_id = snapshot[i].1
+        if slot_id == 0u64 {
+            continue
+        }
+        let ctx_box = std.hot.box_new<ScopedHostCtx>(ScopedHostCtx {
+            srv_box,
+            mgr_box: host_box,
+            addon_idx,
+        })
+        let (rc, resp_opt) = native_dl_on_event(slot_id, ctx_box, kind, payload)
+        let _scoped = std.hot.box_into_inner<ScopedHostCtx>(ctx_box)
+        if rc == xb_native_abi.STATUS_OK {
+            match resp_opt {
+                .Some(txt) => match xb_native_abi.decode_event_outcome(txt) {
+                    .Ok(out) => {
+                        let merged = merge_outcomes(move acc, out)
+                        acc = merged
+                        has_outcome = true
+                    },
+                    .Err(_) => {},
+                },
+                .None => {},
+            }
+        }
+    }
+    if has_outcome {
+        .Some(acc)
+    } else {
+        .None
+    }
+}
+
+/// Returns whether any enabled addon claims the lowercased command label.
+pub fn owns_command(host_box: u64, label: str) -> bool needs { NativeDl } {
+    if host_box == 0u64 {
+        return false
+    }
+    let low = ascii_lower(label.trim())
+    if low.is_empty() {
+        return false
+    }
+    let snap_opt = std.hot.try_with_box_mut<NativeAddonManager, Vec<u64>>(host_box) { mut mgr =>
+        let items: Vec<u64> = []
+        for i in 0..mgr.addons.len() {
+            if mgr.addons[i].enabled && mgr.addons[i].slot_id != 0u64 {
+                items.push(mgr.addons[i].slot_id)
+            }
+        }
+        items
+    }
+    let slots = match snap_opt {
+        .Some(v) => v,
+        .None => return false,
+    }
+    for i in 0..slots.len() {
+        if native_dl_owns_command(slots[i], low) {
+            return true
+        }
+    }
+    false
+}
+
+/// Dispatches a JSON `CommandRequest` to the owning addons; the first addon
+/// that reports `handled == true` wins.
+pub fn dispatch_command(
+    host_box: u64,
+    srv_box: u64,
+    req: [u8],
+) -> xb_native_abi.CommandResponse needs { NativeDl } {
+    if host_box == 0u64 {
+        return xb_native_abi.CommandResponse.default()
+    }
+    let req_text = std.text.from_utf8_slice(req) catch {
+        std.Malformed { .. } => return xb_native_abi.CommandResponse.default(),
+    }
+    let parsed = match xb_native_abi.decode_command_request(req_text) {
+        .Ok(c) => c,
+        .Err(_) => return xb_native_abi.CommandResponse.default(),
+    }
+    let label = ascii_lower(parsed.label.trim())
+    if label.is_empty() {
+        return xb_native_abi.CommandResponse.default()
+    }
+    let snap_opt = std.hot.try_with_box_mut<NativeAddonManager, Vec<(u64, u64)>>(host_box) { mut mgr =>
+        let items: Vec<(u64, u64)> = []
+        for i in 0..mgr.addons.len() {
+            if mgr.addons[i].enabled && mgr.addons[i].slot_id != 0u64 {
+                items.push((i, mgr.addons[i].slot_id))
+            }
+        }
+        items
+    }
+    let slots = match snap_opt {
+        .Some(v) => v,
+        .None => return xb_native_abi.CommandResponse.default(),
+    }
+    for i in 0..slots.len() {
+        let addon_idx = slots[i].0
+        let slot_id = slots[i].1
+        if !native_dl_owns_command(slot_id, label) {
+            continue
+        }
+        let ctx_box = std.hot.box_new<ScopedHostCtx>(ScopedHostCtx {
+            srv_box,
+            mgr_box: host_box,
+            addon_idx,
+        })
+        let (rc, resp_opt) = native_dl_on_command(slot_id, ctx_box, req)
+        let _scoped = std.hot.box_into_inner<ScopedHostCtx>(ctx_box)
+        if rc == xb_native_abi.STATUS_OK {
+            match resp_opt {
+                .Some(txt) => match xb_native_abi.decode_command_response(txt) {
+                    .Ok(cr) => {
+                        if cr.handled {
+                            return cr
+                        }
+                    },
+                    .Err(_) => {},
+                },
+                .None => {},
+            }
+        }
+    }
+    xb_native_abi.CommandResponse.default()
+}
+
+/// Dispatches a JSON `TabCompleteRequest` to the owning addons; the first
+/// non-empty suggestion list wins.
+pub fn dispatch_tab_complete(
+    host_box: u64,
+    srv_box: u64,
+    req: [u8],
+) -> xb_native_abi.TabCompleteResponse needs { NativeDl } {
+    if host_box == 0u64 {
+        return xb_native_abi.TabCompleteResponse.default()
+    }
+    let req_text = std.text.from_utf8_slice(req) catch {
+        std.Malformed { .. } => return xb_native_abi.TabCompleteResponse.default(),
+    }
+    let parsed = match xb_native_abi.decode_tab_complete_request(req_text) {
+        .Ok(c) => c,
+        .Err(_) => return xb_native_abi.TabCompleteResponse.default(),
+    }
+    let root = first_command_token(parsed.command_line)
+    if root.is_empty() {
+        return xb_native_abi.TabCompleteResponse.default()
+    }
+    let snap_opt = std.hot.try_with_box_mut<NativeAddonManager, Vec<(u64, u64)>>(host_box) { mut mgr =>
+        let items: Vec<(u64, u64)> = []
+        for i in 0..mgr.addons.len() {
+            if mgr.addons[i].enabled && mgr.addons[i].slot_id != 0u64 {
+                items.push((i, mgr.addons[i].slot_id))
+            }
+        }
+        items
+    }
+    let slots = match snap_opt {
+        .Some(v) => v,
+        .None => return xb_native_abi.TabCompleteResponse.default(),
+    }
+    for i in 0..slots.len() {
+        let addon_idx = slots[i].0
+        let slot_id = slots[i].1
+        if !native_dl_owns_command(slot_id, root) {
+            continue
+        }
+        let ctx_box = std.hot.box_new<ScopedHostCtx>(ScopedHostCtx {
+            srv_box,
+            mgr_box: host_box,
+            addon_idx,
+        })
+        let (rc, resp_opt) = native_dl_on_tab_complete(slot_id, ctx_box, req)
+        let _scoped = std.hot.box_into_inner<ScopedHostCtx>(ctx_box)
+        if rc == xb_native_abi.STATUS_OK {
+            match resp_opt {
+                .Some(txt) => match xb_native_abi.decode_tab_complete_response(txt) {
+                    .Ok(tr) => {
+                        if tr.suggestions.is_some() {
+                            return tr
+                        }
+                    },
+                    .Err(_) => {},
+                },
+                .None => {},
+            }
+        }
+    }
+    xb_native_abi.TabCompleteResponse.default()
+}
+
+priv fn first_command_token(line: str) -> str {
+    let trimmed = line.trim()
+    let clean = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if clean.is_empty() {
+        return ""
+    }
+    let parts = clean.split(" ")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            return ascii_lower(p)
+        }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// C-ABI server hook entrypoints registered via xb_native_abi.hook_register
+// ---------------------------------------------------------------------------
+
+/// Permanent C-ABI entrypoint returned by `xb_nat_get_hook_addr(0)`.
+@c_fn("xb_nat_dispatch_envelope_c")
+pub fn xb_nat_dispatch_envelope_c(env_box: u64) -> i32 needs { NativeDl } {
+    xb_nat_dispatch_envelope(env_box)
+}
+
+pub fn xb_nat_dispatch_envelope(env_box: u64) -> i32 needs { NativeDl } {
+    if env_box == 0u64 {
+        return xb_native_abi.STATUS_ERR
+    }
+    let _ = std.hot.try_with_box_mut<xb_native_abi.NativeDispatchEnvelope, i32>(env_box) { mut env =>
+        if env.op == xb_native_abi.NATIVE_DISPATCH_OP_TICK {
+            env.out_u64 = dispatch_tick(env.host_box, env.srv_box, env.tick)
+        } else if env.op == xb_native_abi.NATIVE_DISPATCH_OP_EVENT {
+            let bytes = std.bytes.of_str(env.text_in)
+            if dispatch_event_raw(env.host_box, env.srv_box, env.bit, bytes.view_of()) is .Some(out) {
+                env.out_text = .Some(xb_native_abi.encode_event_outcome(out))
+            }
+        } else if env.op == xb_native_abi.NATIVE_DISPATCH_OP_OWNS_COMMAND {
+            env.out_bool = owns_command(env.host_box, env.text_in)
+        } else if env.op == xb_native_abi.NATIVE_DISPATCH_OP_COMMAND {
+            let bytes = std.bytes.of_str(env.text_in)
+            let resp = dispatch_command(env.host_box, env.srv_box, bytes.view_of())
+            env.out_text = .Some(xb_native_abi.encode_command_response(resp))
+        } else if env.op == xb_native_abi.NATIVE_DISPATCH_OP_TAB_COMPLETE {
+            let bytes = std.bytes.of_str(env.text_in)
+            let resp = dispatch_tab_complete(env.host_box, env.srv_box, bytes.view_of())
+            env.out_text = .Some(xb_native_abi.encode_tab_complete_response(resp))
+        }
+        xb_native_abi.STATUS_OK
+    }
+    xb_native_abi.STATUS_OK
+}

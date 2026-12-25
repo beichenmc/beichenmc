@@ -1,0 +1,458 @@
+/// Pinned Minecraft 26.4.1 official server manifest/JAR download and SHA-1 verification.
+///
+/// Mirrors the version pin from `versions/26.4.1.toml` and uses `xb_http_tls.get`
+/// with strict HTTPS host allowlists, bounded payload sizes, manifest digest verification,
+/// exact size verification, and pinned SHA-1 verification before any JAR is executed.
+namespace xb_extract
+
+pub const MC_VERSION: str = "26.4.1"
+pub const MC_PROTOCOL_VERSION: u32 = 779u32
+pub const MC_WORLD_VERSION: u32 = 5141u32
+pub const MC_JAVA_MAJOR: u64 = 25u64
+pub const SERVER_JAR_SHA1: str = "20079a472e74225dc17f924ae69eb7710b372f58"
+pub const SERVER_JAR_URL: str = "https://piston-data.mojang.com/v1/objects/20079a472e74225dc17f924ae69eb7710b372f58/server.jar"
+pub const VERSION_MANIFEST_V2_URL: str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+
+pub const STAMP_FORMAT: u64 = 2u64
+pub const STAMP_FILE_DOT: str = ".vanilla-assets-stamp.json"
+pub const STAMP_FILE_PLAIN: str = "vanilla-assets-stamp.json"
+
+pub const MAX_MANIFEST_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const MAX_VERSION_JSON_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+pub const MAX_SERVER_JAR_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+pub const MAX_URL_LEN: u64 = 2048u64
+pub const MAX_HELPER_SOURCE_BYTES: u64 = 2u64 * 1024u64 * 1024u64
+
+pub struct ManifestEntry {
+    pub id: str,
+    pub url: str,
+    pub sha1: str,
+}
+
+pub struct ServerDownload {
+    pub id: str,
+    pub url: str,
+    pub sha1: str,
+    pub size: u64,
+}
+
+priv fn sha1_hex(data: [u8]) -> Result<str, str> {
+    if data.len() >= (1u64 << 61) {
+        return .Err("input exceeds SHA-1 length limit")
+    }
+    let digest: [u8; 20] = std.crypto.sha1(data)
+    let buf = std.bytes.Bytes.with_capacity(40u64)
+    for i in 0u64..20u64 {
+        buf.push_hex(digest[i].to_u64(), 2u64, .Lower)
+    }
+    try {
+        .Ok(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err("failed to format SHA-1 hex digest"),
+    }
+}
+
+priv fn is_valid_sha1_hex(s: str) -> bool {
+    if s.len() != 40u64 {
+        return false
+    }
+    for i in 0u64..40u64 {
+        let b = s.byte(i)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_lower_hex = b >= 97u8 && b <= 102u8
+        if !is_digit && !is_lower_hex {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_mojang_https_url(url: str, allow_meta: bool) -> bool {
+    let n = url.len()
+    if n <= 8u64 || n > MAX_URL_LEN {
+        return false
+    }
+    if !url.starts_with("https://") {
+        return false
+    }
+    for i in 0u64..n {
+        let b = url.byte(i)
+        if b < 33u8 || b == 127u8 || b == 92u8 || b == 35u8 {
+            return false
+        }
+    }
+    let auth_end: u64 = n
+    for i in 8u64..n {
+        let b = url.byte(i)
+        if b == 47u8 || b == 63u8 {
+            auth_end = i
+            break
+        }
+        if b == 64u8 || b == 58u8 {
+            return false
+        }
+    }
+    if auth_end <= 8u64 || auth_end >= n || url.byte(auth_end) != 47u8 {
+        return false
+    }
+    let host: view str = url[8u64..auth_end]
+    if allow_meta {
+        host == "piston-meta.mojang.com" || host == "launchermeta.mojang.com"
+    } else {
+        host == "piston-data.mojang.com" || host == "launcher.mojang.com"
+    }
+}
+
+priv fn verify_sha1_exact(label: str, bytes: [u8], expected: str) -> Result<(), str> {
+    if !is_valid_sha1_hex(expected) {
+        return .Err("$label: invalid expected SHA-1 digest")
+    }
+    let got = sha1_hex(bytes)?
+    if got != expected {
+        return .Err("$label: SHA-1 mismatch (got $got, expected $expected)")
+    }
+    .Ok(())
+}
+
+priv fn verify_server_jar_bytes(label: str, bytes: [u8], expected_size: Option<u64>) -> Result<(), str> {
+    let n = bytes.len()
+    if n == 0u64 {
+        return .Err("$label: server JAR is empty")
+    }
+    if n > MAX_SERVER_JAR_BYTES {
+        return .Err("$label: server JAR exceeds size limit ($n > $MAX_SERVER_JAR_BYTES)")
+    }
+    if expected_size is .Some(sz) {
+        if sz == 0u64 || sz > MAX_SERVER_JAR_BYTES {
+            return .Err("$label: manifest server JAR size out of bounds ($sz)")
+        }
+        if n != sz {
+            return .Err("$label: server JAR size mismatch (got $n, expected $sz)")
+        }
+    }
+    verify_sha1_exact(label, bytes, SERVER_JAR_SHA1)
+}
+
+priv fn format_stamp_json() -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("{\n  \"version\": \"")
+    b.push_str(MC_VERSION)
+    b.push_str("\",\n  \"server_jar_sha1\": \"")
+    b.push_str(SERVER_JAR_SHA1)
+    b.push_str("\",\n  \"format\": ")
+    b.push_u64(STAMP_FORMAT)
+    b.push_str("\n}\n")
+    b.to_str() ?? ""
+}
+
+priv fn parse_manifest_v2_entry(bytes: [u8], target_id: str) -> Result<ManifestEntry, str> {
+    let p = std.json.Pull.new(bytes)
+    try {
+        p.enter_object()?
+    } catch {
+        std.json.Bad { .. } => return .Err("version_manifest_v2.json: expected top-level object"),
+    }
+
+    let saw_versions = false
+    let matched: Option<ManifestEntry> = .None
+
+    loop {
+        let key_opt = try {
+            p.next_field_key()?
+        } catch {
+            std.json.Bad { .. } => return .Err("version_manifest_v2.json: invalid top-level key"),
+        }
+        let .Some(key) = key_opt else { break }
+        if xb_data.key_eq(key, "versions") {
+            if saw_versions {
+                return .Err("version_manifest_v2.json: duplicate versions field")
+            }
+            saw_versions = true
+            try {
+                p.enter_array()?
+            } catch {
+                std.json.Bad { .. } => return .Err("version_manifest_v2.json: versions must be an array"),
+            }
+            loop {
+                let kind_opt = try {
+                    p.next_elem_kind()?
+                } catch {
+                    std.json.Bad { .. } => return .Err("version_manifest_v2.json: invalid versions element"),
+                }
+                if kind_opt.is_none() {
+                    break
+                }
+                let entry = parse_manifest_version_item(mut p)?
+                if entry.id == target_id {
+                    if matched.is_some() {
+                        return .Err("version_manifest_v2.json: duplicate entry for version $target_id")
+                    }
+                    if !is_valid_mojang_https_url(entry.url, true) {
+                        return .Err("version_manifest_v2.json: untrusted or invalid URL for $target_id")
+                    }
+                    if !is_valid_sha1_hex(entry.sha1) {
+                        return .Err("version_manifest_v2.json: invalid sha1 digest for $target_id")
+                    }
+                    matched = .Some(entry)
+                }
+            }
+        } else {
+            try {
+                p.skip_value()?
+            } catch {
+                std.json.Bad { .. } => return .Err("version_manifest_v2.json: invalid top-level value"),
+            }
+        }
+    }
+
+    if !saw_versions {
+        return .Err("version_manifest_v2.json: missing versions array")
+    }
+    match move matched {
+        .Some(entry) => .Ok(entry),
+        .None => .Err("version_manifest_v2.json: version $target_id not found"),
+    }
+}
+
+priv fn parse_manifest_version_item(mut p: std.json.Pull) -> Result<ManifestEntry, str> {
+    try {
+        p.enter_object()?
+    } catch {
+        std.json.Bad { .. } => return .Err("version_manifest_v2.json: version entry must be an object"),
+    }
+    let id: Option<str> = .None
+    let url: Option<str> = .None
+    let sha1: Option<str> = .None
+
+    loop {
+        let key_opt = try {
+            p.next_field_key()?
+        } catch {
+            std.json.Bad { .. } => return .Err("version_manifest_v2.json: invalid version entry key"),
+        }
+        let .Some(key) = key_opt else { break }
+        if xb_data.key_eq(key, "id") {
+            let v = try {
+                p.read_str()?
+            } catch {
+                std.json.Bad { .. } => return .Err("version_manifest_v2.json: invalid version id"),
+            }
+            if id.is_some() {
+                return .Err("version_manifest_v2.json: duplicate version id field")
+            }
+            id = .Some(v)
+        } else if xb_data.key_eq(key, "url") {
+            let v = try {
+                p.read_str()?
+            } catch {
+                std.json.Bad { .. } => return .Err("version_manifest_v2.json: invalid version url"),
+            }
+            if url.is_some() {
+                return .Err("version_manifest_v2.json: duplicate version url field")
+            }
+            url = .Some(v)
+        } else if xb_data.key_eq(key, "sha1") {
+            let v = try {
+                p.read_str()?
+            } catch {
+                std.json.Bad { .. } => return .Err("version_manifest_v2.json: invalid version sha1"),
+            }
+            if sha1.is_some() {
+                return .Err("version_manifest_v2.json: duplicate version sha1 field")
+            }
+            sha1 = .Some(v)
+        } else {
+            try {
+                p.skip_value()?
+            } catch {
+                std.json.Bad { .. } => return .Err("version_manifest_v2.json: invalid version entry value"),
+            }
+        }
+    }
+
+    let .Some(id_val) = id else { return .Err("version_manifest_v2.json: version entry missing id") }
+    let url_val = url ?? ""
+    let sha1_val = sha1 ?? ""
+    .Ok(ManifestEntry { id: id_val, url: url_val, sha1: sha1_val })
+}
+
+priv fn parse_version_server_download(bytes: [u8], target_id: str) -> Result<ServerDownload, str> {
+    let p = std.json.Pull.new(bytes)
+    try {
+        p.enter_object()?
+    } catch {
+        std.json.Bad { .. } => return .Err("version manifest: expected top-level object"),
+    }
+
+    let doc_id: Option<str> = .None
+    let server_dl: Option<(str, str, u64)> = .None
+    let saw_downloads = false
+
+    loop {
+        let key_opt = try {
+            p.next_field_key()?
+        } catch {
+            std.json.Bad { .. } => return .Err("version manifest: invalid top-level key"),
+        }
+        let .Some(key) = key_opt else { break }
+        if xb_data.key_eq(key, "id") {
+            let v = try {
+                p.read_str()?
+            } catch {
+                std.json.Bad { .. } => return .Err("version manifest: invalid id"),
+            }
+            if doc_id.is_some() {
+                return .Err("version manifest: duplicate id field")
+            }
+            doc_id = .Some(v)
+        } else if xb_data.key_eq(key, "downloads") {
+            if saw_downloads {
+                return .Err("version manifest: duplicate downloads field")
+            }
+            saw_downloads = true
+            let dl_opt = parse_downloads_object(mut p)?
+            server_dl = dl_opt
+        } else {
+            try {
+                p.skip_value()?
+            } catch {
+                std.json.Bad { .. } => return .Err("version manifest: invalid top-level value"),
+            }
+        }
+    }
+
+    let .Some(id_val) = doc_id else { return .Err("version manifest: missing id") }
+    if id_val != target_id {
+        return .Err("version manifest: id mismatch (got $id_val, expected $target_id)")
+    }
+    let .Some((url, sha1, size)) = server_dl else {
+        return .Err("version manifest: missing downloads.server entry")
+    }
+    if !is_valid_mojang_https_url(url, false) {
+        return .Err("version manifest: untrusted or invalid downloads.server.url")
+    }
+    if !is_valid_sha1_hex(sha1) {
+        return .Err("version manifest: invalid downloads.server.sha1")
+    }
+    if sha1 != SERVER_JAR_SHA1 {
+        return .Err("version manifest: downloads.server.sha1 mismatch (got $sha1, expected $SERVER_JAR_SHA1)")
+    }
+    if size == 0u64 || size > MAX_SERVER_JAR_BYTES {
+        return .Err("version manifest: downloads.server.size out of bounds ($size)")
+    }
+    .Ok(ServerDownload { id: id_val, url, sha1, size })
+}
+
+priv fn parse_downloads_object(mut p: std.json.Pull) -> Result<Option<(str, str, u64)>, str> {
+    try {
+        p.enter_object()?
+    } catch {
+        std.json.Bad { .. } => return .Err("version manifest: downloads must be an object"),
+    }
+    let server: Option<(str, str, u64)> = .None
+    loop {
+        let key_opt = try {
+            p.next_field_key()?
+        } catch {
+            std.json.Bad { .. } => return .Err("version manifest: invalid downloads key"),
+        }
+        let .Some(key) = key_opt else { break }
+        if xb_data.key_eq(key, "server") {
+            if server.is_some() {
+                return .Err("version manifest: duplicate downloads.server field")
+            }
+            server = .Some(parse_server_download_entry(mut p)?)
+        } else {
+            try {
+                p.skip_value()?
+            } catch {
+                std.json.Bad { .. } => return .Err("version manifest: invalid downloads value"),
+            }
+        }
+    }
+    .Ok(server)
+}
+
+priv fn parse_server_download_entry(mut p: std.json.Pull) -> Result<(str, str, u64), str> {
+    try {
+        p.enter_object()?
+    } catch {
+        std.json.Bad { .. } => return .Err("version manifest: downloads.server must be an object"),
+    }
+    let url: Option<str> = .None
+    let sha1: Option<str> = .None
+    let size: Option<u64> = .None
+
+    loop {
+        let key_opt = try {
+            p.next_field_key()?
+        } catch {
+            std.json.Bad { .. } => return .Err("version manifest: invalid downloads.server key"),
+        }
+        let .Some(key) = key_opt else { break }
+        if xb_data.key_eq(key, "url") {
+            let v = try {
+                p.read_str()?
+            } catch {
+                std.json.Bad { .. } => return .Err("version manifest: invalid downloads.server.url"),
+            }
+            if url.is_some() {
+                return .Err("version manifest: duplicate downloads.server.url")
+            }
+            url = .Some(v)
+        } else if xb_data.key_eq(key, "sha1") {
+            let v = try {
+                p.read_str()?
+            } catch {
+                std.json.Bad { .. } => return .Err("version manifest: invalid downloads.server.sha1"),
+            }
+            if sha1.is_some() {
+                return .Err("version manifest: duplicate downloads.server.sha1")
+            }
+            sha1 = .Some(v)
+        } else if xb_data.key_eq(key, "size") {
+            let v = try {
+                p.read_u64()?
+            } catch {
+                std.json.Bad { .. } => return .Err("version manifest: invalid downloads.server.size"),
+            }
+            if size.is_some() {
+                return .Err("version manifest: duplicate downloads.server.size")
+            }
+            size = .Some(v)
+        } else {
+            try {
+                p.skip_value()?
+            } catch {
+                std.json.Bad { .. } => return .Err("version manifest: invalid downloads.server value"),
+            }
+        }
+    }
+
+    let .Some(url_val) = url else { return .Err("version manifest: missing downloads.server.url") }
+    let .Some(sha1_val) = sha1 else { return .Err("version manifest: missing downloads.server.sha1") }
+    let .Some(size_val) = size else { return .Err("version manifest: missing downloads.server.size") }
+    .Ok((url_val, sha1_val, size_val))
+}
+
+priv fn download_verified_server_jar() -> Result<Vec<u8>, str> needs { xb_http_tls.Native } {
+    if !is_valid_mojang_https_url(VERSION_MANIFEST_V2_URL, true) {
+        return .Err("invalid pinned version manifest URL")
+    }
+    let manifest_bytes = xb_http_tls.get(VERSION_MANIFEST_V2_URL, MAX_MANIFEST_BYTES)?
+    if manifest_bytes.len() == 0u64 || manifest_bytes.len() > MAX_MANIFEST_BYTES {
+        return .Err("version_manifest_v2.json: empty or oversized response")
+    }
+    let entry = parse_manifest_v2_entry(manifest_bytes.view_of(), MC_VERSION)?
+
+    let version_bytes = xb_http_tls.get(entry.url, MAX_VERSION_JSON_BYTES)?
+    if version_bytes.len() == 0u64 || version_bytes.len() > MAX_VERSION_JSON_BYTES {
+        return .Err("version manifest $MC_VERSION: empty or oversized response")
+    }
+    verify_sha1_exact("version manifest $MC_VERSION", version_bytes.view_of(), entry.sha1)?
+
+    let dl = parse_version_server_download(version_bytes.view_of(), MC_VERSION)?
+    let jar_bytes = xb_http_tls.get(dl.url, dl.size)?
+    verify_server_jar_bytes("downloaded server-$MC_VERSION.jar", jar_bytes.view_of(), .Some(dl.size))?
+    .Ok(jar_bytes)
+}

@@ -1,0 +1,2233 @@
+/// Chunk streaming and batch pacing, world persistence/save/shutdown,
+/// spawn resolution, tick loop, keepalives, and RCON entry points for `xb_server`.
+namespace xb_server
+
+priv fn send_light_update_to_viewers(
+    mut srv: ServerState,
+    dl: xb_light.DirtyLightChunk,
+) needs { xb_net.NetTransport } {
+    if dl.sky_mask == 0u64 && dl.block_mask == 0u64 {
+        return
+    }
+    let viewers = std.mem.replace(mut srv.viewers_buf, [])
+    viewers.clear()
+    active_block_viewers(srv, dl.pos, mut viewers)
+    if !viewers.is_empty() {
+        let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+        buf.clear()
+        let encoded = match srv.light.get_chunk_light(dl.pos) {
+            .Some(ld) => {
+                xb_compat.encode_varint(xb_proto.PLAY_CB_LIGHT_UPDATE.cast_unsigned(), mut buf)
+                xb_world_core.encode_light_update_packet_body(dl.pos, ld, dl.sky_mask, dl.block_mask, mut buf)
+                true
+            },
+            .None => false,
+        }
+        if encoded {
+            for j in 0..viewers.len() {
+                let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: viewers[j] }, buf.view_of())
+            }
+        }
+        srv.tx_buf = move buf
+    }
+    viewers.clear()
+    srv.viewers_buf = move viewers
+}
+
+priv fn ensure_chunk_loaded_internal(
+    mut srv: ServerState,
+    pos: xb_math.ChunkPos,
+) -> Vec<xb_light.DirtyLightChunk> needs { std.sys.Fs } {
+    if srv.world.contains_chunk(pos) {
+        if srv.tickets.phase_of(pos) == .Unloaded {
+            srv.tickets.mark_loaded(pos, false)
+        }
+        return []
+    }
+
+    let loaded_from_disk = false
+    let loaded_has_light = false
+    if srv.anvil is .Some(store) {
+        let block_reg_view: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+            .Some(reg) => .Some(reg),
+            .None => .None,
+        }
+        let rec_opt: Option<xb_anvil.LoadedChunkRecord> = try {
+            if !anvil_region_cache_has_chunk(mut srv.anvil_region_cache, store.region_dir, pos)? {
+                .None
+            } else {
+                store.load_chunk(pos, block_reg_view, srv.biome_names.view_of())?
+            }
+        } catch {
+            err => {
+                if !persistence_is_unreadable(srv, .Overworld, pos) {
+                    srv.log_line("anvil load error at (${pos.x},${pos.z}): ${std.text.show(err)}")
+                    persistence_mark_unreadable(mut srv, .Overworld, pos)
+                }
+                .None
+            },
+        }
+        if rec_opt is .Some(rec) {
+            if !xb_anvil.status_has_blocks(rec.status) {
+                if rec.extra_root.get_cloned("structures") is .Some(tag) {
+                    let er = xb_nbt.NbtCompound.new()
+                    er.insert("structures", move tag)
+                    srv.chunk_meta.insert(pos.pack_long(), PersistedChunkMeta {
+                        block_entities: Vec.new<xb_nbt.NbtCompound>(),
+                        extra_root: move er,
+                        inhabited_time: 0i64,
+                    })
+                }
+            } else {
+                srv.world.insert_chunk(move rec.chunk)
+                if rec.light is .Some(ld) {
+                    srv.light.insert_stored_light(pos, move ld)
+                    loaded_has_light = true
+                }
+                if !rec.block_entities.is_empty() || !rec.extra_root.is_empty() || rec.inhabited_time != 0i64 {
+                    let unknown_be = stage6_import_chunk_block_entities(mut srv, .Overworld, pos, rec.block_entities.view_of())
+                    if !unknown_be.is_empty() || !rec.extra_root.is_empty() || rec.inhabited_time != 0i64 {
+                        srv.chunk_meta.insert(pos.pack_long(), PersistedChunkMeta {
+                            block_entities: move unknown_be,
+                            extra_root: move rec.extra_root,
+                            inhabited_time: rec.inhabited_time,
+                        })
+                    }
+                }
+                loaded_from_disk = true
+            }
+        }
+    }
+
+    if !loaded_from_disk {
+        let (restored, restored_light) = persistence_restore_chunk_memory(mut srv, .Overworld, pos)
+        if restored {
+            loaded_from_disk = true
+            if restored_light {
+                loaded_has_light = true
+            }
+        }
+    }
+    if !loaded_from_disk {
+        if srv.stage9.enabled {
+            if s9_generate_and_insert_chunk(mut srv, pos) {
+                if srv.stage7.gamerules.do_mob_spawning {
+                    srv.stage8.nat_generated.push(pos.pack_long())
+                }
+            }
+        } else {
+            let _ = srv.world.get_or_generate_flat(pos, srv.flat_spec)
+        }
+    }
+    if !loaded_has_light {
+        s9_init_light(mut srv, pos)
+    }
+    srv.block_mutation_epoch += 1u64
+    srv.tickets.mark_loaded(pos, false)
+    let _ = srv.chunk_cache.remove(pos.pack_long())
+    game_event_index_chunk(mut srv, pos)
+    persistence_on_chunk_loaded(mut srv, .Overworld, pos)
+    srv.light.take_dirty_chunks()
+}
+
+priv fn ensure_chunk_loaded(
+    mut srv: ServerState,
+    pos: xb_math.ChunkPos,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    if srv.active_dim != 0u8 {
+        let code = srv.active_dim
+        dim_ensure_chunk(mut srv, code, pos)
+        return
+    }
+    let dirty_lights = ensure_chunk_loaded_internal(mut srv, pos)
+    for i in 0..dirty_lights.len() {
+        let dl = dirty_lights[i]
+        if dl.pos != pos {
+            srv.tickets.mark_dirty(dl.pos)
+            set_world_chunk_dirty(mut srv.world, dl.pos, true)
+            let _ = srv.chunk_cache.remove(dl.pos.pack_long())
+            send_light_update_to_viewers(mut srv, dl)
+        }
+    }
+}
+
+priv fn chunk_batch_effective_desired(raw: f32) -> f32 {
+    if !std.f32.is_finite(raw) || raw <= 0.0f32 {
+        xb_world_sim.MIN_CHUNKS_PER_TICK
+    } else {
+        xb_math.clamp_f32(raw, xb_world_sim.MIN_CHUNKS_PER_TICK, xb_world_sim.MAX_CHUNKS_PER_TICK)
+    }
+}
+
+priv fn chunk_batch_max_quota(per_tick: f32) -> f32 {
+    xb_math.clamp_f32(
+        per_tick * 2.0f32,
+        xb_world_sim.MIN_CHUNKS_PER_TICK,
+        xb_world_sim.MAX_CHUNKS_PER_TICK,
+    )
+}
+
+priv fn chunk_batch_current_desired(srv: ServerState, cid: u64) -> f32 {
+    let pdim = stage10_player_dim(srv.stage10, cid)
+    let pv_opt = if pdim == .Overworld {
+        srv.streamer.get_player_view(cid)
+    } else {
+        srv.stage10.dim_streamer.get_player_view(cid)
+    }
+    match pv_opt {
+        .Some(pv) => chunk_batch_effective_desired(pv.desired_chunks_per_tick),
+        .None => xb_world_sim.DEFAULT_CHUNKS_PER_TICK,
+    }
+}
+
+priv fn chunk_batch_congestion_cap(unacked: u32) -> u64 {
+    if unacked == 0u32 {
+        64u64
+    } else if unacked == 1u32 {
+        24u64
+    } else if unacked == 2u32 {
+        12u64
+    } else {
+        6u64
+    }
+}
+
+priv fn new_chunk_batch_pacing(dim: u8, mark_accrued: bool, tick: u64) -> ChunkBatchPacing {
+    ChunkBatchPacing {
+        unacked_batches: 0u32,
+        max_unacked_batches: CHUNK_BATCH_INITIAL_UNACKED,
+        unacked_stall_ticks: 0u32,
+        batch_quota: 0.0f32,
+        last_accrued_tick: if mark_accrued { tick } else { 0u64 },
+        has_accrued: mark_accrued,
+        last_stall_tick: 0u64,
+        has_stall_tick: false,
+        has_acked: false,
+        last_dim: dim,
+    }
+}
+
+priv fn reset_chunk_batch_pacing_window(
+    p: ChunkBatchPacing,
+    dim: u8,
+    mark_accrued: bool,
+    tick: u64,
+) -> ChunkBatchPacing {
+    ChunkBatchPacing {
+        unacked_batches: 0u32,
+        max_unacked_batches: p.max_unacked_batches,
+        unacked_stall_ticks: 0u32,
+        batch_quota: 0.0f32,
+        last_accrued_tick: if mark_accrued { tick } else { 0u64 },
+        has_accrued: mark_accrued,
+        last_stall_tick: 0u64,
+        has_stall_tick: false,
+        has_acked: p.has_acked,
+        last_dim: dim,
+    }
+}
+
+/// Advances a player's per-tick stall counter or bounded `batch_quota` credit at most
+/// once per `srv.tick`, so multiple movement flushes or `process_io_once` subpolls in
+/// the same tick cannot double-accrue credit or burn extra stall ticks.
+priv fn chunk_batch_advance_for_tick(mut srv: ServerState, cid: u64, has_pending: bool) {
+    let .Some(existing) = srv.chunk_batch_pacing.remove(cid) else {
+        return
+    }
+    let cur_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+    let p = if existing.last_dim != cur_dim {
+        reset_chunk_batch_pacing_window(existing, cur_dim, false, srv.tick)
+    } else {
+        existing
+    }
+    if p.unacked_batches >= p.max_unacked_batches {
+        if !has_pending {
+            srv.chunk_batch_pacing.insert(cid, p)
+            return
+        }
+        if !p.has_stall_tick || p.last_stall_tick != srv.tick {
+            p.has_stall_tick = true
+            p.last_stall_tick = srv.tick
+            if p.unacked_stall_ticks < CHUNK_ACK_STALL_TICKS {
+                p.unacked_stall_ticks += 1u32
+            }
+        }
+        if p.unacked_stall_ticks < CHUNK_ACK_STALL_TICKS {
+            srv.chunk_batch_pacing.insert(cid, p)
+            return
+        }
+        p.unacked_batches = 0u32
+        p.unacked_stall_ticks = 0u32
+        p.has_stall_tick = false
+        p.last_stall_tick = 0u64
+        if p.batch_quota < xb_world_sim.MIN_CHUNKS_PER_TICK {
+            p.batch_quota = xb_world_sim.MIN_CHUNKS_PER_TICK
+        }
+    }
+    let per_tick = chunk_batch_current_desired(srv, cid)
+    let max_batch = chunk_batch_max_quota(per_tick)
+    if !p.has_accrued || p.last_accrued_tick != srv.tick {
+        p.batch_quota = std.f32.min(p.batch_quota + per_tick, max_batch)
+        p.has_accrued = true
+        p.last_accrued_tick = srv.tick
+    } else {
+        p.batch_quota = std.f32.min(p.batch_quota, max_batch)
+    }
+    srv.chunk_batch_pacing.insert(cid, p)
+}
+
+priv fn chunk_batch_advance_overworld_players(mut srv: ServerState) {
+    let has_pending = false
+    let pview = srv.play_conns.items_view()
+    for i in 0..pview.len() {
+        let cid = pview[i]
+        if stage10_player_dim(srv.stage10, cid) != .Overworld {
+            continue
+        }
+        if srv.streamer.pending_send_len(cid) > 0u64 {
+            has_pending = true
+            break
+        }
+    }
+    if !has_pending {
+        return
+    }
+    let ids = std.mem.replace(mut srv.play_cids_buf, [])
+    fill_play_conns_buf(srv.play_conns, mut ids)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if stage10_player_dim(srv.stage10, cid) != .Overworld {
+            continue
+        }
+        if srv.streamer.pending_send_len(cid) == 0u64 {
+            continue
+        }
+        chunk_batch_advance_for_tick(mut srv, cid, true)
+    }
+    ids.clear()
+    srv.play_cids_buf = move ids
+}
+
+/// Bounded movement-triggered grace before the first `PLAY_SB_CHUNK_BATCH_RECEIVED`
+/// (capped at `CHUNK_PRE_ACK_MOVE_GRACE_BATCHES` total unacked batches, still bounded
+/// by `batch_quota` and congestion cap) so transport-neutral no-ACK border-crossing
+/// workloads keep making finite progress without leaving real clients unlimited.
+priv fn chunk_batch_take_pre_ack_move_budget(mut srv: ServerState, cid: u64) -> u64 {
+    let .Some(existing) = srv.chunk_batch_pacing.remove(cid) else {
+        return 0u64
+    }
+    let cur_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+    let p = if existing.last_dim != cur_dim {
+        reset_chunk_batch_pacing_window(existing, cur_dim, false, srv.tick)
+    } else {
+        existing
+    }
+    if p.has_acked || p.unacked_batches >= CHUNK_PRE_ACK_MOVE_GRACE_BATCHES {
+        srv.chunk_batch_pacing.insert(cid, p)
+        return 0u64
+    }
+    let per_tick = chunk_batch_current_desired(srv, cid)
+    let max_batch = chunk_batch_max_quota(per_tick)
+    if !p.has_accrued || p.last_accrued_tick != srv.tick {
+        p.batch_quota = std.f32.min(p.batch_quota + per_tick, max_batch)
+        p.has_accrued = true
+        p.last_accrued_tick = srv.tick
+    } else {
+        p.batch_quota = std.f32.min(p.batch_quota, max_batch)
+    }
+    srv.chunk_batch_pacing.insert(cid, p)
+    if p.batch_quota < xb_world_sim.MIN_CHUNKS_PER_TICK {
+        return 0u64
+    }
+    let slots = std.num.min(p.batch_quota.to_u64(), 64u64)
+    std.num.min(slots, chunk_batch_congestion_cap(p.unacked_batches))
+}
+
+/// Per-player chunk send budget mirroring `PlayerChunkSender`: enforces an initial
+/// 1-batch handshake window, widens to 10 outstanding batches after the first valid
+/// `PLAY_SB_CHUNK_BATCH_RECEIVED`, recovers after `CHUNK_ACK_STALL_TICKS` consecutive
+/// gated ticks with pending chunks, bounds `batch_quota` credit to `[1.0, 64.0]`, and
+/// tapers in-flight batch size (`64 -> 24 -> 12 -> 6`).
+priv fn chunk_send_budget(srv: ServerState, cid: u64) -> u64 {
+    let pdim = stage10_player_dim(srv.stage10, cid)
+    let pv_opt = if pdim == .Overworld {
+        srv.streamer.get_player_view(cid)
+    } else {
+        srv.stage10.dim_streamer.get_player_view(cid)
+    }
+    let .Some(pv) = pv_opt else {
+        return 0u64
+    }
+    let per_tick = chunk_batch_effective_desired(pv.desired_chunks_per_tick)
+    let max_batch = chunk_batch_max_quota(per_tick)
+    let .Some(p) = srv.chunk_batch_pacing.get_view(cid) else {
+        let base = per_tick.to_u64()
+        return if base < 1u64 { 1u64 } else if base > 64u64 { 64u64 } else { base }
+    }
+    let cur_dim = s8_dim_to_u8(pdim)
+    let unacked: u32 = if p.last_dim != cur_dim { 0u32 } else { p.unacked_batches }
+    let stall: u32 = if p.last_dim != cur_dim { 0u32 } else { p.unacked_stall_ticks }
+    let quota: f32 = if p.last_dim != cur_dim { 0.0f32 } else { p.batch_quota }
+    let accrued_this_tick = p.last_dim == cur_dim && p.has_accrued && p.last_accrued_tick == srv.tick
+    let stall_counted_this_tick = p.last_dim == cur_dim && p.has_stall_tick && p.last_stall_tick == srv.tick
+    if unacked >= p.max_unacked_batches {
+        if pv.pending_send.is_empty() {
+            return 0u64
+        }
+        let next_stall = if stall_counted_this_tick || stall >= CHUNK_ACK_STALL_TICKS {
+            stall
+        } else {
+            stall + 1u32
+        }
+        if next_stall < CHUNK_ACK_STALL_TICKS {
+            return 0u64
+        }
+        unacked = 0u32
+        if quota < xb_world_sim.MIN_CHUNKS_PER_TICK {
+            quota = xb_world_sim.MIN_CHUNKS_PER_TICK
+        }
+        accrued_this_tick = false
+    }
+    let eff_quota = if accrued_this_tick {
+        std.f32.min(quota, max_batch)
+    } else {
+        std.f32.min(quota + per_tick, max_batch)
+    }
+    if eff_quota < xb_world_sim.MIN_CHUNKS_PER_TICK {
+        return 0u64
+    }
+    let slots = std.num.min(eff_quota.to_u64(), 64u64)
+    std.num.min(slots, chunk_batch_congestion_cap(unacked))
+}
+
+priv fn chunk_batch_on_sent(mut srv: ServerState, cid: u64, sent_chunks: u64) {
+    if sent_chunks == 0u64 {
+        return
+    }
+    let cur_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+    let p = match srv.chunk_batch_pacing.remove(cid) {
+        .Some(existing) => {
+            if existing.last_dim != cur_dim {
+                reset_chunk_batch_pacing_window(existing, cur_dim, false, srv.tick)
+            } else {
+                existing
+            }
+        },
+        .None => new_chunk_batch_pacing(cur_dim, false, srv.tick),
+    }
+    let raw_next_quota = p.batch_quota - sent_chunks.to_f64().to_f32()
+    let next_quota = if raw_next_quota < 0.0f32 { 0.0f32 } else { raw_next_quota }
+    let next_unacked = if p.unacked_batches < 1000u32 {
+        p.unacked_batches + 1u32
+    } else {
+        1000u32
+    }
+    srv.chunk_batch_pacing.insert(cid, ChunkBatchPacing {
+        unacked_batches: next_unacked,
+        max_unacked_batches: p.max_unacked_batches,
+        unacked_stall_ticks: 0u32,
+        batch_quota: next_quota,
+        last_accrued_tick: p.last_accrued_tick,
+        has_accrued: p.has_accrued,
+        last_stall_tick: 0u64,
+        has_stall_tick: false,
+        has_acked: p.has_acked,
+        last_dim: cur_dim,
+        shared_bypasses: p.shared_bypasses,
+    })
+}
+
+priv fn chunk_batch_on_received(mut srv: ServerState, cid: u64) {
+    let cur_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+    let max_batch = chunk_batch_max_quota(chunk_batch_current_desired(srv, cid))
+    let next = match srv.chunk_batch_pacing.remove(cid) {
+        .Some(existing) => {
+            let p = if existing.last_dim != cur_dim {
+                reset_chunk_batch_pacing_window(existing, cur_dim, false, srv.tick)
+            } else {
+                existing
+            }
+            let next_unacked = if p.unacked_batches > 0u32 {
+                p.unacked_batches - 1u32
+            } else {
+                0u32
+            }
+            let next_quota = if next_unacked == 0u32 {
+                xb_world_sim.MIN_CHUNKS_PER_TICK
+            } else {
+                std.f32.min(p.batch_quota, max_batch)
+            }
+            ChunkBatchPacing {
+                unacked_batches: next_unacked,
+                max_unacked_batches: CHUNK_BATCH_MAX_UNACKED_PIPELINE,
+                unacked_stall_ticks: 0u32,
+                batch_quota: next_quota,
+                last_accrued_tick: p.last_accrued_tick,
+                has_accrued: p.has_accrued,
+                last_stall_tick: 0u64,
+                has_stall_tick: false,
+                has_acked: true,
+                last_dim: cur_dim,
+                shared_bypasses: p.shared_bypasses,
+            }
+        },
+        .None => ChunkBatchPacing {
+            unacked_batches: 0u32,
+            max_unacked_batches: CHUNK_BATCH_MAX_UNACKED_PIPELINE,
+            unacked_stall_ticks: 0u32,
+            batch_quota: xb_world_sim.MIN_CHUNKS_PER_TICK,
+            last_accrued_tick: 0u64,
+            has_accrued: false,
+            last_stall_tick: 0u64,
+            has_stall_tick: false,
+            has_acked: true,
+            last_dim: cur_dim,
+        },
+    }
+    srv.chunk_batch_pacing.insert(cid, next)
+}
+
+priv fn chunk_batch_reset_window(mut srv: ServerState, cid: u64) {
+    if srv.chunk_batch_pacing.remove(cid) is .Some(existing) {
+        let cur_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+        srv.chunk_batch_pacing.insert(cid, reset_chunk_batch_pacing_window(existing, cur_dim, true, srv.tick))
+    }
+}
+
+priv fn encode_chunk_packet_into(
+    srv: ServerState,
+    pos: xb_math.ChunkPos,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    let .Some(col) = srv.world.get_chunk_view(pos) else {
+        return false
+    }
+    out.clear()
+    let bes = s6_chunk_block_entity_wires(srv, pos)
+    xb_compat.encode_varint(xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT.cast_unsigned(), mut out)
+    match srv.light.get_chunk_light(pos) {
+        .Some(ld) => xb_world_core.encode_level_chunk_with_light_body_with_light_bes(col, ld, bes.view_of(), mut out),
+        .None => xb_world_core.encode_level_chunk_with_light_body_bes(col, bes.view_of(), mut out),
+    }
+    true
+}
+
+priv fn send_chunk_batch_to_player(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    chunks: [xb_math.ChunkPos],
+) -> bool needs { xb_net.NetTransport } {
+    if chunks.is_empty() {
+        return true
+    }
+    srv.writer.clear()
+    xb_proto.ChunkBatchStart {}.encode(mut srv.writer)
+    if !send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_START) {
+        return false
+    }
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    let sent_chunks: i32 = 0
+    let send_ok = true
+    for i in 0..chunks.len() {
+        let pos = chunks[i]
+        let ckey = pos.pack_long()
+        if !srv.chunk_cache.is_empty() {
+            if srv.chunk_cache.get_view(ckey) is .Some(cp) {
+                if !send_raw_packet_counted(mut srv.tx_packets_total, mut srv.tx_window, conn_id, cp.view_of()) {
+                    send_ok = false
+                    break
+                }
+                sent_chunks += 1
+                continue
+            }
+        }
+        let encoded = encode_chunk_packet_into(srv, pos, mut buf)
+        if encoded {
+            let ok = send_raw_packet_counted(mut srv.tx_packets_total, mut srv.tx_window, conn_id, buf.view_of())
+            if ok && srv.tickets.ticket_count(pos) > 1u64 && srv.chunk_cache.len() < CHUNK_CACHE_MAX_ENTRIES {
+                srv.chunk_cache.insert(ckey, clone_byte_vec(buf.view_of()))
+            }
+            if !ok {
+                send_ok = false
+                break
+            }
+            sent_chunks += 1
+        }
+    }
+    srv.tx_buf = move buf
+    if !send_ok {
+        return false
+    }
+    srv.writer.clear()
+    xb_proto.ChunkBatchFinished { batch_size: sent_chunks }.encode(mut srv.writer)
+    let ok = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED)
+    if ok {
+        if sent_chunks > 0 {
+            chunk_batch_on_sent(mut srv, conn_id.raw, sent_chunks.cast_unsigned().to_u64())
+        }
+        tr_mark_scan_now(mut srv, conn_id.raw)
+    }
+    ok
+}
+
+/// Loads everything that comes from the vanilla data folder and never changes while running.
+pub fn load_static_data(mut srv: ServerState) needs { std.sys.Fs } {
+    if srv.config.vanilla_data_dir is .Some(vd_dir) {
+        if srv.item_registry is .Some(items) {
+            srv.recipes = xb_menu.RecipeBook.load_from_vanilla_data(vd_dir, items)
+        }
+        stage7_load_vanilla_data(mut srv.stage7, vd_dir)
+        tree_features_load_server(mut srv, vd_dir)
+    }
+    adv_build_tree(mut srv)
+}
+
+/// Shared persistence entry setup: loads vanilla data, then opens the configured
+/// `AnvilWorldStore` (`config.world_dir`), `level.dat`, and world-level data if present.
+priv fn open_world_persistence_prepare(
+    mut srv: ServerState,
+) -> Result<Option<bool>, str> needs { std.sys.Fs } {
+    if !srv.static_data_loaded {
+        load_static_data(mut srv)
+        srv.static_data_loaded = true
+    }
+    extra_on_world_open(mut srv)
+    access_ensure_loaded(mut srv)
+    let .Some(dir) = srv.config.world_dir else {
+        return .Ok(.None)
+    }
+    let store = try {
+        xb_anvil.AnvilWorldStore.open(dir)?
+    } catch {
+        err => return .Err("failed to open world dir '$dir': ${std.text.show(err)}"),
+    }
+    let ld_opt: Option<xb_anvil.LevelDat> = try {
+        store.load_level_dat()?
+    } catch {
+        err => return .Err("failed to read level.dat in '$dir': ${std.text.show(err)}"),
+    }
+    let loaded_level_dat = false
+    if ld_opt is .Some(ld) {
+        srv.initial_world_time = ld.time
+        srv.initial_day_time = ld.day_time
+        srv.stage7.world_time = xb_rules.WorldTime.new(ld.time, ld.day_time)
+        srv.uuid_salt = ld.time
+        if srv.stage9.enabled {
+            srv.spawn_x = ld.spawn_x.to_f64() + 0.5
+            srv.spawn_y = ld.spawn_y.to_f64()
+            srv.spawn_z = ld.spawn_z.to_f64() + 0.5
+        }
+        srv.level_dat = move ld
+        srv.stage8.loot_rng.world_seed = srv.level_dat.seed
+        loaded_level_dat = true
+    }
+    srv.anvil = .Some(move store)
+    persistence_load_world_data(mut srv)
+    .Ok(.Some(loaded_level_dat))
+}
+
+priv fn preload_spawn_chunks(
+    mut srv: ServerState,
+    loaded_level_dat: bool,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let vd = srv.config.clamped_view_distance().to_i32()
+    for cz in (-vd)..=vd {
+        for cx in (-vd)..=vd {
+            let cp = xb_math.ChunkPos.new(cx, cz)
+            let dls = ensure_chunk_loaded_internal(mut srv, cp)
+            for i in 0..dls.len() {
+                let dl = dls[i]
+                if dl.pos != cp {
+                    srv.tickets.mark_dirty(dl.pos)
+                    set_world_chunk_dirty(mut srv.world, dl.pos, true)
+                    let _ = srv.chunk_cache.remove(dl.pos.pack_long())
+                }
+            }
+        }
+    }
+    if srv.stage9.enabled && !loaded_level_dat {
+        if s9_resolve_spawn(srv.stage9) is .Some(sp) {
+            srv.spawn_x = sp.x.to_f64() + 0.5
+            srv.spawn_y = sp.y.to_f64()
+            srv.spawn_z = sp.z.to_f64() + 0.5
+            srv.level_dat.spawn_x = sp.x
+            srv.level_dat.spawn_y = sp.y
+            srv.level_dat.spawn_z = sp.z
+        }
+    }
+    .Ok(())
+}
+
+/// Opens the configured `AnvilWorldStore` (`config.world_dir`), loads `level.dat` if present,
+/// and preloads spawn chunks from disk (falling back to flat generation for missing chunks).
+pub fn open_world_persistence(mut srv: ServerState) -> Result<(), str> needs { std.sys.Fs } {
+    let prepared = open_world_persistence_prepare(mut srv)?
+    let .Some(loaded_level_dat) = prepared else {
+        return .Ok(())
+    }
+    preload_spawn_chunks(mut srv, loaded_level_dat)
+}
+
+/// Live persistence entry: runs the shared disk/level setup, lets Stage 9 prepare
+/// its parallel work, then preloads spawn chunks through the same row-major path
+/// for both persistent and memory-only vanilla servers.
+pub fn open_world_persistence_live(
+    mut srv: ServerState,
+) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let prepared = open_world_persistence_prepare(mut srv)?
+    let loaded_level_dat = match prepared {
+        .Some(v) => v,
+        .None => false,
+    }
+    s9_prepare_boot(mut srv)
+    preload_spawn_chunks(mut srv, loaded_level_dat)
+}
+
+priv fn flush_chunk_list_sync(
+    mut srv: ServerState,
+    positions: [xb_math.ChunkPos],
+) -> Result<u64, str> needs { std.sys.Fs } {
+    if positions.is_empty() {
+        return .Ok(0u64)
+    }
+    let anvil_held = std.mem.replace(mut srv.anvil, .None)
+    let .Some(store) = anvil_held else {
+        // Memory-only mode: mark flushed chunks clean so unticketed chunks can unload cleanly.
+        let cleared: u64 = 0u64
+        for i in 0..positions.len() {
+            let pos = positions[i]
+            if srv.tickets.begin_flush(pos) {
+                set_world_chunk_dirty(mut srv.world, pos, false)
+                srv.tickets.finish_flush(pos, true)
+                cleared += 1u64
+            }
+        }
+        return .Ok(cleared)
+    }
+
+    let entries: Vec<xb_anvil.SaveChunkInput> = Vec.with_capacity(positions.len())
+    for i in 0..positions.len() {
+        let pos = positions[i]
+        let key = pos.pack_long()
+        if persistence_is_unreadable(srv, .Overworld, pos) {
+            if srv.tickets.begin_flush(pos) {
+                if srv.world.chunks.remove(key) is .Some(col) {
+                    col.dirty = false
+                    srv.world.chunks.insert(key, move col)
+                }
+                srv.tickets.finish_flush(pos, true)
+            }
+            continue
+        }
+        if !srv.tickets.begin_flush(pos) {
+            continue
+        }
+        let .Some(col) = srv.world.chunks.remove(key) else {
+            srv.tickets.finish_flush(pos, true)
+            continue
+        }
+        let light_opt: Option<xb_world_core.ChunkLightData> = match srv.light.get_chunk_light(pos) {
+            .Some(ld) => .Some(clone_chunk_light_data(ld)),
+            .None => .None,
+        }
+        let (inhabited, unknown_be, extra_root) = match srv.chunk_meta.get_view(key) {
+            .Some(m) => (m.inhabited_time, clone_block_entities(m.block_entities.view_of()), xb_nbt.clone_compound(m.extra_root)),
+            .None => (0i64, Vec.new<xb_nbt.NbtCompound>(), xb_nbt.NbtCompound.new()),
+        }
+        let block_entities = stage6_export_chunk_block_entities(srv, pos, unknown_be.view_of())
+        let ts_u32: u32 = if srv.tick > 0 { srv.tick.to_u32() } else { 1u32 }
+        entries.push(xb_anvil.SaveChunkInput {
+            chunk: move col,
+            light: move light_opt,
+            inhabited_time: inhabited,
+            last_update: srv.initial_world_time + srv.tick.cast_signed(),
+            status: xb_anvil.DEFAULT_CHUNK_STATUS,
+            block_entities: move block_entities,
+            extra_root: move extra_root,
+            codec: 0u8,
+            timestamp: ts_u32,
+        })
+    }
+
+    let block_reg_view: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let save_res: Result<u64, str> = try {
+        let ts_now: u32 = if srv.tick > 0 { srv.tick.to_u32() } else { 1u32 }
+        let n = store.save_chunks_batch(entries.view_of(), block_reg_view, srv.biome_names.view_of(), ts_now)?
+        .Ok(n)
+    } catch {
+        err => .Err("failed to save chunks: ${std.text.show(err)}"),
+    }
+
+    let ok = save_res.is_ok()
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let pos = entry.chunk.pos
+        let col = move entry.chunk
+        col.dirty = !ok
+        srv.world.chunks.insert(pos.pack_long(), move col)
+        srv.tickets.finish_flush(pos, ok)
+        if ok {
+            anvil_region_cache_mark_present(mut srv.anvil_region_cache, pos)
+        }
+    }
+    srv.anvil = .Some(move store)
+    save_res
+}
+
+/// Flushes all dirty chunks and writes `level.dat` atomically to `srv.anvil`.
+pub fn save_all_world(mut srv: ServerState) -> Result<u64, str> needs { std.sys.Fs } {
+    if srv.anvil.is_none() {
+        return .Err("World persistence disabled")
+    }
+    cancel_save_work(mut srv)
+    persistence_flush_departed(mut srv)
+    let dirty = std.mem.replace(mut srv.dirty_flush_buf, [])
+    dirty.clear()
+    srv.tickets.collect_all_dirty(mut dirty)
+    let saved_res = flush_chunk_list_sync(mut srv, dirty.view_of())
+    dirty.clear()
+    srv.dirty_flush_buf = move dirty
+    let saved = match saved_res {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+
+    srv.level_dat.time = srv.stage7.world_time.world_age
+    srv.level_dat.day_time = srv.stage7.world_time.day_time
+    if srv.anvil is .Some(store) {
+        let ld_res: Result<(), str> = try {
+            store.save_level_dat(srv.level_dat)?
+            .Ok(())
+        } catch {
+            err => .Err("failed to write level.dat: ${std.text.show(err)}"),
+        }
+        if ld_res is .Err(e) {
+            return .Err(e)
+        }
+    }
+    let dim_saved = match persistence_save_dimension_chunks(mut srv) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    match persistence_save_entities(mut srv) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    match persistence_save_world_data(mut srv) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    match persistence_save_players(mut srv) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    .Ok(saved + dim_saved)
+}
+
+/// Gracefully flushes all dirty chunks and `level.dat` on server shutdown,
+/// and clears transient Stage 8 mob state.
+pub fn shutdown_world(mut srv: ServerState) needs { std.sys.Fs } {
+    if srv.anvil.is_some() {
+        match save_all_world(mut srv) {
+            .Ok(n) => srv.log_line("Saved $n dirty chunks on shutdown"),
+            .Err(e) => srv.log_line("World shutdown save error: $e"),
+        }
+    }
+    // Only after saving: this empties the live mob table.
+    stage8_shutdown(mut srv)
+}
+
+/// Mutates a block state in `srv.world`, runs incremental light propagation,
+/// broadcasts `PLAY_CB_LIGHT_UPDATE` (50) and diff-before-send `PLAY_CB_BLOCK_UPDATE` (9)
+/// or `PLAY_CB_SECTION_BLOCKS_UPDATE` (87) strictly to viewers of each affected chunk,
+/// and marks every modified or light-dirtied chunk dirty in `srv.tickets` and `srv.world`.
+pub fn set_block_and_propagate(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    new_state: u32,
+) -> bool needs { xb_net.NetTransport } {
+    let old_state = srv.world.get_block(pos)
+    if !srv.world.set_block_checked(pos, new_state) {
+        return false
+    }
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+
+    srv.light.on_block_changed(srv.world, pos, old_state, new_state)
+    let _ = srv.light.run_updates(srv.world)
+    let dirty_lights = srv.light.take_dirty_chunks()
+    for i in 0..dirty_lights.len() {
+        let dl = dirty_lights[i]
+        stage6_mark_chunk_dirty(mut srv, dl.pos)
+        send_light_update_to_viewers(mut srv, dl)
+    }
+
+    srv.block_mutation_epoch += 1u64
+    srv.stage6.block_updates_pending = true
+    true
+}
+
+priv fn handle_player_chunk_center_change(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    x: f64,
+    y: f64,
+    z: f64,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let pdim = stage10_player_dim(srv.stage10, conn_id.raw)
+    if pdim != .Overworld {
+        let center = xb_math.ChunkPos.new(floor_to_i32(x) >> 4, floor_to_i32(z) >> 4)
+        dim_move_center(mut srv, conn_id, pdim, center)
+        tr_mark_scan_now(mut srv, conn_id.raw)
+        return
+    }
+    let new_cpos = xb_math.BlockPos.new(floor_to_i32(x), floor_to_i32(y), floor_to_i32(z)).chunk_pos()
+    let entered = std.mem.replace(mut srv.stream_entered_buf, [])
+    let left_loaded = std.mem.replace(mut srv.stream_left_buf, [])
+    let left_pending = std.mem.replace(mut srv.stream_left_pending_buf, [])
+    entered.clear()
+    left_loaded.clear()
+    left_pending.clear()
+    let changed = srv.streamer.update_player_center_split(
+        conn_id.raw,
+        new_cpos,
+        mut entered,
+        mut left_loaded,
+        mut left_pending,
+    )
+    if changed {
+        if !left_loaded.is_empty() || !entered.is_empty() {
+            tr_mark_scan_now(mut srv, conn_id.raw)
+        }
+        srv.writer.clear()
+        xb_proto.SetChunkCacheCenter { x: new_cpos.x, z: new_cpos.z }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_CHUNK_CACHE_CENTER)
+
+        for i in 0..left_loaded.len() {
+            let lpos = left_loaded[i]
+            srv.writer.clear()
+            xb_proto.ForgetLevelChunk { pos: lpos }.encode(mut srv.writer)
+            let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_FORGET_LEVEL_CHUNK)
+            let _ = srv.tickets.remove_ticket(lpos, .PlayerView)
+            if srv.tickets.ticket_count(lpos) <= 1u64 {
+                let _ = srv.chunk_cache.remove(lpos.pack_long())
+            }
+        }
+        for i in 0..left_pending.len() {
+            let lpos = left_pending[i]
+            let _ = srv.tickets.remove_ticket(lpos, .PlayerView)
+            if srv.tickets.ticket_count(lpos) <= 1u64 {
+                let _ = srv.chunk_cache.remove(lpos.pack_long())
+            }
+        }
+        for i in 0..entered.len() {
+            let _ = srv.tickets.add_ticket(entered[i], .PlayerView, .None)
+        }
+
+        // Load and stream only the paced batch for this tick (avoids stalling on large jumps).
+        // In Stage 9 vanilla worldgen mode, defer generation to `flush_pending_chunk_streams`
+        // so movement/chat frames complete immediately without blocking on chunk generation.
+        if !srv.stage9.enabled {
+            chunk_batch_advance_for_tick(mut srv, conn_id.raw, srv.streamer.pending_send_len(conn_id.raw) > 0u64)
+            let budget = chunk_send_budget(srv, conn_id.raw)
+            if budget == 0u64 {
+                budget = chunk_batch_take_pre_ack_move_budget(mut srv, conn_id.raw)
+            }
+            if budget > 0u64 {
+                let to_send = std.mem.replace(mut srv.stream_send_buf, [])
+                to_send.clear()
+                srv.streamer.pop_send_batch(conn_id.raw, budget, mut to_send)
+                if !to_send.is_empty() {
+                    for j in 0..to_send.len() {
+                        ensure_chunk_loaded(mut srv, to_send[j])
+                    }
+                    let _ = send_chunk_batch_to_player(mut srv, conn_id, to_send.view_of())
+                }
+                to_send.clear()
+                srv.stream_send_buf = move to_send
+            }
+        }
+    }
+    entered.clear()
+    left_loaded.clear()
+    left_pending.clear()
+    srv.stream_entered_buf = move entered
+    srv.stream_left_buf = move left_loaded
+    srv.stream_left_pending_buf = move left_pending
+}
+
+/// Chunk radius from a client's settings, never below 2.
+priv fn requested_view_distance(info: xb_proto.ClientInformation) -> u8 {
+    if info.view_distance < 2i8 { 2u8 } else { info.view_distance.to_u8() }
+}
+
+/// Chunk radius a player gets: what the client asked for, up to the server's limit.
+pub fn player_view_distance(srv: ServerState, s: Session) -> u8 {
+    let limit = srv.config.clamped_view_distance()
+    if s.client_view_distance == 0u8 || s.client_view_distance > limit { limit } else { s.client_view_distance }
+}
+
+/// Restarts the chunk stream of players who changed their render distance.
+priv fn apply_view_changes(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    if srv.pending_view_changes.is_empty() {
+        return
+    }
+    let changed = std.mem.replace(mut srv.pending_view_changes, [])
+    for i in 0..changed.len() {
+        if srv.sessions.get_view(changed[i]) is .Some(s) {
+            let x = s.x
+            let z = s.z
+            let dim = stage10_player_dim(srv.stage10, changed[i])
+            chunk_batch_reset_window(mut srv, changed[i])
+            s10_send_dim_chunks(mut srv, xb_net.ConnId { raw: changed[i] }, dim, x, z)
+            tr_mark_scan_now(mut srv, changed[i])
+        }
+    }
+}
+
+priv fn flush_pending_chunk_streams(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    apply_view_changes(mut srv)
+    dim_flush_streams(mut srv)
+    if srv.stage9.enabled {
+        chunk_batch_advance_overworld_players(mut srv)
+        s9_flush_pending_chunk_streams(mut srv)
+        return
+    }
+    let has_pending = false
+    let pview = srv.play_conns.items_view()
+    for i in 0..pview.len() {
+        let cid = pview[i]
+        if stage10_player_dim(srv.stage10, cid) != .Overworld {
+            continue
+        }
+        if srv.streamer.pending_send_len(cid) > 0u64 {
+            has_pending = true
+            break
+        }
+    }
+    if !has_pending {
+        return
+    }
+    let ids = std.mem.replace(mut srv.play_cids_buf, [])
+    fill_play_conns_buf(srv.play_conns, mut ids)
+    let to_send = std.mem.replace(mut srv.stream_send_buf, [])
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if stage10_player_dim(srv.stage10, cid) != .Overworld {
+            continue
+        }
+        if srv.streamer.pending_send_len(cid) == 0u64 {
+            continue
+        }
+        chunk_batch_advance_for_tick(mut srv, cid, true)
+        let budget = chunk_send_budget(srv, cid)
+        if budget == 0u64 {
+            continue
+        }
+        to_send.clear()
+        srv.streamer.pop_send_batch(cid, budget, mut to_send)
+        if !to_send.is_empty() {
+            for j in 0..to_send.len() {
+                ensure_chunk_loaded(mut srv, to_send[j])
+            }
+            let _ = send_chunk_batch_to_player(mut srv, xb_net.ConnId { raw: cid }, to_send.view_of())
+        }
+    }
+    ids.clear()
+    srv.play_cids_buf = move ids
+    to_send.clear()
+    srv.stream_send_buf = move to_send
+}
+
+priv fn spawn_gcd(a: i64, b: i64) -> i64 {
+    let x = a
+    let y = b
+    while y != 0i64 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+/// Feet Y of a valid standable column (solid top below two air blocks, no fluid).
+priv fn spawn_column_feet(srv: ServerState, bx: i32, bz: i32) -> Option<i32> {
+    let min_y = srv.light.min_y()
+    let max_y = srv.light.max_y()
+    if max_y - min_y < 3i32 {
+        return .None
+    }
+    let y = max_y - 1i32
+    while y > min_y {
+        let state = srv.world.get_block(xb_math.BlockPos.new(bx, y, bz))
+        let meta = srv.stage6.blocks.meta(state)
+        if meta.liquid {
+            return .None
+        }
+        if meta.solid_support && !meta.is_air {
+            let s1 = srv.world.get_block(xb_math.BlockPos.new(bx, y + 1, bz))
+            let s2 = srv.world.get_block(xb_math.BlockPos.new(bx, y + 2, bz))
+            let m1 = srv.stage6.blocks.meta(s1)
+            let m2 = srv.stage6.blocks.meta(s2)
+            let ok1 = !m1.liquid && !m1.solid_support && (m1.is_air || m1.replaceable)
+            let ok2 = !m2.liquid && !m2.solid_support && (m2.is_air || m2.replaceable)
+            if ok1 && ok2 {
+                return .Some(y + 1i32)
+            }
+            return .None
+        }
+        y -= 1i32
+    }
+    .None
+}
+
+/// Shared world spawn or a random valid column within `respawn_radius` for Survival/Creative.
+pub fn default_player_spawn_pos(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    gm: xb_player.GameMode,
+) -> (f64, f64, f64) {
+    let ex = srv.spawn_x
+    let ey = srv.spawn_y
+    let ez = srv.spawn_z
+    if dim != .Overworld || gm == .Adventure || gm == .Spectator {
+        return (ex, ey, ez)
+    }
+    let r = srv.stage7.gamerules.spawn_radius
+    if r <= 0 {
+        return (ex, ey, ez)
+    }
+    let sx = floor_to_i32(ex)
+    let sz = floor_to_i32(ez)
+    let x0 = sx - r
+    let x1 = sx + r
+    let z0 = sz - r
+    let z1 = sz + r
+    if x0 > x1 || z0 > z1 {
+        return (ex, ey, ez)
+    }
+    let w = (x1 - x0 + 1i32).to_i64()
+    let h = (z1 - z0 + 1i32).to_i64()
+    let total = w * h
+    if total <= 0i64 {
+        return (ex, ey, ez)
+    }
+    let total_i = if total > 2147483000i64 { 2147483000i64 } else { total }
+    let start = srv.stage8.rng.next_int_bounded(total_i.to_i32()).to_i64()
+    let step: i64 = 0i64
+    if total > 1i64 {
+        step = srv.stage8.rng.next_int_bounded((total_i - 1i64).to_i32()).to_i64() + 1i64
+        let guard = 0u32
+        while spawn_gcd(step, total) != 1i64 && guard < 64u32 {
+            step += 1i64
+            if step >= total_i { step = 1i64 }
+            guard += 1u32
+        }
+        if spawn_gcd(step, total) != 1i64 {
+            step = 1i64
+        }
+    }
+    let idx = start % total
+    let guard = 0i64
+    while guard < total {
+        let col = idx % w
+        let row = idx / w
+        let bx = x0 + col.to_i32()
+        let bz = z0 + row.to_i32()
+        if spawn_column_feet(srv, bx, bz) is .Some(fy) {
+            return (bx.to_f64() + 0.5, fy.to_f64(), bz.to_f64() + 0.5)
+        }
+        if total <= 1i64 {
+            break
+        }
+        idx = (idx + step) % total
+        guard += 1i64
+    }
+    (ex, ey, ez)
+}
+
+priv fn net_err_label(err: xb_net.NetError) -> str {
+    match err {
+        .Io(_) => "io error",
+        .InvalidConn => "invalid conn",
+        .FrameTooLarge => "frame too large",
+        .DecompressFailed => "decompress failed",
+        .OutboxFull => "outbox full",
+        .BindFailed(msg) => "bind failed: $msg",
+    }
+}
+
+priv fn drain_net_events(
+    mut srv: ServerState,
+    timeout_ns: Option<u64>,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    srv.events_buf.clear()
+    let _ = try {
+        xb_net.NetTransport.poll_events(timeout_ns, mut srv.events_buf)?
+    } catch {
+        err => {
+            srv.log_line("poll error: ${net_err_label(err)}")
+            0u64
+        },
+    }
+    let events = std.mem.replace(mut srv.events_buf, [])
+    for i in 0..events.len() {
+        match events[i] {
+            .Connected { id, peer } => {
+                srv.sessions.insert(id.raw, Session.new(id, peer))
+            },
+            .Frame { id, payload } => {
+                // Whatever the packet touches is in its player's dimension.
+                let _ = dim_enter(mut srv, stage10_player_dim(srv.stage10, id.raw))
+                handle_frame(mut srv, id, payload.view_of())
+                dim_leave(mut srv)
+            },
+            .Disconnected { id, reason: _ } => {
+                remove_session(mut srv, id.raw)
+            },
+        }
+    }
+    srv.events_buf = move events
+}
+
+/// Polls and processes network events without advancing `srv.tick` (used inside a 50ms tick
+/// window on the live loop for sub-5ms packet latency while keeping strict 20 TPS tick cadence).
+pub fn process_io_once(
+    mut srv: ServerState,
+    timeout_ns: Option<u64>,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    drain_net_events(mut srv, timeout_ns)
+}
+
+priv fn run_keepalives(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    // Normally no connection is due. Avoid copying all IDs and moving every
+    // Session through the map on every tick just to read two timestamps.
+    let due = std.mem.replace(mut srv.keepalive_due_buf, [])
+    due.clear()
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        let .Some(s) = srv.sessions.get_view(ids[i]) else { continue }
+        let ready = match s.pending_keepalive_id {
+            .Some(_) => (srv.tick - s.pending_keepalive_tick) >= KEEPALIVE_TIMEOUT_TICKS,
+            .None => (srv.tick - s.last_keepalive_sent_tick) >= KEEPALIVE_INTERVAL_TICKS,
+        }
+        if ready { due.push(ids[i]) }
+    }
+    for i in 0..due.len() {
+        let cid = due[i]
+        let .Some(s) = srv.sessions.remove(cid) else { continue }
+        if s.pending_keepalive_id.is_some() {
+            xb_net.NetTransport.disconnect(s.conn_id, "Timed out")
+            srv.sessions.insert(cid, move s)
+            remove_session(mut srv, cid)
+            continue
+        }
+        let ka_id = srv.next_keepalive_id
+        srv.next_keepalive_id += 1
+        s.pending_keepalive_id = .Some(ka_id)
+        s.pending_keepalive_tick = srv.tick
+        s.last_keepalive_sent_tick = srv.tick
+        srv.writer.clear()
+        xb_proto.PlayKeepAlive { id: ka_id }.encode(mut srv.writer)
+        let ok = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_KEEP_ALIVE)
+        if !ok {
+            xb_net.NetTransport.disconnect(s.conn_id, "keepalive send failed")
+        }
+        srv.sessions.insert(cid, move s)
+        if !ok { remove_session(mut srv, cid) }
+    }
+    due.clear()
+    srv.keepalive_due_buf = move due
+}
+
+priv fn resolve_block_state_arg(srv: ServerState, arg: str) -> Option<u32> {
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(arg)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    if parsed is .Some(n) {
+        return .Some(n.to_u32())
+    }
+    let normalized = if arg.contains(":") { arg.clone() } else { "minecraft:$arg" }
+    if srv.block_registry is .Some(reg) {
+        if reg.default_state_id(normalized) is .Some(sid) {
+            return .Some(sid)
+        }
+    }
+    if normalized == "minecraft:air" {
+        .Some(0u32)
+    } else if normalized == "minecraft:bedrock" {
+        .Some(DEFAULT_BEDROCK_STATE_ID)
+    } else if normalized == "minecraft:stone" {
+        .Some(DEFAULT_STONE_STATE_ID)
+    } else if normalized == "minecraft:grass_block" {
+        .Some(DEFAULT_GRASS_STATE_ID)
+    } else if normalized == "minecraft:dirt" {
+        .Some(DEFAULT_DIRT_STATE_ID)
+    } else if normalized == "minecraft:torch" {
+        .Some(DEFAULT_TORCH_STATE_ID)
+    } else if normalized == "minecraft:glowstone" {
+        .Some(DEFAULT_GLOWSTONE_STATE_ID)
+    } else {
+        .None
+    }
+}
+
+priv fn format_block_name_suffix(srv: ServerState, state_id: u32) -> str {
+    if srv.block_registry is .Some(reg) {
+        if reg.format_state(state_id) is .Some(s) {
+            return " $s"
+        }
+    }
+    ""
+}
+
+priv fn parse_i32_arg(s: str) -> Option<i32> {
+    try {
+        .Some(std.num.parse_i64(s)?.to_i32())
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+/// Runs one server tick: polls transport events, flushes chunk streaming & ticket unloads,
+/// handles keepalives, dispatches plugin ticks, advances `srv.tick`, and refreshes packet counters.
+pub fn step_tick(
+    mut srv: ServerState,
+    timeout_ns: Option<u64>,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    ops_on_tick_start(mut srv)
+    drain_net_events(mut srv, timeout_ns)
+    persistence_flush_departed(mut srv)
+    flush_pending_chunk_streams(mut srv)
+    let dirty_to_flush = std.mem.replace(mut srv.dirty_flush_buf, [])
+    let ready_to_unload = std.mem.replace(mut srv.unload_ready_buf, [])
+    dirty_to_flush.clear()
+    ready_to_unload.clear()
+    srv.tickets.tick_unload_candidates(srv.tick, UNLOAD_GRACE_TICKS, mut dirty_to_flush, mut ready_to_unload)
+    if !dirty_to_flush.is_empty() {
+        // The remainder stays LoadedDirty and is offered again next tick.
+        // Explicit save-all and shutdown flushes are not rate limited.
+        if srv.config.max_auto_save_chunks_per_tick is .Some(limit) {
+            if dirty_to_flush.len() > limit {
+                dirty_to_flush.truncate(limit)
+            }
+        }
+        if flush_chunk_list(mut srv, dirty_to_flush.view_of()) is .Err(e) {
+            srv.log_line("chunk auto-flush error: $e")
+        }
+    }
+    if !ready_to_unload.is_empty() {
+        let unloaded = std.mem.replace(mut srv.unloaded_buf, [])
+        unloaded.clear()
+        let has_anvil = srv.anvil.is_some()
+        for i in 0..ready_to_unload.len() {
+            let upos = ready_to_unload[i]
+            if s10_dim_chunk_ticketed(srv, .Overworld, upos.pack_long()) {
+                continue
+            }
+            if srv.tickets.complete_unload(upos) {
+                unloaded.push(upos.pack_long())
+                if has_anvil {
+                    anvil_region_cache_mark_present(mut srv.anvil_region_cache, upos)
+                }
+                persistence_stash_chunk_memory(mut srv, .Overworld, upos)
+                let _ = srv.world.unload_chunk(upos)
+                srv.light.unload_chunk(upos)
+                stage6_unload_chunk(mut srv, upos)
+                let _ = srv.chunk_cache.remove(upos.pack_long())
+                let _ = srv.chunk_meta.remove(upos.pack_long())
+                if srv.stage9.enabled {
+                    let _ = srv.stage9.chunk_meta.remove(upos.pack_long())
+                }
+            }
+        }
+        if !unloaded.is_empty() {
+            srv.block_mutation_epoch += 1u64
+            persistence_suspend_chunk_entities(mut srv, 0u8, unloaded.view_of())
+        }
+        unloaded.clear()
+        srv.unloaded_buf = move unloaded
+    }
+    dirty_to_flush.clear()
+    ready_to_unload.clear()
+    srv.dirty_flush_buf = move dirty_to_flush
+    srv.unload_ready_buf = move ready_to_unload
+
+    run_keepalives(mut srv)
+    let sprinting = srv.stage7.tick_ctrl.is_sprinting()
+    if sprinting {
+        srv.stage7.sprint_ticks_run += 1u32
+    } else {
+        s7_finish_sprint(mut srv)
+    }
+    if !srv.stage7.tick_ctrl.should_step_world_tick() {
+        // A frozen world still ticks its players.
+        s8_tick_player_timers(mut srv)
+        tick_open_containers(mut srv)
+        tick_players(mut srv)
+        adv_tick_players(mut srv)
+    } else {
+        // Game time advances first: everything in this tick sees the new time.
+        srv.tick += 1
+        step_stage6_tick(mut srv)
+        step_other_dimensions(mut srv)
+        tick_open_containers(mut srv)
+        step_stage7_world_tick(mut srv)
+        step_stage8_tick(mut srv)
+        step_stage10_tick(mut srv)
+        s6_bell_apply_glow(mut srv)
+        plugin_check_pending_consumables(mut srv)
+        tick_pvp_entities(mut srv)
+        blast_flush_motion(mut srv)
+        adv_tick_players(mut srv)
+        flush_pending_plugin_events(mut srv)
+        dispatch_plugin_tick(mut srv)
+        dispatch_native_tick(mut srv)
+        flush_pending_console_cmds(mut srv)
+        if (srv.tick % 20) == 0 {
+            srv.rx_packets_sec = srv.rx_window
+            srv.tx_packets_sec = srv.tx_window
+            srv.rx_window = 0
+            srv.tx_window = 0
+            let time_cids = std.mem.replace(mut srv.play_cids_buf, [])
+            fill_play_conns_buf(srv.play_conns, mut time_cids)
+            for i in 0..time_cids.len() {
+                let _ = send_set_time(
+                    mut srv,
+                    xb_net.ConnId { raw: time_cids[i] },
+                    srv.stage7.world_time.world_age,
+                    srv.stage7.world_time.day_time,
+                    srv.hot_plugins.world_gamerule_bool(srv.hot_plugins.player_world_of(time_cids[i]), "doDaylightCycle", srv.stage7.gamerules.do_daylight_cycle),
+                )
+            }
+            time_cids.clear()
+            srv.play_cids_buf = move time_cids
+        }
+    }
+    player_criteria_tick(mut srv)
+    if srv.stage6.block_updates_pending {
+        srv.block_mutation_epoch += 1u64
+    }
+    stage6_flush_block_updates(mut srv)
+    stage6_flush_be_broadcasts(mut srv)
+    if srv.stage7.scoreboard.revision != srv.stage7.sb_flushed_rev {
+        sb_flush(mut srv)
+    }
+    extra_tick(mut srv)
+    adv_sync_tick(mut srv)
+    pump_http_egress(mut srv)
+    ops_on_tick_end(mut srv)
+}
+
+/// Executes a single RCON command against `srv`.
+/// Returns `(reply_text, should_stop)`.
+pub fn handle_rcon_command(
+    mut srv: ServerState,
+    cmd: str,
+) -> (str, bool) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    // Commands name their dimension themselves.
+    let resume = dim_suspend(mut srv)
+    let reply = handle_rcon_command_inner(mut srv, cmd)
+    stage6_flush_block_updates(mut srv)
+    dim_resume(mut srv, resume)
+    reply
+}
+
+priv fn handle_rcon_command_inner(
+    mut srv: ServerState,
+    cmd: str,
+) -> (str, bool) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let trimmed = cmd.trim()
+    if trimmed.is_empty() {
+        return ("", false)
+    }
+    if handle_plugin_rcon_command(mut srv, trimmed) is .Some(reply) {
+        flush_pending_plugin_events(mut srv)
+        flush_pending_console_cmds(mut srv)
+        return (reply, false)
+    }
+    let (nat_handled, nat_reply) = dispatch_native_command(mut srv, .None, trimmed)
+    if nat_handled {
+        flush_pending_plugin_events(mut srv)
+        flush_pending_console_cmds(mut srv)
+        return (nat_reply, srv.should_stop)
+    }
+    if handle_pvp_rcon_command(mut srv, trimmed) is .Some(reply) {
+        flush_pending_plugin_events(mut srv)
+        flush_pending_console_cmds(mut srv)
+        return (reply, false)
+    }
+    if handle_stage6_rcon_command(mut srv, trimmed) is .Some(reply) {
+        return (reply, false)
+    }
+    if handle_stage8_rcon_command(mut srv, trimmed) is .Some(reply) {
+        return (reply, false)
+    }
+    if handle_stage9_rcon_command(mut srv, trimmed) is .Some(reply) {
+        return (reply, false)
+    }
+    if handle_stage10_rcon_command(mut srv, trimmed) is .Some(reply) {
+        return (reply, false)
+    }
+    if handle_ops_rcon_command(mut srv, trimmed) is .Some(r) {
+        return r
+    }
+    if trimmed == "xchunks" {
+        let reply = "Loaded chunks=${srv.world.chunk_count()} dirty=${srv.tickets.dirty_count()} tickets=${srv.tickets.total_tickets()} pending_flushes=${srv.tickets.flushing_count()}"
+        return (reply, false)
+    }
+    if trimmed == "xsetblock" || trimmed.starts_with("xsetblock ") {
+        let toks = split_ws_tokens(trimmed)
+        if toks.len() != 5 {
+            return ("Usage: xsetblock <x> <y> <z> <state_or_name>", false)
+        }
+        let .Some(bx) = parse_i32_arg(toks[1]) else { return ("Invalid x: ${toks[1]}", false) }
+        let .Some(by) = parse_i32_arg(toks[2]) else { return ("Invalid y: ${toks[2]}", false) }
+        let .Some(bz) = parse_i32_arg(toks[3]) else { return ("Invalid z: ${toks[3]}", false) }
+        let .Some(state_id) = resolve_block_state_arg(srv, toks[4]) else {
+            return ("Unknown block state: ${toks[4]}", false)
+        }
+        if by < srv.light.min_y() || by >= srv.light.max_y() {
+            return ("Error: y=$by out of world bounds [${srv.light.min_y()}..${srv.light.max_y()})", false)
+        }
+        let pos = xb_math.BlockPos.new(bx, by, bz)
+        ensure_chunk_loaded(mut srv, pos.chunk_pos())
+        let _ = set_block_and_propagate(mut srv, pos, state_id)
+        return ("Set ($bx,$by,$bz) -> state=$state_id", false)
+    }
+    if trimmed == "xgetblock" || trimmed.starts_with("xgetblock ") {
+        let toks = split_ws_tokens(trimmed)
+        if toks.len() != 4 {
+            return ("Usage: xgetblock <x> <y> <z>", false)
+        }
+        let .Some(bx) = parse_i32_arg(toks[1]) else { return ("Invalid x: ${toks[1]}", false) }
+        let .Some(by) = parse_i32_arg(toks[2]) else { return ("Invalid y: ${toks[2]}", false) }
+        let .Some(bz) = parse_i32_arg(toks[3]) else { return ("Invalid z: ${toks[3]}", false) }
+        let pos = xb_math.BlockPos.new(bx, by, bz)
+        ensure_chunk_loaded(mut srv, pos.chunk_pos())
+        let state_id = srv.world.get_block(pos)
+        let suffix = format_block_name_suffix(srv, state_id)
+        return ("Block ($bx,$by,$bz) = state=$state_id$suffix", false)
+    }
+    if trimmed == "xlight" || trimmed.starts_with("xlight ") {
+        let toks = split_ws_tokens(trimmed)
+        if toks.len() != 4 {
+            return ("Usage: xlight <x> <y> <z>", false)
+        }
+        let .Some(bx) = parse_i32_arg(toks[1]) else { return ("Invalid x: ${toks[1]}", false) }
+        let .Some(by) = parse_i32_arg(toks[2]) else { return ("Invalid y: ${toks[2]}", false) }
+        let .Some(bz) = parse_i32_arg(toks[3]) else { return ("Invalid z: ${toks[3]}", false) }
+        let pos = xb_math.BlockPos.new(bx, by, bz)
+        ensure_chunk_loaded(mut srv, pos.chunk_pos())
+        let sky = srv.light.sky_light_at(pos)
+        let blk = srv.light.block_light_at(pos)
+        return ("Light ($bx,$by,$bz) sky=$sky block=$blk", false)
+    }
+    if trimmed == "status" {
+        return (xb_tui.render_status_line(srv.metrics_snapshot()), false)
+    }
+    if trimmed == "xlogs" {
+        let out: Vec<str> = Vec.with_capacity(srv.logs.len())
+        for i in 0..srv.logs.len() {
+            if srv.logs.get(i) is .Some(line) {
+                out.push(line)
+            }
+        }
+        return (std.text.join(out, "\n"), false)
+    }
+    access_set_in_rcon(mut srv, true)
+    let (reply, stop) = execute_command_line(
+        mut srv,
+        xb_net.ConnId { raw: 0u64 },
+        "Server",
+        0.0,
+        srv.spawn_y,
+        0.0,
+        0.0f32,
+        0.0f32,
+        trimmed,
+        true,
+        false,
+    )
+    access_set_in_rcon(mut srv, false)
+    flush_pending_plugin_events(mut srv)
+    flush_pending_console_cmds(mut srv)
+    (reply, stop)
+}
+
+priv fn plugin_apply_craft_override(
+    mut srv: ServerState,
+    conn_raw: u64,
+    container_id: i32,
+    orig_item_id: u32,
+    orig_count: i64,
+    override_spec: str,
+) needs { xb_net.NetTransport } {
+    let trimmed = override_spec.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let fields = trimmed.split(":")
+    let n = fields.len()
+    let target_name = ""
+    let target_count: u8 = if orig_count <= 0i64 { 1u8 } else if orig_count > 64i64 { 64u8 } else { orig_count.to_u8() }
+    if n == 1u64 {
+        target_name = fields[0].trim()
+    } else if n == 2u64 {
+        match parse_u64_safe(fields[1].trim()) {
+            .Some(c) => {
+                target_name = fields[0].trim()
+                target_count = if c == 0u64 { 1u8 } else if c > 64u64 { 64u8 } else { c.to_u8() }
+            },
+            .None => {
+                target_name = trimmed
+            },
+        }
+    } else {
+        target_name = "${fields[0].trim()}:${fields[1].trim()}"
+        if parse_u64_safe(fields[n - 1u64].trim()) is .Some(c) {
+            target_count = if c == 0u64 { 1u8 } else if c > 64u64 { 64u8 } else { c.to_u8() }
+        }
+    }
+    let .Some(new_st) = new_item_stack_by_name(srv, target_name, target_count) else { return }
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    let rem_to_strip: u8 = if orig_count <= 0i64 { 1u8 } else if orig_count > 64i64 { 64u8 } else { orig_count.to_u8() }
+    let stripped_from_cursor = false
+    if !xb_menu.is_empty(s.inventory.cursor) && s.inventory.cursor.item_id == orig_item_id {
+        let take = if s.inventory.cursor.count < rem_to_strip { s.inventory.cursor.count } else { rem_to_strip }
+        s.inventory.cursor.count -= take
+        if s.inventory.cursor.count == 0u8 {
+            xb_menu.clear_stack(mut s.inventory.cursor)
+        }
+        rem_to_strip -= take
+        stripped_from_cursor = true
+    }
+    if rem_to_strip > 0u8 {
+        for si in 9u64..45u64 {
+            if rem_to_strip == 0u8 { break }
+            if !xb_menu.is_empty(s.inventory.slots[si]) && s.inventory.slots[si].item_id == orig_item_id {
+                let take = if s.inventory.slots[si].count < rem_to_strip { s.inventory.slots[si].count } else { rem_to_strip }
+                s.inventory.slots[si].count -= take
+                if s.inventory.slots[si].count == 0u8 {
+                    xb_menu.clear_stack(mut s.inventory.slots[si])
+                }
+                rem_to_strip -= take
+            }
+        }
+    }
+    if stripped_from_cursor && xb_menu.is_empty(s.inventory.cursor) {
+        s.inventory.cursor = new_st
+    } else {
+        let ov = xb_menu.give_item(mut s.inventory, move new_st)
+        if !xb_menu.is_empty(ov) {
+            let _ = throw_item(mut srv, s, move ov)
+        }
+    }
+    let _ = xb_menu.bump_state(mut s.inventory)
+    if container_id == 0i32 {
+        let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+    } else {
+        let _ = wi_send_open_content(mut srv, mut s)
+    }
+    let _ = send_set_cursor_item(mut srv, s.conn_id, s.inventory.cursor)
+    srv.sessions.insert(conn_raw, move s)
+}
+
+priv fn plugin_check_pending_consumables(
+    mut srv: ServerState,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.hot_plugins.is_empty() {
+        return
+    }
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        let check_item_id: u32 = 0u32
+        let check_item_name = ""
+        let check_count: i64 = 0i64
+        let check_slot: u64 = 0u64
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if !s.vitals.dead && s.is_using_item && s.use_item_total_ticks <= 100 && s.use_item_ticks_remaining <= 1 {
+                let expected_slot = if s.use_item_hand == 1 {
+                    xb_menu.SLOT_OFFHAND
+                } else {
+                    xb_menu.selected_slot_index(s.inventory)
+                }
+                if expected_slot < s.inventory.slots.len() {
+                    let st = s.inventory.slots[expected_slot]
+                    if !xb_menu.is_empty(st) && consumable_of(srv, st).is_some() {
+                        check_item_id = st.item_id
+                        check_item_name = item_name_by_id(srv, st.item_id)
+                        check_count = st.count.to_i64()
+                        check_slot = expected_slot
+                    }
+                }
+            }
+        }
+        if check_item_id != 0u32 {
+            let dec = dispatch_plugin_item_consume(
+                mut srv,
+                cid,
+                check_item_id,
+                check_item_name,
+                check_count,
+            )
+            if dec is .Cancel { .. } {
+                if srv.sessions.remove(cid) is .Some(cs) {
+                    cs.is_using_item = false
+                    cs.shield_blocking = false
+                    cs.use_item_ticks_remaining = 0
+                    cs.use_item_elapsed = 0
+                    sync_session_to_entity_table(mut srv, cs)
+                    flush_player_metadata_if_dirty(mut srv, mut cs)
+                    let cur_st = xb_menu.clone_stack(cs.inventory.slots[check_slot])
+                    let _ = send_container_slot(mut srv, cs.conn_id, cs.inventory.state_id, check_slot.to_i16(), cur_st)
+                    srv.sessions.insert(cid, move cs)
+                }
+            }
+        }
+    }
+}
+
+// Begin at the configuration boundary so these tests exercise the real
+// join batch and tick clock without depending on the separate DST test batch.
+priv fn chunk_pacing_join(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    name: str,
+) -> xb_net.ConnId needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let id = xb_net.client_connect(hub, "127.0.0.1:45000")
+    process_io_once(mut srv, .Some(0u64))
+    let s = Session.new(id, "127.0.0.1:45000")
+    s.uuid = xb_proto.Uuid.offline_player(name)
+    s.name = name.clone()
+    s.phase = .Configuration
+    s.config_sent_finish = true
+    srv.sessions.insert(id.raw, move s)
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.CONFIG_SB_FINISH_CONFIGURATION)
+    xb_net.client_send_raw_frame(hub, id, w.view_of())
+    step_tick(mut srv, .Some(0u64))
+    id
+}
+
+priv fn chunk_pacing_drain(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+) -> Vec<i32> {
+    let ids: Vec<i32> = []
+    loop {
+        let .Some(frame) = xb_net.client_recv_frame(hub, id) else { break }
+        let r = xb_proto.PacketReader.new(frame.view_of())
+        let pid = (try r.read_varint()).ok() ?? -1i32
+        ids.push(pid)
+    }
+    ids
+}
+
+priv fn chunk_pacing_count_pkt(ids: [i32], want: i32) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..ids.len() {
+        if ids[i] == want {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn chunk_pacing_send_ack(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    desired: f32,
+) {
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_CHUNK_BATCH_RECEIVED)
+    xb_proto.ChunkBatchReceived { desired_chunks_per_tick: desired }.encode(mut w)
+    xb_net.client_send_raw_frame(hub, id, w.view_of())
+}
+
+priv fn chunk_pacing_send_move(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    x: f64,
+    y: f64,
+    z: f64,
+) {
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_MOVE_PLAYER_POS)
+    xb_proto.MovePlayerPos {
+        x,
+        y,
+        z,
+        on_ground: true,
+        horizontal_collision: false,
+    }.encode(mut w)
+    xb_net.client_send_raw_frame(hub, id, w.view_of())
+}
+
+test "Paper chunk controls defer dirty writes and reject moves into missing terrain" {
+    let cfg = ServerConfig.default()
+    cfg.view_distance = 1u8
+    cfg.gamemode = 1u8
+    cfg.compression_threshold = -1
+    cfg.prevent_unloaded_moves = true
+    cfg.max_auto_save_chunks_per_tick = .Some(1u64)
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let id = chunk_pacing_join(mut srv, hub, "Walker")
+        let _ = chunk_pacing_drain(hub, id)
+        let missing = xb_math.ChunkPos.new(-3, 0)
+        chunk_pacing_send_move(hub, id, -32.5, -60.0, 0.5)
+        process_io_once(mut srv, .Some(0u64))
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, id).view_of(), xb_proto.PLAY_CB_PLAYER_POSITION) == 1u64
+        assert !srv.world.contains_chunk(missing)
+        if srv.sessions.get_view(id.raw) is .Some(sess) {
+            assert sess.x != -32.5
+        } else {
+            assert false
+        }
+        let other = xb_math.ChunkPos.new(-4, 0)
+        let _ = srv.world.get_or_generate_flat(missing, srv.flat_spec)
+        let _ = srv.world.get_or_generate_flat(other, srv.flat_spec)
+        srv.tickets.mark_loaded(missing, true)
+        srv.tickets.mark_loaded(other, true)
+        step_tick(mut srv, .Some(0u64))
+        assert (srv.tickets.phase_of(missing) == .LoadedDirty) != (srv.tickets.phase_of(other) == .LoadedDirty)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.tickets.phase_of(missing) == .LoadedClean
+        assert srv.tickets.phase_of(other) == .LoadedClean
+        chunk_pacing_send_move(hub, id, -32.5, -60.0, 0.5)
+        process_io_once(mut srv, .Some(0u64))
+        if srv.sessions.get_view(id.raw) is .Some(sess) {
+            assert sess.x == -32.5
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "chunk batch initial handshake gates until ack or stall recovery" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = chunk_pacing_join(mut srv, hub, "Alice")
+        let bob = chunk_pacing_join(mut srv, hub, "Bob")
+        let _ = chunk_pacing_drain(hub, alice)
+        let _ = chunk_pacing_drain(hub, bob)
+
+        let entered: Vec<xb_math.ChunkPos> = []
+        srv.streamer.add_player(alice.raw, xb_math.ChunkPos.new(0, 0), 4u8, mut entered)
+        assert chunk_send_budget(srv, alice.raw) == 0u64
+
+        // Run 199 gated ticks with pending chunks for Alice and none for Bob.
+        for _ in 0..(CHUNK_ACK_STALL_TICKS - 1u32) {
+            step_tick(mut srv, .Some(0u64))
+            let a_frames = chunk_pacing_drain(hub, alice)
+            assert chunk_pacing_count_pkt(a_frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 0u64
+            assert chunk_pacing_count_pkt(a_frames.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED) == 0u64
+        }
+
+        // Bob was idle with empty pending_send, so adding pending chunks now must still be gated.
+        entered.clear()
+        srv.streamer.add_player(bob.raw, xb_math.ChunkPos.new(0, 0), 4u8, mut entered)
+        assert chunk_send_budget(srv, bob.raw) == 0u64
+
+        // Tick 200 triggers stall recovery for Alice only and re-gates her at 1 unacked batch.
+        step_tick(mut srv, .Some(0u64))
+        let rec_frames = chunk_pacing_drain(hub, alice)
+        let b_frames = chunk_pacing_drain(hub, bob)
+        assert chunk_pacing_count_pkt(rec_frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) >= 1u64
+        assert chunk_pacing_count_pkt(rec_frames.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED) == 1u64
+        assert chunk_pacing_count_pkt(b_frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 0u64
+        assert chunk_send_budget(srv, alice.raw) == 0u64
+        assert chunk_send_budget(srv, bob.raw) == 0u64
+    }
+
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "chunk batch invalid and extra acks and ten-batch congestion taper" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = chunk_pacing_join(mut srv, hub, "Alice")
+        let _ = chunk_pacing_drain(hub, alice)
+
+        let entered: Vec<xb_math.ChunkPos> = []
+        srv.streamer.add_player(alice.raw, xb_math.ChunkPos.new(0, 0), 10u8, mut entered)
+
+        // Invalid ACKs must neither unlock the handshake nor change demand.
+        let invalid: Vec<f32> = [0.0f32, -4.0f32, std.f32.NAN, 1.0f32 / 0.0f32, -1.0f32 / 0.0f32]
+        for i in 0..invalid.len() {
+            chunk_pacing_send_ack(hub, alice, invalid[i])
+            step_tick(mut srv, .Some(0u64))
+            let frames = chunk_pacing_drain(hub, alice)
+            assert chunk_pacing_count_pkt(frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 0u64
+            assert chunk_send_budget(srv, alice.raw) == 0u64
+        }
+
+        // First valid ACK widens max_unacked to 10, drops unacked 1->0, resets quota to 1.0.
+        chunk_pacing_send_ack(hub, alice, 64.0f32)
+        process_io_once(mut srv, .Some(0u64))
+        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
+            assert p.unacked_batches == 0u32
+            assert p.max_unacked_batches == CHUNK_BATCH_MAX_UNACKED_PIPELINE
+            assert p.batch_quota == 1.0f32
+            assert p.has_acked
+        } else {
+            assert false
+        }
+
+        // Extra ACKs saturate at 0 without banking burst credit.
+        for _ in 0..5 {
+            chunk_pacing_send_ack(hub, alice, 64.0f32)
+        }
+        process_io_once(mut srv, .Some(0u64))
+        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
+            assert p.unacked_batches == 0u32
+            assert p.batch_quota == 1.0f32
+        } else {
+            assert false
+        }
+
+        // Fill all 10 unacked batches: 64, 24, 12, then seven batches of 6.
+        let expected: Vec<u64> = [64u64, 24u64, 12u64, 6u64, 6u64, 6u64, 6u64, 6u64, 6u64, 6u64]
+        for i in 0..expected.len() {
+            step_tick(mut srv, .Some(0u64))
+            let frames = chunk_pacing_drain(hub, alice)
+            assert chunk_pacing_count_pkt(frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == expected[i]
+        }
+
+        // Batch 11 is gated at 10 outstanding.
+        assert chunk_send_budget(srv, alice.raw) == 0u64
+        step_tick(mut srv, .Some(0u64))
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 0u64
+
+        // Wait 150 ticks, then send one ACK: stall ticks reset and one batch of 6 flows.
+        for _ in 0..149u32 {
+            step_tick(mut srv, .Some(0u64))
+        }
+        chunk_pacing_send_ack(hub, alice, 64.0f32)
+        step_tick(mut srv, .Some(0u64))
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 6u64
+
+        // After returning to 10 outstanding, stall counter starts fresh (51 ticks still gated).
+        for _ in 0..51u32 {
+            step_tick(mut srv, .Some(0u64))
+            assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 0u64
+        }
+    }
+
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "chunk batch fractional credit bounds and same tick subpolls" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = chunk_pacing_join(mut srv, hub, "Alice")
+        let _ = chunk_pacing_drain(hub, alice)
+        let entered: Vec<xb_math.ChunkPos> = []
+        srv.streamer.add_player(alice.raw, xb_math.ChunkPos.new(0, 0), 4u8, mut entered)
+
+        // Sub-floor positive demand clamps to Blood MIN_CHUNKS_PER_TICK (1.0).
+        chunk_pacing_send_ack(hub, alice, 0.25f32)
+        process_io_once(mut srv, .Some(0u64))
+        if srv.streamer.get_player_view(alice.raw) is .Some(pv) {
+            assert pv.desired_chunks_per_tick == 1.0f32
+        } else {
+            assert false
+        }
+        // The helper finished the join tick. Clearing the last outstanding
+        // batch restores one credit; this new tick may accrue one more.
+        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(acked) {
+            assert acked.batch_quota == 1.0f32
+        } else {
+            assert false
+        }
+        assert chunk_send_budget(srv, alice.raw) == 2u64
+        chunk_batch_advance_for_tick(mut srv, alice.raw, true)
+        assert chunk_send_budget(srv, alice.raw) == 2u64
+
+        // Over-cap demand clamps to Blood MAX_CHUNKS_PER_TICK (64.0).
+        chunk_pacing_send_ack(hub, alice, 200.0f32)
+        process_io_once(mut srv, .Some(0u64))
+        if srv.streamer.get_player_view(alice.raw) is .Some(pv) {
+            assert pv.desired_chunks_per_tick == 64.0f32
+        } else {
+            assert false
+        }
+        srv.tick += 1u64
+        assert chunk_send_budget(srv, alice.raw) == 64u64
+
+        // Lowering demand while unacked > 0 clamps buffered credit to the new 2*rate bound.
+        chunk_batch_advance_for_tick(mut srv, alice.raw, true)
+        chunk_batch_on_sent(mut srv, alice.raw, 24u64)
+        chunk_batch_on_sent(mut srv, alice.raw, 1u64)
+        chunk_pacing_send_ack(hub, alice, 2.0f32)
+        process_io_once(mut srv, .Some(0u64))
+        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
+            assert p.unacked_batches == 1u32
+            assert p.batch_quota == 4.0f32
+        } else {
+            assert false
+        }
+
+        // Fractional carryover (2.5/tick, max_batch=5.0), partial deduction, and zero-send no-op.
+        chunk_pacing_send_ack(hub, alice, 2.5f32)
+        process_io_once(mut srv, .Some(0u64))
+        srv.tick += 1u64
+        chunk_batch_advance_for_tick(mut srv, alice.raw, true)
+        assert chunk_send_budget(srv, alice.raw) == 3u64
+        chunk_batch_on_sent(mut srv, alice.raw, 3u64)
+        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
+            assert p.batch_quota == 0.5f32
+            assert p.unacked_batches == 1u32
+        } else {
+            assert false
+        }
+        // Repeated advance in same tick must not accrue more credit.
+        chunk_batch_advance_for_tick(mut srv, alice.raw, true)
+        assert chunk_send_budget(srv, alice.raw) == 0u64
+        chunk_batch_on_sent(mut srv, alice.raw, 0u64)
+        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
+            assert p.batch_quota == 0.5f32
+            assert p.unacked_batches == 1u32
+        } else {
+            assert false
+        }
+        srv.tick += 1u64
+        chunk_batch_advance_for_tick(mut srv, alice.raw, true)
+        assert chunk_send_budget(srv, alice.raw) == 3u64
+        // Deduct only the 1 actually sent chunk.
+        chunk_batch_on_sent(mut srv, alice.raw, 1u64)
+        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
+            assert p.batch_quota == 2.0f32
+            assert p.unacked_batches == 2u32
+        } else {
+            assert false
+        }
+        // Credit remains capped at max_batch = 5.0 after many ticks.
+        for _ in 0..20 {
+            srv.tick += 1u64
+            chunk_batch_advance_for_tick(mut srv, alice.raw, true)
+        }
+        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
+            assert p.batch_quota == 5.0f32
+        } else {
+            assert false
+        }
+
+        // Multiple movement subpolls + flush in ONE tick accrue once and send only 4 total.
+        let bob = chunk_pacing_join(mut srv, hub, "Bob")
+        let _ = chunk_pacing_drain(hub, bob)
+        chunk_pacing_send_ack(hub, bob, 4.0f32)
+        process_io_once(mut srv, .Some(0u64))
+        srv.tick += 1u64
+        srv.chunk_batch_pacing.insert(bob.raw, ChunkBatchPacing {
+            unacked_batches: 0u32,
+            max_unacked_batches: CHUNK_BATCH_MAX_UNACKED_PIPELINE,
+            unacked_stall_ticks: 0u32,
+            batch_quota: 0.0f32,
+            last_accrued_tick: 0u64,
+            has_accrued: false,
+            last_stall_tick: 0u64,
+            has_stall_tick: false,
+            has_acked: true,
+            last_dim: 0u8,
+        })
+        chunk_pacing_send_move(hub, bob, 16.5, -60.0, 0.5)
+        process_io_once(mut srv, .Some(0u64))
+        chunk_pacing_send_move(hub, bob, 32.5, -60.0, 0.5)
+        process_io_once(mut srv, .Some(0u64))
+        flush_pending_chunk_streams(mut srv)
+        let bob_frames = chunk_pacing_drain(hub, bob)
+        assert chunk_pacing_count_pkt(bob_frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 4u64
+    }
+
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "chunk batch pre-ack move grace stops at four and cache caps at thirty-two" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = chunk_pacing_join(mut srv, hub, "Alice")
+        let _ = chunk_pacing_drain(hub, alice)
+
+        // Pre-ACK movement grace permits cx=1,2,3 (4 total unacked batches including join).
+        for cx in 1i32..=3i32 {
+            chunk_pacing_send_move(hub, alice, cx.to_f64() * 16.0 + 0.5, -60.0, 0.5)
+            step_tick(mut srv, .Some(0u64))
+            assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 5u64
+        }
+
+        // Batch 5 without any ACK is strictly gated.
+        chunk_pacing_send_move(hub, alice, 4.0 * 16.0 + 0.5, -60.0, 0.5)
+        step_tick(mut srv, .Some(0u64))
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 0u64
+
+        // Repeated advances in the same tick count only 1 stall tick (step_tick already advanced srv.tick).
+        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
+            assert p.unacked_batches == CHUNK_PRE_ACK_MOVE_GRACE_BATCHES
+            assert p.unacked_stall_ticks == 1u32
+        } else {
+            assert false
+        }
+        for _ in 0..5 {
+            chunk_batch_advance_for_tick(mut srv, alice.raw, true)
+        }
+        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
+            assert p.unacked_batches == CHUNK_PRE_ACK_MOVE_GRACE_BATCHES
+            assert p.unacked_stall_ticks == 2u32
+        } else {
+            assert false
+        }
+    }
+
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+
+    // Verify both startup pre-warm and multi-ticket send path cap chunk_cache at 32.
+    let cfg2 = ServerConfig.default()
+    cfg2.compression_threshold = -1
+    cfg2.view_distance = 4u8
+    let srv2 = ServerState.minimal(move cfg2)
+    assert CHUNK_CACHE_MAX_ENTRIES == 32u64
+    assert srv2.chunk_cache.len() == 32u64
+
+    let hub2 = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub2_lay = hub2.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub2_lay) } {
+        let alice = chunk_pacing_join(mut srv2, hub2, "Alice")
+        let bob = chunk_pacing_join(mut srv2, hub2, "Bob")
+        let _ = chunk_pacing_drain(hub2, alice)
+        let _ = chunk_pacing_drain(hub2, bob)
+        srv2.chunk_cache.clear()
+        let shared: Vec<xb_math.ChunkPos> = []
+        for cz in (-2i32)..=2i32 {
+            for cx in (-3i32)..=4i32 {
+                shared.push(xb_math.ChunkPos.new(cx, cz))
+            }
+        }
+        assert shared.len() == 40u64
+        let ok = send_chunk_batch_to_player(mut srv2, alice, shared.view_of())
+        assert ok
+        assert srv2.chunk_cache.len() == 32u64
+    }
+    std.sync.Shared.release_mutex(move hub2_lay)
+    std.sync.Shared.release_mutex(move hub2)
+}
+
+test "chunk batch resets across view change dimension switch and restart" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = chunk_pacing_join(mut srv, hub, "Alice")
+        let _ = chunk_pacing_drain(hub, alice)
+        let entered: Vec<xb_math.ChunkPos> = []
+        srv.streamer.add_player(alice.raw, xb_math.ChunkPos.new(0, 0), 4u8, mut entered)
+
+        chunk_pacing_send_ack(hub, alice, 16.0f32)
+        process_io_once(mut srv, .Some(0u64))
+        for _ in 0..10 {
+            chunk_batch_on_sent(mut srv, alice.raw, 1u64)
+        }
+        assert chunk_send_budget(srv, alice.raw) == 0u64
+
+        // View-distance reset clears in-flight count and stall ticks while keeping 10-batch window.
+        chunk_batch_reset_window(mut srv, alice.raw)
+        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
+            assert p.unacked_batches == 0u32
+            assert p.unacked_stall_ticks == 0u32
+            assert p.batch_quota == 0.0f32
+            assert p.max_unacked_batches == CHUNK_BATCH_MAX_UNACKED_PIPELINE
+            assert p.has_acked
+        } else {
+            assert false
+        }
+
+        // Dimension change resets in-flight window and updates last_dim while keeping 10-batch window.
+        for _ in 0..10 {
+            chunk_batch_on_sent(mut srv, alice.raw, 1u64)
+        }
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        chunk_batch_advance_for_tick(mut srv, alice.raw, true)
+        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
+            assert p.unacked_batches == 0u32
+            assert p.unacked_stall_ticks == 0u32
+            assert p.last_dim == s8_dim_to_u8(.Nether)
+            assert p.max_unacked_batches == CHUNK_BATCH_MAX_UNACKED_PIPELINE
+            assert p.has_acked
+        } else {
+            assert false
+        }
+
+        // Simulate hot restart (chunk_batch_pacing empty): first sent batch lazily restores 1-batch gate.
+        let _ = srv.stage10.player_dims.remove(alice.raw)
+        let _ = srv.chunk_batch_pacing.remove(alice.raw)
+        chunk_batch_on_sent(mut srv, alice.raw, 3u64)
+        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
+            assert p.unacked_batches == 1u32
+            assert p.max_unacked_batches == CHUNK_BATCH_INITIAL_UNACKED
+            assert !p.has_acked
+        } else {
+            assert false
+        }
+        assert chunk_send_budget(srv, alice.raw) == 0u64
+
+        // First post-restart ACK widens back to 10-batch window.
+        let _ = srv.chunk_batch_pacing.remove(alice.raw)
+        chunk_batch_on_received(mut srv, alice.raw)
+        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
+            assert p.unacked_batches == 0u32
+            assert p.max_unacked_batches == CHUNK_BATCH_MAX_UNACKED_PIPELINE
+            assert p.batch_quota == 1.0f32
+            assert p.has_acked
+        } else {
+            assert false
+        }
+    }
+
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,514 @@
+/// Pure durability, unbreaking, armor wear, and thorns mechanics.
+namespace xb_combat
+
+// ---------------------------------------------------------------------------
+// Durability
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct OcDurability {
+    damage: i32,
+    max_damage: i32,
+    count: i32,
+}
+
+struct OcDuraSpec {
+    name: str,
+    item_id: u32,
+    enchants: Vec<OcEnch>,
+    max_damage: i32,
+    damageable: bool,
+    is_armor: bool,
+    initial: OcDurability,
+}
+
+struct OcDuraSlot {
+    slot: u8,
+    present: bool,
+    spec: OcDuraSpec,
+    state: OcDurability,
+}
+
+struct OcThornPiece {
+    slot: u8,
+    spec: OcDuraSpec,
+    state: OcDurability,
+}
+
+@derive(Copy)
+pub struct OcWearOut {
+    stack: OcDurability,
+    broke: bool,
+    trigger: bool,
+}
+
+priv fn oc_dummy_spec() -> OcDuraSpec {
+    OcDuraSpec {
+        name: "",
+        item_id: 0u32,
+        enchants: [],
+        max_damage: 0i32,
+        damageable: false,
+        is_armor: false,
+        initial: OcDurability { damage: 0i32, max_damage: 0i32, count: 0i32 },
+    }
+}
+
+pub fn oc_with_damage(state: OcDurability, damage: i32) -> OcDurability {
+    let d = std.num.clamp(damage, 0i32, state.max_damage)
+    OcDurability { damage: d, max_damage: state.max_damage, count: state.count }
+}
+
+pub fn oc_state_text(state: OcDurability) -> str {
+    if state.count <= 0i32 {
+        "dmg=- count=0"
+    } else {
+        "dmg=${state.damage} count=${state.count}"
+    }
+}
+
+pub fn oc_equipment_break_event(slot: u8) -> i32 {
+    if slot == 0u8 {
+        47i32
+    } else if slot == 1u8 {
+        48i32
+    } else if slot == 2u8 {
+        52i32
+    } else if slot == 3u8 {
+        51i32
+    } else if slot == 4u8 {
+        50i32
+    } else if slot == 5u8 {
+        49i32
+    } else {
+        65i32
+    }
+}
+
+priv fn oc_break_tail(name: str, broke: bool, slot: u8, awards_stat: bool) -> str {
+    if broke {
+        "broke=$name event=${oc_equipment_break_event(slot)} stats=${oc_b01(awards_stat)}"
+    } else {
+        "broke=- event=- stats=0"
+    }
+}
+
+pub fn oc_slot_of(name: str) -> Result<u8, str> {
+    if name == "mainhand" {
+        .Ok(0u8)
+    } else if name == "offhand" {
+        .Ok(1u8)
+    } else if name == "feet" {
+        .Ok(2u8)
+    } else if name == "legs" {
+        .Ok(3u8)
+    } else if name == "chest" {
+        .Ok(4u8)
+    } else if name == "head" {
+        .Ok(5u8)
+    } else {
+        .Err("slot $name")
+    }
+}
+
+pub fn oc_slot_name(slot: u8) -> str {
+    if slot == 2u8 {
+        "feet"
+    } else if slot == 3u8 {
+        "legs"
+    } else if slot == 4u8 {
+        "chest"
+    } else if slot == 5u8 {
+        "head"
+    } else {
+        "other"
+    }
+}
+
+pub fn oc_remove_binomial(n: f32, p: f32, mut rng: xb_rng.LegacyRandom) -> f32 {
+    let drop = 0i64
+    let n64 = n.to_f64()
+    let p64 = p.to_f64()
+    if !(n <= 128.0f32) && !(n * p < 20.0f32) && !(n * (1.0f32 - p) < 20.0f32) {
+        let miu = std.f64.floor(n64 * p64)
+        let sigma = std.f64.sqrt(n64 * p64 * (1.0f64 - p64))
+        let raw = miu + rng.next_gaussian() * sigma
+        let rounded = std.f64.round(raw)
+        let ni = n.to_i64()
+        drop = std.num.clamp(rounded.to_i64(), 0i64, ni)
+    } else {
+        let ni = n.to_i64()
+        let count = if ni > 0i64 { ni.to_u64() } else { 0u64 }
+        for _ in 0..count {
+            if rng.next_float() < p {
+                drop += 1i64
+            }
+        }
+    }
+    n - drop.to_f32()
+}
+
+pub fn oc_process_durability_change(enchants: Vec<OcEnch>, is_armor: bool, amount: i32, mut rng: xb_rng.LegacyRandom) -> i32 {
+    let value = amount.to_f32()
+    for i in 0..enchants.len() {
+        if enchants[i].name == "minecraft:unbreaking" {
+            let level = enchants[i].level
+            let p = 0.0f32
+            if is_armor {
+                let num = 2.0f32 + 2.0f32 * (level - 1i32).to_f32()
+                let den = 10.0f32 + 5.0f32 * (level - 1i32).to_f32()
+                p = num / den
+            } else {
+                let num = 1.0f32 + 1.0f32 * (level - 1i32).to_f32()
+                let den = 2.0f32 + 1.0f32 * (level - 1i32).to_f32()
+                p = num / den
+            }
+            value = oc_remove_binomial(value, p, mut rng)
+        }
+    }
+    std.f32.max(value, 0.0f32).to_i32()
+}
+
+priv fn oc_process_amount(spec: OcDuraSpec, creative: bool, amount: i32, mut rng: xb_rng.LegacyRandom) -> i32 {
+    if !spec.damageable || creative {
+        return 0i32
+    }
+    if amount > 0i32 {
+        oc_process_durability_change(spec.enchants, spec.is_armor, amount, mut rng)
+    } else {
+        amount
+    }
+}
+
+pub fn oc_apply_damage(stack: OcDurability, processed: i32) -> (OcDurability, bool) {
+    if processed == 0i32 {
+        return (stack, false)
+    }
+    let new_damage = stack.damage + processed
+    let applied = oc_with_damage(stack, new_damage)
+    let broke = applied.damage >= applied.max_damage
+    let out = applied
+    if broke {
+        out = OcDurability { damage: applied.damage, max_damage: applied.max_damage, count: applied.count - 1i32 }
+    }
+    (out, broke)
+}
+
+priv fn oc_hurt_and_break(spec: OcDuraSpec, stack: OcDurability, creative: bool, amount: i32, mut rng: xb_rng.LegacyRandom) -> OcWearOut {
+    let processed = oc_process_amount(spec, creative, amount, mut rng)
+    let pair = oc_apply_damage(stack, processed)
+    OcWearOut { stack: pair.0, broke: pair.1, trigger: processed != 0i32 }
+}
+
+priv fn oc_spec_of(data: OcData, spec_c: std.json.Cursor) -> Result<OcDuraSpec, str> {
+    let item = match oc_jstr(spec_c, "item") {
+        .Some(s) => s,
+        .None => return .Err("no item"),
+    }
+    let id_opt = data.items.id_by_name(item)
+    let .Some(item_id) = id_opt else { return .Err("item $item") }
+    let enchants = oc_parse_enchants(oc_jget(spec_c, "enchants"))
+    for i in 0..enchants.len() {
+        if !oc_enchant_known(data, enchants[i].name) {
+            return .Err("enchantment ${enchants[i].name}")
+        }
+    }
+    let max_damage = oc_item_max_damage(data, item)
+    let damageable = max_damage > 0i32
+    let damage_in = match oc_ji64(spec_c, "damage") {
+        .Some(v) => v.to_i32(),
+        .None => 0i32,
+    }
+    let state0 = OcDurability { damage: 0i32, max_damage: max_damage, count: 1i32 }
+    let state = oc_with_damage(state0, damage_in)
+    let is_armor = oc_item_is_armor(data, item)
+    .Ok(OcDuraSpec {
+        name: item,
+        item_id: item_id,
+        enchants: enchants,
+        max_damage: max_damage,
+        damageable: damageable,
+        is_armor: is_armor,
+        initial: state,
+    })
+}
+
+priv fn oc_dura_hurt_case(c: std.json.Cursor, data: OcData, mut rng: xb_rng.LegacyRandom) -> Result<str, str> {
+    let spec = oc_spec_of(data, c)?
+    let slot_name = match oc_jstr(c, "slot") {
+        .Some(s) => s,
+        .None => "mainhand",
+    }
+    let slot = oc_slot_of(slot_name)?
+    let owner = match oc_jstr(c, "owner") {
+        .Some(s) => s,
+        .None => "none",
+    }
+    let amount = match oc_ji64(c, "amount") {
+        .Some(v) => v.to_i32(),
+        .None => return .Err("no amount"),
+    }
+    let creative = owner == "creative"
+    let out = oc_hurt_and_break(spec, spec.initial, creative, amount, mut rng)
+    let fields = oc_break_tail(spec.name, out.broke, slot, false)
+    let rv = rng.next_int_bounded(1000000i32)
+    .Ok("value ${oc_state_text(out.stack)} $fields rng=$rv")
+}
+
+priv fn oc_dura_armor_case(c: std.json.Cursor, data: OcData, mut rng: xb_rng.LegacyRandom) -> Result<str, str> {
+    let creative = oc_flag(c, "creative")
+    let type_name = match oc_jstr(c, "damage_type") {
+        .Some(s) => s,
+        .None => return .Err("no damage_type"),
+    }
+    let dt_opt = oc_dt_lookup(data, type_name)
+    let .Some(ty) = dt_opt else { return .Err("damage type $type_name") }
+    let slots_c = match oc_jget(c, "slots") {
+        .Some(sc) => {
+            if oc_jkind(sc) is .Object {
+                sc
+            } else {
+                return .Err("no slots")
+            }
+        },
+        .None => return .Err("no slots"),
+    }
+    let names = ["feet", "legs", "chest", "head"]
+    let slots: Vec<OcDuraSlot> = []
+    for i in 0..4u64 {
+        let slot_code = (2u64 + i).to_u8()
+        let name = names[i]
+        match oc_jget(slots_c, name) {
+            .Some(sc) => {
+                let spec = oc_spec_of(data, sc)?
+                let st = spec.initial
+                slots.push(OcDuraSlot { slot: slot_code, present: true, spec: spec, state: st })
+            },
+            .None => {
+                slots.push(OcDuraSlot {
+                    slot: slot_code,
+                    present: false,
+                    spec: oc_dummy_spec(),
+                    state: OcDurability { damage: 0i32, max_damage: 0i32, count: 0i32 },
+                })
+            },
+        }
+    }
+    let damage = match oc_jf64(c, "damage") {
+        .Some(v) => v.to_f32(),
+        .None => return .Err("no damage"),
+    }
+    let pieces: Vec<OcArmorPiece> = []
+    for i in 0..4u64 {
+        let s = slots[i]
+        if s.present {
+            pieces.push(OcArmorPiece {
+                slot: s.slot,
+                present: true,
+                damageable: s.spec.damageable,
+                equippable: true,
+                enchants: oc_clone_enchants(s.spec.enchants),
+            })
+        } else {
+            pieces.push(OcArmorPiece {
+                slot: s.slot,
+                present: false,
+                damageable: false,
+                equippable: false,
+                enchants: [],
+            })
+        }
+    }
+    let source = OcDamageSource {
+        ty: ty,
+        is_direct_flag: .None,
+        causing_is_living_non_player: false,
+        source_position: .None,
+        direct_is_arrow: false,
+    }
+    let helmet_present = slots[3u64].present
+    let result = oc_hurt_pipeline(data, damage, source, 0.0f32, 0.0f32, 0.0f32, .None, pieces, helmet_present, true)
+    let broken: Vec<u8> = []
+    for k in 0..result.armor_damage.len() {
+        let pair = result.armor_damage[k]
+        let slot_code = pair.0
+        let amount = pair.1
+        let idx = 999u64
+        for i in 0..4u64 {
+            if slots[i].present && slots[i].slot == slot_code {
+                idx = i
+            }
+        }
+        if idx == 999u64 {
+            return .Err("armour slot")
+        }
+        let current = slots[idx].state
+        let out = oc_hurt_and_break(slots[idx].spec, current, creative, amount, mut rng)
+        slots[idx].state = out.stack
+        if out.broke {
+            broken.push(slot_code)
+        }
+    }
+    let text = std.bytes.Bytes.new()
+    text.push_str("value")
+    for i in 0..4u64 {
+        let s = slots[i]
+        if s.present {
+            let sname = oc_slot_name(s.slot)
+            if s.state.count <= 0i32 {
+                text.push_str(" $sname=-/0")
+            } else {
+                text.push_str(" $sname=${s.state.damage}/${s.state.count}")
+            }
+        }
+    }
+    for i in 0..broken.len() {
+        let slot_code = broken[i]
+        let sname = oc_slot_name(slot_code)
+        text.push_str(" break:$sname=${oc_equipment_break_event(slot_code)}")
+    }
+    let rv = rng.next_int_bounded(1000000i32)
+    text.push_str(" stats=${broken.len()} rng=$rv")
+    .Ok(text.to_str() ?? "")
+}
+
+priv fn oc_dura_mine_case(c: std.json.Cursor, data: OcData, mut rng: xb_rng.LegacyRandom) -> Result<str, str> {
+    let spec = oc_spec_of(data, c)?
+    let creative = oc_flag(c, "creative")
+    let block_name = match oc_jstr(c, "block") {
+        .Some(s) => s,
+        .None => return .Err("no block"),
+    }
+    let state_id_opt = data.blocks.default_state_id(block_name)
+    let .Some(state_id) = state_id_opt else { return .Err("block $block_name") }
+    let st_opt = data.blocks.state_by_id(state_id)
+    let .Some(st) = st_opt else { return .Err("block $block_name") }
+    let destroy_speed = st.destroy_speed
+    let per_block = oc_tool_damage_per_block(data, spec.name)
+    let amount = 0i32
+    match per_block {
+        .Some(pb) => {
+            if destroy_speed != 0.0f32 && pb > 0i32 {
+                amount = pb
+            }
+        },
+        .None => {},
+    }
+    let out = oc_hurt_and_break(spec, spec.initial, creative, amount, mut rng)
+    let fields = oc_break_tail(spec.name, out.broke, 0u8, true)
+    let rv = rng.next_int_bounded(1000000i32)
+    .Ok("value ${oc_state_text(out.stack)} $fields rng=$rv")
+}
+
+priv fn oc_dura_weapon_case(c: std.json.Cursor, data: OcData, mut rng: xb_rng.LegacyRandom) -> Result<str, str> {
+    let spec = oc_spec_of(data, c)?
+    let creative = oc_flag(c, "creative")
+    let per_attack = oc_weapon_per_attack(data, spec.name)?
+    let out = oc_hurt_and_break(spec, spec.initial, creative, per_attack, mut rng)
+    let fields = oc_break_tail(spec.name, out.broke, 0u8, true)
+    let rv = rng.next_int_bounded(1000000i32)
+    .Ok("value ${oc_state_text(out.stack)} $fields rng=$rv")
+}
+
+priv fn oc_dura_thorns_case(c: std.json.Cursor, data: OcData, mut rng: xb_rng.LegacyRandom) -> Result<str, str> {
+    let creative = oc_flag(c, "creative")
+    let seed = oc_ji64(c, "seed") ?? 0i64
+    let slots_c = match oc_jget(c, "slots") {
+        .Some(sc) => {
+            if oc_jkind(sc) is .Object {
+                sc
+            } else {
+                return .Err("no slots")
+            }
+        },
+        .None => return .Err("no slots"),
+    }
+    let names = ["feet", "legs", "chest", "head"]
+    let pieces: Vec<OcThornPiece> = []
+    for i in 0..4u64 {
+        let slot_code = (2u64 + i).to_u8()
+        match oc_jget(slots_c, names[i]) {
+            .Some(sc) => {
+                let spec = oc_spec_of(data, sc)?
+                let st = spec.initial
+                pieces.push(OcThornPiece { slot: slot_code, spec: spec, state: st })
+            },
+            .None => {},
+        }
+    }
+    let attacker_rng = xb_rng.LegacyRandom.new(seed.wrapping_add(1i64))
+    let hits: Vec<str> = []
+    let broken = 0u64
+    for i in 0..pieces.len() {
+        for j in 0..pieces[i].spec.enchants.len() {
+            if pieces[i].spec.enchants[j].name == "minecraft:thorns" {
+                let level = pieces[i].spec.enchants[j].level
+                let chance = 0.15f32 + 0.15f32 * (level - 1i32).to_f32()
+                if rng.next_float() < chance {
+                    let amount = attacker_rng.next_float() * (5.0f32 - 1.0f32) + 1.0f32
+                    let bits = std.f32.to_bits(amount).cast_signed()
+                    hits.push("${bits}:thorns")
+                    let out = oc_hurt_and_break(pieces[i].spec, pieces[i].state, creative, 2i32, mut rng)
+                    pieces[i].state = out.stack
+                    if out.trigger && out.broke {
+                        broken += 1u64
+                    }
+                }
+            }
+        }
+    }
+    let text = std.bytes.Bytes.new()
+    text.push_str("value")
+    for i in 0..pieces.len() {
+        let sname = oc_slot_name(pieces[i].slot)
+        if pieces[i].state.count <= 0i32 {
+            text.push_str(" $sname=-/0")
+        } else {
+            text.push_str(" $sname=${pieces[i].state.damage}/${pieces[i].state.count}")
+        }
+    }
+    text.push_str(" hits=[")
+    for i in 0..hits.len() {
+        if i > 0u64 {
+            text.push_str(",")
+        }
+        text.push_str(hits[i])
+    }
+    text.push_str("]")
+    for i in 0..pieces.len() {
+        if pieces[i].state.count <= 0i32 {
+            let sname = oc_slot_name(pieces[i].slot)
+            text.push_str(" break:$sname=${oc_equipment_break_event(pieces[i].slot)}")
+        }
+    }
+    let rv = rng.next_int_bounded(1000000i32)
+    text.push_str(" stats=$broken rng=$rv")
+    .Ok(text.to_str() ?? "")
+}
+
+pub fn oc_durability_run_case(c: std.json.Cursor, data: OcData) -> Result<str, str> {
+    let seed = oc_ji64(c, "seed") ?? 0i64
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let op = match oc_jstr(c, "op") {
+        .Some(s) => s,
+        .None => return .Err("no op"),
+    }
+    match op {
+        "hurt" => oc_dura_hurt_case(c, data, mut rng),
+        "armor" => oc_dura_armor_case(c, data, mut rng),
+        "mine" => oc_dura_mine_case(c, data, mut rng),
+        "weapon" => oc_dura_weapon_case(c, data, mut rng),
+        "thorns" => oc_dura_thorns_case(c, data, mut rng),
+        _ => .Err("op $op"),
+    }
+}
+
+
+pub fn oc_durability_run_case_json(line: str, data: OcData) -> Result<str, str> {
+    let line_bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(line_bytes.view_of())
+    match oc_cursor_kind(c) {
+        .Err(e) => .Err("json ${e}"),
+        .Ok(_) => oc_durability_run_case(c, data),
+    }
+}

@@ -1,0 +1,294 @@
+/// Deterministic Stage 7 DST/integration tests for `xb_server`:
+/// 1. `/tick freeze`, `/tick query`, `/tick step`, `/tick rate`, `/tick sprint`, `/tick unfreeze`.
+/// 2. `/gamerule` bool & int set/query and `advance_time` gating world time.
+/// 3. `/worldborder set/get` and outside-border damage applied to Survival players.
+/// 4. `/scoreboard` + `/execute as @a[name=Alice] run scoreboard players add @s kills 2`.
+/// 5. `/setblock` broadcasts `PLAY_CB_BLOCK_UPDATE` (id 9) to connected viewers.
+/// 6. Player chat command `/tick query` sends `SystemChat` response back to caller.
+/// 7. Idle `step_stage7_world_tick` performs zero heap allocations.
+namespace xb_server
+
+@budget(max_heap_allocs: 0)
+priv fn bench_idle_stage7_world_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+    step_stage7_world_tick(mut srv)
+}
+
+test "stage7_tick_freeze_step_sprint_rate_unfreeze" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let _ = join_offline_player(mut srv, hub, "Alice")
+        let t0 = srv.tick
+
+        let (rf, _) = handle_rcon_command(mut srv, "tick freeze")
+        assert(rf.contains("frozen"))
+        let (rq1, _) = handle_rcon_command(mut srv, "tick query")
+        assert(rq1.starts_with("The game is frozen"))
+
+        // While frozen, step_tick must NOT advance srv.tick.
+        step_tick(mut srv, .None)
+        step_tick(mut srv, .None)
+        assert(srv.tick == t0)
+
+        // /tick step 3 advances exactly 3 ticks then freezes again.
+        let (rst, _) = handle_rcon_command(mut srv, "tick step 3")
+        assert(rst.contains("Stepping 3"))
+        for _ in 0..5 {
+            step_tick(mut srv, .None)
+        }
+        assert(srv.tick == t0 + 3u64)
+
+        let (rr, _) = handle_rcon_command(mut srv, "tick rate 40")
+        assert(rr.contains("40"))
+        assert(srv.stage7.tick_ctrl.tick_rate == 40.0f32)
+
+        // /tick sprint 20 runs 20 full ticks although the world is frozen, then it stands still.
+        let (rsp, _) = handle_rcon_command(mut srv, "tick sprint 20")
+        assert(rsp == "The game is sprinting")
+        for _ in 0..25 {
+            step_tick(mut srv, .None)
+        }
+        assert(srv.tick == t0 + 23u64)
+
+        let (ru, _) = handle_rcon_command(mut srv, "tick unfreeze")
+        assert(ru.contains("running"))
+        let (rq2, _) = handle_rcon_command(mut srv, "tick query")
+        assert(rq2.starts_with("The game is running"))
+        assert(rq2.contains("Target tick rate: 40.0 per second"))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage7_gamerule_time_weather_and_worldborder_damage" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+
+        let _ = handle_rcon_command(mut srv, "gamerule advance_time false")
+        let (gr, _) = handle_rcon_command(mut srv, "gamerule advance_time")
+        assert(gr.contains("false"))
+
+        let _ = handle_rcon_command(mut srv, "time set 6000")
+        let age0 = srv.stage7.world_time.world_age
+        step_stage7_world_tick(mut srv)
+        step_stage7_world_tick(mut srv)
+        assert(srv.stage7.world_time.day_time == 6000i64)
+        assert(srv.stage7.world_time.world_age == age0 + 2i64)
+
+        let (wr, _) = handle_rcon_command(mut srv, "weather rain")
+        assert(wr.contains("rain"))
+        assert(srv.stage7.weather.raining)
+
+        // Worldborder set 200 & query.
+        let _ = handle_rcon_command(mut srv, "worldborder set 200")
+        let (wbg, _) = handle_rcon_command(mut srv, "worldborder get")
+        assert(wbg == "The world border is currently 200 block(s) wide")
+
+        // Shrink border to 20 and place Alice at x=50 (outside safe zone 5 -> takes damage).
+        let _ = handle_rcon_command(mut srv, "worldborder set 20")
+        let _ = handle_rcon_command(mut srv, "tp Alice 50 64 0")
+        let hp_before = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.vitals.health,
+            .None => 0.0f32,
+        }
+        step_stage7_world_tick(mut srv)
+        let hp_after = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.vitals.health,
+            .None => 0.0f32,
+        }
+        assert(hp_after < hp_before)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage7_scoreboard_execute_selector_and_setblock_wire" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        let _ = handle_rcon_command(mut srv, "scoreboard objectives add kills dummy")
+        let _ = handle_rcon_command(mut srv, "scoreboard players set Alice kills 5")
+        let _ = handle_rcon_command(mut srv, "scoreboard players add Alice kills 3")
+        let (g8, _) = handle_rcon_command(mut srv, "scoreboard players get Alice kills")
+        assert(g8 == "Alice has 8 [kills]")
+
+        let _ = handle_rcon_command(mut srv, "execute as @a[name=Alice] run scoreboard players add @s kills 2")
+        let (g10, _) = handle_rcon_command(mut srv, "scoreboard players get Alice kills")
+        assert(g10 == "Alice has 10 [kills]")
+
+        let (sb, _) = handle_rcon_command(mut srv, "setblock 0 65 0 minecraft:stone")
+        assert(sb.contains("Changed the block"))
+
+        stage6_flush_block_updates(mut srv)
+        let af = drain_s2c(hub, alice)
+        let bf = drain_s2c(hub, bob)
+        assert(s5_count_pkt(af.view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE) >= 1u64)
+        assert(s5_count_pkt(bf.view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE) >= 1u64)
+
+        // Player chat command /tick query via handle_builtin_player_command sends SystemChat.
+        let _ = drain_s2c(hub, alice)
+        handle_builtin_player_command(mut srv, alice, "Alice", 0.5, 64.0, 0.5, 0.0f32, 0.0f32, "/tick query")
+        let chat_frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(chat_frames.view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) >= 1u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage7_idle_world_tick_zero_alloc" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        bench_idle_stage7_world_tick(mut srv)
+        assert(srv.stage7.world_time.world_age == 1i64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage7_op_permissions_save_all_bypass_and_execute_budget" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = join_offline_player(mut srv, hub, "Bob")
+        let _ = drain_s2c(hub, alice)
+
+        // Non-op Alice is denied privileged commands & /execute run save-all.
+        let .Some((deny_sb, _)) = handle_stage7_command(mut srv, "setblock 0 65 0 stone", .Some(alice.raw)) else {
+            assert(false)
+            return
+        }
+        assert(deny_sb.contains("permission denied"))
+
+        let .Some((deny_save, _)) = handle_stage7_command(mut srv, "execute as @s run save-all", .Some(alice.raw)) else {
+            assert(false)
+            return
+        }
+        assert(deny_save.contains("permission denied"))
+
+        // MC 26.4.1 /tick requires op level 3, so non-op Alice is denied.
+        let .Some((deny_tq, _)) = handle_stage7_command(mut srv, "tick query", .Some(alice.raw)) else {
+            assert(false)
+            return
+        }
+        assert(deny_tq.contains("permission denied"))
+
+        // RCON op Alice grants level 4, allowing both /tick query and /setblock (still blocks after deop).
+        let (op_r, _) = handle_rcon_command(mut srv, "op Alice")
+        assert(op_r.contains("operator"))
+        let .Some((ok_tq, _)) = handle_stage7_command(mut srv, "tick query", .Some(alice.raw)) else {
+            assert(false)
+            return
+        }
+        assert(ok_tq.starts_with("The game is "))
+        let .Some((ok_sb, _)) = handle_stage7_command(mut srv, "setblock 0 65 0 stone", .Some(alice.raw)) else {
+            assert(false)
+            return
+        }
+        assert(ok_sb.contains("Changed the block"))
+
+        let (deop_r, _) = handle_rcon_command(mut srv, "deop Alice")
+        assert(deop_r.contains("no longer"))
+        let .Some((deny_again, _)) = handle_stage7_command(mut srv, "setblock 0 66 0 stone", .Some(alice.raw)) else {
+            assert(false)
+            return
+        }
+        assert(deny_again.contains("permission denied"))
+
+        // /execute chain budget terminates exponential selector fan-out deterministically.
+        let _ = handle_rcon_command(mut srv, "gamerule max_command_sequence_length 4")
+        let (bud_r, _) = handle_rcon_command(mut srv, "execute as @a as @a as @a as @a run tick query")
+        assert(bud_r.contains("budget exceeded"))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage7_bounds_chunk_cap_give_effect_scoreboard_sync_and_border_armor" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+
+        // X/Z bounds & unloaded chunk cap on /fill and /clone.
+        let (oob_sb, _) = handle_rcon_command(mut srv, "setblock 30000000 65 0 stone")
+        assert(oob_sb.contains("out of world bounds"))
+        let (cap_fill, _) = handle_rcon_command(mut srv, "fill 0 65 0 0 65 2000 stone")
+        assert(cap_fill.contains("too many unloaded chunks"))
+        let (cap_clone, _) = handle_rcon_command(mut srv, "clone 0 65 0 0 65 2000 0 66 0")
+        assert(cap_clone.contains("too many unloaded chunks"))
+
+        // /scoreboard syncs into srv.scoreboard (plugin store).
+        let _ = handle_rcon_command(mut srv, "scoreboard objectives add pts dummy")
+        let _ = handle_rcon_command(mut srv, "scoreboard players set Alice pts 15")
+        assert((srv.scoreboard.get_score("pts", "Alice") ?? 0i64) == 15i64)
+        let _ = handle_rcon_command(mut srv, "scoreboard players add Alice pts 5")
+        assert((srv.scoreboard.get_score("pts", "Alice") ?? 0i64) == 20i64)
+
+        // /give respects tool max_stack_size = 1 (gives 3 separate swords).
+        let _ = handle_rcon_command(mut srv, "give Alice diamond_sword 3")
+        let sword_count: u64 = 0u64
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            for sl in 0..xb_menu.INV_SLOT_COUNT {
+                if !xb_menu.is_empty(s.inventory.slots[sl]) && s.inventory.slots[sl].max_stack == 1u8 {
+                    sword_count += s.inventory.slots[sl].count.to_u64()
+                }
+            }
+        }
+        assert(sword_count == 3u64)
+
+        // /effect give infinite sets duration_ticks == -1; /effect clear sends RemoveMobEffect.
+        let _ = handle_rcon_command(mut srv, "effect give Alice speed infinite 1")
+        let speed_dur = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => match xb_player.get_effect(s.vitals.effects, .Speed) {
+                .Some(e) => e.duration_ticks,
+                .None => 0,
+            },
+            .None => 0,
+        }
+        assert(speed_dur == -1)
+        let _ = drain_s2c(hub, alice)
+        let _ = handle_rcon_command(mut srv, "effect clear Alice")
+        let clear_frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(clear_frames.view_of(), xb_proto.PLAY_CB_REMOVE_MOB_EFFECT) >= 1u64)
+
+        // /weather huge duration clamps safely without turning negative.
+        let _ = handle_rcon_command(mut srv, "weather rain 3000000000")
+        assert(srv.stage7.weather.rain_time > 0)
+
+        // Worldborder damage bypasses armor.
+        let _ = handle_rcon_command(mut srv, "xequip Alice diamond_armor")
+        let _ = handle_rcon_command(mut srv, "worldborder set 20")
+        let _ = handle_rcon_command(mut srv, "worldborder damage amount 2.0")
+        let _ = handle_rcon_command(mut srv, "worldborder damage buffer 0.0")
+        let _ = handle_rcon_command(mut srv, "tp Alice 12 64 0")
+        let hp0 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.vitals.health,
+            .None => 0.0f32,
+        }
+        step_stage7_world_tick(mut srv)
+        let hp1 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.vitals.health,
+            .None => 0.0f32,
+        }
+        // Outside by 2 blocks * 2.0 dmg/block = 4.0 raw damage bypassing diamond armor.
+        assert((hp0 - hp1) >= 3.9f32)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

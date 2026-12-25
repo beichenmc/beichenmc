@@ -1,0 +1,602 @@
+/// Vanilla MC 26.4.1 passive animal genetics and behaviors: panda, sheep, rabbit, goat,
+/// trader llama, and wandering trader. Pure capability-free module (`caps: []`).
+namespace xb_mobs
+
+pub const PANDA_SNEEZE_DURATION_TICKS: u16 = 20u16
+pub const PANDA_SNEEZE_COOLDOWN_TICKS: u16 = 600u16
+pub const PANDA_ROLL_DURATION_TICKS: u16 = 32u16
+pub const PANDA_ROLL_COOLDOWN_TICKS: u16 = 200u16
+pub const PANDA_SNEEZE_SLIMEBALL_DENOM: i32 = 700
+
+pub const SHEEP_EAT_GRASS_TICKS: u8 = 40u8
+pub const SHEEP_COLOR_COUNT: u8 = 16u8
+
+pub const RABBIT_VARIANT_BROWN: u8 = 0u8
+pub const RABBIT_VARIANT_WHITE: u8 = 1u8
+pub const RABBIT_VARIANT_BLACK: u8 = 2u8
+pub const RABBIT_VARIANT_WHITE_SPLOTCHED: u8 = 3u8
+pub const RABBIT_VARIANT_GOLD: u8 = 4u8
+pub const RABBIT_VARIANT_SALT: u8 = 5u8
+pub const RABBIT_VARIANT_EVIL: u8 = 99u8
+pub const RABBIT_CARROT_COOLDOWN_TICKS: i32 = 40
+
+pub const GOAT_SCREAMING_CHANCE: f64 = 0.02
+pub const GOAT_UNIHORN_CHANCE: f32 = 0.1f32
+pub const GOAT_RAM_PREPARE_TICKS: u8 = 20u8
+pub const GOAT_ADULT_RAM_KNOCKBACK: f64 = 2.5
+pub const GOAT_BABY_RAM_KNOCKBACK: f64 = 1.0
+
+pub const TRADER_DEFAULT_DESPAWN_DELAY: i32 = 48000
+pub const TRADER_LLAMA_SPIT_COOLDOWN_TICKS: u16 = 40u16
+
+priv fn pe_animal_strip_ns(name: str) -> view str {
+    if name.starts_with("minecraft:") {
+        name[10..name.len()]
+    } else {
+        name
+    }
+}
+
+priv fn pe_is_snowy_rabbit_biome(biome: str) -> bool {
+    match pe_animal_strip_ns(biome) {
+        "snowy_plains" => true,
+        "snowy_taiga" => true,
+        "snowy_slopes" => true,
+        "snowy_beach" => true,
+        "frozen_peaks" => true,
+        "jagged_peaks" => true,
+        "grove" => true,
+        "ice_spikes" => true,
+        "frozen_river" => true,
+        "frozen_ocean" => true,
+        "deep_frozen_ocean" => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Panda
+// ---------------------------------------------------------------------------
+
+/// Vanilla panda genetic traits. `Brown` and `Weak` are recessive.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PandaGene {
+    Normal
+    Lazy
+    Worried
+    Playful
+    Brown
+    Weak
+    Aggressive
+}
+
+/// True for recessive genes (`Brown` and `Weak`).
+pub fn PandaGene.is_recessive(g: PandaGene) -> bool {
+    g == .Brown || g == .Weak
+}
+
+pub fn PandaGene.to_id(g: PandaGene) -> u8 {
+    match g {
+        .Normal => 0u8,
+        .Lazy => 1u8,
+        .Worried => 2u8,
+        .Playful => 3u8,
+        .Brown => 4u8,
+        .Weak => 5u8,
+        .Aggressive => 6u8,
+    }
+}
+
+pub fn PandaGene.from_id(id: u8) -> PandaGene {
+    match id {
+        1u8 => .Lazy,
+        2u8 => .Worried,
+        3u8 => .Playful,
+        4u8 => .Brown,
+        5u8 => .Weak,
+        6u8 => .Aggressive,
+        _ => .Normal,
+    }
+}
+
+/// Rolls a random vanilla panda gene using exact 16-bucket spawn weights:
+/// Lazy 1, Worried 1, Playful 1, Aggressive 1, Weak 5, Brown 2, Normal 5.
+pub fn PandaGene.random_weighted(mut rng: xb_rng.LegacyRandom) -> PandaGene {
+    let pick = rng.next_int_bounded(16)
+    if pick == 0 {
+        .Lazy
+    } else if pick == 1 {
+        .Worried
+    } else if pick == 2 {
+        .Playful
+    } else if pick == 4 {
+        .Aggressive
+    } else if pick < 9 {
+        .Weak
+    } else if pick < 11 {
+        .Brown
+    } else {
+        .Normal
+    }
+}
+
+/// Per-panda genetics and animation/behavior timers.
+@derive(Copy, Eq, Show)
+pub struct PandaState {
+    pub main_gene: PandaGene,
+    pub hidden_gene: PandaGene,
+    pub rolling_ticks: u16,
+    pub roll_cooldown: u16,
+    pub sneeze_ticks: u16,
+    pub sneeze_cooldown: u16,
+    pub eating_ticks: u16,
+    pub sitting: bool,
+    pub on_back: bool,
+    pub is_baby: bool,
+}
+
+pub fn PandaState.new(main_gene: PandaGene, hidden_gene: PandaGene, is_baby: bool) -> PandaState {
+    PandaState {
+        main_gene,
+        hidden_gene,
+        rolling_ticks: 0u16,
+        roll_cooldown: 0u16,
+        sneeze_ticks: 0u16,
+        sneeze_cooldown: 0u16,
+        eating_ticks: 0u16,
+        sitting: false,
+        on_back: false,
+        is_baby,
+    }
+}
+
+/// Vanilla panda dominance rule: recessive `Brown`/`Weak` display only when both genes match.
+pub fn panda_displayed_gene(main: PandaGene, hidden: PandaGene) -> PandaGene {
+    if main.is_recessive() {
+        if main == hidden { main } else { .Normal }
+    } else {
+        main
+    }
+}
+
+/// Breeds main and hidden genes from two parent pandas, with a 1/32 mutation roll per gene.
+pub fn panda_breed_genes(
+    pa: PandaState,
+    pb: PandaState,
+    mut rng: xb_rng.LegacyRandom,
+) -> (PandaGene, PandaGene) {
+    let g_a = if rng.next_bool() { pa.main_gene } else { pa.hidden_gene }
+    let g_b = if rng.next_bool() { pb.main_gene } else { pb.hidden_gene }
+    let main_out = if rng.next_int_bounded(32) == 0 {
+        PandaGene.random_weighted(mut rng)
+    } else {
+        g_a
+    }
+    let hidden_out = if rng.next_int_bounded(32) == 0 {
+        PandaGene.random_weighted(mut rng)
+    } else {
+        g_b
+    }
+    (main_out, hidden_out)
+}
+
+/// Advances panda sneeze, roll, and thunder-worried behaviors by one tick.
+/// Returns `(dropped_slimeball, trigger_nearby_adult_jump, started_rolling)`.
+pub fn panda_tick(
+    mut p: PandaState,
+    is_thundering: bool,
+    in_water: bool,
+    mut rng: xb_rng.LegacyRandom,
+) -> (bool, bool, bool) {
+    let displayed = panda_displayed_gene(p.main_gene, p.hidden_gene)
+    let worried = p.main_gene == .Weak || p.hidden_gene == .Weak || displayed == .Worried
+    if worried && is_thundering && !in_water {
+        p.sitting = true
+    }
+
+    let dropped_slimeball = false
+    let trigger_jump = false
+    if p.sneeze_ticks > 0u16 {
+        p.sneeze_ticks += 1u16
+        if p.sneeze_ticks > PANDA_SNEEZE_DURATION_TICKS {
+            p.sneeze_ticks = 0u16
+            p.sneeze_cooldown = PANDA_SNEEZE_COOLDOWN_TICKS
+            trigger_jump = true
+            if rng.next_int_bounded(PANDA_SNEEZE_SLIMEBALL_DENOM) == 0 {
+                dropped_slimeball = true
+            }
+        }
+    } else if p.sneeze_cooldown > 0u16 {
+        p.sneeze_cooldown -= 1u16
+    } else if p.is_baby && !p.sitting && !p.on_back && p.rolling_ticks == 0u16 {
+        if displayed == .Weak && rng.next_int_bounded(500) == 0 {
+            p.sneeze_ticks = 1u16
+        } else if displayed == .Normal && rng.next_int_bounded(6000) == 0 {
+            p.sneeze_ticks = 1u16
+        }
+    }
+
+    let started_roll = false
+    if p.rolling_ticks > 0u16 {
+        p.rolling_ticks -= 1u16
+    } else if p.roll_cooldown > 0u16 {
+        p.roll_cooldown -= 1u16
+    } else if displayed == .Playful && !p.sitting && !in_water && rng.next_int_bounded(500) == 0 {
+        p.rolling_ticks = PANDA_ROLL_DURATION_TICKS
+        p.roll_cooldown = PANDA_ROLL_COOLDOWN_TICKS
+        started_roll = true
+    }
+
+    (dropped_slimeball, trigger_jump, started_roll)
+}
+
+// ---------------------------------------------------------------------------
+// Sheep
+// ---------------------------------------------------------------------------
+
+/// Per-sheep wool dye color (`0..=15`), shear flag, and grass-eating timer.
+@derive(Copy, Eq, Show)
+pub struct SheepState {
+    pub color: u8,
+    pub sheared: bool,
+    pub eat_grass_ticks: u8,
+}
+
+pub fn SheepState.new(color: u8) -> SheepState {
+    SheepState {
+        color: color % SHEEP_COLOR_COUNT,
+        sheared: false,
+        eat_grass_ticks: 0u8,
+    }
+}
+
+priv fn pe_sheep_mix_pair(lo: u8, hi: u8) -> Option<u8> {
+    // Canonicalized vanilla wool dye indices:
+    // 0 white, 1 orange, 2 magenta, 3 light_blue, 4 yellow, 5 lime, 6 pink, 7 gray,
+    // 8 light_gray, 9 cyan, 10 purple, 11 blue, 12 brown, 13 green, 14 red, 15 black.
+    if lo == 0u8 && hi == 14u8 { return .Some(6u8) }       // white + red -> pink
+    if lo == 4u8 && hi == 14u8 { return .Some(1u8) }       // yellow + red -> orange
+    if lo == 0u8 && hi == 11u8 { return .Some(3u8) }       // white + blue -> light_blue
+    if lo == 11u8 && hi == 14u8 { return .Some(10u8) }     // blue + red -> purple
+    if lo == 0u8 && hi == 13u8 { return .Some(5u8) }       // white + green -> lime
+    if lo == 11u8 && hi == 13u8 { return .Some(9u8) }      // blue + green -> cyan
+    if lo == 0u8 && hi == 15u8 { return .Some(7u8) }       // white + black -> gray
+    if lo == 0u8 && hi == 7u8 { return .Some(8u8) }        // white + gray -> light_gray
+    if lo == 2u8 && hi == 10u8 { return .None }            // no 2-dye recipe
+    if lo == 6u8 && hi == 10u8 { return .Some(2u8) }       // pink + purple -> magenta
+    .None
+}
+
+/// Computes bred lamb wool color using vanilla 2-dye mixing rules, else 50/50 parent color.
+pub fn sheep_breed_color(col_a: u8, col_b: u8, mut rng: xb_rng.LegacyRandom) -> u8 {
+    let a = col_a % SHEEP_COLOR_COUNT
+    let b = col_b % SHEEP_COLOR_COUNT
+    if a == b {
+        return a
+    }
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    if pe_sheep_mix_pair(lo, hi) is .Some(mixed) {
+        return mixed
+    }
+    if rng.next_bool() { a } else { b }
+}
+
+/// Starts the 40-tick grass-eating animation if idle.
+pub fn sheep_start_eat_grass(mut s: SheepState) -> bool {
+    if s.eat_grass_ticks > 0u8 {
+        return false
+    }
+    s.eat_grass_ticks = SHEEP_EAT_GRASS_TICKS
+    true
+}
+
+/// Advances sheep grass-eating timer by one tick. Returns `true` when wool regrows.
+pub fn sheep_tick(mut s: SheepState) -> bool {
+    if s.eat_grass_ticks == 0u8 {
+        return false
+    }
+    s.eat_grass_ticks -= 1u8
+    if s.eat_grass_ticks == 0u8 {
+        let regrew = s.sheared
+        s.sheared = false
+        return regrew
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Rabbit
+// ---------------------------------------------------------------------------
+
+/// Per-rabbit variant (`0..=5` or `99` evil), carrot raid cooldown, and hop delay.
+@derive(Copy, Eq, Show)
+pub struct RabbitState {
+    pub variant: u8,
+    pub more_carrot_ticks: i32,
+    pub raiding_pos: Option<xb_math.BlockPos>,
+    pub jump_delay: u8,
+}
+
+pub fn RabbitState.new(variant: u8) -> RabbitState {
+    RabbitState {
+        variant,
+        more_carrot_ticks: 0,
+        raiding_pos: .None,
+        jump_delay: 0u8,
+    }
+}
+
+/// Rolls vanilla biome-appropriate rabbit variant (`0` brown, `1` white, `2` black,
+/// `3` white_splotched, `4` gold, `5` salt).
+pub fn rabbit_variant_for_biome(biome: str, mut rng: xb_rng.LegacyRandom) -> u8 {
+    if pe_animal_strip_ns(biome) == "desert" {
+        return RABBIT_VARIANT_GOLD
+    }
+    if pe_is_snowy_rabbit_biome(biome) {
+        let r = rng.next_int_bounded(100)
+        return if r < 80 { RABBIT_VARIANT_WHITE } else { RABBIT_VARIANT_WHITE_SPLOTCHED }
+    }
+    let r = rng.next_int_bounded(100)
+    if r < 50 {
+        RABBIT_VARIANT_BROWN
+    } else if r < 90 {
+        RABBIT_VARIANT_SALT
+    } else {
+        RABBIT_VARIANT_BLACK
+    }
+}
+
+/// Raids a carrot crop block: decrements `crop_age` or breaks stage 0, arming a 40-tick cooldown.
+/// Returns `(new_crop_age, broke_block)`.
+pub fn rabbit_raid_carrot(mut r: RabbitState, crop_age: u8) -> (u8, bool) {
+    r.more_carrot_ticks = RABBIT_CARROT_COOLDOWN_TICKS
+    if crop_age == 0u8 {
+        r.raiding_pos = .None
+        return (0u8, true)
+    }
+    (crop_age - 1u8, false)
+}
+
+/// Advances rabbit carrot-raid cooldown and hop landing delay by one tick.
+pub fn rabbit_tick(mut r: RabbitState) {
+    if r.more_carrot_ticks > 0 {
+        r.more_carrot_ticks -= 1
+    }
+    if r.jump_delay > 0u8 {
+        r.jump_delay -= 1u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Goat
+// ---------------------------------------------------------------------------
+
+/// Per-goat screaming flag, horns, ram cooldown, and wind-up target state.
+@derive(Copy, Show)
+pub struct GoatState {
+    pub screaming: bool,
+    pub has_left_horn: bool,
+    pub has_right_horn: bool,
+    pub ram_cooldown: u16,
+    pub ram_preparing_ticks: u8,
+    pub ram_target_id: u32,
+    pub ram_target_pos: (f64, f64, f64),
+}
+
+pub fn GoatState.new(screaming: bool) -> GoatState {
+    GoatState {
+        screaming,
+        has_left_horn: true,
+        has_right_horn: true,
+        ram_cooldown: 0u16,
+        ram_preparing_ticks: 0u8,
+        ram_target_id: 0u32,
+        ram_target_pos: (0.0, 0.0, 0.0),
+    }
+}
+
+/// Spawns a goat with 2% screaming chance and 10% adult unihorn chance.
+pub fn goat_spawn(mut rng: xb_rng.LegacyRandom, is_baby: bool) -> GoatState {
+    let screaming = rng.next_double() < GOAT_SCREAMING_CHANCE
+    let left = true
+    let right = true
+    if !is_baby && rng.next_float() < GOAT_UNIHORN_CHANCE {
+        if rng.next_float() < 0.5f32 {
+            left = false
+        } else {
+            right = false
+        }
+    }
+    GoatState {
+        screaming,
+        has_left_horn: left,
+        has_right_horn: right,
+        ram_cooldown: goat_roll_ram_cooldown(screaming, mut rng),
+        ram_preparing_ticks: 0u8,
+        ram_target_id: 0u32,
+        ram_target_pos: (0.0, 0.0, 0.0),
+    }
+}
+
+/// Inherits screaming trait: 100% if both screaming, 50% if one, 2% if neither.
+pub fn goat_breed_screaming(
+    a_screaming: bool,
+    b_screaming: bool,
+    mut rng: xb_rng.LegacyRandom,
+) -> bool {
+    if a_screaming && b_screaming {
+        true
+    } else if a_screaming || b_screaming {
+        rng.next_bool()
+    } else {
+        rng.next_double() < GOAT_SCREAMING_CHANCE
+    }
+}
+
+/// Rolls goat ram cooldown: `100..=300` for screaming, `600..=2400` for normal.
+pub fn goat_roll_ram_cooldown(screaming: bool, mut rng: xb_rng.LegacyRandom) -> u16 {
+    if screaming {
+        (100 + rng.next_int_bounded(201)).to_u16()
+    } else {
+        (600 + rng.next_int_bounded(1801)).to_u16()
+    }
+}
+
+/// True when `block_name` snaps a goat horn on ram impact (`#minecraft:snaps_goat_horn`).
+pub fn goat_is_horn_break_block(block_name: str) -> bool {
+    match pe_animal_strip_ns(block_name) {
+        "stone" => true,
+        "packed_ice" => true,
+        "iron_ore" => true,
+        "coal_ore" => true,
+        "copper_ore" => true,
+        "emerald_ore" => true,
+        "oak_log" => true,
+        "spruce_log" => true,
+        "birch_log" => true,
+        "jungle_log" => true,
+        "acacia_log" => true,
+        "dark_oak_log" => true,
+        "mangrove_log" => true,
+        "cherry_log" => true,
+        "pale_oak_log" => true,
+        _ => false,
+    }
+}
+
+/// Processes a goat ramming a block. Drops one horn (left first, then right) on horn-break blocks.
+/// Returns horn instrument variant `0..=3` (normal) or `4..=7` (screaming).
+pub fn goat_on_ram_block_hit(
+    mut g: GoatState,
+    block_name: str,
+    mut rng: xb_rng.LegacyRandom,
+) -> Option<u8> {
+    if !goat_is_horn_break_block(block_name) {
+        return .None
+    }
+    if g.has_left_horn {
+        g.has_left_horn = false
+    } else if g.has_right_horn {
+        g.has_right_horn = false
+    } else {
+        return .None
+    }
+    let base = if g.screaming { 4u8 } else { 0u8 }
+    let sub = rng.next_int_bounded(4).to_u8()
+    .Some(base + sub)
+}
+
+/// Returns vanilla goat ram knockback strength (`2.5` adult, `1.0` baby).
+pub fn goat_ram_knockback_strength(is_baby: bool) -> f64 {
+    if is_baby { GOAT_BABY_RAM_KNOCKBACK } else { GOAT_ADULT_RAM_KNOCKBACK }
+}
+
+/// Advances goat ram cooldown and 20-tick wind-up timer.
+/// Returns `true` when preparation completes and the goat begins charging.
+pub fn goat_tick(mut g: GoatState) -> bool {
+    if g.ram_cooldown > 0u16 {
+        g.ram_cooldown -= 1u16
+    }
+    if g.ram_preparing_ticks > 0u8 {
+        g.ram_preparing_ticks -= 1u8
+        return g.ram_preparing_ticks == 0u8
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Trader Llama & Wandering Trader
+// ---------------------------------------------------------------------------
+
+/// Per-trader-llama despawn delay, trader leash binding, and spit cooldown state.
+@derive(Copy, Eq, Show)
+pub struct TraderLlamaState {
+    pub despawn_delay: i32,
+    pub leashed_trader_id: u32,
+    pub spit_cooldown: u16,
+    pub strength: u8,
+}
+
+pub fn TraderLlamaState.new(leashed_trader_id: u32, strength: u8) -> TraderLlamaState {
+    let clamped = if strength < 1u8 { 1u8 } else if strength > 5u8 { 5u8 } else { strength }
+    TraderLlamaState {
+        despawn_delay: TRADER_DEFAULT_DESPAWN_DELAY,
+        leashed_trader_id,
+        spit_cooldown: 0u16,
+        strength: clamped,
+    }
+}
+
+/// True when a trader llama may spit to defend its trader or retaliate.
+pub fn trader_llama_can_spit(l: TraderLlamaState) -> bool {
+    l.spit_cooldown == 0u16
+}
+
+/// Arms the 40-tick llama spit cooldown.
+pub fn trader_llama_record_spit(mut l: TraderLlamaState) {
+    l.spit_cooldown = TRADER_LLAMA_SPIT_COOLDOWN_TICKS
+}
+
+/// Advances trader llama spit cooldown and despawn timer. Returns `true` when it should despawn.
+pub fn trader_llama_tick(mut l: TraderLlamaState, trader_alive: bool) -> bool {
+    if l.spit_cooldown > 0u16 {
+        l.spit_cooldown -= 1u16
+    }
+    if trader_alive && l.leashed_trader_id != 0u32 {
+        return false
+    }
+    if l.despawn_delay > 0 {
+        l.despawn_delay -= 1
+        return l.despawn_delay == 0
+    }
+    false
+}
+
+/// Per-wandering-trader despawn timer, trade-pause flag, and dusk/dawn potion state.
+@derive(Copy, Eq, Show)
+pub struct WanderingTraderState {
+    pub despawn_delay: i32,
+    pub is_trading: bool,
+    pub drink_invis_at_dusk: bool,
+    pub drink_milk_at_dawn: bool,
+}
+
+pub fn WanderingTraderState.new() -> WanderingTraderState {
+    WanderingTraderState {
+        despawn_delay: TRADER_DEFAULT_DESPAWN_DELAY,
+        is_trading: false,
+        drink_invis_at_dusk: false,
+        drink_milk_at_dawn: false,
+    }
+}
+
+/// Advances wandering trader potion schedule and despawn countdown (paused while trading).
+/// Returns `(potion_drunk, should_despawn)`.
+pub fn wandering_trader_tick(
+    mut t: WanderingTraderState,
+    time_of_day: u64,
+) -> (Option<str>, bool) {
+    let day_tick = time_of_day % 24000
+    let potion: Option<str> = .None
+    if day_tick >= 13000 && day_tick < 23000 {
+        if !t.drink_invis_at_dusk {
+            t.drink_invis_at_dusk = true
+            t.drink_milk_at_dawn = false
+            potion = .Some("invisibility")
+        }
+    } else if t.drink_invis_at_dusk && !t.drink_milk_at_dawn {
+        t.drink_milk_at_dawn = true
+        t.drink_invis_at_dusk = false
+        potion = .Some("milk")
+    }
+
+    let despawn = false
+    if !t.is_trading && t.despawn_delay > 0 {
+        t.despawn_delay -= 1
+        if t.despawn_delay == 0 {
+            despawn = true
+        }
+    }
+    (potion, despawn)
+}

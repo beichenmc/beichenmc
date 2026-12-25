@@ -1,0 +1,244 @@
+/// Diff-before-send entity delta tracker and O(nearby) per-viewer visibility synchronizer.
+namespace xb_entity
+
+/// Last-sent state snapshot used to suppress redundant updates for idle entities.
+@derive(Show)
+pub struct EntitySnapshot {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub flags: u16,
+    pub health: f32,
+    pub absorption: f32,
+    pub on_ground: bool,
+}
+
+/// Outbound delta record emitted only when at least one tracked field changed.
+@derive(Show)
+pub struct EntityDelta {
+    pub entity_id: i32,
+    pub pos_changed: bool,
+    pub rot_changed: bool,
+    pub vel_changed: bool,
+    pub meta_changed: bool,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub flags: u16,
+    pub health: f32,
+    pub on_ground: bool,
+}
+
+/// Tracks last-sent entity state and per-viewer tracked entity sets with reusable scratch buffers.
+pub struct EntityTracker {
+    pub last_sent: Map<i32, EntitySnapshot>,
+    pub viewer_sets: Map<u64, Set<i32>>,
+    pub scratch_candidates: Vec<u32>,
+    pub scratch_visible: Set<i32>,
+    pub scratch_remove: Vec<i32>,
+}
+
+pub fn EntityTracker.new() -> EntityTracker {
+    EntityTracker {
+        last_sent: Map.new(),
+        viewer_sets: Map.new(),
+        scratch_candidates: [],
+        scratch_visible: Set.new(),
+        scratch_remove: [],
+    }
+}
+
+pub fn EntityTracker.with_capacity(entity_cap: u64, viewer_cap: u64) -> EntityTracker {
+    EntityTracker {
+        last_sent: Map.with_capacity(entity_cap),
+        viewer_sets: Map.with_capacity(viewer_cap),
+        scratch_candidates: Vec.with_capacity(entity_cap),
+        scratch_visible: Set.with_capacity(entity_cap),
+        scratch_remove: Vec.with_capacity(entity_cap),
+    }
+}
+
+/// Drops cached last-sent state for a despawned entity.
+pub fn EntityTracker.forget_entity(mut tracker: EntityTracker, entity_id: i32) {
+    let _ = tracker.last_sent.remove(entity_id)
+}
+
+/// Drops visibility state for a disconnected viewer.
+pub fn EntityTracker.remove_viewer(mut tracker: EntityTracker, viewer_id: u64) {
+    let _ = tracker.viewer_sets.remove(viewer_id)
+}
+
+/// Emits deltas ONLY for live entities whose position, rotation, velocity, flags, health,
+/// absorption, or ground flag changed since the last flush. Zero allocations when steady-state.
+pub fn EntityTracker.compute_deltas(
+    mut tracker: EntityTracker,
+    tbl: EntityTable,
+    mut out_deltas: Vec<EntityDelta>,
+) {
+    let n = tbl.rows.len()
+    let v = tbl.rows.view_of()
+    for i in 0..n {
+        if !v.alive[i] {
+            continue
+        }
+        let eid = v.entity_id[i]
+        let x = v.x[i]
+        let y = v.y[i]
+        let z = v.z[i]
+        let yaw = v.yaw[i]
+        let pitch = v.pitch[i]
+        let vx = v.vx[i]
+        let vy = v.vy[i]
+        let vz = v.vz[i]
+        let flags = v.flags[i]
+        let health = v.health[i]
+        let absorption = v.absorption[i]
+        let on_ground = v.on_ground[i]
+
+        if tracker.last_sent.index_of_opt(eid) is .Some(map_idx) {
+            let values = tracker.last_sent.values_view_mut()
+            let prev = values[map_idx]
+            let pos_changed = x != prev.x || y != prev.y || z != prev.z || on_ground != prev.on_ground
+            let rot_changed = yaw != prev.yaw || pitch != prev.pitch
+            let vel_changed = vx != prev.vx || vy != prev.vy || vz != prev.vz
+            let meta_changed = flags != prev.flags || health != prev.health || absorption != prev.absorption
+            if pos_changed || rot_changed || vel_changed || meta_changed {
+                values[map_idx] = EntitySnapshot {
+                    x, y, z, yaw, pitch, vx, vy, vz, flags, health, absorption, on_ground,
+                }
+                out_deltas.push(EntityDelta {
+                    entity_id: eid,
+                    pos_changed,
+                    rot_changed,
+                    vel_changed,
+                    meta_changed,
+                    x, y, z, yaw, pitch, vx, vy, vz, flags, health, on_ground,
+                })
+            }
+        } else {
+            tracker.last_sent.insert(eid, EntitySnapshot {
+                x, y, z, yaw, pitch, vx, vy, vz, flags, health, absorption, on_ground,
+            })
+            out_deltas.push(EntityDelta {
+                entity_id: eid,
+                pos_changed: true,
+                rot_changed: true,
+                vel_changed: true,
+                meta_changed: true,
+                x, y, z, yaw, pitch, vx, vy, vz, flags, health, on_ground,
+            })
+        }
+    }
+}
+
+priv fn apply_viewer_diff(
+    mut tracked: Set<i32>,
+    tbl: EntityTable,
+    vx: f64,
+    vz: f64,
+    range_sq: f64,
+    candidates: Vec<u32>,
+    mut visible: Set<i32>,
+    mut to_remove: Vec<i32>,
+    mut out_spawn: Vec<i32>,
+    mut out_despawn: Vec<i32>,
+) {
+    let v = tbl.rows.view_of()
+    let row_len = tbl.rows.len()
+    for i in 0..candidates.len() {
+        let idx = candidates[i].to_u64()
+        if idx < row_len && v.alive[idx] {
+            let dx = v.x[idx] - vx
+            let dz = v.z[idx] - vz
+            if dx * dx + dz * dz <= range_sq {
+                let eid = v.entity_id[idx]
+                let _ = visible.insert(eid)
+                if !tracked.contains(eid) {
+                    out_spawn.push(eid)
+                }
+            }
+        }
+    }
+
+    let items = tracked.items_view()
+    for i in 0..items.len() {
+        let eid = items[i]
+        if !visible.contains(eid) {
+            out_despawn.push(eid)
+            to_remove.push(eid)
+        }
+    }
+
+    for i in 0..out_spawn.len() {
+        let _ = tracked.insert(out_spawn[i])
+    }
+    for i in 0..to_remove.len() {
+        let _ = tracked.remove(to_remove[i])
+    }
+}
+
+/// Synchronizes one viewer's tracked entity set using `SpatialGrid` (O(nearby)).
+/// Appends newly visible entity IDs to `out_spawn` and out-of-range/despawned IDs to `out_despawn`.
+pub fn EntityTracker.sync_viewer_visibility(
+    mut tracker: EntityTracker,
+    viewer_id: u64,
+    vx: f64,
+    vz: f64,
+    range_blocks: f64,
+    grid: SpatialGrid,
+    tbl: EntityTable,
+    mut out_spawn: Vec<i32>,
+    mut out_despawn: Vec<i32>,
+) {
+    let v_idx = match tracker.viewer_sets.index_of_opt(viewer_id) {
+        .Some(idx) => idx,
+        .None => tracker.viewer_sets.put(viewer_id, Set.new()),
+    }
+    if range_blocks < 0.0 {
+        return
+    }
+    let range_sq = range_blocks * range_blocks
+    tracker.scratch_candidates.clear()
+    tracker.scratch_visible.clear()
+    tracker.scratch_remove.clear()
+
+    let q = xb_math.Aabb.new(vx - range_blocks, -1.0e30, vz - range_blocks, vx + range_blocks, 1.0e30, vz + range_blocks)
+    grid.query_aabb(tbl, q, -1, mut tracker.scratch_candidates)
+
+    let candidates = std.mem.take(mut tracker.scratch_candidates)
+    let visible = std.mem.take(mut tracker.scratch_visible)
+    let to_remove = std.mem.take(mut tracker.scratch_remove)
+    let spawn_buf = std.mem.take(mut out_spawn)
+    let despawn_buf = std.mem.take(mut out_despawn)
+
+    tracker.viewer_sets.with_value_mut(v_idx) { mut tracked =>
+        apply_viewer_diff(
+            mut tracked,
+            tbl,
+            vx,
+            vz,
+            range_sq,
+            candidates,
+            mut visible,
+            mut to_remove,
+            mut spawn_buf,
+            mut despawn_buf,
+        )
+    }
+
+    tracker.scratch_candidates = candidates
+    tracker.scratch_visible = visible
+    tracker.scratch_remove = to_remove
+    out_spawn = spawn_buf
+    out_despawn = despawn_buf
+}

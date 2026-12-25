@@ -1,0 +1,2214 @@
+/// Native addon host trampoline and exhaustive JSON/binary host-op dispatch.
+namespace xb_native_host
+
+// ---------------------------------------------------------------------------
+// Silent no-op transport used by unit tests and reactor-less host contexts
+// ---------------------------------------------------------------------------
+
+priv layer NativeNoopNet: xb_net.NetTransport {
+    fn local_port() -> u16 { 0u16 }
+    fn conn_count() -> u64 { 0u64 }
+    fn poll_events(_timeout_ns: Option<u64>, mut out: Vec<xb_net.NetEvent>) -> u64 fails { xb_net.NetError } {
+        out.clear()
+        0u64
+    }
+    fn send_frame(_id: xb_net.ConnId, _payload: [u8]) fails { xb_net.NetError } {}
+    fn set_compression(_id: xb_net.ConnId, _threshold: i32) fails { xb_net.NetError } {}
+    fn disconnect(_id: xb_net.ConnId, _reason: str) {}
+    fn shutdown() {}
+}
+
+// ---------------------------------------------------------------------------
+// C-ABI trampoline (called by native_dl.c)
+// ---------------------------------------------------------------------------
+
+/// Permanent C-ABI entrypoint invoked by `native_dl.c` (`c_host_call_trampoline`).
+/// Avoids storing a call-scoped FFI callback thunk across FFI boundaries.
+@c_fn("xb_nat_host_trampoline_c")
+pub fn xb_nat_host_trampoline_c(host_ctx: u64, op: u32, req: [u8]) -> i32 {
+    provide { std.sys.SystemFs, std.sys.Poll.Live, std.sys.Net.Live, xb_plugins.HotLoader.Native, NativeDl } {
+        xb_nat_host_trampoline(host_ctx, op, req)
+    }
+}
+
+pub fn xb_nat_host_trampoline(
+    host_ctx: u64,
+    op: u32,
+    req: [u8],
+) -> i32 needs { std.sys.Fs, std.sys.Poll, std.sys.Net, xb_plugins.HotLoader, NativeDl } {
+    if host_ctx == 0u64 {
+        return xb_native_abi.STATUS_ERR
+    }
+    let ctx_opt = std.hot.try_with_box_mut<ScopedHostCtx, (u64, u64, u64)>(host_ctx) { mut ctx =>
+        (ctx.srv_box, ctx.mgr_box, ctx.addon_idx)
+    }
+    let .Some(ctx_parts) = ctx_opt else {
+        return xb_native_abi.STATUS_ERR
+    }
+    let srv_box = ctx_parts.0
+    let mgr_box = ctx_parts.1
+    let addon_idx = ctx_parts.2
+    if srv_box == 0u64 || mgr_box == 0u64 {
+        return xb_native_abi.STATUS_ERR
+    }
+    let reactor_box_opt = std.hot.try_with_box_mut<NativeAddonManager, u64>(mgr_box) { mut mgr =>
+        mgr.live_reactor_box
+    }
+    let reactor_box: u64 = match reactor_box_opt {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    if reactor_box != 0u64 {
+        let shared_opt = std.hot.try_with_box_mut<LiveNetBridge, LiveNetBridge>(reactor_box) { mut b =>
+            LiveNetBridge {
+                reactor: b.reactor.share(),
+                frames: b.frames.share(),
+            }
+        }
+        match shared_opt {
+            .Some(LiveNetBridge { reactor: r_share, frames: f_share }) => {
+                let result = std.sync.Shared.with(f_share) { fp =>
+                    run_with_live_net(r_share, fp, mut srv_box, mgr_box, addon_idx, op, req)
+                }
+                std.sync.Shared.release_mutex(move r_share)
+                std.sync.Shared.release_with(move f_share, { move fp => xb_net.FramePool.release(move fp) })
+                let (rc, resp) = result
+                native_dl_set_trampoline_resp(resp.view_of())
+                return rc
+            },
+            .None => {},
+        }
+    }
+    let result = provide { NativeNoopNet } {
+        run_host_op_boxed(mut srv_box, mgr_box, addon_idx, op, req)
+    }
+    let (rc, resp) = result
+    native_dl_set_trampoline_resp(resp.view_of())
+    rc
+}
+
+priv fn run_with_live_net(
+    r_share: std.sync.Shared<std.sync.Mutex<xb_net.LiveReactor>>,
+    fp: xb_net.FramePool,
+    mut srv_box: u64,
+    mgr_box: u64,
+    addon_idx: u64,
+    op: u32,
+    req: [u8],
+) -> (i32, Vec<u8>) needs { std.sys.Fs, std.sys.Poll, std.sys.Net, xb_plugins.HotLoader } {
+    provide { xb_net.NetTransport.Live(r_share, fp) } {
+        run_host_op_boxed(mut srv_box, mgr_box, addon_idx, op, req)
+    }
+}
+
+priv fn run_host_op_boxed(
+    mut srv_box: u64,
+    mgr_box: u64,
+    addon_idx: u64,
+    op: u32,
+    req: [u8],
+) -> (i32, Vec<u8>) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let out_opt = std.hot.try_with_box_mut<xb_server.ServerState, (i32, Vec<u8>)>(srv_box) { mut srv =>
+        let inner = std.hot.try_with_box_mut<NativeAddonManager, (i32, Vec<u8>)>(mgr_box) { mut mgr =>
+            if addon_idx < mgr.addons.len() {
+                handle_host_op(mut srv, mut mgr.addons[addon_idx].state, op, req)
+            } else {
+                let fallback = AddonHostState.new("native-addon")
+                handle_host_op(mut srv, mut fallback, op, req)
+            }
+        }
+        match inner {
+            .Some(v) => v,
+            .None => (xb_native_abi.STATUS_ERR, []),
+        }
+    }
+    match out_opt {
+        .Some(v) => v,
+        .None => (xb_native_abi.STATUS_ERR, []),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binary + JSON host op dispatcher
+// ---------------------------------------------------------------------------
+
+pub fn handle_host_op(
+    mut srv: xb_server.ServerState,
+    mut state: AddonHostState,
+    op: u32,
+    req: [u8],
+) -> (i32, Vec<u8>) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if op == xb_native_abi.HOST_OP_JSON {
+        match xb_native_abi.decode_host_request(req) {
+        .Ok(parsed) => {
+            let resp = dispatch_json_request(mut srv, mut state, move parsed)
+                let text = xb_native_abi.encode_host_response(resp)
+                (xb_native_abi.STATUS_OK, std.bytes.of_str(text))
+            },
+            .Err(err) => {
+                let resp = xb_native_abi.HostResponse.Err { message: "invalid json request: $err" }
+                let text = xb_native_abi.encode_host_response(resp)
+                (xb_native_abi.STATUS_OK, std.bytes.of_str(text))
+            },
+        }
+    } else if op == xb_native_abi.HOST_OP_SEND_RAW_PACKET_BIN {
+        match xb_native_abi.unpack_send_raw_packet(req) {
+            .Some(pkt) => {
+                let eid = pkt.0
+                let packet_id = pkt.1
+                let body = pkt.2
+                if xb_server.native_send_raw_packet_to_eid(mut srv, eid, packet_id, body.view_of()) {
+                    (xb_native_abi.STATUS_OK, [])
+                } else {
+                    (xb_native_abi.STATUS_ERR, [])
+                }
+            },
+            .None => (xb_native_abi.STATUS_ERR, []),
+        }
+    } else if op == xb_native_abi.HOST_OP_BROADCAST_RAW_PACKET_BIN {
+        match xb_native_abi.unpack_broadcast_raw_packet(req) {
+            .Some(pkt) => {
+                let world = pkt.0
+                let packet_id = pkt.1
+                let body = pkt.2
+                if xb_server.native_broadcast_raw_packet(mut srv, world, packet_id, body.view_of()) {
+                    (xb_native_abi.STATUS_OK, [])
+                } else {
+                    (xb_native_abi.STATUS_ERR, [])
+                }
+            },
+            .None => (xb_native_abi.STATUS_ERR, []),
+        }
+    } else if op == xb_native_abi.HOST_OP_GET_BLOCK_STATE_ID_BIN
+        || op == xb_native_abi.HOST_OP_GET_BLOCK_STATE_ID_IF_LOADED_BIN
+    {
+        match xb_native_abi.unpack_get_block_state(req) {
+            .Some(q) => {
+                let world = q.0
+                let x = q.1
+                let y = q.2
+                let z = q.3
+                let state_id: u32 = match xb_server.native_get_block_state_if_loaded(srv, world, x, y, z) {
+                    .Some(id) => id,
+                    .None => std.u32.MAX,
+                }
+                (xb_native_abi.STATUS_OK, xb_native_abi.pack_u32_le(state_id))
+            },
+            .None => (xb_native_abi.STATUS_ERR, []),
+        }
+    } else if op == xb_native_abi.HOST_OP_SET_BLOCK_STATE_ID_BIN {
+        match xb_native_abi.unpack_set_block_state(req) {
+            .Some(q) => {
+                let world = q.0
+                let x = q.1
+                let y = q.2
+                let z = q.3
+                let state_id = q.4
+                let flags = q.5
+                let ok = xb_server.native_set_block_state(mut srv, world, x, y, z, state_id, flags)
+                let out: Vec<u8> = Vec.with_capacity(1u64)
+                if ok {
+                    out.push(1u8)
+                } else {
+                    out.push(0u8)
+                }
+                (xb_native_abi.STATUS_OK, move out)
+            },
+            .None => (xb_native_abi.STATUS_ERR, []),
+        }
+    } else {
+        (xb_native_abi.STATUS_UNSUPPORTED, [])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small shared helpers
+// ---------------------------------------------------------------------------
+
+pub fn extract_plain_text_from_json(json_str: str) -> str {
+    let trimmed = json_str.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let raw = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let kind_opt: Option<std.json.Kind> = try {
+        .Some(cur.kind()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match kind_opt {
+        .Some(kind) => match kind {
+            .Str => try {
+                cur.as_str()?
+            } catch {
+                std.json.Bad { .. } => trimmed.clone(),
+            },
+            .Object => {
+                let out = std.bytes.Bytes.new()
+                collect_json_component_text(cur, mut out)
+                try {
+                    out.to_str()?
+                } catch {
+                    std.Malformed { .. } => trimmed.clone(),
+                }
+            },
+            .Array => {
+                let out = std.bytes.Bytes.new()
+                collect_json_array_text(cur, mut out)
+                try {
+                    out.to_str()?
+                } catch {
+                    std.Malformed { .. } => trimmed.clone(),
+                }
+            },
+            _ => trimmed.clone(),
+        },
+        .None => trimmed.clone(),
+    }
+}
+
+priv fn json_is_str(cur: std.json.Cursor) -> bool {
+    let k_opt: Option<std.json.Kind> = try {
+        .Some(cur.kind()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match k_opt {
+        .Some(k) => k is .Str,
+        .None => false,
+    }
+}
+
+priv fn json_is_object(cur: std.json.Cursor) -> bool {
+    let k_opt: Option<std.json.Kind> = try {
+        .Some(cur.kind()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match k_opt {
+        .Some(k) => k is .Object,
+        .None => false,
+    }
+}
+
+priv fn collect_json_component_text(cur: std.json.Cursor, mut out: std.bytes.Bytes) {
+    let text_opt: Option<std.json.Cursor> = try {
+        cur.get_field("text")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if text_opt is .Some(tc) {
+        if json_is_str(tc) {
+            let s_opt: Option<str> = try {
+                .Some(tc.as_str()?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if s_opt is .Some(s) {
+                out.push_str(s)
+            }
+        }
+    }
+    let extra_opt: Option<std.json.Cursor> = try {
+        cur.get_field("extra")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if extra_opt is .Some(ec) {
+        collect_json_array_text(ec, mut out)
+    }
+}
+
+priv fn collect_json_array_text(cur: std.json.Cursor, mut out: std.bytes.Bytes) {
+    let c = cur
+    loop {
+        let next_opt: Option<std.json.Cursor> = try {
+            c.next_elem()?
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match next_opt {
+            .None => break,
+            .Some(elem) => {
+                if json_is_str(elem) {
+                    let s_opt: Option<str> = try {
+                        .Some(elem.as_str()?)
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    if s_opt is .Some(s) {
+                        out.push_str(s)
+                    }
+                } else if json_is_object(elem) {
+                    collect_json_component_text(elem, mut out)
+                }
+            },
+        }
+    }
+}
+
+priv fn b64_encode(bytes: [u8]) -> str {
+    if bytes.len() == 0u64 {
+        return ""
+    }
+    std.enc.base64_str(bytes, .Standard)
+}
+
+priv fn b64_decode(text: str) -> Option<Vec<u8>> {
+    if text.is_empty() {
+        return .Some([])
+    }
+    let raw = std.bytes.of_str(text)
+    let decoded = try {
+        std.enc.base64_decode_vec(raw.view_of(), .Standard)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(decoded)
+}
+
+priv fn stack_to_b64(srv: xb_server.ServerState, st: xb_menu.ItemStack) -> str {
+    let bytes = xb_server.native_item_stack_to_wire_bytes(srv, st)
+    b64_encode(bytes.view_of())
+}
+
+priv fn stack_from_b64(srv: xb_server.ServerState, text: str) -> Option<xb_menu.ItemStack> {
+    if text.is_empty() {
+        return .None
+    }
+    let bytes_opt = b64_decode(text)
+    let .Some(bytes) = bytes_opt else {
+        return .None
+    }
+    let st = xb_server.native_item_stack_from_wire_bytes(srv, bytes.view_of())
+    if xb_menu.is_empty(st) {
+        return .None
+    }
+    .Some(st)
+}
+
+priv fn stack_from_b64_or_empty(srv: xb_server.ServerState, text: str) -> xb_menu.ItemStack {
+    match stack_from_b64(srv, text) {
+        .Some(st) => st,
+        .None => xb_menu.ItemStack.empty(),
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        b.push_byte(std.text.ascii_lower(s.byte(i)))
+    }
+    b.to_str() catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn world_kind_name(world: str) -> u8 {
+    let low = ascii_lower(world.trim())
+    if low == "world_nether" || low == "the_nether" || low == "nether" || low == "minecraft:the_nether" {
+        1u8
+    } else if low == "world_the_end" || low == "the_end" || low == "end" || low == "minecraft:the_end" {
+        2u8
+    } else {
+        0u8
+    }
+}
+
+priv fn is_known_world(world: str) -> bool {
+    let low = ascii_lower(world.trim())
+    low == "world"
+        || low == "overworld"
+        || low == "minecraft:overworld"
+        || low == "world_nether"
+        || low == "the_nether"
+        || low == "nether"
+        || low == "minecraft:the_nether"
+        || low == "world_the_end"
+        || low == "the_end"
+        || low == "end"
+        || low == "minecraft:the_end"
+}
+
+priv fn difficulty_name(d: u8) -> str {
+    match d {
+        0u8 => "peaceful",
+        1u8 => "easy",
+        3u8 => "hard",
+        _ => "normal",
+    }
+}
+
+priv fn difficulty_from_name(name: str) -> u8 {
+    let low = ascii_lower(name.trim())
+    if low == "peaceful" || low == "0" {
+        0u8
+    } else if low == "easy" || low == "1" {
+        1u8
+    } else if low == "hard" || low == "3" {
+        3u8
+    } else {
+        2u8
+    }
+}
+
+priv fn build_world_border(srv: xb_server.ServerState) -> xb_native_abi.WorldBorderDto {
+    xb_native_abi.WorldBorderDto {
+        center_x: srv.stage7.world_border.center_x,
+        center_z: srv.stage7.world_border.center_z,
+        size: srv.stage7.world_border.size,
+        damage_amount: srv.stage7.world_border.damage_per_block,
+        damage_buffer: srv.stage7.world_border.damage_safe_zone,
+        warning_distance: srv.stage7.world_border.warning_blocks,
+        warning_time_ticks: srv.stage7.world_border.warning_time,
+    }
+}
+
+priv fn world_dto(srv: xb_server.ServerState, world: str) -> xb_native_abi.WorldDto {
+    let kind = world_kind_name(world)
+    let short_name: str = if kind == 1u8 {
+        "world_nether"
+    } else if kind == 2u8 {
+        "world_the_end"
+    } else {
+        "world"
+    }
+    let dim_id: str = if kind == 1u8 {
+        "minecraft:the_nether"
+    } else if kind == 2u8 {
+        "minecraft:the_end"
+    } else {
+        "minecraft:overworld"
+    }
+    let min_y: i32 = srv.flat_spec.min_y
+    let max_y: i32 = min_y + (srv.flat_spec.section_count * 16u64).to_i32() - 1i32
+    let border = build_world_border(srv)
+    xb_native_abi.WorldDto {
+        id: dim_id.clone(),
+        name: short_name,
+        dimension_type: dim_id,
+        seed: srv.level_dat.seed,
+        min_y,
+        max_y,
+        spawn: xb_native_abi.BlockPosDto {
+            x: srv.spawn_x.to_i32(),
+            y: srv.spawn_y.to_i32(),
+            z: srv.spawn_z.to_i32(),
+        },
+        time: xb_server.native_world_time(srv),
+        storm: srv.stage7.weather.raining,
+        thunder: srv.stage7.weather.thundering,
+        difficulty: difficulty_name(srv.difficulty),
+        border,
+    }
+}
+
+priv fn chunk_biome_id(col: xb_world_core.ChunkColumn, pos: xb_native_abi.BlockPosDto) -> Option<u32> {
+    let dy = pos.y - col.min_y
+    if dy < 0 {
+        return .None
+    }
+    let sec_idx = (dy >> 4).to_u64()
+    if sec_idx >= col.sections.len() {
+        return .None
+    }
+    let qx = ((pos.x & 15) >> 2).to_u64()
+    let qy = ((dy & 15) >> 2).to_u64()
+    let qz = ((pos.z & 15) >> 2).to_u64()
+    .Some(col.sections[sec_idx].get_biome(qx, qy, qz))
+}
+
+priv fn biome_at(srv: xb_server.ServerState, world: str, pos: xb_native_abi.BlockPosDto) -> str {
+    let cp = xb_math.ChunkPos { x: pos.x >> 4, z: pos.z >> 4 }
+    let kind = world_kind_name(world)
+    let bid: Option<u32> = if kind == 1u8 {
+        match srv.stage10.nether_world.get_chunk_view(cp) {
+            .Some(col) => chunk_biome_id(col, pos),
+            .None => .None,
+        }
+    } else if kind == 2u8 {
+        match srv.stage10.end_world.get_chunk_view(cp) {
+            .Some(col) => chunk_biome_id(col, pos),
+            .None => .None,
+        }
+    } else {
+        match srv.world.get_chunk_view(cp) {
+            .Some(col) => chunk_biome_id(col, pos),
+            .None => .None,
+        }
+    }
+    match bid {
+        .Some(id) => {
+            let idx = id.to_u64()
+            if idx < srv.biome_names.len() {
+                srv.biome_names[idx].clone()
+            } else {
+                "minecraft:plains"
+            }
+        },
+        .None => "minecraft:plains",
+    }
+}
+
+priv fn biome_temperature(name: str) -> f64 {
+    let low = ascii_lower(name.trim())
+    if low.contains("desert") || low.contains("badlands") || low.contains("nether") {
+        1.6f64
+    } else if low.contains("jungle") {
+        0.95f64
+    } else if low.contains("savanna") {
+        1.0f64
+    } else if low.contains("warm_ocean") || low.contains("swamp") {
+        0.8f64
+    } else if low.contains("snowy") || low.contains("frozen") || low.contains("cold_ocean") {
+        0.0f64
+    } else if low.contains("taiga") || low.contains("windswept") || low.contains("stony_peaks") {
+        0.25f64
+    } else {
+        0.6f64
+    }
+}
+
+priv fn effect_kind_from_name(raw: str) -> Option<xb_player.EffectKind> {
+    let trimmed = raw.trim()
+    let key = if trimmed.starts_with("minecraft:") {
+        let rest = trimmed[10..trimmed.len()].clone()
+        ascii_lower(rest)
+    } else {
+        ascii_lower(trimmed)
+    }
+    if key == "speed" {
+        .Some(.Speed)
+    } else if key == "slowness" {
+        .Some(.Slowness)
+    } else if key == "strength" {
+        .Some(.Strength)
+    } else if key == "weakness" {
+        .Some(.Weakness)
+    } else if key == "instant_health" {
+        .Some(.InstantHealth)
+    } else if key == "instant_damage" {
+        .Some(.InstantDamage)
+    } else if key == "jump_boost" {
+        .Some(.JumpBoost)
+    } else if key == "regeneration" {
+        .Some(.Regeneration)
+    } else if key == "resistance" {
+        .Some(.Resistance)
+    } else if key == "fire_resistance" {
+        .Some(.FireResistance)
+    } else if key == "absorption" {
+        .Some(.Absorption)
+    } else if key == "poison" {
+        .Some(.Poison)
+    } else if key == "wither" {
+        .Some(.Wither)
+    } else if key == "slow_falling" {
+        .Some(.SlowFalling)
+    } else if key == "saturation" {
+        .Some(.Saturation)
+    } else if key == "hunger" {
+        .Some(.Hunger)
+    } else {
+        .None
+    }
+}
+
+priv fn effect_name(kind: xb_player.EffectKind) -> str {
+    "minecraft:${xb_player.EffectKind.registry_name(kind)}"
+}
+
+priv fn entity_kind_name(kind: xb_entity.EntityKind) -> str {
+    match kind {
+        .Player => "minecraft:player",
+        .DroppedItem => "minecraft:item",
+        .Arrow => "minecraft:arrow",
+        .CrossbowBolt => "minecraft:arrow",
+        .Trident => "minecraft:trident",
+        .EnderPearl => "minecraft:ender_pearl",
+        .SplashPotion => "minecraft:splash_potion",
+        .Snowball => "minecraft:snowball",
+        .Generic => "minecraft:marker",
+    }
+}
+
+priv fn mob_kind_name(kind_id: u8) -> str {
+    match kind_id {
+        0u8 => "minecraft:cow",
+        1u8 => "minecraft:pig",
+        2u8 => "minecraft:sheep",
+        3u8 => "minecraft:chicken",
+        4u8 => "minecraft:villager",
+        5u8 => "minecraft:horse",
+        6u8 => "minecraft:cat",
+        7u8 => "minecraft:bee",
+        8u8 => "minecraft:axolotl",
+        9u8 => "minecraft:squid",
+        10u8 => "minecraft:cod",
+        11u8 => "minecraft:wolf",
+        12u8 => "minecraft:iron_golem",
+        13u8 => "minecraft:spider",
+        14u8 => "minecraft:enderman",
+        15u8 => "minecraft:piglin",
+        16u8 => "minecraft:zombified_piglin",
+        17u8 => "minecraft:zombie",
+        18u8 => "minecraft:skeleton",
+        19u8 => "minecraft:creeper",
+        20u8 => "minecraft:witch",
+        21u8 => "minecraft:pillager",
+        22u8 => "minecraft:ravager",
+        23u8 => "minecraft:phantom",
+        24u8 => "minecraft:drowned",
+        25u8 => "minecraft:guardian",
+        26u8 => "minecraft:blaze",
+        27u8 => "minecraft:ghast",
+        28u8 => "minecraft:wither_skeleton",
+        29u8 => "minecraft:hoglin",
+        30u8 => "minecraft:piglin_brute",
+        31u8 => "minecraft:shulker",
+        32u8 => "minecraft:breeze",
+        33u8 => "minecraft:wither",
+        34u8 => "minecraft:ender_dragon",
+        35u8 => "minecraft:warden",
+        36u8 => "minecraft:boat",
+        37u8 => "minecraft:minecart",
+        _ => "minecraft:mob",
+    }
+}
+
+priv fn kind_filter_matches(kind_name: str, filter: Option<str>) -> bool {
+    match filter {
+        .None => true,
+        .Some(raw) => {
+            let f = ascii_lower(raw.trim())
+            if f.is_empty() || f == "*" {
+                true
+            } else {
+                let full = if f.contains(":") { f.clone() } else { "minecraft:$f" }
+                ascii_lower(kind_name) == full
+            }
+        },
+    }
+}
+
+priv fn entity_row_dto(srv: xb_server.ServerState, row: xb_entity.EntityRow) -> xb_native_abi.EntityDto {
+    let _ = srv
+    xb_native_abi.EntityDto {
+        eid: row.entity_id,
+        uuid: "00000000-0000-0000-0000-000000000000",
+        kind: entity_kind_name(row.kind),
+        world: "world",
+        x: row.x,
+        y: row.y,
+        z: row.z,
+        yaw: row.yaw,
+        pitch: row.pitch,
+        vx: row.vx,
+        vy: row.vy,
+        vz: row.vz,
+        health: .Some(row.health),
+        max_health: .Some(row.max_health.to_f64()),
+        custom_name_json: .None,
+        custom_name_visible: false,
+        invulnerable: false,
+        no_gravity: false,
+        no_ai: false,
+        silent: false,
+        glowing: (row.flags & xb_entity.FLAG_GLOWING) != 0u16,
+        vehicle: .None,
+        passengers: [],
+        item_stack_b64: .None,
+    }
+}
+
+priv fn mob_dto_at(srv: xb_server.ServerState, row: u64) -> xb_native_abi.EntityDto {
+    let mv = srv.stage8.mobs.hot.view_of()
+    xb_native_abi.EntityDto {
+        eid: mv.entity_id[row].to_i32(),
+        uuid: "00000000-0000-0000-0000-000000000000",
+        kind: mob_kind_name(mv.kind_id[row]),
+        world: "world",
+        x: mv.x[row],
+        y: mv.y[row],
+        z: mv.z[row],
+        yaw: mv.yaw[row],
+        pitch: mv.pitch[row],
+        vx: mv.vx[row],
+        vy: mv.vy[row],
+        vz: mv.vz[row],
+        health: .Some(mv.hp[row]),
+        max_health: .Some(mv.max_hp[row].to_f64()),
+        custom_name_json: .None,
+        custom_name_visible: false,
+        invulnerable: false,
+        no_gravity: false,
+        no_ai: false,
+        silent: false,
+        glowing: false,
+        vehicle: .None,
+        passengers: [],
+        item_stack_b64: .None,
+    }
+}
+
+priv fn snapshot_node_value(snap: xb_native_abi.PermSnapshotDto, node: str) -> Option<bool> {
+    let want = node.trim()
+    let found: Option<bool> = .None
+    let wild: Option<bool> = .None
+    for i in 0..snap.nodes.len() {
+        let nd = snap.nodes[i].node.trim()
+        if nd == want {
+            found = .Some(snap.nodes[i].value)
+        }
+        if nd == "*" {
+            wild = .Some(snap.nodes[i].value)
+        }
+    }
+    match found {
+        .Some(v) => .Some(v),
+        .None => wild,
+    }
+}
+
+priv fn push_unique_name(mut names: Vec<str>, raw: str) {
+    let low = ascii_lower(raw.trim())
+    if low.is_empty() {
+        return
+    }
+    for i in 0..names.len() {
+        if names[i] == low {
+            return
+        }
+    }
+    names.push(low)
+}
+
+priv fn tick_dto_eq(a: xb_native_abi.PlayerTickDto, b: xb_native_abi.PlayerTickDto) -> bool {
+    a.eid == b.eid
+        && a.world == b.world
+        && a.x == b.x
+        && a.y == b.y
+        && a.z == b.z
+        && a.yaw == b.yaw
+        && a.pitch == b.pitch
+        && a.vx == b.vx
+        && a.vy == b.vy
+        && a.vz == b.vz
+        && a.on_ground == b.on_ground
+        && a.gamemode == b.gamemode
+        && a.health == b.health
+        && a.max_health == b.max_health
+        && a.absorption == b.absorption
+        && a.food == b.food
+        && a.saturation == b.saturation
+        && a.xp_level == b.xp_level
+        && a.xp_progress == b.xp_progress
+        && a.fire_ticks == b.fire_ticks
+        && a.fall_distance == b.fall_distance
+        && a.sneaking == b.sneaking
+        && a.sprinting == b.sprinting
+        && a.allow_flight == b.allow_flight
+        && a.flying == b.flying
+        && a.fly_speed == b.fly_speed
+        && a.invulnerable == b.invulnerable
+        && a.dead == b.dead
+        && a.held_slot == b.held_slot
+        && a.op_level == b.op_level
+        && a.ping_ms == b.ping_ms
+}
+
+priv fn ingredient_choice(srv: xb_server.ServerState, ing: xb_native_abi.RecipeIngredientDto) -> xb_menu.IngredientChoice {
+    let ids: Vec<u32> = []
+    for i in 0..ing.items.len() {
+        if xb_server.resolve_item_id(srv, ing.items[i]) is .Some(item_id) {
+            ids.push(item_id)
+        }
+    }
+    xb_menu.IngredientChoice { item_ids: move ids, tag: "" }
+}
+
+priv fn remove_shaped_recipe(mut book: xb_menu.RecipeBook, id: str) {
+    let old = std.mem.replace(mut book.shaped, [])
+    let kept: Vec<xb_menu.ShapedRecipe> = Vec.with_capacity(old.len())
+    for item in move old {
+        if item.id != id {
+            kept.push(move item)
+        }
+    }
+    book.shaped = move kept
+}
+
+priv fn remove_shapeless_recipe(mut book: xb_menu.RecipeBook, id: str) {
+    let old = std.mem.replace(mut book.shapeless, [])
+    let kept: Vec<xb_menu.ShapelessRecipe> = Vec.with_capacity(old.len())
+    for item in move old {
+        if item.id != id {
+            kept.push(move item)
+        }
+    }
+    book.shapeless = move kept
+}
+
+priv fn remove_custom_recipe_name(mut names: Vec<str>, id: str) {
+    let kept: Vec<str> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        if names[i] != id {
+            kept.push(names[i].clone())
+        }
+    }
+    names = move kept
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive JSON HostRequest dispatch
+// ---------------------------------------------------------------------------
+
+pub fn dispatch_json_request(
+    mut srv: xb_server.ServerState,
+    mut state: AddonHostState,
+    move req: xb_native_abi.HostRequest,
+) -> xb_native_abi.HostResponse needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    match req {
+        .Log { level, message } => {
+            let low = ascii_lower(level.trim())
+            let line = "[$low] [${state.name}] $message"
+            srv.log_line(line)
+            xb_native_abi.HostResponse.Ok
+        },
+        .GetServerInfo => {
+            let tps: f64 = if srv.mspt_last_ms > 0.0f64 {
+                std.f64.min(20.0f64, 1000.0f64 / srv.mspt_last_ms)
+            } else {
+                20.0f64
+            }
+            let world_dir: str = if srv.config.world_dir is .Some(d) {
+                d.clone()
+            } else {
+                std.path.join(srv.config.work_dir.clone(), "world")
+            }
+            let plugins_dir: str = if srv.config.plugin_dir is .Some(d) {
+                d.clone()
+            } else {
+                std.path.join(srv.config.work_dir.clone(), "plugins")
+            }
+            let info = xb_native_abi.ServerInfoDto {
+                minecraft_version: "26.4",
+                protocol_version: 778i32,
+                brand: "XBeichen",
+                max_players: srv.config.max_players.to_i32(),
+                tps,
+                tick: srv.tick,
+                online_mode: false,
+                hardcore: false,
+                allow_nether: true,
+                default_gamemode: "survival",
+                difficulty: difficulty_name(srv.difficulty),
+                world_dir,
+                plugins_dir,
+                server_root: srv.config.work_dir.clone(),
+            }
+            xb_native_abi.HostResponse.ServerInfo { info }
+        },
+        .RunCommand { sender_eid, line } => {
+            let output = xb_server.native_run_command(mut srv, sender_eid, line)
+            xb_native_abi.HostResponse.CommandOut { output }
+        },
+        .RegisterCommand { spec } => {
+            xb_server.native_register_command(mut srv, spec.name, spec.aliases.view_of())
+            push_unique_name(mut state.registered_commands, spec.name)
+            for i in 0..spec.aliases.len() {
+                push_unique_name(mut state.registered_commands, spec.aliases[i])
+            }
+            xb_native_abi.HostResponse.Ok
+        },
+        .BroadcastCommandTrees => xb_native_abi.HostResponse.Ok,
+        .SendChat { target_eid, json_text } => {
+            let text = extract_plain_text_from_json(json_text)
+            let _ = xb_server.native_send_chat(mut srv, target_eid, text, false)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SendPluginMessage { target_eid, channel, data_b64 } => {
+            let decoded_opt = b64_decode(data_b64)
+            let .Some(decoded) = decoded_opt else {
+                return xb_native_abi.HostResponse.Err { message: "invalid base64 payload" }
+            }
+            let _ = xb_server.native_send_plugin_message(mut srv, target_eid, channel, decoded.view_of())
+            xb_native_abi.HostResponse.Ok
+        },
+        .PlaySound { world, target_eid, sound, category, pos, volume, pitch } => {
+            let _ = world
+            let _ = category
+            let px: f64 = 0.0f64
+            let py: f64 = 0.0f64
+            let pz: f64 = 0.0f64
+            if pos is .Some(p) {
+                px = p.x
+                py = p.y
+                pz = p.z
+            } else if target_eid is .Some(teid) {
+                if xb_server.native_find_conn_by_eid(srv, teid) is .Some(cid) {
+                    if srv.sessions.get_view(cid) is .Some(s) {
+                        px = s.x
+                        py = s.y
+                        pz = s.z
+                    }
+                }
+            }
+            let _ = xb_server.native_play_sound(mut srv, target_eid, sound, px, py, pz, volume, pitch)
+            xb_native_abi.HostResponse.Ok
+        },
+        .RequestStop => {
+            srv.should_stop = true
+            xb_native_abi.HostResponse.Ok
+        },
+        .HasPermission { uuid, node } => {
+            let snap_opt = state.plugin_perms.lookup(uuid.clone())
+            if snap_opt is .Some(snap) {
+                if snapshot_node_value(snap, node) is .Some(v) {
+                    return xb_native_abi.HostResponse.Bool { value: v }
+                }
+            }
+            let allowed = xb_server.native_has_permission(mut srv, uuid, node)
+            xb_native_abi.HostResponse.Bool { value: allowed }
+        },
+        .ExplicitPermission { uuid, node } => {
+            let snap_opt = state.plugin_perms.lookup(uuid.clone())
+            if snap_opt is .Some(snap) {
+                if snapshot_node_value(snap, node) is .Some(v) {
+                    return xb_native_abi.HostResponse.OptBool { value: .Some(v) }
+                }
+            }
+            let explicit = xb_server.native_explicit_permission(srv, uuid, node)
+            xb_native_abi.HostResponse.OptBool { value: explicit }
+        },
+        .GetRankInfo { uuid } => {
+            let primary_group: Option<str> = .None
+            let prefix: Option<str> = .None
+            let suffix: Option<str> = .None
+            let snap_opt = state.plugin_perms.lookup(uuid.clone())
+            if snap_opt is .Some(snap) {
+                primary_group = .Some(snap.primary_group.clone())
+                prefix = snap.prefix.clone()
+                suffix = snap.suffix.clone()
+            }
+            let op_level: u8 = if xb_server.native_find_conn_by_uuid(srv, uuid) is .Some(cid) {
+                match srv.sessions.get_view(cid) {
+                    .Some(s) => s.op_level,
+                    .None => 0u8,
+                }
+            } else {
+                0u8
+            }
+            xb_native_abi.HostResponse.RankInfo { primary_group, prefix, suffix, op_level }
+        },
+        .SetPlayerPerms { uuid, snapshot } => {
+            match snapshot {
+                .Some(snap) => {
+                    for i in 0..snap.nodes.len() {
+                        xb_server.native_set_perm_node(mut srv, uuid, snap.nodes[i].node, snap.nodes[i].value)
+                    }
+                    state.plugin_perms.insert(uuid.clone(), move snap)
+                    xb_native_abi.HostResponse.Bool { value: true }
+                },
+                .None => {
+                    let _ = state.plugin_perms.remove(uuid)
+                    xb_native_abi.HostResponse.Bool { value: true }
+                },
+            }
+        },
+        .OnlinePlayers => {
+            let players: Vec<xb_native_abi.PlayerDto> = []
+            let conns_view = srv.play_conns.items_view()
+            let conns: Vec<u64> = Vec.with_capacity(conns_view.len())
+            for i in 0..conns_view.len() {
+                conns.push(conns_view[i])
+            }
+            for i in 0..conns.len() {
+                if srv.sessions.get_view(conns[i]) is .Some(s) {
+                    players.push(xb_server.native_build_player_dto(srv, s))
+                }
+            }
+            xb_native_abi.HostResponse.Players { players }
+        },
+        .OnlinePlayerDeltas => {
+            let online_eids: Set<i32> = Set.new()
+            let online_conns: Vec<u64> = []
+            let conns_view = srv.play_conns.items_view()
+            let conns: Vec<u64> = Vec.with_capacity(conns_view.len())
+            for i in 0..conns_view.len() {
+                conns.push(conns_view[i])
+            }
+            for i in 0..conns.len() {
+                online_conns.push(conns[i])
+                if srv.sessions.get_view(conns[i]) is .Some(s) {
+                    let _ = online_eids.insert(s.entity_id)
+                }
+            }
+            let stale: Vec<i32> = []
+            let keys = state.last_tick_states.keys_view()
+            for i in 0..keys.len() {
+                if !online_eids.contains(keys[i]) {
+                    stale.push(keys[i])
+                }
+            }
+            for i in 0..stale.len() {
+                let _ = state.last_tick_states.remove(stale[i])
+            }
+            let deltas: Vec<xb_native_abi.PlayerTickDto> = []
+            for i in 0..online_conns.len() {
+                if srv.sessions.get_view(online_conns[i]) is .Some(s) {
+                    let snap = xb_server.native_build_player_tick_dto(srv, s)
+                    let eid = snap.eid
+                    let changed = match state.last_tick_states.lookup(eid) {
+                        .Some(prev) => !tick_dto_eq(prev, snap),
+                        .None => true,
+                    }
+                    if changed {
+                        state.last_tick_states.insert(eid, snap.clone())
+                        deltas.push(snap)
+                    }
+                }
+            }
+            xb_native_abi.HostResponse.PlayerDeltas { players: deltas }
+        },
+        .GetPlayer { eid, uuid, name } => {
+            let cid_opt: Option<u64> = if eid is .Some(e) {
+                xb_server.native_find_conn_by_eid(srv, e)
+            } else if uuid is .Some(u) {
+                xb_server.native_find_conn_by_uuid(srv, u)
+            } else if name is .Some(n) {
+                xb_server.native_find_conn_by_name(srv, n)
+            } else {
+                .None
+            }
+            match cid_opt {
+                .Some(cid) => match srv.sessions.get_view(cid) {
+                    .Some(s) => xb_native_abi.HostResponse.OptPlayer {
+                        player: .Some(xb_server.native_build_player_dto(srv, s)),
+                    },
+                    .None => xb_native_abi.HostResponse.OptPlayer { player: .None },
+                },
+                .None => xb_native_abi.HostResponse.OptPlayer { player: .None },
+            }
+        },
+        .GetOfflinePlayer { name, uuid } => {
+            if name is .Some(n) {
+                if xb_server.native_find_conn_by_name(srv, n) is .Some(cid) {
+                    if srv.sessions.get_view(cid) is .Some(s) {
+                        return xb_native_abi.HostResponse.OfflinePlayer {
+                            uuid: .Some(s.uuid.to_dashed_str()),
+                            name: .Some(s.name.clone()),
+                            played_before: true,
+                        }
+                    }
+                }
+            }
+            if uuid is .Some(u) {
+                if xb_server.native_find_conn_by_uuid(srv, u) is .Some(cid) {
+                    if srv.sessions.get_view(cid) is .Some(s) {
+                        return xb_native_abi.HostResponse.OfflinePlayer {
+                            uuid: .Some(s.uuid.to_dashed_str()),
+                            name: .Some(s.name.clone()),
+                            played_before: true,
+                        }
+                    }
+                }
+            }
+            xb_native_abi.HostResponse.OfflinePlayer {
+                uuid: .None,
+                name: .None,
+                played_before: false,
+            }
+        },
+        .TeleportPlayer { eid, to } => {
+            let _ = xb_server.native_teleport_player(mut srv, eid, to.x, to.y, to.z, to.yaw, to.pitch)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetPlayerVelocity { eid, velocity } => {
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            let .Some(s) = srv.sessions.remove(cid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            s.vel_x = velocity.x
+            s.vel_y = velocity.y
+            s.vel_z = velocity.z
+            srv.sessions.insert(cid, move s)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetGameMode { eid, mode } => {
+            let _ = xb_server.native_set_gamemode(mut srv, eid, mode)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetHealth { eid, health } => {
+            let _ = xb_server.native_set_health(mut srv, eid, health)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetMaxHealth { eid, max_health } => {
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            let .Some(s) = srv.sessions.remove(cid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            if std.f64.is_finite(max_health) && max_health > 0.0f64 {
+                s.vitals.max_health = max_health.to_f32()
+                if s.vitals.health > s.vitals.max_health {
+                    s.vitals.health = s.vitals.max_health
+                }
+            }
+            srv.sessions.insert(cid, move s)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetAbsorption { eid, amount } => {
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            let .Some(s) = srv.sessions.remove(cid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            s.vitals.absorption = std.f32.max(0.0f32, amount)
+            srv.sessions.insert(cid, move s)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetFood { eid, food, saturation } => {
+            let _ = xb_server.native_set_food(mut srv, eid, food, saturation)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetXp { eid, level, progress } => {
+            let _ = xb_server.native_set_xp(mut srv, eid, level, progress)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetFireTicks { eid, ticks } => {
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            let .Some(s) = srv.sessions.remove(cid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            s.vitals.fire_ticks = ticks
+            srv.sessions.insert(cid, move s)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetFallDistance { eid, distance } => {
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            let .Some(s) = srv.sessions.remove(cid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            let d = std.f64.max(0.0f64, distance)
+            s.fall_distance = d
+            s.vitals.fall_distance = d
+            srv.sessions.insert(cid, move s)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetFlight { eid, allow, flying, fly_speed } => {
+            let _ = allow
+            let _ = flying
+            let _ = fly_speed
+            let _ = xb_server.native_find_conn_by_eid(srv, eid)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetForcedPose { eid, pose } => {
+            let _ = eid
+            let _ = pose
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetInvulnerable { eid, invulnerable } => {
+            let _ = eid
+            let _ = invulnerable
+            xb_native_abi.HostResponse.Ok
+        },
+        .AddPotionEffect { eid, effect } => {
+            let .Some(kind) = effect_kind_from_name(effect.effect) else {
+                return xb_native_abi.HostResponse.Bool { value: false }
+            }
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Bool { value: false }
+            }
+            let .Some(s) = srv.sessions.remove(cid) else {
+                return xb_native_abi.HostResponse.Bool { value: false }
+            }
+            let amp: u8 = if effect.amplifier < 0 {
+                0u8
+            } else if effect.amplifier > 255 {
+                255u8
+            } else {
+                effect.amplifier.to_u8()
+            }
+            let inst = xb_player.EffectInstance {
+                kind,
+                amplifier: amp,
+                duration_ticks: effect.duration_ticks,
+                ambient: effect.ambient,
+                show_particles: effect.show_particles,
+                show_icon: effect.show_icon,
+            }
+            xb_player.apply(mut s.vitals.effects, inst)
+            srv.sessions.insert(cid, move s)
+            xb_native_abi.HostResponse.Bool { value: true }
+        },
+        .RemovePotionEffect { eid, effect } => {
+            let .Some(kind) = effect_kind_from_name(effect) else {
+                return xb_native_abi.HostResponse.Bool { value: false }
+            }
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Bool { value: false }
+            }
+            let .Some(s) = srv.sessions.remove(cid) else {
+                return xb_native_abi.HostResponse.Bool { value: false }
+            }
+            let removed = xb_player.remove(mut s.vitals.effects, kind)
+            srv.sessions.insert(cid, move s)
+            xb_native_abi.HostResponse.Bool { value: removed }
+        },
+        .ClearPotionEffects { eid } => {
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            let .Some(s) = srv.sessions.remove(cid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            xb_player.clear(mut s.vitals.effects)
+            srv.sessions.insert(cid, move s)
+            xb_native_abi.HostResponse.Ok
+        },
+        .GetPotionEffects { eid } => {
+            let effects: Vec<xb_native_abi.PotionEffectDto> = []
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.PotionEffects { effects: [] }
+            }
+            let .Some(s) = srv.sessions.get_view(cid) else {
+                return xb_native_abi.HostResponse.PotionEffects { effects: [] }
+            }
+            let kinds: Vec<xb_player.EffectKind> = [
+                .Speed,
+                .Slowness,
+                .Strength,
+                .Weakness,
+                .InstantHealth,
+                .InstantDamage,
+                .JumpBoost,
+                .Regeneration,
+                .Resistance,
+                .FireResistance,
+                .Absorption,
+                .Poison,
+                .Wither,
+                .SlowFalling,
+                .Saturation,
+                .Hunger,
+            ]
+            for i in 0..kinds.len() {
+                if xb_player.get_effect(s.vitals.effects, kinds[i]) is .Some(inst) {
+                    effects.push(xb_native_abi.PotionEffectDto {
+                        effect: effect_name(kinds[i]),
+                        amplifier: inst.amplifier.to_i32(),
+                        duration_ticks: inst.duration_ticks,
+                        ambient: inst.ambient,
+                        show_particles: inst.show_particles,
+                        show_icon: inst.show_icon,
+                    })
+                }
+            }
+            xb_native_abi.HostResponse.PotionEffects { effects }
+        },
+        .SetAttribute { eid, attribute, base_value } => {
+            let short = strip_minecraft_prefix(attribute)
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            let .Some(s) = srv.sessions.remove(cid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            let uuid = s.uuid.to_dashed_str()
+            if short == "max_health" && std.f64.is_finite(base_value) && base_value > 0.0f64 {
+                s.vitals.max_health = base_value.to_f32()
+                if s.vitals.health > s.vitals.max_health {
+                    s.vitals.health = s.vitals.max_health
+                }
+            }
+            srv.sessions.insert(cid, move s)
+            srv.stage7.player_attributes.insert("$uuid:$short", base_value)
+            xb_native_abi.HostResponse.Ok
+        },
+        .GetAttribute { eid, attribute } => {
+            let short = strip_minecraft_prefix(attribute)
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.OptFloat { value: .None }
+            }
+            let .Some(s) = srv.sessions.get_view(cid) else {
+                return xb_native_abi.HostResponse.OptFloat { value: .None }
+            }
+            let uuid = s.uuid.to_dashed_str()
+            let stored = srv.stage7.player_attributes.lookup("$uuid:$short")
+            match stored {
+                .Some(v) => xb_native_abi.HostResponse.OptFloat { value: .Some(v) },
+                .None => if short == "max_health" {
+                    xb_native_abi.HostResponse.OptFloat { value: .Some(s.vitals.max_health.to_f64()) }
+                } else {
+                    xb_native_abi.HostResponse.OptFloat { value: .None }
+                },
+            }
+        },
+        .DamagePlayer { eid, amount } => {
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            let .Some(s) = srv.sessions.remove(cid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            let _ = xb_player.apply_direct_damage(mut s.vitals, amount, false)
+            srv.sessions.insert(cid, move s)
+            xb_native_abi.HostResponse.Ok
+        },
+        .RespawnPlayer { eid } => {
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Bool { value: false }
+            }
+            let .Some(s) = srv.sessions.remove(cid) else {
+                return xb_native_abi.HostResponse.Bool { value: false }
+            }
+            s.vitals.health = xb_player.DEFAULT_MAX_HEALTH
+            s.vitals.max_health = xb_player.DEFAULT_MAX_HEALTH
+            s.vitals.absorption = 0.0f32
+            s.vitals.fire_ticks = 0
+            s.vitals.food = xb_player.FoodStats.new()
+            s.vitals.dead = false
+            s.vitals.fall_distance = 0.0f64
+            s.fall_distance = 0.0f64
+            xb_player.clear(mut s.vitals.effects)
+            s.x = srv.spawn_x
+            s.y = srv.spawn_y
+            s.z = srv.spawn_z
+            srv.sessions.insert(cid, move s)
+            xb_native_abi.HostResponse.Bool { value: true }
+        },
+        .KickPlayer { eid, reason_json } => {
+            let reason = extract_plain_text_from_json(reason_json)
+            let _ = xb_server.native_kick_player(mut srv, eid, reason)
+            xb_native_abi.HostResponse.Ok
+        },
+        .TransferPlayer { eid, host, port } => {
+            let _ = eid
+            let _ = host
+            let _ = port
+            xb_native_abi.HostResponse.Ok
+        },
+        .SendActionBar { eid, json_text } => {
+            let text = extract_plain_text_from_json(json_text)
+            let _ = xb_server.native_send_chat(mut srv, .Some(eid), text, true)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SendTitle { eid, title_json, subtitle_json, fade_in, stay, fade_out } => {
+            let _ = fade_in
+            let _ = stay
+            let _ = fade_out
+            let title_opt: Option<str> = match title_json {
+                .Some(t) => .Some(extract_plain_text_from_json(t)),
+                .None => .None,
+            }
+            let subtitle_opt: Option<str> = match subtitle_json {
+                .Some(t) => .Some(extract_plain_text_from_json(t)),
+                .None => .None,
+            }
+            let _ = xb_server.native_send_title(mut srv, eid, title_opt, subtitle_opt)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SendTabList { eid, header_json, footer_json } => {
+            let _ = eid
+            let _ = header_json
+            let _ = footer_json
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetTabListName { eid, name_json } => {
+            let _ = eid
+            let _ = name_json
+            xb_native_abi.HostResponse.Ok
+        },
+        .HideEntity { viewer_eid, target_eid } => {
+            let _ = viewer_eid
+            let _ = target_eid
+            xb_native_abi.HostResponse.Ok
+        },
+        .ShowEntity { viewer_eid, target_eid } => {
+            let _ = viewer_eid
+            let _ = target_eid
+            xb_native_abi.HostResponse.Ok
+        },
+        .PushResourcePack { eid, id, url, hash, required, prompt_json } => {
+            let _ = eid
+            let _ = id
+            let _ = url
+            let _ = hash
+            let _ = required
+            let _ = prompt_json
+            xb_native_abi.HostResponse.Bool { value: false }
+        },
+        .PopResourcePack { eid, id } => {
+            let _ = eid
+            let _ = id
+            xb_native_abi.HostResponse.Ok
+        },
+        .SendBlockChange { eid, pos, state } => {
+            match xb_server.native_parse_block_state(srv, state) {
+                .Some(state_id) => {
+                    let ok = xb_server.native_send_block_change(mut srv, eid, pos.x, pos.y, pos.z, state_id)
+                    xb_native_abi.HostResponse.Bool { value: ok }
+                },
+                .None => xb_native_abi.HostResponse.Bool { value: false },
+            }
+        },
+        .SetItemCooldown { eid, group, ticks } => {
+            let _ = eid
+            let _ = group
+            let _ = ticks
+            xb_native_abi.HostResponse.Ok
+        },
+        .GetItemCooldown { eid, group } => {
+            let _ = eid
+            let _ = group
+            xb_native_abi.HostResponse.Int { value: 0i64 }
+        },
+        .SwingHand { eid, offhand } => {
+            let _ = eid
+            let _ = offhand
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetSpectatorTarget { eid, target_eid } => {
+            let _ = eid
+            let _ = target_eid
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetRespawnLocation { eid, world, pos, forced } => {
+            let _ = eid
+            let _ = world
+            let _ = forced
+            srv.level_dat.spawn_x = pos.x
+            srv.level_dat.spawn_y = pos.y
+            srv.level_dat.spawn_z = pos.z
+            srv.spawn_x = pos.x.to_f64() + 0.5f64
+            srv.spawn_y = pos.y.to_f64()
+            srv.spawn_z = pos.z.to_f64() + 0.5f64
+            xb_native_abi.HostResponse.Ok
+        },
+        .GetInventoryContents { eid } => {
+            let values: Vec<str> = []
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.BytesListB64 { values: [] }
+            }
+            let .Some(s) = srv.sessions.get_view(cid) else {
+                return xb_native_abi.HostResponse.BytesListB64 { values: [] }
+            }
+            for i in 0..s.inventory.slots.len() {
+                values.push(stack_to_b64(srv, s.inventory.slots[i]))
+            }
+            xb_native_abi.HostResponse.BytesListB64 { values }
+        },
+        .SetInventorySlot { eid, slot, stack_b64 } => {
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            let .Some(s) = srv.sessions.remove(cid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            let idx = slot.to_u64()
+            if idx < s.inventory.slots.len() {
+                s.inventory.slots[idx] = stack_from_b64_or_empty(srv, stack_b64)
+                let _ = xb_menu.bump_state(mut s.inventory)
+            }
+            srv.sessions.insert(cid, move s)
+            let _ = xb_server.native_sync_inventory(mut srv, eid)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetInventoryContents { eid, slots_b64 } => {
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            let .Some(s) = srv.sessions.remove(cid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            let count = s.inventory.slots.len()
+            for i in 0..count {
+                if i < slots_b64.len() {
+                    s.inventory.slots[i] = stack_from_b64_or_empty(srv, slots_b64[i])
+                } else {
+                    s.inventory.slots[i] = xb_menu.ItemStack.empty()
+                }
+            }
+            let _ = xb_menu.bump_state(mut s.inventory)
+            srv.sessions.insert(cid, move s)
+            let _ = xb_server.native_sync_inventory(mut srv, eid)
+            xb_native_abi.HostResponse.Ok
+        },
+        .GetHeldSlot { eid } => {
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Int { value: 0i64 }
+            }
+            match srv.sessions.get_view(cid) {
+                .Some(s) => xb_native_abi.HostResponse.Int { value: s.inventory.selected.to_i64() },
+                .None => xb_native_abi.HostResponse.Int { value: 0i64 },
+            }
+        },
+        .SetHeldSlot { eid, slot } => {
+            let _ = xb_server.native_set_held_slot(mut srv, eid, slot)
+            xb_native_abi.HostResponse.Ok
+        },
+        .GetCursorStack { eid } => {
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.BytesB64 { value: "" }
+            }
+            match srv.sessions.get_view(cid) {
+                .Some(s) => xb_native_abi.HostResponse.BytesB64 { value: stack_to_b64(srv, s.inventory.cursor) },
+                .None => xb_native_abi.HostResponse.BytesB64 { value: "" },
+            }
+        },
+        .SetCursorStack { eid, stack_b64 } => {
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            let .Some(s) = srv.sessions.remove(cid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            s.inventory.cursor = stack_from_b64_or_empty(srv, stack_b64)
+            let _ = xb_menu.bump_state(mut s.inventory)
+            srv.sessions.insert(cid, move s)
+            xb_native_abi.HostResponse.Ok
+        },
+        .GetEnderChest { eid } => {
+            let values: Vec<str> = []
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.BytesListB64 { values: [] }
+            }
+            if srv.ender_chests.get_view(cid) is .Some(ec) {
+                for i in 0..ec.slots.len() {
+                    values.push(stack_to_b64(srv, ec.slots[i]))
+                }
+            }
+            xb_native_abi.HostResponse.BytesListB64 { values }
+        },
+        .SetEnderChest { eid, slots_b64 } => {
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Ok
+            }
+            if srv.ender_chests.remove(cid) is .Some(ec) {
+                let count = ec.slots.len()
+                for i in 0..count {
+                    if i < slots_b64.len() {
+                        ec.slots[i] = stack_from_b64_or_empty(srv, slots_b64[i])
+                    } else {
+                        ec.slots[i] = xb_menu.ItemStack.empty()
+                    }
+                }
+                srv.ender_chests.insert(cid, move ec)
+            } else {
+                let ec = xb_menu.EnderChestContainer.new()
+                let count = ec.slots.len()
+                for i in 0..count {
+                    if i < slots_b64.len() {
+                        ec.slots[i] = stack_from_b64_or_empty(srv, slots_b64[i])
+                    }
+                }
+                srv.ender_chests.insert(cid, move ec)
+            }
+            xb_native_abi.HostResponse.Ok
+        },
+        .GiveItem { eid, stack_b64 } => {
+            let .Some(st) = stack_from_b64(srv, stack_b64) else {
+                return xb_native_abi.HostResponse.OptBytesB64 { value: .None }
+            }
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.OptBytesB64 { value: .None }
+            }
+            let .Some(s) = srv.sessions.remove(cid) else {
+                return xb_native_abi.HostResponse.OptBytesB64 { value: .None }
+            }
+            let leftover = xb_menu.give_item(mut s.inventory, move st)
+            let _ = xb_menu.bump_state(mut s.inventory)
+            srv.sessions.insert(cid, move s)
+            let _ = xb_server.native_sync_inventory(mut srv, eid)
+            if xb_menu.is_empty(leftover) {
+                xb_native_abi.HostResponse.OptBytesB64 { value: .None }
+            } else {
+                xb_native_abi.HostResponse.OptBytesB64 { value: .Some(stack_to_b64(srv, leftover)) }
+            }
+        },
+        .OpenGui { eid, title_json, rows, free, items } => {
+            let .Some(cid) = xb_server.native_find_conn_by_eid(srv, eid) else {
+                return xb_native_abi.HostResponse.Err { message: "player offline" }
+            }
+            let _ = cid
+            let clamped = if rows < 1i32 {
+                1i32
+            } else if rows > 6i32 {
+                6i32
+            } else {
+                rows
+            }
+            let slots: Map<u32, str> = Map.new()
+            for i in 0..items.len() {
+                let it = items[i]
+                slots.insert(it.slot.to_u32(), it.stack_b64.clone())
+            }
+            let gui = NativeOpenGui {
+                title_json,
+                rows: clamped,
+                free,
+                slots,
+            }
+            state.open_guis.insert(eid, move gui)
+            xb_native_abi.HostResponse.Int { value: 1i64 }
+        },
+        .SetOpenGuiSlot { eid, slot, stack_b64 } => {
+            let .Some(gui) = state.open_guis.remove(eid) else {
+                return xb_native_abi.HostResponse.Bool { value: false }
+            }
+            gui.slots.insert(slot, stack_b64)
+            state.open_guis.insert(eid, move gui)
+            xb_native_abi.HostResponse.Bool { value: true }
+        },
+        .CloseInventory { eid } => {
+            let _ = state.open_guis.remove(eid)
+            xb_native_abi.HostResponse.Ok
+        },
+        .ListWorlds => {
+            let worlds: Vec<xb_native_abi.WorldDto> = []
+            worlds.push(world_dto(srv, "world"))
+            worlds.push(world_dto(srv, "world_nether"))
+            worlds.push(world_dto(srv, "world_the_end"))
+            xb_native_abi.HostResponse.Worlds { worlds }
+        },
+        .GetWorldInfo { world } => {
+            if is_known_world(world) {
+                xb_native_abi.HostResponse.OptWorld { world: .Some(world_dto(srv, world)) }
+            } else {
+                xb_native_abi.HostResponse.OptWorld { world: .None }
+            }
+        },
+        .GetBlock { world, pos } => {
+            match xb_server.native_get_block_state_if_loaded(srv, world, pos.x, pos.y, pos.z) {
+                .Some(state_id) => xb_native_abi.HostResponse.Text {
+                    value: xb_server.native_format_block_state(srv, state_id),
+                },
+                .None => xb_native_abi.HostResponse.Text { value: "" },
+            }
+        },
+        .SetBlock { world, pos, state, physics } => {
+            let .Some(state_id) = xb_server.native_parse_block_state(srv, state) else {
+                return xb_native_abi.HostResponse.Bool { value: false }
+            }
+            let flags: u8 = if physics { 1u8 } else { 0u8 }
+            let ok = xb_server.native_set_block_state(mut srv, world, pos.x, pos.y, pos.z, state_id, flags)
+            xb_native_abi.HostResponse.Bool { value: ok }
+        },
+        .SetBlocksBatch { world, changes, physics } => {
+            let flags: u8 = if physics { 1u8 } else { 0u8 }
+            let applied: i64 = 0i64
+            for i in 0..changes.len() {
+                let pair = changes[i]
+                let bp = pair.0
+                let st = pair.1
+                if xb_server.native_parse_block_state(srv, st) is .Some(state_id) {
+                    let ok = xb_server.native_set_block_state(mut srv, world, bp.x, bp.y, bp.z, state_id, flags)
+                    if ok {
+                        applied += 1i64
+                    }
+                }
+            }
+            xb_native_abi.HostResponse.Int { value: applied }
+        },
+        .HighestBlockY { world, x, z, heightmap } => {
+            let _ = heightmap
+            let y = xb_server.native_highest_block_y(srv, world, x, z)
+            xb_native_abi.HostResponse.Int { value: y.to_i64() }
+        },
+        .BiomeAt { world, pos } => {
+            xb_native_abi.HostResponse.Text { value: biome_at(srv, world, pos) }
+        },
+        .GetTemperature { world, pos } => {
+            let biome = biome_at(srv, world, pos)
+            xb_native_abi.HostResponse.Float { value: biome_temperature(biome) }
+        },
+        .IsChunkLoaded { world, cx, cz } => {
+            let loaded = xb_server.native_is_chunk_loaded(srv, world, cx, cz)
+            xb_native_abi.HostResponse.Bool { value: loaded }
+        },
+        .RequestChunk { world, cx, cz } => {
+            let _ = xb_server.native_request_chunk(mut srv, world, cx, cz)
+            xb_native_abi.HostResponse.Ok
+        },
+        .ReleaseChunk { world, cx, cz } => {
+            let _ = world
+            let _ = cx
+            let _ = cz
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetWorldBorder { world, border } => {
+            let _ = world
+            srv.stage7.world_border.center_x = border.center_x
+            srv.stage7.world_border.center_z = border.center_z
+            srv.stage7.world_border.size = border.size
+            srv.stage7.world_border.target_size = border.size
+            srv.stage7.world_border.lerp_duration_ticks = 0u64
+            srv.stage7.world_border.damage_per_block = border.damage_amount
+            srv.stage7.world_border.damage_safe_zone = border.damage_buffer
+            srv.stage7.world_border.warning_blocks = border.warning_distance
+            srv.stage7.world_border.warning_time = border.warning_time_ticks
+            xb_native_abi.HostResponse.Ok
+        },
+        .MoveWorldBorder { world, target_size, seconds, damage_buffer } => {
+            let _ = world
+            srv.stage7.world_border.damage_safe_zone = damage_buffer
+            srv.stage7.world_border.target_size = target_size
+            srv.stage7.world_border.lerp_start_tick = srv.tick
+            if seconds <= 0i64 {
+                srv.stage7.world_border.lerp_duration_ticks = 0u64
+                srv.stage7.world_border.size = target_size
+            } else {
+                let raw_ticks = if seconds > 100000000i64 {
+                    2000000000i64
+                } else {
+                    seconds * 20i64
+                }
+                srv.stage7.world_border.lerp_duration_ticks = raw_ticks.to_u64()
+            }
+            xb_native_abi.HostResponse.Ok
+        },
+        .GetWorldBorder { world } => {
+            let _ = world
+            xb_native_abi.HostResponse.WorldBorder { border: build_world_border(srv) }
+        },
+        .SetGameRule { world, name, value } => {
+            let _ = world
+            let low = ascii_lower(name.trim())
+            if low == "disableraids" || low == "disable_raids" {
+                let v = ascii_lower(value.trim())
+                let inv = !(v == "true" || v == "1")
+                match srv.stage7.gamerules.set_by_name("raids", if inv { "true" } else { "false" }) {
+                    .Ok(_) => xb_native_abi.HostResponse.Ok,
+                    .Err(msg) => xb_native_abi.HostResponse.Err { message: msg },
+                }
+            } else {
+                match srv.stage7.gamerules.set_by_name(name, value.trim()) {
+                    .Ok(_) => xb_native_abi.HostResponse.Ok,
+                    .Err(msg) => xb_native_abi.HostResponse.Err { message: msg },
+                }
+            }
+        },
+        .GetGameRule { world, name } => {
+            let _ = world
+            let low = ascii_lower(name.trim())
+            if low == "disableraids" || low == "disable_raids" {
+                match srv.stage7.gamerules.get_bool("raids") {
+                    .Some(v) => xb_native_abi.HostResponse.OptText {
+                        value: .Some(if v { "false" } else { "true" }),
+                    },
+                    .None => xb_native_abi.HostResponse.OptText { value: .None },
+                }
+            } else {
+                xb_native_abi.HostResponse.OptText { value: srv.stage7.gamerules.get_by_name(name) }
+            }
+        },
+        .SetTime { world, time } => {
+            let _ = world
+            xb_server.native_set_world_time(mut srv, time)
+            srv.level_dat.day_time = time
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetWeather { world, storm, thunder, duration_ticks } => {
+            let _ = world
+            srv.stage7.weather.raining = storm
+            srv.stage7.weather.thundering = thunder
+            srv.stage7.weather.rain_level = if storm { 1.0f32 } else { 0.0f32 }
+            srv.stage7.weather.thunder_level = if thunder { 1.0f32 } else { 0.0f32 }
+            if duration_ticks is .Some(d) {
+                if storm {
+                    srv.stage7.weather.rain_time = d
+                } else {
+                    srv.stage7.weather.clear_time = d
+                }
+                if thunder {
+                    srv.stage7.weather.thunder_time = d
+                }
+            }
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetDifficulty { world, difficulty } => {
+            let _ = world
+            let d = difficulty_from_name(difficulty)
+            srv.difficulty = d
+            srv.stage8.difficulty = d
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetSpawnLocation { world, pos, yaw } => {
+            let _ = world
+            srv.spawn_x = pos.x.to_f64() + 0.5f64
+            srv.spawn_y = pos.y.to_f64()
+            srv.spawn_z = pos.z.to_f64() + 0.5f64
+            srv.level_dat.spawn_x = pos.x
+            srv.level_dat.spawn_y = pos.y
+            srv.level_dat.spawn_z = pos.z
+            srv.level_dat.spawn_angle = yaw
+            xb_native_abi.HostResponse.Ok
+        },
+        .CreateLevel { key, dimension_type, void_world } => {
+            let _ = dimension_type
+            let _ = void_world
+            if is_known_world(key) {
+                xb_native_abi.HostResponse.OptWorld { world: .Some(world_dto(srv, key)) }
+            } else {
+                xb_native_abi.HostResponse.OptWorld { world: .None }
+            }
+        },
+        .UnloadLevel { world } => {
+            let _ = world
+            xb_native_abi.HostResponse.Bool { value: false }
+        },
+        .BreakBlockNaturally { world, pos, tool_b64 } => {
+            let _ = tool_b64
+            match xb_server.native_get_block_state_if_loaded(srv, world, pos.x, pos.y, pos.z) {
+                .Some(old_id) => {
+                    if old_id == 0u32 {
+                        return xb_native_abi.HostResponse.Bool { value: false }
+                    }
+                    let ok = xb_server.native_set_block_state(mut srv, world, pos.x, pos.y, pos.z, 0u32, 1u8)
+                    xb_native_abi.HostResponse.Bool { value: ok }
+                },
+                .None => xb_native_abi.HostResponse.Bool { value: false },
+            }
+        },
+        .SpawnExplosion { world, pos, radius, fire, break_blocks } => {
+            let _ = world
+            let _ = pos
+            let _ = radius
+            let _ = fire
+            let _ = break_blocks
+            xb_native_abi.HostResponse.Ok
+        },
+        .LevelEvent { world, event_id, pos, data } => {
+            let _ = world
+            xb_server.native_broadcast_level_event(mut srv, event_id, pos.x, pos.y, pos.z, data)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetBlockEntityNbt { world, pos, nbt_b64 } => {
+            let _ = world
+            let _ = pos
+            let _ = b64_decode(nbt_b64)
+            xb_native_abi.HostResponse.Bool { value: false }
+        },
+        .GetBlockEntityNbt { world, pos } => {
+            let _ = world
+            let _ = pos
+            xb_native_abi.HostResponse.OptBytesB64 { value: .None }
+        },
+        .ListEntities { world, kind } => {
+            let _ = world
+            let entities: Vec<xb_native_abi.EntityDto> = []
+            let rows = srv.entities.rows.view_of()
+            let n = srv.entities.rows.len()
+            for i in 0..n {
+                if rows.alive[i] {
+                    let kname = entity_kind_name(rows.kind[i])
+                    if kind_filter_matches(kname, kind) {
+                        entities.push(xb_native_abi.EntityDto {
+                            eid: rows.entity_id[i],
+                            uuid: "00000000-0000-0000-0000-000000000000",
+                            kind: kname,
+                            world: "world",
+                            x: rows.x[i],
+                            y: rows.y[i],
+                            z: rows.z[i],
+                            yaw: rows.yaw[i],
+                            pitch: rows.pitch[i],
+                            vx: rows.vx[i],
+                            vy: rows.vy[i],
+                            vz: rows.vz[i],
+                            health: .Some(rows.health[i]),
+                            max_health: .Some(rows.max_health[i].to_f64()),
+                            custom_name_json: .None,
+                            custom_name_visible: false,
+                            invulnerable: false,
+                            no_gravity: false,
+                            no_ai: false,
+                            silent: false,
+                            glowing: (rows.flags[i] & xb_entity.FLAG_GLOWING) != 0u16,
+                            vehicle: .None,
+                            passengers: [],
+                            item_stack_b64: .None,
+                        })
+                    }
+                }
+            }
+            let mob_count = srv.stage8.mobs.hot.len()
+            for i in 0..mob_count {
+                let mv = srv.stage8.mobs.hot.view_of()
+                if mv.alive[i] {
+                    let kname = mob_kind_name(mv.kind_id[i])
+                    if kind_filter_matches(kname, kind) {
+                        entities.push(mob_dto_at(srv, i))
+                    }
+                }
+            }
+            xb_native_abi.HostResponse.Entities { entities }
+        },
+        .GetEntity { eid } => {
+            if srv.entities.slot_by_entity_id(eid) is .Some(slot) {
+                if srv.entities.handle_of_slot(slot) is .Some(h) {
+                    if srv.entities.get_row(h) is .Some(row) {
+                        return xb_native_abi.HostResponse.OptEntity {
+                            entity: .Some(entity_row_dto(srv, row)),
+                        }
+                    }
+                }
+            }
+            let mob_count = srv.stage8.mobs.hot.len()
+            for i in 0..mob_count {
+                let mv = srv.stage8.mobs.hot.view_of()
+                if mv.alive[i] && mv.entity_id[i].to_i32() == eid {
+                    return xb_native_abi.HostResponse.OptEntity {
+                        entity: .Some(mob_dto_at(srv, i)),
+                    }
+                }
+            }
+            xb_native_abi.HostResponse.OptEntity { entity: .None }
+        },
+        .SummonEntity { world, kind, pos, nbt_b64 } => {
+            let _ = world
+            let _ = nbt_b64
+            match xb_server.summon_mob(mut srv, kind, pos.x, pos.y, pos.z) {
+                .Ok(_) => {
+                    let next_id = srv.stage8.mobs.next_entity_id
+                    let eid: i32 = if next_id > 0u32 {
+                        (next_id - 1u32).to_i32()
+                    } else {
+                        0i32
+                    }
+                    xb_native_abi.HostResponse.OptEid { eid: .Some(eid) }
+                },
+                .Err(_) => xb_native_abi.HostResponse.OptEid { eid: .None },
+            }
+        },
+        .SpawnItem { world, pos, stack_b64, pickup_delay } => {
+            let _ = world
+            let .Some(st) = stack_from_b64(srv, stack_b64) else {
+                return xb_native_abi.HostResponse.OptEid { eid: .None }
+            }
+            let delay: u16 = if pickup_delay < 0 {
+                0u16
+            } else if pickup_delay > 65535 {
+                65535u16
+            } else {
+                pickup_delay.to_u16()
+            }
+            let eid = xb_server.spawn_ground_item(mut srv, pos.x, pos.y, pos.z, 0.0f64, 0.0f64, 0.0f64, move st, delay)
+            if eid < 0 {
+                xb_native_abi.HostResponse.OptEid { eid: .None }
+            } else {
+                xb_native_abi.HostResponse.OptEid { eid: .Some(eid) }
+            }
+        },
+        .SpawnXpOrb { world, pos, xp } => {
+            let _ = world
+            let _ = pos
+            let _ = xp
+            xb_native_abi.HostResponse.OptEid { eid: .None }
+        },
+        .RemoveEntity { eid } => {
+            if srv.entities.slot_by_entity_id(eid) is .Some(slot) {
+                if srv.entities.handle_of_slot(slot) is .Some(h) {
+                    let _ = srv.entities.despawn(h)
+                    return xb_native_abi.HostResponse.Ok
+                }
+            }
+            let _ = srv.stage8.mobs.despawn_mob(eid.to_u32())
+            xb_native_abi.HostResponse.Ok
+        },
+        .TeleportEntity { eid, to } => {
+            if srv.stage8.mobs.row_of(eid.to_u32()) is .Some(row) {
+                let mv = srv.stage8.mobs.hot.view_of_mut()
+                mv.x[row] = to.x
+                mv.y[row] = to.y
+                mv.z[row] = to.z
+                mv.yaw[row] = to.yaw
+                mv.pitch[row] = to.pitch
+                return xb_native_abi.HostResponse.Bool { value: true }
+            }
+            if xb_server.native_find_conn_by_eid(srv, eid) is .Some(_) {
+                let ok = xb_server.native_teleport_player(mut srv, eid, to.x, to.y, to.z, to.yaw, to.pitch)
+                return xb_native_abi.HostResponse.Bool { value: ok }
+            }
+            xb_native_abi.HostResponse.Bool { value: false }
+        },
+        .SetEntityVelocity { eid, velocity } => {
+            if srv.stage8.mobs.row_of(eid.to_u32()) is .Some(row) {
+                let mv = srv.stage8.mobs.hot.view_of_mut()
+                mv.vx[row] = velocity.x
+                mv.vy[row] = velocity.y
+                mv.vz[row] = velocity.z
+            }
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetEntityHealth { eid, health } => {
+            if srv.stage8.mobs.row_of(eid.to_u32()) is .Some(row) {
+                let mv = srv.stage8.mobs.hot.view_of_mut()
+                let max_hp = mv.max_hp[row]
+                let clamped = if health < 0.0f32 {
+                    0.0f32
+                } else if health > max_hp {
+                    max_hp
+                } else {
+                    health
+                }
+                mv.hp[row] = clamped
+                return xb_native_abi.HostResponse.Ok
+            }
+            let _ = xb_server.native_set_health(mut srv, eid, health)
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetEntityCustomName { eid, name_json, visible } => {
+            let _ = eid
+            let _ = name_json
+            let _ = visible
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetEntityFlags { eid, invulnerable, gravity, ai, silent, glowing, collidable, pose } => {
+            let _ = eid
+            let _ = invulnerable
+            let _ = gravity
+            let _ = ai
+            let _ = silent
+            let _ = glowing
+            let _ = collidable
+            let _ = pose
+            xb_native_abi.HostResponse.Ok
+        },
+        .GetEntityEquipment { eid, slot } => {
+            let _ = eid
+            let _ = slot
+            xb_native_abi.HostResponse.OptBytesB64 { value: .None }
+        },
+        .SetEntityEquipment { eid, slot, stack_b64, drop_chance } => {
+            let _ = eid
+            let _ = slot
+            let _ = stack_b64
+            let _ = drop_chance
+            xb_native_abi.HostResponse.Ok
+        },
+        .MountEntity { passenger_eid, vehicle_eid } => {
+            let _ = passenger_eid
+            let _ = vehicle_eid
+            xb_native_abi.HostResponse.Bool { value: false }
+        },
+        .DismountEntity { eid } => {
+            let _ = eid
+            xb_native_abi.HostResponse.Ok
+        },
+        .SetMobTarget { mob_eid, target_eid } => {
+            let _ = mob_eid
+            let _ = target_eid
+            xb_native_abi.HostResponse.Bool { value: false }
+        },
+        .MobMoveTo { mob_eid, target_eid, speed } => {
+            let _ = mob_eid
+            let _ = target_eid
+            let _ = speed
+            xb_native_abi.HostResponse.Bool { value: false }
+        },
+        .TameEntity { mob_eid, owner_eid } => {
+            let _ = mob_eid
+            let _ = owner_eid
+            xb_native_abi.HostResponse.Bool { value: false }
+        },
+        .AddEntityEffect { eid, effect } => {
+            let _ = eid
+            let _ = effect
+            xb_native_abi.HostResponse.Bool { value: false }
+        },
+        .GetEntityNbt { eid } => {
+            let _ = eid
+            xb_native_abi.HostResponse.OptBytesB64 { value: .None }
+        },
+        .MergeEntityNbt { eid, nbt_b64 } => {
+            let _ = eid
+            let _ = nbt_b64
+            xb_native_abi.HostResponse.Bool { value: false }
+        },
+        .AddShapedRecipe { id, width, height, ingredients, result_b64 } => {
+            let .Some(res) = stack_from_b64(srv, result_b64) else {
+                return xb_native_abi.HostResponse.Bool { value: false }
+            }
+            let pattern: Vec<xb_menu.IngredientChoice> = []
+            for i in 0..ingredients.len() {
+                pattern.push(ingredient_choice(srv, ingredients[i]))
+            }
+            remove_shaped_recipe(mut srv.recipes, id)
+            remove_custom_recipe_name(mut state.custom_recipes, id)
+            srv.recipes.shaped.push(xb_menu.ShapedRecipe {
+                id: id.clone(),
+                width,
+                height,
+                pattern,
+                result_item_id: res.item_id,
+                result_count: res.count,
+                result_max_stack: res.max_stack,
+            })
+            state.custom_recipes.push(id)
+            xb_native_abi.HostResponse.Bool { value: true }
+        },
+        .AddShapelessRecipe { id, ingredients, result_b64 } => {
+            let .Some(res) = stack_from_b64(srv, result_b64) else {
+                return xb_native_abi.HostResponse.Bool { value: false }
+            }
+            let choices: Vec<xb_menu.IngredientChoice> = []
+            for i in 0..ingredients.len() {
+                choices.push(ingredient_choice(srv, ingredients[i]))
+            }
+            remove_shapeless_recipe(mut srv.recipes, id)
+            remove_custom_recipe_name(mut state.custom_recipes, id)
+            srv.recipes.shapeless.push(xb_menu.ShapelessRecipe {
+                id: id.clone(),
+                ingredients: choices,
+                result_item_id: res.item_id,
+                result_count: res.count,
+                result_max_stack: res.max_stack,
+            })
+            state.custom_recipes.push(id)
+            xb_native_abi.HostResponse.Bool { value: true }
+        },
+        .RemoveRecipe { id } => {
+            remove_shaped_recipe(mut srv.recipes, id)
+            remove_shapeless_recipe(mut srv.recipes, id)
+            remove_custom_recipe_name(mut state.custom_recipes, id)
+            xb_native_abi.HostResponse.Ok
+        },
+        .DisableVanillaRecipe { id } => {
+            let _ = state.disabled_vanilla_recipes.insert(id.clone())
+            xb_native_abi.HostResponse.Ok
+        },
+        .EnableVanillaRecipe { id } => {
+            let _ = state.disabled_vanilla_recipes.remove(id)
+            xb_native_abi.HostResponse.Ok
+        },
+        .RollLootTable { table, origin, subject_eid } => {
+            let _ = table
+            let _ = origin
+            let _ = subject_eid
+            let values: Vec<str> = []
+            xb_native_abi.HostResponse.BytesListB64 { values }
+        },
+    }
+}
+
+priv fn strip_minecraft_prefix(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("minecraft:") {
+        let rest = trimmed[10..trimmed.len()].clone()
+        ascii_lower(rest)
+    } else {
+        ascii_lower(trimmed)
+    }
+}

@@ -1,0 +1,1644 @@
+/// Canonical entity/player move validation and collision engine (`caps: []`).
+namespace xb_entity
+
+// ---------------------------------------------------------------------------
+// Shared formatting / JSON helpers (prefix omv_)
+// ---------------------------------------------------------------------------
+
+const OMV_EPS: f64 = 1.0e-7
+const OMV_STEP_EPS: f64 = 9.999999747378752e-6
+const OMV_EPS_F32: f64 = 9.999999747378752e-6
+
+priv fn omv_hex_nibble(n: u32) -> u8 {
+    if n < 10u32 { (48u32 + n).to_u8() } else { (87u32 + n).to_u8() }
+}
+
+priv fn omv_hex_u32(v: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    for i in 0..8u64 {
+        let shift = (7u64 - i) * 4u64
+        out.push_byte(omv_hex_nibble(((v.to_u64() >> shift) & 15u64).to_u32()))
+    }
+    out.to_str() ?? "00000000"
+}
+
+priv fn omv_hex_u64(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        out.push_byte(omv_hex_nibble(((v >> shift) & 15u64).to_u32()))
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+priv fn omv_hex32(v: f32) -> str {
+    omv_hex_u32(std.f32.to_bits(v))
+}
+
+priv fn omv_hex64(v: f64) -> str {
+    omv_hex_u64(std.f64.to_bits(v))
+}
+
+priv fn omv_b01(v: bool) -> i32 {
+    if v { 1i32 } else { 0i32 }
+}
+
+priv fn omv_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    try { c.opt_i64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn omv_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    match try { c.opt_f64(key)? } catch { std.json.Bad { .. } => .None } {
+        .Some(v) => .Some(v),
+        .None => match omv_opt_i64(c, key) {
+            .Some(iv) => .Some(iv.to_f64()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn omv_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try { c.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn omv_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn omv_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn omv_idx(c: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    try { Option.Some(c.index(i)?) } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn omv_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    try { c.next_elem()? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn omv_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
+    try { c.next_field()? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn omv_scalar_f64(c: std.json.Cursor) -> Option<f64> {
+    let f_opt: Option<f64> = try { Option.Some(c.as_f64()?) } catch { std.json.Bad { .. } => Option.None }
+    if f_opt is .Some(f) {
+        return .Some(f)
+    }
+    let i_opt: Option<i64> = try { Option.Some(c.as_i64()?) } catch { std.json.Bad { .. } => Option.None }
+    match i_opt {
+        .Some(iv) => .Some(iv.to_f64()),
+        .None => .None,
+    }
+}
+
+priv fn omv_scalar_i64(c: std.json.Cursor) -> Option<i64> {
+    let i_opt: Option<i64> = try { Option.Some(c.as_i64()?) } catch { std.json.Bad { .. } => Option.None }
+    match i_opt {
+        .Some(iv) => .Some(iv),
+        .None => .None,
+    }
+}
+
+priv fn omv_field_key(f: std.json.Field) -> Result<str, str> {
+    try { .Ok(f.key_str()?) } catch { std.json.Bad { .. } => .Err("invalid json field key") }
+}
+
+priv fn omv_scalar_str(c: std.json.Cursor) -> Option<str> {
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn omv_is_null(c: std.json.Cursor) -> bool {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+    k == std.json.Kind.Null
+}
+
+priv fn omv_json_error(c: std.json.Cursor) -> str {
+    try {
+        let _ = c.kind()?
+        ""
+    } catch {
+        e => e.format()
+    }
+}
+
+
+priv fn omv_parse_f64_str(s: str) -> Result<f64, str> {
+    if s == "NaN" {
+        return .Ok(std.f64.NAN)
+    }
+    if s == "Infinity" || s == "+Infinity" {
+        return .Ok(std.f64.INFINITY)
+    }
+    if s == "-Infinity" {
+        return .Ok(std.f64.NEG_INFINITY)
+    }
+    try {
+        .Ok(std.num.parse_f64(s)?)
+    } catch {
+        _ => .Err("bad number $s"),
+    }
+}
+
+priv fn omv_parse_f32_str(s: str) -> Result<f32, str> {
+    if s == "NaN" {
+        return .Ok(std.f32.NAN)
+    }
+    if s == "Infinity" || s == "+Infinity" {
+        return .Ok(std.f32.INFINITY)
+    }
+    if s == "-Infinity" {
+        return .Ok(std.f32.NEG_INFINITY)
+    }
+    try {
+        .Ok(std.num.parse_f32(s)?)
+    } catch {
+        _ => .Err("bad float $s"),
+    }
+}
+
+priv fn omv_num_c(c: std.json.Cursor) -> Result<f64, str> {
+    let s_opt: Option<str> = try { Option.Some(c.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+    if s_opt is .Some(s) {
+        return omv_parse_f64_str(s)
+    }
+    let f_opt: Option<f64> = try { Option.Some(c.as_f64()?) } catch { std.json.Bad { .. } => Option.None }
+    if f_opt is .Some(f) {
+        return .Ok(f)
+    }
+    let i_opt: Option<i64> = try { Option.Some(c.as_i64()?) } catch { std.json.Bad { .. } => Option.None }
+    if i_opt is .Some(iv) {
+        return .Ok(iv.to_f64())
+    }
+    .Err("bad number")
+}
+
+priv fn omv_num(c: std.json.Cursor, key: str) -> Result<f64, str> {
+    let .Some(fc) = omv_field(c, key) else { return .Err("no $key") }
+    omv_num_c(fc)
+}
+
+priv fn omv_num32(c: std.json.Cursor, key: str) -> Result<f32, str> {
+    let .Some(fc) = omv_field(c, key) else { return .Err("no $key") }
+    match omv_scalar_str(fc) {
+        .Some(s) => omv_parse_f32_str(s),
+        .None => .Err("bad float"),
+    }
+}
+
+priv fn omv_flag(c: std.json.Cursor, key: str) -> bool {
+    match omv_opt_bool(c, key) {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+priv fn omv_vec_of(c: std.json.Cursor, key: str) -> Result<xb_math.Vec3, str> {
+    let .Some(arr) = omv_field(c, key) else { return .Err("no vector $key") }
+    let .Some(c0) = omv_idx(arr, 0u64) else { return .Err("short vector $key") }
+    let .Some(c1) = omv_idx(arr, 1u64) else { return .Err("short vector $key") }
+    let .Some(c2) = omv_idx(arr, 2u64) else { return .Err("short vector $key") }
+    let x = omv_num_c(c0)?
+    let y = omv_num_c(c1)?
+    let z = omv_num_c(c2)?
+    .Ok(xb_math.Vec3.new(x, y, z))
+}
+
+priv fn omv_vec_of_nums(c: std.json.Cursor) -> Result<xb_math.Vec3, str> {
+    let .Some(c0) = omv_idx(c, 0u64) else { return .Err("short vector") }
+    let .Some(c1) = omv_idx(c, 1u64) else { return .Err("short vector") }
+    let .Some(c2) = omv_idx(c, 2u64) else { return .Err("short vector") }
+    let .Some(x) = omv_scalar_f64(c0) else { return .Err("bad vector x") }
+    let .Some(y) = omv_scalar_f64(c1) else { return .Err("bad vector y") }
+    let .Some(z) = omv_scalar_f64(c2) else { return .Err("bad vector z") }
+    .Ok(xb_math.Vec3.new(x, y, z))
+}
+
+// ---------------------------------------------------------------------------
+// Block state table (shapes parsed from blocks.json + xb_data physics/tags)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct OmvState {
+    shape_id: u32,
+    air: bool,
+    solid: bool,
+    blocks_motion: bool,
+    liquid: bool,
+    friction: f32,
+    speed_factor: f32,
+    bounce: f32,
+    fluid_type: u8,
+    fluid_amount: u8,
+    fluid_source: bool,
+    waterlogged: bool,
+    climbable: bool,
+    rail: bool,
+    fall_reset: bool,
+    suppress_bounce: bool,
+    fence: bool,
+    wall_gate: bool,
+    honey: bool,
+    cobweb: bool,
+    water_like: bool,
+    lava_like: bool,
+    powered_rail: bool,
+    activator_rail: bool,
+    redstone_conductor: bool,
+    full_cube: bool,
+    has_large: bool,
+    offset: bool,
+}
+
+pub struct OmvTable {
+    states: Vec<OmvState>,
+    shapes: Vec<Vec<xb_math.Aabb>>,
+}
+
+priv struct OmvShapesData {
+    shapes: Vec<Vec<xb_math.Aabb>>,
+    collision: Vec<u32>,
+    offset: Vec<bool>,
+    full_collision: Vec<bool>,
+    fluid_type: Vec<u8>,
+    fluid_amount: Vec<u8>,
+    fluid_source: Vec<bool>,
+    waterlogged: Vec<bool>,
+}
+
+priv fn omv_parse_shapes(text: str) -> Result<OmvShapesData, str> {
+    let bytes = std.bytes.of_str(text)
+    let p = std.json.Pull.new(bytes.view_of())
+    try { p.enter_object()? } catch { std.json.Bad { .. } => return .Err("blocks.json not object") }
+    let shapes: Vec<Vec<xb_math.Aabb>> = []
+    let collision: Vec<u32> = []
+    let offset: Vec<bool> = []
+    let full_collision: Vec<bool> = []
+    let fluid_type: Vec<u8> = []
+    let fluid_amount: Vec<u8> = []
+    let fluid_source: Vec<bool> = []
+    let waterlogged: Vec<bool> = []
+    let collision_idx = -1i64
+    let offset_idx = -1i64
+    let full_idx = -1i64
+    let fluid_idx = -1i64
+    loop {
+        let key_opt = try { p.next_field_key()? } catch { std.json.Bad { .. } => return .Err("bad blocks.json key") }
+        let .Some(key) = key_opt else { break }
+        if xb_data.key_eq(key, "state_fields") {
+            try { p.enter_array()? } catch { std.json.Bad { .. } => return .Err("bad state_fields") }
+            let idx = 0i64
+            loop {
+                let k = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => return .Err("bad state_fields elem") }
+                if k.is_none() {
+                    break
+                }
+                let name = try { p.read_str()? } catch { std.json.Bad { .. } => return .Err("bad state_fields name") }
+                if name == "collision" {
+                    collision_idx = idx
+                } else if name == "offset" {
+                    offset_idx = idx
+                } else if name == "full_collision" {
+                    full_idx = idx
+                } else if name == "fluid" {
+                    fluid_idx = idx
+                }
+                idx += 1
+            }
+        } else if xb_data.key_eq(key, "shapes") {
+            try { p.enter_array()? } catch { std.json.Bad { .. } => return .Err("bad shapes") }
+            loop {
+                let k = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => return .Err("bad shapes elem") }
+                if k.is_none() {
+                    break
+                }
+                try { p.enter_array()? } catch { std.json.Bad { .. } => return .Err("bad shape") }
+                let parts: Vec<xb_math.Aabb> = []
+                loop {
+                    let pk = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => return .Err("bad shape part") }
+                    if pk.is_none() {
+                        break
+                    }
+                    try { p.enter_array()? } catch { std.json.Bad { .. } => return .Err("bad shape box") }
+                    let vals: Vec<f64> = []
+                    loop {
+                        let bk = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => return .Err("bad shape coord") }
+                        if bk.is_none() {
+                            break
+                        }
+                        let f = try { p.read_f64()? } catch { std.json.Bad { .. } => return .Err("bad shape coord num") }
+                        vals.push(f)
+                    }
+                    if vals.len() == 6u64 {
+                        parts.push(xb_math.Aabb.new(vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]))
+                    }
+                }
+                shapes.push(move parts)
+            }
+        } else if xb_data.key_eq(key, "states") {
+            try { p.enter_array()? } catch { std.json.Bad { .. } => return .Err("bad states") }
+            loop {
+                let k = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => return .Err("bad states elem") }
+                if k.is_none() {
+                    break
+                }
+                try { p.enter_array()? } catch { std.json.Bad { .. } => return .Err("bad state row") }
+                let col = 0i64
+                let coll = 0u32
+                let off = false
+                let full = false
+                let ftype = 0u8
+                let famount = 0u8
+                let fsource = false
+                let fwlog = false
+                loop {
+                    let ck_opt = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => return .Err("bad state col") }
+                    let .Some(ck) = ck_opt else { break }
+                    if col == collision_idx {
+                        let v = try { p.read_u64()? } catch { std.json.Bad { .. } => return .Err("bad state collision") }
+                        coll = v.to_u32()
+                    } else if col == offset_idx {
+                        let v = try { p.read_bool()? } catch { std.json.Bad { .. } => return .Err("bad state offset") }
+                        off = v
+                    } else if col == full_idx {
+                        let v = try { p.read_bool()? } catch { std.json.Bad { .. } => return .Err("bad state full") }
+                        full = v
+                    } else if col == fluid_idx {
+                        if ck == std.json.Kind.Str {
+                            let _ = try { p.read_str()? } catch { std.json.Bad { .. } => return .Err("bad state fluid name") }
+                        } else if ck == std.json.Kind.Array {
+                            try { p.enter_array()? } catch { std.json.Bad { .. } => return .Err("bad state fluid") }
+                            let fcol = 0i64
+                            let fname = ""
+                            let raw_amount = 0u64
+                            let raw_source = false
+                            let raw_wlog = false
+                            loop {
+                                let fk_opt = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => return .Err("bad state fluid elem") }
+                                let .Some(fk) = fk_opt else { break }
+                                if fcol == 0i64 {
+                                    let s = try { p.read_str()? } catch { std.json.Bad { .. } => return .Err("bad state fluid name") }
+                                    fname = s
+                                } else if fcol == 1i64 {
+                                    let v = try { p.read_u64()? } catch { std.json.Bad { .. } => return .Err("bad state fluid amount") }
+                                    raw_amount = v
+                                } else if fcol == 2i64 {
+                                    let v = try { p.read_bool()? } catch { std.json.Bad { .. } => return .Err("bad state fluid source") }
+                                    raw_source = v
+                                } else if fcol == 5i64 {
+                                    let v = try { p.read_bool()? } catch { std.json.Bad { .. } => return .Err("bad state fluid waterlogged") }
+                                    raw_wlog = v
+                                } else {
+                                    let _ = fk
+                                    try { p.skip_value()? } catch { std.json.Bad { .. } => return .Err("bad state fluid value") }
+                                }
+                                fcol += 1i64
+                            }
+                            if fname == "minecraft:water" {
+                                ftype = 1u8
+                            } else if fname == "minecraft:lava" {
+                                ftype = 2u8
+                            }
+                            famount = raw_amount.to_u8()
+                            fsource = raw_source
+                            fwlog = raw_wlog
+                        } else {
+                            try { p.skip_value()? } catch { std.json.Bad { .. } => return .Err("bad state fluid value") }
+                        }
+                    } else {
+                        try { p.skip_value()? } catch { std.json.Bad { .. } => return .Err("bad state value") }
+                    }
+                    col += 1i64
+                }
+                collision.push(coll)
+                offset.push(off)
+                full_collision.push(full)
+                fluid_type.push(ftype)
+                fluid_amount.push(famount)
+                fluid_source.push(fsource)
+                waterlogged.push(fwlog)
+            }
+        } else {
+            try { p.skip_value()? } catch { std.json.Bad { .. } => return .Err("bad blocks.json value") }
+        }
+    }
+    .Ok(OmvShapesData { shapes, collision, offset, full_collision, fluid_type, fluid_amount, fluid_source, waterlogged })
+}
+
+priv fn omv_build_table(reg: xb_data.BlockRegistry, tags: xb_data.TagRegistry, move sd: OmvShapesData) -> OmvTable {
+    let count = reg.states.len()
+    let states: Vec<OmvState> = Vec.with_capacity(count)
+    for i in 0..count {
+        let st = reg.states[i]
+        let name = ""
+        let friction = 0.6f32
+        let speed_factor = 1.0f32
+        let bounce = 0.0f32
+        if reg.blocks.get_view(st.block_id.to_u64()) is .Some(b) {
+            name = b.name.clone()
+            friction = b.friction
+            speed_factor = b.speed_factor
+            bounce = b.bounce_restitution
+        }
+        let shape_id = 0u32
+        if i < sd.collision.len() {
+            shape_id = sd.collision[i]
+        }
+        let full_cube = false
+        let has_large = false
+        if shape_id.to_u64() < sd.shapes.len() {
+            let shp = sd.shapes[shape_id.to_u64()]
+            if shp.len() == 1u64 {
+                let b0 = shp[0]
+                if b0.min_x == 0.0 && b0.min_y == 0.0 && b0.min_z == 0.0
+                    && b0.max_x == 1.0 && b0.max_y == 1.0 && b0.max_z == 1.0 {
+                    full_cube = true
+                }
+            }
+            for j in 0..shp.len() {
+                let b0 = shp[j]
+                if b0.min_x < 0.0 || b0.min_y < 0.0 || b0.min_z < 0.0
+                    || b0.max_x > 1.0 || b0.max_y > 1.0 || b0.max_z > 1.0 {
+                    has_large = true
+                }
+            }
+        }
+        let waterlogged = name == "minecraft:water"
+        let level = 0i64
+        if reg.state_props(i.to_u32()) is .Some(plist) {
+            for j in 0..plist.len() {
+                let (k, v) = plist[j]
+                if k == "waterlogged" && v == "true" {
+                    waterlogged = true
+                }
+                if k == "level" {
+                    let parsed = try { std.num.parse_i64(v)? } catch { std.Malformed { .. } | std.Overflow { .. } => level }
+                    level = parsed
+                }
+            }
+        }
+        let fluid_type = 0u8
+        let fluid_amount = 0u8
+        let fluid_source = false
+        if name == "minecraft:water" {
+            fluid_type = 1u8
+            if level >= 0 && level <= 7 {
+                fluid_amount = (8i64 - level).to_u8()
+                fluid_source = level == 0
+            } else if level >= 8 && level <= 15 {
+                fluid_amount = (8i64 - (level - 8i64)).to_u8()
+                fluid_source = false
+            }
+        } else if name == "minecraft:lava" {
+            fluid_type = 2u8
+            if level >= 0 && level <= 7 {
+                fluid_amount = (8i64 - level).to_u8()
+                fluid_source = level == 0
+            } else if level >= 8 && level <= 15 {
+                fluid_amount = (8i64 - (level - 8i64)).to_u8()
+                fluid_source = false
+            }
+        } else if waterlogged {
+            fluid_type = 1u8
+            fluid_amount = 8u8
+            fluid_source = true
+        }
+        if i < sd.fluid_type.len() {
+            fluid_type = sd.fluid_type[i]
+            fluid_amount = sd.fluid_amount[i]
+            fluid_source = sd.fluid_source[i]
+            waterlogged = sd.waterlogged[i]
+        }
+        let bid = st.block_id
+        let fence = tags.tag_contains("minecraft:block", "minecraft:fences", bid)
+        let wall = tags.tag_contains("minecraft:block", "minecraft:walls", bid)
+        let gate = tags.tag_contains("minecraft:block", "minecraft:fence_gates", bid)
+        let off = false
+        if i < sd.offset.len() {
+            off = sd.offset[i]
+        }
+        states.push(OmvState {
+            shape_id,
+            air: st.is_air,
+            solid: st.is_solid,
+            blocks_motion: st.blocks_motion,
+            liquid: st.liquid,
+            friction,
+            speed_factor,
+            bounce,
+            fluid_type,
+            fluid_amount,
+            fluid_source,
+            waterlogged,
+            climbable: tags.tag_contains("minecraft:block", "minecraft:climbable", bid),
+            rail: tags.tag_contains("minecraft:block", "minecraft:rails", bid),
+            fall_reset: tags.tag_contains("minecraft:block", "minecraft:fall_damage_resetting", bid),
+            suppress_bounce: tags.tag_contains("minecraft:block", "minecraft:suppresses_bounce", bid),
+            fence,
+            wall_gate: wall || gate,
+            honey: name == "minecraft:honey_block",
+            cobweb: name == "minecraft:cobweb",
+            water_like: name == "minecraft:water" || name == "minecraft:bubble_column",
+            lava_like: name == "minecraft:lava",
+            powered_rail: name == "minecraft:powered_rail",
+            activator_rail: name == "minecraft:activator_rail",
+            redstone_conductor: false,
+            full_cube,
+            has_large,
+            offset: off,
+        })
+    }
+    OmvTable { states, shapes: move sd.shapes }
+}
+
+
+/// Build an `OmvTable` from raw `blocks.json` text plus loaded registries (pure, zero IO).
+pub fn omv_build_table_from_json(
+    blocks_json: str,
+    reg: xb_data.BlockRegistry,
+    tags: xb_data.TagRegistry,
+) -> Result<OmvTable, str> {
+    let sd = omv_parse_shapes(blocks_json)?
+    .Ok(omv_build_table(reg, tags, move sd))
+}
+
+// ---------------------------------------------------------------------------
+// World + collision (vanilla Entity.collide / Shapes.collide / BlockCollisions)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct OmvBorder {
+    min_x: f64,
+    min_z: f64,
+    max_x: f64,
+    max_z: f64,
+}
+
+@derive(Copy)
+priv struct OmvCtx {
+    entity_bottom: f64,
+    descending: bool,
+    can_walk_on_powder_snow: bool,
+    fall_distance: f64,
+    can_stand_on_lava: bool,
+}
+
+priv fn omv_ctx_moving(entity_bottom: f64, descending: bool) -> OmvCtx {
+    OmvCtx { entity_bottom, descending, can_walk_on_powder_snow: false, fall_distance: 0.0, can_stand_on_lava: false }
+}
+
+priv struct OmvWorld {
+    cells: Map<i64, u32>,
+    border: Option<OmvBorder>,
+}
+
+priv fn omv_pack_pos(x: i32, y: i32, z: i32) -> i64 {
+    xb_math.BlockPos.new(x, y, z).pack_long()
+}
+
+priv fn omv_state_at(world: OmvWorld, table: OmvTable, x: i32, y: i32, z: i32) -> OmvState {
+    let key = omv_pack_pos(x, y, z)
+    match world.cells.lookup(key) {
+        .Some(sid) => {
+            let idx = sid.to_u64()
+            if idx < table.states.len() {
+                table.states[idx]
+            } else {
+                table.states[0]
+            }
+        },
+        .None => table.states[0],
+    }
+}
+
+priv fn omv_state_id_at(world: OmvWorld, x: i32, y: i32, z: i32) -> u32 {
+    match world.cells.lookup(omv_pack_pos(x, y, z)) {
+        .Some(sid) => sid,
+        .None => 0u32,
+    }
+}
+
+priv fn omv_shape_of(table: OmvTable, st: OmvState) -> Vec<xb_math.Aabb> {
+    let idx = st.shape_id.to_u64()
+    if idx < table.shapes.len() {
+        table.shapes[idx].clone()
+    } else {
+        []
+    }
+}
+
+priv fn omv_moved(b: xb_math.Aabb, dx: f64, dy: f64, dz: f64) -> xb_math.Aabb {
+    xb_math.Aabb.new(b.min_x + dx, b.min_y + dy, b.min_z + dz, b.max_x + dx, b.max_y + dy, b.max_z + dz)
+}
+
+priv fn omv_expand_towards(b: xb_math.Aabb, dx: f64, dy: f64, dz: f64) -> xb_math.Aabb {
+    let min_x = b.min_x
+    let max_x = b.max_x
+    let min_y = b.min_y
+    let max_y = b.max_y
+    let min_z = b.min_z
+    let max_z = b.max_z
+    if dx < 0.0 { min_x += dx } else if dx > 0.0 { max_x += dx }
+    if dy < 0.0 { min_y += dy } else if dy > 0.0 { max_y += dy }
+    if dz < 0.0 { min_z += dz } else if dz > 0.0 { max_z += dz }
+    xb_math.Aabb.new(min_x, min_y, min_z, max_x, max_y, max_z)
+}
+
+priv fn omv_intersects(a: xb_math.Aabb, b: xb_math.Aabb) -> bool {
+    a.min_x < b.max_x && a.max_x > b.min_x
+        && a.min_y < b.max_y && a.max_y > b.min_y
+        && a.min_z < b.max_z && a.max_z > b.min_z
+}
+
+priv fn omv_mth_equal(a: f64, b: f64) -> bool {
+    std.f64.abs(b - a) < OMV_EPS_F32
+}
+
+priv fn omv_border_solids(border: OmvBorder, entity_box: xb_math.Aabb, dx: f64, dz: f64) -> Option<Vec<xb_math.Aabb>> {
+    let cx = (entity_box.min_x + entity_box.max_x) * 0.5
+    let cz = (entity_box.min_z + entity_box.max_z) * 0.5
+    let x_size = (entity_box.max_x - entity_box.min_x) + std.f64.abs(dx)
+    let z_size = (entity_box.max_z - entity_box.min_z) + std.f64.abs(dz)
+    let bb_max = std.f64.max(std.f64.max(std.f64.abs(x_size), std.f64.abs(z_size)), 1.0)
+    let dist = std.f64.min(std.f64.min(cz - border.min_z, border.max_z - cz), std.f64.min(cx - border.min_x, border.max_x - cx))
+    let close = dist < bb_max * 2.0
+        && cx >= border.min_x - bb_max && cx < border.max_x + bb_max
+        && cz >= border.min_z - bb_max && cz < border.max_z + bb_max
+    if !close {
+        return .None
+    }
+    let x0 = std.f64.floor(border.min_x)
+    let z0 = std.f64.floor(border.min_z)
+    let x1 = std.f64.ceil(border.max_x)
+    let z1 = std.f64.ceil(border.max_z)
+    if x1 - x0 < 1.0e-7 || z1 - z0 < 1.0e-7 {
+        return .None
+    }
+    let inf = std.f64.INFINITY
+    let xs: Vec<f64> = [-inf, x0, x1, inf]
+    let zs: Vec<f64> = [-inf, z0, z1, inf]
+    let out: Vec<xb_math.Aabb> = Vec.with_capacity(8u64)
+    for zi in 0..3u64 {
+        for xi in 0..3u64 {
+            if xi == 1u64 && zi == 1u64 {
+                continue
+            }
+            out.push(xb_math.Aabb.new(xs[xi], -inf, zs[zi], xs[xi + 1u64], inf, zs[zi + 1u64]))
+        }
+    }
+    .Some(out)
+}
+
+priv fn omv_box_hits_border(box_: xb_math.Aabb, border: Option<OmvBorder>) -> bool {
+    let .Some(b) = border else { return false }
+    let .Some(cells) = omv_border_solids(b, box_, 0.0, 0.0) else { return false }
+    for i in 0..cells.len() {
+        if omv_intersects(box_, cells[i]) {
+            return true
+        }
+    }
+    false
+}
+
+// --- voxel collide ---
+
+priv fn omv_span(b: xb_math.Aabb, ax: i32) -> (f64, f64) {
+    if ax == 0 {
+        (b.min_x, b.max_x)
+    } else if ax == 1 {
+        (b.min_y, b.max_y)
+    } else {
+        (b.min_z, b.max_z)
+    }
+}
+
+priv fn omv_voxel_collide_one(axis: i32, moving: xb_math.Aabb, p: xb_math.Aabb, d_in: f64) -> f64 {
+    let distance = d_in
+    if !(p.max_x - p.min_x > OMV_EPS && p.max_y - p.min_y > OMV_EPS && p.max_z - p.min_z > OMV_EPS) {
+        return distance
+    }
+    let a = axis
+    let b = (a + 1) % 3
+    let c = (a + 2) % 3
+    let (min_b, max_b) = omv_span(moving, b)
+    let (pb_min, pb_max) = omv_span(p, b)
+    if min_b + OMV_EPS >= pb_max || max_b - OMV_EPS < pb_min {
+        return distance
+    }
+    let (min_c, max_c) = omv_span(moving, c)
+    let (pc_min, pc_max) = omv_span(p, c)
+    if min_c + OMV_EPS >= pc_max || max_c - OMV_EPS < pc_min {
+        return distance
+    }
+    let (min_a, max_a) = omv_span(moving, a)
+    let (pa_min, pa_max) = omv_span(p, a)
+    if distance > 0.0 && max_a - OMV_EPS < pa_min {
+        let new_distance = pa_min - max_a
+        if new_distance >= -OMV_EPS {
+            if new_distance < distance {
+                return new_distance
+            }
+        }
+    } else if distance < 0.0 && min_a + OMV_EPS >= pa_max {
+        let new_distance = pa_max - min_a
+        if new_distance <= OMV_EPS {
+            if new_distance > distance {
+                return new_distance
+            }
+        }
+    }
+    distance
+}
+
+priv fn omv_axis_coords(parts: Vec<xb_math.Aabb>, ax: i32) -> Vec<f64> {
+    let vals: Vec<f64> = Vec.with_capacity(parts.len() * 2u64)
+    for i in 0..parts.len() {
+        let (lo, hi) = omv_span(parts[i], ax)
+        vals.push(lo)
+        vals.push(hi)
+    }
+    for i in 1..vals.len() {
+        let v = vals[i]
+        let j = i
+        while j > 0u64 && v < vals[j - 1u64] {
+            vals[j] = vals[j - 1u64]
+            j -= 1u64
+        }
+        vals[j] = v
+    }
+    let out: Vec<f64> = Vec.with_capacity(vals.len())
+    for i in 0..vals.len() {
+        let v = vals[i]
+        if out.len() == 0u64 || v - out[out.len() - 1u64] > OMV_EPS {
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn omv_find_coord(coords: Vec<f64>, v: f64) -> i32 {
+    let lo = 0i64
+    let hi = coords.len().to_i64()
+    while lo < hi {
+        let mid = (lo + hi) / 2i64
+        if coords[mid.to_u64()] <= v {
+            lo = mid + 1i64
+        } else {
+            hi = mid
+        }
+    }
+    (lo - 1i64).to_i32()
+}
+
+priv fn omv_covers(b: xb_math.Aabb, ax: i32, lo: f64, hi: f64) -> bool {
+    let (mn, mx) = omv_span(b, ax)
+    mn <= lo + OMV_EPS && hi <= mx + OMV_EPS
+}
+
+priv fn omv_voxel_collide(axis: i32, moving: xb_math.Aabb, parts: Vec<xb_math.Aabb>, d_in: f64) -> f64 {
+    let distance = d_in
+    if parts.len() == 0u64 {
+        return distance
+    }
+    if std.f64.abs(distance) < OMV_EPS {
+        return 0.0
+    }
+    if parts.len() == 1u64 {
+        return omv_voxel_collide_one(axis, moving, parts[0], distance)
+    }
+    let a = axis
+    let b = (a + 1) % 3
+    let c = (a + 2) % 3
+    let ga = omv_axis_coords(parts, a)
+    let gb = omv_axis_coords(parts, b)
+    let gc = omv_axis_coords(parts, c)
+    let (min_a, max_a) = omv_span(moving, a)
+    let (min_b, max_b) = omv_span(moving, b)
+    let (min_c, max_c) = omv_span(moving, c)
+    let a_min = omv_find_coord(ga, min_a + OMV_EPS)
+    let a_max = omv_find_coord(ga, max_a - OMV_EPS)
+    let b_min = std.num.max(omv_find_coord(gb, min_b + OMV_EPS), 0i32)
+    let b_max = std.num.min(omv_find_coord(gb, max_b - OMV_EPS) + 1i32, gb.len().to_i32() - 1i32)
+    let c_min = std.num.max(omv_find_coord(gc, min_c + OMV_EPS), 0i32)
+    let c_max = std.num.min(omv_find_coord(gc, max_c - OMV_EPS) + 1i32, gc.len().to_i32() - 1i32)
+    let cells_a = ga.len().to_i32() - 1i32
+    if distance > 0.0 {
+        let ia = a_max + 1i32
+        while ia < cells_a {
+            let ib = b_min
+            while ib < b_max {
+                let ic = c_min
+                while ic < c_max {
+                    let ca_lo = ga[ia.to_u64()]
+                    let ca_hi = ga[(ia + 1i32).to_u64()]
+                    let cb_lo = gb[ib.to_u64()]
+                    let cb_hi = gb[(ib + 1i32).to_u64()]
+                    let cc_lo = gc[ic.to_u64()]
+                    let cc_hi = gc[(ic + 1i32).to_u64()]
+                    let solid = false
+                    for pi in 0..parts.len() {
+                        let p = parts[pi]
+                        if omv_covers(p, a, ca_lo, ca_hi) && omv_covers(p, b, cb_lo, cb_hi) && omv_covers(p, c, cc_lo, cc_hi) {
+                            solid = true
+                        }
+                    }
+                    if solid {
+                        let new_distance = ga[ia.to_u64()] - max_a
+                        if new_distance >= -OMV_EPS {
+                            if new_distance < distance {
+                                return new_distance
+                            }
+                        }
+                        return distance
+                    }
+                    ic += 1i32
+                }
+                ib += 1i32
+            }
+            ia += 1i32
+        }
+    } else if distance < 0.0 {
+        let ia = a_min - 1i32
+        while ia >= 0i32 {
+            let ib = b_min
+            while ib < b_max {
+                let ic = c_min
+                while ic < c_max {
+                    let ca_lo = ga[ia.to_u64()]
+                    let ca_hi = ga[(ia + 1i32).to_u64()]
+                    let cb_lo = gb[ib.to_u64()]
+                    let cb_hi = gb[(ib + 1i32).to_u64()]
+                    let cc_lo = gc[ic.to_u64()]
+                    let cc_hi = gc[(ic + 1i32).to_u64()]
+                    let solid = false
+                    for pi in 0..parts.len() {
+                        let p = parts[pi]
+                        if omv_covers(p, a, ca_lo, ca_hi) && omv_covers(p, b, cb_lo, cb_hi) && omv_covers(p, c, cc_lo, cc_hi) {
+                            solid = true
+                        }
+                    }
+                    if solid {
+                        let new_distance = ga[(ia + 1i32).to_u64()] - min_a
+                        if new_distance <= OMV_EPS {
+                            if new_distance > distance {
+                                return new_distance
+                            }
+                        }
+                        return distance
+                    }
+                    ic += 1i32
+                }
+                ib += 1i32
+            }
+            ia -= 1i32
+        }
+    }
+    distance
+}
+
+// --- block scan ---
+
+priv struct OmvGroup {
+    pos: xb_math.BlockPos,
+    shape: Vec<xb_math.Aabb>,
+}
+
+priv fn omv_scan_groups(search: xb_math.Aabb, world: OmvWorld, table: OmvTable) -> Vec<OmvGroup> {
+    let out: Vec<OmvGroup> = []
+    if search.max_x - search.min_x > 256.0 || search.max_y - search.min_y > 256.0 || search.max_z - search.min_z > 256.0 {
+        return out
+    }
+    let x0 = xb_math.floor_f64(search.min_x - OMV_EPS) - 1
+    let x1 = xb_math.floor_f64(search.max_x + OMV_EPS) + 1
+    let y0 = xb_math.floor_f64(search.min_y - OMV_EPS) - 1
+    let y1 = xb_math.floor_f64(search.max_y + OMV_EPS) + 1
+    let z0 = xb_math.floor_f64(search.min_z - OMV_EPS) - 1
+    let z1 = xb_math.floor_f64(search.max_z + OMV_EPS) + 1
+    let z = z0
+    while z <= z1 {
+        let y = y0
+        while y <= y1 {
+            let x = x0
+            while x <= x1 {
+                let shell: i32 = (if x == x0 || x == x1 { 1 } else { 0 })
+                    + (if y == y0 || y == y1 { 1 } else { 0 })
+                    + (if z == z0 || z == z1 { 1 } else { 0 })
+                if shell == 3 || shell == 2 {
+                    x += 1
+                    continue
+                }
+                let st = omv_state_at(world, table, x, y, z)
+                let shape = omv_shape_of(table, st)
+                if shape.len() > 0u64 {
+                    if shell == 1 && !st.has_large {
+                        x += 1
+                        continue
+                    }
+                    let fx = x.to_f64()
+                    let fy = y.to_f64()
+                    let fz = z.to_f64()
+                    let world_shape: Vec<xb_math.Aabb> = Vec.with_capacity(shape.len())
+                    let hit = false
+                    for pi in 0..shape.len() {
+                        let wb = omv_moved(shape[pi], fx, fy, fz)
+                        world_shape.push(wb)
+                        if omv_intersects(search, wb) {
+                            hit = true
+                        }
+                    }
+                    if hit {
+                        out.push(OmvGroup { pos: xb_math.BlockPos.new(x, y, z), shape: move world_shape })
+                    }
+                }
+                x += 1
+            }
+            y += 1
+        }
+        z += 1
+    }
+    out
+}
+
+// --- collide_axis / collide_with_shapes / collide_box ---
+
+priv fn omv_collide_axis(
+    axis: i32,
+    moving: xb_math.Aabb,
+    search: xb_math.Aabb,
+    world: OmvWorld,
+    table: OmvTable,
+    extra: Vec<xb_math.Aabb>,
+    border_cells: Vec<xb_math.Aabb>,
+    d_in: f64,
+) -> f64 {
+    let distance = d_in
+    if !std.f64.is_finite(distance) {
+        return 0.0
+    }
+    for i in 0..extra.len() {
+        if std.f64.abs(distance) < OMV_EPS {
+            return 0.0
+        }
+        let one: Vec<xb_math.Aabb> = [extra[i]]
+        distance = omv_voxel_collide(axis, moving, one, distance)
+    }
+    if border_cells.len() > 0u64 {
+        if std.f64.abs(distance) < OMV_EPS {
+            return 0.0
+        }
+        distance = omv_voxel_collide(axis, moving, border_cells, distance)
+    }
+    let groups = omv_scan_groups(search, world, table)
+    for gi in 0..groups.len() {
+        if std.f64.abs(distance) < OMV_EPS {
+            return 0.0
+        }
+        let g = groups[gi]
+        distance = omv_voxel_collide(axis, moving, g.shape, distance)
+    }
+    distance
+}
+
+priv fn omv_collide_with_shapes(
+    entity_box: xb_math.Aabb,
+    delta: xb_math.Vec3,
+    search: xb_math.Aabb,
+    world: OmvWorld,
+    table: OmvTable,
+    extra: Vec<xb_math.Aabb>,
+    border_cells: Vec<xb_math.Aabb>,
+) -> xb_math.Vec3 {
+    let x_first = std.f64.abs(delta.x) >= std.f64.abs(delta.z)
+    let order: Vec<i32> = if x_first { [1, 0, 2] } else { [1, 2, 0] }
+    let rx = 0.0
+    let ry = 0.0
+    let rz = 0.0
+    for oi in 0..3u64 {
+        let axis = order[oi]
+        let axis_delta = if axis == 0 { delta.x } else if axis == 1 { delta.y } else { delta.z }
+        if axis_delta != 0.0 {
+            let moved_box = omv_moved(entity_box, rx, ry, rz)
+            let c = omv_collide_axis_wrap(axis, moved_box, search, world, table, extra, border_cells, axis_delta)
+            if axis == 0 {
+                rx = c
+            } else if axis == 1 {
+                ry = c
+            } else {
+                rz = c
+            }
+        }
+    }
+    xb_math.Vec3.new(rx, ry, rz)
+}
+
+priv fn omv_collide_axis_wrap(
+    axis: i32,
+    moving: xb_math.Aabb,
+    search: xb_math.Aabb,
+    world: OmvWorld,
+    table: OmvTable,
+    extra: Vec<xb_math.Aabb>,
+    border_cells: Vec<xb_math.Aabb>,
+    axis_delta: f64,
+) -> f64 {
+    omv_collide_axis(axis, moving, search, world, table, extra, border_cells, axis_delta)
+}
+
+priv fn omv_collide_box(
+    entity_box: xb_math.Aabb,
+    delta_in: xb_math.Vec3,
+    world: OmvWorld,
+    table: OmvTable,
+    extra: Vec<xb_math.Aabb>,
+    border_cells: Vec<xb_math.Aabb>,
+) -> xb_math.Vec3 {
+    if delta_in.x == 0.0 && delta_in.y == 0.0 && delta_in.z == 0.0 {
+        return delta_in
+    }
+    let dx = std.num.clamp(delta_in.x, -128.0, 128.0)
+    let dy = std.num.clamp(delta_in.y, -128.0, 128.0)
+    let dz = std.num.clamp(delta_in.z, -128.0, 128.0)
+    let delta = xb_math.Vec3.new(dx, dy, dz)
+    let search = omv_expand_towards(entity_box, delta.x, delta.y, delta.z)
+    omv_collide_with_shapes(entity_box, delta, search, world, table, extra, border_cells)
+}
+
+@derive(Copy)
+priv struct OmvFlags {
+    horizontal: bool,
+    vertical: bool,
+    on_ground: bool,
+    x_blocked: bool,
+    z_blocked: bool,
+}
+
+priv fn omv_flags_for(delta: xb_math.Vec3, movement: xb_math.Vec3) -> OmvFlags {
+    let x_blocked = delta.x != movement.x
+    let z_blocked = delta.z != movement.z
+    let vertical = delta.y != movement.y
+    OmvFlags {
+        horizontal: !omv_mth_equal(delta.x, movement.x) || !omv_mth_equal(delta.z, movement.z),
+        vertical,
+        on_ground: vertical && delta.y < 0.0,
+        x_blocked,
+        z_blocked,
+    }
+}
+
+priv fn omv_push_cand(mut cands: Vec<f32>, rel: f32, skip: f32, max_up_step: f32) {
+    if rel < 0.0f32 || rel == skip || rel > max_up_step {
+        return
+    }
+    for ci in 0..cands.len() {
+        if cands[ci] == rel {
+            return
+        }
+    }
+    cands.push(rel)
+}
+
+priv fn omv_collide(
+    entity_box: xb_math.Aabb,
+    delta: xb_math.Vec3,
+    max_up_step: f32,
+    was_on_ground: bool,
+    world: OmvWorld,
+    table: OmvTable,
+    extra: Vec<xb_math.Aabb>,
+) -> (xb_math.Vec3, OmvFlags) {
+    let border_cells: Vec<xb_math.Aabb> = []
+    if world.border is .Some(b) {
+        if omv_border_solids(b, entity_box, delta.x, delta.z) is .Some(cells) {
+            border_cells = cells
+        }
+    }
+    let step = omv_collide_box(entity_box, delta, world, table, extra, border_cells)
+    let x_blocked = delta.x != step.x
+    let y_blocked = delta.y != step.y
+    let z_blocked = delta.z != step.z
+    let landed = y_blocked && delta.y < 0.0
+    if max_up_step > 0.0f32 && (landed || was_on_ground) && (x_blocked || z_blocked) {
+        let grounded = if landed { omv_moved(entity_box, 0.0, step.y, 0.0) } else { entity_box }
+        let search = omv_expand_towards(grounded, delta.x, max_up_step.to_f64(), delta.z)
+        if !landed {
+            search = omv_expand_towards(search, 0.0, -OMV_STEP_EPS, 0.0)
+        }
+        let skip = step.y.to_f32()
+        let slide_h = step.x * step.x + step.z * step.z
+        let cands: Vec<f32> = []
+        for i in 0..extra.len() {
+            omv_push_cand(mut cands, (extra[i].min_y - grounded.min_y).to_f32(), skip, max_up_step)
+            omv_push_cand(mut cands, (extra[i].max_y - grounded.min_y).to_f32(), skip, max_up_step)
+        }
+        for i in 0..border_cells.len() {
+            omv_push_cand(mut cands, (border_cells[i].min_y - grounded.min_y).to_f32(), skip, max_up_step)
+            omv_push_cand(mut cands, (border_cells[i].max_y - grounded.min_y).to_f32(), skip, max_up_step)
+        }
+        let groups = omv_scan_groups(search, world, table)
+        for gi in 0..groups.len() {
+            let g = groups[gi]
+            for pi in 0..g.shape.len() {
+                let wb = g.shape[pi]
+                if omv_intersects(search, wb) {
+                    omv_push_cand(mut cands, (wb.min_y - grounded.min_y).to_f32(), skip, max_up_step)
+                    omv_push_cand(mut cands, (wb.max_y - grounded.min_y).to_f32(), skip, max_up_step)
+                }
+            }
+        }
+        for i in 1..cands.len() {
+            let v = cands[i]
+            let j = i
+            while j > 0u64 && v < cands[j - 1u64] {
+                cands[j] = cands[j - 1u64]
+                j -= 1u64
+            }
+            cands[j] = v
+        }
+        for ci in 0..cands.len() {
+            let h = cands[ci]
+            let attempt = xb_math.Vec3.new(delta.x, h.to_f64(), delta.z)
+            let stepped = omv_collide_with_shapes(grounded, attempt, search, world, table, extra, border_cells)
+            if stepped.x * stepped.x + stepped.z * stepped.z > slide_h {
+                let distance_to_ground = entity_box.min_y - grounded.min_y
+                let out = xb_math.Vec3.new(stepped.x, stepped.y - distance_to_ground, stepped.z)
+                return (out, omv_flags_for(delta, out))
+            }
+        }
+    }
+    (step, omv_flags_for(delta, step))
+}
+
+priv fn omv_box_collides(
+    entity_box: xb_math.Aabb,
+    world: OmvWorld,
+    table: OmvTable,
+    extra: Vec<xb_math.Aabb>,
+) -> bool {
+    for i in 0..extra.len() {
+        if omv_intersects(entity_box, extra[i]) {
+            return true
+        }
+    }
+    let groups = omv_scan_groups(entity_box, world, table)
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        for pi in 0..g.shape.len() {
+            if omv_intersects(entity_box, g.shape[pi]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn omv_collides_with_anything_new(
+    old_box: xb_math.Aabb,
+    new_box: xb_math.Aabb,
+    world: OmvWorld,
+    table: OmvTable,
+    extra: Vec<xb_math.Aabb>,
+) -> bool {
+    let s = OMV_STEP_EPS
+    let old_d = xb_math.Aabb.new(old_box.min_x + s, old_box.min_y + s, old_box.min_z + s, old_box.max_x - s, old_box.max_y - s, old_box.max_z - s)
+    let new_d = xb_math.Aabb.new(new_box.min_x + s, new_box.min_y + s, new_box.min_z + s, new_box.max_x - s, new_box.max_y - s, new_box.max_z - s)
+    for i in 0..extra.len() {
+        if omv_intersects(new_d, extra[i]) && !omv_intersects(old_d, extra[i]) {
+            return true
+        }
+    }
+    // Vanilla isEntityCollidingWithAnythingNew checks block/entity collisions only;
+    // the world border is enforced by omv_collide (moved_wrongly) and old_collides.
+    let groups = omv_scan_groups(new_d, world, table)
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        let touches_old = false
+        for pi in 0..g.shape.len() {
+            if omv_intersects(old_d, g.shape[pi]) {
+                touches_old = true
+            }
+        }
+        if !touches_old {
+            return true
+        }
+    }
+    false
+}
+
+priv fn omv_find_supporting_block(
+    search: xb_math.Aabb,
+    source: xb_math.Vec3,
+    world: OmvWorld,
+    table: OmvTable,
+) -> Option<xb_math.BlockPos> {
+    let groups = omv_scan_groups(search, world, table)
+    let best: Option<xb_math.BlockPos> = .None
+    let best_dist = std.f64.MAX
+    for gi in 0..groups.len() {
+        let g = groups[gi]
+        for pi in 0..g.shape.len() {
+            if omv_intersects(search, g.shape[pi]) {
+                let pos = g.pos
+                let dx = pos.x.to_f64() + 0.5 - source.x
+                let dy = pos.y.to_f64() + 0.5 - source.y
+                let dz = pos.z.to_f64() + 0.5 - source.z
+                let dist = dx * dx + dy * dy + dz * dz
+                if dist < best_dist {
+                    best = .Some(pos)
+                    best_dist = dist
+                } else if dist == best_dist {
+                    if best is .Some(bp) {
+                        let less = bp.y < pos.y
+                            || (bp.y == pos.y && (bp.z < pos.z || (bp.z == pos.z && bp.x < pos.x)))
+                        if less {
+                            best = .Some(pos)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+// --- block traversal (forEachBlockIntersectedBetween) ---
+
+priv fn omv_floor_i(v: f64) -> i32 {
+    v.floor().to_i32()
+}
+
+priv fn omv_frac(v: f64) -> f64 {
+    v - v.floor()
+}
+
+priv fn omv_sign_i(v: f64) -> i32 {
+    if v == 0.0 {
+        0
+    } else if v > 0.0 {
+        1
+    } else {
+        -1
+    }
+}
+
+priv fn omv_pos_key(p: xb_math.BlockPos) -> u64 {
+    let xu = p.x.to_u64() & 0x3ffffffu64
+    let zu = p.z.to_u64() & 0x3ffffffu64
+    let yu = p.y.to_u64() & 0xfffu64
+    (xu << 38u64) | (zu << 12u64) | yu
+}
+
+priv fn omv_vec_contains_u64(v: Vec<u64>, x: u64) -> bool {
+    for i in 0..v.len() {
+        if v[i] == x {
+            return true
+        }
+    }
+    false
+}
+
+priv fn omv_pos_contains(v: Vec<xb_math.BlockPos>, p: xb_math.BlockPos) -> bool {
+    for i in 0..v.len() {
+        let q = v[i]
+        if q.x == p.x && q.y == p.y && q.z == p.z {
+            return true
+        }
+    }
+    false
+}
+
+priv fn omv_between_closed(b: xb_math.Aabb) -> Vec<xb_math.BlockPos> {
+    let out: Vec<xb_math.BlockPos> = []
+    let min_x = omv_floor_i(b.min_x)
+    let min_y = omv_floor_i(b.min_y)
+    let min_z = omv_floor_i(b.min_z)
+    let max_x = omv_floor_i(b.max_x)
+    let max_y = omv_floor_i(b.max_y)
+    let max_z = omv_floor_i(b.max_z)
+    let z = min_z
+    while z <= max_z {
+        let y = min_y
+        while y <= max_y {
+            let x = min_x
+            while x <= max_x {
+                out.push(xb_math.BlockPos.new(x, y, z))
+                x += 1
+            }
+            y += 1
+        }
+        z += 1
+    }
+    out
+}
+
+priv fn omv_between_corners(first: xb_math.BlockPos, second: xb_math.BlockPos, direction: xb_math.Vec3) -> Vec<xb_math.BlockPos> {
+    let min_x = std.num.min(first.x, second.x)
+    let min_y = std.num.min(first.y, second.y)
+    let min_z = std.num.min(first.z, second.z)
+    let max_x = std.num.max(first.x, second.x)
+    let max_y = std.num.max(first.y, second.y)
+    let max_z = std.num.max(first.z, second.z)
+    let diff_x = max_x - min_x
+    let diff_y = max_y - min_y
+    let diff_z = max_z - min_z
+    let start_x = if direction.x >= 0.0 { min_x } else { max_x }
+    let start_y = if direction.y >= 0.0 { min_y } else { max_y }
+    let start_z = if direction.z >= 0.0 { min_z } else { max_z }
+    let axes: Vec<i32> = if std.f64.abs(direction.x) < std.f64.abs(direction.z) { [1, 2, 0] } else { [1, 0, 2] }
+    let s0 = if axes[0] == 0 { direction.x } else if axes[0] == 1 { direction.y } else { direction.z }
+    let s1 = if axes[1] == 0 { direction.x } else if axes[1] == 1 { direction.y } else { direction.z }
+    let s2 = if axes[2] == 0 { direction.x } else if axes[2] == 1 { direction.y } else { direction.z }
+    let k0 = if s0 >= 0.0 { 1i32 } else { -1i32 }
+    let k1 = if s1 >= 0.0 { 1i32 } else { -1i32 }
+    let k2 = if s2 >= 0.0 { 1i32 } else { -1i32 }
+    let a0x = if axes[0] == 0 { k0 } else { 0 }
+    let a0y = if axes[0] == 1 { k0 } else { 0 }
+    let a0z = if axes[0] == 2 { k0 } else { 0 }
+    let a1x = if axes[1] == 0 { k1 } else { 0 }
+    let a1y = if axes[1] == 1 { k1 } else { 0 }
+    let a1z = if axes[1] == 2 { k1 } else { 0 }
+    let a2x = if axes[2] == 0 { k2 } else { 0 }
+    let a2y = if axes[2] == 1 { k2 } else { 0 }
+    let a2z = if axes[2] == 2 { k2 } else { 0 }
+    let d0 = if axes[0] == 0 { diff_x } else if axes[0] == 1 { diff_y } else { diff_z }
+    let d1 = if axes[1] == 0 { diff_x } else if axes[1] == 1 { diff_y } else { diff_z }
+    let d2 = if axes[2] == 0 { diff_x } else if axes[2] == 1 { diff_y } else { diff_z }
+    let first_max = std.num.max(d0, -d0)
+    let second_max = std.num.max(d1, -d1)
+    let third_max = std.num.max(d2, -d2)
+    let out: Vec<xb_math.BlockPos> = []
+    let i1 = 0i32
+    let i2 = 0i32
+    let i3 = 0i32
+    loop {
+        out.push(xb_math.BlockPos.new(
+            start_x + a0x * i1 + a1x * i2 + a2x * i3,
+            start_y + a0y * i1 + a1y * i2 + a2y * i3,
+            start_z + a0z * i1 + a1z * i2 + a2z * i3,
+        ))
+        if i3 < third_max {
+            i3 += 1
+        } else if i2 < second_max {
+            i2 += 1
+            i3 = 0
+        } else if i1 < first_max {
+            i1 += 1
+            i3 = 0
+            i2 = 0
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn omv_center(b: xb_math.Aabb) -> xb_math.Vec3 {
+    xb_math.Vec3.new((b.min_x + b.max_x) * 0.5, (b.min_y + b.max_y) * 0.5, (b.min_z + b.max_z) * 0.5)
+}
+
+priv fn omv_intersected_between(
+    from: xb_math.Vec3,
+    to: xb_math.Vec3,
+    aabb_at_target: xb_math.Aabb,
+) -> Vec<(xb_math.BlockPos, i32)> {
+    let out: Vec<(xb_math.BlockPos, i32)> = []
+    let travel = xb_math.Vec3.new(to.x - from.x, to.y - from.y, to.z - from.z)
+    let travel_sq = travel.x * travel.x + travel.y * travel.y + travel.z * travel.z
+    if travel_sq < 1.0e-10 {
+        let cells = omv_between_closed(aabb_at_target)
+        for i in 0..cells.len() {
+            out.push((cells[i], 0i32))
+        }
+        return out
+    }
+    let visited: Vec<u64> = []
+    let back = xb_math.Aabb.new(
+        aabb_at_target.min_x - travel.x, aabb_at_target.min_y - travel.y, aabb_at_target.min_z - travel.z,
+        aabb_at_target.max_x - travel.x, aabb_at_target.max_y - travel.y, aabb_at_target.max_z - travel.z,
+    )
+    let f = xb_math.BlockPos.new(omv_floor_i(back.min_x), omv_floor_i(back.min_y), omv_floor_i(back.min_z))
+    let s = xb_math.BlockPos.new(omv_floor_i(back.max_x), omv_floor_i(back.max_y), omv_floor_i(back.max_z))
+    let first = omv_between_corners(f, s, travel)
+    for i in 0..first.len() {
+        let pos = first[i]
+        out.push((pos, 0i32))
+        let key = omv_pos_key(pos)
+        if !omv_vec_contains_u64(visited, key) {
+            visited.push(key)
+        }
+    }
+    // addCollisionsAlongTravel
+    let box_x = aabb_at_target.max_x - aabb_at_target.min_x
+    let box_y = aabb_at_target.max_y - aabb_at_target.min_y
+    let box_z = aabb_at_target.max_z - aabb_at_target.min_z
+    let x_dot = std.f64.abs(travel.x)
+    let y_dot = std.f64.abs(travel.y)
+    let z_dot = std.f64.abs(travel.z)
+    let x_sign = if travel.x >= 0.0 { 1i32 } else { -1i32 }
+    let y_sign = if travel.y >= 0.0 { 1i32 } else { -1i32 }
+    let z_sign = if travel.z >= 0.0 { 1i32 } else { -1i32 }
+    let cx = if x_dot <= y_dot && x_dot <= z_dot { -x_sign } else if y_dot <= z_dot { z_sign } else { -y_sign }
+    let cy = if x_dot <= y_dot && x_dot <= z_dot { -z_sign } else if y_dot <= z_dot { -y_sign } else { x_sign }
+    let cz = if x_dot <= y_dot && x_dot <= z_dot { y_sign } else if y_dot <= z_dot { -x_sign } else { -z_sign }
+    let to_center = omv_center(aabb_at_target)
+    let to_corner = xb_math.Vec3.new(
+        to_center.x + box_x * 0.5 * cx.to_f64(),
+        to_center.y + box_y * 0.5 * cy.to_f64(),
+        to_center.z + box_z * 0.5 * cz.to_f64(),
+    )
+    let from_corner = xb_math.Vec3.new(to_corner.x - travel.x, to_corner.y - travel.y, to_corner.z - travel.z)
+    let corner_x = omv_floor_i(from_corner.x)
+    let corner_y = omv_floor_i(from_corner.y)
+    let corner_z = omv_floor_i(from_corner.z)
+    let sign_x = omv_sign_i(travel.x)
+    let sign_y = omv_sign_i(travel.y)
+    let sign_z = omv_sign_i(travel.z)
+    let t_delta_x = if sign_x == 0 { std.f64.MAX } else { sign_x.to_f64() / travel.x }
+    let t_delta_y = if sign_y == 0 { std.f64.MAX } else { sign_y.to_f64() / travel.y }
+    let t_delta_z = if sign_z == 0 { std.f64.MAX } else { sign_z.to_f64() / travel.z }
+    let t_x = t_delta_x * (if sign_x > 0 { 1.0 - omv_frac(from_corner.x) } else { omv_frac(from_corner.x) })
+    let t_y = t_delta_y * (if sign_y > 0 { 1.0 - omv_frac(from_corner.y) } else { omv_frac(from_corner.y) })
+    let t_z = t_delta_z * (if sign_z > 0 { 1.0 - omv_frac(from_corner.z) } else { omv_frac(from_corner.z) })
+    let iterations = 0i32
+    while t_x <= 1.0 || t_y <= 1.0 || t_z <= 1.0 {
+        if t_x < t_y {
+            if t_x < t_z {
+                corner_x += sign_x
+                t_x += t_delta_x
+            } else {
+                corner_z += sign_z
+                t_z += t_delta_z
+            }
+        } else if t_y < t_z {
+            corner_y += sign_y
+            t_y += t_delta_y
+        } else {
+            corner_z += sign_z
+            t_z += t_delta_z
+        }
+        let cell = xb_math.Aabb.new(
+            corner_x.to_f64(), corner_y.to_f64(), corner_z.to_f64(),
+            (corner_x + 1).to_f64(), (corner_y + 1).to_f64(), (corner_z + 1).to_f64(),
+        )
+        // cell.clip(from_corner, to_corner)
+        let hit_opt = omv_clip_box(cell, from_corner, to_corner)
+        if hit_opt is .Some(hit) {
+            iterations += 1
+            let hit_x = std.num.clamp(hit.x, corner_x.to_f64() + OMV_STEP_EPS, (corner_x + 1).to_f64() - OMV_STEP_EPS)
+            let hit_y = std.num.clamp(hit.y, corner_y.to_f64() + OMV_STEP_EPS, (corner_y + 1).to_f64() - OMV_STEP_EPS)
+            let hit_z = std.num.clamp(hit.z, corner_z.to_f64() + OMV_STEP_EPS, (corner_z + 1).to_f64() - OMV_STEP_EPS)
+            let opp_x = omv_floor_i(hit_x - box_x * cx.to_f64())
+            let opp_y = omv_floor_i(hit_y - box_y * cy.to_f64())
+            let opp_z = omv_floor_i(hit_z - box_z * cz.to_f64())
+            let c1 = xb_math.BlockPos.new(corner_x, corner_y, corner_z)
+            let c2 = xb_math.BlockPos.new(opp_x, opp_y, opp_z)
+            let between = omv_between_corners(c1, c2, travel)
+            for bi in 0..between.len() {
+                let pos = between[bi]
+                let key = omv_pos_key(pos)
+                if !omv_vec_contains_u64(visited, key) {
+                    visited.push(key)
+                    out.push((pos, iterations))
+                }
+            }
+        }
+    }
+    let f2 = xb_math.BlockPos.new(omv_floor_i(aabb_at_target.min_x), omv_floor_i(aabb_at_target.min_y), omv_floor_i(aabb_at_target.min_z))
+    let s2 = xb_math.BlockPos.new(omv_floor_i(aabb_at_target.max_x), omv_floor_i(aabb_at_target.max_y), omv_floor_i(aabb_at_target.max_z))
+    let last = omv_between_corners(f2, s2, travel)
+    for i in 0..last.len() {
+        let pos = last[i]
+        let key = omv_pos_key(pos)
+        if !omv_vec_contains_u64(visited, key) {
+            visited.push(key)
+            out.push((pos, iterations + 1i32))
+        }
+    }
+    out
+}
+
+/// `AABB.clip(from, to)` returning the hit point when the segment enters `box_`.
+priv fn omv_clip_box(box_: xb_math.Aabb, from: xb_math.Vec3, to: xb_math.Vec3) -> Option<xb_math.Vec3> {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let dz = to.z - from.z
+    let best_s = 1.0
+    let found = false
+    if dx > OMV_EPS {
+        let s = (box_.min_x - from.x) / dx
+        let y = from.y + s * dy
+        let z = from.z + s * dz
+        if 0.0 < s && s < best_s && box_.min_y - OMV_EPS < y && y < box_.max_y + OMV_EPS && box_.min_z - OMV_EPS < z && z < box_.max_z + OMV_EPS {
+            best_s = s
+            found = true
+        }
+    } else if dx < -OMV_EPS {
+        let s = (box_.max_x - from.x) / dx
+        let y = from.y + s * dy
+        let z = from.z + s * dz
+        if 0.0 < s && s < best_s && box_.min_y - OMV_EPS < y && y < box_.max_y + OMV_EPS && box_.min_z - OMV_EPS < z && z < box_.max_z + OMV_EPS {
+            best_s = s
+            found = true
+        }
+    }
+    if dy > OMV_EPS {
+        let s = (box_.min_y - from.y) / dy
+        let x = from.x + s * dx
+        let z = from.z + s * dz
+        if 0.0 < s && s < best_s && box_.min_x - OMV_EPS < x && x < box_.max_x + OMV_EPS && box_.min_z - OMV_EPS < z && z < box_.max_z + OMV_EPS {
+            best_s = s
+            found = true
+        }
+    } else if dy < -OMV_EPS {
+        let s = (box_.max_y - from.y) / dy
+        let x = from.x + s * dx
+        let z = from.z + s * dz
+        if 0.0 < s && s < best_s && box_.min_x - OMV_EPS < x && x < box_.max_x + OMV_EPS && box_.min_z - OMV_EPS < z && z < box_.max_z + OMV_EPS {
+            best_s = s
+            found = true
+        }
+    }
+    if dz > OMV_EPS {
+        let s = (box_.min_z - from.z) / dz
+        let x = from.x + s * dx
+        let y = from.y + s * dy
+        if 0.0 < s && s < best_s && box_.min_x - OMV_EPS < x && x < box_.max_x + OMV_EPS && box_.min_y - OMV_EPS < y && y < box_.max_y + OMV_EPS {
+            best_s = s
+            found = true
+        }
+    } else if dz < -OMV_EPS {
+        let s = (box_.max_z - from.z) / dz
+        let x = from.x + s * dx
+        let y = from.y + s * dy
+        if 0.0 < s && s < best_s && box_.min_x - OMV_EPS < x && x < box_.max_x + OMV_EPS && box_.min_y - OMV_EPS < y && y < box_.max_y + OMV_EPS {
+            best_s = s
+            found = true
+        }
+    }
+    if found {
+        .Some(xb_math.Vec3.new(from.x + best_s * dx, from.y + best_s * dy, from.z + best_s * dz))
+    } else {
+        .None
+    }
+}
+
+priv fn omv_collided_along_vector(b: xb_math.Aabb, vector: xb_math.Vec3, aabbs: Vec<xb_math.Aabb>) -> bool {
+    let from = omv_center(b)
+    let to = xb_math.Vec3.new(from.x + vector.x, from.y + vector.y, from.z + vector.z)
+    let sx = b.max_x - b.min_x
+    let sy = b.max_y - b.min_y
+    let sz = b.max_z - b.min_z
+    for i in 0..aabbs.len() {
+        let part = aabbs[i]
+        let inflated = xb_math.Aabb.new(
+            part.min_x - (sx * 0.5 - OMV_STEP_EPS),
+            part.min_y - (sy * 0.5 - OMV_STEP_EPS),
+            part.min_z - (sz * 0.5 - OMV_STEP_EPS),
+            part.max_x + (sx * 0.5 - OMV_STEP_EPS),
+            part.max_y + (sy * 0.5 - OMV_STEP_EPS),
+            part.max_z + (sz * 0.5 - OMV_STEP_EPS),
+        )
+        if inflated.contains_vec(to) || inflated.contains_vec(from) {
+            return true
+        }
+        if omv_clip_box(inflated, from, to).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn omv_fluid_height_at(world: OmvWorld, table: OmvTable, x: i32, y: i32, z: i32) -> f64 {
+    let st = omv_state_at(world, table, x, y, z)
+    if st.fluid_type == 0u8 {
+        return 0.0
+    }
+    let above = omv_state_at(world, table, x, y + 1, z)
+    if above.fluid_type == st.fluid_type {
+        return 1.0
+    }
+    (st.fluid_amount.to_f32() / 9.0f32).to_f64()
+}
+
+priv fn omv_collided_with_fluid(
+    world: OmvWorld,
+    table: OmvTable,
+    pos: xb_math.BlockPos,
+    from: xb_math.Vec3,
+    to: xb_math.Vec3,
+    b: xb_math.Aabb,
+) -> bool {
+    let height = omv_fluid_height_at(world, table, pos.x, pos.y, pos.z)
+    if height <= 0.0 {
+        return false
+    }
+    let fluid = xb_math.Aabb.new(pos.x.to_f64(), pos.y.to_f64(), pos.z.to_f64(), pos.x.to_f64() + 1.0, pos.y.to_f64() + height, pos.z.to_f64() + 1.0)
+    let travel = xb_math.Vec3.new(to.x - from.x, to.y - from.y, to.z - from.z)
+    let one: Vec<xb_math.Aabb> = [fluid]
+    omv_collided_along_vector(b, travel, one)
+}
+
+// ---------------------------------------------------------------------------
+// EntityMove simulation
+// ---------------------------------------------------------------------------
+

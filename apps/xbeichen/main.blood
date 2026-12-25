@@ -1,0 +1,1484 @@
+/// XBeichen (血染北辰) MC 26.4 server binary entrypoint and CLI.
+namespace xbeichen
+
+const SUB_POLL_NS: u64 = 5_000_000u64
+const RCON_IDLE_POLL_NS: u64 = 1_000_000u64
+const MAX_THREADS: u64 = 256u64
+const RCON_EAGER_POLL_NS: u64 = 100_000u64
+const RCON_EAGER_POLLS: u32 = 20u32
+
+@derive(Copy, Eq, Show)
+priv enum CliMode {
+    Normal
+    Help
+    GenerateConfig
+    Extract
+}
+
+priv struct CliPrescan {
+    mode: CliMode,
+    work_dir: str,
+    work_dir_explicit: bool,
+    config_path: Option<str>,
+    resolve_velocity_secret: bool,
+    out_dir: Option<str>,
+    jar_path: Option<str>,
+    accept_eula: bool,
+    extract_flag: str,
+}
+
+struct CliOptions {
+    config: xb_server.ServerConfig,
+    velocity_secret_file: Option<str>,
+    threads: Option<u64>,
+    accept_eula_cli: bool,
+    supervised: bool,
+    hot_standby_fd: i32,
+}
+
+fn write_out_str(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stdout write error")
+        },
+    }
+}
+
+fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn bool_label(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_signed_int(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let start: u64 = if s.byte(0u64) == 45u8 { 1u64 } else { 0u64 }
+    if start >= n {
+        return false
+    }
+    for i in start..n {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn split_flag(raw: str) -> (str, Option<str>) {
+    let eq_opt: Option<u64> = try {
+        .Some(raw.find("=")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    match eq_opt {
+        .Some(eq_idx) => {
+            let key: view str = raw[0..eq_idx]
+            let val: view str = raw[(eq_idx + 1u64)..raw.len()]
+            (key.to_owned(), .Some(val.to_owned()))
+        },
+        .None => (raw.clone(), .None),
+    }
+}
+
+priv fn take_flag_val(
+    args: [str],
+    i: u64,
+    flag: str,
+    inline_val: Option<str>,
+) -> Result<(str, u64), str> {
+    match inline_val {
+        .Some(v) => .Ok((v.clone(), i + 1u64)),
+        .None => {
+            if i + 1u64 >= args.len() {
+                .Err("missing value for $flag")
+            } else {
+                .Ok((args[i + 1u64].clone(), i + 2u64))
+            }
+        },
+    }
+}
+
+priv fn take_non_empty_val(
+    args: [str],
+    i: u64,
+    flag: str,
+    inline_val: Option<str>,
+) -> Result<(str, u64), str> {
+    let (v, next_i) = take_flag_val(args, i, flag, inline_val)?
+    if v.trim().is_empty() {
+        return .Err("empty value for $flag")
+    }
+    .Ok((v, next_i))
+}
+
+priv fn parse_u64_range(flag: str, raw: str, min_v: u64, max_v: u64) -> Result<u64, str> {
+    if !is_ascii_digits(raw) {
+        return .Err("invalid $flag value: $raw")
+    }
+    let v = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid $flag value: $raw"),
+        std.Overflow { .. } => return .Err("$flag out of range: $raw"),
+    }
+    if v < min_v || v > max_v {
+        return .Err("$flag out of range (expected $min_v..=$max_v): $v")
+    }
+    .Ok(v)
+}
+
+priv fn parse_i64_range(flag: str, raw: str, min_v: i64, max_v: i64) -> Result<i64, str> {
+    if !is_ascii_signed_int(raw) {
+        return .Err("invalid $flag value: $raw")
+    }
+    let v = try {
+        std.num.parse_i64(raw)?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid $flag value: $raw"),
+        std.Overflow { .. } => return .Err("$flag out of range: $raw"),
+    }
+    if v < min_v || v > max_v {
+        return .Err("$flag out of range (expected $min_v..=$max_v): $v")
+    }
+    .Ok(v)
+}
+
+priv fn parse_bool_strict(flag: str, raw: str) -> Result<bool, str> {
+    let low = ascii_lower(raw)
+    if low == "true" {
+        .Ok(true)
+    } else if low == "false" {
+        .Ok(false)
+    } else {
+        .Err("invalid $flag value (expected true|false): $raw")
+    }
+}
+
+priv fn parse_difficulty(raw: str) -> Result<u8, str> {
+    let low = ascii_lower(raw)
+    if low == "peaceful" || low == "0" {
+        .Ok(0u8)
+    } else if low == "easy" || low == "1" {
+        .Ok(1u8)
+    } else if low == "normal" || low == "2" {
+        .Ok(2u8)
+    } else if low == "hard" || low == "3" {
+        .Ok(3u8)
+    } else {
+        .Err("invalid --difficulty value (expected peaceful|easy|normal|hard|0..=3): $raw")
+    }
+}
+
+priv fn parse_gamemode(raw: str) -> Result<u8, str> {
+    let low = ascii_lower(raw)
+    if low == "survival" || low == "0" {
+        .Ok(0u8)
+    } else if low == "creative" || low == "1" {
+        .Ok(1u8)
+    } else if low == "adventure" || low == "2" {
+        .Ok(2u8)
+    } else if low == "spectator" || low == "3" {
+        .Ok(3u8)
+    } else {
+        .Err("invalid --gamemode value (expected survival|creative|adventure|spectator|0..=3): $raw")
+    }
+}
+
+priv fn is_bool_flag(name: str) -> bool {
+    name == "--accept-eula"
+        || name == "--generate-config"
+        || name == "--extract"
+        || name == "--extract-eula"
+        || name == "--supervised"
+        || name == "--tui"
+        || name == "--enable-demo-static"
+        || name == "--native-plugins"
+        || name == "--profiler"
+        || name == "--help"
+        || name == "-h"
+}
+
+priv fn is_value_flag(name: str) -> bool {
+    name == "--config"
+        || name == "--work-dir"
+        || name == "--out"
+        || name == "--jar"
+        || name == "--http-test-loopback"
+        || name == "--hot-standby"
+        || name == "--plugin"
+        || name == "--plugin-dir"
+        || name == "--native-plugin-dir"
+        || name == "--native-plugin"
+        || name == "--port"
+        || name == "--bind"
+        || name == "--rcon-port"
+        || name == "--rcon-password"
+        || name == "--forwarding"
+        || name == "--velocity-secret"
+        || name == "--velocity-secret-file"
+        || name == "--vanilla-data"
+        || name == "--world-dir"
+        || name == "--generator"
+        || name == "--seed"
+        || name == "--dimension"
+        || name == "--view-distance"
+        || name == "--simulation-distance"
+        || name == "--difficulty"
+        || name == "--gamemode"
+        || name == "--pvp"
+        || name == "--online-mode"
+        || name == "--white-list"
+        || name == "--spawn-protection"
+        || name == "--paper-per-player-mob-spawns"
+        || name == "--paper-shield-blocking-delay"
+        || name == "--paper-allow-player-cramming-damage"
+        || name == "--motd"
+        || name == "--compression"
+        || name == "--max-players"
+        || name == "--threads"
+        || name == "--max-ticks"
+        || name == "--profiler-port"
+        || name == "--replay-dir"
+        || name == "--worldgen"
+}
+
+priv fn is_nogui_noop(raw: str) -> bool {
+    let low = ascii_lower(raw)
+    low == "nogui" || low == "--nogui" || low == "-nogui"
+}
+
+priv fn unknown_arg_error(flag: str, has_inline: bool) -> str {
+    // Redact inline `=<value>` on unknown flags so mistyped secret flags never echo credentials.
+    if has_inline {
+        "unknown argument: $flag=<redacted>"
+    } else {
+        "unknown argument: $flag"
+    }
+}
+
+priv fn prescan_cli(args: [str]) -> Result<CliPrescan, str> {
+    let work_dir = "."
+    let work_dir_explicit = false
+    let config_path: Option<str> = .None
+    let out_dir: Option<str> = .None
+    let jar_path: Option<str> = .None
+    let generate_config = false
+    let show_help = false
+    let extract = false
+    let extract_flag = ""
+    let accept_eula = false
+    let supervised = false
+    let has_hot_standby = false
+    let has_server_flag = false
+    let forwarding_disabled = false
+    let has_cli_secret = false
+    let n = args.len()
+
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let raw = args[i]
+        if is_nogui_noop(raw) {
+            continue(i + 1u64)
+        }
+        let (flag, inline_val) = split_flag(raw)
+        if is_bool_flag(flag) {
+            if inline_val.is_some() {
+                return .Err("flag $flag does not accept a value")
+            }
+            if flag == "--help" || flag == "-h" {
+                show_help = true
+            } else if flag == "--accept-eula" {
+                accept_eula = true
+            } else if flag == "--generate-config" {
+                generate_config = true
+            } else if flag == "--extract" {
+                extract = true
+                if extract_flag.is_empty() {
+                    extract_flag = "--extract"
+                }
+            } else if flag == "--extract-eula" {
+                extract = true
+                if extract_flag.is_empty() {
+                    extract_flag = "--extract-eula"
+                }
+            } else if flag == "--supervised" {
+                supervised = true
+            } else {
+                has_server_flag = true
+            }
+            continue(i + 1u64)
+        } else if is_value_flag(flag) {
+            if flag == "--work-dir" {
+                let (v, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+                work_dir = v
+                work_dir_explicit = true
+                continue(next_i)
+            } else if flag == "--config" {
+                let (v, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+                config_path = .Some(v)
+                continue(next_i)
+            } else if flag == "--out" {
+                let (v, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+                out_dir = .Some(v)
+                continue(next_i)
+            } else if flag == "--jar" {
+                let (v, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+                jar_path = .Some(v)
+                continue(next_i)
+            } else if flag == "--hot-standby" {
+                let (_v, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+                has_hot_standby = true
+                continue(next_i)
+            } else {
+                let (v, next_i) = take_flag_val(args, i, flag, inline_val)?
+                if flag == "--forwarding" {
+                    forwarding_disabled = ascii_lower(v) == "none"
+                } else if flag == "--velocity-secret" || flag == "--velocity-secret-file" {
+                    has_cli_secret = true
+                }
+                has_server_flag = true
+                continue(next_i)
+            }
+        } else {
+            return .Err(unknown_arg_error(flag, inline_val.is_some()))
+        }
+    }
+
+    if generate_config && extract {
+        return .Err("cannot combine --generate-config with --extract or --extract-eula")
+    }
+    if generate_config && supervised {
+        return .Err("cannot combine --generate-config with --supervised")
+    }
+    if generate_config && has_hot_standby {
+        return .Err("cannot combine --generate-config with --hot-standby")
+    }
+    if extract && supervised {
+        return .Err("cannot combine --extract/--extract-eula with --supervised")
+    }
+    if extract && has_hot_standby {
+        return .Err("cannot combine --extract/--extract-eula with --hot-standby")
+    }
+    if supervised && has_hot_standby {
+        return .Err("cannot combine --supervised with --hot-standby")
+    }
+
+    let mode: CliMode = if show_help {
+        .Help
+    } else if generate_config {
+        if out_dir.is_some() || jar_path.is_some() {
+            return .Err("--out and --jar are only valid with --extract or --extract-eula")
+        }
+        if accept_eula {
+            return .Err("--accept-eula is not valid with --generate-config")
+        }
+        if has_server_flag {
+            return .Err("server runtime flags cannot be combined with --generate-config")
+        }
+        .GenerateConfig
+    } else if extract {
+        if has_server_flag {
+            return .Err("server runtime flags cannot be combined with --extract or --extract-eula")
+        }
+        .Extract
+    } else {
+        if out_dir.is_some() {
+            return .Err("--out is only valid with --extract or --extract-eula")
+        }
+        if jar_path.is_some() {
+            return .Err("--jar is only valid with --extract or --extract-eula")
+        }
+        .Normal
+    }
+
+    .Ok(CliPrescan {
+        mode,
+        work_dir,
+        work_dir_explicit,
+        config_path,
+        resolve_velocity_secret: !forwarding_disabled && !has_cli_secret,
+        out_dir,
+        jar_path,
+        accept_eula,
+        extract_flag,
+    })
+}
+
+priv fn apply_cli_overrides(
+    args: [str],
+    move cfg: xb_server.ServerConfig,
+) -> Result<CliOptions, str> {
+    let out_cfg = cfg
+    let secret_file: Option<str> = .None
+    let has_inline_secret = false
+    let threads: Option<u64> = .None
+    let accept_eula_cli = false
+    let supervised = false
+    let hot_standby_fd = -1
+    let n = args.len()
+
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let raw = args[i]
+        if is_nogui_noop(raw) {
+            continue(i + 1u64)
+        }
+        let (flag, inline_val) = split_flag(raw)
+        if flag == "--accept-eula" {
+            if inline_val.is_some() { return .Err("flag --accept-eula does not accept a value") }
+            accept_eula_cli = true
+            out_cfg.accept_eula = true
+            continue(i + 1u64)
+        } else if flag == "--supervised" {
+            if inline_val.is_some() { return .Err("flag --supervised does not accept a value") }
+            supervised = true
+            continue(i + 1u64)
+        } else if flag == "--hot-standby" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            let v = parse_i64_range(flag, val, 0i64, 2_147_483_647i64)?
+            hot_standby_fd = v.to_i32()
+            continue(next_i)
+        } else if flag == "--tui" {
+            if inline_val.is_some() { return .Err("flag --tui does not accept a value") }
+            out_cfg.tui_enabled = true
+            continue(i + 1u64)
+        } else if flag == "--enable-demo-static" {
+            if inline_val.is_some() { return .Err("flag --enable-demo-static does not accept a value") }
+            out_cfg.enable_demo_static = true
+            continue(i + 1u64)
+        } else if flag == "--config" {
+            let (_val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            continue(next_i)
+        } else if flag == "--work-dir" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.work_dir = val
+            continue(next_i)
+        } else if flag == "--plugin" {
+            let (spec, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            let eq_idx = spec.find("=") catch {
+                NotFound { .. } => return .Err("invalid --plugin format (expected name=path.so): $spec"),
+            }
+            let pname = spec[0..eq_idx].trim()
+            let ppath = spec[(eq_idx + 1u64)..spec.len()].trim()
+            if pname.is_empty() || ppath.is_empty() {
+                return .Err("invalid --plugin format (expected name=path.so): $spec")
+            }
+            out_cfg.startup_plugins.push((pname, ppath))
+            continue(next_i)
+        } else if flag == "--plugin-dir" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.plugin_dir = .Some(val)
+            continue(next_i)
+        } else if flag == "--native-plugins" {
+            if inline_val.is_some() { return .Err("flag --native-plugins does not accept a value") }
+            out_cfg.native_plugins_enabled = true
+            continue(i + 1u64)
+        } else if flag == "--native-plugin-dir" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.native_plugins_enabled = true
+            out_cfg.native_plugin_dir = .Some(val)
+            continue(next_i)
+        } else if flag == "--native-plugin" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.native_plugins_enabled = true
+            out_cfg.native_plugins.push(val)
+            continue(next_i)
+        } else if flag == "--port" {
+            let (val, next_i) = take_flag_val(args, i, flag, inline_val)?
+            let v = parse_u64_range(flag, val, 0u64, 65535u64)?
+            out_cfg.port = v.to_u16()
+            continue(next_i)
+        } else if flag == "--http-test-loopback" {
+            let (val, next_i) = take_flag_val(args, i, flag, inline_val)?
+            if !is_ascii_digits(val) {
+                return .Err("invalid --http-test-loopback value (expected integer port 1..=65535): $val")
+            }
+            let v = parse_u64_range(flag, val, 1u64, 65535u64)?
+            out_cfg.http_test_loopback = v.to_u16()
+            continue(next_i)
+        } else if flag == "--bind" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            let ip = try {
+                std.sys.Ipv4Addr.parse(val)?
+            } catch {
+                _ => return .Err("invalid --bind ipv4 address: $val"),
+            }
+            out_cfg.bind_ip = ip.bits()
+            continue(next_i)
+        } else if flag == "--rcon-port" {
+            let (val, next_i) = take_flag_val(args, i, flag, inline_val)?
+            let v = parse_u64_range(flag, val, 0u64, 65535u64)?
+            out_cfg.rcon_port = .Some(v.to_u16())
+            continue(next_i)
+        } else if flag == "--rcon-password" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.rcon_password = val
+            continue(next_i)
+        } else if flag == "--forwarding" {
+            let (mode, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            let low = ascii_lower(mode)
+            if low == "none" {
+                out_cfg.forwarding = .None
+            } else if low == "modern" {
+                out_cfg.forwarding = .Modern
+            } else {
+                return .Err("invalid --forwarding mode (expected none|modern): $mode")
+            }
+            continue(next_i)
+        } else if flag == "--velocity-secret" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.velocity_secret = val
+            has_inline_secret = true
+            continue(next_i)
+        } else if flag == "--velocity-secret-file" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            secret_file = .Some(val)
+            continue(next_i)
+        } else if flag == "--vanilla-data" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.vanilla_data_dir = .Some(val)
+            continue(next_i)
+        } else if flag == "--world-dir" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.world_dir = .Some(val)
+            continue(next_i)
+        } else if flag == "--generator" {
+            let (gmode, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            let low = ascii_lower(gmode)
+            if low == "flat" {
+                out_cfg.generator_mode = .Flat
+            } else if low == "vanilla" {
+                out_cfg.generator_mode = .Vanilla
+            } else {
+                return .Err("invalid --generator mode (expected flat|vanilla): $gmode")
+            }
+            continue(next_i)
+        } else if flag == "--seed" {
+            let (val, next_i) = take_flag_val(args, i, flag, inline_val)?
+            if !is_ascii_signed_int(val) {
+                return .Err("invalid --seed value: $val")
+            }
+            let v = try {
+                std.num.parse_i64(val)?
+            } catch {
+                std.Malformed { .. } => return .Err("invalid --seed value: $val"),
+                std.Overflow { .. } => return .Err("--seed out of range: $val"),
+            }
+            out_cfg.world_seed = v
+            continue(next_i)
+        } else if flag == "--dimension" {
+            let (dim, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            let low = ascii_lower(dim)
+            if low == "overworld" {
+                out_cfg.dimension = .Overworld
+            } else if low == "nether" {
+                out_cfg.dimension = .Nether
+            } else if low == "the_end" {
+                out_cfg.dimension = .TheEnd
+            } else {
+                return .Err("invalid --dimension (expected overworld|nether|the_end): $dim")
+            }
+            continue(next_i)
+        } else if flag == "--view-distance" {
+            let (val, next_i) = take_flag_val(args, i, flag, inline_val)?
+            let v = parse_u64_range(flag, val, 1u64, 16u64)?
+            out_cfg.view_distance = v.to_u8()
+            continue(next_i)
+        } else if flag == "--simulation-distance" {
+            let (val, next_i) = take_flag_val(args, i, flag, inline_val)?
+            let v = parse_u64_range(flag, val, 1u64, 32u64)?
+            out_cfg.simulation_distance = .Some(v.to_u8())
+            continue(next_i)
+        } else if flag == "--difficulty" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.difficulty = parse_difficulty(val)?
+            continue(next_i)
+        } else if flag == "--gamemode" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.gamemode = parse_gamemode(val)?
+            continue(next_i)
+        } else if flag == "--pvp" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.pvp = parse_bool_strict(flag, val)?
+            continue(next_i)
+        } else if flag == "--online-mode" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.online_mode = parse_bool_strict(flag, val)?
+            continue(next_i)
+        } else if flag == "--white-list" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.white_list = .Some(parse_bool_strict(flag, val)?)
+            continue(next_i)
+        } else if flag == "--spawn-protection" {
+            let (val, next_i) = take_flag_val(args, i, flag, inline_val)?
+            let v = parse_u64_range(flag, val, 0u64, std.u32.MAX.to_u64())?
+            out_cfg.spawn_protection = v.to_u32()
+            continue(next_i)
+        } else if flag == "--paper-per-player-mob-spawns" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.paper_per_player_mob_spawns = .Some(parse_bool_strict(flag, val)?)
+            continue(next_i)
+        } else if flag == "--paper-shield-blocking-delay" {
+            let (val, next_i) = take_flag_val(args, i, flag, inline_val)?
+            let v = parse_u64_range(flag, val, 0u64, std.u32.MAX.to_u64())?
+            out_cfg.paper_shield_blocking_delay = .Some(v.to_u32())
+            continue(next_i)
+        } else if flag == "--paper-allow-player-cramming-damage" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.paper_allow_player_cramming_damage = .Some(parse_bool_strict(flag, val)?)
+            continue(next_i)
+        } else if flag == "--motd" {
+            let (val, next_i) = take_flag_val(args, i, flag, inline_val)?
+            out_cfg.motd = val
+            continue(next_i)
+        } else if flag == "--compression" {
+            let (val, next_i) = take_flag_val(args, i, flag, inline_val)?
+            let v = parse_i64_range(flag, val, -1i64, 2_097_151i64)?
+            out_cfg.compression_threshold = v.to_i32()
+            continue(next_i)
+        } else if flag == "--max-players" {
+            let (val, next_i) = take_flag_val(args, i, flag, inline_val)?
+            let v = parse_u64_range(flag, val, 1u64, 2_147_483_647u64)?
+            out_cfg.max_players = v.to_u32()
+            continue(next_i)
+        } else if flag == "--threads" {
+            let (val, next_i) = take_flag_val(args, i, flag, inline_val)?
+            let v = parse_u64_range(flag, val, 1u64, MAX_THREADS)?
+            threads = .Some(v)
+            continue(next_i)
+        } else if flag == "--max-ticks" {
+            let (val, next_i) = take_flag_val(args, i, flag, inline_val)?
+            let v = parse_u64_range(flag, val, 0u64, std.u64.MAX)?
+            out_cfg.max_ticks = .Some(v)
+            continue(next_i)
+        } else if flag == "--profiler" {
+            if inline_val.is_some() { return .Err("flag --profiler does not accept a value") }
+            out_cfg.profiler_enabled = true
+            continue(i + 1u64)
+        } else if flag == "--profiler-port" {
+            let (val, next_i) = take_flag_val(args, i, flag, inline_val)?
+            let v = parse_u64_range(flag, val, 0u64, 65535u64)?
+            out_cfg.profiler_http_port = v.to_u16()
+            continue(next_i)
+        } else if flag == "--replay-dir" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.replay_dir = val
+            continue(next_i)
+        } else if flag == "--worldgen" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            let low = ascii_lower(val)
+            if low == "vanilla" {
+                out_cfg.worldgen_profile = "vanilla"
+                out_cfg.generator_mode = .Vanilla
+            } else if low == "flat" {
+                out_cfg.worldgen_profile = "flat"
+                out_cfg.generator_mode = .Flat
+            } else {
+                return .Err("invalid --worldgen profile (expected vanilla|flat): $val")
+            }
+            continue(next_i)
+        } else {
+            return .Err(unknown_arg_error(flag, inline_val.is_some()))
+        }
+    }
+
+    if has_inline_secret && secret_file.is_some() {
+        return .Err("cannot specify both --velocity-secret and --velocity-secret-file")
+    }
+
+    .Ok(CliOptions {
+        config: move out_cfg,
+        velocity_secret_file: secret_file,
+        threads: threads,
+        accept_eula_cli,
+        supervised,
+        hot_standby_fd,
+    })
+}
+
+priv fn fs_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn has_valid_vanilla_data_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if !fs_exists_quiet(dir) {
+        return false
+    }
+    if !fs_exists_quiet(std.path.join(dir, "meta.json")) {
+        return false
+    }
+    let data_dir = std.path.join(dir, "data")
+    fs_exists_quiet(std.path.join(data_dir, "blocks.json"))
+        && fs_exists_quiet(std.path.join(data_dir, "items.json"))
+        && fs_exists_quiet(std.path.join(data_dir, "entities.json"))
+        && fs_exists_quiet(std.path.join(data_dir, "packets.json"))
+        && fs_exists_quiet(std.path.join(data_dir, "registries.json"))
+        && fs_exists_quiet(std.path.join(data_dir, "tags.json"))
+        && fs_exists_quiet(std.path.join(data_dir, "synced_registries.json"))
+}
+
+priv fn opt_bool_label(v: Option<bool>) -> str {
+    match v {
+        .Some(true) => "true",
+        .Some(false) => "false",
+        .None => "default",
+    }
+}
+
+priv fn opt_u32_label(v: Option<u32>) -> str {
+    match v {
+        .Some(n) => "$n",
+        .None => "default",
+    }
+}
+
+priv fn format_settings_line(cfg: xb_server.ServerConfig) -> str {
+    let vd = cfg.clamped_view_distance()
+    let sim = cfg.simulation_distance ?? vd
+    let pvp_str = bool_label(cfg.pvp)
+    let online_str = bool_label(cfg.online_mode)
+    let wl_str = opt_bool_label(cfg.white_list)
+    let ppm_str = opt_bool_label(cfg.paper_per_player_mob_spawns)
+    let sbd_str = opt_u32_label(cfg.paper_shield_blocking_delay)
+    let cram_str = opt_bool_label(cfg.paper_allow_player_cramming_damage)
+    "settings view_distance=$vd simulation_distance=$sim difficulty=${cfg.difficulty} gamemode=${cfg.gamemode} pvp=$pvp_str online_mode=$online_str spawn_protection=${cfg.spawn_protection} paper_per_player_mob_spawns=$ppm_str paper_shield_blocking_delay=$sbd_str white_list=$wl_str paper_allow_player_cramming_damage=$cram_str"
+}
+
+fn forwarding_label(m: xb_proto.ForwardingMode) -> str {
+    match m {
+        .None => "none",
+        .Modern => "modern",
+    }
+}
+
+fn poll_rcon_once(
+    mut rcon_opt: Option<xb_rcon.RconServer>,
+    mut srv: xb_server.ServerState,
+    mut cmd_buf: Vec<xb_rcon.RconCommand>,
+) needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Poll, std.sys.Net, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let held = std.mem.replace(mut rcon_opt, .None)
+    let .Some(rcon) = held else { return }
+    cmd_buf.clear()
+    xb_rcon.poll_commands(mut rcon, mut cmd_buf)
+    for i in 0..cmd_buf.len() {
+        let cmd = cmd_buf[i]
+        let (reply, should_stop) = if cmd.command.trim() == "hotrestart" {
+            xb_server.request_hot_restart()
+            ("Hot restart requested", false)
+        } else {
+            xb_server.handle_rcon_command(mut srv, cmd.command)
+        }
+        xb_rcon.send_response(mut rcon, cmd.client_fd, cmd.request_id, reply)
+        if should_stop {
+            break
+        }
+    }
+    rcon_opt = .Some(move rcon)
+}
+
+fn run_loop(
+    mut srv: xb_server.ServerState,
+    mut rcon_opt: Option<xb_rcon.RconServer>,
+    tui_enabled: bool,
+    max_ticks: Option<u64>,
+    gen_pool: xb_server.GenPool,
+    save_pool: xb_server.SavePool,
+    frames: xb_net.FramePool,
+    layer_reactor: std.sync.Shared<std.sync.Mutex<xb_net.LiveReactor>>,
+) needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let cmd_buf: Vec<xb_rcon.RconCommand> = Vec.with_capacity(8)
+    let rcon_eager = 0u32
+    let printed_logs = srv.logs.total_pushed()
+    xb_server.hot_restart_worker_ready(mut srv)
+    loop {
+        if srv.should_stop {
+            break
+        }
+        if max_ticks is .Some(limit) {
+            if srv.tick >= limit {
+                break
+            }
+        }
+        if xb_server.hot_restart_poll(mut srv) {
+            if !srv.should_stop {
+                xb_net.FramePool.drain(frames, layer_reactor)
+                xb_server.hot_restart_execute(mut srv, layer_reactor)
+            }
+        }
+        if srv.should_stop {
+            break
+        }
+        srv.unix_millis = std.time.wall_ns() / 1_000_000i64
+        let t0 = std.time.Timer.start()
+        xb_server.pump_gen(mut srv, gen_pool)
+        xb_server.pump_saves(mut srv, save_pool)
+        xb_server.step_tick(mut srv, .Some(0u64))
+        poll_rcon_once(mut rcon_opt, mut srv, mut cmd_buf)
+        xb_net.FramePool.flush_ready(frames, layer_reactor)
+
+        let elapsed_ns = t0.elapsed_ns()
+        let tick_ms = elapsed_ns.to_f64() / 1_000_000.0
+        srv.record_tick_ms(tick_ms)
+        xb_server.ops_record_tick_ns(mut srv, elapsed_ns)
+        xb_server.ops_poll_live(mut srv)
+
+        if tui_enabled && (srv.tick % 20 == 0 || srv.should_stop) {
+            let snap = srv.metrics_snapshot()
+            let frame = xb_tui.render_dashboard(snap, srv.logs, 80, true)
+            write_out_str("\u{1b}[2J\u{1b}[H$frame\n")
+        } else if !tui_enabled && printed_logs < srv.logs.total_pushed() {
+            let cur_total = srv.logs.total_pushed()
+            let cur_len = srv.logs.len()
+            let new_count = cur_total - printed_logs
+            let start_idx = if new_count >= cur_len { 0u64 } else { cur_len - new_count }
+            for li in start_idx..cur_len {
+                if srv.logs.get(li) is .Some(line) {
+                    write_out_str("$line\n")
+                }
+            }
+            printed_logs = cur_total
+        }
+
+        loop {
+            if srv.should_stop {
+                break
+            }
+            let elapsed = t0.elapsed_ns()
+            let budget = srv.stage7.tick_ctrl.tick_budget_ns()
+            if elapsed >= budget {
+                break
+            }
+            let rem = budget - elapsed
+            // A console client that just sent a command usually sends the next one right after the reply.
+            let poll_ns = if rcon_eager > 0u32 {
+                RCON_EAGER_POLL_NS
+            } else if rcon_opt.is_some() {
+                RCON_IDLE_POLL_NS
+            } else {
+                SUB_POLL_NS
+            }
+            let wait_ns = if rem > poll_ns { poll_ns } else { rem }
+            xb_server.process_io_once(mut srv, .Some(wait_ns))
+            poll_rcon_once(mut rcon_opt, mut srv, mut cmd_buf)
+            if !cmd_buf.is_empty() {
+                rcon_eager = RCON_EAGER_POLLS
+            } else if rcon_eager > 0u32 {
+                rcon_eager -= 1u32
+            }
+        }
+    }
+    match std.mem.replace(mut rcon_opt, .None) {
+        .Some(rcon) => xb_rcon.close(mut rcon),
+        .None => {},
+    }
+}
+
+priv fn run_live_session(
+    frames: xb_net.FramePool,
+    gen_pool: xb_server.GenPool,
+    save_pool: xb_server.SavePool,
+    layer_reactor: std.sync.Shared<std.sync.Mutex<xb_net.LiveReactor>>,
+    native_reactor_box: u64,
+    mut srv: xb_server.ServerState,
+    mut rcon_opt: Option<xb_rcon.RconServer>,
+    tui_enabled: bool,
+    max_ticks: Option<u64>,
+    actual_port: u16,
+    actual_rcon_port: u16,
+    fwd_str: str,
+    vd_str: str,
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl } {
+    let exit_code: u8 = scope {
+        let t_frames = fork { frames.run() }
+        let t_gen = fork { gen_pool.run() }
+        let t_save = fork { save_pool.run() }
+        let code: u8 = provide { xb_net.NetTransport.Live(layer_reactor, frames) } {
+            let load_res = xb_server.load_startup_plugins(mut srv)
+            let dir_res: Result<u64, str> = match load_res {
+                .Err(e) => .Err(e),
+                .Ok(_) => match srv.config.plugin_dir {
+                    .Some(d) => xb_server.load_plugin_dir(mut srv, d.clone()),
+                    .None => .Ok(0u64),
+                },
+            }
+            let native_res: Result<u64, str> = match dir_res {
+                .Err(e) => {
+                    xb_native_host.release_reactor_box(native_reactor_box)
+                    .Err(e)
+                },
+                .Ok(_) => if srv.config.native_plugins_enabled {
+                    xb_native_host.install_native_addons(mut srv, native_reactor_box)
+                } else {
+                    xb_native_host.release_reactor_box(native_reactor_box)
+                    .Ok(0u64)
+                },
+            }
+            match native_res {
+                .Err(msg) => {
+                    write_err("error: $msg")
+                    match std.mem.replace(mut rcon_opt, .None) {
+                        .Some(rcon) => xb_rcon.close(mut rcon),
+                        .None => {},
+                    }
+                    xb_native_host.shutdown_native_addons(mut srv)
+                    xb_server.shutdown_plugins(mut srv)
+                    xb_server.shutdown_world(mut srv)
+                    xb_server.ops_shutdown_live(mut srv)
+                    xb_net.NetTransport.shutdown()
+                    1u8
+                },
+                .Ok(_) => {
+                    xb_server.dispatch_plugin_server_start(mut srv)
+                    xb_server.flush_pending_console_cmds(mut srv)
+                    write_out_str("READY port=$actual_port rcon_port=$actual_rcon_port forwarding=$fwd_str vanilla_data=$vd_str\n")
+                    run_loop(mut srv, mut rcon_opt, tui_enabled, max_ticks, gen_pool, save_pool, frames, layer_reactor)
+                    xb_native_host.shutdown_native_addons(mut srv)
+                    xb_server.shutdown_plugins(mut srv)
+                    xb_server.shutdown_world(mut srv)
+                    xb_server.ops_shutdown_live(mut srv)
+                    xb_net.NetTransport.shutdown()
+                    0u8
+                },
+            }
+        }
+        frames.close()
+        gen_pool.close()
+        save_pool.close()
+        std.tasks.Task.join_ok(move t_frames)
+        std.tasks.Task.join_ok(move t_gen)
+        std.tasks.Task.join_ok(move t_save)
+        code
+    }
+    exit_code
+}
+
+priv fn start_live_or_standby(
+    hot_standby_fd: i32,
+    effective_threads: u64,
+    has_vanilla: bool,
+    move cfg_in: xb_server.ServerConfig,
+    move synced: xb_synced_reg.SyncedRegistries,
+    move vdata: Option<xb_data.VanillaData>,
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl } {
+    let cfg = cfg_in
+    if hot_standby_fd >= 0 {
+        // hot_restart_bridge.rebind_rcon uses srv.config.bind_ip; the inherited game listener
+        // is already bound (adopt_handoff does not bind bind_ip).
+        cfg.bind_ip = cfg.rcon_bind_ip
+        return xb_server.run_hot_standby(hot_standby_fd, move cfg, move synced, move vdata)
+    }
+
+    // 4. Bind live TCP listener (and optional RCON listener).
+    let reactor_opt: Option<xb_net.LiveReactor> = try {
+        .Some(xb_net.LiveReactor.bind(cfg.net_config())?)
+    } catch {
+        xb_net.NetError.Io(_) => { write_err("error: failed to bind game TCP listener on port ${cfg.port}: io error"); .None },
+        xb_net.NetError.BindFailed(msg) => { write_err("error: failed to bind game TCP listener on port ${cfg.port}: $msg"); .None },
+        xb_net.NetError.InvalidConn | xb_net.NetError.FrameTooLarge
+            | xb_net.NetError.DecompressFailed | xb_net.NetError.OutboxFull => {
+            write_err("error: failed to bind game TCP listener on port ${cfg.port}")
+            .None
+        },
+    }
+    let .Some(reactor) = reactor_opt else {
+        return 1u8
+    }
+    let actual_port = reactor.local_port()
+
+    let rcon_opt: Option<xb_rcon.RconServer> = .None
+    let actual_rcon_port: u16 = 0u16
+    if cfg.rcon_port is .Some(rp) {
+        let rcfg = xb_rcon.RconConfig {
+            bind_ip: cfg.rcon_bind_ip,
+            port: rp,
+            password: cfg.rcon_password.clone(),
+            max_clients: xb_rcon.DEFAULT_MAX_CLIENTS,
+        }
+        let rs_opt: Option<xb_rcon.RconServer> = try {
+            .Some(xb_rcon.RconServer.bind(rcfg)?)
+        } catch {
+            err => {
+                write_err("error: failed to bind RCON listener on port $rp: ${std.text.show(err)}")
+                .None
+            },
+        }
+        let .Some(rs) = rs_opt else {
+            xb_net.LiveReactor.close(mut reactor)
+            return 1u8
+        }
+        actual_rcon_port = xb_rcon.local_port(rs)
+        rcon_opt = .Some(move rs)
+    }
+
+    let tui_enabled = cfg.tui_enabled
+    let max_ticks = cfg.max_ticks
+    let fwd_str = forwarding_label(cfg.forwarding)
+    let vd_str = if has_vanilla { "yes" } else { "no" }
+    let gen_str = match cfg.generator_mode {
+        .Flat => "flat",
+        .Vanilla => "vanilla",
+    }
+    let dim_str = match cfg.dimension {
+        .Overworld => "overworld",
+        .Nether => "nether",
+        .TheEnd => "the_end",
+    }
+    let seed_val = cfg.world_seed
+    let srv = xb_server.ServerState.new_live(move cfg, move synced, move vdata)
+    if xb_server.open_world_persistence_live(mut srv) is .Err(msg) {
+        write_err("error: $msg")
+        match std.mem.replace(mut rcon_opt, .None) {
+            .Some(rcon) => xb_rcon.close(mut rcon),
+            .None => (),
+        }
+        xb_net.LiveReactor.close(mut reactor)
+        return 1u8
+    }
+    if xb_server.ops_startup_live(mut srv) is .Err(msg) {
+        write_err("error: $msg")
+        match std.mem.replace(mut rcon_opt, .None) {
+            .Some(rcon) => xb_rcon.close(mut rcon),
+            .None => (),
+        }
+        xb_net.LiveReactor.close(mut reactor)
+        return 1u8
+    }
+    srv.log_line("Listening on port $actual_port (rcon=$actual_rcon_port, forwarding=$fwd_str, vanilla_data=$vd_str, generator=$gen_str, dim=$dim_str, seed=$seed_val, threads=$effective_threads)")
+    write_out_str("threads=$effective_threads\n")
+    let settings_line = format_settings_line(srv.config)
+    write_out_str("$settings_line\n")
+
+    let shared_reactor = std.sync.Shared.new_mutex(move reactor)
+    let layer_reactor = shared_reactor.share()
+    let shared_frames = std.sync.Shared.new<xb_net.FramePool>(xb_net.FramePool.new())
+    let gen_pool = xb_server.GenPool.new(srv)
+    let save_pool = xb_server.SavePool.new(srv)
+
+    let native_reactor_box: u64 = if srv.config.native_plugins_enabled {
+        let bridge = xb_native_host.LiveNetBridge {
+            reactor: shared_reactor.share(),
+            frames: shared_frames.share(),
+        }
+        match std.hot.try_box_new<xb_native_host.LiveNetBridge>(move bridge) {
+            .Ok(b) => b,
+            .Err(b_back) => {
+                match move b_back {
+                    xb_native_host.LiveNetBridge { reactor, frames } => {
+                        std.sync.Shared.release_mutex(move reactor)
+                        std.sync.Shared.release_with(move frames, { move fp => xb_net.FramePool.release(move fp) })
+                    },
+                }
+                0u64
+            },
+        }
+    } else {
+        0u64
+    }
+
+    let exit_code: u8 = std.sync.Shared.with(shared_frames) { frames =>
+        run_live_session(
+            frames,
+            gen_pool,
+            save_pool,
+            layer_reactor,
+            native_reactor_box,
+            mut srv,
+            mut rcon_opt,
+            tui_enabled,
+            max_ticks,
+            actual_port,
+            actual_rcon_port,
+            fwd_str,
+            vd_str,
+        )
+    }
+
+    std.sync.Shared.release_with(move shared_frames, { move fp => xb_net.FramePool.release(move fp) })
+    xb_server.GenPool.release(move gen_pool)
+    xb_server.SavePool.release(move save_pool)
+    std.sync.Shared.release_mutex(move layer_reactor)
+    std.sync.Shared.release_mutex(move shared_reactor)
+    exit_code
+}
+
+priv fn run_with_drivers(
+    relay: xb_http_tls.PostRelay,
+    peer_key: u64,
+    hot_standby_fd: i32,
+    effective_threads: u64,
+    has_vanilla: bool,
+    move cfg: xb_server.ServerConfig,
+    move synced: xb_synced_reg.SyncedRegistries,
+    move vdata: Option<xb_data.VanillaData>,
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native } {
+    scope {
+        let relay_task = fork { relay.run() }
+        let rc: u8 = provide { xb_net.PeerTracking(peer_key) } {
+            start_live_or_standby(
+                hot_standby_fd,
+                effective_threads,
+                has_vanilla,
+                move cfg,
+                move synced,
+                move vdata,
+            )
+        }
+        relay.close()
+        std.tasks.Task.join_ok(move relay_task)
+        rc
+    }
+}
+
+priv fn format_help_text() -> str {
+    """
+Usage: xbeichen [OPTIONS]
+
+Core Options:
+  -h, --help                         Show this help message and exit
+  --config <path>                    Explicit server.toml path
+  --work-dir <dir>                   Working directory (default: .)
+  --generate-config                  Generate default server.toml and exit
+  --extract / --extract-eula         Extract vanilla-data (requires --accept-eula)
+  --out <dir>                        Output directory for --extract
+  --jar <path>                       Server jar path for --extract
+  --accept-eula                      Accept the Minecraft EULA
+  --bind <ipv4>                      Game listener IPv4 address
+  --port <port>                      Game listener TCP port
+  --rcon-port <port>                 RCON TCP port
+  --rcon-password <pw>               RCON password
+  --forwarding <none|modern>         Proxy forwarding mode
+  --velocity-secret <secret>         Inline modern forwarding secret
+  --velocity-secret-file <path>      File containing modern forwarding secret
+  --vanilla-data <dir>               Extracted vanilla-data directory
+  --world-dir <dir>                  Persistent world directory
+  --generator <flat|vanilla>         World terrain generator mode
+  --seed <i64>                       World seed
+  --dimension <overworld|nether|the_end>
+  --view-distance <1..=16>           View distance in chunks
+  --simulation-distance <1..=32>     Simulation distance in chunks
+  --difficulty <0..=3|name>          Difficulty level
+  --gamemode <0..=3|name>            Default gamemode
+  --pvp <true|false>                 Enable or disable PvP
+  --online-mode <true|false>         Require modern forwarding when true
+  --white-list <true|false>          Override whitelist setting
+  --spawn-protection <blocks>        Spawn protection radius
+  --motd <text>                      Server MOTD
+  --compression <threshold>          Packet compression threshold (-1 disables)
+  --max-players <n>                  Maximum concurrent players
+  --threads <1..=256>                Worker thread count
+  --max-ticks <n>                    Stop after n ticks
+  --tui                              Enable interactive terminal dashboard
+  --plugin <name=path.so>            Load hot-reload Blood plugin at startup
+  --plugin-dir <dir>                 Directory of hot-reload Blood plugins
+  --native-plugins                   Enable native addon loader
+  --native-plugin-dir <dir>          Directory of native addons
+  --native-plugin <path>             Load native addon at startup
+
+Optional Operations & Profiling:
+  --profiler                         Enable zero-alloc tick profiler at startup
+  --profiler-port <port>             Bind loopback HTTP /metrics server (0 disables)
+  --replay-dir <dir>                 Enable replay recorder using <dir>
+  --worldgen <vanilla|flat>          Select worldgen profile (default: vanilla)
+"""
+}
+
+pub fn run_server(args: [str]) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native } {
+    let pre = match prescan_cli(args) {
+        .Ok(p) => p,
+        .Err(msg) => {
+            write_err("error: $msg")
+            return 2u8
+        },
+    }
+
+    // Early generation and extraction modes never load unrelated config, re-exec, or bind sockets.
+    match pre.mode {
+        .Help => {
+            write_out_str(format_help_text())
+            return 0u8
+        },
+        .GenerateConfig => {
+            match xb_server.generate_server_config(pre.work_dir, pre.config_path) {
+                .Ok(_) => {
+                    write_out_str("Generated server configuration.\n")
+                    return 0u8
+                },
+                .Err(msg) => {
+                    write_err("error: $msg")
+                    return 1u8
+                },
+            }
+        },
+        .Extract => {
+            if !pre.accept_eula {
+                let flag_name = if pre.extract_flag.is_empty() { "--extract" } else { pre.extract_flag.clone() }
+                write_err("error: $flag_name requires explicit --accept-eula to agree to the Minecraft EULA")
+                return 2u8
+            }
+            let out_dir = match pre.out_dir {
+                .Some(o) => o.clone(),
+                .None => if pre.work_dir_explicit && pre.work_dir != "." {
+                    std.path.join(pre.work_dir, "vanilla-data")
+                } else {
+                    "./vanilla-data"
+                },
+            }
+            match xb_extract.extract(out_dir, pre.jar_path, true) {
+                .Ok(_) => {
+                    write_out_str("Extracted vanilla-data to $out_dir\n")
+                    return 0u8
+                },
+                .Err(msg) => {
+                    write_err("error: $msg")
+                    return 1u8
+                },
+            }
+        },
+        .Normal => {},
+    }
+
+    let base_cfg = match xb_server.load_server_config(pre.work_dir, pre.config_path, pre.resolve_velocity_secret) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            write_err("error: $msg")
+            return 2u8
+        },
+    }
+    let parsed = match apply_cli_overrides(args, move base_cfg) {
+        .Ok(o) => o,
+        .Err(msg) => {
+            write_err("error: $msg")
+            return 2u8
+        },
+    }
+    if parsed.threads is .Some(n) {
+        let want = std.text.show(n)
+        let already = match std.sys.Env.var("BLOOD_THREADS") {
+            .Some(cur) => cur == want,
+            .None => false,
+        }
+        if !already {
+            let env0 = std.sys.Env.snapshot()
+            let env = try {
+                std.sys.EnvMap.set(move env0, "BLOOD_THREADS", want)?
+            } catch {
+                std.Malformed { .. } => {
+                    write_err("error: failed to prepare BLOOD_THREADS for --threads=$n")
+                    return 2u8
+                },
+            }
+            let self_path = try {
+                std.sys.Process.self_path()?
+            } catch {
+                std.sys.IoError { .. } => {
+                    write_err("error: failed to resolve executable path for --threads=$n")
+                    return 1u8
+                },
+            }
+            let argv: Vec<str> = Vec.with_capacity(args.len() + 1)
+            argv.push(self_path.clone())
+            for i in 0..args.len() {
+                argv.push(args[i].clone())
+            }
+            try {
+                std.sys.exec_replace(self_path, argv, env)?
+            } catch {
+                std.os.Errno { .. } => {
+                    write_err("error: failed to re-exec for --threads=$n")
+                    return 1u8
+                },
+            }
+            return 1u8
+        }
+    }
+    let effective_threads = std.tasks.Tasks.width()
+    let cfg = parsed.config
+    if parsed.supervised {
+        return xb_server.run_supervisor(cfg.work_dir)
+    }
+
+    // 1. Mandatory Minecraft EULA gate BEFORE loading assets or binding sockets.
+    // Only an explicit CLI `--accept-eula` may bypass `eula.txt`.
+    let eula_res: Result<xb_server.EulaStatus, std.sys.IoError> = try {
+        .Ok(xb_server.check_or_create_eula(cfg.work_dir, parsed.accept_eula_cli)?)
+    } catch {
+        err => .Err(err),
+    }
+    match eula_res {
+        .Ok(.Accepted) => (),
+        .Ok(.CreatedTemplate) => {
+            write_err("EULA not accepted: created eula.txt in ${cfg.work_dir}. Set eula=true in eula.txt (or pass --accept-eula) to agree to the Minecraft EULA.")
+            return 2u8
+        },
+        .Ok(.Declined) => {
+            write_err("EULA not accepted: please set eula=true in eula.txt (or pass --accept-eula) to agree to the Minecraft EULA.")
+            return 2u8
+        },
+        .Err(_) => {
+            write_err("EULA check failed: unable to read or write eula.txt in ${cfg.work_dir}")
+            return 2u8
+        },
+    }
+
+    // 2. Load Velocity secret from file when requested, then validate forwarding and online_mode.
+    if parsed.velocity_secret_file is .Some(path) {
+        cfg.velocity_secret = match xb_config.read_velocity_secret_file(path) {
+            .Ok(raw) => raw.trim(),
+            .Err(msg) => {
+                write_err("error: --velocity-secret-file: $msg")
+                return 1u8
+            },
+        }
+    }
+    if cfg.online_mode && cfg.forwarding != .Modern {
+        write_err("error: online_mode=true requires --forwarding modern with a velocity secret (standalone backend does not perform Mojang authentication)")
+        return 2u8
+    }
+    if cfg.forwarding == .Modern && cfg.velocity_secret.trim().is_empty() {
+        write_err("error: --forwarding modern requires --velocity-secret or --velocity-secret-file")
+        return 2u8
+    }
+    if cfg.rcon_port.is_some() && cfg.rcon_password.trim().is_empty() {
+        write_err("error: RCON requires a non-empty password (--rcon-password or [rcon].password)")
+        return 2u8
+    }
+
+    // 3. Auto-detect <work_dir>/vanilla-data when valid and not explicitly configured;
+    // otherwise preserve existing defaults.
+    if cfg.vanilla_data_dir.is_none() {
+        let auto_dir = if cfg.work_dir.is_empty() || cfg.work_dir == "." {
+            "vanilla-data"
+        } else {
+            std.path.join(cfg.work_dir, "vanilla-data")
+        }
+        if has_valid_vanilla_data_dir(auto_dir) {
+            cfg.vanilla_data_dir = .Some(auto_dir)
+        }
+    }
+
+    // Load vanilla-data & synchronized registries if provided or auto-detected.
+    let has_vanilla = false
+    let synced: xb_synced_reg.SyncedRegistries = xb_synced_reg.SyncedRegistries.minimal_overworld_fallback()
+    let vdata: Option<xb_data.VanillaData> = .None
+    if cfg.vanilla_data_dir is .Some(dir) {
+        let vd_opt: Option<xb_data.VanillaData> = try {
+            .Some(xb_data.VanillaData.load(dir)?)
+        } catch {
+            err => {
+                write_err("error: failed to load vanilla-data from $dir: ${std.text.show(err)}")
+                .None
+            },
+        }
+        let .Some(vd) = vd_opt else {
+            return 1u8
+        }
+        let sr_opt: Option<xb_synced_reg.SyncedRegistries> = try {
+            .Some(xb_synced_reg.SyncedRegistries.load(dir)?)
+        } catch {
+            err => {
+                write_err("error: failed to load synced_registries.json from $dir: ${std.text.show(err)}")
+                .None
+            },
+        }
+        let .Some(sr) = sr_opt else {
+            return 1u8
+        }
+        vdata = .Some(move vd)
+        synced = move sr
+        has_vanilla = true
+    }
+
+    cfg.http_live = true
+    let key = xb_net.new_peer_table()
+    cfg.peer_key = key
+    let relay = xb_http_tls.PostRelay.new()
+    let rkey = relay.attach()
+    cfg.http_relay = rkey
+    if rkey == 0u64 {
+        write_err("error: failed to attach HTTP POST relay")
+        xb_http_tls.PostRelay.release(move relay, rkey)
+        xb_net.drop_peer_table(key)
+        return 1u8
+    }
+
+    let exit_code: u8 = run_with_drivers(
+        relay,
+        key,
+        parsed.hot_standby_fd,
+        effective_threads,
+        has_vanilla,
+        move cfg,
+        move synced,
+        move vdata,
+    )
+    xb_http_tls.PostRelay.release(move relay, rkey)
+    xb_net.drop_peer_table(key)
+    exit_code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { std.sys.ProcSys } {
+                provide { xb_plugins.HotDl } {
+                    provide { xb_plugins.HotLoader.Native, xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys } {
+                        provide { xb_native_host.NativeDl } {
+                            provide { xb_http_tls.Native } {
+                                provide { std.tasks.PoolTasks } {
+                                    let args = std.os.args()
+                                    run_server(args.view_of())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

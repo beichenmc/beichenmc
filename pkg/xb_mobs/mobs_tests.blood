@@ -1,0 +1,732 @@
+/// Unit, performance (`@budget`), and VM-fuzz tests for `xb_mobs`.
+namespace xb_mobs
+
+priv const BLK_AIR: u32 = 0u32
+priv const BLK_STONE: u32 = 1u32
+
+priv fn build_test_world(min_cx: i32, max_cx: i32, min_cz: i32, max_cz: i32) -> xb_world_core.WorldMap {
+    let world = xb_world_core.WorldMap.new()
+    let layers: Vec<xb_world_core.FlatLayer> = [
+        xb_world_core.FlatLayer.new(BLK_STONE, 64u32),
+    ]
+    let spec = xb_world_core.FlatSpec.custom(0, 8, 0u32, move layers)
+    for cx in min_cx..=max_cx {
+        for cz in min_cz..=max_cz {
+            let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(cx, cz), spec)
+        }
+    }
+    world
+}
+
+priv fn assert_table_invariants(mobs: MobWorld) {
+    let n = mobs.hot.len()
+    assert mobs.id_to_row.len() == n
+    let v = mobs.hot.view_of()
+    for i in 0..n {
+        let eid = v.entity_id[i]
+        assert mobs.id_to_row.lookup(eid) == .Some(i)
+        assert v.alive[i]
+        assert v.hp[i] >= 0.0f32
+        assert v.hp[i] <= v.max_hp[i]
+        assert MobKind.from_id(v.kind_id[i]).is_some()
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_timer_pass(mut mobs: MobWorld) {
+    step_mob_timers(mut mobs)
+}
+
+test "catalog covers all core MC 26.4 mobs and lookup accepts bare or namespaced names" {
+    assert MobCategory.Monster.cap() == 70u32
+    assert MobCategory.Creature.cap() == 10u32
+    assert MobCategory.Ambient.cap() == 15u32
+    assert MobCategory.UndergroundWater.cap() == 5u32
+    assert MobCategory.WaterCreature.cap() == 5u32
+    assert MobCategory.WaterAmbient.cap() == 20u32
+    assert MobCategory.Misc.cap() == 0u32
+    assert MobCategory.Monster.despawn_distance() == 128.0
+
+    for id in 0u8..=37u8 {
+        let .Some(kind) = MobKind.from_id(id) else {
+            assert false
+            return
+        }
+        assert kind.to_id() == id
+        let spec = mob_spec(kind)
+        assert spec.registry_name.starts_with("minecraft:")
+        assert spec.max_hp > 0.0f32
+        assert mob_kind_from_name(spec.registry_name) == .Some(kind)
+        let bare = spec.registry_name[10..spec.registry_name.len()]
+        assert mob_kind_from_name(bare) == .Some(kind)
+    }
+    assert mob_kind_from_name("minecraft:unknown_mob").is_none()
+    assert mob_spec(.Warden).is_boss
+    assert mob_spec(.Wither).is_boss
+    assert mob_spec(.EnderDragon).is_boss
+    assert mob_spec(.Boat).is_vehicle
+    assert mob_spec(.Minecart).is_vehicle
+}
+
+test "SoA spawn and O(1) swap-remove maintain consistency across 60 mobs" {
+    let mobs = MobWorld.with_capacity(64)
+    let ids: Vec<u32> = []
+    for i in 0..60 {
+        let kind = MobKind.from_id((i % 38).to_u8()) ?? .Zombie
+        let id = mobs.spawn_mob(kind, i.to_f64(), 64.0, (i * 2).to_f64())
+        ids.push(id)
+    }
+    assert mobs.len() == 60
+    assert_table_invariants(mobs)
+
+    // Remove every even-indexed mob (30 swap-removes including head/middle/tail).
+    for i in 0..30 {
+        let eid = ids[i * 2]
+        assert mobs.despawn_mob(eid)
+        assert !mobs.contains(eid)
+        assert !mobs.despawn_mob(eid)
+    }
+    assert mobs.len() == 30
+    assert_table_invariants(mobs)
+
+    // Remaining odd-indexed mobs still resolve to their exact original coordinates.
+    for i in 0..30 {
+        let idx = i * 2 + 1
+        let eid = ids[idx]
+        assert mobs.pos_of(eid) == .Some((idx.to_f64(), 64.0, (idx * 2).to_f64()))
+    }
+}
+
+test "zombie A* chases player, lands melee hit, and drops xb_loot items on death" {
+    let world = build_test_world(-1, 1, -1, 1)
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(42, 0i64)
+    let mobs = MobWorld.new()
+
+    let zid = mobs.spawn_mob(.Zombie, 8.5, 64.0, 0.5)
+    let players: Vec<PlayerSnapshot> = [PlayerSnapshot.new(100u32, 0.5, 64.0, 0.5)]
+
+    let saw_melee = false
+    for tick in 0..80 {
+        let evs = step_mobs_tick(mut mobs, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, tick)
+        if evs.melee_hit_count() > 0 {
+            saw_melee = true
+            break
+        }
+    }
+    assert saw_melee
+    assert mobs.paths.contains(zid)
+
+    // Damage until dead using a high-damage hit (zombie has 20 HP and 2 armor).
+    let outcome = damage_mob(mut mobs, zid, 50.0f32, .PlayerAttack, 100u32, 0.5, 0.5, loot_reg, mut rng)
+    assert outcome.applied
+    assert outcome.died
+    assert outcome.xp == 5u32
+    assert !mobs.contains(zid)
+
+    // Verify deterministic loot rolls work with xb_loot (kill 5 zombies to guarantee >= 1 drop).
+    let total_drops: u64 = 0
+    for k in 0..5 {
+        let id = mobs.spawn_mob(.Zombie, 1.0, 64.0, k.to_f64())
+        let out = damage_mob(mut mobs, id, 50.0f32, .PlayerAttack, 100u32, 0.0, 0.0, loot_reg, mut rng)
+        assert out.died
+        total_drops += out.drops.len()
+    }
+    assert total_drops > 0
+}
+
+test "creeper swells for 30 ticks then explodes, and cancels when player retreats past 7 blocks" {
+    let world = build_test_world(-1, 1, -1, 1)
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(7, 0i64)
+
+    // Case 1: player stays within 3 blocks -> explodes on tick 30.
+    let m1 = MobWorld.new()
+    let c1 = m1.spawn_mob(.Creeper, 0.5, 64.0, 0.5)
+    let close: Vec<PlayerSnapshot> = [PlayerSnapshot.new(1u32, 2.5, 64.0, 0.5)]
+    let exploded = false
+    for tick in 1..=35 {
+        let evs = step_mobs_tick(mut m1, world, close.view_of(), false, 2u8, rules, loot_reg, mut rng, tick)
+        if evs.creeper_explode_count() == 1 {
+            assert tick == 30
+            exploded = true
+            break
+        }
+    }
+    assert exploded
+    assert !m1.contains(c1)
+
+    // Case 2: swell for 10 ticks, then player retreats beyond 7 blocks -> fuse aborts & deflates.
+    let m2 = MobWorld.new()
+    let c2 = m2.spawn_mob(.Creeper, 0.5, 64.0, 0.5)
+    for tick in 1..=10 {
+        let _ = step_mobs_tick(mut m2, world, close.view_of(), false, 2u8, rules, loot_reg, mut rng, tick)
+    }
+    let far: Vec<PlayerSnapshot> = [PlayerSnapshot.new(1u32, 10.5, 64.0, 0.5)]
+    let ev_cancel = step_mobs_tick(mut m2, world, far.view_of(), false, 2u8, rules, loot_reg, mut rng, 11)
+    assert ev_cancel.creeper_explode_count() == 0
+    assert m2.contains(c2)
+    let .Some(row) = m2.row_of(c2) else { assert false; return }
+    assert !m2.hot.view_of().fuse_active[row]
+    assert m2.hot.view_of().fuse_ticks[row] == 9u8
+}
+
+test "villager trading enforces max_uses, reputation discount, level-up, and workstation restock" {
+    let v = VillagerData.with_job_site(.Farmer, xb_math.BlockPos.new(4, 64, 4))
+    assert v.level == 1u8
+    v.offers.push(MerchantOffer.new("minecraft:wheat", 20, "minecraft:emerald", 1, 16u32, 2u32, 0.05f32))
+    let initial_offers = v.offers.len()
+    assert initial_offers == 1
+
+    // Reputation discount lowers wheat cost (base 20, mult 0.05, rep 60 => -3 => 17).
+    add_villager_gossip(mut v, "player-7", 60)
+    let discounted = v.offers[0].effective_price_a(60)
+    assert discounted == 17
+
+    // Insufficient payment rejected without consuming uses.
+    assert execute_trade(mut v, 0, "player-7", false) is .InsufficientPayment
+    assert v.offers[0].uses == 0u32
+
+    // Execute 5 trades (each gives 2 XP => 10 XP => levels up to Apprentice level 2!).
+    let saw_levelup = false
+    for _ in 0..5 {
+        let r = execute_trade(mut v, 0, "player-7", true)
+        match r {
+            .Ok { charged_a, leveled_up, new_level, .. } => {
+                assert charged_a == 17
+                if leveled_up {
+                    assert new_level == 2u8
+                    saw_levelup = true
+                }
+            },
+            _ => assert false,
+        }
+    }
+    assert saw_levelup
+    assert v.level == 2u8
+    assert v.offers.len() == initial_offers
+
+    // Exhaust remaining 11 uses (max_uses = 16).
+    for _ in 0..11 {
+        assert execute_trade(mut v, 0, "player-7", true) is .Ok { .. }
+    }
+    assert execute_trade(mut v, 0, "player-7", true) is .OutOfStock
+
+    // Restock succeeds twice per day (after a trade makes the offer need restocking),
+    // fails on 3rd attempt, succeeds again next day.
+    assert restock_villager(mut v, 2000)
+    assert v.offers[0].uses == 0u32
+    assert execute_trade(mut v, 0, "player-7", true) is .Ok { .. }
+    assert restock_villager(mut v, 6000)
+    assert !restock_villager(mut v, 8000)
+    assert restock_villager(mut v, 26000)
+
+    // Villager without a job_site POI cannot restock.
+    let homeless = VillagerData.new(.Librarian)
+    assert !restock_villager(mut homeless, 2000)
+
+    // Unemployed villager (profession == .None) cannot restock even with a job_site POI.
+    let nitwit = VillagerData.with_job_site(.None, xb_math.BlockPos.new(4, 64, 4))
+    assert !restock_villager(mut nitwit, 2000)
+}
+
+test "breeding, taming wolf, leash break, and boat/minecart mounting" {
+    let world = build_test_world(-1, 1, -1, 1)
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(1234, 0i64)
+    let mobs = MobWorld.new()
+
+    // Breeding two cows in love within 3 blocks spawns baby (-24000 age) and sets 6000t cooldown.
+    let c1 = mobs.spawn_mob(.Cow, 0.0, 64.0, 0.0)
+    let c2 = mobs.spawn_mob(.Cow, 1.5, 64.0, 0.0)
+    assert mobs.set_love(c1, 600u16)
+    assert mobs.set_love(c2, 600u16)
+    let evs = step_mobs_tick(mut mobs, world, [], true, 2u8, rules, loot_reg, mut rng, 1)
+    assert evs.birth_count() == 1
+    assert mobs.len() == 3
+    let .Some(r1) = mobs.row_of(c1) else { assert false; return }
+    assert mobs.hot.view_of().breed_cooldown[r1] == 5999u16 || mobs.hot.view_of().breed_cooldown[r1] == 6000u16
+    let saw_baby = false
+    for i in 0..mobs.hot.len() {
+        if mobs.hot.view_of().age_ticks[i] == -24000 {
+            saw_baby = true
+        }
+    }
+    assert saw_baby
+
+    // Taming wolf succeeds deterministically within bounded tries and sets persistent.
+    let wid = mobs.spawn_mob(.Wolf, 5.0, 64.0, 0.0)
+    let tamed = false
+    for _ in 0..20 {
+        if try_tame_mob(mut mobs, wid, 42u32, mut rng) {
+            tamed = true
+            break
+        }
+    }
+    assert tamed
+    assert is_tamed_by(mobs, wid, 42u32)
+    let .Some(wrow) = mobs.row_of(wid) else { assert false; return }
+    assert mobs.hot.view_of().persistent[wrow]
+
+    // Leash rejects bosses/vehicles, pulls past 6 blocks, and breaks past 10 blocks.
+    let boat = mobs.spawn_mob(.Boat, 2.0, 64.0, 2.0)
+    let warden = mobs.spawn_mob(.Warden, 10.0, 64.0, 10.0)
+    assert !attach_leash(mut mobs, boat, 99u32)
+    assert !attach_leash(mut mobs, warden, 99u32)
+    assert attach_leash(mut mobs, wid, 99u32)
+    let far_holder: Vec<PlayerSnapshot> = [PlayerSnapshot.new(99u32, 20.0, 64.0, 0.0)]
+    let ev_leash = step_mobs_tick(mut mobs, world, far_holder.view_of(), true, 2u8, rules, loot_reg, mut rng, 2)
+    assert !mobs.leashed_to.contains(wid)
+    assert ev_leash.len() >= 1
+
+    // Vehicle mounting & dismounting.
+    assert mount_vehicle(mut mobs, 99u32, wid)
+    assert dismount_vehicle(mut mobs, 99u32)
+    assert rider_vehicle(mobs, 99u32).is_none()
+    assert mount_vehicle(mut mobs, 99u32, boat)
+    assert rider_vehicle(mobs, 99u32) == .Some(boat)
+    assert dismount_vehicle(mut mobs, 99u32)
+    assert rider_vehicle(mobs, 99u32).is_none()
+}
+
+test "bosses and daylight burn behave per vanilla rules" {
+    let world = build_test_world(-1, 1, -1, 1)
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(99, 0i64)
+    let mobs = MobWorld.new()
+
+    // An exposed zombie catches fire within a few seconds and loses health; a skeleton far below
+    // a stone roof stays unharmed.
+    let z_sun = mobs.spawn_mob(.Zombie, 0.5, 64.0, 0.5)
+    let s_shade = mobs.spawn_mob(.Skeleton, 4.5, 64.0, 0.5)
+    let _ = world.set_block(xb_math.BlockPos.new(4, 110, 0), BLK_STONE)
+    let nav = default_nav_table()
+    for t in 1u64..300u64 {
+        let _ = step_mobs_tick_with_nav_no_ai(
+            mut mobs, world, nav, [], true, 2u8, rules, loot_reg, mut rng, t,
+            [z_sun.cast_signed(), s_shade.cast_signed()],
+        )
+    }
+    assert (mobs.hp_of(z_sun) ?? 0.0f32) < 20.0f32
+    assert (mobs.hp_of(s_shade) ?? 0.0f32) == 20.0f32
+
+    // Warden triggers sonic boom once anger >= 80.
+    let warden = mobs.spawn_mob(.Warden, 0.5, 64.0, 10.5)
+    let players: Vec<PlayerSnapshot> = [PlayerSnapshot.new(7u32, 0.5, 64.0, 2.5)]
+    assert add_warden_anger(mut mobs, warden, 40u16, 7u32) == 40u16
+    let ev1 = step_mobs_tick(mut mobs, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, 2)
+    assert ev1.sonic_boom_count() == 0
+    assert add_warden_anger(mut mobs, warden, 45u16, 7u32) == 85u16
+    let ev2 = step_mobs_tick(mut mobs, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, 3)
+    assert ev2.sonic_boom_count() == 1
+
+    // The server ticks withers itself (`wither.blood`); here only the hurt rules apply.
+    let wither = mobs.spawn_mob(.Wither, -5.0, 66.0, 2.5)
+    let before = mobs.hp_of(wither) ?? 0.0f32
+    let _ = damage_mob(mut mobs, wither, 20.0f32, .Fire, 0u32, 0.5, 2.5, loot_reg, mut rng)
+    assert (mobs.hp_of(wither) ?? 0.0f32) == before
+    let _ = damage_mob(mut mobs, wither, 20.0f32, .PlayerAttack, 7u32, 0.5, 2.5, loot_reg, mut rng)
+    assert (mobs.hp_of(wither) ?? 0.0f32) < before
+
+    // EnderDragon toggles circle (0) <-> perch (1) at tick % 200 == 0.
+    let dragon = mobs.spawn_mob(.EnderDragon, 0.0, 80.0, 0.0)
+    assert mobs.dragon_phase.lookup(dragon) == .Some(0u8)
+    let _ = step_mobs_tick(mut mobs, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, 200)
+    assert mobs.dragon_phase.lookup(dragon) == .Some(1u8)
+}
+
+test "natural spawning enforces monster cap 70, 24-block exclusion, 128-block despawn, and persistence" {
+    let mobs = MobWorld.new()
+    let spawner = MobSpawnerEngine.new(289)
+    let rules = xb_rules.GameRules.default()
+    let players: Vec<PlayerSnapshot> = [PlayerSnapshot.new(1u32, 0.0, 64.0, 0.0)]
+
+    assert spawner.category_cap(.Monster) == 70u32
+
+    // Too close (< 24 blocks) rejected.
+    let close_cand = SpawnCandidate {
+        kind: .Zombie,
+        pos: xb_math.BlockPos.new(10, 64, 0),
+        block_light: 0u8,
+        sky_light: 0u8,
+        is_night: true,
+        surface_solid: true,
+    }
+    assert spawner.evaluate_spawn(mobs, players.view_of(), close_cand, rules, 2u8) == .TooCloseToPlayer
+
+    // Too bright (block light > 0) rejected.
+    let bright_cand = SpawnCandidate {
+        kind: .Zombie,
+        pos: xb_math.BlockPos.new(30, 64, 0),
+        block_light: 4u8,
+        sky_light: 0u8,
+        is_night: true,
+        surface_solid: true,
+    }
+    assert spawner.evaluate_spawn(mobs, players.view_of(), bright_cand, rules, 2u8) == .TooBright
+
+    // Fill monster cap up to exactly 70; 71st spawn rejected.
+    for i in 0..70 {
+        let cand = SpawnCandidate {
+            kind: .Zombie,
+            pos: xb_math.BlockPos.new(30 + (i % 10).to_i32(), 64, (i / 10).to_i32()),
+            block_light: 0u8,
+            sky_light: 0u8,
+            is_night: true,
+            surface_solid: true,
+        }
+        assert spawner.try_spawn(mut mobs, players.view_of(), cand, rules, 2u8).is_some()
+    }
+    let extra = SpawnCandidate {
+        kind: .Skeleton,
+        pos: xb_math.BlockPos.new(45, 64, 0),
+        block_light: 0u8,
+        sky_light: 0u8,
+        is_night: true,
+        surface_solid: true,
+    }
+    assert spawner.evaluate_spawn(mobs, players.view_of(), extra, rules, 2u8) == .MobCapReached
+
+}
+
+test "peaceful difficulty cleanly removes hostile Monster mobs while preserving passives" {
+    let world = build_test_world(-1, 1, -1, 1)
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(11, 0i64)
+    let mobs = MobWorld.new()
+
+    let z = mobs.spawn_mob(.Zombie, 1.0, 64.0, 1.0)
+    let s = mobs.spawn_mob(.Skeleton, 2.0, 64.0, 1.0)
+    let c = mobs.spawn_mob(.Creeper, 3.0, 64.0, 1.0)
+    let cow = mobs.spawn_mob(.Cow, 4.0, 64.0, 1.0)
+    let vil = mobs.spawn_villager(.Librarian, 5.0, 64.0, 1.0)
+
+    let evs = step_mobs_tick(mut mobs, world, [], false, 0u8, rules, loot_reg, mut rng, 1)
+    assert evs.despawn_count() == 3
+    assert !mobs.contains(z)
+    assert !mobs.contains(s)
+    assert !mobs.contains(c)
+    assert mobs.contains(cow)
+    assert mobs.contains(vil)
+    assert_table_invariants(mobs)
+}
+
+test "500-mob active tick simulation and zero-alloc @budget timer pass" {
+    let world = build_test_world(-2, 2, -2, 2)
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(2026, 0i64)
+    let mobs = MobWorld.with_capacity(512)
+
+    for i in 0..500 {
+        let kind = match i % 5 {
+            0 => MobKind.Zombie,
+            1 => MobKind.Skeleton,
+            2 => MobKind.Cow,
+            3 => MobKind.Creeper,
+            _ => MobKind.Pig,
+        }
+        let x = ((i % 25).to_f64() - 12.0) * 1.5
+        let z = ((i / 25).to_f64() - 10.0) * 1.5
+        let id = mobs.spawn_mob(kind, x, 64.0, z)
+        if i % 10 == 0 {
+            let .Some(row) = mobs.row_of(id) else { assert false; return }
+            let v = mobs.hot.view_of_mut()
+            v.vx[row] = 0.05
+            v.vz[row] = -0.05
+        }
+    }
+    assert mobs.len() == 500
+
+    // Zero-allocation budget check on the hot SoA timer loop.
+    guarded_timer_pass(mut mobs)
+
+    // 4 players across 20 full AI ticks.
+    let players: Vec<PlayerSnapshot> = [
+        PlayerSnapshot.new(1u32, -8.0, 64.0, -8.0),
+        PlayerSnapshot.new(2u32, 8.0, 64.0, -8.0),
+        PlayerSnapshot.new(3u32, -8.0, 64.0, 8.0),
+        PlayerSnapshot.new(4u32, 8.0, 64.0, 8.0),
+    ]
+    for tick in 1..=20 {
+        let _ = step_mobs_tick(mut mobs, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, tick)
+    }
+    assert_table_invariants(mobs)
+    assert mobs.len() > 0
+}
+
+test "knocked-back mob lands solidly on ground instead of falling into void" {
+    let world = build_test_world(-1, 1, -1, 1)
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(12, 0i64)
+    let mobs = MobWorld.new()
+
+    let zid = mobs.spawn_mob(.Zombie, 0.5, 64.0, 0.5)
+    // Only a mob that stands on the ground is lifted by a hit.
+    for tick in 0..3u64 {
+        let _ = step_mobs_tick(mut mobs, world, [], false, 2u8, rules, loot_reg, mut rng, tick)
+    }
+    let out = damage_mob(mut mobs, zid, 2.0f32, .PlayerAttack, 100u32, -1.5, 0.5, loot_reg, mut rng)
+    assert out.applied
+    let .Some(row0) = mobs.row_of(zid) else { assert false; return }
+    assert !mobs.hot.view_of().on_ground[row0]
+    assert mobs.hot.view_of().vy[row0] > 0.0
+
+    let landed = false
+    for tick in 1..=30 {
+        let _ = step_mobs_tick(mut mobs, world, [], false, 2u8, rules, loot_reg, mut rng, tick)
+        let .Some(row) = mobs.row_of(zid) else { assert false; return }
+        let v = mobs.hot.view_of()
+        assert v.y[row] >= 64.0
+        if v.on_ground[row] {
+            assert v.y[row] == 64.0
+            // A grounded living entity keeps the travel gravity tail (`-0.08 * 0.98`),
+            // matching the reference `mob_fall` trace.
+            assert v.vy[row] < 0.0
+            landed = true
+            break
+        }
+    }
+    assert landed
+}
+
+test "mob respects solid walls, repaths around wall without LOS, and steps up Y waypoints" {
+    let world = build_test_world(-1, 1, -1, 1)
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(33, 0i64)
+
+    // Solid 2-high wall at x = 4, z = -1..=2.
+    loop (z: i32 = -1) {
+        if z > 2 { break }
+        let _ = world.set_block(xb_math.BlockPos.new(4, 64, z), BLK_STONE)
+        let _ = world.set_block(xb_math.BlockPos.new(4, 65, z), BLK_STONE)
+        continue(z + 1)
+    }
+
+    let mobs = MobWorld.new()
+    let zid = mobs.spawn_mob(.Zombie, 2.5, 64.0, 0.5)
+    // Pre-aggro zombie onto player behind the wall (LOS blocked).
+    let .Some(zrow) = mobs.row_of(zid) else { assert false; return }
+    {
+        let zv = mobs.hot.view_of_mut()
+        zv.target_entity_id[zrow] = 77u32
+    }
+    let players: Vec<PlayerSnapshot> = [PlayerSnapshot.new(77u32, 6.5, 64.0, 0.5)]
+
+    let saw_hit = false
+    for tick in 1..=120 {
+        let evs = step_mobs_tick(mut mobs, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, tick)
+        let .Some((zx, _, zz)) = mobs.pos_of(zid) else { assert false; return }
+        let bx = xb_math.floor_f64(zx)
+        let bz = xb_math.floor_f64(zz)
+        // Must NEVER step inside the solid wall cells.
+        assert !(bx == 4 && bz >= -1 && bz <= 2)
+        if evs.melee_hit_count() > 0 {
+            saw_hit = true
+            break
+        }
+    }
+    assert saw_hit
+
+    // Y waypoint stepping: 1-block elevated platform at x >= 4, y = 64 solid (floor at y = 65).
+    let stair_world = build_test_world(-1, 1, -1, 1)
+    loop (x: i32 = 4) {
+        if x > 9 { break }
+        loop (z: i32 = -2) {
+            if z > 3 { break }
+            let _ = stair_world.set_block(xb_math.BlockPos.new(x, 64, z), BLK_STONE)
+            continue(z + 1)
+        }
+        continue(x + 1)
+    }
+    let m2 = MobWorld.new()
+    let z2 = m2.spawn_mob(.Zombie, 2.5, 64.0, 0.5)
+    let p_high: Vec<PlayerSnapshot> = [PlayerSnapshot.new(88u32, 7.5, 65.0, 0.5)]
+    let climbed = false
+    for tick in 1..=80 {
+        let _ = step_mobs_tick(mut m2, stair_world, p_high.view_of(), false, 2u8, rules, loot_reg, mut rng, tick)
+        let .Some((_, zy, _)) = m2.pos_of(z2) else { assert false; return }
+        if zy >= 65.0 {
+            climbed = true
+            break
+        }
+    }
+    assert climbed
+}
+
+test "provoked neutral mobs Wolf IronGolem and Bee chase and counter-attack" {
+    let world = build_test_world(-1, 1, -1, 1)
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(77, 0i64)
+
+    let neutrals: Vec<MobKind> = [.Wolf, .IronGolem, .Bee]
+    for k in 0..neutrals.len() {
+        let kind = neutrals[k]
+        let mobs = MobWorld.new()
+        let mid = mobs.spawn_mob(kind, 4.5, 64.0, 0.5)
+        let out = damage_mob(mut mobs, mid, 1.0f32, .PlayerAttack, 55u32, 0.5, 0.5, loot_reg, mut rng)
+        assert out.provoked
+        let players: Vec<PlayerSnapshot> = [PlayerSnapshot.new(55u32, 0.5, 64.0, 0.5)]
+        let countered = false
+        for tick in 1..=80 {
+            let evs = step_mobs_tick(mut mobs, world, players.view_of(), true, 2u8, rules, loot_reg, mut rng, tick)
+            if evs.melee_hit_count() > 0 {
+                countered = true
+                break
+            }
+        }
+        assert countered
+    }
+}
+
+test "peaceful difficulty exempts EnderDragon while removing other monsters" {
+    let world = build_test_world(-1, 1, -1, 1)
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(19, 0i64)
+    let mobs = MobWorld.new()
+
+    let z = mobs.spawn_mob(.Zombie, 1.0, 64.0, 1.0)
+    let dragon = mobs.spawn_mob(.EnderDragon, 0.0, 80.0, 0.0)
+    let cow = mobs.spawn_mob(.Cow, 4.0, 64.0, 1.0)
+
+    let evs = step_mobs_tick(mut mobs, world, [], false, 0u8, rules, loot_reg, mut rng, 1)
+    assert evs.despawn_count() == 1
+    assert !mobs.contains(z)
+    assert mobs.contains(dragon)
+    assert mobs.contains(cow)
+}
+
+test "small eligible_chunks enforces zero monster cap instead of bypassing" {
+    let mobs = MobWorld.new()
+    let spawner = MobSpawnerEngine.new(4)
+    let rules = xb_rules.GameRules.default()
+    let players: Vec<PlayerSnapshot> = [PlayerSnapshot.new(1u32, 0.0, 64.0, 0.0)]
+    assert spawner.category_cap(.Monster) == 0u32
+    let cand = SpawnCandidate {
+        kind: .Zombie,
+        pos: xb_math.BlockPos.new(30, 64, 0),
+        block_light: 0u8,
+        sky_light: 0u8,
+        is_night: true,
+        surface_solid: true,
+    }
+    assert spawner.evaluate_spawn(mobs, players.view_of(), cand, rules, 2u8) == .MobCapReached
+    assert spawner.try_spawn(mut mobs, players.view_of(), cand, rules, 2u8).is_none()
+
+    // Misc category has base cap 0 (uncapped) and must NOT be blocked by small eligible_chunks.
+    let boat_cand = SpawnCandidate {
+        kind: .Boat,
+        pos: xb_math.BlockPos.new(30, 64, 0),
+        block_light: 0u8,
+        sky_light: 0u8,
+        is_night: true,
+        surface_solid: true,
+    }
+    assert spawner.evaluate_spawn(mobs, players.view_of(), boat_cand, rules, 2u8) == .Accepted
+}
+
+test "creeper fuse aborts when line of sight is broken within 3..7 blocks" {
+    let world = build_test_world(-1, 1, -1, 1)
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(21, 0i64)
+    let mobs = MobWorld.new()
+
+    let cid = mobs.spawn_mob(.Creeper, 0.5, 64.0, 0.5)
+    let close: Vec<PlayerSnapshot> = [PlayerSnapshot.new(1u32, 2.5, 64.0, 0.5)]
+    for tick in 1..=10 {
+        let _ = step_mobs_tick(mut mobs, world, close.view_of(), false, 2u8, rules, loot_reg, mut rng, tick)
+    }
+    // Player steps to 5.0 blocks (inside 3..7) behind a stone wall breaking LOS.
+    let _ = world.set_block(xb_math.BlockPos.new(3, 64, 0), BLK_STONE)
+    let _ = world.set_block(xb_math.BlockPos.new(3, 65, 0), BLK_STONE)
+    let hidden: Vec<PlayerSnapshot> = [PlayerSnapshot.new(1u32, 5.5, 64.0, 0.5)]
+    let ev = step_mobs_tick(mut mobs, world, hidden.view_of(), false, 2u8, rules, loot_reg, mut rng, 11)
+    assert ev.creeper_explode_count() == 0
+    let .Some(row) = mobs.row_of(cid) else { assert false; return }
+    assert !mobs.hot.view_of().fuse_active[row]
+    assert mobs.hot.view_of().fuse_ticks[row] == 9u8
+}
+
+test "warden anger decays over time, chases target, and melee-attacks at close range" {
+    let world = build_test_world(-1, 1, -1, 1)
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rules = xb_rules.GameRules.default()
+    let rng = xb_loot.LootRandom.new(44, 0i64)
+    let mobs = MobWorld.new()
+
+    let wid = mobs.spawn_mob(.Warden, 0.5, 64.0, 8.5)
+    let players: Vec<PlayerSnapshot> = [PlayerSnapshot.new(7u32, 0.5, 64.0, 0.5)]
+    assert add_warden_anger(mut mobs, wid, 81u16, 7u32) == 81u16
+
+    // On tick 20 anger decays from 81 -> 80 (still angry). A mob turns at most 90 degrees per tick.
+    for tick in 17..=20 {
+        let _ = step_mobs_tick(mut mobs, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, tick)
+    }
+    assert (mobs.warden_anger.lookup(wid) ?? 0u16) == 80u16
+    let .Some((_, _, wz)) = mobs.pos_of(wid) else { assert false; return }
+    assert wz < 8.5
+
+    // On tick 40 anger decays from 80 -> 79 (clears aggro).
+    let _ = step_mobs_tick(mut mobs, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, 40)
+    assert (mobs.warden_anger.lookup(wid) ?? 0u16) == 79u16
+    let .Some(wrow) = mobs.row_of(wid) else { assert false; return }
+    assert mobs.hot.view_of().target_entity_id[wrow] == 0u32
+
+    // Close-range angry Warden emits MeleeHit.
+    let m2 = MobWorld.new()
+    let w2 = m2.spawn_mob(.Warden, 0.5, 64.0, 2.0)
+    assert add_warden_anger(mut m2, w2, 90u16, 7u32) == 90u16
+    let ev_melee = step_mobs_tick(mut m2, world, players.view_of(), false, 2u8, rules, loot_reg, mut rng, 1)
+    assert ev_melee.melee_hit_count() == 1
+    assert ev_melee.sonic_boom_count() == 0
+}
+
+test "fuzz spawn damage despawn trade and breed invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let mobs = MobWorld.with_capacity(64)
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let rng = xb_loot.LootRandom.new(1337, 0i64)
+    let trader = VillagerData.with_job_site(.Farmer, xb_math.BlockPos.new(0, 64, 0))
+    let ids: Vec<u32> = []
+    let steps = random.pick(60) + 10
+
+    for _ in 0..steps {
+        let op = random.pick(5)
+        if op == 0 || ids.len() == 0 {
+            let kind = MobKind.from_id(random.pick(38).to_u8()) ?? .Zombie
+            let x = (random.pick(60).to_f64() - 30.0)
+            let z = (random.pick(60).to_f64() - 30.0)
+            let id = mobs.spawn_mob(kind, x, 64.0, z)
+            ids.push(id)
+        } else if op == 1 {
+            let id = ids[random.pick(ids.len())]
+            let dmg = (random.pick(30) + 1).to_f32()
+            let _ = damage_mob(mut mobs, id, dmg, .PlayerAttack, 1u32, 0.0, 0.0, loot_reg, mut rng)
+        } else if op == 2 {
+            let id = ids[random.pick(ids.len())]
+            let _ = mobs.despawn_mob(id)
+        } else if op == 3 {
+            let offer_idx = random.pick(trader.offers.len() + 1)
+            let has_pay = random.pick(2) == 0
+            let _ = execute_trade(mut trader, offer_idx, "player-1", has_pay)
+            if random.pick(4) == 0 {
+                let _ = restock_villager(mut trader, random.pick(50000))
+            }
+        } else {
+            let id = ids[random.pick(ids.len())]
+            let _ = mobs.set_love(id, 400u16)
+        }
+        assert_table_invariants(mobs)
+        assert trader.level >= 1u8 && trader.level <= 5u8
+    }
+}

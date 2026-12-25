@@ -1,0 +1,738 @@
+/// Vanilla MC 26.4 scoreboard system: objectives, display slots, score operations,
+/// single-membership teams, bossbars, and `/data storage` NBT compounds.
+namespace xb_rules
+
+/// Scoreboard display slots.
+@derive(Copy, Eq, Hash, Show)
+pub enum DisplaySlot {
+    List,
+    Sidebar,
+    BelowName,
+}
+
+pub fn DisplaySlot.from_name(name: str) -> Option<DisplaySlot> {
+    match name {
+        "list" => .Some(.List),
+        "sidebar" => .Some(.Sidebar),
+        "below_name" | "belowName" => .Some(.BelowName),
+        _ => .None,
+    }
+}
+
+pub fn DisplaySlot.name(slot: DisplaySlot) -> str {
+    match slot {
+        .List => "list",
+        .Sidebar => "sidebar",
+        .BelowName => "below_name",
+    }
+}
+
+pub fn DisplaySlot.wire_id(slot: DisplaySlot) -> i32 {
+    match slot {
+        .List => 0,
+        .Sidebar => 1,
+        .BelowName => 2,
+    }
+}
+
+/// Objective number format (`NumberFormatTypes`): 0 blank, 1 styled, 2 fixed;
+/// `raw` is the SNBT/JSON component or style text supplied by the command.
+@derive(Eq, Show)
+pub struct NumberFormatSpec {
+    pub kind: i32,
+    pub raw: str,
+}
+
+/// `Team.Visibility` / `Team.CollisionRule` wire ids are 0..3; the
+/// nametag/death-message names are irrelevant client-side beyond the ids.
+pub fn team_visibility_id(name: str) -> Option<i32> {
+    match name {
+        "always" => .Some(0),
+        "never" => .Some(1),
+        "hideForOtherTeams" => .Some(2),
+        "hideForOwnTeam" => .Some(3),
+        _ => .None,
+    }
+}
+
+pub fn team_collision_id(name: str) -> Option<i32> {
+    match name {
+        "always" => .Some(0),
+        "never" => .Some(1),
+        "pushOtherTeams" => .Some(2),
+        "pushOwnTeam" => .Some(3),
+        _ => .None,
+    }
+}
+
+pub fn team_color_id(name: str) -> Option<i32> {
+    match name {
+        "black" => .Some(0),
+        "dark_blue" => .Some(1),
+        "dark_green" => .Some(2),
+        "dark_aqua" => .Some(3),
+        "dark_red" => .Some(4),
+        "dark_purple" => .Some(5),
+        "gold" => .Some(6),
+        "gray" => .Some(7),
+        "dark_gray" => .Some(8),
+        "blue" => .Some(9),
+        "green" => .Some(10),
+        "aqua" => .Some(11),
+        "red" => .Some(12),
+        "light_purple" => .Some(13),
+        "yellow" => .Some(14),
+        "white" => .Some(15),
+        _ => .None,
+    }
+}
+
+/// Vanilla `/scoreboard players operation` operators.
+@derive(Copy, Eq, Show)
+pub enum ScoreOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Assign,
+    Min,
+    Max,
+    Swap,
+}
+
+pub fn ScoreOp.from_str(s: str) -> Option<ScoreOp> {
+    match s {
+        "+=" => .Some(.Add),
+        "-=" => .Some(.Sub),
+        "*=" => .Some(.Mul),
+        "/=" => .Some(.Div),
+        "%=" => .Some(.Mod),
+        "=" => .Some(.Assign),
+        "<" => .Some(.Min),
+        ">" => .Some(.Max),
+        "><" => .Some(.Swap),
+        _ => .None,
+    }
+}
+
+@overflow(wrap)
+priv fn wrap_add_i32(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrap_sub_i32(a: i32, b: i32) -> i32 {
+    a - b
+}
+
+@overflow(wrap)
+priv fn wrap_mul_i32(a: i32, b: i32) -> i32 {
+    a * b
+}
+
+/// Vanilla bossbar colors.
+@derive(Copy, Eq, Show)
+pub enum BossbarColor {
+    Pink,
+    Blue,
+    Red,
+    Green,
+    Yellow,
+    Purple,
+    White,
+}
+
+/// Vanilla bossbar overlay styles.
+@derive(Copy, Eq, Show)
+pub enum BossbarStyle {
+    Progress,
+    Notched6,
+    Notched10,
+    Notched12,
+    Notched20,
+}
+
+/// One scoreboard objective and its tracked holder scores.
+pub struct Objective {
+    pub name: str,
+    pub criterion: str,
+    pub display_name: str,
+    pub render_type: i32,
+    pub number_format: Option<NumberFormatSpec>,
+    pub scores: Map<str, i32>,
+}
+
+/// One scoreboard team. Membership uniqueness across teams is enforced by `ScoreboardSystem`.
+pub struct Team {
+    pub name: str,
+    pub display_name: str,
+    pub color: str,
+    pub friendly_fire: bool,
+    pub see_friendly_invisibles: bool,
+    pub nametag_visibility: i32,
+    pub death_message_visibility: i32,
+    pub collision_rule: i32,
+    pub prefix: str,
+    pub suffix: str,
+    pub members: Set<str>,
+}
+
+/// One custom bossbar definition and its audience set.
+pub struct Bossbar {
+    pub id: str,
+    pub name: str,
+    pub value: i32,
+    pub max: i32,
+    pub color: BossbarColor,
+    pub style: BossbarStyle,
+    pub visible: bool,
+    pub players: Set<str>,
+}
+
+/// Combined scoreboard, team, bossbar, and `/data storage` state.
+pub struct ScoreboardSystem {
+    pub objectives: Map<str, Objective>,
+    pub display_slots: Map<DisplaySlot, str>,
+    pub teams: Map<str, Team>,
+    pub member_to_team: Map<str, str>,
+    pub bossbars: Map<str, Bossbar>,
+    pub storage: Map<str, xb_nbt.NbtCompound>,
+    /// Bumped by every scoreboard/team mutation; the server tick flushes when
+    /// it differs from the last flushed revision.
+    pub revision: u64,
+}
+
+/// Marks the scoreboard dirty from outside the mutator methods (direct team or
+/// objective field edits).
+pub fn ScoreboardSystem.touch(mut sb: ScoreboardSystem) {
+    sb.revision = sb.revision + 1u64
+}
+
+pub fn ScoreboardSystem.new() -> ScoreboardSystem {
+    ScoreboardSystem {
+        objectives: Map.new(),
+        display_slots: Map.new(),
+        teams: Map.new(),
+        member_to_team: Map.new(),
+        bossbars: Map.new(),
+        storage: Map.new(),
+        revision: 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Objectives & Display Slots
+// ---------------------------------------------------------------------------
+
+/// Canonical `ObjectiveCriteria.getName()` spelling of a stat criterion:
+/// `minecraft.<stat_type>:<namespace>.<path>` (e.g. `minecraft.used:minecraft.cake`,
+/// `minecraft.custom:minecraft.use_cauldron`). Both the dotted (`minecraft.cake`)
+/// and colon (`minecraft:cake`) entry spellings normalize to the same value;
+/// non-stat criteria are returned unchanged.
+pub fn canonical_criterion(raw: str) -> str {
+    let s = raw.trim()
+    let colon_opt: Option<u64> = try {
+        .Some(s.find(":")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let .Some(colon) = colon_opt else {
+        return s.clone()
+    }
+    let stat_type = s[0..colon]
+    let entry_raw = s[(colon + 1u64)..s.len()]
+    let cat = if stat_type.starts_with("minecraft.") {
+        stat_type[10..stat_type.len()].clone()
+    } else if stat_type.starts_with("minecraft:") {
+        stat_type[10..stat_type.len()].clone()
+    } else {
+        stat_type.clone()
+    }
+    let known = cat == "mined" || cat == "crafted" || cat == "used" || cat == "broken"
+        || cat == "picked_up" || cat == "dropped" || cat == "killed" || cat == "killed_by"
+        || cat == "custom"
+    if !known {
+        return s.clone()
+    }
+    // Split the entry id into namespace and path at whichever separator it uses.
+    let colon_sep: Option<u64> = try {
+        .Some(entry_raw.find(":")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let sep_opt: Option<u64> = match colon_sep {
+        .Some(c) => .Some(c),
+        .None => try {
+            .Some(entry_raw.find(".")?)
+        } catch {
+            NotFound { .. } => .None,
+        },
+    }
+    match sep_opt {
+        .Some(sep) => {
+            let ns = entry_raw[0..sep]
+            let path = entry_raw[(sep + 1u64)..entry_raw.len()]
+            if ns.is_empty() || path.is_empty() {
+                "minecraft.$cat:$entry_raw"
+            } else {
+                "minecraft.$cat:$ns.$path"
+            }
+        },
+        .None => "minecraft.$cat:$entry_raw",
+    }
+}
+
+/// Creates a new objective. Returns `false` if an objective with `name` already exists.
+pub fn ScoreboardSystem.add_objective(
+    mut sb: ScoreboardSystem,
+    name: str,
+    criterion: str,
+    display_name: str,
+) -> bool {
+    if sb.objectives.contains(name) {
+        return false
+    }
+    let canon = canonical_criterion(criterion)
+    sb.objectives.insert(
+        name.clone(),
+        Objective {
+            name: name.clone(),
+            criterion: canon,
+            display_name: display_name.clone(),
+            render_type: 0,
+            number_format: .None,
+            scores: Map.new(),
+        },
+    )
+    sb.revision = sb.revision + 1u64
+    true
+}
+
+/// Removes an objective and clears any display slots referencing it.
+pub fn ScoreboardSystem.remove_objective(mut sb: ScoreboardSystem, name: str) -> bool {
+    if sb.objectives.remove(name).is_none() {
+        return false
+    }
+    let slots: Vec<DisplaySlot> = [.List, .Sidebar, .BelowName]
+    for slot in slots {
+        if sb.display_slots.get_view(slot) is .Some(obj_name) {
+            if obj_name == name {
+                let _ = sb.display_slots.remove(slot)
+            }
+        }
+    }
+    sb.revision = sb.revision + 1u64
+    true
+}
+
+pub fn ScoreboardSystem.get_objective_view(sb: ScoreboardSystem, name: str) -> Option<view Objective> {
+    sb.objectives.get_view(name)
+}
+
+/// Binds a display slot to an existing objective. Returns `false` if the objective does not exist.
+pub fn ScoreboardSystem.set_display_slot(
+    mut sb: ScoreboardSystem,
+    slot: DisplaySlot,
+    objective_name: str,
+) -> bool {
+    if !sb.objectives.contains(objective_name) {
+        return false
+    }
+    sb.display_slots.insert(slot, objective_name.clone())
+    sb.revision = sb.revision + 1u64
+    true
+}
+
+pub fn ScoreboardSystem.clear_display_slot(mut sb: ScoreboardSystem, slot: DisplaySlot) -> bool {
+    let removed = sb.display_slots.remove(slot).is_some()
+    if removed {
+        sb.revision = sb.revision + 1u64
+    }
+    removed
+}
+
+pub fn ScoreboardSystem.get_display_slot(sb: ScoreboardSystem, slot: DisplaySlot) -> Option<str> {
+    sb.display_slots.get_cloned(slot)
+}
+
+// ---------------------------------------------------------------------------
+// Player Scores & Operations
+// ---------------------------------------------------------------------------
+
+pub fn ScoreboardSystem.get_score(sb: ScoreboardSystem, objective: str, holder: str) -> Option<i32> {
+    if sb.objectives.get_view(objective) is .Some(obj) {
+        obj.scores.get_cloned(holder)
+    } else {
+        .None
+    }
+}
+
+pub fn ScoreboardSystem.set_score(
+    mut sb: ScoreboardSystem,
+    objective: str,
+    holder: str,
+    value: i32,
+) -> bool {
+    let .Some(obj) = sb.objectives.remove(objective) else {
+        return false
+    }
+    obj.scores.insert(holder.clone(), value)
+    sb.objectives.insert(objective.clone(), move obj)
+    sb.revision = sb.revision + 1u64
+    true
+}
+
+pub fn ScoreboardSystem.add_score(
+    mut sb: ScoreboardSystem,
+    objective: str,
+    holder: str,
+    delta: i32,
+) -> Option<i32> {
+    let .Some(obj) = sb.objectives.remove(objective) else {
+        return .None
+    }
+    let cur = obj.scores.get_cloned(holder) ?? 0
+    let next = wrap_add_i32(cur, delta)
+    obj.scores.insert(holder.clone(), next)
+    sb.objectives.insert(objective.clone(), move obj)
+    sb.revision = sb.revision + 1u64
+    .Some(next)
+}
+
+pub fn ScoreboardSystem.remove_score(
+    mut sb: ScoreboardSystem,
+    objective: str,
+    holder: str,
+    delta: i32,
+) -> Option<i32> {
+    let .Some(obj) = sb.objectives.remove(objective) else {
+        return .None
+    }
+    let cur = obj.scores.get_cloned(holder) ?? 0
+    let next = wrap_sub_i32(cur, delta)
+    obj.scores.insert(holder.clone(), next)
+    sb.objectives.insert(objective.clone(), move obj)
+    sb.revision = sb.revision + 1u64
+    .Some(next)
+}
+
+pub fn ScoreboardSystem.reset_score(
+    mut sb: ScoreboardSystem,
+    objective: str,
+    holder: str,
+) -> bool {
+    let .Some(obj) = sb.objectives.remove(objective) else {
+        return false
+    }
+    let removed = obj.scores.remove(holder).is_some()
+    sb.objectives.insert(objective.clone(), move obj)
+    if removed {
+        sb.revision = sb.revision + 1u64
+    }
+    removed
+}
+
+/// Applies `target_holder <op> source_holder` (vanilla `/scoreboard players operation`).
+/// Division and modulo by zero are safe no-ops leaving the target score unchanged.
+/// Returns `false` if either objective does not exist.
+pub fn ScoreboardSystem.apply_operation(
+    mut sb: ScoreboardSystem,
+    target_obj: str,
+    target_holder: str,
+    op: ScoreOp,
+    source_obj: str,
+    source_holder: str,
+) -> bool {
+    if !sb.objectives.contains(target_obj) || !sb.objectives.contains(source_obj) {
+        return false
+    }
+    let src_val = sb.get_score(source_obj, source_holder) ?? 0
+    let dst_val = sb.get_score(target_obj, target_holder) ?? 0
+
+    match op {
+        .Add => {
+            let _ = sb.set_score(target_obj, target_holder, wrap_add_i32(dst_val, src_val))
+        }
+        .Sub => {
+            let _ = sb.set_score(target_obj, target_holder, wrap_sub_i32(dst_val, src_val))
+        }
+        .Mul => {
+            let _ = sb.set_score(target_obj, target_holder, wrap_mul_i32(dst_val, src_val))
+        }
+        .Div => {
+            if src_val != 0 {
+                // Guard i32.MIN / -1 trapping in Blood integer division.
+                let result = if dst_val == std.i32.MIN && src_val == -1 {
+                    std.i32.MIN
+                } else {
+                    dst_val / src_val
+                }
+                let _ = sb.set_score(target_obj, target_holder, result)
+            }
+        }
+        .Mod => {
+            if src_val != 0 {
+                let result = if dst_val == std.i32.MIN && src_val == -1 {
+                    0
+                } else {
+                    dst_val % src_val
+                }
+                let _ = sb.set_score(target_obj, target_holder, result)
+            }
+        }
+        .Assign => {
+            let _ = sb.set_score(target_obj, target_holder, src_val)
+        }
+        .Min => {
+            if src_val < dst_val {
+                let _ = sb.set_score(target_obj, target_holder, src_val)
+            }
+        }
+        .Max => {
+            if src_val > dst_val {
+                let _ = sb.set_score(target_obj, target_holder, src_val)
+            }
+        }
+        .Swap => {
+            let _ = sb.set_score(target_obj, target_holder, src_val)
+            let _ = sb.set_score(source_obj, source_holder, dst_val)
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Teams (enforces single-team-per-member invariant)
+// ---------------------------------------------------------------------------
+
+/// Creates a new team with vanilla defaults (`friendly_fire: true`, `color: "reset"`).
+/// Returns `false` if a team with `name` already exists.
+pub fn ScoreboardSystem.add_team(mut sb: ScoreboardSystem, name: str) -> bool {
+    if sb.teams.contains(name) {
+        return false
+    }
+    sb.teams.insert(
+        name.clone(),
+        Team {
+            name: name.clone(),
+            display_name: name.clone(),
+            color: "reset",
+            friendly_fire: true,
+            see_friendly_invisibles: true,
+            nametag_visibility: 0,
+            death_message_visibility: 0,
+            collision_rule: 0,
+            prefix: "",
+            suffix: "",
+            members: Set.new(),
+        },
+    )
+    sb.revision = sb.revision + 1u64
+    true
+}
+
+/// Removes a team and detaches all of its members from `member_to_team`.
+pub fn ScoreboardSystem.remove_team(mut sb: ScoreboardSystem, name: str) -> bool {
+    let .Some(team) = sb.teams.remove(name) else {
+        return false
+    }
+    for m in team.members.items_view() {
+        let _ = sb.member_to_team.remove(m)
+    }
+    sb.revision = sb.revision + 1u64
+    true
+}
+
+pub fn ScoreboardSystem.get_team_view(sb: ScoreboardSystem, name: str) -> Option<view Team> {
+    sb.teams.get_view(name)
+}
+
+pub fn ScoreboardSystem.team_of(sb: ScoreboardSystem, member: str) -> Option<str> {
+    sb.member_to_team.get_cloned(member)
+}
+
+/// Adds `member` to `team_name`, automatically removing them from any previous team first.
+/// Returns `false` if `team_name` does not exist.
+pub fn ScoreboardSystem.add_team_member(
+    mut sb: ScoreboardSystem,
+    team_name: str,
+    member: str,
+) -> bool {
+    if !sb.teams.contains(team_name) {
+        return false
+    }
+    if sb.member_to_team.get_cloned(member) is .Some(prev_name) {
+        if prev_name == team_name {
+            return true
+        }
+        if sb.teams.remove(prev_name) is .Some(prev_team) {
+            let _ = prev_team.members.remove(member)
+            sb.teams.insert(prev_name.clone(), move prev_team)
+        }
+    }
+    let .Some(team) = sb.teams.remove(team_name) else {
+        return false
+    }
+    let _ = team.members.insert(member.clone())
+    sb.teams.insert(team_name.clone(), move team)
+    sb.member_to_team.insert(member.clone(), team_name.clone())
+    sb.revision = sb.revision + 1u64
+    true
+}
+
+/// Removes `member` from `team_name` (if currently in that team).
+pub fn ScoreboardSystem.remove_team_member(
+    mut sb: ScoreboardSystem,
+    team_name: str,
+    member: str,
+) -> bool {
+    let .Some(team) = sb.teams.remove(team_name) else {
+        return false
+    }
+    let removed = team.members.remove(member)
+    sb.teams.insert(team_name.clone(), move team)
+    if removed {
+        let _ = sb.member_to_team.remove(member)
+        sb.revision = sb.revision + 1u64
+    }
+    removed
+}
+
+// ---------------------------------------------------------------------------
+// Bossbars
+// ---------------------------------------------------------------------------
+
+/// Creates a new bossbar with vanilla defaults (`value=0`, `max=100`, `White`, `Progress`, `visible=true`).
+/// Returns `false` if `id` already exists.
+pub fn ScoreboardSystem.add_bossbar(mut sb: ScoreboardSystem, id: str, name: str) -> bool {
+    if sb.bossbars.contains(id) {
+        return false
+    }
+    sb.bossbars.insert(
+        id.clone(),
+        Bossbar {
+            id: id.clone(),
+            name: name.clone(),
+            value: 0,
+            max: 100,
+            color: .White,
+            style: .Progress,
+            visible: true,
+            players: Set.new(),
+        },
+    )
+    true
+}
+
+pub fn ScoreboardSystem.remove_bossbar(mut sb: ScoreboardSystem, id: str) -> bool {
+    sb.bossbars.remove(id).is_some()
+}
+
+pub fn ScoreboardSystem.get_bossbar_view(sb: ScoreboardSystem, id: str) -> Option<view Bossbar> {
+    sb.bossbars.get_view(id)
+}
+
+pub fn ScoreboardSystem.set_bossbar_value(mut sb: ScoreboardSystem, id: str, value: i32) -> bool {
+    let .Some(bar) = sb.bossbars.remove(id) else {
+        return false
+    }
+    let hi = if bar.max < 0 { 0 } else { bar.max }
+    bar.value = std.num.clamp<i32>(value, 0, hi)
+    sb.bossbars.insert(id.clone(), move bar)
+    true
+}
+
+pub fn ScoreboardSystem.set_bossbar_max(mut sb: ScoreboardSystem, id: str, max_val: i32) -> bool {
+    let .Some(bar) = sb.bossbars.remove(id) else {
+        return false
+    }
+    let clamped_max = if max_val < 1 { 1 } else { max_val }
+    bar.max = clamped_max
+    sb.bossbars.insert(id.clone(), move bar)
+    true
+}
+
+pub fn ScoreboardSystem.set_bossbar_visible(mut sb: ScoreboardSystem, id: str, visible: bool) -> bool {
+    let .Some(bar) = sb.bossbars.remove(id) else {
+        return false
+    }
+    bar.visible = visible
+    sb.bossbars.insert(id.clone(), move bar)
+    true
+}
+
+pub fn ScoreboardSystem.set_bossbar_color(
+    mut sb: ScoreboardSystem,
+    id: str,
+    color: BossbarColor,
+) -> bool {
+    let .Some(bar) = sb.bossbars.remove(id) else {
+        return false
+    }
+    bar.color = color
+    sb.bossbars.insert(id.clone(), move bar)
+    true
+}
+
+pub fn ScoreboardSystem.set_bossbar_style(
+    mut sb: ScoreboardSystem,
+    id: str,
+    style: BossbarStyle,
+) -> bool {
+    let .Some(bar) = sb.bossbars.remove(id) else {
+        return false
+    }
+    bar.style = style
+    sb.bossbars.insert(id.clone(), move bar)
+    true
+}
+
+pub fn ScoreboardSystem.add_bossbar_player(mut sb: ScoreboardSystem, id: str, player: str) -> bool {
+    let .Some(bar) = sb.bossbars.remove(id) else {
+        return false
+    }
+    let _ = bar.players.insert(player.clone())
+    sb.bossbars.insert(id.clone(), move bar)
+    true
+}
+
+pub fn ScoreboardSystem.remove_bossbar_player(
+    mut sb: ScoreboardSystem,
+    id: str,
+    player: str,
+) -> bool {
+    let .Some(bar) = sb.bossbars.remove(id) else {
+        return false
+    }
+    let removed = bar.players.remove(player)
+    sb.bossbars.insert(id.clone(), move bar)
+    removed
+}
+
+// ---------------------------------------------------------------------------
+// Command `/data storage`
+// ---------------------------------------------------------------------------
+
+pub fn ScoreboardSystem.set_storage(
+    mut sb: ScoreboardSystem,
+    key: str,
+    move compound: xb_nbt.NbtCompound,
+) {
+    sb.storage.insert(key.clone(), move compound)
+}
+
+pub fn ScoreboardSystem.get_storage(sb: ScoreboardSystem, key: str) -> Option<xb_nbt.NbtCompound> {
+    sb.storage.get_view(key).map { move c => xb_nbt.clone_compound(c) }
+}
+
+pub fn ScoreboardSystem.get_storage_view(
+    sb: ScoreboardSystem,
+    key: str,
+) -> Option<view xb_nbt.NbtCompound> {
+    sb.storage.get_view(key)
+}
+
+pub fn ScoreboardSystem.remove_storage(mut sb: ScoreboardSystem, key: str) -> bool {
+    sb.storage.remove(key).is_some()
+}

@@ -1,0 +1,108 @@
+/// Reference Tier-A static plugin with `caps: []`.
+/// Guaranteed by the Blood compiler to have zero access to Fs, Net, Process, Env, Clock, or std.Unsafe.
+/// All world, player, scheduler, scoreboard, and KV access flows strictly through narrow `xb_api` services.
+namespace xb_demo_static
+
+pub const PLUGIN_NAME: str = "xb_demo_static"
+pub const SPAWN_GUARD_RADIUS: i32 = 8
+pub const BLOCKED_TOKEN: str = "__blocked__"
+pub const TIP_TASK_TAG: str = "xb_demo_static:welcome_tip"
+
+priv const SERVER_TICK_INTERVAL: u64 = 600
+priv const TIP_DELAY_TICKS: u64 = 40
+priv const SPAWN_GUARD_MIN_Y: i32 = -64
+
+/// Legacy Stage 0B tick hook kept for backwards compatibility with `WorldApi`.
+pub fn on_tick(tick: u64) needs { xb_api.WorldApi } {
+    let players = xb_api.WorldApi.player_count()
+    if (tick > 0 && tick % 20 == 0 && players > 0) {
+        xb_api.WorldApi.broadcast("xbeichen tick=$tick players=$players")
+    }
+}
+
+/// Periodic server tick hook. Performs zero heap allocations and zero service calls
+/// on non-boundary ticks (`tick == 0` or `tick % 600 != 0`).
+pub fn on_server_tick(tick: u64) needs { xb_api.WorldView, xb_api.PlayersApi } {
+    if (tick > 0 && tick % SERVER_TICK_INTERVAL == 0) {
+        let players = xb_api.PlayersApi.player_count()
+        if (players > 0) {
+            let world_tick = xb_api.WorldView.current_tick()
+            let chunks = xb_api.WorldView.chunk_count()
+            xb_api.PlayersApi.broadcast("xbeichen tick=$world_tick players=$players chunks=$chunks")
+        }
+    }
+}
+
+/// Handles a player joining: increments the persistent join counter, records last join,
+/// sends a private welcome message, and schedules a delayed tip task.
+pub fn on_player_join(player: xb_api.PlayerSnapshot) needs { xb_api.PlayersApi, xb_api.ScoreboardApi, xb_api.PluginStorage, xb_api.SchedulerApi } {
+    let joins = xb_api.ScoreboardApi.add_score("joins", player.name, 1i64)
+    xb_api.PluginStorage.set("last_joined", player.name)
+    xb_api.PlayersApi.send_message(player.id.raw, "Welcome ${player.name}! Join #${joins} on XBeichen.")
+    let _task_id = xb_api.SchedulerApi.schedule_after(TIP_DELAY_TICKS, "${TIP_TASK_TAG}:${player.id.raw}")
+}
+
+/// Announces a departing player when at least one player remains online.
+pub fn on_player_quit(player: xb_api.PlayerSnapshot) needs { xb_api.PlayersApi } {
+    if (xb_api.PlayersApi.player_count() > 0) {
+        xb_api.PlayersApi.broadcast("${player.name} left XBeichen.")
+    }
+}
+
+/// Filters chat messages containing `BLOCKED_TOKEN`, notifying the sender on cancellation.
+pub fn on_player_chat(player: xb_api.PlayerSnapshot, message: str) -> xb_api.EventDecision needs { xb_api.PlayersApi } {
+    if (message.contains(BLOCKED_TOKEN)) {
+        xb_api.PlayersApi.send_message(player.id.raw, "Message blocked by xb_demo_static chat filter.")
+        return .Cancel { reason: .Some("Blocked word") }
+    }
+    .Allow
+}
+
+/// Protects the square spawn region within `[-SPAWN_GUARD_RADIUS, SPAWN_GUARD_RADIUS]`
+/// on X/Z at `y >= -64`.
+pub fn on_block_place(player: xb_api.PlayerSnapshot, x: i32, y: i32, z: i32, state_id: u32) -> xb_api.EventDecision needs { xb_api.WorldView, xb_api.PlayersApi } {
+    if (x >= -SPAWN_GUARD_RADIUS && x <= SPAWN_GUARD_RADIUS && z >= -SPAWN_GUARD_RADIUS && z <= SPAWN_GUARD_RADIUS && y >= SPAWN_GUARD_MIN_Y) {
+        xb_api.PlayersApi.send_message(player.id.raw, "Spawn area is protected (radius 8).")
+        return .Cancel { reason: .Some("Spawn protected") }
+    }
+    let _existing = xb_api.WorldView.get_block(x, y, z)
+    let _requested = state_id
+    .Allow
+}
+
+/// Handles `welcome` and `stats` commands; returns `false` for all other commands.
+pub fn on_command(player: xb_api.PlayerSnapshot, command: str) -> bool needs { xb_api.PlayersApi, xb_api.ScoreboardApi, xb_api.PluginStorage, xb_api.WorldView } {
+    match (command) {
+        "welcome" => {
+            let online = xb_api.PlayersApi.player_count()
+            let tick = xb_api.WorldView.current_tick()
+            xb_api.PlayersApi.send_message(player.id.raw, "Welcome ${player.name}! Online=$online, tick=$tick.")
+            true
+        }
+        "stats" => {
+            let joins = xb_api.ScoreboardApi.get_score("joins", player.name) ?? 0i64
+            let arena_score = xb_api.ScoreboardApi.get_score("arena", player.name) ?? 0i64
+            let last = xb_api.PluginStorage.get("last_joined") ?? "none"
+            xb_api.PlayersApi.send_message(player.id.raw, "Stats for ${player.name}: joins=$joins arena=$arena_score last_joined=$last")
+            true
+        }
+        _ => false
+    }
+}
+
+/// Delivers delayed welcome tip tasks matching `"${TIP_TASK_TAG}:<player_id>"`.
+pub fn on_scheduled_task(task: xb_api.ScheduledTask) needs { xb_api.PlayersApi } {
+    if (!task.tag.starts_with(TIP_TASK_TAG)) {
+        return
+    }
+    let colon_idx = TIP_TASK_TAG.len()
+    if (task.tag.len() <= colon_idx + 1 || task.tag.byte(colon_idx) != ':') {
+        return
+    }
+    let raw_id = task.tag[colon_idx + 1..task.tag.len()]
+    let player_id = std.num.parse_u64(raw_id) catch {
+        Malformed { .. } => return
+        std.Overflow { .. } => return
+    }
+    xb_api.PlayersApi.send_message(player_id, "Tip: try /welcome, /stats, or /tag!")
+}

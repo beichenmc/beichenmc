@@ -1,0 +1,449 @@
+/// Unit, zero-alloc, and VM-fuzz tests for `xb_regions`.
+namespace xb_regions
+
+priv fn load_plugin(mut ctx: xb_api.HotPluginContext) {
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+}
+
+priv fn dispatch_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    world: str,
+    cmd: str,
+    px: f64,
+    py: f64,
+    pz: f64,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.world_name = xb_api.own_str(world)
+    ctx.text_arg = xb_api.own_str(cmd)
+    ctx.pos_x = px
+    ctx.pos_y = py
+    ctx.pos_z = pz
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_block(
+    mut ctx: xb_api.HotPluginContext,
+    ev: u32,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    world: str,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    block_name: str,
+) -> i32 {
+    ctx.prepare_event(ev, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.world_name = xb_api.own_str(world)
+    ctx.block_x = bx
+    ctx.block_y = by
+    ctx.block_z = bz
+    ctx.text_arg = xb_api.own_str(block_name)
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_move(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_MOVE, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.world_name = xb_api.own_str(world)
+    ctx.pos_x = x
+    ctx.pos_y = y
+    ctx.pos_z = z
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_damage(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    victim_id: u64,
+    victim_name: str,
+    attacker_id: u64,
+    cause: str,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, tick, 2u64)
+    ctx.actor_id = victim_id
+    ctx.actor_name = xb_api.own_str(victim_name)
+    ctx.target_id = attacker_id
+    ctx.text_arg = xb_api.own_str(cause)
+    ctx.world_name = xb_api.own_str(world)
+    ctx.pos_x = x
+    ctx.pos_y = y
+    ctx.pos_z = z
+    handle_event(mut ctx)
+}
+
+test "abi_version and sentinel handle match HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+    assert on_event(0u64) == xb_api.HOT_ABI_VERSION.cast_signed()
+}
+
+test "floor_div_16 handles negative and boundary coordinates" {
+    assert floor_div_16(0) == 0
+    assert floor_div_16(15) == 0
+    assert floor_div_16(16) == 1
+    assert floor_div_16(-1) == -1
+    assert floor_div_16(-16) == -1
+    assert floor_div_16(-17) == -2
+    assert floor_div_16(-32) == -2
+    assert floor_div_16(-33) == -3
+}
+
+test "wand pos1 pos2 define redefine list info remove and op gating" {
+    let ctx = xb_api.HotPluginContext.new("xb_regions")
+    load_plugin(mut ctx)
+
+    // Non-op cannot run mutating commands.
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Bob", 0u8, "world", "/rg wand", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert !is_wand_enabled(ctx, 1u64)
+    assert ctx.reply_text.contains("Permission denied")
+
+    // Op enables wand and receives minecraft:leather.
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Admin", 2u8, "world", "/rg wand", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert is_wand_enabled(ctx, 2u64)
+    assert ctx.actions[0] is .GiveItem { target, item_name, count }
+        && target == 2u64 && item_name == "minecraft:leather" && count == 1u8
+
+    // Wand left click (pos1) and right click (pos2) via PLAYER_INTERACT.
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_INTERACT, 3u64, 2u64)
+    ctx.actor_id = 2u64
+    ctx.world_name = xb_api.own_str("world")
+    ctx.block_x = -20
+    ctx.block_y = 60
+    ctx.block_z = -5
+    ctx.click_button = 0
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Position 1")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_INTERACT, 4u64, 2u64)
+    ctx.actor_id = 2u64
+    ctx.world_name = xb_api.own_str("world")
+    ctx.block_x = 18
+    ctx.block_y = 80
+    ctx.block_z = 20
+    ctx.click_button = 1
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Position 2")
+
+    // Define region using wand selection.
+    assert dispatch_cmd(mut ctx, 5u64, 2u64, "Admin", 2u8, "world", "/region define Spawn", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command
+    assert region_exists(ctx, "world", "spawn")
+    assert total_region_count(ctx) == 1i64
+    // Spans chunks x=-2..=1 (4) * z=-1..=1 (3) = 12 buckets.
+    assert indexed_chunk_count(ctx) == 12u64
+
+    // List and info are accessible to non-ops.
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Bob", 0u8, "world", "/rg list", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("spawn")
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, "Bob", 0u8, "world", "/rg info", 0.5, 64.0, 0.5) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("spawn") && ctx.reply_text.contains("(-20,60,-5)..(18,80,20)")
+
+    // Redefine shrinks region and updates chunk index.
+    assert dispatch_cmd(mut ctx, 8u64, 2u64, "Admin", 2u8, "world", "/rg pos1 0 60 0", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 9u64, 2u64, "Admin", 2u8, "world", "/rg pos2 10 80 10", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 10u64, 2u64, "Admin", 2u8, "world", "/rg redefine spawn", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert indexed_chunk_count(ctx) == 1u64
+    assert non_global_regions_at(ctx, "world", -5, 64, 0).is_empty()
+    assert non_global_regions_at(ctx, "world", 5, 64, 5).len() == 1u64
+
+    // Delete alias clears region, chunk index, and persisted data.
+    assert dispatch_cmd(mut ctx, 11u64, 2u64, "Admin", 2u8, "world", "/rg delete spawn", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert !region_exists(ctx, "world", "spawn")
+    assert total_region_count(ctx) == 0i64
+    assert indexed_chunk_count(ctx) == 0u64
+    assert ctx.get_persisted_data(persist_key_region("world", "spawn")).is_none()
+}
+
+test "priority parent inheritance cycle detection and child detach on delete" {
+    let ctx = xb_api.HotPluginContext.new("xb_regions")
+    load_plugin(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, 2u64, "Admin", 2u8, "world", "/rg pos1 0 0 0", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Admin", 2u8, "world", "/rg pos2 50 100 50", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, "Admin", 2u8, "world", "/rg define city", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+
+    assert dispatch_cmd(mut ctx, 4u64, 2u64, "Admin", 2u8, "world", "/rg pos1 10 0 10", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 5u64, 2u64, "Admin", 2u8, "world", "/rg pos2 20 100 20", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 6u64, 2u64, "Admin", 2u8, "world", "/rg define plot", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+
+    assert dispatch_cmd(mut ctx, 7u64, 2u64, "Admin", 2u8, "world", "/rg pos1 12 0 12", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 8u64, 2u64, "Admin", 2u8, "world", "/rg pos2 16 100 16", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 9u64, 2u64, "Admin", 2u8, "world", "/rg define sub", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+
+    assert dispatch_cmd(mut ctx, 10u64, 2u64, "Admin", 2u8, "world", "/rg setpriority plot 10", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 11u64, 2u64, "Admin", 2u8, "world", "/rg priority sub 20", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+
+    // Set parent chain: sub -> plot -> city.
+    assert dispatch_cmd(mut ctx, 12u64, 2u64, "Admin", 2u8, "world", "/rg setparent plot city", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 13u64, 2u64, "Admin", 2u8, "world", "/rg setparent sub plot", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+
+    // Self-parent and 3-node cycle must be rejected.
+    assert dispatch_cmd(mut ctx, 14u64, 2u64, "Admin", 2u8, "world", "/rg setparent city city", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("own parent")
+    assert dispatch_cmd(mut ctx, 15u64, 2u64, "Admin", 2u8, "world", "/rg setparent city sub", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("cycle")
+
+    // Priority order at (14,64,14) is sub, plot, city.
+    let at_sub = non_global_regions_at(ctx, "world", 14, 64, 14)
+    assert at_sub.len() == 3u64 && at_sub[0] == "sub" && at_sub[1] == "plot" && at_sub[2] == "city"
+
+    // Inherit pvp=deny from city through plot -> sub, then override on sub.
+    assert dispatch_cmd(mut ctx, 16u64, 2u64, "Admin", 2u8, "world", "/rg flag city pvp deny", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert query_state_flag(ctx, "world", 14, 64, 14, "pvp") == "deny"
+    assert dispatch_cmd(mut ctx, 17u64, 2u64, "Admin", 2u8, "world", "/rg flag sub pvp allow", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert query_state_flag(ctx, "world", 14, 64, 14, "pvp") == "allow"
+    assert query_state_flag(ctx, "world", 18, 64, 18, "pvp") == "deny"
+
+    // Deleting plot detaches sub.parent cleanly.
+    assert dispatch_cmd(mut ctx, 18u64, 2u64, "Admin", 2u8, "world", "/rg remove plot", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_region(ctx, "world", "sub") is .Some(m) && m.parent.is_empty()
+}
+
+test "break place interact chest-access owners members op bypass and global fallback" {
+    let ctx = xb_api.HotPluginContext.new("xb_regions")
+    load_plugin(mut ctx)
+
+    // Global fallback denies block-break outside named regions.
+    assert dispatch_cmd(mut ctx, 1u64, 2u64, "Admin", 2u8, "world", "/rg define __global__", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Admin", 2u8, "world", "/rg flag __global__ block-break deny", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, 3u64, 1u64, "Bob", 0u8, "world", 200, 64, 200, "stone") == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert dispatch_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, 4u64, 2u64, "Admin", 2u8, "world", 200, 64, 200, "stone") == xb_api.HOT_RET_ALLOW
+
+    // Define plot that explicitly allows chest-access to everyone, default-denies break/place.
+    assert dispatch_cmd(mut ctx, 5u64, 2u64, "Admin", 2u8, "world", "/rg pos1 0 60 0", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 6u64, 2u64, "Admin", 2u8, "world", "/rg pos2 10 80 10", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 7u64, 2u64, "Admin", 2u8, "world", "/rg define shop", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 8u64, 2u64, "Admin", 2u8, "world", "/rg flag shop chest-access allow", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 9u64, 2u64, "Admin", 2u8, "world", "/rg addmember shop Alice", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 10u64, 2u64, "Admin", 2u8, "world", "/rg addowner shop Carol", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+
+    // Stranger denied break/place, allowed chest-access.
+    assert dispatch_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, 11u64, 1u64, "Bob", 0u8, "world", 5, 64, 5, "stone") == xb_api.HOT_RET_CANCEL
+    assert dispatch_block(mut ctx, xb_api.HOT_EVENT_BLOCK_PLACE, 12u64, 1u64, "Bob", 0u8, "world", 5, 64, 5, "stone") == xb_api.HOT_RET_CANCEL
+    assert dispatch_block(mut ctx, xb_api.HOT_EVENT_PLAYER_INTERACT, 13u64, 1u64, "Bob", 0u8, "world", 5, 64, 5, "minecraft:chest") == xb_api.HOT_RET_ALLOW
+    assert dispatch_block(mut ctx, xb_api.HOT_EVENT_PLAYER_INTERACT, 14u64, 1u64, "Bob", 0u8, "world", 5, 64, 5, "minecraft:lever") == xb_api.HOT_RET_CANCEL
+
+    // Member Alice & Owner Carol bypass restrictions; removing member revokes access.
+    assert dispatch_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, 15u64, 3u64, "Alice", 0u8, "world", 5, 64, 5, "stone") == xb_api.HOT_RET_ALLOW
+    assert dispatch_block(mut ctx, xb_api.HOT_EVENT_BLOCK_PLACE, 16u64, 4u64, "Carol", 0u8, "world", 5, 64, 5, "stone") == xb_api.HOT_RET_ALLOW
+    assert dispatch_cmd(mut ctx, 17u64, 2u64, "Admin", 2u8, "world", "/rg removemember shop Alice", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, 18u64, 3u64, "Alice", 0u8, "world", 5, 64, 5, "stone") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 19u64, 2u64, "Admin", 2u8, "world", "/rg removeowner shop Carol", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_block(mut ctx, xb_api.HOT_EVENT_BLOCK_PLACE, 20u64, 4u64, "Carol", 0u8, "world", 5, 64, 5, "stone") == xb_api.HOT_RET_CANCEL
+}
+
+test "pvp invincible and fall-damage flags enforced on player damage" {
+    let ctx = xb_api.HotPluginContext.new("xb_regions")
+    load_plugin(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, 2u64, "Admin", 2u8, "world", "/rg pos1 0 0 0", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Admin", 2u8, "world", "/rg pos2 20 100 20", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, "Admin", 2u8, "world", "/rg define sanctuary", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 4u64, 2u64, "Admin", 2u8, "world", "/rg flag sanctuary pvp deny", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 5u64, 2u64, "Admin", 2u8, "world", "/rg flag sanctuary fall-damage deny", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+
+    // PvP blocked inside, allowed outside.
+    assert dispatch_damage(mut ctx, 6u64, 1u64, "Bob", 3u64, "pvp", "world", 5.5, 64.0, 5.5) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_reason == "region_pvp_denied"
+    assert dispatch_damage(mut ctx, 7u64, 1u64, "Bob", 3u64, "pvp", "world", 30.5, 64.0, 5.5) == xb_api.HOT_RET_ALLOW
+
+    // Fall damage blocked inside.
+    assert dispatch_damage(mut ctx, 8u64, 1u64, "Bob", 0u64, "fall", "world", 5.5, 64.0, 5.5) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_reason == "region_fall_damage_denied"
+
+    // Generic mob damage allowed until invincible=allow.
+    assert dispatch_damage(mut ctx, 9u64, 1u64, "Bob", 0u64, "mob", "world", 5.5, 64.0, 5.5) == xb_api.HOT_RET_ALLOW
+    assert dispatch_cmd(mut ctx, 10u64, 2u64, "Admin", 2u8, "world", "/rg flag sanctuary invincible allow", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_damage(mut ctx, 11u64, 1u64, "Bob", 0u64, "mob", "world", 5.5, 64.0, 5.5) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_reason == "region_invincible"
+}
+
+test "entry exit greeting farewell and original case preservation" {
+    let ctx = xb_api.HotPluginContext.new("xb_regions")
+    load_plugin(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, 2u64, "Admin", 2u8, "world", "/rg pos1 0 0 0", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Admin", 2u8, "world", "/rg pos2 10 100 10", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, "Admin", 2u8, "world", "/rg define vip", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 4u64, 2u64, "Admin", 2u8, "world", "/rg flag vip entry deny", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 5u64, 2u64, "Admin", 2u8, "world", "/rg flag vip greeting Welcome to VIP Lounge!", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 6u64, 2u64, "Admin", 2u8, "world", "/rg flag vip farewell Goodbye from VIP!", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 7u64, 2u64, "Admin", 2u8, "world", "/rg addmember vip Alice", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert move_flag_count(ctx) == 1i64
+
+    // Stranger starts outside, then denied entry.
+    assert dispatch_move(mut ctx, 8u64, 1u64, "Bob", 0u8, "world", 20.0, 64.0, 5.0) == xb_api.HOT_RET_ALLOW
+    assert dispatch_move(mut ctx, 9u64, 1u64, "Bob", 0u8, "world", 5.0, 64.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_reason == "region_entry_denied"
+
+    // Member Alice enters (sees original-case greeting) and exits (sees farewell).
+    assert dispatch_move(mut ctx, 10u64, 3u64, "Alice", 0u8, "world", 20.0, 64.0, 5.0) == xb_api.HOT_RET_ALLOW
+    assert dispatch_move(mut ctx, 11u64, 3u64, "Alice", 0u8, "world", 5.0, 64.0, 5.0) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions[0] is .SendMessage { text, .. } && text == "Welcome to VIP Lounge!"
+    assert dispatch_move(mut ctx, 12u64, 3u64, "Alice", 0u8, "world", 20.0, 64.0, 5.0) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions[0] is .SendMessage { text, .. } && text == "Goodbye from VIP!"
+
+    // exit=deny keeps non-member inside region.
+    assert dispatch_cmd(mut ctx, 13u64, 2u64, "Admin", 2u8, "world", "/rg flag vip entry allow", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 14u64, 2u64, "Admin", 2u8, "world", "/rg flag vip exit deny", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_move(mut ctx, 15u64, 1u64, "Bob", 0u8, "world", 5.0, 64.0, 5.0) == xb_api.HOT_RET_ALLOW
+    assert dispatch_move(mut ctx, 16u64, 1u64, "Bob", 0u8, "world", 20.0, 64.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_reason == "region_exit_denied"
+}
+
+test "blocked-cmds allowed-cmds teleport reload and persistence" {
+    let ctx = xb_api.HotPluginContext.new("xb_regions")
+    load_plugin(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, 2u64, "Admin", 2u8, "world", "/rg pos1 0 60 0", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Admin", 2u8, "world", "/rg pos2 10 80 10", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, "Admin", 2u8, "world", "/rg define jail", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 4u64, 2u64, "Admin", 2u8, "world", "/rg flag jail blocked-cmds /home,tpa", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert cmd_flag_count(ctx) == 1i64
+
+    // Blocked command cancelled for non-op inside jail, allowed outside and for ops.
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, "Bob", 0u8, "world", "/home", 5.0, 64.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_reason == "cmd_blocked"
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Bob", 0u8, "world", "/msg hi", 5.0, 64.0, 5.0) == xb_api.HOT_RET_ALLOW
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, "Bob", 0u8, "world", "/home", 50.0, 64.0, 50.0) == xb_api.HOT_RET_ALLOW
+    assert dispatch_cmd(mut ctx, 8u64, 2u64, "Admin", 2u8, "world", "/home", 5.0, 64.0, 5.0) == xb_api.HOT_RET_ALLOW
+
+    // Teleport defaults to cuboid center, then uses explicit teleport flag.
+    assert dispatch_cmd(mut ctx, 9u64, 2u64, "Admin", 2u8, "world", "/rg tp jail", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .TeleportWorld { target, world, x, y, z, .. }
+        && target == 2u64 && world == "world" && x == 5.5 && y == 70.0 && z == 5.5
+
+    assert dispatch_cmd(mut ctx, 10u64, 2u64, "Admin", 2u8, "world", "/rg flag jail teleport 2.5 65.0 3.5", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 11u64, 2u64, "Admin", 2u8, "world", "/rg teleport jail", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .TeleportWorld { x, y, z, .. } && x == 2.5 && y == 65.0 && z == 3.5
+
+    // Greeting with original case survives /rg reload from persisted_data.
+    assert dispatch_cmd(mut ctx, 12u64, 2u64, "Admin", 2u8, "world", "/rg flag jail greeting Stay Calm!", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    // Wipe in-memory kv/lists and verify /rg reload restores completely.
+    let _ = ctx.kv.remove(key_region("world", "jail"))
+    let _ = ctx.lists.remove(key_world_list("world"))
+    assert !region_exists(ctx, "world", "jail")
+    assert dispatch_cmd(mut ctx, 13u64, 2u64, "Admin", 2u8, "world", "/rg reload", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert region_exists(ctx, "world", "jail")
+    assert total_region_count(ctx) == 1i64
+    assert move_flag_count(ctx) == 1i64
+    assert cmd_flag_count(ctx) == 1i64
+    assert get_flag_str(ctx, "world", "jail", "greeting") == "Stay Calm!"
+    assert get_flag_list(ctx, "world", "jail", "blocked-cmds").contains("home")
+
+    // HOT_EVENT_RELOAD preserves live state verbatim.
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 14u64, 2u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert region_exists(ctx, "world", "jail")
+    assert total_region_count(ctx) == 1i64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_tick_zero_alloc(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_idle_move_zero_alloc(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+test "idle tick and move with zero move flags allocate zero bytes" {
+    let ctx = xb_api.HotPluginContext.new("xb_regions")
+    load_plugin(mut ctx)
+
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 1u64, 1u64)
+    assert run_tick_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_MOVE, 2u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.pos_x = 12.0
+    ctx.pos_y = 64.0
+    ctx.pos_z = -3.0
+    assert run_idle_move_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+}
+
+priv fn run_regions_fuzz_ops(ops: [u8]) -> (i64, i64, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_regions")
+    load_plugin(mut ctx)
+
+    for idx in 0u64..ops.len() {
+        let step = idx + 1u64
+        let b = ops[idx].to_u64()
+        let op = b % 8u64
+        let rid = "r${(b / 8u64) % 4u64}"
+        let x = ((b / 32u64) % 6u64).to_i32() * 8 - 16
+        let z = ((b / 4u64) % 4u64).to_i32() * 8 - 8
+
+        if op == 0u64 {
+            let _ = define_region(mut ctx, "world", rid, false, x, 0, z, x + 10, 100, z + 10)
+        } else if op == 1u64 {
+            let _ = remove_region(mut ctx, "world", rid)
+        } else if op == 2u64 {
+            let parent_id = "r${(b / 16u64) % 4u64}"
+            let err = set_region_parent(mut ctx, "world", rid, parent_id)
+            if rid == parent_id && region_exists(ctx, "world", rid) {
+                assert !err.is_empty()
+            }
+        } else if op == 3u64 {
+            if region_exists(ctx, "world", rid) {
+                let val = if (b % 2u64) == 0u64 { "deny" } else { "allow" }
+                set_flag_str(mut ctx, "world", rid, "pvp", val)
+            }
+        } else if op == 4u64 {
+            if region_exists(ctx, "world", rid) {
+                let val = if (b % 2u64) == 0u64 { "Hello!" } else { "" }
+                set_flag_str(mut ctx, "world", rid, "greeting", val)
+            }
+        } else if op == 5u64 {
+            let _ = dispatch_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, step, 1u64, "Bob", 0u8, "world", x, 64, z, "stone")
+        } else if op == 6u64 {
+            let _ = dispatch_move(mut ctx, step, 1u64, "Bob", 0u8, "world", x.to_f64(), 64.0, z.to_f64())
+        } else {
+            let _ = reload_from_persisted(mut ctx)
+        }
+        // Invariant: total_region_count matches exact non-global regions in world list.
+        let ids = get_world_region_ids(ctx, "world")
+        assert total_region_count(ctx) == ids.len().to_i64()
+    }
+
+    (total_region_count(ctx), move_flag_count(ctx), indexed_chunk_count(ctx))
+}
+
+test "fuzz xb_regions crud cycles flags persistence and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(64u64)
+    let r1 = run_regions_fuzz_ops(ops.view_of())
+    let r2 = run_regions_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}

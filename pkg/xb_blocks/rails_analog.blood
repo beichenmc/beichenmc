@@ -1,0 +1,667 @@
+/// Vanilla 26.4.1 rail shape/update logic and comparator analog output reads.
+/// Pure signal, analog formula, rail shape/slope, and powered-rail decision kernels
+/// live in `xb_redstone`; this module owns the world-facing `ObuLevel`/`ObuFacts`
+/// traversal and recursive neighbour propagation.
+namespace xb_blocks
+
+// ---------------------------------------------------------------------------
+// Small shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn obu_ra_conductor(facts: ObuFacts, state: u32) -> bool {
+    let idx = state.to_u64()
+    if idx < facts.rows.len() {
+        facts.rows[idx].redstone_conductor
+    } else {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Analog output
+// ---------------------------------------------------------------------------
+
+priv fn obu_ra_has_item_slot(l: ObuLevel, x: i32, y: i32, z: i32, slot: u32) -> bool {
+    let key = xb_math.BlockPos.new(x, y, z).pack_long()
+    let opt = l.containers.get_view(key)
+    if opt is .Some(stacks) {
+        for i in 0..stacks.len() {
+            let st = stacks[i]
+            if st.slot == slot && st.count > 0i32 && st.id != "minecraft:air" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn obu_ra_item_id_at(l: ObuLevel, x: i32, y: i32, z: i32, slot: u32) -> str {
+    let key = xb_math.BlockPos.new(x, y, z).pack_long()
+    let opt = l.containers.get_view(key)
+    if opt is .Some(stacks) {
+        for i in 0..stacks.len() {
+            let st = stacks[i]
+            if st.slot == slot && st.count > 0i32 && st.id != "minecraft:air" {
+                return st.id.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn obu_ra_items_total(l: ObuLevel, facts: ObuFacts, x: i32, y: i32, z: i32, size: i32) -> f32 {
+    if size <= 0i32 { return 0.0f32 }
+    let total = 0.0f32
+    let key = xb_math.BlockPos.new(x, y, z).pack_long()
+    let opt = l.containers.get_view(key)
+    if opt is .Some(stacks) {
+        for i in 0..stacks.len() {
+            let st = stacks[i]
+            if st.count > 0i32 && st.id != "minecraft:air" && st.slot.to_i32() < size {
+                let cap = match facts.drops.max_stack.lookup(st.id.clone()) {
+                    .Some(v) => v,
+                    .None => 64i32,
+                }
+                total = total + xb_redstone.analog_slot_contribution(st.count, cap)
+            }
+        }
+    }
+    total
+}
+
+priv fn obu_ra_items_signal(l: ObuLevel, facts: ObuFacts, x: i32, y: i32, z: i32, size: i32) -> i32 {
+    let total = obu_ra_items_total(l, facts, x, y, z, size)
+    xb_redstone.analog_signal_from_total(total, size)
+}
+
+priv fn obu_ra_chest_connected_dir(facts: ObuFacts, state: u32) -> i32 {
+    let f = obu_facing_idx(facts, state)
+    let ty = match obu_prop(facts, state, "type") {
+        .Some(v) => v,
+        .None => "single",
+    }
+    xb_redstone.analog_chest_connected_dir(f, ty)
+}
+
+priv fn obu_ra_chest_blocked(facts: ObuFacts, l: ObuLevel, x: i32, y: i32, z: i32) -> bool {
+    obu_ra_conductor(facts, l.get_block(x, y + 1i32, z))
+}
+
+priv fn obu_ra_container_output(
+    facts: ObuFacts,
+    l: ObuLevel,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    name: str,
+    size: i32,
+) -> i32 {
+    if xb_redstone.analog_is_chest_family(name) {
+        if obu_ra_chest_blocked(facts, l, x, y, z) { return 0i32 }
+        let ty = match obu_prop(facts, state, "type") {
+            .Some(v) => v,
+            .None => "single",
+        }
+        if ty == "left" || ty == "right" {
+            let dir = obu_ra_chest_connected_dir(facts, state)
+            let (dx, dy, dz) = xb_redstone.dir_idx_step(dir)
+            let px = x + dx
+            let py = y + dy
+            let pz = z + dz
+            if obu_ra_chest_blocked(facts, l, px, py, pz) { return 0i32 }
+            let total = obu_ra_items_total(l, facts, x, y, z, size) + obu_ra_items_total(l, facts, px, py, pz, size)
+            return xb_redstone.analog_signal_from_total(total, size * 2i32)
+        }
+    }
+    obu_ra_items_signal(l, facts, x, y, z, size)
+}
+
+priv fn obu_ra_shelf_output(
+    facts: ObuFacts,
+    l: ObuLevel,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    direction: i32,
+) -> i32 {
+    let f = obu_facing_idx(facts, state)
+    let facing = if f < 0i32 { 2i32 } else { f }
+    if direction != xb_redstone.dir_idx_opposite(facing) { return 0i32 }
+    let s0 = obu_ra_has_item_slot(l, x, y, z, 0u32)
+    let s1 = obu_ra_has_item_slot(l, x, y, z, 1u32)
+    let s2 = obu_ra_has_item_slot(l, x, y, z, 2u32)
+    xb_redstone.analog_shelf_slot_mask(facing, direction, s0, s1, s2)
+}
+
+pub fn obu_analog_has_output(facts: ObuFacts, state: u32) -> bool {
+    let name = obu_state_name(facts, state)
+    let is_wooden_shelf = name.ends_with("_shelf")
+        && obu_tag_has(facts.block_tags, "minecraft:wooden_shelves", name, 0u32)
+    xb_redstone.analog_block_has_output(name, is_wooden_shelf)
+}
+
+priv fn obu_analog_output(
+    facts: ObuFacts,
+    l: ObuLevel,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    direction: i32,
+) -> i32 {
+    let name = obu_state_name(facts, state)
+    let size = xb_redstone.analog_container_size(name.clone())
+    if size > 0i32 {
+        return obu_ra_container_output(facts, l, x, y, z, state, name.clone(), size)
+    }
+    if name == "minecraft:cake" {
+        let bites = obu_prop_int(facts, state, "bites", 0i32)
+        return xb_redstone.analog_cake_output(bites)
+    }
+    if name.ends_with("candle_cake") {
+        return 14i32
+    }
+    if name == "minecraft:end_portal_frame" {
+        if obu_prop_bool(facts, state, "eye", false) { return 15i32 }
+        return 0i32
+    }
+    if name == "minecraft:composter" {
+        return obu_prop_int(facts, state, "level", 0i32)
+    }
+    if name == "minecraft:water_cauldron" || name == "minecraft:powder_snow_cauldron" {
+        return obu_prop_int(facts, state, "level", 0i32)
+    }
+    if name == "minecraft:lava_cauldron" {
+        return 3i32
+    }
+    if name == "minecraft:lectern" {
+        let has_book = obu_prop_bool(facts, state, "has_book", false)
+        let has_slot0 = if has_book { obu_ra_has_item_slot(l, x, y, z, 0u32) } else { false }
+        return xb_redstone.analog_lectern_output(has_book, has_slot0)
+    }
+    if name == "minecraft:jukebox" {
+        let id = obu_ra_item_id_at(l, x, y, z, 0u32)
+        if id == "" { return 0i32 }
+        return xb_redstone.analog_jukebox_disc_output(id)
+    }
+    if name.ends_with("copper_bulb") {
+        if obu_prop_bool(facts, state, "lit", false) { return 15i32 }
+        return 0i32
+    }
+    if name == "minecraft:beehive" || name == "minecraft:bee_nest" {
+        return obu_prop_int(facts, state, "honey_level", 0i32)
+    }
+    if name == "minecraft:respawn_anchor" {
+        let charges = obu_prop_int(facts, state, "charges", 0i32)
+        return xb_redstone.analog_respawn_anchor_output(charges)
+    }
+    if name == "minecraft:decorated_pot" {
+        return obu_ra_items_signal(l, facts, x, y, z, 1i32)
+    }
+    if name == "minecraft:crafter" {
+        let filled = 0i32
+        for s in 0..9i32 {
+            if obu_ra_has_item_slot(l, x, y, z, s.to_u32()) {
+                filled += 1i32
+            }
+        }
+        return filled
+    }
+    if name == "minecraft:command_block" || name == "minecraft:chain_command_block" || name == "minecraft:repeating_command_block" {
+        return 0i32
+    }
+    if name == "minecraft:sculk_sensor" || name == "minecraft:calibrated_sculk_sensor" {
+        return 0i32
+    }
+    if name == "minecraft:creaking_heart" {
+        return 0i32
+    }
+    if name == "minecraft:detector_rail" {
+        return 0i32
+    }
+    if name == "minecraft:chiseled_bookshelf" {
+        return 0i32
+    }
+    if name.ends_with("copper_golem_statue") {
+        let pose = obu_prop(facts, state, "copper_golem_pose") ?? ""
+        return xb_redstone.analog_copper_golem_pose_output(pose)
+    }
+    if name.ends_with("_shelf") && obu_tag_has(facts.block_tags, "minecraft:wooden_shelves", name.clone(), 0u32) {
+        return obu_ra_shelf_output(facts, l, x, y, z, state, direction)
+    }
+    0i32
+}
+
+pub fn obu_analog_comparator_input(
+    facts: ObuFacts,
+    l: ObuLevel,
+    x: i32,
+    y: i32,
+    z: i32,
+    facing_dir: i32,
+    base: i32,
+) -> i32 {
+    let f = if facing_dir < 0i32 || facing_dir > 5i32 { 2i32 } else { facing_dir }
+    let (dx, dy, dz) = xb_redstone.dir_idx_step(f)
+    let tx = x + dx
+    let ty = y + dy
+    let tz = z + dz
+    let target_state = l.get_block(tx, ty, tz)
+    let target_has = obu_analog_has_output(facts, target_state)
+    if target_has {
+        return obu_analog_output(facts, l, tx, ty, tz, target_state, xb_redstone.dir_idx_opposite(f))
+    }
+    if xb_redstone.analog_should_check_behind(base, target_has, obu_ra_conductor(facts, target_state)) {
+        let bx = tx + dx
+        let by = ty + dy
+        let bz = tz + dz
+        let behind_state = l.get_block(bx, by, bz)
+        if obu_analog_has_output(facts, behind_state) {
+            return obu_analog_output(facts, l, bx, by, bz, behind_state, xb_redstone.dir_idx_opposite(f))
+        }
+    }
+    base
+}
+
+// ---------------------------------------------------------------------------
+// Rails
+// ---------------------------------------------------------------------------
+
+pub fn obu_is_rail_state(facts: ObuFacts, state: u32) -> bool {
+    xb_redstone.is_rail_block_name(obu_state_name(facts, state))
+}
+
+priv fn obu_ra_shape_of(facts: ObuFacts, state: u32) -> str {
+    match obu_prop(facts, state, "shape") {
+        .Some(v) => v,
+        .None => "north_south",
+    }
+}
+
+priv fn obu_ra_conns_connect_to_xz(conns: Vec<(i32, i32, i32)>, tx: i32, tz: i32) -> bool {
+    for i in 0..conns.len() {
+        let c = conns[i]
+        if c.0 == tx && c.2 == tz { return true }
+    }
+    false
+}
+
+priv fn obu_ra_get_rail(l: ObuLevel, facts: ObuFacts, x: i32, y: i32, z: i32) -> Option<(i32, i32, i32, u32)> {
+    let st0 = l.get_block(x, y, z)
+    if obu_is_rail_state(facts, st0) { return .Some((x, y, z, st0)) }
+    let st1 = l.get_block(x, y + 1i32, z)
+    if obu_is_rail_state(facts, st1) { return .Some((x, y + 1i32, z, st1)) }
+    let st2 = l.get_block(x, y - 1i32, z)
+    if obu_is_rail_state(facts, st2) { return .Some((x, y - 1i32, z, st2)) }
+    .None
+}
+
+priv fn obu_ra_remove_soft_connections(l: ObuLevel, facts: ObuFacts, sx: i32, sz: i32, mut conns: Vec<(i32, i32, i32)>) {
+    let i = 0u64
+    while i < conns.len() {
+        let cp = conns[i]
+        let opt = obu_ra_get_rail(l, facts, cp.0, cp.1, cp.2)
+        if opt is .Some(rail) {
+            let rx = rail.0
+            let ry = rail.1
+            let rz = rail.2
+            let rstate = rail.3
+            let rshape = obu_ra_shape_of(facts, rstate)
+            let rconns: Vec<(i32, i32, i32)> = Vec.with_capacity(2u64)
+            xb_redstone.rail_fill_connections(rx, ry, rz, rshape, mut rconns)
+            if obu_ra_conns_connect_to_xz(rconns, sx, sz) {
+                conns[i] = (rx, ry, rz)
+                i += 1u64
+            } else {
+                let _ = try { conns.remove(i)? } catch { std.NotFound => (0i32, 0i32, 0i32) }
+            }
+        } else {
+            let _ = try { conns.remove(i)? } catch { std.NotFound => (0i32, 0i32, 0i32) }
+        }
+    }
+}
+
+priv fn obu_ra_has_neighbor_rail(l: ObuLevel, facts: ObuFacts, tx: i32, ty: i32, tz: i32, sx: i32, sz: i32) -> bool {
+    let opt = obu_ra_get_rail(l, facts, tx, ty, tz)
+    let .Some(rail) = opt else { return false }
+    let rx = rail.0
+    let ry = rail.1
+    let rz = rail.2
+    let rstate = rail.3
+    let rshape = obu_ra_shape_of(facts, rstate)
+    let rconns: Vec<(i32, i32, i32)> = Vec.with_capacity(2u64)
+    xb_redstone.rail_fill_connections(rx, ry, rz, rshape, mut rconns)
+    obu_ra_remove_soft_connections(l, facts, rx, rz, mut rconns)
+    if obu_ra_conns_connect_to_xz(rconns, sx, sz) { return true }
+    rconns.len() != 2u64
+}
+
+priv fn obu_ra_connect_to(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    rx: i32,
+    ry: i32,
+    rz: i32,
+    rstate: u32,
+    straight: bool,
+    mut conns: Vec<(i32, i32, i32)>,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+    depth: u32,
+) {
+    conns.push((tx, ty, tz))
+    let n = obu_ra_conns_connect_to_xz(conns, rx, rz - 1i32)
+    let s = obu_ra_conns_connect_to_xz(conns, rx, rz + 1i32)
+    let w = obu_ra_conns_connect_to_xz(conns, rx - 1i32, rz)
+    let e = obu_ra_conns_connect_to_xz(conns, rx + 1i32, rz)
+    let base_shape = xb_redstone.rail_select_connect_base_shape(n, s, w, e, straight)
+    let up_n = false
+    let up_s = false
+    let up_e = false
+    let up_w = false
+    if base_shape == "north_south" {
+        up_n = obu_is_rail_state(facts, l.get_block(rx, ry + 1i32, rz - 1i32))
+        up_s = obu_is_rail_state(facts, l.get_block(rx, ry + 1i32, rz + 1i32))
+    } else if base_shape == "east_west" {
+        up_e = obu_is_rail_state(facts, l.get_block(rx + 1i32, ry + 1i32, rz))
+        up_w = obu_is_rail_state(facts, l.get_block(rx - 1i32, ry + 1i32, rz))
+    }
+    let sloped = xb_redstone.rail_apply_slope(base_shape, up_n, up_s, up_e, up_w)
+    let final_shape = if sloped == "" { "north_south" } else { sloped }
+    let next = obu_with_prop(facts, rstate, "shape", final_shape)
+    let _ = obu_set_block_depth(mut l, facts, rx, ry, rz, next, 3u32, depth)
+}
+
+priv fn obu_ra_place(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    first: bool,
+    default_shape: str,
+    depth: u32,
+) {
+    let name = obu_state_name(facts, state)
+    let straight = xb_redstone.is_straight_only_rail_name(name)
+    let n = obu_ra_has_neighbor_rail(l, facts, x, y, z - 1i32, x, z)
+    let s = obu_ra_has_neighbor_rail(l, facts, x, y, z + 1i32, x, z)
+    let w = obu_ra_has_neighbor_rail(l, facts, x - 1i32, y, z, x, z)
+    let e = obu_ra_has_neighbor_rail(l, facts, x + 1i32, y, z, x, z)
+    let base_shape = match xb_redstone.rail_base_place_shape(n, s, w, e, straight, default_shape.clone()) {
+        .Some(sh) => sh,
+        .None => xb_redstone.rail_curve_place_shape(
+            n,
+            s,
+            w,
+            e,
+            obu_has_neighbor_signal(facts, l, x, y, z),
+            default_shape.clone(),
+        ),
+    }
+    let up_n = false
+    let up_s = false
+    let up_e = false
+    let up_w = false
+    if base_shape == "north_south" {
+        up_n = obu_is_rail_state(facts, l.get_block(x, y + 1i32, z - 1i32))
+        up_s = obu_is_rail_state(facts, l.get_block(x, y + 1i32, z + 1i32))
+    } else if base_shape == "east_west" {
+        up_e = obu_is_rail_state(facts, l.get_block(x + 1i32, y + 1i32, z))
+        up_w = obu_is_rail_state(facts, l.get_block(x - 1i32, y + 1i32, z))
+    }
+    let sloped = xb_redstone.rail_apply_slope(base_shape, up_n, up_s, up_e, up_w)
+    let final_shape = if sloped == "" { default_shape.clone() } else { sloped }
+    let conns: Vec<(i32, i32, i32)> = Vec.with_capacity(2u64)
+    xb_redstone.rail_fill_connections(x, y, z, final_shape.clone(), mut conns)
+    let next = obu_with_prop(facts, state, "shape", final_shape)
+    let stored = l.get_block(x, y, z)
+    if first || stored != next {
+        let _ = obu_set_block_depth(mut l, facts, x, y, z, next, 3u32, depth)
+        for i in 0..conns.len() {
+            let cp = conns[i]
+            let opt = obu_ra_get_rail(l, facts, cp.0, cp.1, cp.2)
+            if opt is .Some(rail) {
+                let rx = rail.0
+                let ry = rail.1
+                let rz = rail.2
+                let rstate = rail.3
+                let rname = obu_state_name(facts, rstate)
+                let rstraight = xb_redstone.is_straight_only_rail_name(rname)
+                let rshape = obu_ra_shape_of(facts, rstate)
+                let rconns: Vec<(i32, i32, i32)> = Vec.with_capacity(2u64)
+                xb_redstone.rail_fill_connections(rx, ry, rz, rshape, mut rconns)
+                obu_ra_remove_soft_connections(l, facts, rx, rz, mut rconns)
+                if obu_ra_conns_connect_to_xz(rconns, x, z) || rconns.len() != 2u64 {
+                    obu_ra_connect_to(mut l, facts, rx, ry, rz, rstate, rstraight, mut rconns, x, y, z, depth)
+                }
+            }
+        }
+    }
+}
+
+priv fn obu_ra_update_dir(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    first: bool,
+    depth: u32,
+) {
+    let current = obu_ra_shape_of(facts, state)
+    obu_ra_place(mut l, facts, x, y, z, state, first, current, depth)
+}
+
+priv fn obu_ra_should_be_removed(facts: ObuFacts, l: ObuLevel, x: i32, y: i32, z: i32, shape: str) -> bool {
+    let below = l.get_block(x, y - 1i32, z)
+    if !obu_sturdy_rigid_at(facts, l, below, x, y - 1i32, z, 1i32) { return true }
+    if xb_redstone.rail_support_offset(shape) is .Some(off) {
+        let sx = x + off.0
+        let sy = y + off.1
+        let sz = z + off.2
+        let st = l.get_block(sx, sy, sz)
+        return !obu_sturdy_rigid_at(facts, l, st, sx, sy, sz, 1i32)
+    }
+    false
+}
+
+priv fn obu_ra_find_powered_rail_signal(
+    facts: ObuFacts,
+    l: ObuLevel,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    forward: bool,
+    depth: i32,
+) -> bool {
+    if !xb_redstone.powered_rail_needs_check(depth) { return false }
+    let shape = obu_ra_shape_of(facts, state)
+    let step = xb_redstone.powered_rail_step(x, y, z, shape, forward)
+    let own = obu_state_name(facts, state)
+    if obu_ra_same_with_power(facts, l, step.nx, step.ny, step.nz, own.clone(), forward, depth, step.dir_axis) {
+        return true
+    }
+    step.check_below && obu_ra_same_with_power(facts, l, step.nx, step.ny - 1i32, step.nz, own, forward, depth, step.dir_axis)
+}
+
+priv fn obu_ra_same_with_power(
+    facts: ObuFacts,
+    l: ObuLevel,
+    x: i32,
+    y: i32,
+    z: i32,
+    own: str,
+    forward: bool,
+    depth: i32,
+    dir_axis: u8,
+) -> bool {
+    let state = l.get_block(x, y, z)
+    let name = obu_state_name(facts, state)
+    if name != own { return false }
+    let mine = obu_ra_shape_of(facts, state)
+    let powered = obu_prop_bool(facts, state, "powered", false)
+    if !xb_redstone.powered_rail_can_propagate(own, name, dir_axis, mine, powered) { return false }
+    if obu_has_neighbor_signal(facts, l, x, y, z) { return true }
+    obu_ra_find_powered_rail_signal(facts, l, x, y, z, state, forward, depth + 1i32)
+}
+
+priv fn obu_ra_powered_update_state(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    depth: u32,
+) {
+    let is_powered = obu_prop_bool(facts, state, "powered", false)
+    let should = obu_has_neighbor_signal(facts, l, x, y, z)
+        || obu_ra_find_powered_rail_signal(facts, l, x, y, z, state, true, 0i32)
+        || obu_ra_find_powered_rail_signal(facts, l, x, y, z, state, false, 0i32)
+    if should != is_powered {
+        let val = if should { "true" } else { "false" }
+        let next = obu_with_prop(facts, state, "powered", val)
+        let _ = obu_set_block_depth(mut l, facts, x, y, z, next, 3u32, depth + 1u32)
+        let name = obu_state_name(facts, state)
+        obu_update_neighbors_at(mut l, facts, x, y - 1i32, z, name.clone(), depth + 1u32)
+        if xb_redstone.rail_is_ascending_shape(obu_ra_shape_of(facts, state)) {
+            obu_update_neighbors_at(mut l, facts, x, y + 1i32, z, name, depth + 1u32)
+        }
+    }
+}
+
+priv fn obu_ra_legacy_block(facts: ObuFacts, state: u32) -> u32 {
+    if obu_prop_bool(facts, state, "waterlogged", false) {
+        match facts.defaults.lookup("minecraft:water") {
+            .Some(w) => obu_with_prop(facts, w, "level", "0"),
+            .None => 0u32,
+        }
+    } else {
+        0u32
+    }
+}
+
+priv fn obu_ra_detector_check_pressed(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    depth: u32,
+) {
+    let below = l.get_block(x, y - 1i32, z)
+    if !obu_sturdy_rigid_at(facts, l, below, x, y - 1i32, z, 1i32) { return }
+    if obu_state_name(facts, l.get_block(x, y, z)) != "minecraft:detector_rail" { return }
+    let was = obu_prop_bool(facts, state, "powered", false)
+    let should = false
+    if should != was {
+        let next = obu_with_prop(facts, state, "powered", "false")
+        let _ = obu_set_block_depth(mut l, facts, x, y, z, next, 3u32, depth + 1u32)
+        let shape = obu_ra_shape_of(facts, next)
+        let conns: Vec<(i32, i32, i32)> = Vec.with_capacity(2u64)
+        xb_redstone.rail_fill_connections(x, y, z, shape, mut conns)
+        for i in 0..conns.len() {
+            let cp = conns[i]
+            let cst = l.get_block(cp.0, cp.1, cp.2)
+            let cname = obu_state_name(facts, cst)
+            obu_neighbor_changed_single(mut l, facts, cp.0, cp.1, cp.2, cp.0, cp.1, cp.2, cname)
+        }
+        let name = obu_state_name(facts, state)
+        obu_update_neighbors_at(mut l, facts, x, y, z, name.clone(), depth + 1u32)
+        obu_update_neighbors_at(mut l, facts, x, y - 1i32, z, name, depth + 1u32)
+    }
+    obu_update_neighbour_for_output_signal(mut l, facts, x, y, z, state, depth)
+}
+
+pub fn obu_rails_affect_after_removal(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    old: u32,
+    moved: bool,
+) {
+    if !moved && obu_is_rail_state(facts, old) {
+        let old_name = obu_state_name(facts, old)
+        match obu_prop(facts, old, "shape") {
+            .Some(shape) => {
+                if xb_redstone.rail_is_ascending_shape(shape) {
+                    obu_update_neighbors_at(mut l, facts, x, y + 1i32, z, old_name.clone(), 0u32)
+                }
+            },
+            .None => {},
+        }
+        if xb_redstone.is_straight_only_rail_name(old_name) {
+            obu_update_neighbors_at(mut l, facts, x, y, z, old_name.clone(), 0u32)
+            obu_update_neighbors_at(mut l, facts, x, y - 1i32, z, old_name, 0u32)
+        }
+    }
+}
+
+pub fn obu_rails_on_place(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    old: u32,
+    new_st: u32,
+    moved: bool,
+) {
+    let _ = moved
+    if !obu_is_rail_state(facts, new_st) { return }
+    if obu_state_name(facts, old) == obu_state_name(facts, new_st) { return }
+    obu_ra_update_dir(mut l, facts, x, y, z, new_st, true, 1u32)
+    let name = obu_state_name(facts, new_st)
+    if xb_redstone.is_straight_only_rail_name(name) {
+        let new_state = l.get_block(x, y, z)
+        if obu_is_rail_state(facts, new_state) {
+            let shape = obu_ra_shape_of(facts, new_state)
+            if obu_ra_should_be_removed(facts, l, x, y, z, shape) {
+                let cur = l.get_block(x, y, z)
+                obu_drop_block_resources(mut l, facts, cur, x, y, z)
+                let legacy = obu_ra_legacy_block(facts, cur)
+                let _ = obu_set_block_depth(mut l, facts, x, y, z, legacy, 3u32, 1u32)
+            } else if xb_redstone.is_powered_or_activator_rail_name(name) {
+                obu_ra_powered_update_state(mut l, facts, x, y, z, new_state, 1u32)
+            }
+        }
+    }
+    if name == "minecraft:detector_rail" {
+        let now = l.get_block(x, y, z)
+        obu_ra_detector_check_pressed(mut l, facts, x, y, z, now, 1u32)
+    }
+}
+
+priv fn obu_ra_count_potential_connections(l: ObuLevel, facts: ObuFacts, x: i32, y: i32, z: i32) -> i32 {
+    let c = 0i32
+    if obu_ra_get_rail(l, facts, x, y, z - 1i32).is_some() { c += 1i32 }
+    if obu_ra_get_rail(l, facts, x, y, z + 1i32).is_some() { c += 1i32 }
+    if obu_ra_get_rail(l, facts, x - 1i32, y, z).is_some() { c += 1i32 }
+    if obu_ra_get_rail(l, facts, x + 1i32, y, z).is_some() { c += 1i32 }
+    c
+}
+
+pub fn obu_rails_plain_neighbor_changed(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    src_name: str,
+) {
+    if obu_state_name(facts, state) != "minecraft:rail" { return }
+    if !xb_redstone.redstone_is_signal_source_name(src_name) { return }
+    if obu_ra_count_potential_connections(l, facts, x, y, z) != 3i32 { return }
+    obu_ra_update_dir(mut l, facts, x, y, z, state, false, 1u32)
+}

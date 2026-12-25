@@ -1,0 +1,302 @@
+/// Filesystem and `.xbmod` archive mod bundle loader.
+///
+/// All `std.sys.Fs` capability usage is strictly isolated to this module.
+namespace xb_mod
+
+pub struct LoadedModBundle {
+    pub manifest: ModManifest,
+    pub bundle_path: str,
+    pub dylib_path: str,
+    pub assets: Vec<PackAssetFile>,
+    pub data_files: Vec<PackAssetFile>,
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn ensure_dir_all(dir: str) needs { std.sys.Fs } fails { ModError } {
+    if dir.is_empty() || dir == "/" || fs_exists(dir) {
+        return
+    }
+    let abs = dir.starts_with("/")
+    let parts = dir.split("/")
+    let cur = if abs { "/" } else { "" }
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        cur = if cur.is_empty() || cur == "/" {
+            "$cur$seg"
+        } else {
+            "$cur/$seg"
+        }
+        if !fs_exists(cur) {
+            try {
+                std.sys.Fs.create_dir(cur)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    if !fs_exists(cur) {
+                        fail .BundleIo { path: cur.clone(), message: "failed to create directory" }
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn collect_subdir_files(
+    abs_dir: str,
+    rel_prefix: str,
+    mut out: Vec<PackAssetFile>,
+) needs { std.sys.Fs } fails { ModError } {
+    let entries = try {
+        std.sys.Fs.list(abs_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail .BundleIo { path: abs_dir.clone(), message: "failed to list directory" },
+    }
+    let order: Vec<u64> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        std.text.cmp(entries[a].name, entries[b].name)
+    }
+    for i in 0..order.len() {
+        let entry = entries[order[i]]
+        let full = std.path.join(abs_dir, entry.name)
+        let rel = if rel_prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            "$rel_prefix/${entry.name}"
+        }
+        match entry.kind {
+            .Dir => {
+                collect_subdir_files(full, rel, mut out)?
+            },
+            .File => {
+                let bytes = try {
+                    std.sys.Fs.read(full)?
+                } catch {
+                    std.sys.IoError { .. } => fail .BundleIo { path: full, message: "failed to read bundle file" },
+                }
+                out.push(PackAssetFile {
+                    path: validate_pack_path(rel)?,
+                    data: bytes,
+                })
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Loads and validates an unpacked mod bundle directory containing `mod.toml`,
+/// `lib<id>.so` (or `<id>.so`), and optional `assets/` and `data/` trees.
+pub fn load_mod_bundle_dir(bundle_dir: str) -> LoadedModBundle needs { std.sys.Fs } fails { ModError } {
+    let manifest_path = std.path.join(bundle_dir, "mod.toml")
+    let raw_manifest = try {
+        std.sys.Fs.read_text(manifest_path)?
+    } catch {
+        std.sys.IoError { .. } => fail .BundleIo { path: manifest_path, message: "failed to read mod.toml" },
+        std.Malformed { .. } => fail .BundleIo { path: manifest_path, message: "mod.toml is not valid UTF-8" },
+    }
+    let manifest = parse_mod_toml(raw_manifest)?
+    validate_mod_manifest(manifest)?
+
+    let primary_so = std.path.join(bundle_dir, "lib${manifest.id}.so")
+    let fallback_so = std.path.join(bundle_dir, "${manifest.id}.so")
+    let dylib_path = if fs_exists(primary_so) {
+        primary_so
+    } else if fs_exists(fallback_so) {
+        fallback_so
+    } else {
+        fail .BundleIo {
+            path: bundle_dir.clone(),
+            message: "missing shared library lib${manifest.id}.so or ${manifest.id}.so",
+        }
+    }
+
+    let assets: Vec<PackAssetFile> = []
+    let assets_dir = std.path.join(bundle_dir, "assets")
+    if fs_exists(assets_dir) {
+        collect_subdir_files(assets_dir, "assets", mut assets)?
+    }
+
+    let data_files: Vec<PackAssetFile> = []
+    let data_dir = std.path.join(bundle_dir, "data")
+    if fs_exists(data_dir) {
+        collect_subdir_files(data_dir, "data", mut data_files)?
+    }
+
+    LoadedModBundle {
+        manifest,
+        bundle_path: xb_api.own_str(bundle_dir),
+        dylib_path,
+        assets,
+        data_files,
+    }
+}
+
+/// Loads and validates a packed `.xbmod` ZIP archive, extracting its shared library
+/// to `<cache_dir>/<id>/lib<id>.so` and collecting `assets/` and `data/` entries.
+pub fn load_mod_bundle_archive(
+    archive_path: str,
+    cache_dir: str,
+) -> LoadedModBundle needs { std.sys.Fs } fails { ModError } {
+    let raw_zip = try {
+        std.sys.Fs.read(archive_path)?
+    } catch {
+        std.sys.IoError { .. } => fail .BundleIo { path: archive_path.clone(), message: "failed to read .xbmod archive" },
+    }
+    let entries = read_zip_entries(raw_zip.view_of())?
+
+    let manifest_bytes: Option<Vec<u8>> = .None
+    for i in 0..entries.len() {
+        if entries[i].path == "mod.toml" {
+            manifest_bytes = .Some(xb_api.own_bytes(entries[i].data.view_of()))
+            break
+        }
+    }
+    let .Some(mbytes) = manifest_bytes else {
+        fail .BundleIo { path: archive_path.clone(), message: ".xbmod archive missing mod.toml" }
+    }
+    let manifest_text = try {
+        std.text.from_utf8_slice(mbytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail .BundleIo { path: archive_path.clone(), message: "mod.toml is not valid UTF-8" },
+    }
+    let manifest = parse_mod_toml(manifest_text)?
+    validate_mod_manifest(manifest)?
+
+    let primary_name = "lib${manifest.id}.so"
+    let fallback_name = "${manifest.id}.so"
+    let so_bytes: Option<Vec<u8>> = .None
+    let assets: Vec<PackAssetFile> = []
+    let data_files: Vec<PackAssetFile> = []
+
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.path == primary_name {
+            so_bytes = .Some(xb_api.own_bytes(e.data.view_of()))
+        } else if e.path == fallback_name && so_bytes.is_none() {
+            so_bytes = .Some(xb_api.own_bytes(e.data.view_of()))
+        } else if e.path.starts_with("assets/") {
+            assets.push(PackAssetFile {
+                path: xb_api.own_str(e.path),
+                data: xb_api.own_bytes(e.data.view_of()),
+            })
+        } else if e.path.starts_with("data/") {
+            data_files.push(PackAssetFile {
+                path: xb_api.own_str(e.path),
+                data: xb_api.own_bytes(e.data.view_of()),
+            })
+        }
+    }
+
+    let .Some(dylib_data) = so_bytes else {
+        fail .BundleIo {
+            path: archive_path.clone(),
+            message: ".xbmod archive missing $primary_name or $fallback_name",
+        }
+    }
+
+    let mod_cache_dir = std.path.join(cache_dir, manifest.id)
+    ensure_dir_all(mod_cache_dir)?
+    let dylib_path = std.path.join(mod_cache_dir, primary_name)
+    try {
+        std.sys.Fs.write(dylib_path, dylib_data)?
+    } catch {
+        std.sys.IoError { .. } => fail .BundleIo { path: dylib_path, message: "failed to write extracted mod library" },
+    }
+
+    LoadedModBundle {
+        manifest,
+        bundle_path: xb_api.own_str(archive_path),
+        dylib_path,
+        assets,
+        data_files,
+    }
+}
+
+/// Discovers every `*.xbmod` file/directory and every subdirectory containing `mod.toml`
+/// inside `mods_dir`, returning them sorted in deterministic dependency load order.
+/// Returns an empty vector if `mods_dir` does not exist.
+pub fn discover_mod_bundles(
+    mods_dir: str,
+    cache_dir: str,
+) -> Vec<LoadedModBundle> needs { std.sys.Fs } fails { ModError } {
+    if mods_dir.is_empty() || !fs_exists(mods_dir) {
+        return []
+    }
+    let entries = try {
+        std.sys.Fs.list(mods_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail .BundleIo { path: mods_dir.clone(), message: "failed to list mods directory" },
+    }
+    let order: Vec<u64> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        std.text.cmp(entries[a].name, entries[b].name)
+    }
+
+    let loaded: Vec<LoadedModBundle> = []
+    for i in 0..order.len() {
+        let entry = entries[order[i]]
+        let full = std.path.join(mods_dir, entry.name)
+        match entry.kind {
+            .Dir => {
+                let has_manifest = fs_exists(std.path.join(full, "mod.toml"))
+                if entry.name.ends_with(".xbmod") || has_manifest {
+                    loaded.push(load_mod_bundle_dir(full)?)
+                }
+            },
+            .File if entry.name.ends_with(".xbmod") => {
+                loaded.push(load_mod_bundle_archive(full, cache_dir)?)
+            },
+            _ => (),
+        }
+    }
+
+    if loaded.len() <= 1u64 {
+        return loaded
+    }
+
+    let manifests: Vec<ModManifest> = Vec.with_capacity(loaded.len())
+    for i in 0..loaded.len() {
+        manifests.push(ModManifest.clone_deep(loaded[i].manifest))
+    }
+    let load_order = resolve_load_order(manifests.view_of())?
+    let sorted: Vec<LoadedModBundle> = Vec.with_capacity(load_order.len())
+    for i in 0..load_order.len() {
+        let b = loaded[load_order[i]]
+        let assets_copy: Vec<PackAssetFile> = Vec.with_capacity(b.assets.len())
+        for j in 0..b.assets.len() {
+            assets_copy.push(PackAssetFile {
+                path: xb_api.own_str(b.assets[j].path),
+                data: xb_api.own_bytes(b.assets[j].data.view_of()),
+            })
+        }
+        let data_copy: Vec<PackAssetFile> = Vec.with_capacity(b.data_files.len())
+        for j in 0..b.data_files.len() {
+            data_copy.push(PackAssetFile {
+                path: xb_api.own_str(b.data_files[j].path),
+                data: xb_api.own_bytes(b.data_files[j].data.view_of()),
+            })
+        }
+        sorted.push(LoadedModBundle {
+            manifest: ModManifest.clone_deep(b.manifest),
+            bundle_path: xb_api.own_str(b.bundle_path),
+            dylib_path: xb_api.own_str(b.dylib_path),
+            assets: assets_copy,
+            data_files: data_copy,
+        })
+    }
+    sorted
+}

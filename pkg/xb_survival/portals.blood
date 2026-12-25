@@ -1,0 +1,698 @@
+/// Nether & End portal frame validation, 8:1 coordinate linking, auto-build fallback,
+/// warmup/cooldown tracking, and End obsidian platform/exit helpers.
+/// Zero host capabilities (`caps: []`).
+namespace xb_survival
+
+pub const NETHER_PORTAL_MIN_WIDTH: i32 = 2
+pub const NETHER_PORTAL_MAX_WIDTH: i32 = 21
+pub const NETHER_PORTAL_MIN_HEIGHT: i32 = 3
+pub const NETHER_PORTAL_MAX_HEIGHT: i32 = 21
+
+pub const NETHER_PORTAL_SEARCH_RADIUS_OVERWORLD: i32 = 128
+pub const NETHER_PORTAL_SEARCH_RADIUS_NETHER: i32 = 16
+
+pub const PORTAL_WARMUP_SURVIVAL_TICKS: u32 = 80u32
+pub const PORTAL_WARMUP_CREATIVE_TICKS: u32 = 0u32
+pub const PORTAL_COOLDOWN_TICKS: u32 = 300u32
+
+pub const END_PLATFORM_X: i32 = 100
+pub const END_PLATFORM_Y: i32 = 49
+pub const END_PLATFORM_Z: i32 = 0
+
+pub const DEFAULT_FALLBACK_MIN_Y: i32 = -64
+pub const DEFAULT_FALLBACK_SECTIONS: u64 = 24
+
+/// Survival dimension discriminant matching vanilla Overworld, Nether, and The End.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SurvivalDim {
+    Overworld
+    Nether
+    TheEnd
+}
+
+/// Horizontal orientation axis of a Nether portal frame.
+@derive(Copy, Eq, Show)
+pub enum PortalAxis {
+    X
+    Z
+}
+
+/// Validated rectangular Nether portal interior (`2..=21` wide x `3..=21` tall).
+@derive(Copy, Eq, Show)
+pub struct NetherPortalFrame {
+    pub bottom_left: xb_math.BlockPos,
+    pub axis: PortalAxis,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Resolved landing target after portal search/creation or End exit transfer.
+@derive(Copy, Eq, Show)
+pub struct PortalDestination {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub created_new: bool,
+    pub axis: PortalAxis,
+}
+
+/// Per-entity portal warmup and post-transfer cooldown state.
+@derive(Copy, Eq, Show)
+pub struct PortalEntityState {
+    pub warmup_ticks: u32,
+    pub cooldown_ticks: u32,
+}
+
+/// Result of advancing an entity's portal tracker by one tick.
+@derive(Copy, Eq, Show)
+pub enum PortalTickOutcome {
+    Idle
+    WarmingUp(u32)
+    Cooldown(u32)
+    TransferReady
+}
+
+/// Entity portal occupancy and game-mode state for one tick.
+@derive(Copy, Eq, Show)
+pub enum PortalTickInput {
+    Outside
+    SurvivalInside
+    CreativeInside
+    NonPlayerInside
+}
+
+/// Tracks portal warmup (80t survival / 0t creative) and post-transfer cooldown (300t).
+pub struct PortalTracker {
+    entities: Map<u32, PortalEntityState>,
+}
+
+pub fn PortalTracker.new() -> PortalTracker {
+    PortalTracker { entities: Map.new() }
+}
+
+pub fn PortalTracker.state_of(t: PortalTracker, entity_id: u32) -> PortalEntityState {
+    t.entities.lookup(entity_id) ?? PortalEntityState { warmup_ticks: 0u32, cooldown_ticks: 0u32 }
+}
+
+pub fn PortalTracker.cooldown_remaining(t: PortalTracker, entity_id: u32) -> u32 {
+    t.state_of(entity_id).cooldown_ticks
+}
+
+pub fn PortalTracker.warmup_progress(t: PortalTracker, entity_id: u32) -> u32 {
+    t.state_of(entity_id).warmup_ticks
+}
+
+pub fn PortalTracker.reset_entity(mut t: PortalTracker, entity_id: u32) {
+    let _ = t.entities.remove(entity_id)
+}
+
+/// Explicitly starts the 300-tick post-transfer cooldown for an entity.
+pub fn PortalTracker.apply_cooldown(mut t: PortalTracker, entity_id: u32) {
+    t.entities.insert(entity_id, PortalEntityState { warmup_ticks: 0u32, cooldown_ticks: PORTAL_COOLDOWN_TICKS })
+}
+
+/// Advances one entity's portal warmup/cooldown state by one server tick.
+pub fn PortalTracker.tick_entity(
+    mut t: PortalTracker,
+    entity_id: u32,
+    input: PortalTickInput,
+) -> PortalTickOutcome {
+    let st = t.state_of(entity_id)
+    if st.cooldown_ticks > 0u32 {
+        let next_cd = st.cooldown_ticks - 1u32
+        t.entities.insert(entity_id, PortalEntityState { warmup_ticks: 0u32, cooldown_ticks: next_cd })
+        return .Cooldown(next_cd)
+    }
+    match input {
+        .Outside => {
+            if st.warmup_ticks > 0u32 {
+                t.entities.insert(entity_id, PortalEntityState { warmup_ticks: 0u32, cooldown_ticks: 0u32 })
+            }
+            .Idle
+        },
+        .CreativeInside | .NonPlayerInside => {
+            t.entities.insert(entity_id, PortalEntityState { warmup_ticks: 0u32, cooldown_ticks: PORTAL_COOLDOWN_TICKS })
+            .TransferReady
+        },
+        .SurvivalInside => {
+            let next_warmup = st.warmup_ticks + 1u32
+            if next_warmup >= PORTAL_WARMUP_SURVIVAL_TICKS {
+                t.entities.insert(entity_id, PortalEntityState { warmup_ticks: 0u32, cooldown_ticks: PORTAL_COOLDOWN_TICKS })
+                .TransferReady
+            } else {
+                t.entities.insert(entity_id, PortalEntityState { warmup_ticks: next_warmup, cooldown_ticks: 0u32 })
+                .WarmingUp(next_warmup)
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nether Portal Frame Detection & Ignition
+// ---------------------------------------------------------------------------
+
+priv fn axis_steps(axis: PortalAxis) -> (i32, i32) {
+    match axis {
+        .X => (1, 0),
+        .Z => (0, 1),
+    }
+}
+
+priv fn detect_frame_along_axis(
+    world: xb_world_core.WorldMap,
+    interior_pos: xb_math.BlockPos,
+    axis: PortalAxis,
+    obsidian_id: u32,
+    air_id: u32,
+) -> Option<NetherPortalFrame> {
+    if world.get_block(interior_pos) != air_id {
+        return .None
+    }
+    let (dx, dz) = axis_steps(axis)
+
+    // Walk down to bottom interior block (bounded by max height + 1).
+    let base_y = interior_pos.y
+    let down_steps: i32 = 0
+    while down_steps < NETHER_PORTAL_MAX_HEIGHT {
+        let below = xb_math.BlockPos.new(interior_pos.x, base_y - 1, interior_pos.z)
+        let st = world.get_block(below)
+        if st == air_id {
+            base_y -= 1
+            down_steps += 1
+        } else {
+            break
+        }
+    }
+    if world.get_block(xb_math.BlockPos.new(interior_pos.x, base_y - 1, interior_pos.z)) != obsidian_id {
+        return .None
+    }
+
+    // Walk left along axis to find bottom-left interior cell.
+    let start_x = interior_pos.x
+    let start_z = interior_pos.z
+    let left_steps: i32 = 0
+    while left_steps < NETHER_PORTAL_MAX_WIDTH {
+        let left_pos = xb_math.BlockPos.new(start_x - dx, base_y, start_z - dz)
+        if world.get_block(left_pos) == air_id {
+            start_x -= dx
+            start_z -= dz
+            left_steps += 1
+        } else {
+            break
+        }
+    }
+    if world.get_block(xb_math.BlockPos.new(start_x - dx, base_y, start_z - dz)) != obsidian_id {
+        return .None
+    }
+
+    // Measure interior width along +axis.
+    let width: i32 = 0
+    while width <= NETHER_PORTAL_MAX_WIDTH {
+        let p = xb_math.BlockPos.new(start_x + dx * width, base_y, start_z + dz * width)
+        if world.get_block(p) == air_id {
+            width += 1
+        } else {
+            break
+        }
+    }
+    if width < NETHER_PORTAL_MIN_WIDTH || width > NETHER_PORTAL_MAX_WIDTH {
+        return .None
+    }
+    if world.get_block(xb_math.BlockPos.new(start_x + dx * width, base_y, start_z + dz * width)) != obsidian_id {
+        return .None
+    }
+
+    // Verify bottom obsidian row beneath full interior span.
+    for i in 0..width {
+        let floor_p = xb_math.BlockPos.new(start_x + dx * i, base_y - 1, start_z + dz * i)
+        if world.get_block(floor_p) != obsidian_id {
+            return .None
+        }
+    }
+
+    // Walk upward verifying side pillars and all-air interior.
+    let height: i32 = 0
+    while height <= NETHER_PORTAL_MAX_HEIGHT {
+        let y = base_y + height
+        let left_wall = xb_math.BlockPos.new(start_x - dx, y, start_z - dz)
+        let right_wall = xb_math.BlockPos.new(start_x + dx * width, y, start_z + dz * width)
+        if world.get_block(left_wall) != obsidian_id || world.get_block(right_wall) != obsidian_id {
+            break
+        }
+        let row_air = for i in 0..width {
+            let cell = xb_math.BlockPos.new(start_x + dx * i, y, start_z + dz * i)
+            if world.get_block(cell) != air_id {
+                break false
+            }
+        } else {
+            true
+        }
+        if !row_air {
+            break
+        }
+        height += 1
+    }
+    if height < NETHER_PORTAL_MIN_HEIGHT || height > NETHER_PORTAL_MAX_HEIGHT {
+        return .None
+    }
+
+    // Verify top obsidian lintel (corners are ignored, matching vanilla).
+    for i in 0..width {
+        let top_p = xb_math.BlockPos.new(start_x + dx * i, base_y + height, start_z + dz * i)
+        if world.get_block(top_p) != obsidian_id {
+            return .None
+        }
+    }
+
+    .Some(NetherPortalFrame {
+        bottom_left: xb_math.BlockPos.new(start_x, base_y, start_z),
+        axis,
+        width,
+        height,
+    })
+}
+
+/// Validates a Nether portal obsidian frame surrounding `interior_pos` along X or Z axis.
+/// Supports vanilla interior sizes `2..=21` wide x `3..=21` tall (corners ignored).
+pub fn detect_nether_portal_frame(
+    world: xb_world_core.WorldMap,
+    interior_pos: xb_math.BlockPos,
+    obsidian_id: u32,
+    air_id: u32,
+) -> Option<NetherPortalFrame> {
+    if detect_frame_along_axis(world, interior_pos, PortalAxis.X, obsidian_id, air_id) is .Some(frame) {
+        return .Some(frame)
+    }
+    detect_frame_along_axis(world, interior_pos, PortalAxis.Z, obsidian_id, air_id)
+}
+
+/// `BaseFireBlock.onPlace`: fire placed inside an obsidian frame ignites it.
+/// Returns the number of portal blocks written (0 when `pos` is not inside a frame).
+pub fn ignite_portal_at_fire(
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    obsidian_id: u32,
+    air_id: u32,
+    fire_id: u32,
+    portal_id: u32,
+) -> u32 {
+    let saved = world.get_block(pos)
+    if saved == fire_id {
+        let _ = world.set_block(pos, air_id)
+    }
+    if detect_nether_portal_frame(world, pos, obsidian_id, air_id) is .Some(frame) {
+        return ignite_nether_portal(mut world, frame, portal_id)
+    }
+    if saved == fire_id {
+        let _ = world.set_block(pos, saved)
+    }
+    0u32
+}
+
+/// Fills every interior cell of a validated `NetherPortalFrame` with `portal_id`.
+/// Returns the number of portal blocks written.
+pub fn ignite_nether_portal(
+    mut world: xb_world_core.WorldMap,
+    frame: NetherPortalFrame,
+    portal_id: u32,
+) -> u32 {
+    let (dx, dz) = axis_steps(frame.axis)
+    let placed: u32 = 0u32
+    for row in 0..frame.height {
+        for col in 0..frame.width {
+            let p = xb_math.BlockPos.new(
+                frame.bottom_left.x + dx * col,
+                frame.bottom_left.y + row,
+                frame.bottom_left.z + dz * col,
+            )
+            let _ = world.set_block(p, portal_id)
+            placed += 1u32
+        }
+    }
+    placed
+}
+
+// ---------------------------------------------------------------------------
+// Exact 8:1 Coordinate Scaling & Linking
+// ---------------------------------------------------------------------------
+
+/// Scales `(x, z)` between Overworld and Nether (8:1) and clamps strictly inside `border` at `tick`.
+pub fn scale_nether_coords_at_tick(
+    x: f64,
+    z: f64,
+    from: SurvivalDim,
+    to: SurvivalDim,
+    border: xb_rules.WorldBorder,
+    tick: u64,
+) -> (f64, f64) {
+    let (sx, sz) = match (from, to) {
+        (.Overworld, .Nether) => (x / 8.0, z / 8.0),
+        (.Nether, .Overworld) => (x * 8.0, z * 8.0),
+        _ => (x, z),
+    }
+    let size = border.current_size(tick)
+    let half = size * 0.5
+    let margin = if half > 1.0 { 1.0 } else { 0.0 }
+    let min_x = border.center_x - half + margin
+    let max_x = border.center_x + half - margin
+    let min_z = border.center_z - half + margin
+    let max_z = border.center_z + half - margin
+    (xb_math.clamp_finite_f64(sx, min_x, max_x), xb_math.clamp_finite_f64(sz, min_z, max_z))
+}
+
+/// Scales `(x, z)` between Overworld and Nether (8:1) and clamps strictly inside `border`.
+pub fn scale_nether_coords(
+    x: f64,
+    z: f64,
+    from: SurvivalDim,
+    to: SurvivalDim,
+    border: xb_rules.WorldBorder,
+) -> (f64, f64) {
+    scale_nether_coords_at_tick(x, z, from, to, border, 0u64)
+}
+
+priv fn world_bounds_hint(world: xb_world_core.WorldMap) -> (i32, u64) {
+    let keys = world.chunks.keys_view()
+    if keys.len() > 0 {
+        if world.chunks.get_view(keys[0]) is .Some(col) {
+            return (col.min_y, col.sections.len())
+        }
+    }
+    (DEFAULT_FALLBACK_MIN_Y, DEFAULT_FALLBACK_SECTIONS)
+}
+
+priv fn ensure_chunk_loaded(
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    min_y: i32,
+    section_count: u64,
+) {
+    let _ = world.get_or_generate_void(pos.chunk_pos(), min_y, section_count, 0u32)
+}
+
+priv fn detect_portal_axis_at(world: xb_world_core.WorldMap, pos: xb_math.BlockPos, portal_id: u32) -> PortalAxis {
+    if world.get_block(pos.offset(1, 0, 0)) == portal_id || world.get_block(pos.offset(-1, 0, 0)) == portal_id {
+        PortalAxis.X
+    } else if world.get_block(pos.offset(0, 0, 1)) == portal_id || world.get_block(pos.offset(0, 0, -1)) == portal_id {
+        PortalAxis.Z
+    } else {
+        PortalAxis.X
+    }
+}
+
+priv fn set_block_if_not_bedrock(
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    state_id: u32,
+    bedrock_id: Option<u32>,
+) {
+    if bedrock_id is .Some(bid) {
+        if world.get_block(pos) == bid {
+            return
+        }
+    }
+    let _ = world.set_block(pos, state_id)
+}
+
+/// Searches loaded chunks intersecting `[target ± search_radius]` horizontally for the closest
+/// existing `portal_id` block by Euclidean distance. If none is found, builds a vanilla 4x5
+/// obsidian portal frame (2x3 portal interior) with a full 4x3 landing ledge, refusing to
+/// overwrite `bedrock_id` when supplied.
+pub fn find_or_create_nether_portal_with_bedrock(
+    mut dest_world: xb_world_core.WorldMap,
+    target_x: i32,
+    target_y: i32,
+    target_z: i32,
+    search_radius: i32,
+    obsidian_id: u32,
+    portal_id: u32,
+    air_id: u32,
+    bedrock_id: Option<u32>,
+) -> PortalDestination {
+    let r = if search_radius < 0 { 0 } else { search_radius }
+    let min_x = target_x.to_i64() - r.to_i64()
+    let max_x = target_x.to_i64() + r.to_i64()
+    let min_z = target_z.to_i64() - r.to_i64()
+    let max_z = target_z.to_i64() + r.to_i64()
+
+    let cmin_x = (min_x >> 4).to_i32()
+    let cmax_x = (max_x >> 4).to_i32()
+    let cmin_z = (min_z >> 4).to_i32()
+    let cmax_z = (max_z >> 4).to_i32()
+
+    let found = false
+    let best_x = target_x
+    let best_y = target_y
+    let best_z = target_z
+    let best_dist_sq: i64 = std.i64.MAX
+
+    loop (cx: i32 = cmin_x) {
+        if cx > cmax_x {
+            break
+        }
+        loop (cz: i32 = cmin_z) {
+            if cz > cmax_z {
+                break
+            }
+            let cpos = xb_math.ChunkPos.new(cx, cz)
+            if dest_world.chunks.get_view(cpos.pack_long()) is .Some(col) {
+                let cx0 = cpos.min_block_x().to_i64()
+                let cz0 = cpos.min_block_z().to_i64()
+                for si in 0..col.sections.len() {
+                    let sec = col.sections[si]
+                    if sec.has_only_air() {
+                        continue
+                    }
+                    let base_sy = col.min_y + (si.to_i32() * 16)
+                    for ly in 0..16 {
+                        let wy = base_sy + ly.to_i32()
+                        for lz in 0..16 {
+                            let wz = cz0 + lz.to_i64()
+                            if wz < min_z || wz > max_z {
+                                continue
+                            }
+                            for lx in 0..16 {
+                                let wx = cx0 + lx.to_i64()
+                                if wx < min_x || wx > max_x {
+                                    continue
+                                }
+                                if sec.get_block(lx, ly, lz) == portal_id {
+                                    let dx = wx - target_x.to_i64()
+                                    let dy = wy.to_i64() - target_y.to_i64()
+                                    let dz = wz - target_z.to_i64()
+                                    let dsq = dx * dx + dy * dy + dz * dz
+                                    if !found || dsq < best_dist_sq || (dsq == best_dist_sq && wy < best_y) {
+                                        found = true
+                                        best_dist_sq = dsq
+                                        best_x = wx.to_i32()
+                                        best_y = wy
+                                        best_z = wz.to_i32()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue(cz + 1)
+        }
+        continue(cx + 1)
+    }
+
+    if found {
+        let axis = detect_portal_axis_at(dest_world, xb_math.BlockPos.new(best_x, best_y, best_z), portal_id)
+        return PortalDestination {
+            x: best_x,
+            y: best_y,
+            z: best_z,
+            created_new: false,
+            axis,
+        }
+    }
+
+    // Build vanilla 4x5 obsidian portal (2x3 portal interior) along X axis.
+    let (min_y, sec_count) = world_bounds_hint(dest_world)
+    let world_max_y = min_y + (sec_count.to_i32() * 16) - 1
+    let floor_y = xb_math.clamp_i32(target_y - 1, min_y + 1, world_max_y - 5)
+
+    // Ensure full 4-wide x 3-deep safe landing platform (including corners) & air clearance.
+    for px_i in 0..4 {
+        let px = px_i.to_i32() - 1
+        for pz_i in 0..3 {
+            let pz = pz_i.to_i32() - 1
+            let p = xb_math.BlockPos.new(target_x + px, floor_y, target_z + pz)
+            ensure_chunk_loaded(mut dest_world, p, min_y, sec_count)
+            set_block_if_not_bedrock(mut dest_world, p, obsidian_id, bedrock_id)
+            for py in 1..=3 {
+                let clear_p = xb_math.BlockPos.new(target_x + px, floor_y + py.to_i32(), target_z + pz)
+                set_block_if_not_bedrock(mut dest_world, clear_p, air_id, bedrock_id)
+            }
+        }
+    }
+
+    // Frame sides & top lintel (`x = target_x - 1..=target_x + 2`, `y = floor_y..=floor_y + 4`).
+    for py in 0..=4 {
+        let y = floor_y + py.to_i32()
+        let left_p = xb_math.BlockPos.new(target_x - 1, y, target_z)
+        let right_p = xb_math.BlockPos.new(target_x + 2, y, target_z)
+        ensure_chunk_loaded(mut dest_world, left_p, min_y, sec_count)
+        ensure_chunk_loaded(mut dest_world, right_p, min_y, sec_count)
+        set_block_if_not_bedrock(mut dest_world, left_p, obsidian_id, bedrock_id)
+        set_block_if_not_bedrock(mut dest_world, right_p, obsidian_id, bedrock_id)
+    }
+    for px in 0..=1 {
+        let pxi = px.to_i32()
+        let bot_p = xb_math.BlockPos.new(target_x + pxi, floor_y, target_z)
+        let top_p = xb_math.BlockPos.new(target_x + pxi, floor_y + 4, target_z)
+        set_block_if_not_bedrock(mut dest_world, bot_p, obsidian_id, bedrock_id)
+        set_block_if_not_bedrock(mut dest_world, top_p, obsidian_id, bedrock_id)
+    }
+
+    // Interior 2x3 portal blocks.
+    for py in 1..=3 {
+        for px in 0..=1 {
+            let inner = xb_math.BlockPos.new(target_x + px.to_i32(), floor_y + py.to_i32(), target_z)
+            set_block_if_not_bedrock(mut dest_world, inner, portal_id, bedrock_id)
+        }
+    }
+
+    PortalDestination {
+        x: target_x,
+        y: floor_y + 1,
+        z: target_z,
+        created_new: true,
+        axis: PortalAxis.X,
+    }
+}
+
+/// Searches loaded chunks intersecting `[target ± search_radius]` horizontally for the closest
+/// existing `portal_id` block by Euclidean distance, or builds a fallback 4x5 obsidian portal.
+pub fn find_or_create_nether_portal(
+    mut dest_world: xb_world_core.WorldMap,
+    target_x: i32,
+    target_y: i32,
+    target_z: i32,
+    search_radius: i32,
+    obsidian_id: u32,
+    portal_id: u32,
+    air_id: u32,
+) -> PortalDestination {
+    find_or_create_nether_portal_with_bedrock(
+        mut dest_world,
+        target_x,
+        target_y,
+        target_z,
+        search_radius,
+        obsidian_id,
+        portal_id,
+        air_id,
+        .None,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// End Portal Activation, Obsidian Platform & Exit Fountain
+// ---------------------------------------------------------------------------
+
+/// Checks all 12 `end_portal_frame` blocks surrounding `center` (3x3 interior at `center.y`).
+/// If all 12 frames hold an eye (`state == end_frame_eye_id && state != end_frame_id`), fills
+/// the 3x3 interior with `end_portal_id` and returns `true`.
+pub fn detect_end_portal_activation(
+    mut world: xb_world_core.WorldMap,
+    center: xb_math.BlockPos,
+    end_frame_id: u32,
+    end_frame_eye_id: u32,
+    end_portal_id: u32,
+) -> bool {
+    for d_i in 0..3 {
+        let d = d_i.to_i32() - 1
+        let north = xb_math.BlockPos.new(center.x + d, center.y, center.z - 2)
+        let south = xb_math.BlockPos.new(center.x + d, center.y, center.z + 2)
+        let west = xb_math.BlockPos.new(center.x - 2, center.y, center.z + d)
+        let east = xb_math.BlockPos.new(center.x + 2, center.y, center.z + d)
+
+        let sn = world.get_block(north)
+        let ss = world.get_block(south)
+        let sw = world.get_block(west)
+        let se = world.get_block(east)
+        if sn == end_frame_id || sn != end_frame_eye_id {
+            return false
+        }
+        if ss == end_frame_id || ss != end_frame_eye_id {
+            return false
+        }
+        if sw == end_frame_id || sw != end_frame_eye_id {
+            return false
+        }
+        if se == end_frame_id || se != end_frame_eye_id {
+            return false
+        }
+    }
+
+    for dx_i in 0..3 {
+        let dx = dx_i.to_i32() - 1
+        for dz_i in 0..3 {
+            let dz = dz_i.to_i32() - 1
+            let cell = xb_math.BlockPos.new(center.x + dx, center.y, center.z + dz)
+            let _ = world.set_block(cell, end_portal_id)
+        }
+    }
+    true
+}
+
+/// Builds the vanilla End arrival obsidian platform at `(100, 49, 0)` with explicit
+/// `(min_y, section_count)` bounds when creating missing End chunks.
+pub fn build_end_obsidian_platform_in_bounds(
+    mut end_world: xb_world_core.WorldMap,
+    obsidian_id: u32,
+    air_id: u32,
+    min_y: i32,
+    section_count: u64,
+) -> xb_math.BlockPos {
+    for dx_i in 0..5 {
+        let dx = dx_i.to_i32() - 2
+        for dz_i in 0..5 {
+            let dz = dz_i.to_i32() - 2
+            let floor_pos = xb_math.BlockPos.new(END_PLATFORM_X + dx, END_PLATFORM_Y - 1, END_PLATFORM_Z + dz)
+            ensure_chunk_loaded(mut end_world, floor_pos, min_y, section_count)
+            let _ = end_world.set_block(floor_pos, obsidian_id)
+            for dy in 0..=2 {
+                let clear_pos = xb_math.BlockPos.new(END_PLATFORM_X + dx, END_PLATFORM_Y + dy.to_i32(), END_PLATFORM_Z + dz)
+                let _ = end_world.set_block(clear_pos, air_id)
+            }
+        }
+    }
+    xb_math.BlockPos.new(END_PLATFORM_X, END_PLATFORM_Y, END_PLATFORM_Z)
+}
+
+/// Builds the vanilla End arrival obsidian platform at `(100, 49, 0)`:
+/// a 5x5 obsidian floor at `Y = 48` and a 3-block-tall air clearing at `Y = 49..=51`.
+/// Uses explicit End bounds `(0, 16)` when `end_world` has no loaded chunks.
+pub fn build_end_obsidian_platform(
+    mut end_world: xb_world_core.WorldMap,
+    obsidian_id: u32,
+    air_id: u32,
+) -> xb_math.BlockPos {
+    let keys = end_world.chunks.keys_view()
+    let (min_y, sec_count): (i32, u64) = if keys.len() > 0 {
+        world_bounds_hint(end_world)
+    } else {
+        (0, 16)
+    }
+    build_end_obsidian_platform_in_bounds(mut end_world, obsidian_id, air_id, min_y, sec_count)
+}
+
+/// Computes the Overworld destination when exiting through The End fountain portal.
+pub fn end_exit_destination(
+    overworld_spawn: xb_math.BlockPos,
+    player_bed_spawn: Option<xb_math.BlockPos>,
+) -> PortalDestination {
+    let target = player_bed_spawn ?? overworld_spawn
+    PortalDestination {
+        x: target.x,
+        y: target.y,
+        z: target.z,
+        created_new: false,
+        axis: PortalAxis.X,
+    }
+}

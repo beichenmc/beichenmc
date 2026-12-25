@@ -1,0 +1,261 @@
+/// Headless CLI entry point for `xb_seedmap`: renders deterministic biome/heightmap
+/// maps (PNG/PPM/JSON) with optional slime-chunk overlays and structure markers.
+namespace xb_seedmap
+
+priv fn usage_text() -> str {
+    "xb_seedmap — Pure-Blood Minecraft 26.4 Seed Map Generator\n\nUSAGE:\n  xb_seedmap --seed <i64|text> --radius <chunks> --out <dir> [OPTIONS]\n\nOPTIONS:\n  --seed <i64|text>                World seed (numeric i64 or text hashed via Java UTF-16 hash)\n  --vanilla-data <dir>             Optional vanilla-data directory validated via WorldgenDataLoader\n  --radius <chunks>                Half-width in chunks around center (default: 8, max: 256)\n  --out <dir>                      Output directory (created if missing)\n  --format <png|ppm|json>          Output map format (default: png)\n  --dimension <overworld|nether|end> Dimension (default: overworld)\n  --center-x <cx>                  Center chunk X (default: 0)\n  --center-z <cz>                  Center chunk Z (default: 0)\n  --tile-size <chunks>             Tile width in chunks for parallel sampling (default: 8)\n  --scale <px_per_chunk>           Pixels per chunk, 1..=16 (default: 4)\n  --threads <N>                    Worker threads: 0=pool auto, 1=seq, N=bounded (default: 0)\n  --structures                     Predict structures and write structures.json + map markers\n  --slime                          Draw green slime-chunk overlay on PNG/PPM maps\n  -h, --help                       Show this help text\n"
+}
+
+priv fn parse_i32_arg(flag: str, val: str) -> i32 fails { SeedmapError } {
+    let v = try {
+        std.num.parse_i64(val.trim())?
+    } catch {
+        std.Malformed { .. } => fail SeedmapError.InvalidArgs("invalid integer for $flag: $val"),
+        std.Overflow { .. } => fail SeedmapError.InvalidArgs("overflow for $flag: $val"),
+    }
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+        fail SeedmapError.InvalidArgs("$flag value out of i32 range: $val")
+    }
+    v.to_i32()
+}
+
+priv fn parse_u64_arg(flag: str, val: str) -> u64 fails { SeedmapError } {
+    try {
+        std.num.parse_u64(val.trim())?
+    } catch {
+        std.Malformed { .. } => fail SeedmapError.InvalidArgs("invalid unsigned integer for $flag: $val"),
+        std.Overflow { .. } => fail SeedmapError.InvalidArgs("overflow for $flag: $val"),
+    }
+}
+
+priv fn require_value(args: [str], idx: u64, flag: str) -> str fails { SeedmapError } {
+    if idx >= args.len() {
+        fail SeedmapError.InvalidArgs("missing value for $flag")
+    }
+    args[idx].clone()
+}
+
+/// Parses CLI arguments (excluding argv[0]) into `SeedmapConfig`. Returns `.None` for `--help`.
+pub fn parse_cli_args(args: [str]) -> Option<SeedmapConfig> fails { SeedmapError } {
+    if args.is_empty() {
+        return .None
+    }
+    let seed_opt: Option<i64> = .None
+    let seed_raw = ""
+    let vanilla_data: Option<str> = .None
+    let out_opt: Option<str> = .None
+    let radius: i32 = 8
+    let center_x: i32 = 0
+    let center_z: i32 = 0
+    let dim = xb_worldgen.DimensionKind.Overworld
+    let format = OutputFormat.Png
+    let include_structures = false
+    let show_slime = false
+    let threads: u64 = 0u64
+    let tile_size: i32 = 8
+    let scale: i32 = 4
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" || arg == "help" {
+            return .None
+        } else if arg == "--seed" {
+            i += 1
+            let v = require_value(args, i, "--seed")?
+            seed_raw = v.clone()
+            seed_opt = .Some(parse_seed(v)?)
+        } else if arg == "--vanilla-data" {
+            i += 1
+            vanilla_data = .Some(require_value(args, i, "--vanilla-data")?)
+        } else if arg == "--radius" {
+            i += 1
+            radius = parse_i32_arg("--radius", require_value(args, i, "--radius")?)?
+        } else if arg == "--out" {
+            i += 1
+            out_opt = .Some(require_value(args, i, "--out")?)
+        } else if arg == "--format" {
+            i += 1
+            let v = require_value(args, i, "--format")?
+            let .Some(fmt) = OutputFormat.parse(v) else {
+                fail SeedmapError.InvalidArgs("unknown --format '$v' (expected png, ppm, or json)")
+            }
+            format = fmt
+        } else if arg == "--dimension" {
+            i += 1
+            let v = require_value(args, i, "--dimension")?
+            let .Some(d) = parse_dimension(v) else {
+                fail SeedmapError.InvalidArgs("unknown --dimension '$v' (expected overworld, nether, or end)")
+            }
+            dim = d
+        } else if arg == "--center-x" {
+            i += 1
+            center_x = parse_i32_arg("--center-x", require_value(args, i, "--center-x")?)?
+        } else if arg == "--center-z" {
+            i += 1
+            center_z = parse_i32_arg("--center-z", require_value(args, i, "--center-z")?)?
+        } else if arg == "--tile-size" {
+            i += 1
+            tile_size = parse_i32_arg("--tile-size", require_value(args, i, "--tile-size")?)?
+        } else if arg == "--scale" {
+            i += 1
+            scale = parse_i32_arg("--scale", require_value(args, i, "--scale")?)?
+        } else if arg == "--threads" {
+            i += 1
+            threads = parse_u64_arg("--threads", require_value(args, i, "--threads")?)?
+        } else if arg == "--structures" {
+            include_structures = true
+        } else if arg == "--slime" {
+            show_slime = true
+        } else {
+            fail SeedmapError.InvalidArgs("unknown flag '$arg'")
+        }
+        i += 1
+    }
+
+    let .Some(seed) = seed_opt else {
+        fail SeedmapError.InvalidArgs("--seed is required")
+    }
+    let .Some(out_dir) = out_opt else {
+        fail SeedmapError.InvalidArgs("--out is required")
+    }
+    if out_dir.trim().is_empty() {
+        fail SeedmapError.InvalidArgs("--out must not be empty")
+    }
+    if radius < 0 || radius > 256 {
+        fail SeedmapError.InvalidArgs("--radius must be in 0..=256")
+    }
+    if tile_size <= 0 {
+        fail SeedmapError.InvalidArgs("--tile-size must be >= 1")
+    }
+    if scale <= 0 || scale > 16 {
+        fail SeedmapError.InvalidArgs("--scale must be in 1..=16")
+    }
+
+    .Some(SeedmapConfig {
+        seed,
+        seed_raw,
+        vanilla_data_dir: vanilla_data,
+        radius,
+        center_x,
+        center_z,
+        dim,
+        format,
+        include_structures,
+        show_slime,
+        threads,
+        tile_size,
+        scale,
+        out_dir,
+    })
+}
+
+priv fn write_bytes_checked(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { SeedmapError } {
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail SeedmapError.Io("failed to write $path"),
+    }
+}
+
+priv fn write_text_checked(path: str, text: str) needs { std.sys.Fs } fails { SeedmapError } {
+    try {
+        std.sys.write_text(path, text)?
+    } catch {
+        std.sys.IoError { .. } => fail SeedmapError.Io("failed to write $path"),
+    }
+}
+
+/// Runs the full seedmap pipeline and writes output artifacts to `cfg.out_dir`.
+/// Returns a concise JSON summary string.
+pub fn run_seedmap(cfg: SeedmapConfig) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { SeedmapError } {
+    let meta: Option<LoadedWorldgenMeta> = match cfg.vanilla_data_dir {
+        .Some(dir) => .Some(load_vanilla_data_meta(dir, cfg.dim)?),
+        .None => .None,
+    }
+
+    try {
+        std.sys.Fs.make_dir_all(cfg.out_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail SeedmapError.Io("failed to create output directory ${cfg.out_dir}"),
+    }
+
+    let data = sample_seedmap(cfg)?
+
+    let output_file = match cfg.format {
+        .Png => {
+            let rgb = render_rgb(data, RenderOptions { show_slime: cfg.show_slime, draw_structures: cfg.include_structures })
+            let png = encode_png_rgb(data.width, data.height, rgb.view_of())?
+            let path = std.path.join(cfg.out_dir, "seedmap.png")
+            write_bytes_checked(path, png)?
+            "seedmap.png"
+        },
+        .Ppm => {
+            let rgb = render_rgb(data, RenderOptions { show_slime: cfg.show_slime, draw_structures: cfg.include_structures })
+            let ppm = encode_ppm_p6(data.width, data.height, rgb.view_of())?
+            let path = std.path.join(cfg.out_dir, "seedmap.ppm")
+            write_bytes_checked(path, ppm)?
+            "seedmap.ppm"
+        },
+        .Json => {
+            let json = encode_seedmap_json(data)
+            let path = std.path.join(cfg.out_dir, "seedmap.json")
+            write_text_checked(path, json)?
+            "seedmap.json"
+        },
+    }
+
+    if cfg.include_structures {
+        let sjson = encode_structures_json(data.structures.view_of())
+        let spath = std.path.join(cfg.out_dir, "structures.json")
+        write_text_checked(spath, sjson)?
+    }
+
+    let manifest = encode_manifest_json(data, cfg, output_file, meta)
+    let mpath = std.path.join(cfg.out_dir, "manifest.json")
+    write_text_checked(mpath, manifest)?
+
+    "{\"ok\":true,\"seed\":${data.seed},\"dimension\":\"${dimension_name(data.dim)}\",\"format\":\"${cfg.format.as_str()}\",\"output\":\"$output_file\",\"width\":${data.width},\"height\":${data.height},\"slime_chunks\":${data.slime_chunks.len()},\"structures\":${data.structures.len()}}\n"
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let res: Result<Option<str>, SeedmapError> = try {
+        let cfg_opt = parse_cli_args(args)?
+        match cfg_opt {
+            .None => .Ok(.None),
+            .Some(cfg) => .Ok(.Some(run_seedmap(cfg)?)),
+        }
+    } catch {
+        err => .Err(err),
+    }
+
+    match res {
+        .Ok(.None) => {
+            try {
+                std.sys.Stdio.write_out(usage_text())?
+            } catch {
+                std.sys.IoError { .. } => { return 1u8 },
+            }
+            0u8
+        },
+        .Ok(.Some(summary)) => {
+            try {
+                std.sys.Stdio.write_out(summary)?
+            } catch {
+                std.sys.IoError { .. } => { return 1u8 },
+            }
+            0u8
+        },
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${std.text.show(err)}")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}

@@ -1,0 +1,398 @@
+/// Exact vanilla MC 26.4 `16x16x16` ray-cast explosion engine.
+/// Zero host capabilities (`caps: []`).
+namespace xb_survival
+
+pub const EXPLOSION_GRID_SIZE: i32 = 16
+pub const EXPLOSION_RAY_COUNT: u64 = 1352
+pub const EXPLOSION_STEP_SIZE: f64 = 0.3
+pub const EXPLOSION_AIR_DRAG: f32 = 0.225f32
+pub const EXPLOSION_RESIST_UNBREAKABLE_THRESHOLD: f32 = 100.0f32
+
+/// Specification for one explosion event (avoids consecutive boolean parameter traps).
+@derive(Copy, Show)
+pub struct ExplosionSpec {
+    pub center_x: f64,
+    pub center_y: f64,
+    pub center_z: f64,
+    pub power: f32,
+    pub source_entity_id: u32,
+    pub causes_fire: bool,
+    pub break_blocks: bool,
+    pub drop_all_blocks: bool,
+}
+
+/// One entity targeted for explosion exposure, damage, and knockback evaluation.
+@derive(Show)
+pub struct ExplosionEntityTarget {
+    pub entity_id: u32,
+    pub aabb: xb_math.Aabb,
+    pub eye_y: f64,
+    pub armor: xb_combat.ArmorProfile,
+}
+
+/// Computed damage, exposure, and knockback for one entity within `2 * power`.
+@derive(Copy, Show)
+pub struct ExplosionEntityHit {
+    pub entity_id: u32,
+    pub exposure: f32,
+    pub impact: f32,
+    pub raw_damage: f32,
+    pub mitigated_damage: f32,
+    pub knockback: xb_math.Vec3,
+    pub distance: f64,
+}
+
+/// One block destroyed by an explosion that rolled to drop an item.
+@derive(Show)
+pub struct ExplosionBlockDrop {
+    pub pos: xb_math.BlockPos,
+    pub state_id: u32,
+    pub item_name: str,
+}
+
+/// Full outcome of resolving an explosion against a world and target list.
+pub struct ExplosionResult {
+    pub affected_blocks: Vec<xb_math.BlockPos>,
+    pub broken_blocks: Vec<xb_math.BlockPos>,
+    pub broken_states: Vec<u32>,
+    pub drops: Vec<ExplosionBlockDrop>,
+    pub fires_placed: Vec<xb_math.BlockPos>,
+    pub entity_hits: Vec<ExplosionEntityHit>,
+    pub rng_out: xb_rng.LegacyRandom,
+}
+
+/// Vanilla blast resistance by canonical block kind.
+pub fn blast_resistance_for_kind(kind: xb_blocks.BlockKind) -> f32 {
+    match kind {
+        .Air | .Fire | .TallGrass | .Wheat | .Torch | .WallTorch | .Sapling => 0.0f32,
+        .Snow => 0.1f32,
+        .OakLeaves => 0.2f32,
+        .Dirt | .Sand | .RedSand | .ConcretePowder | .Ice | .Pane => 0.5f32,
+        .GrassBlock | .Farmland | .Gravel => 0.6f32,
+        .OakLog => 2.0f32,
+        .DiamondOre | .IronOre | .Door | .Fence | .Stairs | .Generic => 3.0f32,
+        .Stone | .Cobblestone | .CopperBlock | .ExposedCopper | .WeatheredCopper | .OxidizedCopper => 6.0f32,
+        .Water | .Lava => 100.0f32,
+        .Obsidian | .Anvil => 1200.0f32,
+        .Bedrock => 3600000.0f32,
+    }
+}
+
+/// Looks up blast resistance for a block `state_id`, treating all fluids as `100.0`.
+pub fn blast_resistance_for_state(
+    semantics: xb_blocks.BlockSemanticsTable,
+    fluids: xb_fluids.FluidTable,
+    state_id: u32,
+) -> f32 {
+    if fluids.is_fluid(state_id) {
+        return 100.0f32
+    }
+    semantics.meta(state_id).blast_resistance
+}
+
+/// Vanilla ray intensity attenuation caused by hitting a non-air block with given resistance.
+pub fn block_blast_attenuation(resistance: f32) -> f32 {
+    (resistance + 0.3f32) * 0.3f32
+}
+
+/// Mitigates raw explosion damage using `xb_combat.DamageKind.Explosion`.
+pub fn mitigate_explosion_damage(raw_damage: f32, armor: xb_combat.ArmorProfile) -> f32 {
+    xb_combat.mitigate_damage(raw_damage, xb_combat.DamageKind.Explosion, armor)
+}
+
+/// Computes vanilla raw explosion damage from `impact` and explosion `power`.
+pub fn explosion_raw_damage(impact: f32, power: f32) -> f32 {
+    let diameter = power * 2.0f32
+    ((impact * impact + impact) / 2.0f32) * 7.0f32 * diameter + 1.0f32
+}
+
+priv fn is_occlusion_blocker(
+    semantics: xb_blocks.BlockSemanticsTable,
+    fluids: xb_fluids.FluidTable,
+    state_id: u32,
+    air_id: u32,
+) -> bool {
+    if state_id == air_id || fluids.is_fluid(state_id) {
+        return false
+    }
+    let meta = semantics.meta(state_id)
+    meta.occludes || meta.solid_support
+}
+
+priv fn ray_unoccluded(
+    world: xb_world_core.WorldMap,
+    semantics: xb_blocks.BlockSemanticsTable,
+    fluids: xb_fluids.FluidTable,
+    origin: xb_math.Vec3,
+    target: xb_math.Vec3,
+    air_id: u32,
+) -> bool {
+    let delta = target.sub(origin)
+    let dist = delta.length()
+    if dist < 1.0e-5 {
+        return true
+    }
+    let step_len = 0.25
+    let steps = xb_math.ceil_f64(dist / step_len)
+    if steps <= 0 {
+        return true
+    }
+    let inv = 1.0 / steps.to_f64()
+    let sx = delta.x * inv
+    let sy = delta.y * inv
+    let sz = delta.z * inv
+    for i in 1..steps {
+        let px = origin.x + sx * i.to_f64()
+        let py = origin.y + sy * i.to_f64()
+        let pz = origin.z + sz * i.to_f64()
+        let bp = xb_math.BlockPos.new(xb_math.floor_f64(px), xb_math.floor_f64(py), xb_math.floor_f64(pz))
+        let st = world.get_block(bp)
+        if is_occlusion_blocker(semantics, fluids, st, air_id) {
+            return false
+        }
+    }
+    true
+}
+
+/// Vanilla multi-sample ray-cast exposure fraction in `[0.0, 1.0]` for an entity AABB.
+pub fn compute_entity_exposure(
+    world: xb_world_core.WorldMap,
+    semantics: xb_blocks.BlockSemanticsTable,
+    fluids: xb_fluids.FluidTable,
+    origin: xb_math.Vec3,
+    box: xb_math.Aabb,
+    air_id: u32,
+) -> f32 {
+    let size_x = box.max_x - box.min_x
+    let size_y = box.max_y - box.min_y
+    let size_z = box.max_z - box.min_z
+    let step_x = if size_x > 0.0 { 1.0 / (size_x * 2.0 + 1.0) } else { 1.0 }
+    let step_y = if size_y > 0.0 { 1.0 / (size_y * 2.0 + 1.0) } else { 1.0 }
+    let step_z = if size_z > 0.0 { 1.0 / (size_z * 2.0 + 1.0) } else { 1.0 }
+    let off_x = (1.0 - xb_math.floor_f64(1.0 / step_x).to_f64() * step_x) / 2.0
+    let off_z = (1.0 - xb_math.floor_f64(1.0 / step_z).to_f64() * step_z) / 2.0
+
+    let visible: u32 = 0u32
+    let total: u32 = 0u32
+
+    let fx: f64 = 0.0
+    while fx <= 1.0001 {
+        let fy: f64 = 0.0
+        while fy <= 1.0001 {
+            let fz: f64 = 0.0
+            while fz <= 1.0001 {
+                let px = xb_math.lerp(fx, box.min_x, box.max_x) + off_x
+                let py = xb_math.lerp(fy, box.min_y, box.max_y)
+                let pz = xb_math.lerp(fz, box.min_z, box.max_z) + off_z
+                let pt = xb_math.Vec3.new(px, py, pz)
+                if ray_unoccluded(world, semantics, fluids, origin, pt, air_id) {
+                    visible += 1u32
+                }
+                total += 1u32
+                fz += step_z
+            }
+            fy += step_y
+        }
+        fx += step_x
+    }
+
+    if total == 0u32 { 0.0f32 } else { visible.to_f32() / total.to_f32() }
+}
+
+priv fn is_finite_f64(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+priv fn is_finite_f32(x: f32) -> bool {
+    x == x && (x - x) == 0.0f32
+}
+
+/// Resolves an exact vanilla `16x16x16` boundary-ray explosion against `world` and `targets`.
+/// Applies block destruction, drop probability (`1.0` when `drop_all_blocks`, else `1.0 / power`),
+/// optional fire placement, entity exposure, damage, and knockback.
+pub fn resolve_explosion(
+    mut world: xb_world_core.WorldMap,
+    spec: ExplosionSpec,
+    semantics: xb_blocks.BlockSemanticsTable,
+    fluids: xb_fluids.FluidTable,
+    targets: [ExplosionEntityTarget],
+    fire_id: u32,
+    mut rng: xb_rng.LegacyRandom,
+) -> ExplosionResult {
+    if !is_finite_f64(spec.center_x) || !is_finite_f64(spec.center_y) || !is_finite_f64(spec.center_z)
+        || !is_finite_f32(spec.power) || spec.power <= 0.0f32
+    {
+        return ExplosionResult {
+            affected_blocks: [],
+            broken_blocks: [],
+            broken_states: [],
+            drops: [],
+            fires_placed: [],
+            entity_hits: [],
+            rng_out: rng,
+        }
+    }
+    let air_id = semantics.ids.air
+    let affected_map: Map<i64, xb_math.BlockPos> = Map.new()
+    let origin = xb_math.Vec3.new(spec.center_x, spec.center_y, spec.center_z)
+
+    if spec.power > 0.0f32 {
+        for gx in 0..EXPLOSION_GRID_SIZE {
+            for gy in 0..EXPLOSION_GRID_SIZE {
+                for gz in 0..EXPLOSION_GRID_SIZE {
+                    let on_edge = gx == 0 || gx == 15 || gy == 0 || gy == 15 || gz == 0 || gz == 15
+                    if !on_edge {
+                        continue
+                    }
+                    let dx = (gx.to_f64() / 15.0) * 2.0 - 1.0
+                    let dy = (gy.to_f64() / 15.0) * 2.0 - 1.0
+                    let dz = (gz.to_f64() / 15.0) * 2.0 - 1.0
+                    let len = (dx * dx + dy * dy + dz * dz).sqrt()
+                    if len <= 1.0e-9 {
+                        continue
+                    }
+                    let step_x = (dx / len) * EXPLOSION_STEP_SIZE
+                    let step_y = (dy / len) * EXPLOSION_STEP_SIZE
+                    let step_z = (dz / len) * EXPLOSION_STEP_SIZE
+
+                    let strength = spec.power * (0.7f32 + rng.next_float() * 0.6f32)
+                    let rx = spec.center_x
+                    let ry = spec.center_y
+                    let rz = spec.center_z
+
+                    while strength > 0.0f32 {
+                        let bp = xb_math.BlockPos.new(
+                            xb_math.floor_f64(rx),
+                            xb_math.floor_f64(ry),
+                            xb_math.floor_f64(rz),
+                        )
+                        let st = world.get_block(bp)
+                        if st != air_id {
+                            let resist = blast_resistance_for_state(semantics, fluids, st)
+                            strength -= block_blast_attenuation(resist)
+                        }
+                        // Reached air counts too: it can catch fire.
+                        if strength > 0.0f32 {
+                            affected_map.insert(bp.pack_long(), bp)
+                        }
+                        rx += step_x
+                        ry += step_y
+                        rz += step_z
+                        strength -= EXPLOSION_AIR_DRAG
+                    }
+                }
+            }
+        }
+    }
+
+    // Evaluate entity exposure, damage, and knockback before blocks are cleared (matching vanilla).
+    let entity_hits: Vec<ExplosionEntityHit> = []
+    let diameter = (spec.power * 2.0f32).to_f64()
+    if diameter > 0.0 {
+        for ti in 0..targets.len() {
+            let tgt = targets[ti]
+            let center_x = (tgt.aabb.min_x + tgt.aabb.max_x) * 0.5
+            let center_y = tgt.aabb.min_y
+            let center_z = (tgt.aabb.min_z + tgt.aabb.max_z) * 0.5
+            let dx = center_x - spec.center_x
+            let dy = center_y - spec.center_y
+            let dz = center_z - spec.center_z
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+            if dist > diameter {
+                continue
+            }
+            let dist_frac = dist / diameter
+            let exposure = compute_entity_exposure(world, semantics, fluids, origin, tgt.aabb, air_id)
+            let impact = (1.0f32 - dist_frac.to_f32()) * exposure
+            let raw_damage = if impact > 0.0f32 {
+                explosion_raw_damage(impact, spec.power)
+            } else {
+                0.0f32
+            }
+            let mitigated = if raw_damage > 0.0f32 {
+                mitigate_explosion_damage(raw_damage, tgt.armor)
+            } else {
+                0.0f32
+            }
+
+            let kdx = center_x - spec.center_x
+            let kdy = tgt.eye_y - spec.center_y
+            let kdz = center_z - spec.center_z
+            let klen = (kdx * kdx + kdy * kdy + kdz * kdz).sqrt()
+            let knockback = if klen > 1.0e-5 && impact > 0.0f32 {
+                let kb_scale = impact.to_f64() * (1.0 - xb_math.clamp_f64(tgt.armor.knockback_resistance.to_f64(), 0.0, 1.0))
+                xb_math.Vec3.new((kdx / klen) * kb_scale, (kdy / klen) * kb_scale, (kdz / klen) * kb_scale)
+            } else {
+                xb_math.Vec3.ZERO
+            }
+
+            entity_hits.push(ExplosionEntityHit {
+                entity_id: tgt.entity_id,
+                exposure,
+                impact,
+                raw_damage,
+                mitigated_damage: mitigated,
+                knockback,
+                distance: dist,
+            })
+        }
+    }
+
+    let affected_blocks: Vec<xb_math.BlockPos> = []
+    let broken_blocks: Vec<xb_math.BlockPos> = []
+    let broken_states: Vec<u32> = []
+    let drops: Vec<ExplosionBlockDrop> = []
+    let fires_placed: Vec<xb_math.BlockPos> = []
+
+    let keys = affected_map.keys_view()
+    for i in 0..keys.len() {
+        let .Some(bp) = affected_map.lookup(keys[i]) else { continue }
+        affected_blocks.push(bp)
+        if spec.break_blocks {
+            let st = world.get_block(bp)
+            if st == air_id {
+                continue
+            }
+            let resist = blast_resistance_for_state(semantics, fluids, st)
+            if resist >= EXPLOSION_RESIST_UNBREAKABLE_THRESHOLD {
+                continue
+            }
+            let drop_block = if spec.drop_all_blocks {
+                true
+            } else if spec.power <= 0.0f32 {
+                false
+            } else {
+                rng.next_float() < (1.0f32 / spec.power)
+            }
+            let item_name = semantics.drop_item_name(st)
+            let _ = world.set_block(bp, air_id)
+            broken_blocks.push(bp)
+            broken_states.push(st)
+            if drop_block && item_name != "minecraft:air" {
+                drops.push(ExplosionBlockDrop { pos: bp, state_id: st, item_name })
+            }
+        }
+    }
+
+    if spec.causes_fire {
+        for i in 0..affected_blocks.len() {
+            let bp = affected_blocks[i]
+            if rng.next_int_bounded(3) == 0 && world.get_block(bp) == air_id
+                && semantics.meta(world.get_block(bp.offset(0, -1, 0))).occludes
+            {
+                let _ = world.set_block(bp, fire_id)
+                fires_placed.push(bp)
+            }
+        }
+    }
+
+    ExplosionResult {
+        affected_blocks,
+        broken_blocks,
+        broken_states,
+        drops,
+        fires_placed,
+        entity_hits,
+        rng_out: rng,
+    }
+}

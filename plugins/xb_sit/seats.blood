@@ -1,0 +1,390 @@
+/// Seat, pose, block-click sitting, and state persistence helpers for `xb_sit`.
+///
+/// All persistent state lives in `HotPluginContext` (`flags`, `kv`, `lists`, `counters`)
+/// so active seats, preferences, and toggles survive live `/xreload` swaps verbatim.
+/// Every string stored into `ctx` is wrapped with `xb_api.own_str(...)` to avoid
+/// dangling pointers into an unloaded `.so`'s `.rodata` segment.
+namespace xb_sit
+
+pub const PLUGIN_VERSION: str = "0.1.0"
+
+// Pose discriminants matching `PluginAction.MountSeat { pose }`.
+pub const POSE_NONE: u8 = 0u8
+pub const POSE_SIT: u8 = 1u8
+pub const POSE_LAY: u8 = 2u8
+pub const POSE_BELLYFLOP: u8 = 3u8
+pub const POSE_CRAWL: u8 = 4u8
+
+// Y offsets above the seat block's bottom face.
+pub const STAIR_SEAT_OFFSET: f64 = 0.5
+pub const SLAB_SEAT_OFFSET: f64 = 0.5
+pub const CARPET_SEAT_OFFSET: f64 = 0.0625
+pub const DEFAULT_SEAT_OFFSET: f64 = 0.0
+
+// Persistent state key prefixes in `HotPluginContext`.
+pub const KEY_VERSION: str = "sit:version"
+pub const KEY_ENABLED: str = "sit:enabled"
+pub const KEY_ACTIVE_COUNT: str = "sit:active_count"
+pub const KEY_CFG_RELOADS: str = "sit:cfg_reloads"
+
+// Fallback catalog state ID for `minecraft:oak_stairs` (see `xb_blocks/catalog.blood`).
+pub const FALLBACK_OAK_STAIRS_STATE_ID: u32 = 81u32
+
+/// Decoded seat record stored in `ctx.kv["sit:seat:<actor_id>"]`.
+@derive(Copy, Eq, Show)
+pub struct SeatRecord {
+    pub pose: u8,
+    pub bx: i32,
+    pub by: i32,
+    pub bz: i32,
+    pub block_bound: bool,
+}
+
+/// ASCII-lowercases `s` (leaves non-ASCII bytes unchanged).
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Strips optional whitespace, `"minecraft:"` namespace prefix, and `[...]` state props.
+pub fn normalize_block_name(raw: str) -> str {
+    let lowered = to_ascii_lower(raw.trim())
+    let no_ns = if lowered.starts_with("minecraft:") {
+        lowered[10..lowered.len()].clone()
+    } else {
+        lowered
+    }
+    try {
+        let idx = no_ns.find("[")?
+        no_ns[0..idx].clone()
+    } catch {
+        NotFound { .. } => no_ns,
+    }
+}
+
+/// Returns `true` when `name` is a sittable stair, slab, or carpet block.
+pub fn is_sittable_block(name: str) -> bool {
+    let n = normalize_block_name(name)
+    if n.is_empty() {
+        return false
+    }
+    n.ends_with("_stairs") || n.ends_with("_slab") || n.ends_with("_carpet")
+}
+
+/// Returns the Y seat offset above block origin `by` for a block name.
+pub fn seat_offset_for_block(name: str) -> f64 {
+    let n = normalize_block_name(name)
+    if n.ends_with("_stairs") {
+        STAIR_SEAT_OFFSET
+    } else if n.ends_with("_slab") {
+        SLAB_SEAT_OFFSET
+    } else if n.ends_with("_carpet") {
+        CARPET_SEAT_OFFSET
+    } else {
+        DEFAULT_SEAT_OFFSET
+    }
+}
+
+/// Resolves the block name from `HOT_EVENT_PLAYER_INTERACT` fields.
+/// Uses `text_arg` when supplied; otherwise recognizes known fallback catalog state IDs.
+pub fn resolve_interact_block_name(text_arg: str, block_state_id: u32) -> str {
+    if !text_arg.is_empty() {
+        return text_arg.clone()
+    }
+    if block_state_id == FALLBACK_OAK_STAIRS_STATE_ID {
+        return "oak_stairs"
+    }
+    ""
+}
+
+/// Computes the centered seat world coordinates for block `(bx, by, bz)`.
+pub fn compute_seat_pos(bx: i32, by: i32, bz: i32, offset: f64) -> (f64, f64, f64) {
+    (bx.to_f64() + 0.5, by.to_f64() + offset, bz.to_f64() + 0.5)
+}
+
+/// Floors a floating-point coordinate to `i32` block coordinate.
+pub fn floor_to_i32(v: f64) -> i32 {
+    let t = v.to_i64()
+    if v < t.to_f64() {
+        (t - 1i64).to_i32()
+    } else {
+        t.to_i32()
+    }
+}
+
+/// Returns the human-readable name for a pose discriminant.
+pub fn pose_name(pose: u8) -> str {
+    if pose == POSE_SIT { "sit" }
+    else if pose == POSE_LAY { "lay" }
+    else if pose == POSE_BELLYFLOP { "bellyflop" }
+    else if pose == POSE_CRAWL { "crawl" }
+    else { "none" }
+}
+
+/// Returns `true` if `cmd_name` is blacklisted while a player is actively posed.
+pub fn is_blocked_while_posed(cmd_name: str) -> bool {
+    cmd_name == "skin" || cmd_name == "nick"
+}
+
+/// Returns `true` when the actor's selected hand is empty.
+/// Explicit `int_arg != 0` marks a non-empty hand. When `actor_inventory_snap` is provided
+/// (`sel=<idx>;slot:item:count:dmg:max_dmg;...`), checks whether that hotbar slot holds an item.
+pub fn is_empty_hand(actor_inventory_snap: str, int_arg: i64) -> bool {
+    if int_arg != 0i64 {
+        return false
+    }
+    let snap = actor_inventory_snap.trim()
+    if snap.is_empty() {
+        return true
+    }
+    let parts = snap.split(";")
+    let selected: u64 = 0u64
+    for i in 0..parts.len() {
+        let part = parts[i].trim()
+        if part.starts_with("sel=") {
+            if parse_u64_safe(part[4..part.len()]) is .Some(s) {
+                selected = s
+            }
+        }
+    }
+    for i in 0..parts.len() {
+        let part = parts[i].trim()
+        if part.is_empty() || part.starts_with("sel=") {
+            continue
+        }
+        let fields = part.split(":")
+        if fields.len() < 5u64 {
+            continue
+        }
+        if parse_u64_safe(fields[0]) is .Some(slot) {
+            if slot == selected {
+                let count_idx = fields.len() - 3u64
+                if parse_u64_safe(fields[count_idx]) is .Some(cnt) {
+                    if cnt > 0u64 {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn parse_u64_safe(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_i32_safe(s: str) -> Option<i32> {
+    try {
+        .Some(std.num.parse_i64(s)?.to_i32())
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn key_seat(actor_id: u64) -> str {
+    "sit:seat:$actor_id"
+}
+
+priv fn key_active(actor_id: u64) -> str {
+    "sit:active:$actor_id"
+}
+
+priv fn key_player_toggle(actor_id: u64) -> str {
+    "sit:pt:$actor_id"
+}
+
+priv fn key_block(bx: i32, by: i32, bz: i32) -> str {
+    "sit:b:$bx,$by,$bz"
+}
+
+priv fn encode_seat(rec: SeatRecord) -> str {
+    let kind = if rec.block_bound { "b" } else { "p" }
+    "${rec.pose.to_u64()},$kind,${rec.bx},${rec.by},${rec.bz}"
+}
+
+priv fn decode_seat(encoded: str) -> Option<SeatRecord> {
+    let parts = encoded.split(",")
+    if parts.len() != 5u64 {
+        return .None
+    }
+    let .Some(pose_u64) = parse_u64_safe(parts[0]) else { return .None }
+    let .Some(bx) = parse_i32_safe(parts[2]) else { return .None }
+    let .Some(by) = parse_i32_safe(parts[3]) else { return .None }
+    let .Some(bz) = parse_i32_safe(parts[4]) else { return .None }
+    let block_bound = parts[1] == "b"
+    .Some(SeatRecord {
+        pose: pose_u64.to_u8(),
+        bx,
+        by,
+        bz,
+        block_bound,
+    })
+}
+
+/// Returns whether sitting/poses are globally enabled (defaults to `true`).
+pub fn is_enabled(ctx: xb_api.HotPluginContext) -> bool {
+    ctx.flags.lookup(KEY_ENABLED) ?? true
+}
+
+/// Sets the global enabled toggle in persistent `ctx.flags`.
+pub fn set_enabled(mut ctx: xb_api.HotPluginContext, enabled: bool) {
+    ctx.flags.insert(xb_api.own_str(KEY_ENABLED), enabled)
+}
+
+/// Returns whether block-click sitting is enabled for `actor_id` (defaults to `true`).
+pub fn is_player_click_sit_enabled(ctx: xb_api.HotPluginContext, actor_id: u64) -> bool {
+    ctx.flags.lookup(key_player_toggle(actor_id)) ?? true
+}
+
+/// Sets the per-player block-click sitting toggle in persistent `ctx.flags`.
+pub fn set_player_click_sit_enabled(mut ctx: xb_api.HotPluginContext, actor_id: u64, enabled: bool) {
+    ctx.flags.insert(xb_api.own_str(key_player_toggle(actor_id)), enabled)
+}
+
+/// Returns `true` when `actor_id` currently has an active seat or pose.
+pub fn is_player_posed(ctx: xb_api.HotPluginContext, actor_id: u64) -> bool {
+    ctx.flags.lookup(key_active(actor_id)) ?? false
+}
+
+/// Returns the active `SeatRecord` for `actor_id`, if any.
+pub fn get_seat(ctx: xb_api.HotPluginContext, actor_id: u64) -> Option<SeatRecord> {
+    let raw = ctx.kv.lookup(key_seat(actor_id)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    decode_seat(raw)
+}
+
+/// Returns the active pose discriminant for `actor_id` (`POSE_NONE` when not posed).
+pub fn active_pose(ctx: xb_api.HotPluginContext, actor_id: u64) -> u8 {
+    match get_seat(ctx, actor_id) {
+        .Some(rec) => rec.pose,
+        .None => POSE_NONE,
+    }
+}
+
+/// Returns the number of currently posed players tracked in `ctx.counters`.
+pub fn active_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_ACTIVE_COUNT) ?? 0i64
+}
+
+priv fn add_block_occupant(mut ctx: xb_api.HotPluginContext, bx: i32, by: i32, bz: i32, actor_id: u64) {
+    let bk = key_block(bx, by, bz)
+    let id_str = "$actor_id"
+    let list: Vec<str> = match ctx.lists.remove(bk) {
+        .Some(existing) => existing,
+        .None => Vec.with_capacity(4),
+    }
+    if !list.contains(id_str) {
+        list.push(xb_api.own_str(id_str))
+    }
+    ctx.lists.insert(xb_api.own_str(bk), move list)
+}
+
+priv fn remove_block_occupant(mut ctx: xb_api.HotPluginContext, bx: i32, by: i32, bz: i32, actor_id: u64) {
+    let bk = key_block(bx, by, bz)
+    let .Some(list) = ctx.lists.remove(bk) else { return }
+    let id_str = "$actor_id"
+    let kept: Vec<str> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        if list[i] != id_str {
+            kept.push(xb_api.own_str(list[i]))
+        }
+    }
+    if !kept.is_empty() {
+        ctx.lists.insert(xb_api.own_str(bk), move kept)
+    }
+}
+
+/// Mounts or updates `actor_id` into `pose` at world position `(sx, sy, sz)`.
+/// Cleans up any previous seat block index entry before registering the new one.
+pub fn mount_player(
+    mut ctx: xb_api.HotPluginContext,
+    actor_id: u64,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    pose: u8,
+    block_bound: bool,
+) {
+    let was_posed = is_player_posed(ctx, actor_id)
+    if get_seat(ctx, actor_id) is .Some(prev) {
+        if prev.block_bound {
+            remove_block_occupant(mut ctx, prev.bx, prev.by, prev.bz, actor_id)
+        }
+    }
+    let rec = SeatRecord { pose, bx, by, bz, block_bound }
+    ctx.kv.insert(xb_api.own_str(key_seat(actor_id)), xb_api.own_str(encode_seat(rec)))
+    ctx.flags.insert(xb_api.own_str(key_active(actor_id)), true)
+    if block_bound {
+        add_block_occupant(mut ctx, bx, by, bz, actor_id)
+    }
+    if !was_posed {
+        let cur = active_count(ctx)
+        ctx.counters.insert(xb_api.own_str(KEY_ACTIVE_COUNT), cur + 1i64)
+    }
+    ctx.emit_mount_seat(actor_id, sx, sy, sz, pose)
+}
+
+/// Dismounts `actor_id` if currently posed, removes index entries, and emits `DismountSeat`.
+/// Returns `true` if the player was seated/posed and got dismounted.
+pub fn dismount_player(mut ctx: xb_api.HotPluginContext, actor_id: u64) -> bool {
+    let was_posed = is_player_posed(ctx, actor_id)
+    let prev_opt = get_seat(ctx, actor_id)
+    if !was_posed && prev_opt.is_none() {
+        return false
+    }
+    if prev_opt is .Some(prev) {
+        if prev.block_bound {
+            remove_block_occupant(mut ctx, prev.bx, prev.by, prev.bz, actor_id)
+        }
+    }
+    let _ = ctx.kv.remove(key_seat(actor_id))
+    let _ = ctx.flags.remove(key_active(actor_id))
+    let cur = active_count(ctx)
+    let next = if cur > 0i64 { cur - 1i64 } else { 0i64 }
+    ctx.counters.insert(xb_api.own_str(KEY_ACTIVE_COUNT), next)
+    ctx.emit_dismount_seat(actor_id)
+    true
+}
+
+/// Dismounts all players bound to seat block `(bx, by, bz)`.
+/// Returns the number of players dismounted.
+pub fn dismount_block(mut ctx: xb_api.HotPluginContext, bx: i32, by: i32, bz: i32) -> u64 {
+    let bk = key_block(bx, by, bz)
+    let .Some(occupants) = ctx.lists.remove(bk) else { return 0u64 }
+    let dismounted: u64 = 0u64
+    for i in 0..occupants.len() {
+        if parse_u64_safe(occupants[i]) is .Some(pid) {
+            if dismount_player(mut ctx, pid) {
+                dismounted += 1u64
+            }
+        }
+    }
+    dismounted
+}
+
+/// Counts players currently bound to block `(bx, by, bz)`.
+pub fn block_occupant_count(ctx: xb_api.HotPluginContext, bx: i32, by: i32, bz: i32) -> u64 {
+    match ctx.lists.get_view(key_block(bx, by, bz)) {
+        .Some(v) => v.len(),
+        .None => 0u64,
+    }
+}

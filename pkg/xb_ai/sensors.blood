@@ -1,0 +1,275 @@
+/// 3D DDA voxel line-of-sight raycast and O(nearby) `SpatialGrid` target acquisition.
+namespace xb_ai
+
+priv fn is_cell_occluding(
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    let pos = xb_math.BlockPos.new(x, y, z)
+    if !world.contains_chunk(pos.chunk_pos()) {
+        return true
+    }
+    table.is_occluding(world.get_block(pos))
+}
+
+/// Exact 3D DDA voxel raycast testing whether the segment from `(ax, ay, az)` to `(bx, by, bz)`
+/// is free of occluding blocks (and stays within loaded chunks). Zero heap allocations.
+pub fn has_line_of_sight(
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    ax: f64,
+    ay: f64,
+    az: f64,
+    bx: f64,
+    by: f64,
+    bz: f64,
+) -> bool {
+    let x = xb_math.floor_f64(ax)
+    let y = xb_math.floor_f64(ay)
+    let z = xb_math.floor_f64(az)
+    let ex = xb_math.floor_f64(bx)
+    let ey = xb_math.floor_f64(by)
+    let ez = xb_math.floor_f64(bz)
+
+    if is_cell_occluding(world, table, x, y, z) {
+        return false
+    }
+    if x == ex && y == ey && z == ez {
+        return true
+    }
+
+    let dx = bx - ax
+    let dy = by - ay
+    let dz = bz - az
+
+    let step_x = if dx > 0.0 { 1 } else if dx < 0.0 { -1 } else { 0 }
+    let step_y = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 }
+    let step_z = if dz > 0.0 { 1 } else if dz < 0.0 { -1 } else { 0 }
+
+    let t_delta_x = if dx != 0.0 { (1.0 / dx).abs() } else { std.f64.INFINITY }
+    let t_delta_y = if dy != 0.0 { (1.0 / dy).abs() } else { std.f64.INFINITY }
+    let t_delta_z = if dz != 0.0 { (1.0 / dz).abs() } else { std.f64.INFINITY }
+
+    let t_max_x = if dx > 0.0 {
+        ((x.to_f64() + 1.0) - ax) / dx
+    } else if dx < 0.0 {
+        (ax - x.to_f64()) / (-dx)
+    } else {
+        std.f64.INFINITY
+    }
+    let t_max_y = if dy > 0.0 {
+        ((y.to_f64() + 1.0) - ay) / dy
+    } else if dy < 0.0 {
+        (ay - y.to_f64()) / (-dy)
+    } else {
+        std.f64.INFINITY
+    }
+    let t_max_z = if dz > 0.0 {
+        ((z.to_f64() + 1.0) - az) / dz
+    } else if dz < 0.0 {
+        (az - z.to_f64()) / (-dz)
+    } else {
+        std.f64.INFINITY
+    }
+
+    let max_steps = (
+        (ex.to_i64() - x.to_i64()).abs()
+            + (ey.to_i64() - y.to_i64()).abs()
+            + (ez.to_i64() - z.to_i64()).abs()
+            + 4
+    ).to_u64()
+
+    loop (steps: u64 = 0) {
+        if steps >= max_steps { break }
+        if t_max_x < t_max_y {
+            if t_max_x < t_max_z {
+                if t_max_x > 1.0 + 1.0e-9 { return true }
+                x += step_x
+                t_max_x += t_delta_x
+            } else {
+                if t_max_z > 1.0 + 1.0e-9 { return true }
+                z += step_z
+                t_max_z += t_delta_z
+            }
+        } else {
+            if t_max_y < t_max_z {
+                if t_max_y > 1.0 + 1.0e-9 { return true }
+                y += step_y
+                t_max_y += t_delta_y
+            } else {
+                if t_max_z > 1.0 + 1.0e-9 { return true }
+                z += step_z
+                t_max_z += t_delta_z
+            }
+        }
+        if is_cell_occluding(world, table, x, y, z) {
+            return false
+        }
+        if x == ex && y == ey && z == ez {
+            return true
+        }
+        continue(steps + 1)
+    }
+    true
+}
+
+/// Reusable-buffer O(nearby) nearest visible target search using `SpatialGrid.query_sphere`
+/// and closest-first 3D DDA line-of-sight checks.
+pub fn find_nearest_visible_target_buf(
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    grid: xb_entity.SpatialGrid,
+    entities: xb_entity.EntityTable,
+    self_id: i32,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    range: f64,
+    target_kind: xb_entity.EntityKind,
+    mut scratch_slots: Vec<u32>,
+) -> Option<i32> {
+    if range < 0.0 {
+        return .None
+    }
+    scratch_slots.clear()
+    grid.query_sphere(entities, sx, sy, sz, range, self_id, mut scratch_slots)
+
+    let range_sq = range * range
+    let best_dist_sq = range_sq + 1.0e-9
+    let best_id: Option<i32> = .None
+    let v = entities.rows.view_of()
+    let row_len = entities.rows.len()
+
+    for i in 0..scratch_slots.len() {
+        let slot = scratch_slots[i]
+        let idx = slot.to_u64()
+        if idx < row_len && v.alive[idx] && v.kind[idx] == target_kind {
+            let tx = v.x[idx]
+            let ty = v.y[idx] + v.height[idx] * 0.85
+            let tz = v.z[idx]
+            let dx = tx - sx
+            let dy = ty - sy
+            let dz = tz - sz
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 <= range_sq && d2 < best_dist_sq {
+                if has_line_of_sight(world, table, sx, sy, sz, tx, ty, tz) {
+                    best_dist_sq = d2
+                    best_id = .Some(v.entity_id[idx])
+                }
+            }
+        }
+    }
+    best_id
+}
+
+/// Finds the nearest visible entity of `target_kind` within `range` blocks using `SpatialGrid`.
+pub fn find_nearest_visible_target(
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    grid: xb_entity.SpatialGrid,
+    entities: xb_entity.EntityTable,
+    self_id: i32,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    range: f64,
+    target_kind: xb_entity.EntityKind,
+) -> Option<i32> {
+    let scratch: Vec<u32> = Vec.with_capacity(16)
+    find_nearest_visible_target_buf(
+        world,
+        table,
+        grid,
+        entities,
+        self_id,
+        sx,
+        sy,
+        sz,
+        range,
+        target_kind,
+        mut scratch,
+    )
+}
+
+/// Zero-alloc in-place insertion sort of parallel `(ids, dists_sq)` buffers by ascending squared distance.
+pub fn sort_entity_ids_by_dist_sq(mut ids: Vec<i32>, mut dists_sq: Vec<f64>) {
+    let n = ids.len()
+    if dists_sq.len() < n {
+        return
+    }
+    loop (i: u64 = 1) {
+        if i >= n { break }
+        let key_id = ids[i]
+        let key_d = dists_sq[i]
+        let j = i
+        loop (k: u64 = j) {
+            if k == 0 {
+                j = 0
+                break
+            }
+            if dists_sq[k - 1] > key_d {
+                ids[k] = ids[k - 1]
+                dists_sq[k] = dists_sq[k - 1]
+                continue(k - 1)
+            }
+            j = k
+            break
+        }
+        ids[j] = key_id
+        dists_sq[j] = key_d
+        continue(i + 1)
+    }
+}
+
+/// Finds the nearest repellent block around `center` inside `[-h..=h] x [-v..=v] x [-h..=h]`.
+/// When `piglin` is true, matches piglin repellents (soul fire/torch/lantern/lit campfire);
+/// otherwise matches hoglin repellents (warped fungus/nether portal/respawn anchor).
+/// Zero heap allocations.
+pub fn find_nearest_repellent(
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    center: xb_math.BlockPos,
+    h: i32,
+    v: i32,
+    piglin: bool,
+) -> Option<xb_math.BlockPos> {
+    let best: Option<xb_math.BlockPos> = .None
+    let best_d: i64 = 9223372036854775807
+    loop (dy: i32 = -v) {
+        if dy > v { break }
+        loop (dx: i32 = -h) {
+            if dx > h { break }
+            loop (dz: i32 = -h) {
+                if dz > h { break }
+                let pos = xb_math.BlockPos.new(center.x + dx, center.y + dy, center.z + dz)
+                if world.contains_chunk(pos.chunk_pos()) {
+                    let st = world.get_block(pos)
+                    let hit = if piglin {
+                        table.is_piglin_repellent(st)
+                    } else {
+                        table.is_hoglin_repellent(st)
+                    }
+                    if hit {
+                        let d = dx.to_i64() * dx.to_i64()
+                            + dy.to_i64() * dy.to_i64()
+                            + dz.to_i64() * dz.to_i64()
+                        if d < best_d {
+                            best_d = d
+                            best = .Some(pos)
+                        }
+                    }
+                }
+                if dz == h { break }
+                continue(dz + 1)
+            }
+            if dx == h { break }
+            continue(dx + 1)
+        }
+        if dy == v { break }
+        continue(dy + 1)
+    }
+    best
+}

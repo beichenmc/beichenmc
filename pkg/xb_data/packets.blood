@@ -1,0 +1,158 @@
+/// Loader for `vanilla-data/data/packets.json`.
+namespace xb_data
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PacketState {
+    Handshake
+    Status
+    Login
+    Configuration
+    Play
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PacketDirection {
+    Clientbound
+    Serverbound
+}
+
+pub struct PacketTable {
+    pub by_name: Map<str, u32>,
+    pub by_id: Vec<Option<str>>,
+    pub count: u64,
+}
+
+pub struct PacketRegistry {
+    pub tables: Vec<PacketTable>,
+}
+
+priv fn slot_index(state: PacketState, dir: PacketDirection) -> u64 {
+    let si: u64 = match state {
+        .Handshake => 0,
+        .Status => 1,
+        .Login => 2,
+        .Configuration => 3,
+        .Play => 4,
+    }
+    let di: u64 = match dir {
+        .Clientbound => 0,
+        .Serverbound => 1,
+    }
+    si * 2 + di
+}
+
+priv fn parse_state_key(key: [u8]) -> Option<PacketState> {
+    if key_eq(key, "handshake") { return .Some(.Handshake) }
+    if key_eq(key, "status") { return .Some(.Status) }
+    if key_eq(key, "login") { return .Some(.Login) }
+    if key_eq(key, "configuration") { return .Some(.Configuration) }
+    if key_eq(key, "play") { return .Some(.Play) }
+    .None
+}
+
+priv fn parse_dir_key(key: [u8]) -> Option<PacketDirection> {
+    if key_eq(key, "clientbound") { return .Some(.Clientbound) }
+    if key_eq(key, "serverbound") { return .Some(.Serverbound) }
+    .None
+}
+
+pub fn PacketRegistry.load(root: str) -> PacketRegistry needs { std.sys.Fs } fails { DataError } {
+    let path = join_path(join_path(root, "data"), "packets.json")
+    let bytes = read_file_bytes(path)?
+    PacketRegistry.parse(bytes.view_of(), path)?
+}
+
+pub fn PacketRegistry.parse(bytes: [u8], path: str) -> PacketRegistry fails { DataError } {
+    let p = std.json.Pull.new(bytes)
+    try { p.enter_object()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "expected top-level object" } }
+
+    let tables: Vec<PacketTable> = Vec.with_capacity(10)
+    for _ in 0..10 {
+        tables.push(PacketTable { by_name: Map.new(), by_id: [], count: 0 })
+    }
+
+    loop {
+        let sk_opt = try { p.next_field_key()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid packet state key" } }
+        let .Some(sk) = sk_opt else { break }
+        let .Some(state) = parse_state_key(sk) else {
+            try { p.skip_value()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid unknown state value" } }
+            continue
+        }
+        try { p.enter_object()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "packet state value must be object" } }
+        loop {
+            let dk_opt = try { p.next_field_key()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid packet direction key" } }
+            let .Some(dk) = dk_opt else { break }
+            let .Some(dir) = parse_dir_key(dk) else {
+                try { p.skip_value()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid unknown direction value" } }
+                continue
+            }
+            let slot = slot_index(state, dir)
+            try { p.enter_object()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "packet direction value must be object" } }
+            loop {
+                let pk_opt = try { p.next_field_key()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid packet name key" } }
+                let .Some(pk) = pk_opt else { break }
+                let pname = decode_key_str(pk, path)?
+                let pid = parse_protocol_id_obj(mut p, path)?
+                let idx = pid.to_u64()
+                if idx >= tables[slot].by_id.len() {
+                    let missing = idx + 1 - tables[slot].by_id.len()
+                    tables[slot].by_id.reserve(missing)
+                    for _ in 0..missing {
+                        tables[slot].by_id.push(.None)
+                    }
+                }
+                tables[slot].by_id[idx] = .Some(pname.clone())
+                tables[slot].by_name.insert(pname, pid)
+                tables[slot].count += 1
+            }
+        }
+    }
+
+    PacketRegistry { tables }
+}
+
+pub fn parse_protocol_id_obj(mut p: std.json.Pull, path: str) -> u32 fails { DataError } {
+    try { p.enter_object()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "entry must be object with protocol_id" } }
+    let pid: Option<u32> = .None
+    loop {
+        let key_opt = try { p.next_field_key()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid entry key" } }
+        let .Some(key) = key_opt else { break }
+        if key_eq(key, "protocol_id") {
+            let v = try { p.read_u64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid protocol_id" } }
+            pid = .Some(expect_u32(v, path, "protocol_id")?)
+        } else {
+            try { p.skip_value()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid entry value" } }
+        }
+    }
+    let .Some(val) = pid else { fail .MissingField { path: path.clone(), field: "protocol_id" } }
+    val
+}
+
+pub fn PacketRegistry.id(r: PacketRegistry, state: PacketState, dir: PacketDirection, name: str) -> Option<u32> {
+    let slot = slot_index(state, dir)
+    if r.tables[slot].by_name.lookup(name) is .Some(v) {
+        return .Some(v)
+    }
+    if name.contains(":") {
+        return .None
+    }
+    r.tables[slot].by_name.lookup("minecraft:$name")
+}
+
+pub fn PacketRegistry.name(r: PacketRegistry, state: PacketState, dir: PacketDirection, id: u32) -> Option<str> {
+    let slot = slot_index(state, dir)
+    let .Some(opt) = r.tables[slot].by_id.get_cloned(id.to_u64()) else { return .None }
+    opt
+}
+
+pub fn PacketRegistry.count(r: PacketRegistry, state: PacketState, dir: PacketDirection) -> u64 {
+    r.tables[slot_index(state, dir)].count
+}
+
+pub fn PacketRegistry.total_count(r: PacketRegistry) -> u64 {
+    let sum: u64 = 0
+    for i in 0..r.tables.len() {
+        sum += r.tables[i].count
+    }
+    sum
+}

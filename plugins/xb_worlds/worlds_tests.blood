@@ -1,0 +1,476 @@
+/// Unit, zero-alloc, persistence, reload, and VM-fuzz tests for `xb_worlds`.
+namespace xb_worlds
+
+priv fn load_plugin(mut ctx: xb_api.HotPluginContext) {
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+}
+
+priv fn dispatch_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    world_name: str,
+    cmd: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.world_name = xb_api.own_str(world_name)
+    ctx.text_arg = xb_api.own_str(cmd)
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_move(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    op_level: u8,
+    world_name: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_MOVE, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_op_level = op_level
+    ctx.world_name = xb_api.own_str(world_name)
+    ctx.pos_x = x
+    ctx.pos_y = y
+    ctx.pos_z = z
+    handle_event(mut ctx)
+}
+
+priv fn has_save_data_key(ctx: xb_api.HotPluginContext, wanted_key: str) -> bool {
+    for i in 0..ctx.actions.len() {
+        if ctx.actions[i] is .SavePluginData { key, .. } && key == wanted_key {
+            return true
+        }
+    }
+    false
+}
+
+test "abi_version and sentinel on_event handle match HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+    assert on_event(0u64) == xb_api.HOT_ABI_VERSION.cast_signed()
+}
+
+test "default world is pre-seeded on load and listed by mv and worlds commands" {
+    let ctx = xb_api.HotPluginContext.new("xb_worlds")
+    load_plugin(mut ctx)
+    assert world_exists(ctx, "world")
+    assert portal_count(ctx) == 0i64
+
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 0u8, "world", "/mv list") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command
+    assert ctx.cancel_event
+    assert ctx.reply_text.contains("world")
+    assert ctx.reply_text.contains("normal/vanilla")
+
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, "Alice", 0u8, "world", "/worlds info") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("world")
+    assert ctx.reply_text.contains("env=normal")
+    assert ctx.reply_text.contains("pvp=true")
+}
+
+test "world CRUD create import unload and default world protection" {
+    let ctx = xb_api.HotPluginContext.new("xb_worlds")
+    load_plugin(mut ctx)
+
+    // Non-op create denied
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 0u8, "world", "/mv create lobby void void 42") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+    assert !world_exists(ctx, "lobby")
+
+    // Invalid world name rejected
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Admin", 2u8, "world", "/mv create bad!name") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Invalid world name")
+
+    // Create custom void world
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, "Admin", 2u8, "world", "/mv create lobby void void 42") == xb_api.HOT_RET_CANCEL
+    assert world_exists(ctx, "lobby")
+    assert ctx.actions[0] is .SavePluginData { .. }
+    let saw_create = false
+    for i in 0..ctx.actions.len() {
+        if ctx.actions[i] is .CreateWorld { name, env, generator, seed }
+            && name == "lobby" && env == "void" && generator == "void" && seed == 42i64 {
+            saw_create = true
+        }
+    }
+    assert saw_create
+    assert has_save_data_key(ctx, "world:lobby")
+    assert has_save_data_key(ctx, "worlds:list")
+
+    // Duplicate create rejected
+    assert dispatch_cmd(mut ctx, 4u64, 2u64, "Admin", 2u8, "world", "/mv create lobby") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("already exists")
+
+    // Import world
+    assert dispatch_cmd(mut ctx, 5u64, 2u64, "Admin", 2u8, "world", "/mv import event_arena nether") == xb_api.HOT_RET_CANCEL
+    assert world_exists(ctx, "event_arena")
+    let saw_import = false
+    for i in 0..ctx.actions.len() {
+        if ctx.actions[i] is .CreateWorld { name, env, .. }
+            && name == "event_arena" && env == "nether" {
+            saw_import = true
+        }
+    }
+    assert saw_import
+
+    // Refuse unloading default world
+    assert dispatch_cmd(mut ctx, 6u64, 2u64, "Admin", 2u8, "world", "/mv unload world") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Cannot unload default world")
+    assert world_exists(ctx, "world")
+
+    // Unload custom world emits UnloadWorld and DeletePluginData
+    assert dispatch_cmd(mut ctx, 7u64, 2u64, "Admin", 2u8, "world", "/mv unload event_arena") == xb_api.HOT_RET_CANCEL
+    assert !world_exists(ctx, "event_arena")
+    let saw_unload = false
+    let saw_delete = false
+    for i in 0..ctx.actions.len() {
+        if ctx.actions[i] is .UnloadWorld { name } && name == "event_arena" {
+            saw_unload = true
+        }
+        if ctx.actions[i] is .DeletePluginData { key, .. } && key == "world:event_arena" {
+            saw_delete = true
+        }
+    }
+    assert saw_unload
+    assert saw_delete
+}
+
+test "setspawn spawn tp gamemode enforcement and tp other op check" {
+    let ctx = xb_api.HotPluginContext.new("xb_worlds")
+    load_plugin(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, 2u64, "Admin", 2u8, "world", "/mv create hub normal flat 7") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Admin", 2u8, "hub", "/mv modify gamemode adventure hub") == xb_api.HOT_RET_CANCEL
+
+    // Set spawn in hub
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 3u64, 2u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = xb_api.own_str("Admin")
+    ctx.actor_op_level = 2u8
+    ctx.world_name = xb_api.own_str("hub")
+    ctx.pos_x = 12.5
+    ctx.pos_y = 70.0
+    ctx.pos_z = -8.5
+    ctx.text_arg = xb_api.own_str("/mv setspawn")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+
+    // /mv spawn hub teleports to saved coords
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, "Alice", 0u8, "world", "/mv spawn hub") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .TeleportWorld { target, world, x, y, z, .. }
+        && target == 1u64 && world == "hub" && x == 12.5 && y == 70.0 && z == -8.5
+
+    // /mv tp hub teleports self and enforces adventure gamemode
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, "Alice", 0u8, "world", "/mv tp hub") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .TeleportWorld { target, world, .. } && target == 1u64 && world == "hub"
+    assert ctx.actions[1] is .SetGamemode { target, gamemode } && target == 1u64 && gamemode == GM_ADVENTURE
+
+    // Non-op cannot tp another player
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 6u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.actor_op_level = 0u8
+    ctx.target_id = 3u64
+    ctx.target_name = xb_api.own_str("Bob")
+    ctx.text_arg = xb_api.own_str("/mv tp hub Bob")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+
+    // Op can tp another player
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 7u64, 2u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = xb_api.own_str("Admin")
+    ctx.actor_op_level = 2u8
+    ctx.target_id = 3u64
+    ctx.target_name = xb_api.own_str("Bob")
+    ctx.text_arg = xb_api.own_str("/mv tp hub Bob")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .TeleportWorld { target, world, .. } && target == 3u64 && world == "hub"
+    assert ctx.actions[1] is .SetGamemode { target, gamemode } && target == 3u64 && gamemode == GM_ADVENTURE
+}
+
+test "modify pvp weather time alias difficulty and gamerules" {
+    let ctx = xb_api.HotPluginContext.new("xb_worlds")
+    load_plugin(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, 2u64, "Admin", 2u8, "world", "/mv create lobby normal flat 1") == xb_api.HOT_RET_CANCEL
+
+    // Modify weather emits SetWorldTimeWeather
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Admin", 2u8, "lobby", "/mv modify weather rain") == xb_api.HOT_RET_CANCEL
+    let saw_weather = false
+    for i in 0..ctx.actions.len() {
+        if ctx.actions[i] is .SetWorldTimeWeather { world, weather, duration_ticks, .. }
+            && world == "lobby" && weather == "rain" && duration_ticks == 6000 {
+            saw_weather = true
+        }
+    }
+    assert saw_weather
+
+    // Modify time emits SetWorldTimeWeather
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, "Admin", 2u8, "lobby", "/mv modify time noon") == xb_api.HOT_RET_CANCEL
+    let saw_time = false
+    for i in 0..ctx.actions.len() {
+        if ctx.actions[i] is .SetWorldTimeWeather { world, day_time, .. }
+            && world == "lobby" && day_time == 6000i64 {
+            saw_time = true
+        }
+    }
+    assert saw_time
+
+    // Alias and difficulty
+    assert dispatch_cmd(mut ctx, 4u64, 2u64, "Admin", 2u8, "lobby", "/mv modify alias Hub") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 5u64, 2u64, "Admin", 2u8, "lobby", "/mv modify difficulty peaceful") == xb_api.HOT_RET_CANCEL
+    assert get_world_alias(ctx, "lobby") == "Hub"
+
+    // Gamerule set and get
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Alice", 0u8, "lobby", "/mv gamerule keepInventory true") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+
+    assert dispatch_cmd(mut ctx, 7u64, 2u64, "Admin", 2u8, "lobby", "/mv gamerule keepInventory true lobby") == xb_api.HOT_RET_CANCEL
+    let saw_gr = false
+    for i in 0..ctx.actions.len() {
+        if ctx.actions[i] is .SetWorldGamerule { world, rule, value }
+            && world == "lobby" && rule == "keepInventory" && value == "true" {
+            saw_gr = true
+        }
+    }
+    assert saw_gr
+
+    assert dispatch_cmd(mut ctx, 8u64, 1u64, "Alice", 0u8, "lobby", "/mv gamerule keepInventory") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("true")
+
+    assert dispatch_cmd(mut ctx, 9u64, 1u64, "Alice", 0u8, "lobby", "/mv info lobby") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("alias=Hub")
+    assert ctx.reply_text.contains("difficulty=peaceful")
+    assert ctx.reply_text.contains("keepInventory=true")
+
+    // PvP cancel only in worlds with pvp=false
+    assert dispatch_cmd(mut ctx, 10u64, 2u64, "Admin", 2u8, "lobby", "/mv modify pvp false lobby") == xb_api.HOT_RET_CANCEL
+    assert !is_world_pvp_enabled(ctx, "lobby")
+    assert is_world_pvp_enabled(ctx, "world")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, 11u64, 2u64)
+    ctx.world_name = xb_api.own_str("lobby")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert ctx.cancel_reason == "world_pvp_disabled"
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, 12u64, 2u64)
+    ctx.world_name = xb_api.own_str("world")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !ctx.cancel_event
+}
+
+test "portal wand pos1 pos2 create trigger cooldown modify perm and remove" {
+    let ctx = xb_api.HotPluginContext.new("xb_worlds")
+    load_plugin(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, 2u64, "Admin", 2u8, "world", "/mv create hub normal flat 9") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Admin", 2u8, "hub", "/mv modify gamemode creative hub") == xb_api.HOT_RET_CANCEL
+
+    // /mv portal wand delegates to /mvp wand
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, "Admin", 2u8, "world", "/mv portal wand") == xb_api.HOT_RET_CANCEL
+    assert is_wand_enabled(ctx, 2u64)
+    assert ctx.actions[0] is .GiveItem { target, item_name, count }
+        && target == 2u64 && item_name == "minecraft:wooden_axe" && count == 1u8
+
+    // Interact sets pos1 (left click) and pos2 (right click)
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_INTERACT, 4u64, 2u64)
+    ctx.actor_id = 2u64
+    ctx.world_name = xb_api.own_str("world")
+    ctx.block_x = -2
+    ctx.block_y = 64
+    ctx.block_z = 14
+    ctx.click_button = 0
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_INTERACT, 5u64, 2u64)
+    ctx.actor_id = 2u64
+    ctx.world_name = xb_api.own_str("world")
+    ctx.block_x = 2
+    ctx.block_y = 68
+    ctx.block_z = 18
+    ctx.click_button = 1
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+
+    // Create portal crossing chunk boundary (z=14..18)
+    assert dispatch_cmd(mut ctx, 6u64, 2u64, "Admin", 2u8, "world", "/mvp create hub_gate hub") == xb_api.HOT_RET_CANCEL
+    assert portal_count(ctx) == 1i64
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, "Alice", 0u8, "world", "/mvp list") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("hub_gate")
+    assert dispatch_cmd(mut ctx, 8u64, 1u64, "Alice", 0u8, "world", "/mvp info hub_gate") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("cooldown=60t")
+
+    // Move outside portal does nothing
+    assert dispatch_move(mut ctx, 10u64, 1u64, 0u8, "world", 0.5, 72.0, 16.5) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Move inside portal triggers TeleportWorld + enforced SetGamemode
+    assert dispatch_move(mut ctx, 100u64, 1u64, 0u8, "world", 0.5, 65.0, 16.5) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 2u64
+    assert ctx.actions[0] is .TeleportWorld { target, world, .. } && target == 1u64 && world == "hub"
+    assert ctx.actions[1] is .SetGamemode { target, gamemode } && target == 1u64 && gamemode == GM_CREATIVE
+
+    // Cooldown suppresses re-trigger within 60 ticks
+    assert dispatch_move(mut ctx, 130u64, 1u64, 0u8, "world", 0.5, 65.0, 16.5) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // After 60 ticks, triggers again
+    assert dispatch_move(mut ctx, 160u64, 1u64, 0u8, "world", 0.5, 65.0, 16.5) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 2u64
+
+    // Modify exact destination, cooldown, and perm gate
+    assert dispatch_cmd(mut ctx, 161u64, 2u64, "Admin", 2u8, "world", "/mvp modify hub_gate dest e:hub:10,80,-5") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 162u64, 2u64, "Admin", 2u8, "world", "/mvp modify hub_gate cooldown 10") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 163u64, 2u64, "Admin", 2u8, "world", "/mvp modify hub_gate perm xb.portal.vip") == xb_api.HOT_RET_CANCEL
+
+    // Non-op blocked by perm gate
+    assert dispatch_move(mut ctx, 200u64, 1u64, 0u8, "world", 0.5, 65.0, 16.5) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Op passes perm gate and goes to exact destination
+    assert dispatch_move(mut ctx, 201u64, 2u64, 2u8, "world", 0.5, 65.0, 16.5) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions[0] is .TeleportWorld { target, world, x, y, z, .. }
+        && target == 2u64 && world == "hub" && x == 10.0 && y == 80.0 && z == -5.0
+
+    // Remove portal restores zero-portal state
+    assert dispatch_cmd(mut ctx, 202u64, 2u64, "Admin", 2u8, "world", "/mvp remove hub_gate") == xb_api.HOT_RET_CANCEL
+    assert portal_count(ctx) == 0i64
+    assert dispatch_move(mut ctx, 300u64, 2u64, 2u8, "world", 0.5, 65.0, 16.5) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+}
+
+test "persistence survives fresh load and reload preserves live state" {
+    let ctx = xb_api.HotPluginContext.new("xb_worlds")
+    load_plugin(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, 2u64, "Admin", 2u8, "world", "/mv create sky void void 99") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Admin", 2u8, "sky", "/mv modify pvp false sky") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, "Admin", 2u8, "sky", "/mv modify alias SkyIsland") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 4u64, 2u64, "Admin", 2u8, "sky", "/mv gamerule doDaylightCycle false") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 5u64, 2u64, "Admin", 2u8, "world", "/mvp pos1 0 64 0") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 6u64, 2u64, "Admin", 2u8, "world", "/mvp pos2 2 66 2") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 7u64, 2u64, "Admin", 2u8, "world", "/mvp create to_sky sky 10 100 10") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 8u64, 2u64, "Admin", 2u8, "world", "/mvp modify to_sky perm staff.only") == xb_api.HOT_RET_CANCEL
+
+    // Simulate HOT_EVENT_RELOAD (live swap)
+    ctx.reload_count = 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 9u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert world_exists(ctx, "sky")
+    assert !is_world_pvp_enabled(ctx, "sky")
+    assert portal_count(ctx) == 1i64
+
+    // Simulate full runtime wipe keeping only persisted_data, then /mv reload
+    let _ = ctx.kv.remove("wmeta:sky")
+    let _ = ctx.kv.remove("walias:sky")
+    let _ = ctx.kv.remove("pmeta:to_sky")
+    let _ = ctx.kv.remove("pperm:to_sky")
+    let _ = ctx.flags.remove("wpvp:sky")
+    ctx.lists.insert(xb_api.own_str(KEY_WORLD_LIST), [])
+    ctx.lists.insert(xb_api.own_str(KEY_PORTAL_LIST), [])
+    ctx.counters.insert(xb_api.own_str(KEY_PORTAL_COUNT), 0i64)
+
+    assert dispatch_cmd(mut ctx, 10u64, 2u64, "Admin", 2u8, "world", "/mv reload") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("worlds=2")
+    assert ctx.reply_text.contains("portals=1")
+    assert world_exists(ctx, "sky")
+    assert !is_world_pvp_enabled(ctx, "sky")
+    assert get_world_alias(ctx, "sky") == "SkyIsland"
+    assert get_world_gamerule(ctx, "sky", "doDaylightCycle") is .Some(v) && v == "false"
+    assert get_portal(ctx, "to_sky") is .Some(p) && p.has_exact && p.dest_y == 100.0
+    assert get_portal_perm(ctx, "to_sky") == "staff.only"
+
+    // Portal chunk index was rebuilt after reload
+    assert dispatch_move(mut ctx, 100u64, 2u64, 2u8, "world", 1.0, 65.0, 1.0) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions[0] is .TeleportWorld { target, world, x, y, z, .. }
+        && target == 2u64 && world == "sky" && x == 10.0 && y == 100.0 && z == 10.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_move_zero_alloc(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_damage_zero_alloc(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+test "idle move with zero portals and damage with all pvp enabled allocate zero bytes" {
+    let ctx = xb_api.HotPluginContext.new("xb_worlds")
+    load_plugin(mut ctx)
+    assert portal_count(ctx) == 0i64
+    assert pvp_disabled_count(ctx) == 0i64
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_MOVE, 1u64, 1u64)
+    assert run_move_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, 2u64, 1u64)
+    assert run_damage_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !ctx.cancel_event
+}
+
+priv fn run_worlds_fuzz_ops(ops: [u8]) -> (u64, i64, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_worlds")
+    load_plugin(mut ctx)
+
+    for idx in 0u64..ops.len() {
+        let step = idx + 1u64
+        let b = ops[idx].to_u64()
+        let op = b % 8u64
+        let widx = (b / 8u64) % 3u64
+        let wname = if widx == 0u64 { "world" } else if widx == 1u64 { "w1" } else { "w2" }
+
+        if op == 0u64 {
+            let _ = dispatch_cmd(mut ctx, step, 2u64, "Admin", 2u8, "world", "/mv create $wname normal flat")
+        } else if op == 1u64 {
+            let _ = dispatch_cmd(mut ctx, step, 2u64, "Admin", 2u8, "world", "/mv unload $wname")
+            assert world_exists(ctx, "world")
+        } else if op == 2u64 {
+            let pvp_s = if (b % 2u64) == 0u64 { "false" } else { "true" }
+            let _ = dispatch_cmd(mut ctx, step, 2u64, "Admin", 2u8, "world", "/mv modify pvp $pvp_s $wname")
+        } else if op == 3u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, step, 2u64)
+            ctx.world_name = xb_api.own_str(wname)
+            let ret = handle_event(mut ctx)
+            if is_world_pvp_enabled(ctx, wname) {
+                assert ret == xb_api.HOT_RET_ALLOW
+            } else {
+                assert ret == xb_api.HOT_RET_CANCEL
+            }
+        } else if op == 4u64 {
+            let _ = dispatch_cmd(mut ctx, step, 2u64, "Admin", 2u8, "world", "/mvp pos1 0 64 0")
+            let _ = dispatch_cmd(mut ctx, step, 2u64, "Admin", 2u8, "world", "/mvp pos2 1 65 1")
+            let _ = dispatch_cmd(mut ctx, step, 2u64, "Admin", 2u8, "world", "/mvp create p$widx $wname")
+        } else if op == 5u64 {
+            let _ = dispatch_cmd(mut ctx, step, 2u64, "Admin", 2u8, "world", "/mvp remove p$widx")
+        } else if op == 6u64 {
+            let _ = dispatch_move(mut ctx, step, 1u64, 0u8, "world", 0.5, 64.5, 0.5)
+        } else {
+            ctx.reload_count += 1u64
+            ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, step, 2u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            assert world_exists(ctx, "world")
+        }
+
+        assert portal_count(ctx) == list_portal_names(ctx).len().cast_signed()
+    }
+
+    (list_world_names(ctx).len(), portal_count(ctx), ctx.events_handled)
+}
+
+test "fuzz xb_worlds world lifecycle pvp portals and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(64u64)
+    let r1 = run_worlds_fuzz_ops(ops.view_of())
+    let r2 = run_worlds_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}

@@ -1,0 +1,370 @@
+/// Unit tests for xb_hot_restart: snapshot round trips and rejection,
+/// versioned control messages, SCM_RIGHTS fd passing, memfd snapshots and
+/// fail-closed supervisor rollback.
+namespace xb_hot_restart
+
+priv fn test_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn sample_snapshot() -> ServerSnapshot {
+    let conns: Vec<ConnSnapshot> = Vec.with_capacity(2)
+    conns.push(ConnSnapshot {
+        conn_id: 7,
+        fd: 42,
+        peer: "127.0.0.1:5555",
+        uuid_hi: 0x1122334455667788,
+        uuid_lo: 0x99aabbccddeeff00,
+        name: "Steve",
+        protocol_version: 779,
+        compression_enabled: true,
+        compression_threshold: 256,
+        entity_id: 11,
+        x: 1.5,
+        y: 64.0,
+        z: -3.25,
+        yaw: 90.0,
+        pitch: -12.5,
+        unread_inbound: test_bytes("partial-inbound"),
+        unsent_outbound: test_bytes("queued-outbound"),
+    })
+    conns.push(ConnSnapshot {
+        conn_id: 8,
+        fd: 43,
+        peer: "[::1]:5556",
+        uuid_hi: 0,
+        uuid_lo: 1,
+        name: "Alex",
+        protocol_version: 778,
+        compression_enabled: false,
+        compression_threshold: -1,
+        entity_id: 12,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        unread_inbound: [],
+        unsent_outbound: [],
+    })
+    ServerSnapshot {
+        schema_version: HANDOFF_SCHEMA_VERSION.to_u32(),
+        protocol_version: 779,
+        tick: 123456,
+        next_entity_id: 500,
+        next_teleport_id: 77,
+        next_query_id: 88,
+        next_keepalive_id: 9001,
+        next_conn_id: 9,
+        conns,
+    }
+}
+
+test "snapshot_round_trip" {
+    let snap = sample_snapshot()
+    let enc = encode_snapshot(snap)?
+    let back = decode_snapshot(enc.bytes.view_of(), enc.crc32)?
+    assert back == snap
+    assert back.tick == 123456 && back.next_entity_id == 500
+    assert back.next_keepalive_id == 9001 && back.next_conn_id == 9
+    assert back.conns.len() == 2
+    assert back.conns[0].unread_inbound.len() == 15
+    assert back.conns[0].unsent_outbound.len() == 15
+    assert back.conns[1].compression_threshold == -1
+}
+
+test "snapshot_rejects_truncated_corrupt_wrong_magic_and_version" {
+    let snap = sample_snapshot()
+    let enc = encode_snapshot(snap)?
+
+    // Truncated envelope.
+    let short = enc.bytes.view_of()[0..(enc.bytes.len() - 3u64)]
+    let trunc_res: Result<ServerSnapshot, HotRestartError> = try {
+        .Ok(decode_snapshot(short, enc.crc32)?)
+    } catch {
+        e => .Err(e),
+    }
+    assert trunc_res.is_err()
+
+    // Corrupted body byte -> CRC mismatch.
+    let corrupt: Vec<u8> = Vec.with_capacity(enc.bytes.len())
+    for i in 0..enc.bytes.len() {
+        corrupt.push(enc.bytes[i])
+    }
+    corrupt[20] = corrupt[20] ^ 0xFFu8
+    let crc_res: Result<ServerSnapshot, HotRestartError> = try {
+        .Ok(decode_snapshot(corrupt.view_of(), enc.crc32)?)
+    } catch {
+        e => .Err(e),
+    }
+    assert crc_res.is_err()
+
+    // Wrong magic.
+    let bad_magic: Vec<u8> = Vec.with_capacity(enc.bytes.len())
+    for i in 0..enc.bytes.len() {
+        bad_magic.push(enc.bytes[i])
+    }
+    bad_magic[0] = 0u8
+    let magic_res: Result<ServerSnapshot, HotRestartError> = try {
+        .Ok(decode_snapshot(bad_magic.view_of(), enc.crc32)?)
+    } catch {
+        e => .Err(e),
+    }
+    assert magic_res.is_err()
+
+    // Wrong schema version.
+    let bad_ver: Vec<u8> = Vec.with_capacity(enc.bytes.len())
+    for i in 0..enc.bytes.len() {
+        bad_ver.push(enc.bytes[i])
+    }
+    bad_ver[8] = 2u8
+    let ver_res: Result<ServerSnapshot, HotRestartError> = try {
+        .Ok(decode_snapshot(bad_ver.view_of(), enc.crc32)?)
+    } catch {
+        e => .Err(e),
+    }
+    assert ver_res.is_err()
+}
+
+test "control_messages_round_trip_and_reject_bad_header" {
+    let hello = HandoffMsg.Hello { protocol_version: 779, generation: 3, freeze_start_unix_ms: 1700000000000 }
+    let b1 = encode_control(hello)?
+    assert decode_control(b1.view_of())? == hello
+
+    let lf = HandoffMsg.ListenerFds { has_game: true, has_rcon: false }
+    let b2 = encode_control(lf)?
+    assert decode_control(b2.view_of())? == lf
+
+    let blob = HandoffMsg.SnapshotBlob { uncompressed_len: 4096, crc32: 0xDEADBEEFu32 }
+    let b3 = encode_control(blob)?
+    assert decode_control(b3.view_of())? == blob
+
+    let batch = HandoffMsg.ClientFdBatch { conn_ids: [1u64, 2u64, 300u64] }
+    let b4 = encode_control(batch)?
+    assert decode_control(b4.view_of())? == batch
+
+    let end = HandoffMsg.EndOfTransfer { total_clients: 3 }
+    let b5 = encode_control(end)?
+    assert decode_control(b5.view_of())? == end
+
+    let ack = HandoffMsg.TakeoverAck { elapsed_ms: 42, adopted_players: 3 }
+    let b6 = encode_control(ack)?
+    assert decode_control(b6.view_of())? == ack
+
+    let rej = HandoffMsg.Reject { reason: "schema mismatch" }
+    let b7 = encode_control(rej)?
+    assert decode_control(b7.view_of())? == rej
+
+    // Bad magic.
+    let bad = std.bytes.Bytes.with_capacity(b1.len())
+    bad.push_byte(0u8)
+    bad.push_bytes(b1.view_of()[1..b1.len()])
+    let magic_res: Result<HandoffMsg, HotRestartError> = try {
+        .Ok(decode_control(bad.view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    assert magic_res.is_err()
+
+    // Unsupported version.
+    let bad2 = std.bytes.Bytes.with_capacity(b1.len())
+    bad2.push_bytes(b1.view_of()[0..8])
+    bad2.push_byte(9u8)
+    bad2.push_bytes(b1.view_of()[9..b1.len()])
+    let ver_res: Result<HandoffMsg, HotRestartError> = try {
+        .Ok(decode_control(bad2.view_of())?)
+    } catch {
+        e => .Err(e),
+    }
+    assert ver_res.is_err()
+
+    // Too many conn ids in one batch.
+    let ids: Vec<u64> = Vec.with_capacity(201)
+    for i in 0..201 {
+        ids.push(i)
+    }
+    let too_many = try {
+        let _ = encode_control(.ClientFdBatch { conn_ids: ids })?
+        false
+    } catch {
+        HotRestartError.TooManyFds => true,
+        _ => ?,
+    }
+    assert too_many
+}
+
+test "scm_rights_passes_fd_carrying_snapshot_bytes" {
+    provide { HotRestartSys } {
+        let pair = create_socketpair()?
+        let snap = sample_snapshot()
+        let enc = encode_snapshot(snap)?
+        let snap_fd = write_snapshot_fd(enc.bytes.view_of())?
+        let msg = HandoffMsg.SnapshotBlob { uncompressed_len: enc.bytes.len(), crc32: enc.crc32 }
+        let fd_arr: Vec<i32> = Vec.with_capacity(1)
+        fd_arr.push(snap_fd)
+        send_msg(pair.a, msg, fd_arr.view_of())?
+        close_fd(snap_fd)
+
+        let received = recv_msg(pair.b, 4u64)?
+        let .Some(r) = received else {
+            assert false
+            close_fd(pair.a)
+            close_fd(pair.b)
+            return
+        }
+        assert r.msg == msg
+        assert r.fds.len() == 1
+        let got_bytes = read_snapshot_fd(r.fds[0], enc.bytes.len())?
+        assert got_bytes.len() == enc.bytes.len()
+        for i in 0..got_bytes.len() {
+            assert got_bytes[i] == enc.bytes[i]
+        }
+        let back = decode_snapshot(got_bytes.view_of(), enc.crc32)?
+        assert back == snap
+        close_fd(pair.a)
+        close_fd(pair.b)
+    }
+}
+
+test "scm_rights_batches_200_fds_and_rejects_more" {
+    provide { HotRestartSys } {
+        let pair = create_socketpair()?
+        let base = write_snapshot_fd(std.bytes.of_str("x").view_of())?
+
+        // 201 FDs must be rejected before any syscall.
+        let too_many: Vec<i32> = Vec.with_capacity(201)
+        for _ in 0..201 {
+            too_many.push(base)
+        }
+        let one = std.bytes.of_str("z")
+        let rejected = try {
+            send_frame(pair.a, one.view_of(), too_many.view_of())?
+            false
+        } catch {
+            HotRestartError.TooManyFds => true,
+            _ => ?,
+        }
+        assert rejected
+
+        // 200 FDs pass in one SCM_RIGHTS batch.
+        let fds: Vec<i32> = Vec.with_capacity(200)
+        for _ in 0..200 {
+            fds.push(dup_fd(base)?)
+        }
+        let body = std.bytes.of_str("batch")
+        send_frame(pair.a, body.view_of(), fds.view_of())?
+        let frame = recv_frame(pair.b, 200u64)?
+        let .Some(f) = frame else {
+            assert false
+            close_fds(fds.view_of())
+            close_fd(base)
+            close_fd(pair.a)
+            close_fd(pair.b)
+            return
+        }
+        assert f.fds.len() == 200
+        for i in 0..f.fds.len() {
+            assert f.fds[i] >= 0
+        }
+        assert f.body.len() == body.len()
+        close_fds(f.fds.view_of())
+        close_fds(fds.view_of())
+        close_fd(base)
+        close_fd(pair.a)
+        close_fd(pair.b)
+    }
+}
+
+test "oversized_frame_length_is_rejected" {
+    provide { HotRestartSys } {
+        let pair = create_socketpair()?
+        // 0xFFFFFFFF length prefix exceeds MAX_CONTROL_FRAME_BYTES.
+        let hdr: Vec<u8> = Vec.with_capacity(4)
+        hdr.push(0xFFu8)
+        hdr.push(0xFFu8)
+        hdr.push(0xFFu8)
+        hdr.push(0xFFu8)
+        send_raw(pair.a, hdr.view_of())?
+        let rejected = try {
+            let _ = recv_frame(pair.b, 0u64)?
+            false
+        } catch {
+            HotRestartError.FrameTooLarge => true,
+            _ => ?,
+        }
+        assert rejected
+        close_fd(pair.a)
+        close_fd(pair.b)
+    }
+}
+
+test "supervisor_fail_closed_rollback_when_standby_rejects" {
+    let sup = Supervisor.new("/bin/active", "/bin/standby", "/bin/rollback")
+    assert !sup.old_worker_serving()
+    assert sup.begin_takeover()
+    assert sup.old_worker_serving()
+    assert !sup.begin_takeover()
+
+    // Standby rejects before commit: old worker keeps serving, active binary unchanged.
+    assert sup.on_takeover_reject()
+    assert sup.phase == .RolledBack
+    assert sup.old_worker_serving()
+    assert sup.active_binary == "/bin/active"
+    assert sup.takeover_acks == 0 && sup.takeover_rejects == 1
+    assert sup.generation == 0
+
+    // Timeout behaves the same way.
+    assert sup.begin_takeover()
+    assert sup.on_takeover_timeout()
+    assert sup.phase == .RolledBack
+    assert sup.active_binary == "/bin/active"
+    assert sup.takeover_rejects == 2
+
+    // Only an explicit ack promotes the standby.
+    assert sup.begin_takeover()
+    assert sup.on_takeover_ack(12, 3)
+    assert sup.phase == .Running
+    assert !sup.old_worker_serving()
+    assert sup.active_binary == "/bin/standby"
+    assert sup.generation == 1 && sup.takeover_acks == 1
+    assert sup.last_ack_elapsed_ms == 12 && sup.last_adopted_players == 3
+}
+
+test "supervisor_crash_budget_and_backoff" {
+    assert backoff_delay_ms(250, 10000, 0) == 0
+    assert backoff_delay_ms(250, 10000, 1) == 250
+    assert backoff_delay_ms(250, 10000, 2) == 500
+    assert backoff_delay_ms(250, 10000, 3) == 1000
+    assert backoff_delay_ms(250, 10000, 20) == 10000
+
+    let b = CrashBudget.new(2)
+    assert !b.record_quick_crash()
+    assert !b.exhausted()
+    assert b.record_quick_crash()
+    assert b.exhausted()
+    b.reset()
+    assert !b.exhausted()
+
+    let sup = Supervisor.new("/bin/active", "/bin/standby", "/bin/rollback")
+    let first = sup.on_active_worker_exit()
+    match first {
+        .Respawn { binary, delay_ms, rollback } => {
+            assert binary == "/bin/active"
+            assert delay_ms == 250
+            assert !rollback
+        },
+        .GiveUp => assert false,
+    }
+    let _ = sup.on_active_worker_exit()
+    let _ = sup.on_active_worker_exit()
+    let _ = sup.on_active_worker_exit()
+    let last = sup.on_active_worker_exit()
+    match last {
+        .GiveUp => (),
+        .Respawn { binary: _, delay_ms: _, rollback: _ } => assert false,
+    }
+}

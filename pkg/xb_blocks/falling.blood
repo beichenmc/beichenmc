@@ -1,0 +1,222 @@
+/// Vanilla MC 26.4 falling block physics (`sand`, `red_sand`, `gravel`, `anvil`, `concrete_powder`).
+/// Zero host capabilities (`caps: []`).
+namespace xb_blocks
+
+/// Vanilla falling block gravity per tick (`-0.04` blocks/tick^2).
+pub const FALLING_GRAVITY: f64 = -0.04
+
+/// Vanilla falling block vertical air drag multiplier (`0.98`).
+pub const FALLING_DRAG: f64 = 0.98
+
+/// Maximum anvil fall damage in HP (`40`).
+pub const ANVIL_MAX_DAMAGE: u32 = 40u32
+
+/// Active falling block entity state.
+@derive(Copy, Show)
+pub struct FallingBlockEntity {
+    pub pos_x: f64,
+    pub pos_y: f64,
+    pub pos_z: f64,
+    pub vy: f64,
+    pub state_id: u32,
+    pub start_y: f64,
+    pub fall_ticks: u32,
+    pub hurt_entities: bool,
+    pub alive: bool,
+}
+
+/// Outcome of advancing one `FallingBlockEntity` by one server tick.
+@derive(Copy, Eq, Show)
+pub enum FallingStepResult {
+    Airborne
+    Landed { pos: xb_math.BlockPos, state_id: u32, anvil_damage: u32 }
+    BrokenToDrop { pos: xb_math.BlockPos, state_id: u32 }
+}
+
+/// Returns `true` if a falling block can pass through or replace `state_id`
+/// (`air`, `water`, `lava`, `fire`, or any replaceable block).
+pub fn can_fall_through(table: BlockSemanticsTable, state_id: u32) -> bool {
+    let meta = table.meta(state_id)
+    meta.is_air || meta.liquid || meta.replaceable || meta.kind == BlockKind.Fire
+}
+
+/// True when a landing concrete powder at `pos` hardens into concrete: its own cell
+/// or any face except DOWN holds water (the DOWN face only counts from water itself).
+pub fn powder_solidifies(
+    table: BlockSemanticsTable,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+) -> bool {
+    if table.meta(world.get_block(pos)).kind == BlockKind.Water {
+        return true
+    }
+    for di in 0..6 {
+        let d = match di {
+            0 => xb_math.Direction.Down,
+            1 => xb_math.Direction.Up,
+            2 => xb_math.Direction.North,
+            3 => xb_math.Direction.South,
+            4 => xb_math.Direction.West,
+            _ => xb_math.Direction.East,
+        }
+        if d == xb_math.Direction.Down {
+            continue
+        }
+        if table.meta(world.get_block(pos.offset_dir(d, 1))).kind == BlockKind.Water {
+            return true
+        }
+    }
+    false
+}
+
+/// Only anvil variants (`anvil`, `chipped_anvil`, `damaged_anvil`) crush entities
+/// on landing; sand, red_sand, gravel, concrete_powder, dragon_egg and
+/// suspicious sand/gravel never deal fall/crush damage.
+pub fn falling_block_hurts_entities(kind: BlockKind) -> bool {
+    match kind {
+        .Anvil => true,
+        _ => false,
+    }
+}
+
+/// Vanilla anvil fall damage formula: `clamp(ceil(fall_dist - 1.0) * 2, 0, 40)`.
+pub fn compute_anvil_fall_damage(fall_dist: f64) -> u32 {
+    if fall_dist <= 1.0 {
+        return 0u32
+    }
+    let raw = xb_math.ceil_f64(fall_dist - 1.0) * 2
+    if raw <= 0 {
+        0u32
+    } else if raw.to_u32() > ANVIL_MAX_DAMAGE {
+        ANVIL_MAX_DAMAGE
+    } else {
+        raw.to_u32()
+    }
+}
+
+/// Checks if the block at `pos` should convert into a `FallingBlockEntity` and removes it from `world`.
+/// Returns `.None` if the block does not fall by gravity, is supported below, or cannot be cleared.
+pub fn check_spawn_falling(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+) -> Option<FallingBlockEntity> {
+    let st = world.get_block(pos)
+    let meta = table.meta(st)
+    if !meta.falls_by_gravity {
+        return .None
+    }
+    let below = world.get_block(pos.offset_dir(xb_math.Direction.Down, 1))
+    if !can_fall_through(table, below) {
+        return .None
+    }
+    if !world.set_block_checked(pos, table.ids.air) {
+        return .None
+    }
+    .Some(FallingBlockEntity {
+        pos_x: pos.x.to_f64() + 0.5,
+        pos_y: pos.y.to_f64(),
+        pos_z: pos.z.to_f64() + 0.5,
+        vy: 0.0,
+        state_id: st,
+        start_y: pos.y.to_f64(),
+        fall_ticks: 0u32,
+        hurt_entities: falling_block_hurts_entities(meta.kind),
+        alive: true,
+    })
+}
+
+/// Steps a falling block entity by one tick using vanilla gravity (`-0.04`) and drag (`0.98`),
+/// sweeping every integer Y cell traversed so high terminal velocity cannot tunnel through 1-block floors.
+/// Returns `(result, old_state_replaced)` where `old_state_replaced` is the block state overwritten on landing.
+pub fn step_falling_block_with_old(
+    mut fb: FallingBlockEntity,
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+) -> (FallingStepResult, u32) {
+    if !fb.alive {
+        return (FallingStepResult.Airborne, 0u32)
+    }
+    fb.vy += FALLING_GRAVITY
+    let start_cell_y = xb_math.floor_f64(fb.pos_y)
+    let next_y = fb.pos_y + fb.vy
+    let bx = xb_math.floor_f64(fb.pos_x)
+    let bz = xb_math.floor_f64(fb.pos_z)
+    let end_cell_y = xb_math.floor_f64(next_y)
+    let is_powder = table.meta(fb.state_id).kind == BlockKind.ConcretePowder
+
+    let cy = start_cell_y
+    loop {
+        if cy < end_cell_y {
+            break
+        }
+        let cur_pos = xb_math.BlockPos.new(bx, cy, bz)
+        let cur_state = world.get_block(cur_pos)
+        // Concrete powder hardens in the first water cell it enters (the highest
+        // spanned cell while falling); sand and friends keep falling through.
+        if is_powder && table.meta(cur_state).kind == BlockKind.Water {
+            let concrete = table.concrete_state_for(fb.state_id)
+            fb.alive = false
+            fb.pos_y = cy.to_f64()
+            if !world.set_block_checked(cur_pos, concrete) {
+                return (FallingStepResult.BrokenToDrop { pos: cur_pos, state_id: fb.state_id }, cur_state)
+            }
+            return (FallingStepResult.Landed { pos: cur_pos, state_id: concrete, anvil_damage: 0u32 }, cur_state)
+        }
+        if !can_fall_through(table, cur_state) {
+            let cur_meta = table.meta(cur_state)
+            fb.alive = false
+            if !cur_meta.solid_support {
+                // Landed into a non-solid non-replaceable block (e.g. torch, wheat, sapling): pop to item drop.
+                fb.pos_y = cy.to_f64()
+                return (FallingStepResult.BrokenToDrop { pos: cur_pos, state_id: fb.state_id }, cur_state)
+            }
+            // Hit a solid surface: settle directly above it.
+            let settle_pos = xb_math.BlockPos.new(bx, cy + 1, bz)
+            let settle_state = world.get_block(settle_pos)
+            fb.pos_y = (cy + 1).to_f64()
+            if can_fall_through(table, settle_state) {
+                if !world.set_block_checked(settle_pos, fb.state_id) {
+                    return (FallingStepResult.BrokenToDrop { pos: settle_pos, state_id: fb.state_id }, settle_state)
+                }
+                // A powder landing beside water hardens instead of placing the powder back.
+                let placed_state = fb.state_id
+                if is_powder && powder_solidifies(table, world, settle_pos) {
+                    let concrete = table.concrete_state_for(fb.state_id)
+                    if world.set_block_checked(settle_pos, concrete) {
+                        placed_state = concrete
+                    }
+                }
+                let fall_dist = fb.start_y - fb.pos_y
+                let dmg = if fb.hurt_entities && falling_block_hurts_entities(table.meta(fb.state_id).kind) {
+                    compute_anvil_fall_damage(fall_dist)
+                } else {
+                    0u32
+                }
+                return (FallingStepResult.Landed { pos: settle_pos, state_id: placed_state, anvil_damage: dmg }, settle_state)
+            }
+            return (FallingStepResult.BrokenToDrop { pos: settle_pos, state_id: fb.state_id }, settle_state)
+        }
+        if cy == end_cell_y {
+            break
+        }
+        cy -= 1
+    }
+
+    fb.pos_y = next_y
+    fb.vy *= FALLING_DRAG
+    fb.fall_ticks += 1u32
+    (FallingStepResult.Airborne, 0u32)
+}
+
+/// Steps a falling block entity by one tick using vanilla gravity (`-0.04`) and drag (`0.98`).
+/// Places the block when landing on solid support, or breaks to a drop if landing on a non-solid
+/// non-replaceable block (such as a torch or sapling).
+pub fn step_falling_block(
+    mut fb: FallingBlockEntity,
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+) -> FallingStepResult {
+    let (res, _) = step_falling_block_with_old(mut fb, mut world, table)
+    res
+}

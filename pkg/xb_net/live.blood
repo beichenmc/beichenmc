@@ -1,0 +1,3016 @@
+/// Production non-blocking TCP transport backed by `std.sys.Poll` (epoll/kqueue) and `std.sys.Net`.
+/// Zero `std.Unsafe`, bounded per-connection buffers, monotonic `ConnId` tokens, and clean FD teardown.
+namespace xb_net
+
+priv const LISTENER_TOKEN: u64 = 9223372036854775808
+priv const READ_CHUNK_BYTES: u64 = 16384
+priv const READ_LOOPS_PER_POLL: u64 = 4
+priv const INITIAL_BUF_CAP: u64 = 4096
+priv const FRAME_JOB_QUEUE_CAP: u64 = 4096
+priv const FRAME_MAX_PENDING_JOBS: u64 = 4096
+priv const FRAME_MAX_PENDING_BYTES: u64 = 67_108_864
+priv const FRAME_BATCH_MAX: u64 = 64
+priv const SINGLE_WORKER_BATCH_MAX: u64 = 8
+priv const FRAME_FAST_PATH_BYTES: u64 = 256
+priv const FRAME_SMALL_COALESCE_BYTES: u64 = 2048
+priv const FRAME_SCRATCH_POOL_LIMIT: u64 = 64
+priv const FRAME_CACHE_MIN_BYTES: u64 = 1024
+priv const FRAME_CACHE_MAX_PAYLOAD_BYTES: u64 = 262_144
+priv const FRAME_CACHE_MAX_ENTRIES: u64 = 512
+priv const FRAME_CACHE_MAX_BYTES: u64 = 8_388_608
+priv const FRAME_CACHE_HASH_SEED_B: u64 = 0x9E3779B97F4A7C15u64
+
+@derive(Copy, Eq, Hash)
+priv struct FrameCacheKey {
+    threshold: i32,
+    payload_len: u64,
+    h1: u64,
+    h2: u64,
+}
+
+priv fn compute_frame_cache_key(threshold: i32, payload: [u8]) -> Option<FrameCacheKey> {
+    if threshold < 0 { return .None }
+    let len = payload.len()
+    if len < threshold.to_u64() || len < FRAME_CACHE_MIN_BYTES || len > FRAME_CACHE_MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    .Some(FrameCacheKey {
+        threshold: threshold,
+        payload_len: len,
+        h1: std.hash.xxh64(payload, 0u64),
+        h2: std.hash.xxh64(payload, FRAME_CACHE_HASH_SEED_B),
+    })
+}
+priv const FLUSH_AT_BYTES: u64 = 65536
+
+@derive(Copy)
+priv enum IoStep {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+priv fn step_of(err: std.sys.IoError) -> IoStep {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv struct LiveConn {
+    fd: i32,
+    peer: str,
+    threshold: i32,
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    closing: bool,
+    close_reason: str,
+    pending_jobs: u64,
+    pending_bytes: u64,
+    /// Has output that waits for the next flush.
+    dirty: bool,
+    /// What the poller watches this socket for: 1 reading, 2 writing, 3 both.
+    watched: u8,
+}
+
+priv fn LiveConn.new(fd: i32, peer: str) -> LiveConn {
+    LiveConn {
+        fd: fd,
+        peer: peer.clone(),
+        threshold: -1,
+        inbox: std.bytes.Bytes.with_capacity(INITIAL_BUF_CAP),
+        outbox: std.bytes.Bytes.with_capacity(16384),
+        closing: false,
+        close_reason: "",
+        pending_jobs: 0,
+        pending_bytes: 0,
+        dirty: false,
+        watched: 1u8,
+    }
+}
+
+/// Reactor state owned behind `Shared<Mutex<LiveReactor>>` for `NetTransport.Live`.
+pub struct LiveReactor {
+    config: NetConfig,
+    listener_fd: i32,
+    bound_port: u16,
+    poll: std.sys.Poller,
+    closed: bool,
+    next_id: u64,
+    conns: Map<u64, LiveConn>,
+    /// Connections with unsent output, flushed together before the next poll.
+    dirty_ids: Vec<u64>,
+    fd_to_conn: Map<i32, u64>,
+    pending_events: Vec<NetEvent>,
+    pending_inbox_ids: Vec<u64>,
+    ready_buf: Vec<std.sys.PollEvent>,
+    compress_scratch: std.compress.deflate.CompressScratch,
+    inflate_scratch: std.compress.deflate.InflateScratch,
+    comp_buf: Vec<u8>,
+    tx_stage: std.bytes.Bytes,
+    pending_frame_jobs: u64,
+    pending_frame_bytes: u64,
+    frame_cache: Map<FrameCacheKey, Vec<u8>>,
+    frame_cache_order: std.VecDeque<FrameCacheKey>,
+    frame_cache_bytes: u64,
+    drain_buf: Vec<FrameResult>,
+}
+
+priv fn close_raw_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn watch_token(mut poll: std.sys.Poller, fd: i32, raw_token: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw_token }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let res: IoStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, max_bytes)?
+        if n == 0 { .Ended } else { .Moved { n: n } }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let res: IoStep = try {
+        .Moved { n: std.sys.Net.send_from(f, tx, from)? }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn write_vectored2_slices(fd: i32, a: [u8], b: [u8]) -> IoStep needs { std.sys.Net } {
+    if a.len() == 0u64 && b.len() == 0u64 {
+        return .Moved { n: 0u64 }
+    }
+    let f = std.os.from_raw(fd)
+    let res: IoStep = try {
+        .Moved { n: std.sys.Net.send_vectored2(f, a, b)? }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn interest_for(c: LiveConn) -> std.sys.Interest {
+    if c.closing {
+        std.sys.Interest.of(.Writable)
+    } else if c.outbox.len() > 0 {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+}
+
+priv fn update_conn_interest(mut poll: std.sys.Poller, id_raw: u64, mut c: LiveConn) -> bool needs { std.sys.Poll } {
+    if c.closing && c.outbox.is_empty() {
+        if c.pending_jobs == 0 {
+            return false
+        }
+        // Frames are still being encoded in the background; wake when drain appends them.
+        if c.watched != 0u8 {
+            c.watched = 0u8
+            std.sys.Poll.deregister(mut poll, c.fd) ?? ()
+        }
+        return true
+    }
+    let wanted = if c.closing { 2u8 } else if c.outbox.is_empty() { 1u8 } else { 3u8 }
+    if wanted == c.watched {
+        return true
+    }
+    c.watched = wanted
+    watch_token(mut poll, c.fd, id_raw, interest_for(c))
+}
+
+priv fn flush_conn_mode(mut poll: std.sys.Poller, id_raw: u64, mut c: LiveConn, drain_all: bool) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let total = c.outbox.len()
+    let sent: IoStep = loop (at: u64 = 0) {
+        if at == total {
+            break .Moved { n: at }
+        }
+        match write_some(c.fd, c.outbox, at) {
+            .Moved { n } => {
+                if n == 0 {
+                    break .Moved { n: at }
+                }
+                let next_at = at + n
+                // A short non-blocking write means the send buffer is full; wait for Writable.
+                if !drain_all && next_at < total {
+                    break .Moved { n: next_at }
+                }
+                continue(next_at)
+            },
+            .Blocked => break .Moved { n: at },
+            .Ended => break .Ended,
+            .Failed => break .Failed,
+        }
+    }
+    match sent {
+        .Moved { n } => {
+            if n > 0 {
+                c.outbox.consume(n)
+            }
+            update_conn_interest(mut poll, id_raw, mut c)
+        },
+        _ => false,
+    }
+}
+
+priv fn flush_conn(mut poll: std.sys.Poller, id_raw: u64, mut c: LiveConn) -> bool needs { std.sys.Poll, std.sys.Net } {
+    flush_conn_mode(mut poll, id_raw, mut c, false)
+}
+
+/// Sends `c.outbox` followed by `wire` in one vectored non-blocking syscall when possible.
+/// Preserves the invariant that all unsent bytes remain contiguous in `c.outbox`.
+/// Caller must ensure `c.outbox.len() + wire.len() <= max_outbox_bytes`.
+priv fn flush_outbox_plus_vec(
+    mut poll: std.sys.Poller,
+    id_raw: u64,
+    mut c: LiveConn,
+    wire: [u8],
+) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let ob_len = c.outbox.len()
+    let w_len = wire.len()
+    if ob_len == 0u64 && w_len == 0u64 {
+        return update_conn_interest(mut poll, id_raw, mut c)
+    }
+    let step = write_vectored2_slices(c.fd, c.outbox.view_of(), wire)
+    match step {
+        .Moved { n } => {
+            if n == 0u64 {
+                if w_len > 0u64 {
+                    c.outbox.push_bytes(wire)
+                }
+            } else if n < ob_len {
+                c.outbox.consume(n)
+                if w_len > 0u64 {
+                    c.outbox.push_bytes(wire)
+                }
+            } else if n == ob_len {
+                c.outbox.clear()
+                if w_len > 0u64 {
+                    c.outbox.push_bytes(wire)
+                }
+            } else {
+                let w_sent = n - ob_len
+                c.outbox.clear()
+                if w_sent < w_len {
+                    c.outbox.push_bytes(wire[w_sent..w_len])
+                }
+            }
+            update_conn_interest(mut poll, id_raw, mut c)
+        },
+        .Blocked => {
+            if w_len > 0u64 {
+                c.outbox.push_bytes(wire)
+            }
+            update_conn_interest(mut poll, id_raw, mut c)
+        },
+        .Ended | .Failed => false,
+    }
+}
+
+/// Sends `a` then `b` in one vectored non-blocking syscall when `c.outbox` is empty.
+/// Caller must ensure `c.outbox.is_empty()` and `a.len() + b.len() <= max_outbox_bytes`.
+priv fn flush_two_vecs(
+    mut poll: std.sys.Poller,
+    id_raw: u64,
+    mut c: LiveConn,
+    a: [u8],
+    b: [u8],
+) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let a_len = a.len()
+    let b_len = b.len()
+    if a_len == 0u64 && b_len == 0u64 {
+        return update_conn_interest(mut poll, id_raw, mut c)
+    }
+    let step = write_vectored2_slices(c.fd, a, b)
+    match step {
+        .Moved { n } => {
+            if n == 0u64 {
+                if a_len > 0u64 {
+                    c.outbox.push_bytes(a)
+                }
+                if b_len > 0u64 {
+                    c.outbox.push_bytes(b)
+                }
+            } else if n < a_len {
+                c.outbox.push_bytes(a[n..a_len])
+                if b_len > 0u64 {
+                    c.outbox.push_bytes(b)
+                }
+            } else if n == a_len {
+                if b_len > 0u64 {
+                    c.outbox.push_bytes(b)
+                }
+            } else {
+                let b_sent = n - a_len
+                if b_sent < b_len {
+                    c.outbox.push_bytes(b[b_sent..b_len])
+                }
+            }
+            update_conn_interest(mut poll, id_raw, mut c)
+        },
+        .Blocked => {
+            if a_len > 0u64 {
+                c.outbox.push_bytes(a)
+            }
+            if b_len > 0u64 {
+                c.outbox.push_bytes(b)
+            }
+            update_conn_interest(mut poll, id_raw, mut c)
+        },
+        .Ended | .Failed => false,
+    }
+}
+
+priv fn teardown_conn(mut r: LiveReactor, id_raw: u64, fd: i32, reason: str) needs { std.sys.Poll, std.sys.Net } {
+    let _ = r.fd_to_conn.remove(fd)
+    std.sys.Poll.deregister(mut r.poll, fd) ?? ()
+    close_raw_fd(fd)
+    r.pending_events.push(.Disconnected { id: ConnId { raw: id_raw }, reason: reason.clone() })
+}
+
+priv struct PeerTable {
+    peers: Map<i32, u32>,
+}
+
+/// Allocates a same-thread, server-scoped peer address table in `std.hot.box_new`.
+/// Returns a generation-tagged handle; release it with `drop_peer_table`.
+pub fn new_peer_table() -> u64 {
+    std.hot.box_new<PeerTable>(PeerTable { peers: Map.new() })
+}
+
+/// Releases a peer address table allocated by `new_peer_table`.
+/// Safe to call with `0u64` or an already-dropped handle.
+pub fn drop_peer_table(key: u64) {
+    if key == 0u64 {
+        return
+    }
+    let _ = std.hot.try_box_drop<PeerTable>(key)
+}
+
+priv fn store_peer_bits(peer_key: u64, raw_fd: i32, bits: u32) {
+    if peer_key == 0u64 || raw_fd < 0i32 {
+        return
+    }
+    let _ = std.hot.try_with_box_mut<PeerTable, ()>(peer_key) { mut tbl =>
+        if bits == 0u32 {
+            let _ = tbl.peers.remove(raw_fd)
+        } else {
+            tbl.peers.insert(raw_fd, bits)
+        }
+    }
+}
+
+priv fn remove_peer_entry(peer_key: u64, raw_fd: i32) {
+    if peer_key == 0u64 || raw_fd < 0i32 {
+        return
+    }
+    let _ = std.hot.try_with_box_mut<PeerTable, ()>(peer_key) { mut tbl =>
+        let _ = tbl.peers.remove(raw_fd)
+    }
+}
+
+priv fn take_peer_bits(peer_key: u64, raw_fd: i32) -> Option<u32> {
+    if peer_key == 0u64 || raw_fd < 0i32 {
+        return .None
+    }
+    let found: Option<Option<u32>> = std.hot.try_with_box_mut<PeerTable, Option<u32>>(peer_key) { mut tbl =>
+        tbl.peers.remove(raw_fd)
+    }
+    match found {
+        .Some(.Some(bits)) => if bits == 0u32 { .None } else { .Some(bits) },
+        _ => .None,
+    }
+}
+
+/// Wrapping `std.sys.Net` layer that resolves and stores each accepted native host socket's
+/// IPv4 peer address in the table identified by `peer_key` and removes entries on close
+/// (including RCON sockets and rejected connections) to prevent unbounded growth.
+pub layer PeerTracking(peer_key: u64): std.sys.Net needs { std.sys.Net, std.os.Libc } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let client = std.sys.Net.accept_nonblocking(listener)?
+        let is_native = std.sys.Net.native_fd(client).is_some()
+        if peer_key != 0u64 && is_native {
+            let bits: u32 = try {
+                std.os.peer_addr(client)?
+            } catch {
+                std.os.Errno { .. } => 0u32,
+            }
+            let raw_fd = std.os.into_raw(move client)
+            store_peer_bits(peer_key, raw_fd, bits)
+            std.os.from_raw(raw_fd)
+        } else {
+            move client
+        }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw_fd = std.os.into_raw(move fd)
+        remove_peer_entry(peer_key, raw_fd)
+        let f = std.os.from_raw(raw_fd)
+        std.sys.Net.close(move f)?
+    }
+    ..
+}
+
+/// Resolves the canonical IPv4 peer string for accepted sockets.
+/// Simulated/virtual sockets (and native reactors with `peer_key == 0`) keep synthetic
+/// `tcp:$fd` labels; when `peer_key != 0` on a native socket, performs a one-time take
+/// from the `PeerTracking` table and returns `.None` (fail closed) on any miss or error.
+priv fn resolve_peer_ip(peer_key: u64, is_native: bool, fd: i32) -> Option<str> {
+    if !is_native {
+        return .Some("tcp:$fd")
+    }
+    if fd < 0i32 {
+        return .None
+    }
+    if peer_key == 0u64 {
+        return .Some("tcp:$fd")
+    }
+    let .Some(bits) = take_peer_bits(peer_key, fd) else {
+        return .None
+    }
+    .Some(std.sys.Ipv4Addr.from_bits(bits).text())
+}
+
+priv fn accept_all(mut r: LiveReactor, mut out: Vec<NetEvent>) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(r.listener_fd)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                if r.conns.len() >= r.config.max_conns {
+                    std.sys.Net.close_quiet(move client)
+                    continue
+                }
+                let is_native = std.sys.Net.native_fd(client).is_some()
+                let _ = try { std.sys.Net.set_nonblocking(client, true)?; true } catch { std.sys.IoError { .. } => false }
+                let fd = std.os.into_raw(move client)
+                let peer_opt = resolve_peer_ip(r.config.peer_key, is_native, fd)
+                let .Some(peer) = peer_opt else {
+                    close_raw_fd(fd)
+                    continue
+                }
+                let id_raw = r.next_id
+                r.next_id += 1
+                if watch_token(mut r.poll, fd, id_raw, std.sys.Interest.of(.Readable)) {
+                    r.conns.insert(id_raw, LiveConn.new(fd, peer))
+                    r.fd_to_conn.insert(fd, id_raw)
+                    out.push(.Connected { id: ConnId { raw: id_raw }, peer: peer })
+                } else {
+                    close_raw_fd(fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn drain_conn_frames(
+    mut r: LiveReactor,
+    id_raw: u64,
+    mut c: LiveConn,
+    mut out: Vec<NetEvent>,
+) -> Option<str> {
+    if c.inbox.len() > r.config.max_inbox_bytes {
+        return .Some("inbox limit exceeded")
+    }
+    let total_len = c.inbox.len()
+    let consumed: u64 = 0
+    let err_reason: Option<str> = loop (at: u64 = 0) {
+        if at >= total_len {
+            consumed = at
+            break .None
+        }
+        let payload = Vec.new()
+        let status_opt: Option<DecodeStatus> = try {
+            .Some(decode_mc_frame_from_inbox(
+                c.inbox.view_of(),
+                at,
+                c.threshold,
+                r.config.max_frame_bytes,
+                MAX_UNCOMPRESSED_BYTES,
+                mut r.inflate_scratch,
+                mut payload,
+            )?)
+        } catch {
+            NetError.FrameTooLarge => {
+                consumed = at
+                break .Some("frame too large")
+            },
+            NetError.DecompressFailed => {
+                consumed = at
+                break .Some("decompress failed")
+            },
+            NetError.Io(_) | NetError.InvalidConn | NetError.OutboxFull | NetError.BindFailed(_) => {
+                consumed = at
+                break .Some("decode error")
+            },
+        }
+        let .Some(status) = status_opt else {
+            consumed = at
+            break .None
+        }
+        match status {
+            .NeedMore => {
+                consumed = at
+                break .None
+            },
+            .Decoded { next } => {
+                out.push(.Frame { id: ConnId { raw: id_raw }, payload: move payload })
+                // While uncompressed (threshold < 0), yield after 1 frame if trailing bytes
+                // remain so protocol-level transitions (e.g. MC 26.4 LoginAcknowledged ->
+                // set_compression) can switch framing before decoding pipelined bytes.
+                if c.threshold < 0 {
+                    if next < total_len {
+                        r.pending_inbox_ids.push(id_raw)
+                    }
+                    consumed = next
+                    break .None
+                }
+                continue(next)
+            },
+        }
+    }
+    if err_reason is .None && consumed > 0 {
+        c.inbox.consume(consumed)
+    }
+    err_reason
+}
+
+priv fn handle_client_event(
+    mut r: LiveReactor,
+    id_raw: u64,
+    readable: bool,
+    writable: bool,
+    dead: bool,
+    mut out: Vec<NetEvent>,
+) needs { std.sys.Poll, std.sys.Net } {
+    let held = r.conns.remove(id_raw)
+    let .Some(c) = held else { return }
+    let fd = c.fd
+    if dead && !readable && !c.closing {
+        let _ = r.fd_to_conn.remove(fd)
+        std.sys.Poll.deregister(mut r.poll, fd) ?? ()
+        close_raw_fd(fd)
+        out.push(.Disconnected { id: ConnId { raw: id_raw }, reason: "peer closed" })
+        return
+    }
+    let close_reason: Option<str> = .None
+    if readable && !c.closing {
+        close_reason = loop (i: u64 = 0) {
+            if i >= READ_LOOPS_PER_POLL {
+                break .None
+            }
+            if c.inbox.len() > r.config.max_inbox_bytes {
+                break .Some("inbox limit exceeded")
+            }
+            let room = r.config.max_inbox_bytes + 1 - c.inbox.len()
+            let want = if room < READ_CHUNK_BYTES { room } else { READ_CHUNK_BYTES }
+            match read_some(fd, mut c.inbox, want) {
+                .Moved { n: _ } => {
+                    let decoded_before = out.len()
+                    match drain_conn_frames(mut r, id_raw, mut c, mut out) {
+                        .Some(reason) => break .Some(reason),
+                        .None => {
+                            // While uncompressed (threshold < 0), yield after decoding one frame so
+                            // the server can call set_compression before reading any follow-up packet.
+                            if c.threshold < 0 && out.len() > decoded_before {
+                                break .None
+                            }
+                            continue(i + 1)
+                        },
+                    }
+                },
+                .Blocked => break .None,
+                .Ended => break .Some("eof"),
+                .Failed => break .Some("read error"),
+            }
+        }
+    }
+    let should_flush = writable
+        || (!c.outbox.is_empty() && c.watched != 3u8 && c.watched != 2u8)
+        || (c.closing && c.outbox.is_empty() && c.pending_jobs == 0)
+    if close_reason is .None && should_flush {
+        if !flush_conn(mut r.poll, id_raw, mut c) {
+            close_reason = if c.closing { .Some(c.close_reason.clone()) } else { .Some("write error") }
+        }
+    }
+    if close_reason is .None && dead {
+        close_reason = .Some("hangup")
+    }
+    match close_reason {
+        .None => {
+            r.conns.insert(id_raw, move c)
+        },
+        .Some(reason) => {
+            let _ = r.fd_to_conn.remove(fd)
+            std.sys.Poll.deregister(mut r.poll, fd) ?? ()
+            close_raw_fd(fd)
+            out.push(.Disconnected { id: ConnId { raw: id_raw }, reason: reason })
+        },
+    }
+}
+
+/// Binds a non-blocking TCP listener and registers it with a fresh `std.sys.Poller`.
+pub fn LiveReactor.bind(config: NetConfig) -> LiveReactor needs { std.sys.Poll, std.sys.Net } fails { NetError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(config.bind_ip), config.port)
+    let opts = std.sys.ListenOptions { reuse_addr: true, backlog: config.backlog }
+    let listener = try {
+        std.sys.Net.listen(addr, opts)?
+    } catch {
+        std.sys.IoError { .. } => {
+            fail .BindFailed("failed to listen")
+        },
+    }
+    let actual_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail .Io(err)
+        },
+    }
+    let nb_err: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    let raw_listener = std.os.into_raw(move listener)
+    if nb_err is .Some(err) {
+        close_raw_fd(raw_listener)
+        fail .Io(err)
+    }
+    let poll = try {
+        std.sys.Poll.open()?
+    } catch {
+        err => {
+            close_raw_fd(raw_listener)
+            fail .Io(err)
+        },
+    }
+    if !watch_token(mut poll, raw_listener, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+        std.sys.Poll.close(mut poll) ?? ()
+        close_raw_fd(raw_listener)
+        fail .BindFailed("failed to register listener")
+    }
+    LiveReactor {
+        config: config,
+        listener_fd: raw_listener,
+        bound_port: actual_port,
+        poll: move poll,
+        closed: false,
+        next_id: 1,
+        conns: Map.new(),
+        dirty_ids: Vec.with_capacity(64),
+        fd_to_conn: Map.new(),
+        pending_events: Vec.with_capacity(64),
+        pending_inbox_ids: Vec.with_capacity(16),
+        ready_buf: Vec.with_capacity(std.sys.POLL_BATCH),
+        compress_scratch: std.compress.deflate.CompressScratch.new(),
+        inflate_scratch: std.compress.deflate.InflateScratch.new(),
+        comp_buf: Vec.with_capacity(INITIAL_BUF_CAP),
+        tx_stage: std.bytes.Bytes.with_capacity(INITIAL_BUF_CAP),
+        pending_frame_jobs: 0,
+        pending_frame_bytes: 0,
+        frame_cache: Map.new(),
+        frame_cache_order: std.VecDeque.with_capacity(FRAME_CACHE_MAX_ENTRIES),
+        frame_cache_bytes: 0u64,
+        drain_buf: Vec.with_capacity(256),
+    }
+}
+
+pub fn LiveReactor.local_port(r: LiveReactor) -> u16 {
+    r.bound_port
+}
+
+pub fn LiveReactor.conn_count(r: LiveReactor) -> u64 {
+    r.conns.len()
+}
+
+pub fn LiveReactor.poll_events(
+    mut r: LiveReactor,
+    timeout_ns: Option<u64>,
+    mut out: Vec<NetEvent>,
+) -> u64 needs { std.sys.Poll, std.sys.Net } fails { NetError } {
+    let start_len = out.len()
+    r.flush_dirty()
+    if !r.pending_events.is_empty() {
+        out.append_move(move r.pending_events)
+        r.pending_events = Vec.with_capacity(64)
+    }
+    if r.closed {
+        return out.len() - start_len
+    }
+    if !r.pending_inbox_ids.is_empty() {
+        let pending_ids = std.mem.replace(mut r.pending_inbox_ids, [])
+        for i in 0..pending_ids.len() {
+            let cid = pending_ids[i]
+            let held = r.conns.remove(cid)
+            let .Some(c) = held else { continue }
+            if c.closing || c.inbox.is_empty() {
+                r.conns.insert(cid, move c)
+                continue
+            }
+            let err_opt = drain_conn_frames(mut r, cid, mut c, mut out)
+            match err_opt {
+                .None => {
+                    r.conns.insert(cid, move c)
+                },
+                .Some(reason) => {
+                    let _ = r.fd_to_conn.remove(c.fd)
+                    std.sys.Poll.deregister(mut r.poll, c.fd) ?? ()
+                    close_raw_fd(c.fd)
+                    out.push(.Disconnected { id: ConnId { raw: cid }, reason })
+                },
+            }
+        }
+        pending_ids.clear()
+        if r.pending_inbox_ids.is_empty() {
+            r.pending_inbox_ids = move pending_ids
+        } else {
+            let extra = std.mem.replace(mut r.pending_inbox_ids, move pending_ids)
+            r.pending_inbox_ids.append_move(move extra)
+        }
+    }
+    let wait_timeout: Option<u64> = if out.len() > start_len { .Some(0u64) } else { timeout_ns }
+    r.ready_buf.clear()
+    let wait_err: Option<std.sys.IoError> = try {
+        let _ = std.sys.Poll.wait(mut r.poll, mut r.ready_buf, wait_timeout)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    if wait_err is .Some(err) {
+        match err.kind {
+            .Other(code) => if code == std.os.EINTR { return out.len() - start_len },
+            _ => (),
+        }
+        fail .Io(err)
+    }
+    let ready_count = r.ready_buf.len()
+    for i in 0..ready_count {
+        let ev = r.ready_buf[i]
+        if ev.token.raw == LISTENER_TOKEN {
+            accept_all(mut r, mut out)
+        } else {
+            handle_client_event(mut r, ev.token.raw, ev.readable, ev.writable, ev.hangup || ev.error, mut out)
+        }
+    }
+    r.flush_dirty()
+    out.len() - start_len
+}
+
+pub fn LiveReactor.send_frame(mut r: LiveReactor, id: ConnId, payload: [u8]) needs { std.sys.Poll, std.sys.Net } fails { NetError } {
+    if r.closed {
+        fail .InvalidConn
+    }
+    let held = r.conns.remove(id.raw)
+    let .Some(c) = held else {
+        fail .InvalidConn
+    }
+    if c.closing {
+        r.conns.insert(id.raw, move c)
+        fail .InvalidConn
+    }
+    let payload_len = payload.len()
+    let threshold = c.threshold
+    let max_out = r.config.max_outbox_bytes
+    let direct = threshold < 0 || payload_len == 0u64 || payload_len < threshold.to_u64()
+    if direct {
+        if frame_exceeds_limit(payload_len, threshold, r.config.max_frame_bytes) {
+            r.conns.insert(id.raw, move c)
+            fail .FrameTooLarge
+        }
+        let wire_len = if threshold < 0 {
+            varint_len(payload_len.to_u32()) + payload_len
+        } else {
+            varint_len((1u64 + payload_len).to_u32()) + 1u64 + payload_len
+        }
+        if wire_len > max_out || c.outbox.len() > max_out - wire_len {
+            r.conns.insert(id.raw, move c)
+            fail .OutboxFull
+        }
+        let enc_err: Option<NetError> = try {
+            encode_mc_frame(
+                payload,
+                threshold,
+                r.config.max_frame_bytes,
+                mut r.compress_scratch,
+                mut r.comp_buf,
+                mut c.outbox,
+            )?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if enc_err is .Some(err) {
+            r.conns.insert(id.raw, move c)
+            fail err
+        }
+    } else {
+        r.tx_stage.clear()
+        let enc_err: Option<NetError> = try {
+            encode_mc_frame(
+                payload,
+                threshold,
+                r.config.max_frame_bytes,
+                mut r.compress_scratch,
+                mut r.comp_buf,
+                mut r.tx_stage,
+            )?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if enc_err is .Some(err) {
+            r.conns.insert(id.raw, move c)
+            fail err
+        }
+        if r.tx_stage.len() > max_out || c.outbox.len() > max_out - r.tx_stage.len() {
+            r.conns.insert(id.raw, move c)
+            fail .OutboxFull
+        }
+        c.outbox.push_bytes(r.tx_stage.view_of())
+    }
+    // One write per tick and connection instead of one per packet; large output goes out at once.
+    if c.outbox.len() < FLUSH_AT_BYTES || c.watched == 3u8 {
+        if c.watched != 3u8 && !c.dirty {
+            c.dirty = true
+            r.dirty_ids.push(id.raw)
+        }
+        r.conns.insert(id.raw, move c)
+        return
+    }
+    if flush_conn(mut r.poll, id.raw, mut c) {
+        r.conns.insert(id.raw, move c)
+    } else {
+        teardown_conn(mut r, id.raw, c.fd, "write error")
+        fail .Io(std.sys.IoError { kind: .BrokenPipe, path: "" })
+    }
+}
+
+/// Writes the collected output of every connection that has some.
+pub fn LiveReactor.flush_dirty(mut r: LiveReactor) needs { std.sys.Poll, std.sys.Net } {
+    if r.dirty_ids.is_empty() {
+        return
+    }
+    if r.closed {
+        r.dirty_ids.clear()
+        return
+    }
+    let count = r.dirty_ids.len()
+    for i in 0..count {
+        let id_raw = r.dirty_ids[i]
+        let held = r.conns.remove(id_raw)
+        let .Some(c) = held else {
+            continue
+        }
+        if !c.dirty {
+            r.conns.insert(id_raw, move c)
+            continue
+        }
+        c.dirty = false
+        if (c.outbox.is_empty() && !c.closing) || (c.watched == 3u8 || (c.watched == 2u8 && !c.outbox.is_empty())) {
+            r.conns.insert(id_raw, move c)
+            continue
+        }
+        if flush_conn(mut r.poll, id_raw, mut c) {
+            r.conns.insert(id_raw, move c)
+        } else {
+            let reason = if c.closing { c.close_reason.clone() } else { "write error" }
+            teardown_conn(mut r, id_raw, c.fd, reason)
+        }
+    }
+    r.dirty_ids.clear()
+}
+
+pub fn LiveReactor.set_compression(mut r: LiveReactor, id: ConnId, threshold: i32) fails { NetError } {
+    let held = r.conns.remove(id.raw)
+    let .Some(c) = held else {
+        fail .InvalidConn
+    }
+    c.threshold = threshold
+    r.conns.insert(id.raw, move c)
+}
+
+pub fn LiveReactor.disconnect(mut r: LiveReactor, id: ConnId, reason: str) needs { std.sys.Poll, std.sys.Net } {
+    if r.closed {
+        return
+    }
+    let held = r.conns.remove(id.raw)
+    let .Some(c) = held else {
+        return
+    }
+    c.closing = true
+    c.close_reason = reason.clone()
+    c.dirty = false
+    if c.outbox.is_empty() && c.pending_jobs == 0 {
+        teardown_conn(mut r, id.raw, c.fd, reason)
+        return
+    }
+    if flush_conn(mut r.poll, id.raw, mut c) {
+        r.conns.insert(id.raw, move c)
+    } else {
+        teardown_conn(mut r, id.raw, c.fd, reason)
+    }
+}
+
+/// Closes all open client FDs, the poller, and the listener FD. Safe to call more than once.
+pub fn LiveReactor.close(mut r: LiveReactor) needs { std.sys.Poll, std.sys.Net } {
+    if r.closed {
+        return
+    }
+    r.flush_dirty()
+    r.closed = true
+    r.pending_frame_jobs = 0
+    r.pending_frame_bytes = 0
+    r.dirty_ids.clear()
+    r.frame_cache.clear()
+    r.frame_cache_order.clear()
+    r.frame_cache_bytes = 0u64
+    let keys = Vec.with_capacity(r.conns.len())
+    let kv = r.conns.keys_view()
+    for i in 0..kv.len() {
+        keys.push(kv[i])
+    }
+    for i in 0..keys.len() {
+        let id_raw = keys[i]
+        let held = r.conns.remove(id_raw)
+        if held is .Some(c) {
+            let _ = r.fd_to_conn.remove(c.fd)
+            std.sys.Poll.deregister(mut r.poll, c.fd) ?? ()
+            close_raw_fd(c.fd)
+            r.pending_events.push(.Disconnected { id: ConnId { raw: id_raw }, reason: "shutdown" })
+        }
+    }
+    std.sys.Poll.close(mut r.poll) ?? ()
+    close_raw_fd(r.listener_fd)
+}
+
+priv const BUF_POOL_SMALL_MAX_CAP: u64 = 4096
+priv const BUF_POOL_MED_MAX_CAP: u64 = 16384
+priv const BUF_POOL_LARGE_MAX_CAP: u64 = 262_144
+priv const BUF_POOL_SMALL_LIMIT: u64 = 128
+priv const BUF_POOL_MED_LIMIT: u64 = 64
+priv const BUF_POOL_LARGE_LIMIT: u64 = 64
+priv const BUF_POOL_LARGE_BYTES_MAX: u64 = 8_388_608
+
+priv fn rounded_pool_cap(want_cap: u64) -> u64 {
+    if want_cap > BUF_POOL_MED_MAX_CAP && want_cap <= 32768u64 {
+        32768u64
+    } else if want_cap > 32768u64 && want_cap <= 65536u64 {
+        65536u64
+    } else {
+        want_cap
+    }
+}
+
+priv struct BufPool {
+    small: Vec<std.bytes.Bytes>,
+    medium: Vec<std.bytes.Bytes>,
+    large: Vec<std.bytes.Bytes>,
+    large_bytes: u64,
+}
+
+priv fn BufPool.new() -> BufPool {
+    BufPool {
+        small: Vec.with_capacity(32),
+        medium: Vec.with_capacity(16),
+        large: Vec.with_capacity(16),
+        large_bytes: 0u64,
+    }
+}
+
+priv fn take_pooled_bytes(
+    pool: std.sync.Mutex<BufPool>,
+    want_cap: u64,
+) -> std.bytes.Bytes {
+    let popped: Option<std.bytes.Bytes> = pool.with { mut p =>
+        if want_cap <= BUF_POOL_SMALL_MAX_CAP {
+            (try p.small.pop()).ok()
+        } else if want_cap <= BUF_POOL_MED_MAX_CAP {
+            (try p.medium.pop()).ok()
+        } else if want_cap <= BUF_POOL_LARGE_MAX_CAP {
+            let n = p.large.len()
+            let found: Option<u64> = .None
+            loop (i_p1: u64 = n) {
+                if i_p1 == 0 { break }
+                let idx = i_p1 - 1
+                if p.large[idx].cap() >= want_cap {
+                    found = .Some(idx)
+                    break
+                }
+                continue(idx)
+            }
+            match found {
+                .Some(idx) => {
+                    let last = n - 1
+                    if idx != last {
+                        let lm = p.large.items.slice_mut(0, n)
+                        let tmp = std.mem.replace(mut lm[idx], std.bytes.Bytes.new())
+                        lm[idx] = std.mem.replace(mut lm[last], move tmp)
+                    }
+                },
+                .None => (),
+            }
+            let out = (try p.large.pop()).ok()
+            match move out {
+                .Some(b) => {
+                    let c = b.cap()
+                    p.large_bytes = if p.large_bytes >= c { p.large_bytes - c } else { 0u64 }
+                    .Some(move b)
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+    }
+    let alloc_cap = rounded_pool_cap(want_cap)
+    match move popped {
+        .Some(b) => {
+            b.clear()
+            if b.cap() < alloc_cap {
+                b.reserve(alloc_cap)
+            }
+            move b
+        },
+        .None => std.bytes.Bytes.with_capacity(alloc_cap),
+    }
+}
+
+priv fn return_pooled_bytes_batch(
+    pool: std.sync.Mutex<BufPool>,
+    move items: Vec<std.bytes.Bytes>,
+) {
+    if items.is_empty() {
+        return
+    }
+    let count = items.len()
+    let holder: Option<Vec<std.bytes.Bytes>> = .Some(move items)
+    pool.with { mut p =>
+        let held = std.mem.replace(mut holder, .None)
+        match move held {
+            .Some(list) => {
+                let lmut = list.items.slice_mut(0u64, count)
+                for i in 0..count {
+                    let buf = std.mem.replace(mut lmut[i], std.bytes.Bytes.new())
+                    let cap = buf.cap()
+                    if cap == 0u64 || cap > BUF_POOL_LARGE_MAX_CAP {
+                        continue
+                    }
+                    buf.clear()
+                    if cap <= BUF_POOL_SMALL_MAX_CAP {
+                        if p.small.len() < BUF_POOL_SMALL_LIMIT {
+                            p.small.push(move buf)
+                        }
+                    } else if cap <= BUF_POOL_MED_MAX_CAP {
+                        if p.medium.len() < BUF_POOL_MED_LIMIT {
+                            p.medium.push(move buf)
+                        }
+                    } else if p.large.len() < BUF_POOL_LARGE_LIMIT && cap <= BUF_POOL_LARGE_BYTES_MAX && p.large_bytes <= BUF_POOL_LARGE_BYTES_MAX - cap {
+                        p.large_bytes += cap
+                        p.large.push(move buf)
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+priv struct WirePool {
+    small: Vec<Vec<u8>>,
+    medium: Vec<Vec<u8>>,
+    large: Vec<Vec<u8>>,
+    large_bytes: u64,
+}
+
+priv fn WirePool.new() -> WirePool {
+    WirePool {
+        small: Vec.with_capacity(32),
+        medium: Vec.with_capacity(16),
+        large: Vec.with_capacity(16),
+        large_bytes: 0u64,
+    }
+}
+
+priv fn pop_vec_or_empty(mut v: Vec<Vec<u8>>) -> Vec<u8> {
+    (try v.pop()).ok() ?? []
+}
+
+priv fn pop_large_vec(mut p: WirePool, want_cap: u64) -> Vec<u8> {
+    let n = p.large.len()
+    if n == 0u64 {
+        return []
+    }
+    let found: Option<u64> = .None
+    loop (i_p1: u64 = n) {
+        if i_p1 == 0u64 { break }
+        let idx = i_p1 - 1u64
+        if p.large[idx].cap() >= want_cap {
+            found = .Some(idx)
+            break
+        }
+        continue(idx)
+    }
+    match found {
+        .Some(idx) => {
+            let last = n - 1u64
+            if idx != last {
+                let lm = p.large.items.slice_mut(0u64, n)
+                let tmp = std.mem.replace(mut lm[idx], [])
+                lm[idx] = std.mem.replace(mut lm[last], move tmp)
+            }
+        },
+        .None => (),
+    }
+    let popped = (try p.large.pop()).ok()
+    match move popped {
+        .Some(v) => {
+            let c = v.cap()
+            p.large_bytes = if p.large_bytes >= c { p.large_bytes - c } else { 0u64 }
+            move v
+        },
+        .None => [],
+    }
+}
+
+priv fn take_pooled_vec(
+    pool: std.sync.Mutex<WirePool>,
+    want_cap: u64,
+) -> Vec<u8> {
+    let popped: Vec<u8> = pool.with { mut p =>
+        if want_cap <= BUF_POOL_SMALL_MAX_CAP {
+            pop_vec_or_empty(mut p.small)
+        } else if want_cap <= BUF_POOL_MED_MAX_CAP {
+            pop_vec_or_empty(mut p.medium)
+        } else if want_cap <= BUF_POOL_LARGE_MAX_CAP {
+            pop_large_vec(mut p, want_cap)
+        } else {
+            []
+        }
+    }
+    let alloc_cap = rounded_pool_cap(want_cap)
+    if popped.cap() < alloc_cap {
+        if popped.cap() == 0u64 {
+            return Vec.with_capacity(alloc_cap)
+        }
+        popped.clear()
+        popped.reserve_u8(alloc_cap)
+    } else {
+        popped.clear()
+    }
+    popped
+}
+
+priv fn take_pooled_vec_batch(
+    pool: std.sync.Mutex<WirePool>,
+    want_caps: [u64],
+) -> Vec<Vec<u8>> {
+    let count = want_caps.len()
+    if count == 0u64 {
+        return []
+    }
+    let bufs: Vec<Vec<u8>> = pool.with { mut p =>
+        let taken: Vec<Vec<u8>> = Vec.with_capacity(count)
+        for i in 0..count {
+            let wc = want_caps[i]
+            if wc == 0u64 {
+                taken.push([])
+            } else if wc <= BUF_POOL_SMALL_MAX_CAP {
+                taken.push(pop_vec_or_empty(mut p.small))
+            } else if wc <= BUF_POOL_MED_MAX_CAP {
+                taken.push(pop_vec_or_empty(mut p.medium))
+            } else if wc <= BUF_POOL_LARGE_MAX_CAP {
+                taken.push(pop_large_vec(mut p, wc))
+            } else {
+                taken.push([])
+            }
+        }
+        move taken
+    }
+    let bmut = bufs.items.slice_mut(0u64, count)
+    for i in 0..count {
+        let wc = want_caps[i]
+        if wc > 0u64 {
+            let alloc_cap = rounded_pool_cap(wc)
+            bmut[i].clear()
+            if bmut[i].cap() < alloc_cap {
+                if bmut[i].cap() == 0u64 {
+                    bmut[i] = Vec.with_capacity(alloc_cap)
+                } else {
+                    bmut[i].reserve_u8(alloc_cap)
+                }
+            }
+        }
+    }
+    bufs
+}
+
+priv fn return_pooled_vec_batch(
+    pool: std.sync.Mutex<WirePool>,
+    move items: Vec<Vec<u8>>,
+) {
+    if items.is_empty() {
+        return
+    }
+    let count = items.len()
+    let holder: Option<Vec<Vec<u8>>> = .Some(move items)
+    pool.with { mut p =>
+        let held = std.mem.replace(mut holder, .None)
+        match move held {
+            .Some(list) => {
+                let lmut = list.items.slice_mut(0u64, count)
+                for i in 0..count {
+                    let buf = std.mem.replace(mut lmut[i], [])
+                    // Capture cap before clear so VM and native both bucket accurately.
+                    let cap = buf.cap()
+                    if cap == 0u64 || cap > BUF_POOL_LARGE_MAX_CAP {
+                        continue
+                    }
+                    buf.clear()
+                    if cap <= BUF_POOL_SMALL_MAX_CAP {
+                        if p.small.len() < BUF_POOL_SMALL_LIMIT {
+                            p.small.push(move buf)
+                        }
+                    } else if cap <= BUF_POOL_MED_MAX_CAP {
+                        if p.medium.len() < BUF_POOL_MED_LIMIT {
+                            p.medium.push(move buf)
+                        }
+                    } else if p.large.len() < BUF_POOL_LARGE_LIMIT && cap <= BUF_POOL_LARGE_BYTES_MAX && p.large_bytes <= BUF_POOL_LARGE_BYTES_MAX - cap {
+                        p.large_bytes += cap
+                        p.large.push(move buf)
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+priv fn make_empty_result() -> FrameResult {
+    FrameResult { conn: 0, reserved: 0, ok: false, wire: [], wire_start: 0u64, cache_key: .None }
+}
+
+priv struct FrameJob {
+    conn: u64,
+    threshold: i32,
+    max_frame_bytes: u64,
+    reserved: u64,
+    payload: std.bytes.Bytes,
+    cache_key: Option<FrameCacheKey>,
+    pre_encoded: Option<Vec<u8>>,
+}
+
+priv struct FrameResult {
+    conn: u64,
+    reserved: u64,
+    ok: bool,
+    wire: Vec<u8>,
+    wire_start: u64,
+    cache_key: Option<FrameCacheKey>,
+}
+
+priv struct FrameWorkSlot {
+    job: FrameJob,
+    result: FrameResult,
+}
+
+priv fn make_empty_slot() -> FrameWorkSlot {
+    FrameWorkSlot {
+        job: make_empty_job(),
+        result: make_empty_result(),
+    }
+}
+
+priv struct EncodeScratch {
+    compress: std.compress.deflate.CompressScratch,
+}
+
+priv fn EncodeScratch.new() -> EncodeScratch {
+    EncodeScratch {
+        compress: std.compress.deflate.CompressScratch.new(),
+    }
+}
+
+priv struct FrameTicket {
+    conn: u64,
+    threshold: i32,
+    max_frame_bytes: u64,
+    reserved: u64,
+    cache_key: Option<FrameCacheKey>,
+}
+
+priv enum BeginOutcome {
+    Sent
+    Queue { ticket: FrameTicket }
+    QueuePreEncoded { ticket: FrameTicket, wire: Vec<u8> }
+}
+
+priv fn LiveReactor.cache_wire_frame(mut r: LiveReactor, key: FrameCacheKey, wire: [u8]) {
+    let wlen = wire.len()
+    if wlen == 0 || wlen > FRAME_CACHE_MAX_BYTES || r.frame_cache.contains(key) { return }
+    while r.frame_cache.len() >= FRAME_CACHE_MAX_ENTRIES || r.frame_cache_bytes > FRAME_CACHE_MAX_BYTES - wlen {
+        let .Some(oldest) = r.frame_cache_order.pop_front() else { break }
+        if r.frame_cache.remove(oldest) is .Some(old_wire) {
+            let olen = old_wire.len()
+            r.frame_cache_bytes = if r.frame_cache_bytes >= olen { r.frame_cache_bytes - olen } else { 0u64 }
+        }
+    }
+    let stored: Vec<u8> = Vec.with_capacity(wlen)
+    stored.push_bytes(wire)
+    r.frame_cache.insert(key, move stored)
+    r.frame_cache_order.push_back(key)
+    r.frame_cache_bytes += wlen
+}
+
+/// Background encoder pool for `NetTransport.Live`. Jobs are bounded and processed in
+/// ordered batches; results are drained by the network loop without blocking on the pool.
+pub struct FramePool {
+    priv jobs: std.sync.Channel<FrameJob>,
+    priv done_queue: std.sync.Mutex<Vec<FrameResult>>,
+    priv done_nonempty: std.sync.Atomic<u64>,
+    priv done_notify: std.sync.Channel<u8>,
+    priv scratch_pool: std.sync.Mutex<Vec<EncodeScratch>>,
+    priv payload_pool: std.sync.Mutex<BufPool>,
+    priv wire_pool: std.sync.Mutex<WirePool>,
+}
+
+pub fn FramePool.new() -> FramePool {
+    let jobs: std.sync.Channel<FrameJob> = std.sync.Channel.new(FRAME_JOB_QUEUE_CAP)
+    let done_queue: std.sync.Mutex<Vec<FrameResult>> = std.sync.Mutex.new(Vec.with_capacity(256))
+    let done_nonempty: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let done_notify: std.sync.Channel<u8> = std.sync.Channel.new(1u64)
+    let scratch_pool: std.sync.Mutex<Vec<EncodeScratch>> = std.sync.Mutex.new(Vec.new())
+    let payload_pool: std.sync.Mutex<BufPool> = std.sync.Mutex.new(BufPool.new())
+    let wire_pool: std.sync.Mutex<WirePool> = std.sync.Mutex.new(WirePool.new())
+    FramePool {
+        jobs: move jobs,
+        done_queue: move done_queue,
+        done_nonempty: move done_nonempty,
+        done_notify: move done_notify,
+        scratch_pool: move scratch_pool,
+        payload_pool: move payload_pool,
+        wire_pool: move wire_pool,
+    }
+}
+
+/// Stops accepting new frame jobs. Buffered jobs are still encoded and returned before
+/// `run` exits and closes the result channel.
+pub fn FramePool.close(frames: FramePool) {
+    std.sync.Channel.close(frames.jobs)
+}
+
+pub fn FramePool.release(move frames: FramePool) {
+    match move frames {
+        FramePool { jobs, done_queue, done_nonempty, done_notify, scratch_pool, payload_pool, wire_pool } => {
+            std.sync.Channel.release(move jobs)
+            let _ = std.sync.Mutex.into_inner(move done_queue)
+            let _ = std.sync.Atomic.into_inner(move done_nonempty)
+            std.sync.Channel.release(move done_notify)
+            let _ = std.sync.Mutex.into_inner(move scratch_pool)
+            let _ = std.sync.Mutex.into_inner(move payload_pool)
+            let _ = std.sync.Mutex.into_inner(move wire_pool)
+        }
+    }
+}
+
+priv fn frame_exceeds_limit(payload_len: u64, threshold: i32, max_frame_bytes: u64) -> bool {
+    if threshold < 0 {
+        return payload_len > max_frame_bytes || payload_len > std.u32.MAX.to_u64()
+    }
+    if payload_len > MAX_UNCOMPRESSED_BYTES || payload_len > std.u32.MAX.to_u64() {
+        return true
+    }
+    let thr = threshold.to_u64()
+    if payload_len == 0 || payload_len < thr {
+        if payload_len >= max_frame_bytes || payload_len > std.u32.MAX.to_u64() - 1u64 {
+            return true
+        }
+        return 1u64 + payload_len > max_frame_bytes
+    }
+    false
+}
+
+priv fn frame_reserve_bytes(payload_len: u64, threshold: i32) -> u64 {
+    if threshold < 0 {
+        return varint_len(payload_len.to_u32()) + payload_len
+    }
+    let thr = threshold.to_u64()
+    if payload_len == 0 || payload_len < thr {
+        return varint_len((1u64 + payload_len).to_u32()) + 1u64 + payload_len
+    }
+    let zbound = payload_len + (payload_len >> 12) + (payload_len >> 14) + (payload_len >> 25) + 13u64
+    zbound + 10u64
+}
+
+priv fn job_needs_compress(job: FrameJob) -> bool {
+    job.pre_encoded.is_none() && job.threshold >= 0 && job.payload.len() > 0u64 && job.payload.len() >= job.threshold.to_u64()
+}
+
+priv fn encode_chunk_with_scratch(
+    mut chunk: [FrameWorkSlot],
+    mut scratch: EncodeScratch,
+    mut wire_bufs: Vec<Vec<u8>>,
+    mut used_payloads: Vec<std.bytes.Bytes>,
+    mut unused_wires: Vec<Vec<u8>>,
+) {
+    let clen = chunk.len()
+    let wmut = wire_bufs.items.slice_mut(0u64, clen)
+    for i in 0..clen {
+        let job = std.mem.replace(mut chunk[i].job, make_empty_job())
+        let conn = job.conn
+        let reserved = job.reserved
+        let threshold = job.threshold
+        let max_frame_bytes = job.max_frame_bytes
+        let cache_key = job.cache_key
+        let pre_opt = move job.pre_encoded
+        let payload = move job.payload
+        match move pre_opt {
+            .Some(pre_wire) => {
+                let spare = std.mem.replace(mut wmut[i], [])
+                if spare.cap() > 0u64 {
+                    unused_wires.push(move spare)
+                }
+                if payload.cap() > 0u64 {
+                    used_payloads.push(move payload)
+                }
+                chunk[i].result = FrameResult {
+                    conn, reserved, ok: true, wire: move pre_wire, wire_start: 0u64, cache_key: .None,
+                }
+            },
+            .None => {
+                let out = std.mem.replace(mut wmut[i], [])
+                let plen = payload.len()
+                let is_comp = threshold >= 0 && plen > 0u64 && plen >= threshold.to_u64()
+                if is_comp {
+                    let start_res: Result<u64, NetError> = try {
+                        .Ok(encode_mc_frame_compressed_headroom(
+                            payload.view_of(),
+                            max_frame_bytes,
+                            mut scratch.compress,
+                            mut out,
+                        )?)
+                    } catch {
+                        err => .Err(err),
+                    }
+                    if payload.cap() > 0u64 {
+                        used_payloads.push(move payload)
+                    }
+                    match start_res {
+                        .Ok(wstart) => {
+                            chunk[i].result = FrameResult {
+                                conn, reserved, ok: true, wire: move out, wire_start: wstart, cache_key,
+                            }
+                        },
+                        .Err(_) => {
+                            if out.cap() > 0u64 {
+                                unused_wires.push(move out)
+                            }
+                            chunk[i].result = FrameResult {
+                                conn, reserved, ok: false, wire: [], wire_start: 0u64, cache_key: .None,
+                            }
+                        },
+                    }
+                } else {
+                    let failed = (try encode_mc_frame_uncompressed_vec(
+                        payload.view_of(),
+                        threshold,
+                        max_frame_bytes,
+                        mut out,
+                    )) is .Err(_)
+                    if payload.cap() > 0u64 {
+                        used_payloads.push(move payload)
+                    }
+                    if failed {
+                        if out.cap() > 0u64 {
+                            unused_wires.push(move out)
+                        }
+                        chunk[i].result = FrameResult {
+                            conn, reserved, ok: false, wire: [], wire_start: 0u64, cache_key: .None,
+                        }
+                    } else {
+                        chunk[i].result = FrameResult {
+                            conn, reserved, ok: true, wire: move out, wire_start: 0u64, cache_key,
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn encode_chunk_uncompressed(
+    mut chunk: [FrameWorkSlot],
+    mut wire_bufs: Vec<Vec<u8>>,
+    mut used_payloads: Vec<std.bytes.Bytes>,
+    mut unused_wires: Vec<Vec<u8>>,
+) {
+    let clen = chunk.len()
+    let wmut = wire_bufs.items.slice_mut(0u64, clen)
+    for i in 0..clen {
+        let job = std.mem.replace(mut chunk[i].job, make_empty_job())
+        let conn = job.conn
+        let reserved = job.reserved
+        let threshold = job.threshold
+        let max_frame_bytes = job.max_frame_bytes
+        let cache_key = job.cache_key
+        let pre_opt = move job.pre_encoded
+        let payload = move job.payload
+        match move pre_opt {
+            .Some(pre_wire) => {
+                let spare = std.mem.replace(mut wmut[i], [])
+                if spare.cap() > 0u64 {
+                    unused_wires.push(move spare)
+                }
+                if payload.cap() > 0u64 {
+                    used_payloads.push(move payload)
+                }
+                chunk[i].result = FrameResult {
+                    conn, reserved, ok: true, wire: move pre_wire, wire_start: 0u64, cache_key: .None,
+                }
+            },
+            .None => {
+                let out = std.mem.replace(mut wmut[i], [])
+                let failed = (try encode_mc_frame_uncompressed_vec(
+                    payload.view_of(),
+                    threshold,
+                    max_frame_bytes,
+                    mut out,
+                )) is .Err(_)
+                if payload.cap() > 0u64 {
+                    used_payloads.push(move payload)
+                }
+                if failed {
+                    if out.cap() > 0u64 {
+                        unused_wires.push(move out)
+                    }
+                    chunk[i].result = FrameResult {
+                        conn, reserved, ok: false, wire: [], wire_start: 0u64, cache_key: .None,
+                    }
+                } else {
+                    chunk[i].result = FrameResult {
+                        conn, reserved, ok: true, wire: move out, wire_start: 0u64, cache_key,
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Encodes one chunk of slots while locking `scratch_pool`, `payload_pool`, and `wire_pool`
+/// at most once per chunk instead of once per job.
+priv fn encode_frame_chunk(
+    mut chunk: [FrameWorkSlot],
+    scratch_pool: std.sync.Mutex<Vec<EncodeScratch>>,
+    payload_pool: std.sync.Mutex<BufPool>,
+    wire_pool: std.sync.Mutex<WirePool>,
+) {
+    let clen = chunk.len()
+    if clen == 0u64 {
+        return
+    }
+    let need_scratch = false
+    let want_caps: Vec<u64> = Vec.with_capacity(clen)
+    for i in 0..clen {
+        if chunk[i].job.pre_encoded.is_some() {
+            want_caps.push(0u64)
+        } else {
+            let plen = chunk[i].job.payload.len()
+            let thr = chunk[i].job.threshold
+            if thr >= 0 && plen > 0u64 && plen >= thr.to_u64() {
+                need_scratch = true
+                let est = plen / 2u64 + 128u64
+                let capped = if est > 32768u64 { 32768u64 } else if est < 4096u64 { 4096u64 } else { est }
+                want_caps.push(capped)
+            } else {
+                want_caps.push(plen + 16u64)
+            }
+        }
+    }
+    let wire_bufs = take_pooled_vec_batch(wire_pool, want_caps.view_of())
+    let used_payloads: Vec<std.bytes.Bytes> = Vec.with_capacity(clen)
+    let unused_wires: Vec<Vec<u8>> = []
+    if need_scratch {
+        let popped = scratch_pool.with { mut v => (try v.pop()).ok() }
+        let scratch = popped ?? EncodeScratch.new()
+        encode_chunk_with_scratch(mut chunk, mut scratch, mut wire_bufs, mut used_payloads, mut unused_wires)
+        let sh: Option<EncodeScratch> = .Some(move scratch)
+        scratch_pool.with { mut v =>
+            let held = std.mem.replace(mut sh, .None)
+            match move held {
+                .Some(s) => {
+                    if v.len() < FRAME_SCRATCH_POOL_LIMIT {
+                        v.push(move s)
+                    }
+                },
+                .None => (),
+            }
+        }
+    } else {
+        encode_chunk_uncompressed(mut chunk, mut wire_bufs, mut used_payloads, mut unused_wires)
+    }
+    return_pooled_bytes_batch(payload_pool, move used_payloads)
+    return_pooled_vec_batch(wire_pool, move unused_wires)
+}
+
+priv fn make_empty_job() -> FrameJob {
+    FrameJob {
+        conn: 0,
+        threshold: -1,
+        max_frame_bytes: 0,
+        reserved: 0,
+        payload: std.bytes.Bytes.new(),
+        cache_key: .None,
+        pre_encoded: .None,
+    }
+}
+
+priv fn par_chunk_len(count: u64, workers: u64) -> u64 {
+    let target_chunks = workers * 2u64
+    if count <= target_chunks {
+        1u64
+    } else {
+        (count + target_chunks - 1u64) / target_chunks
+    }
+}
+
+priv const FRAME_BATCH_DEDUP_CAP: u64 = 128u64
+priv const FRAME_BATCH_DEDUP_MASK: u64 = 127u64
+
+@derive(Copy)
+priv struct FrameDupEntry {
+    slot: u64,
+    leader: u64,
+    conn: u64,
+    reserved: u64,
+}
+
+priv struct FrameBatchDedup {
+    gens: Vec<u64>,
+    slots: Vec<u64>,
+    epoch: u64,
+}
+
+priv fn FrameBatchDedup.new() -> FrameBatchDedup {
+    let gens: Vec<u64> = Vec.with_capacity(FRAME_BATCH_DEDUP_CAP)
+    let slots: Vec<u64> = Vec.with_capacity(FRAME_BATCH_DEDUP_CAP)
+    for _ in 0..FRAME_BATCH_DEDUP_CAP {
+        gens.push(0u64)
+        slots.push(0u64)
+    }
+    FrameBatchDedup {
+        gens: move gens,
+        slots: move slots,
+        epoch: 0u64,
+    }
+}
+
+priv fn FrameBatchDedup.reset(mut d: FrameBatchDedup) {
+    if d.epoch == std.u64.MAX {
+        let gm = d.gens.items.slice_mut(0u64, FRAME_BATCH_DEDUP_CAP)
+        for i in 0..FRAME_BATCH_DEDUP_CAP {
+            gm[i] = 0u64
+        }
+        d.epoch = 1u64
+    } else {
+        d.epoch += 1u64
+    }
+}
+
+priv fn set_u64_slot(mut v: Vec<u64>, idx: u64, val: u64) {
+    let m = v.items.slice_mut(0u64, FRAME_BATCH_DEDUP_CAP)
+    m[idx] = val
+}
+
+priv fn slice_eq_u8(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn frame_jobs_match_for_dedup(
+    leader: FrameJob,
+    leader_key: FrameCacheKey,
+    cand: FrameJob,
+    cand_key: FrameCacheKey,
+) -> bool {
+    if leader.threshold != cand.threshold || leader.max_frame_bytes != cand.max_frame_bytes {
+        return false
+    }
+    if leader_key != cand_key {
+        return false
+    }
+    if leader.pre_encoded.is_some() || cand.pre_encoded.is_some() {
+        return false
+    }
+    let lp = leader.payload.view_of()
+    let cp = cand.payload.view_of()
+    if lp.len() != leader_key.payload_len || cp.len() != cand_key.payload_len {
+        return false
+    }
+    slice_eq_u8(lp, cp)
+}
+
+priv fn dedup_find_or_insert(
+    mut d: FrameBatchDedup,
+    all_slots: [FrameWorkSlot],
+    cand_idx: u64,
+    cand_key: FrameCacheKey,
+) -> Option<u64> {
+    let mask = FRAME_BATCH_DEDUP_MASK
+    let start = (cand_key.h1 ^ cand_key.h2) & mask
+    let cur_epoch = d.epoch
+    let result: Option<u64> = loop (probes: u64 = 0u64, pos: u64 = start) {
+        if probes >= FRAME_BATCH_DEDUP_CAP {
+            break .None
+        }
+        let occupied = d.gens[pos] == cur_epoch
+        if !occupied {
+            set_u64_slot(mut d.gens, pos, cur_epoch)
+            set_u64_slot(mut d.slots, pos, cand_idx)
+            break .None
+        }
+        let leader_idx = d.slots[pos]
+        let leader_key_opt: Option<FrameCacheKey> = all_slots[leader_idx].job.cache_key
+        if leader_key_opt is .Some(leader_key) {
+            if frame_jobs_match_for_dedup(all_slots[leader_idx].job, leader_key, all_slots[cand_idx].job, cand_key) {
+                break .Some(leader_idx)
+            }
+        }
+        continue(probes + 1u64, (pos + 1u64) & mask)
+    }
+    result
+}
+
+pub fn FramePool.run(frames: FramePool) -> () needs { std.tasks.Tasks } {
+    let slots: Vec<FrameWorkSlot> = Vec.with_capacity(FRAME_BATCH_MAX)
+    let comp_slots: Vec<FrameWorkSlot> = Vec.with_capacity(FRAME_BATCH_MAX)
+    let comp_orig: Vec<u64> = Vec.with_capacity(FRAME_BATCH_MAX)
+    let noncomp_slots: Vec<FrameWorkSlot> = Vec.with_capacity(FRAME_BATCH_MAX)
+    let noncomp_orig: Vec<u64> = Vec.with_capacity(FRAME_BATCH_MAX)
+    let dedup = FrameBatchDedup.new()
+    let dup_entries: Vec<FrameDupEntry> = Vec.with_capacity(FRAME_BATCH_MAX)
+    let is_dup: Vec<u8> = Vec.with_capacity(FRAME_BATCH_MAX)
+    let dup_want_caps: Vec<u64> = Vec.with_capacity(FRAME_BATCH_MAX)
+    loop {
+        let first = frames.jobs.recv() ?? { break }
+        let workers = std.tasks.Tasks.width()
+        let batch_cap = if workers <= 1u64 {
+            SINGLE_WORKER_BATCH_MAX
+        } else {
+            let scaled = workers * 8u64
+            if scaled > FRAME_BATCH_MAX {
+                FRAME_BATCH_MAX
+            } else if scaled < 16u64 {
+                16u64
+            } else {
+                scaled
+            }
+        }
+        slots.clear()
+        slots.push(FrameWorkSlot { job: move first, result: make_empty_result() })
+        loop {
+            if slots.len() >= batch_cap {
+                break
+            }
+            let next_opt: Option<FrameJob> = match frames.jobs.try_recv() {
+                .Ok(job) => .Some(move job),
+                .Err(_) => .None,
+            }
+            let .Some(job) = next_opt else {
+                break
+            }
+            slots.push(FrameWorkSlot { job: move job, result: make_empty_result() })
+        }
+        let blen = slots.len()
+        let comp_count: u64 = 0u64
+        for i in 0..blen {
+            if job_needs_compress(slots[i].job) {
+                comp_count += 1u64
+            }
+        }
+        let unique_comp_count = comp_count
+        dup_entries.clear()
+        is_dup.clear()
+        if comp_count >= 2u64 {
+            let dedup_active = false
+            let dup_payloads: Vec<std.bytes.Bytes> = []
+            for i in 0..blen {
+                let ck_opt: Option<FrameCacheKey> = if job_needs_compress(slots[i].job) {
+                    slots[i].job.cache_key
+                } else {
+                    .None
+                }
+                let leader_opt: Option<u64> = match ck_opt {
+                    .Some(ck) => {
+                        if !dedup_active {
+                            dedup.reset()
+                            dedup_active = true
+                        }
+                        dedup_find_or_insert(mut dedup, slots.view_of(), i, ck)
+                    },
+                    .None => .None,
+                }
+                match leader_opt {
+                    .None => {
+                        is_dup.push(0u8)
+                    },
+                    .Some(leader_idx) => {
+                        let sm = slots.items.slice_mut(0u64, blen)
+                        let dup_job = std.mem.replace(mut sm[i].job, make_empty_job())
+                        let dup_conn = dup_job.conn
+                        let dup_reserved = dup_job.reserved
+                        let dup_payload = move dup_job.payload
+                        if dup_payload.cap() > 0u64 {
+                            if dup_payloads.is_empty() {
+                                dup_payloads = Vec.with_capacity(blen - i)
+                            }
+                            dup_payloads.push(move dup_payload)
+                        }
+                        is_dup.push(1u8)
+                        dup_entries.push(FrameDupEntry {
+                            slot: i,
+                            leader: leader_idx,
+                            conn: dup_conn,
+                            reserved: dup_reserved,
+                        })
+                        unique_comp_count -= 1u64
+                    },
+                }
+            }
+            if !dup_payloads.is_empty() {
+                return_pooled_bytes_batch(frames.payload_pool, move dup_payloads)
+            }
+        }
+        let dup_count = dup_entries.len()
+        if dup_count == 0u64 && (workers <= 1u64 || comp_count < 2u64) {
+            let sm = slots.items.slice_mut(0u64, blen)
+            encode_frame_chunk(mut sm, frames.scratch_pool, frames.payload_pool, frames.wire_pool)
+        } else if dup_count == 0u64 && comp_count == blen {
+            let clen = par_chunk_len(blen, workers)
+            let sm = slots.items.slice_mut(0u64, blen)
+            std.tasks.par_for_chunks_mut(mut sm, clen) { _idx: u64, mut chunk: [FrameWorkSlot] =>
+                encode_frame_chunk(mut chunk, frames.scratch_pool, frames.payload_pool, frames.wire_pool)
+            }
+        } else if workers <= 1u64 || unique_comp_count < 2u64 {
+            comp_slots.clear()
+            comp_orig.clear()
+            let sm = slots.items.slice_mut(0u64, blen)
+            for i in 0..blen {
+                if is_dup[i] != 0u8 {
+                    continue
+                }
+                let moved = std.mem.replace(mut sm[i], make_empty_slot())
+                comp_slots.push(move moved)
+                comp_orig.push(i)
+            }
+            let u_count = comp_slots.len()
+            if u_count > 0u64 {
+                let usm = comp_slots.items.slice_mut(0u64, u_count)
+                encode_frame_chunk(mut usm, frames.scratch_pool, frames.payload_pool, frames.wire_pool)
+                for k in 0..u_count {
+                    let orig = comp_orig[k]
+                    sm[orig].result = std.mem.replace(mut usm[k].result, make_empty_result())
+                }
+            }
+            comp_slots.clear()
+            comp_orig.clear()
+        } else {
+            comp_slots.clear()
+            comp_orig.clear()
+            noncomp_slots.clear()
+            noncomp_orig.clear()
+            let sm = slots.items.slice_mut(0u64, blen)
+            for i in 0..blen {
+                if dup_count > 0u64 && is_dup[i] != 0u8 {
+                    continue
+                }
+                let is_c = job_needs_compress(sm[i].job)
+                let moved = std.mem.replace(mut sm[i], make_empty_slot())
+                if is_c {
+                    comp_slots.push(move moved)
+                    comp_orig.push(i)
+                } else {
+                    noncomp_slots.push(move moved)
+                    noncomp_orig.push(i)
+                }
+            }
+            let c_count = comp_slots.len()
+            let c_clen = par_chunk_len(c_count, workers)
+            let csm = comp_slots.items.slice_mut(0u64, c_count)
+            std.tasks.par_for_chunks_mut(mut csm, c_clen) { _idx: u64, mut chunk: [FrameWorkSlot] =>
+                encode_frame_chunk(mut chunk, frames.scratch_pool, frames.payload_pool, frames.wire_pool)
+            }
+            let nc_count = noncomp_slots.len()
+            if nc_count > 0u64 {
+                let ncsm = noncomp_slots.items.slice_mut(0u64, nc_count)
+                encode_frame_chunk(mut ncsm, frames.scratch_pool, frames.payload_pool, frames.wire_pool)
+            }
+            for k in 0..c_count {
+                let orig = comp_orig[k]
+                sm[orig].result = std.mem.replace(mut csm[k].result, make_empty_result())
+            }
+            comp_slots.clear()
+            comp_orig.clear()
+            if nc_count > 0u64 {
+                let ncsm2 = noncomp_slots.items.slice_mut(0u64, nc_count)
+                for m in 0..nc_count {
+                    let orig = noncomp_orig[m]
+                    sm[orig].result = std.mem.replace(mut ncsm2[m].result, make_empty_result())
+                }
+            }
+            noncomp_slots.clear()
+            noncomp_orig.clear()
+        }
+        if dup_count > 0u64 {
+            dup_want_caps.clear()
+            for d in 0..dup_count {
+                let entry = dup_entries[d]
+                let l_ok = slots[entry.leader].result.ok
+                let l_ws = slots[entry.leader].result.wire_start
+                let l_we = slots[entry.leader].result.wire.len()
+                if l_ok && l_we > l_ws {
+                    dup_want_caps.push(l_we - l_ws)
+                } else {
+                    dup_want_caps.push(0u64)
+                }
+            }
+            let dup_bufs = take_pooled_vec_batch(frames.wire_pool, dup_want_caps.view_of())
+            let dbm = dup_bufs.items.slice_mut(0u64, dup_count)
+            let sm = slots.items.slice_mut(0u64, blen)
+            for d in 0..dup_count {
+                let entry = dup_entries[d]
+                let out_wire = std.mem.replace(mut dbm[d], [])
+                let l_ok = sm[entry.leader].result.ok
+                let l_ws = sm[entry.leader].result.wire_start
+                let l_we = sm[entry.leader].result.wire.len()
+                if l_ok && l_we > l_ws {
+                    out_wire.push_bytes(sm[entry.leader].result.wire.view_of()[l_ws..l_we])
+                    sm[entry.slot].result = FrameResult {
+                        conn: entry.conn,
+                        reserved: entry.reserved,
+                        ok: true,
+                        wire: move out_wire,
+                        wire_start: 0u64,
+                        cache_key: .None,
+                    }
+                } else {
+                    sm[entry.slot].result = FrameResult {
+                        conn: entry.conn,
+                        reserved: entry.reserved,
+                        ok: l_ok,
+                        wire: [],
+                        wire_start: 0u64,
+                        cache_key: .None,
+                    }
+                }
+            }
+            dup_entries.clear()
+            dup_want_caps.clear()
+        }
+        if blen > 0u64 {
+            let sm = slots.items.slice_mut(0u64, blen)
+            frames.done_queue.with { mut q =>
+                for i in 0..blen {
+                    q.push(std.mem.replace(mut sm[i].result, make_empty_result()))
+                }
+                std.sync.Atomic.store(frames.done_nonempty, 1u64, .Release)
+            }
+            slots.clear()
+            let _ = frames.done_notify.try_send(1u8)
+        }
+    }
+    std.sync.Channel.close(frames.done_notify)
+}
+
+/// Applies completed frame batches and flushes dirty connections under a single reactor lock.
+/// Skips both mutexes completely when `done_nonempty == 0` and `flush_always == false`.
+priv fn FramePool.drain_ready_inner(
+    frames: FramePool,
+    reactor: std.sync.Shared<std.sync.Mutex<LiveReactor>>,
+    flush_always: bool,
+) -> u64 needs { std.sys.Poll, std.sys.Net } {
+    let has_done = std.sync.Atomic.load(frames.done_nonempty, .Acquire) != 0u64
+    if !has_done && !flush_always {
+        return 0u64
+    }
+    std.sync.Shared.with_mutex(reactor) { mut r =>
+        if has_done {
+            let batch = std.mem.replace(mut r.drain_buf, Vec.new())
+            batch.clear()
+            let swapped = frames.done_queue.with { mut q =>
+                if q.is_empty() {
+                    std.sync.Atomic.store(frames.done_nonempty, 0u64, .Release)
+                    false
+                } else {
+                    let live = std.mem.replace(mut q, move batch)
+                    batch = move live
+                    std.sync.Atomic.store(frames.done_nonempty, 0u64, .Release)
+                    true
+                }
+            }
+            if swapped {
+                r.apply_frame_results_in_place(mut batch, frames.wire_pool)
+                batch.clear()
+                r.drain_buf = move batch
+                r.flush_dirty()
+            } else {
+                r.drain_buf = move batch
+                if flush_always {
+                    r.flush_dirty()
+                }
+            }
+        } else {
+            r.flush_dirty()
+        }
+        r.pending_frame_jobs
+    }
+}
+
+/// Applies completed frame batches without blocking on the background pool. Used while
+/// polling so zero-timeout ticks still drain ready frames and flush outboxes.
+priv fn FramePool.drain_ready(
+    frames: FramePool,
+    reactor: std.sync.Shared<std.sync.Mutex<LiveReactor>>,
+) needs { std.sys.Poll, std.sys.Net } {
+    let _ = FramePool.drain_ready_inner(frames, reactor, false)
+}
+
+/// Drains ready compression results and flushes queued fast-path writes without waiting on
+/// background compression. Called once per tick before timing and around sub-polls.
+pub fn FramePool.flush_ready(
+    frames: FramePool,
+    reactor: std.sync.Shared<std.sync.Mutex<LiveReactor>>,
+) needs { std.sys.Poll, std.sys.Net } {
+    let _ = FramePool.drain_ready_inner(frames, reactor, true)
+}
+
+/// Drains queued background compression and flushes outboxes before shutdown. Blocks only
+/// while frames are still pending in the running worker; the input need not be closed yet.
+pub fn FramePool.drain(
+    frames: FramePool,
+    reactor: std.sync.Shared<std.sync.Mutex<LiveReactor>>,
+) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let pending = FramePool.drain_ready_inner(frames, reactor, true)
+        if pending == 0 {
+            break
+        }
+        let _ = frames.done_notify.recv() ?? { break }
+    }
+    let _ = FramePool.drain_ready_inner(frames, reactor, false)
+    std.sync.Shared.with_mutex(reactor) { mut r => r.flush_all_outboxes() }
+}
+
+priv fn submit_frame(
+    frames: FramePool,
+    reactor: std.sync.Shared<std.sync.Mutex<LiveReactor>>,
+    id: ConnId,
+    payload: [u8],
+) needs { std.sys.Poll, std.sys.Net } fails { NetError } {
+    let outcome: BeginOutcome = try {
+        std.sync.Shared.with_mutex(reactor) { mut r => r.begin_frame(id, payload, frames.wire_pool)? }
+    } catch {
+        NetError.OutboxFull => {
+            // Drain already-finished work before blocking on the entire pool.
+            let rem_pending = FramePool.drain_ready_inner(frames, reactor, true)
+            let retry_opt: Option<BeginOutcome> = try {
+                .Some(std.sync.Shared.with_mutex(reactor) { mut r => r.begin_frame(id, payload, frames.wire_pool)? })
+            } catch {
+                NetError.OutboxFull => .None,
+                err => fail err,
+            }
+            match move retry_opt {
+                .Some(o) => move o,
+                .None => {
+                    if rem_pending == 0 {
+                        fail .OutboxFull
+                    }
+                    FramePool.drain(frames, reactor)
+                    std.sync.Shared.with_mutex(reactor) { mut r => r.begin_frame(id, payload, frames.wire_pool)? }
+                },
+            }
+        },
+        err => fail err,
+    }
+    let (cancel_conn, cancel_reserved, job): (u64, u64, FrameJob) = match move outcome {
+        .Sent => return,
+        .Queue { ticket } => {
+            let owned = take_pooled_bytes(frames.payload_pool, payload.len())
+            if payload.len() > 0 { owned.push_bytes(payload) }
+            (ticket.conn, ticket.reserved, FrameJob {
+                conn: ticket.conn, threshold: ticket.threshold, max_frame_bytes: ticket.max_frame_bytes,
+                reserved: ticket.reserved, payload: move owned, cache_key: ticket.cache_key, pre_encoded: .None,
+            })
+        },
+        .QueuePreEncoded { ticket, wire } => {
+            (ticket.conn, ticket.reserved, FrameJob {
+                conn: ticket.conn, threshold: ticket.threshold, max_frame_bytes: ticket.max_frame_bytes,
+                reserved: ticket.reserved, payload: std.bytes.Bytes.new(), cache_key: .None, pre_encoded: .Some(move wire),
+            })
+        },
+    }
+    let send_ok = match frames.jobs.try_send(move job) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+    if !send_ok {
+        std.sync.Shared.with_mutex(reactor) { mut r => r.cancel_frame(cancel_conn, cancel_reserved) }
+        fail .OutboxFull
+    }
+}
+
+priv fn LiveReactor.begin_frame(
+    mut r: LiveReactor,
+    id: ConnId,
+    payload: [u8],
+    wire_pool: std.sync.Mutex<WirePool>,
+) -> BeginOutcome needs { std.sys.Poll, std.sys.Net } fails { NetError } {
+    if r.closed {
+        fail .InvalidConn
+    }
+    let held = r.conns.remove(id.raw)
+    let .Some(c) = held else {
+        fail .InvalidConn
+    }
+    if c.closing {
+        r.conns.insert(id.raw, move c)
+        fail .InvalidConn
+    }
+    let payload_len = payload.len()
+    let threshold = c.threshold
+    let fast = if c.pending_jobs == 0 && payload_len <= FRAME_FAST_PATH_BYTES {
+        if threshold < 0 {
+            true
+        } else {
+            payload_len == 0 || payload_len < threshold.to_u64()
+        }
+    } else {
+        false
+    }
+    if fast {
+        if frame_exceeds_limit(payload_len, threshold, r.config.max_frame_bytes) {
+            r.conns.insert(id.raw, move c)
+            fail .FrameTooLarge
+        }
+        let wire_len = if threshold < 0 {
+            varint_len(payload_len.to_u32()) + payload_len
+        } else {
+            varint_len((1u64 + payload_len).to_u32()) + 1u64 + payload_len
+        }
+        let max_out = r.config.max_outbox_bytes
+        if wire_len > max_out {
+            r.conns.insert(id.raw, move c)
+            fail .OutboxFull
+        }
+        if c.outbox.len() > max_out - wire_len {
+            if !flush_conn_mode(mut r.poll, id.raw, mut c, true) {
+                teardown_conn(mut r, id.raw, c.fd, "write error")
+                fail .Io(std.sys.IoError { kind: .BrokenPipe, path: "" })
+            }
+            if c.outbox.len() > max_out - wire_len {
+                r.conns.insert(id.raw, move c)
+                fail .OutboxFull
+            }
+        }
+        let enc_err: Option<NetError> = try {
+            encode_mc_frame(
+                payload,
+                threshold,
+                r.config.max_frame_bytes,
+                mut r.compress_scratch,
+                mut r.comp_buf,
+                mut c.outbox,
+            )?
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if enc_err is .Some(err) {
+            r.conns.insert(id.raw, move c)
+            fail err
+        }
+        if c.outbox.len() >= FLUSH_AT_BYTES && c.watched != 3u8 && c.watched != 2u8 {
+            if !flush_conn(mut r.poll, id.raw, mut c) {
+                teardown_conn(mut r, id.raw, c.fd, "write error")
+                fail .Io(std.sys.IoError { kind: .BrokenPipe, path: "" })
+            }
+            r.conns.insert(id.raw, move c)
+            return .Sent
+        }
+        if c.watched != 3u8 && c.watched != 2u8 && !c.dirty {
+            c.dirty = true
+            r.dirty_ids.push(id.raw)
+        }
+        r.conns.insert(id.raw, move c)
+        return .Sent
+    }
+    if frame_exceeds_limit(payload_len, threshold, r.config.max_frame_bytes) {
+        r.conns.insert(id.raw, move c)
+        fail .FrameTooLarge
+    }
+    let cache_key_opt = compute_frame_cache_key(threshold, payload)
+    if cache_key_opt is .Some(ck) {
+        if r.frame_cache.get_view(ck) is .Some(cached_wire) {
+            let wire_len = cached_wire.len()
+            let max_out = r.config.max_outbox_bytes
+            if c.pending_jobs == 0 {
+                if wire_len > max_out {
+                    r.conns.insert(id.raw, move c)
+                    fail .OutboxFull
+                }
+                if c.outbox.len() > max_out - wire_len {
+                    if !flush_conn_mode(mut r.poll, id.raw, mut c, true) {
+                        teardown_conn(mut r, id.raw, c.fd, "write error")
+                        fail .Io(std.sys.IoError { kind: .BrokenPipe, path: "" })
+                    }
+                    if c.outbox.len() > max_out - wire_len {
+                        r.conns.insert(id.raw, move c)
+                        fail .OutboxFull
+                    }
+                }
+                if c.watched != 3u8 && c.watched != 2u8 && wire_len > FRAME_SMALL_COALESCE_BYTES {
+                    if flush_outbox_plus_vec(mut r.poll, id.raw, mut c, cached_wire.view_of()) {
+                        r.conns.insert(id.raw, move c)
+                        return .Sent
+                    }
+                    teardown_conn(mut r, id.raw, c.fd, "write error")
+                    fail .Io(std.sys.IoError { kind: .BrokenPipe, path: "" })
+                }
+                c.outbox.push_bytes(cached_wire.view_of())
+                if c.outbox.len() >= FLUSH_AT_BYTES && c.watched != 3u8 && c.watched != 2u8 {
+                    if !flush_conn(mut r.poll, id.raw, mut c) {
+                        teardown_conn(mut r, id.raw, c.fd, "write error")
+                        fail .Io(std.sys.IoError { kind: .BrokenPipe, path: "" })
+                    }
+                    r.conns.insert(id.raw, move c)
+                    return .Sent
+                }
+                if c.watched != 3u8 && c.watched != 2u8 && !c.dirty {
+                    c.dirty = true
+                    r.dirty_ids.push(id.raw)
+                }
+                r.conns.insert(id.raw, move c)
+                return .Sent
+            }
+            let g_over = r.pending_frame_jobs >= FRAME_MAX_PENDING_JOBS
+                || wire_len > FRAME_MAX_PENDING_BYTES
+                || r.pending_frame_bytes > FRAME_MAX_PENDING_BYTES - wire_len
+            if g_over || wire_len > max_out {
+                r.conns.insert(id.raw, move c)
+                fail .OutboxFull
+            }
+            let c_over = c.outbox.len() > max_out - wire_len
+                || c.pending_bytes > max_out - wire_len - c.outbox.len()
+            if c_over {
+                if !c.outbox.is_empty() {
+                    if !flush_conn_mode(mut r.poll, id.raw, mut c, true) {
+                        teardown_conn(mut r, id.raw, c.fd, "write error")
+                        fail .Io(std.sys.IoError { kind: .BrokenPipe, path: "" })
+                    }
+                }
+                if c.outbox.len() > max_out - wire_len || c.pending_bytes > max_out - wire_len - c.outbox.len() {
+                    r.conns.insert(id.raw, move c)
+                    fail .OutboxFull
+                }
+            }
+            let wire_copy = take_pooled_vec(wire_pool, wire_len)
+            wire_copy.push_bytes(cached_wire.view_of())
+            c.pending_jobs += 1
+            c.pending_bytes += wire_len
+            r.pending_frame_jobs += 1
+            r.pending_frame_bytes += wire_len
+            let ticket = FrameTicket {
+                conn: id.raw, threshold: threshold, max_frame_bytes: r.config.max_frame_bytes,
+                reserved: wire_len, cache_key: .None,
+            }
+            r.conns.insert(id.raw, move c)
+            return .QueuePreEncoded { ticket, wire: move wire_copy }
+        }
+    }
+    let raw_reserved = frame_reserve_bytes(payload_len, threshold)
+    let frame_cap = if r.config.max_frame_bytes > std.u64.MAX - 5u64 {
+        std.u64.MAX
+    } else {
+        r.config.max_frame_bytes + 5u64
+    }
+    let reserved = if raw_reserved > frame_cap { frame_cap } else { raw_reserved }
+    let max_out = r.config.max_outbox_bytes
+    let global_over = if r.pending_frame_jobs >= FRAME_MAX_PENDING_JOBS {
+        true
+    } else if reserved > FRAME_MAX_PENDING_BYTES {
+        true
+    } else if r.pending_frame_bytes > FRAME_MAX_PENDING_BYTES - reserved {
+        true
+    } else {
+        false
+    }
+    if global_over || reserved > max_out {
+        r.conns.insert(id.raw, move c)
+        fail .OutboxFull
+    }
+    let conn_over = if c.outbox.len() > max_out - reserved {
+        true
+    } else {
+        c.pending_bytes > max_out - reserved - c.outbox.len()
+    }
+    if conn_over {
+        if !c.outbox.is_empty() {
+            if !flush_conn_mode(mut r.poll, id.raw, mut c, true) {
+                teardown_conn(mut r, id.raw, c.fd, "write error")
+                fail .Io(std.sys.IoError { kind: .BrokenPipe, path: "" })
+            }
+        }
+        let still_over = if c.outbox.len() > max_out - reserved {
+            true
+        } else {
+            c.pending_bytes > max_out - reserved - c.outbox.len()
+        }
+        if still_over {
+            r.conns.insert(id.raw, move c)
+            fail .OutboxFull
+        }
+    }
+    c.pending_jobs += 1
+    c.pending_bytes += reserved
+    r.pending_frame_jobs += 1
+    r.pending_frame_bytes += reserved
+    let ticket = FrameTicket {
+        conn: id.raw, threshold: threshold, max_frame_bytes: r.config.max_frame_bytes,
+        reserved: reserved, cache_key: cache_key_opt,
+    }
+    r.conns.insert(id.raw, move c)
+    .Queue { ticket }
+}
+
+priv fn LiveReactor.cancel_frame(
+    mut r: LiveReactor,
+    id_raw: u64,
+    reserved: u64,
+) needs { std.sys.Poll, std.sys.Net } {
+    if r.pending_frame_jobs > 0 {
+        r.pending_frame_jobs -= 1
+    }
+    if r.pending_frame_bytes >= reserved {
+        r.pending_frame_bytes -= reserved
+    } else {
+        r.pending_frame_bytes = 0
+    }
+    let held = r.conns.remove(id_raw)
+    let .Some(c) = held else {
+        return
+    }
+    if c.pending_jobs > 0 {
+        c.pending_jobs -= 1
+    }
+    if c.pending_bytes >= reserved {
+        c.pending_bytes -= reserved
+    } else {
+        c.pending_bytes = 0
+    }
+    if c.closing && c.pending_jobs == 0 && c.outbox.is_empty() {
+        teardown_conn(mut r, id_raw, c.fd, c.close_reason)
+    } else {
+        r.conns.insert(id_raw, move c)
+    }
+}
+
+priv fn LiveReactor.flush_staged_wire(
+    mut r: LiveReactor,
+    staged_conn: u64,
+    staged_slice: [u8],
+) needs { std.sys.Poll, std.sys.Net } {
+    let held = r.conns.remove(staged_conn)
+    let .Some(c) = held else {
+        return
+    }
+    if flush_outbox_plus_vec(mut r.poll, staged_conn, mut c, staged_slice) {
+        r.conns.insert(staged_conn, move c)
+    } else {
+        let reason = if c.closing { c.close_reason.clone() } else { "write error" }
+        teardown_conn(mut r, staged_conn, c.fd, reason)
+    }
+}
+
+priv fn LiveReactor.apply_frame_results_in_place(
+    mut r: LiveReactor,
+    mut batch: Vec<FrameResult>,
+    wire_pool: std.sync.Mutex<WirePool>,
+) needs { std.sys.Poll, std.sys.Net } {
+    let blen = batch.len()
+    let bmut = batch.items.slice_mut(0, blen)
+    let returned_wires: Vec<Vec<u8>> = Vec.with_capacity(blen)
+    if r.closed {
+        for i in 0..blen {
+            let res = std.mem.replace(mut bmut[i], make_empty_result())
+            if res.wire.cap() > 0u64 {
+                returned_wires.push(move res.wire)
+            }
+        }
+        return_pooled_vec_batch(wire_pool, move returned_wires)
+        return
+    }
+    let max_out = r.config.max_outbox_bytes
+    let has_staged = false
+    let staged_conn: u64 = 0u64
+    let staged_wire: Vec<u8> = []
+    let staged_start: u64 = 0u64
+    let staged_end: u64 = 0u64
+
+    for i in 0..blen {
+        let res = std.mem.replace(mut bmut[i], make_empty_result())
+        let wire = move res.wire
+        let wstart = res.wire_start
+        let wend = wire.len()
+        let wlen = if wend >= wstart { wend - wstart } else { 0u64 }
+        if res.ok && wlen > 0u64 && res.cache_key is .Some(ck) {
+            r.cache_wire_frame(ck, wire.view_of()[wstart..wend])
+        }
+        if r.pending_frame_jobs > 0 {
+            r.pending_frame_jobs -= 1
+        }
+        if r.pending_frame_bytes >= res.reserved {
+            r.pending_frame_bytes -= res.reserved
+        } else {
+            r.pending_frame_bytes = 0
+        }
+        let held = r.conns.remove(res.conn)
+        let .Some(c) = held else {
+            if has_staged && staged_conn == res.conn {
+                let prev_wire = std.mem.replace(mut staged_wire, [])
+                if prev_wire.cap() > 0u64 {
+                    returned_wires.push(move prev_wire)
+                }
+                has_staged = false
+            }
+            if wire.cap() > 0u64 {
+                returned_wires.push(move wire)
+            }
+            continue
+        }
+        if c.pending_jobs > 0 {
+            c.pending_jobs -= 1
+        }
+        if c.pending_bytes >= res.reserved {
+            c.pending_bytes -= res.reserved
+        } else {
+            c.pending_bytes = 0
+        }
+        if !res.ok {
+            if has_staged && staged_conn == res.conn {
+                let prev_wire = std.mem.replace(mut staged_wire, [])
+                if prev_wire.cap() > 0u64 {
+                    returned_wires.push(move prev_wire)
+                }
+                has_staged = false
+            }
+            if wire.cap() > 0u64 {
+                returned_wires.push(move wire)
+            }
+            let reason = if c.closing { c.close_reason.clone() } else { "frame too large" }
+            teardown_conn(mut r, res.conn, c.fd, reason)
+            continue
+        }
+        if wlen == 0u64 {
+            if wire.cap() > 0u64 {
+                returned_wires.push(move wire)
+            }
+            if !(has_staged && staged_conn == res.conn) && c.closing && c.outbox.is_empty() && c.pending_jobs == 0 {
+                teardown_conn(mut r, res.conn, c.fd, c.close_reason)
+            } else {
+                r.conns.insert(res.conn, move c)
+            }
+            continue
+        }
+        if wlen > max_out {
+            if has_staged && staged_conn == res.conn {
+                let prev_wire = std.mem.replace(mut staged_wire, [])
+                if prev_wire.cap() > 0u64 {
+                    returned_wires.push(move prev_wire)
+                }
+                has_staged = false
+            }
+            if wire.cap() > 0u64 {
+                returned_wires.push(move wire)
+            }
+            let reason = if c.closing { c.close_reason.clone() } else { "outbox limit exceeded" }
+            teardown_conn(mut r, res.conn, c.fd, reason)
+            continue
+        }
+        let backpressured = c.watched == 3u8 || (c.watched == 2u8 && !c.outbox.is_empty())
+        if backpressured {
+            if c.outbox.len() > max_out - wlen {
+                if wire.cap() > 0u64 {
+                    returned_wires.push(move wire)
+                }
+                let reason = if c.closing { c.close_reason.clone() } else { "outbox limit exceeded" }
+                teardown_conn(mut r, res.conn, c.fd, reason)
+                continue
+            }
+            c.outbox.push_bytes(wire.view_of()[wstart..wend])
+            if wire.cap() > 0u64 {
+                returned_wires.push(move wire)
+            }
+            r.conns.insert(res.conn, move c)
+            continue
+        }
+        if wlen <= FRAME_SMALL_COALESCE_BYTES {
+            if has_staged && staged_conn == res.conn {
+                let prev_wire = std.mem.replace(mut staged_wire, [])
+                let flushed_ok = flush_outbox_plus_vec(mut r.poll, res.conn, mut c, prev_wire.view_of()[staged_start..staged_end])
+                if prev_wire.cap() > 0u64 {
+                    returned_wires.push(move prev_wire)
+                }
+                has_staged = false
+                if !flushed_ok {
+                    if wire.cap() > 0u64 {
+                        returned_wires.push(move wire)
+                    }
+                    let reason = if c.closing { c.close_reason.clone() } else { "write error" }
+                    teardown_conn(mut r, res.conn, c.fd, reason)
+                    continue
+                }
+            }
+            if c.outbox.len() > max_out - wlen {
+                if wire.cap() > 0u64 {
+                    returned_wires.push(move wire)
+                }
+                let reason = if c.closing { c.close_reason.clone() } else { "outbox limit exceeded" }
+                teardown_conn(mut r, res.conn, c.fd, reason)
+                continue
+            }
+            c.outbox.push_bytes(wire.view_of()[wstart..wend])
+            if wire.cap() > 0u64 {
+                returned_wires.push(move wire)
+            }
+            if c.outbox.len() >= FLUSH_AT_BYTES && c.watched != 3u8 && c.watched != 2u8 {
+                if flush_conn(mut r.poll, res.conn, mut c) {
+                    r.conns.insert(res.conn, move c)
+                } else {
+                    let reason = if c.closing { c.close_reason.clone() } else { "write error" }
+                    teardown_conn(mut r, res.conn, c.fd, reason)
+                }
+                continue
+            }
+            if c.watched != 3u8 && c.watched != 2u8 && !c.dirty {
+                c.dirty = true
+                r.dirty_ids.push(res.conn)
+            }
+            r.conns.insert(res.conn, move c)
+            continue
+        }
+        // Large/compressed frame (> FRAME_SMALL_COALESCE_BYTES): drain vectored without copying into outbox.
+        if has_staged && staged_conn == res.conn {
+            let s_len = staged_end - staged_start
+            let prev_wire = std.mem.replace(mut staged_wire, [])
+            has_staged = false
+            if s_len <= max_out - wlen {
+                let sent_ok = flush_two_vecs(
+                    mut r.poll,
+                    res.conn,
+                    mut c,
+                    prev_wire.view_of()[staged_start..staged_end],
+                    wire.view_of()[wstart..wend],
+                )
+                if prev_wire.cap() > 0u64 {
+                    returned_wires.push(move prev_wire)
+                }
+                if wire.cap() > 0u64 {
+                    returned_wires.push(move wire)
+                }
+                if sent_ok {
+                    r.conns.insert(res.conn, move c)
+                } else {
+                    let reason = if c.closing { c.close_reason.clone() } else { "write error" }
+                    teardown_conn(mut r, res.conn, c.fd, reason)
+                }
+                continue
+            }
+            let flushed_ok = flush_outbox_plus_vec(mut r.poll, res.conn, mut c, prev_wire.view_of()[staged_start..staged_end])
+            if prev_wire.cap() > 0u64 {
+                returned_wires.push(move prev_wire)
+            }
+            if !flushed_ok {
+                if wire.cap() > 0u64 {
+                    returned_wires.push(move wire)
+                }
+                let reason = if c.closing { c.close_reason.clone() } else { "write error" }
+                teardown_conn(mut r, res.conn, c.fd, reason)
+                continue
+            }
+            if c.outbox.len() > max_out - wlen {
+                if wire.cap() > 0u64 {
+                    returned_wires.push(move wire)
+                }
+                let reason = if c.closing { c.close_reason.clone() } else { "outbox limit exceeded" }
+                teardown_conn(mut r, res.conn, c.fd, reason)
+                continue
+            }
+            if c.outbox.is_empty() && c.watched != 3u8 && c.watched != 2u8 {
+                has_staged = true
+                staged_conn = res.conn
+                staged_wire = move wire
+                staged_start = wstart
+                staged_end = wend
+                r.conns.insert(res.conn, move c)
+                continue
+            }
+            c.outbox.push_bytes(wire.view_of()[wstart..wend])
+            if wire.cap() > 0u64 {
+                returned_wires.push(move wire)
+            }
+            r.conns.insert(res.conn, move c)
+            continue
+        }
+        if has_staged {
+            let prev_wire = std.mem.replace(mut staged_wire, [])
+            r.flush_staged_wire(staged_conn, prev_wire.view_of()[staged_start..staged_end])
+            if prev_wire.cap() > 0u64 {
+                returned_wires.push(move prev_wire)
+            }
+            has_staged = false
+        }
+        if c.outbox.len() > max_out - wlen {
+            if wire.cap() > 0u64 {
+                returned_wires.push(move wire)
+            }
+            let reason = if c.closing { c.close_reason.clone() } else { "outbox limit exceeded" }
+            teardown_conn(mut r, res.conn, c.fd, reason)
+            continue
+        }
+        if !c.outbox.is_empty() {
+            let sent_ok = flush_outbox_plus_vec(mut r.poll, res.conn, mut c, wire.view_of()[wstart..wend])
+            if wire.cap() > 0u64 {
+                returned_wires.push(move wire)
+            }
+            if sent_ok {
+                r.conns.insert(res.conn, move c)
+            } else {
+                let reason = if c.closing { c.close_reason.clone() } else { "write error" }
+                teardown_conn(mut r, res.conn, c.fd, reason)
+            }
+            continue
+        }
+        has_staged = true
+        staged_conn = res.conn
+        staged_wire = move wire
+        staged_start = wstart
+        staged_end = wend
+        r.conns.insert(res.conn, move c)
+    }
+    if has_staged {
+        let prev_wire = std.mem.replace(mut staged_wire, [])
+        r.flush_staged_wire(staged_conn, prev_wire.view_of()[staged_start..staged_end])
+        if prev_wire.cap() > 0u64 {
+            returned_wires.push(move prev_wire)
+        }
+    }
+    return_pooled_vec_batch(wire_pool, move returned_wires)
+}
+
+priv fn LiveReactor.flush_all_outboxes(mut r: LiveReactor) needs { std.sys.Poll, std.sys.Net } {
+    if r.closed {
+        r.dirty_ids.clear()
+        return
+    }
+    let keys = Vec.with_capacity(r.conns.len())
+    let kv = r.conns.keys_view()
+    for i in 0..kv.len() {
+        keys.push(kv[i])
+    }
+    for i in 0..keys.len() {
+        let id_raw = keys[i]
+        let held = r.conns.remove(id_raw)
+        let .Some(c) = held else {
+            continue
+        }
+        c.dirty = false
+        if c.outbox.is_empty() && !c.closing {
+            r.conns.insert(id_raw, move c)
+            continue
+        }
+        if flush_conn_mode(mut r.poll, id_raw, mut c, true) {
+            r.conns.insert(id_raw, move c)
+        } else {
+            let reason = if c.closing { c.close_reason.clone() } else { "write error" }
+            teardown_conn(mut r, id_raw, c.fd, reason)
+        }
+    }
+    r.dirty_ids.clear()
+}
+
+/// Production `NetTransport` layer wrapping a `Shared<Mutex<LiveReactor>>` and borrowing
+/// the shared frame encoder pool. Compressed and large frames are encoded off the reactor lock.
+pub layer NetTransport.Live(
+    reactor: std.sync.Shared<std.sync.Mutex<LiveReactor>>,
+    frames: FramePool,
+): NetTransport needs { std.sys.Poll, std.sys.Net } {
+    fn local_port() -> u16 {
+        std.sync.Shared.with_mutex(reactor) { mut r => r.local_port() }
+    }
+    fn conn_count() -> u64 {
+        std.sync.Shared.with_mutex(reactor) { mut r => r.conn_count() }
+    }
+    fn poll_events(timeout_ns: Option<u64>, mut out: Vec<NetEvent>) -> u64 fails { NetError } {
+        FramePool.drain_ready(frames, reactor)
+        let n = std.sync.Shared.with_mutex(reactor) { mut r => r.poll_events(timeout_ns, mut out)? }
+        FramePool.drain_ready(frames, reactor)
+        n
+    }
+    fn send_frame(id: ConnId, payload: [u8]) fails { NetError } {
+        submit_frame(frames, reactor, id, payload)?
+    }
+    fn set_compression(id: ConnId, threshold: i32) fails { NetError } {
+        std.sync.Shared.with_mutex(reactor) { mut r => r.set_compression(id, threshold)? }
+    }
+    fn disconnect(id: ConnId, reason: str) {
+        std.sync.Shared.with_mutex(reactor) { mut r => r.disconnect(id, reason) }
+    }
+    fn shutdown() {
+        FramePool.drain(frames, reactor)
+        std.sync.Shared.with_mutex(reactor) { mut r => r.close() }
+    }
+}
+
+test "frame pool worker preserves enqueue order across batches" {
+    provide { std.tasks.PoolTasks } {
+        let frames = FramePool.new()
+        let p_a: Vec<u8> = Vec.with_capacity(3)
+        p_a.push(1)
+        p_a.push(2)
+        p_a.push(3)
+        let p_b: Vec<u8> = Vec.with_capacity(32)
+        for i in 0..32 {
+            p_b.push((i % 3).to_u8())
+        }
+        let p_c: Vec<u8> = Vec.with_capacity(2)
+        p_c.push(4)
+        p_c.push(5)
+        let p_d: Vec<u8> = Vec.with_capacity(4)
+        p_d.push(6)
+        p_d.push(7)
+        p_d.push(8)
+        p_d.push(9)
+        let job_a = FrameJob {
+            conn: 7,
+            threshold: -1,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            reserved: 4,
+            payload: std.bytes.Bytes.from_vec(move p_a),
+            cache_key: .None,
+            pre_encoded: .None,
+        }
+        let job_b = FrameJob {
+            conn: 8,
+            threshold: 16,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            reserved: 64,
+            payload: std.bytes.Bytes.from_vec(move p_b),
+            cache_key: .None,
+            pre_encoded: .None,
+        }
+        let job_c = FrameJob {
+            conn: 7,
+            threshold: -1,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            reserved: 3,
+            payload: std.bytes.Bytes.from_vec(move p_c),
+            cache_key: .None,
+            pre_encoded: .None,
+        }
+        let job_d = FrameJob {
+            conn: 7,
+            threshold: 16,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            reserved: 8,
+            payload: std.bytes.Bytes.from_vec(move p_d),
+            cache_key: .None,
+            pre_encoded: .None,
+        }
+        let sent_a = match frames.jobs.try_send(move job_a) {
+            .Ok(()) => true,
+            .Err(_) => false,
+        }
+        assert sent_a
+        let sent_b = match frames.jobs.try_send(move job_b) {
+            .Ok(()) => true,
+            .Err(_) => false,
+        }
+        assert sent_b
+        let sent_c = match frames.jobs.try_send(move job_c) {
+            .Ok(()) => true,
+            .Err(_) => false,
+        }
+        assert sent_c
+        let sent_d = match frames.jobs.try_send(move job_d) {
+            .Ok(()) => true,
+            .Err(_) => false,
+        }
+        assert sent_d
+        frames.close()
+        frames.run()
+        let conns: Vec<u64> = Vec.with_capacity(4)
+        let lens: Vec<u64> = Vec.with_capacity(4)
+        let all_ok = true
+        frames.done_queue.with { mut batch =>
+            for i in 0..batch.len() {
+                conns.push(batch[i].conn)
+                let ws = batch[i].wire_start
+                let wl = batch[i].wire.len()
+                lens.push(if wl >= ws { wl - ws } else { 0u64 })
+                if !batch[i].ok {
+                    all_ok = false
+                }
+            }
+            batch.clear()
+        }
+        assert all_ok
+        assert conns.len() == 4
+        assert conns[0] == 7 && conns[1] == 8 && conns[2] == 7 && conns[3] == 7
+        assert lens[0] == 4 && lens[1] > 0 && lens[2] == 3 && lens[3] == 6
+        FramePool.release(move frames)
+    }
+}
+
+test "live reactor compressed frame cache hits match uncached encoding and respect bounds" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live } {
+        let reactor_res: Result<LiveReactor, NetError> = try {
+            .Ok(LiveReactor.bind(NetConfig.default(0))?)
+        } catch {
+            e => .Err(e),
+        }
+        let .Ok(reactor) = reactor_res else {
+            assert false
+            return
+        }
+        let payload: Vec<u8> = Vec.with_capacity(4096)
+        for i in 0..4096u64 {
+            payload.push((i % 7u64).to_u8())
+        }
+        let k_opt = compute_frame_cache_key(256, payload.view_of())
+        let .Some(key) = k_opt else {
+            reactor.close()
+            assert false
+            return
+        }
+        let scratch = std.compress.deflate.CompressScratch.new()
+        let comp_buf: Vec<u8> = Vec.with_capacity(512)
+        let expected = std.bytes.Bytes.with_capacity(512)
+        let enc_ok = (try encode_mc_frame(payload.view_of(), 256, DEFAULT_MAX_FRAME_BYTES, mut scratch, mut comp_buf, mut expected)) is .Ok(_)
+        assert enc_ok
+        reactor.cache_wire_frame(key, expected.view_of())
+        assert reactor.frame_cache.len() == 1
+        assert reactor.frame_cache_bytes == expected.len()
+        if reactor.frame_cache.get_view(key) is .Some(cached) {
+            assert cached.len() == expected.len()
+            let ev = expected.view_of()
+            for j in 0..cached.len() {
+                assert cached[j] == ev[j]
+            }
+        } else {
+            reactor.close()
+            assert false
+            return
+        }
+        // Duplicate insert must not double-count
+        reactor.cache_wire_frame(key, expected.view_of())
+        assert reactor.frame_cache.len() == 1
+        assert reactor.frame_cache_bytes == expected.len()
+
+        // Eviction bounds hold when inserting > FRAME_CACHE_MAX_ENTRIES entries
+        for idx in 1u64..=(FRAME_CACHE_MAX_ENTRIES + 16u64) {
+            let ek = FrameCacheKey { threshold: 256, payload_len: 2048u64, h1: idx, h2: idx + 1000u64 }
+            let dummy: Vec<u8> = Vec.with_capacity(16)
+            for _ in 0..16u64 { dummy.push(1u8) }
+            reactor.cache_wire_frame(ek, dummy.view_of())
+        }
+        assert reactor.frame_cache.len() <= FRAME_CACHE_MAX_ENTRIES
+        assert !reactor.frame_cache.contains(key)
+        reactor.close()
+        assert reactor.frame_cache.is_empty()
+        assert reactor.frame_cache_bytes == 0u64
+    }
+}
+
+test "live reactor yields after uncompressed frame before decoding pipelined compressed frame" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live } {
+        let reactor_res: Result<LiveReactor, NetError> = try {
+            .Ok(LiveReactor.bind(NetConfig.default(0))?)
+        } catch {
+            e => .Err(e),
+        }
+        let .Ok(reactor) = reactor_res else {
+            assert false
+            return
+        }
+        let port = reactor.local_port()
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(DEFAULT_BIND_IP), port)
+        let client_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.connect(addr, .None)?)
+        } catch {
+            e => .Err(e),
+        }
+        let .Ok(client_fd) = client_res else {
+            reactor.close()
+            assert false
+            return
+        }
+        let events: Vec<NetEvent> = Vec.new()
+        let _ = (try reactor.poll_events(.Some(100_000_000u64), mut events))
+        let conn_id_opt: Option<ConnId> = .None
+        for i in 0..events.len() {
+            if events[i] is .Connected { id, peer: _ } {
+                conn_id_opt = .Some(id)
+            }
+        }
+        let .Some(conn_id) = conn_id_opt else {
+            std.sys.Net.close_quiet(move client_fd)
+            reactor.close()
+            assert false
+            return
+        }
+
+        // Send uncompressed LoginAcknowledged (frame len=1, pkt_id=3) followed immediately
+        // by compressed-framed ClientInformation (threshold=256: len=16, data_len=0, pkt_id=0, lang="en_us", vd=6).
+        let wire: Vec<u8> = [
+            0x01u8, 0x03u8,
+            0x10u8, 0x00u8, 0x00u8, 0x05u8, 0x65u8, 0x6eu8, 0x5fu8, 0x75u8, 0x73u8,
+            0x06u8, 0x00u8, 0x01u8, 0x7fu8, 0x01u8, 0x00u8, 0x01u8, 0x00u8,
+        ]
+        let tx = std.bytes.Bytes.new()
+        tx.push_bytes(wire.view_of())
+        let sent = (try std.sys.Net.send_from(client_fd, tx, 0u64)) is .Ok(n) && n == wire.len()
+        assert sent
+
+        // First poll MUST deliver only LoginAcknowledged (pkt_id=3), leaving ClientInformation buffered.
+        events.clear()
+        let _ = (try reactor.poll_events(.Some(100_000_000u64), mut events))
+        let frames_1: Vec<Vec<u8>> = Vec.new()
+        for ev in move events {
+            if ev is .Frame { id: _, payload } {
+                frames_1.push(move payload)
+            }
+        }
+        assert frames_1.len() == 1
+        assert frames_1[0].len() == 1 && frames_1[0][0] == 0x03u8
+
+        // Server enables compression right after LoginAcknowledged.
+        let comp_ok = (try reactor.set_compression(conn_id, 256)) is .Ok(_)
+        assert comp_ok
+
+        // Second poll MUST decode ClientInformation with threshold=256 so lang len=5 and vd=6 remain intact!
+        let events2: Vec<NetEvent> = Vec.new()
+        let _ = (try reactor.poll_events(.Some(100_000_000u64), mut events2))
+        let frames_2: Vec<Vec<u8>> = Vec.new()
+        for ev in move events2 {
+            if ev is .Frame { id: _, payload } {
+                frames_2.push(move payload)
+            }
+        }
+        assert frames_2.len() == 1
+        assert frames_2[0].len() == 15
+        assert frames_2[0][0] == 0x00u8
+        assert frames_2[0][1] == 0x05u8
+        assert frames_2[0][7] == 0x06u8
+
+        std.sys.Net.close_quiet(move client_fd)
+        reactor.close()
+    }
+}

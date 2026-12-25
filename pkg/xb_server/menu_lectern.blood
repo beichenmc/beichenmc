@@ -1,0 +1,288 @@
+/// Lectern menu (`LecternMenu`): book slot + page data slot, page-turn buttons,
+/// take-book button, writable/written book page counts and comparator signal.
+namespace xb_server
+
+pub const MENU_TYPE_LECTERN_ID: i32 = 18
+pub const LECTERN_BUTTON_PREV: i32 = 1
+pub const LECTERN_BUTTON_NEXT: i32 = 2
+pub const LECTERN_BUTTON_TAKE_BOOK: i32 = 3
+pub const LECTERN_BUTTON_PAGE_JUMP_BASE: i32 = 100
+
+pub fn menu_lectern_page_count(book: xb_menu.ItemStack) -> i32 {
+    if xb_menu.is_empty(book) {
+        return 0i32
+    }
+    if book.components.get_compound("minecraft:written_book_content") is .Some(c) {
+        if c.get_list("pages") is .Some(pages) {
+            return pages.len().to_i32()
+        }
+    }
+    if book.components.get_compound("minecraft:writable_book_content") is .Some(c) {
+        if c.get_list("pages") is .Some(pages) {
+            return pages.len().to_i32()
+        }
+    }
+    0i32
+}
+
+fn menu_lectern_is_book(srv: ServerState, stack: xb_menu.ItemStack) -> bool {
+    if xb_menu.is_empty(stack) {
+        return false
+    }
+    menu_tag_has_item(srv, "minecraft:lectern_books", stack.item_id)
+}
+
+fn menu_lectern_ensure_be(mut srv: ServerState, pos: xb_math.BlockPos) {
+    let has = match srv.stage6.block_entities.get_view(pos) {
+        .Some(.Lectern(_)) => true,
+        _ => false,
+    }
+    if !has {
+        srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Lectern(xb_block_entities.LecternBe.new()))
+    }
+}
+
+fn menu_lectern_set_state(mut srv: ServerState, pos: xb_math.BlockPos, has_book: bool, powered: bool) needs { xb_net.NetTransport } {
+    let st = srv.world.get_block(pos)
+    let name = s6_block_name_for_state(srv, st)
+    if name != "minecraft:lectern" {
+        return
+    }
+    let hb = if has_book { "true" } else { "false" }
+    let pw = if powered { "true" } else { "false" }
+    let s1 = match s6_state_with_prop(srv, st, "has_book", hb) {
+        .Some(x) => x,
+        .None => st,
+    }
+    let st2 = match s6_state_with_prop(srv, s1, "powered", pw) {
+        .Some(x) => x,
+        .None => s1,
+    }
+    if st2 != st {
+        if set_block_and_propagate(mut srv, pos, st2) {
+            stage6_on_block_mutated(mut srv, pos, st, st2)
+        }
+    }
+}
+
+fn menu_lectern_read(srv: ServerState, pos: xb_math.BlockPos) -> (xb_menu.ItemStack, i32, i32) {
+    if srv.stage6.block_entities.get_view(pos) is .Some(.Lectern(l)) {
+        let book = xb_menu.clone_stack(l.book)
+        let pc = if l.page_count > 0i32 {
+            l.page_count
+        } else {
+            menu_lectern_page_count(book)
+        }
+        let page = if l.page < 0 { 0 } else { l.page }
+        return (book, page, pc)
+    }
+    (xb_menu.ItemStack.empty(), 0i32, 0i32)
+}
+
+/// Right-click handling on a lectern: place a `#lectern_books` stack into an
+/// empty lectern, or open the menu when it holds a book.
+pub fn menu_lectern_open_or_place(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+    state: u32,
+) -> bool needs { xb_net.NetTransport } {
+    menu_lectern_ensure_be(mut srv, pos)
+    let state_has_book = s6_prop_bool(srv, state, "has_book")
+    let (cur_book, _page, _pc) = menu_lectern_read(srv, pos)
+    if state_has_book || !xb_menu.is_empty(cur_book) {
+        return menu_lectern_open(mut srv, mut s, pos)
+    }
+    let slot = xb_menu.selected_slot_index(s.inventory)
+    if slot >= s.inventory.slots.len() {
+        return false
+    }
+    let held = xb_menu.clone_stack(s.inventory.slots[slot])
+    if !menu_lectern_is_book(srv, held) {
+        return false
+    }
+    // `LecternBlock.placeBook`: insert one resolved copy and consume one book.
+    let inserted = xb_menu.clone_stack(held)
+    inserted.count = 1u8
+    let pc = menu_lectern_page_count(inserted)
+    if srv.stage6.block_entities.remove(pos) is .Some(old) {
+        match move old {
+            .Lectern(l) => {
+                l.book = move inserted
+                l.page = 0i32
+                l.page_count = pc
+                srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Lectern(move l))
+            },
+            other => {
+                srv.stage6.block_entities.insert(pos, move other)
+            },
+        }
+    }
+    if s.vitals.gamemode != .Creative {
+        if held.count <= 1u8 {
+            xb_menu.clear_stack(mut s.inventory.slots[slot])
+        } else {
+            s.inventory.slots[slot].count -= 1u8
+        }
+        let _ = xb_menu.bump_state(mut s.inventory)
+        let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+        broadcast_player_equipment(mut srv, s, false)
+    }
+    menu_lectern_set_state(mut srv, pos, true, false)
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    let _ = broadcast_sound(
+        mut srv,
+        "minecraft:item.book.put",
+        xb_proto.SOUND_SRC_BLOCKS,
+        pos.x.to_f64() + 0.5,
+        pos.y.to_f64() + 0.5,
+        pos.z.to_f64() + 0.5,
+        1.0f32,
+        1.0f32,
+        .None,
+    )
+    true
+}
+
+fn menu_lectern_sync_pages(mut srv: ServerState, pos: xb_math.BlockPos) {
+    let be_opt = srv.stage6.block_entities.remove(pos)
+    let .Some(be) = be_opt else { return }
+    match move be {
+        .Lectern(l) => {
+            let pc = menu_lectern_page_count(l.book)
+            l.page_count = pc
+            let max_page = if pc > 1 { pc - 1 } else { 0 }
+            if l.page < 0 {
+                l.page = 0
+            } else if l.page > max_page {
+                l.page = max_page
+            }
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Lectern(move l))
+        },
+        other => {
+            srv.stage6.block_entities.insert(pos, move other)
+        },
+    }
+}
+
+pub fn menu_lectern_open(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+) -> bool needs { xb_net.NetTransport } {
+    menu_lectern_ensure_be(mut srv, pos)
+    menu_lectern_sync_pages(mut srv, pos)
+    let cid = menu_begin_open(mut srv, mut s, OPEN_CONT_LECTERN, pos)
+    if !menu_send_title_screen(mut srv, s.conn_id, cid, MENU_TYPE_LECTERN_ID, "", "container.lectern") {
+        return false
+    }
+    let _ = menu_lectern_send_content(mut srv, s);
+    true
+}
+
+pub fn menu_lectern_send_content(mut srv: ServerState, s: Session) -> bool needs { xb_net.NetTransport } {
+    let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+    let (book, page, pc) = menu_lectern_read(srv, pos)
+    let _ = pc
+    let ok = menu_send_content_single(mut srv, s, s.open_container_id, book)
+    let _ = menu_send_slot_data(mut srv, s.conn_id, s.open_container_id, 0, page)
+    ok
+}
+
+pub fn menu_lectern_click(
+    mut srv: ServerState,
+    mut s: Session,
+    cc: xb_proto.ContainerClick,
+    mode: xb_menu.ClickMode,
+    is_creative: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let _ = cc
+    let _ = mode
+    let _ = is_creative
+    // Lectern has no player inventory and the book slot is non-interactive; any
+    // slot click just resyncs the authoritative state.
+    let _ = menu_lectern_send_content(mut srv, s)
+    let _ = wi_send_cursor(mut srv, s.conn_id, s.inventory.cursor, "")
+    true
+}
+
+/// `LecternMenu.clickMenuButton`: page navigation (1 prev, 2 next, >=100 jump)
+/// and button 3 take-book.
+pub fn menu_lectern_button(
+    mut srv: ServerState,
+    mut s: Session,
+    button: i32,
+) -> bool needs { xb_net.NetTransport } {
+    let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+    menu_lectern_ensure_be(mut srv, pos)
+    if button == LECTERN_BUTTON_TAKE_BOOK {
+        if s.vitals.gamemode == .Adventure {
+            let _ = menu_lectern_send_content(mut srv, s)
+            return true
+        }
+        let mut_taken = xb_menu.ItemStack.empty()
+        if srv.stage6.block_entities.remove(pos) is .Some(old) {
+            match move old {
+                .Lectern(l) => {
+                    mut_taken = xb_menu.clone_stack(l.book)
+                    l.book = xb_menu.ItemStack.empty()
+                    l.page = 0i32
+                    l.page_count = 0i32
+                    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Lectern(move l))
+                },
+                other => {
+                    srv.stage6.block_entities.insert(pos, move other)
+                },
+            }
+        }
+        if !xb_menu.is_empty(mut_taken) {
+            menu_lectern_set_state(mut srv, pos, false, false)
+            stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+            let rem = xb_menu.give_item(mut s.inventory, move mut_taken)
+            if !xb_menu.is_empty(rem) {
+                wi_spawn_drop_from_player(mut srv, s, move rem)
+            }
+            let _ = xb_menu.bump_state(mut s.inventory)
+        }
+        let _ = menu_lectern_send_content(mut srv, s)
+        let _ = wi_send_cursor(mut srv, s.conn_id, s.inventory.cursor, "")
+        return true
+    }
+    let (book, page, pc) = menu_lectern_read(srv, pos)
+    let _ = book
+    let want: i32 = if button == LECTERN_BUTTON_PREV {
+        page - 1
+    } else if button == LECTERN_BUTTON_NEXT {
+        page + 1
+    } else if button >= LECTERN_BUTTON_PAGE_JUMP_BASE {
+        button - LECTERN_BUTTON_PAGE_JUMP_BASE
+    } else {
+        return false
+    }
+    let max_page = if pc > 1 { pc - 1 } else { 0 }
+    let clamped = if want < 0 { 0 } else if want > max_page { max_page } else { want }
+    let moved = false
+    if srv.stage6.block_entities.remove(pos) is .Some(old) {
+        match move old {
+            .Lectern(l) => {
+                if l.page != clamped {
+                    l.page = clamped
+                    moved = true
+                }
+                l.page_count = pc
+                srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Lectern(move l))
+            },
+            other => {
+                srv.stage6.block_entities.insert(pos, move other)
+            },
+        }
+    }
+    if moved {
+        menu_lectern_set_state(mut srv, pos, true, true)
+        let _ = broadcast_level_event(mut srv, 1043, pos, 0, false, .None)
+        menu_lectern_set_state(mut srv, pos, true, false)
+        stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+        let _ = menu_lectern_send_content(mut srv, s)
+    }
+    true
+}

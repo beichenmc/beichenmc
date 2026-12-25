@@ -1,0 +1,2323 @@
+/// Shared post-spawn finalization for every mob spawn path: regional difficulty,
+/// follow-range/left-handed rolls, baby and variant rolls, spawn equipment and
+/// equipment-derived combat stats.
+namespace xb_server
+
+/// `EntitySpawnReason` subset that changes `finalizeSpawn` behaviour.
+@derive(Copy, Eq, Show)
+pub enum SpawnReason {
+    Natural
+    Command
+    Spawner
+    TrialSpawner
+    SpawnEgg
+    Breeding
+    Structure
+    Conversion
+    Jockey
+    Patrol
+    Trap
+    Event
+}
+
+/// Per-pack `SpawnGroupData` (zombie baby flag, ageable group counter, shared
+/// llama/horse/axolotl/tropical variants, spider effect). Threaded through the
+/// natural spawner's pack loop; other spawn reasons pass a fresh group.
+@derive(Copy)
+pub struct SfGroup {
+    pub ageable_size: i32,
+    pub zombie_baby: bool,
+    pub zombie_jockey: bool,
+    pub llama_variant: i32,
+    pub horse_variant: i32,
+    pub spider_effect: i32,
+    pub tropical_variant: i32,
+    pub axolotl_a: i32,
+    pub axolotl_b: i32,
+    pub axolotl_set: bool,
+}
+
+pub fn SfGroup.new() -> SfGroup {
+    SfGroup {
+        ageable_size: 0i32,
+        zombie_baby: false,
+        zombie_jockey: true,
+        llama_variant: -1i32,
+        horse_variant: -1i32,
+        spider_effect: -1i32,
+        tropical_variant: -1i32,
+        axolotl_a: 0i32,
+        axolotl_b: 0i32,
+        axolotl_set: false,
+    }
+}
+
+/// `DifficultyInstance` (`DifficultyInstance`): effective value and base id.
+@derive(Copy)
+pub struct SfDifficulty {
+    pub effective: f32,
+    pub base_id: u8,
+}
+
+pub fn SfDifficulty.new(base_id: u8, total_game_time: i64, local_game_time: i64, moon_brightness: f32) -> SfDifficulty {
+    if base_id == 0u8 {
+        return SfDifficulty { effective: 0.0f32, base_id }
+    }
+    let is_hard = base_id == 3u8
+    let scale: f32 = 0.75f32
+    let global_raw: f32 = (total_game_time.to_f32() - 72000.0f32) / 1440000.0f32
+    let global_scale: f32 = std.f32.max(0.0f32, std.f32.min(1.0f32, global_raw)) * 0.25f32
+    scale += global_scale
+    let local_raw: f32 = local_game_time.to_f32() / 3600000.0f32
+    let local_clamped: f32 = std.f32.max(0.0f32, std.f32.min(1.0f32, local_raw))
+    let hard_mul: f32 = if is_hard { 1.0f32 } else { 0.75f32 }
+    let local_scale: f32 = local_clamped * hard_mul
+    let moon_raw: f32 = moon_brightness * 0.25f32
+    let moon_term: f32 = std.f32.max(0.0f32, std.f32.min(global_scale, moon_raw))
+    local_scale += moon_term
+    if base_id == 1u8 {
+        local_scale *= 0.5f32
+    }
+    scale += local_scale
+    SfDifficulty { effective: base_id.to_f32() * scale, base_id }
+}
+
+pub fn SfDifficulty.special_multiplier(d: SfDifficulty) -> f32 {
+    if d.effective < 2.0f32 {
+        0.0f32
+    } else if d.effective > 4.0f32 {
+        1.0f32
+    } else {
+        (d.effective - 2.0f32) / 2.0f32
+    }
+}
+
+pub fn SfDifficulty.harder_than(d: SfDifficulty, value: f32) -> bool {
+    d.effective > value
+}
+
+priv fn sf_moon_brightness(srv: ServerState, dim: u8) -> f32 {
+    if dim != 0u8 {
+        return 1.0f32
+    }
+    let dt = srv.stage7.world_time.day_time
+    let norm = if dt < 0i64 { ((dt % 192000i64) + 192000i64) % 192000i64 } else { dt % 192000i64 }
+    let phase = (norm / 24000i64).to_u64()
+    match phase {
+        0u64 => 1.0f32,
+        1u64 => 0.75f32,
+        2u64 => 0.5f32,
+        3u64 => 0.25f32,
+        4u64 => 0.0f32,
+        5u64 => 0.25f32,
+        6u64 => 0.5f32,
+        _ => 0.75f32,
+    }
+}
+
+/// `ServerLevel.getCurrentDifficultyAt(pos)` (`ServerLevel`): the overworld
+/// clock drives the total term, the loaded chunk's inhabited time and moon
+/// brightness the local terms (an unloaded chunk reads 0 and 0.0).
+pub fn s8_difficulty_instance(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> SfDifficulty {
+    let base = srv.stage8.difficulty
+    let loaded = if dim == 0u8 {
+        match srv.world.get_chunk_view(pos.chunk_pos()) {
+            .Some(_) => true,
+            .None => false,
+        }
+    } else if dim == 1u8 {
+        match srv.stage10.nether_world.get_chunk_view(pos.chunk_pos()) {
+            .Some(_) => true,
+            .None => false,
+        }
+    } else {
+        match srv.stage10.end_world.get_chunk_view(pos.chunk_pos()) {
+            .Some(_) => true,
+            .None => false,
+        }
+    }
+    if !loaded {
+        return SfDifficulty.new(base, srv.stage7.world_time.day_time, 0i64, 0.0f32)
+    }
+    let local: i64 = if dim == 0u8 {
+        match srv.chunk_meta.get_view(pos.chunk_pos().pack_long()) {
+            .Some(m) => m.inhabited_time,
+            .None => 0i64,
+        }
+    } else {
+        0i64
+    }
+    let moon = sf_moon_brightness(srv, dim)
+    SfDifficulty.new(base, srv.stage7.world_time.day_time, local, moon)
+}
+
+pub fn s8_effective_difficulty_at(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> f32 {
+    s8_difficulty_instance(srv, dim, pos).effective
+}
+
+// ---------------------------------------------------------------------------
+// NBT / registry helpers
+// ---------------------------------------------------------------------------
+
+priv fn sf_strip_mc(name: str) -> str {
+    if name.starts_with("minecraft:") {
+        name[10..name.len()].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn sf_biome_has_tag(srv: ServerState, biome: str, tag: str) -> bool {
+    if srv.tags is .Some(tags) {
+        for i in 0..srv.biome_names.len() {
+            if srv.biome_names[i] == biome {
+                return tags.tag_contains("minecraft:worldgen/biome", tag, i.to_u32())
+            }
+        }
+    }
+    false
+}
+
+priv fn sf_variant_index(srv: ServerState, registry: str, name: str) -> i32 {
+    match srv.synced_registries.entry_index(registry, name) {
+        .Some(i) => i.cast_signed(),
+        .None => 0i32,
+    }
+}
+
+priv fn sf_synced_name_at(srv: ServerState, registry: str, index: i32) -> str {
+    if index < 0 {
+        return ""
+    }
+    let idx = index.cast_unsigned().to_u64()
+    for i in 0..srv.synced_registries.registries.len() {
+        let reg = srv.synced_registries.registries[i]
+        if reg.registry_id == registry {
+            if idx < reg.entries.len() {
+                return reg.entries[idx].id.clone()
+            }
+        }
+    }
+    ""
+}
+
+priv fn sf_synced_count(srv: ServerState, registry: str) -> i32 {
+    for i in 0..srv.synced_registries.registries.len() {
+        let reg = srv.synced_registries.registries[i]
+        if reg.registry_id == registry {
+            return reg.entries.len().to_i32()
+        }
+    }
+    0i32
+}
+
+priv fn sf_item_name(srv: ServerState, eq: xb_nbt.NbtCompound, slot: str) -> str {
+    if eq.get_compound(slot) is .Some(ic) {
+        if ic.get_str("id") is .Some(id) {
+            return id
+        }
+    }
+    ""
+}
+
+priv fn sf_fame_item_nbt(srv: ServerState, item_name: str, mut rng: xb_rng.XoroshiroRandom, slot: i32, special: f32) -> Option<xb_nbt.NbtCompound> {
+    if item_name.is_empty() {
+        return .None
+    }
+    if new_item_stack_by_name(srv, item_name, 1u8) is .Some(st0) {
+        let st = st0
+        let chance: f32 = if slot == 0i32 { 0.25f32 } else if slot >= 1i32 && slot <= 4i32 { 0.5f32 } else { 0.0f32 }
+        if chance > 0.0f32 && rng.next_float() < chance * special {
+            st = sf_apply_spawn_enchant(srv, st, item_name, slot, special, mut rng)
+        }
+        let c = s7_item_stack_compound(srv, st)
+        return .Some(move c)
+    }
+    .None
+}
+
+/// `mob_spawn_equipment` enchantment provider (`by_cost_with_difficulty`):
+/// cost = randomBetweenInclusive(5, 5 + special * 17) then the shared
+/// `selectEnchantment` over `#minecraft:on_mob_spawn_equipment`.
+priv fn sf_apply_spawn_enchant(
+    srv: ServerState,
+    st_in: xb_menu.ItemStack,
+    item_name: str,
+    slot: i32,
+    special: f32,
+    mut rng: xb_rng.XoroshiroRandom,
+) -> xb_menu.ItemStack {
+    let _ = item_name
+    let _ = slot
+    let stack = st_in
+    let reg = srv.stage7.loot_reg.enchantments
+    let candidates = reg.tag_enchantments("minecraft:on_mob_spawn_equipment")
+    if candidates.is_empty() {
+        let none: Vec<str> = []
+        candidates = reg.option_candidates(.None, none.view_of())
+    }
+    if candidates.is_empty() || reg.enchantability_of(stack.item_id) < 0 {
+        return stack.clone()
+    }
+    let max_cost = 5i32 + (special * 17.0f32).to_i32()
+    let span = max_cost - 5i32 + 1i32
+    let source = xb_rng.RandomSource.Xoroshiro(rng)
+    let cost = 5i32 + (if span <= 1i32 { 0i32 } else { source.next_int_bounded(span) })
+    let picks = xb_menu.select_enchantment(
+        reg,
+        mut source,
+        reg.enchantability_of(stack.item_id),
+        stack.item_id,
+        false,
+        cost,
+        candidates.view_of(),
+    )
+    let out = stack.clone()
+    for i in 0..picks.len() {
+        let p = picks[i]
+        if reg.name_of(p.id) is .Some(en) {
+            let lv: u8 = if p.level <= 0 {
+                0u8
+            } else if p.level > 255 {
+                255u8
+            } else {
+                p.level.to_u8()
+            }
+            if lv > 0u8 {
+                xb_menu.upgrade_enchant(mut out, en, lv)
+            }
+        }
+    }
+    move out
+}
+
+priv fn sf_armour_item(slot: i32, tier: i32) -> str {
+    if tier < 0i32 {
+        return ""
+    }
+    let t = if tier > 5i32 { 5i32 } else { tier }
+    match slot {
+        0i32 => match t {
+            0 => "minecraft:leather_helmet",
+            1 => "minecraft:copper_helmet",
+            2 => "minecraft:golden_helmet",
+            3 => "minecraft:chainmail_helmet",
+            4 => "minecraft:iron_helmet",
+            _ => "minecraft:diamond_helmet",
+        },
+        1i32 => match t {
+            0 => "minecraft:leather_chestplate",
+            1 => "minecraft:copper_chestplate",
+            2 => "minecraft:golden_chestplate",
+            3 => "minecraft:chainmail_chestplate",
+            4 => "minecraft:iron_chestplate",
+            _ => "minecraft:diamond_chestplate",
+        },
+        2i32 => match t {
+            0 => "minecraft:leather_leggings",
+            1 => "minecraft:copper_leggings",
+            2 => "minecraft:golden_leggings",
+            3 => "minecraft:chainmail_leggings",
+            4 => "minecraft:iron_leggings",
+            _ => "minecraft:diamond_leggings",
+        },
+        _ => match t {
+            0 => "minecraft:leather_boots",
+            1 => "minecraft:copper_boots",
+            2 => "minecraft:golden_boots",
+            3 => "minecraft:chainmail_boots",
+            4 => "minecraft:iron_boots",
+            _ => "minecraft:diamond_boots",
+        },
+    }
+}
+
+priv fn sf_populate_armour(mut rng: xb_rng.XoroshiroRandom, special: f32, hard: bool) -> SfArmor {
+    let out = SfArmor { head: "", chest: "", legs: "", feet: "" }
+    if rng.next_float() < 0.15f32 * special {
+        let armour_type = rng.next_int_bounded(3)
+        for _ in 0..3u64 {
+            if rng.next_float() < 0.1087f32 {
+                armour_type += 1i32
+            }
+        }
+        let partial = if hard { 0.1f32 } else { 0.25f32 }
+        // Slot 0 (head) always set; later slots stop on the partial roll.
+        out.head = sf_armour_item(0i32, armour_type)
+        if !(rng.next_float() < partial) {
+            out.chest = sf_armour_item(1i32, armour_type)
+            if !(rng.next_float() < partial) {
+                out.legs = sf_armour_item(2i32, armour_type)
+                if !(rng.next_float() < partial) {
+                    out.feet = sf_armour_item(3i32, armour_type)
+                }
+            }
+        }
+    }
+    out
+}
+
+
+priv struct SfArmor {
+    pub head: str,
+    pub chest: str,
+    pub legs: str,
+    pub feet: str,
+}
+
+priv fn sf_equip_slot(mut eq: xb_nbt.NbtCompound, srv: ServerState, mut rng: xb_rng.XoroshiroRandom, slot: str, item_name: str, slot_id: i32, special: f32) {
+    if item_name.is_empty() {
+        return
+    }
+    if sf_fame_item_nbt(srv, item_name, mut rng, slot_id, special) is .Some(c) {
+        eq.put_compound(slot.clone(), move c)
+    }
+}
+
+priv fn sf_set_chance(mut dc: xb_nbt.NbtCompound, slot: str, value: f32) {
+    dc.put_float(slot.clone(), value)
+}
+
+// ---------------------------------------------------------------------------
+// Biome variant tables
+// ---------------------------------------------------------------------------
+
+priv fn sf_farm_variant(srv: ServerState, biome: str, mut rng: xb_rng.XoroshiroRandom) -> str {
+    let _ = rng.next_int_bounded(1)
+    if sf_biome_has_tag(srv, biome, "minecraft:spawns_cold_variant_farm_animals") {
+        return "minecraft:cold"
+    }
+    if sf_biome_has_tag(srv, biome, "minecraft:spawns_warm_variant_farm_animals") {
+        return "minecraft:warm"
+    }
+    "minecraft:temperate"
+}
+
+priv fn sf_wolf_variant(srv: ServerState, biome: str, mut rng: xb_rng.XoroshiroRandom) -> str {
+    let _ = rng.next_int_bounded(1)
+    if biome == "minecraft:snowy_taiga" { return "minecraft:ashen" }
+    if biome == "minecraft:old_growth_pine_taiga" { return "minecraft:black" }
+    if biome == "minecraft:old_growth_spruce_taiga" { return "minecraft:chestnut" }
+    if sf_biome_has_tag(srv, biome, "minecraft:is_jungle") { return "minecraft:rusty" }
+    if biome == "minecraft:grove" { return "minecraft:snowy" }
+    if sf_biome_has_tag(srv, biome, "minecraft:is_savanna") { return "minecraft:spotted" }
+    if sf_biome_has_tag(srv, biome, "minecraft:is_badlands") { return "minecraft:striped" }
+    if biome == "minecraft:forest" { return "minecraft:woods" }
+    "minecraft:pale"
+}
+
+priv fn sf_cat_variant(srv: ServerState, dim: u8, pos: xb_math.BlockPos, biome: str, mut rng: xb_rng.XoroshiroRandom) -> str {
+    let swamp = dim == 0u8 && ns_in_swamp_hut(srv, pos)
+    if swamp {
+        let _ = rng.next_int_bounded(1)
+        return "minecraft:all_black"
+    }
+    let moon_hi = sf_moon_brightness(srv, dim) >= 0.9f32
+    let table: [str; 11] = [
+        "minecraft:all_black",
+        "minecraft:black",
+        "minecraft:british_shorthair",
+        "minecraft:calico",
+        "minecraft:jellie",
+        "minecraft:persian",
+        "minecraft:ragdoll",
+        "minecraft:red",
+        "minecraft:siamese",
+        "minecraft:tabby",
+        "minecraft:white",
+    ]
+    let _ = biome
+    if moon_hi {
+        let idx = rng.next_int_bounded(11)
+        return table[idx.to_u64()].clone()
+    }
+    let idx2 = rng.next_int_bounded(10) + 1i32
+    table[idx2.to_u64()].clone()
+}
+
+priv fn sf_nautilus_variant(srv: ServerState, biome: str, mut rng: xb_rng.XoroshiroRandom) -> str {
+    let _ = rng.next_int_bounded(1)
+    if sf_biome_has_tag(srv, biome, "minecraft:spawns_coral_variant_zombie_nautilus") {
+        return "minecraft:warm"
+    }
+    "minecraft:temperate"
+}
+
+priv fn sf_sheep_color(srv: ServerState, biome: str, mut rng: xb_rng.XoroshiroRandom) -> i32 {
+    let warm = sf_biome_has_tag(srv, biome, "minecraft:spawns_warm_variant_farm_animals")
+    let cold = sf_biome_has_tag(srv, biome, "minecraft:spawns_cold_variant_farm_animals")
+    let colors: [i32; 5] = [15, 7, 8, 12, 0]
+    let weights_t: [i32; 5] = [5, 5, 5, 3, 82]
+    let colors_w: [i32; 5] = [7, 8, 0, 15, 12]
+    let weights_w2: [i32; 5] = [5, 5, 5, 3, 82]
+    // COLD: light_gray(8)5, gray(7)5, white(0)5, brown(12)3, black(15)82
+    let colors_c: [i32; 5] = [8, 7, 0, 12, 15]
+    let weights_c: [i32; 5] = [5, 5, 5, 3, 82]
+    let table_colors = colors
+    let table_weights = weights_t
+    if warm {
+        table_colors = colors_w
+        table_weights = weights_w2
+    } else if cold {
+        table_colors = colors_c
+        table_weights = weights_c
+    }
+    let default_color = table_colors[4]
+    let selection = rng.next_int_bounded(100)
+    let chosen = default_color
+    for i in 0..5u64 {
+        selection -= table_weights[i]
+        if selection < 0 {
+            chosen = table_colors[i]
+            break
+        }
+    }
+    if chosen == default_color && rng.next_int_bounded(500) == 0 {
+        return 6i32
+    }
+    chosen
+}
+
+// ---------------------------------------------------------------------------
+// Attribute entries
+// ---------------------------------------------------------------------------
+
+priv fn sf_attr_base(id: str, base: f64) -> xb_nbt.NbtCompound {
+    let c = xb_nbt.NbtCompound.new()
+    c.put_str("id", id.clone())
+    c.put_double("base", base)
+    c
+}
+
+priv fn sf_attr_mod(mut c: xb_nbt.NbtCompound, id: str, amount: f64, op: str) {
+    let list = match c.get_list("modifiers") {
+        .Some(l) => l,
+        .None => xb_nbt.NbtList.new(),
+    }
+    let mc = xb_nbt.NbtCompound.new()
+    mc.put_str("id", id.clone())
+    mc.put_double("amount", amount)
+    mc.put_str("operation", op.clone())
+    list.push(.Compound(move mc))
+    c.put_list("modifiers", move list)
+}
+
+priv fn sf_attr_add(mut attrs: xb_nbt.NbtList, move entry: xb_nbt.NbtCompound) {
+    attrs.push(.Compound(move entry))
+}
+
+// ---------------------------------------------------------------------------
+// Main finalize entry points
+// ---------------------------------------------------------------------------
+
+/// Finalizes a freshly spawned mob with a fresh `SpawnGroupData`.
+pub fn s8_finalize_spawn(
+    mut srv: ServerState,
+    eid: u32,
+    kind: xb_mobs.MobKind,
+    dim: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    reason: SpawnReason,
+) {
+    let g = SfGroup.new()
+    let _ = s8_finalize_spawn_group(mut srv, eid, kind, dim, x, y, z, reason, g)
+}
+
+/// Finalizes a mob while threading the natural spawner's pack group data.
+pub fn s8_finalize_spawn_group(
+    mut srv: ServerState,
+    eid: u32,
+    kind: xb_mobs.MobKind,
+    dim: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    reason: SpawnReason,
+    group_in: SfGroup,
+) -> SfGroup {
+    let group = group_in
+    if !srv.stage8.mobs.contains(eid) {
+        return group
+    }
+    let pos = xb_math.BlockPos.new(xb_math.floor_f64(x), xb_math.floor_f64(y), xb_math.floor_f64(z))
+    let diff = s8_difficulty_instance(srv, dim, pos)
+    let special = diff.special_multiplier()
+    let hard = srv.stage8.difficulty == 3u8
+    let biome = ns_biome_name(srv, dim, pos)
+    let rng = srv.stage8.rng
+    let extra = match srv.stage8.mob_nbt_extra.remove(eid) {
+        .Some(c) => c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let eq = match extra.get_compound("equipment") {
+        .Some(c) => c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let dc = match extra.get_compound("drop_chances") {
+        .Some(c) => c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let age_ticks: i32 = 0i32
+    let row_ok = false
+    let cur_row: u64 = 0u64
+    if srv.stage8.mobs.row_of(eid) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            let v = srv.stage8.mobs.hot.view_of()
+            age_ticks = v.age_ticks[row]
+            cur_row = row
+            row_ok = true
+        }
+    }
+    let is_baby_now = age_ticks < 0i32
+
+    // `Mob.finalizeSpawn`: follow-range triangle bonus + left-handed roll.
+    let bonus_raw: f64 = 0.11485000000000001f64 * (rng.next_double() - rng.next_double())
+    let bonus: f32 = bonus_raw.to_f32()
+    let left_handed = rng.next_float() < 0.05f32
+    if kind != .Boat && kind != .Minecart {
+        extra.put_bool("LeftHanded", left_handed)
+    }
+    if kind == .Wolf {
+        extra.put_byte("CollarColor", 14i8)
+        extra.put_bool("Sitting", false)
+        extra.put_long("anger_end_time", -1i64)
+    } else if kind == .Cat {
+        extra.put_byte("CollarColor", 14i8)
+        extra.put_bool("Sitting", false)
+    } else if kind == .Horse {
+        extra.put_bool("Bred", false)
+        extra.put_bool("EatingHaystack", false)
+        extra.put_bool("Tame", false)
+        extra.put_int("Temper", 0)
+    } else if kind == .ZombieVillager {
+        extra.put_int("ConversionTime", -1)
+        extra.put_bool("VillagerDataFinalized", true)
+        extra.put_int("Xp", 0)
+        let zv = xb_nbt.NbtCompound.new()
+        zv.put_str("type", "minecraft:plains")
+        zv.put_str("profession", "minecraft:none")
+        zv.put_int("level", 1)
+        extra.put_compound("VillagerData", move zv)
+    }
+
+    let baby_set = false
+    let baby_value = false
+    let baby_decided = false
+    let slime_size: i32 = -1i32
+    let sheep_color: i32 = -1i32
+    let pick_up_set = false
+    let pick_up_val = false
+    let doors_set = false
+    let doors_val = false
+    let main_hand = ""
+    let gear_main = ""
+    let gear_head = ""
+    let gear_chest = ""
+    let gear_legs = ""
+    let gear_feet = ""
+    let spawn_offhand = false
+    let jockey_code = 0u8
+
+    let attrs = xb_nbt.NbtList.new()
+    let speed_override = 0.0f64
+    let max_hp_override = 0.0f32
+
+    // Per-kind rules in reference draw order.
+    match kind {
+        .Frostbite => {
+            let conversion = reason == .Conversion
+            let loot = false
+            if !conversion {
+                loot = rng.next_float() < 0.55f32 * special
+            }
+            if !group.zombie_baby && group.ageable_size == 0i32 {
+                group.zombie_baby = rng.next_float() < 0.05f32
+            }
+            if group.zombie_baby && group.zombie_jockey {
+                if rng.next_float() < 0.05f32 {
+                    jockey_code = 1u8
+                } else if rng.next_float() < 0.05f32 {
+                    jockey_code = 2u8
+                }
+            }
+            let doors = rng.next_float() < special * 0.1f32
+            if !conversion {
+                if rng.next_float() > 0.75f32 {
+                    main_hand = "minecraft:ice_ball"
+                }
+                gear_main = main_hand
+                // enchant pass for the ice ball (usually no applicable enchant)
+            }
+            sf_zombie_attrs(mut rng, special, kind, reason, bonus.to_f64(), mut attrs, mut extra)
+            baby_set = group.zombie_baby
+            baby_value = group.zombie_baby
+            baby_decided = true
+            if !conversion {
+                pick_up_set = true
+                pick_up_val = loot
+            }
+            doors_set = true
+            doors_val = doors
+        },
+        .Zombie | .Husk | .Drowned | .ZombieVillager | .ZombifiedPiglin => {
+            let conversion = reason == .Conversion
+            let loot = false
+            if !conversion {
+                loot = rng.next_float() < 0.55f32 * special
+            }
+            if group.ageable_size == 0i32 && !group.zombie_baby {
+                // first zombie of a fresh pack: roll the shared baby flag
+                group.zombie_baby = rng.next_float() < 0.05f32
+            }
+            if group.zombie_baby && group.zombie_jockey {
+                if rng.next_float() < 0.05f32 {
+                    jockey_code = 1u8
+                } else if rng.next_float() < 0.05f32 {
+                    jockey_code = 2u8
+                }
+            }
+            let doors = rng.next_float() < special * 0.1f32
+            if !conversion {
+                let arm = SfArmor { head: "", chest: "", legs: "", feet: "" }
+                let a = arm
+                if kind == .Drowned {
+                    if rng.next_float() > 0.9f32 {
+                        if rng.next_int_bounded(16) < 10 {
+                            main_hand = "minecraft:trident"
+                        } else {
+                            main_hand = "minecraft:fishing_rod"
+                        }
+                    }
+                } else if kind == .ZombifiedPiglin {
+                    if rng.next_int_bounded(20) == 0 {
+                        main_hand = "minecraft:golden_spear"
+                    } else {
+                        main_hand = "minecraft:golden_sword"
+                    }
+                } else {
+                    a = sf_populate_armour(mut rng, special, hard)
+                    let chance = if hard { 0.05f32 } else { 0.01f32 }
+                    if rng.next_float() < chance {
+                        let roll = rng.next_int_bounded(6)
+                        if roll == 0 {
+                            main_hand = "minecraft:iron_sword"
+                        } else if roll == 1 {
+                            main_hand = "minecraft:iron_spear"
+                        } else {
+                            main_hand = "minecraft:iron_shovel"
+                        }
+                    }
+                }
+                gear_main = main_hand
+                gear_head = a.head
+                gear_chest = a.chest
+                gear_legs = a.legs
+                gear_feet = a.feet
+            }
+            sf_zombie_attrs(mut rng, special, kind, reason, bonus.to_f64(), mut attrs, mut extra)
+            if !conversion && kind == .Drowned && rng.next_float() < 0.03f32 {
+                if sf_item_name(srv, eq, "offhand").is_empty() {
+                    spawn_offhand = true
+                }
+            }
+            if !conversion && kind == .Drowned && (reason == .Natural || reason == .Structure) {
+                let holds = if main_hand == "minecraft:trident" {
+                    true
+                } else {
+                    sf_item_name(srv, eq, "mainhand") == "minecraft:trident"
+                }
+                let will_baby = group.zombie_baby || is_baby_now
+                let more = biome == "minecraft:more_frequent_drowned_spawns"
+                if holds && rng.next_float() < 0.5f32 && !will_baby && !more {
+                    jockey_code = 6u8
+                }
+            }
+            baby_value = group.zombie_baby || is_baby_now
+            if group.zombie_baby {
+                baby_set = true
+                baby_value = true
+            }
+            baby_decided = true
+            if !conversion {
+                pick_up_set = true
+                pick_up_val = loot
+            }
+            doors_set = true
+            doors_val = doors
+            if kind == .Husk {
+                if !conversion {
+                    pick_up_set = true
+                    pick_up_val = rng.next_float() < 0.55f32 * special
+                }
+                if reason == .Natural {
+                    let cspec = xb_mobs.mob_spec(.CamelHusk)
+                    let bx = xb_math.floor_f64(x)
+                    let by = xb_math.floor_f64(y)
+                    let bz = xb_math.floor_f64(z)
+                    let cx = bx.to_f64() + 0.5
+                    let byf = by.to_f64()
+                    let cz = bz.to_f64() + 0.5
+                    let box = xb_math.Aabb.new(
+                        cx - cspec.width / 2.0, byf, cz - cspec.width / 2.0,
+                        cx + cspec.width / 2.0, byf + cspec.height, cz + cspec.width / 2.0,
+                    )
+                    if !s8_box_collides(srv, box) && rng.next_float() < 0.1f32 {
+                        jockey_code = 7u8
+                        main_hand = "minecraft:iron_spear"
+                        gear_main = main_hand
+                    }
+                }
+            }
+        },
+        .Skeleton | .Stray | .Bogged | .Parched => {
+            let a = sf_populate_armour(mut rng, special, hard)
+            gear_main = "minecraft:bow"
+            gear_head = a.head
+            gear_chest = a.chest
+            gear_legs = a.legs
+            gear_feet = a.feet
+            pick_up_set = true
+            pick_up_val = rng.next_float() < 0.55f32 * special
+        },
+        .WitherSkeleton => {
+            main_hand = "minecraft:stone_sword"
+            gear_main = main_hand
+            pick_up_set = true
+            pick_up_val = rng.next_float() < 0.55f32 * special
+        },
+        .Vindicator | .Pillager | .Evoker | .Illusioner => {
+            let patrol_reason = reason == .Structure
+            let leader = if patrol_reason {
+                false
+            } else if reason == .Patrol {
+                extra.get_bool("PatrolLeader") ?? false
+            } else {
+                rng.next_float() < 0.06f32
+            }
+            extra.put_bool("PatrolLeader", leader)
+            if kind == .Pillager {
+                gear_main = "minecraft:crossbow"
+            } else if kind == .Vindicator {
+                gear_main = "minecraft:iron_axe"
+            } else if kind == .Illusioner {
+                gear_main = "minecraft:bow"
+            }
+            extra.put_bool("CanJoinRaid", true)
+            if leader {
+                if reason == .Patrol && eq.contains("head") {
+                    sf_set_chance(mut dc, "head", 2.0f32)
+                } else if new_item_stack_by_name(srv, "minecraft:white_banner", 1u8) is .Some(bst) {
+                    let bc = s7_item_stack_compound(srv, bst)
+                    eq.put_compound("head", move bc)
+                    sf_set_chance(mut dc, "head", 2.0f32)
+                }
+            }
+        },
+        .Ravager => {
+            extra.put_bool("CanJoinRaid", true)
+        },
+        .Vex => {
+            gear_main = "minecraft:iron_sword"
+            sf_set_chance(mut dc, "mainhand", 0.0f32)
+        },
+        .Slime | .MagmaCube => {
+            let size_scale = rng.next_int_bounded(3)
+            if size_scale < 2i32 && rng.next_float() < 0.5f32 * special {
+                size_scale += 1i32
+            }
+            slime_size = 1i32 << size_scale
+        },
+        .SulfurCube => {
+            let is_baby = group.ageable_size > 0i32 && rng.next_float() <= 0.05f32
+            group.ageable_size += 1i32
+            baby_set = true
+            baby_value = is_baby
+            baby_decided = true
+            extra.put_int("Size", if is_baby { 0i32 } else { 1i32 })
+            let ssize = if is_baby { 1i32 } else { 2i32 }
+            if row_ok {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                let hp = ssize.to_f32()
+                v.max_hp[cur_row] = hp
+                v.hp[cur_row] = hp
+            }
+        },
+        .Sheep => {
+            sheep_color = sf_sheep_color(srv, biome, mut rng)
+        },
+        .Horse => {
+            let health = 15.0f64 + rng.next_int_bounded(8).to_f64() + rng.next_int_bounded(9).to_f64()
+            let speed = (0.44999998807907104f64 + rng.next_double() * 0.3f64 + rng.next_double() * 0.3f64 + rng.next_double() * 0.3f64) * 0.25f64
+            let jump = 0.4000000059604645f64 + rng.next_double() * 0.2f64 + rng.next_double() * 0.2f64 + rng.next_double() * 0.2f64
+            let coat = if group.horse_variant >= 0i32 { group.horse_variant } else { rng.next_int_bounded(7) }
+            let markings = rng.next_int_bounded(5)
+            group.horse_variant = coat
+            let packed = (coat & 0xFF) | ((markings & 0xFF) << 8)
+            extra.put_int("Variant", packed)
+            sf_attr_add(mut attrs, sf_attr_base("minecraft:max_health", health))
+            sf_attr_add(mut attrs, sf_attr_base("minecraft:movement_speed", speed))
+            sf_attr_add(mut attrs, sf_attr_base("minecraft:jump_strength", jump))
+            max_hp_override = health.to_f32()
+            speed_override = speed
+        },
+        .SkeletonHorse => {
+            let jump = 0.4000000059604645f64 + rng.next_double() * 0.2f64 + rng.next_double() * 0.2f64 + rng.next_double() * 0.2f64
+            sf_attr_add(mut attrs, sf_attr_base("minecraft:jump_strength", jump))
+        },
+        .Donkey | .Mule | .Llama | .TraderLlama => {
+            if kind == .Llama || kind == .TraderLlama {
+                let max_strength = if rng.next_float() < 0.04f32 { 5i32 } else { 3i32 }
+                let strength = 1i32 + rng.next_int_bounded(max_strength)
+                let variant = if group.llama_variant >= 0i32 { group.llama_variant } else { rng.next_int_bounded(4) }
+                group.llama_variant = variant
+                extra.put_int("Strength", strength)
+                extra.put_int("Variant", variant)
+            }
+            let health = 15.0f64 + rng.next_int_bounded(8).to_f64() + rng.next_int_bounded(9).to_f64()
+            sf_attr_add(mut attrs, sf_attr_base("minecraft:max_health", health))
+            max_hp_override = health.to_f32()
+        },
+        .ZombieHorse => {
+            let jump = 0.5f64 + rng.next_double() * 0.06666666666666667f64 + rng.next_double() * 0.06666666666666667f64 + rng.next_double() * 0.06666666666666667f64
+            let speed = (9.0f64 + rng.next_double() + rng.next_double() + rng.next_double()) / 42.15999984741211f64
+            sf_attr_add(mut attrs, sf_attr_base("minecraft:movement_speed", speed))
+            sf_attr_add(mut attrs, sf_attr_base("minecraft:jump_strength", jump))
+            speed_override = speed
+        },
+        .Cow | .Pig | .Chicken | .Wolf | .Cat => {
+            let vis = if kind == .Cow || kind == .Pig || kind == .Chicken {
+                sf_farm_variant(srv, biome, mut rng)
+            } else if kind == .Wolf {
+                sf_wolf_variant(srv, biome, mut rng)
+            } else {
+                sf_cat_variant(srv, dim, pos, biome, mut rng)
+            }
+            extra.put_str("variant", vis)
+            let reg = match kind {
+                .Cow => "minecraft:cow_sound_variant",
+                .Pig => "minecraft:pig_sound_variant",
+                .Chicken => "minecraft:chicken_sound_variant",
+                .Wolf => "minecraft:wolf_sound_variant",
+                _ => "minecraft:cat_sound_variant",
+            }
+            let count = sf_synced_count(srv, reg)
+            if count > 0i32 {
+                let idx = rng.next_int_bounded(count)
+                let sname = sf_synced_name_at(srv, reg, idx)
+                if !sname.is_empty() {
+                    extra.put_str("sound_variant", sname)
+                }
+            }
+        },
+        .ZombieNautilus => {
+            let vis = sf_nautilus_variant(srv, biome, mut rng)
+            extra.put_str("variant", vis)
+        },
+        .Mooshroom => {
+            let brown = rng.next_int_bounded(1024) == 0
+            if brown {
+                extra.put_str("Type", "brown")
+            } else {
+                extra.put_str("Type", "red")
+            }
+        },
+        .Rabbit => {
+            let roll = rng.next_int_bounded(100)
+            let variant = if roll < 50 { 0i32 } else if roll < 70 { 1i32 } else if roll < 90 { 2i32 } else if roll < 95 { 3i32 } else if roll < 98 { 4i32 } else { 5i32 }
+            extra.put_int("RabbitType", variant)
+        },
+        .Fox => {
+            let snow = sf_biome_has_tag(srv, biome, "minecraft:spawns_snow_foxes")
+            if snow {
+                extra.put_str("Type", "snow")
+            } else {
+                extra.put_str("Type", "red")
+            }
+        },
+        .Parrot => {
+            let variant = rng.next_int_bounded(5)
+            extra.put_int("Variant", variant)
+        },
+        .Salmon => {
+            let roll = rng.next_int_bounded(3)
+            if roll == 0 {
+                extra.put_str("type", "small")
+            } else if roll == 2 {
+                extra.put_str("type", "large")
+            } else {
+                extra.put_str("type", "medium")
+            }
+        },
+        .Goat => {
+            let is_baby_goat = is_baby_now
+            let screaming = rng.next_double() < 0.02f64
+            let unihorn = !is_baby_goat && rng.next_float() < 0.1f32
+            let drop_left = rng.next_float() < 0.5f32
+            let left = true
+            let right = true
+            if unihorn {
+                if drop_left {
+                    left = false
+                } else {
+                    right = false
+                }
+            }
+            extra.put_bool("IsScreamingGoat", screaming)
+            extra.put_bool("HasLeftHorn", left)
+            extra.put_bool("HasRightHorn", right)
+            baby_decided = true
+            baby_value = false
+        },
+        .Frog => {
+            let warm = sf_biome_has_tag(srv, biome, "minecraft:spawns_warm_variant_frogs")
+            let cold = sf_biome_has_tag(srv, biome, "minecraft:spawns_cold_variant_frogs")
+            let vname = if warm { "minecraft:warm" } else if cold { "minecraft:cold" } else { "minecraft:temperate" }
+            extra.put_str("variant", vname)
+        },
+        .Axolotl => {
+            if !group.axolotl_set {
+                let common: [i32; 4] = [0, 1, 2, 3]
+                let a = rng.next_int_bounded(4)
+                let b = rng.next_int_bounded(4)
+                group.axolotl_a = common[a.to_u64()]
+                group.axolotl_b = common[b.to_u64()]
+                group.axolotl_set = true
+            }
+            let pick = rng.next_int_bounded(2)
+            let variant = if pick == 0 { group.axolotl_a } else { group.axolotl_b }
+            let is_baby = group.axolotl_set && group.ageable_size >= 2i32
+            group.ageable_size += 1i32
+            extra.put_int("Variant", variant)
+            extra.put_int("Age", if is_baby { -24000i32 } else { 0i32 })
+            baby_set = is_baby
+            baby_value = is_baby
+            baby_decided = true
+            srv.stage8.mobs.air_supply.insert(eid, 4800i32)
+        },
+        .TropicalFish => {
+            let common: [i32; 22] = [
+                257 | (1 << 16) | (7 << 24),
+                1 | (7 << 16) | (7 << 24),
+                1 | (7 << 16) | (11 << 24),
+                1281 | (0 << 16) | (7 << 24),
+                256 | (11 << 16) | (7 << 24),
+                0 | (1 << 16) | (0 << 24),
+                1280 | (6 << 16) | (3 << 24),
+                769 | (10 << 16) | (4 << 24),
+                1281 | (0 << 16) | (14 << 24),
+                1280 | (0 << 16) | (4 << 24),
+                513 | (0 << 16) | (7 << 24),
+                1281 | (0 << 16) | (1 << 24),
+                768 | (9 << 16) | (6 << 24),
+                1024 | (5 << 16) | (3 << 24),
+                1025 | (14 << 16) | (0 << 24),
+                512 | (7 << 16) | (14 << 24),
+                769 | (14 << 16) | (0 << 24),
+                1 | (0 << 16) | (4 << 24),
+                0 | (14 << 16) | (0 << 24),
+                256 | (7 << 16) | (0 << 24),
+                768 | (9 << 16) | (4 << 24),
+                1 | (4 << 16) | (4 << 24),
+            ]
+            let patterns: [i32; 12] = [0, 256, 512, 768, 1024, 1280, 1, 257, 513, 769, 1025, 1281]
+            let packed = group.tropical_variant
+            if packed >= 0i32 {
+                packed = group.tropical_variant
+            } else if rng.next_float() < 0.9f32 {
+                let idx = rng.next_int_bounded(22)
+                packed = common[idx.to_u64()]
+                group.tropical_variant = packed
+            } else {
+                let pi = rng.next_int_bounded(12)
+                let pattern = patterns[pi.to_u64()]
+                let base = rng.next_int_bounded(16)
+                let pattern_color = rng.next_int_bounded(16)
+                packed = (pattern & 0xFFFF) | ((base & 0xFF) << 16) | ((pattern_color & 0xFF) << 24)
+            }
+            extra.put_int("Variant", packed)
+        },
+        .Panda => {
+            let main_gene = sf_panda_gene(mut rng)
+            let hidden_gene = sf_panda_gene(mut rng)
+            let names: [str; 7] = ["normal", "lazy", "worried", "playful", "brown", "weak", "aggressive"]
+            extra.put_str("MainGene", names[main_gene.to_u64()].clone())
+            extra.put_str("HiddenGene", names[hidden_gene.to_u64()].clone())
+        },
+        .Villager => {
+            let vt = sf_villager_type_for_biome(biome)
+            let prof = match srv.stage8.mobs.villagers.get_view(eid) {
+                .Some(vd) => s7_villager_profession_name(vd.profession),
+                .None => "minecraft:none",
+            }
+            let vc = xb_nbt.NbtCompound.new()
+            vc.put_str("type", vt)
+            vc.put_str("profession", prof)
+            vc.put_int("level", 1i32)
+            extra.put_compound("VillagerData", move vc)
+            extra.put_bool("VillagerDataFinalized", true)
+        },
+        .Spider => {
+            jockey_code = if rng.next_int_bounded(100) == 0 { 3u8 } else { 0u8 }
+            if group.spider_effect < 0i32 && hard {
+                if rng.next_float() < 0.1f32 * special {
+                    let roll = rng.next_int_bounded(5)
+                    group.spider_effect = match roll {
+                        0 => 0i32,
+                        1 => 0i32,
+                        2 => 1i32,
+                        3 => 2i32,
+                        _ => 3i32,
+                    }
+                } else {
+                    group.spider_effect = -2i32
+                }
+            }
+            if group.spider_effect >= 0i32 {
+                sf_apply_mob_effect(mut srv, eid, group.spider_effect)
+            }
+        },
+        .Piglin => {
+            let structure = reason == .Structure
+            let b = !structure && rng.next_float() < 0.2f32
+            if !structure {
+                baby_set = true
+                baby_value = b
+                baby_decided = true
+            }
+            if !b && !structure {
+                main_hand = if rng.next_float() < 0.5f32 {
+                    "minecraft:crossbow"
+                } else if rng.next_int_bounded(10) == 0 {
+                    "minecraft:golden_spear"
+                } else {
+                    "minecraft:golden_sword"
+                }
+            }
+            // PiglinAi.initMemories HUNTED_RECENTLY TTL (600..=2400).
+            let ttl = 600i32 + rng.next_int_bounded(1801)
+            extra.put_int("HuntedRecentlyTtl", ttl)
+            if !b {
+                let a = SfArmor { head: "", chest: "", legs: "", feet: "" }
+                if rng.next_float() < 0.1f32 { a.head = "minecraft:golden_helmet" }
+                if rng.next_float() < 0.1f32 { a.chest = "minecraft:golden_chestplate" }
+                if rng.next_float() < 0.1f32 { a.legs = "minecraft:golden_leggings" }
+                if rng.next_float() < 0.1f32 { a.feet = "minecraft:golden_boots" }
+                gear_main = main_hand
+                gear_head = a.head
+                gear_chest = a.chest
+                gear_legs = a.legs
+                gear_feet = a.feet
+            }
+        },
+        .PiglinBrute => {
+            main_hand = "minecraft:golden_axe"
+            gear_main = main_hand
+        },
+        .Hoglin | .Zoglin => {
+            let b = rng.next_float() < 0.2f32
+            baby_set = true
+            baby_value = b
+            baby_decided = true
+        },
+        .Strider => {
+            let baby_on_entry = is_baby_now
+            if !baby_on_entry {
+                let spawning_monsters = srv.stage7.gamerules.spawn_monsters
+                if rng.next_int_bounded(30) == 0 && spawning_monsters {
+                    let b = rng.next_float() < 0.05f32
+                    jockey_code = if b { 4u8 } else { 5u8 }
+                } else if rng.next_int_bounded(10) == 0 {
+                    jockey_code = 5u8
+                }
+            }
+        },
+        .Phantom => {
+            extra.put_int("size", 0i32)
+        },
+        .Dolphin => {
+            srv.stage8.mobs.air_supply.insert(eid, 4800i32)
+        },
+        _ => {},
+    }
+
+    // `AgeableMob.finalizeSpawn` baby group roll (only when no arm decided).
+    if !baby_decided {
+        let chance = sf_ageable_baby_chance(kind)
+        if chance >= 0.0f32 {
+            let rolled = group.ageable_size > 0i32 && rng.next_float() <= chance
+            group.ageable_size += 1i32
+            if rolled {
+                baby_set = true
+                baby_value = true
+            }
+        }
+    }
+
+    // Baby application: ageable kinds persist through Age; zombie/piglin/zoglin
+    // families persist `IsBaby` and the MobHot age is the universal Blood flag.
+    let zombie_family = kind == .Zombie || kind == .Husk || kind == .Drowned
+        || kind == .ZombieVillager || kind == .ZombifiedPiglin || kind == .Frostbite
+        || kind == .Piglin || kind == .Zoglin
+    if zombie_family {
+        let existing_baby = extra.get_bool("IsBaby") ?? false
+        let final_baby = baby_value || is_baby_now || existing_baby
+        extra.put_bool("IsBaby", final_baby)
+    }
+
+    // Zombie family door breaking + pick-up flags.
+    if doors_set {
+        let leader_door = extra.get_bool("CanBreakDoors") ?? false
+        extra.put_bool("CanBreakDoors", doors_val || leader_door)
+    }
+    if pick_up_set {
+        extra.put_bool("CanPickUpLoot", pick_up_val)
+    }
+
+    // Equipment writes.
+    if !gear_main.is_empty() { main_hand = gear_main.clone() }
+    if !main_hand.is_empty() {
+        sf_equip_slot(mut eq, srv, mut rng, "mainhand", main_hand, 0i32, special)
+    }
+    if !gear_head.is_empty() {
+        sf_equip_slot(mut eq, srv, mut rng, "head", gear_head, 1i32, special)
+    }
+    if !gear_chest.is_empty() {
+        sf_equip_slot(mut eq, srv, mut rng, "chest", gear_chest, 2i32, special)
+    }
+    if !gear_legs.is_empty() {
+        sf_equip_slot(mut eq, srv, mut rng, "legs", gear_legs, 3i32, special)
+    }
+    if !gear_feet.is_empty() {
+        sf_equip_slot(mut eq, srv, mut rng, "feet", gear_feet, 4i32, special)
+    }
+    if slime_size > 0i32 {
+        extra.put_int("Size", slime_size - 1i32)
+    }
+    if sheep_color >= 0i32 {
+        extra.put_byte("Color", sheep_color.to_i8())
+        extra.put_bool("Sheared", false)
+    }
+    if spawn_offhand {
+        if new_item_stack_by_name(srv, "minecraft:nautilus_shell", 1u8) is .Some(shell) {
+            let sc = s7_item_stack_compound(srv, shell)
+            eq.put_compound("offhand", move sc)
+            sf_set_chance(mut dc, "offhand", 2.0f32)
+        }
+    }
+    if !eq.is_empty() {
+        extra.put_compound("equipment", move eq)
+    }
+    if !dc.is_empty() {
+        extra.put_compound("drop_chances", move dc)
+    }
+    if attrs.is_empty() && kind != .Boat && kind != .Minecart {
+        let gspec = xb_mobs.mob_spec(kind)
+        let gfr = sf_attr_base("minecraft:follow_range", gspec.follow_range)
+        sf_attr_mod(mut gfr, "minecraft:random_spawn_bonus", bonus.to_f64(), "add_multiplied_base")
+        sf_attr_add(mut attrs, move gfr)
+        if kind == .Wolf {
+            let gmh = sf_attr_base("minecraft:max_health", 8.0f64)
+            sf_attr_add(mut attrs, move gmh)
+        } else if kind == .Horse {
+            let gmh = sf_attr_base("minecraft:max_health", 24.0f64)
+            sf_attr_add(mut attrs, move gmh)
+        }
+        let gms = sf_attr_base("minecraft:movement_speed", gspec.movement_speed.to_f32().to_f64())
+        sf_attr_add(mut attrs, move gms)
+    }
+    if !attrs.is_empty() {
+        extra.put_list("attributes", move attrs)
+    }
+    let _ = extra.remove("random_spawn_bonus")
+    let zombie_follow_extra = extra.get_double("follow_range_bonus") ?? 0.0f64
+    let leader_health_bonus = extra.get_double("leader_health_bonus") ?? 0.0f64
+    if leader_health_bonus > 0.0f64 {
+        max_hp_override = xb_mobs.mob_spec(kind).max_hp * (1.0f64 + leader_health_bonus).to_f32()
+    }
+
+    // Apply MobHot state: baby age, health/speed overrides, slime size.
+    if row_ok {
+        let v = srv.stage8.mobs.hot.view_of_mut()
+        if baby_set && baby_value {
+            v.age_ticks[cur_row] = -24000i32
+        }
+        if max_hp_override > 0.0f32 {
+            v.max_hp[cur_row] = max_hp_override
+            v.hp[cur_row] = max_hp_override
+        }
+        if slime_size > 0i32 {
+            let hp = (slime_size * slime_size).to_f32()
+            v.max_hp[cur_row] = hp
+            v.hp[cur_row] = hp
+        }
+    }
+    // Persistent extras + mob AI follow-range/speed overrides.
+    srv.stage8.mob_nbt_extra.insert(eid, move extra)
+    if bonus != 0.0f32 || zombie_follow_extra > 0.0f64 {
+        let spec_fr = xb_mobs.mob_spec(kind).follow_range
+        let range = spec_fr * (1.0 + bonus.to_f64()) * (1.0 + zombie_follow_extra)
+        srv.stage8.mobs.follow_range_override.insert(eid, range)
+    }
+    if speed_override > 0.0f64 {
+        srv.stage8.mobs.movement_speed_override.insert(eid, speed_override)
+    }
+    if kind == .Piglin || kind == .ZombifiedPiglin {
+        let spec_spd = xb_mobs.mob_spec(kind).movement_speed
+        if baby_value || is_baby_now {
+            srv.stage8.mobs.movement_speed_override.insert(eid, spec_spd * 1.2f64)
+        }
+    }
+    if kind == .Zombie || kind == .Husk || kind == .Drowned || kind == .ZombieVillager || kind == .ZombifiedPiglin || kind == .Frostbite {
+        let spec_spd = xb_mobs.mob_spec(kind).movement_speed
+        if baby_value || is_baby_now {
+            srv.stage8.mobs.movement_speed_override.insert(eid, spec_spd * 1.5f64)
+        }
+    }
+
+    srv.stage8.rng = rng
+    if jockey_code > 0u8 {
+        srv.stage8.pending_jockeys.insert(eid, jockey_code)
+    }
+    s8_refresh_mob_equipment_stats(mut srv, eid)
+    if slime_size > 0i32 {
+        let spec_atk = xb_mobs.mob_spec(kind).attack_damage
+        let atk_bonus = slime_size.to_f32() - spec_atk
+        srv.stage8.mobs.equipment_attack.insert(eid, atk_bonus)
+    }
+    if kind == .Zoglin && (baby_value || is_baby_now) {
+        let spec_atk = xb_mobs.mob_spec(.Zoglin).attack_damage
+        srv.stage8.mobs.equipment_attack.insert(eid, 0.5f32 - spec_atk)
+    }
+    group
+}
+
+// ---------------------------------------------------------------------------
+// Helper rules
+// ---------------------------------------------------------------------------
+
+priv fn sf_ageable_baby_chance(kind: xb_mobs.MobKind) -> f32 {
+    match kind {
+        .TraderLlama | .Parrot | .Slime | .MagmaCube | .Villager | .WanderingTrader | .SulfurCube | .Fox => -1.0f32,
+        .Dolphin => 0.1f32,
+        .Squid | .GlowSquid => 0.05f32,
+        .Horse | .Donkey | .Mule | .SkeletonHorse | .ZombieHorse => 0.2f32,
+        .Panda => 0.2f32,
+        .Strider => 0.5f32,
+        .Ocelot | .PolarBear => 1.0f32,
+        .Cow | .Mooshroom | .Pig | .Chicken | .Sheep | .Rabbit | .Wolf | .Cat
+        | .Llama | .Goat | .Camel | .Turtle | .Armadillo | .Frog
+        | .Allay | .Bee | .Sniffer | .Bat => 0.05f32,
+        _ => -1.0f32,
+    }
+}
+priv fn sf_zombie_attrs(
+    mut rng: xb_rng.XoroshiroRandom,
+    special: f32,
+    kind: xb_mobs.MobKind,
+    reason: SpawnReason,
+    spawn_bonus: f64,
+    mut attrs: xb_nbt.NbtList,
+    mut extra: xb_nbt.NbtCompound,
+) {
+    let reinforcements = rng.next_double() * 0.10000000149011612f64
+    let knockback_res = rng.next_double() * 0.05000000074505806f64
+    let follow_bonus = rng.next_double() * 1.5f64 * special.to_f64()
+    let leader = rng.next_float() < special * 0.05f32
+    let chance_bonus = 0.0f64
+    let health_bonus = 0.0f64
+    if leader {
+        chance_bonus = rng.next_double() * 0.25f64 + 0.5f64
+        health_bonus = rng.next_double() * 3.0f64 + 1.0f64
+    }
+
+    // spawn_reinforcements base + optional leader modifier
+    let reinf = sf_attr_base("minecraft:spawn_reinforcements", reinforcements)
+    if leader {
+        sf_attr_mod(mut reinf, "minecraft:leader_zombie_bonus", chance_bonus, "add_value")
+    }
+    sf_attr_add(mut attrs, move reinf)
+    let kb = sf_attr_base("minecraft:knockback_resistance", 0.0f64)
+    sf_attr_mod(mut kb, "minecraft:random_spawn_bonus", knockback_res, "add_value")
+    sf_attr_add(mut attrs, move kb)
+    let spec_all = xb_mobs.mob_spec(kind)
+    let fr = sf_attr_base("minecraft:follow_range", spec_all.follow_range)
+    sf_attr_mod(mut fr, "minecraft:random_spawn_bonus", spawn_bonus, "add_multiplied_base")
+    sf_attr_add(mut attrs, move fr)
+    if follow_bonus > 1.0f64 {
+        extra.put_double("follow_range_bonus", follow_bonus)
+    }
+    let ms = sf_attr_base("minecraft:movement_speed", spec_all.movement_speed)
+    sf_attr_add(mut attrs, move ms)
+    if leader {
+        let spec_hp = xb_mobs.mob_spec(kind).max_hp.to_f64()
+        let hp = sf_attr_base("minecraft:max_health", spec_hp)
+        sf_attr_mod(mut hp, "minecraft:leader_zombie_bonus", health_bonus, "add_multiplied_total")
+        sf_attr_add(mut attrs, move hp)
+        extra.put_bool("CanBreakDoors", true)
+        extra.put_double("leader_health_bonus", health_bonus)
+        if reason != .Conversion {
+            extra.put_bool("LeaderZombie", true)
+        }
+    }
+}
+
+priv fn sf_apply_mob_effect(mut srv: ServerState, eid: u32, effect_id: i32) {
+    let kind: xb_player.EffectKind = match effect_id {
+        0i32 => .Speed,
+        1i32 => .Strength,
+        2i32 => .Regeneration,
+        _ => .Invisibility,
+    }
+    let es = match srv.stage8.mob_effects.remove(eid) {
+        .Some(e) => e,
+        .None => xb_player.EffectSet.new(),
+    }
+    let inst = xb_player.EffectInstance.new(kind, 0u8, -1i32)
+    xb_player.apply(mut es, inst)
+    srv.stage8.mob_effects.insert(eid, move es)
+}
+
+priv fn sf_panda_gene(mut rng: xb_rng.XoroshiroRandom) -> i32 {
+    // Weights: normal 120, lazy 30, worried 5, playful 15, brown 5, weak 5, aggressive 10.
+    let weights: [i32; 7] = [120, 30, 5, 15, 5, 5, 10]
+    let roll = rng.next_int_bounded(190)
+    for i in 0..7u64 {
+        roll -= weights[i]
+        if roll < 0 {
+            return i.to_i32()
+        }
+    }
+    0i32
+}
+
+priv fn sf_villager_type_for_biome(biome: str) -> str {
+    match biome {
+        "minecraft:badlands" | "minecraft:desert" | "minecraft:eroded_badlands" | "minecraft:wooded_badlands" => "minecraft:desert",
+        "minecraft:bamboo_jungle" | "minecraft:jungle" | "minecraft:sparse_jungle" => "minecraft:jungle",
+        "minecraft:savanna_plateau" | "minecraft:savanna" | "minecraft:windswept_savanna" => "minecraft:savanna",
+        "minecraft:deep_frozen_ocean" | "minecraft:frozen_ocean" | "minecraft:frozen_river"
+        | "minecraft:ice_spikes" | "minecraft:snowy_beach" | "minecraft:snowy_taiga"
+        | "minecraft:snowy_plains" | "minecraft:grove" | "minecraft:snowy_slopes"
+        | "minecraft:frozen_peaks" | "minecraft:jagged_peaks" => "minecraft:snow",
+        "minecraft:swamp" | "minecraft:mangrove_swamp" => "minecraft:swamp",
+        "minecraft:old_growth_spruce_taiga" | "minecraft:old_growth_pine_taiga"
+        | "minecraft:windswept_gravelly_hills" | "minecraft:windswept_hills"
+        | "minecraft:taiga" | "minecraft:windswept_forest" => "minecraft:taiga",
+        _ => "minecraft:plains",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Equipment-derived combat stats
+// ---------------------------------------------------------------------------
+
+priv fn sf_armor_stats(name: str) -> (f32, f32) {
+    let id = sf_strip_mc(name)
+    match id {
+        "copper_helmet" => (2.0f32, 0.0f32),
+        "copper_chestplate" => (4.0f32, 0.0f32),
+        "copper_leggings" => (3.0f32, 0.0f32),
+        "copper_boots" => (1.0f32, 0.0f32),
+        "wolf_armor" => (11.0f32, 0.0f32),
+        "leather_horse_armor" => (3.0f32, 0.0f32),
+        "iron_horse_armor" => (5.0f32, 0.0f32),
+        "golden_horse_armor" => (7.0f32, 0.0f32),
+        "diamond_horse_armor" => (11.0f32, 2.0f32),
+        _ => {
+            let s = xb_combat.armor_stats_by_name(name)
+            (s.0, s.1)
+        },
+    }
+}
+
+priv fn sf_weapon_attack_bonus(name: str) -> f32 {
+    let id = sf_strip_mc(name)
+    match id {
+        "" => 0.0f32,
+        "wooden_spear" => 0.0f32,
+        "stone_spear" | "copper_spear" => 1.0f32,
+        "iron_spear" => 2.0f32,
+        "golden_spear" => 0.0f32,
+        "diamond_spear" => 3.0f32,
+        "netherite_spear" => 4.0f32,
+        "bow" | "crossbow" | "fishing_rod" | "nautilus_shell" => 0.0f32,
+        _ => {
+            let w = xb_combat.weapon_stats_by_name(name)
+            if w.base_damage > 1.0f32 { w.base_damage - 1.0f32 } else { 0.0f32 }
+        },
+    }
+}
+
+priv fn sf_item_is_ranged_weapon(name: str) -> bool {
+    let id = sf_strip_mc(name)
+    id == "bow" || id == "crossbow"
+}
+
+/// Updates one equipment slot (and optional drop chance; negative keeps the
+/// existing chance) and refreshes the derived combat stats.
+pub fn s8_set_mob_equipment_slot(mut srv: ServerState, eid: u32, slot: str, item_name: str, drop_chance: f32) {
+    let extra = match srv.stage8.mob_nbt_extra.remove(eid) {
+        .Some(c) => c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let eq = match extra.get_compound("equipment") {
+        .Some(c) => c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let dc = match extra.get_compound("drop_chances") {
+        .Some(c) => c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    if !item_name.is_empty() {
+        if new_item_stack_by_name(srv, item_name, 1u8) is .Some(st) {
+            let c = s7_item_stack_compound(srv, st)
+            eq.put_compound(slot.clone(), move c)
+        }
+    }
+    if drop_chance >= 0.0f32 {
+        sf_set_chance(mut dc, slot, drop_chance)
+    }
+    extra.put_compound("equipment", move eq)
+    extra.put_compound("drop_chances", move dc)
+    srv.stage8.mob_nbt_extra.insert(eid, move extra)
+    s8_refresh_mob_equipment_stats(mut srv, eid)
+}
+
+/// Recomputes the MobWorld combat side-maps from the mob's live `equipment`
+/// NBT. Called after finalize, summon NBT, load, and equipment wear.
+pub fn s8_refresh_mob_equipment_stats(mut srv: ServerState, eid: u32) {
+    let .Some(kind) = srv.stage8.mobs.kind_of(eid) else { return }
+    let armor = 0.0f32
+    let toughness = 0.0f32
+    let attack = 0.0f32
+    let ranged = xb_mobs.MobKind.is_ranged(kind)
+    let main_name = ""
+    let spear_ticks = 0i32
+    if srv.stage8.mob_nbt_extra.get_view(eid) is .Some(extra) {
+        if extra.get_compound("equipment") is .Some(eq) {
+            let slots: [str; 5] = ["head", "chest", "legs", "feet", "body"]
+            for i in 0..5u64 {
+                let nm = sf_item_name(srv, eq, slots[i])
+                if !nm.is_empty() {
+                    let st = sf_armor_stats(nm)
+                    armor += st.0
+                    toughness += st.1
+                }
+            }
+            main_name = sf_item_name(srv, eq, "mainhand")
+            attack = sf_weapon_attack_bonus(main_name)
+            if eq.get_compound("mainhand") is .Some(ic) {
+                let mst = s7_nbt_item_stack(srv, ic)
+                if !xb_menu.is_empty(mst) {
+                    spear_ticks = spear_attack_ticks(srv, mst)
+                }
+            }
+            if xb_mobs.MobKind.is_ranged(kind) {
+                match kind {
+                    .Skeleton | .Stray | .Bogged | .Parched => ranged = sf_item_is_ranged_weapon(main_name),
+                    .Pillager => ranged = sf_strip_mc(main_name) == "crossbow",
+                    .Illusioner => ranged = sf_strip_mc(main_name) == "bow",
+                    _ => ranged = true,
+                }
+            }
+        } else {
+            if xb_mobs.MobKind.is_ranged(kind) {
+                match kind {
+                    .Skeleton | .Stray | .Bogged | .Parched | .Pillager | .Illusioner => ranged = false,
+                    _ => ranged = true,
+                }
+            }
+        }
+    }
+    srv.stage8.mobs.equipment_armor.insert(eid, (armor, toughness))
+    srv.stage8.mobs.equipment_attack.insert(eid, attack)
+    srv.stage8.mobs.equipment_ranged.insert(eid, ranged)
+    srv.stage8.mobs.equipment_spear_ticks.insert(eid, spear_ticks)
+}
+
+/// Breeding inheritance: a bred baby copies the parents' inheritable variant
+/// fields (visual variant picks one parent, other families copy the first
+/// parent's field) and stays a baby.
+pub fn s8_finalize_bred_child(mut srv: ServerState, baby_id: u32, kind: xb_mobs.MobKind, parent_a: u32, parent_b: u32) {
+    if !srv.stage8.mobs.contains(baby_id) {
+        return
+    }
+    let a_extra = match srv.stage8.mob_nbt_extra.get_cloned(parent_a) {
+        .Some(c) => c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let b_extra = match srv.stage8.mob_nbt_extra.get_cloned(parent_b) {
+        .Some(c) => c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let extra = match srv.stage8.mob_nbt_extra.remove(baby_id) {
+        .Some(c) => c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    match kind {
+        .Cow | .Pig | .Chicken | .Wolf | .Cat => {
+            let r = srv.stage8.rng
+            let pick_a = r.next_bool()
+            srv.stage8.rng = r
+            let src = if pick_a { a_extra } else { b_extra }
+            if src.get_str("variant") is .Some(v) {
+                extra.put_str("variant", v)
+            }
+        },
+        .Sheep => {
+            if a_extra.get_byte("Color") is .Some(c) {
+                extra.put_byte("Color", c)
+            }
+        },
+        .Mooshroom => {
+            if a_extra.get_str("Type") is .Some(t) {
+                extra.put_str("Type", t)
+            }
+        },
+        .Rabbit => {
+            if a_extra.get_int("RabbitType") is .Some(v) {
+                extra.put_int("RabbitType", v)
+            }
+        },
+        .Fox => {
+            if a_extra.get_str("Type") is .Some(t) {
+                extra.put_str("Type", t)
+            }
+        },
+        .Axolotl => {
+            if a_extra.get_int("Variant") is .Some(v) {
+                extra.put_int("Variant", v)
+            }
+        },
+        .Panda => {
+            if a_extra.get_str("MainGene") is .Some(v) {
+                extra.put_str("MainGene", v)
+            }
+            if a_extra.get_str("HiddenGene") is .Some(v) {
+                extra.put_str("HiddenGene", v)
+            }
+        },
+        .Goat => {
+            if a_extra.get_bool("IsScreamingGoat") is .Some(v) {
+                extra.put_bool("IsScreamingGoat", v)
+            }
+        },
+        .Frog => {
+            if a_extra.get_str("variant") is .Some(v) {
+                extra.put_str("variant", v)
+            }
+        },
+        _ => {},
+    }
+    extra.put_int("Age", -24000i32)
+    if xb_mobs.mob_spec(kind).registry_name.contains("zombie") {
+        extra.put_bool("IsBaby", true)
+    }
+    srv.stage8.mob_nbt_extra.insert(baby_id, move extra)
+    if srv.stage8.mobs.row_of(baby_id) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.age_ticks[row] = -24000i32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client metadata
+// ---------------------------------------------------------------------------
+
+priv fn sf_push_variant_holder(mut b: xb_proto.EntityDataBuilder, idx: u8, kind_id: i32, holder: i32) {
+    b.w.write_u8(idx)
+    b.w.write_varint(kind_id)
+    b.w.write_varint(holder)
+}
+
+priv fn sf_push_long(mut b: xb_proto.EntityDataBuilder, idx: u8, value: i64) {
+    b.w.write_u8(idx)
+    b.w.write_varint(2i32)
+    b.w.write_varlong(value)
+}
+
+priv fn sf_push_absent_entity(mut b: xb_proto.EntityDataBuilder, idx: u8) {
+    b.w.write_u8(idx)
+    b.w.write_varint(13i32)
+    b.w.write_varint(0)
+}
+
+priv fn sf_push_villager_data(mut b: xb_proto.EntityDataBuilder, idx: u8, type_id: i32, prof_id: i32, level: i32) {
+    b.w.write_u8(idx)
+    b.w.write_varint(18i32)
+    b.w.write_varint(type_id)
+    b.w.write_varint(prof_id)
+    b.w.write_varint(level)
+}
+
+pub fn s8_push_mob_species_metadata(srv: ServerState, mut b: xb_proto.EntityDataBuilder, eid: u32, kind: xb_mobs.MobKind, age_ticks: i32) {
+    let is_baby = age_ticks < 0i32
+    let extra = match srv.stage8.mob_nbt_extra.get_cloned(eid) {
+        .Some(c) => c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let mob_flags = 0u8
+    if extra.get_bool("LeftHanded") is .Some(v) {
+        if v { mob_flags = mob_flags | 2u8 }
+    }
+    if srv.stage7.entity_no_ai.contains(eid.cast_signed()) {
+        mob_flags = mob_flags | 1u8
+    }
+    // Custom name (OptionalComponent at index 2) and visibility (index 3).
+    let cname = extra.get_str("CustomName") ?? ""
+    if !cname.is_empty() {
+        b.w.write_u8(2u8)
+        b.w.write_varint(6i32)
+        b.w.write_bool(true)
+        let tag = xb_proto.TextComponent.plain(cname).to_nbt_tag()
+        let ok = try {
+            xb_nbt.encode_network_tag(tag, mut b.w.buf)?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+        if ok {
+            b.push_bool(3u8, true)
+        }
+    }
+    b.push_byte(15u8, mob_flags)
+    match kind {
+        .Zombie | .Husk | .Drowned | .Frostbite => {
+            b.push_bool(16u8, is_baby)
+            b.push_varint(17u8, 0i32)
+            b.push_bool(18u8, false)
+            b.push_bool(19u8, false)
+        },
+        .ZombieVillager => {
+            b.push_bool(16u8, is_baby)
+            b.push_varint(17u8, 0i32)
+            b.push_bool(18u8, false)
+            b.push_bool(19u8, false)
+            let conv = (srv.stage8.mobs.convert_time.lookup(eid) ?? 0i32) > 0i32
+            b.push_bool(20u8, conv)
+            let vtype = extra.get_compound("VillagerData")
+            let type_id = 2i32
+            let prof_id = 0i32
+            let lvl = 1i32
+            if vtype is .Some(vc) {
+                type_id = sf_villager_type_protocol_id(vc.get_str("type") ?? "minecraft:plains")
+                prof_id = sf_villager_profession_protocol_id(vc.get_str("profession") ?? "minecraft:none")
+                lvl = vc.get_int("level") ?? 1i32
+            }
+            sf_push_villager_data(mut b, 21u8, type_id, prof_id, lvl)
+            b.push_bool(22u8, extra.get_bool("VillagerDataFinalized") ?? true)
+        },
+        .ZombifiedPiglin => {
+            b.push_bool(16u8, is_baby)
+            b.push_varint(17u8, 0i32)
+            b.push_bool(18u8, false)
+            b.push_bool(19u8, false)
+        },
+        .Skeleton => {
+            let conv = extra.get_int("StrayConversionTime") is .Some(v) && v >= 0i32
+            b.push_bool(16u8, conv)
+        },
+        .Bogged => {
+            b.push_bool(16u8, extra.get_bool("Sheared") ?? false)
+        },
+        .Spider | .CaveSpider => {
+            b.push_byte(16u8, 0u8)
+        },
+        .Enderman => {
+            let (carried_id, creepy, stared) = enderman_metadata(srv, eid)
+            b.w.write_u8(16u8)
+            b.w.write_varint(15i32)
+            b.w.write_varint(carried_id.cast_signed())
+            b.push_bool(17u8, creepy)
+            b.push_bool(18u8, stared)
+        },
+        .Witch => {
+            b.push_bool(16u8, false)
+            b.push_bool(17u8, false)
+        },
+        .Creeper => {
+            let cs = srv.stage8.mobs.creeper_state_of(eid)
+            b.push_varint(16u8, srv.stage8.mobs.creeper_swell_dir(eid))
+            b.push_bool(17u8, cs.powered)
+            b.push_bool(18u8, cs.ignited)
+        },
+        .Slime | .MagmaCube => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            let size = (extra.get_int("Size") ?? 0i32) + 1i32
+            b.push_varint(18u8, size)
+        },
+        .SulfurCube => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            let size = (extra.get_int("Size") ?? 0i32) + 1i32
+            b.push_varint(18u8, size)
+            b.push_varint(19u8, extra.get_int("max_fuse") ?? -1i32)
+            b.push_bool(20u8, extra.get_bool("FromBucket") ?? false)
+        },
+        .Sheep => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            let color_i = (extra.get_byte("Color") ?? 0i8).to_i32()
+            let sheared_i = if extra.get_bool("Sheared") ?? false { 16i32 } else { 0i32 }
+            b.push_byte(18u8, ((color_i & 15i32) | sheared_i).to_u8())
+        },
+        .Cow => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            let name = extra.get_str("variant") ?? "minecraft:temperate"
+            let sound = extra.get_str("sound_variant") ?? "minecraft:classic"
+            sf_push_variant_holder(mut b, 18u8, 23i32, sf_variant_index(srv, "minecraft:cow_variant", name))
+            sf_push_variant_holder(mut b, 19u8, 24i32, sf_variant_index(srv, "minecraft:cow_sound_variant", sound))
+        },
+        .Pig => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_varint(18u8, 0i32)
+            let name = extra.get_str("variant") ?? "minecraft:temperate"
+            let sound = extra.get_str("sound_variant") ?? "minecraft:classic"
+            sf_push_variant_holder(mut b, 19u8, 28i32, sf_variant_index(srv, "minecraft:pig_variant", name))
+            sf_push_variant_holder(mut b, 20u8, 29i32, sf_variant_index(srv, "minecraft:pig_sound_variant", sound))
+        },
+        .Mooshroom => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            let v = if extra.get_str("Type") is .Some(t) { if t == "brown" { 1i32 } else { 0i32 } } else { 0i32 }
+            b.push_varint(18u8, v)
+        },
+        .Chicken => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            let name = extra.get_str("variant") ?? "minecraft:temperate"
+            let sound = extra.get_str("sound_variant") ?? "minecraft:classic"
+            sf_push_variant_holder(mut b, 18u8, 30i32, sf_variant_index(srv, "minecraft:chicken_variant", name))
+            sf_push_variant_holder(mut b, 19u8, 31i32, sf_variant_index(srv, "minecraft:chicken_sound_variant", sound))
+        },
+        .Rabbit => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_varint(18u8, extra.get_int("RabbitType") ?? 0i32)
+        },
+        .Wolf => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_byte(18u8, cf_tame_flags(extra))
+            cf_push_owner_meta(mut b, 19u8, extra)
+            b.push_bool(20u8, extra.get_bool("Interested") ?? false)
+            b.push_varint(21u8, extra.get_int("CollarColor") ?? 14i32)
+            sf_push_long(mut b, 22u8, extra.get_long("AngerEndTime") ?? -1i64)
+            let name = extra.get_str("variant") ?? "minecraft:pale"
+            let sound = extra.get_str("sound_variant") ?? "minecraft:classic"
+            sf_push_variant_holder(mut b, 23u8, 25i32, sf_variant_index(srv, "minecraft:wolf_variant", name))
+            sf_push_variant_holder(mut b, 24u8, 26i32, sf_variant_index(srv, "minecraft:wolf_sound_variant", sound))
+        },
+        .Cat => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_byte(18u8, cf_tame_flags(extra))
+            cf_push_owner_meta(mut b, 19u8, extra)
+            let name = extra.get_str("variant") ?? "minecraft:black"
+            let sound = extra.get_str("sound_variant") ?? "minecraft:classic"
+            sf_push_variant_holder(mut b, 20u8, 21i32, sf_variant_index(srv, "minecraft:cat_variant", name))
+            b.push_bool(21u8, false)
+            b.push_bool(22u8, false)
+            b.push_varint(23u8, extra.get_int("CollarColor") ?? 14i32)
+            sf_push_variant_holder(mut b, 24u8, 22i32, sf_variant_index(srv, "minecraft:cat_sound_variant", sound))
+        },
+        .Ocelot => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_bool(18u8, false)
+        },
+        .Fox => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            let v = if extra.get_str("Type") is .Some(t) { if t == "snow" { 1i32 } else { 0i32 } } else { 0i32 }
+            b.push_varint(18u8, v)
+            b.push_byte(19u8, 0u8)
+            sf_push_absent_entity(mut b, 20u8)
+            sf_push_absent_entity(mut b, 21u8)
+        },
+        .Parrot => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_byte(18u8, cf_tame_flags(extra))
+            cf_push_owner_meta(mut b, 19u8, extra)
+            b.push_varint(20u8, extra.get_int("Variant") ?? 0i32)
+        },
+        .Bat => {
+            b.push_byte(16u8, 0u8)
+        },
+        .Goat => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_bool(18u8, extra.get_bool("IsScreamingGoat") ?? false)
+            b.push_bool(19u8, extra.get_bool("HasLeftHorn") ?? true)
+            b.push_bool(20u8, extra.get_bool("HasRightHorn") ?? true)
+        },
+        .Frog => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            let name = extra.get_str("variant") ?? "minecraft:temperate"
+            sf_push_variant_holder(mut b, 18u8, 27i32, sf_variant_index(srv, "minecraft:frog_variant", name))
+            b.w.write_u8(19u8)
+            b.w.write_varint(19i32)
+            b.w.write_varint(0)
+        },
+        .Axolotl => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_varint(18u8, extra.get_int("Variant") ?? 0i32)
+            b.push_bool(19u8, false)
+            b.push_bool(20u8, extra.get_bool("FromBucket") ?? false)
+        },
+        .Armadillo => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.w.write_u8(18u8)
+            b.w.write_varint(36i32)
+            b.w.write_varint(0)
+        },
+        .Turtle => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_bool(18u8, false)
+            b.push_bool(19u8, false)
+        },
+        .PolarBear => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_bool(18u8, false)
+        },
+        .Panda => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_varint(18u8, 0i32)
+            b.push_varint(19u8, 0i32)
+            b.push_varint(20u8, 0i32)
+            let names: [str; 7] = ["normal", "lazy", "worried", "playful", "brown", "weak", "aggressive"]
+            let mg = 0i32
+            let hg = 0i32
+            if extra.get_str("MainGene") is .Some(m) {
+                for i in 0..7u64 {
+                    if names[i] == m { mg = i.to_i32() }
+                }
+            }
+            if extra.get_str("HiddenGene") is .Some(m) {
+                for i in 0..7u64 {
+                    if names[i] == m { hg = i.to_i32() }
+                }
+            }
+            b.push_byte(21u8, mg.to_u8())
+            b.push_byte(22u8, hg.to_u8())
+            b.push_byte(23u8, 0u8)
+        },
+        .Squid => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+        },
+        .GlowSquid => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_varint(18u8, 0i32)
+        },
+        .Dolphin => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_bool(18u8, false)
+            b.push_varint(19u8, 2400i32)
+        },
+        .Cod => {
+            b.push_bool(16u8, extra.get_bool("FromBucket") ?? false)
+        },
+        .Salmon => {
+            b.push_bool(16u8, extra.get_bool("FromBucket") ?? false)
+            let sz = match extra.get_str("type") {
+                .Some(t) => if t == "small" { 0i32 } else if t == "large" { 2i32 } else { 1i32 },
+                .None => 1i32,
+            }
+            b.push_varint(17u8, sz)
+        },
+        .TropicalFish => {
+            b.push_bool(16u8, extra.get_bool("FromBucket") ?? false)
+            b.push_varint(17u8, extra.get_int("Variant") ?? 0i32)
+        },
+        .Pufferfish => {
+            b.push_bool(16u8, extra.get_bool("FromBucket") ?? false)
+            b.push_varint(17u8, 0i32)
+        },
+        .Blaze => {
+            b.push_bool(16u8, false)
+        },
+        .Ghast => {
+            b.push_bool(16u8, false)
+        },
+        .HappyGhast => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_bool(18u8, false)
+            b.push_bool(19u8, false)
+        },
+        .Piglin => {
+            b.push_bool(16u8, false)
+            b.push_bool(17u8, is_baby)
+            b.push_bool(18u8, false)
+            b.push_bool(19u8, false)
+        },
+        .PiglinBrute => {
+            b.push_bool(16u8, false)
+        },
+        .Hoglin => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_bool(18u8, false)
+        },
+        .Zoglin => {
+            b.push_bool(16u8, is_baby)
+        },
+        .Strider => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_varint(18u8, 0i32)
+            b.push_bool(19u8, false)
+        },
+        .Villager => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_varint(18u8, 0i32)
+            let vtype = extra.get_compound("VillagerData")
+            let type_id = 2i32
+            let prof_id = 0i32
+            let lvl = 1i32
+            if vtype is .Some(vc) {
+                type_id = sf_villager_type_protocol_id(vc.get_str("type") ?? "minecraft:plains")
+                prof_id = sf_villager_profession_protocol_id(vc.get_str("profession") ?? "minecraft:none")
+                lvl = vc.get_int("level") ?? 1i32
+            }
+            sf_push_villager_data(mut b, 19u8, type_id, prof_id, lvl)
+            b.push_bool(20u8, extra.get_bool("VillagerDataFinalized") ?? false)
+        },
+        .WanderingTrader => {
+            b.push_bool(16u8, false)
+            b.push_bool(17u8, false)
+            b.push_varint(18u8, 0i32)
+        },
+        .Vindicator => {
+            b.push_bool(16u8, false)
+        },
+        .Pillager => {
+            b.push_bool(16u8, false)
+            b.push_bool(17u8, false)
+        },
+        .Evoker | .Illusioner => {
+            b.push_bool(16u8, false)
+            b.push_byte(17u8, 0u8)
+        },
+        .Ravager => {
+            b.push_bool(16u8, false)
+        },
+        .Vex => {
+            b.push_byte(16u8, 0u8)
+        },
+        .Guardian | .ElderGuardian => {
+            b.push_bool(16u8, false)
+            b.push_varint(17u8, 0i32)
+        },
+        .Shulker => {
+            let (face, peek) = shulker_metadata(srv, eid)
+            b.w.write_u8(16u8)
+            b.w.write_varint(12i32)
+            b.w.write_varint(face.to_i32())
+            b.push_byte(17u8, peek)
+            b.push_byte(18u8, 0u8)
+        },
+        .SnowGolem => {
+            b.push_byte(16u8, 16u8)
+        },
+        .IronGolem => {
+            b.push_byte(16u8, if (extra.get_bool("PlayerCreated") ?? false) { 1u8 } else { 0u8 })
+        },
+        .Wither => {
+            b.push_varint(16u8, 0i32)
+            b.push_varint(17u8, 0i32)
+            b.push_varint(18u8, 0i32)
+            b.push_varint(19u8, 0i32)
+        },
+        .EnderDragon => {
+            b.push_varint(16u8, 0i32)
+        },
+        .Warden => {
+            b.push_varint(16u8, 0i32)
+        },
+        .Creaking => {
+            b.push_bool(16u8, true)
+            b.push_bool(17u8, false)
+            b.push_bool(18u8, false)
+        },
+        .CopperGolem => {
+            let ox = xb_math.clamp_i32(extra.get_int("Oxidation") ?? 0i32, 0, 3)
+            b.w.write_u8(16u8)
+            b.w.write_varint(38i32)
+            b.w.write_varint(ox)
+            b.w.write_u8(17u8)
+            b.w.write_varint(37i32)
+            b.w.write_varint(0)
+        },
+        .Phantom => {
+            b.push_varint(16u8, extra.get_int("size") ?? 0i32)
+        },
+        .Horse => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_byte(18u8, cf_horse_flags(extra))
+            b.push_varint(19u8, extra.get_int("Variant") ?? 0i32)
+        },
+        .Donkey | .Mule => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_byte(18u8, cf_horse_flags(extra))
+            b.push_bool(19u8, extra.get_bool("ChestedHorse") ?? false)
+        },
+        .SkeletonHorse | .ZombieHorse => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_byte(18u8, cf_horse_flags(extra))
+        },
+        .Llama | .TraderLlama => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_byte(18u8, cf_horse_flags(extra))
+            b.push_bool(19u8, extra.get_bool("ChestedHorse") ?? false)
+            b.push_varint(20u8, extra.get_int("Strength") ?? 1i32)
+            b.push_varint(21u8, extra.get_int("Variant") ?? 0i32)
+        },
+        .Camel => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.push_byte(18u8, cf_horse_flags(extra) | 2u8)
+            b.push_bool(19u8, false)
+            sf_push_long(mut b, 20u8, 0i64)
+        },
+        .CamelHusk => {
+            b.push_bool(16u8, false)
+            b.push_bool(17u8, false)
+            b.push_byte(18u8, cf_horse_flags(extra) | 2u8)
+            b.push_bool(19u8, false)
+            sf_push_long(mut b, 20u8, 0i64)
+        },
+        .Nautilus => {
+            b.push_bool(16u8, false)
+            b.push_bool(17u8, false)
+            b.push_byte(18u8, 0u8)
+            sf_push_absent_entity(mut b, 19u8)
+            b.push_bool(20u8, false)
+        },
+        .ZombieNautilus => {
+            b.push_bool(16u8, false)
+            b.push_bool(17u8, false)
+            b.push_byte(18u8, 0u8)
+            sf_push_absent_entity(mut b, 19u8)
+            b.push_bool(20u8, false)
+            let name = extra.get_str("variant") ?? "minecraft:temperate"
+            sf_push_variant_holder(mut b, 21u8, 32i32, sf_variant_index(srv, "minecraft:zombie_nautilus_variant", name))
+        },
+        .Allay => {
+            b.push_bool(16u8, false)
+            b.push_bool(17u8, false)
+        },
+        .Bee => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            let stung = srv.stage8.mobs.bee_has_stung.lookup(eid) ?? false
+            b.push_byte(18u8, if stung { 4u8 } else { 0u8 })
+            sf_push_long(mut b, 19u8, -1i64)
+        },
+        .Sniffer => {
+            b.push_bool(16u8, is_baby)
+            b.push_bool(17u8, false)
+            b.w.write_u8(18u8)
+            b.w.write_varint(35i32)
+            b.w.write_varint(0)
+            b.push_varint(19u8, 0i32)
+        },
+        .Tadpole => {
+            b.push_bool(17u8, false)
+        },
+        _ => {},
+    }
+}
+
+priv fn sf_villager_type_protocol_id(name: str) -> i32 {
+    match sf_strip_mc(name) {
+        "desert" => 0i32,
+        "jungle" => 1i32,
+        "plains" => 2i32,
+        "savanna" => 3i32,
+        "snow" => 4i32,
+        "swamp" => 5i32,
+        "taiga" => 6i32,
+        _ => 2i32,
+    }
+}
+
+priv fn sf_villager_profession_protocol_id(name: str) -> i32 {
+    match sf_strip_mc(name) {
+        "none" => 0i32,
+        "armorer" => 1i32,
+        "butcher" => 2i32,
+        "cartographer" => 3i32,
+        "cleric" => 4i32,
+        "farmer" => 5i32,
+        "fisherman" => 6i32,
+        "fletcher" => 7i32,
+        "leatherworker" => 8i32,
+        "librarian" => 9i32,
+        "mason" => 10i32,
+        "nitwit" => 11i32,
+        "shepherd" => 12i32,
+        "toolsmith" => 13i32,
+        "weaponsmith" => 14i32,
+        _ => 0i32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Death equipment drops
+// ---------------------------------------------------------------------------
+
+/// Looting level of the item currently held by `conn_raw` (0 when absent).
+pub fn s8_player_looting_level(srv: ServerState, conn_raw: u64) -> u8 {
+    if srv.sessions.get_view(conn_raw) is .Some(sess) {
+        let slot = xb_menu.selected_slot_index(sess.inventory)
+        if slot < sess.inventory.slots.len() {
+            let stack = sess.inventory.slots[slot]
+            let lv = xb_menu.level_of(stack, "minecraft:looting")
+            if lv > 0i32 {
+                return if lv > 255i32 { 255u8 } else { lv.to_u8() }
+            }
+        }
+    }
+    0u8
+}
+
+/// Spawns a mob's death drops plus its equipment drops. All mob death paths
+/// call this so a dropped piece can never be missed: preserved slots (chance
+/// >= 1, body armor, saddle, picked-up) always drop, others require a player
+/// kill (recent player credit is honoured), and looting scales the chance.
+pub fn s8_spawn_mob_loot_drops(
+    mut srv: ServerState,
+    eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    drops: [xb_menu.ItemStack],
+    player_kill_hint: bool,
+    looting_hint: u8,
+) -> u64 needs { xb_net.NetTransport } {
+    let ueid = eid.cast_unsigned()
+    let player_kill = player_kill_hint
+    let looting = looting_hint
+    let credit_conn: Option<u64> = .None
+    if srv.stage8.mob_last_player_hurt.lookup(ueid) is .Some(rec) {
+        if srv.tick >= rec.1 && srv.tick - rec.1 <= 100u64 {
+            credit_conn = .Some(rec.0)
+        }
+    }
+    let pk = player_kill || credit_conn is .Some(_)
+    let loot_lv = if looting > 0u8 {
+        looting
+    } else if credit_conn is .Some(c) {
+        s8_player_looting_level(srv, c)
+    } else {
+        0u8
+    }
+    let all: Vec<xb_menu.ItemStack> = Vec.with_capacity(drops.len() + 8u64)
+    for i in 0..drops.len() {
+        all.push(xb_menu.clone_stack(drops[i]))
+    }
+    s8_collect_equipment_drops(mut srv, ueid, pk, loot_lv, mut all)
+    s8_spawn_mob_drops(mut srv, x, y, z, all.view_of())
+}
+
+/// Appends the mob's equipment drops (`Mob.dropCustomDeathLoot`):
+/// 8.5% default chance (+1% per looting level), player kill needed unless the
+/// slot's chance is > 1 (guaranteed); guaranteed pieces drop intact, others
+/// take the random wear; `PREVENT_EQUIPMENT_DROP` (vanishing curse) suppresses.
+pub fn s8_collect_equipment_drops(
+    mut srv: ServerState,
+    eid: u32,
+    killed_by_player: bool,
+    looting: u8,
+    mut out: Vec<xb_menu.ItemStack>,
+) {
+    let .Some(extra) = srv.stage8.mob_nbt_extra.get_cloned(eid) else { return }
+    let .Some(eq) = extra.get_compound("equipment") else { return }
+    let dc = match extra.get_compound("drop_chances") {
+        .Some(c) => c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let slots: [str; 8] = ["mainhand", "offhand", "feet", "legs", "chest", "head", "body", "saddle"]
+    let rng = srv.stage8.rng
+    for i in 0..8u64 {
+        let slot = slots[i]
+        if eq.get_compound(slot) is .Some(ic) {
+            let chance0 = dc.get_float(slot) ?? 0.085f32
+            let preserved = chance0 > 1.0f32 || slot == "body" || slot == "saddle"
+            if chance0 <= 0.0f32 {
+                continue
+            }
+            if !(killed_by_player || preserved) {
+                continue
+            }
+            let id = ic.get_str("id") ?? ""
+            if id.is_empty() {
+                continue
+            }
+            if sf_item_prevents_drop(ic) {
+                continue
+            }
+            let chance = chance0 + looting.to_f32() * 0.01f32
+            let roll = rng.next_float()
+            if roll < chance {
+                if new_item_stack_by_name(srv, id, 1u8) is .Some(st) {
+                    let stack = st
+                    if ic.get_compound("components") is .Some(comps) {
+                        stack.components = xb_nbt.clone_compound(comps)
+                    }
+                    xb_menu.extract_enchants_from_components(mut stack)
+                    if stack.components.get_int("minecraft:damage") is .Some(d) {
+                        stack.damage = d.to_u16()
+                    }
+                    if !preserved && stack.max_damage > 0u16 {
+                        let max_d = stack.max_damage.to_i32()
+                        let inner = rng.next_int_bounded(if max_d - 3 > 1 { max_d - 3 } else { 1 })
+                        let left = rng.next_int_bounded(1 + inner)
+                        let dmg = max_d - left
+                        let clamped = if dmg < 0 { 0 } else if dmg > max_d { max_d } else { dmg }
+                        stack.damage = clamped.to_u16()
+                    }
+                    out.push(move stack)
+                }
+            }
+        }
+    }
+    srv.stage8.rng = rng
+}
+
+priv fn sf_item_prevents_drop(ic: xb_nbt.NbtCompound) -> bool {
+    if ic.get_compound("components") is .Some(comps) {
+        if comps.get_compound("minecraft:enchantments") is .Some(ench) {
+            if ench.get_int("minecraft:vanishing_curse") is .Some(v) {
+                if v > 0 { return true }
+            }
+        }
+    }
+    false
+}

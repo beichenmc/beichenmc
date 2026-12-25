@@ -1,0 +1,982 @@
+/// Vanilla MC 26.4 flowing fluid simulation engine:
+/// deterministic scheduled tick queue, downward-first flow, slope-finding BFS,
+/// infinite water source formation, clean receding/draining, waterlogging,
+/// and exact fluid-block interactions (obsidian / cobblestone / stone / basalt).
+/// Zero host capabilities (`caps: []`).
+namespace xb_fluids
+
+/// Emitted whenever fluid simulation modifies a block state in `xb_world_core.WorldMap`.
+@derive(Copy, Eq, Show)
+pub struct FluidBlockChange {
+    pub pos: xb_math.BlockPos,
+    pub old_state: u32,
+    pub new_state: u32,
+}
+
+/// One scheduled fluid tick ordered deterministically by `(trigger_tick, order)`.
+@derive(Copy, Eq, Show)
+pub struct FluidTick {
+    pub pos: xb_math.BlockPos,
+    pub kind: FluidKind,
+    pub trigger_tick: u64,
+    pub order: u64,
+}
+
+@derive(Copy)
+priv struct SlopeNode {
+    dx: i32,
+    dz: i32,
+    dist: i32,
+}
+
+priv const BIT_WATER: u8 = 1u8
+priv const BIT_LAVA: u8 = 2u8
+
+priv fn kind_mask_bit(kind: FluidKind) -> u8 {
+    match kind {
+        .Empty => 0u8,
+        .Water => BIT_WATER,
+        .Lava => BIT_LAVA,
+    }
+}
+
+priv fn tick_less(a: FluidTick, b: FluidTick) -> bool {
+    if a.trigger_tick != b.trigger_tick {
+        a.trigger_tick < b.trigger_tick
+    } else {
+        a.order < b.order
+    }
+}
+
+priv fn horiz_dx(idx: u64) -> i32 {
+    horiz_dir_step(idx).0
+}
+
+priv fn horiz_dz(idx: u64) -> i32 {
+    horiz_dir_step(idx).1
+}
+
+priv fn horiz_opp(idx: u64) -> u64 {
+    horiz_opposite_idx(idx)
+}
+
+priv fn all_dx(idx: u64) -> i32 {
+    fluid_dir_step(idx.to_i32()).0
+}
+
+priv fn all_dy(idx: u64) -> i32 {
+    fluid_dir_step(idx.to_i32()).1
+}
+
+priv fn all_dz(idx: u64) -> i32 {
+    fluid_dir_step(idx.to_i32()).2
+}
+
+// ---------------------------------------------------------------------------
+// Min-heap helpers for deterministic (trigger_tick, order) fluid ticks
+// ---------------------------------------------------------------------------
+
+priv fn heap_push(mut heap: Vec<FluidTick>, item: FluidTick) {
+    let idx = heap.len()
+    heap.push(item)
+    loop (cur: u64 = idx) {
+        if cur == 0 {
+            break
+        }
+        let parent = (cur - 1) / 2
+        if tick_less(heap[cur], heap[parent]) {
+            let tmp = heap[parent]
+            heap[parent] = heap[cur]
+            heap[cur] = tmp
+            continue(parent)
+        }
+        break
+    }
+}
+
+priv fn heap_sift_down(mut heap: Vec<FluidTick>, start: u64) {
+    let rem = heap.len()
+    loop (cur: u64 = start) {
+        let left = cur * 2 + 1
+        if left >= rem {
+            break
+        }
+        let right = left + 1
+        let smallest = if right < rem && tick_less(heap[right], heap[left]) {
+            right
+        } else {
+            left
+        }
+        if tick_less(heap[smallest], heap[cur]) {
+            let tmp = heap[cur]
+            heap[cur] = heap[smallest]
+            heap[smallest] = tmp
+            continue(smallest)
+        }
+        break
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<FluidTick>) -> Option<FluidTick> {
+    let n = heap.len()
+    if n == 0 {
+        return .None
+    }
+    let top = heap[0]
+    let last = try { heap.pop()? } catch { NotFound { .. } => return .Some(top) }
+    let rem = heap.len()
+    if rem == 0 {
+        return .Some(top)
+    }
+    heap[0] = last
+    heap_sift_down(mut heap, 0)
+    .Some(top)
+}
+
+// ---------------------------------------------------------------------------
+// FluidEngine
+// ---------------------------------------------------------------------------
+
+/// Stateful vanilla MC 26.4 flowing fluid engine.
+/// Holds a deduplicated min-heap tick queue and reusable zero-alloc slope-BFS scratch buffer.
+pub struct FluidEngine {
+    pub rules: FluidDimensionRules,
+    pub table: FluidTable,
+    heap: Vec<FluidTick>,
+    scheduled: Map<i64, u8>,
+    next_order: u64,
+    due_buf: Vec<FluidTick>,
+    bfs_queue: Vec<SlopeNode>,
+}
+
+pub fn FluidEngine.new(rules: FluidDimensionRules, move table: FluidTable) -> FluidEngine {
+    FluidEngine {
+        rules,
+        table,
+        heap: Vec.new(),
+        scheduled: Map.new(),
+        next_order: 0u64,
+        due_buf: Vec.new(),
+        bfs_queue: Vec.with_capacity(48),
+    }
+}
+
+pub fn FluidEngine.pending_ticks(eng: FluidEngine) -> u64 {
+    eng.heap.len()
+}
+/// Copies the queued fluid ticks without mutating the engine (snapshot encoding).
+pub fn FluidEngine.scheduled_ticks(eng: FluidEngine) -> Vec<FluidTick> {
+    let out: Vec<FluidTick> = Vec.with_capacity(eng.heap.len())
+    for i in 0..eng.heap.len() {
+        out.push(eng.heap[i])
+    }
+    out
+}
+
+/// Next sub-order value assigned to newly scheduled fluid ticks.
+pub fn FluidEngine.next_tick_order(eng: FluidEngine) -> u64 {
+    eng.next_order
+}
+
+/// Replaces the queued fluid ticks from a snapshot, preserving due ticks and order.
+pub fn FluidEngine.restore_scheduled_ticks(
+    mut eng: FluidEngine,
+    ticks: [FluidTick],
+    next_order: u64,
+) {
+    eng.heap.clear()
+    eng.scheduled = Map.new()
+    for i in 0..ticks.len() {
+        let t = ticks[i]
+        let bit = kind_mask_bit(t.kind)
+        if bit == 0u8 {
+            continue
+        }
+        let key = t.pos.pack_long()
+        let prev = eng.scheduled.lookup(key) ?? 0u8
+        eng.scheduled.insert(key, prev | bit)
+        heap_push(mut eng.heap, t)
+    }
+    eng.next_order = next_order
+}
+
+/// Purges all scheduled fluid ticks and dedup entries belonging to chunk `cpos`.
+/// Returns total entries purged.
+pub fn FluidEngine.purge_chunk(mut eng: FluidEngine, cpos: xb_math.ChunkPos) -> u64 {
+    let total: u64 = 0u64
+    if !eng.heap.is_empty() {
+        let n = eng.heap.len()
+        let write_idx: u64 = 0u64
+        for i in 0..n {
+            let t = eng.heap[i]
+            if t.pos.chunk_pos() == cpos {
+                total += 1u64
+            } else {
+                eng.heap[write_idx] = t
+                write_idx += 1u64
+            }
+        }
+        if total > 0u64 {
+            while eng.heap.len() > write_idx {
+                let _ = eng.heap.pop() catch { NotFound => break }
+            }
+            if write_idx > 1u64 {
+                loop (idx: u64 = write_idx / 2u64) {
+                    if idx == 0u64 {
+                        break
+                    }
+                    let cur = idx - 1u64
+                    heap_sift_down(mut eng.heap, cur)
+                    continue(cur)
+                }
+            }
+        }
+    }
+    if !eng.scheduled.is_empty() {
+        let rm: Vec<i64> = []
+        let kv = eng.scheduled.keys_view()
+        for i in 0..kv.len() {
+            if xb_math.BlockPos.unpack_long(kv[i]).chunk_pos() == cpos {
+                rm.push(kv[i])
+            }
+        }
+        for i in 0..rm.len() {
+            let _ = eng.scheduled.remove(rm[i])
+        }
+        total += rm.len()
+    }
+    total
+}
+
+pub fn FluidEngine.fluid_at(eng: FluidEngine, world: xb_world_core.WorldMap, pos: xb_math.BlockPos) -> FluidState {
+    eng.table.fluid_of(world.get_block(pos))
+}
+
+/// Schedules a fluid tick at `current_tick + delay`, deduplicated per `(pos, kind)`.
+pub fn FluidEngine.schedule_tick_delay(
+    mut eng: FluidEngine,
+    pos: xb_math.BlockPos,
+    kind: FluidKind,
+    current_tick: u64,
+    delay: u64,
+) {
+    let bit = kind_mask_bit(kind)
+    if bit == 0u8 {
+        return
+    }
+    let key = pos.pack_long()
+    let prev = eng.scheduled.lookup(key) ?? 0u8
+    if (prev & bit) != 0u8 {
+        return
+    }
+    eng.scheduled.insert(key, prev | bit)
+    let order = eng.next_order
+    eng.next_order += 1u64
+    let tick = FluidTick {
+        pos,
+        kind,
+        trigger_tick: current_tick + delay,
+        order,
+    }
+    heap_push(mut eng.heap, tick)
+}
+
+/// Schedules a fluid tick using the dimension's vanilla tick delay for `kind`.
+pub fn FluidEngine.schedule_tick(
+    mut eng: FluidEngine,
+    pos: xb_math.BlockPos,
+    kind: FluidKind,
+    current_tick: u64,
+) {
+    let delay = eng.rules.tick_delay(kind)
+    eng.schedule_tick_delay(pos, kind, current_tick, delay)
+}
+
+priv fn clear_scheduled_flag(mut eng: FluidEngine, pos: xb_math.BlockPos, kind: FluidKind) {
+    let bit = kind_mask_bit(kind)
+    if bit == 0u8 {
+        return
+    }
+    let key = pos.pack_long()
+    let .Some(prev) = eng.scheduled.lookup(key) else { return }
+    let next = prev & (0xFFu8 ^ bit)
+    if next == 0u8 {
+        let _ = eng.scheduled.remove(key)
+    } else {
+        eng.scheduled.insert(key, next)
+    }
+}
+
+priv fn write_block(
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    new_state: u32,
+    mut out_changes: Vec<FluidBlockChange>,
+) -> bool {
+    let old_state = world.get_block(pos)
+    if old_state == new_state {
+        return false
+    }
+    if world.set_block_checked(pos, new_state) {
+        out_changes.push(FluidBlockChange { pos, old_state, new_state })
+        return true
+    }
+    false
+}
+
+/// Schedules any fluid block at `pos` (no-op if `pos` holds no fluid).
+pub fn FluidEngine.notify_block_changed(
+    mut eng: FluidEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    current_tick: u64,
+) {
+    let fs = eng.table.fluid_of(world.get_block(pos))
+    if !fs.is_empty() {
+        eng.schedule_tick(pos, fs.kind, current_tick)
+    }
+    eng.notify_neighbors(world, pos, current_tick)
+}
+
+/// Schedules all 6 adjacent blocks around `pos` that currently hold a fluid.
+pub fn FluidEngine.notify_neighbors(
+    mut eng: FluidEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    current_tick: u64,
+) {
+    for d in 0..6 {
+        let np = pos.offset(all_dx(d), all_dy(d), all_dz(d))
+        let fs = eng.table.fluid_of(world.get_block(np))
+        if !fs.is_empty() {
+            eng.schedule_tick(np, fs.kind, current_tick)
+        }
+    }
+}
+
+/// Places a fluid source at `pos` (waterlogging dry waterloggable blocks, evaporating water in Nether).
+/// Returns `true` if the block state changed.
+pub fn FluidEngine.place_fluid(
+    mut eng: FluidEngine,
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    kind: FluidKind,
+    current_tick: u64,
+    mut out_changes: Vec<FluidBlockChange>,
+) -> bool {
+    if kind == FluidKind.Empty {
+        return false
+    }
+    if kind == FluidKind.Water && eng.rules.evaporates_water() {
+        return false
+    }
+    let cur = world.get_block(pos)
+    if kind == FluidKind.Water {
+        if eng.table.toggle_waterlogged(cur, true) is .Some(wet) {
+            if write_block(mut world, pos, wet, mut out_changes) {
+                eng.schedule_tick(pos, FluidKind.Water, current_tick)
+                eng.notify_neighbors(world, pos, current_tick)
+                return true
+            }
+            return false
+        }
+    }
+    let new_state = eng.table.state_for_fluid(FluidState.source(kind))
+    if write_block(mut world, pos, new_state, mut out_changes) {
+        eng.schedule_tick(pos, kind, current_tick)
+        eng.notify_neighbors(world, pos, current_tick)
+        return true
+    }
+    false
+}
+
+/// Removes a fluid (or clears waterlogging) at `pos` and notifies neighbors so dependent flow drains.
+/// Returns `true` if the block state changed.
+pub fn FluidEngine.remove_fluid(
+    mut eng: FluidEngine,
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    current_tick: u64,
+    mut out_changes: Vec<FluidBlockChange>,
+) -> bool {
+    let cur = world.get_block(pos)
+    let fs = eng.table.fluid_of(cur)
+    if fs.is_empty() {
+        return false
+    }
+    if fs.waterlogged {
+        if eng.table.toggle_waterlogged(cur, false) is .Some(dry) {
+            if write_block(mut world, pos, dry, mut out_changes) {
+                eng.notify_neighbors(world, pos, current_tick)
+                return true
+            }
+        }
+        return false
+    }
+    if write_block(mut world, pos, eng.table.air_state, mut out_changes) {
+        eng.notify_neighbors(world, pos, current_tick)
+        return true
+    }
+    false
+}
+
+/// Toggles `waterlogged` on a waterloggable block while preserving its solid geometry.
+/// Returns `true` if the block state changed.
+pub fn FluidEngine.set_waterlogged(
+    mut eng: FluidEngine,
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    waterlogged: bool,
+    current_tick: u64,
+    mut out_changes: Vec<FluidBlockChange>,
+) -> bool {
+    if waterlogged && eng.rules.evaporates_water() {
+        return false
+    }
+    let cur = world.get_block(pos)
+    let .Some(next) = eng.table.toggle_waterlogged(cur, waterlogged) else { return false }
+    if write_block(mut world, pos, next, mut out_changes) {
+        if waterlogged {
+            eng.schedule_tick(pos, FluidKind.Water, current_tick)
+        }
+        eng.notify_neighbors(world, pos, current_tick)
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla MC 26.4.1 fluid calculation, interactions, slope-finding, spreading
+// ---------------------------------------------------------------------------
+
+priv fn fluid_height_at(
+    tbl: FluidTable,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    fs: FluidState,
+) -> f32 {
+    let above_fs = tbl.fluid_of(world.get_block(pos.offset(0, 1, 0)))
+    fluid_height_with_above(fs, above_fs.kind == fs.kind)
+}
+
+priv fn can_hold_any_raw(tbl: FluidTable, raw: u32) -> bool {
+    can_hold_any_fluid(tbl.is_waterloggable(raw), tbl.is_replaceable(raw))
+}
+
+priv fn can_hold_specific_raw(tbl: FluidTable, raw: u32, kind: FluidKind, is_source: bool) -> bool {
+    can_hold_specific_fluid(tbl.is_waterloggable(raw), "", kind, is_source)
+}
+
+priv fn can_maybe_pass_raw(tbl: FluidTable, raw: u32, kind: FluidKind) -> bool {
+    let nfs = tbl.fluid_of(raw)
+    can_maybe_pass_through_decision(kind, nfs, can_hold_any_raw(tbl, raw), true)
+}
+
+priv fn can_pass_raw(tbl: FluidTable, raw: u32, kind: FluidKind) -> bool {
+    can_pass_through_decision(can_maybe_pass_raw(tbl, raw, kind), tbl.is_waterloggable(raw))
+}
+
+priv fn can_replace_cell(
+    tbl: FluidTable,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    old_fs: FluidState,
+    other_kind: FluidKind,
+    dir_idx: i32,
+) -> bool {
+    let existing: Option<FluidState> = if old_fs.is_empty() { .None } else { .Some(old_fs) }
+    let height = if old_fs.kind == FluidKind.Lava {
+        fluid_height_at(tbl, world, pos, old_fs)
+    } else {
+        0.0f32
+    }
+    can_fluid_be_replaced_with(existing, false, height, other_kind, dir_idx)
+}
+
+/// Computes the updated fluid state for a non-source cell at `pos`.
+/// Returns `.None` when the fluid drains completely to air.
+priv fn get_new_liquid(
+    eng: FluidEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    kind: FluidKind,
+) -> Option<FluidState> {
+    let h0 = eng.table.fluid_of(world.get_block(pos.offset(horiz_dx(0), 0, horiz_dz(0))))
+    let h1 = eng.table.fluid_of(world.get_block(pos.offset(horiz_dx(1), 0, horiz_dz(1))))
+    let h2 = eng.table.fluid_of(world.get_block(pos.offset(horiz_dx(2), 0, horiz_dz(2))))
+    let h3 = eng.table.fluid_of(world.get_block(pos.offset(horiz_dx(3), 0, horiz_dz(3))))
+
+    let sources: i32 = 0i32
+    if h0.kind == kind && h0.is_source() { sources += 1i32 }
+    if h1.kind == kind && h1.is_source() { sources += 1i32 }
+    if h2.kind == kind && h2.is_source() { sources += 1i32 }
+    if h3.kind == kind && h3.is_source() { sources += 1i32 }
+
+    let below_solid_or_source = if sources >= 2i32 && eng.rules.can_convert_to_source(kind) {
+        let below_raw = world.get_block(pos.offset(0, -1, 0))
+        let below_fs = eng.table.fluid_of(below_raw)
+        eng.table.is_solid_support(below_raw) || (below_fs.kind == kind && below_fs.is_source())
+    } else {
+        false
+    }
+
+    let above_same_and_passable = if below_solid_or_source {
+        false
+    } else {
+        eng.table.fluid_of(world.get_block(pos.offset(0, 1, 0))).kind == kind
+    }
+
+    compute_new_liquid(NewLiquidInput {
+        kind,
+        rules: eng.rules,
+        h0,
+        p0: true,
+        h1,
+        p1: true,
+        h2,
+        p2: true,
+        h3,
+        p3: true,
+        below_solid_or_source,
+        above_same_and_passable,
+    })
+}
+
+/// Checks vanilla lava-specific interactions at `pos` (obsidian, cobblestone, basalt).
+/// Returns `true` if `pos` was converted into a solid block.
+priv fn check_lava_interactions(
+    mut eng: FluidEngine,
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    cur: FluidState,
+    current_tick: u64,
+    mut out_changes: Vec<FluidBlockChange>,
+) -> bool {
+    let over_soul = world.get_block(pos.offset(0, -1, 0)) == eng.table.soul_soil_state
+    let self_is_source = cur.is_source()
+    // Check Up, North, South, West, East (NOT Down; lava falling onto water -> stone).
+    for d in 1..6 {
+        let np = pos.offset(all_dx(d), all_dy(d), all_dz(d))
+        let nraw = world.get_block(np)
+        let nfs = eng.table.fluid_of(nraw)
+        let is_blue_ice = over_soul && nraw == eng.table.blue_ice_state
+        let replacement = match lava_neighbor_reaction(self_is_source, over_soul, nfs, is_blue_ice) {
+            .None => continue,
+            .Obsidian => eng.table.obsidian_state,
+            .Cobblestone => eng.table.cobblestone_state,
+            .Basalt => eng.table.basalt_state,
+        }
+        if write_block(mut world, pos, replacement, mut out_changes) {
+            eng.notify_neighbors(world, pos, current_tick)
+        }
+        return true
+    }
+    false
+}
+
+/// Returns `true` if fluid `kind` has an open drop-off hole directly below `(x, y, z)`.
+priv fn is_drop_hole(
+    tbl: FluidTable,
+    world: xb_world_core.WorldMap,
+    below_pos: xb_math.BlockPos,
+    kind: FluidKind,
+) -> bool {
+    let raw = world.get_block(below_pos)
+    let fs = tbl.fluid_of(raw)
+    is_fluid_hole_below(
+        kind,
+        true,
+        fs,
+        can_hold_any_raw(tbl, raw),
+        can_hold_specific_raw(tbl, raw, kind, false),
+    )
+}
+
+priv fn visited_get(lo: u64, hi: u64, dx: i32, dz: i32) -> bool {
+    let idx = ((dx + 5) * 11 + (dz + 5)).to_u64()
+    if idx < 64 {
+        ((lo >> idx) & 1u64) != 0u64
+    } else {
+        ((hi >> (idx - 64)) & 1u64) != 0u64
+    }
+}
+
+priv fn visited_set(lo: u64, hi: u64, dx: i32, dz: i32) -> (u64, u64) {
+    let idx = ((dx + 5) * 11 + (dz + 5)).to_u64()
+    if idx < 64 {
+        (lo | (1u64 << idx), hi)
+    } else {
+        (lo, hi | (1u64 << (idx - 64)))
+    }
+}
+
+/// Zero-allocation BFS matching Vanilla `FlowingFluid.getSlopeDistance`:
+/// returns `0` if the adjacent cell in `dir_idx` is itself a drop hole,
+/// `1..=max_dist` for shortest reachable drop hole beyond it, or `FLUID_SLOPE_INF`.
+priv fn find_slope_distance(
+    mut eng: FluidEngine,
+    world: xb_world_core.WorldMap,
+    origin: xb_math.BlockPos,
+    kind: FluidKind,
+    dir_idx: u64,
+    max_dist: i32,
+) -> i32 {
+    let start_dx = horiz_dx(dir_idx)
+    let start_dz = horiz_dz(dir_idx)
+    let start_pos = origin.offset(start_dx, 0, start_dz)
+
+    if is_drop_hole(eng.table, world, start_pos.offset(0, -1, 0), kind) {
+        return 0
+    }
+    if max_dist <= 0 {
+        return FLUID_SLOPE_INF
+    }
+
+    let eff_max = if max_dist > 4 { 4 } else { max_dist }
+    eng.bfs_queue.clear()
+    let (vlo, vhi) = visited_set(0u64, 0u64, 0, 0)
+    let (vlo2, vhi2) = visited_set(vlo, vhi, start_dx, start_dz)
+    vlo = vlo2
+    vhi = vhi2
+    eng.bfs_queue.push(SlopeNode { dx: start_dx, dz: start_dz, dist: 0 })
+    let back_dir = horiz_opp(dir_idx)
+
+    let head: u64 = 0
+    loop {
+        if head >= eng.bfs_queue.len() {
+            break
+        }
+        let node = eng.bfs_queue[head]
+        head += 1
+        if node.dist >= eff_max {
+            continue
+        }
+        for d in 0..4 {
+            if node.dist == 0 && d == back_dir {
+                continue
+            }
+            let ndx = node.dx + horiz_dx(d)
+            let ndz = node.dz + horiz_dz(d)
+            if ndx < -5 || ndx > 5 || ndz < -5 || ndz > 5 {
+                continue
+            }
+            if visited_get(vlo, vhi, ndx, ndz) {
+                continue
+            }
+            let np = origin.offset(ndx, 0, ndz)
+            let nraw = world.get_block(np)
+            if !can_pass_raw(eng.table, nraw, kind) {
+                continue
+            }
+            let next_dist = node.dist + 1
+            if is_drop_hole(eng.table, world, np.offset(0, -1, 0), kind) {
+                return next_dist
+            }
+            if next_dist < eff_max {
+                let (nvlo, nvhi) = visited_set(vlo, vhi, ndx, ndz)
+                vlo = nvlo
+                vhi = nvhi
+                eng.bfs_queue.push(SlopeNode { dx: ndx, dz: ndz, dist: next_dist })
+            }
+        }
+    }
+
+    FLUID_SLOPE_INF
+}
+
+/// Attempts to spread fluid `new_fs` into `target_pos`, handling fluid-fluid interactions
+/// and waterlogging via shared `xb_fluids` rules.
+priv fn spread_to_cell(
+    mut eng: FluidEngine,
+    mut world: xb_world_core.WorldMap,
+    target_pos: xb_math.BlockPos,
+    new_fs: FluidState,
+    dir_idx: i32,
+    current_tick: u64,
+    mut out_changes: Vec<FluidBlockChange>,
+) {
+    let old_raw = world.get_block(target_pos)
+    let old_fs = eng.table.fluid_of(old_raw)
+
+    // Lava falling downward onto water -> stone (fizz-only if waterlogged).
+    if new_fs.kind == FluidKind.Lava && old_fs.kind == FluidKind.Water {
+        match lava_spread_into_water_reaction(old_fs, dir_idx) {
+            .Stone => {
+                if write_block(mut world, target_pos, eng.table.stone_state, mut out_changes) {
+                    eng.notify_neighbors(world, target_pos, current_tick)
+                }
+            },
+            .FizzOnly | .None | .Obsidian | .Cobblestone => {},
+        }
+        return
+    }
+
+    // Water meeting lava (with height >= 4/9) -> obsidian (source lava) or cobblestone (flowing lava).
+    if new_fs.kind == FluidKind.Water && old_fs.kind == FluidKind.Lava {
+        if !can_replace_cell(eng.table, world, target_pos, old_fs, new_fs.kind, dir_idx) {
+            return
+        }
+        let repl = match water_spread_into_lava_reaction(old_fs) {
+            .Obsidian => eng.table.obsidian_state,
+            .Cobblestone => eng.table.cobblestone_state,
+            .None | .Stone | .FizzOnly => return,
+        }
+        if write_block(mut world, target_pos, repl, mut out_changes) {
+            eng.notify_neighbors(world, target_pos, current_tick)
+        }
+        return
+    }
+
+    if old_fs.kind == new_fs.kind {
+        // Never overwrite source or waterlogged block.
+        if old_fs.is_source() || old_fs.waterlogged {
+            return
+        }
+        if new_fs.falling {
+            if old_fs.falling {
+                return
+            }
+        } else if old_fs.falling {
+            // Do not downgrade an existing falling column with horizontal flow.
+            return
+        } else if new_fs.level >= old_fs.level {
+            return
+        }
+    } else if eng.table.is_waterloggable(old_raw) {
+        if should_waterlog_on_spread(true, old_fs.waterlogged, new_fs.kind, new_fs.is_source()) {
+            if eng.table.toggle_waterlogged(old_raw, true) is .Some(wet) {
+                if write_block(mut world, target_pos, wet, mut out_changes) {
+                    eng.schedule_tick(target_pos, FluidKind.Water, current_tick)
+                }
+            }
+        }
+        return
+    } else if !eng.table.can_replace_for_flow(old_raw, new_fs.kind) {
+        return
+    }
+
+    let new_raw = eng.table.state_for_fluid(new_fs)
+    if write_block(mut world, target_pos, new_raw, mut out_changes) {
+        eng.schedule_tick(target_pos, new_fs.kind, current_tick)
+    }
+}
+
+priv fn spread_to_sides(
+    mut eng: FluidEngine,
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    cur: FluidState,
+    current_tick: u64,
+    mut out_changes: Vec<FluidBlockChange>,
+) {
+    let kind = cur.kind
+    if spread_sides_level(cur, eng.rules) is .None {
+        return
+    }
+    let slope_max = eng.rules.slope_find_distance(kind)
+    let plan = SpreadPlan.new()
+
+    for d in 0..4 {
+        let dir_idx = d.to_i32() + 2i32
+        let np = pos.offset(horiz_dx(d), 0, horiz_dz(d))
+        let nraw = world.get_block(np)
+        let nfs = eng.table.fluid_of(nraw)
+        if !can_maybe_pass_raw(eng.table, nraw, kind) {
+            continue
+        }
+        let .Some(next_fs) = get_new_liquid(eng, world, np, kind) else { continue }
+        if !can_hold_specific_raw(eng.table, nraw, kind, next_fs.is_source()) {
+            continue
+        }
+        let dist = if is_drop_hole(eng.table, world, np.offset(0, -1, 0), kind) {
+            0
+        } else {
+            find_slope_distance(mut eng, world, pos, kind, d, slope_max)
+        }
+        let replaceable = if dist <= plan.lowest {
+            if nfs.kind == kind {
+                !nfs.is_source() && !nfs.waterlogged && (next_fs.is_source() || (!nfs.falling && next_fs.level < nfs.level))
+            } else {
+                can_replace_cell(eng.table, world, np, nfs, kind, dir_idx)
+            }
+        } else {
+            false
+        }
+        SpreadPlan.consider(mut plan, d, dist, next_fs, replaceable)
+    }
+
+    for d in 0..4 {
+        if SpreadPlan.has_slot(plan, d) {
+            let dir_idx = d.to_i32() + 2i32
+            let next_fs = SpreadPlan.state_slot(plan, d)
+            let np = pos.offset(horiz_dx(d), 0, horiz_dz(d))
+            spread_to_cell(mut eng, mut world, np, next_fs, dir_idx, current_tick, mut out_changes)
+        }
+    }
+}
+
+priv fn count_horizontal_sources(
+    tbl: FluidTable,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    kind: FluidKind,
+) -> i32 {
+    let src_count: i32 = 0i32
+    for d in 0..4 {
+        let np = pos.offset(horiz_dx(d), 0, horiz_dz(d))
+        let ns = tbl.fluid_of(world.get_block(np))
+        if ns.kind == kind && ns.is_source() {
+            src_count += 1i32
+        }
+    }
+    src_count
+}
+
+priv fn process_fluid_tick(
+    mut eng: FluidEngine,
+    mut world: xb_world_core.WorldMap,
+    tick: FluidTick,
+    current_tick: u64,
+    mut out_changes: Vec<FluidBlockChange>,
+) {
+    let pos = tick.pos
+    let kind = tick.kind
+    let raw = world.get_block(pos)
+    let cur = eng.table.fluid_of(raw)
+    if cur.kind != kind {
+        return
+    }
+
+    // Water evaporates instantly in ultrawarm dimensions (e.g., Nether).
+    if kind == FluidKind.Water && eng.rules.evaporates_water() {
+        let _ = eng.remove_fluid(mut world, pos, current_tick, mut out_changes)
+        return
+    }
+
+    // Check lava interactions (obsidian / cobblestone / basalt) before draining isolated flowing lava.
+    if kind == FluidKind.Lava {
+        if check_lava_interactions(mut eng, mut world, pos, cur, current_tick, mut out_changes) {
+            return
+        }
+    }
+
+    // Recalculate flowing level / infinite source conversion / draining.
+    if !cur.is_source() {
+        match get_new_liquid(eng, world, pos, kind) {
+            .None => {
+                if cur.waterlogged {
+                    if eng.table.toggle_waterlogged(raw, false) is .Some(dry) {
+                        if write_block(mut world, pos, dry, mut out_changes) {
+                            eng.notify_neighbors(world, pos, current_tick)
+                        }
+                    }
+                } else if write_block(mut world, pos, eng.table.air_state, mut out_changes) {
+                    eng.notify_neighbors(world, pos, current_tick)
+                }
+                return
+            }
+            .Some(next_fs) => {
+                if next_fs != cur {
+                    let new_height = fluid_height_at(eng.table, world, pos, next_fs)
+                    let old_height = fluid_height_at(eng.table, world, pos, cur)
+                    let needs_roll = needs_lava_delay_roll(kind, cur, next_fs.falling, new_height, old_height)
+                    let delay = compute_spread_delay(eng.rules, kind, needs_roll, .None).to_u64()
+                    let next_raw = eng.table.state_for_fluid(next_fs)
+                    if write_block(mut world, pos, next_raw, mut out_changes) {
+                        eng.notify_neighbors(world, pos, current_tick)
+                        eng.schedule_tick_delay(pos, kind, current_tick, delay)
+                    }
+                    cur = next_fs
+                    raw = world.get_block(pos)
+                }
+            }
+        }
+    }
+
+    // Waterlogged blocks emit water horizontally on non-occluded sides (and down if non-occluded).
+    if cur.waterlogged {
+        if eng.table.occludes_fluid(raw) {
+            return
+        }
+        let below_pos = pos.offset(0, -1, 0)
+        let below_raw = world.get_block(below_pos)
+        let below_fs = eng.table.fluid_of(below_raw)
+        if below_fs.kind == FluidKind.Lava || eng.table.can_replace_for_flow(below_raw, FluidKind.Water) {
+            spread_to_cell(mut eng, mut world, below_pos, FluidState.falling(FluidKind.Water), FLUID_DIR_DOWN, current_tick, mut out_changes)
+        }
+        spread_to_sides(mut eng, mut world, pos, cur, current_tick, mut out_changes)
+        return
+    }
+
+    // Downward flow first: if block below is open/replaceable or opposite fluid, flow straight down.
+    let below_pos = pos.offset(0, -1, 0)
+    let below_raw = world.get_block(below_pos)
+    let below_fs = eng.table.fluid_of(below_raw)
+
+    if kind == FluidKind.Lava && below_fs.kind == FluidKind.Water {
+        spread_to_cell(mut eng, mut world, below_pos, FluidState.falling(FluidKind.Lava), FLUID_DIR_DOWN, current_tick, mut out_changes)
+        return
+    }
+    if kind == FluidKind.Water && below_fs.kind == FluidKind.Lava {
+        spread_to_cell(mut eng, mut world, below_pos, FluidState.falling(FluidKind.Water), FLUID_DIR_DOWN, current_tick, mut out_changes)
+        return
+    }
+
+    let can_fall_down = if below_fs.kind == kind {
+        !below_fs.is_source() && !below_fs.waterlogged
+    } else {
+        eng.table.can_replace_for_flow(below_raw, kind)
+    }
+
+    if can_fall_down {
+        spread_to_cell(mut eng, mut world, below_pos, FluidState.falling(kind), FLUID_DIR_DOWN, current_tick, mut out_changes)
+        if should_spread_sides_while_falling(count_horizontal_sources(eng.table, world, pos, kind)) {
+            spread_to_sides(mut eng, mut world, pos, cur, current_tick, mut out_changes)
+        }
+        return
+    }
+
+    // Supported below: spread horizontally if this is a source, or if below is not a fluid hole.
+    let below_hole = is_drop_hole(eng.table, world, below_pos, kind)
+    if should_spread_to_sides(cur, below_hole) {
+        spread_to_sides(mut eng, mut world, pos, cur, current_tick, mut out_changes)
+    }
+}
+
+/// Processes all fluid ticks due at `current_tick` in deterministic `(trigger_tick, order)` order.
+/// Returns the number of scheduled fluid ticks executed.
+/// Performs zero heap allocations when the queue is empty or no tick is due yet.
+pub fn FluidEngine.step_tick(
+    mut eng: FluidEngine,
+    mut world: xb_world_core.WorldMap,
+    current_tick: u64,
+    mut out_changes: Vec<FluidBlockChange>,
+) -> u64 {
+    if eng.heap.is_empty() {
+        return 0u64
+    }
+    if eng.heap[0].trigger_tick > current_tick {
+        return 0u64
+    }
+
+    eng.due_buf.clear()
+    loop {
+        if eng.heap.is_empty() {
+            break
+        }
+        if eng.heap[0].trigger_tick > current_tick {
+            break
+        }
+        let .Some(t) = heap_pop(mut eng.heap) else { break }
+        clear_scheduled_flag(mut eng, t.pos, t.kind)
+        eng.due_buf.push(t)
+    }
+
+    let count = eng.due_buf.len()
+    for i in 0..count {
+        let t = eng.due_buf[i]
+        process_fluid_tick(mut eng, mut world, t, current_tick, mut out_changes)
+    }
+    eng.due_buf.clear()
+    count
+}

@@ -1,0 +1,1913 @@
+/// Villager and wandering-trader trading: vanilla trade data loading, offer
+/// generation, merchant menu protocol, trade execution, pricing, restocking,
+/// persistence helpers, and the wandering-trader spawner.
+namespace xb_server
+
+pub const OPEN_CONT_TRADING: u8 = 11u8
+priv const TR_MENU_MERCHANT: i32 = 20
+
+// ---------------------------------------------------------------------------
+// JSON loading helpers
+// ---------------------------------------------------------------------------
+
+priv fn tr_norm_id(raw: str) -> str {
+    let r = raw.trim()
+    if r.starts_with("#") {
+        return tr_norm_id(r[1..r.len()])
+    }
+    if r.contains(":") {
+        return r.clone()
+    }
+    "minecraft:$r"
+}
+
+priv fn tr_strip_hash(raw: str) -> str {
+    let r = raw.trim()
+    if r.starts_with("#") {
+        return r[1..r.len()].clone()
+    }
+    r.clone()
+}
+
+priv fn tr_parse_level(name: str) -> u8 {
+    let n = if name.starts_with("level_") {
+        name[6..name.len()].clone()
+    } else {
+        name.clone()
+    }
+    let out: u32 = 0u32
+    for i in 0..n.len() {
+        let b = n.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            out = out * 10u32 + (b - 48u8).to_u32()
+        }
+    }
+    if out > 5u32 { 5u8 } else { out.to_u8() }
+}
+
+priv fn tr_read_number(mut p: std.json.Pull) -> xb_mobs.TradeNumber fails { std.json.Bad } {
+    let k = p.peek_kind()?
+    if k is .Number {
+        let v = p.read_f64()?
+        return .Constant(v.floor().to_i32())
+    }
+    if !(k is .Object) {
+        p.skip_value()?
+        return .Constant(0)
+    }
+    p.enter_object()?
+    let ptype = ""
+    let min_v = 0i32
+    let max_v = 0i32
+    let n_v = 0i32
+    let prob = 0.0f32
+    let const_v = 0i32
+    let inputs: Vec<xb_mobs.TradeNumber> = []
+    loop {
+        let key_opt = p.next_field_key()?
+        let .Some(key) = key_opt else { break }
+        if xb_data.key_eq(key, "type") {
+            ptype = p.read_str()?
+        } else if xb_data.key_eq(key, "min") {
+            min_v = p.read_f64()?.floor().to_i32()
+        } else if xb_data.key_eq(key, "max") {
+            max_v = p.read_f64()?.floor().to_i32()
+        } else if xb_data.key_eq(key, "n") {
+            n_v = p.read_f64()?.floor().to_i32()
+        } else if xb_data.key_eq(key, "p") {
+            prob = p.read_f64()?.to_f32()
+        } else if xb_data.key_eq(key, "value") {
+            const_v = p.read_f64()?.floor().to_i32()
+        } else if xb_data.key_eq(key, "inputs") {
+            let ik = p.peek_kind()?
+            if ik is .Array {
+                p.enter_array()?
+                loop {
+                    let ek = p.next_elem_kind()?
+                    if ek.is_none() { break }
+                    inputs.push(tr_read_number(mut p)?)
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    let norm = tr_norm_id(ptype)
+    if norm == "minecraft:uniform" {
+        return .Uniform { min: min_v, max: max_v }
+    }
+    if norm == "minecraft:binomial" {
+        return .AddBinomial { base: 0, n: n_v, p: prob }
+    }
+    if norm == "minecraft:add" {
+        if inputs.len() >= 2u64 {
+            let first = inputs[0]
+            let second = inputs[1]
+            match first {
+                .Constant(base) => match second {
+                    .AddBinomial { base: b0, n: bn, p: bp } => {
+                        return .AddBinomial { base: base + b0, n: bn, p: bp }
+                    },
+                    _ => {},
+                },
+                _ => {},
+            }
+        }
+        return .Constant(0)
+    }
+    .Constant(const_v)
+}
+
+priv fn tr_read_f32(mut p: std.json.Pull) -> f32 fails { std.json.Bad } {
+    let k = p.peek_kind()?
+    if k is .Number {
+        return p.read_f64()?.to_f32()
+    }
+    if k is .Object {
+        p.enter_object()?
+        let value = 0.0f32
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(key) = key_opt else { break }
+            if xb_data.key_eq(key, "value") || xb_data.key_eq(key, "base") {
+                value = p.read_f64()?.to_f32()
+            } else {
+                p.skip_value()?
+            }
+        }
+        return value
+    }
+    p.skip_value()?
+    0.0f32
+}
+
+priv fn tr_read_cost(
+    mut p: std.json.Pull,
+) -> (xb_mobs.TradeCostDef, bool) fails { std.json.Bad } {
+    let item = "minecraft:air"
+    let count = xb_mobs.TradeNumber.Constant(1)
+    let ok = true
+    if p.peek_kind()? is .Object {
+        p.enter_object()?
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(key) = key_opt else { break }
+            if xb_data.key_eq(key, "id") {
+                item = tr_norm_id(p.read_str()?)
+            } else if xb_data.key_eq(key, "count") {
+                count = tr_read_number(mut p)?
+            } else {
+                p.skip_value()?
+            }
+        }
+    } else {
+        p.skip_value()?
+        ok = false
+    }
+    (xb_mobs.TradeCostDef { item, count }, ok)
+}
+
+priv fn tr_read_gives(mut p: std.json.Pull) -> (str, i32) fails { std.json.Bad } {
+    let item = "minecraft:air"
+    let count = 1
+    if p.peek_kind()? is .Object {
+        p.enter_object()?
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(key) = key_opt else { break }
+            if xb_data.key_eq(key, "id") {
+                item = tr_norm_id(p.read_str()?)
+            } else if xb_data.key_eq(key, "count") {
+                let tn = tr_read_number(mut p)?
+                count = tn.sample(mut xb_rng.RandomSource.legacy(0i64))
+            } else {
+                p.skip_value()?
+            }
+        }
+    } else {
+        p.skip_value()?
+    }
+    (item, count)
+}
+
+priv fn tr_read_filter(
+    mut p: std.json.Pull,
+) -> (Vec<str>, bool, bool) fails { std.json.Bad } {
+    let items: Vec<str> = []
+    let stored = false
+    let dyed = false
+    if p.peek_kind()? is .Object {
+        p.enter_object()?
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(key) = key_opt else { break }
+            if xb_data.key_eq(key, "items") {
+                let ik = p.peek_kind()?
+                if ik is .Str {
+                    items.push(tr_norm_id(p.read_str()?))
+                } else if ik is .Array {
+                    p.enter_array()?
+                    loop {
+                        let ek = p.next_elem_kind()?
+                        if ek.is_none() { break }
+                        if ek is .Some(.Str) {
+                            items.push(tr_norm_id(p.read_str()?))
+                        } else {
+                            p.skip_value()?
+                        }
+                    }
+                } else {
+                    p.skip_value()?
+                }
+            } else if xb_data.key_eq(key, "predicates") {
+                if p.peek_kind()? is .Object {
+                    p.enter_object()?
+                    loop {
+                        let pk_opt = p.next_field_key()?
+                        let .Some(pk) = pk_opt else { break }
+                        if xb_data.key_eq(pk, "minecraft:stored_enchantments") {
+                            stored = true
+                        } else if xb_data.key_eq(pk, "minecraft:dyed_color") {
+                            dyed = true
+                        }
+                        p.skip_value()?
+                    }
+                } else {
+                    p.skip_value()?
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+    } else {
+        p.skip_value()?
+    }
+    (items, stored, dyed)
+}
+
+priv fn tr_read_modifier(mut p: std.json.Pull) -> xb_mobs.TradeModifier fails { std.json.Bad } {
+    let k0 = p.peek_kind()?
+    if !(k0 is .Object) {
+        p.skip_value()?
+        return .Ignore
+    }
+    p.enter_object()?
+    let mtype = ""
+    let options = ""
+    let only_compat = true
+    let include_cost = false
+    let lvl_min = 1i32
+    let lvl_max = 1i32
+    let num_dyes = xb_mobs.TradeNumber.Constant(1)
+    let potion_id = ""
+    let decoration = ""
+    let filter_items: Vec<str> = []
+    let req_stored = false
+    let req_dyed = false
+    let fail_discard = false
+    let stew: Vec<(str, i32)> = []
+    loop {
+        let key_opt = p.next_field_key()?
+        let .Some(key) = key_opt else { break }
+        if xb_data.key_eq(key, "type") {
+            mtype = p.read_str()?
+        } else if xb_data.key_eq(key, "options") {
+            options = p.read_str()?
+        } else if xb_data.key_eq(key, "only_compatible") {
+            only_compat = p.read_bool()?
+        } else if xb_data.key_eq(key, "include_additional_cost_component") {
+            include_cost = p.read_bool()?
+        } else if xb_data.key_eq(key, "levels") {
+            let lk = p.peek_kind()?
+            if lk is .Object {
+                p.enter_object()?
+                loop {
+                    let lkey_opt = p.next_field_key()?
+                    let .Some(lkey) = lkey_opt else { break }
+                    if xb_data.key_eq(lkey, "min") {
+                        lvl_min = p.read_f64()?.floor().to_i32()
+                    } else if xb_data.key_eq(lkey, "max") {
+                        lvl_max = p.read_f64()?.floor().to_i32()
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            } else if lk is .Number {
+                lvl_min = p.read_f64()?.floor().to_i32()
+                lvl_max = lvl_min
+            } else {
+                p.skip_value()?
+            }
+        } else if xb_data.key_eq(key, "number_of_dyes") {
+            num_dyes = tr_read_number(mut p)?
+        } else if xb_data.key_eq(key, "id") {
+            potion_id = p.read_str()?
+        } else if xb_data.key_eq(key, "decoration") {
+            decoration = p.read_str()?
+        } else if xb_data.key_eq(key, "item_filter") {
+            let (fi, st, dy) = tr_read_filter(mut p)?
+            for j in 0..fi.len() { filter_items.push(fi[j].clone()) }
+            if st { req_stored = true }
+            if dy { req_dyed = true }
+        } else if xb_data.key_eq(key, "on_fail") {
+            let fk = p.peek_kind()?
+            if fk is .Object {
+                p.enter_object()?
+                loop {
+                    let fkey_opt = p.next_field_key()?
+                    let .Some(fkey) = fkey_opt else { break }
+                    if xb_data.key_eq(fkey, "type") {
+                        let ft = p.read_str()?
+                        if tr_norm_id(ft) == "minecraft:discard" {
+                            fail_discard = true
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else if xb_data.key_eq(key, "effects") {
+            let ek = p.peek_kind()?
+            if ek is .Array {
+                p.enter_array()?
+                loop {
+                    let eek = p.next_elem_kind()?
+                    if eek.is_none() { break }
+                    if eek is .Some(.Object) {
+                        p.enter_object()?
+                        let ety = ""
+                        let dur = 1i32
+                        loop {
+                            let ekey_opt = p.next_field_key()?
+                            let .Some(ekey) = ekey_opt else { break }
+                            if xb_data.key_eq(ekey, "type") {
+                                ety = p.read_str()?
+                            } else if xb_data.key_eq(ekey, "duration") {
+                                dur = p.read_f64()?.floor().to_i32()
+                            } else {
+                                p.skip_value()?
+                            }
+                        }
+                        stew.push((tr_norm_id(ety), dur))
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    let norm = tr_norm_id(mtype)
+    if norm == "minecraft:discard" {
+        return .Discard
+    }
+    if norm == "minecraft:filtered" {
+        return .Filtered {
+            items: move filter_items,
+            require_stored_enchantments: req_stored,
+            require_dyed_color: req_dyed,
+            discard_on_fail: fail_discard,
+        }
+    }
+    if norm == "minecraft:enchant_randomly" {
+        return .EnchantRandomly {
+            options: options.clone(),
+            only_compatible: only_compat,
+            include_additional_cost: include_cost,
+        }
+    }
+    if norm == "minecraft:enchant_with_levels" {
+        return .EnchantWithLevels {
+            min_level: lvl_min,
+            max_level: lvl_max,
+            options: options.clone(),
+            include_additional_cost: include_cost,
+        }
+    }
+    if norm == "minecraft:set_random_dyes" {
+        return .SetRandomDyes { number_of_dyes: num_dyes }
+    }
+    if norm == "minecraft:set_random_potion" {
+        return .SetRandomPotion { options: options.clone() }
+    }
+    if norm == "minecraft:set_potion" {
+        return .SetPotion { id: tr_norm_id(potion_id) }
+    }
+    if norm == "minecraft:set_stew_effect" {
+        return .SetStewEffect { effects: move stew }
+    }
+    if norm == "minecraft:exploration_map" {
+        return .ExplorationMap { decoration }
+    }
+    .Ignore
+}
+
+priv fn tr_read_modifiers(
+    mut p: std.json.Pull,
+    mut out: Vec<xb_mobs.TradeModifier>,
+) fails { std.json.Bad } {
+    let k = p.peek_kind()?
+    if k is .Array {
+        p.enter_array()?
+        loop {
+            let ek = p.next_elem_kind()?
+            if ek.is_none() { break }
+            out.push(tr_read_modifier(mut p)?)
+        }
+    } else if k is .Object {
+        out.push(tr_read_modifier(mut p)?)
+    } else {
+        p.skip_value()?
+    }
+}
+
+priv fn tr_read_variants(mut p: std.json.Pull) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    // merchant_predicate: {type:"entity_properties", predicate:{"minecraft:predicates":{"minecraft:villager/variant":[...]}}}
+    if p.peek_kind()? is .Object {
+        p.enter_object()?
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(key) = key_opt else { break }
+            if xb_data.key_eq(key, "predicate") {
+                if p.peek_kind()? is .Object {
+                    p.enter_object()?
+                    loop {
+                        let pk_opt = p.next_field_key()?
+                        let .Some(pk) = pk_opt else { break }
+                        if xb_data.key_eq(pk, "minecraft:predicates") {
+                            if p.peek_kind()? is .Object {
+                                p.enter_object()?
+                                loop {
+                                    let qk_opt = p.next_field_key()?
+                                    let .Some(qk) = qk_opt else { break }
+                                    if xb_data.key_eq(qk, "minecraft:villager/variant") {
+                                        let vk = p.peek_kind()?
+                                        if vk is .Str {
+                                            out.push(tr_norm_id(p.read_str()?))
+                                        } else if vk is .Array {
+                                            p.enter_array()?
+                                            loop {
+                                                let ek = p.next_elem_kind()?
+                                                if ek.is_none() { break }
+                                                if ek is .Some(.Str) {
+                                                    out.push(tr_norm_id(p.read_str()?))
+                                                } else {
+                                                    p.skip_value()?
+                                                }
+                                            }
+                                        } else {
+                                            p.skip_value()?
+                                        }
+                                    } else {
+                                        p.skip_value()?
+                                    }
+                                }
+                            } else {
+                                p.skip_value()?
+                            }
+                        } else {
+                            p.skip_value()?
+                        }
+                    }
+                } else {
+                    p.skip_value()?
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+    } else {
+        p.skip_value()?
+    }
+    move out
+}
+
+priv fn tr_parse_trade_file(
+    id: str,
+    group: str,
+    level: u8,
+    bytes: [u8],
+) -> Option<xb_mobs.TradeDef> {
+    let p = std.json.Pull.new(bytes)
+    let buyer = "minecraft:air"
+    let buy_count = xb_mobs.TradeNumber.Constant(1)
+    let has_add = false
+    let add_item = "minecraft:air"
+    let add_count = xb_mobs.TradeNumber.Constant(1)
+    let give_item = "minecraft:air"
+    let give_count = 1i32
+    let modifiers: Vec<xb_mobs.TradeModifier> = []
+    let max_uses = xb_mobs.TradeNumber.Constant(4)
+    let xp = xb_mobs.TradeNumber.Constant(1)
+    let rep = 0.0f32
+    let double_tag = ""
+    let variants: Vec<str> = []
+    let ok = try {
+        p.enter_object()?
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(key) = key_opt else { break }
+            if xb_data.key_eq(key, "wants") {
+                let (c, _) = tr_read_cost(mut p)?
+                buyer = c.item.clone()
+                buy_count = c.count
+            } else if xb_data.key_eq(key, "additional_wants") {
+                let (c, good) = tr_read_cost(mut p)?
+                if good {
+                    has_add = true
+                    add_item = c.item.clone()
+                    add_count = c.count
+                }
+            } else if xb_data.key_eq(key, "gives") {
+                let (gi, gc) = tr_read_gives(mut p)?
+                give_item = gi
+                give_count = gc
+            } else if xb_data.key_eq(key, "given_item_modifier")
+                || xb_data.key_eq(key, "given_item_modifiers") {
+                tr_read_modifiers(mut p, mut modifiers)?
+            } else if xb_data.key_eq(key, "max_uses") {
+                max_uses = tr_read_number(mut p)?
+            } else if xb_data.key_eq(key, "xp") {
+                xp = tr_read_number(mut p)?
+            } else if xb_data.key_eq(key, "reputation_discount") {
+                rep = tr_read_f32(mut p)?
+            } else if xb_data.key_eq(key, "double_trade_price_enchantments") {
+                double_tag = tr_strip_hash(p.read_str()?)
+            } else if xb_data.key_eq(key, "merchant_predicate") {
+                let vs = tr_read_variants(mut p)?
+                for vi in 0..vs.len() { variants.push(vs[vi].clone()) }
+            } else {
+                p.skip_value()?
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok {
+        return .None
+    }
+    .Some(xb_mobs.TradeDef {
+        id: id.clone(),
+        group: group.clone(),
+        level,
+        wants: xb_mobs.TradeCostDef { item: buyer, count: buy_count },
+        has_additional_wants: has_add,
+        additional_wants: xb_mobs.TradeCostDef { item: add_item, count: add_count },
+        gives_item: give_item,
+        gives_count: give_count,
+        modifiers,
+        max_uses,
+        xp,
+        reputation_discount: rep,
+        double_trade_price_tag: double_tag,
+        variants,
+    })
+}
+
+priv fn tr_parse_trade_set(id: str, group: str, level_name: str, bytes: [u8]) -> Option<xb_mobs.TradeSetDef> {
+    let p = std.json.Pull.new(bytes)
+    let amount = xb_mobs.TradeNumber.Constant(1)
+    let tag = ""
+    let allow_dupes = false
+    let ok = try {
+        p.enter_object()?
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(key) = key_opt else { break }
+            if xb_data.key_eq(key, "amount") {
+                amount = tr_read_number(mut p)?
+            } else if xb_data.key_eq(key, "trades") {
+                tag = tr_strip_hash(p.read_str()?)
+            } else if xb_data.key_eq(key, "allow_duplicates") {
+                allow_dupes = p.read_bool()?
+            } else {
+                p.skip_value()?
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok {
+        return .None
+    }
+    .Some(xb_mobs.TradeSetDef {
+        id: id.clone(),
+        group: group.clone(),
+        level_name: level_name.clone(),
+        amount,
+        tag,
+        allow_duplicates: allow_dupes,
+    })
+}
+
+priv fn tr_parse_tag_values(bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let p = std.json.Pull.new(bytes)
+    let _ = try {
+        p.enter_object()?
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(key) = key_opt else { break }
+            if xb_data.key_eq(key, "values") {
+                if p.peek_kind()? is .Array {
+                    p.enter_array()?
+                    loop {
+                        let ek = p.next_elem_kind()?
+                        if ek.is_none() { break }
+                        if ek is .Some(.Str) {
+                            out.push(p.read_str()?)
+                        } else {
+                            p.skip_value()?
+                        }
+                    }
+                } else {
+                    p.skip_value()?
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    out
+}
+
+priv fn tr_file_stem(name: str) -> str {
+    if name.ends_with(".json") {
+        name[0..(name.len() - 5u64)].clone()
+    } else {
+        name.clone()
+    }
+}
+
+/// Loads the full vanilla trade registry from `<root>/loot/{trades,trade_sets,trade_tags}`.
+pub fn trading_load_registry(root_dir: str) -> xb_mobs.TradeRegistry needs { std.sys.Fs } {
+    let reg = xb_mobs.TradeRegistry.new()
+    let loot_root = xb_data.join_path(root_dir, "loot")
+    // trades
+    let trades_root = xb_data.join_path(loot_root, "trades")
+    let groups: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(trades_root)? } catch { std.sys.IoError { .. } => [] }
+    for gi in 0..groups.len() {
+        let gname = groups[gi].name.clone()
+        if !(groups[gi].kind is .Dir) { continue }
+        let gdir = xb_data.join_path(trades_root, gname)
+        let subs: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(gdir)? } catch { std.sys.IoError { .. } => [] }
+        for si in 0..subs.len() {
+            let sname = subs[si].name.clone()
+            if subs[si].kind is .Dir {
+                let level = tr_parse_level(sname)
+                let ldir = xb_data.join_path(gdir, sname)
+                let files: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(ldir)? } catch { std.sys.IoError { .. } => [] }
+                for fi in 0..files.len() {
+                    let fname = files[fi].name.clone()
+                    if !fname.ends_with(".json") { continue }
+                    let stem = tr_file_stem(fname)
+                    let id = "minecraft:$gname/$sname/$stem"
+                    let full = xb_data.join_path(ldir, fname)
+                    let bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => continue }
+                    if tr_parse_trade_file(id, gname, level, bytes.view_of()) is .Some(td) {
+                        reg.trades.insert(id, move td)
+                    }
+                }
+            } else if sname.ends_with(".json") {
+                let stem = tr_file_stem(sname)
+                let id = "minecraft:$gname/$stem"
+                let full = xb_data.join_path(gdir, sname)
+                let bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => continue }
+                if tr_parse_trade_file(id, gname, 0u8, bytes.view_of()) is .Some(td) {
+                    reg.trades.insert(id, move td)
+                }
+            }
+        }
+    }
+    // trade_sets
+    let sets_root = xb_data.join_path(loot_root, "trade_sets")
+    let sgroups: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(sets_root)? } catch { std.sys.IoError { .. } => [] }
+    for gi in 0..sgroups.len() {
+        let gname = sgroups[gi].name.clone()
+        if !(sgroups[gi].kind is .Dir) { continue }
+        let gdir = xb_data.join_path(sets_root, gname)
+        let files: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(gdir)? } catch { std.sys.IoError { .. } => [] }
+        for fi in 0..files.len() {
+            let fname = files[fi].name.clone()
+            if !fname.ends_with(".json") { continue }
+            let stem = tr_file_stem(fname)
+            let id = "minecraft:$gname/$stem"
+            let full = xb_data.join_path(gdir, fname)
+            let bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => continue }
+            if tr_parse_trade_set(id, gname, stem, bytes.view_of()) is .Some(sd) {
+                reg.sets.insert(id, move sd)
+            }
+        }
+    }
+    // trade_tags
+    let tags_root = xb_data.join_path(loot_root, "trade_tags")
+    let tgroups: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(tags_root)? } catch { std.sys.IoError { .. } => [] }
+    for gi in 0..tgroups.len() {
+        let gname = tgroups[gi].name.clone()
+        if !(tgroups[gi].kind is .Dir) { continue }
+        let gdir = xb_data.join_path(tags_root, gname)
+        let files: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(gdir)? } catch { std.sys.IoError { .. } => [] }
+        for fi in 0..files.len() {
+            let fname = files[fi].name.clone()
+            if !fname.ends_with(".json") { continue }
+            let stem = tr_file_stem(fname)
+            let key = "minecraft:$gname/$stem"
+            let full = xb_data.join_path(gdir, fname)
+            let bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => continue }
+            let vals = tr_parse_tag_values(bytes.view_of())
+            reg.tags.insert(key, move vals)
+        }
+    }
+    reg
+}
+
+// ---------------------------------------------------------------------------
+// Offer generation
+// ---------------------------------------------------------------------------
+
+priv fn tr_expand_tag(reg: xb_mobs.TradeRegistry, tag_in: str, depth: u32, mut out: Vec<str>) {
+    if depth > 8u32 {
+        return
+    }
+    let tag = tr_norm_id(tag_in)
+    if reg.tags.get_view(tag) is .Some(vals) {
+        for i in 0..vals.len() {
+            let v = vals[i]
+            if v.starts_with("#") {
+                tr_expand_tag(reg, v[1..v.len()].clone(), depth + 1u32, mut out)
+            } else {
+                out.push(tr_norm_id(v))
+            }
+        }
+    }
+}
+
+priv fn tr_options_candidates(reg: xb_menu.EnchantmentRegistry, options: str) -> Vec<i32> {
+    let empty: Vec<str> = []
+    if options.is_empty() {
+        return reg.option_candidates(.None, empty.view_of())
+    }
+    if options.starts_with("#") {
+        return reg.option_candidates(.Some(tr_norm_id(options)), empty.view_of())
+    }
+    let names: Vec<str> = [tr_norm_id(options)]
+    reg.option_candidates(.None, names.view_of())
+}
+
+priv fn tr_book_stack(srv: ServerState) -> xb_menu.ItemStack {
+    if new_item_stack_by_name(srv, "minecraft:enchanted_book", 1u8) is .Some(st) {
+        return st
+    }
+    xb_menu.ItemStack.empty()
+}
+
+priv fn tr_apply_picks(
+    reg: xb_menu.EnchantmentRegistry,
+    mut stack: xb_menu.ItemStack,
+    picks: [xb_menu.EnchantPick],
+) {
+    for i in 0..picks.len() {
+        let p = picks[i]
+        if reg.name_of(p.id) is .Some(nm) {
+            let lv = if p.level < 1 { 1u8 } else if p.level > 255 { 255u8 } else { p.level.to_u8() }
+            xb_menu.upgrade_enchant(mut stack, nm, lv)
+        }
+    }
+}
+
+priv fn tr_apply_enchant_randomly(
+    srv: ServerState,
+    reg: xb_menu.EnchantmentRegistry,
+    move stack: xb_menu.ItemStack,
+    options: str,
+    only_compatible: bool,
+    include_cost: bool,
+    mut rng: xb_rng.RandomSource,
+) -> Option<(xb_menu.ItemStack, i32)> {
+    let target_name = item_name_by_id(srv, stack.item_id)
+    let is_book = target_name == "minecraft:book"
+    let check_compat = !is_book && only_compatible
+    let raw = tr_options_candidates(reg, options)
+    let cands: Vec<i32> = []
+    for i in 0..raw.len() {
+        let cid = raw[i]
+        if !check_compat || reg.def_supported_item(cid, stack.item_id) {
+            cands.push(cid)
+        }
+    }
+    if cands.is_empty() {
+        return .None
+    }
+    let pick_i = rng.next_int_bounded(cands.len().to_i32())
+    let ci = if pick_i < 0 { 0u64 } else { pick_i.to_u64() }
+    let cid = cands[ci]
+    let max_level = match reg.def_at(cid) {
+        .Some(d) => if d.max_level < 1 { 1 } else { d.max_level },
+        .None => 1,
+    }
+    let level = if max_level <= 1 { 1i32 } else { 1i32 + rng.next_int_bounded(max_level) }
+    if is_book {
+        stack = tr_book_stack(srv)
+    }
+    if reg.name_of(cid) is .Some(nm) {
+        let lv = if level < 1 { 1u8 } else if level > 255 { 255u8 } else { level.to_u8() }
+        xb_menu.upgrade_enchant(mut stack, nm, lv)
+    }
+    let extra = if include_cost {
+        2i32 + rng.next_int_bounded(5i32 + level * 10i32) + 3i32 * level
+    } else {
+        0i32
+    }
+    .Some((move stack, extra))
+}
+
+priv fn tr_apply_enchant_with_levels(
+    srv: ServerState,
+    reg: xb_menu.EnchantmentRegistry,
+    move stack: xb_menu.ItemStack,
+    min_level: i32,
+    max_level: i32,
+    options: str,
+    mut rng: xb_rng.RandomSource,
+) -> Option<(xb_menu.ItemStack, i32)> {
+    let cost = if max_level <= min_level {
+        min_level
+    } else {
+        min_level + rng.next_int_bounded(max_level - min_level + 1i32)
+    }
+    let target_name = item_name_by_id(srv, stack.item_id)
+    let is_book = target_name == "minecraft:book"
+    let cands = tr_options_candidates(reg, options)
+    let ench = reg.enchantability_of(stack.item_id)
+    let enchantability = if is_book && ench < 0 { 1i32 } else { ench }
+    let picks = xb_menu.select_enchantment(
+        reg,
+        mut rng,
+        enchantability,
+        stack.item_id,
+        is_book,
+        cost,
+        cands.view_of(),
+    )
+    if is_book {
+        stack = tr_book_stack(srv)
+    }
+    tr_apply_picks(reg, mut stack, picks.view_of())
+    .Some((move stack, if cost > 0 { cost } else { 0i32 }))
+}
+
+priv fn tr_build_offer(
+    srv: ServerState,
+    trade_id: str,
+    variant: str,
+    mut rng: xb_rng.RandomSource,
+) -> Option<xb_mobs.MerchantOffer> {
+    let trade_opt = srv.stage7.trade_registry.trades.get_view(trade_id)
+    let .Some(trade) = trade_opt else { return .None }
+    if !trade.variants.is_empty() {
+        let vnorm = tr_norm_id(variant)
+        let allowed = false
+        for i in 0..trade.variants.len() {
+            if trade.variants[i] == vnorm || trade.variants[i] == variant {
+                allowed = true
+                break
+            }
+        }
+        if !allowed {
+            return .None
+        }
+    }
+    let reg = srv.stage7.loot_reg.enchantments
+    let gives_name = trade.gives_item.clone()
+    let gives_count = if trade.gives_count < 1 { 1i32 } else { trade.gives_count }
+    let .Some(start_stack) = new_item_stack_by_name(srv, gives_name, if gives_count > 255 { 255u8 } else { gives_count.to_u8() }) else {
+        return .None
+    }
+    let stack = start_stack
+    let additional_cost: i32 = 0i32
+    for mi in 0..trade.modifiers.len() {
+        let .Some(m) = trade.modifiers.get_view(mi) else { continue }
+        match m {
+            .Discard => return .None,
+            .Filtered { items, require_stored_enchantments, require_dyed_color, discard_on_fail } => {
+                let sname = item_name_by_id(srv, stack.item_id)
+                let item_ok = if items.is_empty() {
+                    true
+                } else {
+                    let found = false
+                    for ii in 0..items.len() {
+                        if items[ii] == sname {
+                            found = true
+                            break
+                        }
+                    }
+                    found
+                }
+                let stored_ok = !require_stored_enchantments
+                    || !stack.enchants.is_empty()
+                    || stack.components.contains("minecraft:stored_enchantments")
+                let dyed_ok = !require_dyed_color || stack.components.contains("minecraft:dyed_color")
+                if !(item_ok && stored_ok && dyed_ok) {
+                    if discard_on_fail {
+                        return .None
+                    }
+                }
+            },
+            .EnchantRandomly { options, only_compatible, include_additional_cost } => {
+                if tr_apply_enchant_randomly(srv, reg, move xb_menu.clone_stack(stack), options.clone(), only_compatible, include_additional_cost, mut rng) is .Some(res) {
+                    let (new_stack, extra) = res
+                    if new_stack.item_id == 0u32 || xb_menu.is_empty(new_stack) {
+                        return .None
+                    }
+                    stack = new_stack
+                    if include_additional_cost {
+                        additional_cost = extra
+                    }
+                } else {
+                    return .None
+                }
+            },
+            .EnchantWithLevels { min_level, max_level, options, include_additional_cost } => {
+                if tr_apply_enchant_with_levels(srv, reg, move xb_menu.clone_stack(stack), min_level, max_level, options.clone(), mut rng) is .Some(res) {
+                    let (new_stack, cost) = res
+                    if new_stack.item_id == 0u32 || xb_menu.is_empty(new_stack) {
+                        return .None
+                    }
+                    stack = new_stack
+                    if include_additional_cost {
+                        additional_cost = cost
+                    }
+                } else {
+                    return .None
+                }
+            },
+            .SetRandomDyes { number_of_dyes } => {
+                let rolls = number_of_dyes.sample(mut rng)
+                if rolls > 0 {
+                    let rgb = 0xFFFFFFi32
+                    let idx = rng.next_int_bounded(16)
+                    let ci = if idx < 0 { 0u64 } else { idx.to_u64() }
+                    let colors: [i32; 16] = [
+                        0xF9FFFEi32, 0xF9801Di32, 0xC74EBDi32, 0x3AB3DAi32,
+                        0xFED83Di32, 0x80C71Fi32, 0xF38BAAi32, 0x474F52i32,
+                        0x9D9D97i32, 0x169C9Ci32, 0x8932B8i32, 0x3C44AAi32,
+                        0x835432i32, 0x5E7C16i32, 0xB02E26i32, 0x1D1D21i32,
+                    ]
+                    stack.components.put_int("minecraft:dyed_color", colors[ci])
+                    let _ = rgb
+                }
+            },
+            .SetRandomPotion { options } => {
+                let _ = options
+                let pid = 1i32 + rng.next_int_bounded(15)
+                stack.potion_id = if pid < 1 { 1u8 } else if pid > 255 { 255u8 } else { pid.to_u8() }
+            },
+            .SetPotion { id } => {
+                stack.potion_id = s7_potion_id_from_name(id.clone())
+            },
+            .SetStewEffect { effects } => {
+                let _ = effects
+            },
+            .ExplorationMap { decoration } => {
+                let _ = decoration
+            },
+            .Ignore => {},
+        }
+    }
+    // double_trade_price_enchantments: double additional cost when any stored
+    // enchantment is in the configured enchantment tag.
+    let add_cost = additional_cost
+    if !trade.double_trade_price_tag.is_empty() && !stack.enchants.is_empty() {
+        let tag_key = tr_norm_id(trade.double_trade_price_tag)
+        if reg.tag_ids.get_view(tag_key) is .Some(ids) {
+            let matched = false
+            for ei in 0..stack.enchants.len() {
+                if stack.enchants.get_view(ei) is .Some(enc) {
+                    if reg.id_of(enc.name) is .Some(eid) {
+                        for ti in 0..ids.len() {
+                            if ids[ti] == eid {
+                                matched = true
+                                break
+                            }
+                        }
+                    }
+                }
+                if matched { break }
+            }
+            if matched {
+                add_cost = add_cost * 2i32
+            }
+        }
+    }
+    let base_wants = trade.wants.count.sample(mut rng)
+    let wants_count = base_wants + add_cost
+    if wants_count < 1i32 {
+        return .None
+    }
+    let wants_clamped = if wants_count > 64i32 { 64i32 } else { wants_count }
+    let add_item = trade.additional_wants.item.clone()
+    let add_count = if trade.has_additional_wants {
+        let c = trade.additional_wants.count.sample(mut rng)
+        if c < 1i32 { return .None }
+        if c > 64i32 { 64i32 } else { c }
+    } else {
+        0i32
+    }
+    let max_uses = trade.max_uses.sample(mut rng)
+    let max_uses_u = if max_uses < 1i32 { 1u32 } else { max_uses.to_u32() }
+    let xp_s = trade.xp.sample(mut rng)
+    let xp_u = if xp_s < 0i32 { 0u32 } else { xp_s.to_u32() }
+    let sell_name = item_name_by_id(srv, stack.item_id)
+    let sell_count = stack.count.to_i32()
+    let buy_a_name = trade.wants.item.clone()
+    .Some(xb_mobs.MerchantOffer {
+        buy_a_item: buy_a_name,
+        buy_a_count: wants_clamped,
+        buy_b_item: add_item,
+        buy_b_count: add_count,
+        sell_item: sell_name,
+        sell_count,
+        sell_stack: xb_menu.clone_stack(stack),
+        uses: 0u32,
+        max_uses: max_uses_u,
+        xp: xp_u,
+        price_multiplier: trade.reputation_discount,
+        demand: 0i32,
+        special_price_diff: 0i32,
+        reward_exp: true,
+    })
+}
+
+priv fn tr_generate_from_set(
+    srv: ServerState,
+    set_name: str,
+    variant: str,
+    mut rng: xb_rng.RandomSource,
+) -> Vec<xb_mobs.MerchantOffer> {
+    let offers: Vec<xb_mobs.MerchantOffer> = []
+    let set_opt = srv.stage7.trade_registry.sets.get_view(set_name)
+    let .Some(set) = set_opt else { return move offers }
+    let members: Vec<str> = []
+    tr_expand_tag(srv.stage7.trade_registry, set.tag.clone(), 0u32, mut members)
+    if members.is_empty() {
+        return move offers
+    }
+    let amount = set.amount.sample(mut rng)
+    if amount <= 0 {
+        return move offers
+    }
+    let want = amount.to_u64()
+    let allow_dupes = set.allow_duplicates
+    let left: Vec<str> = []
+    for i in 0..members.len() { left.push(members[i].clone()) }
+    let found: u64 = 0u64
+    let guard: u64 = 0u64
+    while found < want && guard < 4096u64 {
+        let pool_len = if allow_dupes { members.len() } else { left.len() }
+        if pool_len == 0u64 {
+            break
+        }
+        let pick_i = rng.next_int_bounded(pool_len.to_i32())
+        let pi = if pick_i < 0 { 0u64 } else { pick_i.to_u64() }
+        let trade_name = if allow_dupes { members[pi].clone() } else { left[pi].clone() }
+        if !allow_dupes {
+            let next: Vec<str> = []
+            for j in 0..left.len() {
+                if j != pi { next.push(left[j].clone()) }
+            }
+            left.clear()
+            for j in 0..next.len() { left.push(next[j].clone()) }
+        }
+        if tr_build_offer(srv, trade_name, variant, mut rng) is .Some(offer) {
+            offers.push(move offer)
+            found += 1u64
+        }
+    }
+    move offers
+}
+
+/// Generates offers for a villager profession at `level`.
+pub fn trading_generate_level_offers(
+    srv: ServerState,
+    profession: xb_mobs.VillagerProfession,
+    level: u8,
+    variant: str,
+    mut rng: xb_rng.RandomSource,
+) -> Vec<xb_mobs.MerchantOffer> {
+    if profession == .None || profession == .Nitwit || level == 0u8 {
+        return []
+    }
+    let folder = profession.folder_name()
+    let lvl = if level > 5u8 { 5u8 } else { level }
+    let set_name = "minecraft:$folder/level_$lvl"
+    tr_generate_from_set(srv, set_name, variant, mut rng)
+}
+
+/// Generates a wandering trader's full offer list (buying + common + uncommon).
+pub fn trading_generate_wandering_offers(
+    srv: ServerState,
+    mut rng: xb_rng.RandomSource,
+) -> Vec<xb_mobs.MerchantOffer> {
+    let out: Vec<xb_mobs.MerchantOffer> = []
+    let sets: [str; 3] = [
+        "minecraft:wandering_trader/buying",
+        "minecraft:wandering_trader/common",
+        "minecraft:wandering_trader/uncommon",
+    ]
+    for i in 0..3u64 {
+        let part = tr_generate_from_set(srv, sets[i], "minecraft:plains", mut rng)
+        for j in 0..part.len() {
+            out.push(xb_mobs.MerchantOffer.clone_offer(part[j]))
+        }
+    }
+    move out
+}
+
+pub fn trading_seed_rng(mut srv: ServerState) -> xb_rng.RandomSource {
+    let seed = srv.stage8.rng.next_long()
+    xb_rng.RandomSource.legacy(seed)
+}
+
+/// Ensures the villager/trader entity has offers; returns the profession and
+/// variant string (used by the offers packet).
+pub fn trading_ensure_offers(mut srv: ServerState, ueid: u32) -> bool {
+    let kind_opt = srv.stage8.mobs.kind_of(ueid)
+    let .Some(kind) = kind_opt else { return false }
+    if kind == .WanderingTrader {
+        if srv.stage8.mobs.villagers.get_view(ueid) is .Some(vd) && !vd.offers.is_empty() {
+            return true
+        }
+        let rng0 = trading_seed_rng(mut srv)
+        let offers = trading_generate_wandering_offers(srv, mut rng0)
+        let vd = xb_mobs.VillagerData.new(.None)
+        vd.offers = move offers
+        srv.stage8.mobs.villagers.insert(ueid, move vd)
+        return true
+    }
+    if kind != .Villager {
+        return false
+    }
+    let vd_opt = srv.stage8.mobs.villagers.remove(ueid)
+    let vd = match vd_opt {
+        .Some(v) => v,
+        .None => xb_mobs.VillagerData.new(.None),
+    }
+    if !vd.offers.is_empty() || vd.profession == .None || vd.profession == .Nitwit {
+        let has = !vd.offers.is_empty()
+        srv.stage8.mobs.villagers.insert(ueid, move vd)
+        return has
+    }
+    let variant = tr_villager_variant(srv, ueid)
+    let lvl = if vd.level == 0u8 { 1u8 } else { vd.level }
+    let rng0 = trading_seed_rng(mut srv)
+    vd.offers = trading_generate_level_offers(srv, vd.profession, lvl, variant, mut rng0)
+    srv.stage8.mobs.villagers.insert(ueid, move vd)
+    true
+}
+
+priv fn tr_villager_variant(srv: ServerState, ueid: u32) -> str {
+    if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(extra) {
+        if extra.get_compound("VillagerData") is .Some(vc) {
+            if vc.get_str("type") is .Some(t) {
+                return tr_norm_id(t)
+            }
+        }
+    }
+    "minecraft:plains"
+}
+
+// ---------------------------------------------------------------------------
+// Merchant menu
+// ---------------------------------------------------------------------------
+
+priv fn tr_item_id(srv: ServerState, raw_name: str) -> i32 {
+    let name = tr_norm_id(raw_name)
+    match srv.item_registry {
+        .Some(reg) => match reg.id_by_name(name) {
+            .Some(id) => id.cast_signed(),
+            .None => 0i32,
+        },
+        .None => 0i32,
+    }
+}
+
+priv fn trading_offer_gossip(vd: xb_mobs.VillagerData, s: Session) -> i32 {
+    xb_mobs.villager_trade_reputation(vd, s.uuid.to_dashed_str())
+}
+
+priv fn trading_special_diff(vd: xb_mobs.VillagerData, s: Session, offer: xb_mobs.MerchantOffer) -> i32 {
+    let base = offer.buy_a_count
+    let gossip = trading_offer_gossip(vd, s)
+    let rep = (gossip.to_f32() * offer.price_multiplier).floor().to_i32()
+    let hero = match xb_player.amplifier_of(s.vitals.effects, .HeroOfTheVillage) {
+        .Some(amp) => (base.to_f32() * (0.3f32 + 0.0625f32 * amp.to_f32())).floor().to_i32(),
+        .None => 0i32,
+    }
+    offer.special_price_diff - rep - hero
+}
+
+priv fn trading_effective_a(
+    vd: xb_mobs.VillagerData,
+    s: Session,
+    offer: xb_mobs.MerchantOffer,
+) -> i32 {
+    let base = offer.buy_a_count
+    let demand_floor = (base.wrapping_mul(offer.demand).to_f32() * offer.price_multiplier).floor().to_i32()
+    let demand = if demand_floor > 0 { demand_floor } else { 0i32 }
+    let gossip = trading_offer_gossip(vd, s)
+    let rep = (gossip.to_f32() * offer.price_multiplier).floor().to_i32()
+    let hero = match xb_player.amplifier_of(s.vitals.effects, .HeroOfTheVillage) {
+        .Some(amp) => (base.to_f32() * (0.3f32 + 0.0625f32 * amp.to_f32())).floor().to_i32(),
+        .None => 0i32,
+    }
+    let adjusted = base + demand - rep - hero + offer.special_price_diff
+    xb_math.clamp_i32(adjusted, 1, 64)
+}
+
+priv fn trading_offer_result_stack(srv: ServerState, offer: xb_mobs.MerchantOffer) -> xb_menu.ItemStack {
+    if !xb_menu.is_empty(offer.sell_stack) {
+        return xb_menu.clone_stack(offer.sell_stack)
+    }
+    let cnt = if offer.sell_count < 1 { 1i32 } else if offer.sell_count > 255 { 255i32 } else { offer.sell_count }
+    if new_item_stack_by_name(srv, offer.sell_item, cnt.to_u8()) is .Some(st) {
+        return st
+    }
+    xb_menu.ItemStack.empty()
+}
+
+priv fn trading_payment_ok(
+    srv: ServerState,
+    s: Session,
+    ms: xb_menu.MerchantSession,
+    vd: xb_mobs.VillagerData,
+) -> bool {
+    if ms.offer_index < 0 || ms.offer_index.to_u64() >= vd.offers.len() {
+        return false
+    }
+    let oi = ms.offer_index.to_u64()
+    let offer = vd.offers[oi]
+    if offer.is_disabled() {
+        return false
+    }
+    if xb_menu.is_empty(ms.payment_a) {
+        return false
+    }
+    let cost_a = trading_effective_a(vd, s, offer)
+    if item_name_by_id(srv, ms.payment_a.item_id) != offer.buy_a_item {
+        return false
+    }
+    if ms.payment_a.count.to_i32() < cost_a {
+        return false
+    }
+    if offer.buy_b_count > 0i32 && !offer.buy_b_item.is_empty() {
+        if xb_menu.is_empty(ms.payment_b) {
+            return false
+        }
+        if item_name_by_id(srv, ms.payment_b.item_id) != offer.buy_b_item {
+            return false
+        }
+        if ms.payment_b.count.to_i32() < offer.buy_b_count {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trading_recompute_result(
+    srv: ServerState,
+    s: Session,
+    mut ms: xb_menu.MerchantSession,
+    vd: xb_mobs.VillagerData,
+) {
+    xb_menu.clear_stack(mut ms.result)
+    if trading_payment_ok(srv, s, ms, vd) {
+        let oi = ms.offer_index.to_u64()
+        let offer = vd.offers[oi]
+        ms.result = trading_offer_result_stack(srv, offer)
+    }
+}
+
+priv fn trading_send_content(
+    mut srv: ServerState,
+    s: Session,
+    ms: xb_menu.MerchantSession,
+) needs { xb_net.NetTransport } {
+    let items: Vec<xb_proto.WireItemStack> = Vec.with_capacity(39u64)
+    items.push(to_wire_item_stack(srv, ms.payment_a))
+    items.push(to_wire_item_stack(srv, ms.payment_b))
+    items.push(to_wire_item_stack(srv, ms.result))
+    for i in 0..36u64 {
+        items.push(to_wire_item_stack(srv, s.inventory.slots[9u64 + i]))
+    }
+    let carried = to_wire_item_stack(srv, s.inventory.cursor)
+    srv.writer.clear()
+    xb_proto.ContainerSetContent {
+        container_id: s.open_container_id,
+        state_id: s.inventory.state_id,
+        items: move items,
+        carried,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_CONTAINER_SET_CONTENT)
+}
+
+pub fn trading_resend_content(mut srv: ServerState, s: Session) -> bool needs { xb_net.NetTransport } {
+    if srv.merchant_sessions.get_view(s.conn_id.raw) is .Some(ms) {
+        trading_send_content(mut srv, s, ms)
+        return true
+    }
+    false
+}
+
+priv fn trading_send_offers(
+    mut srv: ServerState,
+    s: Session,
+    ms: xb_menu.MerchantSession,
+    vd: xb_mobs.VillagerData,
+    is_wandering: bool,
+) needs { xb_net.NetTransport } {
+    let wires: Vec<xb_proto.MerchantOfferWire> = Vec.with_capacity(vd.offers.len())
+    for i in 0..vd.offers.len() {
+        let offer = vd.offers[i]
+        let cost_a = xb_proto.MerchantCostWire {
+            item_id: tr_item_id(srv, offer.buy_a_item),
+            count: offer.buy_a_count,
+        }
+        let cost_b_opt: Option<xb_proto.MerchantCostWire> = if offer.buy_b_count > 0i32 && !offer.buy_b_item.is_empty() {
+            .Some(xb_proto.MerchantCostWire {
+                item_id: tr_item_id(srv, offer.buy_b_item),
+                count: offer.buy_b_count,
+            })
+        } else {
+            .None
+        }
+        let res_stack = trading_offer_result_stack(srv, offer)
+        let special = trading_special_diff(vd, s, offer)
+        wires.push(xb_proto.MerchantOfferWire {
+            cost_a,
+            cost_b: cost_b_opt,
+            result: to_wire_item_stack(srv, res_stack),
+            uses: offer.uses.to_i32(),
+            max_uses: offer.max_uses.to_i32(),
+            xp: offer.xp.to_i32(),
+            special_price_diff: special,
+            price_multiplier: offer.price_multiplier,
+            demand: offer.demand,
+        })
+    }
+    srv.writer.clear()
+    xb_proto.MerchantOffersPacket {
+        container_id: s.open_container_id,
+        offers: move wires,
+        villager_level: if is_wandering { 0i32 } else { vd.level.to_i32() },
+        villager_xp: if is_wandering { 0i32 } else { vd.xp.to_i32() },
+        show_progress: !is_wandering,
+        can_restock: !is_wandering,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_MERCHANT_OFFERS)
+}
+
+priv fn trading_shake_head(
+    mut srv: ServerState,
+    ueid: u32,
+    x: f64,
+    z: f64,
+) needs { xb_net.NetTransport } {
+    let b = xb_proto.EntityDataBuilder.new()
+    b.push_varint(18u8, 1i32)
+    let meta = b.finish(ueid.cast_signed())
+    srv.writer.clear()
+    meta.encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, ueid.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_DATA)
+}
+
+priv fn tr_villager_is_baby(srv: ServerState, ueid: u32) -> bool {
+    if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(extra) {
+        if extra.get_bool("IsBaby") is .Some(b) && b {
+            return true
+        }
+    }
+    if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        let v = srv.stage8.mobs.hot.view_of()
+        if row < v.age_ticks.len() && v.age_ticks[row] < 0i32 {
+            return true
+        }
+    }
+    false
+}
+
+/// Opens the merchant menu for `s` (session already removed from `srv.sessions`).
+pub fn trading_open_villager(
+    mut srv: ServerState,
+    mut s: Session,
+    entity_id: i32,
+) -> bool needs { xb_net.NetTransport } {
+    if entity_id <= 0 {
+        return false
+    }
+    let ueid = entity_id.cast_unsigned()
+    let kind_opt = srv.stage8.mobs.kind_of(ueid)
+    let .Some(kind) = kind_opt else { return false }
+    if kind != .Villager && kind != .WanderingTrader {
+        return false
+    }
+    let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(ueid) else { return false }
+    let alive = match srv.stage8.mobs.row_of(ueid) {
+        .Some(row) => if row < srv.stage8.mobs.hot.len() { srv.stage8.mobs.hot.view_of().alive[row] } else { false },
+        .None => false,
+    }
+    if !alive {
+        return false
+    }
+    if kind == .Villager && tr_villager_is_baby(srv, ueid) {
+        broadcast_sound(mut srv, "minecraft:entity.villager.no", xb_proto.SOUND_SRC_NEUTRAL, mx, my + 0.8, mz, 1.0f32, 1.0f32, .None)
+        trading_shake_head(mut srv, ueid, mx, mz)
+        return true
+    }
+    if !trading_ensure_offers(mut srv, ueid) {
+        if kind != .WanderingTrader {
+            award_custom_holder(mut srv, s.name.clone(), "minecraft:talked_to_villager")
+        }
+        let snd = if kind == .WanderingTrader { "minecraft:entity.wandering_trader.no" } else { "minecraft:entity.villager.no" }
+        broadcast_sound(mut srv, snd, xb_proto.SOUND_SRC_NEUTRAL, mx, my + 0.8, mz, 1.0f32, 1.0f32, .None)
+        if kind == .Villager {
+            trading_shake_head(mut srv, ueid, mx, mz)
+        }
+        return true
+    }
+    if s.open_container_id != 0 {
+        wi_close_open_container(mut srv, mut s, true)
+    }
+    let use_cid = menu_next_container_id(mut s)
+    s.open_container_id = use_cid
+    s.open_container_content_hash = 0u64
+    s.open_container_content_state_id = 0
+    s.open_container_content_revision = 0u64
+    s.open_container_kind = OPEN_CONT_TRADING
+    s.open_container_pos = entity_id.to_i64()
+    let ms = xb_menu.MerchantSession.new(entity_id)
+    let vd_opt = srv.stage8.mobs.villagers.remove(ueid)
+    let .Some(vd) = vd_opt else {
+        s.open_container_id = 0
+        s.open_container_content_hash = 0u64
+    s.open_container_content_state_id = 0
+    s.open_container_content_revision = 0u64
+        s.open_container_kind = OPEN_CONT_NONE
+        return false
+    }
+    award_custom_holder(mut srv, s.name.clone(), "minecraft:talked_to_villager")
+    let title_key = if kind == .WanderingTrader {
+        "entity.minecraft.wandering_trader"
+    } else {
+        "entity.minecraft.villager.${vd.profession.folder_name()}"
+    }
+    let tdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+    game_event_dispatch(mut srv, tdim, GE_CONTAINER_OPEN, mx, my + 0.5, mz, s.entity_id)
+    let _ = menu_send_title_screen(mut srv, s.conn_id, use_cid, TR_MENU_MERCHANT, "", title_key)
+    trading_send_offers(mut srv, s, ms, vd, kind == .WanderingTrader)
+    trading_send_content(mut srv, s, ms)
+    srv.merchant_sessions.insert(s.conn_id.raw, move ms)
+    srv.stage8.mobs.villagers.insert(ueid, move vd)
+    true
+}
+
+pub fn trading_interact_villager(
+    mut srv: ServerState,
+    conn_raw: u64,
+    entity_id: i32,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return false }
+    if s.vitals.dead || s.vitals.gamemode == .Spectator {
+        srv.sessions.insert(conn_raw, move s)
+        return false
+    }
+    let handled = trading_open_villager(mut srv, mut s, entity_id)
+    srv.sessions.insert(conn_raw, move s)
+    handled
+}
+
+pub fn trading_select_trade(
+    mut srv: ServerState,
+    conn_raw: u64,
+    item_index: i32,
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if s.open_container_kind != OPEN_CONT_TRADING {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let .Some(ms) = srv.merchant_sessions.remove(conn_raw) else {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    ms.offer_index = item_index
+    let ueid = ms.entity_id.cast_unsigned()
+    let vd_opt = srv.stage8.mobs.villagers.remove(ueid)
+    if vd_opt is .Some(vd) {
+        trading_recompute_result(srv, s, mut ms, vd)
+        trading_send_content(mut srv, s, ms)
+        srv.stage8.mobs.villagers.insert(ueid, move vd)
+    }
+    srv.merchant_sessions.insert(conn_raw, move ms)
+    srv.sessions.insert(conn_raw, move s)
+}
+
+priv fn tr_take_payment(
+    mut ms: xb_menu.MerchantSession,
+    cost_a: i32,
+    cost_b: i32,
+) {
+    let rem_a = ms.payment_a.count.to_i32() - cost_a
+    if rem_a <= 0i32 {
+        xb_menu.clear_stack(mut ms.payment_a)
+    } else {
+        ms.payment_a.count = rem_a.to_u8()
+    }
+    if cost_b > 0i32 {
+        let rem_b = ms.payment_b.count.to_i32() - cost_b
+        if rem_b <= 0i32 {
+            xb_menu.clear_stack(mut ms.payment_b)
+        } else {
+            ms.payment_b.count = rem_b.to_u8()
+        }
+    }
+}
+
+pub fn trading_click(
+    mut srv: ServerState,
+    mut s: Session,
+    cc: xb_proto.ContainerClick,
+    mode: xb_menu.ClickMode,
+    is_creative: bool,
+) needs { xb_net.NetTransport } {
+    let conn_raw = s.conn_id.raw
+    let .Some(ms) = srv.merchant_sessions.remove(conn_raw) else {
+        let _ = wi_send_open_content(mut srv, mut s)
+        return
+    }
+    let ueid = ms.entity_id.cast_unsigned()
+    let vd_opt = srv.stage8.mobs.villagers.remove(ueid)
+    let .Some(vd) = vd_opt else {
+        let rem_a = std.mem.replace(mut ms.payment_a, xb_menu.ItemStack.empty())
+        if !xb_menu.is_empty(rem_a) {
+            let ov = xb_menu.give_item(mut s.inventory, move rem_a)
+            if !xb_menu.is_empty(ov) { wi_spawn_drop_from_player(mut srv, s, move ov) }
+        }
+        let rem_b = std.mem.replace(mut ms.payment_b, xb_menu.ItemStack.empty())
+        if !xb_menu.is_empty(rem_b) {
+            let ov = xb_menu.give_item(mut s.inventory, move rem_b)
+            if !xb_menu.is_empty(ov) { wi_spawn_drop_from_player(mut srv, s, move ov) }
+        }
+        return
+    }
+    ms.offer_index = if ms.offer_index < 0 && !vd.offers.is_empty() { 0i32 } else { ms.offer_index }
+    trading_recompute_result(srv, s, mut ms, vd)
+    let drops: Vec<xb_menu.GroundDrop> = []
+    let changed_offers = false
+    if cc.slot_num == 2i16 {
+        let can_do = match mode {
+            .Pickup => ms.offer_index >= 0i32,
+            .QuickMove => ms.offer_index >= 0i32,
+            _ => false,
+        }
+        if can_do && !xb_menu.is_empty(ms.result) {
+            let kind_opt = srv.stage8.mobs.kind_of(ueid)
+            let kind: xb_mobs.MobKind = match kind_opt { .Some(k) => k, .None => .Villager }
+            let mx: f64 = 0.0
+            let my: f64 = 0.0
+            let mz: f64 = 0.0
+            if srv.stage8.mobs.pos_of(ueid) is .Some(pos3) {
+                mx = pos3.0
+                my = pos3.1
+                mz = pos3.2
+            }
+            let loops: u64 = if mode == .QuickMove { 64u64 } else { 1u64 }
+            let done: u64 = 0u64
+            let cont = true
+            while done < loops && cont {
+                trading_recompute_result(srv, s, mut ms, vd)
+                if xb_menu.is_empty(ms.result) {
+                    break
+                }
+                let oi = ms.offer_index.to_u64()
+                if oi >= vd.offers.len() {
+                    break
+                }
+                let offer = vd.offers[oi]
+                if offer.is_disabled() {
+                    break
+                }
+                let offer_xp = offer.xp
+                let offer_reward = offer.reward_exp
+                let adv_res = xb_menu.clone_stack(ms.result)
+                let cost_a = trading_effective_a(vd, s, offer)
+                let cost_b = if offer.buy_b_count > 0i32 { offer.buy_b_count } else { 0i32 }
+                if mode == .Pickup {
+                    let res = xb_menu.clone_stack(ms.result)
+                    let can_fit = xb_menu.is_empty(s.inventory.cursor)
+                        || (xb_menu.can_stack_with(s.inventory.cursor, res)
+                            && s.inventory.cursor.count.to_u32() + res.count.to_u32() <= xb_menu.max_stack_size(s.inventory.cursor).to_u32())
+                    if !can_fit {
+                        break
+                    }
+                    if xb_menu.is_empty(s.inventory.cursor) {
+                        s.inventory.cursor = res
+                    } else {
+                        let n = res.count
+                        let _ = xb_menu.merge_stack_into(mut s.inventory.cursor, mut res, n)
+                    }
+                    tr_take_payment(mut ms, cost_a, cost_b)
+                } else {
+                    let res = xb_menu.clone_stack(ms.result)
+                    let rem = xb_menu.insert_stack_backwards(mut s.inventory, move res)
+                    if !xb_menu.is_empty(rem) {
+                        wi_spawn_drop_from_player(mut srv, s, move rem)
+                    }
+                    tr_take_payment(mut ms, cost_a, cost_b)
+                }
+                adv_on_villager_trade_session(mut srv, s, ms.entity_id, adv_res)
+                adv_on_inventory_changed_session(mut srv, s, -1i64)
+                // Update offer uses and villager xp/level.
+                let upd = xb_mobs.MerchantOffer {
+                    buy_a_item: offer.buy_a_item.clone(),
+                    buy_a_count: offer.buy_a_count,
+                    buy_b_item: offer.buy_b_item.clone(),
+                    buy_b_count: offer.buy_b_count,
+                    sell_item: offer.sell_item.clone(),
+                    sell_count: offer.sell_count,
+                    sell_stack: xb_menu.clone_stack(offer.sell_stack),
+                    uses: if offer.max_uses > 0u32 && offer.uses >= offer.max_uses { offer.uses } else { offer.uses + 1u32 },
+                    max_uses: offer.max_uses,
+                    xp: offer.xp,
+                    price_multiplier: offer.price_multiplier,
+                    demand: offer.demand,
+                    special_price_diff: offer.special_price_diff,
+                    reward_exp: offer.reward_exp,
+                }
+                vd.offers[oi] = move upd
+                let is_villager = kind == .Villager
+                let pop_xp = 0i32
+                if is_villager {
+                    pop_xp = 3i32 + srv.stage8.rng.next_int_bounded(4)
+                    vd.xp += offer_xp
+                    let new_lvl = xb_mobs.villager_level_for_xp(vd.xp)
+                    if new_lvl > vd.level && vd.level < xb_mobs.VILLAGER_MAX_LEVEL {
+                        let old_lvl = vd.level
+                        vd.level = if new_lvl > xb_mobs.VILLAGER_MAX_LEVEL { xb_mobs.VILLAGER_MAX_LEVEL } else { new_lvl }
+                        let variant = tr_villager_variant(srv, ueid)
+                        for lvl in (old_lvl + 1u8)..=vd.level {
+                            let rng_l = trading_seed_rng(mut srv)
+                            let added = trading_generate_level_offers(srv, vd.profession, lvl, variant, mut rng_l)
+                            for j in 0..added.len() {
+                                vd.offers.push(xb_mobs.MerchantOffer.clone_offer(added[j]))
+                            }
+                        }
+                        pop_xp += 5i32
+                        smp_apply_effect_to_entity(mut srv, ueid.cast_signed(), .Regeneration, 0u8, 200)
+                        broadcast_sound(mut srv, "minecraft:entity.villager.levelup", xb_proto.SOUND_SRC_NEUTRAL, mx, my + 0.8, mz, 1.0f32, 1.0f32, .None)
+                    }
+                } else if offer_reward {
+                    pop_xp = 3i32 + srv.stage8.rng.next_int_bounded(4)
+                }
+                if offer_reward && pop_xp > 0i32 {
+                    let prev_orb_dim = srv.stage8.pending_dim
+                    srv.stage8.pending_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+                    spawn_xp_orbs(mut srv, mx, my + 0.5, mz, pop_xp)
+                    srv.stage8.pending_dim = prev_orb_dim
+                    broadcast_sound(mut srv, "minecraft:entity.experience_orb.pickup", xb_proto.SOUND_SRC_PLAYERS, s.x, s.y, s.z, 1.0f32, 1.0f32, .None)
+                }
+                let trade_snd = if kind == .WanderingTrader { "minecraft:entity.wandering_trader.trade" } else { "minecraft:entity.villager.trade" }
+                broadcast_sound(mut srv, trade_snd, xb_proto.SOUND_SRC_NEUTRAL, mx, my + 0.8, mz, 1.0f32, 1.0f32, .None)
+                if kind == .Villager {
+                    vd.pending_trade_player = .Some(s.uuid.to_dashed_str())
+                }
+                award_custom_holder(mut srv, s.name, "minecraft:traded_with_villager")
+                changed_offers = true
+                done += 1u64
+                if mode == .Pickup {
+                    cont = false
+                }
+            }
+        }
+    } else {
+        let menu: Vec<xb_menu.ItemStack> = Vec.with_capacity(39u64)
+        menu.push(xb_menu.clone_stack(ms.payment_a))
+        menu.push(xb_menu.clone_stack(ms.payment_b))
+        menu.push(xb_menu.clone_stack(ms.result))
+        for i in 0..36u64 {
+            menu.push(xb_menu.clone_stack(s.inventory.slots[9u64 + i]))
+        }
+        let click_drops = wi_menu_click(
+            mut s.inventory,
+            mut menu,
+            cc.slot_num,
+            cc.button_num,
+            mode,
+            is_creative,
+            3u64,
+            2i32,
+            mut srv,
+            WI_RULE_NONE,
+        )
+        for elem in mut click_drops {
+            let ds = std.mem.replace(mut elem.stack, xb_menu.ItemStack.empty())
+            wi_spawn_drop_from_player(mut srv, s, move ds)
+        }
+        ms.payment_a = std.mem.replace(mut menu[0], xb_menu.ItemStack.empty())
+        ms.payment_b = std.mem.replace(mut menu[1], xb_menu.ItemStack.empty())
+        for i in 0..36u64 {
+            s.inventory.slots[9u64 + i] = std.mem.replace(mut menu[3u64 + i], xb_menu.ItemStack.empty())
+        }
+        trading_recompute_result(srv, s, mut ms, vd)
+    }
+    trading_recompute_result(srv, s, mut ms, vd)
+    let _ = drops
+    srv.stage8.mobs.villagers.insert(ueid, move vd)
+    srv.merchant_sessions.insert(conn_raw, move ms)
+    if changed_offers {
+        let ms2 = srv.merchant_sessions.remove(conn_raw)
+        if ms2 is .Some(mm) {
+            let vd2 = srv.stage8.mobs.villagers.remove(ueid)
+            if vd2 is .Some(vv) {
+                let kind2: xb_mobs.MobKind = match srv.stage8.mobs.kind_of(ueid) { .Some(k) => k, .None => .Villager }
+                trading_send_offers(mut srv, s, mm, vv, kind2 == .WanderingTrader)
+                srv.stage8.mobs.villagers.insert(ueid, move vv)
+            }
+            srv.merchant_sessions.insert(conn_raw, move mm)
+        }
+    }
+    let _ = trading_resend_content(mut srv, s)
+}
+
+/// Sends refreshed offers to a player with this trader's menu open (restock).
+pub fn trading_after_villager_restock(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
+    let conn_opt: Option<u64> = .None
+    let keys = srv.merchant_sessions.keys_view()
+    for i in 0..keys.len() {
+        let cid = keys[i]
+        if srv.merchant_sessions.get_view(cid) is .Some(ms) && ms.entity_id == ueid.cast_signed() {
+            conn_opt = .Some(cid)
+            break
+        }
+    }
+    let .Some(conn_raw) = conn_opt else { return }
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if srv.merchant_sessions.remove(conn_raw) is .Some(ms) {
+        if srv.stage8.mobs.villagers.remove(ueid) is .Some(vd) {
+            let wandering = srv.stage8.mobs.kind_of(ueid) is .Some(k) && k == .WanderingTrader
+            trading_send_offers(mut srv, s, ms, vd, wandering)
+            srv.stage8.mobs.villagers.insert(ueid, move vd)
+        }
+        srv.merchant_sessions.insert(conn_raw, move ms)
+    }
+    srv.sessions.insert(conn_raw, move s)
+}
+
+pub fn trading_return_payments(mut srv: ServerState, mut s: Session) needs { xb_net.NetTransport } {
+    if srv.merchant_sessions.remove(s.conn_id.raw) is .Some(ms) {
+        let a = std.mem.replace(mut ms.payment_a, xb_menu.ItemStack.empty())
+        if !xb_menu.is_empty(a) {
+            let rem = xb_menu.give_item(mut s.inventory, move a)
+            if !xb_menu.is_empty(rem) {
+                wi_spawn_drop_from_player(mut srv, s, move rem)
+            }
+        }
+        let b = std.mem.replace(mut ms.payment_b, xb_menu.ItemStack.empty())
+        if !xb_menu.is_empty(b) {
+            let rem = xb_menu.give_item(mut s.inventory, move b)
+            if !xb_menu.is_empty(rem) {
+                wi_spawn_drop_from_player(mut srv, s, move rem)
+            }
+        }
+    }
+}
+
+/// Closes merchant menus whose villager died or moved away, and runs the
+/// wandering-trader spawn/despawn timer.
+pub fn trading_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let ids: Vec<u64> = []
+    let keys = srv.merchant_sessions.keys_view()
+    for i in 0..keys.len() { ids.push(keys[i]) }
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if srv.sessions.get_view(cid) is .None {
+            let _ = srv.merchant_sessions.remove(cid)
+            continue
+        }
+        let ent_id0: i32 = 0i32
+        if srv.merchant_sessions.get_view(cid) is .Some(ms0) {
+            ent_id0 = ms0.entity_id
+        }
+        if ent_id0 == 0i32 {
+            continue
+        }
+        let ueid = ent_id0.cast_unsigned()
+        let alive = srv.stage8.mobs.contains(ueid)
+            && match srv.stage8.mobs.row_of(ueid) {
+                .Some(row) => if row < srv.stage8.mobs.hot.len() { srv.stage8.mobs.hot.view_of().alive[row] } else { false },
+                .None => false,
+            }
+        let close = !alive
+        if !close {
+            if srv.stage8.mobs.pos_of(ueid) is .Some((mx, my, mz)) {
+                if srv.sessions.get_view(cid) is .Some(ps) {
+                    let dx = ps.x - mx
+                    let dy = ps.y - my
+                    let dz = ps.z - mz
+                    if dx * dx + dy * dy + dz * dz > 64.0 {
+                        close = true
+                    }
+                }
+            }
+        }
+        if close {
+            let .Some(s) = srv.sessions.remove(cid) else { continue }
+            let ms_owned = srv.merchant_sessions.remove(cid)
+            if ms_owned is .Some(mo) {
+                let a = std.mem.replace(mut mo.payment_a, xb_menu.ItemStack.empty())
+                if !xb_menu.is_empty(a) {
+                    let rem = xb_menu.give_item(mut s.inventory, move a)
+                    if !xb_menu.is_empty(rem) {
+                        wi_spawn_drop_from_player(mut srv, s, move rem)
+                    }
+                }
+                let b = std.mem.replace(mut mo.payment_b, xb_menu.ItemStack.empty())
+                if !xb_menu.is_empty(b) {
+                    let rem = xb_menu.give_item(mut s.inventory, move b)
+                    if !xb_menu.is_empty(rem) {
+                        wi_spawn_drop_from_player(mut srv, s, move rem)
+                    }
+                }
+            }
+            let cid_close = s.open_container_id
+            s.open_container_id = 0
+            s.open_container_content_hash = 0u64
+            s.open_container_content_state_id = 0
+            s.open_container_content_revision = 0u64
+            s.open_container_kind = OPEN_CONT_NONE
+            s.open_container_pos = 0i64
+            if cid_close != 0 {
+                let _ = send_container_close(mut srv, s.conn_id, cid_close)
+            }
+            let _ = send_rich_container_content(mut srv, s.conn_id, s.inventory)
+            srv.sessions.insert(cid, move s)
+        }
+    }
+    // Wandering trader despawn countdown and periodic spawn attempt.
+    let trader_ids: Vec<u32> = []
+    {
+        let n = srv.stage8.mobs.hot.len()
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..n {
+            if v.alive[i] && v.kind_id[i] == xb_mobs.MobKind.WanderingTrader.to_id() {
+                trader_ids.push(v.entity_id[i])
+            }
+        }
+    }
+    for i in 0..trader_ids.len() {
+        let ueid = trader_ids[i]
+        let trading_with = false
+        let mkeys = srv.merchant_sessions.keys_view()
+        for mi in 0..mkeys.len() {
+            if srv.merchant_sessions.get_view(mkeys[mi]) is .Some(ms) {
+                if ms.entity_id == ueid.cast_signed() {
+                    trading_with = true
+                    break
+                }
+            }
+        }
+        if trading_with {
+            continue
+        }
+        let delay = smp_extra_get_i32(srv, ueid, "DespawnDelay")
+        if delay is .Some(d) && d > 0 {
+            let next = d - 1
+            if next <= 0 {
+                if srv.stage8.mobs.pos_of(ueid) is .Some((mx, _, mz)) {
+                    s8_broadcast_mob_remove_at(mut srv, ueid, mx, mz)
+                }
+                if srv.stage8.mobs.despawn_mob(ueid) {
+                    let _ = srv.stage8.last_sent_pos.remove(ueid)
+                    let _ = srv.stage8.last_sent_on_fire.remove(ueid)
+                    let _ = srv.stage8.mobs.villagers.remove(ueid)
+                    s8_cleanup_entity_state(mut srv, ueid.cast_signed())
+                }
+            } else {
+                smp_extra_set_i32(mut srv, ueid, "DespawnDelay", next)
+            }
+        }
+    }
+}
+

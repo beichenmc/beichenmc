@@ -1,0 +1,636 @@
+/// Canonical targeting oracle engine plus shared `omt_` math/RNG/JSON/visibility helpers.
+/// Pure (`caps: []`): all filesystem and CLI I/O stays in `apps/xb_probe`.
+namespace xb_mobs
+
+// ---------------------------------------------------------------------------
+// Formatting / JSON helpers (all prefixed omt_)
+// ---------------------------------------------------------------------------
+
+pub fn omt_hex_nibble(n: u32) -> u8 {
+    if n < 10u32 { (48u32 + n).to_u8() } else { (87u32 + n).to_u8() }
+}
+
+pub fn omt_hex_u32(v: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    for i in 0..8u64 {
+        let shift = (7u64 - i) * 4u64
+        out.push_byte(omt_hex_nibble(((v.to_u64() >> shift) & 15u64).to_u32()))
+    }
+    out.to_str() ?? "00000000"
+}
+
+pub fn omt_hex_u64(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        out.push_byte(omt_hex_nibble(((v >> shift) & 15u64).to_u32()))
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+pub fn omt_hex32(v: f32) -> str {
+    omt_hex_u32(std.f32.to_bits(v))
+}
+
+pub fn omt_hex64(v: f64) -> str {
+    omt_hex_u64(std.f64.to_bits(v))
+}
+
+pub fn omt_b01(v: bool) -> str {
+    if v { "1" } else { "0" }
+}
+
+pub fn omt_jget(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn omt_jidx(c: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    try { Option.Some(c.index(i)?) } catch { std.json.Bad { .. } => Option.None }
+}
+
+pub fn omt_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    try { c.next_elem()? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn omt_jstr_val(c: std.json.Cursor) -> Option<str> {
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn omt_ji64_val(c: std.json.Cursor) -> Option<i64> {
+    try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn omt_jf64_val(c: std.json.Cursor) -> Option<f64> {
+    let f: Option<f64> = try { Option.Some(c.as_f64()?) } catch { std.json.Bad { .. } => Option.None }
+    match f {
+        .Some(v) => .Some(v),
+        .None => match omt_ji64_val(c) {
+            .Some(iv) => .Some(iv.to_f64()),
+            .None => .None,
+        },
+    }
+}
+
+pub fn omt_jbool_val(c: std.json.Cursor) -> Option<bool> {
+    try { .Some(c.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn omt_jstr(c: std.json.Cursor, key: str) -> Option<str> {
+    match omt_jget(c, key) {
+        .Some(v) => omt_jstr_val(v),
+        .None => .None,
+    }
+}
+
+pub fn omt_ji64(c: std.json.Cursor, key: str) -> Option<i64> {
+    match omt_jget(c, key) {
+        .Some(v) => omt_ji64_val(v),
+        .None => .None,
+    }
+}
+
+pub fn omt_jf64(c: std.json.Cursor, key: str) -> Option<f64> {
+    match omt_jget(c, key) {
+        .Some(v) => omt_jf64_val(v),
+        .None => .None,
+    }
+}
+
+pub fn omt_jbool(c: std.json.Cursor, key: str) -> Option<bool> {
+    match omt_jget(c, key) {
+        .Some(v) => omt_jbool_val(v),
+        .None => .None,
+    }
+}
+
+pub fn omt_json_error(c: std.json.Cursor) -> str {
+    try {
+        let _ = c.kind()?
+        ""
+    } catch {
+        e => e.format()
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Vec3 + math
+// ---------------------------------------------------------------------------
+
+pub struct omt_v3_t {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+pub fn omt_v3(x: f64, y: f64, z: f64) -> omt_v3_t {
+    omt_v3_t { x: x, y: y, z: z }
+}
+
+pub fn omt_v3_add(a: omt_v3_t, b: omt_v3_t) -> omt_v3_t {
+    omt_v3_t { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn omt_v3_sub(a: omt_v3_t, b: omt_v3_t) -> omt_v3_t {
+    omt_v3_t { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn omt_v3_dist2(a: omt_v3_t, b: omt_v3_t) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    dx * dx + dy * dy + dz * dz
+}
+
+pub fn omt_v3_normalize(v: omt_v3_t) -> omt_v3_t {
+    let len = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+    if len < 9.999999747378752e-6 {
+        omt_v3_t { x: 0.0, y: 0.0, z: 0.0 }
+    } else {
+        omt_v3_t { x: v.x / len, y: v.y / len, z: v.z / len }
+    }
+}
+
+pub fn omt_v3_scale(v: omt_v3_t, s: f64) -> omt_v3_t {
+    omt_v3_t { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+pub fn omt_bits3(v: omt_v3_t) -> str {
+    "${omt_hex64(v.x)},${omt_hex64(v.y)},${omt_hex64(v.z)}"
+}
+
+pub fn omt_vec3_arr(c: std.json.Cursor) -> Result<omt_v3_t, str> {
+    let .Some(c0) = omt_jidx(c, 0u64) else { return .Err("no position array") }
+    let .Some(c1) = omt_jidx(c, 1u64) else { return .Err("no position array") }
+    let .Some(c2) = omt_jidx(c, 2u64) else { return .Err("no position array") }
+    let .Some(x) = omt_jf64_val(c0) else { return .Err("no number in position") }
+    let .Some(y) = omt_jf64_val(c1) else { return .Err("no number in position") }
+    let .Some(z) = omt_jf64_val(c2) else { return .Err("no number in position") }
+    .Ok(omt_v3_t { x: x, y: y, z: z })
+}
+
+pub fn omt_vec_of(c: std.json.Cursor, key: str) -> Result<omt_v3_t, str> {
+    let .Some(arr) = omt_jget(c, key) else { return .Err("no array ${key}") }
+    omt_vec3_arr(arr)
+}
+
+// ---------------------------------------------------------------------------
+// SplitMix64 GameRng (mc_random::GameRng)
+// ---------------------------------------------------------------------------
+
+pub struct omt_grng_t {
+    pub state: u64,
+}
+
+@overflow(wrap)
+pub fn omt_mix64(z0: u64) -> u64 {
+    let z = (z0 ^ (z0 >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z2 = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+pub fn omt_grng_new(seed: u64) -> omt_grng_t {
+    omt_grng_t { state: seed }
+}
+
+pub fn omt_grng_next_u64(mut r: omt_grng_t) -> u64 {
+    r.state = r.state.wrapping_add(0x9E3779B97F4A7C15u64)
+    omt_mix64(r.state)
+}
+
+pub fn omt_grng_stream(base: u64, index: u64) -> omt_grng_t {
+    let s = base ^ omt_mix64(index.wrapping_mul(0x9E3779B97F4A7C15u64))
+    let r = omt_grng_new(s)
+    let _ = omt_grng_next_u64(mut r)
+    r
+}
+
+pub fn omt_grng_next_f32(mut r: omt_grng_t) -> f32 {
+    let v = omt_grng_next_u64(mut r)
+    ((v >> 40u64).to_u32()).to_f32() * 5.9604645e-8f32
+}
+
+pub fn omt_grng_next_f64(mut r: omt_grng_t) -> f64 {
+    let v = omt_grng_next_u64(mut r)
+    (v >> 11u64).to_f64() * 1.1102230246251565e-16
+}
+
+// 64x64 -> 128 multiply helpers (Blood has no u128).
+priv fn omt_mul_lo(a: u64, b: u64) -> u64 {
+    let a0 = a & 0xFFFFFFFFu64
+    let a1 = a >> 32u64
+    let b0 = b & 0xFFFFFFFFu64
+    let b1 = b >> 32u64
+    let p00 = a0.wrapping_mul(b0)
+    let p01 = a0.wrapping_mul(b1)
+    let p10 = a1.wrapping_mul(b0)
+    let mid = (p00 >> 32u64).wrapping_add(p01 & 0xFFFFFFFFu64).wrapping_add(p10 & 0xFFFFFFFFu64)
+    (p00 & 0xFFFFFFFFu64) | ((mid & 0xFFFFFFFFu64) << 32u64)
+}
+
+priv fn omt_mul_hi(a: u64, b: u64) -> u64 {
+    let a0 = a & 0xFFFFFFFFu64
+    let a1 = a >> 32u64
+    let b0 = b & 0xFFFFFFFFu64
+    let b1 = b >> 32u64
+    let p00 = a0.wrapping_mul(b0)
+    let p01 = a0.wrapping_mul(b1)
+    let p10 = a1.wrapping_mul(b0)
+    let p11 = a1.wrapping_mul(b1)
+    let mid = (p00 >> 32u64).wrapping_add(p01 & 0xFFFFFFFFu64).wrapping_add(p10 & 0xFFFFFFFFu64)
+    p11.wrapping_add(p01 >> 32u64).wrapping_add(p10 >> 32u64).wrapping_add(mid >> 32u64)
+}
+
+pub fn omt_grng_next_int(mut r: omt_grng_t, bound: i32) -> i32 {
+    if bound <= 0i32 {
+        return 0i32
+    }
+    let b = bound.to_u64()
+    let x = omt_grng_next_u64(mut r)
+    let lo = omt_mul_lo(x, b)
+    let hi = omt_mul_hi(x, b)
+    if lo < b {
+        let threshold = (0u64.wrapping_sub(b)) % b
+        while lo < threshold {
+            let x2 = omt_grng_next_u64(mut r)
+            let lo2 = omt_mul_lo(x2, b)
+            let hi2 = omt_mul_hi(x2, b)
+            lo = lo2
+            hi = hi2
+        }
+    }
+    hi.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// Entity records + visibility
+// ---------------------------------------------------------------------------
+
+pub fn omt_eye_height_f32(name: str) -> f32 {
+    if name == "minecraft:zombie" { 1.74f32 }
+    else if name == "minecraft:skeleton" { 1.74f32 }
+    else if name == "minecraft:creeper" { 1.445f32 }
+    else if name == "minecraft:spider" { 0.65f32 }
+    else if name == "minecraft:enderman" { 2.55f32 }
+    else if name == "minecraft:piglin" { 1.79f32 }
+    else if name == "minecraft:witch" { 1.62f32 }
+    else if name == "minecraft:vindicator" { 1.6575f32 }
+    else if name == "minecraft:blaze" { 1.53f32 }
+    else if name == "minecraft:ghast" { 2.6f32 }
+    else if name == "minecraft:phantom" { 0.175f32 }
+    else if name == "minecraft:pillager" { 1.6575f32 }
+    else if name == "minecraft:player" { 1.62f32 }
+    else { 0.85f32 * omt_entity_height_f32(name) }
+}
+
+pub fn omt_entity_width_f32(name: str) -> f32 {
+    if name == "minecraft:spider" { 1.4f32 }
+    else if name == "minecraft:ghast" { 4.0f32 }
+    else if name == "minecraft:phantom" { 0.9f32 }
+    else { 0.6f32 }
+}
+
+pub fn omt_entity_height_f32(name: str) -> f32 {
+    if name == "minecraft:skeleton" { 1.99f32 }
+    else if name == "minecraft:creeper" { 1.7f32 }
+    else if name == "minecraft:spider" { 0.9f32 }
+    else if name == "minecraft:enderman" { 2.9f32 }
+    else if name == "minecraft:ghast" { 4.0f32 }
+    else if name == "minecraft:blaze" { 1.8f32 }
+    else if name == "minecraft:phantom" { 0.5f32 }
+    else if name == "minecraft:player" { 1.8f32 }
+    else { 1.95f32 }
+}
+
+struct omt_mobvis_t {
+    t0: str,
+    t1: str,
+    factor: f64,
+}
+
+priv fn omt_head_mob_vis(head: str) -> Option<omt_mobvis_t> {
+    if head == "minecraft:skeleton_skull" {
+        .Some(omt_mobvis_t { t0: "minecraft:skeleton", t1: "", factor: 0.5 })
+    } else if head == "minecraft:zombie_head" {
+        .Some(omt_mobvis_t { t0: "minecraft:zombie", t1: "", factor: 0.5 })
+    } else if head == "minecraft:creeper_head" {
+        .Some(omt_mobvis_t { t0: "minecraft:creeper", t1: "", factor: 0.5 })
+    } else if head == "minecraft:piglin_head" {
+        .Some(omt_mobvis_t { t0: "minecraft:piglin", t1: "minecraft:piglin_brute", factor: 0.5 })
+    } else {
+        .None
+    }
+}
+
+priv fn omt_visibility_percent(discrete: bool, invisible: bool, cover: f32) -> f64 {
+    let pct = 1.0
+    let p1 = if discrete { pct * 0.8 } else { pct }
+    if invisible {
+        let c = if cover < 0.1f32 { 0.1f32 } else { cover }
+        p1 * (0.7 * c.to_f64())
+    } else {
+        p1
+    }
+}
+
+priv fn omt_armor_cover(worn: [bool; 4]) -> f32 {
+    let n = 0i32
+    for i in 0..4u64 {
+        if worn[i] { n += 1 }
+    }
+    n.to_f32() / 4.0f32
+}
+
+// ---------------------------------------------------------------------------
+// targeting probe
+// ---------------------------------------------------------------------------
+
+struct omt_cand_t {
+    id: i32,
+    type_name: str,
+    pos: omt_v3_t,
+    eye_y: f64,
+    is_player: bool,
+    can_be_seen_by_anyone: bool,
+    can_be_seen_as_enemy: bool,
+    invisible: bool,
+    visibility_percent: f64,
+    head_vis: Option<omt_mobvis_t>,
+    is_spectator: bool,
+    is_creative: bool,
+    discrete: bool,
+    bb_height: f32,
+}
+
+priv fn omt_cand_vis_for(c: omt_cand_t, targeter_type: str) -> f64 {
+    let pct = c.visibility_percent
+    let p2 = match c.head_vis {
+        .Some(mv) => {
+            if mv.t0 == targeter_type || mv.t1 == targeter_type { pct * mv.factor } else { pct }
+        },
+        .None => pct,
+    }
+    std.f64.min(std.f64.max(p2, 0.0), 10.0)
+}
+
+priv fn omt_segment_meets_cube(from: omt_v3_t, to: omt_v3_t, x: i32, y: i32, z: i32) -> bool {
+    let o = [from.x, from.y, from.z]
+    let d = [to.x - from.x, to.y - from.y, to.z - from.z]
+    let lo = [x.to_f64(), y.to_f64(), z.to_f64()]
+    let enter = 0.0
+    let exit = 1.0
+    let i = 0u64
+    while i < 3u64 {
+        if d[i] == 0.0 {
+            if o[i] < lo[i] || o[i] > lo[i] + 1.0 {
+                return false
+            }
+        } else {
+            let a = (lo[i] - o[i]) / d[i]
+            let b = (lo[i] + 1.0 - o[i]) / d[i]
+            let amin = if a < b { a } else { b }
+            let amax = if a > b { a } else { b }
+            enter = std.f64.max(enter, amin)
+            exit = std.f64.min(exit, amax)
+            if enter > exit {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub struct omt_cell_t {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+pub fn omt_grid_los(from: omt_v3_t, to: omt_v3_t, cells: Vec<omt_cell_t>, active: bool) -> bool {
+    if !active {
+        return true
+    }
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let dz = to.z - from.z
+    if dx * dx + dy * dy + dz * dz > 128.0 * 128.0 {
+        return false
+    }
+    for i in 0..cells.len() {
+        let c = cells[i]
+        if omt_segment_meets_cube(from, to, c.x, c.y, c.z) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn omt_mob_can_attack(targeter_type: str, target_type: str, target_player: bool, target_can_be_seen_as_enemy: bool) -> bool {
+    if target_type == "minecraft:ghast" {
+        return false
+    }
+    if target_player && false {
+        return false
+    }
+    if !target_can_be_seen_as_enemy {
+        return false
+    }
+    if targeter_type == "minecraft:pillager" || targeter_type == "minecraft:vindicator" || targeter_type == "minecraft:evoker" || targeter_type == "minecraft:illusioner" {
+        return true
+    }
+    true
+}
+
+priv fn omt_cond_test(
+    is_combat: bool,
+    range: f64,
+    check_los: bool,
+    test_invisible: bool,
+    targeter_pos: omt_v3_t,
+    targeter_type: str,
+    targeter_can_attack: bool,
+    targeter_allied: bool,
+    targeter_id: i32,
+    cand: omt_cand_t,
+    has_los: bool,
+) -> bool {
+    if targeter_id == cand.id {
+        return false
+    }
+    if !cand.can_be_seen_by_anyone {
+        return false
+    }
+    if is_combat && (!targeter_can_attack || targeter_allied) {
+        return false
+    }
+    if range > 0.0 {
+        let modifier = if test_invisible { omt_cand_vis_for(cand, targeter_type) } else { 1.0 }
+        let vis = std.f64.max(range * modifier, 2.0)
+        let d2 = omt_v3_dist2(targeter_pos, cand.pos)
+        if d2 > vis * vis {
+            return false
+        }
+    }
+    if check_los && !has_los {
+        return false
+    }
+    true
+}
+
+pub fn omt_targeting_case(c: std.json.Cursor) -> Result<str, str> {
+    let origin = omt_v3_t { x: 0.5, y: 64.0, z: 0.5 }
+    let .Some(targeter_name) = omt_jstr(c, "targeter") else { return .Err("no targeter") }
+    let targeter_eye = omt_eye_height_f32(targeter_name).to_f64()
+    let origin_kind = match omt_jstr(c, "origin") { .Some(s) => s, .None => "" }
+    let search_from = if origin_kind == "eye" {
+        omt_v3_t { x: origin.x, y: origin.y + targeter_eye, z: origin.z }
+    } else {
+        origin
+    }
+    let .Some(combat) = omt_jbool(c, "combat") else { return .Err("no combat flag") }
+    let .Some(range) = omt_jf64(c, "range") else { return .Err("no range") }
+    let ignore_los = match omt_jbool(c, "ignore_los") {
+        .Some(v) => v,
+        .None => false,
+    }
+    let ignore_invis = match omt_jbool(c, "ignore_invis") {
+        .Some(v) => v,
+        .None => false,
+    }
+    let check_los = !ignore_los
+    let test_invisible = !ignore_invis
+    let .Some(cands_arr) = omt_jget(c, "cands") else { return .Err("no candidates") }
+    let cands: Vec<omt_cand_t> = []
+    let cur = cands_arr
+    let idx = 0i32
+    loop {
+        let el_opt = omt_next_elem(mut cur)
+        let .Some(el) = el_opt else { break }
+        let .Some(type_name) = omt_jstr(el, "type") else { return .Err("no candidate type") }
+        let .Some(at) = omt_jget(el, "at") else { return .Err("no candidate position") }
+        let pos = omt_vec3_arr(at)?
+        let invisible = match omt_jbool(el, "invisible") {
+            .Some(v) => v,
+            .None => false,
+        }
+        let discrete = match omt_jbool(el, "discrete") {
+            .Some(v) => v,
+            .None => false,
+        }
+        let head_name = omt_jstr(el, "head")
+        let armor = [false, false, false, false]
+        match omt_jget(el, "armor") {
+            .Some(aa) => {
+                let acur = aa
+                let ai = 0u64
+                loop {
+                    let a_opt = omt_next_elem(mut acur)
+                    let .Some(ael) = a_opt else { break }
+                    if ai < 4u64 {
+                        armor[ai] = match omt_jbool_val(ael) {
+                            .Some(v) => v,
+                            .None => false,
+                        }
+                    }
+                    ai += 1u64
+                }
+            },
+            .None => {},
+        }
+        let has_head = match head_name { .Some(_) => true, .None => false }
+        let head_s = match head_name { .Some(h) => h, .None => "" }
+        let worn = [armor[0u64], armor[1u64], armor[2u64], armor[3u64] || has_head]
+        let cover = omt_armor_cover(worn)
+        let visibility = omt_visibility_percent(discrete, invisible, cover)
+        let eye_y = pos.y + omt_eye_height_f32(type_name).to_f64()
+        let is_player = type_name == "minecraft:player"
+        let gm = match omt_ji64(el, "gamemode") {
+            .Some(v) => v,
+            .None => 0i64,
+        }
+        let is_creative = is_player && gm == 1i64
+        let is_spectator = is_player && gm == 3i64
+        cands.push(omt_cand_t {
+            id: 10i32 + idx,
+            type_name: type_name,
+            pos: pos,
+            eye_y: eye_y,
+            is_player: is_player,
+            can_be_seen_by_anyone: !is_spectator,
+            can_be_seen_as_enemy: !is_spectator && !is_creative,
+            invisible: invisible,
+            visibility_percent: visibility,
+            head_vis: omt_head_mob_vis(head_s),
+            is_spectator: is_spectator,
+            is_creative: is_creative,
+            discrete: discrete,
+            bb_height: omt_entity_height_f32(type_name)
+        })
+        idx += 1i32
+    }
+    let cells: Vec<omt_cell_t> = []
+    match omt_jget(c, "blocks") {
+        .Some(barr) => {
+            let bcur = barr
+            loop {
+                let b_opt = omt_next_elem(mut bcur)
+                let .Some(bel) = b_opt else { break }
+                let p = omt_vec3_arr(bel)?
+                cells.push(omt_cell_t { x: xb_math.floor_f64(p.x), y: xb_math.floor_f64(p.y), z: xb_math.floor_f64(p.z) })
+            }
+        },
+        .None => {},
+    }
+    let blocks_block_sight = true
+    let mob_eye = omt_v3_t { x: origin.x, y: origin.y + targeter_eye, z: origin.z }
+    let targeter_allied = false
+    let pick_idx = -1i32
+    let best_d = 0.0
+    let have_best = false
+    for i in 0..cands.len() {
+        let cand = cands[i]
+        let d = omt_v3_dist2(search_from, cand.pos)
+        if have_best && d >= best_d {
+            continue
+        }
+        let can_attack = omt_mob_can_attack(targeter_name, cand.type_name, cand.is_player, cand.can_be_seen_as_enemy)
+        let ok = omt_cond_test(
+            combat, range, check_los, test_invisible,
+            origin, targeter_name, can_attack, targeter_allied, 1i32,
+            cand, true,
+        )
+        if !ok {
+            continue
+        }
+        if check_los {
+            let cand_eye = omt_v3_t { x: cand.pos.x, y: cand.eye_y, z: cand.pos.z }
+            if !omt_grid_los(mob_eye, cand_eye, cells, blocks_block_sight) {
+                continue
+            }
+        }
+        best_d = d
+        have_best = true
+        pick_idx = i.to_i32()
+    }
+    let tests = std.bytes.Bytes.with_capacity(64u64)
+    let vis = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0..cands.len() {
+        let cand = cands[i]
+        let can_attack = omt_mob_can_attack(targeter_name, cand.type_name, cand.is_player, cand.can_be_seen_as_enemy)
+        let cand_eye = omt_v3_t { x: cand.pos.x, y: cand.eye_y, z: cand.pos.z }
+        let has_los = omt_grid_los(mob_eye, cand_eye, cells, blocks_block_sight)
+        let vis_val = omt_cand_vis_for(cand, targeter_name)
+        let verdict = omt_cond_test(
+            combat, range, check_los, test_invisible,
+            origin, targeter_name, can_attack, targeter_allied, 1i32,
+            cand, has_los,
+        )
+        if i > 0u64 { tests.push_byte(44u8) }
+        tests.push_str(omt_b01(verdict))
+        if i > 0u64 { vis.push_byte(44u8) }
+        vis.push_str(omt_hex64(vis_val))
+    }
+    .Ok("value pick=${pick_idx} test=${tests.to_str() ?? ""} vis=${vis.to_str() ?? ""}")
+}
+

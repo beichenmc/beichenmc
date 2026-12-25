@@ -1,0 +1,432 @@
+/// Unit, security, zero-alloc, and VM-fuzz tests for `xb_discordbridge`.
+namespace xb_discordbridge
+
+priv const TEST_WEBHOOK_SECRET: str = "SuperSecretWebhookTokenXYZ987"
+priv const TEST_WEBHOOK_URL: str = "https://discord.com/api/webhooks/123456789012345678/SuperSecretWebhookTokenXYZ987"
+priv const TEST_WEBHOOK_URL_ALT: str = "https://discordapp.com/api/webhooks/987654321098765432/AnotherSecretTokenABC123?wait=true"
+
+priv fn dispatch_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_name: str,
+    actor_uuid: str,
+    op_level: u8,
+    cmd: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_uuid = xb_api.own_str(actor_uuid)
+    ctx.actor_op_level = op_level
+    ctx.text_arg = xb_api.own_str(cmd)
+    handle_event(mut ctx)
+}
+
+priv fn extract_link_code(reply: str) -> str {
+    let marker = "Link code: "
+    let .Some(pos) = find_bytes_from(reply, marker, 0u64) else {
+        return ""
+    }
+    let start = pos + marker.len()
+    if start + 6u64 > reply.len() {
+        return ""
+    }
+    xb_api.own_str(reply[start..(start + 6u64)])
+}
+
+test "abi_version and sentinel on_event handle match HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+    assert on_event(0u64) == xb_api.HOT_ABI_VERSION.cast_signed()
+}
+
+test "mention sanitization neutralizes everyone here roles users and preserves case" {
+    let raw = "Hello @everyone and @HERE and @Everyone and <@&123456> and <@!987654> and <@555>!"
+    let safe = sanitize_mentions(raw)
+    assert !safe.contains("@everyone")
+    assert !safe.contains("@HERE")
+    assert !safe.contains("@Everyone")
+    assert !safe.contains("<@&123456>")
+    assert !safe.contains("<@!987654>")
+    assert !safe.contains("<@555>")
+    assert safe.contains("@\u{200B}everyone")
+    assert safe.contains("@\u{200B}HERE")
+    assert safe.contains("@\u{200B}Everyone")
+    assert safe.contains("@\u{200B}role")
+    assert safe.contains("@\u{200B}user")
+
+    // Case-preserving truncation to 2000 characters.
+    let b = std.bytes.Bytes.with_capacity(2100u64)
+    for _i in 0u64..2050u64 {
+        b.push_byte(65u8)
+    }
+    let long_in = b.into_str_lossy()
+    let long_out = sanitize_mentions(long_in)
+    assert long_out.len() == 2000u64
+}
+
+test "rfc 8259 json escaping handles quotes backslashes newlines tabs and control chars" {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    b.push_str("a\"b\\c")
+    b.push_byte(8u8)
+    b.push_byte(12u8)
+    b.push_byte(10u8)
+    b.push_byte(13u8)
+    b.push_byte(9u8)
+    b.push_byte(1u8)
+    b.push_byte(0x1Fu8)
+    let raw = b.into_str_lossy()
+    let esc = escape_json(raw)
+    assert esc == "a\\\"b\\\\c\\b\\f\\n\\r\\t\\u0001\\u001f"
+
+    let chat_json = build_chat_payload("Alice\"1", "hi @everyone\nline2")
+    assert chat_json.contains("\"username\":\"Alice\\\"1\"")
+    assert chat_json.contains("\"allowed_mentions\":{\"parse\":[]}")
+    assert chat_json.contains("\\nline2")
+    assert !chat_json.contains("@everyone")
+
+    let embed_json = build_embed_payload("Server", "ping <@&42>", COLOR_BROADCAST)
+    assert embed_json.contains("\"allowed_mentions\":{\"parse\":[]}")
+    assert embed_json.contains("\"color\":5793266")
+    assert !embed_json.contains("<@&42>")
+}
+
+test "webhook validation and redaction never leak secret tokens" {
+    assert is_valid_webhook_url(TEST_WEBHOOK_URL)
+    assert is_valid_webhook_url(TEST_WEBHOOK_URL_ALT)
+    assert !is_valid_webhook_url("http://discord.com/api/webhooks/123/tok")
+    assert !is_valid_webhook_url("https://evil.example/api/webhooks/123/tok")
+    assert !is_valid_webhook_url("https://discord.com/api/webhooks/123/")
+    assert !is_valid_webhook_url("https://discord.com/not-a-webhook")
+    assert !is_valid_webhook_url("https://discord.com/api/webhooks/123/bad token")
+
+    let red1 = redact_webhook_url(TEST_WEBHOOK_URL)
+    assert red1 == "https://discord.com/api/webhooks/123456789012345678/<redacted>"
+    assert !red1.contains(TEST_WEBHOOK_SECRET)
+
+    let red2 = redact_webhook_url(TEST_WEBHOOK_URL_ALT)
+    assert red2 == "https://discordapp.com/api/webhooks/987654321098765432/<redacted>?wait=true"
+    assert !red2.contains("AnotherSecretTokenABC123")
+
+    // Command replies must never leak the webhook token (valid or invalid).
+    let ctx = xb_api.HotPluginContext.new("xb_discordbridge")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Non-op rejected.
+    assert dispatch_cmd(mut ctx, 1u64, "Alice", "u-1", 0u8, "/discord webhook $TEST_WEBHOOK_URL") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command
+    assert !has_webhook(ctx)
+    assert !ctx.reply_text.contains(TEST_WEBHOOK_SECRET)
+
+    // Invalid URL does not echo token.
+    let bad_url = "https://evil.example/api/webhooks/123/LeakCheckSecret999"
+    assert dispatch_cmd(mut ctx, 2u64, "Admin", "u-0", 2u8, "/discord webhook $bad_url") == xb_api.HOT_RET_CANCEL
+    assert !has_webhook(ctx)
+    assert !ctx.reply_text.contains("LeakCheckSecret999")
+
+    // Valid URL saves raw URL in persisted_data and replies only redacted form.
+    assert dispatch_cmd(mut ctx, 3u64, "Admin", "u-0", 2u8, "/discord webhook $TEST_WEBHOOK_URL") == xb_api.HOT_RET_CANCEL
+    assert has_webhook(ctx)
+    assert ctx.reply_text.contains("<redacted>")
+    assert !ctx.reply_text.contains(TEST_WEBHOOK_SECRET)
+    assert ctx.get_persisted_data(PERSIST_WEBHOOK_URL) is .Some(v) && v == TEST_WEBHOOK_URL
+
+    // Status and reload replies must also never leak the token.
+    assert dispatch_cmd(mut ctx, 4u64, "Admin", "u-0", 2u8, "/discord status") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("webhook=yes")
+    assert !ctx.reply_text.contains(TEST_WEBHOOK_SECRET)
+
+    assert dispatch_cmd(mut ctx, 5u64, "Admin", "u-0", 2u8, "/discord reload") == xb_api.HOT_RET_CANCEL
+    assert !ctx.reply_text.contains(TEST_WEBHOOK_SECRET)
+
+    // Clear removes webhook from live and persisted state.
+    assert dispatch_cmd(mut ctx, 6u64, "Admin", "u-0", 2u8, "/discord webhook clear") == xb_api.HOT_RET_CANCEL
+    assert !has_webhook(ctx)
+    assert ctx.get_persisted_data(PERSIST_WEBHOOK_URL).is_none()
+}
+
+test "account link verify expiry single-use linked and unlink lifecycle" {
+    let ctx = xb_api.HotPluginContext.new("xb_discordbridge")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Generate deterministic code for Alice.
+    assert dispatch_cmd(mut ctx, 100u64, "Alice", "uuid-a", 0u8, "/discord link") == xb_api.HOT_RET_CANCEL
+    let code1 = extract_link_code(ctx.reply_text)
+    assert is_valid_link_code(code1)
+    assert ctx.reply_text.contains("6000")
+    assert ctx.get_persisted_data("pending:alice").is_some()
+
+    // Determinism check for identical inputs.
+    assert generate_link_code("alice", "uuid-a", 100u64, 1u64) == code1
+
+    // Wrong code fails.
+    let bad_code = if code1 == "123456" { "654321" } else { "123456" }
+    assert dispatch_cmd(mut ctx, 105u64, "Alice", "uuid-a", 0u8, "/discord verify $bad_code 999888777") == xb_api.HOT_RET_CANCEL
+    assert get_link(ctx, "Alice").is_none()
+
+    // Non-op cannot verify another player's code.
+    assert dispatch_cmd(mut ctx, 106u64, "Bob", "uuid-b", 0u8, "/discord verify $code1 111222333") == xb_api.HOT_RET_CANCEL
+    assert get_link(ctx, "Alice").is_none()
+    assert get_link(ctx, "Bob").is_none()
+
+    // Valid verify links Alice and deletes pending code (single-use).
+    assert dispatch_cmd(mut ctx, 200u64, "Alice", "uuid-a", 0u8, "/discord verify $code1 999888777666555444") == xb_api.HOT_RET_CANCEL
+    assert linked_count(ctx) == 1i64
+    assert ctx.get_persisted_data("link:alice").is_some()
+    assert ctx.get_persisted_data("pending:alice").is_none()
+    assert get_link(ctx, "alice") is .Some(rec) && rec.discord_id == "999888777666555444" && rec.player_name == "Alice"
+
+    // Reusing the same code fails.
+    assert dispatch_cmd(mut ctx, 201u64, "Alice", "uuid-a", 0u8, "/discord verify $code1 111222333") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Invalid")
+    assert get_link(ctx, "Alice") is .Some(rec2) && rec2.discord_id == "999888777666555444"
+
+    // Expiry check: code generated at tick 1000 expires at tick 7000.
+    assert dispatch_cmd(mut ctx, 1000u64, "Bob", "uuid-b", 0u8, "/discord link") == xb_api.HOT_RET_CANCEL
+    let code_bob = extract_link_code(ctx.reply_text)
+    assert dispatch_cmd(mut ctx, 7000u64, "Bob", "uuid-b", 0u8, "/discord verify $code_bob 222333444") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("expired")
+    assert get_link(ctx, "Bob").is_none()
+    assert ctx.get_persisted_data("pending:bob").is_none()
+
+    // /discord linked self vs other (op required for other).
+    assert dispatch_cmd(mut ctx, 7001u64, "Alice", "uuid-a", 0u8, "/discord linked") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("999888777666555444")
+    assert dispatch_cmd(mut ctx, 7002u64, "Bob", "uuid-b", 0u8, "/discord linked") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Not linked")
+    assert dispatch_cmd(mut ctx, 7003u64, "Bob", "uuid-b", 0u8, "/discord linked Alice") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+    assert dispatch_cmd(mut ctx, 7004u64, "Admin", "uuid-0", 2u8, "/discord linked Alice") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("999888777666555444")
+
+    // Op /discord confirm links Bob directly.
+    assert dispatch_cmd(mut ctx, 7005u64, "Bob", "uuid-b", 0u8, "/discord confirm Bob 555666777") == xb_api.HOT_RET_CANCEL
+    assert get_link(ctx, "Bob").is_none()
+    assert dispatch_cmd(mut ctx, 7006u64, "Admin", "uuid-0", 2u8, "/discord confirm Bob 555666777") == xb_api.HOT_RET_CANCEL
+    assert linked_count(ctx) == 2i64
+    assert get_link(ctx, "Bob") is .Some(brec) && brec.discord_id == "555666777"
+
+    // /discord unlink removes Alice's link and emits DeletePluginData.
+    assert dispatch_cmd(mut ctx, 7010u64, "Alice", "uuid-a", 0u8, "/discord unlink") == xb_api.HOT_RET_CANCEL
+    assert linked_count(ctx) == 1i64
+    assert get_link(ctx, "Alice").is_none()
+    assert ctx.get_persisted_data("link:alice").is_none()
+    assert ctx.actions[0] is .DeletePluginData { key, .. } && key == "link:alice"
+}
+
+test "event relays emit HttpPostJson only when webhook configured and allowed" {
+    let ctx = xb_api.HotPluginContext.new("xb_discordbridge")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Without webhook, no HttpPostJson actions are emitted.
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_CHAT, 1u64, 1u64)
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.text_arg = xb_api.own_str("hello")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Broadcast without webhook reports missing webhook cleanly.
+    assert dispatch_cmd(mut ctx, 2u64, "Admin", "u-0", 2u8, "/discord broadcast Server restart soon") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("No webhook")
+    assert ctx.actions.is_empty()
+
+    // Configure webhook.
+    assert dispatch_cmd(mut ctx, 3u64, "Admin", "u-0", 2u8, "/discord webhook $TEST_WEBHOOK_URL") == xb_api.HOT_RET_CANCEL
+
+    // Chat relay.
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_CHAT, 4u64, 1u64)
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.text_arg = xb_api.own_str("Hi @everyone!")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .HttpPostJson { tag, url, json_body, auth_header }
+        && tag == "chat"
+        && url == TEST_WEBHOOK_URL
+        && auth_header.is_empty()
+        && json_body.contains("\"username\":\"Alice\"")
+        && json_body.contains("\"allowed_mentions\":{\"parse\":[]}")
+        && !json_body.contains("@everyone")
+
+    // Join relay.
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 5u64, 1u64)
+    ctx.actor_name = xb_api.own_str("Bob")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions[0] is .HttpPostJson { tag, json_body, .. }
+        && tag == "join"
+        && json_body.contains("Bob")
+        && json_body.contains("\"allowed_mentions\":{\"parse\":[]}")
+
+    // Quit relay.
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, 6u64, 0u64)
+    ctx.actor_name = xb_api.own_str("Bob")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions[0] is .HttpPostJson { tag, json_body, .. }
+        && tag == "quit"
+        && json_body.contains("Bob")
+        && json_body.contains("\"allowed_mentions\":{\"parse\":[]}")
+
+    // Death relay.
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DEATH, 7u64, 1u64)
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.text_arg = xb_api.own_str("Alice fell from a high place")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions[0] is .HttpPostJson { tag, json_body, .. }
+        && tag == "death"
+        && json_body.contains("fell from a high place")
+        && json_body.contains("\"allowed_mentions\":{\"parse\":[]}")
+
+    // Server start relay.
+    ctx.prepare_event(xb_api.HOT_EVENT_SERVER_START, 8u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions[0] is .HttpPostJson { tag, json_body, .. }
+        && tag == "server_start"
+        && json_body.contains("online")
+        && json_body.contains("\"allowed_mentions\":{\"parse\":[]}")
+
+    // Broadcast command (op >= 2).
+    assert dispatch_cmd(mut ctx, 9u64, "Admin", "u-0", 2u8, "/discord broadcast Event @here starting") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .HttpPostJson { tag, json_body, .. }
+        && tag == "broadcast"
+        && json_body.contains("\"allowed_mentions\":{\"parse\":[]}")
+        && !json_body.contains("@here")
+
+    assert relayed_count(ctx) == 6i64
+
+    // Non-discord command passes through untouched.
+    assert dispatch_cmd(mut ctx, 10u64, "Alice", "u-1", 0u8, "/say hello") == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+    assert ctx.actions.is_empty()
+}
+
+test "persistence across restart and live hot-reload state preservation" {
+    let ctx = xb_api.HotPluginContext.new("xb_discordbridge")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    let _ = handle_event(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, "Admin", "u-0", 2u8, "/discord webhook $TEST_WEBHOOK_URL") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, "Admin", "u-0", 2u8, "/discord confirm Alice 1234567890") == xb_api.HOT_RET_CANCEL
+    ctx.persisted_data.insert(xb_api.own_str(PERSIST_RELAY_JOIN), xb_api.own_str("false"))
+
+    // Copy persisted_data into a brand-new HotPluginContext simulating a server restart.
+    let ctx2 = xb_api.HotPluginContext.new("xb_discordbridge")
+    let pkeys = xb_api.own_str_vec(ctx.persisted_data.keys_view())
+    for i in 0u64..pkeys.len() {
+        let k = pkeys[i]
+        let v = ctx.persisted_data.lookup(k) ?? ""
+        ctx2.persisted_data.insert(xb_api.own_str(k), xb_api.own_str(v))
+    }
+
+    ctx2.prepare_event(xb_api.HOT_EVENT_LOAD, 10u64, 1u64)
+    assert handle_event(mut ctx2) == xb_api.HOT_RET_ALLOW
+    assert has_webhook(ctx2)
+    assert get_link(ctx2, "Alice") is .Some(rec) && rec.discord_id == "1234567890"
+    assert linked_count(ctx2) == 1i64
+    assert !is_relay_enabled(ctx2, KEY_RELAY_JOIN)
+    assert is_relay_enabled(ctx2, KEY_RELAY_CHAT)
+
+    // Join relay respects persisted toggle=false.
+    ctx2.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 11u64, 1u64)
+    ctx2.actor_name = xb_api.own_str("Alice")
+    assert handle_event(mut ctx2) == xb_api.HOT_RET_ALLOW
+    assert ctx2.actions.is_empty()
+
+    // Live HOT_EVENT_RELOAD preserves live state verbatim.
+    ctx2.counters.insert(xb_api.own_str(KEY_RELAYED_COUNT), 7i64)
+    ctx2.reload_count = 1u64
+    ctx2.prepare_event(xb_api.HOT_EVENT_RELOAD, 12u64, 1u64)
+    assert handle_event(mut ctx2) == xb_api.HOT_RET_ALLOW
+    assert has_webhook(ctx2)
+    assert linked_count(ctx2) == 1i64
+    assert relayed_count(ctx2) == 7i64
+    assert ctx2.kv.get_view(KEY_VERSION) is .Some(v) && v == PLUGIN_VERSION
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_tick_zero_alloc(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+test "idle tick event allocates zero bytes" {
+    let ctx = xb_api.HotPluginContext.new("xb_discordbridge")
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 1u64, 1u64)
+    assert run_tick_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+}
+
+priv fn run_bridge_fuzz_ops(ops: [u8]) -> (i64, i64, bool, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_discordbridge")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 2u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    for idx in 0u64..ops.len() {
+        let step = idx + 1u64
+        let b = ops[idx].to_u64()
+        let op = b % 8u64
+        let is_alice = (b / 8u64) % 2u64 == 0u64
+        let pname = if is_alice { "Alice" } else { "Bob" }
+        let uuid = if is_alice { "uuid-a" } else { "uuid-b" }
+
+        if op == 0u64 {
+            let _ = dispatch_cmd(mut ctx, step, pname, uuid, 0u8, "/discord link")
+            assert !ctx.reply_text.contains(TEST_WEBHOOK_SECRET)
+        } else if op == 1u64 {
+            let pkey = norm_player_key(pname)
+            let code = match get_pending_by_key(ctx, pkey) {
+                .Some(rec) => xb_api.own_str(rec.code),
+                .None => "123456",
+            }
+            let _ = dispatch_cmd(mut ctx, step, pname, uuid, 0u8, "/discord verify $code 100200300")
+            assert !ctx.reply_text.contains(TEST_WEBHOOK_SECRET)
+        } else if op == 2u64 {
+            let _ = dispatch_cmd(mut ctx, step, pname, uuid, 0u8, "/discord unlink")
+        } else if op == 3u64 {
+            if (b / 16u64) % 2u64 == 0u64 {
+                let _ = dispatch_cmd(mut ctx, step, "Admin", "uuid-0", 2u8, "/discord webhook $TEST_WEBHOOK_URL")
+            } else {
+                let _ = dispatch_cmd(mut ctx, step, "Admin", "uuid-0", 2u8, "/discord webhook clear")
+            }
+            assert !ctx.reply_text.contains(TEST_WEBHOOK_SECRET)
+        } else if op == 4u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_CHAT, step, 2u64)
+            ctx.actor_name = xb_api.own_str(pname)
+            ctx.text_arg = xb_api.own_str("hello @everyone <@&9>")
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            if has_webhook(ctx) {
+                assert ctx.actions.len() == 1u64
+                assert ctx.actions[0] is .HttpPostJson { json_body, .. }
+                    && json_body.contains("\"allowed_mentions\":{\"parse\":[]}")
+                    && !json_body.contains("@everyone")
+                    && !json_body.contains("<@&9>")
+            } else {
+                assert ctx.actions.is_empty()
+            }
+        } else if op == 5u64 {
+            let _ = dispatch_cmd(mut ctx, step, "Admin", "uuid-0", 2u8, "/discord broadcast hi @here")
+            assert !ctx.reply_text.contains(TEST_WEBHOOK_SECRET)
+        } else if op == 6u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, step, 2u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+        } else {
+            ctx.prepare_event(xb_api.HOT_EVENT_TICK, step, 2u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+        }
+
+        // Invariant: linked_count matches actual link entries for our two players.
+        let actual: i64 = 0i64
+        if get_link(ctx, "Alice").is_some() { actual += 1i64 }
+        if get_link(ctx, "Bob").is_some() { actual += 1i64 }
+        assert linked_count(ctx) == actual
+    }
+
+    (linked_count(ctx), relayed_count(ctx), has_webhook(ctx), ctx.events_handled)
+}
+
+test "fuzz xb_discordbridge link relay redaction and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(64u64)
+    let r1 = run_bridge_fuzz_ops(ops.view_of())
+    let r2 = run_bridge_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}

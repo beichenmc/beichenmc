@@ -1,0 +1,405 @@
+/// Core constants, error types, events, chunk structures, configuration, and
+/// zero-allocation fixed-slot rings for `xb_replay`.
+namespace xb_replay
+
+pub const XBREPLAY_MAGIC: [u8; 4] = [0x58, 0x42, 0x52, 0x50] // "XBRP"
+pub const XBCHUNK_MAGIC: [u8; 4] = [0x58, 0x42, 0x43, 0x4B] // "XBCK"
+pub const FORMAT_VERSION: u16 = 1
+
+/// Default Minecraft protocol version (26.4). Configurable via `ReplayConfig.protocol`.
+pub const PROTOCOL_MC_26_4: i32 = 775
+
+pub const CODEC_RAW: u8 = 0
+pub const CODEC_ZLIB: u8 = 1
+
+pub const TICKS_PER_SECOND: u64 = 20
+pub const MS_PER_TICK: u32 = 50
+
+pub const DEFAULT_CHUNK_FLUSH_RECORDS: u32 = 256
+pub const DEFAULT_CHUNK_FLUSH_BYTES: u64 = 65536
+pub const DEFAULT_MAX_INFLATE_BYTES: u64 = 67108864 // 64 MiB
+pub const DEFAULT_MAX_CHUNKS: u32 = 65536
+pub const DEFAULT_MAX_RECORDS_PER_CHUNK: u32 = 262144
+pub const DEFAULT_MAX_STRING_BYTES: u64 = 1048576 // 1 MiB
+pub const DEFAULT_MAX_ROSTER_ENTRIES: u32 = 65536
+pub const DEFAULT_MAX_PACKET_BYTES: u64 = 16777216 // 16 MiB
+pub const DEFAULT_MAX_ZIP_ENTRIES: u16 = 256
+
+pub const MCPR_FORMAT_NAME: str = "MCPR"
+pub const MCPR_FORMAT_VERSION: i32 = 14
+pub const MCPR_MC_VERSION: str = "26.4"
+pub const MCPR_GENERATOR: str = "XBeichen"
+
+@derive(Eq, Show)
+pub enum ReplayError {
+    BadMagic
+    UnsupportedVersion(u16)
+    UnsupportedCodec(u8)
+    UnexpectedEof
+    InvalidUtf8
+    InvalidTag(u8)
+    InvalidLength
+    CrcMismatch
+    InflateFailed(str)
+    OutputTooLarge
+    InvalidZip(str)
+    MissingEntry(str)
+    InvalidJson(str)
+    VarIntTooLong
+    TrailingData
+    Io(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum PacketDirection {
+    S2C
+    C2S
+}
+
+@derive(Eq, Show)
+pub struct RosterEntry {
+    pub entity_id: i32,
+    pub uuid: [u8; 16],
+    pub name: str,
+}
+
+pub fn RosterEntry.clone_entry(e: RosterEntry) -> RosterEntry {
+    RosterEntry {
+        entity_id: e.entity_id,
+        uuid: e.uuid,
+        name: e.name.clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct TrackedRosterEntry {
+    pub entry: RosterEntry,
+    pub online: bool,
+    pub last_seen_tick: u64,
+}
+
+@derive(Show)
+pub enum ReplayEvent {
+    Packet {
+        dir: PacketDirection,
+        packet_id: i32,
+        payload: Vec<u8>,
+    }
+    PlayerJoin {
+        entity_id: i32,
+        uuid: [u8; 16],
+        name: str,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+    }
+    PlayerQuit {
+        entity_id: i32,
+        uuid: [u8; 16],
+        reason: str,
+    }
+    PlayerPose {
+        entity_id: i32,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+        flags: u16,
+        health: f32,
+    }
+    Combat {
+        attacker_id: i32,
+        victim_id: i32,
+        damage: f32,
+        critical: bool,
+        new_health: f32,
+    }
+    BlockChange {
+        dim: u8,
+        x: i32,
+        y: i16,
+        z: i32,
+        old_state: u32,
+        new_state: u32,
+    }
+    Marker {
+        name: str,
+        detail: str,
+    }
+}
+
+@derive(Show)
+pub struct ReplayRecord {
+    pub tick: u64,
+    pub timestamp_ms: u32,
+    pub event: ReplayEvent,
+}
+
+@derive(Eq, Show)
+pub struct ReplayHeader {
+    pub version: u16,
+    pub protocol: i32,
+    pub server_name: str,
+    pub start_epoch_ms: u64,
+    pub codec: u8,
+    pub window_ticks: u64,
+    pub base_tick: u64,
+    pub duration_ms: u32,
+    pub chunk_count: u32,
+    pub total_records: u64,
+    pub roster: Vec<RosterEntry>,
+}
+
+pub struct ReplayChunk {
+    pub first_tick: u64,
+    pub last_tick: u64,
+    pub record_count: u32,
+    pub raw_len: u32,
+    pub crc32: u32,
+    pub codec: u8,
+    pub payload: Vec<u8>,
+}
+
+@derive(Show)
+pub struct DecodedReplay {
+    pub header: ReplayHeader,
+    pub chunks_decoded: u32,
+    pub records: Vec<ReplayRecord>,
+}
+
+@derive(Eq, Show)
+pub struct ReplayConfig {
+    pub server_name: str,
+    pub protocol: i32,
+    pub start_epoch_ms: u64,
+    pub codec: u8,
+    pub chunk_flush_records: u32,
+    pub chunk_flush_bytes: u64,
+    pub max_inflate_bytes: u64,
+    pub window_ticks: u64,
+}
+
+pub fn ReplayConfig.default(server_name: str) -> ReplayConfig {
+    ReplayConfig {
+        server_name: server_name.clone(),
+        protocol: PROTOCOL_MC_26_4,
+        start_epoch_ms: 0,
+        codec: CODEC_ZLIB,
+        chunk_flush_records: DEFAULT_CHUNK_FLUSH_RECORDS,
+        chunk_flush_bytes: DEFAULT_CHUNK_FLUSH_BYTES,
+        max_inflate_bytes: DEFAULT_MAX_INFLATE_BYTES,
+        window_ticks: 0,
+    }
+}
+
+pub fn ReplayConfig.raw(server_name: str) -> ReplayConfig {
+    ReplayConfig {
+        server_name: server_name.clone(),
+        protocol: PROTOCOL_MC_26_4,
+        start_epoch_ms: 0,
+        codec: CODEC_RAW,
+        chunk_flush_records: DEFAULT_CHUNK_FLUSH_RECORDS,
+        chunk_flush_bytes: DEFAULT_CHUNK_FLUSH_BYTES,
+        max_inflate_bytes: DEFAULT_MAX_INFLATE_BYTES,
+        window_ticks: 0,
+    }
+}
+
+// ---- Preallocated zero-allocation fixed-slot rings ----
+
+@derive(Copy, Eq, Show)
+pub struct FixedPoseSlot {
+    pub tick: u64,
+    pub timestamp_ms: u32,
+    pub entity_id: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub flags: u16,
+    pub health: f32,
+}
+
+pub fn FixedPoseSlot.empty() -> FixedPoseSlot {
+    FixedPoseSlot {
+        tick: 0,
+        timestamp_ms: 0,
+        entity_id: 0,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        yaw: 0.0,
+        pitch: 0.0,
+        flags: 0,
+        health: 0.0,
+    }
+}
+
+pub struct FixedPoseRing {
+    pub slots: Vec<FixedPoseSlot>,
+    pub capacity: u64,
+    pub head: u64,
+    pub count: u64,
+    pub overwritten: u64,
+}
+
+pub fn FixedPoseRing.new(capacity: u64) -> FixedPoseRing {
+    let slots: Vec<FixedPoseSlot> = Vec.with_capacity(capacity)
+    let i: u64 = 0
+    while i < capacity {
+        slots.push(FixedPoseSlot.empty())
+        i += 1
+    }
+    FixedPoseRing {
+        slots,
+        capacity,
+        head: 0,
+        count: 0,
+        overwritten: 0,
+    }
+}
+
+pub fn FixedPoseRing.len(r: FixedPoseRing) -> u64 {
+    r.count
+}
+
+pub fn FixedPoseRing.is_empty(r: FixedPoseRing) -> bool {
+    r.count == 0
+}
+
+pub fn FixedPoseRing.is_full(r: FixedPoseRing) -> bool {
+    r.capacity > 0 && r.count >= r.capacity
+}
+
+pub fn FixedPoseRing.clear(mut r: FixedPoseRing) {
+    r.head = 0
+    r.count = 0
+    r.overwritten = 0
+}
+
+/// Writes one pose slot in place with zero heap allocations.
+/// When full, overwrites the oldest slot.
+pub fn FixedPoseRing.record(mut r: FixedPoseRing, slot: FixedPoseSlot) {
+    if r.capacity == 0 {
+        return
+    }
+    r.slots[r.head] = slot
+    r.head += 1
+    if r.head >= r.capacity {
+        r.head = 0
+    }
+    if r.count < r.capacity {
+        r.count += 1
+    } else {
+        r.overwritten += 1
+    }
+}
+
+/// Reads the `i`-th oldest slot (`0 <= i < r.len()`).
+pub fn FixedPoseRing.get_ordered(r: FixedPoseRing, i: u64) -> Option<FixedPoseSlot> {
+    if i >= r.count || r.capacity == 0 {
+        return .None
+    }
+    let start = if r.count < r.capacity { 0 } else { r.head }
+    let idx = (start + i) % r.capacity
+    .Some(r.slots[idx])
+}
+
+@derive(Copy, Eq, Show)
+pub struct FixedBlockSlot {
+    pub tick: u64,
+    pub timestamp_ms: u32,
+    pub dim: u8,
+    pub x: i32,
+    pub y: i16,
+    pub z: i32,
+    pub old_state: u32,
+    pub new_state: u32,
+}
+
+pub fn FixedBlockSlot.empty() -> FixedBlockSlot {
+    FixedBlockSlot {
+        tick: 0,
+        timestamp_ms: 0,
+        dim: 0,
+        x: 0,
+        y: 0,
+        z: 0,
+        old_state: 0,
+        new_state: 0,
+    }
+}
+
+pub struct FixedBlockRing {
+    pub slots: Vec<FixedBlockSlot>,
+    pub capacity: u64,
+    pub head: u64,
+    pub count: u64,
+    pub overwritten: u64,
+}
+
+pub fn FixedBlockRing.new(capacity: u64) -> FixedBlockRing {
+    let slots: Vec<FixedBlockSlot> = Vec.with_capacity(capacity)
+    let i: u64 = 0
+    while i < capacity {
+        slots.push(FixedBlockSlot.empty())
+        i += 1
+    }
+    FixedBlockRing {
+        slots,
+        capacity,
+        head: 0,
+        count: 0,
+        overwritten: 0,
+    }
+}
+
+pub fn FixedBlockRing.len(r: FixedBlockRing) -> u64 {
+    r.count
+}
+
+pub fn FixedBlockRing.is_empty(r: FixedBlockRing) -> bool {
+    r.count == 0
+}
+
+pub fn FixedBlockRing.is_full(r: FixedBlockRing) -> bool {
+    r.capacity > 0 && r.count >= r.capacity
+}
+
+pub fn FixedBlockRing.clear(mut r: FixedBlockRing) {
+    r.head = 0
+    r.count = 0
+    r.overwritten = 0
+}
+
+/// Writes one block-change slot in place with zero heap allocations.
+/// When full, overwrites the oldest slot.
+pub fn FixedBlockRing.record(mut r: FixedBlockRing, slot: FixedBlockSlot) {
+    if r.capacity == 0 {
+        return
+    }
+    r.slots[r.head] = slot
+    r.head += 1
+    if r.head >= r.capacity {
+        r.head = 0
+    }
+    if r.count < r.capacity {
+        r.count += 1
+    } else {
+        r.overwritten += 1
+    }
+}
+
+/// Reads the `i`-th oldest slot (`0 <= i < r.len()`).
+pub fn FixedBlockRing.get_ordered(r: FixedBlockRing, i: u64) -> Option<FixedBlockSlot> {
+    if i >= r.count || r.capacity == 0 {
+        return .None
+    }
+    let start = if r.count < r.capacity { 0 } else { r.head }
+    let idx = (start + i) % r.capacity
+    .Some(r.slots[idx])
+}

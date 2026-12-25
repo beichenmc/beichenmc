@@ -1,0 +1,878 @@
+/// Vanilla MC 26.4.1 procedural + template structure piece generators and strictly
+/// chunk-clipped block placement (`[min_bx..min_bx+16, min_bz..min_bz+16]`).
+/// All `.nbt` templates are loaded at runtime from `StructureDataPack` (zero embedded assets).
+namespace xb_worldgen
+
+/// World-space chunk-clipped canvas targeting a single `ChunkColumn`.
+pub struct ChunkCanvas {
+    pub chunk_min_x: i32,
+    pub chunk_max_x: i32,
+    pub chunk_min_z: i32,
+    pub chunk_max_z: i32,
+    pub blocks: WorldgenBlocks,
+    pub resolver: BlockStateResolver,
+}
+
+pub fn ChunkCanvas.new(chunk: xb_world_core.ChunkColumn, blocks: WorldgenBlocks, move resolver: BlockStateResolver) -> ChunkCanvas {
+    let bx0 = chunk.pos.x << 4
+    let bz0 = chunk.pos.z << 4
+    ChunkCanvas {
+        chunk_min_x: bx0,
+        chunk_max_x: bx0 + 15,
+        chunk_min_z: bz0,
+        chunk_max_z: bz0 + 15,
+        blocks: blocks.duplicate(),
+        resolver,
+    }
+}
+
+priv fn st_put_world_clipped(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    state: u32,
+) {
+    if wx < canvas.chunk_min_x || wx > canvas.chunk_max_x
+        || wz < canvas.chunk_min_z || wz > canvas.chunk_max_z
+        || !chunk.contains_y(wy)
+    {
+        return
+    }
+    let lx = (wx - canvas.chunk_min_x).to_u64()
+    let lz = (wz - canvas.chunk_min_z).to_u64()
+    let rel_y = (wy - chunk.min_y).to_u64()
+    let _ = chunk.sections[rel_y >> 4].set_block(lx, rel_y & 15, lz, state)
+}
+
+priv fn st_fill_box_clipped(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    state: u32,
+) {
+    let bx0 = if x0 > canvas.chunk_min_x { x0 } else { canvas.chunk_min_x }
+    let bx1 = if x1 < canvas.chunk_max_x { x1 } else { canvas.chunk_max_x }
+    let bz0 = if z0 > canvas.chunk_min_z { z0 } else { canvas.chunk_min_z }
+    let bz1 = if z1 < canvas.chunk_max_z { z1 } else { canvas.chunk_max_z }
+    if bx0 > bx1 || bz0 > bz1 {
+        return
+    }
+    let by0 = if y0 > chunk.min_y { y0 } else { chunk.min_y }
+    let max_cy = chunk.min_y + chunk.sections.len().to_i32() * 16 - 1
+    let by1 = if y1 < max_cy { y1 } else { max_cy }
+    loop (wy: i32 = by0) {
+        if wy > by1 { break }
+        let rel_y = (wy - chunk.min_y).to_u64()
+        let si = rel_y >> 4
+        let ly = rel_y & 15
+        loop (wz: i32 = bz0) {
+            if wz > bz1 { break }
+            let lz = (wz - canvas.chunk_min_z).to_u64()
+            loop (wx: i32 = bx0) {
+                if wx > bx1 { break }
+                let lx = (wx - canvas.chunk_min_x).to_u64()
+                let _ = chunk.sections[si].set_block(lx, ly, lz, state)
+                continue(wx + 1)
+            }
+            continue(wz + 1)
+        }
+        continue(wy + 1)
+    }
+}
+
+priv fn st_hollow_box_clipped(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    bb: BoundingBox,
+    wall_state: u32,
+    floor_state: u32,
+    ceil_state: u32,
+    interior_state: u32,
+) {
+    if !bb.intersects_xz(canvas.chunk_min_x, canvas.chunk_min_z, canvas.chunk_max_x, canvas.chunk_max_z) {
+        return
+    }
+    let bx0 = if bb.min_x > canvas.chunk_min_x { bb.min_x } else { canvas.chunk_min_x }
+    let bx1 = if bb.max_x < canvas.chunk_max_x { bb.max_x } else { canvas.chunk_max_x }
+    let bz0 = if bb.min_z > canvas.chunk_min_z { bb.min_z } else { canvas.chunk_min_z }
+    let bz1 = if bb.max_z < canvas.chunk_max_z { bb.max_z } else { canvas.chunk_max_z }
+    loop (wy: i32 = bb.min_y) {
+        if wy > bb.max_y { break }
+        if !chunk.contains_y(wy) { continue(wy + 1) }
+        let is_floor = wy == bb.min_y
+        let is_ceil = wy == bb.max_y
+        loop (wz: i32 = bz0) {
+            if wz > bz1 { break }
+            let z_edge = wz == bb.min_z || wz == bb.max_z
+            loop (wx: i32 = bx0) {
+                if wx > bx1 { break }
+                let x_edge = wx == bb.min_x || wx == bb.max_x
+                let st = if is_floor {
+                    floor_state
+                } else if is_ceil {
+                    ceil_state
+                } else if x_edge || z_edge {
+                    wall_state
+                } else {
+                    interior_state
+                }
+                st_put_world_clipped(mut chunk, canvas, wx, wy, wz, st)
+                continue(wx + 1)
+            }
+            continue(wz + 1)
+        }
+        continue(wy + 1)
+    }
+}
+
+priv fn st_add_chest_clipped(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    mut markers: Vec<StructureChestMarker>,
+    kind: StructureKind,
+    loot_table: str,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+) {
+    if wx < canvas.chunk_min_x || wx > canvas.chunk_max_x
+        || wz < canvas.chunk_min_z || wz > canvas.chunk_max_z
+        || !chunk.contains_y(wy)
+    {
+        return
+    }
+    st_put_world_clipped(mut chunk, canvas, wx, wy, wz, canvas.blocks.chest)
+    markers.push(StructureChestMarker {
+        pos: xb_math.BlockPos.new(wx, wy, wz),
+        kind,
+        loot_table: loot_table.clone(),
+    })
+}
+
+priv fn st_piece_rng(seed: i64, salt: i64, x: i32, z: i32) -> xb_rng.WorldgenRandom {
+    let r = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    r.set_large_feature_with_salt(seed ^ salt, x, z, 20260401)
+    r
+}
+
+/// Maps a Vanilla `StructureType` to the legacy `StructureKind` enum for API compatibility.
+pub fn structure_kind_from_type(stype: StructureType) -> Option<StructureKind> {
+    match stype {
+        .Jigsaw => .Some(StructureKind.Village),
+        .Stronghold => .Some(StructureKind.Stronghold),
+        .Fortress => .Some(StructureKind.NetherFortress),
+        .EndCity => .Some(StructureKind.EndCity),
+        _ => .None,
+    }
+}
+
+pub fn structure_kind_from_id(structure_id: str) -> StructureKind {
+    let s = strip_mc_prefix(structure_id)
+    if s.starts_with("village_") { return StructureKind.Village }
+    if s == "stronghold" { return StructureKind.Stronghold }
+    if s == "fortress" { return StructureKind.NetherFortress }
+    if s == "bastion_remnant" { return StructureKind.BastionRemnant }
+    if s == "ancient_city" { return StructureKind.AncientCity }
+    if s == "trial_chambers" { return StructureKind.TrialChamber }
+    if s == "end_city" { return StructureKind.EndCity }
+    StructureKind.Village
+}
+
+priv fn st_loot_for_structure(structure_id: str) -> str {
+    let s = strip_mc_prefix(structure_id)
+    if s == "village_desert" { return "minecraft:chests/village/village_desert_house" }
+    if s == "village_savanna" { return "minecraft:chests/village/village_savanna_house" }
+    if s == "village_snowy" { return "minecraft:chests/village/village_snowy_house" }
+    if s == "village_taiga" { return "minecraft:chests/village/village_taiga_house" }
+    if s.starts_with("village_") { return "minecraft:chests/village/village_plains_house" }
+    if s == "stronghold" { return "minecraft:chests/stronghold_corridor" }
+    if s == "fortress" { return "minecraft:chests/nether_bridge" }
+    if s == "bastion_remnant" { return "minecraft:chests/bastion_treasure" }
+    if s == "ancient_city" { return "minecraft:chests/ancient_city" }
+    if s == "trial_chambers" { return "minecraft:chests/trial_chambers/reward" }
+    if s == "end_city" { return "minecraft:chests/end_city_treasure" }
+    if s == "desert_pyramid" { return "minecraft:chests/desert_pyramid" }
+    if s == "jungle_pyramid" { return "minecraft:chests/jungle_temple" }
+    if s == "igloo" { return "minecraft:chests/igloo_chest" }
+    if s == "buried_treasure" { return "minecraft:chests/buried_treasure" }
+    if s == "mineshaft" || s == "mineshaft_mesa" { return "minecraft:chests/abandoned_mineshaft" }
+    if s == "shipwreck" || s == "shipwreck_beached" { return "minecraft:chests/shipwreck_treasure" }
+    if s == "ocean_ruin_cold" { return "minecraft:chests/underwater_ruin_small" }
+    if s == "ocean_ruin_warm" { return "minecraft:chests/underwater_ruin_big" }
+    if s.starts_with("ruined_portal") { return "minecraft:chests/ruined_portal" }
+    if s == "mansion" { return "minecraft:chests/woodland_mansion" }
+    if s == "pillager_outpost" { return "minecraft:chests/pillager_outpost" }
+    "minecraft:chests/simple_dungeon"
+}
+
+// ---------------------------------------------------------------------------
+// Template piece placement (strictly chunk-clipped + processors + rot/mirror)
+// ---------------------------------------------------------------------------
+
+pub fn place_template_piece_in_chunk(
+    mut pack: StructureDataPack,
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    structure_id: str,
+    seed: i64,
+    mut markers: Vec<StructureChestMarker>,
+) needs { std.sys.Fs } {
+    if !piece.bbox.intersects_xz(canvas.chunk_min_x, canvas.chunk_min_z, canvas.chunk_max_x, canvas.chunk_max_z) {
+        return
+    }
+    if !pack.ensure_template_cached(piece.template_id, canvas.resolver) {
+        return
+    }
+    let tpl_norm = normalize_mc_id(piece.template_id)
+    let .Some(tpl) = pack.template_cache.get_view(tpl_norm) else {
+        return
+    }
+    let procs: Vec<StructureProcessorDef> = if piece.processor_list_id.len() > 0 {
+        match pack.get_processor_list(piece.processor_list_id) {
+            .Some(pl) => pl.processors,
+            .None => [],
+        }
+    } else {
+        []
+    }
+    let has_procs = procs.len() > 0
+    let rng = st_piece_rng(seed, 77119, piece.template_pos_x, piece.template_pos_z)
+    let kind = structure_kind_from_id(structure_id)
+    let loot = st_loot_for_structure(structure_id)
+
+    for bi in 0..tpl.blocks.len() {
+        let blk = tpl.blocks[bi]
+        let (rx, ry, rz) = transform_local_pos(blk.x, blk.y, blk.z, piece.mirror, piece.rotation)
+        let wx = piece.template_pos_x + rx
+        let wy = piece.template_pos_y + ry
+        let wz = piece.template_pos_z + rz
+        if wx < canvas.chunk_min_x || wx > canvas.chunk_max_x
+            || wz < canvas.chunk_min_z || wz > canvas.chunk_max_z
+            || !chunk.contains_y(wy)
+        {
+            continue
+        }
+        // Skip structure_void (leaves existing terrain untouched).
+        if blk.name == "minecraft:structure_void" {
+            continue
+        }
+        let bname = blk.name.clone()
+        let bprops = blk.props.clone()
+        if bname == "minecraft:jigsaw" {
+            let fs = match blk.nbt {
+                .Some(nc) => match nc.get_str("final_state") {
+                    .Some(s) if s.len() > 0 => normalize_mc_id(s),
+                    _ => "minecraft:air",
+                },
+                .None => "minecraft:air",
+            }
+            bname = fs
+            bprops = Map.new()
+        }
+        let final_state: u32 = if has_procs {
+            match apply_processors_to_block(
+                procs,
+                bname,
+                bprops,
+                "",
+                "minecraft:air",
+                blk.x,
+                blk.y,
+                blk.z,
+                wx,
+                wy,
+                wz,
+                mut rng,
+            ) {
+                .Some((pn, pp)) => transform_block_state(canvas.resolver, pn, pp, piece.rotation, piece.mirror),
+                .None => continue,
+            }
+        } else {
+            transform_block_state(canvas.resolver, bname, bprops, piece.rotation, piece.mirror)
+        }
+        st_put_world_clipped(mut chunk, canvas, wx, wy, wz, final_state)
+        if bname == "minecraft:chest" || bname == "minecraft:barrel" {
+            let lt = match blk.nbt {
+                .Some(nc) => match nc.get_str("LootTable") {
+                    .Some(s) if s.len() > 0 => s,
+                    _ => loot.clone(),
+                },
+                .None => loot.clone(),
+            }
+            markers.push(StructureChestMarker {
+                pos: xb_math.BlockPos.new(wx, wy, wz),
+                kind,
+                loot_table: lt,
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Procedural StructureStart264 builders (all non-jigsaw Vanilla families)
+// ---------------------------------------------------------------------------
+
+pub fn build_stronghold_start(seed: i64, cx: i32, cz: i32, move set_id: str) -> StructureStart264 {
+    let rng = st_piece_rng(seed, 10387319, cx, cz)
+    let bx = (cx << 4) + 2
+    let bz = (cz << 4) + 2
+    let sy = 16 + rng.next_int_bounded(24)
+    let pieces: Vec<StructurePiece> = []
+    let rot = Rotation.random(mut rng)
+
+    // Starting staircase room
+    let start_bb = BoundingBox.new(bx, sy, bz, bx + 4, sy + 10, bz + 4)
+    pieces.push(StructurePiece.new_procedural(StructurePieceKind.StrongholdRoom, start_bb, rot, 0))
+
+    // Main corridor ring (4 branches)
+    let c1 = BoundingBox.new(bx + 5, sy, bz, bx + 15, sy + 4, bz + 4)
+    pieces.push(StructurePiece.new_procedural(StructurePieceKind.StrongholdCorridor, c1, rot, 0))
+    let c2 = BoundingBox.new(bx - 10, sy, bz, bx - 1, sy + 4, bz + 4)
+    pieces.push(StructurePiece.new_procedural(StructurePieceKind.StrongholdCorridor, c2, rot, 1))
+    let c3 = BoundingBox.new(bx, sy, bz + 5, bx + 4, sy + 4, bz + 15)
+    pieces.push(StructurePiece.new_procedural(StructurePieceKind.StrongholdCorridor, c3, rot, 2))
+
+    // Library
+    let lib_bb = BoundingBox.new(bx - 24, sy, bz - 6, bx - 11, sy + 14, bz + 8)
+    pieces.push(StructurePiece.new_procedural(StructurePieceKind.StrongholdLibrary, lib_bb, rot, 0))
+
+    // Portal room with end portal frames + lava pool + silverfish spawner
+    let pr_bb = BoundingBox.new(bx + 16, sy - 1, bz - 3, bx + 26, sy + 7, bz + 12)
+    pieces.push(StructurePiece.new_procedural(StructurePieceKind.StrongholdPortalRoom, pr_bb, rot, 0))
+
+    let total = StructureStart264.compute_bbox(pieces)
+    StructureStart264 {
+        structure_id: "minecraft:stronghold",
+        set_id,
+        structure_type: StructureType.Stronghold,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: total,
+        pieces,
+        terrain_adaptation: TerrainAdaptation.Bury,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+}
+
+pub fn build_nether_fortress_start(seed: i64, cx: i32, cz: i32, move set_id: str) -> StructureStart264 {
+    let rng = st_piece_rng(seed, 30084232, cx, cz)
+    let bx = (cx << 4)
+    let bz = (cz << 4)
+    let sy = 64 + rng.next_int_bounded(8)
+    let pieces: Vec<StructurePiece> = []
+    let rot = Rotation.random(mut rng)
+
+    // Central crossing bridge
+    pieces.push(StructurePiece.new_procedural(
+        StructurePieceKind.FortressBridge,
+        BoundingBox.new(bx, sy - 14, bz, bx + 18, sy + 6, bz + 18),
+        rot,
+        0,
+    ))
+    // Blaze spawner balcony
+    pieces.push(StructurePiece.new_procedural(
+        StructurePieceKind.FortressBlazeBalcony,
+        BoundingBox.new(bx + 19, sy - 2, bz + 4, bx + 27, sy + 6, bz + 12),
+        rot,
+        0,
+    ))
+    // Corridor wing
+    pieces.push(StructurePiece.new_procedural(
+        StructurePieceKind.FortressCorridor,
+        BoundingBox.new(bx - 16, sy, bz + 6, bx - 1, sy + 6, bz + 11),
+        rot,
+        0,
+    ))
+    // Nether wart stairwell room
+    pieces.push(StructurePiece.new_procedural(
+        StructurePieceKind.FortressWartStairs,
+        BoundingBox.new(bx + 4, sy, bz + 19, bx + 14, sy + 10, bz + 29),
+        rot,
+        0,
+    ))
+
+    let total = StructureStart264.compute_bbox(pieces)
+    StructureStart264 {
+        structure_id: "minecraft:fortress",
+        set_id,
+        structure_type: StructureType.Fortress,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: total,
+        pieces,
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+}
+
+pub fn build_mineshaft_start(seed: i64, cx: i32, cz: i32, move set_id: str, is_mesa: bool) -> StructureStart264 {
+    let rng = st_piece_rng(seed, 50123, cx, cz)
+    let bx = (cx << 4)
+    let bz = (cz << 4)
+    let sy = if is_mesa { 38 + rng.next_int_bounded(30) } else { -20 + rng.next_int_bounded(56) }
+    let pieces: Vec<StructurePiece> = []
+    let rot = Rotation.random(mut rng)
+
+    let room = StructurePiece.new_procedural(
+        StructurePieceKind.MineshaftRoom,
+        BoundingBox.new(bx + 2, sy, bz + 2, bx + 13, sy + 6, bz + 13),
+        rot,
+        0,
+    )
+    room.is_mesa = is_mesa
+    pieces.push(room)
+
+    let cor_e = StructurePiece.new_procedural(
+        StructurePieceKind.MineshaftCorridor,
+        BoundingBox.new(bx + 14, sy, bz + 6, bx + 38, sy + 3, bz + 9),
+        rot,
+        0,
+    )
+    cor_e.is_mesa = is_mesa
+    pieces.push(cor_e)
+
+    let cor_n = StructurePiece.new_procedural(
+        StructurePieceKind.MineshaftCorridor,
+        BoundingBox.new(bx + 6, sy, bz - 22, bx + 9, sy + 3, bz + 1),
+        rot,
+        1,
+    )
+    cor_n.is_mesa = is_mesa
+    pieces.push(cor_n)
+
+    let cross = StructurePiece.new_procedural(
+        StructurePieceKind.MineshaftCrossing,
+        BoundingBox.new(bx + 39, sy, bz + 5, bx + 45, sy + 7, bz + 11),
+        rot,
+        0,
+    )
+    cross.is_mesa = is_mesa
+    pieces.push(cross)
+
+    let total = StructureStart264.compute_bbox(pieces)
+    StructureStart264 {
+        structure_id: if is_mesa { "minecraft:mineshaft_mesa" } else { "minecraft:mineshaft" },
+        set_id,
+        structure_type: if is_mesa { StructureType.MineshaftMesa } else { StructureType.Mineshaft },
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: total,
+        pieces,
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+}
+
+pub fn build_ocean_monument_start(seed: i64, cx: i32, cz: i32, move set_id: str) -> StructureStart264 {
+    let rng = st_piece_rng(seed, 10387313, cx, cz)
+    let bx = (cx << 4) - 21
+    let bz = (cz << 4) - 21
+    let bb = BoundingBox.new(bx, 39, bz, bx + 57, 61, bz + 57)
+    let pieces: Vec<StructurePiece> = [
+        StructurePiece.new_procedural(StructurePieceKind.OceanMonument, bb, Rotation.random(mut rng), 0),
+    ]
+    StructureStart264 {
+        structure_id: "minecraft:monument",
+        set_id,
+        structure_type: StructureType.OceanMonument,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: bb,
+        pieces,
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+}
+
+pub fn build_woodland_mansion_start(seed: i64, cx: i32, cz: i32, move set_id: str, ground_y: i32) -> StructureStart264 {
+    let rng = st_piece_rng(seed, 10387319, cx, cz)
+    let bx = cx << 4
+    let bz = cz << 4
+    let pieces: Vec<StructurePiece> = []
+    let rot = Rotation.random(mut rng)
+    // 3-floor multi-room mansion grid (4x4 room blocks of 8x8 each)
+    for floor in 0i32..3i32 {
+        let fy = ground_y + floor * 7
+        let cols: i32 = if floor == 2 { 2 } else { 4 }
+        for rz in 0i32..cols {
+            for rx in 0i32..cols {
+                let rbb = BoundingBox.new(
+                    bx + rx * 8,
+                    fy,
+                    bz + rz * 8,
+                    bx + rx * 8 + 8,
+                    fy + 7,
+                    bz + rz * 8 + 8,
+                )
+                pieces.push(StructurePiece.new_procedural(
+                    StructurePieceKind.MansionRoom,
+                    rbb,
+                    rot,
+                    floor * 16 + rz * 4 + rx,
+                ))
+            }
+        }
+    }
+    let total = StructureStart264.compute_bbox(pieces)
+    StructureStart264 {
+        structure_id: "minecraft:mansion",
+        set_id,
+        structure_type: StructureType.WoodlandMansion,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: total,
+        pieces,
+        terrain_adaptation: TerrainAdaptation.None,
+        liquid_settings: LiquidSettings.ApplyWaterlogging,
+    }
+}
+
+pub fn build_single_scattered_start(
+    sdef: StructureDef,
+    move set_id: str,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    surface_y: i32,
+) -> StructureStart264 {
+    let rng = st_piece_rng(seed, 14357617, cx, cz)
+    let bx = cx << 4
+    let bz = cz << 4
+    let rot = Rotation.random(mut rng)
+    let pieces: Vec<StructurePiece> = []
+    match sdef.structure_type {
+        .DesertPyramid => {
+            pieces.push(StructurePiece.new_procedural(
+                StructurePieceKind.DesertPyramid,
+                BoundingBox.new(bx, surface_y - 12, bz, bx + 20, surface_y + 10, bz + 20),
+                rot,
+                0,
+            ))
+        },
+        .JungleTemple => {
+            pieces.push(StructurePiece.new_procedural(
+                StructurePieceKind.JungleTemple,
+                BoundingBox.new(bx, surface_y - 4, bz, bx + 11, surface_y + 9, bz + 14),
+                rot,
+                0,
+            ))
+        },
+        .SwampHut => {
+            pieces.push(StructurePiece.new_procedural(
+                StructurePieceKind.SwampHut,
+                BoundingBox.new(bx + 2, surface_y - 2, bz + 2, bx + 8, surface_y + 6, bz + 10),
+                rot,
+                0,
+            ))
+        },
+        .BuriedTreasure => {
+            pieces.push(StructurePiece.new_procedural(
+                StructurePieceKind.BuriedTreasure,
+                BoundingBox.from_pos(bx + 9, surface_y - 2, bz + 9),
+                Rotation.None,
+                0,
+            ))
+        },
+        .Igloo => {
+            let top_tpl = "minecraft:igloo/top"
+            let bb = BoundingBox.new(bx + 2, surface_y, bz + 2, bx + 9, surface_y + 5, bz + 9)
+            pieces.push(StructurePiece.new_template(top_tpl, "", bb, bx + 2, surface_y, bz + 2, rot, Mirror.None, Projection.Rigid, 0))
+            if rng.next_double() < 0.5 {
+                let bbb = BoundingBox.new(bx + 2, surface_y - 28, bz + 2, bx + 9, surface_y - 18, bz + 9)
+                pieces.push(StructurePiece.new_template("minecraft:igloo/middle", "", bbb, bx + 2, surface_y - 18, bz + 2, rot, Mirror.None, Projection.Rigid, 0))
+                pieces.push(StructurePiece.new_procedural(StructurePieceKind.IglooBasement, bbb, rot, 0))
+            }
+        },
+        .Shipwreck | .ShipwreckBeached => {
+            let tid = if sdef.is_beached { "minecraft:shipwreck/with_mast_degraded" } else { "minecraft:shipwreck/with_mast" }
+            let bb = BoundingBox.new(bx, surface_y, bz, bx + 15, surface_y + 12, bz + 26)
+            pieces.push(StructurePiece.new_template(tid, "", bb, bx, surface_y, bz, rot, Mirror.None, Projection.Rigid, 0))
+            pieces.push(StructurePiece.new_procedural(StructurePieceKind.Shipwreck, bb, rot, if sdef.is_beached { 1 } else { 0 }))
+        },
+        .OceanRuinCold | .OceanRuinWarm => {
+            let tid = if sdef.is_warm_ocean_ruin { "minecraft:underwater_ruin/warm_4" } else { "minecraft:underwater_ruin/mossy_4" }
+            let bb = BoundingBox.new(bx + 2, surface_y - 1, bz + 2, bx + 12, surface_y + 6, bz + 12)
+            pieces.push(StructurePiece.new_template(tid, "", bb, bx + 2, surface_y - 1, bz + 2, rot, Mirror.None, Projection.Rigid, 0))
+            pieces.push(StructurePiece.new_procedural(StructurePieceKind.OceanRuin, bb, rot, if sdef.is_warm_ocean_ruin { 1 } else { 0 }))
+        },
+        .RuinedPortal => {
+            let tid = "minecraft:ruined_portal/portal_1"
+            let py = if sdef.id.contains("nether") { 48 + rng.next_int_bounded(30) } else { surface_y }
+            let bb = BoundingBox.new(bx + 2, py - 1, bz + 2, bx + 10, py + 9, bz + 10)
+            pieces.push(StructurePiece.new_template(tid, "", bb, bx + 2, py - 1, bz + 2, rot, Mirror.None, Projection.Rigid, 0))
+            pieces.push(StructurePiece.new_procedural(StructurePieceKind.RuinedPortal, bb, rot, if sdef.id.contains("nether") { 1 } else { 0 }))
+        },
+        .EndCity => {
+            let base_bb = BoundingBox.new(bx, surface_y, bz, bx + 10, surface_y + 24, bz + 10)
+            pieces.push(StructurePiece.new_procedural(StructurePieceKind.EndCityTower, base_bb, rot, 0))
+            // Bridge + upper tower
+            pieces.push(StructurePiece.new_procedural(
+                StructurePieceKind.EndCityTower,
+                BoundingBox.new(bx + 14, surface_y + 12, bz, bx + 24, surface_y + 38, bz + 10),
+                rot,
+                1,
+            ))
+            // End ship (50% chance)
+            if rng.next_int_bounded(2) == 0 {
+                pieces.push(StructurePiece.new_procedural(
+                    StructurePieceKind.EndCityShip,
+                    BoundingBox.new(bx + 28, surface_y + 22, bz - 4, bx + 42, surface_y + 38, bz + 20),
+                    rot,
+                    0,
+                ))
+            }
+        },
+        .NetherFossil => {
+            let ny = 40 + rng.next_int_bounded(50)
+            let tid = "minecraft:nether_fossils/fossil_1"
+            let bb = BoundingBox.new(bx, ny, bz, bx + 12, ny + 8, bz + 12)
+            pieces.push(StructurePiece.new_template(tid, "", bb, bx, ny, bz, rot, Mirror.None, Projection.Rigid, 0))
+            pieces.push(StructurePiece.new_procedural(StructurePieceKind.NetherFossil, bb, rot, 0))
+        },
+        _ => {},
+    }
+    let total = StructureStart264.compute_bbox(pieces)
+    StructureStart264 {
+        structure_id: sdef.id.clone(),
+        set_id,
+        structure_type: sdef.structure_type,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: total,
+        pieces,
+        terrain_adaptation: sdef.terrain_adaptation,
+        liquid_settings: sdef.liquid_settings,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Procedural piece rasterizer (strictly chunk-clipped)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn place_procedural_piece_in_chunk(
+    mut chunk: xb_world_core.ChunkColumn,
+    canvas: ChunkCanvas,
+    piece: StructurePiece,
+    structure_id: str,
+    mut markers: Vec<StructureChestMarker>,
+) {
+    let bb = piece.bbox
+    if !bb.intersects_xz(canvas.chunk_min_x, canvas.chunk_min_z, canvas.chunk_max_x, canvas.chunk_max_z) {
+        return
+    }
+    let b = canvas.blocks
+    let r = canvas.resolver
+    let air = b.air
+    let stone_bricks = b.stone_bricks
+    let moss_bricks = r.resolve("minecraft:mossy_stone_bricks")
+    let iron_bars = r.resolve("minecraft:iron_bars")
+    let end_frame = r.resolve("minecraft:end_portal_frame")
+    let nether_bricks = r.resolve("minecraft:nether_bricks")
+    let nether_fence = r.resolve("minecraft:nether_brick_fence")
+    let spawner = r.resolve("minecraft:spawner")
+    let soul_sand = b.soul_sand
+    let prismarine = r.resolve("minecraft:prismarine")
+    let prismarine_bricks = r.resolve("minecraft:prismarine_bricks")
+    let sea_lantern = r.resolve("minecraft:sea_lantern")
+    let gold_block = r.resolve("minecraft:gold_block")
+    let wet_sponge = r.resolve("minecraft:wet_sponge")
+    let purpur = r.resolve("minecraft:purpur_block")
+    let end_rod = r.resolve("minecraft:end_rod")
+    let obsidian = b.obsidian
+    let sandstone = b.sandstone
+    let cut_sandstone = r.resolve("minecraft:cut_sandstone")
+    let tnt = r.resolve("minecraft:tnt")
+    let cobble = b.cobblestone
+    let mossy_cobble = r.resolve("minecraft:mossy_cobblestone")
+    let planks = if piece.is_mesa { r.resolve("minecraft:dark_oak_planks") } else { b.oak_planks }
+    let rail = r.resolve("minecraft:rail")
+    let cobweb = r.resolve("minecraft:cobweb")
+    let dark_oak = r.resolve("minecraft:dark_oak_planks")
+    let spruce_log = b.spruce_log
+    let spruce_planks = r.resolve("minecraft:spruce_planks")
+    let cauldron = r.resolve("minecraft:cauldron")
+    let crafting_table = r.resolve("minecraft:crafting_table")
+    let bookshelf = r.resolve("minecraft:bookshelf")
+    let loot = st_loot_for_structure(structure_id)
+    let kind = structure_kind_from_id(structure_id)
+
+    match piece.kind {
+        .PoolElement => {},
+        .StrongholdRoom | .StrongholdCorridor => {
+            st_hollow_box_clipped(mut chunk, canvas, bb, stone_bricks, stone_bricks, moss_bricks, air)
+            let mx = (bb.min_x + bb.max_x) / 2
+            let mz = (bb.min_z + bb.max_z) / 2
+            st_add_chest_clipped(mut chunk, canvas, mut markers, StructureKind.Stronghold, "minecraft:chests/stronghold_corridor", mx, bb.min_y + 1, mz)
+        },
+        .StrongholdLibrary => {
+            st_hollow_box_clipped(mut chunk, canvas, bb, stone_bricks, stone_bricks, stone_bricks, air)
+            st_fill_box_clipped(mut chunk, canvas, bb.min_x + 1, bb.min_y + 1, bb.min_z + 1, bb.min_x + 1, bb.min_y + 4, bb.max_z - 1, bookshelf)
+            st_fill_box_clipped(mut chunk, canvas, bb.max_x - 1, bb.min_y + 1, bb.min_z + 1, bb.max_x - 1, bb.min_y + 4, bb.max_z - 1, bookshelf)
+            st_add_chest_clipped(mut chunk, canvas, mut markers, StructureKind.Stronghold, "minecraft:chests/stronghold_library", bb.min_x + 2, bb.min_y + 1, bb.min_z + 2)
+        },
+        .StrongholdPortalRoom => {
+            st_hollow_box_clipped(mut chunk, canvas, bb, stone_bricks, stone_bricks, stone_bricks, air)
+            let cx = (bb.min_x + bb.max_x) / 2
+            let cz = (bb.min_z + bb.max_z) / 2
+            // 3x3 lava pool under 12 end portal frames
+            st_fill_box_clipped(mut chunk, canvas, cx - 1, bb.min_y + 1, cz - 1, cx + 1, bb.min_y + 1, cz + 1, b.lava)
+            for d in -1i32..2i32 {
+                st_put_world_clipped(mut chunk, canvas, cx + d, bb.min_y + 2, cz - 2, end_frame)
+                st_put_world_clipped(mut chunk, canvas, cx + d, bb.min_y + 2, cz + 2, end_frame)
+                st_put_world_clipped(mut chunk, canvas, cx - 2, bb.min_y + 2, cz + d, end_frame)
+                st_put_world_clipped(mut chunk, canvas, cx + 2, bb.min_y + 2, cz + d, end_frame)
+            }
+            st_put_world_clipped(mut chunk, canvas, cx, bb.min_y + 2, cz - 4, spawner)
+            st_put_world_clipped(mut chunk, canvas, bb.min_x + 1, bb.min_y + 2, bb.min_z + 1, iron_bars)
+            st_add_chest_clipped(mut chunk, canvas, mut markers, StructureKind.Stronghold, "minecraft:chests/stronghold_crossing", bb.min_x + 1, bb.min_y + 1, bb.max_z - 1)
+        },
+        .FortressBridge | .FortressCorridor => {
+            // Bridge deck + pillars
+            let fy = bb.max_y - 5
+            st_fill_box_clipped(mut chunk, canvas, bb.min_x, fy, bb.min_z, bb.max_x, fy, bb.max_z, nether_bricks)
+            st_fill_box_clipped(mut chunk, canvas, bb.min_x, fy + 1, bb.min_z, bb.max_x, fy + 4, bb.max_z, air)
+            st_fill_box_clipped(mut chunk, canvas, bb.min_x, bb.min_y, bb.min_z, bb.min_x + 1, fy - 1, bb.min_z + 1, nether_bricks)
+            st_fill_box_clipped(mut chunk, canvas, bb.max_x - 1, bb.min_y, bb.max_z - 1, bb.max_x, fy - 1, bb.max_z, nether_bricks)
+            st_fill_box_clipped(mut chunk, canvas, bb.min_x, fy + 1, bb.min_z, bb.max_x, fy + 1, bb.min_z, nether_fence)
+            st_fill_box_clipped(mut chunk, canvas, bb.min_x, fy + 1, bb.max_z, bb.max_x, fy + 1, bb.max_z, nether_fence)
+            st_add_chest_clipped(mut chunk, canvas, mut markers, StructureKind.NetherFortress, "minecraft:chests/nether_bridge", (bb.min_x + bb.max_x) / 2, fy + 1, (bb.min_z + bb.max_z) / 2)
+        },
+        .FortressBlazeBalcony => {
+            st_fill_box_clipped(mut chunk, canvas, bb.min_x, bb.min_y, bb.min_z, bb.max_x, bb.min_y, bb.max_z, nether_bricks)
+            st_fill_box_clipped(mut chunk, canvas, bb.min_x, bb.min_y + 1, bb.min_z, bb.max_x, bb.max_y, bb.max_z, air)
+            st_put_world_clipped(mut chunk, canvas, (bb.min_x + bb.max_x) / 2, bb.min_y + 2, (bb.min_z + bb.max_z) / 2, spawner)
+        },
+        .FortressWartStairs => {
+            st_hollow_box_clipped(mut chunk, canvas, bb, nether_bricks, nether_bricks, nether_bricks, air)
+            st_fill_box_clipped(mut chunk, canvas, bb.min_x + 2, bb.min_y + 1, bb.min_z + 2, bb.max_x - 2, bb.min_y + 1, bb.max_z - 2, soul_sand)
+        },
+        .MineshaftRoom | .MineshaftCrossing => {
+            st_hollow_box_clipped(mut chunk, canvas, bb, b.dirt, planks, air, air)
+            st_add_chest_clipped(mut chunk, canvas, mut markers, kind, "minecraft:chests/abandoned_mineshaft", (bb.min_x + bb.max_x) / 2, bb.min_y + 1, (bb.min_z + bb.max_z) / 2)
+        },
+        .MineshaftCorridor => {
+            st_fill_box_clipped(mut chunk, canvas, bb.min_x, bb.min_y, bb.min_z, bb.max_x, bb.min_y, bb.max_z, planks)
+            st_fill_box_clipped(mut chunk, canvas, bb.min_x, bb.min_y + 1, bb.min_z, bb.max_x, bb.max_y, bb.max_z, air)
+            let mx = (bb.min_x + bb.max_x) / 2
+            let mz = (bb.min_z + bb.max_z) / 2
+            if bb.x_span() > bb.z_span() {
+                st_fill_box_clipped(mut chunk, canvas, bb.min_x, bb.min_y + 1, mz, bb.max_x, bb.min_y + 1, mz, rail)
+                st_put_world_clipped(mut chunk, canvas, mx, bb.min_y + 2, bb.min_z, cobweb)
+            } else {
+                st_fill_box_clipped(mut chunk, canvas, mx, bb.min_y + 1, bb.min_z, mx, bb.min_y + 1, bb.max_z, rail)
+                st_put_world_clipped(mut chunk, canvas, bb.min_x, bb.min_y + 2, mz, cobweb)
+            }
+            st_put_world_clipped(mut chunk, canvas, mx, bb.min_y + 1, mz, spawner)
+        },
+        .OceanMonument => {
+            st_hollow_box_clipped(mut chunk, canvas, bb, prismarine, prismarine_bricks, prismarine, b.water)
+            let cx = (bb.min_x + bb.max_x) / 2
+            let cy = bb.min_y + 6
+            let cz = (bb.min_z + bb.max_z) / 2
+            // 8 gold blocks core + wet sponge vault + sea lanterns
+            st_fill_box_clipped(mut chunk, canvas, cx - 1, cy, cz - 1, cx + 1, cy + 1, cz + 1, gold_block)
+            st_fill_box_clipped(mut chunk, canvas, cx - 4, cy + 4, cz - 4, cx - 2, cy + 5, cz - 2, wet_sponge)
+            st_put_world_clipped(mut chunk, canvas, cx, bb.max_y, cz, sea_lantern)
+        },
+        .MansionRoom => {
+            st_hollow_box_clipped(mut chunk, canvas, bb, dark_oak, dark_oak, dark_oak, air)
+            if (piece.variant % 5) == 0 {
+                st_add_chest_clipped(mut chunk, canvas, mut markers, kind, "minecraft:chests/woodland_mansion", (bb.min_x + bb.max_x) / 2, bb.min_y + 1, (bb.min_z + bb.max_z) / 2)
+            }
+        },
+        .DesertPyramid => {
+            let cx = (bb.min_x + bb.max_x) / 2
+            let cz = (bb.min_z + bb.max_z) / 2
+            let fy = bb.min_y + 12
+            st_hollow_box_clipped(mut chunk, canvas, BoundingBox.new(bb.min_x, fy, bb.min_z, bb.max_x, fy + 8, bb.max_z), sandstone, cut_sandstone, sandstone, air)
+            // Secret TNT chamber + 4 loot chests
+            st_hollow_box_clipped(mut chunk, canvas, BoundingBox.new(cx - 2, bb.min_y, cz - 2, cx + 2, fy - 1, cz + 2), cut_sandstone, sandstone, air, air)
+            st_fill_box_clipped(mut chunk, canvas, cx - 1, bb.min_y + 1, cz - 1, cx + 1, bb.min_y + 1, cz + 1, tnt)
+            st_add_chest_clipped(mut chunk, canvas, mut markers, kind, "minecraft:chests/desert_pyramid", cx - 2, bb.min_y + 2, cz)
+            st_add_chest_clipped(mut chunk, canvas, mut markers, kind, "minecraft:chests/desert_pyramid", cx + 2, bb.min_y + 2, cz)
+            st_add_chest_clipped(mut chunk, canvas, mut markers, kind, "minecraft:chests/desert_pyramid", cx, bb.min_y + 2, cz - 2)
+            st_add_chest_clipped(mut chunk, canvas, mut markers, kind, "minecraft:chests/desert_pyramid", cx, bb.min_y + 2, cz + 2)
+        },
+        .JungleTemple => {
+            st_hollow_box_clipped(mut chunk, canvas, bb, mossy_cobble, cobble, mossy_cobble, air)
+            let cx = (bb.min_x + bb.max_x) / 2
+            let cz = (bb.min_z + bb.max_z) / 2
+            st_add_chest_clipped(mut chunk, canvas, mut markers, kind, "minecraft:chests/jungle_temple", cx - 2, bb.min_y + 1, cz)
+            st_add_chest_clipped(mut chunk, canvas, mut markers, kind, "minecraft:chests/jungle_temple", cx + 2, bb.min_y + 1, cz)
+        },
+        .SwampHut => {
+            // Stilts
+            st_fill_box_clipped(mut chunk, canvas, bb.min_x, bb.min_y, bb.min_z, bb.min_x, bb.min_y + 2, bb.min_z, spruce_log)
+            st_fill_box_clipped(mut chunk, canvas, bb.max_x, bb.min_y, bb.min_z, bb.max_x, bb.min_y + 2, bb.min_z, spruce_log)
+            st_fill_box_clipped(mut chunk, canvas, bb.min_x, bb.min_y, bb.max_z, bb.min_x, bb.min_y + 2, bb.max_z, spruce_log)
+            st_fill_box_clipped(mut chunk, canvas, bb.max_x, bb.min_y, bb.max_z, bb.max_x, bb.min_y + 2, bb.max_z, spruce_log)
+            st_hollow_box_clipped(mut chunk, canvas, BoundingBox.new(bb.min_x, bb.min_y + 2, bb.min_z, bb.max_x, bb.max_y, bb.max_z), spruce_planks, spruce_planks, spruce_log, air)
+            st_put_world_clipped(mut chunk, canvas, bb.min_x + 2, bb.min_y + 3, bb.min_z + 2, cauldron)
+            st_put_world_clipped(mut chunk, canvas, bb.min_x + 3, bb.min_y + 3, bb.min_z + 2, crafting_table)
+        },
+        .BuriedTreasure => {
+            st_add_chest_clipped(mut chunk, canvas, mut markers, kind, "minecraft:chests/buried_treasure", bb.min_x, bb.min_y, bb.min_z)
+        },
+        .IglooTop | .IglooBasement => {
+            st_hollow_box_clipped(mut chunk, canvas, bb, stone_bricks, stone_bricks, stone_bricks, air)
+            st_add_chest_clipped(mut chunk, canvas, mut markers, kind, "minecraft:chests/igloo_chest", (bb.min_x + bb.max_x) / 2, bb.min_y + 1, (bb.min_z + bb.max_z) / 2)
+        },
+        .Shipwreck => {
+            st_add_chest_clipped(mut chunk, canvas, mut markers, kind, "minecraft:chests/shipwreck_treasure", (bb.min_x + bb.max_x) / 2, bb.min_y + 1, (bb.min_z + bb.max_z) / 2)
+        },
+        .OceanRuin => {
+            st_add_chest_clipped(mut chunk, canvas, mut markers, kind, loot, (bb.min_x + bb.max_x) / 2, bb.min_y + 1, (bb.min_z + bb.max_z) / 2)
+        },
+        .RuinedPortal => {
+            let cx = (bb.min_x + bb.max_x) / 2
+            let cz = (bb.min_z + bb.max_z) / 2
+            st_fill_box_clipped(mut chunk, canvas, cx - 2, bb.min_y + 1, cz, cx + 2, bb.min_y + 5, cz, obsidian)
+            st_fill_box_clipped(mut chunk, canvas, cx - 1, bb.min_y + 2, cz, cx + 1, bb.min_y + 4, cz, air)
+            st_add_chest_clipped(mut chunk, canvas, mut markers, kind, "minecraft:chests/ruined_portal", cx + 2, bb.min_y + 1, cz + 2)
+        },
+        .EndCityTower => {
+            st_hollow_box_clipped(mut chunk, canvas, bb, purpur, purpur, purpur, air)
+            st_put_world_clipped(mut chunk, canvas, (bb.min_x + bb.max_x) / 2, bb.max_y + 1, (bb.min_z + bb.max_z) / 2, end_rod)
+            st_add_chest_clipped(mut chunk, canvas, mut markers, StructureKind.EndCity, "minecraft:chests/end_city_treasure", (bb.min_x + bb.max_x) / 2, bb.max_y - 2, (bb.min_z + bb.max_z) / 2)
+        },
+        .EndCityShip => {
+            st_hollow_box_clipped(mut chunk, canvas, bb, purpur, purpur, air, air)
+            st_add_chest_clipped(mut chunk, canvas, mut markers, StructureKind.EndCity, "minecraft:chests/end_city_treasure", (bb.min_x + bb.max_x) / 2, bb.min_y + 2, (bb.min_z + bb.max_z) / 2)
+        },
+        .NetherFossil => {},
+    }
+}
+
+/// Generates a full `StructureStart264` for any Vanilla `StructureDef` in chunk `(cx, cz)`.
+pub fn generate_structure_start_for_def(
+    mut pack: StructureDataPack,
+    resolver: BlockStateResolver,
+    sdef: StructureDef,
+    set_id: str,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    surface_y_at: |i32, i32| -> i32,
+    dim_min_y: i32,
+    dim_max_y: i32,
+) -> Option<StructureStart264> needs { std.sys.Fs } {
+    match sdef.structure_type {
+        .Jigsaw => assemble_jigsaw_start(mut pack, resolver, sdef, set_id, seed, cx, cz, surface_y_at, dim_min_y, dim_max_y),
+        .Stronghold => .Some(build_stronghold_start(seed, cx, cz, move set_id.clone())),
+        .Fortress => .Some(build_nether_fortress_start(seed, cx, cz, move set_id.clone())),
+        .Mineshaft => .Some(build_mineshaft_start(seed, cx, cz, move set_id.clone(), false)),
+        .MineshaftMesa => .Some(build_mineshaft_start(seed, cx, cz, move set_id.clone(), true)),
+        .OceanMonument => .Some(build_ocean_monument_start(seed, cx, cz, move set_id.clone())),
+        .WoodlandMansion => .Some(build_woodland_mansion_start(seed, cx, cz, move set_id.clone(), surface_y_at((cx << 4) + 8, (cz << 4) + 8))),
+        _ => .Some(build_single_scattered_start(sdef, move set_id.clone(), seed, cx, cz, surface_y_at((cx << 4) + 8, (cz << 4) + 8))),
+    }
+}

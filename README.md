@@ -1,152 +1,196 @@
-<p align="center">
-  <img src="docs/assets/logo.svg" width="84" height="84" alt="BeichenMC logo">
-</p>
-
-<h1 align="center">BeichenMC <span lang="zh-Hans">北辰</span></h1>
-
-<p align="center">
-  A fast, MIT-licensed Minecraft: Java Edition 26.4 server — rewritten in Rust, now being re-rewritten in Blood.
-</p>
+# BeichenMC 北辰
 
 <p align="center">
   <a href="https://beichen.uhce.top">Website</a> ·
   <a href="https://beichen.uhce.top/downloads">Downloads</a> ·
   <a href="https://beichen.uhce.top/docs">Docs</a> ·
   <a href="https://beichen.uhce.top/plugins">27 Plugins</a> ·
+  <a href="https://beichen.uhce.top/tech">Tech &amp; Benchmarks</a> ·
   <a href="https://beichen.uhce.top/calculator">Calculator</a> ·
   <a href="https://github.com/beichenmc/beichenmc/discussions">Discussions</a>
 </p>
 
-<p align="center">
-  <a href="https://beichen.uhce.top">
-    <img src="docs/assets/world-preview.jpg" alt="Minecraft 26.4 gameplay running on BeichenMC" width="100%">
-  </a>
-</p>
+**A Minecraft server, rewritten in Rust, now re-rewritten in [Blood](https://github.com/anomalyco/blood).**
 
-> **WIP — Blood Rewrite in Progress:** The current release on `main` is the Rust engine. BeichenMC is actively being **re-rewritten from scratch in Blood** — replacing the Rust server, edge proxy, Paper JVM bridge host, and all 27 WebAssembly plugins with a pure-Blood engine and zero-WASM, capability-isolated hot-reloadable native plugins. Once parity and benchmarks overtake the Rust engine, the Blood rewrite will replace `main` as BeichenMC v2.
+[Download v1.0.0-alpha.1 for Linux x86-64](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.1) · [Rust v0.5.8 downloads](https://github.com/beichenmc/beichenmc/releases/tag/v0.5.8)
 
-BeichenMC runs without a JVM by default. On an [Intel Xeon Platinum 8268](#benchmarks-at-a-glance), it generated **98,596 post-processed Overworld chunks in 9 min 16 s** with **630.8 MiB peak memory**, and delivered **100% 100-player scatter coverage in 29.6 s** with **0.32 ms median client RTT**, **36.87 ms overall mean MSPT**, and **2,006.1 MiB peak memory**. It supports **native datapacks**, **27 free WebAssembly plugins**, an optional JVM bridge for **Paper plugins**, and a companion proxy for older Java clients.
+This is the first Blood alpha for **Minecraft: Java Edition 26.4.1**. Test it on a copy of your world. The Linux archive includes the server, `xb_pregen` and 27 native plugins. It does not load Rust-era WASM binaries.
 
-## Running
+BeichenMC (`xbeichen`) is an open-source, MIT-licensed, pure-Blood (**`0.0.23`**) backend engine for Minecraft: Java Edition 26.4 / 26.4.1 (`protocol 778` / `779`). It runs behind the companion pure-Blood edge proxy **`beichenmc-proxy`** using **Velocity Modern Forwarding (v4, HMAC-SHA256)**, keeping TLS, authentication, cross-version protocol translation, and Bedrock crossplay outside the simulation loop.
 
-Download the prebuilt binary for **Linux**, **Windows**, or **Linux ARM64** from the [downloads page](https://beichen.uhce.top/downloads) (or import the [Pterodactyl / Pelican egg](deploy/pterodactyl/egg-beichenmc.json)).
+The previous implementation is on [rust-v0.5](https://github.com/beichenmc/beichenmc/tree/rust-v0.5). The [proxy](https://github.com/beichenmc/beichenmc-proxy) and optional [Paper bridge](https://github.com/beichenmc/beichen-paper-bridge) are separate projects.
 
-On Linux:
+> **Pre-Alpha Toolchain Note:** Blood `0.0.23` is a **pre-alpha** compiler and runtime. Prebuilt Linux release tarballs (containing `xbeichen`, `xb_pregen`, and the 27 built-in MIT `.so` plugins) are published on GitHub Releases so operators can run BeichenMC without building from source. To build from source, install the pinned Blood `0.0.23` toolchain (see [Quickstart](#quickstart)).
 
-```sh
-chmod +x beichenmc
-./beichenmc --extract --accept-eula
-./beichenmc nogui
-```
+---
 
-On Windows (PowerShell):
+## Highlights
 
-```powershell
-.\beichenmc-v0.4.20-windows-x86_64.exe --extract --accept-eula
-.\beichenmc-v0.4.20-windows-x86_64.exe nogui
-```
+- **Pure Blood `0.0.23` workspace (78 packages, 988/988 tests):** 44 core engine packages under `pkg/`, 30 plugin/mod packages under `plugins/` (27 built-in MIT plugins + 3 reference/demo packages), and 4 applications under `apps/` (`xbeichen`, `xb_pregen`, `xb_probe`, `xb_seedmap`).
+- **Full Vanilla 26.4.1 worldgen & parity:** Multi-dimension Overworld, Nether, and End noise world generation (`--worldgen vanilla` / `--generator vanilla`), flat generator support, and **42/42 differential Vanilla oracles** verified via `apps/xb_probe`.
+- **Enforced architecture (`tools/check-arch.sh` 4/4 gates):** Strict acyclic Tier 0–5 package DAG (270 edges, 0 cycles, 0 upward deps), mandatory `caps: []` across all 30 plugin/mod manifests, `<= 3,000` LOC hygiene gate (with ratcheted legacy allowlist), and zero-warning `blood lint` on `pkg/xb_server` and `pkg/xb_net`.
+- **Capability-isolated hot-reload plugins (27 built-in MIT `.so` plugins):** Compiled against `pkg/xb_api` with `caps: []` so the Blood compiler statically forbids filesystem, network, process, environment, and unsafe access. Live `/xreload` runs over `std.hot` boxed state with 64-bit `ABI_SCHEMA_HASH` probing (`0x93C4A7457C255BC0`), `sigsetjmp` signal containment, **3-fault / 60s quarantine**, and an **8-revision auto-rollback ring**.
+- **Pure-Blood Native Modding SDK (`.xbmod`):** Register custom items, blocks (Vanilla backing states), entities, recipes, and MC 26.4.1 data-driven synced registries with automatic merged SHA-1 server resource packs and typed `beichen:mod/<mod_id>` payload channels — zero JVM, zero Mixin, zero WebAssembly. See [docs/MODDING_GUIDE.md](docs/MODDING_GUIDE.md).
+- **Data-oriented hot paths & formal checks:** `@derive(std.SoA)` columnar entity tables (`pkg/xb_entity`), `std.simd.f64x4` vectorized sweeps, `@budget(max_heap_allocs: 0)` zero-alloc hot paths, `verify` model checking on chunk persistence (`pkg/xb_world_sim`) and anti-dupe item conservation (`pkg/xb_menu`), and deterministic simulation tests (`SimHost`) + pure-Blood VM fuzzing.
+- **Companion proxy (`beichenmc-proxy`):** Pure-Blood Java 1.20–26.4.1 (`763–779`) + native Bedrock 1.26.70 (`2225`/`2259`, RakNet v11 & NetherNet WebRTC) edge proxy backed by system **OpenSSL 3** (`libssl`/`libcrypto`). See [docs/PROXY_SETUP.md](docs/PROXY_SETUP.md).
+- **Optional Paper/Spigot/Bukkit JVM bridge (`beichen-paper-bridge`):** Separate **GPLv3-licensed** repository (`beichenmc/beichen-paper-bridge`) providing JDK 25 `java.lang.classfile` + FFM native plugin hosting. BeichenMC dispatches trusted native bridge calls unguarded (`HotLoader.invoke_unguarded`), allowing embedded HotSpot to run at **full C2 JIT speed** while untrusted Tier-B `.so` plugins remain inside the `sigsetjmp` fault guard.
 
-BeichenMC bundles zero Mojang files. The one-time `--extract --accept-eula` step downloads Mojang's official 26.4 server JAR and unpacks game tables locally into `./vanilla-data/` under the [Minecraft EULA](https://aka.ms/MinecraftEULA) (Java 25 is used only for this step; once `./vanilla-data/` exists, you can copy it anywhere and run BeichenMC with zero Java installed).
+---
 
-The [docs](https://beichen.uhce.top/docs) cover moving an existing Vanilla/Paper/Purpur world, `systemd`, hosting panels, plugins, and updating.
+## Benchmarks
 
-## What's included
+Measured on **Intel Xeon Platinum 8268 @ 2.90 GHz** (`4` server cores pinned via `taskset -c 0-3`, client driver on cores `4-5`, Debian 13, `3` clean trials per suite, full Vanilla `26.4.1` worldgen on `seed=424242`, `vd=6`; Blood `0.0.23` `--release --opt 3 --lto full --pgo use=... --export-rt` `x86-64-v3` vs Rust `v0.5.11` `x86_64-v4` AVX-512 vs Vanilla `26.4.1` on Temurin JDK 25 `-Xms2048M -Xmx2048M`):
 
-- **`beichenmc` (Standalone Server)** — Minecraft: Java Edition 26.4 server with built-in Mojang `online-mode=true` auth (X25519 + HKDF-SHA256), multi-core mob ticking, fast `/pregen` world generation, live `/viewdistance` and `/mobcap` tuning, and Paper/Spigot/Purpur gameplay knobs in `beichenmc.yml`.
-- **Full Native Datapack Support** — Drop standard folder or `.zip` datapacks into `<world>/datapacks/` for custom worldgen (biomes, dimensions, noise, structure templates), loot tables, predicates, item modifiers, functions/macros, recipes, tags, advancements, and enchantments — with `pack.mcmeta` `overlays`, `filter.block`, and live `/datapack` + `/reload`.
-- **Paper Plugin Compatible (Optional JVM Bridge) + 27 Free WebAssembly Plugins** — Want to run existing **Paper / Spigot / Bukkit `.jar` plugins**? Enable the optional JVM bridge (`[native_plugins]` with `beichen-paper-bridge`, requires Java 25+) to run standard Paper `.jar` plugins directly on BeichenMC, even side-by-side with native plugins. Prefer zero-JVM performance? Drop any of our **27 free MIT-licensed WebAssembly (`.wasm`) plugins** (world editing, block rollback, regions, claims, permissions, essentials, menus, vanish, proximity voice, Discord) into `plugins/` — browse all 27 at [beichen.uhce.top/plugins](https://beichen.uhce.top/plugins).
-- **`beichenmc-proxy` (Optional Edge Proxy)** — Native Rust proxy in this same repository adding **Java 1.20–26.4** multi-version support, Auth/Limbo, moderation, and anti-bot protection. See [`deploy/proxy/README.md`](deploy/proxy/README.md).
-
-## Plugins: WebAssembly & Paper (`.jar`)
-
-BeichenMC supports **two plugin paths side-by-side** in the same server:
-
-```text
-server/
-├─ beichenmc
-├─ server.toml
-├─ plugins/           ← WebAssembly plugins (.wasm / .cwasm + optional .toml) — zero JVM
-│  └─ native/         ← Optional Paper JVM bridge files (libbeichen_paper_bridge.so/.dll + 2 bridge JARs)
-└─ paper-plugins/     ← Standard Paper / Spigot / Bukkit .jar plugins
-```
-
-- **Zero-JVM WebAssembly plugins (`plugins/`):** Drop any `.wasm` (or precompiled `.cwasm`) plugin + its `.toml` manifest into `plugins/` and start the server — no Java required.
-- **Paper / Spigot / Bukkit `.jar` plugins (`paper-plugins/`):**
-  1. Place the 3 **`beichen-paper-bridge`** files (`libbeichen_paper_bridge.so` on Linux or `beichen_paper_bridge.dll` on Windows, `paper-bridge.jar`, and `paper-bridge-agent.jar`) in `plugins/native/`. *(Prebuilt release binaries already include the native plugin host; if compiling from source, build with `--features native-plugins`.)*
-  2. Enable the native plugin host in `server.toml`:
-     ```toml
-     [native_plugins]
-     enabled = true
-     ```
-  3. Drop your `.jar` plugins into `paper-plugins/` (requires **Java 25+** on the host/container and `eula=true` in `eula.txt`).
-  4. Restart `beichenmc`. On first boot with `.jar` files present, the bridge automatically downloads & patches Paper locally into `paper-bridge-cache/` and loads your `.jar` plugins alongside any `plugins/*.wasm` plugins.
-
-> **Zero overhead when idle:** If `paper-plugins/` has no `.jar` files, `beichen-paper-bridge` automatically skips Paperclip and JVM startup completely (0 MB JVM RAM, 0 ms startup cost) until you drop a `.jar` in and restart. See [`docs/configuration.md`](docs/configuration.md#paper-plugin-compatibility-optional-jvm-bridge) for memory tuning (`paper-bridge.toml`) and 26.3↔26.4 cross-protocol mapping details.
-
-## Benchmarks at a glance
-
-On the same **Intel Xeon Platinum 8268** VM (4 server vCPUs, 2 client vCPUs), BeichenMC v0.4.3 generated a fully post-processed 98,596-chunk Overworld in **12.6% less wall time** and **6.8× less peak memory** than Paper. We timed one fresh process per engine through save and exit: BeichenMC’s offline generator versus a Paper server with an asynchronous generation plugin.
-
-| Four generation workers | BeichenMC v0.4.3 | BeichenMC v0.4.2 | Paper 26.4 #67 (alpha) |
+| Suite / Metric (3-Trial Medians) | **BeichenMC v1.0.0-alpha.1 (Blood `0.0.23` PGO+LTO)** | BeichenMC `rust-v0.5` (`v0.5.11`, AVX-512) | Vanilla `26.4.1` (JDK 25) |
 |---|---:|---:|---:|
-| Elapsed time | 556.12 s | 479.00 s | 636.53 s |
-| Chunks per second | 177.3 | 205.8 | 154.9 |
-| Peak process memory | 630.8 MiB | 442.4 MiB | 4,301.8 MiB |
-| On-disk footprint (100 `.mca`) | 874.8 MiB | 967.6 MiB | — |
+| **Server binary size** | **`25.56 MiB`** | `79.43 MiB` | `61.21 MiB` (`.jar`) |
+| **Cold boot (`4c`) / Idle RSS** | `1,518 ms` / **`146.8 MiB`** | **`1,116 ms`** / `168.8 MiB` | `13,034 ms` / `1,412.9 MiB` |
+| **Cold boot (`4c`) + 38 native `.so` plugins** | **`1,502 ms`** / **`153.2 MiB`** | — | — |
+| **`mobs500` (500 zombies, 10s): MSPT mean / p99** | **`5.94 ms`** / **`8.87 ms`** | `9.60 ms` / `13.80 ms` | `22.00 ms` / `54.40 ms` |
+| **`mobs500`: Chat RTT p99 / 10s CPU / Peak RAM** | **`4.53 ms`** / **`1.85 s`** / **`164.2 MiB`** | `10.36 ms` / `4.48 s` / `355.0 MiB` | `41.87 ms` / `23.10 s` / `1,918.8 MiB` |
+| **`idle20` (20 players, `vd=6`): MSPT mean / 5s CPU / Peak RAM** | `10.90 ms` / **`1.33 s`** / **`370.3 MiB`** | **`8.40 ms`** / `1.48 s` / `687.0 MiB` | `20.80 ms` / `5.91 s` / `2,548.1 MiB` |
+| **`stream20` (20 walking, 4s): New unique chunks (`0` dupes) / Peak RAM** | **`1,411`** (`+15.8%`) / **`393.2 MiB`** | `1,218` / `714.7 MiB` | `504` / `2,546.8 MiB` |
+| **`stream20`: Sustained TPS / MSPT mean / Chat RTT p99** | `19.25` / `46.10 ms` / `33.77 ms` | **`19.98`** / **`22.60 ms`** / **`2.86 ms`** | `20.10` / `26.20 ms` / `89.07 ms` |
+| **Vanilla `26.4.1` pregen (`4t` / `6t`, `729` ch): ch/s & Peak RSS** | **`187.9`** / **`245.9 ch/s`** (**`153.8 MiB`**) | `163.3` / `198.6 ch/s` (`535.3 MiB`) | — |
 
-For gameplay, four vCPUs ran the server and proxy while two vCPUs ran 100 bots (50 native Java 26.4 clients and 50 translated Java 1.21.11 clients). BeichenMC v0.4.3 and v0.4.2 ran in paired ABBA rounds on the same VM (`3` trials each, medians below); Paper ran separately on the same VM (`3` trials).
+*Candid summary:* Blood `0.0.23` PGO+LTO uses **`1.8×–3.5×` less RAM**, ships a **`3.1×` smaller binary**, leads AVX-512 Rust by **`1.62×` MSPT / `2.42×` less CPU** on `mobs500`, **`+15.1%–23.8%`** on multi-threaded Vanilla `26.4.1` pregen, and **`+15.8%`** on strict 4s live chunk throughput; Rust `v0.5.11` still leads on `stream20` tick-thread headroom (`22.6 ms` vs `46.1 ms` MSPT) and `idle20` MSPT (`8.4 ms` vs `10.9 ms`, though Blood uses `10%` less CPU).
 
-| 100-client test | BeichenMC v0.4.3 | BeichenMC v0.4.2 | Paper 26.4 #67 (alpha) |
-|---|---:|---:|---:|
-| Elapsed time for 2,600 ticks (130 s floor) | **140.72 s** | 169.75 s | 775.68 s |
-| Overall tick, mean / P99 | **36.87 / 85.67 ms** | 53.61 / 105.90 ms | 203.98 / 908.66 ms |
-| Player-chunk views sent by tick 800 | **40,100 / 40,100** (in 29.6 s) | 14,556 / 40,100 | 40,100 / 40,100 (in ~181 s) |
-| All 100 players playable 3×3 (client TCP) | **1.33 s** | 4.91 s | — |
-| Roam + 4× spectator tick, mean / P99 | **49.98 / 79.25 ms** | 83.04 / 112.69 ms | 441.67 / 1,005.58 ms |
-| Arena tick, P50 / P99 | **20.40 / 33.05 ms** | 25.86 / 49.33 ms | 17.36 / 790.39 ms |
-| Peak server memory | **2,006.1 MiB** | 3,024.5 MiB | 12,256.8 MiB |
-| Client ping RTT, P50 / P99 | **0.32 / 44.15 ms** | 101.59 / 185.75 ms | 0.76 / 913.04 ms |
-| Real interaction latency, Wave B / Wave C P50 | **34.44 / 32.50 ms** | 125.53 / 54.91 ms | — |
+Methodology and reproducible harness (cold `boot`, 20-player VD=6 `stream20`, settled `idle20`, and 500-zombie `mobs500` on seed `424242` with `--generator vanilla`): [`tools/perf_v2_bench.py`](tools/perf_v2_bench.py).
 
-**Scope & fairness note:** BeichenMC v0.4.3 closes the v0.4.2 scatter coverage and ping latency gaps—delivering all **40,100 / 40,100** scatter views in **29.6 s** and all **1,604 / 1,604** fast-spectator stop views on every trial—while cutting peak memory to **2.0 GiB** and running **5.5× faster** end-to-end than Paper. Each engine generated its own terrain from seed `20260930` and timed ticks at different hook boundaries; Paper still spawned more total entities (`13,183` vs `5,226`) and sent more total bytes (`3,328 MiB` vs `608 MiB`, largely due to longer wall time during timed roaming).
-
-[Method, all four phases, per-phase breakdown and limitations](docs/perf/v0.4.3-xeon-benchmarks.md) · [Per-trial data](docs/perf/data/v0.4.3-xeon/results.json) · [Previous v0.4.2 report](docs/perf/v0.4.2-xeon-benchmarks.md)
-
-## Building from source
-
-Compiling from source requires only a recent stable Rust toolchain — zero Java and zero Mojang assets needed to build:
-
-```sh
-cargo build -p beichen-server --release
-./target/release/beichenmc --extract --accept-eula
-./target/release/beichenmc nogui
+```bash
+python3 tools/perf_v2_bench.py --self-test
 ```
 
-To include the opt-in native plugin host (used by the optional Paper plugin JVM bridge), build with `--features native-plugins` (prebuilt release binaries include it; disabled until `[native_plugins] enabled = true` in `server.toml`).
+---
 
-To build the companion edge proxy or optional offline `.wasm` → `.cwasm` plugin precompiler:
+## Quickstart
+
+Download the archive and `SHA256SUMS` from the [alpha release](https://github.com/beichenmc/beichenmc/releases/tag/v1.0.0-alpha.1). Install OpenSSL 3 and a JDK 25 for one-time extraction. Review the [Minecraft EULA](https://aka.ms/MinecraftEULA) before running the acceptance commands. For a local-only trial:
 
 ```sh
-cargo build --release -p beichen-proxy --bin beichenmc-proxy
-cargo build --release -p beichen-plugin-compile
+sha256sum -c SHA256SUMS
+tar -xzf beichenmc-v1.0.0-alpha.1-linux-x86_64.tar.gz
+cd beichenmc-v1.0.0-alpha.1-linux-x86_64
+./xbeichen --extract --accept-eula --out ./vanilla-data
+./xbeichen --accept-eula --bind 127.0.0.1 --vanilla-data ./vanilla-data --plugin-dir ./plugins
 ```
+
+Keep the backend private. For public access, configure [the proxy and authenticated forwarding](docs/PROXY_SETUP.md). Load native libraries only from trusted sources.
+
+## Build from source
+
+### 1. Install Blood `0.0.23`
+
+Install the pinned Blood `0.0.23` toolchain (or download a prebuilt release tarball from GitHub Releases):
+
+Linux prerequisites: glibc 2.27+, Clang 16+, and a Haswell/Zen or newer CPU (set `BLOOD_CPU=generic` for older/mixed CPUs).
+
+```bash
+curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh -o /tmp/blood-install.sh
+echo "efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3  /tmp/blood-install.sh" | sha256sum -c -
+sh /tmp/blood-install.sh --version 0.0.23
+rm -f /tmp/blood-install.sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood --version
+```
+
+### 2. Verify the workspace
+
+```bash
+export BLOOD_DB=/tmp/blood-db-xbeichen
+blood check --all-errors
+./tools/check-arch.sh
+./tools/check-eula.sh
+python3 tools/pre_public_audit.py --repo .
+blood test --all-reaching --skip-tag vanilla
+```
+
+### 3. Build the server & tools
+
+Pass `--export-rt` when building `xbeichen` so hot-reloadable Tier-B `.so` plugins and `.xbmod` mods share the host Blood runtime:
+
+```bash
+mkdir -p dist
+blood build --release --export-rt xbeichen.main -o ./dist/xbeichen
+blood build --release xb_pregen.main -o ./dist/xb_pregen
+blood build --release xb_probe.main -o ./dist/xb_probe
+```
+
+### 4. Extract local Vanilla 26.4 data & accept the EULA
+
+BeichenMC ships **zero Mojang assets**. Before running with full Vanilla data, accept the [Minecraft EULA](https://aka.ms/MinecraftEULA) and extract data locally from your own server JAR:
+
+```bash
+./dist/xbeichen --extract --accept-eula --out ./vanilla-data --jar /path/to/server.jar
+blood test --all-reaching
+```
+
+At runtime, `xbeichen` enforces `<work-dir>/eula.txt` before opening any socket (or pass `--accept-eula`):
+
+```bash
+mkdir -p ./run
+printf 'eula=true\n' > ./run/eula.txt
+```
+
+See [docs/EULA_COMPLIANCE.md](docs/EULA_COMPLIANCE.md) for full details.
+
+### 5. Run behind `beichenmc-proxy`
+
+```bash
+openssl rand -hex 32 > ./run/forwarding.secret
+chmod 600 ./run/forwarding.secret
+
+./dist/xbeichen --bind 127.0.0.1 --port 25566 --work-dir ./run \
+  --world-dir ./run/world --vanilla-data ./vanilla-data --worldgen vanilla \
+  --forwarding modern --velocity-secret-file ./run/forwarding.secret --view-distance 6
+```
+
+See [docs/PROXY_SETUP.md](docs/PROXY_SETUP.md) for the matching `beichenmc-proxy` configuration, OpenSSL 3 notes, and the complete CLI flag reference.
+
+---
 
 ## Documentation
 
-- [Admin Docs (Website)](https://beichen.uhce.top/docs) — setup, moving worlds, `systemd`, Pterodactyl/Pelican egg
-- [`docs/configuration.md`](docs/configuration.md) — `server.properties`, `beichenmc.yml`, datapacks, Paper plugin JVM bridge, `/pregen`, `/viewdistance`, `/mobcap`, and full crate layout
-- [`deploy/proxy/README.md`](deploy/proxy/README.md) — Java 1.20–26.4 companion edge proxy templates
-- [`docs/plugin-api.md`](docs/plugin-api.md) — WebAssembly Plugin SDK reference
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — tick loop, parallel entity engine, and runtime data model
-- [`SECURITY.md`](SECURITY.md) — security model, fuzzing suite, and vulnerability reporting
-- [`docs/EULA_COMPLIANCE.md`](docs/EULA_COMPLIANCE.md) — zero-asset Minecraft EULA compliance and `check-eula`
+| Document | Contents |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Tier 0–5 DAG, `xb_server` domain layout, architectural gates, guarded vs unguarded dispatch |
+| [docs/PLUGIN_GUIDE.md](docs/PLUGIN_GUIDE.md) | Tier-A/Tier-B plugins, `ABI_SCHEMA_HASH`, quarantine/rollback, `SimHost`, all 27 MIT plugins |
+| [docs/MODDING_GUIDE.md](docs/MODDING_GUIDE.md) | `.xbmod` bundles, custom items/blocks/entities, synced registries, SHA-1 resource packs |
+| [docs/PROXY_SETUP.md](docs/PROXY_SETUP.md) | Pure-Blood `beichenmc-proxy`, Java/Bedrock crossplay, OpenSSL 3 crypto, CLI & RCON |
+| [docs/EULA_COMPLIANCE.md](docs/EULA_COMPLIANCE.md) | Zero-Mojang-assets policy, local `--extract` workflow, runtime `eula.txt` gate |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes for `v1.0.0-alpha.1` and `rust-v0.5` history pointer |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Contributor setup, required checks, clean-room & PII-free git hygiene |
+| [SECURITY.md](SECURITY.md) | Supported versions, private vulnerability reporting, threat model & toolchain notes |
 
-## Contributing & bug reports
+---
 
-If a mob, farm, redstone circuit, or command behaves differently from vanilla 26.4, please [open an issue](https://github.com/beichenmc/beichenmc/issues/new/choose) with steps to reproduce it — real-world parity reports are hugely helpful. For setup questions or ideas, join [GitHub Discussions](https://github.com/beichenmc/beichenmc/discussions).
+## Workspace Layout
 
-## License
+```text
+xbeichen/
+├─ workspace.blood         # Workspace manifest (pkg/*, plugins/*, apps/*)
+├─ LICENSE                 # MIT License
+├─ apps/
+│  ├─ xbeichen/            # MC 26.4/26.4.1 server binary entrypoint & CLI
+│  ├─ xb_pregen/           # Parallel/headless Vanilla chunk pregenerator
+│  ├─ xb_probe/            # Offline differential Vanilla oracle probe (42/42)
+│  └─ xb_seedmap/          # Biome/slime/worldgen seed map CLI
+├─ pkg/                    # 44 core pure-Blood engine packages (see docs/ARCHITECTURE.md)
+├─ plugins/                # 30 packages: 27 built-in MIT plugins + 3 reference/demo packages
+├─ docs/                   # Architecture, plugin, modding, proxy, and EULA docs
+└─ tools/
+   ├─ check-arch.sh        # 4-gate architecture checker (DAG, caps, LOC, blood lint)
+   ├─ check-eula.sh        # EULA, license, and clean-room hygiene gate
+   ├─ pre_public_audit.py  # Automated open-source pre-publish auditor
+   ├─ perf_v2_bench.py     # Unified benchmark harness (boot, stream20, idle20, mobs500)
+   └─ *_e2e.py             # End-to-end and differential parity suites
+```
 
-BeichenMC (`crates/*`, `xtask`, WIT definitions, guest SDK crates, and the built-in proxy crates) is licensed under the [MIT License](LICENSE). Third-party attributions are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+---
 
-BeichenMC is an unofficial open-source project and is not approved by or associated with Mojang or Microsoft.
+## License, EULA & Clean-Room Notice
+
+- **License:** `xbeichen` and `beichenmc-proxy` are released under the [MIT License](LICENSE) (`Copyright (c) 2026 XBeichen Contributors`). The optional JVM/Paper plugin bridge ([`beichen-paper-bridge`](https://github.com/beichenmc/beichen-paper-bridge)) lives in a **separate GPLv3-licensed repository** and is not linked into or distributed with this MIT workspace.
+- **Minecraft EULA:** This repository contains **zero Mojang assets, JARs, class files, NBT blobs, region files, or extracted `vanilla-data/`**. Operators must agree to Mojang's [Minecraft EULA](https://aka.ms/MinecraftEULA) before running or extracting data.
+- **Clean-room engineering:** BeichenMC is independently implemented from public wire/format specifications and black-box behavioral parity tests, with zero third-party proprietary assets.
+- **Not affiliated with Mojang or Microsoft.** "Minecraft" is a trademark of Mojang Synergies AB.

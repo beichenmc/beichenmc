@@ -1,0 +1,1555 @@
+/// Stage 7 state, vanilla data loading, tick/weather/chat helpers, command context,
+/// op-level checks, selector resolution, and block/coordinate/score parsing helpers.
+namespace xb_server
+
+pub const MAX_S7_VOLUME: i64 = 32768
+pub const MAX_S7_UNLOADED_CHUNKS: u64 = 64u64
+pub const MAX_S7_EXECUTE_BUDGET: u32 = 4096u32
+priv const DEFAULT_WEATHER_DURATION: i32 = 6000
+priv const S7_I32_MAX_I64: i64 = 2147483647i64
+priv const S7_I32_MAX_U32: u32 = 2147483647u32
+
+/// Live falling-block entity spawned by `/summon minecraft:falling_block`.
+@derive(Show)
+pub struct S7FallingBlock {
+    pub entity_id: i32,
+    pub pos_x: f64,
+    pub pos_y: f64,
+    pub pos_z: f64,
+    pub vel_x: f64,
+    pub vel_y: f64,
+    pub vel_z: f64,
+    pub state_id: u32,
+    pub start_y: f64,
+    pub fall_ticks: u32,
+    pub hurt_entities: bool,
+    pub alive: bool,
+}
+
+/// Short-lived lightning bolt spawned by `/summon minecraft:lightning_bolt`.
+@derive(Copy)
+pub struct S7LightningBolt {
+    pub dim: xb_survival.SurvivalDim,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    /// Channeling trident thrower entity id, or -1 for natural/command bolts.
+    pub cause: i32,
+    pub visual_only: bool,
+}
+
+/// One advancement criterion with its vanilla trigger id and extracted subject condition.
+pub struct S7AdvCriterion {
+    pub name: str,
+    pub trigger: str,
+    pub subject: str,
+}
+
+/// Advancement display/reward/criteria metadata parsed from `vanilla-data` advancement JSON.
+pub struct S7AdvMeta {
+    pub criteria: Vec<S7AdvCriterion>,
+    pub rewards_recipes: Vec<str>,
+    pub rewards_loot: Vec<str>,
+    pub rewards_xp: i32,
+    pub frame: i32,
+    pub background: Option<str>,
+    pub title: str,
+    pub description: str,
+    /// English title, when the vanilla data has the language file.
+    pub title_text: Option<str>,
+    pub has_display: bool,
+    pub icon_item: str,
+    pub icon_components: xb_nbt.NbtCompound,
+    pub show_toast: bool,
+    pub announce_to_chat: bool,
+    pub hidden: bool,
+    pub telemetry: bool,
+}
+
+/// Per-server Stage 7 rules, loot, advancements, tags, and tick controller state.
+pub struct Stage7State {
+    pub loot_reg: xb_loot.LootTableRegistry,
+    pub tick_ctrl: xb_commands.TickController,
+    /// Ticks run and time spent in the current `tick sprint`.
+    pub sprint_ticks_run: u32,
+    pub sprint_ms: f64,
+    pub gamerules: xb_rules.GameRules,
+    pub world_border: xb_rules.WorldBorder,
+    pub world_time: xb_rules.WorldTime,
+    pub weather: xb_rules.WeatherState,
+    pub weather_rng: xb_rng.LegacyRandom,
+    pub scoreboard: xb_rules.ScoreboardSystem,
+    pub sb_sent: SbSentState,
+    pub sb_flushed_rev: u64,
+    pub advancements: xb_rules.AdvancementRegistry,
+    pub adv_meta: Map<str, S7AdvMeta>,
+    /// Vanilla `en_us.json` translation table used to render command feedback.
+    pub lang: Map<str, str>,
+    /// Shared verified Brigadier command tree, language table, and registries (`xb_commands`).
+    pub cmd_tree: xb_commands.OcmTree,
+    pub cmd_lang: xb_commands.OcmLang,
+    pub cmd_regs: xb_commands.OcmRegs,
+    /// True only when a `commands.json` / `tree.json` report was accepted into `cmd_tree`.
+    pub cmd_report_loaded: bool,
+    pub adv_tree: AdvTree,
+    /// What each player's client knows, by progress key.
+    pub adv_sync: Map<str, AdvSync>,
+    pub adv_sync_dirty: bool,
+    pub adv_progress: Map<str, xb_rules.PlayerProgress>,
+    /// Per-player vanilla statistics counters, keyed by player name.
+    pub player_stats: Map<str, PlayerStats>,
+    pub adv_catalog: xb_advancements.Catalog,
+    pub adv_index: Map<str, xb_advancements.PlayerIndex>,
+    pub adv_last_inside: Map<str, u32>,
+    /// Transient per-connection fall/levitation/lava-ride tracking for triggers.
+    pub adv_fall_start: Map<u64, (f64, f64, f64)>,
+    pub adv_fall_explosion_cause: Map<u64, (i32, f64)>,
+    pub adv_lev_start: Map<u64, (f64, f64, f64, i32)>,
+    pub adv_lava_ride_start: Map<u64, (f64, f64, f64)>,
+    /// Zombie villager cure initiator (`mob eid -> player conn_raw`).
+    pub adv_cure_cause: Map<u32, u64>,
+    pub entity_tags: Map<i32, Set<str>>,
+    pub entity_no_ai: Set<i32>,
+    pub entity_invulnerable: Set<i32>,
+    pub player_attributes: Map<str, f64>,
+    /// Attribute modifiers keyed by `eid:attr|modifier_id` → `(operation, amount)`.
+    pub attr_modifiers: Map<str, (str, f64)>,
+    pub selector_counter: u64,
+    pub trade_registry: xb_mobs.TradeRegistry,
+    pub spawners: SpecialSpawnerState,
+    pub falling_blocks: Vec<S7FallingBlock>,
+    pub lightning_bolts: Vec<S7LightningBolt>,
+    pub forced_chunks: Map<i64, Set<i64>>,
+    /// Raw NBT compounds passed to `/summon` for non-mob extra entities
+    /// (arrows, projectiles), so `data get entity` reports the reference's
+    /// saved keys (`pickup`, `damage`, `Owner`, `Item`, ...).
+    pub extra_summon_nbt: Map<u32, xb_nbt.NbtCompound>,
+    /// `/spawnpoint` respawn targets keyed by player connection raw id:
+    /// `(dimension, x, y, z, yaw)`.
+    pub respawn_points: Map<u64, (xb_survival.SurvivalDim, i32, i32, i32, f32)>,
+    /// Connections whose respawn point was set by `/spawnpoint` (`forced = true`).
+    pub respawn_forced: Set<u64>,
+    priv wb_damaged_buf: Vec<u64>,
+    priv fb_capture: bool,
+    priv fb_packets: Vec<xb_proto.TextComponent>,
+    priv fb_errs: Vec<bool>,
+    priv fb_fallbacks: Vec<str>,
+}
+
+/// Pure asset-free Stage 7 constructor (built-in loot tables and advancements).
+/// Vanilla JSON data is loaded later by `stage7_load_vanilla_data` inside `open_world_persistence`.
+pub fn Stage7State.new_builtin(seed: i64) -> Stage7State {
+    Stage7State {
+        loot_reg: xb_loot.LootTableRegistry.default_builtin(),
+        tick_ctrl: xb_commands.TickController.new(),
+        sprint_ticks_run: 0u32,
+        sprint_ms: 0.0,
+        gamerules: xb_rules.GameRules.default(),
+        world_border: xb_rules.WorldBorder.default(),
+        world_time: xb_rules.WorldTime.new(0i64, 6000i64),
+        weather: xb_rules.WeatherState.default(),
+        weather_rng: xb_rng.LegacyRandom.new(seed ^ 0x57656174686572i64),
+        scoreboard: xb_rules.ScoreboardSystem.new(),
+        sb_sent: SbSentState.empty(),
+        sb_flushed_rev: 0u64,
+        advancements: xb_rules.AdvancementRegistry.default_builtin(),
+        adv_meta: Map.new(),
+        lang: Map.new(),
+        cmd_tree: xb_commands.ocm_fallback_tree(),
+        cmd_lang: xb_commands.ocm_empty_lang(),
+        cmd_regs: xb_commands.ocm_empty_regs(),
+        cmd_report_loaded: false,
+        adv_tree: AdvTree.new(),
+        adv_sync: Map.new(),
+        adv_sync_dirty: false,
+        adv_progress: Map.new(),
+        player_stats: Map.new(),
+        adv_catalog: xb_advancements.Catalog.new(),
+        adv_index: Map.new(),
+        adv_last_inside: Map.new(),
+        adv_fall_start: Map.new(),
+        adv_fall_explosion_cause: Map.new(),
+        adv_lev_start: Map.new(),
+        adv_lava_ride_start: Map.new(),
+        adv_cure_cause: Map.new(),
+        entity_tags: Map.new(),
+        entity_no_ai: Set.new(),
+        entity_invulnerable: Set.new(),
+        player_attributes: Map.new(),
+        attr_modifiers: Map.new(),
+        selector_counter: 0u64,
+        trade_registry: xb_mobs.TradeRegistry.new(),
+        spawners: SpecialSpawnerState.new(),
+        falling_blocks: Vec.new(),
+        lightning_bolts: Vec.new(),
+        forced_chunks: Map.new(),
+        extra_summon_nbt: Map.new(),
+        respawn_points: Map.new(),
+        respawn_forced: Set.new(),
+        wb_damaged_buf: Vec.with_capacity(8),
+        fb_capture: false,
+        fb_packets: [],
+        fb_errs: [],
+        fb_fallbacks: [],
+    }
+}
+
+/// Loads real MC 26.4 loot tables and advancement definitions from `vanilla-data/` if present.
+/// Falls back cleanly to built-in tables/advancements if a directory is missing or empty.
+pub fn stage7_load_vanilla_data(mut s7: Stage7State, vd_dir: str) needs { std.sys.Fs } {
+    let loaded_loot = xb_loot.LootTableRegistry.load_from_vanilla_data(vd_dir)
+    if loaded_loot.len() > 0u64 {
+        let old_ench: xb_menu.EnchantmentRegistry = std.mem.replace(
+            mut s7.loot_reg.enchantments,
+            xb_menu.EnchantmentRegistry.new(),
+        )
+        loaded_loot.enchantments = move old_ench
+        s7.loot_reg = move loaded_loot
+    }
+    let loaded_adv = xb_rules.AdvancementRegistry.load_from_vanilla_data(vd_dir)
+    if loaded_adv.len() > 0u64 {
+        s7.advancements = move loaded_adv
+    }
+    s7_load_command_engine(mut s7, vd_dir)
+    s7_load_adv_meta(mut s7, vd_dir)
+    s7.adv_catalog = adv_load_catalog(vd_dir)
+    s7.adv_index.clear()
+    s7.trade_registry = trading_load_registry(vd_dir)
+}
+
+priv fn s7_read_opt_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+/// Loads the shared verified Brigadier command tree, language table, and registries
+/// strictly from `vd_dir` (no absolute cache paths). When `commands.json` / `tree.json`
+/// is absent (default runtime `vanilla-data`), keeps the built `xb_commands.ocm_fallback_tree()`.
+priv fn s7_load_command_engine(mut s7: Stage7State, vd_dir: str) needs { std.sys.Fs } {
+    let tree_candidates: Vec<str> = [
+        std.path.join(vd_dir, "data/commands.json"),
+        std.path.join(vd_dir, "data/tree.json"),
+        std.path.join(vd_dir, "commands.json"),
+        std.path.join(vd_dir, "tree.json"),
+    ]
+    let loaded_tree = false
+    s7.cmd_report_loaded = false
+    for i in 0..tree_candidates.len() {
+        if s7_read_opt_text(tree_candidates[i]) is .Some(t) {
+            let tree = xb_commands.ocm_load_tree_from_json(t)
+            if tree.ok {
+                s7.cmd_tree = move tree
+                s7.cmd_report_loaded = true
+                loaded_tree = true
+                break
+            }
+        }
+    }
+    if !loaded_tree {
+        s7.cmd_tree = xb_commands.ocm_fallback_tree()
+    }
+    if s7_read_opt_text(std.path.join(vd_dir, "data/en_us.json")) is .Some(lang_text) {
+        s7_load_lang_from_text(mut s7, lang_text)
+        let cl = xb_commands.ocm_load_lang_from_json(lang_text)
+        if cl.ok {
+            s7.cmd_lang = move cl
+        }
+    }
+    let regs = match s7_read_opt_text(std.path.join(vd_dir, "data/registries.json")) {
+        .Some(rtext) => xb_commands.ocm_load_regs_from_json(rtext),
+        .None => xb_commands.ocm_empty_regs(),
+    }
+    if s7_read_opt_text(std.path.join(vd_dir, "data/synced_registries.json")) is .Some(stext) {
+        xb_commands.ocm_merge_synced_regs_json(mut regs, stext)
+    }
+    if s7_read_opt_text(std.path.join(vd_dir, "data/tags.json")) is .Some(ttext) {
+        xb_commands.ocm_merge_tags_json(mut regs, ttext)
+    }
+    if regs.ok && !xb_commands.ocm_has_blocks(regs) {
+        if s7_read_opt_text(std.path.join(vd_dir, "data/blocks.json")) is .Some(btext) {
+            let _ = xb_commands.ocm_merge_blocks_json(mut regs, btext)
+        }
+    }
+    if regs.ok {
+        s7.cmd_regs = move regs
+    }
+}
+
+priv fn s7_player_has_tracker(srv: ServerState, eid: i32, self_cid: u64) -> bool {
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        let ocid = ids[i]
+        if ocid != self_cid && tr_is_tracked(srv, ocid, eid) {
+            return true
+        }
+    }
+    false
+}
+
+/// Syncs a player's changed equipment to observers without duplicate packets.
+/// Caller MUST already have re-inserted `cid`'s session into `srv.sessions`.
+priv fn s7_sync_player_equipment(mut srv: ServerState, cid: u64, eid: i32) needs { xb_net.NetTransport } {
+    if srv.play_conns.len() <= 1u64 {
+        return
+    }
+    if !s7_player_has_tracker(srv, eid, cid) {
+        tr_reconcile_all_now(mut srv)
+        return
+    }
+    if srv.sessions.remove(cid) is .Some(s) {
+        broadcast_player_equipment(mut srv, s, false)
+        srv.sessions.insert(cid, move s)
+    }
+}
+
+/// Syncs a single changed player equipment slot to tracked observers.
+/// Caller MUST already have re-inserted `cid`'s session into `srv.sessions`.
+priv fn s7_sync_player_equipment_slot(
+    mut srv: ServerState,
+    cid: u64,
+    eid: i32,
+    inv_slot: u64,
+) needs { xb_net.NetTransport } {
+    if srv.play_conns.len() <= 1u64 {
+        return
+    }
+    if !s7_player_has_tracker(srv, eid, cid) {
+        tr_reconcile_all_now(mut srv)
+        return
+    }
+    if srv.sessions.remove(cid) is .Some(s) {
+        broadcast_player_equipment_slot(mut srv, s, inv_slot)
+        srv.sessions.insert(cid, move s)
+    }
+}
+
+priv fn s7_tc_to_nbt_with_fallback(tc: xb_proto.TextComponent, fallback: str) -> xb_nbt.NbtTag {
+    let tag = tc.to_nbt_tag()
+    if tc.translate.is_some() && !fallback.is_empty() {
+        match move tag {
+            .Compound(c) => {
+                c.put_str("fallback", fallback.clone())
+                return .Compound(move c)
+            },
+            other => return other,
+        }
+    }
+    tag
+}
+
+priv fn s7_send_tc_to_with_fallback(
+    mut srv: ServerState,
+    cid: u64,
+    tc: xb_proto.TextComponent,
+    fallback: str,
+) needs { xb_net.NetTransport } {
+    let tag = s7_tc_to_nbt_with_fallback(tc, fallback)
+    srv.writer.clear()
+    let enc_ok = try {
+        srv.writer.write_nbt_network_tag(tag)?
+        srv.writer.write_bool(false)
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    if enc_ok {
+        let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: cid }, xb_proto.PLAY_CB_SYSTEM_CHAT)
+    }
+}
+
+priv fn s7_send_tc_to(
+    mut srv: ServerState,
+    cid: u64,
+    move tc: xb_proto.TextComponent,
+) needs { xb_net.NetTransport } {
+    s7_send_tc_to_with_fallback(mut srv, cid, tc, "")
+}
+
+priv fn s7_broadcast_admin_tc_with_fallback(
+    mut srv: ServerState,
+    sender_cid: Option<u64>,
+    sender_name: str,
+    tc: xb_proto.TextComponent,
+    inner_fallback: str,
+) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let admin = xb_nbt.NbtCompound.new()
+    admin.put_str("translate", "chat.type.admin")
+    let args = xb_nbt.NbtList.with_capacity(2u64)
+    let sender_c = xb_nbt.NbtCompound.new()
+    sender_c.put_str("text", sender_name.clone())
+    args.push(.Compound(move sender_c))
+    args.push(s7_tc_to_nbt_with_fallback(tc, inner_fallback))
+    admin.put_list("with", move args)
+    admin.put_str("color", "gray")
+    admin.put_bool("italic", true)
+    if !inner_fallback.is_empty() {
+        admin.put_str("fallback", "[$sender_name: $inner_fallback]")
+    }
+    srv.writer.clear()
+    let enc_ok = try {
+        srv.writer.write_nbt_network_tag(.Compound(move admin))?
+        srv.writer.write_bool(false)
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+    if !enc_ok {
+        return
+    }
+    let pids = srv.play_conns.items_view()
+    for i in 0..pids.len() {
+        let ocid = pids[i]
+        if sender_cid is .Some(sc) && ocid == sc {
+            continue
+        }
+        let is_op = match srv.sessions.get_view(ocid) {
+            .Some(os) => ac_op_level(srv, os) >= 2u8,
+            .None => false,
+        }
+        if is_op {
+            let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: ocid }, xb_proto.PLAY_CB_SYSTEM_CHAT)
+        }
+    }
+}
+
+priv fn s7_broadcast_admin_tc(
+    mut srv: ServerState,
+    sender_cid: Option<u64>,
+    sender_name: str,
+    move tc: xb_proto.TextComponent,
+) needs { xb_net.NetTransport } {
+    s7_broadcast_admin_tc_with_fallback(mut srv, sender_cid, sender_name, tc, "")
+}
+
+priv fn s7_send_parse_error_tc(
+    mut srv: ServerState,
+    cid: u64,
+    val: xb_commands.OcmValidatedCmd,
+) needs { xb_net.NetTransport } {
+    let cargs: Vec<xb_proto.TextComponent> = Vec.with_capacity(val.error_args.len())
+    for i in 0..val.error_args.len() {
+        cargs.push(xb_proto.TextComponent.plain(val.error_args[i].clone()))
+    }
+    let err_tc = xb_proto.TextComponent.translatable(val.error_key, cargs)
+    err_tc.color = .Some("red")
+    s7_send_tc_to_with_fallback(mut srv, cid, err_tc, val.error_msg)
+    if val.error_cursor_byte >= 0i64 {
+        let cmd = val.cmd
+        let body = xb_commands.ocm_trim_end(cmd)
+        let raw_cursor = if val.error_cursor_byte.to_u64() > body.len() {
+            body.len()
+        } else {
+            val.error_cursor_byte.to_u64()
+        }
+        let cursor = cmd.floor_char_boundary(raw_cursor)
+        let before = cmd[0u64..cursor].clone()
+        let tail = cmd[cursor..cmd.len()].clone()
+        let shown_before = if before.len() > 10u64 {
+            let b = before.len() - 10u64
+            "...${before[before.floor_char_boundary(b)..before.len()].clone()}"
+        } else {
+            before
+        }
+        let here_tc = xb_proto.TextComponent {
+            text: "",
+            color: .Some("red"),
+            bold: .None,
+            italic: .Some(true),
+            extra: [],
+            translate: .Some("command.context.here"),
+            translate_with: [],
+        }
+        let ctx_tc = xb_proto.TextComponent {
+            text: "",
+            color: .Some("gray"),
+            bold: .None,
+            italic: .None,
+            extra: [
+                xb_proto.TextComponent.plain(shown_before),
+                xb_proto.TextComponent.colored(tail, "red"),
+                here_tc,
+            ],
+            translate: .None,
+            translate_with: [],
+        }
+        s7_send_tc_to(mut srv, cid, move ctx_tc)
+    }
+}
+
+priv fn s7_reply_tr_tc(
+    mut srv: ServerState,
+    ctx: CmdExecCtx,
+    key: str,
+    cargs: Vec<xb_proto.TextComponent>,
+    move plain: str,
+    is_err: bool,
+) -> str {
+    if !ctx.is_rcon && srv.stage7.fb_capture {
+        let tc = xb_proto.TextComponent.translatable(key, cargs)
+        if is_err {
+            tc.color = .Some("red")
+        }
+        srv.stage7.fb_packets.push(move tc)
+        srv.stage7.fb_errs.push(is_err)
+        srv.stage7.fb_fallbacks.push(plain.clone())
+    }
+    plain
+}
+
+priv fn s7_reply_tr(
+    mut srv: ServerState,
+    ctx: CmdExecCtx,
+    key: str,
+    args: [str],
+    is_err: bool,
+) -> str {
+    let plain = s7_tr(srv, key, args)
+    if !ctx.is_rcon && srv.stage7.fb_capture {
+        let cargs: Vec<xb_proto.TextComponent> = Vec.with_capacity(args.len())
+        for i in 0..args.len() {
+            cargs.push(xb_proto.TextComponent.plain(args[i].clone()))
+        }
+        let tc = xb_proto.TextComponent.translatable(key, cargs)
+        if is_err {
+            tc.color = .Some("red")
+        }
+        srv.stage7.fb_packets.push(move tc)
+        srv.stage7.fb_errs.push(is_err)
+        srv.stage7.fb_fallbacks.push(plain.clone())
+    }
+    plain
+}
+
+priv fn s7_gamemode_key(gm: xb_player.GameMode) -> str {
+    match gm {
+        .Survival => "gameMode.survival",
+        .Creative => "gameMode.creative",
+        .Adventure => "gameMode.adventure",
+        .Spectator => "gameMode.spectator",
+    }
+}
+
+priv fn s7_apply_weather_command(
+    mut srv: ServerState,
+    wcmd: xb_commands.WeatherCmd,
+    ctx: CmdExecCtx,
+) -> str needs { xb_net.NetTransport } {
+    let prev_raining = srv.stage7.weather.raining
+    let prev_thundering = srv.stage7.weather.thundering
+    let kind = match wcmd {
+        .Clear(dur) => {
+            srv.stage7.weather.set_clear(s7_clamp_weather_duration(dur))
+            "clear"
+        },
+        .Rain(dur) => {
+            srv.stage7.weather.set_rain(s7_clamp_weather_duration(dur))
+            "rain"
+        },
+        .Thunder(dur) => {
+            srv.stage7.weather.set_thunder(s7_clamp_weather_duration(dur))
+            "thunder"
+        },
+    }
+    let now_raining = srv.stage7.weather.raining
+    let now_thundering = srv.stage7.weather.thundering
+    if prev_raining != now_raining {
+        if now_raining {
+            s7_send_weather_event(mut srv, 1u8, 0.0f32)
+        } else {
+            s7_send_weather_event(mut srv, 2u8, 0.0f32)
+        }
+        s7_send_weather_event(mut srv, 7u8, srv.stage7.weather.rain_level)
+        s7_send_weather_event(mut srv, 8u8, srv.stage7.weather.thunder_level)
+        srv.stage7.weather.sent_raining = now_raining
+    } else if prev_thundering != now_thundering {
+        s7_send_weather_event(mut srv, 8u8, srv.stage7.weather.thunder_level)
+    }
+    s7_reply_tr_tc(mut srv, ctx, "commands.weather.set.$kind", [], xb_commands.ocm_weather_reply(kind), false)
+}
+
+// ---------------------------------------------------------------------------
+// Per-world-tick Stage 7 simulation (zero heap allocations when idle)
+// ---------------------------------------------------------------------------
+
+/// Sends one clientbound game event (weather start/stop and levels) to every player.
+priv fn s7_send_weather_event(mut srv: ServerState, event: u8, param: f32) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    srv.writer.clear()
+    xb_proto.GameEvent { event, param }.encode(mut srv.writer)
+    broadcast_all_play(mut srv, xb_proto.PLAY_CB_GAME_EVENT)
+}
+
+/// Steps world time, weather, and world-border outside damage for one world tick.
+/// Zero heap allocations when no player is outside the world border.
+pub fn step_stage7_world_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+    srv.stage7.world_time.tick_time(srv.stage7.gamerules.do_daylight_cycle)
+    let old_rain_level = srv.stage7.weather.rain_level
+    let old_thunder_level = srv.stage7.weather.thunder_level
+    let prev_sent_raining = srv.stage7.weather.sent_raining
+    let _ = srv.stage7.weather.tick_weather(
+        srv.stage7.gamerules.do_weather_cycle,
+        mut srv.stage7.weather_rng,
+    )
+    let now_rain_level = srv.stage7.weather.rain_level
+    let now_thunder_level = srv.stage7.weather.thunder_level
+    let now_raining = srv.stage7.weather.raining
+    if old_rain_level != now_rain_level {
+        s7_send_weather_event(mut srv, 7u8, now_rain_level)
+    }
+    if old_thunder_level != now_thunder_level {
+        s7_send_weather_event(mut srv, 8u8, now_thunder_level)
+    }
+    if prev_sent_raining != now_raining {
+        if prev_sent_raining {
+            s7_send_weather_event(mut srv, 2u8, 0.0f32)
+        } else {
+            s7_send_weather_event(mut srv, 1u8, 0.0f32)
+        }
+        s7_send_weather_event(mut srv, 7u8, now_rain_level)
+        s7_send_weather_event(mut srv, 8u8, now_thunder_level)
+    }
+    srv.stage7.weather.sent_raining = now_raining
+    s7_step_falling_blocks(mut srv)
+    s7_prune_extra_summon_nbt(mut srv)
+
+    // Fast path: skip border scan when nobody is online or border is at default max stationary size.
+    if srv.play_conns.is_empty() {
+        return
+    }
+    if srv.stage7.world_border.lerp_duration_ticks == 0u64
+        && srv.stage7.world_border.target_size >= xb_rules.WORLD_BORDER_MAX_SIZE
+        && srv.stage7.world_border.center_x == 0.0
+        && srv.stage7.world_border.center_z == 0.0 {
+        return
+    }
+
+    let cur_tick = srv.tick
+    let wb_hit = std.mem.replace(mut srv.stage7.wb_damaged_buf, [])
+    wb_hit.clear()
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if !s.vitals.dead
+                && (s.vitals.gamemode == .Survival || s.vitals.gamemode == .Adventure) {
+                let dmg = srv.stage7.world_border.damage_for_pos(cur_tick, s.x, s.z)
+                if dmg > 0.0f32 {
+                    wb_hit.push(cid)
+                }
+            }
+        }
+    }
+
+    for i in 0..wb_hit.len() {
+        let cid = wb_hit[i]
+        let .Some(s) = srv.sessions.remove(cid) else { continue }
+        let dmg = srv.stage7.world_border.damage_for_pos(cur_tick, s.x, s.z)
+        if dmg > 0.0f32 && !s.vitals.dead {
+            let hurt = session_hurt_state(srv, s)
+            let armor = xb_combat.ArmorProfile.empty()
+            let res = xb_combat.apply_hurt_with_iframes(hurt, dmg, .Generic, armor, .None)
+            let pname = s.name.clone()
+            apply_hurt_resolution_to_session(
+                mut srv,
+                mut s,
+                res,
+                .Generic,
+                -1,
+                -1,
+                .None,
+                0.0f32,
+                "$pname suffocated outside the world border",
+            )
+        }
+        srv.sessions.insert(cid, move s)
+    }
+    wb_hit.clear()
+    srv.stage7.wb_damaged_buf = move wb_hit
+}
+
+// ---------------------------------------------------------------------------
+// Command Execution Context & Selector Resolution
+// ---------------------------------------------------------------------------
+
+priv struct CmdExecCtx {
+    origin_id: i32,
+    origin_name: str,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    yaw: f32,
+    pitch: f32,
+    is_rcon: bool,
+    op_level: u8,
+    depth: u32,
+    dim: xb_survival.SurvivalDim,
+}
+
+priv fn make_rcon_ctx(srv: ServerState) -> CmdExecCtx {
+    CmdExecCtx {
+        origin_id: -1,
+        origin_name: "Server",
+        ox: 0.0,
+        oy: srv.spawn_y,
+        oz: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        is_rcon: true,
+        op_level: 4u8,
+        depth: 0u32,
+        dim: .Overworld,
+    }
+}
+
+priv fn make_player_ctx(s: Session) -> CmdExecCtx {
+    CmdExecCtx {
+        origin_id: s.entity_id,
+        origin_name: s.name.clone(),
+        ox: s.x,
+        oy: s.y,
+        oz: s.z,
+        yaw: s.yaw,
+        pitch: s.pitch,
+        is_rcon: false,
+        op_level: s.op_level,
+        depth: 0u32,
+        dim: .Overworld,
+    }
+}
+
+priv fn clone_exec_ctx(ctx: CmdExecCtx) -> CmdExecCtx {
+    CmdExecCtx {
+        origin_id: ctx.origin_id,
+        origin_name: ctx.origin_name.clone(),
+        ox: ctx.ox,
+        oy: ctx.oy,
+        oz: ctx.oz,
+        yaw: ctx.yaw,
+        pitch: ctx.pitch,
+        is_rcon: ctx.is_rcon,
+        op_level: ctx.op_level,
+        depth: ctx.depth,
+        dim: ctx.dim,
+    }
+}
+
+priv fn s7_initial_execute_budget(srv: ServerState) -> u32 {
+    let raw = srv.stage7.gamerules.max_command_chain_length
+    if raw <= 0 {
+        0u32
+    } else if raw.to_u64() > MAX_S7_EXECUTE_BUDGET.to_u64() {
+        MAX_S7_EXECUTE_BUDGET
+    } else {
+        raw.to_u32()
+    }
+}
+
+priv fn s7_required_op_level(cmd: xb_commands.ParsedCommand) -> (u8, str) {
+    match cmd {
+        .List => (0u8, "list"),
+        .Say(_) => (0u8, "say"),
+        .Tick(_) => (3u8, "tick"),
+        .Stop => (4u8, "stop"),
+        .SaveAll => (4u8, "save-all"),
+        .Forceload(_) => (2u8, "forceload"),
+        .ForceloadRel(_) => (2u8, "forceload"),
+        .Place(_) => (2u8, "place"),
+        .Spawnpoint { .. } => (2u8, "spawnpoint"),
+        .SetBlock { .. } => (2u8, "setblock"),
+        .Fill { .. } => (2u8, "fill"),
+        .Clone { .. } => (2u8, "clone"),
+        .Tp { .. } => (2u8, "tp"),
+        .Give { .. } => (2u8, "give"),
+        .Summon { .. } => (2u8, "summon"),
+        .Gamerule { .. } => (2u8, "gamerule"),
+        .WorldBorder(_) => (2u8, "worldborder"),
+        .Scoreboard(_) => (2u8, "scoreboard"),
+        .Team(_) => (2u8, "team"),
+        .Tag(_) => (2u8, "tag"),
+        .Bossbar(_) => (2u8, "bossbar"),
+        .Data(_) => (2u8, "data"),
+        .Execute(_) => (2u8, "execute"),
+        .Time(_) => (2u8, "time"),
+        .Weather(_) => (2u8, "weather"),
+        .Gamemode { .. } => (2u8, "gamemode"),
+        .Kill(_) => (2u8, "kill"),
+        .Clear { .. } => (2u8, "clear"),
+        .EffectGive { .. } => (2u8, "effect"),
+        .EffectClear { .. } => (2u8, "effect"),
+        .Damage { .. } => (2u8, "damage"),
+        .Difficulty { .. } => (2u8, "difficulty"),
+        .Item(_) => (2u8, "item"),
+        .Experience { .. } => (2u8, "experience"),
+        .Attribute(_) => (2u8, "attribute"),
+        .Enchant { .. } => (2u8, "enchant"),
+        .Seed => (2u8, "seed"),
+    }
+}
+
+priv fn s7_valid_block_xz(x: i32, z: i32) -> bool {
+    x >= -MAX_WORLD_COORD && x <= MAX_WORLD_COORD
+        && z >= -MAX_WORLD_COORD && z <= MAX_WORLD_COORD
+}
+
+priv fn s7_count_unloaded_chunks_in_box(
+    srv: ServerState,
+    min_x: i32,
+    max_x: i32,
+    min_z: i32,
+    max_z: i32,
+    cap: u64,
+) -> u64 {
+    let min_cx = min_x >> 4
+    let max_cx = max_x >> 4
+    let min_cz = min_z >> 4
+    let max_cz = max_z >> 4
+    let unloaded: u64 = 0u64
+    for cz in min_cz..=max_cz {
+        for cx in min_cx..=max_cx {
+            if !srv.world.contains_chunk(xb_math.ChunkPos.new(cx, cz)) {
+                unloaded += 1u64
+                if unloaded > cap {
+                    return unloaded
+                }
+            }
+        }
+    }
+    unloaded
+}
+
+priv fn s7_sb_plugin_key(objective: str, holder: str) -> str {
+    "${objective.len()}:$objective:$holder"
+}
+
+/// True when a selector's players are global across dimensions (vanilla
+/// `EntitySelector.world_limited` is false for `@a`/`@p`/`@r` without
+/// position/distance/volume filters).
+priv fn s7_selector_global_players(sel: xb_commands.EntitySelector) -> bool {
+    let world_limited = sel.distance is .Some(_) || sel.x is .Some(_) || sel.y is .Some(_)
+        || sel.z is .Some(_) || sel.dx is .Some(_) || sel.dy is .Some(_) || sel.dz is .Some(_)
+    if world_limited {
+        return false
+    }
+    match sel.kind {
+        .AllPlayers | .NearestPlayer | .RandomPlayer | .PlayerName | .EntityUuid => true,
+        _ => false,
+    }
+}
+
+priv fn build_selector_candidates_with_uuids(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    players_global: bool,
+) -> (Vec<xb_commands.SelectorCandidate>, Vec<str>) {
+    let ids = srv.play_conns.items_view()
+    let out: Vec<xb_commands.SelectorCandidate> = Vec.with_capacity(ids.len())
+    let uuids: Vec<str> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        if srv.sessions.get_view(ids[i]) is .Some(s) {
+            if !players_global && stage10_player_dim(srv.stage10, ids[i]) != dim {
+                continue
+            }
+            let team_name = srv.stage7.scoreboard.team_of(s.name) ?? ""
+            let tags_vec: Vec<str> = []
+            if srv.stage7.entity_tags.get_view(s.entity_id) is .Some(tset) {
+                let tv = tset.items_view()
+                for j in 0..tv.len() {
+                    tags_vec.push(tv[j].clone())
+                }
+            }
+            let scores_map: Map<str, i32> = Map.new()
+            let obj_keys = srv.stage7.scoreboard.objectives.keys_view()
+            for j in 0..obj_keys.len() {
+                let obj_name = obj_keys[j]
+                if srv.stage7.scoreboard.get_score(obj_name, s.name) is .Some(val) {
+                    scores_map.insert(obj_name.clone(), val)
+                }
+            }
+            uuids.push(s.uuid.to_dashed_str())
+            out.push(xb_commands.SelectorCandidate {
+                entity_id: s.entity_id,
+                name: s.name.clone(),
+                entity_type: "minecraft:player",
+                is_player: true,
+                x: s.x,
+                y: s.y,
+                z: s.z,
+                width: 0.6f32.to_f64(),
+                height: 1.8f32.to_f64(),
+                gamemode: gamemode_name(s.vitals.gamemode),
+                team: move team_name,
+                tags: move tags_vec,
+                scores: move scores_map,
+            })
+        }
+    }
+    (out, uuids)
+}
+
+/// Like `build_selector_candidates_with_uuids`, additionally including Stage 8 mobs and ground items.
+priv fn build_all_selector_candidates_with_uuids(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    players_global: bool,
+) -> (Vec<xb_commands.SelectorCandidate>, Vec<str>) {
+    let (base_out, base_uuids) = build_selector_candidates_with_uuids(srv, dim, players_global)
+    let out: Vec<xb_commands.SelectorCandidate> = base_out
+    let uuids: Vec<str> = base_uuids
+
+    // Stage 8 mobs (alive rows only).
+    let mob_n = srv.stage8.mobs.hot.len()
+    if mob_n > 0u64 {
+        let hot = srv.stage8.mobs.hot.view_of()
+        for i in 0..mob_n {
+            if !hot.alive[i] {
+                continue
+            }
+            let eid = hot.entity_id[i].cast_signed()
+            if s8_entity_dim(srv, eid) != dim {
+                continue
+            }
+            let base_type_name = match xb_mobs.MobKind.from_id(hot.kind_id[i]) {
+                .Some(k) => xb_mobs.mob_spec(k).registry_name,
+                .None => "minecraft:unknown",
+            }
+            // The exact boat or minecart type; other mobs go by their kind.
+            let type_name: str = srv.stage8.vehicle_kinds.get_cloned(eid.cast_unsigned()) ?? base_type_name.clone()
+            let tags_vec: Vec<str> = []
+            if srv.stage7.entity_tags.get_view(eid) is .Some(tset) {
+                let tv = tset.items_view()
+                for j in 0..tv.len() {
+                    tags_vec.push(tv[j].clone())
+                }
+            }
+            let scores_map: Map<str, i32> = Map.new()
+            let (cand_w, cand_h): (f64, f64) = match srv.stage8.mobs.kind_of(eid.cast_unsigned()) {
+                .Some(mk) => (xb_mobs.mob_spec(mk).width, xb_mobs.mob_spec(mk).height),
+                .None => (0.6, 1.8),
+            }
+            uuids.push("")
+            out.push(xb_commands.SelectorCandidate {
+                entity_id: eid,
+                name: "",
+                entity_type: move type_name,
+                is_player: false,
+                x: hot.x[i],
+                y: hot.y[i],
+                z: hot.z[i],
+                width: cand_w,
+                height: cand_h,
+                gamemode: "",
+                team: "",
+                tags: move tags_vec,
+                scores: move scores_map,
+            })
+        }
+    }
+
+    // Ground item entities.
+    let gkeys = srv.ground_stacks.keys_view()
+    for i in 0..gkeys.len() {
+        let ieid = gkeys[i]
+        if s8_entity_dim(srv, ieid) != dim {
+            continue
+        }
+        let .Some(slot) = srv.entities.slot_by_entity_id(ieid) else { continue }
+        let .Some(h) = srv.entities.handle_of_slot(slot) else { continue }
+        let .Some(row) = srv.entities.get_row(h) else { continue }
+        let tags_vec: Vec<str> = []
+        if srv.stage7.entity_tags.get_view(ieid) is .Some(tset) {
+            let tv = tset.items_view()
+            for j in 0..tv.len() {
+                tags_vec.push(tv[j].clone())
+            }
+        }
+        let scores_map: Map<str, i32> = Map.new()
+        uuids.push("")
+        out.push(xb_commands.SelectorCandidate {
+            entity_id: ieid,
+            name: "",
+            entity_type: "minecraft:item",
+            is_player: false,
+            x: row.x,
+            y: row.y,
+            z: row.z,
+            width: 0.25,
+            height: 0.25,
+            gamemode: "",
+            team: "",
+            tags: move tags_vec,
+            scores: move scores_map,
+        })
+    }
+
+    // Stage 7 falling block entities.
+    let fb_n = srv.stage7.falling_blocks.len()
+    for i in 0..fb_n {
+        let fb = srv.stage7.falling_blocks[i].clone()
+        if !fb.alive {
+            continue
+        }
+        let eid = fb.entity_id
+        if s8_entity_dim(srv, eid) != dim {
+            continue
+        }
+        let tags_vec: Vec<str> = []
+        if srv.stage7.entity_tags.get_view(eid) is .Some(tset) {
+            let tv = tset.items_view()
+            for j in 0..tv.len() {
+                tags_vec.push(tv[j].clone())
+            }
+        }
+        let scores_map: Map<str, i32> = Map.new()
+        uuids.push("")
+        out.push(xb_commands.SelectorCandidate {
+            entity_id: eid,
+            name: "",
+            entity_type: "minecraft:falling_block",
+            is_player: false,
+            x: fb.pos_x,
+            y: fb.pos_y,
+            z: fb.pos_z,
+            width: 0.98f32.to_f64(),
+            height: 0.98f32.to_f64(),
+            gamemode: "",
+            team: "",
+            tags: move tags_vec,
+            scores: move scores_map,
+        })
+    }
+    // Stage 8 extra entities (projectiles, primed TNT, slime).
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if !e.alive {
+            continue
+        }
+        if s8_u8_to_dim(e.dim) != dim {
+            continue
+        }
+        let tags_vec: Vec<str> = []
+        if srv.stage7.entity_tags.get_view(e.entity_id) is .Some(tset) {
+            let tv = tset.items_view()
+            for j in 0..tv.len() {
+                tags_vec.push(tv[j].clone())
+            }
+        }
+        let scores_map: Map<str, i32> = Map.new()
+        let (extra_w, extra_h) = s8_extra_dims(e.kind, e.size)
+        uuids.push("")
+        out.push(xb_commands.SelectorCandidate {
+            entity_id: e.entity_id,
+            name: "",
+            entity_type: s8_extra_registry_name(e.kind),
+            is_player: false,
+            x: e.x,
+            y: e.y,
+            z: e.z,
+            width: extra_w,
+            height: extra_h,
+            gamemode: "",
+            team: "",
+            tags: move tags_vec,
+            scores: move scores_map,
+        })
+    }
+
+    // Stage 8 experience orbs.
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let o = srv.stage8.xp_orbs[i]
+        if !o.alive {
+            continue
+        }
+        if s8_u8_to_dim(o.dim) != dim {
+            continue
+        }
+        let tags_vec: Vec<str> = []
+        if srv.stage7.entity_tags.get_view(o.entity_id) is .Some(tset) {
+            let tv = tset.items_view()
+            for j in 0..tv.len() {
+                tags_vec.push(tv[j].clone())
+            }
+        }
+        let scores_map: Map<str, i32> = Map.new()
+        uuids.push("")
+        out.push(xb_commands.SelectorCandidate {
+            entity_id: o.entity_id,
+            name: "",
+            entity_type: "minecraft:experience_orb",
+            is_player: false,
+            x: o.x,
+            y: o.y,
+            z: o.z,
+            width: 0.5,
+            height: 0.5,
+            gamemode: "",
+            team: "",
+            tags: move tags_vec,
+            scores: move scores_map,
+        })
+    }
+    (out, uuids)
+}
+
+priv fn resolve_selector_entities(
+    mut srv: ServerState,
+    sel: xb_commands.EntitySelector,
+    ctx: CmdExecCtx,
+) -> Vec<i32> {
+    let pg = s7_selector_global_players(sel)
+    let (cands, uuids) = build_all_selector_candidates_with_uuids(srv, ctx.dim, pg)
+    let seed = s7_next_selector_seed(mut srv, 0x53375F454E54u64)
+    let expected_opt = sel.nbt.clone()
+    if expected_opt is .None {
+        return xb_commands.resolve_selector_with_uuids(
+            sel,
+            ctx.origin_id,
+            ctx.ox,
+            ctx.oy,
+            ctx.oz,
+            cands.view_of(),
+            uuids.view_of(),
+            seed,
+        )
+    }
+    let base = xb_commands.EntitySelector.copy_without_nbt_and_limit(sel)
+    let ids = xb_commands.resolve_selector_with_uuids(
+        base,
+        ctx.origin_id,
+        ctx.ox,
+        ctx.oy,
+        ctx.oz,
+        cands.view_of(),
+        uuids.view_of(),
+        seed,
+    )
+    let .Some(expected) = expected_opt else { return [] }
+    let filtered: Vec<i32> = []
+    for i in 0..ids.len() {
+        let comp = s7_data_entity_compound(srv, ids[i])
+        let actual = xb_nbt.NbtTag.Compound(comp)
+        if xb_nbt.compare_nbt(.Compound(xb_nbt.clone_compound(expected)), .Some(actual)) {
+            filtered.push(ids[i])
+        }
+    }
+    let lim_opt = xb_commands.EntitySelector.effective_limit(sel)
+    if lim_opt is .Some(lim) {
+        let lu = lim.to_u64()
+        if filtered.len() > lu {
+            let out: Vec<i32> = Vec.with_capacity(lu)
+            for i in 0..lu {
+                out.push(filtered[i])
+            }
+            return out
+        }
+    }
+    filtered
+}
+
+priv fn s7_entity_pos(srv: ServerState, eid: i32) -> Option<(f64, f64, f64, f32, f32)> {
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            return .Some((s.x, s.y, s.z, s.yaw, s.pitch))
+        }
+    }
+    let ueid = eid.cast_unsigned()
+    if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            let v = srv.stage8.mobs.hot.view_of()
+            return .Some((v.x[row], v.y[row], v.z[row], v.yaw[row], v.pitch[row]))
+        }
+    }
+    if srv.ground_stacks.contains(eid) {
+        if srv.entities.slot_by_entity_id(eid) is .Some(slot) {
+            if srv.entities.handle_of_slot(slot) is .Some(h) {
+                if srv.entities.get_row(h) is .Some(row) {
+                    return .Some((row.x, row.y, row.z, row.yaw, row.pitch))
+                }
+            }
+        }
+    }
+    let fb_n = srv.stage7.falling_blocks.len()
+    for i in 0..fb_n {
+        let fb = srv.stage7.falling_blocks[i].clone()
+        if fb.entity_id == eid && fb.alive {
+            return .Some((fb.pos_x, fb.pos_y, fb.pos_z, 0.0f32, 0.0f32))
+        }
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.entity_id == eid && e.alive {
+            return .Some((e.x, e.y, e.z, e.yaw, e.pitch))
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let o = srv.stage8.xp_orbs[i]
+        if o.entity_id == eid && o.alive {
+            return .Some((o.x, o.y, o.z, o.yaw, 0.0f32))
+        }
+    }
+    .None
+}
+
+priv fn s7_entity_name(srv: ServerState, eid: i32) -> str {
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            return s.name.clone()
+        }
+    }
+    let ueid = eid.cast_unsigned()
+    if srv.stage8.mobs.kind_of(ueid) is .Some(k) {
+        return xb_mobs.mob_spec(k).registry_name
+    }
+    let fb_n = srv.stage7.falling_blocks.len()
+    for i in 0..fb_n {
+        if srv.stage7.falling_blocks[i].entity_id == eid && srv.stage7.falling_blocks[i].alive {
+            return "minecraft:falling_block"
+        }
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.entity_id == eid && e.alive {
+            return s8_extra_registry_name(e.kind)
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let o = srv.stage8.xp_orbs[i]
+        if o.entity_id == eid && o.alive {
+            return "minecraft:experience_orb"
+        }
+    }
+    "minecraft:item"
+}
+
+@overflow(wrap)
+priv fn s7_next_selector_seed(mut srv: ServerState, tag: u64) -> u64 {
+    srv.stage7.selector_counter = srv.stage7.selector_counter + 1u64
+    let mixed = srv.stage7.selector_counter * 0x9E3779B97F4A7C15u64
+    srv.tick ^ mixed ^ tag
+}
+
+priv fn resolve_target_conns(
+    mut srv: ServerState,
+    sel: xb_commands.EntitySelector,
+    ctx: CmdExecCtx,
+) -> Vec<u64> {
+    let pg = s7_selector_global_players(sel)
+    let (cands, uuids) = build_selector_candidates_with_uuids(srv, ctx.dim, pg)
+    let seed = s7_next_selector_seed(mut srv, 0x53375F53454Cu64)
+    let eids = xb_commands.resolve_selector_with_uuids(
+        sel,
+        ctx.origin_id,
+        ctx.ox,
+        ctx.oy,
+        ctx.oz,
+        cands.view_of(),
+        uuids.view_of(),
+        seed,
+    )
+    let out: Vec<u64> = []
+    for i in 0..eids.len() {
+        if find_conn_by_entity_id(srv, eids[i]) is .Some(cid) {
+            out.push(cid)
+        }
+    }
+    out
+}
+
+priv fn resolve_holder_names(
+    mut srv: ServerState,
+    sel: xb_commands.EntitySelector,
+    ctx: CmdExecCtx,
+) -> Vec<str> {
+    if sel.kind == xb_commands.SelectorKind.PlayerName {
+        return [sel.target_name.clone()]
+    }
+    let pg = s7_selector_global_players(sel)
+    let (cands, uuids) = build_selector_candidates_with_uuids(srv, ctx.dim, pg)
+    let seed = s7_next_selector_seed(mut srv, 0x53375F484F4Cu64)
+    let eids = xb_commands.resolve_selector_with_uuids(
+        sel,
+        ctx.origin_id,
+        ctx.ox,
+        ctx.oy,
+        ctx.oz,
+        cands.view_of(),
+        uuids.view_of(),
+        seed,
+    )
+    let out: Vec<str> = []
+    for i in 0..eids.len() {
+        if find_conn_by_entity_id(srv, eids[i]) is .Some(cid) {
+            if srv.sessions.get_view(cid) is .Some(s) {
+                out.push(s.name.clone())
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Block & coordinate helpers
+// ---------------------------------------------------------------------------
+
+/// Drops preserved summon NBT for extra entities that have died (keeps the map
+/// from growing; the fast path allocates nothing while the map is empty).
+priv fn s7_prune_extra_summon_nbt(mut srv: ServerState) {
+    if srv.stage7.extra_summon_nbt.is_empty() {
+        return
+    }
+    let keys = srv.stage7.extra_summon_nbt.keys_view()
+    let snap: Vec<u32> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        snap.push(keys[i])
+    }
+    let dead: Vec<u32> = []
+    for i in 0..snap.len() {
+        let k = snap[i]
+        let alive = for j in 0..srv.stage8.extras.len() {
+            if srv.stage8.extras[j].entity_id == k.cast_signed() && srv.stage8.extras[j].alive {
+                break true
+            }
+        } else {
+            false
+        }
+        if !alive {
+            dead.push(k)
+        }
+    }
+    for i in 0..dead.len() {
+        let _ = srv.stage7.extra_summon_nbt.remove(dead[i])
+    }
+}
+
+priv fn s7_find_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(s.find(needle)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+/// Splits a block specification (`[#]name[props]{snbt}`) into its head
+/// (`[#]name[props]`) and the parsed block-entity SNBT tag when present.
+priv fn s7_split_block_spec(raw: str) -> (str, Option<xb_nbt.NbtCompound>) {
+    let spec = raw.trim()
+    let open_opt: Option<u64> = try {
+        .Some(spec.find("{")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let .Some(idx) = open_opt else {
+        return (spec.clone(), .None)
+    }
+    let head = spec[0..idx].trim()
+    let tail = spec[idx..spec.len()]
+    let nbt_opt: Option<xb_nbt.NbtCompound> = try {
+        .Some(xb_nbt.parse_snbt_compound(tail)?)
+    } catch {
+        xb_nbt.NbtError.UnexpectedEof
+        | xb_nbt.NbtError.InvalidTagId(_)
+        | xb_nbt.NbtError.InvalidMutf8(_)
+        | xb_nbt.NbtError.StringTooLong(_)
+        | xb_nbt.NbtError.RootNotCompound
+        | xb_nbt.NbtError.ListMissingType
+        | xb_nbt.NbtError.NegativeListLength(_)
+        | xb_nbt.NbtError.NegativeArrayLength(_)
+        | xb_nbt.NbtError.QuotaExceeded { .. }
+        | xb_nbt.NbtError.DepthExceeded(_)
+        | xb_nbt.NbtError.InflateError(_)
+        | xb_nbt.NbtError.SnbtError { .. } => .None,
+    }
+    (head.clone(), nbt_opt)
+}
+
+/// Parses the `[k=v,...]` property list of a block specification head.
+priv fn s7_parse_block_props(head: str) -> (str, Option<Map<str, str>>) {
+    let spec = head.trim()
+    let base_name = spec.clone()
+    let props_opt: Option<Map<str, str>> = .None
+    if s7_find_opt(spec, "[") is .Some(open_idx) {
+        if spec.ends_with("]") && open_idx + 1u64 < spec.len() {
+            base_name = spec[0..open_idx].clone()
+            let inner = spec[(open_idx + 1u64)..(spec.len() - 1u64)].trim()
+            if !inner.is_empty() {
+                let pmap: Map<str, str> = Map.new()
+                let parts = inner.split(",")
+                for i in 0..parts.len() {
+                    let kv = parts[i].trim()
+                    if s7_find_opt(kv, "=") is .Some(eq_idx) {
+                        let k = kv[0..eq_idx].trim()
+                        let v = kv[(eq_idx + 1u64)..kv.len()].trim()
+                        if !k.is_empty() {
+                            pmap.insert(k.clone(), v.clone())
+                        }
+                    }
+                }
+                props_opt = .Some(move pmap)
+            }
+        }
+    }
+    (base_name, props_opt)
+}
+
+/// `BlockPredicateArgument.BlockPredicate.test` / `TagPredicate.test`:
+/// block identity (or block tag) + subset property match + subset block-entity
+/// NBT match (`NbtUtils.compareNbt(expected, actual, partialListMatches = true)`).
+priv fn s7_block_predicate_matches(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    pos: xb_math.BlockPos,
+    raw_spec: str,
+) -> bool {
+    let (head, nbt_opt) = s7_split_block_spec(raw_spec)
+    let spec = head.trim()
+    if spec.is_empty() {
+        return false
+    }
+    let is_tag = spec.starts_with("#")
+    let body = if is_tag { spec[1..spec.len()].trim().clone() } else { spec.clone() }
+    let (base_name, props_opt) = s7_parse_block_props(body)
+    let full = if base_name.contains(":") { base_name.clone() } else { "minecraft:$base_name" }
+    let actual_state = cmd_world_get_block(srv, dim, pos)
+    if is_tag {
+        if srv.tags is .Some(tags) {
+            if srv.block_registry is .Some(reg) {
+                if reg.state_by_id(actual_state) is .Some(srec) {
+                    if !tags.tag_contains("minecraft:block", full, srec.block_id) {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+    } else {
+        let actual_name = s6_block_name_for_state(srv, actual_state)
+        if actual_name != full {
+            return false
+        }
+    }
+    if props_opt is .Some(pmap) {
+        let keys = pmap.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let want_v: str = pmap.lookup(k) ?? ""
+            match s6_prop_value(srv, actual_state, k) {
+                .Some(av) => {
+                    if av != want_v {
+                        return false
+                    }
+                },
+                .None => return false,
+            }
+        }
+    }
+    if nbt_opt is .Some(want) {
+        if srv.stage6.block_entities.get_view(pos) is .None {
+            return false
+        }
+        let expected: xb_nbt.NbtTag = .Compound(xb_nbt.clone_compound(want))
+        let actual: xb_nbt.NbtTag = .Compound(s7_data_block_compound(srv, dim, pos))
+        if !xb_nbt.compare_nbt(expected, .Some(actual)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn s7_resolve_block_spec(srv: ServerState, raw_spec: str) -> Option<(str, u32)> {
+    let (head, _nbt) = s7_split_block_spec(raw_spec)
+    let spec = head.trim()
+    if spec.is_empty() || spec.starts_with("#") {
+        return .None
+    }
+    let (base_name, props_opt) = s7_parse_block_props(spec)
+    let full = if base_name.contains(":") { base_name.clone() } else { "minecraft:$base_name" }
+    if props_opt is .Some(pmap) {
+        if srv.block_registry is .Some(reg) {
+            if reg.state_from_name_and_props(full, pmap) is .Some(sid) {
+                return .Some((full, sid))
+            }
+        }
+    }
+    s6_resolve_block_state(srv, base_name)
+}
+
+priv fn s7_resolve_block_pos(coord: xb_commands.Coord3, ctx: CmdExecCtx) -> xb_math.BlockPos {
+    let v = coord.resolve_with_rot(ctx.ox, ctx.oy, ctx.oz, ctx.yaw, ctx.pitch)
+    xb_math.BlockPos.new(floor_to_i32(v.x), floor_to_i32(v.y), floor_to_i32(v.z))
+}
+
+/// Vanilla `Vec3Argument.vec3()` resolution: absolute integer x/z coordinates center on
+/// the block (`+0.5`); relative and local coordinates do not.
+priv fn s7_resolve_vec3_center(coord: xb_commands.Coord3, ctx: CmdExecCtx) -> (f64, f64, f64) {
+    let v = coord.resolve_vec3(ctx.ox, ctx.oy, ctx.oz, ctx.yaw, ctx.pitch)
+    (v.x, v.y, v.z)
+}
+
+priv fn s7_min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+priv fn s7_max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+priv fn s7_convert_score_op(op: xb_commands.ScoreOp) -> xb_rules.ScoreOp {
+    match op {
+        .Add => xb_rules.ScoreOp.Add,
+        .Sub => xb_rules.ScoreOp.Sub,
+        .Mul => xb_rules.ScoreOp.Mul,
+        .Div => xb_rules.ScoreOp.Div,
+        .Mod => xb_rules.ScoreOp.Mod,
+        .Assign => xb_rules.ScoreOp.Assign,
+        .Min => xb_rules.ScoreOp.Min,
+        .Max => xb_rules.ScoreOp.Max,
+        .Swap => xb_rules.ScoreOp.Swap,
+    }
+}
+
+priv fn s7_score_cmp(lhs: i32, cmp: xb_commands.ScoreCmp, rhs: i32) -> bool {
+    match cmp {
+        .Eq => lhs == rhs,
+        .Lt => lhs < rhs,
+        .Le => lhs <= rhs,
+        .Gt => lhs > rhs,
+        .Ge => lhs >= rhs,
+    }
+}
+
+priv fn s7_parse_bossbar_color(s: str) -> Option<xb_rules.BossbarColor> {
+    match s {
+        "pink" => .Some(.Pink),
+        "blue" => .Some(.Blue),
+        "red" => .Some(.Red),
+        "green" => .Some(.Green),
+        "yellow" => .Some(.Yellow),
+        "purple" => .Some(.Purple),
+        "white" => .Some(.White),
+        _ => .None,
+    }
+}
+
+priv fn s7_parse_bossbar_style(s: str) -> Option<xb_rules.BossbarStyle> {
+    match s {
+        "progress" => .Some(.Progress),
+        "notched_6" => .Some(.Notched6),
+        "notched_10" => .Some(.Notched10),
+        "notched_12" => .Some(.Notched12),
+        "notched_20" => .Some(.Notched20),
+        _ => .None,
+    }
+}
+

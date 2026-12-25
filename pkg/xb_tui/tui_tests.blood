@@ -1,0 +1,171 @@
+namespace xb_tui
+
+priv fn test_sample_snap() -> ServerMetricsSnapshot {
+    ServerMetricsSnapshot {
+        tick: 1200,
+        tps: 20.0,
+        mspt_last_ms: 1.24,
+        mspt_p99_ms: 3.5,
+        players_online: 4,
+        chunks_loaded: 256,
+        rx_packets_sec: 120,
+        tx_packets_sec: 480,
+        uptime_secs: 3723,
+    }
+}
+
+priv fn cell_width(s: str) -> u64 {
+    let total = s.len()
+    loop (at: u64 = 0, cols: u64 = 0) {
+        if at >= total {
+            break cols
+        }
+        let dec = std.text.decode_char(s, at)
+        let cp = dec.c
+        let w: u64 = if cp < 32u32 || (cp >= 127u32 && cp < 160u32) {
+            0
+        } else if (cp >= 0x4E00u32 && cp <= 0x9FFFu32) || (cp >= 0x3000u32 && cp <= 0x303Eu32) {
+            2
+        } else {
+            1
+        }
+        continue(at + dec.len, cols + w)
+    }
+}
+
+test "log ring wraparound, ordering, clear, and zero capacity" {
+    let r = LogRing.with_capacity(3)
+    assert r.is_empty()
+    assert r.len() == 0
+    assert r.capacity() == 3
+    assert r.get(0).is_none()
+
+    r.push("a")
+    r.push("b")
+    r.push("c")
+    assert r.len() == 3
+    assert (r.get(0) ?? "") == "a"
+    assert (r.get(2) ?? "") == "c"
+
+    // Overwrite oldest entries on wraparound.
+    r.push("d")
+    r.push("e")
+    assert r.len() == 3
+    assert (r.get(0) ?? "") == "c"
+    assert (r.get(1) ?? "") == "d"
+    assert (r.get(2) ?? "") == "e"
+    assert r.get(3).is_none()
+
+    r.clear()
+    assert r.is_empty()
+    assert r.len() == 0
+    assert r.get(0).is_none()
+
+    // Zero-capacity ring never panics.
+    let zero = LogRing.with_capacity(0)
+    zero.push("ignored")
+    assert zero.len() == 0
+    assert zero.get(0).is_none()
+
+    // Default capacity is 64.
+    let d = LogRing.new()
+    assert d.capacity() == 64
+    for i in 0..100 {
+        d.push("line $i")
+    }
+    assert d.len() == 64
+    assert (d.get(0) ?? "") == "line 36"
+    assert (d.get(63) ?? "") == "line 99"
+}
+
+test "render_status_line formats metrics and sanitizes invalid floats" {
+    let line = render_status_line(test_sample_snap())
+    assert line == "tick=1200 tps=20.0 mspt=1.24/3.50ms players=4 chunks=256 rx=120/s tx=480/s up=1h02m03s"
+
+    let neg = ServerMetricsSnapshot {
+        tick: 0,
+        tps: -5.0,
+        mspt_last_ms: -1.0,
+        mspt_p99_ms: 0.0 / 0.0, // NaN
+        players_online: 0,
+        chunks_loaded: 0,
+        rx_packets_sec: 0,
+        tx_packets_sec: 0,
+        uptime_secs: 45,
+    }
+    let bad_line = render_status_line(neg)
+    assert bad_line == "tick=0 tps=0.0 mspt=0.00/0.00ms players=0 chunks=0 rx=0/s tx=0/s up=45s"
+}
+
+test "render_dashboard plain mode aligns borders cleanly with CJK header and windowing" {
+    let logs = LogRing.new()
+    for i in 0..15 {
+        logs.push("event #$i connected")
+    }
+    let frame = render_dashboard(test_sample_snap(), logs, 72, false)
+    assert !frame.contains("\u{1b}")
+    assert frame.contains("XBeichen (血染北辰)")
+    assert frame.contains("TPS: 20.0/20.0")
+    assert frame.contains("MSPT: 1.24ms  p99 3.50ms")
+    assert frame.contains("Players: 4  Chunks: 256")
+    assert frame.contains("Logs (15/64)")
+    // Only the last 8 logs (7..14) appear.
+    assert !frame.contains("event #6 connected")
+    assert frame.contains("event #7 connected")
+    assert frame.contains("event #14 connected")
+
+    let lines = frame.lines()
+    assert lines.len() > 8
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        if ln.len() > 0 {
+            assert cell_width(ln) == 72
+        }
+    }
+}
+
+test "render_dashboard ansi mode emits colors and clamps edge widths without panics" {
+    let logs = LogRing.new()
+    let empty_frame = render_dashboard(test_sample_snap(), logs, 80, true)
+    assert empty_frame.contains("\u{1b}[1;36m")
+    assert empty_frame.contains("\u{1b}[32m")
+    assert empty_frame.contains("\u{1b}[0m")
+    assert empty_frame.contains("(no recent logs)")
+
+    // Degraded TPS / MSPT shift to red ANSI SGR.
+    let slow = ServerMetricsSnapshot {
+        tick: 99,
+        tps: 9.5,
+        mspt_last_ms: 82.4,
+        mspt_p99_ms: 110.2,
+        players_online: 1,
+        chunks_loaded: 64,
+        rx_packets_sec: 5,
+        tx_packets_sec: 9,
+        uptime_secs: 12,
+    }
+    let slow_frame = render_dashboard(slow, logs, 60, true)
+    assert slow_frame.contains("\u{1b}[31m")
+
+    // Extreme widths clamp safely without panicking.
+    logs.push("very long log line with control\t\u{07}chars that should truncate safely inside tiny widths")
+    let widths = [0u64, 1u64, 10u64, 24u64, 30u64, 200u64, 1000u64]
+    for i in 0..widths.len() {
+        let f = render_dashboard(test_sample_snap(), logs, widths[i], false)
+        assert f.contains("╭")
+        assert f.contains("╰")
+        let expected_w = if widths[i] < MIN_DASHBOARD_WIDTH {
+            MIN_DASHBOARD_WIDTH
+        } else if widths[i] > MAX_DASHBOARD_WIDTH {
+            MAX_DASHBOARD_WIDTH
+        } else {
+            widths[i]
+        }
+        let rows = f.lines()
+        for j in 0..rows.len() {
+            if rows[j].len() > 0 {
+                assert cell_width(rows[j]) == expected_w
+            }
+        }
+    }
+}

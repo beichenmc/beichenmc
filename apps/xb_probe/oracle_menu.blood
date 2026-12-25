@@ -1,0 +1,571 @@
+/// Thin differential parity probe CLI for `recipe` and `menu_click`.
+/// All Vanilla 26.4.1 recipe matching, workstation rules, anvil/grindstone/
+/// enchanting calculations, container clicks, and packet sync simulation execute
+/// in the shared `xb_menu` engine (`pkg/xb_menu/menu_engine.blood`).
+namespace xb_probe
+
+// ---------------------------------------------------------------------------
+// CLI helpers & fixture-directory discovery (probe-only)
+// ---------------------------------------------------------------------------
+
+fn om_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn om_exists(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn om_data_dir() -> str needs { std.sys.Fs } {
+    if om_exists("vanilla-data/data/items.json") {
+        return "vanilla-data"
+    }
+    if om_exists("../vanilla-data/data/items.json") {
+        return "../vanilla-data"
+    }
+    if om_exists("beichenmc/vanilla-data/data/items.json") {
+        return "beichenmc/vanilla-data"
+    }
+    "vanilla-data"
+}
+
+// ---------------------------------------------------------------------------
+// Recipe probe input parsing & CLI
+// ---------------------------------------------------------------------------
+
+fn parse_stack_spec(spec: std.json.Cursor, reg: xb_menu.RegData) -> Result<xb_menu.RStack, str> {
+    if xb_menu.me_jc_is_null(spec) {
+        return .Ok(xb_menu.rstack_empty())
+    }
+    let .Some(item_c) = xb_menu.me_jc_opt(spec, "item") else { return .Err("stack without item") }
+    let .Some(name) = xb_menu.me_jc_str(item_c) else { return .Err("stack without item") }
+    let .Some(item_id) = reg.items.id_by_name(name) else { return .Err("item $name") }
+    let canonical = match reg.items.by_id(item_id) {
+        .Some(rec) => rec.name.clone(),
+        .None => name.clone(),
+    }
+    let count = match xb_menu.me_jc_opt(spec, "count") {
+        .Some(c) => xb_menu.me_jc_i64(c) ?? 1i64,
+        .None => 1i64,
+    }.to_i32()
+    let out = xb_menu.RStack {
+        item: canonical.clone(),
+        item_id,
+        count,
+        patch: xb_menu.patch_empty(),
+    }
+    match xb_menu.me_jc_opt(spec, "enchants") {
+        .Some(ec) => {
+            if xb_menu.me_jc_kind(ec) == .Object {
+                let names: Vec<str> = []
+                let levels: Vec<i32> = []
+                let cur = ec
+                loop {
+                    let f_opt = xb_menu.me_jc_next_field(mut cur)
+                    let .Some(f) = f_opt else { break }
+                    let .Some(k) = xb_menu.me_jc_key(f.key_raw) else { continue }
+                    let lv = match xb_menu.me_jc_i64(f.value) { .Some(v) => v.to_i32(), .None => 0 }
+                    names.push(k)
+                    levels.push(lv)
+                }
+                let idxs: Vec<u64> = []
+                for i in 0..names.len() {
+                    idxs.push(i)
+                }
+                for i in 1..idxs.len() {
+                    let j = i
+                    while j > 0u64 && names[idxs[j]] < names[idxs[j - 1u64]] {
+                        let t = idxs[j]
+                        idxs[j] = idxs[j - 1u64]
+                        idxs[j - 1u64] = t
+                        j -= 1u64
+                    }
+                }
+                let list: Vec<xb_menu.EnchP> = []
+                for i in 0..idxs.len() {
+                    let idx = idxs[i]
+                    let ename = names[idx]
+                    let eid = xb_menu.synced_ench_id(reg.synced, ename)
+                    if eid < 0 {
+                        return .Err("enchantment $ename")
+                    }
+                    let canon = reg.synced.ench[eid.to_u64()].name.clone()
+                    list.push(xb_menu.EnchP { name: canon, level: levels[idx] })
+                }
+                out.patch.ench_key = if canonical == "minecraft:enchanted_book" { 2u8 } else { 1u8 }
+                out.patch.enchants = list
+            }
+        },
+        .None => {},
+    }
+    match xb_menu.me_jc_opt(spec, "damage") {
+        .Some(dc) => {
+            match xb_menu.me_jc_i64(dc) {
+                .Some(v) => { out.patch.damage = .Some(v.to_i32()) },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match xb_menu.me_jc_opt(spec, "color") {
+        .Some(cc) => {
+            match xb_menu.me_jc_i64(cc) {
+                .Some(v) => { out.patch.dyed_color = .Some(v.to_i32()) },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match xb_menu.me_jc_opt(spec, "potion") {
+        .Some(pc) => {
+            match xb_menu.me_jc_str(pc) {
+                .Some(ps) => {
+                    let .Some(pr) = reg.protocols.registry_by_name("minecraft:potion") else { return .Err("potion $ps") }
+                    let .Some(pid) = pr.by_name.lookup(ps) else { return .Err("potion $ps") }
+                    let canon = match pr.by_id.get_cloned(pid.to_u64()) {
+                        .Some(.Some(n)) => n,
+                        _ => ps.clone(),
+                    }
+                    out.patch.potion = .Some(canon)
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    .Ok(out)
+}
+
+fn parse_stack_field(c: std.json.Cursor, key: str, reg: xb_menu.RegData) -> Result<xb_menu.RStack, str> {
+    match xb_menu.me_jc_opt(c, key) {
+        .Some(v) => parse_stack_spec(v, reg),
+        .None => .Ok(xb_menu.rstack_empty()),
+    }
+}
+
+fn recipe_case(case: std.json.Cursor, reg: xb_menu.RegData) -> Result<str, str> {
+    let .Some(op_c) = xb_menu.me_jc_opt(case, "op") else { return .Err("no op") }
+    let .Some(op) = xb_menu.me_jc_str(op_c) else { return .Err("no op") }
+    if op == "craft" {
+        let w = match xb_menu.me_jc_opt(case, "w") {
+            .Some(c) => match xb_menu.me_jc_u64(c) { .Some(v) => v, .None => return .Err("no w") },
+            .None => return .Err("no w"),
+        }
+        let h = match xb_menu.me_jc_opt(case, "h") {
+            .Some(c) => match xb_menu.me_jc_u64(c) { .Some(v) => v, .None => return .Err("no h") },
+            .None => return .Err("no h"),
+        }
+        let .Some(sc) = xb_menu.me_jc_opt(case, "slots") else { return .Err("no slots") }
+        if xb_menu.me_jc_kind(sc) != .Array {
+            return .Err("no slots")
+        }
+        let items: Vec<xb_menu.RStack> = []
+        let cur = sc
+        loop {
+            let el_opt = xb_menu.me_jc_next_elem(mut cur)
+            let .Some(el) = el_opt else { break }
+            let s = parse_stack_spec(el, reg)?
+            items.push(s)
+        }
+        if items.len() != w * h {
+            return .Err("${items.len()} slots for ${w}x${h}")
+        }
+        let no_recipe = "value result - recipe - remainders -"
+        let .Some(input) = xb_menu.positioned_input(w, h, items) else { return .Ok(no_recipe) }
+        let .Some(found) = xb_menu.find_crafting(input, reg) else { return .Ok(no_recipe) }
+        let (rid, result) = found
+        let rems = xb_menu.remaining_items(rid, input, reg)
+        let rem_s = ""
+        if !rems.is_empty() {
+            let first = true
+            for i in 0..rems.len() {
+                if !first { rem_s = "$rem_s " }
+                first = false
+                rem_s = "$rem_s${rems[i].0}=${xb_menu.canon_stack_r(rems[i].1)}"
+            }
+        } else {
+            rem_s = "-"
+        }
+        return .Ok("value result ${xb_menu.canon_stack_r(result)} recipe $rid remainders $rem_s")
+    }
+    if op == "cook" {
+        let .Some(kc) = xb_menu.me_jc_opt(case, "kind") else { return .Err("no kind") }
+        let .Some(kind_s) = xb_menu.me_jc_str(kc) else { return .Err("no kind") }
+        let kind = 0u8
+        if kind_s == "smelting" {
+            kind = 0u8
+        } else if kind_s == "blasting" {
+            kind = 1u8
+        } else if kind_s == "smoking" {
+            kind = 2u8
+        } else if kind_s == "campfire" {
+            kind = 3u8
+        } else {
+            return .Err("cooking kind $kind_s")
+        }
+        let input = parse_stack_field(case, "item", reg)?
+        match xb_menu.find_cooking(kind, input, reg) {
+            .None => .Ok("value result - recipe - time 0 xp 00000000"),
+            .Some(idx) => {
+                let res = xb_menu.result_create(reg.cooking[idx].result)
+                let bits = std.f32.to_bits(reg.cooking[idx].experience)
+                .Ok("value result ${xb_menu.canon_stack_r(res)} recipe ${reg.cooking[idx].id} time ${reg.cooking[idx].cooking_time} xp ${xb_menu.me_hex8(bits)}")
+            },
+        }
+    } else if op == "stonecut" {
+        let input = parse_stack_field(case, "item", reg)?
+        match xb_menu.find_stonecut(input, reg) {
+            .None => .Ok("value result - recipe -"),
+            .Some(idx) => {
+                let res = xb_menu.result_create(reg.stonecut[idx].result)
+                .Ok("value result ${xb_menu.canon_stack_r(res)} recipe ${reg.stonecut[idx].id}")
+            },
+        }
+    } else if op == "smith" {
+        let template = parse_stack_field(case, "template", reg)?
+        let base = parse_stack_field(case, "base", reg)?
+        let addition = parse_stack_field(case, "addition", reg)?
+        match xb_menu.find_smithing(template, base, addition, reg) {
+            .None => .Ok("value result - recipe -"),
+            .Some(found) => {
+                let (rid, result) = found
+                .Ok("value result ${xb_menu.canon_stack_r(result)} recipe $rid")
+            },
+        }
+    } else {
+        .Err("op $op")
+    }
+}
+
+fn recipe_main_args(res_path: str, cases_path: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let text = try { std.sys.Fs.read_text(cases_path)? } catch {
+        std.sys.IoError { .. } => {
+            om_err("parity-probe: $cases_path: read failed")
+            return 2u8
+        },
+        std.Malformed { .. } => {
+            om_err("parity-probe: $cases_path: invalid utf-8")
+            return 2u8
+        },
+    }
+    let dir = om_data_dir()
+    let reg = match xb_menu.load_reg_data(dir, true) {
+        .Ok(r) => r,
+        .Err(e) => {
+            om_err("parity-probe: $res_path: $e")
+            return 2u8
+        },
+    }
+    let out = std.bytes.Bytes.new()
+    let index = 0u64
+    let lines = text.lines()
+    for li in 0..lines.len() {
+        let line = lines[li].clone()
+        if line.trim().is_empty() {
+            continue
+        }
+        out.push_str("case $index\n")
+        index += 1u64
+        let bytes = xb_menu.me_line_bytes(line)
+        let view = bytes.view_of()
+        let root = std.json.Cursor.new(view)
+        match recipe_case(root, reg) {
+            .Ok(line_s) => {
+                out.push_str("$line_s\n")
+            },
+            .Err(e) => {
+                out.push_str("error $e\n")
+            },
+        }
+    }
+    let text_out = out.to_str() ?? ""
+    try { std.sys.write_text(out_path, text_out)? } catch { e => {
+        om_err("parity-probe: $out_path: ${std.text.show(e)}")
+        return 2u8
+    } }
+    0u8
+}
+
+pub fn run_oracle_recipe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3 {
+        om_err("usage: parity-probe recipe <resources dir> <cases.jsonl> <out.txt>")
+        return 2u8
+    }
+    recipe_main_args(args[0], args[1], args[2])
+}
+
+// ---------------------------------------------------------------------------
+// Menu click probe input parsing & CLI
+// ---------------------------------------------------------------------------
+
+fn menu_stack_from(spec: std.json.Cursor, reg: xb_menu.RegData) -> Result<xb_menu.MStack, str> {
+    let .Some(item_c) = xb_menu.me_jc_opt(spec, "item") else { return .Err("no item") }
+    let .Some(name) = xb_menu.me_jc_str(item_c) else { return .Err("no item") }
+    let .Some(item_id) = reg.items.id_by_name(name) else { return .Err("item $name") }
+    let canonical = match reg.items.by_id(item_id) {
+        .Some(rec) => rec.name.clone(),
+        .None => name.clone(),
+    }
+    let count = match xb_menu.me_jc_opt(spec, "count") {
+        .Some(c) => xb_menu.me_jc_i64(c) ?? 1i64,
+        .None => 1i64,
+    }.to_i32()
+    let out = xb_menu.mstack_empty()
+    out.item = canonical.clone()
+    out.item_id = item_id
+    out.count = count
+    let maxd = if item_id.to_u64() < reg.item_info.len() {
+        reg.item_info[item_id.to_u64()].max_damage
+    } else {
+        0
+    }
+    match xb_menu.me_jc_opt(spec, "damage") {
+        .Some(dc) => {
+            match xb_menu.me_jc_i64(dc) {
+                .Some(v) => {
+                    let d = v.to_i32()
+                    if d < 0 { d = 0 }
+                    if d > maxd { d = maxd }
+                    out.has_damage = true
+                    out.damage = d
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match xb_menu.me_jc_opt(spec, "repair_cost") {
+        .Some(rc) => {
+            match xb_menu.me_jc_i64(rc) {
+                .Some(v) => { out.repair_cost_patch = .Some(v.to_i32()) },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match xb_menu.me_jc_opt(spec, "name") {
+        .Some(nc) => {
+            match xb_menu.me_jc_str(nc) {
+                .Some(v) => { out.custom_name = .Some(v) },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    match xb_menu.me_jc_opt(spec, "enchants") {
+        .Some(ec) => {
+            if xb_menu.me_jc_kind(ec) == .Object {
+                let names: Vec<str> = []
+                let levels: Vec<i32> = []
+                let cur = ec
+                loop {
+                    let f_opt = xb_menu.me_jc_next_field(mut cur)
+                    let .Some(f) = f_opt else { break }
+                    let .Some(k) = xb_menu.me_jc_key(f.key_raw) else { continue }
+                    let lv = match xb_menu.me_jc_i64(f.value) { .Some(v) => v.to_i32(), .None => 0 }
+                    names.push(k)
+                    levels.push(lv)
+                }
+                let idxs: Vec<u64> = []
+                for i in 0..names.len() {
+                    idxs.push(i)
+                }
+                for i in 1..idxs.len() {
+                    let j = i
+                    loop () {
+                        if j == 0u64 || !(names[idxs[j]] < names[idxs[j - 1u64]]) {
+                            break
+                        }
+                        let t = idxs[j]
+                        idxs[j] = idxs[j - 1u64]
+                        idxs[j - 1u64] = t
+                        continue()
+                    }
+                }
+                let list: Vec<xb_menu.MEnch> = []
+                for i in 0..idxs.len() {
+                    let idx = idxs[i]
+                    let ename = names[idx]
+                    let eid = synced_id_or_neg(reg, ename)
+                    if eid < 0 {
+                        return .Err("enchantment $ename")
+                    }
+                    let canon = reg.synced.ench[eid.to_u64()].name.clone()
+                    list.push(xb_menu.MEnch { name: canon, level: levels[idx] })
+                }
+                out.ench_key = if canonical == "minecraft:enchanted_book" { 2u8 } else { 1u8 }
+                out.enchants = list
+            }
+        },
+        .None => {},
+    }
+    .Ok(out)
+}
+
+fn synced_id_or_neg(reg: xb_menu.RegData, name: str) -> i32 {
+    xb_menu.synced_ench_id(reg.synced, name)
+}
+
+fn menu_value_stack(c: std.json.Cursor, reg: xb_menu.RegData) -> Result<xb_menu.MStack, str> {
+    if xb_menu.me_jc_is_null(c) {
+        return .Ok(xb_menu.mstack_empty())
+    }
+    menu_stack_from(c, reg)
+}
+
+fn menu_case_lines(case: std.json.Cursor, reg: xb_menu.RegData, mut out_lines: Vec<str>) -> Result<(), str> {
+    let .Some(mc) = xb_menu.me_jc_opt(case, "menu") else { return .Err("menu") }
+    let .Some(name) = xb_menu.me_jc_str(mc) else { return .Err("menu") }
+    let .Some(menu_v) = xb_menu.menu_build(name, reg) else { return .Err("menu $name") }
+    let m = menu_v
+    let creative = match xb_menu.me_jc_opt(case, "creative") {
+        .Some(c) => xb_menu.me_jc_bool(c) ?? false,
+        .None => false,
+    }
+    let .Some(cc) = xb_menu.me_jc_opt(case, "contents") else { return .Err("contents") }
+    if xb_menu.me_jc_kind(cc) != .Array {
+        return .Err("contents")
+    }
+    let cur = cc
+    loop {
+        let el_opt = xb_menu.me_jc_next_elem(mut cur)
+        let .Some(el) = el_opt else { break }
+        if xb_menu.me_jc_kind(el) != .Array {
+            return .Err("content pair")
+        }
+        let pcur = el
+        let .Some(e0) = xb_menu.me_jc_next_elem(mut pcur) else { return .Err("content slot") }
+        let .Some(index) = xb_menu.me_jc_u64(e0) else { return .Err("content slot") }
+        if index >= m.slots.len() {
+            return .Err("slot $index out of range")
+        }
+        let st = match xb_menu.me_jc_next_elem(mut pcur) {
+            .Some(e1) => menu_value_stack(e1, reg)?,
+            .None => xb_menu.mstack_empty(),
+        }
+        xb_menu.menu_slot_set(mut m, index, st)
+    }
+    let carried = match xb_menu.me_jc_opt(case, "carried") {
+        .Some(c) => menu_value_stack(c, reg)?,
+        .None => xb_menu.mstack_empty(),
+    }
+    m.carried = xb_menu.mstack_normalize(carried)
+    xb_menu.menu_slots_changed(mut m, reg, creative)
+    m.pending_results.clear()
+    m.state_id = 0
+    let init_sends = xb_menu.me_sync_init(mut m)
+    let init_line = ""
+    for i in 0..init_sends.len() {
+        if i != 0u64 { init_line = "$init_line;" }
+        init_line = "$init_line${init_sends[i]}"
+    }
+    out_lines.push(init_line)
+    let .Some(clks) = xb_menu.me_jc_opt(case, "clicks") else { return .Err("clicks") }
+    if xb_menu.me_jc_kind(clks) != .Array {
+        return .Err("clicks")
+    }
+    let ccur = clks
+    loop {
+        let el_opt = xb_menu.me_jc_next_elem(mut ccur)
+        let .Some(el) = el_opt else { break }
+        if xb_menu.me_jc_kind(el) != .Array {
+            return .Err("click")
+        }
+        let kcur = el
+        let .Some(e0) = xb_menu.me_jc_next_elem(mut kcur) else { return .Err("click slot") }
+        let .Some(v0) = xb_menu.me_jc_i64(e0) else { return .Err("click slot") }
+        let .Some(e1) = xb_menu.me_jc_next_elem(mut kcur) else { return .Err("click button") }
+        let .Some(v1) = xb_menu.me_jc_i64(e1) else { return .Err("click button") }
+        let .Some(e2) = xb_menu.me_jc_next_elem(mut kcur) else { return .Err("click type") }
+        let .Some(v2) = xb_menu.me_jc_i64(e2) else { return .Err("click type") }
+        let slot = v0.to_i16()
+        let button = v1.to_i8()
+        let kind = v2.to_i32()
+        let drops: Vec<xb_menu.MStack> = []
+        xb_menu.menu_clicked(mut m, slot, button, kind, creative, mut drops, reg)
+        xb_menu.menu_slots_changed(mut m, reg, creative)
+        let sends: Vec<str> = []
+        xb_menu.menu_flush_results(mut m, mut sends, reg)
+        xb_menu.menu_broadcast(mut m, mut sends, reg)
+        let dump = ""
+        for i in 0..m.slots.len() {
+            if i != 0u64 { dump = "$dump / " }
+            dump = "$dump${xb_menu.mstack_canon(xb_menu.menu_slot_get(m, i), reg)}"
+        }
+        let drop_text = "-"
+        if !drops.is_empty() {
+            drop_text = ""
+            for i in 0..drops.len() {
+                if i != 0u64 { drop_text = "$drop_text / " }
+                drop_text = "$drop_text${xb_menu.mstack_canon(drops[i], reg)}"
+            }
+        }
+        let send_text = ""
+        for i in 0..sends.len() {
+            if i != 0u64 { send_text = "$send_text;" }
+            send_text = "$send_text${sends[i]}"
+        }
+        out_lines.push("$dump | carried ${xb_menu.mstack_canon(m.carried, reg)} | drops $drop_text | sends $send_text")
+    }
+    .Ok(())
+}
+
+fn menu_main(res_path: str, cases_path: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let _ = res_path
+    let text = try { std.sys.Fs.read_text(cases_path)? } catch {
+        std.sys.IoError { .. } => {
+            om_err("parity-probe: $cases_path: read failed")
+            return 2u8
+        },
+        std.Malformed { .. } => {
+            om_err("parity-probe: $cases_path: invalid utf-8")
+            return 2u8
+        },
+    }
+    let dir = om_data_dir()
+    let reg = match xb_menu.load_reg_data(dir, true) {
+        .Ok(r) => r,
+        .Err(e) => {
+            om_err("parity-probe: offline world: $e")
+            return 2u8
+        },
+    }
+    let out = std.bytes.Bytes.new()
+    let lines = text.lines()
+    for li in 0..lines.len() {
+        let line = lines[li].clone()
+        out.push_str("case $li\n")
+        if line.trim().is_empty() {
+            out.push_str("error json EOF while parsing a value at line 1 column 0\n")
+            continue
+        }
+        let case_lines: Vec<str> = []
+        let bytes = xb_menu.me_line_bytes(line)
+        let view = bytes.view_of()
+        let root = std.json.Cursor.new(view)
+        let res = menu_case_lines(root, reg, mut case_lines)
+        for k in 0..case_lines.len() {
+            out.push_str("${case_lines[k]}\n")
+        }
+        match res {
+            .Ok(_) => {},
+            .Err(e) => {
+                out.push_str("error $e\n")
+            },
+        }
+    }
+    let text_out = out.to_str() ?? ""
+    try { std.sys.write_text(out_path, text_out)? } catch { e => {
+        om_err("parity-probe: $out_path: ${std.text.show(e)}")
+        return 2u8
+    } }
+    0u8
+}
+
+pub fn run_oracle_menu_click(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3 {
+        om_err("usage: parity-probe menu_click <resources dir> <cases.jsonl> <out.txt>")
+        return 2u8
+    }
+    menu_main(args[0], args[1], args[2])
+}

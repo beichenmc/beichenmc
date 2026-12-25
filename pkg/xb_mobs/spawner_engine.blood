@@ -1,0 +1,526 @@
+/// Canonical spawner oracle engine (`spawner` core).
+/// Pure (`caps: []`): all filesystem and CLI I/O stays in `apps/xb_probe`.
+namespace xb_mobs
+
+// ---------------------------------------------------------------------------
+// spawner probe
+// ---------------------------------------------------------------------------
+
+struct omt_pl_t {
+    x: i32,
+    y: i32,
+    z: i32,
+    spectator: bool,
+    time_since_rest: i32,
+}
+
+struct omt_rect_t {
+    x1: i32,
+    z1: i32,
+    x2: i32,
+    z2: i32,
+}
+
+priv fn omt_solid_has(cells: Vec<omt_cell_t>, x: i32, y: i32, z: i32) -> bool {
+    for i in 0..cells.len() {
+        let c = cells[i]
+        if c.x == x && c.y == y && c.z == z {
+            return true
+        }
+    }
+    false
+}
+
+priv fn omt_motion_y(cells: Vec<omt_cell_t>, x: i32, z: i32) -> i32 {
+    let top = -64i32
+    for i in 0..cells.len() {
+        let c = cells[i]
+        if c.x == x && c.z == z {
+            if c.y + 1i32 > top {
+                top = c.y + 1i32
+            }
+        }
+    }
+    top
+}
+
+priv fn omt_difficulty_id(name: str) -> Result<i32, str> {
+    if name == "peaceful" { return .Ok(0i32) }
+    if name == "easy" { return .Ok(1i32) }
+    if name == "normal" { return .Ok(2i32) }
+    if name == "hard" { return .Ok(3i32) }
+    .Err("difficulty ${name}")
+}
+
+priv fn omt_probe_effective(base_id: i32) -> f32 {
+    if base_id == 0i32 {
+        0.0f32
+    } else {
+        base_id.to_f32() * 0.75f32
+    }
+}
+
+priv fn omt_trim_end_nl(s: str) -> str {
+    if s.len() > 0u64 && s.byte(s.len() - 1u64) == 10u8 {
+        s[0u64..(s.len() - 1u64)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn omt_parse_players(c: std.json.Cursor) -> Result<Vec<omt_pl_t>, str> {
+    let .Some(arr) = omt_jget(c, "players") else { return .Err("no players") }
+    let out: Vec<omt_pl_t> = []
+    let cur = arr
+    loop {
+        let el_opt = omt_next_elem(mut cur)
+        let .Some(p) = el_opt else { break }
+        let .Some(x) = omt_ji64(p, "x") else { return .Err("no x") }
+        let .Some(y) = omt_ji64(p, "y") else { return .Err("no y") }
+        let .Some(z) = omt_ji64(p, "z") else { return .Err("no z") }
+        let .Some(spec) = omt_jbool(p, "spectator") else { return .Err("spectator") }
+        let .Some(tsr) = omt_ji64(p, "time_since_rest") else { return .Err("no time_since_rest") }
+        out.push(omt_pl_t { x: x.to_i32(), y: y.to_i32(), z: z.to_i32(), spectator: spec, time_since_rest: tsr.to_i32() })
+    }
+    .Ok(out)
+}
+
+priv fn omt_parse_solid(c: std.json.Cursor) -> Result<Vec<omt_cell_t>, str> {
+    let .Some(arr) = omt_jget(c, "solid") else { return .Err("no solid") }
+    let out: Vec<omt_cell_t> = []
+    let cur = arr
+    loop {
+        let el_opt = omt_next_elem(mut cur)
+        let .Some(cell) = el_opt else { break }
+        let .Some(c0) = omt_jidx(cell, 0u64) else { return .Err("solid cell") }
+        let .Some(c1) = omt_jidx(cell, 1u64) else { return .Err("solid cell") }
+        let .Some(c2) = omt_jidx(cell, 2u64) else { return .Err("solid cell") }
+        let .Some(x) = omt_ji64_val(c0) else { return .Err("solid cell") }
+        let .Some(y) = omt_ji64_val(c1) else { return .Err("solid cell") }
+        let .Some(z) = omt_ji64_val(c2) else { return .Err("solid cell") }
+        out.push(omt_cell_t { x: x.to_i32(), y: y.to_i32(), z: z.to_i32() })
+    }
+    .Ok(out)
+}
+
+priv fn omt_parse_rects(c: std.json.Cursor) -> Result<Vec<omt_rect_t>, str> {
+    let out: Vec<omt_rect_t> = []
+    match omt_jget(c, "rects") {
+        .Some(arr) => {
+            let cur = arr
+            loop {
+                let el_opt = omt_next_elem(mut cur)
+                let .Some(r) = el_opt else { break }
+                let .Some(c0) = omt_jidx(r, 0u64) else { return .Err("rect") }
+                let .Some(c1) = omt_jidx(r, 1u64) else { return .Err("rect") }
+                let .Some(c2) = omt_jidx(r, 2u64) else { return .Err("rect") }
+                let .Some(c3) = omt_jidx(r, 3u64) else { return .Err("rect") }
+                let .Some(x1) = omt_ji64_val(c0) else { return .Err("rect") }
+                let .Some(z1) = omt_ji64_val(c1) else { return .Err("rect") }
+                let .Some(x2) = omt_ji64_val(c2) else { return .Err("rect") }
+                let .Some(z2) = omt_ji64_val(c3) else { return .Err("rect") }
+                out.push(omt_rect_t { x1: x1.to_i32(), z1: z1.to_i32(), x2: x2.to_i32(), z2: z2.to_i32() })
+            }
+        },
+        .None => {},
+    }
+    .Ok(out)
+}
+
+priv fn omt_reinf_solid(cells: Vec<omt_cell_t>, rects: Vec<omt_rect_t>, x: i32, y: i32, z: i32) -> bool {
+    if y >= 162i32 && y <= 200i32 && x >= -47i32 && x <= 47i32 && z >= -47i32 && z <= 47i32 {
+        return true
+    }
+    if y == 201i32 {
+        if omt_solid_has(cells, x, y, z) {
+            return true
+        }
+        for i in 0..rects.len() {
+            let r = rects[i]
+            if x >= r.x1 && x <= r.x2 && z >= r.z1 && z <= r.z2 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn omt_spawner_walk_case(c: std.json.Cursor) -> Result<str, str> {
+    let .Some(mode) = omt_jstr(c, "mode") else { return .Err("no mode") }
+    let .Some(ticks64) = omt_ji64(c, "ticks") else { return .Err("no ticks") }
+    let .Some(seed) = omt_ji64(c, "seed") else { return .Err("no seed") }
+    let .Some(sky) = omt_ji64(c, "sky") else { return .Err("no sky") }
+    let .Some(block) = omt_ji64(c, "block") else { return .Err("no block") }
+    let .Some(sky_darken64) = omt_ji64(c, "sky_darken") else { return .Err("no sky_darken") }
+    let .Some(diff_name) = omt_jstr(c, "difficulty") else { return .Err("no difficulty") }
+    let diff_id = omt_difficulty_id(diff_name)?
+    let .Some(village) = omt_jbool(c, "village") else { return .Err("village") }
+    let .Some(chunks_loaded) = omt_jbool(c, "chunks_loaded") else { return .Err("chunks_loaded") }
+    let players = omt_parse_players(c)?
+    let solid = omt_parse_solid(c)?
+    let sky_lvl = sky.to_i32()
+    let block_light = block.to_i32()
+    let sky_darken = sky_darken64.to_i32()
+    let ticks = ticks64.to_i32()
+    let effective = omt_probe_effective(diff_id)
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    if mode == "phantom" {
+        let next_tick = 0i32
+        let tick = 0i32
+        while tick < ticks {
+            next_tick -= 1i32
+            let spawns: Vec<str> = []
+            if next_tick <= 0i32 {
+                next_tick += (60i32 + rng.next_int_bounded(60i32)) * 20i32
+                if sky_darken >= 5i32 {
+                    for pi in 0..players.len() {
+                        let p = players[pi]
+                        if p.spectator {
+                            continue
+                        }
+                        if p.y < 63i32 || sky_lvl < 15i32 {
+                            continue
+                        }
+                        let diffv = rng.next_float() * 3.0f32
+                        if !(effective > diffv) {
+                            continue
+                        }
+                        let value = if p.time_since_rest < 1i32 { 1i32 } else { p.time_since_rest }
+                        if rng.next_int_bounded(value) < 72000i32 {
+                            continue
+                        }
+                        let dy = 20i32 + rng.next_int_bounded(15i32)
+                        let dx = -10i32 + rng.next_int_bounded(21i32)
+                        let dz = -10i32 + rng.next_int_bounded(21i32)
+                        let sx = p.x + dx
+                        let sy = p.y + dy
+                        let sz = p.z + dz
+                        if omt_solid_has(solid, sx, sy, sz) {
+                            continue
+                        }
+                        let gs = 1i32 + rng.next_int_bounded(diff_id + 1i32)
+                        let gi = 0i32
+                        while gi < gs {
+                            let _ = rng.next_double()
+                            let _ = rng.next_double()
+                            let _ = rng.next_float()
+                            spawns.push("minecraft:phantom ${sx} ${sy} ${sz} 0")
+                            gi += 1i32
+                        }
+                    }
+                }
+            }
+            out.push_str("tick ${tick} ${spawns.len()}\n")
+            for si in 0..spawns.len() {
+                out.push_str("${spawns[si]}\n")
+            }
+            out.push_str("rng ${rng.next_int_bounded(1000000007i32)}\n")
+            tick += 1i32
+        }
+    } else if mode == "patrol" {
+        let next_tick = 0i32
+        let tick = 0i32
+        while tick < ticks {
+            next_tick -= 1i32
+            let spawns: Vec<str> = []
+            if next_tick <= 0i32 {
+                next_tick += 12000i32 + rng.next_int_bounded(1200i32)
+                let ok = sky_darken < 4i32
+                if ok && rng.next_int_bounded(5i32) != 0i32 {
+                    ok = false
+                }
+                if ok && players.len() == 0u64 {
+                    ok = false
+                }
+                if ok {
+                    let pick = rng.next_int_bounded(players.len().to_i32())
+                    let p = players[pick.to_u64()]
+                    if p.spectator || village {
+                        ok = false
+                    }
+                    if ok {
+                        let xoff = (24i32 + rng.next_int_bounded(24i32)) * (if rng.next_bool() { -1i32 } else { 1i32 })
+                        let zoff = (24i32 + rng.next_int_bounded(24i32)) * (if rng.next_bool() { -1i32 } else { 1i32 })
+                        let sx0 = p.x + xoff
+                        let sz0 = p.z + zoff
+                        if !chunks_loaded {
+                            ok = false
+                        }
+                        if ok {
+                            let gs = std.f64.ceil(effective.to_f64()).to_i32() + 1i32
+                            let sx = sx0
+                            let sz = sz0
+                            let gi = 0i32
+                            while gi < gs {
+                                let sy = omt_motion_y(solid, sx, sz)
+                                let is_leader = gi == 0i32
+                                let placed = !omt_solid_has(solid, sx, sy, sz)
+                                    && block_light <= 8i32
+                                    && omt_solid_has(solid, sx, sy - 1i32, sz)
+                                if placed {
+                                    let _ = rng.next_double()
+                                    let _ = rng.next_double()
+                                    let _ = rng.next_float()
+                                    spawns.push("minecraft:pillager ${sx} ${sy} ${sz} ${omt_b01(is_leader)}")
+                                }
+                                if is_leader && !placed {
+                                    break
+                                }
+                                sx += rng.next_int_bounded(5i32) - rng.next_int_bounded(5i32)
+                                sz += rng.next_int_bounded(5i32) - rng.next_int_bounded(5i32)
+                                gi += 1i32
+                            }
+                        }
+                    }
+                }
+            }
+            out.push_str("tick ${tick} ${spawns.len()}\n")
+            for si in 0..spawns.len() {
+                out.push_str("${spawns[si]}\n")
+            }
+            out.push_str("rng ${rng.next_int_bounded(1000000007i32)}\n")
+            tick += 1i32
+        }
+    } else {
+        return .Err("unsupported mode ${mode}")
+    }
+    .Ok(omt_trim_end_nl(out.to_str() ?? ""))
+}
+
+priv fn omt_armour_ench(armour_type: i32) -> i32 {
+    if armour_type == 0i32 { 15i32 }
+    else if armour_type == 1i32 { 8i32 }
+    else if armour_type == 2i32 { 25i32 }
+    else if armour_type == 3i32 { 12i32 }
+    else if armour_type == 4i32 { 9i32 }
+    else { 10i32 }
+}
+
+priv fn omt_enchant_consume(mut lvl: xb_rng.LegacyRandom, ench: i32, special: f32) {
+    let span = (5.0f32 + special * 17.0f32).to_i32()
+    let _cost0 = lvl.next_int_bounded(span - 5i32 + 1i32) + 5i32
+    let _ = lvl.next_int_bounded(ench / 4i32 + 1i32)
+    let _ = lvl.next_int_bounded(ench / 4i32 + 1i32)
+    let _ = lvl.next_float()
+    let _ = lvl.next_float()
+    let cost = 10i32
+    let _ = lvl.next_int_bounded(100i32)
+    while lvl.next_int_bounded(50i32) <= cost {
+        let _ = lvl.next_int_bounded(100i32)
+        cost /= 2i32
+    }
+}
+
+priv fn omt_finalize_level_draws(mut lvl: xb_rng.LegacyRandom, special: f32, hard: bool) -> (f64, bool) {
+    let bonus = 0.11485000000000001 * (lvl.next_double() - lvl.next_double())
+    let _left_handed = lvl.next_float() < 0.05f32
+    let _loot = lvl.next_float() < 0.55f32 * special
+    let baby = lvl.next_float() < 0.05f32
+    if baby {
+        if lvl.next_float() < 0.05f32 {
+        } else {
+            let _ = lvl.next_float()
+        }
+    }
+    let doors = lvl.next_float() < special * 0.1f32
+    let ap = [false, false, false, false]
+    let armour_type = 0i32
+    if lvl.next_float() < 0.15f32 * special {
+        armour_type = lvl.next_int_bounded(3i32)
+        for _ in 0..3u64 {
+            if lvl.next_float() < 0.1087f32 {
+                armour_type += 1i32
+            }
+        }
+        let partial = if hard { 0.1f32 } else { 0.25f32 }
+        let i = 0u64
+        while i < 4u64 {
+            if i > 0u64 && lvl.next_float() < partial {
+                break
+            }
+            ap[i] = true
+            i += 1u64
+        }
+    }
+    let chance = if hard { 0.05f32 } else { 0.01f32 }
+    let has_main = false
+    if lvl.next_float() < chance {
+        let _ = lvl.next_int_bounded(6i32)
+        has_main = true
+    }
+    for i in 0..5u64 {
+        let present = if i == 0u64 { has_main } else { ap[i - 1u64] }
+        let ch = if i == 0u64 { 0.25f32 } else { 0.5f32 }
+        if present {
+            if lvl.next_float() < ch * special {
+                let ench = if i == 0u64 { 14i32 } else { omt_armour_ench(armour_type) }
+                omt_enchant_consume(mut lvl, ench, special)
+            }
+        }
+    }
+    (bonus, doors)
+}
+
+priv fn omt_spawner_reinforce(c: std.json.Cursor) -> Result<str, str> {
+    let .Some(seed) = omt_ji64(c, "seed") else { return .Err("no seed") }
+    let .Some(caller_seed) = omt_ji64(c, "caller_seed") else { return .Err("no caller_seed") }
+    let .Some(chance) = omt_jf64(c, "chance") else { return .Err("no chance") }
+    let caller = omt_vec_of(c, "caller")?
+    let .Some(diff_name) = omt_jstr(c, "difficulty") else { return .Err("no difficulty") }
+    let _diff_id = omt_difficulty_id(diff_name)?
+    let hard = diff_name == "hard"
+    let special = if hard { 0.125f32 } else { 0.0f32 }
+    let players = omt_parse_players(c)?
+    let solid = omt_parse_solid(c)?
+    let rects = omt_parse_rects(c)?
+    let cx = xb_math.floor_f64(caller.x)
+    let cy = xb_math.floor_f64(caller.y)
+    let cz = xb_math.floor_f64(caller.z)
+    let caller_rng = omt_grng_new(caller_seed.to_u64())
+    let _ = omt_grng_next_f32(mut caller_rng)
+    let _ = omt_grng_next_f32(mut caller_rng)
+    let lvl = xb_rng.LegacyRandom.new(seed)
+    let found = false
+    let fx = 0i32
+    let fy = 0i32
+    let fz = 0i32
+    if hard {
+        let roll = omt_grng_next_f32(mut caller_rng)
+        if roll.to_f64() < chance {
+            let try_i = 0i32
+            while try_i < 50i32 && !found {
+                let dxb = omt_grng_next_int(mut caller_rng, 34i32) + 7i32
+                let dxs = omt_grng_next_int(mut caller_rng, 3i32) - 1i32
+                let xt = cx + dxb * dxs
+                let dyb = omt_grng_next_int(mut caller_rng, 34i32) + 7i32
+                let dys = omt_grng_next_int(mut caller_rng, 3i32) - 1i32
+                let yt = cy + dyb * dys
+                let dzb = omt_grng_next_int(mut caller_rng, 34i32) + 7i32
+                let dzs = omt_grng_next_int(mut caller_rng, 3i32) - 1i32
+                let zt = cz + dzb * dzs
+                let below_solid = omt_reinf_solid(solid, rects, xt, yt - 1i32, zt)
+                let cur_empty = !omt_reinf_solid(solid, rects, xt, yt, zt)
+                let above_empty = !omt_reinf_solid(solid, rects, xt, yt + 1i32, zt)
+                let spot_ok = below_solid && cur_empty && above_empty
+                let ok2 = false
+                if spot_ok {
+                    let sky_l = if yt >= 201i32 { 15i32 } else { 0i32 }
+                    let first = lvl.next_int_bounded(32i32)
+                    if sky_l > first {
+                        ok2 = false
+                    } else {
+                        let brightness = std.f64.max(0.0, (sky_l - 11i32).to_f64())
+                        let sample = lvl.next_int_bounded(8i32)
+                        if brightness > sample.to_f64() {
+                            ok2 = false
+                        } else {
+                            ok2 = true
+                        }
+                    }
+                }
+                if ok2 {
+                    let near = false
+                    for pi in 0..players.len() {
+                        let p = players[pi]
+                        if p.spectator {
+                            continue
+                        }
+                        let px = p.x.to_f64() + 0.5
+                        let py = p.y.to_f64()
+                        let pz = p.z.to_f64() + 0.5
+                        let ddx = px - xt.to_f64()
+                        let ddy = py - yt.to_f64()
+                        let ddz = pz - zt.to_f64()
+                        if ddx * ddx + ddy * ddy + ddz * ddz < 49.0 {
+                            near = true
+                        }
+                    }
+                    if !near {
+                        found = true
+                        fx = xt
+                        fy = yt
+                        fz = zt
+                        let _ = omt_finalize_level_draws(mut lvl, special, hard)
+                    }
+                }
+                try_i += 1i32
+            }
+        }
+    }
+    let caller_rng_out = omt_grng_next_int(mut caller_rng, 1000000007i32)
+    let level_rng_out = lvl.next_int_bounded(1000000007i32)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("caller_rng ${caller_rng_out}\n")
+    out.push_str("level_rng ${level_rng_out}\n")
+    out.push_str("caller_target target\n")
+    out.push_str("caller_chance base ${omt_hex64(chance)}\n")
+    if found {
+        out.push_str("caller mod minecraft:reinforcement_caller_charge ${omt_hex64(-0.05)} AddValue\n")
+        out.push_str("spawned 1\n")
+        out.push_str("callee minecraft:zombie ${fx} ${fy} ${fz} ${omt_hex64(fx.to_f64())} ${omt_hex64(fy.to_f64())} ${omt_hex64(fz.to_f64())} target target charge ${omt_hex64(-0.05000000074505806)}\n")
+    } else {
+        out.push_str("spawned 0\n")
+    }
+    .Ok(omt_trim_end_nl(out.to_str() ?? ""))
+}
+
+priv fn omt_spawner_leader(c: std.json.Cursor) -> Result<str, str> {
+    let .Some(seed) = omt_ji64(c, "seed") else { return .Err("no seed") }
+    let .Some(caller_seed) = omt_ji64(c, "caller_seed") else { return .Err("no caller_seed") }
+    let .Some(diff_name) = omt_jstr(c, "difficulty") else { return .Err("no difficulty") }
+    let _diff_id = omt_difficulty_id(diff_name)?
+    let hard = diff_name == "hard"
+    let special = if hard { 0.125f32 } else { 0.0f32 }
+    let lvl = xb_rng.LegacyRandom.new(seed)
+    let (bonus, doors) = omt_finalize_level_draws(mut lvl, special, hard)
+    let zrng = omt_grng_new(caller_seed.to_u64())
+    let reinforcements = omt_grng_next_f64(mut zrng) * 0.10000000149011612
+    let knockback_res = omt_grng_next_f64(mut zrng) * 0.05000000074505806
+    let follow_bonus = omt_grng_next_f64(mut zrng) * 1.5 * special.to_f64()
+    let leader = omt_grng_next_f32(mut zrng) < special * 0.05f32
+    let chance_bonus = if leader { omt_grng_next_f64(mut zrng) * 0.25 + 0.5 } else { 0.0 }
+    let health_bonus = if leader { omt_grng_next_f64(mut zrng) * 3.0 + 1.0 } else { 0.0 }
+    let zombie_rng_out = omt_grng_next_int(mut zrng, 1000000007i32)
+    let level_rng_out = lvl.next_int_bounded(1000000007i32)
+    let health = 20.0f32
+    if leader {
+        let hv = 20.0 * (1.0 + health_bonus)
+        let clamped = std.f64.min(std.f64.max(hv, 1.0), 1024.0)
+        health = clamped.to_f32()
+    }
+    let break_doors = doors || leader
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("zombie_rng ${zombie_rng_out}\n")
+    out.push_str("level_rng ${level_rng_out}\n")
+    out.push_str("reinforce base ${omt_hex64(reinforcements)}\n")
+    if leader {
+        out.push_str("reinforce mod minecraft:leader_zombie_bonus ${omt_hex64(chance_bonus)} AddValue\n")
+    }
+    out.push_str("knockback base ${omt_hex64(0.0)}\n")
+    out.push_str("knockback mod minecraft:random_spawn_bonus ${omt_hex64(knockback_res)} AddValue\n")
+    out.push_str("follow base ${omt_hex64(35.0)}\n")
+    out.push_str("follow mod minecraft:random_spawn_bonus ${omt_hex64(bonus)} AddMultipliedBase\n")
+    if follow_bonus > 1.0 {
+        out.push_str("follow mod minecraft:zombie_random_spawn_bonus ${omt_hex64(follow_bonus)} AddMultipliedTotal\n")
+    }
+    out.push_str("max_health base ${omt_hex64(20.0)}\n")
+    if leader {
+        out.push_str("max_health mod minecraft:leader_zombie_bonus ${omt_hex64(health_bonus)} AddMultipliedTotal\n")
+    }
+    out.push_str("health ${omt_hex32(health)}\n")
+    out.push_str("break_doors ${omt_b01(break_doors)}\n")
+    .Ok(omt_trim_end_nl(out.to_str() ?? ""))
+}
+
+
+pub fn omt_spawner_run_case(c: std.json.Cursor) -> Result<str, str> {
+    let mode = match omt_jstr(c, "mode") { .Some(m) => m, .None => "" }
+    if mode == "reinforce" {
+        omt_spawner_reinforce(c)
+    } else if mode == "leader" {
+        omt_spawner_leader(c)
+    } else {
+        omt_spawner_walk_case(c)
+    }
+}

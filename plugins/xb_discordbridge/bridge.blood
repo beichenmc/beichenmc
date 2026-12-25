@@ -1,0 +1,911 @@
+/// Core bridge logic, mention sanitization, RFC 8259 JSON encoding, webhook token
+/// redaction, account linking, and persistence helpers for `xb_discordbridge`.
+///
+/// Strictly `caps: []`: outbound webhook requests are emitted as deferred
+/// `PluginAction.HttpPostJson` actions validated by the host HTTPS allowlist.
+/// Every string written into `HotPluginContext` is heap-copied with `xb_api.own_str(...)`
+/// so unloading an old `.so` never leaves dangling `.rodata` pointers.
+namespace xb_discordbridge
+
+pub const PLUGIN_VERSION: str = "0.1.0"
+
+// Link codes expire after 6000 ticks (5 minutes at 20 TPS).
+pub const LINK_CODE_EXPIRY_TICKS: u64 = 6000u64
+
+// Maximum Discord message content length (Unicode code points).
+pub const MAX_DISCORD_CONTENT_CHARS: u64 = 2000u64
+
+// Maximum accepted numeric Discord snowflake length.
+pub const MAX_DISCORD_ID_LEN: u64 = 25u64
+
+// Embed colors (24-bit RGB).
+pub const COLOR_JOIN: u64 = 0x57F287u64
+pub const COLOR_QUIT: u64 = 0xED4245u64
+pub const COLOR_DEATH: u64 = 0x992D22u64
+pub const COLOR_SERVER_START: u64 = 0x57F287u64
+pub const COLOR_BROADCAST: u64 = 0x5865F2u64
+
+// Live state keys stored in `HotPluginContext`.
+pub const KEY_VERSION: str = "dc:version"
+pub const KEY_WEBHOOK_URL: str = "dc:webhook_url"
+pub const KEY_RELAY_CHAT: str = "dc:relay_chat"
+pub const KEY_RELAY_JOIN: str = "dc:relay_join"
+pub const KEY_RELAY_QUIT: str = "dc:relay_quit"
+pub const KEY_RELAY_DEATH: str = "dc:relay_death"
+pub const KEY_RELAY_START: str = "dc:relay_server_start"
+pub const KEY_LINK_PREFIX: str = "dc:link:"
+pub const KEY_PENDING_PREFIX: str = "dc:pending:"
+pub const KEY_LINKED_COUNT: str = "dc:linked_count"
+pub const KEY_RELAYED_COUNT: str = "dc:relayed_count"
+pub const KEY_LINK_NONCE: str = "dc:link_nonce"
+pub const KEY_CONFIG_RELOADS: str = "dc:config_reloads"
+
+// Host-persisted keys stored in `ctx.persisted_data`.
+pub const PERSIST_WEBHOOK_URL: str = "cfg:webhook_url"
+pub const PERSIST_RELAY_CHAT: str = "cfg:relay_chat"
+pub const PERSIST_RELAY_JOIN: str = "cfg:relay_join"
+pub const PERSIST_RELAY_QUIT: str = "cfg:relay_quit"
+pub const PERSIST_RELAY_DEATH: str = "cfg:relay_death"
+pub const PERSIST_RELAY_START: str = "cfg:relay_server_start"
+pub const PERSIST_LINK_PREFIX: str = "link:"
+pub const PERSIST_PENDING_PREFIX: str = "pending:"
+
+// Redaction placeholder replacing webhook secret tokens in any displayed string.
+pub const REDACTED_TOKEN: str = "<redacted>"
+
+/// Confirmed Minecraft player <-> Discord account link record.
+pub struct LinkRecord {
+    pub player_key: str,
+    pub player_name: str,
+    pub discord_id: str,
+    pub linked_tick: u64,
+}
+
+/// Pending one-time 6-digit account link code record.
+pub struct PendingCodeRecord {
+    pub player_key: str,
+    pub player_name: str,
+    pub code: str,
+    pub expires_tick: u64,
+}
+
+// ---------------------------------------------------------------------------
+// String / byte helpers (case-preserving where needed, zero `.rodata` leaks)
+// ---------------------------------------------------------------------------
+
+/// ASCII-lowercases `s` (1:1 byte length, leaves non-ASCII UTF-8 bytes untouched).
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Normalizes a player name for case-insensitive map keys.
+pub fn norm_player_key(name: str) -> str {
+    to_ascii_lower(name.trim())
+}
+
+/// Strips delimiter characters (`|`, `\r`, `\n`) from pipe-serialized fields.
+priv fn strip_record_delims(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch != 124u8 && ch != 10u8 && ch != 13u8 {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Returns `true` when `s` consists strictly of ASCII decimal digits `0..=9`.
+pub fn is_all_ascii_digits(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch < 48u8 || ch > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `code` is an exact 6-digit numeric link code.
+pub fn is_valid_link_code(code: str) -> bool {
+    code.len() == 6u64 && is_all_ascii_digits(code)
+}
+
+/// Returns `true` when `id` is a valid numeric Discord user snowflake.
+pub fn is_valid_discord_id(id: str) -> bool {
+    let n = id.len()
+    n >= 1u64 && n <= MAX_DISCORD_ID_LEN && is_all_ascii_digits(id)
+}
+
+/// Strictly parses an unsigned decimal ASCII string with overflow protection.
+pub fn parse_u64_strict(s: str) -> Option<u64> {
+    let trimmed = s.trim()
+    if !is_all_ascii_digits(trimmed) {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let n = trimmed.len()
+    for i in 0u64..n {
+        let d = (trimmed.byte(i) - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_bool_default(raw: str, fallback: bool) -> bool {
+    let low = to_ascii_lower(raw.trim())
+    if low == "true" || low == "1" || low == "on" || low == "yes" {
+        return true
+    }
+    if low == "false" || low == "0" || low == "off" || low == "no" {
+        return false
+    }
+    fallback
+}
+
+/// Splits `raw` (with optional leading `/`) into `(first_word_raw, rest_trimmed)`, preserving case.
+pub fn split_first_word_raw(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("/") {
+        let after: view str = trimmed[1u64..trimmed.len()]
+        xb_api.own_str(after.trim())
+    } else {
+        xb_api.own_str(trimmed)
+    }
+    if body.is_empty() {
+        return ("", "")
+    }
+    let n = body.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ch = body.byte(i)
+        if ch == 32u8 || ch == 9u8 {
+            let head = xb_api.own_str(body[0u64..i])
+            let tail: view str = body[i..n]
+            return (head, xb_api.own_str(tail.trim()))
+        }
+        i += 1u64
+    }
+    (body, "")
+}
+
+/// Splits `raw` (with optional leading `/`) into `(first_word_lower, rest_trimmed)`.
+pub fn split_first_word(raw: str) -> (str, str) {
+    let (head, rest) = split_first_word_raw(raw)
+    (to_ascii_lower(head), rest)
+}
+
+// ---------------------------------------------------------------------------
+// Webhook URL validation & secret token redaction
+// ---------------------------------------------------------------------------
+
+/// Finds the byte offset of ASCII `needle` in `haystack` starting at `start`.
+priv fn find_bytes_from(haystack: str, needle: str, start: u64) -> Option<u64> {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0u64 {
+        return .Some(start)
+    }
+    if start >= hlen || nlen > hlen - start {
+        return .None
+    }
+    let last = hlen - nlen
+    let i = start
+    while i <= last {
+        let matched = true
+        let j: u64 = 0u64
+        while j < nlen {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` if `ch` terminates a URL path segment (`/`, `?`, `#`).
+priv fn is_url_segment_end(ch: u8) -> bool {
+    ch == 47u8 || ch == 63u8 || ch == 35u8
+}
+
+/// Returns `true` when `s` contains whitespace or ASCII control characters.
+priv fn has_ctl_or_space(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch <= 32u8 || ch == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates that `url` is an HTTPS Discord webhook URL on `discord.com` or `discordapp.com`
+/// with a non-empty `/webhooks/<id>/<token>` path and no whitespace/control characters.
+pub fn is_valid_webhook_url(url: str) -> bool {
+    let trimmed = url.trim()
+    if trimmed.is_empty() || has_ctl_or_space(trimmed) {
+        return false
+    }
+    let lower = to_ascii_lower(trimmed)
+    if !lower.starts_with("https://") {
+        return false
+    }
+    let host_start: u64 = 8u64
+    let n = lower.len()
+    let host_end = host_start
+    while host_end < n && !is_url_segment_end(lower.byte(host_end)) {
+        host_end += 1u64
+    }
+    let host: view str = lower[host_start..host_end]
+    if host != "discord.com" && host != "discordapp.com" {
+        return false
+    }
+    let marker_opt = find_bytes_from(lower, "/webhooks/", host_end)
+    let .Some(marker_pos) = marker_opt else {
+        return false
+    }
+    let id_start = marker_pos + 10u64
+    let id_end = id_start
+    while id_end < n && !is_url_segment_end(lower.byte(id_end)) {
+        id_end += 1u64
+    }
+    if id_end == id_start || id_end >= n || lower.byte(id_end) != 47u8 {
+        return false
+    }
+    let tok_start = id_end + 1u64
+    let tok_end = tok_start
+    while tok_end < n && !is_url_segment_end(lower.byte(tok_end)) {
+        tok_end += 1u64
+    }
+    tok_end > tok_start
+}
+
+/// Redacts `/webhooks/<id>/<token>` to `/webhooks/<id>/<redacted>` while preserving
+/// original URL casing, scheme, host, webhook ID, and trailing query string.
+pub fn redact_webhook_url(url: str) -> str {
+    if url.is_empty() {
+        return ""
+    }
+    let lower = to_ascii_lower(url)
+    let n = url.len()
+    let .Some(marker_pos) = find_bytes_from(lower, "/webhooks/", 0u64) else {
+        return xb_api.own_str(url)
+    }
+    let id_start = marker_pos + 10u64
+    let id_end = id_start
+    while id_end < n && !is_url_segment_end(url.byte(id_end)) {
+        id_end += 1u64
+    }
+    if id_end == id_start || id_end >= n || url.byte(id_end) != 47u8 {
+        return xb_api.own_str(url)
+    }
+    let tok_start = id_end + 1u64
+    let tok_end = tok_start
+    while tok_end < n && !is_url_segment_end(url.byte(tok_end)) {
+        tok_end += 1u64
+    }
+    if tok_end == tok_start {
+        return xb_api.own_str(url)
+    }
+    let b = std.bytes.Bytes.with_capacity(tok_start + REDACTED_TOKEN.len() + (n - tok_end))
+    let prefix: view str = url[0u64..tok_start]
+    let suffix: view str = url[tok_end..n]
+    b.push_str(prefix)
+    b.push_str(REDACTED_TOKEN)
+    b.push_str(suffix)
+    b.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Mention sanitization & RFC 8259 JSON encoding
+// ---------------------------------------------------------------------------
+
+/// Case-insensitive ASCII prefix match at byte offset `start`.
+priv fn matches_ascii_lower_at(s: str, start: u64, lower_target: str) -> bool {
+    let tlen = lower_target.len()
+    let slen = s.len()
+    if start > slen || tlen > slen - start {
+        return false
+    }
+    for j in 0u64..tlen {
+        let raw = s.byte(start + j)
+        let ch = if raw >= 65u8 && raw <= 90u8 { raw + 32u8 } else { raw }
+        if ch != lower_target.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+/// Appends UTF-8 zero-width space U+200B (`E2 80 8B`).
+priv fn push_zwsp(mut b: std.bytes.Bytes) {
+    b.push_byte(0xE2u8)
+    b.push_byte(0x80u8)
+    b.push_byte(0x8Bu8)
+}
+
+/// Neutralizes `@everyone`, `@here` (case-insensitive), `<@123>`, `<@!123>`, and `<@&123>`
+/// so Minecraft chat cannot trigger Discord mass/role/user mentions, and truncates to
+/// Discord's 2000-character limit without splitting UTF-8 sequences.
+pub fn sanitize_mentions(input: str) -> str {
+    let n = input.len()
+    let b = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    let chars_out: u64 = 0u64
+
+    while i < n && chars_out < MAX_DISCORD_CONTENT_CHARS {
+        let ch = input.byte(i)
+
+        // Neutralize `<@123>`, `<@!123>`, `<@&123>` mention tags.
+        if ch == 60u8 && i + 1u64 < n && input.byte(i + 1u64) == 64u8 {
+            let j = i + 2u64
+            let is_role = j < n && input.byte(j) == 38u8
+            if j < n && (input.byte(j) == 38u8 || input.byte(j) == 33u8) {
+                j += 1u64
+            }
+            let digits_start = j
+            while j < n && input.byte(j) >= 48u8 && input.byte(j) <= 57u8 {
+                j += 1u64
+            }
+            if j > digits_start && j < n && input.byte(j) == 62u8 {
+                // Replacement is 6 code points: `@`, ZWSP, and 4 ASCII letters.
+                if chars_out + 6u64 > MAX_DISCORD_CONTENT_CHARS {
+                    break
+                }
+                b.push_byte(64u8)
+                push_zwsp(mut b)
+                if is_role {
+                    b.push_str("role")
+                } else {
+                    b.push_str("user")
+                }
+                chars_out += 6u64
+                i = j + 1u64
+                continue
+            }
+        }
+
+        // Neutralize `@everyone` (case-insensitive, preserves original casing).
+        if ch == 64u8 && matches_ascii_lower_at(input, i + 1u64, "everyone") {
+            if chars_out + 10u64 > MAX_DISCORD_CONTENT_CHARS {
+                break
+            }
+            b.push_byte(64u8)
+            push_zwsp(mut b)
+            let word: view str = input[(i + 1u64)..(i + 9u64)]
+            b.push_str(word)
+            chars_out += 10u64
+            i += 9u64
+            continue
+        }
+
+        // Neutralize `@here` (case-insensitive, preserves original casing).
+        if ch == 64u8 && matches_ascii_lower_at(input, i + 1u64, "here") {
+            if chars_out + 6u64 > MAX_DISCORD_CONTENT_CHARS {
+                break
+            }
+            b.push_byte(64u8)
+            push_zwsp(mut b)
+            let word: view str = input[(i + 1u64)..(i + 5u64)]
+            b.push_str(word)
+            chars_out += 6u64
+            i += 5u64
+            continue
+        }
+
+        // Copy full UTF-8 code point atomically so truncation never splits a char.
+        b.push_byte(ch)
+        i += 1u64
+        while i < n && (input.byte(i) & 0xC0u8) == 0x80u8 {
+            b.push_byte(input.byte(i))
+            i += 1u64
+        }
+        chars_out += 1u64
+    }
+
+    b.into_str_lossy()
+}
+
+priv fn hex_digit_lower(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// Appends `s` escaped according to RFC 8259 JSON string rules (without surrounding quotes).
+pub fn push_json_escaped(mut b: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch == 34u8 {
+            b.push_byte(92u8)
+            b.push_byte(34u8)
+        } else if ch == 92u8 {
+            b.push_byte(92u8)
+            b.push_byte(92u8)
+        } else if ch == 8u8 {
+            b.push_byte(92u8)
+            b.push_byte(98u8)
+        } else if ch == 12u8 {
+            b.push_byte(92u8)
+            b.push_byte(102u8)
+        } else if ch == 10u8 {
+            b.push_byte(92u8)
+            b.push_byte(110u8)
+        } else if ch == 13u8 {
+            b.push_byte(92u8)
+            b.push_byte(114u8)
+        } else if ch == 9u8 {
+            b.push_byte(92u8)
+            b.push_byte(116u8)
+        } else if ch < 32u8 {
+            b.push_byte(92u8)
+            b.push_byte(117u8)
+            b.push_byte(48u8)
+            b.push_byte(48u8)
+            b.push_byte(hex_digit_lower(ch / 16u8))
+            b.push_byte(hex_digit_lower(ch % 16u8))
+        } else {
+            b.push_byte(ch)
+        }
+    }
+}
+
+/// Escapes `s` as an RFC 8259 JSON string content (without surrounding quotes).
+pub fn escape_json(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    push_json_escaped(mut b, s)
+    b.into_str_lossy()
+}
+
+/// Builds a Discord webhook JSON payload for relayed player chat.
+/// Always sanitizes mentions and sets `"allowed_mentions":{"parse":[]}`.
+pub fn build_chat_payload(username: str, content: str) -> str {
+    let safe_user = sanitize_mentions(username)
+    let safe_content = sanitize_mentions(content)
+    let b = std.bytes.Bytes.with_capacity(safe_user.len() + safe_content.len() + 80u64)
+    b.push_str("{\"username\":\"")
+    push_json_escaped(mut b, safe_user)
+    b.push_str("\",\"content\":\"")
+    push_json_escaped(mut b, safe_content)
+    b.push_str("\",\"allowed_mentions\":{\"parse\":[]}}")
+    b.into_str_lossy()
+}
+
+/// Builds a Discord webhook JSON payload with a single colored embed.
+/// Always sanitizes mentions and sets `"allowed_mentions":{"parse":[]}`.
+pub fn build_embed_payload(username: str, description: str, color_rgb: u64) -> str {
+    let safe_user = sanitize_mentions(username)
+    let safe_desc = sanitize_mentions(description)
+    let b = std.bytes.Bytes.with_capacity(safe_user.len() + safe_desc.len() + 120u64)
+    b.push_str("{\"username\":\"")
+    push_json_escaped(mut b, safe_user)
+    b.push_str("\",\"embeds\":[{\"description\":\"")
+    push_json_escaped(mut b, safe_desc)
+    b.push_str("\",\"color\":")
+    b.push_u64(color_rgb)
+    b.push_str("}],\"allowed_mentions\":{\"parse\":[]}}")
+    b.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic 6-digit link code generation
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn fnv1a_byte(h: u64, ch: u8) -> u64 {
+    (h ^ ch.to_u64()) * 0x00000100_000001B3u64
+}
+
+@overflow(wrap)
+priv fn fnv1a_str(h: u64, s: str) -> u64 {
+    let acc = h
+    let n = s.len()
+    for i in 0u64..n {
+        acc = fnv1a_byte(acc, s.byte(i))
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn fnv1a_u64(h: u64, v: u64) -> u64 {
+    let acc = h
+    let cur = v
+    for _i in 0u64..8u64 {
+        acc = fnv1a_byte(acc, (cur & 0xFFu64).to_u8())
+        cur = cur / 256u64
+    }
+    acc
+}
+
+/// Generates a deterministic 6-digit one-time link code in `100000..=999999`.
+pub fn generate_link_code(player_key: str, actor_uuid: str, tick: u64, nonce: u64) -> str {
+    let h: u64 = 0xCBF29CE4_84222325u64
+    h = fnv1a_str(h, player_key)
+    h = fnv1a_byte(h, 124u8)
+    h = fnv1a_str(h, actor_uuid)
+    h = fnv1a_byte(h, 124u8)
+    h = fnv1a_u64(h, tick)
+    h = fnv1a_byte(h, 124u8)
+    h = fnv1a_u64(h, nonce)
+    let code_num = 100000u64 + (h % 900000u64)
+    "$code_num"
+}
+
+// ---------------------------------------------------------------------------
+// Record codecs
+// ---------------------------------------------------------------------------
+
+/// Encodes a link record as `<discord_id>|<player_name>|<linked_tick>`.
+pub fn encode_link_record(discord_id: str, player_name: str, linked_tick: u64) -> str {
+    let clean_name = strip_record_delims(player_name)
+    "$discord_id|$clean_name|$linked_tick"
+}
+
+/// Decodes `<discord_id>|<player_name>|<linked_tick>`.
+pub fn decode_link_record(player_key: str, raw: str) -> Option<LinkRecord> {
+    let owned = xb_api.own_str(raw)
+    let parts = owned.split("|")
+    if parts.len() < 3u64 {
+        return .None
+    }
+    let discord_id = xb_api.own_str(parts[0u64].trim())
+    if !is_valid_discord_id(discord_id) {
+        return .None
+    }
+    let player_name = xb_api.own_str(parts[1u64])
+    let .Some(linked_tick) = parse_u64_strict(parts[2u64]) else {
+        return .None
+    }
+    .Some(LinkRecord {
+        player_key: xb_api.own_str(player_key),
+        player_name,
+        discord_id,
+        linked_tick,
+    })
+}
+
+/// Encodes a pending link code as `<code>|<expires_tick>|<player_name>`.
+pub fn encode_pending_record(code: str, expires_tick: u64, player_name: str) -> str {
+    let clean_name = strip_record_delims(player_name)
+    "$code|$expires_tick|$clean_name"
+}
+
+/// Decodes `<code>|<expires_tick>|<player_name>`.
+pub fn decode_pending_record(player_key: str, raw: str) -> Option<PendingCodeRecord> {
+    let owned = xb_api.own_str(raw)
+    let parts = owned.split("|")
+    if parts.len() < 3u64 {
+        return .None
+    }
+    let code = xb_api.own_str(parts[0u64].trim())
+    if !is_valid_link_code(code) {
+        return .None
+    }
+    let .Some(expires_tick) = parse_u64_strict(parts[1u64]) else {
+        return .None
+    }
+    let player_name = xb_api.own_str(parts[2u64])
+    .Some(PendingCodeRecord {
+        player_key: xb_api.own_str(player_key),
+        player_name,
+        code,
+        expires_tick,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Live state getters & mutators
+// ---------------------------------------------------------------------------
+
+pub fn get_webhook_url(ctx: xb_api.HotPluginContext) -> str {
+    ctx.kv.lookup(KEY_WEBHOOK_URL) ?? ""
+}
+
+pub fn has_webhook(ctx: xb_api.HotPluginContext) -> bool {
+    let url = get_webhook_url(ctx)
+    !url.is_empty() && is_valid_webhook_url(url)
+}
+
+pub fn is_relay_enabled(ctx: xb_api.HotPluginContext, flag_key: str) -> bool {
+    ctx.flags.lookup(flag_key) ?? true
+}
+
+pub fn linked_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_LINKED_COUNT) ?? 0i64
+}
+
+pub fn relayed_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_RELAYED_COUNT) ?? 0i64
+}
+
+pub fn config_reloads(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_CONFIG_RELOADS) ?? 0i64
+}
+
+priv fn bump_relayed_count(mut ctx: xb_api.HotPluginContext) {
+    let cur = relayed_count(ctx)
+    ctx.counters.insert(xb_api.own_str(KEY_RELAYED_COUNT), cur + 1i64)
+}
+
+priv fn link_kv_key(player_key: str) -> str {
+    "$KEY_LINK_PREFIX$player_key"
+}
+
+priv fn pending_kv_key(player_key: str) -> str {
+    "$KEY_PENDING_PREFIX$player_key"
+}
+
+priv fn link_persist_key(player_key: str) -> str {
+    "$PERSIST_LINK_PREFIX$player_key"
+}
+
+priv fn pending_persist_key(player_key: str) -> str {
+    "$PERSIST_PENDING_PREFIX$player_key"
+}
+
+pub fn get_link(ctx: xb_api.HotPluginContext, player_name: str) -> Option<LinkRecord> {
+    let key = norm_player_key(player_name)
+    if key.is_empty() {
+        return .None
+    }
+    let raw = ctx.kv.lookup(link_kv_key(key)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    decode_link_record(key, raw)
+}
+
+pub fn get_pending_by_key(ctx: xb_api.HotPluginContext, player_key: str) -> Option<PendingCodeRecord> {
+    if player_key.is_empty() {
+        return .None
+    }
+    let raw = ctx.kv.lookup(pending_kv_key(player_key)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    decode_pending_record(player_key, raw)
+}
+
+pub fn set_webhook_url(mut ctx: xb_api.HotPluginContext, url: str) {
+    let trimmed = url.trim()
+    ctx.kv.insert(xb_api.own_str(KEY_WEBHOOK_URL), xb_api.own_str(trimmed))
+    ctx.emit_save_plugin_data(PERSIST_WEBHOOK_URL, trimmed)
+}
+
+pub fn clear_webhook_url(mut ctx: xb_api.HotPluginContext) {
+    let _ = ctx.kv.remove(KEY_WEBHOOK_URL)
+    ctx.emit_delete_plugin_data(PERSIST_WEBHOOK_URL)
+}
+
+/// Generates and stores a new 6-digit pending link code for the actor.
+/// Returns `(code, expires_tick)`.
+pub fn create_pending_code(
+    mut ctx: xb_api.HotPluginContext,
+    actor_name: str,
+    actor_uuid: str,
+    tick: u64,
+) -> (str, u64) {
+    let key = norm_player_key(actor_name)
+    let nonce_i64 = ctx.counters.lookup(KEY_LINK_NONCE) ?? 0i64
+    let next_nonce_i64 = nonce_i64 + 1i64
+    ctx.counters.insert(xb_api.own_str(KEY_LINK_NONCE), next_nonce_i64)
+    let code = generate_link_code(key, actor_uuid, tick, next_nonce_i64.to_u64())
+    let expires_tick = tick + LINK_CODE_EXPIRY_TICKS
+    let encoded = encode_pending_record(code, expires_tick, actor_name)
+    ctx.kv.insert(xb_api.own_str(pending_kv_key(key)), xb_api.own_str(encoded))
+    ctx.emit_save_plugin_data(pending_persist_key(key), encoded)
+    (code, expires_tick)
+}
+
+/// Removes a pending link code from both live state and persisted storage.
+pub fn remove_pending_code(mut ctx: xb_api.HotPluginContext, player_key: str) -> bool {
+    let had_live = ctx.kv.remove(pending_kv_key(player_key)).is_some()
+    let pk = pending_persist_key(player_key)
+    let had_persist = ctx.persisted_data.contains(pk)
+    if had_live || had_persist {
+        ctx.emit_delete_plugin_data(pk)
+        return true
+    }
+    false
+}
+
+/// Finds a pending code matching `code`. Searches the actor's own entry first;
+/// if `allow_any` is true (op >= 2), scans all pending entries.
+pub fn find_pending_for_code(
+    ctx: xb_api.HotPluginContext,
+    actor_key: str,
+    code: str,
+    allow_any: bool,
+) -> Option<PendingCodeRecord> {
+    if get_pending_by_key(ctx, actor_key) is .Some(own_rec) {
+        if own_rec.code == code {
+            return .Some(PendingCodeRecord {
+                player_key: xb_api.own_str(own_rec.player_key),
+                player_name: xb_api.own_str(own_rec.player_name),
+                code: xb_api.own_str(own_rec.code),
+                expires_tick: own_rec.expires_tick,
+            })
+        }
+    }
+    if !allow_any {
+        return .None
+    }
+    let keys = xb_api.own_str_vec(ctx.kv.keys_view())
+    let plen = KEY_PENDING_PREFIX.len()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        if k.starts_with(KEY_PENDING_PREFIX) {
+            let pkey = xb_api.own_str(k[plen..k.len()])
+            if get_pending_by_key(ctx, pkey) is .Some(rec) {
+                if rec.code == code {
+                    return .Some(PendingCodeRecord {
+                        player_key: xb_api.own_str(rec.player_key),
+                        player_name: xb_api.own_str(rec.player_name),
+                        code: xb_api.own_str(rec.code),
+                        expires_tick: rec.expires_tick,
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Persists a confirmed player <-> Discord ID link and updates `KEY_LINKED_COUNT`.
+pub fn save_link(
+    mut ctx: xb_api.HotPluginContext,
+    player_key: str,
+    player_name: str,
+    discord_id: str,
+    tick: u64,
+) {
+    let lk = link_kv_key(player_key)
+    let already_linked = ctx.kv.contains(lk)
+    let encoded = encode_link_record(discord_id, player_name, tick)
+    ctx.kv.insert(xb_api.own_str(lk), xb_api.own_str(encoded))
+    ctx.emit_save_plugin_data(link_persist_key(player_key), encoded)
+    if !already_linked {
+        let cur = linked_count(ctx)
+        ctx.counters.insert(xb_api.own_str(KEY_LINKED_COUNT), cur + 1i64)
+    }
+}
+
+/// Removes a confirmed link from live state and persisted storage.
+/// Returns `true` if the player was previously linked.
+pub fn remove_link(mut ctx: xb_api.HotPluginContext, player_key: str) -> bool {
+    let lk = link_kv_key(player_key)
+    let had_live = ctx.kv.remove(lk).is_some()
+    let pk = link_persist_key(player_key)
+    let had_persist = ctx.persisted_data.contains(pk)
+    if had_live {
+        let cur = linked_count(ctx)
+        let next = if cur > 0i64 { cur - 1i64 } else { 0i64 }
+        ctx.counters.insert(xb_api.own_str(KEY_LINKED_COUNT), next)
+    }
+    if had_live || had_persist {
+        ctx.emit_delete_plugin_data(pk)
+        return true
+    }
+    false
+}
+
+/// Emits a `HttpPostJson` action to the configured webhook when available.
+/// Returns `true` if an HTTP post action was emitted.
+pub fn emit_webhook_post(mut ctx: xb_api.HotPluginContext, tag: str, json_body: str) -> bool {
+    let url = get_webhook_url(ctx)
+    if url.is_empty() || !is_valid_webhook_url(url) {
+        return false
+    }
+    ctx.emit_http_post_json(tag, url, json_body, "")
+    bump_relayed_count(mut ctx)
+    true
+}
+
+/// Rebuilds webhook config, relay toggles, links, and pending codes strictly from
+/// `ctx.persisted_data`. Returns the number of confirmed links loaded.
+pub fn load_from_persisted(mut ctx: xb_api.HotPluginContext) -> i64 {
+    // Drop previously cached bridge keys before reloading.
+    let live_keys = xb_api.own_str_vec(ctx.kv.keys_view())
+    for i in 0u64..live_keys.len() {
+        let k = live_keys[i]
+        if k == KEY_WEBHOOK_URL
+            || k.starts_with(KEY_LINK_PREFIX)
+            || k.starts_with(KEY_PENDING_PREFIX) {
+            let _ = ctx.kv.remove(k)
+        }
+    }
+
+    // Restore webhook URL only if it passes HTTPS allowlist validation.
+    if ctx.persisted_data.lookup(PERSIST_WEBHOOK_URL) is .Some(raw_url) {
+        let trimmed = xb_api.own_str(raw_url.trim())
+        if is_valid_webhook_url(trimmed) {
+            ctx.kv.insert(xb_api.own_str(KEY_WEBHOOK_URL), move trimmed)
+        }
+    }
+
+    // Restore relay toggles (default true when unset).
+    let chat_on = parse_bool_default(ctx.persisted_data.lookup(PERSIST_RELAY_CHAT) ?? "", true)
+    let join_on = parse_bool_default(ctx.persisted_data.lookup(PERSIST_RELAY_JOIN) ?? "", true)
+    let quit_on = parse_bool_default(ctx.persisted_data.lookup(PERSIST_RELAY_QUIT) ?? "", true)
+    let death_on = parse_bool_default(ctx.persisted_data.lookup(PERSIST_RELAY_DEATH) ?? "", true)
+    let start_on = parse_bool_default(ctx.persisted_data.lookup(PERSIST_RELAY_START) ?? "", true)
+    ctx.flags.insert(xb_api.own_str(KEY_RELAY_CHAT), chat_on)
+    ctx.flags.insert(xb_api.own_str(KEY_RELAY_JOIN), join_on)
+    ctx.flags.insert(xb_api.own_str(KEY_RELAY_QUIT), quit_on)
+    ctx.flags.insert(xb_api.own_str(KEY_RELAY_DEATH), death_on)
+    ctx.flags.insert(xb_api.own_str(KEY_RELAY_START), start_on)
+
+    // Restore confirmed links and pending link codes.
+    let pkeys = xb_api.own_str_vec(ctx.persisted_data.keys_view())
+    let link_plen = PERSIST_LINK_PREFIX.len()
+    let pend_plen = PERSIST_PENDING_PREFIX.len()
+    let links_loaded: i64 = 0i64
+
+    for i in 0u64..pkeys.len() {
+        let pk = pkeys[i]
+        if pk.starts_with(PERSIST_LINK_PREFIX) {
+            let player_key = xb_api.own_str(pk[link_plen..pk.len()])
+            if !player_key.is_empty() {
+                if ctx.persisted_data.lookup(pk) is .Some(val) {
+                    if decode_link_record(player_key, val) is .Some(rec) {
+                        let enc = encode_link_record(rec.discord_id, rec.player_name, rec.linked_tick)
+                        ctx.kv.insert(xb_api.own_str(link_kv_key(player_key)), xb_api.own_str(enc))
+                        links_loaded += 1i64
+                    }
+                }
+            }
+        } else if pk.starts_with(PERSIST_PENDING_PREFIX) {
+            let player_key = xb_api.own_str(pk[pend_plen..pk.len()])
+            if !player_key.is_empty() {
+                if ctx.persisted_data.lookup(pk) is .Some(val) {
+                    if decode_pending_record(player_key, val) is .Some(rec) {
+                        let enc = encode_pending_record(rec.code, rec.expires_tick, rec.player_name)
+                        ctx.kv.insert(xb_api.own_str(pending_kv_key(player_key)), xb_api.own_str(enc))
+                    }
+                }
+            }
+        }
+    }
+
+    ctx.counters.insert(xb_api.own_str(KEY_LINKED_COUNT), links_loaded)
+    ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+    links_loaded
+}
+
+/// Formats a secret-free status summary string.
+pub fn format_status_summary(ctx: xb_api.HotPluginContext) -> str {
+    let wh_label = if has_webhook(ctx) { "yes" } else { "no" }
+    let links = linked_count(ctx)
+    let relayed = relayed_count(ctx)
+    let reloads = config_reloads(ctx)
+    let c = is_relay_enabled(ctx, KEY_RELAY_CHAT)
+    let j = is_relay_enabled(ctx, KEY_RELAY_JOIN)
+    let q = is_relay_enabled(ctx, KEY_RELAY_QUIT)
+    let d = is_relay_enabled(ctx, KEY_RELAY_DEATH)
+    let s = is_relay_enabled(ctx, KEY_RELAY_START)
+    "v$PLUGIN_VERSION webhook=$wh_label linked=$links relayed=$relayed reloads=$reloads relay(chat=$c,join=$j,quit=$q,death=$d,start=$s)"
+}

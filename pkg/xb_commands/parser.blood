@@ -1,0 +1,2403 @@
+/// Strict Brigadier-style parser for all Stage 7 Minecraft 26.4 commands.
+namespace xb_commands
+
+/// Maximum nested `/execute ... run execute ...` recursion depth.
+pub const MAX_EXECUTE_DEPTH: u32 = 16u32
+
+/// Maximum subcommand clauses allowed in a single `/execute` chain.
+pub const MAX_EXECUTE_SUBS: u64 = 64u64
+
+priv fn cmd_err(cursor: u64, move msg: str) -> ParseError {
+    ParseError { message: move msg, cursor: cursor }
+}
+
+priv fn ensure_end(mut r: CmdReader) fails { ParseError } {
+    r.skip_whitespace()
+    if r.can_read() {
+        fail cmd_err(r.cursor, "Unexpected trailing arguments")
+    }
+}
+
+priv fn read_required_word(mut r: CmdReader, label: str) -> str fails { ParseError } {
+    let pos = r.cursor
+    let w = r.read_word()
+    if w.is_empty() {
+        fail cmd_err(pos, "Expected $label")
+    }
+    w
+}
+
+/// Reads a block specification like `stone`, `minecraft:oak_log[axis=y]`,
+/// `minecraft:chest{...}`, `#minecraft:logs[axis=y]`, or
+/// `minecraft:crafter[orientation=east_up]{disabled_slots:[I;1]}`.
+pub fn read_block_spec(mut r: CmdReader) -> str fails { ParseError } {
+    let start = r.cursor
+    let is_tag = r.can_read() && r.peek() == 35u8 // '#' block tag predicate
+    if is_tag {
+        r.cursor += 1u64
+    }
+    let id = r.read_resource_location()?
+    let after_id = r.cursor
+    if r.can_read() && r.peek() == 91u8 { // '[' block state properties
+        let prop_start = r.cursor
+        while r.can_read() && r.peek() != 93u8 {
+            r.skip()
+        }
+        if !r.can_read() {
+            fail cmd_err(prop_start, "Unclosed '[' in block state")
+        }
+        r.cursor += 1u64
+    }
+    if r.can_read() && r.peek() == 123u8 { // '{' block entity SNBT tag
+        let _ = r.read_snbt_compound()?
+    }
+    let end = r.cursor
+    if end <= start {
+        fail cmd_err(start, "Expected block identifier")
+    }
+    let rest = r.input[r.input.floor_char_boundary(after_id)..r.input.floor_char_boundary(end)]
+    if is_tag { "#$id$rest" } else { "$id$rest" }
+}
+
+priv fn parse_tick(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let sub = read_required_word(mut r, "tick subcommand")?
+    if sub == "query" {
+        ensure_end(mut r)?
+        return ParsedCommand.Tick(TickCmd.Query)
+    }
+    if sub == "rate" {
+        r.expect_whitespace()?
+        let rate_pos = r.cursor
+        let rate = r.read_float()?
+        if !std.f32.is_finite(rate) || rate < MIN_TICK_RATE || rate > MAX_TICK_RATE {
+            fail cmd_err(rate_pos, "Tick rate must be between 1.0 and 10000.0")
+        }
+        ensure_end(mut r)?
+        return ParsedCommand.Tick(TickCmd.Rate(rate))
+    }
+    if sub == "freeze" {
+        ensure_end(mut r)?
+        return ParsedCommand.Tick(TickCmd.Freeze)
+    }
+    if sub == "unfreeze" {
+        ensure_end(mut r)?
+        return ParsedCommand.Tick(TickCmd.Unfreeze)
+    }
+    if sub == "step" {
+        r.skip_whitespace()
+        if !r.can_read() {
+            return ParsedCommand.Tick(TickCmd.Step(1u32))
+        }
+        let saved = r.cursor
+        let kw = r.read_word()
+        if kw == "stop" {
+            ensure_end(mut r)?
+            return ParsedCommand.Tick(TickCmd.StepStop)
+        }
+        r.cursor = saved
+        let ticks = r.read_time_ticks()?
+        if ticks < 1u32 || ticks > MAX_TICK_STEP_SPRINT {
+            fail cmd_err(saved, "Tick step count must be in 1..=100000")
+        }
+        ensure_end(mut r)?
+        return ParsedCommand.Tick(TickCmd.Step(ticks))
+    }
+    if sub == "sprint" {
+        r.expect_whitespace()?
+        let saved = r.cursor
+        let kw = r.read_word()
+        if kw == "stop" {
+            ensure_end(mut r)?
+            return ParsedCommand.Tick(TickCmd.SprintStop)
+        }
+        r.cursor = saved
+        let ticks = r.read_time_ticks()?
+        if ticks < 1u32 || ticks > MAX_TICK_STEP_SPRINT {
+            fail cmd_err(saved, "Tick sprint count must be in 1..=100000")
+        }
+        ensure_end(mut r)?
+        return ParsedCommand.Tick(TickCmd.Sprint(ticks))
+    }
+    fail cmd_err(r.cursor, "Unknown /tick subcommand '$sub'")
+}
+
+priv fn parse_setblock(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let pos = r.read_coord3()?
+    r.expect_whitespace()?
+    let block = read_block_spec(mut r)?
+    let mode = SetBlockMode.Replace
+    r.skip_whitespace()
+    if r.can_read() {
+        let m_pos = r.cursor
+        let ms = r.read_word()
+        mode = if ms == "replace" {
+            SetBlockMode.Replace
+        } else if ms == "destroy" {
+            SetBlockMode.Destroy
+        } else if ms == "keep" {
+            SetBlockMode.Keep
+        } else {
+            fail cmd_err(m_pos, "Invalid setblock mode '$ms'")
+        }
+    }
+    ensure_end(mut r)?
+    ParsedCommand.SetBlock { pos: pos, block: move block, mode: mode }
+}
+
+priv fn parse_fill(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let from = r.read_coord3()?
+    r.expect_whitespace()?
+    let to = r.read_coord3()?
+    r.expect_whitespace()?
+    let block = read_block_spec(mut r)?
+    let mode = FillMode.Replace
+    let filter: Option<str> = .None
+    r.skip_whitespace()
+    if r.can_read() {
+        let m_pos = r.cursor
+        let ms = r.read_word()
+        if ms == "replace" {
+            mode = FillMode.Replace
+            r.skip_whitespace()
+            if r.can_read() {
+                filter = .Some(read_block_spec(mut r)?)
+            }
+        } else if ms == "destroy" {
+            mode = FillMode.Destroy
+        } else if ms == "keep" {
+            mode = FillMode.Keep
+        } else if ms == "hollow" {
+            mode = FillMode.Hollow
+        } else if ms == "outline" {
+            mode = FillMode.Outline
+        } else {
+            fail cmd_err(m_pos, "Invalid fill mode '$ms'")
+        }
+    }
+    ensure_end(mut r)?
+    ParsedCommand.Fill { from: from, to: to, block: move block, mode: mode, filter: move filter }
+}
+
+priv fn parse_clone(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let from = r.read_coord3()?
+    r.expect_whitespace()?
+    let to = r.read_coord3()?
+    r.expect_whitespace()?
+    let dest = r.read_coord3()?
+    let masked = false
+    let mode = "normal"
+    let filter: Option<str> = .None
+    loop {
+        r.skip_whitespace()
+        if !r.can_read() {
+            break
+        }
+        let m_pos = r.cursor
+        let ms = r.read_word()
+        if ms == "masked" {
+            masked = true
+        } else if ms == "replace" {
+            masked = false
+        } else if ms == "normal" || ms == "force" || ms == "move" {
+            mode = ms.clone()
+        } else if ms == "filtered" {
+            r.skip_whitespace()
+            if r.can_read() {
+                filter = .Some(read_block_spec(mut r)?)
+            } else {
+                filter = .Some("")
+            }
+        } else {
+            fail cmd_err(m_pos, "Invalid clone mode '$ms'")
+        }
+    }
+    ensure_end(mut r)?
+    ParsedCommand.Clone {
+        from: from,
+        to: to,
+        dest: dest,
+        masked: masked,
+        mode: move mode,
+        filter: move filter,
+    }
+}
+
+/// Reads an item spec (`minecraft:stone` or `id[component=value,...]`).
+priv fn read_item_spec(mut r: CmdReader) -> str fails { ParseError } {
+    let id = r.read_resource_location()?
+    if r.can_read() && r.peek() == 91u8 {
+        let patch = r.read_bracket_block()?
+        return "$id$patch"
+    }
+    id
+}
+
+priv fn read_item_predicate(mut r: CmdReader) -> str fails { ParseError } {
+    if r.can_read() && r.peek() == 42u8 { // '*'
+        r.cursor += 1u64
+        if r.can_read() && r.peek() == 91u8 {
+            let patch = r.read_bracket_block()?
+            return "*$patch"
+        }
+        return "*"
+    }
+    read_item_spec(mut r)?
+}
+
+priv fn read_forceload_coord(mut r: CmdReader) -> Coord1 fails { ParseError } {
+    let start = r.cursor
+    let c = r.read_coord()?
+    if c.mode == CoordMode.Local {
+        fail cmd_err(start, "Local coordinates (^) are not supported in /forceload")
+    }
+    c
+}
+
+priv fn coord1_to_i32_checked(c: Coord1, at: u64) -> i32 fails { ParseError } {
+    let v = c.value
+    if v < -2147483648.0 || v > 2147483647.0 {
+        fail cmd_err(at, "Coordinate out of i32 range")
+    }
+    let iv = v.to_i64()
+    if iv.to_f64() != v {
+        fail cmd_err(at, "Expected integer column coordinate")
+    }
+    iv.to_i32()
+}
+
+priv fn parse_forceload(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let sub = read_required_word(mut r, "forceload subcommand")?
+    if sub == "add" || sub == "remove" {
+        r.expect_whitespace()?
+        if sub == "remove" {
+            let saved = r.cursor
+            let w = r.read_word()
+            if w == "all" {
+                ensure_end(mut r)?
+                return ParsedCommand.Forceload(ForceloadCmd.RemoveAll)
+            }
+            r.cursor = saved
+        }
+        let p1 = r.cursor
+        let x1 = read_forceload_coord(mut r)?
+        r.expect_whitespace()?
+        let p2 = r.cursor
+        let z1 = read_forceload_coord(mut r)?
+        let x2 = x1
+        let z2 = z1
+        let p3 = p1
+        let p4 = p2
+        r.skip_whitespace()
+        if r.can_read() {
+            p3 = r.cursor
+            x2 = read_forceload_coord(mut r)?
+            r.expect_whitespace()?
+            p4 = r.cursor
+            z2 = read_forceload_coord(mut r)?
+        }
+        ensure_end(mut r)?
+        let any_rel = x1.mode == CoordMode.Relative || z1.mode == CoordMode.Relative
+            || x2.mode == CoordMode.Relative || z2.mode == CoordMode.Relative
+        if any_rel {
+            if sub == "add" {
+                return ParsedCommand.ForceloadRel(ForceloadRelCmd.Add { x1, z1, x2, z2 })
+            }
+            return ParsedCommand.ForceloadRel(ForceloadRelCmd.Remove { x1, z1, x2, z2 })
+        }
+        let ix1 = coord1_to_i32_checked(x1, p1)?
+        let iz1 = coord1_to_i32_checked(z1, p2)?
+        let ix2 = coord1_to_i32_checked(x2, p3)?
+        let iz2 = coord1_to_i32_checked(z2, p4)?
+        if sub == "add" {
+            return ParsedCommand.Forceload(ForceloadCmd.Add { x1: ix1, z1: iz1, x2: ix2, z2: iz2 })
+        }
+        return ParsedCommand.Forceload(ForceloadCmd.Remove { x1: ix1, z1: iz1, x2: ix2, z2: iz2 })
+    }
+    if sub == "query" {
+        r.skip_whitespace()
+        if r.can_read() {
+            let p1 = r.cursor
+            let x = read_forceload_coord(mut r)?
+            r.expect_whitespace()?
+            let p2 = r.cursor
+            let z = read_forceload_coord(mut r)?
+            ensure_end(mut r)?
+            if x.mode == CoordMode.Relative || z.mode == CoordMode.Relative {
+                return ParsedCommand.ForceloadRel(ForceloadRelCmd.QueryPos { x, z })
+            }
+            let ix = coord1_to_i32_checked(x, p1)?
+            let iz = coord1_to_i32_checked(z, p2)?
+            return ParsedCommand.Forceload(ForceloadCmd.QueryPos { x: ix, z: iz })
+        }
+        ensure_end(mut r)?
+        return ParsedCommand.Forceload(ForceloadCmd.Query)
+    }
+    fail cmd_err(r.cursor, "Unknown /forceload subcommand '$sub'")
+}
+
+priv fn parse_spawnpoint(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    let targets: Option<EntitySelector> = .None
+    let pos: Option<Coord3> = .None
+    let angle: Option<(f32, f32)> = .None
+    r.skip_whitespace()
+    if r.can_read() {
+        if starts_like_coord(r) {
+            pos = .Some(r.read_coord3()?)
+        } else {
+            targets = .Some(parse_selector(mut r)?)
+            r.skip_whitespace()
+            if r.can_read() {
+                pos = .Some(r.read_coord3()?)
+            }
+        }
+        r.skip_whitespace()
+        if r.can_read() {
+            let rot_pos = r.cursor
+            let yaw_a = r.read_float()?
+            r.skip_whitespace()
+            if !r.can_read() {
+                fail cmd_err(rot_pos, "Incomplete (expected 2 coordinates)")
+            }
+            let pitch_a = r.read_float()?
+            angle = .Some((yaw_a, pitch_a))
+        }
+    }
+    ensure_end(mut r)?
+    ParsedCommand.Spawnpoint { targets: move targets, pos: pos, angle: angle }
+}
+
+priv fn starts_like_coord(r: CmdReader) -> bool {
+    if !r.can_read() {
+        return false
+    }
+    let b = r.peek()
+    b == 126u8 || b == 94u8 || b == 45u8 || b == 46u8 || is_ascii_digit(b)
+}
+
+priv fn parse_tp_coords_dest(
+    mut r: CmdReader,
+    pos: Coord3,
+    move targets: EntitySelector,
+) -> ParsedCommand fails { ParseError } {
+    let rot: Option<(f32, f32)> = .None
+    let facing: Option<TpFacing> = .None
+    r.skip_whitespace()
+    if r.can_read() {
+        let saved = r.cursor
+        let kw = r.read_word()
+        if kw == "facing" {
+            r.expect_whitespace()?
+            if starts_like_coord(r) {
+                facing = .Some(TpFacing.Pos(r.read_coord3()?))
+            } else {
+                facing = .Some(TpFacing.Entity(parse_selector(mut r)?))
+            }
+        } else {
+            r.cursor = saved
+            let yaw = r.read_float()?
+            r.expect_whitespace()?
+            let pitch = r.read_float()?
+            rot = .Some((yaw, pitch))
+        }
+    }
+    ensure_end(mut r)?
+    if facing is .Some(f) {
+        return ParsedCommand.Tp {
+            targets: move targets,
+            dest: TpDest.Facing { pos: pos, facing: f },
+        }
+    }
+    ParsedCommand.Tp { targets: move targets, dest: TpDest.Coords(pos, rot) }
+}
+
+priv fn parse_tp(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    if starts_like_coord(r) {
+        let pos = r.read_coord3()?
+        return parse_tp_coords_dest(mut r, pos, EntitySelector.empty(SelectorKind.SelfEntity, ""))?
+    }
+    let first = parse_selector(mut r)?
+    r.skip_whitespace()
+    if !r.can_read() {
+        return ParsedCommand.Tp {
+            targets: EntitySelector.empty(SelectorKind.SelfEntity, ""),
+            dest: TpDest.Entity(move first),
+        }
+    }
+    if starts_like_coord(r) {
+        let pos = r.read_coord3()?
+        return parse_tp_coords_dest(mut r, pos, move first)?
+    }
+    let dest_sel = parse_selector(mut r)?
+    ensure_end(mut r)?
+    ParsedCommand.Tp { targets: move first, dest: TpDest.Entity(move dest_sel) }
+}
+
+priv fn parse_give(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let targets = parse_selector(mut r)?
+    r.expect_whitespace()?
+    let item = read_item_spec(mut r)?
+    let count: u32 = 1u32
+    r.skip_whitespace()
+    if r.can_read() {
+        let c_pos = r.cursor
+        let c = r.read_int()?
+        if c < 1 {
+            fail cmd_err(c_pos, "Integer must not be less than 1: found $c")
+        }
+        count = c.to_u32()
+    }
+    ensure_end(mut r)?
+    ParsedCommand.Give { targets: move targets, item: move item, count: count }
+}
+
+priv fn parse_summon(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let entity_type = r.read_resource_location()?
+    let pos: Option<Coord3> = .None
+    let nbt: Option<xb_nbt.NbtCompound> = .None
+    r.skip_whitespace()
+    if r.can_read() {
+        pos = .Some(r.read_coord3()?)
+        r.skip_whitespace()
+        if r.can_read() {
+            nbt = .Some(r.read_snbt_compound()?)
+        }
+    }
+    ensure_end(mut r)?
+    ParsedCommand.Summon { entity_type: move entity_type, pos: pos, nbt: move nbt }
+}
+
+priv fn parse_gamerule(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let name_pos = r.cursor
+    let name = read_required_word(mut r, "gamerule name")?
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            fail cmd_err(name_pos, "Incorrect argument for command")
+        }
+    }
+    let value: Option<str> = .None
+    r.skip_whitespace()
+    if r.can_read() {
+        value = .Some(r.read_word())
+    }
+    ensure_end(mut r)?
+    ParsedCommand.Gamerule { name: move name, value: move value }
+}
+
+priv fn parse_worldborder(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let sub_pos = r.cursor
+    let sub = read_required_word(mut r, "worldborder subcommand")?
+    if sub == "get" {
+        ensure_end(mut r)?
+        return ParsedCommand.WorldBorder(WorldBorderCmd.Get)
+    }
+    if sub == "set" {
+        r.expect_whitespace()?
+        let sz_pos = r.cursor
+        let size = r.read_double()?
+        if size < 1.0 {
+            fail cmd_err(sz_pos, "Worldborder size must be >= 1.0")
+        }
+        let time_sec: u64 = 0u64
+        r.skip_whitespace()
+        if r.can_read() {
+            let t_pos = r.cursor
+            let t = r.read_long()?
+            if t < 0 {
+                fail cmd_err(t_pos, "Worldborder time must be non-negative")
+            }
+            time_sec = t.to_u64()
+        }
+        ensure_end(mut r)?
+        return ParsedCommand.WorldBorder(WorldBorderCmd.Set { size: size, time_sec: time_sec })
+    }
+    if sub == "add" {
+        r.expect_whitespace()?
+        let delta = r.read_double()?
+        let time_sec: u64 = 0u64
+        r.skip_whitespace()
+        if r.can_read() {
+            let t_pos = r.cursor
+            let t = r.read_long()?
+            if t < 0 {
+                fail cmd_err(t_pos, "Worldborder time must be non-negative")
+            }
+            time_sec = t.to_u64()
+        }
+        ensure_end(mut r)?
+        return ParsedCommand.WorldBorder(WorldBorderCmd.Add { delta: delta, time_sec: time_sec })
+    }
+    if sub == "center" {
+        r.expect_whitespace()?
+        let cx = r.read_coord()?
+        r.expect_whitespace()?
+        let cz = r.read_coord()?
+        ensure_end(mut r)?
+        return ParsedCommand.WorldBorder(WorldBorderCmd.Center { x: cx, z: cz })
+    }
+    if sub == "damage" {
+        r.expect_whitespace()?
+        let dsub = read_required_word(mut r, "damage subcommand")?
+        r.expect_whitespace()?
+        let v_pos = r.cursor
+        let v = r.read_double()?
+        if v < 0.0 {
+            fail cmd_err(v_pos, "Worldborder damage value must be non-negative")
+        }
+        ensure_end(mut r)?
+        if dsub == "amount" {
+            return ParsedCommand.WorldBorder(WorldBorderCmd.DamageAmount(v))
+        }
+        if dsub == "buffer" {
+            return ParsedCommand.WorldBorder(WorldBorderCmd.DamageBuffer(v))
+        }
+        fail cmd_err(r.cursor, "Unknown worldborder damage subcommand '$dsub'")
+    }
+    if sub == "warning" {
+        r.expect_whitespace()?
+        let wsub_pos = r.cursor
+        let wsub = read_required_word(mut r, "warning subcommand")?
+        r.expect_whitespace()?
+        let v_pos = r.cursor
+        let v = r.read_int()?
+        if v < 0 {
+            fail cmd_err(v_pos, "Worldborder warning value must be non-negative")
+        }
+        ensure_end(mut r)?
+        if wsub == "distance" {
+            return ParsedCommand.WorldBorder(WorldBorderCmd.WarningDistance(v))
+        }
+        if wsub == "time" {
+            return ParsedCommand.WorldBorder(WorldBorderCmd.WarningTime(v))
+        }
+        fail cmd_err(wsub_pos, "Incorrect argument for command")
+    }
+    fail cmd_err(sub_pos, "Incorrect argument for command")
+}
+
+priv fn parse_score_op(mut r: CmdReader) -> ScoreOp fails { ParseError } {
+    let pos = r.cursor
+    let tok = r.read_word()
+    if tok == "+=" {
+        ScoreOp.Add
+    } else if tok == "-=" {
+        ScoreOp.Sub
+    } else if tok == "*=" {
+        ScoreOp.Mul
+    } else if tok == "/=" {
+        ScoreOp.Div
+    } else if tok == "%=" {
+        ScoreOp.Mod
+    } else if tok == "=" {
+        ScoreOp.Assign
+    } else if tok == "<" {
+        ScoreOp.Min
+    } else if tok == ">" {
+        ScoreOp.Max
+    } else if tok == "><" {
+        ScoreOp.Swap
+    } else {
+        fail cmd_err(pos, "Invalid scoreboard operation '$tok'")
+    }
+}
+
+priv fn parse_score_cmp(mut r: CmdReader) -> ScoreCmp fails { ParseError } {
+    let pos = r.cursor
+    let tok = r.read_word()
+    if tok == "=" {
+        ScoreCmp.Eq
+    } else if tok == "<" {
+        ScoreCmp.Lt
+    } else if tok == "<=" {
+        ScoreCmp.Le
+    } else if tok == ">" {
+        ScoreCmp.Gt
+    } else if tok == ">=" {
+        ScoreCmp.Ge
+    } else {
+        fail cmd_err(pos, "Invalid score comparison '$tok'")
+    }
+}
+
+priv fn parse_scoreboard(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let group = read_required_word(mut r, "scoreboard subcommand")?
+    if group == "objectives" {
+        r.expect_whitespace()?
+        let act = read_required_word(mut r, "objectives action")?
+        if act == "list" {
+            ensure_end(mut r)?
+            return ParsedCommand.Scoreboard(ScoreboardCmd.ObjectivesList)
+        }
+        if act == "add" {
+            r.expect_whitespace()?
+            let name = read_required_word(mut r, "objective name")?
+            r.expect_whitespace()?
+            let criterion = read_required_word(mut r, "objective criterion")?
+            let display: Option<str> = .None
+            r.skip_whitespace()
+            if r.can_read() {
+                display = .Some(r.read_greedy().trim())
+            }
+            return ParsedCommand.Scoreboard(ScoreboardCmd.ObjectivesAdd {
+                name: move name,
+                criterion: move criterion,
+                display: move display,
+            })
+        }
+        if act == "modify" {
+            r.expect_whitespace()?
+            let name = read_required_word(mut r, "objective name")?
+            r.expect_whitespace()?
+            let prop = read_required_word(mut r, "objective property")?
+            if prop == "displayname" {
+                r.expect_whitespace()?
+                let display = r.read_greedy().trim()
+                if display.is_empty() {
+                    fail cmd_err(r.cursor, "Expected display name")
+                }
+                return ParsedCommand.Scoreboard(ScoreboardCmd.ObjectivesModifyDisplayName {
+                    name: move name,
+                    display: move display,
+                })
+            }
+            if prop == "rendertype" {
+                r.expect_whitespace()?
+                let rt_pos = r.cursor
+                let rt = read_required_word(mut r, "render type")?
+                if rt != "hearts" && rt != "integer" {
+                    fail cmd_err(rt_pos, "Incorrect argument for command")
+                }
+                ensure_end(mut r)?
+                return ParsedCommand.Scoreboard(ScoreboardCmd.ObjectivesModifyRenderType {
+                    name: move name,
+                    render_type: move rt,
+                })
+            }
+            if prop == "numberformat" {
+                r.expect_whitespace()?
+                let kind_pos = r.cursor
+                let kind = read_required_word(mut r, "number format")?
+                if kind == "styled" || kind == "fixed" {
+                    r.expect_whitespace()?
+                    let value = r.read_greedy().trim()
+                    if value.is_empty() {
+                        fail cmd_err(r.cursor, "Expected number format value")
+                    }
+                    return ParsedCommand.Scoreboard(ScoreboardCmd.ObjectivesModifyNumberFormat {
+                        name: move name,
+                        kind: move kind,
+                        value: move value,
+                    })
+                }
+                if kind != "blank" {
+                    fail cmd_err(kind_pos, "Incorrect argument for command")
+                }
+                ensure_end(mut r)?
+                return ParsedCommand.Scoreboard(ScoreboardCmd.ObjectivesModifyNumberFormat {
+                    name: move name,
+                    kind: move kind,
+                    value: "",
+                })
+            }
+            fail cmd_err(r.cursor, "Unknown objective property '$prop'")
+        }
+        if act == "remove" {
+            r.expect_whitespace()?
+            let name = read_required_word(mut r, "objective name")?
+            ensure_end(mut r)?
+            return ParsedCommand.Scoreboard(ScoreboardCmd.ObjectivesRemove(move name))
+        }
+        if act == "setdisplay" {
+            r.expect_whitespace()?
+            let slot = read_required_word(mut r, "display slot")?
+            if slot != "list" && slot != "sidebar" && slot != "below_name" {
+                fail cmd_err(r.cursor, "Unknown display slot '$slot'")
+            }
+            let objective: Option<str> = .None
+            r.skip_whitespace()
+            if r.can_read() {
+                objective = .Some(r.read_word())
+            }
+            ensure_end(mut r)?
+            return ParsedCommand.Scoreboard(ScoreboardCmd.ObjectivesSetDisplay {
+                slot: move slot,
+                objective: move objective,
+            })
+        }
+        fail cmd_err(r.cursor, "Unknown scoreboard objectives action '$act'")
+    }
+    if group == "players" {
+        r.expect_whitespace()?
+        let act = read_required_word(mut r, "players action")?
+        if act == "list" {
+            r.skip_whitespace()
+            let target: Option<EntitySelector> = .None
+            if r.can_read() {
+                target = .Some(parse_selector(mut r)?)
+            }
+            ensure_end(mut r)?
+            return ParsedCommand.Scoreboard(ScoreboardCmd.PlayersList {
+                target: move target,
+            })
+        }
+        if act == "get" {
+            r.expect_whitespace()?
+            let target = parse_score_holder(mut r)?
+            r.expect_whitespace()?
+            let obj = read_required_word(mut r, "objective")?
+            ensure_end(mut r)?
+            return ParsedCommand.Scoreboard(ScoreboardCmd.PlayersGet {
+                target: move target,
+                objective: move obj,
+            })
+        }
+        if act == "set" {
+            r.expect_whitespace()?
+            let target = parse_score_holder(mut r)?
+            r.expect_whitespace()?
+            let obj = read_required_word(mut r, "objective")?
+            r.expect_whitespace()?
+            let val = r.read_int()?
+            ensure_end(mut r)?
+            return ParsedCommand.Scoreboard(ScoreboardCmd.PlayersSet {
+                target: move target,
+                objective: move obj,
+                value: val,
+            })
+        }
+        if act == "add" {
+            r.expect_whitespace()?
+            let target = parse_score_holder(mut r)?
+            r.expect_whitespace()?
+            let obj = read_required_word(mut r, "objective")?
+            r.expect_whitespace()?
+            let delta = r.read_int()?
+            ensure_end(mut r)?
+            return ParsedCommand.Scoreboard(ScoreboardCmd.PlayersAdd {
+                target: move target,
+                objective: move obj,
+                delta: delta,
+            })
+        }
+        if act == "remove" {
+            r.expect_whitespace()?
+            let target = parse_score_holder(mut r)?
+            r.expect_whitespace()?
+            let obj = read_required_word(mut r, "objective")?
+            r.expect_whitespace()?
+            let delta = r.read_int()?
+            ensure_end(mut r)?
+            return ParsedCommand.Scoreboard(ScoreboardCmd.PlayersRemove {
+                target: move target,
+                objective: move obj,
+                delta: delta,
+            })
+        }
+        if act == "reset" {
+            r.expect_whitespace()?
+            let target = parse_score_holder(mut r)?
+            let obj: Option<str> = .None
+            r.skip_whitespace()
+            if r.can_read() {
+                obj = .Some(r.read_word())
+            }
+            ensure_end(mut r)?
+            return ParsedCommand.Scoreboard(ScoreboardCmd.PlayersReset {
+                target: move target,
+                objective: move obj,
+            })
+        }
+        if act == "enable" {
+            r.expect_whitespace()?
+            let target = parse_score_holder(mut r)?
+            r.expect_whitespace()?
+            let obj = read_required_word(mut r, "objective")?
+            ensure_end(mut r)?
+            return ParsedCommand.Scoreboard(ScoreboardCmd.PlayersEnable {
+                target: move target,
+                objective: move obj,
+            })
+        }
+        if act == "operation" {
+            r.expect_whitespace()?
+            let target = parse_score_holder(mut r)?
+            r.expect_whitespace()?
+            let obj = read_required_word(mut r, "target objective")?
+            r.expect_whitespace()?
+            let op = parse_score_op(mut r)?
+            r.expect_whitespace()?
+            let src = parse_score_holder(mut r)?
+            r.expect_whitespace()?
+            let src_obj = read_required_word(mut r, "source objective")?
+            ensure_end(mut r)?
+            return ParsedCommand.Scoreboard(ScoreboardCmd.PlayersOperation {
+                target: move target,
+                obj: move obj,
+                op: op,
+                src: move src,
+                src_obj: move src_obj,
+            })
+        }
+        fail cmd_err(r.cursor, "Unknown scoreboard players action '$act'")
+    }
+    fail cmd_err(r.cursor, "Unknown /scoreboard subcommand '$group'")
+}
+
+priv fn parse_team(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let sub = read_required_word(mut r, "team subcommand")?
+    if sub == "list" {
+        r.skip_whitespace()
+        if r.can_read() {
+            let team = read_required_word(mut r, "team name")?
+            ensure_end(mut r)?
+            return ParsedCommand.Team(TeamCmd.ListTeam(move team))
+        }
+        ensure_end(mut r)?
+        return ParsedCommand.Team(TeamCmd.List)
+    }
+    if sub == "add" {
+        r.expect_whitespace()?
+        let name = read_required_word(mut r, "team name")?
+        r.skip_whitespace()
+        let display: Option<str> = if r.can_read() {
+            let d = r.read_greedy().trim()
+            if d.is_empty() { .None } else { .Some(move d) }
+        } else {
+            .None
+        }
+        return ParsedCommand.Team(TeamCmd.Add { name: move name, display: move display })
+    }
+    if sub == "remove" {
+        r.expect_whitespace()?
+        let name = read_required_word(mut r, "team name")?
+        ensure_end(mut r)?
+        return ParsedCommand.Team(TeamCmd.Remove(move name))
+    }
+    if sub == "join" {
+        r.expect_whitespace()?
+        let team = read_required_word(mut r, "team name")?
+        r.skip_whitespace()
+        let targets = if r.can_read() {
+            parse_selector(mut r)?
+        } else {
+            EntitySelector.empty(SelectorKind.SelfEntity, "")
+        }
+        ensure_end(mut r)?
+        return ParsedCommand.Team(TeamCmd.Join { team: move team, targets: move targets })
+    }
+    if sub == "leave" {
+        r.expect_whitespace()?
+        let targets = parse_selector(mut r)?
+        ensure_end(mut r)?
+        return ParsedCommand.Team(TeamCmd.Leave(move targets))
+    }
+    if sub == "empty" {
+        r.expect_whitespace()?
+        let team = read_required_word(mut r, "team name")?
+        ensure_end(mut r)?
+        return ParsedCommand.Team(TeamCmd.Empty(move team))
+    }
+    if sub == "option" || sub == "modify" {
+        r.expect_whitespace()?
+        let team = read_required_word(mut r, "team name")?
+        r.expect_whitespace()?
+        let key_pos = r.cursor
+        let key = read_required_word(mut r, "team option key")?
+        if key != "color" && key != "friendlyFire" && key != "seeFriendlyInvisibles"
+            && key != "collisionRule" && key != "nametagVisibility"
+            && key != "deathMessageVisibility" && key != "prefix" && key != "suffix" {
+            fail cmd_err(key_pos, "Incorrect argument for command")
+        }
+        r.expect_whitespace()?
+        let val_pos = r.cursor
+        let val = r.read_greedy().trim()
+        if val.is_empty() {
+            fail cmd_err(val_pos, "Expected team option value")
+        }
+        if key == "color" {
+            let ok = val == "black" || val == "dark_blue" || val == "dark_green"
+                || val == "dark_aqua" || val == "dark_red" || val == "dark_purple"
+                || val == "gold" || val == "gray" || val == "dark_gray" || val == "blue"
+                || val == "green" || val == "aqua" || val == "red" || val == "light_purple"
+                || val == "yellow" || val == "white" || val == "reset"
+            if !ok {
+                fail cmd_err(r.cursor, "Unknown color '$val'")
+            }
+        } else if key == "friendlyFire" || key == "seeFriendlyInvisibles" {
+            if val != "true" && val != "false" {
+                fail cmd_err(val_pos, "Incorrect argument for command")
+            }
+        } else if key == "collisionRule" {
+            if val != "always" && val != "never" && val != "pushOtherTeams" && val != "pushOwnTeam" {
+                fail cmd_err(val_pos, "Incorrect argument for command")
+            }
+        } else if key == "nametagVisibility" || key == "deathMessageVisibility" {
+            if val != "always" && val != "never" && val != "hideForOtherTeams" && val != "hideForOwnTeam" {
+                fail cmd_err(val_pos, "Incorrect argument for command")
+            }
+        }
+        return ParsedCommand.Team(TeamCmd.Option {
+            team: move team,
+            key: move key,
+            value: move val,
+        })
+    }
+    fail cmd_err(r.cursor, "Unknown /team subcommand '$sub'")
+}
+
+priv fn parse_tag(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let targets = parse_selector(mut r)?
+    r.expect_whitespace()?
+    let sub = read_required_word(mut r, "tag subcommand")?
+    if sub == "add" {
+        r.expect_whitespace()?
+        let tag = read_required_word(mut r, "tag name")?
+        ensure_end(mut r)?
+        return ParsedCommand.Tag(TagCmd.Add { targets: move targets, tag: move tag })
+    }
+    if sub == "remove" {
+        r.expect_whitespace()?
+        let tag = read_required_word(mut r, "tag name")?
+        ensure_end(mut r)?
+        return ParsedCommand.Tag(TagCmd.Remove { targets: move targets, tag: move tag })
+    }
+    if sub == "list" {
+        ensure_end(mut r)?
+        return ParsedCommand.Tag(TagCmd.List(move targets))
+    }
+    fail cmd_err(r.cursor, "Unknown /tag subcommand '$sub'")
+}
+
+priv fn parse_bossbar(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let sub = read_required_word(mut r, "bossbar subcommand")?
+    if sub == "list" {
+        ensure_end(mut r)?
+        return ParsedCommand.Bossbar(BossbarCmd.List)
+    }
+    if sub == "add" {
+        r.expect_whitespace()?
+        let id = r.read_resource_location()?
+        r.expect_whitespace()?
+        let name = r.read_greedy().trim()
+        if name.is_empty() {
+            fail cmd_err(r.cursor, "Expected bossbar display name")
+        }
+        return ParsedCommand.Bossbar(BossbarCmd.Add { id: move id, name: move name })
+    }
+    if sub == "remove" {
+        r.expect_whitespace()?
+        let id = r.read_resource_location()?
+        ensure_end(mut r)?
+        return ParsedCommand.Bossbar(BossbarCmd.Remove(move id))
+    }
+    if sub == "get" {
+        r.expect_whitespace()?
+        let id = r.read_resource_location()?
+        r.expect_whitespace()?
+        let field_pos = r.cursor
+        let field = read_required_word(mut r, "bossbar field")?
+        if field != "value" && field != "max" && field != "visible" && field != "players" {
+            fail cmd_err(field_pos, "Incorrect argument for command")
+        }
+        ensure_end(mut r)?
+        return ParsedCommand.Bossbar(BossbarCmd.Get { id: move id, field: move field })
+    }
+    if sub == "set" {
+        r.expect_whitespace()?
+        let id = r.read_resource_location()?
+        r.expect_whitespace()?
+        let field_pos = r.cursor
+        let field = read_required_word(mut r, "bossbar field")?
+        if field != "name" && field != "color" && field != "style" && field != "value"
+            && field != "max" && field != "visible" && field != "players" {
+            fail cmd_err(field_pos, "Incorrect argument for command")
+        }
+        if field == "players" {
+            r.skip_whitespace()
+            let value = if r.can_read() {
+                let start = r.cursor
+                let _ = parse_selector(mut r)?
+                ensure_end(mut r)?
+                let s0 = r.input.floor_char_boundary(start)
+                let s1 = r.input.floor_char_boundary(r.cursor)
+                r.input[s0..s1].trim().clone()
+            } else {
+                ""
+            }
+            return ParsedCommand.Bossbar(BossbarCmd.Set {
+                id: move id,
+                field: move field,
+                value: move value,
+            })
+        }
+        r.expect_whitespace()?
+        let val_pos = r.cursor
+        let value = if field == "value" || field == "max" {
+            let v = r.read_int()?
+            if field == "value" && v < 0 {
+                fail cmd_err(val_pos, "Integer must not be less than 0: found $v")
+            }
+            if field == "max" && v < 1 {
+                fail cmd_err(val_pos, "Integer must not be less than 1: found $v")
+            }
+            let vstr = "$v"
+            ensure_end(mut r)?
+            vstr
+        } else if field == "visible" {
+            let bpos = r.cursor
+            let w = read_required_word(mut r, "boolean")?
+            if w != "true" && w != "false" {
+                fail cmd_err(bpos, "Incorrect argument for command")
+            }
+            ensure_end(mut r)?
+            w
+        } else if field == "color" || field == "style" {
+            let cpos = r.cursor
+            let c = read_required_word(mut r, "bossbar value")?
+            let ok = if field == "color" {
+                c == "pink" || c == "blue" || c == "red" || c == "green"
+                    || c == "yellow" || c == "purple" || c == "white"
+            } else {
+                c == "progress" || c == "notched_6" || c == "notched_10"
+                    || c == "notched_12" || c == "notched_20"
+            }
+            if !ok {
+                fail cmd_err(cpos, "Incorrect argument for command")
+            }
+            ensure_end(mut r)?
+            c
+        } else {
+            let v = r.read_greedy().trim()
+            if v.is_empty() {
+                fail cmd_err(r.cursor, "Expected bossbar field value")
+            }
+            v
+        }
+        return ParsedCommand.Bossbar(BossbarCmd.Set {
+            id: move id,
+            field: move field,
+            value: move value,
+        })
+    }
+    fail cmd_err(r.cursor, "Unknown /bossbar subcommand '$sub'")
+}
+
+priv fn parse_data_source(mut r: CmdReader) -> DataModifySource fails { ParseError } {
+    r.expect_whitespace()?
+    let kind = read_required_word(mut r, "data modify source")?
+    if kind == "value" {
+        r.expect_whitespace()?
+        let tag = r.read_snbt_tag()?
+        return DataModifySource.Value(tag)
+    }
+    if kind == "from" {
+        r.expect_whitespace()?
+        let src_kind = read_required_word(mut r, "data source kind")?
+        r.expect_whitespace()?
+        if src_kind == "entity" {
+            let target = parse_selector(mut r)?
+            let path: Option<str> = .None
+            r.skip_whitespace()
+            if r.can_read() {
+                path = .Some(r.read_nbt_path_token())
+            }
+            return DataModifySource.FromEntity { target: move target, path: move path }
+        }
+        if src_kind == "block" {
+            let pos = r.read_coord3()?
+            let path: Option<str> = .None
+            r.skip_whitespace()
+            if r.can_read() {
+                path = .Some(r.read_nbt_path_token())
+            }
+            return DataModifySource.FromBlock { pos: pos, path: move path }
+        }
+        if src_kind == "storage" {
+            let id = r.read_resource_location()?
+            let path: Option<str> = .None
+            r.skip_whitespace()
+            if r.can_read() {
+                path = .Some(r.read_nbt_path_token())
+            }
+            return DataModifySource.FromStorage { id: move id, path: move path }
+        }
+        fail cmd_err(r.cursor, "Unknown /data source '$src_kind'")
+    }
+    fail cmd_err(r.cursor, "Expected 'value' or 'from' in /data modify")
+}
+
+priv fn parse_data(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let sub = read_required_word(mut r, "data subcommand")?
+    if sub == "get" {
+        r.expect_whitespace()?
+        let kind = read_required_word(mut r, "data target kind")?
+        r.expect_whitespace()?
+        if kind == "entity" {
+            let target = parse_selector(mut r)?
+            let path: Option<str> = .None
+            let scale: Option<f64> = .None
+            r.skip_whitespace()
+            if r.can_read() {
+                let p = r.read_nbt_path_token()
+                if p.is_empty() {
+                    fail cmd_err(r.cursor, "Expected NBT path")
+                }
+                path = .Some(move p)
+                r.skip_whitespace()
+                if r.can_read() {
+                    scale = .Some(r.read_double()?)
+                }
+            }
+            ensure_end(mut r)?
+            return ParsedCommand.Data(DataCmd.GetEntity { target: move target, path: move path, scale: scale })
+        }
+        if kind == "block" {
+            let pos = r.read_coord3()?
+            let path: Option<str> = .None
+            let scale: Option<f64> = .None
+            r.skip_whitespace()
+            if r.can_read() {
+                let p = r.read_nbt_path_token()
+                if p.is_empty() {
+                    fail cmd_err(r.cursor, "Expected NBT path")
+                }
+                path = .Some(move p)
+                r.skip_whitespace()
+                if r.can_read() {
+                    scale = .Some(r.read_double()?)
+                }
+            }
+            ensure_end(mut r)?
+            return ParsedCommand.Data(DataCmd.GetBlock { pos: pos, path: move path, scale: scale })
+        }
+        if kind == "storage" {
+            let id = r.read_resource_location()?
+            let path: Option<str> = .None
+            let scale: Option<f64> = .None
+            r.skip_whitespace()
+            if r.can_read() {
+                let p = r.read_nbt_path_token()
+                if p.is_empty() {
+                    fail cmd_err(r.cursor, "Expected NBT path")
+                }
+                path = .Some(move p)
+                r.skip_whitespace()
+                if r.can_read() {
+                    scale = .Some(r.read_double()?)
+                }
+            }
+            ensure_end(mut r)?
+            return ParsedCommand.Data(DataCmd.GetStorage { id: move id, path: move path, scale: scale })
+        }
+        fail cmd_err(r.cursor, "Unknown /data get target '$kind'")
+    }
+    if sub == "merge" {
+        r.expect_whitespace()?
+        let kind = read_required_word(mut r, "data target kind")?
+        r.expect_whitespace()?
+        if kind == "entity" {
+            let target = parse_selector(mut r)?
+            r.expect_whitespace()?
+            let nbt = r.read_snbt_compound()?
+            ensure_end(mut r)?
+            return ParsedCommand.Data(DataCmd.MergeEntity { target: move target, nbt: move nbt })
+        }
+        if kind == "block" {
+            let pos = r.read_coord3()?
+            r.expect_whitespace()?
+            let nbt = r.read_snbt_compound()?
+            ensure_end(mut r)?
+            return ParsedCommand.Data(DataCmd.MergeBlock { pos: pos, nbt: move nbt })
+        }
+        if kind == "storage" {
+            let id = r.read_resource_location()?
+            r.expect_whitespace()?
+            let nbt = r.read_snbt_compound()?
+            ensure_end(mut r)?
+            return ParsedCommand.Data(DataCmd.MergeStorage { id: move id, nbt: move nbt })
+        }
+        fail cmd_err(r.cursor, "Unknown /data merge target '$kind'")
+    }
+    if sub == "remove" {
+        r.expect_whitespace()?
+        let kind = read_required_word(mut r, "data target kind")?
+        r.expect_whitespace()?
+        if kind == "entity" {
+            let target = parse_selector(mut r)?
+            r.expect_whitespace()?
+            let path = r.read_nbt_path_token()
+            if path.is_empty() {
+                fail cmd_err(r.cursor, "Expected NBT path")
+            }
+            ensure_end(mut r)?
+            return ParsedCommand.Data(DataCmd.RemoveEntity { target: move target, path: move path })
+        }
+        if kind == "block" {
+            let pos = r.read_coord3()?
+            r.expect_whitespace()?
+            let path = r.read_nbt_path_token()
+            if path.is_empty() {
+                fail cmd_err(r.cursor, "Expected NBT path")
+            }
+            ensure_end(mut r)?
+            return ParsedCommand.Data(DataCmd.RemoveBlock { pos: pos, path: move path })
+        }
+        if kind == "storage" {
+            let id = r.read_resource_location()?
+            r.expect_whitespace()?
+            let path = r.read_nbt_path_token()
+            if path.is_empty() {
+                fail cmd_err(r.cursor, "Expected NBT path")
+            }
+            ensure_end(mut r)?
+            return ParsedCommand.Data(DataCmd.RemoveStorage { id: move id, path: move path })
+        }
+        fail cmd_err(r.cursor, "Unknown /data remove target '$kind'")
+    }
+    if sub == "modify" {
+        r.expect_whitespace()?
+        let kind = read_required_word(mut r, "data target kind")?
+        r.expect_whitespace()?
+        if kind == "entity" {
+            let target = parse_selector(mut r)?
+            r.expect_whitespace()?
+            let path = r.read_nbt_path_token()
+            if path.is_empty() {
+                fail cmd_err(r.cursor, "Expected NBT path")
+            }
+            let spec = parse_data_modify_spec(mut r)?
+            ensure_end(mut r)?
+            return ParsedCommand.Data(DataCmd.ModifyEntity { target: move target, path: move path, spec: move spec })
+        }
+        if kind == "block" {
+            let pos = r.read_coord3()?
+            r.expect_whitespace()?
+            let path = r.read_nbt_path_token()
+            if path.is_empty() {
+                fail cmd_err(r.cursor, "Expected NBT path")
+            }
+            let spec = parse_data_modify_spec(mut r)?
+            ensure_end(mut r)?
+            return ParsedCommand.Data(DataCmd.ModifyBlock { pos: pos, path: move path, spec: move spec })
+        }
+        if kind == "storage" {
+            let id = r.read_resource_location()?
+            r.expect_whitespace()?
+            let path = r.read_nbt_path_token()
+            if path.is_empty() {
+                fail cmd_err(r.cursor, "Expected NBT path")
+            }
+            let spec = parse_data_modify_spec(mut r)?
+            ensure_end(mut r)?
+            return ParsedCommand.Data(DataCmd.ModifyStorage { id: move id, path: move path, spec: move spec })
+        }
+        fail cmd_err(r.cursor, "Unknown /data modify target '$kind'")
+    }
+    fail cmd_err(r.cursor, "Unknown /data subcommand '$sub'")
+}
+
+priv fn parse_data_modify_spec(mut r: CmdReader) -> DataModifySpec fails { ParseError } {
+    r.expect_whitespace()?
+    let op = read_required_word(mut r, "data modify operation")?
+    let index: Option<i32> = .None
+    if op == "insert" {
+        r.expect_whitespace()?
+        index = .Some(r.read_int()?)
+    } else if op != "set" && op != "append" && op != "prepend" && op != "merge" {
+        fail cmd_err(r.cursor, "Unknown /data modify operation '$op'")
+    }
+    let source = parse_data_source(mut r)?
+    DataModifySpec { op: move op, index: index, source: move source }
+}
+
+priv fn parse_execute_cond(mut r: CmdReader, negated: bool) -> ExecuteSub fails { ParseError } {
+    r.expect_whitespace()?
+    let kind = read_required_word(mut r, "condition kind")?
+    if kind == "entity" {
+        r.expect_whitespace()?
+        let sel = parse_selector(mut r)?
+        return if negated {
+            ExecuteSub.UnlessEntity(move sel)
+        } else {
+            ExecuteSub.IfEntity(move sel)
+        }
+    }
+    if kind == "loaded" {
+        r.expect_whitespace()?
+        let pos = r.read_coord3()?
+        return if negated {
+            ExecuteSub.UnlessLoaded { pos: pos }
+        } else {
+            ExecuteSub.IfLoaded { pos: pos }
+        }
+    }
+    if kind == "block" {
+        r.expect_whitespace()?
+        let pos = r.read_coord3()?
+        r.expect_whitespace()?
+        let block = read_block_spec(mut r)?
+        return if negated {
+            ExecuteSub.UnlessBlock { pos: pos, block: move block }
+        } else {
+            ExecuteSub.IfBlock { pos: pos, block: move block }
+        }
+    }
+    if kind == "blocks" {
+        r.expect_whitespace()?
+        let from = r.read_coord3()?
+        r.expect_whitespace()?
+        let to = r.read_coord3()?
+        r.expect_whitespace()?
+        let dest = r.read_coord3()?
+        r.expect_whitespace()?
+        let mode_pos = r.cursor
+        let mode = read_required_word(mut r, "clone mode")?
+        if mode != "masked" && mode != "all" {
+            fail cmd_err(mode_pos, "Expected 'all' or 'masked'")
+        }
+        let masked = mode == "masked"
+        return if negated {
+            ExecuteSub.UnlessBlocks { from: from, to: to, dest: dest, masked: masked }
+        } else {
+            ExecuteSub.IfBlocks { from: from, to: to, dest: dest, masked: masked }
+        }
+    }
+    if kind == "data" {
+        r.expect_whitespace()?
+        let target_kind = read_required_word(mut r, "data target kind")?
+        r.expect_whitespace()?
+        if target_kind == "block" {
+            let pos = r.read_coord3()?
+            r.expect_whitespace()?
+            let path = r.read_nbt_path_token()
+            if path.is_empty() {
+                fail cmd_err(r.cursor, "Expected NBT path")
+            }
+            return if negated {
+                ExecuteSub.UnlessDataBlock { pos: pos, path: move path }
+            } else {
+                ExecuteSub.IfDataBlock { pos: pos, path: move path }
+            }
+        }
+        if target_kind == "entity" {
+            let target = parse_selector(mut r)?
+            r.expect_whitespace()?
+            let path = r.read_nbt_path_token()
+            if path.is_empty() {
+                fail cmd_err(r.cursor, "Expected NBT path")
+            }
+            return if negated {
+                ExecuteSub.UnlessDataEntity { target: move target, path: move path }
+            } else {
+                ExecuteSub.IfDataEntity { target: move target, path: move path }
+            }
+        }
+        if target_kind == "storage" {
+            let id = r.read_resource_location()?
+            r.expect_whitespace()?
+            let path = r.read_nbt_path_token()
+            if path.is_empty() {
+                fail cmd_err(r.cursor, "Expected NBT path")
+            }
+            return if negated {
+                ExecuteSub.UnlessDataStorage { id: move id, path: move path }
+            } else {
+                ExecuteSub.IfDataStorage { id: move id, path: move path }
+            }
+        }
+        fail cmd_err(r.cursor, "Unknown /execute if data target '$target_kind'")
+    }
+    if kind == "items" {
+        r.expect_whitespace()?
+        let src_kind = read_required_word(mut r, "items source kind")?
+        r.expect_whitespace()?
+        if src_kind == "entity" {
+            let target = parse_selector(mut r)?
+            r.expect_whitespace()?
+            let slot = read_required_word(mut r, "item slot")?
+            r.expect_whitespace()?
+            let predicate = read_item_predicate(mut r)?
+            return if negated {
+                ExecuteSub.UnlessItemsEntity { target: move target, slot: move slot, predicate: move predicate }
+            } else {
+                ExecuteSub.IfItemsEntity { target: move target, slot: move slot, predicate: move predicate }
+            }
+        }
+        if src_kind == "block" {
+            let pos = r.read_coord3()?
+            r.expect_whitespace()?
+            let slot = read_required_word(mut r, "item slot")?
+            r.expect_whitespace()?
+            let predicate = read_item_predicate(mut r)?
+            return if negated {
+                ExecuteSub.UnlessItemsBlock { pos: pos, slot: move slot, predicate: move predicate }
+            } else {
+                ExecuteSub.IfItemsBlock { pos: pos, slot: move slot, predicate: move predicate }
+            }
+        }
+        fail cmd_err(r.cursor, "Expected 'entity' or 'block' after items")
+    }
+    if kind == "dimension" {
+        r.expect_whitespace()?
+        let id = r.read_resource_location()?
+        return if negated {
+            ExecuteSub.UnlessDimension(move id)
+        } else {
+            ExecuteSub.IfDimension(move id)
+        }
+    }
+    if kind == "biome" {
+        r.expect_whitespace()?
+        let pos = r.read_coord3()?
+        r.expect_whitespace()?
+        let is_tag = r.can_read() && r.peek() == 35u8
+        if is_tag {
+            r.cursor += 1u64
+        }
+        let biome = r.read_resource_location()?
+        if is_tag {
+            biome = "#$biome"
+        }
+        return if negated {
+            ExecuteSub.UnlessBiome { pos: pos, biome: move biome }
+        } else {
+            ExecuteSub.IfBiome { pos: pos, biome: move biome }
+        }
+    }
+    if kind == "score" {
+        r.expect_whitespace()?
+        let target = parse_score_holder(mut r)?
+        r.expect_whitespace()?
+        let obj = read_required_word(mut r, "objective")?
+        r.expect_whitespace()?
+        let saved = r.cursor
+        let op_tok = r.read_word()
+        if op_tok == "matches" {
+            r.expect_whitespace()?
+            let range = r.read_int_range()?
+            return if negated {
+                ExecuteSub.UnlessScoreMatches { target: move target, obj: move obj, range: range }
+            } else {
+                ExecuteSub.IfScoreMatches { target: move target, obj: move obj, range: range }
+            }
+        }
+        r.cursor = saved
+        let cmp = parse_score_cmp(mut r)?
+        r.expect_whitespace()?
+        let rhs_target = parse_score_holder(mut r)?
+        r.expect_whitespace()?
+        let rhs_obj = read_required_word(mut r, "source objective")?
+        return if negated {
+            ExecuteSub.UnlessScore {
+                target: move target,
+                obj: move obj,
+                cmp: cmp,
+                rhs_target: move rhs_target,
+                rhs_obj: move rhs_obj,
+            }
+        } else {
+            ExecuteSub.IfScore {
+                target: move target,
+                obj: move obj,
+                cmp: cmp,
+                rhs_target: move rhs_target,
+                rhs_obj: move rhs_obj,
+            }
+        }
+    }
+    fail cmd_err(r.cursor, "Unknown execute condition '$kind'")
+}
+
+priv fn parse_execute(mut r: CmdReader, depth: u32) -> ParsedCommand fails { ParseError } {
+    if depth >= MAX_EXECUTE_DEPTH {
+        fail cmd_err(r.cursor, "Maximum /execute nesting depth exceeded")
+    }
+    let subs: Vec<ExecuteSub> = []
+    let run_raw: Option<str> = .None
+
+    loop {
+        r.skip_whitespace()
+        if !r.can_read() {
+            break
+        }
+        let kw_pos = r.cursor
+        let kw = r.read_word()
+        if kw == "run" {
+            r.expect_whitespace()?
+            let tail = r.read_greedy().trim()
+            if tail.is_empty() {
+                fail cmd_err(r.cursor, "Expected command after 'run'")
+            }
+            // Validate the tail command strictly with bounded recursion depth
+            // (accepting `spectate [<selector>]`, which is executed by stage7_bridge).
+            let t_trim = if tail.starts_with("/") { tail[1u64..tail.len()].trim() } else { tail.clone() }
+            let t_low = ascii_lower_str(t_trim.clone())
+            if t_low == "spectate" || t_low.starts_with("spectate ") {
+                let tr = CmdReader.new(t_trim)
+                let _ = tr.read_word()
+                tr.skip_whitespace()
+                if tr.can_read() {
+                    let _ = parse_selector(mut tr)?
+                    ensure_end(mut tr)?
+                }
+            } else {
+                let _ = parse_command_with_depth(tail, depth + 1u32)?
+            }
+            run_raw = .Some(move tail)
+            break
+        }
+        if subs.len() >= MAX_EXECUTE_SUBS {
+            fail cmd_err(kw_pos, "Maximum /execute subcommand count exceeded")
+        }
+        if kw == "as" {
+            r.expect_whitespace()?
+            subs.push(ExecuteSub.As(parse_selector(mut r)?))
+        } else if kw == "at" {
+            r.expect_whitespace()?
+            subs.push(ExecuteSub.At(parse_selector(mut r)?))
+        } else if kw == "positioned" {
+            r.expect_whitespace()?
+            if starts_like_coord(r) {
+                subs.push(ExecuteSub.Positioned(r.read_coord3()?))
+            } else {
+                let saved = r.cursor
+                let w = r.read_word()
+                if w == "as" {
+                    r.expect_whitespace()?
+                    subs.push(ExecuteSub.PositionedAs(parse_selector(mut r)?))
+                } else {
+                    r.cursor = saved
+                    fail cmd_err(saved, "Expected coordinates or 'as' after positioned")
+                }
+            }
+        } else if kw == "align" {
+            r.expect_whitespace()?
+            let axes = read_required_word(mut r, "align axes")?
+            subs.push(ExecuteSub.Align(move axes))
+        } else if kw == "facing" {
+            r.expect_whitespace()?
+            if starts_like_coord(r) {
+                subs.push(ExecuteSub.FacingPos(r.read_coord3()?))
+            } else {
+                subs.push(ExecuteSub.FacingEntity(parse_selector(mut r)?))
+            }
+        } else if kw == "rotated" {
+            r.expect_whitespace()?
+            if !starts_like_coord(r) {
+                let saved = r.cursor
+                let w = r.read_word()
+                if w == "as" {
+                    r.expect_whitespace()?
+                    subs.push(ExecuteSub.RotatedAs(parse_selector(mut r)?))
+                } else {
+                    r.cursor = saved
+                    let yaw = r.read_float()?
+                    r.expect_whitespace()?
+                    let pitch = r.read_float()?
+                    subs.push(ExecuteSub.RotatedRot(yaw, pitch))
+                }
+            } else {
+                let yaw = r.read_float()?
+                r.expect_whitespace()?
+                let pitch = r.read_float()?
+                subs.push(ExecuteSub.RotatedRot(yaw, pitch))
+            }
+        } else if kw == "store" {
+            r.expect_whitespace()?
+            let result_pos = r.cursor
+            let which = read_required_word(mut r, "store result|success")?
+            if which != "result" && which != "success" {
+                fail cmd_err(result_pos, "Expected 'result' or 'success'")
+            }
+            let is_result = which == "result"
+            r.expect_whitespace()?
+            let target_kind = read_required_word(mut r, "store target")?
+            if target_kind == "score" {
+                r.expect_whitespace()?
+                let target = parse_score_holder(mut r)?
+                r.expect_whitespace()?
+                let obj = read_required_word(mut r, "objective")?
+                if is_result {
+                    subs.push(ExecuteSub.StoreResultScore { target: move target, obj: move obj })
+                } else {
+                    subs.push(ExecuteSub.StoreSuccessScore { target: move target, obj: move obj })
+                }
+            } else if target_kind == "storage" {
+                r.expect_whitespace()?
+                let id = r.read_resource_location()?
+                r.expect_whitespace()?
+                let path = r.read_nbt_path_token()
+                r.expect_whitespace()?
+                let kind_t = read_required_word(mut r, "store type")?
+                r.expect_whitespace()?
+                let scale = r.read_double()?
+                if is_result {
+                    subs.push(ExecuteSub.StoreResultStorage { id: move id, path: move path, kind: move kind_t, scale: scale })
+                } else {
+                    subs.push(ExecuteSub.StoreSuccessStorage { id: move id, path: move path, kind: move kind_t, scale: scale })
+                }
+            } else if target_kind == "entity" {
+                r.expect_whitespace()?
+                let target = parse_selector(mut r)?
+                r.expect_whitespace()?
+                let path = r.read_nbt_path_token()
+                r.expect_whitespace()?
+                let kind_t = read_required_word(mut r, "store type")?
+                r.expect_whitespace()?
+                let scale = r.read_double()?
+                if is_result {
+                    subs.push(ExecuteSub.StoreResultEntity { target: move target, path: move path, kind: move kind_t, scale: scale })
+                } else {
+                    subs.push(ExecuteSub.StoreSuccessEntity { target: move target, path: move path, kind: move kind_t, scale: scale })
+                }
+            } else if target_kind == "bossbar" {
+                r.expect_whitespace()?
+                let id = r.read_resource_location()?
+                if is_result {
+                    r.expect_whitespace()?
+                    let _ = read_required_word(mut r, "bossbar value")?
+                    subs.push(ExecuteSub.StoreResultBossbar { id: move id })
+                } else {
+                    subs.push(ExecuteSub.StoreSuccessBossbar { id: move id })
+                }
+            } else {
+                fail cmd_err(r.cursor, "Unknown /execute store target '$target_kind'")
+            }
+        } else if kw == "in" {
+            r.expect_whitespace()?
+            subs.push(ExecuteSub.In(r.read_resource_location()?))
+        } else if kw == "if" {
+            subs.push(parse_execute_cond(mut r, false)?)
+        } else if kw == "unless" {
+            subs.push(parse_execute_cond(mut r, true)?)
+        } else {
+            fail cmd_err(kw_pos, "Unknown /execute subcommand '$kw'")
+        }
+    }
+
+    if subs.is_empty() && run_raw is .None {
+        fail cmd_err(r.cursor, "Empty /execute command")
+    }
+    ParsedCommand.Execute(ExecuteChain { subcommands: move subs, run_raw: move run_raw })
+}
+
+priv fn parse_time(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let sub_pos = r.cursor
+    let sub = read_required_word(mut r, "time subcommand")?
+    if sub == "set" {
+        r.expect_whitespace()?
+        let saved = r.cursor
+        let kw = r.read_word()
+        if kw == "day" || kw == "noon" || kw == "night" || kw == "midnight" {
+            ensure_end(mut r)?
+            return ParsedCommand.Time(TimeCmd.SetMarker("minecraft:$kw"))
+        }
+        r.cursor = saved
+        let v = r.read_time_ticks()?.to_i64()
+        ensure_end(mut r)?
+        return ParsedCommand.Time(TimeCmd.Set(v))
+    }
+    if sub == "add" {
+        r.expect_whitespace()?
+        let delta = r.read_time_ticks()?.to_i64()
+        ensure_end(mut r)?
+        return ParsedCommand.Time(TimeCmd.Add(delta))
+    }
+    if sub == "query" {
+        r.expect_whitespace()?
+        let saved = r.cursor
+        let q = r.read_word()
+        if q == "time" {
+            ensure_end(mut r)?
+            return ParsedCommand.Time(TimeCmd.Query("time"))
+        }
+        if q == "gametime" {
+            ensure_end(mut r)?
+            return ParsedCommand.Time(TimeCmd.Query("gametime"))
+        }
+        r.cursor = saved
+        let tl = r.read_resource_location()?
+        r.skip_whitespace()
+        if r.can_read() {
+            let extra_pos = r.cursor
+            let extra = r.read_word()
+            if extra == "repetition" {
+                ensure_end(mut r)?
+                return ParsedCommand.Time(TimeCmd.QueryRepetition(tl))
+            }
+            fail cmd_err(extra_pos, "Expected 'repetition'")
+        }
+        ensure_end(mut r)?
+        return ParsedCommand.Time(TimeCmd.Query(tl))
+    }
+    if sub == "pause" {
+        ensure_end(mut r)?
+        return ParsedCommand.Time(TimeCmd.Pause)
+    }
+    if sub == "resume" {
+        ensure_end(mut r)?
+        return ParsedCommand.Time(TimeCmd.Resume)
+    }
+    if sub == "rate" {
+        r.expect_whitespace()?
+        let v = r.read_float()?
+        ensure_end(mut r)?
+        return ParsedCommand.Time(TimeCmd.Rate(v))
+    }
+    fail cmd_err(sub_pos, "Incorrect argument for command")
+}
+
+priv fn parse_weather(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let sub_pos = r.cursor
+    let sub = read_required_word(mut r, "weather type")?
+    if sub != "clear" && sub != "rain" && sub != "thunder" {
+        fail cmd_err(sub_pos, "Incorrect argument for command")
+    }
+    let dur: Option<u32> = .None
+    r.skip_whitespace()
+    if r.can_read() {
+        let d_start = r.cursor
+        let d = r.read_time_ticks()?
+        if d < 1u32 {
+            let d_end = r.cursor
+            let raw_d = r.input[r.input.floor_char_boundary(d_start)..r.input.floor_char_boundary(d_end)].trim().clone()
+            fail cmd_err(d_end, "The tick count must not be less than 1: found $raw_d")
+        }
+        dur = .Some(d)
+    }
+    ensure_end(mut r)?
+    if sub == "clear" {
+        ParsedCommand.Weather(WeatherCmd.Clear(dur))
+    } else if sub == "rain" {
+        ParsedCommand.Weather(WeatherCmd.Rain(dur))
+    } else {
+        ParsedCommand.Weather(WeatherCmd.Thunder(dur))
+    }
+}
+
+priv fn parse_gamemode(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let mode = read_required_word(mut r, "gamemode")?
+    if !is_valid_gamemode(mode) {
+        fail cmd_err(r.cursor, "Unknown game mode '$mode'")
+    }
+    let targets: Option<EntitySelector> = .None
+    r.skip_whitespace()
+    if r.can_read() {
+        targets = .Some(parse_selector(mut r)?)
+    }
+    ensure_end(mut r)?
+    ParsedCommand.Gamemode { mode: move mode, targets: move targets }
+}
+
+priv fn parse_effect(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let sub = read_required_word(mut r, "effect subcommand")?
+    if sub == "give" {
+        r.expect_whitespace()?
+        let targets = parse_selector(mut r)?
+        r.expect_whitespace()?
+        let effect = r.read_resource_location()?
+        let seconds: Option<u32> = .None
+        let amplifier: u8 = 0u8
+        let hide_particles = false
+        r.skip_whitespace()
+        if r.can_read() {
+            let s_pos = r.cursor
+            let saved = r.cursor
+            let kw = r.read_word()
+            if kw == "infinite" {
+                seconds = .Some(EFFECT_INFINITE_SECONDS)
+            } else {
+                r.cursor = saved
+                let sec = r.read_int()?
+                if sec < 1 {
+                    fail cmd_err(s_pos, "Effect duration must be >= 1 second")
+                }
+                seconds = .Some(sec.to_u32())
+            }
+            r.skip_whitespace()
+            if r.can_read() {
+                let a_pos = r.cursor
+                let amp = r.read_int()?
+                if amp < 0 || amp > 255 {
+                    fail cmd_err(a_pos, "Effect amplifier must be in 0..=255")
+                }
+                amplifier = amp.to_u8()
+                r.skip_whitespace()
+                if r.can_read() {
+                    hide_particles = r.read_bool()?
+                }
+            }
+        }
+        ensure_end(mut r)?
+        return ParsedCommand.EffectGive {
+            targets: move targets,
+            effect: move effect,
+            seconds: seconds,
+            amplifier: amplifier,
+            hide_particles: hide_particles,
+        }
+    }
+    if sub == "clear" {
+        let targets: Option<EntitySelector> = .None
+        let effect: Option<str> = .None
+        r.skip_whitespace()
+        if r.can_read() {
+            targets = .Some(parse_selector(mut r)?)
+            r.skip_whitespace()
+            if r.can_read() {
+                effect = .Some(r.read_resource_location()?)
+            }
+        }
+        ensure_end(mut r)?
+        return ParsedCommand.EffectClear { targets: move targets, effect: move effect }
+    }
+    fail cmd_err(r.cursor, "Unknown /effect subcommand '$sub'")
+}
+
+priv fn parse_damage(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let targets = parse_selector(mut r)?
+    r.expect_whitespace()?
+    let amt_pos = r.cursor
+    let amount = r.read_double()?
+    if !std.f64.is_finite(amount) || amount <= 0.0 {
+        fail cmd_err(amt_pos, "Damage amount must be positive")
+    }
+    let damage_type: Option<str> = .None
+    let by: Option<EntitySelector> = .None
+    let from: Option<EntitySelector> = .None
+    loop {
+        r.skip_whitespace()
+        if !r.can_read() {
+            break
+        }
+        let saved = r.cursor
+        let kw = r.read_word()
+        if kw == "by" {
+            r.expect_whitespace()?
+            by = .Some(parse_selector(mut r)?)
+        } else if kw == "from" {
+            r.expect_whitespace()?
+            from = .Some(parse_selector(mut r)?)
+        } else if kw == "at" {
+            r.expect_whitespace()?
+            let _ = r.read_coord3()?
+        } else {
+            r.cursor = saved
+            if damage_type is .Some(_) {
+                fail cmd_err(saved, "Unexpected argument '$kw'")
+            }
+            damage_type = .Some(r.read_resource_location()?)
+        }
+    }
+    ensure_end(mut r)?
+    ParsedCommand.Damage {
+        targets: move targets,
+        amount: amount.to_f32(),
+        damage_type: move damage_type,
+        by: move by,
+        from: move from,
+    }
+}
+
+priv fn parse_difficulty(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.skip_whitespace()
+    let mode: Option<str> = .None
+    if r.can_read() {
+        let pos = r.cursor
+        let m = r.read_word()
+        if m != "peaceful" && m != "easy" && m != "normal" && m != "hard" {
+            fail cmd_err(pos, "Incorrect argument for command")
+        }
+        mode = .Some(move m)
+    }
+    ensure_end(mut r)?
+    ParsedCommand.Difficulty { mode: move mode }
+}
+
+priv fn parse_item(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let sub = read_required_word(mut r, "item subcommand")?
+    if sub != "replace" && sub != "modify" {
+        fail cmd_err(r.cursor, "Unknown /item subcommand '$sub'")
+    }
+    r.expect_whitespace()?
+    let kind = read_required_word(mut r, "item target kind")?
+    if kind == "entity" {
+        r.expect_whitespace()?
+        let targets = parse_selector(mut r)?
+        r.expect_whitespace()?
+        let slot = read_required_word(mut r, "item slot")?
+        if sub == "modify" {
+            r.expect_whitespace()?
+            let modifier = r.read_greedy().trim().clone()
+            if modifier.is_empty() {
+                fail cmd_err(r.cursor, "Expected item modifier")
+            }
+            return ParsedCommand.Item(ItemCmd.ModifyEntity {
+                targets: move targets,
+                slot: move slot,
+                modifier: move modifier,
+            })
+        }
+        r.expect_whitespace()?
+        let kw_pos = r.cursor
+        let kw = read_required_word(mut r, "with")?
+        if kw == "from" {
+            r.expect_whitespace()?
+            let src_kind = read_required_word(mut r, "from target kind")?
+            if src_kind != "entity" {
+                fail cmd_err(kw_pos, "Expected 'entity' after 'from'")
+            }
+            r.expect_whitespace()?
+            let src = parse_selector(mut r)?
+            r.expect_whitespace()?
+            let src_slot = read_required_word(mut r, "item source slot")?
+            let count0: u32 = 1u32
+            r.skip_whitespace()
+            if r.can_read() {
+                let c_pos = r.cursor
+                let c = r.read_int()?
+                if c < 1 {
+                    fail cmd_err(c_pos, "Integer must not be less than 1: found $c")
+                }
+                if c > 99 {
+                    fail cmd_err(c_pos, "Integer must not be more than 99: found $c")
+                }
+                count0 = c.to_u32()
+            }
+            ensure_end(mut r)?
+            return ParsedCommand.Item(ItemCmd.ReplaceEntityFrom {
+                targets: move targets,
+                slot: move slot,
+                src: move src,
+                src_slot: move src_slot,
+                count: count0,
+            })
+        }
+        if kw != "with" {
+            fail cmd_err(kw_pos, "Expected 'with' in /item replace")
+        }
+        r.expect_whitespace()?
+        let item = read_item_spec(mut r)?
+        let count: u32 = 1u32
+        r.skip_whitespace()
+        if r.can_read() {
+            let c_pos = r.cursor
+            let c = r.read_int()?
+            if c < 1 {
+                fail cmd_err(c_pos, "Integer must not be less than 1: found $c")
+            }
+            if c > 99 {
+                fail cmd_err(c_pos, "Integer must not be more than 99: found $c")
+            }
+            count = c.to_u32()
+        }
+        ensure_end(mut r)?
+        return ParsedCommand.Item(ItemCmd.ReplaceEntity {
+            targets: move targets,
+            slot: move slot,
+            item: move item,
+            count: count,
+        })
+    }
+    if kind == "block" {
+        r.expect_whitespace()?
+        let pos = r.read_coord3()?
+        r.expect_whitespace()?
+        let slot = read_required_word(mut r, "item slot")?
+        if sub == "modify" {
+            r.expect_whitespace()?
+            let modifier = r.read_greedy().trim().clone()
+            if modifier.is_empty() {
+                fail cmd_err(r.cursor, "Expected item modifier")
+            }
+            return ParsedCommand.Item(ItemCmd.ModifyBlock {
+                pos: pos,
+                slot: move slot,
+                modifier: move modifier,
+            })
+        }
+        r.expect_whitespace()?
+        let kw_pos = r.cursor
+        let kw = read_required_word(mut r, "with")?
+        if kw == "from" {
+            r.expect_whitespace()?
+            let src_kind = read_required_word(mut r, "from target kind")?
+            if src_kind != "block" {
+                fail cmd_err(kw_pos, "Expected 'block' after 'from'")
+            }
+            r.expect_whitespace()?
+            let src_pos = r.read_coord3()?
+            r.expect_whitespace()?
+            let src_slot = read_required_word(mut r, "item source slot")?
+            let count0: u32 = 1u32
+            r.skip_whitespace()
+            if r.can_read() {
+                let c_pos = r.cursor
+                let c = r.read_int()?
+                if c < 1 {
+                    fail cmd_err(c_pos, "Integer must not be less than 1: found $c")
+                }
+                if c > 99 {
+                    fail cmd_err(c_pos, "Integer must not be more than 99: found $c")
+                }
+                count0 = c.to_u32()
+            }
+            ensure_end(mut r)?
+            return ParsedCommand.Item(ItemCmd.ReplaceBlockFrom {
+                pos: pos,
+                slot: move slot,
+                src_pos: src_pos,
+                src_slot: move src_slot,
+                count: count0,
+            })
+        }
+        if kw != "with" {
+            fail cmd_err(kw_pos, "Expected 'with' in /item replace")
+        }
+        r.expect_whitespace()?
+        let item = read_item_spec(mut r)?
+        let count: u32 = 1u32
+        r.skip_whitespace()
+        if r.can_read() {
+            let c_pos = r.cursor
+            let c = r.read_int()?
+            if c < 1 {
+                fail cmd_err(c_pos, "Integer must not be less than 1: found $c")
+            }
+            if c > 99 {
+                fail cmd_err(c_pos, "Integer must not be more than 99: found $c")
+            }
+            count = c.to_u32()
+        }
+        ensure_end(mut r)?
+        return ParsedCommand.Item(ItemCmd.ReplaceBlock {
+            pos: pos,
+            slot: move slot,
+            item: move item,
+            count: count,
+        })
+    }
+    fail cmd_err(r.cursor, "Expected 'entity' or 'block' after /item $sub")
+}
+
+priv fn parse_experience(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let op = read_required_word(mut r, "experience operation")?
+    if op != "add" && op != "set" && op != "query" {
+        fail cmd_err(r.cursor, "Unknown /experience operation '$op'")
+    }
+    r.expect_whitespace()?
+    let targets = parse_selector(mut r)?
+    r.expect_whitespace()?
+    let amount: i32 = 0
+    let unit: str = "points"
+    if op == "query" {
+        let saved = r.cursor
+        let tok = r.read_word()
+        if tok == "points" || tok == "levels" {
+            unit = move tok
+        } else {
+            r.cursor = saved
+            amount = r.read_int()?
+            r.skip_whitespace()
+            if r.can_read() {
+                let u_pos = r.cursor
+                let u = read_required_word(mut r, "experience unit")?
+                if u != "points" && u != "levels" {
+                    fail cmd_err(u_pos, "Invalid experience unit '$u'")
+                }
+                unit = move u
+            }
+        }
+    } else {
+        amount = r.read_int()?
+        r.skip_whitespace()
+        if r.can_read() {
+            let u_pos = r.cursor
+            let u = read_required_word(mut r, "experience unit")?
+            if u != "points" && u != "levels" {
+                fail cmd_err(u_pos, "Invalid experience unit '$u'")
+            }
+            unit = move u
+        }
+    }
+    ensure_end(mut r)?
+    ParsedCommand.Experience {
+        op: move op,
+        targets: move targets,
+        amount: amount,
+        unit: move unit,
+    }
+}
+
+priv fn parse_attribute(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let target = parse_selector(mut r)?
+    r.expect_whitespace()?
+    let attr = r.read_resource_location()?
+    r.expect_whitespace()?
+    let sub_pos = r.cursor
+    let sub = read_required_word(mut r, "attribute action")?
+    if sub == "get" {
+        ensure_end(mut r)?
+        return ParsedCommand.Attribute(AttributeCmd.Get { target: move target, attr: move attr })
+    }
+    if sub == "base" {
+        r.expect_whitespace()?
+        let act_pos = r.cursor
+        let act = read_required_word(mut r, "attribute base action")?
+        if act == "get" {
+            ensure_end(mut r)?
+            return ParsedCommand.Attribute(AttributeCmd.BaseGet { target: move target, attr: move attr })
+        }
+        if act == "set" {
+            r.expect_whitespace()?
+            let value = r.read_double()?
+            ensure_end(mut r)?
+            return ParsedCommand.Attribute(AttributeCmd.BaseSet {
+                target: move target,
+                attr: move attr,
+                value: value,
+            })
+        }
+        fail cmd_err(act_pos, "Incorrect argument for command")
+    }
+    if sub == "modifier" {
+        r.expect_whitespace()?
+        let act_pos = r.cursor
+        let act = read_required_word(mut r, "attribute modifier action")?
+        if act == "add" {
+            r.expect_whitespace()?
+            let id = r.read_resource_location()?
+            r.expect_whitespace()?
+            let amount = r.read_double()?
+            r.expect_whitespace()?
+            let op_pos = r.cursor
+            let op = read_required_word(mut r, "attribute modifier operation")?
+            if op != "add_value" && op != "add_multiplied_base" && op != "add_multiplied_total" {
+                fail cmd_err(op_pos, "Incorrect argument for command")
+            }
+            ensure_end(mut r)?
+            return ParsedCommand.Attribute(AttributeCmd.ModifierAdd {
+                target: move target,
+                attr: move attr,
+                id: move id,
+                amount: amount,
+                operation: move op,
+            })
+        }
+        if act == "remove" {
+            r.expect_whitespace()?
+            let id = r.read_resource_location()?
+            ensure_end(mut r)?
+            return ParsedCommand.Attribute(AttributeCmd.ModifierRemove {
+                target: move target,
+                attr: move attr,
+                id: move id,
+            })
+        }
+        if act == "value" {
+            r.expect_whitespace()?
+            let vact_pos = r.cursor
+            let vact = read_required_word(mut r, "attribute modifier value action")?
+            if vact != "get" {
+                fail cmd_err(vact_pos, "Incorrect argument for command")
+            }
+            r.expect_whitespace()?
+            let id = r.read_resource_location()?
+            ensure_end(mut r)?
+            return ParsedCommand.Attribute(AttributeCmd.ModifierValueGet {
+                target: move target,
+                attr: move attr,
+                id: move id,
+            })
+        }
+        fail cmd_err(act_pos, "Incorrect argument for command")
+    }
+    fail cmd_err(sub_pos, "Incorrect argument for command")
+}
+
+priv fn parse_enchant(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let targets = parse_selector(mut r)?
+    r.expect_whitespace()?
+    let enchantment = r.read_resource_location()?
+    let level: u32 = 1u32
+    r.skip_whitespace()
+    if r.can_read() {
+        let l_pos = r.cursor
+        let l = r.read_int()?
+        if l < 0 {
+            fail cmd_err(l_pos, "Integer must not be less than 0: found $l")
+        }
+        if l > 255 {
+            fail cmd_err(l_pos, "Integer must not be more than 255: found $l")
+        }
+        level = l.to_u32()
+    }
+    ensure_end(mut r)?
+    ParsedCommand.Enchant {
+        targets: move targets,
+        enchantment: move enchantment,
+        level: level,
+    }
+}
+
+/// Parses a Minecraft command string with explicit `/execute` recursion depth tracking.
+pub fn parse_command_with_depth(raw: str, depth: u32) -> ParsedCommand fails { ParseError } {
+    if depth > MAX_EXECUTE_DEPTH {
+        fail cmd_err(0u64, "Maximum /execute nesting depth exceeded")
+    }
+    let r = CmdReader.new(raw.clone())
+    r.skip_whitespace()
+    if r.can_read() && r.peek() == 47u8 { // optional leading '/'
+        r.cursor += 1u64
+    }
+    if !r.can_read() {
+        fail cmd_err(r.cursor, "Empty command")
+    }
+    let root_pos = r.cursor
+    let root = r.read_word()
+    if root.is_empty() {
+        fail cmd_err(root_pos, "Expected command name")
+    }
+    let cmd_name = ascii_lower_str(root)
+
+    if cmd_name == "tick" {
+        parse_tick(mut r)?
+    } else if cmd_name == "forceload" {
+        parse_forceload(mut r)?
+    } else if cmd_name == "place" {
+        parse_place(mut r)?
+    } else if cmd_name == "spawnpoint" {
+        parse_spawnpoint(mut r)?
+    } else if cmd_name == "setblock" {
+        parse_setblock(mut r)?
+    } else if cmd_name == "fill" {
+        parse_fill(mut r)?
+    } else if cmd_name == "clone" {
+        parse_clone(mut r)?
+    } else if cmd_name == "tp" || cmd_name == "teleport" {
+        parse_tp(mut r)?
+    } else if cmd_name == "give" {
+        parse_give(mut r)?
+    } else if cmd_name == "summon" {
+        parse_summon(mut r)?
+    } else if cmd_name == "gamerule" {
+        parse_gamerule(mut r)?
+    } else if cmd_name == "worldborder" {
+        parse_worldborder(mut r)?
+    } else if cmd_name == "scoreboard" {
+        parse_scoreboard(mut r)?
+    } else if cmd_name == "team" {
+        parse_team(mut r)?
+    } else if cmd_name == "tag" {
+        parse_tag(mut r)?
+    } else if cmd_name == "bossbar" {
+        parse_bossbar(mut r)?
+    } else if cmd_name == "data" {
+        parse_data(mut r)?
+    } else if cmd_name == "execute" {
+        parse_execute(mut r, depth)?
+    } else if cmd_name == "time" {
+        parse_time(mut r)?
+    } else if cmd_name == "weather" {
+        parse_weather(mut r)?
+    } else if cmd_name == "gamemode" {
+        parse_gamemode(mut r)?
+    } else if cmd_name == "kill" {
+        let targets: Option<EntitySelector> = .None
+        r.skip_whitespace()
+        if r.can_read() {
+            targets = .Some(parse_selector(mut r)?)
+        }
+        ensure_end(mut r)?
+        ParsedCommand.Kill(move targets)
+    } else if cmd_name == "clear" {
+        let targets: Option<EntitySelector> = .None
+        let item: Option<str> = .None
+        let max_count: Option<i32> = .None
+        r.skip_whitespace()
+        if r.can_read() {
+            targets = .Some(parse_selector(mut r)?)
+            r.skip_whitespace()
+            if r.can_read() {
+                item = .Some(r.read_resource_location()?)
+                r.skip_whitespace()
+                if r.can_read() {
+                    max_count = .Some(r.read_int()?)
+                }
+            }
+        }
+        ensure_end(mut r)?
+        ParsedCommand.Clear { targets: move targets, item: move item, max_count: move max_count }
+    } else if cmd_name == "effect" {
+        parse_effect(mut r)?
+    } else if cmd_name == "damage" {
+        parse_damage(mut r)?
+    } else if cmd_name == "difficulty" {
+        parse_difficulty(mut r)?
+    } else if cmd_name == "item" {
+        parse_item(mut r)?
+    } else if cmd_name == "experience" || cmd_name == "xp" {
+        parse_experience(mut r)?
+    } else if cmd_name == "attribute" {
+        parse_attribute(mut r)?
+    } else if cmd_name == "enchant" {
+        parse_enchant(mut r)?
+    } else if cmd_name == "seed" {
+        ensure_end(mut r)?
+        ParsedCommand.Seed
+    } else if cmd_name == "say" {
+        r.expect_whitespace()?
+        let msg = r.read_greedy()
+        if msg.is_empty() {
+            fail cmd_err(r.cursor, "Expected message for /say")
+        }
+        ParsedCommand.Say(move msg)
+    } else if cmd_name == "list" {
+        ensure_end(mut r)?
+        ParsedCommand.List
+    } else if cmd_name == "stop" {
+        ensure_end(mut r)?
+        ParsedCommand.Stop
+    } else if cmd_name == "save-all" {
+        r.skip_whitespace()
+        if r.can_read() {
+            let kw = ascii_lower_str(r.read_word())
+            if kw != "flush" {
+                fail cmd_err(r.cursor, "Expected no arguments or 'flush'")
+            }
+        }
+        ensure_end(mut r)?
+        ParsedCommand.SaveAll
+    } else {
+        fail cmd_err(root_pos, "Unknown command '$root'")
+    }
+}
+
+/// Parses a Minecraft command string (strips optional leading `/`, strict validation).
+pub fn parse_command(raw: str) -> ParsedCommand fails { ParseError } {
+    parse_command_with_depth(raw, 0u32)?
+}

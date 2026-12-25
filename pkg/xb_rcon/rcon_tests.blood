@@ -1,0 +1,291 @@
+namespace xb_rcon
+
+priv fn decode_all_responses(buf: [u8]) -> (u64, str) {
+    let acc = std.text.Builder.new()
+    loop (at: u64 = 0, count: u64 = 0) {
+        let dec_opt = try {
+            decode_rcon_from_buf(buf, at)?
+        } catch {
+            RconError.BadLength { .. } | RconError.BindFailed {} | RconError.PollFailed {} | RconError.ClientNotFound {} | RconError.BufferFull {} => {
+                assert false
+                .None
+            },
+        }
+        let .Some(dec) = dec_opt else {
+            break (count, acc.finish())
+        }
+        assert dec.packet.kind == RCON_RESPONSE
+        acc.push_str(dec.packet.body)
+        continue(dec.next, count + 1)
+    }
+}
+
+test "rcon codec roundtrips auth, exec, response, negative ids, and utf8" {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let pkts = [
+        RconPacket { request_id: 1, kind: RCON_AUTH, body: "hunter2" },
+        RconPacket { request_id: -1, kind: RCON_AUTH_RESPONSE, body: "" },
+        RconPacket { request_id: 42, kind: RCON_EXEC, body: "say 你好世界" },
+        RconPacket { request_id: -2147483648, kind: RCON_RESPONSE, body: "min id" },
+        RconPacket { request_id: 2147483647, kind: RCON_RESPONSE, body: "max id" },
+    ]
+    for i in 0..pkts.len() {
+        out.clear()
+        encode_rcon_packet(pkts[i], mut out)
+        let res = decode_rcon_from_buf(out.view_of(), 0)?
+        let .Some(dec) = res else {
+            assert false
+            return
+        }
+        assert dec.next == out.len()
+        assert dec.packet.request_id == pkts[i].request_id
+        assert dec.packet.kind == pkts[i].kind
+        assert dec.packet.body == pkts[i].body
+        // Verify trailing double-null terminator.
+        assert out.byte(out.len() - 2) == 0u8
+        assert out.byte(out.len() - 1) == 0u8
+    }
+}
+
+test "rcon codec handles split tcp reads and coalesced frames" {
+    let full = std.bytes.Bytes.with_capacity(128)
+    encode_rcon_packet(RconPacket { request_id: 7, kind: RCON_EXEC, body: "list" }, mut full)
+    encode_rcon_packet(RconPacket { request_id: 8, kind: RCON_EXEC, body: "tps" }, mut full)
+    let first_len = 18u64 // 4 + 4 + 4 + 4 ("list") + 2
+
+    let partial = std.bytes.Bytes.with_capacity(128)
+    for i in 0..first_len {
+        partial.push_byte(full.byte(i))
+        let res = decode_rcon_from_buf(partial.view_of(), 0)?
+        if i + 1 < first_len {
+            assert res.is_none()
+        } else {
+            let .Some(dec) = res else {
+                assert false
+                return
+            }
+            assert dec.packet.request_id == 7
+            assert dec.packet.kind == RCON_EXEC
+            assert dec.packet.body == "list"
+            assert dec.next == first_len
+        }
+    }
+
+    // Coalesced second frame immediately follows first.
+    let d1 = decode_rcon_from_buf(full.view_of(), 0)?
+    let .Some(p1) = d1 else {
+        assert false
+        return
+    }
+    let d2 = decode_rcon_from_buf(full.view_of(), p1.next)?
+    let .Some(p2) = d2 else {
+        assert false
+        return
+    }
+    assert p2.packet.request_id == 8
+    assert p2.packet.body == "tps"
+    assert p2.next == full.len()
+}
+
+test "rcon codec rejects out-of-range packet lengths" {
+    let bad = [-1i32, 0i32, 4i32, 9i32, 4111i32, -2147483648i32]
+    let buf = std.bytes.Bytes.with_capacity(32)
+    for i in 0..bad.len() {
+        buf.clear()
+        buf.push_u32_le(bad[i].to_u32())
+        for _ in 0..16 {
+            buf.push_byte(0u8)
+        }
+        let rejected = try {
+            let _ = decode_rcon_from_buf(buf.view_of(), 0)?
+            false
+        } catch {
+            RconError.BadLength { len } => len == bad[i],
+            RconError.BindFailed {} | RconError.PollFailed {} | RconError.ClientNotFound {} | RconError.BufferFull {} => false,
+        }
+        assert rejected
+    }
+}
+
+test "rcon response chunking splits large ascii and utf8 payloads safely" {
+    // Empty body still produces exactly one empty RCON_RESPONSE frame.
+    let empty_out = std.bytes.Bytes.with_capacity(32)
+    encode_rcon_response_chunked(9, "", mut empty_out)
+    let (ecount, ebody) = decode_all_responses(empty_out.view_of())
+    assert ecount == 1
+    assert ebody == ""
+
+    // 10,000-byte ASCII response splits into 4000 + 4000 + 2000.
+    let big = std.text.repeat("a", 10000)
+    let out = std.bytes.Bytes.with_capacity(10240)
+    encode_rcon_response_chunked(15, big, mut out)
+    let (count, reassembled) = decode_all_responses(out.view_of())
+    assert count == 3
+    assert reassembled == big
+
+    // 4-byte emoji (1500 * 4 = 6000 bytes) must never split a scalar.
+    let emojis = std.text.repeat("😀", 1500)
+    let eout = std.bytes.Bytes.with_capacity(6400)
+    encode_rcon_response_chunked(16, emojis, mut eout)
+    let (ucount, ureassembled) = decode_all_responses(eout.view_of())
+    assert ucount == 2
+    assert ureassembled == emojis
+}
+
+test "ct_password_eq matches exact secrets and rejects empty config" {
+    assert ct_password_eq("s3cr3t", "s3cr3t")
+    assert !ct_password_eq("s3cr3t", "s3cr3")
+    assert !ct_password_eq("s3cr3t", "s3cr3t!")
+    assert !ct_password_eq("s3cr3t", "S3cr3t")
+    assert !ct_password_eq("s3cr3t", "")
+    assert !ct_password_eq("", "")
+    assert !ct_password_eq("", "anything")
+}
+
+priv fn wait_client_packet(
+    mut srv: RconServer,
+    client_fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    mut cmds: Vec<RconCommand>,
+) -> Option<RconPacket> needs { std.sys.Poll, std.sys.Net } {
+    loop (iters: u64 = 0) {
+        if iters >= 5000 {
+            break .None
+        }
+        poll_commands(mut srv, mut cmds)
+        let got_step: i64 = try {
+            let n = std.sys.Net.recv_upto(client_fd, mut rx, 4096)?
+            n.to_i64()
+        } catch {
+            err => match err.kind {
+                .WouldBlock => -1,
+                _ => -2,
+            },
+        }
+        if got_step == 0 || got_step == -2 {
+            break .None
+        }
+        let dec_opt = try {
+            decode_rcon_from_buf(rx.view_of(), 0)?
+        } catch {
+            RconError.BadLength { .. } | RconError.BindFailed {} | RconError.PollFailed {} | RconError.ClientNotFound {} | RconError.BufferFull {} => .None,
+        }
+        if dec_opt is .Some(dec) {
+            rx.consume(dec.next)
+            break .Some(dec.packet)
+        }
+        continue(iters + 1)
+    }
+}
+
+priv fn run_good_client_flow(
+    mut srv: RconServer,
+    good_cli: std.os.Fd,
+    mut tx: std.bytes.Bytes,
+    mut rx: std.bytes.Bytes,
+    mut cmds: Vec<RconCommand>,
+) -> bool needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(good_cli, true)?
+    tx.clear()
+    encode_rcon_packet(RconPacket { request_id: 21, kind: RCON_AUTH, body: "topsecret" }, mut tx)
+    std.sys.Net.send(good_cli, tx.view_of())?
+
+    rx.clear()
+    let auth_resp = wait_client_packet(mut srv, good_cli, mut rx, mut cmds)
+    let .Some(ar) = auth_resp else { return false }
+    if ar.kind != RCON_AUTH_RESPONSE || ar.request_id != 21 {
+        return false
+    }
+
+    tx.clear()
+    encode_rcon_packet(RconPacket { request_id: 22, kind: RCON_EXEC, body: "list" }, mut tx)
+    std.sys.Net.send(good_cli, tx.view_of())?
+
+    let got_cmd = loop (iters: u64 = 0) {
+        if iters >= 5000 {
+            break false
+        }
+        poll_commands(mut srv, mut cmds)
+        if cmds.len() > 0 {
+            break true
+        }
+        continue(iters + 1)
+    }
+    if !got_cmd || cmds.len() != 1 || cmds[0].request_id != 22 || cmds[0].command != "list" {
+        return false
+    }
+
+    let cmd_fd = cmds[0].client_fd
+    send_response(mut srv, cmd_fd, 22, "There are 0/20 players online")
+    let reply_resp = wait_client_packet(mut srv, good_cli, mut rx, mut cmds)
+    let .Some(rr) = reply_resp else { return false }
+    if rr.kind != RCON_RESPONSE || rr.request_id != 22 || rr.body != "There are 0/20 players online" {
+        return false
+    }
+
+    let big_reply = std.text.repeat("Z", 5500)
+    send_response(mut srv, cmd_fd, 23, big_reply)
+    let got_big = std.text.Builder.with_capacity(6000)
+    let chunks_seen = loop (c: u64 = 0) {
+        if got_big.len() >= big_reply.len() || c >= 8 {
+            break c
+        }
+        let part_opt = wait_client_packet(mut srv, good_cli, mut rx, mut cmds)
+        let .Some(part) = part_opt else {
+            break c
+        }
+        if part.kind != RCON_RESPONSE || part.request_id != 23 {
+            break 999
+        }
+        got_big.push_str(part.body)
+        continue(c + 1)
+    }
+    chunks_seen == 2 && got_big.finish() == big_reply
+}
+
+test "rcon server live loopback auth failure, auth success, exec, chunked reply, and close" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live } {
+        let srv = RconServer.bind(RconConfig.loopback(0u16, "topsecret"))?
+        defer close(mut srv)
+        let port = local_port(srv)
+        assert port > 0
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(DEFAULT_BIND_IP), port)
+        let cmds: Vec<RconCommand> = Vec.new()
+        let tx = std.bytes.Bytes.with_capacity(256)
+        let rx = std.bytes.Bytes.with_capacity(8192)
+
+        // 1. Bad auth: expects request_id == -1 and no emitted commands even if EXEC follows.
+        let bad_cli = std.sys.Net.connect(addr, .None)?
+        let bad_ok = try {
+            std.sys.Net.set_nonblocking(bad_cli, true)?
+            tx.clear()
+            encode_rcon_packet(RconPacket { request_id: 11, kind: RCON_AUTH, body: "wrong" }, mut tx)
+            encode_rcon_packet(RconPacket { request_id: 12, kind: RCON_EXEC, body: "stop" }, mut tx)
+            std.sys.Net.send(bad_cli, tx.view_of())?
+            rx.clear()
+            let bad_resp = wait_client_packet(mut srv, bad_cli, mut rx, mut cmds)
+            match bad_resp {
+                .Some(br) => br.kind == RCON_AUTH_RESPONSE && br.request_id == -1 && cmds.len() == 0,
+                .None => false,
+            }
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Net.close_quiet(move bad_cli)
+        assert bad_ok
+
+        // 2. Good auth + EXEC command + short response + chunked response (> 4096 bytes).
+        let good_cli = std.sys.Net.connect(addr, .None)?
+        let good_ok = try {
+            run_good_client_flow(mut srv, good_cli, mut tx, mut rx, mut cmds)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Net.close_quiet(move good_cli)
+        assert good_ok
+
+        close(mut srv)
+        // Idempotent second close.
+        close(mut srv)
+    }
+}

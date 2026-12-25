@@ -1,0 +1,729 @@
+/// Vanilla MC 26.4.1 newer passive/utility mob behaviors:
+/// Armadillo, Frog & Tadpole, Sniffer, Allay, and Copper Golem.
+/// Pure capability-free (`caps: []`) simulation module.
+namespace xb_mobs
+
+// ---------------------------------------------------------------------------
+// Shared helper
+// ---------------------------------------------------------------------------
+
+priv fn amb_new26_strip_ns(name: str) -> str {
+    if name.starts_with("minecraft:") {
+        let out = ""
+        out.push(name[10..name.len()])
+        return out
+    }
+    name.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Armadillo
+// ---------------------------------------------------------------------------
+
+pub const ARMADILLO_ROLLING_TICKS: u16 = 10u16
+pub const ARMADILLO_SCARED_MIN_TICKS: u16 = 80u16
+pub const ARMADILLO_UNROLLING_TICKS: u16 = 30u16
+pub const ARMADILLO_SCUTE_MIN_TICKS: i32 = 6000
+pub const ARMADILLO_SCUTE_MAX_TICKS: i32 = 10800
+pub const ARMADILLO_BRUSH_DAMAGE: u16 = 16u16
+pub const ARMADILLO_SCARE_H: f64 = 7.0
+pub const ARMADILLO_SCARE_V: f64 = 2.0
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ArmadilloRollState {
+    Idle
+    Rolling
+    Scared
+    Unrolling
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArmadilloState {
+    pub roll_state: ArmadilloRollState,
+    pub state_ticks: u16,
+    pub scute_time: i32,
+    pub peek_ticks: u16,
+}
+
+pub fn ArmadilloState.new(mut rng: xb_rng.LegacyRandom) -> ArmadilloState {
+    let span = ARMADILLO_SCUTE_MAX_TICKS - ARMADILLO_SCUTE_MIN_TICKS + 1
+    let scute_time = ARMADILLO_SCUTE_MIN_TICKS + rng.next_int_bounded(span)
+    ArmadilloState {
+        roll_state: .Idle,
+        state_ticks: 0u16,
+        scute_time,
+        peek_ticks: 0u16,
+    }
+}
+
+/// Vanilla threat test: sprinting player, mounted player, or undead mob within 7.0 H / 2.0 V.
+pub fn armadillo_is_threat(
+    is_sprinting_player: bool,
+    is_mounted_player: bool,
+    is_undead_mob: bool,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> bool {
+    if !is_sprinting_player && !is_mounted_player && !is_undead_mob {
+        return false
+    }
+    let ax = if dx < 0.0 { -dx } else { dx }
+    let ay = if dy < 0.0 { -dy } else { dy }
+    let az = if dz < 0.0 { -dz } else { dz }
+    ax <= ARMADILLO_SCARE_H && az <= ARMADILLO_SCARE_H && ay <= ARMADILLO_SCARE_V
+}
+
+/// Rolled armadillo damage reduction: `(raw_damage - 1.0) / 2.0`, clamped >= 0.
+pub fn armadillo_adjust_damage(raw_damage: f32, rolled: bool) -> f32 {
+    if !rolled {
+        return if raw_damage < 0.0f32 { 0.0f32 } else { raw_damage }
+    }
+    let reduced = (raw_damage - 1.0f32) * 0.5f32
+    if reduced < 0.0f32 { 0.0f32 } else { reduced }
+}
+
+/// Brushing an adult armadillo drops one scute (caller damages brush by 16).
+pub fn armadillo_brush(is_baby: bool) -> Option<str> {
+    if is_baby {
+        return .None
+    }
+    .Some("minecraft:armadillo_scute")
+}
+
+/// Spiders and cave spiders flee unrolled armadillos.
+pub fn spider_fears_armadillo(roll_state: ArmadilloRollState) -> bool {
+    roll_state == .Idle
+}
+
+/// Result of one armadillo simulation tick.
+@derive(Copy, Eq, Show)
+pub struct ArmadilloTickResult {
+    pub shed_scute: bool,
+    pub roll_changed: bool,
+}
+
+/// Advances the armadillo roll state machine and scute shedding timer.
+pub fn armadillo_tick(
+    mut a: ArmadilloState,
+    threat_present: bool,
+    is_baby: bool,
+    mut rng: xb_rng.LegacyRandom,
+) -> ArmadilloTickResult {
+    let shed_scute = false
+    let prev = a.roll_state
+
+    if !is_baby {
+        a.scute_time -= 1
+        if a.scute_time <= 0 {
+            shed_scute = true
+            let span = ARMADILLO_SCUTE_MAX_TICKS - ARMADILLO_SCUTE_MIN_TICKS + 1
+            a.scute_time = ARMADILLO_SCUTE_MIN_TICKS + rng.next_int_bounded(span)
+        }
+    }
+
+    a.state_ticks += 1u16
+    match a.roll_state {
+        .Idle => {
+            if threat_present {
+                a.roll_state = .Rolling
+                a.state_ticks = 0u16
+                a.peek_ticks = 0u16
+            }
+        }
+        .Rolling => {
+            if a.state_ticks >= ARMADILLO_ROLLING_TICKS {
+                a.roll_state = .Scared
+                a.state_ticks = 0u16
+                a.peek_ticks = 150u16
+            }
+        }
+        .Scared => {
+            if a.peek_ticks > 0u16 {
+                a.peek_ticks -= 1u16
+            } else {
+                a.peek_ticks = (150 + rng.next_int_bounded(301)).to_u16()
+            }
+            if !threat_present && a.state_ticks >= ARMADILLO_SCARED_MIN_TICKS {
+                a.roll_state = .Unrolling
+                a.state_ticks = 0u16
+            }
+        }
+        .Unrolling => {
+            if threat_present {
+                a.roll_state = .Scared
+                a.state_ticks = 0u16
+            } else if a.state_ticks >= ARMADILLO_UNROLLING_TICKS {
+                a.roll_state = .Idle
+                a.state_ticks = 0u16
+                a.peek_ticks = 0u16
+            }
+        }
+    }
+
+    ArmadilloTickResult {
+        shed_scute,
+        roll_changed: a.roll_state != prev,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frog & Tadpole
+// ---------------------------------------------------------------------------
+
+pub const TADPOLE_GROW_TICKS: i32 = 24000
+pub const FROG_TONGUE_TICKS: u8 = 10u8
+pub const FROG_JUMP_COOLDOWN_MIN: u16 = 100u16
+pub const FROG_JUMP_COOLDOWN_MAX: u16 = 140u16
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FrogVariant {
+    Temperate
+    Warm
+    Cold
+}
+
+/// Selects vanilla frog variant from biome name.
+pub fn frog_variant_for_biome(biome: str) -> FrogVariant {
+    let bare = amb_new26_strip_ns(biome)
+    if bare.contains("cold")
+        || bare.contains("snow")
+        || bare.contains("ice")
+        || bare.contains("frozen")
+        || bare == "grove"
+        || bare.contains("peak")
+        || bare == "the_end"
+        || bare.starts_with("end_")
+        || bare == "small_end_islands"
+        || bare.contains("deep_dark")
+        || bare.contains("taiga")
+    {
+        return .Cold
+    }
+    if bare.contains("desert")
+        || bare.contains("savanna")
+        || bare.contains("badlands")
+        || bare.contains("jungle")
+        || bare.contains("nether")
+        || bare.contains("mangrove")
+        || bare.contains("basalt")
+        || bare.contains("crimson")
+        || bare.contains("warped")
+        || bare.contains("soul_sand")
+        || bare.contains("warm")
+        || bare.contains("bamboo")
+    {
+        return .Warm
+    }
+    .Temperate
+}
+
+@derive(Copy, Eq, Show)
+pub struct TadpoleState {
+    pub age_ticks: i32,
+    pub bucketable: bool,
+}
+
+pub fn TadpoleState.new() -> TadpoleState {
+    TadpoleState {
+        age_ticks: 0,
+        bucketable: true,
+    }
+}
+
+/// Feeds a slimeball to a tadpole, adding 10% of the remaining ticks toward adulthood.
+pub fn tadpole_feed_slimeball(mut t: TadpoleState) -> bool {
+    if t.age_ticks >= TADPOLE_GROW_TICKS {
+        return false
+    }
+    let remaining = TADPOLE_GROW_TICKS - t.age_ticks
+    let boost = remaining / 10
+    t.age_ticks += if boost < 1 { 1 } else { boost }
+    true
+}
+
+/// Advances tadpole growth by one tick; returns `true` when it matures into a Frog.
+pub fn tadpole_tick(mut t: TadpoleState) -> bool {
+    t.age_ticks += 1
+    t.age_ticks >= TADPOLE_GROW_TICKS
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrogState {
+    pub variant: FrogVariant,
+    pub tongue_target_id: u32,
+    pub tongue_ticks: u8,
+    pub jump_cooldown: u16,
+    pub pregnant: bool,
+}
+
+pub fn FrogState.new(variant: FrogVariant) -> FrogState {
+    FrogState {
+        variant,
+        tongue_target_id: 0u32,
+        tongue_ticks: 0u8,
+        jump_cooldown: 0u16,
+        pregnant: false,
+    }
+}
+
+/// Resolves frog predation drops for tiny Slime and tiny MagmaCube (`size == 1`).
+pub fn frog_eat_prey(variant: FrogVariant, prey_kind: MobKind, prey_size: i32) -> Option<str> {
+    if prey_size != 1 {
+        return .None
+    }
+    match prey_kind {
+        .Slime => .Some("minecraft:slime_ball"),
+        .MagmaCube => match variant {
+            .Temperate => .Some("minecraft:ochre_froglight"),
+            .Warm => .Some("minecraft:pearlescent_froglight"),
+            .Cold => .Some("minecraft:verdant_froglight"),
+        },
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sniffer
+// ---------------------------------------------------------------------------
+
+pub const SNIFFER_SCENTING_TICKS: u16 = 40u16
+pub const SNIFFER_SNIFFING_TICKS: u16 = 100u16
+pub const SNIFFER_SEARCHING_TIMEOUT: u16 = 600u16
+pub const SNIFFER_DIGGING_TICKS: u16 = 120u16
+pub const SNIFFER_RISING_TICKS: u16 = 40u16
+pub const SNIFFER_DIG_COOLDOWN: u16 = 9600u16
+pub const SNIFFER_MAX_EXPLORED: u64 = 20u64
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SnifferPhase {
+    Idling
+    FeelingHappy
+    Scenting
+    Sniffing
+    Searching
+    Digging
+    Rising
+}
+
+pub struct SnifferState {
+    pub phase: SnifferPhase,
+    pub phase_ticks: u16,
+    pub dig_cooldown: u16,
+    pub target_pos: Option<xb_math.BlockPos>,
+    pub explored: Vec<xb_math.BlockPos>,
+}
+
+pub fn SnifferState.new() -> SnifferState {
+    SnifferState {
+        phase: .Idling,
+        phase_ticks: 0u16,
+        dig_cooldown: 0u16,
+        target_pos: .None,
+        explored: Vec.new(),
+    }
+}
+
+/// Vanilla `#sniffer_diggable_block` predicate.
+pub fn sniffer_is_diggable_block(name: str) -> bool {
+    let bare = amb_new26_strip_ns(name)
+    match bare {
+        "dirt"
+        | "grass_block"
+        | "podzol"
+        | "coarse_dirt"
+        | "rooted_dirt"
+        | "moss_block"
+        | "pale_moss_block"
+        | "mud"
+        | "muddy_mangrove_roots" => true,
+        _ => false,
+    }
+}
+
+priv fn amb_sniffer_record_explored(mut s: SnifferState, pos: xb_math.BlockPos) {
+    if s.explored.len() >= SNIFFER_MAX_EXPLORED {
+        // Shift left to keep the 20 most recent positions in ring order.
+        let keep = Vec.with_capacity(SNIFFER_MAX_EXPLORED)
+        for i in 1..s.explored.len() {
+            keep.push(s.explored[i])
+        }
+        s.explored = keep
+    }
+    s.explored.push(pos)
+}
+
+/// Checks if `pos` is already in the sniffer's explored memory.
+pub fn sniffer_has_explored(s: SnifferState, pos: xb_math.BlockPos) -> bool {
+    for i in 0..s.explored.len() {
+        if s.explored[i] == pos {
+            return true
+        }
+    }
+    false
+}
+
+/// Advances the sniffer state machine by one tick.
+/// Returns `.Some("minecraft:torchflower_seeds")` or `.Some("minecraft:pitcher_pod")` when digging finishes.
+pub fn sniffer_tick(
+    mut s: SnifferState,
+    can_sniff_now: bool,
+    arrived_at_target: bool,
+    dig_pos: Option<xb_math.BlockPos>,
+    ground_block: str,
+    mut rng: xb_rng.LegacyRandom,
+) -> Option<str> {
+    if s.dig_cooldown > 0u16 {
+        s.dig_cooldown -= 1u16
+    }
+
+    let dropped: Option<str> = .None
+    s.phase_ticks += 1u16
+
+    match s.phase {
+        .Idling => {
+            if can_sniff_now && s.dig_cooldown == 0u16 {
+                s.phase = .Scenting
+                s.phase_ticks = 0u16
+            }
+        }
+        .FeelingHappy => {
+            if s.phase_ticks >= 40u16 {
+                s.phase = .Idling
+                s.phase_ticks = 0u16
+            }
+        }
+        .Scenting => {
+            if s.phase_ticks >= SNIFFER_SCENTING_TICKS {
+                s.phase = .Sniffing
+                s.phase_ticks = 0u16
+            }
+        }
+        .Sniffing => {
+            if s.phase_ticks >= SNIFFER_SNIFFING_TICKS {
+                if dig_pos is .Some(p) {
+                    if sniffer_is_diggable_block(ground_block) && !sniffer_has_explored(s, p) {
+                        s.target_pos = .Some(p)
+                        s.phase = .Searching
+                        s.phase_ticks = 0u16
+                    } else {
+                        s.phase = .Idling
+                        s.phase_ticks = 0u16
+                    }
+                } else {
+                    s.phase = .Idling
+                    s.phase_ticks = 0u16
+                }
+            }
+        }
+        .Searching => {
+            if arrived_at_target {
+                s.phase = .Digging
+                s.phase_ticks = 0u16
+            } else if s.phase_ticks >= SNIFFER_SEARCHING_TIMEOUT {
+                s.target_pos = .None
+                s.phase = .Idling
+                s.phase_ticks = 0u16
+            }
+        }
+        .Digging => {
+            if s.phase_ticks >= SNIFFER_DIGGING_TICKS {
+                dropped = if rng.next_bool() {
+                    .Some("minecraft:torchflower_seeds")
+                } else {
+                    .Some("minecraft:pitcher_pod")
+                }
+                s.phase = .Rising
+                s.phase_ticks = 0u16
+            }
+        }
+        .Rising => {
+            if s.phase_ticks >= SNIFFER_RISING_TICKS {
+                if s.target_pos is .Some(p) {
+                    amb_sniffer_record_explored(mut s, p)
+                }
+                s.target_pos = .None
+                s.dig_cooldown = SNIFFER_DIG_COOLDOWN
+                s.phase = .Idling
+                s.phase_ticks = 0u16
+            }
+        }
+    }
+
+    dropped
+}
+
+// ---------------------------------------------------------------------------
+// Allay
+// ---------------------------------------------------------------------------
+
+pub const ALLAY_NOTEBLOCK_LOCK_TICKS: u16 = 600u16
+pub const ALLAY_DUP_COOLDOWN_TICKS: u16 = 6000u16
+pub const ALLAY_REGEN_INTERVAL_TICKS: u8 = 20u8
+pub const ALLAY_REGEN_AMOUNT: f32 = 2.0f32
+
+@derive(Copy, Eq, Show)
+pub struct AllayState {
+    pub noteblock_pos: Option<xb_math.BlockPos>,
+    pub jukebox_pos: Option<xb_math.BlockPos>,
+    pub owner_id: u32,
+    pub held_item_id: u32,
+    pub noteblock_ticks: u16,
+    pub dup_cooldown: u16,
+    pub held_count: u8,
+    pub regen_timer: u8,
+    pub dancing: bool,
+}
+
+pub fn AllayState.new() -> AllayState {
+    AllayState {
+        noteblock_pos: .None,
+        jukebox_pos: .None,
+        owner_id: 0u32,
+        held_item_id: 0u32,
+        noteblock_ticks: 0u16,
+        dup_cooldown: 0u16,
+        held_count: 0u8,
+        regen_timer: 0u8,
+        dancing: false,
+    }
+}
+
+/// Vanilla pickup check: allay only collects items matching its non-empty held item.
+pub fn allay_can_pickup(held_item_id: u32, ground_item_id: u32) -> bool {
+    held_item_id != 0u32 && held_item_id == ground_item_id
+}
+
+/// Locks delivery home to a recently played note block for 600 ticks (30 seconds).
+pub fn allay_hear_noteblock(mut a: AllayState, pos: xb_math.BlockPos) {
+    a.noteblock_pos = .Some(pos)
+    a.noteblock_ticks = ALLAY_NOTEBLOCK_LOCK_TICKS
+}
+
+/// Chooses delivery destination: active liked note block first, else owner position.
+pub fn allay_delivery_target(
+    a: AllayState,
+    owner_pos: Option<(f64, f64, f64)>,
+) -> Option<(f64, f64, f64)> {
+    if a.noteblock_ticks > 0u16 {
+        if a.noteblock_pos is .Some(p) {
+            return .Some((p.x.to_f64() + 0.5, p.y.to_f64() + 1.0, p.z.to_f64() + 0.5))
+        }
+    }
+    owner_pos
+}
+
+/// Attempts amethyst-shard duplication while dancing and off cooldown.
+/// Sets `dup_cooldown = 6000` on success; caller spawns the duplicate with the same cooldown.
+pub fn allay_try_duplicate(mut a: AllayState, item_name: str) -> bool {
+    if !a.dancing || a.dup_cooldown > 0u16 {
+        return false
+    }
+    if amb_new26_strip_ns(item_name) != "amethyst_shard" {
+        return false
+    }
+    a.dup_cooldown = ALLAY_DUP_COOLDOWN_TICKS
+    true
+}
+
+/// Advances allay timers; returns HP healed this tick (2.0 HP every 20 ticks).
+pub fn allay_tick(mut a: AllayState) -> f32 {
+    if a.noteblock_ticks > 0u16 {
+        a.noteblock_ticks -= 1u16
+        if a.noteblock_ticks == 0u16 {
+            a.noteblock_pos = .None
+        }
+    }
+    if a.dup_cooldown > 0u16 {
+        a.dup_cooldown -= 1u16
+    }
+    a.regen_timer += 1u8
+    if a.regen_timer >= ALLAY_REGEN_INTERVAL_TICKS {
+        a.regen_timer = 0u8
+        return ALLAY_REGEN_AMOUNT
+    }
+    0.0f32
+}
+
+// ---------------------------------------------------------------------------
+// Copper Golem (Vanilla 26.4.1)
+// ---------------------------------------------------------------------------
+
+pub const COPPER_WEATHER_MIN_TICKS: i64 = 504000
+pub const COPPER_WEATHER_MAX_TICKS: i64 = 552000
+pub const COPPER_WEATHER_WAXED: i64 = -1
+pub const COPPER_WEATHER_UNSET: i64 = -2
+pub const COPPER_GOLEM_MAX_VISITED: u64 = 10u64
+pub const COPPER_GOLEM_IDLE_COOLDOWN: u16 = 140u16
+
+pub const COPPER_POSE_IDLE: u8 = 0u8
+pub const COPPER_POSE_GETTING_ITEM: u8 = 1u8
+pub const COPPER_POSE_GETTING_NO_ITEM: u8 = 2u8
+pub const COPPER_POSE_DROPPING_ITEM: u8 = 3u8
+pub const COPPER_POSE_DROPPING_NO_ITEM: u8 = 4u8
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CopperOxidation {
+    Unaffected
+    Exposed
+    Weathered
+    Oxidized
+}
+
+pub fn CopperOxidation.to_u8(ox: CopperOxidation) -> u8 {
+    match ox {
+        .Unaffected => 0u8,
+        .Exposed => 1u8,
+        .Weathered => 2u8,
+        .Oxidized => 3u8,
+    }
+}
+
+pub fn CopperOxidation.next(ox: CopperOxidation) -> CopperOxidation {
+    match ox {
+        .Unaffected => .Exposed,
+        .Exposed => .Weathered,
+        .Weathered => .Oxidized,
+        .Oxidized => .Oxidized,
+    }
+}
+
+pub fn CopperOxidation.prev(ox: CopperOxidation) -> CopperOxidation {
+    match ox {
+        .Unaffected => .Unaffected,
+        .Exposed => .Unaffected,
+        .Weathered => .Exposed,
+        .Oxidized => .Weathered,
+    }
+}
+
+pub struct CopperGolemState {
+    pub oxidation: CopperOxidation,
+    pub waxed: bool,
+    /// Oxidation deadline tick; `-1` when waxed, `-2` when unset.
+    pub next_weather_tick: i64,
+    pub carrying_item_id: u32,
+    pub carrying_count: u8,
+    pub transport_cooldown: u16,
+    pub state_pose: u8,
+    pub visited_chests: Vec<xb_math.BlockPos>,
+}
+
+pub fn CopperGolemState.new() -> CopperGolemState {
+    CopperGolemState {
+        oxidation: .Unaffected,
+        waxed: false,
+        next_weather_tick: COPPER_WEATHER_UNSET,
+        carrying_item_id: 0u32,
+        carrying_count: 0u8,
+        transport_cooldown: 0u16,
+        state_pose: COPPER_POSE_IDLE,
+        visited_chests: Vec.new(),
+    }
+}
+
+/// True for any vanilla copper chest variant (unwaxed or waxed, any oxidation stage).
+pub fn copper_golem_is_copper_chest(name: str) -> bool {
+    let bare = amb_new26_strip_ns(name)
+    match bare {
+        "copper_chest"
+        | "exposed_copper_chest"
+        | "weathered_copper_chest"
+        | "oxidized_copper_chest"
+        | "waxed_copper_chest"
+        | "waxed_exposed_copper_chest"
+        | "waxed_weathered_copper_chest"
+        | "waxed_oxidized_copper_chest" => true,
+        _ => false,
+    }
+}
+
+/// True for destination chests a copper golem can sort into.
+pub fn copper_golem_is_dest_chest(name: str) -> bool {
+    let bare = amb_new26_strip_ns(name)
+    bare == "chest" || bare == "trapped_chest"
+}
+
+/// Vanilla deposit rule: empty chest OR chest containing matching item with free space.
+pub fn copper_golem_can_deposit_into_chest(
+    chest_empty: bool,
+    chest_has_matching_item: bool,
+    chest_has_space: bool,
+) -> bool {
+    chest_empty || (chest_has_matching_item && chest_has_space)
+}
+
+/// Applies honeycomb wax to a copper golem. Returns `false` if already waxed.
+pub fn copper_golem_wax(mut g: CopperGolemState) -> bool {
+    if g.waxed {
+        return false
+    }
+    g.waxed = true
+    g.next_weather_tick = COPPER_WEATHER_WAXED
+    true
+}
+
+/// Scrapes a copper golem with an axe: unwaxes if waxed, otherwise steps oxidation back by 1.
+pub fn copper_golem_scrape(mut g: CopperGolemState) -> bool {
+    if g.waxed {
+        g.waxed = false
+        g.next_weather_tick = COPPER_WEATHER_UNSET
+        return true
+    }
+    if g.oxidation == .Unaffected {
+        return false
+    }
+    g.oxidation = g.oxidation.prev()
+    g.next_weather_tick = COPPER_WEATHER_UNSET
+    true
+}
+
+/// Records a visited chest, resetting visited history and starting cooldown after 10 chests.
+pub fn copper_golem_record_visited(mut g: CopperGolemState, pos: xb_math.BlockPos) -> bool {
+    for i in 0..g.visited_chests.len() {
+        if g.visited_chests[i] == pos {
+            return false
+        }
+    }
+    g.visited_chests.push(pos)
+    if g.visited_chests.len() >= COPPER_GOLEM_MAX_VISITED {
+        g.visited_chests.clear()
+        g.transport_cooldown = COPPER_GOLEM_IDLE_COOLDOWN
+        return true
+    }
+    false
+}
+
+/// Outcome of a copper golem weathering tick.
+@derive(Copy, Eq, Show)
+pub enum CopperOxidationResult {
+    NoChange
+    OxidizedTo(CopperOxidation)
+    FreezeIntoStatue
+}
+
+/// Advances copper golem weathering: Unaffected -> Exposed -> Weathered -> Oxidized -> Statue.
+pub fn copper_golem_tick_oxidation(
+    mut g: CopperGolemState,
+    game_time: i64,
+    mut rng: xb_rng.LegacyRandom,
+) -> CopperOxidationResult {
+    if g.waxed || g.next_weather_tick == COPPER_WEATHER_WAXED {
+        return .NoChange
+    }
+    if g.next_weather_tick == COPPER_WEATHER_UNSET {
+        let span = (COPPER_WEATHER_MAX_TICKS - COPPER_WEATHER_MIN_TICKS + 1).to_i32()
+        g.next_weather_tick = game_time + COPPER_WEATHER_MIN_TICKS + rng.next_int_bounded(span).to_i64()
+        return .NoChange
+    }
+    if game_time < g.next_weather_tick {
+        return .NoChange
+    }
+    if g.oxidation == .Oxidized {
+        return .FreezeIntoStatue
+    }
+    g.oxidation = g.oxidation.next()
+    let span = (COPPER_WEATHER_MAX_TICKS - COPPER_WEATHER_MIN_TICKS + 1).to_i32()
+    g.next_weather_tick = game_time + COPPER_WEATHER_MIN_TICKS + rng.next_int_bounded(span).to_i64()
+    .OxidizedTo(g.oxidation)
+}

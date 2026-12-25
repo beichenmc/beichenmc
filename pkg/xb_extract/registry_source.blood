@@ -1,0 +1,828 @@
+/// Embedded Java 25 registry extractor source (`XbRegistries.java`).
+///
+/// Provides `registry_source() -> str`, returning a self-contained helper class
+/// compiled against the verified unbundled Minecraft 26.4.1 server JAR and its
+/// bundled libraries. Introspection logic is independently consolidated from
+/// the MIT-licensed first-party BeichenMC extractor helpers
+/// (`tools/extractor/Extractor.java`, `tools/extractor/VanillaBootstrap.java`,
+/// and `tools/extractor/RequiresCorrectToolDump.java`). It requires no source
+/// checkout, no Rust toolchain, no decompiled code, and no embedded Mojang data
+/// at runtime.
+namespace xb_extract
+
+priv const XB_REGISTRIES_JAVA: str = """
+// Self-contained Java 25 registry and metadata extractor for XBeichen.
+//
+// Attribution: Introspection and bootstrap pipeline follow the MIT-licensed
+// first-party BeichenMC helpers:
+//   - tools/extractor/Extractor.java
+//   - tools/extractor/VanillaBootstrap.java
+//   - tools/extractor/RequiresCorrectToolDump.java
+//
+// Compile as XbRegistries.java against the verified unbundled Minecraft 26.4.1
+// server JAR and its bundled library JARs only:
+//   javac -proc:none -nowarn -d <classesDir> -cp <serverAndLibs> XbRegistries.java
+// Invoke from a temporary working directory with the sole absolute output root:
+//   java -Xmx2g -Duser.timezone=UTC -cp <serverAndLibs>:<classesDir> XbRegistries <ABSOLUTE_OUT_ROOT>
+//
+// Outputs under <ABSOLUTE_OUT_ROOT>:
+//   meta.json
+//   data/meta.json
+//   data/blocks.json
+//   data/items.json
+//   data/entities.json
+//   data/entity_data.json
+//   data/entity_events.json
+//   data/synced_registries.json
+//   data/tags.json
+//   loot/requires_correct_tool.txt
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.mojang.serialization.DynamicOps;
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
+import java.lang.reflect.WildcardType;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TimeZone;
+import java.util.TreeMap;
+import java.util.stream.Stream;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderLookup;
+import net.minecraft.core.HolderSet;
+import net.minecraft.core.LayeredRegistryAccess;
+import net.minecraft.core.Registry;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.RegistrySynchronization;
+import net.minecraft.core.component.DataComponentInitializers;
+import net.minecraft.core.component.DataComponentMap;
+import net.minecraft.core.component.DataComponentPatch;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.nbt.Tag;
+import net.minecraft.network.syncher.EntityDataAccessor;
+import net.minecraft.network.syncher.EntityDataSerializer;
+import net.minecraft.network.syncher.EntityDataSerializers;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.RegistryDataLoader;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.server.RegistryLayer;
+import net.minecraft.server.packs.PackResources;
+import net.minecraft.server.packs.PackType;
+import net.minecraft.server.packs.VanillaPackResources;
+import net.minecraft.server.packs.repository.ServerPacksSource;
+import net.minecraft.server.packs.resources.CloseableResourceManager;
+import net.minecraft.server.packs.resources.MultiPackResourceManager;
+import net.minecraft.server.packs.resources.ResourceManager;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.FluidTags;
+import net.minecraft.tags.TagLoader;
+import net.minecraft.util.Util;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.flag.FeatureFlags;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.EntityBlock;
+import net.minecraft.world.level.block.SupportType;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.pathfinder.PathComputationType;
+import net.minecraft.world.level.storage.loot.LootDataType;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.CollisionContext;
+import net.minecraft.world.phys.shapes.VoxelShape;
+
+public class XbRegistries {
+   private static final Gson GSON = new Gson();
+   private static Field factoryField;
+
+   private record BootstrapContext(
+      LayeredRegistryAccess<RegistryLayer> layers,
+      PackResources vanillaPack,
+      CloseableResourceManager resources
+   ) {}
+
+   private record ShapeKey(List<List<Double>> aabbs) {}
+
+   public static void main(String[] args) throws Exception {
+      if (args.length != 1) {
+         throw new IllegalArgumentException("Expected sole argument: <absolute_out_root>");
+      }
+      Path outRoot = Path.of(args[0]);
+      if (!outRoot.isAbsolute()) {
+         throw new IllegalArgumentException("Output root must be an absolute path: " + args[0]);
+      }
+      TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+      Locale.setDefault(Locale.ROOT);
+
+      outRoot = outRoot.normalize();
+      Path dataDir = outRoot.resolve("data");
+      Path lootDir = outRoot.resolve("loot");
+      Files.createDirectories(outRoot);
+      Files.createDirectories(dataDir);
+      Files.createDirectories(lootDir);
+
+      BootstrapContext context = bootstrapRegistries();
+      try {
+         dumpMeta(dataDir, outRoot, context.vanillaPack());
+         dumpBlocks(dataDir);
+         dumpItems(dataDir, context.layers());
+         dumpEntities(dataDir);
+         dumpEntityData(dataDir);
+         dumpEntityEvents(dataDir);
+         dumpSyncedRegistries(dataDir, context.layers());
+         dumpTags(dataDir, context.layers());
+         dumpRequiresCorrectTool(lootDir);
+      } finally {
+         Util.shutdownExecutors();
+      }
+      Bootstrap.realStdoutPrintln("XbRegistries done -> " + outRoot);
+   }
+
+   // ---------------------------------------------------------------- bootstrap
+
+   // Reproduces the server registry and tag load pipeline (static tags, world,
+   // dimensions, and loot reloadable registries, plus data component defaults)
+   // so every emitted file matches what a live server holds.
+   private static BootstrapContext bootstrapRegistries() {
+      SharedConstants.tryDetectVersion();
+      Bootstrap.bootStrap();
+
+      VanillaPackResources vanillaPack = ServerPacksSource.createVanillaPackSource();
+      PackResources fullResources = vanillaPack.fullResources();
+      CloseableResourceManager resources = new MultiPackResourceManager(
+         PackType.SERVER_DATA, List.of(fullResources)
+      );
+      LayeredRegistryAccess<RegistryLayer> layers = RegistryLayer.createRegistryAccess();
+      List<Registry.PendingTags<?>> staticLayerTags = TagLoader.loadTagsForExistingRegistries(
+         resources, layers.getLayer(RegistryLayer.STATIC)
+      );
+
+      RegistryAccess.Frozen worldLoadContext = layers.getAccessForLoading(RegistryLayer.WORLD);
+      List<HolderLookup.RegistryLookup<?>> worldContext = TagLoader.buildUpdatedLookups(
+         worldLoadContext, staticLayerTags
+      );
+      RegistryAccess.Frozen world = RegistryDataLoader
+         .load((ResourceManager) resources, worldContext, RegistryDataLoader.WORLD_REGISTRIES, Util.backgroundExecutor())
+         .join();
+
+      List<HolderLookup.RegistryLookup<?>> dimensionContext = Stream
+         .concat(worldContext.stream(), world.listRegistries())
+         .toList();
+      RegistryAccess.Frozen dimensions = RegistryDataLoader
+         .load((ResourceManager) resources, dimensionContext, RegistryDataLoader.DIMENSION_REGISTRIES, Util.backgroundExecutor())
+         .join();
+      LayeredRegistryAccess<RegistryLayer> full = layers.replaceFrom(RegistryLayer.WORLD, world, dimensions);
+
+      List<HolderLookup.RegistryLookup<?>> reloadContextWithTags = TagLoader.buildUpdatedLookups(
+         full.getAccessForLoading(RegistryLayer.RELOADABLE), staticLayerTags
+      );
+      RegistryAccess.Frozen reloadable = RegistryDataLoader
+         .load((ResourceManager) resources, reloadContextWithTags, lootRegistries(), Util.backgroundExecutor())
+         .join();
+      LayeredRegistryAccess<RegistryLayer> fullLayers = full.replaceFrom(RegistryLayer.RELOADABLE, reloadable);
+
+      HolderLookup.Provider lookupWithUpdatedTags = HolderLookup.Provider.create(
+         Stream.concat(reloadContextWithTags.stream(), fullLayers.getLayer(RegistryLayer.RELOADABLE).listRegistries())
+      );
+      List<DataComponentInitializers.PendingComponents<?>> pendingComponents = BuiltInRegistries.DATA_COMPONENT_INITIALIZERS
+         .build(lookupWithUpdatedTags);
+      staticLayerTags.forEach(Registry.PendingTags::apply);
+      pendingComponents.forEach(DataComponentInitializers.PendingComponents::apply);
+      return new BootstrapContext(fullLayers, fullResources, resources);
+   }
+
+   // Reloadable registries restricted to loot data tables so cross-registry
+   // references resolve in server order without loading recipes or advancements.
+   private static List<RegistryDataLoader.RegistryData<?>> lootRegistries() {
+      Set<ResourceKey<? extends Registry<?>>> keys = new HashSet<>();
+      LootDataType.values().forEach(type -> keys.add(type.registryKey()));
+      return RegistryDataLoader.RELOADABLE_REGISTRIES.stream()
+         .filter(data -> keys.contains(data.key()))
+         .toList();
+   }
+
+   // ---------------------------------------------------------------- meta
+
+   private static void dumpMeta(Path dataDir, Path outRoot, PackResources vanillaPack) throws IOException {
+      JsonObject meta = new JsonObject();
+      var version = SharedConstants.getCurrentVersion();
+      meta.addProperty("name", version.name());
+      meta.addProperty("id", version.id());
+      meta.addProperty("world_version", version.dataVersion().version());
+      meta.addProperty("series", version.dataVersion().series());
+      meta.addProperty("stable", version.stable());
+      meta.addProperty("build_time", version.buildTime().toString());
+      meta.addProperty("protocol_version", version.protocolVersion());
+      JsonObject pack = new JsonObject();
+      pack.addProperty("resource", version.packVersion(PackType.CLIENT_RESOURCES).toString());
+      pack.addProperty("data", version.packVersion(PackType.SERVER_DATA).toString());
+      meta.add("pack_version", pack);
+      JsonArray known = new JsonArray();
+      vanillaPack.knownPackInfo().ifPresent(kp -> {
+         JsonObject o = new JsonObject();
+         o.addProperty("namespace", kp.namespace());
+         o.addProperty("id", kp.id());
+         o.addProperty("version", kp.version());
+         known.add(o);
+      });
+      meta.add("known_packs", known);
+      String json = GSON.toJson(meta);
+      writeUtf8(dataDir.resolve("meta.json"), json);
+      writeUtf8(outRoot.resolve("meta.json"), json);
+   }
+
+   // ---------------------------------------------------------------- blocks
+
+   private static void dumpBlocks(Path dataDir) throws IOException {
+      JsonObject root = new JsonObject();
+      JsonArray blocks = new JsonArray();
+      JsonArray states = new JsonArray();
+      List<ShapeKey> shapes = new ArrayList<>();
+      Map<ShapeKey, Integer> shapeIndex = new HashMap<>();
+
+      for (Block block : BuiltInRegistries.BLOCK) {
+         JsonObject bj = new JsonObject();
+         String name = BuiltInRegistries.BLOCK.getKey(block).toString();
+         bj.addProperty("name", name);
+         bj.addProperty("id", BuiltInRegistries.BLOCK.getId(block));
+         Item asItem = Item.BY_BLOCK.get(block);
+         if (asItem != null) {
+            bj.addProperty("item", BuiltInRegistries.ITEM.getKey(asItem).toString());
+         }
+         bj.addProperty("friction", block.getFriction());
+         bj.addProperty("speed_factor", block.getSpeedFactor());
+         bj.addProperty("jump_factor", block.getJumpFactor());
+         bj.addProperty("explosion_resistance", block.getExplosionResistance());
+         bj.addProperty("bounce_restitution", block.getBounceRestitution());
+
+         List<Property<?>> props = new ArrayList<>(block.getStateDefinition().getProperties());
+         JsonArray pks = new JsonArray();
+         JsonArray pvs = new JsonArray();
+         for (Property<?> p : props) {
+            pks.add(p.getName());
+            JsonArray vals = new JsonArray();
+            addPropertyValues(p, vals);
+            pvs.add(vals);
+         }
+         bj.add("property_keys", pks);
+         bj.add("property_values", pvs);
+
+         int[] stateIds = block.getStateDefinition().getPossibleStates().stream()
+            .mapToInt(Block::getId)
+            .sorted()
+            .toArray();
+         if (stateIds.length == 0) {
+            throw new IllegalStateException("block has no possible states: " + name);
+         }
+         bj.addProperty("state_min", stateIds[0]);
+         bj.addProperty("state_max", stateIds[stateIds.length - 1]);
+         bj.addProperty("default_state", Block.getId(block.defaultBlockState()));
+         bj.addProperty("class", block.getClass().getName());
+         bj.addProperty("has_block_entity", block instanceof EntityBlock);
+         if (block instanceof EntityBlock eb) {
+            BlockEntity be = eb.newBlockEntity(BlockPos.ZERO, block.defaultBlockState());
+            if (be != null) {
+               Identifier beType = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(be.getType());
+               if (beType != null) {
+                  bj.addProperty("block_entity_type", beType.toString());
+               }
+            }
+         }
+         blocks.add(bj);
+      }
+
+      // Positional state rows; state_fields must precede states for xb_data.
+      String[] stateFields = {
+         "props", "destroy_speed", "explosion_resistance", "light", "light_damp", "sky_down",
+         "occludes", "solid", "solid_render", "light_shape", "blocks_motion", "random_tick",
+         "air", "replaceable", "liquid", "ignited_lava", "terrain_particles", "push",
+         "instrument", "map_color", "map_color_id", "emissive", "redstone_conductor",
+         "suffocating", "view_blocking", "offset", "sturdy", "sturdy_center", "sturdy_rigid",
+         "full_collision", "collision_faces", "pf_land", "pf_water", "sound",
+         "fluid", "shape", "collision", "occlusion"
+      };
+      JsonArray fieldsJson = new JsonArray();
+      for (String f : stateFields) {
+         fieldsJson.add(f);
+      }
+      root.add("state_fields", fieldsJson);
+
+      CollisionContext emptyContext = CollisionContext.empty();
+      for (int id = 0; id < Block.BLOCK_STATE_REGISTRY.size(); id++) {
+         BlockState state = Block.BLOCK_STATE_REGISTRY.byId(id);
+         if (state == null) {
+            throw new IllegalStateException("missing block state for palette id " + id);
+         }
+         JsonArray sj = new JsonArray();
+         JsonArray pvals = new JsonArray();
+         for (Property<?> p : state.getBlock().getStateDefinition().getProperties()) {
+            pvals.add(propertyValueName(state, p));
+         }
+         sj.add(pvals);
+         sj.add(state.getDestroySpeed(EmptyBlockGetter.INSTANCE, BlockPos.ZERO));
+         sj.add(state.getBlock().getExplosionResistance());
+         sj.add(state.getLightEmission());
+         sj.add(state.getLightDampening());
+         sj.add(state.propagatesSkylightDown());
+         sj.add(state.canOcclude());
+         sj.add(state.isSolid());
+         sj.add(state.isSolidRender());
+         sj.add(state.useShapeForLightOcclusion());
+         sj.add(state.is(BlockTags.BLOCKS_MOTION));
+         sj.add(state.isRandomlyTicking());
+         sj.add(state.isAir());
+         sj.add(state.canBeReplaced());
+         sj.add(state.liquid());
+         sj.add(state.ignitedByLava());
+         sj.add(state.shouldSpawnTerrainParticles());
+         sj.add(state.getPistonPushReaction().ordinal());
+         sj.add(state.instrument().getSerializedName());
+         var mapColor = state.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+         sj.add(mapColor.col);
+         sj.add(mapColor.id);
+         sj.add(state.emissiveRendering());
+         sj.add(state.isRedstoneConductor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO));
+         sj.add(state.isSuffocating(EmptyBlockGetter.INSTANCE, BlockPos.ZERO));
+         boolean fullCollision = state.isCollisionShapeFullBlock(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+         sj.add(state.is(BlockTags.CAUSES_SUFFOCATION) && fullCollision);
+         sj.add(state.hasOffsetFunction());
+
+         int sturdy = 0;
+         for (Direction d : Direction.values()) {
+            if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, d, SupportType.FULL)) {
+               sturdy |= 1 << d.ordinal();
+            }
+         }
+         sj.add(sturdy);
+
+         int sturdyCenter = 0;
+         for (Direction d : Direction.values()) {
+            if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, d, SupportType.CENTER)) {
+               sturdyCenter |= 1 << d.ordinal();
+            }
+         }
+         sj.add(sturdyCenter);
+
+         int sturdyRigid = 0;
+         for (Direction d : Direction.values()) {
+            if (state.isFaceSturdy(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, d, SupportType.RIGID)) {
+               sturdyRigid |= 1 << d.ordinal();
+            }
+         }
+         sj.add(sturdyRigid);
+
+         sj.add(fullCollision);
+
+         VoxelShape faceCollisionShape = state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO);
+         int collisionFaces = 0;
+         for (Direction d : Direction.values()) {
+            if (!faceCollisionShape.getFaceShape(d).isEmpty()) {
+               collisionFaces |= 1 << d.ordinal();
+            }
+         }
+         sj.add(collisionFaces);
+
+         sj.add(state.isPathfindable(PathComputationType.LAND));
+         sj.add(state.isPathfindable(PathComputationType.WATER));
+
+         String soundName = state.getSounds()
+            .map(key -> key.identifier().getPath())
+            .orElse("empty");
+         sj.add(soundName);
+
+         FluidState fs = state.getFluidState();
+         if (fs.isEmpty()) {
+            sj.add("minecraft:empty");
+         } else {
+            JsonArray fj = new JsonArray();
+            fj.add(BuiltInRegistries.FLUID.getKey(fs.getType()).toString());
+            fj.add(fs.getAmount());
+            fj.add(fs.isSource());
+            fj.add(fs.isFalling());
+            fj.add(fs.isRandomlyTicking());
+            fj.add(fs.is(FluidTags.WATER));
+            sj.add(fj);
+         }
+
+         sj.add(dedupe(shapes, shapeIndex, state.getShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, emptyContext)));
+         sj.add(dedupe(shapes, shapeIndex, state.getCollisionShape(EmptyBlockGetter.INSTANCE, BlockPos.ZERO, emptyContext)));
+         sj.add(dedupe(shapes, shapeIndex, state.getOcclusionShape()));
+         states.add(sj);
+      }
+
+      JsonArray shapeArr = new JsonArray();
+      for (ShapeKey sk : shapes) {
+         JsonArray boxes = new JsonArray();
+         for (List<Double> aabb : sk.aabbs()) {
+            JsonArray box = new JsonArray();
+            for (double v : aabb) {
+               box.add(v);
+            }
+            boxes.add(box);
+         }
+         shapeArr.add(boxes);
+      }
+      root.add("shapes", shapeArr);
+      root.add("blocks", blocks);
+      root.add("states", states);
+      writeJson(dataDir.resolve("blocks.json"), root);
+   }
+
+   private static <T extends Comparable<T>> void addPropertyValues(Property<T> property, JsonArray out) {
+      for (T value : property.getPossibleValues()) {
+         out.add(property.getName(value));
+      }
+   }
+
+   private static <T extends Comparable<T>> String propertyValueName(BlockState state, Property<T> property) {
+      return property.getName(state.getValue(property));
+   }
+
+   private static int dedupe(List<ShapeKey> shapes, Map<ShapeKey, Integer> index, VoxelShape shape) {
+      List<List<Double>> boxes = new ArrayList<>();
+      for (AABB aabb : shape.toAabbs()) {
+         boxes.add(List.of(aabb.minX, aabb.minY, aabb.minZ, aabb.maxX, aabb.maxY, aabb.maxZ));
+      }
+      ShapeKey key = new ShapeKey(boxes);
+      Integer existing = index.get(key);
+      if (existing != null) {
+         return existing;
+      }
+      int id = shapes.size();
+      shapes.add(key);
+      index.put(key, id);
+      return id;
+   }
+
+   // ---------------------------------------------------------------- items
+
+   private static void dumpItems(Path dataDir, LayeredRegistryAccess<RegistryLayer> layers) throws IOException {
+      DynamicOps<Tag> nbtOps = layers.compositeAccess().createSerializationContext(NbtOps.INSTANCE);
+      JsonArray items = new JsonArray();
+      for (Item item : BuiltInRegistries.ITEM) {
+         JsonObject ij = new JsonObject();
+         ij.addProperty("id", BuiltInRegistries.ITEM.getId(item));
+         ij.addProperty("name", BuiltInRegistries.ITEM.getKey(item).toString());
+         ij.addProperty("class", item.getClass().getName());
+         ij.addProperty("max_stack_size", item.getDefaultMaxStackSize());
+         DataComponentMap components = item.components();
+         if (!components.isEmpty()) {
+            DataComponentPatch patch = DataComponentPatch.builder().set(components).build();
+            Tag tag = DataComponentPatch.CODEC.encodeStart(nbtOps, patch)
+               .getOrThrow(err -> new IllegalStateException("components for " + item + ": " + err));
+            ij.addProperty("components", tag.toString());
+         }
+         items.add(ij);
+      }
+      JsonObject root = new JsonObject();
+      root.add("items", items);
+      writeJson(dataDir.resolve("items.json"), root);
+   }
+
+   // ---------------------------------------------------------------- entities
+
+   private static void dumpEntities(Path dataDir) throws IOException {
+      JsonArray entities = new JsonArray();
+      for (EntityType<?> type : BuiltInRegistries.ENTITY_TYPE) {
+         JsonObject ej = new JsonObject();
+         var dims = type.getDimensions();
+         ej.addProperty("id", BuiltInRegistries.ENTITY_TYPE.getId(type));
+         ej.addProperty("name", BuiltInRegistries.ENTITY_TYPE.getKey(type).toString());
+         ej.addProperty("width", dims.width());
+         ej.addProperty("height", dims.height());
+         ej.addProperty("eye_height", dims.eyeHeight());
+         ej.addProperty("category", type.getCategory().name().toLowerCase(Locale.ROOT));
+         ej.addProperty("client_tracking_range", type.clientTrackingRange());
+         ej.addProperty("update_interval", type.updateInterval());
+         ej.addProperty("can_summon", type.canSummon());
+         ej.addProperty("can_serialize", type.canSerialize());
+         ej.addProperty("fire_immune", type.fireImmune());
+         ej.addProperty("can_spawn_far_from_player", type.canSpawnFarFromPlayer());
+         ej.addProperty("peaceful", type.isAllowedInPeaceful());
+         ej.addProperty("track_deltas", type.trackDeltas());
+         ej.addProperty("vanilla_features", type.requiredFeatures().isSubsetOf(FeatureFlags.VANILLA_SET));
+         type.getDefaultLootTable().ifPresent(t -> ej.addProperty("loot_table", t.identifier().toString()));
+         entities.add(ej);
+      }
+      JsonObject root = new JsonObject();
+      root.add("entities", entities);
+      writeJson(dataDir.resolve("entities.json"), root);
+   }
+
+   // ------------------------------------------------------- entity metadata
+
+   private static Field findFactoryField() {
+      for (Field f : EntityType.class.getDeclaredFields()) {
+         if (EntityType.EntityFactory.class.isAssignableFrom(f.getType())) {
+            f.setAccessible(true);
+            return f;
+         }
+      }
+      throw new IllegalStateException("EntityType.EntityFactory field not found");
+   }
+
+   private static Field entityFactoryField() {
+      if (factoryField == null) {
+         factoryField = findFactoryField();
+      }
+      return factoryField;
+   }
+
+   private static void dumpEntityData(Path dataDir) throws Exception {
+      JsonObject root = new JsonObject();
+
+      JsonObject serializers = new JsonObject();
+      for (Map.Entry<String, Integer> e : serializerWireIds().entrySet()) {
+         serializers.addProperty(e.getKey(), e.getValue());
+      }
+      root.add("serializers", serializers);
+
+      List<Class<?>> holderClasses = entityTypeConstantClasses();
+      JsonObject types = new JsonObject();
+      Map<String, JsonArray> accessorsByClass = new TreeMap<>();
+      for (EntityType<?> type : BuiltInRegistries.ENTITY_TYPE) {
+         Class<?> leaf = entityClassOf(type, holderClasses);
+         List<Class<?>> chain = new ArrayList<>();
+         for (Class<?> c = leaf; c != null && c != Object.class; c = c.getSuperclass()) {
+            chain.add(0, c);
+         }
+         JsonArray chainJson = new JsonArray();
+         for (Class<?> c : chain) {
+            chainJson.add(c.getName());
+            accessorsByClass.computeIfAbsent(c.getName(), k -> collectAccessors(c));
+         }
+         types.add(BuiltInRegistries.ENTITY_TYPE.getKey(type).getPath(), chainJson);
+      }
+      root.add("types", types);
+      JsonObject accessors = new JsonObject();
+      accessorsByClass.forEach(accessors::add);
+      root.add("accessors", accessors);
+      writeJson(dataDir.resolve("entity_data.json"), root);
+   }
+
+   private static Map<String, Integer> serializerWireIds() throws IllegalAccessException {
+      Map<String, Integer> out = new TreeMap<>();
+      for (Field f : EntityDataSerializers.class.getDeclaredFields()) {
+         if (Modifier.isStatic(f.getModifiers()) && EntityDataSerializer.class.isAssignableFrom(f.getType())) {
+            EntityDataSerializer<?> ser = (EntityDataSerializer<?>) f.get(null);
+            if (ser != null) {
+               out.put(f.getName(), EntityDataSerializers.getSerializedId(ser));
+            }
+         }
+      }
+      return out;
+   }
+
+   private static JsonArray collectAccessors(Class<?> cls) {
+      List<Field> fields = new ArrayList<>();
+      for (Field f : cls.getDeclaredFields()) {
+         if (Modifier.isStatic(f.getModifiers())
+            && Modifier.isFinal(f.getModifiers())
+            && f.getType() == EntityDataAccessor.class) {
+            fields.add(f);
+         }
+      }
+      fields.sort(Comparator.comparingInt(f -> readAccessor(f).id()));
+      JsonArray out = new JsonArray();
+      for (Field f : fields) {
+         EntityDataAccessor<?> acc = readAccessor(f);
+         JsonObject o = new JsonObject();
+         o.addProperty("class", cls.getName());
+         o.addProperty("field", f.getName());
+         o.addProperty("id", acc.id());
+         o.addProperty("serializer", EntityDataSerializers.getSerializedId(acc.serializer()));
+         out.add(o);
+      }
+      return out;
+   }
+
+   private static EntityDataAccessor<?> readAccessor(Field f) {
+      try {
+         f.setAccessible(true);
+         return (EntityDataAccessor<?>) f.get(null);
+      } catch (IllegalAccessException e) {
+         throw new IllegalStateException(f.toString(), e);
+      }
+   }
+
+   @SuppressWarnings({"unchecked", "rawtypes"})
+   private static Class<?> entityClassOf(EntityType<?> type, List<Class<?>> holderClasses) {
+      Class<?> runtime = null;
+      try {
+         Entity e = ((EntityType.EntityFactory) entityFactoryField().get(type)).create(type, null);
+         if (e != null) {
+            runtime = e.getClass();
+         }
+      } catch (Throwable ignored) {
+         // Some factories reject a null level or never construct; fall back to generic signature.
+      }
+      Class<?> declared = declaredEntityClass(type, holderClasses);
+      if (runtime != null && declared != null && runtime != declared) {
+         Bootstrap.realStdoutPrintln(
+            "WARNING: " + BuiltInRegistries.ENTITY_TYPE.getKey(type)
+               + " constant is EntityType<" + declared.getName()
+               + "> but its factory builds " + runtime.getName()
+               + " - using the factory class"
+         );
+      }
+      if (runtime != null) {
+         return runtime;
+      }
+      if (declared != null) {
+         return declared;
+      }
+      throw new IllegalStateException("cannot resolve entity class for " + BuiltInRegistries.ENTITY_TYPE.getKey(type));
+   }
+
+   private static List<Class<?>> entityTypeConstantClasses() {
+      List<Class<?>> out = new ArrayList<>();
+      out.add(EntityType.class);
+      try {
+         out.add(Class.forName("net.minecraft.world.entity.EntityTypes"));
+      } catch (ClassNotFoundException ignored) {
+         // Older layouts keep constants directly on EntityType.
+      }
+      return out;
+   }
+
+   private static Class<?> declaredEntityClass(EntityType<?> type, List<Class<?>> holderClasses) {
+      for (Class<?> holder : holderClasses) {
+         for (Field f : holder.getDeclaredFields()) {
+            if (!Modifier.isStatic(f.getModifiers()) || !EntityType.class.isAssignableFrom(f.getType())) {
+               continue;
+            }
+            try {
+               if (f.get(null) == type) {
+                  Type gt = f.getGenericType();
+                  if (gt instanceof ParameterizedType pt && pt.getActualTypeArguments().length == 1) {
+                     return classOf(pt.getActualTypeArguments()[0]);
+                  }
+               }
+            } catch (IllegalAccessException ignored) {
+               // Skip inaccessible fields.
+            }
+         }
+      }
+      return null;
+   }
+
+   private static Class<?> classOf(Type t) {
+      if (t instanceof Class<?> c) {
+         return c;
+      }
+      if (t instanceof ParameterizedType pt) {
+         return classOf(pt.getRawType());
+      }
+      if (t instanceof WildcardType wt && wt.getUpperBounds().length > 0) {
+         return classOf(wt.getUpperBounds()[0]);
+      }
+      return null;
+   }
+
+   private static void dumpEntityEvents(Path dataDir) throws IOException {
+      JsonObject root = new JsonObject();
+      try {
+         Class<?> cls = Class.forName("net.minecraft.world.entity.EntityEvent");
+         List<Field> fields = new ArrayList<>();
+         for (Field f : cls.getDeclaredFields()) {
+            if (Modifier.isStatic(f.getModifiers())
+               && Modifier.isFinal(f.getModifiers())
+               && f.getType() == byte.class) {
+               fields.add(f);
+            }
+         }
+         fields.sort(Comparator.comparingInt(XbRegistries::readByteField));
+         for (Field f : fields) {
+            root.addProperty(f.getName(), readByteField(f));
+         }
+      } catch (ClassNotFoundException e) {
+         Bootstrap.realStdoutPrintln("WARNING: net.minecraft.world.entity.EntityEvent absent - entity_events.json empty");
+      }
+      writeJson(dataDir.resolve("entity_events.json"), root);
+   }
+
+   private static int readByteField(Field f) {
+      try {
+         f.setAccessible(true);
+         return (int) f.getByte(null);
+      } catch (IllegalAccessException e) {
+         throw new IllegalStateException(f.toString(), e);
+      }
+   }
+
+   // ------------------------------------------------------- synced registries
+
+   private static void dumpSyncedRegistries(Path dataDir, LayeredRegistryAccess<RegistryLayer> layers) throws IOException {
+      // No negotiated known packs, so every entry carries its encoded SNBT payload.
+      DynamicOps<Tag> ops = layers.compositeAccess().createSerializationContext(NbtOps.INSTANCE);
+      RegistryAccess registries = layers.getAccessFrom(RegistryLayer.WORLD);
+      JsonObject root = new JsonObject();
+      List<JsonObject> serialized = new ArrayList<>();
+      RegistrySynchronization.packRegistries(ops, registries, Set.of(), (key, entries) -> {
+         JsonObject rj = new JsonObject();
+         rj.addProperty("name", key.identifier().toString());
+         JsonArray arr = new JsonArray();
+         for (RegistrySynchronization.PackedRegistryEntry e : entries) {
+            JsonObject ej = new JsonObject();
+            ej.addProperty("name", e.id().toString());
+            ej.addProperty("data", e.data().map(Tag::toString).orElse(""));
+            arr.add(ej);
+         }
+         rj.add("entries", arr);
+         serialized.add(rj);
+      });
+      JsonArray regs = new JsonArray();
+      serialized.forEach(regs::add);
+      root.add("registries", regs);
+      writeJson(dataDir.resolve("synced_registries.json"), root);
+   }
+
+   // ---------------------------------------------------------------- tags
+
+   @SuppressWarnings("unchecked")
+   private static void dumpTags(Path dataDir, LayeredRegistryAccess<RegistryLayer> layers) throws IOException {
+      // Sort registry and tag keys for deterministic output while preserving
+      // bound holder order inside each tag.
+      Map<String, JsonObject> roots = new TreeMap<>();
+      RegistrySynchronization.networkSafeRegistries(layers).forEach(entry -> {
+         Registry<Object> registry = (Registry<Object>) entry.value();
+         Map<String, JsonArray> tags = new TreeMap<>();
+         registry.getTags().forEach(tag -> {
+            JsonArray ids = new JsonArray();
+            for (Holder<Object> holder : (HolderSet.Named<Object>) tag) {
+               ids.add(registry.getId(holder.value()));
+            }
+            tags.put(tag.key().location().toString(), ids);
+         });
+         if (!tags.isEmpty()) {
+            JsonObject rj = new JsonObject();
+            tags.forEach(rj::add);
+            roots.put(registry.key().identifier().toString(), rj);
+         }
+      });
+      JsonObject root = new JsonObject();
+      roots.forEach(root::add);
+      writeJson(dataDir.resolve("tags.json"), root);
+   }
+
+   // --------------------------------------------------- requires_correct_tool
+
+   private static void dumpRequiresCorrectTool(Path lootDir) throws IOException {
+      List<String> names = new ArrayList<>();
+      for (Block block : BuiltInRegistries.BLOCK) {
+         BlockState state = block.defaultBlockState();
+         if (state.requiresCorrectToolForDrops()) {
+            names.add(BuiltInRegistries.BLOCK.getKey(block).toString());
+         }
+      }
+      names.sort(String::compareTo);
+      String content = names.isEmpty() ? "" : String.join("\\n", names) + "\\n";
+      writeUtf8(lootDir.resolve("requires_correct_tool.txt"), content);
+   }
+
+   // ---------------------------------------------------------------- output
+
+   private static void writeJson(Path path, JsonElement json) throws IOException {
+      writeUtf8(path, GSON.toJson(json));
+   }
+
+   private static void writeUtf8(Path path, String content) throws IOException {
+      Files.writeString(path, content, StandardCharsets.UTF_8);
+      Bootstrap.realStdoutPrintln("wrote " + path);
+   }
+}
+"""
+
+/// Returns the complete, self-contained Java 25 source for `XbRegistries.java`.
+///
+/// Compile as `XbRegistries.java` against the verified unbundled server JAR and
+/// library JARs, then invoke `XbRegistries <ABSOLUTE_OUT_ROOT>` from a temporary
+/// working directory. Emits `data/{meta,blocks,items,entities,entity_data,
+/// entity_events,tags,synced_registries}.json`, root `meta.json`, and
+/// `loot/requires_correct_tool.txt`.
+pub fn registry_source() -> str {
+    XB_REGISTRIES_JAVA.clone()
+}

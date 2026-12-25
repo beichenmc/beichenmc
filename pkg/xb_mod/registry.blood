@@ -1,0 +1,520 @@
+/// Boot-time Phase 1 `ModRegistry` with Polymer-style vanilla backing state allocation,
+/// freeze immutability, deterministic FNV-1a fingerprinting, and `SyncedRegistries` merging.
+///
+/// Contains ZERO host OS capabilities (`Fs`/`Net`/`Process`/`Env`/`Unsafe`).
+namespace xb_mod
+
+priv const NOTE_BLOCK_NOTES: u32 = 25u32
+priv const NOTE_BLOCK_INSTRUMENT_COUNT: u32 = 16u32
+priv const MAX_NOTE_BLOCK_SLOTS: u32 = 400u32
+
+priv fn note_block_instrument_name(idx: u32) -> str {
+    if idx == 0u32 { "harp" }
+    else if idx == 1u32 { "basedrum" }
+    else if idx == 2u32 { "snare" }
+    else if idx == 3u32 { "hat" }
+    else if idx == 4u32 { "bass" }
+    else if idx == 5u32 { "flute" }
+    else if idx == 6u32 { "bell" }
+    else if idx == 7u32 { "guitar" }
+    else if idx == 8u32 { "chime" }
+    else if idx == 9u32 { "xylophone" }
+    else if idx == 10u32 { "iron_xylophone" }
+    else if idx == 11u32 { "cow_bell" }
+    else if idx == 12u32 { "didgeridoo" }
+    else if idx == 13u32 { "bit" }
+    else if idx == 14u32 { "banjo" }
+    else { "pling" }
+}
+
+priv fn bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn is_valid_ns_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+priv fn is_valid_path_byte(b: u8) -> bool {
+    is_valid_ns_byte(b) || b == '/'
+}
+
+pub fn validate_namespaced_id(kind: str, id: str) fails { ModError } {
+    if id.is_empty() {
+        fail .InvalidId { kind: kind.clone(), id: id.clone() }
+    }
+    let colon_opt: Option<u64> = try {
+        .Some(id.find(":")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let .Some(colon) = colon_opt else {
+        fail .InvalidId { kind: kind.clone(), id: id.clone() }
+    }
+    if colon == 0u64 || colon + 1u64 >= id.len() {
+        fail .InvalidId { kind: kind.clone(), id: id.clone() }
+    }
+    for i in 0..colon {
+        if !is_valid_ns_byte(id.byte(i)) {
+            fail .InvalidId { kind: kind.clone(), id: id.clone() }
+        }
+    }
+    for i in (colon + 1u64)..id.len() {
+        if !is_valid_path_byte(id.byte(i)) {
+            fail .InvalidId { kind: kind.clone(), id: id.clone() }
+        }
+    }
+}
+
+pub struct RegisteredItem {
+    pub numeric_id: u32,
+    pub mod_id: str,
+    pub def: xb_api.CustomItemDef,
+}
+
+pub struct RegisteredBlock {
+    pub numeric_id: u32,
+    pub mod_id: str,
+    pub def: xb_api.CustomBlockDef,
+    pub polymer_state_spec: str,
+    pub polymer_note_instrument: str,
+    pub polymer_note_pitch: u8,
+}
+
+pub struct RegisteredEntity {
+    pub numeric_id: u32,
+    pub mod_id: str,
+    pub def: xb_api.CustomEntityDef,
+}
+
+pub struct RegisteredRecipe {
+    pub numeric_id: u32,
+    pub mod_id: str,
+    pub def: xb_api.CustomRecipeDef,
+}
+
+pub struct RegisteredSyncedEntry {
+    pub mod_id: str,
+    pub def: xb_api.SyncedRegEntryDef,
+    pub wire_index: Option<u32>,
+}
+
+pub struct PlacedCustomBlock {
+    pub world: str,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub block_id: str,
+    pub numeric_id: u32,
+    pub backing_state_id: u32,
+    pub display_entity_key: str,
+}
+
+pub struct LiveCustomEntity {
+    pub entity_key: str,
+    pub entity_id: i32,
+    pub custom_entity_id: str,
+    pub numeric_id: u32,
+    pub world: str,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub health: f32,
+    pub max_health: f32,
+}
+
+pub struct ModRegistry {
+    pub frozen: bool,
+    pub items: Vec<RegisteredItem>,
+    pub blocks: Vec<RegisteredBlock>,
+    pub entities: Vec<RegisteredEntity>,
+    pub recipes: Vec<RegisteredRecipe>,
+    pub synced_entries: Vec<RegisteredSyncedEntry>,
+    pub channels: Vec<str>,
+    priv item_index: Map<str, u64>,
+    priv block_index: Map<str, u64>,
+    priv entity_index: Map<str, u64>,
+    priv recipe_index: Map<str, u64>,
+    priv synced_keys: Set<str>,
+    priv channel_set: Set<str>,
+    priv polymer_spec_to_block: Map<str, u64>,
+    priv polymer_next_slot: u32,
+    priv tripwire_next_slot: u32,
+    priv fingerprint: u64,
+}
+
+pub fn ModRegistry.new() -> ModRegistry {
+    ModRegistry {
+        frozen: false,
+        items: [],
+        blocks: [],
+        entities: [],
+        recipes: [],
+        synced_entries: [],
+        channels: [],
+        item_index: Map.new(),
+        block_index: Map.new(),
+        entity_index: Map.new(),
+        recipe_index: Map.new(),
+        synced_keys: Set.new(),
+        channel_set: Set.new(),
+        polymer_spec_to_block: Map.new(),
+        polymer_next_slot: 0u32,
+        tripwire_next_slot: 0u32,
+        fingerprint: 0u64,
+    }
+}
+
+@overflow(wrap)
+priv fn fnv1a_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 0x00000100000001B3u64
+}
+
+priv fn fnv1a_str(h: u64, s: str) -> u64 {
+    let acc = h
+    for i in 0..s.len() {
+        acc = fnv1a_byte(acc, s.byte(i))
+    }
+    fnv1a_byte(acc, 0u8)
+}
+
+priv fn fnv1a_u32(h: u64, v: u32) -> u64 {
+    let acc = fnv1a_byte(h, (v & 0xFFu32).to_u8())
+    acc = fnv1a_byte(acc, ((v >> 8u32) & 0xFFu32).to_u8())
+    acc = fnv1a_byte(acc, ((v >> 16u32) & 0xFFu32).to_u8())
+    fnv1a_byte(acc, ((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn allocate_polymer_backing(
+    mut reg: ModRegistry,
+    def: xb_api.CustomBlockDef,
+) -> (str, str, u8) fails { ModError } {
+    if !def.backing_vanilla_block.is_empty() {
+        let spec = xb_api.own_str(def.backing_vanilla_block)
+        if spec != "minecraft:barrier" && reg.polymer_spec_to_block.contains(spec) {
+            fail .DuplicateId { kind: "polymer_state", id: spec }
+        }
+        return (spec, "", 0u8)
+    }
+    if def.backing_kind == "barrier_display" {
+        return (xb_api.own_str("minecraft:barrier"), "", 0u8)
+    }
+    if def.backing_kind == "tripwire" {
+        let slot = reg.tripwire_next_slot
+        if slot >= 128u32 {
+            fail .InvalidId { kind: "polymer_tripwire_exhausted", id: def.id.clone() }
+        }
+        reg.tripwire_next_slot = slot + 1u32
+        let attached = (slot & 1u32) != 0u32
+        let disarmed = (slot & 2u32) != 0u32
+        let east = (slot & 4u32) != 0u32
+        let north = (slot & 8u32) != 0u32
+        let powered = (slot & 16u32) != 0u32
+        let south = (slot & 32u32) != 0u32
+        let west = (slot & 64u32) != 0u32
+        let spec = "minecraft:tripwire[attached=${bool_str(attached)},disarmed=${bool_str(disarmed)},east=${bool_str(east)},north=${bool_str(north)},powered=${bool_str(powered)},south=${bool_str(south)},west=${bool_str(west)}]"
+        if reg.polymer_spec_to_block.contains(spec) {
+            fail .DuplicateId { kind: "polymer_state", id: spec }
+        }
+        return (spec, "", 0u8)
+    }
+    // Default Polymer note_block allocator (16 instruments x 25 notes = 400 slots).
+    let slot = reg.polymer_next_slot
+    if slot >= MAX_NOTE_BLOCK_SLOTS {
+        fail .InvalidId { kind: "polymer_note_block_exhausted", id: def.id.clone() }
+    }
+    let inst_idx = (slot / NOTE_BLOCK_NOTES) % NOTE_BLOCK_INSTRUMENT_COUNT
+    let note_pitch = (slot % NOTE_BLOCK_NOTES).to_u8()
+    let inst_name = note_block_instrument_name(inst_idx)
+    reg.polymer_next_slot = slot + 1u32
+    let spec = "minecraft:note_block[instrument=$inst_name,note=$note_pitch,powered=false]"
+    if reg.polymer_spec_to_block.contains(spec) {
+        fail .DuplicateId { kind: "polymer_state", id: spec }
+    }
+    (spec, xb_api.own_str(inst_name), note_pitch)
+}
+
+pub fn ModRegistry.register_item(
+    mut reg: ModRegistry,
+    mod_id: str,
+    def: xb_api.CustomItemDef,
+) -> u32 fails { ModError } {
+    if reg.frozen {
+        fail .RegistryFrozen { action: "register_item:${def.id}" }
+    }
+    validate_namespaced_id("item", def.id)?
+    if reg.item_index.contains(def.id) {
+        fail .DuplicateId { kind: "item", id: def.id.clone() }
+    }
+    let owned = xb_api.CustomItemDef.own(def)
+    let id_key = xb_api.own_str(owned.id)
+    let idx = reg.items.len()
+    let numeric_id = (idx + 1u64).to_u32()
+    reg.items.push(RegisteredItem {
+        numeric_id,
+        mod_id: xb_api.own_str(mod_id),
+        def: owned,
+    })
+    reg.item_index.insert(id_key, idx)
+    numeric_id
+}
+
+pub fn ModRegistry.register_block(
+    mut reg: ModRegistry,
+    mod_id: str,
+    def: xb_api.CustomBlockDef,
+) -> u32 fails { ModError } {
+    if reg.frozen {
+        fail .RegistryFrozen { action: "register_block:${def.id}" }
+    }
+    validate_namespaced_id("block", def.id)?
+    if reg.block_index.contains(def.id) {
+        fail .DuplicateId { kind: "block", id: def.id.clone() }
+    }
+    let owned = xb_api.CustomBlockDef.own(def)
+    let (spec, inst, pitch) = allocate_polymer_backing(mut reg, owned)?
+    let id_key = xb_api.own_str(owned.id)
+    let spec_key = xb_api.own_str(spec)
+    let idx = reg.blocks.len()
+    let numeric_id = (idx + 1u64).to_u32()
+    reg.blocks.push(RegisteredBlock {
+        numeric_id,
+        mod_id: xb_api.own_str(mod_id),
+        def: owned,
+        polymer_state_spec: spec,
+        polymer_note_instrument: inst,
+        polymer_note_pitch: pitch,
+    })
+    reg.block_index.insert(id_key, idx)
+    if spec_key != "minecraft:barrier" {
+        reg.polymer_spec_to_block.insert(spec_key, idx)
+    }
+    numeric_id
+}
+
+pub fn ModRegistry.register_entity(
+    mut reg: ModRegistry,
+    mod_id: str,
+    def: xb_api.CustomEntityDef,
+) -> u32 fails { ModError } {
+    if reg.frozen {
+        fail .RegistryFrozen { action: "register_entity:${def.id}" }
+    }
+    validate_namespaced_id("entity", def.id)?
+    if reg.entity_index.contains(def.id) {
+        fail .DuplicateId { kind: "entity", id: def.id.clone() }
+    }
+    let owned = xb_api.CustomEntityDef.own(def)
+    let id_key = xb_api.own_str(owned.id)
+    let idx = reg.entities.len()
+    let numeric_id = (idx + 1u64).to_u32()
+    reg.entities.push(RegisteredEntity {
+        numeric_id,
+        mod_id: xb_api.own_str(mod_id),
+        def: owned,
+    })
+    reg.entity_index.insert(id_key, idx)
+    numeric_id
+}
+
+pub fn ModRegistry.register_recipe(
+    mut reg: ModRegistry,
+    mod_id: str,
+    def: xb_api.CustomRecipeDef,
+) -> u32 fails { ModError } {
+    if reg.frozen {
+        fail .RegistryFrozen { action: "register_recipe:${def.id}" }
+    }
+    validate_namespaced_id("recipe", def.id)?
+    if reg.recipe_index.contains(def.id) {
+        fail .DuplicateId { kind: "recipe", id: def.id.clone() }
+    }
+    let owned = xb_api.CustomRecipeDef.own(def)
+    let id_key = xb_api.own_str(owned.id)
+    let idx = reg.recipes.len()
+    let numeric_id = (idx + 1u64).to_u32()
+    reg.recipes.push(RegisteredRecipe {
+        numeric_id,
+        mod_id: xb_api.own_str(mod_id),
+        def: owned,
+    })
+    reg.recipe_index.insert(id_key, idx)
+    numeric_id
+}
+
+pub fn ModRegistry.register_synced_entry(
+    mut reg: ModRegistry,
+    mod_id: str,
+    def: xb_api.SyncedRegEntryDef,
+) fails { ModError } {
+    if reg.frozen {
+        fail .RegistryFrozen { action: "register_synced_entry:${def.entry_id}" }
+    }
+    validate_namespaced_id("synced_registry", xb_synced_reg.normalize_registry_id(def.registry_id))?
+    validate_namespaced_id("synced_entry", def.entry_id)?
+    let norm_reg = xb_synced_reg.normalize_registry_id(def.registry_id)
+    let composite = "$norm_reg|${def.entry_id}"
+    if reg.synced_keys.contains(composite) {
+        fail .DuplicateId { kind: "synced_entry", id: composite }
+    }
+    reg.synced_keys.insert(composite)
+    reg.synced_entries.push(RegisteredSyncedEntry {
+        mod_id: xb_api.own_str(mod_id),
+        def: xb_api.SyncedRegEntryDef {
+            registry_id: xb_api.own_str(norm_reg),
+            entry_id: xb_api.own_str(def.entry_id),
+            snbt: xb_api.own_str(def.snbt),
+        },
+        wire_index: .None,
+    })
+}
+
+pub fn ModRegistry.register_channel(mut reg: ModRegistry, channel: str) fails { ModError } {
+    if reg.frozen {
+        fail .RegistryFrozen { action: "register_channel:$channel" }
+    }
+    validate_namespaced_id("channel", channel)?
+    if reg.channel_set.contains(channel) {
+        fail .DuplicateId { kind: "channel", id: channel.clone() }
+    }
+    let owned = xb_api.own_str(channel)
+    reg.channel_set.insert(owned.clone())
+    reg.channels.push(owned)
+}
+
+/// Computes a deterministic 64-bit FNV-1a fingerprint over all registered entries and freezes `reg`.
+pub fn ModRegistry.freeze(mut reg: ModRegistry) -> u64 {
+    if reg.frozen {
+        return reg.fingerprint
+    }
+    let h: u64 = 0xCBF29CE484222325u64
+    h = fnv1a_str(h, "items")
+    for i in 0..reg.items.len() {
+        let it = reg.items[i]
+        h = fnv1a_u32(h, it.numeric_id)
+        h = fnv1a_str(h, it.def.id)
+    }
+    h = fnv1a_str(h, "blocks")
+    for i in 0..reg.blocks.len() {
+        let bl = reg.blocks[i]
+        h = fnv1a_u32(h, bl.numeric_id)
+        h = fnv1a_str(h, bl.def.id)
+        h = fnv1a_str(h, bl.polymer_state_spec)
+    }
+    h = fnv1a_str(h, "entities")
+    for i in 0..reg.entities.len() {
+        let en = reg.entities[i]
+        h = fnv1a_u32(h, en.numeric_id)
+        h = fnv1a_str(h, en.def.id)
+    }
+    h = fnv1a_str(h, "recipes")
+    for i in 0..reg.recipes.len() {
+        let rc = reg.recipes[i]
+        h = fnv1a_u32(h, rc.numeric_id)
+        h = fnv1a_str(h, rc.def.id)
+    }
+    h = fnv1a_str(h, "synced")
+    for i in 0..reg.synced_entries.len() {
+        let se = reg.synced_entries[i]
+        h = fnv1a_str(h, se.def.registry_id)
+        h = fnv1a_str(h, se.def.entry_id)
+    }
+    h = fnv1a_str(h, "channels")
+    for i in 0..reg.channels.len() {
+        h = fnv1a_str(h, reg.channels[i])
+    }
+    reg.fingerprint = h
+    reg.frozen = true
+    h
+}
+
+/// Merges all registered synced registry entries into `sr` and records each assigned wire index.
+pub fn ModRegistry.merge_into_synced(
+    mut reg: ModRegistry,
+    mut sr: xb_synced_reg.SyncedRegistries,
+) -> u64 fails { ModError } {
+    let count: u64 = 0u64
+    for i in 0..reg.synced_entries.len() {
+        let entry = reg.synced_entries[i]
+        let wire_idx = try {
+            sr.upsert_entry_snbt(entry.def.registry_id, entry.def.entry_id, entry.def.snbt)?
+        } catch {
+            err => fail .SyncedRegError { message: std.text.show(err) },
+        }
+        reg.synced_entries[i].wire_index = .Some(wire_idx)
+        count += 1u64
+    }
+    count
+}
+
+priv fn clone_registered_item(it: RegisteredItem) -> RegisteredItem {
+    RegisteredItem {
+        numeric_id: it.numeric_id,
+        mod_id: xb_api.own_str(it.mod_id),
+        def: xb_api.CustomItemDef.own(it.def),
+    }
+}
+
+priv fn clone_registered_block(bl: RegisteredBlock) -> RegisteredBlock {
+    RegisteredBlock {
+        numeric_id: bl.numeric_id,
+        mod_id: xb_api.own_str(bl.mod_id),
+        def: xb_api.CustomBlockDef.own(bl.def),
+        polymer_state_spec: xb_api.own_str(bl.polymer_state_spec),
+        polymer_note_instrument: xb_api.own_str(bl.polymer_note_instrument),
+        polymer_note_pitch: bl.polymer_note_pitch,
+    }
+}
+
+priv fn clone_registered_entity(en: RegisteredEntity) -> RegisteredEntity {
+    RegisteredEntity {
+        numeric_id: en.numeric_id,
+        mod_id: xb_api.own_str(en.mod_id),
+        def: xb_api.CustomEntityDef.own(en.def),
+    }
+}
+
+priv fn clone_registered_recipe(rc: RegisteredRecipe) -> RegisteredRecipe {
+    RegisteredRecipe {
+        numeric_id: rc.numeric_id,
+        mod_id: xb_api.own_str(rc.mod_id),
+        def: xb_api.CustomRecipeDef.own(rc.def),
+    }
+}
+
+pub fn ModRegistry.get_item(reg: ModRegistry, id: str) -> Option<RegisteredItem> {
+    let .Some(idx) = reg.item_index.lookup(id) else { return .None }
+    .Some(clone_registered_item(reg.items[idx]))
+}
+
+pub fn ModRegistry.get_block(reg: ModRegistry, id: str) -> Option<RegisteredBlock> {
+    let .Some(idx) = reg.block_index.lookup(id) else { return .None }
+    .Some(clone_registered_block(reg.blocks[idx]))
+}
+
+pub fn ModRegistry.get_entity(reg: ModRegistry, id: str) -> Option<RegisteredEntity> {
+    let .Some(idx) = reg.entity_index.lookup(id) else { return .None }
+    .Some(clone_registered_entity(reg.entities[idx]))
+}
+
+pub fn ModRegistry.get_recipe(reg: ModRegistry, id: str) -> Option<RegisteredRecipe> {
+    let .Some(idx) = reg.recipe_index.lookup(id) else { return .None }
+    .Some(clone_registered_recipe(reg.recipes[idx]))
+}
+
+pub fn ModRegistry.find_block_by_polymer_spec(reg: ModRegistry, spec: str) -> Option<RegisteredBlock> {
+    let .Some(idx) = reg.polymer_spec_to_block.lookup(spec) else { return .None }
+    .Some(clone_registered_block(reg.blocks[idx]))
+}
+
+pub fn ModRegistry.frozen_fingerprint(reg: ModRegistry) -> u64 {
+    reg.fingerprint
+}
+
+pub fn ModRegistry.summary_line(reg: ModRegistry) -> str {
+    let state = if reg.frozen { "frozen" } else { "open" }
+    let fp = xb_api.format_schema_hash_hex(reg.fingerprint)
+    "ModRegistry($state): items=${reg.items.len()} blocks=${reg.blocks.len()} entities=${reg.entities.len()} recipes=${reg.recipes.len()} synced=${reg.synced_entries.len()} channels=${reg.channels.len()} fp=0x$fp"
+}

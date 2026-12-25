@@ -1,0 +1,572 @@
+namespace xb_worldgen
+
+test "palette fallback ids are distinct and biome mapping round-trips" {
+    let b = WorldgenBlocks.default_fallback()
+    assert b.air == 0u32
+    let ids: Set<u32> = Set.new()
+    assert ids.insert(b.air)
+    assert ids.insert(b.stone)
+    assert ids.insert(b.deepslate)
+    assert ids.insert(b.bedrock)
+    assert ids.insert(b.water)
+    assert ids.insert(b.lava)
+    assert ids.insert(b.grass_block)
+    assert ids.insert(b.dirt)
+    assert ids.insert(b.sand)
+    assert ids.insert(b.sandstone)
+    assert ids.insert(b.red_sand)
+    assert ids.insert(b.gravel)
+    assert ids.insert(b.snow_block)
+    assert ids.insert(b.ice)
+    assert ids.insert(b.packed_ice)
+    assert ids.insert(b.netherrack)
+    assert ids.insert(b.soul_sand)
+    assert ids.insert(b.soul_soil)
+    assert ids.insert(b.basalt)
+    assert ids.insert(b.blackstone)
+    assert ids.insert(b.crimson_nylium)
+    assert ids.insert(b.warped_nylium)
+    assert ids.insert(b.glowstone)
+    assert ids.insert(b.end_stone)
+    assert ids.insert(b.obsidian)
+    assert ids.insert(b.oak_log)
+    assert ids.insert(b.oak_leaves)
+    assert ids.insert(b.birch_log)
+    assert ids.insert(b.birch_leaves)
+    assert ids.insert(b.spruce_log)
+    assert ids.insert(b.spruce_leaves)
+    assert ids.insert(b.coal_ore)
+    assert ids.insert(b.iron_ore)
+    assert ids.insert(b.copper_ore)
+    assert ids.insert(b.gold_ore)
+    assert ids.insert(b.redstone_ore)
+    assert ids.insert(b.lapis_ore)
+    assert ids.insert(b.diamond_ore)
+    assert ids.insert(b.deepslate_diamond_ore)
+    assert ids.insert(b.ancient_debris)
+    assert ids.insert(b.nether_quartz_ore)
+    assert ids.insert(b.cobblestone)
+    assert ids.insert(b.stone_bricks)
+    assert ids.insert(b.oak_planks)
+    assert ids.insert(b.nether_bricks)
+    assert ids.insert(b.purpur_block)
+    assert ids.insert(b.chest)
+    assert ids.insert(b.spawner)
+    assert ids.insert(b.tuff_bricks)
+    assert ids.insert(b.sculk)
+    assert ids.insert(b.end_portal_frame)
+    assert ids.len() == 51
+
+    for id in 1u32..=26u32 {
+        assert biome_id_from_name(biome_name_from_id(id)) == id
+    }
+}
+
+test "exact seed determinism across repeated chunk generation" {
+    let gen1 = WorldGenerator.overworld(2642026)
+    let gen2 = WorldGenerator.overworld(2642026)
+    let a1 = generate_chunk(gen1, 0, 0)
+    let a2 = generate_chunk(gen2, 0, 0)
+    assert a1.fingerprint == a2.fingerprint
+    assert a1.primary_biome == a2.primary_biome
+
+    let b1 = generate_chunk(gen1, 3, -2)
+    let b2 = generate_chunk(gen2, 3, -2)
+    assert b1.fingerprint == b2.fingerprint
+    assert b1.fingerprint != a1.fingerprint
+
+    let gen_other = WorldGenerator.overworld(999999)
+    let c1 = generate_chunk(gen_other, 0, 0)
+    assert c1.fingerprint != a1.fingerprint
+}
+
+test "overworld terrain invariants biome diversity and safe spawn" {
+    let gen = WorldGenerator.overworld(123456)
+    let b = gen.blocks
+    let c0 = generate_chunk(gen, 0, 0)
+
+    // Bedrock at Y=-64 and sky air above Y=260 across full chunk column
+    for lz in 0..16 {
+        for lx in 0..16 {
+            assert c0.chunk.get_block(lx, -64, lz) == b.bedrock
+            assert c0.chunk.get_block(lx, 260, lz) == b.air
+            assert c0.chunk.get_block(lx, 319, lz) == b.air
+        }
+    }
+
+    // Deepslate dominates below Y=-8 (with ores/caves/lava allowed)
+    let deepslate_count: u64 = 0
+    loop (wy: i32 = -50) {
+        if wy >= -8 { break }
+        for lz in 0..16 {
+            for lx in 0..16 {
+                let st = c0.chunk.get_block(lx, wy, lz)
+                if st == b.deepslate {
+                    deepslate_count += 1
+                }
+            }
+        }
+        continue(wy + 1)
+    }
+    assert deepslate_count > 1000
+
+    // Safe spawn is above sea level
+    let spawn_y = find_safe_spawn_y(gen, 8, 8)
+    assert spawn_y >= OVERWORLD_SEA_LEVEL
+
+    // Scan 64 spread-out chunks for multiple distinct biomes and ocean water at sea level
+    let seen_biomes: Set<u32> = Set.new()
+    let saw_water_at_sea = false
+    for gz in 0..8 {
+        for gx in 0..8 {
+            let cx = gx.to_i32() * 16 - 64
+            let cz = gz.to_i32() * 16 - 64
+            let gname = xb_worldgen_noise.sample_biome(gen.sampler, gen.router, cx * 4, 16, cz * 4)
+            let bid = biome_id_from_name(gname)
+            let _ = seen_biomes.insert(bid)
+            if !saw_water_at_sea && (bid == BIOME_OCEAN || bid == BIOME_DEEP_OCEAN) {
+                let oc = generate_chunk(gen, cx, cz)
+                for lz in 0..16 {
+                    for lx in 0..16 {
+                        if oc.chunk.get_block(lx, OVERWORLD_SEA_LEVEL - 1, lz) == b.water {
+                            saw_water_at_sea = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert seen_biomes.len() >= 3
+    assert saw_water_at_sea
+}
+
+test "nether terrain invariants floor ceiling lava ocean and netherrack" {
+    assert DimensionKind.Nether.height() == 256
+    assert DimensionKind.Nether.section_count() == 16
+    assert DimensionKind.Nether.logical_height() == 128
+
+    let gen = WorldGenerator.nether(77777)
+    let b = gen.blocks
+    let c = generate_chunk(gen, 0, 0)
+    assert c.chunk.sections.len() == 16
+
+    let netherrack_count: u64 = 0
+    for lz in 0..16 {
+        for lx in 0..16 {
+            assert c.chunk.get_block(lx, 0, lz) == b.bedrock
+            assert c.chunk.get_block(lx, 127, lz) == b.bedrock
+        }
+    }
+    // Sections 8..15 (Y=128..255) above the bedrock roof are pure air in MC 26.4.
+    for si in 8..16 {
+        assert c.chunk.sections[si].has_only_air()
+    }
+    loop (wy: i32 = 5) {
+        if wy >= 122 { break }
+        for lz in 0..16 {
+            for lx in 0..16 {
+                if c.chunk.get_block(lx, wy, lz) == b.netherrack {
+                    netherrack_count += 1
+                }
+            }
+        }
+        continue(wy + 1)
+    }
+    assert netherrack_count > 1000
+
+    // Verify lava ocean appears below Y=31 across a small patch of chunks
+    let saw_lava = false
+    loop (cz: i32 = -2) {
+        if cz > 2 || saw_lava { break }
+        loop (cx: i32 = -2) {
+            if cx > 2 || saw_lava { break }
+            let nc = generate_chunk(gen, cx, cz)
+            loop (wy: i32 = 10) {
+                if wy >= NETHER_LAVA_LEVEL { break }
+                for lz in 0..16 {
+                    for lx in 0..16 {
+                        if nc.chunk.get_block(lx, wy, lz) == b.lava {
+                            saw_lava = true
+                        }
+                    }
+                }
+                continue(wy + 1)
+            }
+            continue(cx + 1)
+        }
+        continue(cz + 1)
+    }
+    assert saw_lava
+}
+
+test "the end invariants central island obsidian pillars void gap and outer islands" {
+    let gen = WorldGenerator.the_end(2026)
+    let b = gen.blocks
+
+    // Central island solid end_stone at (0, 0)
+    let center = generate_chunk(gen, 0, 0)
+    let center_end_stone: u64 = 0
+    loop (wy: i32 = 20) {
+        if wy >= 80 { break }
+        if center.chunk.get_block(0, wy, 0) == b.end_stone {
+            center_end_stone += 1
+        }
+        continue(wy + 1)
+    }
+    assert center_end_stone > 0
+
+    // Obsidian pillar on radius 43 circle
+    let pillars = end_obsidian_pillars(2026)
+    assert pillars.len() == 10
+    let p0 = pillars[0]
+    let d2 = p0.x * p0.x + p0.z * p0.z
+    assert d2 >= 42 * 42 && d2 <= 44 * 44
+    let pcx = p0.x >> 4
+    let pcz = p0.z >> 4
+    let plx = (p0.x & 15).to_u64()
+    let plz = (p0.z & 15).to_u64()
+    let pchunk = generate_chunk(gen, pcx, pcz)
+    assert pchunk.chunk.get_block(plx, 70, plz) == b.obsidian
+
+    // Void gap around radius 200 (chunk 12, 0 -> block 192..207)
+    let void_c = generate_chunk(gen, 12, 0)
+    for si in 0..void_c.chunk.sections.len() {
+        assert void_c.chunk.sections[si].has_only_air()
+    }
+
+    // Outer islands beyond radius 1000
+    let found_outer = false
+    for z_step in 0..40 {
+        let bz = 1040 + z_step.to_i32() * 64
+        for x_step in 0..40 {
+            let bx = 1040 + x_step.to_i32() * 64
+            if gen.router.eval_erosion(bx, 64, bz) > 0.25 {
+                let oc = generate_chunk(gen, bx >> 4, bz >> 4)
+                let solid_blocks: u64 = 0
+                for si in 0..oc.chunk.sections.len() {
+                    if !oc.chunk.sections[si].has_only_air() {
+                        solid_blocks += oc.chunk.sections[si].non_empty_block_count.to_u64()
+                    }
+                }
+                if solid_blocks > 0 {
+                    found_outer = true
+                    break
+                }
+            }
+        }
+        if found_outer {
+            break
+        }
+    }
+    assert found_outer
+}
+
+test "ores trees and structures locate deterministically and stamp blocks" {
+    let seed = 424242
+    let ow = WorldGenerator.overworld(seed)
+    let b = ow.blocks
+
+    // When extracted vanilla-data is available, verify VanillaWorldGenerator emits ores and determinism.
+    provide { std.sys.SystemFs } {
+        let vroot = "vanilla-data"
+        let has_vd = try { std.sys.Fs.exists("$vroot/worldgen/noise_settings/overworld.json")? } catch { std.sys.IoError { .. } => false }
+        if has_vd {
+            let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+            let vgen_opt: Option<VanillaWorldGenerator> = try {
+                .Some(VanillaWorldGenerator.load(vroot, seed, DimensionKind.Overworld, WorldgenConfig.vanilla(), move resolver)?)
+            } catch {
+                xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => .None,
+            }
+            if vgen_opt is .Some(vgen) {
+                let sc = VanillaChunkScratch.new(vgen.data)
+                let vc1 = vgen.generate_chunk_with_scratch(mut sc, 0, 0)
+                let vc2 = vgen.generate_chunk(0, 0)
+                assert vc1.fingerprint == vc2.fingerprint
+                let ore_count: u64 = 0
+                loop (wy: i32 = -60) {
+                    if wy >= 64 { break }
+                    for lz in 0..16u64 {
+                        for lx in 0..16u64 {
+                            let st = vc1.chunk.get_block(lx, wy, lz)
+                            if st == b.coal_ore || st == b.iron_ore || st == b.copper_ore
+                                || st == b.gold_ore || st == b.redstone_ore || st == b.lapis_ore
+                                || st == b.diamond_ore || st == b.deepslate_diamond_ore {
+                                ore_count += 1
+                            }
+                        }
+                    }
+                    continue(wy + 1)
+                }
+                assert ore_count > 0
+            }
+        }
+    }
+
+    // Structure locators find Village, Stronghold, NetherFortress, EndCity deterministically
+    let v1 = locate_nearest_structure(seed, DimensionKind.Overworld, StructureKind.Village, 0, 0, 64)
+    let v2 = locate_nearest_structure(seed, DimensionKind.Overworld, StructureKind.Village, 0, 0, 64)
+    assert v1 == v2
+    assert v1.is_some()
+    let vp_opt = v1
+    if vp_opt is .Some(vp) {
+        let vc = generate_chunk(ow, vp.x, vp.z)
+        let center_y = vc.surface_y[8 * 16 + 8].to_i32()
+        let center_ok = center_y >= OVERWORLD_SEA_LEVEL
+            && vc.primary_biome != BIOME_OCEAN
+            && vc.primary_biome != BIOME_DEEP_OCEAN
+            && vc.primary_biome != BIOME_RIVER
+        if center_ok {
+            assert vc.structures.contains(StructureKind.Village)
+            assert vc.chest_markers.len() > 0
+        } else {
+            assert !vc.structures.contains(StructureKind.Village)
+        }
+    }
+
+    let sh = locate_nearest_structure(seed, DimensionKind.Overworld, StructureKind.Stronghold, 0, 0, 64)
+    let .Some(shp) = sh else { assert false; return }
+    let shc = generate_chunk(ow, shp.x, shp.z)
+    assert shc.structures.contains(StructureKind.Stronghold)
+    assert shc.chest_markers.len() > 0
+    // Verify 12-block End Portal frame ring inside Stronghold chamber at Y=-11
+    let frame_count: u64 = 0
+    loop (d: i32 = 7) {
+        if d > 9 { break }
+        if shc.chunk.get_block(d.to_u64(), -11, 6) == b.end_portal_frame { frame_count += 1 }
+        if shc.chunk.get_block(d.to_u64(), -11, 10) == b.end_portal_frame { frame_count += 1 }
+        if shc.chunk.get_block(6, -11, d.to_u64()) == b.end_portal_frame { frame_count += 1 }
+        if shc.chunk.get_block(10, -11, d.to_u64()) == b.end_portal_frame { frame_count += 1 }
+        continue(d + 1)
+    }
+    assert frame_count == 12
+
+    let nf_gen = WorldGenerator.nether(seed)
+    let nf = locate_nearest_structure(seed, DimensionKind.Nether, StructureKind.NetherFortress, 0, 0, 64)
+    let .Some(nfp) = nf else { assert false; return }
+    let nfc = generate_chunk(nf_gen, nfp.x, nfp.z)
+    assert nfc.structures.contains(StructureKind.NetherFortress)
+    assert nfc.chest_markers.len() > 0
+
+    let end_gen = WorldGenerator.the_end(seed)
+    let ec = locate_nearest_structure(seed, DimensionKind.TheEnd, StructureKind.EndCity, 0, 0, 128)
+    let .Some(ecp) = ec else { assert false; return }
+    assert ecp.x.to_i64() * ecp.x.to_i64() + ecp.z.to_i64() * ecp.z.to_i64() >= 3844
+    let ecc = generate_chunk(end_gen, ecp.x, ecp.z)
+    let ec_sy = ecc.surface_y[8 * 16 + 8].to_i32()
+    if ec_sy >= 48 && ec_sy <= 120 && ecc.chunk.get_block(8, ec_sy, 8) == b.end_stone {
+        assert ecc.structures.contains(StructureKind.EndCity)
+        assert ecc.chest_markers.len() > 0
+    } else {
+        assert !ecc.structures.contains(StructureKind.EndCity)
+    }
+}
+
+test "regression no surface cave biomes across 16 chunks" {
+    let gen = WorldGenerator.overworld(2642026)
+    for cz in 0..4 {
+        for cx in 0..4 {
+            let g = generate_chunk(gen, cx.to_i32(), cz.to_i32())
+            assert g.primary_biome != BIOME_LUSH_CAVES
+            assert g.primary_biome != BIOME_DRIPSTONE_CAVES
+            // Check every surface quart across top section (Y=316..319)
+            let top_si = g.chunk.sections.len() - 1
+            for qz in 0..4 {
+                for qx in 0..4 {
+                    let bid = g.chunk.sections[top_si].get_biome(qx, 3, qz)
+                    assert bid != BIOME_LUSH_CAVES
+                    assert bid != BIOME_DRIPSTONE_CAVES
+                }
+            }
+        }
+    }
+}
+
+test "regression safe spawn coords structure gates carvers aquifer and trees" {
+    let gen = WorldGenerator.overworld(123456)
+    let b = gen.blocks
+
+    // CRIT-3: find_safe_spawn returns (dry_x, dry_y, dry_z) matching find_safe_spawn_y
+    let sp = find_safe_spawn(gen, 8, 8)
+    assert sp.y >= OVERWORLD_SEA_LEVEL
+    let sp_chunk = generate_chunk(gen, sp.x >> 4, sp.z >> 4)
+    let sp_lx = (sp.x & 15).to_u64()
+    let sp_lz = (sp.z & 15).to_u64()
+    let sp_top = sp_chunk.surface_y[sp_lz * 16 + sp_lx].to_i32()
+    assert sp_top >= OVERWORLD_SEA_LEVEL || sp.y == OVERWORLD_SEA_LEVEL + 1
+
+    // MED-6: Village rejects ocean/submerged chunks; EndCity rejects void chunks
+    let ocean_c = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, BIOME_OCEAN)
+    let ocean_sy: [i16; 256] = [48i16; 256]
+    let ocean_markers: Vec<StructureChestMarker> = []
+    assert !stamp_structure(mut ocean_c, StructureKind.Village, ocean_sy, b, mut ocean_markers)
+    assert ocean_markers.len() == 0
+
+    let void_c = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(100, 0), 0, 16, BIOME_END_HIGHLANDS)
+    let void_sy: [i16; 256] = [-1i16; 256]
+    let void_markers: Vec<StructureChestMarker> = []
+    assert !stamp_structure(mut void_c, StructureKind.EndCity, void_sy, b, mut void_markers)
+    assert void_markers.len() == 0
+
+    // MED-7: Carver never punctures a dry air hole immediately beneath water
+    let wet_c = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, BIOME_OCEAN)
+    let _ = wet_c.set_block(8, 50, 8, b.stone)
+    let _ = wet_c.set_block(8, 51, 8, b.water)
+    carve_sphere(mut wet_c, DimensionKind.Overworld, b, 0, 0, 8.0, 50.0, 8.0, 4.0, 4.0, 4.0)
+    assert wet_c.get_block(8, 50, 8) == b.stone
+    assert wet_c.get_block(8, 51, 8) == b.water
+
+    // FluidPicker global level matches Vanilla Overworld sea & lava levels
+    let picker = FluidPicker.new(OVERWORLD_SEA_LEVEL, b.water, b.water, b.lava, b.air)
+    let f_lava = picker.compute_fluid(0, OVERWORLD_LAVA_LEVEL - 1, 0)
+    assert f_lava.fluid_type == b.lava
+    let f_sea = picker.compute_fluid(0, OVERWORLD_SEA_LEVEL - 1, 0)
+    assert f_sea.fluid_type == b.water
+
+    // WorldgenProfile strictly accepts only vanilla and flat (rejecting removed aliases)
+    assert WorldgenProfile.parse("vanilla") == .Ok(WorldgenProfile.Vanilla)
+    assert WorldgenProfile.parse("flat") == .Ok(WorldgenProfile.Flat)
+    assert WorldgenProfile.parse("fast").is_err()
+    assert WorldgenProfile.parse("legacy").is_err()
+}
+
+test "chunk gen scheduler bounds per-tick work and prioritizes nearest" {
+    let gen = WorldGenerator.overworld(31415)
+    let sched = ChunkGenScheduler.default()
+    assert sched.max_chunks_per_tick == 2
+
+    let focus = xb_math.ChunkPos.new(0, 0)
+    sched.enqueue(xb_math.ChunkPos.new(10, 10))
+    sched.enqueue(xb_math.ChunkPos.new(1, 0))
+    sched.enqueue(xb_math.ChunkPos.new(3, 4))
+    sched.enqueue(xb_math.ChunkPos.new(0, 0))
+    sched.enqueue(xb_math.ChunkPos.new(1, 0)) // duplicate ignored
+    assert sched.pending_count() == 4
+
+    let batch1 = sched.step(gen, focus)
+    assert batch1.len() == 2
+    assert batch1[0].chunk.pos == xb_math.ChunkPos.new(0, 0)
+    assert batch1[1].chunk.pos == xb_math.ChunkPos.new(1, 0)
+    assert sched.pending_count() == 2
+
+    let batch2 = sched.step(gen, focus)
+    assert batch2.len() == 2
+    assert batch2[0].chunk.pos == xb_math.ChunkPos.new(3, 4)
+    assert batch2[1].chunk.pos == xb_math.ChunkPos.new(10, 10)
+    assert sched.pending_count() == 0
+
+    let batch3 = sched.step(gen, focus)
+    assert batch3.len() == 0
+}
+
+test "throughput 16 chunks consistent fingerprints" {
+    let gen = WorldGenerator.overworld(555123)
+    let fps: Vec<u64> = Vec.with_capacity(16)
+    for cz in 0..4 {
+        for cx in 0..4 {
+            let g = generate_chunk(gen, cx.to_i32(), cz.to_i32())
+            assert g.fingerprint != 0
+            fps.push(g.fingerprint)
+        }
+    }
+    assert fps.len() == 16
+    assert fps[0] == generate_chunk(gen, 0, 0).fingerprint
+    assert fps[15] == generate_chunk(gen, 3, 3).fingerprint
+}
+
+test "fuzz worldgen scheduler and chunk invariants" (seed: u64, mut random: std.Tape) {
+    let ws = seed.cast_signed()
+    let dim_idx = random.int_span(0, 2)
+    let dim = if dim_idx == 0 {
+        DimensionKind.Overworld
+    } else if dim_idx == 1 {
+        DimensionKind.Nether
+    } else {
+        DimensionKind.TheEnd
+    }
+    let blocks = WorldgenBlocks.default_fallback()
+    let cx = random.int_span(-128, 128).to_i32()
+    let cz = random.int_span(-128, 128).to_i32()
+
+    // 1. Structure locator & placement consistency across all 3 dimensions
+    let kind = match dim {
+        .Overworld => {
+            let k = random.int_span(0, 3)
+            if k == 0 {
+                StructureKind.Village
+            } else if k == 1 {
+                StructureKind.Stronghold
+            } else if k == 2 {
+                StructureKind.AncientCity
+            } else {
+                StructureKind.TrialChamber
+            }
+        },
+        .Nether => {
+            if random.int_span(0, 1) == 0 {
+                StructureKind.NetherFortress
+            } else {
+                StructureKind.BastionRemnant
+            }
+        },
+        .TheEnd => StructureKind.EndCity,
+    }
+    let loc = locate_nearest_structure(ws, dim, kind, cx, cz, 96)
+    if loc is .Some(pos) {
+        assert is_structure_at(ws, dim, kind, pos.x, pos.z)
+        if kind is .EndCity {
+            assert pos.x.to_i64() * pos.x.to_i64() + pos.z.to_i64() * pos.z.to_i64() >= 3844
+        }
+    }
+
+    // 2. Biome mapping & SurfaceRules invariants across all 26 biomes
+    let bid = random.int_span(1, 26).to_u32()
+    assert biome_id_from_name(biome_name_from_id(bid)) == bid
+    // 3. End obsidian pillar ring geometry invariant (derived from end_spikes_vanilla)
+    if dim is .TheEnd {
+        let pillars = end_obsidian_pillars(ws)
+        assert pillars.len() == 10
+        let p0 = pillars[0]
+        let d0 = p0.x * p0.x + p0.z * p0.z
+        assert d0 >= 42 * 42 && d0 <= 44 * 44
+        let pi = random.int_span(0, 9).to_u64()
+        let p = pillars[pi]
+        let d2 = p.x * p.x + p.z * p.z
+        assert d2 >= 40 * 40 && d2 <= 44 * 44
+        assert p.radius >= 2 && p.radius <= 5
+        assert p.top_y >= 76
+    }
+
+    // 4. ChunkGenScheduler priority, dedup, and per-tick bound invariants
+    let limit = random.int_span(1, 4).to_u64()
+    let sched = ChunkGenScheduler.new(limit)
+    let focus = xb_math.ChunkPos.new(cx, cz)
+    let reqs = random.int_span(1, 8).to_u64()
+    for _ in 0..reqs {
+        let dx = random.int_span(-10, 10).to_i32()
+        let dz = random.int_span(-10, 10).to_i32()
+        sched.enqueue(xb_math.ChunkPos.new(cx + dx, cz + dz))
+    }
+    let before = sched.pending_count()
+    assert before >= 1 && before <= reqs
+    let prev_d2: i64 = -1
+    let popped: u64 = 0
+    for _ in 0..limit {
+        let .Some(next) = sched.pop_next(focus) else { break }
+        let dx = next.x.to_i64() - focus.x.to_i64()
+        let dz = next.z.to_i64() - focus.z.to_i64()
+        let d2 = dx * dx + dz * dz
+        assert d2 >= prev_d2
+        prev_d2 = d2
+        popped += 1
+    }
+    assert popped <= limit
+    assert sched.pending_count() == before - popped
+
+    // 5. Carving & deterministic fingerprinting on chunk column
+    let cpos = xb_math.ChunkPos.new(cx, cz)
+    let c = xb_world_core.ChunkColumn.empty(cpos, dim.min_y(), dim.section_count(), bid)
+    apply_carvers(ws, dim, mut c, blocks)
+    let fp1 = fingerprint_chunk(c)
+    let fp2 = fingerprint_chunk(c)
+    assert fp1 == fp2
+}

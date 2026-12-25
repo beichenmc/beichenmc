@@ -1,0 +1,187 @@
+/// Vanilla MC 26.4 `128x128` filled map state, diff-before-send dirty-rect patch extraction,
+/// height-shaded world sampling, zoom scaling (`0..=4`), and cartography lock.
+/// Zero host capabilities (`caps: []`).
+namespace xb_survival
+
+pub const MAP_WIDTH: u64 = 128
+pub const MAP_HEIGHT: u64 = 128
+pub const MAP_PIXEL_COUNT: u64 = 16384
+pub const MAP_MAX_SCALE: u8 = 4u8
+pub const MAP_MAX_DECORATIONS: u64 = 256
+
+/// One map marker decoration (player arrow, banner, monument, mansion, etc.).
+@derive(Copy, Eq, Show)
+pub struct MapDecoration {
+    pub icon_type: u8,
+    pub x: i8,
+    pub z: i8,
+    pub rotation: u8,
+    pub label_id: u32,
+}
+
+/// Minimal dirty rectangular pixel patch for diff-before-send `map_item_data` updates.
+pub struct MapDirtyPatch {
+    pub min_x: u8,
+    pub min_z: u8,
+    pub width: u8,
+    pub height: u8,
+    pub pixels: Vec<u8>,
+}
+
+/// Server-side `128x128` filled map canvas with dirty-rect tracking.
+pub struct MapState {
+    pub map_id: u32,
+    pub scale: u8,
+    pub center_x: i32,
+    pub center_z: i32,
+    pub dimension: SurvivalDim,
+    pub locked: bool,
+    pub colors: Vec<u8>,
+    pub dirty_min_x: u8,
+    pub dirty_min_z: u8,
+    pub dirty_max_x: u8,
+    pub dirty_max_z: u8,
+    pub has_dirty: bool,
+    pub decorations: Vec<MapDecoration>,
+}
+
+/// Allocates a blank `128x128` map state (`scale` clamped to `0..=4`).
+pub fn MapState.new(
+    map_id: u32,
+    center_x: i32,
+    center_z: i32,
+    scale: u8,
+    dimension: SurvivalDim,
+) -> MapState {
+    let clamped_scale = if scale > MAP_MAX_SCALE { MAP_MAX_SCALE } else { scale }
+    let colors: Vec<u8> = Vec.with_capacity(MAP_PIXEL_COUNT)
+    for _ in 0..MAP_PIXEL_COUNT {
+        colors.push(0u8)
+    }
+    MapState {
+        map_id,
+        scale: clamped_scale,
+        center_x,
+        center_z,
+        dimension,
+        locked: false,
+        colors,
+        dirty_min_x: 0u8,
+        dirty_min_z: 0u8,
+        dirty_max_x: 0u8,
+        dirty_max_z: 0u8,
+        has_dirty: false,
+        decorations: [],
+    }
+}
+
+/// World blocks spanned by a single map pixel (`1 << scale`: 1, 2, 4, 8, or 16).
+pub fn MapState.blocks_per_pixel(m: MapState) -> i32 {
+    (1i32 << m.scale.to_i32())
+}
+
+/// Reads the encoded map color byte at `(x, z)`. Returns `0` if out of bounds.
+pub fn MapState.get_pixel(m: MapState, x: u8, z: u8) -> u8 {
+    if x >= 128u8 || z >= 128u8 {
+        return 0u8
+    }
+    m.colors[z.to_u64() * MAP_WIDTH + x.to_u64()]
+}
+
+/// Writes one pixel into the `128x128` buffer and expands the minimal dirty rectangle.
+/// Zero heap allocations; returns `false` when locked, out of bounds, or unchanged.
+pub fn MapState.set_pixel(mut m: MapState, x: u8, z: u8, color: u8) -> bool {
+    if m.locked || x >= 128u8 || z >= 128u8 {
+        return false
+    }
+    let idx = z.to_u64() * MAP_WIDTH + x.to_u64()
+    if m.colors[idx] == color {
+        return false
+    }
+    m.colors[idx] = color
+    if !m.has_dirty {
+        m.dirty_min_x = x
+        m.dirty_max_x = x
+        m.dirty_min_z = z
+        m.dirty_max_z = z
+        m.has_dirty = true
+    } else {
+        if x < m.dirty_min_x { m.dirty_min_x = x }
+        if x > m.dirty_max_x { m.dirty_max_x = x }
+        if z < m.dirty_min_z { m.dirty_min_z = z }
+        if z > m.dirty_max_z { m.dirty_max_z = z }
+    }
+    true
+}
+
+/// Applies vanilla height-difference brightness shading (`base_color + shade`, where
+/// `shade` is `0` dark when lower, `1` normal when flat, `2` bright when higher)
+/// and updates the map pixel if changed.
+pub fn MapState.update_from_world_sample(
+    mut m: MapState,
+    px: u8,
+    pz: u8,
+    base_color: u8,
+    height: i32,
+    prev_height: i32,
+) -> bool {
+    let shade: u8 = if height < prev_height {
+        0u8
+    } else if height == prev_height {
+        1u8
+    } else {
+        2u8
+    }
+    let encoded: u8 = if base_color == 0u8 { 0u8 } else { (base_color & 0xFCu8) + shade }
+    m.set_pixel(px, pz, encoded)
+}
+
+/// Extracts and resets the minimal dirty rectangular patch since the last call.
+/// Returns `.None` when no pixel changed.
+pub fn MapState.consume_dirty_patch(mut m: MapState) -> Option<MapDirtyPatch> {
+    if !m.has_dirty {
+        return .None
+    }
+    let min_x = m.dirty_min_x
+    let min_z = m.dirty_min_z
+    let width = m.dirty_max_x - min_x + 1u8
+    let height = m.dirty_max_z - min_z + 1u8
+    let w_u64 = width.to_u64()
+    let h_u64 = height.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(w_u64 * h_u64)
+    for row in 0..h_u64 {
+        let wz = min_z.to_u64() + row
+        let row_base = wz * MAP_WIDTH + min_x.to_u64()
+        for col in 0..w_u64 {
+            pixels.push(m.colors[row_base + col])
+        }
+    }
+    m.has_dirty = false
+    m.dirty_min_x = 0u8
+    m.dirty_min_z = 0u8
+    m.dirty_max_x = 0u8
+    m.dirty_max_z = 0u8
+    .Some(MapDirtyPatch { min_x, min_z, width, height, pixels })
+}
+
+/// Increments map zoom scale up to `4` (16 blocks/pixel). Returns `false` if locked or maxed.
+pub fn MapState.zoom_out_map(mut m: MapState) -> bool {
+    if m.locked || m.scale >= MAP_MAX_SCALE {
+        return false
+    }
+    m.scale += 1u8
+    true
+}
+
+/// Locks the map permanently (cartography table + glass pane).
+pub fn MapState.lock_map(mut m: MapState) {
+    m.locked = true
+}
+
+/// Adds a map decoration marker (capped at `MAP_MAX_DECORATIONS`).
+pub fn MapState.add_decoration(mut m: MapState, deco: MapDecoration) {
+    if m.decorations.len() >= MAP_MAX_DECORATIONS {
+        return
+    }
+    m.decorations.push(deco)
+}

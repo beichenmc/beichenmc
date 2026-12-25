@@ -1,0 +1,221 @@
+/// Crafter menu (`CrafterMenu`): 3x3 grid (slots 0-8), player slots 9-44,
+/// non-interactive result at 45, disabled-slot data slots 0-8, triggered slot 9,
+/// and `CONTAINER_SLOT_STATE_CHANGED`.
+namespace xb_server
+
+pub const CRAFTER_RESULT_SLOT: i64 = 45i64
+
+fn menu_crafter_be_slots(srv: ServerState, pos: xb_math.BlockPos) -> (Vec<xb_menu.ItemStack>, u16, bool) {
+    let slots: Vec<xb_menu.ItemStack> = Vec.with_capacity(9)
+    if srv.stage6.block_entities.get_view(pos) is .Some(.Crafter(c)) {
+        for i in 0..9u64 {
+            slots.push(xb_menu.clone_stack(c.slots[i]))
+        }
+        return (slots, c.disabled_slots, c.triggered)
+    }
+    for _ in 0..9u64 {
+        slots.push(xb_menu.ItemStack.empty())
+    }
+    (slots, 0u16, false)
+}
+
+pub fn menu_crafter_result(srv: ServerState, grid: [xb_menu.ItemStack]) -> xb_menu.ItemStack {
+    if grid.len() < 9u64 {
+        return xb_menu.ItemStack.empty()
+    }
+    match xb_menu.match_crafting_grid(srv.recipes, 3, 3, grid) {
+        .Some(st) => st,
+        .None => xb_menu.ItemStack.empty(),
+    }
+}
+
+fn menu_crafter_send_data(mut srv: ServerState, s: Session, disabled: u16, triggered: bool) needs { xb_net.NetTransport } {
+    for i in 0..9u64 {
+        let bit = ((disabled >> i.to_u16()) & 1u16) == 1u16
+        let v: i32 = if bit { 1 } else { 0 }
+        let _ = menu_send_slot_data(mut srv, s.conn_id, s.open_container_id, i.to_i32(), v)
+    }
+    let tv: i32 = if triggered { 1 } else { 0 }
+    let _ = menu_send_slot_data(mut srv, s.conn_id, s.open_container_id, 9, tv)
+}
+
+pub fn menu_crafter_open(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+) -> bool needs { xb_net.NetTransport } {
+    let cid = menu_begin_open(mut srv, mut s, OPEN_CONT_CRAFTER, pos)
+    let has = match srv.stage6.block_entities.get_view(pos) {
+        .Some(.Crafter(_)) => true,
+        _ => false,
+    }
+    if !has {
+        srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Crafter(xb_block_entities.CrafterBe.new()))
+    }
+    if !menu_send_title_screen(mut srv, s.conn_id, cid, MENU_TYPE_CRAFTER, menu_be_custom_name(srv, pos), "container.crafter") {
+        return false
+    }
+    let _ = menu_crafter_send_content(mut srv, s);
+    true
+}
+
+pub fn menu_crafter_send_content(mut srv: ServerState, s: Session) -> bool needs { xb_net.NetTransport } {
+    let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+    let (grid, disabled, triggered) = menu_crafter_be_slots(srv, pos)
+    let result = menu_crafter_result(srv, grid.view_of())
+    let items: Vec<xb_menu.ItemStack> = Vec.with_capacity(46)
+    for i in 0..9u64 {
+        items.push(xb_menu.clone_stack(grid[i]))
+    }
+    for i in 0..36u64 {
+        items.push(xb_menu.clone_stack(s.inventory.slots[9u64 + i]))
+    }
+    items.push(xb_menu.clone_stack(result))
+    let cursor = xb_menu.clone_stack(s.inventory.cursor)
+    let ok = wi_send_content(
+        mut srv,
+        s.conn_id,
+        s.open_container_id,
+        s.inventory.state_id,
+        items.view_of(),
+        cursor,
+        -1,
+        "",
+        "",
+    )
+    menu_crafter_send_data(mut srv, s, disabled, triggered)
+    ok
+}
+
+fn menu_crafter_write_back(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    grid: [xb_menu.ItemStack],
+) -> bool {
+    let be_opt = srv.stage6.block_entities.remove(pos)
+    let .Some(be) = be_opt else { return false }
+    let changed = true
+    match move be {
+        .Crafter(c) => {
+            for i in 0..9u64 {
+                if i < grid.len() {
+                    c.slots[i] = xb_menu.clone_stack(grid[i])
+                }
+            }
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Crafter(move c))
+        },
+        other => {
+            srv.stage6.block_entities.insert(pos, move other)
+        },
+    }
+    if changed {
+        stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+        xb_block_entities.BlockEntityStore.touch(mut srv.stage6.block_entities)
+    }
+    changed
+}
+
+pub fn menu_crafter_click(
+    mut srv: ServerState,
+    mut s: Session,
+    cc: xb_proto.ContainerClick,
+    mode: xb_menu.ClickMode,
+    is_creative: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+    if cc.slot_num == 45i16 {
+        // NonInteractiveResultSlot: mayPickup false; just resync.
+        let _ = menu_crafter_send_content(mut srv, s)
+        let _ = wi_send_cursor(mut srv, s.conn_id, s.inventory.cursor, "")
+        return true
+    }
+    let (grid, disabled, triggered) = menu_crafter_be_slots(srv, pos)
+    let result = menu_crafter_result(srv, grid.view_of())
+    let menu: Vec<xb_menu.ItemStack> = Vec.with_capacity(46)
+    for i in 0..9u64 {
+        menu.push(xb_menu.clone_stack(grid[i]))
+    }
+    for i in 0..36u64 {
+        menu.push(xb_menu.clone_stack(s.inventory.slots[9u64 + i]))
+    }
+    menu.push(xb_menu.clone_stack(result))
+    let rule_arg = s.open_container_pos
+    let click_drops = wi_menu_click_ctx(
+        mut s.inventory,
+        mut menu,
+        cc.slot_num,
+        cc.button_num,
+        mode,
+        is_creative,
+        9u64,
+        45,
+        mut srv,
+        WI_RULE_CRAFTER,
+        rule_arg,
+    )
+    menu_crafter_write_back(mut srv, pos, menu.view_of())
+    for i in 0..36u64 {
+        s.inventory.slots[9u64 + i] = std.mem.replace(mut menu[9u64 + i], xb_menu.ItemStack.empty())
+    }
+    let _ = disabled
+    let _ = triggered
+    wi_spawn_click_drops(mut srv, s, mut click_drops)
+    let _ = menu_crafter_send_content(mut srv, s)
+    let _ = wi_send_cursor(mut srv, s.conn_id, s.inventory.cursor, "")
+    true
+}
+
+/// `ServerboundContainerSlotStateChangedPacket`: `new_state` is the enabled
+/// flag (`true` clears the disabled bit). A grid slot changes state only while
+/// empty (`CrafterBlockEntity.setSlotState`).
+pub fn menu_crafter_slot_state_pkt(
+    mut srv: ServerState,
+    conn_raw: u64,
+    slot_id: i32,
+    container_id: i32,
+    new_state: bool,
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if s.vitals.gamemode == .Spectator || s.open_container_kind != OPEN_CONT_CRAFTER
+        || s.open_container_id != container_id || container_id == 0
+    {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    if !menu_still_valid(srv, s) {
+        wi_close_open_container(mut srv, mut s, true)
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    if slot_id < 0 || slot_id >= 9i32 {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+    let slot = slot_id.to_u64()
+    let be_opt = srv.stage6.block_entities.remove(pos)
+    let changed = false
+    if move be_opt is .Some(be) {
+        match move be {
+            .Crafter(c) => {
+                if xb_menu.is_empty(c.slots[slot]) {
+                    let bit = 1u16 << slot.to_u16()
+                    if new_state {
+                        c.disabled_slots = c.disabled_slots & (0xFFFFu16 ^ bit)
+                    } else {
+                        c.disabled_slots = c.disabled_slots | bit
+                    }
+                    changed = true
+                }
+                srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Crafter(move c))
+            },
+            other => srv.stage6.block_entities.insert(pos, move other),
+        }
+    }
+    if changed {
+        stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+        let _ = menu_crafter_send_content(mut srv, s)
+        let _ = wi_send_cursor(mut srv, s.conn_id, s.inventory.cursor, "")
+    }
+    srv.sessions.insert(conn_raw, move s)
+}

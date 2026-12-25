@@ -1,0 +1,578 @@
+/// Unit tests, zero-alloc `@budget` guards, and VM-fuzzable duel invariants for `xb_combat`.
+namespace xb_combat
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+priv fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+priv fn base_hurt_state(hp: f32) -> HurtState {
+    HurtState {
+        health: hp,
+        max_health: 20.0f32,
+        absorption: 0.0f32,
+        invuln_ticks: 0u8,
+        last_hurt_raw: 0.0f32,
+        has_totem: false,
+        shield_blocking: false,
+        shield_cooldown_ticks: 0u16,
+        is_creative_or_spectator: false,
+    }
+}
+
+priv fn base_attacker(weapon: WeaponStats) -> AttackerState {
+    AttackerState {
+        x: 0.0,
+        y: 64.0,
+        z: 0.0,
+        yaw: 0.0f32,
+        vx: 0.0,
+        vz: 0.0,
+        on_ground: true,
+        fall_distance: 0.0,
+        sprinting: false,
+        in_water: false,
+        on_ladder: false,
+        blind: false,
+        ticks_since_last_attack: 100u32,
+        weapon,
+        sharpness_level: 0u8,
+        knockback_level: 0u8,
+        fire_aspect_level: 0u8,
+        sweeping_level: 0u8,
+        strength_bonus: 0.0f32,
+        weakness_penalty: 0.0f32,
+        enchant_bonus: 0.0f32,
+        fall_bonus: 0.0f32,
+    }
+}
+
+priv fn base_target(entity_id: i32, x: f64, z: f64, yaw: f32) -> TargetState {
+    TargetState {
+        entity_id,
+        x,
+        y: 64.0,
+        z,
+        yaw,
+        hurt: base_hurt_state(20.0f32),
+        armor: ArmorProfile.empty(),
+        blocks: BlocksAttacks.default(),
+    }
+}
+
+priv fn sum_armor_set(h: str, c: str, l: str, b: str) -> (f32, f32, f32) {
+    let (a1, t1, k1) = armor_stats_by_name(h)
+    let (a2, t2, k2) = armor_stats_by_name(c)
+    let (a3, t3, k3) = armor_stats_by_name(l)
+    let (a4, t4, k4) = armor_stats_by_name(b)
+    (a1 + a2 + a3 + a4, t1 + t2 + t3 + t4, k1 + k2 + k3 + k4)
+}
+
+test "vanilla weapon and armor lookup tables" {
+    let fist = weapon_stats_by_name("")
+    assert fist.class == WeaponClass.Fist
+    assert approx_f32(fist.base_damage, 1.0f32, 1.0e-5f32)
+    assert approx_f32(fist.attack_speed, 4.0f32, 1.0e-5f32)
+    assert !fist.disables_shield
+
+    // Swords
+    assert approx_f32(weapon_stats_by_name("wooden_sword").base_damage, 4.0f32, 1.0e-5f32)
+    assert approx_f32(weapon_stats_by_name("golden_sword").base_damage, 4.0f32, 1.0e-5f32)
+    assert approx_f32(weapon_stats_by_name("stone_sword").base_damage, 5.0f32, 1.0e-5f32)
+    assert approx_f32(weapon_stats_by_name("iron_sword").base_damage, 6.0f32, 1.0e-5f32)
+    let ds = weapon_stats_by_name("minecraft:diamond_sword")
+    assert ds.class == WeaponClass.Sword
+    assert approx_f32(ds.base_damage, 7.0f32, 1.0e-5f32)
+    assert approx_f32(ds.attack_speed, 1.6f32, 1.0e-5f32)
+    assert !ds.disables_shield
+    assert approx_f32(weapon_stats_by_name("netherite_sword").base_damage, 8.0f32, 1.0e-5f32)
+
+    // Axes (all disable shields)
+    let wa = weapon_stats_by_name("wooden_axe")
+    assert wa.class == WeaponClass.Axe && wa.disables_shield
+    assert approx_f32(wa.base_damage, 7.0f32, 1.0e-5f32)
+    assert approx_f32(wa.attack_speed, 0.8f32, 1.0e-5f32)
+
+    let ga = weapon_stats_by_name("golden_axe")
+    assert ga.disables_shield && approx_f32(ga.base_damage, 7.0f32, 1.0e-5f32) && approx_f32(ga.attack_speed, 1.0f32, 1.0e-5f32)
+
+    let sa = weapon_stats_by_name("stone_axe")
+    assert sa.disables_shield && approx_f32(sa.base_damage, 9.0f32, 1.0e-5f32) && approx_f32(sa.attack_speed, 0.8f32, 1.0e-5f32)
+
+    let ia = weapon_stats_by_name("iron_axe")
+    assert ia.disables_shield && approx_f32(ia.base_damage, 9.0f32, 1.0e-5f32) && approx_f32(ia.attack_speed, 0.9f32, 1.0e-5f32)
+
+    let da = weapon_stats_by_name("diamond_axe")
+    assert da.disables_shield && approx_f32(da.base_damage, 9.0f32, 1.0e-5f32) && approx_f32(da.attack_speed, 1.0f32, 1.0e-5f32)
+
+    let na = weapon_stats_by_name("minecraft:netherite_axe")
+    assert na.disables_shield && approx_f32(na.base_damage, 10.0f32, 1.0e-5f32) && approx_f32(na.attack_speed, 1.0f32, 1.0e-5f32)
+
+    // Trident, pickaxes, shovels
+    let tr = weapon_stats_by_name("trident")
+    assert tr.class == WeaponClass.Trident && approx_f32(tr.base_damage, 9.0f32, 1.0e-5f32) && approx_f32(tr.attack_speed, 1.1f32, 1.0e-5f32)
+    assert approx_f32(weapon_stats_by_name("diamond_pickaxe").base_damage, 5.0f32, 1.0e-5f32)
+    assert approx_f32(weapon_stats_by_name("netherite_pickaxe").base_damage, 6.0f32, 1.0e-5f32)
+    assert approx_f32(weapon_stats_by_name("iron_shovel").base_damage, 4.5f32, 1.0e-5f32)
+    assert approx_f32(weapon_stats_by_name("diamond_shovel").base_damage, 5.5f32, 1.0e-5f32)
+
+    // Full armor sets
+    let (la, lt, lk) = sum_armor_set("leather_helmet", "leather_chestplate", "leather_leggings", "leather_boots")
+    assert approx_f32(la, 7.0f32, 1.0e-5f32) && approx_f32(lt, 0.0f32, 1.0e-5f32) && approx_f32(lk, 0.0f32, 1.0e-5f32)
+
+    let (ga2, _, _) = sum_armor_set("golden_helmet", "golden_chestplate", "golden_leggings", "golden_boots")
+    assert approx_f32(ga2, 11.0f32, 1.0e-5f32)
+
+    let (ca, _, _) = sum_armor_set("chainmail_helmet", "chainmail_chestplate", "chainmail_leggings", "chainmail_boots")
+    assert approx_f32(ca, 12.0f32, 1.0e-5f32)
+
+    let (ia2, _, _) = sum_armor_set("iron_helmet", "iron_chestplate", "iron_leggings", "iron_boots")
+    assert approx_f32(ia2, 15.0f32, 1.0e-5f32)
+
+    let (da2, dt, dk) = sum_armor_set("minecraft:diamond_helmet", "diamond_chestplate", "diamond_leggings", "diamond_boots")
+    assert approx_f32(da2, 20.0f32, 1.0e-5f32) && approx_f32(dt, 8.0f32, 1.0e-5f32) && approx_f32(dk, 0.0f32, 1.0e-5f32)
+
+    let (na2, nt, nk) = sum_armor_set("minecraft:netherite_helmet", "minecraft:netherite_chestplate", "minecraft:netherite_leggings", "minecraft:netherite_boots")
+    assert approx_f32(na2, 20.0f32, 1.0e-5f32) && approx_f32(nt, 12.0f32, 1.0e-5f32) && approx_f32(nk, 0.4f32, 1.0e-5f32)
+}
+
+test "diamond sword cooldown curve and crit sharpness order" {
+    let ds = weapon_stats_by_name("diamond_sword")
+    // Period = 20.0 / 1.6 = 12.5 ticks
+    let s0 = attack_strength_scale(0u32, ds.attack_speed)
+    let s6 = attack_strength_scale(6u32, ds.attack_speed)
+    let s12 = attack_strength_scale(12u32, ds.attack_speed)
+    let s13 = attack_strength_scale(13u32, ds.attack_speed)
+    assert approx_f32(s0, 0.04f32, 1.0e-4f32)
+    assert approx_f32(s6, 0.52f32, 1.0e-4f32)
+    assert approx_f32(s12, 1.0f32, 1.0e-4f32)
+    assert approx_f32(s13, 1.0f32, 1.0e-4f32)
+
+    // Damage at t=0: 7.0 * (0.2 + 0.04^2 * 0.8) = 1.40896
+    let att0 = base_attacker(ds)
+    att0.ticks_since_last_attack = 0u32
+    let r0 = resolve_melee_attack(att0, base_target(2, 0.0, 2.0, 180.0f32))
+    assert approx_f32(r0.raw_damage, 7.0f32 * (0.2f32 + 0.04f32 * 0.04f32 * 0.8f32), 1.0e-4f32)
+    assert !r0.is_crit
+
+    // Crit diamond sword + Sharpness V: (7.0 * 1.5) + (0.5 * 5 + 0.5) = 10.5 + 3.0 = 13.5
+    let att_crit = base_attacker(ds)
+    att_crit.on_ground = false
+    att_crit.fall_distance = 0.5
+    att_crit.sharpness_level = 5u8
+    att_crit.fire_aspect_level = 2u8
+    let rc = resolve_melee_attack(att_crit, base_target(2, 0.0, 2.0, 180.0f32))
+    assert rc.is_crit
+    assert !rc.is_sweep
+    assert approx_f32(rc.raw_damage, 13.5f32, 1.0e-4f32)
+    assert rc.fire_ticks == 160u32
+
+    // No crit while sprinting
+    let att_sprint = base_attacker(ds)
+    att_sprint.on_ground = false
+    att_sprint.fall_distance = 0.5
+    att_sprint.sharpness_level = 5u8
+    att_sprint.fire_aspect_level = 2u8
+    att_sprint.sprinting = true
+    let rs = resolve_melee_attack(att_sprint, base_target(2, 0.0, 2.0, 180.0f32))
+    assert !rs.is_crit
+    assert approx_f32(rs.raw_damage, 10.0f32, 1.0e-4f32)
+    assert rs.sprint_cleared
+
+    // No crit while on ground
+    let att_ground = base_attacker(ds)
+    att_ground.on_ground = true
+    att_ground.fall_distance = 0.5
+    att_ground.sharpness_level = 5u8
+    let rg = resolve_melee_attack(att_ground, base_target(2, 0.0, 2.0, 180.0f32))
+    assert !rg.is_crit
+}
+
+test "armor toughness resistance and protection epf mitigation" {
+    let diamond = ArmorProfile.new(20.0f32, 8.0f32, 0.0f32, 0u8, 0u8)
+    let netherite = ArmorProfile.new(20.0f32, 12.0f32, 0.4f32, 0u8, 0u8)
+
+    // Raw 10.0 vs full diamond: eff = 20 - 40/16 = 17.5 -> 10 * (1 - 17.5/25) = 3.0
+    assert approx_f32(mitigate_damage(10.0f32, DamageKind.PlayerAttack, diamond), 3.0f32, 1.0e-4f32)
+
+    // Raw 10.0 vs full netherite: eff = 20 - 40/20 = 18.0 -> 10 * (1 - 18/25) = 2.8
+    assert approx_f32(mitigate_damage(10.0f32, DamageKind.PlayerAttack, netherite), 2.8f32, 1.0e-4f32)
+
+    // Full diamond + Resistance II (0.6x) + Protection IV EPF 16 (1 - 16/25 = 0.36x)
+    // 3.0 * 0.6 * 0.36 = 0.648
+    let diamond_buffed = ArmorProfile.new(20.0f32, 8.0f32, 0.0f32, 2u8, 16u8)
+    assert approx_f32(mitigate_damage(10.0f32, DamageKind.PlayerAttack, diamond_buffed), 0.648f32, 1.0e-4f32)
+
+    // Full netherite + Resistance II + EPF 16: 2.8 * 0.6 * 0.36 = 0.6048
+    let neth_buffed = ArmorProfile.new(20.0f32, 12.0f32, 0.4f32, 2u8, 16u8)
+    assert approx_f32(mitigate_damage(10.0f32, DamageKind.PlayerAttack, neth_buffed), 0.6048f32, 1.0e-4f32)
+
+    // Resistance V = 0.0x damage
+    let res5 = ArmorProfile.new(0.0f32, 0.0f32, 0.0f32, 5u8, 0u8)
+    assert approx_f32(mitigate_damage(20.0f32, DamageKind.PlayerAttack, res5), 0.0f32, 1.0e-5f32)
+
+    // EPF caps at 20 (80% max reduction)
+    let epf_cap = ArmorProfile.new(0.0f32, 0.0f32, 0.0f32, 0u8, 25u8)
+    assert approx_f32(mitigate_damage(10.0f32, DamageKind.Magic, epf_cap), 2.0f32, 1.0e-4f32)
+
+    // Void & Starve bypass both armor and magic
+    assert approx_f32(mitigate_damage(10.0f32, DamageKind.Void, neth_buffed), 10.0f32, 1.0e-4f32)
+    assert approx_f32(mitigate_damage(10.0f32, DamageKind.Starve, neth_buffed), 10.0f32, 1.0e-4f32)
+    // Magic bypasses armor but applies Resistance + EPF: 10 * 0.6 * 0.36 = 2.16
+    assert approx_f32(mitigate_damage(10.0f32, DamageKind.Magic, diamond_buffed), 2.16f32, 1.0e-4f32)
+}
+
+test "iframes rejection and higher damage delta override" {
+    let st = base_hurt_state(20.0f32)
+    let res1 = apply_hurt_with_iframes(st, 6.0f32, DamageKind.PlayerAttack, ArmorProfile.empty(), ShieldContext.None)
+    assert res1.applied
+    assert res1.knockback_allowed
+    assert res1.new_invuln_ticks == 20u8
+    assert approx_f32(res1.final_damage, 6.0f32, 1.0e-4f32)
+    assert approx_f32(res1.new_health, 14.0f32, 1.0e-4f32)
+
+    let during_iframes = HurtState {
+        health: res1.new_health,
+        max_health: 20.0f32,
+        absorption: res1.new_absorption,
+        invuln_ticks: res1.new_invuln_ticks,
+        last_hurt_raw: res1.new_last_hurt_raw,
+        has_totem: false,
+        shield_blocking: false,
+        shield_cooldown_ticks: 0u16,
+        is_creative_or_spectator: false,
+    }
+
+    // Equal or lower damage ignored during i-frames
+    let res_rej = apply_hurt_with_iframes(during_iframes, 6.0f32, DamageKind.PlayerAttack, ArmorProfile.empty(), ShieldContext.None)
+    assert !res_rej.applied
+    assert approx_f32(res_rej.new_health, 14.0f32, 1.0e-4f32)
+
+    // Higher damage (10.0 vs last 6.0) applies only delta (4.0) with NO knockback
+    let res_ovr = apply_hurt_with_iframes(during_iframes, 10.0f32, DamageKind.PlayerAttack, ArmorProfile.empty(), ShieldContext.None)
+    assert res_ovr.applied
+    assert !res_ovr.knockback_allowed
+    assert res_ovr.new_invuln_ticks == 20u8
+    assert approx_f32(res_ovr.final_damage, 4.0f32, 1.0e-4f32)
+    assert approx_f32(res_ovr.new_last_hurt_raw, 10.0f32, 1.0e-4f32)
+    assert approx_f32(res_ovr.new_health, 10.0f32, 1.0e-4f32)
+}
+
+test "shield frontal block backstab bypass and axe disable" {
+    let target = base_target(2, 0.0, 2.0, 180.0f32)
+    target.hurt.shield_blocking = true
+
+    // Attacker at (0,0), target at (0,2) facing yaw=180 (-Z toward attacker): blocked!
+    let sword = weapon_stats_by_name("diamond_sword")
+    let rs = resolve_melee_attack(base_attacker(sword), target)
+    assert rs.resolution.blocked_by_shield
+    assert !rs.resolution.shield_disabled
+    assert rs.resolution.shield_durability_cost == 8u16
+    assert approx_f32(rs.resolution.final_damage, 0.0f32, 1.0e-5f32)
+    assert approx_f32(rs.target_hurt.health, 20.0f32, 1.0e-5f32)
+
+    // Axe disables shield for 100 ticks
+    let axe = weapon_stats_by_name("netherite_axe")
+    let ra = resolve_melee_attack(base_attacker(axe), target)
+    assert ra.resolution.blocked_by_shield
+    assert ra.resolution.shield_disabled
+    assert ra.resolution.shield_durability_cost == 11u16
+    assert ra.target_hurt.shield_cooldown_ticks == 100u16
+
+    // Backstab (target facing yaw=0, away from attacker at z=0) bypasses shield!
+    let back_target = base_target(2, 0.0, 2.0, 0.0f32)
+    back_target.hurt.shield_blocking = true
+    let rb = resolve_melee_attack(base_attacker(sword), back_target)
+    assert !rb.resolution.blocked_by_shield
+    assert rb.resolution.applied
+    assert approx_f32(rb.target_hurt.health, 13.0f32, 1.0e-4f32)
+}
+
+test "totem of undying saves from lethal hit except void and absorption first" {
+    let st = base_hurt_state(5.0f32)
+    st.absorption = 4.0f32
+    st.has_totem = true
+
+    // Non-lethal absorption absorption-first deduction
+    let r_abs = apply_hurt_with_iframes(st, 6.0f32, DamageKind.Arrow, ArmorProfile.empty(), ShieldContext.None)
+    assert r_abs.applied && !r_abs.totem_triggered && !r_abs.died
+    assert approx_f32(r_abs.new_absorption, 0.0f32, 1.0e-4f32)
+    assert approx_f32(r_abs.new_health, 3.0f32, 1.0e-4f32)
+
+    // Lethal melee triggers totem -> hp 1.0, absorption 8.0
+    let r_tot = apply_hurt_with_iframes(st, 15.0f32, DamageKind.PlayerAttack, ArmorProfile.empty(), ShieldContext.None)
+    assert r_tot.totem_triggered && !r_tot.died
+    assert approx_f32(r_tot.new_health, 1.0f32, 1.0e-5f32)
+    assert approx_f32(r_tot.new_absorption, 8.0f32, 1.0e-5f32)
+
+    // Void ignores totem and creative immunity
+    let r_void = apply_hurt_with_iframes(st, 20.0f32, DamageKind.Void, ArmorProfile.empty(), ShieldContext.None)
+    assert !r_void.totem_triggered && r_void.died
+    assert approx_f32(r_void.new_health, 0.0f32, 1.0e-5f32)
+
+    let creative = st
+    creative.is_creative_or_spectator = true
+    let r_cr_atk = apply_hurt_with_iframes(creative, 20.0f32, DamageKind.PlayerAttack, ArmorProfile.empty(), ShieldContext.None)
+    assert !r_cr_atk.applied
+    let r_cr_void = apply_hurt_with_iframes(creative, 20.0f32, DamageKind.Void, ArmorProfile.empty(), ShieldContext.None)
+    assert r_cr_void.applied && r_cr_void.died
+}
+
+test "sweep attack damage and netherite knockback resistance" {
+    let ds = weapon_stats_by_name("diamond_sword")
+    let att = base_attacker(ds)
+    att.sweeping_level = 3u8
+    att.knockback_level = 1u8
+
+    let target = base_target(2, 0.0, 2.0, 180.0f32)
+    let r = resolve_melee_attack(att, target)
+    assert r.is_sweep
+    // Sweeping Edge III = 75% of 7.0 + 1.0 = 6.25
+    assert approx_f32(r.sweep_damage, 6.25f32, 1.0e-4f32)
+    assert approx_f64(r.kb_vz, 0.9, 1.0e-3)
+
+    // Netherite knockback resistance (0.4) scales knockback by 0.6x
+    let target_n = base_target(2, 0.0, 2.0, 180.0f32)
+    target_n.armor = ArmorProfile.new(20.0f32, 12.0f32, 0.4f32, 0u8, 0u8)
+    let rn = resolve_melee_attack(att, target_n)
+    assert approx_f64(rn.kb_vz, 0.9 * 0.6, 1.0e-3)
+}
+
+test "bow charge curve swept arrow hit ender pearl and splash potion" {
+    assert approx_f64(bow_charge_velocity(0u32), 0.0, 1.0e-6)
+    assert approx_f64(bow_charge_velocity(10u32), 1.25, 1.0e-6)
+    assert approx_f64(bow_charge_velocity(20u32), 3.0, 1.0e-6)
+    assert !bow_is_crit(19u32)
+    assert bow_is_crit(20u32)
+
+    // Splash potion attenuation
+    assert approx_f32(splash_potion_attenuation(0.0), 1.0f32, 1.0e-5f32)
+    assert approx_f32(splash_potion_attenuation(2.0), 0.5f32, 1.0e-5f32)
+    assert approx_f32(splash_potion_attenuation(4.0), 0.0f32, 1.0e-5f32)
+    assert approx_f32(splash_potion_attenuation(5.5), 0.0f32, 1.0e-5f32)
+
+    // World with void chunk at (0,0) and a stone wall at (0, 65, 5)
+    let world = xb_world_core.WorldMap.new()
+    let _ = world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), -64, 24, 0u32)
+    let _ = world.set_block_checked(xb_math.BlockPos.new(0, 65, 5), 1u32)
+
+    // Swept arrow hits entity hitbox at z in [2.2, 2.8] before reaching wall at z=5
+    let speed = bow_charge_velocity(20u32)
+    let arrow = spawn_projectile(
+        ProjectileKind.Arrow,
+        1,
+        0.5, 65.5, 0.5,
+        0.0f32, 0.0f32,
+        speed,
+        5u8,
+        2u8,
+        true,
+        0u8,
+    )
+    let cand = [TargetHitbox.new(42, xb_math.Aabb.new(0.0, 64.0, 2.2, 1.0, 66.0, 2.8))]
+    let hit_ent = step_projectile(mut arrow, world, cand, .None)
+    assert hit_ent.kind == HitKind.Entity
+    assert hit_ent.entity_id == 42
+    assert !arrow.alive
+    // Base = ceil(3.0 * 2.0) = 6, Power V = +3.0, crit in [0, 4] -> damage in [9.0, 13.0]
+    assert hit_ent.damage >= 9.0f32 && hit_ent.damage <= 13.0f32
+    assert approx_f64(hit_ent.knockback_z, 1.2, 1.0e-3)
+
+    // Arrow without entity hits stone block at (0, 65, 5) in 2 ticks
+    let arrow2 = spawn_projectile(
+        ProjectileKind.Arrow,
+        1,
+        0.5, 65.5, 0.5,
+        0.0f32, 0.0f32,
+        speed,
+        0u8,
+        0u8,
+        false,
+        0u8,
+    )
+    let empty_cands: Vec<TargetHitbox> = []
+    let h1 = step_projectile(mut arrow2, world, empty_cands.view_of(), .None)
+    assert h1.kind == HitKind.None && arrow2.alive
+    let h2 = step_projectile(mut arrow2, world, empty_cands.view_of(), .None)
+    assert h2.kind == HitKind.Block
+    assert h2.block_pos == xb_math.BlockPos.new(0, 65, 5)
+    assert arrow2.in_ground && !arrow2.alive
+
+    // Ender pearl hits floor at y=60 and reports 5.0 teleport fall damage
+    let _ = world.set_block_checked(xb_math.BlockPos.new(0, 60, 0), 1u32)
+    let pearl = spawn_projectile(
+        ProjectileKind.EnderPearl,
+        1,
+        0.5, 61.5, 0.5,
+        0.0f32, 90.0f32,
+        1.5,
+        0u8,
+        0u8,
+        false,
+        0u8,
+    )
+    let hp = step_projectile(mut pearl, world, empty_cands.view_of(), .None)
+    assert hp.kind == HitKind.Block
+    assert approx_f32(hp.ender_pearl_damage, 5.0f32, 1.0e-5f32)
+    assert !pearl.alive && !pearl.in_ground
+}
+
+// ---- Zero-alloc @budget guards ----
+
+@budget(max_heap_allocs: 0)
+priv fn guarded_mitigate(raw: f32, kind: DamageKind, armor: ArmorProfile) -> f32 {
+    mitigate_damage(raw, kind, armor)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn guarded_melee(att: AttackerState, target: TargetState) -> MeleeResult {
+    resolve_melee_attack(att, target)
+}
+
+test "zero-alloc budget on mitigate_damage and resolve_melee_attack" {
+    let armor = ArmorProfile.new(20.0f32, 12.0f32, 0.4f32, 2u8, 16u8)
+    let m = guarded_mitigate(10.0f32, DamageKind.PlayerAttack, armor)
+    assert approx_f32(m, 0.6048f32, 1.0e-4f32)
+
+    let ds = WeaponStats.new(WeaponClass.Sword, 7.0f32, 1.6f32, false)
+    let att = base_attacker(ds)
+    att.sharpness_level = 5u8
+    att.sweeping_level = 3u8
+    let target = base_target(2, 0.0, 2.0, 180.0f32)
+    target.armor = armor
+    let r = guarded_melee(att, target)
+    assert r.resolution.applied && r.is_sweep
+}
+
+// ---- Pure-Blood VM-fuzzable duel invariant test ----
+
+priv fn gen_damage_kind(pick: u64) -> DamageKind {
+    match pick {
+        0u64 => DamageKind.PlayerAttack,
+        1u64 => DamageKind.Arrow,
+        2u64 => DamageKind.Trident,
+        3u64 => DamageKind.Magic,
+        4u64 => DamageKind.Fall,
+        5u64 => DamageKind.Fire,
+        6u64 => DamageKind.Lava,
+        7u64 => DamageKind.Void,
+        8u64 => DamageKind.Starve,
+        9u64 => DamageKind.Wither,
+        10u64 => DamageKind.Poison,
+        11u64 => DamageKind.Kinetic,
+        12u64 => DamageKind.Explosion,
+        13u64 => DamageKind.EnderPearl,
+        _ => DamageKind.Generic,
+    }
+}
+
+priv fn gen_weapon(pick: u64) -> WeaponStats {
+    match pick {
+        0u64 => WeaponStats.fist(),
+        1u64 => WeaponStats.new(WeaponClass.Sword, 7.0f32, 1.6f32, false),
+        2u64 => WeaponStats.new(WeaponClass.Sword, 8.0f32, 1.6f32, false),
+        3u64 => WeaponStats.new(WeaponClass.Axe, 9.0f32, 1.0f32, true),
+        4u64 => WeaponStats.new(WeaponClass.Axe, 10.0f32, 1.0f32, true),
+        _ => WeaponStats.new(WeaponClass.Trident, 9.0f32, 1.1f32, false),
+    }
+}
+
+test "fuzz combat duel invariants and determinism" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let steps = random.uint_span(4u64, 24u64)
+
+    let a_hurt = base_hurt_state(random.uint_span(1u64, 20u64).to_f32())
+    a_hurt.has_totem = random.pick(3u64) == 0u64
+    a_hurt.absorption = random.uint_span(0u64, 8u64).to_f32()
+    let b_hurt = base_hurt_state(random.uint_span(1u64, 20u64).to_f32())
+    b_hurt.has_totem = random.pick(3u64) == 0u64
+    b_hurt.absorption = random.uint_span(0u64, 8u64).to_f32()
+
+    let a_armor = ArmorProfile.new(
+        random.uint_span(0u64, 20u64).to_f32(),
+        random.uint_span(0u64, 12u64).to_f32(),
+        random.uint_span(0u64, 10u64).to_f32() / 10.0f32,
+        random.uint_span(0u64, 5u64).to_u8(),
+        random.uint_span(0u64, 20u64).to_u8(),
+    )
+    let b_armor = ArmorProfile.new(
+        random.uint_span(0u64, 20u64).to_f32(),
+        random.uint_span(0u64, 12u64).to_f32(),
+        random.uint_span(0u64, 10u64).to_f32() / 10.0f32,
+        random.uint_span(0u64, 5u64).to_u8(),
+        random.uint_span(0u64, 20u64).to_u8(),
+    )
+
+    for _ in 0..steps {
+        a_hurt = a_hurt.tick()
+        b_hurt = b_hurt.tick()
+
+        let w = gen_weapon(random.pick(6u64))
+        let att = base_attacker(w)
+        att.yaw = random.int_span(-180, 180).to_f32()
+        att.ticks_since_last_attack = random.uint_span(0u64, 25u64).to_u32()
+        att.on_ground = random.pick(2u64) == 0u64
+        att.fall_distance = random.uint_span(0u64, 3u64).to_f64()
+        att.sprinting = random.pick(2u64) == 0u64
+        att.sharpness_level = random.uint_span(0u64, 5u64).to_u8()
+        att.knockback_level = random.uint_span(0u64, 2u64).to_u8()
+        att.fire_aspect_level = random.uint_span(0u64, 2u64).to_u8()
+        att.sweeping_level = random.uint_span(0u64, 3u64).to_u8()
+
+        b_hurt.shield_blocking = random.pick(3u64) == 0u64
+        let target = TargetState {
+            entity_id: 2,
+            x: random.int_span(-3, 3).to_f64(),
+            y: 64.0,
+            z: random.int_span(-3, 3).to_f64(),
+            yaw: random.int_span(-180, 180).to_f32(),
+            hurt: b_hurt,
+            armor: b_armor,
+            blocks: BlocksAttacks.default(),
+        }
+
+        let r1 = resolve_melee_attack(att, target)
+        let r2 = resolve_melee_attack(att, target)
+
+        // Determinism
+        assert r1.raw_damage.to_bits() == r2.raw_damage.to_bits()
+        assert r1.resolution.final_damage.to_bits() == r2.resolution.final_damage.to_bits()
+        assert r1.kb_vx.to_bits() == r2.kb_vx.to_bits()
+        assert r1.kb_vz.to_bits() == r2.kb_vz.to_bits()
+
+        // Finite & bounded invariants
+        assert std.f32.is_finite(r1.raw_damage) && r1.raw_damage >= 0.0f32
+        assert std.f32.is_finite(r1.resolution.final_damage) && r1.resolution.final_damage >= 0.0f32
+        assert std.f32.is_finite(r1.sweep_damage) && r1.sweep_damage >= 0.0f32
+        assert std.f64.is_finite(r1.kb_vx) && std.f64.is_finite(r1.kb_vy) && std.f64.is_finite(r1.kb_vz)
+        assert r1.target_hurt.health >= 0.0f32 && r1.target_hurt.health <= r1.target_hurt.max_health
+        assert r1.target_hurt.absorption >= 0.0f32
+
+        if r1.resolution.totem_triggered {
+            assert !r1.resolution.died
+            assert approx_f32(r1.target_hurt.health, TOTEM_HEALTH, 1.0e-5f32)
+            assert approx_f32(r1.target_hurt.absorption, TOTEM_ABSORPTION, 1.0e-5f32)
+            assert !r1.target_hurt.has_totem
+        }
+        if r1.resolution.shield_disabled {
+            assert r1.target_hurt.shield_cooldown_ticks == SHIELD_DISABLE_TICKS
+        }
+        if r1.resolution.blocked_by_shield {
+            assert approx_f32(r1.resolution.final_damage, 0.0f32, 1.0e-5f32)
+        }
+
+        // Also fuzz arbitrary DamageKind mitigation against a_armor.
+        let dk = gen_damage_kind(random.pick(15u64))
+        let raw_env = random.uint_span(0u64, 40u64).to_f32()
+        let mit = mitigate_damage(raw_env, dk, a_armor)
+        assert std.f32.is_finite(mit) && mit >= 0.0f32 && mit <= raw_env + 1.0e-4f32
+
+        b_hurt = r1.target_hurt
+        if b_hurt.health <= 0.0f32 {
+            break
+        }
+    }
+}

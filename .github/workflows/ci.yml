@@ -5,193 +5,102 @@ on:
     branches:
       - main
   pull_request:
+    branches:
+      - main
   workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
+  BLOOD_VERSION: "0.0.23"
+  BLOOD_INSTALLER_REF: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+  BLOOD_INSTALLER_SHA256: "efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3"
+  BLOOD_CPU: "generic"
 
 jobs:
-  eula-and-notices:
-    name: EULA Compliance & Third-Party Notices
-    runs-on: ubuntu-latest
+  check-and-test:
+    name: Check, Audit & Test (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@master
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
-          toolchain: 1.98.1
+          fetch-depth: 0
 
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Run automated EULA compliance audit
-        run: cargo run --locked -p beichen-vanilla-extract -- check-eula
-
-      - name: Run vanilla-extract unit tests
-        run: cargo test --locked -p beichen-vanilla-extract
-
-      - name: Verify third-party provenance notices
-        run: python3 tools/parity/notices_check.py
-
-      - name: Check SMP schedules and differential runner
+      - name: Configure Blood cache paths
         run: |
-          node tools/lockstep/lockstep.js --selftest
-          node tools/smp/soak-lib.check.mjs
-          bash deploy/smp/tests/test-offline.sh
-          python3 tools/parity/test_runner.py
-          python3 -m unittest discover -s tools/save_diff -p 'test_smp_gate.py'
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
+          echo "BLOOD_DB=$RUNNER_TEMP/blood-db" >> "$GITHUB_ENV"
 
-  smp-differential:
-    name: Bot-only SMP / Vanilla 26.4.1
-    # Never run untrusted PR code on the machine holding the private assets.
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.SMP_LAB_ENABLED == 'true'
-    runs-on: [self-hosted, linux, smp-lab]
-    timeout-minutes: 180
-    env:
-      BEICHEN_PARITY_PIN: '26.4.1'
-    steps:
-      - uses: actions/checkout@v4
+      - name: Install system prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            libssl-dev \
+            binutils \
+            curl \
+            ca-certificates \
+            tar \
+            gzip \
+            python3
+
+      - name: Cache Blood ${{ env.BLOOD_VERSION }} toolchain
+        id: cache-blood
+        uses: actions/cache@v4
         with:
-          persist-credentials: false
-      - id: build
-        name: Use the operator's pinned local bundle and accepted EULA
+          path: |
+            ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+            ~/.blood/bin
+            ~/.blood/default
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-22bc7b48
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.cache-blood.outputs.cache-hit != 'true'
         run: |
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/smp-target"
-          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
-          echo "SMP_SERVER=$CARGO_TARGET_DIR/debug/beichenmc" >> "$GITHUB_ENV"
-          test -f "$SMP_EULA_FILE"
-          test -f "$BEICHEN_DATA_DIR/meta.json"
-          test -f "$BEICHEN_TEST_WORLD/level.dat"
-          test -f "$SMP_VANILLA_HOME/server-26.4.1.jar"
-          ln -s "$SMP_VANILLA_HOME" .vanilla-26.4.1
-          cargo build --locked -p beichen-server --bin beichenmc --no-default-features
-      # These crates include tests that open the extracted block, item, biome
-      # and worldgen registries. Run the entire libraries without filters here.
-      - name: Run registry-backed Rust suites with the pinned bundle
-        run: cargo test --locked --no-fail-fast --lib -p beichen-state -p beichen-bedrock -p beichen-native-host
-      - name: Run Java differentials
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 tools/parity/runner.py run --kind parity --jobs-max 4 --run-dir run/java
-      - name: Check tagged items across both engines
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+          installer="$(mktemp "$RUNNER_TEMP/blood-install.XXXXXX.sh")"
+          trap 'rm -f "$installer"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/raw/${BLOOD_INSTALLER_REF}/tools/install/install.sh" -o "$installer"
+          echo "${BLOOD_INSTALLER_SHA256}  ${installer}" | sha256sum -c -
+          sh "$installer" --version "$BLOOD_VERSION"
+
+      - name: Add Blood to PATH and verify
         run: |
-          python3 tools/smp/lab.py restart --cross --bots 6 --out-dir run/ownership
-          python3 tools/smp/lab.py restart --export --bots 6 --out-dir run/export
-      - name: Capture a real bot report
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 tools/smp/lab.py report --out-dir run/bug-lab
-      - name: Round-trip the SMP world
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 tools/save_diff.py --smp-gate --ticks 1000
-      - name: Check compound scenarios and replay divergences
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Cache Blood incremental store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}
+            ${{ env.BLOOD_DB }}
+          key: blood-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('**/package.blood', 'workspace.blood', 'package.lock') }}
+          restore-keys: |
+            blood-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Type-check workspace
+        run: blood check --all-errors
+
+      - name: Architecture gate
+        run: ./tools/check-arch.sh
+
+      - name: EULA and clean-room hygiene gate
+        run: ./tools/check-eula.sh
+
+      - name: Pre-public audit
         run: |
-          if ! python3 tools/parity/runner.py run --kind lockstep --only smp_ --jobs-max 2 --run-dir run/smp; then
-            python3 tools/parity/runner.py minimize run/smp
-            exit 1
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python3 tools/pre_public_audit.py --skip-git-identities
+          else
+            python3 tools/pre_public_audit.py
           fi
-      - name: Exercise survival with ten offline clients
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: python3 tools/smp/lab.py soak --bots 10 --seconds 300 --out-dir run/soak
 
-  build-and-test:
-    name: Zero-Asset Build & Unit Tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.98.1
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Check workspace (zero Mojang assets)
-        run: cargo check --locked --workspace --exclude worldgen-vanilla-aot
-
-      - name: Check pure-native server (--no-default-features)
-        run: cargo check --locked -p beichen-server --no-default-features
-
-      - name: Run zero-asset tests
-        run: |
-          cargo test --locked -p beichen-plugin-host --test wit_surface
-          # Compile all tests. Execute registry-dependent cases on the trusted
-          # lab above; leave asset-free cases in these same modules on every PR.
-          cargo test --locked -p beichen-state --lib -- \
-            --skip region_jobs::clipboard \
-            --skip region_jobs::pattern \
-            --skip stat_criteria_names_parse_like_vanilla_and_are_never_sampled \
-            --skip anticheat::tests::global_enabled_and_mode_stay_backward_compatible \
-            --skip anticheat::tests::record_event_line_includes_expected_actual_and_confidence \
-            --skip anticheat::tests::server_toml_per_check_forms_reach_the_engine \
-            --skip block_state_parse::tests::block_name_reads_identifier_grammar \
-            --skip block_state_parse::tests::block_properties_keep_their_pinned_cursors \
-            --skip block_state_parse::tests::block_properties_read_before_the_close \
-            --skip entity_util::set_equipment_tests::encode_set_equipment_carries_all_eight_slots_including_saddle \
-            --skip world_state::persist::checkpoint_tests
-          cargo test --locked -p beichen-net --lib -- config::tests online::tests online_mode_tests
-          cargo test --locked -p beichen-bedrock --lib -- \
-            --skip bridge::recipes::tests \
-            --skip bridge::tests \
-            --skip mapping::tests::creative_content_overlay_and_lookups_match_live_bds_archive \
-            --skip mapping::tests::fallback_mappings_assign_nonzero_block_runtime_ids_for_block_items \
-            --skip mapping::tests::mappings_archive_roundtrips_with_blobs_and_waterlogging \
-            --skip bridge::tables::tests::banner_colors_and_all_vanilla_patterns_map \
-            --skip bridge::tables::tests::every_java_264_potion_maps_to_valid_bedrock_aux \
-            --skip bridge::tables::tests::map_colors_and_264_decorations_map_cleanly \
-            --skip bridge::tables::tests::maps_all_core_enchantments_potions_and_abilities \
-            --skip bridge::tables::tests::vanilla_trim_tables_match_synced_registries \
-            --skip mapping::tests::creative_content_overlay_applies_canonical_brids_and_deduplicates_registry \
-            --skip mapping::tests::implicitly_waterlogged_underwater_blocks_emit_layer1_water \
-            --skip mapping::tests::resolve_and_load_archive_path_prefers_versioned_then_falls_back \
-            --skip mapping::tests::segmentable_floor_foliage_hashes_match_bds_states_and_stone_id_stays_canonical \
-            --skip mapping::tests::v26_4_blocks_items_entities_biomes_and_stale_archive_guard
-          cargo test --locked -p beichen-native-host --lib -- \
-            --skip tests::mask_and_dispatch_normalizers_cover_break_gamerule_dim_and_pose
-          # Batch all unfiltered --lib crates into one Cargo invocation so
-          # shared dependencies unify features once and compile in parallel
-          # instead of recompiling per `-p` call.
-          cargo test --locked --lib \
-            -p beichen-proxy \
-            -p mc-nbt \
-            -p mc-random \
-            -p beichen-replay \
-            -p beichen-replay-wasm \
-            -p beichen-auth \
-            -p beichen-online-auth \
-            -p beichen-bans \
-            -p beichen-telemetry \
-            -p beichen-geyser \
-            -p beichen-native-abi \
-            -p beichen-fault \
-            -p beichen-plugin-fmt \
-            -p beichen-plugin-types
-
-  windows-check:
-    name: Windows x86_64 Compile Check
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.98.1
-          targets: x86_64-pc-windows-msvc
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Check Windows binaries (server, proxy, plugin-compile)
-        shell: pwsh
-        env:
-          CFLAGS: "/std:c11"
-        run: |
-          cargo check --locked --target x86_64-pc-windows-msvc -p beichen-server --bin beichenmc --no-default-features --features wasm-plugins,wasm-jit,native-plugins,tls
-          cargo check --locked --target x86_64-pc-windows-msvc -p beichen-proxy --bin beichenmc-proxy --no-default-features
-          cargo check --locked --target x86_64-pc-windows-msvc -p beichen-plugin-compile --bin beichen-plugin-compile
+      - name: Run Blood test suite (source-only, no EULA acceptance)
+        run: blood test --all-reaching --skip-tag vanilla

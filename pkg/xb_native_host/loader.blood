@@ -1,0 +1,649 @@
+/// Native C-ABI addon host loader and lifecycle manager for XBeichen.
+///
+/// Discovers `.so` addons, dlopens them through `native_dl.c`, drives the
+/// `beichen_native_addon_init` / `on_enable` / `on_disable` lifecycle with a
+/// live boxed `ScopedHostCtx`, and stores the loaded manager inside the hot
+/// box referenced by `srv.native_host_box`.
+///
+/// Idle addons (no listened events and no registered commands) stay loaded but
+/// keep `cached_mask == 0u64`, so `srv.native_events_mask` stays `0u64` and the
+/// server pays zero per-tick / per-event overhead for them.
+namespace xb_native_host
+
+// ---------------------------------------------------------------------------
+// Low-level C FFI (native_dl.c)
+// ---------------------------------------------------------------------------
+
+pub extern service NativeDl {
+    fn open(path: std.ffi.CStr) -> u64 = "xb_nat_open";
+    fn close(lib: u64) -> i32 = "xb_nat_close";
+    fn last_error(mut out: [u8]) -> u64 = "xb_nat_last_error";
+    fn init_addon(lib: u64, host_ctx: u64, cfg: [u8]) -> u64 = "xb_nat_init_addon";
+    fn set_trampoline_resp(data: [u8]) -> i32 = "xb_nat_set_trampoline_resp";
+    fn addon_name(slot: u64, mut out: [u8]) -> u64 = "xb_nat_addon_name";
+    fn on_enable(slot: u64, host_ctx: u64) -> i32 = "xb_nat_on_enable";
+    fn on_disable(slot: u64, host_ctx: u64) -> i32 = "xb_nat_on_disable";
+    fn on_tick(slot: u64, host_ctx: u64, tick: u64) -> i32 = "xb_nat_on_tick";
+    fn on_event(slot: u64, host_ctx: u64, kind: u32, payload: [u8]) -> i32 = "xb_nat_on_event";
+    fn on_command(slot: u64, host_ctx: u64, req: [u8]) -> i32 = "xb_nat_on_command";
+    fn on_tab_complete(slot: u64, host_ctx: u64, req: [u8]) -> i32 = "xb_nat_on_tab_complete";
+    fn listened_events(slot: u64) -> u64 = "xb_nat_listened_events";
+    fn owns_command(slot: u64, label: [u8]) -> u8 = "xb_nat_owns_command";
+    fn destroy(slot: u64) -> i32 = "xb_nat_destroy";
+    fn resp_len() -> u64 = "xb_nat_resp_len";
+    fn copy_resp(mut out: [u8]) -> u64 = "xb_nat_copy_resp";
+    fn get_hook_addr(idx: u32) -> u64 = "xb_nat_get_hook_addr";
+}
+
+// ---------------------------------------------------------------------------
+// Public state types
+// ---------------------------------------------------------------------------
+
+pub struct NativeOpenGui {
+    pub title_json: str,
+    pub rows: i32,
+    pub free: bool,
+    pub slots: Map<u32, str>,
+}
+
+pub struct AddonHostState {
+    pub name: str,
+    pub registered_commands: Vec<str>,
+    pub custom_recipes: Vec<str>,
+    pub disabled_vanilla_recipes: Set<str>,
+    pub last_tick_states: Map<i32, xb_native_abi.PlayerTickDto>,
+    pub plugin_perms: Map<str, xb_native_abi.PermSnapshotDto>,
+    pub open_guis: Map<i32, NativeOpenGui>,
+}
+
+pub struct LoadedNativeAddon {
+    pub name: str,
+    pub path: str,
+    pub slot_id: u64,
+    pub enabled: bool,
+    pub cached_mask: u64,
+    pub state: AddonHostState,
+}
+
+pub struct LiveNetBridge {
+    pub reactor: std.sync.Shared<std.sync.Mutex<xb_net.LiveReactor>>,
+    pub frames: std.sync.Shared<xb_net.FramePool>,
+}
+
+pub struct NativeAddonManager {
+    pub addons: Vec<LoadedNativeAddon>,
+    pub cached_combined_mask: u64,
+    pub live_reactor_box: u64,
+}
+
+@derive(Copy)
+pub struct ScopedHostCtx {
+    pub srv_box: u64,
+    pub mgr_box: u64,
+    pub addon_idx: u64,
+}
+
+pub fn AddonHostState.new(name: str) -> AddonHostState {
+    AddonHostState {
+        name: name.clone(),
+        registered_commands: [],
+        custom_recipes: [],
+        disabled_vanilla_recipes: Set.new(),
+        last_tick_states: Map.new(),
+        plugin_perms: Map.new(),
+        open_guis: Map.new(),
+    }
+}
+
+pub fn NativeAddonManager.empty() -> NativeAddonManager {
+    NativeAddonManager {
+        addons: [],
+        cached_combined_mask: 0u64,
+        live_reactor_box: 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Addon discovery
+// ---------------------------------------------------------------------------
+
+priv fn is_addon_file_name(name: str) -> bool {
+    (name.ends_with(".so") && name.len() > 3u64)
+        || (name.ends_with(".dylib") && name.len() > 6u64)
+        || (name.ends_with(".dll") && name.len() > 4u64)
+}
+
+priv fn addon_stem(file_name: str) -> str {
+    if file_name.ends_with(".dylib") && file_name.len() > 6u64 {
+        return file_name[0..(file_name.len() - 6u64)].clone()
+    }
+    if file_name.ends_with(".dll") && file_name.len() > 4u64 {
+        return file_name[0..(file_name.len() - 4u64)].clone()
+    }
+    if file_name.ends_with(".so") && file_name.len() > 3u64 {
+        return file_name[0..(file_name.len() - 3u64)].clone()
+    }
+    file_name.clone()
+}
+
+priv fn path_basename(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0u64
+    for i in 0..n {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            start = i + 1u64
+        }
+    }
+    path[start..n].clone()
+}
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn allowlist_matches(file_name: str, allowlist: [str]) -> bool {
+    let stem = addon_stem(file_name)
+    let bare = if stem.starts_with("lib") && stem.len() > 3u64 {
+        stem[3u64..stem.len()].clone()
+    } else {
+        stem.clone()
+    }
+    for i in 0..allowlist.len() {
+        let a = allowlist[i].trim()
+        if a.is_empty() {
+            continue
+        }
+        if a == file_name || a == stem || a == bare {
+            return true
+        }
+    }
+    false
+}
+
+/// Scans `native_dir` for addon libraries sorted alphabetically. An empty
+/// allowlist admits every addon file; otherwise an entry matches by exact file
+/// name, stem, or stem without a leading `lib` prefix.
+pub fn discover_addon_files(native_dir: str, allowlist: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = try {
+        std.sys.Fs.list(native_dir)?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for i in 0..entries.len() {
+        let kind = entries[i].kind
+        if kind is .File || kind is .Symlink {
+            let fname = entries[i].name.clone()
+            if is_addon_file_name(fname) {
+                if allowlist.len() == 0u64 || allowlist_matches(fname, allowlist) {
+                    out.push(std.path.join(native_dir, fname))
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn is_direct_path_entry(entry: str) -> bool {
+    entry.contains("/") || entry.contains("\\") || is_addon_file_name(entry)
+}
+
+priv fn str_vec_contains(items: Vec<str>, want: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_addon_paths(native_dir: str, allowlist: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for i in 0..allowlist.len() {
+        let entry = allowlist[i].trim()
+        if entry.is_empty() {
+            continue
+        }
+        if is_direct_path_entry(entry) && path_exists(entry) {
+            if !str_vec_contains(files, entry) {
+                files.push(entry.clone())
+            }
+        }
+    }
+    let scanned = discover_addon_files(native_dir, allowlist)
+    for i in 0..scanned.len() {
+        let p = scanned[i]
+        if !str_vec_contains(files, p) {
+            files.push(p.clone())
+        }
+    }
+    files.sort()
+    files
+}
+
+// ---------------------------------------------------------------------------
+// Low-level loader helpers
+// ---------------------------------------------------------------------------
+
+priv fn read_last_error() -> str needs { NativeDl } {
+    let buf: Vec<u8> = Vec.with_capacity(512)
+    for _ in 0..512 {
+        buf.push(0u8)
+    }
+    let n = NativeDl.last_error(mut buf.slice_mut(0, 512))
+    if n == 0u64 {
+        return "unknown native loader error"
+    }
+    let cap = if n > 512u64 { 512u64 } else { n }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..cap {
+        out.push_byte(buf[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn native_last_error_text() -> str needs { NativeDl } {
+    read_last_error()
+}
+
+priv fn open_addon_lib(path: str) -> Result<u64, str> needs { NativeDl } {
+    if path.is_empty() {
+        return .Err("addon path cannot be empty")
+    }
+    if path.contains("\0") {
+        return .Err("addon path contains interior NUL byte")
+    }
+    provide { std.mem.Arena } {
+        let cpath = try {
+            std.ffi.CStr.from_str(path)?
+        } catch {
+            std.Malformed { .. } => return .Err("invalid addon path '$path'"),
+        }
+        let lib = NativeDl.open(cpath)
+        if lib == 0u64 {
+            let err = native_last_error_text()
+            return .Err("dlopen '$path' failed: $err")
+        }
+        .Ok(lib)
+    }
+}
+
+priv fn native_addon_name(slot_id: u64) -> str needs { NativeDl } {
+    if slot_id == 0u64 {
+        return ""
+    }
+    let buf: Vec<u8> = Vec.with_capacity(128)
+    for _ in 0..128 {
+        buf.push(0u8)
+    }
+    let n = NativeDl.addon_name(slot_id, mut buf.slice_mut(0, 128))
+    if n == 0u64 {
+        return ""
+    }
+    let cap = if n > 127u64 { 127u64 } else { n }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..cap {
+        out.push_byte(buf[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn native_hook_addr(idx: u32) -> u64 needs { NativeDl } {
+    NativeDl.get_hook_addr(idx)
+}
+
+pub fn release_reactor_box(reactor_box: u64) {
+    if reactor_box == 0u64 {
+        return
+    }
+    let bridge = std.hot.box_into_inner<LiveNetBridge>(reactor_box)
+    match move bridge {
+        LiveNetBridge { reactor, frames } => {
+            std.sync.Shared.release_mutex(move reactor)
+            std.sync.Shared.release_with(move frames, { move fp => xb_net.FramePool.release(move fp) })
+        },
+    }
+}
+
+priv fn take_response_text() -> Option<str> needs { NativeDl } {
+    let n = NativeDl.resp_len()
+    if n == 0u64 {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        buf.push(0u8)
+    }
+    let copied = NativeDl.copy_resp(mut buf.slice_mut(0, n))
+    if copied == 0u64 {
+        return .None
+    }
+    let cap = if copied > n { n } else { copied }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..cap {
+        out.push_byte(buf[i])
+    }
+    .Some(out.into_str_lossy())
+}
+
+// ---------------------------------------------------------------------------
+// Live ScopedHostCtx boxing around lifecycle callbacks
+// ---------------------------------------------------------------------------
+
+priv fn srv_swap_in(mut srv: xb_server.ServerState) -> u64 {
+    let placeholder = xb_server.ServerState.minimal(xb_server.ServerConfig.default())
+    let real = std.mem.replace(mut srv, move placeholder)
+    std.hot.box_new<xb_server.ServerState>(move real)
+}
+
+priv fn srv_swap_out(mut srv: xb_server.ServerState, srv_box: u64) {
+    let real = std.hot.box_into_inner<xb_server.ServerState>(srv_box)
+    let placeholder = std.mem.replace(mut srv, move real)
+    let _dropped = placeholder
+}
+
+priv fn init_addon_with_host(
+    mut srv: xb_server.ServerState,
+    mut mgr: NativeAddonManager,
+    addon_idx: u64,
+    lib_handle: u64,
+    cfg_json: str,
+) -> u64 needs { NativeDl } {
+    let srv_box = srv_swap_in(mut srv)
+    let mgr_ph = std.mem.replace(mut mgr, NativeAddonManager.empty())
+    let mgr_box = std.hot.box_new<NativeAddonManager>(move mgr_ph)
+    let scoped_box = std.hot.box_new<ScopedHostCtx>(ScopedHostCtx { srv_box, mgr_box, addon_idx })
+    let cfg_bytes = std.bytes.of_str(cfg_json)
+    let slot_id = NativeDl.init_addon(lib_handle, scoped_box, cfg_bytes.view_of())
+    let _scoped = std.hot.box_into_inner<ScopedHostCtx>(scoped_box)
+    let mgr_real = std.hot.box_into_inner<NativeAddonManager>(mgr_box)
+    let _ph = std.mem.replace(mut mgr, move mgr_real)
+    srv_swap_out(mut srv, srv_box)
+    slot_id
+}
+
+priv fn enable_addon_with_host(
+    mut srv: xb_server.ServerState,
+    mut mgr: NativeAddonManager,
+    addon_idx: u64,
+    slot_id: u64,
+) -> i32 needs { NativeDl } {
+    let srv_box = srv_swap_in(mut srv)
+    let mgr_ph = std.mem.replace(mut mgr, NativeAddonManager.empty())
+    let mgr_box = std.hot.box_new<NativeAddonManager>(move mgr_ph)
+    let scoped_box = std.hot.box_new<ScopedHostCtx>(ScopedHostCtx { srv_box, mgr_box, addon_idx })
+    let rc = NativeDl.on_enable(slot_id, scoped_box)
+    let _scoped = std.hot.box_into_inner<ScopedHostCtx>(scoped_box)
+    let mgr_real = std.hot.box_into_inner<NativeAddonManager>(mgr_box)
+    let _ph = std.mem.replace(mut mgr, move mgr_real)
+    srv_swap_out(mut srv, srv_box)
+    rc
+}
+
+priv fn disable_addon_with_host(
+    mut srv: xb_server.ServerState,
+    mut mgr: NativeAddonManager,
+    addon_idx: u64,
+    slot_id: u64,
+) needs { NativeDl } {
+    let srv_box = srv_swap_in(mut srv)
+    let mgr_ph = std.mem.replace(mut mgr, NativeAddonManager.empty())
+    let mgr_box = std.hot.box_new<NativeAddonManager>(move mgr_ph)
+    let scoped_box = std.hot.box_new<ScopedHostCtx>(ScopedHostCtx { srv_box, mgr_box, addon_idx })
+    let _rc = NativeDl.on_disable(slot_id, scoped_box)
+    let _scoped = std.hot.box_into_inner<ScopedHostCtx>(scoped_box)
+    let mgr_real = std.hot.box_into_inner<NativeAddonManager>(mgr_box)
+    let _ph = std.mem.replace(mut mgr, move mgr_real)
+    srv_swap_out(mut srv, srv_box)
+}
+
+// ---------------------------------------------------------------------------
+// Install / shutdown / mask refresh
+// ---------------------------------------------------------------------------
+
+/// Loads every discovered native addon, enables it with a live host context,
+/// registers the five server hooks, and publishes the combined event mask.
+/// Returns the number of enabled addons (0 when nothing was loaded).
+pub fn install_native_addons(
+    mut srv: xb_server.ServerState,
+    reactor_box: u64,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Poll, std.sys.Net, xb_net.NetTransport, xb_plugins.HotLoader, NativeDl } {
+    if !srv.config.native_plugins_enabled {
+        release_reactor_box(reactor_box)
+        return .Ok(0u64)
+    }
+    let work_dir = srv.config.work_dir.clone()
+    let plugins_dir: str = if srv.config.plugin_dir is .Some(d) {
+        d.clone()
+    } else {
+        std.path.join(work_dir.clone(), "plugins")
+    }
+    let native_dir: str = if srv.config.native_plugin_dir is .Some(d) {
+        d.clone()
+    } else {
+        std.path.join(plugins_dir.clone(), "native")
+    }
+    let world_dir: str = if srv.config.world_dir is .Some(d) {
+        d.clone()
+    } else {
+        std.path.join(work_dir.clone(), "world")
+    }
+    let files = collect_addon_paths(native_dir.clone(), srv.config.native_plugins.view_of())
+    if files.is_empty() {
+        release_reactor_box(reactor_box)
+        srv.log_line("Native addons: no addon files found in '$native_dir'")
+        return .Ok(0u64)
+    }
+    let init_cfg = xb_native_abi.AddonInitConfig {
+        server_root: work_dir,
+        plugins_dir: plugins_dir,
+        native_dir: native_dir.clone(),
+        world_dir: world_dir,
+        minecraft_version: "26.4",
+        protocol_version: 778i32,
+        eula_accepted: true,
+    }
+    let init_json = xb_native_abi.encode_init_config(init_cfg)
+
+    let mgr = NativeAddonManager.empty()
+    mgr.live_reactor_box = reactor_box
+    let loaded_count: u64 = 0u64
+    for i in 0..files.len() {
+        let path = files[i]
+        let stem = addon_stem(path_basename(path))
+        let provisional_name: str = if stem.is_empty() { "native-addon" } else { stem.clone() }
+        let lib = match open_addon_lib(path) {
+            .Ok(l) => l,
+            .Err(msg) => {
+                srv.log_line("Native addon load failed: $msg")
+                continue
+            },
+        }
+        let addon_idx = mgr.addons.len()
+        mgr.addons.push(LoadedNativeAddon {
+            name: provisional_name.clone(),
+            path: path.clone(),
+            slot_id: 0u64,
+            enabled: false,
+            cached_mask: 0u64,
+            state: AddonHostState.new(provisional_name.clone()),
+        })
+        let slot_id = init_addon_with_host(mut srv, mut mgr, addon_idx, lib, init_json)
+        if slot_id == 0u64 {
+            let err = native_last_error_text()
+            srv.log_line("Native addon '$path' init failed: $err")
+            let _closed = NativeDl.close(lib)
+            mgr.addons.truncate(addon_idx)
+            continue
+        }
+        let vname = native_addon_name(slot_id)
+        let final_name: str = if vname.is_empty() { provisional_name.clone() } else { vname }
+        mgr.addons[addon_idx].slot_id = slot_id
+        mgr.addons[addon_idx].name = final_name.clone()
+        mgr.addons[addon_idx].state.name = final_name.clone()
+        let rc = enable_addon_with_host(mut srv, mut mgr, addon_idx, slot_id)
+        if rc != 0i32 {
+            let err = native_last_error_text()
+            srv.log_line("Native addon '$final_name' on_enable failed (status $rc): $err")
+            let _destroyed = NativeDl.destroy(slot_id)
+            mgr.addons.truncate(addon_idx)
+            continue
+        }
+        mgr.addons[addon_idx].enabled = true
+        let mask = native_dl_listened_events(slot_id)
+        mgr.addons[addon_idx].cached_mask = mask
+        let cmd_count = mgr.addons[addon_idx].state.registered_commands.len()
+        if mask == 0u64 && cmd_count == 0u64 {
+            srv.log_line("Native addon '$final_name' loaded (idle: no events or commands registered)")
+        } else {
+            srv.log_line("Native addon '$final_name' enabled (events mask $mask, commands $cmd_count)")
+        }
+        loaded_count += 1u64
+    }
+
+    if loaded_count == 0u64 {
+        mgr.live_reactor_box = 0u64
+        release_reactor_box(reactor_box)
+        srv.log_line("Native addons: 0 addons loaded from '$native_dir'")
+        return .Ok(0u64)
+    }
+    let combined = refresh_manager_mask(mut mgr)
+    let dispatch_fn = native_hook_addr(0u32)
+    let mgr_box = std.hot.box_new<NativeAddonManager>(move mgr)
+    srv.native_host_box = mgr_box
+    srv.native_dispatch_fn = dispatch_fn
+    srv.native_events_mask = combined
+    .Ok(loaded_count)
+}
+
+/// Disables and destroys every loaded addon, clears server hooks, releases the
+/// live reactor box, and resets `native_host_box` / `native_events_mask`.
+pub fn shutdown_native_addons(
+    mut srv: xb_server.ServerState,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader, NativeDl } {
+    let host_box = srv.native_host_box
+    if host_box == 0u64 {
+        return
+    }
+    srv.native_host_box = 0u64
+    srv.native_dispatch_fn = 0u64
+    srv.native_events_mask = 0u64
+    let mgr = std.hot.box_into_inner<NativeAddonManager>(host_box)
+    let addon_count = mgr.addons.len()
+    for i in 0..addon_count {
+        let slot_id = mgr.addons[i].slot_id
+        if mgr.addons[i].enabled && slot_id != 0u64 {
+            disable_addon_with_host(mut srv, mut mgr, i, slot_id)
+        }
+        mgr.addons[i].enabled = false
+        mgr.addons[i].cached_mask = 0u64
+    }
+    for i in 0..addon_count {
+        let slot_id = mgr.addons[i].slot_id
+        if slot_id != 0u64 {
+            let _destroyed = NativeDl.destroy(slot_id)
+            mgr.addons[i].slot_id = 0u64
+        }
+    }
+    let reactor_box = mgr.live_reactor_box
+    mgr.live_reactor_box = 0u64
+    mgr.cached_combined_mask = 0u64
+    release_reactor_box(reactor_box)
+    let _dropped = mgr
+}
+
+/// Re-queries each enabled addon's listened event mask and folds the OR of all
+/// enabled masks into `mgr.cached_combined_mask`.
+pub fn refresh_manager_mask(mut mgr: NativeAddonManager) -> u64 needs { NativeDl } {
+    let combined: u64 = 0u64
+    let addon_count = mgr.addons.len()
+    for i in 0..addon_count {
+        if mgr.addons[i].enabled && mgr.addons[i].slot_id != 0u64 {
+            let mask = native_dl_listened_events(mgr.addons[i].slot_id)
+            mgr.addons[i].cached_mask = mask
+            combined = combined | mask
+        } else {
+            mgr.addons[i].cached_mask = 0u64
+        }
+    }
+    mgr.cached_combined_mask = combined
+    combined
+}
+
+// ---------------------------------------------------------------------------
+// Low-level DL/trampoline wrappers for W4 dispatch & events
+// ---------------------------------------------------------------------------
+
+pub fn native_dl_set_trampoline_resp(bytes: [u8]) needs { NativeDl } {
+    let _rc = NativeDl.set_trampoline_resp(bytes)
+}
+
+pub fn native_dl_on_tick(slot_id: u64, host_ctx: u64, tick: u64) needs { NativeDl } {
+    if slot_id == 0u64 {
+        return
+    }
+    let _rc = NativeDl.on_tick(slot_id, host_ctx, tick)
+}
+
+pub fn native_dl_on_event(
+    slot_id: u64,
+    host_ctx: u64,
+    kind: u32,
+    payload: [u8],
+) -> (i32, Option<str>) needs { NativeDl } {
+    if slot_id == 0u64 {
+        return (-1i32, .None)
+    }
+    let rc = NativeDl.on_event(slot_id, host_ctx, kind, payload)
+    if rc != 0i32 {
+        return (rc, .None)
+    }
+    (rc, take_response_text())
+}
+
+pub fn native_dl_on_command(
+    slot_id: u64,
+    host_ctx: u64,
+    req: [u8],
+) -> (i32, Option<str>) needs { NativeDl } {
+    if slot_id == 0u64 {
+        return (-1i32, .None)
+    }
+    let rc = NativeDl.on_command(slot_id, host_ctx, req)
+    if rc != 0i32 {
+        return (rc, .None)
+    }
+    (rc, take_response_text())
+}
+
+pub fn native_dl_on_tab_complete(
+    slot_id: u64,
+    host_ctx: u64,
+    req: [u8],
+) -> (i32, Option<str>) needs { NativeDl } {
+    if slot_id == 0u64 {
+        return (-1i32, .None)
+    }
+    let rc = NativeDl.on_tab_complete(slot_id, host_ctx, req)
+    if rc != 0i32 {
+        return (rc, .None)
+    }
+    (rc, take_response_text())
+}
+
+pub fn native_dl_listened_events(slot_id: u64) -> u64 needs { NativeDl } {
+    if slot_id == 0u64 {
+        return 0u64
+    }
+    NativeDl.listened_events(slot_id)
+}
+
+pub fn native_dl_owns_command(slot_id: u64, label: str) -> bool needs { NativeDl } {
+    if slot_id == 0u64 || label.is_empty() {
+        return false
+    }
+    let bytes = std.bytes.of_str(label)
+    NativeDl.owns_command(slot_id, bytes.view_of()) != 0u8
+}

@@ -1,0 +1,1073 @@
+/// Unit and integration tests for `xb_net` framing, `Loopback`, and `Live` TCP transport.
+namespace xb_net
+
+priv fn make_pattern(len: u64, seed: u8) -> Vec<u8> {
+    let out = Vec.with_capacity(len)
+    for i in 0..len {
+        let b = ((i % 13u64).to_u8() + seed) & 255u8
+        out.push(b)
+    }
+    out
+}
+
+priv fn make_bytes(xs: [u8]) -> Vec<u8> {
+    let v = Vec.with_capacity(xs.len())
+    if xs.len() > 0 {
+        v.push_bytes(xs)
+    }
+    v
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn write_all_fd(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    if data.len() > 0 {
+        tx.push_bytes(data)
+    }
+    loop (at: u64 = 0) {
+        if at >= tx.len() {
+            break
+        }
+        let n = std.sys.Net.send_from(fd, tx, at)?
+        if n == 0 {
+            fail std.sys.IoError { kind: .BrokenPipe, path: "" }
+        }
+        continue(at + n)
+    }
+}
+
+priv fn read_one_mc_frame_blocking(
+    fd: std.os.Fd,
+    mut inbox: std.bytes.Bytes,
+    threshold: i32,
+    mut inflate_scratch: std.compress.deflate.InflateScratch,
+    mut out_payload: Vec<u8>,
+) needs { std.sys.Net } fails { NetError } {
+    loop {
+        let status_opt: Option<DecodeStatus> = try {
+            .Some(decode_mc_frame_from_inbox(
+                inbox.view_of(),
+                0,
+                threshold,
+                DEFAULT_MAX_FRAME_BYTES,
+                MAX_UNCOMPRESSED_BYTES,
+                mut inflate_scratch,
+                mut out_payload,
+            )?)
+        } catch {
+            err => fail err,
+        }
+        if status_opt is .Some(.Decoded { next }) {
+            inbox.consume(next)
+            return
+        }
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut inbox, 4096)?
+        } catch {
+            err => fail .Io(err),
+        }
+        if n == 0 {
+            fail .DecompressFailed
+        }
+        continue
+    }
+}
+
+priv fn is_frame_too_large(r: Result<(), NetError>) -> bool {
+    match r {
+        .Err(.FrameTooLarge) => true,
+        _ => false,
+    }
+}
+
+priv fn is_decompress_failed(r: Result<(), NetError>) -> bool {
+    match r {
+        .Err(.DecompressFailed) => true,
+        _ => false,
+    }
+}
+
+priv fn is_outbox_full(r: Result<(), NetError>) -> bool {
+    match r {
+        .Err(.OutboxFull) => true,
+        _ => false,
+    }
+}
+
+test "framing round-trips across thresholds -1, 0, and 256" {
+    let cs = std.compress.deflate.CompressScratch.new()
+    let inf = std.compress.deflate.InflateScratch.new()
+    let comp_buf = Vec.with_capacity(2048)
+    let wire = std.bytes.Bytes.with_capacity(2048)
+    let decoded = Vec.new()
+
+    // Threshold -1: uncompressed empty, short, and multi-byte VarInt length.
+    let cases_len: Vec<u64> = [0, 5, 130, 512]
+    for i in 0..cases_len.len() {
+        let p = make_pattern(cases_len[i], 3u8)
+        wire.clear()
+        encode_mc_frame(p.view_of(), -1, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut wire) ?? fail_here()
+        let st = decode_mc_frame_from_inbox(
+            wire.view_of(),
+            0,
+            -1,
+            DEFAULT_MAX_FRAME_BYTES,
+            MAX_UNCOMPRESSED_BYTES,
+            mut inf,
+            mut decoded,
+        ) ?? .NeedMore
+        assert st == .Decoded { next: wire.len() }
+        assert bytes_eq(decoded.view_of(), p.view_of())
+    }
+
+    // Threshold 0: compresses non-empty payloads; empty payload still uses VarInt(0) marker.
+    let thr0_lens: Vec<u64> = [0, 12, 300]
+    for i in 0..thr0_lens.len() {
+        let p = make_pattern(thr0_lens[i], 7u8)
+        wire.clear()
+        encode_mc_frame(p.view_of(), 0, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut wire) ?? fail_here()
+        if thr0_lens[i] == 0 {
+            assert wire.len() == 2
+            assert wire.byte(0) == 1u8
+            assert wire.byte(1) == 0u8
+        }
+        let st = decode_mc_frame_from_inbox(
+            wire.view_of(),
+            0,
+            0,
+            DEFAULT_MAX_FRAME_BYTES,
+            MAX_UNCOMPRESSED_BYTES,
+            mut inf,
+            mut decoded,
+        ) ?? .NeedMore
+        assert st == .Decoded { next: wire.len() }
+        assert bytes_eq(decoded.view_of(), p.view_of())
+    }
+
+    // Threshold 256: below (uncompressed wrapper), exact (compressed), and large (shrinks).
+    let below = make_pattern(40, 1u8)
+    wire.clear()
+    encode_mc_frame(below.view_of(), 256, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut wire) ?? fail_here()
+    // 1 byte outer len + 1 byte VarInt(0) + 40 bytes payload = 42 bytes.
+    assert wire.len() == 42
+    let st_below = decode_mc_frame_from_inbox(
+        wire.view_of(),
+        0,
+        256,
+        DEFAULT_MAX_FRAME_BYTES,
+        MAX_UNCOMPRESSED_BYTES,
+        mut inf,
+        mut decoded,
+    ) ?? .NeedMore
+    assert st_below == .Decoded { next: wire.len() }
+    assert bytes_eq(decoded.view_of(), below.view_of())
+
+    let large = make_pattern(2048, 9u8)
+    wire.clear()
+    encode_mc_frame(large.view_of(), 256, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut wire) ?? fail_here()
+    // Repetitive 2048-byte pattern must compress significantly smaller than raw.
+    assert wire.len() < 256
+    let st_large = decode_mc_frame_from_inbox(
+        wire.view_of(),
+        0,
+        256,
+        DEFAULT_MAX_FRAME_BYTES,
+        MAX_UNCOMPRESSED_BYTES,
+        mut inf,
+        mut decoded,
+    ) ?? .NeedMore
+    assert st_large == .Decoded { next: wire.len() }
+    assert bytes_eq(decoded.view_of(), large.view_of())
+}
+
+priv fn fail_here() {
+    assert false
+}
+
+test "framing rejects corrupt zlib, wrong uncompressed length, and oversized claims" {
+    let cs = std.compress.deflate.CompressScratch.new()
+    let inf = std.compress.deflate.InflateScratch.new()
+    let comp_buf = Vec.with_capacity(256)
+    let wire = std.bytes.Bytes.with_capacity(256)
+    let decoded = Vec.new()
+
+    // Coalesced frames + split partial frame.
+    let p1 = make_pattern(5, 11u8)
+    let p2 = make_pattern(19, 22u8)
+    encode_mc_frame(p1.view_of(), -1, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut wire) ?? fail_here()
+    encode_mc_frame(p2.view_of(), -1, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut wire) ?? fail_here()
+    let full_len = wire.len()
+    wire.push_byte(10u8)
+    wire.push_byte(1u8)
+    wire.push_byte(2u8)
+
+    let s1 = decode_mc_frame_from_inbox(wire.view_of(), 0, -1, DEFAULT_MAX_FRAME_BYTES, MAX_UNCOMPRESSED_BYTES, mut inf, mut decoded) ?? .NeedMore
+    assert s1 == .Decoded { next: 6 }
+    assert bytes_eq(decoded.view_of(), p1.view_of())
+    let s2 = decode_mc_frame_from_inbox(wire.view_of(), 6, -1, DEFAULT_MAX_FRAME_BYTES, MAX_UNCOMPRESSED_BYTES, mut inf, mut decoded) ?? .NeedMore
+    assert s2 == .Decoded { next: full_len }
+    assert bytes_eq(decoded.view_of(), p2.view_of())
+    let s3 = decode_mc_frame_from_inbox(wire.view_of(), full_len, -1, DEFAULT_MAX_FRAME_BYTES, MAX_UNCOMPRESSED_BYTES, mut inf, mut decoded) ?? .NeedMore
+    assert s3 == .NeedMore
+
+    // Corrupt zlib body inside compressed frame.
+    let bad_zlib = std.bytes.Bytes.new()
+    xb_compat.encode_varint(5u32, mut bad_zlib)
+    xb_compat.encode_varint(10u32, mut bad_zlib)
+    bad_zlib.push_byte(255u8)
+    bad_zlib.push_byte(1u8)
+    bad_zlib.push_byte(2u8)
+    bad_zlib.push_byte(3u8)
+    let corrupt_res: Result<(), NetError> = try {
+        let _ = decode_mc_frame_from_inbox(bad_zlib.view_of(), 0, 0, DEFAULT_MAX_FRAME_BYTES, MAX_UNCOMPRESSED_BYTES, mut inf, mut decoded)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert is_decompress_failed(corrupt_res)
+
+    // Valid zlib stream whose declared data_len disagrees with actual inflated length.
+    let payload = make_pattern(64, 5u8)
+    comp_buf.clear()
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(payload.view_of(), 6u8, mut cs, mut comp_buf)
+    let bad_len = std.bytes.Bytes.new()
+    let fake_uncomp = 65u32
+    let inner_len = varint_len(fake_uncomp) + comp_buf.len()
+    xb_compat.encode_varint(inner_len.to_u32(), mut bad_len)
+    xb_compat.encode_varint(fake_uncomp, mut bad_len)
+    bad_len.push_bytes(comp_buf.view_of())
+    let mismatch_res: Result<(), NetError> = try {
+        let _ = decode_mc_frame_from_inbox(bad_len.view_of(), 0, 0, DEFAULT_MAX_FRAME_BYTES, MAX_UNCOMPRESSED_BYTES, mut inf, mut decoded)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert is_decompress_failed(mismatch_res)
+
+    // Oversized outer frame length.
+    let huge_outer = std.bytes.Bytes.new()
+    xb_compat.encode_varint(3_000_000u32, mut huge_outer)
+    let outer_res: Result<(), NetError> = try {
+        let _ = decode_mc_frame_from_inbox(huge_outer.view_of(), 0, -1, DEFAULT_MAX_FRAME_BYTES, MAX_UNCOMPRESSED_BYTES, mut inf, mut decoded)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert is_frame_too_large(outer_res)
+
+    // Zip-bomb uncompressed length claim (> MAX_UNCOMPRESSED_BYTES) rejected before inflate.
+    let huge_uncomp = std.bytes.Bytes.new()
+    let bomb_len: u32 = (MAX_UNCOMPRESSED_BYTES + 1).to_u32()
+    xb_compat.encode_varint((varint_len(bomb_len) + 2).to_u32(), mut huge_uncomp)
+    xb_compat.encode_varint(bomb_len, mut huge_uncomp)
+    huge_uncomp.push_byte(120u8)
+    huge_uncomp.push_byte(156u8)
+    let bomb_res: Result<(), NetError> = try {
+        let _ = decode_mc_frame_from_inbox(huge_uncomp.view_of(), 0, 0, DEFAULT_MAX_FRAME_BYTES, MAX_UNCOMPRESSED_BYTES, mut inf, mut decoded)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    assert is_frame_too_large(bomb_res)
+}
+
+test "loopback transport handles 50 clients, compression toggle, and clean teardown" {
+    let hub = std.sync.Shared.new_mutex(LoopbackHub.new())
+    let ids = Vec.with_capacity(50)
+    let events = Vec.with_capacity(128)
+    let cs = std.compress.deflate.CompressScratch.new()
+    let comp_buf = Vec.with_capacity(512)
+    let wire = std.bytes.Bytes.with_capacity(512)
+
+    provide { NetTransport.Loopback(hub) } {
+        for i in 0..50 {
+            let id = client_connect(hub, "sim:$i")
+            ids.push(id)
+        }
+        assert NetTransport.conn_count() == 50
+        let n_conn = NetTransport.poll_events(.Some(0), mut events) ?? 0
+        assert n_conn == 50
+        events.clear()
+
+        // Exchange raw frames uncompressed.
+        for i in 0..50 {
+            let msg = make_pattern(12, i.to_u8())
+            client_send_raw_frame(hub, ids[i], msg.view_of())
+        }
+        let n_frames = NetTransport.poll_events(.Some(0), mut events) ?? 0
+        assert n_frames == 50
+        for i in 0..events.len() {
+            match events[i] {
+                .Frame { id, payload } => {
+                    NetTransport.send_frame(id, payload.view_of()) ?? fail_here()
+                },
+                _ => assert false,
+            }
+        }
+        events.clear()
+        for i in 0..50 {
+            let expected = make_pattern(12, i.to_u8())
+            let got = client_recv_frame(hub, ids[i])
+            let .Some(body) = got else { assert false; return }
+            assert bytes_eq(body.view_of(), expected.view_of())
+        }
+
+        // Toggle compression mid-connection (threshold = 16) and send real wire frames.
+        for i in 0..50 {
+            NetTransport.set_compression(ids[i], 16) ?? fail_here()
+            let len: u64 = if i % 2 == 0 { 8 } else { 200 }
+            let msg = make_pattern(len, (i + 50).to_u8())
+            wire.clear()
+            encode_mc_frame(msg.view_of(), 16, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut wire) ?? fail_here()
+            // Feed split in two halves to verify buffering inside LoopbackHub.
+            let half = wire.len() / 2
+            client_send_wire(hub, ids[i], wire.view_range(0, half)) ?? fail_here()
+            client_send_wire(hub, ids[i], wire.view_range(half, wire.len())) ?? fail_here()
+        }
+        let n_wire = NetTransport.poll_events(.Some(0), mut events) ?? 0
+        assert n_wire == 50
+        for i in 0..events.len() {
+            match events[i] {
+                .Frame { id, payload } => {
+                    NetTransport.send_frame(id, payload.view_of()) ?? fail_here()
+                },
+                _ => assert false,
+            }
+        }
+        events.clear()
+        for i in 0..50 {
+            let len: u64 = if i % 2 == 0 { 8 } else { 200 }
+            let expected = make_pattern(len, (i + 50).to_u8())
+            let got = client_recv_frame(hub, ids[i])
+            let .Some(body) = got else { assert false; return }
+            assert bytes_eq(body.view_of(), expected.view_of())
+        }
+
+        // Close half from client side, half from server side.
+        for i in 0..25 {
+            client_close(hub, ids[i])
+        }
+        for i in 25..50 {
+            NetTransport.disconnect(ids[i], "done")
+        }
+        assert NetTransport.conn_count() == 0
+        let n_disc = NetTransport.poll_events(.Some(0), mut events) ?? 0
+        assert n_disc == 50
+        for i in 0..50 {
+            assert is_client_disconnected(hub, ids[i])
+        }
+        NetTransport.shutdown()
+    }
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "loopback enforces max_outbox_bytes" {
+    let cfg = NetConfig {
+        bind_ip: DEFAULT_BIND_IP,
+        port: 7777,
+        backlog: 128,
+        max_conns: 16,
+        max_frame_bytes: 1024,
+        max_inbox_bytes: 1024,
+        max_outbox_bytes: 20,
+    }
+    let hub = std.sync.Shared.new_mutex(LoopbackHub.with_config(cfg))
+    provide { NetTransport.Loopback(hub) } {
+        assert NetTransport.local_port() == 7777
+        let id = client_connect(hub, "sim:0")
+        let big = make_pattern(30, 1u8)
+        let res: Result<(), NetError> = try {
+            NetTransport.send_frame(id, big.view_of())?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        assert is_outbox_full(res)
+        NetTransport.shutdown()
+    }
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn run_live_tcp_exchange_body(
+    addr: std.sys.SocketAddr,
+    mut ids: Vec<ConnId>,
+    frames: FramePool,
+    reactor: std.sync.Shared<std.sync.Mutex<LiveReactor>>,
+) -> bool needs { std.sys.Poll, std.sys.Net, NetTransport } {
+    let cs = std.compress.deflate.CompressScratch.new()
+    let inf = std.compress.deflate.InflateScratch.new()
+    let comp_buf = Vec.with_capacity(1024)
+    let wire = std.bytes.Bytes.with_capacity(1024)
+    let rx_buf = Vec.new()
+    let events = Vec.with_capacity(32)
+
+    let c1 = std.sys.Net.connect(addr, .None) ?? { return false }
+    defer std.sys.Net.close_quiet(move c1)
+    let c2 = std.sys.Net.connect(addr, .None) ?? { return false }
+    defer std.sys.Net.close_quiet(move c2)
+    let c3 = std.sys.Net.connect(addr, .None) ?? { return false }
+    defer std.sys.Net.close_quiet(move c3)
+
+    // Accept all 3 connections.
+    loop (spins: u64 = 0) {
+        if ids.len() == 3 || spins > 50 {
+            break
+        }
+        events.clear()
+        let _ = NetTransport.poll_events(.Some(10_000_000), mut events) ?? 0
+        for i in 0..events.len() {
+            if events[i] is .Connected { id, peer } {
+                if !peer.starts_with("tcp:") { return false }
+                ids.push(id)
+            }
+        }
+        continue(spins + 1)
+    }
+    if ids.len() != 3 || NetTransport.conn_count() != 3 { return false }
+
+    // Uncompressed echo on c1 and c2.
+    let p1 = make_pattern(18, 2u8)
+    let p2 = make_pattern(140, 4u8)
+    wire.clear()
+    encode_mc_frame(p1.view_of(), -1, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut wire) ?? fail_here()
+    write_all_fd(c1, wire.view_of()) ?? fail_here()
+    wire.clear()
+    encode_mc_frame(p2.view_of(), -1, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut wire) ?? fail_here()
+    write_all_fd(c2, wire.view_of()) ?? fail_here()
+
+    let echoed: u64 = 0
+    loop (spins: u64 = 0) {
+        if echoed >= 2 || spins > 50 {
+            break
+        }
+        events.clear()
+        let _ = NetTransport.poll_events(.Some(10_000_000), mut events) ?? 0
+        for i in 0..events.len() {
+            if events[i] is .Frame { id, payload } {
+                NetTransport.send_frame(id, payload.view_of()) ?? fail_here()
+                echoed += 1
+            }
+        }
+        continue(spins + 1)
+    }
+    FramePool.drain(frames, reactor)
+    if echoed != 2 { return false }
+
+    let c1_in = std.bytes.Bytes.with_capacity(512)
+    let c2_in = std.bytes.Bytes.with_capacity(512)
+    read_one_mc_frame_blocking(c1, mut c1_in, -1, mut inf, mut rx_buf) ?? fail_here()
+    if !bytes_eq(rx_buf.view_of(), p1.view_of()) { return false }
+    read_one_mc_frame_blocking(c2, mut c2_in, -1, mut inf, mut rx_buf) ?? fail_here()
+    if !bytes_eq(rx_buf.view_of(), p2.view_of()) { return false }
+
+    // Enable compression threshold=16 on all 3 connections and send compressed + below-threshold frames.
+    for i in 0..3 {
+        NetTransport.set_compression(ids[i], 16) ?? fail_here()
+    }
+    let p_big = make_pattern(600, 9u8)
+    let p_small = make_pattern(7, 13u8)
+    wire.clear()
+    encode_mc_frame(p_big.view_of(), 16, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut wire) ?? fail_here()
+    write_all_fd(c1, wire.view_of()) ?? fail_here()
+    wire.clear()
+    encode_mc_frame(p_small.view_of(), 16, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut wire) ?? fail_here()
+    write_all_fd(c3, wire.view_of()) ?? fail_here()
+
+    let comp_echoed: u64 = 0
+    loop (spins: u64 = 0) {
+        if comp_echoed >= 2 || spins > 50 {
+            break
+        }
+        events.clear()
+        let _ = NetTransport.poll_events(.Some(10_000_000), mut events) ?? 0
+        for i in 0..events.len() {
+            if events[i] is .Frame { id, payload } {
+                NetTransport.send_frame(id, payload.view_of()) ?? fail_here()
+                comp_echoed += 1
+            }
+        }
+        continue(spins + 1)
+    }
+    FramePool.drain(frames, reactor)
+    if comp_echoed != 2 { return false }
+
+    let c3_in = std.bytes.Bytes.with_capacity(512)
+    read_one_mc_frame_blocking(c1, mut c1_in, 16, mut inf, mut rx_buf) ?? fail_here()
+    if !bytes_eq(rx_buf.view_of(), p_big.view_of()) { return false }
+    read_one_mc_frame_blocking(c3, mut c3_in, 16, mut inf, mut rx_buf) ?? fail_here()
+    if !bytes_eq(rx_buf.view_of(), p_small.view_of()) { return false }
+    NetTransport.disconnect(ids[2], "kick")
+    true
+}
+
+priv fn run_live_tcp_exchange(
+    reactor: std.sync.Shared<std.sync.Mutex<LiveReactor>>,
+    frames: FramePool,
+) -> bool needs { std.sys.Poll, std.sys.Net } {
+    provide { NetTransport.Live(reactor, frames) } {
+        defer { NetTransport.shutdown() }
+        let port = NetTransport.local_port()
+        if port == 0 {
+            return false
+        }
+        let addr = std.sys.SocketAddr.localhost(port)
+        let ids: Vec<ConnId> = Vec.with_capacity(3)
+        let ok = run_live_tcp_exchange_body(addr, mut ids, frames, reactor)
+        if !ok {
+            return false
+        }
+
+        // One server-side disconnect and two client closes must tear down all three.
+        let events = Vec.with_capacity(32)
+        loop (spins: u64 = 0) {
+            if NetTransport.conn_count() == 0 || spins > 50 {
+                break
+            }
+            events.clear()
+            let _ = NetTransport.poll_events(.Some(10_000_000), mut events) ?? 0
+            continue(spins + 1)
+        }
+        NetTransport.conn_count() == 0
+    }
+}
+
+priv fn run_live_tcp_with_worker(
+    reactor: std.sync.Shared<std.sync.Mutex<LiveReactor>>,
+    frames: FramePool,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.tasks.Tasks } {
+    scope {
+        let worker = fork { frames.run() }
+        let result = run_live_tcp_exchange(reactor, frames)
+        frames.close()
+        std.tasks.Task.join_ok(move worker)
+        result
+    }
+}
+
+test "live tcp transport exchanges uncompressed and compressed mc frames" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live } {
+        let reactor_res: Result<LiveReactor, NetError> = try {
+            .Ok(LiveReactor.bind(NetConfig.default(0))?)
+        } catch {
+            e => .Err(e),
+        }
+        let .Ok(reactor_val) = reactor_res else {
+            assert false
+            return
+        }
+        let reactor = std.sync.Shared.new_mutex(move reactor_val)
+        let ok = provide { std.tasks.PoolTasks } {
+            let frames = FramePool.new()
+            let exchanged = run_live_tcp_with_worker(reactor, frames)
+            FramePool.release(move frames)
+            exchanged
+        }
+        std.sync.Shared.release_mutex(move reactor)
+        assert ok
+    }
+}
+
+test "compressed headroom encoder matches encode_mc_frame across varint boundaries" {
+    let cs = std.compress.deflate.CompressScratch.new()
+    let comp_buf = Vec.with_capacity(1024)
+    let expected = std.bytes.Bytes.with_capacity(1024)
+    let actual: Vec<u8> = Vec.with_capacity(1024)
+    let sizes: Vec<u64> = [256u64, 1024u64, 4096u64, 32768u64]
+    for i in 0..sizes.len() {
+        let p = make_pattern(sizes[i], (i + 3).to_u8())
+        expected.clear()
+        encode_mc_frame(p.view_of(), 256, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut expected) ?? fail_here()
+        let start = encode_mc_frame_compressed_headroom(p.view_of(), DEFAULT_MAX_FRAME_BYTES, mut cs, mut actual) ?? 999u64
+        assert start <= FRAME_HDR_RESERVE
+        assert actual.len() >= start
+        assert bytes_eq(actual.view_of()[start..actual.len()], expected.view_of())
+    }
+    let tiny_limit_res: Result<u64, NetError> = try {
+        let p = make_pattern(1024u64, 5u8)
+        .Ok(encode_mc_frame_compressed_headroom(p.view_of(), 4u64, mut cs, mut actual)?)
+    } catch {
+        e => .Err(e),
+    }
+    match tiny_limit_res {
+        .Err(.FrameTooLarge) => (),
+        _ => assert false,
+    }
+    assert actual.is_empty()
+}
+
+@overflow(wrap)
+priv fn make_pseudo_random(len: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let state: u64 = seed * 6364136223846793005u64 + 1442695040888963407u64
+    for _ in 0..len {
+        state = state * 6364136223846793005u64 + 1442695040888963407u64
+        out.push((state >> 33u64).to_u8())
+    }
+    out
+}
+
+priv fn run_live_burst_and_close_pending_body(
+    addr: std.sys.SocketAddr,
+    frames: FramePool,
+    reactor: std.sync.Shared<std.sync.Mutex<LiveReactor>>,
+) -> bool needs { std.sys.Poll, std.sys.Net, NetTransport } {
+    let inf = std.compress.deflate.InflateScratch.new()
+    let rx_buf = Vec.new()
+    let events = Vec.with_capacity(16)
+    let ids: Vec<ConnId> = Vec.with_capacity(2)
+
+    let c1 = std.sys.Net.connect(addr, .None) ?? { return false }
+    defer std.sys.Net.close_quiet(move c1)
+    let c2 = std.sys.Net.connect(addr, .None) ?? { return false }
+    defer std.sys.Net.close_quiet(move c2)
+
+    loop (spins: u64 = 0) {
+        if ids.len() == 2 || spins > 50 { break }
+        events.clear()
+        let _ = NetTransport.poll_events(.Some(10_000_000), mut events) ?? 0
+        for i in 0..events.len() {
+            if events[i] is .Connected { id, peer: _ } { ids.push(id) }
+        }
+        continue(spins + 1)
+    }
+    if ids.len() != 2 { return false }
+    NetTransport.set_compression(ids[0], 256) ?? { return false }
+    NetTransport.set_compression(ids[1], 256) ?? { return false }
+
+    // Burst: small fast-path frame, two incompressible >2 KiB compressed frames (vectored pair),
+    // trailing small frame, and duplicate cacheable frame to c2.
+    let small_a = make_pattern(32u64, 1u8)
+    let chunk_a = make_pseudo_random(4096u64, 2u64)
+    let chunk_b = make_pseudo_random(4096u64, 3u64)
+    let small_b = make_pattern(48u64, 4u8)
+    NetTransport.send_frame(ids[0], small_a.view_of()) ?? { return false }
+    NetTransport.send_frame(ids[0], chunk_a.view_of()) ?? { return false }
+    NetTransport.send_frame(ids[0], chunk_b.view_of()) ?? { return false }
+    NetTransport.send_frame(ids[0], small_b.view_of()) ?? { return false }
+    NetTransport.send_frame(ids[1], chunk_a.view_of()) ?? { return false }
+    // Disconnect c2 while its compressed frame is pending; frame must still arrive before close.
+    NetTransport.disconnect(ids[1], "flush_then_close")
+    FramePool.drain(frames, reactor)
+
+    let c1_in = std.bytes.Bytes.with_capacity(8192)
+    read_one_mc_frame_blocking(c1, mut c1_in, 256, mut inf, mut rx_buf) ?? { return false }
+    if !bytes_eq(rx_buf.view_of(), small_a.view_of()) { return false }
+    read_one_mc_frame_blocking(c1, mut c1_in, 256, mut inf, mut rx_buf) ?? { return false }
+    if !bytes_eq(rx_buf.view_of(), chunk_a.view_of()) { return false }
+    read_one_mc_frame_blocking(c1, mut c1_in, 256, mut inf, mut rx_buf) ?? { return false }
+    if !bytes_eq(rx_buf.view_of(), chunk_b.view_of()) { return false }
+    read_one_mc_frame_blocking(c1, mut c1_in, 256, mut inf, mut rx_buf) ?? { return false }
+    if !bytes_eq(rx_buf.view_of(), small_b.view_of()) { return false }
+
+    let c2_in = std.bytes.Bytes.with_capacity(8192)
+    read_one_mc_frame_blocking(c2, mut c2_in, 256, mut inf, mut rx_buf) ?? { return false }
+    if !bytes_eq(rx_buf.view_of(), chunk_a.view_of()) { return false }
+
+    // After draining c2, its server-side slot must be torn down cleanly.
+    events.clear()
+    let _ = NetTransport.poll_events(.Some(10_000_000), mut events) ?? 0
+    NetTransport.conn_count() == 1
+}
+
+priv fn run_live_burst_and_close_pending(
+    reactor: std.sync.Shared<std.sync.Mutex<LiveReactor>>,
+    frames: FramePool,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.tasks.Tasks } {
+    scope {
+        let worker = fork { frames.run() }
+        let ok = provide { NetTransport.Live(reactor, frames) } {
+            defer { NetTransport.shutdown() }
+            let port = NetTransport.local_port()
+            if port == 0 {
+                false
+            } else {
+                let addr = std.sys.SocketAddr.localhost(port)
+                run_live_burst_and_close_pending_body(addr, frames, reactor)
+            }
+        }
+        frames.close()
+        std.tasks.Task.join_ok(move worker)
+        ok
+    }
+}
+
+test "peer tracking distinguishes virtual sockets and consumes each native address once" {
+    assert resolve_peer_ip(0u64, false, 42i32) == .Some("tcp:42")
+    assert resolve_peer_ip(0u64, true, 42i32) == .Some("tcp:42")
+    assert resolve_peer_ip(0u64, true, -1i32).is_none()
+
+    let key = new_peer_table()
+    assert resolve_peer_ip(key, false, 42i32) == .Some("tcp:42")
+    assert resolve_peer_ip(key, true, -1i32).is_none()
+    assert resolve_peer_ip(key, true, 42i32).is_none()
+    store_peer_bits(key, 42i32, 0x7f00_0001u32)
+    assert resolve_peer_ip(key, true, 42i32) == .Some("127.0.0.1")
+    assert resolve_peer_ip(key, true, 42i32).is_none()
+    store_peer_bits(key, 42i32, 0x7f00_0001u32)
+    store_peer_bits(key, 42i32, 0u32)
+    assert resolve_peer_ip(key, true, 42i32).is_none()
+    store_peer_bits(key, 43i32, 0x7f00_0001u32)
+    remove_peer_entry(key, 43i32)
+    assert resolve_peer_ip(key, true, 43i32).is_none()
+    assert resolve_peer_ip(999_999_999u64, true, 42i32).is_none()
+    store_peer_bits(key, 44i32, 0x7f00_0001u32)
+    drop_peer_table(key)
+    assert resolve_peer_ip(key, true, 44i32).is_none()
+}
+
+test "live transport preserves vectored burst order and flushes pending frames on disconnect" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live } {
+        let reactor_res: Result<LiveReactor, NetError> = try {
+            .Ok(LiveReactor.bind(NetConfig.default(0))?)
+        } catch {
+            e => .Err(e),
+        }
+        let .Ok(reactor_val) = reactor_res else {
+            assert false
+            return
+        }
+        let reactor = std.sync.Shared.new_mutex(move reactor_val)
+        let ok = provide { std.tasks.PoolTasks } {
+            let frames = FramePool.new()
+            let passed = run_live_burst_and_close_pending(reactor, frames)
+            FramePool.release(move frames)
+            passed
+        }
+        std.sync.Shared.release_mutex(move reactor)
+        assert ok
+    }
+}
+
+priv fn make_job_bytes(src: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0u64 {
+        b.push_bytes(src)
+    }
+    b
+}
+
+priv fn send_test_frame_job(frames: FramePool, move job: FrameJob) -> bool {
+    match frames.jobs.try_send(move job) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn run_live_oversized_batch_failure_body(
+    addr: std.sys.SocketAddr,
+    frames: FramePool,
+    reactor: std.sync.Shared<std.sync.Mutex<LiveReactor>>,
+) -> bool needs { std.sys.Poll, std.sys.Net, NetTransport } {
+    let events = Vec.with_capacity(16)
+    let ids: Vec<ConnId> = Vec.with_capacity(2)
+
+    let c1 = std.sys.Net.connect(addr, .None) ?? { return false }
+    defer std.sys.Net.close_quiet(move c1)
+    let c2 = std.sys.Net.connect(addr, .None) ?? { return false }
+    defer std.sys.Net.close_quiet(move c2)
+
+    loop (spins: u64 = 0) {
+        if ids.len() == 2 || spins > 50 { break }
+        events.clear()
+        let _ = NetTransport.poll_events(.Some(10_000_000), mut events) ?? 0
+        for i in 0..events.len() {
+            if events[i] is .Connected { id, peer: _ } { ids.push(id) }
+        }
+        continue(spins + 1)
+    }
+    if ids.len() != 2 { return false }
+    NetTransport.set_compression(ids[0], 256) ?? { return false }
+    NetTransport.set_compression(ids[1], 256) ?? { return false }
+
+    let oversized = make_pseudo_random(2048u64, 77u64)
+    NetTransport.send_frame(ids[0], oversized.view_of()) ?? { return false }
+    NetTransport.send_frame(ids[1], oversized.view_of()) ?? { return false }
+    FramePool.drain(frames, reactor)
+
+    std.sync.Shared.with_mutex(reactor) { mut r =>
+        r.pending_frame_jobs == 0u64
+            && r.pending_frame_bytes == 0u64
+            && r.conns.is_empty()
+            && r.frame_cache.is_empty()
+    }
+}
+
+priv fn run_live_oversized_batch_failure(
+    reactor: std.sync.Shared<std.sync.Mutex<LiveReactor>>,
+    frames: FramePool,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.tasks.Tasks } {
+    scope {
+        let worker = fork { frames.run() }
+        let ok = provide { NetTransport.Live(reactor, frames) } {
+            defer { NetTransport.shutdown() }
+            let port = NetTransport.local_port()
+            if port == 0 {
+                false
+            } else {
+                let addr = std.sys.SocketAddr.localhost(port)
+                run_live_oversized_batch_failure_body(addr, frames, reactor)
+            }
+        }
+        frames.close()
+        std.tasks.Task.join_ok(move worker)
+        ok
+    }
+}
+
+test "frame pool coalesces matching cacheable frames across clients in original order" {
+    let cs = std.compress.deflate.CompressScratch.new()
+    let comp_buf: Vec<u8> = Vec.with_capacity(512)
+    let chunk_a = make_pattern(2048u64, 5u8)
+    let chunk_b = make_pattern(2048u64, 9u8)
+    let small = make_pattern(24u64, 1u8)
+    let pre_src = make_pattern(16u64, 2u8)
+
+    let expected_a = std.bytes.Bytes.with_capacity(512)
+    encode_mc_frame(chunk_a.view_of(), 256, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut expected_a) ?? fail_here()
+    let expected_b = std.bytes.Bytes.with_capacity(512)
+    encode_mc_frame(chunk_b.view_of(), 256, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut expected_b) ?? fail_here()
+    let expected_small = std.bytes.Bytes.with_capacity(64)
+    encode_mc_frame(small.view_of(), 256, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut expected_small) ?? fail_here()
+    let pre_bytes = std.bytes.Bytes.with_capacity(64)
+    encode_mc_frame(pre_src.view_of(), 256, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut pre_bytes) ?? fail_here()
+    let pre_len = pre_bytes.len()
+    let pre_vec: Vec<u8> = make_bytes(pre_bytes.view_of())
+
+    let key_a_opt = compute_frame_cache_key(256, chunk_a.view_of())
+    let .Some(key_a) = key_a_opt else { assert false; return }
+    let key_b_opt = compute_frame_cache_key(256, chunk_b.view_of())
+    let .Some(key_b) = key_b_opt else { assert false; return }
+
+    provide { std.tasks.PoolTasks } {
+        let frames = FramePool.new()
+        assert send_test_frame_job(frames, FrameJob {
+            conn: 11u64, threshold: 256, max_frame_bytes: DEFAULT_MAX_FRAME_BYTES, reserved: 2100u64,
+            payload: make_job_bytes(chunk_a.view_of()), cache_key: .Some(key_a), pre_encoded: .None,
+        })
+        assert send_test_frame_job(frames, FrameJob {
+            conn: 12u64, threshold: 256, max_frame_bytes: DEFAULT_MAX_FRAME_BYTES, reserved: 26u64,
+            payload: make_job_bytes(small.view_of()), cache_key: .None, pre_encoded: .None,
+        })
+        assert send_test_frame_job(frames, FrameJob {
+            conn: 13u64, threshold: 256, max_frame_bytes: DEFAULT_MAX_FRAME_BYTES, reserved: 2101u64,
+            payload: make_job_bytes(chunk_a.view_of()), cache_key: .Some(key_a), pre_encoded: .None,
+        })
+        assert send_test_frame_job(frames, FrameJob {
+            conn: 14u64, threshold: 256, max_frame_bytes: DEFAULT_MAX_FRAME_BYTES, reserved: 2102u64,
+            payload: make_job_bytes(chunk_b.view_of()), cache_key: .Some(key_b), pre_encoded: .None,
+        })
+        assert send_test_frame_job(frames, FrameJob {
+            conn: 15u64, threshold: 256, max_frame_bytes: DEFAULT_MAX_FRAME_BYTES, reserved: pre_len,
+            payload: std.bytes.Bytes.new(), cache_key: .None, pre_encoded: .Some(move pre_vec),
+        })
+        assert send_test_frame_job(frames, FrameJob {
+            conn: 11u64, threshold: 256, max_frame_bytes: DEFAULT_MAX_FRAME_BYTES, reserved: 2103u64,
+            payload: make_job_bytes(chunk_a.view_of()), cache_key: .Some(key_a), pre_encoded: .None,
+        })
+        assert send_test_frame_job(frames, FrameJob {
+            conn: 16u64, threshold: 256, max_frame_bytes: DEFAULT_MAX_FRAME_BYTES, reserved: 2104u64,
+            payload: make_job_bytes(chunk_b.view_of()), cache_key: .Some(key_b), pre_encoded: .None,
+        })
+        frames.close()
+        frames.run()
+
+        let conns: Vec<u64> = Vec.with_capacity(7)
+        let reserveds: Vec<u64> = Vec.with_capacity(7)
+        let wstarts: Vec<u64> = Vec.with_capacity(7)
+        let has_key: Vec<bool> = Vec.with_capacity(7)
+        let matched: Vec<bool> = Vec.with_capacity(7)
+        let all_ok = true
+        frames.done_queue.with { mut batch =>
+            for i in 0..batch.len() {
+                conns.push(batch[i].conn)
+                reserveds.push(batch[i].reserved)
+                let ws = batch[i].wire_start
+                let wl = batch[i].wire.len()
+                wstarts.push(ws)
+                has_key.push(batch[i].cache_key.is_some())
+                if !batch[i].ok || wl < ws {
+                    all_ok = false
+                    matched.push(false)
+                } else {
+                    let wire_slice = batch[i].wire.view_of()[ws..wl]
+                    let ok_bytes = if i == 0 || i == 2 || i == 5 {
+                        bytes_eq(wire_slice, expected_a.view_of())
+                    } else if i == 1 {
+                        bytes_eq(wire_slice, expected_small.view_of())
+                    } else if i == 3 || i == 6 {
+                        bytes_eq(wire_slice, expected_b.view_of())
+                    } else if i == 4 {
+                        bytes_eq(wire_slice, pre_bytes.view_of())
+                    } else {
+                        false
+                    }
+                    matched.push(ok_bytes)
+                }
+            }
+            batch.clear()
+        }
+        assert all_ok
+        assert conns.len() == 7
+        assert conns[0] == 11u64 && conns[1] == 12u64 && conns[2] == 13u64 && conns[3] == 14u64
+        assert conns[4] == 15u64 && conns[5] == 11u64 && conns[6] == 16u64
+        assert reserveds[0] == 2100u64 && reserveds[1] == 26u64 && reserveds[2] == 2101u64 && reserveds[3] == 2102u64
+        assert reserveds[4] == pre_len && reserveds[5] == 2103u64 && reserveds[6] == 2104u64
+        assert has_key[0] && !has_key[1] && !has_key[2] && has_key[3] && !has_key[4] && !has_key[5] && !has_key[6]
+        assert wstarts[2] == 0u64 && wstarts[5] == 0u64 && wstarts[6] == 0u64
+        for i in 0..7 {
+            assert matched[i]
+        }
+        FramePool.release(move frames)
+    }
+}
+
+test "frame pool rejects coalescing on key collision or mismatched threshold and limit" {
+    let cs = std.compress.deflate.CompressScratch.new()
+    let comp_buf: Vec<u8> = Vec.with_capacity(512)
+    let payload_a = make_pattern(2048u64, 3u8)
+    let payload_b = make_pattern(2048u64, 4u8)
+    let payload_c = make_pattern(1500u64, 6u8)
+
+    let expected_a = std.bytes.Bytes.with_capacity(512)
+    encode_mc_frame(payload_a.view_of(), 256, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut expected_a) ?? fail_here()
+    let expected_b = std.bytes.Bytes.with_capacity(512)
+    encode_mc_frame(payload_b.view_of(), 256, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut expected_b) ?? fail_here()
+    let expected_c_comp = std.bytes.Bytes.with_capacity(512)
+    encode_mc_frame(payload_c.view_of(), 256, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut expected_c_comp) ?? fail_here()
+    let expected_c_uncomp = std.bytes.Bytes.with_capacity(1600)
+    encode_mc_frame(payload_c.view_of(), 2048, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut expected_c_uncomp) ?? fail_here()
+
+    let key_a_opt = compute_frame_cache_key(256, payload_a.view_of())
+    let .Some(key_a) = key_a_opt else { assert false; return }
+    let key_c_opt = compute_frame_cache_key(256, payload_c.view_of())
+    let .Some(key_c) = key_c_opt else { assert false; return }
+
+    provide { std.tasks.PoolTasks } {
+        let frames = FramePool.new()
+        assert send_test_frame_job(frames, FrameJob {
+            conn: 21u64, threshold: 256, max_frame_bytes: DEFAULT_MAX_FRAME_BYTES, reserved: 100u64,
+            payload: make_job_bytes(payload_a.view_of()), cache_key: .Some(key_a), pre_encoded: .None,
+        })
+        assert send_test_frame_job(frames, FrameJob {
+            conn: 22u64, threshold: 256, max_frame_bytes: DEFAULT_MAX_FRAME_BYTES, reserved: 101u64,
+            payload: make_job_bytes(payload_b.view_of()), cache_key: .Some(key_a), pre_encoded: .None,
+        })
+        assert send_test_frame_job(frames, FrameJob {
+            conn: 23u64, threshold: 256, max_frame_bytes: DEFAULT_MAX_FRAME_BYTES, reserved: 102u64,
+            payload: make_job_bytes(payload_b.view_of()), cache_key: .Some(key_a), pre_encoded: .None,
+        })
+        assert send_test_frame_job(frames, FrameJob {
+            conn: 24u64, threshold: 256, max_frame_bytes: 4u64, reserved: 103u64,
+            payload: make_job_bytes(payload_a.view_of()), cache_key: .Some(key_a), pre_encoded: .None,
+        })
+        assert send_test_frame_job(frames, FrameJob {
+            conn: 25u64, threshold: 256, max_frame_bytes: 4u64, reserved: 104u64,
+            payload: make_job_bytes(payload_a.view_of()), cache_key: .Some(key_a), pre_encoded: .None,
+        })
+        assert send_test_frame_job(frames, FrameJob {
+            conn: 26u64, threshold: 256, max_frame_bytes: DEFAULT_MAX_FRAME_BYTES, reserved: 105u64,
+            payload: make_job_bytes(payload_c.view_of()), cache_key: .Some(key_c), pre_encoded: .None,
+        })
+        assert send_test_frame_job(frames, FrameJob {
+            conn: 27u64, threshold: 512, max_frame_bytes: DEFAULT_MAX_FRAME_BYTES, reserved: 106u64,
+            payload: make_job_bytes(payload_c.view_of()), cache_key: .Some(key_c), pre_encoded: .None,
+        })
+        assert send_test_frame_job(frames, FrameJob {
+            conn: 28u64, threshold: 2048, max_frame_bytes: DEFAULT_MAX_FRAME_BYTES, reserved: 107u64,
+            payload: make_job_bytes(payload_c.view_of()), cache_key: .Some(key_c), pre_encoded: .None,
+        })
+        frames.close()
+        frames.run()
+
+        let conns: Vec<u64> = Vec.with_capacity(8)
+        let reserveds: Vec<u64> = Vec.with_capacity(8)
+        let oks: Vec<bool> = Vec.with_capacity(8)
+        let wire_lens: Vec<u64> = Vec.with_capacity(8)
+        let has_key: Vec<bool> = Vec.with_capacity(8)
+        let matched: Vec<bool> = Vec.with_capacity(8)
+        frames.done_queue.with { mut batch =>
+            for i in 0..batch.len() {
+                conns.push(batch[i].conn)
+                reserveds.push(batch[i].reserved)
+                oks.push(batch[i].ok)
+                has_key.push(batch[i].cache_key.is_some())
+                let ws = batch[i].wire_start
+                let wl = batch[i].wire.len()
+                wire_lens.push(if wl >= ws { wl - ws } else { 0u64 })
+                if !batch[i].ok || wl < ws {
+                    matched.push(false)
+                } else {
+                    let wire_slice = batch[i].wire.view_of()[ws..wl]
+                    let ok_bytes = if i == 0 {
+                        bytes_eq(wire_slice, expected_a.view_of())
+                    } else if i == 1 || i == 2 {
+                        bytes_eq(wire_slice, expected_b.view_of())
+                    } else if i == 5 || i == 6 {
+                        bytes_eq(wire_slice, expected_c_comp.view_of())
+                    } else if i == 7 {
+                        bytes_eq(wire_slice, expected_c_uncomp.view_of())
+                    } else {
+                        false
+                    }
+                    matched.push(ok_bytes)
+                }
+            }
+            batch.clear()
+        }
+        assert conns.len() == 8
+        for i in 0..8 {
+            assert conns[i] == 21u64 + i
+            assert reserveds[i] == 100u64 + i
+        }
+        assert oks[0] && oks[1] && oks[2] && !oks[3] && !oks[4] && oks[5] && oks[6] && oks[7]
+        assert matched[0] && matched[1] && matched[2] && matched[5] && matched[6] && matched[7]
+        assert wire_lens[3] == 0u64 && wire_lens[4] == 0u64
+        assert has_key[0] && has_key[1] && !has_key[2] && !has_key[3] && !has_key[4] && has_key[5] && has_key[6] && has_key[7]
+        FramePool.release(move frames)
+    }
+}
+
+test "live transport releases reservations when oversized batch frames fail" {
+    let cfg = NetConfig {
+        bind_ip: DEFAULT_BIND_IP,
+        port: 0,
+        backlog: DEFAULT_BACKLOG,
+        max_conns: DEFAULT_MAX_CONNS,
+        max_frame_bytes: 128u64,
+        max_inbox_bytes: DEFAULT_MAX_INBOX_BYTES,
+        max_outbox_bytes: DEFAULT_MAX_OUTBOX_BYTES,
+        peer_key: 0u64,
+    }
+    provide { std.sys.Poll.Live, std.sys.Net.Live } {
+        let reactor_res: Result<LiveReactor, NetError> = try {
+            .Ok(LiveReactor.bind(cfg)?)
+        } catch {
+            e => .Err(e),
+        }
+        let .Ok(reactor_val) = reactor_res else {
+            assert false
+            return
+        }
+        let reactor = std.sync.Shared.new_mutex(move reactor_val)
+        let ok = provide { std.tasks.PoolTasks } {
+            let frames = FramePool.new()
+            let passed = run_live_oversized_batch_failure(reactor, frames)
+            FramePool.release(move frames)
+            passed
+        }
+        std.sync.Shared.release_mutex(move reactor)
+        assert ok
+    }
+}
+

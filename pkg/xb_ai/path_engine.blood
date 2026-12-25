@@ -1,0 +1,2308 @@
+/// Canonical pathfinding oracle engine (`path` and shared world/JSON/node helpers).
+/// Pure (`caps: []`): all filesystem and CLI I/O stays in `apps/xb_probe`.
+namespace xb_ai
+
+// ---------------------------------------------------------------------------
+// Shared helpers (all private symbols prefixed opf_)
+// ---------------------------------------------------------------------------
+
+priv fn opf_hex_nibble(n: u32) -> u8 {
+    if n < 10u32 { (48u32 + n).to_u8() } else { (87u32 + n).to_u8() }
+}
+
+priv fn opf_hex_u64(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..16u64 {
+        out.push_byte(opf_hex_nibble(((v >> ((15u64 - i) * 4u64)) & 15u64).to_u32()))
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+pub fn opf_hex32(v: f32) -> str {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    let bits = std.f32.to_bits(v)
+    for i in 0..8u32 {
+        out.push_byte(opf_hex_nibble((bits >> ((7u32 - i) * 4u32)) & 15u32))
+    }
+    out.to_str() ?? "00000000"
+}
+
+pub fn opf_hex64(v: f64) -> str {
+    opf_hex_u64(std.f64.to_bits(v))
+}
+
+pub fn opf_b01(v: bool) -> i32 { if v { 1i32 } else { 0i32 } }
+
+
+// --- JSON cursor helpers ---
+
+pub fn opf_jget(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn opf_jkind(c: std.json.Cursor) -> std.json.Kind {
+    try { c.kind()? } catch { std.json.Bad { .. } => .Null }
+}
+
+pub fn opf_jstr_val(c: std.json.Cursor) -> Option<str> {
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn opf_ji64_val(c: std.json.Cursor) -> Option<i64> {
+    try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn opf_jf64_val(c: std.json.Cursor) -> Option<f64> {
+    let f: Option<f64> = try { Option.Some(c.as_f64()?) } catch { std.json.Bad { .. } => .None }
+    match f {
+        .Some(v) => .Some(v),
+        .None => match opf_ji64_val(c) {
+            .Some(iv) => .Some(iv.to_f64()),
+            .None => .None,
+        },
+    }
+}
+
+pub fn opf_jbool_val(c: std.json.Cursor) -> Option<bool> {
+    try { .Some(c.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn opf_arr_at(c: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    try { .Some(c.index(i)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn opf_arr_i64(c: std.json.Cursor, i: u64) -> i64 {
+    match opf_arr_at(c, i) {
+        .Some(v) => match opf_ji64_val(v) { .Some(x) => x, .None => 0i64 },
+        .None => 0i64,
+    }
+}
+
+pub fn opf_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    try { c.next_elem()? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn opf_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
+    try { c.next_field()? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn opf_field_key(f: std.json.Field) -> Option<str> {
+    try { .Some(f.key_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn opf_json_ok(c: std.json.Cursor) -> bool {
+    try { let _ = c.kind()?; true } catch { std.json.Bad { .. } => false }
+}
+
+pub fn opf_json_error(c: std.json.Cursor) -> str {
+    try { let _ = c.kind()?; "" } catch { e => e.format() }
+}
+
+pub fn opf_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match opf_jget(c, key) { .Some(v) => opf_jstr_val(v), .None => .None }
+}
+
+pub fn opf_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    match opf_jget(c, key) { .Some(v) => opf_ji64_val(v), .None => .None }
+}
+
+pub fn opf_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    match opf_jget(c, key) { .Some(v) => opf_jf64_val(v), .None => .None }
+}
+
+pub fn opf_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    match opf_jget(c, key) { .Some(v) => opf_jbool_val(v), .None => .None }
+}
+
+pub fn opf_flag(c: std.json.Cursor, key: str) -> bool {
+    match opf_opt_bool(c, key) { .Some(v) => v, .None => false }
+}
+
+pub fn opf_req_f64(c: std.json.Cursor, key: str) -> Result<f64, str> {
+    match opf_opt_f64(c, key) { .Some(v) => .Ok(v), .None => .Err("no number $key") }
+}
+
+pub fn opf_req_i64(c: std.json.Cursor, key: str) -> Result<i64, str> {
+    match opf_opt_i64(c, key) { .Some(v) => .Ok(v), .None => .Err("no $key") }
+}
+
+pub fn opf_req_str(c: std.json.Cursor, key: str) -> Result<str, str> {
+    match opf_opt_str(c, key) { .Some(v) => .Ok(v), .None => .Err("no $key") }
+}
+
+// --- arithmetic helpers ---
+
+@overflow(wrap)
+priv fn opf_block_seed(x: i32, y: i32, z: i32) -> i64 {
+    let seed: i64 = (x * 3129871i32).to_i64() ^ (z.to_i64() * 116129781i64) ^ y.to_i64()
+    let s2 = seed * seed * 42317861i64 + seed * 11i64
+    s2 >> 16i64
+}
+
+@overflow(wrap)
+priv fn opf_pack_pos(x: i32, y: i32, z: i32) -> i64 {
+    let xx = x.to_i64() & 0x3FFFFFF
+    let yy = y.to_i64() & 0xFFF
+    let zz = z.to_i64() & 0x3FFFFFF
+    (xx << 38i64) | (zz << 12i64) | yy
+}
+
+pub fn opf_floor64(v: f64) -> i32 {
+    xb_math.floor_f64(v)
+}
+
+priv fn opf_ceil64(v: f64) -> i32 {
+    xb_math.ceil_f64(v)
+}
+
+
+// ---------------------------------------------------------------------------
+// Block info / world
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct OpfBox {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub min_z: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub max_z: f64,
+}
+
+priv struct OpfBlockMeta {
+    name: str,
+    state_min: i32,
+    state_max: i32,
+    open_pos: i32,
+    lit_pos: i32,
+}
+
+pub struct OpfInfo {
+    pub pf_land: Vec<bool>,
+    pub pf_water: Vec<bool>,
+    pub is_air: Vec<bool>,
+    pub is_solid: Vec<bool>,
+    pub fluid: Vec<u8>,
+    pub fluid_source: Vec<bool>,
+    pub waterlogged: Vec<bool>,
+    pub open_true: Vec<bool>,
+    pub lit_true: Vec<bool>,
+    pub offset_flag: Vec<bool>,
+    pub collision_idx: Vec<u32>,
+    pub names: Vec<str>,
+    pub shapes: Vec<Vec<OpfBox>>,
+    pub tags: Map<str, Vec<str>>,
+    pub from_release: Vec<i32>,
+    pub descs: Vec<str>,
+    pub air: u32,
+    pub reg: xb_data.BlockRegistry,
+}
+
+pub struct OpfWorld {
+    pub blocks: Map<i64, u32>,
+    pub info: OpfInfo,
+    pub min_y: i32,
+    pub max_y: i32,
+}
+
+
+priv fn opf_parse_tag_text(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if !opf_json_ok(root) { return out }
+    match opf_jget(root, "values") {
+        .None => return out,
+        .Some(vals) => {
+            if !(opf_jkind(vals) is .Array) { return out }
+            let it = vals
+            loop {
+                let el_opt = opf_next_elem(mut it)
+                let .Some(el) = el_opt else { break }
+                if opf_jkind(el) is .Str {
+                    match opf_jstr_val(el) { .Some(s) => out.push(s), .None => {} }
+                }
+            }
+        },
+    }
+    out
+}
+
+
+pub fn opf_parse_block_tags_json(text: str) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    if text.is_empty() { return out }
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if !opf_json_ok(root) { return out }
+    if !(opf_jkind(root) is .Object) { return out }
+    let it = root
+    loop {
+        let f_opt = opf_next_field(mut it)
+        let .Some(f) = f_opt else { break }
+        let .Some(key) = opf_field_key(f) else { continue }
+        match opf_jstr_val(f.value) {
+            .Some(tag_text) => out.insert(key, opf_parse_tag_text(tag_text)),
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn opf_tag_has(tags: Map<str, Vec<str>>, tag: str, block_name: str, depth: u32) -> bool {
+    if depth > 16u32 { return false }
+    match tags.get_view(tag) {
+        .None => false,
+        .Some(vals) => {
+            for i in 0..vals.len() {
+                let v = vals[i]
+                if v == block_name { return true }
+                if v.starts_with("#") {
+                    let sub = v[1u64..v.len()].clone()
+                    if opf_tag_has(tags, sub, block_name, depth + 1u32) { return true }
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn opf_find_col(cols: Vec<str>, name: str) -> i32 {
+    for i in 0..cols.len() {
+        if cols[i] == name { return i.to_i32() }
+    }
+    -1i32
+}
+
+
+pub fn opf_build_info_from_texts(
+    move reg: xb_data.BlockRegistry,
+    blocks_text: str,
+    facts_text: str,
+    tags_text: str,
+) -> Result<OpfInfo, str> {
+    let text = blocks_text
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if !opf_json_ok(root) { return .Err("blocks.json parse error") }
+
+    // state_fields
+    let cols: Vec<str> = []
+    match opf_jget(root, "state_fields") {
+        .Some(sf) => {
+            let it = sf
+            loop {
+                let el_opt = opf_next_elem(mut it)
+                let .Some(el) = el_opt else { break }
+                match opf_jstr_val(el) { .Some(s) => cols.push(s), .None => {} }
+            }
+        },
+        .None => {},
+    }
+    let c_air = opf_find_col(cols, "air")
+    let c_solid = opf_find_col(cols, "solid")
+    let c_offset = opf_find_col(cols, "offset")
+    let c_pf_land = opf_find_col(cols, "pf_land")
+    let c_pf_water = opf_find_col(cols, "pf_water")
+    let c_fluid = opf_find_col(cols, "fluid")
+    let c_coll = opf_find_col(cols, "collision")
+
+    // shapes
+    let shapes: Vec<Vec<OpfBox>> = []
+    match opf_jget(root, "shapes") {
+        .Some(sh) => {
+            let it = sh
+            loop {
+                let s_opt = opf_next_elem(mut it)
+                let .Some(sc) = s_opt else { break }
+                let boxes: Vec<OpfBox> = []
+                let bit = sc
+                loop {
+                    let b_opt = opf_next_elem(mut bit)
+                    let .Some(bc) = b_opt else { break }
+                    let min_x = match opf_arr_at(bc, 0u64) { .Some(v) => opf_jf64_val(v) ?? 0.0, .None => 0.0 }
+                    let min_y = match opf_arr_at(bc, 1u64) { .Some(v) => opf_jf64_val(v) ?? 0.0, .None => 0.0 }
+                    let min_z = match opf_arr_at(bc, 2u64) { .Some(v) => opf_jf64_val(v) ?? 0.0, .None => 0.0 }
+                    let max_x = match opf_arr_at(bc, 3u64) { .Some(v) => opf_jf64_val(v) ?? 0.0, .None => 0.0 }
+                    let max_y = match opf_arr_at(bc, 4u64) { .Some(v) => opf_jf64_val(v) ?? 0.0, .None => 0.0 }
+                    let max_z = match opf_arr_at(bc, 5u64) { .Some(v) => opf_jf64_val(v) ?? 0.0, .None => 0.0 }
+                    boxes.push(OpfBox { min_x, min_y, min_z, max_x, max_y, max_z })
+                }
+                shapes.push(move boxes)
+            }
+        },
+        .None => {},
+    }
+
+    // blocks
+    let metas: Vec<OpfBlockMeta> = []
+    match opf_jget(root, "blocks") {
+        .Some(bl) => {
+            let it = bl
+            loop {
+                let b_opt = opf_next_elem(mut it)
+                let .Some(bc) = b_opt else { break }
+                let bname = opf_opt_str(bc, "name") ?? "minecraft:air"
+                let smin = match opf_opt_i64(bc, "state_min") { .Some(v) => v.to_i32(), .None => 0i32 }
+                let smax = match opf_opt_i64(bc, "state_max") { .Some(v) => v.to_i32(), .None => 0i32 }
+                let open_pos: i32 = -1i32
+                let lit_pos: i32 = -1i32
+                match opf_jget(bc, "property_keys") {
+                    .Some(pk) => {
+                        let pit = pk
+                        let idx: i32 = 0i32
+                        loop {
+                            let e_opt = opf_next_elem(mut pit)
+                            let .Some(el) = e_opt else { break }
+                            match opf_jstr_val(el) {
+                                .Some(s) => {
+                                    if s == "open" { open_pos = idx }
+                                    if s == "lit" { lit_pos = idx }
+                                },
+                                .None => {},
+                            }
+                            idx += 1i32
+                        }
+                    },
+                    .None => {},
+                }
+                metas.push(OpfBlockMeta { name: bname, state_min: smin, state_max: smax, open_pos, lit_pos })
+            }
+        },
+        .None => {},
+    }
+
+    // states
+    let pf_land: Vec<bool> = []
+    let pf_water: Vec<bool> = []
+    let is_air: Vec<bool> = []
+    let is_solid: Vec<bool> = []
+    let fluid: Vec<u8> = []
+    let fluid_source: Vec<bool> = []
+    let waterlogged: Vec<bool> = []
+    let open_true: Vec<bool> = []
+    let lit_true: Vec<bool> = []
+    let offset_flag: Vec<bool> = []
+    let collision_idx: Vec<u32> = []
+    let names: Vec<str> = []
+    let bi: i64 = 0i64
+    match opf_jget(root, "states") {
+        .Some(states) => {
+            let it = states
+            let sid: i32 = 0i32
+            loop {
+                let r_opt = opf_next_elem(mut it)
+                let .Some(row) = r_opt else { break }
+                while bi + 1i64 < metas.len().to_i64()
+                    && sid > metas[bi.to_u64()].state_max {
+                    bi += 1i64
+                }
+                let meta = metas[bi.to_u64()]
+                let v_air = if c_air >= 0i32 {
+                    match opf_arr_at(row, c_air.to_u64()) { .Some(v) => opf_jbool_val(v) ?? false, .None => false }
+                } else { false }
+                let v_solid = if c_solid >= 0i32 {
+                    match opf_arr_at(row, c_solid.to_u64()) { .Some(v) => opf_jbool_val(v) ?? false, .None => false }
+                } else { false }
+                let v_off = if c_offset >= 0i32 {
+                    match opf_arr_at(row, c_offset.to_u64()) { .Some(v) => opf_jbool_val(v) ?? false, .None => false }
+                } else { false }
+                let v_land = if c_pf_land >= 0i32 {
+                    match opf_arr_at(row, c_pf_land.to_u64()) { .Some(v) => opf_jbool_val(v) ?? false, .None => false }
+                } else { false }
+                let v_water = if c_pf_water >= 0i32 {
+                    match opf_arr_at(row, c_pf_water.to_u64()) { .Some(v) => opf_jbool_val(v) ?? false, .None => false }
+                } else { false }
+                let v_coll = if c_coll >= 0i32 {
+                    match opf_arr_at(row, c_coll.to_u64()) {
+                        .Some(v) => match opf_ji64_val(v) { .Some(x) => x.to_u32(), .None => 0u32 },
+                        .None => 0u32,
+                    }
+                } else { 0u32 }
+                let v_fluid: u8 = 0u8
+                let v_source = false
+                let v_wlog = false
+                if c_fluid >= 0i32 {
+                    match opf_arr_at(row, c_fluid.to_u64()) {
+                        .Some(fc) => {
+                            if opf_jkind(fc) is .Array {
+                                let fname = match opf_arr_at(fc, 0u64) { .Some(x) => opf_jstr_val(x) ?? "", .None => "" }
+                                if fname == "minecraft:water" { v_fluid = 1u8 }
+                                else if fname == "minecraft:lava" { v_fluid = 2u8 }
+                                v_source = match opf_arr_at(fc, 2u64) { .Some(x) => opf_jbool_val(x) ?? false, .None => false }
+                                v_wlog = match opf_arr_at(fc, 5u64) { .Some(x) => opf_jbool_val(x) ?? false, .None => false }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                let v_open = false
+                let v_lit = false
+                if meta.open_pos >= 0i32 || meta.lit_pos >= 0i32 {
+                    match opf_arr_at(row, 0u64) {
+                        .Some(props) => {
+                            if meta.open_pos >= 0i32 {
+                                match opf_arr_at(props, meta.open_pos.to_u64()) {
+                                    .Some(v) => match opf_jstr_val(v) { .Some(s) => { if s == "true" { v_open = true } }, .None => {} },
+                                    .None => {},
+                                }
+                            }
+                            if meta.lit_pos >= 0i32 {
+                                match opf_arr_at(props, meta.lit_pos.to_u64()) {
+                                    .Some(v) => match opf_jstr_val(v) { .Some(s) => { if s == "true" { v_lit = true } }, .None => {} },
+                                    .None => {},
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                pf_land.push(v_land)
+                pf_water.push(v_water)
+                is_air.push(v_air)
+                is_solid.push(v_solid)
+                fluid.push(v_fluid)
+                fluid_source.push(v_source)
+                waterlogged.push(v_wlog)
+                open_true.push(v_open)
+                lit_true.push(v_lit)
+                offset_flag.push(v_off)
+                collision_idx.push(v_coll)
+                names.push(meta.name.clone())
+                sid += 1i32
+            }
+        },
+        .None => return .Err("blocks.json: no states"),
+    }
+
+    // facts.json
+    let from_release: Vec<i32> = []
+    let descs: Vec<str> = []
+    let ftext = facts_text
+    let fbytes = std.bytes.of_str(ftext)
+    let froot = std.json.Cursor.new(fbytes.view_of())
+    if !opf_json_ok(froot) { return .Err("facts.json parse error") }
+    let to_release: Vec<i32> = []
+    for _ in 0..reg.states.len() { to_release.push(-1i32) }
+    match opf_jget(froot, "states") {
+        .Some(fstates) => {
+            let it = fstates
+            loop {
+                let r_opt = opf_next_elem(mut it)
+                let .Some(row) = r_opt else { break }
+                let desc = match opf_arr_at(row, 3u64) {
+                    .Some(x) => opf_jstr_val(x) ?? "?",
+                    .None => "?",
+                }
+                descs.push(desc)
+                let row_id = from_release.len().to_i32()
+                let our_state: i32 = -1i32
+                match opf_arr_at(row, 4u64) {
+                    .Some(codec) => {
+                        match opf_opt_str(codec, "id") {
+                            .Some(cname) => {
+                                let props: Map<str, str> = Map.new()
+                                match opf_jget(codec, "properties") {
+                                    .Some(pobj) => {
+                                        if opf_jkind(pobj) is .Object {
+                                            let pit = pobj
+                                            loop {
+                                                let pf_opt = opf_next_field(mut pit)
+                                                let .Some(pf) = pf_opt else { break }
+                                                let .Some(pk) = opf_field_key(pf) else { continue }
+                                                match opf_jstr_val(pf.value) {
+                                                    .Some(pv) => props.insert(pk, pv),
+                                                    .None => props.insert(pk, ""),
+                                                }
+                                            }
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                                match reg.state_from_name_and_props(cname, props) {
+                                    .Some(our) => {
+                                        if to_release[our.to_u64()] < 0i32 {
+                                            to_release[our.to_u64()] = row_id
+                                            our_state = our.to_i32()
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+                let _ = row_id
+                from_release.push(our_state)
+            }
+        },
+        .None => return .Err("facts.json: no states"),
+    }
+
+    let air = match reg.default_state_id("minecraft:air") { .Some(v) => v, .None => 0u32 }
+    let tags = opf_parse_block_tags_json(tags_text)
+    .Ok(OpfInfo {
+        pf_land,
+        pf_water,
+        is_air,
+        is_solid,
+        fluid,
+        fluid_source,
+        waterlogged,
+        open_true,
+        lit_true,
+        offset_flag,
+        collision_idx,
+        names,
+        shapes,
+        tags,
+        from_release,
+        descs,
+        air,
+        reg,
+    })
+}
+
+pub fn opf_world_state(w: OpfWorld, x: i32, y: i32, z: i32) -> u32 {
+    let key = opf_pack_pos(x, y, z)
+    match w.blocks.lookup(key) {
+        .Some(s) => s,
+        .None => w.info.air,
+    }
+}
+
+priv fn opf_name(info: OpfInfo, sid: u32) -> str {
+    let i = sid.to_u64()
+    if i < info.names.len() { info.names[i].clone() } else { "minecraft:air" }
+}
+
+pub fn opf_in_tag(info: OpfInfo, sid: u32, tag: str) -> bool {
+    opf_tag_has(info.tags, tag, opf_name(info, sid), 0u32)
+}
+
+pub fn opf_shape_boxes(info: OpfInfo, sid: u32) -> Vec<OpfBox> {
+    let idx = info.collision_idx[sid.to_u64()]
+    if idx.to_u64() < info.shapes.len() {
+        info.shapes[idx.to_u64()].clone()
+    } else {
+        []
+    }
+}
+
+priv fn opf_shape_offset(info: OpfInfo, sid: u32, x: i32, z: i32) -> (f64, f64) {
+    if !info.offset_flag[sid.to_u64()] { return (0.0, 0.0) }
+    let seed = opf_block_seed(x, 0i32, z)
+    let ax = ((((seed >> 0i64) & 15i64).to_f64() / 15.0) - 0.5) * 0.5
+    let az = ((((seed >> 8i64) & 15i64).to_f64() / 15.0) - 0.5) * 0.5
+    let nm = opf_name(info, sid)
+    let limit = if nm == "minecraft:pointed_dripstone" || nm == "minecraft:sulfur_spike" { 0.125 } else { 0.25 }
+    let cx = if ax < -limit { -limit } else if ax > limit { limit } else { ax }
+    let cz = if az < -limit { -limit } else if az > limit { limit } else { az }
+    (cx, cz)
+}
+
+priv fn opf_shape_offset_delta(info: OpfInfo, sid: u32, x: i32, z: i32) -> (f64, f64) {
+    if !info.offset_flag[sid.to_u64()] { return (0.0, 0.0) }
+    let (ox, oz) = opf_shape_offset(info, sid, x, z)
+    let (bx, bz) = opf_shape_offset(info, sid, 0i32, 0i32)
+    (ox - bx, oz - bz)
+}
+
+pub fn opf_floor_level_raw(w: OpfWorld, x: i32, y: i32, z: i32) -> f64 {
+    let ty = y - 1i32
+    let sid = opf_world_state(w, x, ty, z)
+    let boxes = opf_shape_boxes(w.info, sid)
+    if boxes.len() == 0u64 { return ty.to_f64() }
+    let max_y: f64 = 0.0
+    for i in 0..boxes.len() {
+        if boxes[i].max_y > max_y { max_y = boxes[i].max_y }
+    }
+    ty.to_f64() + max_y
+}
+
+priv fn opf_aabb_overlap(ax0: f64, ay0: f64, az0: f64, ax1: f64, ay1: f64, az1: f64, bx0: f64, by0: f64, bz0: f64, bx1: f64, by1: f64, bz1: f64) -> bool {
+    ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0 && az0 < bz1 && az1 > bz0
+}
+
+priv fn opf_no_collision(w: OpfWorld, ax0: f64, ay0: f64, az0: f64, ax1: f64, ay1: f64, az1: f64) -> bool {
+    let min_x = opf_floor64(ax0 - 1.0E-7) - 1i32
+    let max_x = opf_floor64(ax1 + 1.0E-7) + 1i32
+    let min_y = opf_floor64(ay0 - 1.0E-7) - 1i32
+    let max_y = opf_floor64(ay1 + 1.0E-7) + 1i32
+    let min_z = opf_floor64(az0 - 1.0E-7) - 1i32
+    let max_z = opf_floor64(az1 + 1.0E-7) + 1i32
+    for x in min_x..=max_x {
+        for y in min_y..=max_y {
+            for z in min_z..=max_z {
+                let sid = opf_world_state(w, x, y, z)
+                let boxes = opf_shape_boxes(w.info, sid)
+                if boxes.len() > 0u64 {
+                    let (dx, dz) = opf_shape_offset_delta(w.info, sid, x, z)
+                    for i in 0..boxes.len() {
+                        let b = boxes[i]
+                        let bx0 = b.min_x + x.to_f64() + dx
+                        let by0 = b.min_y + y.to_f64()
+                        let bz0 = b.min_z + z.to_f64() + dz
+                        let bx1 = b.max_x + x.to_f64() + dx
+                        let by1 = b.max_y + y.to_f64()
+                        let bz1 = b.max_z + z.to_f64() + dz
+                        if opf_aabb_overlap(ax0, ay0, az0, ax1, ay1, az1, bx0, by0, bz0, bx1, by1, bz1) {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Path types and classification
+// ---------------------------------------------------------------------------
+
+priv const OPF_PT_BLOCKED: u8 = 0u8
+priv const OPF_PT_OPEN: u8 = 1u8
+priv const OPF_PT_WALKABLE: u8 = 2u8
+pub const OPF_PT_WALKABLE_DOOR: u8 = 3u8
+priv const OPF_PT_TRAPDOOR: u8 = 4u8
+priv const OPF_PT_POWDER_SNOW: u8 = 5u8
+priv const OPF_PT_ON_TOP_POWDER_SNOW: u8 = 6u8
+priv const OPF_PT_FENCE: u8 = 7u8
+priv const OPF_PT_LAVA: u8 = 8u8
+priv const OPF_PT_WATER: u8 = 9u8
+priv const OPF_PT_WATER_BORDER: u8 = 10u8
+priv const OPF_PT_RAIL: u8 = 11u8
+priv const OPF_PT_UNPASSABLE_RAIL: u8 = 12u8
+pub const OPF_PT_FIRE_IN_NEIGHBOR: u8 = 13u8
+priv const OPF_PT_FIRE: u8 = 14u8
+pub const OPF_PT_DAMAGING_IN_NEIGHBOR: u8 = 15u8
+priv const OPF_PT_DAMAGING: u8 = 16u8
+priv const OPF_PT_DOOR_OPEN: u8 = 17u8
+priv const OPF_PT_DOOR_WOOD_CLOSED: u8 = 18u8
+priv const OPF_PT_DOOR_IRON_CLOSED: u8 = 19u8
+priv const OPF_PT_BREACH: u8 = 20u8
+priv const OPF_PT_LEAVES: u8 = 21u8
+priv const OPF_PT_STICKY_HONEY: u8 = 22u8
+priv const OPF_PT_COCOA: u8 = 23u8
+priv const OPF_PT_DAMAGE_CAUTIOUS: u8 = 24u8
+priv const OPF_PT_ON_TOP_TRAPDOOR: u8 = 25u8
+priv const OPF_PT_BIG_MOBS: u8 = 26u8
+
+priv fn opf_pt_malus(pt: u8) -> f32 {
+    match pt {
+        0u8 => -1.0,
+        1u8 => 0.0,
+        2u8 => 0.0,
+        3u8 => 0.0,
+        4u8 => 0.0,
+        5u8 => -1.0,
+        6u8 => 0.0,
+        7u8 => -1.0,
+        8u8 => -1.0,
+        9u8 => 8.0,
+        10u8 => 8.0,
+        11u8 => 0.0,
+        12u8 => -1.0,
+        13u8 => 8.0,
+        14u8 => 16.0,
+        15u8 => 8.0,
+        16u8 => -1.0,
+        17u8 => 0.0,
+        18u8 => -1.0,
+        19u8 => -1.0,
+        20u8 => 4.0,
+        21u8 => -1.0,
+        22u8 => 8.0,
+        23u8 => 0.0,
+        24u8 => 0.0,
+        25u8 => 0.0,
+        _ => 4.0,
+    }
+}
+
+priv fn opf_is_burning(info: OpfInfo, sid: u32) -> bool {
+    if opf_in_tag(info, sid, "minecraft:fire") { return true }
+    let nm = opf_name(info, sid)
+    if nm == "minecraft:lava" || nm == "minecraft:magma_block" || nm == "minecraft:lava_cauldron" { return true }
+    if nm.contains("campfire") { return info.lit_true[sid.to_u64()] }
+    false
+}
+
+pub fn opf_is_water_fluid(f: u8) -> bool { f == 1u8 }
+priv fn opf_is_lava_fluid(f: u8) -> bool { f == 2u8 }
+
+priv fn opf_is_pathfindable(info: OpfInfo, sid: u32, water: bool) -> bool {
+    if water { info.pf_water[sid.to_u64()] } else { info.pf_land[sid.to_u64()] }
+}
+
+priv fn opf_is_water_state(info: OpfInfo, sid: u32) -> bool {
+    info.waterlogged[sid.to_u64()] || opf_is_water_fluid(info.fluid[sid.to_u64()])
+}
+
+priv fn opf_classify_state(info: OpfInfo, sid: u32) -> u8 {
+    let i = sid.to_u64()
+    if info.is_air[i] { return OPF_PT_OPEN }
+    let nm = info.names[i]
+    if opf_in_tag(info, sid, "minecraft:trapdoors") || nm == "minecraft:lily_pad" || nm == "minecraft:big_dripleaf" {
+        return OPF_PT_TRAPDOOR
+    }
+    if nm == "minecraft:powder_snow" { return OPF_PT_POWDER_SNOW }
+    if nm == "minecraft:cactus" || nm == "minecraft:sweet_berry_bush" { return OPF_PT_DAMAGING }
+    if nm == "minecraft:honey_block" { return OPF_PT_STICKY_HONEY }
+    if nm == "minecraft:cocoa" { return OPF_PT_COCOA }
+    if nm == "minecraft:wither_rose" || opf_in_tag(info, sid, "minecraft:speleothems") { return OPF_PT_DAMAGE_CAUTIOUS }
+    if opf_is_lava_fluid(info.fluid[i]) { return OPF_PT_LAVA }
+    if opf_is_burning(info, sid) { return OPF_PT_FIRE }
+    let is_door = nm.ends_with("_door") && !nm.ends_with("trapdoor")
+    if is_door {
+        if info.open_true[i] { return OPF_PT_DOOR_OPEN }
+        if nm.contains("iron_door") || nm.contains("copper_door") { return OPF_PT_DOOR_IRON_CLOSED }
+        return OPF_PT_DOOR_WOOD_CLOSED
+    }
+    if opf_in_tag(info, sid, "minecraft:rails") || nm.contains("rail") { return OPF_PT_RAIL }
+    if opf_in_tag(info, sid, "minecraft:leaves") { return OPF_PT_LEAVES }
+    let fence_gate_closed = nm.contains("fence_gate") && !info.open_true[i]
+    if opf_in_tag(info, sid, "minecraft:fences") || opf_in_tag(info, sid, "minecraft:walls") || fence_gate_closed {
+        return OPF_PT_FENCE
+    }
+    if !opf_is_pathfindable(info, sid, false) { return OPF_PT_BLOCKED }
+    if opf_is_water_fluid(info.fluid[i]) { return OPF_PT_WATER }
+    OPF_PT_OPEN
+}
+
+priv fn opf_classify(w: OpfWorld, x: i32, y: i32, z: i32) -> u8 {
+    opf_classify_state(w.info, opf_world_state(w, x, y, z))
+}
+
+priv fn opf_check_neighbour_blocks(w: OpfWorld, x: i32, y: i32, z: i32, base: u8) -> u8 {
+    for dx in -1i32..=1i32 {
+        for dy in -1i32..=1i32 {
+            for dz in -1i32..=1i32 {
+                if dx != 0i32 || dz != 0i32 {
+                    let pt = opf_classify(w, x + dx, y + dy, z + dz)
+                    if pt == OPF_PT_DAMAGING { return OPF_PT_DAMAGING_IN_NEIGHBOR }
+                    if pt == OPF_PT_FIRE || pt == OPF_PT_LAVA { return OPF_PT_FIRE_IN_NEIGHBOR }
+                    if pt == OPF_PT_WATER { return OPF_PT_WATER_BORDER }
+                    if pt == OPF_PT_DAMAGE_CAUTIOUS { return OPF_PT_DAMAGE_CAUTIOUS }
+                }
+            }
+        }
+    }
+    base
+}
+
+priv fn opf_get_path_type_static(w: OpfWorld, x: i32, y: i32, z: i32) -> u8 {
+    let bpt = opf_classify(w, x, y, z)
+    if bpt == OPF_PT_OPEN && y >= w.min_y + 1i32 {
+        let below = opf_classify(w, x, y - 1i32, z)
+        if below == OPF_PT_OPEN || below == OPF_PT_WATER || below == OPF_PT_LAVA || below == OPF_PT_WALKABLE {
+            return OPF_PT_OPEN
+        }
+        if below == OPF_PT_FIRE { return OPF_PT_FIRE }
+        if below == OPF_PT_DAMAGING { return OPF_PT_DAMAGING }
+        if below == OPF_PT_STICKY_HONEY { return OPF_PT_STICKY_HONEY }
+        if below == OPF_PT_POWDER_SNOW { return OPF_PT_ON_TOP_POWDER_SNOW }
+        if below == OPF_PT_DAMAGE_CAUTIOUS { return OPF_PT_DAMAGE_CAUTIOUS }
+        if below == OPF_PT_TRAPDOOR { return OPF_PT_ON_TOP_TRAPDOOR }
+        return opf_check_neighbour_blocks(w, x, y, z, OPF_PT_WALKABLE)
+    }
+    bpt
+}
+
+priv fn opf_fly_path_type(w: OpfWorld, mx: i32, my: i32, mz: i32, x: i32, y: i32, z: i32) -> u8 {
+    let bpt = opf_classify(w, x, y, z)
+    let pt: u8 = if bpt == OPF_PT_OPEN && y >= w.min_y + 1i32 {
+        let below = opf_classify(w, x, y - 1i32, z)
+        if below == OPF_PT_FIRE || below == OPF_PT_LAVA { OPF_PT_FIRE }
+        else if below == OPF_PT_DAMAGING { OPF_PT_DAMAGING }
+        else if below == OPF_PT_COCOA { OPF_PT_COCOA }
+        else if below == OPF_PT_FENCE {
+            if !(x == mx && y - 1i32 == my && z == mz) { OPF_PT_FENCE } else { OPF_PT_OPEN }
+        }
+        else if below == OPF_PT_WALKABLE || below == OPF_PT_OPEN || below == OPF_PT_WATER { OPF_PT_OPEN }
+        else { OPF_PT_WALKABLE }
+    } else { bpt }
+    if pt == OPF_PT_WALKABLE || pt == OPF_PT_OPEN {
+        return opf_check_neighbour_blocks(w, x, y, z, pt)
+    }
+    pt
+}
+
+priv fn opf_amphibious_path_type(w: OpfWorld, x: i32, y: i32, z: i32) -> u8 {
+    if opf_classify(w, x, y, z) != OPF_PT_WATER {
+        return opf_get_path_type_static(w, x, y, z)
+    }
+    let dirs: Vec<i32> = Vec.with_capacity(18u64)
+    dirs.push(0i32)
+    dirs.push(-1i32)
+    dirs.push(0i32)
+    dirs.push(0i32)
+    dirs.push(1i32)
+    dirs.push(0i32)
+    dirs.push(0i32)
+    dirs.push(0i32)
+    dirs.push(-1i32)
+    dirs.push(0i32)
+    dirs.push(0i32)
+    dirs.push(1i32)
+    dirs.push(-1i32)
+    dirs.push(0i32)
+    dirs.push(0i32)
+    dirs.push(1i32)
+    dirs.push(0i32)
+    dirs.push(0i32)
+    for i in 0..6u64 {
+        let dx = dirs[i * 3u64]
+        let dy = dirs[i * 3u64 + 1u64]
+        let dz = dirs[i * 3u64 + 2u64]
+        if opf_classify(w, x + dx, y + dy, z + dz) == OPF_PT_BLOCKED {
+            return OPF_PT_WATER_BORDER
+        }
+    }
+    OPF_PT_WATER
+}
+
+// ---------------------------------------------------------------------------
+// Mob / node / heap
+// ---------------------------------------------------------------------------
+
+pub struct OpfMob {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub bb_width: f32,
+    pub bb_height: f32,
+    pub on_ground: bool,
+    pub in_water: bool,
+    pub in_lava: bool,
+    pub in_liquid: bool,
+    pub is_passenger: bool,
+    pub max_up_step: f32,
+    pub max_fall_distance: i32,
+    pub follow_range: f64,
+    pub movement_speed: f64,
+    pub y_rot: f32,
+    pub speed: f32,
+    pub jumping: bool,
+    pub can_stand_on_fluid: bool,
+    pub malus: Vec<f32>,
+    pub rng: xb_rng.LegacyRandom,
+}
+
+pub fn opf_mob_new() -> OpfMob {
+    let m: Vec<f32> = Vec.with_capacity(27u64)
+    for _ in 0..27u64 { m.push(std.f32.NAN) }
+    OpfMob {
+        x: 0.5,
+        y: 1.0,
+        z: 0.5,
+        bb_width: 0.6f32,
+        bb_height: 1.95f32,
+        on_ground: true,
+        in_water: false,
+        in_lava: false,
+        in_liquid: false,
+        is_passenger: false,
+        max_up_step: 0.6f32,
+        max_fall_distance: 3i32,
+        follow_range: 16.0,
+        movement_speed: 0.25,
+        y_rot: 0.0f32,
+        speed: 0.23f32,
+        jumping: false,
+        can_stand_on_fluid: false,
+        malus: m,
+        rng: xb_rng.LegacyRandom.new(0i64),
+    }
+}
+
+priv fn opf_mob_malus(mob: OpfMob, pt: u8) -> f32 {
+    let v = mob.malus[pt.to_u64()]
+    if std.f32.is_nan(v) { opf_pt_malus(pt) } else { v }
+}
+
+priv fn opf_mob_set_malus(mut mob: OpfMob, pt: u8, cost: f32) {
+    mob.malus[pt.to_u64()] = cost
+}
+
+pub fn opf_mob_block_x(mob: OpfMob) -> i32 { opf_floor64(mob.x) }
+pub fn opf_mob_block_y(mob: OpfMob) -> i32 { opf_floor64(mob.y) }
+pub fn opf_mob_block_z(mob: OpfMob) -> i32 { opf_floor64(mob.z) }
+
+priv fn opf_mob_bb(mob: OpfMob) -> (f64, f64, f64, f64, f64, f64) {
+    let hw = mob.bb_width.to_f64() * 0.5
+    (mob.x - hw, mob.y, mob.z - hw, mob.x + hw, mob.y + mob.bb_height.to_f64(), mob.z + hw)
+}
+
+@derive(Copy)
+pub struct OpfNode {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub heap_idx: i32,
+    pub came_from: i64,
+    pub g: f32,
+    pub h: f32,
+    pub f: f32,
+    pub walked_distance: f32,
+    pub cost_malus: f32,
+    pub closed: bool,
+    pub path_type: u8,
+}
+
+priv fn opf_node_new(x: i32, y: i32, z: i32) -> OpfNode {
+    OpfNode {
+        x, y, z,
+        heap_idx: -1i32,
+        came_from: -1i64,
+        g: 0.0f32,
+        h: 0.0f32,
+        f: 0.0f32,
+        walked_distance: 0.0f32,
+        cost_malus: 0.0f32,
+        closed: false,
+        path_type: OPF_PT_BLOCKED,
+    }
+}
+
+@overflow(wrap)
+priv fn opf_create_hash(x: i32, y: i32, z: i32) -> i32 {
+    let a = (y & 255i32) | ((x & 32767i32) << 8i32) | ((z & 32767i32) << 24i32)
+    let b = if x < 0i32 { -2147483648i32 } else { 0i32 }
+    let c = if z < 0i32 { 32768i32 } else { 0i32 }
+    a | b | c
+}
+
+priv fn opf_node_dist(a: OpfNode, b: OpfNode) -> f32 {
+    let xd = (b.x - a.x).to_f32()
+    let yd = (b.y - a.y).to_f32()
+    let zd = (b.z - a.z).to_f32()
+    (xd * xd + yd * yd + zd * zd).sqrt()
+}
+
+priv fn opf_node_dist_manhattan(a: OpfNode, b: OpfNode) -> f32 {
+    ((b.x - a.x).abs() + (b.y - a.y).abs() + (b.z - a.z).abs()).to_f32()
+}
+
+priv fn opf_node_dist_pos(a: OpfNode, x: i32, y: i32, z: i32) -> f32 {
+    ((x - a.x).abs() + (y - a.y).abs() + (z - a.z).abs()).to_f32()
+}
+
+@derive(Copy)
+priv struct OpfHeapEntry {
+    f: f32,
+    idx: u64,
+}
+
+priv fn opf_heap_up(mut heap: Vec<OpfHeapEntry>, mut e: OpfEval, start: u64) {
+    let entry = heap[start]
+    let cost = entry.f
+    let idx = start
+    while idx > 0u64 {
+        let parent_idx = (idx - 1u64) >> 1u64
+        let parent = heap[parent_idx]
+        if !(cost < parent.f) { break }
+        e.arena[parent.idx].heap_idx = idx.to_i32()
+        heap[idx] = parent
+        idx = parent_idx
+    }
+    e.arena[entry.idx].heap_idx = idx.to_i32()
+    heap[idx] = entry
+}
+
+priv fn opf_heap_down(mut heap: Vec<OpfHeapEntry>, mut e: OpfEval, start: u64) {
+    let entry = heap[start]
+    let cost = entry.f
+    let len = heap.len()
+    let idx = start
+    loop {
+        let left_idx = 1u64 + (idx << 1u64)
+        if left_idx >= len { break }
+        let left = heap[left_idx]
+        let right_idx = left_idx + 1u64
+        let right_entry = if right_idx >= len { left } else { heap[right_idx] }
+        let right_cost = if right_idx >= len { std.f32.INFINITY } else { heap[right_idx].f }
+        if left.f < right_cost {
+            if !(left.f < cost) { break }
+            e.arena[left.idx].heap_idx = idx.to_i32()
+            heap[idx] = left
+            idx = left_idx
+        } else {
+            if !(right_cost < cost) { break }
+            e.arena[right_entry.idx].heap_idx = idx.to_i32()
+            heap[idx] = right_entry
+            idx = right_idx
+        }
+    }
+    e.arena[entry.idx].heap_idx = idx.to_i32()
+    heap[idx] = entry
+}
+
+priv fn opf_heap_insert(mut heap: Vec<OpfHeapEntry>, mut e: OpfEval, idx: u64) {
+    let pos = heap.len()
+    heap.push(OpfHeapEntry { f: e.arena[idx].f, idx })
+    e.arena[idx].heap_idx = pos.to_i32()
+    opf_heap_up(mut heap, mut e, pos)
+}
+
+priv fn opf_heap_pop(mut heap: Vec<OpfHeapEntry>, mut e: OpfEval) -> u64 {
+    let popped = heap[0].idx
+    let last = heap[heap.len() - 1u64]
+    let _ = heap.pop() catch { std.NotFound => OpfHeapEntry { f: 0.0f32, idx: 0u64 } }
+    if heap.len() > 0u64 {
+        e.arena[last.idx].heap_idx = 0i32
+        heap[0] = last
+        opf_heap_down(mut heap, mut e, 0u64)
+    }
+    e.arena[popped].heap_idx = -1i32
+    popped
+}
+
+priv fn opf_heap_change_cost(mut heap: Vec<OpfHeapEntry>, mut e: OpfEval, idx: u64, new_cost: f32) {
+    let old = e.arena[idx].f
+    e.arena[idx].f = new_cost
+    let heap_idx = e.arena[idx].heap_idx.to_u64()
+    heap[heap_idx].f = new_cost
+    if new_cost < old {
+        opf_heap_up(mut heap, mut e, heap_idx)
+    } else {
+        opf_heap_down(mut heap, mut e, heap_idx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Node evaluator (walk / fly / swim / amphibious)
+// ---------------------------------------------------------------------------
+
+pub struct OpfEval {
+    pub nodes_map: Map<i32, u64>,
+    pub arena: Vec<OpfNode>,
+    pub entity_width: i32,
+    pub entity_height: i32,
+    pub entity_depth: i32,
+    pub can_pass_doors: bool,
+    pub can_open_doors: bool,
+    pub can_float: bool,
+    pub can_walk_over_fences: bool,
+    pub mob_x: i32,
+    pub mob_y: i32,
+    pub mob_z: i32,
+    pub path_types_by_pos: Map<i64, u8>,
+    pub amphibious: bool,
+    pub flying: bool,
+    pub can_stand_on_fluid: bool,
+    pub fly_types: Map<i64, u8>,
+    pub swim_types: Map<i64, u8>,
+    pub allow_breaching: bool,
+    pub prefers_shallow: bool,
+    pub kind: i32,
+}
+
+pub fn opf_eval_new(kind: i32) -> OpfEval {
+    OpfEval {
+        nodes_map: Map.new(),
+        arena: Vec.with_capacity(64u64),
+        entity_width: 1i32,
+        entity_height: 2i32,
+        entity_depth: 1i32,
+        can_pass_doors: true,
+        can_open_doors: false,
+        can_float: false,
+        can_walk_over_fences: false,
+        mob_x: 0i32,
+        mob_y: 0i32,
+        mob_z: 0i32,
+        path_types_by_pos: Map.new(),
+        amphibious: kind == 3i32,
+        flying: kind == 1i32,
+        can_stand_on_fluid: false,
+        fly_types: Map.new(),
+        swim_types: Map.new(),
+        allow_breaching: false,
+        prefers_shallow: false,
+        kind,
+    }
+}
+
+priv fn opf_eval_prepare(mut e: OpfEval, mob: OpfMob) {
+    e.nodes_map = Map.new()
+    e.arena.clear()
+    e.mob_x = opf_mob_block_x(mob)
+    e.mob_y = opf_mob_block_y(mob)
+    e.mob_z = opf_mob_block_z(mob)
+    e.entity_width = xb_math.floor_f32(mob.bb_width + 1.0f32)
+    e.entity_height = xb_math.floor_f32(mob.bb_height + 1.0f32)
+    e.entity_depth = xb_math.floor_f32(mob.bb_width + 1.0f32)
+    e.can_stand_on_fluid = mob.can_stand_on_fluid
+    e.path_types_by_pos = Map.new()
+    e.fly_types = Map.new()
+    e.swim_types = Map.new()
+}
+
+priv fn opf_eval_get_node(mut e: OpfEval, x: i32, y: i32, z: i32) -> u64 {
+    let key = opf_create_hash(x, y, z)
+    match e.nodes_map.lookup(key) {
+        .Some(idx) => idx,
+        .None => {
+            let idx = e.arena.len()
+            e.arena.push(opf_node_new(x, y, z))
+            e.nodes_map.insert(key, idx)
+            idx
+        },
+    }
+}
+
+priv fn opf_eval_get_path_type(w: OpfWorld, e: OpfEval, x: i32, y: i32, z: i32) -> u8 {
+    if e.amphibious { return opf_amphibious_path_type(w, x, y, z) }
+    if e.flying { return opf_fly_path_type(w, e.mob_x, e.mob_y, e.mob_z, x, y, z) }
+    opf_get_path_type_static(w, x, y, z)
+}
+
+priv fn opf_walk_path_type_of_mob(e: OpfEval, w: OpfWorld, mob: OpfMob, x: i32, y: i32, z: i32) -> u8 {
+    let mask: u32 = 0u32
+    let first: u8 = OPF_PT_BLOCKED
+    let origin_raw: u8 = OPF_PT_BLOCKED
+    let rail_checked = false
+    let rail_ok = false
+    for dx in 0..e.entity_width {
+        for dy in 0..e.entity_height {
+            for dz in 0..e.entity_depth {
+                let raw = opf_eval_get_path_type(w, e, dx + x, dy + y, dz + z)
+                if dx == 0i32 && dy == 0i32 && dz == 0i32 { origin_raw = raw }
+                let block_type: u8 = raw
+                if block_type == OPF_PT_DOOR_WOOD_CLOSED && e.can_open_doors && e.can_pass_doors {
+                    block_type = OPF_PT_WALKABLE_DOOR
+                }
+                if block_type == OPF_PT_DOOR_OPEN && !e.can_pass_doors {
+                    block_type = OPF_PT_BLOCKED
+                }
+                if block_type == OPF_PT_RAIL {
+                    if !rail_checked {
+                        rail_checked = true
+                        let at_mob = opf_eval_get_path_type(w, e, e.mob_x, e.mob_y, e.mob_z)
+                        let below_mob = opf_eval_get_path_type(w, e, e.mob_x, e.mob_y - 1i32, e.mob_z)
+                        rail_ok = at_mob == OPF_PT_RAIL || below_mob == OPF_PT_RAIL
+                    }
+                    if !rail_ok { block_type = OPF_PT_UNPASSABLE_RAIL }
+                }
+                if mask == 0u32 { first = block_type }
+                mask |= 1u32 << block_type.to_u32()
+            }
+        }
+    }
+    if mask == 0u32 { return OPF_PT_BLOCKED }
+    if (mask & (mask - 1u32)) == 0u32 { return first }
+    if (mask & (1u32 << 7u32)) != 0u32 { return OPF_PT_FENCE }
+    if (mask & (1u32 << 12u32)) != 0u32 { return OPF_PT_UNPASSABLE_RAIL }
+    let highest: u8 = OPF_PT_BLOCKED
+    let highest_malus: f32 = opf_mob_malus(mob, highest)
+    for pti in 0..27u64 {
+        let pt = pti.to_u8()
+        if (mask & (1u32 << pti.to_u32())) != 0u32 {
+            let malus = opf_mob_malus(mob, pt)
+            if malus < 0.0f32 { return pt }
+            if malus >= highest_malus {
+                highest_malus = malus
+                highest = pt
+            }
+        }
+    }
+    let current = origin_raw
+    let is_large = e.entity_width > 1i32
+    if is_large {
+        let cheaper = opf_mob_malus(mob, current) < highest_malus
+        let cap = cheaper && opf_mob_malus(mob, OPF_PT_BIG_MOBS) < highest_malus
+        if cap { return OPF_PT_BIG_MOBS }
+        return highest
+    }
+    if current == OPF_PT_OPEN && highest != OPF_PT_OPEN && highest_malus == 0.0f32 {
+        return OPF_PT_OPEN
+    }
+    highest
+}
+
+priv fn opf_swim_path_type_of_mob(e: OpfEval, w: OpfWorld, x: i32, y: i32, z: i32) -> u8 {
+    for xx in x..x + e.entity_width {
+        for yy in y..y + e.entity_height {
+            for zz in z..z + e.entity_depth {
+                let sid = opf_world_state(w, xx, yy, zz)
+                let below_sid = opf_world_state(w, xx, yy - 1i32, zz)
+                let fluid_empty = w.info.fluid[sid.to_u64()] == 0u8 && !w.info.waterlogged[sid.to_u64()]
+                if fluid_empty && opf_is_pathfindable(w.info, below_sid, true) && w.info.is_air[sid.to_u64()] {
+                    return OPF_PT_BREACH
+                }
+                if !opf_is_water_fluid(w.info.fluid[sid.to_u64()]) && !w.info.waterlogged[sid.to_u64()] {
+                    return OPF_PT_BLOCKED
+                }
+            }
+        }
+    }
+    let sid = opf_world_state(w, x, y, z)
+    if opf_is_pathfindable(w.info, sid, true) { OPF_PT_WATER } else { OPF_PT_BLOCKED }
+}
+
+priv fn opf_eval_path_type_of_mob(e: OpfEval, w: OpfWorld, mob: OpfMob, x: i32, y: i32, z: i32) -> u8 {
+    if e.kind == 2i32 { return opf_swim_path_type_of_mob(e, w, x, y, z) }
+    opf_walk_path_type_of_mob(e, w, mob, x, y, z)
+}
+
+priv fn opf_walk_cached_path_type(mut e: OpfEval, w: OpfWorld, mob: OpfMob, x: i32, y: i32, z: i32) -> u8 {
+    let key = opf_pack_pos(x, y, z)
+    match e.path_types_by_pos.lookup(key) {
+        .Some(ty) => ty,
+        .None => {
+            let ty = opf_walk_path_type_of_mob(e, w, mob, x, y, z)
+            e.path_types_by_pos.insert(key, ty)
+            ty
+        },
+    }
+}
+
+priv fn opf_fly_cached_path_type(mut e: OpfEval, w: OpfWorld, mob: OpfMob, x: i32, y: i32, z: i32) -> u8 {
+    let key = opf_pack_pos(x, y, z)
+    match e.fly_types.lookup(key) {
+        .Some(ty) => ty,
+        .None => {
+            let ty = opf_walk_path_type_of_mob(e, w, mob, x, y, z)
+            e.fly_types.insert(key, ty)
+            ty
+        },
+    }
+}
+
+priv fn opf_swim_cached_path_type(mut e: OpfEval, w: OpfWorld, x: i32, y: i32, z: i32) -> u8 {
+    let key = opf_pack_pos(x, y, z)
+    match e.swim_types.lookup(key) {
+        .Some(ty) => ty,
+        .None => {
+            let ty = opf_swim_path_type_of_mob(e, w, x, y, z)
+            e.swim_types.insert(key, ty)
+            ty
+        },
+    }
+}
+
+priv fn opf_eval_floor_level(e: OpfEval, w: OpfWorld, x: i32, y: i32, z: i32) -> f64 {
+    let sid = opf_world_state(w, x, y, z)
+    if (e.can_float || e.amphibious) && opf_is_water_state(w.info, sid) {
+        return y.to_f64() + 0.5
+    }
+    if e.can_stand_on_fluid && opf_is_lava_fluid(w.info.fluid[sid.to_u64()]) {
+        return y.to_f64() + 0.5
+    }
+    opf_floor_level_raw(w, x, y, z)
+}
+
+// --- start node ---
+
+priv fn opf_walk_can_start_at(mut e: OpfEval, w: OpfWorld, mob: OpfMob, x: i32, y: i32, z: i32) -> bool {
+    let ty = opf_walk_cached_path_type(mut e, w, mob, x, y, z)
+    ty != OPF_PT_OPEN && opf_mob_malus(mob, ty) >= 0.0f32
+}
+
+priv fn opf_walk_start_node(mut e: OpfEval, w: OpfWorld, mob: OpfMob, x: i32, y: i32, z: i32) -> u64 {
+    let idx = opf_eval_get_node(mut e, x, y, z)
+    let ty = opf_walk_cached_path_type(mut e, w, mob, x, y, z)
+    e.arena[idx].path_type = ty
+    e.arena[idx].cost_malus = opf_mob_malus(mob, ty)
+    idx
+}
+
+priv fn opf_walk_get_start(mut e: OpfEval, w: OpfWorld, mob: OpfMob) -> u64 {
+    let fx = opf_floor64(mob.x)
+    let fz = opf_floor64(mob.z)
+    let start_y = opf_floor64(mob.y)
+    let bs = opf_world_state(w, fx, start_y, fz)
+    let bf = w.info.fluid[bs.to_u64()]
+    if !mob.can_stand_on_fluid || (!opf_is_lava_fluid(bf) && !opf_is_water_fluid(bf)) {
+        if e.can_float && mob.in_water {
+            loop {
+                let st = opf_world_state(w, fx, start_y, fz)
+                let nm = opf_name(w.info, st)
+                let fl = w.info.fluid[st.to_u64()]
+                let is_water = nm == "minecraft:water" || (opf_is_water_fluid(fl) && w.info.fluid_source[st.to_u64()])
+                if !is_water {
+                    start_y -= 1i32
+                    break
+                }
+                start_y += 1i32
+            }
+        } else if mob.on_ground {
+            start_y = opf_floor64(mob.y + 0.5)
+        } else {
+            let y = opf_floor64(mob.y + 1.0)
+            while y > w.min_y {
+                start_y = y
+                y -= 1i32
+                let below = opf_world_state(w, fx, y, fz)
+                if !w.info.is_air[below.to_u64()] && !opf_is_pathfindable(w.info, below, false) { break }
+            }
+        }
+    } else {
+        loop {
+            let st = opf_world_state(w, fx, start_y, fz)
+            let fl = w.info.fluid[st.to_u64()]
+            if !(mob.can_stand_on_fluid && (opf_is_water_fluid(fl) || opf_is_lava_fluid(fl))) { break }
+            start_y += 1i32
+        }
+        start_y -= 1i32
+    }
+    let spx = opf_mob_block_x(mob)
+    let spz = opf_mob_block_z(mob)
+    if !opf_walk_can_start_at(mut e, w, mob, spx, start_y, spz) {
+        let (bx0, by0, bz0, bx1, by1, bz1) = opf_mob_bb(mob)
+        let xs: Vec<i32> = Vec.with_capacity(4u64)
+        let zs: Vec<i32> = Vec.with_capacity(4u64)
+        xs.push(opf_floor64(bx0))
+        xs.push(opf_floor64(bx0))
+        xs.push(opf_floor64(bx1))
+        xs.push(opf_floor64(bx1))
+        zs.push(opf_floor64(bz0))
+        zs.push(opf_floor64(bz1))
+        zs.push(opf_floor64(bz0))
+        zs.push(opf_floor64(bz1))
+        for i in 0..4u64 {
+            if opf_walk_can_start_at(mut e, w, mob, xs[i], start_y, zs[i]) {
+                return opf_walk_start_node(mut e, w, mob, xs[i], start_y, zs[i])
+            }
+        }
+    }
+    opf_walk_start_node(mut e, w, mob, spx, start_y, spz)
+}
+
+priv fn opf_fly_can_start_at(mut e: OpfEval, w: OpfWorld, mob: OpfMob, x: i32, y: i32, z: i32) -> bool {
+    let ty = opf_fly_cached_path_type(mut e, w, mob, x, y, z)
+    opf_mob_malus(mob, ty) >= 0.0f32
+}
+
+priv fn opf_fly_start_node(mut e: OpfEval, w: OpfWorld, mob: OpfMob, x: i32, y: i32, z: i32) -> u64 {
+    let idx = opf_eval_get_node(mut e, x, y, z)
+    let ty = opf_fly_cached_path_type(mut e, w, mob, x, y, z)
+    e.arena[idx].path_type = ty
+    e.arena[idx].cost_malus = opf_mob_malus(mob, ty)
+    idx
+}
+
+priv fn opf_fly_find_start_candidate(mut e: OpfEval, w: OpfWorld, mob: OpfMob, mut rng: xb_rng.LegacyRandom) -> Option<(i32, i32, i32)> {
+    let (bx0, by0, bz0, bx1, by1, bz1) = opf_mob_bb(mob)
+    let xs = bx1 - bx0
+    let ys = by1 - by0
+    let zs = bz1 - bz0
+    if (xs + ys + zs) / 3.0 >= 1.0 {
+        let y = opf_mob_block_y(mob)
+        let cx: Vec<i32> = Vec.with_capacity(4u64)
+        let cz: Vec<i32> = Vec.with_capacity(4u64)
+        cx.push(opf_floor64(bx0))
+        cx.push(opf_floor64(bx0))
+        cx.push(opf_floor64(bx1))
+        cx.push(opf_floor64(bx1))
+        cz.push(opf_floor64(bz0))
+        cz.push(opf_floor64(bz1))
+        cz.push(opf_floor64(bz0))
+        cz.push(opf_floor64(bz1))
+        for i in 0..4u64 {
+            if opf_fly_can_start_at(mut e, w, mob, cx[i], y, cz[i]) {
+                return .Some((cx[i], y, cz[i]))
+            }
+        }
+        return .None
+    }
+    let pad_x = std.f64.max(1.100000023841858 - xs, 0.0)
+    let pad_y = std.f64.max(1.100000023841858 - ys, 0.0)
+    let pad_z = std.f64.max(1.100000023841858 - zs, 0.0)
+    let min_x = opf_floor64(bx0 - pad_x)
+    let min_y = opf_floor64(by0 - pad_y)
+    let min_z = opf_floor64(bz0 - pad_z)
+    let width = opf_floor64(bx1 + pad_x) - min_x + 1i32
+    let height = opf_floor64(by1 + pad_y) - min_y + 1i32
+    let depth = opf_floor64(bz1 + pad_z) - min_z + 1i32
+    for _ in 0..10i32 {
+        let x = min_x + rng.next_int_bounded(width)
+        let y = min_y + rng.next_int_bounded(height)
+        let z = min_z + rng.next_int_bounded(depth)
+        if opf_fly_can_start_at(mut e, w, mob, x, y, z) {
+            return .Some((x, y, z))
+        }
+    }
+    .None
+}
+
+priv fn opf_fly_get_start(mut e: OpfEval, w: OpfWorld, mut mob: OpfMob) -> u64 {
+    let fx = opf_floor64(mob.x)
+    let fz = opf_floor64(mob.z)
+    let start_y = if e.can_float && mob.in_water {
+        let y = opf_mob_block_y(mob)
+        loop {
+            let st = opf_world_state(w, fx, y, fz)
+            if opf_name(w.info, st) != "minecraft:water" { break }
+            y += 1i32
+        }
+        y
+    } else {
+        opf_floor64(mob.y + 0.5)
+    }
+    if !opf_fly_can_start_at(mut e, w, mob, fx, start_y, fz) {
+        let rng = mob.rng
+        let candidate = opf_fly_find_start_candidate(mut e, w, mob, mut rng)
+        mob.rng = rng
+        match candidate {
+            .Some((px, py, pz)) => return opf_fly_start_node(mut e, w, mob, px, py, pz),
+            .None => {},
+        }
+    }
+    opf_fly_start_node(mut e, w, mob, fx, start_y, fz)
+}
+
+priv fn opf_eval_get_start(mut e: OpfEval, w: OpfWorld, mut mob: OpfMob) -> u64 {
+    if e.kind == 2i32 {
+        let (bx0, by0, bz0, bx1, by1, bz1) = opf_mob_bb(mob)
+        return opf_eval_get_node(mut e, opf_floor64(bx0), opf_floor64(by0 + 0.5), opf_floor64(bz0))
+    }
+    if e.kind == 3i32 && mob.in_water {
+        let (bx0, by0, bz0, bx1, by1, bz1) = opf_mob_bb(mob)
+        return opf_walk_start_node(mut e, w, mob, opf_floor64(bx0), opf_floor64(by0 + 0.5), opf_floor64(bz0))
+    }
+    if e.kind == 1i32 {
+        return opf_fly_get_start(mut e, w, mut mob)
+    }
+    opf_walk_get_start(mut e, w, mob)
+}
+
+priv fn opf_does_partial(pt: u8) -> bool {
+    pt == OPF_PT_FENCE || pt == OPF_PT_DOOR_WOOD_CLOSED || pt == OPF_PT_DOOR_IRON_CLOSED
+}
+
+priv fn opf_get_node_update_cost(mut e: OpfEval, x: i32, y: i32, z: i32, pt: u8, cost: f32) -> u64 {
+    let idx = opf_eval_get_node(mut e, x, y, z)
+    e.arena[idx].path_type = pt
+    let cur = e.arena[idx].cost_malus
+    if cost > cur { e.arena[idx].cost_malus = cost }
+    idx
+}
+
+priv fn opf_get_blocked_node(mut e: OpfEval, x: i32, y: i32, z: i32) -> u64 {
+    let idx = opf_eval_get_node(mut e, x, y, z)
+    e.arena[idx].path_type = OPF_PT_BLOCKED
+    e.arena[idx].cost_malus = -1.0f32
+    idx
+}
+
+priv fn opf_get_closed_node(mut e: OpfEval, x: i32, y: i32, z: i32, pt: u8) -> u64 {
+    let idx = opf_eval_get_node(mut e, x, y, z)
+    e.arena[idx].closed = true
+    e.arena[idx].path_type = pt
+    e.arena[idx].cost_malus = opf_pt_malus(pt)
+    idx
+}
+
+priv fn opf_can_reach_without_collision(w: OpfWorld, mob: OpfMob, e: OpfEval, pos_to: u64) -> bool {
+    let (mut_ax0, mut_ay0, mut_az0, mut_ax1, mut_ay1, mut_az1) = opf_mob_bb(mob)
+    let n = e.arena[pos_to]
+    let dx0 = n.x.to_f64() - mob.x + (mut_ax1 - mut_ax0) / 2.0
+    let dy0 = n.y.to_f64() - mob.y + (mut_ay1 - mut_ay0) / 2.0
+    let dz0 = n.z.to_f64() - mob.z + (mut_az1 - mut_az0) / 2.0
+    let size = ((mut_ax1 - mut_ax0) + (mut_ay1 - mut_ay0) + (mut_az1 - mut_az0)) / 3.0
+    let len = (dx0 * dx0 + dy0 * dy0 + dz0 * dz0).sqrt()
+    let steps = opf_ceil64(len / std.f64.max(size, 1.0e-6))
+    if steps <= 0i32 { return true }
+    let dx = dx0 / steps.to_f64()
+    let dy = dy0 / steps.to_f64()
+    let dz = dz0 / steps.to_f64()
+    let ax0 = mut_ax0
+    let ay0 = mut_ay0
+    let az0 = mut_az0
+    let ax1 = mut_ax1
+    let ay1 = mut_ay1
+    let az1 = mut_az1
+    for _ in 1..=steps {
+        ax0 += dx
+        ay0 += dy
+        az0 += dz
+        ax1 += dx
+        ay1 += dy
+        az1 += dz
+        if !opf_no_collision(w, ax0, ay0, az0, ax1, ay1, az1) { return false }
+    }
+    true
+}
+
+priv fn opf_walk_try_jump_on(mut e: OpfEval, w: OpfWorld, mob: OpfMob, x: i32, y: i32, z: i32, jump_size: i32, node_height: f64, travel_dx: i32, travel_dz: i32, current: u8) -> i64 {
+    let node_above = opf_walk_find_accepted_node(mut e, w, mob, x, y + 1i32, z, jump_size - 1i32, node_height, travel_dx, travel_dz, current)
+    if node_above < 0i64 { return -1i64 }
+    if mob.bb_width >= 1.0f32 { return node_above }
+    let ty = e.arena[node_above.to_u64()].path_type
+    if ty != OPF_PT_OPEN && ty != OPF_PT_WALKABLE { return node_above }
+    let center_x = x.to_f64() - travel_dx.to_f64() + 0.5
+    let center_z = z.to_f64() - travel_dz.to_f64() + 0.5
+    let half = mob.bb_width.to_f64() / 2.0
+    let floor_here = opf_eval_floor_level(e, w, opf_floor64(center_x), y + 1i32, opf_floor64(center_z)) + 0.001
+    let ny = e.arena[node_above.to_u64()].y
+    let nx = e.arena[node_above.to_u64()].x
+    let nz = e.arena[node_above.to_u64()].z
+    let floor_above = opf_eval_floor_level(e, w, nx, ny, nz)
+    let gx0 = center_x - half
+    let gy0 = floor_here
+    let gz0 = center_z - half
+    let gx1 = center_x + half
+    let gy1 = mob.bb_height.to_f64() + floor_above - 0.002
+    let gz1 = center_z + half
+    if !opf_no_collision(w, gx0, gy0, gz0, gx1, gy1, gz1) { return -1i64 }
+    node_above
+}
+
+priv fn opf_walk_try_find_non_water_below(mut e: OpfEval, w: OpfWorld, mob: OpfMob, x: i32, y_in: i32, z: i32, best_in: i64) -> i64 {
+    let y = y_in - 1i32
+    let best = best_in
+    while y > w.min_y {
+        let pt = opf_walk_cached_path_type(mut e, w, mob, x, y, z)
+        if pt != OPF_PT_WATER { return best }
+        let cost = opf_mob_malus(mob, pt)
+        best = opf_get_node_update_cost(mut e, x, y, z, pt, cost).to_i64()
+        y -= 1i32
+    }
+    best
+}
+
+priv fn opf_walk_try_find_ground_node_below(mut e: OpfEval, w: OpfWorld, mob: OpfMob, x: i32, y: i32, z: i32) -> u64 {
+    let current_y = y - 1i32
+    while current_y >= w.min_y {
+        if y - current_y > mob.max_fall_distance {
+            return opf_get_blocked_node(mut e, x, current_y, z)
+        }
+        let pt = opf_walk_cached_path_type(mut e, w, mob, x, current_y, z)
+        let path_cost = opf_mob_malus(mob, pt)
+        if pt != OPF_PT_OPEN {
+            if path_cost >= 0.0f32 {
+                return opf_get_node_update_cost(mut e, x, current_y, z, pt, path_cost)
+            }
+            return opf_get_blocked_node(mut e, x, current_y, z)
+        }
+        current_y -= 1i32
+    }
+    opf_get_blocked_node(mut e, x, y, z)
+}
+
+priv fn opf_walk_find_accepted_node(mut e: OpfEval, w: OpfWorld, mob: OpfMob, x: i32, y: i32, z: i32, jump_size: i32, node_height: f64, travel_dx: i32, travel_dz: i32, current: u8) -> i64 {
+    let max_y_target = opf_eval_floor_level(e, w, x, y, z)
+    let jump_height = std.f64.max(1.125f64, mob.max_up_step.to_f64())
+    if max_y_target - node_height > jump_height { return -1i64 }
+    let path_type = opf_walk_cached_path_type(mut e, w, mob, x, y, z)
+    let path_cost = opf_mob_malus(mob, path_type)
+    let best: i64 = -1i64
+    if path_cost >= 0.0f32 {
+        best = opf_get_node_update_cost(mut e, x, y, z, path_type, path_cost).to_i64()
+    }
+    if opf_does_partial(current) && best >= 0i64
+        && e.arena[best.to_u64()].cost_malus >= 0.0f32
+        && !opf_can_reach_without_collision(w, mob, e, best.to_u64()) {
+        best = -1i64
+    }
+    if path_type == OPF_PT_WALKABLE || (e.amphibious && path_type == OPF_PT_WATER) {
+        return best
+    }
+    if (best < 0i64 || e.arena[best.to_u64()].cost_malus < 0.0f32)
+        && jump_size > 0i32
+        && (path_type != OPF_PT_FENCE || e.can_walk_over_fences)
+        && path_type != OPF_PT_UNPASSABLE_RAIL
+        && path_type != OPF_PT_TRAPDOOR
+        && path_type != OPF_PT_POWDER_SNOW {
+        best = opf_walk_try_jump_on(mut e, w, mob, x, y, z, jump_size, node_height, travel_dx, travel_dz, current)
+    } else if !e.amphibious && path_type == OPF_PT_WATER && !e.can_float {
+        best = opf_walk_try_find_non_water_below(mut e, w, mob, x, y, z, best)
+    } else if path_type == OPF_PT_OPEN {
+        best = opf_walk_try_find_ground_node_below(mut e, w, mob, x, y, z).to_i64()
+    } else if opf_does_partial(path_type) && best < 0i64 {
+        best = opf_get_closed_node(mut e, x, y, z, path_type).to_i64()
+    }
+    best
+}
+
+priv fn opf_walk_is_neighbor_valid(e: OpfEval, idx: i64, current_cost: f32) -> bool {
+    if idx < 0i64 { return false }
+    let n = e.arena[idx.to_u64()]
+    !n.closed && (n.cost_malus >= 0.0f32 || current_cost < 0.0f32)
+}
+
+priv fn opf_walk_is_diagonal_valid_pair(e: OpfEval, pos: u64, ew: i64, ns: i64, mob: OpfMob) -> bool {
+    if ew < 0i64 || ns < 0i64 { return false }
+    let pos_y = e.arena[pos].y
+    let ew_n = e.arena[ew.to_u64()]
+    let ns_n = e.arena[ns.to_u64()]
+    if ns_n.y > pos_y || ew_n.y > pos_y { return false }
+    if ew_n.path_type == OPF_PT_WALKABLE_DOOR || ns_n.path_type == OPF_PT_WALKABLE_DOOR { return false }
+    if mob.bb_width > 1.0f32 && (ew_n.cost_malus > 0.0f32 || ns_n.cost_malus > 0.0f32) { return false }
+    let can_pass_posts = ns_n.path_type == OPF_PT_FENCE && ew_n.path_type == OPF_PT_FENCE && mob.bb_width < 0.5f32
+    (ns_n.y < pos_y || ns_n.cost_malus >= 0.0f32 || can_pass_posts)
+        && (ew_n.y < pos_y || ew_n.cost_malus >= 0.0f32 || can_pass_posts)
+}
+
+priv fn opf_walk_is_diagonal_node_valid(e: OpfEval, idx: i64) -> bool {
+    if idx < 0i64 { return false }
+    let n = e.arena[idx.to_u64()]
+    if n.closed { return false }
+    if n.path_type == OPF_PT_WALKABLE_DOOR { return false }
+    n.cost_malus >= 0.0f32
+}
+
+priv fn opf_walk_get_neighbors(mut e: OpfEval, w: OpfWorld, mob: OpfMob, mut neighbors: Vec<i64>, pos: u64) -> u64 {
+    let px = e.arena[pos].x
+    let py = e.arena[pos].y
+    let pz = e.arena[pos].z
+    let current_cost = e.arena[pos].cost_malus
+    let above = opf_walk_cached_path_type(mut e, w, mob, px, py + 1i32, pz)
+    let current = opf_walk_cached_path_type(mut e, w, mob, px, py, pz)
+    let jump_size: i32 = if opf_mob_malus(mob, above) >= 0.0f32 && current != OPF_PT_STICKY_HONEY {
+        opf_floor64(std.f64.max(1.0f64, mob.max_up_step.to_f64()))
+    } else { 0i32 }
+    let pos_height = opf_eval_floor_level(e, w, px, py, pz)
+    let reusable: Vec<i64> = Vec.with_capacity(4u64)
+    for _ in 0..4u64 { reusable.push(-1i64) }
+    let dxs: Vec<i32> = Vec.with_capacity(4u64)
+    let dzs: Vec<i32> = Vec.with_capacity(4u64)
+    let d2s: Vec<i64> = Vec.with_capacity(4u64)
+    dxs.push(0i32)
+    dzs.push(-1i32)
+    d2s.push(2i64)
+    dxs.push(1i32)
+    dzs.push(0i32)
+    d2s.push(3i64)
+    dxs.push(0i32)
+    dzs.push(1i32)
+    d2s.push(0i64)
+    dxs.push(-1i32)
+    dzs.push(0i32)
+    d2s.push(1i64)
+    for i in 0..4u64 {
+        let dx = dxs[i]
+        let dz = dzs[i]
+        let d2 = d2s[i].to_u64()
+        let node = opf_walk_find_accepted_node(mut e, w, mob, px + dx, py, pz + dz, jump_size, pos_height, dx, dz, current)
+        reusable[d2] = node
+        if opf_walk_is_neighbor_valid(e, node, current_cost) {
+            neighbors.push(node)
+        }
+    }
+    for i in 0..4u64 {
+        let dx = dxs[i]
+        let dz = dzs[i]
+        let d2 = d2s[i].to_u64()
+        let cdx: i32 = if dx == 0i32 && dz == -1i32 { 1i32 }
+            else if dx == 1i32 && dz == 0i32 { 0i32 }
+            else if dx == 0i32 && dz == 1i32 { -1i32 }
+            else { 0i32 }
+        let cdz: i32 = if dx == 0i32 && dz == -1i32 { 0i32 }
+            else if dx == 1i32 && dz == 0i32 { 1i32 }
+            else if dx == 0i32 && dz == 1i32 { 0i32 }
+            else { -1i32 }
+        let cd2: u64 = if dx == 0i32 && dz == -1i32 { 3u64 }
+            else if dx == 1i32 && dz == 0i32 { 0u64 }
+            else if dx == 0i32 && dz == 1i32 { 1u64 }
+            else { 2u64 }
+        if opf_walk_is_diagonal_valid_pair(e, pos, reusable[d2], reusable[cd2], mob) {
+            let diag = opf_walk_find_accepted_node(mut e, w, mob, px + dx + cdx, py, pz + dz + cdz, jump_size, pos_height, dx, dz, current)
+            if opf_walk_is_diagonal_node_valid(e, diag) {
+                neighbors.push(diag)
+            }
+        }
+    }
+    neighbors.len()
+}
+
+priv fn opf_fly_find_accepted(mut e: OpfEval, w: OpfWorld, mob: OpfMob, x: i32, y: i32, z: i32) -> i64 {
+    let path_type = opf_fly_cached_path_type(mut e, w, mob, x, y, z)
+    let path_cost = opf_mob_malus(mob, path_type)
+    if path_cost >= 0.0f32 {
+        let idx = opf_eval_get_node(mut e, x, y, z)
+        e.arena[idx].path_type = path_type
+        let cur = e.arena[idx].cost_malus
+        if path_cost > cur { e.arena[idx].cost_malus = path_cost }
+        if path_type == OPF_PT_WALKABLE {
+            e.arena[idx].cost_malus += 1.0f32
+        }
+        return idx.to_i64()
+    }
+    -1i64
+}
+
+priv fn opf_fly_is_open(e: OpfEval, idx: i64) -> bool {
+    if idx < 0i64 { return false }
+    !e.arena[idx.to_u64()].closed
+}
+
+priv fn opf_fly_has_malus(e: OpfEval, idx: i64) -> bool {
+    if idx < 0i64 { return false }
+    e.arena[idx.to_u64()].cost_malus >= 0.0f32
+}
+
+priv fn opf_fly_pair(e: OpfEval, node: i64, d1: i64, d2: i64) -> bool {
+    opf_fly_is_open(e, node) && opf_fly_has_malus(e, d1) && opf_fly_has_malus(e, d2)
+}
+
+priv fn opf_fly_six(e: OpfEval, node: i64, d1: i64, d2: i64, d3: i64, d4: i64, d5: i64, d6: i64) -> bool {
+    opf_fly_is_open(e, node)
+        && opf_fly_has_malus(e, d1) && opf_fly_has_malus(e, d2) && opf_fly_has_malus(e, d3)
+        && opf_fly_has_malus(e, d4) && opf_fly_has_malus(e, d5) && opf_fly_has_malus(e, d6)
+}
+
+priv fn opf_fly_get_neighbors(mut e: OpfEval, w: OpfWorld, mob: OpfMob, mut neighbors: Vec<i64>, pos: u64) -> u64 {
+    let x = e.arena[pos].x
+    let y = e.arena[pos].y
+    let z = e.arena[pos].z
+    let south = opf_fly_find_accepted(mut e, w, mob, x, y, z + 1i32)
+    let west = opf_fly_find_accepted(mut e, w, mob, x - 1i32, y, z)
+    let east = opf_fly_find_accepted(mut e, w, mob, x + 1i32, y, z)
+    let north = opf_fly_find_accepted(mut e, w, mob, x, y, z - 1i32)
+    let up = opf_fly_find_accepted(mut e, w, mob, x, y + 1i32, z)
+    let down = opf_fly_find_accepted(mut e, w, mob, x, y - 1i32, z)
+    if opf_fly_is_open(e, south) { neighbors.push(south) }
+    if opf_fly_is_open(e, west) { neighbors.push(west) }
+    if opf_fly_is_open(e, east) { neighbors.push(east) }
+    if opf_fly_is_open(e, north) { neighbors.push(north) }
+    if opf_fly_is_open(e, up) { neighbors.push(up) }
+    if opf_fly_is_open(e, down) { neighbors.push(down) }
+    let south_up = opf_fly_find_accepted(mut e, w, mob, x, y + 1i32, z + 1i32)
+    let west_up = opf_fly_find_accepted(mut e, w, mob, x - 1i32, y + 1i32, z)
+    let east_up = opf_fly_find_accepted(mut e, w, mob, x + 1i32, y + 1i32, z)
+    let north_up = opf_fly_find_accepted(mut e, w, mob, x, y + 1i32, z - 1i32)
+    let south_down = opf_fly_find_accepted(mut e, w, mob, x, y - 1i32, z + 1i32)
+    let west_down = opf_fly_find_accepted(mut e, w, mob, x - 1i32, y - 1i32, z)
+    let east_down = opf_fly_find_accepted(mut e, w, mob, x + 1i32, y - 1i32, z)
+    let north_down = opf_fly_find_accepted(mut e, w, mob, x, y - 1i32, z - 1i32)
+    let north_east = opf_fly_find_accepted(mut e, w, mob, x + 1i32, y, z - 1i32)
+    let south_east = opf_fly_find_accepted(mut e, w, mob, x + 1i32, y, z + 1i32)
+    let north_west = opf_fly_find_accepted(mut e, w, mob, x - 1i32, y, z - 1i32)
+    let south_west = opf_fly_find_accepted(mut e, w, mob, x - 1i32, y, z + 1i32)
+    if opf_fly_pair(e, south_up, south, up) { neighbors.push(south_up) }
+    if opf_fly_pair(e, west_up, west, up) { neighbors.push(west_up) }
+    if opf_fly_pair(e, east_up, east, up) { neighbors.push(east_up) }
+    if opf_fly_pair(e, north_up, north, up) { neighbors.push(north_up) }
+    if opf_fly_pair(e, south_down, south, down) { neighbors.push(south_down) }
+    if opf_fly_pair(e, west_down, west, down) { neighbors.push(west_down) }
+    if opf_fly_pair(e, east_down, east, down) { neighbors.push(east_down) }
+    if opf_fly_pair(e, north_down, north, down) { neighbors.push(north_down) }
+    if opf_fly_pair(e, north_east, north, east) { neighbors.push(north_east) }
+    if opf_fly_pair(e, south_east, south, east) { neighbors.push(south_east) }
+    if opf_fly_pair(e, north_west, north, west) { neighbors.push(north_west) }
+    if opf_fly_pair(e, south_west, south, west) { neighbors.push(south_west) }
+    let north_east_up = opf_fly_find_accepted(mut e, w, mob, x + 1i32, y + 1i32, z - 1i32)
+    let south_east_up = opf_fly_find_accepted(mut e, w, mob, x + 1i32, y + 1i32, z + 1i32)
+    let north_west_up = opf_fly_find_accepted(mut e, w, mob, x - 1i32, y + 1i32, z - 1i32)
+    let south_west_up = opf_fly_find_accepted(mut e, w, mob, x - 1i32, y + 1i32, z + 1i32)
+    let north_east_down = opf_fly_find_accepted(mut e, w, mob, x + 1i32, y - 1i32, z - 1i32)
+    let south_east_down = opf_fly_find_accepted(mut e, w, mob, x + 1i32, y - 1i32, z + 1i32)
+    let north_west_down = opf_fly_find_accepted(mut e, w, mob, x - 1i32, y - 1i32, z - 1i32)
+    let south_west_down = opf_fly_find_accepted(mut e, w, mob, x - 1i32, y - 1i32, z + 1i32)
+    if opf_fly_six(e, north_east_up, north_east, north, east, up, north_up, east_up) { neighbors.push(north_east_up) }
+    if opf_fly_six(e, south_east_up, south_east, south, east, up, south_up, east_up) { neighbors.push(south_east_up) }
+    if opf_fly_six(e, north_west_up, north_west, north, west, up, north_up, west_up) { neighbors.push(north_west_up) }
+    if opf_fly_six(e, south_west_up, south_west, south, west, up, south_up, west_up) { neighbors.push(south_west_up) }
+    if opf_fly_six(e, north_east_down, north_east, north, east, down, north_down, east_down) { neighbors.push(north_east_down) }
+    if opf_fly_six(e, south_east_down, south_east, south, east, down, south_down, east_down) { neighbors.push(south_east_down) }
+    if opf_fly_six(e, north_west_down, north_west, north, west, down, north_down, west_down) { neighbors.push(north_west_down) }
+    if opf_fly_six(e, south_west_down, south_west, south, west, down, south_down, west_down) { neighbors.push(south_west_down) }
+    neighbors.len()
+}
+
+priv fn opf_swim_find_accepted_node(mut e: OpfEval, w: OpfWorld, mob: OpfMob, x: i32, y: i32, z: i32) -> i64 {
+    let path_type = opf_swim_cached_path_type(mut e, w, x, y, z)
+    if (e.allow_breaching && path_type == OPF_PT_BREACH) || path_type == OPF_PT_WATER {
+        let path_cost = opf_mob_malus(mob, path_type)
+        if path_cost >= 0.0f32 {
+            let idx = opf_eval_get_node(mut e, x, y, z)
+            e.arena[idx].path_type = path_type
+            let cur = e.arena[idx].cost_malus
+            if path_cost > cur { e.arena[idx].cost_malus = path_cost }
+            let sid = opf_world_state(w, x, y, z)
+            if w.info.fluid[sid.to_u64()] == 0u8 && !w.info.waterlogged[sid.to_u64()] {
+                e.arena[idx].cost_malus += 8.0f32
+            }
+            return idx.to_i64()
+        }
+    }
+    -1i64
+}
+
+priv fn opf_swim_is_valid(e: OpfEval, idx: i64) -> bool {
+    if idx < 0i64 { return false }
+    !e.arena[idx.to_u64()].closed
+}
+
+priv fn opf_swim_get_neighbors(mut e: OpfEval, w: OpfWorld, mob: OpfMob, mut neighbors: Vec<i64>, pos: u64) -> u64 {
+    let px = e.arena[pos].x
+    let py = e.arena[pos].y
+    let pz = e.arena[pos].z
+    let nodes: Vec<i64> = Vec.with_capacity(6u64)
+    let dxs: Vec<i32> = Vec.with_capacity(6u64)
+    let dys: Vec<i32> = Vec.with_capacity(6u64)
+    let dzs: Vec<i32> = Vec.with_capacity(6u64)
+    dxs.push(0i32); dys.push(-1i32); dzs.push(0i32)
+    dxs.push(0i32); dys.push(1i32); dzs.push(0i32)
+    dxs.push(0i32); dys.push(0i32); dzs.push(-1i32)
+    dxs.push(0i32); dys.push(0i32); dzs.push(1i32)
+    dxs.push(-1i32); dys.push(0i32); dzs.push(0i32)
+    dxs.push(1i32); dys.push(0i32); dzs.push(0i32)
+    for i in 0..6u64 {
+        let node = opf_swim_find_accepted_node(mut e, w, mob, px + dxs[i], py + dys[i], pz + dzs[i])
+        nodes.push(node)
+        if opf_swim_is_valid(e, node) { neighbors.push(node) }
+    }
+    let hidx: Vec<i64> = Vec.with_capacity(4u64)
+    hidx.push(2i64)
+    hidx.push(5i64)
+    hidx.push(3i64)
+    hidx.push(4i64)
+    let hdx: Vec<i32> = Vec.with_capacity(4u64)
+    let hdz: Vec<i32> = Vec.with_capacity(4u64)
+    hdx.push(0i32); hdz.push(-1i32)
+    hdx.push(1i32); hdz.push(0i32)
+    hdx.push(0i32); hdz.push(1i32)
+    hdx.push(-1i32); hdz.push(0i32)
+    for i in 0..4u64 {
+        let a = hidx[i].to_u64()
+        let b = hidx[(i + 1u64) % 4u64].to_u64()
+        if opf_fly_has_malus(e, nodes[a]) && opf_fly_has_malus(e, nodes[b]) {
+            let j = (i + 1u64) % 4u64
+            let diag = opf_swim_find_accepted_node(mut e, w, mob, px + hdx[i] + hdx[j], py, pz + hdz[i] + hdz[j])
+            if opf_swim_is_valid(e, diag) { neighbors.push(diag) }
+        }
+    }
+    neighbors.len()
+}
+
+priv fn opf_amph_vertical_ok(e: OpfEval, idx: i64, pos: u64) -> bool {
+    if idx < 0i64 { return false }
+    let current_cost = e.arena[pos].cost_malus
+    let n = e.arena[idx.to_u64()]
+    !n.closed && (n.cost_malus >= 0.0f32 || current_cost < 0.0f32) && n.path_type == OPF_PT_WATER
+}
+
+priv fn opf_amph_get_neighbors(mut e: OpfEval, w: OpfWorld, mob: OpfMob, mut neighbors: Vec<i64>, pos: u64) -> u64 {
+    let _ = opf_walk_get_neighbors(mut e, w, mob, mut neighbors, pos)
+    let px = e.arena[pos].x
+    let py = e.arena[pos].y
+    let pz = e.arena[pos].z
+    let above = opf_walk_cached_path_type(mut e, w, mob, px, py + 1i32, pz)
+    let current = opf_walk_cached_path_type(mut e, w, mob, px, py, pz)
+    let jump_size: i32 = if opf_mob_malus(mob, above) >= 0.0f32 && current != OPF_PT_STICKY_HONEY {
+        opf_floor64(std.f64.max(1.0f64, mob.max_up_step.to_f64()))
+    } else { 0i32 }
+    let pos_height = opf_eval_floor_level(e, w, px, py, pz)
+    let js_up = if jump_size - 1i32 > 0i32 { jump_size - 1i32 } else { 0i32 }
+    let up = opf_walk_find_accepted_node(mut e, w, mob, px, py + 1i32, pz, js_up, pos_height, 0i32, 0i32, current)
+    let down = opf_walk_find_accepted_node(mut e, w, mob, px, py - 1i32, pz, jump_size, pos_height, 0i32, 0i32, current)
+    if opf_amph_vertical_ok(e, up, pos) { neighbors.push(up) }
+    if opf_amph_vertical_ok(e, down, pos) && current != OPF_PT_TRAPDOOR { neighbors.push(down) }
+    neighbors.len()
+}
+
+priv fn opf_eval_get_neighbors(mut e: OpfEval, w: OpfWorld, mob: OpfMob, mut neighbors: Vec<i64>, pos: u64) -> u64 {
+    if e.kind == 1i32 { return opf_fly_get_neighbors(mut e, w, mob, mut neighbors, pos) }
+    if e.kind == 2i32 { return opf_swim_get_neighbors(mut e, w, mob, mut neighbors, pos) }
+    if e.kind == 3i32 { return opf_amph_get_neighbors(mut e, w, mob, mut neighbors, pos) }
+    opf_walk_get_neighbors(mut e, w, mob, mut neighbors, pos)
+}
+
+// ---------------------------------------------------------------------------
+// PathFinder
+// ---------------------------------------------------------------------------
+
+pub struct OpfPath {
+    pub nodes: Vec<OpfNode>,
+    pub next_index: u64,
+    pub target_x: i32,
+    pub target_y: i32,
+    pub target_z: i32,
+    pub dist_to_target: f32,
+    pub reached: bool,
+}
+
+pub fn opf_path_is_done(p: OpfPath) -> bool {
+    p.next_index >= p.nodes.len()
+}
+
+pub fn opf_path_next_pos(p: OpfPath) -> (i32, i32, i32) {
+    let n = p.nodes[p.next_index]
+    (n.x, n.y, n.z)
+}
+
+pub fn opf_path_next_entity_pos(p: OpfPath, bb_width: f32) -> (f64, f64, f64) {
+    let n = p.nodes[p.next_index]
+    let off = opf_floor64(bb_width.to_f64() + 1.0).to_f64() * 0.5
+    (n.x.to_f64() + off, n.y.to_f64(), n.z.to_f64() + off)
+}
+
+pub fn opf_path_same_nodes(a: OpfPath, b: OpfPath) -> bool {
+    if a.nodes.len() != b.nodes.len() { return false }
+    for i in 0..a.nodes.len() {
+        if a.nodes[i].x != b.nodes[i].x || a.nodes[i].y != b.nodes[i].y || a.nodes[i].z != b.nodes[i].z {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct OpfTarget {
+    nx: i32,
+    ny: i32,
+    nz: i32,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    best_heuristic: f32,
+    best_node: i64,
+    reached: bool,
+}
+
+priv fn opf_best_h(e: OpfEval, from: u64, mut t: OpfTarget) -> f32 {
+    let h = opf_node_dist(opf_node_coords(e, from), opf_target_node(t))
+    if h < t.best_heuristic {
+        t.best_heuristic = h
+        t.best_node = from.to_i64()
+    }
+    h
+}
+
+priv fn opf_node_coords(e: OpfEval, idx: u64) -> OpfNode {
+    e.arena[idx]
+}
+
+priv fn opf_target_node(t: OpfTarget) -> OpfNode {
+    opf_node_new(t.nx, t.ny, t.nz)
+}
+
+priv fn opf_reconstruct(arena: Vec<OpfNode>, closest: i64, tx: i32, ty: i32, tz: i32, reached: bool) -> OpfPath {
+    let rev: Vec<OpfNode> = Vec.with_capacity(32u64)
+    let cur = closest
+    if cur >= 0i64 {
+        rev.push(arena[cur.to_u64()])
+        loop {
+            let prev = arena[cur.to_u64()].came_from
+            if prev < 0i64 { break }
+            cur = prev
+            rev.push(arena[cur.to_u64()])
+        }
+    }
+    let nodes: Vec<OpfNode> = Vec.with_capacity(rev.len())
+    for i in 0..rev.len() {
+        nodes.push(rev[rev.len() - 1u64 - i])
+    }
+    let dist: f32 = if nodes.len() == 0u64 {
+        std.f32.MAX
+    } else {
+        opf_node_dist_pos(nodes[nodes.len() - 1u64], tx, ty, tz)
+    }
+    OpfPath {
+        nodes,
+        next_index: 0u64,
+        target_x: tx,
+        target_y: ty,
+        target_z: tz,
+        dist_to_target: dist,
+        reached,
+    }
+}
+
+pub fn opf_find_path(mut e: OpfEval, w: OpfWorld, mut mob: OpfMob, tx: i32, ty: i32, tz: i32, max_len: f32, reach: i32, max_visited_nodes: i32, multiplier: f32) -> Option<OpfPath> {
+    let heap: Vec<OpfHeapEntry> = Vec.with_capacity(128u64)
+    opf_eval_prepare(mut e, mob)
+    let from = opf_eval_get_start(mut e, w, mut mob)
+    let nx = opf_floor64(tx.to_f64() + 0.5)
+    let ny = opf_floor64(ty.to_f64())
+    let nz = opf_floor64(tz.to_f64() + 0.5)
+    let _ = opf_eval_get_node(mut e, nx, ny, nz)
+    let t = OpfTarget {
+        nx, ny, nz,
+        ox: tx, oy: ty, oz: tz,
+        best_heuristic: std.f32.MAX,
+        best_node: -1i64,
+        reached: false,
+    }
+    let h0 = opf_node_dist(e.arena[from], opf_node_new(nx, ny, nz))
+    if h0 < t.best_heuristic {
+        t.best_heuristic = h0
+        t.best_node = from.to_i64()
+    }
+    e.arena[from].g = 0.0f32
+    e.arena[from].h = h0
+    e.arena[from].f = h0
+    for node in mut e.arena {
+        node.heap_idx = -1i32
+        node.closed = false
+    }
+    opf_heap_insert(mut heap, mut e, from)
+    let max_visited = (max_visited_nodes.to_f32() * multiplier).to_i32()
+    let count: i32 = 0i32
+    let reached = false
+    let neighbors: Vec<i64> = Vec.with_capacity(32u64)
+    while heap.len() > 0u64 {
+        count += 1i32
+        if count >= max_visited { break }
+        let current = opf_heap_pop(mut heap, mut e)
+        e.arena[current].closed = true
+        if opf_node_dist_manhattan(e.arena[current], opf_node_new(nx, ny, nz)) <= reach.to_f32() {
+            reached = true
+            break
+        }
+        if opf_node_dist(e.arena[current], e.arena[from]) >= max_len { continue }
+        neighbors.clear()
+        let ncount = opf_eval_get_neighbors(mut e, w, mob, mut neighbors, current)
+        for i in 0..ncount {
+            let neighbor = neighbors[i].to_u64()
+            let distance = opf_node_dist(e.arena[current], e.arena[neighbor])
+            let walked = e.arena[current].walked_distance + distance
+            e.arena[neighbor].walked_distance = walked
+            let tentative = e.arena[current].g + distance + e.arena[neighbor].cost_malus
+            let in_open = e.arena[neighbor].heap_idx >= 0i32
+            let g_now = e.arena[neighbor].g
+            if walked < max_len && (!in_open || tentative < g_now) {
+                let raw_h = opf_node_dist(e.arena[neighbor], opf_node_new(nx, ny, nz))
+                if raw_h < t.best_heuristic {
+                    t.best_heuristic = raw_h
+                    t.best_node = neighbor.to_i64()
+                }
+                let h = raw_h * 1.5f32
+                e.arena[neighbor].came_from = current.to_i64()
+                e.arena[neighbor].g = tentative
+                e.arena[neighbor].h = h
+                if in_open {
+                    opf_heap_change_cost(mut heap, mut e, neighbor, tentative + h)
+                } else {
+                    e.arena[neighbor].f = tentative + h
+                    opf_heap_insert(mut heap, mut e, neighbor)
+                }
+            }
+        }
+    }
+    if reached {
+        let bn = if t.best_node >= 0i64 { t.best_node } else { from.to_i64() }
+        return .Some(opf_reconstruct(e.arena, bn, tx, ty, tz, true))
+    }
+    if t.best_node >= 0i64 {
+        return .Some(opf_reconstruct(e.arena, t.best_node, tx, ty, tz, false))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// path probe
+// ---------------------------------------------------------------------------
+
+pub fn opf_vec3(c: std.json.Cursor, key: str, err: str) -> Result<(f64, f64, f64), str> {
+    match opf_jget(c, key) {
+        .Some(v) => {
+            if !(opf_jkind(v) is .Array) { return .Err(err.clone()) }
+            let vals: Vec<f64> = []
+            let it = v
+            loop {
+                let el_opt = opf_next_elem(mut it)
+                let .Some(el) = el_opt else { break }
+                match opf_jf64_val(el) { .Some(x) => vals.push(x), .None => {} }
+            }
+            if vals.len() != 3u64 { return .Err(err.clone()) }
+            .Ok((vals[0], vals[1], vals[2]))
+        },
+        .None => .Err(err.clone()),
+    }
+}
+
+
+pub fn opf_world_from_case(case: std.json.Cursor, info: OpfInfo) -> Result<OpfWorld, str> {
+    let blocks: Map<i64, u32> = Map.new()
+    match opf_jget(case, "cells") {
+        .Some(cells) => {
+            if opf_jkind(cells) is .Array {
+                let it = cells
+                loop {
+                    let el_opt = opf_next_elem(mut it)
+                    let .Some(cell) = el_opt else { break }
+                    let ids: Vec<i64> = []
+                    let cit = cell
+                    loop {
+                        let v_opt = opf_next_elem(mut cit)
+                        let .Some(v) = v_opt else { break }
+                        match opf_ji64_val(v) { .Some(x) => ids.push(x), .None => {} }
+                    }
+                    if ids.len() != 4u64 { return .Err("bad cell") }
+                    let x = ids[0].to_i32()
+                    let y = ids[1].to_i32()
+                    let z = ids[2].to_i32()
+                    let sid = ids[3].to_u32()
+                    let our = if sid.to_u64() < info.from_release.len() {
+                        info.from_release[sid.to_u64()]
+                    } else { -1i32 }
+                    if our < 0i32 {
+                        let desc = if sid.to_u64() < info.descs.len() { info.descs[sid.to_u64()].clone() } else { "?" }
+                        return .Err("missing $desc")
+                    }
+                    let ours = our.to_u32()
+                    if !info.is_air[ours.to_u64()] {
+                        blocks.insert(opf_pack_pos(x, y, z), ours)
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    .Ok(OpfWorld { blocks, info: info.clone(), min_y: -64i32, max_y: 319i32 })
+}
+
+priv fn opf_constructor_malus(kind: str, mut mob: OpfMob) {
+    if kind == "guardian" {
+        mob.malus[OPF_PT_WATER.to_u64()] = 0.0f32
+    } else if kind == "bee" {
+        mob.malus[OPF_PT_FIRE.to_u64()] = -1.0f32
+        mob.malus[OPF_PT_WATER.to_u64()] = -1.0f32
+        mob.malus[OPF_PT_WATER_BORDER.to_u64()] = 16.0f32
+        mob.malus[OPF_PT_COCOA.to_u64()] = -1.0f32
+        mob.malus[OPF_PT_FENCE.to_u64()] = -1.0f32
+    } else if kind == "parrot" {
+        mob.malus[OPF_PT_FIRE_IN_NEIGHBOR.to_u64()] = -1.0f32
+        mob.malus[OPF_PT_FIRE.to_u64()] = -1.0f32
+        mob.malus[OPF_PT_COCOA.to_u64()] = -1.0f32
+    }
+}
+
+priv fn opf_apply_amph_malus(mut mob: OpfMob) {
+    mob.malus[OPF_PT_WATER.to_u64()] = 0.0f32
+    mob.malus[OPF_PT_WALKABLE.to_u64()] = 6.0f32
+    mob.malus[OPF_PT_WATER_BORDER.to_u64()] = 4.0f32
+}
+
+pub fn opf_path_run_case(case: std.json.Cursor, info: OpfInfo) -> Result<str, str> {
+    let world = opf_world_from_case(case, info)?
+    let (sx, sy, sz) = opf_vec3(case, "start", "bad vector")?
+    let bbw = opf_req_f64(case, "bbw")?.to_f32()
+    let bbh = opf_req_f64(case, "bbh")?.to_f32()
+    let step = opf_req_f64(case, "step")?.to_f32()
+    let follow = opf_req_f64(case, "follow")?
+    let fall = match opf_opt_i64(case, "fall") { .Some(v) => v.to_i32(), .None => 3i32 }
+    let evaluator = opf_opt_str(case, "evaluator") ?? "walk"
+    let in_water = opf_flag(case, "inWater")
+    let in_lava = opf_flag(case, "inLava")
+    let mob = opf_mob_new()
+    mob.x = sx
+    mob.y = sy
+    mob.z = sz
+    mob.bb_width = bbw
+    mob.bb_height = bbh
+    mob.on_ground = opf_flag(case, "onGround")
+    mob.in_water = in_water
+    mob.in_lava = in_lava
+    mob.in_liquid = in_water || in_lava
+    mob.is_passenger = opf_flag(case, "passenger")
+    mob.max_up_step = step
+    mob.max_fall_distance = fall
+    mob.follow_range = follow
+    mob.can_stand_on_fluid = false
+    let kind = opf_opt_str(case, "kind") ?? ""
+    opf_constructor_malus(kind, mut mob)
+    let mob_seed = match opf_opt_i64(case, "mobSeed") { .Some(v) => v, .None => 0i64 }
+    mob.rng = xb_rng.LegacyRandom.new(mob_seed)
+
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("mob step=${opf_hex32(step)} follow=${opf_hex64(follow)} fall=${fall} bbw=${opf_hex32(bbw)} bbh=${opf_hex32(bbh)}\n")
+
+    let (txf, tyf, tzf) = opf_vec3(case, "target", "bad vector")?
+    let tx = txf.to_i32()
+    let ty = tyf.to_i32()
+    let tz = tzf.to_i32()
+    let reach = match opf_opt_i64(case, "reach") { .Some(v) => v.to_i32(), .None => 0i32 }
+    let multiplier = opf_req_f64(case, "multiplier")?.to_f32()
+    let max_visited = opf_floor64(follow * 16.0)
+    let max_length = std.f32.max(follow.to_f32(), 16.0f32)
+    let breach = evaluator == "breach"
+    let doors = opf_flag(case, "doors")
+    let float_flag = opf_flag(case, "float")
+    let fences = opf_flag(case, "fences")
+
+    let path: Option<OpfPath> = .None
+    if evaluator == "amph" {
+        let body = mob.clone()
+        opf_apply_amph_malus(mut body)
+        let eval = opf_eval_new(3i32)
+        path = opf_find_path(mut eval, world, mut body, tx, ty, tz, max_length, reach, max_visited, multiplier)
+    } else if evaluator == "swim" || evaluator == "breach" {
+        let eval = opf_eval_new(2i32)
+        eval.allow_breaching = breach
+        let mv = if max_visited < 1i32 { 1i32 } else { max_visited }
+        path = opf_find_path(mut eval, world, mut mob, tx, ty, tz, max_length, reach, mv, multiplier)
+    } else if evaluator == "fly" {
+        let eval = opf_eval_new(1i32)
+        eval.can_float = float_flag
+        path = opf_find_path(mut eval, world, mut mob, tx, ty, tz, max_length, reach, max_visited, multiplier)
+    } else {
+        let eval = opf_eval_new(0i32)
+        eval.can_open_doors = doors
+        eval.can_float = float_flag
+        eval.can_walk_over_fences = fences
+        path = opf_find_path(mut eval, world, mut mob, tx, ty, tz, max_length, reach, max_visited, multiplier)
+    }
+    match path {
+        .None => out.push_str("path null\n"),
+        .Some(p) => {
+            out.push_str("path reached=${opf_b01(p.reached)} target=${p.target_x},${p.target_y},${p.target_z} dist=${opf_hex32(p.dist_to_target)} nodes=${p.nodes.len()}\n")
+            for i in 0..p.nodes.len() {
+                let nd = p.nodes[i]
+                out.push_str("node ${nd.x},${nd.y},${nd.z} type=${nd.path_type} cost=${opf_hex32(nd.cost_malus)}\n")
+            }
+        },
+    }
+
+    let body = mob.clone()
+    if evaluator == "amph" {
+        opf_apply_amph_malus(mut body)
+    }
+    let cell_eval = opf_eval_new(if evaluator == "amph" { 3i32 } else if evaluator == "swim" || evaluator == "breach" { 2i32 } else if evaluator == "fly" { 1i32 } else { 0i32 })
+    if evaluator == "amph" {
+        cell_eval.can_float = false
+    } else if evaluator == "swim" || evaluator == "breach" {
+        cell_eval.allow_breaching = breach
+    } else if evaluator == "fly" {
+        cell_eval.can_float = float_flag
+    } else {
+        cell_eval.can_open_doors = doors
+        cell_eval.can_float = float_flag
+        cell_eval.can_walk_over_fences = fences
+    }
+    opf_eval_prepare(mut cell_eval, body)
+    let from_x = opf_floor64(mob.x)
+    let from_y = opf_floor64(mob.y)
+    let from_z = opf_floor64(mob.z)
+    let bx0 = from_x - 3i32
+    let bx1 = from_x + 3i32
+    let by0 = from_y - 2i32
+    let by1 = from_y + 3i32
+    let bz0 = from_z - 3i32
+    let bz1 = from_z + 3i32
+    for x in bx0..=bx1 {
+        for y in by0..=by1 {
+            for z in bz0..=bz1 {
+                let static_type = opf_get_path_type_static(world, x, y, z)
+                let cell_type: u8 = 0u8
+                let of_mob: u8 = 0u8
+                if evaluator == "amph" {
+                    cell_type = opf_amphibious_path_type(world, x, y, z)
+                    of_mob = opf_walk_path_type_of_mob(cell_eval, world, body, x, y, z)
+                } else if evaluator == "swim" || evaluator == "breach" {
+                    let ty = opf_swim_path_type_of_mob(cell_eval, world, x, y, z)
+                    cell_type = ty
+                    of_mob = ty
+                } else if evaluator == "fly" {
+                    cell_type = opf_fly_path_type(world, cell_eval.mob_x, cell_eval.mob_y, cell_eval.mob_z, x, y, z)
+                    of_mob = opf_walk_path_type_of_mob(cell_eval, world, body, x, y, z)
+                } else {
+                    cell_type = opf_get_path_type_static(world, x, y, z)
+                    of_mob = opf_walk_path_type_of_mob(cell_eval, world, body, x, y, z)
+                }
+                out.push_str("cell ${x},${y},${z} static=${static_type} type=${cell_type} mob=${of_mob}\n")
+            }
+        }
+    }
+    .Ok(out.to_str() ?? "")
+}
+

@@ -1,0 +1,548 @@
+/// Pure-Blood mod manifest (`mod.toml`) parser, validator, and deterministic
+/// dependency load-order resolver for `xb_mod`.
+///
+/// Contains ZERO host OS capabilities (`Fs`/`Net`/`Process`/`Env`/`Unsafe`).
+namespace xb_mod
+
+pub const REQUIRED_MC_VERSION: str = "26.4.1"
+pub const MAX_MOD_ID_LEN: u64 = 64u64
+
+@derive(Eq, Show)
+pub enum ModError {
+    InvalidManifest { mod_id: str, message: str }
+    AbiHashMismatch { mod_id: str, expected: str, actual: str }
+    UnsupportedCaps { mod_id: str, cap: str }
+    MissingDependency { mod_id: str, dep: str }
+    DependencyCycle { cycle: str }
+    RegistryFrozen { action: str }
+    DuplicateId { kind: str, id: str }
+    InvalidId { kind: str, id: str }
+    BundleIo { path: str, message: str }
+    ZipError { message: str }
+    SyncedRegError { message: str }
+}
+
+@derive(Show)
+pub struct ModManifest {
+    pub id: str,
+    pub version: str,
+    pub sdk_semver: str,
+    pub abi_hash: str,
+    pub mc_version: str,
+    pub caps: Vec<str>,
+    pub dependencies: Vec<str>,
+    pub description: str,
+    pub authors: Vec<str>,
+}
+
+pub fn ModManifest.clone_deep(m: ModManifest) -> ModManifest {
+    ModManifest {
+        id: xb_api.own_str(m.id),
+        version: xb_api.own_str(m.version),
+        sdk_semver: xb_api.own_str(m.sdk_semver),
+        abi_hash: xb_api.own_str(m.abi_hash),
+        mc_version: xb_api.own_str(m.mc_version),
+        caps: xb_api.own_str_vec(m.caps.view_of()),
+        dependencies: xb_api.own_str_vec(m.dependencies.view_of()),
+        description: xb_api.own_str(m.description),
+        authors: xb_api.own_str_vec(m.authors.view_of()),
+    }
+}
+
+priv fn is_valid_mod_id_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn is_valid_mod_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_MOD_ID_LEN {
+        return false
+    }
+    for i in 0..id.len() {
+        if !is_valid_mod_id_byte(id.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_toml_comment(line: str) -> str {
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if in_double {
+            if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+            continue
+        }
+        if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+            continue
+        }
+        if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == '#' {
+            return xb_api.own_str(line[0..i])
+        }
+    }
+    xb_api.own_str(line)
+}
+
+priv fn decode_double_quoted(raw: str, mod_id: str, key: str) -> str fails { ModError } {
+    if raw.len() < 2u64 || raw.byte(0u64) != '"' || raw.byte(raw.len() - 1u64) != '"' {
+        fail .InvalidManifest {
+            mod_id: mod_id.clone(),
+            message: "expected double-quoted string for $key",
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 1u64
+    let end = raw.len() - 1u64
+    loop {
+        if i >= end {
+            break
+        }
+        let b = raw.byte(i)
+        if b == '\\' {
+            if i + 1u64 >= end {
+                fail .InvalidManifest {
+                    mod_id: mod_id.clone(),
+                    message: "unterminated escape sequence in $key",
+                }
+            }
+            let esc = raw.byte(i + 1u64)
+            if esc == '"' {
+                out.push_byte('"')
+            } else if esc == '\\' {
+                out.push_byte('\\')
+            } else if esc == 'n' {
+                out.push_byte('\n')
+            } else if esc == 'r' {
+                out.push_byte('\r')
+            } else if esc == 't' {
+                out.push_byte('\t')
+            } else {
+                fail .InvalidManifest {
+                    mod_id: mod_id.clone(),
+                    message: "unsupported escape sequence in $key",
+                }
+            }
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn parse_toml_string(raw: str, mod_id: str, key: str) -> str fails { ModError } {
+    let t = raw.trim()
+    if t.len() >= 2u64 && t.byte(0u64) == '"' {
+        decode_double_quoted(t, mod_id, key)?
+    } else if t.len() >= 2u64 && t.byte(0u64) == '\'' && t.byte(t.len() - 1u64) == '\'' {
+        xb_api.own_str(t[1u64..(t.len() - 1u64)])
+    } else {
+        fail .InvalidManifest {
+            mod_id: mod_id.clone(),
+            message: "expected quoted string for $key",
+        }
+    }
+}
+
+priv fn parse_toml_string_array(raw: str, mod_id: str, key: str) -> Vec<str> fails { ModError } {
+    let t = raw.trim()
+    if t.len() < 2u64 || t.byte(0u64) != '[' || t.byte(t.len() - 1u64) != ']' {
+        fail .InvalidManifest {
+            mod_id: mod_id.clone(),
+            message: "expected string array for $key",
+        }
+    }
+    let inner = t[1u64..(t.len() - 1u64)].trim()
+    let out: Vec<str> = []
+    if inner.is_empty() {
+        return out
+    }
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    let start: u64 = 0u64
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if in_double {
+            if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+            continue
+        }
+        if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+            continue
+        }
+        if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == ',' {
+            let elem = inner[start..i].trim()
+            if !elem.is_empty() {
+                out.push(parse_toml_string(elem, mod_id, key)?)
+            } else {
+                fail .InvalidManifest {
+                    mod_id: mod_id.clone(),
+                    message: "empty element in array $key",
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    if in_double || in_single {
+        fail .InvalidManifest {
+            mod_id: mod_id.clone(),
+            message: "unterminated string in array $key",
+        }
+    }
+    let tail = inner[start..inner.len()].trim()
+    if !tail.is_empty() {
+        out.push(parse_toml_string(tail, mod_id, key)?)
+    }
+    out
+}
+
+priv fn bracket_balance(s: str) -> i64 {
+    let depth: i64 = 0
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if in_double {
+            if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+            continue
+        }
+        if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+            continue
+        }
+        if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == '[' {
+            depth += 1
+        } else if b == ']' {
+            depth -= 1
+        }
+    }
+    depth
+}
+
+/// Parses a `mod.toml` manifest document.
+///
+/// Accepts optional `[mod]` header, `#` comments outside quotes, `key = "val"`,
+/// `key = 'val'`, and `key = ["a", "b"]` (including empty `[]` and multiline arrays).
+pub fn parse_mod_toml(raw: str) -> ModManifest fails { ModError } {
+    let m = ModManifest {
+        id: "",
+        version: "",
+        sdk_semver: "",
+        abi_hash: "",
+        mc_version: "",
+        caps: [],
+        dependencies: [],
+        description: "",
+        authors: [],
+    }
+    let in_mod_section = true
+    let lines = raw.lines()
+    let pending_key = ""
+    let pending_val = ""
+    let pending_depth: i64 = 0
+
+    for i in 0..lines.len() {
+        let cleaned = strip_toml_comment(lines[i]).trim()
+        if cleaned.is_empty() {
+            continue
+        }
+        if pending_depth > 0 {
+            let combined = "$pending_val $cleaned"
+            pending_depth = bracket_balance(combined)
+            if pending_depth < 0 {
+                fail .InvalidManifest {
+                    mod_id: m.id.clone(),
+                    message: "unbalanced brackets in $pending_key",
+                }
+            }
+            if pending_depth == 0 {
+                let arr = parse_toml_string_array(combined, m.id, pending_key)?
+                if pending_key == "caps" {
+                    m.caps = arr
+                } else if pending_key == "dependencies" {
+                    m.dependencies = arr
+                } else if pending_key == "authors" {
+                    m.authors = arr
+                }
+                pending_key = ""
+                pending_val = ""
+            } else {
+                pending_val = combined
+            }
+            continue
+        }
+        if cleaned.starts_with("[") {
+            if !cleaned.ends_with("]") {
+                fail .InvalidManifest {
+                    mod_id: m.id.clone(),
+                    message: "malformed section header: $cleaned",
+                }
+            }
+            let sec = cleaned[1u64..(cleaned.len() - 1u64)].trim()
+            in_mod_section = sec == "mod"
+            continue
+        }
+        if !in_mod_section {
+            continue
+        }
+        let eq_opt: Option<u64> = try {
+            .Some(cleaned.find("=")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        let .Some(eq_pos) = eq_opt else {
+            fail .InvalidManifest {
+                mod_id: m.id.clone(),
+                message: "expected key = value line: $cleaned",
+            }
+        }
+        let key = cleaned[0u64..eq_pos].trim()
+        let val = cleaned[(eq_pos + 1u64)..cleaned.len()].trim()
+        if key.is_empty() || val.is_empty() {
+            fail .InvalidManifest {
+                mod_id: m.id.clone(),
+                message: "empty key or value in line: $cleaned",
+            }
+        }
+        if key == "id" {
+            m.id = parse_toml_string(val, m.id, key)?
+        } else if key == "version" {
+            m.version = parse_toml_string(val, m.id, key)?
+        } else if key == "sdk_semver" {
+            m.sdk_semver = parse_toml_string(val, m.id, key)?
+        } else if key == "abi_hash" {
+            m.abi_hash = parse_toml_string(val, m.id, key)?
+        } else if key == "mc_version" {
+            m.mc_version = parse_toml_string(val, m.id, key)?
+        } else if key == "description" {
+            m.description = parse_toml_string(val, m.id, key)?
+        } else if key == "caps" || key == "dependencies" || key == "authors" {
+            let depth = bracket_balance(val)
+            if depth < 0 {
+                fail .InvalidManifest {
+                    mod_id: m.id.clone(),
+                    message: "unbalanced brackets in $key",
+                }
+            }
+            if depth > 0 {
+                pending_key = xb_api.own_str(key)
+                pending_val = xb_api.own_str(val)
+                pending_depth = depth
+            } else {
+                let arr = parse_toml_string_array(val, m.id, key)?
+                if key == "caps" {
+                    m.caps = arr
+                } else if key == "dependencies" {
+                    m.dependencies = arr
+                } else {
+                    m.authors = arr
+                }
+            }
+        }
+    }
+    if pending_depth != 0 {
+        fail .InvalidManifest {
+            mod_id: m.id.clone(),
+            message: "unterminated array for $pending_key",
+        }
+    }
+    m
+}
+
+/// Strictly validates a parsed `ModManifest` against the pure-Blood MC 26.4.1 modding invariants:
+/// - `id` matches `[a-z0-9_-]{1,64}`
+/// - non-empty `version` and `sdk_semver`
+/// - `mc_version == "26.4.1"`
+/// - `caps` is empty (pure-Blood `caps = []` sandbox invariant)
+/// - `abi_hash` matches `xb_api.ABI_SCHEMA_HASH`
+pub fn validate_mod_manifest(m: ModManifest) fails { ModError } {
+    if !is_valid_mod_id(m.id) {
+        fail .InvalidManifest {
+            mod_id: m.id.clone(),
+            message: "mod id must be 1..=64 chars matching [a-z0-9_-]",
+        }
+    }
+    if m.version.trim().is_empty() {
+        fail .InvalidManifest {
+            mod_id: m.id.clone(),
+            message: "version must not be empty",
+        }
+    }
+    if m.sdk_semver.trim().is_empty() {
+        fail .InvalidManifest {
+            mod_id: m.id.clone(),
+            message: "sdk_semver must not be empty",
+        }
+    }
+    if m.mc_version != REQUIRED_MC_VERSION {
+        fail .InvalidManifest {
+            mod_id: m.id.clone(),
+            message: "unsupported mc_version '${m.mc_version}', expected '$REQUIRED_MC_VERSION'",
+        }
+    }
+    if !m.caps.is_empty() {
+        fail .UnsupportedCaps {
+            mod_id: m.id.clone(),
+            cap: m.caps[0].clone(),
+        }
+    }
+    let expected_hex = xb_api.format_schema_hash_hex(xb_api.ABI_SCHEMA_HASH)
+    let parsed_opt = xb_api.parse_schema_hash_hex(m.abi_hash)
+    match parsed_opt {
+        .Some(parsed) => {
+            if parsed != xb_api.ABI_SCHEMA_HASH {
+                fail .AbiHashMismatch {
+                    mod_id: m.id.clone(),
+                    expected: expected_hex,
+                    actual: m.abi_hash.clone(),
+                }
+            }
+        },
+        .None => {
+            fail .AbiHashMismatch {
+                mod_id: m.id.clone(),
+                expected: expected_hex,
+                actual: m.abi_hash.clone(),
+            }
+        },
+    }
+}
+
+/// Deterministic Kahn's topological sort of `manifests` with lexicographical `id` tie-breaking.
+/// Returns indices into `manifests` in dependency-first load order.
+/// Rejects duplicate IDs, missing dependencies, and dependency cycles.
+pub fn resolve_load_order(manifests: [ModManifest]) -> Vec<u64> fails { ModError } {
+    let n = manifests.len()
+    let id_to_idx: Map<str, u64> = Map.new()
+    for i in 0..n {
+        let id = manifests[i].id
+        if id_to_idx.contains(id) {
+            fail .DuplicateId { kind: "mod", id: id.clone() }
+        }
+        id_to_idx.insert(id.clone(), i)
+    }
+
+    let indegree: Vec<u64> = Vec.with_capacity(n)
+    let dependents: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        indegree.push(0u64)
+        dependents.push([])
+    }
+
+    for i in 0..n {
+        let deps = manifests[i].dependencies.view_of()
+        let seen_dep: Set<str> = Set.new()
+        for j in 0..deps.len() {
+            let dep_id = deps[j]
+            if seen_dep.contains(dep_id) {
+                continue
+            }
+            seen_dep.insert(dep_id.clone())
+            let .Some(dep_idx) = id_to_idx.lookup(dep_id) else {
+                fail .MissingDependency {
+                    mod_id: manifests[i].id.clone(),
+                    dep: dep_id.clone(),
+                }
+            }
+            dependents[dep_idx].push(i)
+            indegree[i] = indegree[i] + 1u64
+        }
+    }
+
+    let ready: Vec<u64> = []
+    for i in 0..n {
+        if indegree[i] == 0u64 {
+            ready.push(i)
+        }
+    }
+
+    let order: Vec<u64> = Vec.with_capacity(n)
+    loop {
+        if ready.is_empty() {
+            break
+        }
+        // Pick lexicographically smallest ready mod id for deterministic load order.
+        let best_pos: u64 = 0u64
+        for k in 1..ready.len() {
+            if std.text.cmp(manifests[ready[k]].id, manifests[ready[best_pos]].id) == .Less {
+                best_pos = k
+            }
+        }
+        let chosen = ready[best_pos]
+        let last = ready.len() - 1u64
+        if best_pos != last {
+            ready[best_pos] = ready[last]
+        }
+        let _ = ready.pop() ?? 0u64
+        order.push(chosen)
+
+        let children = dependents[chosen].view_of()
+        for k in 0..children.len() {
+            let child = children[k]
+            indegree[child] = indegree[child] - 1u64
+            if indegree[child] == 0u64 {
+                ready.push(child)
+            }
+        }
+    }
+
+    if order.len() != n {
+        let stuck: Vec<str> = []
+        for i in 0..n {
+            if indegree[i] > 0u64 {
+                stuck.push(manifests[i].id.clone())
+            }
+        }
+        stuck.sort_by { a, b => std.text.cmp(a, b) }
+        fail .DependencyCycle { cycle: std.text.join(stuck, " -> ") }
+    }
+    order
+}

@@ -1,0 +1,948 @@
+/// Byte-exact MC 26.4 random sources (`RandomSupport`, `LegacyRandom`, `Xoroshiro128PlusPlus`,
+/// `XoroshiroRandom`, `PositionalRandomFactory`, `WorldgenRandom`).
+/// Pure package (`caps: []`). All wrapping/bit-exact arithmetic is annotated `@overflow(wrap)`.
+namespace xb_rng
+
+pub const FLOAT_MULTIPLIER: f32 = 5.9604645e-8f32
+pub const DOUBLE_MULTIPLIER: f64 = 1.1102230246251565e-16
+
+const LCG_MULT: u64 = 25214903917
+const LCG_ADD: u64 = 11
+const LCG_MASK: u64 = (1u64 << 48) - 1
+
+pub const GOLDEN_RATIO_64: i64 = -7046029254386353131
+pub const SILVER_RATIO_64: i64 = 7640891576956012809
+
+// ---------------------------------------------------------------------------
+// RandomSupport + MD5 (RFC 1321)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Seed128 {
+    pub lo: i64,
+    pub hi: i64,
+}
+
+pub fn Seed128.new(lo: i64, hi: i64) -> Seed128 {
+    Seed128 { lo, hi }
+}
+
+pub fn Seed128.xor(s: Seed128, lo: i64, hi: i64) -> Seed128 {
+    Seed128 { lo: s.lo ^ lo, hi: s.hi ^ hi }
+}
+
+pub fn Seed128.mixed(s: Seed128) -> Seed128 {
+    Seed128 {
+        lo: mix_stafford13(s.lo.cast_unsigned()).cast_signed(),
+        hi: mix_stafford13(s.hi.cast_unsigned()).cast_signed(),
+    }
+}
+
+/// `RandomSupport.mixStafford13`.
+@overflow(wrap)
+pub fn mix_stafford13(z: u64) -> u64 {
+    let x = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    let y = (x ^ (x >> 27)) * 0x94d049bb133111eb
+    y ^ (y >> 31)
+}
+
+/// `RandomSupport.upgradeSeedTo128bitUnmixed`.
+@overflow(wrap)
+pub fn upgrade_seed_to_128bit_unmixed(legacy_seed: i64) -> Seed128 {
+    let lo = legacy_seed ^ SILVER_RATIO_64
+    let hi = lo + GOLDEN_RATIO_64
+    Seed128 { lo, hi }
+}
+
+/// `RandomSupport.upgradeSeedTo128bit`.
+pub fn upgrade_seed_to_128bit(legacy_seed: i64) -> Seed128 {
+    upgrade_seed_to_128bit_unmixed(legacy_seed).mixed()
+}
+
+/// Java `String.hashCode` over UTF-16 code units.
+@overflow(wrap)
+pub fn java_string_hash(s: str) -> i32 {
+    let h: i32 = 0
+    for c in s.chars() {
+        if c <= 0xFFFFu32 {
+            h = h * 31 + c.cast_signed()
+        } else {
+            let v = c - 0x10000u32
+            let hi = (0xD800u32 + (v >> 10)).cast_signed()
+            let lo = (0xDC00u32 + (v & 0x3FFu32)).cast_signed()
+            h = h * 31 + hi
+            h = h * 31 + lo
+        }
+    }
+    h
+}
+
+/// `Mth.getSeed(x, y, z)`.
+@overflow(wrap)
+pub fn block_seed(x: i32, y: i32, z: i32) -> i64 {
+    let s = (x * 3129871).to_i64() ^ (z.to_i64() * 116129781) ^ y.to_i64()
+    let mixed = s * s * 42317861 + s * 11
+    mixed >> 16
+}
+
+priv fn md5_f(x: u32, y: u32, z: u32) -> u32 { (x & y) | ((x ^ 0xFFFFFFFFu32) & z) }
+
+priv fn md5_g(x: u32, y: u32, z: u32) -> u32 { (x & z) | (y & (z ^ 0xFFFFFFFFu32)) }
+
+priv fn md5_h(x: u32, y: u32, z: u32) -> u32 { x ^ y ^ z }
+
+priv fn md5_i(x: u32, y: u32, z: u32) -> u32 { y ^ (x | (z ^ 0xFFFFFFFFu32)) }
+
+priv fn md5_shift(i: u64) -> u32 {
+    let r = i >> 4
+    let c = i & 3
+    if r == 0 {
+        match c { 0 => 7u32, 1 => 12u32, 2 => 17u32, _ => 22u32 }
+    } else if r == 1 {
+        match c { 0 => 5u32, 1 => 9u32, 2 => 14u32, _ => 20u32 }
+    } else if r == 2 {
+        match c { 0 => 4u32, 1 => 11u32, 2 => 16u32, _ => 23u32 }
+    } else {
+        match c { 0 => 6u32, 1 => 10u32, 2 => 15u32, _ => 21u32 }
+    }
+}
+
+priv fn md5_k(i: u64) -> u32 {
+    let table = [
+        0xd76aa478u32, 0xe8c7b756u32, 0x242070dbu32, 0xc1bdceeeu32, 0xf57c0fafu32, 0x4787c62au32, 0xa8304613u32, 0xfd469501u32,
+        0x698098d8u32, 0x8b44f7afu32, 0xffff5bb1u32, 0x895cd7beu32, 0x6b901122u32, 0xfd987193u32, 0xa679438eu32, 0x49b40821u32,
+        0xf61e2562u32, 0xc040b340u32, 0x265e5a51u32, 0xe9b6c7aau32, 0xd62f105du32, 0x02441453u32, 0xd8a1e681u32, 0xe7d3fbc8u32,
+        0x21e1cde6u32, 0xc33707d6u32, 0xf4d50d87u32, 0x455a14edu32, 0xa9e3e905u32, 0xfcefa3f8u32, 0x676f02d9u32, 0x8d2a4c8au32,
+        0xfffa3942u32, 0x8771f681u32, 0x6d9d6122u32, 0xfde5380cu32, 0xa4beea44u32, 0x4bdecfa9u32, 0xf6bb4b60u32, 0xbebfbc70u32,
+        0x289b7ec6u32, 0xeaa127fau32, 0xd4ef3085u32, 0x04881d05u32, 0xd9d4d039u32, 0xe6db99e5u32, 0x1fa27cf8u32, 0xc4ac5665u32,
+        0xf4292244u32, 0x432aff97u32, 0xab9423a7u32, 0xfc93a039u32, 0x655b59c3u32, 0x8f0ccc92u32, 0xffeff47du32, 0x85845dd1u32,
+        0x6fa87e4fu32, 0xfe2ce6e0u32, 0xa3014314u32, 0x4e0811a1u32, 0xf7537e82u32, 0xbd3af235u32, 0x2ad7d2bbu32, 0xeb86d391u32,
+    ]
+    table[i]
+}
+
+priv fn read_u32_le(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+}
+
+priv fn push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_u32_le(v)
+}
+
+/// RFC 1321 MD5 digest (16 raw bytes) over `data`.
+@overflow(wrap)
+pub fn md5_bytes(data: [u8]) -> Vec<u8> {
+    let a0: u32 = 0x67452301u32
+    let b0: u32 = 0xefcdab89u32
+    let c0: u32 = 0x98badcfeu32
+    let d0: u32 = 0x10325476u32
+
+    let bit_len = data.len() * 8
+    let msg = std.bytes.Bytes.with_capacity(data.len() + 72)
+    msg.push_bytes(data)
+    msg.push_byte(0x80u8)
+    while (msg.len() & 63) != 56 {
+        msg.push_byte(0u8)
+    }
+    msg.push_u64_le(bit_len)
+
+    let view = msg.view_of()
+    let m = Vec.with_capacity<u32>(16)
+    for _ in 0..16 { m.push(0u32) }
+
+    let chunks = view.len() / 64
+    for ch in 0..chunks {
+        let base = ch * 64
+        for j in 0..16 {
+            m[j] = read_u32_le(view, base + j * 4)
+        }
+        let a = a0
+        let b = b0
+        let c = c0
+        let d = d0
+        for i in 0..64 {
+            let fv: u32 = 0u32
+            let gidx: u64 = 0
+            if i < 16 {
+                fv = md5_f(b, c, d)
+                gidx = i
+            } else if i < 32 {
+                fv = md5_g(b, c, d)
+                gidx = (5 * i + 1) & 15
+            } else if i < 48 {
+                fv = md5_h(b, c, d)
+                gidx = (3 * i + 5) & 15
+            } else {
+                fv = md5_i(b, c, d)
+                gidx = (7 * i) & 15
+            }
+            let sum = fv + a + md5_k(i) + m[gidx]
+            a = d
+            d = c
+            c = b
+            b = b + std.u32.rotate_left(sum, md5_shift(i))
+        }
+        a0 += a
+        b0 += b
+        c0 += c
+        d0 += d
+    }
+
+    let out = std.bytes.Bytes.with_capacity(16)
+    push_u32_le(mut out, a0)
+    push_u32_le(mut out, b0)
+    push_u32_le(mut out, c0)
+    push_u32_le(mut out, d0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_i64_be(data: [u8], at: u64) -> i64 {
+    let v = (data[at].to_u64() << 56)
+        | (data[at + 1].to_u64() << 48)
+        | (data[at + 2].to_u64() << 40)
+        | (data[at + 3].to_u64() << 32)
+        | (data[at + 4].to_u64() << 24)
+        | (data[at + 5].to_u64() << 16)
+        | (data[at + 6].to_u64() << 8)
+        | data[at + 7].to_u64()
+    v.cast_signed()
+}
+
+/// `RandomSupport.seedFromHashOf`: RFC 1321 MD5 of UTF-8 bytes interpreted as big-endian `(lo, hi)`.
+pub fn seed_from_hash_of(input: str) -> Seed128 {
+    let raw: [u8] = input
+    let digest = md5_bytes(raw)
+    let dv = digest.view_of()
+    Seed128 {
+        lo: read_i64_be(dv, 0),
+        hi: read_i64_be(dv, 8),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MarsagliaPolarGaussian
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show)
+pub struct Gaussian {
+    pub next_next: f64,
+    pub have_next: bool,
+}
+
+pub fn Gaussian.new() -> Gaussian {
+    Gaussian { next_next: 0.0, have_next: false }
+}
+
+pub fn Gaussian.reset(mut g: Gaussian) {
+    g.have_next = false
+}
+
+/// Exact FDLIBM `e_log` (IEEE-754 double-precision natural logarithm, 0-ULP match to
+/// Java `StrictMath.log` and `libm::log`, pure Blood with `caps: []` and zero allocations).
+@overflow(wrap)
+pub fn strict_ln(input: f64) -> f64 {
+    let ln2_hi = std.f64.from_bits(0x3fe62e42fee00000u64)
+    let ln2_lo = std.f64.from_bits(0x3dea39ef35793c76u64)
+    let two54 = std.f64.from_bits(0x4350000000000000u64)
+    let lg1 = std.f64.from_bits(0x3fe5555555555593u64)
+    let lg2 = std.f64.from_bits(0x3fd999999997fa04u64)
+    let lg3 = std.f64.from_bits(0x3fd2492494229359u64)
+    let lg4 = std.f64.from_bits(0x3fcc71c51d8e78afu64)
+    let lg5 = std.f64.from_bits(0x3fc7466496cb03deu64)
+    let lg6 = std.f64.from_bits(0x3fc39a09d078c69fu64)
+    let lg7 = std.f64.from_bits(0x3fc2f112df3e5244u64)
+    let third = std.f64.from_bits(0x3fd5555555555555u64)
+
+    let x = input
+    let bits = x.to_bits()
+    let hx: i32 = (bits >> 32).to_u32().cast_signed()
+    let lx: u32 = bits.to_u32()
+    let k: i32 = 0
+
+    if hx < 0x00100000 {
+        if ((hx & 0x7fffffff).cast_unsigned() | lx) == 0u32 {
+            // log(+-0) = -inf
+            return std.f64.from_bits(0xfff0000000000000u64)
+        }
+        if hx < 0 {
+            // log(neg) = NaN
+            return std.f64.from_bits(0x7ff8000000000000u64)
+        }
+        // subnormal: scale up by 2^54
+        k -= 54
+        x = x * two54
+        let sbits = x.to_bits()
+        hx = (sbits >> 32).to_u32().cast_signed()
+        lx = sbits.to_u32()
+    }
+    if hx >= 0x7ff00000 {
+        return x + x
+    }
+    k += (hx >> 20) - 1023
+    hx = hx & 0x000fffff
+    let i = (hx + 0x95f64) & 0x100000
+    let norm_hi = (hx | (i ^ 0x3ff00000)).cast_unsigned().to_u64()
+    let x_norm = std.f64.from_bits((norm_hi << 32) | lx.to_u64())
+    k += i >> 20
+    let f = x_norm - 1.0
+    if (0x000fffff & (2 + hx)) < 3 {
+        if f == 0.0 {
+            if k == 0 {
+                return 0.0
+            }
+            let dk = k.to_f64()
+            return dk * ln2_hi + dk * ln2_lo
+        }
+        let r = f * f * (0.5 - third * f)
+        if k == 0 {
+            return f - r
+        }
+        let dk = k.to_f64()
+        return dk * ln2_hi - ((r - dk * ln2_lo) - f)
+    }
+    let s = f / (2.0 + f)
+    let dk = k.to_f64()
+    let z = s * s
+    let i2 = hx - 0x6147a
+    let w = z * z
+    let j = 0x6b851 - hx
+    let t1 = w * (lg2 + w * (lg4 + w * lg6))
+    let t2 = z * (lg1 + w * (lg3 + w * (lg5 + w * lg7)))
+    let i3 = i2 | j
+    let r = t2 + t1
+    if i3 > 0 {
+        let hfsq = 0.5 * f * f
+        if k == 0 {
+            return f - (hfsq - s * (hfsq + r))
+        }
+        dk * ln2_hi - ((hfsq - (s * (hfsq + r) + dk * ln2_lo)) - f)
+    } else {
+        if k == 0 {
+            return f - s * (f - r)
+        }
+        dk * ln2_hi - ((s * (f - r) - dk * ln2_lo) - f)
+    }
+}
+
+priv fn gaussian_try_step(mut g: Gaussian, x: f64, y: f64) -> Option<f64> {
+    let r2 = x * x + y * y
+    if r2 >= 1.0 || r2 == 0.0 {
+        return .None
+    }
+    let mult = (-2.0 * strict_ln(r2) / r2).sqrt()
+    g.next_next = y * mult
+    g.have_next = true
+    .Some(x * mult)
+}
+
+// ---------------------------------------------------------------------------
+// LegacyRandom (48-bit Java LCG)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show)
+pub struct LegacyRandom {
+    pub seed: u64,
+    pub gaussian: Gaussian,
+}
+
+pub fn LegacyRandom.new(seed: i64) -> LegacyRandom {
+    let r = LegacyRandom { seed: 0, gaussian: Gaussian.new() }
+    r.set_seed(seed)
+    r
+}
+
+pub fn LegacyRandom.set_seed(mut r: LegacyRandom, seed: i64) {
+    r.seed = (seed.cast_unsigned() ^ LCG_MULT) & LCG_MASK
+    r.gaussian.reset()
+}
+
+@overflow(wrap)
+pub fn LegacyRandom.next(mut r: LegacyRandom, bits: u32) -> i32 {
+    r.seed = (r.seed * LCG_MULT + LCG_ADD) & LCG_MASK
+    (r.seed >> (48u32 - bits).to_u64()).to_u32().cast_signed()
+}
+
+pub fn LegacyRandom.next_int(mut r: LegacyRandom) -> i32 {
+    r.next(32u32)
+}
+
+@overflow(wrap)
+pub fn LegacyRandom.next_int_bounded(mut r: LegacyRandom, bound: i32) -> i32 {
+    if bound <= 0 {
+        return 0
+    }
+    if (bound & (bound - 1)) == 0 {
+        return ((bound.to_i64() * r.next(31u32).to_i64()) >> 31).to_i32()
+    }
+    loop () {
+        let sample = r.next(31u32)
+        let modulo = sample % bound
+        if (sample - modulo + (bound - 1)) >= 0 {
+            break modulo
+        }
+        continue()
+    }
+}
+
+@overflow(wrap)
+pub fn LegacyRandom.next_long(mut r: LegacyRandom) -> i64 {
+    let hi = r.next(32u32).to_i64()
+    let lo = r.next(32u32).to_i64()
+    (hi << 32) + lo
+}
+
+pub fn LegacyRandom.next_bool(mut r: LegacyRandom) -> bool {
+    r.next(1u32) != 0
+}
+
+pub fn LegacyRandom.next_float(mut r: LegacyRandom) -> f32 {
+    r.next(24u32).to_f32() * FLOAT_MULTIPLIER
+}
+
+@overflow(wrap)
+pub fn LegacyRandom.next_double(mut r: LegacyRandom) -> f64 {
+    let hi = r.next(26u32).to_i64()
+    let lo = r.next(27u32).to_i64()
+    ((hi << 27) + lo).to_f64() * DOUBLE_MULTIPLIER
+}
+
+pub fn LegacyRandom.next_gaussian(mut r: LegacyRandom) -> f64 {
+    if r.gaussian.have_next {
+        r.gaussian.have_next = false
+        return r.gaussian.next_next
+    }
+    loop () {
+        let x = 2.0 * r.next_double() - 1.0
+        let y = 2.0 * r.next_double() - 1.0
+        if gaussian_try_step(mut r.gaussian, x, y) is .Some(v) {
+            break v
+        }
+        continue()
+    }
+}
+
+pub fn LegacyRandom.consume_count(mut r: LegacyRandom, rounds: i32) {
+    for _ in 0..rounds {
+        let _ = r.next_int()
+    }
+}
+
+pub fn LegacyRandom.fork(mut r: LegacyRandom) -> LegacyRandom {
+    LegacyRandom.new(r.next_long())
+}
+
+pub fn LegacyRandom.fork_positional(mut r: LegacyRandom) -> PositionalRandomFactory {
+    PositionalRandomFactory.Legacy { seed: r.next_long() }
+}
+
+// ---------------------------------------------------------------------------
+// Xoroshiro128PlusPlus & XoroshiroRandom
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Xoroshiro128PlusPlus {
+    pub seed_lo: i64,
+    pub seed_hi: i64,
+}
+
+pub fn Xoroshiro128PlusPlus.new(seed_lo: i64, seed_hi: i64) -> Xoroshiro128PlusPlus {
+    if (seed_lo | seed_hi) == 0 {
+        Xoroshiro128PlusPlus { seed_lo: GOLDEN_RATIO_64, seed_hi: SILVER_RATIO_64 }
+    } else {
+        Xoroshiro128PlusPlus { seed_lo, seed_hi }
+    }
+}
+
+pub fn Xoroshiro128PlusPlus.from_seed128(seed: Seed128) -> Xoroshiro128PlusPlus {
+    Xoroshiro128PlusPlus.new(seed.lo, seed.hi)
+}
+
+@overflow(wrap)
+pub fn Xoroshiro128PlusPlus.next_long(mut x: Xoroshiro128PlusPlus) -> i64 {
+    let s0 = x.seed_lo.cast_unsigned()
+    let s1 = x.seed_hi.cast_unsigned()
+    let result = std.u64.rotate_left(s0 + s1, 17) + s0
+    let t = s1 ^ s0
+    x.seed_lo = (std.u64.rotate_left(s0, 49) ^ t ^ (t << 21)).cast_signed()
+    x.seed_hi = std.u64.rotate_left(t, 28).cast_signed()
+    result.cast_signed()
+}
+
+@derive(Copy, Show)
+pub struct XoroshiroRandom {
+    pub rng: Xoroshiro128PlusPlus,
+    pub gaussian: Gaussian,
+}
+
+pub fn XoroshiroRandom.new(seed: i64) -> XoroshiroRandom {
+    XoroshiroRandom.from_seed128(upgrade_seed_to_128bit(seed))
+}
+
+pub fn XoroshiroRandom.from_seed128(seed: Seed128) -> XoroshiroRandom {
+    XoroshiroRandom {
+        rng: Xoroshiro128PlusPlus.from_seed128(seed),
+        gaussian: Gaussian.new(),
+    }
+}
+
+pub fn XoroshiroRandom.from_lo_hi(seed_lo: i64, seed_hi: i64) -> XoroshiroRandom {
+    XoroshiroRandom {
+        rng: Xoroshiro128PlusPlus.new(seed_lo, seed_hi),
+        gaussian: Gaussian.new(),
+    }
+}
+
+pub fn XoroshiroRandom.set_seed(mut r: XoroshiroRandom, seed: i64) {
+    r.rng = Xoroshiro128PlusPlus.from_seed128(upgrade_seed_to_128bit(seed))
+    r.gaussian.reset()
+}
+
+pub fn XoroshiroRandom.next_bits(mut r: XoroshiroRandom, bits: u32) -> u64 {
+    if bits == 0u32 {
+        return 0u64
+    }
+    let raw = r.rng.next_long().cast_unsigned()
+    if bits >= 64u32 {
+        return raw
+    }
+    raw >> (64u32 - bits).to_u64()
+}
+
+pub fn XoroshiroRandom.next_long(mut r: XoroshiroRandom) -> i64 {
+    r.rng.next_long()
+}
+
+pub fn XoroshiroRandom.next_int(mut r: XoroshiroRandom) -> i32 {
+    r.rng.next_long().cast_unsigned().to_u32().cast_signed()
+}
+
+/// Lemire-method `nextInt(bound)` matching MC `XoroshiroRandomSource`.
+@overflow(wrap)
+pub fn XoroshiroRandom.next_int_bounded(mut r: XoroshiroRandom, bound: i32) -> i32 {
+    if bound <= 0 {
+        return 0
+    }
+    let bound_u = bound.cast_unsigned().to_u64()
+    let rb = r.next_int().cast_unsigned().to_u64()
+    let mult = rb * bound_u
+    let frac = mult & 0xFFFFFFFF
+    if frac < bound_u {
+        let neg_bound = (0u32 - bound.cast_unsigned()) % bound.cast_unsigned()
+        let unbiased = neg_bound.to_u64()
+        while frac < unbiased {
+            rb = r.next_int().cast_unsigned().to_u64()
+            mult = rb * bound_u
+            frac = mult & 0xFFFFFFFF
+        }
+    }
+    (mult >> 32).to_u32().cast_signed()
+}
+
+pub fn XoroshiroRandom.next_bool(mut r: XoroshiroRandom) -> bool {
+    (r.rng.next_long() & 1) != 0
+}
+
+pub fn XoroshiroRandom.next_float(mut r: XoroshiroRandom) -> f32 {
+    r.next_bits(24u32).to_f32() * FLOAT_MULTIPLIER
+}
+
+pub fn XoroshiroRandom.next_double(mut r: XoroshiroRandom) -> f64 {
+    r.next_bits(53u32).to_f64() * DOUBLE_MULTIPLIER
+}
+
+pub fn XoroshiroRandom.next_gaussian(mut r: XoroshiroRandom) -> f64 {
+    if r.gaussian.have_next {
+        r.gaussian.have_next = false
+        return r.gaussian.next_next
+    }
+    loop () {
+        let x = 2.0 * r.next_double() - 1.0
+        let y = 2.0 * r.next_double() - 1.0
+        if gaussian_try_step(mut r.gaussian, x, y) is .Some(v) {
+            break v
+        }
+        continue()
+    }
+}
+
+pub fn XoroshiroRandom.consume_count(mut r: XoroshiroRandom, rounds: i32) {
+    for _ in 0..rounds {
+        let _ = r.next_long()
+    }
+}
+
+pub fn XoroshiroRandom.fork(mut r: XoroshiroRandom) -> XoroshiroRandom {
+    let lo = r.rng.next_long()
+    let hi = r.rng.next_long()
+    XoroshiroRandom.from_lo_hi(lo, hi)
+}
+
+pub fn XoroshiroRandom.fork_positional(mut r: XoroshiroRandom) -> PositionalRandomFactory {
+    let lo = r.rng.next_long()
+    let hi = r.rng.next_long()
+    PositionalRandomFactory.Xoroshiro { seed_lo: lo, seed_hi: hi }
+}
+
+// ---------------------------------------------------------------------------
+// RandomSource & PositionalRandomFactory
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show)
+pub enum RandomSource {
+    Legacy(LegacyRandom)
+    Xoroshiro(XoroshiroRandom)
+}
+
+pub fn RandomSource.legacy(seed: i64) -> RandomSource {
+    RandomSource.Legacy(LegacyRandom.new(seed))
+}
+
+pub fn RandomSource.xoroshiro(seed: i64) -> RandomSource {
+    RandomSource.Xoroshiro(XoroshiroRandom.new(seed))
+}
+
+pub fn RandomSource.set_seed(mut s: RandomSource, seed: i64) {
+    match s {
+        .Legacy(r) => {
+            let local = r
+            local.set_seed(seed)
+            s = RandomSource.Legacy(local)
+        },
+        .Xoroshiro(r) => {
+            let local = r
+            local.set_seed(seed)
+            s = RandomSource.Xoroshiro(local)
+        },
+    }
+}
+
+pub fn RandomSource.next_bits(mut s: RandomSource, bits: u32) -> i32 {
+    match s {
+        .Legacy(r) => {
+            let local = r
+            let v = local.next(bits)
+            s = RandomSource.Legacy(local)
+            v
+        },
+        .Xoroshiro(r) => {
+            let local = r
+            let v = local.next_bits(bits).to_u32().cast_signed()
+            s = RandomSource.Xoroshiro(local)
+            v
+        },
+    }
+}
+
+pub fn RandomSource.next_int(mut s: RandomSource) -> i32 {
+    match s {
+        .Legacy(r) => {
+            let local = r
+            let v = local.next_int()
+            s = RandomSource.Legacy(local)
+            v
+        },
+        .Xoroshiro(r) => {
+            let local = r
+            let v = local.next_int()
+            s = RandomSource.Xoroshiro(local)
+            v
+        },
+    }
+}
+
+pub fn RandomSource.next_int_bounded(mut s: RandomSource, bound: i32) -> i32 {
+    match s {
+        .Legacy(r) => {
+            let local = r
+            let v = local.next_int_bounded(bound)
+            s = RandomSource.Legacy(local)
+            v
+        },
+        .Xoroshiro(r) => {
+            let local = r
+            let v = local.next_int_bounded(bound)
+            s = RandomSource.Xoroshiro(local)
+            v
+        },
+    }
+}
+
+pub fn RandomSource.next_long(mut s: RandomSource) -> i64 {
+    match s {
+        .Legacy(r) => {
+            let local = r
+            let v = local.next_long()
+            s = RandomSource.Legacy(local)
+            v
+        },
+        .Xoroshiro(r) => {
+            let local = r
+            let v = local.next_long()
+            s = RandomSource.Xoroshiro(local)
+            v
+        },
+    }
+}
+
+pub fn RandomSource.next_bool(mut s: RandomSource) -> bool {
+    match s {
+        .Legacy(r) => {
+            let local = r
+            let v = local.next_bool()
+            s = RandomSource.Legacy(local)
+            v
+        },
+        .Xoroshiro(r) => {
+            let local = r
+            let v = local.next_bool()
+            s = RandomSource.Xoroshiro(local)
+            v
+        },
+    }
+}
+
+pub fn RandomSource.next_float(mut s: RandomSource) -> f32 {
+    match s {
+        .Legacy(r) => {
+            let local = r
+            let v = local.next_float()
+            s = RandomSource.Legacy(local)
+            v
+        },
+        .Xoroshiro(r) => {
+            let local = r
+            let v = local.next_float()
+            s = RandomSource.Xoroshiro(local)
+            v
+        },
+    }
+}
+
+pub fn RandomSource.next_double(mut s: RandomSource) -> f64 {
+    match s {
+        .Legacy(r) => {
+            let local = r
+            let v = local.next_double()
+            s = RandomSource.Legacy(local)
+            v
+        },
+        .Xoroshiro(r) => {
+            let local = r
+            let v = local.next_double()
+            s = RandomSource.Xoroshiro(local)
+            v
+        },
+    }
+}
+
+pub fn RandomSource.next_gaussian(mut s: RandomSource) -> f64 {
+    match s {
+        .Legacy(r) => {
+            let local = r
+            let v = local.next_gaussian()
+            s = RandomSource.Legacy(local)
+            v
+        },
+        .Xoroshiro(r) => {
+            let local = r
+            let v = local.next_gaussian()
+            s = RandomSource.Xoroshiro(local)
+            v
+        },
+    }
+}
+
+pub fn RandomSource.fork(mut s: RandomSource) -> RandomSource {
+    match s {
+        .Legacy(r) => {
+            let local = r
+            let child = local.fork()
+            s = RandomSource.Legacy(local)
+            RandomSource.Legacy(child)
+        },
+        .Xoroshiro(r) => {
+            let local = r
+            let child = local.fork()
+            s = RandomSource.Xoroshiro(local)
+            RandomSource.Xoroshiro(child)
+        },
+    }
+}
+
+pub fn RandomSource.fork_positional(mut s: RandomSource) -> PositionalRandomFactory {
+    match s {
+        .Legacy(r) => {
+            let local = r
+            let f = local.fork_positional()
+            s = RandomSource.Legacy(local)
+            f
+        },
+        .Xoroshiro(r) => {
+            let local = r
+            let f = local.fork_positional()
+            s = RandomSource.Xoroshiro(local)
+            f
+        },
+    }
+}
+
+@derive(Copy, Show)
+pub enum PositionalRandomFactory {
+    Legacy { seed: i64 }
+    Xoroshiro { seed_lo: i64, seed_hi: i64 }
+}
+
+pub fn PositionalRandomFactory.at(f: PositionalRandomFactory, x: i32, y: i32, z: i32) -> RandomSource {
+    let pos = block_seed(x, y, z)
+    match f {
+        .Legacy { seed } => RandomSource.Legacy(LegacyRandom.new(pos ^ seed)),
+        .Xoroshiro { seed_lo, seed_hi } => {
+            RandomSource.Xoroshiro(XoroshiroRandom.from_lo_hi(pos ^ seed_lo, seed_hi))
+        },
+    }
+}
+
+pub fn PositionalRandomFactory.from_hash_of(f: PositionalRandomFactory, name: str) -> RandomSource {
+    match f {
+        .Legacy { seed } => {
+            let h = java_string_hash(name).to_i64()
+            RandomSource.Legacy(LegacyRandom.new(h ^ seed))
+        },
+        .Xoroshiro { seed_lo, seed_hi } => {
+            let hashed = seed_from_hash_of(name)
+            RandomSource.Xoroshiro(XoroshiroRandom.from_seed128(hashed.xor(seed_lo, seed_hi)))
+        },
+    }
+}
+
+pub fn PositionalRandomFactory.from_seed(f: PositionalRandomFactory, seed: i64) -> RandomSource {
+    match f {
+        .Legacy { .. } => RandomSource.Legacy(LegacyRandom.new(seed)),
+        .Xoroshiro { seed_lo, seed_hi } => {
+            RandomSource.Xoroshiro(XoroshiroRandom.from_lo_hi(seed ^ seed_lo, seed ^ seed_hi))
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WorldgenRandom
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show)
+pub struct WorldgenRandom {
+    pub inner: RandomSource,
+    pub count: i32,
+}
+
+pub fn WorldgenRandom.new(inner: RandomSource) -> WorldgenRandom {
+    WorldgenRandom { inner, count: 0 }
+}
+
+pub fn WorldgenRandom.set_seed(mut w: WorldgenRandom, seed: i64) {
+    w.inner.set_seed(seed)
+}
+
+@overflow(wrap)
+pub fn WorldgenRandom.next(mut w: WorldgenRandom, bits: u32) -> i32 {
+    w.count += 1
+    w.inner.next_bits(bits)
+}
+
+pub fn WorldgenRandom.next_int(mut w: WorldgenRandom) -> i32 {
+    w.next(32u32)
+}
+
+@overflow(wrap)
+pub fn WorldgenRandom.next_int_bounded(mut w: WorldgenRandom, bound: i32) -> i32 {
+    if bound <= 0 {
+        return 0
+    }
+    if (bound & (bound - 1)) == 0 {
+        return ((bound.to_i64() * w.next(31u32).to_i64()) >> 31).to_i32()
+    }
+    loop () {
+        let sample = w.next(31u32)
+        let modulo = sample % bound
+        if (sample - modulo + (bound - 1)) >= 0 {
+            break modulo
+        }
+        continue()
+    }
+}
+
+@overflow(wrap)
+pub fn WorldgenRandom.next_long(mut w: WorldgenRandom) -> i64 {
+    let hi = w.next(32u32).to_i64()
+    let lo = w.next(32u32).to_i64()
+    (hi << 32) + lo
+}
+
+pub fn WorldgenRandom.next_bool(mut w: WorldgenRandom) -> bool {
+    w.next(1u32) != 0
+}
+
+pub fn WorldgenRandom.next_float(mut w: WorldgenRandom) -> f32 {
+    w.next(24u32).to_f32() * FLOAT_MULTIPLIER
+}
+
+@overflow(wrap)
+pub fn WorldgenRandom.next_double(mut w: WorldgenRandom) -> f64 {
+    let hi = w.next(26u32).to_i64()
+    let lo = w.next(27u32).to_i64()
+    ((hi << 27) + lo).to_f64() * DOUBLE_MULTIPLIER
+}
+
+@overflow(wrap)
+pub fn WorldgenRandom.set_decoration_seed(
+    mut w: WorldgenRandom,
+    seed: i64,
+    chunk_x: i32,
+    chunk_z: i32,
+) -> i64 {
+    w.set_seed(seed)
+    let x_scale = w.next_long() | 1
+    let z_scale = w.next_long() | 1
+    let result = (chunk_x.to_i64() * x_scale + chunk_z.to_i64() * z_scale) ^ seed
+    w.set_seed(result)
+    result
+}
+
+@overflow(wrap)
+pub fn WorldgenRandom.set_feature_seed(
+    mut w: WorldgenRandom,
+    seed: i64,
+    index: i32,
+    step: i32,
+) {
+    let result = seed + index.to_i64() + 10000i64 * step.to_i64()
+    w.set_seed(result)
+}
+
+@overflow(wrap)
+pub fn WorldgenRandom.set_large_feature_seed(
+    mut w: WorldgenRandom,
+    seed: i64,
+    chunk_x: i32,
+    chunk_z: i32,
+) {
+    w.set_seed(seed)
+    let x_scale = w.next_long()
+    let z_scale = w.next_long()
+    let result = (chunk_x.to_i64() * x_scale) ^ (chunk_z.to_i64() * z_scale) ^ seed
+    w.set_seed(result)
+}
+
+@overflow(wrap)
+pub fn WorldgenRandom.set_large_feature_with_salt(
+    mut w: WorldgenRandom,
+    seed: i64,
+    x: i32,
+    z: i32,
+    salt: i32,
+) {
+    let result = x.to_i64() * 341873128712 + z.to_i64() * 132897987541 + seed + salt.to_i64()
+    w.set_seed(result)
+}

@@ -1,0 +1,277 @@
+/// Minecraft 26.4 (protocol 778) VarInt21 frame codec and threshold zlib compression.
+namespace xb_proto
+
+pub const PROTOCOL_VERSION: i32 = 778
+pub const MAX_PACKET_BYTES: u64 = 2_097_152
+pub const MAX_FRAME_LEN: u64 = 2_097_151
+pub const MAX_UNCOMPRESSED_BYTES: u64 = 8_388_608
+pub const DEFAULT_WIRE_ZLIB_LEVEL: u8 = 2
+
+@derive(Copy, Eq, Show)
+pub struct UnframedPacket {
+    pub packet_id: i32,
+    pub payload_start: u64,
+    pub payload_len: u64,
+    pub bytes_consumed: u64,
+    /// When `false`, payload slice is in the caller's input `buf` (zero-copy).
+    /// When `true`, payload slice is in the caller's `raw_out` buffer.
+    pub in_raw_out: bool,
+}
+
+/// Convenience helper returning the payload slice from the matching buffer.
+pub fn UnframedPacket.payload_view(p: UnframedPacket, buf: [u8], raw_out: [u8]) -> [u8] {
+    if p.in_raw_out {
+        raw_out[p.payload_start..(p.payload_start + p.payload_len)]
+    } else {
+        buf[p.payload_start..(p.payload_start + p.payload_len)]
+    }
+}
+
+/// Frames a packet using caller-supplied reusable compression buffers (zero allocations
+/// on the uncompressed / below-threshold hot paths, and warm-reusable on compressed paths).
+pub fn frame_packet_with_bufs(
+    packet_id: i32,
+    payload: [u8],
+    compression_threshold: i32,
+    zlib_level: u8,
+    mut scratch: std.compress.deflate.CompressScratch,
+    mut raw_tmp: Vec<u8>,
+    mut comp_tmp: Vec<u8>,
+    mut out: std.bytes.Bytes,
+) fails { ProtoError } {
+    let id_len = varint_size(packet_id)
+    let raw_len = id_len + payload.len()
+
+    if compression_threshold < 0 {
+        if raw_len >= MAX_PACKET_BYTES {
+            fail .PacketTooLarge
+        }
+        xb_compat.encode_varint(raw_len.to_u32(), mut out)
+        xb_compat.encode_varint(packet_id.cast_unsigned(), mut out)
+        out.push_bytes(payload)
+        return
+    }
+
+    let threshold = compression_threshold.to_u64()
+    if raw_len < threshold {
+        let frame_len = 1 + raw_len
+        if frame_len >= MAX_PACKET_BYTES {
+            fail .PacketTooLarge
+        }
+        xb_compat.encode_varint(frame_len.to_u32(), mut out)
+        out.push_byte(0)
+        xb_compat.encode_varint(packet_id.cast_unsigned(), mut out)
+        out.push_bytes(payload)
+        return
+    }
+
+    if raw_len > MAX_UNCOMPRESSED_BYTES {
+        fail .PacketTooLarge
+    }
+
+    raw_tmp.clear()
+    let raw_bytes = std.bytes.Bytes.from_vec(std.mem.take(mut raw_tmp))
+    xb_compat.encode_varint(packet_id.cast_unsigned(), mut raw_bytes)
+    raw_bytes.push_bytes(payload)
+    raw_tmp = std.bytes.Bytes.into_vec(move raw_bytes)
+
+    comp_tmp.clear()
+    let level = if zlib_level > 9 { 9u8 } else { zlib_level }
+    let comp_len = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+        raw_tmp.view_of(),
+        level,
+        mut scratch,
+        mut comp_tmp,
+    )
+    let data_len_size = varint_size(raw_len.to_i32())
+    let frame_len = data_len_size + comp_len
+    if frame_len >= MAX_PACKET_BYTES {
+        fail .PacketTooLarge
+    }
+    xb_compat.encode_varint(frame_len.to_u32(), mut out)
+    xb_compat.encode_varint(raw_len.to_u32(), mut out)
+    out.push_bytes(comp_tmp.view_of())
+}
+
+/// Frames a packet (`VarInt len | [VarInt dataLen] | VarInt id | payload`).
+///
+/// Uncompressed (`compression_threshold < 0`) and below-threshold frames never touch
+/// the compression scratch buffers and perform zero heap allocations when `out` has capacity.
+pub fn frame_packet(
+    packet_id: i32,
+    payload: [u8],
+    compression_threshold: i32,
+    mut scratch: std.compress.deflate.CompressScratch,
+    mut out: std.bytes.Bytes,
+) fails { ProtoError } {
+    let id_len = varint_size(packet_id)
+    let raw_len = id_len + payload.len()
+
+    if compression_threshold < 0 {
+        if raw_len >= MAX_PACKET_BYTES {
+            fail .PacketTooLarge
+        }
+        xb_compat.encode_varint(raw_len.to_u32(), mut out)
+        xb_compat.encode_varint(packet_id.cast_unsigned(), mut out)
+        out.push_bytes(payload)
+        return
+    }
+
+    let threshold = compression_threshold.to_u64()
+    if raw_len < threshold {
+        let frame_len = 1 + raw_len
+        if frame_len >= MAX_PACKET_BYTES {
+            fail .PacketTooLarge
+        }
+        xb_compat.encode_varint(frame_len.to_u32(), mut out)
+        out.push_byte(0)
+        xb_compat.encode_varint(packet_id.cast_unsigned(), mut out)
+        out.push_bytes(payload)
+        return
+    }
+
+    if raw_len > MAX_UNCOMPRESSED_BYTES {
+        fail .PacketTooLarge
+    }
+
+    let raw_bytes = std.bytes.Bytes.with_capacity(raw_len)
+    xb_compat.encode_varint(packet_id.cast_unsigned(), mut raw_bytes)
+    raw_bytes.push_bytes(payload)
+    let comp_tmp: Vec<u8> = Vec.with_capacity(raw_len + 64)
+    let comp_len = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+        raw_bytes.view_of(),
+        DEFAULT_WIRE_ZLIB_LEVEL,
+        mut scratch,
+        mut comp_tmp,
+    )
+    let data_len_size = varint_size(raw_len.to_i32())
+    let frame_len = data_len_size + comp_len
+    if frame_len >= MAX_PACKET_BYTES {
+        fail .PacketTooLarge
+    }
+    xb_compat.encode_varint(frame_len.to_u32(), mut out)
+    xb_compat.encode_varint(raw_len.to_u32(), mut out)
+    out.push_bytes(comp_tmp.view_of())
+}
+
+/// Peeks a VarInt21 frame-length prefix (at most 3 bytes).
+/// Returns `.None` if incomplete, fails `.VarIntTooLong` if wider than 3 bytes,
+/// or `.PacketTooLarge` if `>= MAX_PACKET_BYTES`.
+priv fn peek_frame_len(buf: [u8], at: u64) -> Option<(u64, u64)> fails { ProtoError } {
+    loop (i: u64 = 0, shift: u32 = 0, acc: u32 = 0) {
+        if i >= 3 {
+            fail .VarIntTooLong
+        }
+        let pos = at + i
+        if pos >= buf.len() {
+            break .None
+        }
+        let b = buf[pos]
+        let next_acc = acc | ((b & 0x7F).to_u32() << shift)
+        if (b & 0x80) == 0 {
+            let len = next_acc.to_u64()
+            if len >= MAX_PACKET_BYTES {
+                fail .PacketTooLarge
+            }
+            break .Some((len, pos + 1))
+        }
+        continue(i + 1, shift + 7, next_acc)
+    }
+}
+
+/// Unframes one MC 26.4 packet starting at `buf[at..]`.
+///
+/// Returns `.None` if the frame is incomplete. On success:
+/// - Uncompressed or below-threshold frames set `in_raw_out = false` and point straight
+///   into `buf` (zero-copy, zero heap allocations).
+/// - Compressed frames inflate into `raw_out` (cleared first) and set `in_raw_out = true`.
+pub fn unframe_packet(
+    buf: [u8],
+    at: u64,
+    compression_threshold: i32,
+    mut scratch: std.compress.deflate.InflateScratch,
+    mut raw_out: Vec<u8>,
+) -> Option<UnframedPacket> fails { ProtoError } {
+    if at >= buf.len() {
+        return .None
+    }
+    let .Some((frame_len, body_start)) = peek_frame_len(buf, at)? else {
+        return .None
+    }
+    if buf.len() - body_start < frame_len {
+        return .None
+    }
+    let body_end = body_start + frame_len
+    let consumed = body_end - at
+
+    if compression_threshold < 0 {
+        let dec = xb_compat.decode_varint(buf[0..body_end], body_start) catch {
+            xb_compat.VarIntError.Incomplete => { fail .UnexpectedEof },
+            xb_compat.VarIntError.TooLong => { fail .VarIntTooLong },
+        }
+        return .Some(UnframedPacket {
+            packet_id: dec.value.cast_signed(),
+            payload_start: dec.next,
+            payload_len: body_end - dec.next,
+            bytes_consumed: consumed,
+            in_raw_out: false,
+        })
+    }
+
+    let dl = xb_compat.decode_varint(buf[0..body_end], body_start) catch {
+        xb_compat.VarIntError.Incomplete => { fail .UnexpectedEof },
+        xb_compat.VarIntError.TooLong => { fail .VarIntTooLong },
+    }
+    let declared = dl.value.cast_signed()
+    if declared == 0 {
+        let dec = xb_compat.decode_varint(buf[0..body_end], dl.next) catch {
+            xb_compat.VarIntError.Incomplete => { fail .UnexpectedEof },
+            xb_compat.VarIntError.TooLong => { fail .VarIntTooLong },
+        }
+        return .Some(UnframedPacket {
+            packet_id: dec.value.cast_signed(),
+            payload_start: dec.next,
+            payload_len: body_end - dec.next,
+            bytes_consumed: consumed,
+            in_raw_out: false,
+        })
+    }
+
+    if declared < 0 || declared.to_u64() > MAX_UNCOMPRESSED_BYTES {
+        fail .PacketTooLarge
+    }
+    let expected = declared.to_u64()
+    if expected < compression_threshold.to_u64() {
+        fail .DecompressError
+    }
+
+    raw_out.clear()
+    let opts = std.compress.deflate.Options {
+        max_out: expected,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: expected,
+    }
+    let written = std.compress.deflate.inflate_zlib_with_scratch_into(
+        buf[dl.next..body_end],
+        opts,
+        mut scratch,
+        mut raw_out,
+    ) catch {
+        _ => { fail .DecompressError },
+    }
+    if written != expected {
+        fail .DecompressError
+    }
+
+    let dec = xb_compat.decode_varint(raw_out.view_of(), 0) catch {
+        xb_compat.VarIntError.Incomplete => { fail .UnexpectedEof },
+        xb_compat.VarIntError.TooLong => { fail .VarIntTooLong },
+    }
+    .Some(UnframedPacket {
+        packet_id: dec.value.cast_signed(),
+        payload_start: dec.next,
+        payload_len: raw_out.len() - dec.next,
+        bytes_consumed: consumed,
+        in_raw_out: true,
+    })
+}

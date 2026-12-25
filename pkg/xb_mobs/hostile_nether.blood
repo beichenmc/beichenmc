@@ -1,0 +1,462 @@
+/// Vanilla MC 26.4.1 behavioral parity for Piglin, Hoglin, Zoglin, Ghast, and Blaze.
+/// Pure capability-free module (`caps: []`).
+namespace xb_mobs
+
+pub const PIGLIN_ADMIRE_TICKS: u16 = 120u16
+pub const PIGLIN_ADMIRE_DISABLED_TICKS: u16 = 200u16
+pub const PIGLIN_HUNT_COOLDOWN_MIN: i32 = 600
+pub const PIGLIN_HUNT_COOLDOWN_MAX: i32 = 2400
+pub const PIGLIN_ZOMBIFY_TICKS: u16 = 300u16
+pub const PIGLIN_ANGER_TICKS: u16 = 600u16
+pub const PIGLIN_DANCE_TICKS: u16 = 300u16
+pub const PIGLIN_BARTER_TOTAL_WEIGHT: i32 = 459
+
+pub const HOGLIN_ZOMBIFY_TICKS: u16 = 300u16
+pub const HOGLIN_ATTACK_COOLDOWN_TICKS: u16 = 40u16
+
+pub const GHAST_CHARGE_RESET: i16 = -40i16
+pub const GHAST_CHARGE_SHRIEK: i16 = 10i16
+pub const GHAST_CHARGE_FIRE: i16 = 20i16
+
+pub const BLAZE_CHARGE_TICKS: u16 = 60u16
+pub const BLAZE_VOLLEY_INTERVAL_TICKS: u16 = 6u16
+pub const BLAZE_RECHARGE_TICKS: u16 = 100u16
+pub const BLAZE_HEIGHT_RESET_TICKS: u16 = 100u16
+pub const BLAZE_WATER_DAMAGE_PER_TICK: f32 = 1.0f32
+pub const BLAZE_SNOWBALL_BONUS_DAMAGE: f32 = 3.0f32
+
+priv fn hn_strip_mc_prefix(name: str) -> str {
+    if name.starts_with("minecraft:") {
+        name[10..name.len()].clone()
+    } else {
+        name.clone()
+    }
+}
+
+/// Per-piglin state for bartering, hunting, anger, repellent fleeing, and zombification.
+@derive(Copy, Eq, Show)
+pub struct PiglinState {
+    pub admiring_ticks: u16,
+    pub admiring_disabled_ticks: u16,
+    pub hunting_cooldown: u16,
+    pub zombify_ticks: u16,
+    pub immune_to_zombification: bool,
+    pub angry_at_player: u32,
+    pub anger_ticks: u16,
+    pub dancing_ticks: u16,
+    pub is_baby: bool,
+}
+
+pub fn PiglinState.new(is_baby: bool, immune_to_zombification: bool) -> PiglinState {
+    PiglinState {
+        admiring_ticks: 0u16,
+        admiring_disabled_ticks: 0u16,
+        hunting_cooldown: 0u16,
+        zombify_ticks: 0u16,
+        immune_to_zombification,
+        angry_at_player: 0u32,
+        anger_ticks: 0u16,
+        dancing_ticks: 0u16,
+        is_baby,
+    }
+}
+
+/// Action emitted by `piglin_tick`.
+@derive(Copy, Show)
+pub enum PiglinTickAction {
+    None
+    BarterDrop
+    Zombify
+    StartHunt
+    FleeRepellent { fx: f64, fz: f64 }
+}
+
+priv fn hn_range_count(mut rng: xb_rng.LegacyRandom, lo: i32, hi: i32) -> u8 {
+    let span = hi - lo + 1
+    (lo + rng.next_int_bounded(span)).to_u8()
+}
+
+/// Rolls one entry from the exact Vanilla 26.4.1 piglin bartering loot table (total weight 459).
+/// Returns `(item_id, count)`.
+pub fn piglin_roll_barter_item(mut rng: xb_rng.LegacyRandom) -> (str, u8) {
+    let roll = rng.next_int_bounded(PIGLIN_BARTER_TOTAL_WEIGHT)
+    if roll < 5 {
+        return ("minecraft:enchanted_book", 1u8)
+    }
+    if roll < 13 {
+        return ("minecraft:iron_boots", 1u8)
+    }
+    if roll < 21 {
+        return ("minecraft:splash_potion", 1u8)
+    }
+    if roll < 29 {
+        return ("minecraft:potion", 1u8)
+    }
+    if roll < 39 {
+        return ("minecraft:water_bottle", 1u8)
+    }
+    if roll < 49 {
+        return ("minecraft:iron_nugget", hn_range_count(mut rng, 10, 36))
+    }
+    if roll < 59 {
+        return ("minecraft:ender_pearl", hn_range_count(mut rng, 2, 4))
+    }
+    if roll < 79 {
+        return ("minecraft:string", hn_range_count(mut rng, 3, 9))
+    }
+    if roll < 99 {
+        return ("minecraft:quartz", hn_range_count(mut rng, 5, 12))
+    }
+    if roll < 139 {
+        return ("minecraft:obsidian", 1u8)
+    }
+    if roll < 179 {
+        return ("minecraft:crying_obsidian", hn_range_count(mut rng, 1, 3))
+    }
+    if roll < 219 {
+        return ("minecraft:fire_charge", 1u8)
+    }
+    if roll < 259 {
+        return ("minecraft:leather", hn_range_count(mut rng, 2, 4))
+    }
+    if roll < 299 {
+        return ("minecraft:soul_sand", hn_range_count(mut rng, 2, 8))
+    }
+    if roll < 339 {
+        return ("minecraft:nether_brick", hn_range_count(mut rng, 2, 8))
+    }
+    if roll < 379 {
+        return ("minecraft:spectral_arrow", hn_range_count(mut rng, 6, 12))
+    }
+    if roll < 419 {
+        return ("minecraft:gravel", hn_range_count(mut rng, 8, 16))
+    }
+    ("minecraft:blackstone", hn_range_count(mut rng, 8, 16))
+}
+
+/// Returns `true` for gold/loved items recognized by Piglins.
+pub fn piglin_is_gold_item(item_name: str) -> bool {
+    let bare = hn_strip_mc_prefix(item_name)
+    bare == "gold_ingot"
+        || bare == "gold_block"
+        || bare == "raw_gold"
+        || bare == "raw_gold_block"
+        || bare == "gold_ore"
+        || bare == "nether_gold_ore"
+        || bare == "deepslate_gold_ore"
+        || bare == "gilded_blackstone"
+        || bare == "gold_nugget"
+        || bare == "golden_apple"
+        || bare == "enchanted_golden_apple"
+        || bare == "glistering_melon_slice"
+        || bare == "golden_carrot"
+        || bare == "golden_helmet"
+        || bare == "golden_chestplate"
+        || bare == "golden_leggings"
+        || bare == "golden_boots"
+        || bare == "golden_sword"
+        || bare == "golden_pickaxe"
+        || bare == "golden_axe"
+        || bare == "golden_shovel"
+        || bare == "golden_hoe"
+        || bare == "golden_horse_armor"
+        || bare == "bell"
+        || bare == "clock"
+        || bare == "light_weighted_pressure_plate"
+}
+
+/// Returns `true` for soul-fire repellent blocks avoided by Piglins.
+pub fn piglin_is_repellent_block(block_name: str) -> bool {
+    let bare = hn_strip_mc_prefix(block_name)
+    bare == "soul_fire"
+        || bare == "soul_torch"
+        || bare == "soul_wall_torch"
+        || bare == "soul_lantern"
+        || bare == "soul_campfire"
+}
+
+/// Starts the 120-tick gold-ingot admiration cycle if permitted.
+pub fn piglin_on_gold_pickup(mut state: PiglinState) -> bool {
+    if state.is_baby || state.admiring_disabled_ticks > 0u16 || state.admiring_ticks > 0u16 {
+        return false
+    }
+    state.admiring_ticks = PIGLIN_ADMIRE_TICKS
+    true
+}
+
+/// Updates piglin anger from a player presence or provoking action (chest open / gold ore mined).
+/// Wearing gold armor prevents unprovoked anger; opening chests or mining gold always provokes.
+pub fn piglin_on_player_action(
+    mut state: PiglinState,
+    player_id: u32,
+    wearing_gold: bool,
+    opened_chest_or_mined_gold: bool,
+) -> bool {
+    if state.is_baby {
+        return false
+    }
+    if opened_chest_or_mined_gold || !wearing_gold {
+        state.angry_at_player = player_id
+        state.anger_ticks = PIGLIN_ANGER_TICKS
+        state.admiring_ticks = 0u16
+        return true
+    }
+    false
+}
+
+/// Steps Piglin admiration/barter drop, zombification outside the Nether, repellent fleeing,
+/// anger decay, and hoglin hunt trigger.
+pub fn piglin_tick(
+    mut state: PiglinState,
+    in_nether: bool,
+    near_repellent: bool,
+    rx: f64,
+    rz: f64,
+    px: f64,
+    pz: f64,
+    hoglin_nearby: bool,
+    mut rng: xb_rng.LegacyRandom,
+) -> PiglinTickAction {
+    if state.admiring_disabled_ticks > 0u16 {
+        state.admiring_disabled_ticks -= 1u16
+    }
+    if state.hunting_cooldown > 0u16 {
+        state.hunting_cooldown -= 1u16
+    }
+    if state.dancing_ticks > 0u16 {
+        state.dancing_ticks -= 1u16
+    }
+    if state.anger_ticks > 0u16 {
+        state.anger_ticks -= 1u16
+        if state.anger_ticks == 0u16 {
+            state.angry_at_player = 0u32
+        }
+    }
+    // Overworld / End conversion countdown (300 ticks -> ZombifiedPiglin).
+    if !in_nether && !state.immune_to_zombification {
+        state.zombify_ticks += 1u16
+        if state.zombify_ticks >= PIGLIN_ZOMBIFY_TICKS {
+            return .Zombify
+        }
+    } else {
+        state.zombify_ticks = 0u16
+    }
+    // Gold admiring completion -> emit barter drop.
+    if state.admiring_ticks > 0u16 {
+        state.admiring_ticks -= 1u16
+        if state.admiring_ticks == 0u16 {
+            return .BarterDrop
+        }
+    }
+    // Flee away from nearest soul-fire repellent block.
+    if near_repellent {
+        let dx = px - rx
+        let dz = pz - rz
+        let dist = (dx * dx + dz * dz).sqrt()
+        let fx: f64 = if dist > 1.0e-5 { dx / dist } else { 1.0 }
+        let fz: f64 = if dist > 1.0e-5 { dz / dist } else { 0.0 }
+        return .FleeRepellent { fx, fz }
+    }
+    // Trigger hoglin hunt for adults off cooldown.
+    if !state.is_baby && hoglin_nearby && state.hunting_cooldown == 0u16 && state.angry_at_player == 0u32 {
+        let cd = PIGLIN_HUNT_COOLDOWN_MIN + rng.next_int_bounded(PIGLIN_HUNT_COOLDOWN_MAX - PIGLIN_HUNT_COOLDOWN_MIN + 1)
+        state.hunting_cooldown = cd.to_u16()
+        return .StartHunt
+    }
+    .None
+}
+
+/// Per-hoglin state for zombification, hunting protection, attack cooldown, and repellent fleeing.
+@derive(Copy, Eq, Show)
+pub struct HoglinState {
+    pub zombify_ticks: u16,
+    pub immune_to_zombification: bool,
+    pub cannot_be_hunted: bool,
+    pub attack_cooldown: u16,
+    pub fleeing_repellent: bool,
+}
+
+pub fn HoglinState.new(immune_to_zombification: bool, cannot_be_hunted: bool) -> HoglinState {
+    HoglinState {
+        zombify_ticks: 0u16,
+        immune_to_zombification,
+        cannot_be_hunted,
+        attack_cooldown: 0u16,
+        fleeing_repellent: false,
+    }
+}
+
+/// Returns `true` for blocks that repel Hoglins.
+pub fn hoglin_is_repellent_block(block_name: str) -> bool {
+    let bare = hn_strip_mc_prefix(block_name)
+    bare == "warped_fungus"
+        || bare == "potted_warped_fungus"
+        || bare == "nether_portal"
+        || bare == "respawn_anchor"
+}
+
+/// Computes vanilla Hoglin/Zoglin tusk-toss knockback impulse.
+/// Adults launch upward with `vy = 0.5`; babies launch with `vy = 0.25`.
+pub fn hoglin_knockback_impulse(is_baby: bool, dx: f64, dz: f64) -> (f64, f64, f64) {
+    let len = (dx * dx + dz * dz).sqrt()
+    let nx: f64 = if len > 1.0e-5 { dx / len } else { 1.0 }
+    let nz: f64 = if len > 1.0e-5 { dz / len } else { 0.0 }
+    let horiz: f64 = if is_baby { 0.35 } else { 0.7 }
+    let vy: f64 = if is_baby { 0.25 } else { 0.5 }
+    (nx * horiz, vy, nz * horiz)
+}
+
+/// Steps Hoglin timers and zombification. Returns `true` when it converts into a Zoglin.
+pub fn hoglin_tick(mut state: HoglinState, in_nether: bool, near_repellent: bool) -> bool {
+    if state.attack_cooldown > 0u16 {
+        state.attack_cooldown -= 1u16
+    }
+    state.fleeing_repellent = near_repellent
+    if !in_nether && !state.immune_to_zombification {
+        state.zombify_ticks += 1u16
+        if state.zombify_ticks >= HOGLIN_ZOMBIFY_TICKS {
+            return true
+        }
+    } else {
+        state.zombify_ticks = 0u16
+    }
+    false
+}
+
+/// Zoglins attack every living mob except other Zoglins and Creepers.
+pub fn zoglin_valid_target(kind: MobKind) -> bool {
+    kind != .Zoglin && kind != .Creeper && !mob_spec(kind).is_vehicle
+}
+
+/// Per-ghast fireball charge and wander state.
+@derive(Copy, Show)
+pub struct GhastState {
+    pub charge_ticks: i16,
+    pub explosion_power: u8,
+    pub wander_target: (f64, f64, f64),
+    pub wander_cooldown: u16,
+}
+
+pub fn GhastState.new(explosion_power: u8) -> GhastState {
+    GhastState {
+        charge_ticks: 0i16,
+        explosion_power: if explosion_power == 0u8 { 1u8 } else { explosion_power },
+        wander_target: (0.0, 0.0, 0.0),
+        wander_cooldown: 0u16,
+    }
+}
+
+/// Action emitted by `ghast_tick`.
+@derive(Copy, Show)
+pub enum GhastTickAction {
+    None
+    Shriek
+    Fireball { power: u8 }
+}
+
+/// Steps Ghast charge state (`-40..=20`: shriek at 10, fireball at 20, reset to -40).
+pub fn ghast_tick(mut state: GhastState, has_target: bool, has_los: bool) -> GhastTickAction {
+    if state.wander_cooldown > 0u16 {
+        state.wander_cooldown -= 1u16
+    }
+    if has_target && has_los {
+        state.charge_ticks += 1i16
+        if state.charge_ticks == GHAST_CHARGE_SHRIEK {
+            return .Shriek
+        }
+        if state.charge_ticks >= GHAST_CHARGE_FIRE {
+            state.charge_ticks = GHAST_CHARGE_RESET
+            return .Fireball { power: state.explosion_power }
+        }
+    } else if state.charge_ticks > 0i16 {
+        state.charge_ticks -= 1i16
+    } else if state.charge_ticks < 0i16 {
+        state.charge_ticks += 1i16
+    }
+    .None
+}
+
+/// Per-blaze attack burst and flight height-offset state.
+@derive(Copy, Show)
+pub struct BlazeState {
+    pub attack_step: u8,
+    pub attack_time: u16,
+    pub charged: bool,
+    pub allowed_height_offset: f64,
+    pub height_offset_timer: u16,
+}
+
+pub fn BlazeState.new() -> BlazeState {
+    BlazeState {
+        attack_step: 0u8,
+        attack_time: 0u16,
+        charged: false,
+        allowed_height_offset: 0.5,
+        height_offset_timer: BLAZE_HEIGHT_RESET_TICKS,
+    }
+}
+
+/// Action emitted by `blaze_tick`.
+@derive(Copy, Eq, Show)
+pub enum BlazeTickAction {
+    None
+    FireSmallFireball
+}
+
+/// Steps Blaze attack volley (`0` idle -> `1` charge 60t -> `2..=4` fire 3 fireballs 6t apart -> 100t recharge)
+/// and refreshes the allowed height offset every 100 ticks via `triangle(0.5, 6.891)`.
+pub fn blaze_tick(
+    mut state: BlazeState,
+    has_target: bool,
+    target_in_range: bool,
+    mut rng: xb_rng.LegacyRandom,
+) -> BlazeTickAction {
+    if state.height_offset_timer == 0u16 {
+        state.height_offset_timer = BLAZE_HEIGHT_RESET_TICKS
+        state.allowed_height_offset = 0.5 + 6.891 * (rng.next_double() - rng.next_double())
+    } else {
+        state.height_offset_timer -= 1u16
+    }
+    if !has_target || !target_in_range {
+        state.attack_step = 0u8
+        state.attack_time = 0u16
+        state.charged = false
+        return .None
+    }
+    if state.attack_time > 0u16 {
+        state.attack_time -= 1u16
+        return .None
+    }
+    if state.attack_step == 0u8 {
+        state.attack_step = 1u8
+        state.attack_time = BLAZE_CHARGE_TICKS
+        state.charged = true
+        return .None
+    }
+    if state.attack_step >= 1u8 && state.attack_step <= 3u8 {
+        state.attack_step += 1u8
+        if state.attack_step == 4u8 {
+            state.attack_step = 0u8
+            state.attack_time = BLAZE_RECHARGE_TICKS
+            state.charged = false
+        } else {
+            state.attack_time = BLAZE_VOLLEY_INTERVAL_TICKS
+            state.charged = true
+        }
+        return .FireSmallFireball
+    }
+    state.attack_step = 0u8
+    state.attack_time = BLAZE_RECHARGE_TICKS
+    state.charged = false
+    .None
+}
+
+/// Drowning damage applied to a Blaze each tick while in water or rain.
+pub fn blaze_water_damage_tick(in_water_or_rain: bool) -> f32 {
+    if in_water_or_rain { BLAZE_WATER_DAMAGE_PER_TICK } else { 0.0f32 }
+}
+
+/// Bonus damage dealt by snowballs against a Blaze (`3.0f32`).
+pub fn blaze_snowball_bonus_damage() -> f32 {
+    BLAZE_SNOWBALL_BONUS_DAMAGE
+}

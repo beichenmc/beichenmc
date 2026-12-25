@@ -1,0 +1,668 @@
+/// Vanilla MC 26.4 Walk/Swim/Fly `PathNodeType` classifier and dense lookup table.
+namespace xb_ai
+
+/// Coarse navigation classification of a block position matching vanilla `PathType`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PathNodeType {
+    Blocked
+    Open
+    Walkable
+    Water
+    Lava
+    DangerFire
+    DamageFire
+    Fence
+    DoorClosed
+    DoorOpen
+    Trapdoor
+    Leaves
+}
+
+/// Bit flags stored per block state in `PathNodeTable.nav_flags`.
+pub const NAV_FLAG_NONE: u16 = 0u16
+pub const NAV_FLAG_CLIMBABLE: u16 = 1u16
+pub const NAV_FLAG_WOODEN_DOOR: u16 = 2u16
+pub const NAV_FLAG_IRON_DOOR: u16 = 4u16
+pub const NAV_FLAG_FENCE_GATE: u16 = 8u16
+pub const NAV_FLAG_TRAPDOOR: u16 = 16u16
+pub const NAV_FLAG_DOOR_OPEN: u16 = 32u16
+pub const NAV_FLAG_PIGLIN_REPELLENT: u16 = 64u16
+pub const NAV_FLAG_HOGLIN_REPELLENT: u16 = 128u16
+pub const NAV_FLAG_WATERLOGGED: u16 = 256u16
+pub const NAV_FLAG_SCAFFOLDING: u16 = 512u16
+pub const NAV_FLAG_WALL_SOLID: u16 = 1024u16
+
+/// Dense per-block-state table of navigation node types and line-of-sight occlusion flags.
+pub struct PathNodeTable {
+    pub nodes: Vec<PathNodeType>,
+    pub occludes: Vec<bool>,
+    /// Collision top height in `[0, 1]` for each state (0 = non-solid, 1 = full cube).
+    pub tops: Vec<f32>,
+    /// Block friction (`Block.getFriction`, default 0.6).
+    pub frictions: Vec<f32>,
+    /// Block speed factor (`Block.getSpeedFactor`, default 1.0).
+    pub speed_factors: Vec<f32>,
+    /// Fluid amount (`0` none, `1..=8` vanilla `FluidState.getAmount`).
+    pub fluid_amounts: Vec<u8>,
+    /// Fluid is falling (`level >= 8`).
+    pub fluid_falling: Vec<bool>,
+    /// Fluid is lava (otherwise water).
+    pub fluid_lava: Vec<bool>,
+    /// Packed navigation helper flags (`NAV_FLAG_*`) per block state.
+    pub nav_flags: Vec<u16>,
+    /// Collision boxes and per-state shape indices copied from the block registry.
+    pub shapes: xb_data.CollisionShapes,
+    /// Dimension of the moving-piston snapshot populated before a mob tick.
+    pub piston_dim: u8,
+    /// World-space moving-piston boxes as `(packed BlockPos, box)`.
+    pub piston_boxes: Vec<(i64, xb_math.Aabb)>,
+}
+
+pub fn PathNodeTable.empty(capacity: u64) -> PathNodeTable {
+    let nodes: Vec<PathNodeType> = Vec.with_capacity(capacity)
+    let occludes: Vec<bool> = Vec.with_capacity(capacity)
+    let tops: Vec<f32> = Vec.with_capacity(capacity)
+    let frictions: Vec<f32> = Vec.with_capacity(capacity)
+    let speed_factors: Vec<f32> = Vec.with_capacity(capacity)
+    let fluid_amounts: Vec<u8> = Vec.with_capacity(capacity)
+    let fluid_falling: Vec<bool> = Vec.with_capacity(capacity)
+    let fluid_lava: Vec<bool> = Vec.with_capacity(capacity)
+    let nav_flags: Vec<u16> = Vec.with_capacity(capacity)
+    for _ in 0..capacity {
+        nodes.push(.Open)
+        occludes.push(false)
+        tops.push(0.0f32)
+        frictions.push(0.6f32)
+        speed_factors.push(1.0f32)
+        fluid_amounts.push(0u8)
+        fluid_falling.push(false)
+        fluid_lava.push(false)
+        nav_flags.push(NAV_FLAG_NONE)
+    }
+    PathNodeTable {
+        nodes,
+        occludes,
+        tops,
+        frictions,
+        speed_factors,
+        fluid_amounts,
+        fluid_falling,
+        fluid_lava,
+        nav_flags,
+        shapes: xb_data.CollisionShapes.default(),
+        piston_dim: 0u8,
+        piston_boxes: [],
+    }
+}
+
+priv fn is_damage_fire_name(name: str) -> bool {
+    name == "minecraft:fire"
+        || name == "minecraft:soul_fire"
+        || name == "minecraft:magma_block"
+        || name == "minecraft:sweet_berry_bush"
+        || name == "minecraft:cactus"
+        || name == "minecraft:campfire"
+        || name == "minecraft:soul_campfire"
+}
+
+priv fn classify_registry_block(name: str, st: xb_data.BlockStateRecord) -> PathNodeType {
+    if name == "minecraft:water" {
+        return .Water
+    }
+    if name == "minecraft:lava" {
+        return .Lava
+    }
+    if is_damage_fire_name(name) {
+        return .DamageFire
+    }
+    if name.ends_with("_fence") || name.ends_with("_fence_gate") || name.ends_with("_wall") {
+        return .Fence
+    }
+    if name.ends_with("_door") {
+        if st.blocks_motion {
+            return .DoorClosed
+        }
+        return .DoorOpen
+    }
+    if name.ends_with("_trapdoor") {
+        return .Trapdoor
+    }
+    if name.ends_with("_leaves") {
+        return .Leaves
+    }
+    if st.is_air {
+        return .Open
+    }
+    if st.liquid {
+        return .Water
+    }
+    if st.blocks_motion || st.is_solid {
+        return .Blocked
+    }
+    .Open
+}
+
+priv fn is_climbable_name(name: str) -> bool {
+    name == "minecraft:ladder"
+        || name == "minecraft:vine"
+        || name == "minecraft:twisting_vines"
+        || name == "minecraft:twisting_vines_plant"
+        || name == "minecraft:weeping_vines"
+        || name == "minecraft:weeping_vines_plant"
+        || name == "minecraft:cave_vines"
+        || name == "minecraft:cave_vines_plant"
+        || name == "minecraft:scaffolding"
+}
+
+priv fn is_piglin_repellent_name(name: str) -> bool {
+    name == "minecraft:soul_fire"
+        || name == "minecraft:soul_torch"
+        || name == "minecraft:soul_wall_torch"
+        || name == "minecraft:soul_lantern"
+        || name == "minecraft:soul_campfire"
+}
+
+priv fn is_hoglin_repellent_name(name: str) -> bool {
+    name == "minecraft:warped_fungus"
+        || name == "minecraft:nether_portal"
+        || name == "minecraft:respawn_anchor"
+}
+
+/// Builds a dense path-node and occlusion table from a loaded MC 26.4 `xb_data.BlockRegistry`.
+pub fn PathNodeTable.from_registry(reg: xb_data.BlockRegistry) -> PathNodeTable {
+    let count = reg.states.len()
+    let nodes: Vec<PathNodeType> = Vec.with_capacity(count)
+    let occludes: Vec<bool> = Vec.with_capacity(count)
+    let tops: Vec<f32> = Vec.with_capacity(count)
+    let frictions: Vec<f32> = Vec.with_capacity(count)
+    let speed_factors: Vec<f32> = Vec.with_capacity(count)
+    let fluid_amounts: Vec<u8> = Vec.with_capacity(count)
+    let fluid_falling: Vec<bool> = Vec.with_capacity(count)
+    let fluid_lava: Vec<bool> = Vec.with_capacity(count)
+    let nav_flags: Vec<u16> = Vec.with_capacity(count)
+    let shapes = xb_data.CollisionShapes.duplicate(reg.shapes)
+    for i in 0..count {
+        let st = reg.states[i]
+        let blk_name = ""
+        let blk_friction: f32 = 0.6f32
+        let blk_speed: f32 = 1.0f32
+        if reg.blocks.get_view(st.block_id.to_u64()) is .Some(b) {
+            blk_name = b.name
+            blk_friction = b.friction
+            blk_speed = b.speed_factor
+        }
+        nodes.push(classify_registry_block(blk_name, st))
+        occludes.push(st.occludes)
+        tops.push(partial_top_height(shapes, i.to_u32()))
+        frictions.push(blk_friction)
+        speed_factors.push(blk_speed)
+        let amt: u8 = 0u8
+        let fall: bool = false
+        let lava: bool = false
+        let flags: u16 = NAV_FLAG_NONE
+        if is_climbable_name(blk_name) {
+            flags = flags | NAV_FLAG_CLIMBABLE
+            if blk_name == "minecraft:scaffolding" {
+                flags = flags | NAV_FLAG_SCAFFOLDING
+            }
+        }
+        let is_door = blk_name.ends_with("_door")
+        let is_gate = blk_name.ends_with("_fence_gate")
+        let is_trap = blk_name.ends_with("_trapdoor")
+        if is_door {
+            if blk_name == "minecraft:iron_door" {
+                flags = flags | NAV_FLAG_IRON_DOOR
+            } else {
+                flags = flags | NAV_FLAG_WOODEN_DOOR
+            }
+            if !st.blocks_motion {
+                flags = flags | NAV_FLAG_DOOR_OPEN
+            }
+        }
+        if is_gate {
+            flags = flags | NAV_FLAG_FENCE_GATE
+            if !st.blocks_motion {
+                flags = flags | NAV_FLAG_DOOR_OPEN
+            }
+        }
+        if is_trap {
+            flags = flags | NAV_FLAG_TRAPDOOR
+            if !st.blocks_motion {
+                flags = flags | NAV_FLAG_DOOR_OPEN
+            }
+        }
+        let pig_rep = is_piglin_repellent_name(blk_name)
+        if pig_rep && blk_name != "minecraft:soul_campfire" {
+            flags = flags | NAV_FLAG_PIGLIN_REPELLENT
+        }
+        if is_hoglin_repellent_name(blk_name) {
+            flags = flags | NAV_FLAG_HOGLIN_REPELLENT
+        }
+        if st.blocks_motion && st.is_solid && !is_door && !is_gate && !is_trap {
+            flags = flags | NAV_FLAG_WALL_SOLID
+        }
+        let need_props = blk_name == "minecraft:water"
+            || blk_name == "minecraft:lava"
+            || is_door
+            || is_gate
+            || is_trap
+            || blk_name == "minecraft:soul_campfire"
+            || (!st.is_air && !st.liquid)
+        if need_props {
+            if reg.state_props(i.to_u32()) is .Some(props) {
+                for j in 0..props.len() {
+                    let pname = props[j].0
+                    let pval = props[j].1
+                    if pname == "level" && (blk_name == "minecraft:water" || blk_name == "minecraft:lava") {
+                        lava = blk_name == "minecraft:lava"
+                        let parsed = std.num.parse_u64(pval) catch {
+                            Malformed => 0u64,
+                            std.Overflow => 0u64,
+                        }
+                        let lvl = parsed.to_u8()
+                        if lvl == 0u8 || lvl >= 8u8 {
+                            amt = 8u8
+                            fall = lvl >= 8u8
+                        } else {
+                            amt = 8u8 - lvl
+                        }
+                    } else if pname == "open" && (is_door || is_gate || is_trap) {
+                        if pval == "true" {
+                            flags = flags | NAV_FLAG_DOOR_OPEN
+                        } else {
+                            flags = flags & (NAV_FLAG_DOOR_OPEN ^ 65535u16)
+                        }
+                    } else if pname == "lit" && blk_name == "minecraft:soul_campfire" {
+                        if pval == "true" {
+                            flags = flags | NAV_FLAG_PIGLIN_REPELLENT
+                        }
+                    } else if pname == "waterlogged" && pval == "true" {
+                        flags = flags | NAV_FLAG_WATERLOGGED
+                    }
+                }
+            }
+        }
+        fluid_amounts.push(amt)
+        fluid_falling.push(fall)
+        fluid_lava.push(lava)
+        nav_flags.push(flags)
+    }
+    PathNodeTable {
+        nodes,
+        occludes,
+        tops,
+        frictions,
+        speed_factors,
+        fluid_amounts,
+        fluid_falling,
+        fluid_lava,
+        nav_flags,
+        shapes,
+        piston_dim: 0u8,
+        piston_boxes: [],
+    }
+}
+
+/// Collision shape top height for the blocks mobs step onto.
+priv fn partial_top_height(shapes: xb_data.CollisionShapes, state_id: u32) -> f32 {
+    let boxes = shapes.boxes(state_id)
+    let top: f64 = 0.0
+    for i in 0..boxes.len() {
+        if boxes[i].max_y > top {
+            top = boxes[i].max_y
+        }
+    }
+    if top <= 0.0 {
+        0.0f32
+    } else {
+        top.to_f32()
+    }
+}
+
+/// Collision top height of `state_id` (`0.0` non-solid .. `1.0` full cube).
+pub fn PathNodeTable.top(t: PathNodeTable, state_id: u32) -> f32 {
+    let idx = state_id.to_u64()
+    if idx < t.tops.len() {
+        t.tops[idx]
+    } else if state_id == 0u32 {
+        0.0f32
+    } else {
+        1.0f32
+    }
+}
+
+/// Block friction of `state_id` (`Block.getFriction`).
+pub fn PathNodeTable.friction(t: PathNodeTable, state_id: u32) -> f32 {
+    let idx = state_id.to_u64()
+    if idx < t.frictions.len() {
+        t.frictions[idx]
+    } else {
+        0.6f32
+    }
+}
+
+/// Block speed factor of `state_id` (`Block.getSpeedFactor`).
+pub fn PathNodeTable.speed_factor(t: PathNodeTable, state_id: u32) -> f32 {
+    let idx = state_id.to_u64()
+    if idx < t.speed_factors.len() {
+        t.speed_factors[idx]
+    } else {
+        1.0f32
+    }
+}
+
+/// Fluid amount of `state_id` (`0` none, `1..=8`).
+pub fn PathNodeTable.fluid_amount(t: PathNodeTable, state_id: u32) -> u8 {
+    let idx = state_id.to_u64()
+    if idx < t.fluid_amounts.len() {
+        t.fluid_amounts[idx]
+    } else {
+        0u8
+    }
+}
+
+/// True when the fluid in `state_id` is falling.
+pub fn PathNodeTable.fluid_falling(t: PathNodeTable, state_id: u32) -> bool {
+    let idx = state_id.to_u64()
+    if idx < t.fluid_falling.len() {
+        t.fluid_falling[idx]
+    } else {
+        false
+    }
+}
+
+/// True when the fluid in `state_id` is lava.
+pub fn PathNodeTable.fluid_lava(t: PathNodeTable, state_id: u32) -> bool {
+    let idx = state_id.to_u64()
+    if idx < t.fluid_lava.len() {
+        t.fluid_lava[idx]
+    } else {
+        false
+    }
+}
+
+/// Returns the packed `NAV_FLAG_*` bitmask for `state_id`.
+pub fn PathNodeTable.nav_flags_of(t: PathNodeTable, state_id: u32) -> u16 {
+    let idx = state_id.to_u64()
+    if idx < t.nav_flags.len() {
+        t.nav_flags[idx]
+    } else {
+        NAV_FLAG_NONE
+    }
+}
+
+/// Sets the packed `NAV_FLAG_*` bitmask for `state_id`, growing parallel arrays if needed.
+pub fn PathNodeTable.set_nav_flags(mut t: PathNodeTable, state_id: u32, flags: u16) {
+    let idx = state_id.to_u64()
+    while t.nav_flags.len() <= idx {
+        t.nav_flags.push(NAV_FLAG_NONE)
+    }
+    t.nav_flags[idx] = flags
+}
+
+pub fn PathNodeTable.is_climbable(t: PathNodeTable, state_id: u32) -> bool {
+    (t.nav_flags_of(state_id) & NAV_FLAG_CLIMBABLE) != 0u16
+}
+
+pub fn PathNodeTable.is_scaffolding(t: PathNodeTable, state_id: u32) -> bool {
+    (t.nav_flags_of(state_id) & NAV_FLAG_SCAFFOLDING) != 0u16
+}
+
+pub fn PathNodeTable.is_wooden_door(t: PathNodeTable, state_id: u32) -> bool {
+    (t.nav_flags_of(state_id) & NAV_FLAG_WOODEN_DOOR) != 0u16
+}
+
+pub fn PathNodeTable.is_iron_door(t: PathNodeTable, state_id: u32) -> bool {
+    (t.nav_flags_of(state_id) & NAV_FLAG_IRON_DOOR) != 0u16
+}
+
+pub fn PathNodeTable.is_fence_gate(t: PathNodeTable, state_id: u32) -> bool {
+    (t.nav_flags_of(state_id) & NAV_FLAG_FENCE_GATE) != 0u16
+}
+
+pub fn PathNodeTable.is_trapdoor(t: PathNodeTable, state_id: u32) -> bool {
+    (t.nav_flags_of(state_id) & NAV_FLAG_TRAPDOOR) != 0u16
+}
+
+pub fn PathNodeTable.is_openable_door(t: PathNodeTable, state_id: u32) -> bool {
+    let f = t.nav_flags_of(state_id)
+    (f & (NAV_FLAG_WOODEN_DOOR | NAV_FLAG_FENCE_GATE | NAV_FLAG_TRAPDOOR)) != 0u16
+}
+
+pub fn PathNodeTable.is_door_open(t: PathNodeTable, state_id: u32) -> bool {
+    let f = t.nav_flags_of(state_id)
+    if (f & NAV_FLAG_DOOR_OPEN) != 0u16 {
+        return true
+    }
+    t.get(state_id) == .DoorOpen
+}
+
+pub fn PathNodeTable.is_piglin_repellent(t: PathNodeTable, state_id: u32) -> bool {
+    (t.nav_flags_of(state_id) & NAV_FLAG_PIGLIN_REPELLENT) != 0u16
+}
+
+pub fn PathNodeTable.is_hoglin_repellent(t: PathNodeTable, state_id: u32) -> bool {
+    (t.nav_flags_of(state_id) & NAV_FLAG_HOGLIN_REPELLENT) != 0u16
+}
+
+pub fn PathNodeTable.is_repellent(t: PathNodeTable, state_id: u32) -> bool {
+    (t.nav_flags_of(state_id) & (NAV_FLAG_PIGLIN_REPELLENT | NAV_FLAG_HOGLIN_REPELLENT)) != 0u16
+}
+
+pub fn PathNodeTable.is_waterlogged(t: PathNodeTable, state_id: u32) -> bool {
+    (t.nav_flags_of(state_id) & NAV_FLAG_WATERLOGGED) != 0u16
+}
+
+pub fn PathNodeTable.is_solid_for_wall_climb(t: PathNodeTable, state_id: u32) -> bool {
+    let f = t.nav_flags_of(state_id)
+    if (f & NAV_FLAG_WALL_SOLID) != 0u16 {
+        return true
+    }
+    t.get(state_id) == .Blocked
+}
+
+/// Sets both navigation node type and occlusion flag for `state_id`.
+pub fn PathNodeTable.set_state(
+    mut t: PathNodeTable,
+    state_id: u32,
+    node_type: PathNodeType,
+    occludes_los: bool,
+) {
+    let idx = state_id.to_u64()
+    while t.nodes.len() <= idx {
+        t.nodes.push(.Open)
+        t.occludes.push(false)
+        t.tops.push(if node_type == .Blocked { 1.0f32 } else { 0.0f32 })
+        t.nav_flags.push(NAV_FLAG_NONE)
+    }
+    t.nodes[idx] = node_type
+    t.occludes[idx] = occludes_los
+    t.tops[idx] = if node_type == .Blocked { 1.0f32 } else { 0.0f32 }
+    if node_type == .Blocked {
+        t.nav_flags[idx] = t.nav_flags[idx] | NAV_FLAG_WALL_SOLID
+    }
+}
+
+/// Convenience setter for tests: treats `Blocked` as line-of-sight occluding.
+pub fn PathNodeTable.set_node(mut t: PathNodeTable, state_id: u32, node_type: PathNodeType) {
+    t.set_state(state_id, node_type, node_type == .Blocked)
+}
+
+/// Returns the raw `PathNodeType` for `state_id` (`0` is always air / `Open`).
+pub fn PathNodeTable.get(t: PathNodeTable, state_id: u32) -> PathNodeType {
+    if state_id == 0u32 {
+        return .Open
+    }
+    let idx = state_id.to_u64()
+    if idx < t.nodes.len() {
+        t.nodes[idx]
+    } else {
+        .Open
+    }
+}
+
+/// Returns whether `state_id` blocks 3D line-of-sight rays.
+pub fn PathNodeTable.is_occluding(t: PathNodeTable, state_id: u32) -> bool {
+    if state_id == 0u32 {
+        return false
+    }
+    let idx = state_id.to_u64()
+    if idx < t.occludes.len() {
+        t.occludes[idx]
+    } else {
+        false
+    }
+}
+
+/// Navigation capability flags controlling which hazard node types a mob may traverse.
+@derive(Copy, Eq, Show)
+pub struct MobPathCaps {
+    pub can_swim: bool,
+    pub fire_immune: bool,
+}
+
+pub fn MobPathCaps.land() -> MobPathCaps {
+    MobPathCaps { can_swim: false, fire_immune: false }
+}
+
+pub fn MobPathCaps.swimmer() -> MobPathCaps {
+    MobPathCaps { can_swim: true, fire_immune: false }
+}
+
+pub fn MobPathCaps.fire_immune() -> MobPathCaps {
+    MobPathCaps { can_swim: false, fire_immune: true }
+}
+
+/// Movement penalty (`malus`) for entering a node type.
+/// Negative values denote impassable nodes.
+pub fn node_malus(nt: PathNodeType, caps: MobPathCaps) -> f32 {
+    match nt {
+        .Blocked => -1.0f32,
+        .Fence => -1.0f32,
+        .DoorClosed => -1.0f32,
+        .Open => 0.0f32,
+        .Walkable => 0.0f32,
+        .DoorOpen => 0.0f32,
+        .Trapdoor => 0.0f32,
+        .Leaves => 4.0f32,
+        .Water => if caps.can_swim { 0.0f32 } else { -1.0f32 },
+        .Lava => if caps.fire_immune { 8.0f32 } else { -1.0f32 },
+        .DangerFire => if caps.fire_immune { 0.0f32 } else { 8.0f32 },
+        .DamageFire => if caps.fire_immune { 0.0f32 } else { 16.0f32 },
+    }
+}
+
+/// Reads the raw block node type at `pos`, returning `Blocked` for unloaded chunks.
+pub fn classify_raw(
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    pos: xb_math.BlockPos,
+) -> PathNodeType {
+    if !world.contains_chunk(pos.chunk_pos()) {
+        return .Blocked
+    }
+    table.get(world.get_block(pos))
+}
+
+priv fn is_adjacent_to_fire(
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    pos: xb_math.BlockPos,
+) -> bool {
+    let n = classify_raw(world, table, pos.offset(0, 0, -1))
+    if n == .Lava || n == .DamageFire { return true }
+    let s = classify_raw(world, table, pos.offset(0, 0, 1))
+    if s == .Lava || s == .DamageFire { return true }
+    let w = classify_raw(world, table, pos.offset(-1, 0, 0))
+    if w == .Lava || w == .DamageFire { return true }
+    let e = classify_raw(world, table, pos.offset(1, 0, 0))
+    if e == .Lava || e == .DamageFire { return true }
+    false
+}
+
+/// Classifies `pos` as a standable/passable navigation node for a mob `mob_height_blocks` tall.
+/// Checks solid floor below `pos`, full body/head clearance, fluids, fences, doors, and fire hazards.
+pub fn classify_block_pos(
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    pos: xb_math.BlockPos,
+    mob_height_blocks: i32,
+) -> PathNodeType {
+    if !world.contains_chunk(pos.chunk_pos()) {
+        return .Blocked
+    }
+    let height = if mob_height_blocks < 1 { 1 } else { mob_height_blocks }
+    let body_result: PathNodeType = .Open
+
+    loop (dy: i32 = 0) {
+        if dy >= height { break }
+        let cur_nt = classify_raw(world, table, pos.offset(0, dy, 0))
+        match cur_nt {
+            .Blocked => return .Blocked,
+            .Fence => return .Fence,
+            .DoorClosed => return .DoorClosed,
+            .Lava => return .Lava,
+            .DamageFire => return .DamageFire,
+            .DangerFire => { body_result = .DangerFire },
+            .Water => {
+                if dy == 0 {
+                    body_result = .Water
+                } else if body_result != .Water && body_result != .DangerFire {
+                    body_result = .Water
+                }
+            },
+            .Leaves => {
+                if dy == 0 && body_result == .Open {
+                    body_result = .Leaves
+                } else {
+                    return .Blocked
+                }
+            },
+            .DoorOpen => {
+                if dy == 0 && body_result == .Open {
+                    body_result = .DoorOpen
+                }
+            },
+            .Trapdoor => {
+                if dy == 0 && body_result == .Open {
+                    body_result = .Trapdoor
+                }
+            },
+            .Open => (),
+            .Walkable => (),
+        }
+        continue(dy + 1)
+    }
+
+    if body_result == .Water || body_result == .DangerFire || body_result == .Leaves {
+        return body_result
+    }
+
+    let below_nt = classify_raw(world, table, pos.offset(0, -1, 0))
+    if body_result == .DoorOpen {
+        if below_nt == .Blocked || below_nt == .Leaves || below_nt == .Trapdoor {
+            return .DoorOpen
+        }
+        return .Open
+    }
+    if body_result == .Trapdoor {
+        return .Trapdoor
+    }
+
+    match below_nt {
+        .Blocked => {
+            if is_adjacent_to_fire(world, table, pos) {
+                .DangerFire
+            } else {
+                .Walkable
+            }
+        },
+        .Leaves => .Walkable,
+        .Trapdoor => .Walkable,
+        .Fence => .Fence,
+        .Lava => .Lava,
+        .DamageFire => .DamageFire,
+        .DangerFire => .DangerFire,
+        _ => .Open,
+    }
+}

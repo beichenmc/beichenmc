@@ -1,0 +1,429 @@
+/// Non-blocking loopback HTTP/1.1 scrape server over `std.sys.Poll` + `std.sys.Net`.
+///
+/// Serves `GET /metrics`, `GET /flamegraph.html`, `GET /profile.json`, and `GET /healthz`.
+/// Rejects non-GET (`405`), unknown paths (`404`), and oversized headers (`431`).
+namespace xb_profiler
+
+pub const DEFAULT_LOOPBACK_IP: u32 = 2130706433u32
+pub const MAX_HTTP_CLIENTS: u64 = 16u64
+pub const MAX_HTTP_HEADER_BYTES: u64 = 4096u64
+pub const DEFAULT_FLAMEGRAPH_TITLE: str = "XBeichen Tick Profile"
+priv const HTTP_RECV_CHUNK: u64 = 2048u64
+priv const LISTENER_TOKEN: u64 = 9223372036854775808u64
+
+@derive(Copy, Eq, Show)
+pub enum MetricsHttpError {
+    BindFailed
+    PollFailed
+}
+
+priv struct HttpClient {
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    responded: bool,
+}
+
+priv fn HttpClient.new() -> HttpClient {
+    HttpClient {
+        inbox: std.bytes.Bytes.with_capacity(512u64),
+        outbox: std.bytes.Bytes.with_capacity(1024u64),
+        responded: false,
+    }
+}
+
+@derive(Copy)
+priv enum IoStep {
+    Moved { n: u64 }
+    Blocked
+    Ended
+    Failed
+}
+
+priv fn step_of(err: std.sys.IoError) -> IoStep {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv fn watch_token(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    raw: u64,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
+priv fn watch_client(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1u64, interest)
+}
+
+priv fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let res: IoStep = try {
+        let n = std.sys.Net.recv_upto(f, mut into, max_bytes)?
+        if n == 0u64 { .Ended } else { .Moved(n) }
+    } catch {
+        err => step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> IoStep needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let res: IoStep = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch {
+        err => step_of(err),
+    }
+    let _ = std.os.into_raw(move f)
+    res
+}
+
+priv fn flush_client(mut poll: std.sys.Poller, fd: i32, mut c: HttpClient) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: IoStep = loop (at: u64 = 0u64) {
+        if at == c.outbox.len() {
+            break .Moved(at)
+        }
+        match write_some(fd, c.outbox, at) {
+            .Moved(n) => {
+                if n == 0u64 {
+                    break .Moved(at)
+                }
+                continue(at + n)
+            },
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    match sent {
+        .Moved(n) => {
+            if n > 0u64 {
+                c.outbox.consume(n)
+            }
+            let want = if c.outbox.len() > 0u64 {
+                std.sys.Interest.of(.Readable).with(.Writable)
+            } else {
+                std.sys.Interest.of(.Readable)
+            }
+            watch_client(mut poll, fd, want)
+        },
+        _ => false,
+    }
+}
+
+priv fn has_header_end(buf: [u8]) -> bool {
+    let n = buf.len()
+    if n >= 4u64 {
+        for i in 0..(n - 3u64) {
+            if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+                return true
+            }
+        }
+    }
+    if n >= 2u64 {
+        for i in 0..(n - 1u64) {
+            if buf[i] == 10u8 && buf[i + 1u64] == 10u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn encode_http_response(mut out: std.bytes.Bytes, status: str, content_type: str, body: str) {
+    out.push_str("HTTP/1.1 ")
+    out.push_str(status)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    out.push_str(body)
+}
+
+priv fn build_response(p: TickProfiler, title: str, req_bytes: [u8], mut out: std.bytes.Bytes) {
+    let req_text = try {
+        std.text.from_utf8_slice(req_bytes)?
+    } catch {
+        std.Malformed { .. } => {
+            encode_http_response(mut out, "400 Bad Request", "text/plain; charset=utf-8", "bad request\n")
+            return
+        },
+    }
+    let lines = req_text.lines()
+    if lines.len() == 0u64 {
+        encode_http_response(mut out, "400 Bad Request", "text/plain; charset=utf-8", "bad request\n")
+        return
+    }
+    let first = lines[0].trim()
+    let parts = first.split(" ")
+    if parts.len() < 2u64 {
+        encode_http_response(mut out, "400 Bad Request", "text/plain; charset=utf-8", "bad request\n")
+        return
+    }
+    let method = parts[0]
+    let target = parts[1]
+    let qopt: Option<u64> = try { .Some(target.find("?")?) } catch { NotFound { .. } => .None }
+    let path = match qopt {
+        .Some(qi) => target[0..qi],
+        .None => target,
+    }
+    if method != "GET" {
+        encode_http_response(mut out, "405 Method Not Allowed", "text/plain; charset=utf-8", "method not allowed\n")
+        return
+    }
+    if path == "/metrics" {
+        encode_http_response(mut out, "200 OK", "text/plain; version=0.0.4; charset=utf-8", render_prometheus(p))
+    } else if path == "/flamegraph.html" {
+        encode_http_response(mut out, "200 OK", "text/html; charset=utf-8", render_flamegraph_html(p, title))
+    } else if path == "/profile.json" {
+        encode_http_response(mut out, "200 OK", "application/json", render_profile_json(p))
+    } else if path == "/healthz" {
+        encode_http_response(mut out, "200 OK", "text/plain; charset=utf-8", "ok\n")
+    } else {
+        encode_http_response(mut out, "404 Not Found", "text/plain; charset=utf-8", "not found\n")
+    }
+}
+
+pub struct MetricsHttpServer {
+    priv listener_fd: i32,
+    priv port: u16,
+    priv poll: std.sys.Poller,
+    priv title: str,
+    priv clients: Map<i32, HttpClient>,
+    priv ready: Vec<std.sys.PollEvent>,
+    priv closed: bool,
+}
+
+/// Binds a non-blocking loopback (`127.0.0.1:<port>`) HTTP scrape server.
+/// Pass `port = 0` for an ephemeral port.
+pub fn MetricsHttpServer.bind_loopback(port: u16) -> MetricsHttpServer needs { std.sys.Poll, std.sys.Net } fails { MetricsHttpError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(DEFAULT_LOOPBACK_IP), port)
+    let opts = std.sys.ListenOptions { reuse_addr: true, backlog: 32 }
+    let listener = try {
+        std.sys.Net.listen(addr, opts)?
+    } catch {
+        std.sys.IoError { .. } => fail .BindFailed,
+    }
+    let actual_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move listener)
+            fail .BindFailed
+        },
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let raw_listener = std.os.into_raw(move listener)
+    if !nb_ok {
+        close_fd(raw_listener)
+        fail .BindFailed
+    }
+    let poll_opt: Option<std.sys.Poller> = try {
+        .Some(std.sys.Poll.open()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(poll) = poll_opt else {
+        close_fd(raw_listener)
+        fail .PollFailed
+    }
+    if !watch_token(mut poll, raw_listener, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
+        std.sys.Poll.close(mut poll) ?? ()
+        close_fd(raw_listener)
+        fail .PollFailed
+    }
+    MetricsHttpServer {
+        listener_fd: raw_listener,
+        port: actual_port,
+        poll: move poll,
+        title: DEFAULT_FLAMEGRAPH_TITLE,
+        clients: Map.new(),
+        ready: Vec.with_capacity(std.sys.POLL_BATCH),
+        closed: false,
+    }
+}
+
+pub fn set_title(mut s: MetricsHttpServer, title: str) {
+    s.title = title.clone()
+}
+
+pub fn local_port(s: MetricsHttpServer) -> u16 {
+    s.port
+}
+
+priv fn close_client(mut s: MetricsHttpServer, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    let _ = s.clients.remove(fd)
+    std.sys.Poll.deregister(mut s.poll, fd) ?? ()
+    close_fd(fd)
+}
+
+priv fn accept_all(mut s: MetricsHttpServer) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(s.listener_fd)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        match next {
+            .None => break,
+            .Some(client) => {
+                let fd = std.os.into_raw(move client)
+                if s.clients.len() >= MAX_HTTP_CLIENTS {
+                    close_fd(fd)
+                } else if watch_client(mut s.poll, fd, std.sys.Interest.of(.Readable)) {
+                    s.clients.insert(fd, HttpClient.new())
+                } else {
+                    close_fd(fd)
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn on_client(
+    mut s: MetricsHttpServer,
+    p: TickProfiler,
+    fd: i32,
+    readable: bool,
+    writable: bool,
+    dead: bool,
+) needs { std.sys.Poll, std.sys.Net } {
+    if !s.clients.contains(fd) {
+        return
+    }
+    if dead && !readable {
+        close_client(mut s, fd)
+        return
+    }
+    let held = s.clients.remove(fd)
+    let .Some(c) = held else { return }
+    let open = true
+    if readable && !c.responded {
+        let allow_cap = MAX_HTTP_HEADER_BYTES + 1u64
+        let spare = if c.inbox.len() < allow_cap { allow_cap - c.inbox.len() } else { 0u64 }
+        if spare == 0u64 {
+            encode_http_response(
+                mut c.outbox,
+                "431 Request Header Fields Too Large",
+                "text/plain; charset=utf-8",
+                "request headers too large\n",
+            )
+            c.responded = true
+        } else {
+            let max_r = if spare < HTTP_RECV_CHUNK { spare } else { HTTP_RECV_CHUNK }
+            match read_some(fd, mut c.inbox, max_r) {
+                .Moved(_) => {
+                    if c.inbox.len() > MAX_HTTP_HEADER_BYTES {
+                        encode_http_response(
+                            mut c.outbox,
+                            "431 Request Header Fields Too Large",
+                            "text/plain; charset=utf-8",
+                            "request headers too large\n",
+                        )
+                        c.responded = true
+                    } else if has_header_end(c.inbox.view_of()) {
+                        build_response(p, s.title, c.inbox.view_of(), mut c.outbox)
+                        c.responded = true
+                    }
+                },
+                .Blocked => (),
+                _ => {
+                    open = false
+                },
+            }
+        }
+    }
+    if open && (writable || c.outbox.len() > 0u64) {
+        if !flush_client(mut s.poll, fd, mut c) {
+            open = false
+        }
+    }
+    if open && !dead && !(c.responded && c.outbox.len() == 0u64) {
+        s.clients.insert(fd, move c)
+    } else {
+        std.sys.Poll.deregister(mut s.poll, fd) ?? ()
+        close_fd(fd)
+    }
+}
+
+/// Non-blocking 0 ms poll accepting connections, parsing requests, and flushing responses.
+pub fn poll_once(mut s: MetricsHttpServer, p: TickProfiler) needs { std.sys.Poll, std.sys.Net } {
+    if s.closed {
+        return
+    }
+    let waited = try {
+        let _ = std.sys.Poll.wait(mut s.poll, mut s.ready, .Some(0u64))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !waited {
+        return
+    }
+    let n = s.ready.len()
+    for i in 0..n {
+        let ev = s.ready[i]
+        if ev.token.raw == LISTENER_TOKEN {
+            accept_all(mut s)
+        } else {
+            let fd = (ev.token.raw - 1u64).to_i32()
+            on_client(mut s, p, fd, ev.readable, ev.writable, ev.hangup || ev.error)
+        }
+    }
+}
+
+/// Closes all client sockets, the poll descriptor, and the listener socket. Idempotent.
+pub fn close(mut s: MetricsHttpServer) needs { std.sys.Poll, std.sys.Net } {
+    if s.closed {
+        return
+    }
+    s.closed = true
+    let fds: Vec<i32> = Vec.with_capacity(s.clients.len())
+    let kv = s.clients.keys_view()
+    for i in 0..kv.len() {
+        fds.push(kv[i])
+    }
+    for i in 0..fds.len() {
+        let fd = fds[i]
+        let _ = s.clients.remove(fd)
+        std.sys.Poll.deregister(mut s.poll, fd) ?? ()
+        close_fd(fd)
+    }
+    std.sys.Poll.close(mut s.poll) ?? ()
+    close_fd(s.listener_fd)
+}

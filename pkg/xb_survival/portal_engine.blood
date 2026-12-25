@@ -1,0 +1,1029 @@
+/// Pure vanilla 26.4.1 portal parity engine.
+/// Zero host capabilities (`caps: []`).
+namespace xb_survival
+
+// ---------------------------------------------------------------------------
+// Portal probe
+// ---------------------------------------------------------------------------
+
+priv struct OlpPortalAxis { x: bool }
+priv fn olp_axis_str(ax: bool) -> str { if ax { "x" } else { "z" } }
+priv fn olp_axis_of_portal(facts: xb_loot.OlpFacts, sid: u32) -> Option<bool> {
+    if xb_loot.olp_state_name(facts, sid) != "minecraft:nether_portal" { return .None }
+    match xb_loot.olp_state_prop(facts, sid, "axis") {
+        .Some(a) => if a == "x" { .Some(true) } else { .Some(false) },
+        .None => .None,
+    }
+}
+
+priv struct OlpBorder { cx: f64, cz: f64, size: f64 }
+priv fn olp_border_default() -> OlpBorder { OlpBorder { cx: 0.0, cz: 0.0, size: 59999968.0 } }
+priv fn olp_border_bounds(b: OlpBorder) -> (f64, f64, f64, f64) {
+    let half = b.size / 2.0
+    let lim = 29999984.0
+    let minx = xb_math.clamp_f64(b.cx - half, -lim, lim)
+    let maxx = xb_math.clamp_f64(b.cx + half, -lim, lim)
+    let minz = xb_math.clamp_f64(b.cz - half, -lim, lim)
+    let maxz = xb_math.clamp_f64(b.cz + half, -lim, lim)
+    (minx, minz, maxx, maxz)
+}
+priv fn olp_border_within(b: OlpBorder, x: f64, z: f64) -> bool {
+    let (x0, z0, x1, z1) = olp_border_bounds(b)
+    x >= x0 && x < x1 && z >= z0 && z < z1
+}
+priv fn olp_border_clamp(b: OlpBorder, x: f64, y: f64, z: f64) -> xb_math.BlockPos {
+    let (x0, z0, x1, z1) = olp_border_bounds(b)
+    let eps = 9.999999747378752e-6
+    let cx = xb_math.clamp_f64(x, x0, x1 - eps)
+    let cz = xb_math.clamp_f64(z, z0, z1 - eps)
+    xb_math.BlockPos.new(xb_math.floor_f64(cx), xb_math.floor_f64(y), xb_math.floor_f64(cz))
+}
+
+priv struct OlpRect { min: xb_math.BlockPos, s1: i32, s2: i32 }
+
+priv fn olp_dir_delta(axis: bool, pos: bool) -> (i32, i32, i32) {
+    if axis { (if pos { 1i32 } else { -1i32 }, 0i32, 0i32) } else { (0i32, 0i32, if pos { 1i32 } else { -1i32 }) }
+}
+priv fn olp_axis_delta(axis: i32, pos: bool) -> (i32, i32, i32) {
+    let s = if pos { 1i32 } else { -1i32 }
+    if axis == 0i32 { (s, 0i32, 0i32) } else if axis == 1i32 { (0i32, s, 0i32) } else { (0i32, 0i32, s) }
+}
+priv fn olp_off(p: xb_math.BlockPos, d: (i32, i32, i32), n: i32) -> xb_math.BlockPos {
+    xb_math.BlockPos.new(p.x + d.0 * n, p.y + d.1 * n, p.z + d.2 * n)
+}
+
+priv fn olp_get_limit(
+    data: xb_loot.OlpData, facts: xb_loot.OlpFacts, world: xb_loot.OlpWorld,
+    p: xb_math.BlockPos, d: (i32, i32, i32), limit: i32,
+    want: u32, use_state: bool,
+) -> i32 {
+    let max = 0i32
+    let cur = p
+    while max < limit {
+        cur = xb_math.BlockPos.new(cur.x + d.0, cur.y + d.1, cur.z + d.2)
+        let s = xb_loot.olp_world_get(world, cur.x, cur.y, cur.z)
+        let ok = if use_state { s == want } else { s == want }
+        if !ok { break }
+        max += 1i32
+    }
+    max
+}
+
+priv fn olp_get_max_rect(cols: Vec<i32>) -> (i32, i32, i32) {
+    let max_start = 0i32
+    let max_end = 0i32
+    let max_h = 0i32
+    let stack: Vec<i32> = []
+    stack.push(0i32)
+    for col in 1..cols.len() + 1u64 {
+        let h = if col == cols.len() { 0i32 } else { cols[col] }
+        loop {
+            if stack.len() == 0u64 { break }
+            let top = stack[stack.len() - 1u64]
+            let sh = cols[top.to_u64()]
+            if h >= sh { break }
+            let _ = stack.pop() catch { NotFound => 0i32 }
+            let start = if stack.len() == 0u64 { 0i32 } else { stack[stack.len() - 1u64] + 1i32 }
+            if sh * (col.to_i32() - start) > max_h * (max_end - max_start) {
+                max_end = col.to_i32()
+                max_start = start
+                max_h = sh
+            }
+        }
+        stack.push(col.to_i32())
+    }
+    (max_start, max_end - 1i32, max_h)
+}
+
+priv fn olp_largest_rect(
+    data: xb_loot.OlpData, facts: xb_loot.OlpFacts, world: xb_loot.OlpWorld,
+    center: xb_math.BlockPos, ax1: bool, lim1: i32, lim2: i32, want: u32,
+) -> OlpRect {
+    let a1 = if ax1 { 0i32 } else { 2i32 }
+    let n1 = olp_axis_delta(a1, false)
+    let p1 = olp_axis_delta(a1, true)
+    let n2 = olp_axis_delta(1i32, false)
+    let p2 = olp_axis_delta(1i32, true)
+    let neg1 = olp_get_limit(data, facts, world, center, n1, lim1, want, true)
+    let pos1 = olp_get_limit(data, facts, world, center, p1, lim1, want, true)
+    let ci1 = neg1
+    let bounds: Vec<(i32, i32)> = []
+    for _ in 0..(ci1 + 1i32 + pos1).to_u64() { bounds.push((0i32, 0i32)) }
+    let b0 = (olp_get_limit(data, facts, world, center, n2, lim2, want, true), olp_get_limit(data, facts, world, center, p2, lim2, want, true))
+    bounds[ci1.to_u64()] = b0
+    let ci2 = b0.0
+    for i in 1..=neg1 {
+        let last = bounds[(ci1 - (i - 1i32)).to_u64()]
+        let at = olp_off(center, n1, i)
+        bounds[(ci1 - i).to_u64()] = (olp_get_limit(data, facts, world, at, n2, last.0, want, true), olp_get_limit(data, facts, world, at, p2, last.1, want, true))
+    }
+    for i in 1..=pos1 {
+        let last = bounds[(ci1 + i - 1i32).to_u64()]
+        let at = olp_off(center, p1, i)
+        bounds[(ci1 + i).to_u64()] = (olp_get_limit(data, facts, world, at, n2, last.0, want, true), olp_get_limit(data, facts, world, at, p2, last.1, want, true))
+    }
+    let min1 = 0i32
+    let min2 = 0i32
+    let size1 = 0i32
+    let size2 = 0i32
+    let cols: Vec<i32> = []
+    for _ in 0..bounds.len() { cols.push(0i32) }
+    let i2 = ci2
+    while i2 >= 0 {
+        for i1 in 0..bounds.len() {
+            let b = bounds[i1]
+            let mn2 = ci2 - b.0
+            let mx2 = ci2 + b.1
+            cols[i1] = if i2 >= mn2 && i2 <= mx2 { mx2 + 1i32 - i2 } else { 0i32 }
+        }
+        let (bs0, bs1, ns2) = olp_get_max_rect(cols)
+        let ns1 = 1i32 + bs1 - bs0
+        if ns1 * ns2 > size1 * size2 {
+            min1 = bs0
+            min2 = i2
+            size1 = ns1
+            size2 = ns2
+        }
+        i2 -= 1i32
+    }
+    let d1 = min1 - ci1
+    let d2 = min2 - ci2
+    let base = if d1 >= 0 { olp_off(center, p1, d1) } else { olp_off(center, n1, -d1) }
+    let corner = if d2 >= 0 { olp_off(base, p2, d2) } else { olp_off(base, n2, -d2) }
+    OlpRect { min: corner, s1: size1, s2: size2 }
+}
+
+priv fn olp_axis_coord(p: xb_math.BlockPos, axis: bool) -> i32 { if axis { p.x } else { p.z } }
+priv fn olp_axis_coord_f64(p: (f64, f64, f64), axis: bool) -> f64 { if axis { p.0 } else { p.2 } }
+priv fn olp_axis_pos(p: xb_math.BlockPos, axis: bool) -> (i32, i32, i32) {
+    if axis { (1i32, 0i32, 0i32) } else { (0i32, 0i32, 1i32) }
+}
+
+priv fn olp_relative_position(rect: OlpRect, axis: bool, pos: (f64, f64, f64), dims: (f32, f32)) -> (f64, f64, f64) {
+    let width = rect.s1.to_f64() - dims.0.to_f64()
+    let height = rect.s2.to_f64() - dims.1.to_f64()
+    let right = if width > 0.0 {
+        let start = olp_axis_coord(rect.min, axis).to_f64() + dims.0.to_f64() / 2.0
+        let v = (olp_axis_coord_f64(pos, axis) - start) / width
+        xb_math.clamp_f64(v, 0.0, 1.0)
+    } else { 0.5 }
+    let up = if height > 0.0 {
+        let v = (pos.1 - rect.min.y.to_f64()) / height
+        xb_math.clamp_f64(v, 0.0, 1.0)
+    } else { 0.0 }
+    let fwd_axis = !axis
+    let fwd = olp_axis_coord_f64(pos, fwd_axis) - (olp_axis_coord(rect.min, fwd_axis).to_f64() + 0.5)
+    (right, up, fwd)
+}
+
+priv fn olp_entity_relative_position(rect: OlpRect, axis: bool, pos: (f64, f64, f64), dims: (f32, f32), resets: bool) -> (f64, f64, f64) {
+    let (r, u, f) = olp_relative_position(rect, axis, pos, dims)
+    (r, u, if resets { 0.0 } else { f })
+}
+
+priv fn olp_arrival_position(rect: OlpRect, dest_axis: bool, src_axis: bool, off: (f64, f64, f64), dims: (f32, f32)) -> (f64, f64, f64, f32) {
+    let width = rect.s1.to_f64()
+    let height = rect.s2.to_f64()
+    let rot = if dest_axis == src_axis { 0.0f32 } else { 90.0f32 }
+    let off_right = dims.0.to_f64() / 2.0 + (width - dims.0.to_f64()) * off.0
+    let off_up = (height - dims.1.to_f64()) * off.1
+    let off_fwd = 0.5 + off.2
+    let x = rect.min.x.to_f64() + if dest_axis { off_right } else { off_fwd }
+    let y = rect.min.y.to_f64() + off_up
+    let z = rect.min.z.to_f64() + if dest_axis { off_fwd } else { off_right }
+    (x, y, z, rot)
+}
+
+priv struct OlpPortalSide {
+    world: xb_loot.OlpWorld,
+    before: Map<i64, u32>,
+    touched: Map<i64, bool>,
+    portal_records: Vec<(xb_math.BlockPos, u64)>,
+    border: OlpBorder,
+    dim: str,
+}
+
+priv fn olp_side_new(facts: xb_loot.OlpFacts, spec: std.json.Cursor, dim: str) -> Result<OlpPortalSide, str> {
+    let world = xb_loot.olp_world_new(facts)
+    let before: Map<i64, u32> = Map.new()
+    let portal_records: Vec<(xb_math.BlockPos, u64)> = []
+    if xb_loot.olp_field(spec, "cells") is .Some(cells) {
+        let cur = cells
+        loop {
+            let .Some(cell) = xb_loot.olp_next_elem(mut cur) else { break }
+            let .Some(c0) = xb_loot.olp_idx(cell, 0u64) else { continue }
+            let .Some(c1) = xb_loot.olp_idx(cell, 1u64) else { continue }
+            let .Some(c2) = xb_loot.olp_idx(cell, 2u64) else { continue }
+            let .Some(c3) = xb_loot.olp_idx(cell, 3u64) else { continue }
+            let x = (xb_loot.olp_i64(c0) ?? 0i64).to_i32()
+            let y = (xb_loot.olp_i64(c1) ?? 0i64).to_i32()
+            let z = (xb_loot.olp_i64(c2) ?? 0i64).to_i32()
+            let sid = (xb_loot.olp_i64(c3) ?? 0i64).to_u32()
+            if sid.to_u64() >= facts.states.len() { return .Err("missing ${xb_loot.olp_state_desc(facts, sid)}") }
+            let p = xb_math.BlockPos.new(x, y, z)
+            if !xb_loot.olp_state_air(facts, sid) {
+                xb_loot.olp_world_set(mut world, x, y, z, sid)
+                before.insert(p.pack_long(), sid)
+            }
+            if facts.states[sid.to_u64()].name == "minecraft:nether_portal" {
+                portal_records.push((p, portal_records.len()))
+            }
+        }
+    }
+    let border = olp_border_default()
+    if xb_loot.olp_field(spec, "border") is .Some(bc) {
+        border.cx = match xb_loot.olp_idx(bc, 0u64) { .Some(c) => xb_loot.olp_f64(c) ?? 0.0, .None => 0.0 }
+        border.cz = match xb_loot.olp_idx(bc, 1u64) { .Some(c) => xb_loot.olp_f64(c) ?? 0.0, .None => 0.0 }
+        border.size = match xb_loot.olp_idx(bc, 2u64) { .Some(c) => xb_loot.olp_f64(c) ?? 0.0, .None => 0.0 }
+    }
+    .Ok(OlpPortalSide { world, before, touched: Map.new(), portal_records, border, dim: dim.clone() })
+}
+
+priv fn olp_poi_records(spec: std.json.Cursor, base: Vec<(xb_math.BlockPos, u64)>) -> Vec<(xb_math.BlockPos, u64)> {
+    let out = base.clone()
+    let seq = out.len()
+    if xb_loot.olp_field(spec, "pois") is .Some(ps) {
+        let cur = ps
+        loop {
+            let .Some(p) = xb_loot.olp_next_elem(mut cur) else { break }
+            let .Some(c0) = xb_loot.olp_idx(p, 0u64) else { continue }
+            let .Some(c1) = xb_loot.olp_idx(p, 1u64) else { continue }
+            let .Some(c2) = xb_loot.olp_idx(p, 2u64) else { continue }
+            out.push((xb_math.BlockPos.new((xb_loot.olp_i64(c0) ?? 0i64).to_i32(), (xb_loot.olp_i64(c1) ?? 0i64).to_i32(), (xb_loot.olp_i64(c2) ?? 0i64).to_i32()), seq))
+            seq += 1u64
+        }
+    }
+    out
+}
+
+priv fn olp_find_portal(
+    data: xb_loot.OlpData, facts: xb_loot.OlpFacts, side: OlpPortalSide, approx: xb_math.BlockPos, radius: i32, records: Vec<(xb_math.BlockPos, u64)>,
+) -> Option<xb_math.BlockPos> {
+    let best: Option<xb_math.BlockPos> = .None
+    let best_dist = std.i64.MAX
+    let best_y = std.i32.MAX
+    // order: chunk z, chunk x, section y, record insertion
+    let order: Vec<(i32, i32, i32, u64, xb_math.BlockPos)> = []
+    for i in 0..records.len() {
+        let p = records[i].0
+        order.push((p.z >> 4, p.x >> 4, p.y >> 4, records[i].1, p))
+    }
+    order.sort_by { a, b =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater }
+        else if a.1 < b.1 { Ordering.Less } else if a.1 > b.1 { Ordering.Greater }
+        else if a.2 < b.2 { Ordering.Less } else if a.2 > b.2 { Ordering.Greater }
+        else if a.3 < b.3 { Ordering.Less } else if a.3 > b.3 { Ordering.Greater } else { Ordering.Equal }
+    }
+    for i in 0..order.len() {
+        let p = order[i].4
+        if (p.x - approx.x).abs() > radius || (p.z - approx.z).abs() > radius { continue }
+        if !olp_border_within(side.border, p.x.to_f64(), p.z.to_f64()) { continue }
+        let sid = xb_loot.olp_world_get(side.world, p.x, p.y, p.z)
+        if olp_axis_of_portal(facts, sid) is .None { continue }
+        let dx = (p.x - approx.x).to_i64()
+        let dy = (p.y - approx.y).to_i64()
+        let dz = (p.z - approx.z).to_i64()
+        let dist = dx * dx + dy * dy + dz * dz
+        if dist < best_dist || (dist == best_dist && p.y < best_y) {
+            best_dist = dist
+            best_y = p.y
+            best = .Some(p)
+        }
+    }
+    best
+}
+
+priv fn olp_spiral(center: xb_math.BlockPos, radius: i32) -> Vec<xb_math.BlockPos> {
+    let dirs: Vec<(i32, i32, i32)> = [(1, 0, 0), (0, 0, 1), (-1, 0, 0), (0, 0, -1)]
+    let out: Vec<xb_math.BlockPos> = []
+    let cursor = xb_math.BlockPos.new(center.x, center.y, center.z + 1)
+    let legs = 4i32 * radius
+    let leg = -1i32
+    let leg_size = 0i32
+    let leg_index = 0i32
+    loop {
+        let d = dirs[((leg + 4i32) % 4i32).to_u64()]
+        cursor = xb_math.BlockPos.new(cursor.x + d.0, cursor.y + d.1, cursor.z + d.2)
+        if leg_index >= leg_size {
+            if leg >= legs { break }
+            leg += 1i32
+            leg_index = 0i32
+            leg_size = leg / 2i32 + 1i32
+        }
+        leg_index += 1i32
+        out.push(cursor)
+    }
+    out
+}
+
+priv fn olp_height_at(facts: xb_loot.OlpFacts, world: xb_loot.OlpWorld, x: i32, z: i32, min_y: i32) -> i32 {
+    // motion blocking heightmap over the level's cells
+    let best = min_y
+    let y = 319i32
+    while y >= min_y {
+        let sid = xb_loot.olp_world_get(world, x, y, z)
+        if !xb_loot.olp_state_air(facts, sid) {
+            let nm = xb_loot.olp_state_name(facts, sid)
+            if nm != "minecraft:water" && nm != "minecraft:lava" {
+                return y + 1i32
+            }
+            best = y + 1i32
+        }
+        y -= 1i32
+    }
+    best
+}
+
+priv fn olp_side_changes(facts: xb_loot.OlpFacts, side: OlpPortalSide, mut out: std.bytes.Bytes) -> Result<(), str> {
+    out.push_str("level ${side.dim}")
+    out.push_byte(10u8)
+    let air = facts.defaults.lookup("minecraft:air") ?? 0u32
+    let keys: Map<i64, bool> = Map.new()
+    let before_keys = side.before.keys()
+    for i in 0..before_keys.len() { keys.insert(before_keys[i], true) }
+    let touched_keys = side.touched.keys()
+    for i in 0..touched_keys.len() { keys.insert(touched_keys[i], true) }
+    let poslist: Vec<(i32, i32, i32)> = []
+    let ks = keys.keys()
+    for i in 0..ks.len() {
+        let p = xb_math.BlockPos.unpack_long(ks[i])
+        poslist.push((p.x, p.y, p.z))
+    }
+    poslist.sort_by { a, b =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater }
+        else if a.1 < b.1 { Ordering.Less } else if a.1 > b.1 { Ordering.Greater }
+        else if a.2 < b.2 { Ordering.Less } else if a.2 > b.2 { Ordering.Greater } else { Ordering.Equal }
+    }
+    for i in 0..poslist.len() {
+        let (x, y, z) = poslist[i]
+        let key = xb_math.BlockPos.new(x, y, z).pack_long()
+        let was = side.before.lookup(key) ?? air
+        let now = xb_loot.olp_world_get(side.world, x, y, z)
+        if now != was {
+            if now.to_u64() >= facts.states.len() {
+                return .Err("missing ${xb_loot.olp_state_desc(facts, now)}")
+            }
+            out.push_str("set ${x},${y},${z} ${now}")
+            out.push_byte(10u8)
+        }
+    }
+    .Ok(())
+}
+
+priv fn olp_state_solid(data: xb_loot.OlpData, facts: xb_loot.OlpFacts, sid: u32) -> bool {
+    if sid.to_u64() >= facts.states.len() { return false }
+    xb_loot.olp_block_solid(data, facts.states[sid.to_u64()].name)
+}
+
+priv fn olp_col_lower_bound(entries: Vec<(i64, i32)>, key: i64) -> u64 {
+    let lo = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if entries[mid].0 < key { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn olp_create_portal(
+    facts: xb_loot.OlpFacts, mut side: OlpPortalSide, origin: xb_math.BlockPos, axis: bool,
+    min_y: i32, max_placeable_y: i32, data: xb_loot.OlpData,
+) -> Option<OlpRect> {
+    let dir = if axis { (1i32, 0i32, 0i32) } else { (0i32, 0i32, 1i32) }
+    let cw = if axis { (0i32, 0i32, 1i32) } else { (1i32, 0i32, 0i32) }
+    let full_dist = -1.0f64
+    let full_pos: Option<xb_math.BlockPos> = .None
+    let part_dist = -1.0f64
+    let part_pos: Option<xb_math.BlockPos> = .None
+    // Sparse column map: the motion-blocking cells of each column, sorted y descending. Every
+    // replaceable run in a column yields its bottom for the candidate base, so the spiral scan never
+    // walks the air below the terrain repeatedly.
+    let entries: Vec<(i64, i32)> = []
+    let bkeys = side.world.blocks.keys()
+    for i in 0..bkeys.len() {
+        let key = bkeys[i]
+        let bsid = side.world.blocks.lookup(key) ?? 0u32
+        if xb_loot.olp_state_air(facts, bsid) { continue }
+        if olp_can_replace(facts, bsid) { continue }
+        let bp = xb_math.BlockPos.unpack_long(key)
+        let kx = bp.x.to_i64() & 4294967295i64
+        let kz = bp.z.to_i64() & 4294967295i64
+        entries.push(((kx << 32) + kz, bp.y))
+    }
+    entries.sort_by { a, b =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater }
+        else if a.1 > b.1 { Ordering.Less } else if a.1 < b.1 { Ordering.Greater } else { Ordering.Equal }
+    }
+    let spiral = olp_spiral(origin, 16i32)
+    for si in 0..spiral.len() {
+        let cp = spiral[si]
+        if !olp_border_within(side.border, cp.x.to_f64(), cp.z.to_f64()) || !olp_border_within(side.border, (cp.x + dir.0).to_f64(), (cp.z + dir.2).to_f64()) {
+            continue
+        }
+        let hk = ((cp.x.to_i64() & 4294967295i64) << 32) + (cp.z.to_i64() & 4294967295i64)
+        let idx = olp_col_lower_bound(entries, hk)
+        let has_col = idx < entries.len() && entries[idx].0 == hk
+        let top_y = if has_col { entries[idx].1 } else { -999999i32 }
+        let hh = if top_y > -999999i32 { top_y + 1i32 } else { min_y }
+        let h = if max_placeable_y < hh { max_placeable_y } else { hh }
+        let cands: Vec<i32> = []
+        let cur_top = h
+        let j = idx
+        while j < entries.len() && entries[j].0 == hk {
+            let by = entries[j].1
+            j += 1u64
+            if by > h { continue }
+            if by < min_y { break }
+            if cur_top > by { cands.push(by + 1i32) }
+            cur_top = by - 1i32
+            if cur_top < min_y { break }
+        }
+        if cur_top >= min_y { cands.push(min_y) }
+        for ci in 0..cands.len() {
+            let base_y = cands[ci]
+            if base_y + 4i32 > max_placeable_y { continue }
+            let base = xb_math.BlockPos.new(cp.x, base_y, cp.z)
+            if olp_can_host(data, facts, side.world, base, dir, cw, 0i32) {
+                let dx = (base.x - origin.x).to_f64()
+                let dy2 = (base.y - origin.y).to_f64()
+                let dz = (base.z - origin.z).to_f64()
+                let distance = dx * dx + dy2 * dy2 + dz * dz
+                let full = olp_can_host(data, facts, side.world, base, dir, cw, -1i32) && olp_can_host(data, facts, side.world, base, dir, cw, 1i32)
+                if full && (full_dist == -1.0 || full_dist > distance) {
+                    full_dist = distance
+                    full_pos = .Some(base)
+                }
+                if full_dist == -1.0 && (part_dist == -1.0 || part_dist > distance) {
+                    part_dist = distance
+                    part_pos = .Some(base)
+                }
+            }
+        }
+    }
+    if full_dist == -1.0 && part_dist != -1.0 {
+        full_pos = part_pos
+        full_dist = part_dist
+    }
+    let base = if full_dist == -1.0 {
+        let min_start = std.num.max(min_y + 1i32, 70i32)
+        let max_start = max_placeable_y - 9i32
+        if max_start < min_start { return .None }
+        let pos0 = xb_math.BlockPos.new(origin.x - dir.0, xb_math.clamp_i32(origin.y, min_start, max_start), origin.z - dir.2)
+        let pos = olp_border_clamp(side.border, pos0.x.to_f64(), pos0.y.to_f64(), pos0.z.to_f64())
+        let obsidian = facts.defaults.lookup("minecraft:obsidian") ?? 0u32
+        let air = facts.defaults.lookup("minecraft:air") ?? 0u32
+        for bx in -1i32..2i32 {
+            for width in 0i32..2i32 {
+                for height in -1i32..3i32 {
+                    let p = xb_math.BlockPos.new(pos.x + width * dir.0 + bx * cw.0, pos.y + height, pos.z + width * dir.2 + bx * cw.2)
+                    let st = if height < 0i32 { obsidian } else { air }
+                    xb_loot.olp_world_set(mut side.world, p.x, p.y, p.z, st)
+                    side.touched.insert(p.pack_long(), true)
+                }
+            }
+        }
+        pos
+    } else {
+        match full_pos { .Some(p) => p, .None => return .None }
+    }
+    let obsidian = facts.defaults.lookup("minecraft:obsidian") ?? 0u32
+    for width in -1i32..3i32 {
+        for height in -1i32..4i32 {
+            if width == -1i32 || width == 2i32 || height == -1i32 || height == 3i32 {
+                let p = xb_math.BlockPos.new(base.x + width * dir.0, base.y + height, base.z + width * dir.2)
+                xb_loot.olp_world_set(mut side.world, p.x, p.y, p.z, obsidian)
+                side.touched.insert(p.pack_long(), true)
+            }
+        }
+    }
+    let portal = facts.defaults.lookup("minecraft:nether_portal") ?? 0u32
+    let portal_sid = match xb_loot.olp_state_by_name_props(facts, "minecraft:nether_portal", [("axis", olp_axis_str(axis))]) { .Some(s) => s, .None => portal }
+    for width in 0i32..2i32 {
+        for height in 0i32..3i32 {
+            let p = xb_math.BlockPos.new(base.x + width * dir.0, base.y + height, base.z + width * dir.2)
+            xb_loot.olp_world_set(mut side.world, p.x, p.y, p.z, portal_sid)
+            side.touched.insert(p.pack_long(), true)
+        }
+    }
+    .Some(OlpRect { min: base, s1: 2i32, s2: 3i32 })
+}
+
+priv fn olp_can_replace(facts: xb_loot.OlpFacts, sid: u32) -> bool {
+    if sid.to_u64() >= facts.states.len() { return true }
+    let s = facts.states[sid.to_u64()]
+    if s.is_air { return true }
+    if s.has_fluid { return false }
+    s.name == "minecraft:fire" || s.name == "minecraft:soul_fire" || s.name == "minecraft:short_grass" || s.name == "minecraft:tall_grass" || s.name == "minecraft:grass" || s.name == "minecraft:snow" || s.name == "minecraft:vine"
+}
+
+priv fn olp_can_host(
+    data: xb_loot.OlpData, facts: xb_loot.OlpFacts, world: xb_loot.OlpWorld,
+    origin: xb_math.BlockPos, dir: (i32, i32, i32), cw: (i32, i32, i32), offset: i32,
+) -> bool {
+    for width in -1i32..3i32 {
+        for height in -1i32..4i32 {
+            let p = xb_math.BlockPos.new(origin.x + dir.0 * width + cw.0 * offset, origin.y + height, origin.z + dir.2 * width + cw.2 * offset)
+            let sid = xb_loot.olp_world_get(world, p.x, p.y, p.z)
+            if height < 0i32 && !olp_state_solid(data, facts, sid) { return false }
+            if height >= 0i32 && !olp_can_replace(facts, sid) { return false }
+        }
+    }
+    true
+}
+
+priv struct OlpVoxels {
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    zs: Vec<f64>,
+    full: Vec<bool>,
+}
+
+priv fn olp_vox_empty() -> OlpVoxels {
+    OlpVoxels { xs: [], ys: [], zs: [], full: [] }
+}
+
+priv fn olp_vox_from_box(b: (f64, f64, f64, f64, f64, f64)) -> OlpVoxels {
+    OlpVoxels {
+        xs: [b.0, b.3],
+        ys: [b.1, b.4],
+        zs: [b.2, b.5],
+        full: [true],
+    }
+}
+
+priv fn olp_vox_clone(v: OlpVoxels) -> OlpVoxels {
+    let xs: Vec<f64> = []
+    for i in 0..v.xs.len() { xs.push(v.xs[i]) }
+    let ys: Vec<f64> = []
+    for i in 0..v.ys.len() { ys.push(v.ys[i]) }
+    let zs: Vec<f64> = []
+    for i in 0..v.zs.len() { zs.push(v.zs[i]) }
+    let full: Vec<bool> = []
+    for i in 0..v.full.len() { full.push(v.full[i]) }
+    OlpVoxels { xs, ys, zs, full }
+}
+
+priv fn olp_vox_dims(v: OlpVoxels) -> (u64, u64, u64) {
+    let nx = if v.xs.len() > 0u64 { v.xs.len() - 1u64 } else { 0u64 }
+    let ny = if v.ys.len() > 0u64 { v.ys.len() - 1u64 } else { 0u64 }
+    let nz = if v.zs.len() > 0u64 { v.zs.len() - 1u64 } else { 0u64 }
+    (nx, ny, nz)
+}
+
+priv fn olp_vox_is_empty(v: OlpVoxels) -> bool {
+    for i in 0..v.full.len() {
+        if v.full[i] { return false }
+    }
+    true
+}
+
+priv fn olp_vox_merge_coords(a: Vec<f64>, b: Vec<f64>) -> Vec<f64> {
+    let all: Vec<f64> = []
+    for i in 0..a.len() { all.push(a[i]) }
+    for i in 0..b.len() { all.push(b[i]) }
+    all.sort_by { p, q =>
+        if p < q { Ordering.Less } else if p > q { Ordering.Greater } else { Ordering.Equal }
+    }
+    let out: Vec<f64> = []
+    for i in 0..all.len() {
+        if out.len() == 0u64 || all[i] - out[out.len() - 1u64] >= 1.0e-7 {
+            out.push(all[i])
+        }
+    }
+    out
+}
+
+priv fn olp_vox_cell(coords: Vec<f64>, v: f64) -> Option<u64> {
+    if coords.len() < 2u64 || v < coords[0] || v >= coords[coords.len() - 1u64] {
+        return .None
+    }
+    let i = 0u64
+    while i < coords.len() && coords[i] <= v {
+        i += 1u64
+    }
+    if i == 0u64 { .None } else { .Some(i - 1u64) }
+}
+
+priv fn olp_vox_join_unopt(first: OlpVoxels, second: OlpVoxels, is_or: bool) -> OlpVoxels {
+    let first_only = true
+    let second_only = is_or
+    if olp_vox_is_empty(first) {
+        return if second_only { olp_vox_clone(second) } else { olp_vox_empty() }
+    }
+    if olp_vox_is_empty(second) {
+        return if first_only { olp_vox_clone(first) } else { olp_vox_empty() }
+    }
+    let xs = olp_vox_merge_coords(first.xs, second.xs)
+    let ys = olp_vox_merge_coords(first.ys, second.ys)
+    let zs = olp_vox_merge_coords(first.zs, second.zs)
+    let nx = if xs.len() > 0u64 { xs.len() - 1u64 } else { 0u64 }
+    let ny = if ys.len() > 0u64 { ys.len() - 1u64 } else { 0u64 }
+    let nz = if zs.len() > 0u64 { zs.len() - 1u64 } else { 0u64 }
+    let full: Vec<bool> = []
+    for _ in 0..(nx * ny * nz) { full.push(false) }
+    let (fx, fy, fz) = olp_vox_dims(first)
+    let (sx, sy, sz) = olp_vox_dims(second)
+    for x in 0..nx {
+        let mx = xs[x] + 0.5 * (xs[x + 1u64] - xs[x])
+        let ax = olp_vox_cell(first.xs, mx)
+        let bx = olp_vox_cell(second.xs, mx)
+        for y in 0..ny {
+            let my = ys[y] + 0.5 * (ys[y + 1u64] - ys[y])
+            let ay = olp_vox_cell(first.ys, my)
+            let by = olp_vox_cell(second.ys, my)
+            for z in 0..nz {
+                let mz = zs[z] + 0.5 * (zs[z + 1u64] - zs[z])
+                let az = olp_vox_cell(first.zs, mz)
+                let bz = olp_vox_cell(second.zs, mz)
+                let a = match (ax, ay, az) {
+                    (.Some(i), .Some(j), .Some(k)) => i < fx && j < fy && k < fz && first.full[(i * fy + j) * fz + k],
+                    _ => false,
+                }
+                let b = match (bx, by, bz) {
+                    (.Some(i), .Some(j), .Some(k)) => i < sx && j < sy && k < sz && second.full[(i * sy + j) * sz + k],
+                    _ => false,
+                }
+                full[(x * ny + y) * nz + z] = if is_or { a || b } else { a && !b }
+            }
+        }
+    }
+    OlpVoxels { xs, ys, zs, full }
+}
+
+priv fn olp_vox_is_full(s: Vec<bool>, nx: u64, ny: u64, nz: u64, x: u64, y: u64, z: u64) -> bool {
+    x < nx && y < ny && z < nz && s[(x * ny + y) * nz + z]
+}
+
+priv fn olp_vox_z_strip_full(s: Vec<bool>, nx: u64, ny: u64, nz: u64, sz: u64, ez: u64, x: u64, y: u64) -> bool {
+    if x >= nx || y >= ny { return false }
+    for z in sz..ez {
+        if z >= nz || !s[(x * ny + y) * nz + z] { return false }
+    }
+    true
+}
+
+priv fn olp_vox_xz_rect_full(s: Vec<bool>, nx: u64, ny: u64, nz: u64, sx: u64, ex: u64, sz: u64, ez: u64, y: u64) -> bool {
+    for x in sx..ex {
+        if !olp_vox_z_strip_full(s, nx, ny, nz, sz, ez, x, y) { return false }
+    }
+    true
+}
+
+priv fn olp_vox_clear_z_strip(mut s: Vec<bool>, ny: u64, nz: u64, sz: u64, ez: u64, x: u64, y: u64) {
+    for z in sz..ez {
+        s[(x * ny + y) * nz + z] = false
+    }
+}
+
+priv fn olp_vox_boxes(v: OlpVoxels) -> Vec<(f64, f64, f64, f64, f64, f64)> {
+    let (nx, ny, nz) = olp_vox_dims(v)
+    let s: Vec<bool> = []
+    for i in 0..v.full.len() { s.push(v.full[i]) }
+    let out: Vec<(f64, f64, f64, f64, f64, f64)> = []
+    for y in 0..ny {
+        for x in 0..nx {
+            let has_start = false
+            let start_z = 0u64
+            for z in 0..=nz {
+                if olp_vox_is_full(s, nx, ny, nz, x, y, z) {
+                    if !has_start {
+                        has_start = true
+                        start_z = z
+                    }
+                    continue
+                }
+                if !has_start { continue }
+                let end_x = x
+                let end_y = y
+                olp_vox_clear_z_strip(mut s, ny, nz, start_z, z, x, y)
+                while olp_vox_z_strip_full(s, nx, ny, nz, start_z, z, end_x + 1u64, y) {
+                    olp_vox_clear_z_strip(mut s, ny, nz, start_z, z, end_x + 1u64, y)
+                    end_x += 1u64
+                }
+                while olp_vox_xz_rect_full(s, nx, ny, nz, x, end_x + 1u64, start_z, z, end_y + 1u64) {
+                    for cx in x..=end_x {
+                        olp_vox_clear_z_strip(mut s, ny, nz, start_z, z, cx, end_y + 1u64)
+                    }
+                    end_y += 1u64
+                }
+                out.push((v.xs[x], v.ys[y], v.zs[start_z], v.xs[end_x + 1u64], v.ys[end_y + 1u64], v.zs[z]))
+                has_start = false
+            }
+        }
+    }
+    out
+}
+
+priv fn olp_vox_optimize(v: OlpVoxels) -> OlpVoxels {
+    let boxes = olp_vox_boxes(v)
+    let acc = olp_vox_empty()
+    for i in 0..boxes.len() {
+        let fb = olp_vox_from_box(boxes[i])
+        acc = olp_vox_join_unopt(acc, fb, true)
+    }
+    acc
+}
+
+priv fn olp_vox_join(first: OlpVoxels, second: OlpVoxels, is_or: bool) -> OlpVoxels {
+    olp_vox_optimize(olp_vox_join_unopt(first, second, is_or))
+}
+
+priv fn olp_closest_free_point(
+    allowed: (f64, f64, f64, f64, f64, f64),
+    obstacles: Vec<(f64, f64, f64, f64, f64, f64)>,
+    point: xb_math.Vec3,
+) -> Option<xb_math.Vec3> {
+    let expanded = olp_vox_empty()
+    for i in 0..obstacles.len() {
+        expanded = olp_vox_join(expanded, olp_vox_from_box(obstacles[i]), true)
+    }
+    let free = olp_vox_join(olp_vox_from_box(allowed), expanded, false)
+    if olp_vox_is_empty(free) { return .None }
+    let boxes = olp_vox_boxes(free)
+    let found = false
+    let best = point
+    let best_d = 0.0
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        let cx = xb_math.clamp_f64(point.x, b.0, b.3)
+        let cy = xb_math.clamp_f64(point.y, b.1, b.4)
+        let cz = xb_math.clamp_f64(point.z, b.2, b.5)
+        let dx = point.x - cx
+        let dy = point.y - cy
+        let dz = point.z - cz
+        let d = dx * dx + dy * dy + dz * dz
+        if !found || d < best_d {
+            found = true
+            best_d = d
+            best = xb_math.Vec3.new(cx, cy, cz)
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+priv fn olp_shape_within_border(border: OlpBorder, shape: Vec<(f64, f64, f64, f64, f64, f64)>) -> bool {
+    if shape.len() == 0u64 { return false }
+    let eps = 9.999999747378752e-6
+    let min_x = shape[0].0
+    let min_z = shape[0].2
+    let max_x = shape[0].3
+    let max_z = shape[0].5
+    for i in 1..shape.len() {
+        let b = shape[i]
+        if b.0 < min_x { min_x = b.0 }
+        if b.2 < min_z { min_z = b.2 }
+        if b.3 > max_x { max_x = b.3 }
+        if b.5 > max_z { max_z = b.5 }
+    }
+    olp_border_within(border, min_x, min_z) && olp_border_within(border, max_x - eps, max_z - eps)
+}
+
+priv fn olp_find_collision_free_position(
+    shapes: xb_loot.OlpShapes, facts: xb_loot.OlpFacts, world: xb_loot.OlpWorld, border: OlpBorder,
+    bottom_center: xb_math.Vec3, w: f64, h: f64,
+) -> xb_math.Vec3 {
+    if w > 4.0 || h > 4.0 { return bottom_center }
+    let half_h = h / 2.0
+    let center = xb_math.Vec3.new(bottom_center.x, bottom_center.y + half_h, bottom_center.z)
+    let eps = 1.0e-6
+    let allowed = (
+        center.x - w / 2.0 - eps,
+        center.y - eps,
+        center.z - w / 2.0 - eps,
+        center.x + w / 2.0 + eps,
+        center.y + 1.0 + eps,
+        center.z + w / 2.0 + eps,
+    )
+    let search = (
+        allowed.0 - w,
+        allowed.1 - h,
+        allowed.2 - w,
+        allowed.3 + w,
+        allowed.4 + h,
+        allowed.5 + w,
+    )
+    let obstacles: Vec<(f64, f64, f64, f64, f64, f64)> = []
+    let x0 = xb_math.floor_f64(search.0)
+    let x1 = xb_math.floor_f64(search.3)
+    let y0 = xb_math.floor_f64(search.1)
+    let y1 = xb_math.floor_f64(search.4)
+    let z0 = xb_math.floor_f64(search.2)
+    let z1 = xb_math.floor_f64(search.5)
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let sid = xb_loot.olp_world_get(world, x, y, z)
+                if xb_loot.olp_state_air(facts, sid) { continue }
+                if sid.to_u64() >= shapes.state_shape.len() { continue }
+                let si = shapes.state_shape[sid.to_u64()]
+                if si.to_u64() >= shapes.boxes.len() { continue }
+                let bs = shapes.boxes[si.to_u64()]
+                if bs.len() == 0u64 { continue }
+                let xf = x.to_f64()
+                let yf = y.to_f64()
+                let zf = z.to_f64()
+                let world_shape: Vec<(f64, f64, f64, f64, f64, f64)> = []
+                let hits = false
+                for i in 0..bs.len() {
+                    let b = bs[i]
+                    let wb = (xf + b.0, yf + b.1, zf + b.2, xf + b.3, yf + b.4, zf + b.5)
+                    if xb_loot.olp_box_hits(wb, search) { hits = true }
+                    world_shape.push(wb)
+                }
+                if !hits { continue }
+                if !olp_shape_within_border(border, world_shape) { continue }
+                for i in 0..world_shape.len() {
+                    let wb = world_shape[i]
+                    obstacles.push((wb.0 - w / 2.0, wb.1 - h / 2.0, wb.2 - w / 2.0, wb.3 + w / 2.0, wb.4 + h / 2.0, wb.5 + w / 2.0))
+                }
+            }
+        }
+    }
+    if obstacles.len() == 0u64 { return bottom_center }
+    match olp_closest_free_point(allowed, obstacles, center) {
+        .Some(free) => xb_math.Vec3.new(free.x, free.y - half_h, free.z),
+        .None => bottom_center,
+    }
+}
+
+priv fn olp_portal_case(
+    case: std.json.Cursor, data: xb_loot.OlpData, facts: xb_loot.OlpFacts, shapes: xb_loot.OlpShapes, mut out: std.bytes.Bytes,
+) -> Result<(), str> {
+    let mode = xb_loot.olp_opt_str(case, "mode") ?? ""
+    if mode == "wait" {
+        let inv = xb_loot.olp_opt_bool(case, "invulnerable") ?? false
+        let ticks = if inv { 0i32 } else { 80i32 }
+        out.push_str("wait ${ticks}")
+        out.push_byte(10u8)
+        return .Ok(())
+    }
+    let .Some(owc) = xb_loot.olp_field(case, "overworld") else { return .Err("overworld") }
+    let .Some(nec) = xb_loot.olp_field(case, "nether") else { return .Err("nether") }
+    let approx = match xb_loot.olp_field(case, "approx") {
+        .Some(ac) => xb_math.BlockPos.new(
+            (match xb_loot.olp_idx(ac, 0u64) { .Some(c) => xb_loot.olp_i64(c) ?? 0i64, .None => 0i64 }).to_i32(),
+            (match xb_loot.olp_idx(ac, 1u64) { .Some(c) => xb_loot.olp_i64(c) ?? 0i64, .None => 0i64 }).to_i32(),
+            (match xb_loot.olp_idx(ac, 2u64) { .Some(c) => xb_loot.olp_i64(c) ?? 0i64, .None => 0i64 }).to_i32(),
+        ),
+        .None => xb_math.BlockPos.new(0, 0, 0),
+    }
+    if mode == "find" || mode == "create" {
+        let to_nether = (xb_loot.olp_opt_str(case, "level") ?? "") == "minecraft:the_nether"
+        let spec = if to_nether { nec } else { owc }
+        let dim = if to_nether { "minecraft:the_nether" } else { "minecraft:overworld" }
+        let side = olp_side_new(facts, spec, dim)?
+        let rec = olp_poi_records(spec, side.portal_records.clone())
+        if mode == "find" {
+            let found = if to_nether {
+                olp_find_portal(data, facts, side, approx, 16i32, rec)
+            } else {
+                olp_find_portal(data, facts, side, approx, 128i32, rec)
+            }
+            match found {
+                .Some(p) => out.push_str("found ${p.x},${p.y},${p.z}"),
+                .None => out.push_str("found none"),
+            }
+            out.push_byte(10u8)
+            return .Ok(())
+        }
+        let axstr = xb_loot.olp_opt_str(case, "axis") ?? "x"
+        let axis = if axstr == "x" { true } else if axstr == "z" { false } else { return .Err("axis") }
+        let min_y = if to_nether { 0i32 } else { -64i32 }
+        let max_placeable = if to_nether { 127i32 } else { 319i32 }
+        let made = olp_create_portal(facts, mut side, approx, axis, min_y, max_placeable, data)
+        match made {
+            .Some(r) => out.push_str("created ${r.min.x},${r.min.y},${r.min.z} ${r.s1} ${r.s2}"),
+            .None => out.push_str("created none"),
+        }
+        out.push_byte(10u8)
+        olp_side_changes(facts, side, mut out)?;
+        return .Ok(())
+    }
+    if mode == "dest" {
+        let ow = olp_side_new(facts, owc, "minecraft:overworld")?
+        let ne = olp_side_new(facts, nec, "minecraft:the_nether")?
+        ne.dim = "minecraft:the_nether"
+        let ow_rec = olp_poi_records(owc, ow.portal_records.clone())
+        let ne_rec = olp_poi_records(nec, ne.portal_records.clone())
+        let from_nether = (xb_loot.olp_opt_str(case, "from") ?? "") == "minecraft:the_nether"
+        let to_nether = !from_nether
+        let at = match xb_loot.olp_field(case, "at") {
+            .Some(ac) => xb_math.Vec3.new(
+                match xb_loot.olp_idx(ac, 0u64) { .Some(c) => xb_loot.olp_f64(c) ?? 0.0, .None => 0.0 },
+                match xb_loot.olp_idx(ac, 1u64) { .Some(c) => xb_loot.olp_f64(c) ?? 0.0, .None => 0.0 },
+                match xb_loot.olp_idx(ac, 2u64) { .Some(c) => xb_loot.olp_f64(c) ?? 0.0, .None => 0.0 },
+            ),
+            .None => xb_math.Vec3.new(0.0, 0.0, 0.0),
+        }
+        let dims = match xb_loot.olp_field(case, "dims") {
+            .Some(dc) => (
+                (match xb_loot.olp_idx(dc, 0u64) { .Some(c) => xb_loot.olp_f64(c) ?? 0.0, .None => 0.0 }).to_f32(),
+                (match xb_loot.olp_idx(dc, 1u64) { .Some(c) => xb_loot.olp_f64(c) ?? 0.0, .None => 0.0 }).to_f32(),
+            ),
+            .None => return .Err("dims"),
+        }
+        let entry = match xb_loot.olp_field(case, "entry") {
+            .Some(ec) => xb_math.BlockPos.new(
+                (match xb_loot.olp_idx(ec, 0u64) { .Some(c) => xb_loot.olp_i64(c) ?? 0i64, .None => 0i64 }).to_i32(),
+                (match xb_loot.olp_idx(ec, 1u64) { .Some(c) => xb_loot.olp_i64(c) ?? 0i64, .None => 0i64 }).to_i32(),
+                (match xb_loot.olp_idx(ec, 2u64) { .Some(c) => xb_loot.olp_i64(c) ?? 0i64, .None => 0i64 }).to_i32(),
+            ),
+            .None => xb_math.BlockPos.new(0, 0, 0),
+        }
+        let ent = xb_loot.olp_opt_str(case, "entity") ?? ""
+        let resets = ent == "minecraft:zombie" || ent == "minecraft:pig" || ent == "minecraft:cow"
+        if !(resets || ent == "minecraft:item") { return .Err("unknown portal entity ${ent}") }
+        let scale = if from_nether { 8.0 } else { 0.125 }
+        let to_border = if from_nether { ow.border } else { ne.border }
+        let approx = olp_border_clamp(to_border, at.x * scale, at.y, at.z * scale)
+        let found = if to_nether {
+            olp_find_portal(data, facts, ne, approx, 16i32, ne_rec)
+        } else {
+            olp_find_portal(data, facts, ow, approx, 128i32, ow_rec)
+        }
+        match found {
+            .Some(p) => { out.push_str("near ${approx.x},${approx.y},${approx.z} ${p.x},${p.y},${p.z}"); out.push_byte(10u8) },
+            .None => { out.push_str("near ${approx.x},${approx.y},${approx.z} none"); out.push_byte(10u8) },
+        }
+        let entry_sid = xb_loot.olp_world_get(if from_nether { ne.world } else { ow.world }, entry.x, entry.y, entry.z)
+        let src_axis = olp_axis_of_portal(facts, entry_sid)
+        let src_axis_val = true
+        let src_rel: (f64, f64, f64) = (0.5, 0.0, 0.0)
+        match src_axis {
+            .Some(ax) => {
+                src_axis_val = ax
+                let area = olp_largest_rect(data, facts, if from_nether { ne.world } else { ow.world }, entry, ax, 21i32, 21i32, entry_sid)
+                let rel = olp_entity_relative_position(area, ax, (at.x, at.y, at.z), dims, resets)
+                src_rel = rel
+                out.push_str("entity ${xb_loot.olp_hex64(at.x)} ${xb_loot.olp_hex64(at.z)} ${xb_loot.olp_hex32(dims.0)}")
+                out.push_byte(10u8)
+                out.push_str("rel ${olp_axis_str(ax)} ${area.min.x},${area.min.y},${area.min.z} ${area.s1} ${area.s2} ${xb_loot.olp_hex64(rel.0)} ${xb_loot.olp_hex64(rel.1)} ${xb_loot.olp_hex64(rel.2)}")
+                out.push_byte(10u8)
+            },
+            .None => { out.push_str("rel none"); out.push_byte(10u8) },
+        }
+        let rect = match found {
+            .Some(p) => {
+                let s = xb_loot.olp_world_get(if to_nether { ne.world } else { ow.world }, p.x, p.y, p.z)
+                let ax = olp_axis_of_portal(facts, s) ?? true
+                Option.Some(olp_largest_rect(data, facts, if to_nether { ne.world } else { ow.world }, p, ax, 21i32, 21i32, s))
+            },
+            .None => {
+                let min_y = if to_nether { 0i32 } else { -64i32 }
+                let max_p = if to_nether { 127i32 } else { 319i32 }
+                if to_nether {
+                    olp_create_portal(facts, mut ne, approx, src_axis_val, min_y, max_p, data)
+                } else {
+                    olp_create_portal(facts, mut ow, approx, src_axis_val, min_y, max_p, data)
+                }
+            },
+        }
+        match rect {
+            .None => { out.push_str("dest none"); out.push_byte(10u8) },
+            .Some(r) => {
+                let dest_world = if to_nether { ne.world } else { ow.world }
+                let dest_border = if to_nether { ne.border } else { ow.border }
+                let dest_sid = xb_loot.olp_world_get(dest_world, r.min.x, r.min.y, r.min.z)
+                let dest_axis = olp_axis_of_portal(facts, dest_sid) ?? true
+                let off: (f64, f64, f64) = src_rel
+                let (x, y, z, rot) = olp_arrival_position(r, dest_axis, src_axis_val, off, dims)
+                let pos = olp_find_collision_free_position(shapes, facts, dest_world, dest_border, xb_math.Vec3.new(x, y, z), dims.0.to_f64(), dims.1.to_f64())
+                let dname = if to_nether { "minecraft:the_nether" } else { "minecraft:overworld" }
+                out.push_str("dest ${dname} ${xb_loot.olp_hex64(pos.x)} ${xb_loot.olp_hex64(pos.y)} ${xb_loot.olp_hex64(pos.z)} ${xb_loot.olp_hex32(rot)} 00000000 504")
+                out.push_byte(10u8)
+            },
+        }
+        let to_side = if to_nether { ne } else { ow }
+        olp_side_changes(facts, to_side, mut out)?;
+        return .Ok(())
+    }
+    .Err("unknown mode ${mode}")
+}
+
+pub fn olp_run_portal_jsonl(
+    cases_text: str,
+    data: xb_loot.OlpData,
+    facts: xb_loot.OlpFacts,
+    shapes: xb_loot.OlpShapes,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let lines = cases_text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() { continue }
+        out.push_str("case ${i}")
+        out.push_byte(10u8)
+        let bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(bytes.view_of())
+        if !xb_loot.olp_json_ok(c) {
+            out.push_str("error json")
+            out.push_byte(10u8)
+            continue
+        }
+        match olp_portal_case(c, data, facts, shapes, mut out) {
+            .Ok(_) => {},
+            .Err(e) => { out.push_str("error ${e}"); out.push_byte(10u8) },
+        }
+    }
+    out.into_str_lossy()
+}

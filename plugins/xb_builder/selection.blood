@@ -1,0 +1,763 @@
+/// Per-player selection storage, checked volume math, shadow block store,
+/// wand interaction, and selection manipulation commands for `xb_builder`.
+namespace xb_builder
+
+pub const MAX_EDIT_VOLUME: i64 = 32768i64
+pub const MAX_SHADOW_BLOCKS: u64 = 65536u64
+pub const MAX_UNDO_ENTRIES: u64 = 16u64
+pub const MAX_RADIUS: i32 = 32
+pub const MAX_STACK_COUNT: i32 = 16
+pub const BUILDER_OP_LEVEL: u8 = 2u8
+
+@derive(Copy, Eq, Show)
+pub struct Selection {
+    pub has_p1: bool,
+    pub p1: xb_math.BlockPos,
+    pub has_p2: bool,
+    pub p2: xb_math.BlockPos,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SelectionBounds {
+    pub min_x: i32,
+    pub min_y: i32,
+    pub min_z: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+    pub max_z: i32,
+}
+
+pub fn Selection.empty() -> Selection {
+    Selection {
+        has_p1: false,
+        p1: xb_math.BlockPos.ZERO,
+        has_p2: false,
+        p2: xb_math.BlockPos.ZERO,
+    }
+}
+
+pub fn Selection.bounds(s: Selection) -> Option<SelectionBounds> {
+    if !s.has_p1 || !s.has_p2 {
+        return .None
+    }
+    let min_x = std.num.min(s.p1.x, s.p2.x)
+    let max_x = std.num.max(s.p1.x, s.p2.x)
+    let min_y = std.num.min(s.p1.y, s.p2.y)
+    let max_y = std.num.max(s.p1.y, s.p2.y)
+    let min_z = std.num.min(s.p1.z, s.p2.z)
+    let max_z = std.num.max(s.p1.z, s.p2.z)
+    .Some(SelectionBounds { min_x, min_y, min_z, max_x, max_y, max_z })
+}
+
+pub fn SelectionBounds.dim_x(b: SelectionBounds) -> i64 {
+    b.max_x.to_i64() - b.min_x.to_i64() + 1i64
+}
+
+pub fn SelectionBounds.dim_y(b: SelectionBounds) -> i64 {
+    b.max_y.to_i64() - b.min_y.to_i64() + 1i64
+}
+
+pub fn SelectionBounds.dim_z(b: SelectionBounds) -> i64 {
+    b.max_z.to_i64() - b.min_z.to_i64() + 1i64
+}
+
+/// Checks selection volume in `i64` strictly before multiplying so even
+/// `i32::MIN..i32::MAX` selections cannot overflow for any positive `cap`.
+pub fn checked_volume_i64(dx: i64, dy: i64, dz: i64, cap: i64) -> Option<i64> {
+    if dx <= 0i64 || dy <= 0i64 || dz <= 0i64 || cap <= 0i64 {
+        return .None
+    }
+    if dx > cap / dy {
+        return .None
+    }
+    let xy = dx * dy
+    if xy > cap / dz {
+        return .None
+    }
+    .Some(xy * dz)
+}
+
+pub fn SelectionBounds.volume_checked(b: SelectionBounds) -> Option<i64> {
+    checked_volume_i64(b.dim_x(), b.dim_y(), b.dim_z(), MAX_EDIT_VOLUME)
+}
+
+/// Returns exact volume when it fits safely in `i64` (<= 1_000_000_000_000_000),
+/// otherwise `.None` to display an overflow indicator cleanly.
+pub fn SelectionBounds.volume_display(b: SelectionBounds) -> Option<i64> {
+    checked_volume_i64(b.dim_x(), b.dim_y(), b.dim_z(), 1_000_000_000_000_000i64)
+}
+
+pub fn sel_kv_key(lower: str) -> str {
+    xb_api.own_str("sel:$lower")
+}
+
+pub fn undo_list_key(lower: str) -> str {
+    xb_api.own_str("undo:$lower")
+}
+
+pub fn redo_list_key(lower: str) -> str {
+    xb_api.own_str("redo:$lower")
+}
+
+pub fn clip_kv_key(lower: str) -> str {
+    xb_api.own_str("clip:$lower")
+}
+
+pub fn brush_kv_key(lower: str) -> str {
+    xb_api.own_str("brush:$lower")
+}
+
+pub fn mask_kv_key(lower: str) -> str {
+    xb_api.own_str("mask:$lower")
+}
+
+pub fn rng_counter_key(lower: str) -> str {
+    xb_api.own_str("rng:$lower")
+}
+
+pub fn block_shadow_key(x: i32, y: i32, z: i32) -> str {
+    xb_api.own_str("blk:$x,$y,$z")
+}
+
+pub fn get_known_block(ctx: xb_api.HotPluginContext, x: i32, y: i32, z: i32) -> u32 {
+    let key = "blk:$x,$y,$z"
+    match ctx.counters.lookup(key) {
+        .Some(v) if v >= 0i64 && v <= std.u32.MAX.to_i64() => v.to_u32(),
+        _ => BLOCK_AIR,
+    }
+}
+
+pub fn set_known_block(mut ctx: xb_api.HotPluginContext, x: i32, y: i32, z: i32, state_id: u32) {
+    let key = "blk:$x,$y,$z"
+    if state_id == BLOCK_AIR {
+        let _ = ctx.counters.remove(key)
+    } else if ctx.counters.contains(key) || ctx.counters.len() < MAX_SHADOW_BLOCKS {
+        ctx.counters.insert(xb_api.own_str(key), state_id.to_i64())
+    }
+}
+
+/// Derives and advances a deterministic per-player PRNG stored in `ctx.counters`.
+@overflow(wrap)
+pub fn next_player_rng(mut ctx: xb_api.HotPluginContext, lower: str) -> RngState {
+    let key = "rng:$lower"
+    let seq = (ctx.counters.lookup(key) ?? 0i64) + 1i64
+    ctx.counters.insert(xb_api.own_str(key), seq)
+    let raw = seq.cast_unsigned()
+    let mixed = raw * 0x9E37_79B9_7F4A_7C15u64 ^ ctx.tick ^ (ctx.actor_id << 16u64)
+    let r = RngState.new(mixed)
+    let _ = r.next_u64()
+    r
+}
+
+pub fn parse_i32_checked(s: str) -> Option<i32> {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed: Option<i64> = try { .Some(std.num.parse_i64(trimmed)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(v) if v >= std.i32.MIN.to_i64() && v <= std.i32.MAX.to_i64() => .Some(v.to_i32()),
+        _ => .None,
+    }
+}
+
+pub fn parse_pos_triplet(s: str) -> Option<xb_math.BlockPos> {
+    let parts = s.trim().split(",")
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let x = parse_i32_checked(parts[0])?
+    let y = parse_i32_checked(parts[1])?
+    let z = parse_i32_checked(parts[2])?
+    .Some(xb_math.BlockPos.new(x, y, z))
+}
+
+pub fn parse_pos_args(args: [str]) -> Option<xb_math.BlockPos> {
+    if args.len() == 1u64 {
+        return parse_pos_triplet(args[0])
+    }
+    if args.len() == 3u64 {
+        let x = parse_i32_checked(args[0])?
+        let y = parse_i32_checked(args[1])?
+        let z = parse_i32_checked(args[2])?
+        return .Some(xb_math.BlockPos.new(x, y, z))
+    }
+    .None
+}
+
+pub fn format_pos(p: xb_math.BlockPos) -> str {
+    xb_api.own_str("${p.x},${p.y},${p.z}")
+}
+
+pub fn load_selection(ctx: xb_api.HotPluginContext, lower: str) -> Selection {
+    let raw = match ctx.kv.get_cloned("sel:$lower") {
+        .Some(v) => v,
+        .None => return Selection.empty(),
+    }
+    let halves = raw.split(";")
+    if halves.len() != 2u64 {
+        return Selection.empty()
+    }
+    let has_p1 = false
+    let p1 = xb_math.BlockPos.ZERO
+    if halves[0] != "_" {
+        if parse_pos_triplet(halves[0]) is .Some(pos) {
+            has_p1 = true
+            p1 = pos
+        }
+    }
+    let has_p2 = false
+    let p2 = xb_math.BlockPos.ZERO
+    if halves[1] != "_" {
+        if parse_pos_triplet(halves[1]) is .Some(pos) {
+            has_p2 = true
+            p2 = pos
+        }
+    }
+    Selection { has_p1, p1, has_p2, p2 }
+}
+
+pub fn save_selection(mut ctx: xb_api.HotPluginContext, lower: str, s: Selection) {
+    let a = if s.has_p1 { format_pos(s.p1) } else { "_" }
+    let b = if s.has_p2 { format_pos(s.p2) } else { "_" }
+    ctx.kv.insert(sel_kv_key(lower), xb_api.own_str("$a;$b"))
+}
+
+pub fn floor_f64_to_i32(v: f64) -> i32 {
+    let t = v.to_i64()
+    let f = if v < t.to_f64() { t - 1i64 } else { t }
+    if f < std.i32.MIN.to_i64() {
+        std.i32.MIN
+    } else if f > std.i32.MAX.to_i64() {
+        std.i32.MAX
+    } else {
+        f.to_i32()
+    }
+}
+
+/// Resolves the anchor block position for the current command actor.
+pub fn actor_block_pos(ctx: xb_api.HotPluginContext) -> xb_math.BlockPos {
+    if ctx.block_x != 0 || ctx.block_y != 0 || ctx.block_z != 0 {
+        xb_math.BlockPos.new(ctx.block_x, ctx.block_y, ctx.block_z)
+    } else {
+        xb_math.BlockPos.new(
+            floor_f64_to_i32(ctx.pos_x),
+            floor_f64_to_i32(ctx.pos_y),
+            floor_f64_to_i32(ctx.pos_z),
+        )
+    }
+}
+
+pub fn parse_direction(raw: str) -> Option<xb_math.Direction> {
+    match to_lower_ascii(raw.trim()) {
+        "down" => .Some(.Down),
+        "d" => .Some(.Down),
+        "up" => .Some(.Up),
+        "u" => .Some(.Up),
+        "north" => .Some(.North),
+        "n" => .Some(.North),
+        "south" => .Some(.South),
+        "s" => .Some(.South),
+        "west" => .Some(.West),
+        "w" => .Some(.West),
+        "east" => .Some(.East),
+        "e" => .Some(.East),
+        _ => .None,
+    }
+}
+
+pub fn dir_name(d: xb_math.Direction) -> str {
+    match d {
+        .Down => "down",
+        .Up => "up",
+        .North => "north",
+        .South => "south",
+        .West => "west",
+        .East => "east",
+    }
+}
+
+priv fn add_i32_clamped(a: i32, b: i32) -> i32 {
+    let sum = a.to_i64() + b.to_i64()
+    if sum < std.i32.MIN.to_i64() {
+        std.i32.MIN
+    } else if sum > std.i32.MAX.to_i64() {
+        std.i32.MAX
+    } else {
+        sum.to_i32()
+    }
+}
+
+priv fn add_i32_checked(a: i32, b: i32) -> Option<i32> {
+    let sum = a.to_i64() + b.to_i64()
+    if sum < std.i32.MIN.to_i64() || sum > std.i32.MAX.to_i64() {
+        .None
+    } else {
+        .Some(sum.to_i32())
+    }
+}
+
+pub fn reply(mut ctx: xb_api.HotPluginContext, msg: str) {
+    let owned = xb_api.own_str(msg)
+    ctx.reply_text = owned.clone()
+    ctx.emit_message(ctx.actor_id, owned)
+}
+
+pub fn selection_from_bounds(b: SelectionBounds) -> Selection {
+    Selection {
+        has_p1: true,
+        p1: xb_math.BlockPos.new(b.min_x, b.min_y, b.min_z),
+        has_p2: true,
+        p2: xb_math.BlockPos.new(b.max_x, b.max_y, b.max_z),
+    }
+}
+
+pub fn set_corner_and_reply(mut ctx: xb_api.HotPluginContext, lower: str, corner: u8, pos: xb_math.BlockPos) {
+    let sel = load_selection(ctx, lower)
+    if corner == 1u8 {
+        sel.has_p1 = true
+        sel.p1 = pos
+    } else {
+        sel.has_p2 = true
+        sel.p2 = pos
+    }
+    save_selection(mut ctx, lower, sel)
+    match sel.bounds() {
+        .Some(b) => {
+            match b.volume_display() {
+                .Some(vol) => reply(mut ctx, "[Builder] Position $corner set to (${pos.x}, ${pos.y}, ${pos.z}) ($vol blocks)."),
+                .None => reply(mut ctx, "[Builder] Position $corner set to (${pos.x}, ${pos.y}, ${pos.z}) (volume overflow)."),
+            }
+        },
+        .None => reply(mut ctx, "[Builder] Position $corner set to (${pos.x}, ${pos.y}, ${pos.z})."),
+    }
+}
+
+/// Validates that the player has a complete selection within `MAX_EDIT_VOLUME`.
+pub fn require_bounded_selection(mut ctx: xb_api.HotPluginContext, lower: str) -> Option<SelectionBounds> {
+    let sel = load_selection(ctx, lower)
+    let b = match sel.bounds() {
+        .Some(bounds) => bounds,
+        .None => {
+            reply(mut ctx, "[Builder] Select both pos1 and pos2 first.")
+            return .None
+        },
+    }
+    if b.volume_checked() is .None {
+        match b.volume_display() {
+            .Some(vol) => reply(mut ctx, "[Builder] Selection volume $vol exceeds limit ($MAX_EDIT_VOLUME)."),
+            .None => reply(mut ctx, "[Builder] Selection volume overflows limit ($MAX_EDIT_VOLUME)."),
+        }
+        return .None
+    }
+    .Some(b)
+}
+
+pub fn handle_wand_interact(mut ctx: xb_api.HotPluginContext, lower: str, is_right: bool) {
+    let pos = xb_math.BlockPos.new(ctx.block_x, ctx.block_y, ctx.block_z)
+    let corner = if is_right { 2u8 } else { 1u8 }
+    set_corner_and_reply(mut ctx, lower, corner, pos)
+}
+
+priv fn cmd_expand(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //expand <n> [dir|vert|all]")
+        return
+    }
+    let amount = match parse_i32_checked(args[0]) {
+        .Some(n) if n >= 0 => n,
+        _ => {
+            reply(mut ctx, "[Builder] Expand amount must be a non-negative integer.")
+            return
+        },
+    }
+    let sel = load_selection(ctx, lower)
+    let b = match sel.bounds() {
+        .Some(bounds) => bounds,
+        .None => {
+            reply(mut ctx, "[Builder] Select both pos1 and pos2 first.")
+            return
+        },
+    }
+    let dir_spec = if args.len() >= 2u64 { to_lower_ascii(args[1].trim()) } else { "up" }
+    if dir_spec == "all" {
+        b.min_x = add_i32_clamped(b.min_x, -amount)
+        b.max_x = add_i32_clamped(b.max_x, amount)
+        b.min_y = add_i32_clamped(b.min_y, -amount)
+        b.max_y = add_i32_clamped(b.max_y, amount)
+        b.min_z = add_i32_clamped(b.min_z, -amount)
+        b.max_z = add_i32_clamped(b.max_z, amount)
+    } else if dir_spec == "vert" {
+        b.min_y = add_i32_clamped(b.min_y, -amount)
+        b.max_y = add_i32_clamped(b.max_y, amount)
+    } else {
+        let d = match parse_direction(dir_spec) {
+            .Some(dir) => dir,
+            .None => {
+                reply(mut ctx, "[Builder] Unknown direction: $dir_spec")
+                return
+            },
+        }
+        match d {
+            .Down => b.min_y = add_i32_clamped(b.min_y, -amount),
+            .Up => b.max_y = add_i32_clamped(b.max_y, amount),
+            .North => b.min_z = add_i32_clamped(b.min_z, -amount),
+            .South => b.max_z = add_i32_clamped(b.max_z, amount),
+            .West => b.min_x = add_i32_clamped(b.min_x, -amount),
+            .East => b.max_x = add_i32_clamped(b.max_x, amount),
+        }
+    }
+    save_selection(mut ctx, lower, selection_from_bounds(b))
+    match b.volume_display() {
+        .Some(vol) => reply(mut ctx, "[Builder] Region expanded ($dir_spec +$amount): ${b.dim_x()}x${b.dim_y()}x${b.dim_z()} ($vol blocks)."),
+        .None => reply(mut ctx, "[Builder] Region expanded ($dir_spec +$amount): ${b.dim_x()}x${b.dim_y()}x${b.dim_z()} (volume overflow)."),
+    }
+}
+
+priv fn cmd_contract(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //contract <n> [dir|all]")
+        return
+    }
+    let amount = match parse_i32_checked(args[0]) {
+        .Some(n) if n >= 0 => n,
+        _ => {
+            reply(mut ctx, "[Builder] Contract amount must be a non-negative integer.")
+            return
+        },
+    }
+    let sel = load_selection(ctx, lower)
+    let b = match sel.bounds() {
+        .Some(bounds) => bounds,
+        .None => {
+            reply(mut ctx, "[Builder] Select both pos1 and pos2 first.")
+            return
+        },
+    }
+    let dir_spec = if args.len() >= 2u64 { to_lower_ascii(args[1].trim()) } else { "up" }
+    if dir_spec == "all" {
+        let nx = add_i32_clamped(b.min_x, amount)
+        let xx = add_i32_clamped(b.max_x, -amount)
+        if nx > xx {
+            let mid = (b.min_x.to_i64() + b.max_x.to_i64()) / 2i64
+            b.min_x = mid.to_i32()
+            b.max_x = mid.to_i32()
+        } else {
+            b.min_x = nx
+            b.max_x = xx
+        }
+        let ny = add_i32_clamped(b.min_y, amount)
+        let xy = add_i32_clamped(b.max_y, -amount)
+        if ny > xy {
+            let mid = (b.min_y.to_i64() + b.max_y.to_i64()) / 2i64
+            b.min_y = mid.to_i32()
+            b.max_y = mid.to_i32()
+        } else {
+            b.min_y = ny
+            b.max_y = xy
+        }
+        let nz = add_i32_clamped(b.min_z, amount)
+        let xz = add_i32_clamped(b.max_z, -amount)
+        if nz > xz {
+            let mid = (b.min_z.to_i64() + b.max_z.to_i64()) / 2i64
+            b.min_z = mid.to_i32()
+            b.max_z = mid.to_i32()
+        } else {
+            b.min_z = nz
+            b.max_z = xz
+        }
+    } else {
+        let d = match parse_direction(dir_spec) {
+            .Some(dir) => dir,
+            .None => {
+                reply(mut ctx, "[Builder] Unknown direction: $dir_spec")
+                return
+            },
+        }
+        match d {
+            .Down => b.min_y = std.num.min(add_i32_clamped(b.min_y, amount), b.max_y),
+            .Up => b.max_y = std.num.max(add_i32_clamped(b.max_y, -amount), b.min_y),
+            .North => b.min_z = std.num.min(add_i32_clamped(b.min_z, amount), b.max_z),
+            .South => b.max_z = std.num.max(add_i32_clamped(b.max_z, -amount), b.min_z),
+            .West => b.min_x = std.num.min(add_i32_clamped(b.min_x, amount), b.max_x),
+            .East => b.max_x = std.num.max(add_i32_clamped(b.max_x, -amount), b.min_x),
+        }
+    }
+    save_selection(mut ctx, lower, selection_from_bounds(b))
+    match b.volume_display() {
+        .Some(vol) => reply(mut ctx, "[Builder] Region contracted ($dir_spec -$amount): ${b.dim_x()}x${b.dim_y()}x${b.dim_z()} ($vol blocks)."),
+        .None => reply(mut ctx, "[Builder] Region contracted ($dir_spec -$amount): ${b.dim_x()}x${b.dim_y()}x${b.dim_z()} (volume overflow)."),
+    }
+}
+
+priv fn cmd_shift(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //shift <n> [dir]")
+        return
+    }
+    let amount = match parse_i32_checked(args[0]) {
+        .Some(n) => n,
+        .None => {
+            reply(mut ctx, "[Builder] Invalid shift distance.")
+            return
+        },
+    }
+    let dir = if args.len() >= 2u64 {
+        match parse_direction(args[1]) {
+            .Some(d) => d,
+            .None => {
+                reply(mut ctx, "[Builder] Unknown direction: ${args[1]}")
+                return
+            },
+        }
+    } else {
+        xb_math.Direction.East
+    }
+    let sel = load_selection(ctx, lower)
+    if !sel.has_p1 || !sel.has_p2 {
+        reply(mut ctx, "[Builder] Select both pos1 and pos2 first.")
+        return
+    }
+    let dx = (dir.step_x().to_i64() * amount.to_i64())
+    let dy = (dir.step_y().to_i64() * amount.to_i64())
+    let dz = (dir.step_z().to_i64() * amount.to_i64())
+    if dx < std.i32.MIN.to_i64() || dx > std.i32.MAX.to_i64()
+        || dy < std.i32.MIN.to_i64() || dy > std.i32.MAX.to_i64()
+        || dz < std.i32.MIN.to_i64() || dz > std.i32.MAX.to_i64() {
+        reply(mut ctx, "[Builder] Shift distance overflows coordinates.")
+        return
+    }
+    let p1x = add_i32_checked(sel.p1.x, dx.to_i32())
+    let p1y = add_i32_checked(sel.p1.y, dy.to_i32())
+    let p1z = add_i32_checked(sel.p1.z, dz.to_i32())
+    let p2x = add_i32_checked(sel.p2.x, dx.to_i32())
+    let p2y = add_i32_checked(sel.p2.y, dy.to_i32())
+    let p2z = add_i32_checked(sel.p2.z, dz.to_i32())
+    if p1x is .Some(x1) && p1y is .Some(y1) && p1z is .Some(z1)
+        && p2x is .Some(x2) && p2y is .Some(y2) && p2z is .Some(z2) {
+        let updated = Selection {
+            has_p1: true,
+            p1: xb_math.BlockPos.new(x1, y1, z1),
+            has_p2: true,
+            p2: xb_math.BlockPos.new(x2, y2, z2),
+        }
+        save_selection(mut ctx, lower, updated)
+        reply(mut ctx, "[Builder] Region shifted $amount ${dir_name(dir)}.")
+    } else {
+        reply(mut ctx, "[Builder] Shift would overflow block coordinates.")
+    }
+}
+
+priv fn cmd_count(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //count <block|mask>")
+        return
+    }
+    let mask = match parse_mask(args[0]) {
+        .Some(m) => m,
+        .None => {
+            reply(mut ctx, "[Builder] Unknown block or mask: ${args[0]}")
+            return
+        },
+    }
+    let b = match require_bounded_selection(mut ctx, lower) {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let matched: u64 = 0u64
+    let y = b.min_y
+    while y <= b.max_y {
+        let z = b.min_z
+        while z <= b.max_z {
+            let x = b.min_x
+            while x <= b.max_x {
+                let st = get_known_block(ctx, x, y, z)
+                if mask.matches(st) {
+                    matched += 1u64
+                }
+                if x == b.max_x { break }
+                x += 1
+            }
+            if z == b.max_z { break }
+            z += 1
+        }
+        if y == b.max_y { break }
+        y += 1
+    }
+    reply(mut ctx, "[Builder] Counted $matched matching blocks.")
+}
+
+@derive(Copy, Eq, Show)
+struct DistrEntry {
+    id: u32,
+    count: u64,
+}
+
+priv fn cmd_distr(mut ctx: xb_api.HotPluginContext, lower: str) {
+    let b = match require_bounded_selection(mut ctx, lower) {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let counts: Map<u32, u64> = Map.new()
+    let total: u64 = 0u64
+    let y = b.min_y
+    while y <= b.max_y {
+        let z = b.min_z
+        while z <= b.max_z {
+            let x = b.min_x
+            while x <= b.max_x {
+                let st = get_known_block(ctx, x, y, z)
+                let prev = counts.lookup(st) ?? 0u64
+                counts.insert(st, prev + 1u64)
+                total += 1u64
+                if x == b.max_x { break }
+                x += 1
+            }
+            if z == b.max_z { break }
+            z += 1
+        }
+        if y == b.max_y { break }
+        y += 1
+    }
+    let items: Vec<DistrEntry> = Vec.with_capacity(counts.len())
+    let keys = counts.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let c = counts.lookup(k) ?? 0u64
+        items.push(DistrEntry { id: k, count: c })
+    }
+    items.sort_by { a, c =>
+        if a.count > c.count {
+            Ordering.Less
+        } else if a.count < c.count {
+            Ordering.Greater
+        } else if a.id < c.id {
+            Ordering.Less
+        } else if a.id > c.id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[Builder] Distribution (")
+    out.push_u64(total)
+    out.push_str(" blocks):")
+    let show_n = std.num.min(items.len(), 8u64)
+    for i in 0u64..show_n {
+        let e = items[i]
+        let pct = if total > 0u64 { (e.count * 100u64) / total } else { 0u64 }
+        out.push_str(" ")
+        out.push_str(block_name_from_id(e.id))
+        out.push_str("=")
+        out.push_u64(e.count)
+        out.push_str("(")
+        out.push_u64(pct)
+        out.push_str("%)")
+    }
+    reply(mut ctx, out.into_str_lossy())
+}
+
+/// Dispatches selection & wand commands. Returns `true` if `cmd` matched.
+pub fn dispatch_selection_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    lower: str,
+    cmd: str,
+    args: [str],
+) -> bool {
+    if cmd == "wand" {
+        ctx.emit_give_item(ctx.actor_id, "minecraft:wooden_axe", 1u8)
+        reply(mut ctx, "[Builder] Gave wooden_axe wand (left=pos1, right=pos2).")
+        return true
+    }
+    if cmd == "pos1" {
+        let pos = if args.is_empty() {
+            actor_block_pos(ctx)
+        } else {
+            match parse_pos_args(args) {
+                .Some(p) => p,
+                .None => {
+                    reply(mut ctx, "[Builder] Usage: //pos1 [x,y,z]")
+                    return true
+                },
+            }
+        }
+        set_corner_and_reply(mut ctx, lower, 1u8, pos)
+        return true
+    }
+    if cmd == "pos2" {
+        let pos = if args.is_empty() {
+            actor_block_pos(ctx)
+        } else {
+            match parse_pos_args(args) {
+                .Some(p) => p,
+                .None => {
+                    reply(mut ctx, "[Builder] Usage: //pos2 [x,y,z]")
+                    return true
+                },
+            }
+        }
+        set_corner_and_reply(mut ctx, lower, 2u8, pos)
+        return true
+    }
+    if cmd == "sel" {
+        let _ = ctx.kv.remove("sel:$lower")
+        reply(mut ctx, "[Builder] Selection cleared.")
+        return true
+    }
+    if cmd == "size" {
+        let sel = load_selection(ctx, lower)
+        match sel.bounds() {
+            .Some(b) => {
+                match b.volume_display() {
+                    .Some(vol) => reply(mut ctx, "[Builder] Size: ${b.dim_x()}x${b.dim_y()}x${b.dim_z()} ($vol blocks, cap=$MAX_EDIT_VOLUME)."),
+                    .None => reply(mut ctx, "[Builder] Size: ${b.dim_x()}x${b.dim_y()}x${b.dim_z()} (volume overflow, cap=$MAX_EDIT_VOLUME)."),
+                }
+            },
+            .None => reply(mut ctx, "[Builder] Selection is incomplete."),
+        }
+        return true
+    }
+    if cmd == "expand" {
+        cmd_expand(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "contract" {
+        cmd_contract(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "shift" {
+        cmd_shift(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "outset" {
+        if args.is_empty() {
+            reply(mut ctx, "[Builder] Usage: //outset <n>")
+            return true
+        }
+        let expand_args: Vec<str> = [args[0].clone(), "all"]
+        cmd_expand(mut ctx, lower, expand_args.view_of())
+        return true
+    }
+    if cmd == "inset" {
+        if args.is_empty() {
+            reply(mut ctx, "[Builder] Usage: //inset <n>")
+            return true
+        }
+        let contract_args: Vec<str> = [args[0].clone(), "all"]
+        cmd_contract(mut ctx, lower, contract_args.view_of())
+        return true
+    }
+    if cmd == "count" {
+        cmd_count(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "distr" {
+        cmd_distr(mut ctx, lower)
+        return true
+    }
+    false
+}

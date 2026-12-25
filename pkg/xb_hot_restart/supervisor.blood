@@ -1,0 +1,179 @@
+/// Resident supervisor policy for zero-drop hot restarts: crash budget,
+/// exponential backoff and fail-closed rollback. The old worker keeps
+/// serving unless the standby explicitly acks the takeover.
+namespace xb_hot_restart
+
+pub const DEFAULT_MAX_CONSECUTIVE_CRASHES: u32 = 5u32
+pub const DEFAULT_BACKOFF_BASE_MS: u64 = 250u64
+pub const DEFAULT_BACKOFF_MAX_MS: u64 = 10_000u64
+pub const DEFAULT_TAKEOVER_TIMEOUT_MS: u64 = 5_000u64
+
+/// Consecutive-quick-crash accounting for the crash-loop budget.
+@derive(Copy, Eq, Show)
+pub struct CrashBudget {
+    pub max_consecutive: u32,
+    pub consecutive: u32,
+}
+
+pub fn CrashBudget.new(max_consecutive: u32) -> CrashBudget {
+    CrashBudget { max_consecutive, consecutive: 0 }
+}
+
+/// Records one quick crash; returns `true` when the budget is exhausted.
+pub fn CrashBudget.record_quick_crash(mut b: CrashBudget) -> bool {
+    b.consecutive += 1
+    b.max_consecutive == 0 || b.consecutive >= b.max_consecutive
+}
+
+pub fn CrashBudget.reset(mut b: CrashBudget) {
+    b.consecutive = 0
+}
+
+pub fn CrashBudget.exhausted(b: CrashBudget) -> bool {
+    b.max_consecutive == 0 || b.consecutive >= b.max_consecutive
+}
+
+/// Exponential backoff delay in milliseconds for `consecutive` quick crashes.
+pub fn backoff_delay_ms(base_ms: u64, max_ms: u64, consecutive: u32) -> u64 {
+    if consecutive == 0 {
+        return 0
+    }
+    let d = base_ms
+    let i: u32 = 1
+    while i < consecutive && d < max_ms {
+        if d > max_ms / 2 {
+            d = max_ms
+        } else {
+            d = d * 2
+        }
+        i += 1
+    }
+    if d > max_ms {
+        max_ms
+    } else {
+        d
+    }
+}
+
+/// Supervisor lifecycle phase. While `.TakeoverPending` or `.RolledBack`
+/// the old worker still owns the listeners and keeps ticking.
+@derive(Copy, Eq, Show)
+pub enum SupervisorPhase {
+    Running
+    TakeoverPending
+    RolledBack
+}
+
+/// Action taken after an unexpected active-worker exit.
+@derive(Eq, Show)
+pub enum WorkerExitAction {
+    GiveUp
+    Respawn { binary: str, delay_ms: u64, rollback: bool }
+}
+
+pub struct Supervisor {
+    pub generation: u64,
+    pub phase: SupervisorPhase,
+    pub crash_budget: CrashBudget,
+    pub backoff_base_ms: u64,
+    pub backoff_max_ms: u64,
+    pub active_binary: str,
+    pub standby_binary: str,
+    pub rollback_binary: str,
+    pub takeover_acks: u64,
+    pub takeover_rejects: u64,
+    pub last_delay_ms: u64,
+    pub last_ack_elapsed_ms: u64,
+    pub last_adopted_players: u64,
+}
+
+pub fn Supervisor.new(
+    move active_binary: str,
+    move standby_binary: str,
+    move rollback_binary: str,
+) -> Supervisor {
+    Supervisor {
+        generation: 0,
+        phase: .Running,
+        crash_budget: CrashBudget.new(DEFAULT_MAX_CONSECUTIVE_CRASHES),
+        backoff_base_ms: DEFAULT_BACKOFF_BASE_MS,
+        backoff_max_ms: DEFAULT_BACKOFF_MAX_MS,
+        active_binary,
+        standby_binary,
+        rollback_binary,
+        takeover_acks: 0,
+        takeover_rejects: 0,
+        last_delay_ms: 0,
+        last_ack_elapsed_ms: 0,
+        last_adopted_players: 0,
+    }
+}
+
+/// Starts a takeover. Refused while one is pending; a rolled-back takeover may be retried.
+pub fn Supervisor.begin_takeover(mut s: Supervisor) -> bool {
+    if s.phase == .TakeoverPending {
+        return false
+    }
+    s.phase = .TakeoverPending
+    true
+}
+
+/// Standby acked adoption of all FDs + state: promote it. The old worker
+/// stops owning the listeners only here.
+pub fn Supervisor.on_takeover_ack(
+    mut s: Supervisor,
+    elapsed_ms: u64,
+    adopted_players: u64,
+) -> bool {
+    if s.phase != .TakeoverPending {
+        return false
+    }
+    s.generation += 1
+    s.phase = .Running
+    s.takeover_acks += 1
+    s.last_ack_elapsed_ms = elapsed_ms
+    s.last_adopted_players = adopted_players
+    s.crash_budget.reset()
+    s.active_binary = s.standby_binary.clone()
+    true
+}
+
+/// Standby rejected the handoff before commit: fail closed. The old worker
+/// keeps serving with the unchanged active binary.
+pub fn Supervisor.on_takeover_reject(mut s: Supervisor) -> bool {
+    if s.phase != .TakeoverPending {
+        return false
+    }
+    s.phase = .RolledBack
+    s.takeover_rejects += 1
+    true
+}
+
+/// Standby timed out before commit: identical fail-closed rollback.
+pub fn Supervisor.on_takeover_timeout(mut s: Supervisor) -> bool {
+    s.on_takeover_reject()
+}
+
+/// True while the old worker still serves (no ack has promoted a standby).
+pub fn Supervisor.old_worker_serving(s: Supervisor) -> bool {
+    s.phase == .TakeoverPending || s.phase == .RolledBack
+}
+
+/// Decides what to do after an unexpected active-worker exit.
+pub fn Supervisor.on_active_worker_exit(mut s: Supervisor) -> WorkerExitAction {
+    let exhausted = s.crash_budget.record_quick_crash()
+    if exhausted {
+        return .GiveUp
+    }
+    let delay = backoff_delay_ms(s.backoff_base_ms, s.backoff_max_ms, s.crash_budget.consecutive)
+    s.last_delay_ms = delay
+    if s.phase == .TakeoverPending || s.phase == .RolledBack {
+        s.phase = .Running
+        return .Respawn {
+            binary: s.rollback_binary.clone(),
+            delay_ms: delay,
+            rollback: true,
+        }
+    }
+    .Respawn { binary: s.active_binary.clone(), delay_ms: delay, rollback: false }
+}

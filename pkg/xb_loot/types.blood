@@ -1,0 +1,305 @@
+/// Vanilla MC 26.4 loot table AST, predicates/conditions, item modifiers/functions,
+/// and roll evaluation context. Pure package (`caps: []`).
+namespace xb_loot
+
+/// Maximum recursion depth for nested `LootTableRef` entries.
+pub const MAX_LOOT_DEPTH: u32 = 8u32
+
+/// Maximum rolls executed per pool to guard against malformed or adversarial tables.
+pub const MAX_POOL_ROLLS: i32 = 128
+
+/// Maximum `n` evaluated inside a `Binomial` number provider.
+pub const MAX_BINOMIAL_N: i32 = 1024
+
+/// Maximum stack count accepted from loot functions before clamping/splitting.
+pub const MAX_FUNCTION_COUNT: i32 = 1024
+
+// ---------------------------------------------------------------------------
+// NumberProvider
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show)
+pub enum NumberProvider {
+    Constant(f32)
+    Uniform { min: f32, max: f32 }
+    Binomial { n: i32, p: f32 }
+}
+
+pub fn floor_i32(v: f32) -> i32 {
+    let f = v.floor()
+    if f.is_nan() {
+        return 0
+    }
+    if f <= -2147483648.0f32 {
+        return -2147483648
+    }
+    if f >= 2147483647.0f32 {
+        return 2147483647
+    }
+    f.to_i32()
+}
+
+pub fn round_i32(v: f32) -> i32 {
+    if v.is_nan() {
+        return 0
+    }
+    floor_i32(v + 0.5f32)
+}
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_nan() {
+        return lo
+    }
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    v
+}
+
+pub fn NumberProvider.get_int(p: NumberProvider, mut rng: xb_rng.RandomSource) -> i32 {
+    match p {
+        .Constant(v) => round_i32(v),
+        .Uniform { min, max } => {
+            let lo = round_i32(min)
+            let hi = round_i32(max)
+            if hi <= lo {
+                return lo
+            }
+            let span = hi.to_i64() - lo.to_i64() + 1
+            if span >= 2147483647 {
+                return lo + rng.next_int_bounded(2147483647)
+            }
+            lo + rng.next_int_bounded(span.to_i32())
+        },
+        .Binomial { n, p: prob } => {
+            if n <= 0 {
+                return 0
+            }
+            let steps = if n > MAX_BINOMIAL_N { MAX_BINOMIAL_N } else { n }
+            let acc: i32 = 0
+            for _ in 0..steps {
+                if rng.next_float() < prob {
+                    acc += 1
+                }
+            }
+            acc
+        },
+    }
+}
+
+pub fn NumberProvider.get_float(p: NumberProvider, mut rng: xb_rng.RandomSource) -> f32 {
+    match p {
+        .Constant(v) => v,
+        .Uniform { min, max } => {
+            if max <= min {
+                return min
+            }
+            rng.next_float() * (max - min) + min
+        },
+        .Binomial { n, p: prob } => NumberProvider.Binomial { n, p: prob }.get_int(mut rng).to_f32(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LootCondition
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub enum LootCondition {
+    SurvivesExplosion
+    KilledByPlayer
+    RandomChance(f32)
+    RandomChanceWithEnchantedBonus { unenchanted: f32, per_level: f32 }
+    MatchTool { item_name: Option<str>, silk_touch: bool }
+    BlockStateProperty { block: str, prop: str, value: str }
+    Inverted(Vec<LootCondition>)
+    AnyOf(Vec<LootCondition>)
+    AllOf(Vec<LootCondition>)
+    AlwaysTrue
+    TableBonus { chances: Vec<f32> }
+    OnFire
+    ShearTool
+    /// Predicate or condition type not yet evaluated against world state.
+    /// Evaluates to `false` directly; inside `Inverted`, `!false` passes conservatively.
+    Unsupported
+}
+
+// ---------------------------------------------------------------------------
+// LootFunction
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub enum EnchantOptions {
+    /// Whole `minecraft:enchantment` registry in registry order.
+    All
+    /// `#minecraft:<tag>` (or direct tag id) in tag order.
+    Tag(str)
+    /// Direct holder list, entries may be ids or `#tag` references.
+    Names(Vec<str>)
+}
+
+@derive(Show)
+pub enum LootFunction {
+    SetCount { count: NumberProvider, add: bool }
+    ApplyBonusOreDrops
+    ApplyBonusUniform { bonus_multiplier: i32 }
+    ApplyBonusBinomial { extra: i32, p: f32 }
+    EnchantedCountIncrease { count: NumberProvider, limit: i32 }
+    FurnaceSmelt
+    ExplosionDecay
+    SetDamage { min: f32, max: f32 }
+    EnchantWithLevels { levels: NumberProvider, options: EnchantOptions, include_additional_cost: bool }
+    EnchantRandomly { options: EnchantOptions, only_compatible: bool, include_additional_cost: bool }
+    SetPotion { potion_id: u8 }
+    LimitCount { min: i32, max: i32 }
+    CopyComponents { include: Vec<str> }
+    Conditional { conditions: Vec<LootCondition>, inner: Vec<LootFunction> }
+}
+
+// ---------------------------------------------------------------------------
+// LootEntry, LootPool, LootTable
+// ---------------------------------------------------------------------------
+
+@derive(Show)
+pub enum LootEntry {
+    Item {
+        name: str,
+        weight: i32,
+        quality: i32,
+        conditions: Vec<LootCondition>,
+        functions: Vec<LootFunction>,
+    }
+    Empty {
+        weight: i32,
+        quality: i32,
+        conditions: Vec<LootCondition>,
+    }
+    Alternatives {
+        children: Vec<LootEntry>,
+        conditions: Vec<LootCondition>,
+    }
+    Sequence {
+        children: Vec<LootEntry>,
+        conditions: Vec<LootCondition>,
+    }
+    Group {
+        children: Vec<LootEntry>,
+        conditions: Vec<LootCondition>,
+    }
+    LootTableRef {
+        table_id: str,
+        weight: i32,
+        quality: i32,
+        conditions: Vec<LootCondition>,
+    }
+}
+
+@derive(Show)
+pub struct LootPool {
+    pub rolls: NumberProvider,
+    pub bonus_rolls: NumberProvider,
+    pub entries: Vec<LootEntry>,
+    pub conditions: Vec<LootCondition>,
+    pub functions: Vec<LootFunction>,
+}
+
+@derive(Show)
+pub struct LootTable {
+    pub id: str,
+    pub pools: Vec<LootPool>,
+    pub functions: Vec<LootFunction>,
+    /// Named random sequence the table draws from; empty = the level's stream.
+    pub random_sequence: str,
+}
+
+// ---------------------------------------------------------------------------
+// LootContext & LootTableRegistry
+// ---------------------------------------------------------------------------
+
+pub struct LootContext {
+    pub luck: f32,
+    pub looting_level: u8,
+    pub fortune_level: u8,
+    pub silk_touch: bool,
+    pub killed_by_player: bool,
+    pub on_fire: bool,
+    pub explosion_radius: f32,
+    pub tool_name: str,
+    pub block_props: Vec<(str, str)>,
+    /// Loot context parameter `minecraft:additional_trade_cost` allowed.
+    pub additional_cost_component_allowed: bool,
+    /// Source block entity compound for `copy_components` (`source: block_entity`).
+    pub block_entity: Option<xb_nbt.NbtCompound>,
+}
+
+pub fn LootContext.default() -> LootContext {
+    LootContext {
+        luck: 0.0f32,
+        looting_level: 0u8,
+        fortune_level: 0u8,
+        silk_touch: false,
+        killed_by_player: false,
+        on_fire: false,
+        explosion_radius: 0.0f32,
+        tool_name: "",
+        block_props: [],
+        additional_cost_component_allowed: false,
+        block_entity: .None,
+    }
+}
+
+pub struct LootTableRegistry {
+    pub tables: Map<str, LootTable>,
+    pub smelt_map: Map<str, str>,
+    /// Shared enchantment registry (built once at server startup).
+    pub enchantments: xb_menu.EnchantmentRegistry,
+}
+
+pub fn LootTableRegistry.new() -> LootTableRegistry {
+    LootTableRegistry {
+        tables: Map.new(),
+        smelt_map: Map.new(),
+        enchantments: xb_menu.EnchantmentRegistry.new(),
+    }
+}
+
+pub fn LootTableRegistry.insert(mut reg: LootTableRegistry, move table: LootTable) {
+    let key = normalize_id(table.id)
+    reg.tables.insert(key, move table)
+}
+
+pub fn LootTableRegistry.get_view(reg: LootTableRegistry, table_id: str) -> Option<view LootTable> {
+    if reg.tables.get_view(table_id) is .Some(t) {
+        return .Some(t)
+    }
+    if table_id.contains(":") {
+        return .None
+    }
+    reg.tables.get_view("minecraft:$table_id")
+}
+
+pub fn LootTableRegistry.len(reg: LootTableRegistry) -> u64 {
+    reg.tables.len()
+}
+
+pub fn LootTableRegistry.smelt_result(reg: LootTableRegistry, item_name: str) -> Option<str> {
+    if reg.smelt_map.lookup(item_name) is .Some(out) {
+        return .Some(out)
+    }
+    if item_name.contains(":") {
+        return .None
+    }
+    reg.smelt_map.lookup("minecraft:$item_name")
+}
+
+/// Ensures namespaced identifiers default to `minecraft:`.
+pub fn normalize_id(id: str) -> str {
+    if id.contains(":") {
+        id.clone()
+    } else {
+        "minecraft:$id"
+    }
+}

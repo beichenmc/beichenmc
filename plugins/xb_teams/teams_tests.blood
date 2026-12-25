@@ -1,0 +1,457 @@
+/// Unit, zero-alloc, and deterministic fuzz tests for `xb_teams`.
+namespace xb_teams
+
+priv fn dispatch_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    cmd: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, 4u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.text_arg = xb_api.own_str(cmd)
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_cmd_pos(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    cmd: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, 4u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.world_name = xb_api.own_str(world)
+    ctx.pos_x = x
+    ctx.pos_y = y
+    ctx.pos_z = z
+    ctx.text_arg = xb_api.own_str(cmd)
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_join(mut ctx: xb_api.HotPluginContext, tick: u64, actor_id: u64, name: str) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, tick, 4u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(name)
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_damage(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    victim_name: str,
+    attacker_name: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, tick, 4u64)
+    ctx.actor_name = xb_api.own_str(victim_name)
+    ctx.target_name = xb_api.own_str(attacker_name)
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_death(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    victim_name: str,
+    killer_name: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DEATH, tick, 4u64)
+    ctx.actor_name = xb_api.own_str(victim_name)
+    ctx.target_name = xb_api.own_str(killer_name)
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_chat(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    msg: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_CHAT, tick, 4u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.text_arg = xb_api.own_str(msg)
+    handle_event(mut ctx)
+}
+
+priv fn has_team_meta_action(ctx: xb_api.HotPluginContext, expected_team: str) -> bool {
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SetTeamMeta { team_name, .. } {
+            if team_name == expected_team {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn count_send_messages(ctx: xb_api.HotPluginContext) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SendMessage { .. } {
+            n += 1u64
+        }
+    }
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_tick_zero_alloc(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+test "abi_version and sentinel handle match HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+    assert on_event(0u64) == xb_api.HOT_ABI_VERSION.cast_signed()
+}
+
+test "idle tick allocates zero bytes" {
+    let ctx = xb_api.HotPluginContext.new("xb_teams")
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 10u64, 0u64)
+    assert run_tick_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+}
+
+test "team command passes through unrelated built-in subcommands" {
+    let ctx = xb_api.HotPluginContext.new("xb_teams")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 2u8, "/team add red") == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, "Alice", 2u8, "/team remove red") == xb_api.HOT_RET_ALLOW
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, "Alice", 2u8, "/team modify red color red") == xb_api.HOT_RET_ALLOW
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, "Alice", 2u8, "/team empty red") == xb_api.HOT_RET_ALLOW
+
+    // No args shows help and is handled.
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, "Alice", 0u8, "/team") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("Teams commands:")
+}
+
+test "crud customization home teleport and scoreboard team meta" {
+    let ctx = xb_api.HotPluginContext.new("xb_teams")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    // Create via /clans alias
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 0u8, "/clans create Wolves") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command
+    assert ctx.cancel_event
+    assert team_count(ctx) == 1i64
+    assert player_team_id(ctx, "Alice") is .Some(tid) && tid == "wolves"
+    assert has_team_meta_action(ctx, "t_wolves")
+
+    // Duplicate rejected
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Bob", 0u8, "/team create wolves") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("already exists")
+
+    // Tag, color, desc
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, "Alice", 0u8, "/team tag WLF") == xb_api.HOT_RET_CANCEL
+    assert has_team_meta_action(ctx, "t_wolves")
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, "Alice", 0u8, "/team color gold") == xb_api.HOT_RET_CANCEL
+    assert has_team_meta_action(ctx, "t_wolves")
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, "Alice", 0u8, "/team color invalidcol") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Invalid color")
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Alice", 0u8, "/team desc Pack of the north") == xb_api.HOT_RET_CANCEL
+
+    // Set home, go home, delete home
+    assert dispatch_cmd_pos(mut ctx, 7u64, 1u64, "Alice", "world_nether", 12.5, 64.0, -8.25, "/team sethome") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 8u64, 1u64, "Alice", 0u8, "/team home") == xb_api.HOT_RET_CANCEL
+    let tp_ok = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .TeleportWorld { target, world, x, y, z, .. } {
+            if target == 1u64 && world == "world_nether" && x == 12.5 && y == 64.0 && z == -8.25 {
+                tp_ok = true
+            }
+        }
+    }
+    assert tp_ok
+    assert dispatch_cmd(mut ctx, 9u64, 1u64, "Alice", 0u8, "/team delhome") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, "Alice", 0u8, "/team home") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("not set a home")
+
+    // Info and list
+    assert dispatch_cmd(mut ctx, 11u64, 1u64, "Alice", 0u8, "/team info") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("[WLF] Wolves")
+    assert ctx.reply_text.contains("Pack of the north")
+    assert dispatch_cmd(mut ctx, 12u64, 2u64, "Bob", 0u8, "/teams list") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("[WLF] Wolves (1/16)")
+
+    // Disband clears state and emits SetTeamMeta + DeletePluginData
+    assert dispatch_cmd(mut ctx, 13u64, 1u64, "Alice", 0u8, "/clan disband") == xb_api.HOT_RET_CANCEL
+    assert team_count(ctx) == 0i64
+    assert player_team_id(ctx, "Alice").is_none()
+    assert has_team_meta_action(ctx, "t_wolves")
+    assert ctx.get_persisted_data("teams:data:wolves").is_none()
+}
+
+test "invites roles ownership transfer kick leave and capacity limit" {
+    let ctx = xb_api.HotPluginContext.new("xb_teams")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 0u8, "/team create Guild") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, "Alice", 0u8, "/team invite Bob") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, "Bob", 0u8, "/team join Guild") == xb_api.HOT_RET_CANCEL
+    assert member_role(ctx, "guild", "Bob") == ROLE_MEMBER
+
+    // Member cannot invite or promote
+    assert dispatch_cmd(mut ctx, 4u64, 2u64, "Bob", 0u8, "/team invite Carol") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Requires at least Admin")
+
+    // Promote Bob -> Admin -> Owner (ownership transfers, Alice becomes Admin)
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, "Alice", 0u8, "/team promote Bob") == xb_api.HOT_RET_CANCEL
+    assert member_role(ctx, "guild", "Bob") == ROLE_ADMIN
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Alice", 0u8, "/team promote Bob") == xb_api.HOT_RET_CANCEL
+    assert member_role(ctx, "guild", "Bob") == ROLE_OWNER
+    assert member_role(ctx, "guild", "Alice") == ROLE_ADMIN
+
+    // Explicit ownership handoff back to Alice
+    assert dispatch_cmd(mut ctx, 7u64, 2u64, "Bob", 0u8, "/team owner Alice") == xb_api.HOT_RET_CANCEL
+    assert member_role(ctx, "guild", "Alice") == ROLE_OWNER
+    assert member_role(ctx, "guild", "Bob") == ROLE_ADMIN
+
+    // Owner cannot leave while members remain
+    assert dispatch_cmd(mut ctx, 8u64, 1u64, "Alice", 0u8, "/team leave") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Transfer ownership")
+
+    // Demote and kick Bob
+    assert dispatch_cmd(mut ctx, 9u64, 1u64, "Alice", 0u8, "/team demote Bob") == xb_api.HOT_RET_CANCEL
+    assert member_role(ctx, "guild", "Bob") == ROLE_MEMBER
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, "Alice", 0u8, "/team kick Bob") == xb_api.HOT_RET_CANCEL
+    assert player_team_id(ctx, "Bob").is_none()
+
+    // Capacity limit (16 members total)
+    for i in 1u64..16u64 {
+        let pname = "Mem$i"
+        let r_inv = op_invite(mut ctx, "Alice", pname)
+        assert r_inv.ok
+        let r_join = op_join(mut ctx, pname, "Guild")
+        assert r_join.ok
+    }
+    let full_inv = op_invite(mut ctx, "Alice", "ExtraPlayer")
+    assert !full_inv.ok
+    assert full_inv.message.contains("full")
+}
+
+test "mutual alliances and O(1) friendly fire cancellation" {
+    let ctx = xb_api.HotPluginContext.new("xb_teams")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 0u8, "/team create Red") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, "Alice", 0u8, "/team invite Bob") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, "Bob", 0u8, "/team join Red") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 4u64, 3u64, "Carol", 0u8, "/team create Blue") == xb_api.HOT_RET_CANCEL
+
+    // Same team with pvp off -> cancelled with friendly_fire
+    assert dispatch_damage(mut ctx, 5u64, "Bob", "Alice") == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert ctx.cancel_reason == "friendly_fire"
+
+    // Self-damage allowed
+    assert dispatch_damage(mut ctx, 6u64, "Alice", "Alice") == xb_api.HOT_RET_ALLOW
+
+    // Toggle pvp on -> allowed; pvp off -> cancelled
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, "Alice", 0u8, "/team pvp on") == xb_api.HOT_RET_CANCEL
+    assert dispatch_damage(mut ctx, 8u64, "Bob", "Alice") == xb_api.HOT_RET_ALLOW
+    assert dispatch_cmd(mut ctx, 9u64, 1u64, "Alice", 0u8, "/team pvp off") == xb_api.HOT_RET_CANCEL
+    assert dispatch_damage(mut ctx, 10u64, "Bob", "Alice") == xb_api.HOT_RET_CANCEL
+
+    // Non-allies can fight
+    assert dispatch_damage(mut ctx, 11u64, "Carol", "Alice") == xb_api.HOT_RET_ALLOW
+
+    // Mutual ally request: one-sided does not establish alliance
+    assert dispatch_cmd(mut ctx, 12u64, 1u64, "Alice", 0u8, "/team ally Blue") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("request sent")
+    assert !are_allied(ctx, "red", "blue")
+    assert dispatch_damage(mut ctx, 13u64, "Carol", "Alice") == xb_api.HOT_RET_ALLOW
+
+    // Acceptance establishes mutual alliance -> friendly fire cancelled
+    assert dispatch_cmd(mut ctx, 14u64, 3u64, "Carol", 0u8, "/team ally Red") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("established")
+    assert are_allied(ctx, "red", "blue")
+    assert dispatch_damage(mut ctx, 15u64, "Carol", "Alice") == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_reason == "friendly_fire"
+
+    // Unally via /team neutral breaks alliance
+    assert dispatch_cmd(mut ctx, 16u64, 1u64, "Alice", 0u8, "/team neutral Blue") == xb_api.HOT_RET_CANCEL
+    assert !are_allied(ctx, "red", "blue")
+    assert dispatch_damage(mut ctx, 17u64, "Carol", "Alice") == xb_api.HOT_RET_ALLOW
+}
+
+test "team chat ally chat prefix and tc standalone command" {
+    let ctx = xb_api.HotPluginContext.new("xb_teams")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    assert dispatch_join(mut ctx, 1u64, 10u64, "Alice") == xb_api.HOT_RET_ALLOW
+    assert dispatch_join(mut ctx, 2u64, 20u64, "Bob") == xb_api.HOT_RET_ALLOW
+    assert dispatch_join(mut ctx, 3u64, 30u64, "Carol") == xb_api.HOT_RET_ALLOW
+    assert dispatch_join(mut ctx, 4u64, 40u64, "Dave") == xb_api.HOT_RET_ALLOW
+
+    assert dispatch_cmd(mut ctx, 5u64, 10u64, "Alice", 0u8, "/team create Red") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 6u64, 10u64, "Alice", 0u8, "/team invite Bob") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 7u64, 20u64, "Bob", 0u8, "/team join Red") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 8u64, 30u64, "Carol", 0u8, "/team create Blue") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 9u64, 10u64, "Alice", 0u8, "/team ally Blue") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 10u64, 30u64, "Carol", 0u8, "/team ally Red") == xb_api.HOT_RET_CANCEL
+
+    // Public chat passes through untouched
+    assert dispatch_chat(mut ctx, 11u64, 10u64, "Alice", "hello world") == xb_api.HOT_RET_ALLOW
+
+    // @ prefix routes to team members only (Alice + Bob) and cancels broadcast
+    assert dispatch_chat(mut ctx, 12u64, 10u64, "Alice", "@rush mid") == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert ctx.cancel_reason == "team_chat"
+    assert count_send_messages(ctx) == 2u64
+    assert ctx.reply_text.contains("[Team]") && ctx.reply_text.contains("rush mid")
+
+    // /tc one-shot message routes to team members
+    assert dispatch_cmd(mut ctx, 13u64, 20u64, "Bob", 0u8, "/tc incoming") == xb_api.HOT_RET_CANCEL
+    assert count_send_messages(ctx) == 2u64
+
+    // /teamchat toggle switches Alice into team chat mode
+    assert dispatch_cmd(mut ctx, 14u64, 10u64, "Alice", 0u8, "/teamchat") == xb_api.HOT_RET_CANCEL
+    assert player_chat_mode(ctx, "Alice") == CHAT_TEAM
+    assert dispatch_chat(mut ctx, 15u64, 10u64, "Alice", "secret plan") == xb_api.HOT_RET_CANCEL
+    assert count_send_messages(ctx) == 2u64
+
+    // /team allychat toggle routes to own team + allied team (Alice, Bob, Carol = 3)
+    assert dispatch_cmd(mut ctx, 16u64, 10u64, "Alice", 0u8, "/team allychat") == xb_api.HOT_RET_CANCEL
+    assert player_chat_mode(ctx, "Alice") == CHAT_ALLY
+    assert dispatch_chat(mut ctx, 17u64, 10u64, "Alice", "push together") == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_reason == "ally_chat"
+    assert count_send_messages(ctx) == 3u64
+
+    // Non-member rejected on @chat
+    assert dispatch_chat(mut ctx, 18u64, 40u64, "Dave", "@hi") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("not in a team")
+}
+
+test "stats kills deaths kdr leaderboard top and persistence reload" {
+    let ctx = xb_api.HotPluginContext.new("xb_teams")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 0u8, "/team create Alpha") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Bob", 0u8, "/team create Beta") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd_pos(mut ctx, 3u64, 1u64, "Alice", "world", 5.5, 70.0, -3.25, "/team sethome") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, "Alice", 0u8, "/team tag ALP") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, "Alice", 0u8, "/team color green") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Alice", 0u8, "/team ally Beta") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 7u64, 2u64, "Bob", 0u8, "/team ally Alpha") == xb_api.HOT_RET_CANCEL
+
+    // Record 2 kills by Alpha on Beta (score Alpha=20, Beta=-10)
+    assert dispatch_death(mut ctx, 8u64, "Bob", "Alice") == xb_api.HOT_RET_ALLOW
+    assert dispatch_death(mut ctx, 9u64, "Bob", "Alice") == xb_api.HOT_RET_ALLOW
+
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, "Alice", 0u8, "/team top 1") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("#1 [ALP] Alpha - Score 20 | K/D 2/0 (2.00)")
+    assert ctx.reply_text.contains("#2 [Beta] Beta - Score -10 | K/D 0/2 (0.00)")
+    assert format_kdr(3u64, 2u64) == "1.50"
+
+    // Non-op reload denied; op reload succeeds
+    assert dispatch_cmd(mut ctx, 11u64, 1u64, "Alice", 0u8, "/teams reload") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+    assert dispatch_cmd(mut ctx, 12u64, 1u64, "Alice", 2u8, "/teams reload") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Reloaded xb_teams")
+
+    // Simulate full restart: copy persisted_data into fresh HotPluginContext and fire LOAD
+    let restarted = xb_api.HotPluginContext.new("xb_teams")
+    let idx_val = ctx.get_persisted_data(PERSIST_INDEX) ?? ""
+    assert !idx_val.is_empty()
+    restarted.persisted_data.insert(xb_api.own_str(PERSIST_INDEX), xb_api.own_str(idx_val))
+    let a_data = ctx.get_persisted_data("teams:data:alpha") ?? ""
+    let b_data = ctx.get_persisted_data("teams:data:beta") ?? ""
+    restarted.persisted_data.insert(xb_api.own_str("teams:data:alpha"), xb_api.own_str(a_data))
+    restarted.persisted_data.insert(xb_api.own_str("teams:data:beta"), xb_api.own_str(b_data))
+
+    restarted.prepare_event(xb_api.HOT_EVENT_LOAD, 100u64, 0u64)
+    assert handle_event(mut restarted) == xb_api.HOT_RET_ALLOW
+    assert team_count(restarted) == 2i64
+    assert has_team_meta_action(restarted, "t_alpha")
+    assert has_team_meta_action(restarted, "t_beta")
+    assert are_allied(restarted, "alpha", "beta")
+    assert player_team_id(restarted, "Alice") is .Some(t1) && t1 == "alpha"
+    assert player_team_id(restarted, "Bob") is .Some(t2) && t2 == "beta"
+    assert get_team_home(restarted, "alpha") is .Some(h) && h.world == "world" && h.x == 5.5 && h.z == -3.25
+    assert dispatch_cmd(mut restarted, 101u64, 1u64, "Alice", 0u8, "/team top") == xb_api.HOT_RET_CANCEL
+    assert restarted.reply_text.contains("#1 [ALP] Alpha - Score 20")
+}
+
+priv fn run_teams_fuzz_ops(ops: [u8]) -> (i64, u64, bool) {
+    let ctx = xb_api.HotPluginContext.new("xb_teams")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    let players: Vec<str> = ["P0", "P1", "P2", "P3"]
+    let team_names: Vec<str> = ["T0", "T1"]
+
+    for i in 0u64..ops.len() {
+        let step = i + 1u64
+        let b = ops[i].to_u64()
+        let op = b % 9u64
+        let p_idx = (b / 9u64) % 4u64
+        let q_idx = (b / 36u64) % 4u64
+        let t_idx = b % 2u64
+        let p_name = players[p_idx]
+        let q_name = players[q_idx]
+        let t_name = team_names[t_idx]
+
+        if op == 0u64 {
+            let _ = dispatch_cmd(mut ctx, step, p_idx + 1u64, p_name, 0u8, "/team create $t_name")
+        } else if op == 1u64 {
+            let _ = dispatch_cmd(mut ctx, step, p_idx + 1u64, p_name, 0u8, "/team invite $q_name")
+        } else if op == 2u64 {
+            let _ = dispatch_cmd(mut ctx, step, p_idx + 1u64, p_name, 0u8, "/team join $t_name")
+        } else if op == 3u64 {
+            let _ = dispatch_cmd(mut ctx, step, p_idx + 1u64, p_name, 0u8, "/team leave")
+        } else if op == 4u64 {
+            let _ = dispatch_cmd(mut ctx, step, p_idx + 1u64, p_name, 0u8, "/team pvp")
+        } else if op == 5u64 {
+            let other = team_names[1u64 - t_idx]
+            let _ = dispatch_cmd(mut ctx, step, p_idx + 1u64, p_name, 0u8, "/team ally $other")
+        } else if op == 6u64 {
+            let other = team_names[1u64 - t_idx]
+            let _ = dispatch_cmd(mut ctx, step, p_idx + 1u64, p_name, 0u8, "/team unally $other")
+        } else if op == 7u64 {
+            let ret = dispatch_damage(mut ctx, step, p_name, q_name)
+            if p_idx == q_idx {
+                assert ret == xb_api.HOT_RET_ALLOW
+            }
+        } else {
+            let _ = dispatch_death(mut ctx, step, p_name, q_name)
+        }
+
+        // Invariant: team_count stays bounded and matches actual team list length
+        let cnt = team_count(ctx)
+        assert cnt >= 0i64 && cnt <= 2i64
+        let list_len = match ctx.lists.get_view(KEY_TEAMS_LIST) {
+            .Some(v) => v.len().cast_signed(),
+            .None => 0i64,
+        }
+        assert cnt == list_len
+    }
+
+    (team_count(ctx), ctx.events_handled, are_allied(ctx, "t0", "t1"))
+}
+
+test "fuzz xb_teams lifecycle alliances friendly fire and invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(64u64)
+    let r1 = run_teams_fuzz_ops(ops.view_of())
+    let r2 = run_teams_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}

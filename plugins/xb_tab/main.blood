@@ -1,0 +1,270 @@
+/// Tier-B hot-reloadable tablist, nametag team sorting, sidebar scoreboard,
+/// and bossbar HUD plugin for XBeichen (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// Commands:
+///   /tab reload                         (op 2+) reload config and refresh viewers
+///   /tab debug [player]                 (op 2+) inspect resolved HUD state
+///   /tab scoreboard [toggle|on|off]     personal sidebar toggle
+///   /tab bossbar [toggle|on|off]        personal bossbar toggle
+///   /sb [toggle|on|off]                 personal sidebar toggle alias
+///   /scoreboard toggle|on|off           personal sidebar toggle (passes all other args to vanilla)
+///   /bossbar toggle|on|off              personal bossbar toggle (passes all other args to vanilla)
+namespace xb_tab
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn reply_cancel(mut ctx: xb_api.HotPluginContext, text: str) -> i32 {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    ctx.reply_text = xb_api.own_str(text)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn split_first_word(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ("", "")
+    }
+    try {
+        let idx = trimmed.find(" ")?
+        let head: view str = trimmed[0u64..idx]
+        let tail: view str = trimmed[idx..trimmed.len()]
+        (to_ascii_lower(head.clone()), tail.trim())
+    } catch {
+        NotFound { .. } => (to_ascii_lower(trimmed), ""),
+    }
+}
+
+priv fn split_command(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("/") {
+        let tail: view str = trimmed[1u64..trimmed.len()]
+        tail.trim()
+    } else {
+        trimmed
+    }
+    split_first_word(body)
+}
+
+/// Parses `"toggle"`, `"on"`, or `"off"` (or empty -> `"toggle"`) against `current`.
+/// Returns `.None` on unrecognized mode strings.
+priv fn resolve_toggle_target(mode_arg: str, current: bool) -> Option<bool> {
+    let m = to_ascii_lower(mode_arg.trim())
+    if m.is_empty() || m == "toggle" {
+        return .Some(!current)
+    }
+    if m == "on" || m == "true" {
+        return .Some(true)
+    }
+    if m == "off" || m == "false" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn refresh_actor_hud(mut ctx: xb_api.HotPluginContext) {
+    if ctx.actor_id == 0u64 {
+        return
+    }
+    if load_viewer_snapshot(ctx, ctx.actor_id) is .Some(existing) {
+        refresh_viewer_hud(mut ctx, existing)
+    } else {
+        let fresh = snapshot_from_actor(ctx)
+        record_viewer_snapshot(mut ctx, fresh)
+        refresh_viewer_hud(mut ctx, fresh)
+    }
+}
+
+priv fn handle_sidebar_toggle(mut ctx: xb_api.HotPluginContext, mode_arg: str) -> i32 {
+    let current = is_player_scoreboard_enabled(ctx, ctx.actor_id)
+    let .Some(next) = resolve_toggle_target(mode_arg, current) else {
+        return reply_cancel(mut ctx, "[tab] Usage: /sb [toggle|on|off]")
+    }
+    set_player_scoreboard_enabled(mut ctx, ctx.actor_id, next)
+    refresh_actor_hud(mut ctx)
+    let state = if next { "enabled" } else { "disabled" }
+    reply_cancel(mut ctx, "[tab] Sidebar scoreboard $state.")
+}
+
+priv fn handle_bossbar_toggle(mut ctx: xb_api.HotPluginContext, mode_arg: str) -> i32 {
+    let current = is_player_bossbar_enabled(ctx, ctx.actor_id)
+    let .Some(next) = resolve_toggle_target(mode_arg, current) else {
+        return reply_cancel(mut ctx, "[tab] Usage: /tab bossbar [toggle|on|off]")
+    }
+    set_player_bossbar_enabled(mut ctx, ctx.actor_id, next)
+    refresh_actor_hud(mut ctx)
+    let state = if next { "enabled" } else { "disabled" }
+    reply_cancel(mut ctx, "[tab] Bossbar $state.")
+}
+
+priv fn handle_tab_reload(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.actor_op_level < 2u8 {
+        return reply_cancel(mut ctx, "[tab] Permission denied (requires op level 2+).")
+    }
+    load_config(mut ctx)
+    let reloads = (ctx.counters.lookup(KEY_RELOADS) ?? 0i64) + 1i64
+    ctx.counters.insert(xb_api.own_str(KEY_RELOADS), reloads)
+    clear_all_diffs(mut ctx)
+    if ctx.actor_id != 0u64 {
+        let snap = snapshot_from_actor(ctx)
+        record_viewer_snapshot(mut ctx, snap)
+    }
+    refresh_all_tracked_viewers(mut ctx)
+    let viewers = tracked_viewer_count(ctx)
+    reply_cancel(mut ctx, "[tab] Reloaded v$PLUGIN_VERSION (viewers=$viewers, reloads=$reloads).")
+}
+
+priv fn handle_tab_debug(mut ctx: xb_api.HotPluginContext, arg: str) -> i32 {
+    if ctx.actor_op_level < 2u8 {
+        return reply_cancel(mut ctx, "[tab] Permission denied (requires op level 2+).")
+    }
+    let target_name = arg.trim()
+    if target_name.is_empty() || to_ascii_lower(target_name) == to_ascii_lower(ctx.actor_name) {
+        let snap = snapshot_from_actor(ctx)
+        if ctx.actor_id != 0u64 {
+            record_viewer_snapshot(mut ctx, snap)
+        }
+        return reply_cancel(mut ctx, format_debug_report(ctx, snap))
+    }
+    let .Some(pid) = find_viewer_id_by_name(ctx, target_name) else {
+        return reply_cancel(mut ctx, "[tab] Player '$target_name' is not tracked online.")
+    }
+    let .Some(snap) = load_viewer_snapshot(ctx, pid) else {
+        return reply_cancel(mut ctx, "[tab] No cached HUD snapshot for '$target_name'.")
+    }
+    reply_cancel(mut ctx, format_debug_report(ctx, snap))
+}
+
+priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let (cmd, args) = split_command(ctx.text_arg)
+    if cmd.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if cmd == "tab" {
+        let (sub, rest) = split_first_word(args)
+        if sub == "reload" {
+            return handle_tab_reload(mut ctx)
+        }
+        if sub == "debug" {
+            return handle_tab_debug(mut ctx, rest)
+        }
+        if sub == "scoreboard" || sub == "sb" {
+            return handle_sidebar_toggle(mut ctx, rest)
+        }
+        if sub == "bossbar" || sub == "bb" {
+            return handle_bossbar_toggle(mut ctx, rest)
+        }
+        return reply_cancel(mut ctx, "[tab] Usage: /tab <reload|debug [player]|scoreboard [toggle|on|off]|bossbar [toggle|on|off]>")
+    }
+
+    if cmd == "sb" {
+        let (mode, _rest) = split_first_word(args)
+        return handle_sidebar_toggle(mut ctx, mode)
+    }
+
+    // Intercept /scoreboard ONLY when first argument is toggle, on, or off.
+    if cmd == "scoreboard" {
+        let (first, _rest) = split_first_word(args)
+        if first == "toggle" || first == "on" || first == "off" {
+            return handle_sidebar_toggle(mut ctx, first)
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    // Intercept /bossbar ONLY when first argument is toggle, on, or off.
+    if cmd == "bossbar" {
+        let (first, _rest) = split_first_word(args)
+        if first == "toggle" || first == "on" || first == "off" {
+            return handle_bossbar_toggle(mut ctx, first)
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn handle_tick(mut ctx: xb_api.HotPluginContext) {
+    if ctx.actor_id != 0u64 {
+        let snap = snapshot_from_actor(ctx)
+        record_viewer_snapshot(mut ctx, snap)
+        refresh_viewer_hud(mut ctx, snap)
+        return
+    }
+    refresh_all_tracked_viewers(mut ctx)
+}
+
+/// Pure, deterministic event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1u64
+
+    // Fast path: zero allocations on empty server or off-interval ticks.
+    if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+        if ctx.players_online == 0u64 || (ctx.tick % 20u64) != 0u64 {
+            return xb_api.HOT_RET_ALLOW
+        }
+        handle_tick(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        load_config(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        load_config(mut ctx)
+        clear_all_diffs(mut ctx)
+        refresh_all_tracked_viewers(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+        if ctx.actor_id != 0u64 {
+            clear_viewer_diff(mut ctx, ctx.actor_id)
+            let snap = snapshot_from_actor(ctx)
+            record_viewer_snapshot(mut ctx, snap)
+            refresh_viewer_hud(mut ctx, snap)
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        if ctx.actor_id != 0u64 {
+            remove_viewer(mut ctx, ctx.actor_id, ctx.actor_name)
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

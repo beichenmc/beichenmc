@@ -1,0 +1,330 @@
+/// Tier-B hot-reloadable chest-GUI menu plugin for XBeichen (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// Commands:
+///   - `/gui [menu_name] [player]` (defaults to `main`; opening for another player requires op)
+///   - `/dm open <menu> [player]`, `/dm list`, `/dm reload`, `/dm create <id> <rows> <title...>`,
+///     `/dm setslot <id> <slot> <item> <action...>`, `/dm delete <id>`, `/dm alias <id> <command>`
+///   - `/menus ...` (exact alias of `/dm`)
+///   - Dynamic `open_command` aliases registered on menus (never claims `/menu` by default)
+namespace xb_menus
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn set_reply(mut ctx: xb_api.HotPluginContext, msg: str) -> i32 {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    ctx.reply_text = xb_api.own_str(msg)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn split_command(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if body.is_empty() {
+        return ("", "")
+    }
+    let (cmd, args) = split_first_token(body)
+    (to_ascii_lower(cmd), args)
+}
+
+priv fn require_op(mut ctx: xb_api.HotPluginContext) -> bool {
+    if ctx.actor_op_level >= REQUIRED_OP_LEVEL {
+        return true
+    }
+    let _ = set_reply(mut ctx, "[menus] Permission denied (requires op level 2+).")
+    false
+}
+
+priv fn handle_open_command(mut ctx: xb_api.HotPluginContext, menu_arg: str, target_arg: str) -> i32 {
+    let menu_id = if menu_arg.trim().is_empty() {
+        DEFAULT_MAIN_MENU_ID.clone()
+    } else {
+        normalize_menu_id(menu_arg)
+    }
+    if menu_id.is_empty() {
+        return set_reply(mut ctx, "[menus] Invalid menu id: $menu_arg")
+    }
+    if get_menu_meta(ctx, menu_id).is_none() {
+        return set_reply(mut ctx, "[menus] Unknown menu: $menu_id")
+    }
+
+    let trimmed_target = target_arg.trim()
+    let opening_other = !trimmed_target.is_empty()
+        && to_ascii_lower(trimmed_target) != to_ascii_lower(ctx.actor_name.trim())
+
+    let target_id: u64 = if opening_other {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        let found = resolve_target_id(ctx, trimmed_target)
+        if found == 0u64 {
+            return set_reply(mut ctx, "[menus] Player not found or offline: $trimmed_target")
+        }
+        found
+    } else {
+        ctx.actor_id
+    }
+
+    let target_name = if opening_other {
+        resolve_target_display(ctx, target_id, trimmed_target)
+    } else if ctx.actor_name.trim().is_empty() {
+        "Player"
+    } else {
+        ctx.actor_name.trim().clone()
+    }
+
+    let viewer = ViewerInfo {
+        player: target_name.clone(),
+        world: ctx.world_name.clone(),
+        gamemode: if opening_other { 0u8 } else { ctx.actor_gamemode },
+        op_level: if opening_other { 0u8 } else { ctx.actor_op_level },
+        online: ctx.players_online,
+        page: 1u64,
+        pages: 1u64,
+    }
+
+    if !open_menu(mut ctx, target_id, menu_id, 1u64, viewer) {
+        return set_reply(mut ctx, "[menus] Failed to open menu: $menu_id")
+    }
+    if opening_other {
+        set_reply(mut ctx, "[menus] Opened menu '$menu_id' for $target_name.")
+    } else {
+        set_reply(mut ctx, "[menus] Opened menu '$menu_id'.")
+    }
+}
+
+priv fn handle_dm_command(mut ctx: xb_api.HotPluginContext, raw_args: str) -> i32 {
+    let (sub_raw, rest) = split_first_token(raw_args)
+    let sub = to_ascii_lower(sub_raw)
+
+    if sub == "open" {
+        let (menu_arg, target_rest) = split_first_token(rest)
+        if menu_arg.is_empty() {
+            return set_reply(mut ctx, "[menus] Usage: /dm open <menu> [player]")
+        }
+        let (target_arg, _) = split_first_token(target_rest)
+        return handle_open_command(mut ctx, menu_arg, target_arg)
+    }
+
+    if sub == "list" {
+        let ids = list_all_menu_ids(ctx)
+        let joined = std.text.join(ids, ", ")
+        return set_reply(mut ctx, "[menus] Menus (${ids.len()}): $joined")
+    }
+
+    if sub == "reload" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        let count = restore_from_persisted(mut ctx)
+        let reloads = (ctx.counters.lookup(KEY_RELOADS) ?? 0i64) + 1i64
+        ctx.counters.insert(xb_api.own_str(KEY_RELOADS), reloads)
+        return set_reply(mut ctx, "[menus] Reloaded $count menu(s) (reloads=$reloads).")
+    }
+
+    if sub == "create" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        let (id_raw, after_id) = split_first_token(rest)
+        let (rows_raw, title_raw) = split_first_token(after_id)
+        if id_raw.is_empty() || rows_raw.is_empty() || title_raw.trim().is_empty() {
+            return set_reply(mut ctx, "[menus] Usage: /dm create <id> <rows> <title...>")
+        }
+        let id = normalize_menu_id(id_raw)
+        if id.is_empty() {
+            return set_reply(mut ctx, "[menus] Invalid menu id: $id_raw (use letters, digits, _ or -)")
+        }
+        let .Some(rows_u64) = parse_u64_safe(rows_raw) else {
+            return set_reply(mut ctx, "[menus] Invalid row count: $rows_raw (expected 1..6)")
+        }
+        if rows_u64 < 1u64 || rows_u64 > 6u64 {
+            return set_reply(mut ctx, "[menus] Row count must be between 1 and 6.")
+        }
+        let title = title_raw.trim()
+        if create_custom_menu(mut ctx, id, rows_u64.to_u8(), title, "", false).is_none() {
+            return set_reply(mut ctx, "[menus] Failed to create menu: $id")
+        }
+        return set_reply(mut ctx, "[menus] Created menu '$id' (${rows_u64} rows): $title")
+    }
+
+    if sub == "setslot" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        let (id_raw, after_id) = split_first_token(rest)
+        let (slot_raw, after_slot) = split_first_token(after_id)
+        let (item_raw, action_raw) = split_first_token(after_slot)
+        if id_raw.is_empty() || slot_raw.is_empty() || item_raw.is_empty() || action_raw.trim().is_empty() {
+            return set_reply(mut ctx, "[menus] Usage: /dm setslot <id> <slot> <item> <action...>")
+        }
+        let id = normalize_menu_id(id_raw)
+        if !has_custom_menu(ctx, id) {
+            return set_reply(mut ctx, "[menus] Custom menu not found: $id (create it first with /dm create)")
+        }
+        let .Some(meta) = get_menu_meta(ctx, id) else {
+            return set_reply(mut ctx, "[menus] Custom menu not found: $id")
+        }
+        let .Some(slot_u64) = parse_u64_safe(slot_raw) else {
+            return set_reply(mut ctx, "[menus] Invalid slot index: $slot_raw")
+        }
+        let max_slots = (meta.rows * 9u8).to_u64()
+        if slot_u64 >= max_slots {
+            return set_reply(mut ctx, "[menus] Slot $slot_u64 out of range for '$id' (0..${max_slots - 1u64}).")
+        }
+        let item_norm = normalize_item_name(item_raw)
+        let sd = SlotDef {
+            page: 1u64,
+            item: item_norm.clone(),
+            count: 1u8,
+            display_name: short_item_label(item_norm),
+            lore: "",
+            reqs: "",
+            left_actions: "",
+            right_actions: "",
+            click_actions: action_raw.trim().clone(),
+            deny_actions: "",
+        }
+        let _ = set_custom_menu_slot(mut ctx, id, slot_u64.to_u8(), sd)
+        return set_reply(mut ctx, "[menus] Set slot $slot_u64 of '$id' to $item_norm.")
+    }
+
+    if sub == "delete" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        let (id_raw, _) = split_first_token(rest)
+        if id_raw.is_empty() {
+            return set_reply(mut ctx, "[menus] Usage: /dm delete <id>")
+        }
+        let id = normalize_menu_id(id_raw)
+        if !has_custom_menu(ctx, id) {
+            if is_builtin_menu(id) {
+                return set_reply(mut ctx, "[menus] Cannot delete built-in menu '$id'.")
+            }
+            return set_reply(mut ctx, "[menus] Custom menu not found: $id")
+        }
+        let _ = delete_custom_menu(mut ctx, id)
+        if is_builtin_menu(id) {
+            return set_reply(mut ctx, "[menus] Deleted custom override for '$id'; built-in menu restored.")
+        }
+        return set_reply(mut ctx, "[menus] Deleted menu '$id'.")
+    }
+
+    if sub == "alias" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        let (id_raw, alias_rest) = split_first_token(rest)
+        let (alias_raw, _) = split_first_token(alias_rest)
+        if id_raw.is_empty() || alias_raw.is_empty() {
+            return set_reply(mut ctx, "[menus] Usage: /dm alias <id> <command>")
+        }
+        let id = normalize_menu_id(id_raw)
+        if !has_custom_menu(ctx, id) {
+            return set_reply(mut ctx, "[menus] Custom menu not found: $id")
+        }
+        let .Some(alias) = add_menu_alias(mut ctx, id, alias_raw) else {
+            return set_reply(mut ctx, "[menus] Invalid or reserved alias command: $alias_raw")
+        }
+        return set_reply(mut ctx, "[menus] Bound /$alias to menu '$id'.")
+    }
+
+    set_reply(mut ctx, "[menus] Usage: /dm <open|list|reload|create|setslot|delete|alias> ...")
+}
+
+priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let (cmd, args) = split_command(ctx.text_arg)
+    if cmd.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if cmd == "gui" {
+        let (menu_arg, target_rest) = split_first_token(args)
+        let (target_arg, _) = split_first_token(target_rest)
+        return handle_open_command(mut ctx, menu_arg, target_arg)
+    }
+    if cmd == "dm" || cmd == "menus" {
+        return handle_dm_command(mut ctx, args)
+    }
+    if lookup_alias_menu(ctx, cmd) is .Some(menu_id) {
+        return handle_open_command(mut ctx, menu_id, "")
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+/// Pure, deterministic event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1
+
+    if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLICK {
+        if open_count(ctx) <= 0i64 {
+            return xb_api.HOT_RET_ALLOW
+        }
+        return handle_container_click(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLOSE {
+        if open_count(ctx) <= 0i64 {
+            return xb_api.HOT_RET_ALLOW
+        }
+        return handle_container_close(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+        track_player_join(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        track_player_quit(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        let _ = restore_from_persisted(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        rebuild_alias_index(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

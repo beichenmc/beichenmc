@@ -1,0 +1,465 @@
+/// Tests for `xb_entity`: SoA handles, spatial chunk-grid broadphase, SIMD physics/AABB,
+/// diff-before-send tracker, zero-alloc `@budget`, and VM-fuzzable parity checks.
+namespace xb_entity
+
+priv fn sample_row(entity_id: i32, kind: EntityKind, x: f64, y: f64, z: f64) -> EntityRow {
+    EntityRow {
+        entity_id,
+        gen: 1u32,
+        kind,
+        alive: true,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        half_w: 0.3,
+        height: 1.8,
+        health: 20.0f32,
+        max_health: 20.0f32,
+        absorption: 0.0f32,
+        flags: 0u16,
+        hurt_time: 0u8,
+        invuln_ticks: 0u8,
+        on_ground: false,
+        age_ticks: 0u32,
+        owner_entity_id: 0,
+        item_id: 0u32,
+        item_count: 0u8,
+        pickup_delay: 0u16,
+    }
+}
+
+priv fn brute_force_query_aabb(
+    tbl: EntityTable,
+    box_q: xb_math.Aabb,
+    exclude_entity_id: i32,
+    mut out_slots: Vec<u32>,
+) {
+    let v = tbl.rows.view_of()
+    for i in 0..tbl.rows.len() {
+        if v.alive[i] && v.entity_id[i] != exclude_entity_id {
+            let ebox = tbl.aabb_of_slot(i.to_u32())
+            if xb_math.Aabb.intersects(ebox, box_q) {
+                out_slots.push(i.to_u32())
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_physics_and_idle_diff(
+    mut tbl: EntityTable,
+    mut tracker: EntityTracker,
+    mut out_deltas: Vec<EntityDelta>,
+) -> u64 {
+    let moved = step_free_entities_simd(mut tbl, 0.08, 0.98, 0.0)
+    tracker.compute_deltas(tbl, mut out_deltas)
+    moved
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_simd_step(mut tbl: EntityTable) -> u64 {
+    step_free_entities_simd(mut tbl, 0.08, 0.98, 0.0)
+}
+
+test "generational handle invalidation and slot reuse" {
+    let tbl = EntityTable.with_capacity(4)
+    let h1 = tbl.spawn(sample_row(10, .Player, 1.0, 64.0, 2.0))
+    let h2 = tbl.spawn(sample_row(20, .DroppedItem, 5.0, 64.0, -3.0))
+    assert tbl.live_count() == 2
+    assert tbl.slot_count() == 2
+    assert tbl.is_alive(h1)
+    assert tbl.slot_by_entity_id(10) == .Some(h1.slot)
+
+    assert tbl.set_pose(h1, 3.0, 65.0, 4.0, 90.0f32, -15.0f32, true)
+    assert tbl.set_velocity(h1, 0.25, -0.1, 0.5)
+    assert tbl.set_health(h1, 14.5f32, 4.0f32)
+    assert tbl.set_flags(h1, FLAG_SPRINTING | FLAG_GLOWING)
+
+    let .Some(r1) = tbl.get_row(h1) else { assert false; return }
+    assert r1.x == 3.0 && r1.y == 65.0 && r1.z == 4.0
+    assert r1.yaw == 90.0f32 && r1.pitch == -15.0f32 && r1.on_ground
+    assert r1.vx == 0.25 && r1.vy == -0.1 && r1.vz == 0.5
+    assert r1.health == 14.5f32 && r1.absorption == 4.0f32
+    assert r1.flags == (FLAG_SPRINTING | FLAG_GLOWING)
+
+    assert tbl.despawn(h1)
+    assert !tbl.despawn(h1)
+    assert !tbl.is_alive(h1)
+    assert tbl.get_row(h1) is .None
+    assert tbl.slot_by_entity_id(10) is .None
+    assert !tbl.set_pose(h1, 0.0, 0.0, 0.0, 0.0f32, 0.0f32, false)
+    assert tbl.live_count() == 1
+
+    let h3 = tbl.spawn(sample_row(30, .Arrow, 9.0, 70.0, 9.0))
+    assert h3.slot == h1.slot
+    assert h3.gen != h1.gen
+    assert tbl.slot_count() == 2
+    assert tbl.live_count() == 2
+    assert !tbl.is_alive(h1)
+    assert tbl.is_alive(h3)
+    assert tbl.slot_by_entity_id(30) == .Some(h3.slot)
+    assert tbl.is_alive(h2)
+}
+
+test "spatial grid handles negative coordinates and chunk boundaries" {
+    let tbl = EntityTable.with_capacity(8)
+    let grid = SpatialGrid.with_capacity(8, 8)
+    // Entity just west of chunk boundary x = -16.0 (in chunk -2? no, -15.9 is in chunk -1, -16.1 in chunk -2)
+    let h_neg = tbl.spawn(sample_row(1, .Player, -15.9, 64.0, -32.2))
+    let h_far = tbl.spawn(sample_row(2, .Player, 100.0, 64.0, 100.0))
+    let h_border = tbl.spawn(sample_row(3, .Arrow, 15.85, 64.0, 0.5))
+    grid.insert(h_neg.slot, -15.9, -32.2)
+    grid.insert(h_far.slot, 100.0, 100.0)
+    grid.insert(h_border.slot, 15.85, 0.5)
+
+    // Same-chunk move must return false (zero-alloc no-op)
+    assert !grid.update(h_neg.slot, -15.2, -32.5)
+    let _ = tbl.set_pose(h_neg, -15.2, 64.0, -32.5, 0.0f32, 0.0f32, false)
+
+    // Query in chunk (+1, 0) starting at x=16.0 must still find h_border whose half_w=0.3 reaches 16.15
+    let out: Vec<u32> = []
+    grid.query_aabb(tbl, xb_math.Aabb.new(16.0, 64.0, 0.0, 17.0, 66.0, 1.0), -1, mut out)
+    assert out.len() == 1 && out[0] == h_border.slot
+
+    // Cross-chunk update returns true and removes from old cell
+    assert grid.update(h_neg.slot, 100.5, 100.5)
+    let _ = tbl.set_pose(h_neg, 100.5, 64.0, 100.5, 0.0f32, 0.0f32, false)
+
+    out.clear()
+    grid.query_aabb(tbl, xb_math.Aabb.new(-20.0, 60.0, -40.0, -10.0, 70.0, -20.0), -1, mut out)
+    assert out.len() == 0
+
+    // Sphere query with exclude_entity_id
+    out.clear()
+    grid.query_sphere(tbl, 100.0, 64.5, 100.0, 2.0, 2, mut out)
+    assert out.len() == 1 && out[0] == h_neg.slot
+
+    grid.remove(h_neg.slot)
+    out.clear()
+    grid.query_sphere(tbl, 100.0, 64.5, 100.0, 2.0, -1, mut out)
+    assert out.len() == 1 && out[0] == h_far.slot
+
+    grid.clear()
+    out.clear()
+    grid.query_sphere(tbl, 100.0, 64.5, 100.0, 200.0, -1, mut out)
+    assert out.len() == 0
+}
+
+test "simd physics matches scalar tail-for-tail and timers tick" {
+    let t_simd = EntityTable.with_capacity(11)
+    let t_scal = EntityTable.with_capacity(11)
+    // 11 entities = 2 full 4-wide SIMD groups + 3 scalar tail entities
+    for i in 0..11 {
+        let fi = i.to_f64()
+        let row = EntityRow {
+            entity_id: i.to_i32() + 1,
+            gen: 1u32,
+            kind: .DroppedItem,
+            alive: true,
+            x: fi * 1.5,
+            y: if i % 3 == 0 { 0.05 } else { 10.0 + fi },
+            z: -fi,
+            vx: 0.25,
+            vy: if i == 5 { -0.5 } else { 0.1 },
+            vz: -0.15,
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            half_w: 0.25,
+            height: 0.25,
+            health: 5.0f32,
+            max_health: 5.0f32,
+            absorption: 0.0f32,
+            flags: 0u16,
+            hurt_time: 5u8,
+            invuln_ticks: 3u8,
+            on_ground: i == 2,
+            age_ticks: 0u32,
+            owner_entity_id: 99,
+            item_id: 1u32,
+            item_count: 1u8,
+            pickup_delay: 10u16,
+        }
+        let _ = t_simd.spawn(row)
+        let _ = t_scal.spawn(row)
+    }
+
+    // Despawn one slot inside a SIMD group to verify inactive-lane masking
+    let .Some(dead_h) = t_simd.handle_of_slot(4u32) else { assert false; return }
+    let .Some(dead_s) = t_scal.handle_of_slot(4u32) else { assert false; return }
+    assert t_simd.despawn(dead_h)
+    assert t_scal.despawn(dead_s)
+
+    for _ in 0..15 {
+        let m1 = step_free_entities_simd(mut t_simd, 0.08, 0.98, 0.0)
+        let m2 = step_free_entities_scalar(mut t_scal, 0.08, 0.98, 0.0)
+        assert m1 == m2
+    }
+
+    let vs = t_simd.rows.view_of()
+    let vr = t_scal.rows.view_of()
+    for i in 0..t_simd.rows.len() {
+        assert vs.alive[i] == vr.alive[i]
+        assert vs.x[i] == vr.x[i]
+        assert vs.y[i] == vr.y[i]
+        assert vs.z[i] == vr.z[i]
+        assert vs.vx[i] == vr.vx[i]
+        assert vs.vy[i] == vr.vy[i]
+        assert vs.vz[i] == vr.vz[i]
+        assert vs.on_ground[i] == vr.on_ground[i]
+        assert vs.age_ticks[i] == vr.age_ticks[i]
+        assert vs.hurt_time[i] == vr.hurt_time[i]
+        assert vs.invuln_ticks[i] == vr.invuln_ticks[i]
+        assert vs.pickup_delay[i] == vr.pickup_delay[i]
+    }
+}
+
+test "simd_aabb_overlap_batch4 and soa4 match scalar Aabb.intersects" {
+    let tbl = EntityTable.with_capacity(4)
+    let h0 = tbl.spawn(sample_row(1, .Player, 0.0, 64.0, 0.0))
+    let h1 = tbl.spawn(sample_row(2, .Player, 5.0, 64.0, 0.0))
+    let h2 = tbl.spawn(sample_row(3, .Player, 0.5, 65.0, 0.2))
+    let h3 = tbl.spawn(sample_row(4, .Player, 0.0, 64.0, 0.0))
+    assert tbl.despawn(h3)
+    let q = xb_math.Aabb.new(-0.2, 64.5, -0.2, 0.8, 65.5, 0.8)
+    let mask = simd_aabb_overlap_soa4(tbl, 0, q)
+    // h0 intersects (bit 0), h1 does not (bit 1), h2 intersects (bit 2), h3 is dead (bit 3)
+    assert mask == 0b0101u32
+    assert xb_math.Aabb.intersects(tbl.aabb_of_slot(h0.slot), q)
+    assert !xb_math.Aabb.intersects(tbl.aabb_of_slot(h1.slot), q)
+    assert xb_math.Aabb.intersects(tbl.aabb_of_slot(h2.slot), q)
+}
+
+test "tracker emits diff-only deltas and tracks viewer visibility enter/leave" {
+    let tbl = EntityTable.with_capacity(4)
+    let grid = SpatialGrid.with_capacity(4, 4)
+    let tracker = EntityTracker.with_capacity(4, 2)
+    let deltas: Vec<EntityDelta> = Vec.with_capacity(4)
+
+    let h1 = tbl.spawn(sample_row(1, .Player, 0.0, 64.0, 0.0))
+    let h2 = tbl.spawn(sample_row(2, .DroppedItem, 20.0, 64.0, 0.0))
+    grid.insert(h1.slot, 0.0, 0.0)
+    grid.insert(h2.slot, 20.0, 0.0)
+
+    // Initial flush emits both entities
+    tracker.compute_deltas(tbl, mut deltas)
+    assert deltas.len() == 2
+
+    // Second flush with no changes emits zero deltas
+    deltas.clear()
+    tracker.compute_deltas(tbl, mut deltas)
+    assert deltas.len() == 0
+
+    // Change only metadata on entity 2
+    assert tbl.set_flags(h2, FLAG_GLOWING)
+    deltas.clear()
+    tracker.compute_deltas(tbl, mut deltas)
+    assert deltas.len() == 1
+    assert deltas[0].entity_id == 2
+    assert !deltas[0].pos_changed && !deltas[0].rot_changed && !deltas[0].vel_changed
+    assert deltas[0].meta_changed && deltas[0].flags == FLAG_GLOWING
+
+    // Viewer visibility at (0, 0) with range 16 sees only entity 1
+    let spawned: Vec<i32> = Vec.with_capacity(4)
+    let despawned: Vec<i32> = Vec.with_capacity(4)
+    tracker.sync_viewer_visibility(100u64, 0.0, 0.0, 16.0, grid, tbl, mut spawned, mut despawned)
+    assert spawned.len() == 1 && spawned[0] == 1 && despawned.len() == 0
+
+    // Steady-state re-sync emits nothing
+    spawned.clear()
+    despawned.clear()
+    tracker.sync_viewer_visibility(100u64, 0.0, 0.0, 16.0, grid, tbl, mut spawned, mut despawned)
+    assert spawned.len() == 0 && despawned.len() == 0
+
+    // Move entity 2 into range and despawn entity 1
+    assert tbl.set_pose(h2, 10.0, 64.0, 0.0, 0.0f32, 0.0f32, true)
+    assert grid.update(h2.slot, 10.0, 0.0)
+    assert tbl.despawn(h1)
+    grid.remove(h1.slot)
+    tracker.forget_entity(1)
+
+    spawned.clear()
+    despawned.clear()
+    tracker.sync_viewer_visibility(100u64, 0.0, 0.0, 16.0, grid, tbl, mut spawned, mut despawned)
+    assert spawned.len() == 1 && spawned[0] == 2
+    assert despawned.len() == 1 && despawned[0] == 1
+    tracker.remove_viewer(100u64)
+}
+
+test "500 SoA entities SIMD physics + idle tracker satisfies @budget(max_heap_allocs: 0, max_buffer_copies: 0)" {
+    let tbl = EntityTable.with_capacity(500)
+    let tracker = EntityTracker.with_capacity(500, 4)
+    let deltas: Vec<EntityDelta> = Vec.with_capacity(500)
+    for i in 0..500 {
+        let row = sample_row(i.to_i32() + 1, .Player, i.to_f64(), 64.0, 0.0)
+        // Mark grounded so idle tracker diff sees zero changes across all 20 ticks
+        let grounded = EntityRow { on_ground: true, ..row }
+        let _ = tbl.spawn(grounded)
+    }
+    // Warm up tracker's last_sent map once before entering strict zero-alloc tick loop
+    tracker.compute_deltas(tbl, mut deltas)
+    assert deltas.len() == 500
+    deltas.clear()
+
+    let moved_total: u64 = 0
+    for _ in 0..20 {
+        moved_total += guarded_physics_and_idle_diff(mut tbl, mut tracker, mut deltas)
+    }
+    assert moved_total == 0
+    assert deltas.len() == 0
+
+    // Also test 20 active airborne SIMD ticks over 500 free (DroppedItem) entities under zero-alloc budget
+    let tbl_items = EntityTable.with_capacity(500)
+    for i in 0..500 {
+        let _ = tbl_items.spawn(sample_row(i.to_i32() + 1, .DroppedItem, i.to_f64(), 100.0, 0.0))
+    }
+    let active_moved: u64 = 0
+    for _ in 0..20 {
+        active_moved += guarded_simd_step(mut tbl_items)
+    }
+    assert active_moved == 10000
+}
+
+test "simd physics skips player rows clamps non-finite values and cleans empty spatial cells" {
+    let tbl = EntityTable.with_capacity(8)
+    let p = tbl.spawn(EntityRow {
+        invuln_ticks: 5u8,
+        y: 10.0,
+        vy: -0.5,
+        on_ground: false,
+        ..sample_row(1, .Player, 0.0, 10.0, 0.0)
+    })
+    let d_simd = tbl.spawn(EntityRow {
+        x: std.f64.NAN,
+        y: std.f64.NAN,
+        z: std.f64.INFINITY,
+        vx: std.f64.NAN,
+        vy: std.f64.INFINITY,
+        vz: std.f64.NAN,
+        on_ground: false,
+        ..sample_row(2, .DroppedItem, 0.0, 10.0, 0.0)
+    })
+    // Fill to 5 entities so slot 4 lands in the scalar tail.
+    let _ = tbl.spawn(sample_row(3, .DroppedItem, 1.0, 10.0, 0.0))
+    let _ = tbl.spawn(sample_row(4, .DroppedItem, 2.0, 10.0, 0.0))
+    let d_tail = tbl.spawn(EntityRow {
+        x: std.f64.INFINITY,
+        y: std.f64.NAN,
+        z: std.f64.NAN,
+        vx: std.f64.NAN,
+        vy: std.f64.NAN,
+        vz: std.f64.INFINITY,
+        on_ground: false,
+        ..sample_row(5, .DroppedItem, 0.0, 10.0, 0.0)
+    })
+
+    let moved = step_free_entities_simd(mut tbl, 0.04, 0.98, 2.0)
+    assert moved == 4
+
+    let .Some(pr) = tbl.get_row(p) else { assert false; return }
+    assert pr.y == 10.0 && pr.vy == -0.5 && pr.invuln_ticks == 5u8 && !pr.on_ground
+
+    let .Some(sr) = tbl.get_row(d_simd) else { assert false; return }
+    assert std.f64.is_finite(sr.x) && sr.y == 2.0 && std.f64.is_finite(sr.z)
+    assert sr.vx == 0.0 && sr.vy == 0.0 && sr.vz == 0.0 && sr.on_ground
+
+    let .Some(tr) = tbl.get_row(d_tail) else { assert false; return }
+    assert std.f64.is_finite(tr.x) && tr.y == 2.0 && std.f64.is_finite(tr.z)
+    assert tr.vx == 0.0 && tr.vy == 0.0 && tr.vz == 0.0 && tr.on_ground
+
+    // Empty spatial grid buckets are deleted when entities leave or are removed.
+    let grid = SpatialGrid.with_capacity(8, 8)
+    grid.insert(d_simd.slot, 0.0, 0.0)
+    assert grid.cells.len() == 1
+    assert grid.update(d_simd.slot, 32.0, 32.0)
+    assert grid.cells.len() == 1
+    grid.remove(d_simd.slot)
+    assert grid.cells.len() == 0
+}
+
+test "fuzz spatial grid query_aabb matches brute force scan" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let tbl = EntityTable.with_capacity(64)
+    let grid = SpatialGrid.with_capacity(64, 64)
+    let handles: Vec<EntityHandle> = Vec.with_capacity(64)
+    let next_id: i32 = 1
+
+    let steps = random.pick(80) + 10
+    let grid_out: Vec<u32> = Vec.with_capacity(64)
+    let brute_out: Vec<u32> = Vec.with_capacity(64)
+
+    for _ in 0..steps {
+        let op = random.pick(4)
+        if op == 0 || handles.len() == 0 {
+            let x = (random.pick(200).to_f64() - 100.0) * 0.75
+            let y = (random.pick(80).to_f64() - 20.0)
+            let z = (random.pick(200).to_f64() - 100.0) * 0.75
+            let hw = 0.2 + (random.pick(15).to_f64() * 0.1)
+            let row = EntityRow {
+                half_w: hw,
+                height: 0.5 + (random.pick(20).to_f64() * 0.1),
+                ..sample_row(next_id, .Generic, x, y, z)
+            }
+            next_id += 1
+            let h = tbl.spawn(row)
+            grid.insert(h.slot, x, z)
+            handles.push(h)
+        } else if op == 1 {
+            // Move / teleport an entity
+            let pick = random.pick(handles.len())
+            let h = handles[pick]
+            let x = (random.pick(200).to_f64() - 100.0) * 0.75
+            let y = (random.pick(80).to_f64() - 20.0)
+            let z = (random.pick(200).to_f64() - 100.0) * 0.75
+            if tbl.set_pose(h, x, y, z, 0.0f32, 0.0f32, false) {
+                let _ = grid.update(h.slot, x, z)
+            }
+        } else if op == 2 {
+            // Despawn an entity
+            let pick = random.pick(handles.len())
+            let h = handles[pick]
+            if tbl.despawn(h) {
+                grid.remove(h.slot)
+            }
+        } else {
+            // Query random AABB and compare against brute force O(N)
+            let x0 = (random.pick(180).to_f64() - 90.0)
+            let y0 = (random.pick(60).to_f64() - 20.0)
+            let z0 = (random.pick(180).to_f64() - 90.0)
+            let dx = random.pick(40).to_f64() + 0.5
+            let dy = random.pick(30).to_f64() + 0.5
+            let dz = random.pick(40).to_f64() + 0.5
+            let q = xb_math.Aabb.new(x0, y0, z0, x0 + dx, y0 + dy, z0 + dz)
+            let excl = if random.pick(2) == 0 { -1 } else { random.pick(next_id.to_u64() + 1).to_i32() }
+
+            grid_out.clear()
+            brute_out.clear()
+            grid.query_aabb(tbl, q, excl, mut grid_out)
+            brute_force_query_aabb(tbl, q, excl, mut brute_out)
+            grid_out.sort()
+            brute_out.sort()
+            assert grid_out.len() == brute_out.len()
+            for j in 0..grid_out.len() {
+                assert grid_out[j] == brute_out[j]
+            }
+        }
+    }
+
+    // Unconditional final parity assertion covering the entire fuzz bounding box
+    let full_q = xb_math.Aabb.new(-200.0, -50.0, -200.0, 200.0, 100.0, 200.0)
+    grid_out.clear()
+    brute_out.clear()
+    grid.query_aabb(tbl, full_q, -1, mut grid_out)
+    brute_force_query_aabb(tbl, full_q, -1, mut brute_out)
+    grid_out.sort()
+    brute_out.sort()
+    assert grid_out.len() == brute_out.len()
+    assert grid_out.len() == tbl.live_count()
+    for j in 0..grid_out.len() {
+        assert grid_out[j] == brute_out[j]
+    }
+}

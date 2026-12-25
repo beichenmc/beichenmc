@@ -1,0 +1,177 @@
+/// Vanilla MC 26.4 `updateShape` and bounded `neighborChanged` propagation.
+/// Uses exact `UPDATE_SHAPE_ORDER`: `West, East, North, South, Down, Up`.
+/// Zero host capabilities (`caps: []`).
+namespace xb_blocks
+
+/// Maximum default chained neighbor update depth matching bounded `CollectingNeighborUpdater`.
+pub const DEFAULT_MAX_UPDATE_DEPTH: u32 = 512u32
+
+/// Recorded block mutation emitted during neighbor updates or random ticks.
+@derive(Copy, Eq, Show)
+pub struct BlockEditEvent {
+    pub pos: xb_math.BlockPos,
+    pub old_state: u32,
+    pub new_state: u32,
+}
+
+/// Item drop emitted when a fragile block pops during neighbor updates.
+pub struct BlockDropSpec {
+    pub item_name: str,
+    pub count: u8,
+}
+
+@derive(Copy)
+priv struct QueuedUpdate {
+    pos: xb_math.BlockPos,
+    changed_dir: xb_math.Direction,
+    depth: u32,
+}
+
+/// Exact vanilla `BlockBehaviour.UPDATE_SHAPE_ORDER`: `West, East, North, South, Down, Up`.
+pub fn update_shape_order_at(index: u64) -> xb_math.Direction {
+    if index == 0 {
+        xb_math.Direction.West
+    } else if index == 1 {
+        xb_math.Direction.East
+    } else if index == 2 {
+        xb_math.Direction.North
+    } else if index == 3 {
+        xb_math.Direction.South
+    } else if index == 4 {
+        xb_math.Direction.Down
+    } else {
+        xb_math.Direction.Up
+    }
+}
+
+priv fn should_connect_neighbor(self_kind: BlockKind, nb_meta: BlockMeta) -> bool {
+    if nb_meta.solid_support {
+        return true
+    }
+    if self_kind == BlockKind.Fence && nb_meta.kind == BlockKind.Fence {
+        return true
+    }
+    if self_kind == BlockKind.Pane && nb_meta.kind == BlockKind.Pane {
+        return true
+    }
+    false
+}
+
+priv fn compute_connection_mask(
+    world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    self_kind: BlockKind,
+) -> u8 {
+    let mask: u8 = 0u8
+    let n = table.meta(world.get_block(pos.offset_dir(xb_math.Direction.North, 1)))
+    if should_connect_neighbor(self_kind, n) {
+        mask = mask | 1u8
+    }
+    let e = table.meta(world.get_block(pos.offset_dir(xb_math.Direction.East, 1)))
+    if should_connect_neighbor(self_kind, e) {
+        mask = mask | 2u8
+    }
+    let s = table.meta(world.get_block(pos.offset_dir(xb_math.Direction.South, 1)))
+    if should_connect_neighbor(self_kind, s) {
+        mask = mask | 4u8
+    }
+    let w = table.meta(world.get_block(pos.offset_dir(xb_math.Direction.West, 1)))
+    if should_connect_neighbor(self_kind, w) {
+        mask = mask | 8u8
+    }
+    mask
+}
+
+/// Computes the vanilla `updateShape` replacement state for `pos` when `changed_dir` changed.
+/// Returns `.Some(new_state)` when the block should pop to air or update its shape, else `.None`.
+pub fn apply_update_shape(
+    world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    changed_dir: xb_math.Direction,
+) -> Option<u32> {
+    let cur = world.get_block(pos)
+    let nb = world.get_block(pos.offset_dir(changed_dir, 1))
+    let next = update_shape(world, table, pos, cur, changed_dir, nb)
+    if next != cur { .Some(next) } else { .None }
+}
+
+priv fn emit_drop_for_pop(table: BlockSemanticsTable, state_id: u32, mut out_drops: Vec<BlockDropSpec>) {
+    let kind = table.meta(state_id).kind
+    if kind == BlockKind.Air || kind == BlockKind.Fire || kind == BlockKind.Water || kind == BlockKind.Lava {
+        return
+    }
+    let drop_name = table.drop_item_name(state_id)
+    if drop_name == "" || drop_name == "minecraft:air" {
+        return
+    }
+    out_drops.push(BlockDropSpec { item_name: drop_name, count: 1u8 })
+}
+
+priv fn enqueue_neighbors(
+    origin: xb_math.BlockPos,
+    next_depth: u32,
+    mut queue: Vec<QueuedUpdate>,
+    mut pending: Set<i64>,
+) {
+    for i in 0..6 {
+        let dir = update_shape_order_at(i)
+        let npos = origin.offset_dir(dir, 1)
+        let key = npos.pack_long()
+        if pending.insert(key) {
+            queue.push(QueuedUpdate {
+                pos: npos,
+                changed_dir: dir.opposite(),
+                depth: next_depth,
+            })
+        }
+    }
+}
+
+/// Iteratively propagates `updateShape` neighbor updates starting from `origin`
+/// in exact vanilla `UPDATE_SHAPE_ORDER`, bounded by `max_depth` (default 512) and step cap.
+pub fn propagate_neighbor_updates(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    origin: xb_math.BlockPos,
+    max_depth: u32,
+    mut out_edits: Vec<BlockEditEvent>,
+    mut out_drops: Vec<BlockDropSpec>,
+) {
+    let depth_limit = if max_depth > DEFAULT_MAX_UPDATE_DEPTH {
+        DEFAULT_MAX_UPDATE_DEPTH
+    } else {
+        max_depth
+    }
+    if depth_limit == 0u32 {
+        return
+    }
+    let max_steps: u64 = depth_limit.to_u64() * 16
+    let cap_steps: u64 = if max_steps > 4096 { 4096 } else { max_steps }
+
+    let queue: Vec<QueuedUpdate> = Vec.with_capacity(64)
+    let pending: Set<i64> = Set.new()
+    enqueue_neighbors(origin, 0u32, mut queue, mut pending)
+
+    let head: u64 = 0
+    while head < queue.len() && head < cap_steps {
+        let entry = queue[head]
+        head += 1
+        let _ = pending.remove(entry.pos.pack_long())
+        let old_state = world.get_block(entry.pos)
+        let neighbour_state = world.get_block(entry.pos.offset_dir(entry.changed_dir, 1))
+        let new_state = update_shape(world, table, entry.pos, old_state, entry.changed_dir, neighbour_state)
+        if new_state != old_state {
+            if world.set_block_checked(entry.pos, new_state) {
+                out_edits.push(BlockEditEvent { pos: entry.pos, old_state, new_state })
+                if new_state == table.ids.air {
+                    emit_drop_for_pop(table, old_state, mut out_drops)
+                }
+                if entry.depth + 1u32 < depth_limit {
+                    enqueue_neighbors(entry.pos, entry.depth + 1u32, mut queue, mut pending)
+                }
+            }
+        }
+    }
+}

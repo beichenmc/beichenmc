@@ -1,0 +1,322 @@
+/// Versioned, CRC32-verified snapshot of live server and per-connection
+/// Play state handed from Worker A to Worker B during a hot restart.
+namespace xb_hot_restart
+
+/// Maximum serialized snapshot envelope size (256 MiB).
+pub const MAX_SNAPSHOT_BYTES: u64 = 268_435_456u64
+
+/// Maximum entries in a count-prefixed snapshot list.
+pub const MAX_SNAPSHOT_VEC_COUNT: u64 = 1_000_000u64
+
+/// Per-connection state required to adopt a live TCP socket.
+///
+/// `fd` is informational inside the blob: the live descriptor itself travels
+/// via `SCM_RIGHTS` in `ClientFdBatch` order (matching `conn_id`). The blob
+/// carries identity, entity id, protocol/compression state, unread inbound
+/// bytes and unsent outbound bytes.
+@derive(Eq, Show)
+pub struct ConnSnapshot {
+    pub conn_id: u64,
+    pub fd: i32,
+    pub peer: str,
+    pub uuid_hi: u64,
+    pub uuid_lo: u64,
+    pub name: str,
+    pub protocol_version: i32,
+    pub compression_enabled: bool,
+    pub compression_threshold: i32,
+    pub entity_id: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub unread_inbound: Vec<u8>,
+    pub unsent_outbound: Vec<u8>,
+}
+
+/// Server-wide state preserved across a hot restart.
+@derive(Eq, Show)
+pub struct ServerSnapshot {
+    pub schema_version: u32,
+    pub protocol_version: i32,
+    pub tick: u64,
+    pub next_entity_id: i32,
+    pub next_teleport_id: i32,
+    pub next_query_id: i32,
+    pub next_keepalive_id: i64,
+    pub next_conn_id: u64,
+    pub conns: Vec<ConnSnapshot>,
+}
+
+/// Encoded snapshot envelope plus integrity metadata.
+@derive(Eq, Show)
+pub struct EncodedSnapshot {
+    pub bytes: Vec<u8>,
+    pub crc32: u32,
+}
+
+pub fn ServerSnapshot.new(protocol_version: i32) -> ServerSnapshot {
+    ServerSnapshot {
+        schema_version: HANDOFF_SCHEMA_VERSION.to_u32(),
+        protocol_version,
+        tick: 0,
+        next_entity_id: 0,
+        next_teleport_id: 0,
+        next_query_id: 0,
+        next_keepalive_id: 0,
+        next_conn_id: 1,
+        conns: [],
+    }
+}
+
+@derive(Copy)
+priv struct SnapshotReader {
+    data: [u8],
+    pos: u64,
+}
+
+priv fn SnapshotReader.new(data: [u8]) -> SnapshotReader {
+    SnapshotReader { data, pos: 0 }
+}
+
+priv fn SnapshotReader.remaining(r: SnapshotReader) -> u64 {
+    r.data.len() - r.pos
+}
+
+priv fn SnapshotReader.u8(mut r: SnapshotReader) -> u8 fails { HotRestartError } {
+    if r.pos >= r.data.len() {
+        fail .Truncated
+    }
+    let v = r.data[r.pos]
+    r.pos += 1
+    v
+}
+
+priv fn SnapshotReader.u32_le(mut r: SnapshotReader) -> u32 fails { HotRestartError } {
+    if r.remaining() < 4u64 {
+        fail .Truncated
+    }
+    let b0 = r.data[r.pos].to_u32()
+    let b1 = r.data[r.pos + 1].to_u32()
+    let b2 = r.data[r.pos + 2].to_u32()
+    let b3 = r.data[r.pos + 3].to_u32()
+    r.pos += 4
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn SnapshotReader.i32_le(mut r: SnapshotReader) -> i32 fails { HotRestartError } {
+    r.u32_le()?.cast_signed()
+}
+
+priv fn SnapshotReader.u64_le(mut r: SnapshotReader) -> u64 fails { HotRestartError } {
+    if r.remaining() < 8u64 {
+        fail .Truncated
+    }
+    let lo = r.u32_le()?.to_u64()
+    let hi = r.u32_le()?.to_u64()
+    lo | (hi << 32)
+}
+
+priv fn SnapshotReader.i64_le(mut r: SnapshotReader) -> i64 fails { HotRestartError } {
+    r.u64_le()?.cast_signed()
+}
+
+priv fn SnapshotReader.f32_le(mut r: SnapshotReader) -> f32 fails { HotRestartError } {
+    std.f32.from_bits(r.u32_le()?)
+}
+
+priv fn SnapshotReader.f64_le(mut r: SnapshotReader) -> f64 fails { HotRestartError } {
+    std.f64.from_bits(r.u64_le()?)
+}
+
+priv fn SnapshotReader.bool(mut r: SnapshotReader) -> bool fails { HotRestartError } {
+    r.u8()? != 0u8
+}
+
+priv fn SnapshotReader.take(mut r: SnapshotReader, n: u64) -> [u8] fails { HotRestartError } {
+    if n > r.remaining() {
+        fail .Truncated
+    }
+    let start = r.pos
+    r.pos += n
+    r.data[start..(start + n)]
+}
+
+priv fn SnapshotReader.str(mut r: SnapshotReader) -> str fails { HotRestartError } {
+    let n = r.u32_le()?.to_u64()
+    let raw = r.take(n)?
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => { fail .BadUtf8 },
+    }
+}
+
+priv fn SnapshotReader.bytes(mut r: SnapshotReader) -> Vec<u8> fails { HotRestartError } {
+    let n = r.u32_le()?.to_u64()
+    let raw = r.take(n)?
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(raw[i])
+    }
+    out
+}
+
+priv fn put_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn put_bytes(mut out: std.bytes.Bytes, xs: [u8]) {
+    out.push_u32_le(xs.len().to_u32())
+    out.push_bytes(xs)
+}
+
+/// Serializes a snapshot into `[magic 8][u32 LE schema][u32 LE body_len][body]`
+/// and returns the envelope with its CRC32.
+pub fn encode_snapshot(s: ServerSnapshot) -> EncodedSnapshot fails { HotRestartError } {
+    if s.conns.len() > MAX_SNAPSHOT_VEC_COUNT {
+        fail .BufferTooLarge
+    }
+    let body = std.bytes.Bytes.with_capacity(256)
+    body.push_u32_le(s.protocol_version.cast_unsigned())
+    body.push_u64_le(s.tick)
+    body.push_u32_le(s.next_entity_id.cast_unsigned())
+    body.push_u32_le(s.next_teleport_id.cast_unsigned())
+    body.push_u32_le(s.next_query_id.cast_unsigned())
+    body.push_u64_le(s.next_keepalive_id.cast_unsigned())
+    body.push_u64_le(s.next_conn_id)
+    body.push_u32_le(s.conns.len().to_u32())
+    for i in 0..s.conns.len() {
+        let c = s.conns[i]
+        body.push_u64_le(c.conn_id)
+        body.push_u32_le(c.fd.cast_unsigned())
+        put_str(mut body, c.peer)
+        body.push_u64_le(c.uuid_hi)
+        body.push_u64_le(c.uuid_lo)
+        put_str(mut body, c.name)
+        body.push_u32_le(c.protocol_version.cast_unsigned())
+        body.push_byte(if c.compression_enabled { 1u8 } else { 0u8 })
+        body.push_u32_le(c.compression_threshold.cast_unsigned())
+        body.push_u32_le(c.entity_id.cast_unsigned())
+        body.push_u64_le(std.f64.to_bits(c.x))
+        body.push_u64_le(std.f64.to_bits(c.y))
+        body.push_u64_le(std.f64.to_bits(c.z))
+        body.push_u32_le(std.f32.to_bits(c.yaw))
+        body.push_u32_le(std.f32.to_bits(c.pitch))
+        put_bytes(mut body, c.unread_inbound.view_of())
+        put_bytes(mut body, c.unsent_outbound.view_of())
+    }
+    if body.len() + 16u64 > MAX_SNAPSHOT_BYTES {
+        fail .BufferTooLarge
+    }
+    let out = std.bytes.Bytes.with_capacity(16u64 + body.len())
+    for i in 0..8 {
+        out.push_byte(HANDOFF_MAGIC[i])
+    }
+    out.push_u32_le(HANDOFF_SCHEMA_VERSION.to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    let crc = std.hash.crc32(out.view_of())
+    EncodedSnapshot { bytes: std.bytes.Bytes.into_vec(move out), crc32: crc }
+}
+
+/// Verifies CRC32, magic, schema version and length, then decodes the
+/// snapshot. Truncated or corrupt input fails.
+pub fn decode_snapshot(envelope: [u8], expected_crc32: u32) -> ServerSnapshot fails { HotRestartError } {
+    if envelope.len() > MAX_SNAPSHOT_BYTES {
+        fail .BufferTooLarge
+    }
+    if envelope.len() < 16u64 {
+        fail .Truncated
+    }
+    for i in 0..8 {
+        if envelope[i] != HANDOFF_MAGIC[i] {
+            fail .BadMagic
+        }
+    }
+    let schema = read_u32_le(envelope, 8)
+    if schema != HANDOFF_SCHEMA_VERSION.to_u32() {
+        fail .InvalidSnapshot
+    }
+    let body_len = read_u32_le(envelope, 12).to_u64()
+    if 16u64 + body_len != envelope.len() {
+        fail .Truncated
+    }
+    let crc = std.hash.crc32(envelope)
+    if crc != expected_crc32 {
+        fail .CrcMismatch(crc)
+    }
+    let r = SnapshotReader.new(envelope[16..envelope.len()])
+    let protocol_version = r.i32_le()?
+    let tick = r.u64_le()?
+    let next_entity_id = r.i32_le()?
+    let next_teleport_id = r.i32_le()?
+    let next_query_id = r.i32_le()?
+    let next_keepalive_id = r.i64_le()?
+    let next_conn_id = r.u64_le()?
+    let conn_count = r.u32_le()?.to_u64()
+    if conn_count > MAX_SNAPSHOT_VEC_COUNT || conn_count > r.remaining() {
+        fail .InvalidLength
+    }
+    let conns: Vec<ConnSnapshot> = Vec.with_capacity(conn_count)
+    for _ in 0..conn_count {
+        let conn_id = r.u64_le()?
+        let fd = r.i32_le()?
+        let peer = r.str()?
+        let uuid_hi = r.u64_le()?
+        let uuid_lo = r.u64_le()?
+        let name = r.str()?
+        let conn_protocol = r.i32_le()?
+        let compression_enabled = r.bool()?
+        let compression_threshold = r.i32_le()?
+        let entity_id = r.i32_le()?
+        let x = r.f64_le()?
+        let y = r.f64_le()?
+        let z = r.f64_le()?
+        let yaw = r.f32_le()?
+        let pitch = r.f32_le()?
+        let unread_inbound = r.bytes()?
+        let unsent_outbound = r.bytes()?
+        conns.push(ConnSnapshot {
+            conn_id,
+            fd,
+            peer,
+            uuid_hi,
+            uuid_lo,
+            name,
+            protocol_version: conn_protocol,
+            compression_enabled,
+            compression_threshold,
+            entity_id,
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+            unread_inbound,
+            unsent_outbound,
+        })
+    }
+    if r.remaining() != 0u64 {
+        fail .InvalidLength
+    }
+    ServerSnapshot {
+        schema_version: schema,
+        protocol_version,
+        tick,
+        next_entity_id,
+        next_teleport_id,
+        next_query_id,
+        next_keepalive_id,
+        next_conn_id,
+        conns,
+    }
+}
+
+priv fn read_u32_le(buf: [u8], at: u64) -> u32 {
+    let b0 = buf[at].to_u32()
+    let b1 = buf[at + 1].to_u32()
+    let b2 = buf[at + 2].to_u32()
+    let b3 = buf[at + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}

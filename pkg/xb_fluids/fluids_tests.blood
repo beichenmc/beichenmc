@@ -1,0 +1,492 @@
+/// Unit tests, `@budget(max_heap_allocs: 0)` guard, and pure-Blood VM fuzz test for `xb_fluids`.
+namespace xb_fluids
+
+priv fn make_stone_world(y_floor: i32) -> xb_world_core.WorldMap {
+    let world = xb_world_core.WorldMap.new()
+    let layers: Vec<xb_world_core.FlatLayer> = Vec.with_capacity(1)
+    layers.push(xb_world_core.FlatLayer.new(SYM_STONE, (y_floor + 1).to_u32()))
+    let spec = xb_world_core.FlatSpec.custom(0, 2, 1u32, move layers)
+    let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(0, 0), spec)
+    let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(-1, 0), spec)
+    let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(0, -1), spec)
+    let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(-1, -1), spec)
+    world
+}
+
+priv fn make_fuzz_world() -> xb_world_core.WorldMap {
+    let world = xb_world_core.WorldMap.new()
+    let _ = world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), 0, 1, 1u32)
+    for z in 0i32..8i32 {
+        for x in 0i32..8i32 {
+            let _ = world.set_block_checked(xb_math.BlockPos.new(x, 0, z), SYM_STONE)
+        }
+    }
+    world
+}
+
+priv fn step_range(
+    mut eng: FluidEngine,
+    mut world: xb_world_core.WorldMap,
+    start_tick: u64,
+    end_tick: u64,
+    mut changes: Vec<FluidBlockChange>,
+) -> u64 {
+    let executed: u64 = 0u64
+    for t in start_tick..=end_tick {
+        executed += eng.step_tick(mut world, t, mut changes)
+    }
+    executed
+}
+
+test "fluid_state encoding and validation invariants" {
+    let src = FluidState.source(FluidKind.Water)
+    assert src.is_source()
+    assert !src.is_flowing()
+    assert src.amount() == 8u8
+    assert src.to_mc_level() == 0u8
+    assert src.is_valid()
+
+    let fl = FluidState.flowing(FluidKind.Water, 3u8)
+    assert !fl.is_source()
+    assert fl.is_flowing()
+    assert fl.amount() == 5u8
+    assert fl.to_mc_level() == 3u8
+    assert fl.is_valid()
+
+    let fall = FluidState.falling(FluidKind.Lava)
+    assert !fall.is_source()
+    assert fall.is_flowing()
+    assert fall.falling
+    assert fall.level == 8u8
+    assert fall.amount() == 8u8
+    assert fall.to_mc_level() == 8u8
+    assert fall.is_valid()
+
+    let wl = FluidState.waterlogged_source()
+    assert wl.is_source()
+    assert wl.waterlogged
+    assert wl.is_valid()
+
+    assert FluidState.EMPTY.is_empty()
+    assert FluidState.EMPTY.amount() == 0u8
+    assert FluidState.EMPTY.is_valid()
+}
+
+test "overworld water spreads exact distance 7 at 5-tick cadence (total 35 ticks)" {
+    let world = make_stone_world(0)
+    let eng = FluidEngine.new(FluidDimensionRules.overworld(), FluidTable.symbolic_default())
+    let changes: Vec<FluidBlockChange> = Vec.new()
+
+    // Wall off North and South so flow is a clean 1D channel along +X/-X.
+    for x in -10i32..11i32 {
+        let _ = world.set_block_checked(xb_math.BlockPos.new(x, 1, -1), SYM_STONE)
+        let _ = world.set_block_checked(xb_math.BlockPos.new(x, 1, 1), SYM_STONE)
+    }
+    let _ = world.set_block_checked(xb_math.BlockPos.new(-1, 1, 0), SYM_STONE)
+
+    let origin = xb_math.BlockPos.new(0, 1, 0)
+    assert eng.place_fluid(mut world, origin, FluidKind.Water, 0u64, mut changes)
+
+    // Before tick 5, nothing has spread yet.
+    let _ = step_range(mut eng, mut world, 1u64, 4u64, mut changes)
+    assert eng.fluid_at(world, xb_math.BlockPos.new(1, 1, 0)).is_empty()
+
+    // Verify exact 5-tick cadence for distances 1..=7.
+    for step in 1..=7 {
+        let t = step * 5u64
+        let _ = eng.step_tick(mut world, t, mut changes)
+        let fs = eng.fluid_at(world, xb_math.BlockPos.new(step.to_i32(), 1, 0))
+        assert fs.kind == FluidKind.Water
+        assert !fs.falling
+        assert fs.level == step.to_u8()
+        if step < 7 {
+            assert eng.fluid_at(world, xb_math.BlockPos.new(step.to_i32() + 1, 1, 0)).is_empty()
+        }
+    }
+
+    // Distance 8 must stay empty even after additional ticks.
+    let _ = step_range(mut eng, mut world, 36u64, 60u64, mut changes)
+    assert eng.fluid_at(world, xb_math.BlockPos.new(8, 1, 0)).is_empty()
+    assert eng.fluid_at(world, xb_math.BlockPos.new(7, 1, 0)).level == 7u8
+}
+
+test "overworld lava reaches exact distance 3 at 30t cadence vs nether distance 7 at 10t cadence" {
+    // Overworld lava
+    let ow = make_stone_world(0)
+    let eng_ow = FluidEngine.new(FluidDimensionRules.overworld(), FluidTable.symbolic_default())
+    let ch_ow: Vec<FluidBlockChange> = Vec.new()
+    for x in -10i32..11i32 {
+        let _ = ow.set_block_checked(xb_math.BlockPos.new(x, 1, -1), SYM_STONE)
+        let _ = ow.set_block_checked(xb_math.BlockPos.new(x, 1, 1), SYM_STONE)
+    }
+    let _ = ow.set_block_checked(xb_math.BlockPos.new(-1, 1, 0), SYM_STONE)
+    assert eng_ow.place_fluid(mut ow, xb_math.BlockPos.new(0, 1, 0), FluidKind.Lava, 0u64, mut ch_ow)
+
+    let _ = step_range(mut eng_ow, mut ow, 1u64, 29u64, mut ch_ow)
+    assert eng_ow.fluid_at(ow, xb_math.BlockPos.new(1, 1, 0)).is_empty()
+
+    let _ = eng_ow.step_tick(mut ow, 30u64, mut ch_ow)
+    assert eng_ow.fluid_at(ow, xb_math.BlockPos.new(1, 1, 0)).level == 2u8
+    let _ = step_range(mut eng_ow, mut ow, 31u64, 60u64, mut ch_ow)
+    assert eng_ow.fluid_at(ow, xb_math.BlockPos.new(2, 1, 0)).level == 4u8
+    let _ = step_range(mut eng_ow, mut ow, 61u64, 90u64, mut ch_ow)
+    assert eng_ow.fluid_at(ow, xb_math.BlockPos.new(3, 1, 0)).level == 6u8
+    let _ = step_range(mut eng_ow, mut ow, 91u64, 180u64, mut ch_ow)
+    assert eng_ow.fluid_at(ow, xb_math.BlockPos.new(4, 1, 0)).is_empty()
+
+    // Nether lava (is_ultrawarm = true)
+    let nw = make_stone_world(0)
+    let eng_nw = FluidEngine.new(FluidDimensionRules.nether(), FluidTable.symbolic_default())
+    let ch_nw: Vec<FluidBlockChange> = Vec.new()
+    for x in -10i32..11i32 {
+        let _ = nw.set_block_checked(xb_math.BlockPos.new(x, 1, -1), SYM_STONE)
+        let _ = nw.set_block_checked(xb_math.BlockPos.new(x, 1, 1), SYM_STONE)
+    }
+    let _ = nw.set_block_checked(xb_math.BlockPos.new(-1, 1, 0), SYM_STONE)
+    assert eng_nw.place_fluid(mut nw, xb_math.BlockPos.new(0, 1, 0), FluidKind.Lava, 0u64, mut ch_nw)
+
+    let _ = step_range(mut eng_nw, mut nw, 1u64, 9u64, mut ch_nw)
+    assert eng_nw.fluid_at(nw, xb_math.BlockPos.new(1, 1, 0)).is_empty()
+
+    for step in 1..=7 {
+        let t = step * 10u64
+        let _ = step_range(mut eng_nw, mut nw, t - 9u64, t, mut ch_nw)
+        let fs = eng_nw.fluid_at(nw, xb_math.BlockPos.new(step.to_i32(), 1, 0))
+        assert fs.kind == FluidKind.Lava
+        assert fs.level == step.to_u8()
+    }
+    let _ = step_range(mut eng_nw, mut nw, 71u64, 110u64, mut ch_nw)
+    assert eng_nw.fluid_at(nw, xb_math.BlockPos.new(8, 1, 0)).is_empty()
+
+    // Water evaporates in Nether.
+    assert !eng_nw.place_fluid(mut nw, xb_math.BlockPos.new(0, 3, 0), FluidKind.Water, 110u64, mut ch_nw)
+    let _ = nw.set_block_checked(xb_math.BlockPos.new(0, 3, 0), SYM_WATER_BASE)
+    eng_nw.schedule_tick(xb_math.BlockPos.new(0, 3, 0), FluidKind.Water, 110u64)
+    let _ = step_range(mut eng_nw, mut nw, 111u64, 120u64, mut ch_nw)
+    assert eng_nw.fluid_at(nw, xb_math.BlockPos.new(0, 3, 0)).is_empty()
+}
+
+test "slope-finding turns toward a 1-block pit within 4 blocks" {
+    let world = make_stone_world(4)
+    let eng = FluidEngine.new(FluidDimensionRules.overworld(), FluidTable.symbolic_default())
+    let changes: Vec<FluidBlockChange> = Vec.new()
+
+    // Carve a 1-block pit at (4, 4, 0) (exact distance 4 along +X).
+    let _ = world.set_block_checked(xb_math.BlockPos.new(4, 4, 0), SYM_AIR)
+
+    assert eng.place_fluid(mut world, xb_math.BlockPos.new(0, 5, 0), FluidKind.Water, 0u64, mut changes)
+    let _ = step_range(mut eng, mut world, 1u64, 40u64, mut changes)
+
+    // Water must have flowed East into the pit, and NOT North/South/West!
+    assert eng.fluid_at(world, xb_math.BlockPos.new(1, 5, 0)).kind == FluidKind.Water
+    assert eng.fluid_at(world, xb_math.BlockPos.new(4, 5, 0)).kind == FluidKind.Water
+    assert eng.fluid_at(world, xb_math.BlockPos.new(4, 4, 0)).falling
+    assert eng.fluid_at(world, xb_math.BlockPos.new(-1, 5, 0)).is_empty()
+    assert eng.fluid_at(world, xb_math.BlockPos.new(0, 5, -1)).is_empty()
+    assert eng.fluid_at(world, xb_math.BlockPos.new(0, 5, 1)).is_empty()
+}
+
+test "downward flow drops straight down in mid-air before spreading" {
+    let world = make_stone_world(0)
+    let eng = FluidEngine.new(FluidDimensionRules.overworld(), FluidTable.symbolic_default())
+    let changes: Vec<FluidBlockChange> = Vec.new()
+
+    assert eng.place_fluid(mut world, xb_math.BlockPos.new(0, 5, 0), FluidKind.Water, 0u64, mut changes)
+    let _ = step_range(mut eng, mut world, 1u64, 60u64, mut changes)
+
+    // Falling column directly below source at y=4..1.
+    for y in 1i32..5i32 {
+        let fs = eng.fluid_at(world, xb_math.BlockPos.new(0, y, 0))
+        assert fs.kind == FluidKind.Water
+        assert fs.falling
+        assert fs.level == 8u8
+    }
+    // Mid-air sides stay empty.
+    assert eng.fluid_at(world, xb_math.BlockPos.new(1, 5, 0)).is_empty()
+    assert eng.fluid_at(world, xb_math.BlockPos.new(1, 3, 0)).is_empty()
+    // Once hitting floor at y=1, spreads horizontally with level 1.
+    assert eng.fluid_at(world, xb_math.BlockPos.new(1, 1, 0)).kind == FluidKind.Water
+    assert eng.fluid_at(world, xb_math.BlockPos.new(1, 1, 0)).level == 1u8
+}
+
+test "2x2 and 1x3 infinite water source creation while lava never becomes infinite" {
+    // 2x2 water pool
+    let w1 = make_stone_world(0)
+    let e1 = FluidEngine.new(FluidDimensionRules.overworld(), FluidTable.symbolic_default())
+    let c1: Vec<FluidBlockChange> = Vec.new()
+    // Box in 2x2 basin
+    for z in -1i32..3i32 {
+        for x in -1i32..3i32 {
+            let inside = x >= 0 && x <= 1 && z >= 0 && z <= 1
+            if !inside {
+                let _ = w1.set_block_checked(xb_math.BlockPos.new(x, 1, z), SYM_STONE)
+            }
+        }
+    }
+    assert e1.place_fluid(mut w1, xb_math.BlockPos.new(0, 1, 0), FluidKind.Water, 0u64, mut c1)
+    assert e1.place_fluid(mut w1, xb_math.BlockPos.new(1, 1, 1), FluidKind.Water, 0u64, mut c1)
+    let _ = step_range(mut e1, mut w1, 1u64, 30u64, mut c1)
+    assert e1.fluid_at(w1, xb_math.BlockPos.new(1, 1, 0)).is_source()
+    assert e1.fluid_at(w1, xb_math.BlockPos.new(0, 1, 1)).is_source()
+
+    // 1x3 water trench
+    let w2 = make_stone_world(0)
+    let e2 = FluidEngine.new(FluidDimensionRules.overworld(), FluidTable.symbolic_default())
+    let c2: Vec<FluidBlockChange> = Vec.new()
+    for x in -1i32..4i32 {
+        let _ = w2.set_block_checked(xb_math.BlockPos.new(x, 1, -1), SYM_STONE)
+        let _ = w2.set_block_checked(xb_math.BlockPos.new(x, 1, 1), SYM_STONE)
+    }
+    let _ = w2.set_block_checked(xb_math.BlockPos.new(-1, 1, 0), SYM_STONE)
+    let _ = w2.set_block_checked(xb_math.BlockPos.new(3, 1, 0), SYM_STONE)
+    assert e2.place_fluid(mut w2, xb_math.BlockPos.new(0, 1, 0), FluidKind.Water, 0u64, mut c2)
+    assert e2.place_fluid(mut w2, xb_math.BlockPos.new(2, 1, 0), FluidKind.Water, 0u64, mut c2)
+    let _ = step_range(mut e2, mut w2, 1u64, 30u64, mut c2)
+    assert e2.fluid_at(w2, xb_math.BlockPos.new(1, 1, 0)).is_source()
+
+    // 1x3 lava trench MUST NOT become infinite
+    let w3 = make_stone_world(0)
+    let e3 = FluidEngine.new(FluidDimensionRules.overworld(), FluidTable.symbolic_default())
+    let c3: Vec<FluidBlockChange> = Vec.new()
+    for x in -1i32..4i32 {
+        let _ = w3.set_block_checked(xb_math.BlockPos.new(x, 1, -1), SYM_STONE)
+        let _ = w3.set_block_checked(xb_math.BlockPos.new(x, 1, 1), SYM_STONE)
+    }
+    let _ = w3.set_block_checked(xb_math.BlockPos.new(-1, 1, 0), SYM_STONE)
+    let _ = w3.set_block_checked(xb_math.BlockPos.new(3, 1, 0), SYM_STONE)
+    assert e3.place_fluid(mut w3, xb_math.BlockPos.new(0, 1, 0), FluidKind.Lava, 0u64, mut c3)
+    assert e3.place_fluid(mut w3, xb_math.BlockPos.new(2, 1, 0), FluidKind.Lava, 0u64, mut c3)
+    let _ = step_range(mut e3, mut w3, 1u64, 150u64, mut c3)
+    assert !e3.fluid_at(w3, xb_math.BlockPos.new(1, 1, 0)).is_source()
+    assert e3.fluid_at(w3, xb_math.BlockPos.new(1, 1, 0)).kind == FluidKind.Lava
+}
+
+test "source removal drains all flowing water back to air cleanly" {
+    let world = make_stone_world(0)
+    let eng = FluidEngine.new(FluidDimensionRules.overworld(), FluidTable.symbolic_default())
+    let changes: Vec<FluidBlockChange> = Vec.new()
+
+    for x in -1i32..10i32 {
+        let _ = world.set_block_checked(xb_math.BlockPos.new(x, 1, -1), SYM_STONE)
+        let _ = world.set_block_checked(xb_math.BlockPos.new(x, 1, 1), SYM_STONE)
+    }
+    let _ = world.set_block_checked(xb_math.BlockPos.new(-1, 1, 0), SYM_STONE)
+
+    let src = xb_math.BlockPos.new(0, 1, 0)
+    assert eng.place_fluid(mut world, src, FluidKind.Water, 0u64, mut changes)
+    let _ = step_range(mut eng, mut world, 1u64, 50u64, mut changes)
+    assert eng.fluid_at(world, xb_math.BlockPos.new(7, 1, 0)).level == 7u8
+
+    // Remove source and let wave drain completely.
+    assert eng.remove_fluid(mut world, src, 50u64, mut changes)
+    let _ = step_range(mut eng, mut world, 51u64, 250u64, mut changes)
+
+    for x in 0i32..10i32 {
+        assert eng.fluid_at(world, xb_math.BlockPos.new(x, 1, 0)).is_empty()
+    }
+    assert eng.pending_ticks() == 0u64
+}
+
+test "vanilla fluid interactions: obsidian, cobblestone, stone, basalt" {
+    // 1. Flowing water touches lava SOURCE -> obsidian
+    let w1 = make_stone_world(0)
+    let e1 = FluidEngine.new(FluidDimensionRules.overworld(), FluidTable.symbolic_default())
+    let c1: Vec<FluidBlockChange> = Vec.new()
+    for x in -1i32..5i32 {
+        let _ = w1.set_block_checked(xb_math.BlockPos.new(x, 1, -1), SYM_STONE)
+        let _ = w1.set_block_checked(xb_math.BlockPos.new(x, 1, 1), SYM_STONE)
+    }
+    let _ = w1.set_block_checked(xb_math.BlockPos.new(-1, 1, 0), SYM_STONE)
+    let _ = w1.set_block_checked(xb_math.BlockPos.new(3, 1, 0), SYM_STONE)
+    let lava_src = xb_math.BlockPos.new(2, 1, 0)
+    let _ = w1.set_block_checked(lava_src, SYM_LAVA_BASE)
+    assert e1.place_fluid(mut w1, xb_math.BlockPos.new(0, 1, 0), FluidKind.Water, 0u64, mut c1)
+    let _ = step_range(mut e1, mut w1, 1u64, 25u64, mut c1)
+    assert w1.get_block(lava_src) == SYM_OBSIDIAN
+
+    // 2. Flowing water touches FLOWING lava -> cobblestone
+    let w2 = make_stone_world(0)
+    let e2 = FluidEngine.new(FluidDimensionRules.overworld(), FluidTable.symbolic_default())
+    let c2: Vec<FluidBlockChange> = Vec.new()
+    for x in -1i32..6i32 {
+        let _ = w2.set_block_checked(xb_math.BlockPos.new(x, 1, -1), SYM_STONE)
+        let _ = w2.set_block_checked(xb_math.BlockPos.new(x, 1, 1), SYM_STONE)
+    }
+    let _ = w2.set_block_checked(xb_math.BlockPos.new(-1, 1, 0), SYM_STONE)
+    let _ = w2.set_block_checked(xb_math.BlockPos.new(5, 1, 0), SYM_STONE)
+    let lava_flow = xb_math.BlockPos.new(2, 1, 0)
+    let _ = w2.set_block_checked(xb_math.BlockPos.new(3, 1, 0), SYM_LAVA_BASE)
+    let _ = w2.set_block_checked(lava_flow, SYM_LAVA_BASE + 2u32)
+    assert e2.place_fluid(mut w2, xb_math.BlockPos.new(0, 1, 0), FluidKind.Water, 0u64, mut c2)
+    let _ = step_range(mut e2, mut w2, 1u64, 25u64, mut c2)
+    assert w2.get_block(lava_flow) == SYM_COBBLESTONE
+
+    // 3. Flowing lava falls onto water from above -> stone
+    let w3 = make_stone_world(0)
+    let e3 = FluidEngine.new(FluidDimensionRules.overworld(), FluidTable.symbolic_default())
+    let c3: Vec<FluidBlockChange> = Vec.new()
+    let water_below = xb_math.BlockPos.new(0, 1, 0)
+    let _ = w3.set_block_checked(water_below, SYM_WATER_BASE)
+    assert e3.place_fluid(mut w3, xb_math.BlockPos.new(0, 3, 0), FluidKind.Lava, 0u64, mut c3)
+    let _ = step_range(mut e3, mut w3, 1u64, 90u64, mut c3)
+    assert w3.get_block(water_below) == SYM_STONE
+
+    // 4. Lava adjacent to blue_ice on top of soul_soil -> basalt
+    let w4 = make_stone_world(0)
+    let e4 = FluidEngine.new(FluidDimensionRules.overworld(), FluidTable.symbolic_default())
+    let c4: Vec<FluidBlockChange> = Vec.new()
+    let _ = w4.set_block_checked(xb_math.BlockPos.new(0, 0, 0), SYM_SOUL_SOIL)
+    let _ = w4.set_block_checked(xb_math.BlockPos.new(1, 1, 0), SYM_BLUE_ICE)
+    let basalt_pos = xb_math.BlockPos.new(0, 1, 0)
+    assert e4.place_fluid(mut w4, basalt_pos, FluidKind.Lava, 0u64, mut c4)
+    let _ = step_range(mut e4, mut w4, 1u64, 40u64, mut c4)
+    assert w4.get_block(basalt_pos) == SYM_BASALT
+}
+
+test "waterlogging toggle preserves block geometry and emits adjacent water flow" {
+    let world = make_stone_world(0)
+    let eng = FluidEngine.new(FluidDimensionRules.overworld(), FluidTable.symbolic_default())
+    let changes: Vec<FluidBlockChange> = Vec.new()
+
+    let wl_pos = xb_math.BlockPos.new(0, 1, 0)
+    let _ = world.set_block_checked(wl_pos, SYM_WATERLOGGABLE_DRY)
+    assert !eng.fluid_at(world, wl_pos).waterlogged
+
+    assert eng.set_waterlogged(mut world, wl_pos, true, 0u64, mut changes)
+    assert world.get_block(wl_pos) == SYM_WATERLOGGABLE_WET
+    assert eng.fluid_at(world, wl_pos).waterlogged
+    assert eng.fluid_at(world, wl_pos).is_source()
+
+    let _ = step_range(mut eng, mut world, 1u64, 20u64, mut changes)
+    assert eng.fluid_at(world, xb_math.BlockPos.new(1, 1, 0)).kind == FluidKind.Water
+    assert eng.fluid_at(world, xb_math.BlockPos.new(1, 1, 0)).level == 1u8
+    assert world.get_block(wl_pos) == SYM_WATERLOGGABLE_WET
+
+    // Un-waterlog preserves dry block and drains flowing water.
+    assert eng.set_waterlogged(mut world, wl_pos, false, 20u64, mut changes)
+    assert world.get_block(wl_pos) == SYM_WATERLOGGABLE_DRY
+    let _ = step_range(mut eng, mut world, 21u64, 120u64, mut changes)
+    assert eng.fluid_at(world, xb_math.BlockPos.new(1, 1, 0)).is_empty()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_idle_step_budget(
+    mut eng: FluidEngine,
+    mut world: xb_world_core.WorldMap,
+    mut changes: Vec<FluidBlockChange>,
+) -> u64 {
+    let total: u64 = 0u64
+    for t in 0..100 {
+        total += eng.step_tick(mut world, t, mut changes)
+    }
+    total
+}
+
+test "idle step_tick satisfies @budget(max_heap_allocs: 0)" {
+    let world = make_stone_world(0)
+    let eng = FluidEngine.new(FluidDimensionRules.overworld(), FluidTable.symbolic_default())
+    let changes: Vec<FluidBlockChange> = Vec.with_capacity(8)
+    let ran = run_idle_step_budget(mut eng, mut world, mut changes)
+    assert ran == 0u64
+    assert changes.is_empty()
+}
+
+test "FluidTable.from_registry parses water, lava, solid blocks, and waterlogged pairs" {
+    let json = r#"{"state_fields":["destroy_speed","explosion_resistance","light","light_damp","sky_down","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid"],"blocks":[{"id":0,"name":"minecraft:air","item":null,"default_state":0,"state_min":0,"state_max":0,"property_keys":[],"property_values":[]},{"id":1,"name":"minecraft:stone","item":"minecraft:stone","default_state":1,"state_min":1,"state_max":1,"property_keys":[],"property_values":[]},{"id":2,"name":"minecraft:cobblestone","item":"minecraft:cobblestone","default_state":2,"state_min":2,"state_max":2,"property_keys":[],"property_values":[]},{"id":3,"name":"minecraft:obsidian","item":"minecraft:obsidian","default_state":3,"state_min":3,"state_max":3,"property_keys":[],"property_values":[]},{"id":4,"name":"minecraft:basalt","item":"minecraft:basalt","default_state":4,"state_min":4,"state_max":4,"property_keys":[],"property_values":[]},{"id":5,"name":"minecraft:soul_soil","item":"minecraft:soul_soil","default_state":5,"state_min":5,"state_max":5,"property_keys":[],"property_values":[]},{"id":6,"name":"minecraft:blue_ice","item":"minecraft:blue_ice","default_state":6,"state_min":6,"state_max":6,"property_keys":[],"property_values":[]},{"id":7,"name":"minecraft:water","item":null,"default_state":7,"state_min":7,"state_max":22,"property_keys":["level"],"property_values":[["0","1","2","3","4","5","6","7","8","9","10","11","12","13","14","15"]]},{"id":8,"name":"minecraft:lava","item":null,"default_state":23,"state_min":23,"state_max":38,"property_keys":["level"],"property_values":[["0","1","2","3","4","5","6","7","8","9","10","11","12","13","14","15"]]},{"id":9,"name":"minecraft:oak_slab","item":"minecraft:oak_slab","default_state":39,"state_min":39,"state_max":42,"property_keys":["type","waterlogged"],"property_values":[["bottom","top"],["false","true"]]}],"states":[[0,0,0,0,true,false,false,false,false,true,true,false],[1.5,6,0,15,false,true,true,true,false,false,false,false],[2,6,0,15,false,true,true,true,false,false,false,false],[50,1200,0,15,false,true,true,true,false,false,false,false],[1.25,4.2,0,15,false,true,true,true,false,false,false,false],[0.5,0.5,0,15,false,true,true,true,false,false,false,false],[2.8,2.8,0,15,false,true,true,true,false,false,false,false],[100,100,0,1,false,false,false,false,false,false,true,true],[100,100,0,1,false,false,false,false,false,false,true,true],[100,100,0,1,false,false,false,false,false,false,true,true],[100,100,0,1,false,false,false,false,false,false,true,true],[100,100,0,1,false,false,false,false,false,false,true,true],[100,100,0,1,false,false,false,false,false,false,true,true],[100,100,0,1,false,false,false,false,false,false,true,true],[100,100,0,1,false,false,false,false,false,false,true,true],[100,100,0,1,false,false,false,false,false,false,true,true],[100,100,0,1,false,false,false,false,false,false,true,true],[100,100,0,1,false,false,false,false,false,false,true,true],[100,100,0,1,false,false,false,false,false,false,true,true],[100,100,0,1,false,false,false,false,false,false,true,true],[100,100,0,1,false,false,false,false,false,false,true,true],[100,100,0,1,false,false,false,false,false,false,true,true],[100,100,0,1,false,false,false,false,false,false,true,true],[100,100,15,0,false,false,false,false,true,false,true,true],[100,100,15,0,false,false,false,false,true,false,true,true],[100,100,15,0,false,false,false,false,true,false,true,true],[100,100,15,0,false,false,false,false,true,false,true,true],[100,100,15,0,false,false,false,false,true,false,true,true],[100,100,15,0,false,false,false,false,true,false,true,true],[100,100,15,0,false,false,false,false,true,false,true,true],[100,100,15,0,false,false,false,false,true,false,true,true],[100,100,15,0,false,false,false,false,true,false,true,true],[100,100,15,0,false,false,false,false,true,false,true,true],[100,100,15,0,false,false,false,false,true,false,true,true],[100,100,15,0,false,false,false,false,true,false,true,true],[100,100,15,0,false,false,false,false,true,false,true,true],[100,100,15,0,false,false,false,false,true,false,true,true],[100,100,15,0,false,false,false,false,true,false,true,true],[100,100,15,0,false,false,false,false,true,false,true,true],[2,3,0,0,false,false,true,true,false,false,false,false],[2,3,0,0,false,false,true,true,false,false,false,true],[2,3,0,0,false,false,true,true,false,false,false,false],[2,3,0,0,false,false,true,true,false,false,false,true]]}"#
+    let bytes = std.bytes.of_str(json)
+    let reg = xb_data.BlockRegistry.parse(bytes.view_of(), "synthetic/blocks.json")?
+    let tbl = FluidTable.from_registry(reg)
+    assert tbl.air_state == 0u32
+    assert tbl.stone_state == 1u32
+    assert tbl.cobblestone_state == 2u32
+    assert tbl.obsidian_state == 3u32
+    assert tbl.basalt_state == 4u32
+    assert tbl.soul_soil_state == 5u32
+    assert tbl.blue_ice_state == 6u32
+    assert tbl.water_state_for_level(0u8) == 7u32
+    assert tbl.water_state_for_level(8u8) == 15u32
+    assert tbl.lava_state_for_level(0u8) == 23u32
+    assert tbl.lava_state_for_level(2u8) == 25u32
+    assert tbl.is_waterloggable(39u32)
+    assert !tbl.is_waterlogged(39u32)
+    assert tbl.toggle_waterlogged(39u32, true) == .Some(40u32)
+    assert tbl.toggle_waterlogged(40u32, false) == .Some(39u32)
+    assert tbl.fluid_of(40u32).waterlogged
+    assert tbl.fluid_of(40u32).is_source()
+    assert tbl.is_solid_support(40u32)
+    assert tbl.toggle_waterlogged(41u32, true) == .Some(42u32)
+    assert tbl.toggle_waterlogged(42u32, false) == .Some(41u32)
+}
+
+test "vm fuzz fluid spread, drain, and interactions maintain valid levels" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let _ = seed
+    let is_nether = random.pick(2u64) == 1u64
+    let rules = if is_nether {
+        FluidDimensionRules.nether()
+    } else {
+        FluidDimensionRules.overworld()
+    }
+    let world = make_fuzz_world()
+    let eng = FluidEngine.new(rules, FluidTable.symbolic_default())
+    let changes: Vec<FluidBlockChange> = Vec.new()
+
+    let ops = random.uint_span(4u64, 12u64)
+    let tick: u64 = 0u64
+    for _ in 0..ops {
+        let x = random.int_span(1, 6).to_i32()
+        let y = random.int_span(1, 3).to_i32()
+        let z = random.int_span(1, 6).to_i32()
+        let pos = xb_math.BlockPos.new(x, y, z)
+        let act = random.pick(6u64)
+        if act == 0u64 {
+            let _ = eng.place_fluid(mut world, pos, FluidKind.Water, tick, mut changes)
+        } else if act == 1u64 {
+            let _ = eng.place_fluid(mut world, pos, FluidKind.Lava, tick, mut changes)
+        } else if act == 2u64 {
+            let _ = eng.remove_fluid(mut world, pos, tick, mut changes)
+        } else if act == 3u64 {
+            let _ = world.set_block_checked(pos, SYM_BLUE_ICE)
+            eng.notify_block_changed(world, pos, tick)
+        } else if act == 4u64 {
+            let _ = world.set_block_checked(pos, SYM_SOUL_SOIL)
+            eng.notify_block_changed(world, pos, tick)
+        } else {
+            let _ = world.set_block_checked(pos, SYM_STONE)
+            eng.notify_block_changed(world, pos, tick)
+        }
+
+        let dt = random.uint_span(1u64, 10u64)
+        for _ in 0..dt {
+            tick += 1u64
+            let _ = eng.step_tick(mut world, tick, mut changes)
+        }
+    }
+
+    // Verify all fluid states inside the fuzz volume obey MC 26.4 level invariants.
+    for y in 0i32..5i32 {
+        for z in 0i32..8i32 {
+            for x in 0i32..8i32 {
+                let fs = eng.fluid_at(world, xb_math.BlockPos.new(x, y, z))
+                assert fs.is_valid()
+                if is_nether && fs.kind == FluidKind.Water {
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+test "FluidEngine.purge_chunk clears only target chunk ticks and dedup entries" {
+    let eng = FluidEngine.new(FluidDimensionRules.overworld(), FluidTable.symbolic_default())
+    let p0 = xb_math.BlockPos.new(2, 64, 2)
+    let p1 = xb_math.BlockPos.new(18, 64, 2)
+    eng.schedule_tick(p0, FluidKind.Water, 0u64)
+    eng.schedule_tick(p1, FluidKind.Lava, 0u64)
+    assert eng.pending_ticks() == 2u64
+    let purged = eng.purge_chunk(xb_math.ChunkPos.new(0, 0))
+    assert purged == 2u64
+    assert eng.pending_ticks() == 1u64
+}

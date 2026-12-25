@@ -1,0 +1,1055 @@
+namespace xb_worldgen_noise
+
+@budget(max_heap_allocs: 0)
+priv fn guarded_improved_sample_loop(n: ImprovedNoise, rounds: u64) -> f64 {
+    let acc = 0.0
+    for i in 0..rounds {
+        let fi = i.to_f64() * 0.137
+        acc += n.sample(fi, fi * 0.5, -fi * 0.75)
+    }
+    acc
+}
+
+test "improved_noise determinism bounds fade lerp3 and zero-alloc budget" {
+    let r1 = xb_rng.XoroshiroRandom.new(12345)
+    let r2 = xb_rng.XoroshiroRandom.new(12345)
+    let n1 = ImprovedNoise.from_xoroshiro(mut r1)
+    let n2 = ImprovedNoise.from_xoroshiro(mut r2)
+    assert n1.p.len() == 256
+
+    // Permutation table contains every byte 0..255 once
+    let seen = Vec.with_capacity<bool>(256)
+    for _ in 0..256 { seen.push(false) }
+    for i in 0..256 {
+        seen[n1.p[i].to_u64()] = true
+    }
+    for i in 0..256 {
+        assert seen[i]
+    }
+
+    assert fade(0.0) == 0.0
+    assert fade(0.5) == 0.5
+    assert fade(1.0) == 1.0
+    assert fade_derivative(0.0) == 0.0
+    assert fade_derivative(1.0) == 0.0
+    assert (fade_derivative(0.5) - 1.875).abs() < 1.0e-12
+    assert lerp3(0.5, 0.5, 0.5, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0) == 0.5
+
+    for i in 0..64 {
+        let x = i.to_f64() * 0.31 - 5.0
+        let y = i.to_f64() * 0.19 - 2.0
+        let z = i.to_f64() * 0.47 - 7.0
+        let v1 = n1.sample(x, y, z)
+        let v2 = n2.sample(x, y, z)
+        assert v1 == v2
+        assert std.f64.is_finite(v1)
+        assert v1 >= -1.5 && v1 <= 1.5
+        let vs = n1.sample_with_y_scale(x, y, z, 0.25, 0.5)
+        assert std.f64.is_finite(vs)
+        assert vs >= -1.5 && vs <= 1.5
+    }
+
+    let _ = guarded_improved_sample_loop(n1, 100)
+}
+
+test "perlin normal and blended noise determinism and bounds" {
+    let r1 = xb_rng.RandomSource.xoroshiro(42)
+    let r2 = xb_rng.RandomSource.xoroshiro(42)
+    let p1 = PerlinNoise.create(mut r1, -4, [1.0, 1.0, 2.0, 0.0, 1.0])
+    let p2 = PerlinNoise.create(mut r2, -4, [1.0, 1.0, 2.0, 0.0, 1.0])
+    let pv1 = p1.sample(12.5, 64.25, -33.75)
+    let pv2 = p2.sample(12.5, 64.25, -33.75)
+    assert pv1 == pv2
+    assert std.f64.is_finite(pv1)
+    assert pv1 != 0.0
+
+    let nr1 = xb_rng.RandomSource.xoroshiro(99)
+    let nr2 = xb_rng.RandomSource.xoroshiro(99)
+    let nn1 = NormalNoise.create(mut nr1, -6, [1.0, 1.0, 1.0])
+    let nn2 = NormalNoise.create(mut nr2, -6, [1.0, 1.0, 1.0])
+    let expected_vf = (1.0 / 6.0) / (0.1 * (1.0 + 1.0 / 3.0))
+    assert (nn1.value_factor - expected_vf).abs() < 1.0e-12
+    let nv1 = nn1.sample(100.0, 32.0, -50.0)
+    let nv2 = nn2.sample(100.0, 32.0, -50.0)
+    assert nv1 == nv2
+    assert std.f64.is_finite(nv1)
+
+    let br1 = xb_rng.RandomSource.legacy(777)
+    let br2 = xb_rng.RandomSource.legacy(777)
+    let b1 = BlendedNoise.create(mut br1, 0.25, 0.125, 80.0, 160.0, 8.0)
+    let b2 = BlendedNoise.create(mut br2, 0.25, 0.125, 80.0, 160.0, 8.0)
+    let bv1 = b1.sample(16, 64, -24)
+    let bv2 = b2.sample(16, 64, -24)
+    assert bv1 == bv2
+    assert std.f64.is_finite(bv1)
+    assert bv1.abs() < 10.0
+
+    // Coordinate wrapping stays within [-2^24, 2^24]
+    let wrapped = wrap_noise_coord(33554432.0 * 3.0 + 12.5)
+    assert (wrapped - 12.5).abs() < 1.0e-9
+}
+
+test "cubic_spline hermite interpolation and boundary extrapolation" {
+    let pool = CubicSplinePool.new()
+    let c0 = pool.add_constant(0.0f32)
+    let c1 = pool.add_constant(1.0f32)
+    let c2 = pool.add_constant(0.0f32)
+    let root = pool.add_multipoint(
+        0u32,
+        [0.0f32, 1.0f32, 2.0f32],
+        [c0, c1, c2],
+        [2.0f32, 0.0f32, -1.0f32],
+    )
+    // Exact control points
+    assert (pool.eval(root, [0.0f32]) - 0.0f32).abs() < 1.0e-6f32
+    assert (pool.eval(root, [1.0f32]) - 1.0f32).abs() < 1.0e-6f32
+    assert (pool.eval(root, [2.0f32]) - 0.0f32).abs() < 1.0e-6f32
+
+    // Interior Hermite check at t = 0.5 between (0,0,d=2) and (1,1,d=0):
+    // d0 = 2*1 - 1 = 1, d1 = 0 + 1 = 1 -> lerp(0.5, 0, 1) + 0.25*1 = 0.75
+    assert (pool.eval(root, [0.5f32]) - 0.75f32).abs() < 1.0e-6f32
+
+    // Boundary linear extrapolation using endpoint derivatives
+    assert (pool.eval(root, [-0.5f32]) - (-1.0f32)).abs() < 1.0e-6f32
+    assert (pool.eval(root, [3.0f32]) - (-1.0f32)).abs() < 1.0e-6f32
+
+    // Nested spline node
+    let inner = pool.add_multipoint(1u32, [0.0f32, 1.0f32], [c0, c1], [0.0f32, 0.0f32])
+    let outer = pool.add_node(SplineNode.Multipoint {
+        coord_fn_idx: 0u32,
+        locations: [0.0f32, 1.0f32],
+        values: [c0, inner],
+        derivatives: [0.0f32, 0.0f32],
+    })
+    assert (pool.eval(outer, [1.0f32, 1.0f32]) - 1.0f32).abs() < 1.0e-6f32
+    assert (pool.eval(outer, [1.0f32, 0.0f32]) - 0.0f32).abs() < 1.0e-6f32
+}
+
+test "density_graph ops and end_islands ring structure" {
+    let g = DensityGraph.new()
+    let _ = g.add_end_islands(2026)
+
+    let grad = g.add_op(DfOp.YClampedGradient { from_y: 0, to_y: 100, from_val: -1.0, to_val: 1.0 })
+    assert (g.eval(grad, 0, -10, 0) - (-1.0)).abs() < 1.0e-12
+    assert (g.eval(grad, 0, 50, 0) - 0.0).abs() < 1.0e-12
+    assert (g.eval(grad, 0, 120, 0) - 1.0).abs() < 1.0e-12
+
+    let c_one = g.add_op(DfOp.Constant(1.0))
+    let c_neg = g.add_op(DfOp.Constant(-0.4))
+    let sq = g.add_op(DfOp.Squeeze(c_one))
+    assert (g.eval(sq, 0, 0, 0) - (0.5 - 1.0 / 24.0)).abs() < 1.0e-12
+
+    let hn = g.add_op(DfOp.HalfNegative(c_neg))
+    let qn = g.add_op(DfOp.QuarterNegative(c_neg))
+    assert (g.eval(hn, 0, 0, 0) - (-0.2)).abs() < 1.0e-12
+    assert (g.eval(qn, 0, 0, 0) - (-0.1)).abs() < 1.0e-12
+
+    let rc = g.add_op(DfOp.RangeChoice {
+        input: grad,
+        min_inc: -0.2,
+        max_exc: 0.2,
+        when_in: c_one,
+        when_out: c_neg,
+    })
+    assert g.eval(rc, 0, 50, 0) == 1.0
+    assert g.eval(rc, 0, 0, 0) == -0.4
+
+    let r = xb_rng.RandomSource.xoroshiro(77)
+    let ni = g.add_noise(NormalNoise.create(mut r, -5, [1.0, 1.0]))
+    let ws = g.add_op(DfOp.WeirdScaledSampler { noise_idx: ni, input: grad, rarity_type: RarityType.Type2 })
+    let wv = g.eval(ws, 16, 40, -16)
+    assert std.f64.is_finite(wv) && wv >= 0.0
+
+    // End islands: central island > 0, void moat < 0, outer ring has > 0 islands
+    let end_op = g.add_op(DfOp.EndIslands(2026u64))
+    assert g.eval(end_op, 0, 64, 0) > 0.0
+    assert g.eval(end_op, 500, 64, 0) < 0.0
+    let found_outer = false
+    for z_step in 0..40 {
+        let bz = 1040 + z_step.to_i32() * 64
+        for x_step in 0..40 {
+            let bx = 1040 + x_step.to_i32() * 64
+            if g.eval(end_op, bx, 64, bz) > 0.0 {
+                found_outer = true
+            }
+        }
+    }
+    assert found_outer
+}
+
+test "noise_router presets shape overworld nether and end" {
+    let ow = NoiseRouter.overworld(42)
+    // Bedrock floor should be positive (solid), high sky negative (air)
+    assert ow.eval_final_density(0, -64, 0) > 0.0
+    assert ow.eval_final_density(0, 319, 0) < 0.0
+    assert std.f64.is_finite(ow.eval_continents(100, 64, -200))
+
+    let nether = NoiseRouter.nether(42)
+    assert nether.eval_final_density(0, 0, 0) > 0.0
+    assert nether.eval_final_density(0, 127, 0) > 0.0
+
+    let end = NoiseRouter.the_end(42)
+    assert end.eval_erosion(0, 64, 0) > 0.0
+    assert end.eval_erosion(500, 64, 0) < 0.0
+    assert end.eval_final_density(0, 300, 0) < 0.0
+}
+
+test "multi_noise_sampler fitness and biome diversity across dimensions" {
+    // Exact box fitness check
+    let target = ClimateParamBox {
+        temperature: ParamRange.from_f64(-0.5, 0.5),
+        humidity: ParamRange.from_f64(-0.5, 0.5),
+        continentalness: ParamRange.from_f64(0.0, 1.0),
+        erosion: ParamRange.from_f64(-1.0, 1.0),
+        depth: ParamRange.point(0),
+        weirdness: ParamRange.any(),
+        offset: 0,
+    }
+    let inside = ClimatePoint {
+        temperature: 0,
+        humidity: 0,
+        continentalness: 5000,
+        erosion: 0,
+        depth: 0,
+        weirdness: 0,
+        offset: 0,
+    }
+    let outside = ClimatePoint {
+        temperature: 6000,
+        humidity: 0,
+        continentalness: 5000,
+        erosion: 0,
+        depth: 0,
+        weirdness: 0,
+        offset: 0,
+    }
+    assert fitness(inside, target) == 0
+    assert fitness(outside, target) == 1000000
+
+    let ow_sampler = MultiNoiseSampler.overworld()
+    assert ow_sampler.entries.len() == 16
+    let ow_router = NoiseRouter.overworld(101)
+    let ow_seen: Set<str> = Set.new()
+    for gz_u in 0..16 {
+        let gz = gz_u.to_i32() - 8
+        for gx_u in 0..16 {
+            let gx = gx_u.to_i32() - 8
+            let b = sample_biome(ow_sampler, ow_router, gx * 64, 16, gz * 64)
+            let _ = ow_seen.insert(move b)
+        }
+    }
+    assert ow_seen.len() >= 3
+
+    let n_sampler = MultiNoiseSampler.nether()
+    assert n_sampler.entries.len() == 5
+    let n_router = NoiseRouter.nether(101)
+    let n_seen: Set<str> = Set.new()
+    for gz_u in 0..12 {
+        let gz = gz_u.to_i32() - 6
+        for gx_u in 0..12 {
+            let gx = gx_u.to_i32() - 6
+            let b = sample_biome(n_sampler, n_router, gx * 64, 16, gz * 64)
+            let _ = n_seen.insert(move b)
+        }
+    }
+    assert n_seen.len() >= 2
+
+    let e_sampler = MultiNoiseSampler.the_end()
+    assert e_sampler.entries.len() == 5
+    let e_router = NoiseRouter.the_end(101)
+    assert sample_biome(e_sampler, e_router, 0, 16, 0) == "minecraft:the_end"
+    assert sample_biome(e_sampler, e_router, 128, 16, 0) == "minecraft:small_end_islands"
+}
+
+test "regression surface biomes quantize rounding shift_z and climate cache" {
+    // LOW-14: compute_max_value uses abs() on negative amplitudes
+    let r_pos = xb_rng.RandomSource.xoroshiro(77)
+    let r_neg = xb_rng.RandomSource.xoroshiro(77)
+    let p_pos = PerlinNoise.create(mut r_pos, -4, [1.0, 2.0, 0.5])
+    let p_neg = PerlinNoise.create(mut r_neg, -4, [-1.0, -2.0, -0.5])
+    assert p_neg.max_value > 0.0
+    assert (p_neg.max_value - p_pos.max_value).abs() < 1.0e-12
+
+    // LOW-15: quantize_coord rounds instead of truncating toward zero
+    assert quantize_coord(0.0) == 0
+    assert quantize_coord(0.00009) == 1
+    assert quantize_coord(-0.00009) == -1
+    assert quantize_coord(0.00004) == 0
+    assert quantize_coord(-0.00004) == 0
+    assert quantize_coord(0.12346) == 1235
+    assert quantize_coord(-0.12346) == -1235
+
+    // CRIT-2: Surface sample_biome never returns cave biomes, even at cold+humid extremes
+    let ow_s = MultiNoiseSampler.overworld()
+    let ow_r = NoiseRouter.overworld(42)
+    let cold_humid = ClimatePoint {
+        temperature: quantize_coord(-0.8),
+        humidity: quantize_coord(0.9),
+        continentalness: quantize_coord(0.8),
+        erosion: quantize_coord(0.0),
+        depth: 0,
+        weirdness: quantize_coord(0.0),
+        offset: 0,
+    }
+    let surf_b = ow_s.find_surface_biome(cold_humid)
+    assert surf_b != "minecraft:lush_caves" && surf_b != "minecraft:dripstone_caves"
+    for gz in 0..8 {
+        for gx in 0..8 {
+            let b = sample_biome(ow_s, ow_r, gx.to_i32() * 16 - 64, 16, gz.to_i32() * 16 - 64)
+            assert b != "minecraft:lush_caves" && b != "minecraft:dripstone_caves"
+        }
+    }
+
+    // MED-8: Overworld shift_x and shift_z evaluate distinct orthogonal coordinates
+    let saw_shift_b = false
+    for i in 0..ow_r.graph.ops.len() {
+        match ow_r.graph.ops[i] {
+            .ShiftB { noise_idx: _, xz_scale: _ } => {
+                saw_shift_b = true
+            },
+            _ => {},
+        }
+    }
+    assert saw_shift_b
+
+    // MED-9: sample_climate_column matches individual eval_* calls bit-for-bit
+    let (ct, ch, cc, ce, cd, cw) = ow_r.sample_climate_column(128, 64, -96)
+    assert ct == ow_r.eval_temperature(128, 64, -96)
+    assert ch == ow_r.eval_vegetation(128, 64, -96)
+    assert cc == ow_r.eval_continents(128, 64, -96)
+    assert ce == ow_r.eval_erosion(128, 64, -96)
+    assert cd == ow_r.eval_depth(128, 64, -96)
+    assert cw == ow_r.eval_ridges(128, 64, -96)
+
+    // MED-8: Cave spaghetti carving fades out by Y=58 (no holes punched into surface hills)
+    let hill_df_high = ow_r.eval_final_density(0, 64, 0)
+    assert std.f64.is_finite(hill_df_high)
+    let saw_cave_fade = false
+    for i in 0..ow_r.graph.ops.len() {
+        match ow_r.graph.ops[i] {
+            .YClampedGradient { from_y, to_y, from_val, to_val } => {
+                if from_y == 44 && to_y == 58 && from_val == 0.0 && to_val == 2.0 {
+                    saw_cave_fade = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert saw_cave_fade
+}
+
+@tag("vanilla")
+test "loader parses real vanilla-data worldgen noise and noise_settings" {
+    let data_root = "vanilla-data/worldgen"
+    let loaded = provide { std.sys.SystemFs } {
+        try {
+            let ok_params = WorldgenDataLoader.load_noise_params(data_root)?
+            let ok_settings = WorldgenDataLoader.load_noise_settings(data_root)?
+            assert ok_params.len() >= 40
+            assert ok_settings.len() >= 3
+            let found_cont = false
+            for i in 0..ok_params.len() {
+                if ok_params[i].name == "continentalness" {
+                    assert ok_params[i].first_octave == -9
+                    assert ok_params[i].amplitudes.len() == 9
+                    found_cont = true
+                }
+            }
+            assert found_cont
+
+            let found_ow = false
+            let found_nether = false
+            let found_end = false
+            for i in 0..ok_settings.len() {
+                let s = ok_settings[i]
+                if s.name == "overworld" {
+                    assert s.min_y == -64 && s.height == 384 && s.sea_level == 63
+                    assert s.aquifers_enabled && s.ore_veins_enabled
+                    found_ow = true
+                } else if s.name == "nether" {
+                    assert s.min_y == 0 && s.height == 128 && s.sea_level == 32
+                    found_nether = true
+                } else if s.name == "end" {
+                    assert s.min_y == 0 && s.height == 128 && s.sea_level == 0
+                    found_end = true
+                }
+            }
+            assert found_ow && found_nether && found_end
+            true
+        } catch {
+            WorldgenDataError.Io { .. } => false,
+            WorldgenDataError.Parse { .. } => false,
+        }
+    }
+    assert loaded
+
+    // Also verify legacy firstOctave/amplitudes JSON compatibility
+    let legacy = r#"{"firstOctave": -7, "amplitudes": [1.0, 2.0, 0.5]}"#
+    let lp = try { WorldgenDataLoader.parse_noise_json("legacy_test", legacy)? } catch {
+        WorldgenDataError.Io { .. } => NoiseParams { name: "", first_octave: 0, amplitudes: [], base_amplitude: 0.0 },
+        WorldgenDataError.Parse { .. } => NoiseParams { name: "", first_octave: 0, amplitudes: [], base_amplitude: 0.0 },
+    }
+    assert lp.first_octave == -7
+    assert lp.amplitudes.len() == 3
+}
+
+test "fuzz router spline and biome queries never yield nan or inf" (seed: u64, mut random: std.Tape) {
+    let world_seed = seed.cast_signed()
+    let ow = NoiseRouter.overworld(world_seed)
+    let nether = NoiseRouter.nether(world_seed)
+    let end = NoiseRouter.the_end(world_seed)
+    let ow_b = MultiNoiseSampler.overworld()
+    let n_b = MultiNoiseSampler.nether()
+    let e_b = MultiNoiseSampler.the_end()
+
+    let pool = CubicSplinePool.new()
+    let c0 = pool.add_constant(-0.5f32)
+    let c1 = pool.add_constant(0.75f32)
+    let root = pool.add_multipoint(0u32, [-1.0f32, 0.0f32, 1.0f32], [c0, c1, c0], [0.5f32, 0.0f32, -0.5f32])
+
+    for _ in 0..8 {
+        let bx = random.int_span(-10000, 10000).to_i32()
+        let by = random.int_span(-64, 319).to_i32()
+        let bz = random.int_span(-10000, 10000).to_i32()
+        assert std.f64.is_finite(ow.eval_final_density(bx, by, bz))
+        assert std.f64.is_finite(nether.eval_final_density(bx, by, bz))
+        assert std.f64.is_finite(end.eval_final_density(bx, by, bz))
+        let coord = random.int_span(-2000, 2000).to_f32() / 500.0f32
+        assert std.f32.is_finite(pool.eval(root, [coord]))
+        let qx = bx >> 2
+        let qy = by >> 2
+        let qz = bz >> 2
+        assert !sample_biome(ow_b, ow, qx, qy, qz).is_empty()
+        assert !sample_biome(n_b, nether, qx, qy, qz).is_empty()
+        assert !sample_biome(e_b, end, qx, qy, qz).is_empty()
+    }
+}
+
+priv fn ref_grad_dot(hash: i32, x: f64, y: f64, z: f64) -> f64 {
+    match hash & 15 {
+        0 => x + y,
+        1 => -x + y,
+        2 => x - y,
+        3 => -x - y,
+        4 => x + z,
+        5 => -x + z,
+        6 => x - z,
+        7 => -x - z,
+        8 => y + z,
+        9 => -y + z,
+        10 => y - z,
+        11 => -y - z,
+        12 => x + y,
+        13 => -y + z,
+        14 => -x + y,
+        _ => -y - z,
+    }
+}
+
+priv fn ref_perm(n: ImprovedNoise, v: i32) -> i32 {
+    n.p[(v & 255).to_u64()].to_i32()
+}
+
+@overflow(wrap)
+priv fn ref_sample_with_y_scale(
+    n: ImprovedNoise,
+    x: f64,
+    y: f64,
+    z: f64,
+    y_scale: f64,
+    y_max: f64,
+) -> f64 {
+    let dx = x + n.xo
+    let dy = y + n.yo
+    let dz = z + n.zo
+    let ix = xb_math.floor_f64(dx)
+    let iy = xb_math.floor_f64(dy)
+    let iz = xb_math.floor_f64(dz)
+    let fx = dx - ix.to_f64()
+    let fy = dy - iy.to_f64()
+    let fz = dz - iz.to_f64()
+    let y_adj = if y_scale != 0.0 {
+        let clamp_y = if y_max >= 0.0 && y_max < fy { y_max } else { fy }
+        xb_math.floor_f64(clamp_y / y_scale + 1.0000000116860974e-7).to_f64() * y_scale
+    } else {
+        0.0
+    }
+    let gy = fy - y_adj
+
+    let a = ref_perm(n, ix) + iy
+    let aa = ref_perm(n, a) + iz
+    let ab = ref_perm(n, a + 1) + iz
+    let b = ref_perm(n, ix + 1) + iy
+    let ba = ref_perm(n, b) + iz
+    let bb = ref_perm(n, b + 1) + iz
+
+    let d000 = ref_grad_dot(ref_perm(n, aa), fx, gy, fz)
+    let d100 = ref_grad_dot(ref_perm(n, ba), fx - 1.0, gy, fz)
+    let d010 = ref_grad_dot(ref_perm(n, ab), fx, gy - 1.0, fz)
+    let d110 = ref_grad_dot(ref_perm(n, bb), fx - 1.0, gy - 1.0, fz)
+    let d001 = ref_grad_dot(ref_perm(n, aa + 1), fx, gy, fz - 1.0)
+    let d101 = ref_grad_dot(ref_perm(n, ba + 1), fx - 1.0, gy, fz - 1.0)
+    let d011 = ref_grad_dot(ref_perm(n, ab + 1), fx, gy - 1.0, fz - 1.0)
+    let d111 = ref_grad_dot(ref_perm(n, bb + 1), fx - 1.0, gy - 1.0, fz - 1.0)
+
+    let u = fade(fx)
+    let v = fade(fy)
+    let w = fade(fz)
+    lerp3(u, v, w, d000, d100, d010, d110, d001, d101, d011, d111)
+}
+
+priv fn ref_wrap_noise_coord(v: f64) -> f64 {
+    v - xb_math.floor_f64(v / 33554432.0 + 0.5).to_f64() * 33554432.0
+}
+
+test "improved_noise simd path matches scalar reference at grid boundaries" {
+    let rng = xb_rng.XoroshiroRandom.new(4242)
+    let n = ImprovedNoise.from_xoroshiro(mut rng)
+    let coords: [f64; 10] = [
+        std.f64.from_bits(0x8000000000000000),
+        0.0,
+        -1.0,
+        0.5,
+        -16.0,
+        15.999999999,
+        -16777215.5,
+        16777215.5,
+        2147483647.5,
+        -2147483648.5,
+    ]
+    let scales: [f64; 3] = [0.0, 0.25, 1.0 / 3.0]
+    let ymaxes: [f64; 3] = [0.0, 0.5, -1.0]
+    for xi in 0..10 {
+        for yi in 0..10 {
+            for zi in 0..10 {
+                for si in 0..3 {
+                    for mi in 0..3 {
+                        let x = coords[xi]
+                        let y = coords[yi]
+                        let z = coords[zi]
+                        let got = n.sample_with_y_scale(x, y, z, scales[si], ymaxes[mi])
+                        let expected = ref_sample_with_y_scale(n, x, y, z, scales[si], ymaxes[mi])
+                        assert std.f64.to_bits(got) == std.f64.to_bits(expected)
+                    }
+                }
+            }
+        }
+    }
+
+    let wrap_vals: [f64; 10] = [
+        std.f64.from_bits(0x8000000000000000),
+        0.0,
+        -16777216.0,
+        -16777215.5,
+        12.5,
+        33554432.0 * 3.0 + 12.5,
+        -33554432.0 * 3.0 - 12.5,
+        1.0e9,
+        -1.0e9,
+        33554431.9999999,
+    ]
+    for i in 0..10 {
+        let v = wrap_vals[i]
+        assert std.f64.to_bits(wrap_noise_coord(v)) == std.f64.to_bits(ref_wrap_noise_coord(v))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn guarded_warmed_noise_eval(
+    imp: ImprovedNoise,
+    perlin: PerlinNoise,
+    normal: NormalNoise,
+    blended: BlendedNoise,
+    ow: NoiseRouter,
+    end_r: NoiseRouter,
+    eg: DensityGraph,
+    eop: u32,
+    pool: CubicSplinePool,
+    root: u32,
+) -> f64 {
+    let acc = 0.0
+    for i in 0..48 {
+        let fi = i.to_f64()
+        let x = fi * 0.37 - 11.0
+        let y = fi * 0.23 + 3.0
+        let z = -fi * 0.41 + 7.0
+        acc += imp.sample_with_y_scale(x, y, z, 0.25, 0.5)
+        acc += perlin.sample(x, y, z)
+        acc += normal.sample(x, y, z)
+        acc += blended.sample(i.to_i32() * 13 - 200, i.to_i32() * 5 - 32, i.to_i32() * 7 - 90)
+        let bx = i.to_i32() * 3
+        let by = i.to_i32() * 2 - 64
+        let bz = i.to_i32() - 50
+        acc += ow.eval_final_density(bx, by, bz)
+        let (ct, ch, cc, ce, cd, cw) = ow.sample_climate_column(bx, by, bz)
+        acc += ct + ch + cc + ce + cd + cw
+        acc += end_r.eval_erosion(i.to_i32() * 5, 64, i.to_i32() * 3)
+        acc += eg.eval(eop, bx, 64, bz)
+        acc += pool.eval(root, [fi.to_f32() * 0.02f32 - 0.5f32]).to_f64()
+    }
+    acc
+}
+
+test "warmed noise graph and spline evaluation satisfies zero-alloc budget" {
+    let rng1 = xb_rng.XoroshiroRandom.new(2026)
+    let imp = ImprovedNoise.from_xoroshiro(mut rng1)
+    let prng = xb_rng.RandomSource.xoroshiro(42)
+    let perlin = PerlinNoise.create(mut prng, -4, [1.0, 1.0, 2.0, 0.0, 1.0])
+    let nrng = xb_rng.RandomSource.xoroshiro(99)
+    let normal = NormalNoise.create(mut nrng, -6, [1.0, 1.0, 1.0])
+    let brng = xb_rng.RandomSource.legacy(777)
+    let blended = BlendedNoise.create(mut brng, 0.25, 0.125, 80.0, 160.0, 8.0)
+    let ow = NoiseRouter.overworld(42)
+    let end_r = NoiseRouter.the_end(42)
+    let eg = DensityGraph.new()
+    let eop = eg.add_op(DfOp.EndIslands(2026u64))
+    assert eg.end_islands.len() == 1
+    let pool = CubicSplinePool.new()
+    let c0 = pool.add_constant(-0.5f32)
+    let c1 = pool.add_constant(0.75f32)
+    let root = pool.add_multipoint(
+        0u32,
+        [-1.0f32, 0.0f32, 1.0f32],
+        [c0, c1, c0],
+        [0.5f32, 0.0f32, -0.5f32],
+    )
+
+    let warm = guarded_warmed_noise_eval(imp, perlin, normal, blended, ow, end_r, eg, eop, pool, root)
+    assert std.f64.is_finite(warm)
+    let checked = guarded_warmed_noise_eval(imp, perlin, normal, blended, ow, end_r, eg, eop, pool, root)
+    assert std.f64.is_finite(checked)
+    assert warm == checked
+}
+
+test "OverworldDensityPlan matches eval_final_density bit-for-bit" {
+    let seeds: [i64; 3] = [0, 424242, -987654321]
+    for si in 0..3 {
+        let r = NoiseRouter.overworld(seeds[si])
+        let plan_opt = r.overworld_density_plan()
+        assert plan_opt.is_some()
+        if plan_opt is .Some(plan) {
+            let out: [f64; 49] = [0.0; 49]
+            let coords: [i32; 5] = [-32, -4, 0, 12, 160]
+            for xi in 0..5 {
+                let wx = coords[xi]
+                for zi in 0..5 {
+                    let wz = coords[zi]
+                    plan.eval_column(r, wx, wz, -64, 49, mut out, 0)
+                    for cy in 0..49 {
+                        let wy = -64 + cy.to_i32() * 8
+                        let expected = r.eval_final_density(wx, wy, wz)
+                        assert std.f64.to_bits(out[cy]) == std.f64.to_bits(expected)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "single_octave_box_bounds soundly encloses sampled box" {
+    let r = NoiseRouter.overworld(424242)
+    // vein_toggle is index 12 (first_octave = -8, amp = [1.0])
+    let vt = r.graph.noises[12]
+    let checked: u64 = 0
+    for cx in -3i32..4i32 {
+        for cz in -3i32..4i32 {
+            let x0 = (cx << 4).to_f64() * 1.5
+            let x1 = ((cx << 4) + 15).to_f64() * 1.5
+            let z0 = (cz << 4).to_f64() * 1.5
+            let z1 = ((cz << 4) + 15).to_f64() * 1.5
+            for band in 1i32..8i32 {
+                let wy0 = -64 + band * 8
+                let y0 = wy0.to_f64() * 1.5
+                let y1 = (wy0 + 7).to_f64() * 1.5
+                if vt.single_octave_box_bounds(x0, x1, y0, y1, z0, z1) is .Some((lo, hi)) {
+                    checked += 1
+                    for dx in 0i32..4i32 {
+                        let px = ((cx << 4) + dx * 5).to_f64() * 1.5
+                        for dz in 0i32..4i32 {
+                            let pz = ((cz << 4) + dz * 5).to_f64() * 1.5
+                            for dy in 0i32..3i32 {
+                                let py = (wy0 + dy * 3).to_f64() * 1.5
+                                let v = vt.sample(px, py, pz)
+                                assert v >= lo && v <= hi
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert checked > 200
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla 26.4.1 Oracle Parity Tests (synth263, density_compiler, biomes, zoom)
+// ---------------------------------------------------------------------------
+
+const ORACLE_VANILLA_ROOT: str = "vanilla-data"
+const ORACLE_FIXTURE_DIR: str = "tests/fixtures"
+
+priv fn oracle_available() -> bool needs { std.sys.Fs } {
+    let ok1 = try { std.sys.Fs.exists(ORACLE_VANILLA_ROOT)? } catch { std.sys.IoError { .. } => false }
+    let ok2 = try { std.sys.Fs.exists(ORACLE_FIXTURE_DIR)? } catch { std.sys.IoError { .. } => false }
+    ok1 && ok2
+}
+
+priv fn oracle_sample_points(count: u64) -> Vec<(f64, f64, f64)> {
+    let r = xb_rng.LegacyRandom.new(20260930)
+    let out = Vec.with_capacity<(f64, f64, f64)>(count)
+    for _ in 0..count {
+        let x = r.next_int_bounded(60000001) - 30000000
+        let z = r.next_int_bounded(60000001) - 30000000
+        let y = r.next_int_bounded(385) - 64
+        out.push((x.to_f64(), y.to_f64(), z.to_f64()))
+    }
+    out
+}
+
+priv fn oracle_parse_hex_u32(s: str) -> u32 {
+    try { std.num.parse_u64_radix(s, 16u8)?.to_u32() } catch {
+        std.Malformed { .. } => 0u32,
+        std.Overflow { .. } => 0u32,
+    }
+}
+
+priv fn oracle_same_f32(got: f32, exp_bits: u32) -> bool {
+    let gb = std.f32.to_bits(got)
+    if gb == exp_bits {
+        return true
+    }
+    std.f32.is_nan(got) && std.f32.is_nan(std.f32.from_bits(exp_bits))
+}
+
+priv fn oracle_read_json(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => [],
+    }
+}
+
+priv fn oracle_bytes_to_str(raw: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw)
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => {
+            assert false
+            ""
+        },
+    }
+}
+
+test "oracle_noise_matches_rust_fixtures_bit_for_bit" {
+    provide { std.sys.SystemFs } {
+    if !oracle_available() { return }
+    let pack = try { NoisePack264.load_from_vanilla_data(ORACLE_VANILLA_ROOT)? } catch {
+        WorldgenDataError.Io(_) | WorldgenDataError.Parse(_) => { assert false; return },
+    }
+    assert pack.noise_count() >= 60
+    assert pack.density_count() >= 50
+    assert pack.settings_count() >= 7
+
+    let pts = oracle_sample_points(500)
+    let seeds: [i64; 4] = [20260930, 0, -1, 123456789]
+    let compared: u64 = 0
+    for si in 0u64..4u64 {
+        let seed = seeds[si]
+        let fpath = "$ORACLE_FIXTURE_DIR/noise-$seed.json"
+        let fbytes = oracle_read_json(fpath)
+        assert fbytes.len() > 0
+        let rs = try { RandomState264.create(pack, "minecraft:overworld", seed)? } catch {
+            WorldgenDataError.Io(_) | WorldgenDataError.Parse(_) => { assert false; return },
+        }
+        let cur = std.json.Cursor.new(fbytes.view_of())
+        loop () {
+            let opt_f = try { cur.next_field()? } catch {
+                std.json.Bad { .. } => { assert false; break },
+            }
+            match opt_f {
+                .None => break,
+                .Some(fld) => {
+                    let nid = oracle_bytes_to_str(fld.key_raw)
+                    let arr = fld.value
+                    let idx: u64 = 0
+                    loop () {
+                        let opt_e = try { arr.next_elem()? } catch {
+                            std.json.Bad { .. } => { assert false; break },
+                        }
+                        match opt_e {
+                            .None => break,
+                            .Some(ec) => {
+                                let hex = try { ec.as_str()? } catch {
+                                    std.json.Bad { .. } => { assert false; break },
+                                }
+                                let exp = oracle_parse_hex_u32(hex)
+                                let (px, py, pz) = pts[idx]
+                                let got = rs.noise_value(nid, px, py, pz)
+                                if !oracle_same_f32(got, exp) {
+                                    dbg("NOISE MISMATCH $nid seed=$seed i=$idx got=${std.f32.to_bits(got)} exp=$exp")
+                                    assert false
+                                }
+                                idx += 1
+                                compared += 1
+                                continue()
+                            },
+                        }
+                    }
+                    assert idx == 500
+                    continue()
+                },
+            }
+        }
+    }
+    assert compared == 62 * 500 * 4 || compared >= 60 * 500 * 4
+    let _ = dbg("oracle_noise compared=$compared bit-exact f32 samples")
+    }
+}
+
+test "oracle_density_matches_rust_fixtures_bit_for_bit" {
+    provide { std.sys.SystemFs } {
+    if !oracle_available() { return }
+    let pack = try { NoisePack264.load_from_vanilla_data(ORACLE_VANILLA_ROOT)? } catch {
+        WorldgenDataError.Io(_) | WorldgenDataError.Parse(_) => { assert false; return },
+    }
+    let pts = oracle_sample_points(250)
+    let seeds: [i64; 4] = [20260930, 0, -1, 123456789]
+    let settings: [str; 7] = [
+        "minecraft:overworld",
+        "minecraft:nether",
+        "minecraft:end",
+        "minecraft:amplified",
+        "minecraft:large_biomes",
+        "minecraft:caves",
+        "minecraft:floating_islands",
+    ]
+    let fields: [str; 14] = [
+        "temperature",
+        "vegetation",
+        "continents",
+        "erosion",
+        "depth",
+        "ridges",
+        "chunk_surface_level",
+        "final_density",
+        "vein_toggle",
+        "vein_gap",
+        "vein_richness",
+        "vein_mask",
+        "vein_copper_density",
+        "vein_iron_density",
+    ]
+    let compared: u64 = 0
+    for si in 0u64..4u64 {
+        let seed = seeds[si]
+        let fbytes = oracle_read_json("$ORACLE_FIXTURE_DIR/density-$seed.json")
+        assert fbytes.len() > 0
+        let root = std.json.Cursor.new(fbytes.view_of())
+        for sti in 0u64..7u64 {
+            let sid = settings[sti]
+            let rs = try { RandomState264.create(pack, sid, seed)? } catch {
+                WorldgenDataError.Io(_) | WorldgenDataError.Parse(_) => { assert false; return },
+            }
+            let sc = try { root.field(sid)? } catch {
+                std.json.Bad { .. } => { assert false; return },
+            }
+            for fi in 0u64..14u64 {
+                let fld = fields[fi]
+                let arr = try { sc.field(fld)? } catch {
+                    std.json.Bad { .. } => { assert false; return },
+                }
+                let idx: u64 = 0
+                loop () {
+                    let opt_e = try { arr.next_elem()? } catch {
+                        std.json.Bad { .. } => { assert false; break },
+                    }
+                    match opt_e {
+                        .None => break,
+                        .Some(ec) => {
+                            let hex = try { ec.as_str()? } catch {
+                                std.json.Bad { .. } => { assert false; break },
+                            }
+                            let exp = oracle_parse_hex_u32(hex)
+                            let (px, py, pz) = pts[idx]
+                            let got = rs.density_value(fld, px.to_i32(), py.to_i32(), pz.to_i32())
+                            if !oracle_same_f32(got, exp) {
+                                dbg("DENSITY MISMATCH $sid.$fld seed=$seed i=$idx got=${std.f32.to_bits(got)} exp=$exp")
+                                assert false
+                            }
+                            idx += 1
+                            compared += 1
+                            continue()
+                        },
+                    }
+                }
+                assert idx == 250
+            }
+        }
+    }
+    assert compared == 14 * 7 * 250 * 4
+    let _ = dbg("oracle_density compared=$compared bit-exact f32 samples")
+    }
+}
+
+test "oracle_biomes_and_zoom_match_rust_fixtures" {
+    provide { std.sys.SystemFs } {
+    if !oracle_available() { return }
+    let pack = try { NoisePack264.load_from_vanilla_data(ORACLE_VANILLA_ROOT)? } catch {
+        WorldgenDataError.Io(_) | WorldgenDataError.Parse(_) => { assert false; return },
+    }
+    let pts = oracle_sample_points(250)
+    let seeds: [i64; 4] = [20260930, 0, -1, 123456789]
+    let stems: [str; 3] = ["overworld", "nether", "end"]
+    let sids: [str; 3] = ["minecraft:overworld", "minecraft:nether", "minecraft:end"]
+    let compared: u64 = 0
+    for si in 0u64..4u64 {
+        let seed = seeds[si]
+        for pi in 0u64..3u64 {
+            let stem = stems[pi]
+            let sid = sids[pi]
+            let rs = try { RandomState264.create(pack, sid, seed)? } catch {
+                WorldgenDataError.Io(_) | WorldgenDataError.Parse(_) => { assert false; return },
+            }
+            let source = if pi == 0 {
+                BiomeSource264.overworld()
+            } else if pi == 1 {
+                BiomeSource264.nether()
+            } else {
+                BiomeSource264.the_end()
+            }
+            let fbytes = oracle_read_json("$ORACLE_FIXTURE_DIR/biome-$stem-$seed.json")
+            assert fbytes.len() > 0
+            let root = std.json.Cursor.new(fbytes.view_of())
+            let vals = try { root.field("values")? } catch {
+                std.json.Bad { .. } => { assert false; return },
+            }
+            let idx: u64 = 0
+            loop () {
+                let opt_e = try { vals.next_elem()? } catch {
+                    std.json.Bad { .. } => { assert false; break },
+                }
+                match opt_e {
+                    .None => break,
+                    .Some(ec) => {
+                        let exp = try { ec.str_or("biome", "")? } catch {
+                            std.json.Bad { .. } => { assert false; break },
+                        }
+                        let (px, py, pz) = pts[idx]
+                        let got = source.get_noise_biome_name(px.to_i32(), py.to_i32(), pz.to_i32(), rs)
+                        if got != exp {
+                            dbg("BIOME MISMATCH $stem seed=$seed i=$idx got=$got exp=$exp")
+                            assert false
+                        }
+                        idx += 1
+                        compared += 1
+                        continue()
+                    },
+                }
+            }
+            assert idx == 250
+        }
+    }
+    assert compared == 250 * 3 * 4
+    dbg("oracle_biomes compared=$compared exact biome matches")
+
+    let zcompared: u64 = 0
+    for si in 0u64..4u64 {
+        let seed = seeds[si]
+        let rs = try { RandomState264.create(pack, "minecraft:overworld", seed)? } catch {
+            WorldgenDataError.Io(_) | WorldgenDataError.Parse(_) => { assert false; return },
+        }
+        let mgr = BiomeManager264.for_seed(BiomeSource264.overworld(), seed)
+        let fbytes = oracle_read_json("$ORACLE_FIXTURE_DIR/zoom-$seed.json")
+        assert fbytes.len() > 0
+        let root = std.json.Cursor.new(fbytes.view_of())
+        let obf_str = try { root.str_or("obfuscated_seed", "")? } catch {
+            std.json.Bad { .. } => { assert false; "" },
+        }
+        if !obf_str.is_empty() {
+            let exp_obf: i64 = try { std.num.parse_i64(obf_str)? } catch {
+                std.Malformed { .. } => { assert false; 0i64 },
+                std.Overflow { .. } => { assert false; 0i64 },
+            }
+            assert mgr.biome_zoom_seed == exp_obf
+        }
+        let vals = try { root.field("values")? } catch {
+            std.json.Bad { .. } => { assert false; return },
+        }
+        let idx: u64 = 0
+        loop () {
+            let opt_e = try { vals.next_elem()? } catch {
+                std.json.Bad { .. } => { assert false; break },
+            }
+            match opt_e {
+                .None => break,
+                .Some(ec) => {
+                    let exp = try { ec.str_or("biome", "")? } catch {
+                        std.json.Bad { .. } => { assert false; break },
+                    }
+                    let (px, py, pz) = pts[idx]
+                    let got = mgr.get_biome_name(px.to_i32(), py.to_i32(), pz.to_i32(), rs)
+                    if got != exp {
+                        dbg("ZOOM MISMATCH seed=$seed i=$idx got=$got exp=$exp")
+                        assert false
+                    }
+                    idx += 1
+                    zcompared += 1
+                    continue()
+                },
+            }
+        }
+        assert idx == 250
+    }
+    assert zcompared == 250 * 4
+    let _ = dbg("oracle_zoom compared=$zcompared exact zoom matches")
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_synth263_hot_loop(
+    p: PerlinNoise263,
+    sn: SimplexNoise263,
+    mut memo: ZoomFiddleMemo264,
+    zoom_seed: i64,
+) -> i64 {
+    let acc: i64 = 0
+    for i in 0i32..64i32 {
+        let a = p.get(i.to_f64() * 0.25, 16.0, i.to_f64() * 0.125)
+        let c = sn.get_2d(i.to_f64() * 0.1, i.to_f64() * 0.1)
+        let (qx, qy, qz) = zoom_quart_memo_264(mut memo, zoom_seed, i, 64, i * 2)
+        acc += std.f32.to_bits(a + c).to_i64() + qx.to_i64() + qy.to_i64() + qz.to_i64()
+    }
+    acc
+}
+
+test "synth263_and_zoom_memo_zero_alloc" {
+    let r1 = xb_rng.RandomSource.xoroshiro(42)
+    let r3 = xb_rng.RandomSource.legacy(44)
+    let p = PerlinNoise263.new(mut r1)
+    let sn = SimplexNoise263.with_offset(mut r3, true)
+    let memo = ZoomFiddleMemo264.new()
+    let zs = obfuscate_seed(20260930)
+    let res = zero_alloc_synth263_hot_loop(p, sn, mut memo, zs)
+    assert res != 0
+}
+
+test "blended_noise_compute_in_column_bit_exact" {
+    let r = xb_rng.RandomSource.xoroshiro(20260930)
+    let bn = BlendedNoise263.new(0.25, 0.125, 80.0, 160.0, 8.0)
+    let fbm = bn.create_fbm_set(mut r)
+    let col = BlendedColumn263.empty()
+    let stamp: u32 = 1u32
+    let xs: [i32; 5] = [0, 4, -12, 1024, -513]
+    let zs: [i32; 5] = [0, -8, 16, -2048, 777]
+    for xi in 0u64..5u64 {
+        for zi in 0u64..5u64 {
+            let bx = xs[xi]
+            let bz = zs[zi]
+            stamp += 1u32
+            for yi in 0i32..16i32 {
+                let by = -64 + yi * 24
+                let a = bn.compute(fbm, bx, by, bz)
+                let b = bn.compute_in_column(fbm, mut col, stamp, bx, by, bz)
+                assert std.f32.to_bits(a) == std.f32.to_bits(b)
+            }
+        }
+    }
+}

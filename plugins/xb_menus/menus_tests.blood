@@ -1,0 +1,427 @@
+/// Unit, zero-alloc idle, persistence, and VM-fuzz tests for `xb_menus`.
+namespace xb_menus
+
+priv fn dispatch_load(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    online: u64,
+    world: str,
+    cmd: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, online)
+    ctx.actor_id = actor_id
+    ctx.actor_name = actor_name.clone()
+    ctx.actor_op_level = op_level
+    ctx.world_name = world.clone()
+    ctx.text_arg = cmd.clone()
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_click(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    gamemode: u8,
+    online: u64,
+    world: str,
+    menu_id: str,
+    slot: i64,
+    button: i32,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLICK, tick, online)
+    ctx.actor_id = actor_id
+    ctx.actor_name = actor_name.clone()
+    ctx.actor_op_level = op_level
+    ctx.actor_gamemode = gamemode
+    ctx.world_name = world.clone()
+    ctx.menu_id = menu_id.clone()
+    ctx.int_arg = slot
+    ctx.click_button = button
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_close(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    menu_id: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLOSE, tick, 1u64)
+    ctx.actor_id = actor_id
+    ctx.menu_id = menu_id.clone()
+    handle_event(mut ctx)
+}
+
+priv fn find_open_title(ctx: xb_api.HotPluginContext, expected_target: u64, expected_menu: str) -> Option<str> {
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .OpenChestMenu { target, menu_id, title, .. } {
+            if target == expected_target && menu_id == expected_menu {
+                return .Some(title.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn count_slot_actions(ctx: xb_api.HotPluginContext, expected_menu: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SetMenuSlot { menu_id, .. } {
+            if menu_id == expected_menu {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+test "abi_version and sentinel on_event handle match HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+    assert on_event(0u64) == xb_api.HOT_ABI_VERSION.cast_signed()
+}
+
+test "default /menu command is NOT claimed by xb_menus" {
+    let ctx = xb_api.HotPluginContext.new("xb_menus")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 2u8, 3u64, "world", "/menu") == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+    assert !ctx.cancel_event
+    assert ctx.actions.is_empty()
+}
+
+test "gui opens built-in main menu with placeholders and border panes" {
+    let ctx = xb_api.HotPluginContext.new("xb_menus")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert dispatch_cmd(mut ctx, 1u64, 7u64, "Alice", 0u8, 5u64, "minecraft:overworld", "/gui") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command
+    assert ctx.cancel_event
+    assert open_count(ctx) == 1i64
+    assert ctx.reply_text.contains("main")
+
+    let title_opt = find_open_title(ctx, 7u64, "main")
+    assert title_opt is .Some(t) && t == "Server Menu (5 online)"
+    assert count_slot_actions(ctx, "main") == 23u64
+
+    let saw_compass = false
+    let saw_diamond = false
+    let saw_barrier = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SetMenuSlot { slot, item_name, lore, .. } {
+            if slot == 11u8 && item_name == "minecraft:compass" {
+                assert lore.contains("Alice") && lore.contains("overworld") && lore.contains("5")
+                saw_compass = true
+            }
+            if slot == 13u8 && item_name == "minecraft:diamond" {
+                saw_diamond = true
+            }
+            if slot == 15u8 && item_name == "minecraft:barrier" {
+                saw_barrier = true
+            }
+        }
+    }
+    assert saw_compass && saw_diamond && saw_barrier
+}
+
+test "clicking main menu slots executes message close and opens info pagination" {
+    let ctx = xb_api.HotPluginContext.new("xb_menus")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Open main and click slot 11 (compass -> [message] Welcome {player}! + [close])
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 0u8, 2u64, "world", "/gui main") == xb_api.HOT_RET_CANCEL
+    assert dispatch_click(mut ctx, 2u64, 1u64, "Alice", 0u8, 0u8, 2u64, "world", "main", 11i64, CLICK_LEFT) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert open_count(ctx) == 0i64
+    assert ctx.actions.len() == 2u64
+    assert ctx.actions[0] is .SendMessage { target, text } && target == 1u64 && text == "Welcome Alice!"
+    assert ctx.actions[1] is .CloseMenu { target } && target == 1u64
+
+    // Re-open main, click slot 13 (diamond -> [open] info), then paginate page 1 -> 2 -> 1 -> main
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, "Alice", 0u8, 4u64, "world", "/gui") == xb_api.HOT_RET_CANCEL
+    assert dispatch_click(mut ctx, 4u64, 1u64, "Alice", 0u8, 0u8, 4u64, "world", "main", 13i64, CLICK_LEFT) == xb_api.HOT_RET_CANCEL
+    assert open_count(ctx) == 1i64
+    assert find_open_title(ctx, 1u64, "info") is .Some(t1) && t1 == "Server Info (1/2)"
+
+    // Next page (slot 26)
+    assert dispatch_click(mut ctx, 5u64, 1u64, "Alice", 0u8, 0u8, 4u64, "world", "info", 26i64, CLICK_LEFT) == xb_api.HOT_RET_CANCEL
+    assert find_open_title(ctx, 1u64, "info") is .Some(t2) && t2 == "Server Info (2/2)"
+
+    // Previous page (slot 18)
+    assert dispatch_click(mut ctx, 6u64, 1u64, "Alice", 0u8, 0u8, 4u64, "world", "info", 18i64, CLICK_LEFT) == xb_api.HOT_RET_CANCEL
+    assert find_open_title(ctx, 1u64, "info") is .Some(t3) && t3 == "Server Info (1/2)"
+
+    // Back to main (slot 22)
+    assert dispatch_click(mut ctx, 7u64, 1u64, "Alice", 0u8, 0u8, 4u64, "world", "info", 22i64, CLICK_LEFT) == xb_api.HOT_RET_CANCEL
+    assert find_open_title(ctx, 1u64, "main") is .Some(t4) && t4 == "Server Menu (4 online)"
+
+    // Barrier close (slot 15)
+    assert dispatch_click(mut ctx, 8u64, 1u64, "Alice", 0u8, 0u8, 4u64, "world", "main", 15i64, CLICK_LEFT) == xb_api.HOT_RET_CANCEL
+    assert open_count(ctx) == 0i64
+    assert ctx.actions[0] is .CloseMenu { target } && target == 1u64
+}
+
+test "dm and menus alias create setslot alias list delete enforce op" {
+    let ctx = xb_api.HotPluginContext.new("xb_menus")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Non-op create/setslot/delete/reload denied
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 0u8, 1u64, "world", "/dm create shop 2 Shop Menu") == xb_api.HOT_RET_CANCEL
+    assert !has_custom_menu(ctx, "shop")
+    assert ctx.reply_text.contains("Permission denied")
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, "Alice", 0u8, 1u64, "world", "/dm reload") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+
+    // Op creates custom menu via /menus alias and sets slot via /dm
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, "Admin", 2u8, 3u64, "world", "/menus create shop 2 Shop ({online})") == xb_api.HOT_RET_CANCEL
+    assert has_custom_menu(ctx, "shop")
+    assert dispatch_cmd(mut ctx, 4u64, 2u64, "Admin", 2u8, 3u64, "world", "/dm setslot shop 4 emerald [console] give {player} emerald 1;;[message] Bought!;;[close]") == xb_api.HOT_RET_CANCEL
+
+    // Bind dynamic open_command alias /shop
+    assert dispatch_cmd(mut ctx, 5u64, 2u64, "Admin", 2u8, 3u64, "world", "/menus alias shop shop") == xb_api.HOT_RET_CANCEL
+    assert lookup_alias_menu(ctx, "shop") is .Some(mid) && mid == "shop"
+
+    // List includes built-in and custom menus
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Alice", 0u8, 3u64, "world", "/dm list") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("main") && ctx.reply_text.contains("info") && ctx.reply_text.contains("shop")
+
+    // Reserved command cannot be aliased
+    assert dispatch_cmd(mut ctx, 7u64, 2u64, "Admin", 2u8, 3u64, "world", "/dm alias shop gui") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("reserved")
+
+    // Player opens /shop via dynamic alias and clicks slot 4
+    assert dispatch_cmd(mut ctx, 8u64, 1u64, "Alice", 0u8, 3u64, "world", "/shop") == xb_api.HOT_RET_CANCEL
+    assert find_open_title(ctx, 1u64, "shop") is .Some(st) && st == "Shop (3)"
+    assert dispatch_click(mut ctx, 9u64, 1u64, "Alice", 0u8, 0u8, 3u64, "world", "shop", 4i64, CLICK_LEFT) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.len() == 3u64
+    assert ctx.actions[0] is .RunConsoleCommand { command } && command == "give Alice emerald 1"
+    assert ctx.actions[1] is .SendMessage { text, .. } && text == "Bought!"
+    assert ctx.actions[2] is .CloseMenu { target } && target == 1u64
+
+    // Delete built-in fails, delete custom succeeds and removes alias
+    assert dispatch_cmd(mut ctx, 10u64, 2u64, "Admin", 2u8, 3u64, "world", "/dm delete main") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Cannot delete built-in")
+    assert dispatch_cmd(mut ctx, 11u64, 2u64, "Admin", 2u8, 3u64, "world", "/dm delete shop") == xb_api.HOT_RET_CANCEL
+    assert !has_custom_menu(ctx, "shop")
+    assert lookup_alias_menu(ctx, "shop").is_none()
+}
+
+test "gui opening for another player requires op and resolves joined player" {
+    let ctx = xb_api.HotPluginContext.new("xb_menus")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 1u64, 2u64)
+    ctx.actor_id = 10u64
+    ctx.actor_name = xb_api.own_str("Bob")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Non-op opening for Bob denied
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, "Alice", 0u8, 2u64, "world", "/gui main Bob") == xb_api.HOT_RET_CANCEL
+    assert open_count(ctx) == 0i64
+    assert ctx.reply_text.contains("Permission denied")
+
+    // Op opening for Bob succeeds
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, "Admin", 2u8, 2u64, "world", "/gui main Bob") == xb_api.HOT_RET_CANCEL
+    assert open_count(ctx) == 1i64
+    assert find_open_title(ctx, 10u64, "main").is_some()
+
+    // Quit cleans up Bob's open menu tracking
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, 4u64, 1u64)
+    ctx.actor_id = 10u64
+    ctx.actor_name = xb_api.own_str("Bob")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert open_count(ctx) == 0i64
+}
+
+test "slot requirements click buttons refresh and close cleanup work" {
+    let ctx = xb_api.HotPluginContext.new("xb_menus")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    let _ = create_custom_menu(mut ctx, "gate", 1u8, "Gate ({online})", "", false)
+    let _ = set_custom_menu_slot(
+        mut ctx,
+        "gate",
+        0u8,
+        SlotDef {
+            page: 1u64,
+            item: "minecraft:gold_block",
+            count: 1u8,
+            display_name: "VIP Gate",
+            lore: "",
+            reqs: "world=world_nether;gamemode=creative;op=2",
+            left_actions: "[message] Left OK",
+            right_actions: "[message] Right OK",
+            click_actions: "[refresh]",
+            deny_actions: "[message] Denied!",
+        },
+    )
+    let _ = set_custom_menu_slot(
+        mut ctx,
+        "gate",
+        1u8,
+        SlotDef {
+            page: 1u64,
+            item: "minecraft:clock",
+            count: 1u8,
+            display_name: "Refresh",
+            lore: "",
+            reqs: "",
+            left_actions: "",
+            right_actions: "",
+            click_actions: "[refresh]",
+            deny_actions: "",
+        },
+    )
+
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 0u8, 2u64, "world", "/gui gate") == xb_api.HOT_RET_CANCEL
+    assert open_count(ctx) == 1i64
+
+    // Fails requirement -> deny_actions run and click is still cancelled
+    assert dispatch_click(mut ctx, 2u64, 1u64, "Alice", 0u8, 0u8, 2u64, "world", "gate", 0i64, CLICK_LEFT) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert ctx.actions[0] is .SendMessage { text, .. } && text == "Denied!"
+
+    // Passes requirement with left button
+    assert dispatch_click(mut ctx, 3u64, 1u64, "Alice", 2u8, 1u8, 2u64, "minecraft:world_nether", "gate", 0i64, CLICK_LEFT) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .SendMessage { text, .. } && text == "Left OK"
+
+    // Passes requirement with right button
+    assert dispatch_click(mut ctx, 4u64, 1u64, "Alice", 2u8, 1u8, 2u64, "world_nether", "gate", 0i64, CLICK_RIGHT) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .SendMessage { text, .. } && text == "Right OK"
+
+    // Refresh updates title placeholder
+    assert dispatch_click(mut ctx, 5u64, 1u64, "Alice", 0u8, 0u8, 9u64, "world", "gate", 1i64, CLICK_LEFT) == xb_api.HOT_RET_CANCEL
+    assert find_open_title(ctx, 1u64, "gate") is .Some(rt) && rt == "Gate (9)"
+
+    // Close event clears tracking
+    assert dispatch_close(mut ctx, 6u64, 1u64, "gate") == xb_api.HOT_RET_ALLOW
+    assert open_count(ctx) == 0i64
+}
+
+test "custom menus persist via SavePluginData and restore cleanly on reload" {
+    let ctx = xb_api.HotPluginContext.new("xb_menus")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert dispatch_cmd(mut ctx, 1u64, 2u64, "Admin", 2u8, 1u64, "world", "/dm create warps 1 Warps | Hub") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Admin", 2u8, 1u64, "world", "/dm setslot warps 0 compass [message] Spawn!") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, "Admin", 2u8, 1u64, "world", "/dm alias warps warps") == xb_api.HOT_RET_CANCEL
+
+    // Simulate a fresh HotPluginContext receiving only persisted_data from the host.
+    let fresh = xb_api.HotPluginContext.new("xb_menus")
+    let raw_keys = ctx.persisted_data.keys_view()
+    for i in 0u64..raw_keys.len() {
+        let k = xb_api.own_str(raw_keys[i])
+        if ctx.persisted_data.lookup(k) is .Some(v) {
+            fresh.persisted_data.insert(xb_api.own_str(k), xb_api.own_str(v))
+        }
+    }
+    assert dispatch_load(mut fresh) == xb_api.HOT_RET_ALLOW
+    assert has_custom_menu(fresh, "warps")
+    assert lookup_alias_menu(fresh, "warps") is .Some(wm) && wm == "warps"
+
+    assert dispatch_cmd(mut fresh, 1u64, 1u64, "Alice", 0u8, 2u64, "world", "/warps") == xb_api.HOT_RET_CANCEL
+    assert find_open_title(fresh, 1u64, "warps") is .Some(wt) && wt == "Warps | Hub"
+    assert dispatch_click(mut fresh, 2u64, 1u64, "Alice", 0u8, 0u8, 2u64, "world", "warps", 0i64, CLICK_LEFT) == xb_api.HOT_RET_CANCEL
+    assert fresh.actions[0] is .SendMessage { text, .. } && text == "Spawn!"
+
+    // /dm reload preserves persisted custom menu and increments reload counter
+    assert dispatch_cmd(mut fresh, 3u64, 2u64, "Admin", 2u8, 2u64, "world", "/dm reload") == xb_api.HOT_RET_CANCEL
+    assert (fresh.counters.lookup(KEY_RELOADS) ?? 0i64) == 1i64
+    assert has_custom_menu(fresh, "warps")
+}
+
+test "container click and close with mismatched menu_id do not interfere" {
+    let ctx = xb_api.HotPluginContext.new("xb_menus")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 0u8, 1u64, "world", "/gui main") == xb_api.HOT_RET_CANCEL
+    assert open_count(ctx) == 1i64
+
+    assert dispatch_click(mut ctx, 2u64, 1u64, "Alice", 0u8, 0u8, 1u64, "world", "other_chest", 0i64, CLICK_LEFT) == xb_api.HOT_RET_ALLOW
+    assert !ctx.cancel_event
+    assert open_count(ctx) == 1i64
+
+    assert dispatch_close(mut ctx, 3u64, 1u64, "other_chest") == xb_api.HOT_RET_ALLOW
+    assert open_count(ctx) == 1i64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_idle_event_zero_alloc(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+test "idle container click and close allocate zero bytes when no menus are open" {
+    let ctx = xb_api.HotPluginContext.new("xb_menus")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert open_count(ctx) == 0i64
+
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLICK, 1u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.int_arg = 5i64
+    assert run_idle_event_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLOSE, 2u64, 1u64)
+    ctx.actor_id = 1u64
+    assert run_idle_event_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+}
+
+priv fn run_menus_fuzz_ops(ops: [u8]) -> (i64, u64, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_menus")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    for idx in 0u64..ops.len() {
+        let step = idx + 1u64
+        let b = ops[idx].to_u64()
+        let op = b % 7u64
+        let pid = ((b / 7u64) % 4u64) + 1u64
+
+        if op == 0u64 {
+            let _ = dispatch_cmd(mut ctx, step, pid, "P", 0u8, 4u64, "world", "/gui main")
+        } else if op == 1u64 {
+            let _ = dispatch_cmd(mut ctx, step, pid, "P", 0u8, 4u64, "world", "/gui info")
+        } else if op == 2u64 {
+            let slot = ((b / 28u64) % 27u64).to_i64()
+            let btn = if (b % 2u64) == 0u64 { CLICK_LEFT } else { CLICK_RIGHT }
+            let _ = dispatch_click(mut ctx, step, pid, "P", 0u8, 0u8, 4u64, "world", "", slot, btn)
+        } else if op == 3u64 {
+            let _ = dispatch_close(mut ctx, step, pid, "")
+        } else if op == 4u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, step, 4u64)
+            ctx.actor_id = pid
+            let _ = handle_event(mut ctx)
+        } else if op == 5u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, step, 4u64)
+            let _ = handle_event(mut ctx)
+        } else {
+            let _ = dispatch_cmd(mut ctx, step, pid, "P", 0u8, 4u64, "world", "/menu")
+        }
+
+        // Invariant: open_count always matches exact count of tracked open sessions in `ctx.kv`.
+        let actual: i64 = 0i64
+        for j in 1u64..=4u64 {
+            if get_open_state(ctx, j).is_some() {
+                actual += 1i64
+            }
+        }
+        assert open_count(ctx) == actual
+    }
+
+    (open_count(ctx), list_all_menu_ids(ctx).len(), ctx.events_handled)
+}
+
+test "fuzz xb_menus open click close quit reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(64u64)
+    let r1 = run_menus_fuzz_ops(ops.view_of())
+    let r2 = run_menus_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}

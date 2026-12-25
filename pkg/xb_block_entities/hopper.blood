@@ -1,0 +1,399 @@
+/// Exact vanilla MC 26.4 hopper transfer, slot routing, and 8t/7t chain cooldown logic.
+/// Zero host capabilities (`caps: []`).
+namespace xb_block_entities
+
+pub const HOPPER_TRANSFER_COOLDOWN: i32 = 8
+pub const HOPPER_CHAIN_COOLDOWN: i32 = 7
+
+/// Result of a single hopper tick step.
+@derive(Copy, Eq, Show)
+pub struct HopperTickOutcome {
+    pub moved: bool,
+    pub pushed: bool,
+    pub pulled: bool,
+    pub pull_ground: bool,
+}
+
+pub fn HopperTickOutcome.none() -> HopperTickOutcome {
+    HopperTickOutcome { moved: false, pushed: false, pulled: false, pull_ground: false }
+}
+
+/// Inserts 1 item from `src_slot` into the first matching non-full slot or empty slot in `dst_slots`.
+/// Strictly conserves total item count (`src + dst`).
+pub fn try_insert_one_into_slots(mut src_slot: xb_menu.ItemStack, mut dst_slots: Vec<xb_menu.ItemStack>) -> bool {
+    if xb_menu.is_empty(src_slot) {
+        return false
+    }
+    let n = dst_slots.len()
+    // Pass 1: merge into an existing compatible non-full stack.
+    for i in 0..n {
+        if !xb_menu.is_empty(dst_slots[i]) {
+            if xb_menu.merge_stack_into(mut dst_slots[i], mut src_slot, 1u8) == 1u8 {
+                return true
+            }
+        }
+    }
+    // Pass 2: place into the first empty slot.
+    for i in 0..n {
+        if xb_menu.is_empty(dst_slots[i]) {
+            if xb_menu.merge_stack_into(mut dst_slots[i], mut src_slot, 1u8) == 1u8 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Pushes 1 item from the first non-empty slot `0..5` of `hopper` into `dst` container.
+pub fn hopper_push_into_container(mut hopper: HopperBe, mut dst: ContainerBe) -> bool {
+    for i in 0..hopper.slots.len() {
+        if !xb_menu.is_empty(hopper.slots[i]) {
+            if try_insert_one_into_slots(mut hopper.slots[i], mut dst.slots) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Pushes 1 item from the first non-empty slot `0..5` of `hopper` into `dst` hopper.
+/// Applies the exact vanilla chain cooldown rule on an initially empty destination hopper:
+/// cooldown is set to `7` if `dst` already ticked on `current_tick` (decrement will not run
+/// again this tick), or `8` if `dst` has not yet ticked this tick (it will decrement `8 -> 7`
+/// later this same tick), guaranteeing identical 8-tick steady-state cadence independent of order.
+pub fn hopper_push_into_hopper(mut src: HopperBe, mut dst: HopperBe, current_tick: u64) -> bool {
+    let was_empty = dst.is_empty()
+    let moved = for i in 0..src.slots.len() {
+        if !xb_menu.is_empty(src.slots[i]) {
+            if try_insert_one_into_slots(mut src.slots[i], mut dst.slots) {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if moved && was_empty {
+        let already_ticked = dst.last_ticked >= current_tick && (current_tick > 0u64 || dst.has_ticked)
+        dst.transfer_cooldown = if already_ticked { HOPPER_CHAIN_COOLDOWN } else { HOPPER_TRANSFER_COOLDOWN }
+    }
+    moved
+}
+
+/// Pushes 1 item from `hopper` into `furnace` following vanilla face routing:
+/// - Pushing into TOP of furnace (`hopper.facing_dir == 0`, Down) targets `furnace.input`.
+/// - Pushing into SIDE of furnace (`North/South/West/East`, 2..=5) targets `furnace.fuel`
+///   and only accepts valid fuel items when `filter_fuel` is `true`.
+/// - Pushing upward into bottom (`1`) is rejected.
+pub fn hopper_push_into_furnace_with_recipes(
+    mut hopper: HopperBe,
+    mut f: FurnaceBe,
+    recipes: xb_menu.RecipeBook,
+) -> bool {
+    if hopper.facing_dir == 1u8 || hopper.facing_dir > 5u8 {
+        return false
+    }
+    let into_input = hopper.facing_dir == 0u8
+    for i in 0..hopper.slots.len() {
+        if !xb_menu.is_empty(hopper.slots[i]) {
+            let was_empty = xb_menu.is_empty(f.input)
+            let moved = if into_input {
+                if !furnace_accepts_input(f.variant, recipes, hopper.slots[i].item_id) {
+                    continue
+                }
+                xb_menu.merge_stack_into(mut f.input, mut hopper.slots[i], 1u8)
+            } else {
+                let burn = xb_menu.lookup_fuel_burn_time(recipes, hopper.slots[i].item_id)
+                if burn == 0u32 {
+                    continue
+                }
+                xb_menu.merge_stack_into(mut f.fuel, mut hopper.slots[i], 1u8)
+            }
+            if moved == 1u8 {
+                if into_input && was_empty && f.burn_time == 0u32 {
+                    f.cook_total = 200u32
+                }
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Pushes 1 item from `hopper` into `furnace` following vanilla face routing without recipe fuel filtering.
+pub fn hopper_push_into_furnace(mut hopper: HopperBe, mut f: FurnaceBe) -> bool {
+    if hopper.facing_dir == 1u8 || hopper.facing_dir > 5u8 {
+        return false
+    }
+    let into_input = hopper.facing_dir == 0u8
+    for i in 0..hopper.slots.len() {
+        if !xb_menu.is_empty(hopper.slots[i]) {
+            let was_empty = xb_menu.is_empty(f.input)
+            let moved = if into_input {
+                xb_menu.merge_stack_into(mut f.input, mut hopper.slots[i], 1u8)
+            } else {
+                xb_menu.merge_stack_into(mut f.fuel, mut hopper.slots[i], 1u8)
+            }
+            if moved == 1u8 {
+                if into_input && was_empty && f.burn_time == 0u32 {
+                    f.cook_total = 200u32
+                }
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Pulls 1 item from the first non-empty slot of `src` container into `hopper`.
+pub fn hopper_pull_from_container(mut hopper: HopperBe, mut src: ContainerBe) -> bool {
+    if hopper.is_full() {
+        return false
+    }
+    for i in 0..src.slots.len() {
+        if !xb_menu.is_empty(src.slots[i]) {
+            if try_insert_one_into_slots(mut src.slots[i], mut hopper.slots) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Pulls 1 item from the first non-empty slot of `src` hopper (above) into `hopper` (below).
+pub fn hopper_pull_from_hopper(mut hopper: HopperBe, mut src: HopperBe) -> bool {
+    if hopper.is_full() {
+        return false
+    }
+    for i in 0..src.slots.len() {
+        if !xb_menu.is_empty(src.slots[i]) {
+            if try_insert_one_into_slots(mut src.slots[i], mut hopper.slots) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Pulls 1 item from a furnace directly above `hopper`.
+/// Vanilla only permits extracting `output`, or an empty bucket from `fuel` when `empty_bucket_id != 0`.
+pub fn hopper_pull_from_furnace(mut hopper: HopperBe, mut f: FurnaceBe, empty_bucket_id: u32) -> bool {
+    if hopper.is_full() {
+        return false
+    }
+    if !xb_menu.is_empty(f.output) {
+        if try_insert_one_into_slots(mut f.output, mut hopper.slots) {
+            return true
+        }
+    }
+    if empty_bucket_id != 0u32 && !xb_menu.is_empty(f.fuel) && f.fuel.item_id == empty_bucket_id {
+        if try_insert_one_into_slots(mut f.fuel, mut hopper.slots) {
+            return true
+        }
+    }
+    false
+}
+
+/// Advances a hopper's cooldown and `last_ticked` timestamp for `current_tick`.
+/// Returns `true` iff the hopper is ready to attempt push/pull this tick.
+/// Uses vanilla decrement-before-check so `transfer_cooldown = 8` fires every exact 8 ticks.
+pub fn hopper_begin_tick(mut h: HopperBe, current_tick: u64) -> bool {
+    h.last_ticked = current_tick
+    h.has_ticked = true
+    if h.transfer_cooldown > 0 {
+        h.transfer_cooldown -= 1
+        if h.transfer_cooldown > 0 {
+            return false
+        }
+    }
+    !h.redstone_locked
+}
+
+/// Finalizes a hopper tick after push/pull attempts, setting `transfer_cooldown = 8` when an item moved.
+pub fn hopper_finish_tick(mut h: HopperBe, outcome: HopperTickOutcome) -> HopperTickOutcome {
+    let moved = outcome.pushed || outcome.pulled
+    if moved {
+        h.transfer_cooldown = HOPPER_TRANSFER_COOLDOWN
+    }
+    HopperTickOutcome {
+        moved,
+        pushed: outcome.pushed,
+        pulled: outcome.pulled,
+        pull_ground: outcome.pull_ground,
+    }
+}
+
+/// Pushes 1 item from `hopper` into a brewing stand following vanilla face routing:
+/// - Hopper facing Down enters the stand's top face: ingredient slot 3 only.
+/// - Horizontal hopper enters a side face: bottles 0-2 (empty, potion input) and
+///   fuel slot 4 (blaze powder).
+pub fn hopper_push_into_brewing(
+    mut hopper: HopperBe,
+    mut s: xb_menu.BrewingSession,
+    recipes: xb_menu.RecipeBook,
+    blaze_powder_id: u32,
+) -> bool {
+    if hopper.facing_dir == 1u8 || hopper.facing_dir > 5u8 {
+        return false
+    }
+    let from_top = hopper.facing_dir == 0u8
+    for i in 0..hopper.slots.len() {
+        if xb_menu.is_empty(hopper.slots[i]) {
+            continue
+        }
+        if from_top {
+            if xb_menu.is_brewing_ingredient(recipes, hopper.slots[i].item_id) {
+                if xb_menu.merge_stack_into(mut s.ingredient, mut hopper.slots[i], 1u8) == 1u8 {
+                    return true
+                }
+            }
+        } else {
+            for b in 0..3u64 {
+                if xb_menu.is_empty(s.bottles[b]) && xb_menu.brewing_potion_may_place(recipes, hopper.slots[i]) {
+                    if xb_menu.merge_stack_into(mut s.bottles[b], mut hopper.slots[i], 1u8) == 1u8 {
+                        return true
+                    }
+                }
+            }
+            if xb_menu.brewing_fuel_may_place(hopper.slots[i], blaze_powder_id) {
+                let can_fuel = xb_menu.is_empty(s.blaze_powder)
+                    || (xb_menu.can_stack_with(s.blaze_powder, hopper.slots[i])
+                        && s.blaze_powder.count < s.blaze_powder.max_stack)
+                if can_fuel {
+                    if xb_menu.merge_stack_into(mut s.blaze_powder, mut hopper.slots[i], 1u8) == 1u8 {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Pulls 1 item from a brewing stand directly above the hopper (bottom face):
+/// bottles 0-2, plus slot 3 only when it holds a glass bottle.
+pub fn hopper_pull_from_brewing(
+    mut hopper: HopperBe,
+    mut s: xb_menu.BrewingSession,
+    glass_bottle_id: u32,
+) -> bool {
+    if hopper.is_full() {
+        return false
+    }
+    for i in 0..3u64 {
+        if !xb_menu.is_empty(s.bottles[i]) {
+            if try_insert_one_into_slots(mut s.bottles[i], mut hopper.slots) {
+                return true
+            }
+        }
+    }
+    if !xb_menu.is_empty(s.ingredient) && s.ingredient.item_id == glass_bottle_id {
+        if try_insert_one_into_slots(mut s.ingredient, mut hopper.slots) {
+            return true
+        }
+    }
+    false
+}
+
+/// Pushes 1 item from `hopper` into a plain 9-slot dispenser/dropper container.
+pub fn hopper_push_into_small_container(
+    mut hopper: HopperBe,
+    mut slots: Vec<xb_menu.ItemStack>,
+) -> bool {
+    for i in 0..hopper.slots.len() {
+        if !xb_menu.is_empty(hopper.slots[i]) {
+            if try_insert_one_into_slots(mut hopper.slots[i], mut slots) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Pulls 1 item from a plain container into `hopper`.
+pub fn hopper_pull_from_small_container(
+    mut hopper: HopperBe,
+    mut slots: Vec<xb_menu.ItemStack>,
+) -> bool {
+    if hopper.is_full() {
+        return false
+    }
+    for i in 0..slots.len() {
+        if !xb_menu.is_empty(slots[i]) {
+            if try_insert_one_into_slots(mut slots[i], mut hopper.slots) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn crafter_can_place_slot(c: CrafterBe, slot: u64, stack: xb_menu.ItemStack) -> bool {
+    if c.slot_disabled(slot) {
+        return false
+    }
+    let cur = c.slots[slot]
+    if xb_menu.is_empty(cur) {
+        return true
+    }
+    if cur.count >= cur.max_stack {
+        return false
+    }
+    if !xb_menu.can_stack_with(cur, stack) {
+        return false
+    }
+    // `CrafterBlockEntity.canPlaceItem`'s `smallerStackExist`.
+    for j in (slot + 1u64)..9u64 {
+        if c.slot_disabled(j) {
+            continue
+        }
+        let other = c.slots[j]
+        if xb_menu.is_empty(other) {
+            return false
+        }
+        if other.count < cur.count && xb_menu.can_stack_with(other, cur) {
+            return false
+        }
+    }
+    true
+}
+
+/// Pushes 1 item from `hopper` into a crafter's 3x3 grid, respecting disabled slots.
+pub fn hopper_push_into_crafter(mut hopper: HopperBe, mut c: CrafterBe) -> bool {
+    for i in 0..hopper.slots.len() {
+        if xb_menu.is_empty(hopper.slots[i]) {
+            continue
+        }
+        for s in 0..9u64 {
+            if crafter_can_place_slot(c, s, hopper.slots[i]) {
+                if xb_menu.merge_stack_into(mut c.slots[s], mut hopper.slots[i], 1u8) == 1u8 {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Pushes 1 item from `hopper` into an empty chiseled bookshelf slot.
+pub fn hopper_push_into_bookshelf(mut hopper: HopperBe, mut b: BookshelfBe) -> bool {
+    for i in 0..hopper.slots.len() {
+        if xb_menu.is_empty(hopper.slots[i]) {
+            continue
+        }
+        for s in 0..b.slots.len() {
+            if xb_menu.is_empty(b.slots[s]) {
+                if xb_menu.merge_stack_into(mut b.slots[s], mut hopper.slots[i], 1u8) == 1u8 {
+                    b.last_interacted_slot = s.to_i32()
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns the target `BlockPos` the hopper pushes into (`pos.offset(facing_dir)`).
+pub fn hopper_target_pos(pos: xb_math.BlockPos, facing_dir: u8) -> xb_math.BlockPos {
+    let dir = xb_math.Direction.from_index(facing_dir) ?? xb_math.Direction.Down
+    pos.offset_dir(dir, 1)
+}

@@ -1,0 +1,2080 @@
+/// `xb_pregen` — zero-copy multi-threaded deterministic Minecraft 26.4.1 Anvil world pregenerator CLI.
+/// Runs the full Vanilla 26.4.1 12-stage worldgen pipeline (when `--vanilla-data` is present)
+/// with procedural fallback otherwise. Matches `beichen-pregen` flags, directory layout,
+/// manifests, and timing output regexes.
+namespace xb_pregen
+
+const STEP_BLOCKS: i32 = 200
+const COLUMNS: i32 = 24
+const DEFAULT_PREGEN_RADIUS_BLOCKS: i32 = 96
+const VIEW_MARGIN_CHUNKS: i32 = 7
+const DETERMINISTIC_TIMESTAMP: u32 = 0u32
+const DEFAULT_VANILLA_DATA_DIR: str = "vanilla-data"
+
+struct CliArgs {
+    seed: i64,
+    cells: u64,
+    radius: i32,
+    threads: u64,
+    out_dir: str,
+    vanilla_data: str,
+    profile: xb_worldgen.WorldgenProfile,
+    salt: Option<str>,
+    dim: xb_worldgen.DimensionKind,
+    overwrite: bool,
+    timing: bool,
+}
+
+struct ManifestTimings {
+    gen_s: str,
+    light_s: str,
+    save_s: str,
+    total_s: str,
+}
+
+fn usage() -> str {
+    "usage: xb_pregen --seed <i64> --out <dir> [--radius <blocks> | --pregen-radius <blocks>]\n                 [--cells <n>] [--threads <n>] [--vanilla-data <dir>]\n                 [--profile vanilla|flat] [--salt <str>]\n                 [--dimension overworld|nether|the_end] [--overwrite] [--timing]\n"
+}
+
+fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        out.push_byte(lb)
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn write_out(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stdout write error")
+        },
+    }
+}
+
+fn write_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn parse_dimension(raw: str) -> Result<xb_worldgen.DimensionKind, str> {
+    let lower = ascii_lower(raw.trim())
+    match lower {
+        "overworld" | "minecraft:overworld" | "normal" => .Ok(xb_worldgen.DimensionKind.Overworld),
+        "nether" | "the_nether" | "minecraft:the_nether" => .Ok(xb_worldgen.DimensionKind.Nether),
+        "end" | "the_end" | "minecraft:the_end" => .Ok(xb_worldgen.DimensionKind.TheEnd),
+        _ => .Err("unknown dimension '$raw' (expected overworld, nether, or the_end)"),
+    }
+}
+
+fn dim_code(dim: xb_worldgen.DimensionKind) -> u8 {
+    match dim {
+        .Overworld => 0u8,
+        .Nether => 1u8,
+        .TheEnd => 2u8,
+    }
+}
+
+fn parse_cli(argv: [str], default_threads: u64) -> Result<Option<CliArgs>, str> {
+    let seed_opt: Option<i64> = .None
+    let out_opt: Option<str> = .None
+    let cells: u64 = 1u64
+    let radius: i32 = DEFAULT_PREGEN_RADIUS_BLOCKS
+    let threads: u64 = if default_threads == 0u64 { 1u64 } else { default_threads }
+    let vanilla_data: str = DEFAULT_VANILLA_DATA_DIR
+    let profile = xb_worldgen.WorldgenProfile.Vanilla
+    let salt: Option<str> = .None
+    let dim = xb_worldgen.DimensionKind.Overworld
+    let overwrite = false
+    let timing = false
+
+    let n = argv.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let flag = argv[i]
+        if flag == "--help" || flag == "-h" {
+            return .Ok(.None)
+        } else if flag == "--overwrite" || flag == "--force" {
+            overwrite = true
+            continue(i + 1u64)
+        } else if flag == "--timing" {
+            timing = true
+            continue(i + 1u64)
+        } else if flag == "--seed" {
+            if i + 1u64 >= n { return .Err("--seed needs an i64") }
+            let v = try {
+                std.num.parse_i64(argv[i + 1u64])?
+            } catch {
+                _ => return .Err("invalid --seed: ${argv[i + 1u64]}"),
+            }
+            seed_opt = .Some(v)
+            continue(i + 2u64)
+        } else if flag == "--cells" {
+            if i + 1u64 >= n { return .Err("--cells needs a positive integer") }
+            let v = try {
+                std.num.parse_u64(argv[i + 1u64])?
+            } catch {
+                _ => return .Err("invalid --cells: ${argv[i + 1u64]}"),
+            }
+            if v == 0u64 { return .Err("--cells must be >= 1") }
+            cells = v
+            continue(i + 2u64)
+        } else if flag == "--radius" || flag == "--pregen-radius" {
+            if i + 1u64 >= n { return .Err("$flag needs a positive block count") }
+            let v = try {
+                std.num.parse_i64(argv[i + 1u64])?
+            } catch {
+                _ => return .Err("invalid $flag: ${argv[i + 1u64]}"),
+            }
+            if v <= 0i64 || v > 16384i64 { return .Err("$flag out of range (1..=16384)") }
+            radius = v.to_i32()
+            continue(i + 2u64)
+        } else if flag == "--threads" {
+            if i + 1u64 >= n { return .Err("--threads needs a positive integer") }
+            let v = try {
+                std.num.parse_u64(argv[i + 1u64])?
+            } catch {
+                _ => return .Err("invalid --threads: ${argv[i + 1u64]}"),
+            }
+            if v == 0u64 { return .Err("--threads must be >= 1") }
+            threads = v
+            continue(i + 2u64)
+        } else if flag == "--out" {
+            if i + 1u64 >= n { return .Err("--out needs a directory path") }
+            out_opt = .Some(argv[i + 1u64].clone())
+            continue(i + 2u64)
+        } else if flag == "--vanilla-data" {
+            if i + 1u64 >= n { return .Err("--vanilla-data needs a directory path") }
+            vanilla_data = argv[i + 1u64].clone()
+            continue(i + 2u64)
+        } else if flag == "--profile" || flag == "--engine" {
+            if i + 1u64 >= n { return .Err("$flag needs 'vanilla' or 'flat'") }
+            match xb_worldgen.WorldgenProfile.parse(argv[i + 1u64]) {
+                .Ok(p) => { profile = p },
+                .Err(msg) => return .Err(msg),
+            }
+            continue(i + 2u64)
+        } else if flag == "--salt" {
+            if i + 1u64 >= n { return .Err("--salt needs a value") }
+            salt = .Some(argv[i + 1u64].clone())
+            continue(i + 2u64)
+        } else if flag == "--dimension" {
+            if i + 1u64 >= n { return .Err("--dimension needs overworld, nether, or the_end") }
+            match parse_dimension(argv[i + 1u64]) {
+                .Ok(d) => { dim = d },
+                .Err(msg) => return .Err(msg),
+            }
+            continue(i + 2u64)
+        } else {
+            return .Err("unknown argument: $flag")
+        }
+    }
+
+    let .Some(seed) = seed_opt else {
+        return .Err("--seed is required")
+    }
+    let .Some(out_dir) = out_opt else {
+        return .Err("--out is required")
+    }
+    .Ok(.Some(CliArgs {
+        seed,
+        cells,
+        radius,
+        threads,
+        out_dir,
+        vanilla_data,
+        profile,
+        salt,
+        dim,
+        overwrite,
+        timing,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-decimal formatting
+// ---------------------------------------------------------------------------
+
+fn fmt_pad3(v: u64) -> str {
+    if v < 10u64 {
+        "00$v"
+    } else if v < 100u64 {
+        "0$v"
+    } else {
+        "$v"
+    }
+}
+
+fn fmt_secs3(ns: u64) -> str {
+    let ms = (ns + 500_000u64) / 1_000_000u64
+    let whole = ms / 1000u64
+    let frac = ms % 1000u64
+    "$whole.${fmt_pad3(frac)}"
+}
+
+fn fmt_rate1(chunks: u64, ns: u64) -> str {
+    if ns == 0u64 {
+        return "0.0"
+    }
+    let tenths_f = (chunks.to_f64() * 10_000_000_000.0) / ns.to_f64()
+    let tenths = tenths_f.to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "$whole.$frac"
+}
+
+// ---------------------------------------------------------------------------
+// Fast deterministic chunk-local sky + block light initialization
+// (zero cross-chunk race conditions; 100% bit-identical 1t == Nt)
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn set_nibble_layer(
+    mut layers: Vec<Option<Vec<u8>>>,
+    light_sec: u64,
+    lx: u64,
+    ly: u64,
+    lz: u64,
+    val: u8,
+) {
+    let v = val & 0x0Fu8
+    if v == 0u8 {
+        return
+    }
+    let byte_idx = ((ly & 15u64) << 7) | ((lz & 15u64) << 3) | ((lx & 15u64) >> 1)
+    let shift: u8 = ((lx & 1u64) << 2).to_u8()
+    let slot = layers.items.slice_mut(light_sec, light_sec + 1u64)
+    let prev = std.mem.replace(mut slot[0], Option.None)
+    match prev {
+        .Some(arr) => {
+            let cur = arr[byte_idx]
+            let mask: u8 = 0x0Fu8 << shift
+            arr[byte_idx] = (cur & (mask ^ 0xFFu8)) | (v << shift)
+            slot[0] = Option.Some(move arr)
+        },
+        .None => {
+            let arr = xb_world_core.new_light_layer(0u8)
+            arr[byte_idx] = v << shift
+            slot[0] = Option.Some(move arr)
+        },
+    }
+}
+
+priv fn fill_sky_col_15(
+    mut layers: Vec<Option<Vec<u8>>>,
+    light_sec: u64,
+    lx: u64,
+    lz: u64,
+    ly_start: u64,
+) {
+    let base = ((lz & 15u64) << 3) | ((lx & 15u64) >> 1)
+    let shift: u8 = ((lx & 1u64) << 2).to_u8()
+    let fill_bits: u8 = 0x0Fu8 << shift
+    let keep_mask: u8 = (0x0Fu8 << shift) ^ 0xFFu8
+    let slot = layers.items.slice_mut(light_sec, light_sec + 1u64)
+    let prev = std.mem.replace(mut slot[0], Option.None)
+    let arr = match prev {
+        .Some(a) => a,
+        .None => xb_world_core.new_light_layer(0u8),
+    }
+    let b = base + ly_start * 128u64
+    for _ in ly_start..16u64 {
+        arr[b] = (arr[b] & keep_mask) | fill_bits
+        b += 128u64
+    }
+    slot[0] = Option.Some(move arr)
+}
+
+/// Initializes sky & emissive block light for one chunk column using `opacity`.
+/// Pure per-chunk computation guarantees zero contention and exact `1t == Nt` parity.
+pub fn init_chunk_light_local(
+    chunk: xb_world_core.ChunkColumn,
+    opacity: xb_light.LightOpacityTable,
+    has_skylight: bool,
+) -> xb_world_core.ChunkLightData {
+    let sections = chunk.sections.len()
+    let light_secs = sections + 2u64
+    let data = xb_world_core.ChunkLightData.empty(light_secs)
+
+    if has_skylight {
+        data.sky[sections + 1u64] = Option.Some(xb_world_core.new_light_layer(0xFFu8))
+        let top_active_p1 = loop (si_p1: u64 = sections) {
+            if si_p1 == 0u64 { break 0u64 }
+            if !chunk.sections[si_p1 - 1u64].has_only_air() {
+                break si_p1
+            }
+            continue(si_p1 - 1u64)
+        }
+        for si in top_active_p1..sections {
+            data.sky[si + 1u64] = Option.Some(xb_world_core.new_light_layer(0xFFu8))
+        }
+        if top_active_p1 > 0u64 {
+            for lz in 0..16u64 {
+                for lx in 0..16u64 {
+                    let level: u8 = 15u8
+                    let shift: u8 = ((lx & 1u64) << 2).to_u8()
+                    let keep_mask: u8 = (0x0Fu8 << shift) ^ 0xFFu8
+                    let col_base = ((lz & 15u64) << 3) | ((lx & 15u64) >> 1)
+                    loop (si_p1: u64 = top_active_p1) {
+                        if si_p1 == 0u64 || level == 0u8 { break }
+                        let si = si_p1 - 1u64
+                        let lsec = si + 1u64
+                        if chunk.sections[si].has_only_air() && level == 15u8 {
+                            fill_sky_col_15(mut data.sky, lsec, lx, lz, 0u64)
+                            continue(si)
+                        }
+                        let slot = data.sky.items.slice_mut(lsec, lsec + 1u64)
+                        let arr_opt = std.mem.replace(mut slot[0], Option.None)
+                        let had_arr = arr_opt.is_some()
+                        let wrote_any = false
+                        let arr = match arr_opt {
+                            .Some(a) => a,
+                            .None => xb_world_core.new_light_layer(0u8),
+                        }
+                        loop (ly_p1: u64 = 16u64) {
+                            if ly_p1 == 0u64 || level == 0u8 { break }
+                            let ly = ly_p1 - 1u64
+                            let st = chunk.sections[si].get_block(lx, ly, lz)
+                            let raw = opacity.raw(st)
+                            if level == 15u8 && xb_light.opacity_is_direct_sky_pass(raw) {
+                                let bi = (ly << 7) | col_base
+                                arr[bi] = (arr[bi] & keep_mask) | (15u8 << shift)
+                                wrote_any = true
+                            } else {
+                                let att = xb_light.light_attenuation(xb_light.opacity_damp(raw))
+                                if level <= att {
+                                    level = 0u8
+                                    break
+                                }
+                                level -= att
+                                let bi = (ly << 7) | col_base
+                                arr[bi] = (arr[bi] & keep_mask) | (level << shift)
+                                wrote_any = true
+                            }
+                            continue(ly)
+                        }
+                        if had_arr || wrote_any {
+                            slot[0] = Option.Some(move arr)
+                        }
+                        continue(si)
+                    }
+                }
+            }
+        }
+    }
+
+    for si in 0..sections {
+        if chunk.sections[si].has_only_air() {
+            continue
+        }
+        // Palette fast-skip: skip scanning all 4,096 blocks when no state in the section emits light.
+        let has_emit = match chunk.sections[si].blocks {
+            .SingleValue { state } => opacity.emission(state) > 0u8,
+            .Indirect { palette, .. } => {
+                for pi in 0..palette.len() {
+                    if opacity.emission(palette[pi]) > 0u8 {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            },
+            .Direct { .. } => true,
+        }
+        if !has_emit {
+            continue
+        }
+        let lsec = si + 1u64
+        for ly in 0..16u64 {
+            for lz in 0..16u64 {
+                for lx in 0..16u64 {
+                    let st = chunk.sections[si].get_block(lx, ly, lz)
+                    if st != 0u32 {
+                        let em = opacity.emission(st)
+                        if em > 0u8 {
+                            set_nibble_layer(mut data.block, lsec, lx, ly, lz, em)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    data
+}
+
+// ---------------------------------------------------------------------------
+// Flat profile chunk generator (classic bedrock + 2 dirt + grass_block)
+// ---------------------------------------------------------------------------
+
+priv fn pregen_rect_flat(
+    dim: xb_worldgen.DimensionKind,
+    blocks: xb_worldgen.WorldgenBlocks,
+    rect: xb_worldgen.PregenRect,
+) -> Vec<Option<xb_world_core.ChunkColumn>> {
+    let w = rect.width().to_u64()
+    let h = rect.height().to_u64()
+    let n = w * h
+    let slots: Vec<Option<xb_world_core.ChunkColumn>> = Vec.with_capacity(n)
+    let min_y = dim.min_y()
+    let sec_count = dim.section_count()
+    let biome_id = dim.default_biome_id()
+    let bedrock = blocks.bedrock
+    let dirt = blocks.dirt
+    let grass = blocks.grass_block
+    for idx in 0..n {
+        let cx = rect.x0 + (idx % w).to_i32()
+        let cz = rect.z0 + (idx / w).to_i32()
+        let ch = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(cx, cz), min_y, sec_count, biome_id)
+        if sec_count > 0u64 {
+            for lz in 0..16u64 {
+                for lx in 0..16u64 {
+                    let _ = ch.sections[0].set_block(lx, 0u64, lz, bedrock)
+                    let _ = ch.sections[0].set_block(lx, 1u64, lz, dirt)
+                    let _ = ch.sections[0].set_block(lx, 2u64, lz, dirt)
+                    let _ = ch.sections[0].set_block(lx, 3u64, lz, grass)
+                }
+            }
+        }
+        let _ = xb_worldgen.compute_surface_and_heightmaps(mut ch, blocks)
+        slots.push(Option.Some(move ch))
+    }
+    slots
+}
+
+// ---------------------------------------------------------------------------
+// Manifest writers
+// ---------------------------------------------------------------------------
+
+fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { xb_anvil.AnvilError } {
+    let data = std.bytes.of_str(content)
+    xb_anvil.atomic_write_file(path, move data)?
+}
+
+fn write_manifests(
+    out_dir: str,
+    seed: i64,
+    wg_cfg: xb_worldgen.WorldgenConfig,
+    radius: i32,
+    gen_half: i32,
+    total_chunks: u64,
+    cells: u64,
+    ts: ManifestTimings,
+) needs { std.sys.Fs } fails { xb_anvil.AnvilError } {
+    let prof_str = wg_cfg.profile.as_str()
+    let salted_str = if wg_cfg.is_salted() { "true" } else { "false" }
+    let gen_id = wg_cfg.profile.generator_id()
+    let wg_json = "{\"profile\":\"$prof_str\",\"salted\":$salted_str,\"public_seed\":$seed}\n"
+    write_text_file(std.path.join(out_dir, "beichen_worldgen.json"), wg_json)?
+
+    let bank_json = "{\n  \"tool\": \"apps/xb_pregen/main.blood\",\n  \"game_version\": \"26.4.1\",\n  \"data_version\": 5141,\n  \"seed\": $seed,\n  \"worldgen_profile\": \"$prof_str\",\n  \"generator_id\": \"$gen_id\",\n  \"salted\": $salted_str,\n  \"pregen_radius_blocks\": $radius,\n  \"view_margin_chunks\": $VIEW_MARGIN_CHUNKS,\n  \"gen_half_blocks\": $gen_half,\n  \"cells\": $cells,\n  \"chunks\": $total_chunks,\n  \"timing_s\": {\"gen\": ${ts.gen_s}, \"light\": ${ts.light_s}, \"save\": ${ts.save_s}, \"total\": ${ts.total_s}}\n}\n"
+    write_text_file(std.path.join(out_dir, "arena_bank.json"), bank_json)?
+}
+
+// ---------------------------------------------------------------------------
+// Structure placement helper (runtime .nbt templates via std.sys.Fs)
+// ---------------------------------------------------------------------------
+
+priv struct ChunkStructuresMeta {
+    starts_ids: Vec<str>,
+    refs_ids: Vec<str>,
+    refs_packed: Vec<Vec<i64>>,
+}
+
+priv fn apply_vanilla_structures_to_rect(
+    mut vdata: xb_worldgen.VanillaPipelineData,
+    seed: i64,
+    dim: xb_worldgen.DimensionKind,
+    rect: xb_worldgen.PregenRect,
+    mut chunk_slots: Vec<Option<xb_world_core.ChunkColumn>>,
+    threads: u64,
+) -> Vec<Option<ChunkStructuresMeta>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let n = chunk_slots.len()
+    let metas: Vec<Option<ChunkStructuresMeta>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        metas.push(Option.None)
+    }
+    let padded = rect.grow(8)
+    let dim_bit: u8 = match dim {
+        .Overworld => 1u8,
+        .Nether => 2u8,
+        .TheEnd => 4u8,
+    }
+    let all_starts: Vec<xb_worldgen.StructureStart264> = Vec.new()
+    let raw_hits = vdata.structure_state.collect_starts_in_bounds(padded.x0, padded.z0, padded.x1, padded.z1)
+    let hit_coords: Vec<(i32, i32)> = Vec.new()
+    for rhi in 0..raw_hits.len() {
+        let (hcx, hcz, hsi) = raw_hits[rhi]
+        if (vdata.structure_state.fast_sets[hsi].dim_mask & dim_bit) == 0u8 {
+            continue
+        }
+        let hlen = hit_coords.len()
+        if hlen > 0u64 && hit_coords[hlen - 1u64].0 == hcx && hit_coords[hlen - 1u64].1 == hcz {
+            continue
+        }
+        hit_coords.push((hcx, hcz))
+    }
+    if hit_coords.is_empty() {
+        return metas
+    }
+    let hc_len = hit_coords.len()
+    let rs = vdata.rs
+    let prelim_cache = xb_worldgen_noise.DfEvalCache264.new(512)
+    let probe_cache: Vec<(i32, u32)> = if threads <= 1u64 || hc_len < 8u64 {
+        let local_bsrc = vdata.biome_source.clone()
+        let out: Vec<(i32, u32)> = Vec.with_capacity(hc_len)
+        for hi in 0..hc_len {
+            let (cx, cz) = hit_coords[hi]
+            let px = (cx << 4) + 8
+            let pz = (cz << 4) + 8
+            let py = rs.preliminary_surface_level_cached(px, pz, mut prelim_cache)
+            let bid = if local_bsrc.is_end {
+                xb_worldgen.biome_id_from_name(local_bsrc.get_noise_biome_name(px >> 2, py >> 2, pz >> 2, rs))
+            } else {
+                let target = rs.sample_climate_quarts_cached(px >> 2, py >> 2, pz >> 2, mut prelim_cache)
+                xb_worldgen.biome_id_from_name(local_bsrc.get_noise_biome_name_target(target))
+            }
+            out.push((py, bid))
+        }
+        out
+    } else {
+        let conc = if threads < hc_len { threads } else { hc_len }
+        let rs_arc = std.sync.Shared.new(vdata.rs.clone())
+        let bsrc_arc = std.sync.Shared.new(vdata.biome_source.clone())
+        let hc_arc = std.sync.Shared.new(hit_coords.clone())
+        let w_out = std.tasks.for_n_bounded(conc, conc) { wi =>
+            let base = hc_len / conc
+            let rem = hc_len % conc
+            let s_i = wi * base + (if wi < rem { wi } else { rem })
+            let l_i = base + (if wi < rem { 1u64 } else { 0u64 })
+            let e_i = s_i + l_i
+            let local_bsrc = std.sync.Shared.with(bsrc_arc) { bs => bs.clone() }
+            let local_cache = xb_worldgen_noise.DfEvalCache264.new(512)
+            let chunk_out: Vec<(u64, i32, u32)> = Vec.with_capacity(l_i)
+            std.sync.Shared.with(rs_arc) { srs =>
+                std.sync.Shared.with(hc_arc) { shc =>
+                    for hi in s_i..e_i {
+                        let (cx, cz) = shc[hi]
+                        let px = (cx << 4) + 8
+                        let pz = (cz << 4) + 8
+                        let py = srs.preliminary_surface_level_cached(px, pz, mut local_cache)
+                        let bid = if local_bsrc.is_end {
+                            xb_worldgen.biome_id_from_name(local_bsrc.get_noise_biome_name(px >> 2, py >> 2, pz >> 2, srs))
+                        } else {
+                            let target = srs.sample_climate_quarts_cached(px >> 2, py >> 2, pz >> 2, mut local_cache)
+                            xb_worldgen.biome_id_from_name(local_bsrc.get_noise_biome_name_target(target))
+                        }
+                        chunk_out.push((hi, py, bid))
+                    }
+                }
+            }
+            chunk_out
+        }
+        std.sync.Shared.release(move rs_arc)
+        std.sync.Shared.release(move bsrc_arc)
+        std.sync.Shared.release(move hc_arc)
+        let flat: Vec<(i32, u32)> = Vec.with_capacity(hc_len)
+        for _ in 0..hc_len {
+            flat.push((0, 0u32))
+        }
+        for part in move w_out {
+            for (hi, py, bid) in move part {
+                flat[hi] = (py, bid)
+            }
+        }
+        flat
+    }
+    let fallback_bsrc = vdata.biome_source.clone()
+    let biome_cache = xb_worldgen_noise.DfEvalCache264.new(512)
+    for hi in 0..hc_len {
+        let (cx, cz) = hit_coords[hi]
+        let (probe_y, probe_bid) = probe_cache[hi]
+        let px = (cx << 4) + 8
+        let pz = (cz << 4) + 8
+        let cs = xb_worldgen.generate_chunk_structure_starts(
+            mut vdata.structure_pack,
+            vdata.structure_state,
+            vdata.resolver,
+            seed,
+            dim,
+            cx,
+            cz,
+            { bx, bz =>
+                if bx == px && bz == pz {
+                    probe_y
+                } else {
+                    rs.preliminary_surface_level_cached(bx, bz, mut prelim_cache)
+                }
+            },
+            { bx, by, bz =>
+                if bx == px && by == probe_y && bz == pz {
+                    probe_bid
+                } else {
+                    if fallback_bsrc.is_end {
+                        xb_worldgen.biome_id_from_name(fallback_bsrc.get_noise_biome_name(bx >> 2, by >> 2, bz >> 2, rs))
+                    } else {
+                        let target = rs.sample_climate_quarts_cached(bx >> 2, by >> 2, bz >> 2, mut biome_cache)
+                        xb_worldgen.biome_id_from_name(fallback_bsrc.get_noise_biome_name_target(target))
+                    }
+                }
+            },
+        )
+        for st in move cs.starts {
+            all_starts.push(move st)
+        }
+    }
+    if all_starts.is_empty() {
+        return metas
+    }
+    // Invert loop: mark only chunks that overlap a valid structure start bbox
+    // (avoids cloning StructureStart264 + allocating Map.new() for all n non-hit chunks).
+    let w = rect.width().to_u64()
+    let x0 = rect.x0
+    let z0 = rect.z0
+    let x1 = rect.x1
+    let z1 = rect.z1
+    let chunk_hit: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        chunk_hit.push(false)
+    }
+    let any_chunk_hit = false
+    for si in 0..all_starts.len() {
+        if all_starts[si].pieces.len() == 0u64 {
+            continue
+        }
+        let ocx = all_starts[si].origin_cx
+        let ocz = all_starts[si].origin_cz
+        if ocx >= x0 && ocx <= x1 && ocz >= z0 && ocz <= z1 {
+            let oi = ((ocz - z0).to_u64()) * w + ((ocx - x0).to_u64())
+            if oi < n {
+                chunk_hit[oi] = true
+                any_chunk_hit = true
+            }
+        }
+        let bx0 = all_starts[si].bbox.min_x >> 4
+        let bx1 = all_starts[si].bbox.max_x >> 4
+        let bz0 = all_starts[si].bbox.min_z >> 4
+        let bz1 = all_starts[si].bbox.max_z >> 4
+        let cx0 = if bx0 > x0 { bx0 } else { x0 }
+        let cx1 = if bx1 < x1 { bx1 } else { x1 }
+        let cz0 = if bz0 > z0 { bz0 } else { z0 }
+        let cz1 = if bz1 < z1 { bz1 } else { z1 }
+        loop (cz: i32 = cz0) {
+            if cz > cz1 { break }
+            let row = ((cz - z0).to_u64()) * w
+            loop (cx: i32 = cx0) {
+                if cx > cx1 { break }
+                let idx = row + ((cx - x0).to_u64())
+                if idx < n {
+                    chunk_hit[idx] = true
+                    any_chunk_hit = true
+                }
+                continue(cx + 1)
+            }
+            continue(cz + 1)
+        }
+    }
+    if !any_chunk_hit {
+        return metas
+    }
+    for i in 0..n {
+        if !chunk_hit[i] {
+            continue
+        }
+        let s = chunk_slots.items.slice_mut(i, i + 1u64)
+        if std.mem.replace(mut s[0], Option.None) is .Some(ch) {
+            let cx = ch.pos.x
+            let cz = ch.pos.z
+            let min_bx = cx << 4
+            let min_bz = cz << 4
+            let max_bx = min_bx + 15
+            let max_bz = min_bz + 15
+            let starts_ids: Vec<str> = Vec.new()
+            let refs_map: Map<str, Vec<i64>> = Map.new()
+            let hits_any = false
+            for si in 0..all_starts.len() {
+                if all_starts[si].pieces.len() == 0u64 {
+                    continue
+                }
+                if all_starts[si].origin_cx == cx && all_starts[si].origin_cz == cz {
+                    starts_ids.push(all_starts[si].structure_id.clone())
+                }
+                if all_starts[si].bbox.intersects_xz(min_bx, min_bz, max_bx, max_bz) {
+                    hits_any = true
+                    let dx = all_starts[si].origin_cx - cx
+                    let dz = all_starts[si].origin_cz - cz
+                    if dx >= -8 && dx <= 8 && dz >= -8 && dz <= 8 {
+                        let key = xb_worldgen.pack_chunk_pos(all_starts[si].origin_cx, all_starts[si].origin_cz)
+                        match refs_map.remove(all_starts[si].structure_id) {
+                            .Some(list) => {
+                                if !list.contains(key) {
+                                    list.push(key)
+                                }
+                                refs_map.insert(all_starts[si].structure_id.clone(), move list)
+                            },
+                            .None => {
+                                let list: Vec<i64> = [key]
+                                refs_map.insert(all_starts[si].structure_id.clone(), move list)
+                            },
+                        }
+                    }
+                }
+            }
+            if hits_any {
+                let _ = xb_worldgen.place_chunk_structures(
+                    mut vdata.structure_pack,
+                    vdata.resolver.clone(),
+                    mut ch,
+                    all_starts,
+                    seed,
+                    vdata.blocks,
+                )
+            }
+            if !starts_ids.is_empty() || refs_map.len() > 0u64 {
+                let rkeys = refs_map.keys_view()
+                let refs_ids: Vec<str> = Vec.with_capacity(rkeys.len())
+                let refs_packed: Vec<Vec<i64>> = Vec.with_capacity(rkeys.len())
+                for ki in 0..rkeys.len() {
+                    let k = rkeys[ki].clone()
+                    if refs_map.get_cloned(k) is .Some(lst) {
+                        refs_ids.push(move k)
+                        refs_packed.push(move lst)
+                    }
+                }
+                metas[i] = Option.Some(ChunkStructuresMeta { starts_ids, refs_ids, refs_packed })
+            }
+            s[0] = Option.Some(move ch)
+        }
+    }
+    metas
+}
+
+// ---------------------------------------------------------------------------
+// Fast Streaming Binary NBT Chunk Encoder (zero NbtCompound/Map allocations)
+// ---------------------------------------------------------------------------
+
+priv const FNBT_END: u8 = 0u8
+priv const FNBT_BYTE: u8 = 1u8
+priv const FNBT_INT: u8 = 3u8
+priv const FNBT_LONG: u8 = 4u8
+priv const FNBT_BYTE_ARRAY: u8 = 7u8
+priv const FNBT_STRING: u8 = 8u8
+priv const FNBT_LIST: u8 = 9u8
+priv const FNBT_COMPOUND: u8 = 10u8
+priv const FNBT_LONG_ARRAY: u8 = 12u8
+
+priv const FHM_WORLD_SURFACE: u8 = 1u8
+priv const FHM_OCEAN_FLOOR: u8 = 2u8
+priv const FHM_MOTION_BLOCKING: u8 = 4u8
+priv const FHM_NO_LEAVES: u8 = 8u8
+priv const FHM_ALL: u8 = 15u8
+priv const FLIGHT_ROW_BYTES: u64 = 128u64
+
+priv struct FastNbtTable {
+    state_count: u64,
+    state_is_str: Vec<bool>,
+    state_bytes: Vec<u8>,
+    state_offs: Vec<u32>,
+    state_lens: Vec<u32>,
+    hm_flags: Vec<u8>,
+    biome_bytes: Vec<u8>,
+    biome_offs: Vec<u32>,
+    biome_lens: Vec<u32>,
+}
+
+priv fn fnbt_push_str_payload(mut buf: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    buf.push_u16_be(n.to_u16())
+    buf.push_str(s)
+}
+
+priv fn fnbt_push_header(mut buf: std.bytes.Bytes, tag_id: u8, name: str) {
+    buf.push_byte(tag_id)
+    fnbt_push_str_payload(mut buf, name)
+}
+
+priv fn fnbt_push_long_array(mut buf: std.bytes.Bytes, name: str, words: [u64]) {
+    fnbt_push_header(mut buf, FNBT_LONG_ARRAY, name)
+    buf.push_u32_be(words.len().to_u32())
+    for i in 0..words.len() {
+        buf.push_u64_be(words[i])
+    }
+}
+
+priv fn fnbt_push_i64_array(mut buf: std.bytes.Bytes, name: str, words: [i64]) {
+    fnbt_push_header(mut buf, FNBT_LONG_ARRAY, name)
+    buf.push_u32_be(words.len().to_u32())
+    for i in 0..words.len() {
+        buf.push_u64_be(words[i].cast_unsigned())
+    }
+}
+
+priv fn fnbt_push_byte_array(mut buf: std.bytes.Bytes, name: str, data: [u8]) {
+    fnbt_push_header(mut buf, FNBT_BYTE_ARRAY, name)
+    buf.push_u32_be(data.len().to_u32())
+    buf.push_bytes(data)
+}
+
+priv fn fnbt_fallback_state_name(state_id: u32) -> str {
+    if state_id == 0u32 { "minecraft:air" }
+    else if state_id == 1u32 { "minecraft:bedrock" }
+    else if state_id == 2u32 { "minecraft:stone" }
+    else if state_id == 9u32 { "minecraft:grass_block" }
+    else if state_id == 10u32 { "minecraft:dirt" }
+    else if state_id == 50u32 { "minecraft:torch" }
+    else if state_id == 89u32 { "minecraft:glowstone" }
+    else { "xbeichen:state_$state_id" }
+}
+
+priv fn fnbt_heightmap_flags(state_id: u32, reg: xb_data.BlockRegistry) -> u8 {
+    let .Some(st) = reg.state_by_id(state_id) else { return FHM_WORLD_SURFACE }
+    if st.is_air {
+        return 0u8
+    }
+    let flags = FHM_WORLD_SURFACE
+    let name = match reg.block_by_id(st.block_id) {
+        .Some(blk) => blk.name.clone(),
+        .None => "",
+    }
+    let has_fluid = st.liquid
+        || name == "minecraft:seagrass"
+        || name == "minecraft:tall_seagrass"
+        || name == "minecraft:kelp"
+        || name == "minecraft:kelp_plant"
+        || name == "minecraft:bubble_column"
+    if !has_fluid && !st.blocks_motion {
+        if reg.state_props(state_id) is .Some(props) {
+            for i in 0..props.len() {
+                if props[i].0 == "waterlogged" && props[i].1 == "true" {
+                    has_fluid = true
+                }
+            }
+        }
+    }
+    if st.blocks_motion {
+        flags = flags | FHM_OCEAN_FLOOR
+    }
+    if st.blocks_motion || has_fluid {
+        flags = flags | FHM_MOTION_BLOCKING
+        if !name.ends_with("_leaves") {
+            flags = flags | FHM_NO_LEAVES
+        }
+    }
+    flags
+}
+
+priv fn build_fast_nbt_table(
+    reg_opt: Option<view xb_data.BlockRegistry>,
+    biome_names: [str],
+) -> FastNbtTable {
+    let state_bytes: Vec<u8> = Vec.new()
+    let state_offs: Vec<u32> = Vec.new()
+    let state_lens: Vec<u32> = Vec.new()
+    let state_is_str: Vec<bool> = Vec.new()
+    let hm_flags: Vec<u8> = Vec.new()
+    let scount: u64 = 0u64
+
+    if reg_opt is .Some(reg) {
+        scount = reg.state_count()
+        state_offs.reserve(scount)
+        state_lens.reserve(scount)
+        state_is_str.reserve(scount)
+        hm_flags.reserve(scount)
+        let tmp = std.bytes.Bytes.with_capacity(256)
+        for sid_u in 0..scount {
+            let sid = sid_u.to_u32()
+            hm_flags.push(fnbt_heightmap_flags(sid, reg))
+            tmp.clear()
+            let is_str = true
+            if reg.state_by_id(sid) is .Some(st) {
+                if reg.block_by_id(st.block_id) is .Some(blk) {
+                    if blk.default_state_id == sid {
+                        fnbt_push_str_payload(mut tmp, blk.name)
+                    } else {
+                        is_str = false
+                        fnbt_push_header(mut tmp, FNBT_STRING, "id")
+                        fnbt_push_str_payload(mut tmp, blk.name)
+                        fnbt_push_header(mut tmp, FNBT_COMPOUND, "properties")
+                        if reg.state_props(sid) is .Some(props) {
+                            for pi in 0..props.len() {
+                                let (k, v) = props[pi]
+                                fnbt_push_header(mut tmp, FNBT_STRING, k)
+                                fnbt_push_str_payload(mut tmp, v)
+                            }
+                        }
+                        tmp.push_byte(FNBT_END)
+                        tmp.push_byte(FNBT_END)
+                    }
+                } else {
+                    fnbt_push_str_payload(mut tmp, fnbt_fallback_state_name(sid))
+                }
+            } else {
+                fnbt_push_str_payload(mut tmp, fnbt_fallback_state_name(sid))
+            }
+            let off = state_bytes.len().to_u32()
+            let tv = tmp.view_of()
+            let len = tv.len().to_u32()
+            for bi in 0..tv.len() {
+                state_bytes.push(tv[bi])
+            }
+            state_is_str.push(is_str)
+            state_offs.push(off)
+            state_lens.push(len)
+        }
+    }
+
+    let biome_bytes: Vec<u8> = Vec.new()
+    let biome_offs: Vec<u32> = Vec.with_capacity(biome_names.len())
+    let biome_lens: Vec<u32> = Vec.with_capacity(biome_names.len())
+    let btmp = std.bytes.Bytes.with_capacity(64)
+    for bi in 0..biome_names.len() {
+        btmp.clear()
+        fnbt_push_str_payload(mut btmp, biome_names[bi])
+        let off = biome_bytes.len().to_u32()
+        let bv = btmp.view_of()
+        for j in 0..bv.len() {
+            biome_bytes.push(bv[j])
+        }
+        biome_offs.push(off)
+        biome_lens.push(bv.len().to_u32())
+    }
+
+    FastNbtTable {
+        state_count: scount,
+        state_is_str,
+        state_bytes,
+        state_offs,
+        state_lens,
+        hm_flags,
+        biome_bytes,
+        biome_offs,
+        biome_lens,
+    }
+}
+
+priv struct FastEncodeScratch {
+    raw: std.bytes.Bytes,
+    compress: std.compress.deflate.CompressScratch,
+    unique: Vec<u32>,
+    indices: Vec<u32>,
+    packed: Vec<u64>,
+    sid_stamp: Vec<u32>,
+    sid_pid: Vec<u32>,
+    bid_stamp: Vec<u32>,
+    bid_pid: Vec<u32>,
+    stamp: u32,
+    sky_row: Vec<u8>,
+    keep_sky: Vec<bool>,
+    near_sky: Vec<bool>,
+    hm_surface: xb_world_core.Heightmap,
+    hm_floor: xb_world_core.Heightmap,
+    hm_motion: xb_world_core.Heightmap,
+    hm_no_leaves: xb_world_core.Heightmap,
+}
+
+priv fn FastEncodeScratch.new(state_count: u64, biome_count: u64) -> FastEncodeScratch {
+    let sc = state_count
+    let bc = if biome_count < 256u64 { 256u64 } else { biome_count }
+    let sid_stamp: Vec<u32> = Vec.with_capacity(sc)
+    let sid_pid: Vec<u32> = Vec.with_capacity(sc)
+    for _ in 0..sc {
+        sid_stamp.push(0u32)
+        sid_pid.push(0u32)
+    }
+    let bid_stamp: Vec<u32> = Vec.with_capacity(bc)
+    let bid_pid: Vec<u32> = Vec.with_capacity(bc)
+    for _ in 0..bc {
+        bid_stamp.push(0u32)
+        bid_pid.push(0u32)
+    }
+    let indices: Vec<u32> = Vec.with_capacity(xb_world_core.BLOCK_SECTION_ENTRIES)
+    for _ in 0..xb_world_core.BLOCK_SECTION_ENTRIES {
+        indices.push(0u32)
+    }
+    let sky_row: Vec<u8> = Vec.with_capacity(FLIGHT_ROW_BYTES)
+    for _ in 0..FLIGHT_ROW_BYTES {
+        sky_row.push(0xFFu8)
+    }
+    FastEncodeScratch {
+        raw: std.bytes.Bytes.with_capacity(32768),
+        compress: std.compress.deflate.CompressScratch.new(),
+        unique: Vec.with_capacity(64),
+        indices,
+        packed: Vec.with_capacity(512),
+        sid_stamp,
+        sid_pid,
+        bid_stamp,
+        bid_pid,
+        stamp: 0u32,
+        sky_row,
+        keep_sky: Vec.with_capacity(32),
+        near_sky: Vec.with_capacity(32),
+        hm_surface: xb_world_core.Heightmap.overworld(0u32),
+        hm_floor: xb_world_core.Heightmap.overworld(0u32),
+        hm_motion: xb_world_core.Heightmap.overworld(0u32),
+        hm_no_leaves: xb_world_core.Heightmap.overworld(0u32),
+    }
+}
+
+priv fn fnbt_next_stamp(mut sc: FastEncodeScratch) -> u32 {
+    sc.stamp = sc.stamp + 1u32
+    if sc.stamp == 0u32 {
+        for s in mut sc.sid_stamp { s = 0u32 }
+        for b in mut sc.bid_stamp { b = 0u32 }
+        sc.stamp = 1u32
+    }
+    sc.stamp
+}
+
+priv fn fnbt_is_all_zero(layer: [u8]) -> bool {
+    for i in 0..layer.len() {
+        if layer[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fnbt_layer_repeats_row(layer: [u8], row: [u8]) -> bool {
+    for i in 0..layer.len() {
+        if layer[i] != row[i % FLIGHT_ROW_BYTES] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fnbt_compute_keep_sky(
+    light: xb_world_core.ChunkLightData,
+    chunk: xb_world_core.ChunkColumn,
+    mut sc: FastEncodeScratch,
+) {
+    let n = light.sky.len()
+    sc.keep_sky.clear()
+    sc.near_sky.clear()
+    let seen = false
+    for i in 0..n {
+        sc.keep_sky.push(false)
+        sc.near_sky.push(false)
+        if light.sky[i].is_some() {
+            seen = true
+        }
+    }
+    if !seen {
+        return
+    }
+    for si in 0..chunk.sections.len() {
+        if si + 2u64 < n && !chunk.sections[si].has_only_air() {
+            sc.near_sky[si] = true
+            sc.near_sky[si + 1u64] = true
+            sc.near_sky[si + 2u64] = true
+        }
+    }
+    for b in 0..FLIGHT_ROW_BYTES {
+        sc.sky_row[b] = 0xFFu8
+    }
+    loop (left: u64 = n) {
+        if left == 0u64 { break }
+        let i = left - 1u64
+        if light.sky[i] is .Some(arr) {
+            if arr.len() == xb_world_core.LIGHT_LAYER_BYTES {
+                let layer = arr.view_of()
+                let dark = fnbt_is_all_zero(layer)
+                let derived = fnbt_layer_repeats_row(layer, sc.sky_row.view_of())
+                sc.keep_sky[i] = !derived || (!dark && sc.near_sky[i])
+                for b in 0..FLIGHT_ROW_BYTES {
+                    sc.sky_row[b] = layer[b]
+                }
+                continue(i)
+            }
+        }
+        sc.keep_sky[i] = !fnbt_is_all_zero(sc.sky_row.view_of())
+        for b in 0..FLIGHT_ROW_BYTES {
+            sc.sky_row[b] = 0u8
+        }
+        continue(i)
+    }
+}
+
+priv fn fnbt_write_state_entry_raw(
+    sid: u32,
+    tbl: FastNbtTable,
+    wrap_hetero: bool,
+    mut buf: std.bytes.Bytes,
+) {
+    let su = sid.to_u64()
+    if su < tbl.state_count {
+        let is_str = tbl.state_is_str[su]
+        let off = tbl.state_offs[su].to_u64()
+        let len = tbl.state_lens[su].to_u64()
+        if wrap_hetero && is_str {
+            buf.push_byte(FNBT_STRING)
+            buf.push_u16_be(0u16)
+            buf.push_bytes(tbl.state_bytes.view_of()[off..off + len])
+            buf.push_byte(FNBT_END)
+        } else {
+            buf.push_bytes(tbl.state_bytes.view_of()[off..off + len])
+        }
+    } else {
+        let s = fnbt_fallback_state_name(sid)
+        if wrap_hetero {
+            buf.push_byte(FNBT_STRING)
+            buf.push_u16_be(0u16)
+            fnbt_push_str_payload(mut buf, s)
+            buf.push_byte(FNBT_END)
+        } else {
+            fnbt_push_str_payload(mut buf, s)
+        }
+    }
+}
+
+priv fn fnbt_write_block_states(
+    blocks_pal: xb_world_core.BlockPalette,
+    tbl: FastNbtTable,
+    mut sc: FastEncodeScratch,
+) {
+    fnbt_push_header(mut sc.raw, FNBT_COMPOUND, "block_states")
+    match blocks_pal {
+        .SingleValue { state } => {
+            let su = state.to_u64()
+            let is_str = if su < tbl.state_count { tbl.state_is_str[su] } else { true }
+            fnbt_push_header(mut sc.raw, FNBT_LIST, "palette")
+            sc.raw.push_byte(if is_str { FNBT_STRING } else { FNBT_COMPOUND })
+            sc.raw.push_u32_be(1u32)
+            fnbt_write_state_entry_raw(state, tbl, false, mut sc.raw)
+            sc.raw.push_byte(FNBT_END)
+        },
+        _ => {
+            let gen = fnbt_next_stamp(mut sc)
+            sc.unique.clear()
+            let fallback: Option<Map<u32, u32>> = .None
+            for i in 0..xb_world_core.BLOCK_SECTION_ENTRIES {
+                let sid = blocks_pal.get_at(i)
+                let su = sid.to_u64()
+                let pid: u32 = if su < sc.sid_stamp.len() {
+                    if sc.sid_stamp[su] == gen {
+                        sc.sid_pid[su]
+                    } else {
+                        let idx = sc.unique.len().to_u32()
+                        sc.unique.push(sid)
+                        sc.sid_stamp[su] = gen
+                        sc.sid_pid[su] = idx
+                        idx
+                    }
+                } else {
+                    let m = match std.mem.replace(mut fallback, .None) {
+                        .Some(existing) => existing,
+                        .None => Map.new(),
+                    }
+                    let idx: u32 = match m.lookup(sid) {
+                        .Some(found) => found,
+                        .None => {
+                            let new_idx = sc.unique.len().to_u32()
+                            sc.unique.push(sid)
+                            m.insert(sid, new_idx)
+                            new_idx
+                        },
+                    }
+                    fallback = .Some(move m)
+                    idx
+                }
+                sc.indices[i] = pid
+            }
+            let any_str = false
+            let any_comp = false
+            for i in 0..sc.unique.len() {
+                let su = sc.unique[i].to_u64()
+                let is_str = if su < tbl.state_count { tbl.state_is_str[su] } else { true }
+                if is_str { any_str = true } else { any_comp = true }
+            }
+            let hetero = any_str && any_comp
+            let elem_id: u8 = if any_comp { FNBT_COMPOUND } else { FNBT_STRING }
+            fnbt_push_header(mut sc.raw, FNBT_LIST, "palette")
+            sc.raw.push_byte(elem_id)
+            sc.raw.push_u32_be(sc.unique.len().to_u32())
+            for i in 0..sc.unique.len() {
+                fnbt_write_state_entry_raw(sc.unique[i], tbl, hetero, mut sc.raw)
+            }
+            if sc.unique.len() > 1u64 {
+                let raw_bits = xb_world_core.ceil_log2(sc.unique.len())
+                let bits = if raw_bits < 4u8 { 4u8 } else { raw_bits }
+                let words = xb_math.packed_u64_len(bits.to_u32(), xb_world_core.BLOCK_SECTION_ENTRIES)
+                sc.packed.clear()
+                for _ in 0..words {
+                    sc.packed.push(0u64)
+                }
+                let pmut = sc.packed.items.slice_mut(0, words)
+                let _ = xb_math.pack_u64_array(bits.to_u32(), sc.indices.view_of(), mut pmut)
+                fnbt_push_long_array(mut sc.raw, "data", sc.packed.view_of())
+            }
+            sc.raw.push_byte(FNBT_END)
+        },
+    }
+}
+
+priv fn fnbt_write_biome_entry(bid: u32, tbl: FastNbtTable, mut buf: std.bytes.Bytes) {
+    let idx = bid.to_u64()
+    if idx < tbl.biome_offs.len() {
+        let off = tbl.biome_offs[idx].to_u64()
+        let len = tbl.biome_lens[idx].to_u64()
+        buf.push_bytes(tbl.biome_bytes.view_of()[off..off + len])
+    } else if bid == 0u32 {
+        fnbt_push_str_payload(mut buf, xb_anvil.DEFAULT_BIOME_NAME)
+    } else {
+        fnbt_push_str_payload(mut buf, "xbeichen:biome_$bid")
+    }
+}
+
+priv fn fnbt_write_biomes(
+    biomes_pal: xb_world_core.BiomePalette,
+    tbl: FastNbtTable,
+    mut sc: FastEncodeScratch,
+) {
+    fnbt_push_header(mut sc.raw, FNBT_COMPOUND, "biomes")
+    match biomes_pal {
+        .SingleValue { biome } => {
+            fnbt_push_header(mut sc.raw, FNBT_LIST, "palette")
+            sc.raw.push_byte(FNBT_STRING)
+            sc.raw.push_u32_be(1u32)
+            fnbt_write_biome_entry(biome, tbl, mut sc.raw)
+            sc.raw.push_byte(FNBT_END)
+        },
+        _ => {
+            let gen = fnbt_next_stamp(mut sc)
+            sc.unique.clear()
+            let fallback: Option<Map<u32, u32>> = .None
+            for i in 0..xb_world_core.BIOME_WIRE_ENTRIES {
+                let bid = biomes_pal.get_cell(i)
+                let bu = bid.to_u64()
+                let pid: u32 = if bu < sc.bid_stamp.len() {
+                    if sc.bid_stamp[bu] == gen {
+                        sc.bid_pid[bu]
+                    } else {
+                        let idx = sc.unique.len().to_u32()
+                        sc.unique.push(bid)
+                        sc.bid_stamp[bu] = gen
+                        sc.bid_pid[bu] = idx
+                        idx
+                    }
+                } else {
+                    let m = match std.mem.replace(mut fallback, .None) {
+                        .Some(existing) => existing,
+                        .None => Map.new(),
+                    }
+                    let idx: u32 = match m.lookup(bid) {
+                        .Some(found) => found,
+                        .None => {
+                            let new_idx = sc.unique.len().to_u32()
+                            sc.unique.push(bid)
+                            m.insert(bid, new_idx)
+                            new_idx
+                        },
+                    }
+                    fallback = .Some(move m)
+                    idx
+                }
+                sc.indices[i] = pid
+            }
+            fnbt_push_header(mut sc.raw, FNBT_LIST, "palette")
+            sc.raw.push_byte(FNBT_STRING)
+            sc.raw.push_u32_be(sc.unique.len().to_u32())
+            for i in 0..sc.unique.len() {
+                fnbt_write_biome_entry(sc.unique[i], tbl, mut sc.raw)
+            }
+            if sc.unique.len() > 1u64 {
+                let raw_bits = xb_world_core.ceil_log2(sc.unique.len())
+                let bits = if raw_bits < 1u8 { 1u8 } else { raw_bits }
+                let words = xb_math.packed_u64_len(bits.to_u32(), xb_world_core.BIOME_WIRE_ENTRIES)
+                sc.packed.clear()
+                for _ in 0..words {
+                    sc.packed.push(0u64)
+                }
+                let pmut = sc.packed.items.slice_mut(0, words)
+                let _ = xb_math.pack_u64_array(bits.to_u32(), sc.indices.view_of(), mut pmut)
+                fnbt_push_long_array(mut sc.raw, "data", sc.packed.view_of())
+            }
+            sc.raw.push_byte(FNBT_END)
+        },
+    }
+}
+
+priv fn fnbt_write_section_light_if_any(
+    light: xb_world_core.ChunkLightData,
+    keep_sky: [bool],
+    si_light: u64,
+    mut buf: std.bytes.Bytes,
+) {
+    if si_light < keep_sky.len() && keep_sky[si_light] {
+        if light.sky[si_light] is .Some(arr) {
+            fnbt_push_byte_array(mut buf, "SkyLight", arr.view_of())
+        } else {
+            let zeros = xb_world_core.new_light_layer(0u8)
+            fnbt_push_byte_array(mut buf, "SkyLight", zeros.view_of())
+        }
+    }
+    if si_light < light.block.len() {
+        if light.block[si_light] is .Some(arr) {
+            if arr.len() == xb_world_core.LIGHT_LAYER_BYTES && !fnbt_is_all_zero(arr.view_of()) {
+                fnbt_push_byte_array(mut buf, "BlockLight", arr.view_of())
+            }
+        }
+    }
+}
+
+priv fn fnbt_section_has_light(
+    light: xb_world_core.ChunkLightData,
+    keep_sky: [bool],
+    si_light: u64,
+) -> bool {
+    if si_light < keep_sky.len() && keep_sky[si_light] {
+        return true
+    }
+    if si_light < light.block.len() {
+        if light.block[si_light] is .Some(arr) {
+            if arr.len() == xb_world_core.LIGHT_LAYER_BYTES && !fnbt_is_all_zero(arr.view_of()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn encode_chunk_fast_nbt(
+    chunk: xb_world_core.ChunkColumn,
+    light: xb_world_core.ChunkLightData,
+    struct_meta: Option<view ChunkStructuresMeta>,
+    tbl: FastNbtTable,
+    mut sc: FastEncodeScratch,
+) {
+    sc.raw.clear()
+    let min_section = chunk.min_y >> 4
+    let sections_len = chunk.sections.len()
+    let height = sections_len * 16u64
+
+    // Root compound with empty name "".
+    fnbt_push_header(mut sc.raw, FNBT_COMPOUND, "")
+    fnbt_push_header(mut sc.raw, FNBT_INT, "DataVersion")
+    sc.raw.push_u32_be(xb_anvil.MC_26_4_DATA_VERSION.cast_unsigned())
+    fnbt_push_header(mut sc.raw, FNBT_INT, "xPos")
+    sc.raw.push_u32_be(chunk.pos.x.cast_unsigned())
+    fnbt_push_header(mut sc.raw, FNBT_INT, "yPos")
+    sc.raw.push_u32_be(min_section.cast_unsigned())
+    fnbt_push_header(mut sc.raw, FNBT_INT, "zPos")
+    sc.raw.push_u32_be(chunk.pos.z.cast_unsigned())
+    fnbt_push_header(mut sc.raw, FNBT_STRING, "status")
+    fnbt_push_str_payload(mut sc.raw, xb_anvil.DEFAULT_CHUNK_STATUS)
+    fnbt_push_header(mut sc.raw, FNBT_BYTE, "isLightOn")
+    sc.raw.push_byte(1u8)
+    fnbt_push_header(mut sc.raw, FNBT_LONG, "LastUpdate")
+    sc.raw.push_u64_be(0u64)
+    fnbt_push_header(mut sc.raw, FNBT_LONG, "InhabitedTime")
+    sc.raw.push_u64_be(0u64)
+
+    // Heightmaps compound (single top-down pass using flat hm_flags table).
+    fnbt_push_header(mut sc.raw, FNBT_COMPOUND, "Heightmaps")
+    if tbl.state_count > 0u64 {
+        let req_bits = xb_world_core.ceil_log2(height + 1u64)
+        if sc.hm_surface.bits != req_bits {
+            sc.hm_surface = xb_world_core.Heightmap.new(chunk.world_surface.kind, chunk.min_y, height)
+            sc.hm_floor = xb_world_core.Heightmap.new(chunk.world_surface.kind, chunk.min_y, height)
+            sc.hm_motion = xb_world_core.Heightmap.new(chunk.world_surface.kind, chunk.min_y, height)
+            sc.hm_no_leaves = xb_world_core.Heightmap.new(chunk.world_surface.kind, chunk.min_y, height)
+        } else {
+            for wi in 0..sc.hm_surface.data.len() {
+                sc.hm_surface.data[wi] = 0u64
+                sc.hm_floor.data[wi] = 0u64
+                sc.hm_motion.data[wi] = 0u64
+                sc.hm_no_leaves.data[wi] = 0u64
+            }
+        }
+        for z in 0..16u64 {
+            for x in 0..16u64 {
+                let missing = FHM_ALL
+                loop (top: u64 = height) {
+                    if top == 0u64 || missing == 0u8 { break }
+                    let y = top - 1u64
+                    let si = y >> 4
+                    if chunk.sections[si].has_only_air() {
+                        continue(si * 16u64)
+                    }
+                    let state = chunk.sections[si].get_block(x, y & 15u64, z)
+                    let su = state.to_u64()
+                    let flags: u8 = if su < tbl.state_count { tbl.hm_flags[su] } else { FHM_WORLD_SURFACE }
+                    let hit = flags & missing
+                    if hit != 0u8 {
+                        let off = top.to_u32()
+                        if (hit & FHM_WORLD_SURFACE) != 0u8 { sc.hm_surface.set_offset(x, z, off) }
+                        if (hit & FHM_OCEAN_FLOOR) != 0u8 { sc.hm_floor.set_offset(x, z, off) }
+                        if (hit & FHM_MOTION_BLOCKING) != 0u8 { sc.hm_motion.set_offset(x, z, off) }
+                        if (hit & FHM_NO_LEAVES) != 0u8 { sc.hm_no_leaves.set_offset(x, z, off) }
+                        missing = missing ^ hit
+                    }
+                    continue(y)
+                }
+            }
+        }
+        fnbt_push_long_array(mut sc.raw, "WORLD_SURFACE", sc.hm_surface.data.view_of())
+        fnbt_push_long_array(mut sc.raw, "OCEAN_FLOOR", sc.hm_floor.data.view_of())
+        fnbt_push_long_array(mut sc.raw, "MOTION_BLOCKING", sc.hm_motion.data.view_of())
+        fnbt_push_long_array(mut sc.raw, "MOTION_BLOCKING_NO_LEAVES", sc.hm_no_leaves.data.view_of())
+    } else {
+        fnbt_push_long_array(mut sc.raw, "WORLD_SURFACE", chunk.world_surface.data.view_of())
+        fnbt_push_long_array(mut sc.raw, "MOTION_BLOCKING", chunk.motion_blocking.data.view_of())
+        fnbt_push_long_array(mut sc.raw, "MOTION_BLOCKING_NO_LEAVES", chunk.motion_blocking_no_leaves.data.view_of())
+    }
+    sc.raw.push_byte(FNBT_END)
+
+    // Sections list.
+    fnbt_compute_keep_sky(light, chunk, mut sc)
+    let has_below = fnbt_section_has_light(light, sc.keep_sky.view_of(), 0u64)
+    let has_above = fnbt_section_has_light(light, sc.keep_sky.view_of(), sections_len + 1u64)
+    let total_secs = sections_len + (if has_below { 1u64 } else { 0u64 }) + (if has_above { 1u64 } else { 0u64 })
+    fnbt_push_header(mut sc.raw, FNBT_LIST, "sections")
+    sc.raw.push_byte(FNBT_COMPOUND)
+    sc.raw.push_u32_be(total_secs.to_u32())
+
+    if has_below {
+        fnbt_push_header(mut sc.raw, FNBT_BYTE, "Y")
+        sc.raw.push_byte(((min_section - 1).cast_unsigned() & 0xFFu32).to_u8())
+        fnbt_write_section_light_if_any(light, sc.keep_sky.view_of(), 0u64, mut sc.raw)
+        sc.raw.push_byte(FNBT_END)
+    }
+    for si in 0..sections_len {
+        fnbt_push_header(mut sc.raw, FNBT_BYTE, "Y")
+        sc.raw.push_byte(((min_section + si.to_i32()).cast_unsigned() & 0xFFu32).to_u8())
+        fnbt_write_block_states(chunk.sections[si].blocks, tbl, mut sc)
+        fnbt_write_biomes(chunk.sections[si].biomes, tbl, mut sc)
+        fnbt_write_section_light_if_any(light, sc.keep_sky.view_of(), si + 1u64, mut sc.raw)
+        sc.raw.push_byte(FNBT_END)
+    }
+    if has_above {
+        fnbt_push_header(mut sc.raw, FNBT_BYTE, "Y")
+        sc.raw.push_byte(((min_section + sections_len.to_i32()).cast_unsigned() & 0xFFu32).to_u8())
+        fnbt_write_section_light_if_any(light, sc.keep_sky.view_of(), sections_len + 1u64, mut sc.raw)
+        sc.raw.push_byte(FNBT_END)
+    }
+
+    // Empty block_entities list.
+    fnbt_push_header(mut sc.raw, FNBT_LIST, "block_entities")
+    sc.raw.push_byte(FNBT_END)
+    sc.raw.push_u32_be(0u32)
+
+    // Structures compound (`starts` + `references`) when present.
+    if struct_meta is .Some(sm) {
+        fnbt_push_header(mut sc.raw, FNBT_COMPOUND, "structures")
+        fnbt_push_header(mut sc.raw, FNBT_COMPOUND, "starts")
+        for i in 0..sm.starts_ids.len() {
+            let sid = sm.starts_ids[i]
+            fnbt_push_header(mut sc.raw, FNBT_COMPOUND, sid)
+            fnbt_push_header(mut sc.raw, FNBT_STRING, "id")
+            fnbt_push_str_payload(mut sc.raw, sid)
+            fnbt_push_header(mut sc.raw, FNBT_INT, "ChunkX")
+            sc.raw.push_u32_be(chunk.pos.x.cast_unsigned())
+            fnbt_push_header(mut sc.raw, FNBT_INT, "ChunkZ")
+            sc.raw.push_u32_be(chunk.pos.z.cast_unsigned())
+            fnbt_push_header(mut sc.raw, FNBT_INT, "references")
+            sc.raw.push_u32_be(0u32)
+            fnbt_push_header(mut sc.raw, FNBT_LIST, "Children")
+            sc.raw.push_byte(FNBT_END)
+            sc.raw.push_u32_be(0u32)
+            sc.raw.push_byte(FNBT_END)
+        }
+        sc.raw.push_byte(FNBT_END)
+        fnbt_push_header(mut sc.raw, FNBT_COMPOUND, "references")
+        for i in 0..sm.refs_ids.len() {
+            fnbt_push_i64_array(mut sc.raw, sm.refs_ids[i], sm.refs_packed[i].view_of())
+        }
+        sc.raw.push_byte(FNBT_END)
+        sc.raw.push_byte(FNBT_END)
+    }
+
+    sc.raw.push_byte(FNBT_END)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy fused Light + Streaming NBT Encode + Zlib Compress + Parallel .mca Write
+// ---------------------------------------------------------------------------
+
+priv struct PreparedEntryItem {
+    rx: i32,
+    rz: i32,
+    light_ns: u64,
+    save_ns: u64,
+    entry: xb_anvil.PrecompressedRegionEntry,
+}
+
+priv struct RegionWriteBatch {
+    rx: i32,
+    rz: i32,
+    entries: Vec<xb_anvil.PrecompressedRegionEntry>,
+}
+
+priv fn take_opt<T: std.Storable>(mut slots: Vec<Option<T>>, idx: u64) -> Option<T> {
+    let s = slots.items.slice_mut(idx, idx + 1u64)
+    std.mem.replace(mut s[0], Option.None)
+}
+
+priv fn take_chunk_mtx(
+    mtx: view std.sync.Shared<std.sync.Mutex<Vec<Option<xb_world_core.ChunkColumn>>>>,
+    idx: u64,
+) -> Option<xb_world_core.ChunkColumn> {
+    std.sync.Shared.with_mutex(mtx) { mut slots =>
+        take_opt(mut slots, idx)
+    }
+}
+
+priv fn take_batch_mtx(
+    mtx: view std.sync.Shared<std.sync.Mutex<Vec<Option<RegionWriteBatch>>>>,
+    idx: u64,
+) -> Option<RegionWriteBatch> {
+    std.sync.Shared.with_mutex(mtx) { mut bs =>
+        take_opt(mut bs, idx)
+    }
+}
+
+/// Fuses per-chunk lighting, streaming binary NBT encoding, and zlib compression while
+/// each chunk is L2-cache-hot with ZERO `ChunkColumn.clone()`, `ChunkLightData.clone()`, or
+/// `NbtCompound`/`Map` allocations, reusing ONE `FastEncodeScratch` per worker thread.
+priv fn light_and_save_fused(
+    region_dir: str,
+    move chunk_slots: Vec<Option<xb_world_core.ChunkColumn>>,
+    move struct_metas: Vec<Option<ChunkStructuresMeta>>,
+    opacity_arc: view std.sync.Shared<xb_light.LightOpacityTable>,
+    fnbt_arc: view std.sync.Shared<FastNbtTable>,
+    has_skylight: bool,
+    options: xb_anvil.RegionOptions,
+    threads: u64,
+) -> (u64, u64, u64) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { xb_anvil.AnvilError } {
+    let n = chunk_slots.len()
+    if n == 0u64 {
+        return (0u64, 0u64, 0u64)
+    }
+
+    let t_phase = std.time.Timer.start()
+    let num_workers = if threads <= 1u64 || n <= 1u64 {
+        1u64
+    } else if threads < n {
+        threads
+    } else {
+        n
+    }
+    let ch_mtx = std.sync.Shared.new_mutex(move chunk_slots)
+    let sm_arc = std.sync.Shared.new(move struct_metas)
+    let (sc_init, bc_init) = std.sync.Shared.with(fnbt_arc) { tbl =>
+        (tbl.state_count, tbl.biome_offs.len())
+    }
+
+    let worker_batches: Vec<Result<Vec<PreparedEntryItem>, xb_anvil.AnvilError>> = if num_workers == 1u64 {
+        let scratch = FastEncodeScratch.new(sc_init, bc_init)
+        let out: Vec<PreparedEntryItem> = Vec.with_capacity(n)
+        let err_opt: Option<xb_anvil.AnvilError> = Option.None
+        for i in 0..n {
+            let ch_opt = take_chunk_mtx(ch_mtx, i)
+            if ch_opt is .Some(ch) {
+                let t_l = std.time.Timer.start()
+                let lt = std.sync.Shared.with(opacity_arc) { op =>
+                    init_chunk_light_local(ch, op, has_skylight)
+                }
+                let l_ns = t_l.elapsed_ns()
+                let t_s = std.time.Timer.start()
+                let (rx, rz) = xb_anvil.region_coords(ch.pos)
+                let pos = ch.pos
+                let res: Result<PreparedEntryItem, xb_anvil.AnvilError> = std.sync.Shared.with(fnbt_arc) { tbl =>
+                    std.sync.Shared.with(sm_arc) { sms =>
+                        if i < sms.len() {
+                            match sms[i] {
+                                .Some(sm) => encode_chunk_fast_nbt(ch, lt, .Some(sm), tbl, mut scratch),
+                                .None => encode_chunk_fast_nbt(ch, lt, .None, tbl, mut scratch),
+                            }
+                        } else {
+                            encode_chunk_fast_nbt(ch, lt, .None, tbl, mut scratch)
+                        }
+                        try {
+                            let payload = xb_anvil.compress_payload_with_scratch(scratch.raw.view_of(), options.default_codec, options.zlib_level, mut scratch.compress)?
+                            let s_ns = t_s.elapsed_ns()
+                            Result.Ok(PreparedEntryItem {
+                                rx,
+                                rz,
+                                light_ns: l_ns,
+                                save_ns: s_ns,
+                                entry: xb_anvil.PrecompressedRegionEntry.new(pos, move payload, DETERMINISTIC_TIMESTAMP, options.default_codec),
+                            })
+                        } catch {
+                            err => Result.Err(err),
+                        }
+                    }
+                }
+                match res {
+                    .Ok(it) => out.push(move it),
+                    .Err(err) => {
+                        err_opt = Option.Some(err)
+                        break
+                    },
+                }
+            }
+        }
+        let single: Vec<Result<Vec<PreparedEntryItem>, xb_anvil.AnvilError>> = Vec.with_capacity(1)
+        match err_opt {
+            .Some(err) => single.push(Result.Err(err)),
+            .None => single.push(Result.Ok(move out)),
+        }
+        single
+    } else {
+        std.tasks.for_n_bounded(num_workers, num_workers) { wi =>
+            let base = n / num_workers
+            let rem = n % num_workers
+            let start_i = wi * base + (if wi < rem { wi } else { rem })
+            let len_i = base + (if wi < rem { 1u64 } else { 0u64 })
+            let end_i = start_i + len_i
+            let scratch = FastEncodeScratch.new(sc_init, bc_init)
+            let out: Vec<PreparedEntryItem> = Vec.with_capacity(len_i)
+            let err_opt: Option<xb_anvil.AnvilError> = Option.None
+            for i in start_i..end_i {
+                let ch_opt = take_chunk_mtx(ch_mtx, i)
+                if ch_opt is .Some(ch) {
+                    let t_l = std.time.Timer.start()
+                    let lt = std.sync.Shared.with(opacity_arc) { op =>
+                        init_chunk_light_local(ch, op, has_skylight)
+                    }
+                    let l_ns = t_l.elapsed_ns()
+                    let t_s = std.time.Timer.start()
+                    let (rx, rz) = xb_anvil.region_coords(ch.pos)
+                    let pos = ch.pos
+                    let res: Result<PreparedEntryItem, xb_anvil.AnvilError> = std.sync.Shared.with(fnbt_arc) { tbl =>
+                        std.sync.Shared.with(sm_arc) { sms =>
+                            if i < sms.len() {
+                                match sms[i] {
+                                    .Some(sm) => encode_chunk_fast_nbt(ch, lt, .Some(sm), tbl, mut scratch),
+                                    .None => encode_chunk_fast_nbt(ch, lt, .None, tbl, mut scratch),
+                                }
+                            } else {
+                                encode_chunk_fast_nbt(ch, lt, .None, tbl, mut scratch)
+                            }
+                            try {
+                                let payload = xb_anvil.compress_payload_with_scratch(scratch.raw.view_of(), options.default_codec, options.zlib_level, mut scratch.compress)?
+                                let s_ns = t_s.elapsed_ns()
+                                Result.Ok(PreparedEntryItem {
+                                    rx,
+                                    rz,
+                                    light_ns: l_ns,
+                                    save_ns: s_ns,
+                                    entry: xb_anvil.PrecompressedRegionEntry.new(pos, move payload, DETERMINISTIC_TIMESTAMP, options.default_codec),
+                                })
+                            } catch {
+                                err => Result.Err(err),
+                            }
+                        }
+                    }
+                    match res {
+                        .Ok(it) => out.push(move it),
+                        .Err(err) => {
+                            err_opt = Option.Some(err)
+                            break
+                        },
+                    }
+                }
+            }
+            match err_opt {
+                .Some(err) => Result.Err(err),
+                .None => Result.Ok(move out),
+            }
+        }
+    }
+    std.sync.Shared.release(move sm_arc)
+    std.sync.Shared.release_mutex(move ch_mtx)
+
+    let sum_light_ns: u64 = 0u64
+    let sum_save_ns: u64 = 0u64
+    let groups: Map<i64, Vec<xb_anvil.PrecompressedRegionEntry>> = Map.new()
+    for wb_res in move worker_batches {
+        let items = match wb_res {
+            .Ok(v) => v,
+            .Err(err) => { fail err },
+        }
+        for item in move items {
+            sum_light_ns += item.light_ns
+            sum_save_ns += item.save_ns
+            let rkey = xb_math.ChunkPos.new(item.rx, item.rz).pack_long()
+            match groups.remove(rkey) {
+                .Some(vec) => {
+                    vec.push(move item.entry)
+                    groups.insert(rkey, move vec)
+                },
+                .None => {
+                    let vec: Vec<xb_anvil.PrecompressedRegionEntry> = Vec.with_capacity(64)
+                    vec.push(move item.entry)
+                    groups.insert(rkey, move vec)
+                },
+            }
+        }
+    }
+
+    let key_view = groups.keys_view()
+    let keys: Vec<i64> = Vec.with_capacity(key_view.len())
+    for i in 0..key_view.len() {
+        keys.push(key_view[i])
+    }
+    for i in 1..keys.len() {
+        let k = keys[i]
+        let j = i
+        while j > 0u64 && keys[j - 1u64] > k {
+            keys[j] = keys[j - 1u64]
+            j -= 1u64
+        }
+        keys[j] = k
+    }
+
+    let rcount = keys.len()
+    let batches: Vec<Option<RegionWriteBatch>> = Vec.with_capacity(rcount)
+    for i in 0..rcount {
+        let rkey = keys[i]
+        let rpos = xb_math.ChunkPos.unpack_long(rkey)
+        if groups.remove(rkey) is .Some(vec) {
+            batches.push(Option.Some(RegionWriteBatch { rx: rpos.x, rz: rpos.z, entries: move vec }))
+        }
+    }
+
+    let saved: u64 = 0u64
+    let bn = batches.len()
+    if threads <= 1u64 || bn <= 1u64 {
+        for b_opt in move batches {
+            if b_opt is .Some(b) {
+                saved += xb_anvil.write_region_batch_precompressed(region_dir, b.rx, b.rz, move b.entries, options)?
+            }
+        }
+    } else {
+        let conc = if threads < bn { threads } else { bn }
+        let b_mtx = std.sync.Shared.new_mutex(move batches)
+        let write_results = std.tasks.for_n_bounded(bn, conc) { bi =>
+            let b_opt = take_batch_mtx(b_mtx, bi)
+            match b_opt {
+                .Some(b) => {
+                    try {
+                        Result.Ok(xb_anvil.write_region_batch_precompressed(region_dir, b.rx, b.rz, move b.entries, options)?)
+                    } catch {
+                        err => Result.Err(err),
+                    }
+                },
+                .None => Result.Ok(0u64),
+            }
+        }
+        std.sync.Shared.release_mutex(move b_mtx)
+        for wr in move write_results {
+            match wr {
+                .Ok(c) => { saved += c },
+                .Err(err) => { fail err },
+            }
+        }
+    }
+
+    let wall_ns = t_phase.elapsed_ns()
+    let denom = sum_light_ns + sum_save_ns
+    let light_wall_ns = if denom > 0u64 {
+        ((wall_ns.to_f64() * sum_light_ns.to_f64()) / denom.to_f64()).to_u64()
+    } else {
+        wall_ns / 2u64
+    }
+    let save_wall_ns = if wall_ns >= light_wall_ns { wall_ns - light_wall_ns } else { 0u64 }
+    (saved, light_wall_ns, save_wall_ns)
+}
+
+// ---------------------------------------------------------------------------
+// Main entry execution
+// ---------------------------------------------------------------------------
+
+pub fn run_pregen(argv: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let default_threads = std.tasks.Tasks.width()
+    let parsed = match parse_cli(argv, default_threads) {
+        .Ok(opt) => opt,
+        .Err(msg) => {
+            write_err("xb_pregen: error: $msg")
+            write_err(usage())
+            return 2u8
+        },
+    }
+    let .Some(args) = parsed else {
+        write_out(usage())
+        return 0u8
+    }
+
+    let t_wall = std.time.Timer.start()
+    let salt_val = match args.salt {
+        .Some(s) => xb_worldgen.WorldgenConfig.parse_salt(s),
+        .None => 0u64,
+    }
+    let wg_cfg = xb_worldgen.WorldgenConfig.new(args.profile, salt_val)
+    let gen_half = args.radius + VIEW_MARGIN_CHUNKS * 16
+
+    let layout = try {
+        let l = xb_anvil.WorldLayout.resolve(args.out_dir)?
+        l.ensure_dirs()?
+        l
+    } catch {
+        err => {
+            write_err("xb_pregen: failed to prepare output dir '${args.out_dir}': ${std.text.show(err)}")
+            return 1u8
+        },
+    }
+    let dim_dirs = layout.dim_dirs(dim_code(args.dim))
+    let region_dir = dim_dirs.region_dir
+
+    let blocks_path = std.path.join(args.vanilla_data, "data/blocks.json")
+    let has_blocks_json = try {
+        std.sys.Fs.exists(blocks_path)?
+    } catch {
+        err => {
+            write_err("xb_pregen: warning: cannot probe '$blocks_path': ${std.text.show(err)}")
+            false
+        },
+    }
+    let reg_opt: Option<xb_data.BlockRegistry> = if has_blocks_json {
+        try {
+            Option.Some(xb_data.BlockRegistry.load(args.vanilla_data)?)
+        } catch {
+            err => {
+                write_err("xb_pregen: warning: failed to load blocks.json from '${args.vanilla_data}': ${std.text.show(err)}")
+                Option.None
+            },
+        }
+    } else {
+        Option.None
+    }
+
+    let blocks = match reg_opt {
+        .Some(reg) => xb_worldgen.WorldgenBlocks.from_registry(reg),
+        .None => xb_worldgen.WorldgenBlocks.default_fallback(),
+    }
+    let resolver = match reg_opt {
+        .Some(reg) => xb_worldgen.BlockStateResolver.from_registry(reg.clone()),
+        .None => xb_worldgen.BlockStateResolver.from_fallback(blocks.duplicate()),
+    }
+    let opacity = match reg_opt {
+        .Some(reg) => xb_light.LightOpacityTable.from_registry(reg),
+        .None => xb_light.LightOpacityTable.default_flat(),
+    }
+
+    // Attempt to load full Vanilla 26.4.1 runtime data bundle from --vanilla-data (skipped for --profile flat).
+    let is_flat = args.profile is .Flat
+    let vdata_marker = std.path.join(args.vanilla_data, "worldgen/worldgen/noise_settings/overworld.json")
+    let has_vanilla_worldgen = if is_flat {
+        false
+    } else {
+        try {
+            std.sys.Fs.exists(vdata_marker)?
+        } catch {
+            err => {
+                write_err("xb_pregen: warning: cannot probe '$vdata_marker': ${std.text.show(err)}")
+                false
+            },
+        }
+    }
+    let vanilla_opt: Option<xb_worldgen.VanillaPipelineData> = if has_vanilla_worldgen {
+        try {
+            Option.Some(xb_worldgen.VanillaPipelineData.load(
+                args.vanilla_data,
+                args.seed,
+                args.dim,
+                wg_cfg,
+                move resolver,
+            )?)
+        } catch {
+            err => {
+                write_err("xb_pregen: error: failed loading Vanilla 26.4.1 data from '${args.vanilla_data}': ${std.text.show(err)}")
+                return 1u8
+            },
+        }
+    } else {
+        Option.None
+    }
+
+    let biome_names = xb_worldgen.vanilla_biome_names()
+    let fnbt_table = match reg_opt {
+        .Some(r) => build_fast_nbt_table(Option.Some(r), biome_names.view_of()),
+        .None => build_fast_nbt_table(Option.None, biome_names.view_of()),
+    }
+    let opacity_arc = std.sync.Shared.new(move opacity)
+    let fnbt_arc = std.sync.Shared.new(move fnbt_table)
+    let options = xb_anvil.RegionOptions {
+        default_codec: xb_anvil.CODEC_ZLIB,
+        external_threshold_bytes: xb_anvil.MAX_INLINE_PAYLOAD_BYTES,
+        zlib_level: 1u8,
+    }
+    let has_skylight = args.dim is .Overworld
+
+    let total_chunks: u64 = 0u64
+    let total_gen_ns: u64 = 0u64
+    let total_light_ns: u64 = 0u64
+    let total_save_ns: u64 = 0u64
+    let last_timings = xb_worldgen.StageTimings.zero()
+
+    let pipe_cfg = xb_worldgen.PipelineConfig.new(
+        args.seed,
+        args.dim,
+        wg_cfg,
+        blocks,
+        args.threads,
+    )
+
+    for cell_idx in 0..args.cells {
+        let col = (cell_idx.to_i32()) % COLUMNS
+        let row = (cell_idx.to_i32()) / COLUMNS
+        let center_x = col * STEP_BLOCKS
+        let center_z = row * STEP_BLOCKS
+        let rect = xb_worldgen.PregenRect.from_block_radius(center_x, center_z, gen_half)
+
+        let (n, cell_gen_ns, chunk_slots) = if is_flat {
+            let t_flat = std.time.Timer.start()
+            let flat_slots = pregen_rect_flat(args.dim, blocks, rect)
+            let flat_ns = t_flat.elapsed_ns()
+            last_timings = xb_worldgen.StageTimings.zero()
+            last_timings.noise_ns = flat_ns
+            last_timings.total_ns = flat_ns
+            (flat_slots.len(), flat_ns, move flat_slots)
+        } else {
+            let batch = match vanilla_opt {
+                .Some(vdata) => xb_worldgen.pregen_rect_vanilla_parallel(pipe_cfg, vdata, rect),
+                .None => xb_worldgen.pregen_rect_parallel(pipe_cfg, rect),
+            }
+            let bn = batch.generated_count
+            last_timings = batch.timings
+            let bns = batch.timings.total_ns
+            let slots: Vec<Option<xb_world_core.ChunkColumn>> = Vec.with_capacity(bn)
+            for item in move batch.chunks {
+                slots.push(Option.Some(move item.chunk))
+            }
+            (bn, bns, move slots)
+        }
+
+        // Apply runtime .nbt Jigsaw/template/procedural structures when Vanilla data is loaded.
+        let struct_metas: Vec<Option<ChunkStructuresMeta>> = Vec.new()
+        let v_taken = std.mem.replace(mut vanilla_opt, Option.None)
+        if v_taken is .Some(vdata) {
+            let t_st = std.time.Timer.start()
+            struct_metas = apply_vanilla_structures_to_rect(mut vdata, wg_cfg.effective_seed(args.seed), args.dim, rect, mut chunk_slots, args.threads)
+            let st_ns = t_st.elapsed_ns()
+            last_timings.structure_starts_ns += st_ns
+            cell_gen_ns += st_ns
+            vanilla_opt = Option.Some(move vdata)
+        }
+        total_gen_ns += cell_gen_ns
+
+        let io_res: Result<(u64, u64, u64), xb_anvil.AnvilError> = try {
+            Result.Ok(light_and_save_fused(
+                region_dir,
+                move chunk_slots,
+                move struct_metas,
+                opacity_arc,
+                fnbt_arc,
+                has_skylight,
+                options,
+                args.threads,
+            )?)
+        } catch {
+            err => Result.Err(err),
+        }
+        let (_saved, cell_light_ns, cell_save_ns) = match io_res {
+            .Ok(t) => t,
+            .Err(err) => {
+                std.sync.Shared.release(move opacity_arc)
+                std.sync.Shared.release(move fnbt_arc)
+                write_err("xb_pregen: failed saving cell $cell_idx: ${std.text.show(err)}")
+                return 1u8
+            },
+        }
+        total_light_ns += cell_light_ns
+        total_save_ns += cell_save_ns
+        total_chunks += n
+
+        if cell_idx == 0u64 {
+            write_out("status structure_starts: ${fmt_secs3(last_timings.structure_starts_ns)}s\n")
+            write_out("status structure_references: ${fmt_secs3(last_timings.structure_references_ns)}s\n")
+            write_out("status biomes: ${fmt_secs3(last_timings.biomes_ns)}s\n")
+            write_out("status noise: ${fmt_secs3(last_timings.noise_ns)}s\n")
+            write_out("status surface: ${fmt_secs3(last_timings.surface_ns)}s\n")
+            write_out("status carvers: ${fmt_secs3(last_timings.carvers_ns)}s\n")
+            write_out("status features: ${fmt_secs3(last_timings.features_ns)}s\n")
+        }
+        write_out("cell $cell_idx: $n gen chunks in ${fmt_secs3(cell_gen_ns)}s (${fmt_rate1(n, cell_gen_ns)} chunks/s), light ${fmt_secs3(cell_light_ns)}s, save ${fmt_secs3(cell_save_ns)}s\n")
+    }
+
+    std.sync.Shared.release(move opacity_arc)
+    std.sync.Shared.release(move fnbt_arc)
+
+    let ld = xb_anvil.LevelDat {
+        level_name: "arena_world",
+        data_version: xb_anvil.MC_26_4_1_DATA_VERSION,
+        time: 0i64,
+        day_time: 6000i64,
+        spawn_x: 0i32,
+        spawn_y: 64i32,
+        spawn_z: 0i32,
+        spawn_angle: 0.0f32,
+        game_type: 0i32,
+        last_played: 0i64,
+        initialized: true,
+        seed: args.seed,
+    }
+    let total_ns = t_wall.elapsed_ns()
+    let mtimes = ManifestTimings {
+        gen_s: fmt_secs3(total_gen_ns),
+        light_s: fmt_secs3(total_light_ns),
+        save_s: fmt_secs3(total_save_ns),
+        total_s: fmt_secs3(total_ns),
+    }
+    let meta_res: Result<(), xb_anvil.AnvilError> = try {
+        xb_anvil.write_level_dat(args.out_dir, ld)?
+        write_manifests(
+            args.out_dir,
+            args.seed,
+            wg_cfg,
+            args.radius,
+            gen_half,
+            total_chunks,
+            args.cells,
+            mtimes,
+        )?
+        Result.Ok(())
+    } catch {
+        err => Result.Err(err),
+    }
+    if meta_res is .Err(err) {
+        write_err("xb_pregen: failed writing metadata: ${std.text.show(err)}")
+        return 1u8
+    }
+
+    write_out("$total_chunks distinct gen chunks (${args.cells} cells) in ${fmt_secs3(total_ns)}s = ${fmt_rate1(total_chunks, total_ns)} chunks/s\n")
+    if args.timing {
+        write_err("timing.wall_ns=$total_ns")
+        write_err("run.seed=${args.seed}")
+        write_err("run.cells=${args.cells}")
+        write_err("run.threads=${args.threads}")
+        write_err("run.profile=${wg_cfg.profile.as_str()}")
+        write_err("timing.gen_ns=$total_gen_ns")
+        write_err("timing.light_ns=$total_light_ns")
+        write_err("timing.save_ns=$total_save_ns")
+        write_err("timing.structure_starts_ns=${last_timings.structure_starts_ns}")
+        write_err("timing.structure_references_ns=${last_timings.structure_references_ns}")
+        write_err("timing.biomes_ns=${last_timings.biomes_ns}")
+        write_err("timing.noise_ns=${last_timings.noise_ns}")
+        write_err("timing.surface_ns=${last_timings.surface_ns}")
+        write_err("timing.carvers_ns=${last_timings.carvers_ns}")
+        write_err("timing.features_ns=${last_timings.features_ns}")
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let args = std.os.args()
+            run_pregen(args.view_of())
+        }
+    }
+}

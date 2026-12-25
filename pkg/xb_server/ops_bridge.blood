@@ -1,0 +1,586 @@
+/// Optional runtime operations bridge wiring `xb_profiler`, `xb_replay`,
+/// `xb_datapack`, and `worldgen_profile` cleanly into `xb_server.ServerState`.
+///
+/// When all optional features are disabled (the default in `ServerConfig.default()`),
+/// `OpsState.any_active` is `false`, `profiler`/`metrics_http`/`replay` are `.None`,
+/// `datapacks` is empty, and every tick hook returns immediately on a single bool check
+/// with zero heap allocations.
+namespace xb_server
+
+priv const OPS_RSS_REFRESH_INTERVAL: u64 = 20u64
+
+/// Runtime state for optional profiler, replay recorder, datapack overlay,
+/// and selected worldgen profile (`"vanilla"` | `"flat"`).
+pub struct OpsState {
+    pub any_active: bool,
+    pub profiler_active: bool,
+    pub replay_active: bool,
+    pub datapacks_loaded: bool,
+    pub profiler_http_port: u16,
+    pub replay_dir: str,
+    pub worldgen_profile: str,
+    pub profiler: Option<xb_profiler.ProfilerHook>,
+    pub metrics_http: Option<xb_profiler.MetricsHttpServer>,
+    pub replay: Option<xb_replay.ReplayRecorder>,
+    pub datapacks: xb_datapack.DatapackOverlay,
+    priv in_tick: bool,
+    priv rss_refresh_counter: u64,
+}
+
+priv fn ops_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn ops_normalize_worldgen_profile(raw: str) -> str {
+    let low = ops_ascii_lower(raw.trim())
+    if low == "flat" || low == "superflat" {
+        "flat"
+    } else {
+        "vanilla"
+    }
+}
+
+priv fn ops_recompute_any_active(st: OpsState) -> bool {
+    st.profiler_active || st.replay_active || st.metrics_http.is_some()
+}
+
+priv fn ops_datapacks_dir(work_dir: str) -> str {
+    if work_dir.is_empty() || work_dir == "." {
+        "datapacks"
+    } else {
+        std.path.join(work_dir, "datapacks")
+    }
+}
+
+priv fn ops_default_replay_config(srv: ServerState) -> xb_replay.ReplayConfig {
+    let base = xb_replay.ReplayConfig.default(srv.config.brand)
+    xb_replay.ReplayConfig {
+        server_name: base.server_name,
+        protocol: xb_proto.PROTOCOL_VERSION,
+        start_epoch_ms: base.start_epoch_ms,
+        codec: base.codec,
+        chunk_flush_records: base.chunk_flush_records,
+        chunk_flush_bytes: base.chunk_flush_bytes,
+        max_inflate_bytes: base.max_inflate_bytes,
+        window_ticks: base.window_ticks,
+    }
+}
+
+priv fn ops_fmt_f64_2(raw: f64) -> str {
+    let x = if std.f64.is_nan(raw) || std.f64.is_infinite(raw) { 0.0 } else { raw }
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scaled_f = std.f64.round(ax * 100.0)
+    let scaled = if scaled_f <= 0.0 {
+        0u64
+    } else if scaled_f >= 18446744073709551615.0 {
+        std.u64.MAX
+    } else {
+        scaled_f.to_u64()
+    }
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let d1 = frac / 10u64
+    let d2 = frac % 10u64
+    let b = std.text.Builder.with_capacity(16u64)
+    if neg && scaled > 0u64 {
+        b.push_str("-")
+    }
+    b.push_u64(whole)
+    b.push_str(".")
+    b.push_u64(d1)
+    b.push_u64(d2)
+    b.finish()
+}
+
+priv fn ops_datapack_summary_line(ov: xb_datapack.DatapackOverlay) -> str {
+    let enabled = ov.enabled_packs().len()
+    let disabled = ov.disabled_packs().len()
+    let total = ov.all_packs().len()
+    let fns = ov.function_ids().len()
+    let tags_fn = ov.tag_ids(.Function).len()
+    let recipes = ov.recipe_ids().len()
+    let loot = ov.loot_table_ids().len()
+    let advs = ov.advancement_ids().len()
+    let diags = ov.diagnostics().len()
+    "Datapacks loaded: packs=$total (enabled=$enabled disabled=$disabled) functions=$fns fn_tags=$tags_fn recipes=$recipes loot=$loot advancements=$advs diagnostics=$diags"
+}
+
+priv fn ops_ensure_parent_dir(path: str) needs { std.sys.Fs } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() && parent != "." {
+            let _ = try {
+                std.sys.Fs.make_dir_all(parent)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+}
+
+priv fn ops_resolve_replay_path(replay_dir: str, raw_path: str) -> str {
+    if raw_path.starts_with("/") || raw_path.contains("/") || replay_dir.is_empty() {
+        raw_path.clone()
+    } else {
+        std.path.join(replay_dir, raw_path)
+    }
+}
+
+/// Constructs an idle `OpsState` with zero heap allocations.
+pub fn OpsState.disabled() -> OpsState {
+    OpsState {
+        any_active: false,
+        profiler_active: false,
+        replay_active: false,
+        datapacks_loaded: false,
+        profiler_http_port: 0u16,
+        replay_dir: "",
+        worldgen_profile: "vanilla",
+        profiler: .None,
+        metrics_http: .None,
+        replay: .None,
+        datapacks: xb_datapack.DatapackOverlay.empty(),
+        in_tick: false,
+        rss_refresh_counter: 0u64,
+    }
+}
+
+/// Constructs `OpsState` from `ServerConfig`.
+/// Allocates nothing when all optional features remain at their defaults.
+pub fn OpsState.from_config(config: ServerConfig) -> OpsState {
+    let wg_profile = ops_normalize_worldgen_profile(config.worldgen_profile)
+    let want_prof = config.profiler_enabled
+    let profiler_opt: Option<xb_profiler.ProfilerHook> = if want_prof {
+        .Some(xb_profiler.ProfilerHook.new())
+    } else {
+        .None
+    }
+    OpsState {
+        any_active: want_prof,
+        profiler_active: want_prof,
+        replay_active: false,
+        datapacks_loaded: false,
+        profiler_http_port: config.profiler_http_port,
+        replay_dir: config.replay_dir.trim(),
+        worldgen_profile: wg_profile,
+        profiler: move profiler_opt,
+        metrics_http: .None,
+        replay: .None,
+        datapacks: xb_datapack.DatapackOverlay.empty(),
+        in_tick: false,
+        rss_refresh_counter: 0u64,
+    }
+}
+
+/// Initializes optional runtime subsystems for a live server session:
+/// - loads `<work_dir>/datapacks` overlay when the directory exists;
+/// - enables `xb_profiler` when `profiler_enabled` or `profiler_http_port > 0`,
+///   and binds the loopback Prometheus `/metrics` endpoint when configured;
+/// - starts `xb_replay` with wall-clock timestamp when `replay_dir` is non-empty.
+///
+/// Note: `worldgen_profile` (`"vanilla"` | `"flat"`) is recorded on
+/// `srv.ops_state`; Vanilla 26.4.1 chunk generation is owned by `stage9_bridge.blood`.
+pub fn ops_startup_live(
+    mut srv: ServerState,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net } {
+    srv.ops_state.worldgen_profile = ops_normalize_worldgen_profile(srv.config.worldgen_profile)
+
+    let dp_dir = ops_datapacks_dir(srv.config.work_dir)
+    let dp_exists = try {
+        std.sys.Fs.exists(dp_dir)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if dp_exists {
+        let ov = xb_datapack.DatapackOverlay.load_dir(dp_dir, xb_datapack.LoadConfig.default())
+        let summary = ops_datapack_summary_line(ov)
+        srv.ops_state.datapacks = move ov
+        srv.ops_state.datapacks_loaded = true
+        srv.log_line(summary)
+    }
+
+    let want_prof = srv.config.profiler_enabled || srv.config.profiler_http_port > 0u16
+    if want_prof {
+        if srv.ops_state.profiler.is_none() {
+            srv.ops_state.profiler = .Some(xb_profiler.ProfilerHook.new())
+        } else {
+            let held = std.mem.replace(mut srv.ops_state.profiler, .None)
+            if held is .Some(h) {
+                h.enabled = true
+                srv.ops_state.profiler = .Some(move h)
+            }
+        }
+        srv.ops_state.profiler_active = true
+        srv.ops_state.rss_refresh_counter = 0u64
+        srv.log_line("Tick profiler enabled")
+    }
+
+    if srv.config.profiler_http_port > 0u16 {
+        let bind_res: Result<xb_profiler.MetricsHttpServer, str> = try {
+            .Ok(xb_profiler.MetricsHttpServer.bind_loopback(srv.config.profiler_http_port)?)
+        } catch {
+            err => .Err("failed to bind profiler HTTP metrics on 127.0.0.1:${srv.config.profiler_http_port}: ${std.text.show(err)}"),
+        }
+        let http = match bind_res {
+            .Ok(h) => move h,
+            .Err(msg) => return .Err(msg),
+        }
+        let actual_port = xb_profiler.local_port(http)
+        srv.ops_state.profiler_http_port = actual_port
+        srv.ops_state.metrics_http = .Some(move http)
+        srv.log_line("Profiler HTTP metrics listening on http://127.0.0.1:$actual_port/metrics")
+    }
+
+    let rdir = srv.config.replay_dir.trim()
+    if !rdir.is_empty() {
+        srv.ops_state.replay_dir = rdir.clone()
+        try {
+            std.sys.Fs.make_dir_all(rdir)?
+        } catch {
+            std.sys.IoError { .. } => {
+                if srv.ops_state.metrics_http.is_some() {
+                    let h = std.mem.replace(mut srv.ops_state.metrics_http, .None)
+                    if h is .Some(http) {
+                        xb_profiler.close(mut http)
+                    }
+                }
+                return .Err("failed to create replay directory: $rdir")
+            },
+        }
+        let rcfg = ops_default_replay_config(srv)
+        let rec = xb_replay.ReplayRecorder.start_with_clock(rcfg)
+        rec.base_tick = srv.tick
+        rec.current_tick = srv.tick
+        srv.ops_state.replay = .Some(move rec)
+        srv.ops_state.replay_active = true
+        srv.log_line("Replay recorder enabled (dir=$rdir)")
+    }
+
+    srv.ops_state.any_active = ops_recompute_any_active(srv.ops_state)
+    .Ok(())
+}
+
+/// Closes optional live handles (metrics HTTP listener) on server shutdown.
+pub fn ops_shutdown_live(mut srv: ServerState) needs { std.sys.Poll, std.sys.Net } {
+    let held = std.mem.replace(mut srv.ops_state.metrics_http, .None)
+    if held is .Some(http) {
+        xb_profiler.close(mut http)
+    }
+    srv.ops_state.any_active = ops_recompute_any_active(srv.ops_state)
+}
+
+/// Pure per-tick pre-hook called at the start of `step_tick`.
+/// Single-bool short-circuit guarantees zero allocations when disabled.
+pub fn ops_on_tick_start(mut srv: ServerState) {
+    if !srv.ops_state.any_active {
+        return
+    }
+    srv.ops_state.in_tick = true
+}
+
+/// Pure per-tick post-hook called at the end of `step_tick`.
+/// Single-bool short-circuit guarantees zero allocations when disabled.
+pub fn ops_on_tick_end(mut srv: ServerState) {
+    if !srv.ops_state.any_active {
+        return
+    }
+    if srv.ops_state.replay_active {
+        let rec_held = std.mem.replace(mut srv.ops_state.replay, .None)
+        if rec_held is .Some(rec) {
+            rec.advance_tick()
+            srv.ops_state.replay = .Some(move rec)
+        }
+    }
+    srv.ops_state.in_tick = false
+}
+
+/// Pure tick wall-duration recorder called by the live loop after `step_tick`.
+/// Single-bool short-circuit guarantees zero allocations when disabled.
+pub fn ops_record_tick_ns(mut srv: ServerState, elapsed_ns: u64) {
+    if !srv.ops_state.any_active {
+        return
+    }
+    if !srv.ops_state.profiler_active {
+        return
+    }
+    let prof_held = std.mem.replace(mut srv.ops_state.profiler, .None)
+    if prof_held is .Some(h) {
+        let players = srv.play_conns.len().to_u32()
+        let chunks = srv.world.chunk_count().to_u32()
+        let entities = srv.entities.live_count().to_u32()
+        xb_profiler.hook_record_tick(mut h, srv.tick, elapsed_ns, players, chunks, entities)
+        srv.ops_state.profiler = .Some(move h)
+    }
+}
+
+/// Non-blocking live maintenance hook called once per tick in `run_loop`:
+/// refreshes Linux `VmRSS` once per second when profiling and polls the
+/// loopback `/metrics` HTTP server with a `0 ms` wait when bound.
+pub fn ops_poll_live(mut srv: ServerState) needs { std.sys.Fs, std.sys.Poll, std.sys.Net } {
+    if !srv.ops_state.any_active {
+        return
+    }
+    let http_held = std.mem.replace(mut srv.ops_state.metrics_http, .None)
+    if http_held is .Some(http) {
+        let prof_held = std.mem.replace(mut srv.ops_state.profiler, .None)
+        if prof_held is .Some(h) {
+            if srv.ops_state.profiler_active {
+                if srv.ops_state.rss_refresh_counter == 0u64 {
+                    xb_profiler.refresh_rss_proc(mut h.profiler)
+                }
+                srv.ops_state.rss_refresh_counter = (srv.ops_state.rss_refresh_counter + 1u64) % OPS_RSS_REFRESH_INTERVAL
+            }
+            xb_profiler.poll_once(mut http, h.profiler)
+            srv.ops_state.profiler = .Some(move h)
+        }
+        srv.ops_state.metrics_http = .Some(move http)
+    } else if srv.ops_state.profiler_active {
+        let prof_held = std.mem.replace(mut srv.ops_state.profiler, .None)
+        if prof_held is .Some(h) {
+            if srv.ops_state.rss_refresh_counter == 0u64 {
+                xb_profiler.refresh_rss_proc(mut h.profiler)
+            }
+            srv.ops_state.rss_refresh_counter = (srv.ops_state.rss_refresh_counter + 1u64) % OPS_RSS_REFRESH_INTERVAL
+            srv.ops_state.profiler = .Some(move h)
+        }
+    }
+}
+
+priv fn ops_xprof_status(mut srv: ServerState) -> str {
+    let active_str = if srv.ops_state.profiler_active { "active" } else { "stopped" }
+    let http_str = if srv.ops_state.metrics_http.is_some() {
+        "127.0.0.1:${srv.ops_state.profiler_http_port}"
+    } else {
+        "off"
+    }
+    let held = std.mem.replace(mut srv.ops_state.profiler, .None)
+    let .Some(h) = held else {
+        return "xprof $active_str ticks=0 http=$http_str"
+    }
+    let m = xb_profiler.mspt_summary(h.profiler)
+    srv.ops_state.profiler = .Some(move h)
+    let p50 = ops_fmt_f64_2(m.p50_ms)
+    let p95 = ops_fmt_f64_2(m.p95_ms)
+    let p99 = ops_fmt_f64_2(m.p99_ms)
+    let max_s = ops_fmt_f64_2(m.max_ms)
+    let tps = ops_fmt_f64_2(m.estimated_tps)
+    "xprof $active_str ticks=${m.count} over_budget=${m.over_budget_ticks} mspt_p50=${p50}ms p95=${p95}ms p99=${p99}ms max=${max_s}ms tps=$tps http=$http_str"
+}
+
+priv fn ops_xreplay_status(mut srv: ServerState) -> str {
+    let active_str = if srv.ops_state.replay_active { "active" } else { "stopped" }
+    let dir_str = if srv.ops_state.replay_dir.is_empty() { "unset" } else { srv.ops_state.replay_dir.clone() }
+    let held = std.mem.replace(mut srv.ops_state.replay, .None)
+    let .Some(rec) = held else {
+        return "xreplay $active_str initialized=no dir=$dir_str"
+    }
+    let reply = "xreplay $active_str tick=${rec.current_tick} base=${rec.base_tick} duration_ms=${rec.duration_ms()} chunks=${rec.chunk_count()} pending=${rec.pending_count()} retained=${rec.retained_record_count()} total=${rec.total_recorded} players=${rec.active_player_count()} dir=$dir_str"
+    srv.ops_state.replay = .Some(move rec)
+    reply
+}
+
+priv fn ops_xdatapack_list(srv: ServerState) -> str {
+    let packs = srv.ops_state.datapacks.all_packs()
+    let summary = ops_datapack_summary_line(srv.ops_state.datapacks)
+    if packs.is_empty() {
+        return "$summary\n(no datapacks loaded)"
+    }
+    let lines: Vec<str> = Vec.with_capacity(packs.len() + 1u64)
+    lines.push(summary)
+    for i in 0..packs.len() {
+        let p = packs[i]
+        let st = match p.status {
+            .Enabled => "enabled",
+            .Disabled => "disabled",
+            .Incompatible => "incompatible",
+            .Invalid => "invalid",
+        }
+        let src = match p.source {
+            .Directory => "dir",
+            .Zip => "zip",
+            .Memory => "memory",
+        }
+        if p.reason.is_empty() {
+            lines.push("- ${p.name} [$src/$st]")
+        } else {
+            lines.push("- ${p.name} [$src/$st] (${p.reason})")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn handle_xprof_cmd(mut srv: ServerState, toks: [str]) -> str needs { std.sys.Fs } {
+    if toks.len() < 2u64 {
+        return "Usage: xprof <status|start|stop|flamegraph <path>|metrics>"
+    }
+    let sub = ops_ascii_lower(toks[1])
+    if sub == "status" {
+        return ops_xprof_status(mut srv)
+    }
+    if sub == "start" {
+        let held = std.mem.replace(mut srv.ops_state.profiler, .None)
+        if held is .Some(h) {
+            h.enabled = true
+            srv.ops_state.profiler = .Some(move h)
+        } else {
+            srv.ops_state.profiler = .Some(xb_profiler.ProfilerHook.new())
+        }
+        srv.ops_state.profiler_active = true
+        srv.ops_state.any_active = ops_recompute_any_active(srv.ops_state)
+        return "xprof started"
+    }
+    if sub == "stop" {
+        let held = std.mem.replace(mut srv.ops_state.profiler, .None)
+        if held is .Some(h) {
+            h.enabled = false
+            srv.ops_state.profiler = .Some(move h)
+        }
+        srv.ops_state.profiler_active = false
+        srv.ops_state.any_active = ops_recompute_any_active(srv.ops_state)
+        return "xprof stopped"
+    }
+    if sub == "metrics" {
+        let held = std.mem.replace(mut srv.ops_state.profiler, .None)
+        let .Some(h) = held else {
+            return "xprof not initialized (run 'xprof start' or pass --profiler)"
+        }
+        let body = xb_profiler.render_prometheus(h.profiler)
+        srv.ops_state.profiler = .Some(move h)
+        return body
+    }
+    if sub == "flamegraph" {
+        if toks.len() != 3u64 {
+            return "Usage: xprof flamegraph <path>"
+        }
+        let path = toks[2]
+        let held = std.mem.replace(mut srv.ops_state.profiler, .None)
+        let .Some(h) = held else {
+            return "xprof not initialized (run 'xprof start' or pass --profiler)"
+        }
+        ops_ensure_parent_dir(path)
+        let reply = try {
+            xb_profiler.write_flamegraph_html(h.profiler, "XBeichen Tick Profile", path)?
+            "Wrote flamegraph to $path (ticks=${xb_profiler.total_ticks(h.profiler)})"
+        } catch {
+            err => "xprof flamegraph failed: ${std.text.show(err)}",
+        }
+        srv.ops_state.profiler = .Some(move h)
+        return reply
+    }
+    "Usage: xprof <status|start|stop|flamegraph <path>|metrics>"
+}
+
+priv fn handle_xreplay_cmd(mut srv: ServerState, toks: [str]) -> str needs { std.sys.Fs } {
+    if toks.len() < 2u64 {
+        return "Usage: xreplay <status|start|stop|dump <path>>"
+    }
+    let sub = ops_ascii_lower(toks[1])
+    if sub == "status" {
+        return ops_xreplay_status(mut srv)
+    }
+    if sub == "start" {
+        if srv.ops_state.replay.is_none() {
+            let rcfg = ops_default_replay_config(srv)
+            let rec = xb_replay.ReplayRecorder.new(rcfg)
+            rec.base_tick = srv.tick
+            rec.current_tick = srv.tick
+            srv.ops_state.replay = .Some(move rec)
+        }
+        srv.ops_state.replay_active = true
+        srv.ops_state.any_active = ops_recompute_any_active(srv.ops_state)
+        return "xreplay started"
+    }
+    if sub == "stop" {
+        srv.ops_state.replay_active = false
+        srv.ops_state.any_active = ops_recompute_any_active(srv.ops_state)
+        return "xreplay stopped"
+    }
+    if sub == "dump" {
+        if toks.len() != 3u64 {
+            return "Usage: xreplay dump <path>"
+        }
+        let target = ops_resolve_replay_path(srv.ops_state.replay_dir, toks[2])
+        let held = std.mem.replace(mut srv.ops_state.replay, .None)
+        let .Some(rec) = held else {
+            return "xreplay not initialized (run 'xreplay start' or pass --replay-dir <dir>)"
+        }
+        ops_ensure_parent_dir(target)
+        let is_mcpr = target.ends_with(".mcpr")
+        let reply = try {
+            if is_mcpr {
+                xb_replay.dump_mcpr(mut rec, target)?
+            } else {
+                xb_replay.dump_xbreplay(mut rec, target)?
+            }
+            "Wrote replay to $target (records=${rec.retained_record_count()} duration_ms=${rec.duration_ms()})"
+        } catch {
+            err => "xreplay dump failed: ${std.text.show(err)}",
+        }
+        srv.ops_state.replay = .Some(move rec)
+        return reply
+    }
+    "Usage: xreplay <status|start|stop|dump <path>>"
+}
+
+priv fn handle_xdatapack_cmd(mut srv: ServerState, toks: [str]) -> str needs { std.sys.Fs } {
+    if toks.len() < 2u64 {
+        return "Usage: xdatapack <list|reload>"
+    }
+    let sub = ops_ascii_lower(toks[1])
+    if sub == "list" {
+        return ops_xdatapack_list(srv)
+    }
+    if sub == "reload" {
+        let dp_dir = ops_datapacks_dir(srv.config.work_dir)
+        let dp_exists = try {
+            std.sys.Fs.exists(dp_dir)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let ov = xb_datapack.DatapackOverlay.reload(dp_dir, xb_datapack.LoadConfig.default())
+        let summary = ops_datapack_summary_line(ov)
+        srv.ops_state.datapacks_loaded = dp_exists || !ov.all_packs().is_empty()
+        srv.ops_state.datapacks = move ov
+        srv.log_line(summary)
+        return summary
+    }
+    "Usage: xdatapack <list|reload>"
+}
+
+/// Dispatches `xprof`, `xreplay`, and `xdatapack` RCON commands.
+/// Returns `.Some((reply, false))` when handled, or `.None` otherwise.
+pub fn handle_ops_rcon_command(
+    mut srv: ServerState,
+    cmd: str,
+) -> Option<(str, bool)> needs { std.sys.Fs } {
+    let trimmed = cmd.trim()
+    if trimmed == "xprof" || trimmed.starts_with("xprof ") {
+        let toks = split_ws_tokens(trimmed)
+        return .Some((handle_xprof_cmd(mut srv, toks.view_of()), false))
+    }
+    if trimmed == "xreplay" || trimmed.starts_with("xreplay ") {
+        let toks = split_ws_tokens(trimmed)
+        return .Some((handle_xreplay_cmd(mut srv, toks.view_of()), false))
+    }
+    if trimmed == "xdatapack" || trimmed.starts_with("xdatapack ") {
+        let toks = split_ws_tokens(trimmed)
+        return .Some((handle_xdatapack_cmd(mut srv, toks.view_of()), false))
+    }
+    .None
+}

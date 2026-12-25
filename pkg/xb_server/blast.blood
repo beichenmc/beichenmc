@@ -1,0 +1,469 @@
+/// Explosions of entities and beds: damage, knockback and lost items, then the blocks, then the
+/// packets, in that order.
+///
+/// Every entity within twice the radius is hit by how much of it the centre can see, so walls
+/// protect. All explosions of the server run through `explode`.
+namespace xb_server
+
+/// The look and sound of an explosion.
+@derive(Copy, Eq)
+pub enum BlastStyle {
+    /// Smoke and a bang; a big cloud from radius 2 on when blocks break.
+    Normal
+    /// The burst of a thrown wind charge or a mace.
+    WindSmall
+    /// The burst of a breeze's wind charge.
+    WindLarge
+}
+
+pub struct Blast {
+    pub dim: u8,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub radius: f32,
+    /// The exploding entity itself, which is never hit; -1 for none.
+    pub source: i32,
+    /// Who gets the blame; -1 for nobody.
+    pub attacker: i32,
+    pub hurts: bool,
+    pub knockback: f64,
+    pub breaks_blocks: bool,
+    pub causes_fire: bool,
+    pub drop_all: bool,
+    /// Blocks a burst reached without breaking them, for the packet.
+    pub touched_blocks: u32,
+    pub style: BlastStyle,
+    pub death_message: str,
+}
+
+/// A mob killed by an explosion.
+pub struct BlastKill {
+    pub kind: xb_mobs.MobKind,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// A plain explosion that hurts and breaks blocks.
+pub fn Blast.normal(dim: u8, x: f64, y: f64, z: f64, radius: f32) -> Blast {
+    Blast {
+        dim, x, y, z, radius,
+        source: -1, attacker: -1, hurts: true, knockback: 1.0,
+        breaks_blocks: true, causes_fire: false, drop_all: false, touched_blocks: 0u32,
+        style: .Normal, death_message: "was blown up",
+    }
+}
+
+/// How an explosion hits one box: the seen share, the distance share and the push direction.
+struct BlastHit {
+    damage: f32,
+    push: xb_math.Vec3,
+}
+
+const BLAST_PACKET_RANGE_SQ: f64 = 4096.0
+
+/// `.None` when the box is out of range. `aim_y` is the height the push aims at (the eyes).
+priv fn blast_hit(srv: ServerState, b: Blast, x: f64, y: f64, z: f64, half: f64, height: f64, aim_y: f64) -> Option<BlastHit> {
+    let reach = b.radius.to_f64() * 2.0
+    let dx = x - b.x
+    let dy = y - b.y
+    let dz = z - b.z
+    let far = (dx * dx + dy * dy + dz * dz).sqrt() / reach
+    if far > 1.0 {
+        return .None
+    }
+    let seen = xb_survival.compute_entity_exposure(
+        er_world(srv, b.dim),
+        srv.stage6.blocks,
+        srv.stage6.fluids.table,
+        xb_math.Vec3.new(b.x, b.y, b.z),
+        xb_math.Aabb.new(x - half, y, z - half, x + half, y + height, z + half),
+        srv.stage6.blocks.ids.air,
+    )
+    let impact = (1.0 - far) * seen.to_f64()
+    let ay = aim_y - b.y
+    let len = (dx * dx + ay * ay + dz * dz).sqrt()
+    let force = if len > 1.0e-5 { impact * b.knockback / len } else { 0.0 }
+    .Some(BlastHit {
+        damage: xb_survival.explosion_raw_damage(impact.to_f32(), b.radius),
+        push: xb_math.Vec3.new(dx * force, ay * force, dz * force),
+    })
+}
+
+priv fn blast_mobs(mut srv: ServerState, b: Blast) -> Vec<BlastKill> needs { xb_net.NetTransport } {
+    let hits: Vec<(u32, BlastHit)> = []
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        let reach = b.radius.to_f64() * 2.0 + 1.0
+        for i in 0..srv.stage8.mobs.hot.len() {
+            let eid = v.entity_id[i]
+            if !v.alive[i] || eid.cast_signed() == b.source || (v.x[i] - b.x).abs() > reach || (v.z[i] - b.z).abs() > reach
+                || (srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8) != b.dim
+            {
+                continue
+            }
+            let .Some(kind) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
+            let spec = xb_mobs.mob_spec(kind)
+            let eye = xb_mobs.mob_eye_height(kind)
+            let aim = v.y[i] + (if eye >= 0.0 { eye } else { spec.height * 0.85 })
+            if blast_hit(srv, b, v.x[i], v.y[i], v.z[i], spec.width * 0.5, spec.height, aim) is .Some(h) {
+                hits.push((eid, h))
+            }
+        }
+    }
+    let kills: Vec<BlastKill> = []
+    for i in 0..hits.len() {
+        let (eid, h) = hits[i]
+        let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(eid) else { continue }
+        let .Some(kind) = srv.stage8.mobs.kind_of(eid) else { continue }
+        if b.hurts {
+            let out = hurt_mob(mut srv, eid, MobHit {
+                amount: h.damage, kind: .Explosion, attacker: b.attacker, from_x: b.x, from_z: b.z,
+            })
+            if out.died {
+                kills.push(BlastKill { kind, x: mx, y: my, z: mz })
+                continue
+            }
+            if out.applied {
+                s8_broadcast_mob_hurt(mut srv, eid, kind, mx, my, mz, out.remaining_hp, false)
+            }
+        }
+        if srv.stage8.mobs.row_of(eid) is .Some(row) {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.vx[row] += h.push.x
+            v.vy[row] += h.push.y
+            v.vz[row] += h.push.z
+        }
+    }
+    kills
+}
+
+/// Projectiles, primed TNT, slimes, hangings and armour stands.
+priv fn blast_extras(mut srv: ServerState, b: Blast) needs { xb_net.NetTransport } {
+    let struck: Vec<(i32, u8, f32)> = []
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if !e.alive || e.entity_id == b.source || e.dim != b.dim {
+            continue
+        }
+        let (width, height) = s8_extra_dims(e.kind, e.size)
+        // Primed TNT is pushed from its feet, everything else from its eyes.
+        let aim = if e.kind == S8_EXTRA_TNT { e.y } else { e.y + height * 0.85 }
+        if blast_hit(srv, b, e.x, e.y, e.z, width * 0.5, height, aim) is .Some(h) {
+            if !decor_is_kind(e.kind) && e.kind != S8_EXTRA_END_CRYSTAL {
+                srv.stage8.extras[i].vx += h.push.x
+                srv.stage8.extras[i].vy += h.push.y
+                srv.stage8.extras[i].vz += h.push.z
+            }
+            if b.hurts {
+                struck.push((e.entity_id, e.kind, h.damage))
+            }
+        }
+    }
+    for i in 0..struck.len() {
+        let (eid, kind, damage) = struck[i]
+        if kind == S8_EXTRA_END_CRYSTAL {
+            decor_remove_extra(mut srv, eid)
+        } else if decor_is_kind(kind) {
+            // A frame first loses its item, a stand first wobbles; an explosion does both at once.
+            let _ = decor_attack_entity(mut srv, 0u64, eid)
+            let _ = decor_attack_entity(mut srv, 0u64, eid)
+        } else {
+            let _ = s8_damage_extra_entity(mut srv, eid, damage, .Explosion, 0u64, b.attacker)
+        }
+    }
+}
+
+/// Lying items (health 5) and experience orbs.
+priv fn blast_items(mut srv: ServerState, b: Blast) {
+    let reach = b.radius.to_f64() * 2.0 + 1.0
+    for i in 0..srv.entities.rows.len() {
+        let v = srv.entities.rows.view_of()
+        if !v.alive[i] || v.kind[i] != xb_entity.EntityKind.DroppedItem || (v.x[i] - b.x).abs() > reach
+            || (srv.stage8.entity_dims.lookup(v.entity_id[i]) ?? 0u8) != b.dim
+        {
+            continue
+        }
+        let eid = v.entity_id[i]
+        if blast_hit(srv, b, v.x[i], v.y[i], v.z[i], 0.125, 0.25, v.y[i] + 0.2125) is .Some(h) {
+            if b.hurts {
+                s8_hurt_ground_item(mut srv, i, eid, h.damage, .Explosion)
+            }
+            let m = srv.entities.rows.view_of_mut()
+            m.vx[i] += h.push.x
+            m.vy[i] += h.push.y
+            m.vz[i] += h.push.z
+            m.on_ground[i] = false
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let o = srv.stage8.xp_orbs[i]
+        if o.dim != b.dim {
+            continue
+        }
+        if blast_hit(srv, b, o.x, o.y, o.z, 0.25, 0.5, o.y + 0.425) is .Some(h) {
+            srv.stage8.xp_orbs[i].vx += h.push.x
+            srv.stage8.xp_orbs[i].vy += h.push.y
+            srv.stage8.xp_orbs[i].vz += h.push.z
+            if b.hurts && h.damage >= 5.0f32 {
+                srv.stage8.xp_orbs[i].age = ITEM_DESPAWN_TICKS
+            }
+        }
+    }
+}
+
+/// Hurts and pushes the players; returns who was pushed how, for the packets.
+priv fn blast_players(mut srv: ServerState, b: Blast) -> Map<u64, xb_math.Vec3> needs { xb_net.NetTransport } {
+    let pushes: Map<u64, xb_math.Vec3> = Map.new()
+    let ids = snapshot_play_conns(srv)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != b.dim {
+            continue
+        }
+        let hit: Option<BlastHit> = .None
+        let eid = -1i32
+        let mortal = false
+        if srv.sessions.get_view(cid) is .Some(p) {
+            if !p.vitals.dead && p.vitals.gamemode != .Spectator && p.entity_id != b.source {
+                let height = if p.sneaking { 1.5 } else { xb_player.PLAYER_HEIGHT }
+                let eye = if p.sneaking { 1.27 } else { 1.62 }
+                hit = blast_hit(srv, b, p.x, p.y, p.z, xb_player.PLAYER_HALF_WIDTH, height, p.y + eye)
+                eid = p.entity_id
+                mortal = p.vitals.gamemode == .Survival || p.vitals.gamemode == .Adventure
+            }
+        }
+        let .Some(h) = hit else { continue }
+        if b.hurts && mortal {
+            s8_apply_mob_damage_to_player(
+                mut srv, eid, h.damage, .Explosion, b.attacker,
+                .Some(xb_proto.WireVec3 { x: b.x, y: b.y, z: b.z }),
+                false, false, b.death_message,
+            )
+        }
+        let .Some(s) = srv.sessions.remove(cid) else { continue }
+        if mortal || !s.flying {
+            let keep = 1.0 - attr_value_with_base(srv, s, "minecraft:explosion_knockback_resistance", 0.0)
+            let push = xb_math.Vec3.new(h.push.x * keep, h.push.y * keep, h.push.z * keep)
+            s.on_ground = false
+            pushes.insert(cid, push)
+            if b.hurts && mortal {
+                let sum = srv.stage8.blast_motion.lookup(cid) ?? xb_math.Vec3.new(0.0, 0.0, 0.0)
+                srv.stage8.blast_motion.insert(cid, xb_math.Vec3.new(sum.x + push.x, sum.y + push.y, sum.z + push.z))
+            }
+            if !b.hurts {
+                adv_note_explosion_knockback(mut srv, cid, b.source, b.y)
+            }
+        }
+        srv.sessions.insert(cid, move s)
+    }
+    pushes
+}
+
+priv fn blast_particle(name: str) -> xb_proto.ParticleOptionsWire {
+    xb_proto.ParticleOptionsWire { particle_type: extra_particle_type_id(name), data: .Simple }
+}
+
+priv fn blast_send(mut srv: ServerState, b: Blast, blocks: u32, pushes: Map<u64, xb_math.Vec3>) needs { xb_net.NetTransport } {
+    let (particle, sound) = match b.style {
+        .Normal => (if b.radius >= 2.0f32 && b.breaks_blocks { "explosion_emitter" } else { "explosion" }, "minecraft:entity.generic.explode"),
+        .WindSmall => ("gust_emitter_small", "minecraft:entity.wind_charge.wind_burst"),
+        .WindLarge => ("gust_emitter_large", "minecraft:entity.breeze.wind_burst"),
+    }
+    let block_particles: Vec<xb_proto.WeightedExplosionParticle> = []
+    if b.style == .Normal {
+        block_particles.push(xb_proto.WeightedExplosionParticle {
+            particle: blast_particle("poof"), scaling: 0.5f32, speed: 1.0f32, weight: 1,
+        })
+        block_particles.push(xb_proto.WeightedExplosionParticle {
+            particle: blast_particle("smoke"), scaling: 1.0f32, speed: 1.0f32, weight: 1,
+        })
+    }
+    let pkt = xb_proto.ExplodePacket {
+        center: xb_proto.WireVec3 { x: b.x, y: b.y, z: b.z },
+        radius: b.radius,
+        block_count: blocks.cast_signed(),
+        particle: .Some(blast_particle(particle)),
+        sound: .Some(xb_proto.SoundEventHolder.inline(sound)),
+        block_particles: move block_particles,
+    }
+    let ids = snapshot_play_conns(srv)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != b.dim {
+            continue
+        }
+        let .Some(p) = srv.sessions.get_view(cid) else { continue }
+        let conn = p.conn_id
+        let eid = p.entity_id
+        let dx = p.x - b.x
+        let dy = p.y - b.y
+        let dz = p.z - b.z
+        if dx * dx + dy * dy + dz * dz >= BLAST_PACKET_RANGE_SQ {
+            continue
+        }
+        if pushes.lookup(cid) is .Some(push) {
+            srv.writer.clear()
+            // Same layout as a velocity packet, but the client adds it to its own motion.
+            xb_proto.SetEntityMotion { id: eid, vx: push.x, vy: push.y, vz: push.z }.encode(mut srv.writer)
+            let _ = send_packet_from_writer(mut srv, conn, xb_proto.PLAY_CB_ADD_ENTITY_MOTION)
+        }
+        srv.writer.clear()
+        pkt.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn, xb_proto.PLAY_CB_EXPLODE)
+    }
+}
+
+/// Once per tick: the full velocity of every player an explosion hurt, one step of gravity later.
+pub fn blast_flush_motion(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.blast_motion.is_empty() {
+        return
+    }
+    let all = std.mem.replace(mut srv.stage8.blast_motion, Map.new())
+    let ids = all.keys_view()
+    for i in 0..ids.len() {
+        let .Some(sum) = all.lookup(ids[i]) else { continue }
+        let .Some(s) = srv.sessions.remove(ids[i]) else { continue }
+        s.vel_x = sum.x
+        s.vel_y = sum.y - 0.0784
+        s.vel_z = sum.z
+        srv.writer.clear()
+        xb_proto.SetEntityMotion { id: s.entity_id, vx: s.vel_x, vy: s.vel_y, vz: s.vel_z }.encode(mut srv.writer)
+        tr_broadcast_to_trackers_and_conn(mut srv, s.entity_id, ids[i], xb_proto.PLAY_CB_SET_ENTITY_MOTION)
+        srv.sessions.insert(ids[i], move s)
+    }
+}
+
+/// Hits everything alive or lying; returns the pushes of the players.
+priv fn blast_all(mut srv: ServerState, b: Blast) -> Map<u64, xb_math.Vec3> needs { xb_net.NetTransport } {
+    let _ = blast_mobs(mut srv, b)
+    blast_extras(mut srv, b)
+    blast_items(mut srv, b)
+    blast_players(mut srv, b)
+}
+
+/// Runs the whole explosion and returns the mobs it killed.
+pub fn explode(mut srv: ServerState, b: Blast) -> Vec<BlastKill> needs { xb_net.NetTransport } {
+    game_event_dispatch(mut srv, b.dim, GE_EXPLODE, b.x, b.y, b.z, b.source)
+    let kills: Vec<BlastKill> = []
+    let pushes: Map<u64, xb_math.Vec3> = Map.new()
+    if b.radius > 0.0f32 {
+        kills = blast_mobs(mut srv, b)
+        blast_extras(mut srv, b)
+        blast_items(mut srv, b)
+        pushes = blast_players(mut srv, b)
+    }
+    let blocks = if b.breaks_blocks {
+        s6_apply_explosion_blocks(mut srv, b.dim, b.x, b.y, b.z, b.radius, b.source, b.causes_fire, b.drop_all)
+    } else {
+        b.touched_blocks
+    }
+    blast_send(mut srv, b, blocks, pushes)
+    kills
+}
+
+/// A wind burst: pushes without hurting and works doors, trapdoors, gates, buttons, levers and candles.
+pub fn wind_burst(mut srv: ServerState, dim: u8, x: f64, y: f64, z: f64, radius: f32, source: i32, knockback: f64, style: BlastStyle) needs { xb_net.NetTransport } {
+    let b = Blast.normal(dim, x, y, z, radius)
+    b.source = source
+    b.attacker = source
+    b.hurts = false
+    b.knockback = knockback
+    b.breaks_blocks = false
+    b.style = style
+    if dim == srv.active_dim {
+        b.touched_blocks = wind_trigger_blocks(mut srv, x, y, z, radius)
+    }
+    let _ = explode(mut srv, b)
+}
+
+/// Visits every block the burst reaches and returns how many. Wind passes through all blocks.
+priv fn wind_trigger_blocks(mut srv: ServerState, x: f64, y: f64, z: f64, radius: f32) -> u32 needs { xb_net.NetTransport } {
+    let seen: Set<i64> = Set.new()
+    // Only bedrock and barriers stop the wind.
+    let bedrock = srv.stage6.blocks.default_state_of("minecraft:bedrock") ?? 0u32
+    let barrier = srv.stage6.blocks.default_state_of("minecraft:barrier") ?? 0u32
+    for i in 0..16i32 {
+        for j in 0..16i32 {
+            for k in 0..16i32 {
+                if i != 0 && i != 15 && j != 0 && j != 15 && k != 0 && k != 15 {
+                    continue
+                }
+                let dx = i.to_f64() / 7.5 - 1.0
+                let dy = j.to_f64() / 7.5 - 1.0
+                let dz = k.to_f64() / 7.5 - 1.0
+                let step = 0.30000001192092896 / (dx * dx + dy * dy + dz * dz).sqrt()
+                let power = radius * (0.7f32 + srv.stage8.rng.next_float() * 0.6f32)
+                let px = x
+                let py = y
+                let pz = z
+                while power > 0.0f32 {
+                    let pos = xb_math.BlockPos.new(floor_to_i32(px), floor_to_i32(py), floor_to_i32(pz))
+                    let here = srv.world.get_block(pos)
+                    if here != 0u32 && (here == bedrock || here == barrier) {
+                        break
+                    }
+                    if seen.insert(pos.pack_long()) {
+                        wind_trigger(mut srv, pos)
+                    }
+                    px += dx * step
+                    py += dy * step
+                    pz += dz * step
+                    power -= 0.22500001f32
+                }
+            }
+        }
+    }
+    seen.len().to_u32()
+}
+
+priv fn wind_trigger(mut srv: ServerState, pos: xb_math.BlockPos) needs { xb_net.NetTransport } {
+    let st = srv.world.get_block(pos)
+    if srv.stage6.blocks.meta(st).is_air {
+        return
+    }
+    let bare = uo_strip_mc(s6_block_name_for_state(srv, st))
+    let iron = bare == "iron_door" || bare == "iron_trapdoor"
+    if bare.ends_with("_button") {
+        if !s6_prop_bool(srv, st, "powered") && s6_state_with_prop(srv, st, "powered", "true") is .Some(ns) {
+            wi_set_block_state(mut srv, pos, ns)
+            uo_sound(mut srv, uo_button_sound(bare, true), pos, 1.0f32)
+            srv.stage6.arrow_buttons.insert(pos.pack_long(), srv.tick + 20u64)
+        }
+    } else if bare == "lever" {
+        let next = if s6_prop_bool(srv, st, "powered") { "false" } else { "true" }
+        if s6_state_with_prop(srv, st, "powered", next) is .Some(ns) {
+            wi_set_block_state(mut srv, pos, ns)
+            uo_sound(mut srv, "minecraft:block.lever.click", pos, 0.6f32)
+        }
+    } else if !iron && (bare.ends_with("_door") || bare.ends_with("_trapdoor") || bare.ends_with("_fence_gate")) {
+        if s6_prop_bool(srv, st, "powered") || s6_prop_value(srv, st, "half") is .Some("upper") {
+            return
+        }
+        let open = !s6_prop_bool(srv, st, "open")
+        let word = if open { "true" } else { "false" }
+        if s6_state_with_prop(srv, st, "open", word) is .Some(ns) {
+            wi_set_block_state(mut srv, pos, ns)
+        }
+        if bare.ends_with("_door") {
+            let top = pos.offset(0, 1, 0)
+            if s6_state_with_prop(srv, srv.world.get_block(top), "open", word) is .Some(ns) {
+                wi_set_block_state(mut srv, top, ns)
+            }
+        }
+        let sound = if bare.ends_with("_door") {
+            uo_door_sound(bare, open)
+        } else if bare.ends_with("_trapdoor") {
+            uo_trapdoor_sound(bare, open)
+        } else {
+            uo_gate_sound(bare, open)
+        }
+        uo_sound(mut srv, sound, pos, 1.0f32)
+    } else if (bare == "candle" || bare.ends_with("_candle") || bare.ends_with("candle_cake")) && s6_prop_bool(srv, st, "lit") {
+        if s6_state_with_prop(srv, st, "lit", "false") is .Some(ns) {
+            wi_set_block_state(mut srv, pos, ns)
+            uo_sound(mut srv, "minecraft:block.candle.extinguish", pos, 1.0f32)
+        }
+    }
+}

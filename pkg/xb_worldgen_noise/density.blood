@@ -1,0 +1,1425 @@
+/// Vanilla MC 26.4 `DensityFunction` arena-graph evaluator and `NoiseRouter` with
+/// deterministic Overworld, Nether, and End preset builders. Pure package (`caps: []`).
+namespace xb_worldgen_noise
+
+/// Exact vanilla `WeirdScaledSampler.RarityValueMapper` curve selector.
+@derive(Copy, Eq, Hash, Show)
+pub enum RarityType {
+    Type1
+    Type2
+}
+
+priv fn rarity_map(kind: RarityType, val: f64) -> f64 {
+    match kind {
+        .Type1 => {
+            if val < -0.5 {
+                0.75
+            } else if val < 0.0 {
+                1.0
+            } else if val < 0.5 {
+                1.5
+            } else {
+                2.0
+            }
+        },
+        .Type2 => {
+            if val < -0.75 {
+                0.5
+            } else if val < -0.5 {
+                0.75
+            } else if val < 0.5 {
+                1.0
+            } else if val < 0.75 {
+                2.0
+            } else {
+                3.0
+            }
+        },
+    }
+}
+
+/// Flat arena AST node for vanilla `DensityFunction` graphs.
+@derive(Copy, Show)
+pub enum DfOp {
+    Constant(f64)
+    YClampedGradient { from_y: i32, to_y: i32, from_val: f64, to_val: f64 }
+    Add(u32, u32)
+    Mul(u32, u32)
+    Min(u32, u32)
+    Max(u32, u32)
+    Abs(u32)
+    Square(u32)
+    Cube(u32)
+    HalfNegative(u32)
+    QuarterNegative(u32)
+    Squeeze(u32)
+    Clamp { input: u32, min: f64, max: f64 }
+    Noise { noise_idx: u32, xz_scale: f64, y_scale: f64 }
+    ShiftB { noise_idx: u32, xz_scale: f64 }
+    ShiftedNoise {
+        noise_idx: u32,
+        xz_scale: f64,
+        y_scale: f64,
+        shift_x: u32,
+        shift_y: u32,
+        shift_z: u32,
+    }
+    WeirdScaledSampler { noise_idx: u32, input: u32, rarity_type: RarityType }
+    RangeChoice { input: u32, min_inc: f64, max_exc: f64, when_in: u32, when_out: u32 }
+    Spline { spline_root: u32 }
+    BlendedNoise { blended_idx: u32 }
+    EndIslands(u64)
+}
+
+/// Flat arena holding density nodes, noise samplers, blended noises, End islands, and splines.
+pub struct DensityGraph {
+    pub ops: Vec<DfOp>,
+    pub noises: Vec<NormalNoise>,
+    pub blended: Vec<BlendedNoise>,
+    pub end_islands: Vec<EndIslands>,
+    pub splines: CubicSplinePool,
+    pub spline_coord_fns: Vec<u32>,
+}
+
+pub fn DensityGraph.new() -> DensityGraph {
+    DensityGraph {
+        ops: [],
+        noises: [],
+        blended: [],
+        end_islands: [],
+        splines: CubicSplinePool.new(),
+        spline_coord_fns: [],
+    }
+}
+
+pub fn DensityGraph.add_noise(mut g: DensityGraph, move n: NormalNoise) -> u32 {
+    let idx = g.noises.len().to_u32()
+    g.noises.push(move n)
+    idx
+}
+
+pub fn DensityGraph.add_blended(mut g: DensityGraph, move b: BlendedNoise) -> u32 {
+    let idx = g.blended.len().to_u32()
+    g.blended.push(move b)
+    idx
+}
+
+pub fn DensityGraph.add_end_islands(mut g: DensityGraph, seed: i64) -> u32 {
+    let idx = g.end_islands.len().to_u32()
+    g.end_islands.push(EndIslands.new(seed))
+    idx
+}
+
+pub fn DensityGraph.add_spline_coord_fn(mut g: DensityGraph, node_idx: u32) -> u32 {
+    let idx = g.spline_coord_fns.len().to_u32()
+    g.spline_coord_fns.push(node_idx)
+    idx
+}
+
+/// Reserves arena buffers up front so graph construction does not repeatedly grow vectors.
+pub fn DensityGraph.reserve(
+    mut g: DensityGraph,
+    ops: u64,
+    noises: u64,
+    blended: u64,
+    end_islands: u64,
+    spline_nodes: u64,
+    spline_points: u64,
+    coord_fns: u64,
+) {
+    g.ops.reserve(ops)
+    g.noises.reserve(noises)
+    g.blended.reserve(blended)
+    g.end_islands.reserve(end_islands)
+    g.splines.reserve(spline_nodes, spline_points)
+    g.spline_coord_fns.reserve(coord_fns)
+}
+
+priv fn find_end_islands_idx(g: DensityGraph, seed: u64) -> Option<u64> {
+    for i in 0..g.end_islands.len() {
+        if g.end_islands[i].seed == seed {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn DensityGraph.add_op(mut g: DensityGraph, op: DfOp) -> u32 {
+    // Register EndIslands seeds at construction time so hot evaluation never allocates.
+    match op {
+        .EndIslands(seed) => {
+            if find_end_islands_idx(g, seed) is .None {
+                let _ = g.add_end_islands(seed.cast_signed())
+            }
+        },
+        _ => {},
+    }
+    let idx = g.ops.len().to_u32()
+    g.ops.push(op)
+    idx
+}
+
+priv fn linear_extend_f32(coord: f32, loc: f32, val: f32, deriv: f32) -> f32 {
+    if deriv == 0.0f32 {
+        val
+    } else {
+        val + deriv * (coord - loc)
+    }
+}
+
+/// Evaluates a spline node directly against `DensityGraph` coordinate functions with zero heap allocs.
+priv fn eval_spline_inline(
+    g: DensityGraph,
+    node_idx: u32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    depth: u32,
+) -> f32 {
+    let idx = node_idx.to_u64()
+    if idx >= g.splines.is_const.len() || depth > 32u32 {
+        return 0.0f32
+    }
+    if g.splines.is_const[idx] {
+        return g.splines.const_vals[idx]
+    }
+    let count = g.splines.point_counts[idx].to_u64()
+    if count == 0 {
+        return 0.0f32
+    }
+    let start = g.splines.point_starts[idx].to_u64()
+    let cfn = g.splines.coord_fns[idx].to_u64()
+    let coord = if cfn < g.spline_coord_fns.len() {
+        eval_df_depth(g, g.spline_coord_fns[cfn], bx, by, bz, depth + 1u32).to_f32()
+    } else {
+        0.0f32
+    }
+
+    let loc_first = g.splines.locations[start]
+    if coord < loc_first {
+        let v0 = eval_spline_inline(g, g.splines.values[start], bx, by, bz, depth + 1u32)
+        return linear_extend_f32(coord, loc_first, v0, g.splines.derivatives[start])
+    }
+    let last = start + count - 1
+    let loc_last = g.splines.locations[last]
+    if coord >= loc_last {
+        let vn = eval_spline_inline(g, g.splines.values[last], bx, by, bz, depth + 1u32)
+        return linear_extend_f32(coord, loc_last, vn, g.splines.derivatives[last])
+    }
+
+    let off = find_interval_offset(g.splines.locations.view_of(), start, count, coord)
+    let i0 = start + off
+    let i1 = i0 + 1
+    let loc0 = g.splines.locations[i0]
+    let loc1 = g.splines.locations[i1]
+    let span = loc1 - loc0
+    let t = if span == 0.0f32 { 0.0f32 } else { (coord - loc0) / span }
+
+    let v0 = eval_spline_inline(g, g.splines.values[i0], bx, by, bz, depth + 1u32)
+    let v1 = eval_spline_inline(g, g.splines.values[i1], bx, by, bz, depth + 1u32)
+    let d0 = g.splines.derivatives[i0] * span - (v1 - v0)
+    let d1 = -g.splines.derivatives[i1] * span + (v1 - v0)
+    xb_math.lerp_f32(t, v0, v1) + t * (1.0f32 - t) * xb_math.lerp_f32(t, d0, d1)
+}
+
+priv fn eval_df_depth(g: DensityGraph, node_idx: u32, bx: i32, by: i32, bz: i32, depth: u32) -> f64 {
+    let idx = node_idx.to_u64()
+    if idx >= g.ops.len() || depth > 64u32 {
+        return 0.0
+    }
+    let next_d = depth + 1u32
+    match g.ops[idx] {
+        .Constant(v) => v,
+        .YClampedGradient { from_y, to_y, from_val, to_val } => {
+            if from_y == to_y {
+                if by < from_y { from_val } else { to_val }
+            } else {
+                let alpha = xb_math.inverse_lerp(by.to_f64(), from_y.to_f64(), to_y.to_f64())
+                xb_math.clamped_lerp(from_val, to_val, alpha)
+            }
+        },
+        .Add(a, b) => eval_df_depth(g, a, bx, by, bz, next_d) + eval_df_depth(g, b, bx, by, bz, next_d),
+        .Mul(a, b) => eval_df_depth(g, a, bx, by, bz, next_d) * eval_df_depth(g, b, bx, by, bz, next_d),
+        .Min(a, b) => std.f64.min(
+            eval_df_depth(g, a, bx, by, bz, next_d),
+            eval_df_depth(g, b, bx, by, bz, next_d),
+        ),
+        .Max(a, b) => std.f64.max(
+            eval_df_depth(g, a, bx, by, bz, next_d),
+            eval_df_depth(g, b, bx, by, bz, next_d),
+        ),
+        .Abs(a) => eval_df_depth(g, a, bx, by, bz, next_d).abs(),
+        .Square(a) => {
+            let v = eval_df_depth(g, a, bx, by, bz, next_d)
+            v * v
+        },
+        .Cube(a) => {
+            let v = eval_df_depth(g, a, bx, by, bz, next_d)
+            v * v * v
+        },
+        .HalfNegative(a) => {
+            let v = eval_df_depth(g, a, bx, by, bz, next_d)
+            if v > 0.0 { v } else { v * 0.5 }
+        },
+        .QuarterNegative(a) => {
+            let v = eval_df_depth(g, a, bx, by, bz, next_d)
+            if v > 0.0 { v } else { v * 0.25 }
+        },
+        .Squeeze(a) => {
+            let v = xb_math.clamp_f64(eval_df_depth(g, a, bx, by, bz, next_d), -1.0, 1.0)
+            v / 2.0 - v * v * v / 24.0
+        },
+        .Clamp { input, min, max } => {
+            xb_math.clamp_finite_f64(eval_df_depth(g, input, bx, by, bz, next_d), min, max)
+        },
+        .Noise { noise_idx, xz_scale, y_scale } => {
+            let ni = noise_idx.to_u64()
+            if ni >= g.noises.len() {
+                0.0
+            } else {
+                g.noises[ni].sample(bx.to_f64() * xz_scale, by.to_f64() * y_scale, bz.to_f64() * xz_scale)
+            }
+        },
+        .ShiftB { noise_idx, xz_scale } => {
+            let ni = noise_idx.to_u64()
+            if ni >= g.noises.len() {
+                0.0
+            } else {
+                g.noises[ni].sample(bz.to_f64() * xz_scale, bx.to_f64() * xz_scale, 0.0)
+            }
+        },
+        .ShiftedNoise { noise_idx, xz_scale, y_scale, shift_x, shift_y, shift_z } => {
+            let ni = noise_idx.to_u64()
+            if ni >= g.noises.len() {
+                0.0
+            } else {
+                let sx = bx.to_f64() * xz_scale + eval_df_depth(g, shift_x, bx, by, bz, next_d)
+                let sy = by.to_f64() * y_scale + eval_df_depth(g, shift_y, bx, by, bz, next_d)
+                let sz = bz.to_f64() * xz_scale + eval_df_depth(g, shift_z, bx, by, bz, next_d)
+                g.noises[ni].sample(sx, sy, sz)
+            }
+        },
+        .WeirdScaledSampler { noise_idx, input, rarity_type } => {
+            let ni = noise_idx.to_u64()
+            if ni >= g.noises.len() {
+                0.0
+            } else {
+                let v = eval_df_depth(g, input, bx, by, bz, next_d)
+                let rarity = rarity_map(rarity_type, v)
+                let s = g.noises[ni].sample(
+                    bx.to_f64() / rarity,
+                    by.to_f64() / rarity,
+                    bz.to_f64() / rarity,
+                )
+                rarity * s.abs()
+            }
+        },
+        .RangeChoice { input, min_inc, max_exc, when_in, when_out } => {
+            let v = eval_df_depth(g, input, bx, by, bz, next_d)
+            if v >= min_inc && v < max_exc {
+                eval_df_depth(g, when_in, bx, by, bz, next_d)
+            } else {
+                eval_df_depth(g, when_out, bx, by, bz, next_d)
+            }
+        },
+        .Spline { spline_root } => {
+            eval_spline_inline(g, spline_root, bx, by, bz, next_d).to_f64()
+        },
+        .BlendedNoise { blended_idx } => {
+            let bi = blended_idx.to_u64()
+            if bi >= g.blended.len() {
+                0.0
+            } else {
+                g.blended[bi].sample(bx, by, bz)
+            }
+        },
+        .EndIslands(seed) => {
+            if find_end_islands_idx(g, seed) is .Some(ei) {
+                g.end_islands[ei].sample(bx, bz)
+            } else {
+                let tmp = EndIslands.new(seed.cast_signed())
+                tmp.sample(bx, bz)
+            }
+        },
+    }
+}
+
+/// Evaluates density node `node_idx` at block position `(bx, by, bz)`. Zero heap allocs when all
+/// referenced `EndIslands` seeds are registered in `g.end_islands`.
+pub fn DensityGraph.eval(g: DensityGraph, node_idx: u32, bx: i32, by: i32, bz: i32) -> f64 {
+    eval_df_depth(g, node_idx, bx, by, bz, 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// NoiseRouter (vanilla 15-slot dimension router)
+// ---------------------------------------------------------------------------
+
+/// Vanilla `NoiseRouter` connecting all 15 climate, terrain, aquifer, and ore-vein density slots.
+pub struct NoiseRouter {
+    pub graph: DensityGraph,
+    pub barrier: u32,
+    pub fluid_level_floodedness: u32,
+    pub fluid_level_spread: u32,
+    pub lava: u32,
+    pub temperature: u32,
+    pub vegetation: u32,
+    pub continents: u32,
+    pub erosion: u32,
+    pub depth: u32,
+    pub ridges: u32,
+    pub initial_density: u32,
+    pub final_density: u32,
+    pub vein_toggle: u32,
+    pub vein_ridged: u32,
+    pub vein_gap: u32,
+}
+
+pub fn NoiseRouter.eval_temperature(r: NoiseRouter, bx: i32, by: i32, bz: i32) -> f64 {
+    r.graph.eval(r.temperature, bx, by, bz)
+}
+
+pub fn NoiseRouter.eval_vegetation(r: NoiseRouter, bx: i32, by: i32, bz: i32) -> f64 {
+    r.graph.eval(r.vegetation, bx, by, bz)
+}
+
+pub fn NoiseRouter.eval_continents(r: NoiseRouter, bx: i32, by: i32, bz: i32) -> f64 {
+    r.graph.eval(r.continents, bx, by, bz)
+}
+
+pub fn NoiseRouter.eval_erosion(r: NoiseRouter, bx: i32, by: i32, bz: i32) -> f64 {
+    r.graph.eval(r.erosion, bx, by, bz)
+}
+
+pub fn NoiseRouter.eval_depth(r: NoiseRouter, bx: i32, by: i32, bz: i32) -> f64 {
+    r.graph.eval(r.depth, bx, by, bz)
+}
+
+pub fn NoiseRouter.eval_ridges(r: NoiseRouter, bx: i32, by: i32, bz: i32) -> f64 {
+    r.graph.eval(r.ridges, bx, by, bz)
+}
+
+pub fn NoiseRouter.eval_initial_density(r: NoiseRouter, bx: i32, by: i32, bz: i32) -> f64 {
+    r.graph.eval(r.initial_density, bx, by, bz)
+}
+
+pub fn NoiseRouter.eval_final_density(r: NoiseRouter, bx: i32, by: i32, bz: i32) -> f64 {
+    r.graph.eval(r.final_density, bx, by, bz)
+}
+
+/// Evaluates a single-coordinate spline directly with a precomputed `coord`,
+/// matching `eval_spline_inline` when the root spline depends solely on that coordinate.
+priv fn eval_spline_with_coord(
+    g: DensityGraph,
+    node_idx: u32,
+    coord: f32,
+    depth: u32,
+) -> Option<f32> {
+    let idx = node_idx.to_u64()
+    if idx >= g.splines.is_const.len() || depth > 32u32 {
+        return .None
+    }
+    if g.splines.is_const[idx] {
+        return .Some(g.splines.const_vals[idx])
+    }
+    let count = g.splines.point_counts[idx].to_u64()
+    if count == 0 {
+        return .Some(0.0f32)
+    }
+    let start = g.splines.point_starts[idx].to_u64()
+    let loc_first = g.splines.locations[start]
+    if coord < loc_first {
+        let .Some(v0) = eval_spline_with_coord(g, g.splines.values[start], coord, depth + 1u32) else { return .None }
+        return .Some(linear_extend_f32(coord, loc_first, v0, g.splines.derivatives[start]))
+    }
+    let last = start + count - 1
+    let loc_last = g.splines.locations[last]
+    if coord >= loc_last {
+        let .Some(vn) = eval_spline_with_coord(g, g.splines.values[last], coord, depth + 1u32) else { return .None }
+        return .Some(linear_extend_f32(coord, loc_last, vn, g.splines.derivatives[last]))
+    }
+    let off = find_interval_offset(g.splines.locations.view_of(), start, count, coord)
+    let i0 = start + off
+    let i1 = i0 + 1
+    let loc0 = g.splines.locations[i0]
+    let loc1 = g.splines.locations[i1]
+    let span = loc1 - loc0
+    let t = if span == 0.0f32 { 0.0f32 } else { (coord - loc0) / span }
+    let .Some(v0) = eval_spline_with_coord(g, g.splines.values[i0], coord, depth + 1u32) else { return .None }
+    let .Some(v1) = eval_spline_with_coord(g, g.splines.values[i1], coord, depth + 1u32) else { return .None }
+    let d0 = g.splines.derivatives[i0] * span - (v1 - v0)
+    let d1 = -g.splines.derivatives[i1] * span + (v1 - v0)
+    .Some(xb_math.lerp_f32(t, v0, v1) + t * (1.0f32 - t) * xb_math.lerp_f32(t, d0, d1))
+}
+
+priv fn eval_shifted_with_cached(
+    g: DensityGraph,
+    node_idx: u32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    sx_val: f64,
+    sy_val: f64,
+    sz_val: f64,
+) -> f64 {
+    let idx = node_idx.to_u64()
+    if idx < g.ops.len() {
+        match g.ops[idx] {
+            .ShiftedNoise { noise_idx, xz_scale, y_scale, shift_x: _, shift_y: _, shift_z: _ } => {
+                let ni = noise_idx.to_u64()
+                if ni >= g.noises.len() {
+                    return 0.0
+                }
+                return g.noises[ni].sample(
+                    bx.to_f64() * xz_scale + sx_val,
+                    by.to_f64() * y_scale + sy_val,
+                    bz.to_f64() * xz_scale + sz_val,
+                )
+            },
+            _ => {},
+        }
+    }
+    g.eval(node_idx, bx, by, bz)
+}
+
+/// Evaluates `(temperature, humidity, continentalness, erosion, depth, weirdness)` for a
+/// column while computing shared `shift_x`/`shift_y`/`shift_z` only once instead of 6 times.
+pub fn NoiseRouter.sample_climate_column(
+    r: NoiseRouter,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> (f64, f64, f64, f64, f64, f64) {
+    let ti = r.temperature.to_u64()
+    if ti < r.graph.ops.len() {
+        match r.graph.ops[ti] {
+            .ShiftedNoise { noise_idx, xz_scale, y_scale, shift_x, shift_y, shift_z } => {
+                let sx_val = r.graph.eval(shift_x, bx, by, bz)
+                let sy_val = r.graph.eval(shift_y, bx, by, bz)
+                let sz_val = r.graph.eval(shift_z, bx, by, bz)
+                let ni_t = noise_idx.to_u64()
+                let t = if ni_t >= r.graph.noises.len() {
+                    0.0
+                } else {
+                    r.graph.noises[ni_t].sample(
+                        bx.to_f64() * xz_scale + sx_val,
+                        by.to_f64() * y_scale + sy_val,
+                        bz.to_f64() * xz_scale + sz_val,
+                    )
+                }
+                let h = eval_shifted_with_cached(r.graph, r.vegetation, bx, by, bz, sx_val, sy_val, sz_val)
+                let c = eval_shifted_with_cached(r.graph, r.continents, bx, by, bz, sx_val, sy_val, sz_val)
+                let e = eval_shifted_with_cached(r.graph, r.erosion, bx, by, bz, sx_val, sy_val, sz_val)
+                let w = eval_shifted_with_cached(r.graph, r.ridges, bx, by, bz, sx_val, sy_val, sz_val)
+                let d_opt: Option<f64> = .None
+                let di = r.depth.to_u64()
+                if di < r.graph.ops.len() {
+                    match r.graph.ops[di] {
+                        .Add(yg_idx, sp_idx) => {
+                            let spi = sp_idx.to_u64()
+                            if spi < r.graph.ops.len() {
+                                match r.graph.ops[spi] {
+                                    .Spline { spline_root } => {
+                                        let ri = spline_root.to_u64()
+                                        if ri < r.graph.splines.is_const.len() && !r.graph.splines.is_const[ri] {
+                                            let cfn = r.graph.splines.coord_fns[ri].to_u64()
+                                            if cfn < r.graph.spline_coord_fns.len()
+                                                && r.graph.spline_coord_fns[cfn] == r.continents {
+                                                // Verify all child spline nodes are constants before fast path.
+                                                let start = r.graph.splines.point_starts[ri].to_u64()
+                                                let count = r.graph.splines.point_counts[ri].to_u64()
+                                                let all_const = for k in 0..count {
+                                                    let vi = r.graph.splines.values[start + k].to_u64()
+                                                    if vi >= r.graph.splines.is_const.len() || !r.graph.splines.is_const[vi] {
+                                                        break false
+                                                    }
+                                                } else {
+                                                    true
+                                                }
+                                                if all_const {
+                                                    if eval_spline_with_coord(r.graph, spline_root, c.to_f32(), 0u32) is .Some(sv) {
+                                                        d_opt = .Some(r.graph.eval(yg_idx, bx, by, bz) + sv.to_f64())
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                let d = d_opt ?? r.eval_depth(bx, by, bz)
+                return (t, h, c, e, d, w)
+            },
+            _ => {},
+        }
+    }
+    (
+        r.eval_temperature(bx, by, bz),
+        r.eval_vegetation(bx, by, bz),
+        r.eval_continents(bx, by, bz),
+        r.eval_erosion(bx, by, bz),
+        r.eval_depth(bx, by, bz),
+        r.eval_ridges(bx, by, bz),
+    )
+}
+
+priv fn make_seeded_noise(
+    factory: xb_rng.PositionalRandomFactory,
+    name: str,
+    first_octave: i32,
+    move amps: Vec<f64>,
+) -> NormalNoise {
+    let rng = factory.from_hash_of(name)
+    NormalNoise.create(mut rng, first_octave, move amps)
+}
+
+priv fn make_lerp_node(
+    mut g: DensityGraph,
+    alpha: u32,
+    first: u32,
+    second: u32,
+) -> u32 {
+    let one = g.add_op(DfOp.Constant(1.0))
+    let neg_one = g.add_op(DfOp.Constant(-1.0))
+    let neg_alpha = g.add_op(DfOp.Mul(alpha, neg_one))
+    let one_minus_a = g.add_op(DfOp.Add(one, neg_alpha))
+    let p1 = g.add_op(DfOp.Mul(one_minus_a, first))
+    let p2 = g.add_op(DfOp.Mul(alpha, second))
+    g.add_op(DfOp.Add(p1, p2))
+}
+
+/// Verified direct handle to the standard Overworld `final_density` graph so
+/// `sample_density_grid` can hoist the 2D `shift_x`/`shift_z`/`continents`/`offset`
+/// column terms (49x fewer samples) and skip recursive AST dispatch while staying
+/// bit-for-bit identical to `NoiseRouter.eval_final_density`.
+pub struct OverworldDensityPlan {
+    shift_noise_idx: u32,
+    shift_xz_scale: f64,
+    shift_y_scale: f64,
+    cont_noise_idx: u32,
+    cont_xz_scale: f64,
+    cont_y_scale: f64,
+    offset_spline_root: u32,
+    blended_idx: u32,
+    cave_noise_idx: u32,
+    cave_xz_scale: f64,
+    cave_y_scale: f64,
+    spaghetti_noise_idx: u32,
+    spaghetti_rarity: RarityType,
+}
+
+priv fn op_is_const(g: DensityGraph, idx: u32, val: f64) -> bool {
+    let i = idx.to_u64()
+    if i >= g.ops.len() {
+        return false
+    }
+    match g.ops[i] {
+        .Constant(v) => std.f64.to_bits(v) == std.f64.to_bits(val),
+        _ => false,
+    }
+}
+
+priv fn op_is_ygrad(g: DensityGraph, idx: u32, from_y: i32, to_y: i32, from_val: f64, to_val: f64) -> bool {
+    let i = idx.to_u64()
+    if i >= g.ops.len() {
+        return false
+    }
+    match g.ops[i] {
+        .YClampedGradient { from_y: fy, to_y: ty, from_val: fv, to_val: tv } => {
+            fy == from_y && ty == to_y
+                && std.f64.to_bits(fv) == std.f64.to_bits(from_val)
+                && std.f64.to_bits(tv) == std.f64.to_bits(to_val)
+        },
+        _ => false,
+    }
+}
+
+priv fn match_lerp_node(g: DensityGraph, idx: u32) -> Option<(u32, u32, u32)> {
+    let i = idx.to_u64()
+    if i >= g.ops.len() {
+        return .None
+    }
+    let (p1, p2) = match g.ops[i] {
+        .Add(a, b) => (a, b),
+        _ => { return .None },
+    }
+    let p1i = p1.to_u64()
+    let p2i = p2.to_u64()
+    if p1i >= g.ops.len() || p2i >= g.ops.len() {
+        return .None
+    }
+    let (one_minus_a, first) = match g.ops[p1i] {
+        .Mul(a, b) => (a, b),
+        _ => { return .None },
+    }
+    let (alpha, second) = match g.ops[p2i] {
+        .Mul(a, b) => (a, b),
+        _ => { return .None },
+    }
+    let omi = one_minus_a.to_u64()
+    if omi >= g.ops.len() {
+        return .None
+    }
+    let (one, neg_alpha) = match g.ops[omi] {
+        .Add(a, b) => (a, b),
+        _ => { return .None },
+    }
+    if !op_is_const(g, one, 1.0) {
+        return .None
+    }
+    let nai = neg_alpha.to_u64()
+    if nai >= g.ops.len() {
+        return .None
+    }
+    let (na_alpha, neg_one) = match g.ops[nai] {
+        .Mul(a, b) => (a, b),
+        _ => { return .None },
+    }
+    if na_alpha != alpha || !op_is_const(g, neg_one, -1.0) {
+        return .None
+    }
+    .Some((alpha, first, second))
+}
+
+priv fn match_mul_const(g: DensityGraph, idx: u32, c: f64) -> Option<u32> {
+    let i = idx.to_u64()
+    if i >= g.ops.len() {
+        return .None
+    }
+    match g.ops[i] {
+        .Mul(a, b) => if op_is_const(g, b, c) { .Some(a) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Checks if `node_idx` is a simple `Noise` or `Abs(Noise)` node and returns
+/// `(noise_idx, xz_scale, y_scale, is_abs)` for zero-dispatch direct evaluation.
+pub fn DensityGraph.as_simple_noise(g: DensityGraph, node_idx: u32) -> Option<(u32, f64, f64, bool)> {
+    let i = node_idx.to_u64()
+    if i >= g.ops.len() {
+        return .None
+    }
+    match g.ops[i] {
+        .Noise { noise_idx, xz_scale, y_scale } => {
+            if noise_idx.to_u64() < g.noises.len() {
+                .Some((noise_idx, xz_scale, y_scale, false))
+            } else {
+                .None
+            }
+        },
+        .Abs(inner) => {
+            let ii = inner.to_u64()
+            if ii >= g.ops.len() {
+                return .None
+            }
+            match g.ops[ii] {
+                .Noise { noise_idx, xz_scale, y_scale } => {
+                    if noise_idx.to_u64() < g.noises.len() {
+                        .Some((noise_idx, xz_scale, y_scale, true))
+                    } else {
+                        .None
+                    }
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Extracts an `OverworldDensityPlan` when `r` matches the exact standard Overworld graph.
+/// Returns `None` for custom routers so callers fall back to `eval_final_density`.
+pub fn NoiseRouter.overworld_density_plan(r: NoiseRouter) -> Option<OverworldDensityPlan> {
+    let g = r.graph
+    let fi = r.final_density.to_u64()
+    if fi >= g.ops.len() {
+        return .None
+    }
+    let final_raw = match g.ops[fi] {
+        .Squeeze(a) => a,
+        _ => { return .None },
+    }
+    let .Some(slid) = match_mul_const(g, final_raw, 0.64) else { return .None }
+    let .Some((bot_alpha, c_bot, top_slid)) = match_lerp_node(g, slid) else { return .None }
+    if !op_is_ygrad(g, bot_alpha, -64, -40, 0.0, 1.0) || !op_is_const(g, c_bot, 0.1171875) {
+        return .None
+    }
+    let .Some((top_alpha, c_top, terrain_mix)) = match_lerp_node(g, top_slid) else { return .None }
+    if !op_is_ygrad(g, top_alpha, 240, 320, 1.0, 0.0) || !op_is_const(g, c_top, -0.078125) {
+        return .None
+    }
+    let tmi = terrain_mix.to_u64()
+    if tmi >= g.ops.len() {
+        return .None
+    }
+    let (sloped_raw, carved) = match g.ops[tmi] {
+        .RangeChoice { input, min_inc, max_exc, when_in, when_out } => {
+            if input != when_out
+                || std.f64.to_bits(min_inc) != std.f64.to_bits(-1000000.0)
+                || std.f64.to_bits(max_exc) != std.f64.to_bits(1.5625) {
+                return .None
+            }
+            (input, when_in)
+        },
+        _ => { return .None },
+    }
+    let ci = carved.to_u64()
+    if ci >= g.ops.len() {
+        return .None
+    }
+    let cave_carve = match g.ops[ci] {
+        .Min(a, b) => if a == sloped_raw { b } else { return .None },
+        _ => { return .None },
+    }
+    let cci = cave_carve.to_u64()
+    if cci >= g.ops.len() {
+        return .None
+    }
+    let (cave_carve_raw, cave_y_fade) = match g.ops[cci] {
+        .Add(a, b) => (a, b),
+        _ => { return .None },
+    }
+    if !op_is_ygrad(g, cave_y_fade, 44, 58, 0.0, 2.0) {
+        return .None
+    }
+    let ccri = cave_carve_raw.to_u64()
+    if ccri >= g.ops.len() {
+        return .None
+    }
+    let (cave_weird, cave_bias) = match g.ops[ccri] {
+        .Add(a, b) => (a, b),
+        _ => { return .None },
+    }
+    if !op_is_const(g, cave_bias, -0.35) {
+        return .None
+    }
+    let cwi = cave_weird.to_u64()
+    if cwi >= g.ops.len() {
+        return .None
+    }
+    let (spaghetti_noise_idx, cave_raw, spaghetti_rarity) = match g.ops[cwi] {
+        .WeirdScaledSampler { noise_idx, input, rarity_type } => (noise_idx, input, rarity_type),
+        _ => { return .None },
+    }
+    if spaghetti_noise_idx.to_u64() >= g.noises.len() {
+        return .None
+    }
+    let cri = cave_raw.to_u64()
+    if cri >= g.ops.len() {
+        return .None
+    }
+    let (cave_noise_idx, cave_xz_scale, cave_y_scale) = match g.ops[cri] {
+        .Noise { noise_idx, xz_scale, y_scale } => (noise_idx, xz_scale, y_scale),
+        _ => { return .None },
+    }
+    if cave_noise_idx.to_u64() >= g.noises.len() {
+        return .None
+    }
+    let sri = sloped_raw.to_u64()
+    if sri >= g.ops.len() {
+        return .None
+    }
+    let (initial_density, base_3d) = match g.ops[sri] {
+        .Add(a, b) => (a, b),
+        _ => { return .None },
+    }
+    let b3i = base_3d.to_u64()
+    if b3i >= g.ops.len() {
+        return .None
+    }
+    let blended_idx = match g.ops[b3i] {
+        .BlendedNoise { blended_idx } => blended_idx,
+        _ => { return .None },
+    }
+    if blended_idx.to_u64() >= g.blended.len() {
+        return .None
+    }
+    let idi = initial_density.to_u64()
+    if idi >= g.ops.len() {
+        return .None
+    }
+    let qn_depth = match g.ops[idi] {
+        .Clamp { input, min, max } => {
+            if std.f64.to_bits(min) != std.f64.to_bits(-64.0)
+                || std.f64.to_bits(max) != std.f64.to_bits(64.0) {
+                return .None
+            }
+            input
+        },
+        _ => { return .None },
+    }
+    let qni = qn_depth.to_u64()
+    if qni >= g.ops.len() {
+        return .None
+    }
+    let scaled_depth = match g.ops[qni] {
+        .QuarterNegative(a) => a,
+        _ => { return .None },
+    }
+    let .Some(depth) = match_mul_const(g, scaled_depth, 4.0) else { return .None }
+    let di = depth.to_u64()
+    if di >= g.ops.len() {
+        return .None
+    }
+    let (y_grad, offset) = match g.ops[di] {
+        .Add(a, b) => (a, b),
+        _ => { return .None },
+    }
+    if !op_is_ygrad(g, y_grad, -64, 320, 1.5, -1.5) {
+        return .None
+    }
+    let oi = offset.to_u64()
+    if oi >= g.ops.len() {
+        return .None
+    }
+    let offset_spline_root = match g.ops[oi] {
+        .Spline { spline_root } => spline_root,
+        _ => { return .None },
+    }
+    let sroot = offset_spline_root.to_u64()
+    if sroot >= g.splines.coord_fns.len() || g.splines.is_const[sroot] {
+        return .None
+    }
+    let s_start = g.splines.point_starts[sroot].to_u64()
+    let s_count = g.splines.point_counts[sroot].to_u64()
+    for si in 0..s_count {
+        let vi = g.splines.values[s_start + si].to_u64()
+        if vi >= g.splines.is_const.len() || !g.splines.is_const[vi] {
+            return .None
+        }
+    }
+    let cfn = g.splines.coord_fns[sroot].to_u64()
+    if cfn >= g.spline_coord_fns.len() {
+        return .None
+    }
+    let cont_node = g.spline_coord_fns[cfn]
+    let ci2 = cont_node.to_u64()
+    if ci2 >= g.ops.len() {
+        return .None
+    }
+    let (cont_noise_idx, cont_xz_scale, cont_y_scale, shift_x, shift_y, shift_z) = match g.ops[ci2] {
+        .ShiftedNoise { noise_idx, xz_scale, y_scale, shift_x, shift_y, shift_z } => {
+            (noise_idx, xz_scale, y_scale, shift_x, shift_y, shift_z)
+        },
+        _ => { return .None },
+    }
+    if cont_y_scale != 0.0 || !op_is_const(g, shift_y, 0.0) || cont_noise_idx.to_u64() >= g.noises.len() {
+        return .None
+    }
+    let .Some(shift_x_raw) = match_mul_const(g, shift_x, 4.0) else { return .None }
+    let .Some(shift_z_raw) = match_mul_const(g, shift_z, 4.0) else { return .None }
+    let sxi = shift_x_raw.to_u64()
+    let szi = shift_z_raw.to_u64()
+    if sxi >= g.ops.len() || szi >= g.ops.len() {
+        return .None
+    }
+    let (shift_noise_idx, shift_xz_scale, shift_y_scale) = match g.ops[sxi] {
+        .Noise { noise_idx, xz_scale, y_scale } => (noise_idx, xz_scale, y_scale),
+        _ => { return .None },
+    }
+    if shift_y_scale != 0.0 || shift_noise_idx.to_u64() >= g.noises.len() {
+        return .None
+    }
+    match g.ops[szi] {
+        .ShiftB { noise_idx, xz_scale } => {
+            if noise_idx != shift_noise_idx || std.f64.to_bits(xz_scale) != std.f64.to_bits(shift_xz_scale) {
+                return .None
+            }
+        },
+        _ => { return .None },
+    }
+    .Some(OverworldDensityPlan {
+        shift_noise_idx,
+        shift_xz_scale,
+        shift_y_scale,
+        cont_noise_idx,
+        cont_xz_scale,
+        cont_y_scale,
+        offset_spline_root,
+        blended_idx,
+        cave_noise_idx,
+        cave_xz_scale,
+        cave_y_scale,
+        spaghetti_noise_idx,
+        spaghetti_rarity,
+    })
+}
+
+/// Evaluates the full Overworld `5 x 5 x ny` corner grid (`ny <= 49`) with octave-outer
+/// `BlendedNoise` batching and mathematically proven `|BlendedNoise| <= 2.0001` saturation
+/// skipping (`|initial_density| >= 3.6` when `top_alpha == 1.0 && bot_alpha == 1.0`).
+/// Bit-for-bit identical to calling `eval_column` on every `(cx, cz)` column.
+pub fn OverworldDensityPlan.eval_grid(
+    plan: OverworldDensityPlan,
+    r: NoiseRouter,
+    min_bx: i32,
+    min_bz: i32,
+    min_y: i32,
+    ny: u64,
+    mut out: [f64; 1225],
+) {
+    if ny > 49u64 {
+        for cx in 0..5u64 {
+            let wx = min_bx + cx.to_i32() * 4
+            for cz in 0..5u64 {
+                let wz = min_bz + cz.to_i32() * 4
+                let base_i = (cx * 5u64 + cz) * ny
+                plan.eval_column(r, wx, wz, min_y, ny, mut out, base_i)
+            }
+        }
+        return
+    }
+    let g = r.graph
+    let shift_noise = g.noises[plan.shift_noise_idx.to_u64()]
+    let cont_noise = g.noises[plan.cont_noise_idx.to_u64()]
+    let blended = g.blended[plan.blended_idx.to_u64()]
+    let cave_noise = g.noises[plan.cave_noise_idx.to_u64()]
+    let spag_noise = g.noises[plan.spaghetti_noise_idx.to_u64()]
+
+    let bot_alphas: [f64; 49] = [0.0; 49]
+    let top_alphas: [f64; 49] = [0.0; 49]
+    let y_grads: [f64; 49] = [0.0; 49]
+    let cave_fades: [f64; 49] = [0.0; 49]
+    for cy in 0..ny {
+        let wy_f = (min_y + cy.to_i32() * 8).to_f64()
+        bot_alphas[cy] = xb_math.clamped_lerp(0.0, 1.0, xb_math.inverse_lerp(wy_f, -64.0, -40.0))
+        top_alphas[cy] = xb_math.clamped_lerp(1.0, 0.0, xb_math.inverse_lerp(wy_f, 240.0, 320.0))
+        y_grads[cy] = xb_math.clamped_lerp(1.5, -1.5, xb_math.inverse_lerp(wy_f, -64.0, 320.0))
+        cave_fades[cy] = xb_math.clamped_lerp(0.0, 2.0, xb_math.inverse_lerp(wy_f, 44.0, 58.0))
+    }
+
+    let init_dens: [f64; 1225] = [0.0; 1225]
+    let active: [bool; 1225] = [false; 1225]
+    let pos_sat = 1.0 / 2.0 - 1.0 / 24.0
+    let neg_sat = -pos_sat
+    for cx in 0..5u64 {
+        let wx = min_bx + cx.to_i32() * 4
+        let wx_f = wx.to_f64()
+        let sx_base = wx_f * plan.shift_xz_scale
+        for cz in 0..5u64 {
+            let wz = min_bz + cz.to_i32() * 4
+            let wz_f = wz.to_f64()
+            let sz_base = wz_f * plan.shift_xz_scale
+            let shift_x = shift_noise.sample(sx_base, 0.0, sz_base) * 4.0
+            let shift_z = shift_noise.sample(sz_base, sx_base, 0.0) * 4.0
+            let cont_val = cont_noise.sample(
+                wx_f * plan.cont_xz_scale + shift_x,
+                0.0,
+                wz_f * plan.cont_xz_scale + shift_z,
+            )
+            let offset = (eval_spline_with_coord(g, plan.offset_spline_root, cont_val.to_f32(), 0u32) ?? 0.0f32).to_f64()
+            let base_i = (cx * 5u64 + cz) * ny
+            for cy in 0..ny {
+                let idx = base_i + cy
+                let ba = bot_alphas[cy]
+                if ba == 0.0 {
+                    let v = xb_math.clamp_f64(0.1171875 * 0.64, -1.0, 1.0)
+                    out[idx] = v / 2.0 - v * v * v / 24.0
+                    continue
+                }
+                let ta = top_alphas[cy]
+                if ta == 0.0 {
+                    let top_slid = -0.078125
+                    let slid = (1.0 + (ba * -1.0)) * 0.1171875 + (ba * top_slid)
+                    let v = xb_math.clamp_f64(slid * 0.64, -1.0, 1.0)
+                    out[idx] = v / 2.0 - v * v * v / 24.0
+                    continue
+                }
+                let scaled_depth = (y_grads[cy] + offset) * 4.0
+                let qn_depth = if scaled_depth > 0.0 { scaled_depth } else { scaled_depth * 0.25 }
+                let idens = xb_math.clamp_finite_f64(qn_depth, -64.0, 64.0)
+                if ta == 1.0 && ba == 1.0 {
+                    if idens >= 3.6 {
+                        out[idx] = pos_sat
+                        continue
+                    }
+                    if idens <= -3.6 {
+                        out[idx] = neg_sat
+                        continue
+                    }
+                }
+                init_dens[idx] = idens
+                active[idx] = true
+            }
+        }
+    }
+
+    let blended_out: [f64; 1225] = [0.0; 1225]
+    blended.eval_overworld_grid(min_bx, min_bz, min_y, ny, active, mut blended_out)
+
+    // Pre-mark corners that actually need cave_noise and evaluate it octave-outer once per chunk.
+    let cave_mask: [bool; 1225] = [false; 1225]
+    let any_cave = false
+    for cx in 0..5u64 {
+        for cz in 0..5u64 {
+            let base_i = (cx * 5u64 + cz) * ny
+            for cy in 0..ny {
+                let idx = base_i + cy
+                if !active[idx] {
+                    continue
+                }
+                let sloped_raw = init_dens[idx] + blended_out[idx]
+                if sloped_raw >= -1000000.0 && sloped_raw < 1.5625 && (-0.35) + cave_fades[cy] < sloped_raw {
+                    cave_mask[idx] = true
+                    any_cave = true
+                }
+            }
+        }
+    }
+    let cave_out: [f64; 1225] = [0.0; 1225]
+    if any_cave {
+        cave_noise.eval_overworld_grid(
+            min_bx, min_bz, min_y, ny,
+            plan.cave_xz_scale, plan.cave_y_scale,
+            cave_mask, mut cave_out,
+        )
+    }
+
+    for cx in 0..5u64 {
+        let wx_f = (min_bx + cx.to_i32() * 4).to_f64()
+        for cz in 0..5u64 {
+            let wz_f = (min_bz + cz.to_i32() * 4).to_f64()
+            let base_i = (cx * 5u64 + cz) * ny
+            for cy in 0..ny {
+                let idx = base_i + cy
+                if !active[idx] {
+                    continue
+                }
+                let ba = bot_alphas[cy]
+                let ta = top_alphas[cy]
+                let sloped_raw = init_dens[idx] + blended_out[idx]
+                let terrain_mix = if cave_mask[idx] {
+                    let cave_y_fade = cave_fades[cy]
+                    let wy_f = (min_y + cy.to_i32() * 8).to_f64()
+                    let rarity = rarity_map(plan.spaghetti_rarity, cave_out[idx])
+                    let s = spag_noise.sample(wx_f / rarity, wy_f / rarity, wz_f / rarity)
+                    let cave_weird = rarity * s.abs()
+                    let cave_carve = (cave_weird + (-0.35)) + cave_y_fade
+                    std.f64.min(sloped_raw, cave_carve)
+                } else {
+                    sloped_raw
+                }
+                let top_slid = (1.0 + (ta * -1.0)) * (-0.078125) + (ta * terrain_mix)
+                let slid = (1.0 + (ba * -1.0)) * 0.1171875 + (ba * top_slid)
+                let v = xb_math.clamp_f64(slid * 0.64, -1.0, 1.0)
+                out[idx] = v / 2.0 - v * v * v / 24.0
+            }
+        }
+    }
+}
+
+/// Evaluates one vertical column of Overworld `final_density` values spaced by `8` blocks
+/// starting at `min_y` into `out[base_i .. base_i + ny]`. Bit-for-bit identical to calling
+/// `r.eval_final_density(wx, min_y + cy * 8, wz)` for each `cy`, while computing the 2D
+/// `shift_x`, `shift_z`, `continents`, and `offset` spline once per column instead of `ny` times,
+/// skipping `BlendedNoise` at exact zero-weight boundary layers (`top_alpha == 0` / `bot_alpha == 0`),
+/// and skipping cave noise whenever `cave_y_fade - 0.35 >= sloped_raw` (all `wy >= 58`).
+pub fn OverworldDensityPlan.eval_column(
+    plan: OverworldDensityPlan,
+    r: NoiseRouter,
+    wx: i32,
+    wz: i32,
+    min_y: i32,
+    ny: u64,
+    mut out: [f64],
+    base_i: u64,
+) {
+    let g = r.graph
+    let wx_f = wx.to_f64()
+    let wz_f = wz.to_f64()
+    let shift_noise = g.noises[plan.shift_noise_idx.to_u64()]
+    let sx_base = wx_f * plan.shift_xz_scale
+    let sz_base = wz_f * plan.shift_xz_scale
+    let shift_x = shift_noise.sample(sx_base, 0.0, sz_base) * 4.0
+    let shift_z = shift_noise.sample(sz_base, sx_base, 0.0) * 4.0
+    let cont_val = g.noises[plan.cont_noise_idx.to_u64()].sample(
+        wx_f * plan.cont_xz_scale + shift_x,
+        0.0,
+        wz_f * plan.cont_xz_scale + shift_z,
+    )
+    let offset = (eval_spline_with_coord(g, plan.offset_spline_root, cont_val.to_f32(), 0u32) ?? 0.0f32).to_f64()
+    let blended = g.blended[plan.blended_idx.to_u64()]
+    let cave_noise = g.noises[plan.cave_noise_idx.to_u64()]
+    let spag_noise = g.noises[plan.spaghetti_noise_idx.to_u64()]
+
+    for cy in 0..ny {
+        let wy = min_y + cy.to_i32() * 8
+        let wy_f = wy.to_f64()
+        let bot_alpha = xb_math.clamped_lerp(0.0, 1.0, xb_math.inverse_lerp(wy_f, -64.0, -40.0))
+        let slid = if bot_alpha == 0.0 {
+            0.1171875
+        } else {
+            let top_alpha = xb_math.clamped_lerp(1.0, 0.0, xb_math.inverse_lerp(wy_f, 240.0, 320.0))
+            let top_slid = if top_alpha == 0.0 {
+                -0.078125
+            } else {
+                let y_grad = xb_math.clamped_lerp(1.5, -1.5, xb_math.inverse_lerp(wy_f, -64.0, 320.0))
+                let scaled_depth = (y_grad + offset) * 4.0
+                let qn_depth = if scaled_depth > 0.0 { scaled_depth } else { scaled_depth * 0.25 }
+                let initial_density = xb_math.clamp_finite_f64(qn_depth, -64.0, 64.0)
+                let sloped_raw = initial_density + blended.sample(wx, wy, wz)
+                let terrain_mix = if sloped_raw >= -1000000.0 && sloped_raw < 1.5625 {
+                    let cave_y_fade = xb_math.clamped_lerp(0.0, 2.0, xb_math.inverse_lerp(wy_f, 44.0, 58.0))
+                    if (-0.35) + cave_y_fade >= sloped_raw {
+                        sloped_raw
+                    } else {
+                        let cave_raw = cave_noise.sample(
+                            wx_f * plan.cave_xz_scale,
+                            wy_f * plan.cave_y_scale,
+                            wz_f * plan.cave_xz_scale,
+                        )
+                        let rarity = rarity_map(plan.spaghetti_rarity, cave_raw)
+                        let s = spag_noise.sample(wx_f / rarity, wy_f / rarity, wz_f / rarity)
+                        let cave_weird = rarity * s.abs()
+                        let cave_carve = (cave_weird + (-0.35)) + cave_y_fade
+                        std.f64.min(sloped_raw, cave_carve)
+                    }
+                } else {
+                    sloped_raw
+                }
+                (1.0 + (top_alpha * -1.0)) * (-0.078125) + (top_alpha * terrain_mix)
+            }
+            (1.0 + (bot_alpha * -1.0)) * 0.1171875 + (bot_alpha * top_slid)
+        }
+        let v = xb_math.clamp_f64(slid * 0.64, -1.0, 1.0)
+        out[base_i + cy] = v / 2.0 - v * v * v / 24.0
+    }
+}
+
+/// Deterministic vanilla-shaped Overworld `NoiseRouter` seeded from world seed.
+pub fn NoiseRouter.overworld(seed: i64) -> NoiseRouter {
+    let base_rng = xb_rng.RandomSource.xoroshiro(seed)
+    let factory = base_rng.fork_positional()
+    let g = DensityGraph.new()
+    g.reserve(56, 15, 1, 0, 7, 6, 1)
+
+    let zero = g.add_op(DfOp.Constant(0.0))
+
+    let n_shift_x = g.add_noise(move make_seeded_noise(factory, "minecraft:offset", -3, move [1.0, 1.0, 1.0, 0.0]))
+    let n_temp = g.add_noise(move make_seeded_noise(factory, "minecraft:temperature", -10, move [1.5, 0.0, 1.0, 0.0, 0.0, 0.0]))
+    let n_veg = g.add_noise(move make_seeded_noise(factory, "minecraft:vegetation", -8, move [1.0, 1.0, 0.0, 0.0, 0.0, 0.0]))
+    let n_cont = g.add_noise(move make_seeded_noise(factory, "minecraft:continentalness", -9, move [1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0]))
+    let n_eros = g.add_noise(move make_seeded_noise(factory, "minecraft:erosion", -9, move [1.0, 1.0, 0.0, 1.0, 1.0]))
+    let n_ridge = g.add_noise(move make_seeded_noise(factory, "minecraft:ridge", -7, move [1.0, 2.0, 1.0, 0.0, 0.0, 0.0]))
+    let n_barrier = g.add_noise(move make_seeded_noise(factory, "minecraft:aquifer_barrier", -3, move [1.0]))
+    let n_flood = g.add_noise(move make_seeded_noise(factory, "minecraft:aquifer_fluid_level_floodedness", -7, move [1.0]))
+    let n_spread = g.add_noise(move make_seeded_noise(factory, "minecraft:aquifer_fluid_level_spread", -5, move [1.0]))
+    let n_lava = g.add_noise(move make_seeded_noise(factory, "minecraft:aquifer_lava", -1, move [1.0]))
+    let n_cave = g.add_noise(move make_seeded_noise(factory, "minecraft:cave_cheese", -8, move [0.5, 1.0, 2.0, 1.0, 2.0, 1.0, 0.0, 2.0, 0.0]))
+    let n_spaghetti = g.add_noise(move make_seeded_noise(factory, "minecraft:spaghetti_3d_1", -7, move [1.0]))
+    let n_vein_t = g.add_noise(move make_seeded_noise(factory, "minecraft:ore_veininess", -8, move [1.0]))
+    let n_vein_a = g.add_noise(move make_seeded_noise(factory, "minecraft:ore_vein_a", -7, move [1.0]))
+    let n_vein_g = g.add_noise(move make_seeded_noise(factory, "minecraft:ore_gap", -5, move [1.0]))
+
+    let b_rng = factory.from_hash_of("minecraft:base_3d_noise")
+    let b_idx = g.add_blended(move BlendedNoise.create(mut b_rng, 0.25, 0.125, 80.0, 160.0, 8.0))
+    let base_3d = g.add_op(DfOp.BlendedNoise { blended_idx: b_idx })
+
+    let shift_x_raw = g.add_op(DfOp.Noise { noise_idx: n_shift_x, xz_scale: 0.25, y_scale: 0.0 })
+    let shift_z_raw = g.add_op(DfOp.ShiftB { noise_idx: n_shift_x, xz_scale: 0.25 })
+    let c_four = g.add_op(DfOp.Constant(4.0))
+    let shift_x = g.add_op(DfOp.Mul(shift_x_raw, c_four))
+    let shift_z = g.add_op(DfOp.Mul(shift_z_raw, c_four))
+
+    let temperature = g.add_op(DfOp.ShiftedNoise { noise_idx: n_temp, xz_scale: 0.25, y_scale: 0.0, shift_x, shift_y: zero, shift_z })
+    let vegetation = g.add_op(DfOp.ShiftedNoise { noise_idx: n_veg, xz_scale: 0.25, y_scale: 0.0, shift_x, shift_y: zero, shift_z })
+    let continents = g.add_op(DfOp.ShiftedNoise { noise_idx: n_cont, xz_scale: 0.25, y_scale: 0.0, shift_x, shift_y: zero, shift_z })
+    let erosion = g.add_op(DfOp.ShiftedNoise { noise_idx: n_eros, xz_scale: 0.25, y_scale: 0.0, shift_x, shift_y: zero, shift_z })
+    let ridges = g.add_op(DfOp.ShiftedNoise { noise_idx: n_ridge, xz_scale: 0.25, y_scale: 0.0, shift_x, shift_y: zero, shift_z })
+
+    let cont_cfn = g.add_spline_coord_fn(continents)
+    let off_v0 = g.splines.add_constant(-1.1f32)
+    let off_v1 = g.splines.add_constant(-0.51f32)
+    let off_v2 = g.splines.add_constant(-0.15f32)
+    let off_v3 = g.splines.add_constant(0.03f32)
+    let off_v4 = g.splines.add_constant(0.28f32)
+    let off_v5 = g.splines.add_constant(0.55f32)
+    let offset_spline = g.splines.add_multipoint(
+        cont_cfn,
+        [-1.1f32, -0.45f32, -0.19f32, -0.11f32, 0.3f32, 0.8f32],
+        [off_v0, off_v1, off_v2, off_v3, off_v4, off_v5],
+        [0.0f32, 0.0f32, 0.0f32, 0.3f32, 0.4f32, 0.2f32],
+    )
+    let offset = g.add_op(DfOp.Spline { spline_root: offset_spline })
+
+    let y_grad = g.add_op(DfOp.YClampedGradient { from_y: -64, to_y: 320, from_val: 1.5, to_val: -1.5 })
+    let depth = g.add_op(DfOp.Add(y_grad, offset))
+
+    let scaled_depth = g.add_op(DfOp.Mul(depth, c_four))
+    let qn_depth = g.add_op(DfOp.QuarterNegative(scaled_depth))
+    let initial_density = g.add_op(DfOp.Clamp { input: qn_depth, min: -64.0, max: 64.0 })
+
+    let sloped_raw = g.add_op(DfOp.Add(initial_density, base_3d))
+    let cave_raw = g.add_op(DfOp.Noise { noise_idx: n_cave, xz_scale: 1.0, y_scale: 0.6666667 })
+    let cave_weird = g.add_op(DfOp.WeirdScaledSampler { noise_idx: n_spaghetti, input: cave_raw, rarity_type: RarityType.Type1 })
+    let cave_bias = g.add_op(DfOp.Constant(-0.35))
+    let cave_carve_raw = g.add_op(DfOp.Add(cave_weird, cave_bias))
+    // Smoothly fade spaghetti carving out between Y=44..58 so surface hills stay intact.
+    let cave_y_fade = g.add_op(DfOp.YClampedGradient { from_y: 44, to_y: 58, from_val: 0.0, to_val: 2.0 })
+    let cave_carve = g.add_op(DfOp.Add(cave_carve_raw, cave_y_fade))
+    let carved = g.add_op(DfOp.Min(sloped_raw, cave_carve))
+    let terrain_mix = g.add_op(DfOp.RangeChoice {
+        input: sloped_raw,
+        min_inc: -1000000.0,
+        max_exc: 1.5625,
+        when_in: carved,
+        when_out: sloped_raw,
+    })
+
+    let top_alpha = g.add_op(DfOp.YClampedGradient { from_y: 240, to_y: 320, from_val: 1.0, to_val: 0.0 })
+    let c_top = g.add_op(DfOp.Constant(-0.078125))
+    let top_slid = make_lerp_node(mut g, top_alpha, c_top, terrain_mix)
+
+    let bot_alpha = g.add_op(DfOp.YClampedGradient { from_y: -64, to_y: -40, from_val: 0.0, to_val: 1.0 })
+    let c_bot = g.add_op(DfOp.Constant(0.1171875))
+    let slid = make_lerp_node(mut g, bot_alpha, c_bot, top_slid)
+
+    let c_064 = g.add_op(DfOp.Constant(0.64))
+    let final_raw = g.add_op(DfOp.Mul(slid, c_064))
+    let final_density = g.add_op(DfOp.Squeeze(final_raw))
+
+    let barrier = g.add_op(DfOp.Noise { noise_idx: n_barrier, xz_scale: 1.0, y_scale: 0.5 })
+    let fluid_level_floodedness = g.add_op(DfOp.Noise { noise_idx: n_flood, xz_scale: 1.0, y_scale: 0.67 })
+    let fluid_level_spread = g.add_op(DfOp.Noise { noise_idx: n_spread, xz_scale: 1.0, y_scale: 0.7142857142857143 })
+    let lava = g.add_op(DfOp.Noise { noise_idx: n_lava, xz_scale: 1.0, y_scale: 1.0 })
+    let vein_toggle = g.add_op(DfOp.Noise { noise_idx: n_vein_t, xz_scale: 1.5, y_scale: 1.5 })
+    let vein_ridged = g.add_op(DfOp.Abs(g.add_op(DfOp.Noise { noise_idx: n_vein_a, xz_scale: 4.0, y_scale: 4.0 })))
+    let vein_gap = g.add_op(DfOp.Noise { noise_idx: n_vein_g, xz_scale: 1.0, y_scale: 1.0 })
+
+    NoiseRouter {
+        graph: g,
+        barrier,
+        fluid_level_floodedness,
+        fluid_level_spread,
+        lava,
+        temperature,
+        vegetation,
+        continents,
+        erosion,
+        depth,
+        ridges,
+        initial_density,
+        final_density,
+        vein_toggle,
+        vein_ridged,
+        vein_gap,
+    }
+}
+
+/// Deterministic vanilla-shaped Nether `NoiseRouter` (solid floor + ceiling + caverns).
+pub fn NoiseRouter.nether(seed: i64) -> NoiseRouter {
+    let base_rng = xb_rng.RandomSource.xoroshiro(seed)
+    let factory = base_rng.fork_positional()
+    let g = DensityGraph.new()
+    g.reserve(25, 2, 1, 0, 0, 0, 0)
+    let zero = g.add_op(DfOp.Constant(0.0))
+
+    let n_temp = g.add_noise(move make_seeded_noise(factory, "minecraft:nether/temperature", -7, move [1.0, 1.0]))
+    let n_veg = g.add_noise(move make_seeded_noise(factory, "minecraft:nether/vegetation", -7, move [1.0, 1.0]))
+    let b_rng = factory.from_hash_of("minecraft:nether/base_3d_noise")
+    let b_idx = g.add_blended(move BlendedNoise.create(mut b_rng, 0.25, 0.375, 80.0, 60.0, 8.0))
+    let base_3d = g.add_op(DfOp.BlendedNoise { blended_idx: b_idx })
+
+    let temperature = g.add_op(DfOp.Noise { noise_idx: n_temp, xz_scale: 0.25, y_scale: 0.0 })
+    let vegetation = g.add_op(DfOp.Noise { noise_idx: n_veg, xz_scale: 0.25, y_scale: 0.0 })
+
+    let c_ceil = g.add_op(DfOp.Constant(0.9375))
+    let ceil_alpha = g.add_op(DfOp.YClampedGradient { from_y: 104, to_y: 128, from_val: 1.0, to_val: 0.0 })
+    let with_ceil = make_lerp_node(mut g, ceil_alpha, c_ceil, base_3d)
+
+    let c_floor = g.add_op(DfOp.Constant(2.5))
+    let floor_alpha = g.add_op(DfOp.YClampedGradient { from_y: -8, to_y: 24, from_val: 0.0, to_val: 1.0 })
+    let with_floor = make_lerp_node(mut g, floor_alpha, c_floor, with_ceil)
+
+    let c_064 = g.add_op(DfOp.Constant(0.64))
+    let scaled = g.add_op(DfOp.Mul(with_floor, c_064))
+    let final_density = g.add_op(DfOp.Squeeze(scaled))
+
+    NoiseRouter {
+        graph: g,
+        barrier: zero,
+        fluid_level_floodedness: zero,
+        fluid_level_spread: zero,
+        lava: zero,
+        temperature,
+        vegetation,
+        continents: zero,
+        erosion: zero,
+        depth: zero,
+        ridges: zero,
+        initial_density: with_floor,
+        final_density,
+        vein_toggle: zero,
+        vein_ridged: zero,
+        vein_gap: zero,
+    }
+}
+
+/// Deterministic vanilla-shaped End `NoiseRouter` (central island, void moat, outer ring islands).
+pub fn NoiseRouter.the_end(seed: i64) -> NoiseRouter {
+    let base_rng = xb_rng.RandomSource.xoroshiro(seed)
+    let factory = base_rng.fork_positional()
+    let g = DensityGraph.new()
+    g.reserve(25, 0, 1, 1, 0, 0, 0)
+    let zero = g.add_op(DfOp.Constant(0.0))
+
+    let _ = g.add_end_islands(seed)
+    let islands = g.add_op(DfOp.EndIslands(seed.cast_unsigned()))
+    let b_rng = factory.from_hash_of("minecraft:end/base_3d_noise")
+    let b_idx = g.add_blended(move BlendedNoise.create(mut b_rng, 0.25, 0.25, 80.0, 160.0, 4.0))
+    let base_3d = g.add_op(DfOp.BlendedNoise { blended_idx: b_idx })
+    let sloped_cheese = g.add_op(DfOp.Add(islands, base_3d))
+
+    let c_top = g.add_op(DfOp.Constant(-23.4375))
+    let top_alpha = g.add_op(DfOp.YClampedGradient { from_y: 56, to_y: 312, from_val: 1.0, to_val: 0.0 })
+    let with_top = make_lerp_node(mut g, top_alpha, c_top, sloped_cheese)
+
+    let c_bot = g.add_op(DfOp.Constant(-0.234375))
+    let bot_alpha = g.add_op(DfOp.YClampedGradient { from_y: 4, to_y: 32, from_val: 0.0, to_val: 1.0 })
+    let with_bot = make_lerp_node(mut g, bot_alpha, c_bot, with_top)
+
+    let c_064 = g.add_op(DfOp.Constant(0.64))
+    let scaled = g.add_op(DfOp.Mul(with_bot, c_064))
+    let final_density = g.add_op(DfOp.Squeeze(scaled))
+
+    NoiseRouter {
+        graph: g,
+        barrier: zero,
+        fluid_level_floodedness: zero,
+        fluid_level_spread: zero,
+        lava: zero,
+        temperature: zero,
+        vegetation: zero,
+        continents: zero,
+        erosion: islands,
+        depth: zero,
+        ridges: zero,
+        initial_density: sloped_cheese,
+        final_density,
+        vein_toggle: zero,
+        vein_ridged: zero,
+        vein_gap: zero,
+    }
+}
+
+/// Realistic steady-state Overworld final-density evaluation benchmark.
+@overflow(wrap)
+pub fn bench_density_router_eval(mut b: std.perf.Bencher) -> u64 {
+    let r = NoiseRouter.overworld(42)
+    let acc: u64 = 0
+    let step: u64 = 0
+    while b.step() {
+        for i in 0u64..32u64 {
+            let bx = ((i * 7 + step) & 63).to_i32() - 32
+            let by = ((i * 13 + step) & 255).to_i32() - 64
+            let bz = ((i * 29 + step) & 63).to_i32() - 32
+            let v = r.eval_final_density(bx, by, bz)
+            acc = acc.wrapping_add(std.f64.to_bits(v))
+        }
+        step = step.wrapping_add(1)
+    }
+    acc
+}

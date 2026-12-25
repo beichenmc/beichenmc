@@ -1,0 +1,1257 @@
+/// Recipe book: join sync, unlock/remove, settings/seen packets, inventory
+/// advancement unlocks, and recipe-book placement (`PLACE_RECIPE`).
+namespace xb_server
+
+pub const RB_PKT_UPDATE_RECIPES: i32 = 137
+pub const RB_PKT_PLACE_GHOST: i32 = 65
+
+@derive(Copy)
+struct RbAddSpec {
+    pub display_id: i32,
+    pub notify: bool,
+    pub highlight: bool,
+}
+
+priv fn rb_item_id(srv: ServerState, name: str) -> u32 {
+    resolve_item_id(srv, name) ?? 1u32
+}
+
+priv fn rb_holder_set(mut w: xb_proto.PacketWriter, ids: [u32]) {
+    w.write_varint(ids.len().to_i32() + 1)
+    for i in 0..ids.len() {
+        w.write_varint(ids[i].cast_signed())
+    }
+}
+
+priv fn rb_holder_choice(mut w: xb_proto.PacketWriter, c: xb_menu.IngredientChoice) {
+    if !c.tag.is_empty() {
+        w.write_varint(0)
+        w.write_str(c.tag)
+    } else {
+        rb_holder_set(mut w, c.item_ids.view_of())
+    }
+}
+
+priv fn rb_slot_ingredient(mut w: xb_proto.PacketWriter, c: xb_menu.IngredientChoice) {
+    w.write_varint(6)
+    rb_holder_choice(mut w, c)
+}
+
+priv fn rb_slot_template(mut w: xb_proto.PacketWriter, item_id: u32, count: i32) {
+    w.write_varint(5)
+    w.write_varint(item_id.cast_signed())
+    w.write_varint(count)
+    w.write_varint(0)
+    w.write_varint(0)
+}
+
+priv fn rb_slot_empty(mut w: xb_proto.PacketWriter) {
+    w.write_varint(0)
+}
+
+priv fn rb_slot_item(mut w: xb_proto.PacketWriter, item_id: u32) {
+    w.write_varint(4)
+    w.write_varint(item_id.cast_signed())
+}
+
+priv fn rb_slot_stack(mut w: xb_proto.PacketWriter, item_id: u32, count: u8) {
+    w.write_varint(5)
+    w.write_varint(item_id.cast_signed())
+    w.write_varint(count.to_i32())
+    w.write_varint(0)
+    w.write_varint(0)
+}
+
+priv fn rb_slot_choice(mut w: xb_proto.PacketWriter, choice: xb_menu.IngredientChoice) {
+    if xb_menu.choice_is_empty(choice) {
+        rb_slot_empty(mut w)
+    } else {
+        rb_slot_ingredient(mut w, choice)
+    }
+}
+
+priv fn rb_write_recipe_display(
+    srv: ServerState,
+    mut w: xb_proto.PacketWriter,
+    dref: xb_menu.RecipeDisplayRef,
+) {
+    let book = srv.recipes
+    let station_crafting = rb_item_id(srv, "minecraft:crafting_table")
+    if dref.kind == 1u8 {
+        let r = book.shaped[dref.idx.to_u64()]
+        w.write_varint(1)
+        w.write_varint(r.width.to_i32())
+        w.write_varint(r.height.to_i32())
+        w.write_varint(r.pattern.len().to_i32())
+        for i in 0..r.pattern.len() {
+            rb_slot_choice(mut w, r.pattern[i])
+        }
+        rb_slot_stack(mut w, r.result_item_id, r.result_count)
+        rb_slot_item(mut w, station_crafting)
+        return
+    }
+    if dref.kind == 0u8 {
+        let r = book.shapeless[dref.idx.to_u64()]
+        w.write_varint(0)
+        w.write_varint(r.ingredients.len().to_i32())
+        for i in 0..r.ingredients.len() {
+            rb_slot_choice(mut w, r.ingredients[i])
+        }
+        rb_slot_stack(mut w, r.result_item_id, r.result_count)
+        rb_slot_item(mut w, station_crafting)
+        return
+    }
+    if dref.kind == 2u8 {
+        let station_name = if dref.cook_kind == 0u8 {
+            "minecraft:furnace"
+        } else if dref.cook_kind == 1u8 {
+            "minecraft:blast_furnace"
+        } else if dref.cook_kind == 2u8 {
+            "minecraft:smoker"
+        } else {
+            "minecraft:campfire"
+        }
+        let in_ids: Vec<u32> = Vec.new()
+        let in_tag = ""
+        let res_id: u32 = 0u32
+        let res_count: u8 = 1u8
+        let dur: u32 = 200u32
+        let xp: f32 = 0.0f32
+        let found = false
+        if dref.cook_kind == 0u8 {
+            if book.smelting.get_view(dref.idx.to_u64()) is .Some(r) {
+                for i in 0..r.input_ids.len() { in_ids.push(r.input_ids[i]) }
+                in_tag = r.input_tag.clone()
+                res_id = r.result_item_id
+                res_count = r.result_count
+                dur = r.cooking_time
+                xp = r.experience
+                found = true
+            }
+        } else if dref.cook_kind == 1u8 {
+            if book.blasting.get_view(dref.idx.to_u64()) is .Some(r) {
+                for i in 0..r.input_ids.len() { in_ids.push(r.input_ids[i]) }
+                in_tag = r.input_tag.clone()
+                res_id = r.result_item_id
+                res_count = r.result_count
+                dur = r.cooking_time
+                xp = r.experience
+                found = true
+            }
+        } else if dref.cook_kind == 2u8 {
+            if book.smoking.get_view(dref.idx.to_u64()) is .Some(r) {
+                for i in 0..r.input_ids.len() { in_ids.push(r.input_ids[i]) }
+                in_tag = r.input_tag.clone()
+                res_id = r.result_item_id
+                res_count = r.result_count
+                dur = r.cooking_time
+                xp = r.experience
+                found = true
+            }
+        } else {
+            if book.campfire.get_view(dref.idx.to_u64()) is .Some(r) {
+                for i in 0..r.input_ids.len() { in_ids.push(r.input_ids[i]) }
+                in_tag = r.input_tag.clone()
+                res_id = r.result_item_id
+                res_count = r.result_count
+                dur = r.cooking_time
+                xp = r.experience
+                found = true
+            }
+        }
+        if !found {
+            rb_slot_empty(mut w)
+            return
+        }
+        w.write_varint(2)
+        if in_tag.is_empty() {
+            w.write_varint(6)
+            rb_holder_set(mut w, in_ids.view_of())
+        } else {
+            w.write_varint(6)
+            w.write_varint(0)
+            w.write_str(in_tag)
+        }
+        w.write_varint(1) // AnyFuel
+        rb_slot_stack(mut w, res_id, res_count)
+        rb_slot_item(mut w, rb_item_id(srv, station_name))
+        w.write_varint(dur.cast_signed())
+        w.write_f32_be(xp)
+        return
+    }
+    if dref.kind == 3u8 {
+        let rid = dref.recipe_id.clone()
+        let inputs: Vec<u32> = Vec.new()
+        let res_id0: u32 = 0u32
+        let res_count0: u8 = 1u8
+        let first_found = false
+        let first = book.stonecutting[dref.idx.to_u64()]
+        for i in 0..book.stonecutting.len() {
+            if book.stonecutting[i].id == rid {
+                let iid = book.stonecutting[i].input_id
+                let dup = false
+                for j in 0..inputs.len() {
+                    if inputs[j] == iid { dup = true; break }
+                }
+                if !dup { inputs.push(iid) }
+            }
+        }
+        let _ = res_id0
+        let _ = res_count0
+        let _ = first_found
+        w.write_varint(3)
+        w.write_varint(6)
+        rb_holder_set(mut w, inputs.view_of())
+        rb_slot_stack(mut w, first.result_item_id, first.result_count)
+        rb_slot_item(mut w, rb_item_id(srv, "minecraft:stonecutter"))
+        return
+    }
+    if dref.kind == 5u8 {
+        let r = book.transmutes[dref.idx.to_u64()]
+        let mat_count = r.material_min + dref.sub.to_i32()
+        w.write_varint(0)
+        w.write_varint(1i32 + mat_count)
+        rb_slot_ingredient(mut w, r.input)
+        for _ in 0..mat_count {
+            rb_slot_ingredient(mut w, r.material)
+        }
+        let res_count = r.result_count.to_i32() + if r.add_material_count { mat_count } else { 0i32 }
+        if r.result_item_id != 0u32 {
+            rb_slot_template(mut w, r.result_item_id, res_count)
+        } else {
+            w.write_varint(10)
+            w.write_varint(r.input.item_ids.len().to_i32())
+            for k in 0..r.input.item_ids.len() {
+                rb_slot_template(mut w, r.input.item_ids[k], res_count)
+            }
+        }
+        rb_slot_item(mut w, station_crafting)
+        return
+    }
+    if dref.kind == 6u8 {
+        let r = book.dyes[dref.idx.to_u64()]
+        w.write_varint(0)
+        w.write_varint(2)
+        rb_slot_ingredient(mut w, r.target)
+        w.write_varint(3)
+        rb_slot_ingredient(mut w, r.dye)
+        let dye_comp = xb_proto.component_id_by_name("dye")
+        w.write_varint(if dye_comp < 0 { 0 } else { dye_comp })
+        w.write_varint(7)
+        w.write_varint(3)
+        rb_slot_ingredient(mut w, r.dye)
+        w.write_varint(if dye_comp < 0 { 0 } else { dye_comp })
+        rb_slot_ingredient(mut w, r.target)
+        rb_slot_item(mut w, station_crafting)
+        return
+    }
+    if dref.kind == 7u8 {
+        let r = book.imbues[dref.idx.to_u64()]
+        w.write_varint(1)
+        w.write_varint(3)
+        w.write_varint(3)
+        w.write_varint(9)
+        for k in 0..9u64 {
+            if k == 4u64 {
+                w.write_varint(2)
+                rb_slot_ingredient(mut w, r.source)
+            } else {
+                rb_slot_ingredient(mut w, r.material)
+            }
+        }
+        w.write_varint(2)
+        rb_slot_template(mut w, r.result_item_id, r.result_count.to_i32())
+        rb_slot_item(mut w, station_crafting)
+        return
+    }
+    let r = book.smithing[dref.idx.to_u64()]
+    w.write_varint(4)
+    if r.has_template { rb_slot_choice(mut w, r.template) } else { rb_slot_empty(mut w) }
+    rb_slot_choice(mut w, r.base)
+    if r.has_addition { rb_slot_choice(mut w, r.addition) } else { rb_slot_empty(mut w) }
+    if r.is_trim {
+        w.write_varint(8)
+        rb_slot_choice(mut w, r.base)
+        rb_slot_choice(mut w, r.addition)
+        let pat_idx = menu_registry_index(srv, "minecraft:trim_pattern", r.pattern)
+        if pat_idx >= 0 {
+            w.write_varint(pat_idx + 1)
+        } else {
+            w.write_varint(0)
+        }
+    } else {
+        rb_slot_stack(mut w, r.result_item_id, r.result_count)
+    }
+    rb_slot_item(mut w, rb_item_id(srv, "minecraft:smithing_table"))
+}
+
+priv fn rb_push_choice(mut out: Vec<xb_menu.IngredientChoice>, c: xb_menu.IngredientChoice) {
+    out.push(xb_menu.clone_choice(c))
+}
+
+priv fn rb_write_requirements(
+    srv: ServerState,
+    mut w: xb_proto.PacketWriter,
+    dref: xb_menu.RecipeDisplayRef,
+) {
+    let book = srv.recipes
+    let reqs: Vec<xb_menu.IngredientChoice> = Vec.new()
+    if dref.kind == 1u8 {
+        let r = book.shaped[dref.idx.to_u64()]
+        for i in 0..r.pattern.len() {
+            if !xb_menu.choice_is_empty(r.pattern[i]) {
+                rb_push_choice(mut reqs, r.pattern[i])
+            }
+        }
+    } else if dref.kind == 0u8 {
+        let r = book.shapeless[dref.idx.to_u64()]
+        for i in 0..r.ingredients.len() {
+            rb_push_choice(mut reqs, r.ingredients[i])
+        }
+    } else if dref.kind == 5u8 {
+        let r = book.transmutes[dref.idx.to_u64()]
+        rb_push_choice(mut reqs, r.input)
+        for _ in 0..r.material_max {
+            rb_push_choice(mut reqs, r.material)
+        }
+    } else if dref.kind == 6u8 {
+        let r = book.dyes[dref.idx.to_u64()]
+        rb_push_choice(mut reqs, r.target)
+        rb_push_choice(mut reqs, r.dye)
+    } else if dref.kind == 7u8 {
+        let r = book.imbues[dref.idx.to_u64()]
+        for i in 0..9u64 {
+            if i == 4u64 {
+                rb_push_choice(mut reqs, r.source)
+            } else {
+                rb_push_choice(mut reqs, r.material)
+            }
+        }
+    } else if dref.kind == 2u8 {
+        let in_ids: Vec<u32> = Vec.new()
+        let in_tag = ""
+        let found = false
+        if dref.cook_kind == 0u8 {
+            if book.smelting.get_view(dref.idx.to_u64()) is .Some(r) {
+                for i in 0..r.input_ids.len() { in_ids.push(r.input_ids[i]) }
+                in_tag = r.input_tag.clone()
+                found = true
+            }
+        } else if dref.cook_kind == 1u8 {
+            if book.blasting.get_view(dref.idx.to_u64()) is .Some(r) {
+                for i in 0..r.input_ids.len() { in_ids.push(r.input_ids[i]) }
+                in_tag = r.input_tag.clone()
+                found = true
+            }
+        } else if dref.cook_kind == 2u8 {
+            if book.smoking.get_view(dref.idx.to_u64()) is .Some(r) {
+                for i in 0..r.input_ids.len() { in_ids.push(r.input_ids[i]) }
+                in_tag = r.input_tag.clone()
+                found = true
+            }
+        } else {
+            if book.campfire.get_view(dref.idx.to_u64()) is .Some(r) {
+                for i in 0..r.input_ids.len() { in_ids.push(r.input_ids[i]) }
+                in_tag = r.input_tag.clone()
+                found = true
+            }
+        }
+        if found {
+            reqs.push(xb_menu.IngredientChoice { item_ids: move in_ids, tag: in_tag })
+        }
+    } else if dref.kind == 3u8 {
+        let rid = dref.recipe_id.clone()
+        let ids: Vec<u32> = Vec.new()
+        for i in 0..book.stonecutting.len() {
+            if book.stonecutting[i].id == rid {
+                let iid = book.stonecutting[i].input_id
+                let dup = false
+                for j in 0..ids.len() {
+                    if ids[j] == iid { dup = true; break }
+                }
+                if !dup { ids.push(iid) }
+            }
+        }
+        reqs.push(xb_menu.IngredientChoice { item_ids: move ids, tag: "" })
+    } else {
+        let r = book.smithing[dref.idx.to_u64()]
+        if r.has_template && !xb_menu.choice_is_empty(r.template) {
+            rb_push_choice(mut reqs, r.template)
+        }
+        rb_push_choice(mut reqs, r.base)
+        if r.has_addition && !xb_menu.choice_is_empty(r.addition) {
+            rb_push_choice(mut reqs, r.addition)
+        }
+    }
+    w.write_bool(true)
+    w.write_varint(reqs.len().to_i32())
+    for i in 0..reqs.len() {
+        rb_holder_choice(mut w, reqs[i])
+    }
+}
+
+priv fn rb_category_name(dref: xb_menu.RecipeDisplayRef) -> str {
+    if dref.kind <= 1u8 || dref.kind == 5u8 || dref.kind == 6u8 || dref.kind == 7u8 {
+        if dref.category == "building" { return "crafting_building_blocks" }
+        if dref.category == "redstone" { return "crafting_redstone" }
+        if dref.category == "equipment" { return "crafting_equipment" }
+        return "crafting_misc"
+    }
+    if dref.kind == 3u8 { return "stonecutter" }
+    if dref.kind == 4u8 { return "smithing" }
+    dref.category.clone()
+}
+
+priv fn rb_write_entry(
+    srv: ServerState,
+    mut w: xb_proto.PacketWriter,
+    spec: RbAddSpec,
+) {
+    let book = srv.recipes
+    let did = spec.display_id
+    if did < 0 || did.to_u64() >= book.displays.len() {
+        return
+    }
+    let dref = book.displays[did.to_u64()]
+    w.write_varint(did)
+    rb_write_recipe_display(srv, mut w, dref)
+    if dref.group_id >= 0 {
+        w.write_varint(dref.group_id + 1)
+    } else {
+        w.write_varint(0)
+    }
+    w.write_varint(book.category_id(rb_category_name(dref)))
+    rb_write_requirements(srv, mut w, dref)
+    let flags: u8 = (if spec.notify { 1u8 } else { 0u8 }) | (if spec.highlight { 2u8 } else { 0u8 })
+    w.write_u8(flags)
+}
+
+priv fn rb_send_body(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    pkt_id: i32,
+    body: xb_proto.PacketWriter,
+) -> bool needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.buf.push_bytes(body.view_of())
+    send_packet_from_writer(mut srv, conn, pkt_id)
+}
+
+priv fn rb_send_add(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    specs: [RbAddSpec],
+    replace: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let w = xb_proto.PacketWriter.with_capacity(2048)
+    w.write_varint(specs.len().to_i32())
+    for i in 0..specs.len() {
+        rb_write_entry(srv, mut w, specs[i])
+    }
+    w.write_bool(replace)
+    rb_send_body(mut srv, conn, xb_proto.PLAY_CB_RECIPE_BOOK_ADD, w)
+}
+
+priv fn rb_send_remove(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    ids: [i32],
+) -> bool needs { xb_net.NetTransport } {
+    let w = xb_proto.PacketWriter.with_capacity(64)
+    w.write_varint(ids.len().to_i32())
+    for i in 0..ids.len() {
+        w.write_varint(ids[i])
+    }
+    rb_send_body(mut srv, conn, xb_proto.PLAY_CB_RECIPE_BOOK_REMOVE, w)
+}
+
+priv fn rb_send_settings(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    rb: xb_menu.PlayerRecipeBook,
+) -> bool needs { xb_net.NetTransport } {
+    let w = xb_proto.PacketWriter.with_capacity(16)
+    w.write_bool(rb.crafting_open)
+    w.write_bool(rb.crafting_filtering)
+    w.write_bool(rb.furnace_open)
+    w.write_bool(rb.furnace_filtering)
+    w.write_bool(rb.blasting_open)
+    w.write_bool(rb.blasting_filtering)
+    w.write_bool(rb.smoker_open)
+    w.write_bool(rb.smoker_filtering)
+    rb_send_body(mut srv, conn, xb_proto.PLAY_CB_RECIPE_BOOK_SETTINGS, w)
+}
+
+priv fn rb_sort_unique(mut v: Vec<u32>) -> Vec<u32> {
+    v.sort()
+    let out: Vec<u32> = Vec.with_capacity(v.len())
+    for i in 0..v.len() {
+        if out.is_empty() || out[out.len() - 1u64] != v[i] {
+            out.push(v[i])
+        }
+    }
+    out
+}
+
+pub fn rb_send_update_recipes(mut srv: ServerState, conn: xb_net.ConnId) -> bool needs { xb_net.NetTransport } {
+    let book = srv.recipes
+    let sets: Vec<Vec<u32>> = Vec.with_capacity(9)
+    for _ in 0..9u64 {
+        sets.push(Vec.new())
+    }
+    for i in 0..book.smithing.len() {
+        let r = book.smithing[i]
+        for j in 0..r.base.item_ids.len() { sets[1].push(r.base.item_ids[j]) }
+        if r.has_template {
+            for j in 0..r.template.item_ids.len() { sets[2].push(r.template.item_ids[j]) }
+        }
+        if r.has_addition {
+            for j in 0..r.addition.item_ids.len() { sets[0].push(r.addition.item_ids[j]) }
+        }
+    }
+    for i in 0..book.smelting.len() {
+        for j in 0..book.smelting[i].input_ids.len() { sets[3].push(book.smelting[i].input_ids[j]) }
+    }
+    for i in 0..book.blasting.len() {
+        for j in 0..book.blasting[i].input_ids.len() { sets[4].push(book.blasting[i].input_ids[j]) }
+    }
+    for i in 0..book.smoking.len() {
+        for j in 0..book.smoking[i].input_ids.len() { sets[5].push(book.smoking[i].input_ids[j]) }
+    }
+    for i in 0..book.campfire.len() {
+        for j in 0..book.campfire[i].input_ids.len() { sets[6].push(book.campfire[i].input_ids[j]) }
+    }
+    for i in 0..book.brewing.len() {
+        let r = book.brewing[i]
+        for j in 0..r.input.item_ids.len() { sets[7].push(r.input.item_ids[j]) }
+        for j in 0..r.reagent.item_ids.len() { sets[8].push(r.reagent.item_ids[j]) }
+    }
+    let keys: [str; 9] = [
+        "smithing_addition", "smithing_base", "smithing_template",
+        "furnace_input", "blast_furnace_input", "smoker_input", "campfire_input",
+        "brewing_input", "brewing_reagent",
+    ]
+    let w = xb_proto.PacketWriter.with_capacity(2048)
+    w.write_varint(9)
+    for i in 0..9u64 {
+        let sorted = rb_sort_unique(mut sets[i])
+        w.write_str("minecraft:${keys[i]}")
+        w.write_varint(sorted.len().to_i32())
+        for j in 0..sorted.len() {
+            w.write_varint(sorted[j].cast_signed())
+        }
+    }
+    let stone_ids: Vec<str> = Vec.new()
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..book.stonecutting.len() {
+        let rid = book.stonecutting[i].id.clone()
+        if seen.lookup(rid) ?? false { continue }
+        seen.insert(rid.clone(), true)
+        stone_ids.push(rid)
+    }
+    w.write_varint(stone_ids.len().to_i32())
+    for si in 0..stone_ids.len() {
+        let rid = stone_ids[si].clone()
+        let inputs: Vec<u32> = Vec.new()
+        let res_id: u32 = 0u32
+        let res_count: u8 = 1u8
+        let got = false
+        for i in 0..book.stonecutting.len() {
+            if book.stonecutting[i].id == rid {
+                let iid = book.stonecutting[i].input_id
+                let dup = false
+                for j in 0..inputs.len() {
+                    if inputs[j] == iid { dup = true; break }
+                }
+                if !dup { inputs.push(iid) }
+                if !got {
+                    res_id = book.stonecutting[i].result_item_id
+                    res_count = book.stonecutting[i].result_count
+                    got = true
+                }
+            }
+        }
+        rb_holder_set(mut w, inputs.view_of())
+        rb_slot_stack(mut w, res_id, res_count)
+    }
+    rb_send_body(mut srv, conn, RB_PKT_UPDATE_RECIPES, w)
+}
+
+/// Sends the initial recipe book on join: UpdateRecipes, settings, and one
+/// replace-all Add packet containing only known recipes.
+pub fn menu_send_recipe_book_on_join(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    let conn = s.conn_id
+    // Reconcile recipes already unlocked in advancement progress.
+    let missing: Vec<str> = Vec.new()
+    rb_collect_progress_missing(srv, s, mut missing)
+    for i in 0..missing.len() {
+        let id = missing[i].clone()
+        if srv.recipes.display_by_recipe.contains(id) {
+            s.inventory.recipe_book.known.insert(id.clone(), true)
+            s.inventory.recipe_book.highlight.insert(id, true)
+        }
+    }
+    let _ = rb_send_update_recipes(mut srv, conn)
+    let _ = rb_send_settings(mut srv, conn, s.inventory.recipe_book)
+    let specs: Vec<RbAddSpec> = Vec.with_capacity(64)
+    let keys = s.inventory.recipe_book.known.keys_view()
+    for i in 0..keys.len() {
+        if !(s.inventory.recipe_book.known.lookup(keys[i]) ?? false) {
+            continue
+        }
+        if srv.recipes.display_by_recipe.get_view(keys[i]) is .Some(dids) {
+            let h = s.inventory.recipe_book.highlight.lookup(keys[i]) ?? false
+            for j in 0..dids.len() {
+                specs.push(RbAddSpec { display_id: dids[j], notify: false, highlight: h })
+            }
+        }
+    }
+    let _ = rb_send_add(mut srv, conn, specs.view_of(), true)
+    srv.sessions.insert(conn_raw, move s)
+}
+
+fn rb_unlock_on_session(
+    mut srv: ServerState,
+    mut s: Session,
+    ids: [str],
+    notify: bool,
+) -> u64 needs { xb_net.NetTransport } {
+    let specs: Vec<RbAddSpec> = Vec.with_capacity(8)
+    let fresh: Vec<str> = Vec.new()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if id.is_empty() {
+            continue
+        }
+        if s.inventory.recipe_book.known.lookup(id) ?? false {
+            continue
+        }
+        let dids_opt = srv.recipes.display_by_recipe.get_view(id)
+        let .Some(dids) = dids_opt else { continue }
+        s.inventory.recipe_book.known.insert(id.clone(), true)
+        s.inventory.recipe_book.highlight.insert(id.clone(), true)
+        s.inventory.recipe_book.pending.push(id.clone())
+        fresh.push(id.clone())
+        for j in 0..dids.len() {
+            specs.push(RbAddSpec { display_id: dids[j], notify, highlight: true })
+        }
+    }
+    if specs.is_empty() {
+        return 0u64
+    }
+    // Mirror into advancement progress so `knows_recipe` and advancement
+    // rewards see the same unlocked set.
+    let key = s.uuid.to_dashed_str()
+    let progress = match srv.stage7.adv_progress.remove(key) {
+        .Some(p) => move p,
+        .None => xb_rules.PlayerProgress.new(),
+    }
+    for i in 0..fresh.len() {
+        let _ = progress.unlock_recipe(fresh[i].clone())
+    }
+    srv.stage7.adv_progress.insert(key, move progress)
+    let conn = s.conn_id
+    let sent = specs.len()
+    let _ = rb_send_add(mut srv, conn, specs.view_of(), false)
+    sent
+}
+
+pub fn menu_recipe_book_flush_unlocked(
+    mut srv: ServerState,
+    conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    let pending = std.mem.replace(mut s.inventory.recipe_book.pending, [])
+    let crafted = std.mem.replace(mut s.inventory.recipe_book.pending_crafted, [])
+    if pending.is_empty() && crafted.is_empty() {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    srv.sessions.insert(conn_raw, move s)
+    for i in 0..pending.len() {
+        adv_on_recipe_unlocked(mut srv, conn_raw, pending[i])
+    }
+    let no_items: Vec<xb_menu.ItemStack> = []
+    for i in 0..crafted.len() {
+        adv_on_recipe_crafted(mut srv, conn_raw, crafted[i], no_items.view_of(), false)
+    }
+}
+
+pub fn menu_unlock_recipes_conn(
+    mut srv: ServerState,
+    conn: u64,
+    ids: [str],
+    notify: bool,
+) -> u64 needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn) else { return 0u64 }
+    let sent = rb_unlock_on_session(mut srv, mut s, ids, notify)
+    srv.sessions.insert(conn, move s)
+    menu_recipe_book_flush_unlocked(mut srv, conn)
+    sent
+}
+
+pub fn unlock_recipes_session(
+    mut srv: ServerState,
+    mut s: Session,
+    ids: [str],
+    notify: bool,
+) -> u64 needs { xb_net.NetTransport } {
+    rb_unlock_on_session(mut srv, mut s, ids, notify)
+}
+
+pub fn menu_recipe_book_queue_crafted(mut s_inv: xb_menu.PlayerInventory, recipe_id: str) {
+    if !recipe_id.is_empty() {
+        s_inv.recipe_book.pending_crafted.push(recipe_id.clone())
+    }
+}
+
+pub fn menu_recipe_book_remove(
+    mut srv: ServerState,
+    conn_raw: u64,
+    ids: [str],
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    let removed: Vec<i32> = Vec.new()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if !(s.inventory.recipe_book.known.lookup(id) ?? false) {
+            continue
+        }
+        let _ = s.inventory.recipe_book.known.remove(id)
+        let _ = s.inventory.recipe_book.highlight.remove(id)
+        if srv.recipes.display_by_recipe.get_view(id) is .Some(dids) {
+            for j in 0..dids.len() { removed.push(dids[j]) }
+        }
+    }
+    if !removed.is_empty() {
+        let _ = rb_send_remove(mut srv, s.conn_id, removed.view_of())
+    }
+    srv.sessions.insert(conn_raw, move s)
+}
+
+pub fn menu_recipe_book_change_settings(
+    mut srv: ServerState,
+    conn_raw: u64,
+    book_type: i32,
+    is_open: bool,
+    is_filtering: bool,
+) {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if book_type == 0i32 {
+        s.inventory.recipe_book.crafting_open = is_open
+        s.inventory.recipe_book.crafting_filtering = is_filtering
+    } else if book_type == 1i32 {
+        s.inventory.recipe_book.furnace_open = is_open
+        s.inventory.recipe_book.furnace_filtering = is_filtering
+    } else if book_type == 2i32 {
+        s.inventory.recipe_book.blasting_open = is_open
+        s.inventory.recipe_book.blasting_filtering = is_filtering
+    } else if book_type == 3i32 {
+        s.inventory.recipe_book.smoker_open = is_open
+        s.inventory.recipe_book.smoker_filtering = is_filtering
+    }
+    srv.sessions.insert(conn_raw, move s)
+}
+
+pub fn menu_recipe_book_seen(mut srv: ServerState, conn_raw: u64, display_id: i32) {
+    if display_id < 0 || display_id.to_u64() >= srv.recipes.displays.len() {
+        return
+    }
+    let rid = srv.recipes.displays[display_id.to_u64()].recipe_id.clone()
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    let _ = s.inventory.recipe_book.highlight.remove(rid)
+    srv.sessions.insert(conn_raw, move s)
+}
+
+priv fn rb_collect_inventory_unlocks(
+    srv: ServerState,
+    inv: xb_menu.PlayerInventory,
+    mut fresh: Vec<str>,
+) {
+    let seen: Map<str, bool> = Map.new()
+    for slot_i in 0..inv.slots.len() {
+        if slot_i == 0u64 || (slot_i >= 1u64 && slot_i <= 4u64) {
+            continue
+        }
+        let st = inv.slots[slot_i]
+        if xb_menu.is_empty(st) {
+            continue
+        }
+        if srv.recipes.item_unlocks.get_view(st.item_id) is .Some(rids) {
+            for j in 0..rids.len() {
+                let rid = rids[j]
+                if inv.recipe_book.known.lookup(rid) ?? false { continue }
+                if seen.lookup(rid) ?? false { continue }
+                seen.insert(rid.clone(), true)
+                fresh.push(rid.clone())
+            }
+        }
+    }
+}
+
+/// Checks a session's inventory after a state-id change and unlocks matching
+/// recipe-advancement recipes.
+pub fn menu_recipe_book_check_inventory(
+    mut srv: ServerState,
+    mut s: Session,
+) needs { xb_net.NetTransport } {
+    let state_changed = s.inventory.recipe_book.last_inv_state != s.inventory.state_id
+    let prog_missing: Vec<str> = Vec.new()
+    rb_collect_progress_missing(srv, s, mut prog_missing)
+    let inv_missing: Vec<str> = Vec.new()
+    if state_changed {
+        s.inventory.recipe_book.last_inv_state = s.inventory.state_id
+        rb_collect_inventory_unlocks(srv, s.inventory, mut inv_missing)
+    }
+    if !prog_missing.is_empty() {
+        let _ = rb_unlock_on_session(mut srv, mut s, prog_missing.view_of(), false)
+    }
+    if !inv_missing.is_empty() {
+        let _ = rb_unlock_on_session(mut srv, mut s, inv_missing.view_of(), true)
+    }
+}
+
+priv fn rb_collect_progress_missing(
+    srv: ServerState,
+    s: Session,
+    mut missing: Vec<str>,
+) {
+    let key = s.uuid.to_dashed_str()
+    if srv.stage7.adv_progress.get_view(key) is .Some(prog) {
+        let items = prog.unlocked_recipes.items_view()
+        for i in 0..items.len() {
+            let rid = items[i]
+            if s.inventory.recipe_book.known.lookup(rid) ?? false {
+                continue
+            }
+            let dup = false
+            for j in 0..missing.len() {
+                if missing[j] == rid {
+                    dup = true
+                    break
+                }
+            }
+            if !dup {
+                missing.push(rid.clone())
+            }
+        }
+    }
+}
+
+/// Flushes pending recipe advancement triggers and checks inventory changes for
+/// the session in the map. `crafted_recipe` (empty when none) is unlocked and
+/// queued for `recipe_crafted`.
+pub fn menu_recipe_book_after_click(
+    mut srv: ServerState,
+    conn_raw: u64,
+    crafted_recipe: str,
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if !crafted_recipe.is_empty() {
+        let _ = rb_unlock_on_session(mut srv, mut s, [crafted_recipe.clone()], true)
+        s.inventory.recipe_book.pending_crafted.push(crafted_recipe.clone())
+    }
+    let prog_missing: Vec<str> = Vec.new()
+    rb_collect_progress_missing(srv, s, mut prog_missing)
+    let inv_missing: Vec<str> = Vec.new()
+    let need_check = s.inventory.recipe_book.last_inv_state != s.inventory.state_id
+    if need_check {
+        s.inventory.recipe_book.last_inv_state = s.inventory.state_id
+        rb_collect_inventory_unlocks(srv, s.inventory, mut inv_missing)
+    }
+    if !prog_missing.is_empty() {
+        let _ = rb_unlock_on_session(mut srv, mut s, prog_missing.view_of(), false)
+    }
+    if !inv_missing.is_empty() {
+        let _ = rb_unlock_on_session(mut srv, mut s, inv_missing.view_of(), true)
+    }
+    let pending = std.mem.replace(mut s.inventory.recipe_book.pending, [])
+    let crafted = std.mem.replace(mut s.inventory.recipe_book.pending_crafted, [])
+    srv.sessions.insert(conn_raw, move s)
+    for i in 0..pending.len() {
+        adv_on_recipe_unlocked(mut srv, conn_raw, pending[i])
+    }
+    let no_items: Vec<xb_menu.ItemStack> = []
+    for i in 0..crafted.len() {
+        adv_on_recipe_crafted(mut srv, conn_raw, crafted[i], no_items.view_of(), false)
+    }
+}
+
+priv fn rb_usable_stack(stack: xb_menu.ItemStack) -> bool {
+    xb_menu.recipe_book_usable_stack(stack)
+}
+
+pub fn menu_send_place_ghost(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    container_id: i32,
+    display_id: i32,
+) needs { xb_net.NetTransport } {
+    if display_id < 0 || display_id.to_u64() >= srv.recipes.displays.len() {
+        return
+    }
+    let dref = rb_clone_dref(srv.recipes.displays[display_id.to_u64()])
+    let w = xb_proto.PacketWriter.with_capacity(256)
+    w.write_varint(container_id)
+    rb_write_recipe_display(srv, mut w, dref)
+    let _ = rb_send_body(mut srv, conn, RB_PKT_PLACE_GHOST, w)
+}
+
+priv fn rb_clear_slots(
+    mut srv: ServerState,
+    mut s: Session,
+    slots: [u64],
+) -> bool needs { xb_net.NetTransport } {
+    let drops: Vec<xb_menu.GroundDrop> = []
+    let cleared = xb_menu.recipe_book_clear_inv_slots(mut s.inventory, slots, mut drops)
+    if !drops.is_empty() {
+        wi_spawn_click_drops(mut srv, s, mut drops)
+    }
+    cleared
+}
+
+priv fn rb_take_from_inv(
+    mut inv: xb_menu.PlayerInventory,
+    item_id: u32,
+    need: u64,
+) -> xb_menu.ItemStack {
+    xb_menu.recipe_book_take_from_inv(mut inv, item_id, need)
+}
+
+priv fn rb_amount_for(
+    srv: ServerState,
+    inv: xb_menu.PlayerInventory,
+    ingredients: [xb_menu.IngredientChoice],
+    use_max: bool,
+) -> (u64, Vec<u32>) {
+    xb_menu.recipe_book_amount_for(inv, menu_items(srv), ingredients, use_max)
+}
+
+priv fn rb_build_plan(
+    book: xb_menu.RecipeBook,
+    dref: xb_menu.RecipeDisplayRef,
+    grid_w: u64,
+    mut ingredients: Vec<xb_menu.IngredientChoice>,
+    mut entries: Vec<i32>,
+) -> (u64, u64) {
+    xb_menu.recipe_book_build_plan(book, dref, grid_w, mut ingredients, mut entries)
+}
+
+priv fn rb_walk_map(
+    grid_w: u64,
+    grid_h: u64,
+    recipe_w: u64,
+    recipe_h: u64,
+    entries: [i32],
+) -> Vec<(u64, i32)> {
+    xb_menu.recipe_book_walk_map(grid_w, grid_h, recipe_w, recipe_h, entries)
+}
+
+priv fn rb_clone_dref(d: xb_menu.RecipeDisplayRef) -> xb_menu.RecipeDisplayRef {
+    xb_menu.recipe_display_clone(d)
+}
+
+priv fn menu_place_crafting(
+    mut srv: ServerState,
+    mut s: Session,
+    family: u8,
+    did: i32,
+    dref0: xb_menu.RecipeDisplayRef,
+    use_max: bool,
+) needs { xb_net.NetTransport } {
+    let dref = rb_clone_dref(dref0)
+    let grid_w: u64 = if family == 0u8 { 2u64 } else { 3u64 }
+    let ct = xb_menu.CraftingTableSession.new()
+    let cleared = false
+    if family == 0u8 {
+        cleared = rb_clear_slots(mut srv, mut s, [1u64, 2u64, 3u64, 4u64])
+        if !xb_menu.is_empty(s.inventory.slots[0]) {
+            xb_menu.clear_stack(mut s.inventory.slots[0])
+            cleared = true
+        }
+    } else {
+        let ct_removed = srv.craft_tables.remove(s.conn_id.raw)
+        if ct_removed is .Some(ct0) {
+            ct = move ct0
+            let drops: Vec<xb_menu.GroundDrop> = []
+            let prev_grid = std.mem.replace(mut ct.grid, [])
+            cleared = xb_menu.recipe_book_clear_to_inv(mut s.inventory, mut prev_grid, mut drops)
+            ct.grid = move prev_grid
+            if !xb_menu.is_empty(ct.result) {
+                xb_menu.clear_stack(mut ct.result)
+                cleared = true
+            }
+            if !drops.is_empty() {
+                wi_spawn_click_drops(mut srv, s, mut drops)
+            }
+        }
+    }
+    let plan = xb_menu.recipe_book_plan_grid(srv.recipes, menu_items(srv), s.inventory, dref, grid_w, use_max)
+    let (placed_any, cells2) = xb_menu.recipe_book_place_into_cells(mut s.inventory, plan, grid_w * grid_w)
+    if !placed_any {
+        menu_send_place_ghost(mut srv, s.conn_id, if family == 0u8 { 0 } else { s.open_container_id }, did)
+        if cleared {
+            let _ = xb_menu.next_state_id(mut s.inventory)
+        }
+        if family == 1u8 {
+            srv.craft_tables.insert(s.conn_id.raw, move ct)
+            let _ = wi_send_open_content(mut srv, mut s)
+        } else {
+            let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+        }
+        return
+    }
+    let _ = xb_menu.next_state_id(mut s.inventory)
+    if family == 0u8 {
+        for i in 0..4u64 {
+            s.inventory.slots[1u64 + i] = std.mem.replace(mut cells2[i], xb_menu.ItemStack.empty())
+        }
+        let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+    } else {
+        for i in 0..9u64 {
+            ct.grid[i] = std.mem.replace(mut cells2[i], xb_menu.ItemStack.empty())
+        }
+        xb_menu.update_crafting_table(mut ct, srv.recipes)
+        srv.craft_tables.insert(s.conn_id.raw, move ct)
+        let _ = wi_send_open_content(mut srv, mut s)
+    }
+}
+
+priv fn menu_place_furnace(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+    variant: xb_block_entities.FurnaceVariant,
+    did: i32,
+    dref: xb_menu.RecipeDisplayRef,
+    use_max: bool,
+) needs { xb_net.NetTransport } {
+    let _ = variant
+    let inputs: Vec<u32> = Vec.new()
+    if dref.cook_kind == 0u8 {
+        if srv.recipes.smelting.get_view(dref.idx.to_u64()) is .Some(r) {
+            for i in 0..r.input_ids.len() { inputs.push(r.input_ids[i]) }
+        }
+    } else if dref.cook_kind == 1u8 {
+        if srv.recipes.blasting.get_view(dref.idx.to_u64()) is .Some(r) {
+            for i in 0..r.input_ids.len() { inputs.push(r.input_ids[i]) }
+        }
+    } else {
+        if srv.recipes.smoking.get_view(dref.idx.to_u64()) is .Some(r) {
+            for i in 0..r.input_ids.len() { inputs.push(r.input_ids[i]) }
+        }
+    }
+    if inputs.is_empty() {
+        return
+    }
+    let f_opt = srv.stage6.block_entities.remove(pos)
+    let .Some(be) = f_opt else { return }
+    let f0 = match be {
+        .Furnace(f) => f,
+        other => {
+            srv.stage6.block_entities.insert(pos, move other)
+            return
+        },
+    }
+    let f = f0
+    let changed = false
+    let old_in = std.mem.replace(mut f.input, xb_menu.ItemStack.empty())
+    if !xb_menu.is_empty(old_in) {
+        changed = true
+        let rem = xb_menu.give_item(mut s.inventory, move old_in)
+        if !xb_menu.is_empty(rem) {
+            wi_spawn_drop_from_player(mut srv, s, move rem)
+        }
+    }
+    let old_out = std.mem.replace(mut f.output, xb_menu.ItemStack.empty())
+    if !xb_menu.is_empty(old_out) {
+        changed = true
+        let rem = xb_menu.give_item(mut s.inventory, move old_out)
+        if !xb_menu.is_empty(rem) {
+            wi_spawn_drop_from_player(mut srv, s, move rem)
+        }
+    }
+    f.cook_time = 0u32
+    let choice = xb_menu.IngredientChoice { item_ids: inputs, tag: "" }
+    let ingredients: Vec<xb_menu.IngredientChoice> = Vec.with_capacity(1)
+    ingredients.push(choice)
+    let (amount, chosen) = rb_amount_for(srv, s.inventory, ingredients.view_of(), use_max)
+    let placed = false
+    if amount > 0u64 && chosen.len() > 0u64 {
+        let taken = rb_take_from_inv(mut s.inventory, chosen[0], amount)
+        if !xb_menu.is_empty(taken) {
+            xb_block_entities.furnace_set_input(mut f, mut taken)
+            placed = true
+            changed = true
+        }
+    }
+    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Furnace(move f))
+    if changed {
+        let _ = xb_menu.next_state_id(mut s.inventory)
+    }
+    if !placed {
+        menu_send_place_ghost(mut srv, s.conn_id, s.open_container_id, did)
+    }
+    if changed {
+        let _ = wi_send_open_content(mut srv, mut s)
+        wi_send_furnace_data_at(mut srv, s.conn_id, s.open_container_id, pos)
+    }
+}
+
+priv fn menu_place_crafter(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+    did: i32,
+    dref: xb_menu.RecipeDisplayRef,
+    use_max: bool,
+) needs { xb_net.NetTransport } {
+    let be_opt = srv.stage6.block_entities.remove(pos)
+    let .Some(be) = be_opt else { return }
+    let c0 = match be {
+        .Crafter(c) => c,
+        other => {
+            srv.stage6.block_entities.insert(pos, move other)
+            return
+        },
+    }
+    let c = c0
+    let drops: Vec<xb_menu.GroundDrop> = []
+    let prev_slots = std.mem.replace(mut c.slots, [])
+    let cleared = xb_menu.recipe_book_clear_to_inv(mut s.inventory, mut prev_slots, mut drops)
+    c.slots = move prev_slots
+    if !drops.is_empty() {
+        wi_spawn_click_drops(mut srv, s, mut drops)
+    }
+    let plan = xb_menu.recipe_book_plan_grid(srv.recipes, menu_items(srv), s.inventory, dref, 3u64, use_max)
+    let blocked = false
+    if plan.amount > 0u64 {
+        for i in 0..plan.mapping.len() {
+            let (gidx, entry) = plan.mapping[i]
+            if entry >= 0i32 && c.slot_disabled(gidx) {
+                blocked = true
+            }
+        }
+    }
+    let placed_any = false
+    if !blocked && plan.amount > 0u64 {
+        let (ok, cells) = xb_menu.recipe_book_place_into_cells(mut s.inventory, plan, 9u64)
+        if ok {
+            placed_any = true
+            for i in 0..9u64 {
+                c.slots[i] = std.mem.replace(mut cells[i], xb_menu.ItemStack.empty())
+            }
+        }
+    }
+    if !placed_any {
+        menu_send_place_ghost(mut srv, s.conn_id, s.open_container_id, did)
+    }
+    let changed = cleared || placed_any
+    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Crafter(move c))
+    if changed {
+        stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+        let _ = xb_menu.next_state_id(mut s.inventory)
+        let _ = menu_crafter_send_content(mut srv, s)
+        s.open_container_content_state_id = s.inventory.state_id
+        s.open_container_content_revision = srv.stage6.block_entities.content_revision
+    }
+}
+
+pub fn menu_place_recipe_pkt(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pr: xb_proto.PlaceRecipe,
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if s.vitals.dead || s.vitals.gamemode == .Spectator {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let did = pr.recipe_display_id
+    if did < 0 || did.to_u64() >= srv.recipes.displays.len() {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let dref = rb_clone_dref(srv.recipes.displays[did.to_u64()])
+    let recipe_id = dref.recipe_id.clone()
+    if !(s.inventory.recipe_book.known.lookup(recipe_id) ?? false) {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let family: u8 = 255u8
+    if pr.container_id == 0i32 {
+        if s.open_container_id != 0 {
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        family = 0u8
+    } else if s.open_container_id == pr.container_id {
+        if s.open_container_kind == OPEN_CONT_CRAFTING {
+            family = 1u8
+        } else if s.open_container_kind == OPEN_CONT_FURNACE {
+            family = 2u8
+        } else if s.open_container_kind == OPEN_CONT_CRAFTER {
+            family = 3u8
+        }
+    }
+    if family == 255u8 {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    if family == 2u8 {
+        if dref.kind != 2u8 {
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+        let variant_opt: Option<xb_block_entities.FurnaceVariant> = match srv.stage6.block_entities.get_view(pos) {
+            .Some(.Furnace(f)) => .Some(f.variant),
+            _ => .None,
+        }
+        let .Some(variant) = variant_opt else {
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        let want_cook: u8 = match variant {
+            .Regular => 0u8,
+            .Blast => 1u8,
+            .Smoker => 2u8,
+        }
+        if dref.cook_kind != want_cook {
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+        menu_place_furnace(mut srv, mut s, pos, variant, did, dref, pr.use_max_items)
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    if dref.kind != 0u8 && dref.kind != 1u8 {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let grid_w: u64 = if family == 0u8 { 2u64 } else { 3u64 }
+    if dref.kind == 1u8 {
+        let r = srv.recipes.shaped[dref.idx.to_u64()]
+        if r.width > grid_w || r.height > grid_w {
+            menu_send_place_ghost(mut srv, s.conn_id, pr.container_id, did)
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+    } else {
+        let r = srv.recipes.shapeless[dref.idx.to_u64()]
+        if r.ingredients.len() > grid_w * grid_w {
+            menu_send_place_ghost(mut srv, s.conn_id, pr.container_id, did)
+            srv.sessions.insert(conn_raw, move s)
+            return
+        }
+    }
+    if family == 3u8 {
+        let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+        menu_place_crafter(mut srv, mut s, pos, did, dref, pr.use_max_items)
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    menu_place_crafting(mut srv, mut s, family, did, dref, pr.use_max_items)
+    srv.sessions.insert(conn_raw, move s)
+}

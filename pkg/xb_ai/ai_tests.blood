@@ -1,0 +1,790 @@
+/// Tests for `xb_ai`: node classification, bounded reusable-buffer A*, GoalSelector,
+/// Brain/Memory/Schedule, 3D DDA line-of-sight, SpatialGrid target acquisition, `@budget`, and VM fuzz.
+namespace xb_ai
+
+const BLK_AIR: u32 = 0u32
+const BLK_STONE: u32 = 1u32
+const BLK_WATER: u32 = 2u32
+const BLK_LAVA: u32 = 3u32
+const BLK_FENCE: u32 = 4u32
+const BLK_DOOR_CLOSED: u32 = 5u32
+const BLK_DOOR_OPEN: u32 = 6u32
+const BLK_FIRE: u32 = 7u32
+
+priv fn build_test_table() -> PathNodeTable {
+    let t = PathNodeTable.empty(16)
+    t.set_state(BLK_STONE, .Blocked, true)
+    t.set_state(BLK_WATER, .Water, false)
+    t.set_state(BLK_LAVA, .Lava, false)
+    t.set_state(BLK_FENCE, .Fence, false)
+    t.set_state(BLK_DOOR_CLOSED, .DoorClosed, true)
+    t.set_state(BLK_DOOR_OPEN, .DoorOpen, false)
+    t.set_state(BLK_FIRE, .DamageFire, false)
+    t
+}
+
+/// Builds a flat stone platform world with floor at `y = 63` (air starts at `y = 64`).
+priv fn build_flat_world(min_cx: i32, max_cx: i32, min_cz: i32, max_cz: i32) -> xb_world_core.WorldMap {
+    let layers: Vec<xb_world_core.FlatLayer> = Vec.with_capacity(1)
+    layers.push(xb_world_core.FlatLayer.new(BLK_STONE, 64u32))
+    let spec = xb_world_core.FlatSpec.custom(0, 8, 0u32, move layers)
+    let w = xb_world_core.WorldMap.new()
+    loop (cx: i32 = min_cx) {
+        if cx > max_cx { break }
+        loop (cz: i32 = min_cz) {
+            if cz > max_cz { break }
+            let _ = w.get_or_generate_flat(xb_math.ChunkPos.new(cx, cz), spec)
+            if cz == max_cz { break }
+            continue(cz + 1)
+        }
+        if cx == max_cx { break }
+        continue(cx + 1)
+    }
+    w
+}
+
+priv fn make_entity_row(id: i32, kind: xb_entity.EntityKind, x: f64, y: f64, z: f64) -> xb_entity.EntityRow {
+    xb_entity.EntityRow {
+        entity_id: id,
+        gen: 1u32,
+        kind,
+        alive: true,
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        half_w: 0.3,
+        height: 1.8,
+        health: 20.0f32,
+        max_health: 20.0f32,
+        absorption: 0.0f32,
+        flags: 0u16,
+        hurt_time: 0u8,
+        invuln_ticks: 0u8,
+        on_ground: true,
+        age_ticks: 0u32,
+        owner_entity_id: 0,
+        item_id: 0u32,
+        item_count: 0u8,
+        pickup_delay: 0u16,
+    }
+}
+
+priv fn verify_path_invariants(
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    path: Path,
+    caps: MobPathCaps,
+    max_fall: i32,
+    height: i32,
+) {
+    assert path.len() > 0
+    for i in 0..path.len() {
+        let p = path.nodes[i]
+        if i > 0 {
+            let prev = path.nodes[i - 1]
+            let dx = (p.x.to_i64() - prev.x.to_i64()).abs()
+            let dy = p.y.to_i64() - prev.y.to_i64()
+            let dz = (p.z.to_i64() - prev.z.to_i64()).abs()
+            assert dx <= 1 && dz <= 1
+            assert dx != 0 || dz != 0 || dy == 1
+            assert dy <= 1
+            assert dy >= (-max_fall).to_i64()
+            let nt = classify_block_pos(world, table, p, height)
+            assert node_malus(nt, caps) >= 0.0f32
+            assert nt != .Open
+            if dx == 1 && dz == 1 {
+                let sa = classify_block_pos(world, table, prev.offset((p.x - prev.x), 0, 0), height)
+                let sb = classify_block_pos(world, table, prev.offset(0, 0, (p.z - prev.z)), height)
+                assert sa != .Open && node_malus(sa, caps) >= 0.0f32
+                assert sb != .Open && node_malus(sb, caps) >= 0.0f32
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_goal_selector_tick(mut gs: GoalSelector, ctx: GoalContext) -> MobIntent {
+    gs.tick(ctx)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_line_of_sight(
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    ax: f64,
+    ay: f64,
+    az: f64,
+    bx: f64,
+    by: f64,
+    bz: f64,
+) -> bool {
+    has_line_of_sight(world, table, ax, ay, az, bx, by, bz)
+}
+
+test "node_malus and classify_block_pos basics" {
+    let table = build_test_table()
+    let world = build_flat_world(0, 0, 0, 0)
+    let land = MobPathCaps.land()
+    let swim = MobPathCaps.swimmer()
+    let fire = MobPathCaps.fire_immune()
+    let all = MobPathCaps { can_swim: true, fire_immune: true }
+
+    assert node_malus(.Blocked, all) < 0.0f32
+    assert node_malus(.Fence, all) < 0.0f32
+    assert node_malus(.DoorClosed, all) < 0.0f32
+    assert node_malus(.Water, land) < 0.0f32
+    assert node_malus(.Water, swim) >= 0.0f32
+    assert node_malus(.Lava, land) < 0.0f32
+    assert node_malus(.Lava, fire) >= 0.0f32
+    assert node_malus(.Walkable, land) == 0.0f32
+
+    assert classify_block_pos(world, table, xb_math.BlockPos.new(4, 64, 4), 2) == .Walkable
+    let _ = world.set_block(xb_math.BlockPos.new(4, 65, 4), BLK_STONE)
+    assert classify_block_pos(world, table, xb_math.BlockPos.new(4, 64, 4), 2) == .Blocked
+    assert classify_block_pos(world, table, xb_math.BlockPos.new(4, 64, 4), 1) == .Walkable
+
+    // Unloaded chunk is treated as Blocked
+    assert classify_block_pos(world, table, xb_math.BlockPos.new(500, 64, 500), 2) == .Blocked
+}
+
+test "astar straight path and path cursor API" {
+    let table = build_test_table()
+    let world = build_flat_world(0, 1, 0, 0)
+    let pf = Pathfinder.new(DEFAULT_MAX_NODES)
+    let start = xb_math.BlockPos.new(2, 64, 4)
+    let goal = xb_math.BlockPos.new(10, 64, 4)
+
+    let path = find_path(mut pf, world, table, start, goal, MobPathCaps.land(), 3)
+    assert path.reaches_target()
+    assert path.current_node() == .Some(start)
+    assert !path.is_done()
+    assert path.nodes[path.len() - 1] == goal
+    verify_path_invariants(world, table, path, MobPathCaps.land(), 3, 2)
+
+    while !path.is_done() {
+        path.advance()
+    }
+    assert path.is_done()
+    assert path.current_node() is .None
+
+    // Reuse same Pathfinder buffers for a second query.
+    let path2 = find_path(mut pf, world, table, goal, start, MobPathCaps.land(), 3)
+    assert path2.reaches_target()
+    assert path2.nodes[path2.len() - 1] == start
+}
+
+test "astar navigates around 5-block stone wall" {
+    let table = build_test_table()
+    let world = build_flat_world(0, 0, 0, 0)
+    // 5-block wide wall at x = 6, z = 2..=6, height 2
+    for z in 2..=6 {
+        let zi = z.to_i32()
+        let _ = world.set_block(xb_math.BlockPos.new(6, 64, zi), BLK_STONE)
+        let _ = world.set_block(xb_math.BlockPos.new(6, 65, zi), BLK_STONE)
+    }
+    let pf = Pathfinder.new(DEFAULT_MAX_NODES)
+    let start = xb_math.BlockPos.new(3, 64, 4)
+    let goal = xb_math.BlockPos.new(9, 64, 4)
+    let path = find_path(mut pf, world, table, start, goal, MobPathCaps.land(), 3)
+    assert path.reaches_target()
+    verify_path_invariants(world, table, path, MobPathCaps.land(), 3, 2)
+    for i in 0..path.len() {
+        let p = path.nodes[i]
+        assert !(p.x == 6 && p.z >= 2 && p.z <= 6)
+    }
+}
+
+test "astar climbs 1-block staircase" {
+    let table = build_test_table()
+    let world = build_flat_world(0, 0, 0, 0)
+    // Build 4 rising steps along +X
+    for step in 0..4 {
+        let x = 4 + step.to_i32()
+        for y in 64..=(64 + step) {
+            let _ = world.set_block(xb_math.BlockPos.new(x, y.to_i32(), 4), BLK_STONE)
+        }
+    }
+    let pf = Pathfinder.new(DEFAULT_MAX_NODES)
+    let start = xb_math.BlockPos.new(2, 64, 4)
+    let goal = xb_math.BlockPos.new(7, 68, 4)
+    let path = find_path(mut pf, world, table, start, goal, MobPathCaps.land(), 3)
+    assert path.reaches_target()
+    assert path.nodes[path.len() - 1] == goal
+    verify_path_invariants(world, table, path, MobPathCaps.land(), 3, 2)
+}
+
+test "astar avoids lava and 5-block cliff drops" {
+    let table = build_test_table()
+    let world = build_flat_world(0, 0, 0, 0)
+    // Lava trench at x = 6, z = 2..=6
+    for z in 2..=6 {
+        let _ = world.set_block(xb_math.BlockPos.new(6, 63, z.to_i32()), BLK_LAVA)
+    }
+    let pf = Pathfinder.new(DEFAULT_MAX_NODES)
+    let path_lava = find_path(
+        mut pf,
+        world,
+        table,
+        xb_math.BlockPos.new(3, 64, 4),
+        xb_math.BlockPos.new(9, 64, 4),
+        MobPathCaps.land(),
+        3,
+    )
+    assert path_lava.reaches_target()
+    for i in 0..path_lava.len() {
+        let p = path_lava.nodes[i]
+        assert !(p.x == 6 && p.z >= 2 && p.z <= 6)
+    }
+
+    // 5-block deep cliff trench at x = 6 across entire chunk (z = 0..15)
+    let cliff_world = build_flat_world(0, 0, 0, 0)
+    for z in 0..16 {
+        for y in 59..64 {
+            let _ = cliff_world.set_block(xb_math.BlockPos.new(6, y.to_i32(), z.to_i32()), BLK_AIR)
+        }
+    }
+    let path_cliff = find_path(
+        mut pf,
+        cliff_world,
+        table,
+        xb_math.BlockPos.new(3, 64, 4),
+        xb_math.BlockPos.new(9, 64, 4),
+        MobPathCaps.land(),
+        3,
+    )
+    assert !path_cliff.reaches_target()
+    for i in 0..path_cliff.len() {
+        assert path_cliff.nodes[i].x < 6
+    }
+}
+
+test "astar prevents diagonal corner clipping through walls" {
+    let table = build_test_table()
+    let world = build_flat_world(0, 0, 0, 0)
+    // Diagonal checker pinch separating (4,64,4) from (5,64,5)
+    let _ = world.set_block(xb_math.BlockPos.new(5, 64, 4), BLK_STONE)
+    let _ = world.set_block(xb_math.BlockPos.new(5, 65, 4), BLK_STONE)
+    let _ = world.set_block(xb_math.BlockPos.new(4, 64, 5), BLK_STONE)
+    let _ = world.set_block(xb_math.BlockPos.new(4, 65, 5), BLK_STONE)
+
+    let pf = Pathfinder.new(DEFAULT_MAX_NODES)
+    let start = xb_math.BlockPos.new(4, 64, 4)
+    let goal = xb_math.BlockPos.new(5, 64, 5)
+    let path = find_path(mut pf, world, table, start, goal, MobPathCaps.land(), 3)
+    assert path.reaches_target()
+    verify_path_invariants(world, table, path, MobPathCaps.land(), 3, 2)
+    // Direct 2-node diagonal jump is forbidden; must route around a corner.
+    assert path.len() > 2
+}
+
+test "astar respects node budget and returns closest partial path for enclosed box" {
+    let table = build_test_table()
+    let world = build_flat_world(0, 1, 0, 0)
+    // Enclose start (4, 64, 4) inside a small 3x3 stone ring leaving a narrow pocket
+    loop (dx: i32 = -2) {
+        if dx > 2 { break }
+        loop (dz: i32 = -2) {
+            if dz > 2 { break }
+            if dx == -2 || dx == 2 || dz == -2 || dz == 2 {
+                let _ = world.set_block(xb_math.BlockPos.new(4 + dx, 64, 4 + dz), BLK_STONE)
+                let _ = world.set_block(xb_math.BlockPos.new(4 + dx, 65, 4 + dz), BLK_STONE)
+            }
+            continue(dz + 1)
+        }
+        continue(dx + 1)
+    }
+    let pf = Pathfinder.new(12u32)
+    let start = xb_math.BlockPos.new(4, 64, 4)
+    let goal = xb_math.BlockPos.new(20, 64, 4)
+    let path = find_path(mut pf, world, table, start, goal, MobPathCaps.land(), 3)
+    assert !path.reaches_target()
+    assert pf.last_visited_nodes <= 12u32
+    assert path.len() > 0
+    // Closest reachable node inside the ring is x = 5.
+    assert path.nodes[path.len() - 1].x == 5
+}
+
+test "goal selector priority, flag mutual exclusion, and zero-alloc steady state" {
+    let gs = GoalSelector.with_capacity(8)
+    gs.add_goal(0, .Float, GOAL_FLAG_JUMP)
+    gs.add_goal(1, .Panic, GOAL_FLAG_MOVE)
+    gs.add_goal(2, .MeleeAttack, GOAL_FLAG_MOVE | GOAL_FLAG_LOOK)
+    gs.add_goal(5, .RandomStroll, GOAL_FLAG_MOVE)
+    gs.add_goal(6, .LookAtPlayer, GOAL_FLAG_LOOK)
+
+    // Initially stroll + look at player run concurrently (non-overlapping flags).
+    let ctx_idle = GoalContext {
+        stroll_pos: .Some(xb_math.BlockPos.new(10, 64, 10)),
+        nearest_player_eye_pos: .Some((5.0, 65.6, 5.0)),
+        ..GoalContext.empty()
+    }
+    let intent1 = guarded_goal_selector_tick(mut gs, ctx_idle)
+    assert gs.is_kind_active(.RandomStroll)
+    assert gs.is_kind_active(.LookAtPlayer)
+    assert gs.active_flag_mask() == (GOAL_FLAG_MOVE | GOAL_FLAG_LOOK)
+    assert intent1.move_target == .Some(xb_math.BlockPos.new(10, 64, 10))
+    assert intent1.want_attack_entity_id is .None
+
+    // MeleeAttack (priority 2) preempts both RandomStroll (5) and LookAtPlayer (6).
+    let ctx_combat = GoalContext {
+        in_water: true,
+        nearest_target_entity_id: .Some(42),
+        target_pos: .Some(xb_math.BlockPos.new(3, 64, 4)),
+        target_eye_pos: .Some((3.5, 65.6, 4.5)),
+        target_dist_sq: 2.25,
+        stroll_pos: .Some(xb_math.BlockPos.new(10, 64, 10)),
+        nearest_player_eye_pos: .Some((5.0, 65.6, 5.0)),
+        ..GoalContext.empty()
+    }
+    let intent2 = guarded_goal_selector_tick(mut gs, ctx_combat)
+    assert gs.is_kind_active(.Float)
+    assert gs.is_kind_active(.MeleeAttack)
+    assert !gs.is_kind_active(.RandomStroll)
+    assert !gs.is_kind_active(.LookAtPlayer)
+    assert intent2.want_jump
+    assert intent2.want_attack_entity_id == .Some(42)
+
+    // Panic (priority 1, MOVE) preempts MeleeAttack (priority 2, MOVE | LOOK) and frees LOOK for LookAtPlayer.
+    let ctx_panic = GoalContext {
+        is_panicking: true,
+        panic_pos: .Some(xb_math.BlockPos.new(1, 64, 1)),
+        ..ctx_combat
+    }
+    let intent3 = guarded_goal_selector_tick(mut gs, ctx_panic)
+    assert gs.is_kind_active(.Panic)
+    assert !gs.is_kind_active(.MeleeAttack)
+    assert gs.is_kind_active(.LookAtPlayer)
+    assert intent3.move_target == .Some(xb_math.BlockPos.new(1, 64, 1))
+}
+
+test "brain memory ttl expiry and vanilla villager schedule" {
+    let b = Brain.new()
+    b.set_memory(.HomePos, .BlockPos(xb_math.BlockPos.new(1, 64, 2)), .None)
+    b.set_memory(.HurtBy, .EntityId(99), .Some(2))
+    b.set_memory(.AngryAt, .EntityId(7), .Some(1))
+    assert b.memory_count() == 3
+    assert b.get_memory(.HurtBy) == .Some(.EntityId(99))
+
+    b.tick_memories()
+    assert !b.has_memory(.AngryAt)
+    assert b.has_memory(.HurtBy)
+    assert b.has_memory(.HomePos)
+
+    b.tick_memories()
+    assert !b.has_memory(.HurtBy)
+    assert b.has_memory(.HomePos)
+    assert b.erase_memory(.HomePos)
+    assert !b.has_memory(.HomePos)
+    assert b.memory_count() == 0
+
+    // ttl_ticks: .Some(0) is immediately treated as expired before next tick_memories().
+    b.set_memory(.WalkTarget, .Flag(true), .Some(0))
+    assert b.get_memory(.WalkTarget).is_none()
+    assert !b.has_memory(.WalkTarget)
+
+    // Villager daily schedule boundaries (0..24000)
+    assert schedule_activity_for_day_time(0) == .Idle
+    assert schedule_activity_for_day_time(1999) == .Idle
+    assert schedule_activity_for_day_time(2000) == .Work
+    assert schedule_activity_for_day_time(8999) == .Work
+    assert schedule_activity_for_day_time(9000) == .Meet
+    assert schedule_activity_for_day_time(10999) == .Meet
+    assert schedule_activity_for_day_time(11000) == .Idle
+    assert schedule_activity_for_day_time(11999) == .Idle
+    assert schedule_activity_for_day_time(12000) == .Rest
+    assert schedule_activity_for_day_time(23999) == .Rest
+    assert schedule_activity_for_day_time(26000) == .Work
+    assert schedule_activity_for_day_time(-1) == .Rest
+}
+
+test "3d dda line-of-sight and spatial grid target acquisition" {
+    let table = build_test_table()
+    let world = build_flat_world(0, 1, 0, 0)
+
+    // Clear sightline across open flat world (zero-alloc budget verified)
+    assert guarded_line_of_sight(world, table, 1.5, 65.5, 4.5, 12.5, 65.5, 4.5)
+
+    // Place a stone pillar at (6, 65, 4)
+    let _ = world.set_block(xb_math.BlockPos.new(6, 65, 4), BLK_STONE)
+    assert !guarded_line_of_sight(world, table, 1.5, 65.5, 4.5, 12.5, 65.5, 4.5)
+
+    // SpatialGrid target acquisition picks nearest visible player (skips occluded closer player)
+    let tbl = xb_entity.EntityTable.with_capacity(8)
+    let grid = xb_entity.SpatialGrid.with_capacity(8, 8)
+    let h_self = tbl.spawn(make_entity_row(1, .Generic, 1.5, 64.0, 4.5))
+    let h_hidden = tbl.spawn(make_entity_row(2, .Player, 8.5, 64.0, 4.5))
+    let h_visible = tbl.spawn(make_entity_row(3, .Player, 10.5, 64.0, 7.5))
+    let h_far = tbl.spawn(make_entity_row(4, .Player, 25.0, 64.0, 4.5))
+    grid.insert(h_self.slot, 1.5, 4.5)
+    grid.insert(h_hidden.slot, 8.5, 4.5)
+    grid.insert(h_visible.slot, 10.5, 7.5)
+    grid.insert(h_far.slot, 25.0, 4.5)
+
+    let found = find_nearest_visible_target(
+        world,
+        table,
+        grid,
+        tbl,
+        1,
+        1.5,
+        65.5,
+        4.5,
+        16.0,
+        .Player,
+    )
+    assert found == .Some(3)
+}
+
+test "astar swimmer descends vertically inside water column" {
+    let table = build_test_table()
+    let world = build_flat_world(0, 0, 0, 0)
+    // Carve a 1x1 vertical water shaft from y = 64 down to y = 60.
+    for y in 60..=64 {
+        let _ = world.set_block(xb_math.BlockPos.new(4, y.to_i32(), 4), BLK_WATER)
+    }
+    let pf = Pathfinder.new(DEFAULT_MAX_NODES)
+    let start = xb_math.BlockPos.new(4, 64, 4)
+    let goal = xb_math.BlockPos.new(4, 60, 4)
+    let path = find_path(mut pf, world, table, start, goal, MobPathCaps.swimmer(), 3)
+    assert path.reaches_target()
+    assert path.nodes[0] == start
+    assert path.nodes[path.len() - 1] == goal
+    assert path.len() == 5
+}
+
+test "fuzz astar paths are always adjacent and walkable" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let table = build_test_table()
+    let world = build_flat_world(0, 0, 0, 0)
+
+    // Scatter random stone walls, lava pools, fences, and doors in 1..15 x 1..15
+    let obstacle_count = random.pick(45) + 5
+    for _ in 0..obstacle_count {
+        let ox = random.pick(14).to_i32() + 1
+        let oz = random.pick(14).to_i32() + 1
+        let kind = random.pick(5)
+        if kind == 0 || kind == 1 {
+            let _ = world.set_block(xb_math.BlockPos.new(ox, 64, oz), BLK_STONE)
+            let _ = world.set_block(xb_math.BlockPos.new(ox, 65, oz), BLK_STONE)
+        } else if kind == 2 {
+            let _ = world.set_block(xb_math.BlockPos.new(ox, 63, oz), BLK_LAVA)
+        } else if kind == 3 {
+            let _ = world.set_block(xb_math.BlockPos.new(ox, 64, oz), BLK_FENCE)
+        } else {
+            let _ = world.set_block(xb_math.BlockPos.new(ox, 64, oz), BLK_DOOR_OPEN)
+        }
+    }
+
+    let sx = random.pick(14).to_i32() + 1
+    let sz = random.pick(14).to_i32() + 1
+    let gx = random.pick(14).to_i32() + 1
+    let gz = random.pick(14).to_i32() + 1
+    let start = xb_math.BlockPos.new(sx, 64, sz)
+    let goal = xb_math.BlockPos.new(gx, 64, gz)
+
+    let pf = Pathfinder.new(120u32)
+    let path = find_path(mut pf, world, table, start, goal, MobPathCaps.land(), 3)
+    assert pf.last_visited_nodes <= 120u32
+    verify_path_invariants(world, table, path, MobPathCaps.land(), 3, 2)
+}
+
+// ---------------------------------------------------------------------------
+// Extended BrainScheduler, Sensors, NavController & NodeEvaluator Tests
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_brain_tick_memories(mut bs: BrainScheduler) {
+    bs.tick_memories()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_nav_advance_waypoint(
+    mut nc: NavController,
+    mx: f64,
+    my: f64,
+    mz: f64,
+    bb_width: f64,
+    tick: u64,
+) -> bool {
+    nc.advance_waypoint(mx, my, mz, bb_width, tick)
+}
+
+test "ext memory key indices are dense and unique across all 94 keys" {
+    let seen: Vec<bool> = Vec.with_capacity(EXT_MEMORY_KEY_COUNT)
+    for _ in 0..EXT_MEMORY_KEY_COUNT {
+        seen.push(false)
+    }
+    let keys: [ExtMemoryKey] = [
+        .HomePos, .JobSitePos, .MeetingPoint, .PotentialJobSite,
+        .AttackTarget, .HurtBy, .HurtByEntity, .NearestLivingEntities,
+        .NearestVisibleLivingEntities, .NearestPlayers, .NearestVisiblePlayer,
+        .NearestVisibleTargetablePlayer, .WalkTarget, .LookTarget, .Path,
+        .CantReachWalkTargetSince, .InteractionTarget, .BreedTarget,
+        .TemptingPlayer, .TemptationCooldownTicks, .IsTempted, .IsPanicking,
+        .AvoidTarget, .AngryAt, .UniversalAnger, .AdmiringItem, .AdmiringDisabled,
+        .TimeTryingToReachAdmireItem, .DisableWalkToAdmireItem, .HuntedRecently,
+        .NearestVisibleNemesis, .NearestVisibleZombified, .NearestVisibleHuntableHoglin,
+        .NearestVisibleAdultPiglins, .NearestVisibleWantedItem, .NearestRepellent,
+        .GolemDetectedRecently, .LastSlept, .LastWorkedAtPoi, .LastWoken,
+        .HeardBellTime, .SecondaryJobSite, .SniffCooldown, .SnifferSniffingTarget,
+        .SnifferDigging, .SnifferHappy, .SnifferExploredPositions,
+        .DangerDetectedRecently, .LikedPlayer, .LikedNoteblockPos,
+        .LikedNoteblockCooldownTicks, .ItemPickupCooldownTicks,
+        .LongJumpCoolingDown, .LongJumpMidJump, .RamCooldownTicks, .RamTarget,
+        .GazeCooldownTicks, .BreezeJumpCooldown, .BreezeShoot,
+        .BreezeShootCharging, .BreezeShootRecovering, .BreezeShootCooldown,
+        .BreezeJumpInhaling, .BreezeJumpTarget, .BreezeLeavingWater,
+        .RoarTarget, .AttackCoolingDown, .VibrationCooldown, .DigCooldown,
+        .IsEmerging, .IsSniffing, .Pacified, .TransportItemsCooldownTicks,
+        .VisitedBlockPositions, .UnreachableTransportBlockPositions,
+        .DoorsToClose, .HidingPlace, .NearestHostile, .NearestAttackable,
+        .NearestBed, .VisibleVillagerBabies, .NearestPlayerHoldingWantedItem,
+        .DisturbanceLocation, .SonicBoomCooldown, .TouchCooldown,
+        .RecentProjectile, .IsInWater, .IsPregnant, .PlayDeadTicks,
+        .HasHuntingCooldown, .CelebrateLocation, .Dancing, .AteRecently, .RideTarget,
+    ]
+    assert keys.len() == EXT_MEMORY_KEY_COUNT
+    for i in 0..keys.len() {
+        let idx = keys[i].index()
+        assert idx < EXT_MEMORY_KEY_COUNT
+        assert !seen[idx]
+        seen[idx] = true
+    }
+}
+
+test "brain scheduler ttl expiry, activity switching, schedules, and zero-alloc tick" {
+    let bs = BrainScheduler.with_schedule(.VillagerAdult)
+    bs.set_block_pos(.HomePos, xb_math.BlockPos.new(4, 64, 4), .None)
+    bs.set_entity_id(.AttackTarget, 77, .Some(3))
+    bs.set_flag(.IsPanicking, true, .Some(2))
+    bs.set_tick(.LastWorkedAtPoi, 1234u64, .None)
+    bs.set_counter(.BreezeJumpCooldown, 40, .None)
+    bs.set_float(.RamCooldownTicks, 2.5, .None)
+
+    // Register priority-ordered activities: Panic > Fight > default(schedule).
+    let panic_reqs: Vec<ActivityReq> = [ActivityReq { key: .IsPanicking, status: .ValuePresent }]
+    let panic_erase: Vec<ExtMemoryKey> = []
+    bs.add_activity_rule(.Panic, move panic_reqs, move panic_erase)
+
+    let fight_reqs: Vec<ActivityReq> = [ActivityReq { key: .AttackTarget, status: .ValuePresent }]
+    let fight_erase: Vec<ExtMemoryKey> = []
+    bs.add_activity_rule(.Fight, move fight_reqs, move fight_erase)
+
+    bs.update_schedule(3000)
+    assert bs.default_activity == .Work
+    assert bs.update_active_activities() == .Panic
+    assert bs.is_activity_active(.Core)
+    assert bs.is_activity_active(.Panic)
+
+    // Zero-alloc steady-state TTL ticking transitions Panic -> Fight -> Work.
+    guarded_brain_tick_memories(mut bs)
+    assert bs.has_memory(.IsPanicking)
+    assert bs.remaining_ttl(.IsPanicking) == .Some(1u64)
+
+    guarded_brain_tick_memories(mut bs)
+    assert !bs.has_memory(.IsPanicking)
+    assert bs.has_memory(.AttackTarget)
+    assert bs.update_active_activities() == .Fight
+
+    guarded_brain_tick_memories(mut bs)
+    assert !bs.has_memory(.AttackTarget)
+    assert bs.update_active_activities() == .Work
+    assert bs.has_memory(.HomePos)
+    assert bs.get_counter(.BreezeJumpCooldown) == .Some(40)
+    assert bs.get_tick(.LastWorkedAtPoi) == .Some(1234u64)
+
+    // In-place EntityList and PosVec updates preserve capacity.
+    let ids1: Vec<i32> = [10, 20, 30]
+    bs.set_entity_list_in_place(.NearestLivingEntities, ids1.view_of(), .None)
+    assert bs.get_entity_list_len(.NearestLivingEntities) == 3
+    let ids2: Vec<i32> = [99]
+    bs.set_entity_list_in_place(.NearestLivingEntities, ids2.view_of(), .None)
+    assert bs.get_entity_list_len(.NearestLivingEntities) == 1
+
+    let positions: Vec<xb_math.BlockPos> = [xb_math.BlockPos.new(1, 2, 3), xb_math.BlockPos.new(4, 5, 6)]
+    bs.set_pos_vec_in_place(.SnifferExploredPositions, positions.view_of(), .None)
+    assert bs.get_pos_vec_len(.SnifferExploredPositions) == 2
+
+    // Baby villager schedule hits Play windows at 3000..6000 and 10000..12000.
+    assert schedule_ext_activity_for_day_time(.VillagerBaby, 1000) == .Idle
+    assert schedule_ext_activity_for_day_time(.VillagerBaby, 4000) == .Play
+    assert schedule_ext_activity_for_day_time(.VillagerBaby, 8000) == .Idle
+    assert schedule_ext_activity_for_day_time(.VillagerBaby, 10500) == .Play
+    assert schedule_ext_activity_for_day_time(.VillagerBaby, 14000) == .Rest
+
+    // Legacy Brain import/export roundtrip.
+    let legacy = Brain.new()
+    bs.export_legacy_brain(mut legacy)
+    assert legacy.get_memory(.HomePos) == .Some(.BlockPos(xb_math.BlockPos.new(4, 64, 4)))
+    let bs2 = BrainScheduler.new()
+    bs2.import_legacy_brain(legacy)
+    assert bs2.get_block_pos(.HomePos) == .Some(xb_math.BlockPos.new(4, 64, 4))
+}
+
+test "brain scheduler sensors: players/gold, hurt-by, golem 600t, poi, repellent, item, danger" {
+    let table = build_test_table()
+    let blk_soul_fire = 8u32
+    let blk_warped = 9u32
+    table.set_state(blk_soul_fire, .DamageFire, false)
+    table.set_nav_flags(blk_soul_fire, NAV_FLAG_PIGLIN_REPELLENT)
+    table.set_state(blk_warped, .Open, false)
+    table.set_nav_flags(blk_warped, NAV_FLAG_HOGLIN_REPELLENT)
+
+    let world = build_flat_world(0, 1, 0, 0)
+    let _ = world.set_block(xb_math.BlockPos.new(8, 64, 4), blk_soul_fire)
+    let _ = world.set_block(xb_math.BlockPos.new(10, 64, 4), blk_warped)
+
+    let bs = BrainScheduler.new()
+    let p_gold = SensorEntityInfo { is_player: true, is_wearing_gold: true, ..SensorEntityInfo.default(10, 6.5, 64.0, 4.5) }
+    let p_bare = SensorEntityInfo { is_player: true, is_wearing_gold: false, is_sprinting: true, ..SensorEntityInfo.default(11, 9.5, 64.0, 4.5) }
+    let golem = SensorEntityInfo { is_iron_golem: true, ..SensorEntityInfo.default(12, 12.5, 64.0, 4.5) }
+    let item = SensorEntityInfo { is_dropped_item: true, item_id: 42u32, ..SensorEntityInfo.default(13, 7.5, 64.0, 4.5) }
+    let cands: Vec<SensorEntityInfo> = [p_gold, p_bare, golem, item]
+
+    // Players sensor skips gold-wearing player for targetable slot.
+    run_players_sensor(mut bs, world, table, 1, 4.5, 64.0, 4.5, 65.6, 16.0, cands.view_of())
+    assert bs.get_entity_id(.NearestVisiblePlayer) == .Some(10)
+    assert bs.get_entity_id(.NearestVisibleTargetablePlayer) == .Some(11)
+
+    // Hurt-by sensor tracks 40-tick window and alive attacker.
+    run_hurt_by_sensor(mut bs, 100u64, .Some(80u64), .Some(11), true)
+    assert bs.has_memory(.HurtBy)
+    assert bs.get_entity_id(.HurtByEntity) == .Some(11)
+    run_hurt_by_sensor(mut bs, 200u64, .Some(80u64), .Some(11), false)
+    assert !bs.has_memory(.HurtBy)
+    assert !bs.has_memory(.HurtByEntity)
+
+    // Golem sensor sets GolemDetectedRecently with 600-tick TTL.
+    assert run_golem_detected_sensor(mut bs, 4.5, 64.0, 4.5, cands.view_of())
+    assert bs.remaining_ttl(.GolemDetectedRecently) == .Some(GOLEM_DETECTED_TTL_TICKS)
+
+    // POI validity erases invalidated entries.
+    bs.set_block_pos(.HomePos, xb_math.BlockPos.new(1, 64, 1), .None)
+    bs.set_block_pos(.JobSitePos, xb_math.BlockPos.new(2, 64, 2), .None)
+    run_poi_validity_sensor(mut bs, true, false, false)
+    assert bs.has_memory(.HomePos)
+    assert !bs.has_memory(.JobSitePos)
+
+    // Repellent sensor distinguishes piglin vs hoglin repellents.
+    run_repellent_sensor(mut bs, world, table, xb_math.BlockPos.new(4, 64, 4), true)
+    assert bs.get_block_pos(.NearestRepellent) == .Some(xb_math.BlockPos.new(8, 64, 4))
+    run_repellent_sensor(mut bs, world, table, xb_math.BlockPos.new(4, 64, 4), false)
+    assert bs.get_block_pos(.NearestRepellent) == .Some(xb_math.BlockPos.new(10, 64, 4))
+
+    // Wanted item sensor finds matching dropped item.
+    run_wanted_item_sensor(mut bs, world, table, 4.5, 64.0, 4.5, 65.6, 42u32, cands.view_of())
+    assert bs.get_entity_id(.NearestVisibleWantedItem) == .Some(13)
+
+    // Danger sensor triggers on sprinting player within range (Armadillo rolling).
+    assert run_danger_detected_sensor(mut bs, 1, 4.5, 64.0, 4.5, 8.0, cands.view_of())
+    assert bs.remaining_ttl(.DangerDetectedRecently) == .Some(DANGER_DETECTED_TTL_TICKS)
+}
+
+test "nav evaluators (climb/door/swim) and zero-alloc NavController replan/stuck/door" {
+    let table = build_test_table()
+    let blk_ladder = 8u32
+    let blk_wood_door = 9u32
+    let blk_iron_door = 10u32
+    table.set_state(blk_ladder, .Open, false)
+    table.set_nav_flags(blk_ladder, NAV_FLAG_CLIMBABLE)
+    table.set_state(blk_wood_door, .DoorClosed, true)
+    table.set_nav_flags(blk_wood_door, NAV_FLAG_WOODEN_DOOR)
+    table.set_state(blk_iron_door, .DoorClosed, true)
+    table.set_nav_flags(blk_iron_door, NAV_FLAG_IRON_DOOR)
+
+    let world = build_flat_world(0, 1, 0, 0)
+    let _ = world.set_block(xb_math.BlockPos.new(5, 64, 4), blk_ladder)
+    let _ = world.set_block(xb_math.BlockPos.new(6, 65, 4), blk_wood_door)
+    let _ = world.set_block(xb_math.BlockPos.new(7, 65, 4), blk_iron_door)
+    let _ = world.set_block(xb_math.BlockPos.new(3, 64, 4), BLK_STONE)
+    let _ = world.set_block(xb_math.BlockPos.new(10, 64, 4), BLK_WATER)
+    let _ = world.set_block(xb_math.BlockPos.new(10, 63, 4), BLK_WATER)
+
+    let ladder_ev = ClimbNodeEvaluator.ladder_only()
+    let spider_ev = ClimbNodeEvaluator.spider()
+    assert ladder_ev.is_climbable_block(world, table, xb_math.BlockPos.new(5, 64, 4))
+    assert ladder_ev.eval_step_malus(world, table, xb_math.BlockPos.new(5, 64, 4)) >= 0.0f32
+    assert spider_ev.has_adjacent_wall(world, table, xb_math.BlockPos.new(4, 64, 4))
+
+    let villager_door = DoorNodeEvaluator.new(DoorCaps.villager())
+    let breaker_door = DoorNodeEvaluator.new(DoorCaps.door_breaker())
+    assert villager_door.eval_malus(world, table, xb_math.BlockPos.new(6, 65, 4)) == 0.0f32
+    assert villager_door.eval_malus(world, table, xb_math.BlockPos.new(7, 65, 4)) < 0.0f32
+    assert villager_door.action_for_pos(world, table, xb_math.BlockPos.new(6, 65, 4)) == .Open(xb_math.BlockPos.new(6, 65, 4))
+    assert breaker_door.action_for_pos(world, table, xb_math.BlockPos.new(6, 65, 4)) == .Break(xb_math.BlockPos.new(6, 65, 4))
+
+    let swim_ev = SwimNodeEvaluator.water_only(true)
+    let amph_ev = SwimNodeEvaluator.amphibious(true)
+    assert swim_ev.water_depth(world, table, xb_math.BlockPos.new(10, 64, 4), 4) == 2
+    assert swim_ev.is_breach_node(world, table, xb_math.BlockPos.new(10, 65, 4))
+    assert amph_ev.eval_malus(world, table, xb_math.BlockPos.new(11, 64, 4), 2) == 4.0f32
+
+    // NavController replan, zero-alloc waypoint advance, stuck detection, and door open/close intent.
+    let nc = NavController.new(.Walk)
+    nc.can_open_doors = true
+    nc.can_pass_doors = true
+    nc.close_door_after = true
+    nc.stuck_threshold_ticks = 3u32
+    let pf = Pathfinder.new(DEFAULT_MAX_NODES)
+    let start = xb_math.BlockPos.new(2, 64, 8)
+    let goal = xb_math.BlockPos.new(8, 64, 8)
+    assert nc.step_replan(mut pf, world, table, start, goal, 10u64)
+    assert !nc.should_replan(15u64, goal)
+    assert nc.should_replan(35u64, goal)
+
+    // Zero-alloc waypoint advancement when standing near first node.
+    assert guarded_nav_advance_waypoint(mut nc, 2.5, 64.0, 8.5, 0.6, 11u64)
+
+    // Stuck detection fires after stuck_threshold_ticks without movement.
+    let _ = guarded_nav_advance_waypoint(mut nc, 2.5, 64.0, 8.5, 0.6, 12u64)
+    let _ = guarded_nav_advance_waypoint(mut nc, 2.5, 64.0, 8.5, 0.6, 13u64)
+    let _ = guarded_nav_advance_waypoint(mut nc, 2.5, 64.0, 8.5, 0.6, 14u64)
+    assert nc.is_stuck
+    assert nc.should_replan(14u64, goal)
+
+    // Door intent opens wooden door on horizontal collision and closes after passing.
+    let d_nc = NavController.new(.Walk)
+    d_nc.can_open_doors = true
+    d_nc.can_pass_doors = true
+    d_nc.close_door_after = true
+    d_nc.path.nodes.push(xb_math.BlockPos.new(6, 64, 4))
+    assert d_nc.eval_door_action(world, table, 5.8, 64.0, 4.5, true) == .Open(xb_math.BlockPos.new(6, 65, 4))
+    assert d_nc.eval_door_action(world, table, 7.2, 64.0, 4.5, false) == .Close(xb_math.BlockPos.new(6, 65, 4))
+}
+
+test "fuzz brain ttl monotonicity and nav controller replanning" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let bs = BrainScheduler.new()
+    let ttl_a = random.pick(20) + 1
+    let ttl_b = random.pick(20) + 1
+    bs.set_flag(.IsPanicking, true, .Some(ttl_a))
+    bs.set_flag(.DangerDetectedRecently, true, .Some(ttl_b))
+    bs.set_flag(.GolemDetectedRecently, true, .None)
+
+    let ticks = random.pick(25)
+    for _ in 0..ticks {
+        bs.tick_memories()
+    }
+    assert bs.has_memory(.GolemDetectedRecently)
+    assert bs.has_memory(.IsPanicking) == (ticks < ttl_a)
+    assert bs.has_memory(.DangerDetectedRecently) == (ticks < ttl_b)
+
+    let table = build_test_table()
+    let world = build_flat_world(0, 0, 0, 0)
+    let pf = Pathfinder.new(64u32)
+    let nc = NavController.new(.Walk)
+    for step in 0..5 {
+        let gx = random.pick(14).to_i32() + 1
+        let gz = random.pick(14).to_i32() + 1
+        let start = xb_math.BlockPos.new(2, 64, 2)
+        let goal = xb_math.BlockPos.new(gx, 64, gz)
+        let ok = nc.step_replan(mut pf, world, table, start, goal, step * 25)
+        assert ok
+        assert nc.target_pos == .Some(goal)
+    }
+}

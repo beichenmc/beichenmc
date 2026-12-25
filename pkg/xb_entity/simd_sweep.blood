@@ -1,0 +1,293 @@
+/// SIMD-accelerated (`simd<f64, 4>`) free-entity physics integration and 4-wide AABB sweeps.
+namespace xb_entity
+
+/// Pickup delay of an item nobody can pick up; it never counts down.
+pub const NEVER_PICKED_UP: u16 = 32767u16
+
+/// Vectorized 4-wide AABB intersection test against query box `q`.
+/// Returns a 4-bit mask where bit `k` is set iff candidate box `k` strictly intersects `q`.
+pub fn simd_aabb_overlap_batch4(
+    q: xb_math.Aabb,
+    min_x: [f64; 4],
+    min_y: [f64; 4],
+    min_z: [f64; 4],
+    max_x: [f64; 4],
+    max_y: [f64; 4],
+    max_z: [f64; 4],
+) -> u32 {
+    let q_min_x = std.simd.f64x4.splat(q.min_x)
+    let q_min_y = std.simd.f64x4.splat(q.min_y)
+    let q_min_z = std.simd.f64x4.splat(q.min_z)
+    let q_max_x = std.simd.f64x4.splat(q.max_x)
+    let q_max_y = std.simd.f64x4.splat(q.max_y)
+    let q_max_z = std.simd.f64x4.splat(q.max_z)
+
+    let v_min_x = std.simd.f64x4.from_array(min_x)
+    let v_min_y = std.simd.f64x4.from_array(min_y)
+    let v_min_z = std.simd.f64x4.from_array(min_z)
+    let v_max_x = std.simd.f64x4.from_array(max_x)
+    let v_max_y = std.simd.f64x4.from_array(max_y)
+    let v_max_z = std.simd.f64x4.from_array(max_z)
+
+    // Separating-axis gap test: max(a_min, b_min) < min(a_max, b_max) on all 3 axes.
+    let lo_x = std.simd.f64x4.to_array(std.simd.f64x4.max(v_min_x, q_min_x))
+    let hi_x = std.simd.f64x4.to_array(std.simd.f64x4.min(v_max_x, q_max_x))
+    let lo_y = std.simd.f64x4.to_array(std.simd.f64x4.max(v_min_y, q_min_y))
+    let hi_y = std.simd.f64x4.to_array(std.simd.f64x4.min(v_max_y, q_max_y))
+    let lo_z = std.simd.f64x4.to_array(std.simd.f64x4.max(v_min_z, q_min_z))
+    let hi_z = std.simd.f64x4.to_array(std.simd.f64x4.min(v_max_z, q_max_z))
+
+    let h0 = lo_x[0] < hi_x[0] && lo_y[0] < hi_y[0] && lo_z[0] < hi_z[0]
+    let h1 = lo_x[1] < hi_x[1] && lo_y[1] < hi_y[1] && lo_z[1] < hi_z[1]
+    let h2 = lo_x[2] < hi_x[2] && lo_y[2] < hi_y[2] && lo_z[2] < hi_z[2]
+    let h3 = lo_x[3] < hi_x[3] && lo_y[3] < hi_y[3] && lo_z[3] < hi_z[3]
+    std.simd.boolx4.bitmask(std.simd.boolx4.from_array([h0, h1, h2, h3]))
+}
+
+/// Tests 4 contiguous live SoA entity slots starting at `base` against query box `q`.
+/// Returns a 4-bit mask where bit `k` is set iff slot `base + k` is alive and intersects `q`.
+pub fn simd_aabb_overlap_soa4(tbl: EntityTable, base: u64, q: xb_math.Aabb) -> u32 {
+    let v = tbl.rows.view_of()
+    let vx = std.simd.f64x4.load_slice(v.x, base)
+    let vy = std.simd.f64x4.load_slice(v.y, base)
+    let vz = std.simd.f64x4.load_slice(v.z, base)
+    let vhw = std.simd.f64x4.load_slice(v.half_w, base)
+    let vh = std.simd.f64x4.load_slice(v.height, base)
+
+    let min_x = std.simd.f64x4.to_array(std.simd.f64x4.sub(vx, vhw))
+    let max_x = std.simd.f64x4.to_array(std.simd.f64x4.add(vx, vhw))
+    let min_y = std.simd.f64x4.to_array(vy)
+    let max_y = std.simd.f64x4.to_array(std.simd.f64x4.add(vy, vh))
+    let min_z = std.simd.f64x4.to_array(std.simd.f64x4.sub(vz, vhw))
+    let max_z = std.simd.f64x4.to_array(std.simd.f64x4.add(vz, vhw))
+
+    let raw = simd_aabb_overlap_batch4(q, min_x, min_y, min_z, max_x, max_y, max_z)
+    let alive_mask = std.simd.boolx4.bitmask(std.simd.boolx4.from_array([
+        v.alive[base],
+        v.alive[base + 1],
+        v.alive[base + 2],
+        v.alive[base + 3],
+    ]))
+    raw & alive_mask
+}
+
+/// Integrates free (alive, non-player, airborne) entities 4 at a time across contiguous
+/// `EntityRow.SoA` columns using `simd<f64, 4>`, with a scalar tail for `len % 4`.
+/// Non-finite positions/velocities are reset so NaN/Inf never sticks.
+/// Also decrements `hurt_time`, `invuln_ticks` (non-player only), `pickup_delay`, and
+/// increments `age_ticks` for all live entities. Strictly zero heap allocations and zero buffer copies.
+@overflow(wrap)
+pub fn step_free_entities_simd(
+    mut tbl: EntityTable,
+    gravity: f64,
+    drag: f64,
+    floor_y: f64,
+) -> u64 {
+    let n = tbl.rows.len()
+    let v = tbl.rows.view_of_mut()
+    let g_vec = std.simd.f64x4.splat(gravity)
+    let d_vec = std.simd.f64x4.splat(drag)
+    let f_vec = std.simd.f64x4.splat(floor_y)
+    let z_vec = std.simd.f64x4.splat(0.0)
+    let moved: u64 = 0
+    let simd_end = n - (n % 4)
+    let base: u64 = 0
+
+    while base < simd_end {
+        let a0 = v.alive[base]
+        let a1 = v.alive[base + 1]
+        let a2 = v.alive[base + 2]
+        let a3 = v.alive[base + 3]
+
+        let p0 = v.kind[base] == EntityKind.Player
+        let p1 = v.kind[base + 1] == EntityKind.Player
+        let p2 = v.kind[base + 2] == EntityKind.Player
+        let p3 = v.kind[base + 3] == EntityKind.Player
+
+        if a0 {
+            v.age_ticks[base] = v.age_ticks[base] + 1u32
+            if v.hurt_time[base] > 0u8 { v.hurt_time[base] = v.hurt_time[base] - 1u8 }
+            if !p0 && v.invuln_ticks[base] > 0u8 { v.invuln_ticks[base] = v.invuln_ticks[base] - 1u8 }
+            if v.pickup_delay[base] > 0u16 && v.pickup_delay[base] != NEVER_PICKED_UP { v.pickup_delay[base] = v.pickup_delay[base] - 1u16 }
+        }
+        if a1 {
+            let i = base + 1
+            v.age_ticks[i] = v.age_ticks[i] + 1u32
+            if v.hurt_time[i] > 0u8 { v.hurt_time[i] = v.hurt_time[i] - 1u8 }
+            if !p1 && v.invuln_ticks[i] > 0u8 { v.invuln_ticks[i] = v.invuln_ticks[i] - 1u8 }
+            if v.pickup_delay[i] > 0u16 && v.pickup_delay[i] != NEVER_PICKED_UP { v.pickup_delay[i] = v.pickup_delay[i] - 1u16 }
+        }
+        if a2 {
+            let i = base + 2
+            v.age_ticks[i] = v.age_ticks[i] + 1u32
+            if v.hurt_time[i] > 0u8 { v.hurt_time[i] = v.hurt_time[i] - 1u8 }
+            if !p2 && v.invuln_ticks[i] > 0u8 { v.invuln_ticks[i] = v.invuln_ticks[i] - 1u8 }
+            if v.pickup_delay[i] > 0u16 && v.pickup_delay[i] != NEVER_PICKED_UP { v.pickup_delay[i] = v.pickup_delay[i] - 1u16 }
+        }
+        if a3 {
+            let i = base + 3
+            v.age_ticks[i] = v.age_ticks[i] + 1u32
+            if v.hurt_time[i] > 0u8 { v.hurt_time[i] = v.hurt_time[i] - 1u8 }
+            if !p3 && v.invuln_ticks[i] > 0u8 { v.invuln_ticks[i] = v.invuln_ticks[i] - 1u8 }
+            if v.pickup_delay[i] > 0u16 && v.pickup_delay[i] != NEVER_PICKED_UP { v.pickup_delay[i] = v.pickup_delay[i] - 1u16 }
+        }
+
+        let m0 = a0 && !p0 && !v.on_ground[base]
+        let m1 = a1 && !p1 && !v.on_ground[base + 1]
+        let m2 = a2 && !p2 && !v.on_ground[base + 2]
+        let m3 = a3 && !p3 && !v.on_ground[base + 3]
+
+        if m0 || m1 || m2 || m3 {
+            let active = std.simd.boolx4.from_array([m0, m1, m2, m3])
+            let vx = std.simd.f64x4.load_slice(v.vx, base)
+            let vy = std.simd.f64x4.load_slice(v.vy, base)
+            let vz = std.simd.f64x4.load_slice(v.vz, base)
+            let x = std.simd.f64x4.load_slice(v.x, base)
+            let y = std.simd.f64x4.load_slice(v.y, base)
+            let z = std.simd.f64x4.load_slice(v.z, base)
+
+            // `Entity.applyGravity` then `Entity.move` with the pre-drag
+            // velocity, and only then the `ItemEntity.tick` friction multiply.
+            let vy_grav = std.simd.f64x4.sub(vy, g_vec)
+            let vy_next = std.simd.f64x4.mul(vy_grav, d_vec)
+            let vx_next = std.simd.f64x4.mul(vx, d_vec)
+            let vz_next = std.simd.f64x4.mul(vz, d_vec)
+            let x_next = std.simd.f64x4.add(x, vx)
+            let y_next = std.simd.f64x4.add(y, vy_grav)
+            let z_next = std.simd.f64x4.add(z, vz)
+
+            let y_arr = std.simd.f64x4.to_array(y_next)
+            let h0 = !std.f64.is_finite(y_arr[0]) || y_arr[0] <= floor_y
+            let h1 = !std.f64.is_finite(y_arr[1]) || y_arr[1] <= floor_y
+            let h2 = !std.f64.is_finite(y_arr[2]) || y_arr[2] <= floor_y
+            let h3 = !std.f64.is_finite(y_arr[3]) || y_arr[3] <= floor_y
+            let hit = std.simd.boolx4.from_array([h0, h1, h2, h3])
+
+            let y_clamped = std.simd.f64x4.select(hit, f_vec, y_next)
+            let vy_clamped = std.simd.f64x4.select(hit, z_vec, vy_next)
+
+            std.simd.f64x4.store_slice(std.simd.f64x4.select(active, x_next, x), mut v.x, base)
+            std.simd.f64x4.store_slice(std.simd.f64x4.select(active, y_clamped, y), mut v.y, base)
+            std.simd.f64x4.store_slice(std.simd.f64x4.select(active, z_next, z), mut v.z, base)
+            std.simd.f64x4.store_slice(std.simd.f64x4.select(active, vx_next, vx), mut v.vx, base)
+            std.simd.f64x4.store_slice(std.simd.f64x4.select(active, vy_clamped, vy), mut v.vy, base)
+            std.simd.f64x4.store_slice(std.simd.f64x4.select(active, vz_next, vz), mut v.vz, base)
+
+            if m0 {
+                if !std.f64.is_finite(v.vx[base]) { v.vx[base] = 0.0 }
+                if !std.f64.is_finite(v.vy[base]) { v.vy[base] = 0.0 }
+                if !std.f64.is_finite(v.vz[base]) { v.vz[base] = 0.0 }
+                if !std.f64.is_finite(v.x[base]) { v.x[base] = 0.0 }
+                if !std.f64.is_finite(v.z[base]) { v.z[base] = 0.0 }
+                if h0 { v.on_ground[base] = true }
+                moved += 1
+            }
+            if m1 {
+                let i = base + 1
+                if !std.f64.is_finite(v.vx[i]) { v.vx[i] = 0.0 }
+                if !std.f64.is_finite(v.vy[i]) { v.vy[i] = 0.0 }
+                if !std.f64.is_finite(v.vz[i]) { v.vz[i] = 0.0 }
+                if !std.f64.is_finite(v.x[i]) { v.x[i] = 0.0 }
+                if !std.f64.is_finite(v.z[i]) { v.z[i] = 0.0 }
+                if h1 { v.on_ground[i] = true }
+                moved += 1
+            }
+            if m2 {
+                let i = base + 2
+                if !std.f64.is_finite(v.vx[i]) { v.vx[i] = 0.0 }
+                if !std.f64.is_finite(v.vy[i]) { v.vy[i] = 0.0 }
+                if !std.f64.is_finite(v.vz[i]) { v.vz[i] = 0.0 }
+                if !std.f64.is_finite(v.x[i]) { v.x[i] = 0.0 }
+                if !std.f64.is_finite(v.z[i]) { v.z[i] = 0.0 }
+                if h2 { v.on_ground[i] = true }
+                moved += 1
+            }
+            if m3 {
+                let i = base + 3
+                if !std.f64.is_finite(v.vx[i]) { v.vx[i] = 0.0 }
+                if !std.f64.is_finite(v.vy[i]) { v.vy[i] = 0.0 }
+                if !std.f64.is_finite(v.vz[i]) { v.vz[i] = 0.0 }
+                if !std.f64.is_finite(v.x[i]) { v.x[i] = 0.0 }
+                if !std.f64.is_finite(v.z[i]) { v.z[i] = 0.0 }
+                if h3 { v.on_ground[i] = true }
+                moved += 1
+            }
+        }
+        base += 4
+    }
+
+    // Scalar tail for remaining `n % 4` entities.
+    for i in simd_end..n {
+        if v.alive[i] {
+            let is_player = v.kind[i] == EntityKind.Player
+            v.age_ticks[i] = v.age_ticks[i] + 1u32
+            if v.hurt_time[i] > 0u8 { v.hurt_time[i] = v.hurt_time[i] - 1u8 }
+            if !is_player && v.invuln_ticks[i] > 0u8 { v.invuln_ticks[i] = v.invuln_ticks[i] - 1u8 }
+            if v.pickup_delay[i] > 0u16 && v.pickup_delay[i] != NEVER_PICKED_UP { v.pickup_delay[i] = v.pickup_delay[i] - 1u16 }
+            if !is_player && !v.on_ground[i] {
+                let vy_grav = v.vy[i] - gravity
+                v.x[i] = v.x[i] + v.vx[i]
+                v.y[i] = v.y[i] + vy_grav
+                v.z[i] = v.z[i] + v.vz[i]
+                v.vy[i] = vy_grav * drag
+                v.vx[i] = v.vx[i] * drag
+                v.vz[i] = v.vz[i] * drag
+                if !std.f64.is_finite(v.vx[i]) { v.vx[i] = 0.0 }
+                if !std.f64.is_finite(v.vy[i]) { v.vy[i] = 0.0 }
+                if !std.f64.is_finite(v.vz[i]) { v.vz[i] = 0.0 }
+                if !std.f64.is_finite(v.x[i]) { v.x[i] = 0.0 }
+                if !std.f64.is_finite(v.z[i]) { v.z[i] = 0.0 }
+                if !std.f64.is_finite(v.y[i]) || v.y[i] <= floor_y {
+                    v.y[i] = floor_y
+                    v.vy[i] = 0.0
+                    v.on_ground[i] = true
+                }
+                moved += 1
+            }
+        }
+    }
+    moved
+}
+
+/// Scalar reference implementation matching `step_free_entities_simd` for parity tests.
+@overflow(wrap)
+pub fn step_free_entities_scalar(
+    mut tbl: EntityTable,
+    gravity: f64,
+    drag: f64,
+    floor_y: f64,
+) -> u64 {
+    let n = tbl.rows.len()
+    let v = tbl.rows.view_of_mut()
+    let moved: u64 = 0
+    for i in 0..n {
+        if v.alive[i] {
+            let is_player = v.kind[i] == EntityKind.Player
+            v.age_ticks[i] = v.age_ticks[i] + 1u32
+            if v.hurt_time[i] > 0u8 { v.hurt_time[i] = v.hurt_time[i] - 1u8 }
+            if !is_player && v.invuln_ticks[i] > 0u8 { v.invuln_ticks[i] = v.invuln_ticks[i] - 1u8 }
+            if v.pickup_delay[i] > 0u16 && v.pickup_delay[i] != NEVER_PICKED_UP { v.pickup_delay[i] = v.pickup_delay[i] - 1u16 }
+            if !is_player && !v.on_ground[i] {
+                let vy_grav = v.vy[i] - gravity
+                v.x[i] = v.x[i] + v.vx[i]
+                v.y[i] = v.y[i] + vy_grav
+                v.z[i] = v.z[i] + v.vz[i]
+                v.vy[i] = vy_grav * drag
+                v.vx[i] = v.vx[i] * drag
+                v.vz[i] = v.vz[i] * drag
+                if !std.f64.is_finite(v.vx[i]) { v.vx[i] = 0.0 }
+                if !std.f64.is_finite(v.vy[i]) { v.vy[i] = 0.0 }
+                if !std.f64.is_finite(v.vz[i]) { v.vz[i] = 0.0 }
+                if !std.f64.is_finite(v.x[i]) { v.x[i] = 0.0 }
+                if !std.f64.is_finite(v.z[i]) { v.z[i] = 0.0 }
+                if !std.f64.is_finite(v.y[i]) || v.y[i] <= floor_y {
+                    v.y[i] = floor_y
+                    v.vy[i] = 0.0
+                    v.on_ground[i] = true
+                }
+                moved += 1
+            }
+        }
+    }
+    moved
+}

@@ -1,0 +1,1601 @@
+/// Canonical player locator bar / waypoint manager engine (`caps: []`).
+namespace xb_entity
+
+// ---------------------------------------------------------------------------
+// waypoint
+// ---------------------------------------------------------------------------
+
+priv struct OsdWpActor {
+    eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    transmit_range: f64,
+    receive_range: f64,
+    spectator: bool,
+    first_tick: bool,
+    cx: i32,
+    cz: i32,
+    vd: i32,
+    style: str,
+    color_set: bool,
+    color: i32,
+}
+
+priv struct OsdWpPlayer {
+    eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    cx: i32,
+    cz: i32,
+    vd: i32,
+    transmit_base: f64,
+    receive_base: f64,
+    crouch: bool,
+    hide: bool,
+    spectator: bool,
+    first_tick: bool,
+    style: str,
+    color_set: bool,
+    color: i32,
+    dim: i32,
+    joined: bool,
+    transmit_dirty: bool,
+    receive_dirty: bool,
+    transmit_built: bool,
+    receive_built: bool,
+}
+
+priv struct OsdWpConn {
+    receiver: i32,
+    source: i32,
+    style: str,
+    color_set: bool,
+    color: i32,
+    kind: i32,
+    last_angle: f32,
+    last_x: i32,
+    last_y: i32,
+    last_z: i32,
+    last_cx: i32,
+    last_cz: i32,
+}
+
+priv struct OsdWpRows {
+    receiver: i32,
+    list: Vec<OsdWpConn>,
+}
+
+priv struct OsdWpSource {
+    eid: i32,
+    style: str,
+    color_set: bool,
+    color: i32,
+    active: bool,
+}
+
+priv struct OsdWpManager {
+    sources: Vec<OsdWpSource>,
+    receivers: Vec<i32>,
+    rows: Vec<OsdWpRows>,
+}
+
+@derive(Copy)
+priv struct OsdWpPair {
+    source: i32,
+    receiver: i32,
+}
+
+priv struct OsdWpSent {
+    receiver: i32,
+    uuid: str,
+    hex: str,
+    seq: u64,
+}
+
+priv struct OsdWpState {
+    players: Vec<OsdWpPlayer>,
+    order: Vec<i32>,
+    passengers: Vec<OsdWpPair>,
+    locator: bool,
+}
+
+priv struct OsdWpRun {
+    state: OsdWpState,
+    managers: Vec<OsdWpManager>,
+    sent: Vec<OsdWpSent>,
+    ticks: i64,
+    seq: u64,
+}
+
+@derive(Copy)
+priv struct OsdKindData {
+    kind: i32,
+    angle: f32,
+    x: i32,
+    y: i32,
+    z: i32,
+    cx: i32,
+    cz: i32,
+}
+
+priv fn osd_wp_mgr_new() -> OsdWpManager {
+    OsdWpManager { sources: [], receivers: [], rows: [] }
+}
+
+priv fn osd_wp_run_new() -> OsdWpRun {
+    let ms: Vec<OsdWpManager> = []
+    ms.push(osd_wp_mgr_new())
+    ms.push(osd_wp_mgr_new())
+    OsdWpRun {
+        state: OsdWpState { players: [], order: [], passengers: [], locator: true },
+        managers: move ms,
+        sent: [],
+        ticks: 0i64,
+        seq: 0u64,
+    }
+}
+
+priv fn osd_find_player(state: OsdWpState, eid: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.players.len() {
+        if state.players[i].eid == eid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn osd_actor(state: OsdWpState, eid: i32) -> Option<OsdWpActor> {
+    match osd_find_player(state, eid) {
+        .Some(i) => {
+            let p = state.players[i]
+            let transmit_range = if p.crouch || p.hide { 0.0 } else { p.transmit_base }
+            .Some(OsdWpActor {
+                eid,
+                x: p.x,
+                y: p.y,
+                z: p.z,
+                transmit_range,
+                receive_range: p.receive_base,
+                spectator: p.spectator,
+                first_tick: p.first_tick,
+                cx: p.cx,
+                cz: p.cz,
+                vd: p.vd,
+                style: p.style.clone(),
+                color_set: p.color_set,
+                color: p.color,
+            })
+        },
+        .None => .None,
+    }
+}
+
+priv fn osd_has_passenger(state: OsdWpState, source: i32, receiver: i32) -> bool {
+    let i: u64 = 0u64
+    while i < state.passengers.len() {
+        let p = state.passengers[i]
+        if p.source == source && p.receiver == receiver {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn osd_dist_sq(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f32 {
+    let xd = (ax - bx).to_f32()
+    let yd = (ay - by).to_f32()
+    let zd = (az - bz).to_f32()
+    xd * xd + yd * yd + zd * zd
+}
+
+priv fn osd_distance(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f32 {
+    osd_dist_sq(ax, ay, az, bx, by, bz).sqrt()
+}
+
+priv fn osd_is_really_far_d2(d2: f32) -> bool {
+    if d2 > 110224.015625f32 {
+        return true
+    }
+    if d2 <= 110224.0f32 {
+        return false
+    }
+    d2.sqrt() > 332.0f32
+}
+
+priv fn osd_really_far(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> bool {
+    osd_is_really_far_d2(osd_dist_sq(ax, ay, az, bx, by, bz))
+}
+
+priv fn osd_chunk_visible(receiver: OsdWpActor, cx: i32, cz: i32) -> bool {
+    let dx = (cx.to_i64() - receiver.cx.to_i64()).abs() - 1i64
+    let dz = (cz.to_i64() - receiver.cz.to_i64()).abs() - 1i64
+    let dx0 = if dx > 0i64 { dx } else { 0i64 }
+    let dz0 = if dz > 0i64 { dz } else { 0i64 }
+    let dist_sq = dx0 * dx0 + dz0 * dz0
+    let radius_sq = receiver.vd.to_i64() * receiver.vd.to_i64()
+    dist_sq < radius_sq
+}
+
+priv fn osd_atan2(y: f64, x: f64) -> f64 {
+    let d2 = x * x + y * y
+    if std.f64.is_nan(d2) {
+        return std.f64.NAN
+    }
+    let neg_y = y < 0.0
+    let yy = if neg_y { -y } else { y }
+    let neg_x = x < 0.0
+    let xx = if neg_x { -x } else { x }
+    let yv = yy
+    let steep = yv > xx
+    if steep {
+        let tmp = xx
+        xx = yv
+        yv = tmp
+    }
+    let rinv = xb_math.fast_inv_sqrt(d2)
+    xx *= rinv
+    yv *= rinv
+    let frac_bias = std.f64.from_bits(4805340802404319232u64)
+    let yp = frac_bias + yv
+    let index = (std.f64.to_bits(yp) & 0xffffffffu64).to_u32().to_u64()
+    let idx = if index < 257u64 { index } else { 256u64 }
+let tab: Vec<f64> = [
+    0.0, 0.003906259934175676, 0.007812579475042568, 0.011719018237478385,
+    0.01562563585273695, 0.019532491976644056, 0.02343964629780272, 0.02734715854581095,
+    0.031255088499495154, 0.035163495995162414, 0.03907244093487471, 0.042981983294748366,
+    0.04689218313328187, 0.05080310059971531, 0.0547147959424247, 0.05862732951735447,
+    0.06254076179649139, 0.06645515337638333, 0.07037056498670617, 0.07428705749888233,
+    0.07820469193475428, 0.08212352947531672, 0.08604363146951062, 0.0899650594430831,
+    0.09388787510751648, 0.09781214036903041, 0.10173791733766063, 0.10566526833641832,
+    0.1095942559105338, 0.11352494283678867, 0.11745739213294011, 0.12139166706724183,
+    0.1253278311680654, 0.12926594823362644, 0.13320608234182008, 0.13714829786016966,
+    0.1410926594558939, 0.1450392321060961, 0.14898808110808143, 0.15293927208980562,
+    0.1568928710204612, 0.16084894422120558, 0.16480755837603633, 0.16876878054281913,
+    0.17273267816447335, 0.1766993190803212, 0.18066877153760597, 0.1846411042031851,
+    0.1886163861754041, 0.19259468699615756, 0.19657607666314347, 0.20056062564231714,
+    0.20454840488055165, 0.2085394858185116, 0.21253394040374687, 0.21653184110401422,
+    0.22053326092083333, 0.22453827340328586, 0.2285469526620647, 0.2325593733837818,
+    0.2365756108455429, 0.24059574092979785, 0.24461984013947533, 0.24864798561341095,
+    0.25268025514207865, 0.25671672718363453, 0.2607574808802837, 0.2648025960749803,
+    0.26885215332847107, 0.2729062339366944, 0.27696491994854544, 0.2810282941840196,
+    0.2850964402527462, 0.28916944257292565, 0.2932473863906822, 0.2973303577998468,
+    0.30141844376218346, 0.3055117321280734, 0.30961031165767294, 0.3137142720425591,
+    0.31782370392788073, 0.32193869893503047, 0.32605934968485534, 0.3301857498214239,
+    0.3343179940363684, 0.33845617809382117, 0.3426003988559651, 0.3467507543092194,
+    0.3509073435910811, 0.35507026701764605, 0.35923962611183097, 0.36341552363232243,
+    0.3675980636032758, 0.37178735134479163, 0.3759834935041962, 0.3801865980881535,
+    0.3843967744956391, 0.38861413355180496, 0.39283878754276835, 0.3970708502513563,
+    0.4013104369938405, 0.4055576646576992, 0.4098126517404412, 0.41407551838953305,
+    0.4183463864434681, 0.42262537947402057, 0.4269126228297277, 0.4312082436806467,
+    0.43551237106443375, 0.4398251359337951, 0.4441466712053621, 0.4484771118100457,
+    0.4528165947449256, 0.45716525912673484, 0.46152324624700164, 0.46589069962891333,
+    0.47026776508597007, 0.47465459078250033, 0.47905132729611205, 0.4834581276821573,
+    0.48787514754029293, 0.4923025450832217, 0.4967404812077047, 0.5011891195679387,
+    0.5056486266513965, 0.510119171857236, 0.5146009275773826, 0.5190940692804052,
+    0.5235987755982989, 0.5281152284163058, 0.5326436129659039, 0.5371841179211043,
+    0.541736935498202, 0.5463022615591369, 0.5508802957186253, 0.5554712414552349,
+    0.560075306226582, 0.5646927015888431, 0.5693236433207793, 0.5739683515524875,
+    0.5786270508990996, 0.5832999705996688, 0.5879873446614887, 0.5926894120101127,
+    0.5974064166453502, 0.6021386078035355, 0.6068862401263823, 0.611649573836755,
+    0.6164288749217072, 0.6212244153231591, 0.6260364731366106, 0.6308653328183067,
+    0.6357112854013022, 0.6405746287208975, 0.6454556676499499, 0.650354714344594,
+    0.6552720885009422, 0.6602081176233716, 0.6651631373050455, 0.6701374915213564,
+    0.6751315329370317, 0.6801456232276837, 0.6851801334166482, 0.6902354442280088,
+    0.6953119464567681, 0.7004100413571991, 0.7055301410504765, 0.7106726689527763,
+    0.7158380602251112, 0.72102676224627, 0.726239235110326, 0.731475952150295,
+    0.7367374004896439, 0.7420240816234789, 0.7473365120313951, 0.7526752238241168,
+    0.758040765426236, 0.7634337022975441, 0.7688546176956561, 0.7743041134828521,
+    0.7797828109803135, 0.7852913518731984, 0.790830399170303, 0.7964006382223892,
+    0.8020027778036185, 0.8076375512609385, 0.8133057177367133, 0.8190080634703816,
+    0.8247454031854757, 0.830518581568942, 0.8363284748503788, 0.8421759924895633,
+    0.848062078981481, 0.8539877157890072, 0.8599539234144497, 0.8659617636223357,
+    0.8720123418271584, 0.8781068096612882, 0.884246367739939, 0.8904322686419863,
+    0.8966658201275814, 0.9029483886159604, 0.9092814029496191, 0.915666358474199,
+    0.9221048214670461, 0.928598433951551, 0.9351489189391351, 0.9417580861462252,
+    0.948427838239876, 0.9551601776730139, 0.9619572141787629, 0.9688211730031908,
+    0.9757544039673527, 0.9827593914630246, 0.9898387655024116, 0.9969953139608615,
+    1.0042319961738184, 1.011551958075646, 1.01895854909946, 1.0264553410948904,
+    1.0340461495661852, 1.0417350575881243, 1.0495264428241564, 1.0574250081530234,
+    1.0654358165107394, 1.0735643306792066, 1.0818164589075494, 1.0901986074461123,
+    1.098717741317612, 1.1073814549606387, 1.1161980547786983, 1.1251766561420737,
+    1.1343272980599775, 1.1436610796226714, 1.1531903234869172, 1.1629287732573943,
+    1.1728918337682062, 1.1830968662392092, 1.1935635544440883, 1.204314363953406,
+    1.2153751251046732, 1.2267757830456387, 1.2385513773728343, 1.2507433435723354,
+    1.2634012757103932, 1.2765853674030105, 1.2903698801933186, 1.304848223052125,
+    1.3201406644587659, 1.3364065652938748, 1.3538648662553878, 1.3728308675952428,
+    1.3937886405068656, 1.4175533172987804, 1.4457148032019138, 1.4823791815804472,
+    1.5707963267948966,
+]
+    let phi = tab[idx]
+let tab: Vec<f64> = [
+    1.0, 0.9999923705763647, 0.9999694819561995, 0.9999313330916466,
+    0.9998779222360098, 0.9998092469433545, 0.9997253040679475, 0.9996260897635363,
+    0.9995115994824673, 0.9993818279746423, 0.9992367692863139, 0.999076416758717,
+    0.9989007630265381, 0.9987098000162197, 0.9985035189440996, 0.9982819103143848,
+    0.998044963916957, 0.9977926688250107, 0.9975250133925214, 0.9972419852515424,
+    0.9969435713093294, 0.9966297577452911, 0.9963005300077633, 0.9959558728106067,
+    0.9955957701296244, 0.995220205198798, 0.9948291605063404, 0.9944226177905637,
+    0.9940005580355576, 0.993562961466679, 0.9931098075458473, 0.9926410749666454,
+    0.9921567416492215, 0.9916567847349896, 0.9911411805811269, 0.9906099047548623,
+    0.9900629320275555, 0.9895002363685607, 0.988921790938874, 0.9883275680845585,
+    0.9877175393299442, 0.9870916753705997, 0.9864499460660687, 0.9857923204323705,
+    0.9851187666342571, 0.9844292519772244, 0.9837237428992704, 0.9830022049623985,
+    0.982264602843857, 0.9815109003271117, 0.9807410602925474, 0.9799550447078873,
+    0.9791528146183311, 0.9783343301363995, 0.9774995504314823, 0.9766484337190827,
+    0.9757809372497497, 0.9748970172976926, 0.9739966291490695, 0.9730797270899427,
+    0.9721462643938925, 0.9711961933092806, 0.9702294650461559, 0.9692460297627933,
+    0.9682458365518543, 0.9672288334261637, 0.9661949673040892, 0.9651441839945146,
+    0.9640764281813968, 0.9629916434078946, 0.9618897720600578, 0.9607707553500666,
+    0.9596345332990055, 0.9584810447191626, 0.9573102271958396, 0.9561220170686572,
+    0.9549163494123452, 0.9536931580169995, 0.9524523753677924, 0.9511939326241192,
+    0.9499177595981665, 0.9486237847328821, 0.9473119350793328, 0.9459821362734274,
+    0.94463431251199, 0.9432683865281596, 0.9418842795660993, 0.9404819113549912,
+    0.939061200082295, 0.9376220623662487, 0.9361644132275858, 0.9346881660604447,
+    0.9331932326024445, 0.9316795229038993, 0.9301469452961452, 0.9285954063589468,
+    0.9270248108869579, 0.9254350618551999, 0.9238260603835281, 0.9221977057000508,
+    0.9205498951034647, 0.9188825239242705, 0.9171954854848283, 0.9154886710582155,
+    0.9137619698258403, 0.912015268833772, 0.9102484529477378, 0.9084614048067411,
+    0.9066540047752505, 0.9048261308939068, 0.9029776588286944, 0.9011084618185191,
+    0.899218410621135, 0.8973073734573552, 0.895375215953485, 0.8934218010819064,
+    0.8914469890997445, 0.8894506374855422, 0.8874326008738636, 0.8853927309877451,
+    0.8833308765689106, 0.8812468833056588, 0.8791405937583305, 0.8770118472822573,
+    0.8748604799480887, 0.8726863244593887, 0.8704892100673908, 0.8682689624827882,
+    0.8660254037844386, 0.8637583523248487, 0.8614676226323018, 0.8591530253094832,
+    0.8568143669284497, 0.8544514499217831, 0.8520640724697586, 0.849652028383348,
+    0.8472151069828725, 0.8447530929721048, 0.8422657663076127, 0.8397529020631233,
+    0.8372142702886759, 0.8346496358643173, 0.8320587583480809, 0.8294413918179738,
+    0.8267972847076845, 0.8241261796357021, 0.8214278132275228, 0.8187019159306014,
+    0.8159482118216818, 0.8131664184061203, 0.8103562464087939, 0.8075173995561566,
+    0.8046495743489833, 0.8017524598253113, 0.7988257373130576, 0.7958690801717563,
+    0.7928821535228296, 0.7898646139677594, 0.786816109293493, 0.7837362781643692,
+    0.7806247497997998, 0.7774811436368971, 0.7743050689771764, 0.7710961246164044,
+    0.7678538984566009, 0.7645779670991295, 0.7612678954177367, 0.7579232361103184,
+    0.7545435292281023, 0.7511283016808363, 0.7476770667164735, 0.7441893233737216,
+    0.7406645559057082, 0.7371022331728737, 0.7335018080030546, 0.7298627165165634,
+    0.7261843774138906, 0.7224661912234631, 0.7187075395066828, 0.7149077840172378,
+    0.7110662658114222, 0.7071823043059247, 0.7032551962792383, 0.699284214812502,
+    0.6952686081652184, 0.6912075985808732, 0.6871003810170316, 0.6829461217939798,
+    0.678743957155421, 0.6744929917341155, 0.6701922969146616, 0.6658409090848485,
+    0.6614378277661477, 0.6569820136129584, 0.6524723862691432, 0.6479078220691872,
+    0.6432871515699657, 0.6386091568975796, 0.6338725688920053, 0.6290760640303663,
+    0.624218261107443, 0.6192977176495466, 0.6143129260350542, 0.6092623092916856,
+    0.6041442165369126, 0.5989569180236901, 0.5936985997488541, 0.5883673575759769,
+    0.582961190818051, 0.5774779952179455, 0.5719155552559748, 0.5662715357038861,
+    0.560543472332878, 0.5547287616695545, 0.5488246496776088, 0.5428282192240355,
+    0.5367363761661772, 0.5305458338691742, 0.5242530959314881, 0.5178544368579239,
+    0.5113458803735492, 0.5047231750162038, 0.4979817665776027, 0.49111676688027817,
+    0.48412291827592707, 0.47699455312502004, 0.46972554736116917, 0.4623092670479767,
+    0.45473850658922643, 0.44700541693970286, 0.4391014217623874, 0.4310171189592561,
+    0.4227421643271463, 0.4142651332008735, 0.4055733547630441, 0.3966527121090154,
+    0.38748739898866397, 0.37805962115576086, 0.36834922606644643, 0.3583332387051716,
+    0.34798527267687634, 0.33727477293882724, 0.32616602726793914, 0.3146168537259844,
+    0.30257682392245455, 0.28998480395261655, 0.27676546224872417, 0.262824158109443,
+    0.24803918541230532, 0.232249476503043, 0.21523402053056104, 0.1966749355495953,
+    0.1760848073372602, 0.15264393502015564, 0.12475562048961965, 0.08830198871451023,
+    6.123233995736766e-17,
+]
+    let c_phi = tab[idx]
+    let s_phi = yp - frac_bias
+    let sd = yv * c_phi - xx * s_phi
+    let d = (6.0 + sd * sd) * sd * 0.16666666666666666
+    let theta = phi + d
+    if steep {
+        theta = 1.5707963267948966 - theta
+    }
+    if neg_x {
+        theta = 3.141592653589793 - theta
+    }
+    if neg_y {
+        theta = -theta
+    }
+    theta
+}
+
+priv fn osd_azimuth_pos(sx: f64, sz: f64, rx: f64, rz: f64) -> f32 {
+    osd_atan2(rx - sx, -(rz - sz)).to_f32()
+}
+
+priv fn osd_ignores(state: OsdWpState, source_eid: i32, src: OsdWpActor, receiver_eid: i32, recv: OsdWpActor) -> bool {
+    if recv.spectator {
+        return false
+    }
+    if !src.spectator && !osd_has_passenger(state, source_eid, receiver_eid) {
+        let broadcast = if src.transmit_range < recv.receive_range { src.transmit_range } else { recv.receive_range }
+        let d = osd_distance(src.x, src.y, src.z, recv.x, recv.y, recv.z).to_f64()
+        return d >= broadcast
+    }
+    true
+}
+
+priv fn osd_ignores_source(state: OsdWpState, source_eid: i32, src: OsdWpActor, receiver_eid: i32, recv: OsdWpActor) -> bool {
+    if recv.spectator {
+        return false
+    }
+    if !src.spectator && !osd_has_passenger(state, source_eid, receiver_eid) {
+        let broadcast = if src.transmit_range < recv.receive_range { src.transmit_range } else { recv.receive_range }
+        let d2 = osd_dist_sq(src.x, src.y, src.z, recv.x, recv.y, recv.z)
+        if broadcast <= 0.0 && d2 >= 0.0f32 {
+            return true
+        }
+        if d2 < 1.0e12f32 && broadcast >= 1.0e7 {
+            return false
+        }
+        let d = d2.sqrt()
+        return d.to_f64() >= broadcast
+    }
+    true
+}
+
+priv fn osd_make_kind_data(recv: OsdWpActor, sx: f64, sy: f64, sz: f64) -> OsdKindData {
+    let bx = std.f64.floor(sx).to_i32()
+    let by = std.f64.floor(sy).to_i32()
+    let bz = std.f64.floor(sz).to_i32()
+    let cx = bx >> 4
+    let cz = bz >> 4
+    if osd_really_far(sx, sy, sz, recv.x, recv.y, recv.z) {
+        return OsdKindData { kind: 0i32, angle: osd_azimuth_pos(sx, sz, recv.x, recv.z), x: 0i32, y: 0i32, z: 0i32, cx: 0i32, cz: 0i32 }
+    }
+    if !osd_chunk_visible(recv, cx, cz) {
+        return OsdKindData { kind: 2i32, angle: 0.0f32, x: 0i32, y: 0i32, z: 0i32, cx, cz }
+    }
+    OsdKindData { kind: 1i32, angle: 0.0f32, x: bx, y: by, z: bz, cx: 0i32, cz: 0i32 }
+}
+
+priv fn osd_conn_with_kind(receiver: i32, source: i32, style: str, color_set: bool, color: i32, k: OsdKindData) -> OsdWpConn {
+    OsdWpConn {
+        receiver,
+        source,
+        style: style.clone(),
+        color_set,
+        color,
+        kind: k.kind,
+        last_angle: k.angle,
+        last_x: k.x,
+        last_y: k.y,
+        last_z: k.z,
+        last_cx: k.cx,
+        last_cz: k.cz,
+    }
+}
+
+priv fn osd_uuid_str(eid: i32) -> str {
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    out.push_str("00000000-0000-0000-0000-")
+    let v = eid.cast_unsigned().to_u64()
+    let i: u64 = 0u64
+    while i < 12u64 {
+        let shift = (11u64 - i) * 4u64
+        out.push_byte(osd_hex_nibble(((v >> shift) & 15u64).to_u32()))
+        i += 1u64
+    }
+    out.to_str() ?? "00000000-0000-0000-0000-000000000000"
+}
+
+priv fn osd_sent_record(
+    mut run: OsdWpRun,
+    receiver: i32,
+    op: i32,
+    uuid_eid: i32,
+    style: str,
+    color_set: bool,
+    color: i32,
+    kind: i32,
+    angle: f32,
+    px: i32,
+    py: i32,
+    pz: i32,
+    cx: i32,
+    cz: i32,
+) {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    osd_put_varint(mut b, op)
+    b.push_byte(1u8)
+    let z: u32 = 0u32
+    while z < 12u32 {
+        b.push_byte(0u8)
+        z += 1u32
+    }
+    b.push_u32_be(uuid_eid.cast_unsigned())
+    osd_put_varint(mut b, style.len().to_i32())
+    b.push_str(style)
+    if color_set {
+        b.push_byte(1u8)
+        b.push_byte(((color >> 16) & 255).to_u8())
+        b.push_byte(((color >> 8) & 255).to_u8())
+        b.push_byte((color & 255).to_u8())
+    } else {
+        b.push_byte(0u8)
+    }
+    osd_put_varint(mut b, kind)
+    if kind == 1i32 {
+        osd_put_varint(mut b, px)
+        osd_put_varint(mut b, py)
+        osd_put_varint(mut b, pz)
+    } else if kind == 2i32 {
+        osd_put_varint(mut b, cx)
+        osd_put_varint(mut b, cz)
+    } else if kind == 3i32 {
+        osd_put_f32(mut b, angle)
+    }
+    let hex = osd_hex_bytes(b.view_of())
+    let uuid = osd_uuid_str(uuid_eid)
+    let sq = run.seq
+    run.seq += 1u64
+    run.sent.push(OsdWpSent { receiver, uuid: move uuid, hex: move hex, seq: sq })
+}
+
+priv fn osd_wire_kind(k: i32) -> i32 {
+    if k == 0i32 { 3i32 } else { k }
+}
+
+priv fn osd_record_conn(mut run: OsdWpRun, receiver: i32, op: i32, conn: OsdWpConn) {
+    osd_sent_record(
+        mut run,
+        receiver,
+        op,
+        conn.source,
+        conn.style,
+        conn.color_set,
+        conn.color,
+        osd_wire_kind(conn.kind),
+        conn.last_angle,
+        conn.last_x,
+        conn.last_y,
+        conn.last_z,
+        conn.last_cx,
+        conn.last_cz,
+    )
+}
+
+priv fn osd_record_row(mut run: OsdWpRun, di: u64, ri: u64, at: u64, receiver: i32, op: i32) {
+    let source_eid = run.managers[di].rows[ri].list[at].source
+    let style = run.managers[di].rows[ri].list[at].style.clone()
+    let color_set = run.managers[di].rows[ri].list[at].color_set
+    let color = run.managers[di].rows[ri].list[at].color
+    let kind = osd_wire_kind(run.managers[di].rows[ri].list[at].kind)
+    let angle = run.managers[di].rows[ri].list[at].last_angle
+    let px = run.managers[di].rows[ri].list[at].last_x
+    let py = run.managers[di].rows[ri].list[at].last_y
+    let pz = run.managers[di].rows[ri].list[at].last_z
+    let cx = run.managers[di].rows[ri].list[at].last_cx
+    let cz = run.managers[di].rows[ri].list[at].last_cz
+    osd_sent_record(mut run, receiver, op, source_eid, style, color_set, color, kind, angle, px, py, pz, cx, cz)
+}
+
+priv fn osd_record_remove(mut run: OsdWpRun, receiver: i32, uuid_eid: i32) {
+    osd_sent_record(
+        mut run,
+        receiver,
+        1i32,
+        uuid_eid,
+        "minecraft:default",
+        false,
+        0i32,
+        0i32,
+        0.0f32,
+        0i32,
+        0i32,
+        0i32,
+        0i32,
+        0i32,
+    )
+}
+
+priv fn osd_rows_index(run: OsdWpRun, di: u64, receiver: i32) -> Option<u64> {
+    let rows = run.managers[di].rows
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if rows[i].receiver == receiver {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn osd_rows_ensure(mut run: OsdWpRun, di: u64, receiver: i32) -> u64 {
+    match osd_rows_index(run, di, receiver) {
+        .Some(i) => i,
+        .None => {
+            let idx = run.managers[di].rows.len()
+            run.managers[di].rows.push(OsdWpRows { receiver, list: [] })
+            idx
+        },
+    }
+}
+
+priv fn osd_row_find(run: OsdWpRun, di: u64, ri: u64, source_eid: i32) -> Option<u64> {
+    let list = run.managers[di].rows[ri].list
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].source == source_eid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn osd_row_upsert(mut run: OsdWpRun, di: u64, move conn: OsdWpConn) {
+    let ri = osd_rows_ensure(mut run, di, conn.receiver)
+    match osd_row_find(run, di, ri, conn.source) {
+        .Some(at) => {
+            run.managers[di].rows[ri].list[at] = move conn
+        },
+        .None => {
+            run.managers[di].rows[ri].list.push(move conn)
+        },
+    }
+}
+
+priv fn osd_row_remove_at(mut run: OsdWpRun, di: u64, ri: u64, at: u64) {
+    let len = run.managers[di].rows[ri].list.len()
+    if at >= len {
+        return
+    }
+    let last = len - 1u64
+    if at != last {
+        let cr = run.managers[di].rows[ri].list[last].receiver
+        let cs = run.managers[di].rows[ri].list[last].source
+        let cstyle = run.managers[di].rows[ri].list[last].style.clone()
+        let ccs = run.managers[di].rows[ri].list[last].color_set
+        let cc = run.managers[di].rows[ri].list[last].color
+        let ck = run.managers[di].rows[ri].list[last].kind
+        let ca = run.managers[di].rows[ri].list[last].last_angle
+        let clx = run.managers[di].rows[ri].list[last].last_x
+        let cly = run.managers[di].rows[ri].list[last].last_y
+        let clz = run.managers[di].rows[ri].list[last].last_z
+        let clcx = run.managers[di].rows[ri].list[last].last_cx
+        let clcz = run.managers[di].rows[ri].list[last].last_cz
+        run.managers[di].rows[ri].list[at].receiver = cr
+        run.managers[di].rows[ri].list[at].source = cs
+        run.managers[di].rows[ri].list[at].style = move cstyle
+        run.managers[di].rows[ri].list[at].color_set = ccs
+        run.managers[di].rows[ri].list[at].color = cc
+        run.managers[di].rows[ri].list[at].kind = ck
+        run.managers[di].rows[ri].list[at].last_angle = ca
+        run.managers[di].rows[ri].list[at].last_x = clx
+        run.managers[di].rows[ri].list[at].last_y = cly
+        run.managers[di].rows[ri].list[at].last_z = clz
+        run.managers[di].rows[ri].list[at].last_cx = clcx
+        run.managers[di].rows[ri].list[at].last_cz = clcz
+    }
+    let _ = run.managers[di].rows[ri].list.pop() catch {
+        std.NotFound => return,
+    }
+}
+
+priv fn osd_active_source_index(run: OsdWpRun, di: u64, eid: i32) -> Option<u64> {
+    let srcs = run.managers[di].sources
+    let i: u64 = 0u64
+    while i < srcs.len() {
+        if srcs[i].active && srcs[i].eid == eid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn osd_active_source_count(run: OsdWpRun, di: u64) -> u64 {
+    let srcs = run.managers[di].sources
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < srcs.len() {
+        if srcs[i].active {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn osd_create_at(mut run: OsdWpRun, dim: i32, receiver: i32, index: u64) {
+    let di = dim.to_u64()
+    let source_eid = run.managers[di].sources[index].eid
+    if receiver == source_eid {
+        return
+    }
+    if !run.state.locator {
+        return
+    }
+    let recv_opt = osd_actor(run.state, receiver)
+    let src_opt = osd_actor(run.state, source_eid)
+    let made: Option<OsdWpConn> = match recv_opt {
+        .Some(recv) => match src_opt {
+            .Some(src) => {
+                if src.first_tick || osd_ignores(run.state, source_eid, src, receiver, recv) {
+                    .None
+                } else {
+                    let k = osd_make_kind_data(recv, src.x, src.y, src.z)
+                    // Vanilla ServerWaypointManager keeps a reference to the player, so
+                    // connection creation reads the player's current icon rather than a
+                    // per-dimension snapshot that may be stale after a cross-dimension edit.
+                    .Some(osd_conn_with_kind(receiver, source_eid, src.style, src.color_set, src.color, k))
+                }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    match made {
+        .Some(conn) => {
+            osd_record_conn(mut run, receiver, 0i32, conn)
+            osd_row_upsert(mut run, di, move conn)
+        },
+        .None => {
+            match osd_rows_index(run, di, receiver) {
+                .Some(ri) => match osd_row_find(run, di, ri, source_eid) {
+                    .Some(at) => {
+                        osd_row_remove_at(mut run, di, ri, at)
+                        osd_record_remove(mut run, receiver, source_eid)
+                    },
+                    .None => {},
+                },
+                .None => {},
+            }
+        },
+    }
+}
+
+priv fn osd_try_make_conn(
+    run: OsdWpRun,
+    dim: i32,
+    receiver: i32,
+    recv: OsdWpActor,
+    source_eid: i32,
+) -> Option<OsdWpConn> {
+    let _ = dim
+    let src_opt = osd_actor(run.state, source_eid)
+    let src = match src_opt {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if src.first_tick {
+        return .None
+    }
+    if osd_ignores_source(run.state, source_eid, src, receiver, recv) {
+        return .None
+    }
+    let k = osd_make_kind_data(recv, src.x, src.y, src.z)
+    .Some(osd_conn_with_kind(receiver, source_eid, src.style, src.color_set, src.color, k))
+}
+
+priv fn osd_dummy_actor() -> OsdWpActor {
+    OsdWpActor {
+        eid: 0i32,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        transmit_range: 0.0,
+        receive_range: 0.0,
+        spectator: false,
+        first_tick: false,
+        cx: 0i32,
+        cz: 0i32,
+        vd: 0i32,
+        style: "minecraft:default",
+        color_set: false,
+        color: 0i32,
+    }
+}
+
+priv fn osd_update_row_fast(
+    mut run: OsdWpRun,
+    dim: i32,
+    receiver: i32,
+    recv_set: bool,
+    recv: OsdWpActor,
+    ri: u64,
+    at: u64,
+) -> bool {
+    let di = dim.to_u64()
+    let source_eid = run.managers[di].rows[ri].list[at].source
+    let r_kind = run.managers[di].rows[ri].list[at].kind
+    let r_angle = run.managers[di].rows[ri].list[at].last_angle
+    let r_lx = run.managers[di].rows[ri].list[at].last_x
+    let r_ly = run.managers[di].rows[ri].list[at].last_y
+    let r_lz = run.managers[di].rows[ri].list[at].last_z
+    let r_lcx = run.managers[di].rows[ri].list[at].last_cx
+    let r_lcz = run.managers[di].rows[ri].list[at].last_cz
+    if recv_set {
+        let src_opt = osd_actor(run.state, source_eid)
+            match src_opt {
+                .Some(src) => {
+                    let ignored = osd_ignores_source(run.state, source_eid, src, receiver, recv)
+                    if !ignored {
+                        if r_kind == 0i32 {
+                            let sbx = std.f64.floor(src.x).to_i32()
+                            let sbz = std.f64.floor(src.z).to_i32()
+                            let scx = sbx >> 4
+                            let scz = sbz >> 4
+                            if osd_really_far(src.x, src.y, src.z, recv.x, recv.y, recv.z)
+                                && !osd_chunk_visible(recv, scx, scz) {
+                                let current = osd_azimuth_pos(src.x, src.z, recv.x, recv.z)
+                                if (current - r_angle).abs() > 0.008726646f32 {
+                                    run.managers[di].rows[ri].list[at].last_angle = current
+                                    osd_record_row(mut run, di, ri, at, receiver, 2i32)
+                                }
+                                return true
+                            }
+                        } else if r_kind == 1i32 {
+                            let bx = std.f64.floor(src.x).to_i32()
+                            let by = std.f64.floor(src.y).to_i32()
+                            let bz = std.f64.floor(src.z).to_i32()
+                            let diff = (r_lx - bx).abs() + (r_ly - by).abs() + (r_lz - bz).abs()
+                            if diff <= 1i32 {
+                                if diff > 0i32 {
+                                    run.managers[di].rows[ri].list[at].last_x = bx
+                                    run.managers[di].rows[ri].list[at].last_y = by
+                                    run.managers[di].rows[ri].list[at].last_z = bz
+                                    osd_record_row(mut run, di, ri, at, receiver, 2i32)
+                                }
+                                return true
+                            }
+                        } else if r_kind == 2i32 {
+                            let bx = std.f64.floor(src.x).to_i32()
+                            let bz = std.f64.floor(src.z).to_i32()
+                            let scx = bx >> 4
+                            let scz = bz >> 4
+                            let dx = (r_lcx - scx).abs()
+                            let dz = (r_lcz - scz).abs()
+                            let diff = if dx > dz { dx } else { dz }
+                            if diff <= 1i32 && !osd_chunk_visible(recv, r_lcx, r_lcz) {
+                                if diff > 0i32 {
+                                    run.managers[di].rows[ri].list[at].last_cx = scx
+                                    run.managers[di].rows[ri].list[at].last_cz = scz
+                                    osd_record_row(mut run, di, ri, at, receiver, 2i32)
+                                }
+                                return true
+                            }
+                        }
+                        if !src.first_tick && !ignored {
+                            match osd_active_source_index(run, di, source_eid) {
+                                .Some(_si) => {
+                                    let k = osd_make_kind_data(recv, src.x, src.y, src.z)
+                                    run.managers[di].rows[ri].list[at].style = src.style.clone()
+                                    run.managers[di].rows[ri].list[at].color_set = src.color_set
+                                    run.managers[di].rows[ri].list[at].color = src.color
+                                    run.managers[di].rows[ri].list[at].kind = k.kind
+                                    run.managers[di].rows[ri].list[at].last_angle = k.angle
+                                    run.managers[di].rows[ri].list[at].last_x = k.x
+                                    run.managers[di].rows[ri].list[at].last_y = k.y
+                                    run.managers[di].rows[ri].list[at].last_z = k.z
+                                    run.managers[di].rows[ri].list[at].last_cx = k.cx
+                                    run.managers[di].rows[ri].list[at].last_cz = k.cz
+                                    osd_record_row(mut run, di, ri, at, receiver, 0i32)
+                                    return true
+                                },
+                                .None => {},
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+    }
+    osd_row_remove_at(mut run, di, ri, at)
+    osd_record_remove(mut run, receiver, source_eid)
+    false
+}
+
+priv fn osd_update_player_with_recv(mut run: OsdWpRun, dim: i32, eid: i32, recv_set: bool, recv: OsdWpActor) {
+    let di = dim.to_u64()
+    match osd_rows_index(run, di, eid) {
+        .Some(ri) => {
+            let at: u64 = 0u64
+            while at < run.managers[di].rows[ri].list.len() {
+                if osd_update_row_fast(mut run, dim, eid, recv_set, recv, ri, at) {
+                    at += 1u64
+                }
+            }
+            let n_sources = osd_active_source_count(run, di)
+            if n_sources == 0u64 {
+                return
+            }
+            if !recv_set {
+                return
+            }
+            let row_len = run.managers[di].rows[ri].list.len()
+            let has_self = false
+            let si: u64 = 0u64
+            while si < run.managers[di].sources.len() {
+                if run.managers[di].sources[si].active && run.managers[di].sources[si].eid == eid {
+                    has_self = true
+                }
+                si += 1u64
+            }
+            if row_len == n_sources || (row_len + 1u64 == n_sources && has_self) {
+                return
+            }
+            let idx: u64 = 0u64
+            while idx < run.managers[di].sources.len() {
+                if run.managers[di].sources[idx].active {
+                    let s_eid = run.managers[di].sources[idx].eid
+                    let skip = s_eid == eid
+                    if !skip {
+                        if osd_row_find(run, di, ri, s_eid).is_some() {
+                            skip = true
+                        }
+                    }
+                    if !skip {
+                        match osd_try_make_conn(run, dim, eid, recv, s_eid) {
+                            .Some(conn) => {
+                                osd_record_conn(mut run, eid, 0i32, conn)
+                                osd_row_upsert(mut run, di, move conn)
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+                idx += 1u64
+            }
+        },
+        .None => {
+            let n_sources = osd_active_source_count(run, di)
+            if n_sources == 0u64 {
+                return
+            }
+            if !recv_set {
+                return
+            }
+            let idx: u64 = 0u64
+            while idx < run.managers[di].sources.len() {
+                if run.managers[di].sources[idx].active {
+                    let s_eid = run.managers[di].sources[idx].eid
+                    if s_eid != eid {
+                        match osd_try_make_conn(run, dim, eid, recv, s_eid) {
+                            .Some(conn) => {
+                                osd_record_conn(mut run, eid, 0i32, conn)
+                                osd_row_upsert(mut run, di, move conn)
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+                idx += 1u64
+            }
+        },
+    }
+}
+
+priv fn osd_update_player(mut run: OsdWpRun, dim: i32, eid: i32) {
+    if !run.state.locator {
+        return
+    }
+    match osd_actor(run.state, eid) {
+        .Some(a) => {
+            osd_update_player_with_recv(mut run, dim, eid, true, a)
+        },
+        .None => {
+            osd_update_player_with_recv(mut run, dim, eid, false, osd_dummy_actor())
+        },
+    }
+}
+
+priv fn osd_add_player(mut run: OsdWpRun, dim: i32, eid: i32) {
+    let di = dim.to_u64()
+    let found = false
+    let i: u64 = 0u64
+    while i < run.managers[di].receivers.len() {
+        if run.managers[di].receivers[i] == eid {
+            found = true
+        }
+        i += 1u64
+    }
+    if !found {
+        run.managers[di].receivers.push(eid)
+    }
+    let j: u64 = 0u64
+    while j < run.managers[di].sources.len() {
+        if run.managers[di].sources[j].active {
+            osd_create_at(mut run, dim, eid, j)
+        }
+        j += 1u64
+    }
+    let act_opt = osd_actor(run.state, eid)
+    match act_opt {
+        .Some(actor) => {
+            if actor.transmit_range > 0.0 {
+                osd_track_source(mut run, dim, eid, actor.style, actor.color_set, actor.color)
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn osd_track_source(mut run: OsdWpRun, dim: i32, eid: i32, style: str, color_set: bool, color: i32) {
+    let di = dim.to_u64()
+    let j: u64 = 0u64
+    let found = false
+    let found_idx: u64 = 0u64
+    while j < run.managers[di].sources.len() {
+        if run.managers[di].sources[j].eid == eid {
+            found = true
+            found_idx = j
+        }
+        j += 1u64
+    }
+    if found {
+        run.managers[di].sources[found_idx].style = style.clone()
+        run.managers[di].sources[found_idx].color_set = color_set
+        run.managers[di].sources[found_idx].color = color
+        run.managers[di].sources[found_idx].active = true
+    } else {
+        found_idx = run.managers[di].sources.len()
+        run.managers[di].sources.push(OsdWpSource { eid, style: style.clone(), color_set, color, active: true })
+    }
+    let r: u64 = 0u64
+    while r < run.managers[di].receivers.len() {
+        let receiver = run.managers[di].receivers[r]
+        osd_create_at(mut run, dim, receiver, found_idx)
+        r += 1u64
+    }
+}
+
+priv fn osd_untrack_source(mut run: OsdWpRun, dim: i32, eid: i32) {
+    let di = dim.to_u64()
+    let si_opt = osd_active_source_index(run, di, eid)
+    let .Some(si) = si_opt else { return }
+    let ri: u64 = 0u64
+    while ri < run.managers[di].rows.len() {
+        let receiver = run.managers[di].rows[ri].receiver
+        match osd_row_find(run, di, ri, eid) {
+            .Some(at) => {
+                osd_row_remove_at(mut run, di, ri, at)
+                osd_record_remove(mut run, receiver, eid)
+            },
+            .None => {},
+        }
+        ri += 1u64
+    }
+    run.managers[di].sources[si].active = false
+}
+
+priv fn osd_remove_player(mut run: OsdWpRun, dim: i32, eid: i32) {
+    let di = dim.to_u64()
+    match osd_rows_index(run, di, eid) {
+        .Some(ri) => {
+            let k: u64 = 0u64
+            while k < run.managers[di].rows[ri].list.len() {
+                let src_eid = run.managers[di].rows[ri].list[k].source
+                osd_record_remove(mut run, eid, src_eid)
+                k += 1u64
+            }
+            run.managers[di].rows[ri].list.clear()
+        },
+        .None => {},
+    }
+    osd_untrack_source(mut run, dim, eid)
+    let i: u64 = 0u64
+    while i < run.managers[di].receivers.len() {
+        if run.managers[di].receivers[i] == eid {
+            let rlen = run.managers[di].receivers.len()
+            let rlast = rlen - 1u64
+            if i != rlast {
+                let rid = run.managers[di].receivers[rlast]
+                run.managers[di].receivers[i] = rid
+            }
+            let _ = run.managers[di].receivers.pop() catch {
+                std.NotFound => break,
+            }
+            break
+        }
+        i += 1u64
+    }
+}
+
+priv fn osd_break_all(mut run: OsdWpRun, dim: i32) {
+    let di = dim.to_u64()
+    let ri: u64 = 0u64
+    while ri < run.managers[di].rows.len() {
+        let receiver = run.managers[di].rows[ri].receiver
+        let k: u64 = 0u64
+        while k < run.managers[di].rows[ri].list.len() {
+            let src_eid = run.managers[di].rows[ri].list[k].source
+            osd_record_remove(mut run, receiver, src_eid)
+            k += 1u64
+        }
+        run.managers[di].rows[ri].list.clear()
+        ri += 1u64
+    }
+}
+
+priv fn osd_tracking_start(mut run: OsdWpRun, dim: i32, eid: i32) {
+    match osd_actor(run.state, eid) {
+        .Some(a) => {
+            if a.receive_range > 0.0 {
+                osd_add_player(mut run, dim, eid)
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn osd_tracking_end(mut run: OsdWpRun, dim: i32, eid: i32) {
+    osd_remove_player(mut run, dim, eid)
+}
+
+priv fn osd_moved(mut run: OsdWpRun, dim: i32, eid: i32) {
+    if !run.state.locator {
+        return
+    }
+    match osd_actor(run.state, eid) {
+        .Some(a) => {
+            if a.receive_range > 0.0 {
+                osd_update_player_with_recv(mut run, dim, eid, true, a)
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn osd_transmit_changed(mut run: OsdWpRun, dim: i32, eid: i32) {
+    match osd_actor(run.state, eid) {
+        .Some(a) => {
+            if a.transmit_range > 0.0 {
+                osd_track_source(mut run, dim, eid, a.style, a.color_set, a.color)
+            } else {
+                osd_untrack_source(mut run, dim, eid)
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn osd_receive_changed(mut run: OsdWpRun, dim: i32, eid: i32) {
+    match osd_actor(run.state, eid) {
+        .Some(a) => {
+            if a.receive_range > 0.0 {
+                osd_add_player(mut run, dim, eid)
+            } else {
+                osd_remove_player(mut run, dim, eid)
+            }
+        },
+        .None => {
+            osd_remove_player(mut run, dim, eid)
+        },
+    }
+}
+
+priv fn osd_locator_changed(mut run: OsdWpRun, dim: i32, players: Vec<i32>, enabled: bool) {
+    if enabled {
+        let i: u64 = 0u64
+        while i < players.len() {
+            osd_update_player(mut run, dim, players[i])
+            i += 1u64
+        }
+    } else {
+        osd_break_all(mut run, dim)
+    }
+}
+
+priv fn osd_modify_icon(mut run: OsdWpRun, dim: i32, eid: i32, style: str, color_set: bool, color: i32) {
+    match osd_actor(run.state, eid) {
+        .Some(_a) => {
+            osd_untrack_source(mut run, dim, eid)
+            osd_track_source(mut run, dim, eid, style, color_set, color)
+        },
+        .None => {},
+    }
+}
+
+priv fn osd_cmp_sent(a: OsdWpSent, b: OsdWpSent) -> Ordering {
+    if a.receiver < b.receiver {
+        return Ordering.Less
+    }
+    if a.receiver > b.receiver {
+        return Ordering.Greater
+    }
+    let al = a.uuid.len()
+    let bl = b.uuid.len()
+    let n = if al < bl { al } else { bl }
+    let i: u64 = 0u64
+    while i < n {
+        let ab = a.uuid.byte(i)
+        let bb = b.uuid.byte(i)
+        if ab < bb {
+            return Ordering.Less
+        }
+        if ab > bb {
+            return Ordering.Greater
+        }
+        i += 1u64
+    }
+    if al < bl {
+        return Ordering.Less
+    }
+    if al > bl {
+        return Ordering.Greater
+    }
+    if a.seq < b.seq {
+        return Ordering.Less
+    }
+    if a.seq > b.seq {
+        return Ordering.Greater
+    }
+    Ordering.Equal
+}
+
+priv fn osd_wp_style_of(c: std.json.Cursor) -> str {
+    match osd_opt_str(c, "style") {
+        .Some(s) => {
+            if s == "minecraft:bowtie" {
+                "minecraft:bowtie"
+            } else {
+                "minecraft:default"
+            }
+        },
+        .None => "minecraft:default",
+    }
+}
+
+priv fn osd_wp_player_idx_mut(run: OsdWpRun, eid: i32) -> Result<u64, str> {
+    match osd_find_player(run.state, eid) {
+        .Some(i) => .Ok(i),
+        .None => .Err("no player ${eid}"),
+    }
+}
+
+priv fn osd_waypoint_step(mut run: OsdWpRun, c: std.json.Cursor) -> Result<Option<str>, str> {
+    let op = match osd_opt_str(c, "op") {
+        .Some(s) => s,
+        .None => return .Err("no op"),
+    }
+    if op == "make" {
+        let eid = osd_req_i64(c, "eid")?.to_i32()
+        let cx = osd_req_i64(c, "cx")?.to_i32()
+        let cz = osd_req_i64(c, "cz")?.to_i32()
+        let vd = osd_req_i64(c, "vd")?.to_i32()
+        let style = osd_wp_style_of(c)
+        let color_set = false
+        let color = 0i32
+        match osd_opt_i64(c, "color") {
+            .Some(v) => {
+                color_set = true
+                color = v.to_i32()
+            },
+            .None => {},
+        }
+        let transmit_present = osd_field(c, "transmit").is_some()
+        let receive_present = osd_field(c, "receive").is_some()
+        let transmit_base = match osd_opt_f64(c, "transmit") { .Some(v) => v, .None => 6.0e7 }
+        let receive_base = match osd_opt_f64(c, "receive") { .Some(v) => v, .None => 6.0e7 }
+        let x = osd_req_f64(c, "x")?
+        let y = osd_req_f64(c, "y")?
+        let z = osd_req_f64(c, "z")?
+        let spectator = osd_flag(c, "spectator")
+        let p = OsdWpPlayer {
+            eid,
+            x, y, z,
+            cx, cz, vd,
+            transmit_base,
+            receive_base,
+            crouch: false,
+            hide: false,
+            spectator,
+            first_tick: true,
+            style: move style,
+            color_set,
+            color,
+            dim: 0i32,
+            joined: false,
+            transmit_dirty: transmit_present,
+            receive_dirty: receive_present,
+            transmit_built: transmit_present,
+            receive_built: receive_present,
+        }
+        match osd_find_player(run.state, eid) {
+            .Some(i) => {
+                run.state.players[i] = move p
+            },
+            .None => {
+                run.state.players.push(move p)
+            },
+        }
+        run.state.order.push(eid)
+        return .Ok(.None)
+    }
+    if op == "join" {
+        let eid = osd_req_i64(c, "eid")?.to_i32()
+        let dim = osd_req_i64(c, "dim")?.to_i32()
+        let i = match osd_find_player(run.state, eid) {
+            .Some(v) => v,
+            .None => return .Err("no player"),
+        }
+        run.state.players[i].dim = dim
+        run.state.players[i].joined = true
+        run.state.players[i].first_tick = true
+        osd_tracking_start(mut run, dim, eid)
+        return .Ok(.None)
+    }
+    if op == "leave" {
+        let eid = osd_req_i64(c, "eid")?.to_i32()
+        let i = osd_wp_player_idx_mut(run, eid)?
+        let dim = run.state.players[i].dim
+        run.state.players[i].joined = false
+        osd_tracking_end(mut run, dim, eid)
+        return .Ok(.None)
+    }
+    if op == "move" {
+        let eid = osd_req_i64(c, "eid")?.to_i32()
+        let i = osd_wp_player_idx_mut(run, eid)?
+        let x = osd_req_f64(c, "x")?
+        let y = osd_req_f64(c, "y")?
+        let z = osd_req_f64(c, "z")?
+        run.state.players[i].x = x
+        run.state.players[i].y = y
+        run.state.players[i].z = z
+        let dim = run.state.players[i].dim
+        osd_moved(mut run, dim, eid)
+        return .Ok(.None)
+    }
+    if op == "transmit" {
+        let eid = osd_req_i64(c, "eid")?.to_i32()
+        let i = osd_wp_player_idx_mut(run, eid)?
+        if !run.state.players[i].transmit_built {
+            run.state.players[i].transmit_built = true
+            run.state.players[i].transmit_dirty = true
+        }
+        let value = osd_req_f64(c, "value")?
+        if value != run.state.players[i].transmit_base {
+            run.state.players[i].transmit_base = value
+            run.state.players[i].transmit_dirty = true
+        }
+        return .Ok(.None)
+    }
+    if op == "receive" {
+        let eid = osd_req_i64(c, "eid")?.to_i32()
+        let i = osd_wp_player_idx_mut(run, eid)?
+        if !run.state.players[i].receive_built {
+            run.state.players[i].receive_built = true
+            run.state.players[i].receive_dirty = true
+        }
+        let value = osd_req_f64(c, "value")?
+        if value != run.state.players[i].receive_base {
+            run.state.players[i].receive_base = value
+            run.state.players[i].receive_dirty = true
+        }
+        return .Ok(.None)
+    }
+    if op == "crouch" {
+        let eid = osd_req_i64(c, "eid")?.to_i32()
+        let i = osd_wp_player_idx_mut(run, eid)?
+        if !run.state.players[i].transmit_built {
+            run.state.players[i].transmit_built = true
+            run.state.players[i].transmit_dirty = true
+        }
+        let on = osd_flag(c, "on")
+        if run.state.players[i].crouch != on {
+            run.state.players[i].crouch = on
+            run.state.players[i].transmit_dirty = true
+        }
+        return .Ok(.None)
+    }
+    if op == "hide" {
+        let eid = osd_req_i64(c, "eid")?.to_i32()
+        let i = osd_wp_player_idx_mut(run, eid)?
+        if !run.state.players[i].transmit_built {
+            run.state.players[i].transmit_built = true
+            run.state.players[i].transmit_dirty = true
+        }
+        let on = osd_flag(c, "on")
+        if run.state.players[i].hide != on {
+            run.state.players[i].hide = on
+            run.state.players[i].transmit_dirty = true
+        }
+        return .Ok(.None)
+    }
+    if op == "spectator" {
+        let eid = osd_req_i64(c, "eid")?.to_i32()
+        let i = osd_wp_player_idx_mut(run, eid)?
+        run.state.players[i].spectator = osd_flag(c, "on")
+        return .Ok(.None)
+    }
+    if op == "invisible" {
+        let eid = osd_req_i64(c, "eid")?.to_i32()
+        let _ = osd_wp_player_idx_mut(run, eid)?
+        return .Ok(.None)
+    }
+    if op == "passenger" {
+        let source = osd_req_i64(c, "source")?.to_i32()
+        let receiver = osd_req_i64(c, "receiver")?.to_i32()
+        if !osd_has_passenger(run.state, source, receiver) {
+            run.state.passengers.push(OsdWpPair { source, receiver })
+        }
+        return .Ok(.None)
+    }
+    if op == "icon" {
+        let eid = osd_req_i64(c, "eid")?.to_i32()
+        let i = osd_wp_player_idx_mut(run, eid)?
+        let style = osd_wp_style_of(c)
+        let color_set = false
+        let color = 0i32
+        match osd_opt_i64(c, "color") {
+            .Some(v) => {
+                color_set = true
+                color = v.to_i32()
+            },
+            .None => {},
+        }
+        run.state.players[i].style = style.clone()
+        run.state.players[i].color_set = color_set
+        run.state.players[i].color = color
+        let dim = run.state.players[i].dim
+        osd_modify_icon(mut run, dim, eid, style, color_set, color)
+        return .Ok(.None)
+    }
+    if op == "dimension" {
+        let eid = osd_req_i64(c, "eid")?.to_i32()
+        let to = osd_req_i64(c, "to")?.to_i32()
+        let i = match osd_find_player(run.state, eid) {
+            .Some(v) => v,
+            .None => return .Err("no player"),
+        }
+        let from = run.state.players[i].dim
+        run.state.players[i].dim = to
+        osd_tracking_end(mut run, from, eid)
+        osd_tracking_start(mut run, to, eid)
+        return .Ok(.None)
+    }
+    if op == "respawn" {
+        let eid = osd_req_i64(c, "eid")?.to_i32()
+        let i = osd_wp_player_idx_mut(run, eid)?
+        let dim = run.state.players[i].dim
+        run.state.players[i].first_tick = true
+        osd_tracking_end(mut run, dim, eid)
+        osd_tracking_start(mut run, dim, eid)
+        return .Ok(.None)
+    }
+    if op == "gamerule" {
+        let on = osd_flag(c, "on")
+        run.state.locator = on
+        let dim: i32 = 0i32
+        while dim < 2i32 {
+            let players: Vec<i32> = []
+            let oi: u64 = 0u64
+            while oi < run.state.order.len() {
+                let peid = run.state.order[oi]
+                match osd_find_player(run.state, peid) {
+                    .Some(pi) => {
+                        if run.state.players[pi].dim == dim && run.state.players[pi].joined {
+                            players.push(peid)
+                        }
+                    },
+                    .None => {},
+                }
+                oi += 1u64
+            }
+            osd_locator_changed(mut run, dim, players, on)
+            dim += 1i32
+        }
+        return .Ok(.None)
+    }
+    if op == "tick" {
+        let oi: u64 = 0u64
+        while oi < run.state.order.len() {
+            let eid = run.state.order[oi]
+            let pi = match osd_find_player(run.state, eid) {
+                .Some(v) => v,
+                .None => return .Err("no player"),
+            }
+            if !run.state.players[pi].joined {
+                oi += 1u64
+                continue
+            }
+            let dim = run.state.players[pi].dim
+            let receive_dirty = run.state.players[pi].receive_dirty
+            let transmit_dirty = run.state.players[pi].transmit_dirty
+            run.state.players[pi].receive_dirty = false
+            run.state.players[pi].transmit_dirty = false
+            if transmit_dirty {
+                osd_transmit_changed(mut run, dim, eid)
+            }
+            if receive_dirty {
+                osd_receive_changed(mut run, dim, eid)
+            }
+            match osd_find_player(run.state, eid) {
+                .Some(pi2) => {
+                    run.state.players[pi2].first_tick = false
+                },
+                .None => {},
+            }
+            oi += 1u64
+        }
+        let tick_no = run.ticks
+        run.ticks += 1i64
+        let rows: Vec<OsdWpSent> = []
+        let si: u64 = 0u64
+        while si < run.sent.len() {
+            let s = run.sent[si]
+            rows.push(OsdWpSent { receiver: s.receiver, uuid: s.uuid.clone(), hex: s.hex.clone(), seq: s.seq })
+            si += 1u64
+        }
+        run.sent.clear()
+        rows.sort_by { a, b => osd_cmp_sent(a, b) }
+        let text = std.bytes.Bytes.with_capacity(128u64)
+        text.push_str("tick ${tick_no}")
+        let k: u64 = 0u64
+        while k < rows.len() {
+            text.push_str("\n${rows[k].receiver} ${rows[k].uuid} ${rows[k].hex}")
+            k += 1u64
+        }
+        return .Ok(.Some(text.to_str() ?? ""))
+    }
+    .Err("unsupported op ${op}")
+}
+
+priv fn osd_waypoint_run_case(c: std.json.Cursor) -> str {
+    let ops_c = match osd_field(c, "ops") {
+        .Some(oc) => {
+            let k = try { oc.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+            if k != std.json.Kind.Array {
+                return "error no ops"
+            }
+            oc
+        },
+        .None => return "error no ops",
+    }
+    let run = osd_wp_run_new()
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let oi: u64 = 0u64
+    loop {
+        let op_opt = osd_idx(ops_c, oi)
+        let .Some(op_c) = op_opt else { break }
+        match osd_waypoint_step(mut run, op_c) {
+            .Ok(res_opt) => match res_opt {
+                .Some(text) => {
+                    out.push_str(text)
+                    out.push_byte(10u8)
+                },
+                .None => {},
+            },
+            .Err(e) => {
+                out.push_str("error ${e}")
+                return out.to_str() ?? ""
+            },
+        }
+        oi += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+
+/// Execute all JSONL `waypoint` cases and return the formatted report text (pure, zero IO).
+pub fn run_waypoint_jsonl(text: str) -> str {
+    let lines = text.lines()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128u64)
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let line = lines[li]
+        out.push_str("case ${li}\n")
+        if line.trim().is_empty() {
+            out.push_str("error json EOF while parsing a value at line 1 column 0\n")
+            li += 1u64
+            continue
+        }
+        let line_bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(line_bytes.view_of())
+        match osd_cursor_kind(c) {
+            .Err(e) => out.push_str("error json ${e}\n"),
+            .Ok(_) => {
+                let body = osd_waypoint_run_case(c)
+                let blen = body.len()
+                while blen > 0u64 && body.byte(blen - 1u64) == 10u8 {
+                    blen -= 1u64
+                }
+                if blen > 0u64 {
+                    out.push_str(body[0u64..blen])
+                }
+                out.push_byte(10u8)
+            },
+        }
+        li += 1u64
+    }
+    out.to_str() ?? ""
+}

@@ -1,0 +1,2280 @@
+/// Stage 10 dimension tickets, chunk eviction, portals, vaults, and `step_stage10_tick`.
+namespace xb_server
+
+/// Returns a player's current dimension (zero-alloc fast path when all players are in Overworld).
+pub fn stage10_player_dim(s10: Stage10State, conn_raw: u64) -> xb_survival.SurvivalDim {
+    if s10.player_dims.is_empty() {
+        return .Overworld
+    }
+    s10.player_dims.lookup(conn_raw) ?? .Overworld
+}
+
+priv fn s10_has_player_in_dim(s10: Stage10State, dim: xb_survival.SurvivalDim) -> bool {
+    if s10.player_dims.is_empty() {
+        return false
+    }
+    let keys = s10.player_dims.keys_view()
+    for i in 0..keys.len() {
+        if s10.player_dims.lookup(keys[i]) is .Some(d) && d == dim {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a live portal or ender-pearl ticket pins chunk `key` in `dim`.
+pub fn s10_dim_chunk_ticketed(srv: ServerState, dim: xb_survival.SurvivalDim, key: i64) -> bool {
+    let dkey = S10DimKey { dim: s8_dim_to_u8(dim), pos: key }
+    let p = srv.stage10.portal_tickets.lookup(dkey) ?? 0u64
+    let e = srv.stage10.pearl_tickets.lookup(dkey) ?? 0u64
+    p > srv.tick || e > srv.tick
+}
+
+priv fn s10_active_ticket_keys(srv: ServerState, code: u8) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    let pk = srv.stage10.portal_tickets.keys_view()
+    for i in 0..pk.len() {
+        let k = pk[i]
+        if k.dim == code && (srv.stage10.portal_tickets.lookup(k) ?? 0u64) > srv.tick {
+            let _ = out.insert(k.pos)
+        }
+    }
+    let ek = srv.stage10.pearl_tickets.keys_view()
+    for i in 0..ek.len() {
+        let k = ek[i]
+        if k.dim == code && (srv.stage10.pearl_tickets.lookup(k) ?? 0u64) > srv.tick {
+            let _ = out.insert(k.pos)
+        }
+    }
+    out
+}
+
+/// Places a PORTAL ticket (radius 3, 300 ticks) around arrival position `(x, z)`.
+pub fn s10_place_portal_ticket(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    x: f64,
+    z: f64,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let code = s8_dim_to_u8(dim)
+    let cx = floor_to_i32(x) >> 4
+    let cz = floor_to_i32(z) >> 4
+    let expiry = srv.tick + 300u64
+    for dx in -3i32..=3i32 {
+        for dz in -3i32..=3i32 {
+            let cp = xb_math.ChunkPos.new(cx + dx, cz + dz)
+            let key = cp.pack_long()
+            srv.stage10.portal_tickets.insert(S10DimKey { dim: code, pos: key }, expiry)
+            if !dim_has_chunk(srv, code, cp) {
+                cmd_ensure_chunk_loaded(mut srv, dim, cp)
+            }
+        }
+    }
+}
+
+/// Refreshes an ENDER_PEARL ticket (radius 2, 40 ticks) for an online owner's pearl.
+pub fn s10_place_pearl_ticket(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    x: f64,
+    z: f64,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let code = s8_dim_to_u8(dim)
+    let cx = floor_to_i32(x) >> 4
+    let cz = floor_to_i32(z) >> 4
+    let expiry = srv.tick + 40u64
+    for dx in -2i32..=2i32 {
+        for dz in -2i32..=2i32 {
+            let cp = xb_math.ChunkPos.new(cx + dx, cz + dz)
+            let key = cp.pack_long()
+            srv.stage10.pearl_tickets.insert(S10DimKey { dim: code, pos: key }, expiry)
+            if !dim_has_chunk(srv, code, cp) {
+                cmd_ensure_chunk_loaded(mut srv, dim, cp)
+            }
+        }
+    }
+}
+
+priv fn s10_tick_dim_tickets(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    if srv.stage10.portal_tickets.is_empty() && srv.stage10.pearl_tickets.is_empty() {
+        return
+    }
+    let now = srv.tick
+    let expired_n: Set<i64> = Set.new()
+    let expired_e: Set<i64> = Set.new()
+    let old_portal: Vec<S10DimKey> = Vec.new()
+    {
+        let keys = srv.stage10.portal_tickets.keys_view()
+        for i in 0..keys.len() {
+            if (srv.stage10.portal_tickets.lookup(keys[i]) ?? 0u64) <= now {
+                old_portal.push(keys[i])
+            }
+        }
+    }
+    for i in 0..old_portal.len() {
+        let k = old_portal[i]
+        let _ = srv.stage10.portal_tickets.remove(k)
+        if k.dim == 1u8 {
+            let _ = expired_n.insert(k.pos)
+        } else if k.dim == 2u8 {
+            let _ = expired_e.insert(k.pos)
+        }
+    }
+    let old_pearl: Vec<S10DimKey> = Vec.new()
+    {
+        let keys = srv.stage10.pearl_tickets.keys_view()
+        for i in 0..keys.len() {
+            if (srv.stage10.pearl_tickets.lookup(keys[i]) ?? 0u64) <= now {
+                old_pearl.push(keys[i])
+            }
+        }
+    }
+    for i in 0..old_pearl.len() {
+        let k = old_pearl[i]
+        let _ = srv.stage10.pearl_tickets.remove(k)
+        if k.dim == 1u8 {
+            let _ = expired_n.insert(k.pos)
+        } else if k.dim == 2u8 {
+            let _ = expired_e.insert(k.pos)
+        }
+    }
+    for dcode in 1u8..3u8 {
+        let exp: Vec<i64> = Vec.new()
+        if dcode == 1u8 {
+            let ev = expired_n.items_view()
+            for j in 0..ev.len() {
+                exp.push(ev[j])
+            }
+        } else {
+            let ev = expired_e.items_view()
+            for j in 0..ev.len() {
+                exp.push(ev[j])
+            }
+        }
+        let dim = dim_of_code(dcode)
+        let to_unload: Vec<i64> = Vec.new()
+        for i in 0..exp.len() {
+            let key = exp[i]
+            if s10_dim_chunk_ticketed(srv, dim, key) {
+                continue
+            }
+            let is_forced = match srv.stage7.forced_chunks.get_view(dcode.to_i64()) {
+                .Some(fs) => fs.contains(key),
+                .None => false,
+            }
+            if is_forced {
+                continue
+            }
+            let cpos = xb_math.ChunkPos.unpack_long(key)
+            let viewers: Vec<u64> = Vec.new()
+            srv.stage10.dim_streamer.collect_viewers_of_chunk(cpos, mut viewers)
+            let used = for vi in 0..viewers.len() {
+                if stage10_player_dim(srv.stage10, viewers[vi]) == dim {
+                    break true
+                }
+            } else {
+                false
+            }
+            if used || !dim_has_chunk(srv, dcode, cpos) {
+                continue
+            }
+            to_unload.push(key)
+        }
+        if !to_unload.is_empty() {
+            dim_unload_chunks(mut srv, dim, to_unload.view_of())
+        }
+    }
+}
+
+/// Saves and then drops the Nether and End chunks when no player is in them. Without a world
+/// directory nothing can be saved, so changed chunks stay in memory.
+priv fn s10_clear_empty_dim_worlds(mut srv: ServerState) needs { xb_net.NetTransport, std.sys.Fs } {
+    let nether_idle = !srv.stage10.nether_world.chunks.is_empty() && !s10_has_player_in_dim(srv.stage10, .Nether)
+    let end_idle = !srv.stage10.end_world.chunks.is_empty() && !s10_has_player_in_dim(srv.stage10, .TheEnd)
+    if !nether_idle && !end_idle {
+        return
+    }
+    if persistence_save_dimension_chunks(mut srv) is .Err(e) {
+        srv.log_line("dimension save error, keeping changed chunks loaded: $e")
+    }
+    if nether_idle {
+        let ntickets = s10_active_ticket_keys(srv, 1u8)
+        let dropped = s10_drop_unused_chunks(
+            mut srv.stage10.nether_world,
+            srv.stage7.forced_chunks.get_view(cb_dim_code(.Nether)),
+            ntickets,
+        )
+        dim_forget_chunks(mut srv, 1u8, dropped.view_of())
+    }
+    if end_idle {
+        let etickets = s10_active_ticket_keys(srv, 2u8)
+        let dropped = s10_drop_unused_chunks(
+            mut srv.stage10.end_world,
+            srv.stage7.forced_chunks.get_view(cb_dim_code(.TheEnd)),
+            etickets,
+        )
+        dim_forget_chunks(mut srv, 2u8, dropped.view_of())
+    }
+}
+
+priv fn s10_drop_unused_chunks(mut world: xb_world_core.WorldMap, forced: Option<view Set<i64>>, tickets: Set<i64>) -> Vec<i64> {
+    let dropped: Vec<i64> = Vec.new()
+    let keys = world.chunks.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if tickets.contains(k) {
+            continue
+        }
+        let is_forced = match forced {
+            .Some(fs) => fs.contains(k),
+            .None => false,
+        }
+        if is_forced {
+            continue
+        }
+        let unsaved = match world.chunks.get_view(k) {
+            .Some(col) => col.dirty,
+            .None => false,
+        }
+        if unsaved {
+            continue
+        }
+        dropped.push(k)
+    }
+    for i in 0..dropped.len() {
+        let _ = world.chunks.remove(dropped[i])
+    }
+    dropped
+}
+
+priv fn s10_evict_far_chunks(
+    mut world: xb_world_core.WorldMap,
+    centers: [xb_math.ChunkPos],
+    keep_rad: i32,
+    tickets: Set<i64>,
+) -> Vec<i64> {
+    if world.chunks.len() <= MAX_S10_DIM_CHUNKS {
+        return []
+    }
+    if centers.is_empty() {
+        return s10_drop_unused_chunks(mut world, .None, tickets)
+    }
+    let to_evict: Vec<i64> = Vec.new()
+    let keys = world.chunks.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if tickets.contains(k) {
+            continue
+        }
+        let cp = xb_math.ChunkPos.unpack_long(k)
+        let near = for j in 0..centers.len() {
+            let p = centers[j]
+            let dx = if cp.x >= p.x { cp.x - p.x } else { p.x - cp.x }
+            let dz = if cp.z >= p.z { cp.z - p.z } else { p.z - cp.z }
+            if dx <= keep_rad && dz <= keep_rad {
+                break true
+            }
+        } else {
+            false
+        }
+        let unsaved = match world.chunks.get_view(k) {
+            .Some(col) => col.dirty,
+            .None => false,
+        }
+        if !near && !unsaved {
+            to_evict.push(k)
+        }
+    }
+    for i in 0..to_evict.len() {
+        let _ = world.chunks.remove(to_evict[i])
+    }
+    to_evict
+}
+
+/// Evicts secondary-dimension chunks far from active players when exceeding `MAX_S10_DIM_CHUNKS`.
+pub fn s10_enforce_dim_chunk_bound(mut srv: ServerState, dim: xb_survival.SurvivalDim) needs { xb_net.NetTransport } {
+    if dim == .Overworld {
+        return
+    }
+    let resume = dim_suspend(mut srv)
+    s10_enforce_dim_chunk_bound_inner(mut srv, dim)
+    dim_resume(mut srv, resume)
+}
+
+priv fn s10_enforce_dim_chunk_bound_inner(mut srv: ServerState, dim: xb_survival.SurvivalDim) needs { xb_net.NetTransport } {
+    let over_cap = match dim {
+        .Overworld => false,
+        .Nether => srv.stage10.nether_world.chunks.len() > MAX_S10_DIM_CHUNKS,
+        .TheEnd => srv.stage10.end_world.chunks.len() > MAX_S10_DIM_CHUNKS,
+    }
+    if !over_cap {
+        return
+    }
+    let centers: Vec<xb_math.ChunkPos> = []
+    let pkeys = srv.stage10.player_dims.keys_view()
+    for i in 0..pkeys.len() {
+        let cid = pkeys[i]
+        if srv.stage10.player_dims.lookup(cid) is .Some(d) && d == dim {
+            if srv.sessions.get_view(cid) is .Some(s) {
+                centers.push(xb_math.BlockPos.new(floor_to_i32(s.x), floor_to_i32(s.y), floor_to_i32(s.z)).chunk_pos())
+            }
+        }
+    }
+    let vd = srv.config.clamped_view_distance().to_i32()
+    let keep_rad = if vd > 2 { vd + 1 } else { 3 }
+    let code = s8_dim_to_u8(dim)
+    let tickets = s10_active_ticket_keys(srv, code)
+    let evicted = if dim == .Nether {
+        s10_evict_far_chunks(mut srv.stage10.nether_world, centers.view_of(), keep_rad, tickets)
+    } else {
+        s10_evict_far_chunks(mut srv.stage10.end_world, centers.view_of(), keep_rad, tickets)
+    }
+    dim_forget_chunks(mut srv, code, evicted.view_of())
+}
+
+/// Resets a player's `ChunkStreamer` center using reusable scratch buffers.
+pub fn s10_reset_streamer_center(mut srv: ServerState, conn_raw: u64, new_cpos: xb_math.ChunkPos) {
+    let ent_buf = std.mem.replace(mut srv.stream_entered_buf, [])
+    let left_l = std.mem.replace(mut srv.stream_left_buf, [])
+    let left_p = std.mem.replace(mut srv.stream_left_pending_buf, [])
+    ent_buf.clear()
+    left_l.clear()
+    left_p.clear()
+    if srv.streamer.update_player_center_split(conn_raw, new_cpos, mut ent_buf, mut left_l, mut left_p) {
+        for i in 0..ent_buf.len() {
+            let _ = srv.tickets.add_ticket(ent_buf[i], .PlayerView, .None)
+        }
+        for i in 0..left_l.len() {
+            let _ = srv.tickets.remove_ticket(left_l[i], .PlayerView)
+        }
+        for i in 0..left_p.len() {
+            let _ = srv.tickets.remove_ticket(left_p[i], .PlayerView)
+        }
+    }
+    ent_buf.clear()
+    left_l.clear()
+    left_p.clear()
+    srv.stream_entered_buf = move ent_buf
+    srv.stream_left_buf = move left_l
+    srv.stream_left_pending_buf = move left_p
+}
+
+/// Cleans up per-player Stage 10 dimension and portal warmup state on disconnect.
+pub fn stage10_on_player_disconnect(mut s10: Stage10State, conn_raw: u64, entity_id: i32) {
+    let _ = s10.player_dims.remove(conn_raw)
+    let _ = s10.portal_pos_cache.remove(conn_raw)
+    s10.portal_tracker.reset_entity(entity_id.cast_unsigned())
+}
+
+priv fn s10_block_at(srv: ServerState, dim: xb_survival.SurvivalDim, pos: xb_math.BlockPos) -> u32 {
+    dim_get_block(srv, s8_dim_to_u8(dim), pos)
+}
+
+priv fn s10_build_end_platform_at(
+    mut srv: ServerState,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+) needs { std.sys.Fs } {
+    let floor_y = cy - 1
+    let stone_id = srv.stage10.end_stone_state_id
+    let air_id = srv.stage6.blocks.ids.air
+    for dx_i in -2i32..=2i32 {
+        for dz_i in -2i32..=2i32 {
+            let p = xb_math.BlockPos.new(cx + dx_i, floor_y, cz + dz_i)
+            dim_ensure_chunk(mut srv, 2u8, p.chunk_pos())
+            let _ = srv.stage10.end_world.set_block(p, stone_id)
+            for dy in 0i32..=2i32 {
+                let cp = xb_math.BlockPos.new(cx + dx_i, cy + dy, cz + dz_i)
+                let _ = srv.stage10.end_world.set_block(cp, air_id)
+            }
+        }
+    }
+}
+
+priv fn s10_state_block_id(srv: ServerState, state_id: u32) -> Option<u32> {
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(state_id) is .Some(srec) {
+            return .Some(srec.block_id)
+        }
+    }
+    .None
+}
+
+priv fn s10_find_trial_index(srv: ServerState, pos: xb_math.BlockPos) -> Option<u64> {
+    for i in 0..srv.stage10.trial_spawners.len() {
+        if srv.stage10.trial_spawners[i].pos == pos {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn s10_find_vault_index(srv: ServerState, pos: xb_math.BlockPos) -> Option<u64> {
+    for i in 0..srv.stage10.vaults.len() {
+        if srv.stage10.vaults[i].pos == pos {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn s10_add_trial_at(mut srv: ServerState, pos: xb_math.BlockPos, ominous: bool) {
+    if s10_find_trial_index(srv, pos).is_none() {
+        srv.stage10.trial_spawners.push(xb_survival.TrialSpawnerState.new(pos, 2u32, ominous))
+    }
+}
+
+priv fn s10_add_vault_at(mut srv: ServerState, pos: xb_math.BlockPos, ominous: bool) {
+    if s10_find_vault_index(srv, pos).is_none() {
+        srv.stage10.vaults.push(xb_survival.VaultState.new(pos, ominous))
+        s10_vault_ensure_maps(mut srv, pos)
+    }
+}
+
+priv fn s10_remove_trial_at(mut srv: ServerState, pos: xb_math.BlockPos) {
+    if s10_find_trial_index(srv, pos).is_none() {
+        return
+    }
+    let old = std.mem.replace(mut srv.stage10.trial_spawners, [])
+    let kept: Vec<xb_survival.TrialSpawnerState> = Vec.with_capacity(old.len())
+    while !old.is_empty() {
+        let item_opt: Option<xb_survival.TrialSpawnerState> = try {
+            .Some(old.pop()?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        if item_opt is .Some(sp) {
+            if sp.pos != pos {
+                kept.push(move sp)
+            }
+        } else {
+            break
+        }
+    }
+    srv.stage10.trial_spawners = move kept
+    let key = s10_dim_key(srv, pos)
+    let _ = srv.stage10.trial_data.remove(key)
+    let _ = srv.stage10.trial_pots_normal.remove(key)
+    let _ = srv.stage10.trial_pots_ominous.remove(key)
+    let _ = srv.stage10.trial_next_spawn.remove(key)
+    let _ = srv.stage10.trial_dispensing.remove(key)
+}
+
+priv fn s10_take_vault_at(mut srv: ServerState, pos: xb_math.BlockPos) -> Option<xb_survival.VaultState> {
+    if s10_find_vault_index(srv, pos).is_none() {
+        return .None
+    }
+    let old = std.mem.replace(mut srv.stage10.vaults, [])
+    let kept: Vec<xb_survival.VaultState> = Vec.with_capacity(old.len())
+    let taken: Option<xb_survival.VaultState> = .None
+    while !old.is_empty() {
+        let item_opt: Option<xb_survival.VaultState> = try {
+            .Some(old.pop()?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        if item_opt is .Some(v) {
+            if v.pos == pos && taken.is_none() {
+                taken = .Some(move v)
+            } else {
+                kept.push(move v)
+            }
+        } else {
+            break
+        }
+    }
+    srv.stage10.vaults = move kept
+    taken
+}
+
+priv fn s10_remove_vault_at(mut srv: ServerState, pos: xb_math.BlockPos) {
+    if s10_find_vault_index(srv, pos).is_none() {
+        return
+    }
+    let old = std.mem.replace(mut srv.stage10.vaults, [])
+    let kept: Vec<xb_survival.VaultState> = Vec.with_capacity(old.len())
+    while !old.is_empty() {
+        let item_opt: Option<xb_survival.VaultState> = try {
+            .Some(old.pop()?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        if item_opt is .Some(v) {
+            if v.pos != pos {
+                kept.push(move v)
+            }
+        } else {
+            break
+        }
+    }
+    srv.stage10.vaults = move kept
+    let key = s10_dim_key(srv, pos)
+    let _ = srv.stage10.vault_cfgs.remove(key)
+    let _ = srv.stage10.vault_servers.remove(key)
+    let _ = srv.stage10.vault_shared.remove(key)
+}
+
+priv fn s10_is_portal_block(srv: ServerState, p: xb_math.BlockPos) -> bool {
+    s6_block_name_for_state(srv, srv.world.get_block(p)) == "minecraft:nether_portal"
+}
+
+priv fn s10_is_obsidian(srv: ServerState, p: xb_math.BlockPos) -> bool {
+    s6_block_name_for_state(srv, srv.world.get_block(p)) == "minecraft:obsidian"
+}
+
+priv fn s10_portal_cells_valid(srv: ServerState, p: xb_math.BlockPos) -> bool {
+    if !s10_is_portal_block(srv, p) {
+        return false
+    }
+    let st = srv.world.get_block(p)
+    let axis = s6_prop_value(srv, st, "axis") ?? "x"
+    let is_x = axis == "x"
+    let stepx = if is_x { 1i32 } else { 0i32 }
+    let stepz = if is_x { 0i32 } else { 1i32 }
+    // Bottom of the portal column.
+    let bottom = p
+    let bsteps = 0i32
+    while bsteps < 22i32 && s10_is_portal_block(srv, bottom.offset(0, -1, 0)) {
+        bottom = bottom.offset(0, -1, 0)
+        bsteps = bsteps + 1i32
+    }
+    // Left edge along the portal axis.
+    let left = bottom
+    let lsteps = 0i32
+    while lsteps < 22i32 && s10_is_portal_block(srv, left.offset(-stepx, 0, -stepz)) {
+        left = left.offset(-stepx, 0, -stepz)
+        lsteps = lsteps + 1i32
+    }
+    let width = 0i32
+    while width < 22i32 && s10_is_portal_block(srv, left.offset(stepx * width, 0, stepz * width)) {
+        width = width + 1i32
+    }
+    let height = 0i32
+    while height < 22i32 && s10_is_portal_block(srv, left.offset(0, height, 0)) {
+        height = height + 1i32
+    }
+    if width < 2i32 || width > 21i32 || height < 3i32 || height > 21i32 {
+        return false
+    }
+    for row in 0..height {
+        for col in 0..width {
+            if !s10_is_portal_block(srv, left.offset(stepx * col, row, stepz * col)) {
+                return false
+            }
+        }
+    }
+    // Obsidian frame: bottom and top rows, left and right columns.
+    for col in 0..width {
+        if !s10_is_obsidian(srv, left.offset(stepx * col, -1, stepz * col)) { return false }
+        if !s10_is_obsidian(srv, left.offset(stepx * col, height, stepz * col)) { return false }
+    }
+    for row in 0..height {
+        if !s10_is_obsidian(srv, left.offset(-stepx, row, -stepz)) { return false }
+        if !s10_is_obsidian(srv, left.offset(stepx * width, row, stepz * width)) { return false }
+    }
+    true
+}
+
+priv fn s10_portal_component(srv: ServerState, start: xb_math.BlockPos) -> Vec<xb_math.BlockPos> {
+    let out: Vec<xb_math.BlockPos> = Vec.new()
+    let queue: Vec<xb_math.BlockPos> = Vec.new()
+    queue.push(start)
+    let qi = 0u64
+    while qi < queue.len() && out.len() < 256u64 {
+        let p = queue[qi]
+        qi = qi + 1u64
+        let seen = for i in 0..out.len() {
+            if out[i] == p {
+                break true
+            }
+        } else {
+            false
+        }
+        if seen {
+            continue
+        }
+        if !s10_is_portal_block(srv, p) {
+            continue
+        }
+        out.push(p)
+        queue.push(p.offset(1, 0, 0))
+        queue.push(p.offset(-1, 0, 0))
+        queue.push(p.offset(0, 1, 0))
+        queue.push(p.offset(0, -1, 0))
+        queue.push(p.offset(0, 0, 1))
+        queue.push(p.offset(0, 0, -1))
+    }
+    out
+}
+
+pub fn s10_on_block_mutated(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    new_state: u32,
+) needs { xb_net.NetTransport } {
+    if new_state != old_state {
+        if s6_state_name_is(srv, old_state, "minecraft:nether_portal")
+            || s6_state_name_is(srv, new_state, "minecraft:nether_portal")
+            || s6_state_name_is(srv, old_state, "minecraft:end_portal")
+            || s6_state_name_is(srv, new_state, "minecraft:end_portal")
+            || s6_state_name_is(srv, old_state, "minecraft:end_gateway")
+            || s6_state_name_is(srv, new_state, "minecraft:end_gateway")
+        {
+            srv.stage10.portal_cache_gen = srv.stage10.portal_cache_gen.wrapping_add(1u64)
+        }
+    }
+    // Fire placed inside an obsidian frame ignites the Nether portal (`BaseFireBlock.onPlace`).
+    if new_state != old_state && s6_state_name_is(srv, new_state, "minecraft:fire") {
+        let placed = xb_survival.ignite_portal_at_fire(
+            mut srv.world,
+            pos,
+            srv.stage10.obsidian_state_id,
+            srv.stage6.blocks.ids.air,
+            srv.stage10.fire_state_id,
+            srv.stage10.nether_portal_state_id,
+        )
+        if placed > 0u32 {
+            srv.stage10.portal_count += 1u32
+            srv.stage10.portal_cache_gen = srv.stage10.portal_cache_gen.wrapping_add(1u64)
+            stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+        }
+    }
+    // Breaking any block next to a portal invalidates its frame (`NetherPortalBlock.updateShape`),
+    // except when the changed neighbour is itself a portal block.
+    if new_state != old_state && !s6_state_name_is(srv, old_state, "minecraft:nether_portal")
+        && !s6_state_name_is(srv, new_state, "minecraft:nether_portal") {
+        let checks = [pos.offset(1, 0, 0), pos.offset(-1, 0, 0), pos.offset(0, 1, 0),
+            pos.offset(0, -1, 0), pos.offset(0, 0, 1), pos.offset(0, 0, -1)]
+        for ci in 0..6u64 {
+            let q = checks[ci]
+            if s10_is_portal_block(srv, q) && !s10_portal_cells_valid(srv, q) {
+                let cells = s10_portal_component(srv, q)
+                for j in 0..cells.len() {
+                    let cp = cells[j]
+                    let oldp = srv.world.get_block(cp)
+                    let air = srv.stage6.blocks.ids.air
+                    if oldp != air && set_block_and_propagate(mut srv, cp, air) {
+                        stage6_on_block_mutated(mut srv, cp, oldp, air)
+                    }
+                }
+            }
+        }
+    }
+    let new_trial = s6_state_name_is(srv, new_state, "minecraft:trial_spawner")
+    let old_trial = s6_state_name_is(srv, old_state, "minecraft:trial_spawner")
+    if new_trial {
+        let ominous = s6_prop_bool(srv, new_state, "ominous")
+        s10_add_trial_at(mut srv, pos, ominous)
+    } else if old_trial {
+        s10_remove_trial_at(mut srv, pos)
+    }
+    let new_vault = s6_state_name_is(srv, new_state, "minecraft:vault")
+    let old_vault = s6_state_name_is(srv, old_state, "minecraft:vault")
+    if new_vault {
+        let ominous = s6_prop_bool(srv, new_state, "ominous")
+        s10_add_vault_at(mut srv, pos, ominous)
+    } else if old_vault {
+        s10_remove_vault_at(mut srv, pos)
+    }
+}
+
+priv fn s10_scan_chunk_blocks(mut srv: ServerState, cpos: xb_math.ChunkPos) {
+    let ckey = cpos.pack_long()
+    if srv.stage10.scanned_chunks.contains(ckey) {
+        return
+    }
+    let trial_bid = srv.stage10.trial_spawner_block_id
+    let vault_bid = srv.stage10.vault_block_id
+    let _ = srv.stage10.scanned_chunks.insert(ckey)
+    if trial_bid.is_none() && vault_bid.is_none() {
+        return
+    }
+    let base_x = cpos.min_block_x()
+    let base_z = cpos.min_block_z()
+    let found_trial: Vec<(xb_math.BlockPos, bool)> = []
+    let found_vault: Vec<(xb_math.BlockPos, bool)> = []
+    if srv.world.get_chunk_view(cpos) is .Some(col) {
+        let nsec = col.sections.len()
+        for si in 0..nsec {
+            let sec = col.sections[si]
+            if sec.has_only_air() {
+                continue
+            }
+            let base_y = col.min_y + (si.to_i32() * 16)
+            let single = sec.blocks.single_value()
+            if single is .Some(st) {
+                if s10_state_block_id(srv, st) is .Some(bid) {
+                    let is_trial = match trial_bid {
+                        .Some(t) => t == bid,
+                        .None => false,
+                    }
+                    let is_vault = match vault_bid {
+                        .Some(v) => v == bid,
+                        .None => false,
+                    }
+                    if is_trial || is_vault {
+                        let ominous = s6_prop_bool(srv, st, "ominous")
+                        for ly in 0..16i32 {
+                            for lz in 0..16i32 {
+                                for lx in 0..16i32 {
+                                    let p = xb_math.BlockPos.new(base_x + lx, base_y + ly, base_z + lz)
+                                    if is_trial {
+                                        found_trial.push((p, ominous))
+                                    } else {
+                                        found_vault.push((p, ominous))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+            let plen = sec.blocks.palette_len()
+            if plen > 0u64 {
+                let has_target = for pi in 0..plen {
+                    let .Some(st) = sec.blocks.palette_entry(pi) else {
+                        continue
+                    }
+                    if st == 0u32 {
+                        continue
+                    }
+                    if s10_state_block_id(srv, st) is .Some(bid) {
+                        let is_trial = match trial_bid {
+                            .Some(t) => t == bid,
+                            .None => false,
+                        }
+                        let is_vault = match vault_bid {
+                            .Some(v) => v == bid,
+                            .None => false,
+                        }
+                        if is_trial || is_vault {
+                            break true
+                        }
+                    }
+                } else {
+                    false
+                }
+                if !has_target {
+                    continue
+                }
+            }
+            for idx in 0..4096u64 {
+                let st = sec.blocks.get_at(idx)
+                if st == 0u32 {
+                    continue
+                }
+                if s10_state_block_id(srv, st) is .Some(bid) {
+                    let is_trial = match trial_bid {
+                        .Some(t) => t == bid,
+                        .None => false,
+                    }
+                    let is_vault = match vault_bid {
+                        .Some(v) => v == bid,
+                        .None => false,
+                    }
+                    if is_trial || is_vault {
+                        let lx = (idx & 15).to_i32()
+                        let lz = ((idx >> 4) & 15).to_i32()
+                        let ly = ((idx >> 8) & 15).to_i32()
+                        let p = xb_math.BlockPos.new(base_x + lx, base_y + ly, base_z + lz)
+                        let ominous = s6_prop_bool(srv, st, "ominous")
+                        if is_trial {
+                            found_trial.push((p, ominous))
+                        } else {
+                            found_vault.push((p, ominous))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..found_trial.len() {
+        s10_add_trial_at(mut srv, found_trial[i].0, found_trial[i].1)
+    }
+    for i in 0..found_vault.len() {
+        s10_add_vault_at(mut srv, found_vault[i].0, found_vault[i].1)
+    }
+}
+
+priv fn s10_vault_config_from_nbt(srv: ServerState, tag: xb_nbt.NbtCompound) -> S10VaultConfig {
+    let d = s10_vault_config_default(srv)
+    let cfg = S10VaultConfig {
+        loot_table: match tag.get_str("loot_table") {
+            .Some(v) => s10_resource_id(v),
+            .None => d.loot_table.clone(),
+        },
+        activation_range: s10_nbt_f64(tag, "activation_range", 4.0),
+        deactivation_range: s10_nbt_f64(tag, "deactivation_range", 4.5),
+        key_item: match tag.get_compound("key_item") {
+            .Some(kc) => s7_nbt_item_stack(srv, kc),
+            .None => xb_menu.ItemStack.empty(),
+        },
+        override_display: match tag.get_str("override_loot_table_to_display") {
+            .Some(v) => s10_resource_id(v),
+            .None => "",
+        },
+    }
+    if cfg.activation_range > cfg.deactivation_range {
+        return d
+    }
+    cfg
+}
+
+priv fn s10_vault_to_be_nbt(
+    srv: ServerState,
+    pos: xb_math.BlockPos,
+    key: S10DimKey,
+    rewarded: Vec<str>,
+) -> xb_nbt.NbtCompound {
+    let comp = xb_nbt.NbtCompound.new()
+    comp.put_str("id", "minecraft:vault")
+    comp.put_int("x", pos.x)
+    comp.put_int("y", pos.y)
+    comp.put_int("z", pos.z)
+    if srv.stage10.vault_cfgs.get_view(key) is .Some(cfg) {
+        let c = xb_nbt.NbtCompound.new()
+        if cfg.loot_table != "minecraft:chests/trial_chambers/reward" {
+            c.put_str("loot_table", cfg.loot_table.clone())
+        }
+        if cfg.activation_range != 4.0 { c.put_double("activation_range", cfg.activation_range) }
+        if cfg.deactivation_range != 4.5 { c.put_double("deactivation_range", cfg.deactivation_range) }
+        if !xb_menu.is_empty(cfg.key_item) {
+            c.put_compound("key_item", s7_item_stack_compound(srv, xb_menu.clone_stack(cfg.key_item)))
+        }
+        if !cfg.override_display.is_empty() {
+            c.put_str("override_loot_table_to_display", cfg.override_display.clone())
+        }
+        comp.put_compound("config", move c)
+    } else {
+        comp.put_compound("config", xb_nbt.NbtCompound.new())
+    }
+    if srv.stage10.vault_servers.get_view(key) is .Some(server) {
+        let sd = xb_nbt.NbtCompound.new()
+        if !rewarded.is_empty() {
+            let list = xb_nbt.NbtList.new()
+            for i in 0..rewarded.len() {
+                list.push(s10_uuid_tag_from_str(rewarded[i]))
+            }
+            sd.put_list("rewarded_players", move list)
+        }
+        if server.state_updating_resumes_at != 0i64 {
+            sd.put_long("state_updating_resumes_at", server.state_updating_resumes_at)
+        }
+        if !server.items_to_eject.is_empty() {
+            let list = xb_nbt.NbtList.new()
+            for i in 0..server.items_to_eject.len() {
+                let vst = xb_menu.clone_stack(server.items_to_eject[i])
+                list.push(.Compound(s7_item_stack_compound(srv, vst)))
+            }
+            sd.put_list("items_to_eject", move list)
+        }
+        if server.total_ejections_needed != 0i32 {
+            sd.put_int("total_ejections_needed", server.total_ejections_needed)
+        }
+        comp.put_compound("server_data", move sd)
+    } else {
+        comp.put_compound("server_data", xb_nbt.NbtCompound.new())
+    }
+    if srv.stage10.vault_shared.get_view(key) is .Some(shared) {
+        let shd = xb_nbt.NbtCompound.new()
+        if !xb_menu.is_empty(shared.display_item) {
+            let dst = xb_menu.clone_stack(shared.display_item)
+            shd.put_compound("display_item", s7_item_stack_compound(srv, dst))
+        }
+        if !shared.connected.is_empty() {
+            let list = xb_nbt.NbtList.new()
+            for i in 0..shared.connected.len() {
+                list.push(s10_uuid_tag_from_str(shared.connected[i]))
+            }
+            shd.put_list("connected_players", move list)
+        }
+        if shared.connected_particles_range != 4.5 {
+            shd.put_double("connected_particles_range", shared.connected_particles_range)
+        }
+        comp.put_compound("shared_data", move shd)
+    } else {
+        comp.put_compound("shared_data", xb_nbt.NbtCompound.new())
+    }
+    comp.put_compound("components", xb_nbt.NbtCompound.new())
+    comp
+}
+
+pub fn s10_vault_load_nbt(mut srv: ServerState, pos: xb_math.BlockPos, comp: xb_nbt.NbtCompound) {
+    let key = s10_dim_key(srv, pos)
+    let cfg = if comp.get_compound("config") is .Some(c) {
+        s10_vault_config_from_nbt(srv, c)
+    } else {
+        s10_vault_config_default(srv)
+    }
+    let server = s10_vault_server_default()
+    let shared = s10_vault_shared_default()
+    let vault_rewards: Vec<str> = []
+    if comp.get_compound("server_data") is .Some(sd) {
+        server.state_updating_resumes_at = sd.get_long("state_updating_resumes_at") ?? 0i64
+        server.total_ejections_needed = sd.get_int("total_ejections_needed") ?? 0i32
+        if sd.get_list("rewarded_players") is .Some(list) {
+            for i in 0..list.len() {
+                let tv_opt = list.get_cloned(i)
+                if tv_opt is .Some(tv) {
+                    match tv {
+                        .IntArray(ua) => {
+                            let u = s10_uuid_from_ints(move ua)
+                            vault_rewards.push(u.to_dashed_str())
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        if sd.get_list("items_to_eject") is .Some(list) {
+            for i in 0..list.len() {
+                if list.get_compound(i) is .Some(ic) {
+                    let st = s7_nbt_item_stack(srv, ic)
+                    if !xb_menu.is_empty(st) {
+                        server.items_to_eject.push(move st)
+                    }
+                }
+            }
+        }
+    }
+    if comp.get_compound("shared_data") is .Some(shd) {
+        shared.connected_particles_range = s10_nbt_f64(shd, "connected_particles_range", 4.5)
+        if shd.get_compound("display_item") is .Some(ic) {
+            let st = s7_nbt_item_stack(srv, ic)
+            shared.display_item = move st
+        }
+        if shd.get_list("connected_players") is .Some(list) {
+            for i in 0..list.len() {
+                let tv_opt = list.get_cloned(i)
+                if tv_opt is .Some(tv) {
+                    match tv {
+                        .IntArray(ua) => {
+                            let u = s10_uuid_from_ints(move ua)
+                            shared.connected.push(u.to_dashed_str())
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+    srv.stage10.vault_cfgs.insert(key, move cfg)
+    srv.stage10.vault_servers.insert(key, move server)
+    srv.stage10.vault_shared.insert(key, move shared)
+    let st = srv.world.get_block(pos)
+    let om = s6_prop_bool(srv, st, "ominous")
+    s10_add_vault_at(mut srv, pos, om)
+    if s10_find_vault_index(srv, pos) is .Some(idx) {
+        srv.stage10.vaults[idx].rewarded_uuids.clear()
+        for i in 0..vault_rewards.len() {
+            srv.stage10.vaults[idx].rewarded_uuids.push(vault_rewards[i].clone())
+        }
+    }
+    vault_rewards.clear()
+}
+
+pub fn s10_vault_apply_nbt(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    tag: xb_nbt.NbtCompound,
+    merge_existing: bool,
+) -> bool {
+    let st = srv.world.get_block(pos)
+    if !s6_state_name_is(srv, st, "minecraft:vault") {
+        return false
+    }
+    let key = s10_dim_key(srv, pos)
+    if merge_existing && srv.stage10.vault_cfgs.get_view(key) is .Some(_) {
+        let rewards: Vec<str> = []
+        if s10_find_vault_index(srv, pos) is .Some(idx) {
+            for j in 0..srv.stage10.vaults[idx].rewarded_uuids.len() {
+                rewards.push(srv.stage10.vaults[idx].rewarded_uuids[j].clone())
+            }
+        }
+        let base = s10_vault_to_be_nbt(srv, pos, key, rewards)
+        if xb_commands.merge_compound(mut base, tag) {
+            s10_vault_load_nbt(mut srv, pos, base)
+            return true
+        }
+        return false
+    }
+    s10_vault_load_nbt(mut srv, pos, tag)
+    true
+}
+
+pub fn s10_export_chunk_block_entities(srv: ServerState, cpos: xb_math.ChunkPos) -> Vec<xb_nbt.NbtCompound> {
+    let out: Vec<xb_nbt.NbtCompound> = Vec.new()
+    // Chunk flush removes the chunk from `srv.world` before exporting, so use
+    // the live stage10 data maps as the source of truth instead of block states.
+    let tkeys = srv.stage10.trial_data.keys_view()
+    for i in 0..tkeys.len() {
+        let key = tkeys[i]
+        if key.dim != srv.active_dim {
+            continue
+        }
+        let pos = xb_math.BlockPos.unpack_long(key.pos)
+        if pos.chunk_pos() != cpos {
+            continue
+        }
+        out.push(s10_trial_to_be_nbt(srv, pos, key))
+    }
+    let vkeys = srv.stage10.vault_cfgs.keys_view()
+    for i in 0..vkeys.len() {
+        let key = vkeys[i]
+        if key.dim != srv.active_dim {
+            continue
+        }
+        let pos = xb_math.BlockPos.unpack_long(key.pos)
+        if pos.chunk_pos() != cpos {
+            continue
+        }
+        let rewards: Vec<str> = []
+        for vi in 0..srv.stage10.vaults.len() {
+            if srv.stage10.vaults[vi].pos == pos {
+                for j in 0..srv.stage10.vaults[vi].rewarded_uuids.len() {
+                    rewards.push(srv.stage10.vaults[vi].rewarded_uuids[j].clone())
+                }
+            }
+        }
+        out.push(s10_vault_to_be_nbt(srv, pos, key, rewards))
+    }
+    out
+}
+
+/// Block entity data of the trial spawner or vault at `pos` in the active dimension.
+pub fn s10_block_entity_nbt(srv: ServerState, pos: xb_math.BlockPos) -> Option<xb_nbt.NbtCompound> {
+    let key = s10_dim_key(srv, pos)
+    if srv.stage10.trial_data.contains(key) {
+        return .Some(s10_trial_to_be_nbt(srv, pos, key))
+    }
+    if srv.stage10.vault_cfgs.contains(key) {
+        let rewarded: Vec<str> = []
+        for i in 0..srv.stage10.vaults.len() {
+            if srv.stage10.vaults[i].pos == pos {
+                for j in 0..srv.stage10.vaults[i].rewarded_uuids.len() {
+                    rewarded.push(srv.stage10.vaults[i].rewarded_uuids[j].clone())
+                }
+            }
+        }
+        return .Some(s10_vault_to_be_nbt(srv, pos, key, rewarded))
+    }
+    .None
+}
+
+pub fn s10_unload_chunk_state(mut srv: ServerState, cpos: xb_math.ChunkPos) {
+    let dim = srv.active_dim
+    if dim == 0u8 {
+        let _ = srv.stage10.scanned_chunks.remove(cpos.pack_long())
+    }
+    if !srv.stage10.portal_pos_cache.is_empty() {
+        let pc_dirty = false
+        let pkv = srv.stage10.portal_pos_cache.keys_view()
+        for i in 0..pkv.len() {
+            if srv.stage10.portal_pos_cache.lookup(pkv[i]) is .Some(ent) {
+                if ent.3 == dim && (ent.0 >> 4) == cpos.x && (ent.2 >> 4) == cpos.z {
+                    pc_dirty = true
+                    break
+                }
+            }
+        }
+        if pc_dirty {
+            srv.stage10.portal_cache_gen = srv.stage10.portal_cache_gen.wrapping_add(1u64)
+        }
+    }
+    if srv.stage10.trial_data.is_empty()
+        && srv.stage10.vault_cfgs.is_empty()
+        && srv.stage10.vault_servers.is_empty()
+        && srv.stage10.vault_shared.is_empty()
+    {
+        return
+    }
+    let keys: Vec<S10DimKey> = []
+    let tdk = srv.stage10.trial_data.keys_view()
+    for i in 0..tdk.len() {
+        let k = tdk[i]
+        if k.dim == dim && xb_math.BlockPos.unpack_long(k.pos).chunk_pos() == cpos {
+            keys.push(k)
+        }
+    }
+    for i in 0..keys.len() {
+        let _ = srv.stage10.trial_data.remove(keys[i])
+        let _ = srv.stage10.trial_pots_normal.remove(keys[i])
+        let _ = srv.stage10.trial_pots_ominous.remove(keys[i])
+        let _ = srv.stage10.trial_next_spawn.remove(keys[i])
+        let _ = srv.stage10.trial_dispensing.remove(keys[i])
+    }
+    keys.clear()
+    let vck = srv.stage10.vault_cfgs.keys_view()
+    for i in 0..vck.len() {
+        let k = vck[i]
+        if k.dim == dim && xb_math.BlockPos.unpack_long(k.pos).chunk_pos() == cpos {
+            keys.push(k)
+        }
+    }
+    let vsk = srv.stage10.vault_servers.keys_view()
+    for i in 0..vsk.len() {
+        let k = vsk[i]
+        if k.dim == dim && xb_math.BlockPos.unpack_long(k.pos).chunk_pos() == cpos {
+            keys.push(k)
+        }
+    }
+    let vshk = srv.stage10.vault_shared.keys_view()
+    for i in 0..vshk.len() {
+        let k = vshk[i]
+        if k.dim == dim && xb_math.BlockPos.unpack_long(k.pos).chunk_pos() == cpos {
+            keys.push(k)
+        }
+    }
+    for i in 0..keys.len() {
+        let _ = srv.stage10.vault_cfgs.remove(keys[i])
+        let _ = srv.stage10.vault_servers.remove(keys[i])
+        let _ = srv.stage10.vault_shared.remove(keys[i])
+    }
+    keys.clear()
+}
+
+priv fn s10_vault_phase_from_name(name: str) -> u8 {
+    match name {
+        "active" => 1u8,
+        "unlocking" => 2u8,
+        "ejecting" => 3u8,
+        _ => 0u8,
+    }
+}
+
+priv fn s10_vault_phase_name(phase: u8) -> str {
+    match phase {
+        1u8 => "active",
+        2u8 => "unlocking",
+        3u8 => "ejecting",
+        _ => "inactive",
+    }
+}
+
+priv fn s10_vault_config_default(srv: ServerState) -> S10VaultConfig {
+    let key_item = match new_item_stack_by_name(srv, "minecraft:trial_key", 1u8) {
+        .Some(st) => st,
+        .None => xb_menu.ItemStack.empty(),
+    }
+    S10VaultConfig {
+        loot_table: "minecraft:chests/trial_chambers/reward",
+        activation_range: 4.0,
+        deactivation_range: 4.5,
+        key_item: move key_item,
+        override_display: "",
+    }
+}
+
+priv fn s10_vault_server_default() -> S10VaultServer {
+    S10VaultServer {
+        state_updating_resumes_at: 0i64,
+        items_to_eject: [],
+        last_insert_fail_timestamp: 0i64,
+        total_ejections_needed: 0i32,
+        is_dirty: false,
+    }
+}
+
+priv fn s10_vault_shared_default() -> S10VaultShared {
+    S10VaultShared {
+        display_item: xb_menu.ItemStack.empty(),
+        connected: [],
+        connected_particles_range: 4.5,
+        is_dirty: false,
+    }
+}
+
+priv fn s10_vault_ensure_maps(mut srv: ServerState, pos: xb_math.BlockPos) {
+    let key = s10_dim_key(srv, pos)
+    if srv.stage10.vault_cfgs.get_view(key) is .None {
+        let cfg = s10_vault_config_default(srv)
+        srv.stage10.vault_cfgs.insert(key, move cfg)
+    }
+    if srv.stage10.vault_servers.get_view(key) is .None {
+        let server = s10_vault_server_default()
+        srv.stage10.vault_servers.insert(key, move server)
+    }
+    if srv.stage10.vault_shared.get_view(key) is .None {
+        let shared = s10_vault_shared_default()
+        srv.stage10.vault_shared.insert(key, move shared)
+    }
+}
+
+priv fn s10_same_stack(a: xb_menu.ItemStack, b: xb_menu.ItemStack) -> bool {
+    if xb_menu.is_empty(a) && xb_menu.is_empty(b) {
+        return true
+    }
+    if xb_menu.is_empty(a) || xb_menu.is_empty(b) {
+        return false
+    }
+    a.count == b.count && xb_menu.can_stack_with(a, b)
+}
+
+priv fn s10_vault_shared_compound(srv: ServerState, shared: S10VaultShared) -> xb_nbt.NbtCompound {
+    let shd = xb_nbt.NbtCompound.new()
+    if !xb_menu.is_empty(shared.display_item) {
+        let dst = xb_menu.clone_stack(shared.display_item)
+        shd.put_compound("display_item", s7_item_stack_compound(srv, dst))
+    }
+    if !shared.connected.is_empty() {
+        let list = xb_nbt.NbtList.new()
+        for i in 0..shared.connected.len() {
+            list.push(s10_uuid_tag_from_str(shared.connected[i]))
+        }
+        shd.put_list("connected_players", move list)
+    }
+    if shared.connected_particles_range != 4.5 {
+        shd.put_double("connected_particles_range", shared.connected_particles_range)
+    }
+    shd
+}
+
+priv fn s10_vault_send_update(mut srv: ServerState, pos: xb_math.BlockPos, shared: S10VaultShared) needs { xb_net.NetTransport } {
+    let root = xb_nbt.NbtCompound.new()
+    root.put_compound("shared_data", s10_vault_shared_compound(srv, shared))
+    stage6_broadcast_block_entity_data(mut srv, pos, S10_VAULT_BE_TYPE_ID, root)
+}
+
+priv fn s10_vault_set_display(mut shared: S10VaultShared, stack: xb_menu.ItemStack) {
+    if !s10_same_stack(shared.display_item, stack) {
+        let copy = xb_menu.clone_stack(stack)
+        shared.display_item = move copy
+        shared.is_dirty = true
+    }
+}
+
+priv fn s10_vault_update_connected(
+    mut shared: S10VaultShared,
+    detected: Vec<str>,
+    vault: xb_survival.VaultState,
+) {
+    let next: Vec<str> = Vec.with_capacity(detected.len())
+    for i in 0..detected.len() {
+        let u = detected[i].clone()
+        if !vault.has_rewarded_uuid(u) {
+            next.push(move u)
+        }
+    }
+    let same = next.len() == shared.connected.len()
+    if same {
+        for i in 0..next.len() {
+            if next[i] != shared.connected[i] {
+                same = false
+                break
+            }
+        }
+    }
+    if !same {
+        shared.connected.clear()
+        for i in 0..next.len() {
+            shared.connected.push(next[i].clone())
+        }
+        shared.is_dirty = true
+    }
+    next.clear()
+}
+
+priv fn s10_vault_detect_players(
+    srv: ServerState,
+    pos: xb_math.BlockPos,
+    range: f64,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let r2 = range * range
+    let ids = srv.play_conns.items_view()
+    for pi in 0..ids.len() {
+        let cid = ids[pi]
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if s.vitals.gamemode == .Spectator {
+                continue
+            }
+            if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != 0u8 {
+                continue
+            }
+            let dx = (xb_math.floor_f64(s.x) - pos.x).to_f64()
+            let dy = (xb_math.floor_f64(s.y) - pos.y).to_f64()
+            let dz = (xb_math.floor_f64(s.z) - pos.z).to_f64()
+            if dx.abs() < range && dy.abs() < range && dz.abs() < range
+                && dx * dx + dy * dy + dz * dz < r2 {
+                out.push(s.uuid.to_dashed_str())
+            }
+        }
+    }
+    out
+}
+
+priv fn s10_vault_cycle_display(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u8,
+    cfg: S10VaultConfig,
+    mut shared: S10VaultShared,
+) {
+    if xb_menu.is_empty(cfg.key_item) || state == 0u8 {
+        s10_vault_set_display(mut shared, xb_menu.ItemStack.empty())
+        return
+    }
+    let table = if !cfg.override_display.is_empty() {
+        cfg.override_display.clone()
+    } else {
+        cfg.loot_table.clone()
+    }
+    let _ = pos
+    if srv.stage7.loot_reg.get_view(table).is_none() {
+        s10_vault_set_display(mut shared, xb_menu.ItemStack.empty())
+        return
+    }
+    let item_reg_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let rng = srv.stage10.trial_rng
+    let drops: Vec<xb_menu.ItemStack> = []
+    xb_loot.roll_loot_table(
+        srv.stage7.loot_reg,
+        table,
+        xb_loot.LootContext.default(),
+        item_reg_view,
+        mut rng,
+        mut drops,
+    )
+    if drops.is_empty() {
+        s10_vault_set_display(mut shared, xb_menu.ItemStack.empty())
+        srv.stage10.trial_rng = rng
+        drops.clear()
+        return
+    }
+    let idx = rng.next_int_bounded(drops.len().to_i32()).to_u64()
+    let chosen = xb_menu.clone_stack(drops[idx])
+    s10_vault_set_display(mut shared, chosen)
+    srv.stage10.trial_rng = rng
+    drops.clear()
+}
+
+priv fn s10_vault_eject_item(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    mut server: S10VaultServer,
+    mut shared: S10VaultShared,
+) needs { xb_net.NetTransport } {
+    let remaining = server.items_to_eject.len()
+    let total = server.total_ejections_needed
+    let progress = xb_survival.vault_ejection_progress(total, remaining)
+    let popped_opt: Option<xb_menu.ItemStack> = try {
+        .Some(server.items_to_eject.pop()?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let .Some(stack) = popped_opt else { return }
+    server.is_dirty = true
+    let rng = srv.stage10.trial_rng
+    let _pow = rng.next_double() * 0.1 + 0.2
+    let accuracy = 0.0172275 * 2.0
+    let vx = accuracy * (rng.next_double() - rng.next_double())
+    let vy = 0.2 + accuracy * (rng.next_double() - rng.next_double())
+    let vz = accuracy * (rng.next_double() - rng.next_double())
+    srv.stage10.trial_rng = rng
+    let cx = pos.x.to_f64() + 0.5
+    let cy = pos.y.to_f64() + 0.5
+    let cz = pos.z.to_f64() + 0.5
+    let _ = spawn_ground_item(
+        mut srv,
+        cx,
+        cy + 1.2 - 0.125,
+        cz,
+        vx,
+        vy,
+        vz,
+        move stack,
+        0u16,
+    )
+    broadcast_level_event(mut srv, 3017, pos, 0, false, .None)
+    let pitch = 0.8f32 + 0.4f32 * progress
+    broadcast_sound(
+        mut srv,
+        "minecraft:block.vault.eject_item",
+        xb_proto.SOUND_SRC_BLOCKS,
+        cx,
+        cy,
+        cz,
+        1.0f32,
+        pitch,
+        .None,
+    )
+    let next_item = xb_menu.ItemStack.empty()
+    if !server.items_to_eject.is_empty() {
+        let last_idx = server.items_to_eject.len() - 1u64
+        next_item = xb_menu.clone_stack(server.items_to_eject[last_idx])
+    }
+    s10_vault_set_display(mut shared, next_item)
+}
+
+priv fn s10_tick_vaults(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage10.vaults.is_empty() {
+        return
+    }
+    let game_time = srv.tick.cast_signed()
+    let n = srv.stage10.vaults.len()
+    for i in 0..n {
+        let pos = srv.stage10.vaults[i].pos
+        let key = s10_dim_key(srv, pos)
+        let st = srv.world.get_block(pos)
+        if !s6_state_name_is(srv, st, "minecraft:vault") {
+            let _ = srv.stage10.vault_cfgs.remove(key)
+            let _ = srv.stage10.vault_servers.remove(key)
+            let _ = srv.stage10.vault_shared.remove(key)
+            continue
+        }
+        let ominous = s6_prop_bool(srv, st, "ominous")
+        srv.stage10.vaults[i].ominous = ominous
+        s10_vault_ensure_maps(mut srv, pos)
+        let cfg = match srv.stage10.vault_cfgs.remove(key) {
+            .Some(c) => c,
+            .None => s10_vault_config_default(srv),
+        }
+        let server = match srv.stage10.vault_servers.remove(key) {
+            .Some(s) => s,
+            .None => s10_vault_server_default(),
+        }
+        let shared = match srv.stage10.vault_shared.remove(key) {
+            .Some(s) => s,
+            .None => s10_vault_shared_default(),
+        }
+        let cur_name: str = match s6_prop_value(srv, st, "vault_state") {
+            .Some(v) => v,
+            .None => "inactive",
+        }
+        let current = s10_vault_phase_from_name(cur_name)
+        if (game_time % 20i64) == 0i64 && current == 1u8 {
+            s10_vault_cycle_display(mut srv, pos, current, cfg, mut shared)
+        }
+        if game_time >= server.state_updating_resumes_at {
+            let next: u8 = 3u8
+            if current == 0u8 || current == 1u8 {
+                let range = if current == 0u8 { cfg.activation_range } else { cfg.deactivation_range }
+                let detected = s10_vault_detect_players(srv, pos, range)
+                s10_vault_update_connected(mut shared, detected, srv.stage10.vaults[i])
+                server.state_updating_resumes_at = game_time + 20i64
+                server.is_dirty = true
+                if shared.connected.is_empty() {
+                    next = 0u8
+                } else {
+                    next = 1u8
+                }
+            } else if current == 2u8 {
+                server.state_updating_resumes_at = game_time + 20i64
+                server.is_dirty = true
+                next = 3u8
+            } else {
+                if server.items_to_eject.is_empty() {
+                    server.total_ejections_needed = 0i32
+                    server.is_dirty = true
+                    let detected = s10_vault_detect_players(srv, pos, cfg.deactivation_range)
+                    s10_vault_update_connected(mut shared, detected, srv.stage10.vaults[i])
+                    server.state_updating_resumes_at = game_time + 20i64
+                    server.is_dirty = true
+                    if shared.connected.is_empty() {
+                        next = 0u8
+                    } else {
+                        next = 1u8
+                    }
+                } else {
+                    s10_vault_eject_item(mut srv, pos, mut server, mut shared)
+                    server.state_updating_resumes_at = game_time + 20i64
+                    server.is_dirty = true
+                    next = 3u8
+                }
+            }
+            if next != current {
+                s10_sync_vault_block_state(mut srv, pos, s10_vault_phase_name(next))
+                let cx = pos.x.to_f64() + 0.5
+                let cy = pos.y.to_f64() + 0.5
+                let cz = pos.z.to_f64() + 0.5
+                if current == 3u8 {
+                    broadcast_sound(
+                        mut srv,
+                        "minecraft:block.vault.close_shutter",
+                        xb_proto.SOUND_SRC_BLOCKS,
+                        cx,
+                        cy,
+                        cz,
+                        1.0f32,
+                        1.0f32,
+                        .None,
+                    )
+                }
+                let ominous_data: i32 = if ominous { 1i32 } else { 0i32 }
+                if next == 0u8 {
+                    s10_vault_set_display(mut shared, xb_menu.ItemStack.empty())
+                    broadcast_level_event(mut srv, 3016, pos, ominous_data, false, .None)
+                } else if next == 1u8 {
+                    if xb_menu.is_empty(shared.display_item) {
+                        s10_vault_cycle_display(mut srv, pos, next, cfg, mut shared)
+                    }
+                    shared.is_dirty = true
+                    broadcast_level_event(mut srv, 3015, pos, ominous_data, false, .None)
+                } else if next == 2u8 {
+                    broadcast_sound(
+                        mut srv,
+                        "minecraft:block.vault.insert_item",
+                        xb_proto.SOUND_SRC_BLOCKS,
+                        cx,
+                        cy,
+                        cz,
+                        1.0f32,
+                        1.0f32,
+                        .None,
+                    )
+                } else if next == 3u8 {
+                    broadcast_sound(
+                        mut srv,
+                        "minecraft:block.vault.open_shutter",
+                        xb_proto.SOUND_SRC_BLOCKS,
+                        cx,
+                        cy,
+                        cz,
+                        1.0f32,
+                        1.0f32,
+                        .None,
+                    )
+                }
+            }
+        }
+        if shared.is_dirty {
+            s10_vault_send_update(mut srv, pos, shared)
+        }
+        server.is_dirty = false
+        shared.is_dirty = false
+        srv.stage10.vault_cfgs.insert(key, move cfg)
+        srv.stage10.vault_servers.insert(key, move server)
+        srv.stage10.vault_shared.insert(key, move shared)
+    }
+}
+
+priv fn s10_prune_loaded_structures(mut srv: ServerState) {
+    if srv.stage10.trial_spawners.is_empty() && srv.stage10.vaults.is_empty() {
+        return
+    }
+    if !srv.stage10.trial_spawners.is_empty() {
+        let any_missing = for i in 0..srv.stage10.trial_spawners.len() {
+            let pos = srv.stage10.trial_spawners[i].pos
+            if srv.world.get_chunk_view(pos.chunk_pos()).is_none() {
+                continue
+            }
+            let st = srv.world.get_block(pos)
+            if !s6_state_name_is(srv, st, "minecraft:trial_spawner") {
+                break true
+            }
+        } else {
+            false
+        }
+        if any_missing {
+            let old = std.mem.replace(mut srv.stage10.trial_spawners, [])
+            let kept: Vec<xb_survival.TrialSpawnerState> = Vec.with_capacity(old.len())
+            while !old.is_empty() {
+                let item_opt: Option<xb_survival.TrialSpawnerState> = try {
+                    .Some(old.pop()?)
+                } catch {
+                    NotFound { .. } => .None,
+                }
+                if item_opt is .Some(sp) {
+                    let pos = sp.pos
+                    let loaded = srv.world.get_chunk_view(pos.chunk_pos()).is_some()
+                    let st = srv.world.get_block(pos)
+                    if !loaded || s6_state_name_is(srv, st, "minecraft:trial_spawner") {
+                        kept.push(move sp)
+                    } else {
+                        let _ = srv.stage10.scanned_chunks.remove(pos.chunk_pos().pack_long())
+                    }
+                } else {
+                    break
+                }
+            }
+            srv.stage10.trial_spawners = move kept
+        }
+    }
+    if !srv.stage10.vaults.is_empty() {
+        let any_missing = for i in 0..srv.stage10.vaults.len() {
+            let pos = srv.stage10.vaults[i].pos
+            if srv.world.get_chunk_view(pos.chunk_pos()).is_none() {
+                continue
+            }
+            let st = srv.world.get_block(pos)
+            if !s6_state_name_is(srv, st, "minecraft:vault") {
+                break true
+            }
+        } else {
+            false
+        }
+        if any_missing {
+            let old = std.mem.replace(mut srv.stage10.vaults, [])
+            let kept: Vec<xb_survival.VaultState> = Vec.with_capacity(old.len())
+            while !old.is_empty() {
+                let item_opt: Option<xb_survival.VaultState> = try {
+                    .Some(old.pop()?)
+                } catch {
+                    NotFound { .. } => .None,
+                }
+                if item_opt is .Some(v) {
+                    let pos = v.pos
+                    let loaded = srv.world.get_chunk_view(pos.chunk_pos()).is_some()
+                    let st = srv.world.get_block(pos)
+                    if !loaded || s6_state_name_is(srv, st, "minecraft:vault") {
+                        kept.push(move v)
+                    } else {
+                        let _ = srv.stage10.scanned_chunks.remove(pos.chunk_pos().pack_long())
+                    }
+                } else {
+                    break
+                }
+            }
+            srv.stage10.vaults = move kept
+        }
+    }
+}
+
+/// Attempts to unlock a Vault at `pos` using the player's held trial key.
+/// Returns `true` when the key was consumed and loot was ejected.
+pub fn s10_try_use_block(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pos: xb_math.BlockPos,
+) -> bool needs { xb_net.NetTransport } {
+    let block_state = srv.world.get_block(pos)
+    // End crystal placement on bedrock/obsidian in the End.
+    if s6_state_name_is(srv, block_state, "minecraft:bedrock")
+        || s6_state_name_is(srv, block_state, "minecraft:obsidian")
+    {
+        let held_id: u32 = match srv.sessions.get_view(conn_raw) {
+            .Some(s) => {
+                let sel = xb_menu.selected_slot_index(s.inventory)
+                if sel < s.inventory.slots.len() {
+                    s.inventory.slots[sel].item_id
+                } else {
+                    0u32
+                }
+            },
+            .None => 0u32,
+        }
+        if held_id != 0u32 && item_name_by_id(srv, held_id) == "minecraft:end_crystal" {
+            if s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw)) == 2u8 {
+                let s_opt = srv.sessions.remove(conn_raw)
+                let .Some(s) = s_opt else { return false }
+                let _ = s8_spawn_end_crystal(
+                    mut srv,
+                    2u8,
+                    pos.x.to_f64() + 0.5,
+                    pos.y.to_f64() + 1.0,
+                    pos.z.to_f64() + 0.5,
+                )
+                if s.vitals.gamemode != .Creative {
+                    let _ = xb_menu.consume_selected(mut s.inventory, 1u8)
+                }
+                let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+                broadcast_player_equipment(mut srv, s, false)
+                srv.sessions.insert(conn_raw, move s)
+                return true
+            }
+        }
+    }
+    if !s6_state_name_is(srv, block_state, "minecraft:vault") {
+        return false
+    }
+    let cur_name: str = match s6_prop_value(srv, block_state, "vault_state") {
+        .Some(v) => v,
+        .None => "inactive",
+    }
+    if cur_name != "active" {
+        return false
+    }
+    let held_opt: Option<xb_menu.ItemStack> = match srv.sessions.get_view(conn_raw) {
+        .Some(s) => {
+            let sel = xb_menu.selected_slot_index(s.inventory)
+            match s.inventory.slots.get_view(sel) {
+                .Some(st) => {
+                    if st.count == 0u8 || st.item_id == 0u32 {
+                        .None
+                    } else {
+                        .Some(xb_menu.clone_stack(st))
+                    }
+                },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+    let .Some(held_stack) = held_opt else { return false }
+    let ominous = s6_prop_bool(srv, block_state, "ominous")
+    if s10_find_vault_index(srv, pos).is_none() {
+        s10_add_vault_at(mut srv, pos, ominous)
+    }
+    let key = s10_dim_key(srv, pos)
+    s10_vault_ensure_maps(mut srv, pos)
+    let vault_opt = s10_take_vault_at(mut srv, pos)
+    let .Some(vault) = vault_opt else {
+        return false
+    }
+    let .Some(s) = srv.sessions.remove(conn_raw) else {
+        srv.stage10.vaults.push(move vault)
+        return false
+    }
+    let cfg = match srv.stage10.vault_cfgs.remove(key) {
+        .Some(c) => c,
+        .None => s10_vault_config_default(srv),
+    }
+    let server = match srv.stage10.vault_servers.remove(key) {
+        .Some(v) => v,
+        .None => s10_vault_server_default(),
+    }
+    let shared = match srv.stage10.vault_shared.remove(key) {
+        .Some(v) => v,
+        .None => s10_vault_shared_default(),
+    }
+    let game_time = srv.tick.cast_signed()
+    let uuid = s.uuid.to_dashed_str()
+    let cx = pos.x.to_f64() + 0.5
+    let cy = pos.y.to_f64() + 0.5
+    let cz = pos.z.to_f64() + 0.5
+    if !xb_menu.is_empty(cfg.key_item) {
+        let valid_key = xb_menu.can_stack_with(held_stack, cfg.key_item)
+            && held_stack.count >= cfg.key_item.count
+        if !valid_key {
+            if game_time >= server.last_insert_fail_timestamp + 15i64 {
+                broadcast_sound(
+                    mut srv,
+                    "minecraft:block.vault.insert_item_fail",
+                    xb_proto.SOUND_SRC_BLOCKS,
+                    cx,
+                    cy,
+                    cz,
+                    1.0f32,
+                    1.0f32,
+                    .None,
+                )
+                server.last_insert_fail_timestamp = game_time
+            }
+        } else if vault.has_rewarded_uuid(uuid) {
+            if game_time >= server.last_insert_fail_timestamp + 15i64 {
+                broadcast_sound(
+                    mut srv,
+                    "minecraft:block.vault.reject_rewarded_player",
+                    xb_proto.SOUND_SRC_BLOCKS,
+                    cx,
+                    cy,
+                    cz,
+                    1.0f32,
+                    1.0f32,
+                    .None,
+                )
+                server.last_insert_fail_timestamp = game_time
+            }
+        } else {
+            let item_reg_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+                .Some(reg) => .Some(reg),
+                .None => .None,
+            }
+            let items: Vec<xb_menu.ItemStack> = []
+            let luck_key = "${s.entity_id}:luck"
+            let luck_f64 = srv.stage7.player_attributes.lookup(luck_key) ?? 0.0
+            let vctx = xb_loot.LootContext.default()
+            vctx.luck = luck_f64.to_f32()
+            xb_loot.roll_loot(
+                srv.stage7.loot_reg,
+                cfg.loot_table,
+                vctx,
+                item_reg_view,
+                mut srv.stage8.loot_rng,
+                mut items,
+            )
+            if !items.is_empty() {
+                let key_item_name = item_name_by_id(srv, held_stack.item_id)
+                award_item_used_holder(mut srv, s.name, key_item_name)
+                let _ = xb_menu.consume_selected(mut s.inventory, cfg.key_item.count)
+                let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+                server.items_to_eject.clear()
+                for ii in 0..items.len() {
+                    let copy = xb_menu.clone_stack(items[ii])
+                    server.items_to_eject.push(move copy)
+                }
+                items.clear()
+                server.total_ejections_needed = server.items_to_eject.len().to_i32()
+                server.is_dirty = true
+                let last_idx = server.items_to_eject.len() - 1u64
+                let last_item = xb_menu.clone_stack(server.items_to_eject[last_idx])
+                s10_vault_set_display(mut shared, last_item)
+                let _ = vault.add_rewarded_uuid(uuid)
+                let detected = s10_vault_detect_players(srv, pos, cfg.deactivation_range)
+                s10_vault_update_connected(mut shared, detected, vault)
+                s10_sync_vault_block_state(mut srv, pos, "unlocking")
+                broadcast_sound(
+                    mut srv,
+                    "minecraft:block.vault.insert_item",
+                    xb_proto.SOUND_SRC_BLOCKS,
+                    cx,
+                    cy,
+                    cz,
+                    1.0f32,
+                    1.0f32,
+                    .None,
+                )
+                server.state_updating_resumes_at = game_time + 14i64
+                server.is_dirty = true
+                if shared.is_dirty {
+                    s10_vault_send_update(mut srv, pos, shared)
+                }
+            } else {
+                items.clear()
+            }
+        }
+    }
+    srv.sessions.insert(conn_raw, move s)
+    srv.stage10.vaults.push(move vault)
+    srv.stage10.vault_cfgs.insert(key, move cfg)
+    srv.stage10.vault_servers.insert(key, move server)
+    srv.stage10.vault_shared.insert(key, move shared)
+    true
+}
+
+priv fn s10_portal_transfer(
+    mut srv: ServerState,
+    conn_raw: u64,
+    to_dim: xb_survival.SurvivalDim,
+    via_end_exit: bool,
+    gateway_outer: bool,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    dim_leave(mut srv)
+    let .Some(s) = srv.sessions.remove(conn_raw) else {
+        return "Error: player session missing"
+    }
+    let from_dim = stage10_player_dim(srv.stage10, conn_raw)
+    let prev_x = s.x
+    let prev_y = s.y
+    let prev_z = s.z
+    let pname = s.name.clone()
+    let prev_gm = s.vitals.gamemode.to_wire_u8().to_i32()
+    let entity_id_u32 = s.entity_id.cast_unsigned()
+    let conn_id = s.conn_id
+
+    let dest_x: i32 = 0
+    let dest_y: i32 = 64
+    let dest_z: i32 = 0
+    let built_platform = false
+
+    let air_id = srv.stage6.blocks.ids.air
+    if gateway_outer {
+        let tx = if prev_x >= 0.0 { 1000i32 } else { -1000i32 }
+        let tz = if prev_z >= 0.0 { 1000i32 } else { -1000i32 }
+        s10_build_end_platform_at(mut srv, tx, 49, tz)
+        dest_x = tx
+        dest_y = 49
+        dest_z = tz
+        built_platform = true
+    } else if via_end_exit {
+        let spawn_pos = xb_math.BlockPos.new(
+            floor_to_i32(srv.spawn_x),
+            floor_to_i32(srv.spawn_y),
+            floor_to_i32(srv.spawn_z),
+        )
+        ensure_chunk_loaded(mut srv, spawn_pos.chunk_pos())
+        let p = xb_survival.end_exit_destination(spawn_pos, .None)
+        dest_x = p.x
+        dest_y = p.y
+        dest_z = p.z
+    } else if to_dim == .TheEnd {
+        let ep_cpos = xb_math.BlockPos.new(xb_survival.END_PLATFORM_X, xb_survival.END_PLATFORM_Y, xb_survival.END_PLATFORM_Z).chunk_pos()
+        dim_ensure_chunk(mut srv, 2u8, ep_cpos)
+        let plat = xb_survival.build_end_obsidian_platform_in_bounds(
+            mut srv.stage10.end_world,
+            srv.stage10.obsidian_state_id,
+            air_id,
+            S10_END_MIN_Y,
+            S10_END_SECTIONS,
+        )
+        dest_x = plat.x
+        dest_y = plat.y
+        dest_z = plat.z
+        built_platform = true
+        srv.stage10.portal_count += 1u32
+    } else {
+        let (sx, sz) = xb_survival.scale_nether_coords_at_tick(
+            prev_x,
+            prev_z,
+            from_dim,
+            to_dim,
+            srv.stage7.world_border,
+            srv.tick,
+        )
+        let tx = floor_to_i32(sx)
+        let tz = floor_to_i32(sz)
+        let target_cpos = xb_math.BlockPos.new(tx, 64, tz).chunk_pos()
+        if to_dim == .Nether {
+            dim_ensure_chunk(mut srv, 1u8, target_cpos)
+            let p_dest = xb_survival.find_or_create_nether_portal_with_bedrock(
+                mut srv.stage10.nether_world,
+                tx,
+                64,
+                tz,
+                xb_survival.NETHER_PORTAL_SEARCH_RADIUS_NETHER,
+                srv.stage10.obsidian_state_id,
+                srv.stage10.nether_portal_state_id,
+                air_id,
+                .Some(srv.stage10.bedrock_state_id),
+            )
+            dest_x = p_dest.x
+            dest_y = p_dest.y
+            dest_z = p_dest.z
+            if p_dest.created_new {
+                srv.stage10.portal_count += 1u32
+            }
+        } else {
+            ensure_chunk_loaded(mut srv, target_cpos)
+            let ow_target_y = if srv.stage9.enabled {
+                srv.spawn_y.to_i32()
+            } else {
+                srv.flat_spec.surface_y()
+            }
+            let p_dest = xb_survival.find_or_create_nether_portal_with_bedrock(
+                mut srv.world,
+                tx,
+                ow_target_y,
+                tz,
+                xb_survival.NETHER_PORTAL_SEARCH_RADIUS_OVERWORLD,
+                srv.stage10.obsidian_state_id,
+                srv.stage10.nether_portal_state_id,
+                air_id,
+                .Some(srv.stage10.bedrock_state_id),
+            )
+            dest_x = p_dest.x
+            dest_y = p_dest.y
+            dest_z = p_dest.z
+            if p_dest.created_new {
+                srv.stage10.portal_count += 1u32
+                stage6_mark_chunk_dirty(mut srv, xb_math.BlockPos.new(dest_x, dest_y, dest_z).chunk_pos())
+            }
+        }
+    }
+
+    let fx = dest_x.to_f64() + 0.5
+    let fy = dest_y.to_f64()
+    let fz = dest_z.to_f64() + 0.5
+
+    if to_dim == .Overworld {
+        let _ = srv.stage10.player_dims.remove(conn_raw)
+    } else {
+        srv.stage10.player_dims.insert(conn_raw, to_dim)
+    }
+    srv.stage10.portal_tracker.apply_cooldown(entity_id_u32)
+
+    s.x = fx
+    s.y = fy
+    s.z = fz
+    s.last_tick_x = fx
+    s.last_tick_y = fy
+    s.last_tick_z = fz
+    s.on_ground = true
+    s.fall_distance = 0.0
+    sync_session_to_entity_table(mut srv, s)
+    srv.sessions.insert(conn_raw, move s)
+    s10_place_portal_ticket(mut srv, to_dim, fx, fz)
+
+    if to_dim == .Overworld {
+        let new_cpos = xb_math.BlockPos.new(dest_x, dest_y, dest_z).chunk_pos()
+        s10_reset_streamer_center(mut srv, conn_raw, new_cpos)
+    }
+
+    let to_name = s10_dim_name(to_dim)
+    let from_name = s10_dim_name(from_dim)
+    let dim_type = s10_dim_type_id(srv.stage10, to_dim).cast_signed()
+    let is_flat = !srv.stage9.enabled
+    let sea_level = s10_dim_sea_level(srv, to_dim)
+
+    if to_dim != from_dim {
+        srv.writer.clear()
+        xb_proto.Respawn {
+            common: xb_proto.CommonPlayerSpawnInfo {
+                dimension_type: dim_type,
+                dimension: to_name.clone(),
+                game_type: prev_gm,
+                previous_game_type: .Some(prev_gm),
+                is_flat,
+                last_death_location: last_death_of(srv, conn_raw),
+                portal_cooldown: xb_survival.PORTAL_COOLDOWN_TICKS.cast_signed(),
+                sea_level,
+            },
+            data_to_keep: xb_proto.RESPAWN_KEEP_ALL_DATA,
+        }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_RESPAWN)
+    }
+
+    let tid = srv.next_teleport_id
+    srv.next_teleport_id += 1
+    if srv.next_teleport_id <= 0 {
+        srv.next_teleport_id = 1
+    }
+    srv.writer.clear()
+    xb_proto.PlayerPosition {
+        teleport_id: tid,
+        change: xb_proto.PositionMoveRotation {
+            x: fx, y: fy, z: fz,
+            dx: 0.0, dy: 0.0, dz: 0.0,
+            y_rot: 0.0f32, x_rot: 0.0f32,
+        },
+        relatives: 0,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
+
+    s10_send_dim_chunks(mut srv, conn_id, to_dim, fx, fz)
+    tr_mark_all_scan_now(mut srv)
+
+    if to_dim != from_dim {
+        adv_on_changed_dimension(mut srv, conn_raw, from_name, to_name)
+        if !via_end_exit && !gateway_outer {
+            let ow_nether = (from_dim == .Overworld && to_dim == .Nether)
+                || (from_dim == .Nether && to_dim == .Overworld)
+            if ow_nether {
+                adv_on_fall_distance(
+                    mut srv,
+                    conn_raw,
+                    prev_x,
+                    prev_y,
+                    prev_z,
+                    xb_advancements.TriggerKind.NetherTravel,
+                )
+            }
+        }
+    }
+
+    let plat_str = s10_bool_str(built_platform)
+    "Portal player=$pname from=$from_name to=$to_name x=${s10_fmt_f64_1(fx)} y=${s10_fmt_f64_1(fy)} z=${s10_fmt_f64_1(fz)} platform=$plat_str"
+}
+
+priv fn s10_tick_portals(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let ids = std.mem.replace(mut srv.stage10.portal_conns_buf, [])
+    ids.clear()
+    {
+        let pv = srv.play_conns.items_view()
+        for i in 0..pv.len() {
+            ids.push(pv[i])
+        }
+    }
+    for i in 0..ids.len() {
+        let conn_raw = ids[i]
+        let bx: i32 = 0
+        let by: i32 = 0
+        let bz: i32 = 0
+        let entity_id_u32: u32 = 0u32
+        let gm_creative = false
+        let gm_spectator = false
+        let have_session = false
+        let dim = stage10_player_dim(srv.stage10, conn_raw)
+        if srv.sessions.get_view(conn_raw) is .Some(s) {
+            have_session = true
+            bx = floor_to_i32(s.x)
+            by = floor_to_i32(s.y)
+            bz = floor_to_i32(s.z)
+            entity_id_u32 = s.entity_id.cast_unsigned()
+            gm_creative = s.vitals.gamemode == .Creative
+            gm_spectator = s.vitals.gamemode == .Spectator
+        }
+        if !have_session {
+            continue
+        }
+        let dim_u8 = s8_dim_to_u8(dim)
+        let cur_gen = srv.stage10.portal_cache_gen
+        let cached_kind: Option<u8> = match srv.stage10.portal_pos_cache.lookup(conn_raw) {
+            .Some(ent) => {
+                if ent.0 == bx && ent.1 == by && ent.2 == bz && ent.3 == dim_u8 && ent.5 == cur_gen {
+                    .Some(ent.4)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+        let kind: u8 = match cached_kind {
+            .Some(k) => k,
+            .None => {
+                let p0 = xb_math.BlockPos.new(bx, by, bz)
+                let p1 = xb_math.BlockPos.new(bx, by + 1, bz)
+                let st0 = s10_block_at(srv, dim, p0)
+                let st1 = s10_block_at(srv, dim, p1)
+                let k: u8 = 0u8
+                if st0 == srv.stage10.nether_portal_state_id || st1 == srv.stage10.nether_portal_state_id {
+                    k = 1u8
+                } else if st0 == srv.stage10.end_portal_state_id || st1 == srv.stage10.end_portal_state_id {
+                    k = 2u8
+                } else if st0 == srv.stage10.end_gateway_state_id || st1 == srv.stage10.end_gateway_state_id {
+                    k = 3u8
+                }
+                if k == 1u8 && dim == .TheEnd {
+                    k = 0u8
+                }
+                if k == 2u8 && dim == .Nether {
+                    k = 0u8
+                }
+                if k == 3u8 && dim != .TheEnd {
+                    k = 0u8
+                }
+                srv.stage10.portal_pos_cache.insert(conn_raw, (bx, by, bz, dim_u8, k, cur_gen))
+                k
+            },
+        }
+        let input: xb_survival.PortalTickInput = if kind == 0u8 {
+            .Outside
+        } else if kind == 1u8 {
+            if gm_creative || gm_spectator { .CreativeInside } else { .SurvivalInside }
+        } else {
+            .CreativeInside
+        }
+        let outcome = srv.stage10.portal_tracker.tick_entity(entity_id_u32, input)
+        if outcome == .TransferReady {
+            if kind == 1u8 {
+                if dim == .Overworld {
+                    let _ = s10_portal_transfer(mut srv, conn_raw, .Nether, false, false)
+                } else if dim == .Nether {
+                    let _ = s10_portal_transfer(mut srv, conn_raw, .Overworld, false, false)
+                }
+            } else if kind == 2u8 {
+                if dim == .TheEnd {
+                    let _ = s10_portal_transfer(mut srv, conn_raw, .Overworld, true, false)
+                } else {
+                    let _ = s10_portal_transfer(mut srv, conn_raw, .TheEnd, false, false)
+                }
+            } else if kind == 3u8 {
+                let _ = s10_portal_transfer(mut srv, conn_raw, .TheEnd, false, true)
+            }
+        }
+    }
+    ids.clear()
+    srv.stage10.portal_conns_buf = move ids
+}
+
+/// Advances active Stage 10 raids and trial spawners by one world tick, pruning finished
+/// raids and periodically clearing empty secondary dimension caches.
+/// Zero heap allocations when no raids, trial spawners, or secondary dimension chunks are active.
+pub fn step_stage10_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    s10_tick_raids(mut srv)
+    // Discover trial spawners and vaults in loaded Overworld chunks (O(1) skip when synced).
+    let wlen = srv.world.chunks.len()
+    if srv.stage10.scanned_chunks.len() != wlen {
+        let wkeys = srv.world.chunks.keys_view()
+        for i in 0..wlen {
+            let key = wkeys[i]
+            if !srv.stage10.scanned_chunks.contains(key) {
+                s10_scan_chunk_blocks(mut srv, xb_math.ChunkPos.unpack_long(key))
+            }
+        }
+    }
+    s10_prune_loaded_structures(mut srv)
+    s10_tick_dim_tickets(mut srv)
+    s10_tick_portals(mut srv)
+    s10_tick_trial_spawners(mut srv)
+    s10_tick_vaults(mut srv)
+    s10_tick_fishing(mut srv)
+    s10_tick_brushables(mut srv)
+    s10_tick_leash_knots(mut srv)
+    s10_tick_end_fight(mut srv)
+    if (srv.tick % S10_DIM_CLEANUP_INTERVAL_TICKS) == 0u64 {
+        s10_clear_empty_dim_worlds(mut srv)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dimension helpers & wire serialization
+// ---------------------------------------------------------------------------
+
+priv fn s10_dim_name(dim: xb_survival.SurvivalDim) -> str {
+    match dim {
+        .Overworld => "minecraft:overworld",
+        .Nether => "minecraft:the_nether",
+        .TheEnd => "minecraft:the_end",
+    }
+}
+
+priv fn s10_dim_type_id(s10: Stage10State, dim: xb_survival.SurvivalDim) -> u32 {
+    match dim {
+        .Overworld => s10.overworld_dim_type_id,
+        .Nether => s10.nether_dim_type_id,
+        .TheEnd => s10.end_dim_type_id,
+    }
+}
+
+priv fn s10_dim_sea_level(srv: ServerState, dim: xb_survival.SurvivalDim) -> i32 {
+    match dim {
+        .Overworld => if srv.stage9.enabled { srv.stage9.dim.sea_level() } else { -63 },
+        .Nether => S10_NETHER_SEA_LEVEL,
+        .TheEnd => S10_END_SEA_LEVEL,
+    }
+}
+
+priv fn s10_parse_dim_arg(raw: str) -> Option<xb_survival.SurvivalDim> {
+    if raw == "overworld" || raw == "minecraft:overworld" {
+        .Some(.Overworld)
+    } else if raw == "nether" || raw == "the_nether" || raw == "minecraft:the_nether" {
+        .Some(.Nether)
+    } else if raw == "end" || raw == "the_end" || raw == "minecraft:the_end" {
+        .Some(.TheEnd)
+    } else {
+        .None
+    }
+}
+
+priv fn s10_parse_f64_arg(raw: str) -> Option<f64> {
+    try {
+        let v = std.num.parse_f64(raw)?
+        if !v.is_finite() {
+            .None
+        } else {
+            .Some(v)
+        }
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn s10_bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn s10_fmt_f64_1(v: f64) -> str {
+    let neg = v < 0.0
+    let abs_v = if neg { -v } else { v }
+    let tenths = (abs_v * 10.0 + 0.5).to_i64()
+    let whole = tenths / 10
+    let frac = tenths % 10
+    if neg { "-$whole.$frac" } else { "$whole.$frac" }
+}
+
+priv fn s10_ensure_nether_chunk(mut s10: Stage10State, pos: xb_math.ChunkPos) {
+    if s10.nether_world.contains_chunk(pos) {
+        return
+    }
+    let col = xb_world_core.ChunkColumn.empty(pos, S10_NETHER_MIN_Y, S10_NETHER_SECTIONS, s10.nether_wastes_biome_id)
+    for lz in 0..16u64 {
+        for lx in 0..16u64 {
+            let _ = col.set_block(lx, 0, lz, s10.bedrock_state_id)
+            for y in 1..=31 {
+                let _ = col.set_block(lx, y.to_i32(), lz, s10.netherrack_state_id)
+            }
+            let _ = col.set_block(lx, 127, lz, s10.bedrock_state_id)
+        }
+    }
+    col.dirty = false
+    s10.nether_world.insert_chunk(move col)
+}
+
+priv fn s10_ensure_end_chunk(mut s10: Stage10State, pos: xb_math.ChunkPos) {
+    if s10.end_world.contains_chunk(pos) {
+        return
+    }
+    let col = xb_world_core.ChunkColumn.empty(pos, S10_END_MIN_Y, S10_END_SECTIONS, s10.the_end_biome_id)
+    col.dirty = false
+    s10.end_world.insert_chunk(move col)
+}
+

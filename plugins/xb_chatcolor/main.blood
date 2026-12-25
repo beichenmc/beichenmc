@@ -1,0 +1,296 @@
+/// Persistent per-player chat color & style Tier-B hot-reload plugin (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// All strings stored into `ctx.kv`, assigned to `ctx.reply_text`, or emitted in
+/// `PluginAction`s are heap-copied via `xb_api.own_str(...)` so unloading an old
+/// `.so` via `dlclose` never leaves dangling pointers into `.rodata`.
+namespace xb_chatcolor
+
+pub const KV_PREFIX: str = "cc:"
+pub const OP_LEVEL_ADMIN: u8 = 2u8
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes the ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+/// Builds the normalized persistence key (`cc:<lower_name>`) for a player.
+pub fn kv_key_for_player(player_name: str) -> str {
+    let lower = to_lower_ascii(player_name)
+    "$KV_PREFIX$lower"
+}
+
+priv fn count_saved_colors(ctx: xb_api.HotPluginContext) -> u64 {
+    let keys = ctx.kv.keys_view()
+    let count: u64 = 0u64
+    for i in 0u64..keys.len() {
+        if keys[i].starts_with(KV_PREFIX) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn is_sep_ws(ch: u8) -> bool {
+    ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8
+}
+
+priv fn split_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_sep_ws(raw.byte(i)) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && !is_sep_ws(raw.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            out.push(xb_api.own_str(raw[start..i]))
+        }
+    }
+    out
+}
+
+priv fn set_reply(mut ctx: xb_api.HotPluginContext, msg: str) {
+    ctx.handled_command = true
+    ctx.reply_text = xb_api.own_str(msg)
+}
+
+priv fn apply_color_change(
+    mut ctx: xb_api.HotPluginContext,
+    target_name: str,
+    spec: ParsedColorSpec,
+    is_self: bool,
+) {
+    let key = kv_key_for_player(target_name)
+    match spec {
+        .Clear => {
+            let _ = ctx.kv.remove(key)
+            ctx.emit_set_chat_color(target_name, "")
+            if is_self {
+                set_reply(mut ctx, "Chat color reset to default.")
+            } else {
+                set_reply(mut ctx, "Reset chat color for $target_name to default.")
+            }
+        },
+        .Style { code, display_name } => {
+            ctx.kv.insert(xb_api.own_str(key), xb_api.own_str(code))
+            ctx.emit_set_chat_color(target_name, code)
+            let preview = apply_chat_color(code, "Hello world!")
+            if is_self {
+                set_reply(mut ctx, "Chat color set to $display_name. Preview: $preview")
+            } else {
+                set_reply(mut ctx, "Set chat color for $target_name to $display_name. Preview: $preview")
+            }
+        },
+    }
+}
+
+priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let trimmed = ctx.text_arg.trim()
+    let body = if trimmed.starts_with("/") {
+        trimmed[1u64..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    let tokens = split_tokens(body)
+    if tokens.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let cmd = to_lower_ascii(tokens[0u64])
+    if cmd != "chatcolor" && cmd != "cc" {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    let args = tokens.slice(1u64, tokens.len())
+    if args.is_empty() {
+        let current = if ctx.actor_name.is_empty() {
+            "default"
+        } else {
+            let key = kv_key_for_player(ctx.actor_name)
+            ctx.kv.lookup(key) ?? "default"
+        }
+        set_reply(mut ctx, "Current chat color: $current. Usage: /cc <color|#RRGGBB|rainbow|default|clear> [modifiers...] | /cc available")
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    let arg0 = args[0u64]
+    let arg0_low = to_lower_ascii(arg0)
+
+    if arg0_low == "available" {
+        if args.len() > 1u64 {
+            set_reply(mut ctx, "Usage: /cc available")
+        } else {
+            set_reply(mut ctx, available_colors_summary())
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if arg0_low == "reload" {
+        if ctx.actor_op_level < OP_LEVEL_ADMIN {
+            set_reply(mut ctx, "Permission denied: op level 2 required for /cc reload.")
+            return xb_api.HOT_RET_ALLOW
+        }
+        if args.len() > 1u64 {
+            set_reply(mut ctx, "Usage: /cc reload")
+            return xb_api.HOT_RET_ALLOW
+        }
+        let saved = count_saved_colors(ctx)
+        set_reply(mut ctx, "Reloaded xb_chatcolor ($saved saved, reloads=${ctx.reload_count}).")
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    let is_target_player = if args.len() < 2u64 {
+        false
+    } else if arg0.starts_with("#") || is_clear_keyword(arg0_low) {
+        false
+    } else if parse_base_color(arg0).is_some() {
+        let arg1 = args[1u64]
+        parse_base_color(arg1).is_some() || is_clear_keyword(arg1)
+    } else {
+        true
+    }
+
+    if is_target_player {
+        if ctx.actor_op_level < OP_LEVEL_ADMIN {
+            set_reply(mut ctx, "Permission denied: op level 2 required to change another player's chat color.")
+            return xb_api.HOT_RET_ALLOW
+        }
+        let target_args = args.slice(1u64, args.len())
+        match parse_color_spec(target_args.view_of()) {
+            .Ok(spec) => apply_color_change(mut ctx, arg0, spec, false),
+            .Err(msg) => set_reply(mut ctx, msg),
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.actor_name.is_empty() {
+        set_reply(mut ctx, "Cannot set self chat color without a player name.")
+        return xb_api.HOT_RET_ALLOW
+    }
+    match parse_color_spec(args.view_of()) {
+        .Ok(spec) => apply_color_change(mut ctx, ctx.actor_name, spec, true),
+        .Err(msg) => set_reply(mut ctx, msg),
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn strip_format_codes_local(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 0xC2u8 && i + 1u64 < n && s.byte(i + 1u64) == 0xA7u8 {
+            if i + 2u64 < n {
+                i += 3u64
+            } else {
+                i += 2u64
+            }
+            continue
+        }
+        if b == 38u8 && i + 1u64 < n {
+            let next = s.byte(i + 1u64)
+            let is_code = (next >= 48u8 && next <= 57u8)
+                || (next >= 65u8 && next <= 70u8)
+                || (next >= 97u8 && next <= 102u8)
+                || (next >= 107u8 && next <= 111u8)
+                || next == 114u8
+                || next == 120u8
+                || (next >= 75u8 && next <= 79u8)
+                || next == 82u8
+                || next == 88u8
+            if is_code {
+                i += 2u64
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_already_formatted_chat(ctx: xb_api.HotPluginContext) -> bool {
+    if ctx.actor_name.is_empty() {
+        return false
+    }
+    let clean_text = strip_format_codes_local(ctx.text_arg)
+    let clean_prefix = strip_format_codes_local(ctx.meta_prefix)
+    let clean_suffix = strip_format_codes_local(ctx.meta_suffix)
+    let header = "$clean_prefix${ctx.actor_name}$clean_suffix: "
+    if clean_text.starts_with(header) {
+        return true
+    }
+    let team_header = "[Team] $header"
+    if clean_text.starts_with(team_header) {
+        return true
+    }
+    if clean_text.contains("${ctx.actor_name}$clean_suffix: ") && !clean_prefix.is_empty() && clean_text.contains(clean_prefix.trim()) {
+        return true
+    }
+    false
+}
+
+/// Pure, deterministic event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1u64
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD
+        || ctx.event_kind == xb_api.HOT_EVENT_RELOAD
+        || ctx.event_kind == xb_api.HOT_EVENT_UNLOAD
+    {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+        if !ctx.actor_name.is_empty() {
+            let key = kv_key_for_player(ctx.actor_name)
+            if ctx.kv.lookup(key) is .Some(saved_code) && !saved_code.is_empty() {
+                ctx.emit_set_chat_color(ctx.actor_name, saved_code)
+            }
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_CHAT_FORMAT {
+        if !ctx.actor_name.is_empty() {
+            let key = kv_key_for_player(ctx.actor_name)
+            if ctx.kv.lookup(key) is .Some(saved_code) && is_rainbow_code(saved_code) {
+                if !is_already_formatted_chat(ctx) {
+                    let colored = apply_rainbow(ctx.text_arg, rainbow_modifiers(saved_code))
+                    let formatted = "${ctx.meta_prefix}${ctx.actor_name}${ctx.meta_suffix}: $colored"
+                    ctx.reply_text = xb_api.own_str(formatted)
+                }
+            }
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

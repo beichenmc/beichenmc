@@ -1,0 +1,664 @@
+/// Synthetic MemFs unit tests and env-gated MC 26.4 live validation for `xb_synced_reg`.
+namespace xb_synced_reg
+
+priv fn decode_varint_str(buf: [u8], at: u64) -> (str, u64) fails { xb_compat.VarIntError } {
+    let len_d = xb_compat.decode_varint(buf, at)?
+    let n = len_d.value.to_u64()
+    let end = len_d.next + n
+    assert end <= buf.len()
+    let s = try {
+        std.text.from_utf8_slice(buf[len_d.next..end])?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            ""
+        },
+    }
+    (s, end)
+}
+
+priv fn synthetic_synced_json() -> str {
+    """
+    {
+      "registries": [
+        {
+          "name": "minecraft:dimension_type",
+          "entries": [
+            {"name": "minecraft:overworld", "data": "{has_skylight:1b,height:384,min_y:-64}"},
+            {"name": "minecraft:the_nether", "data": ""}
+          ]
+        },
+        {
+          "name": "minecraft:worldgen/biome",
+          "entries": [
+            {"name": "minecraft:desert", "data": "{temperature:2.0f,has_precipitation:0b}"},
+            {"name": "minecraft:plains", "data": null}
+          ]
+        },
+        {
+          "name": "minecraft:block_transformer",
+          "entries": [
+            {"name": "minecraft:axe", "data": "[{kind:\\"strip\\"}]"}
+          ]
+        }
+      ]
+    }
+    """
+}
+
+test "parse, lookup, and pre-encoded NBT validation on synthetic fixture" {
+    let sr = SyncedRegistries.parse(synthetic_synced_json())?
+    assert sr.registry_count() == 3
+    assert sr.total_entry_count() == 5
+
+    assert sr.find_registry("minecraft:dimension_type") == .Some(0)
+    assert sr.find_registry("worldgen/biome") == .Some(1)
+    assert sr.find_registry("minecraft:missing").is_none()
+
+    assert sr.entry_index("minecraft:dimension_type", "minecraft:overworld") == .Some(0u32)
+    assert sr.entry_index("dimension_type", "the_nether") == .Some(1u32)
+    assert sr.entry_index("worldgen/biome", "plains") == .Some(1u32)
+    assert sr.entry_index("minecraft:worldgen/biome", "missing").is_none()
+
+    // Compound entry validates with both validate_network and validate_network_tag.
+    let .Some(ov_nbt) = sr.registries[0].entries[0].nbt_bytes else {
+        assert false
+        return
+    }
+    let ov_consumed = xb_nbt.validate_network(ov_nbt.view_of())?
+    assert ov_consumed == ov_nbt.len()
+    let ov_tag_consumed = xb_nbt.validate_network_tag(ov_nbt.view_of(), 0u64, xb_nbt.MAX_DEPTH)?
+    assert ov_tag_consumed == ov_nbt.len()
+    let ov_decoded = xb_nbt.decode_network(ov_nbt.view_of())?
+    assert ov_decoded.get_int("height") == .Some(384i32)
+    assert ov_decoded.get_int("min_y") == .Some(-64i32)
+    assert ov_decoded.get_bool("has_skylight") == .Some(true)
+
+    // Empty and null data omit NBT payload.
+    assert sr.registries[0].entries[1].nbt_bytes.is_none()
+    assert sr.registries[1].entries[1].nbt_bytes.is_none()
+
+    // List-rooted entry (used by block_transformer / dispense_behavior in 26.4) validates cleanly.
+    let .Some(bt_nbt) = sr.registries[2].entries[0].nbt_bytes else {
+        assert false
+        return
+    }
+    assert bt_nbt[0] == xb_nbt.TAG_LIST
+    let bt_consumed = xb_nbt.validate_network_tag(bt_nbt.view_of(), 0u64, xb_nbt.MAX_DEPTH)?
+    assert bt_consumed == bt_nbt.len()
+}
+
+test "load from MemFs and error handling" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mem_vd/data")?
+        std.sys.write_text("/mem_vd/data/synced_registries.json", synthetic_synced_json())?
+
+        let sr = SyncedRegistries.load("/mem_vd")?
+        assert sr.registry_count() == 3
+        assert sr.total_entry_count() == 5
+        assert sr.entry_index("minecraft:worldgen/biome", "minecraft:plains") == .Some(1u32)
+
+        let missing = try {
+            let _ = SyncedRegistries.load("/no_such_dir")?
+            false
+        } catch {
+            SyncedError.Io { .. } => true,
+            SyncedError.Malformed { .. } => false,
+            SyncedError.MissingField { .. } => false,
+            SyncedError.SnbtParse { .. } => false,
+            SyncedError.NbtEncode { .. } => false,
+        }
+        assert missing
+
+        let bad_json = try {
+            let _ = SyncedRegistries.parse("{broken")?
+            false
+        } catch {
+            SyncedError.Malformed { .. } => true,
+            SyncedError.Io { .. } => false,
+            SyncedError.MissingField { .. } => false,
+            SyncedError.SnbtParse { .. } => false,
+            SyncedError.NbtEncode { .. } => false,
+        }
+        assert bad_json
+
+        let missing_root = try {
+            let _ = SyncedRegistries.parse("{}")?
+            false
+        } catch {
+            SyncedError.MissingField { .. } => true,
+            SyncedError.Io { .. } => false,
+            SyncedError.Malformed { .. } => false,
+            SyncedError.SnbtParse { .. } => false,
+            SyncedError.NbtEncode { .. } => false,
+        }
+        assert missing_root
+
+        let bad_snbt = try {
+            let _ = SyncedRegistries.parse(
+                """
+                {"registries":[{"name":"minecraft:test","entries":[{"name":"minecraft:a","data":"{unterminated"}]}]}
+                """,
+            )?
+            false
+        } catch {
+            SyncedError.SnbtParse { .. } => true,
+            SyncedError.Io { .. } => false,
+            SyncedError.Malformed { .. } => false,
+            SyncedError.MissingField { .. } => false,
+            SyncedError.NbtEncode { .. } => false,
+        }
+        assert bad_snbt
+    }
+}
+
+test "encode_registry_data_body with include_nbt true and false" {
+    let sr = SyncedRegistries.parse(synthetic_synced_json())?
+
+    // Full payload (include_nbt = true)
+    let full = std.bytes.Bytes.new()
+    encode_registry_data_body(sr.registries[0], true, mut full)
+    let buf = full.view_of()
+
+    let (reg_id, p1) = decode_varint_str(buf, 0)?
+    assert reg_id == "minecraft:dimension_type"
+    let cnt_d = xb_compat.decode_varint(buf, p1)?
+    assert cnt_d.value == 2u32
+
+    let (e0_id, p2) = decode_varint_str(buf, cnt_d.next)?
+    assert e0_id == "minecraft:overworld"
+    assert buf[p2] == 1u8
+    let e0_nbt_len = xb_nbt.validate_network_tag(buf, p2 + 1, xb_nbt.MAX_DEPTH)?
+    let p3 = p2 + 1 + e0_nbt_len
+
+    let (e1_id, p4) = decode_varint_str(buf, p3)?
+    assert e1_id == "minecraft:the_nether"
+    assert buf[p4] == 0u8
+    assert p4 + 1 == buf.len()
+
+    // Known-packs optimization (include_nbt = false)
+    let slim = std.bytes.Bytes.new()
+    encode_registry_data_body(sr.registries[0], false, mut slim)
+    let sbuf = slim.view_of()
+    assert sbuf.len() < buf.len()
+
+    let (sreg_id, sp1) = decode_varint_str(sbuf, 0)?
+    assert sreg_id == "minecraft:dimension_type"
+    let scnt = xb_compat.decode_varint(sbuf, sp1)?
+    assert scnt.value == 2u32
+
+    let (se0, sp2) = decode_varint_str(sbuf, scnt.next)?
+    assert se0 == "minecraft:overworld"
+    assert sbuf[sp2] == 0u8
+
+    let (se1, sp3) = decode_varint_str(sbuf, sp2 + 1)?
+    assert se1 == "minecraft:the_nether"
+    assert sbuf[sp3] == 0u8
+    assert sp3 + 1 == sbuf.len()
+}
+
+test "encode_update_tags_body round-trip" {
+    let tags_json = """
+    {"minecraft:block":{"minecraft:mineable/pickaxe":[1,2,3],"minecraft:empty":[]},"minecraft:item":{"minecraft:swords":[10]}}
+    """
+    let raw = std.bytes.of_str(tags_json)
+    let tags = xb_data.TagRegistry.parse(raw.view_of(), "<mem>")?
+
+    let out = std.bytes.Bytes.new()
+    encode_update_tags_body(tags, mut out)
+    let buf = out.view_of()
+
+    let rcnt = xb_compat.decode_varint(buf, 0)?
+    assert rcnt.value == 2u32
+    let p = rcnt.next
+
+    let (r0, p1) = decode_varint_str(buf, p)?
+    assert r0 == "minecraft:block"
+    let tcnt0 = xb_compat.decode_varint(buf, p1)?
+    assert tcnt0.value == 2u32
+    let (t0, p2) = decode_varint_str(buf, tcnt0.next)?
+    assert t0 == "minecraft:mineable/pickaxe"
+    let icnt0 = xb_compat.decode_varint(buf, p2)?
+    assert icnt0.value == 3u32
+    let id0 = xb_compat.decode_varint(buf, icnt0.next)?
+    let id1 = xb_compat.decode_varint(buf, id0.next)?
+    let id2 = xb_compat.decode_varint(buf, id1.next)?
+    assert id0.value == 1u32
+    assert id1.value == 2u32
+    assert id2.value == 3u32
+
+    let (t1, p3) = decode_varint_str(buf, id2.next)?
+    assert t1 == "minecraft:empty"
+    let icnt1 = xb_compat.decode_varint(buf, p3)?
+    assert icnt1.value == 0u32
+
+    let (r1, p4) = decode_varint_str(buf, icnt1.next)?
+    assert r1 == "minecraft:item"
+    let tcnt1 = xb_compat.decode_varint(buf, p4)?
+    assert tcnt1.value == 1u32
+    let (t2, p5) = decode_varint_str(buf, tcnt1.next)?
+    assert t2 == "minecraft:swords"
+    let icnt2 = xb_compat.decode_varint(buf, p5)?
+    assert icnt2.value == 1u32
+    let id3 = xb_compat.decode_varint(buf, icnt2.next)?
+    assert id3.value == 10u32
+    assert id3.next == buf.len()
+}
+
+test "minimal_overworld_fallback produces valid MC 26.4 network NBT" {
+    let fb = SyncedRegistries.minimal_overworld_fallback()
+    assert fb.registry_count() == 6
+    assert fb.total_entry_count() == 10
+    assert fb.entry_index("minecraft:dimension_type", "minecraft:overworld") == .Some(0u32)
+    assert fb.entry_index("minecraft:dimension_type", "minecraft:the_nether") == .Some(1u32)
+    assert fb.entry_index("minecraft:dimension_type", "minecraft:the_end") == .Some(2u32)
+    assert fb.entry_index("minecraft:worldgen/biome", "minecraft:plains") == .Some(0u32)
+    assert fb.entry_index("minecraft:worldgen/biome", "minecraft:nether_wastes") == .Some(1u32)
+    assert fb.entry_index("minecraft:worldgen/biome", "minecraft:the_end") == .Some(2u32)
+    assert fb.entry_index("minecraft:damage_type", "minecraft:generic") == .Some(0u32)
+    assert fb.entry_index("minecraft:chat_type", "minecraft:chat") == .Some(0u32)
+    assert fb.entry_index("minecraft:world_clock", "minecraft:overworld") == .Some(0u32)
+    assert fb.entry_index("minecraft:timeline", "minecraft:day") == .Some(0u32)
+
+    for i in 0..fb.registries.len() {
+        let reg = fb.registries.get_view(i)
+        let .Some(r) = reg else { continue }
+        for j in 0..r.entries.len() {
+            let .Some(e) = r.entries.get_view(j) else { continue }
+            let .Some(nbt) = e.nbt_bytes else {
+                assert false
+                return
+            }
+            let consumed = xb_nbt.validate_network(nbt.view_of())?
+            assert consumed == nbt.len()
+        }
+        let body = std.bytes.Bytes.new()
+        encode_registry_data_body(r, true, mut body)
+        assert body.len() > 0
+    }
+}
+
+test "live vanilla 26.4 synced_registries validation (env-gated)" {
+    provide { std.sys.Host } {
+        let env_root = std.sys.Env.var("XBEICHEN_VANILLA_DATA")
+        let .Some(root) = env_root else {
+            assert env_root.is_none()
+            return
+        }
+
+        let t0 = std.sys.Clock.now()
+        let sr = SyncedRegistries.load(root)?
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
+
+        assert sr.registry_count() == 34
+        assert sr.total_entry_count() == 601
+
+        assert sr.entry_index("minecraft:dimension_type", "minecraft:overworld").is_some()
+        assert sr.entry_index("minecraft:worldgen/biome", "minecraft:plains").is_some()
+        assert sr.entry_index("minecraft:chat_type", "minecraft:chat").is_some()
+        assert sr.entry_index("minecraft:damage_type", "minecraft:arrow").is_some()
+
+        let validated_entries: u64 = 0
+        let compound_entries: u64 = 0
+        let list_entries: u64 = 0
+        let total_wire_bytes: u64 = 0
+        let body = std.bytes.Bytes.new()
+
+        for i in 0..sr.registries.len() {
+            let .Some(reg) = sr.registries.get_view(i) else { continue }
+            body.clear()
+            encode_registry_data_body(reg, true, mut body)
+            total_wire_bytes += body.len()
+
+            for j in 0..reg.entries.len() {
+                let .Some(entry) = reg.entries.get_view(j) else { continue }
+                let .Some(nbt) = entry.nbt_bytes else {
+                    assert false
+                    return
+                }
+                let consumed = xb_nbt.validate_network_tag(nbt.view_of(), 0u64, xb_nbt.MAX_DEPTH)?
+                assert consumed == nbt.len()
+                if nbt[0] == xb_nbt.TAG_COMPOUND {
+                    let c_consumed = xb_nbt.validate_network(nbt.view_of())?
+                    assert c_consumed == nbt.len()
+                    compound_entries += 1
+                } else if nbt[0] == xb_nbt.TAG_LIST {
+                    list_entries += 1
+                }
+                validated_entries += 1
+            }
+        }
+
+        assert validated_entries == 601
+        assert compound_entries == 570
+        assert list_entries == 31
+        assert total_wire_bytes > 0
+
+        let _ = std.sys.Stdio.eprintln(
+            "live synced_registries: regs=${sr.registry_count()} entries=$validated_entries (compound=$compound_entries list=$list_entries) wire_bytes=$total_wire_bytes load_ms=$elapsed_ms",
+        )
+    }
+}
+
+priv fn is_malformed_err(err: SyncedError) -> bool {
+    match err {
+        SyncedError.Malformed { .. } => true,
+        SyncedError.Io { .. } => false,
+        SyncedError.MissingField { .. } => false,
+        SyncedError.SnbtParse { .. } => false,
+        SyncedError.NbtEncode { .. } => false,
+    }
+}
+
+priv fn is_snbt_err(err: SyncedError) -> bool {
+    match err {
+        SyncedError.SnbtParse { .. } => true,
+        SyncedError.Io { .. } => false,
+        SyncedError.Malformed { .. } => false,
+        SyncedError.MissingField { .. } => false,
+        SyncedError.NbtEncode { .. } => false,
+    }
+}
+
+priv fn is_nbt_err(err: SyncedError) -> bool {
+    match err {
+        SyncedError.NbtEncode { .. } => true,
+        SyncedError.Io { .. } => false,
+        SyncedError.Malformed { .. } => false,
+        SyncedError.MissingField { .. } => false,
+        SyncedError.SnbtParse { .. } => false,
+    }
+}
+
+test "helpers: is_vanilla_entry_id and normalize_registry_id" {
+    assert is_vanilla_entry_id("minecraft:plains")
+    assert is_vanilla_entry_id("minecraft:worldgen/biome")
+    assert is_vanilla_entry_id("plains")
+    assert !is_vanilla_entry_id("example:crimson_forest")
+    assert !is_vanilla_entry_id("mymod:frostbite")
+
+    assert normalize_registry_id("enchantment") == "minecraft:enchantment"
+    assert normalize_registry_id("worldgen/biome") == "minecraft:worldgen/biome"
+    assert normalize_registry_id("minecraft:damage_type") == "minecraft:damage_type"
+    assert normalize_registry_id("example:custom_reg") == "example:custom_reg"
+}
+
+test "merge 5 mod registries into minimal_overworld_fallback" {
+    let sr = SyncedRegistries.minimal_overworld_fallback()
+    assert sr.registry_count() == 6
+    assert sr.mod_entry_count() == 0
+    assert sr.list_mod_entries().len() == 0
+
+    // Existing vanilla registries keep their indices.
+    let biome_idx = sr.register_mod_biome(
+        "example:amber_meadow",
+        """
+        {attributes:{"minecraft:visual/sky_color":"#ffaa55"},downfall:0.3f,effects:{water_color:"#2299aa"},has_precipitation:1b,temperature:0.9f}
+        """,
+    )?
+    assert biome_idx == 3u32
+    assert sr.entry_index(REG_BIOME, "minecraft:plains") == .Some(0u32)
+    assert sr.entry_index(REG_BIOME, "minecraft:nether_wastes") == .Some(1u32)
+    assert sr.entry_index(REG_BIOME, "minecraft:the_end") == .Some(2u32)
+    assert sr.entry_index(REG_BIOME, "example:amber_meadow") == .Some(3u32)
+    assert sr.has_entry("worldgen/biome", "example:amber_meadow")
+    assert !sr.has_entry("worldgen/biome", "example:missing")
+
+    let dmg_idx = sr.register_mod_damage_type(
+        "example:void_burn",
+        """
+        {exhaustion:0.1f,message_id:"void_burn",scaling:"always"}
+        """,
+    )?
+    assert dmg_idx == 1u32
+    assert sr.entry_index(REG_DAMAGE_TYPE, "minecraft:generic") == .Some(0u32)
+
+    // Missing registries are created automatically.
+    let ench_idx = sr.register_mod_enchantment(
+        "example:ember_touch",
+        """
+        {anvil_cost:4,description:"Ember Touch",max_cost:{base:25,per_level_above_first:10},max_level:3,min_cost:{base:5,per_level_above_first:8},slots:["mainhand"],supported_items:"#minecraft:swords",weight:2}
+        """,
+    )?
+    assert ench_idx == 0u32
+
+    let song_idx = sr.register_mod_jukebox_song(
+        "example:starlight",
+        """
+        {comparator_output:15,description:"Starlight",length_in_seconds:120.0f,sound_event:"minecraft:music_disc.pigstep"}
+        """,
+    )?
+    assert song_idx == 0u32
+
+    let paint_idx = sr.register_mod_painting(
+        "example:beichen_banner",
+        """
+        {asset_id:"example:beichen_banner",height:2,width:2}
+        """,
+    )?
+    assert paint_idx == 0u32
+
+    assert sr.registry_count() == 9
+    assert sr.total_entry_count() == 15
+    assert sr.mod_entry_count() == 5
+
+    let listed = sr.list_mod_entries()
+    assert listed.len() == 5
+    let (r0, e0, i0) = listed[0]
+    assert r0 == REG_BIOME && e0 == "example:amber_meadow" && i0 == 3u32
+    let (r1, e1, i1) = listed[1]
+    assert r1 == REG_DAMAGE_TYPE && e1 == "example:void_burn" && i1 == 1u32
+    let (r2, e2, i2) = listed[2]
+    assert r2 == REG_ENCHANTMENT && e2 == "example:ember_touch" && i2 == 0u32
+    let (r3, e3, i3) = listed[3]
+    assert r3 == REG_JUKEBOX_SONG && e3 == "example:starlight" && i3 == 0u32
+    let (r4, e4, i4) = listed[4]
+    assert r4 == REG_PAINTING_VARIANT && e4 == "example:beichen_banner" && i4 == 0u32
+
+    // Every newly merged entry holds valid rootless network NBT.
+    for k in 0..listed.len() {
+        let (reg_id, entry_id, idx) = listed[k]
+        let .Some(ridx) = sr.find_registry(reg_id) else {
+            assert false
+            return
+        }
+        let .Some(nbt) = sr.registries[ridx].entries[idx.to_u64()].nbt_bytes else {
+            assert false
+            return
+        }
+        let consumed = xb_nbt.validate_network_tag(nbt.view_of(), 0u64, xb_nbt.MAX_DEPTH)?
+        assert consumed == nbt.len()
+        assert sr.has_entry(reg_id, entry_id)
+    }
+}
+
+test "merge into parsed vanilla fixture preserves vanilla indices and idempotent re-upsert" {
+    let sr = SyncedRegistries.parse(synthetic_synced_json())?
+    let vanilla_desert = sr.entry_index("minecraft:worldgen/biome", "minecraft:desert")
+    let vanilla_plains = sr.entry_index("minecraft:worldgen/biome", "minecraft:plains")
+    assert vanilla_desert == .Some(0u32)
+    assert vanilla_plains == .Some(1u32)
+
+    let first_idx = sr.upsert_entry_snbt(
+        "worldgen/biome",
+        "example:frost_steppe",
+        "{temperature:0.1f,has_precipitation:1b}",
+    )?
+    assert first_idx == 2u32
+    assert sr.entry_index(REG_BIOME, "minecraft:desert") == .Some(0u32)
+    assert sr.entry_index(REG_BIOME, "minecraft:plains") == .Some(1u32)
+    assert sr.entry_index(REG_BIOME, "example:frost_steppe") == .Some(2u32)
+
+    // Re-upsert updates NBT in place and preserves wire index 2.
+    let second_idx = sr.upsert_entry_snbt(
+        REG_BIOME,
+        "example:frost_steppe",
+        "{temperature:-0.5f,has_precipitation:1b}",
+    )?
+    assert second_idx == 2u32
+    assert sr.mod_entry_count() == 1
+    assert sr.total_entry_count() == 6
+
+    let .Some(ridx) = sr.find_registry(REG_BIOME) else {
+        assert false
+        return
+    }
+    let .Some(updated_nbt) = sr.registries[ridx].entries[2].nbt_bytes else {
+        assert false
+        return
+    }
+    let decoded = xb_nbt.decode_network(updated_nbt.view_of())?
+    assert decoded.get_float("temperature") == .Some(-0.5f32)
+    assert decoded.get_bool("has_precipitation") == .Some(true)
+
+    // Upsert all remaining helper registries too.
+    assert sr.register_mod_enchantment("example:keen", "{max_level:5}")? == 0u32
+    assert sr.register_mod_damage_type("example:arc", "{exhaustion:0.0f,message_id:\"arc\",scaling:\"never\"}")? == 0u32
+    assert sr.register_mod_jukebox_song("example:dawn", "{comparator_output:1,length_in_seconds:60.0f}")? == 0u32
+    assert sr.register_mod_painting("example:lotus", "{asset_id:\"example:lotus\",height:1,width:1}")? == 0u32
+    assert sr.mod_entry_count() == 5
+}
+
+test "known-pack encode_registry_data_body omits vanilla NBT but keeps mod NBT" {
+    let sr = SyncedRegistries.parse(synthetic_synced_json())?
+    let _ = sr.register_mod_biome(
+        "example:crystal_basin",
+        "{temperature:0.7f,has_precipitation:1b}",
+    )?
+    let .Some(ridx) = sr.find_registry(REG_BIOME) else {
+        assert false
+        return
+    }
+    let .Some(biome_reg) = sr.registries.get_view(ridx) else {
+        assert false
+        return
+    }
+
+    // Known-pack mode: include_nbt = false.
+    let slim = std.bytes.Bytes.new()
+    encode_registry_data_body(biome_reg, false, mut slim)
+    let buf = slim.view_of()
+
+    let (reg_id, p1) = decode_varint_str(buf, 0)?
+    assert reg_id == REG_BIOME
+    let cnt = xb_compat.decode_varint(buf, p1)?
+    assert cnt.value == 3u32
+
+    // Entry 0: minecraft:desert -> omitted (false)
+    let (e0, p2) = decode_varint_str(buf, cnt.next)?
+    assert e0 == "minecraft:desert"
+    assert buf[p2] == 0u8
+
+    // Entry 1: minecraft:plains -> omitted (false)
+    let (e1, p3) = decode_varint_str(buf, p2 + 1)?
+    assert e1 == "minecraft:plains"
+    assert buf[p3] == 0u8
+
+    // Entry 2: example:crystal_basin -> INCLUDED (true) with valid network NBT
+    let (e2, p4) = decode_varint_str(buf, p3 + 1)?
+    assert e2 == "example:crystal_basin"
+    assert buf[p4] == 1u8
+    let nbt_len = xb_nbt.validate_network_tag(buf, p4 + 1, xb_nbt.MAX_DEPTH)?
+    assert p4 + 1 + nbt_len == buf.len()
+
+    let decoded = xb_nbt.decode_network(buf[(p4 + 1)..buf.len()])?
+    assert decoded.get_float("temperature") == .Some(0.7f32)
+    assert decoded.get_bool("has_precipitation") == .Some(true)
+}
+
+test "upsert error handling: invalid entry_id, SNBT, and raw NBT" {
+    let sr = SyncedRegistries.minimal_overworld_fallback()
+
+    let bad_empty = try {
+        let _ = sr.upsert_entry_snbt(REG_BIOME, "", "{}")?
+        false
+    } catch {
+        err => is_malformed_err(err),
+    }
+    assert bad_empty
+
+    let bad_bare = try {
+        let _ = sr.upsert_entry_snbt(REG_BIOME, "no_namespace", "{}")?
+        false
+    } catch {
+        err => is_malformed_err(err),
+    }
+    assert bad_bare
+
+    let bad_empty_ns = try {
+        let _ = sr.upsert_entry_snbt(REG_BIOME, ":path", "{}")?
+        false
+    } catch {
+        err => is_malformed_err(err),
+    }
+    assert bad_empty_ns
+
+    let bad_empty_path = try {
+        let _ = sr.upsert_entry_snbt(REG_BIOME, "example:", "{}")?
+        false
+    } catch {
+        err => is_malformed_err(err),
+    }
+    assert bad_empty_path
+
+    let bad_two_colons = try {
+        let _ = sr.upsert_entry_snbt(REG_BIOME, "example:a:b", "{}")?
+        false
+    } catch {
+        err => is_malformed_err(err),
+    }
+    assert bad_two_colons
+
+    let bad_upper = try {
+        let _ = sr.upsert_entry_snbt(REG_BIOME, "Example:biome", "{}")?
+        false
+    } catch {
+        err => is_malformed_err(err),
+    }
+    assert bad_upper
+
+    let bad_snbt = try {
+        let _ = sr.register_mod_enchantment("example:broken", "{unterminated")?
+        false
+    } catch {
+        err => is_snbt_err(err),
+    }
+    assert bad_snbt
+
+    let empty_raw: Vec<u8> = []
+    let bad_empty_nbt = try {
+        let _ = sr.upsert_entry_nbt(REG_BIOME, "example:empty_nbt", .Some(move empty_raw))?
+        false
+    } catch {
+        err => is_nbt_err(err),
+    }
+    assert bad_empty_nbt
+
+    // Corrupt tag + trailing bytes rejected.
+    let valid_tag = xb_nbt.parse_snbt("{x:1}")?
+    let buf = std.bytes.Bytes.new()
+    xb_nbt.encode_network_tag(valid_tag, mut buf)?
+    buf.push_byte(0u8)
+    let trailing_nbt = std.bytes.Bytes.into_vec(move buf)
+    let bad_trailing = try {
+        let _ = sr.upsert_entry_nbt(REG_BIOME, "example:trailing", .Some(move trailing_nbt))?
+        false
+    } catch {
+        err => is_nbt_err(err),
+    }
+    assert bad_trailing
+
+    // Valid raw NBT upsert succeeds, and .None is accepted.
+    let ok_tag = xb_nbt.parse_snbt("{ok:1b}")?
+    let ok_buf = std.bytes.Bytes.new()
+    xb_nbt.encode_network_tag(ok_tag, mut ok_buf)?
+    let ok_nbt = std.bytes.Bytes.into_vec(move ok_buf)
+    let ok_idx = sr.upsert_entry_nbt(REG_BIOME, "example:raw_ok", .Some(move ok_nbt))?
+    assert ok_idx == 3u32
+    let none_idx = sr.upsert_entry_nbt(REG_BIOME, "example:raw_none", .None)?
+    assert none_idx == 4u32
+
+    // Failed operations did not leave stray registries behind.
+    assert sr.find_registry(REG_ENCHANTMENT).is_none()
+    assert sr.mod_entry_count() == 2
+}

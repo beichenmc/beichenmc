@@ -1,0 +1,777 @@
+/// Hot-restart worker trigger, handoff execution, fail-closed rollback,
+/// resident supervisor (`--supervised`), and standby worker (`--hot-standby`).
+namespace xb_server
+
+const HOT_SUB_POLL_NS: u64 = 5_000_000u64
+const HOT_TAKEOVER_TIMEOUT_MS: i32 = 10_000i32
+/// Ticks the replacement process may take to load its data.
+const HOT_WARMUP_TICKS: u64 = 1200
+const HOT_RCON_REBIND_ATTEMPTS: u64 = 150u64
+const HOT_RCON_REBIND_SLEEP_MS: i32 = 20i32
+
+// Old-worker trigger, handoff execution and fail-closed rollback
+// ---------------------------------------------------------------------------
+
+/// RCON `hotrestart` and SIGUSR2 both set this process-wide trigger flag.
+pub fn request_hot_restart() needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys } {
+    xb_hot_restart.request_restart()
+}
+
+/// Installs worker signal handlers and publishes this worker pid for the
+/// resident supervisor's handoff tracking.
+pub fn hot_restart_worker_ready(mut srv: ServerState) needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs } {
+    xb_hot_restart.install_worker_signals()
+    write_pid_file(srv.config.work_dir, xb_hot_restart.current_pid())
+}
+
+/// Polls signal flags at a tick boundary. Returns true when a hot restart was
+/// requested; sets `srv.should_stop` on SIGTERM/SIGINT.
+/// Called once per tick. A restart request starts the replacement process, which loads its data
+/// while this server keeps running. Returns true once it is ready to take over.
+pub fn hot_restart_poll(mut srv: ServerState) -> bool needs { std.sys.Stdio, xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys } {
+    if xb_hot_restart.take_stop_flag() {
+        srv.should_stop = true
+    }
+    let requested = xb_hot_restart.take_restart_flag()
+    if srv.hot_standby is .Some((sock, pid, give_up)) {
+        if srv.should_stop {
+            abort_standby(sock, pid)
+            srv.hot_standby = .None
+            return false
+        }
+        if xb_hot_restart.wait_readable(sock, 0i32) > 0 {
+            if recv_msg_res(sock, 0u64) is .Ok(.Some(m)) {
+                if m.msg is .Hello { .. } {
+                    return true
+                }
+            }
+            hot_restart_give_up(mut srv, "standby_crashed")
+        } else if srv.tick > give_up {
+            hot_restart_give_up(mut srv, "timeout")
+        }
+        return false
+    }
+    if requested && !srv.should_stop {
+        write_out_str("HOT_RESTART_BEGIN\n")
+        let pair_res: Result<xb_hot_restart.SocketPair, xb_hot_restart.HotRestartError> = try {
+            .Ok(xb_hot_restart.create_socketpair()?)
+        } catch {
+            e => .Err(e),
+        }
+        let .Ok(pair) = pair_res else {
+            srv.log_line("Hot restart aborted: socketpair failed")
+            write_out_str("HOT_RESTART_ABORTED socketpair_failed\n")
+            return false
+        }
+        let child_pid = xb_hot_restart.spawn_worker(pair.b, false)
+        xb_hot_restart.close_fd(pair.b)
+        if child_pid <= 0 {
+            xb_hot_restart.close_fd(pair.a)
+            srv.log_line("Hot restart aborted: standby spawn failed ($child_pid)")
+            write_out_str("HOT_RESTART_ABORTED spawn_failed\n")
+            return false
+        }
+        srv.hot_standby = .Some((pair.a, child_pid, srv.tick + HOT_WARMUP_TICKS))
+    }
+    false
+}
+
+/// Drops the replacement process; this server carries on.
+priv fn hot_restart_give_up(mut srv: ServerState, reason: str) needs { std.sys.Stdio, xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys } {
+    if srv.hot_standby is .Some((sock, pid, _)) {
+        abort_standby(sock, pid)
+        srv.hot_standby = .None
+        srv.log_line("Hot restart aborted: $reason")
+        write_out_str("HOT_RESTART_ABORTED $reason\n")
+    }
+}
+
+priv fn pid_file_path(work_dir: str) -> str {
+    "${work_dir}/hot_restart.pid"
+}
+
+priv fn reject_file_path(work_dir: str) -> str {
+    "${work_dir}/hot_restart_reject"
+}
+
+priv fn write_pid_file(work_dir: str, pid: i32) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.write_text(pid_file_path(work_dir), "$pid")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn read_pid_file(work_dir: str) -> i32 needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(pid_file_path(work_dir))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else {
+        return 0
+    }
+    let parsed: Option<i64> = try {
+        .Some(std.num.parse_i64(text.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => if v > 0i64 && v <= 2_147_483_647i64 { v.to_i32() } else { 0 },
+        .None => 0,
+    }
+}
+
+priv fn send_msg_ok(sock: i32, msg: xb_hot_restart.HandoffMsg, fds: [i32]) -> bool needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys } {
+    try {
+        xb_hot_restart.send_msg(sock, msg, fds)?
+        true
+    } catch {
+        xb_hot_restart.HotRestartError.Syscall(_)
+        | xb_hot_restart.HotRestartError.FrameTooLarge
+        | xb_hot_restart.HotRestartError.TooManyFds
+        | xb_hot_restart.HotRestartError.Truncated
+        | xb_hot_restart.HotRestartError.Closed
+        | xb_hot_restart.HotRestartError.BadMagic
+        | xb_hot_restart.HotRestartError.UnsupportedVersion(_)
+        | xb_hot_restart.HotRestartError.BadMessage(_)
+        | xb_hot_restart.HotRestartError.BadUtf8
+        | xb_hot_restart.HotRestartError.CrcMismatch(_)
+        | xb_hot_restart.HotRestartError.InvalidSnapshot
+        | xb_hot_restart.HotRestartError.InvalidLength
+        | xb_hot_restart.HotRestartError.BufferTooLarge => false,
+    }
+}
+
+priv fn recv_msg_res(
+    sock: i32,
+    max_fds: u64,
+) -> Result<Option<xb_hot_restart.ReceivedMsg>, xb_hot_restart.HotRestartError> needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys } {
+    try {
+        .Ok(xb_hot_restart.recv_msg(sock, max_fds)?)
+    } catch {
+        e => .Err(e),
+    }
+}
+
+priv fn abort_standby(sock: i32, child_pid: i32) needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys } {
+    xb_hot_restart.close_fd(sock)
+    let _ = xb_hot_restart.kill_pid(child_pid, xb_hot_restart.SIGKILL)
+    let _ = xb_hot_restart.reap_pid(child_pid)
+}
+
+priv fn send_fd_batch(sock: i32, ids: [u64], fds: [i32]) -> bool needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys } {
+    let owned: Vec<u64> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        owned.push(ids[i])
+    }
+    send_msg_ok(sock, xb_hot_restart.HandoffMsg.ClientFdBatch { conn_ids: move owned }, fds)
+}
+
+priv fn send_handoff_frames(
+    sock: i32,
+    srv: ServerState,
+    handoff: xb_net.ReactorHandoff,
+    blob: [u8],
+) -> bool needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys } {
+    if !send_msg_ok(sock, xb_hot_restart.HandoffMsg.Hello {
+        protocol_version: xb_proto.PROTOCOL_VERSION,
+        generation: 0u64,
+        freeze_start_unix_ms: 0u64,
+    }, []) {
+        return false
+    }
+    let lfds: Vec<i32> = Vec.with_capacity(1)
+    lfds.push(handoff.listener_fd)
+    if !send_msg_ok(sock, xb_hot_restart.HandoffMsg.ListenerFds {
+        has_game: true,
+        has_rcon: false,
+    }, lfds.view_of()) {
+        return false
+    }
+    let fd_res: Result<i32, xb_hot_restart.HotRestartError> = try {
+        .Ok(xb_hot_restart.write_snapshot_fd(blob)?)
+    } catch {
+        e => .Err(e),
+    }
+    let .Ok(memfd) = fd_res else {
+        return false
+    }
+    let crc = std.hash.crc32(blob)
+    let sfds: Vec<i32> = Vec.with_capacity(1)
+    sfds.push(memfd)
+    let snap_ok = send_msg_ok(sock, xb_hot_restart.HandoffMsg.SnapshotBlob {
+        uncompressed_len: blob.len(),
+        crc32: crc,
+    }, sfds.view_of())
+    xb_hot_restart.close_fd(memfd)
+    if !snap_ok {
+        return false
+    }
+    let batch_ids: Vec<u64> = Vec.with_capacity(xb_hot_restart.MAX_FDS_PER_BATCH)
+    let batch_fds: Vec<i32> = Vec.with_capacity(xb_hot_restart.MAX_FDS_PER_BATCH)
+    let play_ids = srv.play_conns.items_view()
+    for i in 0..play_ids.len() {
+        let cid = play_ids[i]
+        let .Some(fd) = find_handoff_conn(handoff, cid) else {
+            return false
+        }
+        batch_ids.push(cid)
+        batch_fds.push(fd)
+        if batch_ids.len() >= xb_hot_restart.MAX_FDS_PER_BATCH {
+            if !send_fd_batch(sock, batch_ids.view_of(), batch_fds.view_of()) {
+                return false
+            }
+            batch_ids.clear()
+            batch_fds.clear()
+        }
+    }
+    if batch_ids.len() > 0 {
+        if !send_fd_batch(sock, batch_ids.view_of(), batch_fds.view_of()) {
+            return false
+        }
+    }
+    send_msg_ok(sock, xb_hot_restart.HandoffMsg.EndOfTransfer {
+        total_clients: play_ids.len(),
+    }, [])
+}
+
+/// Runs at a tick boundary once the replacement process has loaded its data: saves, hands over the
+/// state and the sockets, and exits 0 on its confirmation. On a refusal, timeout or crash it returns
+/// and this server goes on ticking.
+pub fn hot_restart_execute(
+    mut srv: ServerState,
+    reactor: std.sync.Shared<std.sync.Mutex<xb_net.LiveReactor>>,
+) needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Poll, std.sys.Stdio } {
+    let .Some((sock, child_pid, _)) = srv.hot_standby else { return }
+    match save_all_world(mut srv) {
+        .Ok(n) => srv.log_line("Hot restart: saved $n dirty chunks"),
+        .Err(e) => {
+            srv.log_line("Hot restart: world save failed: $e")
+            hot_restart_give_up(mut srv, "save_failed")
+            return
+        },
+    }
+    let handoff = std.sync.Shared.with_mutex(reactor) { mut r => xb_net.export_handoff(r) }
+    let blob_res: Result<Vec<u8>, HotBridgeError> = try {
+        .Ok(encode_hot_snapshot(mut srv, handoff)?)
+    } catch {
+        e => .Err(e),
+    }
+    let .Ok(blob) = blob_res else {
+        // Unsaved departed players or a play connection without a socket.
+        hot_restart_give_up(mut srv, "encode_failed")
+        return
+    }
+    if !send_handoff_frames(sock, srv, handoff, blob.view_of()) {
+        hot_restart_give_up(mut srv, "send_failed")
+        return
+    }
+    if xb_hot_restart.wait_readable(sock, HOT_TAKEOVER_TIMEOUT_MS) <= 0 {
+        hot_restart_give_up(mut srv, "timeout")
+        return
+    }
+    let recv_res = recv_msg_res(sock, 0u64)
+    let .Ok(recv_opt) = recv_res else {
+        hot_restart_give_up(mut srv, "reply_decode_failed")
+        return
+    }
+    let .Some(rm) = recv_opt else {
+        hot_restart_give_up(mut srv, "standby_crashed")
+        return
+    }
+    match rm.msg {
+        .TakeoverAck { elapsed_ms, adopted_players } => {
+            write_pid_file(srv.config.work_dir, child_pid)
+            srv.log_line("Hot restart committed: adopted=$adopted_players elapsed=${elapsed_ms}ms")
+            write_out_str("HOT_RESTART_COMMITTED pid=$child_pid\n")
+            xb_hot_restart.close_fd(sock)
+            std.sync.Shared.with_mutex(reactor) { mut r => xb_net.release_for_handoff(mut r) }
+            xb_hot_restart.exit_now(0)
+        },
+        .Reject { reason } => hot_restart_give_up(mut srv, "rejected:$reason"),
+        _ => hot_restart_give_up(mut srv, "unexpected_reply"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resident supervisor (--supervised)
+// ---------------------------------------------------------------------------
+
+pub fn run_supervisor(work_dir: str) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs } {
+    xb_hot_restart.install_supervisor_signals()
+    xb_hot_restart.set_subreaper()
+    let _ = try {
+        std.sys.write_text(pid_file_path(work_dir), "0")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let sup = xb_hot_restart.Supervisor.new("", "", "")
+    let first = xb_hot_restart.spawn_worker(-1, true)
+    if first <= 0 {
+        return 1u8
+    }
+    let active_pid: i32 = first
+    let stopping: bool = false
+    let stop_signal: i32 = 0i32
+    loop {
+        let sig = xb_hot_restart.take_forward_signal()
+        if sig != 0 {
+            if sig == xb_hot_restart.SIGTERM || sig == xb_hot_restart.SIGINT {
+                stopping = true
+                stop_signal = sig
+            }
+            let _ = xb_hot_restart.kill_pid(active_pid, sig)
+        }
+        let (reaped, status) = xb_hot_restart.wait_any()
+        if reaped == active_pid {
+            let next_pid = read_pid_file(work_dir)
+            if next_pid > 0 && next_pid != active_pid && xb_hot_restart.pid_alive(next_pid) {
+                let _ = sup.begin_takeover()
+                let _ = sup.on_takeover_ack(0u64, 0u64)
+                active_pid = next_pid
+                if stopping && stop_signal != 0 {
+                    let _ = xb_hot_restart.kill_pid(active_pid, stop_signal)
+                }
+                continue
+            }
+            if stopping {
+                return 0u8
+            }
+            let exit_code = (status >> 8) & 0xFF
+            let exited_ok = (status & 0x7F) == 0 && exit_code == 0
+            if exited_ok {
+                return 0u8
+            }
+            if (status & 0x7F) == 0 && exit_code == 2 {
+                return 2u8
+            }
+            match sup.on_active_worker_exit() {
+                .GiveUp => return 1u8,
+                .Respawn { binary: _, delay_ms, rollback: _ } => {
+                    xb_hot_restart.sleep_ms(delay_ms.to_i32())
+                    let next = xb_hot_restart.spawn_worker(-1, true)
+                    if next <= 0 {
+                        return 1u8
+                    }
+                    active_pid = next
+                },
+            }
+        } else if reaped < 0 {
+            xb_hot_restart.sleep_ms(20)
+        }
+        if stopping && !xb_hot_restart.pid_alive(active_pid) {
+            return 0u8
+        }
+        xb_hot_restart.sleep_ms(20)
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Standby worker (--hot-standby=<fd>)
+// ---------------------------------------------------------------------------
+
+priv fn reject_and_exit(sock: i32, reason: str) needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys } {
+    let _ = send_msg_ok(sock, xb_hot_restart.HandoffMsg.Reject { reason: reason.clone() }, [])
+    xb_hot_restart.exit_now(1)
+}
+
+priv fn write_out_str(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("stdout write error: ${std.text.show(err)}")
+        },
+    }
+}
+
+priv fn standby_poll_rcon_once(
+    mut rcon_opt: Option<xb_rcon.RconServer>,
+    mut srv: ServerState,
+    mut cmd_buf: Vec<xb_rcon.RconCommand>,
+) needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Poll, std.sys.Net, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let held = std.mem.replace(mut rcon_opt, .None)
+    let .Some(rcon) = held else {
+        return
+    }
+    cmd_buf.clear()
+    xb_rcon.poll_commands(mut rcon, mut cmd_buf)
+    for i in 0..cmd_buf.len() {
+        let cmd = cmd_buf[i]
+        let (reply, should_stop) = if cmd.command.trim() == "hotrestart" {
+            request_hot_restart()
+            ("Hot restart requested", false)
+        } else {
+            handle_rcon_command(mut srv, cmd.command)
+        }
+        xb_rcon.send_response(mut rcon, cmd.client_fd, cmd.request_id, reply)
+        if should_stop {
+            break
+        }
+    }
+    rcon_opt = .Some(move rcon)
+}
+
+priv fn rebind_rcon(srv: ServerState) -> Option<xb_rcon.RconServer> needs { xb_hot_restart.HotRestartProc, std.sys.Poll, std.sys.Net } {
+    let .Some(rp) = srv.config.rcon_port else {
+        return .None
+    }
+    let attempts: u64 = 0
+    loop {
+        if attempts >= HOT_RCON_REBIND_ATTEMPTS {
+            break
+        }
+        let rcfg = xb_rcon.RconConfig {
+            bind_ip: srv.config.bind_ip,
+            port: rp,
+            password: srv.config.rcon_password.clone(),
+            max_clients: xb_rcon.DEFAULT_MAX_CLIENTS,
+        }
+        let res: Result<xb_rcon.RconServer, xb_rcon.RconError> = try {
+            .Ok(xb_rcon.RconServer.bind(rcfg)?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(r) => return .Some(r),
+            .Err(_) => {
+                xb_hot_restart.sleep_ms(HOT_RCON_REBIND_SLEEP_MS)
+                attempts += 1
+            },
+        }
+    }
+    .None
+}
+
+priv fn send_restored_centers(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let ids = snapshot_play_conns(srv)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        let sx: f64 = 0.0
+        let sy: f64 = 0.0
+        let sz: f64 = 0.0
+        let have = false
+        if srv.sessions.get_view(cid) is .Some(s) {
+            sx = s.x
+            sy = s.y
+            sz = s.z
+            have = true
+        }
+        if !have {
+            continue
+        }
+        let center = xb_math.BlockPos.new(floor_to_i32(sx), floor_to_i32(sy), floor_to_i32(sz)).chunk_pos()
+        srv.writer.clear()
+        xb_proto.SetChunkCacheCenter { x: center.x, z: center.z }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: cid }, xb_proto.PLAY_CB_SET_CHUNK_CACHE_CENTER)
+    }
+}
+
+priv fn standby_run_loop(
+    mut srv: ServerState,
+    mut rcon_opt: Option<xb_rcon.RconServer>,
+    frames: xb_net.FramePool,
+    reactor: std.sync.Shared<std.sync.Mutex<xb_net.LiveReactor>>,
+) needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let cmd_buf: Vec<xb_rcon.RconCommand> = Vec.with_capacity(8)
+    loop {
+        if srv.should_stop {
+            break
+        }
+        if srv.config.max_ticks is .Some(limit) {
+            if srv.tick >= limit {
+                break
+            }
+        }
+        if hot_restart_poll(mut srv) {
+            if !srv.should_stop {
+                xb_net.FramePool.drain(frames, reactor)
+                hot_restart_execute(mut srv, reactor)
+            }
+        }
+        if srv.should_stop {
+            break
+        }
+        srv.unix_millis = std.time.wall_ns() / 1_000_000i64
+        let t0 = std.time.Timer.start()
+        step_tick(mut srv, .Some(0u64))
+        standby_poll_rcon_once(mut rcon_opt, mut srv, mut cmd_buf)
+        xb_net.FramePool.flush_ready(frames, reactor)
+        let tick_ms = t0.elapsed_ns().to_f64() / 1_000_000.0
+        srv.record_tick_ms(tick_ms)
+        if srv.config.tui_enabled && (srv.tick % 20 == 0 || srv.should_stop) {
+            let snap = srv.metrics_snapshot()
+            let frame = xb_tui.render_dashboard(snap, srv.logs, 80, true)
+            write_out_str("\u{1b}[2J\u{1b}[H$frame\n")
+        }
+        loop {
+            if srv.should_stop {
+                break
+            }
+            let elapsed = t0.elapsed_ns()
+            let budget = srv.stage7.tick_ctrl.tick_budget_ns()
+            if elapsed >= budget {
+                break
+            }
+            let rem = budget - elapsed
+            let wait_ns = if rem > HOT_SUB_POLL_NS { HOT_SUB_POLL_NS } else { rem }
+            process_io_once(mut srv, .Some(wait_ns))
+            standby_poll_rcon_once(mut rcon_opt, mut srv, mut cmd_buf)
+            if !cmd_buf.is_empty() {
+                xb_net.FramePool.flush_ready(frames, reactor)
+            }
+        }
+    }
+    match std.mem.replace(mut rcon_opt, .None) {
+        .Some(rcon) => xb_rcon.close(mut rcon),
+        .None => {},
+    }
+}
+
+/// Standby entry: receives the descriptor set and snapshot, restores state,
+/// loads plugins, commits with `TakeoverAck`, rebinds RCON and runs the server.
+/// Every pre-commit failure sends `Reject` and exits without reading or
+/// accepting any player socket; the old worker then resumes unchanged.
+pub fn run_hot_standby(
+    standby_fd: i32,
+    move config: ServerConfig,
+    move synced: xb_synced_reg.SyncedRegistries,
+    move vdata: Option<xb_data.VanillaData>,
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader } {
+    xb_hot_restart.install_worker_signals()
+    let listener_fd: i32 = -1
+    let conn_fds: Map<u64, i32> = Map.new()
+    let blob: Vec<u8> = []
+
+    // Load everything that does not depend on the running world while the old server still serves
+    // its players, then tell it to hand over.
+    let srv = ServerState.new(move config, move synced, move vdata)
+    load_static_data(mut srv)
+    srv.static_data_loaded = true
+    if !send_msg_ok(standby_fd, xb_hot_restart.HandoffMsg.Hello {
+        protocol_version: xb_proto.PROTOCOL_VERSION,
+        generation: 0u64,
+        freeze_start_unix_ms: 0u64,
+    }, []) {
+        return 1u8
+    }
+
+    let r1 = recv_msg_res(standby_fd, 0u64)
+    let .Ok(o1) = r1 else {
+        reject_and_exit(standby_fd, "hello decode failed")
+        return 1u8
+    }
+    let .Some(m1) = o1 else {
+        reject_and_exit(standby_fd, "old worker closed before hello")
+        return 1u8
+    }
+    match m1.msg {
+        .Hello { .. } => (),
+        _ => {
+            reject_and_exit(standby_fd, "expected hello")
+            return 1u8
+        },
+    }
+
+    let r2 = recv_msg_res(standby_fd, 2u64)
+    let .Ok(o2) = r2 else {
+        reject_and_exit(standby_fd, "listener frame decode failed")
+        return 1u8
+    }
+    let .Some(m2) = o2 else {
+        reject_and_exit(standby_fd, "old worker closed before listener")
+        return 1u8
+    }
+    let msg2 = m2.msg
+    let fds2 = m2.fds
+    match msg2 {
+        .ListenerFds { has_game, has_rcon: _ } => {
+            if !has_game || fds2.len() < 1u64 {
+                reject_and_exit(standby_fd, "missing game listener fd")
+                return 1u8
+            }
+            listener_fd = fds2[0]
+        },
+        _ => {
+            reject_and_exit(standby_fd, "expected listener fds")
+            return 1u8
+        },
+    }
+
+    let r3 = recv_msg_res(standby_fd, 1u64)
+    let .Ok(o3) = r3 else {
+        reject_and_exit(standby_fd, "snapshot frame decode failed")
+        return 1u8
+    }
+    let .Some(m3) = o3 else {
+        reject_and_exit(standby_fd, "old worker closed before snapshot")
+        return 1u8
+    }
+    let msg3 = m3.msg
+    let fds3 = m3.fds
+    match msg3 {
+        .SnapshotBlob { uncompressed_len, crc32 } => {
+            if fds3.len() < 1u64 {
+                reject_and_exit(standby_fd, "missing snapshot memfd")
+                return 1u8
+            }
+            let read_res: Result<Vec<u8>, xb_hot_restart.HotRestartError> = try {
+                .Ok(xb_hot_restart.read_snapshot_fd(fds3[0], uncompressed_len)?)
+            } catch {
+                e => .Err(e),
+            }
+            let .Ok(raw) = read_res else {
+                reject_and_exit(standby_fd, "snapshot read failed")
+                return 1u8
+            }
+            if std.hash.crc32(raw.view_of()) != crc32 {
+                reject_and_exit(standby_fd, "snapshot crc mismatch")
+                return 1u8
+            }
+            blob = raw
+        },
+        _ => {
+            reject_and_exit(standby_fd, "expected snapshot blob")
+            return 1u8
+        },
+    }
+
+    let total_clients: u64 = 0u64
+    loop {
+        let rr = recv_msg_res(standby_fd, xb_hot_restart.MAX_FDS_PER_BATCH)
+        let .Ok(ro) = rr else {
+            reject_and_exit(standby_fd, "client fd batch decode failed")
+            return 1u8
+        }
+        let .Some(rm) = ro else {
+            reject_and_exit(standby_fd, "old worker closed during fd transfer")
+            return 1u8
+        }
+        let msg = rm.msg
+        let fds = rm.fds
+        match msg {
+            .ClientFdBatch { conn_ids } => {
+                if conn_ids.len() != fds.len() {
+                    reject_and_exit(standby_fd, "client fd batch count mismatch")
+                    return 1u8
+                }
+                for i in 0..conn_ids.len() {
+                    conn_fds.insert(conn_ids[i], fds[i])
+                }
+            },
+            .EndOfTransfer { total_clients: tc } => {
+                total_clients = tc
+                break
+            },
+            _ => {
+                reject_and_exit(standby_fd, "unexpected handoff frame")
+                return 1u8
+            },
+        }
+    }
+    let _ = total_clients
+
+    let reject_present = try {
+        std.sys.Fs.exists(reject_file_path(srv.config.work_dir))?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if reject_present {
+        reject_and_exit(standby_fd, "standby reject marker present")
+        return 1u8
+    }
+
+    if open_world_persistence(mut srv) is .Err(e) {
+        reject_and_exit(standby_fd, "world open failed: $e")
+        return 1u8
+    }
+    let handoff_res: Result<xb_net.ReactorHandoff, HotBridgeError> = try {
+        .Ok(restore_hot_snapshot(mut srv, blob.view_of(), conn_fds, listener_fd)?)
+    } catch {
+        e => .Err(e),
+    }
+    let .Ok(reactor_handoff) = handoff_res else {
+        reject_and_exit(standby_fd, "snapshot restore failed")
+        return 1u8
+    }
+    let reactor_res: Result<xb_net.LiveReactor, xb_net.NetError> = try {
+        .Ok(xb_net.adopt_handoff(move reactor_handoff, srv.config.net_config())?)
+    } catch {
+        e => .Err(e),
+    }
+    let .Ok(reactor) = reactor_res else {
+        reject_and_exit(standby_fd, "socket adoption failed")
+        return 1u8
+    }
+
+    let shared = std.sync.Shared.new_mutex(move reactor)
+    let layer = shared.share()
+    let shared_frames = std.sync.Shared.new<xb_net.FramePool>(xb_net.FramePool.new())
+    let exit_code: u8 = std.sync.Shared.with(shared_frames) { frames =>
+        run_standby_session(frames, layer, standby_fd, mut srv)
+    }
+    std.sync.Shared.release_with(move shared_frames, { move fp => xb_net.FramePool.release(move fp) })
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move shared)
+    exit_code
+}
+
+priv fn run_standby_session(
+    frames: xb_net.FramePool,
+    layer: std.sync.Shared<std.sync.Mutex<xb_net.LiveReactor>>,
+    standby_fd: i32,
+    mut srv: ServerState,
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader } {
+    scope {
+        let t_frames = fork { frames.run() }
+        let code: u8 = provide { xb_net.NetTransport.Live(layer, frames) } {
+            let load_res = load_startup_plugins(mut srv)
+            let dir_res: Result<u64, str> = match load_res {
+                .Err(e) => .Err(e),
+                .Ok(_) => match srv.config.plugin_dir {
+                    .Some(d) => load_plugin_dir(mut srv, d.clone()),
+                    .None => .Ok(0u64),
+                },
+            }
+            match dir_res {
+                .Err(msg) => {
+                    reject_and_exit(standby_fd, "plugin load failed: $msg")
+                    1u8
+                },
+                .Ok(_) => {
+                    dispatch_plugin_server_start(mut srv)
+                    flush_pending_console_cmds(mut srv)
+                    write_pid_file(srv.config.work_dir, xb_hot_restart.current_pid())
+                    let ack_ok = send_msg_ok(standby_fd, xb_hot_restart.HandoffMsg.TakeoverAck {
+                        elapsed_ms: 0u64,
+                        adopted_players: srv.play_conns.len(),
+                    }, [])
+                    if !ack_ok {
+                        xb_hot_restart.exit_now(1)
+                        1u8
+                    } else {
+                        xb_hot_restart.close_fd(standby_fd)
+                        let rcon_opt = rebind_rcon(srv)
+                        send_restored_centers(mut srv)
+                        xb_net.FramePool.flush_ready(frames, layer)
+                        srv.log_line("Hot standby active: players=${srv.play_conns.len()} tick=${srv.tick}")
+                        standby_run_loop(mut srv, mut rcon_opt, frames, layer)
+                        shutdown_plugins(mut srv)
+                        shutdown_world(mut srv)
+                        xb_net.NetTransport.shutdown()
+                        0u8
+                    }
+                },
+            }
+        }
+        frames.close()
+        std.tasks.Task.join_ok(move t_frames)
+        code
+    }
+}
+

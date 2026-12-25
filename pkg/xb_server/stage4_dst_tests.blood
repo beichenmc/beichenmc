@@ -1,0 +1,233 @@
+/// Deterministic Stage 4 DST integration tests verifying:
+/// 1. Persistent Anvil world round-trip (`MemFs`) across cold server restart, including
+///    positive `(0,0)`, cross-chunk border torch `(0,0) -> (1,0)` (`BlockLight=13`), and negative `(-1,-1)`.
+/// 2. Live `PLAY_CB_LIGHT_UPDATE` (50) and diff-before-send `PLAY_CB_BLOCK_UPDATE` (9) /
+///    `PLAY_CB_SECTION_BLOCKS_UPDATE` (87) delivery strictly to viewers.
+/// 3. Dynamic chunk streaming (`SetChunkCacheCenter`, `LevelChunkWithLight`, `ForgetLevelChunk`),
+///    ticket cleanup on move & disconnect, and grace-period chunk unloading.
+namespace xb_server
+
+priv fn s4_send_move_pos(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    x: f64,
+    y: f64,
+    z: f64,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.MovePlayerPos {
+        x,
+        y,
+        z,
+        on_ground: true,
+        horizontal_collision: false,
+    }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_MOVE_PLAYER_POS, w)
+}
+
+priv fn s4_join_player(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    name: str,
+) -> xb_net.ConnId needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    join_offline_player(mut srv, hub, name)
+}
+
+priv fn s4_count_packet_id(frames: [Vec<u8>], want: i32) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..frames.len() {
+        let res: Option<i32> = try {
+            let (pid, _) = read_pkt_id(frames[i].view_of())?
+            .Some(pid)
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if res is .Some(pid) {
+            if pid == want {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+test "stage4 dst anvil persistence cross-chunk lighting and cold restart in memfs" {
+    let world_dir = "/mem/s4_world"
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+            // --- Boot 1: mutate (0,0), border torch (0,0)->(1,0), (-1,-1), save & shutdown ---
+            let cfg1 = ServerConfig.default()
+            cfg1.compression_threshold = -1
+            cfg1.view_distance = 2u8
+            cfg1.world_dir = .Some(world_dir.clone())
+            let srv1 = ServerState.minimal(move cfg1)
+            let open1 = open_world_persistence(mut srv1)
+            assert open1.is_ok()
+
+            let hub1 = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+            let hub1_lay = hub1.share()
+            provide { xb_net.NetTransport.Loopback(hub1_lay) } {
+                let alice = s4_join_player(mut srv1, hub1, "Alice")
+                let _ = drain_s2c(hub1, alice)
+
+                // Positive (0,0) glowstone
+                let (r_glow, _) = handle_rcon_command(mut srv1, "xsetblock 2 -60 3 minecraft:glowstone")
+                assert r_glow == "Set (2,-60,3) -> state=$DEFAULT_GLOWSTONE_STATE_ID"
+
+                // Cross-chunk border torch at x=15 in (0,0) illuminating x=16 in (1,0)
+                let (r_torch, _) = handle_rcon_command(mut srv1, "xsetblock 15 -60 0 minecraft:torch")
+                assert r_torch == "Set (15,-60,0) -> state=$DEFAULT_TORCH_STATE_ID"
+
+                // Negative chunk (-1,-1) stone
+                let (r_stone, _) = handle_rcon_command(mut srv1, "xsetblock -5 -60 -5 minecraft:stone")
+                assert r_stone == "Set (-5,-60,-5) -> state=$DEFAULT_STONE_STATE_ID"
+
+                let frames = drain_s2c(hub1, alice)
+                assert s4_count_packet_id(frames.view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE) == 3u64
+                assert s4_count_packet_id(frames.view_of(), xb_proto.PLAY_CB_LIGHT_UPDATE) >= 3u64
+
+                let (lg, _) = handle_rcon_command(mut srv1, "xlight 2 -60 3")
+                assert lg == "Light (2,-60,3) sky=0 block=15"
+                let (lc, _) = handle_rcon_command(mut srv1, "xlight 16 -60 0")
+                assert lc == "Light (16,-60,0) sky=15 block=13"
+
+                // Verify batch SectionBlocksUpdate (packet 87) when >1 block changes in same section
+                assert set_block_and_propagate(mut srv1, xb_math.BlockPos.new(4, -60, 4), DEFAULT_STONE_STATE_ID)
+                stage6_flush_block_updates(mut srv1)
+                // The flush cleared the previous batch; verify dirty tracker coalescing with 2 direct edits
+                let _ = srv1.world.set_block_checked(xb_math.BlockPos.new(5, -60, 4), DEFAULT_STONE_STATE_ID)
+                let _ = srv1.world.set_block_checked(xb_math.BlockPos.new(6, -60, 4), DEFAULT_STONE_STATE_ID)
+                let batches = srv1.world.drain_dirty_batches()
+                assert batches.len() == 1u64
+                assert batches[0].changes.len() == 2u64
+
+                // Glowstone (2,-60,3, emit=15) + border torch (15,-60,0, emit=14) + stone (-5,-60,-5)
+                // dirty exact set {(0,0), (1,0), (-1,0), (0,-1), (0,1), (1,-1), (-1,-1)} = 7 chunks.
+                let (ch_before, _) = handle_rcon_command(mut srv1, "xchunks")
+                assert ch_before.contains("dirty=7 ")
+
+                let (save_reply, _) = handle_rcon_command(mut srv1, "save-all")
+                assert save_reply == "Saving the game (this may take a moment!)Saved the gameSaved 7 dirty chunks"
+                let (ch_after, _) = handle_rcon_command(mut srv1, "xchunks")
+                assert ch_after.contains("dirty=0 ")
+
+                assert (std.sys.Fs.exists("$world_dir/level.dat") ?? false)
+                let region_dir = "$world_dir/dimensions/minecraft/overworld/region"
+                assert (std.sys.Fs.exists("$region_dir/r.0.0.mca") ?? false)
+                assert (std.sys.Fs.exists("$region_dir/r.0.-1.mca") ?? false)
+                assert (std.sys.Fs.exists("$region_dir/r.-1.-1.mca") ?? false)
+
+                xb_net.client_close(hub1, alice)
+                step_tick(mut srv1, .Some(0u64))
+                shutdown_world(mut srv1)
+            }
+            std.sync.Shared.release_mutex(move hub1_lay)
+            std.sync.Shared.release_mutex(move hub1)
+
+            // --- Boot 2: brand-new ServerState against SAME MemFs world_dir ---
+            let cfg2 = ServerConfig.default()
+            cfg2.compression_threshold = -1
+            cfg2.view_distance = 2u8
+            cfg2.world_dir = .Some(world_dir.clone())
+            let srv2 = ServerState.minimal(move cfg2)
+            let open2 = open_world_persistence(mut srv2)
+            assert open2.is_ok()
+
+            let hub2 = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+            let hub2_lay = hub2.share()
+            provide { xb_net.NetTransport.Loopback(hub2_lay) } {
+                let alice2 = s4_join_player(mut srv2, hub2, "Alice")
+                let _ = drain_s2c(hub2, alice2)
+
+                let (g_glow, _) = handle_rcon_command(mut srv2, "xgetblock 2 -60 3")
+                assert g_glow == "Block (2,-60,3) = state=$DEFAULT_GLOWSTONE_STATE_ID"
+                let (g_torch, _) = handle_rcon_command(mut srv2, "xgetblock 15 -60 0")
+                assert g_torch == "Block (15,-60,0) = state=$DEFAULT_TORCH_STATE_ID"
+                let (g_stone, _) = handle_rcon_command(mut srv2, "xgetblock -5 -60 -5")
+                assert g_stone == "Block (-5,-60,-5) = state=$DEFAULT_STONE_STATE_ID"
+
+                let (lc2, _) = handle_rcon_command(mut srv2, "xlight 16 -60 0")
+                assert lc2 == "Light (16,-60,0) sky=15 block=13"
+                let (ln2, _) = handle_rcon_command(mut srv2, "xlight 15 -60 -1")
+                assert ln2 == "Light (15,-60,-1) sky=15 block=13"
+                let (lne2, _) = handle_rcon_command(mut srv2, "xlight 16 -60 -1")
+                assert lne2 == "Light (16,-60,-1) sky=15 block=12"
+                let (lg2, _) = handle_rcon_command(mut srv2, "xlight 2 -60 3")
+                assert lg2 == "Light (2,-60,3) sky=0 block=15"
+
+                xb_net.client_close(hub2, alice2)
+                step_tick(mut srv2, .Some(0u64))
+                shutdown_world(mut srv2)
+            }
+        std.sync.Shared.release_mutex(move hub2_lay)
+        std.sync.Shared.release_mutex(move hub2)
+    }
+}
+
+test "stage4 dst dynamic chunk streaming tickets and grace unload" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+        let alice = s4_join_player(mut srv, hub, "Alice")
+        let join_frames = drain_s2c(hub, alice)
+        assert s4_count_packet_id(join_frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 25u64
+        assert srv.tickets.total_tickets() == 25u64
+
+        // Move Alice across chunk borders cx = 1, 2, 3 (each sends 1 center, 5 new chunks, 5 forgets)
+        for cx in 1i32..=3i32 {
+            s4_send_move_pos(hub, alice, cx.to_f64() * 16.0 + 0.5, -60.0, 0.5)
+            step_tick(mut srv, .Some(0u64))
+            let frames = drain_s2c(hub, alice)
+            assert s4_count_packet_id(frames.view_of(), xb_proto.PLAY_CB_SET_CHUNK_CACHE_CENTER) == 1u64
+            assert s4_count_packet_id(frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 5u64
+            assert s4_count_packet_id(frames.view_of(), xb_proto.PLAY_CB_FORGET_LEVEL_CHUNK) == 5u64
+            assert srv.tickets.total_tickets() == 25u64
+        }
+
+        // Negative coordinate floor check: x = -0.5 belongs to chunk x = -1, NOT 0
+        s4_send_move_pos(hub, alice, -0.5, -60.0, -0.5)
+        step_tick(mut srv, .Some(0u64))
+        let neg_frames = drain_s2c(hub, alice)
+        assert s4_count_packet_id(neg_frames.view_of(), xb_proto.PLAY_CB_SET_CHUNK_CACHE_CENTER) == 1u64
+        if srv.streamer.get_player_view(alice.raw) is .Some(ps) {
+            assert ps.center == xb_math.ChunkPos.new(-1, -1)
+        } else {
+            assert false
+        }
+
+        // ChunkBatchReceived pacing clamps invalid values safely
+        let w = xb_proto.PacketWriter.new()
+        xb_proto.ChunkBatchReceived { desired_chunks_per_tick: 4.0 }.encode(mut w)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_CHUNK_BATCH_RECEIVED, w)
+        step_tick(mut srv, .Some(0u64))
+        if srv.streamer.get_player_view(alice.raw) is .Some(ps2) {
+            assert ps2.desired_chunks_per_tick == 4.0
+        } else {
+            assert false
+        }
+
+        // Disconnect drops all 25 PlayerView tickets; after grace period chunks unload cleanly
+        xb_net.client_close(hub, alice)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.tickets.total_tickets() == 0u64
+        let loaded_before_grace = srv.world.chunk_count()
+        assert loaded_before_grace > 0u64
+
+        for _ in 0..(UNLOAD_GRACE_TICKS + 5u64) {
+            step_tick(mut srv, .Some(0u64))
+        }
+        assert srv.world.chunk_count() == 0u64
+        assert srv.light.loaded_chunk_count() == 0u64
+    }
+
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

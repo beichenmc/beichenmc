@@ -1,0 +1,832 @@
+/// Comprehensive vanilla MC 26.4 parity tests, zero-alloc `@budget` guards,
+/// and VM-fuzzable invariants for `xb_redstone`.
+namespace xb_redstone
+
+priv fn new_test_world() -> xb_world_core.WorldMap {
+    let w = xb_world_core.WorldMap.new()
+    let _ = w.get_or_generate_void(xb_math.ChunkPos.new(0, 0), -64, 24, 0u32)
+    let _ = w.get_or_generate_void(xb_math.ChunkPos.new(1, 0), -64, 24, 0u32)
+    let _ = w.get_or_generate_void(xb_math.ChunkPos.new(-1, 0), -64, 24, 0u32)
+    let _ = w.get_or_generate_void(xb_math.ChunkPos.new(0, 1), -64, 24, 0u32)
+    let _ = w.get_or_generate_void(xb_math.ChunkPos.new(0, -1), -64, 24, 0u32)
+    w
+}
+
+priv fn wire_power_at(eng: RedstoneEngine, world: xb_world_core.WorldMap, pos: xb_math.BlockPos) -> u8 {
+    let info = eng.table.info(world.get_block(pos))
+    assert info.kind == RedstoneKind.RedstoneWire
+    info.power
+}
+
+priv fn finish_moving_pistons(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    tick: u64,
+    mut events: Vec<RedstoneEvent>,
+) {
+    for i in 0..3u64 {
+        let n = eng.moving_pistons.len()
+        let positions: Vec<xb_math.BlockPos> = Vec.with_capacity(n)
+        for j in 0..n {
+            positions.push(eng.moving_pistons[j].pos)
+        }
+        for j in 0..positions.len() {
+            let _ = tick_moving_piston(mut eng, mut world, positions[j], tick + i, mut events)
+        }
+    }
+}
+
+priv fn run_ticks(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    start_tick: u64,
+    count: u64,
+    mut events: Vec<RedstoneEvent>,
+) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..count {
+        total += step_redstone_tick(mut eng, mut world, start_tick + i, mut events)
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// 1. TickScheduler priority order, tie-break, and deduplication
+// ---------------------------------------------------------------------------
+
+test "TickScheduler strict priority order, sub_tick_order tie-break, and deduplication" {
+    assert TickPriority.ExtremelyHigh.value() == -3i8
+    assert TickPriority.VeryHigh.value() == -2i8
+    assert TickPriority.High.value() == -1i8
+    assert TickPriority.Normal.value() == 0i8
+    assert TickPriority.Low.value() == 1i8
+    assert TickPriority.VeryLow.value() == 2i8
+    assert TickPriority.ExtremelyLow.value() == 3i8
+
+    let sched = TickScheduler.new()
+    assert sched.is_empty()
+    assert !sched.has_due_at(0u64)
+
+    let p0 = xb_math.BlockPos.new(0, 64, 0)
+    let p1 = xb_math.BlockPos.new(1, 64, 0)
+    let p2 = xb_math.BlockPos.new(2, 64, 0)
+    let p3 = xb_math.BlockPos.new(3, 64, 0)
+    let p4 = xb_math.BlockPos.new(4, 64, 0)
+
+    // Schedule out of priority order on tick 10
+    assert sched.schedule(p0, 1u32, 8u64, 2u64, TickPriority.ExtremelyLow)
+    assert sched.schedule(p1, 1u32, 8u64, 2u64, TickPriority.Normal)
+    assert sched.schedule(p2, 1u32, 8u64, 2u64, TickPriority.ExtremelyHigh)
+    assert sched.schedule(p3, 1u32, 8u64, 2u64, TickPriority.VeryHigh)
+    // Same priority as p1 -> must run after p1 (sub_tick_order ASC)
+    assert sched.schedule(p4, 1u32, 8u64, 2u64, TickPriority.Normal)
+    // Duplicate (p1, 1) must be rejected
+    assert !sched.schedule(p1, 1u32, 8u64, 1u64, TickPriority.ExtremelyHigh)
+    // Different target_id at same pos is allowed
+    assert sched.schedule(p1, 2u32, 8u64, 2u64, TickPriority.High)
+    // Earlier tick must preempt even higher priority on later tick
+    assert sched.schedule(p0, 99u32, 8u64, 1u64, TickPriority.ExtremelyLow)
+
+    assert sched.len() == 7u64
+    assert !sched.has_due_at(8u64)
+    assert sched.has_due_at(9u64)
+
+    let out: Vec<ScheduledBlockTick> = []
+    assert sched.drain_due_at(9u64, mut out) == 1u64
+    assert out[0].pos == p0 && out[0].target_id == 99u32
+
+    assert sched.has_due_at(10u64)
+    out.clear()
+    assert sched.drain_due_at(10u64, mut out) == 6u64
+    assert out[0].pos == p2 && out[0].priority == -3i8
+    assert out[1].pos == p3 && out[1].priority == -2i8
+    assert out[2].pos == p1 && out[2].target_id == 2u32 && out[2].priority == -1i8
+    assert out[3].pos == p1 && out[3].target_id == 1u32 && out[3].priority == 0i8
+    assert out[4].pos == p4 && out[4].priority == 0i8
+    assert out[5].pos == p0 && out[5].priority == 3i8
+    assert out[3].sub_tick_order < out[4].sub_tick_order
+    assert sched.is_empty()
+
+    // After popping, (p1, 1) can be scheduled again
+    assert !sched.has_scheduled_tick(p1, 1u32)
+    assert sched.schedule(p1, 1u32, 10u64, 2u64, TickPriority.Normal)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Wire attenuation, step-up/down, wire cut, and strong vs weak power
+// ---------------------------------------------------------------------------
+
+test "lever powers 15-block dust wire down to 1 and 0 at block 16" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let events: Vec<RedstoneEvent> = []
+
+    // Floor stone y=63, lever at (0, 64, 0), wire along x=1..16 at y=64
+    for x in 0i32..=16i32 {
+        let _ = world.set_block(xb_math.BlockPos.new(x, 63, 0), SYM_STONE)
+    }
+    let lever_pos = xb_math.BlockPos.new(0, 64, 0)
+    let _ = world.set_block(lever_pos, sym_lever_id(ATTACH_FLOOR, xb_math.Direction.East, false))
+    for x in 1i32..=16i32 {
+        let _ = world.set_block(xb_math.BlockPos.new(x, 64, 0), sym_wire_id(0u8))
+    }
+
+    assert eng.toggle_lever(mut world, lever_pos, 0u64, mut events)
+    // x=1 is adjacent to lever -> power 15, x=15 -> power 1, x=16 -> power 0
+    for x in 1i32..=15i32 {
+        let expected = (16i32 - x).to_u8()
+        assert wire_power_at(eng, world, xb_math.BlockPos.new(x, 64, 0)) == expected
+    }
+    assert wire_power_at(eng, world, xb_math.BlockPos.new(16, 64, 0)) == 0u8
+
+    // Turning lever off clears the whole wire back to 0
+    assert eng.toggle_lever(mut world, lever_pos, 1u64, mut events)
+    for x in 1i32..=16i32 {
+        assert wire_power_at(eng, world, xb_math.BlockPos.new(x, 64, 0)) == 0u8
+    }
+}
+
+test "strong vs weak power through opaque block and redstone block" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let events: Vec<RedstoneEvent> = []
+
+    // Case A: Lever mounted on stone block strongly powers stone -> powers adjacent dust
+    let stone_a = xb_math.BlockPos.new(2, 64, 0)
+    let lever_a = xb_math.BlockPos.new(2, 65, 0)
+    let dust_a = xb_math.BlockPos.new(3, 64, 0)
+    let _ = world.set_block(stone_a, SYM_STONE)
+    let _ = world.set_block(lever_a, sym_lever_id(ATTACH_FLOOR, xb_math.Direction.East, false))
+    let _ = world.set_block(dust_a, sym_wire_id(0u8))
+    assert eng.toggle_lever(mut world, lever_a, 0u64, mut events)
+    assert wire_power_at(eng, world, dust_a) == 15u8
+
+    // Case B: Dust pointing into stone weakly powers stone -> lights lamp, does NOT re-power dust
+    let src_b = xb_math.BlockPos.new(2, 64, 4)
+    let wire_in = xb_math.BlockPos.new(3, 64, 4)
+    let stone_b = xb_math.BlockPos.new(4, 64, 4)
+    let dust_out = xb_math.BlockPos.new(5, 64, 4)
+    let lamp_out = xb_math.BlockPos.new(4, 64, 5)
+    let _ = world.set_block(src_b, SYM_REDSTONE_BLOCK)
+    let _ = world.set_block(wire_in, sym_wire_id(0u8))
+    let _ = world.set_block(stone_b, SYM_STONE)
+    let _ = world.set_block(dust_out, sym_wire_id(0u8))
+    let _ = world.set_block(lamp_out, sym_lamp_id(false))
+    eng.notify_block_changed_with_events(mut world, src_b, 0u64, mut events)
+    assert wire_power_at(eng, world, wire_in) == 15u8
+    // Weakly powered stone powers the adjacent lamp...
+    assert eng.table.info(world.get_block(lamp_out)).lit
+    // ...but MUST NOT re-power dust on the other side!
+    assert wire_power_at(eng, world, dust_out) == 0u8
+
+    // Case C: Redstone block next to stone powers adjacent dust directly (15),
+    // NOT through the opaque stone block
+    let rb_c = xb_math.BlockPos.new(2, 64, 8)
+    let stone_c = xb_math.BlockPos.new(3, 64, 8)
+    let dust_c = xb_math.BlockPos.new(4, 64, 8)
+    let _ = world.set_block(rb_c, SYM_REDSTONE_BLOCK)
+    let _ = world.set_block(stone_c, SYM_STONE)
+    let _ = world.set_block(dust_c, sym_wire_id(0u8))
+    eng.notify_block_changed_with_events(mut world, rb_c, 0u64, mut events)
+    assert wire_power_at(eng, world, dust_c) == 0u8
+}
+
+test "dust step-up is cut by solid block above and allowed under glass" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let events: Vec<RedstoneEvent> = []
+
+    let rb = xb_math.BlockPos.new(0, 64, 0)
+    let w_low = xb_math.BlockPos.new(1, 64, 0)
+    let step_blk = xb_math.BlockPos.new(2, 64, 0)
+    let w_high = xb_math.BlockPos.new(2, 65, 0)
+    let above_low = xb_math.BlockPos.new(1, 65, 0)
+
+    let _ = world.set_block(rb, SYM_REDSTONE_BLOCK)
+    let _ = world.set_block(w_low, sym_wire_id(0u8))
+    let _ = world.set_block(step_blk, SYM_STONE)
+    let _ = world.set_block(w_high, sym_wire_id(0u8))
+
+    eng.notify_block_changed_with_events(mut world, rb, 0u64, mut events)
+    assert wire_power_at(eng, world, w_low) == 15u8
+    assert wire_power_at(eng, world, w_high) == 14u8
+
+    // Place solid stone above w_low -> cuts the step-up wire!
+    let _ = world.set_block(above_low, SYM_STONE)
+    eng.notify_block_changed_with_events(mut world, above_low, 1u64, mut events)
+    assert wire_power_at(eng, world, w_high) == 0u8
+
+    // Replace with transparent glass -> restores step-up!
+    let _ = world.set_block(above_low, SYM_GLASS)
+    eng.notify_block_changed_with_events(mut world, above_low, 2u64, mut events)
+    assert wire_power_at(eng, world, w_high) == 14u8
+}
+
+// ---------------------------------------------------------------------------
+// 3. Redstone torch inverter (2-tick delay) and burnout protection
+// ---------------------------------------------------------------------------
+
+test "redstone torch inverts with 2-tick delay and burns out after 8 toggles in 60 ticks" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let events: Vec<RedstoneEvent> = []
+
+    let sup = xb_math.BlockPos.new(2, 64, 2)
+    let torch = xb_math.BlockPos.new(2, 65, 2)
+    let lever = xb_math.BlockPos.new(1, 64, 2)
+    let _ = world.set_block(sup, SYM_STONE)
+    let _ = world.set_block(torch, sym_torch_id(true))
+    let _ = world.set_block(lever, sym_lever_id(ATTACH_WALL, xb_math.Direction.West, false))
+
+    // Power support block at tick 0 -> torch must still be lit at tick 1, off at tick 2
+    assert eng.toggle_lever(mut world, lever, 0u64, mut events)
+    assert eng.table.info(world.get_block(torch)).lit
+    let _ = step_redstone_tick(mut eng, mut world, 1u64, mut events)
+    assert eng.table.info(world.get_block(torch)).lit
+    let _ = step_redstone_tick(mut eng, mut world, 2u64, mut events)
+    assert !eng.table.info(world.get_block(torch)).lit
+
+    // Unpower at tick 3 -> torch stays off at tick 4, turns back on at tick 5
+    assert eng.toggle_lever(mut world, lever, 3u64, mut events)
+    let _ = step_redstone_tick(mut eng, mut world, 4u64, mut events)
+    assert !eng.table.info(world.get_block(torch)).lit
+    let _ = step_redstone_tick(mut eng, mut world, 5u64, mut events)
+    assert eng.table.info(world.get_block(torch)).lit
+
+    // Rapidly pulse 8 more turn-offs inside 60 ticks -> triggers burnout!
+    let t: u64 = 6u64
+    let saw_burnout = false
+    for _ in 0..8 {
+        assert eng.toggle_lever(mut world, lever, t, mut events)
+        let _ = run_ticks(mut eng, mut world, t + 1u64, 2u64, mut events)
+        t += 2u64
+        assert eng.toggle_lever(mut world, lever, t, mut events)
+        let _ = run_ticks(mut eng, mut world, t + 1u64, 2u64, mut events)
+        t += 2u64
+    }
+    for i in 0..events.len() {
+        if events[i] is RedstoneEvent.TorchBurnout { pos } {
+            if pos == torch {
+                saw_burnout = true
+            }
+        }
+    }
+    assert saw_burnout
+    // Torch remains unlit right after burnout even though support is unpowered
+    assert !eng.table.info(world.get_block(torch)).lit
+}
+
+// ---------------------------------------------------------------------------
+// 4. Repeater delays (2/4/6/8 ticks) and side-repeater locking
+// ---------------------------------------------------------------------------
+
+test "repeater delay settings 1..4 produce 2/4/6/8 game-tick delays" {
+    for d in 1u8..=4u8 {
+        let world = new_test_world()
+        let eng = RedstoneEngine.symbolic()
+        let events: Vec<RedstoneEvent> = []
+        let expected_ticks = d.to_u64() * 2u64
+
+        // Input at West (-X), output at East (+X) => facing=West
+        let src = xb_math.BlockPos.new(0, 64, 0)
+        let rep = xb_math.BlockPos.new(1, 64, 0)
+        let _ = world.set_block(src, SYM_REDSTONE_BLOCK)
+        let _ = world.set_block(rep, sym_repeater_id(xb_math.Direction.West, d, false, RepeaterLock.Unlocked))
+        eng.notify_block_changed_with_events(mut world, src, 0u64, mut events)
+
+        for t in 1u64..expected_ticks {
+            let _ = step_redstone_tick(mut eng, mut world, t, mut events)
+            assert !eng.table.info(world.get_block(rep)).lit
+        }
+        let _ = step_redstone_tick(mut eng, mut world, expected_ticks, mut events)
+        assert eng.table.info(world.get_block(rep)).lit
+    }
+}
+
+test "repeater locking holds output while locked by side repeater" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let events: Vec<RedstoneEvent> = []
+
+    let src = xb_math.BlockPos.new(0, 64, 2)
+    let rep = xb_math.BlockPos.new(1, 64, 2)
+    let side_rep = xb_math.BlockPos.new(1, 64, 1)
+    let side_src = xb_math.BlockPos.new(1, 64, 0)
+
+    // Main repeater faces West (input West x=0, output East x=2)
+    let _ = world.set_block(rep, sym_repeater_id(xb_math.Direction.West, 1u8, false, RepeaterLock.Unlocked))
+    // Side repeater at North (z=1) faces North (input North z=0, output South z=2 -> locks rep!)
+    let _ = world.set_block(side_rep, sym_repeater_id(xb_math.Direction.North, 1u8, true, RepeaterLock.Unlocked))
+    let _ = world.set_block(side_src, SYM_REDSTONE_BLOCK)
+    let _ = world.set_block(src, SYM_REDSTONE_BLOCK)
+
+    // Notify -> rep becomes locked and stays OFF despite input power
+    eng.notify_block_changed_with_events(mut world, src, 0u64, mut events)
+    assert eng.table.info(world.get_block(rep)).locked
+    let _ = run_ticks(mut eng, mut world, 1u64, 6u64, mut events)
+    assert !eng.table.info(world.get_block(rep)).lit
+
+    // Remove side power -> side_rep turns off at t=8, rep unlocks and turns ON at t=10
+    let _ = world.set_block(side_src, SYM_AIR)
+    eng.notify_block_changed_with_events(mut world, side_src, 6u64, mut events)
+    let _ = run_ticks(mut eng, mut world, 7u64, 6u64, mut events)
+    assert !eng.table.info(world.get_block(rep)).locked
+    assert eng.table.info(world.get_block(rep)).lit
+}
+
+// ---------------------------------------------------------------------------
+// 5. Comparator Compare & Subtract modes + container fullness override
+// ---------------------------------------------------------------------------
+
+test "comparator compare, subtract, and container override through solid block" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let events: Vec<RedstoneEvent> = []
+
+    // Compare mode: rear=10, side=7 (driven by side comparator) -> outputs 10; rear=5, side=7 -> outputs 0
+    let chest = xb_math.BlockPos.new(0, 64, 0)
+    let wall = xb_math.BlockPos.new(1, 64, 0)
+    let cmp_c = xb_math.BlockPos.new(2, 64, 0)
+    let side_cmp_c = xb_math.BlockPos.new(2, 64, 1)
+    let side_chest_c = xb_math.BlockPos.new(2, 64, 2)
+    let _ = world.set_block(chest, SYM_CHEST)
+    let _ = world.set_block(wall, SYM_STONE)
+    let _ = world.set_block(cmp_c, sym_comparator_id(xb_math.Direction.West, ComparatorMode.Compare, false))
+    let _ = world.set_block(side_cmp_c, sym_comparator_id(xb_math.Direction.South, ComparatorMode.Compare, false))
+    let _ = world.set_block(side_chest_c, SYM_CHEST)
+
+    eng.set_comparator_override(mut world, side_chest_c, 7u8, 0u64)
+    eng.set_comparator_override(mut world, chest, 10u8, 0u64)
+    let _ = run_ticks(mut eng, mut world, 1u64, 5u64, mut events)
+    assert eng.comparator_output_at(side_cmp_c) == 7u8
+    assert eng.comparator_output_at(cmp_c) == 10u8
+
+    eng.set_comparator_override(mut world, chest, 5u8, 6u64)
+    let _ = run_ticks(mut eng, mut world, 7u64, 3u64, mut events)
+    assert eng.comparator_output_at(cmp_c) == 0u8
+
+    // Subtract mode: rear=10, side=7 -> outputs 3; rear=5, side=7 -> outputs 0
+    let cmp_s = xb_math.BlockPos.new(2, 64, 4)
+    let chest_s = xb_math.BlockPos.new(1, 64, 4)
+    let side_cmp_s = xb_math.BlockPos.new(2, 64, 5)
+    let side_chest_s = xb_math.BlockPos.new(2, 64, 6)
+    let _ = world.set_block(chest_s, SYM_CHEST)
+    let _ = world.set_block(cmp_s, sym_comparator_id(xb_math.Direction.West, ComparatorMode.Subtract, false))
+    let _ = world.set_block(side_cmp_s, sym_comparator_id(xb_math.Direction.South, ComparatorMode.Compare, false))
+    let _ = world.set_block(side_chest_s, SYM_CHEST)
+
+    eng.set_comparator_override(mut world, side_chest_s, 7u8, 10u64)
+    eng.set_comparator_override(mut world, chest_s, 10u8, 10u64)
+    let _ = run_ticks(mut eng, mut world, 11u64, 5u64, mut events)
+    assert eng.comparator_output_at(side_cmp_s) == 7u8
+    assert eng.comparator_output_at(cmp_s) == 3u8
+
+    eng.set_comparator_override(mut world, chest_s, 5u8, 16u64)
+    let _ = run_ticks(mut eng, mut world, 17u64, 3u64, mut events)
+    assert eng.comparator_output_at(cmp_s) == 0u8
+}
+
+// ---------------------------------------------------------------------------
+// 6. Observer 2-tick delay + 2-tick pulse, Lamp, Buttons, Dispenser/Dropper
+// ---------------------------------------------------------------------------
+
+test "observer emits 2-tick delayed 2-tick strong pulse on face block change" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let events: Vec<RedstoneEvent> = []
+
+    let face_pos = xb_math.BlockPos.new(1, 64, 0)
+    let obs_pos = xb_math.BlockPos.new(2, 64, 0)
+    let wire_back = xb_math.BlockPos.new(3, 64, 0)
+    // Observer faces West (watches x=1, outputs East x=3)
+    let _ = world.set_block(obs_pos, sym_observer_id(xb_math.Direction.West, false))
+    let _ = world.set_block(wire_back, sym_wire_id(0u8))
+
+    let _ = world.set_block(face_pos, SYM_STONE)
+    eng.notify_block_changed_with_events(mut world, face_pos, 0u64, mut events)
+    let _ = step_redstone_tick(mut eng, mut world, 1u64, mut events)
+    assert !eng.table.info(world.get_block(obs_pos)).lit
+    assert wire_power_at(eng, world, wire_back) == 0u8
+
+    // Tick 2: pulse ON
+    let _ = step_redstone_tick(mut eng, mut world, 2u64, mut events)
+    assert eng.table.info(world.get_block(obs_pos)).lit
+    assert wire_power_at(eng, world, wire_back) == 15u8
+
+    // Tick 3: still ON
+    let _ = step_redstone_tick(mut eng, mut world, 3u64, mut events)
+    assert eng.table.info(world.get_block(obs_pos)).lit
+
+    // Tick 4: pulse OFF
+    let _ = step_redstone_tick(mut eng, mut world, 4u64, mut events)
+    assert !eng.table.info(world.get_block(obs_pos)).lit
+    assert wire_power_at(eng, world, wire_back) == 0u8
+}
+
+test "redstone lamp 4-tick turn-off delay, buttons 20t/30t, and dispenser/dropper rising edge" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let events: Vec<RedstoneEvent> = []
+
+    // Lamp immediate ON, 4-tick OFF
+    let rb = xb_math.BlockPos.new(0, 64, 0)
+    let lamp = xb_math.BlockPos.new(1, 64, 0)
+    let _ = world.set_block(lamp, sym_lamp_id(false))
+    let _ = world.set_block(rb, SYM_REDSTONE_BLOCK)
+    eng.notify_block_changed_with_events(mut world, rb, 0u64, mut events)
+    assert eng.table.info(world.get_block(lamp)).lit
+    let _ = world.set_block(rb, SYM_AIR)
+    eng.notify_block_changed_with_events(mut world, rb, 1u64, mut events)
+    let _ = run_ticks(mut eng, mut world, 2u64, 3u64, mut events)
+    assert eng.table.info(world.get_block(lamp)).lit
+    let _ = step_redstone_tick(mut eng, mut world, 5u64, mut events)
+    assert !eng.table.info(world.get_block(lamp)).lit
+
+    // Stone button = 20t, Oak button = 30t
+    let sb = xb_math.BlockPos.new(4, 64, 0)
+    let ob = xb_math.BlockPos.new(6, 64, 0)
+    let _ = world.set_block(sb, sym_stone_button_id(ATTACH_FLOOR, xb_math.Direction.North, false))
+    let _ = world.set_block(ob, sym_oak_button_id(ATTACH_FLOOR, xb_math.Direction.North, false))
+    assert eng.press_button(mut world, sb, 10u64, mut events)
+    assert eng.press_button(mut world, ob, 10u64, mut events)
+    let _ = run_ticks(mut eng, mut world, 11u64, 19u64, mut events)
+    assert eng.table.info(world.get_block(sb)).lit
+    assert eng.table.info(world.get_block(ob)).lit
+    let _ = step_redstone_tick(mut eng, mut world, 30u64, mut events)
+    assert !eng.table.info(world.get_block(sb)).lit
+    assert eng.table.info(world.get_block(ob)).lit
+    let _ = run_ticks(mut eng, mut world, 31u64, 9u64, mut events)
+    assert eng.table.info(world.get_block(ob)).lit
+    let _ = step_redstone_tick(mut eng, mut world, 40u64, mut events)
+    assert !eng.table.info(world.get_block(ob)).lit
+
+    // Dispenser & dropper rising-edge trigger
+    let disp = xb_math.BlockPos.new(10, 64, 0)
+    let drop = xb_math.BlockPos.new(10, 64, 2)
+    let src_d = xb_math.BlockPos.new(9, 64, 0)
+    let src_dr = xb_math.BlockPos.new(9, 64, 2)
+    let _ = world.set_block(disp, sym_dispenser_id(xb_math.Direction.East, false))
+    let _ = world.set_block(drop, sym_dropper_id(xb_math.Direction.North, false))
+    let _ = world.set_block(src_d, SYM_REDSTONE_BLOCK)
+    let _ = world.set_block(src_dr, SYM_REDSTONE_BLOCK)
+    events.clear()
+    eng.notify_block_changed_with_events(mut world, src_d, 50u64, mut events)
+    eng.notify_block_changed_with_events(mut world, src_dr, 50u64, mut events)
+    assert eng.table.info(world.get_block(disp)).lit
+    assert eng.table.info(world.get_block(drop)).lit
+    // Re-notifying while still powered must NOT fire a second time
+    eng.notify_block_changed_with_events(mut world, src_d, 51u64, mut events)
+    let _ = run_ticks(mut eng, mut world, 51u64, 5u64, mut events)
+    let disp_fires: u64 = 0u64
+    let drop_fires: u64 = 0u64
+    for i in 0..events.len() {
+        if events[i] is RedstoneEvent.DispenserTrigger { pos, is_dropper, facing } {
+            if pos == disp && !is_dropper && facing == xb_math.Direction.East {
+                disp_fires += 1u64
+            }
+            if pos == drop && is_dropper && facing == xb_math.Direction.North {
+                drop_fires += 1u64
+            }
+        }
+    }
+    assert disp_fires == 1u64
+    assert drop_fires == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 7. Pistons: 12-block limit, immovable, destroyable, slime/honey, spitting
+// ---------------------------------------------------------------------------
+
+test "piston pushes 12 blocks, blocks 13 blocks, blocks obsidian, and destroys torch" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let events: Vec<RedstoneEvent> = []
+
+    let p12 = xb_math.BlockPos.new(0, 64, 0)
+    let _ = world.set_block(p12, sym_piston_id(xb_math.Direction.East, false))
+    // A piston checks its power again when it moves.
+    let _ = world.set_block(p12.offset(-1, 0, 0), SYM_REDSTONE_BLOCK)
+    for i in 1i32..=12i32 {
+        let _ = world.set_block(xb_math.BlockPos.new(i, 64, 0), SYM_STONE)
+    }
+    let plan12 = resolve_piston_structure(eng.table, world, p12, xb_math.Direction.East, true)
+    assert plan12.status == PistonStatus.Ok
+    assert plan12.to_push.len() == 12u64
+    assert execute_piston(mut eng, mut world, p12, true, 0u64, mut events)
+    assert world.get_block(xb_math.BlockPos.new(13, 64, 0)) == sym_moving_piston_id(xb_math.Direction.East)
+    finish_moving_pistons(mut eng, mut world, 0u64, mut events)
+    assert world.get_block(xb_math.BlockPos.new(13, 64, 0)) == SYM_STONE
+
+    // 13 blocks -> Blocked
+    let p13 = xb_math.BlockPos.new(0, 64, 3)
+    let _ = world.set_block(p13, sym_piston_id(xb_math.Direction.East, false))
+    for i in 1i32..=13i32 {
+        let _ = world.set_block(xb_math.BlockPos.new(i, 64, 3), SYM_STONE)
+    }
+    let plan13 = resolve_piston_structure(eng.table, world, p13, xb_math.Direction.East, true)
+    assert plan13.status == PistonStatus.Blocked
+    assert !execute_piston(mut eng, mut world, p13, true, 0u64, mut events)
+
+    // Obsidian -> Blocked
+    let po = xb_math.BlockPos.new(0, 64, 6)
+    let _ = world.set_block(po, sym_piston_id(xb_math.Direction.East, false))
+    let _ = world.set_block(xb_math.BlockPos.new(1, 64, 6), SYM_STONE)
+    let _ = world.set_block(xb_math.BlockPos.new(2, 64, 6), SYM_OBSIDIAN)
+    assert resolve_piston_structure(eng.table, world, po, xb_math.Direction.East, true).status == PistonStatus.Blocked
+
+    // Torch at end of push -> destroyed into to_destroy
+    let pd = xb_math.BlockPos.new(0, 64, 9)
+    let _ = world.set_block(pd, sym_piston_id(xb_math.Direction.East, false))
+    let _ = world.set_block(pd.offset(-1, 0, 0), SYM_REDSTONE_BLOCK)
+    let _ = world.set_block(xb_math.BlockPos.new(1, 64, 9), SYM_STONE)
+    let _ = world.set_block(xb_math.BlockPos.new(2, 64, 9), SYM_TORCH_DECO)
+    let pland = resolve_piston_structure(eng.table, world, pd, xb_math.Direction.East, true)
+    assert pland.status == PistonStatus.Ok
+    assert pland.to_push.len() == 1u64
+    assert pland.to_destroy.len() == 1u64
+    assert execute_piston(mut eng, mut world, pd, true, 0u64, mut events)
+    finish_moving_pistons(mut eng, mut world, 0u64, mut events)
+    assert world.get_block(xb_math.BlockPos.new(2, 64, 9)) == SYM_STONE
+}
+
+test "slime sticks to stone, honey does NOT stick to slime, and sticky piston spits on 1-tick pulse" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let events: Vec<RedstoneEvent> = []
+
+    assert !can_stick_together(eng.table, SYM_SLIME, SYM_HONEY)
+    assert !can_stick_together(eng.table, SYM_HONEY, SYM_SLIME)
+    assert can_stick_together(eng.table, SYM_SLIME, SYM_STONE)
+    assert can_stick_together(eng.table, SYM_HONEY, SYM_STONE)
+
+    // Piston pushes slime at (1,64,0) with stone glued at (1,64,1) and honey adjacent at (1,64,-1)
+    // Slime pulls stone along (+Z), MUST leave honey behind (-Z)!
+    let p = xb_math.BlockPos.new(0, 64, 0)
+    let slime = xb_math.BlockPos.new(1, 64, 0)
+    let side_stone = xb_math.BlockPos.new(1, 64, 1)
+    let side_honey = xb_math.BlockPos.new(1, 64, -1)
+    let _ = world.set_block(p, sym_sticky_piston_id(xb_math.Direction.East, false))
+    let _ = world.set_block(slime, SYM_SLIME)
+    let _ = world.set_block(side_stone, SYM_STONE)
+    let _ = world.set_block(side_honey, SYM_HONEY)
+    let power = p.offset(-1, 0, 0)
+    let _ = world.set_block(power, SYM_REDSTONE_BLOCK)
+
+    assert execute_piston(mut eng, mut world, p, true, 0u64, mut events)
+    assert world.get_block(xb_math.BlockPos.new(2, 64, 0)) == sym_moving_piston_id(xb_math.Direction.East)
+    finish_moving_pistons(mut eng, mut world, 0u64, mut events)
+    assert world.get_block(xb_math.BlockPos.new(2, 64, 0)) == SYM_SLIME
+    assert world.get_block(xb_math.BlockPos.new(2, 64, 1)) == SYM_STONE
+    // Honey stayed at x=1!
+    assert world.get_block(side_honey) == SYM_HONEY
+    assert world.get_block(xb_math.BlockPos.new(2, 64, -1)) == SYM_AIR
+
+    // Normal retract at tick 10 (pulse = 10 > 2) pulls slime + stone back!
+    let _ = world.set_block(power, SYM_AIR)
+    assert execute_piston(mut eng, mut world, p, false, 10u64, mut events)
+    finish_moving_pistons(mut eng, mut world, 10u64, mut events)
+    assert world.get_block(slime) == SYM_SLIME
+    assert world.get_block(side_stone) == SYM_STONE
+
+    // 1-tick pulse block spitting: extend at t=20, retract at t=21 -> leaves block at x=2!
+    let _ = world.set_block(power, SYM_REDSTONE_BLOCK)
+    assert execute_piston(mut eng, mut world, p, true, 20u64, mut events)
+    assert world.get_block(xb_math.BlockPos.new(2, 64, 0)) == sym_moving_piston_id(xb_math.Direction.East)
+    events.clear()
+    let _ = world.set_block(power, SYM_AIR)
+    assert execute_piston(mut eng, mut world, p, false, 21u64, mut events)
+    finish_moving_pistons(mut eng, mut world, 21u64, mut events)
+    assert world.get_block(xb_math.BlockPos.new(2, 64, 0)) == SYM_SLIME
+    assert world.get_block(xb_math.BlockPos.new(1, 64, 0)) == SYM_AIR
+    assert events.len() == 1u64
+    let spat = match events[0] {
+        RedstoneEvent.PistonRetract { spat_block, .. } => spat_block,
+        _ => false,
+    }
+    assert spat
+}
+
+// ---------------------------------------------------------------------------
+// 8. Zero-alloc @budget guard & VM fuzz test
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn idle_step_under_budget(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    tick: u64,
+    mut events: Vec<RedstoneEvent>,
+) -> u64 {
+    step_redstone_tick(mut eng, mut world, tick, mut events)
+}
+
+test "idle step_redstone_tick satisfies @budget(max_heap_allocs: 0)" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let events: Vec<RedstoneEvent> = Vec.with_capacity(8)
+    // Schedule a future tick so scheduler is non-empty, yet idle at tick 0..9
+    let _ = eng.scheduler.schedule(xb_math.BlockPos.new(0, 64, 0), 1u32, 0u64, 50u64, TickPriority.Normal)
+    for t in 0u64..10u64 {
+        assert idle_step_under_budget(mut eng, mut world, t, mut events) == 0u64
+    }
+}
+
+test "fuzz scheduler ordering, dust decay bounds, and piston push limit 12" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let _ = seed
+    // 1. Fuzz TickScheduler strict ordering invariant
+    let sched = TickScheduler.new()
+    let n_ticks = random.uint_span(4u64, 32u64)
+    for _ in 0..n_ticks {
+        let px = random.int_span(0, 7).to_i32()
+        let pz = random.int_span(0, 7).to_i32()
+        let target = random.uint_span(0u64, 4u64).to_u32()
+        let delay = random.uint_span(0u64, 8u64)
+        let prio = random.int_span(-3, 3).to_i8()
+        let _ = sched.schedule_raw(xb_math.BlockPos.new(px, 64, pz), target, 0u64, delay, prio)
+    }
+    let prev: Option<ScheduledBlockTick> = .None
+    loop {
+        let .Some(cur) = sched.pop_due(100u64) else { break }
+        if prev is .Some(p) {
+            assert tick_precedes(p, cur)
+        }
+        prev = .Some(cur)
+    }
+    assert sched.is_empty()
+
+    // 2. Fuzz PistonStructureResolver never exceeds PISTON_PUSH_LIMIT (12)
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let piston_pos = xb_math.BlockPos.new(2, 64, 8)
+    let facing = xb_math.Direction.East
+    let _ = world.set_block(piston_pos, sym_sticky_piston_id(facing, false))
+    let edits = random.uint_span(6u64, 28u64)
+    for _ in 0..edits {
+        let x = random.int_span(3, 14).to_i32()
+        let y = random.int_span(63, 65).to_i32()
+        let z = random.int_span(6, 10).to_i32()
+        let kind = random.pick(7u64)
+        let st = match kind {
+            0u64 => SYM_AIR,
+            1u64 => SYM_STONE,
+            2u64 => SYM_SLIME,
+            3u64 => SYM_HONEY,
+            4u64 => SYM_OBSIDIAN,
+            5u64 => SYM_TORCH_DECO,
+            _ => sym_wire_id(0u8),
+        }
+        let _ = world.set_block(xb_math.BlockPos.new(x, y, z), st)
+    }
+    let plan = resolve_piston_structure(eng.table, world, piston_pos, facing, true)
+    if plan.status == PistonStatus.Ok {
+        assert plan.to_push.len() <= PISTON_PUSH_LIMIT
+    }
+}
+
+test "observers trigger on dust power change, lamp lit flip, repeater lock, and dispenser trigger" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let events: Vec<RedstoneEvent> = []
+
+    // 1. Dust power change triggers observer facing East at (-1, 64, 0) watching dust at (0, 64, 0)
+    let dust_pos = xb_math.BlockPos.new(0, 64, 0)
+    let obs_dust = xb_math.BlockPos.new(-1, 64, 0)
+    let rb_pos = xb_math.BlockPos.new(1, 64, 0)
+    let _ = world.set_block(dust_pos, sym_wire_id(0u8))
+    let _ = world.set_block(obs_dust, sym_observer_id(xb_math.Direction.East, false))
+    let _ = world.set_block(rb_pos, SYM_REDSTONE_BLOCK)
+    eng.notify_block_changed_with_events(mut world, rb_pos, 0u64, mut events)
+    assert eng.table.info(world.get_block(dust_pos)).power == 15u8
+    let _ = step_redstone_tick(mut eng, mut world, 2u64, mut events)
+    assert eng.table.info(world.get_block(obs_dust)).lit
+
+    // 2. Redstone lamp turn-on & turn-off trigger observer
+    let lamp_pos = xb_math.BlockPos.new(0, 64, 6)
+    let obs_lamp = xb_math.BlockPos.new(0, 64, 5)
+    let lamp_src = xb_math.BlockPos.new(1, 64, 6)
+    let _ = world.set_block(lamp_pos, sym_lamp_id(false))
+    let _ = world.set_block(obs_lamp, sym_observer_id(xb_math.Direction.South, false))
+    let _ = world.set_block(lamp_src, SYM_REDSTONE_BLOCK)
+    eng.notify_block_changed_with_events(mut world, lamp_src, 10u64, mut events)
+    assert eng.table.info(world.get_block(lamp_pos)).lit
+    let _ = step_redstone_tick(mut eng, mut world, 12u64, mut events)
+    assert eng.table.info(world.get_block(obs_lamp)).lit
+    // Let observer pulse end
+    let _ = step_redstone_tick(mut eng, mut world, 14u64, mut events)
+    assert !eng.table.info(world.get_block(obs_lamp)).lit
+    // Turn off lamp (scheduled 4t delay -> tick 24), then observer fires 2t later -> tick 26
+    let _ = world.set_block(lamp_src, SYM_AIR)
+    eng.notify_block_changed_with_events(mut world, lamp_src, 20u64, mut events)
+    let _ = step_redstone_tick(mut eng, mut world, 24u64, mut events)
+    assert !eng.table.info(world.get_block(lamp_pos)).lit
+    let _ = step_redstone_tick(mut eng, mut world, 26u64, mut events)
+    assert eng.table.info(world.get_block(obs_lamp)).lit
+    let _ = step_redstone_tick(mut eng, mut world, 28u64, mut events)
+
+    // 3. Repeater lock flip triggers observer
+    let rep_pos = xb_math.BlockPos.new(0, 64, 12)
+    let obs_rep = xb_math.BlockPos.new(0, 64, 13)
+    let side_rep = xb_math.BlockPos.new(1, 64, 12)
+    let side_src = xb_math.BlockPos.new(2, 64, 12)
+    let _ = world.set_block(rep_pos, sym_repeater_id(xb_math.Direction.North, 1u8, false, RepeaterLock.Unlocked))
+    let _ = world.set_block(obs_rep, sym_observer_id(xb_math.Direction.North, false))
+    let _ = world.set_block(side_rep, sym_repeater_id(xb_math.Direction.East, 1u8, true, RepeaterLock.Unlocked))
+    let _ = world.set_block(side_src, SYM_REDSTONE_BLOCK)
+    eng.notify_block_changed_with_events(mut world, side_rep, 30u64, mut events)
+    assert eng.table.info(world.get_block(rep_pos)).locked
+    let _ = step_redstone_tick(mut eng, mut world, 32u64, mut events)
+    assert eng.table.info(world.get_block(obs_rep)).lit
+    let _ = step_redstone_tick(mut eng, mut world, 34u64, mut events)
+
+    // 4. Dispenser triggered flip triggers observer
+    let disp_pos = xb_math.BlockPos.new(0, 64, 18)
+    let obs_disp = xb_math.BlockPos.new(0, 64, 17)
+    let disp_src = xb_math.BlockPos.new(1, 64, 18)
+    let _ = world.set_block(disp_pos, sym_dispenser_id(xb_math.Direction.North, false))
+    let _ = world.set_block(obs_disp, sym_observer_id(xb_math.Direction.South, false))
+    let _ = world.set_block(disp_src, SYM_REDSTONE_BLOCK)
+    eng.notify_block_changed_with_events(mut world, disp_src, 40u64, mut events)
+    assert eng.table.info(world.get_block(disp_pos)).lit
+    let _ = step_redstone_tick(mut eng, mut world, 42u64, mut events)
+    assert eng.table.info(world.get_block(obs_disp)).lit
+}
+
+test "mutual two-piston ping-pong terminates safely without stack overflow" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let events: Vec<RedstoneEvent> = []
+
+    // Piston A at (0, 64, 0) faces East; Piston B at (3, 64, 0) faces West; redstone block at (1, 64, 0).
+    let pa = xb_math.BlockPos.new(0, 64, 0)
+    let rb = xb_math.BlockPos.new(1, 64, 0)
+    let pb = xb_math.BlockPos.new(3, 64, 0)
+    let _ = world.set_block(pa, sym_piston_id(xb_math.Direction.East, false))
+    let _ = world.set_block(rb, SYM_REDSTONE_BLOCK)
+    let _ = world.set_block(pb, sym_piston_id(xb_math.Direction.West, false))
+
+    // Extending A pushes redstone block into B's face, which previously cleared A's guard.
+    let _ = execute_piston(mut eng, mut world, pa, true, 0u64, mut events)
+    assert eng.active_pistons.is_empty()
+    assert eng.piston_depth == 0u32
+}
+
+test "sticky piston reorder_at_collision branches perpendicular glue on collided slime" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+
+    // Push East from (0,64,0):
+    // Line 1 hits slime at (1,64,0) -> branches North to (1,64,-1) slime -> branches East to (2,64,-1) stone,
+    // which loops back South via (2,64,0) slime! Wait: build an L-loop where the forward walk collides
+    // with an earlier entry in `to_push` while carrying a new slime block at (2,64,1) with a stone at (2,64,2).
+    let p = xb_math.BlockPos.new(0, 64, 0)
+    let _ = world.set_block(p, sym_sticky_piston_id(xb_math.Direction.East, false))
+    // Forward spine: (1,64,0)=slime, (2,64,0)=slime
+    let _ = world.set_block(xb_math.BlockPos.new(1, 64, 0), SYM_SLIME)
+    let _ = world.set_block(xb_math.BlockPos.new(2, 64, 0), SYM_SLIME)
+    // Branch from (1,64,0) South to (1,64,1)=slime
+    let _ = world.set_block(xb_math.BlockPos.new(1, 64, 1), SYM_SLIME)
+    // Branch from (2,64,0) South to (2,64,1)=slime, plus East/West/Up glue from (1,64,1):
+    // Use a backward-pulled slime at (1,64,1) colliding forward into (2,64,1) already pushed!
+    let _ = world.set_block(xb_math.BlockPos.new(2, 64, 1), SYM_SLIME)
+    let _ = world.set_block(xb_math.BlockPos.new(1, 64, 2), SYM_SLIME)
+    let _ = world.set_block(xb_math.BlockPos.new(0, 64, 2), SYM_SLIME)
+    let _ = world.set_block(xb_math.BlockPos.new(0, 64, 3), SYM_STONE)
+
+    let plan = resolve_piston_structure(eng.table, world, p, xb_math.Direction.East, true)
+    assert plan.status == PistonStatus.Ok
+    // Ensure (0,64,3) attached to the reordered slime block (0,64,2) was included!
+    let found = false
+    for i in 0..plan.to_push.len() {
+        if plan.to_push[i] == xb_math.BlockPos.new(0, 64, 3) {
+            found = true
+        }
+    }
+    assert found
+}
+
+test "RedstoneEngine.purge_chunk clears chunk state without affecting other chunks" {
+    let eng = RedstoneEngine.symbolic()
+    let c0 = xb_math.ChunkPos.new(0, 0)
+    let p0 = xb_math.BlockPos.new(2, 64, 2)
+    let p1 = xb_math.BlockPos.new(18, 64, 2)
+
+    let _ = eng.scheduler.schedule(p0, 1u32, 0u64, 5u64, TickPriority.Normal)
+    let _ = eng.scheduler.schedule(p1, 1u32, 0u64, 5u64, TickPriority.Normal)
+    eng.comparator_overrides.insert(p0.pack_long(), 9u8)
+    eng.comparator_overrides.insert(p1.pack_long(), 7u8)
+    eng.comparator_outputs.insert(p0.pack_long(), 4u8)
+    eng.piston_extended_tick.insert(p0.pack_long(), 10u64)
+    let _ = eng.pending_dispenser_fire.insert(p0.pack_long())
+
+    let purged = eng.purge_chunk(c0)
+    assert purged == 5u64
+    assert eng.scheduler.len() == 1u64
+    assert eng.comparator_overrides.lookup(p0.pack_long()).is_none()
+    assert eng.comparator_overrides.lookup(p1.pack_long()) == .Some(7u8)
+    assert eng.comparator_outputs.lookup(p0.pack_long()).is_none()
+    assert eng.piston_extended_tick.lookup(p0.pack_long()).is_none()
+    assert !eng.pending_dispenser_fire.contains(p0.pack_long())
+}

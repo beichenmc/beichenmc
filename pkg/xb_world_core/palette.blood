@@ -1,0 +1,1666 @@
+/// MC 26.4 paletted containers for chunk section blocks and biomes, plus
+/// low-level network wire encoders (`FriendlyByteBuf` / `ByteBufCodecs`).
+///
+/// Wire format (MC 26.4 / protocol 778):
+/// - Both block-state and biome containers encode 16x16x16 (4,096 entries)
+///   with `y`-major index `((y << 8) | (z << 4) | x)`.
+/// - Prefix is `u8 bits`, then palette (`VarInt` id for `SingleValue`,
+///   `VarInt len` + `VarInt` entries for `Indirect`, empty for `Direct`),
+///   then fixed-size big-endian `u64` words with NO length prefix.
+/// - `BiomePalette` stores 4x4x4 quart biomes (64 entries) in RAM and expands
+///   each quart to its 4x4x4 sub-cube on wire encoding for MC 26.4 parity.
+namespace xb_world_core
+
+pub const BLOCK_SECTION_ENTRIES: u64 = 4096
+pub const BIOME_QUART_ENTRIES: u64 = 64
+pub const BIOME_WIRE_ENTRIES: u64 = 4096
+pub const DEFAULT_BLOCK_DIRECT_BITS: u8 = 16u8
+pub const DEFAULT_BIOME_DIRECT_BITS: u8 = 9u8
+
+/// Ceiling log2 matching vanilla `Mth.ceillog2` (`0` for `n <= 1`).
+pub fn ceil_log2(n: u64) -> u8 {
+    if n <= 1 {
+        return 0u8
+    }
+    let v = n - 1
+    loop (bits: u8 = 0u8, rem: u64 = v) {
+        if rem == 0 {
+            break bits
+        }
+        continue(bits + 1u8, rem >> 1)
+    }
+}
+
+/// Recommended `Direct` bit width for block states (`max(ceil_log2(state_count), 9)`).
+pub fn block_direct_bits(state_count: u64) -> u8 {
+    let b = ceil_log2(state_count)
+    if b < 9u8 { 9u8 } else { b }
+}
+
+/// Recommended `Direct` bit width for biomes (`max(ceil_log2(biome_count), 9)`).
+/// MC 26.4 `ContainerKind::Biomes` treats `1..=8` as indirect palettes and `>= 9` as Direct/Global.
+pub fn biome_direct_bits(biome_count: u64) -> u8 {
+    let b = ceil_log2(biome_count)
+    if b < 9u8 { 9u8 } else { b }
+}
+
+/// Section-local block index `((y << 8) | (z << 4) | x)` for `0..16`.
+@inline(always)
+pub fn block_index(x: u64, y: u64, z: u64) -> u64 {
+    ((y & 15) << 8) | ((z & 15) << 4) | (x & 15)
+}
+
+/// Section-local quart biome index `((qy << 4) | (qz << 2) | qx)` for `0..4`.
+pub fn biome_quart_index(qx: u64, qy: u64, qz: u64) -> u64 {
+    ((qy & 3) << 4) | ((qz & 3) << 2) | (qx & 3)
+}
+
+/// Exact encoded byte length of an unsigned Minecraft VarInt (`1..=5`).
+pub fn varint_len(value: u32) -> u64 {
+    loop (v: u32 = value, len: u64 = 1) {
+        let rest = v >> 7u32
+        if rest == 0u32 {
+            break len
+        }
+        continue(rest, len + 1)
+    }
+}
+
+/// Encodes an unsigned 64-bit value as a Minecraft VarLong (`1..=10` bytes).
+pub fn write_varlong(value: u64, mut out: std.bytes.Bytes) {
+    loop (v: u64 = value) {
+        let low = (v & 127).to_u8()
+        let rest = v >> 7
+        if rest == 0 {
+            out.push_byte(low)
+            break
+        }
+        out.push_byte(low | 128u8)
+        continue(rest)
+    }
+}
+
+@overflow(wrap)
+priv fn write_longs_be_n(longs: [u64], n: u64, mut out: std.bytes.Bytes) {
+    if n == 0u64 {
+        return
+    }
+    out.reserve(n * 8u64)
+    for i in 0..n {
+        out.push_u64_be(longs[i])
+    }
+}
+
+/// Writes `u64` words in big-endian byte order with NO length prefix
+/// (`FriendlyByteBuf.writeFixedSizeLongArray`).
+pub fn write_longs_be(longs: [u64], mut out: std.bytes.Bytes) {
+    write_longs_be_n(longs, longs.len(), mut out)
+}
+
+/// Writes `VarInt(longs.len())` followed by big-endian `u64` words
+/// (`FriendlyByteBuf.writeLongArray`).
+pub fn write_long_array_be(longs: [u64], mut out: std.bytes.Bytes) {
+    xb_compat.encode_varint(longs.len().to_u32(), mut out)
+    write_longs_be(longs, mut out)
+}
+
+@overflow(wrap)
+priv fn bitset_le_byte_len(mask: u64) -> u64 {
+    loop (n: u64 = 8u64) {
+        if n == 0u64 {
+            break 0u64
+        }
+        let b = ((mask >> ((n - 1u64) * 8u64)) & 0xFFu64).to_u8()
+        if b != 0u8 {
+            break n
+        }
+        continue(n - 1u64)
+    }
+}
+
+/// Writes a single-word bitset using MC 26.3+/26.4 `ByteBufCodecs.BIT_SET`:
+/// `VarInt(byte_len)` followed by little-endian bytes with trailing zero bytes trimmed.
+pub fn write_bitset_le(mask: u64, mut out: std.bytes.Bytes) {
+    let len = bitset_le_byte_len(mask)
+    xb_compat.encode_varint(len.to_u32(), mut out)
+    for i in 0..len {
+        out.push_byte(((mask >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+/// Byte size of `write_bitset_le(mask)`.
+pub fn bitset_le_len(mask: u64) -> u64 {
+    let len = bitset_le_byte_len(mask)
+    varint_len(len.to_u32()) + len
+}
+
+priv fn make_zero_u64_vec(len: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(len)
+    for _ in 0..len {
+        v.push(0)
+    }
+    v
+}
+
+// Actual non-spanning packed-word counts for the fixed 4,096-entry block
+// section and 64-entry biome quart layouts at bits 1..=8, indexed by
+// `bits - 1`. Indirect set paths read these instead of dividing per call.
+priv const BLOCK_SECTION_PACK_WORDS: [u64; 8] = [64, 128, 196, 256, 342, 410, 456, 512]
+priv const BIOME_QUART_PACK_WORDS: [u64; 8] = [1, 2, 4, 4, 6, 7, 8, 8]
+
+@inline
+priv fn pack_entry_count(bits: u8, count: u64) -> u64 {
+    if bits >= 1u8 && bits <= 8u8 {
+        if count == BLOCK_SECTION_ENTRIES {
+            return BLOCK_SECTION_PACK_WORDS[(bits - 1u8).to_u64()]
+        }
+        if count == BIOME_QUART_ENTRIES {
+            return BIOME_QUART_PACK_WORDS[(bits - 1u8).to_u64()]
+        }
+    }
+    xb_math.packed_u64_len(bits.to_u32(), count)
+}
+
+priv fn sanitize_block_direct_bits(direct_bits: u8) -> u8 {
+    if direct_bits < 9u8 { DEFAULT_BLOCK_DIRECT_BITS } else if direct_bits > 32u8 { 32u8 } else { direct_bits }
+}
+
+priv fn sanitize_biome_direct_bits(direct_bits: u8) -> u8 {
+    if direct_bits < 9u8 { DEFAULT_BIOME_DIRECT_BITS } else if direct_bits > 32u8 { 32u8 } else { direct_bits }
+}
+
+// Indirect palettes keep an open-addressing index in the tail of `data` after
+// the packed words: 2 * capacity bytes of palette indices with 0 meaning empty.
+// Index 0 is checked directly against `palette[0]`, so pids 1..255 fit in one
+// byte without a sentinel collision. SingleValue and Direct keep no index.
+@inline
+@overflow(wrap)
+priv fn lookup_slots(bits: u8) -> u64 {
+    1u64 << (bits.to_u64() + 1u64)
+}
+
+@inline
+priv fn lookup_words(bits: u8) -> u64 {
+    (lookup_slots(bits) + 7u64) >> 3u64
+}
+
+@inline
+@overflow(wrap)
+priv fn lookup_hash(state: u32, bits: u8) -> u64 {
+    let h = state * 2654435761u32
+    (h >> (31u32 - bits.to_u32())).to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn lookup_get_byte(data: [u64], base: u64, slot: u64) -> u8 {
+    let word = data[base + (slot >> 3u64)]
+    ((word >> ((slot & 7u64) * 8u64)) & 0xFFu64).to_u8()
+}
+
+@overflow(wrap)
+priv fn lookup_set_byte(mut data: Vec<u64>, base: u64, slot: u64, value: u8) {
+    let word_idx = base + (slot >> 3u64)
+    let shift = (slot & 7u64) * 8u64
+    let dlen = data.len()
+    let dmut = data.items.slice_mut(0, dlen)
+    let mask = 0xFFu64 << shift
+    dmut[word_idx] = (dmut[word_idx] & (mask ^ std.u64.MAX)) | (value.to_u64() << shift)
+}
+
+@inline
+priv fn lookup_find(
+    data: [u64],
+    palette: [u32],
+    bits: u8,
+    base: u64,
+    state: u32,
+) -> Option<u32> {
+    if palette.len() == 0 {
+        return .None
+    }
+    if palette[0] == state {
+        return .Some(0u32)
+    }
+    let slots = lookup_slots(bits)
+    let mask = slots - 1u64
+    let start = lookup_hash(state, bits)
+    loop (slot: u64 = start, probes: u64 = 0u64) {
+        if probes >= slots {
+            break .None
+        }
+        let pid = lookup_get_byte(data, base, slot)
+        if pid == 0u8 {
+            break .None
+        }
+        let pu = pid.to_u64()
+        if pu < palette.len() && palette[pu] == state {
+            break .Some(pid.to_u32())
+        }
+        continue((slot + 1u64) & mask, probes + 1u64)
+    }
+}
+
+@overflow(wrap)
+priv fn lookup_insert(
+    mut data: Vec<u64>,
+    palette: [u32],
+    bits: u8,
+    base: u64,
+    pid: u32,
+) {
+    let slots = lookup_slots(bits)
+    let mask = slots - 1u64
+    let state = palette[pid.to_u64()]
+    let start = lookup_hash(state, bits)
+    loop (slot: u64 = start) {
+        let existing = lookup_get_byte(data.view_of(), base, slot)
+        if existing == 0u8 {
+            lookup_set_byte(mut data, base, slot, pid.to_u8())
+            break
+        }
+        continue((slot + 1u64) & mask)
+    }
+}
+
+priv fn clear_lookup(mut data: Vec<u64>, base: u64) {
+    let dlen = data.len()
+    if dlen <= base {
+        return
+    }
+    let dmut = data.items.slice_mut(base, dlen)
+    let n = dlen - base
+    for i in 0..n {
+        dmut[i] = 0u64
+    }
+}
+
+priv fn rebuild_palette_lookup(
+    mut data: Vec<u64>,
+    palette: [u32],
+    bits: u8,
+    base: u64,
+) {
+    clear_lookup(mut data, base)
+    for pid in 1u64..palette.len() {
+        let state = palette[pid]
+        if lookup_find(data.view_of(), palette, bits, base, state) is .None {
+            lookup_insert(mut data, palette, bits, base, pid.to_u32())
+        }
+    }
+}
+
+priv fn ensure_palette_lookup(
+    mut data: Vec<u64>,
+    palette: [u32],
+    bits: u8,
+    base: u64,
+) {
+    let need = base + lookup_words(bits)
+    let len = data.len()
+    if len >= need {
+        return
+    }
+    let missing = need - len
+    data.reserve(missing)
+    for _ in 0..missing {
+        data.push(0u64)
+    }
+    rebuild_palette_lookup(mut data, palette, bits, base)
+}
+
+priv fn make_indirect_data(bits: u8, entries: u64) -> Vec<u64> {
+    let words = pack_entry_count(bits, entries) + lookup_words(bits)
+    make_zero_u64_vec(words)
+}
+
+@inline
+priv fn packed_set_vec(bits: u32, mut data: Vec<u64>, idx: u64, value: u32) {
+    let dlen = data.len()
+    let dmut = data.items.slice_mut(0, dlen)
+    xb_math.set_packed_u64(bits, mut dmut, idx, value)
+}
+
+@overflow(wrap)
+priv fn repack_packed(
+    bits: u8,
+    next_bits: u8,
+    entries: u64,
+    src: [u64],
+    mut dst: [u64],
+) {
+    let src_bits = bits.to_u64()
+    let dst_bits = next_bits.to_u64()
+    let src_vpl = 64u64 / src_bits
+    let dst_vpl = 64u64 / dst_bits
+    let src_mask = (1u64 << src_bits) - 1u64
+    let src_words = pack_entry_count(bits, entries)
+    let dst_words = pack_entry_count(next_bits, entries)
+    let idx: u64 = 0u64
+    let dst_acc: u64 = 0u64
+    let dst_slot: u64 = 0u64
+    let dst_word: u64 = 0u64
+    for sw in 0..src_words {
+        if idx >= entries {
+            break
+        }
+        let word = src[sw]
+        for slot in 0..src_vpl {
+            if idx >= entries {
+                break
+            }
+            let val = (word >> (slot * src_bits)) & src_mask
+            dst_acc = dst_acc | (val << (dst_slot * dst_bits))
+            dst_slot += 1u64
+            if dst_slot == dst_vpl {
+                dst[dst_word] = dst_acc
+                dst_word += 1u64
+                dst_acc = 0u64
+                dst_slot = 0u64
+            }
+            idx += 1u64
+        }
+    }
+    if dst_slot > 0u64 && dst_word < dst_words {
+        dst[dst_word] = dst_acc
+    }
+}
+
+@overflow(wrap)
+priv fn remap_packed_to_direct(
+    bits: u8,
+    direct_bits: u8,
+    entries: u64,
+    palette: [u32],
+    src: [u64],
+    mut dst: [u64],
+) {
+    let src_bits = bits.to_u64()
+    let dst_bits = direct_bits.to_u64()
+    let src_vpl = 64u64 / src_bits
+    let dst_vpl = 64u64 / dst_bits
+    let src_mask = (1u64 << src_bits) - 1u64
+    let dst_mask = (1u64 << dst_bits) - 1u64
+    let src_words = pack_entry_count(bits, entries)
+    let dst_words = pack_entry_count(direct_bits, entries)
+    let idx: u64 = 0u64
+    let dst_acc: u64 = 0u64
+    let dst_slot: u64 = 0u64
+    let dst_word: u64 = 0u64
+    for sw in 0..src_words {
+        if idx >= entries {
+            break
+        }
+        let word = src[sw]
+        for slot in 0..src_vpl {
+            if idx >= entries {
+                break
+            }
+            let pid = (word >> (slot * src_bits)) & src_mask
+            let val = palette[pid].to_u64() & dst_mask
+            dst_acc = dst_acc | (val << (dst_slot * dst_bits))
+            dst_slot += 1u64
+            if dst_slot == dst_vpl {
+                dst[dst_word] = dst_acc
+                dst_word += 1u64
+                dst_acc = 0u64
+                dst_slot = 0u64
+            }
+            idx += 1u64
+        }
+    }
+    if dst_slot > 0u64 && dst_word < dst_words {
+        dst[dst_word] = dst_acc
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BlockPalette (4,096 entries = 16x16x16)
+// ---------------------------------------------------------------------------
+
+/// Paletted container for 4,096 block-state IDs in a 16x16x16 chunk section.
+pub enum BlockPalette {
+    SingleValue { state: u32 }
+    Indirect { bits: u8, palette: Vec<u32>, data: Vec<u64> }
+    Direct { bits: u8, data: Vec<u64> }
+}
+
+pub fn BlockPalette.single(state: u32) -> BlockPalette {
+    .SingleValue { state }
+}
+
+pub fn BlockPalette.air() -> BlockPalette {
+    .SingleValue { state: 0u32 }
+}
+
+pub fn BlockPalette.bits(p: BlockPalette) -> u8 {
+    match p {
+        .SingleValue { .. } => 0u8,
+        .Indirect { bits, .. } => bits,
+        .Direct { bits, .. } => bits,
+    }
+}
+
+pub fn BlockPalette.is_single(p: BlockPalette) -> bool {
+    p is .SingleValue { .. }
+}
+
+pub fn BlockPalette.single_value(p: BlockPalette) -> Option<u32> {
+    match p {
+        .SingleValue { state } => .Some(state),
+        _ => .None,
+    }
+}
+
+pub fn BlockPalette.palette_len(p: BlockPalette) -> u64 {
+    match p {
+        .SingleValue { .. } => 1,
+        .Indirect { palette, .. } => palette.len(),
+        .Direct { .. } => 0,
+    }
+}
+
+/// Palette entry at index `i` for `SingleValue`/`Indirect` palettes; `None` for `Direct`.
+pub fn BlockPalette.palette_entry(p: BlockPalette, i: u64) -> Option<u32> {
+    match p {
+        .SingleValue { state } => if i == 0u64 { .Some(state) } else { .None },
+        .Indirect { palette, .. } => if i < palette.len() { .Some(palette[i]) } else { .None },
+        .Direct { .. } => .None,
+    }
+}
+
+/// O(1) zero-allocation block-state lookup by section-local `(x, y, z)` in `0..16`.
+@inline(always)
+pub fn BlockPalette.get(p: BlockPalette, x: u64, y: u64, z: u64) -> u32 {
+    p.get_at(block_index(x, y, z))
+}
+
+/// O(1) zero-allocation block-state lookup by pre-packed index `0..4096`.
+@inline(always)
+pub fn BlockPalette.get_at(p: BlockPalette, idx: u64) -> u32 {
+    match p {
+        .SingleValue { state } => state,
+        .Indirect { bits, palette, data } => {
+            // 4-bit indirect is the common freshly generated/edited section width:
+            // 16 non-spanning nibbles per word, so index/word and shift are shifts.
+            if bits == 4u8 {
+                let word = data[idx >> 4]
+                let pid = (word >> ((idx & 15u64) * 4u64)) & 0xFu64
+                palette[pid]
+            } else {
+                let pid = xb_math.get_packed_u64(bits.to_u32(), data.view_of(), idx)
+                palette[pid.to_u64()]
+            }
+        }
+        .Direct { bits, data } => xb_math.get_packed_u64(bits.to_u32(), data.view_of(), idx),
+    }
+}
+
+/// Sets block state at `(x, y, z)` and returns the previous state ID.
+/// Promotes `SingleValue -> Indirect(4) -> ... -> Indirect(8) -> Direct` on demand.
+/// Zero heap allocations when the state is already representable in the current palette.
+pub fn BlockPalette.set(mut p: BlockPalette, x: u64, y: u64, z: u64, state: u32) -> u32 {
+    p.set_with_direct_bits(x, y, z, state, DEFAULT_BLOCK_DIRECT_BITS)
+}
+
+/// Sets block state at `(x, y, z)` using `direct_bits` if promoted to `Direct`.
+pub fn BlockPalette.set_with_direct_bits(
+    mut p: BlockPalette,
+    x: u64,
+    y: u64,
+    z: u64,
+    state: u32,
+    direct_bits: u8,
+) -> u32 {
+    p.set_at_with_direct_bits(block_index(x, y, z), state, direct_bits)
+}
+
+/// Sets block state at pre-packed index `0..4096`, returning previous state ID.
+@overflow(wrap)
+pub fn BlockPalette.set_at_with_direct_bits(
+    mut p: BlockPalette,
+    idx: u64,
+    state: u32,
+    direct_bits: u8,
+) -> u32 {
+    let cur = std.mem.replace(mut p, .SingleValue { state: 0u32 })
+    match cur {
+        .SingleValue { state: old } => {
+            if state == old {
+                p = .SingleValue { state: old }
+                return old
+            }
+            let new_bits: u8 = 4u8
+            let base = pack_entry_count(new_bits, BLOCK_SECTION_ENTRIES)
+            let data = make_indirect_data(new_bits, BLOCK_SECTION_ENTRIES)
+            let palette: Vec<u32> = Vec.with_capacity(16)
+            palette.push(old)
+            palette.push(state)
+            lookup_insert(mut data, palette.view_of(), new_bits, base, 1u32)
+            packed_set_vec(new_bits.to_u32(), mut data, idx, 1u32)
+            p = .Indirect { bits: new_bits, palette, data }
+            old
+        }
+        .Indirect { bits, palette, data } => {
+            let b32 = bits.to_u32()
+            if bits == 4u8 {
+                let widx = idx >> 4u64
+                let shift = (idx & 15u64) * 4u64
+                let word = data[widx]
+                let old_pid = (word >> shift) & 0xFu64
+                let old_state = palette[old_pid]
+                if old_state == state {
+                    p = .Indirect { bits, palette, data }
+                    return old_state
+                }
+                let plen = palette.len()
+                let base: u64 = 256u64
+                if data.len() < 260u64 {
+                    ensure_palette_lookup(mut data, palette.view_of(), bits, base)
+                }
+                if plen <= 8u64 {
+                    for pi in 0..plen {
+                        if palette[pi] == state {
+                            let dlen = data.len()
+                            let dmut = data.items.slice_mut(0, dlen)
+                            let mask = 0xFu64 << shift
+                            dmut[widx] = (word & (mask ^ std.u64.MAX)) | (pi << shift)
+                            p = .Indirect { bits, palette, data }
+                            return old_state
+                        }
+                    }
+                } else if lookup_find(data.view_of(), palette.view_of(), bits, base, state) is .Some(new_pid) {
+                    let dlen = data.len()
+                    let dmut = data.items.slice_mut(0, dlen)
+                    let mask = 0xFu64 << shift
+                    dmut[widx] = (word & (mask ^ std.u64.MAX)) | (new_pid.to_u64() << shift)
+                    p = .Indirect { bits, palette, data }
+                    return old_state
+                }
+                if plen < 16u64 {
+                    palette.push(state)
+                    lookup_insert(mut data, palette.view_of(), bits, base, plen.to_u32())
+                    let dlen = data.len()
+                    let dmut = data.items.slice_mut(0, dlen)
+                    let mask = 0xFu64 << shift
+                    dmut[widx] = (word & (mask ^ std.u64.MAX)) | (plen << shift)
+                    p = .Indirect { bits, palette, data }
+                    return old_state
+                }
+                let next_bits: u8 = 5u8
+                let next_base = pack_entry_count(next_bits, BLOCK_SECTION_ENTRIES)
+                let next_data = make_indirect_data(next_bits, BLOCK_SECTION_ENTRIES)
+                palette.push(state)
+                rebuild_palette_lookup(mut next_data, palette.view_of(), next_bits, next_base)
+                let ndmut = next_data.items.slice_mut(0, next_base)
+                repack_packed(bits, next_bits, BLOCK_SECTION_ENTRIES, data.view_of(), mut ndmut)
+                xb_math.set_packed_u64(next_bits.to_u32(), mut ndmut, idx, plen.to_u32())
+                p = .Indirect { bits: next_bits, palette, data: next_data }
+                return old_state
+            }
+            let old_pid = xb_math.get_packed_u64(b32, data.view_of(), idx)
+            let old_state = palette[old_pid.to_u64()]
+            if old_state == state {
+                p = .Indirect { bits, palette, data }
+                return old_state
+            }
+            let base = pack_entry_count(bits, BLOCK_SECTION_ENTRIES)
+            ensure_palette_lookup(mut data, palette.view_of(), bits, base)
+            if lookup_find(data.view_of(), palette.view_of(), bits, base, state) is .Some(new_pid) {
+                packed_set_vec(b32, mut data, idx, new_pid)
+                p = .Indirect { bits, palette, data }
+                return old_state
+            }
+            let max_entries: u64 = 1u64 << bits.to_u64()
+            let new_pid_u64 = palette.len()
+            if new_pid_u64 < max_entries {
+                palette.push(state)
+                lookup_insert(mut data, palette.view_of(), bits, base, new_pid_u64.to_u32())
+                packed_set_vec(b32, mut data, idx, new_pid_u64.to_u32())
+                p = .Indirect { bits, palette, data }
+                return old_state
+            }
+            // Resize indirect palette or promote to Direct at bits == 8.
+            if bits < 8u8 {
+                let next_bits = bits + 1u8
+                let next_base = pack_entry_count(next_bits, BLOCK_SECTION_ENTRIES)
+                let next_data = make_indirect_data(next_bits, BLOCK_SECTION_ENTRIES)
+                palette.push(state)
+                rebuild_palette_lookup(mut next_data, palette.view_of(), next_bits, next_base)
+                let ndmut = next_data.items.slice_mut(0, next_base)
+                repack_packed(bits, next_bits, BLOCK_SECTION_ENTRIES, data.view_of(), mut ndmut)
+                xb_math.set_packed_u64(next_bits.to_u32(), mut ndmut, idx, new_pid_u64.to_u32())
+                p = .Indirect { bits: next_bits, palette, data: next_data }
+                old_state
+            } else {
+                let dbits = sanitize_block_direct_bits(direct_bits)
+                let next_words = pack_entry_count(dbits, BLOCK_SECTION_ENTRIES)
+                let next_data = make_zero_u64_vec(next_words)
+                let ndmut = next_data.items.slice_mut(0, next_words)
+                remap_packed_to_direct(bits, dbits, BLOCK_SECTION_ENTRIES, palette.view_of(), data.view_of(), mut ndmut)
+                xb_math.set_packed_u64(dbits.to_u32(), mut ndmut, idx, state)
+                p = .Direct { bits: dbits, data: next_data }
+                old_state
+            }
+        }
+        .Direct { bits, data } => {
+            let b32 = bits.to_u32()
+            let old_state = xb_math.get_packed_u64(b32, data.view_of(), idx)
+            if old_state != state {
+                packed_set_vec(b32, mut data, idx, state)
+            }
+            p = .Direct { bits, data }
+            old_state
+        }
+    }
+}
+
+/// Feeds all 4,096 block states (or the single-value marker `0x5300000000000000 | state`)
+/// into an FNV-1a 64-bit hash in exact `(y, z, x)` order.
+@overflow(wrap)
+pub fn BlockPalette.hash_fnv1a(p: BlockPalette, h_in: u64, prime: u64) -> u64 {
+    let h = h_in
+    match p {
+        .SingleValue { state } => (h ^ (0x5300000000000000u64 | state.to_u64())) * prime,
+        .Indirect { bits, palette, data } => {
+            if bits == 4u8 {
+                let src = data.view_of()
+                let pview = palette.view_of()
+                for w in 0..256u64 {
+                    let word = src[w]
+                    h = (h ^ pview[word & 0xFu64].to_u64()) * prime
+                    h = (h ^ pview[(word >> 4u64) & 0xFu64].to_u64()) * prime
+                    h = (h ^ pview[(word >> 8u64) & 0xFu64].to_u64()) * prime
+                    h = (h ^ pview[(word >> 12u64) & 0xFu64].to_u64()) * prime
+                    h = (h ^ pview[(word >> 16u64) & 0xFu64].to_u64()) * prime
+                    h = (h ^ pview[(word >> 20u64) & 0xFu64].to_u64()) * prime
+                    h = (h ^ pview[(word >> 24u64) & 0xFu64].to_u64()) * prime
+                    h = (h ^ pview[(word >> 28u64) & 0xFu64].to_u64()) * prime
+                    h = (h ^ pview[(word >> 32u64) & 0xFu64].to_u64()) * prime
+                    h = (h ^ pview[(word >> 36u64) & 0xFu64].to_u64()) * prime
+                    h = (h ^ pview[(word >> 40u64) & 0xFu64].to_u64()) * prime
+                    h = (h ^ pview[(word >> 44u64) & 0xFu64].to_u64()) * prime
+                    h = (h ^ pview[(word >> 48u64) & 0xFu64].to_u64()) * prime
+                    h = (h ^ pview[(word >> 52u64) & 0xFu64].to_u64()) * prime
+                    h = (h ^ pview[(word >> 56u64) & 0xFu64].to_u64()) * prime
+                    h = (h ^ pview[(word >> 60u64) & 0xFu64].to_u64()) * prime
+                }
+                h
+            } else {
+                let b64 = bits.to_u64()
+                let vpl = 64u64 / b64
+                let mask = (1u64 << b64) - 1u64
+                let words = pack_entry_count(bits, BLOCK_SECTION_ENTRIES)
+                let src = data.view_of()
+                let pview = palette.view_of()
+                let idx: u64 = 0u64
+                for w in 0..words {
+                    if idx >= BLOCK_SECTION_ENTRIES { break }
+                    let word = src[w]
+                    for slot in 0..vpl {
+                        if idx >= BLOCK_SECTION_ENTRIES { break }
+                        let pid = (word >> (slot * b64)) & mask
+                        h = (h ^ pview[pid].to_u64()) * prime
+                        idx += 1u64
+                    }
+                }
+                h
+            }
+        },
+        .Direct { bits, data } => {
+            let b64 = bits.to_u64()
+            let vpl = 64u64 / b64
+            let mask = (1u64 << b64) - 1u64
+            let words = pack_entry_count(bits, BLOCK_SECTION_ENTRIES)
+            let src = data.view_of()
+            let idx: u64 = 0u64
+            for w in 0..words {
+                if idx >= BLOCK_SECTION_ENTRIES { break }
+                let word = src[w]
+                for slot in 0..vpl {
+                    if idx >= BLOCK_SECTION_ENTRIES { break }
+                    let val = (word >> (slot * b64)) & mask
+                    h = (h ^ val) * prime
+                    idx += 1u64
+                }
+            }
+            h
+        },
+    }
+}
+
+/// Sets 4 consecutive X entries `[lx_base .. lx_base + 4)` at `(ly, lz)` to `state`
+/// in a single 4-bit Indirect word write when aligned. Returns `(added_nz, removed_nz)`.
+@overflow(wrap)
+pub fn BlockPalette.set_x4(
+    mut p: BlockPalette,
+    lx_base: u64,
+    ly: u64,
+    lz: u64,
+    state: u32,
+) -> (u16, u16) {
+    let idx0 = block_index(lx_base, ly, lz)
+    if (lx_base & 3u64) == 0u64 {
+        let cur = std.mem.replace(mut p, .SingleValue { state: 0u32 })
+        match cur {
+            .Indirect { bits, palette, data } => {
+                if bits == 4u8 {
+                    let base: u64 = 256u64
+                    if data.len() < 260u64 {
+                        ensure_palette_lookup(mut data, palette.view_of(), bits, base)
+                    }
+                    let plen = palette.len()
+                    let pid_opt: Option<u32> = .None
+                    if plen <= 6u64 {
+                        for pi in 0..plen {
+                            if palette[pi] == state {
+                                pid_opt = .Some(pi.to_u32())
+                                break
+                            }
+                        }
+                    } else {
+                        pid_opt = lookup_find(data.view_of(), palette.view_of(), bits, base, state)
+                    }
+                    let pid_val: Option<u32> = if pid_opt is .Some(v) {
+                        .Some(v)
+                    } else if plen < 16u64 {
+                        let new_pid = plen.to_u32()
+                        palette.push(state)
+                        lookup_insert(mut data, palette.view_of(), bits, base, new_pid)
+                        .Some(new_pid)
+                    } else {
+                        .None
+                    }
+                    if pid_val is .Some(npid) {
+                        let word_idx = idx0 >> 4u64
+                        let shift = (idx0 & 15u64) * 4u64
+                        let dlen = data.len()
+                        let dmut = data.items.slice_mut(0, dlen)
+                        let word = dmut[word_idx]
+                        let old0 = palette[(word >> shift) & 0xFu64]
+                        let old1 = palette[(word >> (shift + 4u64)) & 0xFu64]
+                        let old2 = palette[(word >> (shift + 8u64)) & 0xFu64]
+                        let old3 = palette[(word >> (shift + 12u64)) & 0xFu64]
+                        let added: u16 = 0u16
+                        let removed: u16 = 0u16
+                        let is_nz = state != 0u32
+                        if (old0 != 0u32) != is_nz { if is_nz { added += 1u16 } else { removed += 1u16 } }
+                        if (old1 != 0u32) != is_nz { if is_nz { added += 1u16 } else { removed += 1u16 } }
+                        if (old2 != 0u32) != is_nz { if is_nz { added += 1u16 } else { removed += 1u16 } }
+                        if (old3 != 0u32) != is_nz { if is_nz { added += 1u16 } else { removed += 1u16 } }
+                        let n64 = npid.to_u64()
+                        let packed4 = n64 | (n64 << 4u64) | (n64 << 8u64) | (n64 << 12u64)
+                        let mask = 0xFFFFu64 << shift
+                        dmut[word_idx] = (word & (mask ^ std.u64.MAX)) | (packed4 << shift)
+                        p = .Indirect { bits, palette, data }
+                        return (added, removed)
+                    }
+                }
+                p = .Indirect { bits, palette, data }
+            },
+            .SingleValue { state: old } => {
+                if old == state {
+                    p = .SingleValue { state: old }
+                    return (0u16, 0u16)
+                }
+                let new_bits: u8 = 4u8
+                let base: u64 = 256u64
+                let data = make_indirect_data(new_bits, BLOCK_SECTION_ENTRIES)
+                let palette: Vec<u32> = Vec.with_capacity(16)
+                palette.push(old)
+                palette.push(state)
+                lookup_insert(mut data, palette.view_of(), new_bits, base, 1u32)
+                let word_idx = idx0 >> 4u64
+                let shift = (idx0 & 15u64) * 4u64
+                let dlen = data.len()
+                let dmut = data.items.slice_mut(0, dlen)
+                dmut[word_idx] = 0x1111u64 << shift
+                p = .Indirect { bits: new_bits, palette, data }
+                let old_nz = old != 0u32
+                let new_nz = state != 0u32
+                if old_nz == new_nz {
+                    return (0u16, 0u16)
+                }
+                return if new_nz { (4u16, 0u16) } else { (0u16, 4u16) }
+            },
+            .Direct { bits, data } => {
+                p = .Direct { bits, data }
+            },
+        }
+    }
+    let added: u16 = 0u16
+    let removed: u16 = 0u16
+    let is_nz = state != 0u32
+    for dx in 0..4u64 {
+        let old = p.set_at_with_direct_bits(idx0 + dx, state, DEFAULT_BLOCK_DIRECT_BITS)
+        if (old != 0u32) != is_nz { if is_nz { added += 1u16 } else { removed += 1u16 } }
+    }
+    (added, removed)
+}
+
+/// Fills an aligned 4x8x4 cell `[lx_base..+4, ly_base..+8, lz_base..+4]` with `state`,
+/// resolving the palette index once for all 32 4-nibble slices in the 4-bit Indirect path.
+@overflow(wrap)
+pub fn BlockPalette.fill_cell_4x8x4(
+    mut p: BlockPalette,
+    lx_base: u64,
+    ly_base: u64,
+    lz_base: u64,
+    state: u32,
+) -> (u16, u16) {
+    if (lx_base & 3u64) == 0u64 {
+        let cur = std.mem.replace(mut p, .SingleValue { state: 0u32 })
+        match cur {
+            .SingleValue { state: old } => {
+                if old == state {
+                    p = .SingleValue { state: old }
+                    return (0u16, 0u16)
+                }
+                let new_bits: u8 = 4u8
+                let base: u64 = 256u64
+                let data = make_indirect_data(new_bits, BLOCK_SECTION_ENTRIES)
+                let palette: Vec<u32> = Vec.with_capacity(16)
+                palette.push(old)
+                palette.push(state)
+                lookup_insert(mut data, palette.view_of(), new_bits, base, 1u32)
+                let shift = (lx_base & 15u64) * 4u64
+                let fill4 = 0x1111u64 << shift
+                let dlen = data.len()
+                let dmut = data.items.slice_mut(0, dlen)
+                for dy in 0..8u64 {
+                    let row_base = ((ly_base + dy) << 8u64) | (lz_base << 4u64) | lx_base
+                    let w0 = row_base >> 4u64
+                    dmut[w0] = dmut[w0] | fill4
+                    dmut[w0 + 1u64] = dmut[w0 + 1u64] | fill4
+                    dmut[w0 + 2u64] = dmut[w0 + 2u64] | fill4
+                    dmut[w0 + 3u64] = dmut[w0 + 3u64] | fill4
+                }
+                p = .Indirect { bits: new_bits, palette, data }
+                let old_nz = old != 0u32
+                let new_nz = state != 0u32
+                if old_nz == new_nz {
+                    return (0u16, 0u16)
+                }
+                return if new_nz { (128u16, 0u16) } else { (0u16, 128u16) }
+            },
+            .Indirect { bits, palette, data } => {
+                if bits == 4u8 {
+                    let base: u64 = 256u64
+                    if data.len() < 260u64 {
+                        ensure_palette_lookup(mut data, palette.view_of(), bits, base)
+                    }
+                    let plen = palette.len()
+                    let pid_opt: Option<u32> = .None
+                    if plen <= 6u64 {
+                        for pi in 0..plen {
+                            if palette[pi] == state {
+                                pid_opt = .Some(pi.to_u32())
+                                break
+                            }
+                        }
+                    } else {
+                        pid_opt = lookup_find(data.view_of(), palette.view_of(), bits, base, state)
+                    }
+                    let pid_val: Option<u32> = if pid_opt is .Some(v) {
+                        .Some(v)
+                    } else if plen < 16u64 {
+                        let new_pid = plen.to_u32()
+                        palette.push(state)
+                        lookup_insert(mut data, palette.view_of(), bits, base, new_pid)
+                        .Some(new_pid)
+                    } else {
+                        .None
+                    }
+                    if pid_val is .Some(npid) {
+                        let shift = (lx_base & 15u64) * 4u64
+                        let n64 = npid.to_u64()
+                        let packed4 = (n64 | (n64 << 4u64) | (n64 << 8u64) | (n64 << 12u64)) << shift
+                        let clear_mask = (0xFFFFu64 << shift) ^ std.u64.MAX
+                        let dlen = data.len()
+                        let dmut = data.items.slice_mut(0, dlen)
+                        let pview = palette.view_of()
+                        let is_nz = state != 0u32
+                        let added: u16 = 0u16
+                        let removed: u16 = 0u16
+                        for dy in 0..8u64 {
+                            let y_off = (ly_base + dy) << 8u64
+                            for dz in 0..4u64 {
+                                let widx = (y_off | ((lz_base + dz) << 4u64) | lx_base) >> 4u64
+                                let word = dmut[widx]
+                                let o0 = pview[(word >> shift) & 0xFu64] != 0u32
+                                let o1 = pview[(word >> (shift + 4u64)) & 0xFu64] != 0u32
+                                let o2 = pview[(word >> (shift + 8u64)) & 0xFu64] != 0u32
+                                let o3 = pview[(word >> (shift + 12u64)) & 0xFu64] != 0u32
+                                if o0 != is_nz { if is_nz { added += 1u16 } else { removed += 1u16 } }
+                                if o1 != is_nz { if is_nz { added += 1u16 } else { removed += 1u16 } }
+                                if o2 != is_nz { if is_nz { added += 1u16 } else { removed += 1u16 } }
+                                if o3 != is_nz { if is_nz { added += 1u16 } else { removed += 1u16 } }
+                                dmut[widx] = (word & clear_mask) | packed4
+                            }
+                        }
+                        p = .Indirect { bits, palette, data }
+                        return (added, removed)
+                    }
+                }
+                p = .Indirect { bits, palette, data }
+            },
+            .Direct { bits, data } => {
+                p = .Direct { bits, data }
+            },
+        }
+    }
+    let added: u16 = 0u16
+    let removed: u16 = 0u16
+    for dy in 0..8u64 {
+        let ly = ly_base + dy
+        for dz in 0..4u64 {
+            let (a, r) = p.set_x4(lx_base, ly, lz_base + dz, state)
+            added += a
+            removed += r
+        }
+    }
+    (added, removed)
+}
+
+/// Counts entries whose block-state ID is non-zero.
+@overflow(wrap)
+pub fn BlockPalette.count_non_zero(p: BlockPalette) -> u16 {
+    match p {
+        .SingleValue { state } => if state != 0u32 { BLOCK_SECTION_ENTRIES.to_u16() } else { 0u16 },
+        .Indirect { bits, palette, data } => {
+            let count: u32 = 0u32
+            let b64 = bits.to_u64()
+            let vpl = 64u64 / b64
+            let mask = (1u64 << b64) - 1u64
+            let words = pack_entry_count(bits, BLOCK_SECTION_ENTRIES)
+            let src = data.view_of()
+            let pview = palette.view_of()
+            let idx: u64 = 0u64
+            for w in 0..words {
+                if idx >= BLOCK_SECTION_ENTRIES {
+                    break
+                }
+                let word = src[w]
+                for slot in 0..vpl {
+                    if idx >= BLOCK_SECTION_ENTRIES {
+                        break
+                    }
+                    let pid = (word >> (slot * b64)) & mask
+                    if pview[pid] != 0u32 {
+                        count += 1u32
+                    }
+                    idx += 1u64
+                }
+            }
+            count.to_u16()
+        }
+        .Direct { bits, data } => {
+            let count: u32 = 0u32
+            let b64 = bits.to_u64()
+            let vpl = 64u64 / b64
+            let mask = (1u64 << b64) - 1u64
+            let words = pack_entry_count(bits, BLOCK_SECTION_ENTRIES)
+            let src = data.view_of()
+            let idx: u64 = 0u64
+            for w in 0..words {
+                if idx >= BLOCK_SECTION_ENTRIES {
+                    break
+                }
+                let word = src[w]
+                for slot in 0..vpl {
+                    if idx >= BLOCK_SECTION_ENTRIES {
+                        break
+                    }
+                    let val = (word >> (slot * b64)) & mask
+                    if val != 0u64 {
+                        count += 1u32
+                    }
+                    idx += 1u64
+                }
+            }
+            count.to_u16()
+        }
+    }
+}
+
+/// Returns the single uniform block state if every one of the 4,096 entries in this
+/// palette holds the same state, allowing wire encoding to emit a 2-3 byte `SingleValue`
+/// container without mutating RAM storage or chunk fingerprints.
+@overflow(wrap)
+pub fn BlockPalette.uniform_state_on_wire(p: BlockPalette) -> Option<u32> {
+    match p {
+        .SingleValue { state } => .Some(state),
+        .Indirect { bits, palette, data } => {
+            if palette.is_empty() {
+                return .None
+            }
+            if palette.len() == 1 {
+                return .Some(palette[0])
+            }
+            if bits == 4u8 {
+                let dview = data.view_of()
+                let pid0 = dview[0] & 0xFu64
+                let rep = pid0 * 0x1111111111111111u64
+                for w in 0..256u64 {
+                    if dview[w] != rep {
+                        return .None
+                    }
+                }
+                if pid0 < palette.len() {
+                    return .Some(palette[pid0])
+                }
+                return .None
+            }
+            if bits == 5u8 || bits == 6u8 || bits == 7u8 || bits == 8u8 {
+                let dview = data.view_of()
+                let b64 = bits.to_u64()
+                let vpl = 64u64 / b64
+                let mask = (1u64 << b64) - 1u64
+                let pid0 = dview[0] & mask
+                let rep: u64 = 0u64
+                for s in 0..vpl {
+                    rep = rep | (pid0 << (s * b64))
+                }
+                let words = pack_entry_count(bits, BLOCK_SECTION_ENTRIES)
+                if words > 1 {
+                    for w in 0..(words - 1) {
+                        if dview[w] != rep {
+                            return .None
+                        }
+                    }
+                }
+                let last_n = BLOCK_SECTION_ENTRIES - (words - 1) * vpl
+                let last_w = dview[words - 1]
+                for s in 0..last_n {
+                    if ((last_w >> (s * b64)) & mask) != pid0 {
+                        return .None
+                    }
+                }
+                if pid0 < palette.len() {
+                    return .Some(palette[pid0])
+                }
+            }
+            .None
+        }
+        .Direct { .. } => .None,
+    }
+}
+
+/// Exact serialized byte length of `encode_wire`.
+pub fn BlockPalette.serialized_size(p: BlockPalette) -> u64 {
+    if p.uniform_state_on_wire() is .Some(st) {
+        return 1 + varint_len(st)
+    }
+    match p {
+        .SingleValue { state } => 1 + varint_len(state),
+        .Indirect { bits, palette, .. } => {
+            let size: u64 = 1 + varint_len(palette.len().to_u32())
+            for i in 0..palette.len() {
+                size += varint_len(palette[i])
+            }
+            size + pack_entry_count(bits, BLOCK_SECTION_ENTRIES) * 8
+        }
+        .Direct { data, .. } => 1 + data.len() * 8,
+    }
+}
+
+/// Encodes this block container in exact MC 26.4 wire format:
+/// `u8 bits`, palette, fixed-size big-endian `u64` words (NO length prefix).
+pub fn BlockPalette.encode_wire(p: BlockPalette, mut out: std.bytes.Bytes) {
+    if p.uniform_state_on_wire() is .Some(st) {
+        out.push_byte(0u8)
+        xb_compat.encode_varint(st, mut out)
+        return
+    }
+    match p {
+        .SingleValue { state } => {
+            out.push_byte(0u8)
+            xb_compat.encode_varint(state, mut out)
+        }
+        .Indirect { bits, palette, data } => {
+            out.push_byte(bits)
+            xb_compat.encode_varint(palette.len().to_u32(), mut out)
+            for i in 0..palette.len() {
+                xb_compat.encode_varint(palette[i], mut out)
+            }
+            let words = pack_entry_count(bits, BLOCK_SECTION_ENTRIES)
+            write_longs_be_n(data.view_of(), words, mut out)
+        }
+        .Direct { bits, data } => {
+            out.push_byte(bits)
+            write_longs_be(data.view_of(), mut out)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BiomePalette (64 quart entries in RAM; expands to 4,096 entries on MC 26.4 wire)
+// ---------------------------------------------------------------------------
+
+/// Paletted container for biomes. Stores 4x4x4 quart entries (64) when every quart is uniform and
+/// 16x16x16 (4,096) otherwise, as in chunks saved by MC 26.4, which blends biome borders per
+/// block. `data.len()` tells the two apart. The wire form always has 4,096 entries.
+pub enum BiomePalette {
+    SingleValue { biome: u32 }
+    Indirect { bits: u8, palette: Vec<u32>, data: Vec<u64> }
+    Direct { bits: u8, data: Vec<u64> }
+}
+
+pub fn BiomePalette.single(biome: u32) -> BiomePalette {
+    .SingleValue { biome }
+}
+
+pub fn BiomePalette.bits(p: BiomePalette) -> u8 {
+    match p {
+        .SingleValue { .. } => 0u8,
+        .Indirect { bits, .. } => bits,
+        .Direct { bits, .. } => bits,
+    }
+}
+
+pub fn BiomePalette.is_single(p: BiomePalette) -> bool {
+    p is .SingleValue { .. }
+}
+
+pub fn BiomePalette.single_value(p: BiomePalette) -> Option<u32> {
+    match p {
+        .SingleValue { biome } => .Some(biome),
+        _ => .None,
+    }
+}
+
+pub fn BiomePalette.palette_len(p: BiomePalette) -> u64 {
+    match p {
+        .SingleValue { .. } => 1,
+        .Indirect { palette, .. } => palette.len(),
+        .Direct { .. } => 0,
+    }
+}
+
+@inline(always)
+priv fn biome_data_is_quart(bits: u8, data: [u64]) -> bool {
+    let dlen = data.len()
+    if bits <= 3u8 {
+        return dlen < 64u64
+    }
+    let base = pack_entry_count(bits, BIOME_QUART_ENTRIES)
+    dlen == base || dlen == base + lookup_words(bits)
+}
+
+/// Quart `0..64` holding block cell `cell` (`y << 8 | z << 4 | x`).
+priv fn quart_of_cell(cell: u64) -> u64 {
+    (((cell >> 10) & 3) << 4) | (((cell >> 6) & 3) << 2) | ((cell >> 2) & 3)
+}
+
+/// First block cell of quart `idx`.
+priv fn first_cell_of_quart(idx: u64) -> u64 {
+    (((idx >> 4) & 3) << 10) | (((idx >> 2) & 3) << 6) | ((idx & 3) << 2)
+}
+
+/// True when the container holds one biome per 4x4x4 quart rather than one per block.
+pub fn BiomePalette.is_quart(p: BiomePalette) -> bool {
+    match p {
+        .SingleValue { .. } => true,
+        .Indirect { bits, data, .. } => biome_data_is_quart(bits, data.view_of()),
+        .Direct { bits, data } => biome_data_is_quart(bits, data.view_of()),
+    }
+}
+
+/// Biome of block cell `y << 8 | z << 4 | x` in `0..4096`.
+@inline
+pub fn BiomePalette.get_cell(p: BiomePalette, cell: u64) -> u32 {
+    match p {
+        .SingleValue { biome } => biome,
+        .Indirect { bits, palette, data } => {
+            let dview = data.view_of()
+            let at = if biome_data_is_quart(bits, dview) { quart_of_cell(cell) } else { cell }
+            let pid = if bits == 1u8 {
+                (dview[at >> 6u64] >> (at & 63u64)) & 1u64
+            } else if bits == 2u8 {
+                (dview[at >> 5u64] >> ((at & 31u64) * 2u64)) & 3u64
+            } else if bits == 4u8 {
+                (dview[at >> 4u64] >> ((at & 15u64) * 4u64)) & 15u64
+            } else {
+                xb_math.get_packed_u64(bits.to_u32(), dview, at).to_u64()
+            }
+            palette[pid]
+        }
+        .Direct { bits, data } => {
+            let dview = data.view_of()
+            let at = if biome_data_is_quart(bits, dview) { quart_of_cell(cell) } else { cell }
+            xb_math.get_packed_u64(bits.to_u32(), dview, at)
+        }
+    }
+}
+
+priv fn find_in_palette(palette: [u32], state: u32) -> Option<u32> {
+    for i in 0..palette.len() {
+        if palette[i] == state {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Builds a container from 4,096 block cells, in quart form when no quart is mixed.
+pub fn BiomePalette.from_cells(cells: [u32]) -> BiomePalette {
+    let palette: Vec<u32> = Vec.with_capacity(8)
+    let quart = true
+    let last = cells[0]
+    palette.push(last)
+    for i in 0..BIOME_WIRE_ENTRIES {
+        let b = cells[i]
+        if b != last {
+            last = b
+            if find_in_palette(palette.view_of(), b) is .None {
+                palette.push(b)
+            }
+        }
+        quart = quart && b == cells[first_cell_of_quart(quart_of_cell(i))]
+    }
+    if palette.len() == 1 {
+        return .SingleValue { biome: palette[0] }
+    }
+    let raw_bits = ceil_log2(palette.len())
+    let direct = raw_bits > 3u8
+    let bits = if direct { DEFAULT_BIOME_DIRECT_BITS } else { raw_bits }
+    let entries = if quart { BIOME_QUART_ENTRIES } else { BIOME_WIRE_ENTRIES }
+    let words = pack_entry_count(bits, entries)
+    let data = make_zero_u64_vec(words)
+    let dmut = data.items.slice_mut(0, words)
+    let b32 = bits.to_u32()
+    for i in 0..entries {
+        let b = cells[if quart { first_cell_of_quart(i) } else { i }]
+        let stored = if direct { b } else { find_in_palette(palette.view_of(), b) ?? 0u32 }
+        xb_math.set_packed_u64(b32, mut dmut, i, stored)
+    }
+    if direct {
+        .Direct { bits, data }
+    } else {
+        .Indirect { bits, palette, data }
+    }
+}
+
+/// O(1) zero-allocation quart biome lookup by `(qx, qy, qz)` in `0..4`.
+pub fn BiomePalette.get(p: BiomePalette, qx: u64, qy: u64, qz: u64) -> u32 {
+    p.get_at(biome_quart_index(qx, qy, qz))
+}
+
+/// O(1) zero-allocation quart biome lookup by pre-packed index `0..64`.
+pub fn BiomePalette.get_at(p: BiomePalette, idx: u64) -> u32 {
+    p.get_cell(first_cell_of_quart(idx))
+}
+
+/// Sets quart biome at `(qx, qy, qz)` in `0..4` and returns the previous biome ID.
+/// Promotes `SingleValue -> Indirect(1) -> Indirect(2) -> Indirect(3) -> Direct`.
+pub fn BiomePalette.set(mut p: BiomePalette, qx: u64, qy: u64, qz: u64, biome: u32) -> u32 {
+    p.set_with_direct_bits(qx, qy, qz, biome, DEFAULT_BIOME_DIRECT_BITS)
+}
+
+/// Sets quart biome at `(qx, qy, qz)` using `direct_bits` if promoted to `Direct`.
+pub fn BiomePalette.set_with_direct_bits(
+    mut p: BiomePalette,
+    qx: u64,
+    qy: u64,
+    qz: u64,
+    biome: u32,
+    direct_bits: u8,
+) -> u32 {
+    p.set_at_with_direct_bits(biome_quart_index(qx, qy, qz), biome, direct_bits)
+}
+
+/// Sets quart biome at pre-packed index `0..64`, returning previous biome ID.
+pub fn BiomePalette.set_at_with_direct_bits(
+    mut p: BiomePalette,
+    idx: u64,
+    biome: u32,
+    direct_bits: u8,
+) -> u32 {
+    if !p.is_quart() {
+        let prev = p.get_at(idx)
+        let cells: Vec<u32> = Vec.with_capacity(BIOME_WIRE_ENTRIES)
+        for i in 0..BIOME_WIRE_ENTRIES {
+            cells.push(if quart_of_cell(i) == idx { biome } else { p.get_cell(i) })
+        }
+        p = BiomePalette.from_cells(cells.view_of())
+        return prev
+    }
+    let cur = std.mem.replace(mut p, .SingleValue { biome: 0u32 })
+    match cur {
+        .SingleValue { biome: old } => {
+            if biome == old {
+                p = .SingleValue { biome: old }
+                return old
+            }
+            let new_bits: u8 = 1u8
+            let base = pack_entry_count(new_bits, BIOME_QUART_ENTRIES)
+            let data = make_indirect_data(new_bits, BIOME_QUART_ENTRIES)
+            let palette: Vec<u32> = Vec.with_capacity(8)
+            palette.push(old)
+            palette.push(biome)
+            lookup_insert(mut data, palette.view_of(), new_bits, base, 1u32)
+            packed_set_vec(new_bits.to_u32(), mut data, idx, 1u32)
+            p = .Indirect { bits: new_bits, palette, data }
+            old
+        }
+        .Indirect { bits, palette, data } => {
+            let b32 = bits.to_u32()
+            let old_pid = xb_math.get_packed_u64(b32, data.view_of(), idx)
+            let old_biome = palette[old_pid.to_u64()]
+            if old_biome == biome {
+                p = .Indirect { bits, palette, data }
+                return old_biome
+            }
+            let base = pack_entry_count(bits, BIOME_QUART_ENTRIES)
+            ensure_palette_lookup(mut data, palette.view_of(), bits, base)
+            if lookup_find(data.view_of(), palette.view_of(), bits, base, biome) is .Some(new_pid) {
+                packed_set_vec(b32, mut data, idx, new_pid)
+                p = .Indirect { bits, palette, data }
+                return old_biome
+            }
+            let max_entries: u64 = 1u64 << bits.to_u64()
+            let new_pid_u64 = palette.len()
+            if new_pid_u64 < max_entries {
+                palette.push(biome)
+                lookup_insert(mut data, palette.view_of(), bits, base, new_pid_u64.to_u32())
+                packed_set_vec(b32, mut data, idx, new_pid_u64.to_u32())
+                p = .Indirect { bits, palette, data }
+                return old_biome
+            }
+            if bits < 3u8 {
+                let next_bits = bits + 1u8
+                let next_base = pack_entry_count(next_bits, BIOME_QUART_ENTRIES)
+                let next_data = make_indirect_data(next_bits, BIOME_QUART_ENTRIES)
+                palette.push(biome)
+                rebuild_palette_lookup(mut next_data, palette.view_of(), next_bits, next_base)
+                let ndmut = next_data.items.slice_mut(0, next_base)
+                repack_packed(bits, next_bits, BIOME_QUART_ENTRIES, data.view_of(), mut ndmut)
+                xb_math.set_packed_u64(next_bits.to_u32(), mut ndmut, idx, new_pid_u64.to_u32())
+                p = .Indirect { bits: next_bits, palette, data: next_data }
+                old_biome
+            } else {
+                let dbits = sanitize_biome_direct_bits(direct_bits)
+                let next_words = pack_entry_count(dbits, BIOME_QUART_ENTRIES)
+                let next_data = make_zero_u64_vec(next_words)
+                let ndmut = next_data.items.slice_mut(0, next_words)
+                remap_packed_to_direct(bits, dbits, BIOME_QUART_ENTRIES, palette.view_of(), data.view_of(), mut ndmut)
+                xb_math.set_packed_u64(dbits.to_u32(), mut ndmut, idx, biome)
+                p = .Direct { bits: dbits, data: next_data }
+                old_biome
+            }
+        }
+        .Direct { bits, data } => {
+            let b32 = bits.to_u32()
+            let old_biome = xb_math.get_packed_u64(b32, data.view_of(), idx)
+            if old_biome != biome {
+                packed_set_vec(b32, mut data, idx, biome)
+            }
+            p = .Direct { bits, data }
+            old_biome
+        }
+    }
+}
+
+priv fn write_biome_longs_be(bits: u8, data: [u64], mut out: std.bytes.Bytes) {
+    if biome_data_is_quart(bits, data) {
+        write_expanded_quart_longs_be(bits, data, mut out)
+    } else {
+        write_longs_be_n(data, pack_entry_count(bits, BIOME_WIRE_ENTRIES), mut out)
+    }
+}
+
+/// Writes a 64-entry quart packed array expanded to 4,096 (16x16x16) MC 26.4 wire longs.
+@overflow(wrap)
+priv fn write_expanded_quart_longs_be(bits: u8, quart_data: [u64], mut out: std.bytes.Bytes) {
+    let b32 = bits.to_u32()
+    let b64 = bits.to_u64()
+    let mask = (1u64 << b64) - 1u64
+    let words = pack_entry_count(bits, BIOME_WIRE_ENTRIES)
+    out.reserve(words * 8u64)
+
+    // Unpack all 64 quart values once instead of 4x per Y sub-layer.
+    let q: [u64; 64] = [0u64; 64]
+    for i in 0..64u64 {
+        q[i] = xb_math.get_packed_u64(b32, quart_data, i).to_u64() & mask
+    }
+
+    if bits == 4u8 {
+        // 16 entries per word: one X-row of 16 entries fills exactly one u64 word.
+        for qy in 0..4u64 {
+            let qy_off = qy << 4u64
+            let row_words: [u64; 4] = [0u64; 4]
+            for qz in 0..4u64 {
+                let b = qy_off | (qz << 2u64)
+                let v0 = q[b]
+                let v1 = q[b + 1u64]
+                let v2 = q[b + 2u64]
+                let v3 = q[b + 3u64]
+                let g0 = v0 | (v0 << 4u64) | (v0 << 8u64) | (v0 << 12u64)
+                let g1 = v1 | (v1 << 4u64) | (v1 << 8u64) | (v1 << 12u64)
+                let g2 = v2 | (v2 << 4u64) | (v2 << 8u64) | (v2 << 12u64)
+                let g3 = v3 | (v3 << 4u64) | (v3 << 8u64) | (v3 << 12u64)
+                row_words[qz] = g0 | (g1 << 16u64) | (g2 << 32u64) | (g3 << 48u64)
+            }
+            for _ in 0..4u64 {
+                for qz in 0..4u64 {
+                    let w = row_words[qz]
+                    out.push_u64_be(w)
+                    out.push_u64_be(w)
+                    out.push_u64_be(w)
+                    out.push_u64_be(w)
+                }
+            }
+        }
+        return
+    }
+    if bits == 2u8 {
+        // 32 entries per word: two identical X-rows of 16 fill exactly one u64 word.
+        for qy in 0..4u64 {
+            let qy_off = qy << 4u64
+            let row_words: [u64; 4] = [0u64; 4]
+            for qz in 0..4u64 {
+                let b = qy_off | (qz << 2u64)
+                let v0 = q[b]
+                let v1 = q[b + 1u64]
+                let v2 = q[b + 2u64]
+                let v3 = q[b + 3u64]
+                let g0 = v0 | (v0 << 2u64) | (v0 << 4u64) | (v0 << 6u64)
+                let g1 = v1 | (v1 << 2u64) | (v1 << 4u64) | (v1 << 6u64)
+                let g2 = v2 | (v2 << 2u64) | (v2 << 4u64) | (v2 << 6u64)
+                let g3 = v3 | (v3 << 2u64) | (v3 << 4u64) | (v3 << 6u64)
+                let r16 = g0 | (g1 << 8u64) | (g2 << 16u64) | (g3 << 24u64)
+                row_words[qz] = r16 | (r16 << 32u64)
+            }
+            for _ in 0..4u64 {
+                for qz in 0..4u64 {
+                    let w = row_words[qz]
+                    out.push_u64_be(w)
+                    out.push_u64_be(w)
+                }
+            }
+        }
+        return
+    }
+    if bits == 1u8 {
+        // 64 entries per word: all four identical X-rows of 16 fill one u64 word.
+        for qy in 0..4u64 {
+            let qy_off = qy << 4u64
+            let row_words: [u64; 4] = [0u64; 4]
+            for qz in 0..4u64 {
+                let b = qy_off | (qz << 2u64)
+                let g0 = q[b] * 0x000Fu64
+                let g1 = q[b + 1u64] * 0x000Fu64
+                let g2 = q[b + 2u64] * 0x000Fu64
+                let g3 = q[b + 3u64] * 0x000Fu64
+                let r16 = g0 | (g1 << 4u64) | (g2 << 8u64) | (g3 << 12u64)
+                row_words[qz] = r16 | (r16 << 16u64) | (r16 << 32u64) | (r16 << 48u64)
+            }
+            for _ in 0..4u64 {
+                out.push_u64_be(row_words[0])
+                out.push_u64_be(row_words[1])
+                out.push_u64_be(row_words[2])
+                out.push_u64_be(row_words[3])
+            }
+        }
+        return
+    }
+
+    let vpl = 64u64 / b64
+    let acc: u64 = 0u64
+    let slot: u64 = 0u64
+    let word_idx: u64 = 0u64
+    for qy in 0..4u64 {
+        let qy_off = qy << 4u64
+        for _ in 0..4u64 {
+            for qz in 0..4u64 {
+                let b = qy_off | (qz << 2u64)
+                let v0 = q[b]
+                let v1 = q[b + 1u64]
+                let v2 = q[b + 2u64]
+                let v3 = q[b + 3u64]
+                for _ in 0..4u64 {
+                    for _ in 0..4u64 {
+                        acc = acc | (v0 << (slot * b64))
+                        slot += 1u64
+                        if slot == vpl {
+                            out.push_u64_be(acc)
+                            word_idx += 1u64
+                            acc = 0u64
+                            slot = 0u64
+                        }
+                    }
+                    for _ in 0..4u64 {
+                        acc = acc | (v1 << (slot * b64))
+                        slot += 1u64
+                        if slot == vpl {
+                            out.push_u64_be(acc)
+                            word_idx += 1u64
+                            acc = 0u64
+                            slot = 0u64
+                        }
+                    }
+                    for _ in 0..4u64 {
+                        acc = acc | (v2 << (slot * b64))
+                        slot += 1u64
+                        if slot == vpl {
+                            out.push_u64_be(acc)
+                            word_idx += 1u64
+                            acc = 0u64
+                            slot = 0u64
+                        }
+                    }
+                    for _ in 0..4u64 {
+                        acc = acc | (v3 << (slot * b64))
+                        slot += 1u64
+                        if slot == vpl {
+                            out.push_u64_be(acc)
+                            word_idx += 1u64
+                            acc = 0u64
+                            slot = 0u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if word_idx < words {
+        out.push_u64_be(acc)
+    }
+}
+
+/// Exact serialized byte length of `encode_wire` (MC 26.4 4,096-entry biome wire format).
+pub fn BiomePalette.serialized_size(p: BiomePalette) -> u64 {
+    match p {
+        .SingleValue { biome } => 1 + varint_len(biome),
+        .Indirect { bits, palette, .. } => {
+            let size: u64 = 1 + varint_len(palette.len().to_u32())
+            for i in 0..palette.len() {
+                size += varint_len(palette[i])
+            }
+            size + pack_entry_count(bits, BIOME_WIRE_ENTRIES) * 8
+        }
+        .Direct { bits, .. } => 1 + pack_entry_count(bits, BIOME_WIRE_ENTRIES) * 8,
+    }
+}
+
+/// Encodes this biome container in exact MC 26.4 wire format (expanded 16x16x16,
+/// NO long-array length prefix).
+pub fn BiomePalette.encode_wire(p: BiomePalette, mut out: std.bytes.Bytes) {
+    match p {
+        .SingleValue { biome } => {
+            out.push_byte(0u8)
+            xb_compat.encode_varint(biome, mut out)
+        }
+        .Indirect { bits, palette, data } => {
+            out.push_byte(bits)
+            xb_compat.encode_varint(palette.len().to_u32(), mut out)
+            for i in 0..palette.len() {
+                xb_compat.encode_varint(palette[i], mut out)
+            }
+            write_biome_longs_be(bits, data.view_of(), mut out)
+        }
+        .Direct { bits, data } => {
+            out.push_byte(bits)
+            write_biome_longs_be(bits, data.view_of(), mut out)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Benchmarks
+// ---------------------------------------------------------------------------
+
+/// Realistic steady-state block palette edit + wire encode benchmark.
+@overflow(wrap)
+pub fn bench_block_palette_edit_encode(mut b: std.perf.Bencher) -> u64 {
+    let p = BlockPalette.air()
+    for i in 1u32..=8u32 {
+        let _ = p.set((i & 15u32).to_u64(), 0u64, (i >> 4u32).to_u64(), i)
+    }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let acc: u64 = 0u64
+    let step: u64 = 0u64
+    while b.step() {
+        for i in 0u64..64u64 {
+            let x = (i + step) & 15u64
+            let z = (i >> 4u64) & 15u64
+            let y = ((i * 3u64 + step) >> 4u64) & 15u64
+            let state = (((i + step) & 7u64).to_u32()) + 1u32
+            let old = p.set(x, y, z, state)
+            acc = acc.wrapping_add(old.to_u64())
+        }
+        out.clear()
+        p.encode_wire(mut out)
+        acc = acc.wrapping_add(out.len())
+        step = step.wrapping_add(1u64)
+    }
+    acc
+}
+
+/// Realistic steady-state biome palette edit + expanded wire encode benchmark.
+@overflow(wrap)
+pub fn bench_biome_palette_edit_encode(mut b: std.perf.Bencher) -> u64 {
+    let p = BiomePalette.single(1u32)
+    for i in 2u32..=8u32 {
+        let q = (i - 2u32).to_u64()
+        let _ = p.set(q & 3u64, 0u64, (q >> 2u64) & 3u64, i)
+    }
+    let out = std.bytes.Bytes.with_capacity(8192)
+    let acc: u64 = 0u64
+    let step: u64 = 0u64
+    while b.step() {
+        for i in 0u64..32u64 {
+            let qx = (i + step) & 3u64
+            let qz = (i >> 2u64) & 3u64
+            let qy = ((i * 3u64 + step) >> 4u64) & 3u64
+            let biome = (((i + step) & 7u64).to_u32()) + 1u32
+            let old = p.set(qx, qy, qz, biome)
+            acc = acc.wrapping_add(old.to_u64())
+        }
+        out.clear()
+        p.encode_wire(mut out)
+        acc = acc.wrapping_add(out.len())
+        step = step.wrapping_add(1u64)
+    }
+    acc
+}

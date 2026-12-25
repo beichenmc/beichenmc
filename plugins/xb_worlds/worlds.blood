@@ -1,0 +1,691 @@
+/// Multi-world metadata, validation, formatting, and persistence helpers for `xb_worlds`.
+///
+/// All persistent runtime state lives in `HotPluginContext` (`kv`, `lists`, `flags`,
+/// `counters`, `persisted_data`) so managed worlds, gamerules, aliases, and settings
+/// survive live `/xreload` swaps verbatim. Every string stored in `ctx` is wrapped with
+/// `xb_api.own_str(...)` so unloading an old `.so` never leaves dangling pointers.
+namespace xb_worlds
+
+pub const PLUGIN_VERSION: str = "0.1.0"
+pub const DEFAULT_WORLD_NAME: str = "world"
+
+// Gamemode discriminants matching MC protocol ordinals (`GM_NONE` = unset).
+pub const GM_SURVIVAL: u8 = 0u8
+pub const GM_CREATIVE: u8 = 1u8
+pub const GM_ADVENTURE: u8 = 2u8
+pub const GM_SPECTATOR: u8 = 3u8
+pub const GM_NONE: u8 = 255u8
+
+// Runtime state keys in `HotPluginContext`.
+pub const KEY_VERSION: str = "w:ver"
+pub const KEY_WORLD_LIST: str = "w:list"
+pub const KEY_PVP_DISABLED_COUNT: str = "w:nopvp"
+pub const KEY_RELOADS: str = "w:reloads"
+
+// Host-persisted KV keys in `ctx.persisted_data`.
+pub const PERSIST_WORLDS_LIST: str = "worlds:list"
+
+/// Managed world configuration stored in `ctx.kv["wmeta:<name>"]`.
+pub struct WorldRecord {
+    pub name: str,
+    pub env: str,
+    pub generator: str,
+    pub seed: i64,
+    pub spawn_x: f64,
+    pub spawn_y: f64,
+    pub spawn_z: f64,
+    pub pvp: bool,
+    pub gamemode: u8,
+    pub weather: str,
+    pub time_ticks: i64,
+    pub difficulty: str,
+}
+
+/// ASCII-lowercases `s` (leaves non-ASCII bytes unchanged).
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Splits `s` on ASCII whitespace (`' '` and `'\t'`), omitting empty entries.
+pub fn split_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let trimmed = s.trim()
+    let n = trimmed.len()
+    let start: u64 = 0u64
+    let in_tok = false
+    for i in 0..n {
+        let ch = trimmed.byte(i)
+        let is_ws = ch == 32u8 || ch == 9u8
+        if is_ws {
+            if in_tok {
+                let tok: view str = trimmed[start..i]
+                out.push(xb_api.own_str(tok))
+                in_tok = false
+            }
+        } else if !in_tok {
+            start = i
+            in_tok = true
+        }
+    }
+    if in_tok {
+        let tok: view str = trimmed[start..n]
+        out.push(xb_api.own_str(tok))
+    }
+    out
+}
+
+/// Joins string slices with `sep` using a single `Bytes` buffer.
+pub fn join_str_vec(items: [str], sep: str) -> str {
+    if items.is_empty() {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..items.len() {
+        if i > 0u64 {
+            b.push_str(sep)
+        }
+        b.push_str(items[i])
+    }
+    b.into_str_lossy()
+}
+
+/// Joins tokens from index `start` onward with single spaces.
+pub fn join_tokens_from(tokens: [str], start: u64) -> str {
+    if start >= tokens.len() {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    for i in start..tokens.len() {
+        if i > start {
+            b.push_byte(32u8)
+        }
+        b.push_str(tokens[i])
+    }
+    b.into_str_lossy()
+}
+
+/// Floors a floating-point coordinate to `i32`.
+pub fn floor_to_i32(v: f64) -> i32 {
+    let t = v.to_i64()
+    if v < t.to_f64() {
+        (t - 1i64).to_i32()
+    } else {
+        t.to_i32()
+    }
+}
+
+pub fn parse_u64_safe(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+pub fn parse_i64_safe(s: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+pub fn parse_i32_safe(s: str) -> Option<i32> {
+    try {
+        .Some(std.num.parse_i64(s.trim())?.to_i32())
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+pub fn parse_f64_safe(s: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(s.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn parse_bool_safe(s: str) -> Option<bool> {
+    let low = to_ascii_lower(s.trim())
+    if low == "true" || low == "on" || low == "yes" || low == "1" {
+        return .Some(true)
+    }
+    if low == "false" || low == "off" || low == "no" || low == "0" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn is_ascii_alnum(ch: u8) -> bool {
+    (ch >= 48u8 && ch <= 57u8)
+        || (ch >= 65u8 && ch <= 90u8)
+        || (ch >= 97u8 && ch <= 122u8)
+}
+
+/// Validates and normalizes a world name (`1..=64` ASCII `[a-z0-9_-:]`).
+pub fn validate_world_name(raw: str) -> Option<str> {
+    let low = to_ascii_lower(raw.trim())
+    let n = low.len()
+    if n == 0u64 || n > 64u64 {
+        return .None
+    }
+    for i in 0..n {
+        let ch = low.byte(i)
+        if !is_ascii_alnum(ch) && ch != 95u8 && ch != 45u8 && ch != 58u8 {
+            return .None
+        }
+    }
+    .Some(low)
+}
+
+/// Normalizes a world name for lookup, defaulting empty input to `"world"`.
+pub fn normalize_world_lookup(raw: str) -> str {
+    let low = to_ascii_lower(raw.trim())
+    if low.is_empty() {
+        return DEFAULT_WORLD_NAME
+    }
+    low
+}
+
+/// Parses a world environment keyword into canonical form.
+pub fn parse_world_env(raw: str) -> Option<str> {
+    let low = to_ascii_lower(raw.trim())
+    if low == "normal" || low == "overworld" || low == "minecraft:overworld" {
+        return .Some("normal")
+    }
+    if low == "nether" || low == "the_nether" || low == "minecraft:the_nether" {
+        return .Some("nether")
+    }
+    if low == "end" || low == "the_end" || low == "minecraft:the_end" {
+        return .Some("end")
+    }
+    if low == "void" || low == "empty" {
+        return .Some("void")
+    }
+    .None
+}
+
+/// Parses a world generator keyword into canonical form.
+pub fn parse_world_generator(raw: str) -> Option<str> {
+    let low = to_ascii_lower(raw.trim())
+    if low == "vanilla" || low == "default" || low == "normal" {
+        return .Some("vanilla")
+    }
+    if low == "flat" || low == "superflat" {
+        return .Some("flat")
+    }
+    if low == "void" || low == "empty" {
+        return .Some("void")
+    }
+    .None
+}
+
+/// Parses a gamemode keyword or ordinal (`GM_NONE` for `"none"`/`"default"`/`"clear"`).
+pub fn parse_world_gamemode(raw: str) -> Option<u8> {
+    let low = to_ascii_lower(raw.trim())
+    if low == "survival" || low == "s" || low == "0" {
+        return .Some(GM_SURVIVAL)
+    }
+    if low == "creative" || low == "c" || low == "1" {
+        return .Some(GM_CREATIVE)
+    }
+    if low == "adventure" || low == "a" || low == "2" {
+        return .Some(GM_ADVENTURE)
+    }
+    if low == "spectator" || low == "sp" || low == "3" {
+        return .Some(GM_SPECTATOR)
+    }
+    if low == "none" || low == "default" || low == "clear" || low == "-1" {
+        return .Some(GM_NONE)
+    }
+    .None
+}
+
+pub fn gamemode_name(gm: u8) -> str {
+    if gm == GM_SURVIVAL { "survival" }
+    else if gm == GM_CREATIVE { "creative" }
+    else if gm == GM_ADVENTURE { "adventure" }
+    else if gm == GM_SPECTATOR { "spectator" }
+    else { "none" }
+}
+
+/// Parses a weather mode keyword into canonical form.
+pub fn parse_world_weather(raw: str) -> Option<str> {
+    let low = to_ascii_lower(raw.trim())
+    if low == "clear" || low == "sun" || low == "off" {
+        return .Some("clear")
+    }
+    if low == "rain" || low == "storm" {
+        return .Some("rain")
+    }
+    if low == "thunder" || low == "thundering" {
+        return .Some("thunder")
+    }
+    .None
+}
+
+/// Parses a named time preset or integer tick value.
+pub fn parse_world_time(raw: str) -> Option<i64> {
+    let low = to_ascii_lower(raw.trim())
+    if low == "day" || low == "morning" {
+        return .Some(1000i64)
+    }
+    if low == "noon" || low == "midday" {
+        return .Some(6000i64)
+    }
+    if low == "sunset" || low == "dusk" {
+        return .Some(12000i64)
+    }
+    if low == "night" {
+        return .Some(13000i64)
+    }
+    if low == "midnight" {
+        return .Some(18000i64)
+    }
+    parse_i64_safe(low)
+}
+
+/// Parses a difficulty keyword or ordinal.
+pub fn parse_world_difficulty(raw: str) -> Option<str> {
+    let low = to_ascii_lower(raw.trim())
+    if low == "peaceful" || low == "0" {
+        return .Some("peaceful")
+    }
+    if low == "easy" || low == "1" {
+        return .Some("easy")
+    }
+    if low == "normal" || low == "2" {
+        return .Some("normal")
+    }
+    if low == "hard" || low == "3" {
+        return .Some("hard")
+    }
+    if low == "none" || low == "default" || low == "clear" {
+        return .Some("none")
+    }
+    .None
+}
+
+/// Validates a gamerule identifier (non-empty, no delimiter characters).
+pub fn is_valid_gamerule_name(rule: str) -> bool {
+    let t = rule.trim()
+    if t.is_empty() || t.len() > 64u64 {
+        return false
+    }
+    !t.contains("|") && !t.contains(",") && !t.contains(" ")
+}
+
+priv fn key_world_meta(name: str) -> str {
+    "wmeta:$name"
+}
+
+priv fn key_world_pvp(name: str) -> str {
+    "wpvp:$name"
+}
+
+priv fn key_world_alias(name: str) -> str {
+    "walias:$name"
+}
+
+priv fn key_world_rules(name: str) -> str {
+    "wrules:$name"
+}
+
+priv fn key_world_rule(world: str, rule: str) -> str {
+    "wgr:$world:$rule"
+}
+
+priv fn persist_world_key(name: str) -> str {
+    "world:$name"
+}
+
+priv fn persist_alias_key(name: str) -> str {
+    "world_alias:$name"
+}
+
+priv fn persist_rules_key(name: str) -> str {
+    "world_rules:$name"
+}
+
+priv fn persist_rule_key(world: str, rule: str) -> str {
+    "world_rule:$world:$rule"
+}
+
+pub fn default_world_record(name: str) -> WorldRecord {
+    WorldRecord {
+        name: xb_api.own_str(name),
+        env: xb_api.own_str("normal"),
+        generator: xb_api.own_str("vanilla"),
+        seed: 0i64,
+        spawn_x: 0.5,
+        spawn_y: 64.0,
+        spawn_z: 0.5,
+        pvp: true,
+        gamemode: GM_NONE,
+        weather: xb_api.own_str("clear"),
+        time_ticks: 6000i64,
+        difficulty: xb_api.own_str("normal"),
+    }
+}
+
+pub fn encode_world(w: WorldRecord) -> str {
+    let pvp_s = if w.pvp { "1" } else { "0" }
+    xb_api.own_str(
+        "${w.env}|${w.generator}|${w.seed}|${w.spawn_x}|${w.spawn_y}|${w.spawn_z}|$pvp_s|${w.gamemode.to_u64()}|${w.weather}|${w.time_ticks}|${w.difficulty}",
+    )
+}
+
+pub fn decode_world(name: str, raw: str) -> Option<WorldRecord> {
+    let parts = raw.split("|")
+    if parts.len() != 11u64 {
+        return .None
+    }
+    let env = parse_world_env(parts[0]) ?? "normal"
+    let generator = parse_world_generator(parts[1]) ?? "vanilla"
+    let .Some(seed) = parse_i64_safe(parts[2]) else { return .None }
+    let .Some(spawn_x) = parse_f64_safe(parts[3]) else { return .None }
+    let .Some(spawn_y) = parse_f64_safe(parts[4]) else { return .None }
+    let .Some(spawn_z) = parse_f64_safe(parts[5]) else { return .None }
+    let pvp = parts[6] == "1" || parts[6] == "true"
+    let gm_u64 = parse_u64_safe(parts[7]) ?? GM_NONE.to_u64()
+    let gamemode = if gm_u64 <= 3u64 { gm_u64.to_u8() } else { GM_NONE }
+    let weather = parse_world_weather(parts[8]) ?? "clear"
+    let time_ticks = parse_i64_safe(parts[9]) ?? 6000i64
+    let difficulty = parse_world_difficulty(parts[10]) ?? "normal"
+    .Some(WorldRecord {
+        name: xb_api.own_str(name),
+        env: xb_api.own_str(env),
+        generator: xb_api.own_str(generator),
+        seed,
+        spawn_x,
+        spawn_y,
+        spawn_z,
+        pvp,
+        gamemode,
+        weather: xb_api.own_str(weather),
+        time_ticks,
+        difficulty: xb_api.own_str(difficulty),
+    })
+}
+
+pub fn list_world_names(ctx: xb_api.HotPluginContext) -> Vec<str> {
+    match ctx.lists.get_cloned(KEY_WORLD_LIST) {
+        .Some(items) => items,
+        .None => [],
+    }
+}
+
+pub fn world_exists(ctx: xb_api.HotPluginContext, name: str) -> bool {
+    let norm = normalize_world_lookup(name)
+    ctx.kv.contains(key_world_meta(norm))
+}
+
+pub fn get_world(ctx: xb_api.HotPluginContext, name: str) -> Option<WorldRecord> {
+    let norm = normalize_world_lookup(name)
+    let raw = ctx.kv.lookup(key_world_meta(norm)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    decode_world(norm, raw)
+}
+
+pub fn get_world_alias(ctx: xb_api.HotPluginContext, name: str) -> str {
+    let norm = normalize_world_lookup(name)
+    ctx.kv.lookup(key_world_alias(norm)) ?? ""
+}
+
+pub fn set_world_alias(mut ctx: xb_api.HotPluginContext, name: str, alias: str, persist: bool) {
+    let norm = normalize_world_lookup(name)
+    let trimmed = alias.trim()
+    if trimmed.is_empty() {
+        let _ = ctx.kv.remove(key_world_alias(norm))
+        if persist {
+            ctx.emit_delete_plugin_data(persist_alias_key(norm))
+        }
+    } else {
+        ctx.kv.insert(xb_api.own_str(key_world_alias(norm)), xb_api.own_str(trimmed))
+        if persist {
+            ctx.emit_save_plugin_data(persist_alias_key(norm), trimmed)
+        }
+    }
+}
+
+pub fn list_world_gamerules(ctx: xb_api.HotPluginContext, world: str) -> Vec<str> {
+    let norm = normalize_world_lookup(world)
+    match ctx.lists.get_cloned(key_world_rules(norm)) {
+        .Some(items) => items,
+        .None => [],
+    }
+}
+
+pub fn get_world_gamerule(ctx: xb_api.HotPluginContext, world: str, rule: str) -> Option<str> {
+    let norm = normalize_world_lookup(world)
+    let rkey = rule.trim()
+    ctx.kv.lookup(key_world_rule(norm, rkey))
+}
+
+pub fn set_world_gamerule(
+    mut ctx: xb_api.HotPluginContext,
+    world: str,
+    rule: str,
+    value: str,
+    persist: bool,
+) {
+    let norm = normalize_world_lookup(world)
+    let rkey = rule.trim()
+    let vtrim = value.trim()
+    let rk = key_world_rules(norm)
+    let rules = list_world_gamerules(ctx, norm)
+    if !rules.contains(rkey) {
+        rules.push(xb_api.own_str(rkey))
+        ctx.lists.insert(xb_api.own_str(rk), move rules)
+    } else {
+        // Keep existing order without cloning unnecessarily.
+        let _ = rules
+    }
+    ctx.kv.insert(xb_api.own_str(key_world_rule(norm, rkey)), xb_api.own_str(vtrim))
+    if persist {
+        let latest = list_world_gamerules(ctx, norm)
+        ctx.emit_save_plugin_data(persist_rules_key(norm), join_str_vec(latest.view_of(), ","))
+        ctx.emit_save_plugin_data(persist_rule_key(norm, rkey), vtrim)
+    }
+}
+
+pub fn pvp_disabled_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_PVP_DISABLED_COUNT) ?? 0i64
+}
+
+pub fn sync_pvp_disabled_count(mut ctx: xb_api.HotPluginContext) {
+    let names = list_world_names(ctx)
+    let count: i64 = 0i64
+    for i in 0..names.len() {
+        let pvp = ctx.flags.lookup(key_world_pvp(names[i])) ?? true
+        if !pvp {
+            count += 1i64
+        }
+    }
+    ctx.counters.insert(xb_api.own_str(KEY_PVP_DISABLED_COUNT), count)
+}
+
+/// Returns whether PvP is enabled in `world` (defaults to `true` for unmanaged worlds).
+pub fn is_world_pvp_enabled(ctx: xb_api.HotPluginContext, world: str) -> bool {
+    let norm = normalize_world_lookup(world)
+    ctx.flags.lookup(key_world_pvp(norm)) ?? true
+}
+
+priv fn persist_world_list(mut ctx: xb_api.HotPluginContext) {
+    let names = list_world_names(ctx)
+    ctx.emit_save_plugin_data(PERSIST_WORLDS_LIST, join_str_vec(names.view_of(), ","))
+}
+
+pub fn save_world(mut ctx: xb_api.HotPluginContext, w: WorldRecord, persist: bool) {
+    let norm = normalize_world_lookup(w.name)
+    let encoded = encode_world(w)
+    let names = list_world_names(ctx)
+    if !names.contains(norm) {
+        names.push(xb_api.own_str(norm))
+        ctx.lists.insert(xb_api.own_str(KEY_WORLD_LIST), move names)
+    }
+    ctx.kv.insert(xb_api.own_str(key_world_meta(norm)), xb_api.own_str(encoded))
+    ctx.flags.insert(xb_api.own_str(key_world_pvp(norm)), w.pvp)
+    sync_pvp_disabled_count(mut ctx)
+    if persist {
+        persist_world_list(mut ctx)
+        ctx.emit_save_plugin_data(persist_world_key(norm), encoded)
+    }
+}
+
+pub fn remove_world(mut ctx: xb_api.HotPluginContext, name: str) {
+    let norm = normalize_world_lookup(name)
+    let names = list_world_names(ctx)
+    let kept: Vec<str> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        if names[i] != norm {
+            kept.push(xb_api.own_str(names[i]))
+        }
+    }
+    ctx.lists.insert(xb_api.own_str(KEY_WORLD_LIST), move kept)
+    let rules = list_world_gamerules(ctx, norm)
+    for i in 0..rules.len() {
+        let _ = ctx.kv.remove(key_world_rule(norm, rules[i]))
+        ctx.emit_delete_plugin_data(persist_rule_key(norm, rules[i]))
+    }
+    let _ = ctx.lists.remove(key_world_rules(norm))
+    let _ = ctx.kv.remove(key_world_meta(norm))
+    let _ = ctx.kv.remove(key_world_alias(norm))
+    let _ = ctx.flags.remove(key_world_pvp(norm))
+    sync_pvp_disabled_count(mut ctx)
+    ctx.emit_delete_plugin_data(persist_world_key(norm))
+    ctx.emit_delete_plugin_data(persist_alias_key(norm))
+    ctx.emit_delete_plugin_data(persist_rules_key(norm))
+    persist_world_list(mut ctx)
+}
+
+/// Ensures the default `"world"` overworld record is registered.
+pub fn ensure_default_world(mut ctx: xb_api.HotPluginContext) {
+    if !world_exists(ctx, DEFAULT_WORLD_NAME) {
+        let def = default_world_record(DEFAULT_WORLD_NAME)
+        save_world(mut ctx, def, false)
+    } else {
+        let names = list_world_names(ctx)
+        if !names.contains(DEFAULT_WORLD_NAME) {
+            names.push(xb_api.own_str(DEFAULT_WORLD_NAME))
+            ctx.lists.insert(xb_api.own_str(KEY_WORLD_LIST), move names)
+        }
+    }
+}
+
+/// Clears runtime world entries and rebuilds them from `ctx.persisted_data`.
+/// Always guarantees the default `"world"` record is present.
+pub fn load_persisted_worlds(mut ctx: xb_api.HotPluginContext) -> u64 {
+    let old_names = list_world_names(ctx)
+    for i in 0..old_names.len() {
+        let wn = old_names[i]
+        let old_rules = list_world_gamerules(ctx, wn)
+        for j in 0..old_rules.len() {
+            let _ = ctx.kv.remove(key_world_rule(wn, old_rules[j]))
+        }
+        let _ = ctx.lists.remove(key_world_rules(wn))
+        let _ = ctx.kv.remove(key_world_meta(wn))
+        let _ = ctx.kv.remove(key_world_alias(wn))
+        let _ = ctx.flags.remove(key_world_pvp(wn))
+    }
+    ctx.lists.insert(xb_api.own_str(KEY_WORLD_LIST), [])
+
+    let raw_list = ctx.get_persisted_data(PERSIST_WORLDS_LIST) ?? ""
+    if !raw_list.is_empty() {
+        let entries = raw_list.split(",")
+        for i in 0..entries.len() {
+            if validate_world_name(entries[i]) is .Some(wn) {
+                let raw_meta = ctx.get_persisted_data(persist_world_key(wn)) ?? ""
+                if !raw_meta.is_empty() {
+                    if decode_world(wn, raw_meta) is .Some(w) {
+                        save_world(mut ctx, w, false)
+                        let raw_alias = ctx.get_persisted_data(persist_alias_key(wn)) ?? ""
+                        if !raw_alias.is_empty() {
+                            set_world_alias(mut ctx, wn, raw_alias, false)
+                        }
+                        let raw_rules = ctx.get_persisted_data(persist_rules_key(wn)) ?? ""
+                        if !raw_rules.is_empty() {
+                            let rule_items = raw_rules.split(",")
+                            for j in 0..rule_items.len() {
+                                let rname = rule_items[j].trim()
+                                if is_valid_gamerule_name(rname) {
+                                    if ctx.get_persisted_data(persist_rule_key(wn, rname)) is .Some(rval) {
+                                        set_world_gamerule(mut ctx, wn, rname, rval, false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ensure_default_world(mut ctx)
+    sync_pvp_disabled_count(mut ctx)
+    list_world_names(ctx).len()
+}
+
+pub fn format_world_list(ctx: xb_api.HotPluginContext) -> str {
+    let names = list_world_names(ctx)
+    if names.is_empty() {
+        return "[Worlds] No managed worlds."
+    }
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("[Worlds] Worlds (${names.len()}): ")
+    for i in 0..names.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        let wn = names[i]
+        let alias = get_world_alias(ctx, wn)
+        if !alias.is_empty() {
+            b.push_str("$alias ($wn)")
+        } else {
+            b.push_str(wn)
+        }
+        if get_world(ctx, wn) is .Some(w) {
+            let pvp_s = if w.pvp { "pvp" } else { "nopvp" }
+            b.push_str(" [${w.env}/${w.generator},$pvp_s]")
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn format_world_info(ctx: xb_api.HotPluginContext, w: WorldRecord) -> str {
+    let alias = get_world_alias(ctx, w.name)
+    let alias_part = if alias.is_empty() { "" } else { " alias=$alias" }
+    let rules = list_world_gamerules(ctx, w.name)
+    let b = std.bytes.Bytes.with_capacity(192u64)
+    b.push_str(
+        "[Worlds] ${w.name}$alias_part env=${w.env} gen=${w.generator} seed=${w.seed} spawn=(${w.spawn_x},${w.spawn_y},${w.spawn_z}) pvp=${w.pvp} gamemode=${gamemode_name(w.gamemode)} weather=${w.weather} time=${w.time_ticks} difficulty=${w.difficulty}",
+    )
+    if rules.is_empty() {
+        b.push_str(" gamerules=(none)")
+    } else {
+        b.push_str(" gamerules=[")
+        for i in 0..rules.len() {
+            if i > 0u64 {
+                b.push_str(",")
+            }
+            let r = rules[i]
+            let v = get_world_gamerule(ctx, w.name, r) ?? ""
+            b.push_str("$r=$v")
+        }
+        b.push_str("]")
+    }
+    b.into_str_lossy()
+}

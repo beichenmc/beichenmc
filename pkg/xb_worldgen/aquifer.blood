@@ -1,0 +1,1173 @@
+/// Exact Vanilla MC 26.4.1 `NoiseBasedAquifer` (3x3x3 Voronoi cell sampling on 16x12x16 grid,
+/// positional RNG, 13-offset preliminary surface scan, pressure barriers, lava/water fluids).
+/// Pure package (`caps: []`). All private helpers prefixed `da_` to avoid namespace collisions.
+namespace xb_worldgen
+
+pub const AQ_WAY_BELOW_MIN_Y: i32 = -32512
+pub const AQ_DIMENSION_MIN_Y: i32 = -2032
+
+const DA_AQ_X_RANGE: i32 = 10
+const DA_AQ_Y_RANGE: i32 = 9
+const DA_AQ_Z_RANGE: i32 = 10
+const DA_AQ_Y_SPACING: i32 = 12
+const DA_AQ_OFF_X: i32 = -5
+const DA_AQ_OFF_Y: i32 = 1
+const DA_AQ_OFF_Z: i32 = -5
+
+@inline(always)
+priv fn da_aq_grid_x(block: i32) -> i32 { block >> 4 }
+
+@inline(always)
+priv fn da_aq_grid_y(block: i32) -> i32 { xb_worldgen_noise.floor_div_i32(block, DA_AQ_Y_SPACING) }
+
+@inline(always)
+priv fn da_aq_grid_z(block: i32) -> i32 { block >> 4 }
+
+@inline(always)
+priv fn da_aq_from_grid_x(g: i32, off: i32) -> i32 { (g << 4) + off }
+
+@inline(always)
+priv fn da_aq_from_grid_y(g: i32, off: i32) -> i32 { g * DA_AQ_Y_SPACING + off }
+
+@inline(always)
+priv fn da_aq_from_grid_z(g: i32, off: i32) -> i32 { (g << 4) + off }
+
+@inline(always)
+priv fn da_aq_adjust_surface(prelim: i32) -> i32 { prelim + 8 }
+
+@inline(always)
+@overflow(wrap)
+priv fn da_aq_similarity(d1: i32, d2: i32) -> f64 {
+    1.0 - (d2 - d1).to_f64() / 25.0
+}
+
+@inline(always)
+priv fn da_aq_quantize(value: f64, res: i32) -> i32 {
+    xb_worldgen_noise.floor_263_i32(value / res.to_f64()) * res
+}
+
+@inline(always)
+priv fn da_aq_map(val: f64, fmin: f64, fmax: f64, tmin: f64, tmax: f64) -> f64 {
+    xb_math.lerp(xb_math.inverse_lerp(val, fmin, fmax), tmin, tmax)
+}
+
+@inline(always)
+priv fn da_aq_clamped_map(val: f64, fmin: f64, fmax: f64, tmin: f64, tmax: f64) -> f64 {
+    xb_math.clamped_lerp(tmin, tmax, xb_math.inverse_lerp(val, fmin, fmax))
+}
+
+@inline(always)
+priv fn da_aq_surface_offset_x(i: u64) -> i32 {
+    match i {
+        0 => 0,
+        1 => -2,
+        2 => -1,
+        3 => 0,
+        4 => 1,
+        5 => -3,
+        6 => -2,
+        7 => -1,
+        8 => 1,
+        9 => -2,
+        10 => -1,
+        11 => 0,
+        _ => 1,
+    }
+}
+
+@inline(always)
+priv fn da_aq_surface_offset_z(i: u64) -> i32 {
+    match i {
+        0 => 0,
+        1 => -1,
+        2 => -1,
+        3 => -1,
+        4 => -1,
+        5 => 0,
+        6 => 0,
+        7 => 0,
+        8 => 0,
+        9 => 1,
+        10 => 1,
+        11 => 1,
+        _ => 1,
+    }
+}
+
+/// Vanilla `Aquifer.FluidStatus`.
+@derive(Copy, Eq, Hash, Show)
+pub struct FluidStatus {
+    pub fluid_level: i32,
+    pub fluid_type: u32,
+}
+
+@inline(always)
+pub fn FluidStatus.at(s: FluidStatus, block_y: i32, air: u32) -> u32 {
+    if block_y < s.fluid_level { s.fluid_type } else { air }
+}
+
+/// Global fluid picker (sea level default fluid + deep lava below `-54`).
+@derive(Copy)
+pub struct FluidPicker {
+    pub sea_level: i32,
+    pub default_fluid: u32,
+    pub water: u32,
+    pub lava: u32,
+    pub air: u32,
+}
+
+pub fn FluidPicker.new(
+    sea_level: i32,
+    default_fluid: u32,
+    water: u32,
+    lava: u32,
+    air: u32,
+) -> FluidPicker {
+    FluidPicker { sea_level, default_fluid, water, lava, air }
+}
+
+pub fn FluidPicker.compute_fluid(p: FluidPicker, _x: i32, y: i32, _z: i32) -> FluidStatus {
+    let deep_cap = if -54 < p.sea_level { -54 } else { p.sea_level }
+    if y < deep_cap {
+        FluidStatus { fluid_level: -54, fluid_type: p.lava }
+    } else {
+        FluidStatus { fluid_level: p.sea_level, fluid_type: p.default_fluid }
+    }
+}
+
+/// Disabled aquifer fallback (`Aquifer.createDisabled`).
+pub fn aquifer_disabled_substance(
+    density: f64,
+    _bx: i32,
+    by: i32,
+    _bz: i32,
+    picker: FluidPicker,
+) -> Option<u32> {
+    if density > 0.0 {
+        .None
+    } else {
+        .Some(picker.compute_fluid(_bx, by, _bz).at(by, picker.air))
+    }
+}
+
+/// Inclusive aquifer grid-cell box.
+@derive(Copy, Eq, Hash, Show)
+pub struct AquiferGridBox {
+    pub min_x: i32,
+    pub max_x: i32,
+    pub min_y: i32,
+    pub max_y: i32,
+    pub min_z: i32,
+    pub max_z: i32,
+}
+
+/// Inclusive block volume sampled by a `NoiseChunk264` / `NoiseAquifer`.
+@derive(Copy, Eq, Hash, Show)
+pub struct SampleVolume {
+    pub min_x: i32,
+    pub max_x: i32,
+    pub min_y: i32,
+    pub max_y: i32,
+    pub min_z: i32,
+    pub max_z: i32,
+}
+
+pub fn SampleVolume.chunk(cx: i32, cz: i32, min_y: i32, height: i32) -> SampleVolume {
+    let min_x = cx << 4
+    let min_z = cz << 4
+    SampleVolume {
+        min_x,
+        max_x: min_x + 15,
+        min_y,
+        max_y: min_y + height - 1,
+        min_z,
+        max_z: min_z + 15,
+    }
+}
+
+pub fn SampleVolume.column(x: i32, z: i32, min_y: i32, height: i32) -> SampleVolume {
+    SampleVolume {
+        min_x: x,
+        max_x: x,
+        min_y,
+        max_y: min_y + height - 1,
+        min_z: z,
+        max_z: z,
+    }
+}
+
+pub fn SampleVolume.aquifer_grid(v: SampleVolume) -> AquiferGridBox {
+    AquiferGridBox {
+        min_x: da_aq_grid_x(v.min_x + DA_AQ_OFF_X),
+        max_x: da_aq_grid_x(v.max_x + DA_AQ_OFF_X) + 1,
+        min_y: da_aq_grid_y(v.min_y + DA_AQ_OFF_Y) - 1,
+        max_y: da_aq_grid_y(v.max_y + DA_AQ_OFF_Y) + 1,
+        min_z: da_aq_grid_z(v.min_z + DA_AQ_OFF_Z),
+        max_z: da_aq_grid_z(v.max_z + DA_AQ_OFF_Z) + 1,
+    }
+}
+
+struct DaAnchorSlot {
+    valid: bool,
+    kx: i32,
+    ky: i32,
+    kz: i32,
+    lx: [i32; 12],
+    ly: [i32; 12],
+    lz: [i32; 12],
+    idx: [u64; 12],
+}
+
+priv fn da_empty_anchor_slot() -> DaAnchorSlot {
+    DaAnchorSlot {
+        valid: false,
+        kx: 0,
+        ky: 0,
+        kz: 0,
+        lx: [0; 12],
+        ly: [0; 12],
+        lz: [0; 12],
+        idx: [0u64; 12],
+    }
+}
+
+/// Result of certifying a 4x8x4 cell's aquifer `FluidStatus` without per-block Voronoi math.
+@derive(Copy, Eq, Show)
+pub enum UniformCellStatus {
+    Uniform(FluidStatus)
+    SplitY { split_y: i32, lo: FluidStatus, hi: FluidStatus }
+}
+
+const DA_AQ_XCACHE_SIZE: u64 = 4096
+const DA_AQ_XCACHE_MASK: i32 = 4095
+const DA_AQ_PRELIM_SIZE: u64 = 512
+const DA_AQ_PRELIM_MASK: i32 = 511
+
+@inline(always)
+@overflow(wrap)
+priv fn da_aq_xcache_slot(gx: i32, gy: i32, gz: i32) -> u64 {
+    (((gx * 73856093) ^ (gy * 19349663) ^ (gz * 83492791)) & DA_AQ_XCACHE_MASK).to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn da_aq_prelim_slot(bx: i32, bz: i32) -> u64 {
+    (((bx * 73856093) ^ (bz * 19349663)) & DA_AQ_PRELIM_MASK).to_u64()
+}
+
+priv fn da_aq_pos_key(p: xb_rng.PositionalRandomFactory) -> (u8, u64, u64) {
+    match p {
+        .Legacy { seed } => (0u8, seed.cast_unsigned(), 0u64),
+        .Xoroshiro { seed_lo, seed_hi } => (1u8, seed_lo.cast_unsigned(), seed_hi.cast_unsigned()),
+    }
+}
+
+/// Reusable MC 26.4.1 `NoiseBasedAquifer` (zero heap allocations after `reset` on reuse).
+/// Includes a deterministic cross-chunk `FluidStatus` & `prelim` memo validated by seed + global fluids.
+pub struct NoiseAquifer {
+    pub global: FluidPicker,
+    pub positional: xb_rng.PositionalRandomFactory,
+    pub should_schedule: bool,
+    pub skip_sampling_above_y: i32,
+    min_gx: i32,
+    min_gy: i32,
+    min_gz: i32,
+    size_x: i32,
+    size_z: i32,
+    has_status: Vec<bool>,
+    status_level: Vec<i32>,
+    status_type: Vec<u32>,
+    has_loc: Vec<bool>,
+    loc_x: Vec<i32>,
+    loc_y: Vec<i32>,
+    loc_z: Vec<i32>,
+    loc_gx: Vec<i32>,
+    loc_gy: Vec<i32>,
+    loc_gz: Vec<i32>,
+    anchor_slots: [DaAnchorSlot; 8],
+    pub prelim_df_cache: xb_worldgen_noise.DfEvalCache264,
+    pub excl_df_cache: xb_worldgen_noise.DfEvalCache264,
+    cache_inited: bool,
+    cache_pk_kind: u8,
+    cache_pk_lo: u64,
+    cache_pk_hi: u64,
+    cache_sea: i32,
+    cache_def_fluid: u32,
+    cache_water: u32,
+    cache_lava: u32,
+    cache_air: u32,
+    xcache_valid: Vec<bool>,
+    xcache_gx: Vec<i32>,
+    xcache_gy: Vec<i32>,
+    xcache_gz: Vec<i32>,
+    xcache_level: Vec<i32>,
+    xcache_type: Vec<u32>,
+    prelim_memo_valid: Vec<bool>,
+    prelim_memo_x: Vec<i32>,
+    prelim_memo_z: Vec<i32>,
+    prelim_memo_val: Vec<i32>,
+}
+
+pub fn NoiseAquifer.new(
+    volume: SampleVolume,
+    positional: xb_rng.PositionalRandomFactory,
+    global: FluidPicker,
+    max_prelim: i32,
+) -> NoiseAquifer {
+    let xcache_valid = Vec.with_capacity<bool>(DA_AQ_XCACHE_SIZE)
+    let xcache_gx = Vec.with_capacity<i32>(DA_AQ_XCACHE_SIZE)
+    let xcache_gy = Vec.with_capacity<i32>(DA_AQ_XCACHE_SIZE)
+    let xcache_gz = Vec.with_capacity<i32>(DA_AQ_XCACHE_SIZE)
+    let xcache_level = Vec.with_capacity<i32>(DA_AQ_XCACHE_SIZE)
+    let xcache_type = Vec.with_capacity<u32>(DA_AQ_XCACHE_SIZE)
+    for _ in 0..DA_AQ_XCACHE_SIZE {
+        xcache_valid.push(false)
+        xcache_gx.push(0)
+        xcache_gy.push(0)
+        xcache_gz.push(0)
+        xcache_level.push(0)
+        xcache_type.push(0u32)
+    }
+    let pm_valid = Vec.with_capacity<bool>(DA_AQ_PRELIM_SIZE)
+    let pm_x = Vec.with_capacity<i32>(DA_AQ_PRELIM_SIZE)
+    let pm_z = Vec.with_capacity<i32>(DA_AQ_PRELIM_SIZE)
+    let pm_val = Vec.with_capacity<i32>(DA_AQ_PRELIM_SIZE)
+    for _ in 0..DA_AQ_PRELIM_SIZE {
+        pm_valid.push(false)
+        pm_x.push(0)
+        pm_z.push(0)
+        pm_val.push(0)
+    }
+    let aq = NoiseAquifer {
+        global,
+        positional,
+        should_schedule: false,
+        skip_sampling_above_y: 0,
+        min_gx: 0,
+        min_gy: 0,
+        min_gz: 0,
+        size_x: 0,
+        size_z: 0,
+        has_status: [],
+        status_level: [],
+        status_type: [],
+        has_loc: [],
+        loc_x: [],
+        loc_y: [],
+        loc_z: [],
+        loc_gx: [],
+        loc_gy: [],
+        loc_gz: [],
+        anchor_slots: [
+            da_empty_anchor_slot(),
+            da_empty_anchor_slot(),
+            da_empty_anchor_slot(),
+            da_empty_anchor_slot(),
+            da_empty_anchor_slot(),
+            da_empty_anchor_slot(),
+            da_empty_anchor_slot(),
+            da_empty_anchor_slot(),
+        ],
+        prelim_df_cache: xb_worldgen_noise.DfEvalCache264.new(256),
+        excl_df_cache: xb_worldgen_noise.DfEvalCache264.new(128),
+        cache_inited: false,
+        cache_pk_kind: 0u8,
+        cache_pk_lo: 0u64,
+        cache_pk_hi: 0u64,
+        cache_sea: 0,
+        cache_def_fluid: 0u32,
+        cache_water: 0u32,
+        cache_lava: 0u32,
+        cache_air: 0u32,
+        xcache_valid,
+        xcache_gx,
+        xcache_gy,
+        xcache_gz,
+        xcache_level,
+        xcache_type,
+        prelim_memo_valid: pm_valid,
+        prelim_memo_x: pm_x,
+        prelim_memo_z: pm_z,
+        prelim_memo_val: pm_val,
+    }
+    aq.reset(volume, positional, global, max_prelim)
+    aq
+}
+
+/// Resets `aq` for a new chunk volume, reusing internal buffers with zero heap allocs
+/// once capacity is warmed to the largest grid box (typically 3x35x3 = 315 entries).
+/// Preserves the deterministic cross-chunk `FluidStatus` and `prelim` caches when the
+/// RNG seed and global fluid picker match.
+pub fn NoiseAquifer.reset(
+    mut aq: NoiseAquifer,
+    volume: SampleVolume,
+    positional: xb_rng.PositionalRandomFactory,
+    global: FluidPicker,
+    max_prelim: i32,
+) {
+    let grid = volume.aquifer_grid()
+    let sx = grid.max_x - grid.min_x + 1
+    let sy = grid.max_y - grid.min_y + 1
+    let sz = grid.max_z - grid.min_z + 1
+    let total = (sx * sy * sz).to_u64()
+    aq.global = global
+    aq.positional = positional
+    aq.should_schedule = false
+    let skip_gy = da_aq_grid_y(da_aq_adjust_surface(max_prelim) + 12) + 1
+    aq.skip_sampling_above_y = da_aq_from_grid_y(skip_gy, 11) - 1
+    aq.min_gx = grid.min_x
+    aq.min_gy = grid.min_y
+    aq.min_gz = grid.min_z
+    aq.size_x = sx
+    aq.size_z = sz
+    if aq.has_status.len() < total {
+        aq.has_status.clear()
+        aq.status_level.clear()
+        aq.status_type.clear()
+        aq.has_loc.clear()
+        aq.loc_x.clear()
+        aq.loc_y.clear()
+        aq.loc_z.clear()
+        aq.loc_gx.clear()
+        aq.loc_gy.clear()
+        aq.loc_gz.clear()
+        for _ in 0..total {
+            aq.has_status.push(false)
+            aq.status_level.push(0)
+            aq.status_type.push(0u32)
+            aq.has_loc.push(false)
+            aq.loc_x.push(0)
+            aq.loc_y.push(0)
+            aq.loc_z.push(0)
+            aq.loc_gx.push(0)
+            aq.loc_gy.push(0)
+            aq.loc_gz.push(0)
+        }
+    } else {
+        for i in 0..total {
+            aq.has_status[i] = false
+            aq.has_loc[i] = false
+        }
+    }
+    for s in 0u64..8u64 {
+        aq.anchor_slots[s].valid = false
+    }
+    let (pk_k, pk_lo, pk_hi) = da_aq_pos_key(positional)
+    let same_key = aq.cache_inited
+        && aq.cache_pk_kind == pk_k
+        && aq.cache_pk_lo == pk_lo
+        && aq.cache_pk_hi == pk_hi
+        && aq.cache_sea == global.sea_level
+        && aq.cache_def_fluid == global.default_fluid
+        && aq.cache_water == global.water
+        && aq.cache_lava == global.lava
+        && aq.cache_air == global.air
+    if !same_key {
+        for i in 0..DA_AQ_XCACHE_SIZE {
+            aq.xcache_valid[i] = false
+        }
+        for m in 0..DA_AQ_PRELIM_SIZE {
+            aq.prelim_memo_valid[m] = false
+        }
+        aq.cache_inited = true
+        aq.cache_pk_kind = pk_k
+        aq.cache_pk_lo = pk_lo
+        aq.cache_pk_hi = pk_hi
+        aq.cache_sea = global.sea_level
+        aq.cache_def_fluid = global.default_fluid
+        aq.cache_water = global.water
+        aq.cache_lava = global.lava
+        aq.cache_air = global.air
+    }
+    aq.prelim_df_cache.reset_graph()
+    aq.excl_df_cache.reset_graph()
+}
+
+@inline(always)
+priv fn da_aq_index(aq: NoiseAquifer, gx: i32, gy: i32, gz: i32) -> u64 {
+    let x = gx - aq.min_gx
+    let y = gy - aq.min_gy
+    let z = gz - aq.min_gz
+    ((y * aq.size_z + z) * aq.size_x + x).to_u64()
+}
+
+priv fn da_aq_ensure_loc(mut aq: NoiseAquifer, gx: i32, gy: i32, gz: i32, idx: u64) {
+    if !aq.has_loc[idx] {
+        let r = aq.positional.at(gx, gy, gz)
+        aq.loc_x[idx] = da_aq_from_grid_x(gx, r.next_int_bounded(DA_AQ_X_RANGE))
+        aq.loc_y[idx] = da_aq_from_grid_y(gy, r.next_int_bounded(DA_AQ_Y_RANGE))
+        aq.loc_z[idx] = da_aq_from_grid_z(gz, r.next_int_bounded(DA_AQ_Z_RANGE))
+        aq.loc_gx[idx] = gx
+        aq.loc_gy[idx] = gy
+        aq.loc_gz[idx] = gz
+        aq.has_loc[idx] = true
+    }
+}
+
+priv fn da_aq_ensure_anchor(mut aq: NoiseAquifer, xa: i32, ya: i32, za: i32) -> u64 {
+    let si = (((xa & 1) << 2) | ((ya & 1) << 1) | (za & 1)).to_u64()
+    let slot = aq.anchor_slots[si]
+    if slot.valid && slot.kx == xa && slot.ky == ya && slot.kz == za {
+        return si
+    }
+    let lx: [i32; 12] = [0; 12]
+    let ly: [i32; 12] = [0; 12]
+    let lz: [i32; 12] = [0; 12]
+    let idxs: [u64; 12] = [0u64; 12]
+    let k: u64 = 0
+    for x1 in 0i32..2i32 {
+        let sx = xa + x1
+        for y1 in -1i32..2i32 {
+            let sy = ya + y1
+            for z1 in 0i32..2i32 {
+                let sz = za + z1
+                let idx = da_aq_index(aq, sx, sy, sz)
+                da_aq_ensure_loc(mut aq, sx, sy, sz, idx)
+                lx[k] = aq.loc_x[idx]
+                ly[k] = aq.loc_y[idx]
+                lz[k] = aq.loc_z[idx]
+                idxs[k] = idx
+                k += 1
+            }
+        }
+    }
+    aq.anchor_slots[si] = DaAnchorSlot {
+        valid: true,
+        kx: xa,
+        ky: ya,
+        kz: za,
+        lx,
+        ly,
+        lz,
+        idx: idxs,
+    }
+    si
+}
+
+@overflow(wrap)
+priv fn da_aq_prelim_cached(
+    mut aq: NoiseAquifer,
+    bx: i32,
+    bz: i32,
+    surface_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+) -> i32 {
+    let slot = da_aq_prelim_slot(bx, bz)
+    if aq.prelim_memo_valid[slot] && aq.prelim_memo_x[slot] == bx && aq.prelim_memo_z[slot] == bz {
+        return aq.prelim_memo_val[slot]
+    }
+    let val = match surface_df {
+        .Some(df) => xb_worldgen_noise.floor_263_f32(df.compute_cached(bx, 0, bz, 0.0f32, mut aq.prelim_df_cache)),
+        .None => aq.global.sea_level,
+    }
+    aq.prelim_memo_valid[slot] = true
+    aq.prelim_memo_x[slot] = bx
+    aq.prelim_memo_z[slot] = bz
+    aq.prelim_memo_val[slot] = val
+    val
+}
+
+priv fn da_aq_compute_randomized_level(
+    x: i32,
+    y: i32,
+    z: i32,
+    lowest_prelim: i32,
+    spread_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+) -> i32 {
+    let cx = xb_worldgen_noise.floor_div_i32(x, 16)
+    let cy = xb_worldgen_noise.floor_div_i32(y, 40)
+    let cz = xb_worldgen_noise.floor_div_i32(z, 16)
+    let mid_y = cy * 40 + 20
+    let spread = match spread_df {
+        .Some(df) => df.compute(cx, cy, cz) * 10.0f32,
+        .None => 0.0f32,
+    }
+    let target = mid_y + da_aq_quantize(spread.to_f64(), 3)
+    if lowest_prelim < target { lowest_prelim } else { target }
+}
+
+priv fn da_aq_compute_fluid_type(
+    global: FluidPicker,
+    x: i32,
+    y: i32,
+    z: i32,
+    gf: FluidStatus,
+    surface_level: i32,
+    lava_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+) -> u32 {
+    let ft = gf.fluid_type
+    if surface_level <= -10 && surface_level != AQ_WAY_BELOW_MIN_Y && gf.fluid_type != global.lava {
+        let cx = xb_worldgen_noise.floor_div_i32(x, 64)
+        let cy = xb_worldgen_noise.floor_div_i32(y, 40)
+        let cz = xb_worldgen_noise.floor_div_i32(z, 64)
+        let lava_n = match lava_df {
+            .Some(df) => df.compute(cx, cy, cz),
+            .None => 0.0f32,
+        }
+        if std.f32.abs(lava_n) > 0.3f32 {
+            ft = global.lava
+        }
+    }
+    ft
+}
+
+priv fn da_aq_compute_surface_level(
+    x: i32,
+    y: i32,
+    z: i32,
+    gf: FluidStatus,
+    lowest_prelim: i32,
+    center_under: bool,
+    flooded_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    spread_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    excl_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    mut excl_cache: xb_worldgen_noise.DfEvalCache264,
+) -> i32 {
+    let exclusion = match excl_df {
+        .Some(df) => df.compute_cached(x, y, z, 0.0f32, mut excl_cache).to_f64(),
+        .None => 0.0,
+    }
+    let partial: f64 = -1.0
+    let full: f64 = -1.0
+    if !(exclusion > 0.0) {
+        let dist_below = lowest_prelim + 8 - y
+        let flood_factor = if center_under {
+            da_aq_clamped_map(dist_below.to_f64(), 0.0, 64.0, 1.0, 0.0)
+        } else {
+            0.0
+        }
+        let flood_raw = match flooded_df {
+            .Some(df) => df.compute(x, y, z).to_f64(),
+            .None => 0.0,
+        }
+        let flood_n = xb_math.clamp_f64(flood_raw, -1.0, 1.0)
+        let full_thr = da_aq_map(flood_factor, 1.0, 0.0, -0.3, 0.8)
+        let part_thr = da_aq_map(flood_factor, 1.0, 0.0, -0.8, 0.4)
+        partial = flood_n - part_thr
+        full = flood_n - full_thr
+    }
+    if full > 0.0 {
+        gf.fluid_level
+    } else if partial > 0.0 {
+        da_aq_compute_randomized_level(x, y, z, lowest_prelim, spread_df)
+    } else {
+        AQ_WAY_BELOW_MIN_Y
+    }
+}
+
+priv fn da_aq_compute_fluid(
+    mut aq: NoiseAquifer,
+    x: i32,
+    y: i32,
+    z: i32,
+    flooded_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    spread_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    lava_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    excl_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    surface_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+) -> FluidStatus {
+    let global = aq.global
+    let gf = global.compute_fluid(x, y, z)
+    let lowest_prelim = std.i32.MAX
+    let top_cell = y + 12
+    let bot_cell = y - 12
+    let center_under = false
+    for i in 0u64..13u64 {
+        let sx = x + (da_aq_surface_offset_x(i) << 4)
+        let sz = z + (da_aq_surface_offset_z(i) << 4)
+        let prelim = da_aq_prelim_cached(mut aq, sx, sz, surface_df)
+        let adjusted = da_aq_adjust_surface(prelim)
+        let start = i == 0
+        if start && bot_cell > adjusted {
+            return gf
+        }
+        let pokes = top_cell > adjusted
+        if pokes || start {
+            let at_s = global.compute_fluid(sx, adjusted, sz)
+            if at_s.at(adjusted, global.air) != global.air {
+                if start {
+                    center_under = true
+                }
+                if pokes {
+                    return at_s
+                }
+            }
+        }
+        if prelim < lowest_prelim {
+            lowest_prelim = prelim
+        }
+    }
+    let level = da_aq_compute_surface_level(
+        x, y, z, gf, lowest_prelim, center_under,
+        flooded_df, spread_df, excl_df, mut aq.excl_df_cache,
+    )
+    FluidStatus {
+        fluid_level: level,
+        fluid_type: da_aq_compute_fluid_type(global, x, y, z, gf, level, lava_df),
+    }
+}
+
+priv fn da_aq_get_status(
+    mut aq: NoiseAquifer,
+    idx: u64,
+    flooded_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    spread_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    lava_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    excl_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    surface_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+) -> FluidStatus {
+    if aq.has_status[idx] {
+        return FluidStatus {
+            fluid_level: aq.status_level[idx],
+            fluid_type: aq.status_type[idx],
+        }
+    }
+    let gx = aq.loc_gx[idx]
+    let gy = aq.loc_gy[idx]
+    let gz = aq.loc_gz[idx]
+    let xs = da_aq_xcache_slot(gx, gy, gz)
+    if aq.xcache_valid[xs] && aq.xcache_gx[xs] == gx && aq.xcache_gy[xs] == gy && aq.xcache_gz[xs] == gz {
+        let lvl = aq.xcache_level[xs]
+        let typ = aq.xcache_type[xs]
+        aq.has_status[idx] = true
+        aq.status_level[idx] = lvl
+        aq.status_type[idx] = typ
+        return FluidStatus { fluid_level: lvl, fluid_type: typ }
+    }
+    let lx = aq.loc_x[idx]
+    let ly = aq.loc_y[idx]
+    let lz = aq.loc_z[idx]
+    let st = da_aq_compute_fluid(mut aq, lx, ly, lz, flooded_df, spread_df, lava_df, excl_df, surface_df)
+    aq.has_status[idx] = true
+    aq.status_level[idx] = st.fluid_level
+    aq.status_type[idx] = st.fluid_type
+    aq.xcache_valid[xs] = true
+    aq.xcache_gx[xs] = gx
+    aq.xcache_gy[xs] = gy
+    aq.xcache_gz[xs] = gz
+    aq.xcache_level[xs] = st.fluid_level
+    aq.xcache_type[xs] = st.fluid_type
+    st
+}
+
+priv fn da_aq_try_uniform_single_anchor(
+    mut aq: NoiseAquifer,
+    xa: i32,
+    ya: i32,
+    za: i32,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    wx_len: i32,
+    hy_len: i32,
+    wz_len: i32,
+    flooded_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    spread_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    lava_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    excl_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    surface_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+) -> Option<FluidStatus> {
+    let si = da_aq_ensure_anchor(mut aq, xa, ya, za)
+    let slot = aq.anchor_slots[si]
+    let mx = x0 + (wx_len >> 1)
+    let my = y0 + (hy_len >> 1)
+    let mz = z0 + (wz_len >> 1)
+    let best_a: u64 = 0u64
+    let best_d = std.i32.MAX
+    for k in 0u64..12u64 {
+        let dx = slot.lx[k] - mx
+        let dy = slot.ly[k] - my
+        let dz = slot.lz[k] - mz
+        let d = dx * dx + dy * dy + dz * dz
+        if d <= best_d {
+            best_d = d
+            best_a = k
+        }
+    }
+    let ax = slot.lx[best_a] - x0
+    let ay = slot.ly[best_a] - y0
+    let az = slot.lz[best_a] - z0
+    let an2 = ax * ax + ay * ay + az * az
+    let wx = wx_len - 1
+    let hy = hy_len - 1
+    let wz = wz_len - 1
+    let min_margin = std.i32.MAX
+    let active_mask: u16 = 0u16
+    for b in 0u64..12u64 {
+        if b == best_a { continue }
+        let bx = slot.lx[b] - x0
+        let by = slot.ly[b] - y0
+        let bz = slot.lz[b] - z0
+        let dxp = if bx > ax { bx - ax } else { 0 }
+        let dyp = if by > ay { by - ay } else { 0 }
+        let dzp = if bz > az { bz - az } else { 0 }
+        let min_diff = (bx * bx + by * by + bz * bz) - an2 - 2 * (dxp * wx + dyp * hy + dzp * wz)
+        if min_diff < min_margin {
+            min_margin = min_diff
+        }
+        if min_diff < 69 {
+            active_mask = active_mask | (1u16 << b.to_u16())
+        }
+    }
+    let s = da_aq_get_status(mut aq, slot.idx[best_a], flooded_df, spread_df, lava_df, excl_df, surface_df)
+    if min_margin >= 45 {
+        return .Some(s)
+    }
+    for b in 0u64..12u64 {
+        if (active_mask & (1u16 << b.to_u16())) != 0u16 {
+            let sb = da_aq_get_status(mut aq, slot.idx[b], flooded_df, spread_df, lava_df, excl_df, surface_df)
+            if sb != s {
+                return .None
+            }
+        }
+    }
+    .Some(s)
+}
+
+/// Certifies whether every `density <= 0.0` block inside `[x0..x0+w) x [y0..y0+h) x [z0..z0+w)`
+/// resolves to a single `FluidStatus` (or two Y-bands split at a `Y_SPACING = 12` boundary)
+/// with zero barriers and `should_schedule == false`.
+pub fn NoiseAquifer.try_uniform_cell_status(
+    mut aq: NoiseAquifer,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    w: i32,
+    h: i32,
+    flooded_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    spread_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    lava_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    excl_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    surface_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+) -> Option<UniformCellStatus> {
+    if aq.global.default_fluid == aq.global.lava {
+        return .None
+    }
+    let x1 = x0 + w - 1
+    let y1 = y0 + h - 1
+    let z1 = z0 + w - 1
+    let deep_cap = if -54 < aq.global.sea_level { -54 } else { aq.global.sea_level }
+    if y1 > aq.skip_sampling_above_y || y0 < deep_cap {
+        return .None
+    }
+    if x0 < -20000000 || x1 > 20000000 || z0 < -20000000 || z1 > 20000000 || y0 < -4096 || y1 > 4096 {
+        return .None
+    }
+    let xa0 = da_aq_grid_x(x0 + DA_AQ_OFF_X)
+    let xa1 = da_aq_grid_x(x1 + DA_AQ_OFF_X)
+    let ya0 = da_aq_grid_y(y0 + DA_AQ_OFF_Y)
+    let ya1 = da_aq_grid_y(y1 + DA_AQ_OFF_Y)
+    let za0 = da_aq_grid_z(z0 + DA_AQ_OFF_Z)
+    let za1 = da_aq_grid_z(z1 + DA_AQ_OFF_Z)
+
+    // Pass 1 (zero compute): check already-cached entries across the cell's anchor union.
+    let union_uniform = true
+    let have_seen = false
+    let seen = FluidStatus { fluid_level: 0, fluid_type: 0u32 }
+    let any_uncached = false
+    let gy = ya0 - 1
+    while gy <= ya1 + 1 && union_uniform {
+        let gz = za0
+        while gz <= za1 + 1 && union_uniform {
+            let gx = xa0
+            while gx <= xa1 + 1 {
+                let idx = da_aq_index(aq, gx, gy, gz)
+                if aq.has_status[idx] {
+                    let st = FluidStatus { fluid_level: aq.status_level[idx], fluid_type: aq.status_type[idx] }
+                    if !have_seen {
+                        seen = st
+                        have_seen = true
+                    } else if st != seen {
+                        union_uniform = false
+                        break
+                    }
+                } else {
+                    any_uncached = true
+                }
+                gx += 1
+            }
+            gz += 1
+        }
+        gy += 1
+    }
+    if union_uniform && !any_uncached && have_seen {
+        return .Some(.Uniform(seen))
+    }
+    if xa0 == xa1 && ya0 == ya1 && za0 == za1 {
+        return match da_aq_try_uniform_single_anchor(
+            mut aq, xa0, ya0, za0, x0, y0, z0, w, h, w,
+            flooded_df, spread_df, lava_df, excl_df, surface_df,
+        ) {
+            .Some(s) => .Some(.Uniform(s)),
+            .None => .None,
+        }
+    }
+    if xa0 == xa1 && za0 == za1 && ya1 == ya0 + 1 {
+        let y_split = ya1 * DA_AQ_Y_SPACING - DA_AQ_OFF_Y
+        if y_split > y0 && y_split <= y1 {
+            if da_aq_try_uniform_single_anchor(
+                mut aq, xa0, ya0, za0, x0, y0, z0, w, y_split - y0, w,
+                flooded_df, spread_df, lava_df, excl_df, surface_df,
+            ) is .Some(lo) {
+                if da_aq_try_uniform_single_anchor(
+                    mut aq, xa0, ya1, za0, x0, y_split, z0, w, y1 - y_split + 1, w,
+                    flooded_df, spread_df, lava_df, excl_df, surface_df,
+                ) is .Some(hi) {
+                    if lo == hi {
+                        return .Some(.Uniform(lo))
+                    } else {
+                        return .Some(.SplitY { split_y: y_split, lo, hi })
+                    }
+                }
+            }
+        }
+    }
+    if union_uniform {
+        let first_set = have_seen
+        let first = seen
+        let gy2 = ya0 - 1
+        while gy2 <= ya1 + 1 {
+            let gz2 = za0
+            while gz2 <= za1 + 1 {
+                let gx2 = xa0
+                while gx2 <= xa1 + 1 {
+                    let idx = da_aq_index(aq, gx2, gy2, gz2)
+                    let st = if aq.has_status[idx] {
+                        FluidStatus { fluid_level: aq.status_level[idx], fluid_type: aq.status_type[idx] }
+                    } else {
+                        da_aq_ensure_loc(mut aq, gx2, gy2, gz2, idx)
+                        da_aq_get_status(mut aq, idx, flooded_df, spread_df, lava_df, excl_df, surface_df)
+                    }
+                    if !first_set {
+                        first = st
+                        first_set = true
+                    } else if st != first {
+                        return .None
+                    }
+                    gx2 += 1
+                }
+                gz2 += 1
+            }
+            gy2 += 1
+        }
+        if first_set {
+            return .Some(.Uniform(first))
+        }
+    }
+    .None
+}
+
+priv fn da_aq_pressure_blocks(
+    global: FluidPicker,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    density: f64,
+    scale: f64,
+    have_barrier: bool,
+    barrier_val: f64,
+    s1: FluidStatus,
+    s2: FluidStatus,
+    barrier_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+) -> (bool, bool, f64) {
+    let t1 = s1.at(by, global.air)
+    let t2 = s2.at(by, global.air)
+    if (t1 == global.lava && t2 == global.water) || (t1 == global.water && t2 == global.lava) {
+        return (density + scale * 2.0 > 0.0, have_barrier, barrier_val)
+    }
+    let y_diff = s1.fluid_level - s2.fluid_level
+    if y_diff < 0 { y_diff = -y_diff }
+    if y_diff == 0 {
+        return (density > 0.0, have_barrier, barrier_val)
+    }
+    let avg_y = 0.5 * (s1.fluid_level + s2.fluid_level).to_f64()
+    let how_far = by.to_f64() + 0.5 - avg_y
+    let base_v = y_diff.to_f64() / 2.0
+    let dist_barrier = base_v - std.f64.abs(how_far)
+    let grad = if how_far > 0.0 {
+        let center = dist_barrier
+        if center > 0.0 { center / 1.5 } else { center / 2.5 }
+    } else {
+        let center = 3.0 + dist_barrier
+        if center > 0.0 { center / 3.0 } else { center / 10.0 }
+    }
+    let nv = 0.0
+    let out_have = have_barrier
+    let out_val = barrier_val
+    if !(grad < -2.0) && !(grad > 2.0) {
+        if !have_barrier {
+            nv = match barrier_df {
+                .Some(df) => df.compute(bx, by, bz).to_f64(),
+                .None => 0.0,
+            }
+            out_have = true
+            out_val = nv
+        } else {
+            nv = barrier_val
+        }
+    }
+    (density + scale * (2.0 * (nv + grad)) > 0.0, out_have, out_val)
+}
+
+/// Evaluates Vanilla MC 26.4.1 `NoiseBasedAquifer.computeSubstance` using pre-resolved
+/// `CompiledDensity264` handles (zero `Map<str>` lookups in the block loop) and cached
+/// `find_top_surface` / `exclusion` subtrees.
+@overflow(wrap)
+pub fn NoiseAquifer.compute_substance_resolved(
+    mut aq: NoiseAquifer,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    density: f64,
+    barrier_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    flooded_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    spread_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    lava_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    excl_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+    surface_df: Option<view xb_worldgen_noise.CompiledDensity264>,
+) -> Option<u32> {
+    if density > 0.0 {
+        aq.should_schedule = false
+        return .None
+    }
+    let gf = aq.global.compute_fluid(bx, by, bz)
+    if by > aq.skip_sampling_above_y {
+        aq.should_schedule = false
+        return .Some(gf.at(by, aq.global.air))
+    }
+    if gf.at(by, aq.global.air) == aq.global.lava {
+        aq.should_schedule = false
+        return .Some(aq.global.lava)
+    }
+    let xa = da_aq_grid_x(bx + DA_AQ_OFF_X)
+    let ya = da_aq_grid_y(by + DA_AQ_OFF_Y)
+    let za = da_aq_grid_z(bz + DA_AQ_OFF_Z)
+    let si = da_aq_ensure_anchor(mut aq, xa, ya, za)
+    let slot = aq.anchor_slots[si]
+    let dists: [i32; 12] = [0; 12]
+    for k in 0u64..12u64 {
+        let dx = slot.lx[k] - bx
+        let dy = slot.ly[k] - by
+        let dz = slot.lz[k] - bz
+        dists[k] = dx * dx + dy * dy + dz * dz
+    }
+    // Exact scalar top-2 matching `>=` tie-break
+    let d0 = std.i32.MAX
+    let d1 = std.i32.MAX
+    let k0: u64 = 0
+    let k1: u64 = 0
+    for k in 0u64..12u64 {
+        let d = dists[k]
+        if d0 >= d {
+            d1 = d0; k1 = k0
+            d0 = d; k0 = k
+        } else if d1 >= d {
+            d1 = d; k1 = k
+        }
+    }
+    let c1 = da_aq_get_status(mut aq, slot.idx[k0], flooded_df, spread_df, lava_df, excl_df, surface_df)
+    let fluid_state = c1.at(by, aq.global.air)
+    let diff12 = d1.to_i64() - d0.to_i64()
+    if diff12 >= 25 {
+        if diff12 <= 44 {
+            let c2 = da_aq_get_status(mut aq, slot.idx[k1], flooded_df, spread_df, lava_df, excl_df, surface_df)
+            aq.should_schedule = c1 != c2
+        } else {
+            aq.should_schedule = false
+        }
+        return .Some(fluid_state)
+    }
+    let sim12 = da_aq_similarity(d0, d1)
+    if fluid_state == aq.global.water && aq.global.compute_fluid(bx, by - 1, bz).at(by - 1, aq.global.air) == aq.global.lava {
+        aq.should_schedule = true
+        return .Some(fluid_state)
+    }
+    let c2 = da_aq_get_status(mut aq, slot.idx[k1], flooded_df, spread_df, lava_df, excl_df, surface_df)
+    let (blk12, hb, bv) = da_aq_pressure_blocks(aq.global, bx, by, bz, density, sim12, false, 0.0, c1, c2, barrier_df)
+    if blk12 {
+        aq.should_schedule = false
+        return .None
+    }
+    // Top 3rd and 4th anchors
+    let d2 = std.i32.MAX
+    let d3 = std.i32.MAX
+    let k2: u64 = 0
+    let k3: u64 = 0
+    for k in 0u64..12u64 {
+        if k == k0 || k == k1 { continue }
+        let d = dists[k]
+        if d2 >= d {
+            d3 = d2; k3 = k2
+            d2 = d; k2 = k
+        } else if d3 >= d {
+            d3 = d; k3 = k
+        }
+    }
+    let diff13 = d2.to_i64() - d0.to_i64()
+    let diff23 = d2.to_i64() - d1.to_i64()
+    let may12 = c1 != c2
+    if diff23 > 44 {
+        aq.should_schedule = may12
+        return .Some(fluid_state)
+    }
+    if diff13 >= 25 && diff23 >= 25 && may12 {
+        aq.should_schedule = true
+        return .Some(fluid_state)
+    }
+    let c3 = da_aq_get_status(mut aq, slot.idx[k2], flooded_df, spread_df, lava_df, excl_df, surface_df)
+    if diff13 < 25 {
+        let sim13 = da_aq_similarity(d0, d2)
+        let (blk13, hb2, bv2) = da_aq_pressure_blocks(aq.global, bx, by, bz, density, sim12 * sim13, hb, bv, c1, c3, barrier_df)
+        hb = hb2
+        bv = bv2
+        if blk13 {
+            aq.should_schedule = false
+            return .None
+        }
+    }
+    if diff23 < 25 {
+        let sim23 = da_aq_similarity(d1, d2)
+        let (blk23, hb3, bv3) = da_aq_pressure_blocks(aq.global, bx, by, bz, density, sim12 * sim23, hb, bv, c2, c3, barrier_df)
+        hb = hb3
+        bv = bv3
+        if blk23 {
+            aq.should_schedule = false
+            return .None
+        }
+    }
+    let may23 = diff23 <= 44 && c2 != c3
+    let may13 = diff13 <= 44 && c1 != c3
+    if !may12 && !may23 && !may13 {
+        let diff14 = d3.to_i64() - d0.to_i64()
+        if diff13 <= 44 && diff14 <= 44 {
+            let c4 = da_aq_get_status(mut aq, slot.idx[k3], flooded_df, spread_df, lava_df, excl_df, surface_df)
+            aq.should_schedule = c1 != c4
+        } else {
+            aq.should_schedule = false
+        }
+    } else {
+        aq.should_schedule = true
+    }
+    .Some(fluid_state)
+}
+
+/// Evaluates Vanilla MC 26.4.1 `NoiseBasedAquifer.computeSubstance` at `(bx, by, bz)`.
+/// Returns `.None` if solid stone/deepslate should be kept, or `.Some(block_state)`.
+pub fn NoiseAquifer.compute_substance(
+    mut aq: NoiseAquifer,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    density: f64,
+    rs: xb_worldgen_noise.RandomState264,
+) -> Option<u32> {
+    let barrier_df = rs.aquifer_fields.get_view("barrier")
+    let flooded_df = rs.aquifer_fields.get_view("fluid_level_floodedness")
+    let spread_df = rs.aquifer_fields.get_view("fluid_level_spread")
+    let lava_df = rs.aquifer_fields.get_view("lava")
+    let excl_df = rs.aquifer_fields.get_view("exclusion")
+    let surface_df: Option<view xb_worldgen_noise.CompiledDensity264> = match rs.aquifer_fields.get_view("surface_level") {
+        .Some(df) => .Some(df),
+        .None => rs.router_fields.get_view("chunk_surface_level"),
+    }
+    aq.compute_substance_resolved(bx, by, bz, density, barrier_df, flooded_df, spread_df, lava_df, excl_df, surface_df)
+}

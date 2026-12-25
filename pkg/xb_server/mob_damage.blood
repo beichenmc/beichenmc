@@ -1,0 +1,268 @@
+/// The one path through which a mob is hurt and killed.
+///
+/// `hurt_mob` applies the damage; a lethal hit runs `finish_mob_death`, which shows the death, drops
+/// loot and experience, credits the player and clears the mob's state. Callers only add what is
+/// special about their hit, such as knockback.
+namespace xb_server
+
+/// A player who hurt a mob within this many ticks gets the credit for its death.
+priv const MOB_KILL_CREDIT_TICKS: u64 = 100
+
+/// One hit. `attacker` is the entity responsible, `direct` the one that touched the mob (an arrow);
+/// -1 for none. `from_x`/`from_z` is where the hit came from.
+@derive(Copy)
+pub struct MobHit {
+    pub amount: f32,
+    pub kind: xb_combat.DamageKind,
+    pub attacker: i32 = -1,
+    pub direct: i32 = -1,
+    pub from_x: f64,
+    pub from_z: f64,
+}
+
+@derive(Copy)
+pub struct MobHitResult {
+    pub applied: bool,
+    pub died: bool,
+    pub remaining_hp: f32,
+    /// Item stacks dropped by the death.
+    pub drops: u64,
+}
+
+/// The player credited with the death of a mob, by connection.
+priv fn mob_kill_credit(srv: ServerState, ueid: u32) -> Option<u64> {
+    if srv.stage8.mob_last_player_hurt.lookup(ueid) is .Some((conn, at)) {
+        if srv.tick >= at && srv.tick - at <= MOB_KILL_CREDIT_TICKS {
+            return .Some(conn)
+        }
+    }
+    .None
+}
+
+/// Computes post-armor, post-resistance effective damage and projected remaining HP
+/// for a hit on `ueid`, matching `xb_mobs.damage_mob` without mutating mob state.
+pub fn preview_mob_damage(
+    srv: ServerState,
+    ueid: u32,
+    raw_damage: f32,
+    kind: xb_combat.DamageKind,
+) -> (f32, f32) {
+    let .Some(row) = srv.stage8.mobs.id_to_row.lookup(ueid) else { return (0.0f32, 0.0f32) }
+    if row >= srv.stage8.mobs.hot.len() {
+        return (0.0f32, 0.0f32)
+    }
+    let hp: f32 = 0.0f32
+    let max_hp: f32 = 0.0f32
+    let mob_kind: xb_mobs.MobKind = .Cow
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        if !v.alive[row] {
+            return (0.0f32, 0.0f32)
+        }
+        hp = v.hp[row]
+        max_hp = v.max_hp[row]
+        let .Some(mk) = xb_mobs.MobKind.from_id(v.kind_id[row]) else { return (0.0f32, hp) }
+        mob_kind = mk
+    }
+    let spec = xb_mobs.mob_spec(mob_kind)
+    let armor = xb_mobs.mob_armor_profile(srv.stage8.mobs, ueid, spec)
+    let eff_resist = srv.stage8.mobs.effect_resist.lookup(ueid) ?? 1.0f32
+    let freeze_mul: f32 = if kind == .Freeze && (mob_kind == .Strider || mob_kind == .Blaze || mob_kind == .MagmaCube) {
+        5.0f32
+    } else {
+        1.0f32
+    }
+    let adj_raw = std.f32.max(0.0f32, raw_damage * freeze_mul * eff_resist)
+    let invuln_ticks: u8 = match srv.stage8.mobs.hurt_window.lookup(ueid) {
+        .Some(win) => win.0,
+        .None => 0u8,
+    }
+    let last_hurt_raw: f32 = match srv.stage8.mobs.hurt_window.lookup(ueid) {
+        .Some(win) => win.1,
+        .None => 0.0f32,
+    }
+    let hurt_state = xb_combat.HurtState {
+        health: hp,
+        max_health: max_hp,
+        absorption: 0.0f32,
+        invuln_ticks,
+        last_hurt_raw,
+        has_totem: false,
+        shield_blocking: false,
+        shield_cooldown_ticks: 0u16,
+        is_creative_or_spectator: false,
+    }
+    let res = xb_combat.apply_hurt_with_iframes(hurt_state, adj_raw, kind, armor, .None)
+    if !res.applied {
+        return (0.0f32, hp)
+    }
+    (res.final_damage, res.new_health)
+}
+
+pub fn hurt_mob(mut srv: ServerState, ueid: u32, hit: MobHit) -> MobHitResult needs { xb_net.NetTransport } {
+    let missed = MobHitResult { applied: false, died: false, remaining_hp: 0.0f32, drops: 0u64 }
+    let .Some((x, y, z)) = srv.stage8.mobs.pos_of(ueid) else { return missed }
+    let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { return missed }
+    if kind == .Enderman && enderman_is_projectile_kind(hit.kind) {
+        enderman_on_projectile_hit(mut srv, ueid)
+        return missed
+    }
+    let (adj_amount, cancelled) = s8_mob_damage_parity_adjust(mut srv, ueid, kind, hit.amount, hit.kind, hit.attacker)
+    if cancelled {
+        return missed
+    }
+    if hit.attacker >= 0 && find_conn_by_entity_id(srv, hit.attacker) is .Some(conn) {
+        s8_note_player_hurt(mut srv, ueid, conn)
+    }
+    // Advancements look at the victim as it was before it died.
+    if mob_kill_credit(srv, ueid).is_some() {
+        srv.stage8.adv_victim = .Some((ueid.cast_signed(), adv_entity_snap(srv, ueid.cast_signed())))
+    }
+    let v0: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let check_vel = !srv.play_conns.is_empty()
+    if check_vel {
+        if srv.stage8.mobs.row_of(ueid) is .Some(row0) {
+            let mv0 = srv.stage8.mobs.hot.view_of()
+            if row0 < srv.stage8.mobs.hot.len() {
+                v0 = (mv0.vx[row0], mv0.vy[row0], mv0.vz[row0])
+            }
+        }
+    }
+    let attacker: u32 = if hit.attacker > 0 { hit.attacker.cast_unsigned() } else { 0u32 }
+    let outcome = xb_mobs.damage_mob(
+        mut srv.stage8.mobs, ueid, adj_amount, hit.kind, attacker, hit.from_x, hit.from_z,
+        srv.stage7.loot_reg, mut srv.stage8.loot_rng,
+    )
+    if outcome.fresh {
+        // Clients flash the mob red and play its hurt animation on this.
+        srv.writer.clear()
+        xb_proto.DamageEvent {
+            entity_id: ueid.cast_signed(),
+            source_type: damage_type_wire_id(srv, hit.kind),
+            source_cause_id: hit.attacker,
+            source_direct_id: if hit.direct >= 0 { hit.direct } else { hit.attacker },
+            source_position: .None,
+        }.encode(mut srv.writer)
+        tr_broadcast_to_trackers(mut srv, ueid.cast_signed(), xb_proto.PLAY_CB_DAMAGE_EVENT)
+    }
+    if outcome.applied && !outcome.died && check_vel {
+        if srv.stage8.mobs.row_of(ueid) is .Some(row1) {
+            let mv1 = srv.stage8.mobs.hot.view_of()
+            if row1 < srv.stage8.mobs.hot.len() {
+                let vx1 = mv1.vx[row1]
+                let vy1 = mv1.vy[row1]
+                let vz1 = mv1.vz[row1]
+                let dvx = vx1 - v0.0
+                let dvy = vy1 - v0.1
+                let dvz = vz1 - v0.2
+                if (dvx * dvx + dvy * dvy + dvz * dvz) > 1.0e-8 {
+                    srv.writer.clear()
+                    xb_proto.SetEntityMotion {
+                        id: ueid.cast_signed(),
+                        vx: vx1,
+                        vy: vy1,
+                        vz: vz1,
+                    }.encode(mut srv.writer)
+                    tr_broadcast_to_trackers(mut srv, ueid.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_MOTION)
+                }
+            }
+        }
+    }
+    if outcome.applied && !outcome.died {
+        s8_play_mob_sound_at(mut srv, ueid, kind, 0u8, x, y, z)
+    }
+    let drops: u64 = 0u64
+    if outcome.died {
+        drops = finish_mob_death(
+            mut srv, ueid, kind, (x, y, z), hit.kind, hit.attacker, hit.direct, outcome.xp, outcome.drops.view_of(),
+        )
+    } else if outcome.applied && kind == .Enderman {
+        enderman_after_hurt(mut srv, ueid, hit.attacker >= 0)
+    } else if outcome.applied {
+        s8_mob_parity_post_hurt(mut srv, ueid, kind, hit.attacker)
+    }
+    MobHitResult { applied: outcome.applied, died: outcome.died, remaining_hp: outcome.remaining_hp, drops }
+}
+
+/// Everything that follows the death of a mob that has already left the mob table. Returns the
+/// number of stacks dropped.
+pub fn finish_mob_death(
+    mut srv: ServerState,
+    ueid: u32,
+    kind: xb_mobs.MobKind,
+    at: (f64, f64, f64),
+    cause: xb_combat.DamageKind,
+    attacker: i32,
+    direct: i32,
+    xp: u32,
+    drops: [xb_menu.ItemStack],
+) -> u64 needs { xb_net.NetTransport } {
+    let (x, y, z) = at
+    let eid = ueid.cast_signed()
+    let registry_name = xb_mobs.mob_spec(kind).registry_name
+    let shown_dim = s8_use_entity_dim(mut srv, eid)
+    let credit = mob_kill_credit(srv, ueid)
+    if kind == .EnderDragon && !s8_mob_is_silent(srv, ueid) {
+        broadcast_level_event(
+            mut srv,
+            1028,
+            xb_math.BlockPos.new(xb_math.floor_f64(x), xb_math.floor_f64(y), xb_math.floor_f64(z)),
+            0,
+            true,
+            .None,
+        )
+    }
+    s8_broadcast_mob_death(mut srv, ueid, kind, x, y, z)
+    let eaten = s8_catalyst_consumed_xp(srv, eid)
+    if credit is .Some(conn) {
+        if !(srv.stage8.adv_victim is .Some((known, _)) && known == eid) {
+            // Killed by something else after the player's hit: only type and place are left.
+            let snap = xb_advancements.EntitySnap.empty()
+            snap.exists = true
+            snap.entity_type = registry_name.clone()
+            snap.entity_type_id = match srv.synced_registries.entry_index("minecraft:entity_type", registry_name) {
+                .Some(id) => id.to_i64(),
+                .None => -1i64,
+            }
+            snap.x = x
+            snap.y = y
+            snap.z = z
+            snap.has_pos = true
+            srv.stage8.adv_victim = .Some((eid, move snap))
+        }
+        let direct_eid = if direct >= 0 { direct } else { attacker }
+        adv_on_player_killed_entity(mut srv, conn, eid, cause, direct_eid, attacker)
+        if eaten {
+            adv_on_kill_mob_near_sculk_catalyst(mut srv, conn, eid, cause, direct_eid, attacker)
+        }
+    }
+    if kind == .Boat || kind == .Minecart {
+        s8_cart_destroy_drops(mut srv, ueid, x, y, z)
+    }
+    s8_broadcast_mob_remove_at_with_kind(mut srv, ueid, kind, x, z)
+    let looting = match credit {
+        .Some(conn) => s8_player_looting_level(srv, conn),
+        .None => 0u8,
+    }
+    let dropped = s8_spawn_mob_loot_drops(mut srv, eid, x, y, z, drops, credit.is_some(), looting)
+    if credit is .Some(conn) {
+        if xp > 0u32 && !eaten {
+            spawn_xp_orbs(mut srv, x, y, z, xp.to_i32())
+        }
+        let player = match srv.sessions.get_view(conn) {
+            .Some(s) => s.name.clone(),
+            .None => "",
+        }
+        if !player.is_empty() {
+            award_entity_killed_holder(mut srv, player, registry_name)
+        }
+    }
+    let _ = srv.stage8.last_sent_pos.remove(ueid)
+    let _ = srv.stage8.last_sent_on_fire.remove(ueid)
+    s8_cleanup_entity_state(mut srv, eid)
+    let _ = srv.stage7.entity_tags.remove(eid)
+    let _ = srv.stage7.entity_no_ai.remove(eid)
+    let _ = srv.stage7.entity_invulnerable.remove(eid)
+    srv.stage8.pending_dim = shown_dim
+    dropped
+}

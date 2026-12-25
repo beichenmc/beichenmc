@@ -1,0 +1,465 @@
+/// Comprehensive unit tests for `xb_mod`: manifest parsing & validation,
+/// topological dependency ordering, Phase 1 `ModRegistry` + Polymer allocator + freeze,
+/// deterministic resource pack builder + SHA-1 + UUID + Bedrock manifest + ZIP roundtrip,
+/// `ClientboundResourcePackPushPacket` encoding, `bundle_loader` (`MemFs`),
+/// `PackHttpServer` loopback HTTP/1.1 fetch, and `ModRuntime`.
+namespace xb_mod
+
+priv fn current_abi_hex() -> str {
+    xb_api.format_schema_hash_hex(xb_api.ABI_SCHEMA_HASH)
+}
+
+priv fn make_manifest_toml(
+    id: str,
+    version: str,
+    abi_hex: str,
+    mc_ver: str,
+    caps_toml: str,
+    deps_toml: str,
+) -> str {
+    """
+    # Mod manifest fixture
+    [mod]
+    id = "$id"
+    version = "$version"
+    sdk_semver = "0.1.0"
+    abi_hash = "$abi_hex"
+    mc_version = "$mc_ver"
+    caps = $caps_toml
+    dependencies = $deps_toml
+    description = "Fixture mod #1"
+    authors = ["BeichenMC Contributors"]
+    """
+}
+
+test "manifest parsing and strict validation" {
+    let hex = current_abi_hex()
+    let good_toml = make_manifest_toml("alchemy", "1.2.3", hex, REQUIRED_MC_VERSION, "[]", "[\"core\"]")
+    let m = parse_mod_toml(good_toml)?
+    assert m.id == "alchemy"
+    assert m.version == "1.2.3"
+    assert m.sdk_semver == "0.1.0"
+    assert m.abi_hash == hex
+    assert m.mc_version == "26.4.1"
+    assert m.caps.is_empty()
+    assert m.dependencies.len() == 1u64
+    assert m.dependencies[0] == "core"
+    assert m.description == "Fixture mod #1"
+    assert m.authors.len() == 1u64
+    validate_mod_manifest(m)?
+
+    // Wrong abi_hash -> AbiHashMismatch
+    let bad_abi = parse_mod_toml(make_manifest_toml("alchemy", "1.0.0", "0000000000000000", REQUIRED_MC_VERSION, "[]", "[]"))?
+    let abi_err = try {
+        validate_mod_manifest(bad_abi)?
+        false
+    } catch {
+        ModError.AbiHashMismatch { .. } => true,
+        err => { fail err },
+    }
+    assert abi_err
+
+    // Non-empty caps -> UnsupportedCaps
+    let bad_caps = parse_mod_toml(make_manifest_toml("alchemy", "1.0.0", hex, REQUIRED_MC_VERSION, "[\"std.sys.Fs\"]", "[]"))?
+    let caps_err = try {
+        validate_mod_manifest(bad_caps)?
+        false
+    } catch {
+        ModError.UnsupportedCaps { mod_id, cap } => mod_id == "alchemy" && cap == "std.sys.Fs",
+        err => { fail err },
+    }
+    assert caps_err
+
+    // Wrong mc_version -> InvalidManifest
+    let bad_mc = parse_mod_toml(make_manifest_toml("alchemy", "1.0.0", hex, "26.3.0", "[]", "[]"))?
+    let mc_err = try {
+        validate_mod_manifest(bad_mc)?
+        false
+    } catch {
+        ModError.InvalidManifest { .. } => true,
+        err => { fail err },
+    }
+    assert mc_err
+
+    // Bad id -> InvalidManifest
+    let bad_id = parse_mod_toml(make_manifest_toml("Bad ID!", "1.0.0", hex, REQUIRED_MC_VERSION, "[]", "[]"))?
+    let id_err = try {
+        validate_mod_manifest(bad_id)?
+        false
+    } catch {
+        ModError.InvalidManifest { .. } => true,
+        err => { fail err },
+    }
+    assert id_err
+}
+
+test "manifest topological sort, tie-breaking, missing dep, and cycle rejection" {
+    let hex = current_abi_hex()
+    let m_c = parse_mod_toml(make_manifest_toml("zeta", "1.0.0", hex, REQUIRED_MC_VERSION, "[]", "[\"beta\"]"))?
+    let m_b = parse_mod_toml(make_manifest_toml("beta", "1.0.0", hex, REQUIRED_MC_VERSION, "[]", "[\"alpha\"]"))?
+    let m_a = parse_mod_toml(make_manifest_toml("alpha", "1.0.0", hex, REQUIRED_MC_VERSION, "[]", "[]"))?
+    let m_d = parse_mod_toml(make_manifest_toml("aardvark", "1.0.0", hex, REQUIRED_MC_VERSION, "[]", "[]"))?
+
+    let list: Vec<ModManifest> = [m_c, m_b, m_a, m_d]
+    let order = resolve_load_order(list.view_of())?
+    assert order.len() == 4u64
+    // Ready set starts {aardvark, alpha}; lex tie-break picks aardvark -> alpha -> beta -> zeta.
+    assert list[order[0]].id == "aardvark"
+    assert list[order[1]].id == "alpha"
+    assert list[order[2]].id == "beta"
+    assert list[order[3]].id == "zeta"
+
+    // Missing dependency
+    let miss_list: Vec<ModManifest> = [
+        parse_mod_toml(make_manifest_toml("solo", "1.0.0", hex, REQUIRED_MC_VERSION, "[]", "[\"ghost\"]"))?,
+    ]
+    let miss_ok = try {
+        let _ = resolve_load_order(miss_list.view_of())?
+        false
+    } catch {
+        ModError.MissingDependency { mod_id, dep } => mod_id == "solo" && dep == "ghost",
+        err => { fail err },
+    }
+    assert miss_ok
+
+    // Cycle detection
+    let cyc_list: Vec<ModManifest> = [
+        parse_mod_toml(make_manifest_toml("mod_a", "1.0.0", hex, REQUIRED_MC_VERSION, "[]", "[\"mod_b\"]"))?,
+        parse_mod_toml(make_manifest_toml("mod_b", "1.0.0", hex, REQUIRED_MC_VERSION, "[]", "[\"mod_a\"]"))?,
+    ]
+    let cyc_ok = try {
+        let _ = resolve_load_order(cyc_list.view_of())?
+        false
+    } catch {
+        ModError.DependencyCycle { .. } => true,
+        err => { fail err },
+    }
+    assert cyc_ok
+}
+
+test "ModRegistry Polymer allocation, freeze immutability, fingerprint, and SyncedRegistries merge" {
+    let reg = ModRegistry.new()
+    let item = xb_api.CustomItemDef.new("example:ruby_blade", "minecraft:diamond_sword", "Ruby Blade")
+    item.item_model = xb_api.own_str("example:item/ruby_blade")
+    let item_id = reg.register_item("example", item)?
+    assert item_id == 1u32
+
+    let b1 = xb_api.CustomBlockDef.new("example:ruby_ore", "Ruby Ore")
+    let b1_id = reg.register_block("example", b1)?
+    assert b1_id == 1u32
+
+    let b2 = xb_api.CustomBlockDef.new("example:sapphire_ore", "Sapphire Ore")
+    let _ = reg.register_block("example", b2)?
+
+    let b3 = xb_api.CustomBlockDef.new("example:pedestal", "Pedestal")
+    b3.backing_kind = xb_api.own_str("barrier_display")
+    let _ = reg.register_block("example", b3)?
+
+    let b4 = xb_api.CustomBlockDef.new("example:vine_trap", "Vine Trap")
+    b4.backing_kind = xb_api.own_str("tripwire")
+    let _ = reg.register_block("example", b4)?
+
+    let got_b1 = reg.get_block("example:ruby_ore")
+    assert got_b1 is .Some(rb1)
+        && rb1.polymer_note_instrument == "harp"
+        && rb1.polymer_note_pitch == 0u8
+        && rb1.polymer_state_spec == "minecraft:note_block[instrument=harp,note=0,powered=false]"
+
+    let got_b2 = reg.get_block("example:sapphire_ore")
+    assert got_b2 is .Some(rb2)
+        && rb2.polymer_note_instrument == "harp"
+        && rb2.polymer_note_pitch == 1u8
+        && rb2.polymer_state_spec == "minecraft:note_block[instrument=harp,note=1,powered=false]"
+
+    let found_b2 = reg.find_block_by_polymer_spec("minecraft:note_block[instrument=harp,note=1,powered=false]")
+    assert found_b2 is .Some(fb2) && fb2.def.id == "example:sapphire_ore"
+
+    let got_b3 = reg.get_block("example:pedestal")
+    assert got_b3 is .Some(rb3) && rb3.polymer_state_spec == "minecraft:barrier"
+
+    let got_b4 = reg.get_block("example:vine_trap")
+    assert got_b4 is .Some(rb4) && rb4.polymer_state_spec.starts_with("minecraft:tripwire[")
+
+    let ent = xb_api.CustomEntityDef.new("example:golem", "Ruby Golem", "minecraft:iron_golem")
+    let ent_id = reg.register_entity("example", ent)?
+    assert ent_id == 1u32
+    assert reg.get_entity("example:golem").is_some()
+
+    let rec = xb_api.CustomRecipeDef {
+        id: xb_api.own_str("example:ruby_blade_recipe"),
+        kind: xb_api.own_str("shaped"),
+        pattern: [xb_api.own_str("R"), xb_api.own_str("S")],
+        ingredients: [xb_api.own_str("R=example:ruby_ore"), xb_api.own_str("S=minecraft:stick")],
+        result_item: xb_api.own_str("example:ruby_blade"),
+        result_count: 1u8,
+        experience: 0.0f32,
+        cooking_ticks: 0u32,
+    }
+    assert reg.register_recipe("example", rec)? == 1u32
+    assert reg.get_recipe("example:ruby_blade_recipe").is_some()
+
+    reg.register_synced_entry(
+        "example",
+        xb_api.SyncedRegEntryDef {
+            registry_id: xb_api.own_str("minecraft:damage_type"),
+            entry_id: xb_api.own_str("example:ruby_burn"),
+            snbt: xb_api.own_str("{exhaustion:0.1f,message_id:\"ruby_burn\",scaling:\"never\"}"),
+        },
+    )?
+    reg.register_channel(xb_api.mod_channel_name("example"))?
+
+    let dup_ok = try {
+        let _ = reg.register_item("example", xb_api.CustomItemDef.new("example:ruby_blade", "minecraft:stick", "Dup"))?
+        false
+    } catch {
+        ModError.DuplicateId { kind, .. } => kind == "item",
+        err => { fail err },
+    }
+    assert dup_ok
+
+    let sr = xb_synced_reg.SyncedRegistries.minimal_overworld_fallback()
+    let merged = reg.merge_into_synced(mut sr)?
+    assert merged == 1u64
+    assert sr.has_entry("minecraft:damage_type", "example:ruby_burn")
+    assert reg.synced_entries[0].wire_index.is_some()
+
+    let fp1 = reg.freeze()
+    assert reg.frozen
+    assert fp1 != 0u64
+    assert reg.frozen_fingerprint() == fp1
+    assert reg.freeze() == fp1
+    assert reg.summary_line().contains("ModRegistry(frozen):")
+
+    let frozen_reject = try {
+        let _ = reg.register_item("example", xb_api.CustomItemDef.new("example:late_item", "minecraft:stick", "Late"))?
+        false
+    } catch {
+        ModError.RegistryFrozen { .. } => true,
+        err => { fail err },
+    }
+    assert frozen_reject
+}
+
+test "ResourcePackBuilder deterministic ZIP, SHA-1, UUID, Bedrock manifest, and push packet" {
+    let reg = ModRegistry.new()
+    let item = xb_api.CustomItemDef.new("example:ruby_blade", "minecraft:diamond_sword", "Ruby Blade")
+    item.item_model = xb_api.own_str("example:item/ruby_blade")
+    let _ = reg.register_item("example", item)?
+    let _ = reg.freeze()
+
+    let b1 = ResourcePackBuilder.new()
+    b1.add_asset("assets/example/models/item/ruby_blade.json", std.bytes.of_str("{\"parent\":\"minecraft:item/handheld\"}").view_of())?
+    b1.add_asset("assets/example/lang/mod_en_us.json", std.bytes.of_str("{\"item.example.ruby_blade\":\"Ruby Blade\"}").view_of())?
+    let p1 = b1.build(reg, "Test Pack")?
+
+    let b2 = ResourcePackBuilder.new()
+    // Reverse insertion order must produce 100% byte-identical ZIP & SHA-1.
+    b2.add_asset("assets/example/lang/mod_en_us.json", std.bytes.of_str("{\"item.example.ruby_blade\":\"Ruby Blade\"}").view_of())?
+    b2.add_asset("assets/example/models/item/ruby_blade.json", std.bytes.of_str("{\"parent\":\"minecraft:item/handheld\"}").view_of())?
+    let p2 = b2.build(reg, "Test Pack")?
+
+    assert p1.sha1_hex == p2.sha1_hex
+    assert p1.sha1_hex.len() == 40u64
+    assert p1.pack_uuid_str == p2.pack_uuid_str
+    assert p1.pack_uuid_str.len() == 36u64
+    assert p1.zip_bytes.len() == p2.zip_bytes.len()
+    for i in 0..p1.zip_bytes.len() {
+        assert p1.zip_bytes[i] == p2.zip_bytes[i]
+    }
+    assert p1.file_count == 4u64
+    assert p1.bedrock_manifest_json.contains("\"format_version\":2")
+    assert p1.bedrock_manifest_json.contains("\"min_engine_version\":[1,26,70]")
+    assert p1.bedrock_manifest_json.contains(p1.sha1_hex)
+
+    // Verify exact ZIP roundtrip & auto-generated files
+    let readback = read_zip_entries(p1.zip_bytes.view_of())?
+    assert readback.len() == 4u64
+    let saw_mcmeta = false
+    let saw_item_def = false
+    for i in 0..readback.len() {
+        let e = readback[i]
+        if e.path == "pack.mcmeta" {
+            let txt = std.text.from_utf8_slice(e.data.view_of())?
+            assert txt.contains("\"pack_format\":55")
+            saw_mcmeta = true
+        } else if e.path == "assets/example/items/ruby_blade.json" {
+            let txt = std.text.from_utf8_slice(e.data.view_of())?
+            assert txt.contains("example:item/ruby_blade")
+            saw_item_def = true
+        }
+    }
+    assert saw_mcmeta
+    assert saw_item_def
+
+    // Verify path traversal rejection
+    let trav_ok = try {
+        b1.add_asset("../evil.json", std.bytes.of_str("{}").view_of())?
+        false
+    } catch {
+        ModError.ZipError { .. } => true,
+        err => { fail err },
+    }
+    assert trav_ok
+
+    // Verify MC 26.4.1 ClientboundResourcePackPushPacket body encoding
+    let pkt = std.bytes.Bytes.new()
+    encode_resource_pack_push_body(
+        p1.pack_uuid,
+        "http://127.0.0.1:8080/pack.zip",
+        p1.sha1_hex,
+        true,
+        .Some("Required mod pack"),
+        mut pkt,
+    )
+    let raw_pkt = pkt.view_of()
+    // 16 (UUID) + 1 (url len=30) + 30 (url) + 1 (sha1 len=40) + 40 (sha1) + 1 (forced) + 1 (has_prompt) + 1 (TAG_STRING) + 2 (len=17) + 17 (prompt)
+    assert raw_pkt.len() == 16u64 + 1u64 + 30u64 + 1u64 + 40u64 + 1u64 + 1u64 + 1u64 + 2u64 + 17u64
+    assert raw_pkt[0u64] == p1.pack_uuid[0u64]
+    assert raw_pkt[88u64] == 1u8
+    assert raw_pkt[89u64] == 1u8
+    assert raw_pkt[90u64] == 0x08u8
+    assert raw_pkt[91u64] == 0u8
+    assert raw_pkt[92u64] == 17u8
+}
+
+test "bundle_loader discovers directory and .xbmod archive bundles in topo order via MemFs" {
+    let hex = current_abi_hex()
+    let core_toml = make_manifest_toml("core", "1.0.0", hex, REQUIRED_MC_VERSION, "[]", "[]")
+    let addon_toml = make_manifest_toml("addon", "1.0.0", hex, REQUIRED_MC_VERSION, "[]", "[\"core\"]")
+
+    let zip_entries: Vec<PackAssetFile> = [
+        PackAssetFile { path: "mod.toml", data: std.bytes.of_str(core_toml) },
+        PackAssetFile { path: "libcore.so", data: [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8] },
+        PackAssetFile { path: "assets/core/textures/item/gem.png", data: [1u8, 2u8, 3u8] },
+        PackAssetFile { path: "data/core/recipes/gem.json", data: std.bytes.of_str("{}") },
+    ]
+    let core_xbmod = build_deterministic_zip(zip_entries.view_of())?
+
+    provide { std.sys.MemFs } {
+        // Missing mods dir yields empty list cleanly.
+        let empty = discover_mod_bundles("/missing_mods", "/cache")?
+        assert empty.is_empty()
+
+        std.sys.Fs.create_dir("/mods")?
+        std.sys.Fs.create_dir("/cache")?
+        std.sys.Fs.write("/mods/core.xbmod", core_xbmod)?
+
+        // Directory bundle that depends on core (named aaa_addon so lex order would put it first).
+        std.sys.Fs.create_dir("/mods/aaa_addon.xbmod")?
+        std.sys.Fs.write("/mods/aaa_addon.xbmod/mod.toml", std.bytes.of_str(addon_toml))?
+        std.sys.Fs.write("/mods/aaa_addon.xbmod/libaddon.so", [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8])?
+        std.sys.Fs.create_dir("/mods/aaa_addon.xbmod/assets")?
+        std.sys.Fs.create_dir("/mods/aaa_addon.xbmod/assets/addon")?
+        std.sys.Fs.write("/mods/aaa_addon.xbmod/assets/addon/info.json", std.bytes.of_str("{\"ok\":true}"))?
+
+        let discovered = discover_mod_bundles("/mods", "/cache")?
+        assert discovered.len() == 2u64
+        // Dependency order must put core before addon despite aaa_addon sorting first by name.
+        assert discovered[0].manifest.id == "core"
+        assert discovered[0].assets.len() == 1u64
+        assert discovered[0].data_files.len() == 1u64
+        assert std.sys.Fs.exists(discovered[0].dylib_path)?
+        assert discovered[1].manifest.id == "addon"
+        assert discovered[1].assets.len() == 1u64
+    }
+}
+
+priv fn http_fetch(
+    mut srv: PackHttpServer,
+    port: u16,
+    req: str,
+) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(DEFAULT_LOOPBACK_IP), port)
+    let cli = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move cli)
+    std.sys.Net.set_nonblocking(cli, true)?
+    let req_bytes = std.bytes.of_str(req)
+    std.sys.Net.send(cli, req_bytes.view_of())?
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    loop (iters: u64 = 0u64) {
+        if iters >= 5000u64 {
+            break
+        }
+        srv.poll_once(0)
+        let step: i64 = try {
+            let n = std.sys.Net.recv_upto(cli, mut rx, 4096u64)?
+            n.to_i64()
+        } catch {
+            err => match err.kind {
+                .WouldBlock => -1,
+                _ => -2,
+            },
+        }
+        if step == 0 || step == -2 {
+            break
+        }
+        continue(iters + 1u64)
+    }
+    rx
+}
+
+test "PackHttpServer serves /pack.zip, /pack/<sha1>.zip, /bedrock-manifest.json, /healthz, 404, 405" {
+    let reg = ModRegistry.new()
+    let b = ResourcePackBuilder.new()
+    b.add_asset("assets/example/test.txt", std.bytes.of_str("hello pack").view_of())?
+    let pack = b.build(reg, "HTTP Test")?
+
+    provide { std.sys.Poll.Live, std.sys.Net.Live } {
+        let srv = PackHttpServer.bind_loopback(
+            0u16,
+            pack.zip_bytes.view_of(),
+            pack.sha1_hex,
+            pack.bedrock_manifest_json,
+        )?
+        defer srv.close()
+        let port = srv.local_port()
+        assert port > 0u16
+
+        let r_health = http_fetch(mut srv, port, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        let t_health = r_health.to_str()?
+        assert t_health.contains("200 OK")
+        assert t_health.contains("ok\n")
+
+        let r_pack = http_fetch(mut srv, port, "GET /pack.zip HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        let t_pack = std.text.from_utf8_lossy(r_pack.view_of())
+        assert t_pack.contains("200 OK")
+        assert t_pack.contains("application/zip")
+        assert t_pack.contains(pack.sha1_hex)
+
+        let r_sha = http_fetch(mut srv, port, "GET /pack/${pack.sha1_hex}.zip HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        let t_sha = std.text.from_utf8_lossy(r_sha.view_of())
+        assert t_sha.contains("200 OK")
+        assert t_sha.contains("Content-Length: ${pack.zip_bytes.len()}")
+
+        let r_br = http_fetch(mut srv, port, "GET /bedrock-manifest.json HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        let t_br = r_br.to_str()?
+        assert t_br.contains("200 OK")
+        assert t_br.contains("application/json")
+        assert t_br.contains(pack.sha1_hex)
+
+        let r_404 = http_fetch(mut srv, port, "GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        assert r_404.to_str()?.contains("404 Not Found")
+
+        let r_405 = http_fetch(mut srv, port, "POST /pack.zip HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        assert r_405.to_str()?.contains("405 Method Not Allowed")
+    }
+}
+
+test "ModRuntime helpers and bounded payload log" {
+    let rt = ModRuntime.new()
+    assert rt.is_empty()
+    assert block_pos_key("world", 1, -2, 3) == "world:1:-2:3"
+    assert !rt.player_supports_channel(10u64, "beichen:mod/example")
+    rt.register_player_channel(10u64, "beichen:mod/example")
+    assert rt.player_supports_channel(10u64, "beichen:mod/example")
+    rt.clear_player(10u64)
+    assert !rt.player_supports_channel(10u64, "beichen:mod/example")
+
+    for i in 0..140u64 {
+        rt.record_payload_log("evt-$i")
+    }
+    assert rt.payload_log.len() == MAX_PAYLOAD_LOG_ENTRIES
+    assert rt.payload_log[0] == "evt-12"
+    assert rt.payload_log[127] == "evt-139"
+}

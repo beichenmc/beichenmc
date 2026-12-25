@@ -1,0 +1,422 @@
+/// Thin CLI driver for the `block_update` differential parity oracle.
+/// Delegates all block update, shape, neighbor, scheduler, random tick,
+/// redstone, and piston logic to `xb_blocks`.
+namespace xb_probe
+
+// ---------------------------------------------------------------------------
+// Probe IO / fixture path helpers
+// ---------------------------------------------------------------------------
+
+priv fn obu_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn obu_data_dir() -> str needs { std.sys.Fs } {
+    if xb_blocks.obu_exists("vanilla-data/data/blocks.json") {
+        return "vanilla-data"
+    }
+    if xb_blocks.obu_exists("../vanilla-data/data/blocks.json") {
+        return "../vanilla-data"
+    }
+    if xb_blocks.obu_exists("beichenmc/vanilla-data/data/blocks.json") {
+        return "beichenmc/vanilla-data"
+    }
+    "vanilla-data"
+}
+
+// ---------------------------------------------------------------------------
+// std.json.Cursor helpers
+// ---------------------------------------------------------------------------
+
+priv fn obu_jget(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn obu_jstr_val(c: std.json.Cursor) -> Option<str> {
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn obu_ji64_val(c: std.json.Cursor) -> Option<i64> {
+    try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn obu_jbool_val(c: std.json.Cursor) -> Option<bool> {
+    try { .Some(c.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn obu_jstr(c: std.json.Cursor, key: str) -> Option<str> {
+    match obu_jget(c, key) {
+        .Some(v) => obu_jstr_val(v),
+        .None => .None,
+    }
+}
+
+priv fn obu_ji64(c: std.json.Cursor, key: str) -> Option<i64> {
+    match obu_jget(c, key) {
+        .Some(v) => obu_ji64_val(v),
+        .None => .None,
+    }
+}
+
+priv fn obu_jbool(c: std.json.Cursor, key: str) -> Option<bool> {
+    match obu_jget(c, key) {
+        .Some(v) => obu_jbool_val(v),
+        .None => .None,
+    }
+}
+
+priv fn obu_flag(c: std.json.Cursor, key: str) -> bool {
+    match obu_jbool(c, key) {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+priv fn obu_arr_at(c: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    try { .Some(c.index(i)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn obu_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    try { c.next_elem()? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn obu_json_ok(c: std.json.Cursor) -> bool {
+    try {
+        let _ = c.kind()?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn obu_json_error(c: std.json.Cursor) -> str {
+    try {
+        let _ = c.kind()?
+        ""
+    } catch {
+        e => e.format()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Case parsing / execution
+// ---------------------------------------------------------------------------
+
+priv fn obu_read_int(c: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    match obu_ji64(c, key) {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn obu_cell_i32(cell: std.json.Cursor, idx: u64) -> Result<i32, str> {
+    match obu_arr_at(cell, idx) {
+        .Some(v) => {
+            match obu_ji64_val(v) {
+                .Some(n) => .Ok(n.to_i32()),
+                .None => .Err("bad cell"),
+            }
+        },
+        .None => .Err("bad cell"),
+    }
+}
+
+priv fn obu_cell_u32(cell: std.json.Cursor, idx: u64) -> Result<u32, str> {
+    match obu_arr_at(cell, idx) {
+        .Some(v) => {
+            match obu_ji64_val(v) {
+                .Some(n) => .Ok(n.to_u32()),
+                .None => .Err("bad cell"),
+            }
+        },
+        .None => .Err("bad cell"),
+    }
+}
+
+priv fn obu_read_pos(c: std.json.Cursor, key: str) -> (i32, i32, i32) {
+    match obu_jget(c, key) {
+        .Some(arr) => {
+            let x = match obu_arr_at(arr, 0u64) {
+                .Some(v) => match obu_ji64_val(v) { .Some(n) => n.to_i32(), .None => 0i32 },
+                .None => 0i32,
+            }
+            let y = match obu_arr_at(arr, 1u64) {
+                .Some(v) => match obu_ji64_val(v) { .Some(n) => n.to_i32(), .None => 0i32 },
+                .None => 0i32,
+            }
+            let z = match obu_arr_at(arr, 2u64) {
+                .Some(v) => match obu_ji64_val(v) { .Some(n) => n.to_i32(), .None => 0i32 },
+                .None => 0i32,
+            }
+            (x, y, z)
+        },
+        .None => (0i32, 0i32, 0i32),
+    }
+}
+
+priv fn obu_load_items(
+    mut l: xb_blocks.ObuLevel,
+    facts: xb_blocks.ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    items: std.json.Cursor,
+) -> Result<(), str> {
+    let state = l.get_block(x, y, z)
+    let name = xb_blocks.obu_state_name(facts, state)
+    if !xb_blocks.obu_block_has_entity(facts, name) {
+        return .Err("no block entity at ${xb_blocks.obu_pos_str(x, y, z)}")
+    }
+    let stacks: Vec<xb_blocks.ObuStack> = Vec.with_capacity(4u64)
+    let it = items
+    loop {
+        let el_opt = obu_next_elem(mut it)
+        let .Some(el) = el_opt else { break }
+        let slot = obu_read_int(el, "slot", 0i64).to_u32()
+        let id = match obu_jstr(el, "id") {
+            .Some(v) => v,
+            .None => return .Err("item missing id"),
+        }
+        let count = obu_read_int(el, "count", 1i64).to_i32()
+        stacks.push(xb_blocks.ObuStack { slot, id, count })
+    }
+    l.set_container(x, y, z, move stacks)
+    .Ok(())
+}
+
+priv fn obu_run_case(
+    mut out: std.bytes.Bytes,
+    case: std.json.Cursor,
+    facts: xb_blocks.ObuFacts,
+) -> Result<(), str> {
+    let seed = obu_read_int(case, "seed", 0i64)
+    let time = obu_read_int(case, "time", 0i64)
+    let dimension = match obu_jstr(case, "dimension") { .Some(v) => v, .None => "minecraft:overworld" }
+    let sky = match obu_jget(case, "light") {
+        .Some(light) => match obu_arr_at(light, 0u64) {
+            .Some(v) => match obu_ji64_val(v) { .Some(n) => n.to_u8(), .None => 15u8 },
+            .None => 15u8,
+        },
+        .None => 15u8,
+    }
+    let blk = match obu_jget(case, "light") {
+        .Some(light) => match obu_arr_at(light, 1u64) {
+            .Some(v) => match obu_ji64_val(v) { .Some(n) => n.to_u8(), .None => 0u8 },
+            .None => 0u8,
+        },
+        .None => 0u8,
+    }
+    let raining = obu_flag(case, "raining")
+    let thundering = obu_flag(case, "thundering")
+    let l = xb_blocks.obu_level_new(seed, dimension, sky, blk, raining, thundering, time)
+    match obu_jget(case, "cells") {
+        .Some(cells) => {
+            let it = cells
+            loop {
+                let el_opt = obu_next_elem(mut it)
+                let .Some(cell) = el_opt else { break }
+                let cx = match obu_cell_i32(cell, 0u64) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let cy = match obu_cell_i32(cell, 1u64) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let cz = match obu_cell_i32(cell, 2u64) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                let sid = match obu_cell_u32(cell, 3u64) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                if obu_arr_at(cell, 4u64) is .Some(_) {
+                    return .Err("bad cell")
+                }
+                let our = match xb_blocks.obu_our_state(facts, sid) {
+                    .Some(v) => v,
+                    .None => return .Err("missing ${xb_blocks.obu_describe(facts, sid)}"),
+                }
+                if !xb_blocks.obu_is_air(facts, our) {
+                    l.set_raw(cx, cy, cz, our)
+                    l.record_before(cx, cy, cz, our)
+                }
+            }
+        },
+        .None => {},
+    }
+    let (px, py, pz) = obu_read_pos(case, "pos")
+    let state = l.get_block(px, py, pz)
+    let mode = match obu_jstr(case, "mode") { .Some(v) => v, .None => "" }
+    if mode == "shape" {
+        let dir = obu_read_int(case, "dir", 0i64).to_i32()
+        let next = xb_blocks.obu_update_shape(mut l, facts, px, py, pz, state, dir)
+        match xb_blocks.obu_release_id(facts, next) {
+            .Some(id) => {
+                out.push_str("shape $id")
+                out.push_byte(10u8)
+            },
+            .None => return .Err("missing ${xb_blocks.obu_describe_ours(facts, next)}"),
+        }
+    } else if mode == "neighbor" {
+        let (fx, fy, fz) = obu_read_pos(case, "from")
+        let source = l.get_block(fx, fy, fz)
+        let source_name = xb_blocks.obu_state_name(facts, source)
+        xb_blocks.obu_neighbor_changed(mut l, facts, px, py, pz, state, fx, fy, fz, source_name, 0u32)
+    } else if mode == "random" {
+        xb_blocks.obu_random_tick_at(mut l, facts, px, py, pz, state)
+    } else if mode == "run" {
+        match obu_jget(case, "ops") {
+            .Some(ops) => {
+                let it = ops
+                loop {
+                    let el_opt = obu_next_elem(mut it)
+                    let .Some(op) = el_opt else { break }
+                    let opname = match obu_jstr(op, "op") { .Some(v) => v, .None => "" }
+                    if opname == "set" {
+                        let (x, y, z) = obu_read_pos(op, "pos")
+                        let sid = obu_read_int(op, "state", 0i64).to_u32()
+                        let next = match xb_blocks.obu_our_state(facts, sid) {
+                            .Some(v) => v,
+                            .None => return .Err("missing ${xb_blocks.obu_describe(facts, sid)}"),
+                        }
+                        let flags = obu_read_int(op, "flags", 0i64).to_u32()
+                        let _ = xb_blocks.obu_set_block(mut l, facts, x, y, z, next, flags)
+                    } else if opname == "command" {
+                        let (x, y, z) = obu_read_pos(op, "pos")
+                        let sid = obu_read_int(op, "state", 0i64).to_u32()
+                        let next = match xb_blocks.obu_our_state(facts, sid) {
+                            .Some(v) => v,
+                            .None => return .Err("missing ${xb_blocks.obu_describe(facts, sid)}"),
+                        }
+                        let old = l.get_block(x, y, z)
+                        let old_name = xb_blocks.obu_state_name(facts, old)
+                        let _ = xb_blocks.obu_set_block(mut l, facts, x, y, z, next, 258u32)
+                        match obu_jget(op, "items") {
+                            .Some(items) => {
+                                match obu_load_items(mut l, facts, x, y, z, items) {
+                                    .Ok(_) => {},
+                                    .Err(e) => return .Err(e),
+                                }
+                            },
+                            .None => {},
+                        }
+                        let now = l.get_block(x, y, z)
+                        let now_name = xb_blocks.obu_state_name(facts, now)
+                        if old_name != now_name {
+                            xb_blocks.obu_affect_neighbors_after_removal(mut l, facts, x, y, z, old, false)
+                        }
+                        xb_blocks.obu_update_neighbors_at(mut l, facts, x, y, z, now_name, 0u32)
+                        if xb_blocks.obu_has_analog_output(facts, now) {
+                            xb_blocks.obu_update_neighbour_for_output_signal(mut l, facts, x, y, z, now, 0u32)
+                        }
+                    } else if opname == "snap" {
+                        let fx = obu_flag(op, "fx")
+                        match xb_blocks.obu_write_tick(mut l, facts, mut out, fx) {
+                            .Ok(_) => {},
+                            .Err(e) => return .Err(e),
+                        }
+                    } else if opname == "ticks" || opname == "full" {
+                        let snap = obu_flag(op, "snap")
+                        let fx = obu_flag(op, "fx")
+                        let n = obu_read_int(op, "n", 0i64).to_u64()
+                        let is_full = opname == "full"
+                        l.set_trace_ticks(fx)
+                        for _ in 0..n {
+                            match xb_blocks.obu_run_scheduled_tick(mut l, facts) {
+                                .Ok(_) => {},
+                                .Err(e) => return .Err(e),
+                            }
+                            if is_full {
+                                xb_blocks.obu_run_block_events(mut l, facts)
+                                xb_blocks.obu_tick_moving_pistons(mut l, facts)
+                            }
+                            if snap || fx {
+                                match xb_blocks.obu_write_tick(mut l, facts, mut out, fx) {
+                                    .Ok(_) => {},
+                                    .Err(e) => return .Err(e),
+                                }
+                            }
+                        }
+                        l.set_trace_ticks(false)
+                    } else if opname == "rtick" {
+                        let (x, y, z) = obu_read_pos(op, "pos")
+                        let n = obu_read_int(op, "n", 0i64).to_u64()
+                        for _ in 0..n {
+                            let st = l.get_block(x, y, z)
+                            xb_blocks.obu_random_tick_at(mut l, facts, x, y, z, st)
+                        }
+                    } else {
+                        return .Err("unsupported run op $opname")
+                    }
+                }
+            },
+            .None => {},
+        }
+    } else {
+        return .Err("unsupported mode $mode")
+    }
+    match xb_blocks.obu_write_summary(l, facts, mut out) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    xb_blocks.obu_write_tail(mut l, mut out)
+    .Ok(())
+}
+
+pub fn run_oracle_block_update(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3u64 {
+        write_stderr_line("usage: parity-probe block_update <resources dir> <cases.jsonl> <out.txt>")
+        return 2u8
+    }
+    let facts = match xb_blocks.obu_load_facts_with_dirs(obu_data_dir(), args[0]) {
+        .Ok(f) => f,
+        .Err(e) => {
+            write_stderr_line("parity-probe: $e")
+            return 2u8
+        },
+    }
+    let text = match xb_blocks.obu_read_text(args[1]) {
+        .Ok(t) => t,
+        .Err(e) => {
+            write_stderr_line("parity-probe: ${args[1]}: $e")
+            return 2u8
+        },
+    }
+    let lines = text.lines()
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.trim().is_empty() {
+            continue
+        }
+        out.push_str("case $li")
+        out.push_byte(10u8)
+        let line_bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(line_bytes.view_of())
+        if !obu_json_ok(c) {
+            out.push_str("error json ${obu_json_error(c)}")
+            out.push_byte(10u8)
+            continue
+        }
+        match obu_run_case(mut out, c, facts) {
+            .Ok(_) => {},
+            .Err(e) => {
+                out.push_str("error $e")
+                out.push_byte(10u8)
+            },
+        }
+    }
+    let out_text = out.to_str() ?? ""
+    if !obu_write_text(args[2], out_text) {
+        write_stderr_line("parity-probe: ${args[2]}: write error")
+        return 2u8
+    }
+    0u8
+}

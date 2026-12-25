@@ -1,0 +1,344 @@
+/// Unit tests for `xb_native_abi`: constants, C layout, event masks, header text,
+/// binary host-op codecs, and the `hook_slot.c` response buffer / hook bus.
+namespace xb_native_abi
+
+test "ABI constants and C struct layout" {
+    assert ABI_VERSION == 1u32
+    assert ENTRYPOINT_SYMBOL == "beichen_native_addon_init"
+    assert HOST_OP_JSON == 1u32
+    assert HOST_OP_SEND_RAW_PACKET_BIN == 2u32
+    assert HOST_OP_BROADCAST_RAW_PACKET_BIN == 3u32
+    assert HOST_OP_GET_BLOCK_STATE_ID_BIN == 4u32
+    assert HOST_OP_SET_BLOCK_STATE_ID_BIN == 5u32
+    assert HOST_OP_GET_BLOCK_STATE_ID_IF_LOADED_BIN == 6u32
+    assert STATUS_OK == 0i32
+    assert STATUS_ERR == -1i32
+    assert STATUS_UNSUPPORTED == -2i32
+
+    assert std.mem.size_of<HostHandle>() == 16
+    assert std.mem.align_of<HostHandle>() == 8
+    assert std.mem.size_of<AddonVtable>() == 104
+    assert std.mem.align_of<AddonVtable>() == 8
+
+    let hh = HostHandle { ctx: 11u64, call: 22u64 }
+    assert hh.ctx == 11u64
+    assert hh.call == 22u64
+    let vt = AddonVtable {
+        abi_version: ABI_VERSION,
+        addon_ctx: 1u64,
+        name_ptr: 2u64,
+        name_len: 3u64,
+        on_enable: 4u64,
+        on_disable: 5u64,
+        on_tick: 6u64,
+        on_event: 7u64,
+        on_command: 8u64,
+        on_tab_complete: 9u64,
+        listened_events: 10u64,
+        owns_command: 11u64,
+        destroy: 12u64,
+    }
+    assert vt.abi_version == 1u32
+    assert vt.destroy == 12u64
+}
+
+test "event masks cover bits 0 through 62 and event_kind_from_mask maps bit index" {
+    assert EVENT_MASK_JOIN == 1u64
+    assert EVENT_MASK_QUIT == 2u64
+    assert EVENT_MASK_CHAT == 4u64
+    assert EVENT_MASK_COMMAND_PREPROCESS == 8u64
+    assert EVENT_MASK_INVENTORY_CHANGED == (1u64 << 62u64)
+    assert EVENT_MASK_ALL == (1u64 << 63u64) - 1u64
+    assert (EVENT_MASK_ALL & (1u64 << 63u64)) == 0u64
+    assert (EVENT_MASK_ALL & EVENT_MASK_JOIN) != 0u64
+    assert (EVENT_MASK_ALL & EVENT_MASK_INVENTORY_CHANGED) != 0u64
+
+    let masks: Vec<u64> = [
+        EVENT_MASK_JOIN,
+        EVENT_MASK_QUIT,
+        EVENT_MASK_CHAT,
+        EVENT_MASK_COMMAND_PREPROCESS,
+        EVENT_MASK_BLOCK_BREAK,
+        EVENT_MASK_BLOCK_PLACE,
+        EVENT_MASK_BLOCK_DROP_ITEM,
+        EVENT_MASK_BLOCK_INTERACT,
+        EVENT_MASK_EXPLODE,
+        EVENT_MASK_DAMAGE_PLAYER,
+        EVENT_MASK_DAMAGE_ENTITY,
+        EVENT_MASK_DEATH_PLAYER,
+        EVENT_MASK_DEATH_MOB,
+        EVENT_MASK_RESPAWN,
+        EVENT_MASK_MOVE,
+        EVENT_MASK_TELEPORT,
+        EVENT_MASK_PORTAL,
+        EVENT_MASK_ENTITY_PORTAL,
+        EVENT_MASK_DIMENSION_CHANGE,
+        EVENT_MASK_GAMEMODE_CHANGE,
+        EVENT_MASK_ITEM_USE,
+        EVENT_MASK_ITEM_CONSUME,
+        EVENT_MASK_ITEM_DAMAGE,
+        EVENT_MASK_ITEM_HELD,
+        EVENT_MASK_DROP_ITEM,
+        EVENT_MASK_PICKUP_ITEM,
+        EVENT_MASK_INVENTORY_CLICK,
+        EVENT_MASK_INVENTORY_DRAG,
+        EVENT_MASK_GUI_CLICK,
+        EVENT_MASK_MENU_CLOSE,
+        EVENT_MASK_CRAFT_ITEM,
+        EVENT_MASK_PREPARE_CRAFT,
+        EVENT_MASK_PREPARE_ANVIL,
+        EVENT_MASK_ENCHANT_ITEM,
+        EVENT_MASK_FOOD_LEVEL_CHANGE,
+        EVENT_MASK_REGAIN_HEALTH,
+        EVENT_MASK_POTION_EFFECT,
+        EVENT_MASK_POTION_SPLASH,
+        EVENT_MASK_PROJECTILE_LAUNCH,
+        EVENT_MASK_PROJECTILE_IMPACT,
+        EVENT_MASK_EXPLOSION_PRIME,
+        EVENT_MASK_CREATURE_SPAWN,
+        EVENT_MASK_ENTITY_REMOVE,
+        EVENT_MASK_ENTITY_INTERACT,
+        EVENT_MASK_VILLAGER_INTERACT,
+        EVENT_MASK_VILLAGER_ACQUIRE_TRADE,
+        EVENT_MASK_TRADE,
+        EVENT_MASK_LEAVES_DECAY,
+        EVENT_MASK_ITEM_SPAWN,
+        EVENT_MASK_ADVANCEMENT,
+        EVENT_MASK_RESOURCE_PACK_STATUS,
+        EVENT_MASK_PLUGIN_MESSAGE,
+        EVENT_MASK_CUSTOM_CLICK,
+        EVENT_MASK_SPECTATE_START,
+        EVENT_MASK_FISH,
+        EVENT_MASK_WEATHER_CHANGE,
+        EVENT_MASK_WORLD_LOAD,
+        EVENT_MASK_SNEAK,
+        EVENT_MASK_SWING,
+        EVENT_MASK_COMBAT_PACKETS,
+        EVENT_MASK_SHIELD_DISARM,
+        EVENT_MASK_LOOT_GENERATE,
+        EVENT_MASK_INVENTORY_CHANGED,
+    ]
+    assert masks.len() == 63u64
+    for i in 0..63u64 {
+        assert masks[i] == (1u64 << i)
+        assert event_kind_from_mask(masks[i]) == i.to_u32()
+    }
+    assert event_kind_from_mask(0u64) == 64u32
+    assert event_kind_from_mask(1u64 << 63u64) == 63u32
+    assert event_kind_from_mask(EVENT_MASK_JOIN | EVENT_MASK_CHAT) == 0u32
+    assert event_kind_from_mask(EVENT_MASK_INVENTORY_CHANGED) == 62u32
+}
+
+test "c_header generates complete C11 ABI header with static asserts" {
+    let h = c_header()
+    assert h.trim().starts_with("#ifndef XB_NATIVE_ABI_H")
+    assert h.contains("#define XB_NATIVE_ABI_H")
+    assert h.contains("#define XB_NATIVE_ABI_VERSION 1u")
+    assert h.contains("#define XB_NATIVE_ABI_ENTRYPOINT \"beichen_native_addon_init\"")
+    assert h.contains("#define XB_HOST_OP_JSON 1u")
+    assert h.contains("#define XB_HOST_OP_SEND_RAW_PACKET_BIN 2u")
+    assert h.contains("#define XB_HOST_OP_BROADCAST_RAW_PACKET_BIN 3u")
+    assert h.contains("#define XB_HOST_OP_GET_BLOCK_STATE_ID_BIN 4u")
+    assert h.contains("#define XB_HOST_OP_SET_BLOCK_STATE_ID_BIN 5u")
+    assert h.contains("#define XB_HOST_OP_GET_BLOCK_STATE_ID_IF_LOADED_BIN 6u")
+    assert h.contains("#define XB_STATUS_OK 0")
+    assert h.contains("#define XB_STATUS_ERR (-1)")
+    assert h.contains("#define XB_STATUS_UNSUPPORTED (-2)")
+    assert h.contains("#define XB_EVENT_MASK_JOIN (1ULL << 0)")
+    assert h.contains("#define XB_EVENT_MASK_INVENTORY_CHANGED (1ULL << 62)")
+    assert h.contains("#define XB_EVENT_MASK_ALL ((1ULL << 63) - 1ULL)")
+    assert h.contains("typedef struct HostHandle")
+    assert h.contains("typedef struct AddonVtable")
+    assert h.contains("_Static_assert(sizeof(HostHandle) == 16")
+    assert h.contains("_Static_assert(sizeof(AddonVtable) == 104")
+    assert h.contains("offsetof(AddonVtable, addon_ctx) == 8")
+    assert h.contains("offsetof(AddonVtable, destroy) == 96")
+    assert h.contains("#endif // XB_NATIVE_ABI_H")
+}
+
+test "u32 little-endian pack and unpack" {
+    let p = pack_u32_le(0x12345678u32)
+    assert p.len() == 4u64
+    assert p[0] == 0x78u8
+    assert p[1] == 0x56u8
+    assert p[2] == 0x34u8
+    assert p[3] == 0x12u8
+    let r = unpack_u32_le(p.view_of())
+    assert r.is_some()
+    let .Some(v) = r else { return }
+    assert v == 0x12345678u32
+
+    let zero = pack_u32_le(0u32)
+    assert zero[0] == 0u8 && zero[1] == 0u8 && zero[2] == 0u8 && zero[3] == 0u8
+    let maxv = pack_u32_le(0xFFFFFFFFu32)
+    assert maxv[0] == 255u8 && maxv[3] == 255u8
+
+    assert unpack_u32_le(p.view_of()[0..3u64]).is_none()
+    let empty: Vec<u8> = []
+    assert unpack_u32_le(empty.view_of()).is_none()
+}
+
+test "send_raw_packet binary roundtrip and rejection" {
+    let body: Vec<u8> = [9u8, 8u8, 7u8]
+    let packed = pack_send_raw_packet(-5i32, 127i32, body.view_of())
+    assert packed.len() == 11u64
+    assert packed[0] == 251u8
+    assert packed[1] == 255u8
+    assert packed[2] == 255u8
+    assert packed[3] == 255u8
+    assert packed[4] == 127u8
+    assert packed[7] == 0u8
+    assert packed[8] == 9u8
+
+    let r = unpack_send_raw_packet(packed.view_of())
+    assert r.is_some()
+    let .Some(v) = r else { return }
+    let (eid, pid, got_body) = v
+    assert eid == -5i32
+    assert pid == 127i32
+    assert got_body.len() == 3u64
+    assert got_body[0] == 9u8
+    assert got_body[1] == 8u8
+    assert got_body[2] == 7u8
+
+    assert unpack_send_raw_packet(packed.view_of()[0..7u64]).is_none()
+    let empty: Vec<u8> = []
+    assert unpack_send_raw_packet(empty.view_of()).is_none()
+
+    let no_body = pack_send_raw_packet(1i32, 2i32, empty.view_of())
+    assert no_body.len() == 8u64
+    let r2 = unpack_send_raw_packet(no_body.view_of())
+    assert r2.is_some()
+    let .Some(v2) = r2 else { return }
+    let (eid2, pid2, body2) = v2
+    assert eid2 == 1i32
+    assert pid2 == 2i32
+    assert body2.len() == 0u64
+}
+
+test "broadcast_raw_packet binary roundtrip and rejection" {
+    let body: Vec<u8> = [1u8, 2u8]
+    let p = pack_broadcast_raw_packet("world_nether", -2i32, body.view_of())
+    assert p.is_some()
+    let .Some(packed) = p else { return }
+    assert packed.len() == 2u64 + 12u64 + 4u64 + 2u64
+    assert packed[0] == 12u8
+    assert packed[1] == 0u8
+
+    let r = unpack_broadcast_raw_packet(packed.view_of())
+    assert r.is_some()
+    let .Some(v) = r else { return }
+    let (world, pid, got_body) = v
+    assert world == "world_nether"
+    assert pid == -2i32
+    assert got_body.len() == 2u64
+    assert got_body[0] == 1u8
+    assert got_body[1] == 2u8
+
+    let empty_body: Vec<u8> = []
+    let pw = pack_broadcast_raw_packet("", 7i32, empty_body.view_of())
+    assert pw.is_some()
+    let .Some(packed_empty) = pw else { return }
+    assert packed_empty.len() == 6u64
+    let re = unpack_broadcast_raw_packet(packed_empty.view_of())
+    assert re.is_some()
+    let .Some(ve) = re else { return }
+    let (world_e, pid_e, body_e) = ve
+    assert world_e == ""
+    assert pid_e == 7i32
+    assert body_e.len() == 0u64
+
+    assert unpack_broadcast_raw_packet(packed.view_of()[0..5u64]).is_none()
+    assert unpack_broadcast_raw_packet(packed.view_of()[0..2u64]).is_none()
+    let bad_len: Vec<u8> = [5u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+    assert unpack_broadcast_raw_packet(bad_len.view_of()).is_none()
+    let bad_utf8: Vec<u8> = [2u8, 0u8, 0xFFu8, 0xFEu8, 1u8, 0u8, 0u8, 0u8]
+    assert unpack_broadcast_raw_packet(bad_utf8.view_of()).is_none()
+
+    let long_b = std.bytes.Bytes.with_capacity(65536u64)
+    for _ in 0..65536u64 {
+        long_b.push_byte(97u8)
+    }
+    let long_world = long_b.to_str() ?? ""
+    assert long_world.len() == 65536u64
+    let too_long = pack_broadcast_raw_packet(long_world, 1i32, empty_body.view_of())
+    assert too_long.is_none()
+}
+
+test "get_block_state binary roundtrip and rejection" {
+    let p = pack_get_block_state("world", -1i32, 64i32, -300i32)
+    assert p.is_some()
+    let .Some(packed) = p else { return }
+    assert packed.len() == 2u64 + 5u64 + 12u64
+    assert packed[0] == 5u8
+    assert packed[1] == 0u8
+
+    let r = unpack_get_block_state(packed.view_of())
+    assert r.is_some()
+    let .Some(v) = r else { return }
+    let (world, x, y, z) = v
+    assert world == "world"
+    assert x == -1i32
+    assert y == 64i32
+    assert z == -300i32
+
+    assert unpack_get_block_state(packed.view_of()[0..12u64]).is_none()
+    let bad_utf8: Vec<u8> = [
+        1u8, 0u8, 0xFFu8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+    ]
+    assert bad_utf8.len() == 15u64
+    assert unpack_get_block_state(bad_utf8.view_of()).is_none()
+}
+
+test "set_block_state binary roundtrip and rejection" {
+    let p = pack_set_block_state("world_nether", 10i32, 20i32, 30i32, 12345u32, 3u8)
+    assert p.is_some()
+    let .Some(packed) = p else { return }
+    assert packed.len() == 2u64 + 12u64 + 17u64
+    assert packed[0] == 12u8
+    assert packed[1] == 0u8
+
+    let r = unpack_set_block_state(packed.view_of())
+    assert r.is_some()
+    let .Some(v) = r else { return }
+    let (world, x, y, z, state_id, flags) = v
+    assert world == "world_nether"
+    assert x == 10i32
+    assert y == 20i32
+    assert z == 30i32
+    assert state_id == 12345u32
+    assert flags == 3u8
+
+    let cut = packed.len() - 1u64
+    assert unpack_set_block_state(packed.view_of()[0..cut]).is_none()
+    let empty: Vec<u8> = []
+    assert unpack_set_block_state(empty.view_of()).is_none()
+    let bad_utf8: Vec<u8> = [
+        1u8, 0u8, 0xFFu8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    assert bad_utf8.len() == 20u64
+    assert unpack_set_block_state(bad_utf8.view_of()).is_none()
+}
+
+test "NativeDispatchEnvelope defaults and field roundtrip" {
+    let env = NativeDispatchEnvelope.new(NATIVE_DISPATCH_OP_EVENT, 10u64, 20u64)
+    assert env.op == NATIVE_DISPATCH_OP_EVENT
+    assert env.host_box == 10u64
+    assert env.srv_box == 20u64
+    assert env.tick == 0u64
+    assert env.bit == 0u64
+    assert env.out_u64 == 0u64
+    assert !env.out_bool
+    assert env.out_text.is_none()
+    env.bit = EVENT_MASK_BLOCK_BREAK
+    env.text_in = "{\"event\":\"block_break\"}"
+    env.out_text = .Some("{\"cancelled\":true}")
+    let boxed = std.hot.box_new<NativeDispatchEnvelope>(move env)
+    let back = std.hot.box_into_inner<NativeDispatchEnvelope>(boxed)
+    assert back.bit == EVENT_MASK_BLOCK_BREAK
+    assert back.out_text is .Some(_)
+}

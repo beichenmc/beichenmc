@@ -1,0 +1,1627 @@
+/// Vanilla 26.4.1 `material_rule` & `material_condition` JSON parser, arena AST,
+/// and flat zero-allocation `CompiledSurfaceRule` bytecode evaluator.
+/// Supports string holder references, inline objects, cycle detection, all 26.4.1
+/// rule/condition types (including `bandlands`, `ore_vein`, `ice_cave_bands`,
+/// `sulfur_cave_bands`, `powder_snow_surface`, `dappled_forest`, `temperature`).
+/// Pure parsing & evaluation (`caps: []`); disk loader requires `std.sys.Fs`.
+namespace xb_worldgen
+
+/// Vanilla `VerticalAnchor` for `material_rule` and `material_condition`.
+@derive(Copy, Eq, Show)
+pub enum SurfaceVerticalAnchor {
+    AboveBottom(i32)
+    Absolute(i32)
+    BelowTop(i32)
+    RelativeToSeaLevel(i32)
+}
+
+pub fn SurfaceVerticalAnchor.resolve_y(a: SurfaceVerticalAnchor, min_y: i32, height: i32, sea_level: i32) -> i32 {
+    match a {
+        .AboveBottom(off) => min_y + off,
+        .Absolute(y) => y,
+        .BelowTop(off) => height - 1 + min_y - off,
+        .RelativeToSeaLevel(off) => sea_level + off,
+    }
+}
+
+/// Vanilla `CaveSurface` selector for `stone_depth`.
+@derive(Copy, Eq, Show)
+pub enum CaveSurface {
+    Floor
+    Ceiling
+}
+
+/// Parsed condition AST node stored inside `RuleAst.conds`.
+pub enum CondNode {
+    Biome(Vec<u32>)
+    NoiseThreshold {
+        noise: str,
+        min_threshold: f64,
+        max_threshold: f64,
+        is_3d: bool,
+    }
+    VerticalGradient {
+        random_name: str,
+        true_at_and_below: SurfaceVerticalAnchor,
+        false_at_and_above: SurfaceVerticalAnchor,
+    }
+    YAbove {
+        anchor: SurfaceVerticalAnchor,
+        surface_depth_multiplier: i32,
+        add_stone_depth: bool,
+    }
+    Water {
+        offset: i32,
+        surface_depth_multiplier: i32,
+        add_stone_depth: bool,
+    }
+    Temperature
+    Steep
+    Not(u32)
+    Hole
+    AbovePreliminarySurface
+    StoneDepth {
+        offset: i32,
+        add_surface_depth: bool,
+        secondary_depth_range: i32,
+        surface_type: CaveSurface,
+    }
+}
+
+/// Parsed rule AST node stored inside `RuleAst.rules`.
+pub enum RuleNode {
+    Bandlands
+    Block {
+        name: str,
+        props: Map<str, str>,
+    }
+    OreVein {
+        ore_block: str,
+        raw_ore_block: str,
+        filler_block: str,
+        raw_ore_chance: f32,
+        density: str,
+        richness: str,
+        filler_gap: str,
+    }
+    Sequence {
+        children: Vec<u32>,
+    }
+    Condition {
+        if_true: u32,
+        then_run: u32,
+    }
+}
+
+/// Arena-based parsed `RuleSource` (eliminates recursive `Box` overhead and stack risk).
+pub struct RuleSource {
+    pub rules: Vec<RuleNode>,
+    pub conds: Vec<CondNode>,
+    pub root: u32,
+}
+
+/// Parsed standalone `ConditionSource` tree.
+pub struct ConditionSource {
+    pub conds: Vec<CondNode>,
+    pub root: u32,
+}
+
+/// Loaded collection of Vanilla 26.4.1 `material_rule`, `material_condition`, and
+/// `noise_settings.*.material_rule` JSON documents.
+pub struct SurfaceRulePack {
+    pub rules: Map<str, str>,
+    pub conditions: Map<str, str>,
+    pub settings_rules: Map<str, str>,
+}
+
+priv fn canon_res_id(id: str) -> str {
+    if id.contains(":") { id.clone() } else { "minecraft:$id" }
+}
+
+priv fn sc_strip_mc_prefix(s: str) -> str {
+    if s.starts_with("minecraft:") && s.len() > 10 {
+        s[10..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn strip_rule_json_ext(filename: str) -> str {
+    if filename.ends_with(".json") && filename.len() > 5 {
+        filename[0..(filename.len() - 5)].clone()
+    } else {
+        filename.clone()
+    }
+}
+
+priv fn sr_path_exists(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn sr_resolve_subdir(root_dir: str, leaf: str) -> str needs { std.sys.Fs } {
+    let direct = std.path.join(root_dir, leaf)
+    if sr_path_exists(direct) {
+        return direct
+    }
+    let w1 = std.path.join(std.path.join(root_dir, "worldgen"), leaf)
+    if sr_path_exists(w1) {
+        return w1
+    }
+    let w2 = std.path.join(std.path.join(std.path.join(root_dir, "worldgen"), "worldgen"), leaf)
+    if sr_path_exists(w2) {
+        w2
+    } else {
+        direct
+    }
+}
+
+priv fn collect_json_map(
+    dir: str,
+    prefix: str,
+    mut out: Map<str, str>,
+) needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    if !sr_path_exists(dir) {
+        return
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => { fail xb_worldgen_noise.WorldgenDataError.Io("failed to list $dir") },
+    }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    names.sort()
+    for i in 0..names.len() {
+        let leaf = names[i]
+        let full = std.path.join(dir, leaf)
+        if leaf.ends_with(".json") {
+            let text = try { std.sys.Fs.read_text(full)? } catch {
+                std.sys.IoError { .. } => { fail xb_worldgen_noise.WorldgenDataError.Io("failed to read $full") },
+                std.Malformed { .. } => { fail xb_worldgen_noise.WorldgenDataError.Parse("invalid utf8 in $full") },
+            }
+            let stem = strip_rule_json_ext(leaf)
+            let rel = if prefix.is_empty() { stem } else { "$prefix/$stem" }
+            out.insert("minecraft:$rel", text)
+        } else {
+            let is_dir = try { std.sys.Fs.lstat(full)?.kind == std.sys.FileKind.Dir } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if is_dir {
+                let sub = if prefix.is_empty() { leaf.clone() } else { "$prefix/$leaf" }
+                collect_json_map(full, sub, mut out)?
+            }
+        }
+    }
+}
+
+/// Builds a `SurfaceRulePack` from pre-loaded JSON maps (useful in pure tests).
+pub fn SurfaceRulePack.from_maps(
+    move rules: Map<str, str>,
+    move conditions: Map<str, str>,
+    move settings_rules: Map<str, str>,
+) -> SurfaceRulePack {
+    SurfaceRulePack { rules, conditions, settings_rules }
+}
+
+/// Loads all `material_rule/**/*.json`, `material_condition/**/*.json`, and
+/// `noise_settings/*.json`'s `material_rule` entries from `vanilla_root`.
+pub fn SurfaceRulePack.load_from_vanilla_data(
+    vanilla_root: str,
+) -> SurfaceRulePack needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    let rules: Map<str, str> = Map.new()
+    let conditions: Map<str, str> = Map.new()
+    let settings_rules: Map<str, str> = Map.new()
+
+    collect_json_map(sr_resolve_subdir(vanilla_root, "material_rule"), "", mut rules)?
+    collect_json_map(sr_resolve_subdir(vanilla_root, "material_condition"), "", mut conditions)?
+
+    let ns_dir = sr_resolve_subdir(vanilla_root, "noise_settings")
+    if sr_path_exists(ns_dir) {
+        let entries = try { std.sys.Fs.list(ns_dir)? } catch {
+            std.sys.IoError { .. } => { fail xb_worldgen_noise.WorldgenDataError.Io("failed to list $ns_dir") },
+        }
+        let names: Vec<str> = []
+        for i in 0..entries.len() {
+            if entries[i].name.ends_with(".json") {
+                names.push(entries[i].name.clone())
+            }
+        }
+        names.sort()
+        for i in 0..names.len() {
+            let leaf = names[i]
+            let full = std.path.join(ns_dir, leaf)
+            let bytes = try { std.sys.Fs.read(full)? } catch {
+                std.sys.IoError { .. } => { fail xb_worldgen_noise.WorldgenDataError.Io("failed to read $full") },
+            }
+            let c = std.json.Cursor.new(bytes.view_of())
+            let opt_mr = try { c.opt_field("material_rule")? } catch {
+                std.json.Bad { .. } => { fail xb_worldgen_noise.WorldgenDataError.Parse("bad material_rule in $full") },
+            }
+            if opt_mr is .Some(mr) {
+                let raw_bytes = try { mr.raw()? } catch {
+                    std.json.Bad { .. } => { fail xb_worldgen_noise.WorldgenDataError.Parse("bad raw material_rule in $full") },
+                }
+                let raw_str = try { std.text.from_utf8_slice(raw_bytes)? } catch {
+                    std.Malformed { .. } => { fail xb_worldgen_noise.WorldgenDataError.Parse("invalid utf8 in $full") },
+                }
+                let stem = strip_rule_json_ext(leaf)
+                settings_rules.insert("minecraft:$stem", raw_str)
+            }
+        }
+    }
+
+    SurfaceRulePack { rules, conditions, settings_rules }
+}
+
+pub fn SurfaceRulePack.settings_ids(pack: SurfaceRulePack) -> Vec<str> {
+    let out: Vec<str> = []
+    let kv = pack.settings_rules.keys_view()
+    for i in 0..kv.len() {
+        out.push(kv[i].clone())
+    }
+    out.sort()
+    out
+}
+
+pub fn SurfaceRulePack.rule_ids(pack: SurfaceRulePack) -> Vec<str> {
+    let out: Vec<str> = []
+    let kv = pack.rules.keys_view()
+    for i in 0..kv.len() {
+        out.push(kv[i].clone())
+    }
+    out.sort()
+    out
+}
+
+pub fn SurfaceRulePack.condition_ids(pack: SurfaceRulePack) -> Vec<str> {
+    let out: Vec<str> = []
+    let kv = pack.conditions.keys_view()
+    for i in 0..kv.len() {
+        out.push(kv[i].clone())
+    }
+    out.sort()
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JSON parser helpers
+// ---------------------------------------------------------------------------
+
+priv fn sr_bad(msg: str) -> xb_worldgen_noise.WorldgenDataError {
+    xb_worldgen_noise.WorldgenDataError.Parse(msg.clone())
+}
+
+priv fn sc_parse_anchor(c: std.json.Cursor, ctx: str) -> SurfaceVerticalAnchor fails { xb_worldgen_noise.WorldgenDataError } {
+    let o_abs = try { c.opt_i64("absolute")? } catch { std.json.Bad { .. } => { fail sr_bad("bad absolute anchor in $ctx") } }
+    if o_abs is .Some(v) { return SurfaceVerticalAnchor.Absolute(v.to_i32()) }
+    let o_ab = try { c.opt_i64("above_bottom")? } catch { std.json.Bad { .. } => { fail sr_bad("bad above_bottom anchor in $ctx") } }
+    if o_ab is .Some(v) { return SurfaceVerticalAnchor.AboveBottom(v.to_i32()) }
+    let o_bt = try { c.opt_i64("below_top")? } catch { std.json.Bad { .. } => { fail sr_bad("bad below_top anchor in $ctx") } }
+    if o_bt is .Some(v) { return SurfaceVerticalAnchor.BelowTop(v.to_i32()) }
+    let o_rel = try { c.opt_i64("relative_to_sea_level")? } catch { std.json.Bad { .. } => { fail sr_bad("bad relative_to_sea_level anchor in $ctx") } }
+    if o_rel is .Some(v) { return SurfaceVerticalAnchor.RelativeToSeaLevel(v.to_i32()) }
+    fail sr_bad("unknown vertical anchor in $ctx")
+}
+
+priv fn sc_parse_block_state_json(
+    c: std.json.Cursor,
+    ctx: str,
+) -> (str, Map<str, str>) fails { xb_worldgen_noise.WorldgenDataError } {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => { fail sr_bad("bad result_state in $ctx") } }
+    if k is .Str {
+        let name = try { c.as_str()? } catch { std.json.Bad { .. } => { fail sr_bad("bad block string in $ctx") } }
+        return (canon_res_id(name), Map.new())
+    }
+    if k is .Object {
+        let name = try { c.str_or("Name", "")? } catch { std.json.Bad { .. } => { fail sr_bad("bad block Name in $ctx") } }
+        if name.is_empty() {
+            fail sr_bad("missing block Name in $ctx")
+        }
+        let props: Map<str, str> = Map.new()
+        let opt_p = try { c.opt_field("Properties")? } catch { std.json.Bad { .. } => .None }
+        if opt_p is .Some(pc) {
+            let pcur = pc
+            loop () {
+                let nf = try { pcur.next_field()? } catch { std.json.Bad { .. } => { fail sr_bad("bad Properties in $ctx") } }
+                match nf {
+                    .None => break,
+                    .Some(f) => {
+                        let fk = try { std.text.from_utf8_slice(f.key_raw)? } catch {
+                            std.Malformed { .. } => { fail sr_bad("bad property key in $ctx") },
+                        }
+                        let fv = try { f.value.as_str()? } catch {
+                            std.json.Bad { .. } => { fail sr_bad("bad property value for $fk in $ctx") },
+                        }
+                        props.insert(fk, fv)
+                        continue()
+                    },
+                }
+            }
+        }
+        return (canon_res_id(name), props)
+    }
+    fail sr_bad("result_state must be string or object in $ctx")
+}
+
+priv fn has_ref_cycle(refs: [str], id: str) -> bool {
+    for i in 0..refs.len() {
+        if refs[i] == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_condition_cursor(
+    pack: SurfaceRulePack,
+    c: std.json.Cursor,
+    mut conds: Vec<CondNode>,
+    mut refs: Vec<str>,
+    ctx: str,
+) -> u32 fails { xb_worldgen_noise.WorldgenDataError } {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => { fail sr_bad("bad condition json in $ctx") } }
+    if k is .Str {
+        let raw_ref = try { c.as_str()? } catch { std.json.Bad { .. } => { fail sr_bad("bad condition ref in $ctx") } }
+        let cid = canon_res_id(raw_ref)
+        if has_ref_cycle(refs.view_of(), cid) {
+            fail sr_bad("material_condition reference cycle at $cid")
+        }
+        let .Some(doc) = pack.conditions.get_cloned(cid) else {
+            fail sr_bad("missing material_condition $cid referenced from $ctx")
+        }
+        refs.push(cid.clone())
+        let dbytes: [u8] = doc
+        let sub = std.json.Cursor.new(dbytes)
+        let res = parse_condition_cursor(pack, sub, mut conds, mut refs, cid)?
+        let _ = refs.pop() catch { NotFound { .. } => { fail sr_bad("ref stack underflow at $cid") } }
+        return res
+    }
+    if !(k is .Object) {
+        fail sr_bad("expected condition object or string ref in $ctx")
+    }
+    let ty_raw = try { c.str_or("type", "")? } catch { std.json.Bad { .. } => { fail sr_bad("bad condition type in $ctx") } }
+    let ty = sc_strip_mc_prefix(ty_raw)
+    let node: CondNode = match ty {
+        "biome" => {
+            let entry = try { c.field("biome_is")? } catch { std.json.Bad { .. } => { fail sr_bad("missing biome_is in $ctx") } }
+            let ek = try { entry.kind()? } catch { std.json.Bad { .. } => { fail sr_bad("bad biome_is in $ctx") } }
+            let ids: Vec<u32> = []
+            if ek is .Str {
+                let bname = try { entry.as_str()? } catch { std.json.Bad { .. } => { fail sr_bad("bad biome_is string in $ctx") } }
+                ids.push(biome_id_from_name(bname))
+            } else if ek is .Array {
+                let ec = entry
+                loop () {
+                    let elem = try { ec.next_elem()? } catch { std.json.Bad { .. } => { fail sr_bad("bad biome_is array in $ctx") } }
+                    match elem {
+                        .None => break,
+                        .Some(bc) => {
+                            let bname = try { bc.as_str()? } catch { std.json.Bad { .. } => { fail sr_bad("bad biome name in $ctx") } }
+                            ids.push(biome_id_from_name(bname))
+                            continue()
+                        },
+                    }
+                }
+            } else {
+                fail sr_bad("biome_is must be string or array in $ctx")
+            }
+            CondNode.Biome(ids)
+        },
+        "noise_threshold" => {
+            let noise = try { c.str_or("noise", "")? } catch { std.json.Bad { .. } => { fail sr_bad("bad noise in $ctx") } }
+            if noise.is_empty() {
+                fail sr_bad("missing noise in noise_threshold ($ctx)")
+            }
+            let min_t = try { c.f64_or("min_threshold", -1.0e308)? } catch { std.json.Bad { .. } => { fail sr_bad("bad min_threshold in $ctx") } }
+            let max_t = try { c.f64_or("max_threshold", 1.7976931348623157e308)? } catch { std.json.Bad { .. } => { fail sr_bad("bad max_threshold in $ctx") } }
+            let is_3d = try { c.bool_or("is_3d", false)? } catch { std.json.Bad { .. } => { fail sr_bad("bad is_3d in $ctx") } }
+            CondNode.NoiseThreshold {
+                noise: canon_res_id(noise),
+                min_threshold: min_t,
+                max_threshold: max_t,
+                is_3d,
+            }
+        },
+        "vertical_gradient" => {
+            let rname = try { c.str_or("random_name", "")? } catch { std.json.Bad { .. } => { fail sr_bad("bad random_name in $ctx") } }
+            if rname.is_empty() {
+                fail sr_bad("missing random_name in vertical_gradient ($ctx)")
+            }
+            let tb_c = try { c.field("true_at_and_below")? } catch { std.json.Bad { .. } => { fail sr_bad("missing true_at_and_below in $ctx") } }
+            let fa_c = try { c.field("false_at_and_above")? } catch { std.json.Bad { .. } => { fail sr_bad("missing false_at_and_above in $ctx") } }
+            CondNode.VerticalGradient {
+                random_name: canon_res_id(rname),
+                true_at_and_below: sc_parse_anchor(tb_c, ctx)?,
+                false_at_and_above: sc_parse_anchor(fa_c, ctx)?,
+            }
+        },
+        "y_above" => {
+            let ac = try { c.field("anchor")? } catch { std.json.Bad { .. } => { fail sr_bad("missing anchor in y_above ($ctx)") } }
+            let mult = try { c.i64_or("surface_depth_multiplier", 0)? } catch { std.json.Bad { .. } => { fail sr_bad("bad surface_depth_multiplier in $ctx") } }
+            let add_sd = try { c.bool_or("add_stone_depth", false)? } catch { std.json.Bad { .. } => { fail sr_bad("bad add_stone_depth in $ctx") } }
+            CondNode.YAbove {
+                anchor: sc_parse_anchor(ac, ctx)?,
+                surface_depth_multiplier: mult.to_i32(),
+                add_stone_depth: add_sd,
+            }
+        },
+        "water" => {
+            let off = try { c.i64_or("offset", 0)? } catch { std.json.Bad { .. } => { fail sr_bad("bad offset in water ($ctx)") } }
+            let mult = try { c.i64_or("surface_depth_multiplier", 0)? } catch { std.json.Bad { .. } => { fail sr_bad("bad surface_depth_multiplier in $ctx") } }
+            let add_sd = try { c.bool_or("add_stone_depth", false)? } catch { std.json.Bad { .. } => { fail sr_bad("bad add_stone_depth in $ctx") } }
+            CondNode.Water {
+                offset: off.to_i32(),
+                surface_depth_multiplier: mult.to_i32(),
+                add_stone_depth: add_sd,
+            }
+        },
+        "temperature" => CondNode.Temperature,
+        "steep" => CondNode.Steep,
+        "hole" => CondNode.Hole,
+        "above_preliminary_surface" => CondNode.AbovePreliminarySurface,
+        "not" => {
+            let inv_c = try { c.field("invert")? } catch { std.json.Bad { .. } => { fail sr_bad("missing invert in not ($ctx)") } }
+            let inner = parse_condition_cursor(pack, inv_c, mut conds, mut refs, ctx)?
+            CondNode.Not(inner)
+        },
+        "stone_depth" => {
+            let off = try { c.i64_or("offset", 0)? } catch { std.json.Bad { .. } => { fail sr_bad("bad offset in stone_depth ($ctx)") } }
+            let add_sd = try { c.bool_or("add_surface_depth", false)? } catch { std.json.Bad { .. } => { fail sr_bad("bad add_surface_depth in $ctx") } }
+            let sdr = try { c.i64_or("secondary_depth_range", 0)? } catch { std.json.Bad { .. } => { fail sr_bad("bad secondary_depth_range in $ctx") } }
+            let st_raw = try { c.str_or("surface_type", "floor")? } catch { std.json.Bad { .. } => { fail sr_bad("bad surface_type in $ctx") } }
+            let st = match sc_strip_mc_prefix(st_raw) {
+                "floor" => CaveSurface.Floor,
+                "ceiling" => CaveSurface.Ceiling,
+                other => { fail sr_bad("unknown stone_depth surface_type '$other' in $ctx") },
+            }
+            CondNode.StoneDepth {
+                offset: off.to_i32(),
+                add_surface_depth: add_sd,
+                secondary_depth_range: sdr.to_i32(),
+                surface_type: st,
+            }
+        },
+        other => { fail sr_bad("unknown material_condition type '$other' in $ctx") },
+    }
+    let idx = conds.len().to_u32()
+    conds.push(move node)
+    idx
+}
+
+priv fn parse_rule_cursor(
+    pack: SurfaceRulePack,
+    c: std.json.Cursor,
+    mut rules: Vec<RuleNode>,
+    mut conds: Vec<CondNode>,
+    mut refs: Vec<str>,
+    ctx: str,
+) -> u32 fails { xb_worldgen_noise.WorldgenDataError } {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => { fail sr_bad("bad rule json in $ctx") } }
+    if k is .Str {
+        let raw_ref = try { c.as_str()? } catch { std.json.Bad { .. } => { fail sr_bad("bad rule ref in $ctx") } }
+        let rid = canon_res_id(raw_ref)
+        if has_ref_cycle(refs.view_of(), rid) {
+            fail sr_bad("material_rule reference cycle at $rid")
+        }
+        let .Some(doc) = pack.rules.get_cloned(rid) else {
+            fail sr_bad("missing material_rule $rid referenced from $ctx")
+        }
+        refs.push(rid.clone())
+        let dbytes: [u8] = doc
+        let sub = std.json.Cursor.new(dbytes)
+        let res = parse_rule_cursor(pack, sub, mut rules, mut conds, mut refs, rid)?
+        let _ = refs.pop() catch { NotFound { .. } => { fail sr_bad("ref stack underflow at $rid") } }
+        return res
+    }
+    if !(k is .Object) {
+        fail sr_bad("expected rule object or string ref in $ctx")
+    }
+    let ty_raw = try { c.str_or("type", "")? } catch { std.json.Bad { .. } => { fail sr_bad("bad rule type in $ctx") } }
+    let ty = sc_strip_mc_prefix(ty_raw)
+    let node: RuleNode = match ty {
+        "bandlands" => RuleNode.Bandlands,
+        "block" => {
+            let rs_c = try { c.field("result_state")? } catch { std.json.Bad { .. } => { fail sr_bad("missing result_state in $ctx") } }
+            let (name, props) = sc_parse_block_state_json(rs_c, ctx)?
+            RuleNode.Block { name, props }
+        },
+        "sequence" => {
+            let arr_c = try { c.field("sequence")? } catch { std.json.Bad { .. } => { fail sr_bad("missing sequence list in $ctx") } }
+            let ac = arr_c
+            let children: Vec<u32> = []
+            loop () {
+                let elem = try { ac.next_elem()? } catch { std.json.Bad { .. } => { fail sr_bad("bad sequence element in $ctx") } }
+                match elem {
+                    .None => break,
+                    .Some(ec) => {
+                        let ci = parse_rule_cursor(pack, ec, mut rules, mut conds, mut refs, ctx)?
+                        children.push(ci)
+                        continue()
+                    },
+                }
+            }
+            RuleNode.Sequence { children }
+        },
+        "condition" => {
+            let if_c = try { c.field("if_true")? } catch { std.json.Bad { .. } => { fail sr_bad("missing if_true in $ctx") } }
+            let cond_refs: Vec<str> = []
+            let ci = parse_condition_cursor(pack, if_c, mut conds, mut cond_refs, ctx)?
+            let then_c = try { c.field("then_run")? } catch { std.json.Bad { .. } => { fail sr_bad("missing then_run in $ctx") } }
+            let ti = parse_rule_cursor(pack, then_c, mut rules, mut conds, mut refs, ctx)?
+            RuleNode.Condition { if_true: ci, then_run: ti }
+        },
+        "ore_vein" => {
+            let ore_raw = try { c.str_or("ore_block", "")? } catch { std.json.Bad { .. } => { fail sr_bad("bad ore_block in $ctx") } }
+            let raw_ore_raw = try { c.str_or("raw_ore_block", "")? } catch { std.json.Bad { .. } => { fail sr_bad("bad raw_ore_block in $ctx") } }
+            let filler_raw = try { c.str_or("filler_block", "")? } catch { std.json.Bad { .. } => { fail sr_bad("bad filler_block in $ctx") } }
+            let raw_chance = try { c.f64_or("raw_ore_chance", 0.02)? } catch { std.json.Bad { .. } => { fail sr_bad("bad raw_ore_chance in $ctx") } }
+            let density = try { c.str_or("density", "")? } catch { std.json.Bad { .. } => { fail sr_bad("bad density in $ctx") } }
+            let richness = try { c.str_or("richness", "")? } catch { std.json.Bad { .. } => { fail sr_bad("bad richness in $ctx") } }
+            let filler_gap = try { c.str_or("filler_gap", "")? } catch { std.json.Bad { .. } => { fail sr_bad("bad filler_gap in $ctx") } }
+            if ore_raw.is_empty() || raw_ore_raw.is_empty() || filler_raw.is_empty() {
+                fail sr_bad("ore_vein missing block ids in $ctx")
+            }
+            if density.is_empty() || richness.is_empty() || filler_gap.is_empty() {
+                fail sr_bad("ore_vein missing density function ids in $ctx")
+            }
+            RuleNode.OreVein {
+                ore_block: canon_res_id(ore_raw),
+                raw_ore_block: canon_res_id(raw_ore_raw),
+                filler_block: canon_res_id(filler_raw),
+                raw_ore_chance: raw_chance.to_f32(),
+                density: canon_res_id(density),
+                richness: canon_res_id(richness),
+                filler_gap: canon_res_id(filler_gap),
+            }
+        },
+        other => { fail sr_bad("unknown material_rule type '$other' in $ctx") },
+    }
+    let idx = rules.len().to_u32()
+    rules.push(move node)
+    idx
+}
+
+/// Parses a `material_rule` by registry ID (e.g. `"minecraft:overworld"`) or raw JSON text.
+pub fn SurfaceRulePack.parse_rule(
+    pack: SurfaceRulePack,
+    id_or_json: str,
+) -> RuleSource fails { xb_worldgen_noise.WorldgenDataError } {
+    let trimmed = id_or_json.trim()
+    let rules: Vec<RuleNode> = []
+    let conds: Vec<CondNode> = []
+    let refs: Vec<str> = []
+    let root: u32 = 0u32
+    if trimmed.starts_with("{") || trimmed.starts_with("\"") {
+        let bytes: [u8] = trimmed
+        root = parse_rule_cursor(pack, std.json.Cursor.new(bytes), mut rules, mut conds, mut refs, "inline")?
+    } else {
+        let rid = canon_res_id(trimmed)
+        let .Some(doc) = pack.rules.get_cloned(rid) else {
+            fail sr_bad("missing material_rule $rid")
+        }
+        refs.push(rid.clone())
+        let bytes: [u8] = doc
+        root = parse_rule_cursor(pack, std.json.Cursor.new(bytes), mut rules, mut conds, mut refs, rid)?
+    }
+    RuleSource { rules, conds, root }
+}
+
+/// Parses the `material_rule` from a loaded `noise_settings/*.json` entry (e.g. `"overworld"`).
+pub fn SurfaceRulePack.parse_settings_rule(
+    pack: SurfaceRulePack,
+    settings_id: str,
+) -> RuleSource fails { xb_worldgen_noise.WorldgenDataError } {
+    let sid = canon_res_id(settings_id)
+    let .Some(raw) = pack.settings_rules.get_cloned(sid) else {
+        fail sr_bad("missing noise_settings material_rule for $sid")
+    }
+    pack.parse_rule(raw)?
+}
+
+/// Parses a `material_condition` by registry ID (e.g. `"on_floor"`) or raw JSON text.
+pub fn SurfaceRulePack.parse_condition(
+    pack: SurfaceRulePack,
+    id_or_json: str,
+) -> ConditionSource fails { xb_worldgen_noise.WorldgenDataError } {
+    let trimmed = id_or_json.trim()
+    let conds: Vec<CondNode> = []
+    let refs: Vec<str> = []
+    let root: u32 = 0u32
+    if trimmed.starts_with("{") || trimmed.starts_with("\"") {
+        let bytes: [u8] = trimmed
+        root = parse_condition_cursor(pack, std.json.Cursor.new(bytes), mut conds, mut refs, "inline")?
+    } else {
+        let cid = canon_res_id(trimmed)
+        let .Some(doc) = pack.conditions.get_cloned(cid) else {
+            fail sr_bad("missing material_condition $cid")
+        }
+        refs.push(cid.clone())
+        let bytes: [u8] = doc
+        root = parse_condition_cursor(pack, std.json.Cursor.new(bytes), mut conds, mut refs, cid)?
+    }
+    ConditionSource { conds, root }
+}
+
+/// Extracts the terminal unconditional fallback block name from a parsed `RuleSource`.
+pub fn RuleSource.fallback_block_name(src: RuleSource) -> Option<str> {
+    let idx = src.root
+    let depth: u64 = 0
+    while depth < 16 {
+        let iu = idx.to_u64()
+        if iu >= src.rules.len() {
+            return .None
+        }
+        match src.rules[iu] {
+            .Block { name, .. } => { return .Some(name.clone()) },
+            .Sequence { children } => {
+                if children.len() == 0 {
+                    return .None
+                }
+                idx = children[children.len() - 1]
+                depth += 1
+            },
+            _ => { return .None },
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Flat compiled arena evaluator (zero heap allocations during try_apply)
+// ---------------------------------------------------------------------------
+
+/// Pre-resolved block lookup supporting `BlockStateResolver.resolve_with_props` plus
+/// distinct deterministic fallback IDs for MC 26.4.1 cave blocks (`cinnabar`, `sulfur`).
+pub fn resolve_surface_block(
+    resolver: BlockStateResolver,
+    name: str,
+    props: Map<str, str>,
+) -> u32 {
+    if resolver.registry is .Some(_) {
+        return resolver.resolve_with_props(name, props)
+    }
+    let short = sc_strip_mc_prefix(name)
+    if short == "cinnabar" {
+        131u32
+    } else if short == "sulfur" {
+        132u32
+    } else {
+        resolver.resolve_with_props(name, props)
+    }
+}
+
+/// Compiled condition stored inside `CompiledSurfaceRule.conds`.
+@derive(Copy, Show)
+pub enum CompiledCond {
+    Biome { mask_lo: u64, mask_hi: u64 }
+    NoiseThreshold { sample_slot: u32, noise_slot: u32, min_t: f64, max_t: f64, is_3d: bool }
+    VerticalGradient { true_below: i32, false_above: i32, factory_idx: u32 }
+    YAbove { anchor_y: i32, surface_depth_mult: i32, add_stone_depth: bool }
+    Water { offset: i32, surface_depth_mult: i32, add_stone_depth: bool }
+    Temperature
+    Steep
+    Not(u32)
+    Hole
+    AbovePreliminarySurface
+    StoneDepth { offset: i32, add_surface_depth: bool, secondary_depth_range: i32, ceiling: bool }
+}
+
+/// Compiled rule instruction stored inside `CompiledSurfaceRule.ops`.
+@derive(Copy, Show)
+pub enum SurfaceOp {
+    Test { cond_idx: u32, skip_pc: u32 }
+    Block(u32)
+    Bandlands
+    OreVein(u32)
+}
+
+/// Compiled ore-vein rule descriptor with Y-band guard and positional RNG.
+@derive(Copy, Show)
+pub struct CompiledOreVein {
+    pub ore_block: u32,
+    pub raw_ore_block: u32,
+    pub filler_block: u32,
+    pub raw_ore_chance: f32,
+    pub y_min: i32,
+    pub y_max: i32,
+    pub is_copper: bool,
+    pub vein_noise_slot: u32,
+    pub factory_idx: u32,
+}
+
+/// Flat zero-allocation compiled surface rule program.
+pub struct CompiledSurfaceRule {
+    pub ops: Vec<SurfaceOp>,
+    pub conds: Vec<CompiledCond>,
+    pub next_true: Vec<u32>,
+    pub next_false: Vec<u32>,
+    pub start_pc: u32,
+    pub random_factories: Vec<xb_rng.PositionalRandomFactory>,
+    pub ore_veins: Vec<CompiledOreVein>,
+    pub noise_sample_count: u64,
+    pub used_surface_secondary: bool,
+    pub deep_noop_y_min: i32,
+    pub deep_noop_has_veins: bool,
+    pub vein_lo_1: i32,
+    pub vein_hi_1: i32,
+    pub vein_lo_2: i32,
+    pub vein_hi_2: i32,
+    pub deep_noop_state: u32,
+    pub has_deep_noop: bool,
+    pub skip_ore_vein_ops: bool,
+    pub ow_fast_underground: bool,
+    pub ow_bedrock_true: i32,
+    pub ow_bedrock_false: i32,
+    pub ow_bedrock_fidx: u32,
+    pub ow_bedrock_state: u32,
+    pub ow_deep_true: i32,
+    pub ow_deep_false: i32,
+    pub ow_deep_fidx: u32,
+    pub ow_deep_state: u32,
+}
+
+/// Pre-allocated per-worker evaluation scratch reused across blocks and chunks.
+pub struct SurfaceEvalContext {
+    pub block_x: i32,
+    pub block_y: i32,
+    pub block_z: i32,
+    pub local_x: u64,
+    pub local_z: u64,
+    pub surface_depth: i32,
+    pub min_surface_level: i32,
+    pub stone_depth_above: i32,
+    pub stone_depth_below: i32,
+    pub next_ceil_bottom: i32,
+    pub water_height: i32,
+    pub biome_id: u32,
+    pub is_steep: bool,
+    pub xz_stamp: i64,
+    pub y_stamp: i64,
+    pub sec_stamp: i64,
+    pub sec_val: f64,
+    pub noise_stamps: Vec<i64>,
+    pub noise_vals: Vec<f64>,
+    pub resolve_scratch: Vec<u32>,
+}
+
+pub fn SurfaceEvalContext.new(noise_sample_count: u64) -> SurfaceEvalContext {
+    let stamps: Vec<i64> = Vec.with_capacity(noise_sample_count)
+    let vals: Vec<f64> = Vec.with_capacity(noise_sample_count)
+    for _ in 0..noise_sample_count {
+        stamps.push(std.i64.MIN)
+        vals.push(0.0)
+    }
+    SurfaceEvalContext {
+        block_x: 0,
+        block_y: 0,
+        block_z: 0,
+        local_x: 0,
+        local_z: 0,
+        surface_depth: 0,
+        min_surface_level: 0,
+        stone_depth_above: 0,
+        stone_depth_below: -1,
+        next_ceil_bottom: std.i32.MAX,
+        water_height: std.i32.MIN,
+        biome_id: BIOME_PLAINS,
+        is_steep: false,
+        xz_stamp: 0,
+        y_stamp: 0,
+        sec_stamp: std.i64.MIN,
+        sec_val: 0.0,
+        noise_stamps: stamps,
+        noise_vals: vals,
+        resolve_scratch: [],
+    }
+}
+
+pub fn SurfaceEvalContext.for_rule(rule: CompiledSurfaceRule) -> SurfaceEvalContext {
+    SurfaceEvalContext.new(rule.noise_sample_count)
+}
+
+@inline(always)
+pub fn SurfaceEvalContext.begin_column(
+    mut ctx: SurfaceEvalContext,
+    bx: i32,
+    bz: i32,
+    lx: u64,
+    lz: u64,
+    surface_depth: i32,
+    min_surface_level: i32,
+) {
+    ctx.xz_stamp += 1
+    ctx.y_stamp += 1
+    ctx.block_x = bx
+    ctx.block_z = bz
+    ctx.local_x = lx
+    ctx.local_z = lz
+    ctx.surface_depth = surface_depth
+    ctx.min_surface_level = min_surface_level
+    ctx.next_ceil_bottom = std.i32.MAX
+}
+
+@inline(always)
+pub fn SurfaceEvalContext.begin_block(
+    mut ctx: SurfaceEvalContext,
+    by: i32,
+    stone_depth_above: i32,
+    water_height: i32,
+    biome_id: u32,
+    next_ceil_bottom: i32,
+) {
+    ctx.y_stamp += 1
+    ctx.block_y = by
+    ctx.stone_depth_above = stone_depth_above
+    ctx.stone_depth_below = -1
+    ctx.water_height = water_height
+    ctx.biome_id = biome_id
+    ctx.next_ceil_bottom = next_ceil_bottom
+}
+
+priv fn intern_factory(
+    mut factories: Vec<xb_rng.PositionalRandomFactory>,
+    mut factory_ids: Map<str, u32>,
+    base_factory: xb_rng.PositionalRandomFactory,
+    name: str,
+) -> u32 {
+    let cid = canon_res_id(name)
+    if factory_ids.lookup(cid) is .Some(idx) {
+        return idx
+    }
+    let idx = factories.len().to_u32()
+    let tmp_r = base_factory.from_hash_of(cid)
+    let f = tmp_r.fork_positional()
+    factory_ids.insert(cid, idx)
+    factories.push(f)
+    idx
+}
+
+priv fn compile_cond_node(
+    src: RuleSource,
+    cond_idx: u32,
+    mut out_conds: Vec<CompiledCond>,
+    noises: SurfaceNoiseSet,
+    mut sample_slots: Map<str, u32>,
+    mut factories: Vec<xb_rng.PositionalRandomFactory>,
+    mut factory_ids: Map<str, u32>,
+    base_factory: xb_rng.PositionalRandomFactory,
+    min_y: i32,
+    height: i32,
+    sea_level: i32,
+    mut used_sec: bool,
+) -> u32 {
+    let node = src.conds[cond_idx.to_u64()]
+    let compiled: CompiledCond = match node {
+        .Biome(ids) => {
+            let lo: u64 = 0
+            let hi: u64 = 0
+            for i in 0..ids.len() {
+                let id = ids[i]
+                if id < 64u32 {
+                    lo = lo | (1u64 << id.to_u64())
+                } else if id < 128u32 {
+                    hi = hi | (1u64 << (id - 64u32).to_u64())
+                }
+            }
+            CompiledCond.Biome { mask_lo: lo, mask_hi: hi }
+        },
+        .NoiseThreshold { noise, min_threshold, max_threshold, is_3d } => {
+            let cid = canon_res_id(noise)
+            let skey = if is_3d { "3:$cid" } else { "2:$cid" }
+            let sample_slot = match sample_slots.lookup(skey) {
+                .Some(s) => s,
+                .None => {
+                    let s = sample_slots.len().to_u32()
+                    sample_slots.insert(skey, s)
+                    s
+                },
+            }
+            let noise_slot = noises.slot_of(cid)
+            CompiledCond.NoiseThreshold {
+                sample_slot,
+                noise_slot,
+                min_t: min_threshold,
+                max_t: max_threshold,
+                is_3d,
+            }
+        },
+        .VerticalGradient { random_name, true_at_and_below, false_at_and_above } => {
+            let fidx = intern_factory(mut factories, mut factory_ids, base_factory, random_name)
+            CompiledCond.VerticalGradient {
+                true_below: true_at_and_below.resolve_y(min_y, height, sea_level),
+                false_above: false_at_and_above.resolve_y(min_y, height, sea_level),
+                factory_idx: fidx,
+            }
+        },
+        .YAbove { anchor, surface_depth_multiplier, add_stone_depth } => CompiledCond.YAbove {
+            anchor_y: anchor.resolve_y(min_y, height, sea_level),
+            surface_depth_mult: surface_depth_multiplier,
+            add_stone_depth,
+        },
+        .Water { offset, surface_depth_multiplier, add_stone_depth } => CompiledCond.Water {
+            offset,
+            surface_depth_mult: surface_depth_multiplier,
+            add_stone_depth,
+        },
+        .Temperature => CompiledCond.Temperature,
+        .Steep => CompiledCond.Steep,
+        .Hole => CompiledCond.Hole,
+        .AbovePreliminarySurface => CompiledCond.AbovePreliminarySurface,
+        .Not(inner) => {
+            let ic = compile_cond_node(
+                src,
+                inner,
+                mut out_conds,
+                noises,
+                mut sample_slots,
+                mut factories,
+                mut factory_ids,
+                base_factory,
+                min_y,
+                height,
+                sea_level,
+                mut used_sec,
+            )
+            CompiledCond.Not(ic)
+        },
+        .StoneDepth { offset, add_surface_depth, secondary_depth_range, surface_type } => {
+            if secondary_depth_range != 0 {
+                used_sec = true
+            }
+            CompiledCond.StoneDepth {
+                offset,
+                add_surface_depth,
+                secondary_depth_range,
+                ceiling: surface_type is .Ceiling,
+            }
+        },
+    }
+    let idx = out_conds.len().to_u32()
+    out_conds.push(compiled)
+    idx
+}
+
+priv fn emit_rule_node(
+    src: RuleSource,
+    rule_idx: u32,
+    mut ops: Vec<SurfaceOp>,
+    mut out_conds: Vec<CompiledCond>,
+    mut ore_veins: Vec<CompiledOreVein>,
+    resolver: BlockStateResolver,
+    noises: SurfaceNoiseSet,
+    mut sample_slots: Map<str, u32>,
+    mut factories: Vec<xb_rng.PositionalRandomFactory>,
+    mut factory_ids: Map<str, u32>,
+    base_factory: xb_rng.PositionalRandomFactory,
+    min_y: i32,
+    height: i32,
+    sea_level: i32,
+    mut used_sec: bool,
+) {
+    let node = src.rules[rule_idx.to_u64()]
+    match node {
+        .Bandlands => {
+            ops.push(SurfaceOp.Bandlands)
+        },
+        .Block { name, props } => {
+            let state = resolve_surface_block(resolver, name, props)
+            ops.push(SurfaceOp.Block(state))
+        },
+        .OreVein { ore_block, raw_ore_block, filler_block, raw_ore_chance, density, .. } => {
+            let is_copper = density.contains("copper")
+            let y_min = if is_copper { 0 } else { -60 }
+            let y_max = if is_copper { 50 } else { -8 }
+            let fidx = intern_factory(
+                mut factories,
+                mut factory_ids,
+                base_factory,
+                if is_copper { "minecraft:ore_vein_copper" } else { "minecraft:ore_vein_iron" },
+            )
+            let vidx = ore_veins.len().to_u32()
+            ore_veins.push(CompiledOreVein {
+                ore_block: resolve_surface_block(resolver, ore_block, Map.new()),
+                raw_ore_block: resolve_surface_block(resolver, raw_ore_block, Map.new()),
+                filler_block: resolve_surface_block(resolver, filler_block, Map.new()),
+                raw_ore_chance,
+                y_min,
+                y_max,
+                is_copper,
+                vein_noise_slot: noises.slot_of(if is_copper { "minecraft:calcite" } else { "minecraft:gravel" }),
+                factory_idx: fidx,
+            })
+            ops.push(SurfaceOp.OreVein(vidx))
+        },
+        .Sequence { children } => {
+            for i in 0..children.len() {
+                emit_rule_node(
+                    src,
+                    children[i],
+                    mut ops,
+                    mut out_conds,
+                    mut ore_veins,
+                    resolver,
+                    noises,
+                    mut sample_slots,
+                    mut factories,
+                    mut factory_ids,
+                    base_factory,
+                    min_y,
+                    height,
+                    sea_level,
+                    mut used_sec,
+                )
+            }
+        },
+        .Condition { if_true, then_run } => {
+            let cidx = compile_cond_node(
+                src,
+                if_true,
+                mut out_conds,
+                noises,
+                mut sample_slots,
+                mut factories,
+                mut factory_ids,
+                base_factory,
+                min_y,
+                height,
+                sea_level,
+                mut used_sec,
+            )
+            let test_pc = ops.len()
+            ops.push(SurfaceOp.Test { cond_idx: cidx, skip_pc: 0u32 })
+            emit_rule_node(
+                src,
+                then_run,
+                mut ops,
+                mut out_conds,
+                mut ore_veins,
+                resolver,
+                noises,
+                mut sample_slots,
+                mut factories,
+                mut factory_ids,
+                base_factory,
+                min_y,
+                height,
+                sea_level,
+                mut used_sec,
+            )
+            let after_pc = ops.len().to_u32()
+            ops[test_pc] = SurfaceOp.Test { cond_idx: cidx, skip_pc: after_pc }
+        },
+    }
+}
+
+/// Compiles a parsed `RuleSource` into a flat, zero-alloc `CompiledSurfaceRule`.
+pub fn CompiledSurfaceRule.compile(
+    source: RuleSource,
+    resolver: BlockStateResolver,
+    noises: SurfaceNoiseSet,
+    min_y: i32,
+    height: i32,
+    sea_level: i32,
+    base_seed: i64,
+    legacy_random: bool,
+) -> CompiledSurfaceRule {
+    let root_rng = if legacy_random {
+        xb_rng.RandomSource.legacy(base_seed)
+    } else {
+        xb_rng.RandomSource.xoroshiro(base_seed)
+    }
+    let base_factory = root_rng.fork_positional()
+    let ops: Vec<SurfaceOp> = []
+    let out_conds: Vec<CompiledCond> = []
+    let ore_veins: Vec<CompiledOreVein> = []
+    let sample_slots: Map<str, u32> = Map.new()
+    let factories: Vec<xb_rng.PositionalRandomFactory> = []
+    let factory_ids: Map<str, u32> = Map.new()
+    let used_sec = false
+
+    emit_rule_node(
+        source,
+        source.root,
+        mut ops,
+        mut out_conds,
+        mut ore_veins,
+        resolver,
+        noises,
+        mut sample_slots,
+        mut factories,
+        mut factory_ids,
+        base_factory,
+        min_y,
+        height,
+        sea_level,
+        mut used_sec,
+    )
+
+    let nops = ops.len()
+    let next_true: Vec<u32> = Vec.with_capacity(nops)
+    let next_false: Vec<u32> = Vec.with_capacity(nops)
+    for pc in 0..nops {
+        next_true.push((pc + 1).to_u32())
+        match ops[pc] {
+            .Test { skip_pc, .. } => { next_false.push(skip_pc) },
+            _ => { next_false.push((pc + 1).to_u32()) },
+        }
+    }
+
+    CompiledSurfaceRule {
+        ops,
+        conds: out_conds,
+        next_true,
+        next_false,
+        start_pc: 0u32,
+        random_factories: factories,
+        ore_veins,
+        noise_sample_count: sample_slots.len(),
+        used_surface_secondary: used_sec,
+        deep_noop_y_min: std.i32.MAX,
+        deep_noop_has_veins: false,
+        vein_lo_1: std.i32.MAX,
+        vein_hi_1: std.i32.MIN,
+        vein_lo_2: std.i32.MAX,
+        vein_hi_2: std.i32.MIN,
+        deep_noop_state: 0u32,
+        has_deep_noop: false,
+        skip_ore_vein_ops: true,
+        ow_fast_underground: false,
+        ow_bedrock_true: std.i32.MIN,
+        ow_bedrock_false: std.i32.MIN,
+        ow_bedrock_fidx: 0u32,
+        ow_bedrock_state: 0u32,
+        ow_deep_true: std.i32.MIN,
+        ow_deep_false: std.i32.MIN,
+        ow_deep_fidx: 0u32,
+        ow_deep_state: 0u32,
+    }
+}
+
+/// Evaluates static biome-only truth value of a condition when biome mask is known.
+priv fn static_cond_outcome(
+    conds: [CompiledCond],
+    cond_idx: u32,
+    present_lo: u64,
+    present_hi: u64,
+    single_biome: u32,
+) -> Option<bool> {
+    match conds[cond_idx.to_u64()] {
+        .Biome { mask_lo, mask_hi } => {
+            if single_biome != std.u32.MAX {
+                let hit = if single_biome < 64u32 {
+                    (mask_lo & (1u64 << single_biome.to_u64())) != 0
+                } else if single_biome < 128u32 {
+                    (mask_hi & (1u64 << (single_biome - 64u32).to_u64())) != 0
+                } else {
+                    false
+                }
+                .Some(hit)
+            } else if ((mask_lo & present_lo) | (mask_hi & present_hi)) == 0 {
+                .Some(false)
+            } else {
+                .None
+            }
+        },
+        .Not(inner) => match static_cond_outcome(conds, inner, present_lo, present_hi, single_biome) {
+            .Some(b) => .Some(!b),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Soundly inspects the chunk-pruned live rule path below `min_surface_level`.
+/// If every reachable op before an unconditional `Block(s)` is strictly gated above `deep_noop_y_min`
+/// (or inside up to 2 ore-vein Y bands), `build_surface` safely skips rule eval on matching solid stone.
+priv fn sc_analyze_deep_noop(mut rule: CompiledSurfaceRule) {
+    let nops = rule.ops.len()
+    let pc = rule.start_pc.to_u64()
+    let y_min: i32 = std.i32.MIN
+    let has_veins = false
+    let vein_count: u64 = 0
+    let vlo1: i32 = std.i32.MAX
+    let vhi1: i32 = std.i32.MIN
+    let vlo2: i32 = std.i32.MAX
+    let vhi2: i32 = std.i32.MIN
+    let ok = true
+    let term_state: u32 = 0u32
+    let found_term = false
+    let steps: u64 = 0
+    let skip_veins = rule.skip_ore_vein_ops
+
+    // Also detect the exact Overworld underground chain:
+    //   bedrock_floor -> (skipped OreVein*) -> !AbovePreliminarySurface -> deepslate -> Block(term)
+    let ow_ok = true
+    let ow_stage: u64 = 0
+    let ow_b_true: i32 = std.i32.MIN
+    let ow_b_false: i32 = std.i32.MIN
+    let ow_b_fidx: u32 = 0u32
+    let ow_b_state: u32 = 0u32
+    let ow_d_true: i32 = std.i32.MIN
+    let ow_d_false: i32 = std.i32.MIN
+    let ow_d_fidx: u32 = 0u32
+    let ow_d_state: u32 = 0u32
+
+    while pc < nops && steps < nops + 1 {
+        steps += 1
+        match rule.ops[pc] {
+            .Test { cond_idx, .. } => {
+                match rule.conds[cond_idx.to_u64()] {
+                    .AbovePreliminarySurface => {
+                        if ow_stage == 1 {
+                            ow_stage = 2
+                        } else {
+                            ow_ok = false
+                        }
+                        pc = rule.next_false[pc].to_u64()
+                    },
+                    .VerticalGradient { true_below, false_above, factory_idx } => {
+                        if false_above > y_min {
+                            y_min = false_above
+                        }
+                        let tpc = rule.next_true[pc].to_u64()
+                        if tpc < nops {
+                            if rule.ops[tpc] is .Block(bstate) {
+                                if ow_stage == 0 {
+                                    ow_b_true = true_below
+                                    ow_b_false = false_above
+                                    ow_b_fidx = factory_idx
+                                    ow_b_state = bstate
+                                    ow_stage = 1
+                                } else if ow_stage == 2 {
+                                    ow_d_true = true_below
+                                    ow_d_false = false_above
+                                    ow_d_fidx = factory_idx
+                                    ow_d_state = bstate
+                                    ow_stage = 3
+                                } else {
+                                    ow_ok = false
+                                }
+                            } else {
+                                ow_ok = false
+                            }
+                        } else {
+                            ow_ok = false
+                        }
+                        pc = rule.next_false[pc].to_u64()
+                    },
+                    _ => {
+                        ok = false
+                        ow_ok = false
+                        break
+                    },
+                }
+            },
+            .OreVein(vidx) => {
+                if !skip_veins {
+                    let v = rule.ore_veins[vidx.to_u64()]
+                    has_veins = true
+                    if vein_count == 0 {
+                        vlo1 = v.y_min
+                        vhi1 = v.y_max
+                        vein_count = 1
+                    } else if vein_count == 1 {
+                        vlo2 = v.y_min
+                        vhi2 = v.y_max
+                        vein_count = 2
+                    } else {
+                        ok = false
+                        break
+                    }
+                    ow_ok = false
+                }
+                pc = rule.next_true[pc].to_u64()
+            },
+            .Block(st) => {
+                term_state = st
+                found_term = true
+                break
+            },
+            .Bandlands => {
+                ok = false
+                ow_ok = false
+                break
+            },
+        }
+    }
+
+    if ok && found_term && y_min > std.i32.MIN {
+        rule.has_deep_noop = true
+        rule.deep_noop_y_min = y_min
+        rule.deep_noop_state = term_state
+        rule.deep_noop_has_veins = has_veins
+        rule.vein_lo_1 = vlo1
+        rule.vein_hi_1 = vhi1
+        rule.vein_lo_2 = vlo2
+        rule.vein_hi_2 = vhi2
+    } else {
+        rule.has_deep_noop = false
+        rule.deep_noop_y_min = std.i32.MAX
+        rule.deep_noop_has_veins = false
+    }
+
+    if ok && ow_ok && found_term && ow_stage == 3 && skip_veins {
+        rule.ow_fast_underground = true
+        rule.ow_bedrock_true = ow_b_true
+        rule.ow_bedrock_false = ow_b_false
+        rule.ow_bedrock_fidx = ow_b_fidx
+        rule.ow_bedrock_state = ow_b_state
+        rule.ow_deep_true = ow_d_true
+        rule.ow_deep_false = ow_d_false
+        rule.ow_deep_fidx = ow_d_fidx
+        rule.ow_deep_state = ow_d_state
+    } else {
+        rule.ow_fast_underground = false
+    }
+}
+
+/// Zero-alloc variant of `specialize_for_biomes` reusing a caller-owned `resolve_scratch` buffer.
+pub fn CompiledSurfaceRule.specialize_for_biomes_with_scratch(
+    mut rule: CompiledSurfaceRule,
+    present_lo: u64,
+    present_hi: u64,
+    single_biome: u32,
+    mut resolved: Vec<u32>,
+) {
+    let nops = rule.ops.len()
+    let need = nops + 1
+    if resolved.len() < need {
+        resolved.clear()
+        for _ in 0..need {
+            resolved.push(nops.to_u32())
+        }
+    } else {
+        for i in 0..need {
+            resolved[i] = nops.to_u32()
+        }
+    }
+    loop (p: u64 = nops) {
+        if p == 0 { break }
+        let pc = p - 1
+        match rule.ops[pc] {
+            .Test { cond_idx, skip_pc } => {
+                let nt = resolved[pc + 1]
+                let nf = resolved[skip_pc.to_u64()]
+                rule.next_true[pc] = nt
+                rule.next_false[pc] = nf
+                let out = static_cond_outcome(rule.conds.view_of(), cond_idx, present_lo, present_hi, single_biome)
+                resolved[pc] = match out {
+                    .Some(true) => nt,
+                    .Some(false) => nf,
+                    .None => pc.to_u32(),
+                }
+            },
+            .OreVein(_) => {
+                let nt = resolved[pc + 1]
+                rule.next_true[pc] = nt
+                rule.next_false[pc] = nt
+                resolved[pc] = pc.to_u32()
+            },
+            _ => {
+                resolved[pc] = pc.to_u32()
+            },
+        }
+        continue(pc)
+    }
+    rule.start_pc = resolved[0]
+    sc_analyze_deep_noop(mut rule)
+}
+
+/// Rewrites `start_pc` / `next_true` / `next_false` to prune unreachable biome branches
+/// for the current chunk. Pass `single_biome = std.u32.MAX` when multiple biomes exist.
+pub fn CompiledSurfaceRule.specialize_for_biomes(
+    mut rule: CompiledSurfaceRule,
+    present_lo: u64,
+    present_hi: u64,
+    single_biome: u32,
+) {
+    let resolved: Vec<u32> = []
+    rule.specialize_for_biomes_with_scratch(present_lo, present_hi, single_biome, mut resolved)
+}
+
+/// Precomputes whether column `(lx, lz)` is steep from `world_surface_wg` (depends only on XZ).
+@inline(always)
+pub fn sc_column_is_steep(world_surface_wg: [i32; 256], lx: u64, lz: u64) -> bool {
+    let zn = if lz == 0 { 0 } else { lz - 1 }
+    let zs = if lz == 15 { 15 } else { lz + 1 }
+    let hn = world_surface_wg[zn * 16 + lx]
+    let hs = world_surface_wg[zs * 16 + lx]
+    if hs >= hn + 4 {
+        return true
+    }
+    let xw = if lx == 0 { 0 } else { lx - 1 }
+    let xe = if lx == 15 { 15 } else { lx + 1 }
+    let hw = world_surface_wg[lz * 16 + xw]
+    let he = world_surface_wg[lz * 16 + xe]
+    hw >= he + 4
+}
+
+@inline(always)
+priv fn sc_eval_cond_fast(
+    conds: [CompiledCond],
+    factories: [xb_rng.PositionalRandomFactory],
+    cond_idx: u32,
+    mut ctx: SurfaceEvalContext,
+    sys: SurfaceSystem264,
+    chunk: xb_world_core.ChunkColumn,
+) -> bool {
+    match conds[cond_idx.to_u64()] {
+        .Biome { mask_lo, mask_hi } => {
+            let id = ctx.biome_id
+            if id < 64u32 {
+                (mask_lo & (1u64 << id.to_u64())) != 0
+            } else if id < 128u32 {
+                (mask_hi & (1u64 << (id - 64u32).to_u64())) != 0
+            } else {
+                false
+            }
+        },
+        .NoiseThreshold { sample_slot, noise_slot, min_t, max_t, is_3d } => {
+            let si = sample_slot.to_u64()
+            let stamp = if is_3d { ctx.y_stamp } else { ctx.xz_stamp }
+            let val = 0.0
+            if si < ctx.noise_stamps.len() && ctx.noise_stamps[si] == stamp {
+                val = ctx.noise_vals[si]
+            } else {
+                let sy = if is_3d { ctx.block_y.to_f64() } else { 0.0 }
+                val = sys.noises.sample(noise_slot, ctx.block_x.to_f64(), sy, ctx.block_z.to_f64())
+                if si < ctx.noise_stamps.len() {
+                    ctx.noise_stamps[si] = stamp
+                    ctx.noise_vals[si] = val
+                }
+            }
+            val >= min_t && val <= max_t
+        },
+        .VerticalGradient { true_below, false_above, factory_idx } => {
+            let by = ctx.block_y
+            if by <= true_below {
+                true
+            } else if by >= false_above {
+                false
+            } else {
+                let prob = 1.0 - (by - true_below).to_f64() / (false_above - true_below).to_f64()
+                let rng = factories[factory_idx.to_u64()].at(ctx.block_x, by, ctx.block_z)
+                rng.next_float().to_f64() < prob
+            }
+        },
+        .YAbove { anchor_y, surface_depth_mult, add_stone_depth } => {
+            let extra = if add_stone_depth { ctx.stone_depth_above } else { 0 }
+            ctx.block_y + extra >= anchor_y + ctx.surface_depth * surface_depth_mult
+        },
+        .Water { offset, surface_depth_mult, add_stone_depth } => {
+            if ctx.water_height == std.i32.MIN {
+                true
+            } else {
+                let extra = if add_stone_depth { ctx.stone_depth_above } else { 0 }
+                ctx.block_y + extra >= ctx.water_height + offset + ctx.surface_depth * surface_depth_mult
+            }
+        },
+        .Temperature => sys.cold_enough_to_snow(ctx.biome_id, ctx.block_x, ctx.block_y, ctx.block_z),
+        .Steep => ctx.is_steep,
+        .Hole => ctx.surface_depth <= 0,
+        .AbovePreliminarySurface => ctx.block_y >= ctx.min_surface_level,
+        .Not(inner) => !sc_eval_cond_fast(conds, factories, inner, mut ctx, sys, chunk),
+        .StoneDepth { offset, add_surface_depth, secondary_depth_range, ceiling } => {
+            let stone_d = if ceiling {
+                if ctx.stone_depth_below < 0 {
+                    if ctx.next_ceil_bottom >= ctx.block_y {
+                        ctx.next_ceil_bottom = stone_run_bottom_for(sys, chunk, ctx.local_x, ctx.local_z, ctx.block_y - 1)
+                    }
+                    ctx.stone_depth_below = ctx.block_y - ctx.next_ceil_bottom + 1
+                }
+                ctx.stone_depth_below
+            } else {
+                ctx.stone_depth_above
+            }
+            let surf_d = if add_surface_depth { ctx.surface_depth } else { 0 }
+            let sec_d: i32 = 0
+            if secondary_depth_range != 0 {
+                if ctx.sec_stamp != ctx.xz_stamp {
+                    ctx.sec_stamp = ctx.xz_stamp
+                    ctx.sec_val = sys.get_surface_secondary(ctx.block_x, ctx.block_z)
+                }
+                let mapped = ((ctx.sec_val + 1.0) * 0.5) * secondary_depth_range.to_f64()
+                sec_d = mapped.to_i32()
+            }
+            stone_d <= 1 + offset + surf_d + sec_d
+        },
+    }
+}
+
+@inline(always)
+priv fn eval_ore_vein(
+    vein: CompiledOreVein,
+    factories: [xb_rng.PositionalRandomFactory],
+    ctx: SurfaceEvalContext,
+    sys: SurfaceSystem264,
+) -> Option<u32> {
+    let by = ctx.block_y
+    if by < vein.y_min || by > vein.y_max {
+        return .None
+    }
+    let scale = if vein.is_copper { 0.08 } else { 0.06 }
+    let d_raw = sys.noises.sample(
+        vein.vein_noise_slot,
+        ctx.block_x.to_f64() * scale,
+        by.to_f64() * scale * 1.4,
+        ctx.block_z.to_f64() * scale,
+    )
+    let density = d_raw.abs() - 0.55
+    if density <= 0.0 {
+        return .None
+    }
+    let rng = factories[vein.factory_idx.to_u64()].at(ctx.block_x, by, ctx.block_z)
+    if rng.next_float().to_f64() > density {
+        return .None
+    }
+    if rng.next_float() < 0.35f32 {
+        if rng.next_float() < vein.raw_ore_chance {
+            .Some(vein.raw_ore_block)
+        } else {
+            .Some(vein.ore_block)
+        }
+    } else {
+        .Some(vein.filler_block)
+    }
+}
+
+/// Fast zero-allocation evaluator using precomputed `ctx.is_steep` (avoids copying
+/// 1 KB `world_surface_wg: [i32; 256]` per block).
+pub fn CompiledSurfaceRule.try_apply_ctx(
+    rule: CompiledSurfaceRule,
+    mut ctx: SurfaceEvalContext,
+    sys: SurfaceSystem264,
+    chunk: xb_world_core.ChunkColumn,
+) -> Option<u32> {
+    let nops = rule.ops.len()
+    let pc = rule.start_pc.to_u64()
+    while pc < nops {
+        match rule.ops[pc] {
+            .Test { cond_idx, .. } => {
+                let ok = sc_eval_cond_fast(
+                    rule.conds.view_of(),
+                    rule.random_factories.view_of(),
+                    cond_idx,
+                    mut ctx,
+                    sys,
+                    chunk,
+                )
+                pc = if ok { rule.next_true[pc].to_u64() } else { rule.next_false[pc].to_u64() }
+            },
+            .Block(state) => {
+                return .Some(state)
+            },
+            .Bandlands => {
+                return .Some(sys.get_band(ctx.block_x, ctx.block_y, ctx.block_z))
+            },
+            .OreVein(vidx) => {
+                if !rule.skip_ore_vein_ops {
+                    let hit = eval_ore_vein(
+                        rule.ore_veins[vidx.to_u64()],
+                        rule.random_factories.view_of(),
+                        ctx,
+                        sys,
+                    )
+                    if hit is .Some(st) {
+                        return .Some(st)
+                    }
+                }
+                pc = rule.next_true[pc].to_u64()
+            },
+        }
+    }
+    .None
+}
+
+/// Evaluates the compiled surface rule program at `ctx`'s current `(x, y, z)`.
+/// Strictly zero heap allocations.
+pub fn CompiledSurfaceRule.try_apply(
+    rule: CompiledSurfaceRule,
+    mut ctx: SurfaceEvalContext,
+    sys: SurfaceSystem264,
+    chunk: xb_world_core.ChunkColumn,
+    world_surface_wg: [i32; 256],
+) -> Option<u32> {
+    ctx.is_steep = sc_column_is_steep(world_surface_wg, ctx.local_x, ctx.local_z)
+    rule.try_apply_ctx(mut ctx, sys, chunk)
+}

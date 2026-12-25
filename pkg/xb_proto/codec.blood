@@ -1,0 +1,828 @@
+/// Wire primitives, UUIDv3, TextComponent helpers, and zero-copy PacketReader/PacketWriter
+/// for Minecraft: Java Edition 26.4 (protocol 778).
+namespace xb_proto
+
+pub const DEFAULT_MAX_STRING_UNITS: u64 = 32767
+pub const MAX_UTF8_BYTES_PER_UNIT: u64 = 3
+
+@derive(Eq, Show)
+pub enum ProtoError {
+    UnexpectedEof
+    VarIntTooLong
+    StringTooLong
+    InvalidUtf8
+    InvalidPacketId(i32)
+    PacketTooLarge
+    DecompressError
+    InvalidForwarding
+    Nbt(xb_nbt.NbtError)
+    InvalidData(str)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Uuid {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+pub fn Uuid.new(hi: u64, lo: u64) -> Uuid {
+    Uuid { hi, lo }
+}
+
+pub fn Uuid.nil() -> Uuid {
+    Uuid { hi: 0, lo: 0 }
+}
+
+pub fn Uuid.from_bytes(bytes: [u8]) -> Uuid fails { ProtoError } {
+    if bytes.len() < 16 {
+        fail .UnexpectedEof
+    }
+    let hi = read_u64_be_raw(bytes, 0)
+    let lo = read_u64_be_raw(bytes, 8)
+    Uuid { hi, lo }
+}
+
+pub fn Uuid.to_bytes(u: Uuid) -> [u8; 16] {
+    [
+        ((u.hi >> 56) & 0xFF).to_u8(),
+        ((u.hi >> 48) & 0xFF).to_u8(),
+        ((u.hi >> 40) & 0xFF).to_u8(),
+        ((u.hi >> 32) & 0xFF).to_u8(),
+        ((u.hi >> 24) & 0xFF).to_u8(),
+        ((u.hi >> 16) & 0xFF).to_u8(),
+        ((u.hi >> 8) & 0xFF).to_u8(),
+        (u.hi & 0xFF).to_u8(),
+        ((u.lo >> 56) & 0xFF).to_u8(),
+        ((u.lo >> 48) & 0xFF).to_u8(),
+        ((u.lo >> 40) & 0xFF).to_u8(),
+        ((u.lo >> 32) & 0xFF).to_u8(),
+        ((u.lo >> 24) & 0xFF).to_u8(),
+        ((u.lo >> 16) & 0xFF).to_u8(),
+        ((u.lo >> 8) & 0xFF).to_u8(),
+        (u.lo & 0xFF).to_u8(),
+    ]
+}
+
+priv fn hex_digit(n: u64) -> u8 {
+    let d = (n & 0xF).to_u8()
+    if d < 10u8 {
+        48u8 + d
+    } else {
+        97u8 + (d - 10u8)
+    }
+}
+
+priv fn push_hex_u64(v: u64, digits: u64, mut out: std.bytes.Bytes) {
+    loop (i: u64 = 0) {
+        if i >= digits { break }
+        let shift = (digits - 1 - i) * 4
+        out.push_byte(hex_digit(v >> shift))
+        continue(i + 1)
+    }
+}
+
+pub fn Uuid.to_dashed_str(u: Uuid) -> str {
+    let out = std.bytes.Bytes.with_capacity(36)
+    push_hex_u64(u.hi >> 32, 8, mut out)
+    out.push_byte('-')
+    push_hex_u64(u.hi >> 16, 4, mut out)
+    out.push_byte('-')
+    push_hex_u64(u.hi, 4, mut out)
+    out.push_byte('-')
+    push_hex_u64(u.lo >> 48, 4, mut out)
+    out.push_byte('-')
+    push_hex_u64(u.lo, 12, mut out)
+    out.into_str_lossy()
+}
+
+/// Exact Minecraft offline player UUIDv3: MD5("OfflinePlayer:" + name),
+/// with version bits set to 3 and RFC 4122 variant bits set to 10xx.
+pub fn Uuid.offline_player(name: str) -> Uuid {
+    let src = std.bytes.Bytes.with_capacity(14 + name.len())
+    src.push_str("OfflinePlayer:")
+    src.push_str(name)
+    let digest = xb_rng.md5_bytes(src.view_of())
+    let d6 = (digest[6] & 0x0F) | 0x30
+    let d8 = (digest[8] & 0x3F) | 0x80
+    let hi = (digest[0].to_u64() << 56)
+        | (digest[1].to_u64() << 48)
+        | (digest[2].to_u64() << 40)
+        | (digest[3].to_u64() << 32)
+        | (digest[4].to_u64() << 24)
+        | (digest[5].to_u64() << 16)
+        | (d6.to_u64() << 8)
+        | digest[7].to_u64()
+    let lo = (d8.to_u64() << 56)
+        | (digest[9].to_u64() << 48)
+        | (digest[10].to_u64() << 40)
+        | (digest[11].to_u64() << 32)
+        | (digest[12].to_u64() << 24)
+        | (digest[13].to_u64() << 16)
+        | (digest[14].to_u64() << 8)
+        | digest[15].to_u64()
+    Uuid { hi, lo }
+}
+
+// ---- Big-endian raw helpers ----
+
+priv fn read_u16_be_raw(buf: [u8], at: u64) -> u16 {
+    (buf[at].to_u16() << 8) | buf[at + 1].to_u16()
+}
+
+priv fn read_u32_be_raw(buf: [u8], at: u64) -> u32 {
+    (buf[at].to_u32() << 24)
+        | (buf[at + 1].to_u32() << 16)
+        | (buf[at + 2].to_u32() << 8)
+        | buf[at + 3].to_u32()
+}
+
+priv fn read_u64_be_raw(buf: [u8], at: u64) -> u64 {
+    (buf[at].to_u64() << 56)
+        | (buf[at + 1].to_u64() << 48)
+        | (buf[at + 2].to_u64() << 40)
+        | (buf[at + 3].to_u64() << 32)
+        | (buf[at + 4].to_u64() << 24)
+        | (buf[at + 5].to_u64() << 16)
+        | (buf[at + 6].to_u64() << 8)
+        | buf[at + 7].to_u64()
+}
+
+/// Counts exact UTF-16 code units in a valid UTF-8 string.
+pub fn utf16_unit_count(s: str) -> u64 {
+    let units: u64 = 0
+    for c in s.chars() {
+        if c > 0xFFFF {
+            units += 2
+        } else {
+            units += 1
+        }
+    }
+    units
+}
+
+/// Returns the encoded byte length of a Minecraft VarInt (`i32`, 1..=5 bytes).
+pub fn varint_size(v: i32) -> u64 {
+    let u = v.cast_unsigned()
+    if (u & 0xFFFF_FF80) == 0 { return 1 }
+    if (u & 0xFFFF_C000) == 0 { return 2 }
+    if (u & 0xFFE0_0000) == 0 { return 3 }
+    if (u & 0xF000_0000) == 0 { return 4 }
+    5
+}
+
+/// Returns the encoded byte length of a Minecraft VarLong (`i64`, 1..=10 bytes).
+pub fn varlong_size(v: i64) -> u64 {
+    let u = v.cast_unsigned()
+    loop (n: u64 = 1, cur: u64 = u >> 7) {
+        if cur == 0 { break n }
+        if n >= 9 { break 10 }
+        continue(n + 1, cur >> 7)
+    }
+}
+
+/// Packs degrees into a single signed angle byte (`floor(deg * 256 / 360)`).
+pub fn pack_angle_byte(deg: f32) -> u8 {
+    let scaled = std.f32.floor(deg * 256.0 / 360.0)
+    (scaled.to_i32() & 0xFF).to_u8()
+}
+
+/// Unpacks a single angle byte back to degrees.
+pub fn unpack_angle_byte(b: u8) -> f32 {
+    u8_to_i8(b).to_f32() * 360.0 / 256.0
+}
+
+priv fn u8_to_i8(b: u8) -> i8 {
+    if b >= 128u8 {
+        (b.to_i32() - 256).to_i8()
+    } else {
+        b.to_i8()
+    }
+}
+
+priv fn i8_to_u8(v: i8) -> u8 {
+    (v.to_i32() & 0xFF).to_u8()
+}
+
+priv fn u16_to_i16(u: u16) -> i16 {
+    if u >= 32768u16 {
+        (u.to_i32() - 65536).to_i16()
+    } else {
+        u.to_i16()
+    }
+}
+
+priv fn i16_to_u16(v: i16) -> u16 {
+    (v.to_i32() & 0xFFFF).to_u16()
+}
+
+// ---- TextComponent helper ----
+
+@derive(Eq, Show)
+pub struct TextComponent {
+    pub text: str,
+    pub color: Option<str>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub extra: Vec<TextComponent>,
+    pub translate: Option<str>,
+    pub translate_with: Vec<TextComponent>,
+}
+
+pub fn TextComponent.plain(text: str) -> TextComponent {
+    TextComponent {
+        text: text.clone(),
+        color: .None,
+        bold: .None,
+        italic: .None,
+        extra: [],
+        translate: .None,
+        translate_with: [],
+    }
+}
+
+pub fn TextComponent.colored(text: str, color: str) -> TextComponent {
+    TextComponent {
+        text: text.clone(),
+        color: .Some(color.clone()),
+        bold: .None,
+        italic: .None,
+        extra: [],
+        translate: .None,
+        translate_with: [],
+    }
+}
+
+pub fn TextComponent.styled(
+    text: str,
+    color: Option<str>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+) -> TextComponent {
+    let col: Option<str> = match color {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    TextComponent {
+        text: text.clone(),
+        color: col,
+        bold,
+        italic,
+        extra: [],
+        translate: .None,
+        translate_with: [],
+    }
+}
+
+pub fn TextComponent.translatable(key: str, args: Vec<TextComponent>) -> TextComponent {
+    TextComponent {
+        text: "",
+        color: .None,
+        bold: .None,
+        italic: .None,
+        extra: [],
+        translate: .Some(key.clone()),
+        translate_with: args.clone(),
+    }
+}
+
+pub fn TextComponent.is_plain(c: TextComponent) -> bool {
+    c.translate.is_none() && c.translate_with.is_empty()
+        && c.color.is_none() && c.bold.is_none() && c.italic.is_none() && c.extra.is_empty()
+}
+
+/// Converts a `TextComponent` into an MC 26.4 `ComponentSerialization` NBT tag.
+/// Plain unstyled components without siblings collapse to `NbtTag.String`.
+pub fn TextComponent.to_nbt_tag(c: TextComponent) -> xb_nbt.NbtTag {
+    if c.is_plain() {
+        return .String(c.text.clone())
+    }
+    let comp = xb_nbt.NbtCompound.new()
+    if c.translate is .Some(key) {
+        comp.put_str("translate", key.clone())
+        if !c.translate_with.is_empty() {
+            let args = xb_nbt.NbtList.with_capacity(c.translate_with.len())
+            for i in 0..c.translate_with.len() {
+                args.push(c.translate_with[i].to_nbt_tag())
+            }
+            comp.put_list("with", move args)
+        }
+    } else {
+        comp.put_str("text", c.text.clone())
+    }
+    if c.color is .Some(col) {
+        comp.put_str("color", col.clone())
+    }
+    if c.bold is .Some(b) {
+        comp.put_bool("bold", b)
+    }
+    if c.italic is .Some(it) {
+        comp.put_bool("italic", it)
+    }
+    if !c.extra.is_empty() {
+        let extras = xb_nbt.NbtList.with_capacity(c.extra.len())
+        for i in 0..c.extra.len() {
+            extras.push(c.extra[i].to_nbt_tag())
+        }
+        comp.put_list("extra", move extras)
+    }
+    .Compound(move comp)
+}
+
+/// Appends a JSON-escaped quoted string to `out`.
+pub fn push_json_str(s: str, mut out: std.bytes.Bytes) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+/// Encodes a `TextComponent` into JSON text into `out`.
+pub fn TextComponent.write_json(c: TextComponent, mut out: std.bytes.Bytes) {
+    if c.is_plain() {
+        push_json_str(c.text, mut out)
+        return
+    }
+    if c.translate is .Some(key) {
+        out.push_str("{\"translate\":")
+        push_json_str(key.clone(), mut out)
+        if !c.translate_with.is_empty() {
+            out.push_str(",\"with\":[")
+            for i in 0..c.translate_with.len() {
+                if i > 0 { out.push_byte(',') }
+                c.translate_with[i].write_json(mut out)
+            }
+            out.push_byte(']')
+        }
+    } else {
+        out.push_str("{\"text\":")
+        push_json_str(c.text, mut out)
+    }
+    if c.color is .Some(col) {
+        out.push_str(",\"color\":")
+        push_json_str(col, mut out)
+    }
+    if c.bold is .Some(b) {
+        out.push_str(if b { ",\"bold\":true" } else { ",\"bold\":false" })
+    }
+    if c.italic is .Some(it) {
+        out.push_str(if it { ",\"italic\":true" } else { ",\"italic\":false" })
+    }
+    if !c.extra.is_empty() {
+        out.push_str(",\"extra\":[")
+        for i in 0..c.extra.len() {
+            if i > 0 { out.push_byte(',') }
+            c.extra[i].write_json(mut out)
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+}
+
+/// Encodes a `TextComponent` as a JSON string (for `LoginDisconnect` / status descriptions).
+pub fn TextComponent.to_json(c: TextComponent) -> str {
+    let out = std.bytes.Bytes.new()
+    c.write_json(mut out)
+    out.into_str_lossy()
+}
+
+/// Builds a standard MC 26.4 server-list ping `StatusResponse` JSON string.
+pub fn status_response_json(
+    version_name: str,
+    protocol: i32,
+    max_players: i32,
+    online_players: i32,
+    description: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(128 + version_name.len() + description.len())
+    out.push_str("{\"version\":{\"name\":")
+    push_json_str(version_name, mut out)
+    out.push_str(",\"protocol\":")
+    out.push_i64(protocol.to_i64())
+    out.push_str("},\"players\":{\"max\":")
+    out.push_i64(max_players.to_i64())
+    out.push_str(",\"online\":")
+    out.push_i64(online_players.to_i64())
+    out.push_str("},\"description\":{\"text\":")
+    push_json_str(description, mut out)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Builds a `StatusResponse` JSON string with a styled `TextComponent` description.
+pub fn status_response_json_component(
+    version_name: str,
+    protocol: i32,
+    max_players: i32,
+    online_players: i32,
+    description: TextComponent,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(128 + version_name.len())
+    out.push_str("{\"version\":{\"name\":")
+    push_json_str(version_name, mut out)
+    out.push_str(",\"protocol\":")
+    out.push_i64(protocol.to_i64())
+    out.push_str("},\"players\":{\"max\":")
+    out.push_i64(max_players.to_i64())
+    out.push_str(",\"online\":")
+    out.push_i64(online_players.to_i64())
+    out.push_str("},\"description\":")
+    description.write_json(mut out)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+// ---- PacketReader (zero-copy cursor over [u8]) ----
+
+@derive(Copy)
+pub struct PacketReader {
+    priv data: [u8],
+    priv pos: u64,
+}
+
+pub fn PacketReader.new(data: [u8]) -> PacketReader {
+    PacketReader { data, pos: 0 }
+}
+
+pub fn PacketReader.from_slice(data: [u8], start: u64, len: u64) -> PacketReader fails { ProtoError } {
+    if start > data.len() || len > data.len() - start {
+        fail .UnexpectedEof
+    }
+    PacketReader { data: data[start..(start + len)], pos: 0 }
+}
+
+pub fn PacketReader.position(r: PacketReader) -> u64 { r.pos }
+pub fn PacketReader.remaining(r: PacketReader) -> u64 { r.data.len() - r.pos }
+pub fn PacketReader.is_empty(r: PacketReader) -> bool { r.pos >= r.data.len() }
+
+/// Copies the reader's underlying bytes in `start..end` into a fresh `Vec`.
+pub fn PacketReader.slice_between(r: PacketReader, start: u64, end: u64) -> Vec<u8> {
+    let hi = if end > r.data.len() { r.data.len() } else { end }
+    let lo = if start > hi { hi } else { start }
+    let out: Vec<u8> = Vec.with_capacity(hi - lo)
+    let i: u64 = lo
+    while i < hi {
+        out.push(r.data[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn PacketReader.need(r: PacketReader, n: u64) fails { ProtoError } {
+    if n > r.data.len() - r.pos {
+        fail .UnexpectedEof
+    }
+}
+
+pub fn PacketReader.read_u8(mut r: PacketReader) -> u8 fails { ProtoError } {
+    r.need(1)?
+    let v = r.data[r.pos]
+    r.pos += 1
+    v
+}
+
+pub fn PacketReader.read_i8(mut r: PacketReader) -> i8 fails { ProtoError } {
+    u8_to_i8(r.read_u8()?)
+}
+
+pub fn PacketReader.read_bool(mut r: PacketReader) -> bool fails { ProtoError } {
+    r.read_u8()? != 0
+}
+
+pub fn PacketReader.read_u16_be(mut r: PacketReader) -> u16 fails { ProtoError } {
+    r.need(2)?
+    let v = read_u16_be_raw(r.data, r.pos)
+    r.pos += 2
+    v
+}
+
+pub fn PacketReader.read_i16_be(mut r: PacketReader) -> i16 fails { ProtoError } {
+    u16_to_i16(r.read_u16_be()?)
+}
+
+pub fn PacketReader.read_u32_be(mut r: PacketReader) -> u32 fails { ProtoError } {
+    r.need(4)?
+    let v = read_u32_be_raw(r.data, r.pos)
+    r.pos += 4
+    v
+}
+
+pub fn PacketReader.read_i32_be(mut r: PacketReader) -> i32 fails { ProtoError } {
+    r.read_u32_be()?.cast_signed()
+}
+
+pub fn PacketReader.read_u64_be(mut r: PacketReader) -> u64 fails { ProtoError } {
+    r.need(8)?
+    let v = read_u64_be_raw(r.data, r.pos)
+    r.pos += 8
+    v
+}
+
+pub fn PacketReader.read_i64_be(mut r: PacketReader) -> i64 fails { ProtoError } {
+    r.read_u64_be()?.cast_signed()
+}
+
+pub fn PacketReader.read_f32_be(mut r: PacketReader) -> f32 fails { ProtoError } {
+    std.f32.from_bits(r.read_u32_be()?)
+}
+
+pub fn PacketReader.read_f64_be(mut r: PacketReader) -> f64 fails { ProtoError } {
+    std.f64.from_bits(r.read_u64_be()?)
+}
+
+pub fn PacketReader.read_varint(mut r: PacketReader) -> i32 fails { ProtoError } {
+    let dec = xb_compat.decode_varint(r.data, r.pos) catch {
+        xb_compat.VarIntError.Incomplete => { fail .UnexpectedEof },
+        xb_compat.VarIntError.TooLong => { fail .VarIntTooLong },
+    }
+    r.pos = dec.next
+    dec.value.cast_signed()
+}
+
+pub fn PacketReader.read_varlong(mut r: PacketReader) -> i64 fails { ProtoError } {
+    loop (i: u64 = 0, shift: u64 = 0, acc: u64 = 0) {
+        if i >= 10 {
+            fail .VarIntTooLong
+        }
+        let pos = r.pos + i
+        if pos >= r.data.len() {
+            fail .UnexpectedEof
+        }
+        let b = r.data[pos]
+        if i == 9 && (b & 0x80) != 0 {
+            fail .VarIntTooLong
+        }
+        let next_acc = acc | ((b & 0x7F).to_u64() << shift)
+        if (b & 0x80) == 0 {
+            r.pos = pos + 1
+            break next_acc.cast_signed()
+        }
+        continue(i + 1, shift + 7, next_acc)
+    }
+}
+
+pub fn PacketReader.read_uuid(mut r: PacketReader) -> Uuid fails { ProtoError } {
+    let hi = r.read_u64_be()?
+    let lo = r.read_u64_be()?
+    Uuid { hi, lo }
+}
+
+pub fn PacketReader.read_bytes(mut r: PacketReader, n: u64) -> [u8] fails { ProtoError } {
+    r.need(n)?
+    let start = r.pos
+    r.pos += n
+    r.data[start..(start + n)]
+}
+
+pub fn PacketReader.read_remaining(mut r: PacketReader) -> [u8] {
+    let start = r.pos
+    r.pos = r.data.len()
+    r.data[start..r.data.len()]
+}
+
+pub fn PacketReader.read_byte_array(mut r: PacketReader, max_len: u64) -> [u8] fails { ProtoError } {
+    let n = r.read_varint()?
+    if n < 0 {
+        fail .InvalidData("negative byte array length")
+    }
+    let len = n.to_u64()
+    if len > max_len {
+        fail .PacketTooLarge
+    }
+    r.read_bytes(len)?
+}
+
+/// Reads a Minecraft UTF-8 string enforcing `max_utf16_units` (both the `3 * max` byte cap
+/// and exact UTF-16 code-unit count) plus strict UTF-8 validation.
+pub fn PacketReader.read_str(mut r: PacketReader, max_utf16_units: u64) -> str fails { ProtoError } {
+    let raw_len = r.read_varint()?
+    if raw_len < 0 {
+        fail .InvalidData("negative string length")
+    }
+    let byte_len = raw_len.to_u64()
+    let max_bytes = max_utf16_units.saturating_mul(MAX_UTF8_BYTES_PER_UNIT)
+    if byte_len > max_bytes {
+        fail .StringTooLong
+    }
+    let slice = r.read_bytes(byte_len)?
+    let s = std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => { fail .InvalidUtf8 },
+    }
+    if byte_len > max_utf16_units {
+        if utf16_unit_count(s) > max_utf16_units {
+            fail .StringTooLong
+        }
+    }
+    s
+}
+
+pub fn PacketReader.read_position(mut r: PacketReader) -> xb_math.BlockPos fails { ProtoError } {
+    xb_math.BlockPos.unpack_long(r.read_i64_be()?)
+}
+
+pub fn PacketReader.read_section_pos(mut r: PacketReader) -> xb_math.SectionPos fails { ProtoError } {
+    xb_math.SectionPos.unpack_long(r.read_i64_be()?)
+}
+
+pub fn PacketReader.read_chunk_pos(mut r: PacketReader) -> xb_math.ChunkPos fails { ProtoError } {
+    xb_math.ChunkPos.unpack_long(r.read_i64_be()?)
+}
+
+pub fn PacketReader.read_nbt_network(mut r: PacketReader) -> xb_nbt.NbtCompound fails { ProtoError } {
+    let acc = xb_nbt.Accounter.default_quota()
+    let (comp, next) = xb_nbt.decode_network_with(r.data, r.pos, mut acc) catch {
+        err => { fail .Nbt(err) },
+    }
+    r.pos = next
+    move comp
+}
+
+pub fn PacketReader.read_nbt_network_tag(mut r: PacketReader) -> xb_nbt.NbtTag fails { ProtoError } {
+    let acc = xb_nbt.Accounter.default_quota()
+    let (tag, next) = xb_nbt.decode_network_tag(r.data, r.pos, mut acc) catch {
+        err => { fail .Nbt(err) },
+    }
+    r.pos = next
+    move tag
+}
+
+/// Reads an MC 26.3+ `ByteBufCodecs.BIT_SET`: VarInt byte count followed by little-endian bytes.
+pub fn PacketReader.read_bitset(mut r: PacketReader) -> Vec<u8> fails { ProtoError } {
+    let slice = r.read_byte_array(r.remaining())?
+    let out: Vec<u8> = Vec.with_capacity(slice.len())
+    for i in 0..slice.len() {
+        out.push(slice[i])
+    }
+    out
+}
+
+/// Reads a fixed-size BitSet (`ceil(bits / 8)` raw bytes).
+pub fn PacketReader.read_fixed_bitset(mut r: PacketReader, bits: u64) -> Vec<u8> fails { ProtoError } {
+    let n = (bits + 7) / 8
+    let slice = r.read_bytes(n)?
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(slice[i])
+    }
+    out
+}
+
+/// Reads a VarInt-prefixed list of i32 values (e.g. `RemoveEntities`).
+pub fn PacketReader.read_varint_array(mut r: PacketReader, max_count: u64) -> Vec<i32> fails { ProtoError } {
+    let n = r.read_varint()?
+    if n < 0 {
+        fail .InvalidData("negative array length")
+    }
+    let count = n.to_u64()
+    if count > max_count || count > r.remaining() {
+        fail .PacketTooLarge
+    }
+    let out: Vec<i32> = Vec.with_capacity(count)
+    for _ in 0..count {
+        out.push(r.read_varint()?)
+    }
+    out
+}
+
+// ---- PacketWriter (wraps std.bytes.Bytes) ----
+
+pub struct PacketWriter {
+    pub buf: std.bytes.Bytes,
+}
+
+pub fn PacketWriter.new() -> PacketWriter {
+    PacketWriter { buf: std.bytes.Bytes.new() }
+}
+
+pub fn PacketWriter.with_capacity(cap: u64) -> PacketWriter {
+    PacketWriter { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+pub fn PacketWriter.clear(mut w: PacketWriter) { w.buf.clear() }
+pub fn PacketWriter.len(w: PacketWriter) -> u64 { w.buf.len() }
+pub fn PacketWriter.is_empty(w: PacketWriter) -> bool { w.buf.is_empty() }
+pub fn PacketWriter.view_of(w: PacketWriter) -> [u8] { w.buf.view_of() }
+pub fn PacketWriter.into_vec(move w: PacketWriter) -> Vec<u8> { std.bytes.Bytes.into_vec(move w.buf) }
+pub fn PacketWriter.into_bytes(move w: PacketWriter) -> std.bytes.Bytes { move w.buf }
+
+pub fn PacketWriter.write_u8(mut w: PacketWriter, v: u8) { w.buf.push_byte(v) }
+pub fn PacketWriter.write_i8(mut w: PacketWriter, v: i8) { w.buf.push_byte(i8_to_u8(v)) }
+pub fn PacketWriter.write_bool(mut w: PacketWriter, v: bool) { w.buf.push_byte(if v { 1 } else { 0 }) }
+pub fn PacketWriter.write_u16_be(mut w: PacketWriter, v: u16) { w.buf.push_u16_be(v) }
+pub fn PacketWriter.write_i16_be(mut w: PacketWriter, v: i16) { w.buf.push_u16_be(i16_to_u16(v)) }
+pub fn PacketWriter.write_u32_be(mut w: PacketWriter, v: u32) { w.buf.push_u32_be(v) }
+pub fn PacketWriter.write_i32_be(mut w: PacketWriter, v: i32) { w.buf.push_u32_be(v.cast_unsigned()) }
+pub fn PacketWriter.write_u64_be(mut w: PacketWriter, v: u64) { w.buf.push_u64_be(v) }
+pub fn PacketWriter.write_i64_be(mut w: PacketWriter, v: i64) { w.buf.push_u64_be(v.cast_unsigned()) }
+pub fn PacketWriter.write_f32_be(mut w: PacketWriter, v: f32) { w.buf.push_u32_be(std.f32.to_bits(v)) }
+pub fn PacketWriter.write_f64_be(mut w: PacketWriter, v: f64) { w.buf.push_u64_be(std.f64.to_bits(v)) }
+
+pub fn PacketWriter.write_varint(mut w: PacketWriter, v: i32) {
+    xb_compat.encode_varint(v.cast_unsigned(), mut w.buf)
+}
+
+pub fn PacketWriter.write_varlong(mut w: PacketWriter, v: i64) {
+    loop (u: u64 = v.cast_unsigned()) {
+        let low = (u & 0x7F).to_u8()
+        let rest = u >> 7
+        if rest == 0 {
+            w.buf.push_byte(low)
+            break
+        }
+        w.buf.push_byte(low | 0x80)
+        continue(rest)
+    }
+}
+
+pub fn PacketWriter.write_uuid(mut w: PacketWriter, u: Uuid) {
+    w.buf.push_u64_be(u.hi)
+    w.buf.push_u64_be(u.lo)
+}
+
+pub fn PacketWriter.write_bytes(mut w: PacketWriter, xs: [u8]) {
+    w.buf.push_bytes(xs)
+}
+
+pub fn PacketWriter.write_byte_array(mut w: PacketWriter, xs: [u8]) {
+    w.write_varint(xs.len().to_i32())
+    w.buf.push_bytes(xs)
+}
+
+pub fn PacketWriter.write_str(mut w: PacketWriter, s: str) {
+    w.write_varint(s.len().to_i32())
+    w.buf.push_str(s)
+}
+
+/// Writes a UTF-8 string after verifying it fits within `max_utf16_units`.
+pub fn PacketWriter.write_str_checked(mut w: PacketWriter, s: str, max_utf16_units: u64) fails { ProtoError } {
+    if s.len() > max_utf16_units.saturating_mul(MAX_UTF8_BYTES_PER_UNIT) {
+        fail .StringTooLong
+    }
+    if s.len() > max_utf16_units {
+        if utf16_unit_count(s) > max_utf16_units {
+            fail .StringTooLong
+        }
+    }
+    w.write_varint(s.len().to_i32())
+    w.buf.push_str(s)
+}
+
+pub fn PacketWriter.write_position(mut w: PacketWriter, p: xb_math.BlockPos) {
+    w.write_i64_be(p.pack_long())
+}
+
+pub fn PacketWriter.write_section_pos(mut w: PacketWriter, s: xb_math.SectionPos) {
+    w.write_i64_be(s.pack_long())
+}
+
+pub fn PacketWriter.write_chunk_pos(mut w: PacketWriter, c: xb_math.ChunkPos) {
+    w.write_i64_be(c.pack_long())
+}
+
+pub fn PacketWriter.write_nbt_network(mut w: PacketWriter, root: xb_nbt.NbtCompound) fails { ProtoError } {
+    xb_nbt.encode_network(root, mut w.buf) catch {
+        err => { fail .Nbt(err) },
+    }
+}
+
+pub fn PacketWriter.write_nbt_network_tag(mut w: PacketWriter, tag: xb_nbt.NbtTag) fails { ProtoError } {
+    xb_nbt.encode_network_tag(tag, mut w.buf) catch {
+        err => { fail .Nbt(err) },
+    }
+}
+
+pub fn PacketWriter.write_text_component(mut w: PacketWriter, c: TextComponent) fails { ProtoError } {
+    let tag = c.to_nbt_tag()
+    w.write_nbt_network_tag(tag)?
+}
+
+pub fn PacketWriter.write_angle_byte(mut w: PacketWriter, deg: f32) {
+    w.buf.push_byte(pack_angle_byte(deg))
+}
+
+/// Writes an MC 26.3+ `ByteBufCodecs.BIT_SET`: VarInt byte count + LE bytes (trailing zeros trimmed).
+pub fn PacketWriter.write_bitset(mut w: PacketWriter, bytes: [u8]) {
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == 0 {
+        end -= 1
+    }
+    w.write_varint(end.to_i32())
+    if end > 0 {
+        w.buf.push_bytes(bytes[0..end])
+    }
+}
+
+pub fn PacketWriter.write_fixed_bitset(mut w: PacketWriter, bytes: [u8], bits: u64) {
+    let needed = (bits + 7) / 8
+    let copy_len = if bytes.len() < needed { bytes.len() } else { needed }
+    if copy_len > 0 {
+        w.buf.push_bytes(bytes[0..copy_len])
+    }
+    for _ in copy_len..needed {
+        w.buf.push_byte(0)
+    }
+}
+
+pub fn PacketWriter.write_varint_array(mut w: PacketWriter, vals: [i32]) {
+    w.write_varint(vals.len().to_i32())
+    for i in 0..vals.len() {
+        w.write_varint(vals[i])
+    }
+}

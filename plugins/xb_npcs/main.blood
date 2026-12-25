@@ -1,0 +1,572 @@
+/// Tier-B live-reloadable click-command NPC plugin for XBeichen (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// Provides `/npc` management commands, floating `text_display` nameplates,
+/// amortized 5-tick look-at tracking, per-player click cooldowns, permission gates,
+/// click actions (`[message]`, `[console]`, `[player]`, `[teleport]`),
+/// host KV persistence, and zero-orphan despawn on unload/reload.
+namespace xb_npcs
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn reply(mut ctx: xb_api.HotPluginContext, msg: str) -> i32 {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    ctx.reply_text = xb_api.own_str(msg)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn require_op(mut ctx: xb_api.HotPluginContext) -> bool {
+    if ctx.actor_op_level < 2u8 {
+        let _ = reply(mut ctx, "[npc] Permission denied (requires op level 2+).")
+        return false
+    }
+    true
+}
+
+priv fn split_command(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("/") {
+        let rest: view str = trimmed[1..trimmed.len()]
+        rest.trim()
+    } else {
+        trimmed
+    }
+    if body.is_empty() {
+        return ("", "")
+    }
+    try {
+        let idx = body.find(" ")?
+        let head: view str = body[0..idx]
+        let tail: view str = body[idx..body.len()]
+        (to_ascii_lower(head), tail.trim())
+    } catch {
+        NotFound { .. } => (to_ascii_lower(body), ""),
+    }
+}
+
+priv fn handle_npc_create(mut ctx: xb_api.HotPluginContext, args: [str]) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    if args.len() < 2u64 {
+        return reply(mut ctx, "[npc] Usage: /npc create <name> [type]")
+    }
+    let name = match normalize_npc_name(args[1]) {
+        .Ok(n) => n,
+        .Err(err) => return reply(mut ctx, "[npc] $err"),
+    }
+    if get_npc(ctx, name) is .Some(_) {
+        return reply(mut ctx, "[npc] NPC '$name' already exists.")
+    }
+    let entity_type = if args.len() >= 3u64 {
+        match normalize_entity_type(args[2]) {
+            .Ok(t) => t,
+            .Err(err) => return reply(mut ctx, "[npc] $err"),
+        }
+    } else {
+        DEFAULT_ENTITY_TYPE
+    }
+    let npc = make_default_npc(name, entity_type, ctx.world_name, ctx.pos_x, ctx.pos_y, ctx.pos_z)
+    store_npc(mut ctx, npc, true)
+    spawn_npc_entities(mut ctx, npc)
+    reply(mut ctx, "[npc] Created NPC '${npc.name}' (${npc.entity_type}) at ${npc.world} (${fmt_f64_2(npc.x)}, ${fmt_f64_2(npc.y)}, ${fmt_f64_2(npc.z)}).")
+}
+
+priv fn handle_npc_remove(mut ctx: xb_api.HotPluginContext, args: [str]) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    if args.len() < 2u64 {
+        return reply(mut ctx, "[npc] Usage: /npc remove <name>")
+    }
+    let .Some(npc) = get_npc(ctx, args[1]) else {
+        return reply(mut ctx, "[npc] Unknown NPC '${args[1]}'.")
+    }
+    remove_npc_entities(mut ctx, npc.name)
+    delete_npc_state(mut ctx, npc.name)
+    reply(mut ctx, "[npc] Removed NPC '${npc.name}'.")
+}
+
+priv fn handle_npc_info(mut ctx: xb_api.HotPluginContext, args: [str]) -> i32 {
+    if args.len() < 2u64 {
+        return reply(mut ctx, "[npc] Usage: /npc info <name>")
+    }
+    let .Some(npc) = get_npc(ctx, args[1]) else {
+        return reply(mut ctx, "[npc] Unknown NPC '${args[1]}'.")
+    }
+    reply(mut ctx, format_npc_info(npc))
+}
+
+priv fn handle_npc_movehere(mut ctx: xb_api.HotPluginContext, args: [str]) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    if args.len() < 2u64 {
+        return reply(mut ctx, "[npc] Usage: /npc movehere <name>")
+    }
+    let .Some(npc) = get_npc(ctx, args[1]) else {
+        return reply(mut ctx, "[npc] Unknown NPC '${args[1]}'.")
+    }
+    let eff_world = if ctx.world_name.trim().is_empty() { "world" } else { sanitize_line(ctx.world_name.trim()) }
+    let world_changed = npc.world != eff_world
+    npc.world = eff_world
+    npc.x = ctx.pos_x
+    npc.y = ctx.pos_y
+    npc.z = ctx.pos_z
+    store_npc(mut ctx, npc, true)
+    if world_changed {
+        remove_npc_entities(mut ctx, npc.name)
+        spawn_npc_entities(mut ctx, npc)
+    } else {
+        update_npc_body(mut ctx, npc)
+        update_npc_label(mut ctx, npc)
+    }
+    reply(mut ctx, "[npc] Moved NPC '${npc.name}' to ${npc.world} (${fmt_f64_2(npc.x)}, ${fmt_f64_2(npc.y)}, ${fmt_f64_2(npc.z)}).")
+}
+
+priv fn handle_npc_tp(mut ctx: xb_api.HotPluginContext, args: [str]) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    if args.len() < 2u64 {
+        return reply(mut ctx, "[npc] Usage: /npc tp <name>")
+    }
+    let .Some(npc) = get_npc(ctx, args[1]) else {
+        return reply(mut ctx, "[npc] Unknown NPC '${args[1]}'.")
+    }
+    ctx.emit_teleport_world(ctx.actor_id, npc.world, npc.x, npc.y, npc.z, npc.yaw.to_f32(), npc.pitch.to_f32())
+    reply(mut ctx, "[npc] Teleported to NPC '${npc.name}' (${npc.world}).")
+}
+
+priv fn handle_npc_displayname(mut ctx: xb_api.HotPluginContext, args: [str]) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    if args.len() < 3u64 {
+        return reply(mut ctx, "[npc] Usage: /npc displayname <name> <text...>")
+    }
+    let .Some(npc) = get_npc(ctx, args[1]) else {
+        return reply(mut ctx, "[npc] Unknown NPC '${args[1]}'.")
+    }
+    let was_empty = npc.display_name.is_empty()
+    let raw_text = sanitize_line(join_range(args, 2u64, " "))
+    let new_text = if to_ascii_lower(raw_text) == "none" { "" } else { raw_text }
+    npc.display_name = new_text
+    store_npc(mut ctx, npc, true)
+    if npc.display_name.is_empty() {
+        ctx.emit_remove_display_entity(entity_key_label(npc.name))
+        return reply(mut ctx, "[npc] Cleared displayname for '${npc.name}'.")
+    }
+    if was_empty {
+        spawn_npc_label(mut ctx, npc)
+    } else {
+        update_npc_label(mut ctx, npc)
+    }
+    reply(mut ctx, "[npc] Updated displayname for '${npc.name}' to '${npc.display_name}'.")
+}
+
+priv fn handle_npc_type(mut ctx: xb_api.HotPluginContext, args: [str]) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    if args.len() < 3u64 {
+        return reply(mut ctx, "[npc] Usage: /npc type <name> <entity_type>")
+    }
+    let .Some(npc) = get_npc(ctx, args[1]) else {
+        return reply(mut ctx, "[npc] Unknown NPC '${args[1]}'.")
+    }
+    let new_type = match normalize_entity_type(args[2]) {
+        .Ok(t) => t,
+        .Err(err) => return reply(mut ctx, "[npc] $err"),
+    }
+    npc.entity_type = new_type
+    store_npc(mut ctx, npc, true)
+    ctx.emit_remove_display_entity(entity_key_body(npc.name))
+    spawn_npc_body(mut ctx, npc)
+    update_npc_label(mut ctx, npc)
+    reply(mut ctx, "[npc] Updated type for '${npc.name}' to '${npc.entity_type}'.")
+}
+
+priv fn handle_npc_lookat(mut ctx: xb_api.HotPluginContext, args: [str]) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    if args.len() < 3u64 {
+        return reply(mut ctx, "[npc] Usage: /npc lookat <name> <true|false>")
+    }
+    let .Some(npc) = get_npc(ctx, args[1]) else {
+        return reply(mut ctx, "[npc] Unknown NPC '${args[1]}'.")
+    }
+    let .Some(enabled) = parse_bool_arg(args[2]) else {
+        return reply(mut ctx, "[npc] Expected true or false for lookat.")
+    }
+    npc.look_at = enabled
+    store_npc(mut ctx, npc, true)
+    reply(mut ctx, "[npc] Set lookat=${npc.look_at} for '${npc.name}'.")
+}
+
+priv fn handle_npc_scale(mut ctx: xb_api.HotPluginContext, args: [str]) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    if args.len() < 3u64 {
+        return reply(mut ctx, "[npc] Usage: /npc scale <name> <float>")
+    }
+    let .Some(npc) = get_npc(ctx, args[1]) else {
+        return reply(mut ctx, "[npc] Unknown NPC '${args[1]}'.")
+    }
+    let .Some(parsed) = parse_f64_safe(args[2]) else {
+        return reply(mut ctx, "[npc] Invalid scale value '${args[2]}'.")
+    }
+    npc.scale = clamp_f64(parsed, MIN_SCALE, MAX_SCALE)
+    store_npc(mut ctx, npc, true)
+    update_npc_body(mut ctx, npc)
+    update_npc_label(mut ctx, npc)
+    reply(mut ctx, "[npc] Set scale=${fmt_f64_2(npc.scale)} for '${npc.name}'.")
+}
+
+priv fn handle_npc_glowing(mut ctx: xb_api.HotPluginContext, args: [str]) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    if args.len() < 3u64 {
+        return reply(mut ctx, "[npc] Usage: /npc glowing <name> <true|false>")
+    }
+    let .Some(npc) = get_npc(ctx, args[1]) else {
+        return reply(mut ctx, "[npc] Unknown NPC '${args[1]}'.")
+    }
+    let .Some(enabled) = parse_bool_arg(args[2]) else {
+        return reply(mut ctx, "[npc] Expected true or false for glowing.")
+    }
+    npc.glowing = enabled
+    store_npc(mut ctx, npc, true)
+    update_npc_body(mut ctx, npc)
+    update_npc_label(mut ctx, npc)
+    reply(mut ctx, "[npc] Set glowing=${npc.glowing} for '${npc.name}'.")
+}
+
+priv fn handle_npc_action(mut ctx: xb_api.HotPluginContext, args: [str]) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    if args.len() < 3u64 {
+        return reply(mut ctx, "[npc] Usage: /npc action <add|remove|list|clear> <name> [...]")
+    }
+    let op = to_ascii_lower(args[1])
+    let .Some(npc) = get_npc(ctx, args[2]) else {
+        return reply(mut ctx, "[npc] Unknown NPC '${args[2]}'.")
+    }
+    if op == "add" {
+        if args.len() < 4u64 {
+            return reply(mut ctx, "[npc] Usage: /npc action add <name> <[message]|[console]|[player]|[teleport] ...>")
+        }
+        let raw_action = join_range(args, 3u64, " ")
+        let action = match parse_action(raw_action) {
+            .Ok(a) => a,
+            .Err(err) => return reply(mut ctx, "[npc] $err"),
+        }
+        let desc = describe_action(action)
+        npc.actions.push(move action)
+        store_npc(mut ctx, npc, true)
+        return reply(mut ctx, "[npc] Added action #${npc.actions.len()} to '${npc.name}': $desc")
+    }
+    if op == "remove" {
+        if args.len() < 4u64 {
+            return reply(mut ctx, "[npc] Usage: /npc action remove <name> <index>")
+        }
+        let .Some(idx_1) = parse_u64_safe(args[3]) else {
+            return reply(mut ctx, "[npc] Invalid action index '${args[3]}'.")
+        }
+        if idx_1 == 0u64 || idx_1 > npc.actions.len() {
+            return reply(mut ctx, "[npc] Action index out of range (1..=${npc.actions.len()}).")
+        }
+        let kept: Vec<ClickAction> = Vec.with_capacity(npc.actions.len() - 1u64)
+        let target_idx = idx_1 - 1u64
+        for i in 0..npc.actions.len() {
+            if i != target_idx {
+                kept.push(ClickAction {
+                    kind: npc.actions[i].kind,
+                    target: npc.actions[i].target.clone(),
+                    x: npc.actions[i].x,
+                    y: npc.actions[i].y,
+                    z: npc.actions[i].z,
+                    yaw: npc.actions[i].yaw,
+                    pitch: npc.actions[i].pitch,
+                })
+            }
+        }
+        npc.actions = move kept
+        store_npc(mut ctx, npc, true)
+        return reply(mut ctx, "[npc] Removed action #$idx_1 from '${npc.name}' (${npc.actions.len()} remaining).")
+    }
+    if op == "list" {
+        if npc.actions.is_empty() {
+            return reply(mut ctx, "[npc] '${npc.name}' has no actions.")
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_str("[npc] Actions for '${npc.name}' (${npc.actions.len()}):")
+        for i in 0..npc.actions.len() {
+            b.push_str("\n  ${i + 1u64}. ${describe_action(npc.actions[i])}")
+        }
+        return reply(mut ctx, b.into_str_lossy())
+    }
+    if op == "clear" {
+        let cleared = npc.actions.len()
+        npc.actions.clear()
+        store_npc(mut ctx, npc, true)
+        return reply(mut ctx, "[npc] Cleared $cleared action(s) from '${npc.name}'.")
+    }
+    reply(mut ctx, "[npc] Usage: /npc action <add|remove|list|clear> <name> [...]")
+}
+
+priv fn handle_npc_cooldown(mut ctx: xb_api.HotPluginContext, args: [str]) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    if args.len() < 3u64 {
+        return reply(mut ctx, "[npc] Usage: /npc cooldown <name> <ms|Nt>")
+    }
+    let .Some(npc) = get_npc(ctx, args[1]) else {
+        return reply(mut ctx, "[npc] Unknown NPC '${args[1]}'.")
+    }
+    let .Some(ms) = parse_cooldown_ms(args[2]) else {
+        return reply(mut ctx, "[npc] Invalid cooldown '${args[2]}'. Use milliseconds or <n>t for ticks.")
+    }
+    npc.cooldown_ms = ms
+    store_npc(mut ctx, npc, true)
+    reply(mut ctx, "[npc] Set cooldown=${npc.cooldown_ms}ms (${cooldown_ms_to_ticks(npc.cooldown_ms)} ticks) for '${npc.name}'.")
+}
+
+priv fn handle_npc_permission(mut ctx: xb_api.HotPluginContext, args: [str]) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    if args.len() < 3u64 {
+        return reply(mut ctx, "[npc] Usage: /npc permission <name> <node|none>")
+    }
+    let .Some(npc) = get_npc(ctx, args[1]) else {
+        return reply(mut ctx, "[npc] Unknown NPC '${args[1]}'.")
+    }
+    let raw = sanitize_line(args[2].trim())
+    let low = to_ascii_lower(raw)
+    if low == "none" || low == "clear" {
+        npc.permission = ""
+        store_npc(mut ctx, npc, true)
+        return reply(mut ctx, "[npc] Cleared permission gate for '${npc.name}'.")
+    }
+    npc.permission = raw
+    store_npc(mut ctx, npc, true)
+    reply(mut ctx, "[npc] Set permission='${npc.permission}' for '${npc.name}'.")
+}
+
+priv fn handle_npc_reload(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let count = load_npcs_from_persisted(mut ctx, true)
+    let reloads = (ctx.counters.lookup(KEY_CFG_RELOADS) ?? 0i64) + 1i64
+    ctx.counters.insert(xb_api.own_str(KEY_CFG_RELOADS), reloads)
+    ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+    reply(mut ctx, "[npc] Reloaded $count NPC(s) (reloads=$reloads).")
+}
+
+priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let (cmd, rest) = split_command(ctx.text_arg)
+    if cmd != "npc" {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let args = split_tokens(rest)
+    if args.is_empty() {
+        return reply(mut ctx, format_help())
+    }
+    let sub = to_ascii_lower(args[0])
+    if sub == "help" {
+        return reply(mut ctx, format_help())
+    }
+    if sub == "create" {
+        return handle_npc_create(mut ctx, args.view_of())
+    }
+    if sub == "remove" {
+        return handle_npc_remove(mut ctx, args.view_of())
+    }
+    if sub == "list" {
+        return reply(mut ctx, format_npc_list(ctx))
+    }
+    if sub == "info" {
+        return handle_npc_info(mut ctx, args.view_of())
+    }
+    if sub == "movehere" {
+        return handle_npc_movehere(mut ctx, args.view_of())
+    }
+    if sub == "tp" {
+        return handle_npc_tp(mut ctx, args.view_of())
+    }
+    if sub == "displayname" {
+        return handle_npc_displayname(mut ctx, args.view_of())
+    }
+    if sub == "type" {
+        return handle_npc_type(mut ctx, args.view_of())
+    }
+    if sub == "lookat" {
+        return handle_npc_lookat(mut ctx, args.view_of())
+    }
+    if sub == "scale" {
+        return handle_npc_scale(mut ctx, args.view_of())
+    }
+    if sub == "glowing" {
+        return handle_npc_glowing(mut ctx, args.view_of())
+    }
+    if sub == "action" {
+        return handle_npc_action(mut ctx, args.view_of())
+    }
+    if sub == "cooldown" {
+        return handle_npc_cooldown(mut ctx, args.view_of())
+    }
+    if sub == "permission" {
+        return handle_npc_permission(mut ctx, args.view_of())
+    }
+    if sub == "reload" {
+        return handle_npc_reload(mut ctx)
+    }
+    reply(mut ctx, "[npc] Unknown subcommand '$sub'. ${format_help()}")
+}
+
+priv fn execute_action(mut ctx: xb_api.HotPluginContext, action: ClickAction) {
+    if action.kind == ACTION_MESSAGE {
+        let msg = expand_placeholders(action.target, ctx.actor_name, ctx.actor_uuid)
+        ctx.emit_message(ctx.actor_id, msg)
+        return
+    }
+    if action.kind == ACTION_CONSOLE {
+        let cmd = expand_placeholders(action.target, ctx.actor_name, ctx.actor_uuid)
+        ctx.emit_run_console_command(cmd)
+        return
+    }
+    if action.kind == ACTION_PLAYER {
+        let cmd = expand_placeholders(action.target, ctx.actor_name, ctx.actor_uuid)
+        let actor = if ctx.actor_name.is_empty() { ctx.actor_uuid } else { ctx.actor_name }
+        ctx.emit_run_console_command("execute as $actor run $cmd")
+        return
+    }
+    if action.kind == ACTION_TELEPORT {
+        ctx.emit_teleport_world(
+            ctx.actor_id,
+            action.target,
+            action.x,
+            action.y,
+            action.z,
+            action.yaw.to_f32(),
+            action.pitch.to_f32(),
+        )
+    }
+}
+
+priv fn handle_entity_interact(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let .Some(name) = extract_npc_key_name(ctx.text_arg) else {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let .Some(npc) = get_npc(ctx, name) else {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if !npc.permission.is_empty() && ctx.actor_op_level < 2u8 {
+        ctx.emit_message(ctx.actor_id, "[npc] You do not have permission (${npc.permission}) to interact with '${npc.name}'.")
+        ctx.cancel_event = true
+        ctx.cancel_reason = xb_api.own_str("npc_permission_denied")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if check_and_mark_cooldown(mut ctx, npc.name, ctx.actor_id, npc.cooldown_ms, ctx.tick) is .Some(rem_ms) {
+        ctx.emit_message(ctx.actor_id, "[npc] Please wait ${rem_ms}ms before clicking '${npc.name}' again.")
+        ctx.cancel_event = true
+        ctx.cancel_reason = xb_api.own_str("npc_cooldown")
+        return xb_api.HOT_RET_CANCEL
+    }
+    for i in 0..npc.actions.len() {
+        execute_action(mut ctx, npc.actions[i])
+    }
+    ctx.cancel_event = true
+    xb_api.HOT_RET_CANCEL
+}
+
+/// Pure, deterministic event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        let _ = load_npcs_from_persisted(mut ctx, false)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        if npc_count(ctx) == 0u64 && !ctx.persisted_data.is_empty() {
+            let _ = load_npcs_from_persisted(mut ctx, false)
+        } else {
+            refresh_any_lookat(mut ctx)
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        let _ = despawn_all_npcs(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+        if ctx.players_online == 0u64 {
+            return xb_api.HOT_RET_ALLOW
+        }
+        if (ctx.tick % LOOK_INTERVAL_TICKS) != 0u64 {
+            return xb_api.HOT_RET_ALLOW
+        }
+        if !has_any_lookat(ctx) {
+            return xb_api.HOT_RET_ALLOW
+        }
+        let _ = run_look_at_tick(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_MOVE {
+        if has_any_lookat(ctx) {
+            record_player_pos(mut ctx, ctx.actor_id, ctx.world_name, ctx.pos_x, ctx.pos_y, ctx.pos_z)
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        clear_player_pos(mut ctx, ctx.actor_id)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_ENTITY_INTERACT {
+        return handle_entity_interact(mut ctx)
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

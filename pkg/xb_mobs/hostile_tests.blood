@@ -1,0 +1,400 @@
+/// Unit, `@budget`, and deterministic VM-fuzz tests for specialized hostile, Nether, End, and raid mobs.
+namespace xb_mobs
+
+@budget(max_heap_allocs: 0)
+priv fn hn_guarded_idle_tick(
+    mut store: HostileMobStore,
+    mut rng: xb_rng.LegacyRandom,
+    mut events: Vec<HostileMobEvent>,
+) {
+    store.tick_all(false, false, false, mut rng, mut events)
+}
+
+test "creaking observation cone, carved pumpkin, heart absorption, resin cooldown, and teardown" {
+    // Player at (0, 1.62, 0) facing +Z (yaw 0, pitch 0) looking straight at creaking at (0, 1.62, 10).
+    assert creaking_is_observed_by_player((0.0, 1.62, 10.0), (0.0, 1.62, 0.0), 0.0f32, 0.0f32, false, 32.0)
+    // Wearing carved pumpkin prevents freeze.
+    assert !creaking_is_observed_by_player((0.0, 1.62, 10.0), (0.0, 1.62, 0.0), 0.0f32, 0.0f32, true, 32.0)
+    // Looking away (-Z, yaw 180) does not freeze.
+    assert !creaking_is_observed_by_player((0.0, 1.62, 10.0), (0.0, 1.62, 0.0), 180.0f32, 0.0f32, false, 32.0)
+    // Beyond 32 blocks does not freeze.
+    assert !creaking_is_observed_by_player((0.0, 1.62, 40.0), (0.0, 1.62, 0.0), 0.0f32, 0.0f32, false, 32.0)
+
+    let heart = xb_math.BlockPos.new(0, 64, 0)
+    let st = CreakingState.new(.Some(heart), true)
+    let hit1 = creaking_on_hurt(mut st, 10.0f32, false, true)
+    assert hit1.absorbed
+    assert hit1.damage_applied == 0.0f32
+    assert hit1.emit_resin_pulse
+    assert hit1.activate_target
+    assert st.invuln_wobble_ticks == 8u8
+    assert st.resin_cooldown == 100u16
+
+    // Second player hit while resin cooldown active still absorbs damage but skips resin pulse.
+    let hit2 = creaking_on_hurt(mut st, 10.0f32, false, true)
+    assert hit2.absorbed
+    assert !hit2.emit_resin_pulse
+
+    // Void/kill command bypasses invulnerability.
+    let hit_void = creaking_on_hurt(mut st, 1000.0f32, true, false)
+    assert !hit_void.absorbed
+    assert hit_void.damage_applied == 1000.0f32
+
+    // Heart distance > 34 blocks triggers despawn (2).
+    assert creaking_tick(mut st, 40.0, 64.5, 0.5, false, false, false) == 2u8
+
+    // Heart break starts 40-tick crumble teardown.
+    let st2 = CreakingState.new(.Some(heart), true)
+    assert creaking_on_heart_broken(mut st2)
+    assert !creaking_on_heart_broken(mut st2)
+    for _ in 0..39 {
+        assert creaking_tick(mut st2, 0.5, 64.5, 0.5, false, false, false) == 0u8
+    }
+    assert creaking_tick(mut st2, 0.5, 64.5, 0.5, false, false, false) == 1u8
+
+    // Daybreak triggers despawn when non-persistent.
+    let st3 = CreakingState.new(.Some(heart), true)
+    assert creaking_tick(mut st3, 0.5, 64.5, 0.5, false, true, false) == 2u8
+}
+
+test "breeze projectile deflection, long jump, shoot/slide state machine, and bogged shear/poison" {
+    assert breeze_should_deflect_projectile(BREEZE_PROJ_ARROW)
+    assert breeze_should_deflect_projectile(BREEZE_PROJ_TRIDENT)
+    assert breeze_should_deflect_projectile(BREEZE_PROJ_SNOWBALL)
+    assert breeze_should_deflect_projectile(BREEZE_PROJ_EGG)
+    assert breeze_should_deflect_projectile(BREEZE_PROJ_FIREBALL)
+    assert breeze_should_deflect_projectile(BREEZE_PROJ_WIND_CHARGE)
+    assert !breeze_should_deflect_projectile(0u8)
+
+    let rng = xb_rng.LegacyRandom.new(42)
+    let dv = breeze_deflect_velocity(1.0, 0.2, -0.5, mut rng)
+    assert dv.0 < -0.5
+    assert dv.2 > 0.2
+
+    let jump_v = breeze_compute_long_jump(0.0, 64.0, 0.0, 10.0, 64.0, 0.0)
+    assert jump_v.0 > 0.2
+    assert jump_v.1 >= 0.45
+
+    let bs = BreezeState.new()
+    bs.jump_cooldown = 1u16
+    let saw_jump = false
+    let saw_shot = false
+    for _ in 0..120 {
+        let act = breeze_tick(mut bs, 0.0, 64.0, 0.0, true, 8.0, 64.0, 0.0, true, false, mut rng)
+        if act is .BreezeJump { .. } {
+            saw_jump = true
+        }
+        if act is .BreezeShootWindCharge { .. } {
+            saw_shot = true
+        }
+    }
+    assert saw_jump
+    assert saw_shot
+
+    let bog_normal = BoggedState.new(false)
+    let bog_easy = BoggedState.new(true)
+    assert bog_normal.attack_interval == 50u8
+    assert bog_easy.attack_interval == 70u8
+    assert bogged_arrow_poison_ticks() == 80
+    let drop = bogged_try_shear(mut bog_normal, mut rng)
+    assert drop.is_some()
+    if drop is .Some(pair) {
+        assert pair.0 <= 1u8
+        assert pair.1 <= 1u8
+    }
+    assert bogged_try_shear(mut bog_normal, mut rng).is_none()
+}
+
+test "piglin bartering table, gold/repellents, anger, hoglin zombify/launch, zoglin targets" {
+    assert piglin_is_gold_item("minecraft:gold_ingot")
+    assert piglin_is_gold_item("golden_boots")
+    assert !piglin_is_gold_item("minecraft:iron_ingot")
+    assert piglin_is_repellent_block("minecraft:soul_fire")
+    assert piglin_is_repellent_block("soul_lantern")
+    assert piglin_is_repellent_block("soul_campfire")
+    assert !piglin_is_repellent_block("minecraft:torch")
+
+    let rng = xb_rng.LegacyRandom.new(1337)
+    let seen_items: Set<str> = Set.new()
+    for _ in 0..3000 {
+        let entry = piglin_roll_barter_item(mut rng)
+        assert entry.1 >= 1u8
+        assert entry.1 <= 36u8
+        let _ = seen_items.insert(entry.0)
+    }
+    assert seen_items.len() == 18
+
+    let ps = PiglinState.new(false, false)
+    assert piglin_on_gold_pickup(mut ps)
+    assert !piglin_on_gold_pickup(mut ps)
+    let dropped = false
+    for _ in 0..120 {
+        if piglin_tick(mut ps, true, false, 0.0, 0.0, 0.0, 0.0, false, mut rng) is .BarterDrop {
+            dropped = true
+        }
+    }
+    assert dropped
+
+    // Wearing gold calms presence, but chest open provokes.
+    assert !piglin_on_player_action(mut ps, 7u32, true, false)
+    assert piglin_on_player_action(mut ps, 7u32, true, true)
+    assert ps.angry_at_player == 7u32
+
+    // 300 ticks outside Nether -> Zombify.
+    let ps_overworld = PiglinState.new(false, false)
+    for _ in 0..299 {
+        assert !(piglin_tick(mut ps_overworld, false, false, 0.0, 0.0, 0.0, 0.0, false, mut rng) is .Zombify)
+    }
+    assert piglin_tick(mut ps_overworld, false, false, 0.0, 0.0, 0.0, 0.0, false, mut rng) is .Zombify
+
+    // Repellent flee vector points away from soul fire.
+    let ps_repel = PiglinState.new(false, true)
+    let repel_act = piglin_tick(mut ps_repel, true, true, 0.0, 0.0, 5.0, 0.0, false, mut rng)
+    if repel_act is .FleeRepellent { fx, fz } {
+        assert fx > 0.9
+        assert fz == 0.0
+    } else {
+        assert false
+    }
+
+    // Hoglin & Zoglin
+    assert hoglin_is_repellent_block("minecraft:warped_fungus")
+    assert hoglin_is_repellent_block("respawn_anchor")
+    assert hoglin_is_repellent_block("nether_portal")
+    assert !hoglin_is_repellent_block("crimson_fungus")
+    let adult_kb = hoglin_knockback_impulse(false, 1.0, 0.0)
+    let baby_kb = hoglin_knockback_impulse(true, 1.0, 0.0)
+    assert adult_kb.1 == 0.5
+    assert baby_kb.1 == 0.25
+
+    let hs = HoglinState.new(false, false)
+    for _ in 0..299 {
+        assert !hoglin_tick(mut hs, false, false)
+    }
+    assert hoglin_tick(mut hs, false, false)
+
+    assert !zoglin_valid_target(.Zoglin)
+    assert !zoglin_valid_target(.Creeper)
+    assert zoglin_valid_target(.Zombie)
+    assert zoglin_valid_target(.Piglin)
+}
+
+test "ghast charge/shriek/fireball and blaze volley/water/snowball" {
+    let gs = GhastState.new(2u8)
+    let shrieked = false
+    let fired = false
+    for _ in 0..25 {
+        let act = ghast_tick(mut gs, true, true)
+        if act is .Shriek {
+            shrieked = true
+        }
+        if act is .Fireball { power } {
+            assert power == 2u8
+            fired = true
+        }
+    }
+    assert shrieked
+    assert fired
+    assert gs.charge_ticks < 0i16
+
+    let rng = xb_rng.LegacyRandom.new(99)
+    let bl = BlazeState.new()
+    let shots: i32 = 0
+    for _ in 0..90 {
+        if blaze_tick(mut bl, true, true, mut rng) == .FireSmallFireball {
+            shots += 1
+        }
+    }
+    assert shots == 3
+    assert blaze_water_damage_tick(true) == 1.0f32
+    assert blaze_water_damage_tick(false) == 0.0f32
+    assert blaze_snowball_bonus_damage() == 3.0f32
+}
+
+test "shulker, guardian/elder, phantom, raid waves, vex, ravager, skeleton trap, witch, spider" {
+    let rng = xb_rng.LegacyRandom.new(2026)
+
+    // Shulker
+    let sh = ShulkerCombatState.new(0u8, 16u8)
+    assert shulker_closed_armor_bonus(sh) == 20.0f32
+    assert shulker_is_projectile_immune(sh)
+    assert shulker_can_duplicate(1u8, true, mut rng)
+    assert !shulker_can_duplicate(6u8, true, mut rng)
+    let sh_fired = false
+    for _ in 0..25 {
+        if shulker_tick(mut sh, true) {
+            sh_fired = true
+        }
+    }
+    assert sh_fired
+    assert sh.peek_amount == 30u8
+    assert !shulker_is_projectile_immune(sh)
+
+    // Guardian & Elder Guardian
+    let g = GuardianState.new(false)
+    assert guardian_thorns_damage(g, true) == 2.0f32
+    assert guardian_thorns_damage(g, false) == 0.0f32
+    assert guardian_laser_damage(false, false) == 1.0f32
+    assert guardian_laser_damage(false, true) == 3.0f32
+    assert guardian_laser_damage(true, true) == 5.0f32
+    let g_fired = false
+    for _ in 0..80 {
+        if guardian_tick(mut g, 55u32, true) is .LaserFire { target_id } {
+            assert target_id == 55u32
+            g_fired = true
+        }
+    }
+    assert g_fired
+    let eg = GuardianState.new(true)
+    eg.curse_cooldown = 1u16
+    assert guardian_tick(mut eg, 0u32, false) is .ElderCurse
+
+    // Phantom
+    let ph = PhantomState.new(0.0, 64.0, 0.0, 2u8, mut rng)
+    assert ph.orbit_radius >= 5.0 && ph.orbit_radius <= 15.0
+    assert ph.orbit_height >= 20.0 && ph.orbit_height <= 35.0
+    assert phantom_burns_in_daylight(true, true, false)
+    assert !phantom_burns_in_daylight(true, true, true)
+    assert phantom_insomnia_spawn_weight(72000) == 0.0
+    assert phantom_insomnia_spawn_weight(144000) == 0.5
+    ph.swoop_cooldown = 0u16
+    let ph_step1 = phantom_tick(mut ph, true, 10.0, 65.0, 0.0, true)
+    assert !ph_step1.3
+    assert ph.phase == PHANTOM_PHASE_CIRCLE
+
+    // Raids
+    assert raid_total_waves(DIFF_EASY) == 3u8
+    assert raid_total_waves(DIFF_NORMAL) == 5u8
+    assert raid_total_waves(DIFF_HARD) == 7u8
+    let w5 = raid_wave_composition(5u8, DIFF_HARD, false)
+    assert w5.len() == 4
+    let r = RaidState.new(1u32, xb_math.BlockPos.new(0, 64, 0), 2u8, DIFF_EASY)
+    r.wave_cooldown = 0u16
+    assert r.tick() == 1u8
+    assert r.wave == 1u8
+    r.active_raiders.push(101u32)
+    assert r.tick() == 0u8
+    r.remove_raider(101u32)
+    r.wave = 3u8
+    r.wave_cooldown = 0u16
+    assert r.tick() == 1u8
+    assert r.bonus_spawned
+    r.wave_cooldown = 0u16
+    assert r.tick() == 2u8
+    assert r.status == RAID_STATUS_VICTORY
+
+    // Vex
+    let vx = VexState.new(9u32, .Some(xb_math.BlockPos.new(1, 64, 1)), mut rng)
+    assert vx.limited_life_ticks >= 600 && vx.limited_life_ticks <= 2380
+    vx.limited_life_ticks = 0
+    assert vex_tick(mut vx) == 1.0f32
+    assert vx.limited_life_ticks == 20
+
+    // Ravager
+    let rv = RavagerState.new()
+    rv.stunned_ticks = 1u8
+    assert !ravager_tick(mut rv)
+    assert rv.roar_ticks == 20u8
+    let rv_roared = false
+    for _ in 0..10 {
+        if ravager_tick(mut rv) {
+            rv_roared = true
+        }
+    }
+    assert rv_roared
+
+    // Skeleton trap
+    let tr = SkeletonTrapState.new()
+    assert !skeleton_trap_should_trigger(121.0)
+    assert skeleton_trap_should_trigger(100.0)
+    assert skeleton_trap_tick(mut tr, 64.0) == 1u8
+    assert skeleton_trap_tick(mut tr, 0.0) == 0u8
+
+    // Witch
+    assert witch_select_self_potion(true, false, true, false, 10.0f32, 26.0f32, 200.0, false) == WITCH_SELF_WATER_BREATHING
+    assert witch_select_self_potion(false, false, true, false, 10.0f32, 26.0f32, 200.0, false) == WITCH_SELF_FIRE_RESISTANCE
+    assert witch_select_self_potion(false, false, false, false, 10.0f32, 26.0f32, 200.0, false) == WITCH_SELF_HEALING
+    assert witch_select_self_potion(false, false, false, false, 26.0f32, 26.0f32, 200.0, false) == WITCH_SELF_SWIFTNESS
+    assert witch_select_throw_potion(false, 100.0, 20.0f32, false, false, false, mut rng) == WITCH_THROW_SLOWNESS
+    assert witch_select_throw_potion(false, 25.0, 20.0f32, false, false, false, mut rng) == WITCH_THROW_POISON
+    assert witch_select_throw_potion(false, 25.0, 4.0f32, false, false, false, mut rng) == WITCH_THROW_INSTANT_DAMAGE
+    assert witch_select_throw_potion(true, 25.0, 4.0f32, false, false, false, mut rng) == WITCH_THROW_HEALING
+
+    // Spider & Jockey
+    assert spider_climb_velocity(true) == .Some(0.2)
+    assert spider_climb_velocity(false).is_none()
+    assert spider_is_hostile_in_light(11u8, false)
+    assert !spider_is_hostile_in_light(12u8, false)
+    assert spider_is_hostile_in_light(15u8, true)
+    let got_swamp = false
+    for _ in 0..1000 {
+        if spider_roll_jockey(false, false, true, mut rng) == .Some(.Bogged) {
+            got_swamp = true
+        }
+    }
+    assert got_swamp
+}
+
+test "HostileMobStore idle tick has zero heap allocations and remove_mob cleans all tables" {
+    let store = HostileMobStore.new()
+    assert store.is_empty()
+    let rng = xb_rng.LegacyRandom.new(777)
+    let events: Vec<HostileMobEvent> = []
+    hn_guarded_idle_tick(mut store, mut rng, mut events)
+    assert events.len() == 0
+
+    store.creakings.insert(1u32, CreakingState.new(.Some(xb_math.BlockPos.new(0, 64, 0)), true))
+    store.breezes.insert(2u32, BreezeState.new())
+    store.piglins.insert(3u32, PiglinState.new(false, false))
+    store.hoglins.insert(4u32, HoglinState.new(false, false))
+    store.ghasts.insert(5u32, GhastState.new(1u8))
+    store.blazes.insert(6u32, BlazeState.new())
+    store.shulkers.insert(7u32, ShulkerCombatState.new(0u8, 16u8))
+    store.guardians.insert(8u32, GuardianState.new(true))
+    store.ravagers.insert(9u32, RavagerState.new())
+    let raid = RaidState.new(10u32, xb_math.BlockPos.new(0, 64, 0), 1u8, DIFF_NORMAL)
+    raid.active_raiders.push(9u32)
+    store.raids.insert(10u32, move raid)
+    assert !store.is_empty()
+
+    store.tick_all(false, false, false, mut rng, mut events)
+    for id in 1u32..=9u32 {
+        store.remove_mob(id)
+    }
+    let _ = store.raids.remove(10u32)
+    assert store.is_empty()
+}
+
+test "deterministic fuzz sweep across combat, nether, and raid state machines" {
+    let rng = xb_rng.LegacyRandom.new(987654321)
+    let store = HostileMobStore.new()
+    let events: Vec<HostileMobEvent> = []
+
+    store.piglins.insert(100u32, PiglinState.new(false, false))
+    store.hoglins.insert(101u32, HoglinState.new(false, false))
+    store.breezes.insert(102u32, BreezeState.new())
+    store.guardians.insert(103u32, GuardianState.new(true))
+    store.ravagers.insert(104u32, RavagerState.new())
+    store.shulkers.insert(105u32, ShulkerCombatState.new(0u8, 16u8))
+    store.blazes.insert(106u32, BlazeState.new())
+    store.ghasts.insert(107u32, GhastState.new(1u8))
+    store.witches.insert(108u32, WitchState.new())
+    store.raids.insert(200u32, RaidState.new(200u32, xb_math.BlockPos.new(10, 64, 10), 2u8, DIFF_EASY))
+
+    for tick in 0..320 {
+        let in_nether = (rng.next_int_bounded(4) != 0)
+        let is_day = ((tick % 80) >= 40)
+        store.tick_all(in_nether, is_day, true, mut rng, mut events)
+        if (tick % 17) == 0 {
+            let item = piglin_roll_barter_item(mut rng)
+            assert item.1 >= 1u8 && item.1 <= 36u8
+        }
+        if (tick % 23) == 0 {
+            let j = spider_roll_jockey(rng.next_bool(), rng.next_bool(), rng.next_bool(), mut rng)
+            if j is .Some(k) {
+                assert k == .WitherSkeleton || k == .Stray || k == .Bogged || k == .Skeleton
+            }
+        }
+    }
+    assert events.len() >= 1
+}

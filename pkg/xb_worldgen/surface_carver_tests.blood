@@ -1,0 +1,475 @@
+/// Tests for Vanilla 26.4.1 `SurfaceRulePack`, `CompiledSurfaceRule`, `SurfaceSystem264`,
+/// `WorldCarver` + `CarvingMask` + `CarverRegionIndex`, and `BlendingData` / `Blender`.
+namespace xb_worldgen
+
+const SC_TEST_VANILLA_DATA: str = "vanilla-data"
+const SC_TEST_BLENDING_FIXTURE: str = "tests/fixtures/blending-26_3.json"
+
+priv fn sc_make_test_resolver() -> BlockStateResolver {
+    BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+}
+
+priv fn sc_make_solid_chunk(cx: i32, cz: i32, biome_id: u32, top_y: i32, fill_state: u32) -> xb_world_core.ChunkColumn {
+    let chunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(cx, cz), -64, 24, biome_id)
+    for si in 0..24 {
+        let base_y = -64 + si.to_i32() * 16
+        if base_y + 15 <= top_y {
+            chunk.sections[si] = xb_world_core.ChunkSection.uniform(fill_state, biome_id)
+        } else if base_y <= top_y {
+            for ly in 0..16 {
+                let wy = base_y + ly.to_i32()
+                if wy <= top_y {
+                    for lz in 0..16 {
+                        for lx in 0..16 {
+                            let _ = chunk.sections[si].set_block(lx, ly, lz, fill_state)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    chunk
+}
+
+priv fn sc_read_i64_elem(mut c: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    let .Some(el) = c.next_elem()? else { fail std.json.Bad { at: 0, expected: "int", found: std.json.Token.End } }
+    el.as_i64()?
+}
+
+priv fn sc_read_u64_elem(mut c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let .Some(el) = c.next_elem()? else { fail std.json.Bad { at: 0, expected: "uint", found: std.json.Token.End } }
+    el.as_u64()?
+}
+
+test "compile all vanilla 26.4.1 noise_settings material rules with zero errors" {
+    let ok = provide { std.sys.SystemFs } {
+        let exists = try { std.sys.Fs.exists(SC_TEST_VANILLA_DATA)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return
+        }
+        try {
+            let pack = SurfaceRulePack.load_from_vanilla_data(SC_TEST_VANILLA_DATA)?
+            let sids = pack.settings_ids()
+            assert sids.len() >= 7
+
+            let rids = pack.rule_ids()
+            assert rids.len() >= 30
+
+            let cids = pack.condition_ids()
+            assert cids.len() == 8
+
+            let resolver = sc_make_test_resolver()
+            let noises = SurfaceNoiseSet.seeded(20260930, false)
+
+            for i in 0..sids.len() {
+                let sid = sids[i]
+                let src = pack.parse_settings_rule(sid)?
+                let fb = src.fallback_block_name()
+                assert fb.is_some()
+                let min_y = if sid.contains("nether") || sid.contains("end") { 0 } else { -64 }
+                let height = if sid.contains("nether") { 128 } else if sid.contains("end") { 256 } else { 384 }
+                let sea = if sid.contains("nether") { 32 } else if sid.contains("end") { 0 } else { 63 }
+                let compiled = CompiledSurfaceRule.compile(src, resolver, noises, min_y, height, sea, 20260930, false)
+                assert compiled.ops.len() > 0
+            }
+
+            // Verify 26.4.1 ice_cave_bands & sulfur_cave_bands parse and compile cleanly.
+            let ice_src = pack.parse_rule("minecraft:overworld/ice_cave_bands")?
+            let ice_comp = CompiledSurfaceRule.compile(ice_src, resolver, noises, -64, 384, 63, 20260930, false)
+            assert ice_comp.ops.len() >= 10
+
+            let sulf_src = pack.parse_rule("minecraft:overworld/sulfur_cave_bands")?
+            let sulf_comp = CompiledSurfaceRule.compile(sulf_src, resolver, noises, -64, 384, 63, 20260930, false)
+            assert sulf_comp.ops.len() >= 6
+
+            // Verify all 8 condition refs resolve directly.
+            for i in 0..cids.len() {
+                let cs = pack.parse_condition(cids[i])?
+                assert cs.conds.len() > 0
+            }
+            true
+        } catch {
+            xb_worldgen_noise.WorldgenDataError.Io(_) => false,
+            xb_worldgen_noise.WorldgenDataError.Parse(_) => false,
+        }
+    }
+    assert ok
+}
+
+test "clay bands are deterministic and contain vanilla terracotta palette" {
+    let resolver = sc_make_test_resolver()
+    let sys1 = SurfaceSystem264.new(20260930, DimensionKind.Overworld, resolver, false)
+    let sys2 = SurfaceSystem264.new(20260930, DimensionKind.Overworld, resolver, false)
+    let sys3 = SurfaceSystem264.new(42, DimensionKind.Overworld, resolver, false)
+
+    let diffs: u64 = 0
+    let distinct: Set<u32> = Set.new()
+    for i in 0..192 {
+        assert sys1.clay_bands[i] == sys2.clay_bands[i]
+        let _ = distinct.insert(sys1.clay_bands[i])
+        if sys1.clay_bands[i] != sys3.clay_bands[i] {
+            diffs += 1
+        }
+    }
+    assert distinct.len() >= 5
+    assert diffs > 0
+
+    let b_neg = sys1.get_band(10, -500, -25)
+    let b_pos = sys1.get_band(10, 500, -25)
+    assert distinct.contains(b_neg)
+    assert distinct.contains(b_pos)
+}
+
+test "eroded badlands pillars and frozen ocean icebergs generate blocks" {
+    let resolver = sc_make_test_resolver()
+    let sys = SurfaceSystem264.new(20260930, DimensionKind.Overworld, resolver, false)
+
+    let pillar_blocks: u64 = 0
+    for cx in 0..4 {
+        let chunk = sc_make_solid_chunk(cx.to_i32(), 0, BIOME_ERODED_BADLANDS, 62, resolver.blocks.stone)
+        for lz in 0..16 {
+            for lx in 0..16 {
+                let bx = cx.to_i32() * 16 + lx.to_i32()
+                let bz = lz.to_i32()
+                let new_h = sys.eroded_badlands_extension(mut chunk, bx, bz, 63)
+                if new_h > 64 {
+                    pillar_blocks += 1
+                }
+            }
+        }
+    }
+    assert pillar_blocks > 0
+
+    let ice_placed: u64 = 0
+    for cx in 0..6 {
+        let chunk = sc_make_solid_chunk(cx.to_i32(), 0, BIOME_FROZEN_OCEAN, 45, resolver.blocks.stone)
+        for wy in 46i32..63i32 {
+            let rel = (wy + 64).to_u64()
+            let si = rel >> 4
+            let ly = rel & 15
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    let _ = chunk.sections[si].set_block(lx, ly, lz, resolver.blocks.water)
+                }
+            }
+        }
+        for lz in 0..16 {
+            for lx in 0..16 {
+                let bx = cx.to_i32() * 16 + lx.to_i32()
+                let bz = lz.to_i32()
+                sys.frozen_ocean_extension(40, BIOME_FROZEN_OCEAN, mut chunk, bx, bz, 63)
+                for wy in 55i32..85i32 {
+                    let st = chunk.get_block(lx, wy, lz)
+                    if st == resolver.blocks.packed_ice || st == resolver.blocks.snow_block {
+                        ice_placed += 1
+                    }
+                }
+            }
+        }
+    }
+    assert ice_placed > 0
+}
+
+test "bedrock floor and roof gradients follow exact vanilla probabilities" {
+    let resolver = sc_make_test_resolver()
+    let sys = SurfaceSystem264.new(20260930, DimensionKind.Overworld, resolver, false)
+
+    let c64: u64 = 0
+    let c62: u64 = 0
+    let c59: u64 = 0
+    for z in 0..32 {
+        for x in 0..32 {
+            if sys.bedrock_floor_at(x.to_i32(), -64, z.to_i32(), -64) { c64 += 1 }
+            if sys.bedrock_floor_at(x.to_i32(), -62, z.to_i32(), -64) { c62 += 1 }
+            if sys.bedrock_floor_at(x.to_i32(), -59, z.to_i32(), -64) { c59 += 1 }
+        }
+    }
+    assert c64 == 1024
+    assert c59 == 0
+    assert c62 > 450 && c62 < 750
+
+    let r127: u64 = 0
+    let r125: u64 = 0
+    let r122: u64 = 0
+    for z in 0..32 {
+        for x in 0..32 {
+            if sys.bedrock_roof_at(x.to_i32(), 127, z.to_i32(), 127) { r127 += 1 }
+            if sys.bedrock_roof_at(x.to_i32(), 125, z.to_i32(), 127) { r125 += 1 }
+            if sys.bedrock_roof_at(x.to_i32(), 122, z.to_i32(), 127) { r122 += 1 }
+        }
+    }
+    assert r127 == 1024
+    assert r122 == 0
+    assert r125 > 450 && r125 < 750
+}
+
+test "vanilla carvers match LegacyRandom pack, populate CarvingMask, and indexed equals direct" {
+    let pack = provide { std.sys.SystemFs } {
+        let p = CarverConfigPack.defaults()
+        let exists = try { std.sys.Fs.exists(SC_TEST_VANILLA_DATA)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            let loaded = try {
+                Option.Some(CarverConfigPack.load_from_vanilla_data(SC_TEST_VANILLA_DATA)?)
+            } catch {
+                xb_worldgen_noise.WorldgenDataError.Io(_) => .None,
+                xb_worldgen_noise.WorldgenDataError.Parse(_) => .None,
+            }
+            assert loaded.is_some()
+            if loaded is .Some(lp) {
+                p = lp
+            }
+        }
+        p
+    }
+    let ctx = CarverContext { min_gen_y: -64, gen_depth: 384, sea_level: 63 }
+    let index = CarverRegionIndex.build(20260930, DimensionKind.Overworld, pack, -2, 2, -2, 2)
+    assert index.entries.len() > 0
+
+    let found_carved = false
+    for cx_i in 0..4 {
+        let cx = cx_i.to_i32() - 1
+        for cz_i in 0..4 {
+            let cz = cz_i.to_i32() - 1
+            let direct = CarvingMask.new(-63, 312)
+            let indexed = CarvingMask.new(-63, 312)
+            generate_carving_mask(20260930, DimensionKind.Overworld, cx, cz, ctx, pack, mut direct)
+            index.fill_mask(20260930, DimensionKind.Overworld, pack, ctx, cx, cz, mut indexed)
+            let dw = direct.words()
+            let iw = indexed.words()
+            assert dw.len() == iw.len()
+            for wi in 0..dw.len() {
+                assert dw[wi] == iw[wi]
+            }
+            if !direct.is_empty() {
+                found_carved = true
+            }
+        }
+    }
+    assert found_carved
+
+    let nctx = CarverContext { min_gen_y: 0, gen_depth: 128, sea_level: 32 }
+    let nmask = CarvingMask.new(1, 120)
+    generate_carving_mask(20260930, DimensionKind.Nether, 0, 0, nctx, pack, mut nmask)
+
+    let blocks = WorldgenBlocks.default_fallback()
+    let chunk = sc_make_solid_chunk(0, 0, BIOME_PLAINS, 63, blocks.stone)
+    let _ = chunk.set_block(0, -64, 0, blocks.bedrock)
+    let mask = apply_vanilla_carvers(20260930, DimensionKind.Overworld, mut chunk, blocks, pack)
+    assert chunk.get_block(0, -64, 0) == blocks.bedrock
+    assert mask.words().len() > 0
+}
+
+test "blending data and height_to_offset match 26.3 fixture bit-for-bit" {
+    let ok = provide { std.sys.SystemFs } {
+        let exists = try { std.sys.Fs.exists(SC_TEST_BLENDING_FIXTURE)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return
+        }
+        try {
+            let bytes = std.sys.Fs.read(SC_TEST_BLENDING_FIXTURE)?
+            let root = std.json.Cursor.new(bytes.view_of())
+            let h_cur = root.field("heights")?
+            let heights: Vec<f32> = []
+            loop () {
+                let el = h_cur.next_elem()?
+                match el {
+                    .None => break,
+                    .Some(ec) => {
+                        heights.push(std.f32.from_bits(ec.as_u64()?.to_u32()))
+                        continue()
+                    },
+                }
+            }
+            let bd = BlendingData.from_packed(-4, 20, .Some(heights.view_of()))
+
+            let gh_cur = root.field("getHeight")?
+            loop () {
+                let el = gh_cur.next_elem()?
+                match el {
+                    .None => break,
+                    .Some(rc) => {
+                        let r = rc
+                        let x = sc_read_i64_elem(mut r)?
+                        let z = sc_read_i64_elem(mut r)?
+                        let want_bits = sc_read_u64_elem(mut r)?
+                        let got = bd.get_height(x.to_i32(), z.to_i32())
+                        assert got.to_bits() == want_bits.to_u32()
+                        continue()
+                    },
+                }
+            }
+
+            let got_iter = bd.collect_heights(0, 0)
+            let ih_cur = root.field("iterateHeights")?
+            let idx: u64 = 0
+            loop () {
+                let el = ih_cur.next_elem()?
+                match el {
+                    .None => break,
+                    .Some(rc) => {
+                        let r = rc
+                        let wx = sc_read_i64_elem(mut r)?
+                        let wz = sc_read_i64_elem(mut r)?
+                        let want_bits = sc_read_u64_elem(mut r)?
+                        assert idx < got_iter.len()
+                        let (gx, gz, gh) = got_iter[idx]
+                        assert gx == wx.to_i32()
+                        assert gz == wz.to_i32()
+                        assert gh.to_bits() == want_bits.to_u32()
+                        idx += 1
+                        continue()
+                    },
+                }
+            }
+            assert idx == got_iter.len()
+
+            let hto_cur = root.field("heightToOffset")?
+            loop () {
+                let el = hto_cur.next_elem()?
+                match el {
+                    .None => break,
+                    .Some(pc) => {
+                        let p = pc
+                        let in_bits = sc_read_i64_elem(mut p)?
+                        let want_bits = sc_read_i64_elem(mut p)?
+                        let got = height_to_offset(std.f64.from_bits(in_bits.cast_unsigned()))
+                        assert got.to_bits() == want_bits.cast_unsigned()
+                        continue()
+                    },
+                }
+            }
+
+            let neigh: Vec<(i32, i32, BlendingData)> = [(0, 0, bd)]
+            let blender = Blender.from_neighbors(1, 0, move neigh)
+            assert !blender.is_empty()
+            assert blender.has_carving_filter()
+            let (a, o) = blender.blend_offset_and_factor(16, 0)
+            assert a >= 0.0f32 && a <= 1.0f32
+            assert o != 0.0f32
+            let out = blender.blend_offset_and_factor_volume(16, 31, 0, 15)
+            let (cx_n, cz_n) = out.cell_counts()
+            assert cx_n > 0 && cz_n > 0
+            true
+        } catch {
+            std.json.Bad { .. } => false,
+            std.sys.IoError { .. } => false,
+        }
+    }
+    assert ok
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sc_zero_alloc_rule_loop(
+    rule: CompiledSurfaceRule,
+    mut ctx: SurfaceEvalContext,
+    sys: SurfaceSystem264,
+    chunk: xb_world_core.ChunkColumn,
+    wg: [i32; 256],
+) -> u64 {
+    let hits: u64 = 0
+    for z in 0..16 {
+        ctx.begin_column(z.to_i32(), 0, z, 0, 3, 60)
+        for y in 0..16 {
+            ctx.begin_block(64 - y.to_i32(), y.to_i32() + 1, std.i32.MIN, BIOME_PLAINS, 100)
+            if rule.try_apply(mut ctx, sys, chunk, wg) is .Some(_) {
+                hits += 1
+            }
+        }
+    }
+    hits
+}
+
+test "compiled surface rule evaluation is strictly zero-alloc" {
+    let ok = provide { std.sys.SystemFs } {
+        let exists = try { std.sys.Fs.exists(SC_TEST_VANILLA_DATA)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return
+        }
+        try {
+            let pack = SurfaceRulePack.load_from_vanilla_data(SC_TEST_VANILLA_DATA)?
+            let src = pack.parse_settings_rule("overworld")?
+            let resolver = sc_make_test_resolver()
+            let noises = SurfaceNoiseSet.seeded(20260930, false)
+            let sys = SurfaceSystem264.with_noises(20260930, 63, resolver.blocks.stone, resolver, move noises, false)
+            let rule = CompiledSurfaceRule.compile(src, resolver, sys.noises, -64, 384, 63, 20260930, false)
+            let ctx = SurfaceEvalContext.for_rule(rule)
+            let chunk = sc_make_solid_chunk(0, 0, BIOME_PLAINS, 64, resolver.blocks.stone)
+            let wg: [i32; 256] = [65; 256]
+            let hits = sc_zero_alloc_rule_loop(rule, mut ctx, sys, chunk, wg)
+            assert hits > 0
+            true
+        } catch {
+            xb_worldgen_noise.WorldgenDataError.Io(_) => false,
+            xb_worldgen_noise.WorldgenDataError.Parse(_) => false,
+        }
+    }
+    assert ok
+}
+
+test "SurfaceNoiseSet.from_random_state matches RandomState264 NoiseStack263 bit-for-bit" {
+    let ok = provide { std.sys.SystemFs } {
+        let exists = try { std.sys.Fs.exists(SC_TEST_VANILLA_DATA)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return
+        }
+        try {
+            let noise_pack = xb_worldgen_noise.NoisePack264.load_from_vanilla_data(SC_TEST_VANILLA_DATA)?
+            let rs = xb_worldgen_noise.RandomState264.create(noise_pack, "minecraft:overworld", 20260930)?
+            let resolver = sc_make_test_resolver()
+            let sys = SurfaceSystem264.from_random_state(mut rs, resolver.blocks.stone, resolver)
+            assert sys.noises.use_stacks
+            assert sys.noises.stacks.len() >= 24
+
+            let check_ids: Vec<str> = [
+                "minecraft:clay_bands_offset",
+                "minecraft:badlands_pillar",
+                "minecraft:badlands_pillar_roof",
+                "minecraft:badlands_surface",
+                "minecraft:iceberg_pillar",
+                "minecraft:iceberg_pillar_roof",
+                "minecraft:iceberg_surface",
+                "minecraft:surface",
+                "minecraft:surface_secondary",
+                "minecraft:calcite",
+                "minecraft:gravel",
+                "minecraft:gravel_layer",
+                "minecraft:ice",
+                "minecraft:ice_cave_gradient",
+                "minecraft:nether_state_selector",
+                "minecraft:nether_wart",
+                "minecraft:netherrack",
+                "minecraft:packed_ice",
+                "minecraft:patch",
+                "minecraft:powder_snow",
+                "minecraft:small_patch",
+                "minecraft:soul_sand_layer",
+                "minecraft:sulfur_cave_gradient",
+                "minecraft:surface_swamp",
+            ]
+            for i in 0..check_ids.len() {
+                let id = check_ids[i]
+                let slot = sys.noises.slot_of(id)
+                let want = rs.noise_value(id, 13.5, 42.25, -71.75)
+                let got_f32 = sys.noises.sample_f32(slot, 13.5, 42.25, -71.75)
+                let got_f64 = sys.noises.sample(slot, 13.5, 42.25, -71.75).to_f32()
+                assert got_f32.to_bits() == want.to_bits()
+                assert got_f64.to_bits() == want.to_bits()
+            }
+
+            // Confirm zero-alloc compiled surface rule evaluation over NoiseStack263 backend.
+            let rule_pack = SurfaceRulePack.load_from_vanilla_data(SC_TEST_VANILLA_DATA)?
+            let src = rule_pack.parse_settings_rule("overworld")?
+            let rule = CompiledSurfaceRule.compile(src, resolver, sys.noises, -64, 384, 63, 20260930, false)
+            let ctx = SurfaceEvalContext.for_rule(rule)
+            let chunk = sc_make_solid_chunk(0, 0, BIOME_PLAINS, 64, resolver.blocks.stone)
+            let wg: [i32; 256] = [65; 256]
+            let hits = sc_zero_alloc_rule_loop(rule, mut ctx, sys, chunk, wg)
+            assert hits > 0
+            true
+        } catch {
+            xb_worldgen_noise.WorldgenDataError.Io(_) => false,
+            xb_worldgen_noise.WorldgenDataError.Parse(_) => false,
+        }
+    }
+    assert ok
+}

@@ -1,0 +1,280 @@
+/// Chunked compressed streaming `.xbreplay` container codec and `ReplayReader`.
+///
+/// Container layout (little-endian):
+///   Header:
+///     magic[4]         = "XBRP"
+///     version: u16     = 1
+///     protocol: i32    = 775 (default for MC 26.4)
+///     server_name      = u32 len + UTF-8 bytes
+///     start_epoch_ms: u64
+///     codec: u8        = 0 (raw) | 1 (zlib)
+///     window_ticks: u64
+///     base_tick: u64
+///     duration_ms: u32
+///     chunk_count: u32
+///     total_records: u64
+///     roster_count: u32 + entries (entity_id: i32, uuid[16], name)
+///   Chunks[chunk_count]:
+///     magic[4]         = "XBCK"
+///     first_tick: u64
+///     last_tick: u64
+///     record_count: u32
+///     raw_len: u32
+///     compressed_len: u32
+///     crc32: u32       = CRC32 of uncompressed raw chunk bytes
+///     payload[compressed_len]
+namespace xb_replay
+
+priv fn write_chunk_block(c: ReplayChunk, mut out: std.bytes.Bytes) {
+    push_magic4(mut out, XBCHUNK_MAGIC)
+    out.push_u64_le(c.first_tick)
+    out.push_u64_le(c.last_tick)
+    out.push_u32_le(c.record_count)
+    out.push_u32_le(c.raw_len)
+    out.push_u32_le(c.payload.len().to_u32())
+    out.push_u32_le(c.crc32)
+    out.push_bytes(c.payload.view_of())
+}
+
+priv fn pack_pending_chunk(r: ReplayRecorder) -> Option<ReplayChunk> {
+    if r.pending.is_empty() {
+        return .None
+    }
+    let first_tick = r.pending[0].tick
+    let last_tick = first_tick
+    let raw = std.bytes.Bytes.with_capacity(r.pending_bytes)
+    let i: u64 = 0
+    while i < r.pending.len() {
+        let t = r.pending[i].tick
+        if t < first_tick {
+            first_tick = t
+        }
+        if t > last_tick {
+            last_tick = t
+        }
+        encode_record(r.pending[i], mut raw)
+        i += 1
+    }
+    .Some(pack_chunk(first_tick, last_tick, r.pending.len().to_u32(), raw.view_of(), r.config.codec))
+}
+
+/// Encodes the recorder's chunks and pending records into a complete `.xbreplay`
+/// byte buffer (pure; zero effects).
+pub fn encode_xbreplay(r: ReplayRecorder) -> Vec<u8> {
+    let tail_opt = pack_pending_chunk(r)
+    let extra_chunks: u32 = if tail_opt.is_some() { 1 } else { 0 }
+    let chunk_count = r.chunks.len().to_u32() + extra_chunks
+    let total_records = r.retained_record_count()
+
+    let est: u64 = 128 + r.config.server_name.len() + r.roster_tracked.len() * 32
+    let ci: u64 = 0
+    while ci < r.chunks.len() {
+        est += 36 + r.chunks[ci].payload.len()
+        ci += 1
+    }
+    if tail_opt is .Some(tc) {
+        est += 36 + tc.payload.len()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(est)
+    push_magic4(mut out, XBREPLAY_MAGIC)
+    out.push_u16_le(FORMAT_VERSION)
+    push_i32_le(mut out, r.config.protocol)
+    push_str_lp(mut out, r.config.server_name)
+    out.push_u64_le(r.config.start_epoch_ms)
+    out.push_byte(r.config.codec)
+    out.push_u64_le(r.config.window_ticks)
+    out.push_u64_le(r.base_tick)
+    out.push_u32_le(r.duration_ms())
+    out.push_u32_le(chunk_count)
+    out.push_u64_le(total_records)
+
+    out.push_u32_le(r.roster_tracked.len().to_u32())
+    let ri: u64 = 0
+    while ri < r.roster_tracked.len() {
+        let e = r.roster_tracked[ri].entry
+        push_i32_le(mut out, e.entity_id)
+        push_uuid16(mut out, e.uuid)
+        push_str_lp(mut out, e.name)
+        ri += 1
+    }
+
+    let i: u64 = 0
+    while i < r.chunks.len() {
+        write_chunk_block(r.chunks[i], mut out)
+        i += 1
+    }
+    if tail_opt is .Some(tc) {
+        write_chunk_block(tc, mut out)
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Writes the encoded `.xbreplay` container to `path`.
+pub fn write_xbreplay(r: ReplayRecorder, path: str) needs { std.sys.Fs } fails { ReplayError } {
+    let bytes = encode_xbreplay(r)
+    std.sys.Fs.write(path, bytes) catch {
+        err => { fail .Io(std.text.show(err)) },
+    }
+}
+
+/// Flushes fixed rings and pending buffered records, then writes a
+/// self-contained `.xbreplay` snapshot to `path`.
+pub fn dump_xbreplay(mut r: ReplayRecorder, path: str) needs { std.sys.Fs } fails { ReplayError } {
+    r.flush_fixed_rings()
+    r.flush_chunk()
+    write_xbreplay(r, path)?
+}
+
+// ---- ReplayReader ----
+
+@derive(Copy)
+pub struct ReplayReader {
+    pub max_inflate_bytes: u64,
+}
+
+pub fn ReplayReader.new() -> ReplayReader {
+    ReplayReader { max_inflate_bytes: DEFAULT_MAX_INFLATE_BYTES }
+}
+
+pub fn ReplayReader.with_limit(max_inflate_bytes: u64) -> ReplayReader {
+    ReplayReader { max_inflate_bytes }
+}
+
+/// Decodes and validates a `.xbreplay` buffer using the default 64 MiB inflate cap.
+pub fn ReplayReader.decode_bytes(bytes: [u8]) -> DecodedReplay fails { ReplayError } {
+    ReplayReader.decode_bytes_with_limit(bytes, DEFAULT_MAX_INFLATE_BYTES)?
+}
+
+/// Decodes and validates a `.xbreplay` buffer enforcing a hard `max_inflate_bytes`
+/// cap across all chunks (zip-bomb protection).
+pub fn ReplayReader.decode_bytes_with_limit(
+    bytes: [u8],
+    max_inflate_bytes: u64,
+) -> DecodedReplay fails { ReplayError } {
+    let pos: u64 = 0
+    match_magic4(bytes, mut pos, XBREPLAY_MAGIC)?
+    let version = read_u16_le(bytes, mut pos)?
+    if version != FORMAT_VERSION {
+        fail .UnsupportedVersion(version)
+    }
+    let protocol = read_i32_le(bytes, mut pos)?
+    let server_name = read_str_lp(bytes, mut pos, DEFAULT_MAX_STRING_BYTES)?
+    let start_epoch_ms = read_u64_le(bytes, mut pos)?
+    let codec = read_u8(bytes, mut pos)?
+    if codec != CODEC_RAW && codec != CODEC_ZLIB {
+        fail .UnsupportedCodec(codec)
+    }
+    let window_ticks = read_u64_le(bytes, mut pos)?
+    let base_tick = read_u64_le(bytes, mut pos)?
+    let duration_ms = read_u32_le(bytes, mut pos)?
+    let chunk_count = read_u32_le(bytes, mut pos)?
+    if chunk_count > DEFAULT_MAX_CHUNKS {
+        fail .InvalidLength
+    }
+    let total_records = read_u64_le(bytes, mut pos)?
+
+    let roster_count = read_u32_le(bytes, mut pos)?
+    if roster_count > DEFAULT_MAX_ROSTER_ENTRIES {
+        fail .InvalidLength
+    }
+    let rem_after_roster_count = bytes.len() - pos
+    let roster_cap = clamp_cap_hint(roster_count.to_u64(), 24, rem_after_roster_count)
+    let roster: Vec<RosterEntry> = Vec.with_capacity(roster_cap)
+    let ri: u32 = 0
+    while ri < roster_count {
+        let entity_id = read_i32_le(bytes, mut pos)?
+        let uuid = read_uuid16(bytes, mut pos)?
+        let name = read_str_lp(bytes, mut pos, DEFAULT_MAX_STRING_BYTES)?
+        roster.push(RosterEntry { entity_id, uuid, name })
+        ri += 1
+    }
+
+    let records: Vec<ReplayRecord> = []
+    let total_inflated: u64 = 0
+    let decoded_count: u64 = 0
+
+    let ci: u32 = 0
+    while ci < chunk_count {
+        match_magic4(bytes, mut pos, XBCHUNK_MAGIC)?
+        let _first_tick = read_u64_le(bytes, mut pos)?
+        let _last_tick = read_u64_le(bytes, mut pos)?
+        let rec_count = read_u32_le(bytes, mut pos)?
+        if rec_count > DEFAULT_MAX_RECORDS_PER_CHUNK {
+            fail .InvalidLength
+        }
+        let raw_len = read_u32_le(bytes, mut pos)?.to_u64()
+        let comp_len = read_u32_le(bytes, mut pos)?.to_u64()
+        let expected_crc = read_u32_le(bytes, mut pos)?
+        let payload = read_bytes_slice(bytes, mut pos, comp_len)?
+
+        if raw_len > max_inflate_bytes - total_inflated {
+            fail .OutputTooLarge
+        }
+        let raw_bytes = decompress_chunk_payload(
+            payload,
+            codec,
+            raw_len,
+            expected_crc,
+            max_inflate_bytes - total_inflated,
+        )?
+        total_inflated += raw_bytes.len()
+
+        let cpos: u64 = 0
+        let raw_view = raw_bytes.view_of()
+        let k: u32 = 0
+        while k < rec_count {
+            let rec = decode_record(raw_view, mut cpos)?
+            records.push(move rec)
+            decoded_count += 1
+            k += 1
+        }
+        if cpos != raw_bytes.len() {
+            fail .TrailingData
+        }
+        ci += 1
+    }
+
+    if pos != bytes.len() {
+        fail .TrailingData
+    }
+    if decoded_count != total_records {
+        fail .InvalidLength
+    }
+
+    let header = ReplayHeader {
+        version,
+        protocol,
+        server_name,
+        start_epoch_ms,
+        codec,
+        window_ticks,
+        base_tick,
+        duration_ms,
+        chunk_count,
+        total_records,
+        roster,
+    }
+    DecodedReplay {
+        header,
+        chunks_decoded: chunk_count,
+        records,
+    }
+}
+
+/// Reads and validates a `.xbreplay` file from disk using the default inflate cap.
+pub fn ReplayReader.read_file(path: str) -> DecodedReplay needs { std.sys.Fs } fails { ReplayError } {
+    ReplayReader.read_file_with_limit(path, DEFAULT_MAX_INFLATE_BYTES)?
+}
+
+/// Reads and validates a `.xbreplay` file from disk with a custom inflate cap.
+pub fn ReplayReader.read_file_with_limit(
+    path: str,
+    max_inflate_bytes: u64,
+) -> DecodedReplay needs { std.sys.Fs } fails { ReplayError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        err => { fail .Io(std.text.show(err)) },
+    }
+    ReplayReader.decode_bytes_with_limit(bytes.view_of(), max_inflate_bytes)?
+}

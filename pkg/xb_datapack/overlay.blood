@@ -1,0 +1,1233 @@
+/// Tag merging, JSON asset parsing, filesystem scanning, and merged `DatapackOverlay`.
+///
+/// All parsing, tag resolution, and overlay assembly (`build_from_packs`) are pure (`caps: []`).
+/// Only `DatapackOverlay.load_dir`, `DatapackOverlay.reload`, and `DatapackLoader.load` require
+/// `std.sys.Fs`.
+namespace xb_datapack
+
+/// Validates that `bytes` contains exactly one well-formed JSON object with no trailing garbage.
+priv fn validate_root_object(bytes: [u8], label: str) -> std.json.Cursor fails { DatapackError } {
+    let root = std.json.Cursor.new(bytes)
+    let k = try { root.kind()? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("invalid JSON in $label") },
+    }
+    if k != .Object {
+        fail .InvalidJson("expected JSON object in $label")
+    }
+    let checker = std.json.Cursor.new(bytes)
+    try { checker.skip_value()? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("malformed JSON in $label") },
+    }
+    if !checker.at_end() {
+        fail .InvalidJson("trailing content after JSON object in $label")
+    }
+    root
+}
+
+priv fn raw_utf8(bytes: [u8], label: str) -> str fails { DatapackError } {
+    try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { .. } => { fail .InvalidJson("invalid UTF-8 in $label") },
+    }
+}
+
+priv fn count_json_array(c: std.json.Cursor, label: str) -> u64 fails { DatapackError } {
+    let k = try { c.kind()? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("invalid array in $label") },
+    }
+    if k != .Array {
+        fail .InvalidJson("expected JSON array in $label")
+    }
+    let cur = c
+    let count: u64 = 0
+    loop () {
+        let elem = try { cur.next_elem()? } catch {
+            std.json.Bad { .. } => { fail .InvalidJson("bad array element in $label") },
+        }
+        match elem {
+            .None => break count,
+            .Some(_) => {
+                count += 1
+                continue()
+            },
+        }
+    }
+}
+
+/// Parses a tag JSON document (`replace` bool defaulting to `false`, `values` array of strings
+/// or `{"id": "...", "required": bool}` objects).
+pub fn parse_tag_json(bytes: [u8]) -> TagLayer fails { DatapackError } {
+    let root = validate_root_object(bytes, "tag")?
+    let replace = try { root.bool_or("replace", false)? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("tag 'replace' must be boolean") },
+    }
+    let vals_c = try { root.field("values")? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("tag missing 'values' array") },
+    }
+    let vk = try { vals_c.kind()? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("tag 'values' is invalid") },
+    }
+    if vk != .Array {
+        fail .InvalidJson("tag 'values' must be an array")
+    }
+    let out: Vec<TagEntryRef> = []
+    let cur = vals_c
+    loop () {
+        let elem = try { cur.next_elem()? } catch {
+            std.json.Bad { .. } => { fail .InvalidJson("invalid tag value entry") },
+        }
+        match elem {
+            .None => break,
+            .Some(ec) => {
+                let ek = try { ec.kind()? } catch {
+                    std.json.Bad { .. } => { fail .InvalidJson("invalid tag value kind") },
+                }
+                if ek == .Str {
+                    let s = try { ec.as_str()? } catch {
+                        std.json.Bad { .. } => { fail .InvalidJson("bad tag string value") },
+                    }
+                    if s.is_empty() {
+                        fail .InvalidJson("empty tag value string")
+                    }
+                    out.push(TagEntryRef { id: s, required: true })
+                } else if ek == .Object {
+                    let opt_id = try { ec.opt_str("id")? } catch {
+                        std.json.Bad { .. } => { fail .InvalidJson("bad tag object 'id'") },
+                    }
+                    let .Some(id) = opt_id else {
+                        fail .InvalidJson("tag object entry missing 'id'")
+                    }
+                    if id.is_empty() {
+                        fail .InvalidJson("empty tag object 'id'")
+                    }
+                    let req = try { ec.bool_or("required", true)? } catch {
+                        std.json.Bad { .. } => { fail .InvalidJson("tag 'required' must be boolean") },
+                    }
+                    out.push(TagEntryRef { id, required: req })
+                } else {
+                    fail .InvalidJson("tag value must be string or object")
+                }
+                continue()
+            },
+        }
+    }
+    TagLayer { replace, values: out }
+}
+
+/// Parses and validates a recipe JSON document.
+pub fn parse_recipe_json(
+    id: str,
+    pack_name: str,
+    bytes: [u8],
+) -> RecipeEntry fails { DatapackError } {
+    let root = validate_root_object(bytes, "recipe $id")?
+    let raw_json = raw_utf8(bytes, "recipe $id")?
+    let opt_type = try { root.opt_str("type")? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("recipe $id has non-string 'type'") },
+    }
+    let .Some(recipe_type) = opt_type else {
+        fail .InvalidJson("recipe $id missing 'type'")
+    }
+    let group = try { root.str_or("group", "")? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("recipe $id has invalid 'group'") },
+    }
+    let result_id = ""
+    let result_count: i64 = 1
+    let opt_res = try { root.opt_field("result")? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("recipe $id has invalid 'result'") },
+    }
+    if opt_res is .Some(rc) {
+        let rk = try { rc.kind()? } catch {
+            std.json.Bad { .. } => { fail .InvalidJson("recipe $id result invalid") },
+        }
+        if rk == .Str {
+            result_id = try { rc.as_str()? } catch {
+                std.json.Bad { .. } => { fail .InvalidJson("recipe $id bad result string") },
+            }
+        } else if rk == .Object {
+            let opt_id = try { rc.opt_str("id")? } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if opt_id is .Some(rid) {
+                result_id = rid
+            } else {
+                let opt_item = try { rc.opt_str("item")? } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if opt_item is .Some(ritem) {
+                    result_id = ritem
+                }
+            }
+            result_count = try { rc.i64_or("count", 1)? } catch {
+                std.json.Bad { .. } => { fail .InvalidJson("recipe $id bad result count") },
+            }
+        } else {
+            fail .InvalidJson("recipe $id 'result' must be string or object")
+        }
+    }
+    RecipeEntry {
+        id: id.clone(),
+        pack_name: pack_name.clone(),
+        recipe_type,
+        group,
+        result_id,
+        result_count,
+        raw_json,
+    }
+}
+
+/// Parses and validates a loot table JSON document.
+pub fn parse_loot_table_json(
+    id: str,
+    pack_name: str,
+    bytes: [u8],
+) -> LootTableEntry fails { DatapackError } {
+    let root = validate_root_object(bytes, "loot_table $id")?
+    let raw_json = raw_utf8(bytes, "loot_table $id")?
+    let loot_type = try { root.str_or("type", "")? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("loot_table $id invalid 'type'") },
+    }
+    let random_sequence = try { root.str_or("random_sequence", "")? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("loot_table $id invalid 'random_sequence'") },
+    }
+    let opt_pools = try { root.opt_field("pools")? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("loot_table $id invalid 'pools'") },
+    }
+    let pool_count: u64 = match opt_pools {
+        .Some(pc) => count_json_array(pc, "loot_table $id pools")?,
+        .None => 0,
+    }
+    LootTableEntry {
+        id: id.clone(),
+        pack_name: pack_name.clone(),
+        loot_type,
+        pool_count,
+        random_sequence,
+        raw_json,
+    }
+}
+
+/// Parses and validates a predicate JSON document (object or JSON array of predicates).
+pub fn parse_predicate_json(
+    id: str,
+    pack_name: str,
+    bytes: [u8],
+) -> PredicateEntry fails { DatapackError } {
+    let checker = std.json.Cursor.new(bytes)
+    let k = try { checker.kind()? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("invalid JSON in predicate $id") },
+    }
+    if k != .Object && k != .Array {
+        fail .InvalidJson("predicate $id must be JSON object or array")
+    }
+    let skip_c = std.json.Cursor.new(bytes)
+    try { skip_c.skip_value()? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("malformed JSON in predicate $id") },
+    }
+    if !skip_c.at_end() {
+        fail .InvalidJson("trailing content in predicate $id")
+    }
+    let raw_json = raw_utf8(bytes, "predicate $id")?
+    let condition = if k == .Object {
+        let root = std.json.Cursor.new(bytes)
+        try { root.str_or("condition", "")? } catch {
+            std.json.Bad { .. } => { fail .InvalidJson("predicate $id invalid 'condition'") },
+        }
+    } else {
+        "minecraft:all_of"
+    }
+    PredicateEntry {
+        id: id.clone(),
+        pack_name: pack_name.clone(),
+        condition,
+        raw_json,
+    }
+}
+
+/// Parses and validates an advancement JSON document.
+pub fn parse_advancement_json(
+    id: str,
+    pack_name: str,
+    bytes: [u8],
+) -> AdvancementEntry fails { DatapackError } {
+    let root = validate_root_object(bytes, "advancement $id")?
+    let raw_json = raw_utf8(bytes, "advancement $id")?
+    let parent = try { root.opt_str("parent")? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("advancement $id invalid 'parent'") },
+    }
+    let criteria: Vec<str> = []
+    let opt_crit = try { root.opt_field("criteria")? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("advancement $id invalid 'criteria'") },
+    }
+    if opt_crit is .Some(cc) {
+        let ck = try { cc.kind()? } catch {
+            std.json.Bad { .. } => { fail .InvalidJson("advancement $id criteria invalid") },
+        }
+        if ck != .Object {
+            fail .InvalidJson("advancement $id 'criteria' must be an object")
+        }
+        let cur = cc
+        loop () {
+            let f = try { cur.next_field()? } catch {
+                std.json.Bad { .. } => { fail .InvalidJson("advancement $id bad criteria field") },
+            }
+            match f {
+                .None => break,
+                .Some(field) => {
+                    let name = try { std.text.from_utf8_slice(field.key_raw)? } catch {
+                        std.Malformed { .. } => { fail .InvalidJson("advancement $id bad criterion key") },
+                    }
+                    criteria.push(name)
+                    continue()
+                },
+            }
+        }
+    }
+    let reward_function: Option<str> = .None
+    let opt_rewards = try { root.opt_field("rewards")? } catch {
+        std.json.Bad { .. } => { fail .InvalidJson("advancement $id invalid 'rewards'") },
+    }
+    if opt_rewards is .Some(rw) {
+        let rk = try { rw.kind()? } catch {
+            std.json.Bad { .. } => { fail .InvalidJson("advancement $id rewards invalid") },
+        }
+        if rk == .Object {
+            reward_function = try { rw.opt_str("function")? } catch {
+                std.json.Bad { .. } => { fail .InvalidJson("advancement $id bad rewards.function") },
+            }
+        }
+    }
+    AdvancementEntry {
+        id: id.clone(),
+        pack_name: pack_name.clone(),
+        parent,
+        criteria,
+        reward_function,
+        raw_json,
+    }
+}
+
+priv fn tag_kind_index(kind: TagKind) -> u64 {
+    match kind {
+        .Block => 0,
+        .Item => 1,
+        .EntityType => 2,
+        .Function => 3,
+    }
+}
+
+priv fn match_tag_prefix(rest: str) -> Option<(TagKind, str)> {
+    if rest.starts_with("tags/block/") {
+        return .Some((.Block, rest[11..rest.len()].clone()))
+    }
+    if rest.starts_with("tags/blocks/") {
+        return .Some((.Block, rest[12..rest.len()].clone()))
+    }
+    if rest.starts_with("tags/item/") {
+        return .Some((.Item, rest[10..rest.len()].clone()))
+    }
+    if rest.starts_with("tags/items/") {
+        return .Some((.Item, rest[11..rest.len()].clone()))
+    }
+    if rest.starts_with("tags/entity_type/") {
+        return .Some((.EntityType, rest[17..rest.len()].clone()))
+    }
+    if rest.starts_with("tags/entity_types/") {
+        return .Some((.EntityType, rest[18..rest.len()].clone()))
+    }
+    if rest.starts_with("tags/function/") {
+        return .Some((.Function, rest[14..rest.len()].clone()))
+    }
+    if rest.starts_with("tags/functions/") {
+        return .Some((.Function, rest[15..rest.len()].clone()))
+    }
+    .None
+}
+
+priv fn error_code_and_msg(err: DatapackError) -> (str, str) {
+    match err {
+        .ZipFormat(m) => ("zip_format", m.clone()),
+        .ZipSecurity(m) => ("zip_security", m.clone()),
+        .ZipCrc(m) => ("zip_crc", m.clone()),
+        .ZipInflate(m) => ("zip_inflate", m.clone()),
+        .ZipTooLarge(m) => ("zip_too_large", m.clone()),
+        .InvalidMeta(m) => ("invalid_meta", m.clone()),
+        .MissingMacroArg(m) => ("missing_macro_arg", m.clone()),
+        .InvalidMacroKey(m) => ("invalid_macro_key", m.clone()),
+        .TagCycle(m) => ("tag_cycle", m.clone()),
+        .FunctionCycle(m) => ("function_cycle", m.clone()),
+        .InvalidJson(m) => ("invalid_json", m.clone()),
+        .InvalidId(m) => ("invalid_id", m.clone()),
+        .Io(m) => ("io", m.clone()),
+        .NotFound(m) => ("not_found", m.clone()),
+    }
+}
+
+priv fn merge_tag_layer(
+    mut tag_map: Map<str, Vec<TagEntryRef>>,
+    id: str,
+    layer: TagLayer,
+) {
+    let entries: Vec<TagEntryRef> = if layer.replace {
+        []
+    } else {
+        match tag_map.get_cloned_str(id) {
+            .Some(existing) => existing,
+            .None => [],
+        }
+    }
+    for i in 0..layer.values.len() {
+        let candidate = layer.values[i]
+        let found = for j in 0..entries.len() {
+            if entries[j].id == candidate.id {
+                if candidate.required && !entries[j].required {
+                    entries[j] = TagEntryRef { id: candidate.id.clone(), required: true }
+                }
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            entries.push(candidate.clone())
+        }
+    }
+    tag_map.insert(id.clone(), move entries)
+}
+
+priv fn contains_key(list: Vec<str>, target: str) -> bool {
+    let norm = normalize_pack_key(target)
+    for i in 0..list.len() {
+        if normalize_pack_key(list[i]) == norm {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sort_pack_names(packs: Vec<InMemoryPack>) -> Vec<u64> {
+    let indices: Vec<u64> = Vec.with_capacity(packs.len())
+    for i in 0..packs.len() {
+        indices.push(i)
+    }
+    indices.sort_by { a, b =>
+        std.text.cmp(packs[a].name, packs[b].name)
+    }
+    indices
+}
+
+priv fn compute_priority_order(
+    packs: Vec<InMemoryPack>,
+    config: LoadConfig,
+) -> (Vec<u64>, Vec<u64>) {
+    let sorted = sort_pack_names(packs)
+    let enabled_idx: Vec<u64> = []
+    let disabled_idx: Vec<u64> = []
+    let placed: Set<u64> = Set.new()
+
+    if !config.enabled_order.is_empty() {
+        for o in 0..config.enabled_order.len() {
+            let wanted = normalize_pack_key(config.enabled_order[o])
+            for s in 0..sorted.len() {
+                let idx = sorted[s]
+                if placed.contains(idx) {
+                    continue
+                }
+                let pkey = normalize_pack_key(packs[idx].name)
+                if pkey == wanted {
+                    if contains_key(config.disabled, packs[idx].name) {
+                        disabled_idx.push(idx)
+                    } else {
+                        enabled_idx.push(idx)
+                    }
+                    let _ = placed.insert(idx)
+                }
+            }
+        }
+    }
+
+    for s in 0..sorted.len() {
+        let idx = sorted[s]
+        if placed.contains(idx) {
+            continue
+        }
+        if contains_key(config.disabled, packs[idx].name) {
+            disabled_idx.push(idx)
+        } else {
+            enabled_idx.push(idx)
+        }
+    }
+    (enabled_idx, disabled_idx)
+}
+
+priv fn push_dedup(mut out: Vec<str>, mut seen: Set<str>, item: str) {
+    if seen.insert(item.clone()) {
+        out.push(item.clone())
+    }
+}
+
+priv fn resolve_tag_rec(
+    tag_map: Map<str, Vec<TagEntryRef>>,
+    tag_id: str,
+    mut visiting: Set<str>,
+    mut seen_out: Set<str>,
+    mut out: Vec<str>,
+) fails { DatapackError } {
+    if visiting.contains(tag_id) {
+        fail .TagCycle("tag reference cycle involving #$tag_id")
+    }
+    let .Some(entries) = tag_map.get_cloned_str(tag_id) else {
+        fail .NotFound("tag #$tag_id not found")
+    }
+    let _ = visiting.insert(tag_id.clone())
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if entry.id.starts_with("#") {
+            let nested = canonical_id(entry.id)
+            if !tag_map.contains_str(nested) {
+                if entry.required {
+                    let _ = visiting.remove(tag_id)
+                    fail .NotFound("required nested tag #$nested missing from #$tag_id")
+                }
+                continue
+            }
+            try {
+                resolve_tag_rec(tag_map, nested, mut visiting, mut seen_out, mut out)?
+            } catch {
+                err => {
+                    let _ = visiting.remove(tag_id)
+                    fail err
+                },
+            }
+        } else {
+            let leaf = canonical_id(entry.id)
+            push_dedup(mut out, mut seen_out, leaf)
+        }
+    }
+    let _ = visiting.remove(tag_id)
+}
+
+priv fn map_sorted_keys<V>(m: Map<str, V>) -> Vec<str> {
+    let ks = m.keys()
+    ks.sort()
+    ks
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+/// Merged runtime datapack overlay produced by scanning `datapacks/` or assembling
+/// in-memory packs.
+///
+/// Server boot/reload hook (1 line):
+/// ```blood
+/// let overlay = xb_datapack.DatapackOverlay.load_dir(datapacks_dir, xb_datapack.LoadConfig.default())
+/// ```
+pub struct DatapackOverlay {
+    packs: Vec<PackInfo>,
+    diagnostics: Vec<Diagnostic>,
+    functions: Map<str, McFunction>,
+    tags_block: Map<str, Vec<TagEntryRef>>,
+    tags_item: Map<str, Vec<TagEntryRef>>,
+    tags_entity_type: Map<str, Vec<TagEntryRef>>,
+    tags_function: Map<str, Vec<TagEntryRef>>,
+    recipes: Map<str, RecipeEntry>,
+    loot_tables: Map<str, LootTableEntry>,
+    predicates: Map<str, PredicateEntry>,
+    advancements: Map<str, AdvancementEntry>,
+    cached_load_functions: Vec<str>,
+    cached_tick_functions: Vec<str>,
+}
+
+/// Namespace struct matching the scanner/loader naming convention.
+@derive(Copy)
+pub struct DatapackLoader {}
+
+/// Returns an empty overlay with no packs, entries, or diagnostics.
+pub fn DatapackOverlay.empty() -> DatapackOverlay {
+    DatapackOverlay {
+        packs: [],
+        diagnostics: [],
+        functions: Map.new(),
+        tags_block: Map.new(),
+        tags_item: Map.new(),
+        tags_entity_type: Map.new(),
+        tags_function: Map.new(),
+        recipes: Map.new(),
+        loot_tables: Map.new(),
+        predicates: Map.new(),
+        advancements: Map.new(),
+        cached_load_functions: [],
+        cached_tick_functions: [],
+    }
+}
+
+priv fn load_single_pack_files(
+    pack: InMemoryPack,
+    mut functions: Map<str, McFunction>,
+    mut tags_block: Map<str, Vec<TagEntryRef>>,
+    mut tags_item: Map<str, Vec<TagEntryRef>>,
+    mut tags_entity_type: Map<str, Vec<TagEntryRef>>,
+    mut tags_function: Map<str, Vec<TagEntryRef>>,
+    mut recipes: Map<str, RecipeEntry>,
+    mut loot_tables: Map<str, LootTableEntry>,
+    mut predicates: Map<str, PredicateEntry>,
+    mut advancements: Map<str, AdvancementEntry>,
+    mut diags: Vec<Diagnostic>,
+) {
+    let keys = pack.files.keys()
+    keys.sort()
+    for i in 0..keys.len() {
+        let rel = keys[i]
+        let .Some(bytes) = pack.files.get_cloned_str(rel) else {
+            continue
+        }
+        let .Some((ns, rest)) = split_data_entry(rel) else {
+            continue
+        }
+        if (rest.starts_with("function/") || rest.starts_with("functions/"))
+            && rest.ends_with(".mcfunction")
+        {
+            let prefix_len: u64 = if rest.starts_with("functions/") { 10 } else { 9 }
+            let sub = strip_ext(rest[prefix_len..rest.len()].clone(), ".mcfunction")
+            if !is_valid_resource_path(sub) {
+                diags.push(Diagnostic { severity: .Error, pack_name: pack.name.clone(), path: rel.clone(), code: "invalid_id", message: "invalid function path '$sub'" })
+                continue
+            }
+            let id = "$ns:$sub"
+            let text = try { std.text.from_utf8_slice(bytes.view_of())? } catch {
+                std.Malformed { .. } => {
+                    diags.push(Diagnostic { severity: .Error, pack_name: pack.name.clone(), path: rel.clone(), code: "invalid_utf8", message: "function file is not valid UTF-8" })
+                    continue
+                },
+            }
+            let parsed = try { parse_mcfunction(id, pack.name, text)? } catch {
+                err => {
+                    let (code, msg) = error_code_and_msg(err)
+                    diags.push(Diagnostic { severity: .Error, pack_name: pack.name.clone(), path: rel.clone(), code, message: msg })
+                    continue
+                },
+            }
+            functions.insert(id, move parsed)
+            continue
+        }
+
+        if rest.starts_with("tags/") && rest.ends_with(".json") {
+            let .Some((kind, sub_file)) = match_tag_prefix(rest) else {
+                continue
+            }
+            let sub = strip_ext(sub_file, ".json")
+            if !is_valid_resource_path(sub) {
+                diags.push(Diagnostic { severity: .Error, pack_name: pack.name.clone(), path: rel.clone(), code: "invalid_id", message: "invalid tag path '$sub'" })
+                continue
+            }
+            let id = "$ns:$sub"
+            let layer = try { parse_tag_json(bytes.view_of())? } catch {
+                err => {
+                    let (code, msg) = error_code_and_msg(err)
+                    diags.push(Diagnostic { severity: .Error, pack_name: pack.name.clone(), path: rel.clone(), code, message: msg })
+                    continue
+                },
+            }
+            let idx = tag_kind_index(kind)
+            if idx == 0 {
+                merge_tag_layer(mut tags_block, id, layer)
+            } else if idx == 1 {
+                merge_tag_layer(mut tags_item, id, layer)
+            } else if idx == 2 {
+                merge_tag_layer(mut tags_entity_type, id, layer)
+            } else {
+                merge_tag_layer(mut tags_function, id, layer)
+            }
+            continue
+        }
+
+        if (rest.starts_with("recipe/") || rest.starts_with("recipes/")) && rest.ends_with(".json") {
+            let prefix_len: u64 = if rest.starts_with("recipes/") { 8 } else { 7 }
+            let sub = strip_ext(rest[prefix_len..rest.len()].clone(), ".json")
+            if !is_valid_resource_path(sub) {
+                diags.push(Diagnostic { severity: .Error, pack_name: pack.name.clone(), path: rel.clone(), code: "invalid_id", message: "invalid recipe path '$sub'" })
+                continue
+            }
+            let id = "$ns:$sub"
+            let entry = try { parse_recipe_json(id, pack.name, bytes.view_of())? } catch {
+                err => {
+                    let (code, msg) = error_code_and_msg(err)
+                    diags.push(Diagnostic { severity: .Error, pack_name: pack.name.clone(), path: rel.clone(), code, message: msg })
+                    continue
+                },
+            }
+            recipes.insert(id, move entry)
+            continue
+        }
+
+        if (rest.starts_with("loot_table/") || rest.starts_with("loot_tables/")) && rest.ends_with(".json") {
+            let prefix_len: u64 = if rest.starts_with("loot_tables/") { 12 } else { 11 }
+            let sub = strip_ext(rest[prefix_len..rest.len()].clone(), ".json")
+            if !is_valid_resource_path(sub) {
+                diags.push(Diagnostic { severity: .Error, pack_name: pack.name.clone(), path: rel.clone(), code: "invalid_id", message: "invalid loot table path '$sub'" })
+                continue
+            }
+            let id = "$ns:$sub"
+            let entry = try { parse_loot_table_json(id, pack.name, bytes.view_of())? } catch {
+                err => {
+                    let (code, msg) = error_code_and_msg(err)
+                    diags.push(Diagnostic { severity: .Error, pack_name: pack.name.clone(), path: rel.clone(), code, message: msg })
+                    continue
+                },
+            }
+            loot_tables.insert(id, move entry)
+            continue
+        }
+
+        if (rest.starts_with("predicate/") || rest.starts_with("predicates/")) && rest.ends_with(".json") {
+            let prefix_len: u64 = if rest.starts_with("predicates/") { 11 } else { 10 }
+            let sub = strip_ext(rest[prefix_len..rest.len()].clone(), ".json")
+            if !is_valid_resource_path(sub) {
+                diags.push(Diagnostic { severity: .Error, pack_name: pack.name.clone(), path: rel.clone(), code: "invalid_id", message: "invalid predicate path '$sub'" })
+                continue
+            }
+            let id = "$ns:$sub"
+            let entry = try { parse_predicate_json(id, pack.name, bytes.view_of())? } catch {
+                err => {
+                    let (code, msg) = error_code_and_msg(err)
+                    diags.push(Diagnostic { severity: .Error, pack_name: pack.name.clone(), path: rel.clone(), code, message: msg })
+                    continue
+                },
+            }
+            predicates.insert(id, move entry)
+            continue
+        }
+
+        if (rest.starts_with("advancement/") || rest.starts_with("advancements/")) && rest.ends_with(".json") {
+            let prefix_len: u64 = if rest.starts_with("advancements/") { 13 } else { 12 }
+            let sub = strip_ext(rest[prefix_len..rest.len()].clone(), ".json")
+            if !is_valid_resource_path(sub) {
+                diags.push(Diagnostic { severity: .Error, pack_name: pack.name.clone(), path: rel.clone(), code: "invalid_id", message: "invalid advancement path '$sub'" })
+                continue
+            }
+            let id = "$ns:$sub"
+            let entry = try { parse_advancement_json(id, pack.name, bytes.view_of())? } catch {
+                err => {
+                    let (code, msg) = error_code_and_msg(err)
+                    diags.push(Diagnostic { severity: .Error, pack_name: pack.name.clone(), path: rel.clone(), code, message: msg })
+                    continue
+                },
+            }
+            advancements.insert(id, move entry)
+            continue
+        }
+    }
+}
+
+priv fn validate_and_resolve_hook_tag(
+    tags_function: Map<str, Vec<TagEntryRef>>,
+    tag_id: str,
+    mut diags: Vec<Diagnostic>,
+) -> Vec<str> {
+    if !tags_function.contains_str(tag_id) {
+        return []
+    }
+    let visiting: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    try {
+        resolve_tag_rec(tags_function, tag_id, mut visiting, mut seen, mut out)?
+    } catch {
+        err => {
+            let (code, msg) = error_code_and_msg(err)
+            let mapped = if code == "tag_cycle" { "function_cycle" } else { code }
+            diags.push(Diagnostic { severity: .Error, pack_name: "", path: "#$tag_id", code: mapped, message: msg })
+            return []
+        },
+    }
+    out
+}
+
+/// Purely builds a merged `DatapackOverlay` from in-memory packs (zero `needs`).
+///
+/// Packs are ordered deterministically (lexicographic, or `config.enabled_order` first).
+/// Later packs override earlier packs for functions, recipes, loot tables, predicates,
+/// advancements, and tag layers (`replace: true` overwrites, `replace: false` appends).
+pub fn DatapackOverlay.build_from_packs(
+    packs: Vec<InMemoryPack>,
+    config: LoadConfig,
+) -> DatapackOverlay {
+    let diags: Vec<Diagnostic> = []
+    let infos: Vec<PackInfo> = []
+    let functions: Map<str, McFunction> = Map.new()
+    let tags_block: Map<str, Vec<TagEntryRef>> = Map.new()
+    let tags_item: Map<str, Vec<TagEntryRef>> = Map.new()
+    let tags_entity_type: Map<str, Vec<TagEntryRef>> = Map.new()
+    let tags_function: Map<str, Vec<TagEntryRef>> = Map.new()
+    let recipes: Map<str, RecipeEntry> = Map.new()
+    let loot_tables: Map<str, LootTableEntry> = Map.new()
+    let predicates: Map<str, PredicateEntry> = Map.new()
+    let advancements: Map<str, AdvancementEntry> = Map.new()
+
+    let (enabled_idx, disabled_idx) = compute_priority_order(packs, config)
+
+    for i in 0..enabled_idx.len() {
+        let pack = packs[enabled_idx[i]]
+        let pack_id = "file/${pack.name}"
+        let .Some(mcmeta_bytes) = pack.files.get_cloned_str("pack.mcmeta") else {
+            diags.push(Diagnostic { severity: .Error, pack_name: pack.name.clone(), path: "pack.mcmeta", code: "missing_meta", message: "pack.mcmeta not found" })
+            infos.push(PackInfo {
+                name: pack.name.clone(),
+                id: pack_id,
+                source: pack.source,
+                status: .Invalid,
+                meta: .None,
+                reason: "missing pack.mcmeta",
+            })
+            continue
+        }
+        let meta = try { parse_pack_mcmeta(mcmeta_bytes.view_of())? } catch {
+            err => {
+                let (code, msg) = error_code_and_msg(err)
+                diags.push(Diagnostic { severity: .Error, pack_name: pack.name.clone(), path: "pack.mcmeta", code, message: msg.clone() })
+                infos.push(PackInfo {
+                    name: pack.name.clone(),
+                    id: pack_id,
+                    source: pack.source,
+                    status: .Invalid,
+                    meta: .None,
+                    reason: msg,
+                })
+                continue
+            },
+        }
+        if !is_pack_compatible(meta, config) {
+            let reason = "format [${meta.min_format.major}..${meta.max_format.major}] incompatible with [${config.min_supported_format}..${config.max_supported_format}]"
+            diags.push(Diagnostic { severity: .Warning, pack_name: pack.name.clone(), path: "pack.mcmeta", code: "incompatible_format", message: reason.clone() })
+            infos.push(PackInfo {
+                name: pack.name.clone(),
+                id: pack_id,
+                source: pack.source,
+                status: .Incompatible,
+                meta: .Some(meta),
+                reason,
+            })
+            continue
+        }
+        infos.push(PackInfo {
+            name: pack.name.clone(),
+            id: pack_id,
+            source: pack.source,
+            status: .Enabled,
+            meta: .Some(meta),
+            reason: "",
+        })
+        load_single_pack_files(
+            pack,
+            mut functions,
+            mut tags_block,
+            mut tags_item,
+            mut tags_entity_type,
+            mut tags_function,
+            mut recipes,
+            mut loot_tables,
+            mut predicates,
+            mut advancements,
+            mut diags,
+        )
+    }
+
+    for i in 0..disabled_idx.len() {
+        let pack = packs[disabled_idx[i]]
+        let pack_id = "file/${pack.name}"
+        let meta_opt: Option<PackMeta> = match pack.files.get_cloned_str("pack.mcmeta") {
+            .Some(b) => {
+                try { .Some(parse_pack_mcmeta(b.view_of())?) } catch {
+                    err => {
+                        let (code, msg) = error_code_and_msg(err)
+                        diags.push(Diagnostic { severity: .Warning, pack_name: pack.name.clone(), path: "pack.mcmeta", code, message: msg })
+                        .None
+                    },
+                }
+            },
+            .None => .None,
+        }
+        infos.push(PackInfo {
+            name: pack.name.clone(),
+            id: pack_id,
+            source: pack.source,
+            status: .Disabled,
+            meta: meta_opt,
+            reason: "disabled",
+        })
+    }
+
+    let cached_load = validate_and_resolve_hook_tag(tags_function, "minecraft:load", mut diags)
+    let cached_tick = validate_and_resolve_hook_tag(tags_function, "minecraft:tick", mut diags)
+
+    DatapackOverlay {
+        packs: infos,
+        diagnostics: diags,
+        functions,
+        tags_block,
+        tags_item,
+        tags_entity_type,
+        tags_function,
+        recipes,
+        loot_tables,
+        predicates,
+        advancements,
+        cached_load_functions: cached_load,
+        cached_tick_functions: cached_tick,
+    }
+}
+
+priv fn walk_pack_dir(
+    abs_dir: str,
+    rel_prefix: str,
+    mut files: Map<str, Vec<u8>>,
+    pack_name: str,
+    mut diags: Vec<Diagnostic>,
+) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(abs_dir)? } catch {
+        std.sys.IoError { .. } => {
+            diags.push(Diagnostic { severity: .Error, pack_name: pack_name.clone(), path: rel_prefix.clone(), code: "io", message: "failed to list directory $abs_dir" })
+            return
+        },
+    }
+    let ordered: Vec<u64> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        ordered.push(i)
+    }
+    ordered.sort_by { a, b =>
+        std.text.cmp(entries[a].name, entries[b].name)
+    }
+    for i in 0..ordered.len() {
+        let entry = entries[ordered[i]]
+        let full = std.path.join(abs_dir, entry.name)
+        let rel = if rel_prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            "$rel_prefix/${entry.name}"
+        }
+        match entry.kind {
+            .Dir => {
+                walk_pack_dir(full, rel, mut files, pack_name, mut diags)
+            },
+            .File => {
+                let bytes = try { std.sys.Fs.read(full)? } catch {
+                    std.sys.IoError { .. } => {
+                        diags.push(Diagnostic { severity: .Error, pack_name: pack_name.clone(), path: rel.clone(), code: "io", message: "failed to read $full" })
+                        continue
+                    },
+                }
+                files.insert(rel, move bytes)
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Scans `datapacks_dir` for directory packs and `.zip` packs, validates `pack.mcmeta`,
+/// and builds the merged `DatapackOverlay`.
+///
+/// Missing `datapacks_dir` yields an empty overlay cleanly. Malformed packs or entries
+/// emit structured `Diagnostic` records without aborting the load.
+pub fn DatapackOverlay.load_dir(
+    datapacks_dir: str,
+    config: LoadConfig,
+) -> DatapackOverlay needs { std.sys.Fs } {
+    if datapacks_dir.is_empty() {
+        return DatapackOverlay.empty()
+    }
+    let exists = try { std.sys.Fs.exists(datapacks_dir)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return DatapackOverlay.empty()
+    }
+    let entries = try { std.sys.Fs.list(datapacks_dir)? } catch {
+        std.sys.IoError { .. } => {
+            let ov = DatapackOverlay.empty()
+            ov.diagnostics.push(Diagnostic { severity: .Error, pack_name: "", path: datapacks_dir.clone(), code: "io", message: "failed to list datapacks directory" })
+            return ov
+        },
+    }
+    let ordered: Vec<u64> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        ordered.push(i)
+    }
+    ordered.sort_by { a, b =>
+        std.text.cmp(entries[a].name, entries[b].name)
+    }
+
+    let packs: Vec<InMemoryPack> = []
+    let pre_diags: Vec<Diagnostic> = []
+    let pre_invalid: Vec<PackInfo> = []
+
+    for i in 0..ordered.len() {
+        let entry = entries[ordered[i]]
+        let full = std.path.join(datapacks_dir, entry.name)
+        match entry.kind {
+            .Dir => {
+                let files: Map<str, Vec<u8>> = Map.new()
+                walk_pack_dir(full, "", mut files, entry.name, mut pre_diags)
+                packs.push(InMemoryPack { name: entry.name.clone(), source: .Directory, files })
+            },
+            .File if entry.name.ends_with(".zip") => {
+                let raw_zip = try { std.sys.Fs.read(full)? } catch {
+                    std.sys.IoError { .. } => {
+                        pre_diags.push(Diagnostic { severity: .Error, pack_name: entry.name.clone(), path: entry.name.clone(), code: "io", message: "failed to read zip pack" })
+                        pre_invalid.push(PackInfo {
+                            name: entry.name.clone(),
+                            id: "file/${entry.name}",
+                            source: .Zip,
+                            status: .Invalid,
+                            meta: .None,
+                            reason: "failed to read zip pack",
+                        })
+                        continue
+                    },
+                }
+                let files = try { ZipArchive.read_all(raw_zip.view_of(), config.zip_limits)? } catch {
+                    err => {
+                        let (code, msg) = error_code_and_msg(err)
+                        pre_diags.push(Diagnostic { severity: .Error, pack_name: entry.name.clone(), path: entry.name.clone(), code, message: msg.clone() })
+                        pre_invalid.push(PackInfo {
+                            name: entry.name.clone(),
+                            id: "file/${entry.name}",
+                            source: .Zip,
+                            status: .Invalid,
+                            meta: .None,
+                            reason: msg,
+                        })
+                        continue
+                    },
+                }
+                packs.push(InMemoryPack { name: entry.name.clone(), source: .Zip, files })
+            },
+            _ => {},
+        }
+    }
+
+    let overlay = DatapackOverlay.build_from_packs(packs, config)
+    for i in 0..pre_invalid.len() {
+        overlay.packs.push(pre_invalid[i].clone())
+    }
+    for i in 0..pre_diags.len() {
+        overlay.diagnostics.push(pre_diags[i].clone())
+    }
+    overlay
+}
+
+/// Reloads `datapacks_dir` cleanly into a fresh `DatapackOverlay`.
+pub fn DatapackOverlay.reload(
+    datapacks_dir: str,
+    config: LoadConfig,
+) -> DatapackOverlay needs { std.sys.Fs } {
+    DatapackOverlay.load_dir(datapacks_dir, config)
+}
+
+/// Alias matching `DatapackLoader.load(...)` for callers preferring the loader type name.
+pub fn DatapackLoader.load(
+    datapacks_dir: str,
+    config: LoadConfig,
+) -> DatapackOverlay needs { std.sys.Fs } {
+    DatapackOverlay.load_dir(datapacks_dir, config)
+}
+
+/// Resolved execution list for `#minecraft:load` (cycle-safe).
+pub fn DatapackOverlay.load_functions(o: DatapackOverlay) -> Vec<str> {
+    o.cached_load_functions.clone()
+}
+
+/// Resolved execution list for `#minecraft:tick` (cycle-safe).
+pub fn DatapackOverlay.tick_functions(o: DatapackOverlay) -> Vec<str> {
+    o.cached_tick_functions.clone()
+}
+
+/// Looks up a parsed `.mcfunction` by canonical `<ns>:<path>` ID.
+pub fn DatapackOverlay.get_function(o: DatapackOverlay, id: str) -> Option<McFunction> {
+    o.functions.get_cloned_str(canonical_id(id))
+}
+
+/// Resolves and expands a `.mcfunction` by ID using safe single-pass macro substitution.
+pub fn DatapackOverlay.expand_function_by_id(
+    o: DatapackOverlay,
+    id: str,
+    args: Map<str, str>,
+) -> Vec<str> fails { DatapackError } {
+    let cid = canonical_id(id)
+    let .Some(func) = o.functions.get_cloned_str(cid) else {
+        fail .NotFound("function $cid not found")
+    }
+    expand_function(func, args)?
+}
+
+/// Recursively resolves a tag (including nested `#ns:tag` references) with cycle protection
+/// and `required: false` tolerance.
+pub fn DatapackOverlay.resolve_tag(
+    o: DatapackOverlay,
+    kind: TagKind,
+    tag_id: str,
+) -> Vec<str> fails { DatapackError } {
+    let cid = canonical_id(tag_id)
+    let visiting: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let idx = tag_kind_index(kind)
+    if idx == 0 {
+        resolve_tag_rec(o.tags_block, cid, mut visiting, mut seen, mut out)?
+    } else if idx == 1 {
+        resolve_tag_rec(o.tags_item, cid, mut visiting, mut seen, mut out)?
+    } else if idx == 2 {
+        resolve_tag_rec(o.tags_entity_type, cid, mut visiting, mut seen, mut out)?
+    } else {
+        resolve_tag_rec(o.tags_function, cid, mut visiting, mut seen, mut out)?
+    }
+    out
+}
+
+/// Convenience helper resolving a `#<ns>:<tag>` function tag with cycle protection.
+pub fn DatapackOverlay.resolve_function_tag(
+    o: DatapackOverlay,
+    tag_id: str,
+) -> Vec<str> fails { DatapackError } {
+    o.resolve_tag(.Function, tag_id)?
+}
+
+/// Looks up an indexed recipe by canonical `<ns>:<path>` ID.
+pub fn DatapackOverlay.get_recipe(o: DatapackOverlay, id: str) -> Option<RecipeEntry> {
+    o.recipes.get_cloned_str(canonical_id(id))
+}
+
+/// Looks up an indexed loot table by canonical `<ns>:<path>` ID.
+pub fn DatapackOverlay.get_loot_table(o: DatapackOverlay, id: str) -> Option<LootTableEntry> {
+    o.loot_tables.get_cloned_str(canonical_id(id))
+}
+
+/// Looks up an indexed predicate by canonical `<ns>:<path>` ID.
+pub fn DatapackOverlay.get_predicate(o: DatapackOverlay, id: str) -> Option<PredicateEntry> {
+    o.predicates.get_cloned_str(canonical_id(id))
+}
+
+/// Looks up an indexed advancement by canonical `<ns>:<path>` ID.
+pub fn DatapackOverlay.get_advancement(o: DatapackOverlay, id: str) -> Option<AdvancementEntry> {
+    o.advancements.get_cloned_str(canonical_id(id))
+}
+
+/// Returns all enabled packs in effective load order.
+pub fn DatapackOverlay.enabled_packs(o: DatapackOverlay) -> Vec<PackInfo> {
+    let out: Vec<PackInfo> = []
+    for i in 0..o.packs.len() {
+        if o.packs[i].status == .Enabled {
+            out.push(o.packs[i].clone())
+        }
+    }
+    out
+}
+
+/// Returns all disabled packs.
+pub fn DatapackOverlay.disabled_packs(o: DatapackOverlay) -> Vec<PackInfo> {
+    let out: Vec<PackInfo> = []
+    for i in 0..o.packs.len() {
+        if o.packs[i].status == .Disabled {
+            out.push(o.packs[i].clone())
+        }
+    }
+    out
+}
+
+/// Returns every discovered pack record (enabled, disabled, incompatible, and invalid).
+pub fn DatapackOverlay.all_packs(o: DatapackOverlay) -> Vec<PackInfo> {
+    o.packs.clone()
+}
+
+/// Returns all non-fatal diagnostics collected during load/reload.
+pub fn DatapackOverlay.diagnostics(o: DatapackOverlay) -> Vec<Diagnostic> {
+    o.diagnostics.clone()
+}
+
+/// Sorted list of all loaded function IDs.
+pub fn DatapackOverlay.function_ids(o: DatapackOverlay) -> Vec<str> {
+    map_sorted_keys(o.functions)
+}
+
+/// Sorted list of all loaded recipe IDs.
+pub fn DatapackOverlay.recipe_ids(o: DatapackOverlay) -> Vec<str> {
+    map_sorted_keys(o.recipes)
+}
+
+/// Sorted list of all loaded loot table IDs.
+pub fn DatapackOverlay.loot_table_ids(o: DatapackOverlay) -> Vec<str> {
+    map_sorted_keys(o.loot_tables)
+}
+
+/// Sorted list of all loaded predicate IDs.
+pub fn DatapackOverlay.predicate_ids(o: DatapackOverlay) -> Vec<str> {
+    map_sorted_keys(o.predicates)
+}
+
+/// Sorted list of all loaded advancement IDs.
+pub fn DatapackOverlay.advancement_ids(o: DatapackOverlay) -> Vec<str> {
+    map_sorted_keys(o.advancements)
+}
+
+/// Sorted list of all loaded tag IDs for `kind`.
+pub fn DatapackOverlay.tag_ids(o: DatapackOverlay, kind: TagKind) -> Vec<str> {
+    let idx = tag_kind_index(kind)
+    if idx == 0 {
+        map_sorted_keys(o.tags_block)
+    } else if idx == 1 {
+        map_sorted_keys(o.tags_item)
+    } else if idx == 2 {
+        map_sorted_keys(o.tags_entity_type)
+    } else {
+        map_sorted_keys(o.tags_function)
+    }
+}
+
+/// Serializes a compact JSON summary of loaded packs, asset counts, and diagnostics.
+pub fn DatapackOverlay.summary_json(o: DatapackOverlay) -> str {
+    let enabled = o.enabled_packs()
+    let disabled = o.disabled_packs()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"enabled\":[")
+    for i in 0..enabled.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        push_json_str(mut out, enabled[i].name)
+    }
+    out.push_str("],\"disabled\":[")
+    for i in 0..disabled.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        push_json_str(mut out, disabled[i].name)
+    }
+    out.push_str("],\"counts\":{\"functions\":")
+    out.push_u64(o.functions.len())
+    out.push_str(",\"tags_block\":")
+    out.push_u64(o.tags_block.len())
+    out.push_str(",\"tags_item\":")
+    out.push_u64(o.tags_item.len())
+    out.push_str(",\"tags_entity_type\":")
+    out.push_u64(o.tags_entity_type.len())
+    out.push_str(",\"tags_function\":")
+    out.push_u64(o.tags_function.len())
+    out.push_str(",\"recipes\":")
+    out.push_u64(o.recipes.len())
+    out.push_str(",\"loot_tables\":")
+    out.push_u64(o.loot_tables.len())
+    out.push_str(",\"predicates\":")
+    out.push_u64(o.predicates.len())
+    out.push_str(",\"advancements\":")
+    out.push_u64(o.advancements.len())
+    out.push_str(",\"load_functions\":")
+    out.push_u64(o.cached_load_functions.len())
+    out.push_str(",\"tick_functions\":")
+    out.push_u64(o.cached_tick_functions.len())
+    out.push_str(",\"diagnostics\":")
+    out.push_u64(o.diagnostics.len())
+    out.push_str("}}")
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => "{}",
+    }
+}

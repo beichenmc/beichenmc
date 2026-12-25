@@ -1,0 +1,128 @@
+/// Unit tests for the extracted canonical entity engines:
+/// `move_engine`, `vehicle_engine`, `entity_sync_engine`, `despawn_engine`, and `waypoint_engine`.
+namespace xb_entity
+
+test "move_engine: angle wrapping, pitch snapping, horiz clamp, invalid detection, and border lerp" {
+    assert omv_wrap_deg_f32(180.0f32) == -180.0f32
+    assert omv_wrap_deg_f32(-181.0f32) == 179.0f32
+    assert omv_wrap_deg_f32(360.0f32) == 0.0f32
+
+    assert omv_snap_x_rot(95.0f32) == 90.0f32
+    assert omv_snap_x_rot(-120.0f32) == -90.0f32
+    assert omv_snap_x_rot(45.0f32) == 45.0f32
+
+    assert omv_clamp_horiz(4.0e7) == 3.0e7
+    assert omv_clamp_horiz(-4.0e7) == -3.0e7
+    assert omv_clamp_horiz(12.5) == 12.5
+
+    assert !omv_contains_invalid(1.0, 64.0, -2.0, 0.0f32, 0.0f32)
+    assert omv_contains_invalid(std.f64.NAN, 0.0, 0.0, 0.0f32, 0.0f32)
+    assert !omv_contains_invalid(0.0, std.f64.INFINITY, 0.0, 0.0f32, 0.0f32)
+    assert omv_contains_invalid(0.0, 0.0, 0.0, std.f32.INFINITY, 0.0f32)
+    assert omv_contains_invalid(0.0, 0.0, 0.0, std.f32.NAN, 0.0f32)
+
+    let b = omv_border_static(10.0, -20.0, 100.0)
+    assert b.min_x == -40.0
+    assert b.max_x == 60.0
+    assert b.min_z == -70.0
+    assert b.max_z == 30.0
+
+    let bl = omv_border_lerp(0.0, 0.0, 20.0, 40.0, 10u64, 5u64)
+    assert bl.max_x == 14.0
+    assert bl.min_x == -14.0
+}
+
+test "move_engine: voxel collision stops moving AABB flush against solid block face" {
+    let moving = xb_math.Aabb.new(0.2, 1.0, 0.2, 0.8, 2.8, 0.8)
+    let floor_parts: Vec<xb_math.Aabb> = [xb_math.Aabb.new(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)]
+    // Moving down by -0.5 starts flush on y=1.0 -> clamped to 0.0
+    assert omv_voxel_collide(1, moving, floor_parts, -0.5) == 0.0
+
+    let raised = xb_math.Aabb.new(0.2, 1.25, 0.2, 0.8, 3.05, 0.8)
+    // Moving down by -1.0 hits top face at y=1.0 -> displacement clamped to -0.25
+    let dy = omv_voxel_collide(1, raised, floor_parts, -1.0)
+    assert std.f64.abs(dy - (-0.25)) < 1.0e-9
+
+    let wall_parts: Vec<xb_math.Aabb> = [xb_math.Aabb.new(2.0, 0.0, 0.0, 3.0, 2.0, 1.0)]
+    let side = xb_math.Aabb.new(1.0, 0.0, 0.2, 1.6, 1.8, 0.8)
+    // Moving +X by 1.0 hits x=2.0 -> displacement clamped to +0.4
+    let dx = omv_voxel_collide(0, side, wall_parts, 1.0)
+    assert std.f64.abs(dx - 0.4) < 1.0e-9
+}
+
+test "vehicle_engine: kinds, rail exits, cardinal rotation, dismount offsets, and escape vector" {
+    match omv_vehicle_kind("oak_boat") {
+        .Ok(k) => assert k >= 0,
+        .Err(_) => assert false,
+    }
+    match omv_vehicle_kind("minecart") {
+        .Ok(k) => assert k >= 0,
+        .Err(_) => assert false,
+    }
+    match omv_vehicle_kind("unknown_vehicle_xyz") {
+        .Ok(_) => assert false,
+        .Err(_) => {},
+    }
+
+    let ns = omv_rail_exits("north_south")
+    assert ns.len() == 6u64 && ns[2] == -1 && ns[5] == 1
+    let ew = omv_rail_exits("east_west")
+    assert ew.len() == 6u64 && ew[0] == -1 && ew[3] == 1
+
+    assert omv_clockwise((0, -1)) == (1, 0)
+    assert omv_clockwise((1, 0)) == (0, 1)
+    assert omv_clockwise((0, 1)) == (-1, 0)
+    assert omv_clockwise((-1, 0)) == (0, -1)
+
+    let offs = omv_offsets_for_direction(omv_from_y_rot(0.0f32))
+    assert offs.len() >= 4u64
+
+    let esc = omv_escape_vector(1.375f32, 0.6f32, 0.0f32)
+    assert esc.x == 0.0
+    assert esc.z > 0.0
+}
+
+test "entity_sync_engine: skips blanks, reports malformed JSON, and emits initial sync packets" {
+    let bad = "\n{not json}\n"
+    let bad_out = run_entity_sync_jsonl(bad)
+    assert bad_out.contains("case 1\n")
+    assert bad_out.contains("error ")
+    let bad_tok = run_entity_sync_jsonl("!!!")
+    assert bad_tok.contains("error json ")
+
+    let sample = "{\"type\":\"minecraft:zombie\",\"kinds\":[\"move\"],\"init\":{\"x\":0.0,\"y\":64.0,\"z\":0.0,\"yrot\":0.0,\"xrot\":0.0,\"yhead\":0.0,\"og\":true,\"dx\":0.0,\"dy\":0.0,\"dz\":0.0},\"ticks\":[{\"x\":0.1,\"y\":64.0,\"z\":0.0,\"yrot\":0.0,\"xrot\":0.0,\"yhead\":0.0,\"og\":true,\"dx\":0.1,\"dy\":0.0,\"dz\":0.0,\"sync\":true}]}"
+    let out = run_entity_sync_jsonl(sample)
+    assert out.starts_with("case 0\n")
+    assert !out.contains("error ")
+}
+
+test "despawn_engine: keeps near/persistent mobs, despawns far hostile mobs, and handles bad JSON" {
+    let bad = "{bad json"
+    let bad_out = run_despawn_jsonl(bad)
+    assert bad_out.contains("case 0\n")
+    assert bad_out.contains("error ")
+
+    let far_hostile = "{\"peaceful\":false,\"players\":[{\"x\":0.0,\"y\":64.0,\"z\":0.0,\"spectator\":false}],\"mobs\":[{\"type\":\"minecraft:zombie\",\"bucket\":false,\"x\":200.0,\"y\":64.0,\"z\":0.0,\"seed\":1,\"no_action\":0,\"persist\":false,\"states\":[]}],\"ticks\":1}"
+    let out_far = run_despawn_jsonl(far_hostile)
+    assert out_far.starts_with("case 0\n")
+    assert !out_far.contains("error ")
+    assert out_far.contains("removed") || out_far.contains("discard") || out_far.contains("dead") || out_far.contains("1")
+
+    let persistent_far = "{\"peaceful\":false,\"players\":[{\"x\":0.0,\"y\":64.0,\"z\":0.0,\"spectator\":false}],\"mobs\":[{\"type\":\"minecraft:zombie\",\"bucket\":false,\"x\":200.0,\"y\":64.0,\"z\":0.0,\"seed\":1,\"no_action\":0,\"persist\":true,\"states\":[]}],\"ticks\":1}"
+    let out_keep = run_despawn_jsonl(persistent_far)
+    assert out_keep.starts_with("case 0\n")
+    assert !out_keep.contains("error ")
+    assert out_keep != out_far
+}
+
+test "waypoint_engine: blank line emits EOF error, tracks join/move/tick/leave without errors" {
+    let blank_out = run_waypoint_jsonl(" \n")
+    assert blank_out.contains("case 0\n")
+    assert blank_out.contains("error json EOF while parsing a value at line 1 column 0\n")
+
+    let sample = "{\"ops\":[{\"op\":\"make\",\"eid\":1,\"x\":0.0,\"y\":64.0,\"z\":0.0,\"cx\":0,\"cz\":0,\"vd\":8,\"style\":\"minecraft:default\"},{\"op\":\"make\",\"eid\":2,\"x\":50.0,\"y\":64.0,\"z\":0.0,\"cx\":3,\"cz\":0,\"vd\":8,\"style\":\"minecraft:default\"},{\"op\":\"join\",\"eid\":1,\"dim\":0},{\"op\":\"join\",\"eid\":2,\"dim\":0},{\"op\":\"tick\"},{\"op\":\"move\",\"eid\":2,\"x\":55.0,\"y\":64.0,\"z\":0.0},{\"op\":\"tick\"},{\"op\":\"leave\",\"eid\":2}]}"
+    let out = run_waypoint_jsonl(sample)
+    assert out.starts_with("case 0\n")
+    assert !out.contains("error ")
+    assert out.contains("tick 0") && out.contains("00000000-0000-0000-0000-")
+}

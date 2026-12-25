@@ -1,0 +1,290 @@
+/// Loader for MC 26.4 `vanilla-data/worldgen/worldgen/{noise,noise_settings}/*.json`.
+/// Parsing functions are pure (`caps: []`); filesystem loaders require `std.sys.Fs`.
+namespace xb_worldgen_noise
+
+/// Errors returned while loading or parsing worldgen JSON files.
+@derive(Show)
+pub enum WorldgenDataError {
+    Io(str)
+    Parse(str)
+}
+
+/// Parsed noise definition supporting both MC 26.4 (`base_octave`/`octave_count`/
+/// `base_amplitude`/`amplitude_modifiers`) and legacy (`firstOctave`/`amplitudes`) formats.
+pub struct NoiseParams {
+    pub name: str,
+    pub first_octave: i32,
+    pub amplitudes: Vec<f64>,
+    pub base_amplitude: f64,
+}
+
+/// Parsed `noise_settings/*.json` metadata for a dimension.
+pub struct NoiseSettingsData {
+    pub name: str,
+    pub min_y: i32,
+    pub height: i32,
+    pub sea_level: i32,
+    pub aquifers_enabled: bool,
+    pub ore_veins_enabled: bool,
+    pub default_fluid: str,
+    pub legacy_random_source: bool,
+    pub disable_mob_generation: bool,
+}
+
+/// Pure namespace struct housing worldgen JSON parsers and `Fs`-backed loaders.
+@derive(Copy)
+pub struct WorldgenDataLoader {}
+
+priv fn parse_f64_array(c: std.json.Cursor) -> Vec<f64> fails { WorldgenDataError } {
+    let out: Vec<f64> = []
+    let cur = c
+    loop () {
+        let elem = try { cur.next_elem()? } catch {
+            std.json.Bad { .. } => { fail WorldgenDataError.Parse("invalid array element") },
+        }
+        match elem {
+            .None => break out,
+            .Some(ec) => {
+                let v = try { ec.as_f64()? } catch {
+                    std.json.Bad { .. } => { fail WorldgenDataError.Parse("expected number in array") },
+                }
+                out.push(v)
+                continue()
+            },
+        }
+    }
+}
+
+/// Parses a single noise JSON document into `NoiseParams`. Pure (`caps: []`).
+pub fn WorldgenDataLoader.parse_noise_json(
+    name: str,
+    json_bytes: [u8],
+) -> NoiseParams fails { WorldgenDataError } {
+    let root = std.json.Cursor.new(json_bytes)
+
+    let opt_base_oct = try { root.opt_i64("base_octave")? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad base_octave in $name") },
+    }
+    if opt_base_oct is .Some(bo) {
+        let base_amp = try { root.f64_or("base_amplitude", 1.0)? } catch {
+            std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad base_amplitude in $name") },
+        }
+        let opt_mods = try { root.opt_field("amplitude_modifiers")? } catch {
+            std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad amplitude_modifiers in $name") },
+        }
+        let mods: Vec<f64> = match opt_mods {
+            .Some(mc) => parse_f64_array(mc)?,
+            .None => [],
+        }
+        let opt_count = try { root.opt_i64("octave_count")? } catch {
+            std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad octave_count in $name") },
+        }
+        let count: u64 = match opt_count {
+            .Some(n) if n >= 0 => n.to_u64(),
+            _ => if mods.len() > 0 { mods.len() } else { 1 },
+        }
+        let amplitudes = Vec.with_capacity<f64>(count)
+        for i in 0..count {
+            if i < mods.len() {
+                amplitudes.push(mods[i])
+            } else {
+                amplitudes.push(1.0)
+            }
+        }
+        return NoiseParams {
+            name: name.clone(),
+            first_octave: bo.to_i32(),
+            amplitudes,
+            base_amplitude: base_amp,
+        }
+    }
+
+    let first_oct = try { root.opt_i64("firstOctave")? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad firstOctave in $name") },
+    }
+    let .Some(fo) = first_oct else {
+        fail WorldgenDataError.Parse("missing base_octave/firstOctave in $name")
+    }
+    let amp_field = try { root.field("amplitudes")? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("missing amplitudes in $name") },
+    }
+    let amplitudes = parse_f64_array(amp_field)?
+    NoiseParams {
+        name: name.clone(),
+        first_octave: fo.to_i32(),
+        amplitudes,
+        base_amplitude: 1.0,
+    }
+}
+
+/// Parses a single `noise_settings/*.json` document into `NoiseSettingsData`. Pure (`caps: []`).
+pub fn WorldgenDataLoader.parse_noise_settings_json(
+    name: str,
+    json_bytes: [u8],
+) -> NoiseSettingsData fails { WorldgenDataError } {
+    let root = std.json.Cursor.new(json_bytes)
+
+    let opt_noise = try { root.opt_field("noise")? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad noise block in $name") },
+    }
+    let min_y: i32 = 0
+    let height: i32 = 256
+    if opt_noise is .Some(nc) {
+        let my = try { nc.i64_or("min_y", 0)? } catch {
+            std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad min_y in $name") },
+        }
+        let h = try { nc.i64_or("height", 256)? } catch {
+            std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad height in $name") },
+        }
+        min_y = my.to_i32()
+        height = h.to_i32()
+    }
+
+    let sea_level = try { root.i64_or("sea_level", 0)? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad sea_level in $name") },
+    }
+    let default_fluid = try { root.str_or("default_fluid", "minecraft:air")? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad default_fluid in $name") },
+    }
+    let material_rule = try { root.str_or("material_rule", "")? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad material_rule in $name") },
+    }
+    let legacy_random_source = try { root.bool_or("legacy_random_source", false)? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad legacy_random_source in $name") },
+    }
+    let disable_mob_generation = try { root.bool_or("disable_mob_generation", false)? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad disable_mob_generation in $name") },
+    }
+
+    let opt_aq_bool = try { root.opt_bool("aquifers_enabled")? } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let opt_aq_obj = try { root.opt_field("aquifers")? } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let aquifers_enabled = match opt_aq_bool {
+        .Some(b) => b,
+        .None => opt_aq_obj.is_some(),
+    }
+
+    let opt_vein_bool = try { root.opt_bool("ore_veins_enabled")? } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let ore_veins_enabled = match opt_vein_bool {
+        .Some(b) => b,
+        .None => material_rule == "minecraft:overworld",
+    }
+
+    NoiseSettingsData {
+        name: name.clone(),
+        min_y,
+        height,
+        sea_level: sea_level.to_i32(),
+        aquifers_enabled,
+        ore_veins_enabled,
+        default_fluid,
+        legacy_random_source,
+        disable_mob_generation,
+    }
+}
+
+priv fn strip_json_ext(filename: str) -> str {
+    if filename.ends_with(".json") && filename.len() > 5 {
+        filename[0..(filename.len() - 5)].clone()
+    } else {
+        filename.clone()
+    }
+}
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn resolve_subdir(root_dir: str, leaf: str) -> str needs { std.sys.Fs } {
+    let direct = std.path.join(root_dir, leaf)
+    if path_exists(direct) {
+        direct
+    } else {
+        let nested = std.path.join(std.path.join(root_dir, "worldgen"), leaf)
+        if path_exists(nested) {
+            nested
+        } else {
+            direct
+        }
+    }
+}
+
+priv fn collect_noise_dir(
+    dir: str,
+    prefix: str,
+    mut out: Vec<NoiseParams>,
+) needs { std.sys.Fs } fails { WorldgenDataError } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => { fail WorldgenDataError.Io("failed to list $dir") },
+    }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    names.sort()
+    for i in 0..names.len() {
+        let leaf = names[i]
+        let full = std.path.join(dir, leaf)
+        if leaf.ends_with(".json") {
+            let bytes = try { std.sys.Fs.read(full)? } catch {
+                std.sys.IoError { .. } => { fail WorldgenDataError.Io("failed to read $full") },
+            }
+            let stem = strip_json_ext(leaf)
+            let id = if prefix.is_empty() { stem } else { "$prefix/$stem" }
+            let params = WorldgenDataLoader.parse_noise_json(id, bytes.view_of())?
+            out.push(move params)
+        } else {
+            let stat_ok = try { std.sys.Fs.lstat(full)?.kind == std.sys.FileKind.Dir } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if stat_ok {
+                let sub_prefix = if prefix.is_empty() { leaf.clone() } else { "$prefix/$leaf" }
+                collect_noise_dir(full, sub_prefix, mut out)?
+            }
+        }
+    }
+}
+
+/// Loads all `*.json` noise parameter definitions from `root_dir` (`noise/` or `worldgen/noise/`).
+pub fn WorldgenDataLoader.load_noise_params(
+    root_dir: str,
+) -> Vec<NoiseParams> needs { std.sys.Fs } fails { WorldgenDataError } {
+    let dir = resolve_subdir(root_dir, "noise")
+    let out: Vec<NoiseParams> = []
+    collect_noise_dir(dir, "", mut out)?
+    out
+}
+
+/// Loads all `*.json` noise settings definitions from `root_dir` (`noise_settings/` or `worldgen/noise_settings/`).
+pub fn WorldgenDataLoader.load_noise_settings(
+    root_dir: str,
+) -> Vec<NoiseSettingsData> needs { std.sys.Fs } fails { WorldgenDataError } {
+    let dir = resolve_subdir(root_dir, "noise_settings")
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => { fail WorldgenDataError.Io("failed to list $dir") },
+    }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        if entries[i].name.ends_with(".json") {
+            names.push(entries[i].name.clone())
+        }
+    }
+    names.sort()
+    let out: Vec<NoiseSettingsData> = []
+    for i in 0..names.len() {
+        let leaf = names[i]
+        let full = std.path.join(dir, leaf)
+        let bytes = try { std.sys.Fs.read(full)? } catch {
+            std.sys.IoError { .. } => { fail WorldgenDataError.Io("failed to read $full") },
+        }
+        let stem = strip_json_ext(leaf)
+        let data = WorldgenDataLoader.parse_noise_settings_json(stem, bytes.view_of())?
+        out.push(move data)
+    }
+    out
+}

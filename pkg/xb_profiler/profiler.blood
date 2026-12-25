@@ -1,0 +1,937 @@
+/// Hierarchical zero-allocation tick profiler with preallocated ring buffers,
+/// fixed-depth span stack, HDR MSPT histogram, per-subsystem breakdown, and worst-N spike capture.
+namespace xb_profiler
+
+pub const SUBSYSTEM_COUNT: u64 = 10u64
+pub const DEFAULT_TICK_BUDGET_NS: u64 = 50000000u64
+pub const MAX_SPANS: u64 = 128u64
+pub const MAX_SPAN_DEPTH: u64 = 16u64
+pub const MAX_NODES_PER_TICK: u64 = 64u64
+pub const DEFAULT_TICK_RING_CAP: u64 = 1200u64
+pub const MAX_SPIKES: u64 = 32u64
+priv const NO_PARENT: u16 = 65535u16
+priv const INVALID_SPAN_ID: u16 = 65535u16
+priv const NS_PER_MS: f64 = 1000000.0
+
+// Built-in span IDs registered at profiler startup.
+pub const SPAN_TICK_TOTAL: u16 = 0u16
+pub const SPAN_NET: u16 = 1u16
+pub const SPAN_WORLD: u16 = 2u16
+pub const SPAN_MOBS: u16 = 3u16
+pub const SPAN_CHUNKS: u16 = 4u16
+pub const SPAN_PLUGINS: u16 = 5u16
+pub const SPAN_SAVE: u16 = 6u16
+pub const SPAN_ENTITIES: u16 = 7u16
+pub const SPAN_LIGHT: u16 = 8u16
+pub const SPAN_COMMANDS: u16 = 9u16
+pub const SPAN_OTHER: u16 = 10u16
+pub const FIRST_USER_SPAN_ID: u16 = 11u16
+
+@derive(Copy, Eq, Show)
+pub enum Subsystem {
+    Net
+    World
+    Mobs
+    Chunks
+    Plugins
+    Save
+    Entities
+    Light
+    Commands
+    Other
+}
+
+pub fn Subsystem.index(s: Subsystem) -> u64 {
+    match s {
+        .Net => 0u64,
+        .World => 1u64,
+        .Mobs => 2u64,
+        .Chunks => 3u64,
+        .Plugins => 4u64,
+        .Save => 5u64,
+        .Entities => 6u64,
+        .Light => 7u64,
+        .Commands => 8u64,
+        .Other => 9u64,
+    }
+}
+
+pub fn Subsystem.as_str(s: Subsystem) -> str {
+    match s {
+        .Net => "net",
+        .World => "world",
+        .Mobs => "mobs",
+        .Chunks => "chunks",
+        .Plugins => "plugins",
+        .Save => "save",
+        .Entities => "entities",
+        .Light => "light",
+        .Commands => "commands",
+        .Other => "other",
+    }
+}
+
+pub fn subsystem_from_index(idx: u64) -> Subsystem {
+    match idx {
+        0u64 => .Net,
+        1u64 => .World,
+        2u64 => .Mobs,
+        3u64 => .Chunks,
+        4u64 => .Plugins,
+        5u64 => .Save,
+        6u64 => .Entities,
+        7u64 => .Light,
+        8u64 => .Commands,
+        _ => .Other,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpanId {
+    pub raw: u16,
+}
+
+@derive(Copy, Eq)
+pub struct SpanToken {
+    pub stack_depth: u16,
+    pub node_idx: u16,
+    pub span_id: u16,
+    pub start_ns: u64,
+}
+
+priv fn invalid_token() -> SpanToken {
+    SpanToken {
+        stack_depth: 65535u16,
+        node_idx: NO_PARENT,
+        span_id: INVALID_SPAN_ID,
+        start_ns: 0u64,
+    }
+}
+
+@derive(Copy)
+pub struct SpanNode {
+    pub span_id: u16,
+    pub parent_idx: u16,
+    pub subsystem_idx: u8,
+    pub calls: u32,
+    pub total_ns: u64,
+    pub self_ns: u64,
+}
+
+priv fn empty_span_node() -> SpanNode {
+    SpanNode {
+        span_id: 0u16,
+        parent_idx: NO_PARENT,
+        subsystem_idx: 9u8,
+        calls: 0u32,
+        total_ns: 0u64,
+        self_ns: 0u64,
+    }
+}
+
+@derive(Copy)
+pub struct TickSample {
+    pub tick_no: u64,
+    pub total_ns: u64,
+    pub cpu_ns: u64,
+    pub players: u32,
+    pub chunks_loaded: u32,
+    pub entities_total: u32,
+    pub node_count: u16,
+    pub dominant_subsystem: u8,
+}
+
+priv fn empty_tick_sample() -> TickSample {
+    TickSample {
+        tick_no: 0u64,
+        total_ns: 0u64,
+        cpu_ns: 0u64,
+        players: 0u32,
+        chunks_loaded: 0u32,
+        entities_total: 0u32,
+        node_count: 0u16,
+        dominant_subsystem: 9u8,
+    }
+}
+
+pub struct SpanDef {
+    pub id: u16,
+    pub name: str,
+    pub subsystem: Subsystem,
+}
+
+pub struct SubsystemBreakdown {
+    pub subsystem: Subsystem,
+    pub name: str,
+    pub total_ns: u64,
+    pub avg_ms: f64,
+    pub max_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub pct_of_tick: f64,
+    pub calls: u64,
+}
+
+pub struct MsptSummary {
+    pub min_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+    pub mean_ms: f64,
+    pub sum_ms: f64,
+    pub count: u64,
+    pub over_budget_ticks: u64,
+    pub tps_1s: f64,
+    pub tps_5s: f64,
+    pub tps_1m: f64,
+    pub estimated_tps: f64,
+}
+
+pub struct SpikeSummary {
+    pub tick_no: u64,
+    pub wall_ms: f64,
+    pub cpu_ms: f64,
+    pub dominant_phase: str,
+    pub players: u32,
+    pub entities: u32,
+    pub chunks_loaded: u32,
+}
+
+/// Preallocated zero-alloc-hot-path hierarchical tick profiler.
+pub struct TickProfiler {
+    priv budget_ns: u64,
+    priv ring_cap: u64,
+    priv ring_head: u64,
+    priv ring_len: u64,
+    priv total_ticks: u64,
+    priv over_budget_ticks: u64,
+    priv in_tick: bool,
+    priv cur_tick_no: u64,
+    priv cur_tick_start_ns: u64,
+    priv cur_node_count: u16,
+    priv stack_depth: u16,
+    // Latest server gauges for Prometheus / JSON export.
+    pub players_online: u32,
+    pub chunks_loaded: u32,
+    pub entities_total: u32,
+    pub rss_bytes: u64,
+    // Span registry (startup registration only).
+    priv spans: Vec<SpanDef>,
+    // Preallocated active span stack (`MAX_SPAN_DEPTH`).
+    priv stack_node_idx: Vec<u16>,
+    priv stack_span_id: Vec<u16>,
+    priv stack_start_ns: Vec<u64>,
+    priv stack_child_ns: Vec<u64>,
+    // Preallocated per-tick node scratch buffer (`MAX_NODES_PER_TICK`).
+    priv cur_nodes: Vec<SpanNode>,
+    // Preallocated per-tick subsystem accumulators (`SUBSYSTEM_COUNT`).
+    priv cur_sub_ns: Vec<u64>,
+    priv cur_sub_calls: Vec<u64>,
+    // Preallocated ring of tick samples (`ring_cap`) and their span trees (`ring_cap * MAX_NODES_PER_TICK`).
+    priv ticks: Vec<TickSample>,
+    priv tick_nodes: Vec<SpanNode>,
+    // Preallocated HDR histograms and lifetime subsystem stats.
+    priv mspt_hist: HdrHistogram,
+    priv sub_hists: Vec<HdrHistogram>,
+    priv sub_total_ns: Vec<u64>,
+    priv sub_calls: Vec<u64>,
+    priv sub_max_ns: Vec<u64>,
+    // Preallocated worst-N spike array (`MAX_SPIKES`, sorted descending by `total_ns`).
+    priv spikes: Vec<TickSample>,
+    priv spike_len: u64,
+}
+
+priv fn push_builtin_spans(mut spans: Vec<SpanDef>) {
+    spans.push(SpanDef { id: SPAN_TICK_TOTAL, name: "tick_total", subsystem: .Other })
+    spans.push(SpanDef { id: SPAN_NET, name: "net", subsystem: .Net })
+    spans.push(SpanDef { id: SPAN_WORLD, name: "world", subsystem: .World })
+    spans.push(SpanDef { id: SPAN_MOBS, name: "mobs", subsystem: .Mobs })
+    spans.push(SpanDef { id: SPAN_CHUNKS, name: "chunks", subsystem: .Chunks })
+    spans.push(SpanDef { id: SPAN_PLUGINS, name: "plugins", subsystem: .Plugins })
+    spans.push(SpanDef { id: SPAN_SAVE, name: "save", subsystem: .Save })
+    spans.push(SpanDef { id: SPAN_ENTITIES, name: "entities", subsystem: .Entities })
+    spans.push(SpanDef { id: SPAN_LIGHT, name: "light", subsystem: .Light })
+    spans.push(SpanDef { id: SPAN_COMMANDS, name: "commands", subsystem: .Commands })
+    spans.push(SpanDef { id: SPAN_OTHER, name: "other", subsystem: .Other })
+}
+
+pub fn TickProfiler.with_capacity(ring_cap: u64, budget_ns: u64) -> TickProfiler {
+    let cap = if ring_cap == 0u64 { 1u64 } else { ring_cap }
+    let b_ns = if budget_ns == 0u64 { DEFAULT_TICK_BUDGET_NS } else { budget_ns }
+
+    let spans: Vec<SpanDef> = Vec.with_capacity(MAX_SPANS)
+    push_builtin_spans(mut spans)
+
+    let stack_node_idx: Vec<u16> = Vec.with_capacity(MAX_SPAN_DEPTH)
+    let stack_span_id: Vec<u16> = Vec.with_capacity(MAX_SPAN_DEPTH)
+    let stack_start_ns: Vec<u64> = Vec.with_capacity(MAX_SPAN_DEPTH)
+    let stack_child_ns: Vec<u64> = Vec.with_capacity(MAX_SPAN_DEPTH)
+    for _ in 0..MAX_SPAN_DEPTH {
+        stack_node_idx.push(NO_PARENT)
+        stack_span_id.push(INVALID_SPAN_ID)
+        stack_start_ns.push(0u64)
+        stack_child_ns.push(0u64)
+    }
+
+    let cur_nodes: Vec<SpanNode> = Vec.with_capacity(MAX_NODES_PER_TICK)
+    for _ in 0..MAX_NODES_PER_TICK {
+        cur_nodes.push(empty_span_node())
+    }
+
+    let cur_sub_ns: Vec<u64> = Vec.with_capacity(SUBSYSTEM_COUNT)
+    let cur_sub_calls: Vec<u64> = Vec.with_capacity(SUBSYSTEM_COUNT)
+    let sub_hists: Vec<HdrHistogram> = Vec.with_capacity(SUBSYSTEM_COUNT)
+    let sub_total_ns: Vec<u64> = Vec.with_capacity(SUBSYSTEM_COUNT)
+    let sub_calls: Vec<u64> = Vec.with_capacity(SUBSYSTEM_COUNT)
+    let sub_max_ns: Vec<u64> = Vec.with_capacity(SUBSYSTEM_COUNT)
+    for _ in 0..SUBSYSTEM_COUNT {
+        cur_sub_ns.push(0u64)
+        cur_sub_calls.push(0u64)
+        sub_hists.push(HdrHistogram.new())
+        sub_total_ns.push(0u64)
+        sub_calls.push(0u64)
+        sub_max_ns.push(0u64)
+    }
+
+    let ticks: Vec<TickSample> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        ticks.push(empty_tick_sample())
+    }
+
+    let total_node_slots = cap * MAX_NODES_PER_TICK
+    let tick_nodes: Vec<SpanNode> = Vec.with_capacity(total_node_slots)
+    for _ in 0..total_node_slots {
+        tick_nodes.push(empty_span_node())
+    }
+
+    let spikes: Vec<TickSample> = Vec.with_capacity(MAX_SPIKES)
+    for _ in 0..MAX_SPIKES {
+        spikes.push(empty_tick_sample())
+    }
+
+    TickProfiler {
+        budget_ns: b_ns,
+        ring_cap: cap,
+        ring_head: 0u64,
+        ring_len: 0u64,
+        total_ticks: 0u64,
+        over_budget_ticks: 0u64,
+        in_tick: false,
+        cur_tick_no: 0u64,
+        cur_tick_start_ns: 0u64,
+        cur_node_count: 0u16,
+        stack_depth: 0u16,
+        players_online: 0u32,
+        chunks_loaded: 0u32,
+        entities_total: 0u32,
+        rss_bytes: 0u64,
+        spans: move spans,
+        stack_node_idx: move stack_node_idx,
+        stack_span_id: move stack_span_id,
+        stack_start_ns: move stack_start_ns,
+        stack_child_ns: move stack_child_ns,
+        cur_nodes: move cur_nodes,
+        cur_sub_ns: move cur_sub_ns,
+        cur_sub_calls: move cur_sub_calls,
+        ticks: move ticks,
+        tick_nodes: move tick_nodes,
+        mspt_hist: HdrHistogram.new(),
+        sub_hists: move sub_hists,
+        sub_total_ns: move sub_total_ns,
+        sub_calls: move sub_calls,
+        sub_max_ns: move sub_max_ns,
+        spikes: move spikes,
+        spike_len: 0u64,
+    }
+}
+
+pub fn TickProfiler.new() -> TickProfiler {
+    TickProfiler.with_capacity(DEFAULT_TICK_RING_CAP, DEFAULT_TICK_BUDGET_NS)
+}
+
+/// Registers a span name at startup and returns its compact `u16` ID.
+/// Idempotent if `name` is already registered. Returns `SPAN_OTHER` if full.
+pub fn register_span(mut p: TickProfiler, name: str, subsystem: Subsystem) -> u16 {
+    for i in 0..p.spans.len() {
+        if p.spans[i].name == name {
+            return p.spans[i].id
+        }
+    }
+    if p.spans.len() >= MAX_SPANS {
+        return SPAN_OTHER
+    }
+    let id = p.spans.len().to_u16()
+    p.spans.push(SpanDef { id: id, name: name.clone(), subsystem: subsystem })
+    id
+}
+
+pub fn span_count(p: TickProfiler) -> u64 {
+    p.spans.len()
+}
+
+pub fn span_name(p: TickProfiler, span_id: u16) -> str {
+    let idx = span_id.to_u64()
+    if idx < p.spans.len() {
+        p.spans[idx].name.clone()
+    } else {
+        "other"
+    }
+}
+
+pub fn span_subsystem(p: TickProfiler, span_id: u16) -> Subsystem {
+    let idx = span_id.to_u64()
+    if idx < p.spans.len() {
+        p.spans[idx].subsystem
+    } else {
+        .Other
+    }
+}
+
+priv fn span_subsystem_idx(p: TickProfiler, span_id: u16) -> u64 {
+    let idx = span_id.to_u64()
+    if idx < p.spans.len() {
+        p.spans[idx].subsystem.index()
+    } else {
+        9u64
+    }
+}
+
+priv fn find_or_alloc_node(mut p: TickProfiler, span_id: u16, parent_idx: u16) -> u16 {
+    let n = p.cur_node_count.to_u64()
+    for i in 0..n {
+        let node = p.cur_nodes[i]
+        if node.span_id == span_id && node.parent_idx == parent_idx {
+            return i.to_u16()
+        }
+    }
+    if n >= MAX_NODES_PER_TICK {
+        return NO_PARENT
+    }
+    let sub_idx = span_subsystem_idx(p, span_id).to_u8()
+    p.cur_nodes[n] = SpanNode {
+        span_id: span_id,
+        parent_idx: parent_idx,
+        subsystem_idx: sub_idx,
+        calls: 0u32,
+        total_ns: 0u64,
+        self_ns: 0u64,
+    }
+    p.cur_node_count = (n + 1u64).to_u16()
+    n.to_u16()
+}
+
+/// Begins a new tick at `start_ns`. Zero heap allocations.
+pub fn begin_tick(mut p: TickProfiler, tick_no: u64, start_ns: u64) {
+    p.in_tick = true
+    p.cur_tick_no = tick_no
+    p.cur_tick_start_ns = start_ns
+    p.cur_node_count = 0u16
+    p.stack_depth = 0u16
+    for i in 0..SUBSYSTEM_COUNT {
+        p.cur_sub_ns[i] = 0u64
+        p.cur_sub_calls[i] = 0u64
+    }
+    let root_idx = find_or_alloc_node(mut p, SPAN_TICK_TOTAL, NO_PARENT)
+    p.stack_node_idx[0] = root_idx
+    p.stack_span_id[0] = SPAN_TICK_TOTAL
+    p.stack_start_ns[0] = start_ns
+    p.stack_child_ns[0] = 0u64
+    p.stack_depth = 1u16
+}
+
+/// Begins a nested span inside the current tick. Zero heap allocations.
+pub fn begin_span(mut p: TickProfiler, span_id: u16, start_ns: u64) -> SpanToken {
+    if !p.in_tick {
+        return invalid_token()
+    }
+    let depth = p.stack_depth.to_u64()
+    if depth == 0u64 || depth >= MAX_SPAN_DEPTH {
+        return invalid_token()
+    }
+    let safe_id = if span_id.to_u64() < p.spans.len() { span_id } else { SPAN_OTHER }
+    let parent_idx = p.stack_node_idx[depth - 1u64]
+    let node_idx = find_or_alloc_node(mut p, safe_id, parent_idx)
+    p.stack_node_idx[depth] = node_idx
+    p.stack_span_id[depth] = safe_id
+    p.stack_start_ns[depth] = start_ns
+    p.stack_child_ns[depth] = 0u64
+    p.stack_depth = (depth + 1u64).to_u16()
+    SpanToken {
+        stack_depth: depth.to_u16(),
+        node_idx: node_idx,
+        span_id: safe_id,
+        start_ns: start_ns,
+    }
+}
+
+priv fn pop_top_span(mut p: TickProfiler, end_ns: u64) {
+    if p.stack_depth == 0u16 {
+        return
+    }
+    let depth = p.stack_depth.to_u64() - 1u64
+    let start_ns = p.stack_start_ns[depth]
+    let dur_ns = if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
+    let child_ns = p.stack_child_ns[depth]
+    let self_ns = if dur_ns >= child_ns { dur_ns - child_ns } else { 0u64 }
+    let node_idx = p.stack_node_idx[depth]
+    let sid = p.stack_span_id[depth]
+
+    if node_idx != NO_PARENT && node_idx.to_u64() < p.cur_node_count.to_u64() {
+        let ni = node_idx.to_u64()
+        let cur = p.cur_nodes[ni]
+        p.cur_nodes[ni] = SpanNode {
+            span_id: cur.span_id,
+            parent_idx: cur.parent_idx,
+            subsystem_idx: cur.subsystem_idx,
+            calls: cur.calls + 1u32,
+            total_ns: cur.total_ns + dur_ns,
+            self_ns: cur.self_ns + self_ns,
+        }
+    }
+    if depth > 0u64 {
+        p.stack_child_ns[depth - 1u64] = p.stack_child_ns[depth - 1u64] + dur_ns
+        if sid != SPAN_TICK_TOTAL {
+            let sub_idx = span_subsystem_idx(p, sid)
+            p.cur_sub_ns[sub_idx] = p.cur_sub_ns[sub_idx] + self_ns
+            p.cur_sub_calls[sub_idx] = p.cur_sub_calls[sub_idx] + 1u64
+        }
+    }
+    p.stack_depth = depth.to_u16()
+}
+
+/// Closes the span identified by `token`. Safely ignores stale/mismatched tokens.
+/// Zero heap allocations.
+pub fn end_span(mut p: TickProfiler, token: SpanToken, end_ns: u64) {
+    if !p.in_tick || token.span_id == INVALID_SPAN_ID {
+        return
+    }
+    if p.stack_depth <= 1u16 {
+        return
+    }
+    let expected = token.stack_depth.to_u64() + 1u64
+    let cur_depth = p.stack_depth.to_u64()
+    if expected > cur_depth {
+        return
+    }
+    // Unwind any unclosed inner frames cleanly if caller closed an outer token early.
+    loop (d: u64 = cur_depth) {
+        if d <= expected {
+            break
+        }
+        pop_top_span(mut p, end_ns)
+        continue(d - 1u64)
+    }
+    let top = p.stack_depth.to_u64() - 1u64
+    if p.stack_span_id[top] == token.span_id && p.stack_start_ns[top] == token.start_ns {
+        pop_top_span(mut p, end_ns)
+    }
+}
+
+priv fn insert_spike(mut p: TickProfiler, sample: TickSample) {
+    if sample.total_ns == 0u64 {
+        return
+    }
+    let len = p.spike_len
+    if len == MAX_SPIKES && sample.total_ns <= p.spikes[MAX_SPIKES - 1u64].total_ns {
+        return
+    }
+    let pos = loop (i: u64 = 0u64) {
+        if i >= len {
+            break len
+        }
+        if sample.total_ns > p.spikes[i].total_ns {
+            break i
+        }
+        continue(i + 1u64)
+    }
+    if pos >= MAX_SPIKES {
+        return
+    }
+    let end_idx = if len < MAX_SPIKES { len } else { MAX_SPIKES - 1u64 }
+    let mut_end = end_idx
+    loop (j: u64 = mut_end) {
+        if j <= pos {
+            break
+        }
+        p.spikes[j] = p.spikes[j - 1u64]
+        continue(j - 1u64)
+    }
+    p.spikes[pos] = sample
+    if len < MAX_SPIKES {
+        p.spike_len = len + 1u64
+    }
+}
+
+priv fn commit_sample(
+    mut p: TickProfiler,
+    tick_no: u64,
+    total_ns: u64,
+    cpu_ns: u64,
+    players: u32,
+    chunks_loaded: u32,
+    entities_total: u32,
+    node_count: u16,
+    dominant_sub: u8,
+) {
+    let slot = p.ring_head
+    let sample = TickSample {
+        tick_no: tick_no,
+        total_ns: total_ns,
+        cpu_ns: cpu_ns,
+        players: players,
+        chunks_loaded: chunks_loaded,
+        entities_total: entities_total,
+        node_count: node_count,
+        dominant_subsystem: dominant_sub,
+    }
+    p.ticks[slot] = sample
+
+    let base = slot * MAX_NODES_PER_TICK
+    let nc = node_count.to_u64()
+    for i in 0..nc {
+        p.tick_nodes[base + i] = p.cur_nodes[i]
+    }
+
+    p.ring_head = (slot + 1u64) % p.ring_cap
+    if p.ring_len < p.ring_cap {
+        p.ring_len += 1u64
+    }
+    p.total_ticks += 1u64
+    if total_ns > p.budget_ns {
+        p.over_budget_ticks += 1u64
+    }
+    record(mut p.mspt_hist, total_ns)
+    p.players_online = players
+    p.chunks_loaded = chunks_loaded
+    p.entities_total = entities_total
+    insert_spike(mut p, sample)
+}
+
+/// Ends the active tick, closes any unclosed spans, commits subsystem histograms
+/// and tick sample to the ring buffer. Zero heap allocations.
+pub fn end_tick(
+    mut p: TickProfiler,
+    end_ns: u64,
+    players: u32,
+    chunks_loaded: u32,
+    entities_total: u32,
+) {
+    if !p.in_tick {
+        return
+    }
+    loop {
+        if p.stack_depth == 0u16 {
+            break
+        }
+        pop_top_span(mut p, end_ns)
+    }
+    let total_ns = if end_ns >= p.cur_tick_start_ns {
+        end_ns - p.cur_tick_start_ns
+    } else {
+        0u64
+    }
+    let dom_idx: u64 = 9u64
+    let dom_ns: u64 = 0u64
+    for i in 0..SUBSYSTEM_COUNT {
+        let calls = p.cur_sub_calls[i]
+        let ns = p.cur_sub_ns[i]
+        if calls > 0u64 {
+            p.sub_total_ns[i] = p.sub_total_ns[i] + ns
+            p.sub_calls[i] = p.sub_calls[i] + calls
+            if ns > p.sub_max_ns[i] {
+                p.sub_max_ns[i] = ns
+            }
+            record(mut p.sub_hists[i], ns)
+            if ns > dom_ns {
+                dom_ns = ns
+                dom_idx = i
+            }
+        }
+    }
+    commit_sample(
+        mut p,
+        p.cur_tick_no,
+        total_ns,
+        total_ns,
+        players,
+        chunks_loaded,
+        entities_total,
+        p.cur_node_count,
+        dom_idx.to_u8(),
+    )
+    p.in_tick = false
+    p.cur_node_count = 0u16
+}
+
+/// Records a pre-measured tick directly into the histogram and ring buffer.
+/// Zero heap allocations.
+pub fn record_tick_sample(
+    mut p: TickProfiler,
+    tick_no: u64,
+    total_ns: u64,
+    cpu_ns: u64,
+    players: u32,
+    chunks_loaded: u32,
+    entities_total: u32,
+) {
+    p.cur_nodes[0] = SpanNode {
+        span_id: SPAN_TICK_TOTAL,
+        parent_idx: NO_PARENT,
+        subsystem_idx: 9u8,
+        calls: 1u32,
+        total_ns: total_ns,
+        self_ns: total_ns,
+    }
+    commit_sample(
+        mut p,
+        tick_no,
+        total_ns,
+        cpu_ns,
+        players,
+        chunks_loaded,
+        entities_total,
+        1u16,
+        9u8,
+    )
+}
+
+/// Records a single subsystem duration without opening a nested span. Zero allocations.
+pub fn record_subsystem_ns(mut p: TickProfiler, sub: Subsystem, elapsed_ns: u64) {
+    let idx = sub.index()
+    p.sub_total_ns[idx] = p.sub_total_ns[idx] + elapsed_ns
+    p.sub_calls[idx] = p.sub_calls[idx] + 1u64
+    if elapsed_ns > p.sub_max_ns[idx] {
+        p.sub_max_ns[idx] = elapsed_ns
+    }
+    record(mut p.sub_hists[idx], elapsed_ns)
+}
+
+pub fn set_rss_bytes(mut p: TickProfiler, rss_bytes: u64) {
+    p.rss_bytes = rss_bytes
+}
+
+// Clock-backed convenience wrappers (for live server ticks).
+pub fn begin_tick_now(mut p: TickProfiler, tick_no: u64) needs { std.sys.Clock } {
+    begin_tick(mut p, tick_no, std.sys.Clock.now())
+}
+
+pub fn begin_span_now(mut p: TickProfiler, span_id: u16) -> SpanToken needs { std.sys.Clock } {
+    begin_span(mut p, span_id, std.sys.Clock.now())
+}
+
+pub fn end_span_now(mut p: TickProfiler, token: SpanToken) needs { std.sys.Clock } {
+    end_span(mut p, token, std.sys.Clock.now())
+}
+
+pub fn end_tick_now(
+    mut p: TickProfiler,
+    players: u32,
+    chunks_loaded: u32,
+    entities_total: u32,
+) needs { std.sys.Clock } {
+    end_tick(mut p, std.sys.Clock.now(), players, chunks_loaded, entities_total)
+}
+
+/// Thin 1-line hook wrapper designed to embed directly inside `xb_server.ServerState`.
+pub struct ProfilerHook {
+    pub profiler: TickProfiler,
+    pub enabled: bool,
+}
+
+pub fn ProfilerHook.new() -> ProfilerHook {
+    ProfilerHook { profiler: TickProfiler.new(), enabled: true }
+}
+
+pub fn ProfilerHook.disabled() -> ProfilerHook {
+    ProfilerHook { profiler: TickProfiler.with_capacity(1u64, DEFAULT_TICK_BUDGET_NS), enabled: false }
+}
+
+pub fn hook_begin_tick(mut h: ProfilerHook, tick_no: u64, now_ns: u64) {
+    if h.enabled {
+        begin_tick(mut h.profiler, tick_no, now_ns)
+    }
+}
+
+pub fn hook_begin_span(mut h: ProfilerHook, span_id: u16, now_ns: u64) -> SpanToken {
+    if h.enabled {
+        begin_span(mut h.profiler, span_id, now_ns)
+    } else {
+        invalid_token()
+    }
+}
+
+pub fn hook_end_span(mut h: ProfilerHook, token: SpanToken, now_ns: u64) {
+    if h.enabled {
+        end_span(mut h.profiler, token, now_ns)
+    }
+}
+
+pub fn hook_end_tick(
+    mut h: ProfilerHook,
+    now_ns: u64,
+    players: u32,
+    chunks_loaded: u32,
+    entities_total: u32,
+) {
+    if h.enabled {
+        end_tick(mut h.profiler, now_ns, players, chunks_loaded, entities_total)
+    }
+}
+
+pub fn hook_record_tick(
+    mut h: ProfilerHook,
+    tick_no: u64,
+    total_ns: u64,
+    players: u32,
+    chunks_loaded: u32,
+    entities_total: u32,
+) {
+    if h.enabled {
+        record_tick_sample(mut h.profiler, tick_no, total_ns, total_ns, players, chunks_loaded, entities_total)
+    }
+}
+
+// Query & reporting helpers.
+pub fn total_ticks(p: TickProfiler) -> u64 {
+    p.total_ticks
+}
+
+pub fn over_budget_ticks(p: TickProfiler) -> u64 {
+    p.over_budget_ticks
+}
+
+pub fn retained_tick_count(p: TickProfiler) -> u64 {
+    p.ring_len
+}
+
+pub fn tick_budget_ns(p: TickProfiler) -> u64 {
+    p.budget_ns
+}
+
+/// Returns the `i`-th retained tick sample in chronological order (`0` = oldest).
+pub fn retained_tick_at(p: TickProfiler, i: u64) -> Option<TickSample> {
+    if i >= p.ring_len {
+        return .None
+    }
+    let start = if p.ring_len < p.ring_cap { 0u64 } else { p.ring_head }
+    let slot = (start + i) % p.ring_cap
+    .Some(p.ticks[slot])
+}
+
+/// Returns the ring slot index corresponding to chronological sample `i`.
+priv fn retained_slot_at(p: TickProfiler, i: u64) -> u64 {
+    let start = if p.ring_len < p.ring_cap { 0u64 } else { p.ring_head }
+    (start + i) % p.ring_cap
+}
+
+priv fn tps_from_mean_ms(mean_ms: f64) -> f64 {
+    if mean_ms <= 0.0 {
+        return 20.0
+    }
+    let t = 1000.0 / mean_ms
+    if t > 20.0 { 20.0 } else { t }
+}
+
+/// Rolling TPS over the last `window_ticks` retained ticks, capped at 20.0.
+pub fn rolling_tps(p: TickProfiler, window_ticks: u64) -> f64 {
+    if p.ring_len == 0u64 || window_ticks == 0u64 {
+        return 20.0
+    }
+    let count = if window_ticks < p.ring_len { window_ticks } else { p.ring_len }
+    let first = p.ring_len - count
+    let sum_ns: f64 = 0.0
+    for i in 0..count {
+        let slot = retained_slot_at(p, first + i)
+        sum_ns += p.ticks[slot].total_ns.to_f64()
+    }
+    let mean_ms = (sum_ns / count.to_f64()) / NS_PER_MS
+    tps_from_mean_ms(mean_ms)
+}
+
+/// Computes MSPT summary statistics and rolling TPS windows (1s / 5s / 1m).
+pub fn mspt_summary(p: TickProfiler) -> MsptSummary {
+    let snap = snapshot(p.mspt_hist)
+    let mean_ms = snap.mean / NS_PER_MS
+    let budget_ms = p.budget_ns.to_f64() / NS_PER_MS
+    let est_tps = if snap.count == 0u64 || mean_ms <= budget_ms {
+        20.0
+    } else {
+        tps_from_mean_ms(mean_ms)
+    }
+    MsptSummary {
+        min_ms: snap.min.to_f64() / NS_PER_MS,
+        p50_ms: snap.p50 / NS_PER_MS,
+        p95_ms: snap.p95 / NS_PER_MS,
+        p99_ms: snap.p99 / NS_PER_MS,
+        max_ms: snap.max.to_f64() / NS_PER_MS,
+        mean_ms: mean_ms,
+        sum_ms: snap.sum.to_f64() / NS_PER_MS,
+        count: snap.count,
+        over_budget_ticks: p.over_budget_ticks,
+        tps_1s: rolling_tps(p, 20u64),
+        tps_5s: rolling_tps(p, 100u64),
+        tps_1m: rolling_tps(p, 1200u64),
+        estimated_tps: est_tps,
+    }
+}
+
+/// Returns per-subsystem breakdown statistics across all recorded ticks.
+pub fn subsystem_breakdown(p: TickProfiler) -> Vec<SubsystemBreakdown> {
+    let grand_ns: f64 = 0.0
+    for i in 0..SUBSYSTEM_COUNT {
+        grand_ns += p.sub_total_ns[i].to_f64()
+    }
+    let out: Vec<SubsystemBreakdown> = Vec.with_capacity(SUBSYSTEM_COUNT)
+    for i in 0..SUBSYSTEM_COUNT {
+        let sub = subsystem_from_index(i)
+        let tot = p.sub_total_ns[i]
+        let calls = p.sub_calls[i]
+        let hsnap = snapshot(p.sub_hists[i])
+        let avg_ms = if hsnap.count > 0u64 { hsnap.mean / NS_PER_MS } else { 0.0 }
+        let max_ms = p.sub_max_ns[i].to_f64() / NS_PER_MS
+        let p95_ms = hsnap.p95 / NS_PER_MS
+        let p99_ms = hsnap.p99 / NS_PER_MS
+        let pct = if grand_ns > 0.0 {
+            (tot.to_f64() / grand_ns) * 100.0
+        } else {
+            0.0
+        }
+        out.push(SubsystemBreakdown {
+            subsystem: sub,
+            name: sub.as_str(),
+            total_ns: tot,
+            avg_ms: avg_ms,
+            max_ms: max_ms,
+            p95_ms: p95_ms,
+            p99_ms: p99_ms,
+            pct_of_tick: pct,
+            calls: calls,
+        })
+    }
+    out
+}
+
+/// Returns the worst-N recorded tick spikes, longest first.
+pub fn worst_spikes(p: TickProfiler) -> Vec<SpikeSummary> {
+    let out: Vec<SpikeSummary> = Vec.with_capacity(p.spike_len)
+    for i in 0..p.spike_len {
+        let s = p.spikes[i]
+        out.push(SpikeSummary {
+            tick_no: s.tick_no,
+            wall_ms: s.total_ns.to_f64() / NS_PER_MS,
+            cpu_ms: s.cpu_ns.to_f64() / NS_PER_MS,
+            dominant_phase: subsystem_from_index(s.dominant_subsystem.to_u64()).as_str(),
+            players: s.players,
+            entities: s.entities_total,
+            chunks_loaded: s.chunks_loaded,
+        })
+    }
+    out
+}
+
+/// Returns the `i`-th span node inside chronological retained tick `tick_i`.
+priv fn retained_node_at(p: TickProfiler, tick_i: u64, node_i: u64) -> SpanNode {
+    let slot = retained_slot_at(p, tick_i)
+    p.tick_nodes[slot * MAX_NODES_PER_TICK + node_i]
+}

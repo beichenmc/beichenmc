@@ -1,0 +1,881 @@
+/// EULA-compliant pure-Blood Minecraft 26.4.1 runtime asset extractor.
+///
+/// Orchestrates pinned JAR acquisition (local path or verified Mojang manifest v2 download),
+/// fresh secure temporary scratch execution of Mojang's official Java 25 data generator,
+/// compilation and execution of independently authored helper sources (`registry_source()` and
+/// `layout_source()`), runtime validation via `xb_data.VanillaData.load` and
+/// `xb_synced_reg.SyncedRegistries.load`, dual stamp emission, and safe atomic install into an absent or empty output directory.
+namespace xb_extract
+
+priv const MOJANG_EULA_URL: str = "https://aka.ms/MinecraftEULA"
+priv const SCRATCH_DIR_MODE: u32 = 448u32
+priv const STAGE_DIR_MODE: u32 = 493u32
+priv const MAX_TEMP_ATTEMPTS: u64 = 64u64
+priv const MAX_LIB_SCAN_DEPTH: u64 = 16u64
+priv const MAX_LIB_JARS: u64 = 1024u64
+priv const MAX_CLASSPATH_BYTES: u64 = 24u64 * 1024u64
+priv const MAX_LOG_TAIL_BYTES: u64 = 4096u64
+
+priv const VERSION_TIMEOUT_NS: u64 = 30u64 * 1_000_000_000u64
+priv const DATAGEN_TIMEOUT_NS: u64 = 600u64 * 1_000_000_000u64
+priv const JAVAC_TIMEOUT_NS: u64 = 180u64 * 1_000_000_000u64
+priv const HELPER_TIMEOUT_NS: u64 = 300u64 * 1_000_000_000u64
+
+priv struct ValidatedOut {
+    pub abs_out: str,
+    pub parent: str,
+    pub leaf: str,
+}
+
+priv struct JavaToolchain {
+    pub java_bin: str,
+    pub javac_bin: str,
+    pub cp_sep: str,
+}
+
+pub fn extract(out: str, jar: Option<str>, accept_eula: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Stdio, xb_http_tls.Native } {
+    // Hard gate: fail before any network, filesystem, or process activity without explicit consent.
+    require_eula_consent(accept_eula)?
+
+    let flavor = std.path.host_flavor()
+    let target = validate_safe_out_path(out, flavor)?
+
+    // Resolve and verify Java 25+ before downloading or staging.
+    let tc = resolve_java_toolchain(flavor)?
+    verify_java_version(tc.java_bin)?
+
+    // Acquire and verify the exact pinned 26.4.1 server JAR in memory before touching scratch or output.
+    let jar_bytes = match jar {
+        .Some(jar_path) => {
+            std.sys.Stdio.eprintln("Verifying local Minecraft $MC_VERSION server JAR...")
+            read_verified_local_jar(jar_path)?
+        },
+        .None => {
+            std.sys.Stdio.eprintln("Downloading official Minecraft $MC_VERSION server JAR from Mojang...")
+            download_verified_server_jar()?
+        },
+    }
+
+    // Create a fresh 0700 scratch directory for bundler execution, helper sources, classes, and logs.
+    let scratch_dir = create_secure_scratch_dir(flavor, tc.cp_sep)?
+    let res = run_extract_with_scratch(scratch_dir, target, jar_bytes.view_of(), tc, flavor)
+    remove_extract_temp(scratch_dir)?
+    res
+}
+
+priv fn require_eula_consent(accept_eula: bool) -> Result<(), str> {
+    if !accept_eula {
+        return .Err("Minecraft EULA acceptance is required ($MOJANG_EULA_URL). Pass accept_eula=true (--accept-eula) before downloading or extracting official server data.")
+    }
+    .Ok(())
+}
+
+priv fn has_control_or_nul(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_dot_dot_segment(p: str) -> bool {
+    let n = p.len()
+    let start: u64 = 0u64
+    for i in 0u64..=n {
+        let is_sep = i == n || p.byte(i) == 47u8 || p.byte(i) == 92u8
+        if is_sep {
+            if i - start == 2u64 && p.byte(start) == 46u8 && p.byte(start + 1u64) == 46u8 {
+                return true
+            }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+priv fn format_io_error(ctx: str, err: std.sys.IoError) -> str {
+    let kind_name = match err.kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid argument",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected eof",
+        .WouldBlock => "would block",
+        .Other { code } => "os error $code",
+    }
+    if err.path.is_empty() {
+        "$ctx: $kind_name"
+    } else {
+        "$ctx (${err.path}): $kind_name"
+    }
+}
+
+priv fn format_data_error(err: xb_data.DataError) -> str {
+    match err {
+        .Io { path, message } => "io error at $path: $message",
+        .Malformed { path, message } => "malformed JSON at $path: $message",
+        .MissingField { path, field } => "missing field $field in $path",
+        .InvalidSchema { path, message } => "invalid schema at $path: $message",
+        .NotFound { name } => "not found: $name",
+    }
+}
+
+priv fn format_synced_error(err: xb_synced_reg.SyncedError) -> str {
+    match err {
+        .Io { path, message } => "io error at $path: $message",
+        .Malformed { path, message } => "malformed JSON at $path: $message",
+        .MissingField { path, field } => "missing field $field in $path",
+        .SnbtParse { registry, entry, message } => "SNBT parse error in $registry/$entry: $message",
+        .NbtEncode { registry, entry, message } => "NBT encode error in $registry/$entry: $message",
+    }
+}
+
+priv fn remove_extract_temp(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        err => return .Err(format_io_error("remove extractor temporary directory", err)),
+    }
+    .Ok(())
+}
+
+priv fn check_existing_out_kind(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotFound {
+                .None
+            } else {
+                return .Err(format_io_error("stat output path", std.sys.IoError { kind, path: ep }))
+            }
+        },
+    }
+    if st_opt is .Some(st) {
+        if st.kind is .Symlink {
+            return .Err("refusing symlink output path: $path; use a fresh absent or empty directory")
+        }
+        if !(st.kind is .Dir) {
+            return .Err("refusing non-directory output path: $path; use a fresh absent or empty directory")
+        }
+        let listing = try {
+            std.sys.Fs.list_lossless(path)?
+        } catch {
+            err => return .Err(format_io_error("list output directory", err)),
+        }
+        if listing.entries.len() > 0u64 || listing.invalid.len() > 0u64 {
+            return .Err("output directory is not empty: $path; refusing to overwrite or delete existing data — use a fresh absent or empty directory")
+        }
+    }
+    .Ok(())
+}
+
+priv fn validate_safe_out_path(out: str, flavor: std.path.PathFlavor) -> Result<ValidatedOut, str> needs { std.sys.Fs } {
+    if out.is_empty() {
+        return .Err("output path must not be empty")
+    }
+    if has_control_or_nul(out) {
+        return .Err("output path contains control or NUL characters")
+    }
+    if has_dot_dot_segment(out) {
+        return .Err("output path must not contain '..' traversal segments: $out")
+    }
+    let trimmed = std.path.trim_dir_in(flavor, out)
+    if trimmed.is_empty() || trimmed == "." {
+        return .Err("refusing empty or current-directory output path: $out")
+    }
+    if std.path.is_root_in(flavor, trimmed) {
+        return .Err("refusing filesystem root as output path: $out")
+    }
+    // Check lstat on the untraversed trimmed path before `resolve` can follow a trailing symlink.
+    check_existing_out_kind(trimmed)?
+
+    let abs_raw = try {
+        std.sys.Fs.resolve(trimmed)?
+    } catch {
+        err => return .Err(format_io_error("resolve output path", err)),
+    }
+    let abs_out = std.path.trim_dir_in(flavor, abs_raw)
+    if !std.path.is_abs_in(flavor, abs_out) || std.path.is_root_in(flavor, abs_out) {
+        return .Err("resolved output path is unsafe: $abs_out")
+    }
+    if abs_out != trimmed {
+        check_existing_out_kind(abs_out)?
+    }
+    let parent = try {
+        std.path.parent_in(flavor, abs_out)?
+    } catch {
+        NotFound => return .Err("output path has no parent directory: $abs_out"),
+    }
+    let leaf = try {
+        std.path.file_name_in(flavor, abs_out)?
+    } catch {
+        NotFound => return .Err("output path has no directory name: $abs_out"),
+    }
+    if parent.is_empty() || parent == abs_out || leaf.is_empty() || leaf == "." || leaf == ".." {
+        return .Err("unsafe output parent/leaf derived from $abs_out")
+    }
+    .Ok(ValidatedOut { abs_out, parent, leaf })
+}
+
+priv fn validate_jar_path(jar_path: str) -> Result<(), str> {
+    if jar_path.is_empty() {
+        return .Err("local JAR path must not be empty")
+    }
+    if has_control_or_nul(jar_path) {
+        return .Err("local JAR path contains control or NUL characters")
+    }
+    .Ok(())
+}
+
+priv fn read_verified_local_jar(jar_path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    validate_jar_path(jar_path)?
+    let st = try {
+        std.sys.Fs.lstat(jar_path)?
+    } catch {
+        err => return .Err(format_io_error("stat local JAR", err)),
+    }
+    if st.kind is .Symlink {
+        return .Err("refusing symlink local JAR path: $jar_path")
+    }
+    if !(st.kind is .File) {
+        return .Err("local JAR path is not a regular file: $jar_path")
+    }
+    if st.len == 0u64 || st.len > MAX_SERVER_JAR_BYTES {
+        return .Err("local JAR size out of bounds (${st.len}): $jar_path")
+    }
+    let bytes_buf = try {
+        std.sys.Fs.read_regular_bounded_nofollow(jar_path, MAX_SERVER_JAR_BYTES)?
+    } catch {
+        err => return .Err(format_io_error("read local JAR", err)),
+    }
+    let jar_bytes = std.bytes.Bytes.into_vec(move bytes_buf)
+    verify_server_jar_bytes(jar_path, jar_bytes.view_of(), .None)?
+    .Ok(jar_bytes)
+}
+
+priv fn resolve_java_toolchain(flavor: std.path.PathFlavor) -> Result<JavaToolchain, str> needs { std.sys.Fs, std.sys.Env } {
+    let java_name = if flavor is .Windows { "java.exe" } else { "java" }
+    let javac_name = if flavor is .Windows { "javac.exe" } else { "javac" }
+    let cp_sep = if flavor is .Windows { ";" } else { ":" }
+
+    if std.sys.Env.var("JAVA_HOME") is .Some(home) {
+        if !home.is_empty() && !has_control_or_nul(home) {
+            let bin_dir = std.path.join_in(flavor, home, "bin")
+            let java_cand = std.path.join_in(flavor, bin_dir, java_name)
+            let javac_cand = std.path.join_in(flavor, bin_dir, javac_name)
+            let has_java = try { std.sys.Fs.exists(java_cand)? } catch { std.sys.IoError { .. } => false }
+            let has_javac = try { std.sys.Fs.exists(javac_cand)? } catch { std.sys.IoError { .. } => false }
+            if has_java && has_javac {
+                let abs_java = try { std.sys.Fs.resolve(java_cand)? } catch { std.sys.IoError { .. } => java_cand }
+                let abs_javac = try { std.sys.Fs.resolve(javac_cand)? } catch { std.sys.IoError { .. } => javac_cand }
+                return .Ok(JavaToolchain { java_bin: abs_java, javac_bin: abs_javac, cp_sep })
+            }
+        }
+    }
+    .Ok(JavaToolchain { java_bin: java_name, javac_bin: javac_name, cp_sep })
+}
+
+priv fn parse_java_major(text: str) -> Option<u64> {
+    let idx_opt: Option<u64> = try {
+        .Some(text.find("version \"")?)
+    } catch {
+        NotFound => .None,
+    }
+    let .Some(idx) = idx_opt else { return .None }
+    let start = idx + 9u64
+    let n = text.len()
+    let end = start
+    while end < n {
+        let b = text.byte(end)
+        if b >= 48u8 && b <= 57u8 {
+            end += 1u64
+        } else {
+            break
+        }
+    }
+    if end == start {
+        return .None
+    }
+    let num_str: view str = text[start..end]
+    try {
+        .Some(std.num.parse_u64(num_str)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn verify_java_version(java_bin: str) -> Result<(), str> needs { std.sys.Process, std.sys.ProcSys } {
+    let args: Vec<str> = []
+    args.push("-version")
+    let cmd = std.sys.Command {
+        program: java_bin.clone(),
+        args,
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: VERSION_TIMEOUT_NS,
+    }
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        err => return .Err(format_io_error("running '$java_bin -version' (ensure JDK $MC_JAVA_MAJOR is installed)", err)),
+    }
+    if output.timed_out {
+        return .Err("'$java_bin -version' timed out")
+    }
+    match output.status {
+        .Code { code } => {
+            if code != 0u8 {
+                return .Err("'$java_bin -version' exited with code $code")
+            }
+        },
+        .Signal { number } => return .Err("'$java_bin -version' killed by signal $number"),
+        .Unknown => return .Err("'$java_bin -version' exited with unknown status"),
+    }
+    let major_opt: Option<u64> = match parse_java_major(output.stderr) {
+        .Some(m) => .Some(m),
+        .None => parse_java_major(output.stdout),
+    }
+    let .Some(major) = major_opt else {
+        return .Err("unable to parse Java major version from '$java_bin -version'")
+    }
+    if major < MC_JAVA_MAJOR {
+        return .Err("Java $MC_JAVA_MAJOR+ is required for Minecraft $MC_VERSION data extraction (found Java $major)")
+    }
+    .Ok(())
+}
+
+priv fn pick_temp_base(flavor: std.path.PathFlavor, cp_sep: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let raw = if flavor is .Windows {
+        match std.sys.Env.var("TEMP") {
+            .Some(v) => v,
+            .None => std.sys.Env.var("TMP") ?? "",
+        }
+    } else {
+        std.sys.Env.var("TMPDIR") ?? ""
+    }
+    let candidate = std.path.temp_base_of_in(flavor, raw)
+    if !has_control_or_nul(candidate) && !candidate.contains(cp_sep) {
+        let resolved_opt: Option<str> = try {
+            .Some(std.sys.Fs.resolve(candidate)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if resolved_opt is .Some(resolved) {
+            if !resolved.contains(cp_sep) {
+                let st_opt: Option<std.sys.Stat> = try {
+                    .Some(std.sys.Fs.lstat(resolved)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if st_opt is .Some(st) {
+                    if st.kind is .Dir {
+                        return .Ok(resolved)
+                    }
+                }
+            }
+        }
+    }
+    if !(flavor is .Windows) {
+        let fallback = "/tmp"
+        let resolved = try {
+            std.sys.Fs.resolve(fallback)?
+        } catch {
+            err => return .Err(format_io_error("resolve temp base /tmp", err)),
+        }
+        if !resolved.contains(cp_sep) {
+            return .Ok(resolved)
+        }
+    }
+    .Err("no usable temporary directory without classpath separator '$cp_sep'")
+}
+
+priv fn create_unique_dir(parent: str, prefix: str, mode: u32, flavor: std.path.PathFlavor) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let (seed_pid, seed_nonce) = std.sys.Fs.temp_seed(prefix)
+    let pid = std.sys.Process.pid()
+    let seed_pid_u64: u64 = if seed_pid < 0i32 { 0u64 } else { seed_pid.to_u64() }
+    let base_nonce = seed_nonce ^ seed_pid_u64
+    for attempt in 0u64..MAX_TEMP_ATTEMPTS {
+        let name = "${prefix}-${pid}-${base_nonce}-${attempt}"
+        let candidate = std.path.join_in(flavor, parent, name)
+        let created = try {
+            std.sys.Fs.create_dir_mode(candidate, mode)?
+            true
+        } catch {
+            std.sys.IoError { kind, path: ep } => {
+                if kind is .Exists {
+                    false
+                } else {
+                    return .Err(format_io_error("create directory", std.sys.IoError { kind, path: ep }))
+                }
+            },
+        }
+        if created {
+            let st = try {
+                std.sys.Fs.lstat(candidate)?
+            } catch {
+                err => return .Err(format_io_error("stat created directory", err)),
+            }
+            if !(st.kind is .Dir) {
+                // The path changed after mkdir; it no longer belongs to us.
+                return .Err("created directory is not a regular directory: $candidate")
+            }
+            return .Ok(candidate)
+        }
+    }
+    .Err("failed to allocate unique directory under $parent after $MAX_TEMP_ATTEMPTS attempts")
+}
+
+priv fn create_secure_scratch_dir(flavor: std.path.PathFlavor, cp_sep: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let temp_base = pick_temp_base(flavor, cp_sep)?
+    let scratch = create_unique_dir(temp_base, "xb-extract-$MC_VERSION", SCRATCH_DIR_MODE, flavor)?
+    if scratch.contains(cp_sep) || has_control_or_nul(scratch) {
+        remove_extract_temp(scratch)?
+        return .Err("scratch directory path is unsafe for Java classpath: $scratch")
+    }
+    .Ok(scratch)
+}
+
+priv fn write_bytes_atomic(path: str, bytes: [u8], label: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        err => return .Err(format_io_error("write $label", err)),
+    }
+    .Ok(())
+}
+
+priv fn write_text_atomic(path: str, text: str, label: str) -> Result<(), str> needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(text)
+    write_bytes_atomic(path, bytes.view_of(), label)
+}
+
+priv fn read_log_tail(path: str, max_tail: u64) -> str needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        err => return format_io_error("open extractor log", err),
+    }
+    let result = try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) {
+            ""
+        } else {
+            let start: u64 = if st.len > max_tail { st.len - max_tail } else { 0u64 }
+            let want = st.len - start
+            if want == 0u64 {
+                ""
+            } else {
+                let buf = std.bytes.Bytes.with_capacity(want)
+                let _ = std.sys.Fs.read_at(fd, start, want, mut buf)?
+                // A tail can start inside a multi-byte code point.
+                std.text.from_utf8_lossy(buf.view_of())
+            }
+        }
+    } catch {
+        err => format_io_error("read extractor log", err),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    result
+}
+
+priv fn run_logged_command(
+    label: str,
+    program: str,
+    move args: Vec<str>,
+    cwd: str,
+    log_path: str,
+    timeout_ns: u64,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args,
+        cwd: cwd.clone(),
+        env: .None,
+        stdout: .File { path: log_path.clone(), append: false },
+        stderr: .MergeStdout,
+        timeout_ns,
+    }
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        err => return .Err(format_io_error(label, err)),
+    }
+    if output.timed_out {
+        let tail = read_log_tail(log_path, MAX_LOG_TAIL_BYTES)
+        if tail.is_empty() {
+            return .Err("$label timed out")
+        }
+        return .Err("$label timed out; log tail:\n$tail")
+    }
+    match output.status {
+        .Code { code } => {
+            if code == 0u8 {
+                .Ok(())
+            } else {
+                let tail = read_log_tail(log_path, MAX_LOG_TAIL_BYTES)
+                if tail.is_empty() {
+                    .Err("$label exited with code $code")
+                } else {
+                    .Err("$label exited with code $code; log tail:\n$tail")
+                }
+            }
+        },
+        .Signal { number } => {
+            let tail = read_log_tail(log_path, MAX_LOG_TAIL_BYTES)
+            if tail.is_empty() {
+                .Err("$label terminated by signal $number")
+            } else {
+                .Err("$label terminated by signal $number; log tail:\n$tail")
+            }
+        },
+        .Unknown => .Err("$label exited with unknown status"),
+    }
+}
+
+priv fn collect_lib_jars(
+    dir: str,
+    depth: u64,
+    flavor: std.path.PathFlavor,
+    cp_sep: str,
+    mut out: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if depth > MAX_LIB_SCAN_DEPTH {
+        return .Err("libraries directory nesting exceeds limit ($MAX_LIB_SCAN_DEPTH): $dir")
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        err => return .Err(format_io_error("list libraries directory", err)),
+    }
+    for i in 0u64..entries.len() {
+        let name = entries[i].name
+        let kind = entries[i].kind
+        if name.is_empty() || name == "." || name == ".." || has_control_or_nul(name) {
+            return .Err("unsafe entry name in libraries directory: $dir/$name")
+        }
+        let path = std.path.join_in(flavor, dir, name)
+        if kind is .Symlink {
+            return .Err("refusing symlink inside unbundled libraries directory: $path")
+        }
+        if kind is .Dir {
+            collect_lib_jars(path, depth + 1u64, flavor, cp_sep, mut out)?
+        } else if kind is .File && name.ends_with(".jar") {
+            if path.contains(cp_sep) {
+                return .Err("library JAR path contains classpath separator '$cp_sep': $path")
+            }
+            if out.len() >= MAX_LIB_JARS {
+                return .Err("library JAR count exceeds limit ($MAX_LIB_JARS)")
+            }
+            out.push(path)
+        }
+    }
+    .Ok(())
+}
+
+priv fn build_classpath(jars: [str], cp_sep: str) -> Result<str, str> {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..jars.len() {
+        let p = jars[i]
+        if p.is_empty() || has_control_or_nul(p) || p.contains(cp_sep) {
+            return .Err("unsafe classpath entry: $p")
+        }
+        if i > 0u64 {
+            b.push_str(cp_sep)
+        }
+        b.push_str(p)
+        if b.len() > MAX_CLASSPATH_BYTES {
+            return .Err("Java classpath exceeds safety limit ($MAX_CLASSPATH_BYTES bytes)")
+        }
+    }
+    try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err("Java classpath is not valid UTF-8"),
+    }
+}
+
+priv fn require_regular_file(path: str, label: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        err => return .Err(format_io_error("stat $label", err)),
+    }
+    if st.kind is .Symlink {
+        return .Err("refusing symlink for $label: $path")
+    }
+    if !(st.kind is .File) || st.len == 0u64 {
+        return .Err("missing or empty regular file for $label: $path")
+    }
+    .Ok(())
+}
+
+priv fn validate_runtime_output(root: str) -> Result<(), str> needs { std.sys.Fs } {
+    let data = try {
+        xb_data.VanillaData.load(root)?
+    } catch {
+        err => return .Err("generated runtime validation failed (xb_data.VanillaData.load): ${format_data_error(err)}"),
+    }
+    let summary = data.summary()
+    if summary.protocol_version != MC_PROTOCOL_VERSION {
+        return .Err("generated metadata protocol mismatch (got ${summary.protocol_version}, expected $MC_PROTOCOL_VERSION)")
+    }
+    if summary.world_version != MC_WORLD_VERSION {
+        return .Err("generated metadata world_version mismatch (got ${summary.world_version}, expected $MC_WORLD_VERSION)")
+    }
+    if summary.block_count == 0u64 || summary.state_count == 0u64 || summary.item_count == 0u64 || summary.entity_count == 0u64 || summary.packet_count == 0u64 || summary.registry_count == 0u64 {
+        return .Err("generated runtime data is incomplete (blocks=${summary.block_count}, states=${summary.state_count}, items=${summary.item_count}, entities=${summary.entity_count}, packets=${summary.packet_count}, registries=${summary.registry_count})")
+    }
+
+    let synced = try {
+        xb_synced_reg.SyncedRegistries.load(root)?
+    } catch {
+        err => return .Err("generated runtime validation failed (xb_synced_reg.SyncedRegistries.load): ${format_synced_error(err)}"),
+    }
+    if synced.registry_count() == 0u64 || synced.total_entry_count() == 0u64 {
+        return .Err("generated synced registries are empty")
+    }
+    .Ok(())
+}
+
+priv fn write_stamp_files(root: str, flavor: std.path.PathFlavor) -> Result<(), str> needs { std.sys.Fs } {
+    let stamp_json = format_stamp_json()
+    let dot_path = std.path.join_in(flavor, root, STAMP_FILE_DOT)
+    let plain_path = std.path.join_in(flavor, root, STAMP_FILE_PLAIN)
+    write_text_atomic(dot_path, stamp_json, STAMP_FILE_DOT)?
+    write_text_atomic(plain_path, stamp_json, STAMP_FILE_PLAIN)
+}
+
+priv fn commit_staging_dir(staging_dir: str, target: ValidatedOut) -> Result<(), str> needs { std.sys.Fs } {
+    // Re-check right before rename so a late symlink, file, or nonempty directory is refused untouched.
+    check_existing_out_kind(target.abs_out)?
+    try {
+        std.sys.Fs.rename(staging_dir, target.abs_out)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind is .NotEmpty || kind is .Exists || kind is .IsDir {
+                return .Err("output directory already exists and is not empty: ${target.abs_out}; refusing to overwrite or delete existing data — use a fresh absent or empty directory")
+            }
+            return .Err(format_io_error("install extracted output", std.sys.IoError { kind, path: ep }))
+        },
+    }
+    .Ok(())
+}
+
+priv fn run_extract_with_scratch(
+    scratch_dir: str,
+    target: ValidatedOut,
+    jar_bytes: [u8],
+    tc: JavaToolchain,
+    flavor: std.path.PathFlavor,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+    let scratch_tmp = std.path.join_in(flavor, scratch_dir, "tmp")
+    let src_dir = std.path.join_in(flavor, scratch_dir, "src")
+    let classes_dir = std.path.join_in(flavor, scratch_dir, "classes")
+    let logs_dir = std.path.join_in(flavor, scratch_dir, "logs")
+    try {
+        std.sys.Fs.create_dir_mode(scratch_tmp, SCRATCH_DIR_MODE)?
+        std.sys.Fs.create_dir_mode(src_dir, SCRATCH_DIR_MODE)?
+        std.sys.Fs.create_dir_mode(classes_dir, SCRATCH_DIR_MODE)?
+        std.sys.Fs.create_dir_mode(logs_dir, SCRATCH_DIR_MODE)?
+    } catch {
+        err => return .Err(format_io_error("prepare scratch subdirectories", err)),
+    }
+
+    let jar_name = "server-$MC_VERSION.jar"
+    let staged_jar = std.path.join_in(flavor, scratch_dir, jar_name)
+    write_bytes_atomic(staged_jar, jar_bytes, jar_name)?
+
+    // 1. Run Mojang's official data generator inside the fresh secure scratch directory.
+    std.sys.Stdio.eprintln("Running official Mojang data generator for $MC_VERSION (Java $MC_JAVA_MAJOR)...")
+    let datagen_args: Vec<str> = []
+    datagen_args.push("-Xmx2g")
+    datagen_args.push("-Duser.timezone=UTC")
+    datagen_args.push("-Djava.io.tmpdir=$scratch_tmp")
+    datagen_args.push("-DbundlerMainClass=net.minecraft.data.Main")
+    datagen_args.push("-jar")
+    datagen_args.push(jar_name.clone())
+    datagen_args.push("--all")
+    datagen_args.push("--output")
+    datagen_args.push("generated")
+    let datagen_log = std.path.join_in(flavor, logs_dir, "datagen.log")
+    run_logged_command(
+        "Mojang data generator",
+        tc.java_bin,
+        move datagen_args,
+        scratch_dir,
+        datagen_log,
+        DATAGEN_TIMEOUT_NS,
+    )?
+
+    let unbundled_jar = std.path.join_in(
+        flavor,
+        std.path.join_in(flavor, std.path.join_in(flavor, scratch_dir, "versions"), MC_VERSION),
+        jar_name,
+    )
+    let libs_dir = std.path.join_in(flavor, scratch_dir, "libraries")
+    let generated_dir = std.path.join_in(flavor, scratch_dir, "generated")
+    let reports_dir = std.path.join_in(flavor, generated_dir, "reports")
+
+    require_regular_file(unbundled_jar, "unbundled server JAR")?
+    require_regular_file(std.path.join_in(flavor, reports_dir, "registries.json"), "generated reports/registries.json")?
+    require_regular_file(std.path.join_in(flavor, reports_dir, "packets.json"), "generated reports/packets.json")?
+    require_regular_file(std.path.join_in(flavor, reports_dir, "commands.json"), "generated reports/commands.json")?
+
+    let libs_st = try {
+        std.sys.Fs.lstat(libs_dir)?
+    } catch {
+        err => return .Err(format_io_error("stat unbundled libraries directory", err)),
+    }
+    if libs_st.kind is .Symlink || !(libs_st.kind is .Dir) {
+        return .Err("missing or unsafe unbundled libraries directory: $libs_dir")
+    }
+
+    let compile_jars: Vec<str> = []
+    compile_jars.push(unbundled_jar.clone())
+    let lib_jars: Vec<str> = []
+    collect_lib_jars(libs_dir, 0u64, flavor, tc.cp_sep, mut lib_jars)?
+    lib_jars.sort()
+    Vec.append_move(mut compile_jars, move lib_jars)
+    let compile_cp = build_classpath(compile_jars.view_of(), tc.cp_sep)?
+
+    let run_jars: Vec<str> = []
+    run_jars.push(classes_dir.clone())
+    Vec.append_move(mut run_jars, move compile_jars)
+    let run_cp = build_classpath(run_jars.view_of(), tc.cp_sep)?
+
+    // 2. Write and compile the independently authored helper sources in scratch.
+    let reg_src = registry_source()
+    let layout_src = layout_source()
+    if reg_src.is_empty() || reg_src.len() > MAX_HELPER_SOURCE_BYTES {
+        return .Err("registry_source() returned empty or oversized Java source")
+    }
+    if layout_src.is_empty() || layout_src.len() > MAX_HELPER_SOURCE_BYTES {
+        return .Err("layout_source() returned empty or oversized Java source")
+    }
+    let reg_java = std.path.join_in(flavor, src_dir, "XbRegistries.java")
+    let layout_java = std.path.join_in(flavor, src_dir, "XbLayout.java")
+    write_text_atomic(reg_java, reg_src, "XbRegistries.java")?
+    write_text_atomic(layout_java, layout_src, "XbLayout.java")?
+
+    std.sys.Stdio.eprintln("Compiling XbRegistries.java and XbLayout.java...")
+    let javac_args: Vec<str> = []
+    javac_args.push("-proc:none")
+    javac_args.push("-nowarn")
+    javac_args.push("-cp")
+    javac_args.push(compile_cp)
+    javac_args.push("-d")
+    javac_args.push(classes_dir.clone())
+    javac_args.push(reg_java)
+    javac_args.push(layout_java)
+    let javac_log = std.path.join_in(flavor, logs_dir, "javac.log")
+    run_logged_command(
+        "javac helper compilation",
+        tc.javac_bin,
+        move javac_args,
+        scratch_dir,
+        javac_log,
+        JAVAC_TIMEOUT_NS,
+    )?
+
+    // 3. Ensure target parent exists and stage into a fresh sibling directory (same filesystem for atomic commit).
+    try {
+        std.sys.Fs.make_dir_all(target.parent)?
+    } catch {
+        err => return .Err(format_io_error("create output parent directory", err)),
+    }
+    let staging_dir = create_unique_dir(target.parent, ".${target.leaf}.xb-stage", STAGE_DIR_MODE, flavor)?
+    let stage_res = populate_validate_and_commit(
+        staging_dir,
+        target,
+        scratch_dir,
+        scratch_tmp,
+        logs_dir,
+        move generated_dir,
+        move unbundled_jar,
+        move run_cp,
+        tc,
+        flavor,
+    )
+    if stage_res.is_err() {
+        remove_extract_temp(staging_dir)?
+    }
+    stage_res
+}
+
+priv fn populate_validate_and_commit(
+    staging_dir: str,
+    target: ValidatedOut,
+    scratch_dir: str,
+    scratch_tmp: str,
+    logs_dir: str,
+    move generated_dir: str,
+    move unbundled_jar: str,
+    move run_cp: str,
+    tc: JavaToolchain,
+    flavor: std.path.PathFlavor,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Stdio } {
+    // 4. Execute XbRegistries <ABSOLUTE_OUT_ROOT> in scratch.
+    std.sys.Stdio.eprintln("Running XbRegistries...")
+    let reg_args: Vec<str> = []
+    reg_args.push("-Xmx2g")
+    reg_args.push("-Duser.timezone=UTC")
+    reg_args.push("-Djava.io.tmpdir=$scratch_tmp")
+    reg_args.push("-cp")
+    reg_args.push(run_cp.clone())
+    reg_args.push("XbRegistries")
+    reg_args.push(staging_dir.clone())
+    let reg_log = std.path.join_in(flavor, logs_dir, "xb_registries.log")
+    run_logged_command(
+        "java XbRegistries",
+        tc.java_bin,
+        move reg_args,
+        scratch_dir,
+        reg_log,
+        HELPER_TIMEOUT_NS,
+    )?
+
+    // 5. Execute XbLayout <ABSOLUTE_OUT_ROOT> <ABSOLUTE_GENERATED_DIR> <ABSOLUTE_UNBUNDLED_JAR> in scratch.
+    std.sys.Stdio.eprintln("Running XbLayout...")
+    let layout_args: Vec<str> = []
+    layout_args.push("-Xmx2g")
+    layout_args.push("-Duser.timezone=UTC")
+    layout_args.push("-Djava.io.tmpdir=$scratch_tmp")
+    layout_args.push("-cp")
+    layout_args.push(run_cp)
+    layout_args.push("XbLayout")
+    layout_args.push(staging_dir.clone())
+    layout_args.push(generated_dir)
+    layout_args.push(unbundled_jar)
+    let layout_log = std.path.join_in(flavor, logs_dir, "xb_layout.log")
+    run_logged_command(
+        "java XbLayout",
+        tc.java_bin,
+        move layout_args,
+        scratch_dir,
+        layout_log,
+        HELPER_TIMEOUT_NS,
+    )?
+
+    // 6. Validate generated runtime BEFORE writing either stamp file or touching user output.
+    std.sys.Stdio.eprintln("Validating generated runtime data...")
+    validate_runtime_output(staging_dir)?
+
+    // 7. Write both Rust-format `.vanilla-assets-stamp.json` and `vanilla-assets-stamp.json`.
+    write_stamp_files(staging_dir, flavor)?
+
+    // 8. Atomically install staged output into the absent or empty target directory without deleting user data.
+    commit_staging_dir(staging_dir, target)?
+    std.sys.Stdio.eprintln("Extracted and validated Minecraft $MC_VERSION runtime assets at ${target.abs_out}.")
+    .Ok(())
+}

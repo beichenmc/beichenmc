@@ -1,0 +1,765 @@
+/// Shared pure Vanilla MC 26.4.1 fluid rules, reactions, wall-occlusion geometry,
+/// bubble column decisions, and zero-allocation spread/level algorithms.
+/// Single source of truth consumed by both `xb_fluids.FluidEngine` (live server)
+/// and `xb_blocks` (`obu_*` differential oracle / block-update entrypoints).
+/// Zero host capabilities (`caps: []`).
+namespace xb_fluids
+
+/// Sentinel distance returned when no drop-off hole is reachable within `slope_find_distance`.
+pub const FLUID_SLOPE_INF: i32 = 1000i32
+
+/// Vanilla delay (in game ticks) before a newly occupied water source updates its bubble column.
+pub const FLUID_BUBBLE_TICK_DELAY: i64 = 20i64
+
+/// Minimum lava height (`4.0 / 9.0` rounded up in f32) required for water replacement.
+pub const FLUID_LAVA_REPLACE_HEIGHT: f32 = 0.44444445f32
+
+/// Canonical direction indices matching Vanilla `Direction` ordering used across fluid rules.
+pub const FLUID_DIR_DOWN: i32 = 0i32
+pub const FLUID_DIR_UP: i32 = 1i32
+pub const FLUID_DIR_NORTH: i32 = 2i32
+pub const FLUID_DIR_SOUTH: i32 = 3i32
+pub const FLUID_DIR_WEST: i32 = 4i32
+pub const FLUID_DIR_EAST: i32 = 5i32
+
+/// Outcome when lava checks one adjacent neighbor (`Up, North, South, West, East`).
+@derive(Copy, Eq, Show)
+pub enum LavaReaction {
+    None
+    Obsidian
+    Cobblestone
+    Basalt
+}
+
+/// Outcome when spreading fluid meets an opposite fluid cell.
+@derive(Copy, Eq, Show)
+pub enum SpreadFluidReaction {
+    None
+    Stone
+    FizzOnly
+    Obsidian
+    Cobblestone
+}
+
+/// Pure decision for one block position in a bubble column scan.
+@derive(Copy, Eq, Show)
+pub enum BubbleColumnDecision {
+    Unchanged
+    KeepBelow
+    PushUp
+    DragDown
+    RevertToWater
+}
+
+/// Axis-aligned bounding box in unit block-local coordinates for merged-face fluid occlusion.
+@derive(Copy)
+pub struct FluidAabb {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub min_z: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub max_z: f64,
+}
+
+/// Zero-allocation horizontal/vertical neighbor snapshot for `compute_new_liquid`.
+/// Horizontal slots `0..4` correspond to `North, South, West, East` (`dir_idx = 2..6`).
+@derive(Copy)
+pub struct NewLiquidInput {
+    pub kind: FluidKind,
+    pub rules: FluidDimensionRules,
+    pub h0: FluidState,
+    pub p0: bool,
+    pub h1: FluidState,
+    pub p1: bool,
+    pub h2: FluidState,
+    pub p2: bool,
+    pub h3: FluidState,
+    pub p3: bool,
+    pub below_solid_or_source: bool,
+    pub above_same_and_passable: bool,
+}
+
+/// Zero-allocation tracker for Vanilla `spreadToSides` lowest-slope selection.
+/// Horizontal slots `0..4` correspond to `North, South, West, East` (`dir_idx = 2..6`).
+@derive(Copy)
+pub struct SpreadPlan {
+    pub lowest: i32,
+    pub has0: bool,
+    pub has1: bool,
+    pub has2: bool,
+    pub has3: bool,
+    pub fs0: FluidState,
+    pub fs1: FluidState,
+    pub fs2: FluidState,
+    pub fs3: FluidState,
+}
+
+pub fn SpreadPlan.new() -> SpreadPlan {
+    SpreadPlan {
+        lowest: FLUID_SLOPE_INF,
+        has0: false,
+        has1: false,
+        has2: false,
+        has3: false,
+        fs0: FluidState.EMPTY,
+        fs1: FluidState.EMPTY,
+        fs2: FluidState.EMPTY,
+        fs3: FluidState.EMPTY,
+    }
+}
+
+/// Records one horizontal spread candidate.
+/// Matches Vanilla `FlowingFluid.getSpread`: a strictly shorter `distance` resets
+/// prior candidates and lowers `plan.lowest` even if the shorter target is not replaceable.
+pub fn SpreadPlan.consider(
+    mut plan: SpreadPlan,
+    dir_slot: u64,
+    distance: i32,
+    fs: FluidState,
+    replaceable: bool,
+) {
+    if distance < plan.lowest {
+        plan.lowest = distance
+        plan.has0 = false
+        plan.has1 = false
+        plan.has2 = false
+        plan.has3 = false
+    }
+    if distance <= plan.lowest && replaceable {
+        if dir_slot == 0 {
+            plan.has0 = true
+            plan.fs0 = fs
+        } else if dir_slot == 1 {
+            plan.has1 = true
+            plan.fs1 = fs
+        } else if dir_slot == 2 {
+            plan.has2 = true
+            plan.fs2 = fs
+        } else if dir_slot == 3 {
+            plan.has3 = true
+            plan.fs3 = fs
+        }
+    }
+}
+
+pub fn SpreadPlan.has_slot(plan: SpreadPlan, dir_slot: u64) -> bool {
+    if dir_slot == 0 {
+        plan.has0
+    } else if dir_slot == 1 {
+        plan.has1
+    } else if dir_slot == 2 {
+        plan.has2
+    } else if dir_slot == 3 {
+        plan.has3
+    } else {
+        false
+    }
+}
+
+pub fn SpreadPlan.state_slot(plan: SpreadPlan, dir_slot: u64) -> FluidState {
+    if dir_slot == 0 {
+        plan.fs0
+    } else if dir_slot == 1 {
+        plan.fs1
+    } else if dir_slot == 2 {
+        plan.fs2
+    } else if dir_slot == 3 {
+        plan.fs3
+    } else {
+        FluidState.EMPTY
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dimension, direction, and fluid-kind helpers
+// ---------------------------------------------------------------------------
+
+pub fn fluid_dimension_rules(dimension: str) -> FluidDimensionRules {
+    if dimension == "minecraft:the_nether" {
+        FluidDimensionRules.nether()
+    } else {
+        FluidDimensionRules.overworld()
+    }
+}
+
+pub fn fluid_kind_from_name(name: str) -> FluidKind {
+    if name == "minecraft:lava" {
+        FluidKind.Lava
+    } else if name == "minecraft:water" {
+        FluidKind.Water
+    } else {
+        FluidKind.Empty
+    }
+}
+
+pub fn fluid_kind_code(kind: FluidKind) -> i32 {
+    match kind {
+        .Empty => 0i32,
+        .Water => 1i32,
+        .Lava => 2i32,
+    }
+}
+
+pub fn fluid_kind_from_code(code: i32) -> FluidKind {
+    if code == 2i32 {
+        FluidKind.Lava
+    } else if code == 1i32 {
+        FluidKind.Water
+    } else {
+        FluidKind.Empty
+    }
+}
+
+pub fn fluid_name_of_kind(kind: FluidKind) -> str {
+    match kind {
+        .Empty => "minecraft:empty",
+        .Water => "minecraft:water",
+        .Lava => "minecraft:lava",
+    }
+}
+
+/// Preserves legacy `obu_fluid_name_of_kind` fallback (`2` => lava, else water).
+pub fn fluid_name_of_code(code: i32) -> str {
+    if code == 2i32 {
+        "minecraft:lava"
+    } else {
+        "minecraft:water"
+    }
+}
+
+pub fn is_liquid_name(name: str) -> bool {
+    name == "minecraft:water" || name == "minecraft:lava"
+}
+
+/// Unit step `(dx, dy, dz)` for `0=Down, 1=Up, 2=North, 3=South, 4=West, 5=East`.
+pub fn fluid_dir_step(idx: i32) -> (i32, i32, i32) {
+    if idx == 0i32 {
+        (0i32, -1i32, 0i32)
+    } else if idx == 1i32 {
+        (0i32, 1i32, 0i32)
+    } else if idx == 2i32 {
+        (0i32, 0i32, -1i32)
+    } else if idx == 3i32 {
+        (0i32, 0i32, 1i32)
+    } else if idx == 4i32 {
+        (-1i32, 0i32, 0i32)
+    } else if idx == 5i32 {
+        (1i32, 0i32, 0i32)
+    } else {
+        (0i32, 0i32, 0i32)
+    }
+}
+
+pub fn opposite_dir_idx(idx: i32) -> i32 {
+    if idx == 0i32 {
+        1i32
+    } else if idx == 1i32 {
+        0i32
+    } else if idx == 2i32 {
+        3i32
+    } else if idx == 3i32 {
+        2i32
+    } else if idx == 4i32 {
+        5i32
+    } else if idx == 5i32 {
+        4i32
+    } else {
+        -1i32
+    }
+}
+
+/// Horizontal unit step `(dx, dz)` for `0=North, 1=South, 2=West, 3=East`.
+pub fn horiz_dir_step(idx: u64) -> (i32, i32) {
+    let (dx, _, dz) = fluid_dir_step(idx.to_i32() + 2i32)
+    (dx, dz)
+}
+
+pub fn horiz_opposite_idx(idx: u64) -> u64 {
+    if idx == 0 {
+        1
+    } else if idx == 1 {
+        0
+    } else if idx == 2 {
+        3
+    } else {
+        2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fluid state conversion, heights, containers, and replaceability
+// ---------------------------------------------------------------------------
+
+pub fn fluid_state_from_block_level(kind: FluidKind, level: i32) -> FluidState {
+    if kind == FluidKind.Empty {
+        return FluidState.EMPTY
+    }
+    if level <= 0i32 {
+        return FluidState.source(kind)
+    }
+    if level <= 7i32 {
+        return FluidState.from_mc_level(kind, level.to_u8())
+    }
+    let clamped = if level <= 15i32 { level.to_u8() } else { 8u8 }
+    FluidState.from_mc_level(kind, clamped)
+}
+
+pub fn fluid_state_from_logical(
+    kind: FluidKind,
+    amount: i32,
+    falling: bool,
+    source: bool,
+) -> FluidState {
+    if kind == FluidKind.Empty {
+        return FluidState.EMPTY
+    }
+    if source {
+        return FluidState.source(kind)
+    }
+    if falling {
+        return FluidState.falling(kind)
+    }
+    let capped = if amount > 8i32 { 8i32 } else { amount }
+    let raw_lvl = 8i32 - capped
+    let clamped = if raw_lvl < 0i32 { 0i32 } else if raw_lvl > 15i32 { 15i32 } else { raw_lvl }
+    FluidState.from_mc_level(kind, clamped.to_u8())
+}
+
+pub fn fluid_level_prop_is_source(level_prop: Option<str>) -> bool {
+    match level_prop {
+        .Some(v) => v == "0",
+        .None => false,
+    }
+}
+
+/// Vanilla fluid height (`1.0` when the same fluid occupies the block above, else `amount / 9.0`).
+pub fn fluid_height_with_above(fs: FluidState, above_same_kind: bool) -> f32 {
+    if above_same_kind {
+        1.0f32
+    } else {
+        fs.own_height()
+    }
+}
+
+pub fn is_rejecting_liquid_container(name: str) -> bool {
+    name == "minecraft:kelp"
+        || name == "minecraft:kelp_plant"
+        || name == "minecraft:seagrass"
+        || name == "minecraft:tall_seagrass"
+}
+
+pub fn is_liquid_container_state(has_waterlogged_prop: bool, name: str) -> bool {
+    has_waterlogged_prop || is_rejecting_liquid_container(name)
+}
+
+pub fn can_hold_any_fluid(is_container: bool, has_washed_away_tag: bool) -> bool {
+    if is_container {
+        return true
+    }
+    has_washed_away_tag
+}
+
+pub fn can_hold_specific_fluid(
+    is_container: bool,
+    name: str,
+    kind: FluidKind,
+    is_source: bool,
+) -> bool {
+    if !is_container {
+        return true
+    }
+    if is_rejecting_liquid_container(name) {
+        return false
+    }
+    is_source && kind == FluidKind.Water
+}
+
+/// Vanilla `FluidState.canBeReplacedWith` decision.
+/// `existing_height` is only consulted when `existing` is `.Some(Lava)`.
+pub fn can_fluid_be_replaced_with(
+    existing: Option<FluidState>,
+    is_rejecting: bool,
+    existing_height: f32,
+    other_kind: FluidKind,
+    dir_idx: i32,
+) -> bool {
+    let cell = match existing {
+        .Some(c) => c,
+        .None => return true,
+    }
+    if cell.is_empty() {
+        return true
+    }
+    if cell.waterlogged && is_rejecting {
+        return dir_idx == FLUID_DIR_DOWN && other_kind != FluidKind.Water
+    }
+    if cell.kind == FluidKind.Water {
+        return dir_idx == FLUID_DIR_DOWN && other_kind != FluidKind.Water
+    }
+    existing_height >= FLUID_LAVA_REPLACE_HEIGHT && other_kind == FluidKind.Water
+}
+
+pub fn should_waterlog_on_spread(
+    has_wl_prop: bool,
+    is_wl_now: bool,
+    kind: FluidKind,
+    is_source: bool,
+) -> bool {
+    has_wl_prop && !is_wl_now && kind == FluidKind.Water && is_source
+}
+
+pub fn should_extinguish_campfire_on_waterlog(name: str, is_lit: bool) -> bool {
+    name.ends_with("campfire") && is_lit
+}
+
+// ---------------------------------------------------------------------------
+// Fluid reactions & bubble column rules
+// ---------------------------------------------------------------------------
+
+/// Checks one adjacent neighbor (`Up, North, South, West, East`) for lava hardening.
+pub fn lava_neighbor_reaction(
+    self_is_source: bool,
+    over_soul_soil: bool,
+    neighbor_fs: FluidState,
+    neighbor_is_blue_ice: bool,
+) -> LavaReaction {
+    if neighbor_fs.kind == FluidKind.Water {
+        if self_is_source {
+            return LavaReaction.Obsidian
+        }
+        return LavaReaction.Cobblestone
+    }
+    if over_soul_soil && neighbor_is_blue_ice {
+        return LavaReaction.Basalt
+    }
+    LavaReaction.None
+}
+
+/// Reaction when lava spreads onto `target_fs` from direction `dir_idx`.
+pub fn lava_spread_into_water_reaction(target_fs: FluidState, dir_idx: i32) -> SpreadFluidReaction {
+    if dir_idx == FLUID_DIR_DOWN && target_fs.kind == FluidKind.Water {
+        if target_fs.waterlogged {
+            return SpreadFluidReaction.FizzOnly
+        }
+        return SpreadFluidReaction.Stone
+    }
+    SpreadFluidReaction.None
+}
+
+/// Reaction when water spreads onto `target_fs` (live `FluidEngine` path).
+pub fn water_spread_into_lava_reaction(target_fs: FluidState) -> SpreadFluidReaction {
+    if target_fs.kind == FluidKind.Lava {
+        if target_fs.is_source() {
+            return SpreadFluidReaction.Obsidian
+        }
+        return SpreadFluidReaction.Cobblestone
+    }
+    SpreadFluidReaction.None
+}
+
+pub fn liquid_on_place_brittle_ice(kind: FluidKind, has_blue_ice_side: bool) -> bool {
+    kind == FluidKind.Water && has_blue_ice_side
+}
+
+pub fn bubble_can_occupy_water(name: str, is_source: bool, has_occupy_tag: bool) -> bool {
+    name == "minecraft:water" && is_source && has_occupy_tag
+}
+
+pub fn bubble_column_decision(
+    below_is_bubble: bool,
+    below_pushes_up: bool,
+    below_drags_down: bool,
+    occupy_is_bubble: bool,
+) -> BubbleColumnDecision {
+    if below_is_bubble {
+        return BubbleColumnDecision.KeepBelow
+    }
+    if below_pushes_up {
+        return BubbleColumnDecision.PushUp
+    }
+    if below_drags_down {
+        return BubbleColumnDecision.DragDown
+    }
+    if occupy_is_bubble {
+        return BubbleColumnDecision.RevertToWater
+    }
+    BubbleColumnDecision.Unchanged
+}
+
+pub fn should_schedule_bubble_tick(below_drags_down: bool, below_pushes_up: bool) -> bool {
+    below_drags_down || below_pushes_up
+}
+
+// ---------------------------------------------------------------------------
+// Pass-through, hole, level, spread, and delay rules
+// ---------------------------------------------------------------------------
+
+pub fn can_maybe_pass_through_decision(
+    kind: FluidKind,
+    target_fs: FluidState,
+    can_hold_any: bool,
+    pass_wall: bool,
+) -> bool {
+    if target_fs.is_source() && target_fs.kind == kind {
+        return false
+    }
+    if !can_hold_any {
+        return false
+    }
+    pass_wall
+}
+
+pub fn can_pass_through_decision(maybe_pass: bool, is_container: bool) -> bool {
+    maybe_pass && !is_container
+}
+
+pub fn is_fluid_hole_below(
+    kind: FluidKind,
+    pass_wall: bool,
+    below_fs: FluidState,
+    below_can_hold_any: bool,
+    below_can_hold_specific: bool,
+) -> bool {
+    if !pass_wall {
+        return false
+    }
+    if below_fs.kind == kind {
+        return true
+    }
+    below_can_hold_any && below_can_hold_specific
+}
+
+/// Computes the new `FluidState` for a cell from its neighbors and dimension rules.
+/// Returns `.None` when the fluid drains completely.
+pub fn compute_new_liquid(input: NewLiquidInput) -> Option<FluidState> {
+    if input.kind == FluidKind.Empty {
+        return .None
+    }
+    let highest: i32 = 0i32
+    let sources: i32 = 0i32
+
+    if input.p0 && input.h0.kind == input.kind {
+        if input.h0.is_source() { sources += 1i32 }
+        let a = input.h0.amount().to_i32()
+        if a > highest { highest = a }
+    }
+    if input.p1 && input.h1.kind == input.kind {
+        if input.h1.is_source() { sources += 1i32 }
+        let a = input.h1.amount().to_i32()
+        if a > highest { highest = a }
+    }
+    if input.p2 && input.h2.kind == input.kind {
+        if input.h2.is_source() { sources += 1i32 }
+        let a = input.h2.amount().to_i32()
+        if a > highest { highest = a }
+    }
+    if input.p3 && input.h3.kind == input.kind {
+        if input.h3.is_source() { sources += 1i32 }
+        let a = input.h3.amount().to_i32()
+        if a > highest { highest = a }
+    }
+
+    if sources >= 2i32
+        && input.rules.can_convert_to_source(input.kind)
+        && input.below_solid_or_source {
+        return .Some(FluidState.source(input.kind))
+    }
+    if input.above_same_and_passable {
+        return .Some(FluidState.falling(input.kind))
+    }
+    let amount = highest - input.rules.drop_off(input.kind).to_i32()
+    if amount <= 0i32 {
+        return .None
+    }
+    .Some(fluid_state_from_logical(input.kind, amount, false, false))
+}
+
+/// Vanilla `spreadToSides` outgoing logical level (`7` when falling, else `amount - drop_off`).
+/// Returns `.None` when the cell cannot spread horizontally.
+pub fn spread_sides_level(cur: FluidState, rules: FluidDimensionRules) -> Option<i32> {
+    if cur.is_empty() {
+        return .None
+    }
+    let level = if cur.falling {
+        7i32
+    } else {
+        cur.amount().to_i32() - rules.drop_off(cur.kind).to_i32()
+    }
+    if level <= 0i32 {
+        .None
+    } else {
+        .Some(level)
+    }
+}
+
+pub fn should_spread_sides_while_falling(source_neighbor_count: i32) -> bool {
+    source_neighbor_count >= 3i32
+}
+
+pub fn should_spread_to_sides(cur: FluidState, is_hole: bool) -> bool {
+    cur.is_source() || !is_hole
+}
+
+/// Vanilla `FlowingFluid.getSpreadDelay` RNG gate for rising non-source lava.
+pub fn needs_lava_delay_roll(
+    kind: FluidKind,
+    old: FluidState,
+    new_falling: bool,
+    new_height: f32,
+    old_height: f32,
+) -> bool {
+    kind == FluidKind.Lava
+        && !old.is_source()
+        && !old.falling
+        && !new_falling
+        && new_height > old_height
+}
+
+/// Computes the scheduled tick delay after optionally consulting `next_int_bounded(4)`.
+pub fn compute_spread_delay(
+    rules: FluidDimensionRules,
+    kind: FluidKind,
+    needs_roll: bool,
+    roll_opt: Option<i32>,
+) -> i64 {
+    let result = rules.tick_delay(kind).to_i64()
+    if needs_roll {
+        match roll_opt {
+            .Some(roll) => {
+                if roll != 0i32 {
+                    return result * 4i64
+                }
+            },
+            .None => {},
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Merged-face AABB wall occlusion (`Shapes.mergedFaceOccludes`)
+// ---------------------------------------------------------------------------
+
+pub fn push_face_rects(
+    shape: Vec<FluidAabb>,
+    axis: i32,
+    max_side: bool,
+    mut rects: Vec<(f64, f64, f64, f64)>,
+) {
+    if shape.len() == 0u64 {
+        return
+    }
+    let face = if max_side { 1.0f64 } else { 0.0f64 }
+    let reach = if max_side { -1000000.0f64 } else { 1000000.0f64 }
+    for i in 0..shape.len() {
+        let a = shape[i]
+        let lo = if axis == 0i32 { a.min_x } else if axis == 1i32 { a.min_y } else { a.min_z }
+        let hi = if axis == 0i32 { a.max_x } else if axis == 1i32 { a.max_y } else { a.max_z }
+        if max_side {
+            if hi > reach { reach = hi }
+        } else {
+            if lo < reach { reach = lo }
+        }
+    }
+    let d = reach - face
+    if d > 0.0000001f64 || d < -0.0000001f64 {
+        return
+    }
+    for i in 0..shape.len() {
+        let a = shape[i]
+        let lo = if axis == 0i32 { a.min_x } else if axis == 1i32 { a.min_y } else { a.min_z }
+        let hi = if axis == 0i32 { a.max_x } else if axis == 1i32 { a.max_y } else { a.max_z }
+        let edge = if max_side { hi } else { lo }
+        let e = edge - face
+        if e <= 0.0000001f64 && e >= -0.0000001f64 {
+            if axis == 0i32 {
+                rects.push((a.min_z, a.min_y, a.max_z, a.max_y))
+            } else if axis == 1i32 {
+                rects.push((a.min_x, a.min_z, a.max_x, a.max_z))
+            } else {
+                rects.push((a.min_x, a.min_y, a.max_x, a.max_y))
+            }
+        }
+    }
+}
+
+pub fn rects_cover_unit_square(rects: Vec<(f64, f64, f64, f64)>) -> bool {
+    let xs: Vec<f64> = Vec.with_capacity(32u64)
+    let ys: Vec<f64> = Vec.with_capacity(32u64)
+    xs.push(0.0f64)
+    xs.push(1.0f64)
+    ys.push(0.0f64)
+    ys.push(1.0f64)
+    for i in 0..rects.len() {
+        let r = rects[i]
+        let x0 = if r.0 < 0.0f64 { 0.0f64 } else if r.0 > 1.0f64 { 1.0f64 } else { r.0 }
+        let x1 = if r.2 < 0.0f64 { 0.0f64 } else if r.2 > 1.0f64 { 1.0f64 } else { r.2 }
+        let y0 = if r.1 < 0.0f64 { 0.0f64 } else if r.1 > 1.0f64 { 1.0f64 } else { r.1 }
+        let y1 = if r.3 < 0.0f64 { 0.0f64 } else if r.3 > 1.0f64 { 1.0f64 } else { r.3 }
+        xs.push(x0)
+        xs.push(x1)
+        ys.push(y0)
+        ys.push(y1)
+    }
+    xs.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    ys.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    for i in 0..xs.len() {
+        if i == 0u64 { continue }
+        if xs[i] <= xs[i - 1u64] { continue }
+        let cx = (xs[i] + xs[i - 1u64]) * 0.5f64
+        for j in 0..ys.len() {
+            if j == 0u64 { continue }
+            if ys[j] <= ys[j - 1u64] { continue }
+            let cy = (ys[j] + ys[j - 1u64]) * 0.5f64
+            let covered = false
+            for k in 0..rects.len() {
+                let r = rects[k]
+                if cx >= r.0 && cx <= r.2 && cy >= r.1 && cy <= r.3 {
+                    covered = true
+                    break
+                }
+            }
+            if !covered {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn merged_face_occludes(
+    source: Vec<FluidAabb>,
+    target: Vec<FluidAabb>,
+    dir_idx: i32,
+) -> bool {
+    let axis = if dir_idx <= 1i32 { 1i32 } else if dir_idx <= 3i32 { 2i32 } else { 0i32 }
+    let positive = dir_idx == 1i32 || dir_idx == 3i32 || dir_idx == 5i32
+    let first = if positive { source } else { target }
+    let second = if positive { target } else { source }
+    let rects: Vec<(f64, f64, f64, f64)> = Vec.with_capacity(8u64)
+    push_face_rects(first, axis, true, mut rects)
+    push_face_rects(second, axis, false, mut rects)
+    if rects.len() == 0u64 {
+        return false
+    }
+    rects_cover_unit_square(rects)
+}
+
+pub fn can_pass_through_wall_boxes(
+    source_full: bool,
+    target_full: bool,
+    source_empty: bool,
+    target_empty: bool,
+    source_boxes: Vec<FluidAabb>,
+    target_boxes: Vec<FluidAabb>,
+    dir_idx: i32,
+) -> bool {
+    if source_full || target_full {
+        return false
+    }
+    if source_empty && target_empty {
+        return true
+    }
+    !merged_face_occludes(source_boxes, target_boxes, dir_idx)
+}

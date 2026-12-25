@@ -1,0 +1,454 @@
+/// Flat and void chunk generators, `WorldMap` chunk container, and
+/// diff-before-send `DirtySectionTracker` for `minecraft:section_blocks_update` (packet 87).
+namespace xb_world_core
+
+// ---------------------------------------------------------------------------
+// Flat & Void Generators
+// ---------------------------------------------------------------------------
+
+/// One horizontal layer in a flat world preset.
+@derive(Copy, Eq, Show)
+pub struct FlatLayer {
+    pub state_id: u32,
+    pub count: u32,
+}
+
+pub fn FlatLayer.new(state_id: u32, count: u32) -> FlatLayer {
+    FlatLayer { state_id, count }
+}
+
+/// Specification for generating flat chunk columns.
+pub struct FlatSpec {
+    pub min_y: i32,
+    pub section_count: u64,
+    pub biome_id: u32,
+    pub layers: Vec<FlatLayer>,
+}
+
+/// Classic superflat overworld: `min_y = -64`, 24 sections, 1 bedrock (-64),
+/// 2 dirt (-63..-62), 1 grass (-61). Player spawns at Y = -60.
+pub fn FlatSpec.classic_overworld(
+    bedrock_id: u32,
+    dirt_id: u32,
+    grass_id: u32,
+    plains_biome: u32,
+) -> FlatSpec {
+    let layers: Vec<FlatLayer> = Vec.with_capacity(3)
+    layers.push(FlatLayer.new(bedrock_id, 1u32))
+    layers.push(FlatLayer.new(dirt_id, 2u32))
+    layers.push(FlatLayer.new(grass_id, 1u32))
+    FlatSpec {
+        min_y: OVERWORLD_MIN_Y,
+        section_count: OVERWORLD_SECTIONS,
+        biome_id: plains_biome,
+        layers,
+    }
+}
+
+/// Custom flat world preset.
+pub fn FlatSpec.custom(
+    min_y: i32,
+    section_count: u64,
+    biome_id: u32,
+    move layers: Vec<FlatLayer>,
+) -> FlatSpec {
+    FlatSpec { min_y, section_count, biome_id, layers }
+}
+
+/// Total thickness of all layers in blocks.
+pub fn FlatSpec.total_layer_height(spec: FlatSpec) -> u64 {
+    let total: u64 = 0
+    for i in 0..spec.layers.len() {
+        total += spec.layers[i].count.to_u64()
+    }
+    total
+}
+
+/// First air world Y above the flat layers (`min_y + total_layer_height`).
+pub fn FlatSpec.surface_y(spec: FlatSpec) -> i32 {
+    spec.min_y + spec.total_layer_height().to_i32()
+}
+
+priv fn layer_state_at_rel_y(layers: [FlatLayer], rel_y: u64) -> u32 {
+    let cursor: u64 = 0
+    for i in 0..layers.len() {
+        let next = cursor + layers[i].count.to_u64()
+        if rel_y < next {
+            return layers[i].state_id
+        }
+        cursor = next
+    }
+    0u32
+}
+
+priv fn build_layered_section(
+    base_rel_y: u64,
+    layers: [FlatLayer],
+    biome_id: u32,
+) -> ChunkSection {
+    let row_states: Vec<u32> = Vec.with_capacity(16)
+    let first = layer_state_at_rel_y(layers, base_rel_y)
+    let all_same = true
+    for ly in 0..16 {
+        let st = layer_state_at_rel_y(layers, base_rel_y + ly)
+        row_states.push(st)
+        if st != first {
+            all_same = false
+        }
+    }
+    if all_same {
+        return ChunkSection.uniform(first, biome_id)
+    }
+    let sec = ChunkSection.empty(biome_id)
+    for ly in 0..16 {
+        let st = row_states[ly]
+        if st != 0u32 {
+            for lz in 0..16 {
+                for lx in 0..16 {
+                    let _ = sec.set_block(lx, ly, lz, st)
+                }
+            }
+        }
+    }
+    sec
+}
+
+/// Generates a flat chunk column quickly: uniform air and uniform layer sections
+/// stay `SingleValue` with zero 4,096-block iteration.
+pub fn generate_flat_chunk(pos: xb_math.ChunkPos, spec: FlatSpec) -> ChunkColumn {
+    let height = spec.section_count * 16
+    let sections: Vec<ChunkSection> = Vec.with_capacity(spec.section_count)
+    let top_rel: u64 = 0
+    let layers_view = spec.layers.view_of()
+    let total_layers = spec.total_layer_height()
+    let clamped_total = if total_layers > height { height } else { total_layers }
+
+    // Find highest non-air relative Y offset for exact heightmap fill.
+    loop (ry_plus_1: u64 = clamped_total) {
+        if ry_plus_1 == 0 {
+            break
+        }
+        let ry = ry_plus_1 - 1
+        if layer_state_at_rel_y(layers_view, ry) != 0u32 {
+            top_rel = ry + 1
+            break
+        }
+        continue(ry)
+    }
+
+    for si in 0..spec.section_count {
+        let base_rel = si * 16
+        if base_rel >= clamped_total {
+            sections.push(ChunkSection.uniform(0u32, spec.biome_id))
+        } else {
+            sections.push(build_layered_section(base_rel, layers_view, spec.biome_id))
+        }
+    }
+
+    let ws = Heightmap.new(HEIGHTMAP_TYPE_WORLD_SURFACE, spec.min_y, height)
+    let mb = Heightmap.new(HEIGHTMAP_TYPE_MOTION_BLOCKING, spec.min_y, height)
+    let mbnl = Heightmap.new(HEIGHTMAP_TYPE_MOTION_BLOCKING_NO_LEAVES, spec.min_y, height)
+    if top_rel > 0 {
+        let off = top_rel.to_u32()
+        ws.set_uniform(off)
+        mb.set_uniform(off)
+        mbnl.set_uniform(off)
+    }
+
+    ChunkColumn {
+        pos,
+        min_y: spec.min_y,
+        sections,
+        world_surface: ws,
+        motion_blocking: mb,
+        motion_blocking_no_leaves: mbnl,
+        dirty: false,
+    }
+}
+
+/// Generates an all-air void chunk column using uniform `SingleValue` sections.
+pub fn generate_void_chunk(
+    pos: xb_math.ChunkPos,
+    min_y: i32,
+    section_count: u64,
+    biome_id: u32,
+) -> ChunkColumn {
+    ChunkColumn.empty(pos, min_y, section_count, biome_id)
+}
+
+// ---------------------------------------------------------------------------
+// Diff-before-send SectionBlockChange & DirtySectionTracker (packet 87)
+// ---------------------------------------------------------------------------
+
+/// One block change inside a 16x16x16 section for `minecraft:section_blocks_update`.
+/// `packed_pos` uses MC `SectionPos.sectionRelativePos`: `(x << 8) | (z << 4) | y`.
+@derive(Copy, Eq, Show)
+pub struct SectionBlockChange {
+    pub packed_pos: u16,
+    pub state_id: u32,
+}
+
+pub fn SectionBlockChange.new(local_x: u64, local_y: u64, local_z: u64, state_id: u32) -> SectionBlockChange {
+    let packed = (((local_x & 15) << 8) | ((local_z & 15) << 4) | (local_y & 15)).to_u16()
+    SectionBlockChange { packed_pos: packed, state_id }
+}
+
+pub fn SectionBlockChange.local_x(c: SectionBlockChange) -> u64 {
+    (c.packed_pos.to_u64() >> 8) & 15
+}
+
+pub fn SectionBlockChange.local_z(c: SectionBlockChange) -> u64 {
+    (c.packed_pos.to_u64() >> 4) & 15
+}
+
+pub fn SectionBlockChange.local_y(c: SectionBlockChange) -> u64 {
+    c.packed_pos.to_u64() & 15
+}
+
+/// Encodes `(state_id << 12) | packed_pos` as a Minecraft VarLong.
+pub fn SectionBlockChange.encode_varlong(c: SectionBlockChange, mut out: std.bytes.Bytes) {
+    let packed = (c.state_id.to_u64() << 12) | (c.packed_pos.to_u64() & 0xFFF)
+    write_varlong(packed, mut out)
+}
+
+/// Batched updates for a single chunk section (`minecraft:section_blocks_update`, packet 87).
+pub struct SectionUpdateBatch {
+    pub section_pos: xb_math.SectionPos,
+    pub changes: Vec<SectionBlockChange>,
+}
+
+/// Encodes the MC 26.4 payload of `minecraft:section_blocks_update` (without packet-id VarInt):
+/// `i64 BE section_pos.pack_long() || VarInt(changes.len()) || VarLong entries`.
+pub fn SectionUpdateBatch.encode_wire(b: SectionUpdateBatch, mut out: std.bytes.Bytes) {
+    out.push_u64_be(b.section_pos.pack_long().cast_unsigned())
+    xb_compat.encode_varint(b.changes.len().to_u32(), mut out)
+    for i in 0..b.changes.len() {
+        b.changes[i].encode_varlong(mut out)
+    }
+}
+
+@derive(Copy)
+priv struct PendingBlockEdit {
+    original_state: u32,
+    new_state: u32,
+}
+
+priv struct PendingSectionEdits {
+    section_pos: xb_math.SectionPos,
+    edits: Map<u16, PendingBlockEdit>,
+}
+
+/// Diff-before-send tracker coalescing block mutations per section.
+/// - No-op writes (`old_state == new_state`) are ignored.
+/// - Repeated writes to the same block keep only the latest state.
+/// - Reverting a block back to its original pre-flush state drops the change completely.
+pub struct DirtySectionTracker {
+    sections: Map<i64, PendingSectionEdits>,
+}
+
+pub fn DirtySectionTracker.new() -> DirtySectionTracker {
+    DirtySectionTracker { sections: Map.new() }
+}
+
+pub fn DirtySectionTracker.record(
+    mut t: DirtySectionTracker,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    new_state: u32,
+) {
+    if old_state == new_state {
+        return
+    }
+    let sp = xb_math.SectionPos.from_block(pos)
+    let skey = sp.pack_long()
+    let packed = (((pos.x & 15) << 8) | ((pos.z & 15) << 4) | (pos.y & 15)).to_u16()
+
+    if t.sections.lookup(skey) is .Some(sec_edits) {
+        if sec_edits.edits.lookup(packed) is .Some(existing) {
+            if new_state == existing.original_state {
+                let _ = sec_edits.edits.remove(packed)
+                if sec_edits.edits.len() == 0 {
+                    let _ = t.sections.remove(skey)
+                    return
+                }
+            } else {
+                sec_edits.edits.insert(
+                    packed,
+                    PendingBlockEdit { original_state: existing.original_state, new_state },
+                )
+            }
+        } else {
+            sec_edits.edits.insert(
+                packed,
+                PendingBlockEdit { original_state: old_state, new_state },
+            )
+        }
+        t.sections.insert(skey, move sec_edits)
+    } else {
+        let edits: Map<u16, PendingBlockEdit> = Map.new()
+        edits.insert(
+            packed,
+            PendingBlockEdit { original_state: old_state, new_state },
+        )
+        t.sections.insert(skey, PendingSectionEdits { section_pos: sp, edits })
+    }
+}
+
+pub fn DirtySectionTracker.pending_section_count(t: DirtySectionTracker) -> u64 {
+    t.sections.len()
+}
+
+pub fn DirtySectionTracker.pending_change_count(t: DirtySectionTracker) -> u64 {
+    let total: u64 = 0
+    let keys = t.sections.keys_view()
+    for i in 0..keys.len() {
+        if t.sections.get_view(keys[i]) is .Some(sec) {
+            total += sec.edits.len()
+        }
+    }
+    total
+}
+
+pub fn DirtySectionTracker.clear(mut t: DirtySectionTracker) {
+    t.sections.clear()
+}
+
+/// Drains all coalesced per-section change batches and resets the tracker while retaining capacity.
+pub fn DirtySectionTracker.drain_batches(mut t: DirtySectionTracker) -> Vec<SectionUpdateBatch> {
+    let batches: Vec<SectionUpdateBatch> = Vec.with_capacity(t.sections.len())
+    let keys = t.sections.keys_view()
+    for i in 0..keys.len() {
+        if t.sections.get_view(keys[i]) is .Some(sec) {
+            let ekeys = sec.edits.keys_view()
+            if ekeys.len() > 0 {
+                let changes: Vec<SectionBlockChange> = Vec.with_capacity(ekeys.len())
+                for j in 0..ekeys.len() {
+                    let ppos = ekeys[j]
+                    if sec.edits.get_view(ppos) is .Some(ed) {
+                        changes.push(SectionBlockChange { packed_pos: ppos, state_id: ed.new_state })
+                    }
+                }
+                batches.push(SectionUpdateBatch { section_pos: sec.section_pos, changes })
+            }
+        }
+    }
+    t.sections.clear()
+    batches
+}
+
+// ---------------------------------------------------------------------------
+// WorldMap
+// ---------------------------------------------------------------------------
+
+/// Loaded chunk column table keyed by `ChunkPos.pack_long()` with an integrated
+/// diff-before-send `DirtySectionTracker`.
+pub struct WorldMap {
+    pub chunks: Map<i64, ChunkColumn>,
+    pub dirty_tracker: DirtySectionTracker,
+}
+
+pub fn WorldMap.new() -> WorldMap {
+    WorldMap {
+        chunks: Map.new(),
+        dirty_tracker: DirtySectionTracker.new(),
+    }
+}
+
+pub fn WorldMap.chunk_count(w: WorldMap) -> u64 {
+    w.chunks.len()
+}
+
+pub fn WorldMap.contains_chunk(w: WorldMap, pos: xb_math.ChunkPos) -> bool {
+    w.chunks.contains(pos.pack_long())
+}
+
+pub fn WorldMap.get_chunk_view(w: WorldMap, pos: xb_math.ChunkPos) -> Option<view ChunkColumn> {
+    w.chunks.get_view(pos.pack_long())
+}
+
+/// Ensures `pos` is loaded, generating a flat chunk from `spec` if absent.
+/// Returns `true` if a new chunk was generated.
+pub fn WorldMap.get_or_generate_flat(
+    mut w: WorldMap,
+    pos: xb_math.ChunkPos,
+    spec: FlatSpec,
+) -> bool {
+    let key = pos.pack_long()
+    if w.chunks.contains(key) {
+        return false
+    }
+    w.chunks.insert(key, generate_flat_chunk(pos, spec))
+    true
+}
+
+/// Ensures `pos` is loaded, generating an empty void chunk if absent.
+/// Returns `true` if a new chunk was generated.
+pub fn WorldMap.get_or_generate_void(
+    mut w: WorldMap,
+    pos: xb_math.ChunkPos,
+    min_y: i32,
+    section_count: u64,
+    biome_id: u32,
+) -> bool {
+    let key = pos.pack_long()
+    if w.chunks.contains(key) {
+        return false
+    }
+    w.chunks.insert(key, generate_void_chunk(pos, min_y, section_count, biome_id))
+    true
+}
+
+pub fn WorldMap.insert_chunk(mut w: WorldMap, move chunk: ChunkColumn) {
+    let key = chunk.pos.pack_long()
+    w.chunks.insert(key, move chunk)
+}
+
+pub fn WorldMap.unload_chunk(mut w: WorldMap, pos: xb_math.ChunkPos) -> Option<ChunkColumn> {
+    w.chunks.remove(pos.pack_long())
+}
+
+/// Reads block state at world position `pos`. Returns `0` if chunk is unloaded or Y out of range.
+@inline(always)
+pub fn WorldMap.get_block(w: WorldMap, pos: xb_math.BlockPos) -> u32 {
+    let ckey = xb_math.ChunkPos.new(pos.x >> 4, pos.z >> 4).pack_long()
+    let .Some(chunk) = w.chunks.get_view(ckey) else { return 0u32 }
+    chunk.get_block((pos.x & 15).to_u64(), pos.y, (pos.z & 15).to_u64())
+}
+
+/// Sets block state at world position `pos`, recording a diff-before-send update
+/// if the chunk is loaded, `pos.y` is in range, and the state actually changed.
+/// Returns `true` iff the world state actually changed.
+pub fn WorldMap.set_block_checked(mut w: WorldMap, pos: xb_math.BlockPos, state: u32) -> bool {
+    let ckey = pos.chunk_pos().pack_long()
+    let .Some(chunk) = w.chunks.remove(ckey) else { return false }
+    let changed = if chunk.contains_y(pos.y) {
+        let old = chunk.set_block((pos.x & 15).to_u64(), pos.y, (pos.z & 15).to_u64(), state)
+        if old != state {
+            w.dirty_tracker.record(pos, old, state)
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    w.chunks.insert(ckey, move chunk)
+    changed
+}
+
+/// Sets block state at world position `pos`, recording a diff-before-send update
+/// if the chunk is loaded, `pos.y` is in range, and the state actually changed.
+pub fn WorldMap.set_block(mut w: WorldMap, pos: xb_math.BlockPos, state: u32) -> u32 {
+    let ckey = pos.chunk_pos().pack_long()
+    let .Some(chunk) = w.chunks.remove(ckey) else { return 0u32 }
+    let old = chunk.set_block((pos.x & 15).to_u64(), pos.y, (pos.z & 15).to_u64(), state)
+    if chunk.contains_y(pos.y) && old != state {
+        w.dirty_tracker.record(pos, old, state)
+    }
+    w.chunks.insert(ckey, move chunk)
+    old
+}
+
+pub fn WorldMap.drain_dirty_batches(mut w: WorldMap) -> Vec<SectionUpdateBatch> {
+    w.dirty_tracker.drain_batches()
+}

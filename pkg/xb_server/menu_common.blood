@@ -1,0 +1,639 @@
+/// Shared helpers for the extra container menus (titles, contents, item/tag
+/// metadata, distance/validity checks, bundle sounds).
+namespace xb_server
+
+// ---------------------------------------------------------------------------
+// Menu type registry ids (vanilla-data/data/registries.json: minecraft:menu)
+// ---------------------------------------------------------------------------
+
+pub const MENU_TYPE_GENERIC_9X3: i32 = 2
+pub const MENU_TYPE_GENERIC_9X6: i32 = 5
+pub const MENU_TYPE_GENERIC_3X3: i32 = 6
+pub const MENU_TYPE_CRAFTER: i32 = 7
+pub const MENU_TYPE_HOPPER: i32 = 17
+pub const MENU_TYPE_LECTERN: i32 = 18
+pub const MENU_TYPE_LOOM: i32 = 19
+pub const MENU_TYPE_SHULKER: i32 = 21
+pub const MENU_TYPE_CARTOGRAPHY: i32 = 24
+
+pub fn menu_registry_name(srv: ServerState, registry_id: str, idx: i32) -> str {
+    if idx < 0 {
+        return ""
+    }
+    let ri_opt = srv.synced_registries.find_registry(registry_id)
+    let .Some(ri) = ri_opt else { return "" }
+    if ri >= srv.synced_registries.registries.len() {
+        return ""
+    }
+    let reg = srv.synced_registries.registries[ri]
+    let idx_u = idx.to_u64()
+    if idx_u < reg.entries.len() {
+        return reg.entries[idx_u].id.clone()
+    }
+    ""
+}
+
+pub fn menu_registry_index(srv: ServerState, registry_id: str, name: str) -> i32 {
+    match srv.synced_registries.entry_index(registry_id, name) {
+        .Some(i) => i.to_i32(),
+        .None => -1,
+    }
+}
+
+pub fn menu_registry_has(srv: ServerState, registry_id: str, name: str) -> bool {
+    srv.synced_registries.entry_index(registry_id, name).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Item / tag metadata (loaded from vanilla-data at startup)
+// ---------------------------------------------------------------------------
+
+pub fn menu_items(srv: ServerState) -> Option<view xb_data.ItemRegistry> {
+    match srv.item_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+}
+
+pub fn menu_item_name(srv: ServerState, id: u32) -> str {
+    if id == 0u32 {
+        return ""
+    }
+    item_name_by_id(srv, id)
+}
+
+pub fn menu_item_default_components(srv: ServerState, id: u32) -> str {
+    if srv.item_registry is .Some(reg) {
+        if reg.by_id(id) is .Some(rec) {
+            return rec.components.clone()
+        }
+    }
+    ""
+}
+
+pub fn menu_item_max_stack(srv: ServerState, id: u32, fallback: u8) -> u8 {
+    if srv.item_registry is .Some(reg) {
+        if reg.by_id(id) is .Some(rec) {
+            if rec.max_stack_size > 0u8 {
+                return rec.max_stack_size
+            }
+            return 1u8
+        }
+    }
+    if fallback == 0u8 { 64u8 } else { fallback }
+}
+
+pub fn menu_component_value_start(comps: str, key: str) -> Option<u64> {
+    xb_menu.item_default_component_start(comps, key)
+}
+
+pub fn menu_item_has_component_default(srv: ServerState, id: u32, key: str) -> bool {
+    let comps = menu_item_default_components(srv, id)
+    xb_menu.item_default_component_start(comps, key) is .Some(_)
+}
+
+/// Raw text value of a string-valued default component (unquoted), if present.
+pub fn menu_item_default_str_value(srv: ServerState, id: u32, key: str) -> Option<str> {
+    let comps = menu_item_default_components(srv, id)
+    xb_menu.item_default_str_component(comps, key)
+}
+
+/// Integer value of a default component (e.g. `minecraft:max_damage`).
+pub fn menu_item_default_int_value(srv: ServerState, id: u32, key: str) -> Option<i64> {
+    let comps = menu_item_default_components(srv, id)
+    xb_menu.item_default_int_component(comps, key)
+}
+
+/// `ItemRecord` max_stack_size when known, else `fallback` (0 -> 64).
+pub fn menu_item_max_stack_by_name(srv: ServerState, id: u32, name: str) -> u8 {
+    let fb = if name.is_empty() { 64u8 } else { item_max_stack(srv, id, name) }
+    if srv.item_registry is .Some(reg) {
+        if reg.by_id(id) is .Some(rec) {
+            return if rec.max_stack_size == 0u8 { 1u8 } else { rec.max_stack_size }
+        }
+    }
+    if fb == 0u8 { 64u8 } else { fb }
+}
+
+pub fn menu_item_max_damage(srv: ServerState, id: u32) -> u16 {
+    let name = item_name_by_id(srv, id)
+    let dmg = match menu_item_default_int_value(srv, id, "minecraft:max_damage") {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    if dmg > 0i64 {
+        if dmg > 65535i64 {
+            return 65535u16
+        }
+        return dmg.to_u16()
+    }
+    // Fallback symbolic table for clean-room item ids.
+    if name.is_empty() {
+        return 0u16
+    }
+    xb_menu.default_max_damage(name)
+}
+
+/// Fresh stack with the item's registry defaults (max stack + max damage).
+pub fn menu_make_stack(srv: ServerState, item_id: u32, count: u8) -> xb_menu.ItemStack {
+    if item_id == 0u32 || count == 0u8 {
+        return xb_menu.ItemStack.empty()
+    }
+    if srv.item_registry is .Some(_) {
+        return xb_menu.item_make_stack(menu_items(srv), item_id, count, 64u8)
+    }
+    let name = item_name_by_id(srv, item_id)
+    let max_stack = menu_item_max_stack_by_name(srv, item_id, name)
+    let max_dmg = menu_item_max_damage(srv, item_id)
+    if max_dmg > 0u16 {
+        let st = xb_menu.ItemStack.new_tool(item_id, max_dmg)
+        st.count = if count > max_stack { max_stack } else { count }
+        return st
+    }
+    xb_menu.ItemStack.new(item_id, count, max_stack)
+}
+
+pub fn menu_tags_view(srv: ServerState) -> Option<view xb_data.TagRegistry> {
+    match srv.tags {
+        .Some(treg) => .Some(treg),
+        .None => .None,
+    }
+}
+
+priv fn menu_find_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(s.find(needle)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+pub fn menu_tag_has_item(srv: ServerState, tag_name: str, item_id: u32) -> bool {
+    if item_id == 0u32 {
+        return false
+    }
+    if srv.tags is .Some(treg) {
+        return xb_data.TagRegistry.tag_contains(treg, "minecraft:item", tag_name, item_id)
+    }
+    false
+}
+
+pub fn menu_tag_block_ids(srv: ServerState, tag_name: str) -> Vec<u32> {
+    if srv.tags is .Some(treg) {
+        if treg.tag_ids("minecraft:block", tag_name) is .Some(ids) {
+            return ids.to_owned()
+        }
+    }
+    []
+}
+
+pub fn menu_item_is_shulker(srv: ServerState, item_id: u32) -> bool {
+    let n = menu_item_name(srv, item_id)
+    if n.is_empty() {
+        return false
+    }
+    let bare = strip_mc_prefix(n)
+    bare == "shulker_box" || bare.ends_with("_shulker_box")
+}
+
+// ---------------------------------------------------------------------------
+// Titles & screen open
+// ---------------------------------------------------------------------------
+
+/// Strips the JSON text wrapper from a saved `CustomName` string, returning
+/// the plain display text (`""` when empty/absent).
+pub fn menu_custom_text(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.byte(0u64) == 123u8 {
+        // `{"text":"..."}` (also accepts nested `extra`)
+        if menu_find_opt(trimmed, "\"text\"") is .Some(p) {
+            let i = p + 6u64
+            while i < trimmed.len() && trimmed.byte(i) != 58u8 {
+                i += 1
+            }
+            if i < trimmed.len() {
+                i += 1
+                while i < trimmed.len() && (trimmed.byte(i) == 32u8 || trimmed.byte(i) == 9u8) {
+                    i += 1
+                }
+                if i < trimmed.len() && trimmed.byte(i) == 34u8 {
+                    let vstart = i + 1
+                    let k = vstart
+                    while k < trimmed.len() && trimmed.byte(k) != 34u8 {
+                        k += 1
+                    }
+                    return trimmed[vstart..k].clone()
+                }
+            }
+        }
+        return trimmed.clone()
+    }
+    trimmed.clone()
+}
+
+/// Sends `ClientboundOpenScreenPacket` with either a custom name (plain text)
+/// or a `translatable` component so the client localizes the title.
+pub fn menu_send_title_screen(
+    mut srv: ServerState,
+    to_conn: xb_net.ConnId,
+    container_id: i32,
+    menu_type: i32,
+    custom_name: str,
+    translate_key: str,
+) -> bool needs { xb_net.NetTransport } {
+    let text_name = menu_custom_text(custom_name)
+    srv.writer.clear()
+    srv.writer.write_varint(container_id)
+    srv.writer.write_varint(menu_type)
+    let comp = xb_nbt.NbtCompound.new()
+    if !text_name.is_empty() {
+        comp.put_str("text", move text_name)
+    } else if !translate_key.is_empty() {
+        comp.put_str("translate", translate_key.clone())
+    } else {
+        comp.put_str("text", "")
+    }
+    let ok = try {
+        srv.writer.write_nbt_network_tag(.Compound(move comp))?
+        true
+    } catch {
+        xb_proto.ProtoError.UnexpectedEof
+        | xb_proto.ProtoError.VarIntTooLong
+        | xb_proto.ProtoError.StringTooLong
+        | xb_proto.ProtoError.InvalidUtf8
+        | xb_proto.ProtoError.InvalidPacketId(_)
+        | xb_proto.ProtoError.PacketTooLarge
+        | xb_proto.ProtoError.DecompressError
+        | xb_proto.ProtoError.InvalidForwarding
+        | xb_proto.ProtoError.Nbt(_)
+        | xb_proto.ProtoError.InvalidData(_) => false,
+    }
+    if !ok {
+        return false
+    }
+    send_packet_from_writer(mut srv, to_conn, xb_proto.PLAY_CB_OPEN_SCREEN)
+}
+
+pub fn menu_next_container_id(mut s: Session) -> i32 {
+    let cid = if s.next_container_id < 1 || s.next_container_id > 100 { 1 } else { s.next_container_id }
+    s.next_container_id = if cid >= 100 { 1 } else { cid + 1 }
+    cid
+}
+
+/// True when `srv.menu_remote` holds a valid snapshot matching `cid` and `slot_count`.
+pub fn menu_remote_valid_for(
+    srv: ServerState,
+    conn_raw: u64,
+    cid: i32,
+    slot_count: u64,
+) -> bool {
+    match srv.menu_remote.get_view(conn_raw) {
+        .Some(r) => r.valid && r.container_id == cid && r.slots.len() == slot_count,
+        .None => false,
+    }
+}
+
+/// Sends container content for a top-row + 36 player-slot menu with zero-copy
+/// hash caching and `srv.menu_remote` per-slot diffing.
+pub fn menu_send_content_top_cached(
+    mut srv: ServerState,
+    mut s: Session,
+    cid: i32,
+    top: [xb_menu.ItemStack],
+) -> bool needs { xb_net.NetTransport } {
+    let remote_ok = menu_remote_valid_for(srv, s.conn_id.raw, cid, top.len() + 36u64)
+    let h = xb_menu.hash_menu_content_top(cid, top, s.inventory, -1, "", "")
+    let same = remote_ok && h == s.open_container_content_hash
+    s.open_container_content_hash = h
+    s.open_container_content_state_id = s.inventory.state_id
+    s.open_container_content_revision = srv.stage6.block_entities.content_revision
+    if same {
+        return false
+    }
+    let items = wi_build_top_items(top, s.inventory)
+    let cursor = xb_menu.clone_stack(s.inventory.cursor)
+    wi_send_content(
+        mut srv,
+        s.conn_id,
+        cid,
+        s.inventory.state_id,
+        items.view_of(),
+        cursor,
+        -1,
+        "",
+        "",
+    )
+}
+
+/// Sends the full container content for a top-row + 36 player-slot menu.
+pub fn menu_send_content_top(
+    mut srv: ServerState,
+    s: Session,
+    cid: i32,
+    top: [xb_menu.ItemStack],
+) -> bool needs { xb_net.NetTransport } {
+    let items = wi_build_top_items(top, s.inventory)
+    let cursor = xb_menu.clone_stack(s.inventory.cursor)
+    wi_send_content(
+        mut srv,
+        s.conn_id,
+        cid,
+        s.inventory.state_id,
+        items.view_of(),
+        cursor,
+        -1,
+        "",
+        "",
+    )
+}
+
+/// Sends container content with exactly the given top slots (no 36-slot player
+/// inventory block; used by the lectern menu).
+pub fn menu_send_content_single(
+    mut srv: ServerState,
+    s: Session,
+    cid: i32,
+    stack: xb_menu.ItemStack,
+) -> bool needs { xb_net.NetTransport } {
+    let items: Vec<xb_menu.ItemStack> = Vec.with_capacity(1)
+    items.push(xb_menu.clone_stack(stack))
+    let cursor = xb_menu.clone_stack(s.inventory.cursor)
+    wi_send_content(
+        mut srv,
+        s.conn_id,
+        cid,
+        s.inventory.state_id,
+        items.view_of(),
+        cursor,
+        -1,
+        "",
+        "",
+    )
+}
+
+pub fn menu_send_slot_data(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    cid: i32,
+    prop_id: i32,
+    value: i32,
+) -> bool needs { xb_net.NetTransport } {
+    send_container_set_data(mut srv, conn, cid, prop_id, value)
+}
+
+/// Custom name on the block entity at `pos` (or `""`).
+pub fn menu_be_custom_name(srv: ServerState, pos: xb_math.BlockPos) -> str {
+    if srv.stage6.block_entities.get_view(pos) is .Some(be) {
+        match be {
+            .Chest(c) => return c.custom_name.clone(),
+            .Barrel(c) => return c.custom_name.clone(),
+            .ShulkerBox(c) => return c.custom_name.clone(),
+            .Hopper(h) => return h.custom_name.clone(),
+            .Furnace(f) => return f.custom_name.clone(),
+            .Beacon(b) => return b.custom_name.clone(),
+            .Dispenser(d) => return d.custom_name.clone(),
+            .Dropper(d) => return d.custom_name.clone(),
+            .Crafter(c) => return c.custom_name.clone(),
+            _ => {},
+        }
+    }
+    ""
+}
+
+/// Entity `CustomName` from the mob NBT extra store, or `""`.
+pub fn menu_entity_custom_name(srv: ServerState, entity_id: i32) -> str {
+    if entity_id <= 0 {
+        return ""
+    }
+    if srv.stage8.mob_nbt_extra.get_view(entity_id.cast_unsigned()) is .Some(extra) {
+        if extra.get_str("CustomName") is .Some(cn) {
+            return cn.clone()
+        }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Validity (block presence + distance reach)
+// ---------------------------------------------------------------------------
+
+fn menu_player_in_active_dim(srv: ServerState, s: Session) -> bool {
+    if srv.active_dim == 0u8 {
+        return true
+    }
+    let dim = stage10_player_dim(srv.stage10, s.conn_id.raw)
+    s8_dim_to_u8(dim) == srv.active_dim
+}
+
+pub fn menu_within_block_range(s: Session, pos: xb_math.BlockPos) -> bool {
+    let dx = s.x - (pos.x.to_f64() + 0.5)
+    let dy = s.y - (pos.y.to_f64() + 0.5)
+    let dz = s.z - (pos.z.to_f64() + 0.5)
+    dx * dx + dy * dy + dz * dz <= 64.0
+}
+
+pub fn menu_within_entity_range(srv: ServerState, s: Session, entity_id: i32) -> bool {
+    if entity_id <= 0 {
+        return false
+    }
+    let ueid = entity_id.cast_unsigned()
+    if srv.stage8.mobs.contains(ueid) {
+        if srv.stage8.mobs.pos_of(ueid) is .Some(p) {
+            let dx = s.x - p.0
+            let dy = s.y - p.1
+            let dz = s.z - p.2
+            return dx * dx + dy * dy + dz * dz <= 64.0
+        }
+        return false
+    }
+    false
+}
+
+fn menu_block_kind_matches(srv: ServerState, kind: u8, name: str) -> bool {
+    if kind == OPEN_CONT_CRAFTING {
+        return name == "minecraft:crafting_table"
+    }
+    if kind == OPEN_CONT_CHEST {
+        return name == "minecraft:chest" || name == "minecraft:trapped_chest" || name == "minecraft:barrel"
+    }
+    if kind == OPEN_CONT_ENDER {
+        return name == "minecraft:ender_chest"
+    }
+    if kind == OPEN_CONT_FURNACE {
+        return name == "minecraft:furnace" || name == "minecraft:blast_furnace" || name == "minecraft:smoker"
+    }
+    if kind == OPEN_CONT_ANVIL {
+        return name == "minecraft:anvil" || name == "minecraft:chipped_anvil" || name == "minecraft:damaged_anvil"
+    }
+    if kind == OPEN_CONT_BREWING {
+        return name == "minecraft:brewing_stand"
+    }
+    if kind == OPEN_CONT_ENCHANT {
+        return name == "minecraft:enchanting_table"
+    }
+    if kind == OPEN_CONT_STONECUTTER {
+        return name == "minecraft:stonecutter"
+    }
+    if kind == OPEN_CONT_GRINDSTONE {
+        return name == "minecraft:grindstone"
+    }
+    if kind == OPEN_CONT_SMITHING {
+        return name == "minecraft:smithing_table"
+    }
+    if kind == OPEN_CONT_LOOM {
+        return name == "minecraft:loom"
+    }
+    if kind == OPEN_CONT_CARTOGRAPHY {
+        return name == "minecraft:cartography_table"
+    }
+    if kind == OPEN_CONT_BEACON {
+        return name == "minecraft:beacon"
+    }
+    if kind == OPEN_CONT_LECTERN {
+        return name == "minecraft:lectern"
+    }
+    if kind == OPEN_CONT_CRAFTER {
+        return name == "minecraft:crafter"
+    }
+    if kind == OPEN_CONT_HOPPER {
+        return name == "minecraft:hopper"
+    }
+    if kind == OPEN_CONT_DISPENSER {
+        return name == "minecraft:dispenser" || name == "minecraft:dropper"
+    }
+    if kind == OPEN_CONT_SHULKER {
+        let bare = strip_mc_prefix(name)
+        return bare == "shulker_box" || bare.ends_with("_shulker_box")
+    }
+    true
+}
+
+/// True while the open menu's backing block/entity still exists and the player
+/// is within reach (`Container.stillValid` / entity reach).
+pub fn menu_still_valid(srv: ServerState, s: Session) -> bool {
+    let kind = s.open_container_kind
+    if kind == OPEN_CONT_NONE {
+        return false
+    }
+    if kind == OPEN_CONT_VEHICLE || kind == OPEN_CONT_MOUNT {
+        let eid = s.open_container_pos.to_i32()
+        if !menu_within_entity_range(srv, s, eid) {
+            return false
+        }
+        if kind == OPEN_CONT_MOUNT && !menu_player_in_active_dim(srv, s) {
+            return false
+        }
+        return true
+    }
+    if kind == OPEN_CONT_TRADING {
+        let eid = s.open_container_pos.to_i32()
+        if !menu_within_entity_range(srv, s, eid) {
+            return false
+        }
+        let ueid = eid.cast_unsigned()
+        return match srv.stage8.mobs.kind_of(ueid) {
+            .Some(.Villager) => true,
+            .Some(.WanderingTrader) => true,
+            _ => false,
+        }
+    }
+    if !menu_player_in_active_dim(srv, s) {
+        return false
+    }
+    let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+    if !menu_within_block_range(s, pos) {
+        return false
+    }
+    let state = srv.world.get_block(pos)
+    let name = s6_block_name_for_state(srv, state)
+    if !menu_block_kind_matches(srv, kind, name) {
+        return false
+    }
+    if kind == OPEN_CONT_CHEST && s.inventory.open_aux_pos != 0i64 {
+        let aux = xb_math.BlockPos.unpack_long(s.inventory.open_aux_pos)
+        if !menu_within_block_range(s, aux) {
+            return false
+        }
+        let astate = srv.world.get_block(aux)
+        let aname = s6_block_name_for_state(srv, astate)
+        if aname != name {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Bundle sound feedback
+// ---------------------------------------------------------------------------
+
+pub fn menu_push_bundle_sound(mut inv: xb_menu.PlayerInventory, code: u8) {
+    inv.bundle_sounds.push(code)
+}
+
+/// Plays and drains the queued bundle click sounds at the player's position.
+pub fn menu_flush_bundle_sounds(mut srv: ServerState, mut s: Session) needs { xb_net.NetTransport } {
+    if s.inventory.bundle_sounds.is_empty() {
+        return
+    }
+    let codes = std.mem.replace(mut s.inventory.bundle_sounds, [])
+    for i in 0..codes.len() {
+        let code = codes[i]
+        let sound_id = if code == xb_menu.BUNDLE_SOUND_INSERT {
+            "minecraft:item.bundle.insert"
+        } else if code == xb_menu.BUNDLE_SOUND_INSERT_FAIL {
+            "minecraft:item.bundle.insert_fail"
+        } else if code == xb_menu.BUNDLE_SOUND_REMOVE_ONE {
+            "minecraft:item.bundle.remove_one"
+        } else {
+            "minecraft:item.bundle.drop_contents"
+        }
+        let pitch = if code == xb_menu.BUNDLE_SOUND_INSERT_FAIL {
+            1.0f32
+        } else {
+            let r = srv.stage8.rng.next_float()
+            0.8f32 + r * 0.4f32
+        }
+        let volume: f32 = if code == xb_menu.BUNDLE_SOUND_INSERT_FAIL { 1.0f32 } else { 0.8f32 }
+        let _ = broadcast_sound(
+            mut srv,
+            sound_id,
+            xb_proto.SOUND_SRC_PLAYERS,
+            s.x,
+            s.y + 0.5,
+            s.z,
+            volume,
+            pitch,
+            .None,
+        )
+    }
+}
+
+/// FNV-1a mix helpers for container content change detection (allocation-free).
+pub fn menu_hash_u64(mut h: u64, v: u64) -> u64 {
+    xb_menu.hash_u64(h, v)
+}
+
+pub fn menu_hash_str(mut h: u64, s: str) -> u64 {
+    xb_menu.hash_str(h, s)
+}
+
+/// Allocation-free fingerprint of a stack (typed fields, enchantments, components).
+pub fn menu_hash_stack(mut h: u64, st: xb_menu.ItemStack) -> u64 {
+    xb_menu.hash_stack(h, st)
+}
+
+/// Fingerprint of the full container content payload plus the anvil name fields.
+pub fn menu_content_hash(
+    cid: i32,
+    items: [xb_menu.ItemStack],
+    carried: xb_menu.ItemStack,
+    name_slot: i32,
+    slot_name: str,
+    carried_name: str,
+) -> u64 {
+    xb_menu.hash_menu_content(cid, items, carried, name_slot, slot_name, carried_name)
+}

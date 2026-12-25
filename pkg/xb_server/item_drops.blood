@@ -1,0 +1,118 @@
+/// The ways an item enters the world: off a broken block, out of a container, off a mob, or thrown
+/// by a player. Each has its own spot, speed and pickup delay.
+namespace xb_server
+
+priv const DROP_DELAY: u16 = 10u16
+priv const THROW_DELAY: u16 = 40u16
+
+priv fn drop_spread(mut srv: ServerState, reach: f64) -> f64 {
+    (srv.stage8.rng.next_double() * 2.0 - 1.0) * reach
+}
+
+/// A value near `mode`, up to `reach` away, with the middle most likely.
+priv fn drop_triangle(mut srv: ServerState, mode: f64, reach: f64) -> f64 {
+    let a = srv.stage8.rng.next_double()
+    let b = srv.stage8.rng.next_double()
+    mode + reach * (a - b)
+}
+
+/// Lets an item fall at a point with the usual small hop.
+pub fn drop_at(
+    mut srv: ServerState, x: f64, y: f64, z: f64, move stack: xb_menu.ItemStack,
+) -> i32 needs { xb_net.NetTransport } {
+    let vx = drop_spread(mut srv, 0.1)
+    let vz = drop_spread(mut srv, 0.1)
+    spawn_ground_item(mut srv, x, y, z, vx, 0.2, vz, move stack, DROP_DELAY)
+}
+
+/// Pops an item out of the block at `pos`.
+pub fn drop_from_block(
+    mut srv: ServerState, pos: xb_math.BlockPos, move stack: xb_menu.ItemStack,
+) -> i32 needs { xb_net.NetTransport } {
+    drop_scattered(mut srv, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, move stack)
+}
+
+/// Pops an item out of a block around the given centre.
+pub fn drop_scattered(
+    mut srv: ServerState, x: f64, y: f64, z: f64, move stack: xb_menu.ItemStack,
+) -> i32 needs { xb_net.NetTransport } {
+    let px = x + drop_spread(mut srv, 0.25)
+    let py = y - 0.125 + drop_spread(mut srv, 0.25)
+    let pz = z + drop_spread(mut srv, 0.25)
+    drop_at(mut srv, px, py, pz, move stack)
+}
+
+/// A dropper or dispenser spits an item out of its front.
+pub fn drop_from_front(
+    mut srv: ServerState, pos: xb_math.BlockPos, facing: xb_math.Direction, move stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    if xb_menu.is_empty(stack) {
+        return
+    }
+    let dx = facing.step_x().to_f64()
+    let dy = facing.step_y().to_f64()
+    let dz = facing.step_z().to_f64()
+    let speed = srv.stage8.rng.next_double() * 0.1 + 0.2
+    let vx = drop_triangle(mut srv, dx * speed, 0.103365)
+    let vy = drop_triangle(mut srv, 0.2, 0.103365)
+    let vz = drop_triangle(mut srv, dz * speed, 0.103365)
+    let y = pos.y.to_f64() + 0.5 + 0.7 * dy - (if dy != 0.0 { 0.125 } else { 0.15625 })
+    let _ = spawn_ground_item(
+        mut srv, pos.x.to_f64() + 0.5 + 0.7 * dx, y, pos.z.to_f64() + 0.5 + 0.7 * dz, vx, vy, vz, move stack, 0u16,
+    )
+}
+
+/// Spills one container slot at `pos` in handfuls of 10 to 30.
+pub fn drop_from_container(
+    mut srv: ServerState, pos: xb_math.BlockPos, move stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    if xb_menu.is_empty(stack) {
+        return
+    }
+    let x = pos.x.to_f64() + srv.stage8.rng.next_double() * 0.75 + 0.125
+    let y = pos.y.to_f64() + srv.stage8.rng.next_double() * 0.75
+    let z = pos.z.to_f64() + srv.stage8.rng.next_double() * 0.75 + 0.125
+    let left = stack.count
+    while left > 0u8 {
+        let take = std.num.min(left, (srv.stage8.rng.next_int_bounded(21) + 10i32).to_u8())
+        left -= take
+        let part = xb_menu.clone_stack(stack)
+        part.count = take
+        let vx = drop_triangle(mut srv, 0.0, 0.11485000171139836)
+        let vy = drop_triangle(mut srv, 0.2, 0.11485000171139836)
+        let vz = drop_triangle(mut srv, 0.0, 0.11485000171139836)
+        let _ = spawn_ground_item(mut srv, x, y, z, vx, vy, vz, move part, 0u16)
+    }
+}
+
+/// A player throws an item where they look.
+pub fn throw_item(
+    mut srv: ServerState, s: Session, move stack: xb_menu.ItemStack,
+) -> i32 needs { xb_net.NetTransport } {
+    let yaw = s.yaw * xb_math.DEG_TO_RAD
+    let pitch = s.pitch * xb_math.DEG_TO_RAD
+    let flat = xb_math.cos_f32(pitch) * 0.3f32
+    let turn = srv.stage8.rng.next_float() * 6.2831855f32
+    let wobble = srv.stage8.rng.next_float() * 0.02f32
+    let lift = (srv.stage8.rng.next_float() - srv.stage8.rng.next_float()) * 0.1f32
+    let vx = (-xb_math.sin_f32(yaw) * flat).to_f64() + (xb_math.cos_f32(turn) * wobble).to_f64()
+    let vy = (-xb_math.sin_f32(pitch) * 0.3f32 + 0.1f32 + lift).to_f64()
+    let vz = (xb_math.cos_f32(yaw) * flat).to_f64() + (xb_math.sin_f32(turn) * wobble).to_f64()
+    spawn_ground_item(mut srv, s.x, drop_hand_y(s), s.z, vx, vy, vz, move stack, THROW_DELAY)
+}
+
+/// A dying player's item flies off in a random direction.
+pub fn scatter_item(
+    mut srv: ServerState, s: Session, move stack: xb_menu.ItemStack,
+) -> i32 needs { xb_net.NetTransport } {
+    let speed = srv.stage8.rng.next_float() * 0.5f32
+    let turn = srv.stage8.rng.next_float() * 6.2831855f32
+    let vx = (-xb_math.sin_f32(turn) * speed).to_f64()
+    let vz = (xb_math.cos_f32(turn) * speed).to_f64()
+    spawn_ground_item(mut srv, s.x, drop_hand_y(s), s.z, vx, 0.2, vz, move stack, THROW_DELAY)
+}
+
+/// Items leave a player 0.3 blocks below the eyes.
+priv fn drop_hand_y(s: Session) -> f64 {
+    s.y + s8_orb_player_eye_height(s) - 0.30000001192092896
+}

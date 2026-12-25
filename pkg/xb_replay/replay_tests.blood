@@ -1,0 +1,704 @@
+/// Comprehensive tests for `xb_replay`: `.xbreplay` chunked codec, ReplayMod
+/// `.mcpr` ZIP export/reader, rolling-window eviction, zero-alloc fixed rings,
+/// Clock/TempDir integration, error paths, and seeded fuzz tests.
+namespace xb_replay
+
+priv fn make_uuid(tag: u8) -> [u8; 16] {
+    [
+        0x10, 0x20, 0x30, 0x40,
+        0x50, 0x60, 0x40, tag,
+        0x80, 0x90, 0xA0, 0xB0,
+        0xC0, 0xD0, 0xE0, tag,
+    ]
+}
+
+priv fn make_payload(len: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0
+    while i < len {
+        let v = ((i * 37 + seed.to_u64() * 13 + 7) & 0xFF).to_u8()
+        out.push(v)
+        i += 1
+    }
+    out
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn uuid_matches(a: [u8; 16], b: [u8; 16]) -> bool {
+    let i: u64 = 0
+    while i < 16 {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn f32_bits_eq(a: f32, b: f32) -> bool {
+    std.f32.to_bits(a) == std.f32.to_bits(b)
+}
+
+priv fn f64_bits_eq(a: f64, b: f64) -> bool {
+    std.f64.to_bits(a) == std.f64.to_bits(b)
+}
+
+@overflow(wrap)
+priv fn xorshift64(mut state: u64) -> u64 {
+    let x = state
+    if x == 0 {
+        x = 0x9E37_79B9_7F4A_7C15
+    }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    x
+}
+
+priv fn flip_byte(src: [u8], idx: u64, mask: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        let b = if i == idx { src[i] ^ mask } else { src[i] }
+        out.push(b)
+        i += 1
+    }
+    out
+}
+
+priv fn take_prefix(src: [u8], len: u64) -> Vec<u8> {
+    let n = if len > src.len() { src.len() } else { len }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        out.push(src[i])
+        i += 1
+    }
+    out
+}
+
+priv fn build_full_sample_recorder(codec: u8, flush_records: u32, flush_bytes: u64) -> ReplayRecorder {
+    let cfg = ReplayConfig {
+        server_name: "XBeichen Test \"Arena\" \\ 01",
+        protocol: PROTOCOL_MC_26_4,
+        start_epoch_ms: 1735000000123,
+        codec,
+        chunk_flush_records: flush_records,
+        chunk_flush_bytes: flush_bytes,
+        max_inflate_bytes: DEFAULT_MAX_INFLATE_BYTES,
+        window_ticks: 0,
+    }
+    let rec = ReplayRecorder.new(cfg)
+    let u1 = make_uuid(1)
+    let u2 = make_uuid(2)
+    let p_s2c_a = make_payload(128, 3)
+    let p_c2s_a = make_payload(12, 9)
+    let p_s2c_empty: Vec<u8> = []
+    let p_s2c_big = make_payload(512, 42)
+
+    rec.record_player_join(101, u1, "Alice", -12.5, 64.25, 300.75, -90.5, 12.25)
+    rec.record_s2c(0x2E, p_s2c_a.view_of())
+    rec.advance_tick()
+
+    rec.record_player_join(202, u2, "Bob", 5.0, 70.0, -42.0, 180.0, -45.0)
+    rec.record_c2s(0x1B, p_c2s_a.view_of())
+    rec.record_marker("match_start", "phase=1 \"live\"")
+    rec.advance_tick()
+
+    rec.record_player_pose(101, -11.0, 64.5, 301.0, -88.0, 10.0, 0x0095, 19.5)
+    rec.record_combat(101, 202, 4.5, true, 15.5)
+    rec.record_block_change(0, -100, -64, 250, 0, 12345)
+    rec.advance_tick()
+
+    rec.record_s2c(0x00, p_s2c_empty.view_of())
+    rec.record_s2c(300, p_s2c_big.view_of())
+    rec.record_combat(202, 101, 2.0, false, 17.5)
+    rec.record_block_change(1, 16, 120, -16, 7, 0)
+    rec.advance_tick()
+
+    rec.record_marker("round_end", "winner=Alice")
+    rec.record_player_quit(202, u2, "disconnected")
+    rec
+}
+
+priv fn verify_full_sample_decoded(dec: DecodedReplay, expected_codec: u8) {
+    assert dec.header.version == FORMAT_VERSION
+    assert dec.header.protocol == PROTOCOL_MC_26_4
+    assert dec.header.server_name == "XBeichen Test \"Arena\" \\ 01"
+    assert dec.header.start_epoch_ms == 1735000000123
+    assert dec.header.codec == expected_codec
+    assert dec.header.window_ticks == 0
+    assert dec.header.base_tick == 0
+    assert dec.header.duration_ms == 200
+    assert dec.header.total_records == 14
+    assert dec.records.len() == 14
+    assert dec.header.roster.len() == 2
+    assert dec.header.roster[0].name == "Alice"
+    assert dec.header.roster[1].name == "Bob"
+
+    let p_s2c_a = make_payload(128, 3)
+    let p_c2s_a = make_payload(12, 9)
+    let p_s2c_big = make_payload(512, 42)
+    let u1 = make_uuid(1)
+    let u2 = make_uuid(2)
+
+    assert dec.records[0].tick == 0
+    assert dec.records[0].timestamp_ms == 0
+    match dec.records[0].event {
+        .PlayerJoin { entity_id, uuid, name, x, y, z, yaw, pitch } => {
+            assert entity_id == 101
+            assert uuid_matches(uuid, u1)
+            assert name == "Alice"
+            assert f64_bits_eq(x, -12.5) && f64_bits_eq(y, 64.25) && f64_bits_eq(z, 300.75)
+            assert f32_bits_eq(yaw, -90.5) && f32_bits_eq(pitch, 12.25)
+        }
+        _ => { assert false },
+    }
+    match dec.records[1].event {
+        .Packet { dir, packet_id, payload } => {
+            assert dir == .S2C && packet_id == 0x2E
+            assert bytes_eq(payload.view_of(), p_s2c_a.view_of())
+        }
+        _ => { assert false },
+    }
+    match dec.records[3].event {
+        .Packet { dir, packet_id, payload } => {
+            assert dir == .C2S && packet_id == 0x1B
+            assert bytes_eq(payload.view_of(), p_c2s_a.view_of())
+        }
+        _ => { assert false },
+    }
+    match dec.records[4].event {
+        .Marker { name, detail } => {
+            assert name == "match_start"
+            assert detail == "phase=1 \"live\""
+        }
+        _ => { assert false },
+    }
+    match dec.records[5].event {
+        .PlayerPose { entity_id, x, y, z, yaw, pitch, flags, health } => {
+            assert entity_id == 101
+            assert f64_bits_eq(x, -11.0) && f64_bits_eq(y, 64.5) && f64_bits_eq(z, 301.0)
+            assert f32_bits_eq(yaw, -88.0) && f32_bits_eq(pitch, 10.0)
+            assert flags == 0x0095 && f32_bits_eq(health, 19.5)
+        }
+        _ => { assert false },
+    }
+    match dec.records[6].event {
+        .Combat { attacker_id, victim_id, damage, critical, new_health } => {
+            assert attacker_id == 101 && victim_id == 202
+            assert f32_bits_eq(damage, 4.5) && critical && f32_bits_eq(new_health, 15.5)
+        }
+        _ => { assert false },
+    }
+    match dec.records[7].event {
+        .BlockChange { dim, x, y, z, old_state, new_state } => {
+            assert dim == 0 && x == -100 && y == -64 && z == 250
+            assert old_state == 0 && new_state == 12345
+        }
+        _ => { assert false },
+    }
+    match dec.records[8].event {
+        .Packet { dir, packet_id, payload } => {
+            assert dir == .S2C && packet_id == 0x00 && payload.is_empty()
+        }
+        _ => { assert false },
+    }
+    match dec.records[9].event {
+        .Packet { dir, packet_id, payload } => {
+            assert dir == .S2C && packet_id == 300
+            assert bytes_eq(payload.view_of(), p_s2c_big.view_of())
+        }
+        _ => { assert false },
+    }
+    match dec.records[13].event {
+        .PlayerQuit { entity_id, uuid, reason } => {
+            assert entity_id == 202 && uuid_matches(uuid, u2) && reason == "disconnected"
+        }
+        _ => { assert false },
+    }
+}
+
+test "xbreplay_all_variants_multichunk_zlib_roundtrip" {
+    let rec = build_full_sample_recorder(CODEC_ZLIB, 3, DEFAULT_CHUNK_FLUSH_BYTES)
+    assert rec.chunk_count() >= 4
+    let encoded = encode_xbreplay(rec)
+    let dec = ReplayReader.decode_bytes(encoded.view_of())?
+    assert dec.chunks_decoded >= 5
+    verify_full_sample_decoded(dec, CODEC_ZLIB)
+}
+
+test "xbreplay_raw_codec_and_byte_flush_roundtrip" {
+    let rec = build_full_sample_recorder(CODEC_RAW, 1000, 128)
+    assert rec.chunk_count() >= 3
+    let encoded = encode_xbreplay(rec)
+    let dec = ReplayReader.decode_bytes(encoded.view_of())?
+    assert dec.chunks_decoded >= 3
+    verify_full_sample_decoded(dec, CODEC_RAW)
+}
+
+test "xbreplay_corrupt_and_error_paths" {
+    let rec = build_full_sample_recorder(CODEC_ZLIB, 4, DEFAULT_CHUNK_FLUSH_BYTES)
+    let valid = encode_xbreplay(rec)
+    let vview = valid.view_of()
+
+    // Bad magic
+    let bad_magic = flip_byte(vview, 0, 0x01)
+    let r_magic = try { ReplayReader.decode_bytes(bad_magic.view_of())? }
+    assert r_magic.is_err()
+
+    // Unsupported version
+    let bad_ver = flip_byte(vview, 4, 0x02)
+    let r_ver = try { ReplayReader.decode_bytes(bad_ver.view_of())? }
+    assert r_ver.is_err()
+
+    // Trailing garbage byte
+    let trailing: Vec<u8> = Vec.with_capacity(vview.len() + 1)
+    let ti: u64 = 0
+    while ti < vview.len() {
+        trailing.push(vview[ti])
+        ti += 1
+    }
+    trailing.push(0xAA)
+    let r_trail = try { ReplayReader.decode_bytes(trailing.view_of())? }
+    assert r_trail.is_err()
+
+    // Zip-bomb inflate limit
+    let r_limit = try { ReplayReader.decode_bytes_with_limit(vview, 32)? }
+    assert r_limit.is_err()
+
+    // Truncations across header and chunk bodies
+    let trunc_lens: [u64; 6] = [0, 3, 10, 40, vview.len() / 2, vview.len() - 1]
+    let i: u64 = 0
+    while i < trunc_lens.len() {
+        let p = take_prefix(vview, trunc_lens[i])
+        let rt = try { ReplayReader.decode_bytes(p.view_of())? }
+        assert rt.is_err()
+        i += 1
+    }
+
+    // Corrupt byte near the end (CRC32 mismatch or corrupt zlib)
+    let bad_tail = flip_byte(vview, vview.len() - 2, 0xFF)
+    let r_tail = try { ReplayReader.decode_bytes(bad_tail.view_of())? }
+    assert r_tail.is_err()
+
+    // Raw codec CRC32 mismatch (flip last byte of raw payload)
+    let raw_rec = build_full_sample_recorder(CODEC_RAW, 100, 65536)
+    let raw_bytes = encode_xbreplay(raw_rec)
+    let raw_corrupt = flip_byte(raw_bytes.view_of(), raw_bytes.len() - 1, 0x40)
+    let r_crc = try { ReplayReader.decode_bytes(raw_corrupt.view_of())? }
+    assert r_crc.is_err()
+}
+
+test "mcpr_export_and_read_roundtrip_with_markers" {
+    let rec = build_full_sample_recorder(CODEC_ZLIB, 4, DEFAULT_CHUNK_FLUSH_BYTES)
+    let bytes = encode_mcpr(rec)?
+    let arch = read_mcpr_bytes(bytes.view_of())?
+
+    assert !arch.meta.singleplayer
+    assert arch.meta.server_name == "XBeichen Test \"Arena\" \\ 01"
+    assert arch.meta.duration == 200
+    assert arch.meta.date == 1735000000123
+    assert arch.meta.mcversion == "26.4"
+    assert arch.meta.file_format == "MCPR"
+    assert arch.meta.file_format_version == 14
+    assert arch.meta.protocol == PROTOCOL_MC_26_4
+    assert arch.meta.generator == "XBeichen"
+    assert arch.meta.self_id == -1
+    assert arch.meta.players.len() == 2
+    assert arch.meta.players[0] == uuid_to_dashed_str(make_uuid(1))
+    assert arch.meta.players[1] == uuid_to_dashed_str(make_uuid(2))
+
+    // Only S2C packets should be exported (3 total: 0x2E, 0x00, 300)
+    assert arch.packets.len() == 3
+    assert arch.packets[0].packet_id == 0x2E
+    assert arch.packets[0].timestamp_ms == 0
+    assert bytes_eq(arch.packets[0].payload.view_of(), make_payload(128, 3).view_of())
+    assert arch.packets[1].packet_id == 0x00
+    assert arch.packets[1].timestamp_ms == 150
+    assert arch.packets[1].payload.is_empty()
+    assert arch.packets[2].packet_id == 300
+    assert arch.packets[2].timestamp_ms == 150
+    assert bytes_eq(arch.packets[2].payload.view_of(), make_payload(512, 42).view_of())
+
+    // Markers present and decoded
+    assert arch.has_markers
+    assert arch.markers.len() == 2
+    assert arch.markers[0].name == "match_start"
+    assert arch.markers[0].detail == "phase=1 \"live\""
+    assert arch.markers[0].timestamp_ms == 50
+    assert arch.markers[1].name == "round_end"
+    assert arch.markers[1].detail == "winner=Alice"
+    assert arch.markers[1].timestamp_ms == 200
+}
+
+test "mcpr_omits_markers_when_none_and_handles_negative_varint" {
+    let rec = ReplayRecorder.new(ReplayConfig.default("NoMarkers"))
+    let payload: [u8; 3] = [0xDE, 0xAD, 0xBE]
+    rec.record_s2c(-1, payload)
+    let bytes = encode_mcpr(rec)?
+    let arch = read_mcpr_bytes(bytes.view_of())?
+    assert !arch.has_markers
+    assert arch.markers.is_empty()
+    assert arch.packets.len() == 1
+    assert arch.packets[0].packet_id == -1
+    assert bytes_eq(arch.packets[0].payload.view_of(), payload)
+}
+
+test "mcpr_error_paths" {
+    let rec = build_full_sample_recorder(CODEC_ZLIB, 4, DEFAULT_CHUNK_FLUSH_BYTES)
+    let valid = encode_mcpr(rec)?
+    let vview = valid.view_of()
+
+    // Zip-bomb limit
+    let r_lim = try { read_mcpr_bytes_with_limit(vview, 64)? }
+    assert r_lim.is_err()
+
+    // Truncated archive
+    let short_buf = take_prefix(vview, 18)
+    let r_short = try { read_mcpr_bytes(short_buf.view_of())? }
+    assert r_short.is_err()
+
+    // Corrupted signature / EOCD
+    let bad_eocd = flip_byte(vview, vview.len() - 22, 0xFF)
+    let r_eocd = try { read_mcpr_bytes(bad_eocd.view_of())? }
+    assert r_eocd.is_err()
+
+    // Tampered recording.tmcpr.crc32 inside a well-formed ZIP
+    let meta_data = std.bytes.of_str("{\"singleplayer\":false,\"serverName\":\"S\",\"duration\":0,\"date\":0,\"mcversion\":\"26.4\",\"fileFormat\":\"MCPR\",\"fileFormatVersion\":14,\"protocol\":775,\"generator\":\"XBeichen\",\"selfId\":-1,\"players\":[]}")
+    let tmcpr_data: Vec<u8> = []
+    let bad_crc = std.bytes.of_str("12345")
+    let entries: Vec<ZipEntry> = []
+    entries.push(ZipEntry { name: "metaData.json", data: meta_data })
+    entries.push(ZipEntry { name: "recording.tmcpr", data: tmcpr_data })
+    entries.push(ZipEntry { name: "recording.tmcpr.crc32", data: bad_crc })
+    let bad_zip = write_zip(entries.view_of(), false)
+    let r_bad_crc = try { read_mcpr_bytes(bad_zip.view_of())? }
+    assert r_bad_crc.is_err()
+
+    // Missing required entry
+    let entries2: Vec<ZipEntry> = []
+    entries2.push(ZipEntry { name: "metaData.json", data: std.bytes.of_str("{}") })
+    let miss_zip = write_zip(entries2.view_of(), false)
+    let r_miss = try { read_mcpr_bytes(miss_zip.view_of())? }
+    assert r_miss.is_err()
+}
+
+priv fn join_td(td: std.r#test.TempDir, name: str) -> str fails { ReplayError } {
+    td.join(name) catch {
+        err => { fail .Io(std.text.show(err)) },
+    }
+}
+
+test "rolling_window_eviction_and_auto_dump" {
+    let cfg = ReplayConfig {
+        server_name: "RollingNode",
+        protocol: PROTOCOL_MC_26_4,
+        start_epoch_ms: 1735000100000,
+        codec: CODEC_ZLIB,
+        chunk_flush_records: 8,
+        chunk_flush_bytes: 65536,
+        max_inflate_bytes: DEFAULT_MAX_INFLATE_BYTES,
+        window_ticks: 200,
+    }
+    let rec = ReplayRecorder.rolling(cfg, 200)
+    let u_a = make_uuid(10)
+    let u_b = make_uuid(11)
+    let u_c = make_uuid(12)
+    let pkt: [u8; 4] = [1, 2, 3, 4]
+
+    // Alice joins at tick 0 and stays online the whole time
+    rec.record_player_join(1, u_a, "Alice", 0.0, 64.0, 0.0, 0.0, 0.0)
+    let t: u64 = 0
+    while t < 1000 {
+        if t == 10 {
+            rec.record_player_join(2, u_b, "Bob", 1.0, 64.0, 1.0, 0.0, 0.0)
+        }
+        if t == 50 {
+            rec.record_player_quit(2, u_b, "timeout")
+        }
+        if t == 900 {
+            rec.record_player_join(3, u_c, "Charlie", 5.0, 65.0, 5.0, 0.0, 0.0)
+            rec.record_marker("highlight", "suspected_cheat")
+        }
+        if t % 10 == 0 {
+            rec.record_s2c(0x20, pkt)
+            rec.record_player_pose(1, t.to_f64(), 64.0, 0.0, 0.0, 0.0, 1, 20.0)
+        }
+        rec.advance_tick()
+        t += 1
+    }
+
+    assert rec.evicted_chunks > 0
+    assert rec.base_tick >= 750
+
+    // Alice (still online!) and Charlie must remain; Bob (quit at tick 50) evicted
+    let roster = rec.roster()
+    assert roster.len() == 2
+    assert roster[0].name == "Alice"
+    assert roster[1].name == "Charlie"
+    assert rec.active_player_count() == 2
+
+    // Dump both .xbreplay and .mcpr to TempDir and read back cleanly
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("xb_replay_rolling_")?
+        let res = try {
+            let xb_path = join_td(td, "dump.xbreplay")?
+            let mcpr_path = join_td(td, "dump.mcpr")?
+            dump_xbreplay(mut rec, xb_path)?
+            dump_mcpr(mut rec, mcpr_path)?
+
+            let dec = ReplayReader.read_file(xb_path)?
+            let arch = read_mcpr_file(mcpr_path)?
+            dec.header.window_ticks == 200
+                && dec.header.roster.len() == 2
+                && dec.records.len() > 0
+                && dec.records[0].tick >= 750
+                && arch.meta.players.len() == 2
+                && arch.packets.len() > 0
+                && arch.packets[0].timestamp_ms == 0
+                && arch.has_markers
+                && arch.markers.len() == 1
+                && arch.markers[0].name == "highlight"
+        }
+        std.r#test.TempDir.close(move td)?
+        assert res?
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn record_fixed_hot_path(mut rec: ReplayRecorder, ticks: u64) {
+    let i: u64 = 0
+    while i < ticks {
+        rec.record_pose_fixed(1, i.to_f64(), 64.0, 0.0, 90.0, 0.0, 1, 20.0)
+        rec.record_block_change_fixed(0, i.to_i32(), 63, 0, 1, 2)
+        i += 1
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn record_standalone_rings(mut pr: FixedPoseRing, mut br: FixedBlockRing) {
+    let i: u64 = 0
+    while i < 16 {
+        pr.record(FixedPoseSlot {
+            tick: i,
+            timestamp_ms: (i * 50).to_u32(),
+            entity_id: 7,
+            x: i.to_f64(),
+            y: 64.0,
+            z: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            flags: 0,
+            health: 20.0,
+        })
+        br.record(FixedBlockSlot {
+            tick: i,
+            timestamp_ms: (i * 50).to_u32(),
+            dim: 0,
+            x: i.to_i32(),
+            y: 60,
+            z: 0,
+            old_state: 0,
+            new_state: i.to_u32(),
+        })
+        i += 1
+    }
+}
+
+test "fixed_ring_zero_alloc_budget_and_wraparound" {
+    let pr = FixedPoseRing.new(8)
+    let br = FixedBlockRing.new(8)
+    record_standalone_rings(mut pr, mut br)
+    assert pr.len() == 8 && pr.is_full() && pr.overwritten == 8
+    assert br.len() == 8 && br.is_full() && br.overwritten == 8
+    let .Some(oldest_p) = pr.get_ordered(0) else { assert false; return }
+    assert oldest_p.tick == 8
+    let .Some(newest_b) = br.get_ordered(7) else { assert false; return }
+    assert newest_b.new_state == 15
+
+    let rec = ReplayRecorder.new_with_fixed_rings(ReplayConfig.default("HotPath"), 4, 4)
+    record_fixed_hot_path(mut rec, 10)
+    assert rec.pose_ring.len() == 4 && rec.pose_ring.overwritten == 6
+    assert rec.block_ring.len() == 4 && rec.block_ring.overwritten == 6
+
+    rec.flush_fixed_rings()
+    assert rec.pose_ring.is_empty() && rec.block_ring.is_empty()
+    assert rec.retained_record_count() == 8
+    let bytes = encode_xbreplay(rec)
+    let dec = ReplayReader.decode_bytes(bytes.view_of())?
+    assert dec.records.len() == 8
+}
+
+test "clock_start_helper_and_fs_roundtrip" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv } {
+        let rec = ReplayRecorder.start_with_clock(ReplayConfig.default("ClockFixed"))
+        assert rec.config.start_epoch_ms == 0
+        rec.record_marker("boot", "ok")
+        let td = std.r#test.TempDir.with_prefix("xb_replay_io_")?
+        let res = try {
+            let p_xb = join_td(td, "session.xbreplay")?
+            let p_mcpr = join_td(td, "session.mcpr")?
+            write_xbreplay(rec, p_xb)?
+            write_mcpr(rec, p_mcpr)?
+            let dec = ReplayReader.read_file(p_xb)?
+            let arch = read_mcpr_file(p_mcpr)?
+            dec.header.server_name == "ClockFixed"
+                && dec.records.len() == 1
+                && arch.meta.server_name == "ClockFixed"
+                && arch.has_markers
+                && arch.markers.len() == 1
+        }
+        std.r#test.TempDir.close(move td)?
+        assert res?
+    }
+}
+
+test "varint_edge_cases" {
+    let vals: [i32; 12] = [0, 1, 127, 128, 16383, 16384, 2097151, 2097152, 268435455, 268435456, -1, std.i32.MAX]
+    let i: u64 = 0
+    while i < vals.len() {
+        let buf = std.bytes.Bytes.new()
+        push_mc_varint(mut buf, vals[i])
+        let sz = mc_varint_size(vals[i])
+        assert buf.len() == sz
+        let pos: u64 = 0
+        let got = read_mc_varint(buf.view_of(), mut pos)?
+        assert got == vals[i] && pos == sz
+        i += 1
+    }
+    let bad_min = std.bytes.Bytes.new()
+    push_mc_varint(mut bad_min, std.i32.MIN)
+    let pmin: u64 = 0
+    assert read_mc_varint(bad_min.view_of(), mut pmin)? == std.i32.MIN
+
+    // Too long (6 continuation bytes)
+    let too_long: [u8; 6] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x01]
+    let ptl: u64 = 0
+    assert (try { read_mc_varint(too_long, mut ptl)? }).is_err()
+
+    // Truncated
+    let trunc: [u8; 2] = [0x80, 0x80]
+    let ptr: u64 = 0
+    assert (try { read_mc_varint(trunc, mut ptr)? }).is_err()
+}
+
+test "fuzz_random_event_stream_roundtrip" (seed: u64) {
+    let rng = seed ^ 0xA5A5_5A5A_1234_5678
+    let codec = if (xorshift64(mut rng) & 1) == 0 { CODEC_ZLIB } else { CODEC_RAW }
+    let flush_n = ((xorshift64(mut rng) % 5) + 1).to_u32()
+    let cfg = ReplayConfig {
+        server_name: "FuzzServer",
+        protocol: PROTOCOL_MC_26_4,
+        start_epoch_ms: xorshift64(mut rng),
+        codec,
+        chunk_flush_records: flush_n,
+        chunk_flush_bytes: DEFAULT_CHUNK_FLUSH_BYTES,
+        max_inflate_bytes: DEFAULT_MAX_INFLATE_BYTES,
+        window_ticks: 0,
+    }
+    let rec = ReplayRecorder.new(cfg)
+    let count = (xorshift64(mut rng) % 24) + 4
+    let expected_s2c: u64 = 0
+    let expected_markers: u64 = 0
+
+    let i: u64 = 0
+    while i < count {
+        let kind = xorshift64(mut rng) % 7
+        match kind {
+            0 => {
+                let plen = xorshift64(mut rng) % 96
+                let p = make_payload(plen, (xorshift64(mut rng) & 0xFF).to_u8())
+                let pid = (xorshift64(mut rng) % 512).to_i32()
+                rec.record_s2c(pid, p.view_of())
+                expected_s2c += 1
+            }
+            1 => {
+                let plen = xorshift64(mut rng) % 48
+                let p = make_payload(plen, (xorshift64(mut rng) & 0xFF).to_u8())
+                let pid = (xorshift64(mut rng) % 256).to_i32()
+                rec.record_c2s(pid, p.view_of())
+            }
+            2 => {
+                rec.record_player_join(i.to_i32(), make_uuid((i & 0xFF).to_u8()), "P$i", i.to_f64(), 64.0, -i.to_f64(), 0.0, 0.0)
+            }
+            3 => {
+                rec.record_player_quit(i.to_i32(), make_uuid((i & 0xFF).to_u8()), "bye")
+            }
+            4 => {
+                rec.record_player_pose(1, i.to_f64() * 0.5, 64.0, 0.0, 45.0, -10.0, (i & 0xFF).to_u16(), 18.0)
+            }
+            5 => {
+                rec.record_combat(1, 2, 3.5, (i & 1) == 0, 14.5)
+            }
+            _ => {
+                if (xorshift64(mut rng) & 1) == 0 {
+                    rec.record_block_change((i % 3).to_u8(), i.to_i32(), 64, -i.to_i32(), 1, i.to_u32())
+                } else {
+                    rec.record_marker("m$i", "d$i")
+                    expected_markers += 1
+                }
+            }
+        }
+        if (xorshift64(mut rng) % 3) == 0 {
+            rec.advance_tick()
+        }
+        i += 1
+    }
+
+    let xb = encode_xbreplay(rec)
+    let dec = ReplayReader.decode_bytes(xb.view_of())?
+    assert dec.header.codec == codec
+    assert dec.records.len() == count
+    assert dec.header.total_records == count
+
+    let mcpr = encode_mcpr(rec)?
+    let arch = read_mcpr_bytes(mcpr.view_of())?
+    assert arch.packets.len() == expected_s2c
+    assert arch.markers.len() == expected_markers
+    assert arch.has_markers == (expected_markers > 0)
+}
+
+test "fuzz_malformed_xbreplay_and_mcpr_never_trap" (seed: u64) {
+    let rng = seed ^ 0xDEAD_BEEF_CAFE_BABE
+    let rec = build_full_sample_recorder(CODEC_ZLIB, 4, DEFAULT_CHUNK_FLUSH_BYTES)
+    let xb_valid = encode_xbreplay(rec)
+    let mcpr_valid = encode_mcpr(rec)?
+
+    // Random bit-flips and truncations on .xbreplay and .mcpr
+    let trial: u64 = 0
+    while trial < 8 {
+        let xidx = xorshift64(mut rng) % xb_valid.len()
+        let xmask = ((xorshift64(mut rng) % 255) + 1).to_u8()
+        let xb_bad = flip_byte(xb_valid.view_of(), xidx, xmask)
+        let _xr = try { ReplayReader.decode_bytes_with_limit(xb_bad.view_of(), 1048576)? }
+
+        let midx = xorshift64(mut rng) % mcpr_valid.len()
+        let mmask = ((xorshift64(mut rng) % 255) + 1).to_u8()
+        let mc_bad = flip_byte(mcpr_valid.view_of(), midx, mmask)
+        let _mr = try { read_mcpr_bytes_with_limit(mc_bad.view_of(), 1048576)? }
+
+        let xlen = xorshift64(mut rng) % xb_valid.len()
+        let xt = take_prefix(xb_valid.view_of(), xlen)
+        let _xtr = try { ReplayReader.decode_bytes_with_limit(xt.view_of(), 1048576)? }
+
+        let mlen = xorshift64(mut rng) % mcpr_valid.len()
+        let mt = take_prefix(mcpr_valid.view_of(), mlen)
+        let _mtr = try { read_mcpr_bytes_with_limit(mt.view_of(), 1048576)? }
+
+        let noise_len = xorshift64(mut rng) % 128
+        let noise = make_payload(noise_len, (xorshift64(mut rng) & 0xFF).to_u8())
+        let _nx = try { ReplayReader.decode_bytes_with_limit(noise.view_of(), 65536)? }
+        let _nm = try { read_mcpr_bytes_with_limit(noise.view_of(), 65536)? }
+
+        trial += 1
+    }
+}

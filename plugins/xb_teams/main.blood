@@ -1,0 +1,344 @@
+/// Tier-B hot-reloadable teams and clans plugin (`xb_teams`, `caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// Commands: `/teams`, `/team`, `/clan`, `/clans`, `/tc`, `/teamchat`.
+/// Unknown `/team` subcommands pass through with `HOT_RET_ALLOW` so unrelated
+/// built-in `/team` arguments keep working.
+namespace xb_teams
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+/// Splits `raw` (with optional leading `/`) into `(first_word_raw, rest_trimmed)` preserving case.
+priv fn split_first_word_raw(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("/") {
+        trimmed[1u64..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if body.is_empty() {
+        return ("", "")
+    }
+    let n = body.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = body.byte(i)
+        if b == 32u8 || b == 9u8 {
+            return (xb_api.own_str(body[0u64..i]), body[i..n].trim())
+        }
+        i += 1u64
+    }
+    (xb_api.own_str(body), "")
+}
+
+/// Splits `raw` (with optional leading `/`) into `(first_word_lower, rest_trimmed)`.
+priv fn split_first_word(raw: str) -> (str, str) {
+    let (w, rest) = split_first_word_raw(raw)
+    (to_ascii_lower(w), rest)
+}
+
+priv fn reply_handled(mut ctx: xb_api.HotPluginContext, msg: str) -> i32 {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    ctx.reply_text = xb_api.own_str(msg)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn help_text() -> str {
+    "Teams commands: create <name>, disband, invite <player>, join [team], leave, kick <player>, promote <player>, owner <player>, demote <player>, info [team], list, top [page], tag <tag>, color <color>, desc <text...>, sethome, home, delhome, pvp [on|off], ally <team>, unally|neutral <team>, chat [msg...], allychat [msg...], reload, help | /tc [msg...]"
+}
+
+priv fn handle_chat_toggle_or_send(
+    mut ctx: xb_api.HotPluginContext,
+    msg: str,
+    ally_mode: bool,
+) -> i32 {
+    if msg.trim().is_empty() {
+        if player_team_id(ctx, ctx.actor_name).is_none() {
+            return reply_handled(mut ctx, "You are not in a team.")
+        }
+        let target_mode = if ally_mode { CHAT_ALLY } else { CHAT_TEAM }
+        let cur = player_chat_mode(ctx, ctx.actor_name)
+        let label = if ally_mode { "Ally" } else { "Team" }
+        if cur == target_mode {
+            set_player_chat_mode(mut ctx, ctx.actor_name, CHAT_PUBLIC)
+            return reply_handled(mut ctx, "$label chat disabled (public chat).")
+        }
+        set_player_chat_mode(mut ctx, ctx.actor_name, target_mode)
+        return reply_handled(mut ctx, "$label chat enabled.")
+    }
+    let res = route_team_chat(mut ctx, ctx.actor_id, ctx.actor_name, msg, ally_mode)
+    reply_handled(mut ctx, res.message)
+}
+
+priv fn handle_team_subcommand(
+    mut ctx: xb_api.HotPluginContext,
+    root_is_team: bool,
+    args: str,
+) -> i32 {
+    let (sub, rest) = split_first_word(args)
+    if sub.is_empty() || sub == "help" {
+        return reply_handled(mut ctx, help_text())
+    }
+    if sub == "create" {
+        let (name, _) = split_first_word_raw(rest)
+        if name.is_empty() {
+            return reply_handled(mut ctx, "Usage: /team create <name>")
+        }
+        let res = op_create(mut ctx, ctx.actor_name, name)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "disband" {
+        let res = op_disband(mut ctx, ctx.actor_name)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "invite" {
+        let (target, _) = split_first_word_raw(rest)
+        let res = op_invite(mut ctx, ctx.actor_name, target)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "join" {
+        let (team_name, _) = split_first_word_raw(rest)
+        let res = op_join(mut ctx, ctx.actor_name, team_name)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "leave" {
+        let res = op_leave(mut ctx, ctx.actor_name)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "kick" {
+        let (target, _) = split_first_word_raw(rest)
+        let res = op_kick(mut ctx, ctx.actor_name, target)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "promote" {
+        let (target, _) = split_first_word_raw(rest)
+        let res = op_promote(mut ctx, ctx.actor_name, target)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "owner" || sub == "transfer" {
+        let (target, _) = split_first_word_raw(rest)
+        let res = op_transfer_owner(mut ctx, ctx.actor_name, target)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "demote" {
+        let (target, _) = split_first_word_raw(rest)
+        let res = op_demote(mut ctx, ctx.actor_name, target)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "info" {
+        let (team_name, _) = split_first_word_raw(rest)
+        let res = op_info(ctx, ctx.actor_name, team_name)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "list" {
+        let res = op_list(ctx)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "top" {
+        let (page, _) = split_first_word_raw(rest)
+        let res = op_top(ctx, page)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "tag" {
+        let (tag, _) = split_first_word_raw(rest)
+        if tag.is_empty() {
+            return reply_handled(mut ctx, "Usage: /team tag <tag>")
+        }
+        let res = op_set_tag(mut ctx, ctx.actor_name, tag)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "color" {
+        let (color, _) = split_first_word_raw(rest)
+        if color.is_empty() {
+            return reply_handled(mut ctx, "Usage: /team color <color>")
+        }
+        let res = op_set_color(mut ctx, ctx.actor_name, color)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "desc" {
+        let res = op_set_desc(mut ctx, ctx.actor_name, rest)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "sethome" {
+        let res = op_set_home(mut ctx, ctx.actor_name, ctx.world_name, ctx.pos_x, ctx.pos_y, ctx.pos_z)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "home" {
+        let res = op_go_home(mut ctx, ctx.actor_name, ctx.actor_id)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "delhome" {
+        let res = op_del_home(mut ctx, ctx.actor_name)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "pvp" {
+        let (arg, _) = split_first_word_raw(rest)
+        let res = op_pvp(mut ctx, ctx.actor_name, arg)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "ally" {
+        let (other, _) = split_first_word_raw(rest)
+        let res = op_ally(mut ctx, ctx.actor_name, other)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "unally" || sub == "neutral" {
+        let (other, _) = split_first_word_raw(rest)
+        let res = op_unally(mut ctx, ctx.actor_name, other)
+        return reply_handled(mut ctx, res.message)
+    }
+    if sub == "chat" {
+        return handle_chat_toggle_or_send(mut ctx, rest, false)
+    }
+    if sub == "allychat" {
+        return handle_chat_toggle_or_send(mut ctx, rest, true)
+    }
+    if sub == "reload" {
+        if ctx.actor_op_level < 2u8 {
+            return reply_handled(mut ctx, "Permission denied (requires op level 2+).")
+        }
+        let loaded = load_from_persisted(mut ctx)
+        let reloads = (ctx.counters.lookup(KEY_RELOADS) ?? 0i64) + 1i64
+        ctx.counters.insert(xb_api.own_str(KEY_RELOADS), reloads)
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        return reply_handled(mut ctx, "Reloaded xb_teams v$PLUGIN_VERSION ($loaded teams, reloads=$reloads).")
+    }
+
+    // Pass unrelated built-in `/team` subcommands through untouched.
+    if root_is_team {
+        return xb_api.HOT_RET_ALLOW
+    }
+    reply_handled(mut ctx, help_text())
+}
+
+priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let (cmd, args) = split_first_word(ctx.text_arg)
+    if cmd.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if cmd == "tc" || cmd == "teamchat" {
+        record_online_player(mut ctx, ctx.actor_name, ctx.actor_id)
+        return handle_chat_toggle_or_send(mut ctx, args, false)
+    }
+    if cmd == "team" {
+        record_online_player(mut ctx, ctx.actor_name, ctx.actor_id)
+        return handle_team_subcommand(mut ctx, true, args)
+    }
+    if cmd == "teams" || cmd == "clan" || cmd == "clans" {
+        record_online_player(mut ctx, ctx.actor_name, ctx.actor_id)
+        return handle_team_subcommand(mut ctx, false, args)
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn handle_player_chat(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let text = ctx.text_arg.trim()
+    let has_prefix = text.starts_with("@")
+    let mode = player_chat_mode(ctx, ctx.actor_name)
+    if !has_prefix && mode == CHAT_PUBLIC {
+        return xb_api.HOT_RET_ALLOW
+    }
+    record_online_player(mut ctx, ctx.actor_name, ctx.actor_id)
+    let ally_mode = if has_prefix { false } else { mode == CHAT_ALLY }
+    let body = if has_prefix {
+        text[1u64..text.len()].trim()
+    } else {
+        text
+    }
+    if body.is_empty() {
+        ctx.cancel_event = true
+        ctx.cancel_reason = xb_api.own_str("team_chat")
+        ctx.reply_text = xb_api.own_str("Usage: @<message>")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let res = route_team_chat(mut ctx, ctx.actor_id, ctx.actor_name, body, ally_mode)
+    ctx.cancel_event = true
+    let reason = if ally_mode { "ally_chat" } else { "team_chat" }
+    ctx.cancel_reason = xb_api.own_str(reason)
+    ctx.reply_text = xb_api.own_str(res.message)
+    xb_api.HOT_RET_CANCEL
+}
+
+/// Deterministic event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1u64
+
+    if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        if ctx.get_persisted_data(PERSIST_INDEX).is_some() {
+            let _ = load_from_persisted(mut ctx)
+        } else {
+            sync_all_team_meta(mut ctx)
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+        record_online_player(mut ctx, ctx.actor_name, ctx.actor_id)
+        refresh_member_display(mut ctx, ctx.actor_name)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        remove_online_player(mut ctx, ctx.actor_name)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE {
+        if should_cancel_damage(ctx, ctx.actor_name, ctx.target_name) {
+            ctx.cancel_event = true
+            ctx.cancel_reason = xb_api.own_str("friendly_fire")
+            return xb_api.HOT_RET_CANCEL
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DEATH {
+        record_death(mut ctx, ctx.actor_name, ctx.target_name)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_CHAT {
+        return handle_player_chat(mut ctx)
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

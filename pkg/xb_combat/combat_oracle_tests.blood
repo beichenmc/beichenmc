@@ -1,0 +1,167 @@
+/// Unit tests for extracted combat, durability, and death-message oracle cores.
+namespace xb_combat
+
+test "oc format and string helpers" {
+    assert oc_hex8(0x00ff12abu32) == "00ff12ab"
+    assert oc_hex16(0x0123456789abcdefu64) == "0123456789abcdef"
+    assert oc_b01(true) == "1"
+    assert oc_b01(false) == "0"
+    assert oc_bare("minecraft:diamond_sword") == "diamond_sword"
+    assert oc_bare("iron_axe") == "iron_axe"
+    assert oc_strip_hash("#minecraft:is_fire") == "minecraft:is_fire"
+    assert oc_strip_hash("generic") == "generic"
+    assert oc_byte_cmp("alpha", "beta") == Ordering.Less
+    assert oc_byte_cmp("same", "same") == Ordering.Equal
+    assert oc_byte_cmp("zeta", "alpha") == Ordering.Greater
+    assert oc_clamp_f32(-1.0f32, 0.0f32, 5.0f32) == 0.0f32
+    assert oc_clamp_f32(9.0f32, 0.0f32, 5.0f32) == 5.0f32
+    assert oc_clamp_f32(2.5f32, 0.0f32, 5.0f32) == 2.5f32
+}
+
+test "oc attack strength and crit rules" {
+    let delay = oc_attack_strength_delay(4.0)
+    assert (delay - 5.0f32).abs() < 1.0e-5f32
+    let half = oc_attack_strength_scale(2, 4.0)
+    assert (half - 0.5f32).abs() < 1.0e-5f32
+    let full = oc_attack_strength_scale(10, 4.0)
+    assert full == 1.0f32
+    assert (oc_base_damage_scale(0.0f32) - 0.2f32).abs() < 1.0e-5f32
+    assert (oc_base_damage_scale(1.0f32) - 1.0f32).abs() < 1.0e-5f32
+
+    let att = OcAttacker {
+        attack_damage: 7.0,
+        attack_speed: 1.6,
+        attack_knockback: 0.0,
+        ticks: 20,
+        sprint: false,
+        ground: false,
+        fall: 1.2,
+        climb: false,
+        water: false,
+        blind: false,
+        passenger: false,
+        sweeping: 0.0,
+        known_x: 0.0,
+        known_z: 0.0,
+        movement_speed: 0.1,
+    }
+    assert oc_can_critical_attack(att)
+    att.sprint = true
+    assert !oc_can_critical_attack(att)
+}
+
+test "oc enchant damage knockback and fire aspect" {
+    let enchants: Vec<OcEnch> = [
+        OcEnch { name: "minecraft:sharpness", level: 5 },
+        OcEnch { name: "minecraft:smite", level: 2 },
+        OcEnch { name: "minecraft:knockback", level: 2 },
+        OcEnch { name: "minecraft:fire_aspect", level: 2 },
+    ]
+    let dt = OcDamageType { id: 0u32, name: "minecraft:player_attack", msg_id: "player", scaling: 0u8, death_message_type: 0u8 }
+    let src = OcDamageSource { ty: dt, is_direct_flag: .None, causing_is_living_non_player: false, source_position: .None, direct_is_arrow: false }
+    let victim = OcVictimInfo { smite_sensitive: true, bane_sensitive: false, impaling_sensitive: false }
+    // sharpness V: +3.0, smite II: +5.0 -> 7.0 + 8.0 = 15.0
+    let dmg = oc_modify_damage(enchants, victim, src, 7.0f32)
+    assert (dmg - 15.0f32).abs() < 1.0e-5f32
+    let kb = oc_get_knockback(enchants, src, 0.0f32)
+    assert (kb - 1.0f32).abs() < 1.0e-5f32
+    assert oc_post_attack_ignite_ticks(enchants, true) == 160
+    assert oc_post_attack_ignite_ticks(enchants, false) == 0
+}
+
+test "oc shield math and synced json loader" {
+    let fn_dmg = OcItemDamageFunction { threshold: 3.0f32, base: 1.0f32, factor: 1.0f32 }
+    assert oc_item_damage_apply(fn_dmg, 2.5f32) == 0
+    assert oc_item_damage_apply(fn_dmg, 4.9f32) == 5
+
+    let ba = OcBlocksAttacks {
+        block_delay_seconds: 0.25f32,
+        disable_cooldown_scale: 1.0f32,
+        damage_reductions: [],
+        item_damage: fn_dmg,
+        has_bypassed_by: false,
+        bypassed_by_tag: "",
+    }
+    assert oc_block_delay_ticks(ba) == 5
+    assert oc_disable_blocking_ticks(ba, 5.0f32) == 100
+    let front_angle = oc_blocking_angle(0.0, 0.0, 0.0f32, 0.0, 5.0)
+    assert front_angle.abs() < 1.0e-5
+
+    let sample = "{\"registries\":[{\"name\":\"minecraft:damage_type\",\"entries\":[{\"name\":\"minecraft:fall\",\"data\":\"{message_id:\\\"fall\\\",scaling:\\\"when_caused_by_living_non_player\\\",death_message_type:\\\"fall_variants\\\"}\"}]},{\"name\":\"minecraft:enchantment\",\"entries\":[{\"name\":\"minecraft:sharpness\"}]}]}"
+    let .Ok(tables) = oc_load_synced_from_json(sample) else {
+        assert false
+        return
+    }
+    assert tables.damage_types.len() == 1u64
+    assert tables.damage_types[0u64].msg_id == "fall"
+    assert tables.damage_types[0u64].scaling == 1u8
+    assert tables.damage_types[0u64].death_message_type == 1u8
+    assert tables.enchant_names.len() == 1u64
+    assert tables.enchant_names[0u64] == "minecraft:sharpness"
+}
+
+test "oc durability apply and binomial determinism" {
+    let st = OcDurability { damage: 98, max_damage: 100, count: 1 }
+    let (after_one, broke_one) = oc_apply_damage(st, 1)
+    assert !broke_one
+    assert after_one.damage == 99
+    assert after_one.count == 1
+    assert oc_state_text(after_one) == "dmg=99 count=1"
+
+    let (after_two, broke_two) = oc_apply_damage(after_one, 5)
+    assert broke_two
+    assert after_two.damage == 100
+    assert after_two.count == 0
+    assert oc_state_text(after_two) == "dmg=- count=0"
+
+    assert oc_equipment_break_event(0u8) == 47
+    assert oc_equipment_break_event(5u8) == 49
+    assert oc_slot_name(2u8) == "feet"
+    assert (oc_slot_of("head").ok() ?? 0u8) == 5u8
+
+    let r1 = xb_rng.LegacyRandom.new(42i64)
+    let r2 = xb_rng.LegacyRandom.new(42i64)
+    let v1 = oc_remove_binomial(200.0f32, 0.5f32, mut r1)
+    let v2 = oc_remove_binomial(200.0f32, 0.5f32, mut r2)
+    assert v1 == v2
+    assert v1 >= 0.0f32 && v1 <= 200.0f32
+}
+
+test "oc deathmsg uuid tracker and canon json" {
+    let u = match oc_uuid_hyphenated("0123456789ABCDEF0123456789abcdef") {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    assert u == "01234567-89ab-cdef-0123-456789abcdef"
+    assert oc_uuid_hyphenated("bad").is_err()
+    assert oc_legacy_color_name(12) == "red"
+    assert oc_rarity_color(0, true) == "aqua"
+    assert oc_rarity_color(2, true) == "light_purple"
+
+    let (has_fl, fl_code) = oc_fall_location(.Some("ladder"))
+    assert has_fl && fl_code == 1u8
+    assert oc_fall_location_key(fl_code) == "death.fell.accident.ladder"
+
+    let tr = oc_tracker_new()
+    let entry = OcCombatEntry {
+        type_id: 0u32,
+        damage: 4.0f32,
+        has_fall_location: false,
+        fall_location: 0u8,
+        fall_distance: 0.0f32,
+        causing: .Some(0u32),
+        direct: .Some(0u32),
+        causing_item: .None,
+        causing_living: true,
+    }
+    let (left0, entered0) = oc_tracker_record_damage(mut tr, 10, true, entry)
+    assert left0.is_none() && entered0
+    assert oc_tracker_combat_duration(tr, 50) == 40
+    assert oc_tracker_tick_recheck(mut tr, 100, true).is_none()
+    let ended = oc_tracker_tick_recheck(mut tr, 320, true)
+    assert (ended ?? -1) == 310
+
+    let out = std.bytes.Bytes.new()
+    oc_canon_text_json(oc_text_literal("hi \"x\""), mut out)
+    assert (out.to_str() ?? "") == "{\"c\":{\"text\":\"hi \\\"x\\\"\"}}"
+}

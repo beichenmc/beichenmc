@@ -1,0 +1,519 @@
+/// Beacon menu (`BeaconMenu`), pyramid level scan, 80-tick effect pulses and
+/// `SET_BEACON` handling. `BeaconBe.primary_effect` / `secondary_effect` hold
+/// the encoded mob-effect id (`protocol id + 1`, the same value as the menu
+/// data slot; `0/None` = none).
+namespace xb_server
+
+pub const MENU_TYPE_BEACON: i32 = 10
+pub const BEACON_PULSE_TICKS: u64 = 80u64
+pub const BEACON_LEVELS_FOR_SECONDARY: i32 = 4
+
+fn beacon_effect_allowed(id: u8) -> bool {
+    id == 1u8 || id == 3u8 || id == 5u8 || id == 8u8 || id == 10u8 || id == 11u8
+}
+
+/// Encoded effect id -> tier (1..4); values outside the beacon tier table are
+/// `MAX` (matching `BeaconBlockEntity.getRequiredLevelsFor`).
+fn beacon_required_levels(id: u8) -> i32 {
+    match id {
+        1u8 | 3u8 => 1,
+        8u8 | 11u8 => 2,
+        5u8 => 3,
+        10u8 => 4,
+        _ => 2147483647,
+    }
+}
+
+pub fn beacon_validate_effects(primary: Option<u8>, secondary: Option<u8>, levels: i32) -> bool {
+    if secondary.is_some() && levels < BEACON_LEVELS_FOR_SECONDARY {
+        return false
+    }
+    let p_level = match primary {
+        .Some(p) => beacon_required_levels(p),
+        .None => 0,
+    }
+    let s_level = match secondary {
+        .Some(s) => beacon_required_levels(s),
+        .None => 0,
+    }
+    if p_level > levels || s_level > levels {
+        return false
+    }
+    if p_level >= BEACON_LEVELS_FOR_SECONDARY {
+        return false
+    }
+    if s_level == 0 || s_level >= BEACON_LEVELS_FOR_SECONDARY {
+        return true
+    }
+    match (primary, secondary) {
+        (.Some(p), .Some(s)) => p == s,
+        _ => true,
+    }
+}
+
+fn beacon_filter_internal(id: Option<u8>) -> Option<u8> {
+    match id {
+        .Some(v) => {
+            if beacon_effect_allowed(v) {
+                .Some(v)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// `BeaconBlockEntity.updateBase`: complete pyramid layers below `pos` whose
+/// blocks are in `#minecraft:beacon_base_blocks`.
+pub fn menu_beacon_pyramid_levels(srv: ServerState, pos: xb_math.BlockPos) -> u8 {
+    let ids = menu_tag_block_ids(srv, "minecraft:beacon_base_blocks")
+    let levels: u8 = 0u8
+    let step: i32 = 1
+    while step <= 4 {
+        let ly = pos.y - step
+        let ok = true
+        let dx: i32 = -step
+        while dx <= step && ok {
+            let dz: i32 = -step
+            while dz <= step && ok {
+                let st = srv.world.get_block(xb_math.BlockPos.new(pos.x + dx, ly, pos.z + dz))
+                let bid = srv.stage6.blocks.block_id_of_state(st)
+                let found = false
+                for i in 0..ids.len() {
+                    if ids[i] == bid {
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    ok = false
+                }
+                dz += 1
+            }
+            dx += 1
+        }
+        if !ok {
+            break
+        }
+        levels = step.to_u8()
+        step += 1
+    }
+    levels
+}
+
+fn menu_beacon_ensure_be(mut srv: ServerState, pos: xb_math.BlockPos) {
+    let has = match srv.stage6.block_entities.get_view(pos) {
+        .Some(.Beacon(_)) => true,
+        _ => false,
+    }
+    if !has {
+        srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Beacon(xb_block_entities.BeaconBe.new()))
+    }
+}
+
+fn menu_beacon_set_levels(mut srv: ServerState, pos: xb_math.BlockPos, levels: u8) {
+    let be_opt = srv.stage6.block_entities.remove(pos)
+    let .Some(be) = be_opt else { return }
+    match move be {
+        .Beacon(b) => {
+            b.levels = levels
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Beacon(move b))
+        },
+        other => {
+            srv.stage6.block_entities.insert(pos, move other)
+        },
+    }
+}
+
+/// Recomputes and stores the pyramid level for every beacon. Called before
+/// the block-entity tick so a pulse on the 80-tick boundary uses fresh levels.
+pub fn menu_beacon_pre_tick(mut srv: ServerState, cur_tick: u64) needs { xb_net.NetTransport } {
+    if cur_tick % BEACON_PULSE_TICKS != 0u64 {
+        return
+    }
+    let keys: Vec<i64> = Vec.with_capacity(srv.stage6.block_entities.entries.len())
+    let kv = srv.stage6.block_entities.entries.keys_view()
+    for i in 0..kv.len() {
+        let k = kv[i]
+        if srv.stage6.block_entities.entries.get_view(k) is .Some(.Beacon(_)) {
+            keys.push(k)
+        }
+    }
+    for i in 0..keys.len() {
+        let pos = xb_math.BlockPos.unpack_long(keys[i])
+        if s6_block_name_for_state(srv, srv.world.get_block(pos)) != "minecraft:beacon" {
+            continue
+        }
+        let old_levels: u8 = match srv.stage6.block_entities.get_view(pos) {
+            .Some(.Beacon(b)) => b.levels,
+            _ => 0u8,
+        }
+        let levels = menu_beacon_pyramid_levels(srv, pos)
+        menu_beacon_set_levels(mut srv, pos, levels)
+        if old_levels == 0u8 && levels > 0u8 {
+            let bpx = pos.x.to_f64()
+            let bpy = pos.y.to_f64()
+            let bpz = pos.z.to_f64()
+            let conns = snapshot_play_conns(srv)
+            for ci in 0..conns.len() {
+                let cc = conns[ci]
+                let near = false
+                if srv.sessions.get_view(cc) is .Some(ps) {
+                    if s8_dim_to_u8(stage10_player_dim(srv.stage10, cc)) == srv.active_dim {
+                        if ps.x >= bpx - 10.3 && ps.x <= bpx + 10.3
+                            && ps.z >= bpz - 10.3 && ps.z <= bpz + 10.3
+                            && ps.y + 1.8 >= bpy - 9.0 && ps.y <= bpy + 5.0
+                        {
+                            near = true
+                        }
+                    }
+                }
+                if near {
+                    adv_on_construct_beacon(mut srv, cc, levels.to_i32())
+                }
+            }
+        }
+    }
+}
+
+fn beacon_effect_kind(encoded_id: u8) -> Option<xb_player.EffectKind> {
+    if encoded_id == 0u8 {
+        return .None
+    }
+    xb_player.EffectKind.from_mc_id((encoded_id - 1u8).to_u32())
+}
+
+/// `BeaconBlockEntity.applyEffects`: primary for all players in the box and,
+/// on a full pyramid, a distinct secondary effect.
+pub fn menu_beacon_pulse(
+    mut srv: ServerState,
+    pulse: xb_block_entities.BeaconEffectPulse,
+) needs { xb_net.NetTransport } {
+    let levels = pulse.levels.to_i32()
+    let primary_enc = match pulse.primary {
+        .Some(v) => v,
+        .None => return,
+    }
+    if levels <= 0 {
+        return
+    }
+    let .Some(primary_kind) = beacon_effect_kind(primary_enc) else { return }
+    let range = ((levels * 10 + 10).to_f64())
+    let base_amp: u8 = if levels >= 4 && pulse.secondary is .Some(s) && s == primary_enc { 1u8 } else { 0u8 }
+    let duration: i32 = (9 + levels * 2) * 20
+    let px = pulse.pos.x.to_f64() + 0.5
+    let py = pulse.pos.y.to_f64()
+    let pz = pulse.pos.z.to_f64() + 0.5
+    let conns = snapshot_play_conns(srv)
+    for ci in 0..conns.len() {
+        let conn_raw = conns[ci]
+        let in_range = false
+        if srv.sessions.get_view(conn_raw) is .Some(s) {
+            if s.vitals.dead || s.vitals.gamemode == .Spectator {
+                continue
+            }
+            let dim = stage10_player_dim(srv.stage10, conn_raw)
+            if s8_dim_to_u8(dim) != srv.active_dim {
+                continue
+            }
+            if s.x >= px - range - 0.3 && s.x <= px + range + 0.3
+                && s.z >= pz - range - 0.3 && s.z <= pz + range + 0.3
+                && s.y + 1.8 >= py - range && s.y <= py + range + 384.0
+            {
+                in_range = true
+            }
+        }
+        if !in_range {
+            continue
+        }
+        let .Some(sess) = srv.sessions.remove(conn_raw) else { continue }
+        apply_effect_to_session(
+            mut srv,
+            mut sess,
+            primary_kind,
+            base_amp,
+            duration,
+            true,
+            true,
+        )
+        srv.sessions.insert(conn_raw, move sess)
+    }
+    if levels >= 4 {
+        if pulse.secondary is .Some(sec) && sec != primary_enc {
+            if beacon_effect_kind(sec) is .Some(sec_kind) {
+                for ci in 0..conns.len() {
+                    let conn_raw = conns[ci]
+                    let in_range = false
+                    if srv.sessions.get_view(conn_raw) is .Some(s) {
+                        if s.vitals.dead || s.vitals.gamemode == .Spectator {
+                            continue
+                        }
+                        let dim = stage10_player_dim(srv.stage10, conn_raw)
+                        if s8_dim_to_u8(dim) != srv.active_dim {
+                            continue
+                        }
+                        if s.x >= px - range - 0.3 && s.x <= px + range + 0.3
+                            && s.z >= pz - range - 0.3 && s.z <= pz + range + 0.3
+                            && s.y + 1.8 >= py - range && s.y <= py + range + 384.0
+                        {
+                            in_range = true
+                        }
+                    }
+                    if !in_range {
+                        continue
+                    }
+                    let .Some(sess) = srv.sessions.remove(conn_raw) else { continue }
+                    apply_effect_to_session(mut srv, mut sess, sec_kind, 0u8, duration, true, true)
+                    srv.sessions.insert(conn_raw, move sess)
+                }
+            }
+        }
+    }
+}
+
+pub fn menu_beacon_open(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+) -> bool needs { xb_net.NetTransport } {
+    let cid = menu_begin_open(mut srv, mut s, OPEN_CONT_BEACON, pos)
+    let conn_raw = s.conn_id.raw
+    menu_beacon_ensure_be(mut srv, pos)
+    let levels = menu_beacon_pyramid_levels(srv, pos)
+    menu_beacon_set_levels(mut srv, pos, levels)
+    stage6_broadcast_be_at(mut srv, pos)
+    s.inventory.beacon_sessions.insert(conn_raw, xb_menu.BeaconSession.new())
+    let custom = menu_be_custom_name(srv, pos)
+    if !menu_send_title_screen(mut srv, s.conn_id, cid, MENU_TYPE_BEACON, custom, "container.beacon") {
+        return false
+    }
+    let _ = menu_beacon_send_content(mut srv, s);
+    true
+}
+
+pub fn menu_beacon_send_content(mut srv: ServerState, s: Session) -> bool needs { xb_net.NetTransport } {
+    let conn_raw = s.conn_id.raw
+    let sess_opt = s.inventory.beacon_sessions.get_view(conn_raw)
+    let .Some(sess) = sess_opt else { return false }
+    let top: Vec<xb_menu.ItemStack> = Vec.with_capacity(1)
+    top.push(xb_menu.clone_stack(sess.payment))
+    let ok = menu_send_content_top(mut srv, s, s.open_container_id, top.view_of())
+    let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+    let levels: i32 = 0
+    let primary: i32 = 0
+    let secondary: i32 = 0
+    if srv.stage6.block_entities.get_view(pos) is .Some(.Beacon(b)) {
+        levels = b.levels.to_i32()
+        primary = match b.primary_effect {
+            .Some(v) => v.to_i32(),
+            .None => 0,
+        }
+        secondary = match b.secondary_effect {
+            .Some(v) => v.to_i32(),
+            .None => 0,
+        }
+    }
+    let _ = menu_send_slot_data(mut srv, s.conn_id, s.open_container_id, 0, levels)
+    let _ = menu_send_slot_data(mut srv, s.conn_id, s.open_container_id, 1, primary)
+    let _ = menu_send_slot_data(mut srv, s.conn_id, s.open_container_id, 2, secondary)
+    ok
+}
+
+fn menu_beacon_finish(
+    mut srv: ServerState,
+    mut s: Session,
+    move sess: xb_menu.BeaconSession,
+    move drops: Vec<xb_menu.GroundDrop>,
+) needs { xb_net.NetTransport } {
+    let conn_raw = s.conn_id.raw
+    s.inventory.beacon_sessions.insert(conn_raw, move sess)
+    wi_spawn_click_drops(mut srv, s, mut drops)
+    let _ = menu_beacon_send_content(mut srv, s)
+    let _ = wi_send_cursor(mut srv, s.conn_id, s.inventory.cursor, "")
+}
+
+pub fn menu_beacon_click(
+    mut srv: ServerState,
+    mut s: Session,
+    cc: xb_proto.ContainerClick,
+    mode: xb_menu.ClickMode,
+    is_creative: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let conn_raw = s.conn_id.raw
+    let sess_opt = s.inventory.beacon_sessions.remove(conn_raw)
+    let .Some(sess) = sess_opt else {
+        let _ = menu_beacon_send_content(mut srv, s)
+        return true
+    }
+    let drops: Vec<xb_menu.GroundDrop> = Vec.new()
+    let menu: Vec<xb_menu.ItemStack> = Vec.with_capacity(37)
+    menu.push(xb_menu.clone_stack(sess.payment))
+    for i in 0..36u64 {
+        menu.push(xb_menu.clone_stack(s.inventory.slots[9u64 + i]))
+    }
+    let mut_handled = false
+    // `BeaconMenu.quickMoveStack` special-cases the payment item and player rows.
+    let is_quickmove = match mode {
+        .QuickMove => true,
+        _ => false,
+    }
+    if is_quickmove && cc.slot_num >= 1i16 && cc.slot_num < 37i16 {
+        let idx = cc.slot_num.to_u64()
+        let clicked = xb_menu.clone_stack(menu[idx])
+        if !xb_menu.is_empty(clicked) {
+            let clicked_name = menu_item_name(srv, clicked.item_id)
+            let payment_ok = menu_tag_has_item(srv, "minecraft:beacon_payment_items", clicked.item_id)
+            let moved = false
+            if xb_menu.is_empty(menu[0]) && payment_ok && clicked.count == 1u8 && wi_slot_accepts(srv, WI_RULE_BEACON, 0i64, 0u64, clicked) {
+                if wi_menu_move_to_range(mut menu, idx, 0u64, 1u64, -1, srv, WI_RULE_BEACON, 0i64, 1u64) {
+                    moved = true
+                }
+            }
+            if !moved {
+                if idx >= 1u64 && idx <= 27u64 {
+                    moved = wi_menu_move_to_range(mut menu, idx, 28u64, 37u64, -1, srv, WI_RULE_BEACON, 0i64, 1u64)
+                } else if idx >= 28u64 && idx <= 36u64 {
+                    moved = wi_menu_move_to_range(mut menu, idx, 1u64, 28u64, -1, srv, WI_RULE_BEACON, 0i64, 1u64)
+                } else {
+                    moved = wi_menu_move_to_range(mut menu, idx, 1u64, 37u64, -1, srv, WI_RULE_BEACON, 0i64, 1u64)
+                }
+                let _ = clicked_name
+            }
+            if moved {
+                let _ = xb_menu.bump_state(mut s.inventory)
+            }
+            mut_handled = true
+        }
+    }
+    if !mut_handled {
+        let click_drops = wi_menu_click_ctx(
+            mut s.inventory,
+            mut menu,
+            cc.slot_num,
+            cc.button_num,
+            mode,
+            is_creative,
+            1u64,
+            -1,
+            mut srv,
+            WI_RULE_BEACON,
+            0i64,
+        )
+        for i in 0..click_drops.len() {
+            drops.push(xb_menu.GroundDrop { stack: xb_menu.clone_stack(click_drops[i].stack) })
+        }
+    }
+    sess.payment = std.mem.replace(mut menu[0], xb_menu.ItemStack.empty())
+    for i in 0..36u64 {
+        s.inventory.slots[9u64 + i] = std.mem.replace(mut menu[1u64 + i], xb_menu.ItemStack.empty())
+    }
+    menu_beacon_finish(mut srv, mut s, move sess, move drops)
+    true
+}
+
+/// `ServerboundSetBeaconPacket`: pays and validates the selected powers.
+pub fn menu_beacon_set_pkt(
+    mut srv: ServerState,
+    conn_raw: u64,
+    primary: Option<i32>,
+    secondary: Option<i32>,
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if s.open_container_kind != OPEN_CONT_BEACON || s.open_container_id == 0 || s.vitals.gamemode == .Spectator {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    if !menu_still_valid(srv, s) {
+        wi_close_open_container(mut srv, mut s, true)
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+    let levels = menu_beacon_pyramid_levels(srv, pos)
+    menu_beacon_set_levels(mut srv, pos, levels)
+    let p_internal_opt: Option<u8> = match primary {
+        .Some(id) => {
+            if id < 0 || id > 255 {
+                .Some(255u8)
+            } else if xb_player.EffectKind.from_mc_id(id.to_u32()) is .None {
+                .Some(255u8)
+            } else {
+                let enc = id + 1
+                if enc >= 0 && enc <= 255 && beacon_effect_allowed(enc.to_u8()) {
+                    .Some(enc.to_u8())
+                } else {
+                    .Some(254u8)
+                }
+            }
+        },
+        .None => .None,
+    }
+    let s_internal_opt: Option<u8> = match secondary {
+        .Some(id) => {
+            if id < 0 || id > 255 {
+                .Some(255u8)
+            } else if xb_player.EffectKind.from_mc_id(id.to_u32()) is .None {
+                .Some(255u8)
+            } else {
+                let enc = id + 1
+                if enc >= 0 && enc <= 255 && beacon_effect_allowed(enc.to_u8()) {
+                    .Some(enc.to_u8())
+                } else {
+                    .Some(254u8)
+                }
+            }
+        },
+        .None => .None,
+    }
+    let invalid_sentinel = p_internal_opt is .Some(254u8) || p_internal_opt is .Some(255u8)
+        || s_internal_opt is .Some(254u8) || s_internal_opt is .Some(255u8)
+    let p_internal = beacon_filter_internal(p_internal_opt)
+    let s_internal = beacon_filter_internal(s_internal_opt)
+    let accepted_opt = s.inventory.beacon_sessions.get_view(conn_raw)
+    let .Some(sess) = accepted_opt else {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    let has_payment = !xb_menu.is_empty(sess.payment)
+    let valid = !invalid_sentinel && has_payment && beacon_validate_effects(p_internal, s_internal, levels.to_i32())
+    if !valid {
+        // `ServerGamePacketListenerImpl.handleSetBeaconPacket` disconnects on a
+        // refused update (no payment / invalid power / effect outside the tier table).
+        let conn = s.conn_id
+        wi_close_open_container(mut srv, mut s, false)
+        srv.sessions.insert(conn_raw, move s)
+        xb_net.NetTransport.disconnect(conn, "invalid beacon effects")
+        return
+    }
+    // Consume payment.
+    if s.inventory.beacon_sessions.remove(conn_raw) is .Some(sess2) {
+        xb_menu.clear_stack(mut sess2.payment)
+        s.inventory.beacon_sessions.insert(conn_raw, move sess2)
+    }
+    let be_opt = srv.stage6.block_entities.remove(pos)
+    if move be_opt is .Some(be) {
+        match move be {
+            .Beacon(b0) => {
+                b0.primary_effect = p_internal
+                b0.secondary_effect = s_internal
+                srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Beacon(move b0))
+            },
+            other => srv.stage6.block_entities.insert(pos, move other),
+        }
+    }
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    let _ = broadcast_sound(
+        mut srv,
+        "minecraft:block.beacon.power_select",
+        xb_proto.SOUND_SRC_BLOCKS,
+        pos.x.to_f64() + 0.5,
+        pos.y.to_f64() + 0.5,
+        pos.z.to_f64() + 0.5,
+        1.0f32,
+        1.0f32,
+        .None,
+    )
+    let _ = menu_beacon_send_content(mut srv, s)
+    srv.sessions.insert(conn_raw, move s)
+}

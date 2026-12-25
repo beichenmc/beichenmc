@@ -1,0 +1,505 @@
+/// Bounded off-tick HTTPS POST relay bridging main-thread callers (via a `std.hot`
+/// handle from `attach`) to a scoped worker task holding `xb_http_tls.Native`.
+///
+/// Design invariants:
+/// - Main thread never blocks on network, DNS, TLS, or queue capacity.
+/// - Worker thread blocks on `Channel.recv` when idle (zero polling) and wakes on
+///   `Channel.recv_timeout` (or `WaitFlag.wait_timeout`) only while work is active
+///   or waiting for status-channel headroom.
+/// - Strict FIFO status accounting: at most one status per admitted request, a
+///   `submit` failure while earlier requests are in flight is deferred until they
+///   drain so it can never overtake them, and admission requires
+///   `responses.len() + inflight < POST_STATUS_CAP` so completed statuses never
+///   overflow the status channel (no auxiliary overflow `Vec`).
+/// - Never logs URLs, webhook tokens, bodies, or authorization headers.
+/// - No local `provide { Native }` and no `@export`.
+namespace xb_http_tls
+
+pub const POST_QUEUE_CAP: u64 = 16u64
+pub const POST_STATUS_CAP: u64 = 64u64
+pub const POST_MAX_INFLIGHT: u64 = 16u64
+pub const POST_POLL_TIMEOUT_NS: u64 = 5_000_000u64
+pub const POST_ERR_INVALID: i32 = -1i32
+pub const POST_ERR_SHUTDOWN: i32 = -7i32
+
+/// Owned HTTPS POST request moved through the relay without cloning large JSON bodies.
+pub struct PostRequest {
+    pub url: str,
+    pub json_body: str,
+    pub auth_header: str,
+    pub loopback_port: u16,
+}
+
+/// Non-blocking enqueue outcome returned alongside any rejected `PostRequest`.
+@derive(Copy, Eq, Show)
+pub enum PostEnqueueStatus {
+    Accepted
+    Full
+    Closed
+    NoRelay
+    Invalid
+}
+
+priv struct PostQueuePair {
+    requests: std.sync.Channel<PostRequest>,
+    responses: std.sync.Channel<i32>,
+    stop_flag: std.sync.WaitFlag,
+}
+
+priv struct PostRelayBox {
+    queues: std.sync.Shared<PostQueuePair>,
+}
+
+/// Linear owner of the bounded FIFO request and status queues.
+/// Pass to a scoped `fork { relay.run() }` with `Native` provided by `main`,
+/// call `relay.close()` to stop the worker, join the task, then call
+/// `PostRelay.release(move relay, key)`.
+pub struct PostRelay {
+    priv queues: std.sync.Shared<PostQueuePair>,
+}
+
+priv enum ReqRecvOutcome {
+    Job { req: PostRequest }
+    StopWithJob
+    Timeout
+    Closed
+}
+
+priv fn release_queue_pair(move q: PostQueuePair) {
+    match move q {
+        PostQueuePair { requests, responses, stop_flag } => {
+            std.sync.Channel.release(move requests)
+            std.sync.Channel.release(move responses)
+            std.sync.WaitFlag.close(move stop_flag)
+        },
+    }
+}
+
+priv fn release_queues(move queues: std.sync.Shared<PostQueuePair>) {
+    std.sync.Shared.release_with(move queues, { move q => release_queue_pair(move q) })
+}
+
+priv fn release_relay_box(move b: PostRelayBox) {
+    match move b {
+        PostRelayBox { queues } => release_queues(move queues),
+    }
+}
+
+priv fn take_shared_queues(key: u64) -> Option<std.sync.Shared<PostQueuePair>> {
+    if key == 0u64 {
+        return .None
+    }
+    std.hot.try_with_box<PostRelayBox, std.sync.Shared<PostQueuePair>>(key) { b =>
+        b.queues.share()
+    }
+}
+
+priv fn close_requests_and_flag(queues: std.sync.Shared<PostQueuePair>) {
+    std.sync.Shared.with(queues) { q =>
+        std.sync.Channel.close(q.requests)
+        std.sync.WaitFlag.notify_all(q.stop_flag)
+    }
+}
+
+priv fn close_responses(queues: std.sync.Shared<PostQueuePair>) {
+    std.sync.Shared.with(queues) { q =>
+        std.sync.Channel.close(q.responses)
+    }
+}
+
+priv fn wait_stop_or_closed(queues: std.sync.Shared<PostQueuePair>, timeout_ns: u64) -> bool {
+    std.sync.Shared.with(queues) { q =>
+        std.sync.WaitFlag.wait_timeout(q.stop_flag, timeout_ns) || std.sync.Channel.is_closed(q.requests)
+    }
+}
+
+priv fn poll_next_request(
+    queues: std.sync.Shared<PostQueuePair>,
+    inflight: u64,
+) -> ReqRecvOutcome {
+    std.sync.Shared.with(queues) { q =>
+        if std.sync.Channel.len(q.responses) + inflight >= POST_STATUS_CAP {
+            if std.sync.WaitFlag.wait_timeout(q.stop_flag, POST_POLL_TIMEOUT_NS) || std.sync.Channel.is_closed(q.requests) {
+                .Closed
+            } else {
+                .Timeout
+            }
+        } else if inflight == 0u64 {
+            try {
+                let job = q.requests.recv()?
+                if std.sync.WaitFlag.is_set(q.stop_flag) || std.sync.Channel.is_closed(q.requests) {
+                    .StopWithJob
+                } else {
+                    .Job { req: move job }
+                }
+            } catch {
+                std.sync.ChannelClosed { .. } => .Closed,
+            }
+        } else {
+            let r = q.requests.recv_timeout(POST_POLL_TIMEOUT_NS)
+            match move r {
+                .Ok(job) => {
+                    if std.sync.WaitFlag.is_set(q.stop_flag) || std.sync.Channel.is_closed(q.requests) {
+                        .StopWithJob
+                    } else {
+                        .Job { req: move job }
+                    }
+                },
+                .Err(err) => match err {
+                    .Timeout => .Timeout,
+                    .Closed => .Closed,
+                },
+            }
+        }
+    }
+}
+
+priv fn try_recv_request(queues: std.sync.Shared<PostQueuePair>) -> Option<PostRequest> {
+    std.sync.Shared.with(queues) { q =>
+        let r = q.requests.try_recv()
+        match move r {
+            .Ok(req) => .Some(move req),
+            .Err(_) => .None,
+        }
+    }
+}
+
+priv fn try_send_status(queues: std.sync.Shared<PostQueuePair>, status: i32) {
+    std.sync.Shared.with(queues) { q =>
+        let _ = q.responses.try_send(status)
+    }
+}
+
+priv fn try_recv_status(queues: std.sync.Shared<PostQueuePair>) -> Option<i32> {
+    std.sync.Shared.with(queues) { q =>
+        match q.responses.try_recv() {
+            .Ok(code) => .Some(code),
+            .Err(_) => .None,
+        }
+    }
+}
+
+priv fn drain_poll_statuses(
+    queues: std.sync.Shared<PostQueuePair>,
+    inflight: u64,
+) -> u64 needs { Native } {
+    let rem: u64 = inflight
+    while rem > 0u64 {
+        match poll_status() {
+            .Some(code) => {
+                rem -= 1u64
+                try_send_status(queues, code)
+            },
+            .None => break,
+        }
+    }
+    rem
+}
+
+priv fn validate_post_request(req: PostRequest) -> bool {
+    if req.json_body.len() > MAX_POST_BODY_LEN {
+        return false
+    }
+    if !validate_post_url(req.url) {
+        return false
+    }
+    validate_auth_header(req.auth_header)
+}
+
+/// Creates a new bounded POST relay owning the request and status channels.
+pub fn PostRelay.new() -> PostRelay {
+    let requests: std.sync.Channel<PostRequest> = std.sync.Channel.new(POST_QUEUE_CAP)
+    let responses: std.sync.Channel<i32> = std.sync.Channel.new(POST_STATUS_CAP)
+    let stop_flag = std.sync.WaitFlag.new()
+    let pair = PostQueuePair {
+        requests: move requests,
+        responses: move responses,
+        stop_flag: move stop_flag,
+    }
+    PostRelay {
+        queues: std.sync.Shared.new<PostQueuePair>(move pair),
+    }
+}
+
+/// Boxes a shared handle to the relay queues in `std.hot` for main-thread use.
+/// Returns `0u64` if boxing fails. Caller owns pairing this key with
+/// `PostRelay.release(move r, key)` after the worker task joins.
+pub fn PostRelay.attach(r: PostRelay) -> u64 {
+    let box_val = PostRelayBox { queues: r.queues.share() }
+    let res = std.hot.try_box_new<PostRelayBox>(move box_val)
+    match move res {
+        .Ok(key) => key,
+        .Err(back) => {
+            release_relay_box(move back)
+            0u64
+        },
+    }
+}
+
+/// Closes the request channel and sets the stop flag so the worker wakes and drains.
+/// Safe to call repeatedly.
+pub fn PostRelay.close(r: PostRelay) {
+    close_requests_and_flag(r.queues)
+}
+
+/// Releases both the `std.hot` handle (when non-zero) and the relay's own handle.
+/// Must only be called AFTER the scoped worker task running `r.run()` has joined.
+pub fn PostRelay.release(move r: PostRelay, key: u64) {
+    if key != 0u64 {
+        match move std.hot.try_box_into_inner<PostRelayBox>(key) {
+            .Some(b) => release_relay_box(move b),
+            .None => (),
+        }
+    }
+    match move r {
+        PostRelay { queues } => release_queues(move queues),
+    }
+}
+
+/// Worker entry point for a scoped `fork { relay.run() }`.
+/// Uses the owned `Shared` queue pair directly and never touches `std.hot`.
+pub fn PostRelay.run(r: PostRelay) -> () needs { Native } {
+    run_post_relay(r.queues)
+}
+
+priv fn run_post_relay(queues: std.sync.Shared<PostQueuePair>) -> () needs { Native } {
+    let inflight: u64 = 0u64
+    let worker_active = false
+    let deferred_fail: Option<i32> = .None
+
+    loop {
+        inflight = drain_poll_statuses(queues, inflight)
+        if inflight == 0u64 {
+            if deferred_fail is .Some(fail_code) {
+                deferred_fail = .None
+                try_send_status(queues, fail_code)
+            }
+        }
+
+        if inflight >= POST_MAX_INFLIGHT || deferred_fail.is_some() {
+            if wait_stop_or_closed(queues, POST_POLL_TIMEOUT_NS) {
+                break
+            }
+            continue
+        }
+
+        let next_req = poll_next_request(queues, inflight)
+        match move next_req {
+            .Job { req: job } => {
+                if submit(job.url, job.json_body, job.auth_header, job.loopback_port) {
+                    worker_active = true
+                    inflight += 1u64
+                } else if inflight == 0u64 {
+                    try_send_status(queues, POST_ERR_INVALID)
+                } else {
+                    deferred_fail = .Some(POST_ERR_INVALID)
+                }
+            },
+            .StopWithJob => {
+                if inflight == 0u64 {
+                    try_send_status(queues, POST_ERR_SHUTDOWN)
+                } else {
+                    deferred_fail = .Some(POST_ERR_SHUTDOWN)
+                }
+                break
+            },
+            .Timeout => (),
+            .Closed => break,
+        }
+    }
+
+    if worker_active {
+        shutdown()
+        inflight = drain_poll_statuses(queues, inflight)
+        while inflight > 0u64 {
+            inflight -= 1u64
+            try_send_status(queues, POST_ERR_SHUTDOWN)
+        }
+    }
+    if deferred_fail is .Some(fail_code) {
+        deferred_fail = .None
+        try_send_status(queues, fail_code)
+    }
+    while try_recv_request(queues) is .Some(_) {
+        try_send_status(queues, POST_ERR_SHUTDOWN)
+    }
+    close_responses(queues)
+}
+
+/// Non-blocking main-thread enqueue onto the relay identified by `key`.
+/// Moves `req` into the queue without cloning its body; on any non-accepted
+/// outcome, ownership of `req` is returned in `.Some(req)`.
+pub fn enqueue_post(
+    key: u64,
+    move req: PostRequest,
+) -> (PostEnqueueStatus, Option<PostRequest>) {
+    if key == 0u64 {
+        return (.NoRelay, .Some(move req))
+    }
+    if !validate_post_request(req) {
+        return (.Invalid, .Some(move req))
+    }
+    let queues = match move take_shared_queues(key) {
+        .Some(q) => move q,
+        .None => return (.NoRelay, .Some(move req)),
+    }
+    let slot: Option<PostRequest> = .Some(move req)
+    let out: (PostEnqueueStatus, Option<PostRequest>) = std.sync.Shared.with(queues) { q =>
+        let taken = std.mem.replace(mut slot, .None)
+        match move taken {
+            .Some(item) => {
+                let send_res = std.sync.Channel.try_send(q.requests, move item)
+                match move send_res {
+                    .Ok(()) => (.Accepted, .None),
+                    .Err(err) => match move err {
+                        .Full { item: back } => (.Full, .Some(move back)),
+                        .Closed { item: back } => (.Closed, .Some(move back)),
+                    },
+                }
+            },
+            .None => (.NoRelay, .None),
+        }
+    }
+    release_queues(move queues)
+    out
+}
+
+/// Non-blocking main-thread drain of the next FIFO HTTP status (`100..599`) or
+/// negative error code from the relay identified by `key`.
+pub fn poll_relay_status(key: u64) -> Option<i32> {
+    if key == 0u64 {
+        return .None
+    }
+    let queues = match move take_shared_queues(key) {
+        .Some(q) => move q,
+        .None => return .None,
+    }
+    let st = try_recv_status(queues)
+    release_queues(move queues)
+    st
+}
+
+test "post relay validates bounds, preserves ownership on rejection, and enforces queue cap" {
+    let (st0, b0) = enqueue_post(0u64, PostRequest {
+        url: "https://discord.com/api/webhooks/1/tok",
+        json_body: "{}",
+        auth_header: "",
+        loopback_port: 0u16,
+    })
+    assert st0 == .NoRelay
+    assert b0 is .Some(back0) && back0.url == "https://discord.com/api/webhooks/1/tok"
+    assert poll_relay_status(0u64).is_none()
+
+    let relay = PostRelay.new()
+    let key = relay.attach()
+    assert key != 0u64
+    assert poll_relay_status(key).is_none()
+
+    let (st_bad, b_bad) = enqueue_post(key, PostRequest {
+        url: "https://example.com/hook",
+        json_body: "{\"ok\":true}",
+        auth_header: "",
+        loopback_port: 0u16,
+    })
+    assert st_bad == .Invalid
+    assert b_bad is .Some(back_bad) && back_bad.json_body == "{\"ok\":true}"
+
+    let (st_hdr, b_hdr) = enqueue_post(key, PostRequest {
+        url: "https://discord.com/api/webhooks/1/tok",
+        json_body: "{}",
+        auth_header: "Bot bad\r\nX-Inject: 1",
+        loopback_port: 0u16,
+    })
+    assert st_hdr == .Invalid
+    assert b_hdr is .Some(_)
+
+    for _ in 0u64..POST_QUEUE_CAP {
+        let (st_ok, b_ok) = enqueue_post(key, PostRequest {
+            url: "https://discord.com/api/webhooks/1/tok",
+            json_body: "{}",
+            auth_header: "",
+            loopback_port: 0u16,
+        })
+        assert st_ok == .Accepted
+        assert b_ok.is_none()
+    }
+    let (st_full, b_full) = enqueue_post(key, PostRequest {
+        url: "https://discord.com/api/webhooks/1/tok",
+        json_body: "{\"overflow\":true}",
+        auth_header: "",
+        loopback_port: 0u16,
+    })
+    assert st_full == .Full
+    assert b_full is .Some(back_full) && back_full.json_body == "{\"overflow\":true}"
+
+    relay.close()
+    let (st_closed, b_closed) = enqueue_post(key, PostRequest {
+        url: "https://discord.com/api/webhooks/1/tok",
+        json_body: "{}",
+        auth_header: "",
+        loopback_port: 0u16,
+    })
+    assert st_closed == .Closed
+    assert b_closed is .Some(_)
+
+    PostRelay.release(move relay, key)
+}
+
+test "post relay requeues after full drain and preserves fifo status cap" {
+    let relay = PostRelay.new()
+    let key = relay.attach()
+    assert key != 0u64
+
+    for _ in 0u64..POST_QUEUE_CAP {
+        let (st_ok, b_ok) = enqueue_post(key, PostRequest {
+            url: "https://discord.com/api/webhooks/1/tok",
+            json_body: "{}",
+            auth_header: "",
+            loopback_port: 0u16,
+        })
+        assert st_ok == .Accepted
+        assert b_ok.is_none()
+    }
+    let (st_full, b_full) = enqueue_post(key, PostRequest {
+        url: "https://discord.com/api/webhooks/1/tok",
+        json_body: "{\"retry\":true}",
+        auth_header: "",
+        loopback_port: 0u16,
+    })
+    assert st_full == .Full
+    let .Some(retry_req) = b_full else {
+        assert false
+        PostRelay.release(move relay, key)
+        return
+    }
+    assert retry_req.json_body == "{\"retry\":true}"
+
+    let drained = try_recv_request(relay.queues)
+    assert drained is .Some(_)
+
+    let (st_retry, b_retry) = enqueue_post(key, move retry_req)
+    assert st_retry == .Accepted
+    assert b_retry.is_none()
+
+    let (st_full2, b_full2) = enqueue_post(key, PostRequest {
+        url: "https://discord.com/api/webhooks/1/tok",
+        json_body: "{\"second\":true}",
+        auth_header: "",
+        loopback_port: 0u16,
+    })
+    assert st_full2 == .Full
+    assert b_full2 is .Some(_)
+
+    // Verify raw status channel enforces POST_STATUS_CAP in FIFO order.
+    for i in 0u64..POST_STATUS_CAP {
+        try_send_status(relay.queues, 200i32 + i.to_i32())
+    }
+    try_send_status(relay.queues, 599i32)
+    for i in 0u64..POST_STATUS_CAP {
+        assert poll_relay_status(key) is .Some(st) && st == 200i32 + i.to_i32()
+    }
+    assert poll_relay_status(key).is_none()
+
+    relay.close()
+    PostRelay.release(move relay, key)
+}

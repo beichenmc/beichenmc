@@ -1,0 +1,487 @@
+/// Vehicle and mount inventories: chest/hopper minecarts, chest boats/rafts,
+/// and horse-family mount inventories (saddle, body armour/carpet, storage).
+namespace xb_server
+
+fn menu_vehicle_chest_boat(srv: ServerState, ueid: u32) -> bool {
+    let n = s8_veh_kind_name(srv, ueid)
+    n.contains("chest_boat") || n.contains("chest_raft")
+}
+
+/// `(slots, menu_type, translate_key)` for a container vehicle.
+pub fn menu_vehicle_meta(srv: ServerState, entity_id: i32) -> Option<(u64, i32, str)> {
+    if entity_id <= 0 {
+        return .None
+    }
+    let ueid = entity_id.cast_unsigned()
+    if !srv.stage8.mobs.contains(ueid) {
+        return .None
+    }
+    let n = s8_veh_kind_name(srv, ueid)
+    if n == "minecraft:hopper_minecart" {
+        return .Some((5u64, MENU_TYPE_HOPPER, "entity.minecraft.hopper_minecart"))
+    }
+    if n == "minecraft:chest_minecart" {
+        return .Some((27u64, MENU_TYPE_GENERIC_9X3, "entity.minecraft.chest_minecart"))
+    }
+    if menu_vehicle_chest_boat(srv, ueid) {
+        let bare = strip_mc_prefix(n)
+        let key = "entity.minecraft.$bare"
+        return .Some((27u64, MENU_TYPE_GENERIC_9X3, key))
+    }
+    .None
+}
+
+pub fn menu_vehicle_open(
+    mut srv: ServerState,
+    mut s: Session,
+    entity_id: i32,
+    slots: u64,
+) -> bool needs { xb_net.NetTransport } {
+    let _ = slots
+    let meta_opt = menu_vehicle_meta(srv, entity_id)
+    let .Some((slots2, menu_type, key)) = meta_opt else { return false }
+    if s.open_container_id != 0 {
+        wi_close_open_container(mut srv, mut s, true)
+    }
+    let cid = menu_begin_open(mut srv, mut s, OPEN_CONT_VEHICLE, xb_math.BlockPos.ZERO)
+    // `open_container_pos` holds the entity id for vehicle menus.
+    s.open_container_pos = entity_id.to_i64()
+    s6_cart_ensure(mut srv, entity_id, slots2)
+    let custom = menu_entity_custom_name(srv, entity_id)
+    if !menu_send_title_screen(mut srv, s.conn_id, cid, menu_type, custom, key) {
+        return false
+    }
+    let _ = menu_vehicle_send_content(mut srv, s)
+    true
+}
+
+fn menu_vehicle_items_list(srv: ServerState, entity_id: i32, slots: u64) -> Vec<xb_menu.ItemStack> {
+    let out: Vec<xb_menu.ItemStack> = Vec.with_capacity(slots)
+    if srv.stage6.cart_items.get_view(entity_id) is .Some(list) {
+        for i in 0..list.len() {
+            if i < slots {
+                out.push(xb_menu.clone_stack(list[i]))
+            }
+        }
+    }
+    while out.len() < slots {
+        out.push(xb_menu.ItemStack.empty())
+    }
+    out
+}
+
+pub fn menu_vehicle_send_content(mut srv: ServerState, s: Session) -> bool needs { xb_net.NetTransport } {
+    let entity_id = s.open_container_pos.to_i32()
+    let meta_opt = menu_vehicle_meta(srv, entity_id)
+    let .Some((slots, _mt, _key)) = meta_opt else { return false }
+    let items = menu_vehicle_items_list(srv, entity_id, slots)
+    menu_send_content_top(mut srv, s, s.open_container_id, items.view_of())
+}
+
+fn menu_vehicle_sync_chest_boat(mut srv: ServerState, entity_id: i32, items: [xb_menu.ItemStack]) {
+    let ueid = entity_id.cast_unsigned()
+    let out: Vec<xb_menu.ItemStack> = Vec.with_capacity(27)
+    for i in 0..27u64 {
+        if i < items.len() {
+            out.push(xb_menu.clone_stack(items[i]))
+        } else {
+            out.push(xb_menu.ItemStack.empty())
+        }
+    }
+    let mirror: Vec<xb_menu.ItemStack> = Vec.with_capacity(27)
+    for i in 0..27u64 {
+        mirror.push(xb_menu.clone_stack(out[i]))
+    }
+    let list = xb_nbt.NbtList.new()
+    for i in 0..27u64 {
+        if xb_menu.is_empty(out[i]) {
+            continue
+        }
+        let st = xb_menu.clone_stack(out[i])
+        let ic = s7_item_stack_compound(srv, st)
+        ic.put_byte("Slot", i.to_i8())
+        list.push(.Compound(move ic))
+    }
+    srv.stage6.cart_items.insert(entity_id, move out)
+    srv.stage8.vehicle_items.insert(ueid, move mirror)
+    let merged = match srv.stage8.mob_nbt_extra.remove(ueid) {
+        .Some(old) => old,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    merged.put_list("Items", move list)
+    srv.stage8.mob_nbt_extra.insert(ueid, move merged)
+}
+
+pub fn menu_vehicle_click(
+    mut srv: ServerState,
+    mut s: Session,
+    cc: xb_proto.ContainerClick,
+    mode: xb_menu.ClickMode,
+    is_creative: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let entity_id = s.open_container_pos.to_i32()
+    let meta_opt = menu_vehicle_meta(srv, entity_id)
+    let .Some((top_n, _mt, _key)) = meta_opt else {
+        let _ = menu_vehicle_send_content(mut srv, s)
+        return true
+    }
+    let top = menu_vehicle_items_list(srv, entity_id, top_n)
+    let menu: Vec<xb_menu.ItemStack> = Vec.with_capacity(top_n + 36u64)
+    for i in 0..top_n {
+        menu.push(xb_menu.clone_stack(top[i]))
+    }
+    for i in 0..36u64 {
+        menu.push(xb_menu.clone_stack(s.inventory.slots[9u64 + i]))
+    }
+    let click_drops = wi_menu_click_ctx(
+        mut s.inventory,
+        mut menu,
+        cc.slot_num,
+        cc.button_num,
+        mode,
+        is_creative,
+        top_n,
+        -1,
+        mut srv,
+        WI_RULE_NONE,
+        0i64,
+    )
+    let ueid = entity_id.cast_unsigned()
+    let is_boat = menu_vehicle_chest_boat(srv, ueid)
+    if is_boat {
+        menu_vehicle_sync_chest_boat(mut srv, entity_id, menu.view_of())
+    } else {
+        let top_out: Vec<xb_menu.ItemStack> = Vec.with_capacity(top_n)
+        for i in 0..top_n {
+            top_out.push(xb_menu.clone_stack(menu[i]))
+        }
+        s8_vehicle_menu_apply(mut srv, entity_id, top_out.view_of())
+    }
+    for i in 0..36u64 {
+        s.inventory.slots[9u64 + i] = std.mem.replace(mut menu[top_n + i], xb_menu.ItemStack.empty())
+    }
+    wi_spawn_click_drops(mut srv, s, mut click_drops)
+    let _ = menu_vehicle_send_content(mut srv, s)
+    let _ = wi_send_cursor(mut srv, s.conn_id, s.inventory.cursor, "")
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Mounts (horse, donkey, mule, llama, trader llama, skeleton/zombie horse)
+// ---------------------------------------------------------------------------
+
+pub fn menu_mount_supported(srv: ServerState, ueid: u32) -> bool {
+    let kind_opt = srv.stage8.mobs.kind_of(ueid)
+    let .Some(kind) = kind_opt else { return false }
+    match kind {
+        .Horse | .SkeletonHorse | .ZombieHorse | .Donkey | .Mule | .Llama | .TraderLlama => true,
+        _ => false,
+    }
+}
+
+fn menu_mount_is_llama(srv: ServerState, ueid: u32) -> bool {
+    let kind_opt = srv.stage8.mobs.kind_of(ueid)
+    match kind_opt {
+        .Some(.Llama) | .Some(.TraderLlama) => true,
+        _ => false,
+    }
+}
+
+fn menu_mount_is_donkey(srv: ServerState, ueid: u32) -> bool {
+    let kind_opt = srv.stage8.mobs.kind_of(ueid)
+    match kind_opt {
+        .Some(.Donkey) | .Some(.Mule) => true,
+        _ => false,
+    }
+}
+
+pub fn menu_mount_columns(srv: ServerState, ueid: u32) -> u64 {
+    if menu_mount_is_donkey(srv, ueid) {
+        return 5u64
+    }
+    if menu_mount_is_llama(srv, ueid) {
+        if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(extra) {
+            if extra.get_int("Strength") is .Some(v) && v >= 1 && v <= 5 {
+                return v.to_u64()
+            }
+        }
+        if srv.stage8.mobs.kind_of(ueid) is .Some(.TraderLlama) {
+            return 5u64
+        }
+        return 1u64
+    }
+    0u64
+}
+
+pub fn menu_mount_top_count(srv: ServerState, entity_id: i32) -> u64 {
+    if entity_id <= 0 {
+        return 0u64
+    }
+    let ueid = entity_id.cast_unsigned()
+    2u64 + menu_mount_columns(srv, ueid) * 3u64
+}
+
+fn menu_mount_equipment_item(srv: ServerState, ueid: u32, key: str) -> xb_menu.ItemStack {
+    if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(extra) {
+        if extra.get_compound("equipment") is .Some(eq) {
+            if eq.get_compound(key) is .Some(ic) {
+                return pb_parse_item_stack(srv, ic)
+            }
+        }
+    }
+    xb_menu.ItemStack.empty()
+}
+
+fn menu_mount_storage(srv: ServerState, ueid: u32, storage_len: u64) -> Vec<xb_menu.ItemStack> {
+    let out: Vec<xb_menu.ItemStack> = Vec.with_capacity(storage_len)
+    for _ in 0..storage_len {
+        out.push(xb_menu.ItemStack.empty())
+    }
+    if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(extra) {
+        if extra.get_list("Items") is .Some(list) {
+            for i in 0..list.len() {
+                if list.get_compound(i) is .Some(ic) {
+                    let slot: i64 = match ic.get_byte("Slot") {
+                        .Some(b) => b.to_i64(),
+                        .None => match ic.get_int("Slot") {
+                            .Some(v) => v.to_i64(),
+                            .None => -1i64,
+                        },
+                    }
+                    if slot >= 0 && slot.to_u64() < storage_len {
+                        let st = pb_parse_item_stack(srv, ic)
+                        if !xb_menu.is_empty(st) {
+                            out[slot.to_u64()] = move st
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn menu_mount_write(
+    mut srv: ServerState,
+    ueid: u32,
+    saddle: xb_menu.ItemStack,
+    armor: xb_menu.ItemStack,
+    storage: [xb_menu.ItemStack],
+    storage_len: u64,
+) needs { xb_net.NetTransport } {
+    let merged = match srv.stage8.mob_nbt_extra.remove(ueid) {
+        .Some(old) => old,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let eq = match merged.get_compound("equipment") {
+        .Some(c) => c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    if !xb_menu.is_empty(saddle) {
+        let ic = s7_item_stack_compound(srv, saddle)
+        eq.put_compound("saddle", move ic)
+    } else {
+        let _ = eq.remove("saddle")
+    }
+    if !xb_menu.is_empty(armor) {
+        let ic = s7_item_stack_compound(srv, armor)
+        eq.put_compound("body", move ic)
+    } else {
+        let _ = eq.remove("body")
+    }
+    merged.put_compound("equipment", move eq)
+    let list = xb_nbt.NbtList.new()
+    for i in 0..storage_len {
+        if i < storage.len() && !xb_menu.is_empty(storage[i]) {
+            let st = xb_menu.clone_stack(storage[i])
+            let ic = s7_item_stack_compound(srv, st)
+            ic.put_byte("Slot", i.to_i8())
+            list.push(.Compound(move ic))
+        }
+    }
+    merged.put_list("Items", move list)
+    srv.stage8.mob_nbt_extra.insert(ueid, move merged)
+    send_mob_metadata_and_equipment(mut srv, ueid)
+}
+
+pub fn menu_mount_open(
+    mut srv: ServerState,
+    mut s: Session,
+    entity_id: i32,
+) -> bool needs { xb_net.NetTransport } {
+    if entity_id <= 0 {
+        return false
+    }
+    let ueid = entity_id.cast_unsigned()
+    if !srv.stage8.mobs.contains(ueid) || !menu_mount_supported(srv, ueid) {
+        return false
+    }
+    let columns = menu_mount_columns(srv, ueid)
+    if s.open_container_id != 0 {
+        wi_close_open_container(mut srv, mut s, true)
+    }
+    let cid = menu_begin_open(mut srv, mut s, OPEN_CONT_MOUNT, xb_math.BlockPos.ZERO)
+    s.open_container_pos = entity_id.to_i64()
+    srv.writer.clear()
+    xb_proto.MountScreenOpen {
+        container_id: cid,
+        inventory_columns: columns.to_i32(),
+        entity_id,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_MOUNT_SCREEN_OPEN)
+    let _ = menu_mount_send_content(mut srv, s)
+    true
+}
+
+pub fn menu_mount_send_content(mut srv: ServerState, s: Session) -> bool needs { xb_net.NetTransport } {
+    let entity_id = s.open_container_pos.to_i32()
+    if entity_id <= 0 {
+        return false
+    }
+    let ueid = entity_id.cast_unsigned()
+    let storage_len = menu_mount_columns(srv, ueid) * 3u64
+    let saddle = menu_mount_equipment_item(srv, ueid, "saddle")
+    let armor = menu_mount_equipment_item(srv, ueid, "body")
+    let storage = menu_mount_storage(srv, ueid, storage_len)
+    let top: Vec<xb_menu.ItemStack> = Vec.with_capacity(2u64 + storage_len)
+    top.push(xb_menu.clone_stack(saddle))
+    top.push(xb_menu.clone_stack(armor))
+    for i in 0..storage_len {
+        top.push(xb_menu.clone_stack(storage[i]))
+    }
+    menu_send_content_top(mut srv, s, s.open_container_id, top.view_of())
+}
+
+pub fn menu_mount_click(
+    mut srv: ServerState,
+    mut s: Session,
+    cc: xb_proto.ContainerClick,
+    mode: xb_menu.ClickMode,
+    is_creative: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let entity_id = s.open_container_pos.to_i32()
+    if entity_id <= 0 {
+        return false
+    }
+    let ueid = entity_id.cast_unsigned()
+    let storage_len = menu_mount_columns(srv, ueid) * 3u64
+    let top_n = 2u64 + storage_len
+    let saddle = menu_mount_equipment_item(srv, ueid, "saddle")
+    let armor = menu_mount_equipment_item(srv, ueid, "body")
+    let storage = menu_mount_storage(srv, ueid, storage_len)
+    let menu: Vec<xb_menu.ItemStack> = Vec.with_capacity(top_n + 36u64)
+    menu.push(xb_menu.clone_stack(saddle))
+    menu.push(xb_menu.clone_stack(armor))
+    for i in 0..storage_len {
+        menu.push(xb_menu.clone_stack(storage[i]))
+    }
+    for i in 0..36u64 {
+        menu.push(xb_menu.clone_stack(s.inventory.slots[9u64 + i]))
+    }
+    let rule_arg = entity_id.to_i64()
+    let click_drops = wi_menu_click_ctx(
+        mut s.inventory,
+        mut menu,
+        cc.slot_num,
+        cc.button_num,
+        mode,
+        is_creative,
+        top_n,
+        -1,
+        mut srv,
+        WI_RULE_MOUNT,
+        rule_arg,
+    )
+    let new_saddle = std.mem.replace(mut menu[0], xb_menu.ItemStack.empty())
+    let new_armor = std.mem.replace(mut menu[1], xb_menu.ItemStack.empty())
+    let new_storage: Vec<xb_menu.ItemStack> = Vec.with_capacity(storage_len)
+    for i in 0..storage_len {
+        new_storage.push(std.mem.replace(mut menu[2u64 + i], xb_menu.ItemStack.empty()))
+    }
+    menu_mount_write(mut srv, ueid, new_saddle, new_armor, new_storage.view_of(), storage_len)
+    for i in 0..36u64 {
+        s.inventory.slots[9u64 + i] = std.mem.replace(mut menu[top_n + i], xb_menu.ItemStack.empty())
+    }
+    wi_spawn_click_drops(mut srv, s, mut click_drops)
+    let _ = menu_mount_send_content(mut srv, s)
+    let _ = wi_send_cursor(mut srv, s.conn_id, s.inventory.cursor, "")
+    true
+}
+
+/// Right-click on a chest boat (open when full/sneaking) or a horse-family
+/// mount (sneaking opens the inventory). Other interactions fall through to
+/// the existing vehicle/mob handlers.
+pub fn menu_entity_interact(
+    mut srv: ServerState,
+    conn_raw: u64,
+    entity_id: i32,
+    hand: i32,
+    sneaking: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let _ = hand
+    if entity_id <= 0 {
+        return false
+    }
+    let ueid = entity_id.cast_unsigned()
+    if !srv.stage8.mobs.contains(ueid) {
+        return false
+    }
+    let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { return false }
+    if kind == .Boat {
+        let name = s8_veh_kind_name(srv, ueid)
+        let is_chest = name.contains("chest_boat") || name.contains("chest_raft")
+        if !is_chest {
+            return false
+        }
+        if !sneaking {
+            let cur = match srv.stage8.vehicle_passengers.lookup(ueid) {
+                .Some(l) => l.len(),
+                .None => 0u64,
+            }
+            let cap = s8_vehicle_max_passengers(srv, ueid)
+            if cur < cap {
+                return false
+            }
+        }
+        return wi_open_vehicle_menu(mut srv, conn_raw, entity_id, 27u64)
+    }
+    if menu_mount_supported(srv, ueid) {
+        if !sneaking {
+            return false
+        }
+        let .Some(s) = srv.sessions.remove(conn_raw) else { return false }
+        if s.vitals.dead || s.vitals.gamemode == .Spectator {
+            srv.sessions.insert(conn_raw, move s)
+            return false
+        }
+        let opened = menu_mount_open(mut srv, mut s, entity_id)
+        srv.sessions.insert(conn_raw, move s)
+        return opened
+    }
+    false
+}
+
+/// `PlayerCommand` action 5 (`OPEN_INVENTORY`): a player riding a mount or
+/// chest boat opens its inventory screen.
+pub fn menu_player_command(mut srv: ServerState, conn_raw: u64, action: i32) -> bool needs { xb_net.NetTransport } {
+    if action != 5i32 {
+        return false
+    }
+    let peid: i32 = 0
+    let .Some(sv) = srv.sessions.get_view(conn_raw) else { return false }
+    peid = sv.entity_id
+    let vehicle_opt = srv.stage8.rider_vehicle.lookup(peid)
+    let .Some(veh_u) = vehicle_opt else { return false }
+    let vehicle_eid = veh_u.cast_signed()
+    let vname = s8_veh_kind_name(srv, veh_u)
+    if vname.contains("chest_boat") || vname.contains("chest_raft") {
+        return wi_open_vehicle_menu(mut srv, conn_raw, vehicle_eid, 27u64)
+    }
+    if menu_mount_supported(srv, veh_u) {
+        let .Some(s) = srv.sessions.remove(conn_raw) else { return false }
+        let opened = menu_mount_open(mut srv, mut s, vehicle_eid)
+        srv.sessions.insert(conn_raw, move s)
+        return opened
+    }
+    false
+}

@@ -1,0 +1,965 @@
+/// Full MC 26.4.1 Vanilla `TreeFeature` and `FallenTreeFeature` supporting all
+/// 10 trunk placers, 12 foliage placers, mangrove root placer, and 11 tree
+/// decorators. Writes strictly through `Region3x3`. Pure package (`caps: []`).
+namespace xb_worldgen
+
+/// Attachment anchor passed from trunk placers to foliage placers.
+@derive(Copy, Eq, Show)
+pub struct FoliageAttachment {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub radius_offset: i32,
+    pub double_trunk: bool,
+}
+
+priv fn ft_tree_set_log(mut r: Region3x3, x: i32, y: i32, z: i32, state: u32, allow_water: bool) -> bool {
+    let cur = r.get_block(x, y, z)
+    let ok = if allow_water { r.is_tree_replaceable_state(cur) } else { r.is_valid_tree_pos(cur) }
+    if ok && !r.is_cannot_replace_state(cur) {
+        r.set_block(x, y, z, state)
+    } else {
+        false
+    }
+}
+
+priv fn ft_tree_set_leaf(
+    mut r: Region3x3,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    allow_water: bool,
+    mut placed_leaves: Vec<xb_math.BlockPos>,
+) {
+    let cur = r.get_block(x, y, z)
+    let ok = if allow_water { r.is_replaceable_state(cur) } else { r.is_valid_tree_pos(cur) }
+    if ok && !r.is_cannot_replace_state(cur) {
+        if r.set_block(x, y, z, state) {
+            placed_leaves.push(xb_math.BlockPos.new(x, y, z))
+        }
+    }
+}
+
+priv fn ft_tree_set_dirt_if_grass(mut r: Region3x3, x: i32, y: i32, z: i32, below_state: u32) {
+    let cur = r.get_block(x, y, z)
+    if cur == r.resolver.blocks.grass_block || cur == r.resolver.mycelium || cur == r.resolver.podzol {
+        let _ = r.set_block(x, y, z, below_state)
+    }
+}
+
+priv fn ft_place_leaves_row_blob(
+    mut r: Region3x3,
+    cx: i32,
+    y: i32,
+    cz: i32,
+    yo: i32,
+    radius: i32,
+    double_trunk: bool,
+    leaf_state: u32,
+    mut rng: xb_rng.WorldgenRandom,
+    allow_water: bool,
+    mut placed_leaves: Vec<xb_math.BlockPos>,
+) {
+    let extra: i32 = if double_trunk { 1 } else { 0 }
+    loop (dx: i32 = -radius) {
+        if dx > radius + extra { break }
+        loop (dz: i32 = -radius) {
+            if dz > radius + extra { break }
+            let ax = if double_trunk {
+                let a0 = if dx < 0 { -dx } else { dx }
+                let a1 = if dx - 1 < 0 { -(dx - 1) } else { dx - 1 }
+                if a0 < a1 { a0 } else { a1 }
+            } else if dx < 0 {
+                -dx
+            } else {
+                dx
+            }
+            let az = if double_trunk {
+                let a0 = if dz < 0 { -dz } else { dz }
+                let a1 = if dz - 1 < 0 { -(dz - 1) } else { dz - 1 }
+                if a0 < a1 { a0 } else { a1 }
+            } else if dz < 0 {
+                -dz
+            } else {
+                dz
+            }
+            if ax == radius && az == radius && (rng.next_int_bounded(2) == 0 || yo == 0) {
+                continue(dz + 1)
+            }
+            ft_tree_set_leaf(mut r, cx + dx, y, cz + dz, leaf_state, allow_water, mut placed_leaves)
+            continue(dz + 1)
+        }
+        continue(dx + 1)
+    }
+}
+
+priv fn ft_place_leaves_row(
+    mut r: Region3x3,
+    cx: i32,
+    y: i32,
+    cz: i32,
+    radius: i32,
+    double_trunk: bool,
+    leaf_state: u32,
+    mut rng: xb_rng.WorldgenRandom,
+    corner_hole_chance: f32,
+    skip_corners: bool,
+    allow_water: bool,
+    mut placed_leaves: Vec<xb_math.BlockPos>,
+) {
+    let extra: i32 = if double_trunk { 1 } else { 0 }
+    loop (dx: i32 = -radius) {
+        if dx > radius + extra { break }
+        loop (dz: i32 = -radius) {
+            if dz > radius + extra { break }
+            let ax = if dx < 0 { -dx } else if dx > extra { dx - extra } else { 0 }
+            let az = if dz < 0 { -dz } else if dz > extra { dz - extra } else { 0 }
+            let is_corner = radius > 0 && ax == radius && az == radius
+            if is_corner && skip_corners && rng.next_float() < corner_hole_chance {
+                continue(dz + 1)
+            }
+            if is_corner && corner_hole_chance >= 1.0f32 {
+                continue(dz + 1)
+            }
+            ft_tree_set_leaf(mut r, cx + dx, y, cz + dz, leaf_state, allow_water, mut placed_leaves)
+            continue(dz + 1)
+        }
+        continue(dx + 1)
+    }
+}
+
+priv fn ft_place_branch_line(
+    mut r: Region3x3,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    log_state: u32,
+    mut logs: Vec<xb_math.BlockPos>,
+    allow_water: bool,
+) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let dz = z1 - z0
+    let adx = if dx < 0 { -dx } else { dx }
+    let ady = if dy < 0 { -dy } else { dy }
+    let adz = if dz < 0 { -dz } else { dz }
+    let steps = std.num.max(adx, std.num.max(ady, adz))
+    if steps <= 0 {
+        return
+    }
+    let sf = steps.to_f64()
+    loop (i: i32 = 1) {
+        if i > steps { break }
+        let t = i.to_f64() / sf
+        let px = x0 + xb_math.floor_f64(dx.to_f64() * t + 0.5)
+        let py = y0 + xb_math.floor_f64(dy.to_f64() * t + 0.5)
+        let pz = z0 + xb_math.floor_f64(dz.to_f64() * t + 0.5)
+        if ft_tree_set_log(mut r, px, py, pz, log_state, allow_water) {
+            logs.push(xb_math.BlockPos.new(px, py, pz))
+        }
+        continue(i + 1)
+    }
+}
+
+@overflow(wrap)
+priv fn ft_place_trunk(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    trunk: TrunkPlacerDef,
+    tree_height: i32,
+    log_state: u32,
+    below_state: u32,
+    mut rng: xb_rng.WorldgenRandom,
+    mut logs: Vec<xb_math.BlockPos>,
+    mut attachments: Vec<FoliageAttachment>,
+    allow_water: bool,
+) {
+    let ox = origin.x
+    let oy = origin.y
+    let oz = origin.z
+
+    match trunk.kind {
+        .Straight => {
+            ft_tree_set_dirt_if_grass(mut r, ox, oy - 1, oz, below_state)
+            for dy in 0..tree_height.to_u64() {
+                let y = oy + dy.to_i32()
+                if ft_tree_set_log(mut r, ox, y, oz, log_state, allow_water) {
+                    logs.push(xb_math.BlockPos.new(ox, y, oz))
+                }
+            }
+            attachments.push(FoliageAttachment { x: ox, y: oy + tree_height, z: oz, radius_offset: 0, double_trunk: false })
+        },
+        .Forking => {
+            ft_tree_set_dirt_if_grass(mut r, ox, oy - 1, oz, below_state)
+            let dir_idx = rng.next_int_bounded(4)
+            let (fdx, fdz): (i32, i32) = match dir_idx {
+                0 => (1, 0),
+                1 => (-1, 0),
+                2 => (0, 1),
+                _ => (0, -1),
+            }
+            let lean_y = tree_height - rng.next_int_bounded(4) - 1
+            let lean_steps = 3 - rng.next_int_bounded(3)
+            let cx = ox
+            let cz = oz
+            let top_y = oy
+            for dy_u in 0..tree_height.to_u64() {
+                let dy = dy_u.to_i32()
+                if dy >= lean_y && lean_steps > 0 {
+                    cx += fdx
+                    cz += fdz
+                    lean_steps -= 1
+                }
+                let y = oy + dy
+                if ft_tree_set_log(mut r, cx, y, cz, log_state, allow_water) {
+                    logs.push(xb_math.BlockPos.new(cx, y, cz))
+                    top_y = y + 1
+                }
+            }
+            attachments.push(FoliageAttachment { x: cx, y: top_y, z: cz, radius_offset: 1, double_trunk: false })
+            let sec_dir = rng.next_int_bounded(4)
+            if sec_dir != dir_idx {
+                let (sdx, sdz): (i32, i32) = match sec_dir {
+                    0 => (1, 0),
+                    1 => (-1, 0),
+                    2 => (0, 1),
+                    _ => (0, -1),
+                }
+                let bx = ox
+                let bz = oz
+                let start_y = lean_y - rng.next_int_bounded(2) - 1
+                let rem = 1 + rng.next_int_bounded(3)
+                let last_y = oy
+                loop (y_off: i32 = start_y) {
+                    if y_off >= tree_height || rem <= 0 { break }
+                    bx += sdx
+                    bz += sdz
+                    let py = oy + y_off
+                    if ft_tree_set_log(mut r, bx, py, bz, log_state, allow_water) {
+                        logs.push(xb_math.BlockPos.new(bx, py, bz))
+                        last_y = py + 1
+                    }
+                    rem -= 1
+                    continue(y_off + 1)
+                }
+                if last_y > oy {
+                    attachments.push(FoliageAttachment { x: bx, y: last_y, z: bz, radius_offset: 0, double_trunk: false })
+                }
+            }
+        },
+        .Fancy => {
+            ft_tree_set_dirt_if_grass(mut r, ox, oy - 1, oz, below_state)
+            let h = tree_height + 2
+            let trunk_h = xb_math.floor_f64(h.to_f64() * 0.618)
+            for dy in 0..trunk_h.to_u64() {
+                let y = oy + dy.to_i32()
+                if ft_tree_set_log(mut r, ox, y, oz, log_state, allow_water) {
+                    logs.push(xb_math.BlockPos.new(ox, y, oz))
+                }
+            }
+            attachments.push(FoliageAttachment { x: ox, y: oy + trunk_h, z: oz, radius_offset: 0, double_trunk: false })
+            let branch_count = 2 + rng.next_int_bounded(3)
+            for bi in 0..branch_count.to_u64() {
+                let angle = bi.to_f64() * 2.3999632 + rng.next_double() * 0.4
+                let dist = 1.5 + rng.next_double() * 2.0
+                let ex = ox + xb_math.floor_f64(std.f64.cos(angle) * dist + 0.5)
+                let ez = oz + xb_math.floor_f64(std.f64.sin(angle) * dist + 0.5)
+                let ey = oy + trunk_h - 1 + rng.next_int_bounded(3)
+                let sy = oy + std.num.max(1, trunk_h - 2)
+                ft_place_branch_line(mut r, ox, sy, oz, ex, ey, ez, log_state, mut logs, allow_water)
+                attachments.push(FoliageAttachment { x: ex, y: ey, z: ez, radius_offset: 0, double_trunk: false })
+            }
+        },
+        .MegaJungle | .Giant => {
+            ft_tree_set_dirt_if_grass(mut r, ox, oy - 1, oz, below_state)
+            ft_tree_set_dirt_if_grass(mut r, ox + 1, oy - 1, oz, below_state)
+            ft_tree_set_dirt_if_grass(mut r, ox, oy - 1, oz + 1, below_state)
+            ft_tree_set_dirt_if_grass(mut r, ox + 1, oy - 1, oz + 1, below_state)
+            for dy_u in 0..tree_height.to_u64() {
+                let y = oy + dy_u.to_i32()
+                if ft_tree_set_log(mut r, ox, y, oz, log_state, allow_water) { logs.push(xb_math.BlockPos.new(ox, y, oz)) }
+                if ft_tree_set_log(mut r, ox + 1, y, oz, log_state, allow_water) { logs.push(xb_math.BlockPos.new(ox + 1, y, oz)) }
+                if ft_tree_set_log(mut r, ox, y, oz + 1, log_state, allow_water) { logs.push(xb_math.BlockPos.new(ox, y, oz + 1)) }
+                if ft_tree_set_log(mut r, ox + 1, y, oz + 1, log_state, allow_water) { logs.push(xb_math.BlockPos.new(ox + 1, y, oz + 1)) }
+            }
+            if trunk.kind == .MegaJungle {
+                let by = oy + tree_height - 2 - rng.next_int_bounded(4)
+                while by > oy + tree_height / 2 {
+                    let angle = rng.next_float().to_f64() * 6.283185307179586
+                    let bx = ox + xb_math.floor_f64(0.5 + std.f64.cos(angle) * 4.0)
+                    let bz = oz + xb_math.floor_f64(0.5 + std.f64.sin(angle) * 4.0)
+                    ft_place_branch_line(mut r, ox, by, oz, bx, by + 2, bz, log_state, mut logs, allow_water)
+                    attachments.push(FoliageAttachment { x: bx, y: by + 2, z: bz, radius_offset: -2, double_trunk: false })
+                    by -= 2 + rng.next_int_bounded(4)
+                }
+            }
+            attachments.push(FoliageAttachment { x: ox, y: oy + tree_height, z: oz, radius_offset: 0, double_trunk: true })
+        },
+        .DarkOak => {
+            ft_tree_set_dirt_if_grass(mut r, ox, oy - 1, oz, below_state)
+            ft_tree_set_dirt_if_grass(mut r, ox + 1, oy - 1, oz, below_state)
+            ft_tree_set_dirt_if_grass(mut r, ox, oy - 1, oz + 1, below_state)
+            ft_tree_set_dirt_if_grass(mut r, ox + 1, oy - 1, oz + 1, below_state)
+            let dir = rng.next_int_bounded(4)
+            let (ldx, ldz): (i32, i32) = match dir {
+                0 => (1, 0),
+                1 => (-1, 0),
+                2 => (0, 1),
+                _ => (0, -1),
+            }
+            let lean_y = tree_height - rng.next_int_bounded(4)
+            let lean_steps = 2 - rng.next_int_bounded(3)
+            let lx = ox
+            let lz = oz
+            for dy_u in 0..tree_height.to_u64() {
+                let dy = dy_u.to_i32()
+                if dy >= lean_y && lean_steps > 0 {
+                    lx += ldx
+                    lz += ldz
+                    lean_steps -= 1
+                }
+                let y = oy + dy
+                if ft_tree_set_log(mut r, lx, y, lz, log_state, allow_water) { logs.push(xb_math.BlockPos.new(lx, y, lz)) }
+                if ft_tree_set_log(mut r, lx + 1, y, lz, log_state, allow_water) { logs.push(xb_math.BlockPos.new(lx + 1, y, lz)) }
+                if ft_tree_set_log(mut r, lx, y, lz + 1, log_state, allow_water) { logs.push(xb_math.BlockPos.new(lx, y, lz + 1)) }
+                if ft_tree_set_log(mut r, lx + 1, y, lz + 1, log_state, allow_water) { logs.push(xb_math.BlockPos.new(lx + 1, y, lz + 1)) }
+            }
+            attachments.push(FoliageAttachment { x: lx, y: oy + tree_height, z: lz, radius_offset: 0, double_trunk: true })
+        },
+        .Bending => {
+            ft_tree_set_dirt_if_grass(mut r, ox, oy - 1, oz, below_state)
+            let dir = rng.next_int_bounded(4)
+            let (bdx, bdz): (i32, i32) = match dir {
+                0 => (1, 0),
+                1 => (-1, 0),
+                2 => (0, 1),
+                _ => (0, -1),
+            }
+            let cx = ox
+            let cz = oz
+            let bend_at = trunk.extra_int_a
+            for dy_u in 0..tree_height.to_u64() {
+                let dy = dy_u.to_i32()
+                let y = oy + dy
+                if ft_tree_set_log(mut r, cx, y, cz, log_state, allow_water) {
+                    logs.push(xb_math.BlockPos.new(cx, y, cz))
+                }
+                if dy >= bend_at && rng.next_bool() {
+                    cx += bdx
+                    cz += bdz
+                }
+            }
+            attachments.push(FoliageAttachment { x: cx, y: oy + tree_height, z: cz, radius_offset: 0, double_trunk: false })
+        },
+        .UpwardsBranching => {
+            for dy_u in 0..tree_height.to_u64() {
+                let y = oy + dy_u.to_i32()
+                if ft_tree_set_log(mut r, ox, y, oz, log_state, allow_water) {
+                    logs.push(xb_math.BlockPos.new(ox, y, oz))
+                }
+                if dy_u.to_i32() >= 2 && rng.next_float() < trunk.bend_chance {
+                    let bdir = rng.next_int_bounded(4)
+                    let (dx, dz): (i32, i32) = match bdir {
+                        0 => (1, 0),
+                        1 => (-1, 0),
+                        2 => (0, 1),
+                        _ => (0, -1),
+                    }
+                    let bx = ox + dx
+                    let bz = oz + dz
+                    let bh = 1 + rng.next_int_bounded(3)
+                    for step in 0..bh.to_u64() {
+                        let py = y + step.to_i32()
+                        if ft_tree_set_log(mut r, bx, py, bz, log_state, allow_water) {
+                            logs.push(xb_math.BlockPos.new(bx, py, bz))
+                        }
+                    }
+                    attachments.push(FoliageAttachment { x: bx, y: y + bh, z: bz, radius_offset: 0, double_trunk: false })
+                }
+            }
+            attachments.push(FoliageAttachment { x: ox, y: oy + tree_height, z: oz, radius_offset: 0, double_trunk: false })
+        },
+        .Cherry => {
+            ft_tree_set_dirt_if_grass(mut r, ox, oy - 1, oz, below_state)
+            for dy_u in 0..tree_height.to_u64() {
+                let y = oy + dy_u.to_i32()
+                if ft_tree_set_log(mut r, ox, y, oz, log_state, allow_water) {
+                    logs.push(xb_math.BlockPos.new(ox, y, oz))
+                }
+            }
+            let bcount = std.num.max(1, std.num.min(3, trunk.extra_int_b))
+            for bi in 0..bcount.to_u64() {
+                let angle = bi.to_f64() * 2.0943951 + rng.next_double() * 0.5
+                let ex = ox + xb_math.floor_f64(std.f64.cos(angle) * 3.0 + 0.5)
+                let ez = oz + xb_math.floor_f64(std.f64.sin(angle) * 3.0 + 0.5)
+                let ey = oy + tree_height + rng.next_int_bounded(2)
+                ft_place_branch_line(mut r, ox, oy + std.num.max(2, tree_height - 2), oz, ex, ey, ez, log_state, mut logs, allow_water)
+                attachments.push(FoliageAttachment { x: ex, y: ey, z: ez, radius_offset: 0, double_trunk: false })
+            }
+            attachments.push(FoliageAttachment { x: ox, y: oy + tree_height, z: oz, radius_offset: 0, double_trunk: false })
+        },
+        .Poplar => {
+            ft_tree_set_dirt_if_grass(mut r, ox, oy - 1, oz, below_state)
+            let h = std.num.max(6, tree_height)
+            for dy_u in 0..h.to_u64() {
+                let y = oy + dy_u.to_i32()
+                if ft_tree_set_log(mut r, ox, y, oz, log_state, allow_water) {
+                    logs.push(xb_math.BlockPos.new(ox, y, oz))
+                }
+            }
+            attachments.push(FoliageAttachment { x: ox, y: oy + h, z: oz, radius_offset: 0, double_trunk: false })
+        },
+    }
+}
+
+priv fn ft_place_foliage(
+    mut r: Region3x3,
+    att: FoliageAttachment,
+    foliage: FoliagePlacerDef,
+    int_arena: IntProviderArena,
+    leaf_state: u32,
+    mut rng: xb_rng.WorldgenRandom,
+    mut leaves: Vec<xb_math.BlockPos>,
+    mut placed_leaves: Vec<xb_math.BlockPos>,
+    allow_water: bool,
+) {
+    let rad = std.num.max(0, int_arena.sample(foliage.radius_ip, mut rng) + att.radius_offset)
+    let off = int_arena.sample(foliage.offset_ip, mut rng)
+    let top_y = att.y + off
+
+    match foliage.kind {
+        .Blob => {
+            let h = std.num.max(0, foliage.height)
+            loop (yo: i32 = off) {
+                if yo < off - h { break }
+                let row_rad = std.num.max(0, rad - 1 - yo / 2)
+                ft_place_leaves_row_blob(mut r, att.x, att.y + yo, att.z, yo, row_rad, att.double_trunk, leaf_state, mut rng, allow_water, mut placed_leaves)
+                continue(yo - 1)
+            }
+        },
+        .Jungle => {
+            let h = std.num.max(1, foliage.height)
+            loop (dy: i32 = 0) {
+                if dy >= h { break }
+                let row_y = top_y - dy
+                let row_rad = std.num.max(0, rad + if dy == 0 { -1 } else { 0 })
+                let skip_c = dy == 0 || dy == 1
+                ft_place_leaves_row(mut r, att.x, row_y, att.z, row_rad, att.double_trunk, leaf_state, mut rng, foliage.corner_hole_chance, skip_c, allow_water, mut placed_leaves)
+                continue(dy + 1)
+            }
+        },
+        .Spruce => {
+            let layers = std.num.max(3, rad * 2 + 2)
+            let cur_r: i32 = 0
+            loop (dy: i32 = 0) {
+                if dy > layers { break }
+                let row_y = top_y - dy
+                ft_place_leaves_row(mut r, att.x, row_y, att.z, cur_r, att.double_trunk, leaf_state, mut rng, 1.0f32, true, allow_water, mut placed_leaves)
+                if cur_r >= 1 && dy < layers {
+                    cur_r -= 1
+                } else {
+                    cur_r = std.num.min(rad, cur_r + 1)
+                }
+                continue(dy + 1)
+            }
+        },
+        .Pine | .MegaPine => {
+            let ch = std.num.max(2, int_arena.sample(foliage.crown_height_ip, mut rng))
+            let prev_r: i32 = 0
+            loop (dy: i32 = 0) {
+                if dy > ch { break }
+                let row_y = top_y - dy
+                let r_now = if foliage.kind == .MegaPine {
+                    std.num.min(rad, (dy * rad) / std.num.max(1, ch))
+                } else {
+                    if dy == 0 { 0 } else if prev_r >= 1 { prev_r - 1 } else { std.num.min(rad, 2) }
+                }
+                ft_place_leaves_row(mut r, att.x, row_y, att.z, r_now, att.double_trunk, leaf_state, mut rng, 1.0f32, true, allow_water, mut placed_leaves)
+                prev_r = r_now
+                continue(dy + 1)
+            }
+        },
+        .Acacia => {
+            ft_place_leaves_row(mut r, att.x, top_y, att.z, std.num.max(1, rad - 1), att.double_trunk, leaf_state, mut rng, 1.0f32, true, allow_water, mut placed_leaves)
+            ft_place_leaves_row(mut r, att.x, top_y - 1, att.z, std.num.max(2, rad), att.double_trunk, leaf_state, mut rng, 0.5f32, true, allow_water, mut placed_leaves)
+        },
+        .Bush => {
+            ft_place_leaves_row(mut r, att.x, top_y, att.z, std.num.max(1, rad - 1), false, leaf_state, mut rng, 0.5f32, true, allow_water, mut placed_leaves)
+            ft_place_leaves_row(mut r, att.x, top_y - 1, att.z, std.num.max(1, rad), false, leaf_state, mut rng, 0.5f32, true, allow_water, mut placed_leaves)
+        },
+        .Fancy => {
+            // Circular blob rows matching Vanilla FancyFoliagePlacer.
+            let h = std.num.max(0, foliage.height)
+            loop (yo: i32 = off) {
+                if yo < off - h { break }
+                let r_now = rad + if yo != off && yo != off - h { 1 } else { 0 }
+                let row_y = att.y + yo
+                let r2 = (r_now * r_now).to_f32()
+                loop (dx: i32 = -r_now) {
+                    if dx > r_now { break }
+                    let adx = (if dx < 0 { -dx } else { dx }).to_f32() + 0.5f32
+                    loop (dz: i32 = -r_now) {
+                        if dz > r_now { break }
+                        let adz = (if dz < 0 { -dz } else { dz }).to_f32() + 0.5f32
+                        if adx * adx + adz * adz <= r2 {
+                            ft_tree_set_leaf(mut r, att.x + dx, row_y, att.z + dz, leaf_state, allow_water, mut placed_leaves)
+                        }
+                        continue(dz + 1)
+                    }
+                    continue(dx + 1)
+                }
+                continue(yo - 1)
+            }
+        },
+        .DarkOak => {
+            ft_place_leaves_row(mut r, att.x, top_y + 1, att.z, std.num.max(1, rad - 1), true, leaf_state, mut rng, 1.0f32, true, allow_water, mut placed_leaves)
+            ft_place_leaves_row(mut r, att.x, top_y, att.z, std.num.max(2, rad), true, leaf_state, mut rng, 0.7f32, true, allow_water, mut placed_leaves)
+            ft_place_leaves_row(mut r, att.x, top_y - 1, att.z, std.num.max(2, rad + 1), true, leaf_state, mut rng, 1.0f32, true, allow_water, mut placed_leaves)
+        },
+        .RandomSpread => {
+            let attempts = 24 + rad * 10
+            let h = std.num.max(2, foliage.height)
+            for _ in 0..attempts.to_u64() {
+                let dx = rng.next_int_bounded(rad * 2 + 1) - rad
+                let dy = rng.next_int_bounded(h) - h / 2
+                let dz = rng.next_int_bounded(rad * 2 + 1) - rad
+                let lx = att.x + dx
+                let ly = top_y + dy
+                let lz = att.z + dz
+                ft_tree_set_leaf(mut r, lx, ly, lz, leaf_state, allow_water, mut placed_leaves)
+                leaves.push(xb_math.BlockPos.new(lx, ly, lz))
+            }
+        },
+        .Cherry => {
+            let h = std.num.max(3, foliage.height)
+            let cr = std.num.max(2, rad)
+            loop (dy: i32 = 0) {
+                if dy < h {
+                    let row_y = top_y + 1 - dy
+                    let rr = if dy == 0 { std.num.max(1, cr - 2) } else if dy == h - 1 { std.num.max(2, cr - 1) } else { cr }
+                    ft_place_leaves_row(mut r, att.x, row_y, att.z, rr, false, leaf_state, mut rng, foliage.corner_hole_chance, true, allow_water, mut placed_leaves)
+                    continue(dy + 1)
+                }
+                break
+            }
+            // Hanging cherry petals below outer bottom rim.
+            loop (dx: i32 = -cr) {
+                if dx > cr { break }
+                loop (dz: i32 = -cr) {
+                    if dz > cr { break }
+                    if rng.next_float() < foliage.hanging_leaves_chance {
+                        let by = top_y + 1 - h
+                        if r.is_leaf_state(r.get_block(att.x + dx, by + 1, att.z + dz)) {
+                            ft_tree_set_leaf(mut r, att.x + dx, by, att.z + dz, leaf_state, allow_water, mut placed_leaves)
+                        }
+                    }
+                    continue(dz + 1)
+                }
+                continue(dx + 1)
+            }
+        },
+        .Poplar => {
+            let h = std.num.max(5, foliage.height)
+            loop (dy: i32 = 0) {
+                if dy >= h { break }
+                let row_y = top_y - dy
+                let rr = if dy == 0 || dy == h - 1 { 1 } else { std.num.max(1, rad) }
+                ft_place_leaves_row(mut r, att.x, row_y, att.z, rr, false, leaf_state, mut rng, 0.7f32, true, allow_water, mut placed_leaves)
+                continue(dy + 1)
+            }
+        },
+    }
+    leaves.push(xb_math.BlockPos.new(att.x, top_y, att.z))
+}
+
+/// Vanilla `TreeFeature.updateLeaves`: computes exact 6-neighbor `distance=1..=6`
+/// from `logs` into `placed_leaves` so generated forest canopies do not spawn with
+/// `distance=7, persistent=false` and trigger random-tick leaf-decay floods.
+priv fn ft_update_tree_leaves(
+    mut r: Region3x3,
+    logs: [xb_math.BlockPos],
+    placed_leaves: [xb_math.BlockPos],
+) {
+    if r.resolver.registry.is_none() || logs.is_empty() || placed_leaves.is_empty() {
+        return
+    }
+    let min_x = logs[0].x
+    let max_x = logs[0].x
+    let min_y = logs[0].y
+    let max_y = logs[0].y
+    let min_z = logs[0].z
+    let max_z = logs[0].z
+    for i in 1..logs.len() {
+        let p = logs[i]
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        if p.z < min_z { min_z = p.z }
+        if p.z > max_z { max_z = p.z }
+    }
+    for i in 0..placed_leaves.len() {
+        let p = placed_leaves[i]
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        if p.z < min_z { min_z = p.z }
+        if p.z > max_z { max_z = p.z }
+    }
+    let sx = (max_x - min_x + 1).to_u64()
+    let sy = (max_y - min_y + 1).to_u64()
+    let sz = (max_z - min_z + 1).to_u64()
+    let vol = sx * sy * sz
+    if vol == 0u64 || vol > 32768u64 {
+        return
+    }
+    let dist_grid: Vec<u8> = Vec.filled(vol, 255u8)
+    let cur_layer: Vec<xb_math.BlockPos> = Vec.with_capacity(logs.len() + 16u64)
+    let next_layer: Vec<xb_math.BlockPos> = Vec.with_capacity(placed_leaves.len())
+    for i in 0..placed_leaves.len() {
+        let p = placed_leaves[i]
+        let idx = ((p.y - min_y).to_u64() * sz + (p.z - min_z).to_u64()) * sx + (p.x - min_x).to_u64()
+        dist_grid[idx] = 7u8
+    }
+    for i in 0..logs.len() {
+        let p = logs[i]
+        let idx = ((p.y - min_y).to_u64() * sz + (p.z - min_z).to_u64()) * sx + (p.x - min_x).to_u64()
+        if dist_grid[idx] != 0u8 {
+            dist_grid[idx] = 0u8
+            cur_layer.push(p)
+        }
+    }
+    let dxs: [i32] = [1, -1, 0, 0, 0, 0]
+    let dys: [i32] = [0, 0, 1, -1, 0, 0]
+    let dzs: [i32] = [0, 0, 0, 0, 1, -1]
+    for d in 1..=6 {
+        next_layer.clear()
+        for ci in 0..cur_layer.len() {
+            let p = cur_layer[ci]
+            for dir in 0..6u64 {
+                let nx = p.x + dxs[dir]
+                let ny = p.y + dys[dir]
+                let nz = p.z + dzs[dir]
+                if nx < min_x || nx > max_x || ny < min_y || ny > max_y || nz < min_z || nz > max_z {
+                    continue
+                }
+                let nidx = ((ny - min_y).to_u64() * sz + (nz - min_z).to_u64()) * sx + (nx - min_x).to_u64()
+                if dist_grid[nidx] == 7u8 {
+                    dist_grid[nidx] = d.to_u8()
+                    let st = r.get_block(nx, ny, nz)
+                    let updated = r.resolver.leaf_with_distance(st, d.to_i32())
+                    if updated != st {
+                        let _ = r.set_block(nx, ny, nz, updated)
+                    }
+                    next_layer.push(xb_math.BlockPos.new(nx, ny, nz))
+                }
+            }
+        }
+        if next_layer.is_empty() {
+            break
+        }
+        cur_layer.clear()
+        for ni in 0..next_layer.len() {
+            cur_layer.push(next_layer[ni])
+        }
+    }
+}
+
+priv fn ft_place_mangrove_roots(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    root_state: u32,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let ox = origin.x
+    let oy = origin.y
+    let oz = origin.z
+    let root_count = 4 + rng.next_int_bounded(3)
+    for ri in 0..root_count.to_u64() {
+        let angle = ri.to_f64() * (6.283185307179586 / root_count.to_f64()) + rng.next_double() * 0.4
+        let dist = 1 + rng.next_int_bounded(3)
+        let rx = ox
+        let rz = oz
+        let ry = oy + 1
+        for step in 1..=dist.to_u64() {
+            rx = ox + xb_math.floor_f64(std.f64.cos(angle) * step.to_f64() + 0.5)
+            rz = oz + xb_math.floor_f64(std.f64.sin(angle) * step.to_f64() + 0.5)
+            let _ = r.set_block(rx, ry, rz, root_state)
+        }
+        for _ in 0..5 {
+            ry -= 1
+            if ry <= r.min_y + 1 || r.is_solid_state(r.get_block(rx, ry, rz)) {
+                break
+            }
+            let _ = r.set_block(rx, ry, rz, root_state)
+        }
+    }
+}
+
+priv fn ft_apply_tree_decorators(
+    mut r: Region3x3,
+    decorators: [TreeDecoratorDef],
+    state_arena: StateProviderArena,
+    logs: [xb_math.BlockPos],
+    leaves: [xb_math.BlockPos],
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    for di in 0..decorators.len() {
+        let dec = decorators[di]
+        match dec.kind {
+            .LeaveVine => {
+                for li in 0..leaves.len() {
+                    if rng.next_float() < dec.probability {
+                        let p = leaves[li]
+                        let vx = p.x + (rng.next_int_bounded(3) - 1)
+                        let vz = p.z + (rng.next_int_bounded(3) - 1)
+                        let vy = p.y - 1
+                        let len = 1 + rng.next_int_bounded(4)
+                        for s in 0..len.to_u64() {
+                            if r.is_air(vx, vy - s.to_i32(), vz) {
+                                let _ = r.set_block(vx, vy - s.to_i32(), vz, r.resolver.vine)
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                }
+            },
+            .TrunkVine => {
+                for li in 0..logs.len() {
+                    if rng.next_float() < dec.probability {
+                        let p = logs[li]
+                        if r.is_air(p.x + 1, p.y, p.z) {
+                            let _ = r.set_block(p.x + 1, p.y, p.z, r.resolver.vine)
+                        } else if r.is_air(p.x - 1, p.y, p.z) {
+                            let _ = r.set_block(p.x - 1, p.y, p.z, r.resolver.vine)
+                        }
+                    }
+                }
+            },
+            .AlterGround => {
+                if logs.len() > 0 {
+                    let base = logs[0]
+                    loop (dz: i32 = -2) {
+                        if dz > 2 { break }
+                        loop (dx: i32 = -2) {
+                            if dx > 2 { break }
+                            if dx * dx + dz * dz <= 5 {
+                                let gx = base.x + dx
+                                let gz = base.z + dz
+                                let gy = base.y - 1
+                                let st = r.get_block(gx, gy, gz)
+                                if st == r.resolver.blocks.grass_block || st == r.resolver.blocks.dirt {
+                                    let ns = state_arena.get_state(dec.provider_idx, mut rng, gx, gy, gz)
+                                    let _ = r.set_block(gx, gy, gz, ns)
+                                }
+                            }
+                            continue(dx + 1)
+                        }
+                        continue(dz + 1)
+                    }
+                }
+            },
+            .AttachedToLeaves | .PaleMoss => {
+                for li in 0..leaves.len() {
+                    if rng.next_float() < dec.probability {
+                        let p = leaves[li]
+                        if r.is_air(p.x, p.y - 1, p.z) {
+                            let ns = state_arena.get_state(dec.provider_idx, mut rng, p.x, p.y - 1, p.z)
+                            if ns != r.resolver.blocks.air {
+                                let _ = r.set_block(p.x, p.y - 1, p.z, ns)
+                            }
+                        }
+                    }
+                }
+            },
+            .PlaceOnGround => {
+                if logs.len() > 0 {
+                    let base = logs[0]
+                    for _ in 0..4 {
+                        let gx = base.x + rng.next_int_bounded(5) - 2
+                        let gz = base.z + rng.next_int_bounded(5) - 2
+                        let gy = base.y
+                        if r.is_air(gx, gy, gz) && r.is_solid_state(r.get_block(gx, gy - 1, gz)) {
+                            let ns = state_arena.get_state(dec.provider_idx, mut rng, gx, gy, gz)
+                            if ns != r.resolver.blocks.air {
+                                let _ = r.set_block(gx, gy, gz, ns)
+                            }
+                        }
+                    }
+                }
+            },
+            .AttachedToLogs | .ShelfMushroom => {
+                for li in 0..logs.len() {
+                    if rng.next_float() < dec.probability {
+                        let p = logs[li]
+                        if r.is_air(p.x, p.y + 1, p.z) {
+                            let ns = state_arena.get_state(dec.provider_idx, mut rng, p.x, p.y + 1, p.z)
+                            if ns != r.resolver.blocks.air {
+                                let _ = r.set_block(p.x, p.y + 1, p.z, ns)
+                            }
+                        }
+                    }
+                }
+            },
+            .Beehive => {
+                if logs.len() > 2 && rng.next_float() < dec.probability {
+                    let p = logs[1]
+                    if r.is_air(p.x, p.y, p.z + 1) {
+                        let hive = r.resolver.bee_nest
+                        let _ = r.set_block(p.x, p.y, p.z + 1, hive)
+                    }
+                }
+            },
+            .Cocoa => {
+                if logs.len() > 2 && rng.next_float() < dec.probability {
+                    let p = logs[2]
+                    if r.is_air(p.x + 1, p.y, p.z) {
+                        let cocoa = r.resolver.cocoa
+                        let _ = r.set_block(p.x + 1, p.y, p.z, cocoa)
+                    }
+                }
+            },
+            .CreakingHeart => {
+                if logs.len() > 2 && rng.next_float() < dec.probability {
+                    let p = logs[2]
+                    let heart = r.resolver.creaking_heart
+                    let _ = r.set_block(p.x, p.y, p.z, heart)
+                }
+            },
+        }
+    }
+}
+
+priv fn ft_check_tree_clearance(
+    r: Region3x3,
+    origin: xb_math.BlockPos,
+    trunk: TrunkPlacerDef,
+    tree_height: i32,
+    allow_water: bool,
+) -> bool {
+    let check_h = std.num.max(3, tree_height)
+    if origin.y + check_h + 2 >= r.max_y {
+        return false
+    }
+    let is_double = trunk.kind == .MegaJungle || trunk.kind == .Giant || trunk.kind == .DarkOak
+    let extra: i32 = if is_double { 1 } else { 0 }
+    loop (dy: i32 = 0) {
+        if dy > check_h + 1 { break true }
+        let wy = origin.y + dy
+        // TwoLayersFeatureSize(limit=1, lower_size=0, upper_size=1):
+        // check trunk footprint at base, 1-block halo above base.
+        let halo: i32 = if dy == 0 { 0 } else { 1 }
+        loop (dx: i32 = -halo) {
+            if dx > halo + extra { break }
+            loop (dz: i32 = -halo) {
+                if dz > halo + extra { break }
+                let st = r.get_block(origin.x + dx, wy, origin.z + dz)
+                let ok = if allow_water { r.is_tree_replaceable_state(st) } else { r.is_valid_tree_pos(st) }
+                if !ok {
+                    return false
+                }
+                continue(dz + 1)
+            }
+            continue(dx + 1)
+        }
+        continue(dy + 1)
+    }
+}
+
+/// Places a complete MC 26.4.1 Vanilla tree into `r` at `origin`.
+pub fn place_tree_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: TreeConfigDef,
+    int_arena: IntProviderArena,
+    state_arena: StateProviderArena,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if origin.y <= r.min_y + 1 || origin.y >= r.max_y - 12 {
+        return false
+    }
+    let ground = r.get_block(origin.x, origin.y - 1, origin.z)
+    if ground != r.resolver.blocks.grass_block
+        && ground != r.resolver.blocks.dirt
+        && ground != r.resolver.podzol
+        && ground != r.resolver.coarse_dirt
+        && ground != r.resolver.mycelium
+        && ground != r.resolver.mud
+        && ground != r.resolver.moss_block
+        && ground != r.resolver.rooted_dirt {
+        return false
+    }
+    let rand_a = if config.trunk.height_rand_a > 0 { rng.next_int_bounded(config.trunk.height_rand_a + 1) } else { 0 }
+    let rand_b = if config.trunk.height_rand_b > 0 { rng.next_int_bounded(config.trunk.height_rand_b + 1) } else { 0 }
+    let tree_height = config.trunk.base_height + rand_a + rand_b
+    let allow_water = config.has_root_placer
+    if !ft_check_tree_clearance(r, origin, config.trunk, tree_height, allow_water) {
+        return false
+    }
+    let log_state = state_arena.get_state(config.trunk_provider_idx, mut rng, origin.x, origin.y, origin.z)
+    let leaf_state = state_arena.get_state(config.foliage_provider_idx, mut rng, origin.x, origin.y, origin.z)
+    let below_state = state_arena.get_state(config.below_trunk_provider_idx, mut rng, origin.x, origin.y - 1, origin.z)
+    if config.has_root_placer {
+        let root_state = state_arena.get_state(config.root_provider_idx, mut rng, origin.x, origin.y, origin.z)
+        ft_place_mangrove_roots(mut r, origin, root_state, mut rng)
+    }
+    let logs: Vec<xb_math.BlockPos> = Vec.with_capacity(16)
+    let leaves: Vec<xb_math.BlockPos> = Vec.with_capacity(16)
+    let placed_leaves: Vec<xb_math.BlockPos> = Vec.with_capacity(64)
+    let attachments: Vec<FoliageAttachment> = Vec.with_capacity(4)
+    ft_place_trunk(mut r, origin, config.trunk, tree_height, log_state, below_state, mut rng, mut logs, mut attachments, allow_water)
+    if logs.is_empty() {
+        return false
+    }
+    for ai in 0..attachments.len() {
+        ft_place_foliage(mut r, attachments[ai], config.foliage, int_arena, leaf_state, mut rng, mut leaves, mut placed_leaves, allow_water)
+    }
+    ft_apply_tree_decorators(mut r, config.decorators, state_arena, logs, leaves, mut rng)
+    ft_update_tree_leaves(mut r, logs, placed_leaves)
+    true
+}
+
+/// Places a MC 26.4.1 `fallen_tree` (stump + horizontal log on solid ground).
+pub fn place_fallen_tree_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    trunk_provider_idx: u32,
+    log_length_ip: u32,
+    int_arena: IntProviderArena,
+    state_arena: StateProviderArena,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let below = r.get_block(origin.x, origin.y - 1, origin.z)
+    if !r.is_solid_state(below) || !r.is_replaceable_state(r.get_block(origin.x, origin.y, origin.z)) {
+        return false
+    }
+    let log_state = state_arena.get_state(trunk_provider_idx, mut rng, origin.x, origin.y, origin.z)
+    let _ = r.set_block(origin.x, origin.y, origin.z, log_state)
+    let dir = rng.next_int_bounded(4)
+    let (dx, dz): (i32, i32) = match dir {
+        0 => (1, 0),
+        1 => (-1, 0),
+        2 => (0, 1),
+        _ => (0, -1),
+    }
+    let len = xb_math.clamp_i32(int_arena.sample(log_length_ip, mut rng), 3, 9)
+    let start_x = origin.x + dx * 2
+    let start_z = origin.z + dz * 2
+    for i in 0..len.to_u64() {
+        let px = start_x + dx * i.to_i32()
+        let pz = start_z + dz * i.to_i32()
+        if r.is_replaceable_state(r.get_block(px, origin.y, pz))
+            && r.is_solid_state(r.get_block(px, origin.y - 1, pz)) {
+            let _ = r.set_block(px, origin.y, pz, log_state)
+        } else {
+            break
+        }
+    }
+    true
+}

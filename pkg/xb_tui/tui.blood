@@ -1,0 +1,442 @@
+/// Pure string/frame TUI and headless status renderer for XBeichen (血染北辰).
+///
+/// Zero host capabilities (`caps: []`) — emits plain or ANSI-colored Unicode
+/// frames with zero TTY lockup risk.
+namespace xb_tui
+
+pub const DEFAULT_LOG_CAP: u64 = 64
+pub const MIN_DASHBOARD_WIDTH: u64 = 24
+pub const MAX_DASHBOARD_WIDTH: u64 = 200
+priv const MAX_VISIBLE_LOGS: u64 = 8
+
+@derive(Show)
+pub struct ServerMetricsSnapshot {
+    pub tick: u64,
+    pub tps: f64,
+    pub mspt_last_ms: f64,
+    pub mspt_p99_ms: f64,
+    pub players_online: u64,
+    pub chunks_loaded: u64,
+    pub rx_packets_sec: u64,
+    pub tx_packets_sec: u64,
+    pub uptime_secs: u64,
+}
+
+pub fn ServerMetricsSnapshot.empty() -> ServerMetricsSnapshot {
+    ServerMetricsSnapshot {
+        tick: 0,
+        tps: 20.0,
+        mspt_last_ms: 0.0,
+        mspt_p99_ms: 0.0,
+        players_online: 0,
+        chunks_loaded: 0,
+        rx_packets_sec: 0,
+        tx_packets_sec: 0,
+        uptime_secs: 0,
+    }
+}
+
+/// Bounded fixed-capacity ring buffer of recent server log lines.
+pub struct LogRing {
+    priv lines: Vec<str>,
+    priv cap: u64,
+    priv head: u64,
+    priv count: u64,
+    priv total: u64,
+}
+
+pub fn LogRing.new() -> LogRing {
+    LogRing.with_capacity(DEFAULT_LOG_CAP)
+}
+
+pub fn LogRing.with_capacity(cap: u64) -> LogRing {
+    let lines: Vec<str> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        lines.push("")
+    }
+    LogRing {
+        lines: move lines,
+        cap: cap,
+        head: 0,
+        count: 0,
+        total: 0,
+    }
+}
+
+pub fn LogRing.push(mut r: LogRing, line: str) {
+    if r.cap == 0 {
+        return
+    }
+    if r.count < r.cap {
+        let idx = (r.head + r.count) % r.cap
+        r.lines[idx] = line.clone()
+        r.count += 1
+    } else {
+        r.lines[r.head] = line.clone()
+        r.head = (r.head + 1) % r.cap
+    }
+    r.total += 1
+}
+
+pub fn LogRing.len(r: LogRing) -> u64 {
+    r.count
+}
+
+pub fn LogRing.total_pushed(r: LogRing) -> u64 {
+    r.total
+}
+
+pub fn LogRing.capacity(r: LogRing) -> u64 {
+    r.cap
+}
+
+pub fn LogRing.is_empty(r: LogRing) -> bool {
+    r.count == 0
+}
+
+/// Returns the `index`-th oldest log line (`0` = oldest, `len() - 1` = newest).
+pub fn LogRing.get(r: LogRing, index: u64) -> Option<str> {
+    if index >= r.count || r.cap == 0 {
+        return .None
+    }
+    let slot = (r.head + index) % r.cap
+    .Some(r.lines[slot].clone())
+}
+
+pub fn LogRing.clear(mut r: LogRing) {
+    for i in 0..r.cap {
+        r.lines[i] = ""
+    }
+    r.head = 0
+    r.count = 0
+}
+
+priv fn sanitize_nonneg(val: f64) -> f64 {
+    if val != val || val < 0.0 {
+        0.0
+    } else if val > 99999.99 {
+        99999.99
+    } else {
+        val
+    }
+}
+
+priv fn push_f64_1(mut b: std.text.Builder, raw: f64) {
+    let v = sanitize_nonneg(raw)
+    let scaled = (v * 10.0 + 0.5).to_u64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    b.push_u64(whole)
+    b.push_byte('.')
+    b.push_u64(frac)
+}
+
+priv fn push_f64_2(mut b: std.text.Builder, raw: f64) {
+    let v = sanitize_nonneg(raw)
+    let scaled = (v * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    b.push_u64(whole)
+    b.push_byte('.')
+    if frac < 10 {
+        b.push_byte('0')
+    }
+    b.push_u64(frac)
+}
+
+priv fn push_two_digits(mut b: std.text.Builder, v: u64) {
+    if v < 10 {
+        b.push_byte('0')
+    }
+    b.push_u64(v)
+}
+
+priv fn push_uptime(mut b: std.text.Builder, total_secs: u64) {
+    let days = total_secs / 86400
+    let rem_d = total_secs % 86400
+    let hours = rem_d / 3600
+    let rem_h = rem_d % 3600
+    let mins = rem_h / 60
+    let secs = rem_h % 60
+    if days > 0 {
+        b.push_u64(days)
+        b.push_byte('d')
+        push_two_digits(mut b, hours)
+        b.push_byte('h')
+        push_two_digits(mut b, mins)
+        b.push_byte('m')
+        push_two_digits(mut b, secs)
+        b.push_byte('s')
+    } else if hours > 0 {
+        b.push_u64(hours)
+        b.push_byte('h')
+        push_two_digits(mut b, mins)
+        b.push_byte('m')
+        push_two_digits(mut b, secs)
+        b.push_byte('s')
+    } else if mins > 0 {
+        push_two_digits(mut b, mins)
+        b.push_byte('m')
+        push_two_digits(mut b, secs)
+        b.push_byte('s')
+    } else {
+        b.push_u64(secs)
+        b.push_byte('s')
+    }
+}
+
+/// Terminal cell width for a single Unicode scalar (CJK wide = 2, control = 0, else 1).
+priv fn scalar_width(cp: u32) -> u64 {
+    if cp < 32u32 || (cp >= 127u32 && cp < 160u32) {
+        0
+    } else if (cp >= 0x1100u32 && cp <= 0x115Fu32)
+        || (cp >= 0x2E80u32 && cp <= 0x303Eu32)
+        || (cp >= 0x3040u32 && cp <= 0x33FFu32)
+        || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+        || (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+        || (cp >= 0xA000u32 && cp <= 0xA4CFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFE10u32 && cp <= 0xFE19u32)
+        || (cp >= 0xFE30u32 && cp <= 0xFE6Fu32)
+        || (cp >= 0xFF01u32 && cp <= 0xFF60u32)
+        || (cp >= 0xFFE0u32 && cp <= 0xFFE6u32)
+        || (cp >= 0x20000u32 && cp <= 0x2FFFDu32)
+    {
+        2
+    } else {
+        1
+    }
+}
+
+priv fn display_width(s: str) -> u64 {
+    let total = s.len()
+    loop (at: u64 = 0, cols: u64 = 0) {
+        if at >= total {
+            break cols
+        }
+        let b = s.byte(at)
+        if b == 27u8 && at + 1 < total && s.byte(at + 1) == '[' {
+            // Skip CSI escape sequence (e.g. `\x1b[32m`).
+            let next_at = loop (j: u64 = at + 2) {
+                if j >= total {
+                    break total
+                }
+                let ch = s.byte(j)
+                if ch >= 64u8 && ch <= 126u8 {
+                    break j + 1
+                }
+                continue(j + 1)
+            }
+            continue(next_at, cols)
+        }
+        let dec = std.text.decode_char(s, at)
+        continue(at + dec.len, cols + scalar_width(dec.c))
+    }
+}
+
+priv fn push_repeat(mut b: std.text.Builder, s: str, count: u64) {
+    for _ in 0..count {
+        b.push_str(s)
+    }
+}
+
+/// Appends `s` fitted to at most `max_cols` visible terminal columns,
+/// stripping ASCII control bytes (`< 32`, `127`) and truncating cleanly with
+/// `…` on overflow. Returns the number of columns written.
+priv fn push_fitted(mut b: std.text.Builder, s: str, max_cols: u64) -> u64 {
+    if max_cols == 0 {
+        return 0
+    }
+    let total = s.len()
+    let full_w = display_width(s)
+    let limit = if full_w > max_cols { max_cols - 1 } else { max_cols }
+    let written = loop (at: u64 = 0, cols: u64 = 0) {
+        if at >= total {
+            break cols
+        }
+        let dec = std.text.decode_char(s, at)
+        let cw = scalar_width(dec.c)
+        if cw == 0 {
+            continue(at + dec.len, cols)
+        }
+        if cols + cw > limit {
+            break cols
+        }
+        b.push_str_range(s, at, dec.len)
+        continue(at + dec.len, cols + cw)
+    }
+    if full_w > max_cols {
+        b.push_str("…")
+        written + 1
+    } else {
+        written
+    }
+}
+
+priv fn push_box_row(mut b: std.text.Builder, inner: u64, text: str, ansi: bool, sgr: str) {
+    b.push_str("│ ")
+    let usable = if inner >= 2 { inner - 2 } else { 0 }
+    if ansi && sgr.len() > 0 {
+        b.push_str(sgr)
+    }
+    let used = push_fitted(mut b, text, usable)
+    if ansi && sgr.len() > 0 {
+        b.push_str("\u{1b}[0m")
+    }
+    if usable > used {
+        push_repeat(mut b, " ", usable - used)
+    }
+    b.push_str(" │\n")
+}
+
+priv fn push_rule(mut b: std.text.Builder, left: str, right: str, inner: u64) {
+    b.push_str(left)
+    push_repeat(mut b, "─", inner)
+    b.push_str(right)
+    b.push_byte('\n')
+}
+
+priv fn tps_sgr(tps: f64) -> str {
+    let v = sanitize_nonneg(tps)
+    if v >= 18.0 {
+        "\u{1b}[32m"
+    } else if v >= 14.0 {
+        "\u{1b}[33m"
+    } else {
+        "\u{1b}[31m"
+    }
+}
+
+priv fn mspt_sgr(mspt: f64) -> str {
+    let v = sanitize_nonneg(mspt)
+    if v <= 35.0 {
+        "\u{1b}[32m"
+    } else if v <= 50.0 {
+        "\u{1b}[33m"
+    } else {
+        "\u{1b}[31m"
+    }
+}
+
+/// Renders a compact single-line status summary suitable for headless logs.
+pub fn render_status_line(snap: ServerMetricsSnapshot) -> str {
+    let b = std.text.Builder.with_capacity(128)
+    b.push_str("tick=")
+    b.push_u64(snap.tick)
+    b.push_str(" tps=")
+    push_f64_1(mut b, snap.tps)
+    b.push_str(" mspt=")
+    push_f64_2(mut b, snap.mspt_last_ms)
+    b.push_byte('/')
+    push_f64_2(mut b, snap.mspt_p99_ms)
+    b.push_str("ms players=")
+    b.push_u64(snap.players_online)
+    b.push_str(" chunks=")
+    b.push_u64(snap.chunks_loaded)
+    b.push_str(" rx=")
+    b.push_u64(snap.rx_packets_sec)
+    b.push_str("/s tx=")
+    b.push_u64(snap.tx_packets_sec)
+    b.push_str("/s up=")
+    push_uptime(mut b, snap.uptime_secs)
+    b.finish()
+}
+
+/// Renders a Unicode box-drawing status dashboard frame.
+///
+/// `width` is safely clamped to `[MIN_DASHBOARD_WIDTH, MAX_DASHBOARD_WIDTH]`.
+/// Set `ansi: true` for interactive terminals or `ansi: false` for plain text.
+pub fn render_dashboard(snap: ServerMetricsSnapshot, logs: LogRing, width: u64, ansi: bool) -> str {
+    let w = if width < MIN_DASHBOARD_WIDTH {
+        MIN_DASHBOARD_WIDTH
+    } else if width > MAX_DASHBOARD_WIDTH {
+        MAX_DASHBOARD_WIDTH
+    } else {
+        width
+    }
+    let inner = w - 2
+    let b = std.text.Builder.with_capacity(w * 18)
+
+    push_rule(mut b, "╭", "╮", inner)
+
+    // Header
+    let hdr = std.text.Builder.with_capacity(inner)
+    hdr.push_str("XBeichen (血染北辰)  ·  MC 26.4  ·  up ")
+    push_uptime(mut hdr, snap.uptime_secs)
+    push_box_row(mut b, inner, hdr.finish(), ansi, "\u{1b}[1;36m")
+
+    push_rule(mut b, "├", "┤", inner)
+
+    // TPS bar row
+    let tps_val = sanitize_nonneg(snap.tps)
+    let clamped_tps = if tps_val > 20.0 { 20.0 } else { tps_val }
+    let bar_width: u64 = if inner >= 56 { 20 } else if inner >= 36 { 12 } else { 0 }
+    let tps_row = std.text.Builder.with_capacity(inner)
+    tps_row.push_str("TPS: ")
+    push_f64_1(mut tps_row, tps_val)
+    tps_row.push_str("/20.0")
+    if bar_width > 0 {
+        let filled_u64 = ((clamped_tps / 20.0) * bar_width.to_f64() + 0.5).to_u64()
+        let filled = if filled_u64 > bar_width { bar_width } else { filled_u64 }
+        tps_row.push_str(" [")
+        push_repeat(mut tps_row, "█", filled)
+        push_repeat(mut tps_row, "░", bar_width - filled)
+        tps_row.push_byte(']')
+    }
+    if inner >= 46 {
+        tps_row.push_str("  tick #")
+        tps_row.push_u64(snap.tick)
+    }
+    push_box_row(mut b, inner, tps_row.finish(), ansi, tps_sgr(snap.tps))
+
+    // MSPT row
+    let mspt_row = std.text.Builder.with_capacity(inner)
+    mspt_row.push_str("MSPT: ")
+    push_f64_2(mut mspt_row, snap.mspt_last_ms)
+    mspt_row.push_str("ms  p99 ")
+    push_f64_2(mut mspt_row, snap.mspt_p99_ms)
+    mspt_row.push_str("ms")
+    if inner >= 48 {
+        mspt_row.push_str("  (budget 50.0ms)")
+    }
+    push_box_row(mut b, inner, mspt_row.finish(), ansi, mspt_sgr(snap.mspt_last_ms))
+
+    // Counters row
+    let cnt_row = std.text.Builder.with_capacity(inner)
+    cnt_row.push_str("Players: ")
+    cnt_row.push_u64(snap.players_online)
+    cnt_row.push_str("  Chunks: ")
+    cnt_row.push_u64(snap.chunks_loaded)
+    cnt_row.push_str("  Net: ↓")
+    cnt_row.push_u64(snap.rx_packets_sec)
+    cnt_row.push_str("/s ↑")
+    cnt_row.push_u64(snap.tx_packets_sec)
+    cnt_row.push_str("/s")
+    push_box_row(mut b, inner, cnt_row.finish(), ansi, "")
+
+    push_rule(mut b, "├", "┤", inner)
+
+    // Logs section
+    let log_hdr = std.text.Builder.with_capacity(32)
+    log_hdr.push_str("Logs (")
+    log_hdr.push_u64(logs.len())
+    log_hdr.push_byte('/')
+    log_hdr.push_u64(logs.capacity())
+    log_hdr.push_byte(')')
+    push_box_row(mut b, inner, log_hdr.finish(), ansi, "\u{1b}[2m")
+
+    if logs.is_empty() {
+        push_box_row(mut b, inner, "(no recent logs)", ansi, "\u{1b}[2m")
+    } else {
+        let total_logs = logs.len()
+        let start = if total_logs > MAX_VISIBLE_LOGS { total_logs - MAX_VISIBLE_LOGS } else { 0 }
+        for i in start..total_logs {
+            let line = logs.get(i) ?? ""
+            push_box_row(mut b, inner, line, ansi, "")
+        }
+    }
+
+    push_rule(mut b, "╰", "╯", inner)
+    b.finish()
+}

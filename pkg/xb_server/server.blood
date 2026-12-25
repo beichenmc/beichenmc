@@ -1,0 +1,1711 @@
+/// Pure effect-driven Minecraft: Java Edition 26.4 (protocol 778) backend server engine.
+/// Runs identically over live epoll/kqueue TCP (`NetTransport.Live`) and deterministic
+/// simulation (`NetTransport.Loopback`).
+namespace xb_server
+
+pub const VERSION_NAME: str = "26.4"
+pub const DEFAULT_PLAYER_ENTITY_TYPE_ID: i32 = 161
+pub const DEFAULT_BEDROCK_STATE_ID: u32 = 1u32
+pub const DEFAULT_STONE_STATE_ID: u32 = 2u32
+pub const DEFAULT_DIRT_STATE_ID: u32 = 10u32
+pub const DEFAULT_GRASS_STATE_ID: u32 = 9u32
+pub const DEFAULT_TORCH_STATE_ID: u32 = 50u32
+pub const DEFAULT_GLOWSTONE_STATE_ID: u32 = 89u32
+pub const UNLOAD_GRACE_TICKS: u64 = 20u64
+pub const KEEPALIVE_INTERVAL_TICKS: u64 = 300u64
+pub const KEEPALIVE_TIMEOUT_TICKS: u64 = 600u64
+priv const GAME_EVENT_START_WAITING_FOR_CHUNKS: u8 = 13u8
+priv const MSPT_RING_CAP: u64 = 64u64
+priv const CHUNK_BATCH_INITIAL_UNACKED: u32 = 1u32
+priv const CHUNK_BATCH_MAX_UNACKED_PIPELINE: u32 = 10u32
+priv const CHUNK_PRE_ACK_MOVE_GRACE_BATCHES: u32 = 4u32
+priv const CHUNK_ACK_STALL_TICKS: u32 = 200u32
+priv const CHUNK_CACHE_MAX_ENTRIES: u64 = 32u64
+
+/// Per-connection `ChunkBatchFinished` / `PLAY_SB_CHUNK_BATCH_RECEIVED` pacing state.
+/// Mirrors `PlayerChunkSender`: starts at a 1-batch handshake window, widens to 10
+/// outstanding batches on the first valid ACK, recovers after `CHUNK_ACK_STALL_TICKS`
+/// consecutive gated ticks with pending chunks, and bounds fractional `batch_quota`
+/// credit using the streamer's `[MIN_CHUNKS_PER_TICK, MAX_CHUNKS_PER_TICK]` range.
+@derive(Copy)
+priv struct ChunkBatchPacing {
+    unacked_batches: u32,
+    max_unacked_batches: u32,
+    unacked_stall_ticks: u32,
+    batch_quota: f32,
+    last_accrued_tick: u64,
+    has_accrued: bool,
+    last_stall_tick: u64,
+    has_stall_tick: bool,
+    has_acked: bool,
+    last_dim: u8,
+    /// Never let requests from other viewers indefinitely bypass our nearest column.
+    shared_bypasses: u8 = 0u8,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConnPhase {
+    Handshake
+    Status
+    LoginAwaitHello
+    LoginAwaitVelocity
+    LoginAwaitAck
+    Configuration
+    Play
+}
+
+pub struct Session {
+    pub conn_id: xb_net.ConnId,
+    pub peer: str,
+    pub phase: ConnPhase,
+    pub protocol_version: i32,
+    pub server_addr: str,
+    pub velocity_msg_id: i32,
+    pub uuid: xb_proto.Uuid,
+    pub name: str,
+    pub properties: Vec<xb_proto.ProfileProperty>,
+    pub forwarded_addr: str,
+    pub client_has_core_pack: bool,
+    pub config_sent_finish: bool,
+    pub pending_compression_threshold: i32,
+    pub compression_enabled: bool,
+    pub entity_id: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+    pub loaded: bool,
+    pub pending_keepalive_id: Option<i64>,
+    pub pending_keepalive_tick: u64,
+    pub last_keepalive_sent_tick: u64,
+    pub entity_handle: Option<xb_entity.EntityHandle>,
+    pub vitals: xb_player.PlayerVitals,
+    pub inventory: xb_menu.PlayerInventory,
+    pub hurt_invuln_ticks: u8,
+    pub last_hurt_raw: f32,
+    pub ticks_since_attack: u32,
+    pub shield_blocking: bool,
+    pub shield_cooldown_ticks: u16,
+    pub sprinting: bool,
+    pub sneaking: bool,
+    /// Whether the client says it is flying (creative and spectator mode).
+    pub flying: bool,
+    pub fall_distance: f64,
+    pub ticks_frozen: u16,
+    pub last_sent_ticks_frozen: u16,
+    pub op_level: u8,
+    pub last_anvil_rename: str,
+    pub last_plugin_move_x: f64,
+    pub last_plugin_move_y: f64,
+    pub last_plugin_move_z: f64,
+    pub skin_parts: u8,
+    pub main_hand: u8,
+    /// Client brand reported via `minecraft:brand` (UTF-8), empty until received.
+    pub brand: str,
+    /// Plugin channels registered by the client via `minecraft:register`
+    /// (`unregister` removes them), as in the reference's connection state.
+    pub plugin_channels: Vec<str>,
+    pub is_using_item: bool,
+    pub use_item_hand: i32,
+    pub use_item_ticks_remaining: i32,
+    pub use_item_total_ticks: i32,
+    pub use_item_elapsed: i32,
+    pub use_item_slot: u8,
+    pub xp_level: i32,
+    pub xp_seed: i32,
+    pub xp_total: i32,
+    pub score: i32,
+    /// Player tick of the last level-up sound.
+    pub last_level_up_tick: u64,
+    /// Dimension and position of the last death (recovery compass).
+    pub last_death: Option<(u8, xb_math.BlockPos)>,
+    pub xp_progress: f32,
+    pub dig_active: bool,
+    pub dig_x: i32,
+    pub dig_y: i32,
+    pub dig_z: i32,
+    pub dig_start_tick: u64,
+    pub dig_expected_ticks: i32,
+    pub dig_face: u8,
+    /// Crack stage last shown to the other players, -1 for none.
+    pub dig_stage: i32,
+    pub open_container_id: i32,
+    /// Per-player `nextContainerCounter` (1..=100), matching vanilla.
+    pub next_container_id: i32,
+    pub open_container_kind: u8,
+    pub open_container_pos: i64,
+    /// Fingerprint of the last container content sent to this player (0 = none).
+    pub open_container_content_hash: u64,
+    /// Inventory state id of the last content refresh.
+    pub open_container_content_state_id: i32,
+    /// Block-entity store revision of the last content refresh.
+    pub open_container_content_revision: u64,
+    pub last_sent_entity_flags: u8,
+    pub last_sent_pose: i32,
+    pub last_sent_sleeping_pos: Option<xb_math.BlockPos>,
+    /// Chunk radius the client asked for; 0 until it says.
+    pub client_view_distance: u8,
+    pub last_sent_living_flags: u8,
+    pub last_sent_air: i32,
+    pub last_sent_absorption: f32,
+    pub last_sent_attack_speed: f64,
+    pub last_sent_max_health: f64,
+    pub last_sent_attr_hash: u64,
+    pub vel_x: f64,
+    pub vel_y: f64,
+    pub vel_z: f64,
+    pub vx_horiz: f64,
+    pub vz_horiz: f64,
+    pub last_tick_x: f64,
+    pub last_tick_y: f64,
+    pub last_tick_z: f64,
+    pub last_equip_main: i32,
+    pub last_equip_off: i32,
+    /// Active item cooldowns as `(group id, ticks remaining)`. Groups run concurrently.
+    pub item_cooldowns: Vec<(str, u16)>,
+    /// Per-connection `nextChatIndex` for `ClientboundPlayerChatPacket`.
+    pub next_chat_index: i32,
+    pub criteria_recorded: bool,
+    pub criteria_health: f32,
+    pub criteria_food: i32,
+    pub criteria_air: i32,
+    pub criteria_xp: i32,
+    pub criteria_level: i32,
+    pub criteria_armor: i32,
+    pub criteria_rest: i32,
+    /// Ticks since the player last woke from a bed; drives phantom spawning.
+    pub time_since_rest: i32,
+    pub blk_cache_valid: bool,
+    pub blk_cache_epoch: u64,
+    pub blk_cache_dim: u8,
+    pub blk_cache_fx: i32,
+    pub blk_cache_fy0: i32,
+    pub blk_cache_fy01: i32,
+    pub blk_cache_fy05: i32,
+    pub blk_cache_feye: i32,
+    pub blk_cache_fz: i32,
+    pub blk_cache_in_water: bool,
+    pub blk_cache_in_water_eyes: bool,
+    pub blk_cache_feet_cauldron: bool,
+    pub blk_cache_fire_want: i32,
+}
+
+pub fn Session.new(conn_id: xb_net.ConnId, peer: str) -> Session {
+    Session {
+        conn_id,
+        peer: peer.clone(),
+        phase: .Handshake,
+        protocol_version: 0,
+        server_addr: "",
+        velocity_msg_id: 0,
+        uuid: xb_proto.Uuid.nil(),
+        name: "",
+        properties: [],
+        forwarded_addr: "",
+        client_has_core_pack: false,
+        config_sent_finish: false,
+        pending_compression_threshold: -1,
+        compression_enabled: false,
+        entity_id: 0,
+        x: 0.5,
+        y: -60.0,
+        z: 0.5,
+        yaw: 0.0,
+        pitch: 0.0,
+        on_ground: true,
+        loaded: false,
+        pending_keepalive_id: .None,
+        pending_keepalive_tick: 0,
+        last_keepalive_sent_tick: 0,
+        entity_handle: .None,
+        vitals: xb_player.PlayerVitals.new(.Survival),
+        inventory: xb_menu.PlayerInventory.new(),
+        hurt_invuln_ticks: 0u8,
+        last_hurt_raw: 0.0f32,
+        ticks_since_attack: 100u32,
+        shield_blocking: false,
+        shield_cooldown_ticks: 0u16,
+        sprinting: false,
+        sneaking: false,
+        flying: false,
+        fall_distance: 0.0,
+        op_level: 0u8,
+        last_anvil_rename: "",
+        last_plugin_move_x: 0.5,
+        last_plugin_move_y: -60.0,
+        last_plugin_move_z: 0.5,
+        skin_parts: 127u8,
+        main_hand: 1u8,
+        brand: "",
+        plugin_channels: [],
+        is_using_item: false,
+        use_item_hand: 0,
+        use_item_ticks_remaining: 0,
+        use_item_total_ticks: 0,
+        use_item_elapsed: 0,
+        use_item_slot: 0u8,
+        xp_level: 0,
+        xp_seed: 0,
+        xp_total: 0,
+        score: 0,
+        last_level_up_tick: 0u64,
+        last_death: .None,
+        xp_progress: 0.0f32,
+        dig_active: false,
+        dig_face: 0u8,
+        dig_stage: -1,
+        dig_x: 0,
+        dig_y: 0,
+        dig_z: 0,
+        dig_start_tick: 0u64,
+        dig_expected_ticks: 0,
+        open_container_id: 0,
+        next_container_id: 1,
+        open_container_kind: 0u8,
+        open_container_pos: 0i64,
+        open_container_content_hash: 0u64,
+        open_container_content_state_id: 0,
+        open_container_content_revision: 0u64,
+        last_sent_entity_flags: 0u8,
+        last_sent_pose: 0,
+        last_sent_sleeping_pos: .None,
+        client_view_distance: 0u8,
+        last_sent_living_flags: 0u8,
+        last_sent_air: 300,
+        last_sent_absorption: 0.0f32,
+        ticks_frozen: 0u16,
+        last_sent_ticks_frozen: 0u16,
+        last_sent_attack_speed: 4.0,
+        last_sent_max_health: 20.0,
+        last_sent_attr_hash: 0u64,
+        vel_x: 0.0,
+        vel_y: 0.0,
+        vel_z: 0.0,
+        vx_horiz: 0.0,
+        vz_horiz: 0.0,
+        last_tick_x: 0.5,
+        last_tick_y: -60.0,
+        last_tick_z: 0.5,
+        last_equip_main: 0,
+        last_equip_off: 0,
+        item_cooldowns: [],
+        next_chat_index: 0,
+        criteria_recorded: false,
+        criteria_health: 0.0f32,
+        criteria_food: 0,
+        criteria_air: 0,
+        criteria_xp: 0,
+        criteria_level: 0,
+        criteria_armor: 0,
+        criteria_rest: 0,
+        time_since_rest: 0,
+        blk_cache_valid: false,
+        blk_cache_epoch: 0u64,
+        blk_cache_dim: 0u8,
+        blk_cache_fx: 0i32,
+        blk_cache_fy0: 0i32,
+        blk_cache_fy01: 0i32,
+        blk_cache_fy05: 0i32,
+        blk_cache_feye: 0i32,
+        blk_cache_fz: 0i32,
+        blk_cache_in_water: false,
+        blk_cache_in_water_eyes: false,
+        blk_cache_feet_cauldron: false,
+        blk_cache_fire_want: 0i32,
+    }
+}
+
+pub struct ServerState {
+    pub config: ServerConfig,
+    pub synced_registries: xb_synced_reg.SyncedRegistries,
+    /// The client may omit registry data only when it has this exact core pack.
+    priv core_pack_version: str,
+    /// Full protocol registries used to encode stat ids on the wire.
+    pub stat_registries: Option<xb_data.ProtocolRegistries>,
+    pub tags: Option<xb_data.TagRegistry>,
+    pub block_registry: Option<xb_data.BlockRegistry>,
+    pub tree_features: xb_blocks.TreeFeatureRegistry,
+    pub item_registry: Option<xb_data.ItemRegistry>,
+    /// Default components by item id, parsed once.
+    pub item_components: Vec<xb_nbt.NbtCompound>,
+    /// Spear components by item id, parsed once.
+    pub spear_components: Vec<SpearComponents>,
+    pub static_data_loaded: bool,
+    /// Started replacement process that is still loading: socket, pid and give-up tick.
+    pub hot_standby: Option<(i32, i32, u64)>,
+    /// Last position sent for each player in 1/4096 block, with its on-ground flag. Empty after a
+    /// hot restart, so the first move is a full position.
+    pub player_move_base: Map<i32, (i64, i64, i64, bool)>,
+    pub recipes: xb_menu.RecipeBook,
+    pub biome_names: Vec<str>,
+    /// Registry id of each biome number the terrain generator uses.
+    gen_biome_ids: Vec<u32>,
+    pub anvil: Option<xb_anvil.AnvilWorldStore>,
+    pub level_dat: xb_anvil.LevelDat,
+    pub world: xb_world_core.WorldMap,
+    pub light: xb_light.LightEngine,
+    pub tickets: xb_world_sim.ChunkTicketManager,
+    pub streamer: xb_world_sim.ChunkStreamer,
+    pub entities: xb_entity.EntityTable,
+    pub spatial: xb_entity.SpatialGrid,
+    pub tracker: xb_entity.EntityTracker,
+    pub projectiles: Vec<xb_combat.Projectile>,
+    pub ground_stacks: Map<i32, xb_menu.ItemStack>,
+    pub flat_spec: xb_world_core.FlatSpec,
+    pub spawn_x: f64,
+    pub spawn_y: f64,
+    pub spawn_z: f64,
+    pub overworld_dim_type_id: u32,
+    pub plains_biome_id: u32,
+    pub player_entity_type_id: i32,
+    pub dropped_item_entity_type_id: i32,
+    pub sessions: Map<u64, Session>,
+    pub play_conns: Set<u64>,
+    pub ops: Set<str>,
+    /// Access-control JSON stores (see `access_control.blood`).
+    pub access: AccessState,
+    /// Extra command state (save toggle, idle timeout, default gamemode, ...).
+    pub extra: ExtraState,
+    /// Optional profiler, replay recorder, datapack overlay, and worldgen profile state.
+    pub ops_state: OpsState,
+    priv entity_to_conn: Map<i32, u64>,
+    pub tick: u64,
+    /// Wall-clock epoch milliseconds, refreshed by the main loop every tick.
+    pub unix_millis: i64,
+    pub should_stop: bool,
+    pub next_entity_id: i32,
+    pub next_teleport_id: i32,
+    pub next_query_id: i32,
+    pub next_keepalive_id: i64,
+    pub velocity_secret_bytes: Vec<u8>,
+    pub logs: xb_tui.LogRing,
+    pub rx_packets_total: u64,
+    pub tx_packets_total: u64,
+    pub rx_packets_sec: u64,
+    pub tx_packets_sec: u64,
+    priv rx_window: u64,
+    priv tx_window: u64,
+    pub mspt_last_ms: f64,
+    priv mspt_ring: Vec<f64>,
+    priv mspt_head: u64,
+    priv mspt_count: u64,
+    priv chunk_cache: Map<i64, Vec<u8>>,
+    priv chunk_batch_pacing: Map<u64, ChunkBatchPacing>,
+    priv save_work: SaveWork,
+    priv reg_cache_with_nbt: Vec<Vec<u8>>,
+    priv reg_cache_no_nbt: Vec<Vec<u8>>,
+    priv update_tags_cache: Option<Vec<u8>>,
+    priv events_buf: Vec<xb_net.NetEvent>,
+    priv writer: xb_proto.PacketWriter,
+    priv tx_buf: std.bytes.Bytes,
+    pub hot_plugins: xb_plugins.HotPluginManager,
+    pub scoreboard: xb_plugins.ScoreboardStore,
+    pub plugin_storage: xb_plugins.PluginStorageStore,
+    pub http_egress: HttpEgressState,
+    pub scheduler: xb_plugins.SchedulerStore,
+    pub plugin_prefixes: Map<str, str>,
+    pub plugin_suffixes: Map<str, str>,
+    pub plugin_chat_colors: Map<str, str>,
+    pub plugin_perm_nodes: Map<str, bool>,
+    pub vanished_players: Map<u64, u8>,
+    pub mounted_seats: Map<u64, (f64, f64, f64, u8)>,
+    /// Spectator connection id -> entity id whose POV the spectator's camera is attached to.
+    pub spectate_targets: Map<u64, i32>,
+    pub plugin_telemetry: Vec<str>,
+    pub plugin_out_messages: Vec<(u64, str, Vec<u8>)>,
+    pub pending_console_cmds: Vec<str>,
+    priv console_cmd_depth: u32,
+    priv pending_plugin_events: Vec<PendingPluginEvent>,
+    pub pending_death_items: Map<u64, PendingDeathLoot>,
+    priv plugin_actions_buf: Vec<xb_api.PluginAction>,
+    priv due_tasks_buf: Vec<xb_api.ScheduledTask>,
+    priv players_cache: PlayersReadSnapshot,
+    priv stream_entered_buf: Vec<xb_math.ChunkPos>,
+    priv stream_left_buf: Vec<xb_math.ChunkPos>,
+    priv stream_left_pending_buf: Vec<xb_math.ChunkPos>,
+    priv stream_send_buf: Vec<xb_math.ChunkPos>,
+    priv dirty_flush_buf: Vec<xb_math.ChunkPos>,
+    priv unload_ready_buf: Vec<xb_math.ChunkPos>,
+    priv viewers_buf: Vec<u64>,
+    priv chunk_meta: Map<i64, PersistedChunkMeta>,
+    priv initial_world_time: i64,
+    priv initial_day_time: i64,
+    priv expired_effects_buf: Vec<xb_player.EffectKind>,
+    priv pickup_candidates_buf: Vec<u32>,
+    priv entity_deltas_buf: Vec<xb_entity.EntityDelta>,
+    priv unloaded_buf: Vec<i64>,
+    priv play_cids_buf: Vec<u64>,
+    priv keepalive_due_buf: Vec<u64>,
+    priv block_mutation_epoch: u64,
+    priv anvil_region_cache: Map<i64, Vec<u64>>,
+    pub stage6: Stage6State,
+    pub stage7: Stage7State,
+    pub stage8: Stage8State,
+    pub stage9: Stage9State,
+    pub stage10: Stage10State,
+    pub next_container_id: i32,
+    pub craft_tables: Map<u64, xb_menu.CraftingTableSession>,
+    /// Remembered client menu slots / cursor for ContainerSetSlot diffs.
+    pub menu_remote: Map<u64, MenuRemoteState>,
+    pub anvils: Map<u64, xb_menu.AnvilSession>,
+    pub ender_chests: Map<u64, xb_menu.EnderChestContainer>,
+    pub difficulty: u8,
+    pub native_host_box: u64,
+    pub native_dispatch_fn: u64,
+    pub native_events_mask: u64,
+    pub native_registered_commands: Set<str>,
+    pub enchant_sessions: Map<u64, xb_menu.EnchantingSession>,
+    pub stonecutter_sessions: Map<u64, xb_menu.StonecutterSession>,
+    pub grindstone_sessions: Map<u64, xb_menu.GrindstoneSession>,
+    pub merchant_sessions: Map<u64, xb_menu.MerchantSession>,
+    /// Players who left and still have to be saved: `remove_session` has no file access.
+    pub departed_players: Vec<DepartedPlayer>,
+    /// Players whose chunk radius changed since the last tick.
+    pending_view_changes: Vec<u64>,
+    /// Dimension whose world and block state are in `world` and `stage6` (see `dim_context`).
+    pub active_dim: u8,
+    /// World age when the server started; makes generated entity UUIDs unique across restarts.
+    pub uuid_salt: i64,
+    /// Player data kept in memory when the server runs without a world directory.
+    pub player_data_memory: Map<str, xb_nbt.NbtCompound>,
+    /// Unloaded Overworld/Nether/End chunks kept in memory when no world directory is configured.
+    pub saved_ow_chunks: Map<i64, SavedChunk>,
+    pub saved_nw_chunks: Map<i64, SavedChunk>,
+    pub saved_end_chunks: Map<i64, SavedChunk>,
+}
+
+/// A chunk column captured at unload so memory-only servers can restore it on reload.
+pub struct SavedChunk {
+    pub column: xb_world_core.ChunkColumn,
+    pub light: Option<xb_world_core.ChunkLightData>,
+    pub block_entities: Vec<xb_nbt.NbtCompound>,
+    pub extra_root: xb_nbt.NbtCompound,
+    pub inhabited_time: i64,
+}
+
+priv struct PersistedChunkMeta {
+    block_entities: Vec<xb_nbt.NbtCompound>,
+    extra_root: xb_nbt.NbtCompound,
+    inhabited_time: i64,
+}
+
+priv fn clone_block_entities(src: [xb_nbt.NbtCompound]) -> Vec<xb_nbt.NbtCompound> {
+    let out: Vec<xb_nbt.NbtCompound> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(xb_nbt.clone_compound(src[i]))
+    }
+    out
+}
+
+priv fn clone_byte_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    if src.len() > 0 {
+        out.push_bytes(src)
+    }
+    out
+}
+
+priv fn build_registry_packet_cache(
+    sr: xb_synced_reg.SyncedRegistries,
+    include_nbt: bool,
+) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(sr.registries.len())
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    for i in 0..sr.registries.len() {
+        buf.clear()
+        xb_compat.encode_varint(xb_synced_reg.REGISTRY_DATA_PACKET_ID, mut buf)
+        xb_synced_reg.encode_registry_data_body(sr.registries[i], include_nbt, mut buf)
+        out.push(clone_byte_vec(buf.view_of()))
+    }
+    out
+}
+
+priv fn build_update_tags_packet_cache(tags: Option<xb_data.TagRegistry>) -> Option<Vec<u8>> {
+    match tags {
+        .Some(t) => {
+            let buf = std.bytes.Bytes.with_capacity(2048)
+            xb_compat.encode_varint(xb_synced_reg.UPDATE_TAGS_PACKET_ID, mut buf)
+            xb_synced_reg.encode_update_tags_body(t, mut buf)
+            .Some(clone_byte_vec(buf.view_of()))
+        },
+        .None => .None,
+    }
+}
+
+priv fn extract_biome_names(sr: xb_synced_reg.SyncedRegistries) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..sr.registries.len() {
+        let reg = sr.registries[i]
+        if reg.registry_id == "minecraft:worldgen/biome" {
+            for j in 0..reg.entries.len() {
+                out.push(reg.entries[j].id.clone())
+            }
+            return out
+        }
+    }
+    out.push(xb_anvil.DEFAULT_BIOME_NAME.clone())
+    out
+}
+
+priv fn build_light_opacity(
+    blocks: Option<view xb_data.BlockRegistry>,
+    bedrock_id: u32,
+    dirt_id: u32,
+    grass_id: u32,
+) -> xb_light.LightOpacityTable {
+    match blocks {
+        .Some(reg) => xb_light.LightOpacityTable.from_registry(reg),
+        .None => {
+            let tbl = xb_light.LightOpacityTable.default_flat()
+            tbl.set_state_props(0u32, 0u8, 0u8, true)
+            tbl.set_state_props(bedrock_id, 0u8, 15u8, false)
+            tbl.set_state_props(DEFAULT_STONE_STATE_ID, 0u8, 15u8, false)
+            tbl.set_state_props(grass_id, 0u8, 15u8, false)
+            tbl.set_state_props(dirt_id, 0u8, 15u8, false)
+            tbl.set_state_props(DEFAULT_TORCH_STATE_ID, 14u8, 0u8, true)
+            tbl.set_state_props(DEFAULT_GLOWSTONE_STATE_ID, 15u8, 15u8, false)
+            tbl
+        },
+    }
+}
+
+priv fn clone_light_layer_opt(opt: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match opt {
+        .Some(arr) => .Some(clone_byte_vec(arr.view_of())),
+        .None => .None,
+    }
+}
+
+pub fn clone_chunk_light_data(src: xb_world_core.ChunkLightData) -> xb_world_core.ChunkLightData {
+    let sky: Vec<Option<Vec<u8>>> = Vec.with_capacity(src.sky.len())
+    for i in 0..src.sky.len() {
+        sky.push(clone_light_layer_opt(src.sky[i]))
+    }
+    let block: Vec<Option<Vec<u8>>> = Vec.with_capacity(src.block.len())
+    for i in 0..src.block.len() {
+        block.push(clone_light_layer_opt(src.block[i]))
+    }
+    xb_world_core.ChunkLightData { sky, block }
+}
+
+priv fn floor_to_i32(v: f64) -> i32 {
+    if v != v {
+        return 0
+    }
+    if v <= -2147483648.0 {
+        return -2147483648
+    }
+    if v >= 2147483647.0 {
+        return 2147483647
+    }
+    let i = v.to_i32()
+    if i.to_f64() > v { i - 1 } else { i }
+}
+
+priv fn set_world_chunk_dirty(mut world: xb_world_core.WorldMap, pos: xb_math.ChunkPos, dirty: bool) {
+    let key = pos.pack_long()
+    if world.chunks.remove(key) is .Some(col) {
+        col.dirty = dirty
+        world.chunks.insert(key, move col)
+    }
+}
+
+priv fn resolve_block_state_or(
+    blocks: xb_data.BlockRegistry,
+    name: str,
+    fallback: u32,
+) -> u32 {
+    blocks.default_state_id(name) ?? fallback
+}
+
+/// Builds a `ServerState` from explicit config, synchronized registries, and optional `VanillaData`.
+pub fn ServerState.new(
+    move config: ServerConfig,
+    move synced_registries: xb_synced_reg.SyncedRegistries,
+    move vanilla_data: Option<xb_data.VanillaData>,
+) -> ServerState {
+    new_server_state(move config, move synced_registries, move vanilla_data, true)
+}
+
+/// Live-path constructor: defers the in-memory spawn ring so the live persistence
+/// entry preloads spawn chunks through the same path as persistent worlds.
+pub fn ServerState.new_live(
+    move config: ServerConfig,
+    move synced_registries: xb_synced_reg.SyncedRegistries,
+    move vanilla_data: Option<xb_data.VanillaData>,
+) -> ServerState {
+    new_server_state(move config, move synced_registries, move vanilla_data, false)
+}
+
+priv fn new_server_state(
+    move config: ServerConfig,
+    move synced_registries: xb_synced_reg.SyncedRegistries,
+    move vanilla_data: Option<xb_data.VanillaData>,
+    preload_memory: bool,
+) -> ServerState {
+    let bedrock_id = DEFAULT_BEDROCK_STATE_ID
+    let dirt_id = DEFAULT_DIRT_STATE_ID
+    let grass_id = DEFAULT_GRASS_STATE_ID
+    let player_entity_type_id = DEFAULT_PLAYER_ENTITY_TYPE_ID
+    let dropped_item_entity_type_id = DEFAULT_DROPPED_ITEM_ENTITY_TYPE_ID
+    let stat_registries: Option<xb_data.ProtocolRegistries> = .None
+    let tags: Option<xb_data.TagRegistry> = .None
+    let block_registry: Option<xb_data.BlockRegistry> = .None
+    let item_registry: Option<xb_data.ItemRegistry> = .None
+    let item_components: Vec<xb_nbt.NbtCompound> = []
+    let spear_components: Vec<SpearComponents> = []
+    let stage8_entity_reg: Option<xb_data.EntityRegistry> = .None
+    let core_pack_version = VERSION_NAME
+
+    if vanilla_data is .Some(vd) {
+        core_pack_version = move vd.meta.id
+        bedrock_id = resolve_block_state_or(vd.blocks, "minecraft:bedrock", DEFAULT_BEDROCK_STATE_ID)
+        dirt_id = resolve_block_state_or(vd.blocks, "minecraft:dirt", DEFAULT_DIRT_STATE_ID)
+        grass_id = resolve_block_state_or(vd.blocks, "minecraft:grass_block", DEFAULT_GRASS_STATE_ID)
+        if vd.entities.id_by_name("minecraft:player") is .Some(pid) {
+            player_entity_type_id = pid.cast_signed()
+        }
+        if vd.entities.id_by_name("minecraft:item") is .Some(iid) {
+            dropped_item_entity_type_id = iid.cast_signed()
+        }
+        stage8_entity_reg = .Some(move vd.entities)
+        tags = .Some(vd.tags)
+        block_registry = .Some(move vd.blocks)
+        item_components = load_item_components(vd.items)
+        spear_components = load_spear_components(item_components.view_of())
+        item_registry = .Some(move vd.items)
+        stat_registries = .Some(move vd.registries)
+    }
+
+    let biome_names = extract_biome_names(synced_registries)
+    let gen_biome_ids = generated_biome_ids(biome_names.view_of())
+    let overworld_dim_type_id = synced_registries.entry_index("minecraft:dimension_type", "minecraft:overworld") ?? 0u32
+    let plains_biome_id = synced_registries.entry_index("minecraft:worldgen/biome", "minecraft:plains") ?? 0u32
+    let flat_spec = xb_world_core.FlatSpec.classic_overworld(bedrock_id, dirt_id, grass_id, plains_biome_id)
+    let spawn_y_i32 = flat_spec.surface_y()
+    let spawn_x = 0.5
+    let spawn_y = spawn_y_i32.to_f64()
+    let spawn_z = 0.5
+
+    let level_dat = xb_anvil.LevelDat.default_flat(config.level_name, config.world_seed)
+    level_dat.spawn_y = spawn_y_i32
+
+    let block_reg_view: Option<view xb_data.BlockRegistry> = match block_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let item_reg_view: Option<view xb_data.ItemRegistry> = match item_registry {
+        .Some(ir) => .Some(ir),
+        .None => .None,
+    }
+    let tags_view: Option<view xb_data.TagRegistry> = match tags {
+        .Some(t) => .Some(t),
+        .None => .None,
+    }
+    let stage6 = Stage6State.new_seeded(block_reg_view, level_dat.seed)
+    let tag_flags: Vec<u32> = match tags_view {
+        .Some(tv) => xb_blocks.compute_block_tag_flags(stage6.blocks, tv),
+        .None => Vec.new(),
+    }
+    stage6.blocks.set_tag_flags(tag_flags)
+    let support_flags: Vec<u32> = match tags_view {
+        .Some(tv) => xb_blocks.compute_block_support_flags(stage6.blocks, tv),
+        .None => Vec.new(),
+    }
+    stage6.blocks.set_support_flags(support_flags)
+    let initial_difficulty = clamp_difficulty(config.difficulty)
+    let access = AccessState.new()
+    if config.white_list is .Some(wl) {
+        access.whitelist_enabled = wl
+    }
+    let extra = ExtraState.new()
+    extra.default_gamemode = clamp_gamemode(config.gamemode)
+    let ops_state = OpsState.from_config(config)
+    let stage7 = Stage7State.new_builtin(level_dat.seed)
+    stage7.gamerules.pvp = config.pvp
+    stage7.loot_reg.enchantments = xb_menu.EnchantmentRegistry.load_from(
+        synced_registries,
+        item_reg_view,
+        tags_view,
+    )
+    let entity_reg_view: Option<view xb_data.EntityRegistry> = match stage8_entity_reg {
+        .Some(er) => .Some(er),
+        .None => .None,
+    }
+    let stage8 = Stage8State.new(level_dat.seed, block_reg_view, entity_reg_view)
+    stage8.difficulty = initial_difficulty
+    let stage9 = Stage9State.new(config, block_reg_view, synced_registries)
+    let stage10 = Stage10State.new(level_dat.seed, block_reg_view, synced_registries, stage6.blocks)
+    let opacity = build_light_opacity(block_reg_view, bedrock_id, dirt_id, grass_id)
+    let light_min_y = if stage9.enabled { stage9.dim.min_y() } else { flat_spec.min_y }
+    let light_sections = if stage9.enabled { stage9.dim.section_count() } else { flat_spec.section_count }
+    let light_has_sky = if stage9.enabled { stage9.dim == .Overworld } else { true }
+    let light = xb_light.LightEngine.new(light_min_y, light_sections, light_has_sky, move opacity)
+    let tickets = xb_world_sim.ChunkTicketManager.new()
+    let streamer = xb_world_sim.ChunkStreamer.new()
+
+    let reg_cache_with_nbt = build_registry_packet_cache(synced_registries, true)
+    let reg_cache_no_nbt = build_registry_packet_cache(synced_registries, false)
+    let update_tags_cache = build_update_tags_packet_cache(tags)
+
+    let velocity_secret_bytes = std.bytes.of_str(config.velocity_secret)
+    let world = xb_world_core.WorldMap.new()
+    let chunk_cache: Map<i64, Vec<u8>> = Map.new()
+
+    // Only pre-generate spawn chunks when running purely in-memory (`world_dir == .None`).
+    // When persistence is enabled, `open_world_persistence` loads saved `.mca` chunks first.
+    if preload_memory && config.world_dir.is_none() {
+        let vd = config.clamped_view_distance().to_i32()
+        for cz in (-vd)..=vd {
+            for cx in (-vd)..=vd {
+                let cpos = xb_math.ChunkPos.new(cx, cz)
+                if stage9.enabled {
+                    if stage9.gen is .Some(gen) {
+                        let gc = xb_worldgen.generate_chunk(gen, cx, cz)
+                        let meta = s9_compute_meta_from_generated(gc)
+                        s9_populate_chest_markers(
+                            mut stage6,
+                            stage7.loot_reg,
+                            item_reg_view,
+                            stage9.seed,
+                            gc.chest_markers.view_of(),
+                        )
+                        stage9.chunk_meta.insert(cpos.pack_long(), meta)
+                        use_registry_biomes(mut gc.chunk, gen_biome_ids.view_of())
+                        world.insert_chunk(move gc.chunk)
+                    } else {
+                        let _ = world.get_or_generate_flat(cpos, flat_spec)
+                    }
+                } else {
+                    let _ = world.get_or_generate_flat(cpos, flat_spec)
+                }
+                game_event_index_chunk_for_init(world, mut stage6, cpos)
+                light.init_chunk(world, cpos)
+                tickets.mark_loaded(cpos, false)
+            }
+        }
+        if stage9.enabled {
+            if s9_resolve_spawn(stage9) is .Some(sp) {
+                spawn_y_i32 = sp.y
+                spawn_x = sp.x.to_f64() + 0.5
+                spawn_y = sp.y.to_f64()
+                spawn_z = sp.z.to_f64() + 0.5
+                level_dat.spawn_x = sp.x
+                level_dat.spawn_y = sp.y
+                level_dat.spawn_z = sp.z
+            }
+        }
+        let _ = light.take_dirty_chunks()
+        if stage6.block_entities.entries.is_empty() {
+            let empty_bes: Vec<xb_world_core.ChunkBlockEntityWire> = []
+            let chunk_buf = std.bytes.Bytes.with_capacity(8192)
+            let cz = -vd
+            while cz <= vd && chunk_cache.len() < CHUNK_CACHE_MAX_ENTRIES {
+                let cx = -vd
+                while cx <= vd && chunk_cache.len() < CHUNK_CACHE_MAX_ENTRIES {
+                    let cpos = xb_math.ChunkPos.new(cx, cz)
+                    let ckey = cpos.pack_long()
+                    if world.get_chunk_view(cpos) is .Some(col) {
+                        chunk_buf.clear()
+                        xb_compat.encode_varint(xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT.cast_unsigned(), mut chunk_buf)
+                        match light.get_chunk_light(cpos) {
+                            .Some(ld) => xb_world_core.encode_level_chunk_with_light_body_with_light_bes(col, ld, empty_bes.view_of(), mut chunk_buf),
+                            .None => xb_world_core.encode_level_chunk_with_light_body_bes(col, empty_bes.view_of(), mut chunk_buf),
+                        }
+                        chunk_cache.insert(ckey, clone_byte_vec(chunk_buf.view_of()))
+                    }
+                    cx += 1
+                }
+                cz += 1
+            }
+        }
+    }
+
+    let mspt_ring: Vec<f64> = Vec.with_capacity(MSPT_RING_CAP)
+    for _ in 0..MSPT_RING_CAP {
+        mspt_ring.push(0.0)
+    }
+
+    ServerState {
+        config: move config,
+        synced_registries: move synced_registries,
+        core_pack_version,
+        stat_registries: move stat_registries,
+        tags: move tags,
+        block_registry: move block_registry,
+        tree_features: xb_blocks.TreeFeatureRegistry.empty(),
+        item_registry: move item_registry,
+        item_components: move item_components,
+        spear_components: move spear_components,
+        static_data_loaded: false,
+        hot_standby: .None,
+        player_move_base: Map.new(),
+        recipes: xb_menu.RecipeBook.default_pvp_fallback(),
+        biome_names: move biome_names,
+        gen_biome_ids: move gen_biome_ids,
+        anvil: .None,
+        level_dat: move level_dat,
+        world: move world,
+        light: move light,
+        tickets: move tickets,
+        streamer: move streamer,
+        entities: xb_entity.EntityTable.with_capacity(128),
+        spatial: xb_entity.SpatialGrid.with_capacity(128, 64),
+        tracker: xb_entity.EntityTracker.with_capacity(128, 64),
+        projectiles: [],
+        ground_stacks: Map.new(),
+        flat_spec: move flat_spec,
+        spawn_x,
+        spawn_y,
+        spawn_z,
+        overworld_dim_type_id,
+        plains_biome_id,
+        player_entity_type_id,
+        dropped_item_entity_type_id,
+        sessions: Map.new(),
+        play_conns: Set.new(),
+        ops: Set.new(),
+        access: move access,
+        extra: move extra,
+        ops_state: move ops_state,
+        entity_to_conn: Map.new(),
+        tick: 0,
+        unix_millis: 0i64,
+        should_stop: false,
+        next_entity_id: 1,
+        next_teleport_id: 1,
+        next_query_id: 1,
+        next_keepalive_id: 1,
+        velocity_secret_bytes: move velocity_secret_bytes,
+        logs: xb_tui.LogRing.new(),
+        rx_packets_total: 0,
+        tx_packets_total: 0,
+        rx_packets_sec: 0,
+        tx_packets_sec: 0,
+        rx_window: 0,
+        tx_window: 0,
+        mspt_last_ms: 0.0,
+        mspt_ring: move mspt_ring,
+        mspt_head: 0,
+        mspt_count: 0,
+        chunk_cache: move chunk_cache,
+        chunk_batch_pacing: Map.new(),
+        save_work: SaveWork.new(),
+        reg_cache_with_nbt: move reg_cache_with_nbt,
+        reg_cache_no_nbt: move reg_cache_no_nbt,
+        update_tags_cache: move update_tags_cache,
+        events_buf: Vec.with_capacity(64),
+        writer: xb_proto.PacketWriter.with_capacity(256),
+        tx_buf: std.bytes.Bytes.with_capacity(512),
+        hot_plugins: xb_plugins.HotPluginManager.new(),
+        scoreboard: xb_plugins.ScoreboardStore.new(),
+        plugin_storage: xb_plugins.PluginStorageStore.new(),
+        http_egress: HttpEgressState.new(),
+        scheduler: xb_plugins.SchedulerStore.new(),
+        plugin_prefixes: Map.new(),
+        plugin_suffixes: Map.new(),
+        plugin_chat_colors: Map.new(),
+        plugin_perm_nodes: Map.new(),
+        vanished_players: Map.new(),
+        mounted_seats: Map.new(),
+        spectate_targets: Map.new(),
+        plugin_telemetry: [],
+        plugin_out_messages: [],
+        pending_console_cmds: [],
+        console_cmd_depth: 0u32,
+        pending_plugin_events: [],
+        pending_death_items: Map.new(),
+        plugin_actions_buf: Vec.with_capacity(16),
+        due_tasks_buf: Vec.with_capacity(8),
+        players_cache: new_players_cache(),
+        stream_entered_buf: Vec.with_capacity(32),
+        stream_left_buf: Vec.with_capacity(32),
+        stream_left_pending_buf: Vec.with_capacity(32),
+        stream_send_buf: Vec.with_capacity(32),
+        dirty_flush_buf: Vec.with_capacity(32),
+        unload_ready_buf: Vec.with_capacity(32),
+        viewers_buf: Vec.with_capacity(32),
+        chunk_meta: Map.new(),
+        initial_world_time: 0i64,
+        initial_day_time: 6000i64,
+        expired_effects_buf: Vec.with_capacity(16),
+        pickup_candidates_buf: Vec.with_capacity(32),
+        entity_deltas_buf: Vec.with_capacity(64),
+        unloaded_buf: Vec.with_capacity(32),
+        play_cids_buf: Vec.with_capacity(32),
+        keepalive_due_buf: Vec.with_capacity(8),
+        block_mutation_epoch: 1u64,
+        anvil_region_cache: Map.new(),
+        stage6: move stage6,
+        stage7: move stage7,
+        stage8: move stage8,
+        stage9: move stage9,
+        stage10: move stage10,
+        next_container_id: 1,
+        craft_tables: Map.new(),
+        menu_remote: Map.new(),
+        anvils: Map.new(),
+        ender_chests: Map.new(),
+        difficulty: initial_difficulty,
+        native_host_box: 0u64,
+        native_dispatch_fn: 0u64,
+        native_events_mask: 0u64,
+        native_registered_commands: Set.new(),
+        enchant_sessions: Map.new(),
+        stonecutter_sessions: Map.new(),
+        grindstone_sessions: Map.new(),
+        merchant_sessions: Map.new(),
+        departed_players: [],
+        pending_view_changes: [],
+        active_dim: 0u8,
+        uuid_salt: 0i64,
+        player_data_memory: Map.new(),
+        saved_ow_chunks: Map.new(),
+        saved_nw_chunks: Map.new(),
+        saved_end_chunks: Map.new(),
+    }
+}
+
+/// A server for tests: built-in registries, and every player starts exactly at the world spawn.
+pub fn ServerState.minimal(move config: ServerConfig) -> ServerState {
+    let srv = ServerState.new(move config, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .None)
+    srv.stage7.gamerules.spawn_radius = 0
+    srv
+}
+
+pub fn ServerState.conn_count(srv: ServerState) -> u64 {
+    srv.sessions.len()
+}
+
+pub fn ServerState.play_player_count(srv: ServerState) -> u64 {
+    srv.play_conns.len()
+}
+
+pub fn ServerState.log_line(mut srv: ServerState, line: str) {
+    srv.logs.push(line)
+}
+
+pub fn ServerState.record_tick_ms(mut srv: ServerState, ms: f64) {
+    srv.mspt_last_ms = ms
+    srv.mspt_ring[srv.mspt_head] = ms
+    srv.mspt_head = (srv.mspt_head + 1) % MSPT_RING_CAP
+    if srv.mspt_count < MSPT_RING_CAP {
+        srv.mspt_count += 1
+    }
+    if srv.stage7.sprint_ticks_run > 0u32 {
+        srv.stage7.sprint_ms += ms
+    }
+}
+
+/// Mean, median, 95th and 99th percentile of recent tick times in milliseconds, and their number.
+pub fn ServerState.tick_time_stats(srv: ServerState) -> (f64, f64, f64, f64, u64) {
+    let n = srv.mspt_count
+    if n == 0 {
+        return (0.0, 0.0, 0.0, 0.0, 0)
+    }
+    let vals: Vec<f64> = Vec.with_capacity(n)
+    let sum: f64 = 0.0
+    for i in 0..n {
+        sum += srv.mspt_ring[i]
+        vals.push(srv.mspt_ring[i])
+    }
+    vals.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    let last = n - 1
+    (sum / n.to_f64(), vals[last / 2], vals[last * 95 / 100], vals[last * 99 / 100], n)
+}
+
+priv fn compute_mspt_stats(srv: ServerState) -> (f64, f64, f64, f64) {
+    if srv.mspt_count == 0 {
+        return (0.0, 0.0, 0.0, 0.0)
+    }
+    let vals: Vec<f64> = Vec.with_capacity(srv.mspt_count)
+    let sum: f64 = 0.0
+    for i in 0..srv.mspt_count {
+        let v = srv.mspt_ring[i]
+        sum += v
+        vals.push(v)
+    }
+    // Simple insertion sort over <= 64 samples (zero extra allocations).
+    for i in 1..vals.len() {
+        let key = vals[i]
+        loop (j: u64 = i) {
+            if j == 0 || vals[j - 1] <= key {
+                vals[j] = key
+                break
+            }
+            vals[j] = vals[j - 1]
+            continue(j - 1)
+        }
+    }
+    let mean = sum / srv.mspt_count.to_f64()
+    let p50_idx = ((vals.len() - 1) * 50) / 100
+    let p95_idx = ((vals.len() - 1) * 95) / 100
+    let p99_idx = ((vals.len() - 1) * 99) / 100
+    (mean, vals[p50_idx], vals[p95_idx], vals[p99_idx])
+}
+
+priv fn compute_mspt_p99(srv: ServerState) -> f64 {
+    let (_, _, _, p99) = compute_mspt_stats(srv)
+    p99
+}
+
+pub fn ServerState.metrics_snapshot(srv: ServerState) -> xb_tui.ServerMetricsSnapshot {
+    let tps = if srv.mspt_last_ms > 50.0 {
+        let raw = 1000.0 / srv.mspt_last_ms
+        if raw < 0.0 { 0.0 } else { raw }
+    } else {
+        20.0
+    }
+    xb_tui.ServerMetricsSnapshot {
+        tick: srv.tick,
+        tps,
+        mspt_last_ms: srv.mspt_last_ms,
+        mspt_p99_ms: compute_mspt_p99(srv),
+        players_online: srv.play_conns.len(),
+        chunks_loaded: srv.world.chunk_count(),
+        rx_packets_sec: srv.rx_packets_sec,
+        tx_packets_sec: srv.tx_packets_sec,
+        uptime_secs: srv.tick / 20,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level packet send helpers
+// ---------------------------------------------------------------------------
+
+priv fn snapshot_play_conns(srv: ServerState) -> Vec<u64> {
+    let view_ids = srv.play_conns.items_view()
+    let out: Vec<u64> = Vec.with_capacity(view_ids.len())
+    for i in 0..view_ids.len() {
+        out.push(view_ids[i])
+    }
+    out
+}
+
+priv fn fill_play_conns_buf(play_conns: Set<u64>, mut out: Vec<u64>) {
+    out.clear()
+    let view_ids = play_conns.items_view()
+    for i in 0..view_ids.len() {
+        out.push(view_ids[i])
+    }
+}
+
+priv fn anvil_region_cache_mark_present(mut cache: Map<i64, Vec<u64>>, pos: xb_math.ChunkPos) {
+    let (rx, rz) = xb_anvil.region_coords(pos)
+    let rkey = xb_math.ChunkPos.new(rx, rz).pack_long()
+    let .Some(bits) = cache.remove(rkey) else {
+        return
+    }
+    let idx = xb_anvil.local_slot_index(pos)
+    let word = idx >> 6u64
+    let mask = 1u64 << (idx & 63u64)
+    if word < bits.len() {
+        bits[word] = bits[word] | mask
+    }
+    cache.insert(rkey, move bits)
+}
+
+priv fn anvil_region_cache_has_chunk(
+    mut cache: Map<i64, Vec<u64>>,
+    dir: str,
+    pos: xb_math.ChunkPos,
+) -> bool needs { std.sys.Fs } fails { xb_anvil.AnvilError } {
+    let (rx, rz) = xb_anvil.region_coords(pos)
+    let rkey = xb_math.ChunkPos.new(rx, rz).pack_long()
+    let idx = xb_anvil.local_slot_index(pos)
+    let word = idx >> 6u64
+    let mask = 1u64 << (idx & 63u64)
+    if cache.get_view(rkey) is .Some(bits) {
+        return word < bits.len() && (bits[word] & mask) != 0u64
+    }
+    let slots = xb_anvil.list_present_slots(dir, rx, rz)?
+    let bits: Vec<u64> = Vec.with_capacity(16u64)
+    for _ in 0..16u64 {
+        bits.push(0u64)
+    }
+    for i in 0..slots.len() {
+        let (lx, lz) = slots[i]
+        let sidx = lx + lz * 32u64
+        let sw = sidx >> 6u64
+        let sm = 1u64 << (sidx & 63u64)
+        if sw < bits.len() {
+            bits[sw] = bits[sw] | sm
+        }
+    }
+    let present = word < bits.len() && (bits[word] & mask) != 0u64
+    cache.insert(rkey, move bits)
+    present
+}
+
+priv fn session_cached_block_flags(
+    srv: ServerState,
+    mut s: Session,
+    dim_code: u8,
+) -> (bool, bool, bool, i32) {
+    let fx = floor_to_i32(s.x)
+    let fy0 = floor_to_i32(s.y)
+    let fy01 = floor_to_i32(s.y + 0.1)
+    let fy05 = floor_to_i32(s.y + 0.5)
+    let feye = floor_to_i32(s.y + PLAYER_EYE_HEIGHT)
+    let fz = floor_to_i32(s.z)
+    let ep = srv.block_mutation_epoch
+    if s.blk_cache_valid
+        && s.blk_cache_epoch == ep
+        && s.blk_cache_dim == dim_code
+        && s.blk_cache_fx == fx
+        && s.blk_cache_fy0 == fy0
+        && s.blk_cache_fy01 == fy01
+        && s.blk_cache_fy05 == fy05
+        && s.blk_cache_feye == feye
+        && s.blk_cache_fz == fz
+    {
+        return (
+            s.blk_cache_in_water,
+            s.blk_cache_in_water_eyes,
+            s.blk_cache_feet_cauldron,
+            s.blk_cache_fire_want,
+        )
+    }
+    let feet = block_name_at(srv, s.x, s.y + 0.1, s.z)
+    let eyes = if feye == fy01 { feet } else { block_name_at(srv, s.x, s.y + PLAYER_EYE_HEIGHT, s.z) }
+    let in_water_eyes = eyes.contains("water")
+    let in_water = in_water_eyes || feet.contains("water")
+    let feet_cauldron = feet.contains("cauldron")
+    let fire_want: i32 = 0i32
+    if !in_water {
+        let at_feet = if fy0 == fy01 { feet } else { block_name_at(srv, s.x, s.y, s.z) }
+        let at_body = if fy05 == fy0 {
+            at_feet
+        } else if fy05 == fy01 {
+            feet
+        } else {
+            block_name_at(srv, s.x, s.y + 0.5, s.z)
+        }
+        if is_fire_source_block(at_feet) || is_fire_source_block(at_body) {
+            fire_want = if at_feet.contains("lava") || at_body.contains("lava") { 300 } else { 160 }
+        }
+    }
+    s.blk_cache_valid = true
+    s.blk_cache_epoch = ep
+    s.blk_cache_dim = dim_code
+    s.blk_cache_fx = fx
+    s.blk_cache_fy0 = fy0
+    s.blk_cache_fy01 = fy01
+    s.blk_cache_fy05 = fy05
+    s.blk_cache_feye = feye
+    s.blk_cache_fz = fz
+    s.blk_cache_in_water = in_water
+    s.blk_cache_in_water_eyes = in_water_eyes
+    s.blk_cache_feet_cauldron = feet_cauldron
+    s.blk_cache_fire_want = fire_want
+    (in_water, in_water_eyes, feet_cauldron, fire_want)
+}
+
+priv fn send_raw_packet_counted(
+    mut tx_packets_total: u64,
+    mut tx_window: u64,
+    conn_id: xb_net.ConnId,
+    payload: [u8],
+) -> bool needs { xb_net.NetTransport } {
+    tx_packets_total += 1
+    tx_window += 1
+    try {
+        xb_net.NetTransport.send_frame(conn_id, payload)?
+        true
+    } catch {
+        xb_net.NetError.Io(_) | xb_net.NetError.InvalidConn | xb_net.NetError.FrameTooLarge
+            | xb_net.NetError.DecompressFailed | xb_net.NetError.OutboxFull
+            | xb_net.NetError.BindFailed(_) => false,
+    }
+}
+
+priv fn send_raw_packet(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    payload: [u8],
+) -> bool needs { xb_net.NetTransport } {
+    send_raw_packet_counted(mut srv.tx_packets_total, mut srv.tx_window, conn_id, payload)
+}
+
+priv fn send_packet_from_writer(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    packet_id: i32,
+) -> bool needs { xb_net.NetTransport } {
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    buf.clear()
+    xb_compat.encode_varint(packet_id.cast_unsigned(), mut buf)
+    buf.push_bytes(srv.writer.view_of())
+    let ok = send_raw_packet(mut srv, conn_id, buf.view_of())
+    srv.tx_buf = move buf
+    ok
+}
+
+priv fn send_login_disconnect(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    reason: str,
+) needs { xb_net.NetTransport } {
+    let msg_json = xb_proto.TextComponent.plain(reason).to_json()
+    srv.writer.clear()
+    xb_proto.LoginDisconnect { reason_json: msg_json }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.LOGIN_CB_DISCONNECT)
+    xb_net.NetTransport.disconnect(conn_id, reason)
+}
+
+/// Sends `ClientboundDisconnectPacket` (play phase) and closes the connection.
+pub fn server_send_play_disconnect(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    reason: str,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    let enc_ok = try {
+        xb_proto.PlayDisconnect { reason: xb_proto.TextComponent.plain(reason) }.encode(mut srv.writer)?
+        true
+    } catch {
+        err => {
+            srv.log_line("play disconnect encode error: ${std.text.show(err)}")
+            false
+        }
+    }
+    let _ = enc_ok
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_DISCONNECT)
+    xb_net.NetTransport.disconnect(conn_id, reason)
+}
+
+priv fn find_duplicate_session(srv: ServerState, name: str, uuid: xb_proto.Uuid) -> u64 {
+    let ids = snapshot_play_conns(srv)
+    for i in 0..ids.len() {
+        let raw = ids[i]
+        if srv.sessions.get_view(raw) is .Some(ts) {
+            if ts.uuid == uuid || ac_eq_ignore_case(ts.name, name) {
+                return raw
+            }
+        }
+    }
+    0u64
+}
+
+priv fn send_system_chat(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    text: str,
+    color: Option<str>,
+    overlay: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let comp = match color {
+        .Some(c) => xb_proto.TextComponent.colored(text, c),
+        .None => xb_proto.TextComponent.plain(text),
+    }
+    srv.writer.clear()
+    let enc_ok = try {
+        xb_proto.SystemChat { content: comp, overlay }.encode(mut srv.writer)?
+        true
+    } catch {
+        err => {
+            srv.log_line("system chat encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+    if !enc_ok {
+        return false
+    }
+    send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SYSTEM_CHAT)
+}
+
+priv fn send_system_chat_translatable(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    key: str,
+    args: [str],
+    overlay: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let cargs: Vec<xb_proto.TextComponent> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        cargs.push(xb_proto.TextComponent.plain(args[i].clone()))
+    }
+    let comp = xb_proto.TextComponent.translatable(key, cargs)
+    srv.writer.clear()
+    let enc_ok = try {
+        xb_proto.SystemChat { content: comp, overlay }.encode(mut srv.writer)?
+        true
+    } catch {
+        err => {
+            srv.log_line("system chat encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+    if !enc_ok {
+        return false
+    }
+    send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SYSTEM_CHAT)
+}
+
+priv fn send_system_chat_styled(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    text: str,
+    color: Option<str>,
+    italic: Option<bool>,
+) -> bool needs { xb_net.NetTransport } {
+    let comp = xb_proto.TextComponent.styled(text, color, .None, italic)
+    srv.writer.clear()
+    let enc_ok = try {
+        xb_proto.SystemChat { content: comp, overlay: false }.encode(mut srv.writer)?
+        true
+    } catch {
+        err => { let _ = err; false }
+    }
+    if !enc_ok {
+        return false
+    }
+    send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SYSTEM_CHAT)
+}
+
+priv fn broadcast_system_chat(
+    mut srv: ServerState,
+    text: str,
+    color: Option<str>,
+    overlay: bool,
+) needs { xb_net.NetTransport } {
+    let comp = match color {
+        .Some(c) => xb_proto.TextComponent.colored(text, c),
+        .None => xb_proto.TextComponent.plain(text),
+    }
+    srv.writer.clear()
+    let enc_ok = try {
+        xb_proto.SystemChat { content: comp, overlay }.encode(mut srv.writer)?
+        true
+    } catch {
+        err => {
+            srv.log_line("broadcast chat encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+    if !enc_ok {
+        return
+    }
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    buf.clear()
+    xb_compat.encode_varint(xb_proto.PLAY_CB_SYSTEM_CHAT.cast_unsigned(), mut buf)
+    buf.push_bytes(srv.writer.view_of())
+    let targets = snapshot_play_conns(srv)
+    for i in 0..targets.len() {
+        let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: targets[i] }, buf.view_of())
+    }
+    srv.tx_buf = move buf
+}
+
+priv fn broadcast_except(
+    mut srv: ServerState,
+    exclude_raw: u64,
+    packet_id: i32,
+) needs { xb_net.NetTransport } {
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    buf.clear()
+    xb_compat.encode_varint(packet_id.cast_unsigned(), mut buf)
+    buf.push_bytes(srv.writer.view_of())
+    let targets = snapshot_play_conns(srv)
+    for i in 0..targets.len() {
+        let cid = targets[i]
+        if cid != exclude_raw {
+            let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, buf.view_of())
+        }
+    }
+    srv.tx_buf = move buf
+}
+
+priv fn clamp_difficulty(d: u8) -> u8 {
+    if d > 3u8 { 3u8 } else { d }
+}
+
+priv fn clamp_gamemode(m: u8) -> u8 {
+    if m > 3u8 { 0u8 } else { m }
+}
+
+priv fn configured_simulation_distance(srv: ServerState) -> u8 {
+    let vd = srv.config.clamped_view_distance()
+    match srv.config.simulation_distance {
+        .Some(sd) => {
+            if sd < MIN_VIEW_DISTANCE {
+                MIN_VIEW_DISTANCE
+            } else if sd > 32u8 {
+                32u8
+            } else {
+                sd
+            }
+        },
+        .None => vd,
+    }
+}
+
+priv fn is_trusted_proxy_peer(srv: ServerState, peer: str) -> bool {
+    if srv.config.trusted_proxies.is_empty() {
+        return true
+    }
+    let peer_ip = ac_ip_key(ac_peer_ip(peer))
+    if peer_ip.is_empty() {
+        return false
+    }
+    for i in 0..srv.config.trusted_proxies.len() {
+        let allowed = ac_ip_key(ac_peer_ip(srv.config.trusted_proxies[i]))
+        if !allowed.is_empty() && allowed == peer_ip {
+            return true
+        }
+    }
+    false
+}
+
+priv fn peer_port_suffix(peer: str) -> str {
+    let s = peer.trim()
+    let n = s.len()
+    if n == 0u64 {
+        return ""
+    }
+    if s.byte(0u64) == 91u8 {
+        let close: i64 = -1i64
+        for i in 1u64..n {
+            if s.byte(i) == 93u8 {
+                close = i.to_i64()
+                break
+            }
+        }
+        if close > 1i64 {
+            let after = close.to_u64() + 1u64
+            if after < n && s.byte(after) == 58u8 {
+                return s[after..n].clone()
+            }
+        }
+        return ""
+    }
+    let colons: u64 = 0u64
+    let last_colon: i64 = -1i64
+    for i in 0..n {
+        if s.byte(i) == 58u8 {
+            colons += 1u64
+            last_colon = i.to_i64()
+        }
+    }
+    if colons == 1u64 && last_colon > 0i64 {
+        return s[last_colon.to_u64()..n].clone()
+    }
+    ""
+}
+
+priv fn player_bypasses_limit(srv: ServerState, uuid: xb_proto.Uuid, name: str) -> bool {
+    let key = ac_uuid_norm(uuid.to_dashed_str())
+    for i in 0..srv.access.ops.len() {
+        let e = srv.access.ops[i]
+        if e.level == 0u8 || !e.bypasses_player_limit {
+            continue
+        }
+        let ek = ac_uuid_norm(e.uuid)
+        if (!ek.is_empty() && ek == key) || (ek.is_empty() && !e.name.is_empty() && ac_eq_ignore_case(e.name, name)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn spawn_protection_active(srv: ServerState, conn_raw: u64) -> bool {
+    if srv.config.spawn_protection == 0u32 {
+        return false
+    }
+    if stage10_player_dim(srv.stage10, conn_raw) != .Overworld {
+        return false
+    }
+    let has_ops = if srv.access.loaded {
+        for i in 0..srv.access.ops.len() {
+            if srv.access.ops[i].level > 0u8 {
+                break true
+            }
+        } else {
+            false
+        }
+    } else {
+        !srv.ops.is_empty() || !srv.access.ops.is_empty()
+    }
+    if !has_ops {
+        return false
+    }
+    let .Some(s) = srv.sessions.get_view(conn_raw) else {
+        return false
+    }
+    ac_op_level(srv, s) == 0u8
+}
+
+priv fn is_spawn_protected_pos(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    let radius = srv.config.spawn_protection.to_i64()
+    if radius <= 0i64 {
+        return false
+    }
+    let sx = floor_to_i32(srv.spawn_x).to_i64()
+    let sz = floor_to_i32(srv.spawn_z).to_i64()
+    let dx = pos.x.to_i64() - sx
+    let adx = if dx < 0i64 { -dx } else { dx }
+    let dz = pos.z.to_i64() - sz
+    let adz = if dz < 0i64 { -dz } else { dz }
+    adx <= radius && adz <= radius
+}
+
+priv fn is_under_spawn_protection(srv: ServerState, conn_raw: u64, pos: xb_math.BlockPos) -> bool {
+    spawn_protection_active(srv, conn_raw) && is_spawn_protected_pos(srv, pos)
+}
+
+priv fn is_spawn_protected_adj_item(srv: ServerState, item_name: str) -> bool {
+    if item_name.is_empty() {
+        return false
+    }
+    if wi_placeable_state(srv, item_name).is_some() {
+        return true
+    }
+    let n = strip_mc_prefix(item_name)
+    (n != "milk_bucket" && (n == "bucket" || n.ends_with("_bucket")))
+        || n.ends_with("_spawn_egg")
+        || n == "flint_and_steel" || n == "fire_charge" || n == "bone_meal"
+        || n == "armor_stand" || n == "end_crystal" || n == "painting"
+        || n == "item_frame" || n == "glow_item_frame"
+        || n == "boat" || n == "raft" || n.ends_with("_boat") || n.ends_with("_raft")
+        || n.ends_with("minecart")
+        || n.ends_with("_hoe") || n.ends_with("_shovel") || n.ends_with("_axe")
+        || n == "brush" || n == "shears"
+        || n == "ender_eye" || n == "wind_charge" || n == "firework_rocket"
+}
+
+priv fn spawn_protection_blocks_use_item_on(
+    srv: ServerState,
+    conn_raw: u64,
+    uio: xb_proto.UseItemOn,
+) -> bool {
+    if !spawn_protection_active(srv, conn_raw) {
+        return false
+    }
+    if is_spawn_protected_pos(srv, uio.block_hit.pos) {
+        return true
+    }
+    let adj_pos = uio.block_hit.pos.offset_dir(wi_face_direction(uio.block_hit.direction), 1)
+    if !is_spawn_protected_pos(srv, adj_pos) {
+        return false
+    }
+    let held_name = ""
+    if srv.sessions.get_view(conn_raw) is .Some(ps) {
+        let slot_idx = if uio.hand == 1 {
+            xb_menu.SLOT_OFFHAND
+        } else {
+            xb_menu.selected_slot_index(ps.inventory)
+        }
+        if slot_idx < ps.inventory.slots.len() && !xb_menu.is_empty(ps.inventory.slots[slot_idx]) {
+            held_name = item_name_by_id(srv, ps.inventory.slots[slot_idx].item_id)
+        }
+    }
+    is_spawn_protected_adj_item(srv, held_name)
+}
+
+priv fn spawn_protection_blocks_use_item(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    ui: xb_proto.UseItem,
+) -> bool needs { xb_net.NetTransport } {
+    if !spawn_protection_active(srv, conn_id.raw) {
+        return false
+    }
+    if ui.hand != 0 && ui.hand != 1 {
+        return false
+    }
+    let px = 0.0
+    let py = 0.0
+    let pz = 0.0
+    let ryaw = 0.0f32
+    let rpitch = 0.0f32
+    let sneaking = false
+    let is_creative = false
+    let held_name = ""
+    let found = false
+    {
+        if srv.sessions.get_view(conn_id.raw) is .Some(ps) {
+            let slot_idx = if ui.hand == 1 {
+                xb_menu.SLOT_OFFHAND
+            } else {
+                xb_menu.selected_slot_index(ps.inventory)
+            }
+            if slot_idx < ps.inventory.slots.len() && !xb_menu.is_empty(ps.inventory.slots[slot_idx]) {
+                px = ps.x
+                py = ps.y
+                pz = ps.z
+                ryaw = if is_valid_angle(ui.y_rot) { ui.y_rot } else { ps.yaw }
+                rpitch = if is_valid_angle(ui.x_rot) { ui.x_rot } else { ps.pitch }
+                sneaking = ps.sneaking
+                is_creative = ps.vitals.gamemode == .Creative
+                held_name = item_name_by_id(srv, ps.inventory.slots[slot_idx].item_id)
+                found = true
+            }
+        }
+    }
+    if !found {
+        return false
+    }
+    let is_boat = held_name == "minecraft:boat" || held_name == "minecraft:raft"
+        || held_name.ends_with("_boat") || held_name.ends_with("_raft")
+    let is_bucket = held_name == "minecraft:bucket"
+        || held_name == "minecraft:water_bucket"
+        || held_name == "minecraft:lava_bucket"
+    let is_placeable = !is_boat && !is_bucket && wi_placeable_state(srv, held_name).is_some()
+    if !is_boat && !is_bucket && !is_placeable {
+        return false
+    }
+    let eye_h = if sneaking { 1.27 } else { 1.62 }
+    let (dx, dy, dz) = wi_view_vector(ryaw, rpitch)
+    let reach = if is_creative { 5.0 } else { 4.5 }
+    let .Some(hit) = wi_raycast_block(srv, px, py + eye_h, pz, dx, dy, dz, reach, is_boat || is_bucket) else {
+        return false
+    }
+    let adj_pos = hit.pos.offset_dir(wi_face_direction(hit.direction), 1)
+    if !is_spawn_protected_pos(srv, hit.pos) && !is_spawn_protected_pos(srv, adj_pos) {
+        return false
+    }
+    if is_bucket || is_placeable {
+        wi_send_use_confirm_block_updates(mut srv, conn_id, hit.pos, hit.direction)
+    }
+    if ui.sequence >= 0 {
+        let _ = send_block_changed_ack(mut srv, conn_id, ui.sequence)
+    }
+    true
+}
+
+priv fn apply_shield_blocking_delay(
+    mut srv: ServerState,
+    conn_raw: u64,
+    was_blocking: bool,
+) {
+    if was_blocking {
+        return
+    }
+    let .Some(delay_u32) = srv.config.paper_shield_blocking_delay else {
+        return
+    }
+    let .Some(s) = srv.sessions.remove(conn_raw) else {
+        return
+    }
+    if s.shield_blocking && s.use_item_elapsed == 0 {
+        let slot_idx = s.use_item_slot.to_u64()
+        let base_delay: i32 = if slot_idx < s.inventory.slots.len() {
+            match blocks_attacks_of(srv, s.inventory.slots[slot_idx]) {
+                .Some(def) => def.block_delay_ticks,
+                .None => xb_combat.SHIELD_BLOCK_DELAY_TICKS,
+            }
+        } else {
+            xb_combat.SHIELD_BLOCK_DELAY_TICKS
+        }
+        let clamped_delay: i32 = if delay_u32 > 72000u32 {
+            72000
+        } else {
+            delay_u32.to_i32()
+        }
+        s.use_item_elapsed = base_delay - clamped_delay
+    }
+    srv.sessions.insert(conn_raw, move s)
+}
+

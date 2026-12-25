@@ -1,0 +1,387 @@
+/// Unified sparse side-store and event stream for ambient, 26.4.1, and aquatic mobs.
+/// Pure capability-free (`caps: []`) simulation module with zero idle allocations.
+namespace xb_mobs
+
+/// Events emitted by ambient mob simulation ticks for the server layer to materialize.
+pub enum AmbientMobEvent {
+    BeePollinated { eid: u32 }
+    BeeFertilizeCrop { eid: u32 }
+    BeeEnterHive { eid: u32, hive_pos: xb_math.BlockPos }
+    BeeExitHive { hive_pos: xb_math.BlockPos, had_nectar: bool, honey_gained: u8, emergency: bool }
+    BeeSwarmAnger { hive_pos: xb_math.BlockPos, target_id: u32 }
+    BeeStingDeath { eid: u32 }
+    ArmadilloShedScute { eid: u32 }
+    ArmadilloRollChanged { eid: u32, state: ArmadilloRollState }
+    TadpoleGrowIntoFrog { eid: u32 }
+    FrogEatDrop { eid: u32, item: str }
+    SnifferDigDrop { eid: u32, item: str }
+    AllayDeliverItem { eid: u32, x: f64, y: f64, z: f64 }
+    AllayDuplicated { eid: u32 }
+    CopperGolemOxidize { eid: u32, oxidation: CopperOxidation }
+    CopperGolemFreezeStatue { eid: u32 }
+    CopperGolemTransportAction { eid: u32, pos: xb_math.BlockPos, pose: u8 }
+    DolphinGrantGrace { eid: u32, player_id: u32, duration_ticks: u16 }
+    AxolotlPlayDead { eid: u32, duration_ticks: u16 }
+    AxolotlAssistBuff { eid: u32, player_id: u32, regen_ticks: i32, remove_mining_fatigue: bool }
+    SquidInkCloud { eid: u32, particle: str, dark_ticks: u16 }
+    TurtleLayEggs { eid: u32, pos: xb_math.BlockPos, count: u8 }
+    TurtleDropScute { eid: u32 }
+}
+
+/// Sparse side-tables keyed by entity ID (and packed `BlockPos` for hives).
+/// Empty maps allocate zero heap memory and skip ticking immediately.
+pub struct AmbientMobStore {
+    pub bees: Map<u32, BeeState>,
+    pub hives: Map<i64, BeehiveModel>,
+    pub armadillos: Map<u32, ArmadilloState>,
+    pub tadpoles: Map<u32, TadpoleState>,
+    pub frogs: Map<u32, FrogState>,
+    pub sniffers: Map<u32, SnifferState>,
+    pub allays: Map<u32, AllayState>,
+    pub copper_golems: Map<u32, CopperGolemState>,
+    pub dolphins: Map<u32, DolphinState>,
+    pub axolotls: Map<u32, AxolotlState>,
+    pub squids: Map<u32, SquidState>,
+    pub turtles: Map<u32, TurtleState>,
+}
+
+pub fn AmbientMobStore.new() -> AmbientMobStore {
+    AmbientMobStore {
+        bees: Map.new(),
+        hives: Map.new(),
+        armadillos: Map.new(),
+        tadpoles: Map.new(),
+        frogs: Map.new(),
+        sniffers: Map.new(),
+        allays: Map.new(),
+        copper_golems: Map.new(),
+        dolphins: Map.new(),
+        axolotls: Map.new(),
+        squids: Map.new(),
+        turtles: Map.new(),
+    }
+}
+
+pub fn AmbientMobStore.is_empty(s: AmbientMobStore) -> bool {
+    s.bees.len() == 0u64
+        && s.hives.len() == 0u64
+        && s.armadillos.len() == 0u64
+        && s.tadpoles.len() == 0u64
+        && s.frogs.len() == 0u64
+        && s.sniffers.len() == 0u64
+        && s.allays.len() == 0u64
+        && s.copper_golems.len() == 0u64
+        && s.dolphins.len() == 0u64
+        && s.axolotls.len() == 0u64
+        && s.squids.len() == 0u64
+        && s.turtles.len() == 0u64
+}
+
+pub fn AmbientMobStore.len(s: AmbientMobStore) -> u64 {
+    s.bees.len()
+        + s.hives.len()
+        + s.armadillos.len()
+        + s.tadpoles.len()
+        + s.frogs.len()
+        + s.sniffers.len()
+        + s.allays.len()
+        + s.copper_golems.len()
+        + s.dolphins.len()
+        + s.axolotls.len()
+        + s.squids.len()
+        + s.turtles.len()
+}
+
+pub fn AmbientMobStore.remove_mob(mut s: AmbientMobStore, eid: u32) {
+    let _ = s.bees.remove(eid)
+    let _ = s.armadillos.remove(eid)
+    let _ = s.tadpoles.remove(eid)
+    let _ = s.frogs.remove(eid)
+    let _ = s.sniffers.remove(eid)
+    let _ = s.allays.remove(eid)
+    let _ = s.copper_golems.remove(eid)
+    let _ = s.dolphins.remove(eid)
+    let _ = s.axolotls.remove(eid)
+    let _ = s.squids.remove(eid)
+    let _ = s.turtles.remove(eid)
+}
+
+pub fn AmbientMobStore.set_hive(mut s: AmbientMobStore, hive: BeehiveModel) {
+    let key = hive.pos.pack_long()
+    s.hives.insert(key, hive)
+}
+
+pub fn AmbientMobStore.remove_hive(mut s: AmbientMobStore, pos: xb_math.BlockPos) {
+    let _ = s.hives.remove(pos.pack_long())
+}
+
+/// Harvests a stored hive and emits release and optional swarm-anger events.
+pub fn AmbientMobStore.harvest_hive(
+    mut s: AmbientMobStore,
+    pos: xb_math.BlockPos,
+    smoked: bool,
+    target_player_id: u32,
+    mut events: Vec<AmbientMobEvent>,
+) -> bool {
+    let key = pos.pack_long()
+    let .Some(hive) = s.hives.remove(key) else {
+        return false
+    }
+    let releases = Vec.new()
+    let should_anger = bee_on_hive_harvest(mut hive, smoked, mut releases)
+    for i in 0..releases.len() {
+        let rel = releases[i]
+        events.push(.BeeExitHive {
+            hive_pos: pos,
+            had_nectar: rel.had_nectar,
+            honey_gained: rel.honey_gained,
+            emergency: rel.emergency,
+        })
+    }
+    if should_anger && target_player_id != 0u32 {
+        events.push(.BeeSwarmAnger {
+            hive_pos: pos,
+            target_id: target_player_id,
+        })
+    }
+    s.hives.insert(key, hive)
+    should_anger
+}
+
+priv fn amb_copy_u32_keys(keys: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        out.push(keys[i])
+    }
+    out
+}
+
+priv fn amb_copy_i64_keys(keys: [i64]) -> Vec<i64> {
+    let out = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        out.push(keys[i])
+    }
+    out
+}
+
+/// Advances every active ambient mob and beehive by one tick.
+/// Guarantees zero heap allocation when `s.is_empty()` is true.
+pub fn AmbientMobStore.tick_all(
+    mut s: AmbientMobStore,
+    game_time: i64,
+    is_night: bool,
+    is_raining: bool,
+    mut rng: xb_rng.LegacyRandom,
+    mut events: Vec<AmbientMobEvent>,
+) {
+    if s.is_empty() {
+        return
+    }
+
+    if s.bees.len() > 0u64 {
+        let keys = amb_copy_u32_keys(s.bees.keys_view())
+        for i in 0..keys.len() {
+            let eid = keys[i]
+            if s.bees.remove(eid) is .Some(entry) {
+                let b = entry
+                let res = bee_tick_state(mut b, false, false, "", is_night, is_raining, mut rng)
+                if res.pollinated {
+                    events.push(.BeePollinated { eid })
+                }
+                if res.fertilized_crop {
+                    events.push(.BeeFertilizeCrop { eid })
+                }
+                if res.sting_died {
+                    events.push(.BeeStingDeath { eid })
+                } else {
+                    s.bees.insert(eid, b)
+                }
+            }
+        }
+    }
+
+    if s.hives.len() > 0u64 {
+        let keys = amb_copy_i64_keys(s.hives.keys_view())
+        let releases = Vec.new()
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if s.hives.remove(key) is .Some(entry) {
+                let hive = entry
+                releases.clear()
+                let _ = bee_tick_hive(mut hive, is_night, is_raining, mut releases)
+                for j in 0..releases.len() {
+                    let rel = releases[j]
+                    events.push(.BeeExitHive {
+                        hive_pos: hive.pos,
+                        had_nectar: rel.had_nectar,
+                        honey_gained: rel.honey_gained,
+                        emergency: rel.emergency,
+                    })
+                }
+                s.hives.insert(key, hive)
+            }
+        }
+    }
+
+    if s.armadillos.len() > 0u64 {
+        let keys = amb_copy_u32_keys(s.armadillos.keys_view())
+        for i in 0..keys.len() {
+            let eid = keys[i]
+            if s.armadillos.remove(eid) is .Some(entry) {
+                let a = entry
+                let res = armadillo_tick(mut a, false, false, mut rng)
+                if res.shed_scute {
+                    events.push(.ArmadilloShedScute { eid })
+                }
+                if res.roll_changed {
+                    events.push(.ArmadilloRollChanged { eid, state: a.roll_state })
+                }
+                s.armadillos.insert(eid, a)
+            }
+        }
+    }
+
+    if s.tadpoles.len() > 0u64 {
+        let keys = amb_copy_u32_keys(s.tadpoles.keys_view())
+        for i in 0..keys.len() {
+            let eid = keys[i]
+            if s.tadpoles.remove(eid) is .Some(entry) {
+                let t = entry
+                if tadpole_tick(mut t) {
+                    events.push(.TadpoleGrowIntoFrog { eid })
+                } else {
+                    s.tadpoles.insert(eid, t)
+                }
+            }
+        }
+    }
+
+    if s.frogs.len() > 0u64 {
+        let keys = amb_copy_u32_keys(s.frogs.keys_view())
+        for i in 0..keys.len() {
+            let eid = keys[i]
+            if s.frogs.remove(eid) is .Some(entry) {
+                let f = entry
+                if f.tongue_ticks > 0u8 {
+                    f.tongue_ticks -= 1u8
+                }
+                if f.jump_cooldown > 0u16 {
+                    f.jump_cooldown -= 1u16
+                }
+                s.frogs.insert(eid, f)
+            }
+        }
+    }
+
+    if s.sniffers.len() > 0u64 {
+        let keys = amb_copy_u32_keys(s.sniffers.keys_view())
+        for i in 0..keys.len() {
+            let eid = keys[i]
+            match s.sniffers.remove(eid) {
+                .Some(sn) => {
+                    if sniffer_tick(mut sn, false, false, .None, "", mut rng) is .Some(item) {
+                        events.push(.SnifferDigDrop { eid, item })
+                    }
+                    s.sniffers.insert(eid, move sn)
+                }
+                .None => ()
+            }
+        }
+    }
+
+    if s.allays.len() > 0u64 {
+        let keys = amb_copy_u32_keys(s.allays.keys_view())
+        for i in 0..keys.len() {
+            let eid = keys[i]
+            if s.allays.remove(eid) is .Some(entry) {
+                let al = entry
+                let _ = allay_tick(mut al)
+                if al.held_count > 0u8 {
+                    if allay_delivery_target(al, .None) is .Some(pt) {
+                        events.push(.AllayDeliverItem { eid, x: pt.0, y: pt.1, z: pt.2 })
+                    }
+                }
+                s.allays.insert(eid, al)
+            }
+        }
+    }
+
+    if s.copper_golems.len() > 0u64 {
+        let keys = amb_copy_u32_keys(s.copper_golems.keys_view())
+        for i in 0..keys.len() {
+            let eid = keys[i]
+            match s.copper_golems.remove(eid) {
+                .Some(g) => {
+                    if g.transport_cooldown > 0u16 {
+                        g.transport_cooldown -= 1u16
+                    }
+                    let res = copper_golem_tick_oxidation(mut g, game_time, mut rng)
+                    match res {
+                        .NoChange => {
+                            s.copper_golems.insert(eid, move g)
+                        }
+                        .OxidizedTo(ox) => {
+                            events.push(.CopperGolemOxidize { eid, oxidation: ox })
+                            s.copper_golems.insert(eid, move g)
+                        }
+                        .FreezeIntoStatue => {
+                            events.push(.CopperGolemFreezeStatue { eid })
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+
+    if s.dolphins.len() > 0u64 {
+        let keys = amb_copy_u32_keys(s.dolphins.keys_view())
+        for i in 0..keys.len() {
+            let eid = keys[i]
+            if s.dolphins.remove(eid) is .Some(entry) {
+                let d = entry
+                let _ = dolphin_tick(mut d, true)
+                s.dolphins.insert(eid, d)
+            }
+        }
+    }
+
+    if s.axolotls.len() > 0u64 {
+        let keys = amb_copy_u32_keys(s.axolotls.keys_view())
+        for i in 0..keys.len() {
+            let eid = keys[i]
+            if s.axolotls.remove(eid) is .Some(entry) {
+                let ax = entry
+                let _ = axolotl_tick(mut ax, true)
+                s.axolotls.insert(eid, ax)
+            }
+        }
+    }
+
+    if s.squids.len() > 0u64 {
+        let keys = amb_copy_u32_keys(s.squids.keys_view())
+        for i in 0..keys.len() {
+            let eid = keys[i]
+            if s.squids.remove(eid) is .Some(entry) {
+                let sq = entry
+                squid_tick(mut sq)
+                s.squids.insert(eid, sq)
+            }
+        }
+    }
+
+    if s.turtles.len() > 0u64 {
+        let keys = amb_copy_u32_keys(s.turtles.keys_view())
+        for i in 0..keys.len() {
+            let eid = keys[i]
+            if s.turtles.remove(eid) is .Some(entry) {
+                let tu = entry
+                let eggs = turtle_tick(mut tu, true, mut rng)
+                if eggs > 0u8 {
+                    events.push(.TurtleLayEggs { eid, pos: tu.home_pos, count: eggs })
+                }
+                s.turtles.insert(eid, tu)
+            }
+        }
+    }
+}

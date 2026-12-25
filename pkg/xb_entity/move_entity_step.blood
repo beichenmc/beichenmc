@@ -1,0 +1,1749 @@
+/// Entity movement step and border physics split from `move_engine.blood`.
+namespace xb_entity
+
+priv struct OmvEntityMove {
+    pos: xb_math.Vec3,
+    vel: xb_math.Vec3,
+    half: xb_math.Vec3,
+    step_height: f32,
+    on_ground: bool,
+    hc: bool,
+    vc: bool,
+    vcb: bool,
+    stuck_speed: xb_math.Vec3,
+    fall_distance: f64,
+    in_water: bool,
+    descending: bool,
+    suppressing_bounce: bool,
+    bounciness: f64,
+    gravity: f64,
+    air_drag: f64,
+    is_living: bool,
+    no_physics: bool,
+    main_support: Option<xb_math.BlockPos>,
+    on_ground_no_blocks: bool,
+    sync_position: bool,
+}
+
+priv fn omv_em_aabb(st: OmvEntityMove) -> xb_math.Aabb {
+    xb_math.Aabb.new(
+        st.pos.x - st.half.x,
+        st.pos.y,
+        st.pos.z - st.half.z,
+        st.pos.x + st.half.x,
+        st.pos.y + st.half.y * 2.0,
+        st.pos.z + st.half.z,
+    )
+}
+
+priv fn omv_em_on_pos(st: OmvEntityMove, offset: f32, world: OmvWorld, table: OmvTable) -> xb_math.BlockPos {
+    if st.main_support is .Some(on_pos) {
+        if offset <= 1.0e-5f32 {
+            return on_pos
+        }
+        let below = omv_state_at(world, table, on_pos.x, on_pos.y, on_pos.z)
+        let fence_like = (offset <= 0.5f32 && below.fence) || below.wall_gate
+        if fence_like {
+            return on_pos
+        }
+        return xb_math.BlockPos.new(on_pos.x, xb_math.floor_f64(st.pos.y - offset.to_f64()), on_pos.z)
+    }
+    xb_math.BlockPos.new(
+        xb_math.floor_f64(st.pos.x),
+        xb_math.floor_f64(st.pos.y - offset.to_f64()),
+        xb_math.floor_f64(st.pos.z),
+    )
+}
+
+priv fn omv_em_block_speed_factor(st: OmvEntityMove, world: OmvWorld, table: OmvTable) -> f32 {
+    let hx = xb_math.floor_f64(st.pos.x)
+    let hy = xb_math.floor_f64(st.pos.y)
+    let hz = xb_math.floor_f64(st.pos.z)
+    let here = omv_state_at(world, table, hx, hy, hz)
+    if here.water_like {
+        return here.speed_factor
+    }
+    if here.speed_factor == 1.0f32 {
+        let p = omv_em_on_pos(st, 0.500001f32, world, table)
+        omv_state_at(world, table, p.x, p.y, p.z).speed_factor
+    } else {
+        here.speed_factor
+    }
+}
+
+priv fn omv_em_check_supporting_block(
+    mut st: OmvEntityMove,
+    on_ground: bool,
+    movement: Option<xb_math.Vec3>,
+    world: OmvWorld,
+    table: OmvTable,
+) {
+    if on_ground {
+        let bb = omv_em_aabb(st)
+        let test_area = xb_math.Aabb.new(bb.min_x, bb.min_y - 1.0e-6, bb.min_z, bb.max_x, bb.min_y, bb.max_z)
+        let supporting = omv_find_supporting_block(test_area, st.pos, world, table)
+        if supporting.is_some() || st.on_ground_no_blocks {
+            st.main_support = supporting
+        } else if movement is .Some(m) {
+            let moved_back = xb_math.Aabb.new(
+                test_area.min_x - m.x, test_area.min_y, test_area.min_z - m.z,
+                test_area.max_x - m.x, test_area.max_y, test_area.max_z - m.z,
+            )
+            supporting = omv_find_supporting_block(moved_back, st.pos, world, table)
+            st.main_support = supporting
+        }
+        st.on_ground_no_blocks = supporting.is_none()
+    } else {
+        st.on_ground_no_blocks = false
+        st.main_support = .None
+    }
+}
+
+priv fn omv_honey_is_sliding_down(st: OmvEntityMove, pos: xb_math.BlockPos) -> bool {
+    if st.on_ground {
+        return false
+    }
+    if st.pos.y > pos.y.to_f64() + 0.9375 - 1.0e-7 {
+        return false
+    }
+    if st.vel.y / 0.9800000190734863 + 0.08 >= -0.08 {
+        return false
+    }
+    let dx = std.f64.abs(pos.x.to_f64() + 0.5 - st.pos.x)
+    let dz = std.f64.abs(pos.z.to_f64() + 0.5 - st.pos.z)
+    let overlap = 0.4375 + st.half.x
+    dx + 1.0e-7 > overlap || dz + 1.0e-7 > overlap
+}
+
+priv fn omv_honey_slide(vel: xb_math.Vec3, on_ground: bool) -> xb_math.Vec3 {
+    let old_y = vel.y / 0.9800000190734863 + 0.08
+    if old_y < -0.13 {
+        let f = -0.05 / old_y
+        xb_math.Vec3.new(vel.x * f, (-0.05 - 0.08) * 0.9800000190734863, vel.z * f)
+    } else {
+        xb_math.Vec3.new(vel.x, (-0.05 - 0.08) * 0.9800000190734863, vel.z)
+    }
+}
+
+priv fn omv_honey_walk(
+    mut st: OmvEntityMove,
+    from: xb_math.Vec3,
+    to: xb_math.Vec3,
+    max_iterations: i32,
+    mut visited: Vec<xb_math.BlockPos>,
+    world: OmvWorld,
+    table: OmvTable,
+    water_resets_fall: bool,
+) -> i32 {
+    let half = st.half
+    let margin = OMV_STEP_EPS
+    let target = xb_math.Aabb.new(to.x - half.x, to.y, to.z - half.z, to.x + half.x, to.y + half.y * 2.0, to.z + half.z)
+    let target_d = xb_math.Aabb.new(target.min_x + margin, target.min_y + margin, target.min_z + margin, target.max_x - margin, target.max_y - margin, target.max_z - margin)
+    let entries = omv_intersected_between(from, to, target_d)
+    let iterations = 0i32
+    for ei in 0..entries.len() {
+        let entry = entries[ei]
+        let pos = entry.0
+        let iteration = entry.1
+        if iteration >= max_iterations {
+            break
+        }
+        iterations = iteration
+        let state = omv_state_at(world, table, pos.x, pos.y, pos.z)
+        if state.fluid_type == 1u8 && !omv_pos_contains(visited, pos) {
+            let box_at_from = xb_math.Aabb.new(from.x - half.x, from.y, from.z - half.z, from.x + half.x, from.y + half.y * 2.0, from.z + half.z)
+            if omv_collided_with_fluid(world, table, pos, from, to, box_at_from) {
+                visited.push(pos)
+                st.in_water = true
+                if water_resets_fall {
+                    st.fall_distance = 0.0
+                }
+            }
+        }
+        if state.honey && !omv_pos_contains(visited, pos) {
+            visited.push(pos)
+            if omv_honey_is_sliding_down(st, pos) {
+                st.vel = omv_honey_slide(st.vel, st.on_ground)
+                st.fall_distance = 0.0
+            }
+        }
+    }
+    iterations + 1i32
+}
+
+priv fn omv_honey_after_move(
+    mut st: OmvEntityMove,
+    from: xb_math.Vec3,
+    to: xb_math.Vec3,
+    original: Option<xb_math.Vec3>,
+    world: OmvWorld,
+    table: OmvTable,
+    water_resets_fall: bool,
+) {
+    let visited: Vec<xb_math.BlockPos> = []
+    let budget = 16i32
+    let actual = xb_math.Vec3.new(to.x - from.x, to.y - from.y, to.z - from.z)
+    let moved = actual.x * actual.x + actual.y * actual.y + actual.z * actual.z > 0.0
+    if original is .Some(orig) && moved {
+        let axes: Vec<i32> = if std.f64.abs(orig.x) < std.f64.abs(orig.z) { [1, 2, 0] } else { [1, 0, 2] }
+        let pos = from
+        for ai in 0..3u64 {
+            let axis = axes[ai]
+            let amount = if axis == 0 { actual.x } else if axis == 1 { actual.y } else { actual.z }
+            if amount != 0.0 {
+                let next = if axis == 0 {
+                    xb_math.Vec3.new(pos.x + amount, pos.y, pos.z)
+                } else if axis == 1 {
+                    xb_math.Vec3.new(pos.x, pos.y + amount, pos.z)
+                } else {
+                    xb_math.Vec3.new(pos.x, pos.y, pos.z + amount)
+                }
+                budget -= omv_honey_walk(mut st, pos, next, budget, mut visited, world, table, water_resets_fall)
+                pos = next
+            }
+        }
+    } else {
+        budget -= omv_honey_walk(mut st, from, to, budget, mut visited, world, table, water_resets_fall)
+    }
+    if budget <= 0i32 {
+        let _ = omv_honey_walk(mut st, to, to, 1i32, mut visited, world, table, water_resets_fall)
+    }
+}
+
+priv fn omv_should_apply_movement(requested: xb_math.Vec3, clipped: xb_math.Vec3) -> bool {
+    let len = clipped.x * clipped.x + clipped.y * clipped.y + clipped.z * clipped.z
+    len > 1.0e-7 || requested.x * requested.x + requested.y * requested.y + requested.z * requested.z - len < 1.0e-7
+}
+
+priv fn omv_restitute(
+    suppressing_bounce: bool,
+    bounciness: f64,
+    gravity: f64,
+    air_drag: f64,
+    effect_restitution: f32,
+    is_living: bool,
+    effect_suppresses: bool,
+    current: xb_math.Vec3,
+    movement: xb_math.Vec3,
+    x_coll: bool,
+    z_coll: bool,
+    v_coll: bool,
+    v_coll_below: bool,
+) -> (xb_math.Vec3, bool) {
+    let restitution = if suppressing_bounce { 0.0 } else { bounciness }
+    let after = current
+    if x_coll {
+        after = xb_math.Vec3.new(-current.x * restitution, after.y, after.z)
+    }
+    if z_coll {
+        after = xb_math.Vec3.new(after.x, after.y, -current.z * restitution)
+    }
+    let bounced = restitution > 0.0 && (x_coll || z_coll)
+    let bounced_out = bounced
+    if v_coll {
+        let r = restitution
+        if v_coll_below {
+            let block_b = if is_living { effect_restitution } else { effect_restitution * 0.8f32 }
+            if !(-current.y <= gravity) && !suppressing_bounce && !effect_suppresses {
+                if block_b.to_f64() > r {
+                    r = block_b.to_f64()
+                }
+            } else {
+                r = 0.0
+            }
+        }
+        let g_comp = 0.0
+        let eff_drag = 1.0
+        if r > 0.0 {
+            let portion = movement.y / current.y
+            g_comp = portion * gravity
+            eff_drag = 1.0 + portion * (air_drag - 1.0)
+        }
+        if r > 0.0 {
+            bounced_out = true
+        }
+        after = xb_math.Vec3.new(after.x, (g_comp - current.y) * eff_drag * r, after.z)
+    }
+    (after, bounced_out)
+}
+
+priv fn omv_clip_fall_reset(world: OmvWorld, table: OmvTable, from: xb_math.Vec3, to: xb_math.Vec3) -> bool {
+    let min_x = omv_floor_i(std.f64.min(from.x, to.x)) - 1
+    let max_x = omv_floor_i(std.f64.max(from.x, to.x)) + 1
+    let min_y = omv_floor_i(std.f64.min(from.y, to.y)) - 1
+    let max_y = omv_floor_i(std.f64.max(from.y, to.y)) + 1
+    let min_z = omv_floor_i(std.f64.min(from.z, to.z)) - 1
+    let max_z = omv_floor_i(std.f64.max(from.z, to.z)) + 1
+    let x = min_x
+    while x <= max_x {
+        let y = min_y
+        while y <= max_y {
+            let z = min_z
+            while z <= max_z {
+                let st = omv_state_at(world, table, x, y, z)
+                if st.fall_reset {
+                    let cell = xb_math.Aabb.new(x.to_f64(), y.to_f64(), z.to_f64(), x.to_f64() + 1.0, y.to_f64() + 1.0, z.to_f64() + 1.0)
+                    if cell.contains_vec(from) || cell.contains_vec(to) || omv_clip_box(cell, from, to).is_some() {
+                        return true
+                    }
+                }
+                if st.fluid_type == 1u8 {
+                    let h = omv_fluid_height_at(world, table, x, y, z)
+                    if h > 0.0 {
+                        let cell = xb_math.Aabb.new(x.to_f64(), y.to_f64(), z.to_f64(), x.to_f64() + 1.0, y.to_f64() + h, z.to_f64() + 1.0)
+                        if cell.contains_vec(from) || cell.contains_vec(to) || omv_clip_box(cell, from, to).is_some() {
+                            return true
+                        }
+                    }
+                }
+                z += 1
+            }
+            y += 1
+        }
+        x += 1
+    }
+    false
+}
+
+priv fn omv_entity_move_step(
+    mut st: OmvEntityMove,
+    delta_in: xb_math.Vec3,
+    world: OmvWorld,
+    table: OmvTable,
+) {
+    if st.no_physics {
+        let from = st.pos
+        st.pos = xb_math.Vec3.new(st.pos.x + delta_in.x, st.pos.y + delta_in.y, st.pos.z + delta_in.z)
+        st.hc = false
+        st.vc = false
+        st.vcb = false
+        let to = st.pos
+        omv_honey_after_move(mut st, from, to, .None, world, table, false)
+        return
+    }
+    let start = st.pos
+    let recorded: Option<xb_math.Vec3> = .None
+    let delta = delta_in
+    let stuck_len = st.stuck_speed.x * st.stuck_speed.x + st.stuck_speed.y * st.stuck_speed.y + st.stuck_speed.z * st.stuck_speed.z
+    if stuck_len > 1.0e-7 {
+        delta = xb_math.Vec3.new(delta.x * st.stuck_speed.x, delta.y * st.stuck_speed.y, delta.z * st.stuck_speed.z)
+        st.stuck_speed = xb_math.Vec3.ZERO
+        st.vel = xb_math.Vec3.ZERO
+    }
+    let aabb = omv_em_aabb(st)
+    let (movement, _flags) = omv_collide(aabb, delta, st.step_height, st.on_ground, world, table, [])
+    let movement_len = movement.x * movement.x + movement.y * movement.y + movement.z * movement.z
+    if omv_should_apply_movement(delta, movement) {
+        recorded = .Some(delta)
+        if st.fall_distance != 0.0 && movement_len >= 1.0 {
+            let len = std.f64.sqrt(movement_len)
+            let check = std.num.min(len, 8.0)
+            let to = xb_math.Vec3.new(
+                st.pos.x + movement.x / len * check,
+                st.pos.y + movement.y / len * check,
+                st.pos.z + movement.z / len * check,
+            )
+            if omv_clip_fall_reset(world, table, st.pos, to) {
+                st.fall_distance = 0.0
+            }
+        }
+        st.pos = xb_math.Vec3.new(st.pos.x + movement.x, st.pos.y + movement.y, st.pos.z + movement.z)
+    }
+    let x_collision = !omv_mth_equal(delta.x, movement.x)
+    let z_collision = !omv_mth_equal(delta.z, movement.z)
+    st.hc = x_collision || z_collision
+    let moved_vertically = std.f64.abs(delta.y) > 0.0
+    st.vc = delta.y != movement.y
+    st.vcb = st.vc && delta.y < 0.0
+    st.on_ground = st.vcb
+    omv_em_check_supporting_block(mut st, st.on_ground, .Some(movement), world, table)
+    let effect_pos = omv_em_on_pos(st, 0.2f32, world, table)
+    let effect_state = omv_state_at(world, table, effect_pos.x, effect_pos.y, effect_pos.z)
+    if st.in_water {
+        st.fall_distance = 0.0
+    } else if st.pos.y < start.y {
+        st.fall_distance -= st.pos.y - start.y
+    }
+    if st.on_ground {
+        st.fall_distance = 0.0
+    }
+    if (moved_vertically && st.vc) || st.hc {
+        let (after, bounced) = omv_restitute(
+            st.suppressing_bounce,
+            st.bounciness,
+            st.gravity,
+            st.air_drag,
+            effect_state.bounce,
+            st.is_living,
+            effect_state.suppress_bounce,
+            st.vel,
+            movement,
+            x_collision,
+            z_collision,
+            st.vc,
+            st.vcb,
+        )
+        st.vel = after
+        if bounced {
+            st.sync_position = true
+        }
+    }
+    let sf = omv_em_block_speed_factor(st, world, table)
+    if sf != 1.0f32 {
+        st.vel = xb_math.Vec3.new(st.vel.x * sf.to_f64(), st.vel.y, st.vel.z * sf.to_f64())
+    }
+    let to = st.pos
+    omv_honey_after_move(mut st, start, to, recorded, world, table, true)
+}
+
+// ---------------------------------------------------------------------------
+// entity_move case parsing / output
+// ---------------------------------------------------------------------------
+
+priv fn omv_em_border_of(case: std.json.Cursor) -> Result<Option<OmvBorder>, str> {
+    let .Some(bc) = omv_field(case, "border") else { return .Ok(.None) }
+    if omv_is_null(bc) {
+        return .Ok(.None)
+    }
+    let .Some(cx) = omv_opt_f64(bc, "center_x") else { return .Err("no number center_x") }
+    let .Some(cz) = omv_opt_f64(bc, "center_z") else { return .Err("no number center_z") }
+    if omv_field(bc, "lerp") is .Some(lerp) {
+        if omv_is_null(lerp) {
+            let .Some(sz) = omv_opt_f64(bc, "size") else { return .Err("no number size") }
+            return .Ok(.Some(omv_border_static(cx, cz, sz)))
+        }
+        let .Some(from) = omv_opt_f64(lerp, "from") else { return .Err("no number from") }
+        let .Some(to) = omv_opt_f64(lerp, "to") else { return .Err("no number to") }
+        let .Some(dur_i) = omv_opt_i64(lerp, "duration") else { return .Err("no lerp duration") }
+        let .Some(el_i) = omv_opt_i64(lerp, "elapsed") else { return .Err("no lerp elapsed") }
+        .Ok(.Some(omv_border_lerp(cx, cz, from, to, dur_i.to_u64(), el_i.to_u64())))
+    } else {
+        let .Some(sz) = omv_opt_f64(bc, "size") else { return .Err("no number size") }
+        .Ok(.Some(omv_border_static(cx, cz, sz)))
+    }
+}
+
+priv fn omv_border_static(cx: f64, cz: f64, size: f64) -> OmvBorder {
+    let half = size / 2.0
+    OmvBorder {
+        min_x: std.num.clamp(cx - half, -29999984.0, 29999984.0),
+        min_z: std.num.clamp(cz - half, -29999984.0, 29999984.0),
+        max_x: std.num.clamp(cx + half, -29999984.0, 29999984.0),
+        max_z: std.num.clamp(cz + half, -29999984.0, 29999984.0),
+    }
+}
+
+priv fn omv_border_lerp(cx: f64, cz: f64, from: f64, to: f64, ticks: u64, elapsed: u64) -> OmvBorder {
+    // WorldBorderState: set_size(from), lerp_size_between(from, to, ticks), tick() elapsed times.
+    let size = from
+    let prev = from
+    let moving = from != to
+    let lf = from
+    let lt = to
+    let total = ticks
+    let left = ticks
+    let size_v = if from == to { to } else if ticks == 0u64 { to } else { from }
+    size = size_v
+    prev = size_v
+    if from == to {
+        moving = false
+    }
+    let e = 0u64
+    while e < elapsed {
+        if moving {
+            if left == 0u64 {
+                prev = size
+                size = lt
+                moving = false
+                left = 0u64
+                total = 0u64
+            } else {
+                left -= 1u64
+                prev = size
+                if left == 0u64 {
+                    prev = size
+                    size = lt
+                    moving = false
+                    left = 0u64
+                    total = 0u64
+                } else {
+                    let progress = (total - left).to_f64() / total.to_f64()
+                    if progress < 1.0 {
+                        size = lf + progress * (lt - lf)
+                    } else {
+                        size = lt
+                    }
+                }
+            }
+        }
+        e += 1u64
+    }
+    let wall_size = if moving { prev } else { size }
+    let half = wall_size / 2.0
+    let lim = 29999984.0
+    OmvBorder {
+        min_x: std.num.clamp(cx - half, -lim, lim),
+        min_z: std.num.clamp(cz - half, -lim, lim),
+        max_x: std.num.clamp(cx + half, -lim, lim),
+        max_z: std.num.clamp(cz + half, -lim, lim),
+    }
+}
+
+priv fn omv_em_entity_params(kind: str) -> Result<(f64, f64, f64, f64, f64, bool), str> {
+    // compute_modified_friction(0.98, 1.0) = (float)(0.98 + (0.98 - 1.0) * 1.0) -> f32 widened
+    let living_drag = (1.0f32 - (1.0f32 - 0.98f32) * 1.0f32).to_f64()
+    if kind == "zombie" {
+        return .Ok((0.6f32.to_f64(), 1.95f32.to_f64(), 0.6, 0.08, living_drag, true))
+    }
+    if kind == "blaze" {
+        return .Ok((0.6f32.to_f64(), 1.8f32.to_f64(), 0.6, 0.08, living_drag, true))
+    }
+    if kind == "item" {
+        return .Ok((0.25, 0.25, 0.0, 0.04, 0.98f32.to_f64(), false))
+    }
+    if kind == "boat" {
+        return .Ok((1.375, 0.5625, 0.0, 0.04, 1.0, false))
+    }
+    if kind == "firework" {
+        return .Ok((0.25, 0.25, 0.0, 0.0, 0.98f32.to_f64(), false))
+    }
+    .Err("entity kind $kind")
+}
+
+priv fn omv_em_parse_blocks(case: std.json.Cursor, reg: xb_data.BlockRegistry) -> Result<Map<i64, u32>, str> {
+    let cells: Map<i64, u32> = Map.new()
+    let .Some(blocks) = omv_field(case, "blocks") else { return .Ok(cells) }
+    let bcur = blocks
+    loop {
+        let el_opt = omv_next_elem(mut bcur)
+        let .Some(entry) = el_opt else { break }
+        let .Some(cx) = omv_idx(entry, 0u64) else { return .Err("block entry length") }
+        let .Some(cy) = omv_idx(entry, 1u64) else { return .Err("block entry length") }
+        let .Some(cz) = omv_idx(entry, 2u64) else { return .Err("block entry length") }
+        let .Some(cname) = omv_idx(entry, 3u64) else { return .Err("block entry length") }
+        let .Some(x) = omv_scalar_i64(cx) else { return .Err("block x") }
+        let .Some(y) = omv_scalar_i64(cy) else { return .Err("block y") }
+        let .Some(z) = omv_scalar_i64(cz) else { return .Err("block z") }
+        let .Some(name) = omv_scalar_str(cname) else { return .Err("block name") }
+        let props: Map<str, str> = Map.new()
+        if omv_idx(entry, 4u64) is .Some(pc) {
+            let pcur = pc
+            loop {
+                let pf_opt = omv_next_field(mut pcur)
+                let .Some(pf) = pf_opt else { break }
+                let k = omv_field_key(pf)?
+                let .Some(v) = omv_scalar_str(pf.value) else { return .Err("prop $k is not a string") }
+                props.insert(k, v)
+            }
+        }
+        let .Some(sid) = reg.state_from_name_and_props(name, props) else {
+            return .Err("unknown block $name")
+        }
+        cells.insert(omv_pack_pos(x.to_i32(), y.to_i32(), z.to_i32()), sid)
+    }
+    .Ok(cells)
+}
+
+priv fn omv_em_run_case(case: std.json.Cursor, reg: xb_data.BlockRegistry, table: OmvTable) -> Result<str, str> {
+    let .Some(kind_c) = omv_field(case, "entity") else { return .Err("no entity") }
+    let .Some(kind) = omv_scalar_str(kind_c) else { return .Err("no entity") }
+    let (w, h, step, gravity, air_drag, living) = omv_em_entity_params(kind)?
+    let .Some(pos_c) = omv_field(case, "pos") else { return .Err("no vector pos") }
+    let pos = omv_vec_of_nums(pos_c)?
+    let .Some(vel_c) = omv_field(case, "vel") else { return .Err("no vector vel") }
+    let vel = omv_vec_of_nums(vel_c)?
+    let on_ground = omv_flag(case, "on_ground")
+    let stuck: Option<xb_math.Vec3> = if omv_field(case, "stuck") is .Some(sc) { .Some(omv_vec_of_nums(sc)?) } else { .None }
+    let fall = match omv_opt_f64(case, "fall") { .Some(f) => f, .None => 0.0 }
+    let stuck_speed = if stuck is .Some(sv) { sv } else { xb_math.Vec3.ZERO }
+    let fall_v = if stuck.is_some() { 0.0 } else { fall }
+    let cells = omv_em_parse_blocks(case, reg)?
+    let border = omv_em_border_of(case)?
+    let world = OmvWorld { cells, border }
+    let st = OmvEntityMove {
+        pos,
+        vel,
+        half: xb_math.Vec3.new(w / 2.0, h / 2.0, w / 2.0),
+        step_height: step.to_f32(),
+        on_ground,
+        hc: false,
+        vc: false,
+        vcb: false,
+        stuck_speed,
+        fall_distance: fall_v,
+        in_water: omv_flag(case, "in_water"),
+        descending: omv_flag(case, "sneak"),
+        suppressing_bounce: omv_flag(case, "sneak"),
+        bounciness: match omv_opt_f64(case, "bounciness") { .Some(b) => b, .None => 0.0 },
+        gravity,
+        air_drag,
+        is_living: living,
+        no_physics: omv_flag(case, "no_physics"),
+        main_support: .None,
+        on_ground_no_blocks: false,
+        sync_position: false,
+    }
+    let lines: Vec<str> = []
+    lines.push("params g=${omv_hex64(gravity)} drag=${omv_hex64(air_drag)} step=${omv_hex64(step.to_f32().to_f64())} w=${omv_hex64(st.half.x * 2.0)} h=${omv_hex64(st.half.y * 2.0)}")
+    let .Some(deltas_c) = omv_field(case, "deltas") else { return .Err("no deltas") }
+    let dcur = deltas_c
+    let tick = 0i64
+    loop {
+        let el_opt = omv_next_elem(mut dcur)
+        let .Some(dc) = el_opt else { break }
+        let delta = omv_vec_of_nums(dc)?
+        omv_entity_move_step(mut st, delta, world, table)
+        lines.push("t${tick} pos=${omv_hex64(st.pos.x)},${omv_hex64(st.pos.y)},${omv_hex64(st.pos.z)} vel=${omv_hex64(st.vel.x)},${omv_hex64(st.vel.y)},${omv_hex64(st.vel.z)} hc=${omv_b01(st.hc)} vc=${omv_b01(st.vc)} vb=${omv_b01(st.vcb)} og=${omv_b01(st.on_ground)} fall=${omv_hex64(st.fall_distance)}")
+        tick += 1i64
+    }
+    .Ok(std.text.join(lines, "\n"))
+}
+
+
+// ---------------------------------------------------------------------------
+// Player + vehicle move simulation
+// ---------------------------------------------------------------------------
+
+priv struct OmvPlayer {
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+    hc: bool,
+    fall_distance: f64,
+    last_fall_distance: f64,
+    gamemode: i32,
+    gliding: bool,
+    allow_flight: bool,
+    first_good_x: f64,
+    first_good_y: f64,
+    first_good_z: f64,
+    last_good_x: f64,
+    last_good_y: f64,
+    last_good_z: f64,
+    delta_x: f64,
+    delta_y: f64,
+    delta_z: f64,
+    expected_x: f64,
+    expected_y: f64,
+    expected_z: f64,
+    received_move_count: i64,
+    known_move_count: i64,
+    received_position_this_tick: bool,
+    awaiting: bool,
+    awaiting_x: f64,
+    awaiting_y: f64,
+    awaiting_z: f64,
+    awaiting_teleport: i32,
+    awaiting_time: i64,
+    client_is_floating: bool,
+    above_ground_ticks: i32,
+    vehicle: i32,
+    last_vehicle: i32,
+    vehicle_first_x: f64,
+    vehicle_first_y: f64,
+    vehicle_first_z: f64,
+    vehicle_last_x: f64,
+    vehicle_last_y: f64,
+    vehicle_last_z: f64,
+    client_vehicle_is_floating: bool,
+    above_ground_vehicle_ticks: i32,
+    vehicle_last_reset_at: i64,
+    boarding_cooldown: i32,
+    disconnected: bool,
+    pose: i32,
+}
+
+priv struct OmvVehicle {
+    kind: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    feet_y: Option<f64>,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+    fall_distance: f64,
+    passengers: Vec<i32>,
+    boat_status: i32,
+    boat_old_status: i32,
+    water_level: f64,
+    land_friction: f32,
+    out_of_control_ticks: f64,
+    last_yd: f64,
+    delta_rotation: f64,
+    cart_flipped: bool,
+    cart_on_rails: bool,
+}
+
+priv struct OmvServer {
+    player: OmvPlayer,
+    vehicle: Option<OmvVehicle>,
+    world: OmvWorld,
+    table: OmvTable,
+    tick_count: i64,
+    ev_has_tp: bool,
+    ev_tp_id: i32,
+    ev_tp_x: f64,
+    ev_tp_y: f64,
+    ev_tp_z: f64,
+    ev_tp_yaw: f32,
+    ev_tp_xrot: f32,
+    ev_tp_rel: i32,
+    ev_has_vtp: bool,
+    ev_vtp_x: f64,
+    ev_vtp_y: f64,
+    ev_vtp_z: f64,
+    ev_vtp_yaw: f32,
+    ev_vtp_xrot: f32,
+    ev_kick: Option<str>,
+}
+
+priv fn omv_ev_reset(mut srv: OmvServer) {
+    srv.ev_has_tp = false
+    srv.ev_tp_id = 0
+    srv.ev_tp_x = 0.0
+    srv.ev_tp_y = 0.0
+    srv.ev_tp_z = 0.0
+    srv.ev_tp_yaw = 0.0f32
+    srv.ev_tp_xrot = 0.0f32
+    srv.ev_tp_rel = 0
+    srv.ev_has_vtp = false
+    srv.ev_vtp_x = 0.0
+    srv.ev_vtp_y = 0.0
+    srv.ev_vtp_z = 0.0
+    srv.ev_vtp_yaw = 0.0f32
+    srv.ev_vtp_xrot = 0.0f32
+    srv.ev_kick = .None
+}
+
+priv fn omv_ev_text(srv: OmvServer) -> str {
+    if srv.ev_kick is .Some(k) {
+        return "kick ${k}"
+    }
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    let any = false
+    if srv.ev_has_tp {
+        out.push_str("tp id=${srv.ev_tp_id} pos=${omv_hex64(srv.ev_tp_x)},${omv_hex64(srv.ev_tp_y)},${omv_hex64(srv.ev_tp_z)} rot=${omv_hex32(srv.ev_tp_yaw)},${omv_hex32(srv.ev_tp_xrot)} rel=${srv.ev_tp_rel}")
+        any = true
+    }
+    if srv.ev_has_vtp {
+        if any {
+            out.push_str(" ; ")
+        }
+        out.push_str("vtp pos=${omv_hex64(srv.ev_vtp_x)},${omv_hex64(srv.ev_vtp_y)},${omv_hex64(srv.ev_vtp_z)} rot=${omv_hex32(srv.ev_vtp_yaw)},${omv_hex32(srv.ev_vtp_xrot)}")
+        any = true
+    }
+    if !any {
+        return "ok"
+    }
+    out.to_str() ?? "ok"
+}
+
+priv fn omv_player_state(srv: OmvServer) -> str {
+    "pos=${omv_hex64(srv.player.x)},${omv_hex64(srv.player.y)},${omv_hex64(srv.player.z)} on=${omv_b01(srv.player.on_ground)} fall=${omv_hex64(srv.player.fall_distance)}"
+}
+
+priv fn omv_vehicle_feet_y(v: OmvVehicle) -> f64 {
+    let half_y = omv_vehicle_half_y(v)
+    let fy = v.y - half_y
+    if v.kind == 1 {
+        match v.feet_y {
+            .Some(fyy) => {
+                if fyy + half_y == v.y {
+                    fy = fyy
+                }
+            },
+            .None => {},
+        }
+    }
+    fy
+}
+
+priv fn omv_vehicle_text(v: OmvVehicle) -> str {
+    let fy = omv_vehicle_feet_y(v)
+    "veh=${omv_hex64(v.x)},${omv_hex64(fy)},${omv_hex64(v.z)} von=${omv_b01(v.on_ground)} vfall=${omv_hex64(v.fall_distance)} vvel=${omv_hex64(v.vx)},${omv_hex64(v.vy)},${omv_hex64(v.vz)}"
+}
+
+priv fn omv_vehicle_state_text(srv: OmvServer) -> str {
+    if srv.vehicle is .Some(v) {
+        omv_vehicle_text(v)
+    } else {
+        "veh=missing"
+    }
+}
+
+priv fn omv_vehicle_dims(kind: i32) -> (f32, f32) {
+    if kind == 0 {
+        return (1.375f32, 0.5625f32)
+    }
+    if kind == 1 {
+        return (0.98f32, 0.7f32)
+    }
+    if kind == 2 {
+        return (1.3964844f32, 1.6f32)
+    }
+    if kind == 3 {
+        return (0.9f32, 1.87f32)
+    }
+    if kind == 4 {
+        return (0.9f32, 1.7f32)
+    }
+    if kind == 5 {
+        return (1.7f32, 2.375f32)
+    }
+    if kind == 6 {
+        return (4.0f32, 4.0f32)
+    }
+    (0.9f32, 0.9f32)
+}
+
+priv fn omv_vehicle_half_y(v: OmvVehicle) -> f64 {
+    let (_, h) = omv_vehicle_dims(v.kind)
+    h.to_f64() / 2.0
+}
+
+priv fn omv_vehicle_feet(v: OmvVehicle) -> xb_math.Vec3 {
+    xb_math.Vec3.new(v.x, omv_vehicle_feet_y(v), v.z)
+}
+
+priv fn omv_veh_aabb(kind: i32, x: f64, y: f64, z: f64) -> xb_math.Aabb {
+    let (w, h) = omv_vehicle_dims(kind)
+    let hw = w.to_f64() / 2.0
+    let hh = h.to_f64() / 2.0
+    xb_math.Aabb.new(x - hw, y - hh, z - hw, x + hw, y + hh, z + hw)
+}
+
+priv fn omv_player_box(pose: i32, x: f64, y: f64, z: f64) -> xb_math.Aabb {
+    let w = if pose == 4 { 0.2 } else { 0.6 }
+    let h = if pose == 4 { 0.2 } else if pose == 1 { 1.5 } else if pose == 2 || pose == 3 { 0.6 } else { 1.8 }
+    let hw = w / 2.0
+    xb_math.Aabb.new(x - hw, y, z - hw, x + hw, y + h, z + hw)
+}
+
+priv fn omv_can_fit(world: OmvWorld, table: OmvTable, pose: i32, x: f64, y: f64, z: f64) -> bool {
+    let b = omv_player_box(pose, x, y, z)
+    let s = OMV_EPS
+    let d = xb_math.Aabb.new(b.min_x + s, b.min_y + s, b.min_z + s, b.max_x - s, b.max_y - s, b.max_z - s)
+    !omv_box_collides(d, world, table, [])
+}
+
+priv fn omv_pose_at(world: OmvWorld, table: OmvTable, current_pose: i32, desired: i32, spectator: bool, x: f64, y: f64, z: f64) -> i32 {
+    if spectator {
+        if !omv_can_fit(world, table, 2, x, y, z) {
+            return current_pose
+        }
+        if omv_can_fit(world, table, desired, x, y, z) {
+            return desired
+        }
+        if omv_can_fit(world, table, 1, x, y, z) {
+            return 1
+        }
+        return 2
+    }
+    if omv_can_fit(world, table, desired, x, y, z) {
+        return desired
+    }
+    if desired == 2 || desired == 3 {
+        return current_pose
+    }
+    if !omv_can_fit(world, table, 2, x, y, z) {
+        return current_pose
+    }
+    if desired != 1 && omv_can_fit(world, table, 1, x, y, z) {
+        return 1
+    }
+    2
+}
+
+priv fn omv_wrap_deg_f32(v: f32) -> f32 {
+    let d = v % 360.0f32
+    if d >= 180.0f32 {
+        return d - 360.0f32
+    }
+    if d < -180.0f32 {
+        return d + 360.0f32
+    }
+    d
+}
+
+priv fn omv_snap_x_rot(v: f32) -> f32 {
+    if v < -90.0f32 {
+        -90.0f32
+    } else if v > 90.0f32 {
+        90.0f32
+    } else {
+        v
+    }
+}
+
+priv fn omv_clamp_horiz(v: f64) -> f64 {
+    std.num.clamp(v, -3.0e7, 3.0e7)
+}
+
+priv fn omv_accumulate_fall(current: f64, dy: f64) -> f64 {
+    if dy < 0.0 { current - dy } else { current }
+}
+
+priv fn omv_check_fall_accum(current: f64, dy: f64) -> f64 {
+    if dy > -0.5 && current > 1.0 { 1.0 } else { current }
+}
+
+priv fn omv_contains_invalid(x: f64, y: f64, z: f64, yaw: f32, xrot: f32) -> bool {
+    std.f64.is_nan(x) || std.f64.is_nan(y) || std.f64.is_nan(z) || !std.f32.is_finite(yaw) || !std.f32.is_finite(xrot)
+}
+
+priv fn omv_send_teleport(mut srv: OmvServer, x: f64, y: f64, z: f64, packet_yaw: f32, packet_xrot: f32, relatives: i32) {
+    if relatives == 0 {
+        srv.player.yaw = packet_yaw
+        srv.player.pitch = packet_xrot
+    }
+    srv.player.delta_x = 0.0
+    srv.player.delta_y = 0.0
+    srv.player.delta_z = 0.0
+    srv.player.x = x
+    srv.player.y = y
+    srv.player.z = z
+    srv.player.awaiting = true
+    srv.player.awaiting_x = x
+    srv.player.awaiting_y = y
+    srv.player.awaiting_z = z
+    srv.player.awaiting_teleport += 1i32
+    srv.player.awaiting_time = srv.tick_count
+    srv.player.first_good_x = x
+    srv.player.first_good_y = y
+    srv.player.first_good_z = z
+    srv.player.last_good_x = x
+    srv.player.last_good_y = y
+    srv.player.last_good_z = z
+    srv.ev_has_tp = true
+    srv.ev_tp_id = srv.player.awaiting_teleport
+    srv.ev_tp_x = x
+    srv.ev_tp_y = y
+    srv.ev_tp_z = z
+    srv.ev_tp_yaw = packet_yaw
+    srv.ev_tp_xrot = packet_xrot
+    srv.ev_tp_rel = omv_popcount(relatives)
+}
+
+priv fn omv_popcount(v: i32) -> i32 {
+    let x = v
+    let c = 0i32
+    while x != 0i32 {
+        c += x & 1i32
+        x = x >> 1i32
+    }
+    c
+}
+
+priv fn omv_player_teleport(mut srv: OmvServer, x: f64, y: f64, z: f64, yaw: f32, xrot: f32) {
+    srv.player.fall_distance = 0.0
+    srv.player.last_fall_distance = 0.0
+    omv_send_teleport(mut srv, x, y, z, yaw, xrot, 0)
+}
+
+priv fn omv_disconnect(mut srv: OmvServer, key: str) {
+    srv.ev_kick = .Some(key.clone())
+    srv.player.disconnected = true
+}
+
+priv fn omv_no_blocks_around_player(srv: OmvServer, pose: i32, x: f64, y: f64, z: f64) -> bool {
+    let b = omv_player_box(pose, x, y, z)
+    let aabb = xb_math.Aabb.new(b.min_x - 0.0625, b.min_y - 0.0625 - 0.55, b.min_z - 0.0625, b.max_x + 0.0625, b.max_y + 0.0625 - 0.55, b.max_z + 0.0625)
+    let x0 = xb_math.floor_f64(aabb.min_x)
+    let x1 = xb_math.floor_f64(aabb.max_x - 1.0e-7)
+    let y0 = xb_math.floor_f64(aabb.min_y)
+    let y1 = xb_math.floor_f64(aabb.max_y - 1.0e-7)
+    let z0 = xb_math.floor_f64(aabb.min_z)
+    let z1 = xb_math.floor_f64(aabb.max_z - 1.0e-7)
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                if !omv_state_at(srv.world, srv.table, bx, by, bz).air {
+                    return false
+                }
+                bz += 1
+            }
+            by += 1
+        }
+        bx += 1
+    }
+    true
+}
+
+priv fn omv_living_on_climbable(srv: OmvServer, fx: i32, fy: i32, fz: i32) -> bool {
+    let st = omv_state_at(srv.world, srv.table, fx, fy, fz)
+    st.climbable
+}
+
+priv fn omv_move_player(
+    mut srv: OmvServer,
+    has_pos: bool,
+    px: f64,
+    py: f64,
+    pz: f64,
+    has_rot: bool,
+    ryaw: f32,
+    rpitch: f32,
+    on_ground: bool,
+    hc: bool,
+) {
+    let p_x = srv.player.x
+    let p_y = srv.player.y
+    let p_z = srv.player.z
+    let tx_in = if has_pos { px } else { p_x }
+    let ty_in = if has_pos { py } else { p_y }
+    let tz_in = if has_pos { pz } else { p_z }
+    let yaw_in = if has_rot { ryaw } else { srv.player.yaw }
+    let pitch_in = if has_rot { rpitch } else { srv.player.pitch }
+    if omv_contains_invalid(tx_in, ty_in, tz_in, yaw_in, pitch_in) {
+        omv_disconnect(mut srv, "multiplayer.disconnect.invalid_player_movement")
+        return
+    }
+    if has_pos {
+        if srv.player.received_position_this_tick {
+            omv_disconnect(mut srv, "multiplayer.disconnect.invalid_player_movement")
+            return
+        }
+        srv.player.received_position_this_tick = true
+    }
+    let yaw = omv_wrap_deg_f32(yaw_in)
+    let pitch = omv_snap_x_rot(omv_wrap_deg_f32(pitch_in))
+    srv.player.received_move_count += 1i64
+    if srv.player.awaiting {
+        if srv.tick_count - srv.player.awaiting_time > 20i64 {
+            let ax = srv.player.awaiting_x
+            let ay = srv.player.awaiting_y
+            let az = srv.player.awaiting_z
+            let yr = srv.player.yaw
+            let xr = srv.player.pitch
+            omv_send_teleport(mut srv, ax, ay, az, yr, xr, 0)
+        }
+        srv.player.yaw = yaw
+        srv.player.pitch = pitch
+        return
+    }
+    if srv.player.vehicle >= 0 {
+        srv.player.yaw = yaw
+        srv.player.pitch = pitch
+        return
+    }
+    let target_x = omv_clamp_horiz(tx_in)
+    let target_y = std.num.clamp(ty_in, -2.0e7, 2.0e7)
+    let target_z = omv_clamp_horiz(tz_in)
+    let start_x = srv.player.x
+    let start_y = srv.player.y
+    let start_z = srv.player.z
+    let fgx = srv.player.first_good_x
+    let fgy = srv.player.first_good_y
+    let fgz = srv.player.first_good_z
+    if !(std.f64.is_finite(fgx) && std.f64.is_finite(fgy) && std.f64.is_finite(fgz)) {
+        let yr = srv.player.yaw
+        let xr = srv.player.pitch
+        omv_player_teleport(mut srv, start_x, start_y, start_z, yr, xr)
+        return
+    }
+    let d_fg_x = target_x - fgx
+    let d_fg_y = target_y - fgy
+    let d_fg_z = target_z - fgz
+    let moved_dist = d_fg_x * d_fg_x + d_fg_y * d_fg_y + d_fg_z * d_fg_z
+    if !std.f64.is_finite(moved_dist) {
+        let yr = srv.player.yaw
+        let xr = srv.player.pitch
+        omv_player_teleport(mut srv, start_x, start_y, start_z, yr, xr)
+        return
+    }
+    let expected = srv.player.expected_x * srv.player.expected_x
+        + srv.player.expected_y * srv.player.expected_y
+        + srv.player.expected_z * srv.player.expected_z
+    let delta_packets = srv.player.received_move_count - srv.player.known_move_count
+    if delta_packets > 5i64 {
+        delta_packets = 1i64
+    }
+    let fall_flying = srv.player.gliding
+    let meters = if fall_flying { 300.0 } else { 100.0 }
+    if moved_dist - expected > meters * delta_packets.to_f64() {
+        let yr = srv.player.yaw
+        let xr = srv.player.pitch
+        omv_send_teleport(mut srv, start_x, start_y, start_z, yr, xr, 0)
+        return
+    }
+    let spectator = srv.player.gamemode == 3
+    let desired_pose = if fall_flying { 3 } else { 0 }
+    let trial_pose = omv_pose_at(srv.world, srv.table, srv.player.pose, desired_pose, spectator, target_x, target_y, target_z)
+    let no_physics = spectator
+    let sleeping = trial_pose == 4
+    let lgx = srv.player.last_good_x
+    let lgy = srv.player.last_good_y
+    let lgz = srv.player.last_good_z
+    let dc_x = target_x - lgx
+    let dc_y = target_y - lgy
+    let dc_z = target_z - lgz
+    if !(std.f64.is_finite(dc_x) && std.f64.is_finite(dc_y) && std.f64.is_finite(dc_z)) {
+        let yr = srv.player.yaw
+        let xr = srv.player.pitch
+        omv_send_teleport(mut srv, start_x, start_y, start_z, yr, xr, 0)
+        return
+    }
+    let max_d = if trial_pose == 3 { 300.0 } else { 100.0 }
+    let claim_len = std.f64.sqrt(dc_x * dc_x + dc_y * dc_y + dc_z * dc_z)
+    let claim_x = dc_x
+    let claim_y = dc_y
+    let claim_z = dc_z
+    if claim_len > max_d {
+        let k = max_d / claim_len
+        claim_x *= k
+        claim_y *= k
+        claim_z *= k
+    }
+    let exempt = srv.player.gamemode == 1 || srv.player.gamemode == 3
+    let cur_pos_x = srv.player.x
+    let cur_pos_y = srv.player.y
+    let cur_pos_z = srv.player.z
+    let cur_on_ground = srv.player.on_ground
+    let cur_pose = srv.player.pose
+    let zero_delta_stationary = !has_pos
+        && target_x == lgx && target_y == lgy && target_z == lgz
+        && target_x == cur_pos_x && target_y == cur_pos_y && target_z == cur_pos_z
+        && trial_pose == cur_pose
+    let collided = false
+    let coll_d = xb_math.Vec3.ZERO
+    let coll_m = xb_math.Vec3.ZERO
+    let accepted = true
+    if no_physics || sleeping {
+        accepted = true
+    } else if zero_delta_stationary {
+        collided = true
+        coll_d = xb_math.Vec3.ZERO
+        coll_m = xb_math.Vec3.ZERO
+        accepted = true
+    } else {
+        let old_box = omv_player_box(trial_pose, cur_pos_x, cur_pos_y, cur_pos_z)
+        let d = xb_math.Vec3.new(claim_x, claim_y, claim_z)
+        let (movement, _flags) = omv_collide(old_box, d, 0.6f32, cur_on_ground, srv.world, srv.table, [])
+        collided = true
+        coll_d = d
+        coll_m = movement
+        let sim_x = cur_pos_x + movement.x
+        let sim_z = cur_pos_z + movement.z
+        let rx = target_x - sim_x
+        let rz = target_z - sim_z
+        let residual_sq = rx * rx + rz * rz
+        let moved_wrongly = residual_sq > 0.0625
+        let fail_bit = moved_wrongly && !exempt
+        let new_box = omv_player_box(trial_pose, target_x, target_y, target_z)
+        let any_new = omv_collides_with_anything_new(old_box, new_box, srv.world, srv.table, [])
+        let old_collides = if fail_bit && !any_new {
+            omv_box_collides(old_box, srv.world, srv.table, []) || omv_box_hits_border(old_box, srv.world.border)
+        } else {
+            false
+        }
+        accepted = (!fail_bit || old_collides) && !any_new
+    }
+    if !accepted {
+        if collided {
+            let below = coll_d.y != coll_m.y && coll_d.y < 0.0
+            if coll_d.y != 0.0 {
+                srv.player.on_ground = below
+            }
+            srv.player.hc = coll_d.x != coll_m.x || coll_d.z != coll_m.z
+        }
+        if on_ground {
+            if srv.player.fall_distance > 0.0 {
+                if srv.player.fall_distance > srv.player.last_fall_distance {
+                    srv.player.last_fall_distance = srv.player.fall_distance
+                }
+            }
+            srv.player.fall_distance = 0.0
+        }
+        omv_send_teleport(mut srv, start_x, start_y, start_z, yaw, pitch, 0)
+        return
+    }
+    // fluid + cobweb scan at target
+    let aabb = xb_math.Aabb.new(target_x - 0.3, target_y, target_z - 0.3, target_x + 0.3, target_y + 1.8, target_z + 0.3)
+    let shrunk = xb_math.Aabb.new(aabb.min_x + 0.001, aabb.min_y + 0.001, aabb.min_z + 0.001, aabb.max_x - 0.001, aabb.max_y - 0.001, aabb.max_z - 0.001)
+    let fx0 = xb_math.floor_f64(shrunk.min_x)
+    let fy0 = xb_math.floor_f64(shrunk.min_y)
+    let fz0 = xb_math.floor_f64(shrunk.min_z)
+    let fx1 = xb_math.ceil_f64(shrunk.max_x) - 1
+    let fy1 = xb_math.ceil_f64(shrunk.max_y) - 1
+    let fz1 = xb_math.ceil_f64(shrunk.max_z) - 1
+    let check_cobweb = srv.player.fall_distance > 0.0 || srv.player.last_fall_distance > 0.0 || (target_y - start_y) < 0.0
+    let hitbox = aabb
+    let wx0 = xb_math.floor_f64(hitbox.min_x + 1.0e-5)
+    let wy0 = xb_math.floor_f64(hitbox.min_y + 1.0e-5)
+    let wz0 = xb_math.floor_f64(hitbox.min_z + 1.0e-5)
+    let wx1 = xb_math.floor_f64(hitbox.max_x - 1.0e-5)
+    let wy1 = xb_math.floor_f64(hitbox.max_y - 1.0e-5)
+    let wz1 = xb_math.floor_f64(hitbox.max_z - 1.0e-5)
+    let sx0 = std.num.min(fx0, wx0)
+    let sy0 = std.num.min(fy0, wy0)
+    let sz0 = std.num.min(fz0, wz0)
+    let sx1 = std.num.max(fx1, wx1)
+    let sy1 = std.num.max(fy1, wy1)
+    let sz1 = std.num.max(fz1, wz1)
+    let in_water = false
+    let in_lava = false
+    let in_cobweb = false
+    let sx = sx0
+    while sx <= sx1 {
+        let sy = sy0
+        while sy <= sy1 {
+            let sz = sz0
+            while sz <= sz1 {
+                let st = omv_state_at(srv.world, srv.table, sx, sy, sz)
+                if !st.air {
+                    if check_cobweb && !in_cobweb && st.cobweb && sx >= wx0 && sx <= wx1 && sy >= wy0 && sy <= wy1 && sz >= wz0 && sz <= wz1 {
+                        in_cobweb = true
+                    }
+                    if (!in_water || !in_lava) && sx >= fx0 && sx <= fx1 && sy >= fy0 && sy <= fy1 && sz >= fz0 && sz <= fz1 {
+                        if st.fluid_type != 0u8 {
+                            let ft = st.fluid_type
+                            if (ft == 1u8 && !in_water) || (ft == 2u8 && !in_lava) {
+                                let h = omv_fluid_height_at(srv.world, srv.table, sx, sy, sz)
+                                let top = sy.to_f64() + h
+                                if top >= shrunk.min_y && top > aabb.min_y {
+                                    if ft == 1u8 {
+                                        in_water = true
+                                    } else {
+                                        in_lava = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                sz += 1
+            }
+            sy += 1
+        }
+        sx += 1
+    }
+    let delta_x = target_x - start_x
+    let delta_y = target_y - start_y
+    let delta_z = target_z - start_z
+    let in_liquid = in_water || in_lava
+    let landed_in_liquid = in_liquid && srv.player.delta_y < 9.999999747378752e-6
+    let on_climbable = if on_ground || landed_in_liquid || spectator || fall_flying {
+        false
+    } else {
+        omv_living_on_climbable(srv, xb_math.floor_f64(target_x), xb_math.floor_f64(target_y), xb_math.floor_f64(target_z))
+    }
+    let mayfly = srv.player.gamemode == 1 || srv.player.gamemode == 3
+    let oy_dist = delta_y.to_f32()
+    let may_be_floating = oy_dist >= -0.03125f32
+        && !on_ground
+        && !spectator
+        && !srv.player.allow_flight
+        && !mayfly
+        && !fall_flying
+    let no_blocks = if may_be_floating { omv_no_blocks_around_player(srv, trial_pose, target_x, target_y, target_z) } else { false }
+    srv.player.x = target_x
+    srv.player.y = target_y
+    srv.player.z = target_z
+    srv.player.yaw = yaw
+    srv.player.pitch = pitch
+    srv.player.on_ground = on_ground
+    srv.player.hc = hc
+    srv.player.client_is_floating = may_be_floating && no_blocks
+    if !srv.player.client_is_floating {
+        srv.player.above_ground_ticks = 0
+    }
+    if in_water || in_cobweb || on_climbable {
+        srv.player.fall_distance = 0.0
+        srv.player.last_fall_distance = 0.0
+    } else if delta_y < 0.0 {
+        srv.player.fall_distance = omv_accumulate_fall(srv.player.fall_distance, delta_y)
+        if fall_flying {
+            srv.player.fall_distance = omv_check_fall_accum(srv.player.fall_distance, delta_y)
+        }
+    }
+    if on_ground {
+        if srv.player.fall_distance > 0.0 {
+            if srv.player.fall_distance > srv.player.last_fall_distance {
+                srv.player.last_fall_distance = srv.player.fall_distance
+            }
+        }
+        srv.player.fall_distance = 0.0
+    }
+    if target_y - lgy > 0.0 {
+        srv.player.fall_distance = 0.0
+    }
+    if collided {
+        if std.f64.abs(coll_d.x - coll_m.x) >= 9.999999747378752e-6 {
+            srv.player.delta_x = 0.0
+        } else {
+            srv.player.delta_x = delta_x
+        }
+        if std.f64.abs(coll_d.z - coll_m.z) >= 9.999999747378752e-6 {
+            srv.player.delta_z = 0.0
+        } else {
+            srv.player.delta_z = delta_z
+        }
+        if coll_d.y != coll_m.y {
+            srv.player.delta_y = 0.0
+        } else if delta_y > 1.0e-7 || (in_liquid && std.f64.abs(delta_y) > 1.0e-7) {
+            srv.player.delta_y = delta_y
+        }
+    }
+    srv.player.last_good_x = target_x
+    srv.player.last_good_y = target_y
+    srv.player.last_good_z = target_z
+}
+
+priv fn omv_player_tick(mut srv: OmvServer) {
+    // `player_tick_with(id, false)`: no player_do_tick_physics.
+    let eligible = srv.player.client_is_floating && srv.player.vehicle < 0 && !srv.player.disconnected
+    let kick_player = false
+    if eligible {
+        srv.player.above_ground_ticks += 1
+        if srv.player.above_ground_ticks > 80 {
+            kick_player = true
+        }
+    } else {
+        srv.player.client_is_floating = false
+        srv.player.above_ground_ticks = 0
+    }
+    if kick_player {
+        omv_disconnect(mut srv, "multiplayer.disconnect.flying")
+        return
+    }
+    // controlled vehicle capture + vehicle anti-fly
+    let controlled = -1i32
+    if srv.player.vehicle >= 0 {
+        if srv.vehicle is .Some(v) {
+            if v.passengers.len() > 0u64 && v.passengers[0] == 1 {
+                controlled = srv.player.vehicle
+            }
+        }
+    }
+    let kick_vehicle = false
+    if controlled >= 0 {
+        if srv.vehicle is .Some(v) {
+            let feet = omv_vehicle_feet(v)
+            srv.player.last_vehicle = controlled
+            srv.player.vehicle_first_x = feet.x
+            srv.player.vehicle_first_y = feet.y
+            srv.player.vehicle_first_z = feet.z
+            srv.player.vehicle_last_x = feet.x
+            srv.player.vehicle_last_y = feet.y
+            srv.player.vehicle_last_z = feet.z
+        }
+        if srv.player.client_vehicle_is_floating {
+            srv.player.above_ground_vehicle_ticks += 1
+            if srv.player.above_ground_vehicle_ticks > 80 {
+                kick_vehicle = true
+            }
+        } else {
+            srv.player.above_ground_vehicle_ticks = 0
+        }
+    } else {
+        srv.player.last_vehicle = -1
+        srv.player.client_vehicle_is_floating = false
+        srv.player.above_ground_vehicle_ticks = 0
+    }
+    if kick_vehicle {
+        omv_disconnect(mut srv, "multiplayer.disconnect.flying")
+        return
+    }
+    srv.player.expected_x = 0.0
+    srv.player.expected_y = 0.0
+    srv.player.expected_z = 0.0
+    srv.player.known_move_count = srv.player.received_move_count
+    srv.player.first_good_x = srv.player.x
+    srv.player.first_good_y = srv.player.y
+    srv.player.first_good_z = srv.player.z
+    srv.player.last_good_x = srv.player.x
+    srv.player.last_good_y = srv.player.y
+    srv.player.last_good_z = srv.player.z
+    if srv.player.boarding_cooldown > 0 {
+        srv.player.boarding_cooldown -= 1
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// move case parsing / output
+// ---------------------------------------------------------------------------
+
+priv fn omv_move_parse_cells(case: std.json.Cursor, reg: xb_data.BlockRegistry) -> Result<Map<i64, u32>, str> {
+    let cells: Map<i64, u32> = Map.new()
+    let .Some(cells_c) = omv_field(case, "cells") else { return .Err("no cells") }
+    let ccur = cells_c
+    loop {
+        let el_opt = omv_next_elem(mut ccur)
+        let .Some(cell) = el_opt else { break }
+        let .Some(at) = omv_field(cell, "at") else { return .Err("cell without at") }
+        let .Some(xc) = omv_idx(at, 0u64) else { return .Err("cell without at") }
+        let .Some(yc) = omv_idx(at, 1u64) else { return .Err("cell without at") }
+        let .Some(zc) = omv_idx(at, 2u64) else { return .Err("cell without at") }
+        let .Some(x) = omv_scalar_i64(xc) else { return .Err("bad int") }
+        let .Some(y) = omv_scalar_i64(yc) else { return .Err("bad int") }
+        let .Some(z) = omv_scalar_i64(zc) else { return .Err("bad int") }
+        let .Some(name_c) = omv_field(cell, "block") else { return .Err("no block") }
+        let .Some(name) = omv_scalar_str(name_c) else { return .Err("no block") }
+        let props: Map<str, str> = Map.new()
+        if omv_field(cell, "props") is .Some(pc) {
+            let pcur = pc
+            loop {
+                let pf_opt = omv_next_field(mut pcur)
+                let .Some(pf) = pf_opt else { break }
+                let k = omv_field_key(pf)?
+                let .Some(v) = omv_scalar_str(pf.value) else { return .Err("prop $k is not a string") }
+                props.insert(k, v)
+            }
+        }
+        let .Some(sid) = reg.state_from_name_and_props(name, props) else {
+            return .Err("block $name")
+        }
+        cells.insert(omv_pack_pos(x.to_i32(), y.to_i32(), z.to_i32()), sid)
+    }
+    .Ok(cells)
+}
+
+priv fn omv_move_parse_border(case: std.json.Cursor) -> Result<OmvBorder, str> {
+    let .Some(bc) = omv_field(case, "border") else { return .Err("no border") }
+    let cx = omv_num(bc, "cx")?
+    let cz = omv_num(bc, "cz")?
+    let size = omv_num(bc, "size")?
+    .Ok(omv_border_static(cx, cz, size))
+}
+
+priv fn omv_vehicle_kind(name: str) -> Result<i32, str> {
+    if name == "oak_boat" {
+        return .Ok(0)
+    }
+    if name == "minecart" {
+        return .Ok(1)
+    }
+    if name == "horse" {
+        return .Ok(2)
+    }
+    if name == "llama" {
+        return .Ok(3)
+    }
+    if name == "strider" {
+        return .Ok(4)
+    }
+    if name == "camel" {
+        return .Ok(5)
+    }
+    if name == "happy_ghast" {
+        return .Ok(6)
+    }
+    if name == "pig" {
+        return .Ok(7)
+    }
+    .Err("vehicle $name")
+}
+
+priv fn omv_parse_vehicle(vc: std.json.Cursor) -> Result<OmvVehicle, str> {
+    let .Some(tc) = omv_field(vc, "type") else { return .Err("vehicle without type") }
+    let .Some(tname) = omv_scalar_str(tc) else { return .Err("vehicle without type") }
+    let kind = omv_vehicle_kind(tname)?
+    let start = omv_vec_of(vc, "start")?
+    let vel = omv_vec_of(vc, "vel")?
+    let yaw = omv_num32(vc, "yaw")?
+    let pitch = omv_num32(vc, "pitch")?
+    let og = omv_flag(vc, "on_ground")
+    let (_, h) = omv_vehicle_dims(kind)
+    let half_y = h.to_f64() / 2.0
+    let fy: Option<f64> = if kind == 1 { .Some(start.y) } else { .None }
+    .Ok(OmvVehicle {
+        kind,
+        x: start.x,
+        y: start.y + half_y,
+        z: start.z,
+        feet_y: fy,
+        vx: vel.x,
+        vy: vel.y,
+        vz: vel.z,
+        yaw,
+        pitch,
+        on_ground: og,
+        fall_distance: 0.0,
+        passengers: [],
+        boat_status: 2,
+        boat_old_status: 2,
+        water_level: 0.0,
+        land_friction: 0.0,
+        out_of_control_ticks: 0.0,
+        last_yd: 0.0,
+        delta_rotation: 0.0,
+        cart_flipped: false,
+        cart_on_rails: false,
+    })
+}
+
+priv fn omv_move_run_case(
+    case: std.json.Cursor,
+    reg: xb_data.BlockRegistry,
+    table: OmvTable,
+) -> Result<str, str> {
+    let start = omv_vec_of(case, "start")?
+    let yaw = omv_num32(case, "yaw")?
+    let pitch = omv_num32(case, "pitch")?
+    let on_ground = omv_flag(case, "on_ground")
+    let gamemode = match omv_opt_i64(case, "gamemode") { .Some(g) => g.to_i32(), .None => 0i32 }
+    let gliding = omv_flag(case, "elytra")
+    let allow_flight = omv_flag(case, "allow_flight")
+    let cells = omv_move_parse_cells(case, reg)?
+    let border = omv_move_parse_border(case)?
+    let world = OmvWorld { cells, border: .Some(border) }
+    let player = OmvPlayer {
+        x: start.x,
+        y: start.y,
+        z: start.z,
+        yaw,
+        pitch,
+        on_ground,
+        hc: false,
+        fall_distance: 0.0,
+        last_fall_distance: 0.0,
+        gamemode,
+        gliding,
+        allow_flight,
+        first_good_x: start.x,
+        first_good_y: start.y,
+        first_good_z: start.z,
+        last_good_x: start.x,
+        last_good_y: start.y,
+        last_good_z: start.z,
+        delta_x: 0.0,
+        delta_y: 0.0,
+        delta_z: 0.0,
+        expected_x: 0.0,
+        expected_y: 0.0,
+        expected_z: 0.0,
+        received_move_count: 0,
+        known_move_count: 0,
+        received_position_this_tick: false,
+        awaiting: false,
+        awaiting_x: 0.0,
+        awaiting_y: 0.0,
+        awaiting_z: 0.0,
+        awaiting_teleport: 0,
+        awaiting_time: 1_000_000,
+        client_is_floating: false,
+        above_ground_ticks: 0,
+        vehicle: -1,
+        last_vehicle: -1,
+        vehicle_first_x: 0.0,
+        vehicle_first_y: 0.0,
+        vehicle_first_z: 0.0,
+        vehicle_last_x: 0.0,
+        vehicle_last_y: 0.0,
+        vehicle_last_z: 0.0,
+        client_vehicle_is_floating: false,
+        above_ground_vehicle_ticks: 0,
+        vehicle_last_reset_at: 0,
+        boarding_cooldown: 0,
+        disconnected: false,
+        pose: if gliding { 3 } else { 0 },
+    }
+    let srv = OmvServer {
+        player,
+        vehicle: .None,
+        world,
+        table: table.clone(),
+        tick_count: 1_000_000,
+        ev_has_tp: false,
+        ev_tp_id: 0,
+        ev_tp_x: 0.0,
+        ev_tp_y: 0.0,
+        ev_tp_z: 0.0,
+        ev_tp_yaw: 0.0f32,
+        ev_tp_xrot: 0.0f32,
+        ev_tp_rel: 0,
+        ev_has_vtp: false,
+        ev_vtp_x: 0.0,
+        ev_vtp_y: 0.0,
+        ev_vtp_z: 0.0,
+        ev_vtp_yaw: 0.0f32,
+        ev_vtp_xrot: 0.0f32,
+        ev_kick: .None,
+    }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    let has_vehicle = omv_field(case, "vehicle").is_some()
+    if has_vehicle {
+        let .Some(vc) = omv_field(case, "vehicle") else { return .Err("no vehicle") }
+        let veh = omv_parse_vehicle(vc)?
+        let driverless = omv_flag(vc, "driverless")
+        srv.vehicle = .Some(veh)
+        if driverless {
+            out.push_str("init ok | ${omv_player_state(srv)} | ${omv_vehicle_state_text(srv)}\n")
+        } else {
+            omv_ev_reset(mut srv)
+            let _ = omv_remount(mut srv)
+            let ev_text = omv_ev_text(srv)
+            out.push_str("init ${ev_text} | ${omv_player_state(srv)} | ${omv_vehicle_state_text(srv)}\n")
+        }
+    }
+    let .Some(packets) = omv_field(case, "packets") else { return .Err("no packets") }
+    let pcur = packets
+    let index = 0i64
+    loop {
+        let pk_opt = omv_next_elem(mut pcur)
+        let .Some(k) = pk_opt else { break }
+        let .Some(kind_c) = omv_field(k, "kind") else { return .Err("no kind") }
+        let .Some(kind) = omv_scalar_str(kind_c) else { return .Err("no kind") }
+        omv_ev_reset(mut srv)
+        let pre_px = srv.player.x
+        let pre_py = srv.player.y
+        let pre_pz = srv.player.z
+        let pre_on = srv.player.on_ground
+        let pre_fall = srv.player.fall_distance
+        let pre_veh = omv_vehicle_state_text(srv)
+        let head = if kind == "tick" {
+            "t${index}"
+        } else if kind == "vmove" {
+            "v${index}"
+        } else if kind == "vtick" {
+            "w${index}"
+        } else if kind == "dismount" {
+            "d${index}"
+        } else if kind == "remount" {
+            "r${index}"
+        } else {
+            "p${index}"
+        }
+        if kind == "tick" {
+            srv.player.received_position_this_tick = false
+            srv.tick_count += 1i64
+            omv_player_tick(mut srv)
+        } else if kind == "vmove" {
+            let x = omv_num(k, "x")?
+            let y = omv_num(k, "y")?
+            let z = omv_num(k, "z")?
+            let yaw_v = omv_num32(k, "yaw")?
+            let pitch_v = omv_num32(k, "pitch")?
+            let on_v = omv_flag(k, "on")
+            omv_handle_move_vehicle(mut srv, x, y, z, yaw_v, pitch_v, on_v)
+        } else if kind == "vtick" {
+            if srv.vehicle.is_none() {
+                return .Err("vtick without vehicle")
+            }
+            omv_vehicle_tick(mut srv)
+        } else if kind == "dismount" {
+            omv_dismount(mut srv)
+        } else if kind == "remount" {
+            if srv.vehicle.is_none() {
+                return .Err("remount without vehicle")
+            }
+            let _ = omv_remount(mut srv)
+        } else if kind == "pos" {
+            let x = omv_num(k, "x")?
+            let y = omv_num(k, "y")?
+            let z = omv_num(k, "z")?
+            let on = omv_flag(k, "on")
+            let hc = omv_flag(k, "hc")
+            omv_move_player(mut srv, true, x, y, z, false, 0.0f32, 0.0f32, on, hc)
+        } else if kind == "posrot" {
+            let x = omv_num(k, "x")?
+            let y = omv_num(k, "y")?
+            let z = omv_num(k, "z")?
+            let yaw_v = omv_num32(k, "yaw")?
+            let pitch_v = omv_num32(k, "pitch")?
+            let on = omv_flag(k, "on")
+            let hc = omv_flag(k, "hc")
+            omv_move_player(mut srv, true, x, y, z, true, yaw_v, pitch_v, on, hc)
+        } else if kind == "rot" {
+            let yaw_v = omv_num32(k, "yaw")?
+            let pitch_v = omv_num32(k, "pitch")?
+            let on = omv_flag(k, "on")
+            let hc = omv_flag(k, "hc")
+            omv_move_player(mut srv, false, 0.0, 0.0, 0.0, true, yaw_v, pitch_v, on, hc)
+        } else if kind == "status" {
+            let on = omv_flag(k, "on")
+            let hc = omv_flag(k, "hc")
+            omv_move_player(mut srv, false, 0.0, 0.0, 0.0, false, 0.0f32, 0.0f32, on, hc)
+        } else {
+            return .Err("kind $kind")
+        }
+        let ev_text = omv_ev_text(srv)
+        let state_text = if srv.player.disconnected {
+            "pos=${omv_hex64(pre_px)},${omv_hex64(pre_py)},${omv_hex64(pre_pz)} on=${omv_b01(pre_on)} fall=${omv_hex64(pre_fall)}"
+        } else {
+            omv_player_state(srv)
+        }
+        out.push_str("${head} ${ev_text} | ${state_text}")
+        if has_vehicle {
+            if srv.player.disconnected {
+                out.push_str(" | ${pre_veh}")
+            } else {
+                out.push_str(" | ${omv_vehicle_state_text(srv)}")
+            }
+        }
+        out.push_byte(10u8)
+        if srv.player.disconnected {
+            break
+        }
+        index += 1i64
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+
+/// Execute all JSONL `entity_move` cases and return the formatted report text (pure, zero IO).
+pub fn run_entity_move_jsonl(text: str, reg: xb_data.BlockRegistry, table: OmvTable) -> str {
+    let lines = text.lines()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128u64)
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.trim().len() == 0u64 {
+            continue
+        }
+        out.push_str("case ${li}\n")
+        let line_bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(line_bytes.view_of())
+        let jerr = omv_json_error(c)
+        if jerr.len() > 0u64 {
+            out.push_str("error json ${jerr}\n")
+            continue
+        }
+        match omv_em_run_case(c, reg, table) {
+            .Ok(case_text) => {
+                out.push_str(case_text)
+                out.push_byte(10u8)
+            },
+            .Err(e) => {
+                out.push_str("error ${e}\n")
+            },
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Execute all JSONL `move` (player + vehicle) cases and return the formatted report text (pure, zero IO).
+pub fn run_move_jsonl(text: str, reg: xb_data.BlockRegistry, table: OmvTable) -> str {
+    let lines = text.lines()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 256u64)
+    for li in 0..lines.len() {
+        let line = lines[li]
+        out.push_str("case ${li}\n")
+        let line_bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(line_bytes.view_of())
+        let jerr = omv_json_error(c)
+        if jerr.len() > 0u64 {
+            out.push_str("error parse ${jerr}\n")
+            continue
+        }
+        match omv_move_run_case(c, reg, table) {
+            .Ok(case_text) => {
+                out.push_str(case_text)
+            },
+            .Err(e) => {
+                out.push_str("error ${e}\n")
+            },
+        }
+    }
+    out.to_str() ?? ""
+}

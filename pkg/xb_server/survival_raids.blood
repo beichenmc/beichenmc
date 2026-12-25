@@ -1,0 +1,551 @@
+/// Stage 10 village raids (bad omen, waves, victory) and End dragon fight.
+namespace xb_server
+
+priv fn s10_prune_finished_raids(mut s10: Stage10State) {
+    if s10.raids.is_empty() {
+        return
+    }
+    let any_finished = for i in 0..s10.raids.len() {
+        if s10.raids[i].status != .Ongoing {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_finished {
+        return
+    }
+    let old = std.mem.replace(mut s10.raids, [])
+    let kept: Vec<xb_survival.RaidState> = Vec.with_capacity(old.len())
+    while !old.is_empty() {
+        let r_opt: Option<xb_survival.RaidState> = try {
+            .Some(old.pop()?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        if r_opt is .Some(r) {
+            if r.status == .Ongoing {
+                kept.push(move r)
+            }
+        } else {
+            break
+        }
+    }
+    s10.raids = move kept
+}
+
+// ---------------------------------------------------------------------------
+// Village raids: bad omen → raid omen → waves → hero of the village
+// ---------------------------------------------------------------------------
+
+priv fn s10_is_village_at(srv: ServerState, x: f64, y: f64, z: f64) -> bool {
+    let found = false
+    let n = srv.stage8.mobs.hot.len()
+    let v = srv.stage8.mobs.hot.view_of()
+    for i in 0..n {
+        if !v.alive[i] {
+            continue
+        }
+        if v.kind_id[i] != xb_mobs.MobKind.Villager.to_id() {
+            continue
+        }
+        let dx = v.x[i] - x
+        let dy = v.y[i] - y
+        let dz = v.z[i] - z
+        if dx * dx + dy * dy + dz * dz <= 32.0 * 32.0 {
+            found = true
+            break
+        }
+    }
+    found
+}
+
+priv fn s10_create_or_extend_raid(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    difficulty: u8,
+    omen_level: u8,
+) -> u32 {
+    for i in 0..srv.stage10.raids.len() {
+        if srv.stage10.raids[i].status == .Ongoing {
+            let dx = srv.stage10.raids[i].center.x - pos.x
+            let dz = srv.stage10.raids[i].center.z - pos.z
+            if dx * dx + dz * dz <= 96 * 96 {
+                if omen_level > srv.stage10.raids[i].bad_omen_level {
+                    srv.stage10.raids[i].bad_omen_level = omen_level
+                }
+                return srv.stage10.raids[i].raid_id
+            }
+        }
+    }
+    let raid_id = srv.stage10.next_raid_id
+    srv.stage10.next_raid_id += 1u32
+    let raid = xb_survival.RaidState.start(raid_id, pos, difficulty, omen_level)
+    srv.stage10.raids.push(move raid)
+    srv.stage10.raid_pre.insert(raid_id, 300u32)
+    raid_id
+}
+
+priv fn s10_tick_bad_omen(mut srv: ServerState) needs { xb_net.NetTransport } {
+    // 1. Raid omen expired → start/extend the raid at the stored position.
+    if !srv.stage10.raid_omen_pos.is_empty() {
+        let keys: Vec<u64> = []
+        {
+            let kv = srv.stage10.raid_omen_pos.keys_view()
+            for i in 0..kv.len() {
+                keys.push(kv[i])
+            }
+        }
+        for i in 0..keys.len() {
+            let cid = keys[i]
+            let pos_opt = srv.stage10.raid_omen_pos.lookup(cid)
+            let .Some(pos) = pos_opt else { continue }
+            let still = match srv.sessions.get_view(cid) {
+                .Some(s) => xb_player.has(s.vitals.effects, .RaidOmen),
+                .None => false,
+            }
+            if still {
+                continue
+            }
+            let _ = srv.stage10.raid_omen_pos.remove(cid)
+            let diff = if srv.stage8.difficulty == 0u8 { 1u8 } else { srv.stage8.difficulty }
+            let _ = s10_create_or_extend_raid(mut srv, pos, diff, 1u8)
+        }
+        keys.clear()
+    }
+    if srv.play_conns.is_empty() {
+        return
+    }
+    if srv.stage8.difficulty == 0u8 || srv.difficulty == 0u8 {
+        return
+    }
+    // 2. A bad omen player inside a village transforms it into a raid omen.
+    let bad_players: Vec<(u64, f64, f64, f64, u8)> = []
+    {
+        let ids = srv.play_conns.items_view()
+        for i in 0..ids.len() {
+            let cid = ids[i]
+            let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+            if pdim != 0u8 {
+                continue
+            }
+            let info: Option<(f64, f64, f64, u8)> = match srv.sessions.get_view(cid) {
+                .Some(s) => {
+                    if s.vitals.dead || s.vitals.gamemode == .Spectator {
+                        .None
+                    } else {
+                        match xb_player.get_effect(s.vitals.effects, .BadOmen) {
+                            .Some(inst) => .Some((s.x, s.y, s.z, inst.amplifier)),
+                            .None => .None,
+                        }
+                    }
+                },
+                .None => .None,
+            }
+            if info is .Some(t) {
+                bad_players.push((cid, t.0, t.1, t.2, t.3))
+            }
+        }
+    }
+    if bad_players.is_empty() {
+        return
+    }
+    for i in 0..bad_players.len() {
+        let (cid, x, y, z, amp) = bad_players[i]
+        if !s10_is_village_at(srv, x, y, z) {
+            continue
+        }
+        let s_opt = srv.sessions.remove(cid)
+        let .Some(s) = s_opt else { continue }
+        let _ = xb_player.remove(mut s.vitals.effects, .BadOmen)
+        let _ = send_remove_mob_effect(mut srv, s.conn_id, s.entity_id, .BadOmen)
+        let inst = xb_player.EffectInstance.new(.RaidOmen, amp, 600i32)
+        xb_player.apply(mut s.vitals.effects, inst)
+        let _ = send_update_mob_effect(mut srv, s.conn_id, s.entity_id, inst)
+        award_custom_holder(mut srv, s.name, "minecraft:raid_trigger")
+        srv.sessions.insert(cid, move s)
+        srv.stage10.raid_omen_pos.insert(
+            cid,
+            xb_math.BlockPos.new(floor_to_i32(x), floor_to_i32(y), floor_to_i32(z)),
+        )
+    }
+    bad_players.clear()
+}
+
+priv fn s10_raid_mob_kind(kind: xb_survival.RaiderKind) -> xb_mobs.MobKind {
+    match kind {
+        .Pillager => .Pillager,
+        .Vindicator => .Vindicator,
+        .Evoker => .Evoker,
+        .Witch => .Witch,
+        .Ravager => .Ravager,
+    }
+}
+
+priv fn s10_raid_spawn_wave(mut srv: ServerState, idx: u64) needs { xb_net.NetTransport } {
+    let raid_id = srv.stage10.raids[idx].raid_id
+    let wave = srv.stage10.raids[idx].current_wave + 1u8
+    let total = srv.stage10.raids[idx].total_waves
+    let diff = srv.stage10.raids[idx].difficulty
+    let omen = srv.stage10.raids[idx].bad_omen_level
+    let cx = srv.stage10.raids[idx].center.x
+    let cy = srv.stage10.raids[idx].center.y
+    let cz = srv.stage10.raids[idx].center.z
+    let base_waves = xb_survival.total_waves_for_difficulty(diff, 1u8)
+    let bonus = omen > 1u8 && wave > base_waves
+    let comp = xb_survival.generate_wave_composition(wave, total, diff, bonus)
+    srv.stage10.raids[idx].current_wave = wave
+    let hp_sum: f32 = 0.0f32
+    for ci in 0..comp.len() {
+        let entry = comp[ci]
+        let kind = s10_raid_mob_kind(entry.kind)
+        let unit_hp = xb_survival.raider_max_hp(entry.kind)
+        for _ in 0..entry.count.to_u64() {
+            let sx: f64 = 0.0
+            let sy: f64 = 0.0
+            let sz: f64 = 0.0
+            let found = false
+            for _a in 0..8u64 {
+                let dx = srv.stage8.rng.next_int_bounded(25) - 12
+                let dz = srv.stage8.rng.next_int_bounded(25) - 12
+                let bx = cx + dx
+                let bz = cz + dz
+                for dy in -4i32..=4i32 {
+                    let by = cy + dy
+                    let bp = xb_math.BlockPos.new(bx, by, bz)
+                    let at = srv.world.get_block(bp)
+                    let below = srv.world.get_block(xb_math.BlockPos.new(bx, by - 1, bz))
+                    if srv.stage6.blocks.meta(at).replaceable && s8_state_is_solid(srv, below) {
+                        sx = bx.to_f64() + 0.5
+                        sy = by.to_f64()
+                        sz = bz.to_f64() + 0.5
+                        found = true
+                        break
+                    }
+                }
+                if found {
+                    break
+                }
+            }
+            if !found {
+                sx = cx.to_f64() + 0.5
+                sy = cy.to_f64()
+                sz = cz.to_f64() + 0.5
+            }
+            s8_sync_next_id_in(mut srv)
+            let eid = srv.stage8.mobs.spawn_mob_persistent(kind, sx, sy, sz)
+            s8_sync_next_id_out(mut srv)
+            srv.stage8.last_sent_pos.insert(eid, (sx, sy, sz))
+            s8_broadcast_mob_add(mut srv, eid, kind, sx, sy, sz, 0.0f32, 0.0f32)
+            srv.stage10.raids[idx].raiders_alive.push(eid)
+            hp_sum += unit_hp
+        }
+    }
+    srv.stage10.raids[idx].total_wave_hp = hp_sum
+    srv.stage10.raid_wave_cd.insert(raid_id, 300u32)
+    comp.clear()
+}
+
+priv fn s10_raid_victory(mut srv: ServerState, idx: u64) needs { xb_net.NetTransport } {
+    let raid_id = srv.stage10.raids[idx].raid_id
+    srv.stage10.raids[idx].status = .Victory
+    let cx = srv.stage10.raids[idx].center.x.to_f64() + 0.5
+    let cy = srv.stage10.raids[idx].center.y.to_f64()
+    let cz = srv.stage10.raids[idx].center.z.to_f64() + 0.5
+    let omen = srv.stage10.raids[idx].bad_omen_level
+    let amp: u8 = if omen > 1u8 { omen - 1u8 } else { 0u8 }
+    let _ = srv.stage10.raid_pre.remove(raid_id)
+    let _ = srv.stage10.raid_wave_cd.remove(raid_id)
+    let _ = srv.stage10.raid_post.remove(raid_id)
+    let ids = snapshot_play_conns(srv)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+        if pdim != 0u8 {
+            continue
+        }
+        let near: bool = match srv.sessions.get_view(cid) {
+            .Some(s) => {
+                if s.vitals.dead || s.vitals.gamemode == .Spectator {
+                    false
+                } else {
+                    let dx = s.x - cx
+                    let dy = s.y - cy
+                    let dz = s.z - cz
+                    dx * dx + dy * dy + dz * dz <= 128.0 * 128.0
+                }
+            },
+            .None => false,
+        }
+        if !near {
+            continue
+        }
+        let s_opt = srv.sessions.remove(cid)
+        let .Some(s) = s_opt else { continue }
+        let inst = xb_player.EffectInstance.new(.HeroOfTheVillage, amp, 48000i32)
+        xb_player.apply(mut s.vitals.effects, inst)
+        let _ = send_update_mob_effect(mut srv, s.conn_id, s.entity_id, inst)
+        award_custom_holder(mut srv, s.name, "minecraft:raid_win")
+        srv.sessions.insert(cid, move s)
+    }
+}
+
+priv fn s10_tick_raids(mut srv: ServerState) needs { xb_net.NetTransport } {
+    s10_tick_bad_omen(mut srv)
+    if srv.stage10.raids.is_empty() {
+        return
+    }
+    let n = srv.stage10.raids.len()
+    for i in 0..n {
+        if srv.stage10.raids[i].status != .Ongoing {
+            continue
+        }
+        let raid_id = srv.stage10.raids[i].raid_id
+        // Prune raider ids that are no longer live mobs.
+        let any_dead = for ri in 0..srv.stage10.raids[i].raiders_alive.len() {
+            if !srv.stage8.mobs.contains(srv.stage10.raids[i].raiders_alive[ri]) {
+                break true
+            }
+        } else {
+            false
+        }
+        if any_dead {
+            let alive: Vec<u32> = []
+            for ri in 0..srv.stage10.raids[i].raiders_alive.len() {
+                let reid = srv.stage10.raids[i].raiders_alive[ri]
+                if srv.stage8.mobs.contains(reid) {
+                    alive.push(reid)
+                }
+            }
+            srv.stage10.raids[i].raiders_alive.clear()
+            for k in 0..alive.len() {
+                srv.stage10.raids[i].raiders_alive.push(alive[k])
+            }
+            alive.clear()
+        }
+        let pre = srv.stage10.raid_pre.lookup(raid_id) ?? 0u32
+        if pre > 0u32 {
+            srv.stage10.raid_pre.insert(raid_id, pre - 1u32)
+            continue
+        }
+        if srv.stage10.raids[i].raiders_alive.is_empty() {
+            let cur_wave = srv.stage10.raids[i].current_wave
+            let total_waves = srv.stage10.raids[i].total_waves
+            if cur_wave >= total_waves && cur_wave > 0u8 {
+                let post = srv.stage10.raid_post.lookup(raid_id) ?? 0u32
+                if post < 40u32 {
+                    srv.stage10.raid_post.insert(raid_id, post + 1u32)
+                    continue
+                }
+                s10_raid_victory(mut srv, i)
+                continue
+            }
+            let cd = srv.stage10.raid_wave_cd.lookup(raid_id) ?? 0u32
+            if cd > 0u32 {
+                srv.stage10.raid_wave_cd.insert(raid_id, cd - 1u32)
+                continue
+            }
+            s10_raid_spawn_wave(mut srv, i)
+        }
+    }
+    s10_prune_finished_raids(mut srv.stage10)
+}
+
+// ---------------------------------------------------------------------------
+// End dragon fight: initial dragon, exit portal/egg, crystal respawn
+// ---------------------------------------------------------------------------
+
+priv fn s10_end_set_block(mut srv: ServerState, pos: xb_math.BlockPos, state: u32) -> bool needs { xb_net.NetTransport } {
+    let resume = dim_suspend(mut srv)
+    let changed = false
+    if dim_enter(mut srv, .TheEnd) {
+        changed = set_block_and_propagate(mut srv, pos, state)
+        dim_leave(mut srv)
+    }
+    dim_resume(mut srv, resume)
+    changed
+}
+
+priv fn s10_end_origin_y(mut srv: ServerState) -> i32 {
+    if srv.stage10.end_origin_y >= 0 {
+        return srv.stage10.end_origin_y
+    }
+    let oy: i32 = 62i32
+    for step in 0..=120i32 {
+        let y = 120i32 - step
+        let st = srv.stage10.end_world.get_block(xb_math.BlockPos.new(0, y, 0))
+        if st != 0u32 && s6_state_name_is(srv, st, "minecraft:bedrock") {
+            oy = y
+            break
+        }
+    }
+    srv.stage10.end_origin_y = oy
+    oy
+}
+
+priv fn s10_end_place_podium(mut srv: ServerState, oy: i32, active: bool) needs { xb_net.NetTransport } {
+    let portal_id = match s6_resolve_block_state(srv, "minecraft:end_portal") {
+        .Some((_, sid)) => sid,
+        .None => srv.stage10.end_portal_state_id,
+    }
+    let bedrock_id = srv.stage10.bedrock_state_id
+    let end_stone_id = match s6_resolve_block_state(srv, "minecraft:end_stone") {
+        .Some((_, sid)) => sid,
+        .None => srv.stage10.end_stone_state_id,
+    }
+    for dx in -4i32..=4i32 {
+        for dz in -4i32..=4i32 {
+            let d2 = dx * dx + dz * dz
+            if d2 > 12 {
+                continue
+            }
+            let bx = dx
+            let bz = dz
+            if d2 <= 6 {
+                // Interior 3x3 (dist < 2.5): portal or air.
+                let _ = s10_end_set_block(mut srv, xb_math.BlockPos.new(bx, oy - 1, bz), bedrock_id)
+                let top_state = if active && portal_id != std.u32.MAX { portal_id } else { 0u32 }
+                let _ = s10_end_set_block(mut srv, xb_math.BlockPos.new(bx, oy, bz), top_state)
+            } else {
+                // Rim (2.5..3.5): bedrock ring over end stone.
+                let _ = s10_end_set_block(mut srv, xb_math.BlockPos.new(bx, oy - 1, bz), end_stone_id)
+                let _ = s10_end_set_block(mut srv, xb_math.BlockPos.new(bx, oy, bz), bedrock_id)
+            }
+            for dy in 1i32..=8i32 {
+                let _ = s10_end_set_block(mut srv, xb_math.BlockPos.new(bx, oy + dy, bz), 0u32)
+            }
+        }
+    }
+    // Central bedrock pillar 4 high.
+    for dy in 0i32..=3i32 {
+        let _ = s10_end_set_block(mut srv, xb_math.BlockPos.new(0, oy + dy, 0), bedrock_id)
+    }
+}
+
+priv fn s10_count_end_crystals(srv: ServerState) -> u64 {
+    let count: u64 = 0u64
+    let n = srv.stage8.extras.len()
+    for i in 0..n {
+        let e = srv.stage8.extras[i]
+        if !e.alive || e.kind != S8_EXTRA_END_CRYSTAL || e.dim != 2u8 {
+            continue
+        }
+        let dx = e.x - 0.5
+        let dz = e.z - 0.5
+        if dx * dx + dz * dz <= 36.0 && e.y >= 55.0 && e.y <= 80.0 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// The four crystals that summoned the dragon explode when it arrives.
+priv fn s10_consume_end_crystals(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let n = srv.stage8.extras.len()
+    for i in 0..n {
+        let e = srv.stage8.extras[i]
+        if !e.alive || e.kind != S8_EXTRA_END_CRYSTAL || e.dim != 2u8 {
+            continue
+        }
+        let dx = e.x - 0.5
+        let dz = e.z - 0.5
+        if dx * dx + dz * dz <= 36.0 && e.y >= 55.0 && e.y <= 80.0 {
+            srv.stage8.extras[i].alive = false
+            s8_broadcast_extra_remove(mut srv, e.entity_id, e.dim, e.x, e.z)
+            let crystal_drop_all = !srv.stage7.gamerules.block_explosion_drop_decay
+            let blast = Blast.normal(e.dim, e.x, e.y, e.z, 6.0f32)
+            blast.source = e.entity_id
+            blast.causes_fire = true
+            blast.drop_all = crystal_drop_all
+            let _ = explode(mut srv, blast)
+        }
+    }
+}
+
+priv fn s10_spawn_end_dragon(mut srv: ServerState) needs { xb_net.NetTransport } {
+    s8_sync_next_id_in(mut srv)
+    let eid = srv.stage8.mobs.spawn_mob_persistent(.EnderDragon, 0.5, 66.0, 0.5)
+    s8_sync_next_id_out(mut srv)
+    srv.stage8.entity_dims.insert(eid.cast_signed(), 2u8)
+    srv.stage8.last_sent_pos.insert(eid, (0.5, 66.0, 0.5))
+    s8_broadcast_mob_add(mut srv, eid, .EnderDragon, 0.5, 66.0, 0.5, 0.0f32, 0.0f32)
+    srv.stage10.end_dragon_eid = eid.cast_signed()
+    srv.stage10.end_dragon_killed = false
+}
+
+priv fn s10_tick_end_fight(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    if srv.play_conns.is_empty() || srv.stage10.player_dims.is_empty() {
+        return
+    }
+    let ids = srv.play_conns.items_view()
+    let any_end = for i in 0..ids.len() {
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, ids[i])) == 2u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_end {
+        return
+    }
+    if srv.stage10.end_dragon_eid > 0 {
+        if !srv.stage8.mobs.contains(srv.stage10.end_dragon_eid.cast_unsigned()) {
+            srv.stage10.end_dragon_eid = -1
+            srv.stage10.end_dragon_killed = true
+            srv.stage10.end_respawning = false
+            srv.stage10.end_respawn_timer = 0u32
+            let oy = s10_end_origin_y(mut srv)
+            s10_end_place_podium(mut srv, oy, true)
+            if !srv.stage10.end_egg_spawned {
+                if s6_resolve_block_state(srv, "minecraft:dragon_egg") is .Some((_, egg_id)) {
+                    let _ = s10_end_set_block(mut srv, xb_math.BlockPos.new(0, oy + 4, 0), egg_id)
+                }
+                // `EnderDragonFight.spawnNewGateway`: one exit gateway at distance 96.
+                if srv.stage10.end_gateway_state_id != std.u32.MAX {
+                    let gpos = xb_math.BlockPos.new(96, 75, 0)
+                    dim_ensure_chunk(mut srv, 2u8, gpos.chunk_pos())
+                    let _ = s10_end_set_block(mut srv, gpos, srv.stage10.end_gateway_state_id)
+                }
+                srv.stage10.end_egg_spawned = true
+            }
+        }
+        return
+    }
+    if srv.stage10.end_respawning {
+        if s10_count_end_crystals(srv) < 4u64 {
+            srv.stage10.end_respawning = false
+            srv.stage10.end_respawn_timer = 0u32
+            return
+        }
+        srv.stage10.end_respawn_timer += 1u32
+        if srv.stage10.end_respawn_timer >= 300u32 {
+            srv.stage10.end_respawning = false
+            srv.stage10.end_respawn_timer = 0u32
+            srv.stage10.end_dragon_killed = false
+            s10_consume_end_crystals(mut srv)
+            s10_spawn_end_dragon(mut srv)
+            let dr_eid = srv.stage10.end_dragon_eid
+            let dr_conns = snapshot_play_conns(srv)
+            for di in 0..dr_conns.len() {
+                let dc = dr_conns[di]
+                if s8_dim_to_u8(stage10_player_dim(srv.stage10, dc)) == 2u8 {
+                    adv_on_summoned_entity(mut srv, dc, dr_eid)
+                }
+            }
+        }
+        return
+    }
+    if srv.stage10.end_dragon_killed {
+        if s10_count_end_crystals(srv) >= 4u64 {
+            srv.stage10.end_respawning = true
+            srv.stage10.end_respawn_timer = 0u32
+            let oy = s10_end_origin_y(mut srv)
+            s10_end_place_podium(mut srv, oy, false)
+        }
+        return
+    }
+    if srv.stage10.end_dragon_eid < 0 {
+        s10_spawn_end_dragon(mut srv)
+    }
+}
+

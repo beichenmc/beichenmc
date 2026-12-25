@@ -1,0 +1,502 @@
+/// Chat formatting, color translation, mention highlighting, and team routing.
+///
+/// Pure, deterministic helpers shared by `main.blood` and `chat_tests.blood`.
+/// All byte scans preserve valid UTF-8 and avoid O(players * message) blowup.
+namespace xb_chat
+
+pub const DEFAULT_FORMAT: str = "{prefix}{name}{suffix}: {color}{message}"
+pub const DEFAULT_TEAM_PREFIX: str = "@"
+pub const DEFAULT_TEAM_TAG: str = "[Team] "
+pub const DEFAULT_MENTION_COLOR: str = "§e"
+pub const DEFAULT_COOLDOWN_TICKS: str = "0"
+
+pub const KEY_FORMAT: str = "format"
+pub const KEY_GROUP_FMT_PREFIX: str = "group_fmt:"
+pub const KEY_GROUP_PREFIX: str = "group:"
+pub const KEY_TEAM_PREFIX: str = "team_prefix"
+pub const KEY_TEAM_TAG: str = "team_tag"
+pub const KEY_MENTION_COLOR: str = "mention_color"
+pub const KEY_COOLDOWN_TICKS: str = "cooldown_ticks"
+pub const KEY_TEAMCHAT_FLAG_PREFIX: str = "teamchat:"
+pub const KEY_COLOR_PERM_FLAG_PREFIX: str = "color_perm:"
+pub const KEY_COOLDOWN_COUNTER_PREFIX: str = "cooldown:"
+pub const FLAG_ENABLED: str = "enabled"
+pub const FLAG_COLOR_IN_CHAT: str = "color_in_chat"
+
+/// Outcome of formatting a single incoming chat line.
+pub enum FormatOutcome {
+    Formatted { text: str, team_mode: bool }
+    EmptyTeamMessage
+}
+
+priv fn to_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 70u8)
+        || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_legacy_code(b: u8) -> bool {
+    let lc = to_ascii_lower_byte(b)
+    (lc >= 48u8 && lc <= 57u8)
+        || (lc >= 97u8 && lc <= 102u8)
+        || (lc >= 107u8 && lc <= 111u8)
+        || lc == 114u8
+}
+
+priv fn is_strip_section_code(b: u8) -> bool {
+    let lc = to_ascii_lower_byte(b)
+    is_legacy_code(lc) || lc == 120u8
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+/// Lowercases ASCII letters in `s`, preserving all non-ASCII UTF-8 bytes verbatim.
+pub fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(to_ascii_lower_byte(s.byte(i)))
+    }
+    out.into_str_lossy()
+}
+
+/// Removes ASCII control characters (`< 0x20` and `0x7F`) to prevent spoofed newlines.
+pub fn sanitize_controls(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b >= 32u8 && b != 127u8 {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Pushes the UTF-8 encoding of U+00A7 (`§`, bytes `0xC2 0xA7`) into `out`.
+priv fn push_section_sign(mut out: std.bytes.Bytes) {
+    out.push_byte(0xC2u8)
+    out.push_byte(0xA7u8)
+}
+
+/// Translates legacy `&0..&f`/`&k..&r` and `&#RRGGBB` codes into `§` sequences.
+/// Unmatched `&` characters are left intact.
+pub fn translate_color_codes(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        // '&' == 38
+        if b == 38u8 && i + 1 < n {
+            let next = s.byte(i + 1)
+            // '&#RRGGBB' -> '§x§r§r§g§g§b§b'
+            if next == 35u8 && i + 8 <= n {
+                let valid_hex = true
+                for k in 2u64..8u64 {
+                    if !is_ascii_hex(s.byte(i + k)) {
+                        valid_hex = false
+                    }
+                }
+                if valid_hex {
+                    push_section_sign(mut out)
+                    out.push_byte(120u8) // 'x'
+                    for k in 2u64..8u64 {
+                        push_section_sign(mut out)
+                        out.push_byte(to_ascii_lower_byte(s.byte(i + k)))
+                    }
+                    i += 8
+                    continue
+                }
+            }
+            if is_legacy_code(next) {
+                push_section_sign(mut out)
+                out.push_byte(to_ascii_lower_byte(next))
+                i += 2
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Strips raw `§` formatting codes (including expanded `§x§r§r§g§g§b§b` pairs)
+/// so unauthorized senders cannot inject formatting directly.
+pub fn strip_section_codes(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 0xC2u8 && i + 1 < n && s.byte(i + 1) == 0xA7u8 {
+            if i + 2 < n && is_strip_section_code(s.byte(i + 2)) {
+                i += 3
+            } else {
+                i += 2
+            }
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Applies `allow_colors` policy to a player's message body.
+pub fn normalize_message_colors(message: str, allow_colors: bool) -> str {
+    if allow_colors {
+        translate_color_codes(message)
+    } else {
+        strip_section_codes(message)
+    }
+}
+
+/// Builds a lowercased lookup set of online player names in O(P).
+priv fn build_online_set(online_players: [str]) -> Set<str> {
+    let names: Set<str> = Set.new()
+    for i in 0..online_players.len() {
+        let p = online_players[i]
+        if !p.is_empty() {
+            names.insert(ascii_lower(p))
+        }
+    }
+    names
+}
+
+/// Highlights mentions of online players (`@Name` or word-bounded `Name`) in O(P + M).
+/// Restores `reset_suffix` (e.g. `"§r"` or `"§r§7"`) right after each highlighted mention.
+pub fn highlight_mentions(
+    message: str,
+    online_players: [str],
+    mention_color: str,
+    base_color: str,
+) -> str {
+    if online_players.is_empty() || message.is_empty() || mention_color.is_empty() {
+        return message.clone()
+    }
+    let names = build_online_set(online_players)
+    if names.is_empty() {
+        return message.clone()
+    }
+    let n = message.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = message.byte(i)
+        // Skip existing §<code> pairs so color codes are never misread as player names.
+        if b == 0xC2u8 && i + 1 < n && message.byte(i + 1) == 0xA7u8 {
+            out.push_byte(0xC2u8)
+            out.push_byte(0xA7u8)
+            if i + 2 < n {
+                out.push_byte(message.byte(i + 2))
+                i += 3
+            } else {
+                i += 2
+            }
+            continue
+        }
+        // Optional '@' prefix immediately before an identifier token.
+        let has_at = b == 64u8 && i + 1 < n && is_ident_byte(message.byte(i + 1))
+        if has_at || is_ident_byte(b) {
+            let start = if has_at { i + 1 } else { i }
+            let end = start
+            while end < n && is_ident_byte(message.byte(end)) {
+                end += 1
+            }
+            let tok_len = end - start
+            if tok_len >= 1u64 && tok_len <= 16u64 {
+                let candidate = ascii_lower(message[start..end])
+                if names.contains(candidate) {
+                    out.push_str(mention_color)
+                    if has_at {
+                        out.push_byte(64u8)
+                    }
+                    out.push_str(message[start..end])
+                    push_section_sign(mut out)
+                    out.push_byte(114u8) // 'r'
+                    if !base_color.is_empty() {
+                        out.push_str(base_color)
+                    }
+                    i = end
+                    continue
+                }
+            }
+            if has_at {
+                out.push_byte(64u8)
+            }
+            out.push_str(message[start..end])
+            i = end
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Named fields interpolated into an LPC-compatible chat template.
+pub struct TemplateFields {
+    pub prefix: str,
+    pub name: str,
+    pub suffix: str,
+    pub color: str,
+    pub message: str,
+}
+
+/// Renders an LPC-compatible template in a single pass so player message text
+/// containing `{prefix}`, `{name}`, `{suffix}`, or `{color}` is never re-expanded.
+pub fn apply_template(template: str, fields: TemplateFields) -> str {
+    let n = template.len()
+    let cap = n + fields.prefix.len() + fields.name.len() + fields.suffix.len() + fields.color.len() + fields.message.len()
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let i: u64 = 0
+    while i < n {
+        let b = template.byte(i)
+        if b == 123u8 { // '{'
+            let rest = template[i..n]
+            if rest.starts_with("{prefix}") {
+                out.push_str(fields.prefix)
+                i += 8
+                continue
+            }
+            if rest.starts_with("{name}") {
+                out.push_str(fields.name)
+                i += 6
+                continue
+            }
+            if rest.starts_with("{suffix}") {
+                out.push_str(fields.suffix)
+                i += 8
+                continue
+            }
+            if rest.starts_with("{color}") {
+                out.push_str(fields.color)
+                i += 7
+                continue
+            }
+            if rest.starts_with("{message}") {
+                out.push_str(fields.message)
+                i += 9
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Builds a map key from a static prefix and a lowercased suffix.
+pub fn prefixed_lower_key(prefix: str, raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + raw.len())
+    out.push_str(prefix)
+    out.push_str(ascii_lower(raw))
+    out.into_str_lossy()
+}
+
+/// Resolves the active format template: `group_fmt:<group>` -> `format` -> `DEFAULT_FORMAT`.
+pub fn resolve_template(ctx: xb_api.HotPluginContext) -> str {
+    let group_key = prefixed_lower_key(KEY_GROUP_PREFIX, ctx.actor_name)
+    let group = match ctx.kv.lookup(group_key) {
+        .Some(g) => ascii_lower(g),
+        .None => "default",
+    }
+    let fmt_key = prefixed_lower_key(KEY_GROUP_FMT_PREFIX, group)
+    match ctx.kv.lookup(fmt_key) {
+        .Some(gf) => if !gf.is_empty() { return gf },
+        .None => (),
+    }
+    match ctx.kv.lookup(KEY_FORMAT) {
+        .Some(f) => if !f.is_empty() { return f },
+        .None => (),
+    }
+    DEFAULT_FORMAT.clone()
+}
+
+/// Reads the configured team-chat routing prefix (default `"@"`).
+/// Empty string disables prefix routing.
+pub fn resolve_team_prefix(ctx: xb_api.HotPluginContext) -> str {
+    match ctx.kv.lookup(KEY_TEAM_PREFIX) {
+        .Some(p) => p,
+        .None => DEFAULT_TEAM_PREFIX.clone(),
+    }
+}
+
+/// Reads the configured team-chat tag prepended to team messages (default `"[Team] "`).
+pub fn resolve_team_tag(ctx: xb_api.HotPluginContext) -> str {
+    match ctx.kv.lookup(KEY_TEAM_TAG) {
+        .Some(t) => if !t.is_empty() { translate_color_codes(t) } else { DEFAULT_TEAM_TAG.clone() },
+        .None => DEFAULT_TEAM_TAG.clone(),
+    }
+}
+
+/// Reads the configured mention highlight color (default `"§e"`).
+pub fn resolve_mention_color(ctx: xb_api.HotPluginContext) -> str {
+    match ctx.kv.lookup(KEY_MENTION_COLOR) {
+        .Some(c) => translate_color_codes(c),
+        .None => DEFAULT_MENTION_COLOR.clone(),
+    }
+}
+
+/// Parses configured anti-spam cooldown in ticks (`0` disables cooldown).
+pub fn resolve_cooldown_ticks(ctx: xb_api.HotPluginContext) -> i64 {
+    match ctx.kv.lookup(KEY_COOLDOWN_TICKS) {
+        .Some(raw) => {
+            let v = std.num.parse_i64(raw.trim()) catch {
+                Malformed { .. } => 0i64,
+                std.Overflow { .. } => 0i64,
+            }
+            if v > 0i64 { v } else { 0i64 }
+        },
+        .None => 0i64,
+    }
+}
+
+/// Returns whether the sender is permitted to use legacy/hex chat color codes.
+pub fn can_use_chat_colors(ctx: xb_api.HotPluginContext) -> bool {
+    if ctx.actor_op_level >= 2u8 {
+        return true
+    }
+    if ctx.flags.lookup(FLAG_COLOR_IN_CHAT) is .Some(true) {
+        return true
+    }
+    let perm_key = prefixed_lower_key(KEY_COLOR_PERM_FLAG_PREFIX, ctx.actor_name)
+    ctx.flags.lookup(perm_key) is .Some(true)
+}
+
+/// Returns whether the sender has toggled team-chat mode on via `/chat`.
+pub fn is_team_chat_enabled(ctx: xb_api.HotPluginContext, player_name: str) -> bool {
+    let flag_key = prefixed_lower_key(KEY_TEAMCHAT_FLAG_PREFIX, player_name)
+    ctx.flags.lookup(flag_key) is .Some(true)
+}
+
+priv fn rainbow_step(idx: u64) -> str {
+    match idx % 7u64 {
+        0u64 => "§c",
+        1u64 => "§6",
+        2u64 => "§e",
+        3u64 => "§a",
+        4u64 => "§b",
+        5u64 => "§9",
+        _ => "§d",
+    }
+}
+
+priv fn is_ascii_ws_byte(ch: u8) -> bool {
+    ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8
+}
+
+priv fn is_rainbow_meta(color: str) -> bool {
+    color == "rainbow" || color.starts_with("rainbow§")
+}
+
+priv fn apply_rainbow_skip_section(text: str, modifiers: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n * 3u64 + 8u64)
+    let step: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 0xC2u8 && i + 1u64 < n && text.byte(i + 1u64) == 0xA7u8 {
+            out.push_byte(0xC2u8)
+            out.push_byte(0xA7u8)
+            if i + 2u64 < n {
+                out.push_byte(text.byte(i + 2u64))
+                i += 3u64
+            } else {
+                i += 2u64
+            }
+            continue
+        }
+        let d = std.text.decode_char(text, i)
+        let next = i + d.len
+        let chunk = text[i..next]
+        if d.len == 1u64 && is_ascii_ws_byte(b) {
+            out.push_str(chunk)
+        } else {
+            out.push_str(rainbow_step(step))
+            if !modifiers.is_empty() {
+                out.push_str(modifiers)
+            }
+            out.push_str(chunk)
+            step += 1u64
+        }
+        i = next
+    }
+    out.into_str_lossy()
+}
+
+/// Formats an incoming `HOT_EVENT_CHAT_FORMAT` payload using `ctx` state and metadata.
+pub fn format_chat_message(ctx: xb_api.HotPluginContext, raw_message: str) -> FormatOutcome {
+    let cleaned = sanitize_controls(raw_message)
+    let team_prefix = resolve_team_prefix(ctx)
+    let toggled_team = is_team_chat_enabled(ctx, ctx.actor_name)
+    let has_prefix_route = !team_prefix.is_empty() && cleaned.starts_with(team_prefix)
+    let team_mode = toggled_team || has_prefix_route
+
+    let body = if has_prefix_route {
+        cleaned[team_prefix.len()..cleaned.len()].trim()
+    } else if team_mode {
+        cleaned.trim()
+    } else {
+        cleaned
+    }
+
+    if team_mode && body.is_empty() {
+        return .EmptyTeamMessage
+    }
+
+    let template = translate_color_codes(resolve_template(ctx))
+    let prefix = translate_color_codes(ctx.meta_prefix)
+    let suffix = translate_color_codes(ctx.meta_suffix)
+    let use_rainbow = is_rainbow_meta(ctx.meta_chat_color)
+    let color = if use_rainbow { "" } else { translate_color_codes(ctx.meta_chat_color) }
+    let allow_colors = can_use_chat_colors(ctx)
+    let colored_body = normalize_message_colors(body, allow_colors)
+    let mention_color = resolve_mention_color(ctx)
+    let highlighted_body = highlight_mentions(
+        colored_body,
+        ctx.online_players.view_of(),
+        mention_color,
+        color,
+    )
+    let final_body = if use_rainbow {
+        let mods = if ctx.meta_chat_color.starts_with("rainbow§") {
+            ctx.meta_chat_color[7u64..ctx.meta_chat_color.len()]
+        } else {
+            ""
+        }
+        apply_rainbow_skip_section(highlighted_body, mods)
+    } else {
+        highlighted_body
+    }
+
+    let fields = TemplateFields {
+        prefix,
+        name: ctx.actor_name.clone(),
+        suffix,
+        color,
+        message: final_body,
+    }
+    let rendered = apply_template(template, fields)
+    if team_mode {
+        let tag = resolve_team_tag(ctx)
+        let full = std.bytes.Bytes.with_capacity(tag.len() + rendered.len())
+        full.push_str(tag)
+        full.push_str(rendered)
+        .Formatted { text: full.into_str_lossy(), team_mode: true }
+    } else {
+        .Formatted { text: rendered, team_mode: false }
+    }
+}

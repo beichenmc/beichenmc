@@ -1,0 +1,2406 @@
+/// Zero-drop hot-restart bridge: captures and restores play-session state,
+/// drives the Worker A -> Worker B handoff, and runs the resident supervisor
+/// and standby entry paths.
+///
+/// Session field policy (every `Session` field is carried unless noted):
+/// - carried: identity/profile, phase (always Play for carried conns), protocol,
+///   compression flags, entity id, position/velocity/rotation, on_ground, loaded,
+///   keepalive state, vitals (health/absorption/fire/air/food/effects/gamemode),
+///   inventory (46 slots + cursor + selected + state/quickcraft), combat timers,
+///   flags, item use, xp, digging, open container id/kind/pos, last-sent diff
+///   baselines, equipment baselines and item cooldowns.
+/// - rebuilt: `conn_id` from the adopted descriptor, `entity_handle` from the
+///   carried entity table slot/gen, `config_sent_finish` (Play implies true).
+/// - not carried: nothing on `Session`; connections still in handshake/status/
+///   login/configuration are deliberately closed by the old worker.
+///
+/// Server state: world blocks/chunks/level.dat are flushed by `save_all_world`
+/// before the standby is spawned and reloaded by `open_world_persistence`.
+/// Tick/next ids, ops, world time/weather/gamerules/border/tick control, stage 9
+/// chunk metadata, stage 10 player dimensions, entity table, spatial grid,
+/// tracker baselines, dropped items, projectiles, stage 8 mobs/xp orbs/extras/
+/// vehicles/waypoints, and every open container session map are carried.
+///
+/// Known limits (explicit, not silent):
+/// - `ChunkStreamer.loaded`/`pending_send` are captured in the blob but rebuilt
+///   by re-queuing every chunk in view, because `xb_world_sim.ChunkStreamer` has
+///   no public restore setter. Clients receive the chunks again (Play packets
+///   only) and no connection drops.
+/// - `EffectSet` hidden lower-amplifier backups are private; active visible
+///   effects are carried and re-applied.
+/// - Stage 10 nether/end `WorldMap`s, raids/maps/vaults, plugin runtime state
+///   and transient fluid/redstone queues are not carried; they are rebuilt or
+///   reloaded (world save persists blocks/block entities).
+namespace xb_server
+
+@derive(Eq, Show, Copy)
+pub enum HotBridgeError {
+    Truncated
+    BadUtf8
+    BadMagic
+    BadVersion
+    CrcMismatch
+    BadValue
+}
+
+priv fn put_u8(mut b: std.bytes.Bytes, v: u8) {
+    b.push_byte(v)
+}
+
+priv fn put_u32(mut b: std.bytes.Bytes, v: u32) {
+    b.push_u32_le(v)
+}
+
+priv fn put_u64(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64_le(v)
+}
+
+priv fn put_i32(mut b: std.bytes.Bytes, v: i32) {
+    b.push_u32_le(v.cast_unsigned())
+}
+
+priv fn put_i64(mut b: std.bytes.Bytes, v: i64) {
+    b.push_u64_le(v.cast_unsigned())
+}
+
+priv fn put_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn put_f64(mut b: std.bytes.Bytes, v: f64) {
+    b.push_u64_le(std.f64.to_bits(v))
+}
+
+priv fn put_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn put_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+priv fn put_bytes(mut b: std.bytes.Bytes, xs: [u8]) {
+    b.push_u32_le(xs.len().to_u32())
+    b.push_bytes(xs)
+}
+
+priv fn put_opt_str(mut b: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => {
+            put_bool(mut b, true)
+            put_str(mut b, s)
+        },
+        .None => put_bool(mut b, false),
+    }
+}
+
+priv fn put_opt_i64(mut b: std.bytes.Bytes, v: Option<i64>) {
+    match v {
+        .Some(x) => {
+            put_bool(mut b, true)
+            put_i64(mut b, x)
+        },
+        .None => put_bool(mut b, false),
+    }
+}
+
+priv fn put_block_pos(mut b: std.bytes.Bytes, p: xb_math.BlockPos) {
+    put_i32(mut b, p.x)
+    put_i32(mut b, p.y)
+    put_i32(mut b, p.z)
+}
+
+priv fn put_opt_block_pos(mut b: std.bytes.Bytes, p: Option<xb_math.BlockPos>) {
+    match p {
+        .Some(v) => {
+            put_bool(mut b, true)
+            put_block_pos(mut b, v)
+        },
+        .None => put_bool(mut b, false),
+    }
+}
+
+@derive(Copy)
+priv struct HotReader {
+    data: [u8],
+    pos: u64,
+}
+
+priv fn hr_new(data: [u8]) -> HotReader {
+    HotReader { data, pos: 0 }
+}
+
+priv fn hr_remaining(r: HotReader) -> u64 {
+    r.data.len() - r.pos
+}
+
+priv fn hr_u8(mut r: HotReader) -> u8 fails { HotBridgeError } {
+    if r.pos >= r.data.len() {
+        fail .Truncated
+    }
+    let v = r.data[r.pos]
+    r.pos += 1
+    v
+}
+
+priv fn hr_u32(mut r: HotReader) -> u32 fails { HotBridgeError } {
+    if hr_remaining(r) < 4u64 {
+        fail .Truncated
+    }
+    let b0 = r.data[r.pos].to_u32()
+    let b1 = r.data[r.pos + 1].to_u32()
+    let b2 = r.data[r.pos + 2].to_u32()
+    let b3 = r.data[r.pos + 3].to_u32()
+    r.pos += 4
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn hr_u64(mut r: HotReader) -> u64 fails { HotBridgeError } {
+    let lo = hr_u32(mut r)?.to_u64()
+    let hi = hr_u32(mut r)?.to_u64()
+    lo | (hi << 32)
+}
+
+priv fn hr_i32(mut r: HotReader) -> i32 fails { HotBridgeError } {
+    hr_u32(mut r)?.cast_signed()
+}
+
+priv fn hr_i64(mut r: HotReader) -> i64 fails { HotBridgeError } {
+    hr_u64(mut r)?.cast_signed()
+}
+
+priv fn hr_f32(mut r: HotReader) -> f32 fails { HotBridgeError } {
+    std.f32.from_bits(hr_u32(mut r)?)
+}
+
+priv fn hr_f64(mut r: HotReader) -> f64 fails { HotBridgeError } {
+    std.f64.from_bits(hr_u64(mut r)?)
+}
+
+priv fn hr_bool(mut r: HotReader) -> bool fails { HotBridgeError } {
+    hr_u8(mut r)? != 0u8
+}
+
+priv fn hr_take(mut r: HotReader, n: u64) -> [u8] fails { HotBridgeError } {
+    if n > hr_remaining(r) {
+        fail .Truncated
+    }
+    let start = r.pos
+    r.pos += n
+    r.data[start..(start + n)]
+}
+
+priv fn hr_str(mut r: HotReader) -> str fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    let raw = hr_take(mut r, n)?
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => fail .BadUtf8,
+    }
+}
+
+priv fn hr_bytes(mut r: HotReader) -> Vec<u8> fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    let raw = hr_take(mut r, n)?
+    let out: Vec<u8> = Vec.with_capacity(n)
+    if n > 0 {
+        out.push_bytes(raw)
+    }
+    out
+}
+
+priv fn hr_opt_str(mut r: HotReader) -> Option<str> fails { HotBridgeError } {
+    if hr_bool(mut r)? {
+        .Some(hr_str(mut r)?)
+    } else {
+        .None
+    }
+}
+
+priv fn hr_opt_i64(mut r: HotReader) -> Option<i64> fails { HotBridgeError } {
+    if hr_bool(mut r)? {
+        .Some(hr_i64(mut r)?)
+    } else {
+        .None
+    }
+}
+
+priv fn hr_block_pos(mut r: HotReader) -> xb_math.BlockPos fails { HotBridgeError } {
+    let x = hr_i32(mut r)?
+    let y = hr_i32(mut r)?
+    let z = hr_i32(mut r)?
+    xb_math.BlockPos.new(x, y, z)
+}
+
+priv fn hr_opt_block_pos(mut r: HotReader) -> Option<xb_math.BlockPos> fails { HotBridgeError } {
+    if hr_bool(mut r)? {
+        .Some(hr_block_pos(mut r)?)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Item, inventory, vitals, session and container codecs
+// ---------------------------------------------------------------------------
+
+priv fn put_stack(mut b: std.bytes.Bytes, st: xb_menu.ItemStack) fails { HotBridgeError } {
+    put_u32(mut b, st.item_id)
+    put_u8(mut b, st.count)
+    put_u8(mut b, st.max_stack)
+    put_u32(mut b, st.damage.to_u32())
+    put_u32(mut b, st.max_damage.to_u32())
+    put_u32(mut b, st.enchants.len().to_u32())
+    for i in 0..st.enchants.len() {
+        if st.enchants.get_view(i) is .Some(e) {
+            put_str(mut b, e.name.clone())
+            put_u8(mut b, e.level)
+        }
+    }
+    put_u8(mut b, st.potion_id)
+    let cbuf = std.bytes.Bytes.with_capacity(64)
+    xb_nbt.encode_network(st.components, mut cbuf) catch {
+        _ => { fail .BadValue },
+    }
+    put_bytes(mut b, cbuf.view_of())
+}
+
+priv fn read_stack(mut r: HotReader) -> xb_menu.ItemStack fails { HotBridgeError } {
+    let item_id = hr_u32(mut r)?
+    let count = hr_u8(mut r)?
+    let max_stack = hr_u8(mut r)?
+    let damage = hr_u32(mut r)?.to_u16()
+    let max_damage = hr_u32(mut r)?.to_u16()
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 256u64 {
+        fail .BadValue
+    }
+    let enchants: Vec<(str, u8)> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let ename = hr_str(mut r)?
+        let level = hr_u8(mut r)?
+        enchants.push((ename, level))
+    }
+    let potion_id = hr_u8(mut r)?
+    let comp_raw = hr_bytes(mut r)?
+    let st = xb_menu.ItemStack.empty()
+    st.item_id = item_id
+    st.count = count
+    st.max_stack = max_stack
+    st.damage = damage
+    st.max_damage = max_damage
+    st.potion_id = potion_id
+    if comp_raw.len() > 0 {
+        let comp_res: Result<xb_nbt.NbtCompound, xb_nbt.NbtError> = try {
+            .Ok(xb_nbt.decode_network(comp_raw.view_of())?)
+        } catch {
+            e => .Err(e),
+        }
+        let .Ok(comp) = comp_res else {
+            fail .BadValue
+        }
+        st.components = move comp
+    }
+    st.enchants.clear()
+    for i in 0..enchants.len() {
+        st.enchants.push(xb_menu.EnchantEntry { name: enchants[i].0.clone(), level: enchants[i].1 })
+    }
+    st
+}
+
+priv fn put_inventory(mut b: std.bytes.Bytes, inv: xb_menu.PlayerInventory) fails { HotBridgeError } {
+    put_u32(mut b, inv.slots.len().to_u32())
+    for i in 0..inv.slots.len() {
+        put_stack(mut b, inv.slots[i])?
+    }
+    put_stack(mut b, inv.cursor)?
+    put_u8(mut b, inv.selected)
+    put_i32(mut b, inv.state_id)
+    put_i32(mut b, inv.quickcraft_type)
+    put_i32(mut b, inv.quickcraft_status)
+    put_u32(mut b, inv.quickcraft_slots.len().to_u32())
+    for i in 0..inv.quickcraft_slots.len() {
+        put_i32(mut b, inv.quickcraft_slots[i])
+    }
+    put_bool(mut b, inv.sleeping)
+    put_i32(mut b, inv.sleep_x)
+    put_i32(mut b, inv.sleep_y)
+    put_i32(mut b, inv.sleep_z)
+    put_i32(mut b, inv.sleep_timer)
+    put_i64(mut b, inv.open_aux_pos)
+    put_u32(mut b, inv.smithing_sessions.len().to_u32())
+    let sk = inv.smithing_sessions.keys_view()
+    for i in 0..sk.len() {
+        put_u64(mut b, sk[i])
+        if inv.smithing_sessions.get_view(sk[i]) is .Some(sess) {
+            put_stack(mut b, sess.template)?
+            put_stack(mut b, sess.base)?
+            put_stack(mut b, sess.addition)?
+            put_stack(mut b, sess.result)?
+        }
+    }
+    put_u32(mut b, inv.loom_sessions.len().to_u32())
+    let lk = inv.loom_sessions.keys_view()
+    for i in 0..lk.len() {
+        put_u64(mut b, lk[i])
+        if inv.loom_sessions.get_view(lk[i]) is .Some(sess) {
+            put_stack(mut b, sess.banner)?
+            put_stack(mut b, sess.dye)?
+            put_stack(mut b, sess.pattern)?
+            put_stack(mut b, sess.result)?
+            put_i32(mut b, sess.selected)
+            put_u32(mut b, sess.patterns.len().to_u32())
+            for j in 0..sess.patterns.len() {
+                put_i32(mut b, sess.patterns[j])
+            }
+        }
+    }
+    put_u32(mut b, inv.cartography_sessions.len().to_u32())
+    let ck = inv.cartography_sessions.keys_view()
+    for i in 0..ck.len() {
+        put_u64(mut b, ck[i])
+        if inv.cartography_sessions.get_view(ck[i]) is .Some(sess) {
+            put_stack(mut b, sess.map)?
+            put_stack(mut b, sess.additional)?
+            put_stack(mut b, sess.result)?
+        }
+    }
+    put_u32(mut b, inv.beacon_sessions.len().to_u32())
+    let bk = inv.beacon_sessions.keys_view()
+    for i in 0..bk.len() {
+        put_u64(mut b, bk[i])
+        if inv.beacon_sessions.get_view(bk[i]) is .Some(sess) {
+            put_stack(mut b, sess.payment)?
+        }
+    }
+    put_u32(mut b, inv.bundle_selected.len().to_u32())
+    let bks = inv.bundle_selected.keys_view()
+    for i in 0..bks.len() {
+        put_u64(mut b, bks[i])
+        if inv.bundle_selected.get_view(bks[i]) is .Some(v) {
+            put_i32(mut b, v)
+        }
+    }
+    put_u32(mut b, inv.bundle_sounds.len().to_u32())
+    for i in 0..inv.bundle_sounds.len() {
+        put_u8(mut b, inv.bundle_sounds[i])
+    }
+    put_i32(mut b, inv.recipe_book.last_inv_state)
+    put_bool(mut b, inv.recipe_book.crafting_open)
+    put_bool(mut b, inv.recipe_book.crafting_filtering)
+    put_bool(mut b, inv.recipe_book.furnace_open)
+    put_bool(mut b, inv.recipe_book.furnace_filtering)
+    put_bool(mut b, inv.recipe_book.blasting_open)
+    put_bool(mut b, inv.recipe_book.blasting_filtering)
+    put_bool(mut b, inv.recipe_book.smoker_open)
+    put_bool(mut b, inv.recipe_book.smoker_filtering)
+    put_u32(mut b, inv.recipe_book.known.len().to_u32())
+    let kn = inv.recipe_book.known.keys_view()
+    for i in 0..kn.len() {
+        let k = kn[i]
+        put_str(mut b, k)
+        put_bool(mut b, inv.recipe_book.known.lookup(k) ?? false)
+    }
+    put_u32(mut b, inv.recipe_book.highlight.len().to_u32())
+    let hl = inv.recipe_book.highlight.keys_view()
+    for i in 0..hl.len() {
+        let k = hl[i]
+        put_str(mut b, k)
+        put_bool(mut b, inv.recipe_book.highlight.lookup(k) ?? false)
+    }
+    put_u32(mut b, inv.recipe_book.pending.len().to_u32())
+    for i in 0..inv.recipe_book.pending.len() {
+        put_str(mut b, inv.recipe_book.pending[i])
+    }
+    put_u32(mut b, inv.recipe_book.pending_crafted.len().to_u32())
+    for i in 0..inv.recipe_book.pending_crafted.len() {
+        put_str(mut b, inv.recipe_book.pending_crafted[i])
+    }
+}
+
+priv fn read_inventory(mut r: HotReader) -> xb_menu.PlayerInventory fails { HotBridgeError } {
+    let inv = xb_menu.PlayerInventory.new()
+    let n = hr_u32(mut r)?.to_u64()
+    if n > xb_menu.INV_SLOT_COUNT {
+        fail .BadValue
+    }
+    inv.slots.clear()
+    for _ in 0..n {
+        let st = read_stack(mut r)?
+        inv.slots.push(move st)
+    }
+    let cur = read_stack(mut r)?
+    inv.cursor = move cur
+    inv.selected = hr_u8(mut r)?
+    inv.state_id = hr_i32(mut r)?
+    inv.quickcraft_type = hr_i32(mut r)?
+    inv.quickcraft_status = hr_i32(mut r)?
+    let qn = hr_u32(mut r)?.to_u64()
+    if qn > 64u64 {
+        fail .BadValue
+    }
+    inv.quickcraft_slots.clear()
+    for _ in 0..qn {
+        inv.quickcraft_slots.push(hr_i32(mut r)?)
+    }
+    inv.sleeping = hr_bool(mut r)?
+    inv.sleep_x = hr_i32(mut r)?
+    inv.sleep_y = hr_i32(mut r)?
+    inv.sleep_z = hr_i32(mut r)?
+    inv.sleep_timer = hr_i32(mut r)?
+    inv.open_aux_pos = hr_i64(mut r)?
+    let sn = hr_u32(mut r)?.to_u64()
+    if sn > 64u64 {
+        fail .BadValue
+    }
+    inv.smithing_sessions.clear()
+    for _ in 0..sn {
+        let key = hr_u64(mut r)?
+        let s = xb_menu.SmithingSession.new()
+        s.template = read_stack(mut r)?
+        s.base = read_stack(mut r)?
+        s.addition = read_stack(mut r)?
+        s.result = read_stack(mut r)?
+        inv.smithing_sessions.insert(key, move s)
+    }
+    let ln = hr_u32(mut r)?.to_u64()
+    if ln > 64u64 {
+        fail .BadValue
+    }
+    inv.loom_sessions.clear()
+    for _ in 0..ln {
+        let key = hr_u64(mut r)?
+        let s = xb_menu.LoomSession.new()
+        s.banner = read_stack(mut r)?
+        s.dye = read_stack(mut r)?
+        s.pattern = read_stack(mut r)?
+        s.result = read_stack(mut r)?
+        s.selected = hr_i32(mut r)?
+        let pn = hr_u32(mut r)?.to_u64()
+        if pn > 1024u64 {
+            fail .BadValue
+        }
+        s.patterns.clear()
+        for _ in 0..pn {
+            s.patterns.push(hr_i32(mut r)?)
+        }
+        inv.loom_sessions.insert(key, move s)
+    }
+    let cn = hr_u32(mut r)?.to_u64()
+    if cn > 64u64 {
+        fail .BadValue
+    }
+    inv.cartography_sessions.clear()
+    for _ in 0..cn {
+        let key = hr_u64(mut r)?
+        let s = xb_menu.CartographySession.new()
+        s.map = read_stack(mut r)?
+        s.additional = read_stack(mut r)?
+        s.result = read_stack(mut r)?
+        inv.cartography_sessions.insert(key, move s)
+    }
+    let bn = hr_u32(mut r)?.to_u64()
+    if bn > 64u64 {
+        fail .BadValue
+    }
+    inv.beacon_sessions.clear()
+    for _ in 0..bn {
+        let key = hr_u64(mut r)?
+        let s = xb_menu.BeaconSession.new()
+        s.payment = read_stack(mut r)?
+        inv.beacon_sessions.insert(key, move s)
+    }
+    let bsn = hr_u32(mut r)?.to_u64()
+    if bsn > 512u64 {
+        fail .BadValue
+    }
+    inv.bundle_selected.clear()
+    for _ in 0..bsn {
+        let key = hr_u64(mut r)?
+        let v = hr_i32(mut r)?
+        inv.bundle_selected.insert(key, v)
+    }
+    let bsnd_n = hr_u32(mut r)?.to_u64()
+    if bsnd_n > 4096u64 {
+        fail .BadValue
+    }
+    inv.bundle_sounds.clear()
+    for _ in 0..bsnd_n {
+        inv.bundle_sounds.push(hr_u8(mut r)?)
+    }
+    inv.recipe_book.last_inv_state = hr_i32(mut r)?
+    inv.recipe_book.crafting_open = hr_bool(mut r)?
+    inv.recipe_book.crafting_filtering = hr_bool(mut r)?
+    inv.recipe_book.furnace_open = hr_bool(mut r)?
+    inv.recipe_book.furnace_filtering = hr_bool(mut r)?
+    inv.recipe_book.blasting_open = hr_bool(mut r)?
+    inv.recipe_book.blasting_filtering = hr_bool(mut r)?
+    inv.recipe_book.smoker_open = hr_bool(mut r)?
+    inv.recipe_book.smoker_filtering = hr_bool(mut r)?
+    let kn = hr_u32(mut r)?.to_u64()
+    if kn > 4096u64 {
+        fail .BadValue
+    }
+    inv.recipe_book.known.clear()
+    for _ in 0..kn {
+        let id = hr_str(mut r)?
+        let known = hr_bool(mut r)?
+        inv.recipe_book.known.insert(id, known)
+    }
+    let hl = hr_u32(mut r)?.to_u64()
+    if hl > 4096u64 {
+        fail .BadValue
+    }
+    inv.recipe_book.highlight.clear()
+    for _ in 0..hl {
+        let id = hr_str(mut r)?
+        let hi = hr_bool(mut r)?
+        inv.recipe_book.highlight.insert(id, hi)
+    }
+    let pn = hr_u32(mut r)?.to_u64()
+    if pn > 4096u64 {
+        fail .BadValue
+    }
+    inv.recipe_book.pending.clear()
+    for _ in 0..pn {
+        inv.recipe_book.pending.push(hr_str(mut r)?)
+    }
+    let pcn = hr_u32(mut r)?.to_u64()
+    if pcn > 4096u64 {
+        fail .BadValue
+    }
+    inv.recipe_book.pending_crafted.clear()
+    for _ in 0..pcn {
+        inv.recipe_book.pending_crafted.push(hr_str(mut r)?)
+    }
+    inv
+}
+
+priv fn put_vitals(mut b: std.bytes.Bytes, v: xb_player.PlayerVitals) {
+    put_f32(mut b, v.health)
+    put_f32(mut b, v.max_health)
+    put_f32(mut b, v.absorption)
+    put_i32(mut b, v.fire_ticks)
+    put_i32(mut b, v.air_supply)
+    put_u32(mut b, v.drown_timer)
+    put_u8(mut b, v.gamemode.to_wire_u8())
+    put_i32(mut b, v.food.food)
+    put_f32(mut b, v.food.saturation)
+    put_f32(mut b, v.food.exhaustion)
+    put_u32(mut b, v.food.tick_timer)
+    let kinds: Vec<xb_player.EffectKind> = Vec.with_capacity(16)
+    xb_player.active_kinds(v.effects, mut kinds)
+    put_u32(mut b, kinds.len().to_u32())
+    for i in 0..kinds.len() {
+        let inst = xb_player.get_effect(v.effects, kinds[i]) ?? xb_player.EffectInstance.new(kinds[i], 0u8, 0)
+        put_u32(mut b, inst.kind.to_mc_id())
+        put_u8(mut b, inst.amplifier)
+        put_i32(mut b, inst.duration_ticks)
+        put_bool(mut b, inst.ambient)
+        put_bool(mut b, inst.show_particles)
+        put_bool(mut b, inst.show_icon)
+    }
+    put_bool(mut b, v.dead)
+    put_f64(mut b, v.fall_distance)
+}
+
+priv fn read_vitals(mut r: HotReader) -> xb_player.PlayerVitals fails { HotBridgeError } {
+    let v = xb_player.PlayerVitals.new(.Survival)
+    v.health = hr_f32(mut r)?
+    v.max_health = hr_f32(mut r)?
+    v.absorption = hr_f32(mut r)?
+    v.fire_ticks = hr_i32(mut r)?
+    v.air_supply = hr_i32(mut r)?
+    v.drown_timer = hr_u32(mut r)?
+    let gm_raw = hr_u8(mut r)?
+    v.gamemode = xb_player.GameMode.from_wire_u8(gm_raw) ?? .Survival
+    v.food.food = hr_i32(mut r)?
+    v.food.saturation = hr_f32(mut r)?
+    v.food.exhaustion = hr_f32(mut r)?
+    v.food.tick_timer = hr_u32(mut r)?
+    v.effects = xb_player.EffectSet.new()
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 32u64 {
+        fail .BadValue
+    }
+    for _ in 0..n {
+        let mc_id = hr_u32(mut r)?
+        let amplifier = hr_u8(mut r)?
+        let duration_ticks = hr_i32(mut r)?
+        let ambient = hr_bool(mut r)?
+        let show_particles = hr_bool(mut r)?
+        let show_icon = hr_bool(mut r)?
+        if xb_player.EffectKind.from_mc_id(mc_id) is .Some(kind) {
+            let inst = xb_player.EffectInstance.new(kind, amplifier, duration_ticks)
+            inst.ambient = ambient
+            inst.show_particles = show_particles
+            inst.show_icon = show_icon
+            xb_player.apply(mut v.effects, inst)
+        }
+    }
+    v.dead = hr_bool(mut r)?
+    v.fall_distance = hr_f64(mut r)?
+    v
+}
+
+priv fn put_session(mut b: std.bytes.Bytes, s: Session) fails { HotBridgeError } {
+    put_i32(mut b, s.protocol_version)
+    put_i32(mut b, s.velocity_msg_id)
+    put_str(mut b, s.server_addr)
+    put_u64(mut b, s.uuid.hi)
+    put_u64(mut b, s.uuid.lo)
+    put_str(mut b, s.name)
+    put_u32(mut b, s.properties.len().to_u32())
+    for i in 0..s.properties.len() {
+        let p = s.properties[i]
+        put_str(mut b, p.name)
+        put_str(mut b, p.value)
+        match p.signature {
+            .Some(sv) => put_opt_str(mut b, .Some(sv.clone())),
+            .None => put_opt_str(mut b, .None),
+        }
+    }
+    put_str(mut b, s.forwarded_addr)
+    put_bool(mut b, s.client_has_core_pack)
+    put_bool(mut b, s.compression_enabled)
+    put_i32(mut b, s.pending_compression_threshold)
+    put_i32(mut b, s.entity_id)
+    put_f64(mut b, s.x)
+    put_f64(mut b, s.y)
+    put_f64(mut b, s.z)
+    put_f32(mut b, s.yaw)
+    put_f32(mut b, s.pitch)
+    put_bool(mut b, s.on_ground)
+    put_bool(mut b, s.loaded)
+    put_opt_i64(mut b, s.pending_keepalive_id)
+    put_u64(mut b, s.pending_keepalive_tick)
+    put_u64(mut b, s.last_keepalive_sent_tick)
+    match s.entity_handle {
+        .Some(h) => {
+            put_bool(mut b, true)
+            put_u32(mut b, h.slot)
+            put_u32(mut b, h.gen)
+        },
+        .None => put_bool(mut b, false),
+    }
+    put_vitals(mut b, s.vitals)
+    put_inventory(mut b, s.inventory)?
+    put_u8(mut b, s.hurt_invuln_ticks)
+    put_f32(mut b, s.last_hurt_raw)
+    put_u32(mut b, s.ticks_since_attack)
+    put_bool(mut b, s.shield_blocking)
+    put_u32(mut b, s.shield_cooldown_ticks.to_u32())
+    put_bool(mut b, s.sprinting)
+    put_bool(mut b, s.sneaking)
+    put_f64(mut b, s.fall_distance)
+    put_u32(mut b, s.ticks_frozen.to_u32())
+    put_u32(mut b, s.last_sent_ticks_frozen.to_u32())
+    put_u8(mut b, s.op_level)
+    put_str(mut b, s.last_anvil_rename)
+    put_f64(mut b, s.last_plugin_move_x)
+    put_f64(mut b, s.last_plugin_move_y)
+    put_f64(mut b, s.last_plugin_move_z)
+    put_u8(mut b, s.skin_parts)
+    put_u8(mut b, s.main_hand)
+    put_str(mut b, s.brand)
+    put_u32(mut b, s.plugin_channels.len().to_u32())
+    for pi in 0..s.plugin_channels.len() {
+        put_str(mut b, s.plugin_channels[pi])
+    }
+    put_bool(mut b, s.is_using_item)
+    put_i32(mut b, s.use_item_hand)
+    put_i32(mut b, s.use_item_ticks_remaining)
+    put_i32(mut b, s.use_item_total_ticks)
+    put_i32(mut b, s.use_item_elapsed)
+    put_u8(mut b, s.use_item_slot)
+    put_i32(mut b, s.xp_level)
+    put_i32(mut b, s.xp_seed)
+    put_i32(mut b, s.xp_total)
+    put_i32(mut b, s.score)
+    put_u64(mut b, s.last_level_up_tick)
+    put_bool(mut b, s.last_death.is_some())
+    let (death_dim, death_pos) = s.last_death ?? (0u8, xb_math.BlockPos.new(0, 0, 0))
+    put_u8(mut b, death_dim)
+    put_i64(mut b, death_pos.pack_long())
+    put_f32(mut b, s.xp_progress)
+    put_bool(mut b, s.dig_active)
+    put_u8(mut b, s.dig_face)
+    put_i32(mut b, s.dig_stage)
+    put_i32(mut b, s.dig_x)
+    put_i32(mut b, s.dig_y)
+    put_i32(mut b, s.dig_z)
+    put_u64(mut b, s.dig_start_tick)
+    put_i32(mut b, s.dig_expected_ticks)
+    put_i32(mut b, s.open_container_id)
+    put_u8(mut b, s.open_container_kind)
+    put_i64(mut b, s.open_container_pos)
+    put_u8(mut b, s.last_sent_entity_flags)
+    put_i32(mut b, s.last_sent_pose)
+    put_opt_block_pos(mut b, s.last_sent_sleeping_pos)
+    put_u8(mut b, s.client_view_distance)
+    put_u8(mut b, s.last_sent_living_flags)
+    put_i32(mut b, s.last_sent_air)
+    put_f32(mut b, s.last_sent_absorption)
+    put_f64(mut b, s.last_sent_attack_speed)
+    put_f64(mut b, s.last_sent_max_health)
+    put_u64(mut b, s.last_sent_attr_hash)
+    put_f64(mut b, s.vel_x)
+    put_f64(mut b, s.vel_y)
+    put_f64(mut b, s.vel_z)
+    put_f64(mut b, s.vx_horiz)
+    put_f64(mut b, s.vz_horiz)
+    put_i32(mut b, s.last_equip_main)
+    put_i32(mut b, s.last_equip_off)
+    put_u32(mut b, s.item_cooldowns.len().to_u32())
+    for i in 0..s.item_cooldowns.len() {
+        let (group, ticks) = s.item_cooldowns[i]
+        put_str(mut b, group)
+        put_u32(mut b, ticks.to_u32())
+    }
+    put_i32(mut b, s.time_since_rest)
+}
+
+priv fn read_session(
+    mut r: HotReader,
+    conn_raw: u64,
+    peer: str,
+) -> Session fails { HotBridgeError } {
+    let s = Session.new(xb_net.ConnId { raw: conn_raw }, peer)
+    s.phase = .Play
+    s.protocol_version = hr_i32(mut r)?
+    s.velocity_msg_id = hr_i32(mut r)?
+    s.server_addr = hr_str(mut r)?
+    let hi = hr_u64(mut r)?
+    let lo = hr_u64(mut r)?
+    s.uuid = xb_proto.Uuid.new(hi, lo)
+    s.name = hr_str(mut r)?
+    let pn = hr_u32(mut r)?.to_u64()
+    if pn > 1024u64 {
+        fail .BadValue
+    }
+    s.properties.clear()
+    for _ in 0..pn {
+        let name = hr_str(mut r)?
+        let value = hr_str(mut r)?
+        let sig = hr_opt_str(mut r)?
+        s.properties.push(xb_proto.ProfileProperty {
+            name: move name,
+            value: move value,
+            signature: sig,
+        })
+    }
+    s.forwarded_addr = hr_str(mut r)?
+    s.client_has_core_pack = hr_bool(mut r)?
+    s.config_sent_finish = true
+    s.compression_enabled = hr_bool(mut r)?
+    s.pending_compression_threshold = hr_i32(mut r)?
+    s.entity_id = hr_i32(mut r)?
+    s.x = hr_f64(mut r)?
+    s.y = hr_f64(mut r)?
+    s.z = hr_f64(mut r)?
+    s.last_tick_x = s.x
+    s.last_tick_y = s.y
+    s.last_tick_z = s.z
+    s.yaw = hr_f32(mut r)?
+    s.pitch = hr_f32(mut r)?
+    s.on_ground = hr_bool(mut r)?
+    s.loaded = hr_bool(mut r)?
+    s.pending_keepalive_id = hr_opt_i64(mut r)?
+    s.pending_keepalive_tick = hr_u64(mut r)?
+    s.last_keepalive_sent_tick = hr_u64(mut r)?
+    if hr_bool(mut r)? {
+        let slot = hr_u32(mut r)?
+        let gen = hr_u32(mut r)?
+        s.entity_handle = .Some(xb_entity.EntityHandle { slot, gen })
+    } else {
+        s.entity_handle = .None
+    }
+    s.vitals = read_vitals(mut r)?
+    s.inventory = read_inventory(mut r)?
+    s.hurt_invuln_ticks = hr_u8(mut r)?
+    s.last_hurt_raw = hr_f32(mut r)?
+    s.ticks_since_attack = hr_u32(mut r)?
+    s.shield_blocking = hr_bool(mut r)?
+    s.shield_cooldown_ticks = hr_u32(mut r)?.to_u16()
+    s.sprinting = hr_bool(mut r)?
+    s.sneaking = hr_bool(mut r)?
+    s.fall_distance = hr_f64(mut r)?
+    s.ticks_frozen = hr_u32(mut r)?.to_u16()
+    s.last_sent_ticks_frozen = hr_u32(mut r)?.to_u16()
+    s.op_level = hr_u8(mut r)?
+    s.last_anvil_rename = hr_str(mut r)?
+    s.last_plugin_move_x = hr_f64(mut r)?
+    s.last_plugin_move_y = hr_f64(mut r)?
+    s.last_plugin_move_z = hr_f64(mut r)?
+    s.skin_parts = hr_u8(mut r)?
+    s.main_hand = hr_u8(mut r)?
+    s.brand = hr_str(mut r)?
+    let pc_n = hr_u32(mut r)?
+    let pc_list: Vec<str> = Vec.with_capacity(pc_n.to_u64())
+    for _ in 0..pc_n.to_u64() {
+        pc_list.push(hr_str(mut r)?)
+    }
+    s.plugin_channels = move pc_list
+    s.is_using_item = hr_bool(mut r)?
+    s.use_item_hand = hr_i32(mut r)?
+    s.use_item_ticks_remaining = hr_i32(mut r)?
+    s.use_item_total_ticks = hr_i32(mut r)?
+    s.use_item_elapsed = hr_i32(mut r)?
+    s.use_item_slot = hr_u8(mut r)?
+    s.xp_level = hr_i32(mut r)?
+    s.xp_seed = hr_i32(mut r)?
+    s.xp_total = hr_i32(mut r)?
+    s.score = hr_i32(mut r)?
+    s.last_level_up_tick = hr_u64(mut r)?
+    let has_death = hr_bool(mut r)?
+    let death_dim = hr_u8(mut r)?
+    let death_pos = xb_math.BlockPos.unpack_long(hr_i64(mut r)?)
+    s.last_death = if has_death { .Some((death_dim, death_pos)) } else { .None }
+    s.xp_progress = hr_f32(mut r)?
+    s.dig_active = hr_bool(mut r)?
+    s.dig_face = hr_u8(mut r)?
+    s.dig_stage = hr_i32(mut r)?
+    s.dig_x = hr_i32(mut r)?
+    s.dig_y = hr_i32(mut r)?
+    s.dig_z = hr_i32(mut r)?
+    s.dig_start_tick = hr_u64(mut r)?
+    s.dig_expected_ticks = hr_i32(mut r)?
+    s.open_container_id = hr_i32(mut r)?
+    s.open_container_kind = hr_u8(mut r)?
+    s.open_container_pos = hr_i64(mut r)?
+    s.last_sent_entity_flags = hr_u8(mut r)?
+    s.last_sent_pose = hr_i32(mut r)?
+    s.last_sent_sleeping_pos = hr_opt_block_pos(mut r)?
+    s.client_view_distance = hr_u8(mut r)?
+    s.last_sent_living_flags = hr_u8(mut r)?
+    s.last_sent_air = hr_i32(mut r)?
+    s.last_sent_absorption = hr_f32(mut r)?
+    s.last_sent_attack_speed = hr_f64(mut r)?
+    s.last_sent_max_health = hr_f64(mut r)?
+    s.last_sent_attr_hash = hr_u64(mut r)?
+    s.vel_x = hr_f64(mut r)?
+    s.vel_y = hr_f64(mut r)?
+    s.vel_z = hr_f64(mut r)?
+    s.vx_horiz = hr_f64(mut r)?
+    s.vz_horiz = hr_f64(mut r)?
+    s.last_equip_main = hr_i32(mut r)?
+    s.last_equip_off = hr_i32(mut r)?
+    let cn = hr_u32(mut r)?.to_u64()
+    if cn > 1024u64 {
+        fail .BadValue
+    }
+    s.item_cooldowns.clear()
+    for _ in 0..cn {
+        let group = hr_str(mut r)?
+        let ticks = hr_u32(mut r)?.to_u16()
+        s.item_cooldowns.push((group, ticks))
+    }
+    s.time_since_rest = hr_i32(mut r)?
+    s
+}
+
+priv fn put_extra(mut b: std.bytes.Bytes, e: ExtraState) {
+    put_bool(mut b, e.auto_save)
+    put_u64(mut b, e.last_autosave_tick)
+    put_i32(mut b, e.idle_timeout_minutes)
+    put_u8(mut b, e.default_gamemode)
+    put_f32(mut b, e.spawn_angle)
+    let keys = e.last_action_ms.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u64(mut b, k)
+        put_i64(mut b, e.last_action_ms.lookup(k) ?? 0i64)
+    }
+    let tkeys = e.trigger_open.keys_view()
+    put_u32(mut b, tkeys.len().to_u32())
+    for i in 0..tkeys.len() {
+        let k = tkeys[i]
+        put_str(mut b, k)
+        put_bool(mut b, e.trigger_open.lookup(k) ?? false)
+    }
+    put_i32(mut b, e.rand_salt)
+    put_bool(mut b, e.rand_inc_world)
+    put_bool(mut b, e.rand_inc_id)
+}
+
+priv fn read_extra(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    srv.extra.auto_save = hr_bool(mut r)?
+    srv.extra.last_autosave_tick = hr_u64(mut r)?
+    srv.extra.idle_timeout_minutes = hr_i32(mut r)?
+    srv.extra.default_gamemode = hr_u8(mut r)?
+    srv.extra.spawn_angle = hr_f32(mut r)?
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 1_000_000u64 {
+        fail .BadValue
+    }
+    srv.extra.last_action_ms.clear()
+    for _ in 0..n {
+        let k = hr_u64(mut r)?
+        let v = hr_i64(mut r)?
+        srv.extra.last_action_ms.insert(k, v)
+    }
+    let tn = hr_u32(mut r)?.to_u64()
+    if tn > 100_000u64 {
+        fail .BadValue
+    }
+    srv.extra.trigger_open.clear()
+    for _ in 0..tn {
+        let k = hr_str(mut r)?
+        let v = hr_bool(mut r)?
+        srv.extra.trigger_open.insert(k, v)
+    }
+    srv.extra.rand_salt = hr_i32(mut r)?
+    srv.extra.rand_inc_world = hr_bool(mut r)?
+    srv.extra.rand_inc_id = hr_bool(mut r)?
+}
+
+priv fn put_stack_list(mut b: std.bytes.Bytes, xs: [xb_menu.ItemStack]) fails { HotBridgeError } {
+    put_u32(mut b, xs.len().to_u32())
+    for i in 0..xs.len() {
+        put_stack(mut b, xs[i])?
+    }
+}
+
+priv fn read_stack_list(mut r: HotReader, max_len: u64) -> Vec<xb_menu.ItemStack> fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > max_len {
+        fail .BadValue
+    }
+    let out: Vec<xb_menu.ItemStack> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let st = read_stack(mut r)?
+        out.push(move st)
+    }
+    out
+}
+
+priv fn put_craft_tables(mut b: std.bytes.Bytes, m: Map<u64, xb_menu.CraftingTableSession>) fails { HotBridgeError } {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u64(mut b, k)
+        if m.get_view(k) is .Some(s) {
+            put_stack_list(mut b, s.grid.view_of())?
+            put_stack(mut b, s.result)?
+        }
+    }
+}
+
+priv fn read_craft_tables(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 4096u64 {
+        fail .BadValue
+    }
+    srv.craft_tables.clear()
+    for _ in 0..n {
+        let k = hr_u64(mut r)?
+        let grid = read_stack_list(mut r, 16u64)?
+        let res = read_stack(mut r)?
+        let s = xb_menu.CraftingTableSession.new()
+        s.grid.clear()
+        for i in 0..grid.len() {
+            s.grid.push(xb_menu.clone_stack(grid[i]))
+        }
+        s.result = move res
+        srv.craft_tables.insert(k, move s)
+    }
+}
+
+priv fn put_anvils(mut b: std.bytes.Bytes, m: Map<u64, xb_menu.AnvilSession>) fails { HotBridgeError } {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u64(mut b, k)
+        if m.get_view(k) is .Some(s) {
+            put_stack(mut b, s.left)?
+            put_stack(mut b, s.right)?
+            put_stack(mut b, s.result)?
+            put_u32(mut b, s.cost_levels)
+            put_u32(mut b, s.repair_item_count_cost)
+            put_bool(mut b, s.only_renaming)
+        }
+    }
+}
+
+priv fn read_anvils(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 4096u64 {
+        fail .BadValue
+    }
+    srv.anvils.clear()
+    for _ in 0..n {
+        let k = hr_u64(mut r)?
+        let left = read_stack(mut r)?
+        let right = read_stack(mut r)?
+        let res = read_stack(mut r)?
+        let cost = hr_u32(mut r)?
+        let repair_cost = hr_u32(mut r)?
+        let only_renaming = hr_bool(mut r)?
+        let s = xb_menu.AnvilSession.new()
+        s.left = move left
+        s.right = move right
+        s.result = move res
+        s.cost_levels = cost
+        s.repair_item_count_cost = repair_cost
+        s.only_renaming = only_renaming
+        srv.anvils.insert(k, move s)
+    }
+}
+
+priv fn put_ender_chests(mut b: std.bytes.Bytes, m: Map<u64, xb_menu.EnderChestContainer>) fails { HotBridgeError } {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u64(mut b, k)
+        if m.get_view(k) is .Some(s) {
+            put_stack_list(mut b, s.slots.view_of())?
+        }
+    }
+}
+
+priv fn read_ender_chests(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 4096u64 {
+        fail .BadValue
+    }
+    srv.ender_chests.clear()
+    for _ in 0..n {
+        let k = hr_u64(mut r)?
+        let slots = read_stack_list(mut r, 64u64)?
+        let s = xb_menu.EnderChestContainer.new()
+        s.slots.clear()
+        for i in 0..slots.len() {
+            s.slots.push(xb_menu.clone_stack(slots[i]))
+        }
+        srv.ender_chests.insert(k, move s)
+    }
+}
+
+priv fn put_enchanting(mut b: std.bytes.Bytes, m: Map<u64, xb_menu.EnchantingSession>) fails { HotBridgeError } {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u64(mut b, k)
+        if m.get_view(k) is .Some(s) {
+            put_stack(mut b, s.item)?
+            put_stack(mut b, s.lapis)?
+            put_u8(mut b, s.bookshelf_count)
+            put_i64(mut b, s.seed)
+            put_u32(mut b, s.offers.len().to_u32())
+            for j in 0..s.offers.len() {
+                let o = s.offers[j]
+                put_u32(mut b, o.level_cost)
+                put_i32(mut b, o.clue_id)
+                put_u8(mut b, o.clue_level)
+            }
+        }
+    }
+}
+
+priv fn read_enchanting(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 4096u64 {
+        fail .BadValue
+    }
+    srv.enchant_sessions.clear()
+    for _ in 0..n {
+        let k = hr_u64(mut r)?
+        let item = read_stack(mut r)?
+        let lapis = read_stack(mut r)?
+        let books = hr_u8(mut r)?
+        let seed = hr_i64(mut r)?
+        let on = hr_u32(mut r)?.to_u64()
+        if on > 64u64 {
+            fail .BadValue
+        }
+        let s = xb_menu.EnchantingSession.new(seed)
+        s.item = move item
+        s.lapis = move lapis
+        s.bookshelf_count = books
+        s.seed = seed
+        s.offers.clear()
+        for _ in 0..on {
+            let cost = hr_u32(mut r)?
+            let clue_id = hr_i32(mut r)?
+            let clue_level = hr_u8(mut r)?
+            s.offers.push(xb_menu.EnchantOffer {
+                level_cost: cost,
+                clue_id,
+                clue_level,
+            })
+        }
+        srv.enchant_sessions.insert(k, move s)
+    }
+}
+
+priv fn put_stonecutter(mut b: std.bytes.Bytes, m: Map<u64, xb_menu.StonecutterSession>) fails { HotBridgeError } {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u64(mut b, k)
+        if m.get_view(k) is .Some(s) {
+            put_stack(mut b, s.input)?
+            put_i32(mut b, s.selected_recipe)
+            put_stack(mut b, s.output)?
+        }
+    }
+}
+
+priv fn read_stonecutter(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 4096u64 {
+        fail .BadValue
+    }
+    srv.stonecutter_sessions.clear()
+    for _ in 0..n {
+        let k = hr_u64(mut r)?
+        let input = read_stack(mut r)?
+        let sel = hr_i32(mut r)?
+        let output = read_stack(mut r)?
+        let s = xb_menu.StonecutterSession.new()
+        s.input = move input
+        s.selected_recipe = sel
+        s.output = move output
+        srv.stonecutter_sessions.insert(k, move s)
+    }
+}
+
+priv fn put_grindstone(mut b: std.bytes.Bytes, m: Map<u64, xb_menu.GrindstoneSession>) fails { HotBridgeError } {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u64(mut b, k)
+        if m.get_view(k) is .Some(s) {
+            put_stack(mut b, s.top)?
+            put_stack(mut b, s.bottom)?
+            put_stack(mut b, s.output)?
+        }
+    }
+}
+
+priv fn read_grindstone(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 4096u64 {
+        fail .BadValue
+    }
+    srv.grindstone_sessions.clear()
+    for _ in 0..n {
+        let k = hr_u64(mut r)?
+        let top = read_stack(mut r)?
+        let bottom = read_stack(mut r)?
+        let output = read_stack(mut r)?
+        let s = xb_menu.GrindstoneSession.new()
+        s.top = move top
+        s.bottom = move bottom
+        s.output = move output
+        srv.grindstone_sessions.insert(k, move s)
+    }
+}
+
+priv fn put_merchants(mut b: std.bytes.Bytes, m: Map<u64, xb_menu.MerchantSession>) fails { HotBridgeError } {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u64(mut b, k)
+        if m.get_view(k) is .Some(s) {
+            put_i32(mut b, s.entity_id)
+            put_i32(mut b, s.offer_index)
+            put_stack(mut b, s.payment_a)?
+            put_stack(mut b, s.payment_b)?
+            put_stack(mut b, s.result)?
+        }
+    }
+}
+
+priv fn read_merchants(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 4096u64 {
+        fail .BadValue
+    }
+    srv.merchant_sessions.clear()
+    for _ in 0..n {
+        let k = hr_u64(mut r)?
+        let entity_id = hr_i32(mut r)?
+        let offer_index = hr_i32(mut r)?
+        let payment_a = read_stack(mut r)?
+        let payment_b = read_stack(mut r)?
+        let result = read_stack(mut r)?
+        let s = xb_menu.MerchantSession.new(entity_id)
+        s.offer_index = offer_index
+        s.payment_a = move payment_a
+        s.payment_b = move payment_b
+        s.result = move result
+        srv.merchant_sessions.insert(k, move s)
+    }
+}
+
+priv fn entity_kind_to_u8(k: xb_entity.EntityKind) -> u8 {
+    match k {
+        .Player => 0u8,
+        .DroppedItem => 1u8,
+        .Arrow => 2u8,
+        .CrossbowBolt => 3u8,
+        .Trident => 4u8,
+        .EnderPearl => 5u8,
+        .SplashPotion => 6u8,
+        .Snowball => 7u8,
+        .Generic => 8u8,
+    }
+}
+
+priv fn entity_kind_from_u8(v: u8) -> xb_entity.EntityKind {
+    match v {
+        0u8 => .Player,
+        1u8 => .DroppedItem,
+        2u8 => .Arrow,
+        3u8 => .CrossbowBolt,
+        4u8 => .Trident,
+        5u8 => .EnderPearl,
+        6u8 => .SplashPotion,
+        7u8 => .Snowball,
+        _ => .Generic,
+    }
+}
+
+priv fn put_entities(mut b: std.bytes.Bytes, srv: ServerState) {
+    let v = srv.entities.rows.view_of()
+    let n = srv.entities.rows.len()
+    put_u32(mut b, n.to_u32())
+    for i in 0..n {
+        put_i32(mut b, v.entity_id[i])
+        put_u32(mut b, v.gen[i])
+        put_u8(mut b, entity_kind_to_u8(v.kind[i]))
+        put_bool(mut b, v.alive[i])
+        put_f64(mut b, v.x[i])
+        put_f64(mut b, v.y[i])
+        put_f64(mut b, v.z[i])
+        put_f64(mut b, v.vx[i])
+        put_f64(mut b, v.vy[i])
+        put_f64(mut b, v.vz[i])
+        put_f32(mut b, v.yaw[i])
+        put_f32(mut b, v.pitch[i])
+        put_f64(mut b, v.half_w[i])
+        put_f64(mut b, v.height[i])
+        put_f32(mut b, v.health[i])
+        put_f32(mut b, v.max_health[i])
+        put_f32(mut b, v.absorption[i])
+        put_u32(mut b, v.flags[i].to_u32())
+        put_u8(mut b, v.hurt_time[i])
+        put_u8(mut b, v.invuln_ticks[i])
+        put_bool(mut b, v.on_ground[i])
+        put_u32(mut b, v.age_ticks[i])
+        put_i32(mut b, v.owner_entity_id[i])
+        put_u32(mut b, v.item_id[i])
+        put_u8(mut b, v.item_count[i])
+        put_u32(mut b, v.pickup_delay[i].to_u32())
+    }
+    put_u32(mut b, srv.entities.free_slots.len().to_u32())
+    for i in 0..srv.entities.free_slots.len() {
+        put_u32(mut b, srv.entities.free_slots[i])
+    }
+}
+
+priv fn read_entities(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 1_000_000u64 {
+        fail .BadValue
+    }
+    srv.entities = xb_entity.EntityTable.with_capacity(n)
+    for _ in 0..n {
+        let eid = hr_i32(mut r)?
+        let gen = hr_u32(mut r)?
+        let kind = entity_kind_from_u8(hr_u8(mut r)?)
+        let alive = hr_bool(mut r)?
+        let x = hr_f64(mut r)?
+        let y = hr_f64(mut r)?
+        let z = hr_f64(mut r)?
+        let vx = hr_f64(mut r)?
+        let vy = hr_f64(mut r)?
+        let vz = hr_f64(mut r)?
+        let yaw = hr_f32(mut r)?
+        let pitch = hr_f32(mut r)?
+        let half_w = hr_f64(mut r)?
+        let height = hr_f64(mut r)?
+        let health = hr_f32(mut r)?
+        let max_health = hr_f32(mut r)?
+        let absorption = hr_f32(mut r)?
+        let flags = hr_u32(mut r)?.to_u16()
+        let hurt_time = hr_u8(mut r)?
+        let invuln_ticks = hr_u8(mut r)?
+        let on_ground = hr_bool(mut r)?
+        let age_ticks = hr_u32(mut r)?
+        let owner = hr_i32(mut r)?
+        let item_id = hr_u32(mut r)?
+        let item_count = hr_u8(mut r)?
+        let pickup_delay = hr_u32(mut r)?.to_u16()
+        let slot = srv.entities.rows.len().to_u32()
+        srv.entities.rows.push(xb_entity.EntityRow {
+            entity_id: eid,
+            gen,
+            kind,
+            alive,
+            x,
+            y,
+            z,
+            vx,
+            vy,
+            vz,
+            yaw,
+            pitch,
+            half_w,
+            height,
+            health,
+            max_health,
+            absorption,
+            flags,
+            hurt_time,
+            invuln_ticks,
+            on_ground,
+            age_ticks,
+            owner_entity_id: owner,
+            item_id,
+            item_count,
+            pickup_delay,
+        })
+        if alive {
+            srv.entities.id_to_slot.insert(eid, slot)
+            srv.entities.alive_count += 1
+        }
+    }
+    let fn_len = hr_u32(mut r)?.to_u64()
+    if fn_len > 1_000_000u64 {
+        fail .BadValue
+    }
+    srv.entities.free_slots.clear()
+    for _ in 0..fn_len {
+        srv.entities.free_slots.push(hr_u32(mut r)?)
+    }
+    let cap = if n < 16u64 { 16u64 } else { n }
+    srv.spatial = xb_entity.SpatialGrid.with_capacity(cap, 64)
+    let v = srv.entities.rows.view_of()
+    for i in 0..n {
+        if v.alive[i] {
+            srv.spatial.insert(i.to_u32(), v.x[i], v.z[i])
+        }
+    }
+}
+
+priv fn put_tracker(mut b: std.bytes.Bytes, srv: ServerState) {
+    let lkeys = srv.tracker.last_sent.keys_view()
+    put_u32(mut b, lkeys.len().to_u32())
+    for i in 0..lkeys.len() {
+        let k = lkeys[i]
+        put_i32(mut b, k)
+        if srv.tracker.last_sent.get_view(k) is .Some(s) {
+            put_f64(mut b, s.x)
+            put_f64(mut b, s.y)
+            put_f64(mut b, s.z)
+            put_f32(mut b, s.yaw)
+            put_f32(mut b, s.pitch)
+            put_f64(mut b, s.vx)
+            put_f64(mut b, s.vy)
+            put_f64(mut b, s.vz)
+            put_u32(mut b, s.flags.to_u32())
+            put_f32(mut b, s.health)
+            put_f32(mut b, s.absorption)
+            put_bool(mut b, s.on_ground)
+        }
+    }
+    let vkeys = srv.tracker.viewer_sets.keys_view()
+    put_u32(mut b, vkeys.len().to_u32())
+    for i in 0..vkeys.len() {
+        let k = vkeys[i]
+        put_u64(mut b, k)
+        if srv.tracker.viewer_sets.get_view(k) is .Some(set) {
+            let items = set.items_view()
+            put_u32(mut b, items.len().to_u32())
+            for j in 0..items.len() {
+                put_i32(mut b, items[j])
+            }
+        }
+    }
+}
+
+priv fn read_tracker(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 1_000_000u64 {
+        fail .BadValue
+    }
+    let cap = if n < 16u64 { 16u64 } else { n }
+    srv.tracker = xb_entity.EntityTracker.with_capacity(cap, 16)
+    for _ in 0..n {
+        let k = hr_i32(mut r)?
+        let snap = xb_entity.EntitySnapshot {
+            x: hr_f64(mut r)?,
+            y: hr_f64(mut r)?,
+            z: hr_f64(mut r)?,
+            yaw: hr_f32(mut r)?,
+            pitch: hr_f32(mut r)?,
+            vx: hr_f64(mut r)?,
+            vy: hr_f64(mut r)?,
+            vz: hr_f64(mut r)?,
+            flags: hr_u32(mut r)?.to_u16(),
+            health: hr_f32(mut r)?,
+            absorption: hr_f32(mut r)?,
+            on_ground: hr_bool(mut r)?,
+        }
+        srv.tracker.last_sent.insert(k, move snap)
+    }
+    let vn = hr_u32(mut r)?.to_u64()
+    if vn > 4096u64 {
+        fail .BadValue
+    }
+    for _ in 0..vn {
+        let k = hr_u64(mut r)?
+        let sn = hr_u32(mut r)?.to_u64()
+        if sn > 1_000_000u64 {
+            fail .BadValue
+        }
+        let set: Set<i32> = Set.new()
+        for _ in 0..sn {
+            let _ = set.insert(hr_i32(mut r)?)
+        }
+        srv.tracker.viewer_sets.insert(k, move set)
+    }
+}
+
+priv fn projectile_kind_to_u8(k: xb_combat.ProjectileKind) -> u8 {
+    match k {
+        .Arrow => 0u8,
+        .CrossbowBolt => 1u8,
+        .Trident => 2u8,
+        .EnderPearl => 3u8,
+        .SplashPotion => 4u8,
+        .Snowball => 5u8,
+    }
+}
+
+priv fn projectile_kind_from_u8(v: u8) -> xb_combat.ProjectileKind {
+    match v {
+        0u8 => .Arrow,
+        1u8 => .CrossbowBolt,
+        2u8 => .Trident,
+        3u8 => .EnderPearl,
+        4u8 => .SplashPotion,
+        _ => .Snowball,
+    }
+}
+
+priv fn put_projectiles(mut b: std.bytes.Bytes, srv: ServerState) {
+    put_u32(mut b, srv.projectiles.len().to_u32())
+    for i in 0..srv.projectiles.len() {
+        let p = srv.projectiles[i]
+        put_u8(mut b, projectile_kind_to_u8(p.kind))
+        put_i32(mut b, p.owner_id)
+        put_f64(mut b, p.x)
+        put_f64(mut b, p.y)
+        put_f64(mut b, p.z)
+        put_f64(mut b, p.vx)
+        put_f64(mut b, p.vy)
+        put_f64(mut b, p.vz)
+        put_f32(mut b, p.base_damage)
+        put_u8(mut b, p.power_level)
+        put_u8(mut b, p.punch_level)
+        put_bool(mut b, p.is_crit)
+        put_u8(mut b, p.potion_effect_id)
+        put_u32(mut b, p.age_ticks)
+        put_bool(mut b, p.in_ground)
+        put_bool(mut b, p.alive)
+        put_u8(mut b, p.pierce_level)
+        put_i32(mut b, p.pierce_skip_entity)
+        put_u8(mut b, p.pierce_skip_ticks)
+    }
+}
+
+priv fn read_projectiles(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.projectiles.clear()
+    for _ in 0..n {
+        let p = xb_combat.Projectile {
+            kind: projectile_kind_from_u8(hr_u8(mut r)?),
+            owner_id: hr_i32(mut r)?,
+            x: hr_f64(mut r)?,
+            y: hr_f64(mut r)?,
+            z: hr_f64(mut r)?,
+            vx: hr_f64(mut r)?,
+            vy: hr_f64(mut r)?,
+            vz: hr_f64(mut r)?,
+            base_damage: hr_f32(mut r)?,
+            power_level: hr_u8(mut r)?,
+            punch_level: hr_u8(mut r)?,
+            is_crit: hr_bool(mut r)?,
+            potion_effect_id: hr_u8(mut r)?,
+            age_ticks: hr_u32(mut r)?,
+            in_ground: hr_bool(mut r)?,
+            alive: hr_bool(mut r)?,
+            pierce_level: hr_u8(mut r)?,
+            pierce_skip_entity: hr_i32(mut r)?,
+            pierce_skip_ticks: hr_u8(mut r)?,
+        }
+        srv.projectiles.push(move p)
+    }
+}
+
+priv fn put_ground_stacks(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeError } {
+    let keys = srv.ground_stacks.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_i32(mut b, k)
+        if srv.ground_stacks.get_view(k) is .Some(st) {
+            put_stack(mut b, st)?
+        }
+    }
+}
+
+priv fn read_ground_stacks(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.ground_stacks.clear()
+    for _ in 0..n {
+        let k = hr_i32(mut r)?
+        let st = read_stack(mut r)?
+        srv.ground_stacks.insert(k, move st)
+    }
+}
+
+priv fn put_set_str(mut b: std.bytes.Bytes, s: Set<str>) {
+    let items = s.items_view()
+    put_u32(mut b, items.len().to_u32())
+    for i in 0..items.len() {
+        put_str(mut b, items[i])
+    }
+}
+
+priv fn read_set_str(mut r: HotReader) -> Set<str> fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    let set: Set<str> = Set.new()
+    for _ in 0..n {
+        let name = hr_str(mut r)?
+        let _ = set.insert(name)
+    }
+    set
+}
+
+priv fn put_map_i32_set_str(mut b: std.bytes.Bytes, m: Map<i32, Set<str>>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_i32(mut b, k)
+        if m.get_view(k) is .Some(s) {
+            put_set_str(mut b, s)
+        }
+    }
+}
+
+priv fn read_map_i32_set_str(mut r: HotReader, mut m: Map<i32, Set<str>>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_i32(mut r)?
+        let s = read_set_str(mut r)?
+        m.insert(k, move s)
+    }
+}
+
+priv fn put_map_str_f64(mut b: std.bytes.Bytes, m: Map<str, f64>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_str(mut b, k)
+        put_f64(mut b, m.get(k) ?? 0.0)
+    }
+}
+
+priv fn read_map_str_f64(mut r: HotReader, mut m: Map<str, f64>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_str(mut r)?
+        let v = hr_f64(mut r)?
+        m.insert(k, v)
+    }
+}
+
+priv fn put_map_i64_set_i64(mut b: std.bytes.Bytes, m: Map<i64, Set<i64>>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_i64(mut b, k)
+        if m.get_view(k) is .Some(s) {
+            let items = s.items_view()
+            put_u32(mut b, items.len().to_u32())
+            for j in 0..items.len() {
+                put_i64(mut b, items[j])
+            }
+        }
+    }
+}
+
+priv fn read_map_i64_set_i64(mut r: HotReader, mut m: Map<i64, Set<i64>>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_i64(mut r)?
+        let sn = hr_u32(mut r)?.to_u64()
+        if sn > 100_000u64 {
+            fail .BadValue
+        }
+        let set: Set<i64> = Set.new()
+        for _ in 0..sn {
+            let _ = set.insert(hr_i64(mut r)?)
+        }
+        m.insert(k, move set)
+    }
+}
+
+priv fn put_adv_progress(mut b: std.bytes.Bytes, m: Map<str, xb_rules.PlayerProgress>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_str(mut b, k)
+        if m.get_view(k) is .Some(p) {
+            put_set_str(mut b, p.completed)
+            let ckeys = p.criteria_done.keys_view()
+            put_u32(mut b, ckeys.len().to_u32())
+            for j in 0..ckeys.len() {
+                let ck = ckeys[j]
+                put_str(mut b, ck)
+                if p.criteria_done.get_view(ck) is .Some(cs) {
+                    put_set_str(mut b, cs)
+                }
+            }
+            let mkeys = p.criteria_ms.keys_view()
+            put_u32(mut b, mkeys.len().to_u32())
+            for j in 0..mkeys.len() {
+                let mk = mkeys[j]
+                put_str(mut b, mk)
+                if p.criteria_ms.get_view(mk) is .Some(cm) {
+                    let ckeys2 = cm.keys_view()
+                    put_u32(mut b, ckeys2.len().to_u32())
+                    for k2 in 0..ckeys2.len() {
+                        let ck2 = ckeys2[k2]
+                        put_str(mut b, ck2)
+                        put_i64(mut b, cm.lookup(ck2) ?? 0i64)
+                    }
+                } else {
+                    put_u32(mut b, 0u32)
+                }
+            }
+            put_set_str(mut b, p.unlocked_recipes)
+        }
+    }
+}
+
+priv fn read_adv_progress(mut r: HotReader, mut m: Map<str, xb_rules.PlayerProgress>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_str(mut r)?
+        let completed = read_set_str(mut r)?
+        let cn = hr_u32(mut r)?.to_u64()
+        if cn > 100_000u64 {
+            fail .BadValue
+        }
+        let criteria_done: Map<str, Set<str>> = Map.new()
+        for _ in 0..cn {
+            let ck = hr_str(mut r)?
+            let cs = read_set_str(mut r)?
+            criteria_done.insert(ck, move cs)
+        }
+        let mn = hr_u32(mut r)?.to_u64()
+        if mn > 100_000u64 {
+            fail .BadValue
+        }
+        let criteria_ms: Map<str, Map<str, i64>> = Map.new()
+        for _ in 0..mn {
+            let mk = hr_str(mut r)?
+            let n2 = hr_u32(mut r)?.to_u64()
+            if n2 > 100_000u64 {
+                fail .BadValue
+            }
+            let cm: Map<str, i64> = Map.new()
+            for _ in 0..n2 {
+                let ck2 = hr_str(mut r)?
+                let ms = hr_i64(mut r)?
+                cm.insert(ck2, ms)
+            }
+            criteria_ms.insert(mk, move cm)
+        }
+        let unlocked = read_set_str(mut r)?
+        let p = xb_rules.PlayerProgress {
+            completed: move completed,
+            criteria_done: move criteria_done,
+            criteria_ms: move criteria_ms,
+            unlocked_recipes: move unlocked,
+        }
+        m.insert(k, move p)
+    }
+}
+
+priv fn put_player_stats(mut b: std.bytes.Bytes, m: Map<str, PlayerStats>) {
+    let holders = m.keys_view()
+    put_u32(mut b, holders.len().to_u32())
+    for i in 0..holders.len() {
+        let h = holders[i]
+        put_str(mut b, h)
+        if m.get_view(h) is .Some(ps) {
+            let vkeys = ps.values.keys_view()
+            put_u32(mut b, vkeys.len().to_u32())
+            for j in 0..vkeys.len() {
+                let vk = vkeys[j]
+                put_str(mut b, vk)
+                put_i32(mut b, ps.values.lookup(vk) ?? 0i32)
+            }
+            let ditems = ps.dirty.items_view()
+            put_u32(mut b, ditems.len().to_u32())
+            for j in 0..ditems.len() {
+                put_str(mut b, ditems[j])
+            }
+        } else {
+            put_u32(mut b, 0u32)
+            put_u32(mut b, 0u32)
+        }
+    }
+}
+
+priv fn read_player_stats(mut r: HotReader, mut m: Map<str, PlayerStats>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let h = hr_str(mut r)?
+        let ps = PlayerStats.new()
+        let vn = hr_u32(mut r)?.to_u64()
+        if vn > 1_000_000u64 {
+            fail .BadValue
+        }
+        for _ in 0..vn {
+            let k = hr_str(mut r)?
+            let v = hr_i32(mut r)?
+            ps.values.insert(k, v)
+        }
+        let dn = hr_u32(mut r)?.to_u64()
+        if dn > 1_000_000u64 {
+            fail .BadValue
+        }
+        for _ in 0..dn {
+            let k = hr_str(mut r)?
+            let _ = ps.dirty.insert(k)
+        }
+        m.insert(h, move ps)
+    }
+}
+
+priv fn put_map_u32_u32(mut b: std.bytes.Bytes, m: Map<u32, u32>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u32(mut b, k)
+        put_u32(mut b, m.get(k) ?? 0u32)
+    }
+}
+
+priv fn read_map_u32_u32(mut r: HotReader, mut m: Map<u32, u32>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_u32(mut r)?
+        let v = hr_u32(mut r)?
+        m.insert(k, v)
+    }
+}
+
+priv fn put_map_u32_u8(mut b: std.bytes.Bytes, m: Map<u32, u8>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u32(mut b, k)
+        put_u8(mut b, m.get(k) ?? 0u8)
+    }
+}
+
+priv fn read_map_u32_u8(mut r: HotReader, mut m: Map<u32, u8>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_u32(mut r)?
+        let v = hr_u8(mut r)?
+        m.insert(k, v)
+    }
+}
+
+priv fn put_map_u32_u16(mut b: std.bytes.Bytes, m: Map<u32, u16>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u32(mut b, k)
+        put_u32(mut b, (m.get(k) ?? 0u16).to_u32())
+    }
+}
+
+priv fn read_map_u32_u16(mut r: HotReader, mut m: Map<u32, u16>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_u32(mut r)?
+        let v = hr_u32(mut r)?.to_u16()
+        m.insert(k, v)
+    }
+}
+
+priv fn put_map_i32_i32(mut b: std.bytes.Bytes, m: Map<i32, i32>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_i32(mut b, k)
+        put_i32(mut b, m.lookup(k) ?? 0i32)
+    }
+}
+
+priv fn read_map_i32_i32(mut r: HotReader, mut m: Map<i32, i32>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 1_000_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_i32(mut r)?
+        let v = hr_i32(mut r)?
+        m.insert(k, v)
+    }
+}
+
+priv fn put_map_i32_u8(mut b: std.bytes.Bytes, m: Map<i32, u8>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_i32(mut b, k)
+        put_u8(mut b, m.get(k) ?? 0u8)
+    }
+}
+
+priv fn read_map_i32_u8(mut r: HotReader, mut m: Map<i32, u8>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_i32(mut r)?
+        let v = hr_u8(mut r)?
+        m.insert(k, v)
+    }
+}
+
+priv fn put_map_i32_u32(mut b: std.bytes.Bytes, m: Map<i32, u32>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_i32(mut b, k)
+        put_u32(mut b, m.get(k) ?? 0u32)
+    }
+}
+
+priv fn read_map_i32_u32(mut r: HotReader, mut m: Map<i32, u32>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_i32(mut r)?
+        let v = hr_u32(mut r)?
+        m.insert(k, v)
+    }
+}
+
+priv fn put_map_i32_u64(mut b: std.bytes.Bytes, m: Map<i32, u64>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_i32(mut b, k)
+        put_u64(mut b, m.get(k) ?? 0u64)
+    }
+}
+
+priv fn read_map_i32_u64(mut r: HotReader, mut m: Map<i32, u64>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_i32(mut r)?
+        let v = hr_u64(mut r)?
+        m.insert(k, v)
+    }
+}
+
+priv fn put_map_u64_i32(mut b: std.bytes.Bytes, m: Map<u64, i32>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u64(mut b, k)
+        put_i32(mut b, m.get(k) ?? 0)
+    }
+}
+
+priv fn read_map_u64_i32(mut r: HotReader, mut m: Map<u64, i32>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_u64(mut r)?
+        let v = hr_i32(mut r)?
+        m.insert(k, v)
+    }
+}
+
+priv fn put_map_i32_xyz(mut b: std.bytes.Bytes, m: Map<i32, (f64, f64, f64)>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_i32(mut b, k)
+        let (x, y, z) = m.get(k) ?? (0.0, 0.0, 0.0)
+        put_f64(mut b, x)
+        put_f64(mut b, y)
+        put_f64(mut b, z)
+    }
+}
+
+priv fn read_map_i32_xyz(mut r: HotReader, mut m: Map<i32, (f64, f64, f64)>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_i32(mut r)?
+        let x = hr_f64(mut r)?
+        let y = hr_f64(mut r)?
+        let z = hr_f64(mut r)?
+        m.insert(k, (x, y, z))
+    }
+}
+
+priv fn put_map_u32_xyz(mut b: std.bytes.Bytes, m: Map<u32, (f64, f64, f64)>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u32(mut b, k)
+        let (x, y, z) = m.get(k) ?? (0.0, 0.0, 0.0)
+        put_f64(mut b, x)
+        put_f64(mut b, y)
+        put_f64(mut b, z)
+    }
+}
+
+priv fn read_map_u32_xyz(mut r: HotReader, mut m: Map<u32, (f64, f64, f64)>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_u32(mut r)?
+        let x = hr_f64(mut r)?
+        let y = hr_f64(mut r)?
+        let z = hr_f64(mut r)?
+        m.insert(k, (x, y, z))
+    }
+}
+
+priv fn put_map_u32_bool(mut b: std.bytes.Bytes, m: Map<u32, bool>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u32(mut b, k)
+        put_bool(mut b, m.get(k) ?? false)
+    }
+}
+
+priv fn read_map_u32_bool(mut r: HotReader, mut m: Map<u32, bool>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_u32(mut r)?
+        let v = hr_bool(mut r)?
+        m.insert(k, v)
+    }
+}
+
+/// The level's loot stream and every named loot sequence used so far.
+priv fn put_loot_random(mut b: std.bytes.Bytes, rng: xb_loot.LootRandom) {
+    put_u64(mut b, rng.level.seed)
+    put_f64(mut b, rng.level.gaussian.next_next)
+    put_bool(mut b, rng.level.gaussian.have_next)
+    put_i64(mut b, rng.world_seed)
+    let names = rng.sequences.keys_view()
+    let states = rng.sequences.values_view()
+    put_u32(mut b, names.len().to_u32())
+    for i in 0..names.len() {
+        put_str(mut b, names[i])
+        match states[i] {
+            .Xoroshiro(x) => {
+                put_u8(mut b, 0u8)
+                put_i64(mut b, x.rng.seed_lo)
+                put_i64(mut b, x.rng.seed_hi)
+                put_f64(mut b, x.gaussian.next_next)
+                put_bool(mut b, x.gaussian.have_next)
+            },
+            .Legacy(l) => {
+                put_u8(mut b, 1u8)
+                put_i64(mut b, l.seed.cast_signed())
+                put_i64(mut b, 0i64)
+                put_f64(mut b, l.gaussian.next_next)
+                put_bool(mut b, l.gaussian.have_next)
+            },
+        }
+    }
+}
+
+priv fn read_loot_random(mut r: HotReader, mut rng: xb_loot.LootRandom) fails { HotBridgeError } {
+    let seed = hr_u64(mut r)?
+    let next_next = hr_f64(mut r)?
+    let have_next = hr_bool(mut r)?
+    rng.level = xb_rng.LegacyRandom { seed, gaussian: xb_rng.Gaussian { next_next, have_next } }
+    rng.world_seed = hr_i64(mut r)?
+    rng.sequences.clear()
+    let n = hr_u32(mut r)?
+    if n > 10_000u32 {
+        fail .BadValue
+    }
+    for _ in 0u32..n {
+        let name = hr_str(mut r)?
+        let kind = hr_u8(mut r)?
+        let lo = hr_i64(mut r)?
+        let hi = hr_i64(mut r)?
+        let seq_next = hr_f64(mut r)?
+        let seq_have = hr_bool(mut r)?
+        let src: xb_rng.RandomSource = if kind == 1u8 {
+            .Legacy(xb_rng.LegacyRandom {
+                seed: lo.cast_unsigned(),
+                gaussian: xb_rng.Gaussian { next_next: seq_next, have_next: seq_have },
+            })
+        } else {
+            .Xoroshiro(xb_rng.XoroshiroRandom {
+                rng: xb_rng.Xoroshiro128PlusPlus.new(lo, hi),
+                gaussian: xb_rng.Gaussian { next_next: seq_next, have_next: seq_have },
+            })
+        }
+        rng.sequences.insert(move name, move src)
+    }
+}
+
+priv fn put_map_i64_u64(mut b: std.bytes.Bytes, m: Map<i64, u64>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_i64(mut b, k)
+        put_u64(mut b, m.lookup(k) ?? 0u64)
+    }
+}
+
+priv fn read_map_i64_u64(mut r: HotReader, mut m: Map<i64, u64>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 1_000_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_i64(mut r)?
+        let v = hr_u64(mut r)?
+        m.insert(k, v)
+    }
+}
+
+priv fn put_map_i64_u8(mut b: std.bytes.Bytes, m: Map<i64, u8>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_i64(mut b, k)
+        put_u8(mut b, m.lookup(k) ?? 0u8)
+    }
+}
+
+priv fn read_map_i64_u8(mut r: HotReader, mut m: Map<i64, u8>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 1_000_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_i64(mut r)?
+        let v = hr_u8(mut r)?
+        m.insert(k, v)
+    }
+}
+
+priv fn direction_to_u8(d: xb_math.Direction) -> u8 {
+    match d {
+        .Down => 0u8,
+        .Up => 1u8,
+        .North => 2u8,
+        .South => 3u8,
+        .West => 4u8,
+        .East => 5u8,
+    }
+}
+
+priv fn direction_from_u8(v: u8) -> xb_math.Direction {
+    match v {
+        0u8 => .Down,
+        1u8 => .Up,
+        2u8 => .North,
+        3u8 => .South,
+        4u8 => .West,
+        _ => .East,
+    }
+}
+
+priv fn fluid_kind_to_u8(k: xb_fluids.FluidKind) -> u8 {
+    match k {
+        .Empty => 0u8,
+        .Water => 1u8,
+        .Lava => 2u8,
+    }
+}
+
+priv fn fluid_kind_from_u8(v: u8) -> xb_fluids.FluidKind {
+    match v {
+        1u8 => .Water,
+        2u8 => .Lava,
+        _ => .Empty,
+    }
+}
+
+priv fn put_map_u32_u64(mut b: std.bytes.Bytes, m: Map<u32, u64>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u32(mut b, k)
+        put_u64(mut b, m.lookup(k) ?? 0u64)
+    }
+}
+
+priv fn read_map_u32_u64(mut r: HotReader, mut m: Map<u32, u64>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 1_000_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_u32(mut r)?
+        let v = hr_u64(mut r)?
+        m.insert(k, v)
+    }
+}
+
+priv fn put_map_u32_i64(mut b: std.bytes.Bytes, m: Map<u32, i64>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u32(mut b, k)
+        put_i64(mut b, m.lookup(k) ?? 0i64)
+    }
+}
+
+priv fn read_map_u32_i64(mut r: HotReader, mut m: Map<u32, i64>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 1_000_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_u32(mut r)?
+        let v = hr_i64(mut r)?
+        m.insert(k, v)
+    }
+}
+
+priv fn put_map_u32_f64(mut b: std.bytes.Bytes, m: Map<u32, f64>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u32(mut b, k)
+        put_f64(mut b, m.lookup(k) ?? 0.0f64)
+    }
+}
+
+priv fn read_map_u32_f64(mut r: HotReader, mut m: Map<u32, f64>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 1_000_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_u32(mut r)?
+        let v = hr_f64(mut r)?
+        m.insert(k, v)
+    }
+}
+
+priv fn put_map_u32_f32(mut b: std.bytes.Bytes, m: Map<u32, f32>) {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_u32(mut b, k)
+        put_f32(mut b, m.lookup(k) ?? 0.0f32)
+    }
+}
+
+priv fn read_map_u32_f32(mut r: HotReader, mut m: Map<u32, f32>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 1_000_000u64 {
+        fail .BadValue
+    }
+    m.clear()
+    for _ in 0..n {
+        let k = hr_u32(mut r)?
+        let v = hr_f32(mut r)?
+        m.insert(k, v)
+    }
+}
+
+priv fn put_set_u32(mut b: std.bytes.Bytes, s: Set<u32>) {
+    let items = s.items_view()
+    put_u32(mut b, items.len().to_u32())
+    for i in 0..items.len() {
+        put_u32(mut b, items[i])
+    }
+}
+
+priv fn read_set_u32(mut r: HotReader, mut s: Set<u32>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 1_000_000u64 {
+        fail .BadValue
+    }
+    s.clear()
+    for _ in 0..n {
+        let _ = s.insert(hr_u32(mut r)?)
+    }
+}
+
+priv fn put_set_i32(mut b: std.bytes.Bytes, s: Set<i32>) {
+    let items = s.items_view()
+    put_u32(mut b, items.len().to_u32())
+    for i in 0..items.len() {
+        put_i32(mut b, items[i])
+    }
+}
+
+priv fn read_set_i32(mut r: HotReader, mut s: Set<i32>) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 1_000_000u64 {
+        fail .BadValue
+    }
+    s.clear()
+    for _ in 0..n {
+        let _ = s.insert(hr_i32(mut r)?)
+    }
+}
+
+priv fn put_chunk_compounds(mut b: std.bytes.Bytes, m: Map<i64, Vec<xb_nbt.NbtCompound>>) fails { HotBridgeError } {
+    let keys = m.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let k = keys[i]
+        put_i64(mut b, k)
+        if m.get_view(k) is .Some(list) {
+            put_u32(mut b, list.len().to_u32())
+            for j in 0..list.len() {
+                put_s10_nbt(mut b, xb_nbt.clone_compound(list[j]))?
+            }
+        } else {
+            put_u32(mut b, 0u32)
+        }
+    }
+}
+
+priv fn read_chunk_compounds(mut r: HotReader) -> Map<i64, Vec<xb_nbt.NbtCompound>> fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 1_000_000u64 {
+        fail .BadValue
+    }
+    let out: Map<i64, Vec<xb_nbt.NbtCompound>> = Map.new()
+    for _ in 0..n {
+        let k = hr_i64(mut r)?
+        let cn = hr_u32(mut r)?.to_u64()
+        if cn > 100_000u64 {
+            fail .BadValue
+        }
+        let list: Vec<xb_nbt.NbtCompound> = Vec.with_capacity(cn)
+        for _ in 0..cn {
+            let comp = read_s10_nbt(mut r)?
+            list.push(move comp)
+        }
+        out.insert(k, move list)
+    }
+    out
+}

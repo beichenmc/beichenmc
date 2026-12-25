@@ -1,0 +1,1570 @@
+/// Pure vanilla 26.4.1 loot evaluation engine and shared oracle helpers.
+/// Zero host capabilities (`caps: []`); all filesystem IO lives in `xb_probe`.
+namespace xb_loot
+
+// ---------------------------------------------------------------------------
+// Shared helpers (olp_ prefix)
+// ---------------------------------------------------------------------------
+
+priv fn olp_hex_nibble(n: u32) -> u8 {
+    if n < 10u32 { (48u32 + n).to_u8() } else { (87u32 + n).to_u8() }
+}
+
+pub fn olp_hex32(v: f32) -> str {
+    let bits = std.f32.to_bits(v).to_u64()
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    for i in 0..8u64 {
+        out.push_byte(olp_hex_nibble(((bits >> ((7u64 - i) * 4u64)) & 15u64).to_u32()))
+    }
+    out.to_str() ?? "00000000"
+}
+
+pub fn olp_hex64(v: f64) -> str {
+    let bits = std.f64.to_bits(v)
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..16u64 {
+        out.push_byte(olp_hex_nibble(((bits >> ((15u64 - i) * 4u64)) & 15u64).to_u32()))
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+pub fn olp_b01(v: bool) -> i32 { if v { 1i32 } else { 0i32 } }
+
+pub fn olp_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    try { c.opt_i64(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn olp_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    match try { c.opt_f64(key)? } catch { std.json.Bad { .. } => .None } {
+        .Some(v) => .Some(v),
+        .None => match olp_opt_i64(c, key) {
+            .Some(iv) => .Some(iv.to_f64()),
+            .None => .None,
+        },
+    }
+}
+
+pub fn olp_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try { c.opt_bool(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn olp_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn olp_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn olp_idx(c: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    try { Option.Some(c.index(i)?) } catch { std.json.Bad { .. } => Option.None }
+}
+
+pub fn olp_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    try { c.next_elem()? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn olp_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
+    try { c.next_field()? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn olp_str(c: std.json.Cursor) -> Option<str> {
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn olp_i64(c: std.json.Cursor) -> Option<i64> {
+    try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn olp_f64(c: std.json.Cursor) -> Option<f64> {
+    let f: Option<f64> = try { Option.Some(c.as_f64()?) } catch { std.json.Bad { .. } => .None }
+    match f {
+        .Some(v) => .Some(v),
+        .None => match olp_i64(c) {
+            .Some(iv) => .Some(iv.to_f64()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn olp_key(f: std.json.Field) -> Option<str> {
+    try { .Some(f.key_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn olp_json_ok(c: std.json.Cursor) -> bool {
+    try { let _ = c.kind()?; true } catch { std.json.Bad { .. } => false }
+}
+
+pub fn olp_bare(raw: str) -> str {
+    if raw.starts_with("minecraft:") { raw[10..raw.len()].clone() } else { raw.clone() }
+}
+
+priv fn olp_full(raw: str) -> str {
+    if raw.contains(":") { raw.clone() } else { "minecraft:$raw" }
+}
+
+// ---------------------------------------------------------------------------
+// facts.json
+// ---------------------------------------------------------------------------
+
+pub struct OlpState {
+
+    pub name: str,
+    pub is_air: bool,
+    pub has_fluid: bool,
+    pub desc: str,
+    pub props: Vec<(str, str)>,
+}
+
+pub struct OlpFacts {
+
+    pub states: Vec<OlpState>,
+    pub defaults: Map<str, u32>,
+}
+
+pub fn olp_parse_facts_json(text: str) -> Result<OlpFacts, str> {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if !olp_json_ok(root) { return .Err("parse error") }
+    let states: Vec<OlpState> = []
+    let .Some(sarr) = olp_field(root, "states") else { return .Err("facts.json: no states") }
+    let cur = sarr
+    loop {
+        let .Some(row) = olp_next_elem(mut cur) else { break }
+        let name = match olp_idx(row, 0u64) { .Some(c) => olp_str(c) ?? "", .None => "" }
+        let is_air = match olp_idx(row, 1u64) { .Some(c) => olp_bool_val(c) ?? false, .None => false }
+        let has_fluid = match olp_idx(row, 2u64) { .Some(c) => olp_bool_val(c) ?? false, .None => false }
+        let desc = match olp_idx(row, 3u64) { .Some(c) => olp_str(c) ?? "?", .None => "?" }
+        let props: Vec<(str, str)> = []
+        if olp_idx(row, 4u64) is .Some(codec) {
+            if olp_field(codec, "properties") is .Some(pc) {
+                let pcur = pc
+                loop {
+                    let .Some(f) = olp_next_field(mut pcur) else { break }
+                    let .Some(k) = olp_key(f) else { return .Err("facts.json: bad property key") }
+                    let v = match olp_str(f.value) { .Some(s) => s, .None => match olp_i64(f.value) { .Some(n) => std.text.show(n), .None => match olp_bool_val(f.value) { .Some(b) => if b { "true" } else { "false" }, .None => "" } } }
+                    props.push((k, v))
+                }
+            }
+        }
+        states.push(OlpState { name, is_air, has_fluid, desc, props })
+    }
+    let defaults: Map<str, u32> = Map.new()
+    if olp_field(root, "defaults") is .Some(dc) {
+        let dcur = dc
+        loop {
+            let .Some(f) = olp_next_field(mut dcur) else { break }
+            if olp_i64(f.value) is .Some(id) {
+                let .Some(k) = olp_key(f) else { return .Err("facts.json: bad default key") }
+                defaults.insert(k, id.to_u32())
+            }
+        }
+    }
+    .Ok(OlpFacts { states, defaults })
+}
+
+pub fn olp_bool_val(c: std.json.Cursor) -> Option<bool> {
+    try { .Some(c.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn olp_state_name(facts: OlpFacts, sid: u32) -> str {
+    if sid.to_u64() < facts.states.len() {
+        facts.states[sid.to_u64()].name.clone()
+    } else { "minecraft:air" }
+}
+
+pub fn olp_state_desc(facts: OlpFacts, sid: u32) -> str {
+    if sid.to_u64() < facts.states.len() { facts.states[sid.to_u64()].desc.clone() } else { "?" }
+}
+
+pub fn olp_state_air(facts: OlpFacts, sid: u32) -> bool {
+    if sid.to_u64() < facts.states.len() { facts.states[sid.to_u64()].is_air } else { true }
+}
+
+pub fn olp_state_fluid(facts: OlpFacts, sid: u32) -> bool {
+    if sid.to_u64() < facts.states.len() { facts.states[sid.to_u64()].has_fluid } else { false }
+}
+
+pub fn olp_state_prop(facts: OlpFacts, sid: u32, key: str) -> Option<str> {
+    if sid.to_u64() >= facts.states.len() { return .None }
+    let ps = facts.states[sid.to_u64()].props
+    for i in 0..ps.len() {
+        if ps[i].0 == key { return .Some(ps[i].1.clone()) }
+    }
+    .None
+}
+
+pub fn olp_state_by_name_props(facts: OlpFacts, name: str, props: Vec<(str, str)>) -> Option<u32> {
+    for i in 0..facts.states.len() {
+        let s = facts.states[i]
+        if s.name != name { continue }
+        let ok = true
+        for j in 0..props.len() {
+            let found = false
+            for k in 0..s.props.len() {
+                if s.props[k].0 == props[j].0 {
+                    found = s.props[k].1 == props[j].1
+                    break
+                }
+            }
+            if !found { ok = false; break }
+        }
+        if ok { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn olp_parse_state(facts: OlpFacts, spec: std.json.Cursor) -> Result<u32, str> {
+    let .Some(idc) = olp_field(spec, "id") else { return .Err("state id") }
+    let .Some(name) = olp_str(idc) else { return .Err("state id") }
+    let props: Vec<(str, str)> = []
+    if olp_field(spec, "properties") is .Some(pc) {
+        let pcur = pc
+        loop {
+            let .Some(f) = olp_next_field(mut pcur) else { break }
+            let .Some(k) = olp_key(f) else { return .Err("bad state property key") }
+            props.push((k, olp_str(f.value) ?? ""))
+        }
+    }
+    match olp_state_by_name_props(facts, name, props) {
+        .Some(sid) => .Ok(sid),
+        .None => .Err("missing ${name}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// World model shared by explosion/portal
+// ---------------------------------------------------------------------------
+
+pub struct OlpWorld {
+
+    pub blocks: Map<i64, u32>,
+    pub facts: OlpFacts,
+}
+
+pub fn olp_world_new(facts: OlpFacts) -> OlpWorld {
+    OlpWorld { blocks: Map.new(), facts: facts.clone() }
+}
+
+pub fn olp_world_get(w: OlpWorld, x: i32, y: i32, z: i32) -> u32 {
+    let key = xb_math.BlockPos.new(x, y, z).pack_long()
+    match w.blocks.lookup(key) { .Some(v) => v, .None => 0u32 }
+}
+
+pub fn olp_world_set(mut w: OlpWorld, x: i32, y: i32, z: i32, sid: u32) {
+    let key = xb_math.BlockPos.new(x, y, z).pack_long()
+    w.blocks.insert(key, sid)
+}
+
+pub fn olp_world_install(mut w: OlpWorld, cells: Option<std.json.Cursor>) -> Result<(), str> {
+    let .Some(arr) = cells else { return .Ok(()) }
+    let cur = arr
+    loop {
+        let .Some(cell) = olp_next_elem(mut cur) else { break }
+        let .Some(c0) = olp_idx(cell, 0u64) else { return .Err("bad cell") }
+        let .Some(c1) = olp_idx(cell, 1u64) else { return .Err("bad cell") }
+        let .Some(c2) = olp_idx(cell, 2u64) else { return .Err("bad cell") }
+        let .Some(c3) = olp_idx(cell, 3u64) else { return .Err("bad cell") }
+        let x = (olp_i64(c0) ?? 0i64).to_i32()
+        let y = (olp_i64(c1) ?? 0i64).to_i32()
+        let z = (olp_i64(c2) ?? 0i64).to_i32()
+        let sid = (olp_i64(c3) ?? 0i64).to_u32()
+        if sid.to_u64() >= w.facts.states.len() {
+            return .Err("missing ${olp_state_desc(w.facts, sid)}")
+        }
+        if !olp_state_air(w.facts, sid) {
+            olp_world_set(mut w, x, y, z, sid)
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Data registry cache
+// ---------------------------------------------------------------------------
+
+pub struct OlpData {
+
+    pub blocks: xb_data.BlockRegistry,
+    pub entities: xb_data.EntityRegistry,
+    pub items: xb_data.ItemRegistry,
+    pub tags: xb_data.TagRegistry,
+    pub items_by_id: Map<u32, str>,
+}
+
+pub fn olp_data_from_regs(
+    move blocks: xb_data.BlockRegistry,
+    move entities: xb_data.EntityRegistry,
+    move items: xb_data.ItemRegistry,
+    move tags: xb_data.TagRegistry,
+) -> OlpData {
+    let items_by_id: Map<u32, str> = Map.new()
+    for i in 0..items.items.len() {
+        items_by_id.insert(items.items[i].id, items.items[i].name.clone())
+    }
+    OlpData { blocks, entities, items, tags, items_by_id }
+}
+
+priv fn olp_block_id(data: OlpData, name: str) -> Option<u32> {
+    match data.blocks.by_name.lookup(name) { .Some(v) => .Some(v), .None => .None }
+}
+
+pub fn olp_block_resistance(data: OlpData, name: str) -> f32 {
+    let .Some(bid) = olp_block_id(data, name) else { return 0.0f32 }
+    if bid.to_u64() < data.blocks.blocks.len() {
+        data.blocks.blocks[bid.to_u64()].explosion_resistance
+    } else { 0.0f32 }
+}
+
+pub fn olp_block_solid(data: OlpData, name: str) -> bool {
+    let .Some(bid) = olp_block_id(data, name) else { return false }
+    if bid.to_u64() < data.blocks.blocks.len() {
+        let b = data.blocks.blocks[bid.to_u64()]
+        if b.min_state_id.to_u64() < data.blocks.states.len() {
+            return data.blocks.states[b.min_state_id.to_u64()].is_solid
+        }
+    }
+    false
+}
+
+pub fn olp_tag_block(data: OlpData, tag: str, name: str) -> bool {
+    match olp_block_id(data, name) {
+        .Some(bid) => data.tags.tag_contains("minecraft:block", tag, bid),
+        .None => false,
+    }
+}
+
+pub fn olp_entity_dims(data: OlpData, name: str) -> (f32, f32, f32) {
+    if data.entities.by_name.lookup(name) is .Some(id) {
+        let r = data.entities.entities[id.to_u64()]
+        return (r.width, r.height, r.eye_height)
+    }
+    (0.25f32, 0.25f32, 0.2125f32)
+}
+
+priv fn olp_item_name(data: OlpData, id: u32) -> str {
+    match data.items_by_id.lookup(id) { .Some(s) => s, .None => "minecraft:air" }
+}
+
+// ---------------------------------------------------------------------------
+// Block collision shapes (for exact ClipContext.Block.COLLIDER raycasts)
+// ---------------------------------------------------------------------------
+
+pub struct OlpShapes {
+
+    pub boxes: Vec<Vec<(f64, f64, f64, f64, f64, f64)>>,
+    pub state_shape: Vec<u32>,
+    pub state_solid_render: Vec<bool>,
+}
+
+pub fn olp_state_solid_render(shapes: OlpShapes, sid: u32) -> bool {
+    if sid.to_u64() < shapes.state_solid_render.len() {
+        shapes.state_solid_render[sid.to_u64()]
+    } else {
+        false
+    }
+}
+
+pub fn olp_parse_shapes_json(text: str) -> Result<OlpShapes, str> {
+    let bytes = std.bytes.of_str(text)
+    let p = std.json.Pull.new(bytes.view_of())
+    let shapes: Vec<Vec<(f64, f64, f64, f64, f64, f64)>> = []
+    let state_shape: Vec<u32> = []
+    let state_solid_render: Vec<bool> = []
+    let coll_col: i64 = 36i64
+    let sr_col: i64 = 8i64
+    let ok = try {
+        p.enter_object()?
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(key) = key_opt else { break }
+            if xb_data.key_eq(key, "state_fields") {
+                p.enter_array()?
+                loop (idx: i64 = 0) {
+                    let k = p.next_elem_kind()?
+                    if k.is_none() { break }
+                    let nm = p.read_str()?
+                    if nm == "collision" { coll_col = idx }
+                    if nm == "solid_render" { sr_col = idx }
+                    continue(idx + 1)
+                }
+            } else if xb_data.key_eq(key, "shapes") {
+                p.enter_array()?
+                loop {
+                    let k = p.next_elem_kind()?
+                    if k.is_none() { break }
+                    p.enter_array()?
+                    let bs: Vec<(f64, f64, f64, f64, f64, f64)> = []
+                    loop {
+                        let k2 = p.next_elem_kind()?
+                        if k2.is_none() { break }
+                        p.enter_array()?
+                        let v: Vec<f64> = []
+                        loop {
+                            let k3 = p.next_elem_kind()?
+                            if k3.is_none() { break }
+                            v.push(p.read_f64()?)
+                        }
+                        if v.len() >= 6u64 { bs.push((v[0], v[1], v[2], v[3], v[4], v[5])) }
+                    }
+                    shapes.push(move bs)
+                }
+            } else if xb_data.key_eq(key, "states") {
+                p.enter_array()?
+                loop {
+                    let k = p.next_elem_kind()?
+                    if k.is_none() { break }
+                    p.enter_array()?
+                    let ci: u32 = 0u32
+                    let sr: bool = false
+                    loop (col: i64 = 0) {
+                        let k2 = p.next_elem_kind()?
+                        if k2.is_none() { break }
+                        if col == coll_col {
+                            ci = p.read_u64()?.to_u32()
+                        } else if col == sr_col {
+                            sr = p.read_bool()?
+                        } else {
+                            p.skip_value()?
+                        }
+                        continue(col + 1)
+                    }
+                    state_shape.push(ci)
+                    state_solid_render.push(sr)
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !ok { return .Err("blocks.json parse error") }
+    .Ok(OlpShapes { boxes: shapes, state_shape, state_solid_render })
+}
+
+priv fn olp_aabb_hit(
+    from: xb_math.Vec3, to: xb_math.Vec3,
+    minx: f64, miny: f64, minz: f64, maxx: f64, maxy: f64, maxz: f64,
+) -> bool {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let dz = to.z - from.z
+    let eps = 1.0e-7
+    let hit = false
+    if dx > eps {
+        let s = (minx - from.x) / dx
+        if s > 0.0 && s < 1.0 {
+            let b = from.y + s * dy
+            let c = from.z + s * dz
+            if miny - eps < b && b < maxy + eps && minz - eps < c && c < maxz + eps { hit = true }
+        }
+    } else if dx < -eps {
+        let s = (maxx - from.x) / dx
+        if s > 0.0 && s < 1.0 {
+            let b = from.y + s * dy
+            let c = from.z + s * dz
+            if miny - eps < b && b < maxy + eps && minz - eps < c && c < maxz + eps { hit = true }
+        }
+    }
+    if !hit {
+        if dy > eps {
+            let s = (miny - from.y) / dy
+            if s > 0.0 && s < 1.0 {
+                let b = from.x + s * dx
+                let c = from.z + s * dz
+                if minx - eps < b && b < maxx + eps && minz - eps < c && c < maxz + eps { hit = true }
+            }
+        } else if dy < -eps {
+            let s = (maxy - from.y) / dy
+            if s > 0.0 && s < 1.0 {
+                let b = from.x + s * dx
+                let c = from.z + s * dz
+                if minx - eps < b && b < maxx + eps && minz - eps < c && c < maxz + eps { hit = true }
+            }
+        }
+    }
+    if !hit {
+        if dz > eps {
+            let s = (minz - from.z) / dz
+            if s > 0.0 && s < 1.0 {
+                let b = from.x + s * dx
+                let c = from.y + s * dy
+                if minx - eps < b && b < maxx + eps && miny - eps < c && c < maxy + eps { hit = true }
+            }
+        } else if dz < -eps {
+            let s = (maxz - from.z) / dz
+            if s > 0.0 && s < 1.0 {
+                let b = from.x + s * dx
+                let c = from.y + s * dy
+                if minx - eps < b && b < maxx + eps && miny - eps < c && c < maxy + eps { hit = true }
+            }
+        }
+    }
+    hit
+}
+
+priv fn olp_voxel_hit(
+    shapes: OlpShapes, facts: OlpFacts, world: OlpWorld,
+    px: i32, py: i32, pz: i32, from: xb_math.Vec3, to: xb_math.Vec3,
+) -> bool {
+    let sid = olp_world_get(world, px, py, pz)
+    if olp_state_air(facts, sid) { return false }
+    if sid.to_u64() >= shapes.state_shape.len() { return false }
+    let si = shapes.state_shape[sid.to_u64()]
+    if si.to_u64() >= shapes.boxes.len() { return false }
+    let bs = shapes.boxes[si.to_u64()]
+    if bs.len() == 0u64 { return false }
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let dz = to.z - from.z
+    if dx * dx + dy * dy + dz * dz < 1.0e-7 { return false }
+    let qx = from.x + dx * 0.001 - px.to_f64()
+    let qy = from.y + dy * 0.001 - py.to_f64()
+    let qz = from.z + dz * 0.001 - pz.to_f64()
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if qx >= b.0 && qx < b.3 && qy >= b.1 && qy < b.4 && qz >= b.2 && qz < b.5 { return true }
+    }
+    let xf = px.to_f64()
+    let yf = py.to_f64()
+    let zf = pz.to_f64()
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if olp_aabb_hit(from, to, xf + b.0, yf + b.1, zf + b.2, xf + b.3, yf + b.4, zf + b.5) { return true }
+    }
+    false
+}
+
+pub fn olp_clip_free(
+    data: OlpData, facts: OlpFacts, shapes: OlpShapes, world: OlpWorld,
+    from: xb_math.Vec3, to: xb_math.Vec3,
+) -> bool {
+    let _ = data
+    if from.x == to.x && from.y == to.y && from.z == to.z { return true }
+    let shrink = 1.0e-7
+    let fx = from.x + shrink * (to.x - from.x)
+    let fy = from.y + shrink * (to.y - from.y)
+    let fz = from.z + shrink * (to.z - from.z)
+    let tx = to.x + shrink * (from.x - to.x)
+    let ty = to.y + shrink * (from.y - to.y)
+    let tz = to.z + shrink * (from.z - to.z)
+    let cx = xb_math.floor_f64(fx)
+    let cy = xb_math.floor_f64(fy)
+    let cz = xb_math.floor_f64(fz)
+    if olp_voxel_hit(shapes, facts, world, cx, cy, cz, from, to) { return false }
+    let dx = tx - fx
+    let dy = ty - fy
+    let dz = tz - fz
+    let sx = if dx == 0.0 { 0i32 } else if dx > 0.0 { 1i32 } else { -1i32 }
+    let sy = if dy == 0.0 { 0i32 } else if dy > 0.0 { 1i32 } else { -1i32 }
+    let sz = if dz == 0.0 { 0i32 } else if dz > 0.0 { 1i32 } else { -1i32 }
+    let big = 1.7976931348623157e308
+    let tdx = if dx == 0.0 { big } else { 1.0 / (if dx < 0.0 { -dx } else { dx }) }
+    let tdy = if dy == 0.0 { big } else { 1.0 / (if dy < 0.0 { -dy } else { dy }) }
+    let tdz = if dz == 0.0 { big } else { 1.0 / (if dz < 0.0 { -dz } else { dz }) }
+    let ffx = fx - fx.floor()
+    let ffy = fy - fy.floor()
+    let ffz = fz - fz.floor()
+    let fx0 = if sx > 0 { 1.0 - ffx } else { ffx }
+    let fy0 = if sy > 0 { 1.0 - ffy } else { ffy }
+    let fz0 = if sz > 0 { 1.0 - ffz } else { ffz }
+    let tmx = tdx * fx0
+    let tmy = tdy * fy0
+    let tmz = tdz * fz0
+    while tmx <= 1.0 || tmy <= 1.0 || tmz <= 1.0 {
+        if tmx < tmy {
+            if tmx < tmz {
+                cx += sx
+                tmx += tdx
+            } else {
+                cz += sz
+                tmz += tdz
+            }
+        } else if tmy < tmz {
+            cy += sy
+            tmy += tdy
+        } else {
+            cz += sz
+            tmz += tdz
+        }
+        if olp_voxel_hit(shapes, facts, world, cx, cy, cz, from, to) { return false }
+    }
+    true
+}
+
+pub fn olp_box_hits(a: (f64, f64, f64, f64, f64, f64), b: (f64, f64, f64, f64, f64, f64)) -> bool {
+    a.0 < b.3 && a.3 > b.0 && a.1 < b.4 && a.4 > b.1 && a.2 < b.5 && a.5 > b.2
+}
+
+priv fn olp_merge_coords(vals: Vec<f64>) -> Vec<f64> {
+    let vs = vals.clone()
+    vs.sort_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    let out: Vec<f64> = []
+    for i in 0..vs.len() {
+        if out.len() == 0u64 || vs[i] - out[out.len() - 1u64] >= 1.0e-7 { out.push(vs[i]) }
+    }
+    out
+}
+
+pub fn olp_unstuck_orb_center(
+    shapes: OlpShapes, facts: OlpFacts, world: OlpWorld, center: xb_math.Vec3,
+) -> xb_math.Vec3 {
+    let body = (center.x - 0.25, center.y - 0.25, center.z - 0.25, center.x + 0.25, center.y + 0.25, center.z + 0.25)
+    let all: Vec<(f64, f64, f64, f64, f64, f64)> = []
+    let bx0 = xb_math.floor_f64(center.x - 0.75)
+    let bx1 = xb_math.floor_f64(center.x + 0.75)
+    let by0 = xb_math.floor_f64(center.y - 0.75)
+    let by1 = xb_math.floor_f64(center.y + 0.75)
+    let bz0 = xb_math.floor_f64(center.z - 0.75)
+    let bz1 = xb_math.floor_f64(center.z + 0.75)
+    for x in bx0..=bx1 {
+        for y in by0..=by1 {
+            for z in bz0..=bz1 {
+                let sid = olp_world_get(world, x, y, z)
+                if olp_state_air(facts, sid) { continue }
+                if sid.to_u64() >= shapes.state_shape.len() { continue }
+                let si = shapes.state_shape[sid.to_u64()]
+                if si.to_u64() >= shapes.boxes.len() { continue }
+                let bs = shapes.boxes[si.to_u64()]
+                let xf = x.to_f64()
+                let yf = y.to_f64()
+                let zf = z.to_f64()
+                for i in 0..bs.len() {
+                    let b = bs[i]
+                    all.push((xf + b.0, yf + b.1, zf + b.2, xf + b.3, yf + b.4, zf + b.5))
+                }
+            }
+        }
+    }
+    let blocked = false
+    for i in 0..all.len() {
+        if olp_box_hits(body, all[i]) { blocked = true; break }
+    }
+    if !blocked { return center }
+    let aminx = center.x - 0.25
+    let aminy = center.y - 0.25
+    let aminz = center.z - 0.25
+    let amaxx = center.x + 0.25
+    let amaxy = center.y + 0.25
+    let amaxz = center.z + 0.25
+    let search = (aminx - 0.5, aminy - 0.5, aminz - 0.5, amaxx + 0.5, amaxy + 0.5, amaxz + 0.5)
+    let obstacles: Vec<(f64, f64, f64, f64, f64, f64)> = []
+    for i in 0..all.len() {
+        let b = all[i]
+        if olp_box_hits(b, search) {
+            obstacles.push((b.0 - 0.25, b.1 - 0.25, b.2 - 0.25, b.3 + 0.25, b.4 + 0.25, b.5 + 0.25))
+        }
+    }
+    let xs: Vec<f64> = [aminx, amaxx]
+    let ys: Vec<f64> = [aminy, amaxy]
+    let zs: Vec<f64> = [aminz, amaxz]
+    for i in 0..obstacles.len() {
+        let b = obstacles[i]
+        xs.push(b.0); xs.push(b.3)
+        ys.push(b.1); ys.push(b.4)
+        zs.push(b.2); zs.push(b.5)
+    }
+    let ux = olp_merge_coords(xs)
+    let uy = olp_merge_coords(ys)
+    let uz = olp_merge_coords(zs)
+    let found = false
+    let bestx = center.x
+    let besty = center.y
+    let bestz = center.z
+    let bestd = 0.0
+    for xi in 0..ux.len() - 1u64 {
+        let mx = (ux[xi] + ux[xi + 1u64]) * 0.5
+        if mx < aminx || mx > amaxx { continue }
+        for yi in 0..uy.len() - 1u64 {
+            let my = (uy[yi] + uy[yi + 1u64]) * 0.5
+            if my < aminy || my > amaxy { continue }
+            for zi in 0..uz.len() - 1u64 {
+                let mz = (uz[zi] + uz[zi + 1u64]) * 0.5
+                if mz < aminz || mz > amaxz { continue }
+                let covered = false
+                for oi in 0..obstacles.len() {
+                    let ob = obstacles[oi]
+                    if mx > ob.0 && mx < ob.3 && my > ob.1 && my < ob.4 && mz > ob.2 && mz < ob.5 { covered = true; break }
+                }
+                if covered { continue }
+                let px = xb_math.clamp_f64(center.x, ux[xi], ux[xi + 1u64])
+                let py = xb_math.clamp_f64(center.y, uy[yi], uy[yi + 1u64])
+                let pz = xb_math.clamp_f64(center.z, uz[zi], uz[zi + 1u64])
+                let ddx = center.x - px
+                let ddy = center.y - py
+                let ddz = center.z - pz
+                let d = ddx * ddx + ddy * ddy + ddz * ddz
+                if !found || d < bestd {
+                    found = true
+                    bestd = d
+                    bestx = px
+                    besty = py
+                    bestz = pz
+                }
+            }
+        }
+    }
+    if !found { return center }
+    xb_math.Vec3.new(bestx, besty, bestz)
+}
+
+// ---------------------------------------------------------------------------
+// Java HashSet order for BlockPos
+// ---------------------------------------------------------------------------
+
+priv struct OlpJNode {
+    x: i32,
+    y: i32,
+    z: i32,
+    hash: i32,
+    left: i32,
+    right: i32,
+    parent: i32,
+    red: bool,
+}
+
+priv struct OlpJTable {
+    nodes: Vec<OlpJNode>,
+    bins: Vec<Vec<i64>>,
+    tree: Vec<bool>,
+    size: i64,
+    threshold: i64,
+}
+
+priv fn olp_j_spread(h: i32) -> i32 {
+    h ^ ((h.cast_unsigned() >> 16u32).cast_signed())
+}
+
+priv fn olp_j_hash(x: i32, y: i32, z: i32) -> i32 {
+    ((y + z * 31i32) * 31i32) + x
+}
+
+priv fn olp_jtable_new() -> OlpJTable {
+    let bins: Vec<Vec<i64>> = []
+    let tree: Vec<bool> = []
+    for _ in 0..16u64 {
+        bins.push([])
+        tree.push(false)
+    }
+    OlpJTable { nodes: [], bins, tree, size: 0i64, threshold: 12i64 }
+}
+
+priv fn olp_jtable_new_node(mut t: OlpJTable, x: i32, y: i32, z: i32, h: i32) -> i64 {
+    let ni = t.nodes.len().to_i64()
+    t.nodes.push(OlpJNode { x, y, z, hash: h, left: -1i32, right: -1i32, parent: -1i32, red: false })
+    ni
+}
+
+priv fn olp_jtable_goes_left(t: OlpJTable, x: i32, p: i32) -> bool {
+    t.nodes[p.to_u64()].hash >= t.nodes[x.to_u64()].hash
+}
+
+priv fn olp_jtable_rotate_left(mut t: OlpJTable, root_in: i32, p: i32) -> i32 {
+    let root = root_in
+    let r = t.nodes[p.to_u64()].right
+    if r == -1i32 { return root }
+    let rl = t.nodes[r.to_u64()].left
+    t.nodes[p.to_u64()].right = rl
+    if rl != -1i32 {
+        t.nodes[rl.to_u64()].parent = p
+    }
+    let pp = t.nodes[p.to_u64()].parent
+    t.nodes[r.to_u64()].parent = pp
+    if pp == -1i32 {
+        root = r
+        t.nodes[r.to_u64()].red = false
+    } else if t.nodes[pp.to_u64()].left == p {
+        t.nodes[pp.to_u64()].left = r
+    } else {
+        t.nodes[pp.to_u64()].right = r
+    }
+    t.nodes[r.to_u64()].left = p
+    t.nodes[p.to_u64()].parent = r
+    root
+}
+
+priv fn olp_jtable_rotate_right(mut t: OlpJTable, root_in: i32, p: i32) -> i32 {
+    let root = root_in
+    let l = t.nodes[p.to_u64()].left
+    if l == -1i32 { return root }
+    let lr = t.nodes[l.to_u64()].right
+    t.nodes[p.to_u64()].left = lr
+    if lr != -1i32 {
+        t.nodes[lr.to_u64()].parent = p
+    }
+    let pp = t.nodes[p.to_u64()].parent
+    t.nodes[l.to_u64()].parent = pp
+    if pp == -1i32 {
+        root = l
+        t.nodes[l.to_u64()].red = false
+    } else if t.nodes[pp.to_u64()].right == p {
+        t.nodes[pp.to_u64()].right = l
+    } else {
+        t.nodes[pp.to_u64()].left = l
+    }
+    t.nodes[l.to_u64()].right = p
+    t.nodes[p.to_u64()].parent = l
+    root
+}
+
+priv fn olp_jtable_balance_insertion(mut t: OlpJTable, root_in: i32, x_in: i32) -> i32 {
+    let root = root_in
+    let x = x_in
+    t.nodes[x.to_u64()].red = true
+    loop {
+        let xp = t.nodes[x.to_u64()].parent
+        if xp == -1i32 {
+            t.nodes[x.to_u64()].red = false
+            return x
+        }
+        let xpp = t.nodes[xp.to_u64()].parent
+        if !t.nodes[xp.to_u64()].red || xpp == -1i32 {
+            return root
+        }
+        if xp == t.nodes[xpp.to_u64()].left {
+            let xppr = t.nodes[xpp.to_u64()].right
+            if xppr != -1i32 && t.nodes[xppr.to_u64()].red {
+                t.nodes[xppr.to_u64()].red = false
+                t.nodes[xp.to_u64()].red = false
+                t.nodes[xpp.to_u64()].red = true
+                x = xpp
+            } else {
+                if x == t.nodes[xp.to_u64()].right {
+                    root = olp_jtable_rotate_left(mut t, root, xp)
+                    x = xp
+                    xp = t.nodes[x.to_u64()].parent
+                    xpp = if xp == -1i32 { -1i32 } else { t.nodes[xp.to_u64()].parent }
+                }
+                if xp != -1i32 {
+                    t.nodes[xp.to_u64()].red = false
+                    if xpp != -1i32 {
+                        t.nodes[xpp.to_u64()].red = true
+                        root = olp_jtable_rotate_right(mut t, root, xpp)
+                    }
+                }
+            }
+        } else {
+            let xppl = t.nodes[xpp.to_u64()].left
+            if xppl != -1i32 && t.nodes[xppl.to_u64()].red {
+                t.nodes[xppl.to_u64()].red = false
+                t.nodes[xp.to_u64()].red = false
+                t.nodes[xpp.to_u64()].red = true
+                x = xpp
+            } else {
+                if x == t.nodes[xp.to_u64()].left {
+                    root = olp_jtable_rotate_right(mut t, root, xp)
+                    x = xp
+                    xp = t.nodes[x.to_u64()].parent
+                    xpp = if xp == -1i32 { -1i32 } else { t.nodes[xp.to_u64()].parent }
+                }
+                if xp != -1i32 {
+                    t.nodes[xp.to_u64()].red = false
+                    if xpp != -1i32 {
+                        t.nodes[xpp.to_u64()].red = true
+                        root = olp_jtable_rotate_left(mut t, root, xpp)
+                    }
+                }
+            }
+        }
+    }
+    root
+}
+
+priv fn olp_jtable_move_root_to_front(mut t: OlpJTable, idx: u64, root: i32) {
+    if root == -1i32 { return }
+    let at = 0u64
+    let found = false
+    for k in 0..t.bins[idx].len() {
+        if t.bins[idx][k].to_i32() == root {
+            at = k
+            found = true
+            break
+        }
+    }
+    if found && at != 0u64 {
+        let k = at
+        while k > 0u64 {
+            t.bins[idx][k] = t.bins[idx][k - 1u64]
+            k -= 1u64
+        }
+        t.bins[idx][0u64] = root.to_i64()
+    }
+}
+
+priv fn olp_jtable_treeify(mut t: OlpJTable, idx: u64) {
+    let chain: Vec<i64> = []
+    for k in 0..t.bins[idx].len() {
+        chain.push(t.bins[idx][k])
+    }
+    let root = -1i32
+    for k in 0..chain.len() {
+        let x = chain[k].to_i32()
+        t.nodes[x.to_u64()].left = -1i32
+        t.nodes[x.to_u64()].right = -1i32
+        if root == -1i32 {
+            t.nodes[x.to_u64()].parent = -1i32
+            t.nodes[x.to_u64()].red = false
+            root = x
+            continue
+        }
+        let p = root
+        loop {
+            let go_left = olp_jtable_goes_left(t, x, p)
+            let xp = p
+            let next = if go_left { t.nodes[p.to_u64()].left } else { t.nodes[p.to_u64()].right }
+            if next == -1i32 {
+                t.nodes[x.to_u64()].parent = xp
+                if go_left {
+                    t.nodes[xp.to_u64()].left = x
+                } else {
+                    t.nodes[xp.to_u64()].right = x
+                }
+                root = olp_jtable_balance_insertion(mut t, root, x)
+                break
+            }
+            p = next
+        }
+    }
+    olp_jtable_move_root_to_front(mut t, idx, root)
+}
+
+priv fn olp_jtable_put_tree_val(mut t: OlpJTable, idx: u64, x: i32, y: i32, z: i32, h: i32) {
+    let root = t.bins[idx][0].to_i32()
+    while t.nodes[root.to_u64()].parent != -1i32 {
+        root = t.nodes[root.to_u64()].parent
+    }
+    let ni = olp_jtable_new_node(mut t, x, y, z, h)
+    let new_idx = ni.to_i32()
+    let p = root
+    loop {
+        let go_left = olp_jtable_goes_left(t, new_idx, p)
+        let xp = p
+        let next = if go_left { t.nodes[p.to_u64()].left } else { t.nodes[p.to_u64()].right }
+        if next == -1i32 {
+            if go_left {
+                t.nodes[xp.to_u64()].left = new_idx
+            } else {
+                t.nodes[xp.to_u64()].right = new_idx
+            }
+            t.nodes[new_idx.to_u64()].parent = xp
+            let at = 0u64
+            let found = false
+            for k in 0..t.bins[idx].len() {
+                if t.bins[idx][k].to_i32() == xp {
+                    at = k
+                    found = true
+                    break
+                }
+            }
+            if found {
+                let ins = at + 1u64
+                t.bins[idx].push(ni)
+                let k = t.bins[idx].len() - 1u64
+                while k > ins {
+                    t.bins[idx][k] = t.bins[idx][k - 1u64]
+                    k -= 1u64
+                }
+                t.bins[idx][ins] = ni
+            } else {
+                t.bins[idx].push(ni)
+            }
+            let nr = olp_jtable_balance_insertion(mut t, root, new_idx)
+            olp_jtable_move_root_to_front(mut t, idx, nr)
+            return
+        }
+        p = next
+    }
+}
+
+priv fn olp_jtable_place_split_side(mut t: OlpJTable, idx: u64, move chain: Vec<i64>, other_nonempty: bool) {
+    if chain.len() == 0u64 { return }
+    let long = chain.len() > 6u64
+    t.tree[idx] = long
+    t.bins[idx] = move chain
+    if long && other_nonempty {
+        olp_jtable_treeify(mut t, idx)
+    }
+}
+
+priv fn olp_jtable_resize(mut t: OlpJTable) {
+    let old_cap = t.bins.len().to_i32()
+    let new_cap = (old_cap * 2i32).to_u64()
+    let old_bins = std.mem.replace(mut t.bins, [])
+    let old_tree = std.mem.replace(mut t.tree, [])
+    let nb: Vec<Vec<i64>> = []
+    let nt: Vec<bool> = []
+    for _ in 0..new_cap {
+        nb.push([])
+        nt.push(false)
+    }
+    t.bins = move nb
+    t.tree = move nt
+    t.threshold = (old_cap * 2i32 / 4i32 * 3i32).to_i64()
+    for j in 0..old_cap.to_u64() {
+        let clen = old_bins[j].len()
+        let lo: Vec<i64> = []
+        let hi: Vec<i64> = []
+        for k in 0..clen {
+            let ni = old_bins[j][k]
+            let n = t.nodes[ni.to_u64()].hash
+            if (n.cast_unsigned() & old_cap.cast_unsigned()) == 0u32 {
+                lo.push(ni)
+            } else {
+                hi.push(ni)
+            }
+        }
+        if old_tree[j] {
+            let lo_nonempty = lo.len() > 0u64
+            let hi_nonempty = hi.len() > 0u64
+            olp_jtable_place_split_side(mut t, j, move lo, hi_nonempty)
+            olp_jtable_place_split_side(mut t, j + old_cap.to_u64(), move hi, lo_nonempty)
+        } else {
+            t.bins[j] = move lo
+            t.bins[j + old_cap.to_u64()] = move hi
+        }
+    }
+}
+
+priv fn olp_jtable_treeify_bin(mut t: OlpJTable, idx: u64) {
+    if t.bins.len() < 64u64 {
+        olp_jtable_resize(mut t)
+    } else {
+        t.tree[idx] = true
+        olp_jtable_treeify(mut t, idx)
+    }
+}
+
+priv fn olp_jtable_insert(mut t: OlpJTable, x: i32, y: i32, z: i32) {
+    let h = olp_j_spread(olp_j_hash(x, y, z))
+    let idx = (h.cast_unsigned() & (t.bins.len().to_u32() - 1u32)).to_u64()
+    for k in 0..t.bins[idx].len() {
+        let n = t.nodes[t.bins[idx][k].to_u64()]
+        if n.x == x && n.y == y && n.z == z { return }
+    }
+    if t.bins[idx].len() == 0u64 {
+        let ni = olp_jtable_new_node(mut t, x, y, z, h)
+        t.bins[idx].push(ni)
+    } else if t.tree[idx] {
+        olp_jtable_put_tree_val(mut t, idx, x, y, z, h)
+    } else {
+        let ni = olp_jtable_new_node(mut t, x, y, z, h)
+        t.bins[idx].push(ni)
+        if t.bins[idx].len() > 8u64 {
+            olp_jtable_treeify_bin(mut t, idx)
+        }
+    }
+    t.size += 1i64
+    if t.size > t.threshold {
+        olp_jtable_resize(mut t)
+    }
+}
+
+pub fn olp_hash_set_order(list: Vec<(i32, i32, i32)>) -> Vec<(i32, i32, i32)> {
+    let t = olp_jtable_new()
+    for i in 0..list.len() {
+        let p = list[i]
+        olp_jtable_insert(mut t, p.0, p.1, p.2)
+    }
+    let out: Vec<(i32, i32, i32)> = []
+    for b in 0..t.bins.len() {
+        let bin = t.bins[b]
+        for k in 0..bin.len() {
+            let n = t.nodes[bin[k].to_u64()]
+            out.push((n.x, n.y, n.z))
+        }
+    }
+    out
+}
+
+
+pub fn olp_named_sequence(key: str, world_seed: i64) -> xb_rng.XoroshiroRandom {
+    let seed = world_seed ^ 0i64
+    let s128 = xb_rng.upgrade_seed_to_128bit_unmixed(seed)
+    let ks = xb_rng.seed_from_hash_of(key)
+    let mixed = s128.xor(ks.lo, ks.hi)
+    let fin = mixed.mixed()
+    xb_rng.XoroshiroRandom.from_seed128(fin)
+}
+
+// ---------------------------------------------------------------------------
+// Loot probe
+// ---------------------------------------------------------------------------
+
+priv fn olp_loot_canon_stack(data: OlpData, stack: xb_menu.ItemStack) -> str {
+    if stack.count == 0u8 || stack.item_id == 0u32 { return "-" }
+    let name = olp_item_name(data, stack.item_id)
+    if name == "minecraft:air" { return "-" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{count:${stack.count.to_i32()},id:\"${name}\"}")
+    out.into_str_lossy()
+}
+
+priv fn olp_loot_stack_spec(data: OlpData, spec: Option<std.json.Cursor>) -> Result<xb_menu.ItemStack, str> {
+    let .Some(sc) = spec else { return .Ok(xb_menu.ItemStack.empty()) }
+    let .Some(idc) = olp_field(sc, "id") else { return .Ok(xb_menu.ItemStack.empty()) }
+    let .Some(name) = olp_str(idc) else { return .Ok(xb_menu.ItemStack.empty()) }
+    let .Some(item_id) = data.items.by_name.lookup(name) else { return .Err("item ${name}") }
+    let count = olp_opt_i64(sc, "count") ?? 1i64
+    let rec = data.items.items[item_id.to_u64()]
+    let cap = if rec.max_stack_size == 0u8 { 64u8 } else { rec.max_stack_size }
+    let st = xb_menu.ItemStack.new(item_id, count.to_i32().to_u8(), cap)
+    .Ok(st)
+}
+
+priv fn olp_loot_case(case: std.json.Cursor, data: OlpData, reg: LootTableRegistry, mut out: std.bytes.Bytes) -> Result<(), str> {
+    let group = match olp_field(case, "group") { .Some(gc) => olp_str(gc) ?? "", .None => return .Err("no group") }
+    let table_name: str = if group == "chest" || group == "archaeology" || group == "gift" || group == "vault" || group == "spawner" || group == "table" {
+        match olp_field(case, "table") { .Some(tc) => olp_str(tc) ?? return .Err("no table"), .None => return .Err("no table") }
+    } else if group == "block" {
+        let .Some(sc) = olp_field(case, "state") else { return .Err("no state") }
+        let .Some(idc) = olp_field(sc, "id") else { return .Err("state id") }
+        let .Some(bn) = olp_str(idc) else { return .Err("state id") }
+        let short = olp_bare(bn)
+        "minecraft:blocks/${short}"
+    } else if group == "entity" {
+        let .Some(vc) = olp_field(case, "victim") else { return .Err("no victim") }
+        let .Some(tc) = olp_field(vc, "type") else { return .Err("victim type") }
+        let .Some(tn) = olp_str(tc) else { return .Err("victim type") }
+        let short = olp_bare(olp_full(tn))
+        "minecraft:entities/${short}"
+    } else if group == "fishing" {
+        match olp_field(case, "table") { .Some(tc) => olp_str(tc) ?? "minecraft:gameplay/fishing", .None => "minecraft:gameplay/fishing" }
+    } else if group == "barter" {
+        match olp_field(case, "table") { .Some(tc) => olp_str(tc) ?? "minecraft:gameplay/piglin_bartering", .None => "minecraft:gameplay/piglin_bartering" }
+    } else {
+        match olp_field(case, "table") { .Some(tc) => olp_str(tc) ?? return .Err("no table"), .None => return .Err("no table") }
+    }
+    let seed = olp_opt_i64(case, "seed") ?? 0i64
+    let level_seed = olp_opt_i64(case, "level_seed") ?? 0i64
+    let rng = xb_rng.LegacyRandom.new(if seed != 0i64 { seed } else { level_seed })
+    let ctx = LootContext.default()
+    ctx.luck = (olp_opt_f64(case, "luck") ?? 0.0).to_f32()
+    if olp_field(case, "player") is .Some(pc) {
+        if olp_field(pc, "luck") is .Some(lc) { ctx.luck = (olp_f64(lc) ?? 0.0).to_f32() }
+    }
+    if olp_field(case, "attacker") is .Some(ac0) {
+        if olp_opt_bool(ac0, "player") ?? false { ctx.killed_by_player = true }
+    }
+    if olp_field(case, "attacker") is .Some(ac2) {
+        if olp_field(ac2, "equipment") is .Some(eq) {
+            if olp_field(eq, "mainhand") is .Some(mh) {
+                if olp_field(mh, "id") is .Some(idc2) { ctx.tool_name = olp_str(idc2) ?? "" }
+                if olp_field(mh, "ench") is .Some(ec2) {
+                    let ecur2 = ec2
+                    loop {
+                        let .Some(f) = olp_next_field(mut ecur2) else { break }
+                        let .Some(k) = olp_key(f) else { return .Err("bad enchant key") }
+                        let lv = (olp_i64(f.value) ?? 0i64).to_i32()
+                        if k == "minecraft:looting" { ctx.looting_level = if lv < 0 { 0u8 } else if lv > 255 { 255u8 } else { lv.to_u8() } }
+                        if k == "minecraft:fortune" { ctx.fortune_level = if lv < 0 { 0u8 } else if lv > 255 { 255u8 } else { lv.to_u8() } }
+                        if k == "minecraft:silk_touch" && lv > 0 { ctx.silk_touch = true }
+                    }
+                }
+            }
+        }
+    }
+    if olp_field(case, "tool") is .Some(tc2) {
+        if olp_field(tc2, "id") is .Some(idc3) { ctx.tool_name = olp_str(idc3) ?? "" }
+        if olp_field(tc2, "ench") is .Some(ec3) {
+            let ecur3 = ec3
+            loop {
+                let .Some(f) = olp_next_field(mut ecur3) else { break }
+                let .Some(k) = olp_key(f) else { return .Err("bad enchant key") }
+                let lv = (olp_i64(f.value) ?? 0i64).to_i32()
+                if k == "minecraft:looting" { ctx.looting_level = if lv < 0 { 0u8 } else if lv > 255 { 255u8 } else { lv.to_u8() } }
+                if k == "minecraft:fortune" { ctx.fortune_level = if lv < 0 { 0u8 } else if lv > 255 { 255u8 } else { lv.to_u8() } }
+                if k == "minecraft:silk_touch" && lv > 0 { ctx.silk_touch = true }
+            }
+        }
+    }
+    let stacks: Vec<xb_menu.ItemStack> = []
+    if group == "chest" {
+        // fill distribution
+        roll_loot_table(reg, table_name, ctx, .Some(data.items), mut rng, mut stacks)
+        let slots: Vec<xb_menu.ItemStack> = []
+        for _ in 0..27u64 { slots.push(xb_menu.ItemStack.empty()) }
+        let available: Vec<u64> = []
+        for i in 0..27u64 { available.push(i) }
+        // Fisher-Yates
+        let n = available.len().to_i32()
+        let i = n
+        while i >= 2i32 {
+            let sw = rng.next_int_bounded(i).to_u64()
+            let a = (i - 1i32).to_u64()
+            let tmp = available[a]
+            available[a] = available[sw]
+            available[sw] = tmp
+            i -= 1i32
+        }
+        for k in 0..stacks.len() {
+            if available.len() == 0u64 { break }
+            let slot = available.pop() catch { NotFound => 0u64 }
+            slots[slot] = xb_menu.clone_stack(stacks[k])
+        }
+        for i in 0..27u64 {
+            let st = slots[i]
+            if st.count > 0u8 && st.item_id != 0u32 {
+                out.push_str("fill ${i} ${olp_loot_canon_stack(data, st)}")
+                out.push_byte(10u8)
+            }
+        }
+        return .Ok(())
+    }
+    roll_loot_table(reg, table_name, ctx, .Some(data.items), mut rng, mut stacks)
+    if group == "vault" && (olp_opt_bool(case, "display") ?? false) {
+        for k in 0..stacks.len() {
+            out.push_str("drop ${olp_loot_canon_stack(data, stacks[k])}")
+            out.push_byte(10u8)
+        }
+        let pick = if stacks.len() == 0u64 { xb_menu.ItemStack.empty() } else {
+            let idx = rng.next_int_bounded(stacks.len().to_i32()).to_u64()
+            stacks[idx].clone()
+        }
+        out.push_str("pick ${olp_loot_canon_stack(data, pick)}")
+        out.push_byte(10u8)
+        return .Ok(())
+    }
+    for k in 0..stacks.len() {
+        out.push_str("drop ${olp_loot_canon_stack(data, stacks[k])}")
+        out.push_byte(10u8)
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Inline RandomSource loot evaluator (named Xoroshiro sequences + components)
+// ---------------------------------------------------------------------------
+
+priv struct OlpEnchDef {
+    id: u32,
+    name: str,
+    weight: i32,
+    max_level: i32,
+    min_cost_base: i32,
+    min_cost_per: i32,
+    max_cost_base: i32,
+    max_cost_per: i32,
+    supported: str,
+    primary: str,
+    exclusive: str,
+}
+
+pub struct OlpLootMeta {
+    ench_defs: Vec<OlpEnchDef>,
+    ench_by_name: Map<str, u64>,
+    instruments: Vec<str>,
+    item_max_damage: Map<str, i32>,
+    item_enchantable: Map<str, i32>,
+    default_block_props: Map<str, Vec<(str, str)>>,
+}
+
+priv fn olp_find_substr_from(hay: str, needle: str, from: u64) -> Option<u64> {
+    let n = needle.len()
+    let h = hay.len()
+    if n == 0u64 { return .Some(from) }
+    if h < n || from > h - n { return .None }
+    let limit = h - n + 1u64
+    let i = from
+    while i < limit {
+        let ok = true
+        for j in 0..n {
+            if hay.byte(i + j) != needle.byte(j) { ok = false; break }
+        }
+        if ok { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn olp_read_int_at(s: str, pos_in: u64) -> Option<i32> {
+    let pos = pos_in
+    let n = s.len()
+    if pos >= n { return .None }
+    let neg = false
+    if s.byte(pos) == 45u8 {
+        neg = true
+        pos += 1u64
+    }
+    if pos >= n { return .None }
+    let b0 = s.byte(pos)
+    if b0 < 48u8 || b0 > 57u8 { return .None }
+    let acc: i64 = 0i64
+    while pos < n {
+        let b = s.byte(pos)
+        if b < 48u8 || b > 57u8 { break }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+        pos += 1u64
+    }
+    if neg { .Some((-acc).to_i32()) } else { .Some(acc.to_i32()) }
+}
+
+priv fn olp_snbt_int_bound(s: str, key: str) -> Option<i32> {
+    let from = 0u64
+    loop {
+        let .Some(idx) = olp_find_substr_from(s, key, from) else { return .None }
+        let ok_prefix = if idx == 0u64 { true } else {
+            let prev = s.byte(idx - 1u64)
+            prev == 123u8 || prev == 44u8 || prev == 32u8
+        }
+        if ok_prefix {
+            return olp_read_int_at(s, idx + key.len())
+        }
+        from = idx + 1u64
+    }
+    .None
+}
+
+priv fn olp_snbt_cost(s: str, key: str) -> (i32, i32) {
+    let .Some(idx) = olp_find_substr_from(s, key, 0u64) else { return (0i32, 0i32) }
+    let base = olp_read_int_at(s, idx + key.len()) ?? 0i32
+    let pkey = "per_level_above_first:"
+    let per = match olp_find_substr_from(s, pkey, idx + key.len()) {
+        .Some(pidx) => olp_read_int_at(s, pidx + pkey.len()) ?? 0i32,
+        .None => 0i32,
+    }
+    (base, per)
+}
+
+priv fn olp_snbt_quoted_str(s: str, key: str) -> str {
+    let .Some(idx) = olp_find_substr_from(s, key, 0u64) else { return "" }
+    let start = idx + key.len()
+    let pos = start
+    let n = s.len()
+    while pos < n && s.byte(pos) != 34u8 {
+        pos += 1u64
+    }
+    s[start..pos].clone()
+}
+
+priv fn olp_parse_ench_def(id: u32, name: str, snbt: str) -> OlpEnchDef {
+    let weight = olp_snbt_int_bound(snbt, "weight:") ?? 1i32
+    let max_level = olp_snbt_int_bound(snbt, "max_level:") ?? 1i32
+    let (min_b, min_p) = olp_snbt_cost(snbt, "min_cost:{base:")
+    let (max_b, max_p) = olp_snbt_cost(snbt, "max_cost:{base:")
+    let supported = olp_snbt_quoted_str(snbt, "supported_items:\"")
+    let primary = olp_snbt_quoted_str(snbt, "primary_items:\"")
+    let exclusive = olp_snbt_quoted_str(snbt, "exclusive_set:\"")
+    OlpEnchDef {
+        id,
+        name: normalize_id(name),
+        weight,
+        max_level,
+        min_cost_base: min_b,
+        min_cost_per: min_p,
+        max_cost_base: max_b,
+        max_cost_per: max_p,
+        supported,
+        primary,
+        exclusive,
+    }
+}
+
+pub fn olp_load_loot_meta_from_json(sr_text: str, b_text: str, data: OlpData) -> Result<OlpLootMeta, str> {
+    let sr_bytes = std.bytes.of_str(sr_text)
+    let p = std.json.Pull.new(sr_bytes.view_of())
+    let ench_defs: Vec<OlpEnchDef> = []
+    let ench_by_name: Map<str, u64> = Map.new()
+    let instruments: Vec<str> = []
+    let ok_sr = try {
+        p.enter_object()?
+        loop {
+            let ko = p.next_field_key()?
+            let .Some(key) = ko else { break }
+            if xb_data.key_eq(key, "registries") {
+                p.enter_array()?
+                loop {
+                    let ke = p.next_elem_kind()?
+                    if ke.is_none() { break }
+                    p.enter_object()?
+                    let rname = ""
+                    let e_names: Vec<str> = []
+                    let e_datas: Vec<str> = []
+                    loop {
+                        let kf = p.next_field_key()?
+                        let .Some(fk) = kf else { break }
+                        if xb_data.key_eq(fk, "name") {
+                            rname = p.read_str()?
+                        } else if xb_data.key_eq(fk, "entries") {
+                            p.enter_array()?
+                            loop {
+                                let kee = p.next_elem_kind()?
+                                if kee.is_none() { break }
+                                p.enter_object()?
+                                let ename = ""
+                                let edata = ""
+                                loop {
+                                    let kef = p.next_field_key()?
+                                    let .Some(efk) = kef else { break }
+                                    if xb_data.key_eq(efk, "name") { ename = p.read_str()? }
+                                    else if xb_data.key_eq(efk, "data") { edata = p.read_str()? }
+                                    else { p.skip_value()? }
+                                }
+                                e_names.push(ename)
+                                e_datas.push(edata)
+                            }
+                        } else {
+                            p.skip_value()?
+                        }
+                    }
+                    if rname == "minecraft:enchantment" {
+                        for i in 0..e_names.len() {
+                            let def = olp_parse_ench_def(i.to_u32(), e_names[i], e_datas[i])
+                            ench_by_name.insert(def.name.clone(), i)
+                            ench_defs.push(move def)
+                        }
+                    } else if rname == "minecraft:instrument" {
+                        for i in 0..e_names.len() {
+                            instruments.push(normalize_id(e_names[i]))
+                        }
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !ok_sr { return .Err("synced_registries.json parse error") }
+
+    let item_max_damage: Map<str, i32> = Map.new()
+    let item_enchantable: Map<str, i32> = Map.new()
+    for i in 0..data.items.items.len() {
+        let rec = data.items.items[i]
+        let comp = rec.components
+        if comp.len() == 0u64 { continue }
+        if olp_find_substr_from(comp, "\"minecraft:max_damage\":", 0u64) is .Some(mi) {
+            if olp_read_int_at(comp, mi + 23u64) is .Some(md) {
+                item_max_damage.insert(rec.name.clone(), md)
+            }
+        }
+        if olp_find_substr_from(comp, "\"minecraft:enchantable\":{value:", 0u64) is .Some(ei) {
+            if olp_read_int_at(comp, ei + 31u64) is .Some(ev) {
+                item_enchantable.insert(rec.name.clone(), ev)
+            }
+        }
+    }
+
+
+    let b_bytes = std.bytes.of_str(b_text)
+    let bp = std.json.Pull.new(b_bytes.view_of())
+    let props_col: i64 = 0i64
+    let blk_names: Vec<str> = []
+    let blk_keys: Vec<Vec<str>> = []
+    let blk_defs: Vec<i64> = []
+    let want_state: Map<i64, bool> = Map.new()
+    let state_props: Map<i64, Vec<str>> = Map.new()
+    let ok_b = try {
+        bp.enter_object()?
+        loop {
+            let ko = bp.next_field_key()?
+            let .Some(key) = ko else { break }
+            if xb_data.key_eq(key, "state_fields") {
+                bp.enter_array()?
+                loop (idx: i64 = 0) {
+                    let ke = bp.next_elem_kind()?
+                    if ke.is_none() { break }
+                    let nm = bp.read_str()?
+                    if nm == "props" { props_col = idx }
+                    continue(idx + 1)
+                }
+            } else if xb_data.key_eq(key, "blocks") {
+                bp.enter_array()?
+                loop {
+                    let ke = bp.next_elem_kind()?
+                    if ke.is_none() { break }
+                    bp.enter_object()?
+                    let bn = ""
+                    let pkeys: Vec<str> = []
+                    let def_sid: i64 = 0i64
+                    loop {
+                        let kf = bp.next_field_key()?
+                        let .Some(fk) = kf else { break }
+                        if xb_data.key_eq(fk, "name") {
+                            bn = bp.read_str()?
+                        } else if xb_data.key_eq(fk, "default_state") {
+                            def_sid = bp.read_i64()?
+                        } else if xb_data.key_eq(fk, "property_keys") {
+                            bp.enter_array()?
+                            loop {
+                                let kpk = bp.next_elem_kind()?
+                                if kpk.is_none() { break }
+                                pkeys.push(bp.read_str()?)
+                            }
+                        } else {
+                            bp.skip_value()?
+                        }
+                    }
+                    if pkeys.len() > 0u64 {
+                        blk_names.push(bn)
+                        blk_keys.push(move pkeys)
+                        blk_defs.push(def_sid)
+                        want_state.insert(def_sid, true)
+                    }
+                }
+            } else if xb_data.key_eq(key, "states") {
+                bp.enter_array()?
+                loop (sid: i64 = 0) {
+                    let ke = bp.next_elem_kind()?
+                    if ke.is_none() { break }
+                    if want_state.lookup(sid) is .Some(_) {
+                        bp.enter_array()?
+                        let pvals: Vec<str> = []
+                        loop (col: i64 = 0) {
+                            let k2 = bp.next_elem_kind()?
+                            if k2.is_none() { break }
+                            if col == props_col {
+                                bp.enter_array()?
+                                loop {
+                                    let k3 = bp.next_elem_kind()?
+                                    if k3.is_none() { break }
+                                    let vk = bp.peek_kind()?
+                                    if vk is .Str { pvals.push(bp.read_str()?) }
+                                    else if vk is .Bool { pvals.push(if bp.read_bool()? { "true" } else { "false" }) }
+                                    else if vk is .Number { pvals.push(std.text.show(bp.read_i64()?)) }
+                                    else { bp.skip_value()? }
+                                }
+                            } else {
+                                bp.skip_value()?
+                            }
+                            continue(col + 1)
+                        }
+                        state_props.insert(sid, move pvals)
+                    } else {
+                        bp.skip_value()?
+                    }
+                    continue(sid + 1)
+                }
+            } else {
+                bp.skip_value()?
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !ok_b { return .Err("blocks.json props parse error") }
+
+    let default_block_props: Map<str, Vec<(str, str)>> = Map.new()
+    for i in 0..blk_names.len() {
+        let sid = blk_defs[i]
+        let pkeys = blk_keys[i]
+        if state_props.get_view(sid) is .Some(pvals) {
+            let pairs: Vec<(str, str)> = []
+            let cnt = std.num.min(pkeys.len(), pvals.len())
+            for j in 0..cnt {
+                pairs.push((pkeys[j].clone(), pvals[j].clone()))
+            }
+            default_block_props.insert(blk_names[i].clone(), move pairs)
+        }
+    }
+
+    .Ok(OlpLootMeta {
+        ench_defs,
+        ench_by_name,
+        instruments,
+        item_max_damage,
+        item_enchantable,
+        default_block_props,
+    })
+}
+

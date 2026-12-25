@@ -1,0 +1,1119 @@
+/// Deterministic pure-Blood integration and fuzz tests for Tier-A (`xb_demo_static`)
+/// and Tier-B (`xb_demo_hot`) plugins wired into `xb_server`.
+///
+/// Zero C FFI: uses a pure-Blood `HotLoader.Sim` layer invoking `xb_demo_hot.handle_event`
+/// directly on real `std.hot` boxed `HotPluginContext` instances inside the Blood VM.
+namespace xb_server
+
+priv const SIM_LIB_V1: u64 = 1u64
+priv const SIM_LIB_V2: u64 = 2u64
+priv const SIM_LIB_BAD_ABI: u64 = 3u64
+priv const SIM_LIB_BUGGY: u64 = 4u64
+
+priv const SIM_PATH_V1: str = "sim://arena_v1.so"
+priv const SIM_PATH_V2: str = "sim://arena_v2.so"
+priv const SIM_PATH_BAD_ABI: str = "sim://bad_abi.so"
+priv const SIM_PATH_BUGGY: str = "sim://buggy_drift.so"
+
+priv struct SimHotState {
+    open_count: u64,
+    close_count: u64,
+    last_err: str,
+}
+
+priv fn SimHotState.new() -> SimHotState {
+    SimHotState {
+        open_count: 0u64,
+        close_count: 0u64,
+        last_err: "",
+    }
+}
+
+/// Patched v2 handler mirroring `tools/stage3_e2e.py` (`TAG_SCORE_DELTA = 500`, label `"v2"`).
+priv fn sim_handle_event_v2(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1u64
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        if ctx.arena_round == 0u64 { ctx.arena_round = 1u64 }
+        ctx.arena_ticks_left = xb_demo_hot.ARENA_ROUND_TICKS
+        ctx.kv.insert(xb_api.own_str("version"), xb_api.own_str("v2"))
+        ctx.emit_broadcast("[Arena v2] Loaded (round=${ctx.arena_round}, tag_points=500).")
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ctx.kv.insert(xb_api.own_str("version"), xb_api.own_str("v2"))
+        ctx.emit_broadcast("[Arena v2] Hot-reloaded! reloads=${ctx.reload_count} round=${ctx.arena_round} players=${ctx.arena_players.len()} tag_points=500")
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        let trimmed = ctx.text_arg.trim()
+        let cmd = if trimmed.starts_with("/") { trimmed[1..trimmed.len()].trim() } else { trimmed }
+        if cmd == "tag" || cmd.starts_with("tag ") {
+            let prev = ctx.scores.lookup(ctx.actor_name) ?? 0i64
+            let new_score = prev + 500i64
+            ctx.scores.insert(xb_api.own_str(ctx.actor_name), new_score)
+            ctx.arena_round += 1u64
+            ctx.arena_tagger_id = ctx.actor_id
+            ctx.emit_add_score("arena", ctx.actor_name, 500i64)
+            ctx.emit_broadcast("[Arena v2] ${ctx.actor_name} tagged! +500 (total=$new_score, round=${ctx.arena_round})")
+            ctx.cancel_event = true
+            return xb_api.HOT_RET_CANCEL
+        }
+    }
+    xb_demo_hot.handle_event(mut ctx)
+}
+
+/// Planted buggy plugin handler that updates `ctx.scores` on `/tag`
+/// but forgets to emit `AddScore` once a player already has a positive score.
+priv fn sim_handle_event_buggy(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        let trimmed = ctx.text_arg.trim()
+        let cmd = if trimmed.starts_with("/") { trimmed[1..trimmed.len()].trim() } else { trimmed }
+        if cmd == "tag" || cmd.starts_with("tag ") {
+            let prev = ctx.scores.lookup(ctx.actor_name) ?? 0i64
+            if prev > 0i64 {
+                ctx.events_handled += 1u64
+                let new_score = prev + 10i64
+                ctx.scores.insert(xb_api.own_str(ctx.actor_name), new_score)
+                ctx.arena_round += 1u64
+                ctx.arena_tagger_id = ctx.actor_id
+                // PLANTED BUG: forgot `ctx.emit_add_score("arena", ctx.actor_name, 10i64)`!
+                ctx.cancel_event = true
+                return xb_api.HOT_RET_CANCEL
+            }
+        }
+    }
+    xb_demo_hot.handle_event(mut ctx)
+}
+
+priv layer HotLoader.Sim(st: std.sync.Shared<std.sync.Mutex<SimHotState>>): xb_plugins.HotLoader {
+    fn open(path: str) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let h = if path == SIM_PATH_V1 {
+                SIM_LIB_V1
+            } else if path == SIM_PATH_V2 {
+                SIM_LIB_V2
+            } else if path == SIM_PATH_BAD_ABI {
+                SIM_LIB_BAD_ABI
+            } else if path == SIM_PATH_BUGGY {
+                SIM_LIB_BUGGY
+            } else {
+                s.last_err = "simulated file not found: $path"
+                return 0u64
+            }
+            s.open_count += 1u64
+            h
+        }
+    }
+    fn abi_version(lib: u64) -> u32 {
+        if lib == SIM_LIB_BAD_ABI {
+            std.sync.Shared.with_mutex(st) { mut s => s.last_err = "simulated abi mismatch" }
+            999u32
+        } else {
+            xb_api.HOT_ABI_VERSION
+        }
+    }
+    fn resolve_on_event(lib: u64) -> u64 {
+        if lib == SIM_LIB_V1 || lib == SIM_LIB_V2 || lib == SIM_LIB_BUGGY {
+            lib
+        } else {
+            0u64
+        }
+    }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if fn_ptr == SIM_LIB_V2 {
+                sim_handle_event_v2(mut ctx)
+            } else if fn_ptr == SIM_LIB_BUGGY {
+                sim_handle_event_buggy(mut ctx)
+            } else {
+                xb_demo_hot.handle_event(mut ctx)
+            }
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.close_count += 1u64
+            0i32
+        }
+    }
+    fn last_error() -> str {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.last_err.clone()
+        }
+    }
+}
+
+priv fn send_player_chat(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    message: str,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.Chat {
+        message: message.clone(),
+        timestamp: 1000,
+        salt: 0,
+        signature: .None,
+        last_seen_offset: 0,
+        last_seen_acknowledged: [0u8, 0u8, 0u8],
+        last_seen_checksum: 0,
+    }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_CHAT, w)
+}
+
+priv fn send_player_cmd(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    command: str,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.ChatCommand { command: command.clone() }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_CHAT_COMMAND, w)
+}
+
+priv fn drain_system_chats(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+) -> Vec<str> {
+    let frames = drain_s2c(hub, id)
+    let out: Vec<str> = []
+    for i in 0..frames.len() {
+        let res: Option<str> = try {
+            let (pid, r) = read_pkt_id(frames[i].view_of())?
+            if pid == xb_proto.PLAY_CB_SYSTEM_CHAT {
+                let sc = xb_proto.SystemChat.decode(mut r)?
+                .Some(sc.content.text)
+            } else {
+                .None
+            }
+        } catch {
+            xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => .None,
+        }
+        if res is .Some(txt) {
+            out.push(move txt)
+        }
+    }
+    out
+}
+
+priv fn chats_contain(chats: [str], needle: str) -> bool {
+    for i in 0..chats.len() {
+        if chats[i].contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_offline_player(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    name: str,
+) -> xb_net.ConnId needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.Intention {
+        protocol_version: xb_proto.PROTOCOL_VERSION,
+        server_address: "localhost",
+        server_port: 25565,
+        next_state: xb_proto.INTENT_LOGIN,
+    }.encode(mut w)
+    send_c2s(hub, cid, xb_proto.HANDSHAKE_SB_INTENTION, w)
+    w.clear()
+    xb_proto.Hello { name: name.clone(), uuid: xb_proto.Uuid.nil() }.encode(mut w)
+    send_c2s(hub, cid, xb_proto.LOGIN_SB_HELLO, w)
+    step_tick(mut srv, .Some(0u64))
+
+    let _ = drain_s2c(hub, cid)
+    send_c2s_empty(hub, cid, xb_proto.LOGIN_SB_LOGIN_ACKNOWLEDGED)
+    step_tick(mut srv, .Some(0u64))
+
+    let _ = drain_s2c(hub, cid)
+    w.clear()
+    xb_proto.SelectKnownPacks {
+        known_packs: [xb_proto.KnownPack { r#namespace: "minecraft", id: "core", version: "26.4" }],
+    }.encode(mut w)
+    send_c2s(hub, cid, xb_proto.CONFIG_SB_SELECT_KNOWN_PACKS, w)
+    step_tick(mut srv, .Some(0u64))
+
+    let _ = drain_s2c(hub, cid)
+    send_c2s_empty(hub, cid, xb_proto.CONFIG_SB_FINISH_CONFIGURATION)
+    step_tick(mut srv, .Some(0u64))
+    cid
+}
+
+@overflow(wrap)
+priv fn next_rand(mut state: u64) -> u64 {
+    state += 0x9E3779B97F4A7C15u64
+    let z = state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31)
+}
+
+test "dst full server tier-a tier-b hot reload rollback setblock and tip" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    cfg.enable_demo_static = true
+    cfg.startup_plugins.push(("arena", SIM_PATH_V1.clone()))
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let sim = std.sync.Shared.new_mutex(SimHotState.new())
+    let sim_lay = sim.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.Sim(sim_lay), xb_net.NetTransport.Loopback(hub_lay) } {
+        let lr = load_startup_plugins(mut srv)
+        assert lr.is_ok()
+
+        // Alice joins (joins=1)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let alice_join_tick = srv.tick - 1u64
+        let alice_chats = drain_system_chats(hub, alice)
+        assert chats_contain(alice_chats.view_of(), "Welcome Alice! Join #1 on XBeichen.")
+
+        // /stats while joins=1
+        send_player_cmd(hub, alice, "stats")
+        step_tick(mut srv, .Some(0u64))
+        assert chats_contain(drain_system_chats(hub, alice).view_of(), "joins=1")
+
+        // Bob joins
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = drain_system_chats(hub, alice)
+        let _ = drain_system_chats(hub, bob)
+
+        // Chat filter drops __blocked__ for Bob, delivers clean chat
+        send_player_chat(hub, alice, "hello __blocked__ world")
+        step_tick(mut srv, .Some(0u64))
+        assert chats_contain(drain_system_chats(hub, alice).view_of(), "blocked")
+        assert !chats_contain(drain_system_chats(hub, bob).view_of(), "__blocked__")
+
+        send_player_chat(hub, alice, "hello bob")
+        step_tick(mut srv, .Some(0u64))
+        assert chats_contain(drain_system_chats(hub, bob).view_of(), "hello bob")
+
+        // /tag v1 (+10)
+        send_player_cmd(hub, alice, "tag")
+        step_tick(mut srv, .Some(0u64))
+        assert chats_contain(drain_system_chats(hub, alice).view_of(), "[Arena v1] Alice tagged! +10 (total=10, round=2)")
+        let (sc1, _) = handle_rcon_command(mut srv, "xscore arena Alice")
+        assert sc1 == "arena/Alice=10"
+
+        // Live xreload v1 -> v2 preserves state
+        let (rel1, _) = handle_rcon_command(mut srv, "xreload arena sim://arena_v2.so")
+        assert rel1 == "Reloaded plugin arena (reloads=1)"
+        let banner = "[Arena v2] Hot-reloaded! reloads=1 round=2 players=2 tag_points=500"
+        assert chats_contain(drain_system_chats(hub, alice).view_of(), banner)
+        assert chats_contain(drain_system_chats(hub, bob).view_of(), banner)
+
+        // /tag v2 stacks (+500 -> 510)
+        send_player_cmd(hub, alice, "tag")
+        step_tick(mut srv, .Some(0u64))
+        assert chats_contain(drain_system_chats(hub, alice).view_of(), "[Arena v2] Alice tagged! +500 (total=510, round=3)")
+        let (sc2, _) = handle_rcon_command(mut srv, "xscore arena Alice")
+        assert sc2 == "arena/Alice=510"
+
+        // Failed reload (ABI mismatch) rolls back cleanly
+        let (bad_rel, _) = handle_rcon_command(mut srv, "xreload arena sim://bad_abi.so")
+        assert bad_rel.contains("Error reloading plugin arena:")
+        assert bad_rel.contains("ABI")
+        send_player_cmd(hub, bob, "tag")
+        step_tick(mut srv, .Some(0u64))
+        assert chats_contain(drain_system_chats(hub, bob).view_of(), "[Arena v2] Bob tagged! +500 (total=500, round=4)")
+
+        // SetBlock action updates WorldMap and emits PLAY_CB_BLOCK_UPDATE
+        apply_plugin_actions(mut srv, [.SetBlock { x: 2, y: -61, z: 3, state_id: 42u32 }])
+        assert srv.world.get_block(xb_math.BlockPos.new(2, -61, 3)) == 42u32
+        stage6_flush_block_updates(mut srv)
+        assert has_packet_id(drain_s2c(hub, alice).view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE)
+        assert has_packet_id(drain_s2c(hub, bob).view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE)
+
+        // Diff-before-send & bounds check: redundant same-state, OOB Y, and unloaded chunk emit 0 packets!
+        apply_plugin_actions(mut srv, [
+            .SetBlock { x: 2, y: -61, z: 3, state_id: 42u32 },
+            .SetBlock { x: 2, y: -100, z: 3, state_id: 42u32 },
+            .SetBlock { x: 2, y: 400, z: 3, state_id: 42u32 },
+            .SetBlock { x: 9999, y: -61, z: 9999, state_id: 42u32 },
+        ])
+        assert !has_packet_id(drain_s2c(hub, alice).view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE)
+        assert !has_packet_id(drain_s2c(hub, bob).view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE)
+
+        // Advance to exact scheduled tip tick for Alice (join_tick + 40)
+        let tip_seen = false
+        while srv.tick <= alice_join_tick + 45u64 {
+            step_tick(mut srv, .Some(0u64))
+            if chats_contain(drain_system_chats(hub, alice).view_of(), "Tip: try /welcome, /stats, or /tag!") {
+                tip_seen = true
+                break
+            }
+        }
+        assert tip_seen
+
+        // Unload & reload cycle
+        let (un_out, _) = handle_rcon_command(mut srv, "xunload arena")
+        assert un_out == "Unloaded plugin arena"
+        let (ld_out, _) = handle_rcon_command(mut srv, "xload arena sim://arena_v2.so")
+        assert ld_out == "Loaded plugin arena from sim://arena_v2.so"
+
+        shutdown_plugins(mut srv)
+    }
+
+    std.sync.Shared.with_mutex(sim) { mut s =>
+        assert s.open_count == s.close_count
+    }
+    std.sync.Shared.release_mutex(move sim_lay)
+    std.sync.Shared.release_mutex(move sim)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+@derive(Copy)
+priv struct FuzzRunSummary {
+    tick: u64,
+    alice_score: i64,
+    bob_score: i64,
+    reloads: u64,
+    events_handled: u64,
+    blocked_leaks: u64,
+    score_mismatches: u64,
+    load_ok: bool,
+    bad_abi_err_ok: bool,
+}
+
+priv fn run_plugin_fuzz_ops(ops: [u8], use_buggy: bool) -> FuzzRunSummary {
+    let initial_path = if use_buggy { SIM_PATH_BUGGY.clone() } else { SIM_PATH_V1.clone() }
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    cfg.enable_demo_static = true
+    cfg.startup_plugins.push(("arena", initial_path))
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let sim = std.sync.Shared.new_mutex(SimHotState.new())
+    let sim_lay = sim.share()
+
+    let blocked_leaks: u64 = 0u64
+    let score_mismatches: u64 = 0u64
+    let alice_expected: i64 = 0i64
+    let bob_expected: i64 = 0i64
+    let active_delta: i64 = 10i64
+    let load_ok = false
+    let bad_abi_err_ok = true
+    let reloads: u64 = 0u64
+    let events: u64 = 0u64
+    let alice_final: i64 = 0i64
+    let bob_final: i64 = 0i64
+    let tick: u64 = 0u64
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.Sim(sim_lay), xb_net.NetTransport.Loopback(hub_lay) } {
+        let lr = load_startup_plugins(mut srv)
+        load_ok = lr.is_ok()
+
+        if load_ok {
+            let alice = join_offline_player(mut srv, hub, "Alice")
+            let bob = join_offline_player(mut srv, hub, "Bob")
+            let _ = drain_system_chats(hub, alice)
+            let _ = drain_system_chats(hub, bob)
+
+            let steps: u64 = if use_buggy { 4u64 } else { ops.len() / 2u64 }
+            for step in 0..steps {
+                let op_byte = if step * 2u64 < ops.len() { ops[step * 2u64].to_u64() } else { 5u64 }
+                let mode_byte = if step * 2u64 + 1u64 < ops.len() { ops[step * 2u64 + 1u64].to_u64() } else { 0u64 }
+                let op = if use_buggy { 0u64 } else { op_byte % 6u64 }
+                if op == 0u64 {
+                    // Alice /tag
+                    send_player_cmd(hub, alice, "tag")
+                    step_tick(mut srv, .Some(0u64))
+                    alice_expected += active_delta
+                } else if op == 1u64 {
+                    // Bob /tag
+                    send_player_cmd(hub, bob, "tag")
+                    step_tick(mut srv, .Some(0u64))
+                    bob_expected += active_delta
+                } else if op == 2u64 {
+                    // Alice sends blocked chat -> must NEVER reach Bob
+                    send_player_chat(hub, alice, "msg-$step __blocked__")
+                    step_tick(mut srv, .Some(0u64))
+                    if chats_contain(drain_system_chats(hub, bob).view_of(), "__blocked__") {
+                        blocked_leaks += 1u64
+                    }
+                } else if op == 3u64 {
+                    // Alice runs /stats
+                    send_player_cmd(hub, alice, "stats")
+                    step_tick(mut srv, .Some(0u64))
+                } else if op == 4u64 {
+                    // Hot reload v1/v2 or bad ABI rollback
+                    let mode = mode_byte % 3u64
+                    if mode == 0u64 {
+                        let _ = handle_rcon_command(mut srv, "xreload arena sim://arena_v2.so")
+                        active_delta = 500i64
+                    } else if mode == 1u64 {
+                        let _ = handle_rcon_command(mut srv, "xreload arena sim://arena_v1.so")
+                        active_delta = 10i64
+                    } else {
+                        let (r, _) = handle_rcon_command(mut srv, "xreload arena sim://bad_abi.so")
+                        if !r.contains("Error reloading plugin arena:") {
+                            bad_abi_err_ok = false
+                        }
+                    }
+                    step_tick(mut srv, .Some(0u64))
+                } else {
+                    step_tick(mut srv, .Some(0u64))
+                }
+
+                let _ = drain_system_chats(hub, alice)
+                let _ = drain_system_chats(hub, bob)
+
+                let alice_sb = srv.scoreboard.get_score("arena", "Alice") ?? 0i64
+                let bob_sb = srv.scoreboard.get_score("arena", "Bob") ?? 0i64
+                if alice_sb != alice_expected || bob_sb != bob_expected {
+                    score_mismatches += 1u64
+                }
+            }
+
+            alice_final = srv.scoreboard.get_score("arena", "Alice") ?? 0i64
+            bob_final = srv.scoreboard.get_score("arena", "Bob") ?? 0i64
+            let summaries = srv.hot_plugins.list_summaries()
+            reloads = if summaries.is_empty() { 0u64 } else { summaries[0].reload_count }
+            events = if summaries.is_empty() { 0u64 } else { summaries[0].events_handled }
+            tick = srv.tick
+        }
+        shutdown_plugins(mut srv)
+    }
+
+    std.sync.Shared.release_mutex(move sim_lay)
+    std.sync.Shared.release_mutex(move sim)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+
+    FuzzRunSummary {
+        tick,
+        alice_score: alice_final,
+        bob_score: bob_final,
+        reloads,
+        events_handled: events,
+        blocked_leaks,
+        score_mismatches,
+        load_ok,
+        bad_abi_err_ok,
+    }
+}
+
+priv fn build_seeded_ops(seed: u64, steps: u64) -> Vec<u8> {
+    let rng = seed
+    let out: Vec<u8> = Vec.with_capacity(steps * 2u64)
+    for _ in 0..steps {
+        rng = next_rand(mut rng)
+        out.push((rng & 0xFFu64).to_u8())
+        rng = next_rand(mut rng)
+        out.push((rng & 0xFFu64).to_u8())
+    }
+    out
+}
+
+test "dst server plugins deterministic invariant" (seed: u64) {
+    let ops = build_seeded_ops(seed, 18u64)
+    let run1 = run_plugin_fuzz_ops(ops.view_of(), false)
+    let run2 = run_plugin_fuzz_ops(ops.view_of(), false)
+    assert run1.load_ok && run2.load_ok
+    assert run1.bad_abi_err_ok && run2.bad_abi_err_ok
+    assert run1.blocked_leaks == 0u64
+    assert run1.score_mismatches == 0u64
+    assert run1.tick == run2.tick
+    assert run1.alice_score == run2.alice_score
+    assert run1.bob_score == run2.bob_score
+    assert run1.reloads == run2.reloads
+    assert run1.events_handled == run2.events_handled
+}
+
+test "planted buggy plugin score drift replays identically and is caught" {
+    let ops = build_seeded_ops(42u64, 4u64)
+    let bad1 = run_plugin_fuzz_ops(ops.view_of(), true)
+    let bad2 = run_plugin_fuzz_ops(ops.view_of(), true)
+    assert bad1.load_ok && bad2.load_ok
+    assert bad1.score_mismatches > 0u64
+    assert bad1.alice_score == bad2.alice_score
+    assert bad1.score_mismatches == bad2.score_mismatches
+    assert bad1.alice_score == 10i64
+
+    let good_ops = build_seeded_ops(42u64, 18u64)
+    let good = run_plugin_fuzz_ops(good_ops.view_of(), false)
+    assert good.load_ok && good.bad_abi_err_ok
+    assert good.score_mismatches == 0u64
+    assert good.blocked_leaks == 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_idle_plugin_tick_zero_alloc(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    dispatch_plugin_tick(mut srv)
+    flush_pending_plugin_events(mut srv)
+}
+
+test "idle plugin tick with no plugins loaded allocates zero bytes" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let sim = std.sync.Shared.new_mutex(SimHotState.new())
+    let sim_lay = sim.share()
+    provide { HotLoader.Sim(sim_lay), xb_net.NetTransport.Loopback(hub_lay) } {
+        run_idle_plugin_tick_zero_alloc(mut srv)
+    }
+    assert srv.hot_plugins.is_empty()
+    assert srv.pending_plugin_events.is_empty()
+    std.sync.Shared.release_mutex(move sim_lay)
+    std.sync.Shared.release_mutex(move sim)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn sim_v2_platform_handler(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1u64
+    if ctx.event_kind == xb_api.HOT_EVENT_SERVER_START {
+        ctx.emit_log_telemetry("boot", "{\"event\":\"start\"}")
+        ctx.emit_run_console_command("say boot-ok")
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_PERM_CHECK {
+        if ctx.text_arg == "xb.vip" && ctx.actor_name == "Alice" {
+            ctx.perm_result = xb_api.PERM_ALLOW
+        } else if ctx.text_arg == "xb.ban" {
+            ctx.perm_result = xb_api.PERM_DENY
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        if ctx.text_arg == "meta" {
+            ctx.emit_set_player_meta(ctx.actor_name, "[VIP] ", " *")
+            ctx.emit_set_chat_color(ctx.actor_name, "&b")
+            ctx.handled_command = true
+            ctx.reply_text = xb_api.own_str("meta-set")
+            return xb_api.HOT_RET_ALLOW
+        }
+        if ctx.text_arg == "wb" {
+            ctx.emit_set_world_border(100.0, 5.0, -5.0, 0u64)
+            ctx.handled_command = true
+            ctx.reply_text = xb_api.own_str("wb-set")
+            return xb_api.HOT_RET_ALLOW
+        }
+        if ctx.text_arg == "loop" {
+            ctx.emit_run_console_command("xplugin_cmd CONSOLE loop")
+            ctx.handled_command = true
+            return xb_api.HOT_RET_ALLOW
+        }
+        if ctx.text_arg == "snap" {
+            ctx.kv.insert(xb_api.own_str("inv"), xb_api.own_str(ctx.actor_inventory_snap))
+            ctx.handled_command = true
+            ctx.reply_text = xb_api.own_str(ctx.actor_inventory_snap)
+            return xb_api.HOT_RET_ALLOW
+        }
+        if ctx.text_arg == "restore" {
+            if ctx.kv.lookup("inv") is .Some(inv_s) {
+                ctx.emit_restore_inventory(ctx.actor_id, inv_s)
+            }
+            ctx.handled_command = true
+            return xb_api.HOT_RET_ALLOW
+        }
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_CHAT_FORMAT {
+        ctx.reply_text = xb_api.own_str("${ctx.meta_prefix}${ctx.actor_name}${ctx.meta_suffix}> ${ctx.meta_chat_color}${ctx.text_arg}")
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_ANVIL_RENAME {
+        ctx.reply_text = xb_api.own_str("A:${ctx.text_arg}")
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_TAB_COMPLETE {
+        ctx.suggestions.push(xb_api.own_str("kit"))
+        ctx.suggestions.push(xb_api.own_str("karma"))
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_PLUGIN_MESSAGE {
+        ctx.emit_send_plugin_message(ctx.actor_id, ctx.channel, ctx.payload.view_of())
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_BLOCK_BREAK {
+        ctx.cancel_event = true
+        ctx.cancel_reason = xb_api.own_str("no-break")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DEATH {
+        ctx.emit_log_telemetry("combat", "{\"event\":\"death\",\"player\":\"${ctx.actor_name}\"}")
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_RESPAWN {
+        ctx.emit_log_telemetry("combat", "{\"event\":\"respawn\",\"player\":\"${ctx.actor_name}\"}")
+        return xb_api.HOT_RET_ALLOW
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv layer HotLoader.PlatformV2: xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 300u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 300u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            sim_v2_platform_handler(mut ctx)
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "dst plugin platform v2 actions, events, rcon helpers, and recursion guard" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.PlatformV2, xb_net.NetTransport.Loopback(hub_lay) } {
+        let (ld, _) = handle_rcon_command(mut srv, "xload suite sim://v2.so")
+        assert ld == "Loaded plugin suite from sim://v2.so"
+        dispatch_plugin_server_start(mut srv)
+        flush_pending_console_cmds(mut srv)
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_system_chats(hub, alice)
+
+        // Permissions via RCON xperm + op fallback + SetPermissionNode
+        let (p1, _) = handle_rcon_command(mut srv, "xperm Alice xb.vip")
+        assert p1 == "xperm player=Alice node=xb.vip allowed=true source=plugin"
+        let (p2, _) = handle_rcon_command(mut srv, "xperm Alice xb.ban")
+        assert p2 == "xperm player=Alice node=xb.ban allowed=false source=plugin"
+        let (p3, _) = handle_rcon_command(mut srv, "xperm Alice xb.oponly")
+        assert p3 == "xperm player=Alice node=xb.oponly allowed=false source=default"
+        let _ = handle_rcon_command(mut srv, "op Alice")
+        let (p4, _) = handle_rcon_command(mut srv, "xperm Alice xb.oponly")
+        assert p4 == "xperm player=Alice node=xb.oponly allowed=true source=op"
+
+        // Meta + Chat formatting
+        let (cm, _) = handle_rcon_command(mut srv, "xplugin_cmd Alice meta")
+        assert cm.contains("handled=true") && cm.contains("reply=meta-set")
+        send_player_chat(hub, alice, "hi")
+        step_tick(mut srv, .Some(0u64))
+        assert chats_contain(drain_system_chats(hub, alice).view_of(), "[VIP] Alice *> &bhi")
+
+        // WorldBorder, ActionBar, Title, Vanish, Mount/Dismount, Give/Clear/Restore inventory, PermNode
+        let (wb_r, _) = handle_rcon_command(mut srv, "xplugin_cmd Alice wb")
+        assert wb_r.contains("reply=wb-set")
+        assert srv.stage7.world_border.target_size == 100.0
+        assert srv.stage7.world_border.center_x == 5.0
+
+        apply_plugin_actions(mut srv, [
+            .Teleport { target: alice.raw, x: 4.5, y: -59.0, z: 4.5, yaw: 90.0f32, pitch: 0.0f32 },
+            .SetGamemode { target: alice.raw, gamemode: 1u8 },
+            .SetHealth { target: alice.raw, health: 14.0f32, food: 12 },
+            .GiveItem { target: alice.raw, item_name: "minecraft:diamond", count: 3u8 },
+            .SendActionBar { target: alice.raw, text: "actionbar" },
+            .SendTitle { target: alice.raw, title: "Title", subtitle: "Sub" },
+            .SetVanished { target: alice.raw, vanished: true, see_level: 2u8 },
+            .MountSeat { target: alice.raw, x: 1.5, y: -60.0, z: 2.5, pose: 1u8 },
+            .SetPermissionNode { subject: "Bob", node: "xb.node", allowed: true },
+        ])
+        assert srv.vanished_players.lookup(alice.raw) is .Some(lv) && lv == 2u8
+        assert srv.mounted_seats.contains(alice.raw)
+        assert srv.plugin_perm_nodes.len() == 1u64
+        let (p_bob, _) = handle_rcon_command(mut srv, "xperm Bob xb.node")
+        assert p_bob == "xperm player=Bob node=xb.node allowed=true source=plugin"
+
+        let alice_frames = drain_s2c(hub, alice)
+        assert has_packet_id(alice_frames.view_of(), PLAY_CB_SET_ACTION_BAR_TEXT_ID)
+        assert has_packet_id(alice_frames.view_of(), PLAY_CB_SET_TITLE_TEXT_ID)
+        assert has_packet_id(alice_frames.view_of(), PLAY_CB_SET_SUBTITLE_TEXT_ID)
+        assert has_packet_id(alice_frames.view_of(), xb_proto.PLAY_CB_PLAYER_POSITION)
+
+        // Snapshot -> Clear -> Restore inventory roundtrip
+        let (sn_r, _) = handle_rcon_command(mut srv, "xplugin_cmd Alice snap")
+        assert sn_r.contains("diamond")
+        apply_plugin_actions(mut srv, [.ClearInventory { target: alice.raw }])
+        let (inv_empty, _) = handle_rcon_command(mut srv, "xinv Alice")
+        assert inv_empty.contains("total=0")
+        let _ = handle_rcon_command(mut srv, "xplugin_cmd Alice restore")
+        let (inv_rest, _) = handle_rcon_command(mut srv, "xinv Alice")
+        assert inv_rest.contains("total=3")
+
+        apply_plugin_actions(mut srv, [
+            .SetVanished { target: alice.raw, vanished: false, see_level: 0u8 },
+            .DismountSeat { target: alice.raw },
+        ])
+        assert !srv.vanished_players.contains(alice.raw)
+        assert !srv.mounted_seats.contains(alice.raw)
+
+        // xplugin_event (anvil_rename, tab_complete, plugin_msg, block_break)
+        let (ev_anv, _) = handle_rcon_command(mut srv, "xplugin_event anvil_rename Alice Excalibur")
+        assert ev_anv == "event=anvil_rename decision=modify text=A:Excalibur"
+        let (ev_tab, _) = handle_rcon_command(mut srv, "xplugin_event tab_complete Alice k")
+        assert ev_tab == "event=tab_complete suggestions=kit,karma"
+        let (ev_msg, _) = handle_rcon_command(mut srv, "xplugin_event plugin_msg Alice xb:ping hello")
+        assert ev_msg == "event=plugin_msg channel=xb:ping decision=allow actions=1"
+        assert srv.plugin_out_messages.len() == 1u64
+        let (ev_blk, _) = handle_rcon_command(mut srv, "xplugin_event block_break Alice 1 -60 1")
+        assert ev_blk == "event=block_break decision=cancel reason=no-break actions=0"
+
+        // Wire tab-complete packet returns PLAY_CB_COMMAND_SUGGESTIONS (16)
+        let w = xb_proto.PacketWriter.new()
+        w.write_varint(9)
+        w.write_str("k")
+        send_c2s(hub, alice, PLAY_SB_COMMAND_SUGGESTION_ID, w)
+        step_tick(mut srv, .Some(0u64))
+        assert has_packet_id(drain_s2c(hub, alice).view_of(), PLAY_CB_COMMAND_SUGGESTIONS_ID)
+
+        // Wire death & respawn emit telemetry via pending_plugin_events queue
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let _ = handle_rcon_command(mut srv, "xdamage Alice 50.0 void")
+        let cw = xb_proto.PacketWriter.new()
+        xb_proto.ClientCommand { action: xb_proto.CLIENT_CMD_PERFORM_RESPAWN }.encode(mut cw)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_CLIENT_COMMAND, cw)
+        step_tick(mut srv, .Some(0u64))
+        let (tel, _) = handle_rcon_command(mut srv, "xtelemetry 10")
+        assert tel.contains("boot") && tel.contains("death") && tel.contains("respawn")
+
+        // Recursive RunConsoleCommand stops cleanly at MAX_CONSOLE_CMD_DEPTH
+        let (lp, _) = handle_rcon_command(mut srv, "xplugin_cmd CONSOLE loop")
+        assert lp.contains("handled=true")
+
+        shutdown_plugins(mut srv)
+    }
+
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn sim_s11_fixes_handler(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DEATH {
+        ctx.kv.insert(xb_api.own_str("death_inv"), xb_api.own_str(ctx.actor_inventory_snap))
+        ctx.kv.insert(xb_api.own_str("death_pos"), xb_api.own_str("${ctx.pos_x},${ctx.pos_y},${ctx.pos_z}"))
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_INTERACT {
+        ctx.kv.insert(xb_api.own_str("last_interact"), xb_api.own_str("${ctx.text_arg}|${ctx.channel}"))
+        if ctx.text_arg == "cancel_me" || ctx.block_x == 7 {
+            ctx.cancel_event = true
+            return xb_api.HOT_RET_CANCEL
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_BLOCK_PLACE {
+        let prev = ctx.counters.lookup("places") ?? 0i64
+        ctx.counters.insert(xb_api.own_str("places"), prev + 1i64)
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_MOVE {
+        ctx.kv.insert(xb_api.own_str("last_move"), xb_api.own_str("${ctx.pos_x},${ctx.pos_y},${ctx.pos_z}"))
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_ANVIL_RENAME {
+        ctx.reply_text = xb_api.own_str("§a${ctx.text_arg}")
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_TAB_COMPLETE {
+        // Filter out any suggestion named "secret"
+        let kept: Vec<str> = []
+        for i in 0..ctx.suggestions.len() {
+            if ctx.suggestions[i] != "secret" {
+                kept.push(xb_api.own_str(ctx.suggestions[i]))
+            }
+        }
+        ctx.suggestions = kept
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        if ctx.text_arg == "read_s11" {
+            let di = ctx.kv.lookup("death_inv") ?? ""
+            let dp = ctx.kv.lookup("death_pos") ?? ""
+            let lm = ctx.kv.lookup("last_move") ?? ""
+            let pl = ctx.counters.lookup("places") ?? 0i64
+            ctx.handled_command = true
+            ctx.reply_text = xb_api.own_str("inv=[$di] pos=[$dp] move=[$lm] places=$pl")
+            return xb_api.HOT_RET_ALLOW
+        }
+        if ctx.text_arg == "try_blocked_cmds" {
+            ctx.emit_run_console_command("stop")
+            ctx.emit_run_console_command("op Alice")
+            ctx.emit_run_console_command("xload evil sim://evil.so")
+            ctx.emit_run_console_command("xreload suite sim://evil.so")
+            ctx.emit_run_console_command("xunload suite")
+            ctx.handled_command = true
+            ctx.reply_text = xb_api.own_str("emitted")
+            return xb_api.HOT_RET_ALLOW
+        }
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv layer HotLoader.S11Fixes: xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 401u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 401u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            sim_s11_fixes_handler(mut ctx)
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "dst stage11 fixes: death inv snap, interact cancel, path/cmd guards, tab chain, move, vanish, seat" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    cfg.plugin_dir = .Some("/opt/xb/plugins")
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, HotLoader.S11Fixes, xb_net.NetTransport.Loopback(hub_lay) } {
+        // CRIT-6: path traversal and outside plugin_dir rejected
+        let (bad1, _) = handle_rcon_command(mut srv, "xload evil /opt/xb/plugins/../evil.so")
+        assert bad1.contains("..")
+        let (bad2, _) = handle_rcon_command(mut srv, "xload evil /tmp/evil.so")
+        assert bad2.contains("plugin_dir")
+        let (bad3, _) = handle_rcon_command(mut srv, "xload evil /opt/xb/plugins/evil.txt")
+        assert bad3.contains(".so")
+        let (ok1, _) = handle_rcon_command(mut srv, "xload s11 /opt/xb/plugins/s11.so")
+        assert ok1 == "Loaded plugin s11 from /opt/xb/plugins/s11.so"
+        let (bad4, _) = handle_rcon_command(mut srv, "xreload s11 /opt/xb/plugins/../evil.so")
+        assert bad4.contains("..")
+
+        // CRIT-6: blocked RunConsoleCommand actions are dropped
+        let _ = handle_rcon_command(mut srv, "xplugin_cmd CONSOLE try_blocked_cmds")
+        assert srv.pending_console_cmds.is_empty()
+        assert srv.hot_plugins.has_plugin("s11")
+
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = drain_system_chats(hub, alice)
+        let _ = drain_system_chats(hub, bob)
+
+        // CRIT-8: tab complete chains seed suggestions through plugins
+        let actions: Vec<xb_api.PluginAction> = []
+        let seed: Vec<str> = ["public", "secret"]
+        let filtered = srv.hot_plugins.dispatch_tab_complete(
+            srv.tick,
+            srv.play_conns.len(),
+            xb_plugins.HotActorMeta.basic(alice.raw, "Alice"),
+            "/cmd",
+            seed.view_of(),
+            mut actions,
+        )
+        assert filtered.len() == 1 && filtered[0] == "public"
+
+        // CRIT-8: vanished player hidden from non-op /list, visible to op /list, cleared on quit
+        apply_plugin_actions(mut srv, [
+            .SetVanished { target: alice.raw, vanished: true, see_level: 2u8 },
+            .MountSeat { target: bob.raw, x: 1.5, y: -60.0, z: 2.5, pose: 1u8 },
+        ])
+        assert srv.vanished_players.contains(alice.raw)
+        assert srv.mounted_seats.contains(bob.raw)
+
+        // Sneak dismounts seat
+        handle_player_input_pkt(mut srv, bob.raw, xb_proto.INPUT_SHIFT)
+        assert !srv.mounted_seats.contains(bob.raw)
+
+        // Non-op Bob's /list hides vanished Alice
+        let bw = xb_proto.PacketWriter.new()
+        xb_proto.ChatCommand { command: "list" }.encode(mut bw)
+        send_c2s(hub, bob, xb_proto.PLAY_SB_CHAT_COMMAND, bw)
+        step_tick(mut srv, .Some(0u64))
+        let bob_chats = drain_system_chats(hub, bob)
+        assert chats_contain(bob_chats.view_of(), "1 of a max") && !chats_contain(bob_chats.view_of(), "Alice")
+
+        // Remove Alice clears vanished_players
+        remove_session(mut srv, alice.raw)
+        assert !srv.vanished_players.contains(alice.raw)
+
+        // Rejoin Alice for death snapshot + move + interact + anvil rename
+        let alice2 = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_system_chats(hub, alice2)
+
+        // CRIT-8: movement >= 0.25 blocks fires dispatch_player_move
+        let mw = xb_proto.PacketWriter.new()
+        xb_proto.MovePlayerPos { x: 2.5, y: -60.0, z: 0.5, on_ground: true, horizontal_collision: false }.encode(mut mw)
+        send_c2s(hub, alice2, xb_proto.PLAY_SB_MOVE_PLAYER_POS, mw)
+        step_tick(mut srv, .Some(0u64))
+
+        // CRIT-5: cancelled PLAYER_INTERACT must NOT fall through to BLOCK_PLACE
+        let uw = xb_proto.PacketWriter.new()
+        xb_proto.UseItemOn {
+            hand: 0,
+            block_hit: xb_proto.BlockHitResult {
+                pos: xb_math.BlockPos.new(7, -60, 0),
+                direction: 1,
+                cursor_x: 0.5f32,
+                cursor_y: 0.5f32,
+                cursor_z: 0.5f32,
+                inside: false,
+                world_border_hit: false,
+            },
+            sequence: 1,
+        }.encode(mut uw)
+        send_c2s(hub, alice2, xb_proto.PLAY_SB_USE_ITEM_ON, uw)
+        step_tick(mut srv, .Some(0u64))
+
+        // CRIT-8: anvil rename result stored on session
+        let rw = xb_proto.PacketWriter.new()
+        rw.write_str("Excalibur")
+        send_c2s(hub, alice2, PLAY_SB_RENAME_ITEM_ID, rw)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.sessions.get_view(alice2.raw) is .Some(asess) && asess.last_anvil_rename == "§aExcalibur"
+
+        // CRIT-4: pre-death inventory snapshot + real position captured on PlayerDeath
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let _ = handle_rcon_command(mut srv, "xgive Alice minecraft:diamond 3")
+        let _ = handle_rcon_command(mut srv, "xdamage Alice 50.0 void")
+        step_tick(mut srv, .Some(0u64))
+
+        let (rd, _) = handle_rcon_command(mut srv, "xplugin_cmd Alice read_s11")
+        assert rd.contains("diamond")
+        assert rd.contains("2.5")
+        assert rd.contains("-60")
+        assert rd.contains("0.5")
+        assert rd.contains("places=0")
+
+        shutdown_plugins(mut srv)
+    }
+
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn sim_wave0_break_handler(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.event_kind == xb_api.HOT_EVENT_BLOCK_BREAK {
+        let prev = ctx.counters.lookup("breaks") ?? 0i64
+        ctx.counters.insert(xb_api.own_str("breaks"), prev + 1i64)
+        ctx.kv.insert(xb_api.own_str("last_break_name"), xb_api.own_str(ctx.text_arg))
+        ctx.kv.insert(xb_api.own_str("last_break_actor"), xb_api.own_str(ctx.actor_name))
+        if ctx.block_x == 9 {
+            ctx.cancel_event = true
+            ctx.cancel_reason = xb_api.own_str("protected")
+            return xb_api.HOT_RET_CANCEL
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND && ctx.text_arg == "read_w0" {
+        let cnt = ctx.counters.lookup("breaks") ?? 0i64
+        let bn = ctx.kv.lookup("last_break_name") ?? ""
+        let act = ctx.kv.lookup("last_break_actor") ?? ""
+        ctx.reply_text = xb_api.own_str("breaks=$cnt name=$bn actor=$act")
+        return xb_api.HOT_RET_ALLOW
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv layer HotLoader.Wave0Break: xb_plugins.HotLoader {
+    fn open(_path: str) -> u64 { 901u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 901u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            sim_wave0_break_handler(mut ctx)
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "wave0 confirmed block break passes block name and RCON tps exposes ring stats" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), HotLoader.Wave0Break } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let (ld, _) = handle_rcon_command(mut srv, "xload wave0 /tmp/wave0.so")
+        assert ld.contains("Loaded")
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+
+        // Place solid stone (state 1) at (8,-60,0) and (9,-60,0)
+        let _ = handle_rcon_command(mut srv, "xsetblock 8 -60 0 1")
+        let _ = handle_rcon_command(mut srv, "xsetblock 9 -60 0 1")
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        let _ = drain_s2c(hub, alice)
+
+        // Survival START + ABORT on stone with bare hand must NOT fire HOT_EVENT_BLOCK_BREAK
+        let w1 = xb_proto.PacketWriter.new()
+        xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: xb_math.BlockPos.new(8, -60, 0),
+            direction: 1,
+            sequence: 1,
+        }.encode(mut w1)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_PLAYER_ACTION, w1)
+        step_tick(mut srv, .Some(0u64))
+
+        let w2 = xb_proto.PacketWriter.new()
+        xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_ABORT_DESTROY_BLOCK,
+            pos: xb_math.BlockPos.new(8, -60, 0),
+            direction: 1,
+            sequence: 2,
+        }.encode(mut w2)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_PLAYER_ACTION, w2)
+        step_tick(mut srv, .Some(0u64))
+
+        let (r0, _) = handle_rcon_command(mut srv, "xplugin_cmd Alice read_w0")
+        assert r0.contains("reply=breaks=0 name= actor=")
+
+        // Confirmed Creative break at (8,-60,0) fires HOT_EVENT_BLOCK_BREAK with resolved name + actor
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice creative")
+        let w3 = xb_proto.PacketWriter.new()
+        xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: xb_math.BlockPos.new(8, -60, 0),
+            direction: 1,
+            sequence: 3,
+        }.encode(mut w3)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_PLAYER_ACTION, w3)
+        step_tick(mut srv, .Some(0u64))
+
+        assert srv.world.get_block(xb_math.BlockPos.new(8, -60, 0)) == 0u32
+        let (r1, _) = handle_rcon_command(mut srv, "xplugin_cmd Alice read_w0")
+        assert r1.contains("reply=breaks=1 name=minecraft:stone actor=Alice")
+
+        // Cancelled break at x=9 keeps block intact and emits corrective BlockUpdate
+        let _ = drain_s2c(hub, alice)
+        let w4 = xb_proto.PacketWriter.new()
+        xb_proto.PlayerAction {
+            action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK,
+            pos: xb_math.BlockPos.new(9, -60, 0),
+            direction: 1,
+            sequence: 4,
+        }.encode(mut w4)
+        send_c2s(hub, alice, xb_proto.PLAY_SB_PLAYER_ACTION, w4)
+        step_tick(mut srv, .Some(0u64))
+
+        assert srv.world.get_block(xb_math.BlockPos.new(9, -60, 0)) == 1u32
+        assert has_packet_id(drain_s2c(hub, alice).view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE)
+
+        // RCON tps exposes mean, p95, p99, and sample count from existing 64-tick mspt_ring
+        srv.record_tick_ms(1.0)
+        srv.record_tick_ms(2.0)
+        srv.record_tick_ms(3.0)
+        let (tps_out, _) = handle_rcon_command(mut srv, "tps")
+        assert tps_out.contains("TPS: 20.0 (tick=")
+        assert tps_out.contains("mean=")
+        assert tps_out.contains("p95=")
+        assert tps_out.contains("p99=")
+        assert tps_out.contains("n=3)")
+
+        shutdown_plugins(mut srv)
+    }
+
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

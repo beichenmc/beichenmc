@@ -1,0 +1,282 @@
+/// Vanilla MC 26.4 Trial Chambers spawner scaling, ominous mode, and per-player
+/// once-only Vault unlocking backed by `xb_loot`.
+/// Zero host capabilities (`caps: []`).
+namespace xb_survival
+
+pub const TRIAL_COOLDOWN_TICKS: u32 = 36000u32
+pub const TRIAL_KEY_STANDARD: str = "minecraft:trial_key"
+pub const TRIAL_KEY_OMINOUS: str = "minecraft:ominous_trial_key"
+pub const VAULT_TABLE_STANDARD: str = "minecraft:chests/trial_chambers/reward"
+pub const VAULT_TABLE_OMINOUS: str = "minecraft:chests/trial_chambers/reward_ominous"
+/// `VaultServerData.MAX_REWARD_PLAYERS`.
+pub const VAULT_MAX_REWARD_PLAYERS: u64 = 128u64
+
+/// Operational phase of a Trial Spawner block entity.
+@derive(Copy, Eq, Show)
+pub enum TrialPhase {
+    Inactive
+    WaitingForPlayers
+    Active
+    EjectingReward
+    Cooldown
+}
+
+/// Reward ejected when a Trial Spawner completes a wave.
+@derive(Show)
+pub struct TrialReward {
+    pub trial_key_name: str,
+    pub count: u8,
+    pub ominous: bool,
+}
+
+/// State of a single Trial Spawner block entity.
+pub struct TrialSpawnerState {
+    pub pos: xb_math.BlockPos,
+    pub ominous: bool,
+    pub state: TrialPhase,
+    pub detected_players: Vec<u32>,
+    pub mobs_remaining: u32,
+    pub cooldown_ticks: u32,
+    pub base_mobs: u32,
+}
+
+/// State of a single Vault (or Ominous Vault) block entity.
+pub struct VaultState {
+    pub pos: xb_math.BlockPos,
+    pub ominous: bool,
+    pub rewarded_players: Vec<u32>,
+    pub rewarded_uuids: Vec<str>,
+}
+
+/// Outcome of attempting to unlock a Vault with a key.
+pub enum VaultUnlockResult {
+    Unlocked(Vec<xb_menu.ItemStack>)
+    MissingKey
+    AlreadyRewarded
+}
+
+/// Vanilla Trial Spawner mob scaling: `base_mobs + 2 * (players - 1)` (`0` when empty).
+pub fn trial_total_mobs(base_mobs: u32, player_count: u64) -> u32 {
+    if player_count == 0 {
+        return 0u32
+    }
+    base_mobs + 2u32 * (player_count.to_u32() - 1u32)
+}
+
+pub fn TrialSpawnerState.new(pos: xb_math.BlockPos, base_mobs: u32, ominous: bool) -> TrialSpawnerState {
+    TrialSpawnerState {
+        pos,
+        ominous,
+        state: TrialPhase.WaitingForPlayers,
+        detected_players: [],
+        mobs_remaining: 0u32,
+        cooldown_ticks: 0u32,
+        base_mobs,
+    }
+}
+
+/// Activates a Trial Spawner for the detected players (deduplicated) and returns
+/// the scaled total mob count for the wave.
+pub fn TrialSpawnerState.activate_with_players(
+    mut sp: TrialSpawnerState,
+    players: [u32],
+    ominous: bool,
+) -> u32 {
+    if sp.state == .Cooldown || players.is_empty() {
+        return 0u32
+    }
+    sp.detected_players.clear()
+    for i in 0..players.len() {
+        let pid = players[i]
+        if !sp.detected_players.contains(pid) {
+            sp.detected_players.push(pid)
+        }
+    }
+    sp.ominous = ominous
+    let total = trial_total_mobs(sp.base_mobs, sp.detected_players.len())
+    sp.mobs_remaining = total
+    sp.state = TrialPhase.Active
+    total
+}
+
+/// Records one spawned trial mob killed; when the wave reaches `0`, ejects the
+/// standard or ominous trial key reward (one per detected player) and enters cooldown.
+pub fn TrialSpawnerState.on_mob_killed(mut sp: TrialSpawnerState) -> Option<TrialReward> {
+    if sp.state != .Active {
+        return .None
+    }
+    if sp.mobs_remaining > 0u32 {
+        sp.mobs_remaining -= 1u32
+    }
+    if sp.mobs_remaining == 0u32 {
+        sp.state = TrialPhase.EjectingReward
+        let key_name = if sp.ominous { TRIAL_KEY_OMINOUS } else { TRIAL_KEY_STANDARD }
+        let count: u8 = if sp.detected_players.is_empty() {
+            1u8
+        } else if sp.detected_players.len() > 255 {
+            255u8
+        } else {
+            sp.detected_players.len().to_u8()
+        }
+        return .Some(TrialReward { trial_key_name: key_name, count, ominous: sp.ominous })
+    }
+    .None
+}
+
+/// Advances the Trial Spawner state machine by one server tick.
+pub fn TrialSpawnerState.tick(mut sp: TrialSpawnerState) -> TrialPhase {
+    match sp.state {
+        .EjectingReward => {
+            sp.cooldown_ticks = TRIAL_COOLDOWN_TICKS
+            sp.state = TrialPhase.Cooldown
+        },
+        .Cooldown => {
+            if sp.cooldown_ticks > 0u32 {
+                sp.cooldown_ticks -= 1u32
+            }
+            if sp.cooldown_ticks == 0u32 {
+                sp.detected_players.clear()
+                sp.state = TrialPhase.WaitingForPlayers
+            }
+        },
+        _ => {},
+    }
+    sp.state
+}
+
+pub fn VaultState.new(pos: xb_math.BlockPos, ominous: bool) -> VaultState {
+    VaultState {
+        pos,
+        ominous,
+        rewarded_players: [],
+        rewarded_uuids: [],
+    }
+}
+
+pub fn VaultState.has_rewarded(vault: VaultState, player_id: u32) -> bool {
+    vault.rewarded_players.contains(player_id)
+}
+
+pub fn VaultState.has_rewarded_uuid(vault: VaultState, player_uuid: str) -> bool {
+    for i in 0..vault.rewarded_uuids.len() {
+        if vault.rewarded_uuids[i] == player_uuid {
+            return true
+        }
+    }
+    false
+}
+
+/// `VaultServerData.addToRewardedPlayers`: insertion-ordered, evicting the oldest above 128.
+pub fn VaultState.add_rewarded_uuid(mut vault: VaultState, player_uuid: str) -> bool {
+    if vault.has_rewarded_uuid(player_uuid) {
+        return false
+    }
+    vault.rewarded_uuids.push(player_uuid.clone())
+    if vault.rewarded_uuids.len() > VAULT_MAX_REWARD_PLAYERS {
+        let rest: Vec<str> = Vec.with_capacity(vault.rewarded_uuids.len() - 1u64)
+        for i in 1..vault.rewarded_uuids.len() {
+            rest.push(vault.rewarded_uuids[i].clone())
+        }
+        vault.rewarded_uuids.clear()
+        for i in 0..rest.len() {
+            vault.rewarded_uuids.push(rest[i].clone())
+        }
+        rest.clear()
+    }
+    true
+}
+
+/// `VaultServerData.ejectionProgress`: `total == 1 ? 1 : 1 - inverseLerp(size, 1, total)`.
+pub fn vault_ejection_progress(total_ejections_needed: i32, remaining_items: u64) -> f32 {
+    if total_ejections_needed == 1i32 {
+        return 1.0f32
+    }
+    if total_ejections_needed <= 1i32 {
+        return 1.0f32
+    }
+    let size = remaining_items.to_f32()
+    let total = total_ejections_needed.to_f32()
+    1.0f32 - (size - 1.0f32) / (total - 1.0f32)
+}
+
+priv fn roll_vault_loot(
+    ominous: bool,
+    loot_reg: xb_loot.LootTableRegistry,
+    items: Option<view xb_data.ItemRegistry>,
+    mut rng: xb_loot.LootRandom,
+) -> Vec<xb_menu.ItemStack> {
+    let preferred = if ominous { VAULT_TABLE_OMINOUS } else { VAULT_TABLE_STANDARD }
+    let table_id = if loot_reg.get_view(preferred) is .Some(_) {
+        preferred
+    } else {
+        "minecraft:chests/simple_dungeon"
+    }
+    let ctx = xb_loot.LootContext.default()
+    let out: Vec<xb_menu.ItemStack> = []
+    xb_loot.roll_loot(loot_reg, table_id, ctx, items, mut rng, mut out)
+    out
+}
+
+/// Key type presented when attempting to unlock a Trial Vault.
+@derive(Copy, Eq, Show)
+pub enum VaultKeyKind {
+    Standard
+    Ominous
+}
+
+/// Attempts to unlock a Vault using a persistent player UUID and explicit key type.
+/// Enforces key presence, exact key type match (`vault.ominous == is_ominous_key`), and
+/// strict per-UUID once-only opening across reconnects.
+pub fn try_unlock_vault_uuid(
+    mut vault: VaultState,
+    player_uuid: str,
+    key: Option<VaultKeyKind>,
+    loot_reg: xb_loot.LootTableRegistry,
+    items: Option<view xb_data.ItemRegistry>,
+    mut rng: xb_loot.LootRandom,
+) -> VaultUnlockResult {
+    let .Some(presented) = key else {
+        return .MissingKey
+    }
+    let is_ominous_key = presented == VaultKeyKind.Ominous
+    if vault.ominous != is_ominous_key {
+        return .MissingKey
+    }
+    if vault.has_rewarded_uuid(player_uuid) {
+        return .AlreadyRewarded
+    }
+    let _ = vault.add_rewarded_uuid(player_uuid)
+    .Unlocked(roll_vault_loot(vault.ominous, loot_reg, items, mut rng))
+}
+
+/// Attempts to unlock a Vault for `player_id`. Enforces key presence and strict
+/// per-player once-only opening, rolling trial chamber loot via `xb_loot`.
+/// Note: prefer `try_unlock_vault_uuid` for reconnect-safe persistent tracking.
+pub fn try_unlock_vault(
+    mut vault: VaultState,
+    player_id: u32,
+    has_matching_key: bool,
+    loot_reg: xb_loot.LootTableRegistry,
+    items: Option<view xb_data.ItemRegistry>,
+    mut rng: xb_loot.LootRandom,
+) -> VaultUnlockResult {
+    if !has_matching_key {
+        return .MissingKey
+    }
+    if vault.has_rewarded(player_id) {
+        return .AlreadyRewarded
+    }
+    vault.rewarded_players.push(player_id)
+    if vault.rewarded_players.len() > VAULT_MAX_REWARD_PLAYERS {
+        let rest: Vec<u32> = Vec.with_capacity(vault.rewarded_players.len() - 1u64)
+        for i in 1..vault.rewarded_players.len() {
+            rest.push(vault.rewarded_players[i])
+        }
+        vault.rewarded_players.clear()
+        for i in 0..rest.len() {
+            vault.rewarded_players.push(rest[i])
+        }
+        rest.clear()
+    }
+    .Unlocked(roll_vault_loot(vault.ominous, loot_reg, items, mut rng))
+}

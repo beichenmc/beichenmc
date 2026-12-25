@@ -1,0 +1,2861 @@
+/// Live advancement criterion runtime: catalog loading, per-player listener index,
+/// snapshot builders, trigger dispatch, rewards, packets, recipe unlocks and
+/// `/advancement`.
+namespace xb_server
+
+pub const ADV_LOOT_PICKUP_DELAY: u16 = DROP_PICKUP_DELAY_PLAYER
+
+priv struct AdvHit {
+    idx: u32,
+    advancement_id: str,
+    criterion: str,
+}
+
+// ---------------------------------------------------------------------------
+// Catalog loading from vanilla-data
+// ---------------------------------------------------------------------------
+
+pub fn adv_load_catalog(vd_dir: str) -> xb_advancements.Catalog needs { std.sys.Fs } {
+    let catalog = xb_advancements.Catalog.new()
+    let base = std.path.join(vd_dir, "advancements/advancement")
+    let exists = try { std.sys.Fs.exists(base)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return catalog
+    }
+    adv_load_catalog_dir(base, "", mut catalog)
+    catalog
+}
+
+priv fn adv_load_catalog_dir(
+    dir_path: str,
+    rel_prefix: str,
+    mut cat: xb_advancements.Catalog,
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir_path) catch {
+        std.sys.IoError { .. } => return,
+    }
+    for entry in entries.view_of() {
+        let full = std.path.join(dir_path, entry.name)
+        let rel = if rel_prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            "$rel_prefix/${entry.name}"
+        }
+        match entry.kind {
+            .Dir => adv_load_catalog_dir(full, rel, mut cat),
+            .File => {
+                if entry.name.ends_with(".json") {
+                    let stem_len = rel.len() - 5u64
+                    let stem = rel[0..stem_len].clone()
+                    let adv_id = "minecraft:$stem"
+                    let text_opt: Option<str> = try {
+                        .Some(std.sys.Fs.read_text(full)?)
+                    } catch {
+                        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+                    }
+                    if text_opt is .Some(text) {
+                        adv_parse_catalog_text(adv_id, text, mut cat)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn adv_parse_catalog_text(
+    adv_id: str,
+    text: str,
+    mut cat: xb_advancements.Catalog,
+) {
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return,
+    }
+    let .Some(cv) = val.get_view("criteria") else { return }
+    match cv {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let cname = keys[i].clone()
+                let .Some(cobj) = cv.get_view(cname) else { continue }
+                let trigger = if cobj.get_view("trigger") is .Some(tv) {
+                    tv.as_str() ?? ""
+                } else {
+                    ""
+                }
+                if trigger.is_empty() {
+                    continue
+                }
+                let cond = xb_advancements.parse_trigger_conditions(trigger, cobj.get_view("conditions"))
+                if !cond.unmodelled {
+                    cat.insert(xb_advancements.CriterionDef {
+                        advancement_id: adv_id.clone(),
+                        name: cname,
+                        cond,
+                    })
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dimension / location snapshots
+// ---------------------------------------------------------------------------
+
+priv fn adv_dim_name(code: u8) -> str {
+    if code == 1u8 {
+        "minecraft:the_nether"
+    } else if code == 2u8 {
+        "minecraft:the_end"
+    } else {
+        "minecraft:overworld"
+    }
+}
+
+pub fn adv_player_dim_code(srv: ServerState, conn_raw: u64) -> u8 {
+    s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
+}
+
+priv fn adv_floor_i32(v: f64) -> i32 {
+    xb_math.floor_f32(v.to_f32())
+}
+
+priv fn adv_block_name_and_id(srv: ServerState, state: u32) -> (str, u32) {
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(state) is .Some(srec) {
+            if reg.block_by_id(srec.block_id) is .Some(brec) {
+                return (brec.name.clone(), srec.block_id)
+            }
+        }
+    }
+    ("minecraft:air", 0u32)
+}
+
+priv fn adv_block_props(srv: ServerState, state: u32) -> Vec<(str, str)> {
+    if srv.block_registry is .Some(reg) {
+        if reg.state_props(state) is .Some(props) {
+            let out: Vec<(str, str)> = Vec.with_capacity(props.len())
+            for i in 0..props.len() {
+                out.push(props[i].clone())
+            }
+            return out
+        }
+    }
+    []
+}
+
+priv fn adv_structure_name(kind: xb_worldgen.StructureKind) -> str {
+    match kind {
+        .Village => "minecraft:village",
+        .Stronghold => "minecraft:stronghold",
+        .NetherFortress => "minecraft:fortress",
+        .BastionRemnant => "minecraft:bastion_remnant",
+        .AncientCity => "minecraft:ancient_city",
+        .TrialChamber => "minecraft:trial_chambers",
+        .EndCity => "minecraft:end_city",
+    }
+}
+
+priv fn adv_structures_at(srv: ServerState, dim_code: u8, bpos: xb_math.BlockPos) -> Vec<str> {
+    let out: Vec<str> = []
+    let seed = srv.level_dat.seed
+    let cx = bpos.x >> 4
+    let cz = bpos.z >> 4
+    if dim_code == 0u8 {
+        if xb_worldgen.is_structure_at(seed, .Overworld, .Stronghold, cx, cz) {
+            out.push("minecraft:stronghold")
+        }
+        if xb_worldgen.is_structure_at(seed, .Overworld, .Village, cx, cz) {
+            out.push("minecraft:village")
+        }
+        if xb_worldgen.is_structure_at(seed, .Overworld, .AncientCity, cx, cz) {
+            out.push("minecraft:ancient_city")
+        }
+        if xb_worldgen.is_structure_at(seed, .Overworld, .TrialChamber, cx, cz) {
+            out.push("minecraft:trial_chambers")
+        }
+    } else if dim_code == 1u8 {
+        if xb_worldgen.is_structure_at(seed, .Nether, .NetherFortress, cx, cz) {
+            out.push("minecraft:fortress")
+        }
+        if xb_worldgen.is_structure_at(seed, .Nether, .BastionRemnant, cx, cz) {
+            out.push("minecraft:bastion_remnant")
+        }
+    } else {
+        if xb_worldgen.is_structure_at(seed, .TheEnd, .EndCity, cx, cz) {
+            out.push("minecraft:end_city")
+        }
+    }
+    out
+}
+
+priv fn adv_fluid_name(kind: xb_fluids.FluidKind) -> str {
+    match kind {
+        .Water => "minecraft:water",
+        .Lava => "minecraft:lava",
+        _ => "",
+    }
+}
+
+pub fn adv_location_at(srv: ServerState, dim_code: u8, x: f64, y: f64, z: f64) -> xb_advancements.LocationData {
+    let bpos = xb_math.BlockPos.new(adv_floor_i32(x), adv_floor_i32(y), adv_floor_i32(z))
+    let snap = xb_advancements.LocationData.empty()
+    snap.has_pos = true
+    snap.x = x
+    snap.y = y
+    snap.z = z
+    snap.dimension = adv_dim_name(dim_code)
+    let state = dim_get_block(srv, dim_code, bpos)
+    snap.block_state = state
+    let (bname, bid) = adv_block_name_and_id(srv, state)
+    snap.block_name = bname
+    snap.block_id = bid
+    snap.block_props = adv_block_props(srv, state)
+    snap.biome = ns_biome_name(srv, dim_code, bpos)
+    snap.biome_id = srv.synced_registries.entry_index("minecraft:worldgen/biome", snap.biome) ?? 0u32
+    let fs = srv.stage6.fluids.table.fluid_of(state)
+    snap.fluid_name = adv_fluid_name(fs.kind)
+    if !snap.fluid_name.is_empty() {
+        snap.fluid_id = srv.synced_registries.entry_index("minecraft:fluid", snap.fluid_name) ?? 0u32
+    }
+    if dim_code == srv.active_dim {
+        let bl = srv.light.block_light_at(bpos).to_i32()
+        let sl = srv.light.sky_light_at(bpos).to_i32()
+        snap.light = if sl > bl { sl } else { bl }
+        snap.can_see_sky = sl >= 15i32
+    }
+    snap.smokey = snap.block_name == "minecraft:campfire" || snap.block_name == "minecraft:soul_campfire"
+    snap.structures = adv_structures_at(srv, dim_code, bpos)
+    snap
+}
+
+// ---------------------------------------------------------------------------
+// Entity snapshots
+// ---------------------------------------------------------------------------
+
+priv fn adv_effects_vec(set: xb_player.EffectSet) -> Vec<(str, i32, i32, bool, bool)> {
+    let out: Vec<(str, i32, i32, bool, bool)> = []
+    let kinds: Vec<xb_player.EffectKind> = []
+    xb_player.active_kinds(set, mut kinds)
+    for i in 0..kinds.len() {
+        let kk = kinds[i]
+        if xb_player.get_effect(set, kk) is .Some(inst) {
+            out.push((
+                "minecraft:${kk.registry_name()}",
+                inst.amplifier.to_i32(),
+                inst.duration_ticks,
+                inst.ambient,
+                inst.show_particles,
+            ))
+        }
+    }
+    out
+}
+
+priv fn adv_equip_push(
+    mut out: Vec<xb_advancements.EquipSnap>,
+    srv: ServerState,
+    slot: str,
+    stack: xb_menu.ItemStack,
+) {
+    if xb_menu.is_empty(stack) {
+        return
+    }
+    let nm = item_name_by_id(srv, stack.item_id)
+    out.push(xb_advancements.EquipSnap { slot: slot.clone(), stack: xb_menu.clone_stack(stack), name: nm })
+}
+
+priv fn adv_player_equipment_vec(srv: ServerState, s: Session) -> Vec<xb_advancements.EquipSnap> {
+    let out: Vec<xb_advancements.EquipSnap> = []
+    adv_equip_push(mut out, srv, "head", s.inventory.slots[xb_menu.SLOT_ARMOR_START])
+    adv_equip_push(mut out, srv, "chest", s.inventory.slots[xb_menu.SLOT_ARMOR_START + 1u64])
+    adv_equip_push(mut out, srv, "legs", s.inventory.slots[xb_menu.SLOT_ARMOR_START + 2u64])
+    adv_equip_push(mut out, srv, "feet", s.inventory.slots[xb_menu.SLOT_ARMOR_START + 3u64])
+    let sel = xb_menu.selected_slot_index(s.inventory)
+    adv_equip_push(mut out, srv, "mainhand", s.inventory.slots[sel])
+    adv_equip_push(mut out, srv, "offhand", s.inventory.slots[xb_menu.SLOT_OFFHAND])
+    out
+}
+
+pub fn adv_player_snap(srv: ServerState, conn_raw: u64) -> xb_advancements.EntitySnap {
+    let snap = xb_advancements.EntitySnap.empty()
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return snap }
+    let dim_code = adv_player_dim_code(srv, conn_raw)
+    snapshot_player_fields(srv, s, dim_code, mut snap)
+    snap
+}
+
+pub fn adv_player_snap_from_session(srv: ServerState, s: Session, dim_code: u8) -> xb_advancements.EntitySnap {
+    let snap = xb_advancements.EntitySnap.empty()
+    snapshot_player_fields(srv, s, dim_code, mut snap)
+    snap
+}
+
+priv fn snapshot_player_fields(
+    srv: ServerState,
+    s: Session,
+    dim_code: u8,
+    mut snap: xb_advancements.EntitySnap,
+) {
+    snap.exists = true
+    snap.entity_type = "minecraft:player"
+    snap.entity_type_id = (srv.synced_registries.entry_index("minecraft:entity_type", "minecraft:player") ?? 0u32).cast_signed().to_i64()
+    snap.x = s.x
+    snap.y = s.y
+    snap.z = s.z
+    snap.has_pos = true
+    snap.loc = adv_location_at(srv, dim_code, s.x, s.y, s.z)
+    let below = xb_math.BlockPos.new(adv_floor_i32(s.x), adv_floor_i32(s.y) - 1, adv_floor_i32(s.z))
+    snap.stepping_on = adv_location_at(srv, dim_code, s.x, below.y.to_f64(), s.z)
+    snap.equipment = adv_player_equipment_vec(srv, s)
+    snap.effects = adv_effects_vec(s.vitals.effects)
+    snap.flags.push(("is_on_ground", s.on_ground))
+    snap.flags.push(("is_sneaking", s.sneaking))
+    snap.flags.push(("is_sprinting", s.sprinting))
+    snap.flags.push(("is_baby", false))
+    snap.flags.push(("is_flying", s.vitals.gamemode == .Spectator))
+    // Vehicle / passengers from the stage 8 riding table.
+    if s8_root_vehicle_of(srv, s.entity_id) is .Some(vehicle_eid) {
+        let v = adv_entity_brief(srv, vehicle_eid)
+        if v.exists {
+            snap.vehicle.push(move v)
+        }
+    }
+    let rider_keys = srv.stage8.rider_vehicle.keys_view()
+    for i in 0..rider_keys.len() {
+        let rider = rider_keys[i]
+        if srv.stage8.rider_vehicle.lookup(rider) is .Some(vid) {
+            if vid.cast_signed() == s.entity_id {
+                let p = adv_entity_brief(srv, rider)
+                if p.exists {
+                    snap.passengers.push(move p)
+                }
+            }
+        }
+    }
+}
+
+priv fn adv_entity_brief(srv: ServerState, eid: i32) -> xb_advancements.EntitySnap {
+    let snap = xb_advancements.EntitySnap.empty()
+    if eid >= 0 && find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            let dim_code = adv_player_dim_code(srv, cid)
+            snap.exists = true
+            snap.entity_type = "minecraft:player"
+            snap.entity_type_id = (srv.synced_registries.entry_index("minecraft:entity_type", "minecraft:player") ?? 0u32).cast_signed().to_i64()
+            snap.x = s.x
+            snap.y = s.y
+            snap.z = s.z
+            snap.has_pos = true
+            snap.loc = adv_location_at(srv, dim_code, s.x, s.y, s.z)
+            return snap
+        }
+    }
+    let ueid = eid.cast_unsigned()
+    if srv.stage8.mobs.contains(ueid) {
+        if srv.stage8.mobs.kind_of(ueid) is .Some(kind) {
+            let spec = xb_mobs.mob_spec(kind)
+            let dim_code = s8_entity_dim_u8(srv, eid)
+            snap.exists = true
+            snap.entity_type = spec.registry_name.clone()
+            snap.entity_type_id = match srv.synced_registries.entry_index("minecraft:entity_type", spec.registry_name) {
+                .Some(id) => id.to_i64(),
+                .None => -1i64,
+            }
+            if srv.stage8.mobs.pos_of(ueid) is .Some(pos) {
+                snap.x = pos.0
+                snap.y = pos.1
+                snap.z = pos.2
+                snap.has_pos = true
+                snap.loc = adv_location_at(srv, dim_code, pos.0, pos.1, pos.2)
+            }
+            return snap
+        }
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.entity_id == eid && e.alive {
+            let name = s8_extra_registry_name(e.kind)
+            snap.exists = true
+            snap.entity_type = name.clone()
+            snap.entity_type_id = match srv.synced_registries.entry_index("minecraft:entity_type", name) {
+                .Some(id) => id.to_i64(),
+                .None => -1i64,
+            }
+            snap.x = e.x
+            snap.y = e.y
+            snap.z = e.z
+            snap.has_pos = true
+            snap.loc = adv_location_at(srv, e.dim, e.x, e.y, e.z)
+            return snap
+        }
+    }
+    snap
+}
+
+pub fn adv_entity_snap(srv: ServerState, eid: i32) -> xb_advancements.EntitySnap {
+    let snap = adv_entity_brief(srv, eid)
+    if !snap.exists {
+        // A mob that just died is known by the snapshot taken before the last hit.
+        if srv.stage8.adv_victim is .Some((known, victim)) && known == eid {
+            return victim.clone()
+        }
+        return snap
+    }
+    let ueid = eid.cast_unsigned()
+    if srv.stage8.mobs.contains(ueid) {
+        return adv_mob_snap(srv, eid)
+    }
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        return adv_player_snap(srv, cid)
+    }
+    snap
+}
+
+priv fn adv_stack_from_nbt(srv: ServerState, c: xb_nbt.NbtCompound) -> xb_menu.ItemStack {
+    let id_name = c.get_str("id") ?? ""
+    if id_name.is_empty() {
+        return xb_menu.ItemStack.empty()
+    }
+    let .Some(id) = resolve_item_id(srv, id_name) else { return xb_menu.ItemStack.empty() }
+    let count_i = c.get_int("count") ?? 1
+    let count: u8 = if count_i <= 0 {
+        0u8
+    } else if count_i > 64 {
+        64u8
+    } else {
+        count_i.to_u8()
+    }
+    if count == 0u8 {
+        return xb_menu.ItemStack.empty()
+    }
+    let maxs = item_max_stack(srv, id, id_name)
+    let st = xb_menu.ItemStack.new(id, count, maxs)
+    if c.get_compound("components") is .Some(comps) {
+        st.components = xb_nbt.clone_compound(comps)
+        if st.components.get_int("minecraft:damage") is .Some(dmg) {
+            if dmg > 0 {
+                st.damage = if dmg > 32767 { 32767u16 } else { dmg.to_u16() }
+            }
+        }
+    }
+    st
+}
+
+priv fn adv_mob_equipment(srv: ServerState, ueid: u32) -> Vec<xb_advancements.EquipSnap> {
+    let out: Vec<xb_advancements.EquipSnap> = []
+    if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(extra) {
+        if extra.get_compound("equipment") is .Some(eq) {
+            let keys: [str; 7] = ["mainhand", "offhand", "feet", "legs", "chest", "head", "body"]
+            for i in 0..7u64 {
+                let key = keys[i].clone()
+                if eq.get_compound(key) is .Some(ic) {
+                    let st = adv_stack_from_nbt(srv, ic)
+                    if !xb_menu.is_empty(st) {
+                        let nm = item_name_by_id(srv, st.item_id)
+                        out.push(xb_advancements.EquipSnap { slot: key, stack: st, name: nm })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn adv_mob_snap(srv: ServerState, eid: i32) -> xb_advancements.EntitySnap {
+    let snap = xb_advancements.EntitySnap.empty()
+    let ueid = eid.cast_unsigned()
+    let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { return snap }
+    let spec = xb_mobs.mob_spec(kind)
+    let dim_code = s8_entity_dim_u8(srv, eid)
+    snap.exists = true
+    snap.entity_type = spec.registry_name.clone()
+    snap.entity_type_id = match srv.synced_registries.entry_index("minecraft:entity_type", spec.registry_name) {
+        .Some(id) => id.to_i64(),
+        .None => -1i64,
+    }
+    if srv.stage8.mobs.pos_of(ueid) is .Some(pos) {
+        snap.x = pos.0
+        snap.y = pos.1
+        snap.z = pos.2
+        snap.has_pos = true
+        snap.loc = adv_location_at(srv, dim_code, pos.0, pos.1, pos.2)
+        let below = xb_math.BlockPos.new(adv_floor_i32(pos.0), adv_floor_i32(pos.1) - 1, adv_floor_i32(pos.2))
+        snap.stepping_on = adv_location_at(srv, dim_code, pos.0, below.y.to_f64(), pos.2)
+    }
+    if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        let hot = srv.stage8.mobs.hot.view_of()
+        snap.flags.push(("is_on_ground", hot.on_ground[row]))
+        snap.flags.push(("is_baby", hot.age_ticks[row] < 0))
+        let target_id = hot.target_entity_id[row]
+        if target_id > 0u32 && target_id.cast_signed() != eid {
+            let t = adv_entity_brief(srv, target_id.cast_signed())
+            if t.exists {
+                snap.targeted.push(move t)
+            }
+        }
+    }
+    if srv.stage8.mobs.fire_ticks.lookup(ueid) is .Some(ticks) {
+        snap.flags.push(("is_on_fire", ticks > 0))
+    }
+    if srv.stage8.mob_effects.get_view(ueid) is .Some(set) {
+        snap.effects = adv_effects_vec(set)
+    }
+    snap.equipment = adv_mob_equipment(srv, ueid)
+    snap.nbt = xb_nbt.NbtCompound.new()
+    if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(extra) {
+        snap.nbt = xb_nbt.clone_compound(extra)
+        snap.has_nbt = true
+    }
+    snap
+}
+
+// ---------------------------------------------------------------------------
+// Damage source snapshots
+// ---------------------------------------------------------------------------
+
+priv fn adv_damage_type_name(kind: xb_combat.DamageKind) -> str {
+    match kind {
+        .PlayerAttack => "minecraft:player_attack",
+        .Spear => "minecraft:spear",
+        .Arrow => "minecraft:arrow",
+        .Trident => "minecraft:trident",
+        .Magic => "minecraft:magic",
+        .Fall => "minecraft:fall",
+        .Fire => "minecraft:in_fire",
+        .OnFire => "minecraft:on_fire",
+        .Lava => "minecraft:lava",
+        .Void => "minecraft:out_of_world",
+        .Starve => "minecraft:starve",
+        .Wither => "minecraft:wither",
+        .Poison => "minecraft:magic",
+        .Kinetic => "minecraft:fly_into_wall",
+        .Explosion => "minecraft:explosion",
+        .EnderPearl => "minecraft:fall",
+        .Generic => "minecraft:generic",
+        .Freeze => "minecraft:freeze",
+    }
+}
+
+pub fn adv_damage_snap(
+    srv: ServerState,
+    kind: xb_combat.DamageKind,
+    direct_eid: i32,
+    cause_eid: i32,
+) -> xb_advancements.DamageSourceSnap {
+    let snap = xb_advancements.DamageSourceSnap.empty()
+    let name = adv_damage_type_name(kind)
+    snap.damage_type = name.clone()
+    snap.damage_type_id = match srv.synced_registries.entry_index("minecraft:damage_type", name) {
+        .Some(id) => id.cast_signed().to_i64(),
+        .None => -1i64,
+    }
+    snap.is_direct = direct_eid == cause_eid || direct_eid < 0
+    if direct_eid >= 0 {
+        snap.direct_entity = adv_entity_snap(srv, direct_eid)
+        snap.has_direct = snap.direct_entity.exists
+    }
+    if cause_eid >= 0 {
+        snap.source_entity = adv_entity_snap(srv, cause_eid)
+        snap.has_source = snap.source_entity.exists
+    }
+    snap
+}
+
+// ---------------------------------------------------------------------------
+// Per-player index and dispatch
+// ---------------------------------------------------------------------------
+
+priv fn adv_player_key(srv: ServerState, conn_raw: u64) -> Option<str> {
+    match srv.sessions.get_view(conn_raw) {
+        .Some(s) => .Some(s.uuid.to_dashed_str()),
+        .None => .None,
+    }
+}
+
+pub fn adv_ensure_index(mut srv: ServerState, key: str) {
+    if srv.stage7.adv_index.contains(key) {
+        return
+    }
+    if !srv.stage7.adv_progress.contains(key) {
+        srv.stage7.adv_progress.insert(key.clone(), xb_rules.PlayerProgress.new())
+    }
+    let index = xb_advancements.PlayerIndex.new()
+    {
+        let progress_view = srv.stage7.adv_progress.get_view(key)
+        let count = srv.stage7.adv_catalog.criteria.len()
+        for ci in 0..count {
+            let def = srv.stage7.adv_catalog.criteria[ci]
+            let kind = def.cond.kind
+            if !kind.is_listened() {
+                continue
+            }
+            let skip = false
+            if progress_view is .Some(pv) {
+                if pv.is_completed(def.advancement_id) {
+                    skip = true
+                } else if pv.criteria_done.get_view(def.advancement_id) is .Some(set) {
+                    if set.contains(def.name) {
+                        skip = true
+                    }
+                }
+            }
+            if !skip {
+                index.add(ci.to_u32(), kind)
+            }
+        }
+    }
+    srv.stage7.adv_index.insert(key.clone(), move index)
+}
+
+priv fn adv_listens(srv: ServerState, key: str, kind: xb_advancements.TriggerKind) -> bool {
+    let .Some(index) = srv.stage7.adv_index.get_view(key) else { return false }
+    index.listens(kind)
+}
+
+priv fn adv_collect_block_offsets(
+    srv: ServerState,
+    key: str,
+    kind: xb_advancements.TriggerKind,
+    dim_code: u8,
+    base: xb_math.BlockPos,
+) -> xb_advancements.LocOffsets {
+    let out = xb_advancements.LocOffsets.empty()
+    let .Some(index) = srv.stage7.adv_index.get_view(key) else { return out }
+    let ki = kind.index()
+    if ki >= index.by_kind.len() {
+        return out
+    }
+    let list = index.by_kind[ki]
+    let offs: Vec<(i32, i32, i32)> = []
+    for i in 0..list.len() {
+        let ci = list[i]
+        if ci.to_u64() < srv.stage7.adv_catalog.criteria.len() {
+            let def = srv.stage7.adv_catalog.criteria[ci.to_u64()]
+            xb_advancements.collect_condition_offsets(def.cond.location.view_of(), mut offs)
+        }
+    }
+    for i in 0..offs.len() {
+        let (dx, dy, dz) = offs[i]
+        let p = base.offset(dx, dy, dz)
+        let at = adv_location_at(srv, dim_code, p.x.to_f64() + 0.5, p.y.to_f64() + 0.5, p.z.to_f64() + 0.5)
+        out.entries.push((dx, dy, dz, move at))
+    }
+    out
+}
+
+priv fn adv_scan(
+    srv: ServerState,
+    key: str,
+    move ev_in: xb_advancements.AdvEvent,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+) -> Vec<AdvHit> {
+    let hits: Vec<AdvHit> = []
+    let .Some(index) = srv.stage7.adv_index.get_view(key) else { return hits }
+    let ki = ev_in.kind.index()
+    if ki >= index.by_kind.len() {
+        return hits
+    }
+    let items: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let tags: Option<view xb_data.TagRegistry> = match srv.tags {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let progress_view = srv.stage7.adv_progress.get_view(key)
+    let list = index.by_kind[ki]
+    for i in 0..list.len() {
+        let ci = list[i]
+        if ci.to_u64() >= srv.stage7.adv_catalog.criteria.len() {
+            continue
+        }
+        let def = srv.stage7.adv_catalog.criteria[ci.to_u64()]
+        let mut_skip = false
+        if progress_view is .Some(pv) {
+            if pv.is_completed(def.advancement_id) {
+                mut_skip = true
+            } else if pv.criteria_done.get_view(def.advancement_id) is .Some(set) {
+                if set.contains(def.name) {
+                    mut_skip = true
+                }
+            }
+        }
+        if mut_skip {
+            continue
+        }
+        if xb_advancements.trigger_matches_event(def.cond, ev_in, ox, oy, oz, items, tags) {
+            hits.push(AdvHit {
+                idx: ci,
+                advancement_id: def.advancement_id.clone(),
+                criterion: def.name.clone(),
+            })
+        }
+    }
+    hits
+}
+
+/// Dispatches one live game event for a session already stored in `srv.sessions`.
+pub fn adv_dispatch_event(
+    mut srv: ServerState,
+    conn_raw: u64,
+    move ev_in: xb_advancements.AdvEvent,
+) needs { xb_net.NetTransport } {
+    let .Some(key) = adv_player_key(srv, conn_raw) else { return }
+    let conn_id = match srv.sessions.get_view(conn_raw) {
+        .Some(ps) => ps.conn_id,
+        .None => return,
+    }
+    let ox: f64 = 0.0
+    let oy: f64 = 0.0
+    let oz: f64 = 0.0
+    if srv.sessions.get_view(conn_raw) is .Some(ps) {
+        ox = ps.x
+        oy = ps.y
+        oz = ps.z
+    }
+    adv_ensure_index(mut srv, key)
+    if !adv_listens(srv, key, ev_in.kind) {
+        return
+    }
+    let ev = move ev_in
+    ev.player = adv_player_snap(srv, conn_raw)
+    let pname = if srv.sessions.get_view(conn_raw) is .Some(ps) { ps.name.clone() } else { "" }
+    adv_process_event(mut srv, conn_raw, key, conn_id, move ev, ox, oy, oz, pname)
+}
+
+/// Dispatches one live game event from a handler that owns the session out of
+/// `srv.sessions` (use-on-block, consume completion, crafting handlers).
+pub fn adv_dispatch_session(
+    mut srv: ServerState,
+    s: Session,
+    move ev_in: xb_advancements.AdvEvent,
+) needs { xb_net.NetTransport } {
+    let conn_raw = s.conn_id.raw
+    let conn_id = s.conn_id
+    let key = s.uuid.to_dashed_str()
+    let dim_code = adv_player_dim_code(srv, conn_raw)
+    adv_ensure_index(mut srv, key)
+    if !adv_listens(srv, key, ev_in.kind) {
+        return
+    }
+    let ox = s.x
+    let oy = s.y
+    let oz = s.z
+    let ev = move ev_in
+    ev.player = adv_player_snap_from_session(srv, s, dim_code)
+    adv_process_event(mut srv, conn_raw, key, conn_id, move ev, ox, oy, oz, s.name.clone())
+}
+
+priv fn adv_process_event(
+    mut srv: ServerState,
+    conn_raw: u64,
+    key: str,
+    conn_id: xb_net.ConnId,
+    move ev_in: xb_advancements.AdvEvent,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    player_name: str,
+) needs { xb_net.NetTransport } {
+    let kind = ev_in.kind
+    let ev = move ev_in
+    if kind == xb_advancements.TriggerKind.PlacedBlock
+        || kind == xb_advancements.TriggerKind.ItemUsedOnBlock
+        || kind == xb_advancements.TriggerKind.AllayDropItemOnBlock
+        || kind == xb_advancements.TriggerKind.DefaultBlockUse
+        || kind == xb_advancements.TriggerKind.AnyBlockUse {
+        if ev.block_offsets.entries.is_empty() {
+            let dim_code = adv_player_dim_code(srv, conn_raw)
+            let base = xb_math.BlockPos.new(
+                adv_floor_i32(ev.block_loc.x),
+                adv_floor_i32(ev.block_loc.y),
+                adv_floor_i32(ev.block_loc.z),
+            )
+            ev.block_offsets = adv_collect_block_offsets(srv, key, kind, dim_code, base)
+        }
+    }
+    let hits = adv_scan(srv, key, move ev, ox, oy, oz)
+    adv_apply_hits(mut srv, conn_raw, key, conn_id, move hits, player_name)
+}
+
+// ---------------------------------------------------------------------------
+// Applying matches, rewards, announcements, packets
+// ---------------------------------------------------------------------------
+
+priv fn adv_apply_hits(
+    mut srv: ServerState,
+    conn_raw: u64,
+    key: str,
+    conn_id: xb_net.ConnId,
+    move hits: Vec<AdvHit>,
+    player_name: str,
+) needs { xb_net.NetTransport } {
+    if hits.is_empty() {
+        return
+    }
+    let progress = match srv.stage7.adv_progress.remove(key.clone()) {
+        .Some(p) => move p,
+        .None => xb_rules.PlayerProgress.new(),
+    }
+    let completed: Vec<str> = []
+    let changed_ids: Vec<str> = []
+    let changed_set: Set<str> = Set.new()
+    for i in 0..hits.len() {
+        let h = hits[i]
+        let adv_id = h.advancement_id.clone()
+        let crit = h.criterion.clone()
+        let already = false
+        if progress.criteria_done.get_view(adv_id) is .Some(set) {
+            if set.contains(crit) {
+                already = true
+            }
+        }
+        if already {
+            continue
+        }
+        let now_ms = srv.unix_millis
+        let newly = progress.grant_criterion_at(srv.stage7.advancements, adv_id, crit, now_ms)
+        if newly {
+            completed.push(adv_id.clone())
+        }
+        if !changed_set.contains(adv_id) {
+            let _ = changed_set.insert(adv_id.clone())
+            changed_ids.push(adv_id.clone())
+        }
+    }
+    srv.stage7.adv_progress.insert(key.clone(), move progress)
+
+    // Update the player's listener index: drop granted criteria, and drop every
+    // remaining criterion of a completed advancement.
+    if srv.stage7.adv_index.remove(key.clone()) is .Some(idx) {
+        for i in 0..hits.len() {
+            let h = hits[i]
+            if h.idx != std.u32.MAX && h.idx.to_u64() < srv.stage7.adv_catalog.criteria.len() {
+                let def = srv.stage7.adv_catalog.criteria[h.idx.to_u64()]
+                let _ = idx.remove(h.idx, def.cond.kind)
+            }
+        }
+        for ci in 0..completed.len() {
+            let adv_id = completed[ci]
+            let count = srv.stage7.adv_catalog.criteria.len()
+            for k in 0..count {
+                let def = srv.stage7.adv_catalog.criteria[k]
+                if def.advancement_id == adv_id {
+                    let _ = idx.remove(k.to_u32(), def.cond.kind)
+                }
+            }
+        }
+        srv.stage7.adv_index.insert(key.clone(), move idx)
+    }
+
+    if completed.is_empty() && changed_ids.is_empty() {
+        return
+    }
+
+    for i in 0..changed_ids.len() {
+        adv_sync_mark(mut srv, key, changed_ids[i])
+    }
+    for ci in 0..completed.len() {
+        let adv_id = completed[ci]
+        let has_meta = false
+        let m_xp: i32 = 0
+        let m_recipes: Vec<str> = []
+        let m_loot: Vec<str> = []
+        let m_announce = false
+        if srv.stage7.adv_meta.get_view(adv_id) is .Some(meta) {
+            has_meta = true
+            m_xp = meta.rewards_xp
+            m_announce = meta.announce_to_chat && meta.has_display
+            for ri in 0..meta.rewards_recipes.len() {
+                m_recipes.push(meta.rewards_recipes[ri].clone())
+            }
+            for li in 0..meta.rewards_loot.len() {
+                m_loot.push(meta.rewards_loot[li].clone())
+            }
+        }
+        if !has_meta {
+            continue
+        }
+        if m_xp > 0i32 {
+            if srv.sessions.remove(conn_raw) is .Some(ps) {
+                s8_give_xp_to_session(mut srv, mut ps, m_xp)
+                srv.sessions.insert(conn_raw, move ps)
+            }
+        }
+        if !m_recipes.is_empty() {
+            let _ = conn_id
+            unlock_recipes_impl(mut srv, key, conn_raw, m_recipes.view_of())
+        }
+        if !m_loot.is_empty() {
+            let px: f64 = 0.0
+            let py: f64 = 0.0
+            let pz: f64 = 0.0
+            if srv.sessions.get_view(conn_raw) is .Some(ps) {
+                px = ps.x
+                py = ps.y
+                pz = ps.z
+            }
+            for li in 0..m_loot.len() {
+                let drops: Vec<xb_menu.ItemStack> = []
+                let items_opt: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+                    .Some(reg) => .Some(reg),
+                    .None => .None,
+                }
+                xb_loot.roll_loot(
+                    srv.stage7.loot_reg,
+                    m_loot[li],
+                    xb_loot.LootContext.default(),
+                    items_opt,
+                    mut srv.stage8.loot_rng,
+                    mut drops,
+                )
+                for di in 0..drops.len() {
+                    let st = xb_menu.clone_stack(drops[di])
+                    if !xb_menu.is_empty(st) {
+                        let _ = spawn_ground_item(
+                            mut srv,
+                            px,
+                            py + 0.5,
+                            pz,
+                            0.0,
+                            0.1,
+                            0.0,
+                            move st,
+                            ADV_LOOT_PICKUP_DELAY,
+                        )
+                    }
+                }
+            }
+        }
+        if m_announce && srv.stage7.gamerules.show_advancement_messages {
+            adv_announce(mut srv, conn_raw, adv_id, player_name, key)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recipe unlocks
+// ---------------------------------------------------------------------------
+
+priv fn adv_recipe_display_id(srv: ServerState, recipe_id: str) -> Option<i32> {
+    let norm = xb_advancements.norm_id(recipe_id)
+    let shaped_count = srv.recipes.shaped.len()
+    for i in 0..shaped_count {
+        if srv.recipes.shaped[i].id == norm {
+            return .Some(i.to_i32())
+        }
+    }
+    for i in 0..srv.recipes.shapeless.len() {
+        if srv.recipes.shapeless[i].id == norm {
+            return .Some((shaped_count + i).to_i32())
+        }
+    }
+    .None
+}
+
+/// Unlocks recipe book entries for one player and sends the add packet through
+/// the unified recipe-book state (`menu_recipe_book.blood`).
+pub fn unlock_recipes(
+    mut srv: ServerState,
+    conn: u64,
+    ids: [str],
+) needs { xb_net.NetTransport } {
+    if ids.is_empty() {
+        return
+    }
+    if srv.sessions.contains(conn) {
+        let _ = menu_unlock_recipes_conn(mut srv, conn, ids, true)
+        return
+    }
+    let .Some(key) = adv_player_key(srv, conn) else { return }
+    unlock_recipes_impl(mut srv, key, conn, ids)
+}
+
+/// Updates the advancement progress recipe set; the recipe-book state is
+/// reconciled by `menu_recipe_book_check_inventory`/`menu_recipe_book_after_click`
+/// (or directly by `menu_unlock_recipes_conn` when the session is in the map).
+priv fn unlock_recipes_impl(
+    mut srv: ServerState,
+    key: str,
+    conn_raw: u64,
+    ids: [str],
+) {
+    if ids.is_empty() {
+        return
+    }
+    let _ = conn_raw
+    let progress = match srv.stage7.adv_progress.remove(key.clone()) {
+        .Some(p) => move p,
+        .None => xb_rules.PlayerProgress.new(),
+    }
+    for i in 0..ids.len() {
+        let rid = xb_advancements.norm_id(ids[i])
+        let _ = progress.unlock_recipe(rid)
+    }
+    srv.stage7.adv_progress.insert(key.clone(), move progress)
+}
+
+// ---------------------------------------------------------------------------
+// Location offsets for a placed / used block event
+// ---------------------------------------------------------------------------
+
+pub fn adv_on_inventory_changed(mut srv: ServerState, conn_raw: u64, changed_slot: i64) needs { xb_net.NetTransport } {
+    let .Some(key) = adv_player_key(srv, conn_raw) else { return }
+    adv_ensure_index(mut srv, key)
+    let kind = xb_advancements.TriggerKind.InventoryChanged
+    if !adv_listens(srv, key, kind) {
+        return
+    }
+    let ev = xb_advancements.AdvEvent.new(kind)
+    let ox: f64 = 0.0
+    let oy: f64 = 0.0
+    let oz: f64 = 0.0
+    if srv.sessions.get_view(conn_raw) is .Some(ps) {
+        ox = ps.x
+        oy = ps.y
+        oz = ps.z
+        let n = ps.inventory.slots.len()
+        for i in 0..n {
+            ev.inventory.push(xb_menu.clone_stack(ps.inventory.slots[i]))
+        }
+        let full: i32 = 0
+        for i in 0..n {
+            let st = ps.inventory.slots[i]
+            if !xb_menu.is_empty(st) {
+                let cap = if st.max_stack == 0u8 { 1u8 } else { st.max_stack }
+                if st.count >= cap {
+                    full += 1
+                }
+            }
+        }
+        ev.inventory_full = full
+    }
+    ev.changed_index = changed_slot
+    ev.player = adv_player_snap(srv, conn_raw)
+    let conn_id = match srv.sessions.get_view(conn_raw) {
+        .Some(ps) => ps.conn_id,
+        .None => return,
+    }
+    let hits = adv_scan(srv, key, move ev, ox, oy, oz)
+    adv_apply_hits(mut srv, conn_raw, key, conn_id, move hits, "")
+}
+
+pub fn adv_on_consume_item(mut srv: ServerState, conn_raw: u64, stack: xb_menu.ItemStack) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.ConsumeItem)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_recipe_unlocked(mut srv: ServerState, conn_raw: u64, recipe: str) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.RecipeUnlocked)
+    ev.recipe = recipe.clone()
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_recipe_crafted(
+    mut srv: ServerState,
+    conn_raw: u64,
+    recipe: str,
+    ingredients: [xb_menu.ItemStack],
+    crafter: bool,
+) needs { xb_net.NetTransport } {
+    let kind = if crafter {
+        xb_advancements.TriggerKind.CrafterRecipeCrafted
+    } else {
+        xb_advancements.TriggerKind.RecipeCrafted
+    }
+    let ev = xb_advancements.AdvEvent.new(kind)
+    ev.recipe = recipe.clone()
+    for i in 0..ingredients.len() {
+        ev.stacks.push(xb_menu.clone_stack(ingredients[i]))
+    }
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_changed_dimension(
+    mut srv: ServerState,
+    conn_raw: u64,
+    from_name: str,
+    to_name: str,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.ChangedDimension)
+    ev.from_dim = from_name.clone()
+    ev.to_dim = to_name.clone()
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_placed_block(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pos: xb_math.BlockPos,
+    stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.PlacedBlock)
+    let dim_code = adv_player_dim_code(srv, conn_raw)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    ev.tool_stack = xb_menu.clone_stack(stack)
+    ev.has_tool = true
+    ev.tool_name = item_name_by_id(srv, stack.item_id)
+    ev.block_loc = adv_location_at(srv, dim_code, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5)
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_item_used_on_block(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pos: xb_math.BlockPos,
+    stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.ItemUsedOnBlock)
+    let dim_code = adv_player_dim_code(srv, conn_raw)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    ev.tool_stack = xb_menu.clone_stack(stack)
+    ev.has_tool = true
+    ev.tool_name = item_name_by_id(srv, stack.item_id)
+    ev.block_loc = adv_location_at(srv, dim_code, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5)
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_block_use(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pos: xb_math.BlockPos,
+    stack: xb_menu.ItemStack,
+    has_tool: bool,
+    default_use: bool,
+) needs { xb_net.NetTransport } {
+    let kind = if default_use {
+        xb_advancements.TriggerKind.DefaultBlockUse
+    } else {
+        xb_advancements.TriggerKind.AnyBlockUse
+    }
+    let ev = xb_advancements.AdvEvent.new(kind)
+    let dim_code = adv_player_dim_code(srv, conn_raw)
+    if has_tool {
+        ev.tool_stack = xb_menu.clone_stack(stack)
+        ev.has_tool = true
+        ev.tool_name = item_name_by_id(srv, stack.item_id)
+    }
+    ev.block_loc = adv_location_at(srv, dim_code, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5)
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_player_hurt_entity(
+    mut srv: ServerState,
+    conn_raw: u64,
+    victim_eid: i32,
+    kind: xb_combat.DamageKind,
+    dealt: f32,
+    actual: f32,
+    blocked: bool,
+    direct_eid: i32,
+    cause_eid: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.PlayerHurtEntity)
+    ev.entity = adv_entity_snap(srv, victim_eid)
+    ev.has_entity = ev.entity.exists
+    ev.damage = adv_damage_snap(srv, kind, direct_eid, cause_eid)
+    ev.dealt = dealt.to_f64()
+    ev.taken = actual.to_f64()
+    ev.blocked = blocked
+    let pname = if srv.sessions.get_view(conn_raw) is .Some(ps) { ps.name.clone() } else { "" }
+    if !pname.is_empty() && !blocked {
+        let d_i = (dealt * 10.0f32 + 0.5f32).floor().to_i32()
+        if d_i > 0 {
+            award_custom_holder_amount(mut srv, pname.clone(), "minecraft:damage_dealt", d_i)
+        }
+        let r_i = ((dealt - actual) * 10.0f32 + 0.5f32).floor().to_i32()
+        if r_i > 0 {
+            award_custom_holder_amount(mut srv, pname, "minecraft:damage_dealt_resisted", r_i)
+        }
+    }
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_entity_hurt_player(
+    mut srv: ServerState,
+    conn_raw: u64,
+    player_eid: i32,
+    kind: xb_combat.DamageKind,
+    dealt: f32,
+    actual: f32,
+    blocked: bool,
+    direct_eid: i32,
+    cause_eid: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.EntityHurtPlayer)
+    if cause_eid >= 0 {
+        ev.entity = adv_entity_snap(srv, cause_eid)
+        ev.has_entity = ev.entity.exists
+    } else if direct_eid >= 0 {
+        ev.entity = adv_entity_snap(srv, direct_eid)
+        ev.has_entity = ev.entity.exists
+    }
+    let _ = player_eid
+    ev.damage = adv_damage_snap(srv, kind, direct_eid, cause_eid)
+    ev.dealt = dealt.to_f64()
+    ev.taken = actual.to_f64()
+    ev.blocked = blocked
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_player_killed_entity(
+    mut srv: ServerState,
+    conn_raw: u64,
+    victim_eid: i32,
+    kind: xb_combat.DamageKind,
+    direct_eid: i32,
+    cause_eid: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.PlayerKilledEntity)
+    ev.entity = adv_entity_snap(srv, victim_eid)
+    ev.has_entity = ev.entity.exists
+    ev.damage = adv_damage_snap(srv, kind, direct_eid, cause_eid)
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_kill_mob_near_sculk_catalyst(
+    mut srv: ServerState,
+    conn_raw: u64,
+    victim_eid: i32,
+    kind: xb_combat.DamageKind,
+    direct_eid: i32,
+    cause_eid: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.KillMobNearSculkCatalyst)
+    ev.entity = adv_entity_snap(srv, victim_eid)
+    ev.has_entity = ev.entity.exists
+    ev.damage = adv_damage_snap(srv, kind, direct_eid, cause_eid)
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_killed_by_arrow(
+    mut srv: ServerState,
+    conn_raw: u64,
+    victim_eid: i32,
+    unique_types: i32,
+    has_weapon: bool,
+    weapon_stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.KilledByArrow)
+    let victim = adv_entity_snap(srv, victim_eid)
+    if victim.exists {
+        ev.entities.push(move victim)
+    }
+    ev.unique_types = unique_types
+    if has_weapon {
+        ev.stack2 = xb_menu.clone_stack(weapon_stack)
+        ev.has_stack2 = true
+    }
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_killed_by_arrow_bundle(
+    mut srv: ServerState,
+    conn_raw: u64,
+    move victims: Vec<xb_advancements.EntitySnap>,
+    has_weapon: bool,
+    weapon_stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    if victims.is_empty() {
+        return
+    }
+    let uniq: Vec<str> = []
+    for i in 0..victims.len() {
+        let t = victims[i].entity_type.clone()
+        if t.is_empty() {
+            continue
+        }
+        let seen = false
+        for j in 0..uniq.len() {
+            if uniq[j] == t {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            uniq.push(t.clone())
+        }
+    }
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.KilledByArrow)
+    ev.entities = move victims
+    ev.unique_types = uniq.len().to_i32()
+    if has_weapon {
+        ev.stack2 = xb_menu.clone_stack(weapon_stack)
+        ev.has_stack2 = true
+    }
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_used_totem(mut srv: ServerState, conn_raw: u64, stack: xb_menu.ItemStack) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.UsedTotem)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_filled_bucket(mut srv: ServerState, conn_raw: u64, stack: xb_menu.ItemStack) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.FilledBucket)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_using_item(mut srv: ServerState, conn_raw: u64, stack: xb_menu.ItemStack) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.UsingItem)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_enchanted_item(
+    mut srv: ServerState,
+    conn_raw: u64,
+    stack: xb_menu.ItemStack,
+    levels: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.EnchantedItem)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    ev.levels = levels
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_brewed_potion(
+    mut srv: ServerState,
+    conn_raw: u64,
+    potion_name: str,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.BrewedPotion)
+    ev.potion_name = potion_name.clone()
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_construct_beacon(mut srv: ServerState, conn_raw: u64, levels: i32) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.ConstructBeacon)
+    ev.levels = levels
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_slept_in_bed(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.SleptInBed)
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_started_riding(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.StartedRiding)
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_tamed_animal(mut srv: ServerState, conn_raw: u64, entity_eid: i32) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.TameAnimal)
+    ev.entity = adv_entity_snap(srv, entity_eid)
+    ev.has_entity = ev.entity.exists
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_summoned_entity(mut srv: ServerState, conn_raw: u64, entity_eid: i32) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.SummonedEntity)
+    ev.entity = adv_entity_snap(srv, entity_eid)
+    ev.has_entity = ev.entity.exists
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_bred_animals(
+    mut srv: ServerState,
+    conn_raw: u64,
+    parent_a: i32,
+    parent_b: i32,
+    has_child: bool,
+    child_eid: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.BredAnimals)
+    ev.entity = adv_entity_snap(srv, parent_a)
+    ev.has_entity = ev.entity.exists
+    ev.entity2 = adv_entity_snap(srv, parent_b)
+    ev.has_entity2 = ev.entity2.exists
+    if has_child {
+        ev.child = adv_entity_snap(srv, child_eid)
+        ev.has_child_entity = ev.child.exists
+    }
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_villager_trade(
+    mut srv: ServerState,
+    conn_raw: u64,
+    villager_eid: i32,
+    result_stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.VillagerTrade)
+    ev.entity = adv_entity_snap(srv, villager_eid)
+    ev.has_entity = ev.entity.exists
+    ev.stack = xb_menu.clone_stack(result_stack)
+    ev.has_stack = true
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_effects_changed(
+    mut srv: ServerState,
+    conn_raw: u64,
+    source_eid: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.EffectsChanged)
+    if srv.sessions.get_view(conn_raw) is .Some(ps) {
+        ev.active_effects = adv_effects_vec(ps.vitals.effects)
+    }
+    if source_eid >= 0 {
+        ev.entity2 = adv_entity_snap(srv, source_eid)
+        ev.has_entity2 = ev.entity2.exists
+    }
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_player_interacted_entity(
+    mut srv: ServerState,
+    conn_raw: u64,
+    entity_eid: i32,
+    stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.PlayerInteractedWithEntity)
+    ev.entity = adv_entity_snap(srv, entity_eid)
+    ev.has_entity = ev.entity.exists
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_target_hit(
+    mut srv: ServerState,
+    conn_raw: u64,
+    projectile_eid: i32,
+    signal: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.TargetHit)
+    ev.entity = adv_entity_snap(srv, projectile_eid)
+    ev.has_entity = ev.entity.exists
+    ev.signal = signal
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_durability_changed(
+    mut srv: ServerState,
+    conn_raw: u64,
+    stack: xb_menu.ItemStack,
+    new_damage: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.ItemDurabilityChanged)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    ev.new_damage = new_damage
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_generated_container_loot(
+    mut srv: ServerState,
+    conn_raw: u64,
+    loot_table: str,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.GeneratesContainerLoot)
+    ev.loot_table = loot_table.clone()
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_used_ender_eye(
+    mut srv: ServerState,
+    conn_raw: u64,
+    sqr_distance: f64,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.UsedEnderEye)
+    ev.sqr_distance = sqr_distance
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_bee_nest_destroyed(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    stack: xb_menu.ItemStack,
+    bees_inside: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.BeeNestDestroyed)
+    let dim_code = adv_player_dim_code(srv, conn_raw)
+    ev.block_loc = adv_location_at(srv, dim_code, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5)
+    ev.block_loc.block_state = old_state
+    let (bname, bid) = adv_block_name_and_id(srv, old_state)
+    ev.block_loc.block_name = bname
+    ev.block_loc.block_id = bid
+    ev.block_loc.block_props = adv_block_props(srv, old_state)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = !xb_menu.is_empty(stack)
+    ev.bees_inside = bees_inside
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_slide_down_block(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pos: xb_math.BlockPos,
+    state: u32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.SlideDownBlock)
+    let dim_code = adv_player_dim_code(srv, conn_raw)
+    ev.block_loc = adv_location_at(srv, dim_code, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5)
+    let (bname, bid) = adv_block_name_and_id(srv, state)
+    ev.block_loc.block_state = state
+    ev.block_loc.block_name = bname
+    ev.block_loc.block_id = bid
+    ev.block_loc.block_props = adv_block_props(srv, state)
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_enter_block(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pos: xb_math.BlockPos,
+    state: u32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.EnterBlock)
+    let dim_code = adv_player_dim_code(srv, conn_raw)
+    ev.block_loc = adv_location_at(srv, dim_code, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5)
+    let (bname, bid) = adv_block_name_and_id(srv, state)
+    ev.block_loc.block_state = state
+    ev.block_loc.block_name = bname
+    ev.block_loc.block_id = bid
+    ev.block_loc.block_props = adv_block_props(srv, state)
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_fall_distance(
+    mut srv: ServerState,
+    conn_raw: u64,
+    start_x: f64,
+    start_y: f64,
+    start_z: f64,
+    kind: xb_advancements.TriggerKind,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(kind)
+    ev.start_x = start_x
+    ev.start_y = start_y
+    ev.start_z = start_z
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_fishing_hooked(
+    mut srv: ServerState,
+    conn_raw: u64,
+    has_rod: bool,
+    rod_stack: xb_menu.ItemStack,
+    hooked_eid: i32,
+    has_hooked_item: bool,
+    hooked_item: xb_menu.ItemStack,
+    loot: [xb_menu.ItemStack],
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.FishingRodHooked)
+    if has_rod {
+        ev.stack2 = xb_menu.clone_stack(rod_stack)
+        ev.has_stack2 = true
+    }
+    if hooked_eid >= 0 {
+        ev.entity = adv_entity_snap(srv, hooked_eid)
+        ev.has_entity = ev.entity.exists
+    }
+    if has_hooked_item {
+        ev.stack = xb_menu.clone_stack(hooked_item)
+        ev.has_stack = true
+    }
+    for i in 0..loot.len() {
+        ev.stacks.push(xb_menu.clone_stack(loot[i]))
+    }
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_picked_up_item(
+    mut srv: ServerState,
+    conn_raw: u64,
+    stack: xb_menu.ItemStack,
+    has_picker: bool,
+    picker_eid: i32,
+    by_player: bool,
+) needs { xb_net.NetTransport } {
+    let kind = if by_player {
+        xb_advancements.TriggerKind.ThrownItemPickedUpByPlayer
+    } else {
+        xb_advancements.TriggerKind.ThrownItemPickedUpByEntity
+    }
+    let ev = xb_advancements.AdvEvent.new(kind)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = !xb_menu.is_empty(stack)
+    if has_picker {
+        ev.entity = adv_entity_snap(srv, picker_eid)
+        ev.has_entity = ev.entity.exists
+    }
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_cured_zombie_villager(
+    mut srv: ServerState,
+    conn_raw: u64,
+    zombie_eid: i32,
+    villager_eid: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.CuredZombieVillager)
+    ev.entity = adv_entity_snap(srv, zombie_eid)
+    ev.has_entity = ev.entity.exists
+    ev.entity2 = adv_entity_snap(srv, villager_eid)
+    ev.has_entity2 = ev.entity2.exists
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_lightning_strike(
+    mut srv: ServerState,
+    conn_raw: u64,
+    lightning_eid: i32,
+    bystanders: [i32],
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.LightningStrike)
+    ev.entity = adv_entity_snap(srv, lightning_eid)
+    ev.has_entity = ev.entity.exists
+    for i in 0..bystanders.len() {
+        let b = adv_entity_snap(srv, bystanders[i])
+        if b.exists {
+            ev.entities.push(move b)
+        }
+    }
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_channeled_lightning(
+    mut srv: ServerState,
+    conn_raw: u64,
+    victim_eids: [i32],
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.ChanneledLightning)
+    for i in 0..victim_eids.len() {
+        let v = adv_entity_snap(srv, victim_eids[i])
+        if v.exists {
+            ev.entities.push(move v)
+        }
+    }
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_player_only(mut srv: ServerState, conn_raw: u64, kind: xb_advancements.TriggerKind) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(kind)
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_levitation(
+    mut srv: ServerState,
+    conn_raw: u64,
+    start_x: f64,
+    start_y: f64,
+    start_z: f64,
+    duration: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.Levitation)
+    ev.start_x = start_x
+    ev.start_y = start_y
+    ev.start_z = start_z
+    ev.duration = duration
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+// ---------------------------------------------------------------------------
+// Per-tick hooks: tick, location, using_item, levitation presence checks
+// ---------------------------------------------------------------------------
+
+/// Called once per server tick after player sessions are ticked. Every trigger
+/// here first checks the listener index so idle players allocate nothing.
+pub fn adv_tick_players(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let conns: Vec<u64> = Vec.with_capacity(srv.play_conns.len())
+    {
+        let items = srv.play_conns.items_view()
+        for i in 0..items.len() {
+            conns.push(items[i])
+        }
+    }
+    let tick_kind = xb_advancements.TriggerKind.Tick
+    let loc_kind = xb_advancements.TriggerKind.Location
+    let using_kind = xb_advancements.TriggerKind.UsingItem
+    let lev_kind = xb_advancements.TriggerKind.Levitation
+    let every_20 = srv.tick % 20u64 == 0u64
+    for ci in 0..conns.len() {
+        let cid = conns[ci]
+        let .Some(key) = adv_player_key(srv, cid) else { continue }
+        if !srv.stage7.adv_index.contains(key) {
+            adv_ensure_index(mut srv, key)
+        }
+        if adv_listens(srv, key, tick_kind) {
+            let ev = xb_advancements.AdvEvent.new(tick_kind)
+            adv_dispatch_event(mut srv, cid, move ev)
+        }
+        if every_20 && adv_listens(srv, key, loc_kind) {
+            let ev = xb_advancements.AdvEvent.new(loc_kind)
+            adv_dispatch_event(mut srv, cid, move ev)
+        }
+        if adv_listens(srv, key, using_kind) {
+            let using = match srv.sessions.get_view(cid) {
+                .Some(ps) => ps.is_using_item,
+                .None => false,
+            }
+            if using {
+                if srv.sessions.get_view(cid) is .Some(ps) {
+                    let slot = if ps.use_item_hand == 1 {
+                        xb_menu.SLOT_OFFHAND
+                    } else {
+                        xb_menu.selected_slot_index(ps.inventory)
+                    }
+                    if slot < ps.inventory.slots.len() {
+                        let st = xb_menu.clone_stack(ps.inventory.slots[slot])
+                        if !xb_menu.is_empty(st) {
+                            let ev = xb_advancements.AdvEvent.new(using_kind)
+                            ev.stack = move st
+                            ev.has_stack = true
+                            adv_dispatch_event(mut srv, cid, move ev)
+                        }
+                    }
+                }
+            }
+        }
+        if adv_listens(srv, key, lev_kind) {
+            let has_lev = match srv.sessions.get_view(cid) {
+                .Some(ps) => xb_player.has(ps.vitals.effects, .Levitation),
+                .None => false,
+            }
+            if has_lev {
+                if srv.stage7.adv_lev_start.lookup(cid) is .None {
+                    if srv.sessions.get_view(cid) is .Some(ps) {
+                        srv.stage7.adv_lev_start.insert(cid, (ps.x, ps.y, ps.z, srv.tick.to_i32()))
+                    }
+                }
+                if srv.stage7.adv_lev_start.lookup(cid) is .Some(st) {
+                    let dur = srv.tick.to_i32() - st.3
+                    adv_on_levitation(mut srv, cid, st.0, st.1, st.2, dur)
+                }
+            } else {
+                let _ = srv.stage7.adv_lev_start.remove(cid)
+            }
+        }
+        let ride_kind = xb_advancements.TriggerKind.RideEntityInLava
+        if adv_listens(srv, key, ride_kind) {
+            let mut_in_lava = false
+            let mut_riding = false
+            if srv.sessions.get_view(cid) is .Some(ps) {
+                if srv.stage8.rider_vehicle.lookup(ps.entity_id) is .Some(_) {
+                    mut_riding = true
+                    let env = player_env_flags(srv, ps.x, ps.y, ps.z)
+                    mut_in_lava = env.in_lava
+                }
+            }
+            if mut_riding && mut_in_lava {
+                if srv.stage7.adv_lava_ride_start.lookup(cid) is .Some(st) {
+                    adv_on_fall_distance(
+                        mut srv,
+                        cid,
+                        st.0,
+                        st.1,
+                        st.2,
+                        xb_advancements.TriggerKind.RideEntityInLava,
+                    )
+                } else if srv.sessions.get_view(cid) is .Some(ps) {
+                    srv.stage7.adv_lava_ride_start.insert(cid, (ps.x, ps.y, ps.z))
+                }
+            } else {
+                let _ = srv.stage7.adv_lava_ride_start.remove(cid)
+            }
+        }
+        let enter_kind = xb_advancements.TriggerKind.EnterBlock
+        let slide_kind = xb_advancements.TriggerKind.SlideDownBlock
+        if adv_listens(srv, key, enter_kind) || adv_listens(srv, key, slide_kind) {
+            let px: i32 = 0
+            let py: i32 = 0
+            let pz: i32 = 0
+            let dim_code = adv_player_dim_code(srv, cid)
+            if srv.sessions.get_view(cid) is .Some(ps) {
+                px = adv_floor_i32(ps.x)
+                py = adv_floor_i32(ps.y + 0.1)
+                pz = adv_floor_i32(ps.z)
+            }
+            let bpos = xb_math.BlockPos.new(px, py, pz)
+            let state = dim_get_block(srv, dim_code, bpos)
+            let prev = srv.stage7.adv_last_inside.lookup(key) ?? 0u32
+            if state != prev {
+                srv.stage7.adv_last_inside.insert(key.clone(), state)
+                if state != 0u32 && adv_listens(srv, key, enter_kind) {
+                    adv_on_enter_block(mut srv, cid, bpos, state)
+                }
+                let bname = adv_block_name_and_id(srv, state).0
+                if state != 0u32 && bname == "minecraft:honey_block" && adv_listens(srv, key, slide_kind) {
+                    adv_on_slide_down_block(mut srv, cid, bpos, state)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// /advancement grant|revoke|test
+// ---------------------------------------------------------------------------
+
+pub fn adv_is_command(raw: str) -> bool {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if body.is_empty() {
+        return false
+    }
+    let root = match s7_find_opt(body, " ") {
+        .Some(sp) => body[0..sp].clone(),
+        .None => body.clone(),
+    }
+    xb_commands.ascii_lower_str(root) == "advancement"
+}
+
+priv fn adv_descendants(srv: ServerState, root_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let keys = srv.stage7.advancements.defs.keys_view()
+    for i in 0..keys.len() {
+        let id = keys[i].clone()
+        if id == root_id {
+            continue
+        }
+        let mut_par = ""
+        if srv.stage7.advancements.get_view(id) is .Some(def) {
+            if def.parent is .Some(p) {
+                mut_par = p.clone()
+            }
+        }
+        // Walk up until root or another root.
+        let cur = mut_par
+        loop {
+            if cur.is_empty() {
+                break
+            }
+            if cur == root_id {
+                out.push(id.clone())
+                break
+            }
+            let next = ""
+            if srv.stage7.advancements.get_view(cur) is .Some(pdef) {
+                if pdef.parent is .Some(p) {
+                    next = p.clone()
+                }
+            }
+            if next == cur {
+                break
+            }
+            cur = next
+        }
+    }
+    out
+}
+
+priv fn adv_ancestors(srv: ServerState, id_in: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = id_in.clone()
+    loop {
+        if srv.stage7.advancements.get_view(cur) is .Some(def) {
+            if def.parent is .Some(p) {
+                let pid = p.clone()
+                out.push(pid.clone())
+                cur = pid
+                continue
+            }
+        }
+        break
+    }
+    out
+}
+
+priv fn adv_expand_ids(srv: ServerState, adv_id: str, mode: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if mode == "everything" {
+        let keys = srv.stage7.advancements.defs.keys_view()
+        for i in 0..keys.len() {
+            out.push(keys[i].clone())
+        }
+        return out
+    }
+    out.push(adv_id.clone())
+    if mode == "from" || mode == "through" {
+        let desc = adv_descendants(srv, adv_id)
+        for i in 0..desc.len() {
+            out.push(desc[i].clone())
+        }
+    }
+    if mode == "until" || mode == "through" {
+        let anc = adv_ancestors(srv, adv_id)
+        for i in 0..anc.len() {
+            out.push(anc[i].clone())
+        }
+    }
+    out
+}
+
+priv fn adv_catalog_index_for(srv: ServerState, adv_id: str, criterion: str) -> Option<u32> {
+    let count = srv.stage7.adv_catalog.criteria.len()
+    for i in 0..count {
+        let def = srv.stage7.adv_catalog.criteria[i]
+        if def.advancement_id == adv_id && def.name == criterion {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn adv_rebuild_index_for(mut srv: ServerState, key: str) {
+    let _ = srv.stage7.adv_index.remove(key.clone())
+    adv_ensure_index(mut srv, key)
+}
+
+priv fn adv_cmd_grant_adv(mut srv: ServerState, conn_raw: u64, adv_id: str, criterion_opt: Option<str>) -> u64 needs { xb_net.NetTransport } {
+    let .Some(key) = adv_player_key(srv, conn_raw) else { return 0u64 }
+    adv_ensure_index(mut srv, key)
+    let hits: Vec<AdvHit> = []
+    let mut_changed = false
+    if criterion_opt is .Some(crit) {
+        let ci = adv_catalog_index_for(srv, adv_id, crit) ?? std.u32.MAX
+        hits.push(AdvHit { idx: ci, advancement_id: adv_id.clone(), criterion: crit.clone() })
+        mut_changed = true
+    } else {
+        if srv.stage7.advancements.get_view(adv_id) is .Some(def) {
+            for c in def.criteria.view_of() {
+                let cn = c.clone()
+                let ci = adv_catalog_index_for(srv, adv_id, cn) ?? std.u32.MAX
+                hits.push(AdvHit { idx: ci, advancement_id: adv_id.clone(), criterion: cn })
+                mut_changed = true
+            }
+        }
+    }
+    if !mut_changed {
+        return 0u64
+    }
+    // Count how many criteria were open before applying.
+    let changed = {
+        let progress_view = srv.stage7.adv_progress.get_view(key)
+        let before_done = 0u64
+        if progress_view is .Some(pv) {
+            for i in 0..hits.len() {
+                if pv.criteria_done.get_view(hits[i].advancement_id) is .Some(set) {
+                    if set.contains(hits[i].criterion) {
+                        before_done += 1u64
+                    }
+                }
+            }
+        }
+        if progress_view is .Some(pv) {
+            if pv.is_completed(adv_id) { 0u64 } else { hits.len() - before_done }
+        } else {
+            hits.len()
+        }
+    }
+    let conn_id = match srv.sessions.get_view(conn_raw) {
+        .Some(ps) => ps.conn_id,
+        .None => return 0u64,
+    }
+    adv_apply_hits(mut srv, conn_raw, key, conn_id, move hits, "")
+    changed
+}
+
+priv fn adv_cmd_revoke_adv(mut srv: ServerState, conn_raw: u64, adv_id: str, criterion_opt: Option<str>) -> u64 needs { xb_net.NetTransport } {
+    let .Some(key) = adv_player_key(srv, conn_raw) else { return 0u64 }
+    if srv.sessions.get_view(conn_raw) is .None {
+        return 0u64
+    }
+    let progress = match srv.stage7.adv_progress.remove(key.clone()) {
+        .Some(p) => move p,
+        .None => return 0u64,
+    }
+    let changed = if criterion_opt is .Some(crit) {
+        if progress.revoke_criterion(srv.stage7.advancements, adv_id, crit) { 1u64 } else { 0u64 }
+    } else {
+        if progress.revoke_advancement(adv_id) { 1u64 } else { 0u64 }
+    }
+    if changed == 0u64 {
+        srv.stage7.adv_progress.insert(key, move progress)
+        return 0u64
+    }
+    srv.stage7.adv_progress.insert(key.clone(), move progress)
+    adv_rebuild_index_for(mut srv, key)
+    adv_sync_mark(mut srv, key, adv_id)
+    changed
+}
+
+priv struct AdvCmdParse {
+    action: str,
+    mode: str,
+    adv_raw: str,
+    crit_raw: str,
+    has_crit: bool,
+    targets: xb_commands.EntitySelector,
+}
+
+priv fn adv_parse_command(body: str) -> Option<AdvCmdParse> {
+    let out: Option<AdvCmdParse> = try {
+        let r = xb_commands.CmdReader.new(body.clone())
+        r.skip_whitespace()
+        let _ = r.read_word()
+        r.expect_whitespace()?
+        let action = xb_commands.ascii_lower_str(r.read_word())
+        r.expect_whitespace()?
+        let targets = xb_commands.parse_selector(mut r)?
+        r.expect_whitespace()?
+        let mode = xb_commands.ascii_lower_str(r.read_word())
+        let adv_raw = ""
+        let crit_raw = ""
+        let has_crit = false
+        if mode == "only" || mode == "from" || mode == "until" || mode == "through" {
+            r.expect_whitespace()?
+            adv_raw = r.read_resource_location()?
+            r.skip_whitespace()
+            if mode == "only" && r.can_read() {
+                crit_raw = r.read_greedy()
+                has_crit = !crit_raw.is_empty()
+            } else if r.can_read() {
+                fail xb_commands.ParseError.new("Incorrect argument for command", r.cursor)
+            }
+        } else if mode == "everything" {
+            r.skip_whitespace()
+            if r.can_read() {
+                fail xb_commands.ParseError.new("Incorrect argument for command", r.cursor)
+            }
+        } else {
+            fail xb_commands.ParseError.new("Expected 'only', 'from', 'until', 'through' or 'everything'", r.cursor)
+        }
+        .Some(AdvCmdParse { action, mode, adv_raw, crit_raw, has_crit, targets })
+    } catch {
+        xb_commands.ParseError { .. } => .None,
+    }
+    out
+}
+
+/// Executes a `/advancement` command with an explicit execution context.
+pub fn adv_handle_command(
+    mut srv: ServerState,
+    raw: str,
+    ctx: CmdExecCtx,
+) -> str needs { xb_net.NetTransport } {
+    if !ctx.is_rcon && ctx.op_level < 2u8 {
+        return "Failed: permission denied for advancement"
+    }
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].trim().clone()
+    } else {
+        trimmed.clone()
+    }
+    let .Some(parsed) = adv_parse_command(body) else { return "Syntax error in advancement command" }
+    let action = parsed.action
+    let mode = parsed.mode
+    let adv_raw = parsed.adv_raw
+    let crit_raw = parsed.crit_raw
+    let has_crit = parsed.has_crit
+    let targets = parsed.targets
+    if action != "grant" && action != "revoke" {
+        return "Unknown advancement action '$action'"
+    }
+    let conns = resolve_target_conns(mut srv, targets, ctx)
+    if conns.is_empty() {
+        return "No player was found"
+    }
+    let adv_id = if adv_raw.contains(":") {
+        adv_raw.clone()
+    } else {
+        "minecraft:$adv_raw"
+    }
+    if mode != "everything" && !srv.stage7.advancements.contains(adv_id) {
+        return "Can't find element '$adv_id' of type 'minecraft:advancement'"
+    }
+    let ids = adv_expand_ids(srv, adv_id, mode)
+    let total: u64 = 0u64
+    let first_name = ""
+    for ti in 0..conns.len() {
+        let cid = conns[ti]
+        if ti == 0u64 && srv.sessions.get_view(cid) is .Some(s) {
+            first_name = s.name.clone()
+        }
+        let crit: Option<str> = if has_crit { .Some(crit_raw.clone()) } else { .None }
+        for ai in 0..ids.len() {
+            total += if action == "grant" {
+                adv_cmd_grant_adv(mut srv, cid, ids[ai].clone(), crit)
+            } else {
+                adv_cmd_revoke_adv(mut srv, cid, ids[ai].clone(), crit)
+            }
+        }
+    }
+    let whom = if conns.len() == 1u64 { first_name } else { "${conns.len()} players" }
+    let what = if has_crit {
+        "criterion '$crit_raw' of advancement ${adv_command_name(srv, adv_id)}"
+    } else if ids.len() == 1u64 {
+        "advancement ${adv_command_name(srv, ids[0])}"
+    } else {
+        "${ids.len()} advancements"
+    }
+    let grant = action == "grant"
+    if total == 0u64 {
+        let they = if ids.len() == 1u64 { "it" } else { "them" }
+        return if grant {
+            "Couldn't grant $what to $whom as they already have $they"
+        } else {
+            "Couldn't revoke $what from $whom as they don't have $they"
+        }
+    }
+    let the = if !has_crit && ids.len() == 1u64 { "the " } else { "" }
+    if grant { "Granted $the$what to $whom" } else { "Revoked $the$what from $whom" }
+}
+
+/// `[Title]` for an advancement with a display, else its id.
+priv fn adv_command_name(srv: ServerState, id: str) -> str {
+    if srv.stage7.adv_meta.get_view(id) is .Some(m) && m.has_display {
+        let title = m.title_text ?? m.title.clone()
+        return "[$title]"
+    }
+    id.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Session variants for handlers that own the Session out of `srv.sessions`
+// ---------------------------------------------------------------------------
+
+pub fn adv_on_consume_item_session(
+    mut srv: ServerState,
+    s: Session,
+    stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.ConsumeItem)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_placed_block_session(
+    mut srv: ServerState,
+    s: Session,
+    pos: xb_math.BlockPos,
+    stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.PlacedBlock)
+    let dim_code = adv_player_dim_code(srv, s.conn_id.raw)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    ev.tool_stack = xb_menu.clone_stack(stack)
+    ev.has_tool = true
+    ev.tool_name = item_name_by_id(srv, stack.item_id)
+    ev.block_loc = adv_location_at(srv, dim_code, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5)
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_item_used_on_block_session(
+    mut srv: ServerState,
+    s: Session,
+    pos: xb_math.BlockPos,
+    stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.ItemUsedOnBlock)
+    let dim_code = adv_player_dim_code(srv, s.conn_id.raw)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    ev.tool_stack = xb_menu.clone_stack(stack)
+    ev.has_tool = true
+    ev.tool_name = item_name_by_id(srv, stack.item_id)
+    ev.block_loc = adv_location_at(srv, dim_code, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5)
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_block_use_session(
+    mut srv: ServerState,
+    s: Session,
+    pos: xb_math.BlockPos,
+    stack: xb_menu.ItemStack,
+    has_tool: bool,
+    default_use: bool,
+) needs { xb_net.NetTransport } {
+    let kind = if default_use {
+        xb_advancements.TriggerKind.DefaultBlockUse
+    } else {
+        xb_advancements.TriggerKind.AnyBlockUse
+    }
+    let ev = xb_advancements.AdvEvent.new(kind)
+    let dim_code = adv_player_dim_code(srv, s.conn_id.raw)
+    if has_tool {
+        ev.tool_stack = xb_menu.clone_stack(stack)
+        ev.has_tool = true
+        ev.tool_name = item_name_by_id(srv, stack.item_id)
+    }
+    ev.block_loc = adv_location_at(srv, dim_code, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5)
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_inventory_changed_session(
+    mut srv: ServerState,
+    s: Session,
+    changed_slot: i64,
+) needs { xb_net.NetTransport } {
+    let conn_raw = s.conn_id.raw
+    let conn_id = s.conn_id
+    let key = s.uuid.to_dashed_str()
+    let kind = xb_advancements.TriggerKind.InventoryChanged
+    adv_ensure_index(mut srv, key)
+    if !adv_listens(srv, key, kind) {
+        return
+    }
+    let dim_code = adv_player_dim_code(srv, conn_raw)
+    let ev = xb_advancements.AdvEvent.new(kind)
+    let n = s.inventory.slots.len()
+    for i in 0..n {
+        ev.inventory.push(xb_menu.clone_stack(s.inventory.slots[i]))
+    }
+    let full: i32 = 0
+    for i in 0..n {
+        let st = s.inventory.slots[i]
+        if !xb_menu.is_empty(st) {
+            let cap = if st.max_stack == 0u8 { 1u8 } else { st.max_stack }
+            if st.count >= cap {
+                full += 1
+            }
+        }
+    }
+    ev.inventory_full = full
+    ev.changed_index = changed_slot
+    ev.player = adv_player_snap_from_session(srv, s, dim_code)
+    let hits = adv_scan(srv, key, move ev, s.x, s.y, s.z)
+    adv_apply_hits(mut srv, conn_raw, key, conn_id, move hits, s.name.clone())
+}
+
+pub fn adv_on_effects_changed_session(
+    mut srv: ServerState,
+    s: Session,
+    source_eid: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.EffectsChanged)
+    ev.active_effects = adv_effects_vec(s.vitals.effects)
+    if source_eid >= 0 {
+        ev.entity2 = adv_entity_snap(srv, source_eid)
+        ev.has_entity2 = ev.entity2.exists
+    }
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_durability_changed_session(
+    mut srv: ServerState,
+    s: Session,
+    stack: xb_menu.ItemStack,
+    new_damage: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.ItemDurabilityChanged)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    ev.new_damage = new_damage
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_using_item_session(
+    mut srv: ServerState,
+    s: Session,
+    stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.UsingItem)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_filled_bucket_session(
+    mut srv: ServerState,
+    s: Session,
+    stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.FilledBucket)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_used_totem_session(
+    mut srv: ServerState,
+    s: Session,
+    stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.UsedTotem)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_player_only_session(
+    mut srv: ServerState,
+    s: Session,
+    kind: xb_advancements.TriggerKind,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(kind)
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_villager_trade_session(
+    mut srv: ServerState,
+    s: Session,
+    villager_eid: i32,
+    result_stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.VillagerTrade)
+    ev.entity = adv_entity_snap(srv, villager_eid)
+    ev.has_entity = ev.entity.exists
+    ev.stack = xb_menu.clone_stack(result_stack)
+    ev.has_stack = true
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_enchanted_item_session(
+    mut srv: ServerState,
+    s: Session,
+    stack: xb_menu.ItemStack,
+    levels: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.EnchantedItem)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    ev.levels = levels
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_recipe_crafted_session(
+    mut srv: ServerState,
+    s: Session,
+    recipe: str,
+    ingredients: [xb_menu.ItemStack],
+    crafter: bool,
+) needs { xb_net.NetTransport } {
+    let kind = if crafter {
+        xb_advancements.TriggerKind.CrafterRecipeCrafted
+    } else {
+        xb_advancements.TriggerKind.RecipeCrafted
+    }
+    let ev = xb_advancements.AdvEvent.new(kind)
+    ev.recipe = recipe.clone()
+    for i in 0..ingredients.len() {
+        ev.stacks.push(xb_menu.clone_stack(ingredients[i]))
+    }
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_tamed_animal_session(
+    mut srv: ServerState,
+    s: Session,
+    entity_eid: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.TameAnimal)
+    ev.entity = adv_entity_snap(srv, entity_eid)
+    ev.has_entity = ev.entity.exists
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_summoned_entity_session(
+    mut srv: ServerState,
+    s: Session,
+    entity_eid: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.SummonedEntity)
+    ev.entity = adv_entity_snap(srv, entity_eid)
+    ev.has_entity = ev.entity.exists
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_started_riding_session(
+    mut srv: ServerState,
+    s: Session,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.StartedRiding)
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+/// Finds the recipe id matching the current crafting grid (shared by recipe_crafted hooks).
+pub fn adv_crafting_recipe_id(
+    srv: ServerState,
+    grid: [xb_menu.ItemStack],
+    width: u64,
+    height: u64,
+) -> str {
+    if grid.len() < width * height || width == 0u64 || height == 0u64 {
+        return ""
+    }
+    let min_x = width
+    let max_x = 0u64
+    let min_y = height
+    let max_y = 0u64
+    let present: Vec<u32> = []
+    for y in 0..height {
+        for x in 0..width {
+            let st = grid[y * width + x]
+            if !xb_menu.is_empty(st) {
+                if present.is_empty() || x < min_x { min_x = x }
+                if present.is_empty() || x > max_x { max_x = x }
+                if present.is_empty() || y < min_y { min_y = y }
+                if present.is_empty() || y > max_y { max_y = y }
+                present.push(st.item_id)
+            }
+        }
+    }
+    if present.is_empty() {
+        return ""
+    }
+    let box_w = max_x - min_x + 1u64
+    let box_h = max_y - min_y + 1u64
+    for i in 0..srv.recipes.shaped.len() {
+        let r = srv.recipes.shaped[i]
+        if r.width == box_w && r.height == box_h {
+            let normal = true
+            let mirrored = true
+            for py in 0..r.height {
+                for px in 0..r.width {
+                    let ch = r.pattern[py * r.width + px]
+                    let gx_n = min_x + px
+                    let gy = min_y + py
+                    let st_n = grid[gy * width + gx_n]
+                    let ok_n = if xb_menu.choice_is_empty(ch) {
+                        xb_menu.is_empty(st_n)
+                    } else {
+                        xb_menu.choice_matches(ch, st_n.item_id)
+                    }
+                    if !ok_n {
+                        normal = false
+                    }
+                    let gx_m = min_x + (box_w - 1u64 - px)
+                    let st_m = grid[gy * width + gx_m]
+                    let ok_m = if xb_menu.choice_is_empty(ch) {
+                        xb_menu.is_empty(st_m)
+                    } else {
+                        xb_menu.choice_matches(ch, st_m.item_id)
+                    }
+                    if !ok_m {
+                        mirrored = false
+                    }
+                }
+            }
+            if normal || mirrored {
+                return r.id.clone()
+            }
+        }
+    }
+    for i in 0..srv.recipes.shapeless.len() {
+        let r = srv.recipes.shapeless[i]
+        if r.ingredients.len() == present.len() {
+            let used: Vec<bool> = []
+            for _ in 0..present.len() {
+                used.push(false)
+            }
+            let ok = true
+            for j in 0..r.ingredients.len() {
+                let choice = r.ingredients[j]
+                let found = false
+                for k in 0..present.len() {
+                    if used[k] {
+                        continue
+                    }
+                    if xb_menu.choice_matches(choice, present[k]) {
+                        used[k] = true
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return r.id.clone()
+            }
+        }
+    }
+    ""
+}
+
+pub fn adv_on_brewed_potion_session(
+    mut srv: ServerState,
+    s: Session,
+    potion_name: str,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.BrewedPotion)
+    ev.potion_name = potion_name.clone()
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+priv fn adv_brewing_taken(
+    mut srv: ServerState,
+    s: Session,
+    before: xb_menu.ItemStack,
+    after: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    if xb_menu.is_empty(before) {
+        return
+    }
+    let bname = item_name_by_id(srv, before.item_id)
+    if bname != "minecraft:potion" && bname != "minecraft:splash_potion" && bname != "minecraft:lingering_potion" {
+        return
+    }
+    let taken = xb_menu.is_empty(after)
+        || after.item_id != before.item_id
+        || after.potion_id != before.potion_id
+    if !taken {
+        return
+    }
+    let pname = if !xb_menu.potion_name_of(before.potion_id).is_empty() {
+        xb_menu.potion_name_of(before.potion_id)
+    } else if before.components.get_compound("minecraft:potion_contents") is .Some(pc) {
+        if pc.get_str("potion") is .Some(p) {
+            p.clone()
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+    if !pname.is_empty() {
+        adv_on_brewed_potion_session(mut srv, s, pname)
+    }
+}
+
+pub fn adv_on_player_hurt_entity_session(
+    mut srv: ServerState,
+    s: Session,
+    victim_eid: i32,
+    kind: xb_combat.DamageKind,
+    dealt: f32,
+    actual: f32,
+    blocked: bool,
+    direct_eid: i32,
+    cause_eid: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.PlayerHurtEntity)
+    ev.entity = adv_entity_snap(srv, victim_eid)
+    ev.has_entity = ev.entity.exists
+    ev.damage = adv_damage_snap(srv, kind, direct_eid, cause_eid)
+    ev.dealt = dealt.to_f64()
+    ev.taken = actual.to_f64()
+    ev.blocked = blocked
+    if !blocked {
+        let d_i = (dealt * 10.0f32 + 0.5f32).floor().to_i32()
+        if d_i > 0 {
+            award_custom_holder_amount(mut srv, s.name.clone(), "minecraft:damage_dealt", d_i)
+        }
+        let r_i = ((dealt - actual) * 10.0f32 + 0.5f32).floor().to_i32()
+        if r_i > 0 {
+            award_custom_holder_amount(mut srv, s.name.clone(), "minecraft:damage_dealt_resisted", r_i)
+        }
+    }
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_entity_hurt_player_session(
+    mut srv: ServerState,
+    s: Session,
+    kind: xb_combat.DamageKind,
+    dealt: f32,
+    actual: f32,
+    blocked: bool,
+    direct_eid: i32,
+    cause_eid: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.EntityHurtPlayer)
+    if cause_eid >= 0 {
+        ev.entity = adv_entity_snap(srv, cause_eid)
+        ev.has_entity = ev.entity.exists
+    } else if direct_eid >= 0 {
+        ev.entity = adv_entity_snap(srv, direct_eid)
+        ev.has_entity = ev.entity.exists
+    }
+    ev.damage = adv_damage_snap(srv, kind, direct_eid, cause_eid)
+    ev.dealt = dealt.to_f64()
+    ev.taken = actual.to_f64()
+    ev.blocked = blocked
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_player_killed_entity_session(
+    mut srv: ServerState,
+    s: Session,
+    victim_eid: i32,
+    kind: xb_combat.DamageKind,
+    direct_eid: i32,
+    cause_eid: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.PlayerKilledEntity)
+    ev.entity = adv_entity_snap(srv, victim_eid)
+    ev.has_entity = ev.entity.exists
+    ev.damage = adv_damage_snap(srv, kind, direct_eid, cause_eid)
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_entity_killed_player_session(
+    mut srv: ServerState,
+    s: Session,
+    killer_eid: i32,
+    kind: xb_combat.DamageKind,
+    direct_eid: i32,
+    cause_eid: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.EntityKilledPlayer)
+    ev.entity = adv_entity_snap(srv, killer_eid)
+    ev.has_entity = ev.entity.exists
+    ev.damage = adv_damage_snap(srv, kind, direct_eid, cause_eid)
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_player_interacted_entity_session(
+    mut srv: ServerState,
+    s: Session,
+    entity_eid: i32,
+    stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.PlayerInteractedWithEntity)
+    ev.entity = adv_entity_snap(srv, entity_eid)
+    ev.has_entity = ev.entity.exists
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_picked_up_item_session(
+    mut srv: ServerState,
+    s: Session,
+    stack: xb_menu.ItemStack,
+    has_picker: bool,
+    picker_eid: i32,
+    by_player: bool,
+) needs { xb_net.NetTransport } {
+    let kind = if by_player {
+        xb_advancements.TriggerKind.ThrownItemPickedUpByPlayer
+    } else {
+        xb_advancements.TriggerKind.ThrownItemPickedUpByEntity
+    }
+    let ev = xb_advancements.AdvEvent.new(kind)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = !xb_menu.is_empty(stack)
+    if has_picker {
+        ev.entity = adv_entity_snap(srv, picker_eid)
+        ev.has_entity = ev.entity.exists
+    }
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_sheared_equipment_session(
+    mut srv: ServerState,
+    s: Session,
+    entity_eid: i32,
+    stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.PlayerShearedEquipment)
+    ev.entity = adv_entity_snap(srv, entity_eid)
+    ev.has_entity = ev.entity.exists
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = !xb_menu.is_empty(stack)
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_lightning_strike_at(
+    mut srv: ServerState,
+    conn_raw: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    dim_code: u8,
+    bystanders: [i32],
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.LightningStrike)
+    ev.entity = xb_advancements.EntitySnap.empty()
+    ev.entity.exists = true
+    ev.entity.entity_type = "minecraft:lightning_bolt"
+    ev.entity.x = x
+    ev.entity.y = y
+    ev.entity.z = z
+    ev.entity.has_pos = true
+    ev.entity.loc = adv_location_at(srv, dim_code, x, y, z)
+    ev.has_entity = true
+    for i in 0..bystanders.len() {
+        let b = adv_entity_snap(srv, bystanders[i])
+        if b.exists {
+            ev.entities.push(move b)
+        }
+    }
+    adv_dispatch_event(mut srv, conn_raw, move ev)
+}
+
+pub fn adv_on_shot_crossbow_session(
+    mut srv: ServerState,
+    s: Session,
+    stack: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.ShotCrossbow)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = true
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_used_ender_eye_session(
+    mut srv: ServerState,
+    s: Session,
+    sqr_distance: f64,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.UsedEnderEye)
+    ev.sqr_distance = sqr_distance
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_bee_nest_destroyed_session(
+    mut srv: ServerState,
+    s: Session,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    stack: xb_menu.ItemStack,
+    bees_inside: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.BeeNestDestroyed)
+    let dim_code = adv_player_dim_code(srv, s.conn_id.raw)
+    ev.block_loc = adv_location_at(srv, dim_code, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5)
+    ev.block_loc.block_state = old_state
+    let (bname, bid) = adv_block_name_and_id(srv, old_state)
+    ev.block_loc.block_name = bname
+    ev.block_loc.block_id = bid
+    ev.block_loc.block_props = adv_block_props(srv, old_state)
+    ev.stack = xb_menu.clone_stack(stack)
+    ev.has_stack = !xb_menu.is_empty(stack)
+    ev.bees_inside = bees_inside
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_generated_container_loot_session(
+    mut srv: ServerState,
+    s: Session,
+    loot_table: str,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.GeneratesContainerLoot)
+    ev.loot_table = loot_table.clone()
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_fishing_hooked_session(
+    mut srv: ServerState,
+    s: Session,
+    rod_stack: xb_menu.ItemStack,
+    hooked_eid: i32,
+    loot: [xb_menu.ItemStack],
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(xb_advancements.TriggerKind.FishingRodHooked)
+    if !xb_menu.is_empty(rod_stack) {
+        ev.stack2 = xb_menu.clone_stack(rod_stack)
+        ev.has_stack2 = true
+    }
+    if hooked_eid >= 0 {
+        ev.entity = adv_entity_snap(srv, hooked_eid)
+        ev.has_entity = ev.entity.exists
+    }
+    for i in 0..loot.len() {
+        ev.stacks.push(xb_menu.clone_stack(loot[i]))
+    }
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_on_fall_distance_session(
+    mut srv: ServerState,
+    s: Session,
+    start_x: f64,
+    start_y: f64,
+    start_z: f64,
+    kind: xb_advancements.TriggerKind,
+    cause_eid: i32,
+) needs { xb_net.NetTransport } {
+    let ev = xb_advancements.AdvEvent.new(kind)
+    ev.start_x = start_x
+    ev.start_y = start_y
+    ev.start_z = start_z
+    if cause_eid >= 0 {
+        ev.entity = adv_entity_snap(srv, cause_eid)
+        ev.has_entity = ev.entity.exists
+    }
+    adv_dispatch_session(mut srv, s, move ev)
+}
+
+pub fn adv_note_explosion_knockback(
+    mut srv: ServerState,
+    conn_raw: u64,
+    cause_eid: i32,
+    impact_y: f64,
+) {
+    srv.stage7.adv_fall_explosion_cause.insert(conn_raw, (cause_eid, impact_y))
+}
+
+pub fn adv_note_cure_cause(mut srv: ServerState, mob_eid: u32, conn_raw: u64) {
+    srv.stage7.adv_cure_cause.insert(mob_eid, conn_raw)
+}
+
+/// Tracks fall start/landing and explosion knockback for a moved session.
+pub fn adv_on_move_fall_session(
+    mut srv: ServerState,
+    s: Session,
+    prev_fall_distance: f64,
+    prev_on_ground: bool,
+) needs { xb_net.NetTransport } {
+    let conn_raw = s.conn_id.raw
+    if !s.on_ground && s.fall_distance > 0.0 && prev_fall_distance <= 0.0 && !s.vitals.dead {
+        srv.stage7.adv_fall_start.insert(conn_raw, (s.x, s.y, s.z))
+        if srv.stage7.adv_fall_explosion_cause.lookup(conn_raw) is .Some(ec) {
+            if ec.1 > s.y {
+                let _ = srv.stage7.adv_fall_explosion_cause.remove(conn_raw)
+            }
+        }
+    }
+    if s.on_ground && !prev_on_ground && prev_fall_distance > 0.0 {
+        if srv.stage7.adv_fall_start.lookup(conn_raw) is .Some(st) {
+            if !s.vitals.dead {
+                adv_on_fall_distance_session(
+                    mut srv,
+                    s,
+                    st.0,
+                    st.1,
+                    st.2,
+                    xb_advancements.TriggerKind.FallFromHeight,
+                    -1i32,
+                )
+            }
+        }
+        if srv.stage7.adv_fall_explosion_cause.lookup(conn_raw) is .Some(ec) {
+            if !s.vitals.dead {
+                let sx: f64 = 0.0
+                let sy: f64 = 0.0
+                let sz: f64 = 0.0
+                if srv.stage7.adv_fall_start.lookup(conn_raw) is .Some(st) {
+                    sx = st.0
+                    sy = st.1
+                    sz = st.2
+                }
+                adv_on_fall_distance_session(
+                    mut srv,
+                    s,
+                    sx,
+                    sy,
+                    sz,
+                    xb_advancements.TriggerKind.FallAfterExplosion,
+                    ec.0,
+                )
+            }
+        }
+        let _ = srv.stage7.adv_fall_start.remove(conn_raw)
+        let _ = srv.stage7.adv_fall_explosion_cause.remove(conn_raw)
+    }
+}

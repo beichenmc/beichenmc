@@ -1,0 +1,240 @@
+/// Furnace / BlastFurnace / Smoker ticking logic matching vanilla MC 26.4 speeds.
+/// Zero host capabilities (`caps: []`).
+namespace xb_block_entities
+
+/// Outcome of advancing a furnace block entity by one game tick.
+@derive(Copy, Eq, Show)
+pub struct FurnaceTickOutcome {
+    pub lit_changed: bool,
+    pub smelted_one: bool,
+    pub fuel_consumed: bool,
+}
+
+priv fn furnace_be_can_output(f: FurnaceBe, r: view xb_menu.CookingRecipe) -> bool {
+    if xb_menu.is_empty(f.output) {
+        return true
+    }
+    f.output.item_id == r.result_item_id
+        && f.output.count.to_u32() + r.result_count.to_u32() <= f.output.max_stack.to_u32()
+}
+
+/// `AbstractFurnaceBlockEntity.getTotalCookTime`: `ceil(time / speed)` with a
+/// non-positive speed falling back to the unscaled time (`fast_cooking` blocks
+/// take their fuel's `fast_speed_multiplier`, 2.0 by default).
+priv fn scaled_cook_time(cooking_time: u32, speed: f32) -> u32 {
+    let base = if cooking_time == 0u32 { 200u32 } else { cooking_time }
+    if speed <= 0.0f32 {
+        return base
+    }
+    let raw = base.to_f32() / speed
+    let trunc = raw.to_i32()
+    if trunc < 0 {
+        return 1u32
+    }
+    let ceil = if raw > trunc.to_f32() { trunc + 1 } else { trunc }
+    if ceil < 1 { 1u32 } else { ceil.to_u32() }
+}
+
+priv fn furnace_is_fast(variant: FurnaceVariant) -> bool {
+    match variant {
+        .Regular => false,
+        .Blast | .Smoker => true,
+    }
+}
+
+/// Adds one craft of `recipe_id` to the saved `RecipesUsed` compound.
+priv fn furnace_record_recipe_used(mut f: FurnaceBe, recipe_id: str) {
+    let used = match f.extra.get_compound("RecipesUsed") {
+        .Some(c) => c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let prev = used.get_int(recipe_id) ?? 0
+    used.put_int(recipe_id.clone(), prev + 1)
+    f.extra.insert("RecipesUsed", .Compound(used))
+}
+
+/// `AbstractFurnaceBlockEntity.getRecipesUsed` entries (`id`, count) that
+/// still resolve to a cooking recipe, with their experience values.
+/// Returns `(total_xp, recipe_ids)` where `total_xp` is
+/// `floor(count * experience)` summed per recipe (fractional parts are a
+/// level-random draw in vanilla; the expected value matches the floor sum here).
+pub fn furnace_recipes_used_awards(f: FurnaceBe, recipes: xb_menu.RecipeBook) -> (i32, Vec<str>) {
+    let total_xp: i32 = 0
+    let ids: Vec<str> = []
+    if f.extra.get_compound("RecipesUsed") is .Some(used) {
+        let keys = used.keys_view()
+        for i in 0..keys.len() {
+            let id = keys[i]
+            let count = used.get_int(id) ?? 0
+            if count <= 0 {
+                continue
+            }
+            if xb_menu.lookup_cooking_by_id(recipes, id) is .Some(rec) {
+                let v = count.to_f32() * rec.experience
+                let floor = v.floor().to_i32()
+                if floor > 0 {
+                    total_xp += floor
+                }
+                ids.push(id.clone())
+            }
+        }
+    }
+    (total_xp, move ids)
+}
+
+/// Clears the saved `RecipesUsed` compound after the XP/recipes were awarded.
+pub fn furnace_clear_recipes_used(mut f: FurnaceBe) {
+    f.extra.insert("RecipesUsed", .Compound(xb_nbt.NbtCompound.new()))
+    f.stored_xp = 0.0f32
+}
+
+/// Advances a `FurnaceBe` by 1 tick with optional lava-bucket -> empty-bucket return:
+/// - The fuel's burn duration/speed come from `menu/fuel.json` (`fast_burn_time`
+///   and `fast_speed_multiplier` for blast furnace and smoker).
+/// - Tracks `lit` transitions, fuel consumption (crafting remainder, e.g.
+///   lava bucket -> empty bucket), output stacking, `RecipesUsed`, and XP.
+pub fn tick_furnace_be_with_buckets(
+    mut f: FurnaceBe,
+    recipes: xb_menu.RecipeBook,
+    lava_bucket_id: u32,
+    empty_bucket_id: u32,
+) -> FurnaceTickOutcome {
+    let prev_lit = f.lit
+    let fuel_consumed = false
+    let smelted_one = false
+    let fast = furnace_is_fast(f.variant)
+
+    if f.burn_time > 0u32 {
+        f.burn_time -= 1u32
+    }
+    let is_burning = f.burn_time > 0u32
+    let has_ingredient = !xb_menu.is_empty(f.input)
+    let has_fuel = !xb_menu.is_empty(f.fuel)
+
+    if is_burning || (has_fuel && has_ingredient) {
+        if has_ingredient {
+            let recipe_opt: Option<view xb_menu.CookingRecipe> =
+                lookup_furnace_recipe(f.variant, recipes, f.input.item_id)
+            if recipe_opt is .Some(r) {
+                if furnace_be_can_output(f, r) {
+                    if !is_burning {
+                        let fuel_id = f.fuel.item_id
+                        let burn = xb_menu.lookup_fuel_burn_time_for(recipes, fast, fuel_id)
+                        let speed = xb_menu.lookup_fuel_speed(recipes, fast, fuel_id)
+                        if burn > 0u32 {
+                            f.burn_time = burn
+                            f.burn_duration = burn
+                            f.speed_multiplier = speed
+                            // Keep the progress fraction at the new cook time.
+                            let new_total = scaled_cook_time(r.cooking_time, speed)
+                            if f.cook_total > 0u32 && f.cook_time < f.cook_total {
+                                let ratio = f.cook_time.to_f32() / f.cook_total.to_f32()
+                                f.cook_total = new_total
+                                f.cook_time = xb_math.ceil_f64((ratio * f.cook_total.to_f32()).to_f64()).to_u32()
+                            } else {
+                                f.cook_total = new_total
+                            }
+                            f.fuel.count -= 1u8
+                            if f.fuel.count == 0u8 {
+                                let rem_opt = xb_menu.lookup_crafting_remainder(recipes, fuel_id)
+                                if rem_opt is .Some(rem) {
+                                    f.fuel = move rem
+                                } else if lava_bucket_id != 0u32 && empty_bucket_id != 0u32 && fuel_id == lava_bucket_id {
+                                    f.fuel = xb_menu.ItemStack.new(empty_bucket_id, 1u8, 16u8)
+                                } else {
+                                    xb_menu.clear_stack(mut f.fuel)
+                                }
+                            }
+                            fuel_consumed = true
+                        }
+                    }
+                    // Vanilla checks `isLit()` after igniting fuel on the same tick,
+                    // so `cookingProgress` increments starting on the ignition tick (t=1..=200).
+                    if f.burn_time > 0u32 {
+                        if f.cook_total == 0u32 {
+                            f.cook_total = scaled_cook_time(r.cooking_time, f.speed_multiplier)
+                        }
+                        f.cook_time += 1u32
+                        if f.cook_time >= f.cook_total {
+                            f.cook_time = 0u32
+                            f.cook_total = scaled_cook_time(r.cooking_time, f.speed_multiplier)
+                            f.input.count -= 1u8
+                            if f.input.count == 0u8 {
+                                xb_menu.clear_stack(mut f.input)
+                            }
+                            if xb_menu.is_empty(f.output) {
+                                f.output = xb_menu.ItemStack.new(r.result_item_id, r.result_count, r.result_max_stack)
+                            } else {
+                                f.output.count += r.result_count
+                            }
+                            f.stored_xp += r.experience
+                            furnace_record_recipe_used(mut f, r.id)
+                            smelted_one = true
+                        }
+                    } else {
+                        f.cook_time = 0u32
+                    }
+                } else {
+                    f.cook_time = 0u32
+                }
+            } else {
+                f.cook_time = 0u32
+            }
+        } else {
+            f.cook_time = 0u32
+        }
+    } else if f.cook_time >= 2u32 {
+        let cooled = f.cook_time - 2u32
+        f.cook_time = if cooled > f.cook_total { f.cook_total } else { cooled }
+    } else if f.cook_time > 0u32 {
+        f.cook_time = 0u32
+    }
+
+    f.lit = f.burn_time > 0u32
+    let lit_changed = f.lit != prev_lit
+    FurnaceTickOutcome { lit_changed, smelted_one, fuel_consumed }
+}
+
+/// Advances a `FurnaceBe` by 1 tick.
+pub fn tick_furnace_be(mut f: FurnaceBe, recipes: xb_menu.RecipeBook) -> FurnaceTickOutcome {
+    tick_furnace_be_with_buckets(mut f, recipes, 0u32, 0u32)
+}
+
+/// Mirrors `AbstractFurnaceBlockEntity.setItem` for the input slot: an item
+/// change resets the cook progress, and while unlit the total resets to the
+/// base 200 ticks (the lit fuel's speed re-scales it when burning starts).
+pub fn furnace_set_input(mut f: FurnaceBe, mut stack: xb_menu.ItemStack) {
+    let old_empty = xb_menu.is_empty(f.input)
+    let new_empty = xb_menu.is_empty(stack)
+    let changed = old_empty != new_empty || (!new_empty && f.input.item_id != stack.item_id)
+    f.input = std.mem.replace(mut stack, xb_menu.ItemStack.empty())
+    if changed {
+        f.cook_time = 0u32
+        if f.burn_time == 0u32 {
+            f.cook_total = 200u32
+        }
+    }
+}
+
+/// Each furnace family reads only its own recipe table: smelting for the
+/// furnace, blasting for the blast furnace and smoking for the smoker.
+pub fn lookup_furnace_recipe(
+    variant: FurnaceVariant,
+    recipes: xb_menu.RecipeBook,
+    item_id: u32,
+) -> Option<view xb_menu.CookingRecipe> {
+    match variant {
+        .Regular => xb_menu.lookup_smelting(recipes, item_id),
+        .Blast => xb_menu.lookup_blasting(recipes, item_id),
+        .Smoker => xb_menu.lookup_smoking(recipes, item_id),
+    }
+}
+
+/// Returns `true` iff `item_id` is accepted as the input of this furnace family.
+pub fn furnace_accepts_input(
+    variant: FurnaceVariant,
+    recipes: xb_menu.RecipeBook,
+    item_id: u32,
+) -> bool {
+    lookup_furnace_recipe(variant, recipes, item_id).is_some()
+}

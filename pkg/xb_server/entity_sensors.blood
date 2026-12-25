@@ -1,0 +1,2451 @@
+/// Entity-driven block sensors: pressure plates, tripwire lines, big dripleaf,
+/// turtle eggs, farmland trampling, sculk sensors, honey/bubble/powder snow and
+/// contact damage blocks, lily pads, frogspawn, and the per-tick rechecks.
+/// Every lookup goes through the per-state sensor mask in `xb_blocks`, so an
+/// ordinary block costs one table lookup; idle ticks touch no maps unless a
+/// sensor tick is pending.
+namespace xb_server
+
+priv const ES_TRIPWIRE_LIMIT: i32 = 42i32
+priv const ES_TRIPWIRE_RECHECK: u64 = 10u64
+priv const ES_PLATE_DELAY_BASIC: u64 = 20u64
+priv const ES_PLATE_DELAY_WEIGHTED: u64 = 10u64
+priv const ES_DRIPLEAF_TILT_DELAY: u64 = 10u64
+priv const ES_DRIPLEAF_FULL_DELAY: u64 = 100u64
+priv const ES_SCULK_ACTIVE_TICKS: u64 = 30u64
+priv const ES_SCULK_CALIBRATED_ACTIVE_TICKS: u64 = 10u64
+priv const ES_SCULK_COOLDOWN_TICKS: u64 = 10u64
+priv const ES_FROGSPAWN_MIN_DELAY: i32 = 3600i32
+priv const ES_FROGSPAWN_DELAY_SPAN: i32 = 8400i32
+priv const ES_HONEY_DRAG: f64 = 0.9800000190734863
+priv const ES_WALK_EPS: f64 = 0.003000000026077032
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+priv fn es_mask(srv: ServerState, st: u32) -> u32 {
+    srv.stage6.blocks.sensor_mask_of(st)
+}
+
+priv fn es_dir_name(d: xb_math.Direction) -> str {
+    match d {
+        .North => "north",
+        .South => "south",
+        .West => "west",
+        .East => "east",
+        .Up => "up",
+        .Down => "down",
+    }
+}
+
+
+priv fn es_facing(srv: ServerState, st: u32) -> Option<xb_math.Direction> {
+    let tbl = srv.stage6.blocks
+    if tbl.state_prop_is(st, "facing", "north") { return .Some(xb_math.Direction.North) }
+    if tbl.state_prop_is(st, "facing", "south") { return .Some(xb_math.Direction.South) }
+    if tbl.state_prop_is(st, "facing", "west") { return .Some(xb_math.Direction.West) }
+    if tbl.state_prop_is(st, "facing", "east") { return .Some(xb_math.Direction.East) }
+    .None
+}
+
+priv fn es_default_state(srv: ServerState, name: str) -> Option<u32> {
+    if srv.stage6.blocks.default_state_of(name) is .Some(sid) {
+        return .Some(sid)
+    }
+    if srv.block_registry is .Some(reg) {
+        if reg.default_state_id(name) is .Some(sid) {
+            return .Some(sid)
+        }
+    }
+    .None
+}
+
+priv fn es_with_prop(srv: ServerState, st: u32, key: str, val: str) -> Option<u32> {
+    srv.stage6.blocks.with_prop(st, key, val)
+}
+
+priv fn es_with_prop_num(srv: ServerState, st: u32, key: str, num: i32) -> Option<u32> {
+    srv.stage6.blocks.with_prop_num(st, key, num)
+}
+
+priv fn es_prop_true(srv: ServerState, st: u32, key: str) -> bool {
+    srv.stage6.blocks.state_prop_true(st, key)
+}
+
+priv fn es_prop_num(srv: ServerState, st: u32, key: str) -> i32 {
+    srv.stage6.blocks.state_prop_num(st, key) ?? 0i32
+}
+
+priv fn es_next_float(mut srv: ServerState) -> f32 {
+    let rng = srv.stage6.random_tick_rng
+    let v = rng.next_float()
+    srv.stage6.random_tick_rng = rng
+    v
+}
+
+priv fn es_next_double(mut srv: ServerState) -> f64 {
+    let rng = srv.stage6.random_tick_rng
+    let v = rng.next_double()
+    srv.stage6.random_tick_rng = rng
+    v
+}
+
+priv fn es_next_int_bounded(mut srv: ServerState, bound: i32) -> i32 {
+    let rng = srv.stage6.random_tick_rng
+    let v = rng.next_int_bounded(bound)
+    srv.stage6.random_tick_rng = rng
+    v
+}
+
+priv fn es_schedule(mut srv: ServerState, pos: xb_math.BlockPos, delay: u64) {
+    let due = srv.tick + delay
+    srv.stage6.sensor_due.insert(pos.pack_long(), due)
+}
+
+priv fn es_has_due(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    srv.stage6.sensor_due.contains(pos.pack_long())
+}
+
+priv fn es_sound(
+    mut srv: ServerState,
+    sound_id: str,
+    pos: xb_math.BlockPos,
+    volume: f32,
+    pitch: f32,
+) needs { xb_net.NetTransport } {
+    broadcast_sound(
+        mut srv,
+        sound_id,
+        xb_proto.SOUND_SRC_BLOCKS,
+        pos.x.to_f64() + 0.5,
+        pos.y.to_f64() + 0.5,
+        pos.z.to_f64() + 0.5,
+        volume,
+        pitch,
+        .None,
+    )
+}
+
+
+/// Changes the block state at `pos` in the active dimension and fans the
+/// mutation out through Stage 6 (redstone, fluids, block entities, sync).
+priv fn es_set_state(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    new_state: u32,
+) -> bool needs { xb_net.NetTransport } {
+    let old_state = srv.world.get_block(pos)
+    if old_state == new_state {
+        return false
+    }
+    if set_block_and_propagate(mut srv, pos, new_state) {
+        stage6_on_block_mutated(mut srv, pos, old_state, new_state)
+        return true
+    }
+    false
+}
+
+priv fn es_notify_redstone(mut srv: ServerState, pos: xb_math.BlockPos) {
+    srv.stage6.redstone.notify_block_changed(mut srv.world, pos, srv.tick)
+}
+
+priv fn es_has_neighbor_signal(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    xb_redstone.has_neighbor_signal(srv.stage6.redstone, srv.world, pos)
+}
+
+priv fn es_player_height(s: Session) -> f64 {
+    if s.sneaking { 1.5 } else { xb_player.PLAYER_HEIGHT }
+}
+
+priv fn es_player_can_freeze(srv: ServerState, s: Session) -> bool {
+    if s.vitals.gamemode == .Spectator {
+        return false
+    }
+    let slot = xb_menu.SLOT_ARMOR_START
+    while slot <= xb_menu.SLOT_ARMOR_END {
+        if slot < s.inventory.slots.len() {
+            let st = s.inventory.slots[slot]
+            if !xb_menu.is_empty(st) {
+                let n = item_name_by_id(srv, st.item_id)
+                if n == "minecraft:leather_helmet" || n == "minecraft:leather_chestplate"
+                    || n == "minecraft:leather_leggings" || n == "minecraft:leather_boots" {
+                    return false
+                }
+            }
+        }
+        slot += 1u64
+    }
+    true
+}
+
+priv fn es_collision_empty(srv: ServerState, st: u32) -> bool {
+    if srv.block_registry is .Some(reg) {
+        return reg.collision_boxes(st).len() == 0u64
+    }
+    let meta = srv.stage6.blocks.meta(st)
+    !meta.solid_support && !meta.is_air && !meta.liquid
+}
+
+priv fn es_step(pos: xb_math.BlockPos, d: xb_math.Direction, n: i32) -> xb_math.BlockPos {
+    pos.offset_dir(d, n)
+}
+
+// ---------------------------------------------------------------------------
+// Entity box scans (players, mobs, items, orbs, extras)
+// ---------------------------------------------------------------------------
+
+priv fn es_player_box(s: Session) -> xb_math.Aabb {
+    let h = es_player_height(s)
+    xb_math.Aabb.new(
+        s.x - xb_player.PLAYER_HALF_WIDTH,
+        s.y,
+        s.z - xb_player.PLAYER_HALF_WIDTH,
+        s.x + xb_player.PLAYER_HALF_WIDTH,
+        s.y + h,
+        s.z + xb_player.PLAYER_HALF_WIDTH,
+    )
+}
+
+
+priv fn es_mob_is_living(kind: xb_mobs.MobKind) -> bool {
+    kind != .Boat && kind != .Minecart
+}
+
+priv fn es_mob_ignores_triggers(kind: xb_mobs.MobKind) -> bool {
+    kind == .Bat
+}
+
+priv fn es_item_box(x: f64, y: f64, z: f64) -> xb_math.Aabb {
+    xb_math.Aabb.new(x - 0.125, y, z - 0.125, x + 0.125, y + 0.25, z + 0.125)
+}
+
+priv fn es_orb_box(x: f64, y: f64, z: f64) -> xb_math.Aabb {
+    xb_math.Aabb.new(x - 0.25, y, z - 0.25, x + 0.25, y + 0.5, z + 0.25)
+}
+
+// ---------------------------------------------------------------------------
+// Pressure plates
+// ---------------------------------------------------------------------------
+
+priv fn es_plate_touch_box(pos: xb_math.BlockPos) -> xb_math.Aabb {
+    let fx = pos.x.to_f64()
+    let fy = pos.y.to_f64()
+    let fz = pos.z.to_f64()
+    xb_math.Aabb.new(
+        fx + 1.0 / 16.0,
+        fy,
+        fz + 1.0 / 16.0,
+        fx + 15.0 / 16.0,
+        fy + 0.25,
+        fz + 15.0 / 16.0,
+    )
+}
+
+priv fn es_plate_weighted_max(srv: ServerState, st: u32) -> i32 {
+    let tbl = srv.stage6.blocks
+    if st == 0u32 {
+        return 0
+    }
+    let heavy_id = tbl.block_id_of_name("minecraft:heavy_weighted_pressure_plate")
+    let light_id = tbl.block_id_of_name("minecraft:light_weighted_pressure_plate")
+    let bid = tbl.block_id_of_state(st)
+    if heavy_id != 0u32 && bid == heavy_id {
+        return 150
+    }
+    if light_id != 0u32 && bid == light_id {
+        return 15
+    }
+    0
+}
+
+priv fn es_plate_mobs_only(srv: ServerState, st: u32) -> bool {
+    let tbl = srv.stage6.blocks
+    if st == 0u32 {
+        return false
+    }
+    let bid = tbl.block_id_of_state(st)
+    let stone_id = tbl.block_id_of_name("minecraft:stone_pressure_plate")
+    let black_id = tbl.block_id_of_name("minecraft:polished_blackstone_pressure_plate")
+    (stone_id != 0u32 && bid == stone_id) || (black_id != 0u32 && bid == black_id)
+}
+
+priv fn es_plate_current_signal(srv: ServerState, st: u32, weighted: bool) -> i32 {
+    if weighted {
+        return es_prop_num(srv, st, "power")
+    }
+    if es_prop_true(srv, st, "powered") {
+        15
+    } else {
+        0
+    }
+}
+
+priv fn es_plate_with_signal(srv: ServerState, st: u32, strength: i32) -> Option<u32> {
+    let weighted = es_plate_weighted_max(srv, st) > 0
+    if weighted {
+        return es_with_prop_num(srv, st, "power", strength)
+    }
+    if strength > 0 {
+        es_with_prop(srv, st, "powered", "true")
+    } else {
+        es_with_prop(srv, st, "powered", "false")
+    }
+}
+
+priv fn es_plate_delay(srv: ServerState, st: u32) -> u64 {
+    if es_plate_weighted_max(srv, st) > 0 {
+        ES_PLATE_DELAY_WEIGHTED
+    } else {
+        ES_PLATE_DELAY_BASIC
+    }
+}
+
+priv fn es_plate_click_sound(srv: ServerState, st: u32, pressed: bool) -> str {
+    if es_plate_weighted_max(srv, st) > 0 {
+        if pressed { "minecraft:block.metal_pressure_plate.click_on" } else { "minecraft:block.metal_pressure_plate.click_off" }
+    } else {
+        let tbl = srv.stage6.blocks
+        let bid = tbl.block_id_of_state(st)
+        if bid == tbl.block_id_of_name("minecraft:stone_pressure_plate")
+            || bid == tbl.block_id_of_name("minecraft:polished_blackstone_pressure_plate")
+        {
+            if pressed { "minecraft:block.stone_pressure_plate.click_on" } else { "minecraft:block.stone_pressure_plate.click_off" }
+        } else if bid == tbl.block_id_of_name("minecraft:cherry_pressure_plate") {
+            if pressed { "minecraft:block.cherry_wood_pressure_plate.click_on" } else { "minecraft:block.cherry_wood_pressure_plate.click_off" }
+        } else if bid == tbl.block_id_of_name("minecraft:crimson_pressure_plate")
+            || bid == tbl.block_id_of_name("minecraft:warped_pressure_plate")
+        {
+            if pressed { "minecraft:block.nether_wood_pressure_plate.click_on" } else { "minecraft:block.nether_wood_pressure_plate.click_off" }
+        } else if bid == tbl.block_id_of_name("minecraft:bamboo_pressure_plate") {
+            if pressed { "minecraft:block.bamboo_wood_pressure_plate.click_on" } else { "minecraft:block.bamboo_wood_pressure_plate.click_off" }
+        } else {
+            if pressed { "minecraft:block.wooden_pressure_plate.click_on" } else { "minecraft:block.wooden_pressure_plate.click_off" }
+        }
+    }
+}
+
+/// Counts entities whose boxes overlap `area` in the active dimension.
+/// Spectators and vanished players are excluded; `living_only` restricts to
+/// living mobs and players; ignoring-trigger kinds are always excluded.
+priv fn es_count_entities_in_box(srv: ServerState, area: xb_math.Aabb, living_only: bool) -> u64 {
+    let total: u64 = 0u64
+    let active = srv.active_dim
+    // Players.
+    let pkeys = srv.play_conns.items_view()
+    for i in 0..pkeys.len() {
+        let cid = pkeys[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != active {
+            continue
+        }
+        if srv.vanished_players.contains(cid) {
+            continue
+        }
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if s.vitals.gamemode == .Spectator {
+                continue
+            }
+            if es_player_box(s).intersects(area) {
+                total += 1u64
+            }
+        }
+    }
+    // Mobs.
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        let n = srv.stage8.mobs.hot.len()
+        for i in 0..n {
+            if !v.alive[i] {
+                continue
+            }
+            let eid = v.entity_id[i]
+            let dim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
+            if dim != active {
+                continue
+            }
+            let .Some(kind) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
+            if es_mob_ignores_triggers(kind) {
+                continue
+            }
+            if living_only && !es_mob_is_living(kind) {
+                continue
+            }
+            let spec = xb_mobs.mob_spec(kind)
+            let hw = spec.width * 0.5
+            let b = xb_math.Aabb.new(v.x[i] - hw, v.y[i], v.z[i] - hw, v.x[i] + hw, v.y[i] + spec.height, v.z[i] + hw)
+            if b.intersects(area) {
+                total += 1u64
+            }
+        }
+    }
+    // Dropped items.
+    if !living_only && srv.entities.rows.len() != 0u64 {
+        let v = srv.entities.rows.view_of()
+        let n = srv.entities.rows.len()
+        for i in 0..n {
+            if !v.alive[i] || v.kind[i] != xb_entity.EntityKind.DroppedItem {
+                continue
+            }
+            let eid = v.entity_id[i]
+            let dim = srv.stage8.entity_dims.lookup(eid) ?? 0u8
+            if dim != active {
+                continue
+            }
+            if es_item_box(v.x[i], v.y[i], v.z[i]).intersects(area) {
+                total += 1u64
+            }
+        }
+    }
+    // XP orbs.
+    if !living_only && !srv.stage8.xp_orbs.is_empty() {
+        for i in 0..srv.stage8.xp_orbs.len() {
+            let orb = srv.stage8.xp_orbs[i]
+            if !orb.alive || orb.dim != active {
+                continue
+            }
+            if es_orb_box(orb.x, orb.y, orb.z).intersects(area) {
+                total += 1u64
+            }
+        }
+    }
+    // Extras (projectiles, TNT, slimes).
+    if !living_only && !srv.stage8.extras.is_empty() {
+        for i in 0..srv.stage8.extras.len() {
+            let e = srv.stage8.extras[i]
+            if !e.alive || e.dim != active {
+                continue
+            }
+            let (w, h) = s8_extra_dims(e.kind, e.size)
+            let b = xb_math.Aabb.new(e.x - w / 2.0, e.y, e.z - w / 2.0, e.x + w / 2.0, e.y + h, e.z + w / 2.0)
+            if b.intersects(area) {
+                total += 1u64
+            }
+        }
+    }
+    total
+}
+
+priv fn es_plate_signal_strength_extra(
+    srv: ServerState,
+    pos: xb_math.BlockPos,
+    st: u32,
+    extra: Option<xb_math.Aabb>,
+) -> i32 {
+    let area = es_plate_touch_box(pos)
+    let max_w = es_plate_weighted_max(srv, st)
+    if max_w > 0 {
+        let mut_count = es_count_entities_in_box(srv, area, false)
+        if extra is .Some(eb) {
+            if eb.intersects(area) {
+                mut_count = mut_count + 1u64
+            }
+        }
+        let count = mut_count
+        let capped = if count > max_w.to_u64() { max_w.to_u64() } else { count }
+        if capped == 0u64 {
+            return 0
+        }
+        let percent = capped.to_f32() / max_w.to_f32()
+        return (percent * 15.0f32).ceil().to_i32()
+    }
+    let mut_count = es_count_entities_in_box(srv, area, es_plate_mobs_only(srv, st))
+    if extra is .Some(eb) {
+        if eb.intersects(area) {
+            mut_count = mut_count + 1u64
+        }
+    }
+    if mut_count > 0u64 { 15 } else { 0 }
+}
+
+priv fn es_plate_check(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    source_eid: i32,
+    extra: Option<xb_math.Aabb>,
+) needs { xb_net.NetTransport } {
+    let _ = source_eid
+    let st = srv.world.get_block(pos)
+    if (es_mask(srv, st) & xb_blocks.SENSOR_PRESSURE_PLATE) == 0u32 {
+        return
+    }
+    let weighted = es_plate_weighted_max(srv, st) > 0
+    let current = es_plate_current_signal(srv, st, weighted)
+    let strength = es_plate_signal_strength_extra(srv, pos, st, extra)
+    let was_on = current > 0
+    let is_on = strength > 0
+    if current != strength {
+        if es_plate_with_signal(srv, st, strength) is .Some(next_st) {
+            if es_set_state(mut srv, pos, next_st) {
+                let below = pos.offset(0, -1, 0)
+                es_notify_redstone(mut srv, below)
+            }
+        }
+    }
+    if !is_on && was_on {
+        let snd = es_plate_click_sound(srv, st, false)
+        es_sound(mut srv, snd, pos, 1.0f32, 1.0f32)
+    } else if is_on && !was_on {
+        let snd = es_plate_click_sound(srv, st, true)
+        es_sound(mut srv, snd, pos, 1.0f32, 1.0f32)
+    }
+    if is_on {
+        let delay = es_plate_delay(srv, st)
+        es_schedule(mut srv, pos, delay)
+    }
+}
+
+priv fn es_plate_entity_inside(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    source_eid: i32,
+    extra: Option<xb_math.Aabb>,
+) needs { xb_net.NetTransport } {
+    let st = srv.world.get_block(pos)
+    if (es_mask(srv, st) & xb_blocks.SENSOR_PRESSURE_PLATE) == 0u32 {
+        return
+    }
+    let weighted = es_plate_weighted_max(srv, st) > 0
+    if es_plate_current_signal(srv, st, weighted) != 0 {
+        return
+    }
+    es_plate_check(mut srv, pos, source_eid, extra)
+}
+
+priv fn es_plate_scheduled_tick(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    st: u32,
+) needs { xb_net.NetTransport } {
+    let weighted = es_plate_weighted_max(srv, st) > 0
+    if es_plate_current_signal(srv, st, weighted) > 0 {
+        es_plate_check(mut srv, pos, -1, .None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tripwire and tripwire hooks
+// ---------------------------------------------------------------------------
+
+priv fn es_tripwire_with_flag(srv: ServerState, st: u32, key: str, on: bool) -> u32 {
+    let val = if on { "true" } else { "false" }
+    match es_with_prop(srv, st, key, val) {
+        .Some(ns) => ns,
+        .None => st,
+    }
+}
+
+priv fn es_tripwire_trigger_box(srv: ServerState, pos: xb_math.BlockPos, st: u32) -> xb_math.Aabb {
+    let attached = es_prop_true(srv, st, "attached")
+    let y0 = if attached { 0.0625 } else { 0.0 }
+    let y1 = if attached { 0.15625 } else { 0.5 }
+    let fx = pos.x.to_f64()
+    let fy = pos.y.to_f64()
+    let fz = pos.z.to_f64()
+    xb_math.Aabb.new(fx, fy + y0, fz, fx + 1.0, fy + y1, fz + 1.0)
+}
+
+priv fn es_tripwire_emit_state(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    attached: bool,
+    powered: bool,
+    was_attached: bool,
+    was_powered: bool,
+) needs { xb_net.NetTransport } {
+    if powered && !was_powered {
+        es_sound(mut srv, "minecraft:block.tripwire.click_on", pos, 0.4f32, 0.6f32)
+    } else if !powered && was_powered {
+        es_sound(mut srv, "minecraft:block.tripwire.click_off", pos, 0.4f32, 0.5f32)
+    } else if attached && !was_attached {
+        es_sound(mut srv, "minecraft:block.tripwire.attach", pos, 0.4f32, 0.7f32)
+    } else if !attached && was_attached {
+        let r = es_next_float(mut srv)
+        let pitch = 1.2f32 / (r * 0.2f32 + 0.9f32)
+        es_sound(mut srv, "minecraft:block.tripwire.detach", pos, 0.4f32, pitch)
+    }
+}
+
+priv fn es_tripwire_notify_neighbors(mut srv: ServerState, pos: xb_math.BlockPos, d: xb_math.Direction) {
+    es_notify_redstone(mut srv, pos)
+    let front = d.opposite()
+    es_notify_redstone(mut srv, pos.offset_dir(front, 1))
+}
+
+priv fn es_tripwire_calculate_state(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+    being_destroyed: bool,
+    can_update: bool,
+    wire_source: i32,
+    wire_source_state: Option<u32>,
+) needs { xb_net.NetTransport } {
+    let .Some(d) = es_facing(srv, state) else { return }
+    let was_attached = es_prop_true(srv, state, "attached")
+    let was_powered = es_prop_true(srv, state, "powered")
+    let attached: bool = !being_destroyed
+    let powered: bool = false
+    let receiver_pos: i32 = 0i32
+    let wire_states: [u32; 42] = [u32.MAX; 42]
+    let i = 1i32
+    while i < ES_TRIPWIRE_LIMIT {
+        let spot = es_step(pos, d, i)
+        let wire0 = srv.world.get_block(spot)
+        let wmask = es_mask(srv, wire0)
+        if (wmask & xb_blocks.SENSOR_TRIPWIRE_HOOK) != 0u32 {
+            if es_facing(srv, wire0) is .Some(wf) {
+                if wf == d.opposite() {
+                    receiver_pos = i
+                }
+            }
+            break
+        }
+        if (wmask & xb_blocks.SENSOR_TRIPWIRE) == 0u32 && i != wire_source {
+            attached = false
+        } else {
+            let wire: u32 = wire0
+            if i == wire_source {
+                if wire_source_state is .Some(ws) {
+                    wire = ws
+                }
+            }
+            let armed = !es_prop_true(srv, wire, "disarmed")
+            let wire_powered = es_prop_true(srv, wire, "powered")
+            if armed && wire_powered {
+                powered = true
+            }
+            wire_states[i.to_u64()] = wire
+            if i == wire_source {
+                es_schedule(mut srv, pos, ES_TRIPWIRE_RECHECK)
+                if !armed {
+                    attached = false
+                }
+            }
+        }
+        i += 1i32
+    }
+    if receiver_pos <= 1i32 {
+        attached = false
+    }
+    if !attached {
+        powered = false
+    }
+    let .Some(def) = es_default_state(srv, "minecraft:tripwire_hook") else { return }
+    let new_base = es_tripwire_with_flag(srv, def, "attached", attached)
+    let new_state = es_tripwire_with_flag(srv, new_base, "powered", powered)
+
+    if receiver_pos > 0i32 {
+        let spot = es_step(pos, d, receiver_pos)
+        let opp = d.opposite()
+        let recv_st = match es_with_prop(srv, new_state, "facing", es_dir_name(opp)) {
+            .Some(ns) => ns,
+            .None => new_state,
+        }
+        let _ = es_set_state(mut srv, spot, recv_st)
+        es_tripwire_notify_neighbors(mut srv, spot, opp)
+        let src_st = srv.world.get_block(pos)
+        if (es_mask(srv, src_st) & xb_blocks.SENSOR_TRIPWIRE_HOOK) == 0u32 {
+            es_tripwire_on_removed(mut srv, new_state, pos)
+            return
+        }
+        es_tripwire_emit_state(mut srv, spot, attached, powered, was_attached, was_powered)
+    }
+
+    es_tripwire_emit_state(mut srv, pos, attached, powered, was_attached, was_powered)
+    if !being_destroyed {
+        let src_st = match es_with_prop(srv, new_state, "facing", es_dir_name(d)) {
+            .Some(ns) => ns,
+            .None => new_state,
+        }
+        let _ = es_set_state(mut srv, pos, src_st)
+        if can_update {
+            es_tripwire_notify_neighbors(mut srv, pos, d)
+        }
+    }
+
+    if was_attached != attached {
+        let j = 1i32
+        while j < receiver_pos {
+            let wire_data = wire_states[j.to_u64()]
+            if wire_data != u32.MAX {
+                let at = es_step(pos, d, j)
+                let at_state = srv.world.get_block(at)
+                let amask = es_mask(srv, at_state)
+                if (amask & xb_blocks.SENSOR_TRIPWIRE) != 0u32 || (amask & xb_blocks.SENSOR_TRIPWIRE_HOOK) != 0u32 {
+                    let upd = es_tripwire_with_flag(srv, wire_data, "attached", attached)
+                    let _ = es_set_state(mut srv, at, upd)
+                }
+            }
+            j += 1i32
+        }
+    }
+}
+
+priv fn es_tripwire_on_removed(
+    mut srv: ServerState,
+    state: u32,
+    pos: xb_math.BlockPos,
+) needs { xb_net.NetTransport } {
+    let attached = es_prop_true(srv, state, "attached")
+    let powered = es_prop_true(srv, state, "powered")
+    if attached || powered {
+        es_tripwire_calculate_state(mut srv, pos, state, true, false, -1, .None)
+    }
+    if powered {
+        if es_facing(srv, state) is .Some(d) {
+            es_tripwire_notify_neighbors(mut srv, pos, d)
+        }
+    }
+}
+
+priv fn es_tripwire_hook_tick(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+) needs { xb_net.NetTransport } {
+    es_tripwire_calculate_state(mut srv, pos, state, false, true, -1, .None)
+}
+
+priv fn es_tripwire_hook_placed(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+) needs { xb_net.NetTransport } {
+    es_tripwire_calculate_state(mut srv, pos, state, false, false, -1, .None)
+}
+
+priv fn es_tripwire_update_source(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+) needs { xb_net.NetTransport } {
+    let dirs: [xb_math.Direction; 2] = [xb_math.Direction.South, xb_math.Direction.West]
+    for di in 0..2u64 {
+        let d = dirs[di]
+        let i = 1i32
+        while i < ES_TRIPWIRE_LIMIT {
+            let spot = es_step(pos, d, i)
+            let blk = srv.world.get_block(spot)
+            let bmask = es_mask(srv, blk)
+            if (bmask & xb_blocks.SENSOR_TRIPWIRE_HOOK) != 0u32 {
+                if es_facing(srv, blk) is .Some(hf) {
+                    if hf == d.opposite() {
+                        es_tripwire_calculate_state(mut srv, spot, blk, false, true, i, .Some(state))
+                    }
+                }
+                break
+            }
+            if (bmask & xb_blocks.SENSOR_TRIPWIRE) == 0u32 {
+                break
+            }
+            i += 1i32
+        }
+    }
+}
+
+priv fn es_tripwire_string_on_place(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+) needs { xb_net.NetTransport } {
+    es_tripwire_update_source(mut srv, pos, state)
+}
+
+priv fn es_tripwire_string_removed(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+) needs { xb_net.NetTransport } {
+    let powered_old = es_tripwire_with_flag(srv, old_state, "powered", true)
+    es_tripwire_update_source(mut srv, pos, powered_old)
+}
+
+priv fn es_tripwire_check_pressed_with(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    should_be_pressed: bool,
+) needs { xb_net.NetTransport } {
+    let state = srv.world.get_block(pos)
+    if (es_mask(srv, state) & xb_blocks.SENSOR_TRIPWIRE) == 0u32 {
+        return
+    }
+    let was_pressed = es_prop_true(srv, state, "powered")
+    if should_be_pressed != was_pressed {
+        let new_state = es_tripwire_with_flag(srv, state, "powered", should_be_pressed)
+        if es_set_state(mut srv, pos, new_state) {
+            es_tripwire_update_source(mut srv, pos, new_state)
+        }
+    }
+    if should_be_pressed {
+        es_schedule(mut srv, pos, ES_TRIPWIRE_RECHECK)
+    } else if was_pressed {
+        es_schedule(mut srv, pos, 1u64)
+    }
+}
+
+priv fn es_tripwire_check_pressed(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+) needs { xb_net.NetTransport } {
+    let state = srv.world.get_block(pos)
+    let area = es_tripwire_trigger_box(srv, pos, state)
+    let pressed = es_any_entity_in_box(srv, area)
+    es_tripwire_check_pressed_with(mut srv, pos, pressed)
+}
+
+priv fn es_tripwire_string_tick(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+) needs { xb_net.NetTransport } {
+    let state = srv.world.get_block(pos)
+    if (es_mask(srv, state) & xb_blocks.SENSOR_TRIPWIRE) == 0u32 {
+        return
+    }
+    if es_prop_true(srv, state, "powered") {
+        es_tripwire_check_pressed(mut srv, pos)
+    }
+}
+
+priv fn es_tripwire_string_entity_inside(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+) needs { xb_net.NetTransport } {
+    let state = srv.world.get_block(pos)
+    if (es_mask(srv, state) & xb_blocks.SENSOR_TRIPWIRE) == 0u32 {
+        return
+    }
+    if es_prop_true(srv, state, "powered") || es_has_due(srv, pos) {
+        return
+    }
+    es_tripwire_check_pressed_with(mut srv, pos, true)
+}
+
+/// True when any entity that does not ignore block triggers overlaps `area`
+/// in the active dimension (spectators and vanished players excluded).
+priv fn es_any_entity_in_box(srv: ServerState, area: xb_math.Aabb) -> bool {
+    let active = srv.active_dim
+    let pkeys = srv.play_conns.items_view()
+    for i in 0..pkeys.len() {
+        let cid = pkeys[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != active {
+            continue
+        }
+        if srv.vanished_players.contains(cid) {
+            continue
+        }
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if s.vitals.gamemode == .Spectator {
+                continue
+            }
+            if es_player_box(s).intersects(area) {
+                return true
+            }
+        }
+    }
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        let n = srv.stage8.mobs.hot.len()
+        for i in 0..n {
+            if !v.alive[i] {
+                continue
+            }
+            let eid = v.entity_id[i]
+            let dim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
+            if dim != active {
+                continue
+            }
+            let .Some(kind) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
+            if es_mob_ignores_triggers(kind) {
+                continue
+            }
+            let spec = xb_mobs.mob_spec(kind)
+            let hw = spec.width * 0.5
+            let b = xb_math.Aabb.new(v.x[i] - hw, v.y[i], v.z[i] - hw, v.x[i] + hw, v.y[i] + spec.height, v.z[i] + hw)
+            if b.intersects(area) {
+                return true
+            }
+        }
+    }
+    if srv.entities.rows.len() != 0u64 {
+        let v = srv.entities.rows.view_of()
+        let n = srv.entities.rows.len()
+        for i in 0..n {
+            if !v.alive[i] || v.kind[i] != xb_entity.EntityKind.DroppedItem {
+                continue
+            }
+            let eid = v.entity_id[i]
+            let dim = srv.stage8.entity_dims.lookup(eid) ?? 0u8
+            if dim != active {
+                continue
+            }
+            if es_item_box(v.x[i], v.y[i], v.z[i]).intersects(area) {
+                return true
+            }
+        }
+    }
+    if !srv.stage8.xp_orbs.is_empty() {
+        for i in 0..srv.stage8.xp_orbs.len() {
+            let orb = srv.stage8.xp_orbs[i]
+            if !orb.alive || orb.dim != active {
+                continue
+            }
+            if es_orb_box(orb.x, orb.y, orb.z).intersects(area) {
+                return true
+            }
+        }
+    }
+    if !srv.stage8.extras.is_empty() {
+        for i in 0..srv.stage8.extras.len() {
+            let e = srv.stage8.extras[i]
+            if !e.alive || e.dim != active {
+                continue
+            }
+            let (w, h) = s8_extra_dims(e.kind, e.size)
+            let b = xb_math.Aabb.new(e.x - w / 2.0, e.y, e.z - w / 2.0, e.x + w / 2.0, e.y + h, e.z + w / 2.0)
+            if b.intersects(area) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Big dripleaf
+// ---------------------------------------------------------------------------
+
+priv fn es_dripleaf_set_tilt(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+    tilt: str,
+    sound: Option<str>,
+) needs { xb_net.NetTransport } {
+    if es_with_prop(srv, state, "tilt", tilt) is .Some(next_st) {
+        let _ = es_set_state(mut srv, pos, next_st)
+    }
+    if sound is .Some(snd) {
+        let pitch = 0.8f32 + es_next_float(mut srv) * 0.4f32
+        es_sound(mut srv, snd, pos, 1.0f32, pitch)
+    }
+    if tilt == "unstable" || tilt == "partial" {
+        es_schedule(mut srv, pos, ES_DRIPLEAF_TILT_DELAY)
+    } else if tilt == "full" {
+        es_schedule(mut srv, pos, ES_DRIPLEAF_FULL_DELAY)
+    }
+}
+
+priv fn es_dripleaf_reset_tilt(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+) needs { xb_net.NetTransport } {
+    let old_tilt = match srv.stage6.blocks.state_prop(state, "tilt") {
+        .Some(v) => v,
+        .None => "none",
+    }
+    if es_with_prop(srv, state, "tilt", "none") is .Some(next_st) {
+        let _ = es_set_state(mut srv, pos, next_st)
+    }
+    if old_tilt != "none" {
+        let pitch = 0.8f32 + es_next_float(mut srv) * 0.4f32
+        es_sound(mut srv, "minecraft:block.big_dripleaf.tilt_up", pos, 1.0f32, pitch)
+    }
+}
+
+priv fn es_dripleaf_tick(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+) needs { xb_net.NetTransport } {
+    if es_has_neighbor_signal(srv, pos) {
+        es_dripleaf_reset_tilt(mut srv, pos, state)
+        return
+    }
+    let tilt = match srv.stage6.blocks.state_prop(state, "tilt") {
+        .Some(v) => v,
+        .None => return,
+    }
+    if tilt == "unstable" {
+        es_dripleaf_set_tilt(mut srv, pos, state, "partial", .Some("minecraft:block.big_dripleaf.tilt_down"))
+    } else if tilt == "partial" {
+        es_dripleaf_set_tilt(mut srv, pos, state, "full", .Some("minecraft:block.big_dripleaf.tilt_down"))
+    } else if tilt == "full" {
+        es_dripleaf_reset_tilt(mut srv, pos, state)
+    }
+}
+
+priv fn es_dripleaf_entity_tilt(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    feet_y: f64,
+    on_ground: bool,
+) needs { xb_net.NetTransport } {
+    let state = srv.world.get_block(pos)
+    if (es_mask(srv, state) & xb_blocks.SENSOR_BIG_DRIPLEAF) == 0u32 {
+        return
+    }
+    let tilt = match srv.stage6.blocks.state_prop(state, "tilt") {
+        .Some(v) => v,
+        .None => return,
+    }
+    if tilt != "none" {
+        return
+    }
+    if !(on_ground && feet_y > pos.y.to_f64() + 0.6875) {
+        return
+    }
+    if es_has_neighbor_signal(srv, pos) {
+        return
+    }
+    es_dripleaf_set_tilt(mut srv, pos, state, "unstable", .None)
+}
+
+/// `TripWireBlock.playerWillDestroy`: shears in the main hand disarm the
+/// string before it breaks, so the removal pulse sees the disarmed state.
+pub fn es_tripwire_dig_state(mut srv: ServerState, s: Session, pos: xb_math.BlockPos) -> u32 {
+    let st = srv.world.get_block(pos)
+    if (es_mask(srv, st) & xb_blocks.SENSOR_TRIPWIRE) == 0u32 {
+        return st
+    }
+    if es_prop_true(srv, st, "disarmed") {
+        return st
+    }
+    let sel_u8 = if s.inventory.selected > 8u8 { 8u8 } else { s.inventory.selected }
+    let sel = xb_menu.SLOT_HOTBAR_START + sel_u8.to_u64()
+    if sel >= s.inventory.slots.len() {
+        return st
+    }
+    let held_name = item_name_by_id(srv, s.inventory.slots[sel].item_id)
+    if held_name != "minecraft:shears" {
+        return st
+    }
+    if es_with_prop(srv, st, "disarmed", "true") is .Some(disarmed) {
+        let _ = srv.world.set_block_checked(pos, disarmed)
+        return disarmed
+    }
+    st
+}
+
+pub fn es_target_block_hit(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    face: xb_math.Direction,
+    hit_x: f64,
+    hit_y: f64,
+    hit_z: f64,
+    is_arrow: bool,
+    projectile_eid: i32,
+    projectile_kind: u8,
+) -> i32 needs { xb_net.NetTransport } {
+    let st = srv.world.get_block(pos)
+    if (es_mask(srv, st) & xb_blocks.SENSOR_TARGET) == 0u32 {
+        return 0
+    }
+    let pkey = pos.pack_long()
+    if srv.stage6.target_reset.contains(pkey) {
+        return 0
+    }
+    let dx = hit_x - (pos.x.to_f64() + 0.5)
+    let dy = hit_y - (pos.y.to_f64() + 0.5)
+    let dz = hit_z - (pos.z.to_f64() + 0.5)
+    let dist_x = if face == .East || face == .West { dx.abs() } else { 0.0 }
+    let dist_y = if face == .Up || face == .Down { dy.abs() } else { 0.0 }
+    let dist_z = if face == .North || face == .South { dz.abs() } else { 0.0 }
+    let distance = match face {
+        .Up | .Down => std.f64.max(dist_x, dist_z),
+        .North | .South => std.f64.max(dist_x, dist_y),
+        .East | .West => std.f64.max(dist_y, dist_z),
+    }
+    let t = std.f64.max(0.0, std.f64.min(1.0, (0.5 - distance) / 0.5))
+    let raw = xb_math.ceil_f64(15.0 * t)
+    let power: i32 = if raw < 1 { 1 } else { raw }
+    if es_with_prop_num(srv, st, "power", power) is .Some(next_st) {
+        let _ = es_set_state(mut srv, pos, next_st)
+    }
+    let duration: u64 = if is_arrow { 20u64 } else { 8u64 }
+    let due = srv.tick + duration
+    srv.stage6.target_reset.insert(pkey, due)
+    let owner_eid = s8_extra_owner_eid(srv, projectile_eid, projectile_kind)
+    if owner_eid != 0i32 {
+        if find_conn_by_entity_id(srv, owner_eid) is .Some(cid) {
+            let tname = if srv.sessions.get_view(cid) is .Some(ts) { ts.name.clone() } else { "" }
+            if !tname.is_empty() {
+                award_custom_holder(mut srv, tname, "minecraft:target_hit")
+            }
+            adv_on_target_hit(mut srv, cid, projectile_eid, power)
+        }
+    }
+    power
+}
+
+pub fn es_big_dripleaf_projectile_tilt(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+) needs { xb_net.NetTransport } {
+    let state = srv.world.get_block(pos)
+    if (es_mask(srv, state) & xb_blocks.SENSOR_BIG_DRIPLEAF) == 0u32 {
+        return
+    }
+    es_dripleaf_set_tilt(mut srv, pos, state, "full", .Some("minecraft:block.big_dripleaf.tilt_down"))
+}
+
+// ---------------------------------------------------------------------------
+// Turtle eggs and farmland
+// ---------------------------------------------------------------------------
+
+/// Breaker classes for `TurtleEggBlock.canDestroyEgg` / `fallOn`.
+/// 0 = not living or immune (turtle, bat); 1 = player; 2 = living mob; 3 = zombie.
+priv fn es_egg_can_destroy(breaker: u8, mob_griefing: bool) -> bool {
+    if breaker == 1u8 {
+        return true
+    }
+    if breaker == 2u8 || breaker == 3u8 {
+        return mob_griefing
+    }
+    false
+}
+
+priv fn es_turtle_egg_decrease(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+) needs { xb_net.NetTransport } {
+    let pitch = 0.9f32 + es_next_float(mut srv) * 0.2f32
+    es_sound(mut srv, "minecraft:turtle_egg.break", pos, 0.7f32, pitch)
+    let eggs = es_prop_num(srv, state, "eggs")
+    if eggs <= 1 {
+        let air = srv.stage6.blocks.ids.air
+        let _ = es_set_state(mut srv, pos, air)
+        return
+    }
+    let next_eggs = eggs - 1
+    if es_with_prop_num(srv, state, "eggs", next_eggs) is .Some(next_st) {
+        let _ = es_set_state(mut srv, pos, next_st)
+    }
+    broadcast_level_event(mut srv, 2001, pos, state.cast_signed(), false, .None)
+}
+
+priv fn es_turtle_egg_destroy(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+    breaker: u8,
+    randomness: i32,
+) needs { xb_net.NetTransport } {
+    if (es_mask(srv, state) & xb_blocks.SENSOR_TURTLE_EGG) == 0u32 {
+        return
+    }
+    let mob_griefing = srv.stage7.gamerules.mob_griefing
+    if !es_egg_can_destroy(breaker, mob_griefing) {
+        return
+    }
+    if es_next_int_bounded(mut srv, randomness) != 0 {
+        return
+    }
+    es_turtle_egg_decrease(mut srv, pos, state)
+}
+
+priv fn es_turtle_egg_step_on(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+    breaker: u8,
+) needs { xb_net.NetTransport } {
+    es_turtle_egg_destroy(mut srv, pos, state, breaker, 100i32)
+}
+
+priv fn es_turtle_egg_fall_on(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+    breaker: u8,
+) needs { xb_net.NetTransport } {
+    if breaker == 3u8 {
+        return
+    }
+    es_turtle_egg_destroy(mut srv, pos, state, breaker, 3i32)
+}
+
+/// `FarmlandBlock.turnToBaseBlock`: dirt replaces farmland and entities
+/// resting on its 15/16 top slab are pushed up to y + 1.
+priv fn es_push_entities_up_from_farmland(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+) needs { xb_net.NetTransport } {
+    let active = srv.active_dim
+    let fx0 = pos.x.to_f64()
+    let fy0 = pos.y.to_f64()
+    let fz0 = pos.z.to_f64()
+    let top = fy0 + 0.9375
+    // Players.
+    let pp = srv.play_conns.items_view()
+    let pn = srv.play_conns.len()
+    for i in 0..pn {
+        let cid = pp[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != active {
+            continue
+        }
+        if srv.sessions.remove(cid) is .Some(s) {
+            if s.x + 0.3 > fx0 && s.x - 0.3 < fx0 + 1.0
+                && s.z + 0.3 > fz0 && s.z - 0.3 < fz0 + 1.0
+                && s.y > fy0 - 0.2 && s.y < fy0 + 1.0
+                && s.y + 1.8 > fy0 && s.y < top
+            {
+                s.y = fy0 + 1.0
+            }
+            srv.sessions.insert(cid, move s)
+        }
+    }
+    // Mobs.
+    if !srv.stage8.mobs.is_empty() {
+        let n = srv.stage8.mobs.hot.len()
+        for i in 0..n {
+            let alive = false
+            let eid: u32 = 0u32
+            let mx: f64 = 0.0
+            let my: f64 = 0.0
+            let mz: f64 = 0.0
+            let mkind: u8 = 0u8
+            {
+                let v = srv.stage8.mobs.hot.view_of()
+                if i < n {
+                    alive = v.alive[i]
+                    eid = v.entity_id[i]
+                    mx = v.x[i]
+                    my = v.y[i]
+                    mz = v.z[i]
+                    mkind = v.kind_id[i]
+                }
+            }
+            if !alive {
+                continue
+            }
+            let dim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
+            if dim != active {
+                continue
+            }
+            let .Some(kind) = xb_mobs.MobKind.from_id(mkind) else { continue }
+            let spec = xb_mobs.mob_spec(kind)
+            let hw = spec.width * 0.5
+            if mx + hw > fx0 && mx - hw < fx0 + 1.0
+                && mz + hw > fz0 && mz - hw < fz0 + 1.0
+                && my > fy0 - 0.2 && my < fy0 + 1.0
+                && my < top
+            {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                if i < n {
+                    v.y[i] = fy0 + 1.0
+                    v.on_ground[i] = true
+                }
+            }
+        }
+    }
+    // Dropped items.
+    if srv.entities.rows.len() != 0u64 {
+        let n = srv.entities.rows.len()
+        for i in 0..n {
+            let alive = false
+            let kind_ok = false
+            let ix: f64 = 0.0
+            let iy: f64 = 0.0
+            let iz: f64 = 0.0
+            let eid: i32 = 0i32
+            {
+                let v = srv.entities.rows.view_of()
+                if i < n {
+                    alive = v.alive[i]
+                    kind_ok = v.kind[i] == xb_entity.EntityKind.DroppedItem
+                    ix = v.x[i]
+                    iy = v.y[i]
+                    iz = v.z[i]
+                    eid = v.entity_id[i]
+                }
+            }
+            if !alive || !kind_ok {
+                continue
+            }
+            let dim = srv.stage8.entity_dims.lookup(eid) ?? 0u8
+            if dim != active {
+                continue
+            }
+            if ix + 0.125 > fx0 && ix - 0.125 < fx0 + 1.0
+                && iz + 0.125 > fz0 && iz - 0.125 < fz0 + 1.0
+                && iy > fy0 - 0.2 && iy < fy0 + 1.0
+                && iy < top
+            {
+                let v = srv.entities.rows.view_of_mut()
+                if i < n {
+                    v.y[i] = fy0 + 1.0
+                    v.on_ground[i] = true
+                }
+            }
+        }
+    }
+    // XP orbs.
+    if !srv.stage8.xp_orbs.is_empty() {
+        let orb_n = srv.stage8.xp_orbs.len()
+        for i in 0..orb_n {
+            let orb = srv.stage8.xp_orbs[i]
+            if !orb.alive || orb.dim != active {
+                continue
+            }
+            if orb.x + 0.25 > fx0 && orb.x - 0.25 < fx0 + 1.0
+                && orb.z + 0.25 > fz0 && orb.z - 0.25 < fz0 + 1.0
+                && orb.y > fy0 - 0.2 && orb.y < fy0 + 1.0
+                && orb.y < top
+            {
+                srv.stage8.xp_orbs[i].y = fy0 + 1.0
+                srv.stage8.xp_orbs[i].on_ground = true
+            }
+        }
+    }
+}
+
+priv fn es_farmland_trample(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    fall_distance: f64,
+    living: bool,
+    can_trample: bool,
+    width: f32,
+    height: f32,
+) -> bool needs { xb_net.NetTransport } {
+    let state = srv.world.get_block(pos)
+    if (es_mask(srv, state) & xb_blocks.SENSOR_FARMLAND) == 0u32 {
+        return false
+    }
+    let roll = es_next_float(mut srv)
+    let volume = width * width * height
+    let trampled = roll.to_f64() < fall_distance - 0.5 && living && can_trample && volume > 0.512f32
+    if !trampled {
+        return false
+    }
+    es_push_entities_up_from_farmland(mut srv, pos)
+    if es_default_state(srv, "minecraft:dirt") is .Some(dirt) {
+        let _ = es_set_state(mut srv, pos, dirt)
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Honey / bubble column math
+// ---------------------------------------------------------------------------
+
+priv fn es_honey_old_delta_y(delta_y: f64) -> f64 {
+    delta_y / ES_HONEY_DRAG + 0.08
+}
+
+priv fn es_honey_new_delta_y(delta_y: f64) -> f64 {
+    (delta_y - 0.08) * ES_HONEY_DRAG
+}
+
+priv fn es_honey_is_sliding_down(
+    pos: xb_math.BlockPos,
+    feet_y: f64,
+    x: f64,
+    z: f64,
+    on_ground: bool,
+    vel_y: f64,
+    bb_width: f64,
+) -> bool {
+    if on_ground {
+        return false
+    }
+    if feet_y > pos.y.to_f64() + 0.9375 - 1.0e-7 {
+        return false
+    }
+    if es_honey_old_delta_y(vel_y) >= -0.08 {
+        return false
+    }
+    let dx = (pos.x.to_f64() + 0.5 - x).abs()
+    let dz = (pos.z.to_f64() + 0.5 - z).abs()
+    let overlap = 0.4375 + bb_width / 2.0
+    dx + 1.0e-7 > overlap || dz + 1.0e-7 > overlap
+}
+
+priv fn es_honey_slide_velocity(vx: f64, vy: f64, vz: f64) -> (f64, f64, f64) {
+    let old_y = es_honey_old_delta_y(vy)
+    let ny = es_honey_new_delta_y(-0.05)
+    if old_y < -0.13 {
+        let f = -0.05 / old_y
+        (vx * f, ny, vz * f)
+    } else {
+        (vx, ny, vz)
+    }
+}
+
+priv fn es_above_bubble_y(y: f64, drag_down: bool) -> f64 {
+    if drag_down {
+        std.f64.max(y - 0.03, -0.9)
+    } else {
+        std.f64.min(y + 0.1, 1.8)
+    }
+}
+
+priv fn es_inside_bubble_y(y: f64, drag_down: bool) -> f64 {
+    if drag_down {
+        std.f64.max(y - 0.03, -0.3)
+    } else {
+        std.f64.min(y + 0.06, 0.7)
+    }
+}
+
+priv fn es_nothing_above_bubble(srv: ServerState, above: xb_math.BlockPos) -> bool {
+    let st = srv.world.get_block(above)
+    es_collision_empty(srv, st) && !srv.stage6.blocks.meta(st).liquid
+}
+
+// ---------------------------------------------------------------------------
+// Sculk sensors
+// ---------------------------------------------------------------------------
+
+priv fn es_resonance_pitch(frequency: u8) -> f32 {
+    match frequency {
+        1u8 => 0.5f32,
+        2u8 => 0.561231f32,
+        3u8 => 0.629961f32,
+        4u8 => 0.707107f32,
+        5u8 => 0.749154f32,
+        6u8 => 0.840896f32,
+        7u8 => 0.890899f32,
+        8u8 => 1.0f32,
+        9u8 => 1.122462f32,
+        10u8 => 1.189207f32,
+        11u8 => 1.414214f32,
+        12u8 => 1.498307f32,
+        13u8 => 1.681793f32,
+        14u8 => 1.781797f32,
+        _ => 2.0f32,
+    }
+}
+
+priv fn es_sculk_can_activate(srv: ServerState, st: u32) -> bool {
+    let phase = match srv.stage6.blocks.state_prop(st, "sculk_sensor_phase") {
+        .Some(v) => v,
+        .None => "inactive",
+    }
+    phase == "inactive"
+}
+
+pub fn es_sensor_back_signal(srv: ServerState, pos: xb_math.BlockPos, st: u32) -> i32 {
+    es_sculk_back_signal(srv, pos, st)
+}
+
+priv fn es_sculk_back_signal(srv: ServerState, pos: xb_math.BlockPos, st: u32) -> i32 {
+    let facing = match es_facing(srv, st) {
+        .Some(f) => f,
+        .None => xb_math.Direction.North,
+    }
+    let back = facing.opposite()
+    let back_pos = pos.offset_dir(back, 1)
+    xb_redstone.signal_toward(srv.stage6.redstone, srv.world, back_pos, facing).to_i32()
+}
+
+priv fn es_sculk_activate(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    st: u32,
+    power: i32,
+    frequency: u8,
+    source_eid: i32,
+) needs { xb_net.NetTransport } {
+    let mask = es_mask(srv, st)
+    let calibrated = (mask & xb_blocks.SENSOR_CALIBRATED_SCULK_SENSOR) != 0u32
+    if !calibrated && (mask & xb_blocks.SENSOR_SCULK_SENSOR) == 0u32 {
+        return
+    }
+    if !es_sculk_can_activate(srv, st) {
+        return
+    }
+    if calibrated {
+        let back = es_sculk_back_signal(srv, pos, st)
+        if back != 0 && back != frequency.to_i32() {
+            return
+        }
+    }
+    let p1 = match es_with_prop(srv, st, "sculk_sensor_phase", "active") {
+        .Some(s) => s,
+        .None => st,
+    }
+    let p2 = match es_with_prop_num(srv, p1, "power", power) {
+        .Some(s) => s,
+        .None => p1,
+    }
+    let _ = es_set_state(mut srv, pos, p2)
+    let active_ticks = if calibrated { ES_SCULK_CALIBRATED_ACTIVE_TICKS } else { ES_SCULK_ACTIVE_TICKS }
+    es_schedule(mut srv, pos, active_ticks)
+    let waterlogged = es_prop_true(srv, p2, "waterlogged")
+    if !waterlogged {
+        let pitch = 0.8f32 + es_next_float(mut srv) * 0.2f32
+        es_sound(mut srv, "minecraft:block.sculk_sensor.clicking", pos, 1.0f32, pitch)
+    }
+    game_event_dispatch(
+        mut srv,
+        srv.active_dim,
+        GE_SCULK_SENSOR_TENDRILS_CLICKING,
+        pos.x.to_f64() + 0.5,
+        pos.y.to_f64() + 0.5,
+        pos.z.to_f64() + 0.5,
+        source_eid,
+    )
+    // Amethyst resonance neighbours.
+    let dirs: [xb_math.Direction; 6] = [
+        xb_math.Direction.Up,
+        xb_math.Direction.Down,
+        xb_math.Direction.North,
+        xb_math.Direction.South,
+        xb_math.Direction.West,
+        xb_math.Direction.East,
+    ]
+    for di in 0..6u64 {
+        let rel = pos.offset_dir(dirs[di], 1)
+        let rst = srv.world.get_block(rel)
+        let rn = s6_block_name_for_state(srv, rst)
+        if rn.contains("amethyst") {
+            let pitch = es_resonance_pitch(frequency)
+            es_sound(mut srv, "minecraft:block.amethyst_block.resonate", rel, 1.0f32, pitch)
+        }
+    }
+}
+
+priv fn es_sculk_scheduled_tick(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    st: u32,
+) needs { xb_net.NetTransport } {
+    let mask = es_mask(srv, st)
+    if (mask & (xb_blocks.SENSOR_SCULK_SENSOR | xb_blocks.SENSOR_CALIBRATED_SCULK_SENSOR)) == 0u32 {
+        return
+    }
+    let phase = match srv.stage6.blocks.state_prop(st, "sculk_sensor_phase") {
+        .Some(v) => v,
+        .None => "inactive",
+    }
+    if phase == "active" {
+        let p1 = match es_with_prop(srv, st, "sculk_sensor_phase", "cooldown") {
+            .Some(s) => s,
+            .None => st,
+        }
+        let p2 = match es_with_prop_num(srv, p1, "power", 0i32) {
+            .Some(s) => s,
+            .None => p1,
+        }
+        let _ = es_set_state(mut srv, pos, p2)
+        let below = pos.offset(0, -1, 0)
+        es_notify_redstone(mut srv, below)
+        es_schedule(mut srv, pos, ES_SCULK_COOLDOWN_TICKS)
+    } else if phase == "cooldown" {
+        if es_with_prop(srv, st, "sculk_sensor_phase", "inactive") is .Some(next_st) {
+            let _ = es_set_state(mut srv, pos, next_st)
+            let below = pos.offset(0, -1, 0)
+            es_notify_redstone(mut srv, below)
+            if !es_prop_true(srv, st, "waterlogged") {
+                let pitch = 0.8f32 + es_next_float(mut srv) * 0.2f32
+                es_sound(mut srv, "minecraft:block.sculk_sensor.clicking_stop", pos, 1.0f32, pitch)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frogspawn
+// ---------------------------------------------------------------------------
+
+priv fn es_frogspawn_supported(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    let below = pos.offset(0, -1, 0)
+    let below_st = srv.world.get_block(below)
+    let below_water = s6_state_name_is(srv, below_st, "minecraft:water")
+    let above_st = srv.world.get_block(pos.offset(0, 1, 0))
+    let above_water = s6_state_name_is(srv, above_st, "minecraft:water")
+    below_water && !above_water
+}
+
+priv fn es_frogspawn_tick(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+) needs { xb_net.NetTransport } {
+    let st = srv.world.get_block(pos)
+    if (es_mask(srv, st) & xb_blocks.SENSOR_FROGSPAWN) == 0u32 {
+        return
+    }
+    let air = srv.stage6.blocks.ids.air
+    if !es_frogspawn_supported(srv, pos) {
+        let _ = es_set_state(mut srv, pos, air)
+        return
+    }
+    let _ = es_set_state(mut srv, pos, air)
+    es_sound(mut srv, "minecraft:frogspawn.hatch", pos, 1.0f32, 1.0f32)
+    let count = 2i32 + es_next_int_bounded(mut srv, 4i32)
+    let dim = srv.active_dim
+    let i = 0i32
+    while i < count {
+        let ox_raw = es_next_double(mut srv)
+        let ox = std.f64.min(0.7999999970197678, std.f64.max(0.20000000298023224, ox_raw))
+        let oz_raw = es_next_double(mut srv)
+        let oz = std.f64.min(0.7999999970197678, std.f64.max(0.20000000298023224, oz_raw))
+        let yaw = es_next_int_bounded(mut srv, 360i32) + 1i32
+        let tx = pos.x.to_f64() + ox
+        let ty = pos.y.to_f64() - 0.5
+        let tz = pos.z.to_f64() + oz
+        match summon_mob_raw(mut srv, "minecraft:tadpole", tx, ty, tz) {
+            .Ok(pair) => {
+                let eid = pair.1
+                if srv.stage8.mobs.row_of(eid) is .Some(row) {
+                    if row < srv.stage8.mobs.hot.len() {
+                        let v = srv.stage8.mobs.hot.view_of_mut()
+                        v.yaw[row] = yaw.to_f32()
+                        v.persistent[row] = true
+                    }
+                }
+                if srv.stage8.mobs.kind_of(eid) is .Some(k) {
+                    s8_finalize_spawn(mut srv, eid, k, dim, tx, ty, tz, .Natural)
+                }
+                s8_announce_summoned(mut srv, eid)
+            },
+            .Err(_) => {},
+        }
+        i += 1i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Contact effect helpers
+// ---------------------------------------------------------------------------
+
+priv fn es_hurt_player(
+    mut srv: ServerState,
+    mut s: Session,
+    amount: f32,
+    kind: xb_combat.DamageKind,
+    death_msg: str,
+) -> bool needs { xb_net.NetTransport } {
+    if s.vitals.dead || amount <= 0.0f32 {
+        return false
+    }
+    let hurt = session_hurt_state(srv, s)
+    let armor = armor_profile_for_damage(srv, s, kind)
+    let res = xb_combat.apply_hurt_with_iframes(hurt, amount, kind, armor, .None)
+    if res.applied {
+        game_event_dispatch(mut srv, srv.active_dim, GE_ENTITY_DAMAGE, s.x, s.y, s.z, s.entity_id)
+        if !res.died {
+            broadcast_sound(mut srv, "minecraft:entity.player.hurt", xb_proto.SOUND_SRC_PLAYERS, s.x, s.y, s.z, 1.0f32, 1.0f32, .None)
+        }
+        let pname = s.name.clone()
+        apply_hurt_resolution_to_session(mut srv, mut s, res, kind, -1, -1, .None, 0.0f32, "$pname $death_msg")
+        return true
+    }
+    false
+}
+
+priv fn es_player_wither_rose(mut srv: ServerState, mut s: Session) needs { xb_net.NetTransport } {
+    if s.vitals.dead || s.vitals.gamemode == .Spectator {
+        return
+    }
+    let inst = xb_player.EffectInstance.new(.Wither, 0u8, 40i32)
+    xb_player.apply(mut s.vitals.effects, inst)
+    let _ = send_update_mob_effect(mut srv, s.conn_id, s.entity_id, inst)
+}
+
+/// One tick (or one accepted move) of the player's box-level effects.
+priv fn es_player_contact_inner(
+    mut srv: ServerState,
+    mut s: Session,
+    do_velocity: bool,
+    do_step: bool,
+    do_fall: bool,
+    landing_fall: f64,
+    was_on_ground: bool,
+) needs { xb_net.NetTransport } {
+    if s.vitals.dead || s.vitals.gamemode == .Spectator {
+        return
+    }
+    if srv.vanished_players.contains(s.conn_id.raw) {
+        return
+    }
+    let h = es_player_height(s)
+    let box = xb_math.Aabb.new(
+        s.x - xb_player.PLAYER_HALF_WIDTH,
+        s.y,
+        s.z - xb_player.PLAYER_HALF_WIDTH,
+        s.x + xb_player.PLAYER_HALF_WIDTH,
+        s.y + h,
+        s.z + xb_player.PLAYER_HALF_WIDTH,
+    )
+    let min_x = box.min_x + 1.0e-5
+    let min_y = box.min_y + 1.0e-5
+    let min_z = box.min_z + 1.0e-5
+    let max_x = box.max_x - 1.0e-5
+    let max_y = box.max_y - 1.0e-5
+    let max_z = box.max_z - 1.0e-5
+    let x0 = min_x.floor().to_i32()
+    let x1 = (max_x - 1.0e-7).floor().to_i32()
+    let y0 = min_y.floor().to_i32()
+    let y1 = (max_y - 1.0e-7).floor().to_i32()
+    let z0 = min_z.floor().to_i32()
+    let z1 = (max_z - 1.0e-7).floor().to_i32()
+    let dmg_cactus = false
+    let dmg_berry = false
+    let dmg_campfire = 0.0f32
+    let had_wither_rose = false
+    let ignite_campfire = false
+    let in_powder = false
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                let pos = xb_math.BlockPos.new(bx, by, bz)
+                let st = srv.world.get_block(pos)
+                let mask = if st == 0u32 { 0u32 } else { es_mask(srv, st) }
+                if mask != 0u32 {
+                    if (mask & xb_blocks.SENSOR_PRESSURE_PLATE) != 0u32 {
+                        es_plate_entity_inside(mut srv, pos, s.entity_id, .Some(box))
+                    }
+                    if (mask & xb_blocks.SENSOR_TRIPWIRE) != 0u32 {
+                        es_tripwire_string_entity_inside(mut srv, pos)
+                    }
+                    if (mask & xb_blocks.SENSOR_BIG_DRIPLEAF) != 0u32 {
+                        es_dripleaf_entity_tilt(mut srv, pos, s.y, s.on_ground)
+                    }
+                    if (mask & xb_blocks.SENSOR_CACTUS) != 0u32 {
+                        dmg_cactus = true
+                    }
+                    if (mask & xb_blocks.SENSOR_SWEET_BERRY) != 0u32 {
+                        let age = es_prop_num(srv, st, "age")
+                        let dx = s.vx_horiz
+                        let dz = s.vz_horiz
+                        if age != 0 && dx * dx + dz * dz > 0.0 && (dx.abs() >= ES_WALK_EPS || dz.abs() >= ES_WALK_EPS) {
+                            dmg_berry = true
+                        }
+                        s.fall_distance = 0.0
+                    }
+                    if (mask & xb_blocks.SENSOR_HONEY_BLOCK) != 0u32 {
+                        if do_velocity && es_honey_is_sliding_down(pos, s.y, s.x, s.z, s.on_ground, s.vel_y, 0.6) {
+                            let (nvx, nvy, nvz) = es_honey_slide_velocity(s.vel_x, s.vel_y, s.vel_z)
+                            s.vel_x = nvx
+                            s.vel_y = nvy
+                            s.vel_z = nvz
+                            s.fall_distance = 0.0
+                            if (srv.tick % 20u64) == 0u64 {
+                                adv_on_slide_down_block(mut srv, s.conn_id.raw, pos, st)
+                            }
+                            if es_next_int_bounded(mut srv, 5i32) == 0 {
+                                broadcast_sound(mut srv, "minecraft:block.honey_block.slide", xb_proto.SOUND_SRC_NEUTRAL, s.x, s.y, s.z, 1.0f32, 1.0f32, .None)
+                            }
+                        }
+                    }
+                    if (mask & xb_blocks.SENSOR_BUBBLE_COLUMN) != 0u32 && do_velocity {
+                        let drag = es_prop_true(srv, st, "drag")
+                        let above = pos.offset(0, 1, 0)
+                        if es_nothing_above_bubble(srv, above) {
+                            s.vel_y = es_above_bubble_y(s.vel_y, drag)
+                        } else {
+                            s.vel_y = es_inside_bubble_y(s.vel_y, drag)
+                            s.fall_distance = 0.0
+                        }
+                    }
+                    if (mask & xb_blocks.SENSOR_POWDER_SNOW) != 0u32 {
+                        let burning = s.vitals.fire_ticks > 0
+                        if burning {
+                            let air = srv.stage6.blocks.ids.air
+                            let _ = es_set_state(mut srv, pos, air)
+                        }
+                        s.vitals.fire_ticks = 0
+                        s.fall_distance = 0.0
+                        in_powder = true
+                    }
+                    if (mask & (xb_blocks.SENSOR_CAMPFIRE | xb_blocks.SENSOR_SOUL_CAMPFIRE)) != 0u32 {
+                        if es_prop_true(srv, st, "lit") {
+                            let d = if (mask & xb_blocks.SENSOR_SOUL_CAMPFIRE) != 0u32 { 2.0f32 } else { 1.0f32 }
+                            if d > dmg_campfire {
+                                dmg_campfire = d
+                            }
+                            ignite_campfire = true
+                        }
+                    }
+                    if (mask & xb_blocks.SENSOR_WITHER_ROSE) != 0u32 {
+                        if srv.difficulty != 0u8 {
+                            had_wither_rose = true
+                        }
+                    }
+                }
+                bz += 1i32
+            }
+            by += 1i32
+        }
+        bx += 1i32
+    }
+    if dmg_berry && !s.vitals.dead {
+        let _ = es_hurt_player(mut srv, mut s, 1.0f32, .Generic, "was pricked to death")
+    }
+    if had_wither_rose && !s.vitals.dead {
+        es_player_wither_rose(mut srv, mut s)
+    }
+    if dmg_cactus && !s.vitals.dead {
+        let _ = es_hurt_player(mut srv, mut s, 1.0f32, .Generic, "was pricked to death")
+    }
+    if dmg_campfire > 0.0f32 && !s.vitals.dead {
+        if ignite_campfire && s.vitals.fire_ticks >= 0 {
+            if s.vitals.fire_ticks < 160 {
+                s.vitals.fire_ticks = 160
+            }
+        }
+        let _ = es_hurt_player(mut srv, mut s, dmg_campfire, .Generic, "went up in flames")
+    }
+    if !do_velocity && !s.vitals.dead {
+        let can_freeze = es_player_can_freeze(srv, s)
+        if in_powder && can_freeze {
+            if s.ticks_frozen < 140u16 {
+                s.ticks_frozen += 1u16
+            }
+            if (srv.tick % 40u64) == 0u64 && s.ticks_frozen >= 140u16 && !s.vitals.gamemode.is_invulnerable() {
+                let _ = es_hurt_player(mut srv, mut s, 1.0f32, .Freeze, "froze to death")
+            }
+        } else if s.ticks_frozen > 2u16 {
+            s.ticks_frozen -= 2u16
+        } else {
+            s.ticks_frozen = 0u16
+        }
+    }
+
+    let support = xb_math.BlockPos.new(
+        xb_math.floor_f64(s.x),
+        xb_math.floor_f64(s.y - 0.2),
+        xb_math.floor_f64(s.z),
+    )
+    if do_step && s.on_ground && !s.vitals.dead {
+        let st = srv.world.get_block(support)
+        let mask = if st == 0u32 { 0u32 } else { es_mask(srv, st) }
+        if (mask & xb_blocks.SENSOR_MAGMA) != 0u32 && !s.sneaking {
+            let _ = es_hurt_player(mut srv, mut s, 1.0f32, .Generic, "experienced kinetic energy")
+        }
+        if (mask & xb_blocks.SENSOR_TURTLE_EGG) != 0u32 && !s.sneaking {
+            es_turtle_egg_step_on(mut srv, support, st, 1u8)
+        }
+        if (mask & (xb_blocks.SENSOR_SCULK_SENSOR | xb_blocks.SENSOR_CALIBRATED_SCULK_SENSOR)) != 0u32 {
+            es_sculk_activate(mut srv, support, st, 15i32, 1u8, s.entity_id)
+        }
+    }
+    if do_fall && s.on_ground && !was_on_ground && landing_fall > 0.0 && !s.vitals.dead {
+        let st = srv.world.get_block(support)
+        let mask = if st == 0u32 { 0u32 } else { es_mask(srv, st) }
+        if (mask & xb_blocks.SENSOR_TURTLE_EGG) != 0u32 {
+            es_turtle_egg_fall_on(mut srv, support, st, 1u8)
+        }
+        if (mask & xb_blocks.SENSOR_FARMLAND) != 0u32 {
+            let tramp_h = if s.sneaking { 1.5f32 } else { 1.8f32 }
+            let changed = es_farmland_trample(mut srv, support, landing_fall, true, true, 0.6f32, tramp_h)
+            if changed && s.y < support.y.to_f64() + 1.0 && s.y > support.y.to_f64() - 0.2 {
+                let fx = support.x.to_f64()
+                let fz = support.z.to_f64()
+                if s.x + 0.3 > fx && s.x - 0.3 < fx + 1.0 && s.z + 0.3 > fz && s.z - 0.3 < fz + 1.0 {
+                    s.y = support.y.to_f64() + 1.0
+                }
+            }
+        }
+    }
+}
+
+pub fn es_player_move(
+    mut srv: ServerState,
+    mut s: Session,
+    was_on_ground: bool,
+) needs { xb_net.NetTransport } {
+    // The packet handler has already switched the active dimension to the player's.
+    let landing_fall = if s.on_ground && !was_on_ground { s.fall_distance } else { 0.0 }
+    es_player_contact_inner(mut srv, mut s, true, true, true, landing_fall, was_on_ground)
+    if !s.vitals.dead && s.vitals.gamemode != .Spectator {
+        if s.on_ground && !was_on_ground {
+            game_event_dispatch(mut srv, srv.active_dim, GE_HIT_GROUND, s.x, s.y, s.z, s.entity_id)
+        }
+        if s.on_ground && (s.vel_x.abs() >= 0.001 || s.vel_z.abs() >= 0.001) {
+            game_event_dispatch(mut srv, srv.active_dim, GE_STEP, s.x, s.y, s.z, s.entity_id)
+        }
+        if s.vel_y.abs() >= 0.01 {
+            let feet_st = srv.world.get_block(xb_math.BlockPos.new(
+                xb_math.floor_f64(s.x),
+                xb_math.floor_f64(s.y),
+                xb_math.floor_f64(s.z),
+            ))
+            if s6_state_name_is(srv, feet_st, "minecraft:water") || s6_state_name_is(srv, feet_st, "minecraft:flowing_water") {
+                game_event_dispatch(mut srv, srv.active_dim, GE_SWIM, s.x, s.y, s.z, s.entity_id)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mob / object contact
+// ---------------------------------------------------------------------------
+
+priv fn es_mob_contact_inner(
+    mut srv: ServerState,
+    ueid: u32,
+    kind: xb_mobs.MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    on_ground: bool,
+) needs { xb_net.NetTransport } {
+    let spec = xb_mobs.mob_spec(kind)
+    let hw = spec.width * 0.5
+    let living = es_mob_is_living(kind)
+    let ignoring = es_mob_ignores_triggers(kind)
+    let eid_i32 = ueid.cast_signed()
+    let box = xb_math.Aabb.new(x - hw, y, z - hw, x + hw, y + spec.height, z + hw)
+    let min_x = box.min_x + 1.0e-5
+    let min_y = box.min_y + 1.0e-5
+    let min_z = box.min_z + 1.0e-5
+    let max_x = box.max_x - 1.0e-5
+    let max_y = box.max_y - 1.0e-5
+    let max_z = box.max_z - 1.0e-5
+    let x0 = min_x.floor().to_i32()
+    let x1 = (max_x - 1.0e-7).floor().to_i32()
+    let y0 = min_y.floor().to_i32()
+    let y1 = (max_y - 1.0e-7).floor().to_i32()
+    let z0 = min_z.floor().to_i32()
+    let z1 = (max_z - 1.0e-7).floor().to_i32()
+    let dmg_cactus = false
+    let dmg_berry = false
+    let dmg_campfire = 0.0f32
+    let ignite_camp = false
+    let had_wither_rose = false
+    let honey_slid = false
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                let pos = xb_math.BlockPos.new(bx, by, bz)
+                let st = srv.world.get_block(pos)
+                let mask = if st == 0u32 { 0u32 } else { es_mask(srv, st) }
+                if mask != 0u32 {
+                    if (mask & xb_blocks.SENSOR_PRESSURE_PLATE) != 0u32 && !ignoring {
+                        es_plate_entity_inside(mut srv, pos, eid_i32, .None)
+                    }
+                    if (mask & xb_blocks.SENSOR_TRIPWIRE) != 0u32 && !ignoring {
+                        es_tripwire_string_entity_inside(mut srv, pos)
+                    }
+                    if (mask & xb_blocks.SENSOR_BIG_DRIPLEAF) != 0u32 {
+                        es_dripleaf_entity_tilt(mut srv, pos, y, on_ground)
+                    }
+                    if (mask & xb_blocks.SENSOR_CACTUS) != 0u32 && living {
+                        dmg_cactus = true
+                    }
+                    if (mask & xb_blocks.SENSOR_SWEET_BERRY) != 0u32 && living && kind != .Fox && kind != .Bee {
+                        let age = es_prop_num(srv, st, "age")
+                        if age != 0 && vx * vx + vz * vz > 0.0 && (vx.abs() >= ES_WALK_EPS || vz.abs() >= ES_WALK_EPS) {
+                            dmg_berry = true
+                        }
+                        let _ = srv.stage8.mobs.fall_distance.remove(ueid)
+                    }
+                    if (mask & xb_blocks.SENSOR_HONEY_BLOCK) != 0u32 {
+                        if es_honey_is_sliding_down(pos, y, x, z, on_ground, vy, spec.width) {
+                            honey_slid = true
+                            let (nvx, nvy, nvz) = es_honey_slide_velocity(vx, vy, vz)
+                            if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+                                if row < srv.stage8.mobs.hot.len() {
+                                    let v = srv.stage8.mobs.hot.view_of_mut()
+                                    v.vx[row] = nvx
+                                    v.vy[row] = nvy
+                                    v.vz[row] = nvz
+                                }
+                            }
+                            let _ = srv.stage8.mobs.fall_distance.remove(ueid)
+                        }
+                    }
+                    if (mask & xb_blocks.SENSOR_BUBBLE_COLUMN) != 0u32 {
+                        let drag = es_prop_true(srv, st, "drag")
+                        let above = pos.offset(0, 1, 0)
+                        let nothing = es_nothing_above_bubble(srv, above)
+                        let new_vy = if nothing { es_above_bubble_y(vy, drag) } else { es_inside_bubble_y(vy, drag) }
+                        if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+                            if row < srv.stage8.mobs.hot.len() {
+                                let v = srv.stage8.mobs.hot.view_of_mut()
+                                v.vy[row] = new_vy
+                            }
+                        }
+                        if !nothing {
+                            let _ = srv.stage8.mobs.fall_distance.remove(ueid)
+                        }
+                    }
+                    if (mask & xb_blocks.SENSOR_POWDER_SNOW) != 0u32 {
+                        let _ = srv.stage8.mobs.fall_distance.remove(ueid)
+                        let burning = srv.stage8.mobs.fire_ticks_of(ueid) > 0
+                        if burning && srv.stage7.gamerules.mob_griefing {
+                            let air = srv.stage6.blocks.ids.air
+                            let _ = es_set_state(mut srv, pos, air)
+                        }
+                        let _ = srv.stage8.mobs.set_fire_ticks(ueid, 0)
+                    }
+                    if (mask & (xb_blocks.SENSOR_CAMPFIRE | xb_blocks.SENSOR_SOUL_CAMPFIRE)) != 0u32 && living {
+                        if es_prop_true(srv, st, "lit") {
+                            let d = if (mask & xb_blocks.SENSOR_SOUL_CAMPFIRE) != 0u32 { 2.0f32 } else { 1.0f32 }
+                            if d > dmg_campfire {
+                                dmg_campfire = d
+                            }
+                            ignite_camp = true
+                        }
+                    }
+                    if (mask & xb_blocks.SENSOR_WITHER_ROSE) != 0u32 && living && kind != .Wither && srv.difficulty != 0u8 {
+                        had_wither_rose = true
+                    }
+                }
+                bz += 1i32
+            }
+            by += 1i32
+        }
+        bx += 1i32
+    }
+    if honey_slid && es_next_int_bounded(mut srv, 5i32) == 0 {
+        broadcast_sound(mut srv, "minecraft:block.honey_block.slide", xb_proto.SOUND_SRC_NEUTRAL, x, y, z, 1.0f32, 1.0f32, .None)
+    }
+    if dmg_berry && !ignoring {
+        let _ = smp_hurt_mob(mut srv, ueid, 1.0f32, .Generic)
+    }
+    if had_wither_rose {
+        smp_apply_effect_to_entity(mut srv, eid_i32, .Wither, 0u8, 40i32)
+    }
+    if dmg_cactus && !ignoring {
+        let _ = smp_hurt_mob(mut srv, ueid, 1.0f32, .Generic)
+    }
+    if dmg_campfire > 0.0f32 {
+        if ignite_camp {
+            let cur = srv.stage8.mobs.fire_ticks_of(ueid)
+            if cur < 160 {
+                let _ = srv.stage8.mobs.set_fire_ticks(ueid, 160)
+            }
+        }
+        let _ = smp_hurt_mob(mut srv, ueid, dmg_campfire, .Generic)
+    }
+
+    let support = xb_math.BlockPos.new(
+        xb_math.floor_f64(x),
+        xb_math.floor_f64(y - 0.2),
+        xb_math.floor_f64(z),
+    )
+    if on_ground {
+        let st = srv.world.get_block(support)
+        let mask = if st == 0u32 { 0u32 } else { es_mask(srv, st) }
+        if (mask & xb_blocks.SENSOR_MAGMA) != 0u32 && living {
+            let _ = smp_hurt_mob(mut srv, ueid, 1.0f32, .Generic)
+        }
+        if (mask & xb_blocks.SENSOR_TURTLE_EGG) != 0u32 && living {
+            let breaker: u8 = if kind == .Zombie { 3u8 } else if kind == .Turtle || kind == .Bat { 0u8 } else { 2u8 }
+            es_turtle_egg_step_on(mut srv, support, st, breaker)
+        }
+        if (mask & (xb_blocks.SENSOR_SCULK_SENSOR | xb_blocks.SENSOR_CALIBRATED_SCULK_SENSOR)) != 0u32 && kind != .Warden {
+            es_sculk_activate(mut srv, support, st, 15i32, 1u8, eid_i32)
+        }
+        if living && (vx.abs() >= ES_WALK_EPS || vz.abs() >= ES_WALK_EPS) {
+            game_event_dispatch(mut srv, srv.active_dim, GE_STEP, x, y, z, eid_i32)
+        }
+    }
+}
+
+priv fn es_object_contact_inner(
+    mut srv: ServerState,
+    eid_i32: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    half_w: f64,
+    height: f64,
+    on_ground: bool,
+    is_boat: bool,
+    burning: bool,
+) needs { xb_net.NetTransport } {
+    let box = xb_math.Aabb.new(x - half_w, y, z - half_w, x + half_w, y + height, z + half_w)
+    let min_x = box.min_x + 1.0e-5
+    let min_y = box.min_y + 1.0e-5
+    let min_z = box.min_z + 1.0e-5
+    let max_x = box.max_x - 1.0e-5
+    let max_y = box.max_y - 1.0e-5
+    let max_z = box.max_z - 1.0e-5
+    let x0 = min_x.floor().to_i32()
+    let x1 = (max_x - 1.0e-7).floor().to_i32()
+    let y0 = min_y.floor().to_i32()
+    let y1 = (max_y - 1.0e-7).floor().to_i32()
+    let z0 = min_z.floor().to_i32()
+    let z1 = (max_z - 1.0e-7).floor().to_i32()
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                let pos = xb_math.BlockPos.new(bx, by, bz)
+                let st = srv.world.get_block(pos)
+                let mask = if st == 0u32 { 0u32 } else { es_mask(srv, st) }
+                if mask != 0u32 {
+                    if (mask & xb_blocks.SENSOR_PRESSURE_PLATE) != 0u32 {
+                        es_plate_entity_inside(mut srv, pos, eid_i32, .None)
+                    }
+                    if (mask & xb_blocks.SENSOR_TRIPWIRE) != 0u32 {
+                        es_tripwire_string_entity_inside(mut srv, pos)
+                    }
+                    if (mask & xb_blocks.SENSOR_BIG_DRIPLEAF) != 0u32 {
+                        es_dripleaf_entity_tilt(mut srv, pos, y, on_ground)
+                    }
+                    if (mask & xb_blocks.SENSOR_LILY_PAD) != 0u32 && is_boat {
+                        let air = srv.stage6.blocks.ids.air
+                        if es_set_state(mut srv, pos, air) {
+                            if new_item_stack_by_name(srv, "minecraft:lily_pad", 1u8) is .Some(lst) {
+                                let _ = drop_from_block(mut srv, pos, move lst)
+                            }
+                        }
+                    }
+                    if (mask & xb_blocks.SENSOR_POWDER_SNOW) != 0u32 && burning {
+                        let air = srv.stage6.blocks.ids.air
+                        let _ = es_set_state(mut srv, pos, air)
+                    }
+                }
+                bz += 1i32
+            }
+            by += 1i32
+        }
+        bx += 1i32
+    }
+    if on_ground {
+        let support = xb_math.BlockPos.new(
+            xb_math.floor_f64(x),
+            xb_math.floor_f64(y - 0.2),
+            xb_math.floor_f64(z),
+        )
+        let st = srv.world.get_block(support)
+        let mask = if st == 0u32 { 0u32 } else { es_mask(srv, st) }
+        if (mask & (xb_blocks.SENSOR_SCULK_SENSOR | xb_blocks.SENSOR_CALIBRATED_SCULK_SENSOR)) != 0u32 {
+            es_sculk_activate(mut srv, support, st, 15i32, 1u8, eid_i32)
+        }
+    }
+}
+
+pub fn es_entity_contact(
+    mut srv: ServerState,
+    dim: u8,
+    eid_i32: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    half_w: f64,
+    height: f64,
+    on_ground: bool,
+    is_boat: bool,
+    burning: bool,
+) needs { xb_net.NetTransport } {
+    if dim != srv.active_dim {
+        if dim != 0u8 && dim_enter(mut srv, dim_of_code(dim)) {
+            es_object_contact_inner(mut srv, eid_i32, x, y, z, half_w, height, on_ground, is_boat, burning)
+            dim_leave(mut srv)
+        }
+        return
+    }
+    es_object_contact_inner(mut srv, eid_i32, x, y, z, half_w, height, on_ground, is_boat, burning)
+}
+
+pub fn es_mob_contact(
+    mut srv: ServerState,
+    ueid: u32,
+    kind: xb_mobs.MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    on_ground: bool,
+    dim: u8,
+) needs { xb_net.NetTransport } {
+    if dim != srv.active_dim {
+        if dim != 0u8 && dim_enter(mut srv, dim_of_code(dim)) {
+            es_mob_contact_inner(mut srv, ueid, kind, x, y, z, vx, vy, vz, on_ground)
+            dim_leave(mut srv)
+        }
+        return
+    }
+    es_mob_contact_inner(mut srv, ueid, kind, x, y, z, vx, vy, vz, on_ground)
+}
+
+// ---------------------------------------------------------------------------
+// Per-tick entry points
+// ---------------------------------------------------------------------------
+
+/// Handles `fallOn` on landing for a mob (turtle eggs, farmland).
+pub fn es_mob_fall_landed(
+    mut srv: ServerState,
+    ueid: u32,
+    fall_distance: f64,
+) needs { xb_net.NetTransport } {
+    if fall_distance <= 0.0 {
+        return
+    }
+    let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { return }
+    let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(ueid) else { return }
+    let spec = xb_mobs.mob_spec(kind)
+    let living = es_mob_is_living(kind)
+    let dim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+    let support = xb_math.BlockPos.new(
+        xb_math.floor_f64(mx),
+        xb_math.floor_f64(my - 0.2),
+        xb_math.floor_f64(mz),
+    )
+    if dim != srv.active_dim {
+        if dim == 0u8 || !dim_enter(mut srv, dim_of_code(dim)) {
+            return
+        }
+        es_mob_fall_landed_active(mut srv, ueid, kind, mx, my, mz, support, fall_distance, living, spec.width, spec.height)
+        dim_leave(mut srv)
+        return
+    }
+    es_mob_fall_landed_active(mut srv, ueid, kind, mx, my, mz, support, fall_distance, living, spec.width, spec.height)
+}
+
+priv fn es_mob_fall_landed_active(
+    mut srv: ServerState,
+    ueid: u32,
+    kind: xb_mobs.MobKind,
+    mx: f64,
+    my: f64,
+    mz: f64,
+    support: xb_math.BlockPos,
+    fall_distance: f64,
+    living: bool,
+    width: f64,
+    height: f64,
+) needs { xb_net.NetTransport } {
+    let st = srv.world.get_block(support)
+    let mask = es_mask(srv, st)
+    if (mask & xb_blocks.SENSOR_TURTLE_EGG) != 0u32 {
+        let breaker: u8 = if !living { 0u8 } else if kind == .Turtle || kind == .Bat { 0u8 } else if kind == .Zombie { 3u8 } else { 2u8 }
+        es_turtle_egg_fall_on(mut srv, support, st, breaker)
+    }
+    game_event_dispatch(mut srv, srv.active_dim, GE_HIT_GROUND, mx, my, mz, ueid.cast_signed())
+    if (mask & xb_blocks.SENSOR_FARMLAND) != 0u32 {
+        let can_trample = living && srv.stage7.gamerules.mob_griefing
+        let changed = es_farmland_trample(
+            mut srv,
+            support,
+            fall_distance,
+            living,
+            can_trample,
+            width.to_f32(),
+            height.to_f32(),
+        )
+        if changed && my < support.y.to_f64() + 1.0 && my > support.y.to_f64() - 0.2 {
+            let fx = support.x.to_f64()
+            let fz = support.z.to_f64()
+            if mx + width / 2.0 > fx && mx - width / 2.0 < fx + 1.0 && mz + width / 2.0 > fz && mz - width / 2.0 < fz + 1.0 {
+                if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+                    if row < srv.stage8.mobs.hot.len() {
+                        let v = srv.stage8.mobs.hot.view_of_mut()
+                        v.y[row] = support.y.to_f64() + 1.0
+                        v.on_ground[row] = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs per-tick mob contact for every living mob in all dimensions.
+pub fn es_tick_mobs(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.mobs.is_empty() {
+        return
+    }
+    let ids: Vec<u32> = Vec.with_capacity(srv.stage8.mobs.hot.len())
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        let n = srv.stage8.mobs.hot.len()
+        for i in 0..n {
+            if v.alive[i] {
+                ids.push(v.entity_id[i])
+            }
+        }
+    }
+    for i in 0..ids.len() {
+        let ueid = ids[i]
+        let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { continue }
+        if !es_mob_is_living(kind) {
+            continue
+        }
+        let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(ueid) else { continue }
+        let .Some(row) = srv.stage8.mobs.row_of(ueid) else { continue }
+        let vx: f64 = 0.0
+        let vy: f64 = 0.0
+        let vz: f64 = 0.0
+        let on_ground = false
+        {
+            let v = srv.stage8.mobs.hot.view_of()
+            if row < srv.stage8.mobs.hot.len() {
+                vx = v.vx[row]
+                vy = v.vy[row]
+                vz = v.vz[row]
+                on_ground = v.on_ground[row]
+            }
+        }
+        let dim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+        es_mob_contact(mut srv, ueid, kind, mx, my, mz, vx, vy, vz, on_ground, dim)
+    }
+}
+
+/// Runs per-tick contact for vehicles (boats break lily pads, minecarts/boats
+/// still press plates and trip wires).
+pub fn es_tick_vehicles(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.mobs.is_empty() {
+        return
+    }
+    let ids: Vec<u32> = Vec.with_capacity(srv.stage8.mobs.hot.len())
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        let n = srv.stage8.mobs.hot.len()
+        for i in 0..n {
+            if v.alive[i] {
+                ids.push(v.entity_id[i])
+            }
+        }
+    }
+    for i in 0..ids.len() {
+        let ueid = ids[i]
+        let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { continue }
+        if kind != .Boat && kind != .Minecart {
+            continue
+        }
+        let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(ueid) else { continue }
+        let .Some(row) = srv.stage8.mobs.row_of(ueid) else { continue }
+        let on_ground = false
+        {
+            let v = srv.stage8.mobs.hot.view_of()
+            if row < srv.stage8.mobs.hot.len() {
+                on_ground = v.on_ground[row]
+            }
+        }
+        let (w, h) = s8_veh_dims(kind)
+        let dim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+        es_entity_contact(mut srv, dim, ueid.cast_signed(), mx, my, mz, w / 2.0, h, on_ground, kind == .Boat, false)
+    }
+}
+
+/// Processes all pending sensor ticks, then scans players standing in the
+/// active dimension for contact effects. Called from `step_stage6_tick`.
+pub fn es_tick(mut srv: ServerState, cur_tick: u64) needs { xb_net.NetTransport } {
+    if !srv.stage6.sensor_due.is_empty() {
+        let due: Vec<i64> = Vec.new()
+        {
+            let keys = srv.stage6.sensor_due.keys_view()
+            for i in 0..keys.len() {
+                let pk = keys[i]
+                if (srv.stage6.sensor_due.lookup(pk) ?? u64.MAX) <= cur_tick {
+                    due.push(pk)
+                }
+            }
+        }
+        for i in 0..due.len() {
+            let pk = due[i]
+            let _ = srv.stage6.sensor_due.remove(pk)
+            let pos = xb_math.BlockPos.unpack_long(pk)
+            let st = srv.world.get_block(pos)
+            let mask = es_mask(srv, st)
+            if (mask & xb_blocks.SENSOR_PRESSURE_PLATE) != 0u32 {
+                es_plate_scheduled_tick(mut srv, pos, st)
+            } else if (mask & xb_blocks.SENSOR_TRIPWIRE) != 0u32 {
+                es_tripwire_string_tick(mut srv, pos)
+            } else if (mask & xb_blocks.SENSOR_TRIPWIRE_HOOK) != 0u32 {
+                es_tripwire_hook_tick(mut srv, pos, st)
+            } else if (mask & xb_blocks.SENSOR_BIG_DRIPLEAF) != 0u32 {
+                es_dripleaf_tick(mut srv, pos, st)
+            } else if (mask & (xb_blocks.SENSOR_SCULK_SENSOR | xb_blocks.SENSOR_CALIBRATED_SCULK_SENSOR)) != 0u32 {
+                es_sculk_scheduled_tick(mut srv, pos, st)
+            } else if (mask & xb_blocks.SENSOR_FROGSPAWN) != 0u32 {
+                es_frogspawn_tick(mut srv, pos)
+            }
+        }
+    }
+    game_event_tick(mut srv, cur_tick)
+    sc_catalyst_tick(mut srv, cur_tick)
+    // Standing player contact in the active dimension.
+    let pkeys_tick = srv.play_conns.items_view()
+    let n = srv.play_conns.len()
+    for i in 0..n {
+        let cid = pkeys_tick[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != srv.active_dim {
+            continue
+        }
+        if srv.sessions.remove(cid) is .Some(s) {
+            es_player_contact_inner(mut srv, mut s, false, true, false, 0.0, true)
+            srv.sessions.insert(cid, move s)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Block mutation hook
+// ---------------------------------------------------------------------------
+
+pub fn es_on_block_mutated(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    new_state: u32,
+) needs { xb_net.NetTransport } {
+    if old_state == new_state {
+        return
+    }
+    let old_mask = es_mask(srv, old_state)
+    let new_mask = es_mask(srv, new_state)
+    game_event_block_mutated(mut srv, pos, old_state, new_state)
+    if old_mask != new_mask {
+        let _ = srv.stage6.sensor_due.remove(pos.pack_long())
+    }
+    // Tripwire placement / removal.
+    let old_tw = (old_mask & (xb_blocks.SENSOR_TRIPWIRE | xb_blocks.SENSOR_TRIPWIRE_HOOK)) != 0u32
+    let new_tw = (new_mask & (xb_blocks.SENSOR_TRIPWIRE | xb_blocks.SENSOR_TRIPWIRE_HOOK)) != 0u32
+    if new_tw && !old_tw {
+        if (new_mask & xb_blocks.SENSOR_TRIPWIRE_HOOK) != 0u32 {
+            es_tripwire_hook_placed(mut srv, pos, new_state)
+        } else if (new_mask & xb_blocks.SENSOR_TRIPWIRE) != 0u32 {
+            es_tripwire_string_on_place(mut srv, pos, new_state)
+        }
+    } else if old_tw && !new_tw {
+        if (old_mask & xb_blocks.SENSOR_TRIPWIRE_HOOK) != 0u32 {
+            es_tripwire_on_removed(mut srv, old_state, pos)
+        } else if (old_mask & xb_blocks.SENSOR_TRIPWIRE) != 0u32 {
+            es_tripwire_string_removed(mut srv, pos, old_state)
+        }
+    }
+    // Frogspawn placement arms its hatch delay.
+    if (new_mask & xb_blocks.SENSOR_FROGSPAWN) != 0u32 && (old_mask & xb_blocks.SENSOR_FROGSPAWN) == 0u32 {
+        let delay = ES_FROGSPAWN_MIN_DELAY + es_next_int_bounded(mut srv, ES_FROGSPAWN_DELAY_SPAN)
+        es_schedule(mut srv, pos, delay.to_u64())
+    }
+    // Big dripleaf neighbourChanged: a signal resets an already tilted leaf.
+    if old_mask != new_mask || new_state != old_state {
+        let dirs: [xb_math.Direction; 6] = [
+            xb_math.Direction.Up,
+            xb_math.Direction.Down,
+            xb_math.Direction.North,
+            xb_math.Direction.South,
+            xb_math.Direction.West,
+            xb_math.Direction.East,
+        ]
+        for di in 0..6u64 {
+            let npos = pos.offset_dir(dirs[di], 1)
+            let nst = srv.world.get_block(npos)
+            if (es_mask(srv, nst) & xb_blocks.SENSOR_BIG_DRIPLEAF) != 0u32 {
+                let tilt = match srv.stage6.blocks.state_prop(nst, "tilt") {
+                    .Some(v) => v,
+                    .None => "none",
+                }
+                if tilt != "none" && es_has_neighbor_signal(srv, npos) {
+                    es_dripleaf_reset_tilt(mut srv, npos, nst)
+                }
+            }
+        }
+    }
+}

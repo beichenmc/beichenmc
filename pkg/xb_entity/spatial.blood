@@ -1,0 +1,244 @@
+/// O(nearby) chunk-grid spatial broadphase keyed by `xb_math.ChunkPos.pack_long()`.
+namespace xb_entity
+
+/// Query halo in blocks matching standard entity collision radius (`half_w <= 2.0`).
+pub const BROADPHASE_PAD: f64 = 2.0
+
+/// Chunk-indexed spatial hash grid mapping packed `(cx, cz)` chunk keys to live entity slots.
+/// Maintains parallel per-slot arrays so same-chunk updates are O(1) zero-alloc no-ops.
+pub struct SpatialGrid {
+    pub cells: Map<i64, Vec<u32>>,
+    pub slot_chunk: Vec<i64>,
+    pub slot_present: Vec<bool>,
+}
+
+pub fn chunk_key_for_pos(x: f64, z: f64) -> i64 {
+    let cx = xb_math.floor_f64(x) >> 4
+    let cz = xb_math.floor_f64(z) >> 4
+    xb_math.ChunkPos.new(cx, cz).pack_long()
+}
+
+pub fn SpatialGrid.new() -> SpatialGrid {
+    SpatialGrid {
+        cells: Map.new(),
+        slot_chunk: [],
+        slot_present: [],
+    }
+}
+
+pub fn SpatialGrid.with_capacity(slot_cap: u64, cell_cap: u64) -> SpatialGrid {
+    SpatialGrid {
+        cells: Map.with_capacity(cell_cap),
+        slot_chunk: Vec.with_capacity(slot_cap),
+        slot_present: Vec.with_capacity(slot_cap),
+    }
+}
+
+priv fn ensure_slot_arrays(mut g: SpatialGrid, slot_idx: u64) {
+    while g.slot_chunk.len() <= slot_idx {
+        g.slot_chunk.push(0)
+        g.slot_present.push(false)
+    }
+}
+
+priv fn remove_from_cell(mut g: SpatialGrid, key: i64, slot: u32) {
+    let _ = g.cells.modify(key) { mut bucket =>
+        let n = bucket.len()
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            if bucket[i] == slot {
+                let last = n - 1
+                if i != last {
+                    bucket[i] = bucket[last]
+                }
+                bucket.truncate(last)
+                break
+            }
+            continue(i + 1)
+        }
+    }
+    let is_empty_bucket = if g.cells.get_view(key) is .Some(b) { b.is_empty() } else { false }
+    if is_empty_bucket {
+        let _ = g.cells.remove(key)
+    }
+}
+
+/// Inserts `slot` at world `(x, z)`. If already tracked, updates its chunk cell without duplicating.
+pub fn SpatialGrid.insert(mut g: SpatialGrid, slot: u32, x: f64, z: f64) {
+    let idx = slot.to_u64()
+    ensure_slot_arrays(mut g, idx)
+    if g.slot_present[idx] {
+        let _ = g.update(slot, x, z)
+        return
+    }
+    let key = chunk_key_for_pos(x, z)
+    g.slot_chunk[idx] = key
+    g.slot_present[idx] = true
+    g.cells.push_entry(key, slot)
+}
+
+/// Updates `slot` to world `(x, z)`. Returns `false` with zero allocation when chunk is unchanged.
+pub fn SpatialGrid.update(mut g: SpatialGrid, slot: u32, x: f64, z: f64) -> bool {
+    let idx = slot.to_u64()
+    ensure_slot_arrays(mut g, idx)
+    let new_key = chunk_key_for_pos(x, z)
+    if g.slot_present[idx] {
+        let old_key = g.slot_chunk[idx]
+        if old_key == new_key {
+            return false
+        }
+        remove_from_cell(mut g, old_key, slot)
+        g.slot_chunk[idx] = new_key
+        g.cells.push_entry(new_key, slot)
+        true
+    } else {
+        g.slot_chunk[idx] = new_key
+        g.slot_present[idx] = true
+        g.cells.push_entry(new_key, slot)
+        true
+    }
+}
+
+/// Removes `slot` from its chunk cell in O(1) via swap-remove.
+pub fn SpatialGrid.remove(mut g: SpatialGrid, slot: u32) {
+    let idx = slot.to_u64()
+    if idx >= g.slot_present.len() || !g.slot_present[idx] {
+        return
+    }
+    let old_key = g.slot_chunk[idx]
+    g.slot_present[idx] = false
+    remove_from_cell(mut g, old_key, slot)
+}
+
+pub fn SpatialGrid.clear(mut g: SpatialGrid) {
+    g.cells.clear()
+    g.slot_chunk.clear()
+    g.slot_present.clear()
+}
+
+/// Appends all live entity slots (excluding `exclude_entity_id`) whose AABB intersects `box_q`.
+/// Scans only chunks overlapping `box_q` expanded by `BROADPHASE_PAD` (strictly O(nearby)).
+pub fn SpatialGrid.query_aabb(
+    g: SpatialGrid,
+    tbl: EntityTable,
+    box_q: xb_math.Aabb,
+    exclude_entity_id: i32,
+    mut out_slots: Vec<u32>,
+) {
+    let min_cx = xb_math.floor_f64(box_q.min_x - BROADPHASE_PAD) >> 4
+    let max_cx = xb_math.floor_f64(box_q.max_x + BROADPHASE_PAD) >> 4
+    let min_cz = xb_math.floor_f64(box_q.min_z - BROADPHASE_PAD) >> 4
+    let max_cz = xb_math.floor_f64(box_q.max_z + BROADPHASE_PAD) >> 4
+    let v = tbl.rows.view_of()
+    let row_len = tbl.rows.len()
+    loop (cx: i32 = min_cx) {
+        if cx > max_cx { break }
+        loop (cz: i32 = min_cz) {
+            if cz > max_cz { break }
+            let key = xb_math.ChunkPos.new(cx, cz).pack_long()
+            if g.cells.get_view(key) is .Some(bucket) {
+                for i in 0..bucket.len() {
+                    let slot = bucket[i]
+                    let idx = slot.to_u64()
+                    if idx < row_len && v.alive[idx] && v.entity_id[idx] != exclude_entity_id {
+                        let x = v.x[idx]
+                        let y = v.y[idx]
+                        let z = v.z[idx]
+                        let hw = v.half_w[idx]
+                        let h = v.height[idx]
+                        let ebox = xb_math.Aabb.new(x - hw, y, z - hw, x + hw, y + h, z + hw)
+                        if xb_math.Aabb.intersects(ebox, box_q) {
+                            out_slots.push(slot)
+                        }
+                    }
+                }
+            }
+            if cz == max_cz { break }
+            continue(cz + 1)
+        }
+        if cx == max_cx { break }
+        continue(cx + 1)
+    }
+}
+
+/// Appends every slot in chunks overlapping `box_q` (expanded by `BROADPHASE_PAD`),
+/// without consulting an `EntityTable` (used by the generic entity pushing grid).
+pub fn SpatialGrid.query_aabb_slots(
+    g: SpatialGrid,
+    box_q: xb_math.Aabb,
+    mut out_slots: Vec<u32>,
+) {
+    let min_cx = xb_math.floor_f64(box_q.min_x - BROADPHASE_PAD) >> 4
+    let max_cx = xb_math.floor_f64(box_q.max_x + BROADPHASE_PAD) >> 4
+    let min_cz = xb_math.floor_f64(box_q.min_z - BROADPHASE_PAD) >> 4
+    let max_cz = xb_math.floor_f64(box_q.max_z + BROADPHASE_PAD) >> 4
+    loop (cx: i32 = min_cx) {
+        if cx > max_cx { break }
+        loop (cz: i32 = min_cz) {
+            if cz > max_cz { break }
+            let key = xb_math.ChunkPos.new(cx, cz).pack_long()
+            if g.cells.get_view(key) is .Some(bucket) {
+                for i in 0..bucket.len() {
+                    out_slots.push(bucket[i])
+                }
+            }
+            if cz == max_cz { break }
+            continue(cz + 1)
+        }
+        if cx == max_cx { break }
+        continue(cx + 1)
+    }
+}
+
+/// Appends all live entity slots (excluding `exclude_entity_id`) whose AABB intersects
+/// the sphere centered at `(cx, cy, cz)` with `radius`.
+pub fn SpatialGrid.query_sphere(
+    g: SpatialGrid,
+    tbl: EntityTable,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    radius: f64,
+    exclude_entity_id: i32,
+    mut out_slots: Vec<u32>,
+) {
+    if radius < 0.0 {
+        return
+    }
+    let min_cx = xb_math.floor_f64(cx - radius - BROADPHASE_PAD) >> 4
+    let max_cx = xb_math.floor_f64(cx + radius + BROADPHASE_PAD) >> 4
+    let min_cz = xb_math.floor_f64(cz - radius - BROADPHASE_PAD) >> 4
+    let max_cz = xb_math.floor_f64(cz + radius + BROADPHASE_PAD) >> 4
+    let r_sq = radius * radius
+    let center = xb_math.Vec3.new(cx, cy, cz)
+    let v = tbl.rows.view_of()
+    let row_len = tbl.rows.len()
+    loop (chx: i32 = min_cx) {
+        if chx > max_cx { break }
+        loop (chz: i32 = min_cz) {
+            if chz > max_cz { break }
+            let key = xb_math.ChunkPos.new(chx, chz).pack_long()
+            if g.cells.get_view(key) is .Some(bucket) {
+                for i in 0..bucket.len() {
+                    let slot = bucket[i]
+                    let idx = slot.to_u64()
+                    if idx < row_len && v.alive[idx] && v.entity_id[idx] != exclude_entity_id {
+                        let x = v.x[idx]
+                        let y = v.y[idx]
+                        let z = v.z[idx]
+                        let hw = v.half_w[idx]
+                        let h = v.height[idx]
+                        let ebox = xb_math.Aabb.new(x - hw, y, z - hw, x + hw, y + h, z + hw)
+                        if ebox.distance_to_sqr(center) <= r_sq {
+                            out_slots.push(slot)
+                        }
+                    }
+                }
+            }
+            if chz == max_cz { break }
+            continue(chz + 1)
+        }
+        if chx == max_cx { break }
+        continue(chx + 1)
+    }
+}

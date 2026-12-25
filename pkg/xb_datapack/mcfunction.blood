@@ -1,0 +1,192 @@
+/// `.mcfunction` parser, line-continuation joiner, and safe macro `$(var)` substitution.
+namespace xb_datapack
+
+priv fn is_macro_key_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122)
+        || (b >= 65 && b <= 90)
+        || (b >= 48 && b <= 57)
+        || b == 95
+}
+
+priv fn push_unique_str(mut out: Vec<str>, s: str) {
+    for i in 0..out.len() {
+        if out[i] == s {
+            return
+        }
+    }
+    out.push(s.clone())
+}
+
+/// Scans a macro command body (without the leading `$`) and extracts unique `$(var)` keys.
+/// Validates that every `$(` is closed by `)` and contains a non-empty `[a-zA-Z0-9_]+` key.
+priv fn scan_macro_vars(body: str, func_id: str) -> Vec<str> fails { DatapackError } {
+    let vars: Vec<str> = []
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        if body.byte(i) == 36 && i + 1 < n && body.byte(i + 1) == 40 {
+            let start = i + 2
+            let j = start
+            while j < n && body.byte(j) != 41 {
+                j += 1
+            }
+            if j >= n {
+                fail .InvalidMacroKey("unclosed macro placeholder in function $func_id")
+            }
+            if j == start {
+                fail .InvalidMacroKey("empty macro placeholder in function $func_id")
+            }
+            for k in start..j {
+                if !is_macro_key_byte(body.byte(k)) {
+                    let bad = body[start..j].clone()
+                    fail .InvalidMacroKey("invalid macro key '$bad' in function $func_id")
+                }
+            }
+            let key = body[start..j].clone()
+            push_unique_str(mut vars, key)
+            i = j + 1
+        } else {
+            i += 1
+        }
+    }
+    vars
+}
+
+/// Parses `.mcfunction` text into canonical executable lines and extracted macro parameters.
+///
+/// Handles `\r\n`/`\n`, trims leading/trailing whitespace, skips blank lines and `#` comments,
+/// joins trailing `\` line continuations, and validates `$`-prefixed macro placeholders.
+pub fn parse_mcfunction(
+    id: str,
+    pack_name: str,
+    text: str,
+) -> McFunction fails { DatapackError } {
+    let raw_lines = text.split("\n")
+    let lines: Vec<FunctionLine> = []
+    let all_params: Vec<str> = []
+    let acc = ""
+    let continuing = false
+
+    for i in 0..raw_lines.len() {
+        let piece = raw_lines[i]
+        let trimmed = piece.trim()
+        if !continuing {
+            if trimmed.is_empty() || trimmed.starts_with("#") {
+                continue
+            }
+        }
+        if trimmed.ends_with("\\") && trimmed.len() >= 1 {
+            let without_bs = trimmed[0..(trimmed.len() - 1)]
+            acc.push(without_bs)
+            continuing = true
+            continue
+        }
+        if continuing {
+            acc.push(trimmed)
+            continuing = false
+        } else {
+            acc = trimmed.clone()
+        }
+        if acc.is_empty() || acc.starts_with("#") {
+            acc = ""
+            continue
+        }
+        let is_macro = acc.starts_with("$")
+        let line_vars: Vec<str> = []
+        if is_macro {
+            let body = acc[1..acc.len()].clone()
+            line_vars = scan_macro_vars(body, id)?
+            for v in 0..line_vars.len() {
+                push_unique_str(mut all_params, line_vars[v].clone())
+            }
+        }
+        lines.push(FunctionLine {
+            raw: acc,
+            is_macro,
+            macro_vars: line_vars,
+        })
+        acc = ""
+    }
+
+    if continuing && !acc.is_empty() && !acc.starts_with("#") {
+        let is_macro = acc.starts_with("$")
+        let line_vars: Vec<str> = []
+        if is_macro {
+            let body = acc[1..acc.len()].clone()
+            line_vars = scan_macro_vars(body, id)?
+            for v in 0..line_vars.len() {
+                push_unique_str(mut all_params, line_vars[v].clone())
+            }
+        }
+        lines.push(FunctionLine {
+            raw: acc,
+            is_macro,
+            macro_vars: line_vars,
+        })
+    }
+
+    McFunction {
+        id: id.clone(),
+        pack_name: pack_name.clone(),
+        lines,
+        macro_params: all_params,
+    }
+}
+
+/// Expands a parsed `.mcfunction` with `args`, returning executable command lines.
+///
+/// Safety guarantees:
+/// - Strips the leading `$` from macro lines.
+/// - Validates every placeholder key matches `[a-zA-Z0-9_]+`.
+/// - Returns `DatapackError.MissingMacroArg` if any required key is absent from `args`.
+/// - Performs a single left-to-right pass so substituted values are never re-expanded.
+pub fn expand_function(
+    func: McFunction,
+    args: Map<str, str>,
+) -> Vec<str> fails { DatapackError } {
+    let out: Vec<str> = Vec.with_capacity(func.lines.len())
+    for i in 0..func.lines.len() {
+        let line = func.lines[i]
+        if !line.is_macro {
+            out.push(line.raw.clone())
+            continue
+        }
+        let body = line.raw[1..line.raw.len()].clone()
+        let rendered = str.with_capacity(body.len())
+        let n = body.len()
+        let pos: u64 = 0
+        while pos < n {
+            if body.byte(pos) == 36 && pos + 1 < n && body.byte(pos + 1) == 40 {
+                let start = pos + 2
+                let end = start
+                while end < n && body.byte(end) != 41 {
+                    end += 1
+                }
+                if end >= n || end == start {
+                    fail .InvalidMacroKey("malformed macro placeholder in ${func.id}")
+                }
+                for k in start..end {
+                    if !is_macro_key_byte(body.byte(k)) {
+                        let bad = body[start..end].clone()
+                        fail .InvalidMacroKey("invalid macro key '$bad' in ${func.id}")
+                    }
+                }
+                let key = body[start..end].clone()
+                let .Some(val) = args.lookup_str(key) else {
+                    fail .MissingMacroArg("missing macro argument '$key' for function ${func.id}")
+                }
+                rendered.push(val)
+                pos = end + 1
+            } else {
+                let next_dollar: u64 = pos + 1
+                while next_dollar < n && body.byte(next_dollar) != 36 {
+                    next_dollar += 1
+                }
+                rendered.push(body[pos..next_dollar])
+                pos = next_dollar
+            }
+        }
+        out.push(rendered)
+    }
+    out
+}

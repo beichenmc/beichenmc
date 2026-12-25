@@ -1,0 +1,324 @@
+/// Unit tests for the native host binary/JSON op dispatch and event helpers.
+namespace xb_native_host
+
+priv fn send_json_req(
+    mut srv: xb_server.ServerState,
+    mut state: AddonHostState,
+    req: xb_native_abi.HostRequest,
+) -> xb_native_abi.HostResponse needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let text = xb_native_abi.encode_host_request(req)
+    let bytes = std.bytes.of_str(text)
+    let (rc, resp) = handle_host_op(mut srv, mut state, xb_native_abi.HOST_OP_JSON, bytes.view_of())
+    assert rc == xb_native_abi.STATUS_OK
+    match xb_native_abi.decode_host_response(resp.view_of()) {
+        .Ok(parsed) => parsed,
+        .Err(_) => {
+            assert false
+            xb_native_abi.HostResponse.Ok
+        },
+    }
+}
+
+priv fn vec_or_empty(move v: Option<Vec<u8>>) -> Vec<u8> {
+    match v {
+        .Some(x) => x,
+        .None => [],
+    }
+}
+
+test "handle_host_op binary block-state and raw-packet opcodes" {
+    provide { std.sys.MemFs, NativeNoopNet, xb_plugins.HotLoader.Noop } {
+        let srv = xb_server.ServerState.minimal(xb_server.ServerConfig.default())
+        let state = AddonHostState.new("test-binary")
+        let empty: Vec<u8> = []
+
+        // Opcode 4: loaded spawn chunk bedrock at (0, -64, 0).
+        let get_req = vec_or_empty(xb_native_abi.pack_get_block_state("world", 0, -64, 0))
+        let (rc4, resp4) = handle_host_op(
+            mut srv,
+            mut state,
+            xb_native_abi.HOST_OP_GET_BLOCK_STATE_ID_BIN,
+            get_req.view_of(),
+        )
+        assert rc4 == xb_native_abi.STATUS_OK
+        assert xb_native_abi.unpack_u32_le(resp4.view_of()) == .Some(1u32)
+
+        // Opcode 6: identical loaded-chunk result.
+        let (rc6, resp6) = handle_host_op(
+            mut srv,
+            mut state,
+            xb_native_abi.HOST_OP_GET_BLOCK_STATE_ID_IF_LOADED_BIN,
+            get_req.view_of(),
+        )
+        assert rc6 == xb_native_abi.STATUS_OK
+        assert xb_native_abi.unpack_u32_le(resp6.view_of()) == .Some(1u32)
+
+        // Opcodes 4 and 6: unloaded chunk (x=1000 => chunk 62) yields u32.MAX and never loads.
+        let far_req = vec_or_empty(xb_native_abi.pack_get_block_state("world", 1000, -64, 1000))
+        let (rc4_far, resp4_far) = handle_host_op(
+            mut srv,
+            mut state,
+            xb_native_abi.HOST_OP_GET_BLOCK_STATE_ID_BIN,
+            far_req.view_of(),
+        )
+        assert rc4_far == xb_native_abi.STATUS_OK
+        assert xb_native_abi.unpack_u32_le(resp4_far.view_of()) == .Some(std.u32.MAX)
+        let (rc6_far, resp6_far) = handle_host_op(
+            mut srv,
+            mut state,
+            xb_native_abi.HOST_OP_GET_BLOCK_STATE_ID_IF_LOADED_BIN,
+            far_req.view_of(),
+        )
+        assert rc6_far == xb_native_abi.STATUS_OK
+        assert xb_native_abi.unpack_u32_le(resp6_far.view_of()) == .Some(std.u32.MAX)
+        assert !xb_server.native_is_chunk_loaded(srv, "world", 62, 62)
+
+        // Opcode 5: set stone (state 2) at (0, -60, 0) in the loaded chunk.
+        let set_req = vec_or_empty(xb_native_abi.pack_set_block_state("world", 0, -60, 0, 2u32, 0u8))
+        let (rc5, resp5) = handle_host_op(
+            mut srv,
+            mut state,
+            xb_native_abi.HOST_OP_SET_BLOCK_STATE_ID_BIN,
+            set_req.view_of(),
+        )
+        assert rc5 == xb_native_abi.STATUS_OK
+        assert resp5.len() == 1u64 && resp5[0] == 1u8
+        assert xb_server.native_get_block_state_if_loaded(srv, "world", 0, -60, 0) == .Some(2u32)
+
+        // Opcode 2: raw packet to an offline entity id fails with STATUS_ERR.
+        let body: Vec<u8> = [1u8, 2u8]
+        let send_req = xb_native_abi.pack_send_raw_packet(4242i32, 0i32, body.view_of())
+        let (rc2, resp2) = handle_host_op(
+            mut srv,
+            mut state,
+            xb_native_abi.HOST_OP_SEND_RAW_PACKET_BIN,
+            send_req.view_of(),
+        )
+        assert rc2 == xb_native_abi.STATUS_ERR && resp2.is_empty()
+
+        // Opcode 3: broadcast to a known world succeeds even with zero online players.
+        let bcast_body: Vec<u8> = [9u8]
+        let bcast_req = vec_or_empty(xb_native_abi.pack_broadcast_raw_packet("world", 1i32, bcast_body.view_of()))
+        let (rc3, resp3) = handle_host_op(
+            mut srv,
+            mut state,
+            xb_native_abi.HOST_OP_BROADCAST_RAW_PACKET_BIN,
+            bcast_req.view_of(),
+        )
+        assert rc3 == xb_native_abi.STATUS_OK && resp3.is_empty()
+
+        // Unknown opcode is unsupported.
+        let (rc_unknown, resp_unknown) = handle_host_op(mut srv, mut state, 99u32, empty.view_of())
+        assert rc_unknown == xb_native_abi.STATUS_UNSUPPORTED && resp_unknown.is_empty()
+    }
+}
+
+test "handle_host_op json server, world, block, chat, command, and stop ops" {
+    provide { std.sys.MemFs, NativeNoopNet, xb_plugins.HotLoader.Noop } {
+        let srv = xb_server.ServerState.minimal(xb_server.ServerConfig.default())
+        let state = AddonHostState.new("test-json")
+
+        let info_resp = send_json_req(mut srv, mut state, xb_native_abi.HostRequest.GetServerInfo)
+        match info_resp {
+            .ServerInfo { info } => {
+                assert info.protocol_version == 778i32
+                assert info.minecraft_version == "26.4"
+                assert info.brand == "XBeichen"
+            },
+            _ => assert false,
+        }
+
+        let worlds_resp = send_json_req(mut srv, mut state, xb_native_abi.HostRequest.ListWorlds)
+        match worlds_resp {
+            .Worlds { worlds } => {
+                assert worlds.len() == 3u64
+                assert worlds[0].name == "world"
+                assert worlds[1].name == "world_nether"
+                assert worlds[2].name == "world_the_end"
+            },
+            _ => assert false,
+        }
+
+        let wi = send_json_req(mut srv, mut state, xb_native_abi.HostRequest.GetWorldInfo {
+            world: "world",
+        })
+        match wi {
+            .OptWorld { world } => assert world.is_some(),
+            _ => assert false,
+        }
+        let wi_bad = send_json_req(mut srv, mut state, xb_native_abi.HostRequest.GetWorldInfo {
+            world: "nope",
+        })
+        match wi_bad {
+            .OptWorld { world } => assert world.is_none(),
+            _ => assert false,
+        }
+
+        let expected_bedrock_name = xb_server.native_format_block_state(srv, 1u32)
+        let gb = send_json_req(mut srv, mut state, xb_native_abi.HostRequest.GetBlock {
+            world: "world",
+            pos: xb_native_abi.BlockPosDto { x: 0, y: -64, z: 0 },
+        })
+        match gb {
+            .Text { value } => assert value == expected_bedrock_name,
+            _ => assert false,
+        }
+
+        let sb = send_json_req(mut srv, mut state, xb_native_abi.HostRequest.SetBlock {
+            world: "world",
+            pos: xb_native_abi.BlockPosDto { x: 2, y: -60, z: 2 },
+            state: "minecraft:stone",
+            physics: false,
+        })
+        match sb {
+            .Bool { value } => assert value,
+            _ => assert false,
+        }
+        assert xb_server.native_get_block_state_if_loaded(srv, "world", 2, -60, 2) == .Some(2u32)
+
+        let sc = send_json_req(mut srv, mut state, xb_native_abi.HostRequest.SendChat {
+            target_eid: .None,
+            json_text: r#"{"text":"hello"}"#,
+        })
+        match sc {
+            .Ok => {},
+            _ => assert false,
+        }
+
+        let aliases: Vec<str> = []
+        aliases.push("tc")
+        let rc = send_json_req(mut srv, mut state, xb_native_abi.HostRequest.RegisterCommand {
+            spec: xb_native_abi.CommandSpecDto {
+                name: "TestCmd",
+                op_level: 0u8,
+                replaces_builtin: false,
+                aliases,
+            },
+        })
+        match rc {
+            .Ok => {},
+            _ => assert false,
+        }
+        assert srv.native_registered_commands.contains("testcmd")
+        assert state.registered_commands.contains("testcmd")
+        assert state.registered_commands.contains("tc")
+
+        let stop = send_json_req(mut srv, mut state, xb_native_abi.HostRequest.RequestStop)
+        match stop {
+            .Ok => {},
+            _ => assert false,
+        }
+        assert srv.should_stop
+
+        let online = send_json_req(mut srv, mut state, xb_native_abi.HostRequest.OnlinePlayers)
+        match online {
+            .Players { players } => assert players.is_empty(),
+            _ => assert false,
+        }
+    }
+}
+
+test "handle_host_op json permission ops honor snapshots and explicit nodes" {
+    provide { std.sys.MemFs, NativeNoopNet, xb_plugins.HotLoader.Noop } {
+        let srv = xb_server.ServerState.minimal(xb_server.ServerConfig.default())
+        let state = AddonHostState.new("test-perms")
+
+        let nodes: Vec<xb_native_abi.PermNodeDto> = []
+        nodes.push(xb_native_abi.PermNodeDto { node: "test.use", value: true })
+        nodes.push(xb_native_abi.PermNodeDto { node: "test.deny", value: false })
+        let snap = xb_native_abi.PermSnapshotDto {
+            nodes,
+            primary_group: "default",
+            prefix: .None,
+            suffix: .None,
+            weight: 0i32,
+        }
+        let set_resp = send_json_req(mut srv, mut state, xb_native_abi.HostRequest.SetPlayerPerms {
+            uuid: "player-uuid",
+            snapshot: .Some(snap),
+        })
+        match set_resp {
+            .Bool { value } => assert value,
+            _ => assert false,
+        }
+
+        let has_yes = send_json_req(mut srv, mut state, xb_native_abi.HostRequest.HasPermission {
+            uuid: "player-uuid",
+            node: "test.use",
+        })
+        match has_yes {
+            .Bool { value } => assert value,
+            _ => assert false,
+        }
+        let has_no = send_json_req(mut srv, mut state, xb_native_abi.HostRequest.HasPermission {
+            uuid: "player-uuid",
+            node: "test.deny",
+        })
+        match has_no {
+            .Bool { value } => assert !value,
+            _ => assert false,
+        }
+
+        let explicit_yes = send_json_req(mut srv, mut state, xb_native_abi.HostRequest.ExplicitPermission {
+            uuid: "player-uuid",
+            node: "test.use",
+        })
+        match explicit_yes {
+            .OptBool { value } => assert value == .Some(true),
+            _ => assert false,
+        }
+        let explicit_unknown = send_json_req(mut srv, mut state, xb_native_abi.HostRequest.ExplicitPermission {
+            uuid: "player-uuid",
+            node: "test.unknown",
+        })
+        match explicit_unknown {
+            .OptBool { value } => assert value.is_none(),
+            _ => assert false,
+        }
+
+        let rank = send_json_req(mut srv, mut state, xb_native_abi.HostRequest.GetRankInfo {
+            uuid: "player-uuid",
+        })
+        match rank {
+            .RankInfo { primary_group, prefix, suffix, op_level } => {
+                match primary_group {
+                    .Some(g) => assert g == "default",
+                    .None => assert false,
+                }
+                assert prefix.is_none() && suffix.is_none()
+                assert op_level == 0u8
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "extract_plain_text_from_json handles plain strings, json strings, and components" {
+    assert extract_plain_text_from_json("hello") == "hello"
+    assert extract_plain_text_from_json("\"hello\"") == "hello"
+    assert extract_plain_text_from_json(r#"{"text":"hi","extra":[{"text":" world"}]}"#) == "hi world"
+    assert extract_plain_text_from_json(r#"{"extra":[{"text":"a"},{"text":"b"}]}"#) == "ab"
+    assert extract_plain_text_from_json("") == ""
+}
+
+test "merge_outcomes folds flags and latest overrides" {
+    let a = xb_native_abi.NativeEventOutcome.default()
+    a.cancelled = true
+    a.message = .Some("first")
+    a.amount = .Some(2.5f32)
+    a.suppress_drops = true
+    let b = xb_native_abi.NativeEventOutcome.default()
+    b.message = .Some("second")
+    b.food_level = .Some(7)
+    b.dropped_xp = .Some(3)
+    let merged = merge_outcomes(move a, b)
+    assert merged.cancelled
+    assert merged.suppress_drops
+    match merged.message {
+        .Some(m) => assert m == "second",
+        .None => assert false,
+    }
+    assert merged.amount == .Some(2.5f32)
+    assert merged.food_level == .Some(7i32)
+    assert merged.dropped_xp == .Some(3i32)
+}

@@ -1,0 +1,282 @@
+/// Deterministic Stage 8 DST/integration tests for `xb_server`:
+/// 1. `/summon` (RCON + player Brigadier) spawns mobs, avoids entity ID collisions, and
+///    broadcasts `PLAY_CB_ADD_ENTITY` (id 1) to connected players.
+/// 2. Live AI chase moves a summoned zombie closer to Alice and broadcasts position sync.
+/// 3. `s8_kill_mob` triggers `RemoveEntities` (id 79), reduces `s8_mobs count`, and spawns
+///    `xb_loot` dropped items with `PLAY_CB_ADD_ENTITY`.
+/// 4. Newly joining players receive `PLAY_CB_ADD_ENTITY` for already-alive mobs in range.
+/// 5. Idle `step_stage8_tick` performs zero heap allocations when 0 mobs exist.
+namespace xb_server
+
+@budget(max_heap_allocs: 0)
+priv fn bench_idle_stage8_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    step_stage8_tick(mut srv)
+}
+
+test "stage8_summon_add_entity_chase_and_kill_loot" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        // These tests count mobs, so only the ones they summon may exist.
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+
+        // Summon zombie & villager at flat-world surface y=-60.
+        let (rz, _) = handle_rcon_command(mut srv, "summon minecraft:zombie 5 -60 0")
+        let (rv, _) = handle_rcon_command(mut srv, "summon minecraft:villager -4 -60 0")
+        assert(rz == "Summoned new Zombie")
+        assert(rv == "Summoned new Villager")
+        assert(srv.stage8.mobs.len() == 2u64)
+
+        let add_frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(add_frames.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) == 2u64)
+
+        // Verify s8_mobs reports both alive mobs and unique non-colliding IDs.
+        let (mobs_before, _) = handle_rcon_command(mut srv, "s8_mobs")
+        assert(mobs_before.starts_with("mobs count=2"))
+        assert(mobs_before.contains("type=minecraft:zombie"))
+        assert(mobs_before.contains("type=minecraft:villager"))
+
+        let zid: u32 = 0u32
+        {
+            let v = srv.stage8.mobs.hot.view_of()
+            for i in 0..srv.stage8.mobs.hot.len() {
+                if v.kind_id[i] == xb_mobs.MobKind.Zombie.to_id() {
+                    zid = v.entity_id[i]
+                }
+            }
+        }
+        assert(zid > 0u32)
+        let alice_eid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id.cast_unsigned(),
+            .None => 0u32,
+        }
+        assert(zid != alice_eid)
+
+        let z_x0 = match srv.stage8.mobs.pos_of(zid) {
+            .Some((x, _, _)) => x,
+            .None => 0.0,
+        }
+
+        // Advance several ticks (at night so no burn interferes) and confirm AI chase + sync packet.
+        let _ = handle_rcon_command(mut srv, "time set 18000")
+        for _ in 0..60 {
+            step_tick(mut srv, .None)
+        }
+        let z_x1 = match srv.stage8.mobs.pos_of(zid) {
+            .Some((x, _, _)) => x,
+            .None => z_x0,
+        }
+        assert(z_x1 < z_x0 - 0.5)
+
+        let move_frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(move_frames.view_of(), xb_proto.PLAY_CB_ENTITY_POSITION_SYNC) >= 1u64)
+
+        // Kill zombie via RCON s8_kill_mob and confirm RemoveEntities & count drop.
+        let (rk, _) = handle_rcon_command(mut srv, "s8_kill_mob $zid")
+        assert(rk.starts_with("Killed mob id=$zid type=minecraft:zombie drops="))
+
+        let kill_frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(kill_frames.view_of(), xb_proto.PLAY_CB_REMOVE_ENTITIES) >= 1u64)
+
+        let (mobs_after, _) = handle_rcon_command(mut srv, "s8_mobs")
+        assert(mobs_after.starts_with("mobs count=1"))
+        assert(!mobs_after.contains("id=$zid "))
+
+        // Confirm killing multiple zombies via s8_kill_mob rolls real xb_loot drops
+        // and emits AddEntity for dropped items.
+        let total_drops: u64 = 0u64
+        for i in 0..6 {
+            let sx = 4 + i
+            let _ = handle_rcon_command(mut srv, "summon minecraft:zombie $sx -60 0")
+            let next_zid: u32 = 0u32
+            {
+                let v = srv.stage8.mobs.hot.view_of()
+                for j in 0..srv.stage8.mobs.hot.len() {
+                    if v.kind_id[j] == xb_mobs.MobKind.Zombie.to_id() {
+                        next_zid = v.entity_id[j]
+                    }
+                }
+            }
+            let (rki, _) = handle_rcon_command(mut srv, "s8_kill_mob $next_zid")
+            if !rki.contains("drops=0") {
+                total_drops += 1u64
+            }
+        }
+        assert(total_drops >= 1u64)
+        let loot_frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(loot_frames.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) >= 1u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage8_new_joiner_receives_alive_mobs_and_player_attack_works" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        // These tests count mobs, so only the ones they summon may exist.
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+
+        // Summon cow close enough for melee attack.
+        let (rc, _) = handle_rcon_command(mut srv, "summon minecraft:cow 1.5 -60 0.5")
+        assert(rc == "Summoned new Cow")
+        let cow_id: u32 = 0u32
+        {
+            let v = srv.stage8.mobs.hot.view_of()
+            if srv.stage8.mobs.hot.len() > 0 {
+                cow_id = v.entity_id[0]
+            }
+        }
+        let hp0 = srv.stage8.mobs.hp_of(cow_id) ?? 0.0f32
+
+        // New player joining after mob spawn must receive AddEntity for the cow.
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let bob_frames = drain_s2c(hub, bob)
+        assert(s5_count_pkt(bob_frames.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) >= 2u64)
+
+        // Player melee attack damages the mob directly.
+        handle_attack_pkt(mut srv, alice.raw, cow_id.cast_signed())
+        let hp1 = srv.stage8.mobs.hp_of(cow_id) ?? 0.0f32
+        assert(hp1 < hp0)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage8_idle_tick_zero_allocs" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        // These tests count mobs, so only the ones they summon may exist.
+        srv.stage7.gamerules.do_mob_spawning = false
+        let _ = join_offline_player(mut srv, hub, "Alice")
+        assert(srv.stage8.mobs.is_empty())
+        bench_idle_stage8_tick(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage8_chunk_unload_keeps_mobs_and_shutdown_clears" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        // These tests count mobs, so only the ones they summon may exist.
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+
+        // Spawn a zombie and a cow inside chunk (2, 0).
+        let _ = handle_rcon_command(mut srv, "summon minecraft:zombie 35 -60 2")
+        let _ = handle_rcon_command(mut srv, "summon minecraft:cow 36 -60 2")
+        let cow_id: u32 = 0u32
+        {
+            let v = srv.stage8.mobs.hot.view_of()
+            for i in 0..srv.stage8.mobs.hot.len() {
+                if v.kind_id[i] == xb_mobs.MobKind.Cow.to_id() {
+                    cow_id = v.entity_id[i]
+                }
+            }
+        }
+        let _ = drain_s2c(hub, alice)
+
+        let pos = xb_math.ChunkPos.new(2, 0)
+        persistence_suspend_chunk_entities(mut srv, 0u8, [pos.pack_long()])
+        assert(srv.stage8.mobs.is_empty())
+        let rem_frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(rem_frames.view_of(), xb_proto.PLAY_CB_REMOVE_ENTITIES) == 2u64)
+
+        // Both are back, with their data, when the chunk loads again.
+        persistence_on_chunk_loaded(mut srv, .Overworld, pos)
+        assert(srv.stage8.mobs.len() == 2u64)
+        assert(srv.stage8.mobs.count_in_category(.Monster) == 1u32)
+        assert(!srv.stage8.mobs.contains(cow_id))
+
+        shutdown_world(mut srv)
+        assert(srv.stage8.mobs.is_empty())
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage8_combat_reach_hurt_packets_and_warden_bypass" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        // These tests count mobs, so only the ones they summon may exist.
+        srv.stage7.gamerules.do_mob_spawning = false
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+
+        // A zombie farther than the interaction range plus slack (6 blocks to its box) can't be hit.
+        let _ = handle_rcon_command(mut srv, "summon minecraft:zombie 8.0 -60 0.5")
+        let far_id: u32 = 0u32
+        {
+            let v = srv.stage8.mobs.hot.view_of()
+            if srv.stage8.mobs.hot.len() > 0 { far_id = v.entity_id[0] }
+        }
+        let far_hp0 = srv.stage8.mobs.hp_of(far_id) ?? 0.0f32
+        handle_attack_pkt(mut srv, alice.raw, far_id.cast_signed())
+        assert((srv.stage8.mobs.hp_of(far_id) ?? 0.0f32) == far_hp0)
+
+        // Close cow (<= 4.5 reach) sends a damage event + knockback motion on non-lethal hit.
+        let _ = handle_rcon_command(mut srv, "summon minecraft:cow 2.0 -60 0.5")
+        let cow_id: u32 = 0u32
+        {
+            let v = srv.stage8.mobs.hot.view_of()
+            for i in 0..srv.stage8.mobs.hot.len() {
+                if v.kind_id[i] == xb_mobs.MobKind.Cow.to_id() { cow_id = v.entity_id[i] }
+            }
+        }
+        let _ = drain_s2c(hub, alice)
+        handle_attack_pkt(mut srv, alice.raw, cow_id.cast_signed())
+        let hit_frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(hit_frames.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1u64)
+        // The knockback goes out with the entity updates of the next tick.
+        step_tick(mut srv, .Some(0u64))
+        let push_frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(push_frames.view_of(), xb_proto.PLAY_CB_SET_ENTITY_MOTION) >= 1u64)
+
+        // Warden sonic boom bypasses diamond armor and shield blocking.
+        let _ = handle_rcon_command(mut srv, "xequip Alice diamond_armor")
+        let alice_eid = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id,
+            .None => 0,
+        }
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.shield_blocking = true
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let hp0 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.vitals.health,
+            .None => 0.0f32,
+        }
+        s8_apply_mob_damage_to_player(
+            mut srv,
+            alice_eid,
+            10.0f32,
+            .Generic,
+            far_id.cast_signed(),
+            .Some(xb_proto.WireVec3 { x: 6.0, y: -60.0, z: 0.5 }),
+            true,
+            true,
+            "was obliterated by a sonically-charged shriek",
+        )
+        let hp1 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.vitals.health,
+            .None => 0.0f32,
+        }
+        assert((hp0 - hp1) >= 9.9f32)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

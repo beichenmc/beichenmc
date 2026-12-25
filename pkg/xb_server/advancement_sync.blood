@@ -1,0 +1,608 @@
+/// What each player's client knows about the advancement tree.
+///
+/// The tree is prepared once: parents, tab layout and the encoded definition of every entry. A
+/// player only gets the entries vanilla shows: completed ones, their ancestors, and up to two steps
+/// beyond a completed one. Changes are collected and sent as one packet per tick.
+namespace xb_server
+
+/// One advancement in the prepared tree.
+pub struct AdvNode {
+    pub id: str,
+    pub parent: Option<u32>,
+    pub children: Vec<u32>,
+    pub root: u32,
+    pub has_display: bool,
+    pub hidden: bool,
+    /// Id, definition and tab position as they appear in the packet.
+    pub encoded: std.bytes.Bytes,
+}
+
+/// All advancements ordered by id.
+pub struct AdvTree {
+    pub nodes: Vec<AdvNode>,
+    pub index: Map<str, u32>,
+}
+
+pub fn AdvTree.new() -> AdvTree {
+    AdvTree { nodes: [], index: Map.new() }
+}
+
+/// One player's client state and the changes not sent yet.
+pub struct AdvSync {
+    pub visible: Set<u32>,
+    pub changed: Set<u32>,
+    pub roots: Set<u32>,
+    pub first: bool,
+}
+
+pub fn AdvSync.new() -> AdvSync {
+    AdvSync { visible: Set.new(), changed: Set.new(), roots: Set.new(), first: true }
+}
+
+// ---------------------------------------------------------------------------
+// Tab layout: a tidy tree where x is the depth and y the row
+// ---------------------------------------------------------------------------
+
+/// Layout state of one shown advancement. Links are indexes into the layout list, -1 for none.
+priv struct AdvPos {
+    node: u32,
+    parent: i64,
+    prev: i64,
+    child_index: i32,
+    children: Vec<u64>,
+    ancestor: u64,
+    thread: i64,
+    x: i32,
+    y: f32,
+    modifier: f32,
+    change: f32,
+    shift: f32,
+}
+
+priv fn al_new(
+    mut pos: Vec<AdvPos>, nodes: [AdvNode], node: u32, parent: i64, prev: i64, child_index: i32, depth: i32,
+) -> u64 {
+    let at = pos.len()
+    pos.push(AdvPos {
+        node, parent, prev, child_index, children: [], ancestor: at, thread: -1i64,
+        x: depth, y: -1.0f32, modifier: 0.0f32, change: 0.0f32, shift: 0.0f32,
+    })
+    let last: i64 = -1i64
+    for i in 0..nodes[node.to_u64()].children.len() {
+        last = al_add_child(mut pos, nodes, at, nodes[node.to_u64()].children[i], last)
+    }
+    at
+}
+
+/// An entry without a display is left out; its children hang on the nearest shown ancestor.
+priv fn al_add_child(mut pos: Vec<AdvPos>, nodes: [AdvNode], parent: u64, node: u32, prev: i64) -> i64 {
+    if nodes[node.to_u64()].has_display {
+        let depth = pos[parent].x + 1
+        let child_index = pos[parent].children.len().to_i32() + 1
+        let c = al_new(mut pos, nodes, node, parent.to_i64(), prev, child_index, depth)
+        pos[parent].children.push(c)
+        return c.to_i64()
+    }
+    let last = prev
+    for i in 0..nodes[node.to_u64()].children.len() {
+        last = al_add_child(mut pos, nodes, parent, nodes[node.to_u64()].children[i], last)
+    }
+    last
+}
+
+priv fn al_first_walk(mut pos: Vec<AdvPos>, i: u64) {
+    let n = pos[i].children.len()
+    if n == 0u64 {
+        pos[i].y = if pos[i].prev >= 0i64 { pos[pos[i].prev.to_u64()].y + 1.0f32 } else { 0.0f32 }
+        return
+    }
+    let default_ancestor = pos[i].children[0]
+    for k in 0..n {
+        let child = pos[i].children[k]
+        al_first_walk(mut pos, child)
+        default_ancestor = al_apportion(mut pos, child, default_ancestor)
+    }
+    // Spread the shifts collected on the way.
+    let shift: f32 = 0.0f32
+    let change: f32 = 0.0f32
+    for back in 0..n {
+        let c = pos[i].children[n - 1u64 - back]
+        pos[c].y += shift
+        pos[c].modifier += shift
+        change += pos[c].change
+        shift += pos[c].shift + change
+    }
+    let midpoint = (pos[pos[i].children[0]].y + pos[pos[i].children[n - 1u64]].y) / 2.0f32
+    if pos[i].prev >= 0i64 {
+        pos[i].y = pos[pos[i].prev.to_u64()].y + 1.0f32
+        pos[i].modifier = pos[i].y - midpoint
+    } else {
+        pos[i].y = midpoint
+    }
+}
+
+priv fn al_next_top(pos: Vec<AdvPos>, i: u64) -> i64 {
+    if pos[i].thread >= 0i64 {
+        pos[i].thread
+    } else if pos[i].children.is_empty() {
+        -1i64
+    } else {
+        pos[i].children[0].to_i64()
+    }
+}
+
+priv fn al_next_bottom(pos: Vec<AdvPos>, i: u64) -> i64 {
+    let n = pos[i].children.len()
+    if pos[i].thread >= 0i64 {
+        pos[i].thread
+    } else if n == 0u64 {
+        -1i64
+    } else {
+        pos[i].children[n - 1u64].to_i64()
+    }
+}
+
+priv fn al_apportion(mut pos: Vec<AdvPos>, i: u64, default_ancestor: u64) -> u64 {
+    if pos[i].prev < 0i64 {
+        return default_ancestor
+    }
+    let inner_right = i
+    let outer_right = i
+    let inner_left = pos[i].prev.to_u64()
+    let outer_left = pos[pos[i].parent.to_u64()].children[0]
+    let s_inner_right = pos[i].modifier
+    let s_outer_right = pos[i].modifier
+    let s_inner_left = pos[inner_left].modifier
+    let s_outer_left = pos[outer_left].modifier
+    while al_next_bottom(pos, inner_left) >= 0i64 && al_next_top(pos, inner_right) >= 0i64 {
+        inner_left = al_next_bottom(pos, inner_left).to_u64()
+        inner_right = al_next_top(pos, inner_right).to_u64()
+        outer_left = al_next_top(pos, outer_left).to_u64()
+        outer_right = al_next_bottom(pos, outer_right).to_u64()
+        pos[outer_right].ancestor = i
+        let shift = (pos[inner_left].y + s_inner_left) - (pos[inner_right].y + s_inner_right) + 1.0f32
+        if shift > 0.0f32 {
+            // The ancestor counts only when it is a sibling of `i`.
+            let candidate = pos[inner_left].ancestor
+            let parent = pos[i].parent.to_u64()
+            let is_sibling = false
+            for k in 0..pos[parent].children.len() {
+                if pos[parent].children[k] == candidate {
+                    is_sibling = true
+                }
+            }
+            let from = if is_sibling { candidate } else { default_ancestor }
+            let subtrees = (pos[i].child_index - pos[from].child_index).to_f32()
+            if subtrees != 0.0f32 {
+                pos[i].change -= shift / subtrees
+                pos[from].change += shift / subtrees
+            }
+            pos[i].shift += shift
+            pos[i].y += shift
+            pos[i].modifier += shift
+            s_inner_right += shift
+            s_outer_right += shift
+        }
+        s_inner_left += pos[inner_left].modifier
+        s_inner_right += pos[inner_right].modifier
+        s_outer_left += pos[outer_left].modifier
+        s_outer_right += pos[outer_right].modifier
+    }
+    let next = default_ancestor
+    if al_next_bottom(pos, inner_left) >= 0i64 && al_next_bottom(pos, outer_right) < 0i64 {
+        pos[outer_right].thread = al_next_bottom(pos, inner_left)
+        pos[outer_right].modifier += s_inner_left - s_outer_right
+    } else {
+        if al_next_top(pos, inner_right) >= 0i64 && al_next_top(pos, outer_left) < 0i64 {
+            pos[outer_left].thread = al_next_top(pos, inner_right)
+            pos[outer_left].modifier += s_inner_right - s_outer_left
+        }
+        next = i
+    }
+    next
+}
+
+priv fn al_second_walk(mut pos: Vec<AdvPos>, i: u64, mod_sum: f32, depth: i32, lowest: f32) -> f32 {
+    pos[i].y += mod_sum
+    pos[i].x = depth
+    let low = if pos[i].y < lowest { pos[i].y } else { lowest }
+    let modifier = pos[i].modifier
+    for k in 0..pos[i].children.len() {
+        let c = pos[i].children[k]
+        low = al_second_walk(mut pos, c, mod_sum + modifier, depth + 1, low)
+    }
+    low
+}
+
+/// Tab positions `(node, x, y)` of the shown advancements below `root`.
+priv fn adv_layout(nodes: [AdvNode], root: u32) -> Vec<(u32, f32, f32)> {
+    let out: Vec<(u32, f32, f32)> = []
+    if !nodes[root.to_u64()].has_display {
+        return out
+    }
+    let pos: Vec<AdvPos> = []
+    let top = al_new(mut pos, nodes, root, -1i64, -1i64, 1, 0)
+    al_first_walk(mut pos, top)
+    let first_y = pos[top].y
+    let low = al_second_walk(mut pos, top, 0.0f32, 0, first_y)
+    let offset = if low < 0.0f32 { -low } else { 0.0f32 }
+    for i in 0..pos.len() {
+        out.push((pos[i].node, pos[i].x.to_f32(), pos[i].y + offset))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Building the tree
+// ---------------------------------------------------------------------------
+
+priv fn adv_write_translate(mut w: xb_proto.PacketWriter, key: str) -> bool {
+    let c = xb_nbt.NbtCompound.new()
+    c.put_str("translate", key.clone())
+    try {
+        w.write_nbt_network(c)?
+        true
+    } catch {
+        err => { let _ = err; false },
+    }
+}
+
+/// Encodes one advancement: id, parent, display, requirements, telemetry flag and tab position.
+priv fn adv_encode_node(srv: ServerState, id: str, x: f32, y: f32) -> std.bytes.Bytes {
+    let w = xb_proto.PacketWriter.with_capacity(256)
+    w.write_str(id)
+    let .Some(def) = srv.stage7.advancements.get_view(id) else { return std.bytes.Bytes.new() }
+    w.write_bool(def.parent.is_some())
+    if def.parent is .Some(p) {
+        w.write_str(p)
+    }
+    let telemetry = false
+    let shown = false
+    if srv.stage7.adv_meta.get_view(id) is .Some(m) {
+        telemetry = m.telemetry
+        if m.has_display {
+            shown = true
+            w.write_bool(true)
+            let _ = adv_write_translate(mut w, m.title)
+            let _ = adv_write_translate(mut w, m.description)
+            let items: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+                .Some(reg) => .Some(reg),
+                .None => .None,
+            }
+            let blocks: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+                .Some(reg) => .Some(reg),
+                .None => .None,
+            }
+            let item_id = s7_adv_item_id(srv, m.icon_item)
+            let icon = xb_proto.build_wire_stack(1i32, item_id, m.icon_components, items, blocks, .Some(srv.synced_registries))
+            w.write_varint(item_id)
+            w.write_varint(1)
+            xb_proto.write_wire_patch(icon, mut w)
+            w.write_varint(m.frame)
+            let flags: i32 = 0
+            if m.background is .Some(_) { flags |= 1 }
+            if m.show_toast { flags |= 2 }
+            if m.hidden { flags |= 4 }
+            w.write_i32_be(flags)
+            if m.background is .Some(bg) {
+                w.write_str(bg)
+            }
+        }
+    }
+    if !shown {
+        w.write_bool(false)
+    }
+    if def.requirements.is_empty() {
+        w.write_varint(def.criteria.len().to_i32())
+        for i in 0..def.criteria.len() {
+            w.write_varint(1)
+            w.write_str(def.criteria[i])
+        }
+    } else {
+        w.write_varint(def.requirements.len().to_i32())
+        for i in 0..def.requirements.len() {
+            w.write_varint(def.requirements[i].len().to_i32())
+            for k in 0..def.requirements[i].len() {
+                w.write_str(def.requirements[i][k])
+            }
+        }
+    }
+    w.write_bool(telemetry)
+    w.write_f32_be(x)
+    w.write_f32_be(y)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(w.view_of())
+    out
+}
+
+/// Prepares the tree from the loaded definitions. Runs once at startup and after a hot restart.
+pub fn adv_build_tree(mut srv: ServerState) {
+    let ids: Vec<str> = []
+    let keys = srv.stage7.advancements.defs.keys_view()
+    for i in 0..keys.len() {
+        ids.push(keys[i].clone())
+    }
+    ids.sort()
+    let index: Map<str, u32> = Map.new()
+    for i in 0..ids.len() {
+        index.insert(ids[i].clone(), i.to_u32())
+    }
+    let nodes: Vec<AdvNode> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let parent: Option<u32> = .None
+        if srv.stage7.advancements.get_view(ids[i]) is .Some(def) {
+            if def.parent is .Some(p) {
+                parent = index.lookup(p)
+            }
+        }
+        let has_display = false
+        let hidden = false
+        if srv.stage7.adv_meta.get_view(ids[i]) is .Some(m) {
+            has_display = m.has_display
+            hidden = m.hidden
+        }
+        nodes.push(AdvNode {
+            id: ids[i].clone(), parent, children: [], root: i.to_u32(), has_display, hidden,
+            encoded: std.bytes.Bytes.new(),
+        })
+    }
+    let roots: Vec<u32> = []
+    for i in 0..nodes.len() {
+        match nodes[i].parent {
+            .Some(p) => nodes[p.to_u64()].children.push(i.to_u32()),
+            .None => roots.push(i.to_u32()),
+        }
+        let top = i.to_u32()
+        // A parent loop in a data pack must not hang the walk.
+        for _ in 0..nodes.len() {
+            let .Some(up) = nodes[top.to_u64()].parent else { break }
+            top = up
+        }
+        nodes[i].root = top
+    }
+    let places: Vec<(f32, f32)> = Vec.with_capacity(nodes.len())
+    for _ in 0..nodes.len() {
+        places.push((0.0f32, 0.0f32))
+    }
+    for r in 0..roots.len() {
+        let laid = adv_layout(nodes.view_of(), roots[r])
+        for i in 0..laid.len() {
+            places[laid[i].0.to_u64()] = (laid[i].1, laid[i].2)
+        }
+    }
+    for i in 0..nodes.len() {
+        nodes[i].encoded = adv_encode_node(srv, nodes[i].id, places[i].0, places[i].1)
+    }
+    srv.stage7.adv_tree = AdvTree { nodes: move nodes, index: move index }
+}
+
+// ---------------------------------------------------------------------------
+// Visibility
+// ---------------------------------------------------------------------------
+
+priv const ADV_RULE_NONE: u8 = 0
+priv const ADV_RULE_SHOW: u8 = 1
+priv const ADV_RULE_HIDE: u8 = 2
+
+/// Walks a tab and records the verdict for each entry. Returns whether this entry or one below is done.
+priv fn adv_visibility(
+    tree: AdvTree, progress: xb_rules.PlayerProgress, node: u32, mut rules: Vec<u8>, mut verdicts: Vec<(u32, bool)>,
+) -> bool {
+    let n = tree.nodes[node.to_u64()]
+    let done = progress.is_completed(n.id)
+    rules.push(if !n.has_display {
+        ADV_RULE_HIDE
+    } else if done {
+        ADV_RULE_SHOW
+    } else if n.hidden {
+        ADV_RULE_HIDE
+    } else {
+        ADV_RULE_NONE
+    })
+    let any_done = done
+    for i in 0..n.children.len() {
+        if adv_visibility(tree, progress, n.children[i], mut rules, mut verdicts) {
+            any_done = true
+        }
+    }
+    let visible = any_done
+    if !any_done {
+        // The entry itself and its two nearest ancestors decide.
+        for back in 1u64..4u64 {
+            let r = if rules.len() >= back { rules[rules.len() - back] } else { ADV_RULE_NONE }
+            if r != ADV_RULE_NONE {
+                visible = r == ADV_RULE_SHOW
+                break
+            }
+        }
+    }
+    let _ = rules.pop() catch { NotFound { .. } => 0u8 }
+    verdicts.push((node, visible))
+    any_done
+}
+
+/// Notes that the progress of `adv_id` changed for the player with progress key `key`.
+pub fn adv_sync_mark(mut srv: ServerState, key: str, adv_id: str) {
+    let .Some(idx) = srv.stage7.adv_tree.index.lookup(adv_id) else { return }
+    let root = srv.stage7.adv_tree.nodes[idx.to_u64()].root
+    if srv.stage7.adv_sync.remove(key) is .Some(state) {
+        let _ = state.changed.insert(idx)
+        let _ = state.roots.insert(root)
+        srv.stage7.adv_sync.insert(key.clone(), move state)
+        srv.stage7.adv_sync_dirty = true
+    }
+}
+
+/// Sends the collected changes. Called every tick; does nothing without changes.
+pub fn adv_sync_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if !srv.stage7.adv_sync_dirty {
+        return
+    }
+    srv.stage7.adv_sync_dirty = false
+    let conns = srv.play_conns.items_view()
+    let todo: Vec<u64> = Vec.with_capacity(conns.len())
+    for i in 0..conns.len() {
+        todo.push(conns[i])
+    }
+    for i in 0..todo.len() {
+        adv_sync_flush(mut srv, todo[i])
+    }
+}
+
+/// Sends what changed for one player.
+pub fn adv_sync_flush(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTransport } {
+    if adv_sync_collect(mut srv, conn_raw) {
+        let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conn_raw }, S7_PLAY_CB_UPDATE_ADVANCEMENTS)
+    }
+}
+
+/// Brings one player's state up to date. Returns true with the packet in `srv.writer` when the
+/// client must be told.
+priv fn adv_sync_collect(mut srv: ServerState, conn_raw: u64) -> bool {
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return false }
+    let key = s.uuid.to_dashed_str()
+    let .Some(state) = srv.stage7.adv_sync.remove(key) else { return false }
+    if !state.first && state.roots.is_empty() && state.changed.is_empty() {
+        srv.stage7.adv_sync.insert(key, move state)
+        return false
+    }
+    let first = state.first
+    let send = false
+    let added: Vec<u32> = []
+    let removed: Vec<u32> = []
+    let w = xb_proto.PacketWriter.with_capacity(512)
+    if srv.stage7.adv_progress.get_view(key) is .Some(progress) {
+        let tree = srv.stage7.adv_tree
+        let verdicts: Vec<(u32, bool)> = []
+        let rules: Vec<u8> = []
+        for i in 0..tree.nodes.len() {
+            let idx = i.to_u32()
+            if tree.nodes[i].root == idx && (first || state.roots.contains(idx)) {
+                let _ = adv_visibility(tree, progress, idx, mut rules, mut verdicts)
+            }
+        }
+        for i in 0..verdicts.len() {
+            let (idx, visible) = verdicts[i]
+            if visible && !state.visible.contains(idx) {
+                let _ = state.visible.insert(idx)
+                let _ = state.changed.insert(idx)
+                added.push(idx)
+            } else if !visible && state.visible.contains(idx) {
+                let _ = state.visible.remove(idx)
+                removed.push(idx)
+            }
+        }
+        added.sort()
+        removed.sort()
+        let changed: Vec<u32> = []
+        let marked = state.changed.items_view()
+        for i in 0..marked.len() {
+            if state.visible.contains(marked[i]) {
+                changed.push(marked[i])
+            }
+        }
+        changed.sort()
+        w.write_bool(first)
+        w.write_varint(added.len().to_i32())
+        for i in 0..added.len() {
+            w.write_bytes(tree.nodes[added[i].to_u64()].encoded.view_of())
+        }
+        w.write_varint(removed.len().to_i32())
+        for i in 0..removed.len() {
+            w.write_str(tree.nodes[removed[i].to_u64()].id)
+        }
+        w.write_varint(changed.len().to_i32())
+        for i in 0..changed.len() {
+            adv_write_progress(mut w, srv, progress, tree.nodes[changed[i].to_u64()].id)
+        }
+        // Toasts are shown for everything after the first packet.
+        w.write_bool(true)
+        send = first || !added.is_empty() || !removed.is_empty() || !changed.is_empty()
+    }
+    state.first = false
+    state.changed.clear()
+    state.roots.clear()
+    srv.stage7.adv_sync.insert(key, move state)
+    if send {
+        srv.writer.clear()
+        srv.writer.write_bytes(w.view_of())
+    }
+    send
+}
+
+priv fn adv_write_progress(
+    mut w: xb_proto.PacketWriter, srv: ServerState, progress: xb_rules.PlayerProgress, id: str,
+) {
+    w.write_str(id)
+    let .Some(def) = srv.stage7.advancements.get_view(id) else {
+        w.write_varint(0)
+        return
+    }
+    w.write_varint(def.criteria.len().to_i32())
+    for i in 0..def.criteria.len() {
+        let name = def.criteria[i]
+        w.write_str(name)
+        let done = progress.criteria_done.get_view(id) is .Some(set) && set.contains(name)
+        w.write_bool(done)
+        if done {
+            let at = 0i64
+            if progress.criteria_ms.get_view(id) is .Some(times) {
+                at = times.lookup(name) ?? 0i64
+            }
+            w.write_i64_be(at)
+        }
+    }
+}
+
+/// After a hot restart the clients keep what they have: rebuild the state without sending.
+pub fn adv_sync_restore(mut srv: ServerState) {
+    srv.stage7.adv_sync.clear()
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        if srv.sessions.get_view(conns[i]) is .Some(s) {
+            let key = s.uuid.to_dashed_str()
+            srv.stage7.adv_sync.insert(key, AdvSync.new())
+        }
+        let _ = adv_sync_collect(mut srv, conns[i])
+    }
+}
+
+/// Announces a completed advancement in chat, as a translatable line with the description on hover.
+pub fn adv_announce(
+    mut srv: ServerState,
+    conn_raw: u64,
+    adv_id: str,
+    player_name: str,
+    player_uuid: str,
+) needs { xb_net.NetTransport } {
+    let .Some(m) = srv.stage7.adv_meta.get_view(adv_id) else { return }
+    let name: str = if !player_name.is_empty() {
+        player_name.clone()
+    } else if srv.sessions.get_view(conn_raw) is .Some(s) {
+        s.name.clone()
+    } else {
+        ""
+    }
+    if name.is_empty() {
+        return
+    }
+    let uuid: str = if !player_uuid.is_empty() {
+        player_uuid.clone()
+    } else if srv.sessions.get_view(conn_raw) is .Some(s) {
+        s.uuid.to_dashed_str()
+    } else {
+        ""
+    }
+    let kind = if m.frame == 1 { "challenge" } else if m.frame == 2 { "goal" } else { "task" }
+    let color = if m.frame == 1 { "dark_purple" } else { "green" }
+    let title = m.title
+    let description = m.description
+    let who = "{text:\"$name\",insertion:\"$name\",click_event:{action:\"suggest_command\",command:\"/tell $name \"},hover_event:{action:\"show_entity\",id:\"minecraft:player\",uuid:\"$uuid\",name:\"$name\"}}"
+    let hover = "{translate:\"$title\",color:\"$color\",extra:[\"\\n\",{translate:\"$description\"}]}"
+    let what = "{translate:\"chat.square_brackets\",with:[{translate:\"$title\"}],color:\"$color\",hover_event:{action:\"show_text\",value:$hover}}"
+    let line = "{translate:\"chat.type.advancement.$kind\",with:[$who,$what]}"
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        extra_send_json_chat(mut srv, xb_net.ConnId { raw: conns[i] }, line, false)
+    }
+}

@@ -1,0 +1,403 @@
+/// Vanilla entity pushing between players, mobs, vehicles and slime extras using
+/// a reusable chunk spatial grid and the scoreboard team collision rules.
+namespace xb_server
+
+pub const PB_KIND_MOB: u8 = 0u8
+pub const PB_KIND_PLAYER: u8 = 1u8
+pub const PB_KIND_EXTRA: u8 = 2u8
+
+@derive(Copy, Show)
+pub struct PushBody {
+    pub eid: i32,
+    pub kind: u8,
+    pub aux: u64,
+    pub dim: u8,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub hw: f64,
+    pub h: f64,
+}
+
+pub struct EntityPushingState {
+    pub grid: xb_entity.SpatialGrid,
+    bodies: Vec<PushBody>,
+    near: Vec<u32>,
+    order: Vec<i64>,
+    dvx: Vec<f64>,
+    dvz: Vec<f64>,
+}
+
+pub fn EntityPushingState.new() -> EntityPushingState {
+    EntityPushingState {
+        grid: xb_entity.SpatialGrid.new(),
+        bodies: Vec.with_capacity(256),
+        near: Vec.with_capacity(32),
+        order: Vec.with_capacity(256),
+        dvx: Vec.with_capacity(256),
+        dvz: Vec.with_capacity(256),
+    }
+}
+
+priv fn pb_add_body(
+    mut st: EntityPushingState,
+    eid: i32,
+    kind: u8,
+    aux: u64,
+    dim: u8,
+    x: f64,
+    y: f64,
+    z: f64,
+    hw: f64,
+    h: f64,
+) {
+    let slot = st.bodies.len()
+    st.bodies.push(PushBody { eid, kind, aux, dim, x, y, z, hw, h })
+    st.order.push(((xb_math.floor_f64(x * 64.0).to_i64() + 2147483648i64) << 24i64) | slot.to_i64())
+    st.dvx.push(0.0)
+    st.dvz.push(0.0)
+}
+
+priv fn pb_player_team(
+    sessions: Map<u64, Session>,
+    scoreboard: xb_rules.ScoreboardSystem,
+    b: PushBody,
+) -> Option<str> {
+    if b.kind == PB_KIND_PLAYER {
+        if sessions.get_view(b.aux) is .Some(s) {
+            return scoreboard.team_of(s.name)
+        }
+    }
+    return .None
+}
+
+priv fn pb_player_name(sessions: Map<u64, Session>, b: PushBody) -> str {
+    if b.kind == PB_KIND_PLAYER {
+        if sessions.get_view(b.aux) is .Some(s) {
+            return s.name.clone()
+        }
+    }
+    ""
+}
+
+priv fn pb_collision_allows(
+    scoreboard: xb_rules.ScoreboardSystem,
+    pusher_name: str,
+    target_team: Option<str>,
+) -> bool {
+    let pteam = scoreboard.team_of(pusher_name)
+    if pteam is .Some(pt) {
+        if scoreboard.get_team_view(pt.clone()) is .Some(pv) {
+            let rule = pv.collision_rule
+            if rule == 1i32 {
+                return false
+            }
+            if rule == 2i32 && target_team is .Some(tt) && tt == pt {
+                return false
+            }
+            if rule == 3i32 && !(target_team is .Some(tt) && tt == pt) {
+                return false
+            }
+        }
+    }
+    if target_team is .Some(tt) {
+        if scoreboard.get_team_view(tt.clone()) is .Some(tv) {
+            let rule = tv.collision_rule
+            if rule == 1i32 {
+                return false
+            }
+            if rule == 2i32 && pteam is .Some(pt) && pt == tt {
+                return false
+            }
+            if rule == 3i32 && !(pteam is .Some(pt) && pt == tt) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn pb_apply_non_mob_velocity(
+    mut extras: Vec<S8ExtraEntity>,
+    mut sessions: Map<u64, Session>,
+    b: PushBody,
+    ax: f64,
+    az: f64,
+) {
+    if b.kind == PB_KIND_EXTRA {
+        let idx = b.aux
+        if idx < extras.len() {
+            let e = extras[idx]
+            extras[idx] = S8ExtraEntity {
+                entity_id: e.entity_id,
+                kind: e.kind,
+                dim: e.dim,
+                x: e.x,
+                y: e.y,
+                z: e.z,
+                vx: e.vx + ax,
+                vy: e.vy,
+                vz: e.vz + az,
+                yaw: e.yaw,
+                pitch: e.pitch,
+                on_ground: e.on_ground,
+                age: e.age,
+                fuse: e.fuse,
+                size: e.size,
+                no_ai: e.no_ai,
+                in_ground: e.in_ground,
+                alive: e.alive,
+            }
+        }
+    } else if b.kind == PB_KIND_PLAYER {
+        if sessions.remove(b.aux) is .Some(s) {
+            s.vel_x = s.vel_x + ax
+            s.vel_z = s.vel_z + az
+            sessions.insert(b.aux, move s)
+        }
+    }
+}
+
+pub fn entity_pushing_tick(mut srv: ServerState) {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    if srv.play_conns.len() <= 1u64 && srv.stage8.mobs.is_empty() && srv.stage8.extras.is_empty() {
+        return
+    }
+    srv.stage8.pushing.bodies.clear()
+    srv.stage8.pushing.order.clear()
+    srv.stage8.pushing.dvx.clear()
+    srv.stage8.pushing.dvz.clear()
+    let has_dims = !srv.stage8.entity_dims.is_empty()
+    let has_riders = !srv.stage8.rider_vehicle.is_empty()
+    {
+        let ids = srv.play_conns.items_view()
+        for i in 0..ids.len() {
+            let conn_raw = ids[i]
+            if srv.sessions.get_view(conn_raw) is .Some(s) {
+                if s.vitals.dead || s.vitals.gamemode == .Spectator {
+                    continue
+                }
+                if has_riders && srv.stage8.rider_vehicle.contains(s.entity_id) {
+                    continue
+                }
+                let dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
+                pb_add_body(
+                    mut srv.stage8.pushing,
+                    s.entity_id,
+                    PB_KIND_PLAYER,
+                    conn_raw,
+                    dim,
+                    s.x,
+                    s.y,
+                    s.z,
+                    0.3f64,
+                    1.8f64,
+                )
+            }
+        }
+    }
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        let n = srv.stage8.mobs.hot.len()
+        for i in 0..n {
+            if !v.alive[i] {
+                continue
+            }
+            let eid = v.entity_id[i]
+            if has_riders && srv.stage8.rider_vehicle.contains(eid.cast_signed()) {
+                continue
+            }
+            if xb_mobs.MobKind.from_id(v.kind_id[i]) is .Some(kind) {
+                let spec = xb_mobs.mob_spec(kind)
+                let dim = if has_dims { srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8 } else { 0u8 }
+                pb_add_body(
+                    mut srv.stage8.pushing,
+                    eid.cast_signed(),
+                    PB_KIND_MOB,
+                    i,
+                    dim,
+                    v.x[i],
+                    v.y[i],
+                    v.z[i],
+                    spec.width * 0.5,
+                    spec.height,
+                )
+            }
+        }
+    }
+    {
+        let n = srv.stage8.extras.len()
+        for i in 0..n {
+            let e = srv.stage8.extras[i]
+            if !e.alive || (e.kind != S8_EXTRA_SLIME && e.kind != S8_EXTRA_MAGMA_CUBE) {
+                continue
+            }
+            let side = 0.51f64 * e.size.to_f64()
+            pb_add_body(
+                mut srv.stage8.pushing,
+                e.entity_id,
+                PB_KIND_EXTRA,
+                i,
+                e.dim,
+                e.x,
+                e.y,
+                e.z,
+                side * 0.5,
+                side,
+            )
+        }
+    }
+    let count = srv.stage8.pushing.bodies.len()
+    if count < 2u64 {
+        return
+    }
+    let max_hw: f64 = 0.0
+    {
+        let bodies = srv.stage8.pushing.bodies.view_of()
+        for i in 0..count {
+            let hw = bodies[i].hw
+            if hw > max_hw {
+                max_hw = hw
+            }
+        }
+    }
+    let sweep_limit = max_hw * 2.0 + 0.2 + 0.03125
+    // Zero-allocation heapsort on st.order: guaranteed O(n log n) with no index buffer.
+    {
+        let omut = srv.stage8.pushing.order.items.slice_mut(0, count)
+        let start = count >> 1u64
+        loop (s_p1: u64 = start) {
+            if s_p1 == 0u64 { break }
+            let root = s_p1 - 1u64
+            loop (r: u64 = root) {
+                let child = (r << 1u64) + 1u64
+                if child >= count { break }
+                if child + 1u64 < count && omut[child] < omut[child + 1u64] {
+                    child += 1u64
+                }
+                if omut[r] >= omut[child] { break }
+                let tmp = omut[r]
+                omut[r] = omut[child]
+                omut[child] = tmp
+                continue(child)
+            }
+            continue(root)
+        }
+        let end = count
+        while end > 1u64 {
+            end -= 1u64
+            let top = omut[0]
+            omut[0] = omut[end]
+            omut[end] = top
+            loop (r: u64 = 0u64) {
+                let child = (r << 1u64) + 1u64
+                if child >= end { break }
+                if child + 1u64 < end && omut[child] < omut[child + 1u64] {
+                    child += 1u64
+                }
+                if omut[r] >= omut[child] { break }
+                let tmp = omut[r]
+                omut[r] = omut[child]
+                omut[child] = tmp
+                continue(child)
+            }
+        }
+    }
+    let row_mask: i64 = 16777215i64
+    let any_pushed = false
+    {
+        let order = srv.stage8.pushing.order.view_of()
+        let bodies = srv.stage8.pushing.bodies.view_of()
+        let dvx_mut = srv.stage8.pushing.dvx.items.slice_mut(0, count)
+        let dvz_mut = srv.stage8.pushing.dvz.items.slice_mut(0, count)
+        for a in 0..count {
+            let ia = (order[a] & row_mask).to_u64()
+            let bi = bodies[ia]
+            let bi_y_top = bi.y + bi.h
+            let bi_dim = bi.dim
+            let bi_x = bi.x
+            let bi_y = bi.y
+            let bi_z = bi.z
+            let bi_hw = bi.hw
+            let bi_is_player = bi.kind == PB_KIND_PLAYER
+            for b in (a + 1u64)..count {
+                let ib = (order[b] & row_mask).to_u64()
+                let bj = bodies[ib]
+                if bj.x - bi_x > sweep_limit {
+                    break
+                }
+                if bi_dim != bj.dim {
+                    continue
+                }
+                if bi_y >= bj.y + bj.h || bi_y_top <= bj.y {
+                    continue
+                }
+                let dx = bj.x - bi_x
+                let dz = bj.z - bi_z
+                let limit = bi_hw + bj.hw + 0.2
+                if dx.abs() >= limit || dz.abs() >= limit {
+                    continue
+                }
+                if bi_is_player || bj.kind == PB_KIND_PLAYER {
+                    let team_i = pb_player_team(srv.sessions, srv.stage7.scoreboard, bi)
+                    let team_j = pb_player_team(srv.sessions, srv.stage7.scoreboard, bj)
+                    let name_i = pb_player_name(srv.sessions, bi)
+                    let name_j = pb_player_name(srv.sessions, bj)
+                    if !pb_collision_allows(srv.stage7.scoreboard, name_i, team_j) {
+                        continue
+                    }
+                    if !pb_collision_allows(srv.stage7.scoreboard, name_j, team_i) {
+                        continue
+                    }
+                }
+                let d2 = dx * dx + dz * dz
+                let nx = if d2 > 1.0e-8 { dx / d2.sqrt() } else { 1.0 }
+                let nz = if d2 > 1.0e-8 { dz / d2.sqrt() } else { 0.0 }
+                let px = nx * 0.05
+                let pz = nz * 0.05
+                dvx_mut[ia] = dvx_mut[ia] - px
+                dvz_mut[ia] = dvz_mut[ia] - pz
+                dvx_mut[ib] = dvx_mut[ib] + px
+                dvz_mut[ib] = dvz_mut[ib] + pz
+                any_pushed = true
+            }
+        }
+    }
+    if any_pushed {
+        let mobs_len = srv.stage8.mobs.hot.len()
+        let v = srv.stage8.mobs.hot.view_of_mut()
+        let bodies = srv.stage8.pushing.bodies.view_of()
+        let dvx = srv.stage8.pushing.dvx.view_of()
+        let dvz = srv.stage8.pushing.dvz.view_of()
+        let has_non_mob = false
+        for i in 0..count {
+            let ax = dvx[i]
+            let az = dvz[i]
+            if ax == 0.0 && az == 0.0 {
+                continue
+            }
+            let b = bodies[i]
+            if b.kind == PB_KIND_MOB && b.aux < mobs_len {
+                v.vx[b.aux] = v.vx[b.aux] + ax
+                v.vz[b.aux] = v.vz[b.aux] + az
+            } else if b.kind != PB_KIND_MOB {
+                has_non_mob = true
+            }
+        }
+        if has_non_mob {
+            for i in 0..count {
+                let ax = dvx[i]
+                let az = dvz[i]
+                if ax == 0.0 && az == 0.0 {
+                    continue
+                }
+                let b = bodies[i]
+                if b.kind != PB_KIND_MOB {
+                    pb_apply_non_mob_velocity(mut srv.stage8.extras, mut srv.sessions, b, ax, az)
+                }
+            }
+        }
+    }
+}

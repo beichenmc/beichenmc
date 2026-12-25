@@ -1,0 +1,1084 @@
+/// Region editing, procedural shape generation, nearby cleanup, stack/move,
+/// and exact undo/redo batch history for `xb_builder` (`caps: []`).
+namespace xb_builder
+
+@derive(Copy, Eq, Show)
+pub struct BlockDiff {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub prev: u32,
+    pub next: u32,
+}
+
+pub struct EditBatch {
+    pub diffs: Vec<BlockDiff>,
+}
+
+pub fn EditBatch.new() -> EditBatch {
+    EditBatch { diffs: Vec.with_capacity(64u64) }
+}
+
+pub fn EditBatch.record_set(
+    mut batch: EditBatch,
+    ctx: xb_api.HotPluginContext,
+    x: i32,
+    y: i32,
+    z: i32,
+    next: u32,
+) {
+    let prev = get_known_block(ctx, x, y, z)
+    if prev != next {
+        batch.diffs.push(BlockDiff { x, y, z, prev, next })
+    }
+}
+
+pub fn load_global_mask(ctx: xb_api.HotPluginContext, lower: str) -> Option<BlockMask> {
+    match ctx.kv.get_view("mask:$lower") {
+        .Some(raw) => parse_mask(raw),
+        .None => .None,
+    }
+}
+
+priv fn serialize_batch(batch: EditBatch) -> str {
+    let buf = std.bytes.Bytes.with_capacity(batch.diffs.len() * 20u64)
+    for i in 0u64..batch.diffs.len() {
+        let d = batch.diffs[i]
+        if i > 0u64 {
+            buf.push_byte(59u8)
+        }
+        buf.push_i64(d.x.to_i64())
+        buf.push_byte(44u8)
+        buf.push_i64(d.y.to_i64())
+        buf.push_byte(44u8)
+        buf.push_i64(d.z.to_i64())
+        buf.push_byte(44u8)
+        buf.push_u64(d.prev.to_u64())
+        buf.push_byte(44u8)
+        buf.push_u64(d.next.to_u64())
+    }
+    buf.into_str_lossy()
+}
+
+priv fn deserialize_batch(raw: str) -> Vec<BlockDiff> {
+    let out: Vec<BlockDiff> = []
+    if raw.is_empty() {
+        return out
+    }
+    let parts = raw.split(";")
+    for i in 0u64..parts.len() {
+        let fields = parts[i].split(",")
+        if fields.len() != 5u64 {
+            continue
+        }
+        let xo = parse_i32_checked(fields[0])
+        let yo = parse_i32_checked(fields[1])
+        let zo = parse_i32_checked(fields[2])
+        let po: Option<u64> = try { .Some(std.num.parse_u64(fields[3])?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let no: Option<u64> = try { .Some(std.num.parse_u64(fields[4])?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if xo is .Some(x) && yo is .Some(y) && zo is .Some(z) && po is .Some(prev) && no is .Some(next) {
+            if prev <= std.u32.MAX.to_u64() && next <= std.u32.MAX.to_u64() {
+                out.push(BlockDiff { x, y, z, prev: prev.to_u32(), next: next.to_u32() })
+            }
+        }
+    }
+    out
+}
+
+priv fn push_history(mut ctx: xb_api.HotPluginContext, key: str, entry: str) {
+    let owned_entry = xb_api.own_str(entry)
+    let stack = match ctx.lists.get_cloned(key) {
+        .Some(v) => v,
+        .None => [],
+    }
+    stack.push(move owned_entry)
+    if stack.len() > MAX_UNDO_ENTRIES {
+        let start = stack.len() - MAX_UNDO_ENTRIES
+        let trimmed: Vec<str> = Vec.with_capacity(MAX_UNDO_ENTRIES)
+        for i in start..stack.len() {
+            trimmed.push(xb_api.own_str(stack[i]))
+        }
+        ctx.lists.insert(xb_api.own_str(key), move trimmed)
+    } else {
+        ctx.lists.insert(xb_api.own_str(key), move stack)
+    }
+}
+
+priv fn pop_history(mut ctx: xb_api.HotPluginContext, key: str) -> Option<str> {
+    let stack = match ctx.lists.get_cloned(key) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if stack.is_empty() {
+        return .None
+    }
+    let last = stack.pop() catch { NotFound { .. } => return .None }
+    ctx.lists.insert(xb_api.own_str(key), move stack)
+    .Some(last)
+}
+
+/// Applies all diffs in `batch`, pushes it to `undo:<lower>`, and clears `redo:<lower>`.
+pub fn commit_batch(mut ctx: xb_api.HotPluginContext, lower: str, batch: EditBatch) -> u64 {
+    let n = batch.diffs.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    for i in 0u64..n {
+        let d = batch.diffs[i]
+        set_known_block(mut ctx, d.x, d.y, d.z, d.next)
+        ctx.emit_set_block(d.x, d.y, d.z, d.next)
+    }
+    let encoded = serialize_batch(batch)
+    push_history(mut ctx, undo_list_key(lower), encoded)
+    let _ = ctx.lists.remove(redo_list_key(lower))
+    n
+}
+
+pub fn mask_allows(mask_opt: Option<BlockMask>, block_id: u32) -> bool {
+    match mask_opt {
+        .Some(m) => m.matches(block_id),
+        .None => true,
+    }
+}
+
+priv fn mask_matches_opt(mask_opt: Option<BlockMask>, block_id: u32) -> bool {
+    match mask_opt {
+        .Some(m) => m.matches(block_id),
+        .None => false,
+    }
+}
+
+priv fn pick_or_air(pat_opt: Option<BlockPattern>, mut rng: RngState) -> u32 {
+    match pat_opt {
+        .Some(p) => p.pick(mut rng),
+        .None => BLOCK_AIR,
+    }
+}
+
+priv fn maybe_set_masked(
+    mut batch: EditBatch,
+    ctx: xb_api.HotPluginContext,
+    global_mask: Option<BlockMask>,
+    x: i32,
+    y: i32,
+    z: i32,
+    next: u32,
+) {
+    let prev = get_known_block(ctx, x, y, z)
+    if !mask_allows(global_mask, prev) {
+        return
+    }
+    if prev != next {
+        batch.diffs.push(BlockDiff { x, y, z, prev, next })
+    }
+}
+
+priv fn cmd_set(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //set <pattern>")
+        return
+    }
+    let pat = match parse_pattern(args[0]) {
+        .Some(p) => p,
+        .None => {
+            reply(mut ctx, "[Builder] Invalid pattern: ${args[0]}")
+            return
+        },
+    }
+    let b = match require_bounded_selection(mut ctx, lower) {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let gmask = load_global_mask(ctx, lower)
+    let rng = next_player_rng(mut ctx, lower)
+    let batch = EditBatch.new()
+    let y = b.min_y
+    while y <= b.max_y {
+        let z = b.min_z
+        while z <= b.max_z {
+            let x = b.min_x
+            while x <= b.max_x {
+                let id = pat.pick(mut rng)
+                maybe_set_masked(mut batch, ctx, gmask, x, y, z, id)
+                if x == b.max_x { break }
+                x += 1
+            }
+            if z == b.max_z { break }
+            z += 1
+        }
+        if y == b.max_y { break }
+        y += 1
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Set $changed blocks.")
+}
+
+priv fn cmd_replace(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //replace [mask] <pattern>")
+        return
+    }
+    let mask = if args.len() >= 2u64 {
+        match parse_mask(args[0]) {
+            .Some(m) => m,
+            .None => {
+                reply(mut ctx, "[Builder] Invalid mask: ${args[0]}")
+                return
+            },
+        }
+    } else {
+        BlockMask { negate: true, ids: [BLOCK_AIR] }
+    }
+    let pat_arg = if args.len() >= 2u64 { args[1] } else { args[0] }
+    let pat = match parse_pattern(pat_arg) {
+        .Some(p) => p,
+        .None => {
+            reply(mut ctx, "[Builder] Invalid pattern: $pat_arg")
+            return
+        },
+    }
+    let b = match require_bounded_selection(mut ctx, lower) {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let gmask = load_global_mask(ctx, lower)
+    let rng = next_player_rng(mut ctx, lower)
+    let batch = EditBatch.new()
+    let y = b.min_y
+    while y <= b.max_y {
+        let z = b.min_z
+        while z <= b.max_z {
+            let x = b.min_x
+            while x <= b.max_x {
+                let prev = get_known_block(ctx, x, y, z)
+                if mask.matches(prev) {
+                    let id = pat.pick(mut rng)
+                    maybe_set_masked(mut batch, ctx, gmask, x, y, z, id)
+                }
+                if x == b.max_x { break }
+                x += 1
+            }
+            if z == b.max_z { break }
+            z += 1
+        }
+        if y == b.max_y { break }
+        y += 1
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Replaced $changed blocks.")
+}
+
+priv fn cmd_shell_box(mut ctx: xb_api.HotPluginContext, lower: str, args: [str], include_caps: bool, label: str) {
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //$label <pattern>")
+        return
+    }
+    let pat = match parse_pattern(args[0]) {
+        .Some(p) => p,
+        .None => {
+            reply(mut ctx, "[Builder] Invalid pattern: ${args[0]}")
+            return
+        },
+    }
+    let b = match require_bounded_selection(mut ctx, lower) {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let gmask = load_global_mask(ctx, lower)
+    let rng = next_player_rng(mut ctx, lower)
+    let batch = EditBatch.new()
+    let y = b.min_y
+    while y <= b.max_y {
+        let on_y = y == b.min_y || y == b.max_y
+        let z = b.min_z
+        while z <= b.max_z {
+            let on_z = z == b.min_z || z == b.max_z
+            let x = b.min_x
+            while x <= b.max_x {
+                let on_x = x == b.min_x || x == b.max_x
+                let hit = if include_caps { on_x || on_y || on_z } else { on_x || on_z }
+                if hit {
+                    let id = pat.pick(mut rng)
+                    maybe_set_masked(mut batch, ctx, gmask, x, y, z, id)
+                }
+                if x == b.max_x { break }
+                x += 1
+            }
+            if z == b.max_z { break }
+            z += 1
+        }
+        if y == b.max_y { break }
+        y += 1
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Built $label ($changed blocks).")
+}
+
+priv fn cmd_hollow(mut ctx: xb_api.HotPluginContext, lower: str) {
+    let b = match require_bounded_selection(mut ctx, lower) {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let batch = EditBatch.new()
+    let y = b.min_y
+    while y <= b.max_y {
+        if y > b.min_y && y < b.max_y {
+            let z = b.min_z
+            while z <= b.max_z {
+                if z > b.min_z && z < b.max_z {
+                    let x = b.min_x
+                    while x <= b.max_x {
+                        if x > b.min_x && x < b.max_x {
+                            batch.record_set(ctx, x, y, z, BLOCK_AIR)
+                        }
+                        if x == b.max_x { break }
+                        x += 1
+                    }
+                }
+                if z == b.max_z { break }
+                z += 1
+            }
+        }
+        if y == b.max_y { break }
+        y += 1
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Hollowed $changed interior blocks.")
+}
+
+priv fn cmd_center(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //center <pattern>")
+        return
+    }
+    let pat = match parse_pattern(args[0]) {
+        .Some(p) => p,
+        .None => {
+            reply(mut ctx, "[Builder] Invalid pattern: ${args[0]}")
+            return
+        },
+    }
+    let b = match require_bounded_selection(mut ctx, lower) {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let sum_x = b.min_x.to_i64() + b.max_x.to_i64()
+    let sum_y = b.min_y.to_i64() + b.max_y.to_i64()
+    let sum_z = b.min_z.to_i64() + b.max_z.to_i64()
+    let cx1 = (sum_x / 2i64).to_i32()
+    let cx2 = if sum_x % 2i64 != 0i64 { cx1 + (if sum_x > 0i64 { 1 } else { -1 }) } else { cx1 }
+    let cy1 = (sum_y / 2i64).to_i32()
+    let cy2 = if sum_y % 2i64 != 0i64 { cy1 + (if sum_y > 0i64 { 1 } else { -1 }) } else { cy1 }
+    let cz1 = (sum_z / 2i64).to_i32()
+    let cz2 = if sum_z % 2i64 != 0i64 { cz1 + (if sum_z > 0i64 { 1 } else { -1 }) } else { cz1 }
+    let lo_x = std.num.min(cx1, cx2)
+    let hi_x = std.num.max(cx1, cx2)
+    let lo_y = std.num.min(cy1, cy2)
+    let hi_y = std.num.max(cy1, cy2)
+    let lo_z = std.num.min(cz1, cz2)
+    let hi_z = std.num.max(cz1, cz2)
+    let rng = next_player_rng(mut ctx, lower)
+    let batch = EditBatch.new()
+    let y = lo_y
+    while y <= hi_y {
+        let z = lo_z
+        while z <= hi_z {
+            let x = lo_x
+            while x <= hi_x {
+                batch.record_set(ctx, x, y, z, pat.pick(mut rng))
+                if x == hi_x { break }
+                x += 1
+            }
+            if z == hi_z { break }
+            z += 1
+        }
+        if y == hi_y { break }
+        y += 1
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Placed $changed center block(s).")
+}
+
+/// Shared sphere generator used by `//sphere`, `//hsphere`, and sphere brushes.
+pub fn apply_sphere(
+    mut ctx: xb_api.HotPluginContext,
+    lower: str,
+    center: xb_math.BlockPos,
+    pat: BlockPattern,
+    radius: i32,
+    hollow: bool,
+) -> Option<u64> {
+    if radius < 0 || radius > MAX_RADIUS {
+        return .None
+    }
+    let side = radius.to_i64() * 2i64 + 1i64
+    if checked_volume_i64(side, side, side, MAX_EDIT_VOLUME * 4i64) is .None {
+        return .None
+    }
+    let r2 = radius.to_i64() * radius.to_i64()
+    let gmask = load_global_mask(ctx, lower)
+    let rng = next_player_rng(mut ctx, lower)
+    let batch = EditBatch.new()
+    let dy = -radius
+    while dy <= radius {
+        let dy2 = dy.to_i64() * dy.to_i64()
+        let dz = -radius
+        while dz <= radius {
+            let dz2 = dz.to_i64() * dz.to_i64()
+            let dx = -radius
+            while dx <= radius {
+                let d2 = dx.to_i64() * dx.to_i64() + dy2 + dz2
+                if d2 <= r2 {
+                    let place = if !hollow {
+                        true
+                    } else {
+                        let px = (dx.to_i64() + 1i64)
+                        let nx = (dx.to_i64() - 1i64)
+                        let py = (dy.to_i64() + 1i64)
+                        let ny = (dy.to_i64() - 1i64)
+                        let pz = (dz.to_i64() + 1i64)
+                        let nz = (dz.to_i64() - 1i64)
+                        (px * px + dy2 + dz2 > r2)
+                            || (nx * nx + dy2 + dz2 > r2)
+                            || (dx.to_i64() * dx.to_i64() + py * py + dz2 > r2)
+                            || (dx.to_i64() * dx.to_i64() + ny * ny + dz2 > r2)
+                            || (dx.to_i64() * dx.to_i64() + dy2 + pz * pz > r2)
+                            || (dx.to_i64() * dx.to_i64() + dy2 + nz * nz > r2)
+                    }
+                    if place {
+                        if batch.diffs.len().to_i64() >= MAX_EDIT_VOLUME {
+                            return .None
+                        }
+                        let id = pat.pick(mut rng)
+                        maybe_set_masked(mut batch, ctx, gmask, center.x + dx, center.y + dy, center.z + dz, id)
+                    }
+                }
+                if dx == radius { break }
+                dx += 1
+            }
+            if dz == radius { break }
+            dz += 1
+        }
+        if dy == radius { break }
+        dy += 1
+    }
+    .Some(commit_batch(mut ctx, lower, batch))
+}
+
+/// Shared cylinder generator used by `//cyl`, `//hcyl`, and cylinder brushes.
+pub fn apply_cyl(
+    mut ctx: xb_api.HotPluginContext,
+    lower: str,
+    center: xb_math.BlockPos,
+    pat: BlockPattern,
+    radius: i32,
+    height: i32,
+    hollow: bool,
+) -> Option<u64> {
+    if radius < 0 || radius > MAX_RADIUS || height <= 0 || height > MAX_RADIUS * 2 {
+        return .None
+    }
+    let side = radius.to_i64() * 2i64 + 1i64
+    if checked_volume_i64(side, height.to_i64(), side, MAX_EDIT_VOLUME * 4i64) is .None {
+        return .None
+    }
+    let r2 = radius.to_i64() * radius.to_i64()
+    let gmask = load_global_mask(ctx, lower)
+    let rng = next_player_rng(mut ctx, lower)
+    let batch = EditBatch.new()
+    let dy = 0
+    while dy < height {
+        let dz = -radius
+        while dz <= radius {
+            let dz2 = dz.to_i64() * dz.to_i64()
+            let dx = -radius
+            while dx <= radius {
+                let d2 = dx.to_i64() * dx.to_i64() + dz2
+                if d2 <= r2 {
+                    let place = if !hollow {
+                        true
+                    } else {
+                        let px = dx.to_i64() + 1i64
+                        let nx = dx.to_i64() - 1i64
+                        let pz = dz.to_i64() + 1i64
+                        let nz = dz.to_i64() - 1i64
+                        (px * px + dz2 > r2)
+                            || (nx * nx + dz2 > r2)
+                            || (dx.to_i64() * dx.to_i64() + pz * pz > r2)
+                            || (dx.to_i64() * dx.to_i64() + nz * nz > r2)
+                    }
+                    if place {
+                        if batch.diffs.len().to_i64() >= MAX_EDIT_VOLUME {
+                            return .None
+                        }
+                        let id = pat.pick(mut rng)
+                        maybe_set_masked(mut batch, ctx, gmask, center.x + dx, center.y + dy, center.z + dz, id)
+                    }
+                }
+                if dx == radius { break }
+                dx += 1
+            }
+            if dz == radius { break }
+            dz += 1
+        }
+        dy += 1
+    }
+    .Some(commit_batch(mut ctx, lower, batch))
+}
+
+priv fn cmd_pyramid(mut ctx: xb_api.HotPluginContext, lower: str, args: [str], hollow: bool) {
+    let label = if hollow { "hpyramid" } else { "pyramid" }
+    if args.len() < 2u64 {
+        reply(mut ctx, "[Builder] Usage: //$label <pattern> <size>")
+        return
+    }
+    let pat = match parse_pattern(args[0]) {
+        .Some(p) => p,
+        .None => {
+            reply(mut ctx, "[Builder] Invalid pattern: ${args[0]}")
+            return
+        },
+    }
+    let size = match parse_i32_checked(args[1]) {
+        .Some(s) if s > 0 && s <= MAX_RADIUS => s,
+        _ => {
+            reply(mut ctx, "[Builder] Pyramid size must be 1..$MAX_RADIUS.")
+            return
+        },
+    }
+    let center = actor_block_pos(ctx)
+    let gmask = load_global_mask(ctx, lower)
+    let rng = next_player_rng(mut ctx, lower)
+    let batch = EditBatch.new()
+    let dy = 0
+    while dy < size {
+        let half = size - 1 - dy
+        let dz = -half
+        while dz <= half {
+            let dx = -half
+            while dx <= half {
+                let place = !hollow || dx == -half || dx == half || dz == -half || dz == half
+                if place {
+                    let id = pat.pick(mut rng)
+                    maybe_set_masked(mut batch, ctx, gmask, center.x + dx, center.y + dy, center.z + dz, id)
+                }
+                if dx == half { break }
+                dx += 1
+            }
+            if dz == half { break }
+            dz += 1
+        }
+        dy += 1
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Built $label ($changed blocks).")
+}
+
+priv fn cmd_remove_near_pred(
+    mut ctx: xb_api.HotPluginContext,
+    lower: str,
+    radius: i32,
+    kind: u8,
+    mask_opt: Option<BlockMask>,
+    pat_opt: Option<BlockPattern>,
+    label: str,
+) {
+    if radius < 0 || radius > MAX_RADIUS {
+        reply(mut ctx, "[Builder] Radius must be 0..$MAX_RADIUS.")
+        return
+    }
+    let side = radius.to_i64() * 2i64 + 1i64
+    if checked_volume_i64(side, side, side, MAX_EDIT_VOLUME * 4i64) is .None {
+        reply(mut ctx, "[Builder] Radius exceeds volume limit.")
+        return
+    }
+    let center = actor_block_pos(ctx)
+    let r2 = radius.to_i64() * radius.to_i64()
+    let rng = next_player_rng(mut ctx, lower)
+    let batch = EditBatch.new()
+    let dy = -radius
+    while dy <= radius {
+        let dz = -radius
+        while dz <= radius {
+            let dx = -radius
+            while dx <= radius {
+                let d2 = dx.to_i64() * dx.to_i64() + dy.to_i64() * dy.to_i64() + dz.to_i64() * dz.to_i64()
+                if d2 <= r2 {
+                    let x = center.x + dx
+                    let y = center.y + dy
+                    let z = center.z + dz
+                    let prev = get_known_block(ctx, x, y, z)
+                    let matched = if kind == 0u8 {
+                        is_liquid_state(prev)
+                    } else if kind == 1u8 {
+                        is_fire_state(prev)
+                    } else {
+                        mask_matches_opt(mask_opt, prev)
+                    }
+                    if matched {
+                        let next_id = pick_or_air(pat_opt, mut rng)
+                        if prev != next_id {
+                            batch.diffs.push(BlockDiff { x, y, z, prev, next: next_id })
+                        }
+                    }
+                }
+                if dx == radius { break }
+                dx += 1
+            }
+            if dz == radius { break }
+            dz += 1
+        }
+        if dy == radius { break }
+        dy += 1
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] $label $changed blocks.")
+}
+
+priv fn cmd_stack(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //stack <count> [dir]")
+        return
+    }
+    let count = match parse_i32_checked(args[0]) {
+        .Some(c) if c > 0 && c <= MAX_STACK_COUNT => c,
+        _ => {
+            reply(mut ctx, "[Builder] Stack count must be 1..$MAX_STACK_COUNT.")
+            return
+        },
+    }
+    let dir = if args.len() >= 2u64 {
+        match parse_direction(args[1]) {
+            .Some(d) => d,
+            .None => {
+                reply(mut ctx, "[Builder] Unknown direction: ${args[1]}")
+                return
+            },
+        }
+    } else {
+        xb_math.Direction.East
+    }
+    let b = match require_bounded_selection(mut ctx, lower) {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let vol = b.volume_checked() ?? 0i64
+    if vol <= 0i64 || count.to_i64() > MAX_EDIT_VOLUME / vol {
+        reply(mut ctx, "[Builder] Stacked volume exceeds limit ($MAX_EDIT_VOLUME).")
+        return
+    }
+    let step_x = dir.step_x() * b.dim_x().to_i32()
+    let step_y = dir.step_y() * b.dim_y().to_i32()
+    let step_z = dir.step_z() * b.dim_z().to_i32()
+    let batch = EditBatch.new()
+    let rep = 1
+    while rep <= count {
+        let ox = step_x * rep
+        let oy = step_y * rep
+        let oz = step_z * rep
+        let y = b.min_y
+        while y <= b.max_y {
+            let z = b.min_z
+            while z <= b.max_z {
+                let x = b.min_x
+                while x <= b.max_x {
+                    let src = get_known_block(ctx, x, y, z)
+                    batch.record_set(ctx, x + ox, y + oy, z + oz, src)
+                    if x == b.max_x { break }
+                    x += 1
+                }
+                if z == b.max_z { break }
+                z += 1
+            }
+            if y == b.max_y { break }
+            y += 1
+        }
+        rep += 1
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Stacked $count time(s) ${dir_name(dir)} ($changed blocks).")
+}
+
+priv fn cmd_move(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //move <count> [dir]")
+        return
+    }
+    let count = match parse_i32_checked(args[0]) {
+        .Some(c) if c >= 0 && c <= MAX_RADIUS * 4 => c,
+        _ => {
+            reply(mut ctx, "[Builder] Invalid move distance.")
+            return
+        },
+    }
+    let dir = if args.len() >= 2u64 {
+        match parse_direction(args[1]) {
+            .Some(d) => d,
+            .None => {
+                reply(mut ctx, "[Builder] Unknown direction: ${args[1]}")
+                return
+            },
+        }
+    } else {
+        xb_math.Direction.East
+    }
+    let b = match require_bounded_selection(mut ctx, lower) {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let ox = dir.step_x() * count
+    let oy = dir.step_y() * count
+    let oz = dir.step_z() * count
+    if ox == 0 && oy == 0 && oz == 0 {
+        reply(mut ctx, "[Builder] Moved 0 blocks.")
+        return
+    }
+    let dx = b.dim_x().to_i32()
+    let dy = b.dim_y().to_i32()
+    let dz = b.dim_z().to_i32()
+    let vol = b.volume_checked() ?? 0i64
+    let snap: Vec<u32> = Vec.with_capacity(vol.to_u64())
+    let y = b.min_y
+    while y <= b.max_y {
+        let z = b.min_z
+        while z <= b.max_z {
+            let x = b.min_x
+            while x <= b.max_x {
+                snap.push(get_known_block(ctx, x, y, z))
+                if x == b.max_x { break }
+                x += 1
+            }
+            if z == b.max_z { break }
+            z += 1
+        }
+        if y == b.max_y { break }
+        y += 1
+    }
+    // Build final desired state map in memory so overlapping source/dest emit exact diffs.
+    let target_states: Map<str, u32> = Map.new()
+    let ly = 0
+    while ly < dy {
+        let lz = 0
+        while lz < dz {
+            let lx = 0
+            while lx < dx {
+                let sx = b.min_x + lx
+                let sy = b.min_y + ly
+                let sz = b.min_z + lz
+                let key = block_shadow_key(sx, sy, sz)
+                if !target_states.contains(key) {
+                    target_states.insert(key, BLOCK_AIR)
+                }
+                let idx = ((ly.to_i64() * dz.to_i64() + lz.to_i64()) * dx.to_i64() + lx.to_i64()).to_u64()
+                target_states.insert(block_shadow_key(sx + ox, sy + oy, sz + oz), snap[idx])
+                lx += 1
+            }
+            lz += 1
+        }
+        ly += 1
+    }
+    let batch = EditBatch.new()
+    let keys = target_states.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let raw_pos = k[4u64..k.len()]
+        if parse_pos_triplet(raw_pos) is .Some(p) {
+            let next_st = target_states.lookup(k) ?? BLOCK_AIR
+            batch.record_set(ctx, p.x, p.y, p.z, next_st)
+        }
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Moved region $count ${dir_name(dir)} ($changed blocks changed).")
+}
+
+priv fn cmd_undo(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    let max_undo = MAX_UNDO_ENTRIES.to_i32()
+    let steps = if args.is_empty() {
+        1u64
+    } else {
+        match parse_i32_checked(args[0]) {
+            .Some(n) if n > 0 && n <= max_undo => n.to_u64(),
+            _ => {
+                reply(mut ctx, "[Builder] Undo count must be 1..$MAX_UNDO_ENTRIES.")
+                return
+            },
+        }
+    }
+    let ukey = undo_list_key(lower)
+    let rkey = redo_list_key(lower)
+    let undone_steps: u64 = 0u64
+    let undone_blocks: u64 = 0u64
+    for _ in 0u64..steps {
+        let entry = match pop_history(mut ctx, ukey) {
+            .Some(e) => e,
+            .None => break,
+        }
+        let diffs = deserialize_batch(entry)
+        let i = diffs.len()
+        while i > 0u64 {
+            i -= 1u64
+            let d = diffs[i]
+            set_known_block(mut ctx, d.x, d.y, d.z, d.prev)
+            ctx.emit_set_block(d.x, d.y, d.z, d.prev)
+            undone_blocks += 1u64
+        }
+        push_history(mut ctx, rkey, entry)
+        undone_steps += 1u64
+    }
+    if undone_steps == 0u64 {
+        reply(mut ctx, "[Builder] Nothing to undo.")
+    } else {
+        reply(mut ctx, "[Builder] Undid $undone_steps action(s) ($undone_blocks blocks).")
+    }
+}
+
+priv fn cmd_redo(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    let max_undo = MAX_UNDO_ENTRIES.to_i32()
+    let steps = if args.is_empty() {
+        1u64
+    } else {
+        match parse_i32_checked(args[0]) {
+            .Some(n) if n > 0 && n <= max_undo => n.to_u64(),
+            _ => {
+                reply(mut ctx, "[Builder] Redo count must be 1..$MAX_UNDO_ENTRIES.")
+                return
+            },
+        }
+    }
+    let ukey = undo_list_key(lower)
+    let rkey = redo_list_key(lower)
+    let redone_steps: u64 = 0u64
+    let redone_blocks: u64 = 0u64
+    for _ in 0u64..steps {
+        let entry = match pop_history(mut ctx, rkey) {
+            .Some(e) => e,
+            .None => break,
+        }
+        let diffs = deserialize_batch(entry)
+        for i in 0u64..diffs.len() {
+            let d = diffs[i]
+            set_known_block(mut ctx, d.x, d.y, d.z, d.next)
+            ctx.emit_set_block(d.x, d.y, d.z, d.next)
+            redone_blocks += 1u64
+        }
+        push_history(mut ctx, ukey, entry)
+        redone_steps += 1u64
+    }
+    if redone_steps == 0u64 {
+        reply(mut ctx, "[Builder] Nothing to redo.")
+    } else {
+        reply(mut ctx, "[Builder] Redid $redone_steps action(s) ($redone_blocks blocks).")
+    }
+}
+
+/// Dispatches region, generation, nearby, stack/move, and undo/redo commands.
+pub fn dispatch_ops_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    lower: str,
+    cmd: str,
+    args: [str],
+) -> bool {
+    if cmd == "set" {
+        cmd_set(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "replace" {
+        cmd_replace(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "walls" {
+        cmd_shell_box(mut ctx, lower, args, false, "walls")
+        return true
+    }
+    if cmd == "faces" {
+        cmd_shell_box(mut ctx, lower, args, true, "faces")
+        return true
+    }
+    if cmd == "outline" {
+        cmd_shell_box(mut ctx, lower, args, true, "outline")
+        return true
+    }
+    if cmd == "hollow" {
+        cmd_hollow(mut ctx, lower)
+        return true
+    }
+    if cmd == "center" {
+        cmd_center(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "sphere" || cmd == "hsphere" {
+        let hollow = cmd == "hsphere"
+        if args.len() < 2u64 {
+            reply(mut ctx, "[Builder] Usage: //$cmd <pattern> <radius>")
+            return true
+        }
+        let pat = match parse_pattern(args[0]) {
+            .Some(p) => p,
+            .None => {
+                reply(mut ctx, "[Builder] Invalid pattern: ${args[0]}")
+                return true
+            },
+        }
+        let radius = match parse_i32_checked(args[1]) {
+            .Some(r) => r,
+            .None => {
+                reply(mut ctx, "[Builder] Invalid radius: ${args[1]}")
+                return true
+            },
+        }
+        match apply_sphere(mut ctx, lower, actor_block_pos(ctx), pat, radius, hollow) {
+            .Some(changed) => reply(mut ctx, "[Builder] Generated $cmd ($changed blocks)."),
+            .None => reply(mut ctx, "[Builder] Sphere radius/volume exceeds limits (max radius $MAX_RADIUS)."),
+        }
+        return true
+    }
+    if cmd == "cyl" || cmd == "hcyl" {
+        let hollow = cmd == "hcyl"
+        if args.len() < 2u64 {
+            reply(mut ctx, "[Builder] Usage: //$cmd <pattern> <radius> [height]")
+            return true
+        }
+        let pat = match parse_pattern(args[0]) {
+            .Some(p) => p,
+            .None => {
+                reply(mut ctx, "[Builder] Invalid pattern: ${args[0]}")
+                return true
+            },
+        }
+        let radius = match parse_i32_checked(args[1]) {
+            .Some(r) => r,
+            .None => {
+                reply(mut ctx, "[Builder] Invalid radius: ${args[1]}")
+                return true
+            },
+        }
+        let height = if args.len() >= 3u64 {
+            match parse_i32_checked(args[2]) {
+                .Some(h) => h,
+                .None => {
+                    reply(mut ctx, "[Builder] Invalid height: ${args[2]}")
+                    return true
+                },
+            }
+        } else {
+            1
+        }
+        match apply_cyl(mut ctx, lower, actor_block_pos(ctx), pat, radius, height, hollow) {
+            .Some(changed) => reply(mut ctx, "[Builder] Generated $cmd ($changed blocks)."),
+            .None => reply(mut ctx, "[Builder] Cylinder radius/height/volume exceeds limits."),
+        }
+        return true
+    }
+    if cmd == "pyramid" {
+        cmd_pyramid(mut ctx, lower, args, false)
+        return true
+    }
+    if cmd == "hpyramid" {
+        cmd_pyramid(mut ctx, lower, args, true)
+        return true
+    }
+    if cmd == "drain" {
+        if args.is_empty() {
+            reply(mut ctx, "[Builder] Usage: //drain <radius>")
+            return true
+        }
+        let r = match parse_i32_checked(args[0]) {
+            .Some(v) => v,
+            .None => {
+                reply(mut ctx, "[Builder] Invalid radius: ${args[0]}")
+                return true
+            },
+        }
+        cmd_remove_near_pred(mut ctx, lower, r, 0u8, .None, .None, "Drained")
+        return true
+    }
+    if cmd == "extinguish" {
+        if args.is_empty() {
+            reply(mut ctx, "[Builder] Usage: //extinguish <radius>")
+            return true
+        }
+        let r = match parse_i32_checked(args[0]) {
+            .Some(v) => v,
+            .None => {
+                reply(mut ctx, "[Builder] Invalid radius: ${args[0]}")
+                return true
+            },
+        }
+        cmd_remove_near_pred(mut ctx, lower, r, 1u8, .None, .None, "Extinguished")
+        return true
+    }
+    if cmd == "removenear" {
+        if args.len() < 2u64 {
+            reply(mut ctx, "[Builder] Usage: //removenear <block> <radius>")
+            return true
+        }
+        let m = match parse_mask(args[0]) {
+            .Some(mask) => mask,
+            .None => {
+                reply(mut ctx, "[Builder] Invalid block or mask: ${args[0]}")
+                return true
+            },
+        }
+        let r = match parse_i32_checked(args[1]) {
+            .Some(v) => v,
+            .None => {
+                reply(mut ctx, "[Builder] Invalid radius: ${args[1]}")
+                return true
+            },
+        }
+        cmd_remove_near_pred(mut ctx, lower, r, 2u8, .Some(m), .None, "Removed")
+        return true
+    }
+    if cmd == "replacenear" {
+        if args.len() < 3u64 {
+            reply(mut ctx, "[Builder] Usage: //replacenear <radius> <from> <to>")
+            return true
+        }
+        let r = match parse_i32_checked(args[0]) {
+            .Some(v) => v,
+            .None => {
+                reply(mut ctx, "[Builder] Invalid radius: ${args[0]}")
+                return true
+            },
+        }
+        let m = match parse_mask(args[1]) {
+            .Some(mask) => mask,
+            .None => {
+                reply(mut ctx, "[Builder] Invalid mask: ${args[1]}")
+                return true
+            },
+        }
+        let p = match parse_pattern(args[2]) {
+            .Some(pat) => pat,
+            .None => {
+                reply(mut ctx, "[Builder] Invalid pattern: ${args[2]}")
+                return true
+            },
+        }
+        cmd_remove_near_pred(mut ctx, lower, r, 2u8, .Some(m), .Some(p), "Replaced")
+        return true
+    }
+    if cmd == "stack" {
+        cmd_stack(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "move" {
+        cmd_move(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "undo" {
+        cmd_undo(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "redo" {
+        cmd_redo(mut ctx, lower, args)
+        return true
+    }
+    false
+}

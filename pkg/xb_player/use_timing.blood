@@ -1,0 +1,390 @@
+/// Pure item-use timing, cooldown, and shield-disable simulation.
+namespace xb_player
+
+// ---------------------------------------------------------------------------
+// usetiming item tables
+// ---------------------------------------------------------------------------
+
+pub fn oue_use_duration(item: str) -> i32 {
+    let name = oue_bare(item)
+    match name {
+        "golden_apple" | "enchanted_golden_apple" | "apple" | "cooked_beef" | "potion" | "milk_bucket" | "suspicious_stew" => 32,
+        "dried_kelp" => 16,
+        "honey_bottle" => 40,
+        "shield" | "bow" | "crossbow" => 72000,
+        "spyglass" => 1200,
+        _ => 0,
+    }
+}
+
+pub fn oue_use_is_consumable(item: str) -> bool {
+    let name = oue_bare(item)
+    if name == "shield" || name == "bow" || name == "crossbow" || name == "spyglass" {
+        return false
+    }
+    true
+}
+
+pub fn oue_use_remainder(item: str) -> str {
+    let name = oue_bare(item)
+    match name {
+        "potion" | "honey_bottle" => "glass_bottle",
+        "milk_bucket" => "bucket",
+        "suspicious_stew" => "bowl",
+        _ => "",
+    }
+}
+
+pub fn oue_cooldown_ticks(item: str) -> i32 {
+    let name = oue_bare(item)
+    match name {
+        "ender_pearl" | "chorus_fruit" => 20,
+        "wind_charge" => 10,
+        _ => 0,
+    }
+}
+
+fn oue_fx_full_name(kind: EffectKind) -> str {
+    let n = kind.registry_name()
+    "minecraft:$n"
+}
+
+fn oue_effects_view(set: EffectSet) -> str {
+    let kinds: Vec<EffectKind> = []
+    active_kinds(set, mut kinds)
+    let parts: Vec<str> = Vec.with_capacity(kinds.len())
+    for i in 0..kinds.len() {
+        let kind = kinds[i]
+        match amplifier_of(set, kind) {
+            .Some(a) => {
+                parts.push("${oue_fx_full_name(kind)}:${a}")
+            },
+            .None => {},
+        }
+    }
+    parts.sort()
+    std.text.join(parts, ",")
+}
+
+// ---------------------------------------------------------------------------
+// usetiming use-op simulation
+// ---------------------------------------------------------------------------
+
+struct OueUseSim {
+    item: str,
+    count: i32,
+    use_item: str,
+    remaining: i32,
+    charged: bool,
+    food: FoodStats,
+    effects: EffectSet,
+}
+
+fn oue_use_new(item: str, count: i32, food_level: i32) -> OueUseSim {
+    let fs = FoodStats.new()
+    fs.food = food_level
+    fs.saturation = 5.0f32
+    fs.exhaustion = 0.0f32
+    fs.tick_timer = 0u32
+    OueUseSim {
+        item: oue_bare(item),
+        count,
+        use_item: "",
+        remaining: 0,
+        charged: false,
+        food: move fs,
+        effects: EffectSet.new(),
+    }
+}
+
+fn oue_use_start(mut sim: OueUseSim) {
+    let dur = oue_use_duration(sim.item)
+    if dur > 0 {
+        sim.use_item = sim.item.clone()
+        sim.remaining = dur
+    }
+    sim.charged = false
+}
+
+/// Status effects of the two golden apples.
+fn oue_apple_effects(name: str, mut effects: EffectSet) {
+    if name == "golden_apple" || name == "minecraft:golden_apple" {
+        apply(mut effects, EffectInstance.new(EffectKind.Regeneration, 1u8, 100))
+        apply(mut effects, EffectInstance.new(EffectKind.Absorption, 0u8, 2400))
+    } else if name == "enchanted_golden_apple" || name == "minecraft:enchanted_golden_apple" {
+        apply(mut effects, EffectInstance.new(EffectKind.Regeneration, 1u8, 400))
+        apply(mut effects, EffectInstance.new(EffectKind.Resistance, 0u8, 6000))
+        apply(mut effects, EffectInstance.new(EffectKind.FireResistance, 0u8, 6000))
+        apply(mut effects, EffectInstance.new(EffectKind.Absorption, 3u8, 2400))
+    }
+}
+
+/// Nutrition and saturation of the foods the use scenarios eat; zero for the rest.
+pub fn oue_food_values(item: str) -> (i32, f32) {
+    match item {
+        "apple" => (4, 0.3f32),
+        "cooked_beef" => (8, 0.8f32),
+        "golden_apple" | "enchanted_golden_apple" => (4, 1.2f32),
+        "honey_bottle" => (6, 0.1f32),
+        "dried_kelp" => (1, 0.3f32),
+        "suspicious_stew" => (6, 0.6f32),
+        _ => (0, 0.0f32),
+    }
+}
+
+fn oue_use_complete(mut sim: OueUseSim) {
+    let name = sim.item.clone()
+    if oue_use_is_consumable(name) {
+        let (nutrition, saturation) = oue_food_values(name)
+        if nutrition > 0 {
+            eat(mut sim.food, nutrition, saturation)
+        }
+        if name == "golden_apple" || name == "enchanted_golden_apple" {
+            oue_apple_effects(name, mut sim.effects)
+        } else if name == "honey_bottle" {
+            let _ = remove(mut sim.effects, EffectKind.Poison)
+        } else if name == "milk_bucket" {
+            clear(mut sim.effects)
+        }
+        sim.count -= 1
+        if sim.count <= 0 {
+            sim.count = 0
+            let rem = oue_use_remainder(name)
+            if rem.len() > 0u64 {
+                sim.item = rem
+                sim.count = 1
+                sim.charged = false
+            } else {
+                sim.item = ""
+            }
+        }
+    }
+    sim.use_item = ""
+    sim.remaining = 0
+}
+
+fn oue_use_update_tick(mut sim: OueUseSim) {
+    if sim.use_item.len() > 0u64 {
+        if sim.item != sim.use_item {
+            sim.use_item = ""
+            sim.remaining = 0
+        } else {
+            if sim.item == "crossbow" && !sim.charged && sim.remaining == 71975 {
+                sim.charged = true
+            }
+            sim.remaining -= 1
+            if sim.remaining == 0 {
+                oue_use_complete(mut sim)
+            }
+        }
+    }
+}
+
+fn oue_use_release(mut sim: OueUseSim, was_using: bool) -> str {
+    if !was_using {
+        return ""
+    }
+    let fired = false
+    let crit = false
+    if sim.item == "bow" {
+        let held = 72000 - sim.remaining
+        let f = held.to_f32() / 20.0f32
+        let p0 = (f * f + f * 2.0f32) / 3.0f32
+        let p = if p0 > 1.0f32 { 1.0f32 } else { p0 }
+        fired = !(p < 0.1f32)
+        crit = fired && p == 1.0f32
+    }
+    sim.use_item = ""
+    sim.remaining = 0
+    " fired=${oue_b01(fired)} crit=${oue_b01(crit)}"
+}
+
+fn oue_use_interrupt(mut sim: OueUseSim, kind: str) -> Result<(), str> {
+    if kind == "slot_same" || kind == "slot_other" {
+        if sim.use_item.len() > 0u64 {
+            sim.use_item = ""
+            sim.remaining = 0
+        }
+        return .Ok(())
+    }
+    if kind == "swap" {
+        sim.item = ""
+        sim.count = 0
+        sim.charged = false
+        sim.use_item = ""
+        sim.remaining = 0
+        return .Ok(())
+    }
+    if kind == "replace" {
+        sim.item = "stone"
+        sim.count = 1
+        sim.charged = false
+        return .Ok(())
+    }
+    .Err("interrupt ${kind}")
+}
+
+fn oue_use_line(sim: OueUseSim, t: i32, tail: str) -> str {
+    let using = if sim.use_item.len() > 0u64 { 1i32 } else { 0i32 }
+    let remaining = if sim.use_item.len() > 0u64 { sim.remaining } else { 0i32 }
+    let count = if sim.count > 0 { sim.count } else { 0i32 }
+    let item_name = if count > 0 { "minecraft:${sim.item}" } else { "none" }
+    let charged = if sim.item == "crossbow" && sim.charged { 1i32 } else { 0i32 }
+    let effects = oue_effects_view(sim.effects)
+    "tick ${t} using=${using} remaining=${remaining} count=${count} item=${item_name} food=${sim.food.food} sat=${oue_hex_f32(sim.food.saturation)} effects=${effects} charged=${charged}${tail}"
+}
+
+fn oue_use_case(c: std.json.Cursor) -> Result<str, str> {
+    let item = oue_uset_str(c, "item")?
+    let count = oue_uset_int(c, "count")?.to_i32()
+    let food_level = oue_uset_int(c, "food")?.to_i32()
+    let slot_item = oue_uset_str(c, "slot_item")?
+    let ticks = oue_uset_int(c, "ticks")?.to_i32()
+    let release = oue_uset_int(c, "release")?.to_i32()
+    let interrupt_tick = oue_uset_int(c, "interrupt_tick")?.to_i32()
+    let interrupt = oue_uset_str(c, "interrupt")?
+    let _ = slot_item
+    let sim = oue_use_new(item, count, food_level)
+    oue_use_start(mut sim)
+    let lines: Vec<str> = []
+    let t = 1i32
+    while t <= ticks {
+        let was_using = sim.use_item.len() > 0u64
+        let tail = ""
+        if t == release {
+            tail = oue_use_release(mut sim, was_using)
+        } else if t == interrupt_tick && interrupt.len() > 0u64 {
+            oue_use_interrupt(mut sim, interrupt)?
+        }
+        oue_use_update_tick(mut sim)
+        lines.push(oue_use_line(sim, t, tail))
+        t += 1
+    }
+    .Ok(std.text.join(lines, "\n"))
+}
+
+// ---------------------------------------------------------------------------
+// usetiming cooldown-op simulation
+// ---------------------------------------------------------------------------
+
+pub fn oue_percent(remaining: i32, duration: i32) -> f32 {
+    if remaining > 0 && duration > 0 {
+        let r = remaining.to_f32() / duration.to_f32()
+        if r < 0.0f32 { 0.0f32 } else if r > 1.0f32 { 1.0f32 } else { r }
+    } else {
+        0.0f32
+    }
+}
+
+fn oue_cooldown_case(c: std.json.Cursor) -> Result<str, str> {
+    let item = oue_uset_str(c, "item")?
+    let bare = oue_bare(item)
+    let duration = oue_cooldown_ticks(bare)
+    if duration <= 0 {
+        return .Ok("value none")
+    }
+    let ticks = oue_uset_int(c, "ticks")?.to_i32()
+    let group = "minecraft:${bare}"
+    let lines: Vec<str> = []
+    let remaining = duration
+    let pending_start = true
+    let active = true
+    let t = 0i32
+    while t <= ticks {
+        let packets = ""
+        if t > 0 {
+            let pb = std.bytes.Bytes.with_capacity(64u64)
+            if pending_start {
+                pb.push_str("${group} ${duration}")
+                pending_start = false
+            }
+            if active {
+                remaining -= 1
+                if remaining <= 0 {
+                    remaining = 0
+                    active = false
+                    if pb.len() > 0u64 {
+                        pb.push_str(";")
+                    }
+                    pb.push_str("${group} 0")
+                }
+            }
+            packets = pb.to_str() ?? ""
+        }
+        let pct = oue_percent(remaining, duration)
+        lines.push("tick ${t} percent=${oue_hex_f32(pct)} packets=${packets}")
+        t += 1
+    }
+    .Ok(std.text.join(lines, "\n"))
+}
+
+// ---------------------------------------------------------------------------
+// usetiming disable-op simulation
+// ---------------------------------------------------------------------------
+
+fn oue_disable_case(c: std.json.Cursor) -> Result<str, str> {
+    let axe = oue_uset_str(c, "axe")?
+    let _ = axe
+    let raise = oue_uset_int(c, "raise")?.to_i32()
+    let ticks = oue_uset_int(c, "ticks")?.to_i32()
+    let group = "minecraft:shield"
+    let blocked = raise >= 5
+    let duration = if blocked { 100i32 } else { 0i32 }
+    let remaining = if blocked { 99i32 } else { 0i32 }
+    let active = blocked
+    let pending_start = blocked
+    let using = if blocked { 0i32 } else { 1i32 }
+    let lines: Vec<str> = []
+    let t = 0i32
+    while t <= ticks {
+        let packets = ""
+        if t == 0 {
+            if pending_start {
+                packets = "${group} ${duration}"
+                pending_start = false
+            }
+        } else {
+            let pb = std.bytes.Bytes.with_capacity(64u64)
+            if active {
+                remaining -= 1
+                if remaining <= 0 {
+                    remaining = 0
+                    active = false
+                    pb.push_str("${group} 0")
+                }
+            }
+            packets = pb.to_str() ?? ""
+        }
+        let pct = oue_percent(remaining, duration)
+        lines.push("tick ${t} using=${using} percent=${oue_hex_f32(pct)} packets=${packets}")
+        t += 1
+    }
+    .Ok(std.text.join(lines, "\n"))
+}
+
+pub fn oue_usetiming_run_case(c: std.json.Cursor) -> Result<str, str> {
+    let op_opt = oue_opt_str(c, "op")
+    let .Some(op) = op_opt else { return .Err("op None") }
+    if op == "use" {
+        return oue_use_case(c)
+    }
+    if op == "cooldown" {
+        return oue_cooldown_case(c)
+    }
+    if op == "disable" {
+        return oue_disable_case(c)
+    }
+    .Err("op Some(\"${op}\")")
+}
+
+
+pub fn oue_usetiming_run_case_json(line: str) -> Result<str, str> {
+    let trimmed = line.trim()
+    let line_bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(line_bytes.view_of())
+    let kind = oue_cursor_kind(c)
+    if kind == std.json.Kind.Null && trimmed != "null" {
+        return .Err("json expected value")
+    }
+    oue_usetiming_run_case(c)
+}

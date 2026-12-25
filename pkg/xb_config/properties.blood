@@ -1,0 +1,501 @@
+/// Java `.properties` parser compatible with Minecraft `server.properties`.
+/// Handles `#`/`!` comments, blank lines, trailing backslash line continuations,
+/// `=` / `:` / whitespace separators, backslash escapes, and `\uXXXX` Unicode
+/// escapes including UTF-16 surrogate pairs. Errors never echo raw secret values.
+namespace xb_config
+
+pub const MAX_PROPS_BYTES: u64 = 1_048_576u64
+pub const MAX_PROPS_ENTRIES: u64 = 8_192u64
+
+pub struct PropEntry {
+    pub key: str
+    pub value: str
+    pub line: u64
+    pub raw_start: u64 = 0u64
+    pub raw_end: u64 = 0u64
+}
+
+pub struct PropsDoc {
+    pub entries: Vec<PropEntry>
+}
+
+priv fn prop_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == 12u8
+}
+
+priv fn prop_hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a').to_u32() + 10u32)
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A').to_u32() + 10u32)
+    } else {
+        .None
+    }
+}
+
+priv fn prop_push_utf8(mut out: std.bytes.Bytes, cp: u32) -> Result<(), str> {
+    if cp > 0x10FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        return .Err("invalid Unicode scalar value")
+    }
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    .Ok(())
+}
+
+priv fn prop_parse_u4(raw: str, at: u64) -> Option<u32> {
+    if at + 4u64 > raw.len() {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..4u64 {
+        let .Some(d) = prop_hex_digit(raw.byte(at + i)) else {
+            return .None
+        }
+        acc = (acc << 4u32) | d
+    }
+    .Some(acc)
+}
+
+/// Unescapes a Java `.properties` key or value (`\n`, `\r`, `\t`, `\f`, `\uXXXX`
+/// including UTF-16 surrogate pairs, and `\X` -> `X`).
+pub fn props_unescape(raw: str, line: u64) -> Result<str, str> {
+    if !raw.contains("\\") {
+        return .Ok(raw.clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b != '\\' {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= n {
+            out.push_byte('\\')
+            i += 1u64
+            continue
+        }
+        let esc = raw.byte(i + 1u64)
+        if esc == 'n' {
+            out.push_byte('\n')
+            i += 2u64
+        } else if esc == 'r' {
+            out.push_byte('\r')
+            i += 2u64
+        } else if esc == 't' {
+            out.push_byte('\t')
+            i += 2u64
+        } else if esc == 'f' {
+            out.push_byte(12u8)
+            i += 2u64
+        } else if esc == 'u' {
+            let .Some(code) = prop_parse_u4(raw, i + 2u64) else {
+                return .Err("server.properties line $line: invalid unicode escape")
+            }
+            i += 6u64
+            if code >= 0xD800u32 && code <= 0xDBFFu32 {
+                if i + 6u64 <= n && raw.byte(i) == '\\' && raw.byte(i + 1u64) == 'u' {
+                    let .Some(lo) = prop_parse_u4(raw, i + 2u64) else {
+                        return .Err("server.properties line $line: invalid unicode surrogate escape")
+                    }
+                    if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                        let cp = 0x10000u32 + ((code - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                        if prop_push_utf8(mut out, cp) is .Err(_) {
+                            return .Err("server.properties line $line: invalid unicode scalar")
+                        }
+                        i += 6u64
+                        continue
+                    }
+                }
+                return .Err("server.properties line $line: unpaired unicode surrogate escape")
+            }
+            if prop_push_utf8(mut out, code) is .Err(_) {
+                return .Err("server.properties line $line: invalid unicode scalar")
+            }
+        } else {
+            out.push_byte(esc)
+            i += 2u64
+        }
+    }
+    let res: Result<str, str> = try {
+        .Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err("server.properties line $line: invalid UTF-8 after unescape"),
+    }
+    res
+}
+
+priv fn prop_bom_len(text: str) -> u64 {
+    if text.len() >= 3u64
+        && text.byte(0u64) == 0xEFu8
+        && text.byte(1u64) == 0xBBu8
+        && text.byte(2u64) == 0xBFu8
+    {
+        3u64
+    } else {
+        0u64
+    }
+}
+
+priv fn prop_trailing_backslashes(s: view str) -> u64 {
+    let count: u64 = 0u64
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == '\\' {
+            count += 1u64
+        } else {
+            break
+        }
+    }
+    count
+}
+
+priv fn prop_parse_logical_line(
+    logical: str,
+    line_no: u64,
+    raw_start: u64,
+    raw_end: u64,
+) -> Result<Option<PropEntry>, str> {
+    let n = logical.len()
+    let i: u64 = 0u64
+    let escaped = false
+    let sep_pos = n
+    let sep_is_ws = false
+    while i < n {
+        let b = logical.byte(i)
+        if escaped {
+            escaped = false
+            i += 1u64
+            continue
+        }
+        if b == '\\' {
+            escaped = true
+            i += 1u64
+            continue
+        }
+        if b == '=' || b == ':' {
+            sep_pos = i
+            sep_is_ws = false
+            break
+        }
+        if prop_is_ws(b) {
+            sep_pos = i
+            sep_is_ws = true
+            break
+        }
+        i += 1u64
+    }
+    let raw_key: view str = logical[0u64..sep_pos]
+    let val_start = sep_pos
+    if sep_pos < n {
+        if sep_is_ws {
+            while val_start < n && prop_is_ws(logical.byte(val_start)) {
+                val_start += 1u64
+            }
+            if val_start < n && (logical.byte(val_start) == '=' || logical.byte(val_start) == ':') {
+                val_start += 1u64
+            }
+        } else {
+            val_start += 1u64
+        }
+        while val_start < n && prop_is_ws(logical.byte(val_start)) {
+            val_start += 1u64
+        }
+    }
+    let raw_val: view str = logical[val_start..n]
+    let key = props_unescape(raw_key.to_owned(), line_no)?
+    if key.is_empty() {
+        return .Ok(.None)
+    }
+    let value = props_unescape(raw_val.to_owned(), line_no)?
+    .Ok(.Some(PropEntry { key, value, line: line_no, raw_start, raw_end }))
+}
+
+/// Parses Java `.properties` contents into ordered `PropEntry` items with exact
+/// raw byte spans (`raw_start..raw_end`, excluding trailing line ending) into `raw_text`.
+/// Duplicate keys are preserved in order; callers apply last-wins semantics.
+pub fn parse_properties(raw_text: str) -> Result<PropsDoc, str> {
+    if raw_text.len() > MAX_PROPS_BYTES {
+        return .Err("server.properties exceeds maximum size (${MAX_PROPS_BYTES} bytes)")
+    }
+    let bom_len = prop_bom_len(raw_text)
+    let entries: Vec<PropEntry> = []
+    let n = raw_text.len()
+    let pos: u64 = bom_len
+    let line_no: u64 = 0u64
+    let logical = std.bytes.Bytes.with_capacity(64u64)
+    let logical_start_line: u64 = 1u64
+    let logical_start_byte: u64 = bom_len
+    let logical_end_byte: u64 = bom_len
+    let continuing = false
+
+    while pos < n {
+        let start = pos
+        while pos < n && raw_text.byte(pos) != '\n' && raw_text.byte(pos) != '\r' {
+            pos += 1u64
+        }
+        let end = pos
+        if pos < n {
+            let eol = raw_text.byte(pos)
+            pos += 1u64
+            if eol == '\r' && pos < n && raw_text.byte(pos) == '\n' {
+                pos += 1u64
+            }
+        }
+        line_no += 1u64
+        let raw_line: view str = raw_text[start..end]
+        let lead: u64 = 0u64
+        while lead < raw_line.len() && prop_is_ws(raw_line.byte(lead)) {
+            lead += 1u64
+        }
+        let trimmed_lead: view str = raw_line[lead..raw_line.len()]
+        if !continuing {
+            if trimmed_lead.is_empty() {
+                continue
+            }
+            let first = trimmed_lead.byte(0u64)
+            if first == '#' || first == '!' {
+                continue
+            }
+            logical.clear()
+            logical_start_line = line_no
+            logical_start_byte = start
+        }
+        logical_end_byte = end
+        let bs = prop_trailing_backslashes(trimmed_lead)
+        if (bs % 2u64) == 1u64 {
+            let keep_len = trimmed_lead.len() - 1u64
+            for bi in 0u64..keep_len {
+                logical.push_byte(trimmed_lead.byte(bi))
+            }
+            continuing = true
+            continue
+        }
+        for bi in 0u64..trimmed_lead.len() {
+            logical.push_byte(trimmed_lead.byte(bi))
+        }
+        continuing = false
+        let line_res: Result<str, str> = try {
+            .Ok(logical.to_str()?)
+        } catch {
+            std.Malformed { .. } => .Err("server.properties line $logical_start_line: invalid UTF-8"),
+        }
+        let line_text = line_res?
+        if prop_parse_logical_line(line_text, logical_start_line, logical_start_byte, logical_end_byte)? is .Some(entry) {
+            if entries.len() >= MAX_PROPS_ENTRIES {
+                return .Err("server.properties line $logical_start_line: exceeds maximum entry limit")
+            }
+            entries.push(PropEntry {
+                key: entry.key.clone(),
+                value: entry.value.clone(),
+                line: entry.line,
+                raw_start: entry.raw_start,
+                raw_end: entry.raw_end,
+            })
+        }
+    }
+
+    if continuing {
+        let line_res: Result<str, str> = try {
+            .Ok(logical.to_str()?)
+        } catch {
+            std.Malformed { .. } => .Err("server.properties line $logical_start_line: invalid UTF-8"),
+        }
+        let line_text = line_res?
+        if prop_parse_logical_line(line_text, logical_start_line, logical_start_byte, logical_end_byte)? is .Some(entry) {
+            if entries.len() >= MAX_PROPS_ENTRIES {
+                return .Err("server.properties line $logical_start_line: exceeds maximum entry limit")
+            }
+            entries.push(PropEntry {
+                key: entry.key.clone(),
+                value: entry.value.clone(),
+                line: entry.line,
+                raw_start: entry.raw_start,
+                raw_end: entry.raw_end,
+            })
+        }
+    }
+
+    .Ok(PropsDoc { entries: move entries })
+}
+
+priv fn prop_push_range(src: str, from: u64, to: u64, mut out: std.bytes.Bytes) {
+    for i in from..to {
+        out.push_byte(src.byte(i))
+    }
+}
+
+priv fn prop_detect_eol(text: str) -> str {
+    let n = text.len()
+    for i in 0u64..n {
+        let b = text.byte(i)
+        if b == '\r' {
+            if i + 1u64 < n && text.byte(i + 1u64) == '\n' {
+                return "\r\n"
+            }
+            return "\r"
+        }
+        if b == '\n' {
+            return "\n"
+        }
+    }
+    "\n"
+}
+
+priv fn prop_escape_key(key: str, mut out: std.bytes.Bytes) {
+    for i in 0u64..key.len() {
+        let b = key.byte(i)
+        if b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else if b == '\n' {
+            out.push_byte('\\')
+            out.push_byte('n')
+        } else if b == '\r' {
+            out.push_byte('\\')
+            out.push_byte('r')
+        } else if b == '\t' {
+            out.push_byte('\\')
+            out.push_byte('t')
+        } else if b == 12u8 {
+            out.push_byte('\\')
+            out.push_byte('f')
+        } else if b == '=' || b == ':' || b == ' ' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+priv fn prop_escape_value(value: str, mut out: std.bytes.Bytes) {
+    let leading = true
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if leading && b == ' ' {
+            out.push_byte('\\')
+            out.push_byte(' ')
+            continue
+        }
+        if leading && b == '\t' {
+            out.push_byte('\\')
+            out.push_byte('t')
+            continue
+        }
+        if leading && b == 12u8 {
+            out.push_byte('\\')
+            out.push_byte('f')
+            continue
+        }
+        leading = false
+        if b == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else if b == '\n' {
+            out.push_byte('\\')
+            out.push_byte('n')
+        } else if b == '\r' {
+            out.push_byte('\\')
+            out.push_byte('r')
+        } else if b == '\t' {
+            out.push_byte('\\')
+            out.push_byte('t')
+        } else if b == 12u8 {
+            out.push_byte('\\')
+            out.push_byte('f')
+        } else {
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Rewrites `key` to `value` in `raw_text` using parsed logical entry spans
+/// (collapsing line continuations and dropping duplicate occurrences of `key`)
+/// while preserving BOM, comments, blank lines, unrelated entries, and line endings.
+/// Returns `.Err` without modifying anything when `raw_text` is malformed.
+pub fn props_rewrite(raw_text: str, key: str, value: str) -> Result<str, str> {
+    let doc = parse_properties(raw_text)?
+    let n = raw_text.len()
+    let bom_len = prop_bom_len(raw_text)
+    let out = std.bytes.Bytes.with_capacity(n + key.len() + value.len() + 8u64)
+    let cursor: u64 = 0u64
+    let wrote = false
+
+    for i in 0u64..doc.entries.len() {
+        let e = doc.entries[i]
+        if e.key != key {
+            continue
+        }
+        prop_push_range(raw_text, cursor, e.raw_start, mut out)
+        if !wrote {
+            prop_escape_key(key, mut out)
+            out.push_byte('=')
+            prop_escape_value(value, mut out)
+            cursor = e.raw_end
+            wrote = true
+        } else {
+            let drop_end = e.raw_end
+            if drop_end < n {
+                let b0 = raw_text.byte(drop_end)
+                if b0 == '\r' {
+                    drop_end += 1u64
+                    if drop_end < n && raw_text.byte(drop_end) == '\n' {
+                        drop_end += 1u64
+                    }
+                } else if b0 == '\n' {
+                    drop_end += 1u64
+                }
+            }
+            cursor = drop_end
+        }
+    }
+
+    prop_push_range(raw_text, cursor, n, mut out)
+    if !wrote {
+        let eol = prop_detect_eol(raw_text)
+        if n > bom_len && raw_text.byte(n - 1u64) != '\n' && raw_text.byte(n - 1u64) != '\r' {
+            out.push_str(eol)
+        }
+        prop_escape_key(key, mut out)
+        out.push_byte('=')
+        prop_escape_value(value, mut out)
+        out.push_str(eol)
+    }
+
+    let res: Result<str, str> = try {
+        .Ok(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err("server.properties: invalid UTF-8 after rewrite"),
+    }
+    res
+}
+
+/// Returns the last value bound to `key` (Java `Properties` last-wins semantics).
+pub fn props_lookup(doc: PropsDoc, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0u64..doc.entries.len() {
+        if doc.entries[i].key == key {
+            found = .Some(doc.entries[i].value.clone())
+        }
+    }
+    found
+}

@@ -1,0 +1,702 @@
+/// Tier-B live-reloadable death graves plugin for XBeichen (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// Features:
+/// - Inventory capture & safe clamped grave placement on `HOT_EVENT_PLAYER_DEATH`
+/// - Owner-locked grave chest GUI (54 slots, single-item & slot-53 Loot All)
+/// - Public unlock & automatic expiry sweep with zero-allocation idle ticks
+/// - Interactive `/graves` GUI, `list`, `tp`, `compass`, `remove`, and `admin` commands
+/// - Block-break protection with quick-loot for authorized players
+namespace xb_graves
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn split_first_word(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return (xb_api.own_str(""), xb_api.own_str(""))
+    }
+    let out: (str, str) = try {
+        let idx = trimmed.find(" ")?
+        (xb_api.own_str(trimmed[0..idx]), xb_api.own_str(trimmed[idx..trimmed.len()].trim()))
+    } catch {
+        NotFound { .. } => (xb_api.own_str(trimmed), xb_api.own_str("")),
+    }
+    out
+}
+
+priv fn split_command(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("/") {
+        xb_api.own_str(trimmed[1..trimmed.len()].trim())
+    } else {
+        xb_api.own_str(trimmed)
+    }
+    let (cmd, rest) = split_first_word(body)
+    (to_ascii_lower(cmd), rest)
+}
+
+priv fn finish_cmd(mut ctx: xb_api.HotPluginContext, msg: str) -> i32 {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    ctx.reply_text = xb_api.own_str(msg)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn format_grave_line(g: GraveRecord, now_tick: u64, include_owner: bool) -> str {
+    let rem = format_ticks_remaining(now_tick, g.expiry_tick)
+    let lock_state = if g.unlock_tick == 0u64 {
+        "locked"
+    } else if now_tick >= g.unlock_tick {
+        "public"
+    } else {
+        "locked"
+    }
+    let item_count = g.items.len()
+    if include_owner {
+        xb_api.own_str("#${g.id} (${g.owner_name}) @ ${g.world} (${g.x}, ${g.y}, ${g.z}) | $item_count item(s) | $rem left [$lock_state]")
+    } else {
+        xb_api.own_str("#${g.id} @ ${g.world} (${g.x}, ${g.y}, ${g.z}) | $item_count item(s) | $rem left [$lock_state]")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GUI helpers
+// ---------------------------------------------------------------------------
+
+priv fn open_graves_list_gui(mut ctx: xb_api.HotPluginContext) -> u64 {
+    let owned = find_player_graves(ctx, ctx.actor_name, ctx.actor_uuid, ctx.actor_id)
+    ctx.emit_open_chest_menu(ctx.actor_id, GUI_LIST_MENU_ID, "Your Graves", GUI_LIST_ROWS)
+    let slot_ids: Vec<u64> = []
+    let limit = if owned.len() < GUI_LIST_MAX_SLOTS { owned.len() } else { GUI_LIST_MAX_SLOTS }
+    for i in 0u64..limit {
+        let gid = owned[i].id
+        let rem = format_ticks_remaining(ctx.tick, owned[i].expiry_tick)
+        let title = "Grave #$gid"
+        let lore = "${owned[i].world} (${owned[i].x}, ${owned[i].y}, ${owned[i].z}) | ${owned[i].items.len()} item(s) | $rem left"
+        ctx.emit_set_menu_slot(
+            ctx.actor_id,
+            GUI_LIST_MENU_ID,
+            i.to_u8(),
+            "minecraft:chest",
+            1u8,
+            title,
+            lore,
+        )
+        slot_ids.push(gid)
+    }
+    set_viewer_menu(mut ctx, ctx.actor_id, GUI_LIST_MENU_ID)
+    set_viewer_list_slots(mut ctx, ctx.actor_id, slot_ids.view_of())
+    limit
+}
+
+priv fn open_grave_loot_gui(mut ctx: xb_api.HotPluginContext, g: GraveRecord) {
+    let menu_id = xb_api.own_str("grave:${g.id}")
+    let title = "Grave #${g.id} (${g.owner_name})"
+    ctx.emit_open_chest_menu(ctx.actor_id, menu_id, title, GUI_GRAVE_ROWS)
+    for i in 0u64..g.items.len() {
+        ctx.emit_set_menu_slot(
+            ctx.actor_id,
+            menu_id,
+            g.items[i].slot,
+            g.items[i].item_name,
+            g.items[i].count,
+            g.items[i].item_name,
+            "Click to loot",
+        )
+    }
+    let loot_lore = "Click to claim all ${g.items.len()} item(s)"
+    ctx.emit_set_menu_slot(
+        ctx.actor_id,
+        menu_id,
+        GUI_GRAVE_LOOT_ALL_SLOT,
+        "minecraft:chest",
+        1u8,
+        "Loot All",
+        loot_lore,
+    )
+    set_viewer_menu(mut ctx, ctx.actor_id, menu_id)
+}
+
+priv fn remove_grave_and_clear_block(mut ctx: xb_api.HotPluginContext, id: u64) -> Option<GraveRecord> {
+    let .Some(g) = remove_grave_record(mut ctx, id) else {
+        return .None
+    }
+    ctx.emit_set_block(g.x, g.y, g.z, 0u32)
+    .Some(move g)
+}
+
+priv fn give_all_grave_items(mut ctx: xb_api.HotPluginContext, target_id: u64, g: GraveRecord) -> u64 {
+    let count: u64 = 0u64
+    for i in 0u64..g.items.len() {
+        if g.items[i].count > 0u8 && !g.items[i].item_name.is_empty() {
+            ctx.emit_give_item(target_id, g.items[i].item_name, g.items[i].count)
+            count += 1u64
+        }
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Command handlers (`/graves`, `/grave`)
+// ---------------------------------------------------------------------------
+
+priv fn handle_cmd_list(mut ctx: xb_api.HotPluginContext, arg: str) -> i32 {
+    let target = arg.trim()
+    if !target.is_empty() {
+        if ctx.actor_op_level < 2u8 {
+            return finish_cmd(mut ctx, "[graves] Permission denied (requires op level 2+ to inspect other players).")
+        }
+        let found = find_graves_by_name(ctx, target)
+        if found.is_empty() {
+            return finish_cmd(mut ctx, "[graves] No active graves found for $target.")
+        }
+        let lines: Vec<str> = []
+        lines.push(xb_api.own_str("[graves] Graves for $target (${found.len()}):"))
+        for i in 0u64..found.len() {
+            lines.push(format_grave_line(found[i], ctx.tick, false))
+        }
+        return finish_cmd(mut ctx, join_strs(lines.view_of(), "\n"))
+    }
+    let owned = find_player_graves(ctx, ctx.actor_name, ctx.actor_uuid, ctx.actor_id)
+    if owned.is_empty() {
+        return finish_cmd(mut ctx, "[graves] You have no active graves.")
+    }
+    let lines: Vec<str> = []
+    lines.push(xb_api.own_str("[graves] Your active graves (${owned.len()}):"))
+    for i in 0u64..owned.len() {
+        lines.push(format_grave_line(owned[i], ctx.tick, false))
+    }
+    finish_cmd(mut ctx, join_strs(lines.view_of(), "\n"))
+}
+
+priv fn handle_cmd_tp(mut ctx: xb_api.HotPluginContext, arg: str) -> i32 {
+    if ctx.actor_op_level < 2u8 {
+        return finish_cmd(mut ctx, "[graves] Permission denied (requires op level 2+).")
+    }
+    let .Some(id) = parse_u64_safe(arg) else {
+        return finish_cmd(mut ctx, "[graves] Usage: /graves tp <id>")
+    }
+    let .Some(g) = load_grave(ctx, id) else {
+        return finish_cmd(mut ctx, "[graves] Grave #$id not found.")
+    }
+    ctx.emit_teleport_world(
+        ctx.actor_id,
+        g.world,
+        g.x.to_f64() + 0.5,
+        g.y.to_f64() + 1.0,
+        g.z.to_f64() + 0.5,
+        0.0f32,
+        0.0f32,
+    )
+    finish_cmd(mut ctx, "[graves] Teleported to grave #${g.id} at ${g.world} (${g.x}, ${g.y}, ${g.z}).")
+}
+
+priv fn handle_cmd_compass(mut ctx: xb_api.HotPluginContext, arg: str) -> i32 {
+    let trimmed = arg.trim()
+    let target_grave: Option<GraveRecord> = if trimmed.is_empty() {
+        let owned = find_player_graves(ctx, ctx.actor_name, ctx.actor_uuid, ctx.actor_id)
+        if owned.is_empty() {
+            .None
+        } else {
+            .Some(GraveRecord {
+                id: owned[0u64].id,
+                owner_id: owned[0u64].owner_id,
+                owner_name: xb_api.own_str(owned[0u64].owner_name),
+                owner_uuid: xb_api.own_str(owned[0u64].owner_uuid),
+                world: xb_api.own_str(owned[0u64].world),
+                x: owned[0u64].x,
+                y: owned[0u64].y,
+                z: owned[0u64].z,
+                created_tick: owned[0u64].created_tick,
+                unlock_tick: owned[0u64].unlock_tick,
+                expiry_tick: owned[0u64].expiry_tick,
+                items: [],
+            })
+        }
+    } else {
+        match parse_u64_safe(trimmed) {
+            .Some(id) => match load_grave(ctx, id) {
+                .Some(g) => {
+                    if ctx.actor_op_level >= 2u8
+                        || is_grave_owner(g, ctx.actor_id, ctx.actor_name, ctx.actor_uuid) {
+                        .Some(move g)
+                    } else {
+                        return finish_cmd(mut ctx, "[graves] Permission denied: you do not own grave #$id.")
+                    }
+                },
+                .None => {
+                    return finish_cmd(mut ctx, "[graves] Grave #$id not found.")
+                },
+            },
+            .None => {
+                return finish_cmd(mut ctx, "[graves] Usage: /graves compass [id]")
+            },
+        }
+    }
+    let .Some(g) = target_grave else {
+        return finish_cmd(mut ctx, "[graves] You have no active graves to track.")
+    }
+    ctx.emit_give_item(ctx.actor_id, "minecraft:compass", 1u8)
+    let rem = format_ticks_remaining(ctx.tick, g.expiry_tick)
+    finish_cmd(
+        mut ctx,
+        "[graves] Compass given! Tracking grave #${g.id} at ${g.world} (${g.x}, ${g.y}, ${g.z}) ($rem left).",
+    )
+}
+
+priv fn handle_cmd_remove(mut ctx: xb_api.HotPluginContext, arg: str) -> i32 {
+    if ctx.actor_op_level < 2u8 {
+        return finish_cmd(mut ctx, "[graves] Permission denied (requires op level 2+).")
+    }
+    let .Some(id) = parse_u64_safe(arg) else {
+        return finish_cmd(mut ctx, "[graves] Usage: /graves remove <id>")
+    }
+    let .Some(g) = remove_grave_and_clear_block(mut ctx, id) else {
+        return finish_cmd(mut ctx, "[graves] Grave #$id not found.")
+    }
+    finish_cmd(mut ctx, "[graves] Removed grave #${g.id} (${g.owner_name}) at ${g.world} (${g.x}, ${g.y}, ${g.z}).")
+}
+
+priv fn handle_cmd_admin(mut ctx: xb_api.HotPluginContext, arg: str) -> i32 {
+    if ctx.actor_op_level < 2u8 {
+        return finish_cmd(mut ctx, "[graves] Permission denied (requires op level 2+).")
+    }
+    let (action_raw, _rest) = split_first_word(arg)
+    let action = to_ascii_lower(action_raw)
+    if action == "list" {
+        let graves = all_graves(ctx)
+        if graves.is_empty() {
+            return finish_cmd(mut ctx, "[graves] No active graves.")
+        }
+        let lines: Vec<str> = []
+        lines.push(xb_api.own_str("[graves] All active graves (${graves.len()}):"))
+        for i in 0u64..graves.len() {
+            lines.push(format_grave_line(graves[i], ctx.tick, true))
+        }
+        return finish_cmd(mut ctx, join_strs(lines.view_of(), "\n"))
+    }
+    if action == "clear" {
+        let graves = all_graves(ctx)
+        let cleared: u64 = 0u64
+        for i in 0u64..graves.len() {
+            if remove_grave_and_clear_block(mut ctx, graves[i].id).is_some() {
+                cleared += 1u64
+            }
+        }
+        return finish_cmd(mut ctx, "[graves] Cleared $cleared active grave(s).")
+    }
+    if action == "reload" {
+        let restored = reload_from_persisted(mut ctx)
+        let reloads = (ctx.counters.lookup(KEY_RELOADS) ?? 0i64) + 1i64
+        ctx.counters.insert(xb_api.own_str(KEY_RELOADS), reloads)
+        let cfg = get_config(ctx)
+        return finish_cmd(
+            mut ctx,
+            "[graves] Reloaded v$PLUGIN_VERSION ($restored grave(s), lifetime=${cfg.lifetime_ticks}t, unlock=${cfg.public_unlock_ticks}t, reloads=$reloads).",
+        )
+    }
+    if action == "status" || action.is_empty() {
+        let cfg = get_config(ctx)
+        let active = active_grave_count(ctx)
+        let next_id = next_grave_id_peek(ctx)
+        let reloads = ctx.counters.lookup(KEY_RELOADS) ?? 0i64
+        return finish_cmd(
+            mut ctx,
+            "[graves] v$PLUGIN_VERSION active=$active next_id=$next_id lifetime=${cfg.lifetime_ticks}t unlock=${cfg.public_unlock_ticks}t block=${cfg.block_state_id} max=${cfg.max_per_player} empty=${cfg.create_empty_graves} reloads=$reloads",
+        )
+    }
+    finish_cmd(mut ctx, "[graves] Usage: /graves admin <list|clear|reload|status>")
+}
+
+priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let (cmd, args) = split_command(ctx.text_arg)
+    if cmd != "graves" && cmd != "grave" {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let trimmed_args = args.trim()
+    if trimmed_args.is_empty() {
+        let count = open_graves_list_gui(mut ctx)
+        if count == 0u64 {
+            return finish_cmd(mut ctx, "[graves] Opened graves menu (0 active graves).")
+        }
+        return finish_cmd(mut ctx, "[graves] Opened graves menu ($count active grave(s)).")
+    }
+    let (sub_raw, rest) = split_first_word(trimmed_args)
+    let sub = to_ascii_lower(sub_raw)
+    if sub == "list" {
+        return handle_cmd_list(mut ctx, rest)
+    }
+    if sub == "tp" {
+        return handle_cmd_tp(mut ctx, rest)
+    }
+    if sub == "compass" {
+        return handle_cmd_compass(mut ctx, rest)
+    }
+    if sub == "remove" {
+        return handle_cmd_remove(mut ctx, rest)
+    }
+    if sub == "admin" {
+        return handle_cmd_admin(mut ctx, rest)
+    }
+    finish_cmd(mut ctx, "[graves] Usage: /graves [list [player]|tp <id>|compass [id]|remove <id>|admin <list|clear|reload|status>]")
+}
+
+// ---------------------------------------------------------------------------
+// Death capture & safe grave placement
+// ---------------------------------------------------------------------------
+
+priv fn handle_player_death(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let cfg = get_config(ctx)
+    let items = parse_inventory_snap(ctx.actor_inventory_snap)
+    if items.is_empty() && !cfg.create_empty_graves {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let world = normalize_world(ctx.world_name)
+    let ox = floor_to_i32(ctx.pos_x)
+    let oy = floor_to_i32(ctx.pos_y)
+    let oz = floor_to_i32(ctx.pos_z)
+    let (gx, gy, gz) = find_safe_grave_pos(ctx, world, ox, oy, oz)
+    let item_count = items.len()
+    let (id, evicted) = create_and_store_grave(
+        mut ctx,
+        ctx.actor_id,
+        ctx.actor_name,
+        ctx.actor_uuid,
+        world,
+        gx,
+        gy,
+        gz,
+        ctx.tick,
+        move items,
+    )
+    if evicted is .Some(old) {
+        ctx.emit_set_block(old.x, old.y, old.z, 0u32)
+        if ctx.actor_id != 0u64 {
+            ctx.emit_message(ctx.actor_id, "[graves] Oldest grave #${old.id} was removed due to grave limit.")
+        }
+    }
+    ctx.emit_set_block(gx, gy, gz, cfg.block_state_id)
+    ctx.emit_clear_inventory(ctx.actor_id)
+    let rem = format_ticks_remaining(ctx.tick, ctx.tick + cfg.lifetime_ticks)
+    if ctx.actor_id != 0u64 {
+        ctx.emit_message(
+            ctx.actor_id,
+            "[graves] Grave #$id created at $world ($gx, $gy, $gz) with $item_count item(s) ($rem left).",
+        )
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+// ---------------------------------------------------------------------------
+// Interact, GUI clicks, close/quit, block break, and expiry sweep
+// ---------------------------------------------------------------------------
+
+priv fn handle_player_interact(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if active_grave_count(ctx) <= 0i64 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let .Some(id) = grave_id_at(ctx, ctx.world_name, ctx.block_x, ctx.block_y, ctx.block_z) else {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let .Some(g) = load_grave(ctx, id) else {
+        return xb_api.HOT_RET_ALLOW
+    }
+    ctx.cancel_event = true
+    if !can_access_grave(g, ctx.actor_id, ctx.actor_name, ctx.actor_uuid, ctx.actor_op_level, ctx.tick) {
+        ctx.cancel_reason = xb_api.own_str("grave_locked")
+        if g.unlock_tick > 0u64 {
+            let rem = format_ticks_remaining(ctx.tick, g.unlock_tick)
+            ctx.emit_message(ctx.actor_id, "[graves] Grave #${g.id} belongs to ${g.owner_name} (unlocks in $rem).")
+        } else {
+            ctx.emit_message(ctx.actor_id, "[graves] Grave #${g.id} belongs to ${g.owner_name} and is locked.")
+        }
+        return xb_api.HOT_RET_CANCEL
+    }
+    open_grave_loot_gui(mut ctx, g)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_grave_gui_click(mut ctx: xb_api.HotPluginContext, menu_id: str) -> i32 {
+    ctx.cancel_event = true
+    let id_str = xb_api.own_str(menu_id[6..menu_id.len()])
+    let .Some(id) = parse_u64_safe(id_str) else {
+        clear_viewer_tracking(mut ctx, ctx.actor_id)
+        ctx.emit_close_menu(ctx.actor_id)
+        return xb_api.HOT_RET_CANCEL
+    }
+    let .Some(g) = load_grave(ctx, id) else {
+        clear_viewer_tracking(mut ctx, ctx.actor_id)
+        ctx.emit_close_menu(ctx.actor_id)
+        ctx.emit_message(ctx.actor_id, "[graves] Grave #$id no longer exists.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if !can_access_grave(g, ctx.actor_id, ctx.actor_name, ctx.actor_uuid, ctx.actor_op_level, ctx.tick) {
+        ctx.cancel_reason = xb_api.own_str("grave_locked")
+        ctx.emit_message(ctx.actor_id, "[graves] Grave #${g.id} is locked.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let slot = ctx.int_arg
+    if slot == GUI_GRAVE_LOOT_ALL_SLOT.to_i64() {
+        let taken = give_all_grave_items(mut ctx, ctx.actor_id, g)
+        let _ = remove_grave_and_clear_block(mut ctx, g.id)
+        clear_viewer_tracking(mut ctx, ctx.actor_id)
+        ctx.emit_close_menu(ctx.actor_id)
+        ctx.emit_message(ctx.actor_id, "[graves] Looted $taken item stack(s) from grave #${g.id}. Grave removed.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if slot >= 0i64 && slot <= GUI_GRAVE_MAX_ITEM_SLOT.to_i64() {
+        let target_slot = slot.to_u8()
+        let found_name = xb_api.own_str("")
+        let found_count: u8 = 0u8
+        let found_any = false
+        let remaining: Vec<GraveItem> = []
+        for i in 0u64..g.items.len() {
+            if g.items[i].slot == target_slot && !found_any {
+                found_any = true
+                found_name = xb_api.own_str(g.items[i].item_name)
+                found_count = g.items[i].count
+            } else {
+                remaining.push(GraveItem {
+                    slot: g.items[i].slot,
+                    item_name: xb_api.own_str(g.items[i].item_name),
+                    count: g.items[i].count,
+                    damage: g.items[i].damage,
+                    max_damage: g.items[i].max_damage,
+                })
+            }
+        }
+        if found_any {
+            ctx.emit_give_item(ctx.actor_id, found_name, found_count)
+            if remaining.is_empty() {
+                let _ = remove_grave_and_clear_block(mut ctx, g.id)
+                clear_viewer_tracking(mut ctx, ctx.actor_id)
+                ctx.emit_close_menu(ctx.actor_id)
+                ctx.emit_message(
+                    ctx.actor_id,
+                    "[graves] Looted ${found_count}x $found_name. Grave #${g.id} is now empty and removed.",
+                )
+            } else {
+                let rem_count = remaining.len()
+                let updated = GraveRecord {
+                    id: g.id,
+                    owner_id: g.owner_id,
+                    owner_name: xb_api.own_str(g.owner_name),
+                    owner_uuid: xb_api.own_str(g.owner_uuid),
+                    world: xb_api.own_str(g.world),
+                    x: g.x,
+                    y: g.y,
+                    z: g.z,
+                    created_tick: g.created_tick,
+                    unlock_tick: g.unlock_tick,
+                    expiry_tick: g.expiry_tick,
+                    items: move remaining,
+                }
+                save_grave(mut ctx, updated)
+                ctx.emit_set_menu_slot(ctx.actor_id, menu_id, target_slot, "minecraft:air", 0u8, "", "")
+                let loot_lore = "Click to claim all $rem_count item(s)"
+                ctx.emit_set_menu_slot(
+                    ctx.actor_id,
+                    menu_id,
+                    GUI_GRAVE_LOOT_ALL_SLOT,
+                    "minecraft:chest",
+                    1u8,
+                    "Loot All",
+                    loot_lore,
+                )
+                ctx.emit_message(ctx.actor_id, "[graves] Looted ${found_count}x $found_name from grave #${g.id}.")
+            }
+        }
+    }
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_list_gui_click(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.cancel_event = true
+    if ctx.int_arg < 0i64 {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let .Some(id) = get_viewer_list_slot_id(ctx, ctx.actor_id, ctx.int_arg.cast_unsigned()) else {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let .Some(g) = load_grave(ctx, id) else {
+        ctx.emit_message(ctx.actor_id, "[graves] Grave #$id no longer exists.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if ctx.actor_op_level >= 2u8 {
+        ctx.emit_teleport_world(
+            ctx.actor_id,
+            g.world,
+            g.x.to_f64() + 0.5,
+            g.y.to_f64() + 1.0,
+            g.z.to_f64() + 0.5,
+            0.0f32,
+            0.0f32,
+        )
+        clear_viewer_tracking(mut ctx, ctx.actor_id)
+        ctx.emit_close_menu(ctx.actor_id)
+        ctx.emit_message(ctx.actor_id, "[graves] Teleported to grave #${g.id} at ${g.world} (${g.x}, ${g.y}, ${g.z}).")
+    } else {
+        let rem = format_ticks_remaining(ctx.tick, g.expiry_tick)
+        ctx.emit_message(
+            ctx.actor_id,
+            "[graves] Grave #${g.id} is at ${g.world} (${g.x}, ${g.y}, ${g.z}) | ${g.items.len()} item(s) | $rem left.",
+        )
+    }
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_container_click(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let menu_id = if !ctx.menu_id.is_empty() {
+        xb_api.own_str(ctx.menu_id)
+    } else {
+        get_viewer_menu(ctx, ctx.actor_id)
+    }
+    if menu_id.starts_with("grave:") {
+        return handle_grave_gui_click(mut ctx, menu_id)
+    }
+    if menu_id == GUI_LIST_MENU_ID {
+        return handle_list_gui_click(mut ctx)
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn handle_block_break(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if active_grave_count(ctx) <= 0i64 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let .Some(id) = grave_id_at(ctx, ctx.world_name, ctx.block_x, ctx.block_y, ctx.block_z) else {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let .Some(g) = load_grave(ctx, id) else {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let is_owner = is_grave_owner(g, ctx.actor_id, ctx.actor_name, ctx.actor_uuid)
+    if !is_owner && ctx.actor_op_level < 2u8 {
+        ctx.cancel_event = true
+        ctx.cancel_reason = xb_api.own_str("grave_protected")
+        ctx.emit_message(ctx.actor_id, "[graves] You cannot break ${g.owner_name}'s grave #${g.id}.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let taken = give_all_grave_items(mut ctx, ctx.actor_id, g)
+    let _ = remove_grave_and_clear_block(mut ctx, g.id)
+    ctx.cancel_event = true
+    ctx.emit_message(ctx.actor_id, "[graves] Quick-looted $taken item stack(s) from grave #${g.id}. Grave removed.")
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_tick_sweep(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let ids = list_grave_ids(ctx)
+    let expired: Vec<GraveRecord> = []
+    for i in 0u64..ids.len() {
+        if load_grave(ctx, ids[i]) is .Some(g) {
+            if ctx.tick >= g.expiry_tick {
+                expired.push(move g)
+            }
+        }
+    }
+    for i in 0u64..expired.len() {
+        let gid = expired[i].id
+        let owner_id = expired[i].owner_id
+        let owner_name = xb_api.own_str(expired[i].owner_name)
+        let world = xb_api.own_str(expired[i].world)
+        let gx = expired[i].x
+        let gy = expired[i].y
+        let gz = expired[i].z
+        let _ = remove_grave_and_clear_block(mut ctx, gid)
+        if should_notify_owner(ctx, owner_id, owner_name) {
+            ctx.emit_message(
+                owner_id,
+                "[graves] Your grave #$gid at $world ($gx, $gy, $gz) has expired.",
+            )
+        }
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+/// Pure, deterministic event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1u64
+
+    // Zero-alloc idle fast path: checked before touching any heap-allocating helper.
+    if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+        if active_grave_count(ctx) <= 0i64 || (ctx.tick % TICK_SWEEP_INTERVAL) != 0u64 {
+            return xb_api.HOT_RET_ALLOW
+        }
+        return handle_tick_sweep(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        if !ctx.persisted_data.is_empty() {
+            let _ = reload_from_persisted(mut ctx)
+        } else {
+            load_config_from_persisted(mut ctx)
+            if !ctx.counters.contains(KEY_NEXT_ID) {
+                ctx.counters.insert(xb_api.own_str(KEY_NEXT_ID), 1i64)
+            }
+            if !ctx.counters.contains(KEY_ACTIVE_COUNT) {
+                ctx.counters.insert(xb_api.own_str(KEY_ACTIVE_COUNT), 0i64)
+            }
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DEATH {
+        return handle_player_death(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_INTERACT {
+        return handle_player_interact(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLICK {
+        return handle_container_click(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLOSE
+        || ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        clear_viewer_tracking(mut ctx, ctx.actor_id)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_BLOCK_BREAK {
+        return handle_block_break(mut ctx)
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

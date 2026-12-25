@@ -1,0 +1,210 @@
+/// Vanilla MC 26.4 `CubicSpline` (Hermite cubic interpolation over sorted control points
+/// and derivatives) stored in a flat arena pool for zero-alloc evaluation.
+namespace xb_worldgen_noise
+
+/// Public spline node description mirroring vanilla `CubicSpline`.
+pub enum SplineNode {
+    Constant(f32)
+    Multipoint {
+        coord_fn_idx: u32,
+        locations: Vec<f32>,
+        values: Vec<u32>,
+        derivatives: Vec<f32>,
+    }
+}
+
+/// Flat arena storing arbitrary nested `CubicSpline` trees without recursive heap allocations.
+pub struct CubicSplinePool {
+    pub is_const: Vec<bool>,
+    pub const_vals: Vec<f32>,
+    pub coord_fns: Vec<u32>,
+    pub point_starts: Vec<u32>,
+    pub point_counts: Vec<u32>,
+    pub locations: Vec<f32>,
+    pub values: Vec<u32>,
+    pub derivatives: Vec<f32>,
+}
+
+pub fn CubicSplinePool.new() -> CubicSplinePool {
+    CubicSplinePool {
+        is_const: [],
+        const_vals: [],
+        coord_fns: [],
+        point_starts: [],
+        point_counts: [],
+        locations: [],
+        values: [],
+        derivatives: [],
+    }
+}
+
+/// Reserves spline node and control-point arena buffers so graph builders avoid repeated growth.
+pub fn CubicSplinePool.reserve(mut pool: CubicSplinePool, nodes: u64, points: u64) {
+    pool.is_const.reserve(nodes)
+    pool.const_vals.reserve(nodes)
+    pool.coord_fns.reserve(nodes)
+    pool.point_starts.reserve(nodes)
+    pool.point_counts.reserve(nodes)
+    pool.locations.reserve(points)
+    pool.values.reserve(points)
+    pool.derivatives.reserve(points)
+}
+
+/// Appends a constant spline leaf node and returns its node index.
+pub fn CubicSplinePool.add_constant(mut pool: CubicSplinePool, val: f32) -> u32 {
+    let idx = pool.is_const.len().to_u32()
+    pool.is_const.push(true)
+    pool.const_vals.push(val)
+    pool.coord_fns.push(0u32)
+    pool.point_starts.push(0u32)
+    pool.point_counts.push(0u32)
+    idx
+}
+
+/// Appends a multipoint Hermite spline node with sorted `locations`, child `values` indices,
+/// and endpoint `derivatives`. Returns its node index.
+pub fn CubicSplinePool.add_multipoint(
+    mut pool: CubicSplinePool,
+    coord_fn_idx: u32,
+    locations: Vec<f32>,
+    values: Vec<u32>,
+    derivatives: Vec<f32>,
+) -> u32 {
+    let count = locations.len()
+    let start = pool.locations.len().to_u32()
+    for i in 0..count {
+        pool.locations.push(locations[i])
+        pool.values.push(values[i])
+        pool.derivatives.push(derivatives[i])
+    }
+    let idx = pool.is_const.len().to_u32()
+    pool.is_const.push(false)
+    pool.const_vals.push(0.0f32)
+    pool.coord_fns.push(coord_fn_idx)
+    pool.point_starts.push(start)
+    pool.point_counts.push(count.to_u32())
+    idx
+}
+
+/// Appends a `SplineNode` descriptor into the pool and returns its node index.
+pub fn CubicSplinePool.add_node(mut pool: CubicSplinePool, node: SplineNode) -> u32 {
+    match node {
+        .Constant(v) => pool.add_constant(v),
+        .Multipoint { coord_fn_idx, locations, values, derivatives } => {
+            pool.add_multipoint(coord_fn_idx, locations, values, derivatives)
+        },
+    }
+}
+
+/// Exact vanilla `CubicSpline.Multipoint.linearExtend` boundary extrapolation.
+priv fn linear_extend(coord: f32, loc: f32, val: f32, deriv: f32) -> f32 {
+    if deriv == 0.0f32 {
+        val
+    } else {
+        val + deriv * (coord - loc)
+    }
+}
+
+/// Finds the largest index `i` in `[start, start + count)` with `locations[i] <= coord`.
+/// Small multipoint splines scan linearly; larger ones binary-search. Both return the
+/// same upper-bound-minus-one interval, including duplicate locations.
+priv fn find_interval_offset(locations: [f32], start: u64, count: u64, coord: f32) -> u64 {
+    if count <= 8 {
+        let off: u64 = 0
+        let i: u64 = 1
+        while i < count && locations[start + i] <= coord {
+            off = i
+            i += 1
+        }
+        off
+    } else {
+        let lo: u64 = 0
+        let hi: u64 = count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if locations[start + mid] <= coord {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo == 0 { 0 } else { lo - 1 }
+    }
+}
+
+priv fn eval_spline_depth(pool: CubicSplinePool, node_idx: u32, coords: [f32], depth: u32) -> f32 {
+    let idx = node_idx.to_u64()
+    if idx >= pool.is_const.len() || depth > 32u32 {
+        return 0.0f32
+    }
+    if pool.is_const[idx] {
+        return pool.const_vals[idx]
+    }
+    let count = pool.point_counts[idx].to_u64()
+    if count == 0 {
+        return 0.0f32
+    }
+    let start = pool.point_starts[idx].to_u64()
+    let cfn = pool.coord_fns[idx].to_u64()
+    let coord = if cfn < coords.len() { coords[cfn] } else { 0.0f32 }
+
+    let loc_first = pool.locations[start]
+    if coord < loc_first {
+        let v0 = eval_spline_depth(pool, pool.values[start], coords, depth + 1u32)
+        return linear_extend(coord, loc_first, v0, pool.derivatives[start])
+    }
+    let last = start + count - 1
+    let loc_last = pool.locations[last]
+    if coord >= loc_last {
+        let vn = eval_spline_depth(pool, pool.values[last], coords, depth + 1u32)
+        return linear_extend(coord, loc_last, vn, pool.derivatives[last])
+    }
+
+    let off = find_interval_offset(pool.locations.view_of(), start, count, coord)
+    let i0 = start + off
+    let i1 = i0 + 1
+    let loc0 = pool.locations[i0]
+    let loc1 = pool.locations[i1]
+    let span = loc1 - loc0
+    let t = if span == 0.0f32 { 0.0f32 } else { (coord - loc0) / span }
+
+    let v0 = eval_spline_depth(pool, pool.values[i0], coords, depth + 1u32)
+    let v1 = eval_spline_depth(pool, pool.values[i1], coords, depth + 1u32)
+    let d0 = pool.derivatives[i0] * span - (v1 - v0)
+    let d1 = -pool.derivatives[i1] * span + (v1 - v0)
+    let a = xb_math.lerp_f32(t, v0, v1)
+    let b = xb_math.lerp_f32(t, d0, d1)
+    a + t * (1.0f32 - t) * b
+}
+
+/// Evaluates the cubic spline rooted at `root_idx` using coordinate vector `coords`.
+/// Uses exact vanilla Hermite interpolation inside `[loc[0], loc[last]]` and linear
+/// derivative extrapolation outside. Zero heap allocations.
+pub fn CubicSplinePool.eval(pool: CubicSplinePool, root_idx: u32, coords: [f32]) -> f32 {
+    eval_spline_depth(pool, root_idx, coords, 0u32)
+}
+
+/// Realistic steady-state cubic spline evaluation benchmark.
+@overflow(wrap)
+pub fn bench_spline_eval(mut b: std.perf.Bencher) -> u64 {
+    let pool = CubicSplinePool.new()
+    let c0 = pool.add_constant(-0.5f32)
+    let c1 = pool.add_constant(0.75f32)
+    let root = pool.add_multipoint(
+        0u32,
+        [-1.0f32, 0.0f32, 1.0f32],
+        [c0, c1, c0],
+        [0.5f32, 0.0f32, -0.5f32],
+    )
+    let acc: u64 = 0
+    let step: u64 = 0
+    while b.step() {
+        for i in 0u64..256u64 {
+            let coord = (((i * 37 + step) & 1023).to_f32() - 512.0f32) / 256.0f32
+            let v = pool.eval(root, [coord])
+            acc = acc.wrapping_add(std.f32.to_bits(v).to_u64())
+        }
+        step = step.wrapping_add(1)
+    }
+    acc
+}

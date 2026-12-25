@@ -1,0 +1,169 @@
+/// Pure Source RCON (Valve) wire protocol codec and constant-time auth helper.
+///
+/// Frame layout:
+///   i32_le(length) | i32_le(request_id) | i32_le(kind) | body_utf8 | 0x00 | 0x00
+/// where `length = 4 + 4 + body.len() + 2` (`10 <= length <= 4110`).
+namespace xb_rcon
+
+pub const RCON_AUTH: i32 = 3
+pub const RCON_AUTH_RESPONSE: i32 = 2
+pub const RCON_EXEC: i32 = 2
+pub const RCON_RESPONSE: i32 = 0
+
+pub const MAX_RCON_BODY: u64 = 4096
+pub const RCON_MIN_PACKET_LEN: i32 = 10
+pub const RCON_MAX_PACKET_LEN: i32 = 4110
+pub const RCON_RESPONSE_CHUNK_BYTES: u64 = 4000
+
+@derive(Copy, Eq, Show)
+pub enum RconError {
+    BadLength { len: i32 }
+    BindFailed
+    PollFailed
+    ClientNotFound
+    BufferFull
+}
+
+@derive(Eq, Show)
+pub struct RconPacket {
+    pub request_id: i32,
+    pub kind: i32,
+    pub body: str,
+}
+
+@derive(Eq, Show)
+pub struct DecodedRcon {
+    pub packet: RconPacket,
+    pub next: u64,
+}
+
+@overflow(wrap)
+priv fn read_i32_le(buf: [u8], at: u64) -> i32 requires at + 4 <= buf.len() {
+    let b0 = buf[at].to_u32()
+    let b1 = buf[at + 1].to_u32() << 8u32
+    let b2 = buf[at + 2].to_u32() << 16u32
+    let b3 = buf[at + 3].to_u32() << 24u32
+    let bits = b0 | b1 | b2 | b3
+    bits.to_i32()
+}
+
+priv fn push_i32_le(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u32_le(v.to_u32())
+}
+
+/// Encodes a single Source RCON packet onto `out`.
+///
+/// Bodies longer than `MAX_RCON_BODY` are clamped on a UTF-8 character boundary
+/// so the wire length never exceeds `RCON_MAX_PACKET_LEN` (use
+/// `encode_rcon_response_chunked` for large command responses).
+pub fn encode_rcon_packet(pkt: RconPacket, mut out: std.bytes.Bytes) {
+    let body_len = if pkt.body.len() > MAX_RCON_BODY {
+        pkt.body.floor_char_boundary(MAX_RCON_BODY)
+    } else {
+        pkt.body.len()
+    }
+    let pkt_len = (10u64 + body_len).to_i32()
+    push_i32_le(mut out, pkt_len)
+    push_i32_le(mut out, pkt.request_id)
+    push_i32_le(mut out, pkt.kind)
+    if body_len > 0 {
+        out.push_str_range(pkt.body, 0, body_len)
+    }
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+}
+
+/// Encodes an `RCON_RESPONSE` body, splitting payloads larger than
+/// `RCON_RESPONSE_CHUNK_BYTES` (4000 bytes) into multiple `RCON_RESPONSE`
+/// packets on UTF-8 character boundaries. An empty body emits one empty frame.
+pub fn encode_rcon_response_chunked(req_id: i32, body: str, mut out: std.bytes.Bytes) {
+    let total = body.len()
+    if total == 0 {
+        encode_rcon_packet(RconPacket { request_id: req_id, kind: RCON_RESPONSE, body: "" }, mut out)
+        return
+    }
+    loop (at: u64 = 0) {
+        if at >= total {
+            break
+        }
+        let rem = total - at
+        let end = if rem <= RCON_RESPONSE_CHUNK_BYTES {
+            total
+        } else {
+            let candidate = body.floor_char_boundary(at + RCON_RESPONSE_CHUNK_BYTES)
+            if candidate <= at {
+                // Guarantee forward progress even for a multi-byte scalar if chunk size were tiny.
+                let dec = std.text.decode_char(body, at)
+                at + dec.len
+            } else {
+                candidate
+            }
+        }
+        let chunk_len = end - at
+        let pkt_len = (10u64 + chunk_len).to_i32()
+        push_i32_le(mut out, pkt_len)
+        push_i32_le(mut out, req_id)
+        push_i32_le(mut out, RCON_RESPONSE)
+        out.push_str_range(body, at, chunk_len)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        continue(end)
+    }
+}
+
+/// Decodes one complete RCON packet starting at `buf[at..]`.
+///
+/// Returns `.None` when more bytes are needed for a complete header or body.
+/// Fails with `RconError.BadLength` if the declared packet length is outside
+/// `[RCON_MIN_PACKET_LEN, RCON_MAX_PACKET_LEN]`.
+pub fn decode_rcon_from_buf(buf: [u8], at: u64) -> Option<DecodedRcon> fails { RconError } {
+    if at >= buf.len() {
+        return .None
+    }
+    let avail = buf.len() - at
+    if avail < 4 {
+        return .None
+    }
+    let len = read_i32_le(buf, at)
+    if len < RCON_MIN_PACKET_LEN || len > RCON_MAX_PACKET_LEN {
+        fail .BadLength(len)
+    }
+    let body_plus_hdr = len.to_u64()
+    if avail < 4 + body_plus_hdr {
+        return .None
+    }
+    let request_id = read_i32_le(buf, at + 4)
+    let kind = read_i32_le(buf, at + 8)
+    let payload_start = at + 12
+    let payload_end = at + 4 + body_plus_hdr - 2
+    let body = if payload_end > payload_start {
+        std.text.from_utf8_lossy(buf[payload_start..payload_end])
+    } else {
+        ""
+    }
+    .Some(DecodedRcon {
+        packet: RconPacket { request_id: request_id, kind: kind, body: body },
+        next: at + 4 + body_plus_hdr,
+    })
+}
+
+/// Constant-time password comparison for RCON authentication.
+///
+/// Always rejects an empty configured password so an unconfigured server cannot
+/// authenticate any client. Compares every byte up to `max(expected.len(), got.len())`
+/// with no early exit to avoid leaking prefix match length via timing.
+pub fn ct_password_eq(expected: str, got: str) -> bool {
+    let elen = expected.len()
+    if elen == 0 {
+        return false
+    }
+    let glen = got.len()
+    let max_len = if elen > glen { elen } else { glen }
+    let diff: u64 = elen ^ glen
+    for i in 0..max_len {
+        let eb = if i < elen { expected.byte(i) } else { 0u8 }
+        let gb = if i < glen { got.byte(i) } else { 0u8 }
+        diff = diff | (eb ^ gb).to_u64()
+    }
+    diff == 0
+}

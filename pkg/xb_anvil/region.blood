@@ -1,0 +1,1096 @@
+/// Vanilla MC 26.4 Anvil region (`.mca` / `.mcc`) codec with atomic crash-safe
+/// writes, coalesced batch saves, and all 4 compression codecs (GZip, Zlib, Raw, LZ4).
+namespace xb_anvil
+
+pub const SECTOR_BYTES: u64 = 4096
+pub const HEADER_BYTES: u64 = 8192
+pub const ENTRIES_PER_REGION: u64 = 1024
+pub const MAX_INLINE_SECTORS: u64 = 255
+pub const MAX_INLINE_PAYLOAD_BYTES: u64 = 255 * 4096 - 5
+
+pub const CODEC_GZIP: u8 = 1u8
+pub const CODEC_ZLIB: u8 = 2u8
+pub const CODEC_NONE: u8 = 3u8
+pub const CODEC_LZ4: u8 = 4u8
+pub const CODEC_EXTERNAL_FLAG: u8 = 128u8
+
+pub const DEFAULT_ZLIB_LEVEL: u8 = 2u8
+/// 16 MiB per-chunk uncompressed limit (hardened against decompression bombs).
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 16 * 1024 * 1024
+
+// LZ4Block Java framing constants (net.jpountz.lz4.LZ4Block*).
+const LZ4_MAGIC_0: u8 = 76u8   // 'L'
+const LZ4_MAGIC_1: u8 = 90u8   // 'Z'
+const LZ4_MAGIC_2: u8 = 52u8   // '4'
+const LZ4_MAGIC_3: u8 = 66u8   // 'B'
+const LZ4_MAGIC_4: u8 = 108u8  // 'l'
+const LZ4_MAGIC_5: u8 = 111u8  // 'o'
+const LZ4_MAGIC_6: u8 = 99u8   // 'c'
+const LZ4_MAGIC_7: u8 = 107u8  // 'k'
+const LZ4_HEADER_BYTES: u64 = 21
+const LZ4_METHOD_RAW: u8 = 0x10u8
+const LZ4_METHOD_LZ4: u8 = 0x20u8
+const LZ4_BLOCK_SIZE: u64 = 65536
+const LZ4_BLOCK_LEVEL_64K: u8 = 6u8
+const LZ4_DEFAULT_SEED: u32 = 0x9747b28cu32
+const LZ4_CHECKSUM_MASK: u32 = 0x0FFFFFFFu32
+
+// XXHash32 primes.
+const XXH_PRIME1: u32 = 0x9E3779B1u32
+const XXH_PRIME2: u32 = 0x85EBCA77u32
+const XXH_PRIME3: u32 = 0xC2B2AE3Du32
+const XXH_PRIME4: u32 = 0x27D4EB2Fu32
+const XXH_PRIME5: u32 = 0x165667B1u32
+
+/// Typed error returned by Anvil region, chunk NBT, level.dat, and store operations.
+@derive(Eq, Show)
+pub enum AnvilError {
+    Io(str)
+    InvalidHeader(str)
+    InvalidCodec(u8)
+    CorruptChunk(str)
+    DecompressError(str)
+    Nbt(xb_nbt.NbtError)
+    MissingField(str)
+    InvalidSchema(str)
+    ChunkTooLarge(u64)
+}
+
+/// Configuration for region file writes.
+@derive(Copy, Eq, Show)
+pub struct RegionOptions {
+    pub default_codec: u8,
+    pub external_threshold_bytes: u64,
+    pub zlib_level: u8,
+}
+
+pub fn RegionOptions.default() -> RegionOptions {
+    RegionOptions {
+        default_codec: CODEC_ZLIB,
+        external_threshold_bytes: MAX_INLINE_PAYLOAD_BYTES,
+        zlib_level: DEFAULT_ZLIB_LEVEL,
+    }
+}
+
+/// One chunk payload queued for a batched region write.
+pub struct RegionWriteEntry {
+    pub pos: xb_math.ChunkPos,
+    pub raw_nbt: Vec<u8>,
+    pub timestamp: u32,
+    pub codec: u8,
+}
+
+pub fn RegionWriteEntry.new(
+    pos: xb_math.ChunkPos,
+    move raw_nbt: Vec<u8>,
+    timestamp: u32,
+    codec: u8,
+) -> RegionWriteEntry {
+    RegionWriteEntry { pos, raw_nbt, timestamp, codec }
+}
+
+/// One precompressed chunk payload ready for the region disk commit.
+pub struct PrecompressedRegionEntry {
+    pub pos: xb_math.ChunkPos,
+    pub payload: Vec<u8>,
+    pub timestamp: u32,
+    pub codec: u8,
+}
+
+pub fn PrecompressedRegionEntry.new(
+    pos: xb_math.ChunkPos,
+    move payload: Vec<u8>,
+    timestamp: u32,
+    codec: u8,
+) -> PrecompressedRegionEntry {
+    PrecompressedRegionEntry { pos, payload, timestamp, codec }
+}
+
+/// Raw decompressed chunk bytes and metadata loaded from a region or `.mcc` file.
+pub struct RegionChunkBytes {
+    pub raw_nbt: Vec<u8>,
+    pub codec: u8,
+    pub timestamp: u32,
+    pub external: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Coordinate & path helpers
+// ---------------------------------------------------------------------------
+
+/// Floor-divides a chunk coordinate by 32 (`rx = cx >> 5`, `rz = cz >> 5`).
+pub fn region_coord(chunk_coord: i32) -> i32 {
+    if chunk_coord >= 0 {
+        chunk_coord / 32
+    } else {
+        -(((-chunk_coord - 1) / 32) + 1)
+    }
+}
+
+/// Returns `(rx, rz)` region coordinates for `pos`.
+pub fn region_coords(pos: xb_math.ChunkPos) -> (i32, i32) {
+    (region_coord(pos.x), region_coord(pos.z))
+}
+
+/// Returns region-local slot coordinates `(lx, lz)` in `0..32`.
+pub fn local_slot_coords(pos: xb_math.ChunkPos) -> (u64, u64) {
+    let lx = (pos.x & 31).to_u64()
+    let lz = (pos.z & 31).to_u64()
+    (lx, lz)
+}
+
+/// Returns header slot index `lx + lz * 32` in `0..1024`.
+pub fn local_slot_index(pos: xb_math.ChunkPos) -> u64 {
+    let (lx, lz) = local_slot_coords(pos)
+    lx + (lz * 32)
+}
+
+/// Formats `r.<rx>.<rz>.mca`.
+pub fn region_filename(rx: i32, rz: i32) -> str {
+    "r.$rx.$rz.mca"
+}
+
+/// Formats `c.<cx>.<cz>.mcc` (external oversized chunk file).
+pub fn external_chunk_filename(pos: xb_math.ChunkPos) -> str {
+    "c.${pos.x}.${pos.z}.mcc"
+}
+
+/// Joins `dir` and `r.<rx>.<rz>.mca`.
+pub fn region_file_path(dir: str, rx: i32, rz: i32) -> str {
+    std.path.join(dir, region_filename(rx, rz))
+}
+
+/// Joins `dir` and `c.<cx>.<cz>.mcc`.
+pub fn external_chunk_path(dir: str, pos: xb_math.ChunkPos) -> str {
+    std.path.join(dir, external_chunk_filename(pos))
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem helpers (works identically on SystemFs and MemFs)
+// ---------------------------------------------------------------------------
+
+pub fn ensure_dir_all(path: str) needs { std.sys.Fs } fails { AnvilError } {
+    std.sys.Fs.make_dir_all(path) catch {
+        err => { fail .Io(std.text.show(err)) }
+    }
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } fails { AnvilError } {
+    std.sys.Fs.exists(path) catch {
+        err => { fail .Io(std.text.show(err)) }
+    }
+}
+
+pub fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { AnvilError } {
+    std.sys.Fs.read(path) catch {
+        err => { fail .Io(std.text.show(err)) }
+    }
+}
+
+pub fn remove_file_if_exists(path: str) needs { std.sys.Fs } fails { AnvilError } {
+    let exists = file_exists(path)?
+    if !exists {
+        return
+    }
+    std.sys.Fs.remove(path) catch {
+        err => { fail .Io(std.text.show(err)) }
+    }
+}
+
+/// Writes `data` to `path.tmp` and atomically renames `path.tmp` over `path`.
+pub fn atomic_write_file(path: str, move data: Vec<u8>) needs { std.sys.Fs } fails { AnvilError } {
+    let tmp = "$path.tmp"
+    std.sys.Fs.write(tmp, data) catch {
+        err => { fail .Io(std.text.show(err)) }
+    }
+    std.sys.Fs.rename(tmp, path) catch {
+        err => { fail .Io(std.text.show(err)) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian & big-endian integer helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn read_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24u32)
+        | (bytes[at + 1].to_u32() << 16u32)
+        | (bytes[at + 2].to_u32() << 8u32)
+        | bytes[at + 3].to_u32()
+}
+
+@inline
+priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8u32)
+        | (bytes[at + 2].to_u32() << 16u32)
+        | (bytes[at + 3].to_u32() << 24u32)
+}
+
+@inline
+priv fn read_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8u16)
+}
+
+@inline
+priv fn push_u32_be_vec(mut out: Vec<u8>, v: u32) {
+    out.push_u32_be(v)
+}
+
+@inline
+priv fn push_u32_le_vec(mut out: Vec<u8>, v: u32) {
+    out.push_u32_le(v)
+}
+
+@inline
+priv fn push_slice_vec(mut out: Vec<u8>, data: [u8]) {
+    if !data.is_empty() {
+        out.push_bytes(data)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn rotl32(x: u32, r: u32) -> u32 {
+    (x << r) | (x >> (32u32 - r))
+}
+
+// ---------------------------------------------------------------------------
+// XXHash32 (exact spec used by net.jpountz LZ4Block checksums)
+// ---------------------------------------------------------------------------
+
+/// Computes XXHash32 over `data` with `seed`.
+@overflow(wrap)
+pub fn xxhash32(data: [u8], seed: u32) -> u32 {
+    let n = data.len()
+    let pos: u64 = 0
+    let h: u32 = 0u32
+    if n >= 16 {
+        let v1 = seed + XXH_PRIME1 + XXH_PRIME2
+        let v2 = seed + XXH_PRIME2
+        let v3 = seed
+        let v4 = seed - XXH_PRIME1
+        while pos + 16 <= n {
+            v1 = rotl32(v1 + read_u32_le(data, pos) * XXH_PRIME2, 13u32) * XXH_PRIME1
+            v2 = rotl32(v2 + read_u32_le(data, pos + 4) * XXH_PRIME2, 13u32) * XXH_PRIME1
+            v3 = rotl32(v3 + read_u32_le(data, pos + 8) * XXH_PRIME2, 13u32) * XXH_PRIME1
+            v4 = rotl32(v4 + read_u32_le(data, pos + 12) * XXH_PRIME2, 13u32) * XXH_PRIME1
+            pos += 16
+        }
+        h = rotl32(v1, 1u32) + rotl32(v2, 7u32) + rotl32(v3, 12u32) + rotl32(v4, 18u32)
+    } else {
+        h = seed + XXH_PRIME5
+    }
+    h = h + n.to_u32()
+    while pos + 4 <= n {
+        h = rotl32(h + read_u32_le(data, pos) * XXH_PRIME3, 17u32) * XXH_PRIME4
+        pos += 4
+    }
+    while pos < n {
+        h = rotl32(h + data[pos].to_u32() * XXH_PRIME5, 11u32) * XXH_PRIME1
+        pos += 1
+    }
+    h = h ^ (h >> 15u32)
+    h = h * XXH_PRIME2
+    h = h ^ (h >> 13u32)
+    h = h * XXH_PRIME3
+    h = h ^ (h >> 16u32)
+    h
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood LZ4 block codec + Java `LZ4Block` stream framing
+// ---------------------------------------------------------------------------
+
+const LZ4_HASH_BITS: u32 = 12u32
+const LZ4_HASH_SIZE: u64 = 4096
+const LZ4_MIN_MATCH: u64 = 4
+const LZ4_LAST_LITERALS: u64 = 5
+const LZ4_MAX_DISTANCE: u64 = 65535
+
+@inline
+@overflow(wrap)
+priv fn lz4_hash4(v: u32) -> u64 {
+    ((v * 2654435761u32) >> (32u32 - LZ4_HASH_BITS)).to_u64()
+}
+
+priv fn lz4_write_length(mut out: Vec<u8>, extra: u64) {
+    let rem = extra
+    while rem >= 255 {
+        out.push(255u8)
+        rem -= 255
+    }
+    out.push(rem.to_u8())
+}
+
+priv fn lz4_new_table() -> Vec<u32> {
+    let table: Vec<u32> = Vec.with_capacity(LZ4_HASH_SIZE)
+    for _ in 0..LZ4_HASH_SIZE {
+        table.push(0u32)
+    }
+    table
+}
+
+priv fn lz4_compress_block_with_table(input: [u8], mut table: Vec<u32>) -> Vec<u8> {
+    let n = input.len()
+    let out: Vec<u8> = Vec.with_capacity(n + (n / 255) + 16)
+    if n < 13 {
+        if n > 0 {
+            let token: u8 = if n >= 15 { 0xF0u8 } else { (n.to_u8()) << 4u8 }
+            out.push(token)
+            if n >= 15 {
+                lz4_write_length(mut out, n - 15)
+            }
+            push_slice_vec(mut out, input)
+        }
+        return out
+    }
+
+    for i in 0..LZ4_HASH_SIZE {
+        table[i] = 0u32
+    }
+    let anchor: u64 = 0
+    let pos: u64 = 0
+    let match_limit = n - LZ4_LAST_LITERALS
+    let mf_limit = if n > 12 { n - 12 } else { 0 }
+
+    while pos < mf_limit {
+        let cur_val = read_u32_le(input, pos)
+        let h = lz4_hash4(cur_val)
+        let candidate_plus1 = table[h]
+        table[h] = (pos + 1).to_u32()
+
+        let found_match = false
+        let cand: u64 = 0
+        if candidate_plus1 > 0u32 {
+            cand = (candidate_plus1 - 1u32).to_u64()
+            if cand < pos && (pos - cand) <= LZ4_MAX_DISTANCE && read_u32_le(input, cand) == cur_val {
+                found_match = true
+            }
+        }
+        if !found_match {
+            pos += 1
+            continue
+        }
+
+        // Extend match forward (word-at-a-time, byte tail preserves exact length).
+        let mlen: u64 = LZ4_MIN_MATCH
+        while pos + mlen + 4 <= match_limit && read_u32_le(input, cand + mlen) == read_u32_le(input, pos + mlen) {
+            mlen += 4
+        }
+        while pos + mlen < match_limit && input[cand + mlen] == input[pos + mlen] {
+            mlen += 1
+        }
+
+        let lit_len = pos - anchor
+        let mlen_minus4 = mlen - 4
+        let lit_nib: u8 = if lit_len >= 15 { 15u8 } else { lit_len.to_u8() }
+        let mat_nib: u8 = if mlen_minus4 >= 15 { 15u8 } else { mlen_minus4.to_u8() }
+        out.push((lit_nib << 4u8) | mat_nib)
+        if lit_len >= 15 {
+            lz4_write_length(mut out, lit_len - 15)
+        }
+        if lit_len > 0 {
+            out.push_bytes(input[anchor..anchor + lit_len])
+        }
+
+        let offset = (pos - cand).to_u16()
+        out.push((offset & 0xFFu16).to_u8())
+        out.push(((offset >> 8u16) & 0xFFu16).to_u8())
+
+        if mlen_minus4 >= 15 {
+            lz4_write_length(mut out, mlen_minus4 - 15)
+        }
+
+        pos += mlen
+        anchor = pos
+    }
+
+    // Emit final literals sequence.
+    let rem_lit = n - anchor
+    let rem_nib: u8 = if rem_lit >= 15 { 15u8 } else { rem_lit.to_u8() }
+    out.push(rem_nib << 4u8)
+    if rem_lit >= 15 {
+        lz4_write_length(mut out, rem_lit - 15)
+    }
+    if rem_lit > 0 {
+        out.push_bytes(input[anchor..anchor + rem_lit])
+    }
+    out
+}
+
+/// Compresses a single raw LZ4 block (without framing header).
+pub fn lz4_compress_block(input: [u8]) -> Vec<u8> {
+    if input.len() < 13 {
+        let table: Vec<u32> = Vec.new()
+        return lz4_compress_block_with_table(input, mut table)
+    }
+    let table = lz4_new_table()
+    lz4_compress_block_with_table(input, mut table)
+}
+
+/// Decompresses a single raw LZ4 block into `expected_len` bytes.
+pub fn lz4_decompress_block(input: [u8], expected_len: u64) -> Vec<u8> fails { AnvilError } {
+    let out: Vec<u8> = Vec.with_capacity(expected_len)
+    let ip: u64 = 0
+    let ilen = input.len()
+
+    while ip < ilen {
+        let token = input[ip]
+        ip += 1
+
+        let lit_len = (token >> 4u8).to_u64()
+        if lit_len == 15 {
+            loop {
+                if ip >= ilen {
+                    fail .DecompressError("lz4 truncated literal length")
+                }
+                let b = input[ip]
+                ip += 1
+                lit_len += b.to_u64()
+                if b != 255u8 {
+                    break
+                }
+            }
+        }
+        if ip + lit_len > ilen {
+            fail .DecompressError("lz4 truncated literals")
+        }
+        if out.len() + lit_len > expected_len {
+            fail .DecompressError("lz4 literal overflow")
+        }
+        if lit_len > 0 {
+            out.push_bytes(input[ip..ip + lit_len])
+        }
+        ip += lit_len
+
+        if ip >= ilen {
+            break
+        }
+        if ip + 2 > ilen {
+            fail .DecompressError("lz4 truncated match offset")
+        }
+        let offset = read_u16_le(input, ip).to_u64()
+        ip += 2
+        if offset == 0 || offset > out.len() {
+            fail .DecompressError("lz4 invalid match offset")
+        }
+
+        let match_len = (token & 0x0Fu8).to_u64() + 4
+        if (token & 0x0Fu8) == 15u8 {
+            loop {
+                if ip >= ilen {
+                    fail .DecompressError("lz4 truncated match length")
+                }
+                let b = input[ip]
+                ip += 1
+                match_len += b.to_u64()
+                if b != 255u8 {
+                    break
+                }
+            }
+        }
+        if out.len() + match_len > expected_len {
+            fail .DecompressError("lz4 match overflow")
+        }
+        let start = out.len() - offset
+        for i in 0..match_len {
+            let b = out[start + i]
+            out.push(b)
+        }
+    }
+
+    if out.len() != expected_len {
+        fail .DecompressError("lz4 output size mismatch")
+    }
+    out
+}
+
+priv fn push_lz4_magic(mut out: Vec<u8>) {
+    let magic: [u8; 8] = [
+        LZ4_MAGIC_0,
+        LZ4_MAGIC_1,
+        LZ4_MAGIC_2,
+        LZ4_MAGIC_3,
+        LZ4_MAGIC_4,
+        LZ4_MAGIC_5,
+        LZ4_MAGIC_6,
+        LZ4_MAGIC_7,
+    ]
+    out.push_bytes(magic)
+}
+
+priv fn has_lz4_magic(data: [u8], at: u64) -> bool {
+    if at + 8 > data.len() {
+        return false
+    }
+    data[at] == LZ4_MAGIC_0
+        && data[at + 1] == LZ4_MAGIC_1
+        && data[at + 2] == LZ4_MAGIC_2
+        && data[at + 3] == LZ4_MAGIC_3
+        && data[at + 4] == LZ4_MAGIC_4
+        && data[at + 5] == LZ4_MAGIC_5
+        && data[at + 6] == LZ4_MAGIC_6
+        && data[at + 7] == LZ4_MAGIC_7
+}
+
+/// Encodes `input` in Java `LZ4Block` format (MC Anvil codec 4).
+pub fn encode_lz4_stream(input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(input.len() + 64)
+    let table = lz4_new_table()
+    let pos: u64 = 0
+    while pos < input.len() {
+        let end = if pos + LZ4_BLOCK_SIZE < input.len() { pos + LZ4_BLOCK_SIZE } else { input.len() }
+        let chunk = input[pos..end]
+        let uncomp_len = chunk.len()
+        let checksum = xxhash32(chunk, LZ4_DEFAULT_SEED) & LZ4_CHECKSUM_MASK
+        let comp = lz4_compress_block_with_table(chunk, mut table)
+        push_lz4_magic(mut out)
+        if comp.len() < uncomp_len {
+            out.push(LZ4_METHOD_LZ4 | LZ4_BLOCK_LEVEL_64K)
+            push_u32_le_vec(mut out, comp.len().to_u32())
+            push_u32_le_vec(mut out, uncomp_len.to_u32())
+            push_u32_le_vec(mut out, checksum)
+            push_slice_vec(mut out, comp.view_of())
+        } else {
+            out.push(LZ4_METHOD_RAW | LZ4_BLOCK_LEVEL_64K)
+            push_u32_le_vec(mut out, uncomp_len.to_u32())
+            push_u32_le_vec(mut out, uncomp_len.to_u32())
+            push_u32_le_vec(mut out, checksum)
+            push_slice_vec(mut out, chunk)
+        }
+        pos = end
+    }
+    // Emit 21-byte EOF block matching net.jpountz LZ4BlockOutputStream.finish().
+    push_lz4_magic(mut out)
+    out.push(LZ4_METHOD_RAW | LZ4_BLOCK_LEVEL_64K)
+    push_u32_le_vec(mut out, 0u32)
+    push_u32_le_vec(mut out, 0u32)
+    push_u32_le_vec(mut out, 0u32)
+    out
+}
+
+/// Decodes a Java `LZ4Block` stream (MC Anvil codec 4), verifying XXHash32 checksums.
+pub fn decode_lz4_stream(input: [u8], max_out: u64) -> Vec<u8> fails { AnvilError } {
+    let out: Vec<u8> = Vec.new()
+    let pos: u64 = 0
+    while pos < input.len() {
+        if pos + LZ4_HEADER_BYTES > input.len() {
+            fail .DecompressError("lz4 truncated block header")
+        }
+        if !has_lz4_magic(input, pos) {
+            fail .DecompressError("lz4 bad magic header")
+        }
+        let token = input[pos + 8]
+        let method = token & 0xF0u8
+        let comp_len = read_u32_le(input, pos + 9).to_u64()
+        let orig_len = read_u32_le(input, pos + 13).to_u64()
+        let expected_hash = read_u32_le(input, pos + 17)
+        pos += LZ4_HEADER_BYTES
+
+        if comp_len == 0 && orig_len == 0 {
+            if expected_hash != 0u32 {
+                fail .DecompressError("lz4 nonzero eof checksum")
+            }
+            break
+        }
+        if pos + comp_len > input.len() {
+            fail .DecompressError("lz4 truncated block payload")
+        }
+        if orig_len > max_out || out.len() + orig_len > max_out {
+            fail .DecompressError("lz4 decompressed size limit exceeded")
+        }
+        let block_bytes = input[pos..pos + comp_len]
+        pos += comp_len
+        if method == LZ4_METHOD_RAW {
+            if comp_len != orig_len {
+                fail .DecompressError("lz4 raw block length mismatch")
+            }
+            let got_hash = xxhash32(block_bytes, LZ4_DEFAULT_SEED) & LZ4_CHECKSUM_MASK
+            if got_hash != expected_hash {
+                fail .DecompressError("lz4 raw checksum mismatch")
+            }
+            push_slice_vec(mut out, block_bytes)
+        } else if method == LZ4_METHOD_LZ4 {
+            let decoded = lz4_decompress_block(block_bytes, orig_len)?
+            let got_hash = xxhash32(decoded.view_of(), LZ4_DEFAULT_SEED) & LZ4_CHECKSUM_MASK
+            if got_hash != expected_hash {
+                fail .DecompressError("lz4 block checksum mismatch")
+            }
+            push_slice_vec(mut out, decoded.view_of())
+        } else {
+            fail .DecompressError("lz4 unknown compression method")
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Unified Anvil codec dispatch (1=GZip, 2=Zlib, 3=Raw, 4=LZ4)
+// ---------------------------------------------------------------------------
+
+priv fn compress_payload_plain(raw: [u8], codec: u8) -> Vec<u8> fails { AnvilError } {
+    if codec == CODEC_GZIP {
+        std.compress.gzip.compress(raw)
+    } else if codec == CODEC_NONE {
+        let out: Vec<u8> = Vec.with_capacity(raw.len())
+        push_slice_vec(mut out, raw)
+        out
+    } else if codec == CODEC_LZ4 {
+        encode_lz4_stream(raw)
+    } else {
+        fail .InvalidCodec(codec)
+    }
+}
+
+/// Compresses raw named NBT bytes using Anvil codec `1..=4`.
+pub fn compress_payload(raw: [u8], codec: u8, zlib_level: u8) -> Vec<u8> fails { AnvilError } {
+    if codec == CODEC_ZLIB {
+        let scratch = std.compress.deflate.CompressScratch.new()
+        compress_payload_with_scratch(raw, codec, zlib_level, mut scratch)?
+    } else {
+        compress_payload_plain(raw, codec)?
+    }
+}
+
+/// Compresses raw named NBT bytes with a caller-reused deflate scratch buffer.
+pub fn compress_payload_with_scratch(
+    raw: [u8],
+    codec: u8,
+    zlib_level: u8,
+    mut scratch: std.compress.deflate.CompressScratch,
+) -> Vec<u8> fails { AnvilError } {
+    if codec == CODEC_ZLIB {
+        let out: Vec<u8> = Vec.with_capacity(raw.len() + 64)
+        let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+            raw,
+            zlib_level,
+            mut scratch,
+            mut out,
+        )
+        out
+    } else {
+        compress_payload_plain(raw, codec)?
+    }
+}
+
+/// Compresses one raw NBT payload once into a region write entry ready for disk commit.
+pub fn prepare_region_write_entry(
+    pos: xb_math.ChunkPos,
+    raw_nbt: [u8],
+    timestamp: u32,
+    codec: u8,
+    options: RegionOptions,
+) -> PrecompressedRegionEntry fails { AnvilError } {
+    let resolved = if codec == 0u8 { options.default_codec } else { codec }
+    let payload = compress_payload(raw_nbt, resolved, options.zlib_level)?
+    PrecompressedRegionEntry { pos, payload, timestamp, codec: resolved }
+}
+
+/// Decompresses Anvil chunk payload bytes using base codec `1..=4`.
+pub fn decompress_payload(data: [u8], codec: u8, max_out: u64) -> Vec<u8> fails { AnvilError } {
+    if codec == CODEC_GZIP {
+        std.compress.gzip.decompress(data, max_out) catch {
+            err => { fail .DecompressError(std.text.show(err)) }
+        }
+    } else if codec == CODEC_ZLIB {
+        let opts = std.compress.deflate.Options {
+            max_out: max_out,
+            max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+            size_hint: 0u64,
+        }
+        std.compress.deflate.inflate_zlib(data, opts) catch {
+            err => { fail .DecompressError(std.text.show(err)) }
+        }
+    } else if codec == CODEC_NONE {
+        if data.len() > max_out {
+            fail .DecompressError("uncompressed chunk exceeds max_out")
+        }
+        let out: Vec<u8> = Vec.with_capacity(data.len())
+        push_slice_vec(mut out, data)
+        out
+    } else if codec == CODEC_LZ4 {
+        decode_lz4_stream(data, max_out)?
+    } else {
+        fail .InvalidCodec(codec)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Anvil `.mca` region file reader & atomic batch writer
+// ---------------------------------------------------------------------------
+
+priv struct RawSlotData {
+    present: bool,
+    timestamp: u32,
+    external: bool,
+    codec: u8,
+    // For inline chunks: compressed payload bytes. For external chunks: empty (file on disk).
+    payload: Vec<u8>,
+}
+
+priv fn empty_slot() -> RawSlotData {
+    RawSlotData {
+        present: false,
+        timestamp: 0u32,
+        external: false,
+        codec: CODEC_ZLIB,
+        payload: Vec.new(),
+    }
+}
+
+priv fn load_existing_slots(region_path: str) -> Vec<RawSlotData> needs { std.sys.Fs } fails { AnvilError } {
+    let slots: Vec<RawSlotData> = Vec.with_capacity(ENTRIES_PER_REGION)
+    for _ in 0..ENTRIES_PER_REGION {
+        slots.push(empty_slot())
+    }
+    let exists = file_exists(region_path)?
+    if !exists {
+        return slots
+    }
+    let file = read_file_bytes(region_path)?
+    if file.len() == 0 {
+        return slots
+    }
+    if file.len() < HEADER_BYTES {
+        fail .InvalidHeader("region file shorter than 8192 bytes")
+    }
+    let view_bytes = file.view_of()
+    for i in 0..ENTRIES_PER_REGION {
+        let loc = read_u32_be(view_bytes, i * 4)
+        let ts = read_u32_be(view_bytes, SECTOR_BYTES + i * 4)
+        if loc == 0u32 {
+            continue
+        }
+        let sector_offset = (loc >> 8u32).to_u64()
+        let sector_count = (loc & 0xFFu32).to_u64()
+        if sector_offset < 2 || sector_count == 0 {
+            fail .CorruptChunk("corrupt region header slot $i (offset=$sector_offset, sectors=$sector_count)")
+        }
+        let byte_offset = sector_offset * SECTOR_BYTES
+        if byte_offset + 5 > view_bytes.len() {
+            fail .CorruptChunk("region slot $i points past end of file")
+        }
+        let raw_len = read_u32_be(view_bytes, byte_offset).cast_signed()
+        if raw_len <= 0 {
+            fail .CorruptChunk("region slot $i has non-positive payload length $raw_len")
+        }
+        let len_u64 = raw_len.to_u64()
+        let codec_byte = view_bytes[byte_offset + 4]
+        let is_ext = (codec_byte & CODEC_EXTERNAL_FLAG) != 0u8
+        let base_codec = codec_byte & 0x7Fu8
+        if is_ext {
+            slots[i] = RawSlotData {
+                present: true,
+                timestamp: ts,
+                external: true,
+                codec: base_codec,
+                payload: Vec.new(),
+            }
+        } else {
+            let payload_len = len_u64 - 1
+            let start = byte_offset + 5
+            if start + payload_len > view_bytes.len() {
+                fail .CorruptChunk("region slot $i payload truncated past EOF")
+            }
+            let payload: Vec<u8> = Vec.with_capacity(payload_len)
+            push_slice_vec(mut payload, view_bytes[start..start + payload_len])
+            slots[i] = RawSlotData {
+                present: true,
+                timestamp: ts,
+                external: false,
+                codec: base_codec,
+                payload,
+            }
+        }
+    }
+    slots
+}
+
+priv fn sectors_for_bytes(len: u64) -> u64 {
+    if len == 0 { 0 } else { (len + SECTOR_BYTES - 1) / SECTOR_BYTES }
+}
+
+/// Lists `(local_x, local_z)` for all populated chunk slots in `r.<rx>.<rz>.mca`.
+pub fn list_present_slots(dir: str, rx: i32, rz: i32) -> Vec<(u64, u64)> needs { std.sys.Fs } fails { AnvilError } {
+    let path = region_file_path(dir, rx, rz)
+    let out: Vec<(u64, u64)> = Vec.new()
+    if !file_exists(path)? {
+        return out
+    }
+    let file = read_file_bytes(path)?
+    if file.len() < HEADER_BYTES {
+        fail .InvalidHeader("region file shorter than 8192 bytes")
+    }
+    let bytes = file.view_of()
+    for lz in 0..32 {
+        for lx in 0..32 {
+            let idx = lx + lz * 32
+            let loc = read_u32_be(bytes, idx * 4)
+            if loc != 0u32 {
+                out.push((lx, lz))
+            }
+        }
+    }
+    out
+}
+
+/// Reads and decompresses a single chunk's raw named NBT bytes from `dir/r.<rx>.<rz>.mca`
+/// (or external `dir/c.<cx>.<cz>.mcc` when bit `0x80` is set).
+pub fn read_region_chunk_raw(dir: str, pos: xb_math.ChunkPos) -> Option<RegionChunkBytes> needs { std.sys.Fs } fails { AnvilError } {
+    let (rx, rz) = region_coords(pos)
+    let path = region_file_path(dir, rx, rz)
+    if !file_exists(path)? {
+        return .None
+    }
+    let file = read_file_bytes(path)?
+    if file.len() == 0 {
+        return .None
+    }
+    if file.len() < HEADER_BYTES {
+        fail .InvalidHeader("region file shorter than 8192 bytes")
+    }
+    let bytes = file.view_of()
+    let idx = local_slot_index(pos)
+    let loc = read_u32_be(bytes, idx * 4)
+    if loc == 0u32 {
+        return .None
+    }
+    let ts = read_u32_be(bytes, SECTOR_BYTES + idx * 4)
+    let sector_offset = (loc >> 8u32).to_u64()
+    let sector_count = (loc & 0xFFu32).to_u64()
+    if sector_offset < 2 || sector_count == 0 {
+        fail .CorruptChunk("invalid sector header for chunk (${pos.x}, ${pos.z})")
+    }
+    let byte_offset = sector_offset * SECTOR_BYTES
+    if byte_offset + 5 > bytes.len() {
+        fail .CorruptChunk("sector offset past EOF for chunk (${pos.x}, ${pos.z})")
+    }
+    let raw_len = read_u32_be(bytes, byte_offset).cast_signed()
+    if raw_len <= 0 {
+        fail .CorruptChunk("non-positive chunk payload length")
+    }
+    let codec_byte = bytes[byte_offset + 4]
+    let is_ext = (codec_byte & CODEC_EXTERNAL_FLAG) != 0u8
+    let base_codec = codec_byte & 0x7Fu8
+
+    if is_ext {
+        let ext_path = external_chunk_path(dir, pos)
+        if !file_exists(ext_path)? {
+            fail .CorruptChunk("missing external chunk file $ext_path")
+        }
+        let ext_data = read_file_bytes(ext_path)?
+        let raw = decompress_payload(ext_data.view_of(), base_codec, DEFAULT_MAX_DECOMPRESSED_BYTES)?
+        .Some(RegionChunkBytes {
+            raw_nbt: move raw,
+            codec: base_codec,
+            timestamp: ts,
+            external: true,
+        })
+    } else {
+        let payload_len = raw_len.to_u64() - 1
+        let start = byte_offset + 5
+        if start + payload_len > bytes.len() {
+            fail .CorruptChunk("chunk payload truncated past EOF")
+        }
+        let raw = decompress_payload(bytes[start..start + payload_len], base_codec, DEFAULT_MAX_DECOMPRESSED_BYTES)?
+        .Some(RegionChunkBytes {
+            raw_nbt: move raw,
+            codec: base_codec,
+            timestamp: ts,
+            external: false,
+        })
+    }
+}
+
+/// Reads and decodes a chunk's named NBT root compound from `dir/r.<rx>.<rz>.mca`.
+pub fn read_region_chunk_nbt(dir: str, pos: xb_math.ChunkPos) -> Option<xb_nbt.NamedNbt> needs { std.sys.Fs } fails { AnvilError } {
+    let .Some(chunk_bytes) = read_region_chunk_raw(dir, pos)? else { return .None }
+    let named = xb_nbt.decode_named(chunk_bytes.raw_nbt.view_of()) catch {
+        err => { fail .Nbt(err) }
+    }
+    .Some(move named)
+}
+
+/// Writes multiple raw chunks belonging to region `(rx, rz)` in ONE read-modify-write pass.
+pub fn write_region_batch(
+    dir: str,
+    rx: i32,
+    rz: i32,
+    entries: [RegionWriteEntry],
+    options: RegionOptions,
+) -> u64 needs { std.sys.Fs } fails { AnvilError } {
+    if entries.len() == 0 {
+        return 0
+    }
+    let prepared: Vec<PrecompressedRegionEntry> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let codec = if entries[i].codec == 0u8 { options.default_codec } else { entries[i].codec }
+        let payload = compress_payload(entries[i].raw_nbt.view_of(), codec, options.zlib_level)?
+        prepared.push(PrecompressedRegionEntry {
+            pos: entries[i].pos,
+            payload: move payload,
+            timestamp: entries[i].timestamp,
+            codec: codec,
+        })
+    }
+    write_region_batch_precompressed(dir, rx, rz, move prepared, options)?
+}
+
+/// Writes multiple precompressed chunks belonging to region `(rx, rz)` in ONE
+/// read-modify-write pass, preserving untouched sibling chunks, compacting freed sectors,
+/// handling `.mcc` external overflow files, and atomically swapping
+/// `r.<rx>.<rz>.mca.tmp` -> `r.<rx>.<rz>.mca`.
+pub fn write_region_batch_precompressed(
+    dir: str,
+    rx: i32,
+    rz: i32,
+    move entries: Vec<PrecompressedRegionEntry>,
+    options: RegionOptions,
+) -> u64 needs { std.sys.Fs } fails { AnvilError } {
+    if entries.len() == 0 {
+        return 0
+    }
+    let count = entries.len()
+    ensure_dir_all(dir)?
+    let region_path = region_file_path(dir, rx, rz)
+    let slots = load_existing_slots(region_path)?
+    let stale_ext_paths: Vec<str> = Vec.new()
+
+    let max_inline = if options.external_threshold_bytes < MAX_INLINE_PAYLOAD_BYTES {
+        options.external_threshold_bytes
+    } else {
+        MAX_INLINE_PAYLOAD_BYTES
+    }
+
+    for entry in move entries {
+        let pos = entry.pos
+        let ts = entry.timestamp
+        let (erx, erz) = region_coords(pos)
+        if erx != rx || erz != rz {
+            fail .InvalidSchema("chunk (${pos.x}, ${pos.z}) does not belong to region ($rx, $rz)")
+        }
+        let codec = if entry.codec == 0u8 { options.default_codec } else { entry.codec }
+        let idx = local_slot_index(pos)
+        let was_ext = slots[idx].external
+
+        if entry.payload.len() > max_inline {
+            let ext_path = external_chunk_path(dir, pos)
+            atomic_write_file(ext_path, move entry.payload)?
+            slots[idx] = RawSlotData {
+                present: true,
+                timestamp: ts,
+                external: true,
+                codec: codec,
+                payload: Vec.new(),
+            }
+        } else {
+            if was_ext {
+                stale_ext_paths.push(external_chunk_path(dir, pos))
+            }
+            slots[idx] = RawSlotData {
+                present: true,
+                timestamp: ts,
+                external: false,
+                codec: codec,
+                payload: move entry.payload,
+            }
+        }
+    }
+
+    // Compute exact compacted sector layout starting at sector 2.
+    let loc_table: Vec<u32> = Vec.with_capacity(ENTRIES_PER_REGION)
+    let ts_table: Vec<u32> = Vec.with_capacity(ENTRIES_PER_REGION)
+    let cur_sector: u64 = 2
+    for i in 0..ENTRIES_PER_REGION {
+        if !slots[i].present {
+            loc_table.push(0u32)
+            ts_table.push(0u32)
+            continue
+        }
+        let entry_bytes: u64 = if slots[i].external { 5 } else { 5 + slots[i].payload.len() }
+        let sec_count = sectors_for_bytes(entry_bytes)
+        if sec_count > MAX_INLINE_SECTORS {
+            fail .ChunkTooLarge(entry_bytes)
+        }
+        if cur_sector > 0xFFFFFF {
+            fail .ChunkTooLarge(cur_sector * SECTOR_BYTES)
+        }
+        loc_table.push((cur_sector.to_u32() << 8u32) | sec_count.to_u32())
+        ts_table.push(slots[i].timestamp)
+        cur_sector += sec_count
+    }
+
+    let total_bytes = cur_sector * SECTOR_BYTES
+    let out: Vec<u8> = Vec.with_capacity(total_bytes)
+    for i in 0..ENTRIES_PER_REGION {
+        push_u32_be_vec(mut out, loc_table[i])
+    }
+    for i in 0..ENTRIES_PER_REGION {
+        push_u32_be_vec(mut out, ts_table[i])
+    }
+    for i in 0..ENTRIES_PER_REGION {
+        if !slots[i].present {
+            continue
+        }
+        if slots[i].external {
+            push_u32_be_vec(mut out, 1u32)
+            out.push(slots[i].codec | CODEC_EXTERNAL_FLAG)
+            let pad = SECTOR_BYTES - 5
+            for _ in 0..pad {
+                out.push(0u8)
+            }
+        } else {
+            let plen = slots[i].payload.len()
+            let total_entry = 5 + plen
+            let sec_count = sectors_for_bytes(total_entry)
+            push_u32_be_vec(mut out, (plen + 1).to_u32())
+            out.push(slots[i].codec)
+            push_slice_vec(mut out, slots[i].payload.view_of())
+            let pad = sec_count * SECTOR_BYTES - total_entry
+            for _ in 0..pad {
+                out.push(0u8)
+            }
+        }
+    }
+
+    atomic_write_file(region_path, move out)?
+
+    // Remove obsolete external .mcc files only after the new .mca is safely committed.
+    for i in 0..stale_ext_paths.len() {
+        remove_file_if_exists(stale_ext_paths[i])?
+    }
+
+    count
+}
+
+/// Convenience wrapper for `write_region_batch` using `RegionOptions.default()`.
+pub fn write_region_batch_default(
+    dir: str,
+    rx: i32,
+    rz: i32,
+    entries: [RegionWriteEntry],
+) -> u64 needs { std.sys.Fs } fails { AnvilError } {
+    write_region_batch(dir, rx, rz, entries, RegionOptions.default())?
+}
+
+/// Convenience helper encoding and writing a single named NBT compound to its region file.
+pub fn write_region_chunk_nbt(
+    dir: str,
+    pos: xb_math.ChunkPos,
+    root_name: str,
+    root: xb_nbt.NbtCompound,
+    timestamp: u32,
+    codec: u8,
+) needs { std.sys.Fs } fails { AnvilError } {
+    let raw = std.bytes.Bytes.new()
+    xb_nbt.encode_named(root_name, root, mut raw) catch {
+        err => { fail .Nbt(err) }
+    }
+    let entry = RegionWriteEntry.new(pos, std.bytes.Bytes.into_vec(move raw), timestamp, codec)
+    let list: Vec<RegionWriteEntry> = Vec.with_capacity(1)
+    list.push(move entry)
+    let (rx, rz) = region_coords(pos)
+    let _ = write_region_batch_default(dir, rx, rz, list.view_of())?
+}

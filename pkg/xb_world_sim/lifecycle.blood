@@ -1,0 +1,540 @@
+/// Chunk ticket and persistence/unload lifecycle state machine.
+/// Prevents silent dirty-chunk loss on re-dirty-during-flush and failed disk I/O.
+namespace xb_world_sim
+
+/// Exact persistence and unload phase of a single chunk column.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ChunkLifecyclePhase {
+    Unloaded
+    LoadedClean
+    LoadedDirty
+    FlushingClean
+    FlushingRedirtied
+}
+
+/// Reason a chunk is pinned in memory.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TicketKind {
+    PlayerView
+    Spawn
+    Forced
+    Temp
+}
+
+@derive(Copy)
+priv struct TempTicket {
+    expiry_tick: Option<u64>,
+    ttl_ticks: u64,
+}
+
+priv struct ChunkEntry {
+    pos: xb_math.ChunkPos,
+    phase: ChunkLifecyclePhase,
+    player_view_tickets: u64,
+    spawn_tickets: u64,
+    forced_tickets: u64,
+    temp_tickets: Vec<TempTicket>,
+    unticketed_since: Option<u64>,
+}
+
+priv fn entry_total_tickets(e: ChunkEntry) -> u64 {
+    e.player_view_tickets + e.spawn_tickets + e.forced_tickets + e.temp_tickets.len()
+}
+
+priv fn phase_is_loaded(p: ChunkLifecyclePhase) -> bool {
+    p != ChunkLifecyclePhase.Unloaded
+}
+
+priv fn phase_is_dirty(p: ChunkLifecyclePhase) -> bool {
+    p == ChunkLifecyclePhase.LoadedDirty || p == ChunkLifecyclePhase.FlushingRedirtied
+}
+
+priv fn phase_is_flushing(p: ChunkLifecyclePhase) -> bool {
+    p == ChunkLifecyclePhase.FlushingClean || p == ChunkLifecyclePhase.FlushingRedirtied
+}
+
+/// Tracks active chunk tickets and safe load/flush/unload transitions across all chunks.
+/// Maintains O(1) summary counters for loaded, dirty, flushing, and total tickets.
+pub struct ChunkTicketManager {
+    entries: Map<i64, ChunkEntry>,
+    temp_ticket_keys: Set<i64>,
+    unticketed_keys: Set<i64>,
+    loaded: u64,
+    dirty: u64,
+    flushing: u64,
+    tickets: u64,
+    last_tick: u64,
+    has_ticked: bool,
+}
+
+pub fn ChunkTicketManager.new() -> ChunkTicketManager {
+    ChunkTicketManager {
+        entries: Map.new(),
+        temp_ticket_keys: Set.new(),
+        unticketed_keys: Set.new(),
+        loaded: 0,
+        dirty: 0,
+        flushing: 0,
+        tickets: 0,
+        last_tick: 0,
+        has_ticked: false,
+    }
+}
+
+priv fn ChunkTicketManager.set_phase(
+    mut mgr: ChunkTicketManager,
+    old_phase: ChunkLifecyclePhase,
+    new_phase: ChunkLifecyclePhase,
+) {
+    if old_phase == new_phase {
+        return
+    }
+    if phase_is_loaded(old_phase) && !phase_is_loaded(new_phase) {
+        mgr.loaded -= 1
+    } else if !phase_is_loaded(old_phase) && phase_is_loaded(new_phase) {
+        mgr.loaded += 1
+    }
+    if phase_is_dirty(old_phase) && !phase_is_dirty(new_phase) {
+        mgr.dirty -= 1
+    } else if !phase_is_dirty(old_phase) && phase_is_dirty(new_phase) {
+        mgr.dirty += 1
+    }
+    if phase_is_flushing(old_phase) && !phase_is_flushing(new_phase) {
+        mgr.flushing -= 1
+    } else if !phase_is_flushing(old_phase) && phase_is_flushing(new_phase) {
+        mgr.flushing += 1
+    }
+}
+
+priv fn add_kind_to_entry(
+    mut e: ChunkEntry,
+    kind: TicketKind,
+    ttl_ticks: Option<u64>,
+    has_ticked: bool,
+    last_tick: u64,
+) {
+    match kind {
+        .PlayerView => {
+            e.player_view_tickets += 1
+        },
+        .Spawn => {
+            e.spawn_tickets += 1
+        },
+        .Forced => {
+            e.forced_tickets += 1
+        },
+        .Temp => {
+            let ttl = ttl_ticks ?? 0
+            let expiry: Option<u64> = if has_ticked {
+                .Some(last_tick + ttl)
+            } else {
+                .None
+            }
+            e.temp_tickets.push(TempTicket { expiry_tick: expiry, ttl_ticks: ttl })
+        },
+    }
+    if kind != TicketKind.Forced {
+        e.unticketed_since = .None
+    }
+}
+
+/// Adds a ticket of `kind` to `pos`.
+/// Returns `true` iff this call creates the initial load request for an unloaded chunk.
+pub fn ChunkTicketManager.add_ticket(
+    mut mgr: ChunkTicketManager,
+    pos: xb_math.ChunkPos,
+    kind: TicketKind,
+    ttl_ticks: Option<u64>,
+) -> bool {
+    let key = pos.pack_long()
+    if kind != TicketKind.Forced {
+        let _ = mgr.unticketed_keys.remove(key)
+    }
+    if kind == TicketKind.Temp {
+        let _ = mgr.temp_ticket_keys.insert(key)
+    }
+    if mgr.entries.remove(key) is .Some(entry) {
+        add_kind_to_entry(mut entry, kind, ttl_ticks, mgr.has_ticked, mgr.last_tick)
+        mgr.tickets += 1
+        mgr.entries.insert(key, move entry)
+        return false
+    }
+    let entry = ChunkEntry {
+        pos,
+        phase: .Unloaded,
+        player_view_tickets: 0,
+        spawn_tickets: 0,
+        forced_tickets: 0,
+        temp_tickets: Vec.new(),
+        unticketed_since: .None,
+    }
+    add_kind_to_entry(mut entry, kind, ttl_ticks, mgr.has_ticked, mgr.last_tick)
+    mgr.tickets += 1
+    mgr.entries.insert(key, move entry)
+    true
+}
+
+/// Removes one ticket of `kind` from `pos`.
+/// Returns `true` iff a matching ticket existed and was removed.
+/// If an `Unloaded` chunk drops to 0 tickets before loading finishes, its entry is cleared.
+pub fn ChunkTicketManager.remove_ticket(
+    mut mgr: ChunkTicketManager,
+    pos: xb_math.ChunkPos,
+    kind: TicketKind,
+) -> bool {
+    let key = pos.pack_long()
+    let .Some(entry) = mgr.entries.remove(key) else {
+        return false
+    }
+    let removed = match kind {
+        .PlayerView => {
+            if entry.player_view_tickets > 0 {
+                entry.player_view_tickets -= 1
+                true
+            } else {
+                false
+            }
+        },
+        .Spawn => {
+            if entry.spawn_tickets > 0 {
+                entry.spawn_tickets -= 1
+                true
+            } else {
+                false
+            }
+        },
+        .Forced => {
+            if entry.forced_tickets > 0 {
+                entry.forced_tickets -= 1
+                true
+            } else {
+                false
+            }
+        },
+        .Temp => {
+            try {
+                let _ = entry.temp_tickets.pop()?
+                true
+            } catch {
+                NotFound { .. } => false,
+            }
+        },
+    }
+    if removed {
+        mgr.tickets -= 1
+        if entry.temp_tickets.is_empty() {
+            let _ = mgr.temp_ticket_keys.remove(key)
+        }
+        if entry_total_tickets(entry) == 0 {
+            if entry.phase == ChunkLifecyclePhase.Unloaded {
+                let _ = mgr.unticketed_keys.remove(key)
+                return true
+            }
+            if kind != TicketKind.Forced || entry.unticketed_since.is_none() {
+                if mgr.has_ticked {
+                    entry.unticketed_since = .Some(mgr.last_tick)
+                } else if kind != TicketKind.Forced {
+                    entry.unticketed_since = .None
+                }
+            }
+            if entry.player_view_tickets == 0 {
+                let _ = mgr.unticketed_keys.insert(key)
+            }
+        } else if entry.player_view_tickets == 0 && entry.phase != ChunkLifecyclePhase.Unloaded {
+            if entry.unticketed_since.is_none() && mgr.has_ticked {
+                entry.unticketed_since = .Some(mgr.last_tick)
+            }
+            let _ = mgr.unticketed_keys.insert(key)
+        }
+    }
+    mgr.entries.insert(key, move entry)
+    removed
+}
+
+/// Records that disk loading or generation finished for `pos`.
+/// Preserves existing dirty/flushing states if the chunk is already loaded.
+pub fn ChunkTicketManager.mark_loaded(
+    mut mgr: ChunkTicketManager,
+    pos: xb_math.ChunkPos,
+    is_dirty: bool,
+) {
+    let key = pos.pack_long()
+    let target: ChunkLifecyclePhase = if is_dirty { .LoadedDirty } else { .LoadedClean }
+    if mgr.entries.remove(key) is .Some(entry) {
+        let old = entry.phase
+        if old == ChunkLifecyclePhase.Unloaded {
+            entry.phase = target
+            mgr.set_phase(old, target)
+            if entry.player_view_tickets == 0 && entry.unticketed_since.is_none() {
+                if entry_total_tickets(entry) == 0 && mgr.has_ticked {
+                    entry.unticketed_since = .Some(mgr.last_tick)
+                }
+                let _ = mgr.unticketed_keys.insert(key)
+            }
+        } else if is_dirty {
+            let next: ChunkLifecyclePhase = match old {
+                .LoadedClean => ChunkLifecyclePhase.LoadedDirty,
+                .FlushingClean => ChunkLifecyclePhase.FlushingRedirtied,
+                p => p,
+            }
+            entry.phase = next
+            mgr.set_phase(old, next)
+        }
+        mgr.entries.insert(key, move entry)
+        return
+    }
+    let unticketed: Option<u64> = if mgr.has_ticked { .Some(mgr.last_tick) } else { .None }
+    let entry = ChunkEntry {
+        pos,
+        phase: target,
+        player_view_tickets: 0,
+        spawn_tickets: 0,
+        forced_tickets: 0,
+        temp_tickets: Vec.new(),
+        unticketed_since: unticketed,
+    }
+    mgr.set_phase(.Unloaded, target)
+    let _ = mgr.unticketed_keys.insert(key)
+    mgr.entries.insert(key, move entry)
+}
+
+/// Marks a loaded chunk dirty.
+/// Transitions `LoadedClean -> LoadedDirty` and `FlushingClean -> FlushingRedirtied`
+/// so mutations occurring mid-flush are never lost when the in-flight flush completes.
+pub fn ChunkTicketManager.mark_dirty(mut mgr: ChunkTicketManager, pos: xb_math.ChunkPos) {
+    let key = pos.pack_long()
+    let .Some(entry) = mgr.entries.remove(key) else {
+        return
+    }
+    let old = entry.phase
+    let next: ChunkLifecyclePhase = match old {
+        .LoadedClean => ChunkLifecyclePhase.LoadedDirty,
+        .FlushingClean => ChunkLifecyclePhase.FlushingRedirtied,
+        p => p,
+    }
+    entry.phase = next
+    mgr.set_phase(old, next)
+    mgr.entries.insert(key, move entry)
+}
+
+/// Transitions `LoadedDirty -> FlushingClean` to begin an asynchronous disk flush.
+/// Returns `true` iff a flush was started.
+pub fn ChunkTicketManager.begin_flush(mut mgr: ChunkTicketManager, pos: xb_math.ChunkPos) -> bool {
+    let key = pos.pack_long()
+    let .Some(entry) = mgr.entries.remove(key) else {
+        return false
+    }
+    let started = entry.phase == ChunkLifecyclePhase.LoadedDirty
+    if started {
+        entry.phase = .FlushingClean
+        mgr.set_phase(.LoadedDirty, .FlushingClean)
+    }
+    mgr.entries.insert(key, move entry)
+    started
+}
+
+/// Completes an in-flight disk flush for `pos`.
+/// - When `ok == true`: `FlushingClean -> LoadedClean`, `FlushingRedirtied -> LoadedDirty`.
+/// - When `ok == false` (I/O error or crash): both flushing phases roll back to `LoadedDirty`.
+pub fn ChunkTicketManager.finish_flush(mut mgr: ChunkTicketManager, pos: xb_math.ChunkPos, ok: bool) {
+    let key = pos.pack_long()
+    let .Some(entry) = mgr.entries.remove(key) else {
+        return
+    }
+    let old = entry.phase
+    let next: ChunkLifecyclePhase = match old {
+        .FlushingClean => if ok { ChunkLifecyclePhase.LoadedClean } else { ChunkLifecyclePhase.LoadedDirty },
+        .FlushingRedirtied => ChunkLifecyclePhase.LoadedDirty,
+        p => p,
+    }
+    entry.phase = next
+    mgr.set_phase(old, next)
+    if next == ChunkLifecyclePhase.LoadedClean && entry.player_view_tickets == 0 && entry.unticketed_since.is_none() {
+        if mgr.has_ticked {
+            entry.unticketed_since = .Some(mgr.last_tick)
+            let _ = mgr.unticketed_keys.insert(key)
+        }
+    }
+    mgr.entries.insert(key, move entry)
+}
+
+/// Expires elapsed `Temp` tickets and partitions unticketed loaded chunks into:
+/// - `out_dirty_to_flush`: chunks in `LoadedDirty` with 0 active tickets.
+/// - `out_ready_to_unload`: chunks in `LoadedClean` with 0 active tickets past `grace_ticks`.
+/// Never emits chunks with active tickets, `FlushingClean`, `FlushingRedirtied`, or `LoadedDirty`
+/// into `out_ready_to_unload`.
+pub fn ChunkTicketManager.tick_unload_candidates(
+    mut mgr: ChunkTicketManager,
+    current_tick: u64,
+    grace_ticks: u64,
+    mut out_dirty_to_flush: Vec<xb_math.ChunkPos>,
+    mut out_ready_to_unload: Vec<xb_math.ChunkPos>,
+) {
+    mgr.last_tick = current_tick
+    mgr.has_ticked = true
+
+    // O(1), zero-allocation steady-state fast path when all loaded chunks hold non-temp tickets.
+    if mgr.temp_ticket_keys.is_empty() && mgr.unticketed_keys.is_empty() {
+        return
+    }
+
+    // 1. Expire elapsed Temp tickets only for chunks that actually hold Temp tickets.
+    if !mgr.temp_ticket_keys.is_empty() {
+        let tview = mgr.temp_ticket_keys.items_view()
+        let tkeys: Vec<i64> = Vec.with_capacity(tview.len())
+        for i in 0..tview.len() {
+            tkeys.push(tview[i])
+        }
+        for i in 0..tkeys.len() {
+            let key = tkeys[i]
+            let .Some(entry) = mgr.entries.remove(key) else {
+                let _ = mgr.temp_ticket_keys.remove(key)
+                continue
+            }
+            let had_tickets = entry_total_tickets(entry) > 0
+            let tcount = entry.temp_tickets.len()
+            if tcount > 0 {
+                let kept: Vec<TempTicket> = Vec.with_capacity(tcount)
+                for j in 0..tcount {
+                    let tt = entry.temp_tickets[j]
+                    let exp = match tt.expiry_tick {
+                        .Some(t) => t,
+                        .None => current_tick + tt.ttl_ticks,
+                    }
+                    if current_tick >= exp {
+                        mgr.tickets -= 1
+                    } else {
+                        kept.push(TempTicket { expiry_tick: .Some(exp), ttl_ticks: tt.ttl_ticks })
+                    }
+                }
+                entry.temp_tickets = move kept
+            }
+            if entry.temp_tickets.is_empty() {
+                let _ = mgr.temp_ticket_keys.remove(key)
+            }
+            if entry.phase == ChunkLifecyclePhase.Unloaded {
+                let _ = mgr.unticketed_keys.remove(key)
+                continue
+            }
+            if entry_total_tickets(entry) == 0 {
+                if had_tickets || entry.unticketed_since.is_none() {
+                    entry.unticketed_since = .Some(current_tick)
+                }
+                let _ = mgr.unticketed_keys.insert(key)
+            } else if entry.player_view_tickets == 0 {
+                if entry.unticketed_since.is_none() {
+                    entry.unticketed_since = .Some(current_tick)
+                }
+                let _ = mgr.unticketed_keys.insert(key)
+            }
+            mgr.entries.insert(key, move entry)
+        }
+    }
+
+    // 2. Inspect only unticketed loaded chunks for dirty-flush or grace-period unload.
+    if !mgr.unticketed_keys.is_empty() {
+        let uview = mgr.unticketed_keys.items_view()
+        let ukeys: Vec<i64> = Vec.with_capacity(uview.len())
+        for i in 0..uview.len() {
+            ukeys.push(uview[i])
+        }
+        for i in 0..ukeys.len() {
+            let key = ukeys[i]
+            let .Some(entry) = mgr.entries.remove(key) else {
+                let _ = mgr.unticketed_keys.remove(key)
+                continue
+            }
+            if entry.player_view_tickets > 0 {
+                let _ = mgr.unticketed_keys.remove(key)
+                mgr.entries.insert(key, move entry)
+                continue
+            }
+            if entry.phase == ChunkLifecyclePhase.Unloaded {
+                let _ = mgr.unticketed_keys.remove(key)
+                continue
+            }
+            if entry.unticketed_since.is_none() {
+                entry.unticketed_since = .Some(current_tick)
+            }
+            if entry_total_tickets(entry) == 0 {
+                match entry.phase {
+                    .LoadedDirty => {
+                        out_dirty_to_flush.push(entry.pos)
+                    },
+                    .LoadedClean => {
+                        let since = entry.unticketed_since ?? current_tick
+                        if current_tick >= since && (current_tick - since) >= grace_ticks {
+                            out_ready_to_unload.push(entry.pos)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            mgr.entries.insert(key, move entry)
+        }
+    }
+}
+
+/// Unloads `pos` iff it has 0 active tickets and its phase is `LoadedClean`.
+/// Returns `true` iff the chunk was unloaded.
+pub fn ChunkTicketManager.complete_unload(mut mgr: ChunkTicketManager, pos: xb_math.ChunkPos) -> bool {
+    let key = pos.pack_long()
+    let .Some(entry) = mgr.entries.get_view(key) else {
+        return false
+    }
+    if entry_total_tickets(entry) != 0 || entry.phase != ChunkLifecyclePhase.LoadedClean {
+        return false
+    }
+    let _ = mgr.entries.remove(key)
+    let _ = mgr.unticketed_keys.remove(key)
+    let _ = mgr.temp_ticket_keys.remove(key)
+    mgr.set_phase(.LoadedClean, .Unloaded)
+    true
+}
+
+/// Appends every chunk with unsaved mutations (`LoadedDirty` or `FlushingRedirtied`) to `out`.
+/// Intended for `save-all` and graceful shutdown.
+pub fn ChunkTicketManager.collect_all_dirty(mgr: ChunkTicketManager, mut out: Vec<xb_math.ChunkPos>) {
+    let keys = mgr.entries.keys_view()
+    for i in 0..keys.len() {
+        if mgr.entries.get_view(keys[i]) is .Some(entry) {
+            if phase_is_dirty(entry.phase) {
+                out.push(entry.pos)
+            }
+        }
+    }
+}
+
+/// Current lifecycle phase of `pos` (`.Unloaded` if absent).
+pub fn ChunkTicketManager.phase_of(mgr: ChunkTicketManager, pos: xb_math.ChunkPos) -> ChunkLifecyclePhase {
+    if mgr.entries.get_view(pos.pack_long()) is .Some(entry) {
+        entry.phase
+    } else {
+        .Unloaded
+    }
+}
+
+/// Total active tickets held on `pos`.
+pub fn ChunkTicketManager.ticket_count(mgr: ChunkTicketManager, pos: xb_math.ChunkPos) -> u64 {
+    if mgr.entries.get_view(pos.pack_long()) is .Some(entry) {
+        entry_total_tickets(entry)
+    } else {
+        0
+    }
+}
+
+pub fn ChunkTicketManager.loaded_count(mgr: ChunkTicketManager) -> u64 {
+    mgr.loaded
+}
+
+pub fn ChunkTicketManager.dirty_count(mgr: ChunkTicketManager) -> u64 {
+    mgr.dirty
+}
+
+pub fn ChunkTicketManager.total_tickets(mgr: ChunkTicketManager) -> u64 {
+    mgr.tickets
+}
+
+pub fn ChunkTicketManager.flushing_count(mgr: ChunkTicketManager) -> u64 {
+    mgr.flushing
+}

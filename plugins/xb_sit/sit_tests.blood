@@ -1,0 +1,456 @@
+/// Unit, zero-alloc, and VM-fuzz tests for `xb_sit`.
+namespace xb_sit
+
+priv fn dispatch_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    cmd: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, 1u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = actor_name.clone()
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = cmd.clone()
+    ctx.pos_x = x
+    ctx.pos_y = y
+    ctx.pos_z = z
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_cmd_op(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    cmd: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, 1u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = actor_name.clone()
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = cmd.clone()
+    ctx.pos_x = x
+    ctx.pos_y = y
+    ctx.pos_z = z
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_interact(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    block_name: str,
+    block_state_id: u32,
+    inv_snap: str,
+    int_arg: i64,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_INTERACT, tick, 1u64)
+    ctx.actor_id = actor_id
+    ctx.block_x = bx
+    ctx.block_y = by
+    ctx.block_z = bz
+    ctx.text_arg = block_name.clone()
+    ctx.block_state_id = block_state_id
+    ctx.actor_inventory_snap = inv_snap.clone()
+    ctx.int_arg = int_arg
+    handle_event(mut ctx)
+}
+
+test "abi_version and sentinel on_event handle match HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+    assert on_event(0u64) == xb_api.HOT_ABI_VERSION.cast_signed()
+}
+
+test "pose commands sit lay bellyflop crawl toggle on and off" {
+    let ctx = xb_api.HotPluginContext.new("xb_sit")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert is_enabled(ctx)
+    assert active_count(ctx) == 0i64
+
+    // /sit mounts POSE_SIT at centered block position, then toggles off
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", "/sit", 10.2, 64.0, -5.8) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert active_pose(ctx, 1u64) == POSE_SIT
+    assert active_count(ctx) == 1i64
+    assert ctx.actions[0] is .MountSeat { target, x, y, z, pose }
+        && target == 1u64 && x == 10.5 && y == 64.0 && z == -5.5 && pose == POSE_SIT
+
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, "Alice", "/sit", 10.2, 64.0, -5.8) == xb_api.HOT_RET_CANCEL
+    assert active_pose(ctx, 1u64) == POSE_NONE
+    assert active_count(ctx) == 0i64
+    assert ctx.actions[0] is .DismountSeat { target } && target == 1u64
+
+    // /lay -> /bellyflop -> /crawl -> /crawl off
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, "Alice", "/lay", 1.0, 64.0, 2.0) == xb_api.HOT_RET_CANCEL
+    assert active_pose(ctx, 1u64) == POSE_LAY
+    assert active_count(ctx) == 1i64
+    assert ctx.actions[0] is .MountSeat { pose, .. } && pose == POSE_LAY
+
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, "Alice", "/bellyflop", 3.0, 64.0, 4.0) == xb_api.HOT_RET_CANCEL
+    assert active_pose(ctx, 1u64) == POSE_BELLYFLOP
+    assert active_count(ctx) == 1i64
+    // Old block (1,64,2) must have been cleaned up
+    assert block_occupant_count(ctx, 1, 64, 2) == 0u64
+    assert block_occupant_count(ctx, 3, 64, 4) == 1u64
+    assert ctx.actions[0] is .MountSeat { pose, .. } && pose == POSE_BELLYFLOP
+
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, "Alice", "/crawl", 3.0, 64.0, 4.0) == xb_api.HOT_RET_CANCEL
+    assert active_pose(ctx, 1u64) == POSE_CRAWL
+    assert ctx.actions[0] is .MountSeat { pose, .. } && pose == POSE_CRAWL
+
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Alice", "crawl", 3.0, 64.0, 4.0) == xb_api.HOT_RET_CANCEL
+    assert active_pose(ctx, 1u64) == POSE_NONE
+    assert active_count(ctx) == 0i64
+    assert block_occupant_count(ctx, 3, 64, 4) == 0u64
+    assert ctx.actions[0] is .DismountSeat { target } && target == 1u64
+}
+
+test "right click sittable blocks vs stone and empty hand requirement" {
+    let ctx = xb_api.HotPluginContext.new("xb_sit")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert is_sittable_block("oak_stairs")
+    assert is_sittable_block("minecraft:oak_stairs[facing=north,half=bottom]")
+    assert is_sittable_block("stone_slab")
+    assert is_sittable_block("red_carpet")
+    assert !is_sittable_block("stone")
+    assert !is_sittable_block("air")
+    assert !is_sittable_block("oak_planks")
+
+    // Non-sittable block does not mount
+    assert dispatch_interact(mut ctx, 1u64, 1u64, 5, 64, 5, "stone", 1u32, "", 0i64) == xb_api.HOT_RET_ALLOW
+    assert !is_player_posed(ctx, 1u64)
+    assert ctx.actions.is_empty()
+
+    // Non-empty hand (explicit int_arg) does not mount
+    assert dispatch_interact(mut ctx, 2u64, 1u64, 5, 64, 5, "oak_stairs", 0u32, "", 1i64) == xb_api.HOT_RET_ALLOW
+    assert !is_player_posed(ctx, 1u64)
+
+    // Non-empty hand (inventory snapshot selected slot occupied) does not mount
+    assert dispatch_interact(mut ctx, 3u64, 1u64, 5, 64, 5, "oak_stairs", 0u32, "sel=0;0:minecraft:stone:4:0:0", 0i64) == xb_api.HOT_RET_ALLOW
+    assert !is_player_posed(ctx, 1u64)
+
+    // Empty selected slot while another slot has items DOES mount
+    assert dispatch_interact(mut ctx, 4u64, 1u64, 10, 64, 20, "oak_stairs", 0u32, "sel=1;0:minecraft:stone:4:0:0", 0i64) == xb_api.HOT_RET_CANCEL
+    assert active_pose(ctx, 1u64) == POSE_SIT
+    assert ctx.actions[0] is .MountSeat { target, x, y, z, pose }
+        && target == 1u64 && x == 10.5 && y == 64.5 && z == 20.5 && pose == POSE_SIT
+
+    // Slab offset (0.5)
+    assert dispatch_interact(mut ctx, 5u64, 2u64, 11, 64, 20, "minecraft:stone_slab", 0u32, "", 0i64) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .MountSeat { target, x, y, z, pose }
+        && target == 2u64 && x == 11.5 && y == 64.5 && z == 20.5 && pose == POSE_SIT
+
+    // Carpet offset (0.0625)
+    assert dispatch_interact(mut ctx, 6u64, 3u64, 12, 64, 20, "red_carpet", 0u32, "", 0i64) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .MountSeat { target, x, y, z, pose }
+        && target == 3u64 && x == 12.5 && y == 64.0625 && z == 20.5 && pose == POSE_SIT
+
+    // Fallback catalog state ID (oak_stairs = 81) works when text_arg is empty
+    assert dispatch_interact(mut ctx, 7u64, 4u64, 13, 64, 20, "", FALLBACK_OAK_STAIRS_STATE_ID, "", 0i64) == xb_api.HOT_RET_CANCEL
+    assert active_pose(ctx, 4u64) == POSE_SIT
+}
+
+test "breaking seat block dismounts only players on that block" {
+    let ctx = xb_api.HotPluginContext.new("xb_sit")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    assert dispatch_interact(mut ctx, 1u64, 1u64, 8, 64, 8, "oak_stairs", 0u32, "", 0i64) == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 2u64, 2u64, 8, 64, 8, "oak_stairs", 0u32, "", 0i64) == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 3u64, 3u64, 9, 64, 8, "oak_stairs", 0u32, "", 0i64) == xb_api.HOT_RET_CANCEL
+    assert active_count(ctx) == 3i64
+
+    // Breaking unrelated block leaves everyone seated
+    ctx.prepare_event(xb_api.HOT_EVENT_BLOCK_BREAK, 4u64, 3u64)
+    ctx.block_x = 0
+    ctx.block_y = 64
+    ctx.block_z = 0
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert active_count(ctx) == 3i64
+    assert ctx.actions.is_empty()
+
+    // Breaking (8,64,8) dismounts players 1 & 2, leaves player 3 seated
+    ctx.prepare_event(xb_api.HOT_EVENT_BLOCK_BREAK, 5u64, 3u64)
+    ctx.block_x = 8
+    ctx.block_y = 64
+    ctx.block_z = 8
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !is_player_posed(ctx, 1u64)
+    assert !is_player_posed(ctx, 2u64)
+    assert is_player_posed(ctx, 3u64)
+    assert active_count(ctx) == 1i64
+    assert ctx.actions.len() == 2u64
+    assert ctx.actions[0] is .DismountSeat { .. }
+    assert ctx.actions[1] is .DismountSeat { .. }
+}
+
+test "damage death and quit auto-dismount seated players" {
+    let ctx = xb_api.HotPluginContext.new("xb_sit")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    // Damage dismounts player 1
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", "/sit", 1.0, 64.0, 1.0) == xb_api.HOT_RET_CANCEL
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, 2u64, 1u64)
+    ctx.actor_id = 1u64
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !is_player_posed(ctx, 1u64)
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .DismountSeat { target } && target == 1u64
+
+    // Death dismounts player 2
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, "Bob", "/lay", 2.0, 64.0, 2.0) == xb_api.HOT_RET_CANCEL
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DEATH, 4u64, 1u64)
+    ctx.actor_id = 2u64
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !is_player_posed(ctx, 2u64)
+    assert ctx.actions[0] is .DismountSeat { target } && target == 2u64
+
+    // Quit dismounts player 3
+    assert dispatch_cmd(mut ctx, 5u64, 3u64, "Charlie", "/crawl", 3.0, 64.0, 3.0) == xb_api.HOT_RET_CANCEL
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, 6u64, 1u64)
+    ctx.actor_id = 3u64
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !is_player_posed(ctx, 3u64)
+    assert active_count(ctx) == 0i64
+    assert ctx.actions[0] is .DismountSeat { target } && target == 3u64
+
+    // Damage when not posed emits nothing
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, 7u64, 1u64)
+    ctx.actor_id = 3u64
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+}
+
+test "skin and nick commands blocked while posed and allowed when standing" {
+    let ctx = xb_api.HotPluginContext.new("xb_sit")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    // Allowed while standing
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", "/skin Alex", 0.0, 64.0, 0.0) == xb_api.HOT_RET_ALLOW
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, "Alice", "/nick Star", 0.0, 64.0, 0.0) == xb_api.HOT_RET_ALLOW
+
+    // Sit down -> blocked
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, "Alice", "/sit", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, "Alice", "/skin Alex", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert ctx.cancel_reason == "blocked_while_posed"
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, "Alice", "/nick CoolName", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_reason == "blocked_while_posed"
+
+    // Stand up -> allowed again
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Alice", "/sit", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, "Alice", "/skin Alex", 0.0, 64.0, 0.0) == xb_api.HOT_RET_ALLOW
+}
+
+test "gsit toggle playertoggle reload status and hot-reload persistence" {
+    let ctx = xb_api.HotPluginContext.new("xb_sit")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    // /gsit playertoggle disables click-sit only for player 1
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", "/gsit playertoggle", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert !is_player_click_sit_enabled(ctx, 1u64)
+    assert is_player_click_sit_enabled(ctx, 2u64)
+    assert dispatch_interact(mut ctx, 2u64, 1u64, 4, 64, 4, "oak_stairs", 0u32, "", 0i64) == xb_api.HOT_RET_ALLOW
+    assert dispatch_interact(mut ctx, 3u64, 2u64, 4, 64, 4, "oak_stairs", 0u32, "", 0i64) == xb_api.HOT_RET_CANCEL
+    assert is_player_posed(ctx, 2u64)
+
+    // /gsit toggle disables sitting globally (requires op level 2)
+    assert dispatch_cmd_op(mut ctx, 4u64, 1u64, "Alice", "/gsit toggle", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert !is_enabled(ctx)
+    assert dispatch_interact(mut ctx, 5u64, 3u64, 6, 64, 6, "oak_stairs", 0u32, "", 0i64) == xb_api.HOT_RET_ALLOW
+    assert !is_player_posed(ctx, 3u64)
+
+    // /gsit reload & HOT_EVENT_RELOAD preserve all toggles and active seats
+    assert dispatch_cmd_op(mut ctx, 6u64, 1u64, "Alice", "/gsit reload", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    ctx.reload_count = 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 7u64, 2u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !is_enabled(ctx)
+    assert !is_player_click_sit_enabled(ctx, 1u64)
+    assert is_player_posed(ctx, 2u64)
+    assert active_count(ctx) == 1i64
+    assert ctx.kv.get_view(KEY_VERSION) is .Some(v) && v == PLUGIN_VERSION
+
+    // /gsit status reports current state
+    assert dispatch_cmd(mut ctx, 8u64, 1u64, "Alice", "/gsit status", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .SendMessage { text, .. }
+        && text.contains("enabled=false") && text.contains("click_sit=false") && text.contains("active=1") && text.contains("reloads=1")
+
+    // Re-enable globally and verify /sit works again
+    assert dispatch_cmd_op(mut ctx, 9u64, 1u64, "Alice", "/gsit toggle", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert is_enabled(ctx)
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, "Alice", "/sit", 2.0, 64.0, 2.0) == xb_api.HOT_RET_CANCEL
+    assert is_player_posed(ctx, 1u64)
+    assert active_count(ctx) == 2i64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_tick_zero_alloc(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+test "irrelevant tick event allocates zero bytes" {
+    let ctx = xb_api.HotPluginContext.new("xb_sit")
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 1u64, 1u64)
+    assert run_tick_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+}
+
+priv fn run_sit_fuzz_ops(ops: [u8]) -> (i64, bool, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_sit")
+    let expected_posed: Vec<bool> = [false, false, false, false]
+    let expected_enabled = true
+
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    for idx in 0u64..ops.len() {
+        let step = idx + 1u64
+        let b = ops[idx].to_u64()
+        let op = b % 10u64
+        let p_idx = (b / 10u64) % 4u64
+        let pid = p_idx + 1u64
+        let bx = ((b / 40u64) % 3u64).to_i32()
+        let bz = 0
+
+        if op == 0u64 {
+            let _ = dispatch_cmd(mut ctx, step, pid, "P", "/sit", bx.to_f64(), 64.0, bz.to_f64())
+            if expected_enabled {
+                let is_now = is_player_posed(ctx, pid)
+                expected_posed[p_idx] = is_now
+            }
+        } else if op == 1u64 {
+            let _ = dispatch_cmd(mut ctx, step, pid, "P", "/lay", bx.to_f64(), 64.0, bz.to_f64())
+            if expected_enabled {
+                expected_posed[p_idx] = is_player_posed(ctx, pid)
+            }
+        } else if op == 2u64 {
+            let blk = if (b % 2u64) == 0u64 { "oak_stairs" } else { "stone" }
+            let ret = dispatch_interact(mut ctx, step, pid, bx, 64, bz, blk, 0u32, "", 0i64)
+            if blk == "oak_stairs" && expected_enabled && is_player_click_sit_enabled(ctx, pid) {
+                assert ret == xb_api.HOT_RET_CANCEL
+                expected_posed[p_idx] = true
+            }
+        } else if op == 3u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_BLOCK_BREAK, step, 4u64)
+            ctx.block_x = bx
+            ctx.block_y = 64
+            ctx.block_z = bz
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            for j in 0u64..4u64 {
+                expected_posed[j] = is_player_posed(ctx, j + 1u64)
+            }
+        } else if op == 4u64 || op == 5u64 || op == 6u64 {
+            let ev = if op == 4u64 {
+                xb_api.HOT_EVENT_PLAYER_DAMAGE
+            } else if op == 5u64 {
+                xb_api.HOT_EVENT_PLAYER_DEATH
+            } else {
+                xb_api.HOT_EVENT_PLAYER_QUIT
+            }
+            ctx.prepare_event(ev, step, 4u64)
+            ctx.actor_id = pid
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            assert !is_player_posed(ctx, pid)
+            expected_posed[p_idx] = false
+        } else if op == 7u64 {
+            let ret = dispatch_cmd(mut ctx, step, pid, "P", "/skin New", 0.0, 64.0, 0.0)
+            if expected_posed[p_idx] {
+                assert ret == xb_api.HOT_RET_CANCEL
+            } else {
+                assert ret == xb_api.HOT_RET_ALLOW
+            }
+        } else if op == 8u64 {
+            let _ = dispatch_cmd_op(mut ctx, step, pid, "P", "/gsit toggle", 0.0, 64.0, 0.0)
+            expected_enabled = !expected_enabled
+            assert is_enabled(ctx) == expected_enabled
+        } else {
+            let before_active = active_count(ctx)
+            ctx.reload_count += 1u64
+            ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, step, 4u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            assert active_count(ctx) == before_active
+            assert is_enabled(ctx) == expected_enabled
+        }
+
+        // Invariant: active_count always equals exact count of posed players
+        let actual: i64 = 0i64
+        for j in 0u64..4u64 {
+            let p_state = is_player_posed(ctx, j + 1u64)
+            assert p_state == expected_posed[j]
+            if p_state {
+                actual += 1i64
+            }
+        }
+        assert active_count(ctx) == actual
+    }
+
+    (active_count(ctx), is_enabled(ctx), ctx.events_handled)
+}
+
+test "fuzz sit plugin state dismount blacklist and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(64u64)
+    let r1 = run_sit_fuzz_ops(ops.view_of())
+    let r2 = run_sit_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}
+
+test "gsit toggle and reload require op level 2" {
+    let ctx = xb_api.HotPluginContext.new("xb_sit")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert is_enabled(ctx)
+
+    // Non-op toggle denied
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = xb_api.own_str("/gsit toggle")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert is_enabled(ctx)
+
+    // Non-op reload denied
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.actor_op_level = 1u8
+    ctx.text_arg = xb_api.own_str("/gsit reload")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert (ctx.counters.lookup(KEY_CFG_RELOADS) ?? 0i64) == 0i64
+
+    // Op level 2 toggle and reload succeed
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 3u64, 1u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = xb_api.own_str("Admin")
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = xb_api.own_str("/gsit toggle")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert !is_enabled(ctx)
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 4u64, 1u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = xb_api.own_str("Admin")
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = xb_api.own_str("/gsit reload")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert (ctx.counters.lookup(KEY_CFG_RELOADS) ?? 0i64) == 1i64
+}

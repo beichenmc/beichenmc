@@ -1,0 +1,312 @@
+/// Deterministic Stage 6 DST/integration tests for `xb_server`:
+/// 1. Falling sand drops in midair, broadcasts `PLAY_CB_BLOCK_UPDATE` (id 9), and lands on floor.
+/// 2. Water + lava interaction converts lava source into obsidian.
+/// 3. Redstone `s6_redstone_demo` (lever -> wire -> repeater -> wire -> lamp) propagates power.
+/// 4. `s6_be_demo` (chest -> hopper -> furnace) transfers items, smelts, exports to Anvil NBT,
+///    and survives clean chunk unload + re-import round-trip.
+/// 5. Idle `step_stage6_tick` performs zero heap allocations.
+namespace xb_server
+
+@budget(max_heap_allocs: 0)
+priv fn bench_idle_stage6_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+    step_stage6_tick(mut srv)
+}
+
+test "stage6_falling_sand_and_block_update_broadcast" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+
+        let (r0, _) = handle_rcon_command(mut srv, "s6_place 4 -60 0 air")
+        assert(r0.starts_with("s6_place x=4 y=-60 z=0"))
+        let (r1, _) = handle_rcon_command(mut srv, "s6_place 4 -56 0 sand")
+        assert(r1.starts_with("s6_place x=4 y=-56 z=0 block=minecraft:sand"))
+        assert(!srv.stage6.falling_blocks.is_empty())
+
+        // Drain earlier frames before stepping.
+        let _ = drain_s2c(hub, alice)
+
+        let (rstep, _) = handle_rcon_command(mut srv, "s6_step 30")
+        assert(rstep.starts_with("s6_step ticks=30"))
+        assert(srv.stage6.falling_blocks.is_empty())
+
+        stage6_flush_block_updates(mut srv)
+        let frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE) >= 1u64)
+
+        let (gtop, _) = handle_rcon_command(mut srv, "s6_get 4 -56 0")
+        assert(gtop.contains("block=minecraft:air"))
+        let (gbot, _) = handle_rcon_command(mut srv, "s6_get 4 -60 0")
+        assert(gbot.contains("block=minecraft:sand"))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage6_water_lava_obsidian" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let _ = join_offline_player(mut srv, hub, "Alice")
+
+        let _ = handle_rcon_command(mut srv, "s6_place 8 -60 0 lava")
+        let _ = handle_rcon_command(mut srv, "s6_place 9 -60 0 water")
+        let _ = handle_rcon_command(mut srv, "s6_step 20")
+
+        let (g_lava, _) = handle_rcon_command(mut srv, "s6_get 8 -60 0")
+        let (g_water, _) = handle_rcon_command(mut srv, "s6_get 9 -60 0")
+        let ok = g_lava.contains("obsidian") || g_lava.contains("cobblestone")
+            || g_water.contains("obsidian") || g_water.contains("cobblestone")
+        assert(ok)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage6_redstone_demo_and_power" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let (demo, _) = handle_rcon_command(mut srv, "s6_redstone_demo")
+        assert(demo.contains("ok=true"))
+        assert(demo.contains("powered=true"))
+
+        let (pwr, _) = handle_rcon_command(mut srv, "s6_redstone_power 4 -60 4")
+        assert(pwr.contains("powered=true"))
+        assert(!pwr.contains("power=0"))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage6_be_demo_and_anvil_nbt_roundtrip" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let (demo, _) = handle_rcon_command(mut srv, "s6_be_demo")
+        assert(demo.contains("ok=true"))
+        assert(!demo.contains("transferred=0 "))
+        assert(!demo.contains("smelt_progress=0"))
+
+        let cpos = xb_math.ChunkPos.new(0, 0)
+        let before_items = srv.stage6.block_entities.total_items()
+        assert(before_items > 0u64)
+
+        let exported = stage6_export_chunk_block_entities(srv, cpos, [])
+        assert(exported.len() == 3u64)
+
+        stage6_unload_chunk(mut srv, cpos)
+        assert(srv.stage6.block_entities.is_empty())
+
+        let unknown = stage6_import_chunk_block_entities(mut srv, .Overworld, cpos, exported.view_of())
+        assert(unknown.is_empty())
+        assert(srv.stage6.block_entities.len() == 3u64)
+        assert(srv.stage6.block_entities.total_items() == before_items)
+
+        let (info_c, _) = handle_rcon_command(mut srv, "s6_be_info 12 -58 0")
+        assert(info_c.contains("kind=minecraft:chest"))
+        let (info_h, _) = handle_rcon_command(mut srv, "s6_be_info 12 -59 0")
+        assert(info_h.contains("kind=minecraft:hopper"))
+        let (info_f, _) = handle_rcon_command(mut srv, "s6_be_info 12 -60 0")
+        assert(info_f.contains("kind=minecraft:furnace"))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage6_idle_tick_zero_alloc" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        // The first tick scans newly loaded chunks once; only later ticks are idle.
+        step_stage6_tick(mut srv)
+        bench_idle_stage6_tick(mut srv)
+        assert(srv.stage6.falling_blocks.is_empty() && srv.stage6.block_entities.is_empty())
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage6_hopper_cross_chunk_marks_both_chunks_dirty" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let c0 = xb_math.ChunkPos.new(0, 0)
+        let c1 = xb_math.ChunkPos.new(1, 0)
+        ensure_chunk_loaded(mut srv, c0)
+        ensure_chunk_loaded(mut srv, c1)
+
+        let hpos = xb_math.BlockPos.new(15, -60, 0)
+        let tpos = xb_math.BlockPos.new(16, -60, 0)
+        let h = xb_block_entities.HopperBe.new(5u8) // East: x=15 -> x=16
+        h.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_IRON_INGOT, 2u8, 64u8)
+        srv.stage6.block_entities.insert(hpos, xb_block_entities.BlockEntity.Hopper(move h))
+        srv.stage6.block_entities.insert(tpos, xb_block_entities.BlockEntity.Chest(xb_block_entities.ContainerBe.new()))
+        let _ = srv.tickets.begin_flush(c0)
+        srv.tickets.finish_flush(c0, true)
+        let _ = srv.tickets.begin_flush(c1)
+        srv.tickets.finish_flush(c1, true)
+        assert srv.tickets.phase_of(c0) == xb_world_sim.ChunkLifecyclePhase.LoadedClean
+        assert srv.tickets.phase_of(c1) == xb_world_sim.ChunkLifecyclePhase.LoadedClean
+
+        let _ = handle_rcon_command(mut srv, "s6_step 1")
+        assert srv.tickets.phase_of(c0) == xb_world_sim.ChunkLifecyclePhase.LoadedDirty
+        assert srv.tickets.phase_of(c1) == xb_world_sim.ChunkLifecyclePhase.LoadedDirty
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage6_rcon_bounds_readonly_and_be_overwrite_and_unload_purge" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+
+        // 1. Out-of-bounds X/Z and Y rejected on all 4 commands
+        let (r_px, _) = handle_rcon_command(mut srv, "s6_place 30000000 -60 0 stone")
+        assert r_px.contains("out of world bounds")
+        let (r_gx, _) = handle_rcon_command(mut srv, "s6_get 30000000 -60 0")
+        assert r_gx.contains("out of world bounds")
+        let (r_ry, _) = handle_rcon_command(mut srv, "s6_redstone_power 0 500 0")
+        assert r_ry.contains("out of world bounds")
+        let (r_bz, _) = handle_rcon_command(mut srv, "s6_be_info 0 -60 -30000000")
+        assert r_bz.contains("out of world bounds")
+
+        // 2. Read-only queries do NOT force-load unloaded chunks
+        let far_cpos = xb_math.ChunkPos.new(50, 50)
+        assert srv.world.get_chunk_view(far_cpos).is_none()
+        let (g_un, _) = handle_rcon_command(mut srv, "s6_get 800 -60 800")
+        assert g_un.contains("block=minecraft:air")
+        let (p_un, _) = handle_rcon_command(mut srv, "s6_redstone_power 800 -60 800")
+        assert p_un.contains("power=0 powered=false")
+        let (b_un, _) = handle_rcon_command(mut srv, "s6_be_info 800 -60 800")
+        assert b_un.contains("kind=none")
+        assert srv.world.get_chunk_view(far_cpos).is_none()
+
+        // 3. Overwriting a chest with air removes ghost BE and comparator override
+        let cpos = xb_math.BlockPos.new(6, -60, 6)
+        let chest = xb_block_entities.ContainerBe.new()
+        chest.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 64u8, 64u8)
+        srv.stage6.block_entities.insert(cpos, xb_block_entities.BlockEntity.Chest(move chest))
+        srv.stage6.redstone.comparator_overrides.insert(cpos.pack_long(), 15u8)
+        let _ = handle_rcon_command(mut srv, "s6_place 6 -60 6 air")
+        assert srv.stage6.block_entities.get_view(cpos).is_none()
+        assert srv.stage6.redstone.comparator_overrides.lookup(cpos.pack_long()).is_none()
+
+        // 4. Chunk unload purges falling_blocks, fluids, and redstone overrides
+        let c0 = xb_math.ChunkPos.new(0, 0)
+        srv.stage6.falling_blocks.push(xb_blocks.FallingBlockEntity {
+            pos_x: 4.5, pos_y: 10.0, pos_z: 4.5, vy: 0.0,
+            state_id: srv.stage6.blocks.ids.sand, start_y: 10.0,
+            fall_ticks: 0u32, hurt_entities: false, alive: true,
+        })
+        srv.stage6.fluids.schedule_tick(xb_math.BlockPos.new(4, -60, 4), xb_fluids.FluidKind.Water, 0u64)
+        srv.stage6.redstone.comparator_overrides.insert(xb_math.BlockPos.new(3, -60, 3).pack_long(), 12u8)
+        stage6_unload_chunk(mut srv, c0)
+        assert srv.stage6.falling_blocks.is_empty()
+        assert srv.stage6.fluids.pending_ticks() == 0u64
+        assert srv.stage6.redstone.comparator_overrides.lookup(xb_math.BlockPos.new(3, -60, 3).pack_long()).is_none()
+
+        // 5. Placing air beneath sand triggers falling block above
+        let _ = handle_rcon_command(mut srv, "s6_place 5 -59 5 stone")
+        let _ = handle_rcon_command(mut srv, "s6_place 5 -58 5 sand")
+        assert srv.stage6.falling_blocks.is_empty()
+        let _ = handle_rcon_command(mut srv, "s6_place 5 -59 5 air")
+        assert !srv.stage6.falling_blocks.is_empty()
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage6_stale_state_id_executes_click_and_resyncs_content" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let reg_json = """
+        {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:chest","id":1,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":true}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,0]]}
+        """
+        let reg_opt: Option<xb_data.BlockRegistry> = try {
+            .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(reg_json).view_of(), "mem:blocks.json")?)
+        } catch {
+            err => { let _ = err; .None },
+        }
+        assert reg_opt.is_some()
+        srv.block_registry = move reg_opt
+        let alice = join_offline_player(mut srv, hub, "Alice")
+
+        let cpos = xb_math.BlockPos.new(2, -60, 0)
+        ensure_chunk_loaded(mut srv, cpos.chunk_pos())
+        let _ = srv.world.set_block(cpos, 1u32)
+        let chest = xb_block_entities.ContainerBe.new()
+        chest.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 4u8, 64u8)
+        srv.stage6.block_entities.insert(cpos, xb_block_entities.BlockEntity.Chest(move chest))
+
+        let cid = 0
+        let stale_state = 0
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 2.5
+            s.y = -60.0
+            s.z = 2.5
+            let st = srv.world.get_block(cpos)
+            assert menu_open_chest_block(mut srv, mut s, "minecraft:chest", cpos, st)
+            cid = s.open_container_id
+            stale_state = s.inventory.state_id
+            srv.sessions.insert(alice.raw, move s)
+        }
+        assert cid > 0
+        let _ = drain_s2c(hub, alice)
+
+        // Click 1 with matching state_id picks up slot 0 using incremental ContainerSetSlot + SetCursorItem.
+        let cc1 = xb_proto.ContainerClick {
+            container_id: cid,
+            state_id: stale_state,
+            slot_num: 0i16,
+            button_num: 0i8,
+            container_input: 0,
+            changed_slots: [],
+            carried_item: .Empty,
+        }
+        assert handle_open_container_click(mut srv, alice.raw, cc1)
+        let f1 = drain_s2c(hub, alice)
+        let f1_slot = s5_count_pkt(f1.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT)
+        let f1_cur = s5_count_pkt(f1.view_of(), xb_proto.PLAY_CB_SET_CURSOR_ITEM)
+        let f1_cnt = s5_count_pkt(f1.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT)
+        assert f1_slot >= 1u64
+        assert f1_cur == 1u64
+        assert f1_cnt == 0u64
+
+        // Click 2 carries click 1's stale state_id: must STILL execute (place into slot 1)
+        // AND send a full ContainerSetContent resync instead of diff-only slot packets.
+        let cc2 = xb_proto.ContainerClick {
+            container_id: cid,
+            state_id: stale_state,
+            slot_num: 1i16,
+            button_num: 0i8,
+            container_input: 0,
+            changed_slots: [],
+            carried_item: .Empty,
+        }
+        assert handle_open_container_click(mut srv, alice.raw, cc2)
+        let f2 = drain_s2c(hub, alice)
+        assert s5_count_pkt(f2.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        assert s5_count_pkt(f2.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 0u64
+
+        let .Some(xb_block_entities.BlockEntity.Chest(cv)) = srv.stage6.block_entities.get_view(cpos) else {
+            assert false
+        }
+        assert xb_menu.is_empty(cv.slots[0])
+        assert cv.slots[1].item_id == xb_menu.FALLBACK_DIAMOND
+        assert cv.slots[1].count == 4u8
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,432 @@
+/// Player statistics: increments scoreboard objectives whose criterion tracks a stat.
+namespace xb_server
+
+/// One player's vanilla statistics counters and dirty wire set.
+pub struct PlayerStats {
+    pub values: Map<str, i32>,
+    pub dirty: Set<str>,
+}
+
+pub fn PlayerStats.new() -> PlayerStats {
+    PlayerStats { values: Map.new(), dirty: Set.new() }
+}
+
+/// Split a scoreboard-style criterion into `(category, namespaced entry)`.
+priv fn stats_parse_criterion(criterion: str) -> (str, str) {
+    let colon_opt: Option<u64> = try {
+        .Some(criterion.find(":")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let .Some(colon) = colon_opt else { return ("", "") }
+    let st = criterion[0..colon]
+    let cat = if st.starts_with("minecraft.") {
+        st[10..st.len()].clone()
+    } else if st.starts_with("minecraft:") {
+        st[10..st.len()].clone()
+    } else {
+        st.clone()
+    }
+    let raw_entry = criterion[(colon + 1u64)..criterion.len()]
+    let entry = if cat == "custom" && !raw_entry.contains(":") {
+        let dot_opt: Option<u64> = try { .Some(raw_entry.find(".")?) } catch { NotFound { .. } => .None }
+        if dot_opt is .Some(d) {
+            "${raw_entry[0..d]}:${raw_entry[(d + 1u64)..raw_entry.len()]}"
+        } else {
+            "minecraft:$raw_entry"
+        }
+    } else {
+        raw_entry.clone()
+    }
+    (cat, entry)
+}
+
+priv fn stats_cat_known(cat: str) -> bool {
+    cat == "mined" || cat == "crafted" || cat == "used" || cat == "broken"
+        || cat == "picked_up" || cat == "dropped" || cat == "killed" || cat == "killed_by"
+        || cat == "custom"
+}
+
+priv fn stats_scoreboard_add(mut srv: ServerState, holder: str, cat: str, entry: str, delta: i32) {
+    if srv.stage7.scoreboard.objectives.len() == 0u64 {
+        return
+    }
+    let want = xb_rules.canonical_criterion("minecraft.$cat:$entry")
+    let matched: Vec<str> = []
+    let keys = srv.stage7.scoreboard.objectives.keys_view()
+    for i in 0..keys.len() {
+        let nm = keys[i].clone()
+        if srv.stage7.scoreboard.objectives.get_view(nm.clone()) is .Some(obj) {
+            if obj.criterion == want {
+                matched.push(move nm)
+            }
+        }
+    }
+    for i in 0..matched.len() {
+        let _ = srv.stage7.scoreboard.add_score(matched[i].clone(), holder, delta)
+    }
+}
+
+priv fn stats_scoreboard_set(mut srv: ServerState, holder: str, cat: str, entry: str, value: i32) {
+    if srv.stage7.scoreboard.objectives.len() == 0u64 {
+        return
+    }
+    let want = xb_rules.canonical_criterion("minecraft.$cat:$entry")
+    let matched: Vec<str> = []
+    let keys = srv.stage7.scoreboard.objectives.keys_view()
+    for i in 0..keys.len() {
+        let nm = keys[i].clone()
+        if srv.stage7.scoreboard.objectives.get_view(nm.clone()) is .Some(obj) {
+            if obj.criterion == want {
+                matched.push(move nm)
+            }
+        }
+    }
+    for i in 0..matched.len() {
+        let _ = srv.stage7.scoreboard.set_score(matched[i].clone(), holder, value)
+    }
+}
+
+/// Adds `amount` to one criterion in the persistent statistics store and scoreboard.
+pub fn stats_award_raw(mut srv: ServerState, holder: str, criterion: str, amount: i32) {
+    if amount == 0 {
+        return
+    }
+    let (cat, entry) = stats_parse_criterion(criterion)
+    if cat.is_empty() || !stats_cat_known(cat) {
+        return
+    }
+    let key = "$cat:$entry"
+    let ps = match srv.stage7.player_stats.remove(holder.clone()) {
+        .Some(p) => move p,
+        .None => PlayerStats.new(),
+    }
+    let old = ps.values.lookup(key.clone()) ?? 0i32
+    let newv = if amount > 0 && old > 2147483647i32 - amount {
+        2147483647i32
+    } else {
+        old + amount
+    }
+    ps.values.insert(key.clone(), newv)
+    let _ = ps.dirty.insert(key)
+    srv.stage7.player_stats.insert(holder.clone(), move ps)
+    stats_scoreboard_add(mut srv, holder, cat, entry, amount)
+}
+
+/// Sets one criterion in the statistics store and scoreboard.
+pub fn stats_set_raw(mut srv: ServerState, holder: str, criterion: str, value: i32) {
+    let (cat, entry) = stats_parse_criterion(criterion)
+    if cat.is_empty() || !stats_cat_known(cat) {
+        return
+    }
+    let key = "$cat:$entry"
+    let ps = match srv.stage7.player_stats.remove(holder.clone()) {
+        .Some(p) => move p,
+        .None => PlayerStats.new(),
+    }
+    ps.values.insert(key.clone(), value)
+    let _ = ps.dirty.insert(key)
+    srv.stage7.player_stats.insert(holder.clone(), move ps)
+    stats_scoreboard_set(mut srv, holder, cat, entry, value)
+}
+
+/// Names of the objectives that track `criterion`. Empty, without allocating, when there are none.
+priv fn sb_objectives_with(srv: ServerState, criterion: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let keys = srv.stage7.scoreboard.objectives.keys_view()
+    for i in 0..keys.len() {
+        if srv.stage7.scoreboard.objectives.get_view(keys[i]) is .Some(obj) && obj.criterion == criterion {
+            found.push(keys[i].clone())
+        }
+    }
+    found
+}
+
+/// Writes `value` to every objective whose criterion equals `criterion`.
+pub fn sb_set_criteria(mut srv: ServerState, holder: str, criterion: str, value: i32) {
+    let names = sb_objectives_with(srv, criterion)
+    for i in 0..names.len() {
+        let _ = srv.stage7.scoreboard.set_score(names[i].clone(), holder, value)
+    }
+}
+
+/// Adds `delta` to every objective whose criterion equals `criterion`.
+pub fn sb_add_criteria(mut srv: ServerState, holder: str, criterion: str, delta: i32) {
+    let names = sb_objectives_with(srv, criterion)
+    for i in 0..names.len() {
+        let _ = srv.stage7.scoreboard.add_score(names[i].clone(), holder, delta)
+    }
+}
+
+/// Per-tick read-only objective criteria (`health`, `food`, `air`, `xp`,
+/// `level`, `armor`). Cheap no-op when no objective samples them.
+pub fn player_criteria_tick(mut srv: ServerState) {
+    let sampled = false
+    let rest_tracked = false
+    let okeys = srv.stage7.scoreboard.objectives.keys_view()
+    for i in 0..okeys.len() {
+        if srv.stage7.scoreboard.objectives.get_view(okeys[i]) is .Some(o) {
+            let c = o.criterion
+            if c == "health" || c == "food" || c == "air" || c == "xp"
+                || c == "level" || c == "armor"
+            {
+                sampled = true
+            }
+            if c == "minecraft.custom:minecraft.time_since_rest" {
+                sampled = true
+                rest_tracked = true
+            }
+        }
+    }
+    if !sampled {
+        return
+    }
+    let n = srv.play_conns.len()
+    for i in 0..n {
+        let cid = srv.play_conns.items_view()[i]
+        let .Some(s) = srv.sessions.remove(cid) else { continue }
+        let name = s.name.clone()
+        let health = (s.vitals.health + s.vitals.absorption).ceil().to_i32()
+        let food = s.vitals.food.food
+        let air = s.vitals.air_supply
+        let xp = s.xp_total
+        let level = s.xp_level
+        let armor_sum: f32 = 0.0f32
+        for ai in 0..4u64 {
+            let slot = xb_menu.SLOT_ARMOR_START + ai
+            if slot < s.inventory.slots.len() {
+                let st = s.inventory.slots[slot]
+                if !xb_menu.is_empty(st) {
+                    let nm = menu_item_name(srv, st.item_id)
+                    let (pts, _, _) = xb_combat.armor_stats_by_name(nm)
+                    armor_sum = armor_sum + pts
+                }
+            }
+        }
+        let armor = armor_sum.floor().to_i32()
+        let first = !s.criteria_recorded
+        let health_ch = first || s.criteria_health != (s.vitals.health + s.vitals.absorption)
+        let food_ch = first || s.criteria_food != food
+        let air_ch = first || s.criteria_air != air
+        let xp_ch = first || s.criteria_xp != xp
+        let level_ch = first || s.criteria_level != level
+        let armor_ch = first || s.criteria_armor != armor
+        let rest = s.time_since_rest
+        let rest_ch = first || s.criteria_rest != rest
+        s.criteria_recorded = true
+        s.criteria_rest = rest
+        s.criteria_health = s.vitals.health + s.vitals.absorption
+        s.criteria_food = food
+        s.criteria_air = air
+        s.criteria_xp = xp
+        s.criteria_level = level
+        s.criteria_armor = armor
+        srv.sessions.insert(cid, move s)
+        if health_ch { sb_set_criteria(mut srv, name.clone(), "health", health) }
+        if food_ch { sb_set_criteria(mut srv, name.clone(), "food", food) }
+        if air_ch { sb_set_criteria(mut srv, name.clone(), "air", air) }
+        if xp_ch { sb_set_criteria(mut srv, name.clone(), "xp", xp) }
+        if level_ch { sb_set_criteria(mut srv, name.clone(), "level", level) }
+        if armor_ch { sb_set_criteria(mut srv, name.clone(), "armor", armor) }
+        if rest_tracked && rest_ch {
+            sb_set_criteria(mut srv, name.clone(), "minecraft.custom:minecraft.time_since_rest", rest)
+        }
+    }
+}
+
+/// Increments every objective whose criterion equals `criterion` on `holder`.
+/// Returns immediately without allocating when no objective tracks the criterion.
+pub fn award_stat_holder(mut srv: ServerState, holder: str, criterion: str, amount: i32) {
+    if amount == 0 {
+        return
+    }
+    stats_award_raw(mut srv, holder, criterion, amount)
+}
+
+/// `ServerPlayer.awardStat` scoreboard half, resolving the holder from the live session.
+pub fn award_stat(mut srv: ServerState, conn_raw: u64, criterion: str, amount: i32) {
+    if amount == 0 {
+        return
+    }
+    let holder: str = if srv.sessions.get_view(conn_raw) is .Some(sv) {
+        sv.name.clone()
+    } else {
+        return
+    }
+    award_stat_holder(mut srv, holder, criterion, amount)
+}
+
+/// Convenience wrappers for the vanilla stat categories.
+pub fn award_item_used_holder(mut srv: ServerState, holder: str, item_name: str) {
+    award_stat_holder(mut srv, holder, "minecraft.used:$item_name", 1)
+}
+
+pub fn award_block_mined_holder(mut srv: ServerState, holder: str, block_name: str) {
+    award_stat_holder(mut srv, holder, "minecraft.mined:$block_name", 1)
+}
+
+pub fn award_item_crafted_holder(mut srv: ServerState, holder: str, item_name: str, count: i32) {
+    award_stat_holder(mut srv, holder, "minecraft.crafted:$item_name", count)
+}
+
+pub fn award_item_picked_up_holder(mut srv: ServerState, holder: str, item_name: str, count: i32) {
+    award_stat_holder(mut srv, holder, "minecraft.picked_up:$item_name", count)
+}
+
+pub fn award_item_dropped_holder(mut srv: ServerState, holder: str, item_name: str, count: i32) {
+    award_stat_holder(mut srv, holder, "minecraft.dropped:$item_name", count)
+}
+
+pub fn award_item_broken_holder(mut srv: ServerState, holder: str, item_name: str) {
+    award_stat_holder(mut srv, holder, "minecraft.broken:$item_name", 1)
+}
+
+priv fn custom_stat_criterion(stat_id: str) -> str {
+    if stat_id.starts_with("minecraft.custom:") {
+        return stat_id.clone()
+    }
+    if stat_id.starts_with("minecraft:") {
+        return "minecraft.custom:minecraft:${stat_id[10..stat_id.len()]}"
+    }
+    "minecraft.custom:minecraft:$stat_id"
+}
+
+pub fn stats_award_custom(mut srv: ServerState, holder: str, stat_id: str, amount: i32) {
+    let criterion = custom_stat_criterion(stat_id)
+    stats_award_raw(mut srv, holder, criterion, amount)
+}
+
+pub fn stats_set_custom(mut srv: ServerState, holder: str, stat_id: str, value: i32) {
+    let criterion = custom_stat_criterion(stat_id)
+    stats_set_raw(mut srv, holder, criterion, value)
+}
+
+pub fn award_custom_holder(mut srv: ServerState, holder: str, stat_id: str) {
+    stats_award_custom(mut srv, holder, stat_id, 1)
+}
+
+pub fn award_custom_holder_amount(mut srv: ServerState, holder: str, stat_id: str, amount: i32) {
+    stats_award_custom(mut srv, holder, stat_id, amount)
+}
+
+pub fn reset_custom_holder(mut srv: ServerState, holder: str, stat_id: str) {
+    stats_set_custom(mut srv, holder, stat_id, 0)
+}
+
+pub fn stats_get_custom(srv: ServerState, holder: str, stat_id: str) -> i32 {
+    let (cat, entry) = stats_parse_criterion(custom_stat_criterion(stat_id))
+    let key = "$cat:$entry"
+    if srv.stage7.player_stats.get_view(holder) is .Some(ps) {
+        return ps.values.lookup(key) ?? 0i32
+    }
+    0i32
+}
+
+pub fn stats_remove_player(mut srv: ServerState, holder: str) {
+    let _ = srv.stage7.player_stats.remove(holder)
+}
+
+pub fn stats_mark_all_dirty(mut srv: ServerState, holder: str) {
+    let ps = match srv.stage7.player_stats.remove(holder.clone()) {
+        .Some(p) => move p,
+        .None => return,
+    }
+    let keys = ps.values.keys_view()
+    for i in 0..keys.len() {
+        let _ = ps.dirty.insert(keys[i].clone())
+    }
+    srv.stage7.player_stats.insert(holder.clone(), move ps)
+}
+
+fn stats_category_protocol(cat: str) -> i32 {
+    if cat == "mined" { 0i32 }
+    else if cat == "crafted" { 1i32 }
+    else if cat == "used" { 2i32 }
+    else if cat == "broken" { 3i32 }
+    else if cat == "picked_up" { 4i32 }
+    else if cat == "dropped" { 5i32 }
+    else if cat == "killed" { 6i32 }
+    else if cat == "killed_by" { 7i32 }
+    else if cat == "custom" { 8i32 }
+    else { -1i32 }
+}
+
+fn stats_category_registry(cat: str) -> str {
+    if cat == "mined" { "minecraft:block" }
+    else if cat == "killed" || cat == "killed_by" { "minecraft:entity_type" }
+    else if cat == "custom" { "minecraft:custom_stat" }
+    else { "minecraft:item" }
+}
+
+/// Sends the changed statistics in vanilla's `AwardStats` packet (id 4).
+pub fn stats_send_request(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTransport } {
+    let holder: str = if srv.sessions.get_view(conn_raw) is .Some(sv) {
+        sv.name.clone()
+    } else {
+        return
+    }
+    let conn_id = match srv.sessions.get_view(conn_raw) {
+        .Some(sv) => sv.conn_id,
+        .None => return,
+    }
+    let entries: Vec<(i32, i32, i32)> = []
+    let ps_opt = srv.stage7.player_stats.remove(holder.clone())
+    if ps_opt is .Some(ps) {
+        let dirty_keys = ps.dirty.items_view()
+        for i in 0..dirty_keys.len() {
+            let k = dirty_keys[i]
+            let val = ps.values.lookup(k.clone()) ?? 0i32
+            let colon_opt: Option<u64> = try { .Some(k.find(":")?) } catch { NotFound { .. } => .None }
+            if colon_opt is .Some(colon) {
+                let cat = k[0..colon]
+                let entry = k[(colon + 1u64)..k.len()]
+                let stype = stats_category_protocol(cat)
+                if stype >= 0 && srv.stat_registries is .Some(reg) {
+                    let reg_name = stats_category_registry(cat)
+                    if reg.id(reg_name, entry) is .Some(eid) {
+                        entries.push((stype, eid.to_i32(), val))
+                    }
+                }
+            }
+        }
+        ps.dirty.clear()
+        srv.stage7.player_stats.insert(holder, move ps)
+    }
+    srv.writer.clear()
+    srv.writer.write_varint(entries.len().to_i32())
+    for i in 0..entries.len() {
+        let e = entries[i]
+        srv.writer.write_varint(e.0)
+        srv.writer.write_varint(e.1)
+        srv.writer.write_varint(e.2)
+    }
+    let _ = send_packet_from_writer(mut srv, conn_id, 4i32)
+}
+
+/// `Player.killedEntity` → `Stats.ENTITY_KILLED` (`minecraft.killed:<entity>`).
+pub fn award_entity_killed_holder(mut srv: ServerState, holder: str, entity_type: str) {
+    award_stat_holder(mut srv, holder.clone(), "minecraft.killed:$entity_type", 1)
+    sb_add_criteria(mut srv, holder.clone(), "totalKillCount", 1)
+    if entity_type == "minecraft:player" {
+        sb_add_criteria(mut srv, holder.clone(), "playerKillCount", 1)
+        stats_award_custom(mut srv, holder, "minecraft:player_kills", 1)
+    } else {
+        stats_award_custom(mut srv, holder, "minecraft:mob_kills", 1)
+    }
+}
+
+/// `ServerPlayer.die` → `Stats.ENTITY_KILLED_BY` (`minecraft.killed_by:<entity>`).
+pub fn award_entity_killed_by_holder(mut srv: ServerState, holder: str, entity_type: str, amount: i32) {
+    award_stat_holder(mut srv, holder, "minecraft.killed_by:$entity_type", amount)
+}
+
+/// Ticks the player has been asleep (`Player.sleepCounter`, capped at 100);
+/// 0 when awake. Golem spawning can use `>= 100` for a full night's sleep.
+pub fn player_slept_ticks(srv: ServerState, conn_raw: u64) -> i32 {
+    if srv.sessions.get_view(conn_raw) is .Some(s) {
+        if s.inventory.sleeping {
+            return s.inventory.sleep_timer
+        }
+    }
+    0
+}

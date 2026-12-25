@@ -1,0 +1,624 @@
+/// Unit tests, zero-alloc `@budget` guard, and VM-fuzzable invariants for `xb_survival`.
+namespace xb_survival
+
+priv const TEST_AIR: u32 = 0u32
+priv const TEST_STONE: u32 = 1u32
+priv const TEST_DIRT: u32 = 3u32
+priv const TEST_FIRE: u32 = 35u32
+priv const TEST_WATER: u32 = 37u32
+priv const TEST_OBSIDIAN: u32 = 83u32
+priv const TEST_BEDROCK: u32 = 84u32
+priv const TEST_PORTAL: u32 = 900u32
+priv const TEST_END_FRAME: u32 = 901u32
+priv const TEST_END_FRAME_EYE: u32 = 902u32
+priv const TEST_END_PORTAL: u32 = 903u32
+
+priv fn make_test_world() -> xb_world_core.WorldMap {
+    let w = xb_world_core.WorldMap.new()
+    for cx_i in 0..3 {
+        let cx = cx_i.to_i32() - 1
+        for cz_i in 0..3 {
+            let cz = cz_i.to_i32() - 1
+            let _ = w.get_or_generate_void(xb_math.ChunkPos.new(cx, cz), -64, 24, 0u32)
+        }
+    }
+    w
+}
+
+priv fn build_obsidian_frame_x(mut w: xb_world_core.WorldMap, ox: i32, oy: i32, oz: i32, inner_w: i32, inner_h: i32) {
+    for px in 0..inner_w {
+        let _ = w.set_block(xb_math.BlockPos.new(ox + px, oy - 1, oz), TEST_OBSIDIAN)
+        let _ = w.set_block(xb_math.BlockPos.new(ox + px, oy + inner_h, oz), TEST_OBSIDIAN)
+    }
+    for py in 0..inner_h {
+        let _ = w.set_block(xb_math.BlockPos.new(ox - 1, oy + py, oz), TEST_OBSIDIAN)
+        let _ = w.set_block(xb_math.BlockPos.new(ox + inner_w, oy + py, oz), TEST_OBSIDIAN)
+    }
+}
+
+priv fn make_test_fluids() -> xb_fluids.FluidTable {
+    let ft = xb_fluids.FluidTable.symbolic_default()
+    // Ensure canonical test IDs match xb_blocks fallback table IDs (water = 37).
+    ft.air_state = TEST_AIR
+    ft.obsidian_state = TEST_OBSIDIAN
+    ft.stone_state = TEST_STONE
+    ft
+}
+
+// ---------------------------------------------------------------------------
+// Portals
+// ---------------------------------------------------------------------------
+
+test "nether portal frame validation (2x3 valid, 1x3 invalid, 4x5 valid) and ignition" {
+    let w = make_test_world()
+
+    // Valid 2x3 portal frame along X axis (no corners required).
+    build_obsidian_frame_x(mut w, 0, 64, 0, 2, 3)
+    let f1 = detect_nether_portal_frame(w, xb_math.BlockPos.new(0, 65, 0), TEST_OBSIDIAN, TEST_AIR)
+    assert f1 is .Some(_)
+    if f1 is .Some(frame) {
+        assert frame.width == 2
+        assert frame.height == 3
+        assert frame.axis == PortalAxis.X
+        assert ignite_nether_portal(mut w, frame, TEST_PORTAL) == 6u32
+        assert w.get_block(xb_math.BlockPos.new(1, 66, 0)) == TEST_PORTAL
+    }
+
+    // Invalid 1x3 frame (too narrow).
+    build_obsidian_frame_x(mut w, 10, 64, 0, 1, 3)
+    assert detect_nether_portal_frame(w, xb_math.BlockPos.new(10, 65, 0), TEST_OBSIDIAN, TEST_AIR) is .None
+
+    // Valid 4x5 portal frame.
+    build_obsidian_frame_x(mut w, -10, 64, 4, 4, 5)
+    let f2 = detect_nether_portal_frame(w, xb_math.BlockPos.new(-8, 66, 4), TEST_OBSIDIAN, TEST_AIR)
+    assert f2 is .Some(_)
+    if f2 is .Some(frame2) {
+        assert frame2.width == 4
+        assert frame2.height == 5
+        assert ignite_nether_portal(mut w, frame2, TEST_PORTAL) == 20u32
+    }
+}
+
+test "nether 8:1 coordinate scaling and world border clamping" {
+    let border = xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, 200.0)
+    let (nx, nz) = scale_nether_coords(160.0, -80.0, SurvivalDim.Overworld, SurvivalDim.Nether, border)
+    assert (nx - 20.0).abs() < 1.0e-9
+    assert (nz - (-10.0)).abs() < 1.0e-9
+
+    let (ox, oz) = scale_nether_coords(5.0, -3.0, SurvivalDim.Nether, SurvivalDim.Overworld, border)
+    assert (ox - 40.0).abs() < 1.0e-9
+    assert (oz - (-24.0)).abs() < 1.0e-9
+
+    // Clamped strictly inside [-100, 100] -> [-99, 99].
+    let (cx, cz) = scale_nether_coords(100.0, -100.0, SurvivalDim.Nether, SurvivalDim.Overworld, border)
+    assert border.is_inside(0u64, cx, cz)
+    assert cx < 100.0 && cz > -100.0
+    assert (cx - 99.0).abs() < 1.0e-9
+    assert (cz - (-99.0)).abs() < 1.0e-9
+}
+
+test "find_or_create_nether_portal builds fallback then reuses existing portal" {
+    let w = make_test_world()
+    let created = find_or_create_nether_portal(
+        mut w,
+        2,
+        64,
+        2,
+        NETHER_PORTAL_SEARCH_RADIUS_NETHER,
+        TEST_OBSIDIAN,
+        TEST_PORTAL,
+        TEST_AIR,
+    )
+    assert created.created_new
+    assert w.get_block(xb_math.BlockPos.new(created.x, created.y, created.z)) == TEST_PORTAL
+    assert w.get_block(xb_math.BlockPos.new(created.x, created.y - 1, created.z)) == TEST_OBSIDIAN
+
+    let reused = find_or_create_nether_portal(
+        mut w,
+        6,
+        64,
+        4,
+        NETHER_PORTAL_SEARCH_RADIUS_NETHER,
+        TEST_OBSIDIAN,
+        TEST_PORTAL,
+        TEST_AIR,
+    )
+    assert !reused.created_new
+    assert w.get_block(xb_math.BlockPos.new(reused.x, reused.y, reused.z)) == TEST_PORTAL
+}
+
+test "portal tracker enforces 80t survival warmup, 0t creative, and 300t cooldown" {
+    let tracker = PortalTracker.new()
+
+    // Survival: 79 ticks still warming up, 80th tick transfers and starts 300t cooldown.
+    for t in 1u32..=79u32 {
+        let res = tracker.tick_entity(1u32, PortalTickInput.SurvivalInside)
+        assert res == PortalTickOutcome.WarmingUp(t)
+    }
+    assert tracker.tick_entity(1u32, PortalTickInput.SurvivalInside) == PortalTickOutcome.TransferReady
+    assert tracker.cooldown_remaining(1u32) == PORTAL_COOLDOWN_TICKS
+
+    // Remaining in portal ticks cooldown down without bouncing back.
+    for _ in 0..299 {
+        let res = tracker.tick_entity(1u32, PortalTickInput.SurvivalInside)
+        assert res is .Cooldown(_)
+    }
+    assert tracker.tick_entity(1u32, PortalTickInput.SurvivalInside) == PortalTickOutcome.Cooldown(0u32)
+    assert tracker.cooldown_remaining(1u32) == 0u32
+
+    // Creative transfers immediately on first tick and still enters cooldown.
+    assert tracker.tick_entity(2u32, PortalTickInput.CreativeInside) == PortalTickOutcome.TransferReady
+    assert tracker.cooldown_remaining(2u32) == PORTAL_COOLDOWN_TICKS
+}
+
+test "end portal 12-eye activation, (100, 49, 0) obsidian platform, and exit fountain" {
+    let w = make_test_world()
+    let center = xb_math.BlockPos.new(0, 40, 0)
+    for d_i in 0..3 {
+        let d = d_i.to_i32() - 1
+        let _ = w.set_block(xb_math.BlockPos.new(center.x + d, center.y, center.z - 2), TEST_END_FRAME_EYE)
+        let _ = w.set_block(xb_math.BlockPos.new(center.x + d, center.y, center.z + 2), TEST_END_FRAME_EYE)
+        let _ = w.set_block(xb_math.BlockPos.new(center.x - 2, center.y, center.z + d), TEST_END_FRAME_EYE)
+        let _ = w.set_block(xb_math.BlockPos.new(center.x + 2, center.y, center.z + d), TEST_END_FRAME_EYE)
+    }
+    // Missing one eye fails activation.
+    let _ = w.set_block(xb_math.BlockPos.new(center.x, center.y, center.z - 2), TEST_END_FRAME)
+    assert !detect_end_portal_activation(mut w, center, TEST_END_FRAME, TEST_END_FRAME_EYE, TEST_END_PORTAL)
+
+    // Filling the 12th eye activates the full 3x3 portal.
+    let _ = w.set_block(xb_math.BlockPos.new(center.x, center.y, center.z - 2), TEST_END_FRAME_EYE)
+    assert detect_end_portal_activation(mut w, center, TEST_END_FRAME, TEST_END_FRAME_EYE, TEST_END_PORTAL)
+    assert w.get_block(center) == TEST_END_PORTAL
+    assert w.get_block(center.offset(1, 0, -1)) == TEST_END_PORTAL
+
+    // Build End spawn platform at (100, 49, 0).
+    let end_w = xb_world_core.WorldMap.new()
+    let spawn = build_end_obsidian_platform(mut end_w, TEST_OBSIDIAN, TEST_AIR)
+    assert spawn == xb_math.BlockPos.new(100, 49, 0)
+    assert end_w.get_block(xb_math.BlockPos.new(98, 48, -2)) == TEST_OBSIDIAN
+    assert end_w.get_block(xb_math.BlockPos.new(102, 48, 2)) == TEST_OBSIDIAN
+    assert end_w.get_block(xb_math.BlockPos.new(100, 51, 0)) == TEST_AIR
+
+    // Exit fountain prefers bed spawn over world spawn.
+    let d1 = end_exit_destination(xb_math.BlockPos.new(0, 64, 0), .None)
+    assert d1.x == 0 && d1.y == 64 && d1.z == 0
+    let d2 = end_exit_destination(xb_math.BlockPos.new(0, 64, 0), .Some(xb_math.BlockPos.new(12, 70, -8)))
+    assert d2.x == 12 && d2.y == 70 && d2.z == -8
+}
+
+// ---------------------------------------------------------------------------
+// Explosions
+// ---------------------------------------------------------------------------
+
+test "TNT explosion destroys dirt/stone, preserves obsidian/bedrock/water, and occludes entities" {
+    let w = make_test_world()
+    let sem = xb_blocks.BlockSemanticsTable.default_fallback()
+    let fluids = xb_fluids.FluidTable.symbolic_default()
+    // Register ID 37 (xb_blocks water) as water in our fluid table copy.
+    let water_ft = fluids
+    water_ft.air_state = TEST_AIR
+    let water_state = water_ft.water_state_for_level(0u8)
+
+    // Place destructible dirt & stone plus blast-proof obsidian, bedrock, and water.
+    let dirt_pos = xb_math.BlockPos.new(1, 64, 0)
+    let stone_pos = xb_math.BlockPos.new(-1, 64, 0)
+    let obs_pos = xb_math.BlockPos.new(0, 64, 1)
+    let bedrock_pos = xb_math.BlockPos.new(0, 63, 0)
+    let water_pos = xb_math.BlockPos.new(0, 64, -1)
+    let _ = w.set_block(dirt_pos, TEST_DIRT)
+    let _ = w.set_block(stone_pos, TEST_STONE)
+    let _ = w.set_block(obs_pos, TEST_OBSIDIAN)
+    let _ = w.set_block(bedrock_pos, TEST_BEDROCK)
+    let _ = w.set_block(water_pos, water_state)
+
+    let targets: Vec<ExplosionEntityTarget> = [
+        // Close, unoccluded along -Z (water at (0, 64, -1) does not block explosion exposure rays)
+        ExplosionEntityTarget {
+            entity_id: 1u32,
+            aabb: xb_math.Aabb.new(0.2, 64.0, -2.8, 0.8, 65.8, -2.2),
+            eye_y: 65.6,
+            armor: xb_combat.ArmorProfile.empty(),
+        },
+        // Farther unoccluded target along -Z
+        ExplosionEntityTarget {
+            entity_id: 2u32,
+            aabb: xb_math.Aabb.new(0.2, 64.0, -5.8, 0.8, 65.8, -5.2),
+            eye_y: 65.6,
+            armor: xb_combat.ArmorProfile.empty(),
+        },
+        // Close target shielded behind the obsidian wall at (0, 64, 1)
+        ExplosionEntityTarget {
+            entity_id: 3u32,
+            aabb: xb_math.Aabb.new(0.2, 64.0, 2.2, 0.8, 65.8, 2.8),
+            eye_y: 65.6,
+            armor: xb_combat.ArmorProfile.empty(),
+        },
+    ]
+
+    let spec = ExplosionSpec {
+        center_x: 0.5,
+        center_y: 64.5,
+        center_z: 0.5,
+        power: 4.0f32,
+        source_entity_id: 99u32,
+        causes_fire: false,
+        break_blocks: true,
+        drop_all_blocks: true,
+    }
+    let rng = xb_rng.LegacyRandom.new(42)
+    let res = resolve_explosion(mut w, spec, sem, water_ft, targets.view_of(), TEST_FIRE, mut rng)
+
+    // Dirt & stone destroyed; obsidian, bedrock, and water untouched.
+    assert w.get_block(dirt_pos) == TEST_AIR
+    assert w.get_block(stone_pos) == TEST_AIR
+    assert w.get_block(obs_pos) == TEST_OBSIDIAN
+    assert w.get_block(bedrock_pos) == TEST_BEDROCK
+    assert w.get_block(water_pos) == water_state
+    assert res.drops.len() >= 2
+
+    assert res.entity_hits.len() == 3
+    let h_near = res.entity_hits[0]
+    let h_far = res.entity_hits[1]
+    let h_wall = res.entity_hits[2]
+    assert h_near.raw_damage > h_far.raw_damage
+    assert h_near.knockback.length() > h_far.knockback.length()
+    assert h_wall.exposure < h_near.exposure
+    assert h_wall.raw_damage < h_near.raw_damage
+}
+
+// ---------------------------------------------------------------------------
+// Fishing
+// ---------------------------------------------------------------------------
+
+test "fishing open-water volume check, lure wait reduction, bite window, and xb_loot catch" {
+    let w = make_test_world()
+    let ft = make_test_fluids()
+    let water_st = ft.water_state_for_level(0u8)
+    for dx_i in 0..5 {
+        let dx = dx_i.to_i32() - 2
+        for dz_i in 0..5 {
+            let dz = dz_i.to_i32() - 2
+            let _ = w.set_block(xb_math.BlockPos.new(dx, 61, dz), water_st)
+            let _ = w.set_block(xb_math.BlockPos.new(dx, 62, dz), water_st)
+        }
+    }
+    assert check_open_water(w, 0, 63, 0, ft)
+
+    // Placing a lily/stone block at (0, 63, 0) fails open-water check.
+    let _ = w.set_block(xb_math.BlockPos.new(0, 63, 0), TEST_STONE)
+    assert !check_open_water(w, 0, 63, 0, ft)
+
+    // Lure reduces wait ticks compared to unenchanted.
+    let r1 = xb_loot.LootRandom.new(777, 0i64)
+    let r2 = xb_loot.LootRandom.new(777, 0i64)
+    let w0 = roll_fishing_wait_ticks(0u8, mut r1)
+    let w3 = roll_fishing_wait_ticks(3u8, mut r2)
+    assert w0 >= 100 && w0 <= 600
+    assert w3 >= 20 && w3 <= w0
+
+    // Tick until bite starts, verify bite window is 20..=40, then reel in catch.
+    let bobber = FishingBobber.new(10u32, 1u32, 0.5, 63.0, 0.5, true, 3u8, 3u8)
+    let r_tick = xb_loot.LootRandom.new(123, 0i64)
+    let started = false
+    for _ in 0..700 {
+        let out = tick_fishing_bobber(mut bobber, mut r_tick)
+        if out == FishingTickResult.BiteStarted {
+            started = true
+            break
+        }
+    }
+    assert started
+    assert bobber.hooked
+    assert bobber.bite_ticks >= 20 && bobber.bite_ticks <= 40
+
+    let loot_reg = xb_loot.LootTableRegistry.default_builtin()
+    let catch = reel_in_bobber(bobber, loot_reg, .None, mut r_tick)
+    assert catch.caught
+    assert !catch.items.is_empty()
+    assert catch.xp >= 1u32 && catch.xp <= 6u32
+}
+
+// ---------------------------------------------------------------------------
+// Maps (+ zero-alloc @budget)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn set_pixel_zero_alloc(mut m: MapState, x: u8, z: u8, color: u8) -> bool {
+    m.set_pixel(x, z, color)
+}
+
+test "map 128x128 updates, minimal dirty-rect patch, zoom, lock, and zero-alloc set_pixel" {
+    let m = MapState.new(1u32, 0, 0, 0u8, SurvivalDim.Overworld)
+    assert m.colors.len() == 16384
+    assert m.blocks_per_pixel() == 1
+    assert set_pixel_zero_alloc(mut m, 10u8, 20u8, 12u8)
+    assert !set_pixel_zero_alloc(mut m, 10u8, 20u8, 12u8)
+    assert m.update_from_world_sample(12u8, 23u8, 16u8, 70, 64)
+
+    let patch_opt = m.consume_dirty_patch()
+    assert patch_opt is .Some(_)
+    if patch_opt is .Some(patch) {
+        assert patch.min_x == 10u8
+        assert patch.min_z == 20u8
+        assert patch.width == 3u8
+        assert patch.height == 4u8
+        assert patch.pixels.len() == 12
+        assert patch.pixels[0] == 12u8
+        assert patch.pixels[11] == 18u8
+    }
+    assert m.consume_dirty_patch() is .None
+
+    assert m.zoom_out_map()
+    assert m.scale == 1u8
+    assert m.blocks_per_pixel() == 2
+    assert m.zoom_out_map()
+    assert m.zoom_out_map()
+    assert m.zoom_out_map()
+    assert m.scale == 4u8
+    assert !m.zoom_out_map()
+
+    m.lock_map()
+    assert !m.set_pixel(1u8, 1u8, 9u8)
+}
+
+// ---------------------------------------------------------------------------
+// Raids & Trials / Vaults
+// ---------------------------------------------------------------------------
+
+test "raid wave progression -> Victory + Hero of the Village" {
+    let raid = RaidState.start(1u32, xb_math.BlockPos.new(0, 64, 0), 1u8, 1u8)
+    assert raid.total_waves == 3u8
+    assert raid.status == RaidStatus.Ongoing
+
+    let next_eid: u32 = 100u32
+    for _ in 0..3 {
+        let comp = raid.spawn_next_wave(mut next_eid)
+        assert !comp.is_empty()
+        while !raid.raiders_alive.is_empty() {
+            let id = raid.raiders_alive[0]
+            assert raid.on_raider_killed(id, .Some(7u32), 0.0f32)
+        }
+    }
+    assert raid.tick_raid(3u32) == RaidStatus.Victory
+    assert raid.hero_players.len() == 1
+    assert raid.hero_players[0] == 7u32
+
+    // Bad Omen > 1 adds bonus wave.
+    let hard_omen = RaidState.start(2u32, xb_math.BlockPos.new(0, 64, 0), 3u8, 2u8)
+    assert hard_omen.total_waves == 8u8
+
+    // Losing all POIs triggers Loss.
+    let lost = RaidState.start(3u32, xb_math.BlockPos.new(0, 64, 0), 2u8, 1u8)
+    assert lost.tick_raid(0u32) == RaidStatus.Loss
+}
+
+test "trial spawner player scaling, ominous key reward, and vault once-only opening" {
+    let sp = TrialSpawnerState.new(xb_math.BlockPos.new(0, 20, 0), 6u32, false)
+    let total = sp.activate_with_players([1u32, 2u32, 3u32], true)
+    assert total == 10u32
+    assert sp.mobs_remaining == 10u32
+
+    let reward_opt: Option<TrialReward> = .None
+    for _ in 0..10 {
+        reward_opt = sp.on_mob_killed()
+    }
+    assert reward_opt is .Some(_)
+    if reward_opt is .Some(rw) {
+        assert rw.ominous
+        assert rw.trial_key_name == TRIAL_KEY_OMINOUS
+        assert rw.count == 3u8
+    }
+    assert sp.tick() == TrialPhase.Cooldown
+
+    let vault = VaultState.new(xb_math.BlockPos.new(2, 20, 0), true)
+    let reg = xb_loot.LootTableRegistry.default_builtin()
+    let rng = xb_loot.LootRandom.new(999, 0i64)
+    assert try_unlock_vault(mut vault, 1u32, false, reg, .None, mut rng) is .MissingKey
+    let first = try_unlock_vault(mut vault, 1u32, true, reg, .None, mut rng)
+    assert first is .Unlocked(_)
+    assert try_unlock_vault(mut vault, 1u32, true, reg, .None, mut rng) is .AlreadyRewarded
+    let second_player = try_unlock_vault(mut vault, 2u32, true, reg, .None, mut rng)
+    assert second_player is .Unlocked(_)
+}
+
+// ---------------------------------------------------------------------------
+// VM Fuzz test
+// ---------------------------------------------------------------------------
+
+test "fuzz survival invariants (coords, map dirty-rect, raid & trial scaling)" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let border_size = random.uint_span(10u64, 100000u64).to_f64()
+    let border = xb_rules.WorldBorder.with_center_and_size(0.0, 0.0, border_size)
+    let rx = random.int_span(-50000, 50000).to_f64()
+    let rz = random.int_span(-50000, 50000).to_f64()
+    let (sx, sz) = scale_nether_coords(rx, rz, SurvivalDim.Nether, SurvivalDim.Overworld, border)
+    assert border.is_inside(0u64, sx, sz)
+
+    let m = MapState.new(1u32, 0, 0, random.pick(5u64).to_u8(), SurvivalDim.Overworld)
+    let ops = random.uint_span(1u64, 20u64)
+    for _ in 0..ops {
+        let px = random.pick(128u64).to_u8()
+        let pz = random.pick(128u64).to_u8()
+        let col = random.pick(256u64).to_u8()
+        let _ = m.set_pixel(px, pz, col)
+    }
+    if m.consume_dirty_patch() is .Some(p) {
+        assert p.pixels.len() == p.width.to_u64() * p.height.to_u64()
+        assert m.consume_dirty_patch() is .None
+    }
+
+    let pcount = random.uint_span(1u64, 8u64)
+    let base = random.uint_span(1u64, 12u64).to_u32()
+    assert trial_total_mobs(base, pcount) == base + 2u32 * (pcount.to_u32() - 1u32)
+
+    let diff = random.uint_span(1u64, 3u64).to_u8()
+    let omen = random.uint_span(1u64, 5u64).to_u8()
+    let tw = total_waves_for_difficulty(diff, omen)
+    assert tw >= 3u8 && tw <= 8u8
+}
+
+// ---------------------------------------------------------------------------
+// Stage 10 Audit Regression Tests
+// ---------------------------------------------------------------------------
+
+test "blast-proof generic blocks survive power=4.0 TNT and invalid explosion inputs are guarded" {
+    let w = make_test_world()
+    let sem = xb_blocks.BlockSemanticsTable.default_fallback()
+    let fluids = make_test_fluids()
+
+    let debris_id: u32 = 90u32
+    let netherite_id: u32 = 89u32
+    let frame_id: u32 = 93u32
+    let table_id: u32 = 100u32
+
+    let p_debris = xb_math.BlockPos.new(1, 64, 0)
+    let p_netherite = xb_math.BlockPos.new(-1, 64, 0)
+    let p_frame = xb_math.BlockPos.new(0, 64, 1)
+    let p_table = xb_math.BlockPos.new(0, 64, -1)
+    let p_dirt = xb_math.BlockPos.new(0, 63, 0)
+    let _ = w.set_block(p_debris, debris_id)
+    let _ = w.set_block(p_netherite, netherite_id)
+    let _ = w.set_block(p_frame, frame_id)
+    let _ = w.set_block(p_table, table_id)
+    let _ = w.set_block(p_dirt, TEST_DIRT)
+
+    let spec = ExplosionSpec {
+        center_x: 0.5,
+        center_y: 64.5,
+        center_z: 0.5,
+        power: 4.0f32,
+        source_entity_id: 77u32,
+        causes_fire: false,
+        break_blocks: true,
+        drop_all_blocks: true,
+    }
+    let rng = xb_rng.LegacyRandom.new(1337)
+    let empty_targets: Vec<ExplosionEntityTarget> = []
+    let _ = resolve_explosion(mut w, spec, sem, fluids, empty_targets.view_of(), TEST_FIRE, mut rng)
+
+    assert w.get_block(p_debris) == debris_id
+    assert w.get_block(p_netherite) == netherite_id
+    assert w.get_block(p_frame) == frame_id
+    assert w.get_block(p_table) == table_id
+    assert w.get_block(p_dirt) == TEST_AIR
+
+    // Non-positive and non-finite inputs safely no-op.
+    let zero_spec = ExplosionSpec {
+        center_x: 0.5,
+        center_y: 64.5,
+        center_z: 0.5,
+        power: 0.0f32,
+        source_entity_id: 1u32,
+        causes_fire: false,
+        break_blocks: true,
+        drop_all_blocks: true,
+    }
+    let r_zero = resolve_explosion(mut w, zero_spec, sem, fluids, empty_targets.view_of(), TEST_FIRE, mut rng)
+    assert r_zero.affected_blocks.is_empty()
+    assert r_zero.broken_blocks.is_empty()
+
+    let nan_spec = ExplosionSpec {
+        center_x: 0.0 / 0.0,
+        center_y: 64.5,
+        center_z: 0.5,
+        power: 4.0f32,
+        source_entity_id: 1u32,
+        causes_fire: false,
+        break_blocks: true,
+        drop_all_blocks: true,
+    }
+    let r_nan = resolve_explosion(mut w, nan_spec, sem, fluids, empty_targets.view_of(), TEST_FIRE, mut rng)
+    assert r_nan.affected_blocks.is_empty()
+}
+
+test "vault UUID tracking enforces key type match and reconnect-safe once-only looting" {
+    let reg = xb_loot.LootTableRegistry.default_builtin()
+    let rng = xb_loot.LootRandom.new(555, 0i64)
+    let ominous_vault = VaultState.new(xb_math.BlockPos.new(4, 20, 4), true)
+    let uuid_a = "11111111-1111-4111-8111-111111111111"
+    let uuid_b = "22222222-2222-4222-8222-222222222222"
+
+    // Missing key or standard key cannot open an ominous vault.
+    assert try_unlock_vault_uuid(mut ominous_vault, uuid_a, .None, reg, .None, mut rng) is .MissingKey
+    assert try_unlock_vault_uuid(mut ominous_vault, uuid_a, .Some(VaultKeyKind.Standard), reg, .None, mut rng) is .MissingKey
+    assert !ominous_vault.has_rewarded_uuid(uuid_a)
+    // Ominous key opens once, then rejects same UUID permanently.
+    assert try_unlock_vault_uuid(mut ominous_vault, uuid_a, .Some(VaultKeyKind.Ominous), reg, .None, mut rng) is .Unlocked(_)
+    assert ominous_vault.has_rewarded_uuid(uuid_a)
+    assert try_unlock_vault_uuid(mut ominous_vault, uuid_a, .Some(VaultKeyKind.Ominous), reg, .None, mut rng) is .AlreadyRewarded
+    // Distinct player UUID can still unlock.
+    assert try_unlock_vault_uuid(mut ominous_vault, uuid_b, .Some(VaultKeyKind.Ominous), reg, .None, mut rng) is .Unlocked(_)
+}
+
+test "raid resets total_wave_hp per wave and tick_raid auto-spawns next wave" {
+    let raid = RaidState.start(1u32, xb_math.BlockPos.new(0, 64, 0), 1u8, 1u8)
+    let next_eid: u32 = 100u32
+    let _ = raid.spawn_next_wave(mut next_eid)
+    let w1_hp = raid.total_wave_hp
+    assert w1_hp > 0.0f32
+    while !raid.raiders_alive.is_empty() {
+        let id = raid.raiders_alive[0]
+        let _ = raid.on_raider_killed(id, .Some(7u32), 0.0f32)
+    }
+    assert raid.current_wave == 1u8
+    assert raid.tick_raid(3u32) == RaidStatus.Ongoing
+    assert raid.current_wave == 2u8
+    assert !raid.raiders_alive.is_empty()
+    let w2_hp = raid.total_wave_hp
+    // Wave 2 resets total_wave_hp to wave 2's sum instead of carrying over previous HP.
+    let _ = raid.spawn_next_wave(mut next_eid)
+    assert raid.total_wave_hp >= w2_hp
+    let manual_sum: f32 = 0.0f32
+    let comp3 = generate_wave_composition(3u8, 3u8, 1u8, false)
+    for i in 0..comp3.len() {
+        manual_sum += raider_max_hp(comp3[i].kind) * comp3[i].count.to_f32()
+    }
+    assert (raid.total_wave_hp - manual_sum).abs() < 1.0e-3f32
+}
+
+test "portal landing fills full 4x3 platform, guards bedrock, and End defaults to (0, 16)" {
+    let w = make_test_world()
+    let br_pos = xb_math.BlockPos.new(1, 63, -1)
+    let _ = w.set_block(br_pos, TEST_BEDROCK)
+    let dest = find_or_create_nether_portal_with_bedrock(
+        mut w,
+        2,
+        64,
+        0,
+        NETHER_PORTAL_SEARCH_RADIUS_NETHER,
+        TEST_OBSIDIAN,
+        TEST_PORTAL,
+        TEST_AIR,
+        .Some(TEST_BEDROCK),
+    )
+    assert dest.created_new
+    // Bedrock corner is preserved; the other 3 corners are obsidian.
+    assert w.get_block(br_pos) == TEST_BEDROCK
+    assert w.get_block(xb_math.BlockPos.new(4, 63, -1)) == TEST_OBSIDIAN
+    assert w.get_block(xb_math.BlockPos.new(1, 63, 1)) == TEST_OBSIDIAN
+    assert w.get_block(xb_math.BlockPos.new(4, 63, 1)) == TEST_OBSIDIAN
+
+    let end_w = xb_world_core.WorldMap.new()
+    let _ = build_end_obsidian_platform(mut end_w, TEST_OBSIDIAN, TEST_AIR)
+    let cpos = xb_math.BlockPos.new(100, 49, 0).chunk_pos()
+    if end_w.get_chunk_view(cpos) is .Some(col) {
+        assert col.min_y == 0
+        assert col.sections.len() == 16
+    } else {
+        assert false
+    }
+}
+
+test "map decorations are capped at MAP_MAX_DECORATIONS" {
+    let m = MapState.new(9u32, 0, 0, 0u8, SurvivalDim.Overworld)
+    for i in 0..300 {
+        m.add_decoration(MapDecoration {
+            icon_type: 0u8,
+            x: 0i8,
+            z: 0i8,
+            rotation: 0u8,
+            label_id: i.to_u32(),
+        })
+    }
+    assert m.decorations.len() == MAP_MAX_DECORATIONS
+}

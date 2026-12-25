@@ -1,0 +1,392 @@
+/// Vanilla MC 26.4.1 behavioral parity for Creaking (+ Creaking Heart), Breeze, and Bogged.
+/// Pure capability-free module (`caps: []`).
+namespace xb_mobs
+
+pub const CREAKING_WATCH_MAX_DIST: f64 = 32.0
+pub const CREAKING_HEART_MAX_DIST: f64 = 34.0
+pub const CREAKING_INVULN_WOBBLE_TICKS: u8 = 8u8
+pub const CREAKING_RESIN_COOLDOWN_TICKS: u16 = 100u16
+pub const CREAKING_TEARDOWN_TICKS: u8 = 40u8
+
+pub const BREEZE_INHALE_TICKS: u8 = 10u8
+pub const BREEZE_SHOOT_CHARGE_TICKS: u8 = 10u8
+pub const BREEZE_SHOOT_RECOVER_TICKS: u8 = 20u8
+pub const BREEZE_SHOOT_COOLDOWN_TICKS: u16 = 40u16
+pub const BREEZE_JUMP_COOLDOWN_MIN: i32 = 10
+pub const BREEZE_JUMP_COOLDOWN_MAX: i32 = 40
+
+pub const BREEZE_PROJ_ARROW: u8 = 1u8
+pub const BREEZE_PROJ_TRIDENT: u8 = 2u8
+pub const BREEZE_PROJ_SNOWBALL: u8 = 3u8
+pub const BREEZE_PROJ_EGG: u8 = 4u8
+pub const BREEZE_PROJ_FIREBALL: u8 = 5u8
+pub const BREEZE_PROJ_WIND_CHARGE: u8 = 6u8
+pub const BREEZE_PROJ_SHULKER_BULLET: u8 = 7u8
+pub const BREEZE_PROJ_LLAMA_SPIT: u8 = 8u8
+pub const BREEZE_PROJ_FIREWORK: u8 = 9u8
+
+pub const BOGGED_ATTACK_INTERVAL_NORMAL: u8 = 50u8
+pub const BOGGED_ATTACK_INTERVAL_EASY: u8 = 70u8
+pub const BOGGED_ARROW_POISON_TICKS: i32 = 80
+pub const BOGGED_MUSHROOM_RED: u8 = 0u8
+pub const BOGGED_MUSHROOM_BROWN: u8 = 1u8
+
+/// Per-creaking state linked to an optional Creaking Heart block position.
+@derive(Copy, Eq, Show)
+pub struct CreakingState {
+    pub heart_pos: Option<xb_math.BlockPos>,
+    pub is_transient: bool,
+    pub can_move: bool,
+    pub is_active: bool,
+    pub attack_anim_ticks: u8,
+    pub invuln_wobble_ticks: u8,
+    pub resin_cooldown: u16,
+    pub tearing_down: bool,
+    pub teardown_ticks: u8,
+}
+
+pub fn CreakingState.new(heart_pos: Option<xb_math.BlockPos>, is_transient: bool) -> CreakingState {
+    CreakingState {
+        heart_pos,
+        is_transient,
+        can_move: true,
+        is_active: false,
+        attack_anim_ticks: 0u8,
+        invuln_wobble_ticks: 0u8,
+        resin_cooldown: 0u16,
+        tearing_down: false,
+        teardown_ticks: 0u8,
+    }
+}
+
+/// Outcome of damaging a creaking.
+@derive(Copy, Show)
+pub struct CreakingHurtResult {
+    pub damage_applied: f32,
+    pub absorbed: bool,
+    pub emit_resin_pulse: bool,
+    pub activate_target: bool,
+}
+
+priv fn hn_deg_to_rad_f64(deg: f32) -> f64 {
+    deg.to_f64() * xb_math.DEG_TO_RAD.to_f64()
+}
+
+/// Returns whether a player at `player_eye_pos` with `(player_yaw_deg, player_pitch_deg)`
+/// is looking at the creaking within `max_dist` (caller gates line-of-sight).
+/// Wearing a carved pumpkin prevents freezing the creaking.
+pub fn creaking_is_observed_by_player(
+    creaking_pos: (f64, f64, f64),
+    player_eye_pos: (f64, f64, f64),
+    player_yaw_deg: f32,
+    player_pitch_deg: f32,
+    wearing_carved_pumpkin: bool,
+    max_dist: f64,
+) -> bool {
+    if wearing_carved_pumpkin || max_dist <= 0.0 {
+        return false
+    }
+    let dx = creaking_pos.0 - player_eye_pos.0
+    let dy = creaking_pos.1 - player_eye_pos.1
+    let dz = creaking_pos.2 - player_eye_pos.2
+    let dist_sq = dx * dx + dy * dy + dz * dz
+    if dist_sq > max_dist * max_dist {
+        return false
+    }
+    let dist = dist_sq.sqrt()
+    if dist < 1.0e-6 {
+        return true
+    }
+    let yaw_rad = hn_deg_to_rad_f64(player_yaw_deg)
+    let pitch_rad = hn_deg_to_rad_f64(player_pitch_deg)
+    let cos_pitch = std.f64.cos(pitch_rad)
+    let look_x = -std.f64.sin(yaw_rad) * cos_pitch
+    let look_y = -std.f64.sin(pitch_rad)
+    let look_z = std.f64.cos(yaw_rad) * cos_pitch
+    let dot = (look_x * dx + look_y * dy + look_z * dz) / dist
+    // Vanilla gaze cone: dot > 1.0 - 0.025 / dist (tightens slightly with distance, generous close up).
+    let threshold = 1.0 - (0.025 / dist)
+    let clamped = if threshold < 0.5 { 0.5 } else { threshold }
+    dot > clamped
+}
+
+/// Handles a hit against a creaking. Heart-bound creakings absorb direct damage unless
+/// the source bypasses invulnerability (void / kill command), wobble for 8 ticks, trigger
+/// a resin/trail pulse on cooldown (100 ticks), and activate pursuit.
+pub fn creaking_on_hurt(
+    mut state: CreakingState,
+    raw_damage: f32,
+    bypasses_invuln: bool,
+    by_player: bool,
+) -> CreakingHurtResult {
+    if state.heart_pos.is_some() && !bypasses_invuln {
+        state.invuln_wobble_ticks = CREAKING_INVULN_WOBBLE_TICKS
+        state.is_active = true
+        let emit_resin = by_player && state.resin_cooldown == 0u16
+        if emit_resin {
+            state.resin_cooldown = CREAKING_RESIN_COOLDOWN_TICKS
+        }
+        return CreakingHurtResult {
+            damage_applied: 0.0f32,
+            absorbed: true,
+            emit_resin_pulse: emit_resin,
+            activate_target: true,
+        }
+    }
+    CreakingHurtResult {
+        damage_applied: raw_damage,
+        absorbed: false,
+        emit_resin_pulse: false,
+        activate_target: true,
+    }
+}
+
+/// Marks a heart-bound creaking to crumble after its Creaking Heart is broken.
+/// Returns `true` when teardown starts for the first time.
+pub fn creaking_on_heart_broken(mut state: CreakingState) -> bool {
+    if state.tearing_down {
+        return false
+    }
+    state.heart_pos = .None
+    state.tearing_down = true
+    state.teardown_ticks = CREAKING_TEARDOWN_TICKS
+    state.can_move = false
+    true
+}
+
+/// Advances creaking timers and checks freeze, teardown, daybreak, and heart-distance rules.
+/// Returns `0` = normal, `1` = crumble complete (remove), `2` = daybreak or >34m from heart (despawn).
+pub fn creaking_tick(
+    mut state: CreakingState,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    observed_by_player: bool,
+    is_daytime: bool,
+    persistent: bool,
+) -> u8 {
+    if state.attack_anim_ticks > 0u8 {
+        state.attack_anim_ticks -= 1u8
+    }
+    if state.invuln_wobble_ticks > 0u8 {
+        state.invuln_wobble_ticks -= 1u8
+    }
+    if state.resin_cooldown > 0u16 {
+        state.resin_cooldown -= 1u16
+    }
+    if state.tearing_down {
+        if state.teardown_ticks <= 1u8 {
+            state.teardown_ticks = 0u8
+            return 1u8
+        }
+        state.teardown_ticks -= 1u8
+        return 0u8
+    }
+    state.can_move = !observed_by_player
+    if state.heart_pos is .Some(hp) {
+        if is_daytime && !persistent {
+            state.tearing_down = true
+            state.teardown_ticks = 0u8
+            return 2u8
+        }
+        let hx = hp.x.to_f64() + 0.5
+        let hy = hp.y.to_f64() + 0.5
+        let hz = hp.z.to_f64() + 0.5
+        let dx = cx - hx
+        let dy = cy - hy
+        let dz = cz - hz
+        if dx * dx + dy * dy + dz * dz > CREAKING_HEART_MAX_DIST * CREAKING_HEART_MAX_DIST {
+            state.tearing_down = true
+            state.teardown_ticks = 0u8
+            return 2u8
+        }
+    }
+    0u8
+}
+
+/// Per-breeze combat/jump/shoot state machine.
+@derive(Copy, Eq, Show)
+pub struct BreezeState {
+    pub jump_cooldown: u16,
+    pub inhale_ticks: u8,
+    pub shoot_cooldown: u16,
+    pub shoot_charge_ticks: u8,
+    pub shoot_recover_ticks: u8,
+    pub slide_ticks: u8,
+    pub whirling: bool,
+}
+
+pub fn BreezeState.new() -> BreezeState {
+    BreezeState {
+        jump_cooldown: 20u16,
+        inhale_ticks: 0u8,
+        shoot_cooldown: 0u16,
+        shoot_charge_ticks: 0u8,
+        shoot_recover_ticks: 0u8,
+        slide_ticks: 0u8,
+        whirling: false,
+    }
+}
+
+/// Action emitted by `breeze_tick`.
+@derive(Copy, Show)
+pub enum BreezeTickAction {
+    None
+    BreezeJump { vx: f64, vy: f64, vz: f64 }
+    BreezeShootWindCharge { vx: f64, vy: f64, vz: f64 }
+    BreezeSlide { dir_x: f64, dir_z: f64 }
+}
+
+/// Returns `true` for projectile kinds deflected by a Breeze.
+pub fn breeze_should_deflect_projectile(proj_kind: u8) -> bool {
+    proj_kind >= BREEZE_PROJ_ARROW && proj_kind <= BREEZE_PROJ_FIREWORK
+}
+
+/// Reverses a deflected projectile's velocity vector with slight angular spread.
+pub fn breeze_deflect_velocity(
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    mut rng: xb_rng.LegacyRandom,
+) -> (f64, f64, f64) {
+    let spread_x = (rng.next_double() - 0.5) * 0.15
+    let spread_y = (rng.next_double() - 0.5) * 0.1
+    let spread_z = (rng.next_double() - 0.5) * 0.15
+    (-vx + spread_x, -vy + spread_y, -vz + spread_z)
+}
+
+/// Computes vanilla-style long-jump leap velocity toward/over a target (breeze takes no fall damage).
+pub fn breeze_compute_long_jump(
+    mx: f64,
+    my: f64,
+    mz: f64,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+) -> (f64, f64, f64) {
+    let dx = tx - mx
+    let dy = ty - my
+    let dz = tz - mz
+    let horiz = (dx * dx + dz * dz).sqrt()
+    let flight_ticks = xb_math.clamp_f64(horiz * 1.6, 10.0, 24.0)
+    let gravity = 0.08
+    let vx = xb_math.clamp_f64(dx / flight_ticks, -1.2, 1.2)
+    let vz = xb_math.clamp_f64(dz / flight_ticks, -1.2, 1.2)
+    let vy = xb_math.clamp_f64((dy + 0.5 * gravity * flight_ticks * flight_ticks) / flight_ticks, 0.45, 1.15)
+    (vx, vy, vz)
+}
+
+/// Steps the Breeze jump / shoot / slide state machine.
+pub fn breeze_tick(
+    mut state: BreezeState,
+    mx: f64,
+    my: f64,
+    mz: f64,
+    has_target: bool,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    on_ground: bool,
+    in_water: bool,
+    mut rng: xb_rng.LegacyRandom,
+) -> BreezeTickAction {
+    if state.jump_cooldown > 0u16 {
+        state.jump_cooldown -= 1u16
+    }
+    if state.shoot_cooldown > 0u16 {
+        state.shoot_cooldown -= 1u16
+    }
+    if state.slide_ticks > 0u8 {
+        state.slide_ticks -= 1u8
+    }
+    if !has_target {
+        state.inhale_ticks = 0u8
+        state.shoot_charge_ticks = 0u8
+        state.shoot_recover_ticks = 0u8
+        state.whirling = false
+        return .None
+    }
+    state.whirling = true
+    let dx = tx - mx
+    let dy = ty - my
+    let dz = tz - mz
+    let dist_sq = dx * dx + dy * dy + dz * dz
+    // Inhaling countdown -> launch long jump.
+    if state.inhale_ticks > 0u8 {
+        state.inhale_ticks -= 1u8
+        if state.inhale_ticks == 0u8 {
+            let cd = BREEZE_JUMP_COOLDOWN_MIN + rng.next_int_bounded(BREEZE_JUMP_COOLDOWN_MAX - BREEZE_JUMP_COOLDOWN_MIN + 1)
+            state.jump_cooldown = cd.to_u16()
+            let v = breeze_compute_long_jump(mx, my, mz, tx, ty, tz)
+            return .BreezeJump { vx: v.0, vy: v.1, vz: v.2 }
+        }
+        return .None
+    }
+    // Recovery countdown after firing wind charge.
+    if state.shoot_recover_ticks > 0u8 {
+        state.shoot_recover_ticks -= 1u8
+        if state.shoot_recover_ticks == 0u8 {
+            state.shoot_cooldown = BREEZE_SHOOT_COOLDOWN_TICKS
+        }
+        return .None
+    }
+    // Shooting charge countdown -> fire wind charge at target.
+    if state.shoot_charge_ticks > 0u8 {
+        state.shoot_charge_ticks -= 1u8
+        if state.shoot_charge_ticks == 0u8 {
+            state.shoot_recover_ticks = BREEZE_SHOOT_RECOVER_TICKS
+            let dist = dist_sq.sqrt()
+            let inv = if dist > 1.0e-5 { 0.7 / dist } else { 0.0 }
+            return .BreezeShootWindCharge { vx: dx * inv, vy: dy * inv, vz: dz * inv }
+        }
+        return .None
+    }
+    // Choose next action: long jump when off cooldown and far enough, shoot when in range, else slide.
+    if on_ground && !in_water && state.jump_cooldown == 0u16 && dist_sq > 16.0 {
+        state.inhale_ticks = BREEZE_INHALE_TICKS
+        return .None
+    }
+    if state.shoot_cooldown == 0u16 && dist_sq <= 256.0 {
+        state.shoot_charge_ticks = BREEZE_SHOOT_CHARGE_TICKS
+        return .None
+    }
+    if on_ground && !in_water && state.slide_ticks == 0u8 {
+        state.slide_ticks = 15u8
+        let dist = dist_sq.sqrt()
+        let sign = if rng.next_bool() { 1.0 } else { -1.0 }
+        let inv = if dist > 1.0e-5 { 0.6 / dist } else { 0.0 }
+        return .BreezeSlide { dir_x: -dz * inv * sign, dir_z: dx * inv * sign }
+    }
+    .None
+}
+
+/// Per-bogged state tracking shear status and skeleton variant attack interval.
+@derive(Copy, Eq, Show)
+pub struct BoggedState {
+    pub sheared: bool,
+    pub attack_interval: u8,
+}
+
+pub fn BoggedState.new(is_easy: bool) -> BoggedState {
+    BoggedState {
+        sheared: false,
+        attack_interval: if is_easy { BOGGED_ATTACK_INTERVAL_EASY } else { BOGGED_ATTACK_INTERVAL_NORMAL },
+    }
+}
+
+/// Attempts to shear a Bogged for 2 random red/brown mushrooms (`0` = red, `1` = brown).
+/// Returns `.None` if already sheared.
+pub fn bogged_try_shear(mut state: BoggedState, mut rng: xb_rng.LegacyRandom) -> Option<(u8, u8)> {
+    if state.sheared {
+        return .None
+    }
+    state.sheared = true
+    let m1 = if rng.next_bool() { BOGGED_MUSHROOM_RED } else { BOGGED_MUSHROOM_BROWN }
+    let m2 = if rng.next_bool() { BOGGED_MUSHROOM_RED } else { BOGGED_MUSHROOM_BROWN }
+    .Some((m1, m2))
+}
+
+/// Vanilla Poison I duration (in ticks) applied by a Bogged's arrow (4 seconds = 80 ticks).
+pub fn bogged_arrow_poison_ticks() -> i32 {
+    BOGGED_ARROW_POISON_TICKS
+}

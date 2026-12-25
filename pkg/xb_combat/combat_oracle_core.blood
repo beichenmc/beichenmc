@@ -1,0 +1,1421 @@
+/// Pure combat differential-oracle core and shared damage/data helpers.
+namespace xb_combat
+
+// ---------------------------------------------------------------------------
+// Formatting and string helpers
+// ---------------------------------------------------------------------------
+
+pub fn oc_hex_nibble(n: u32) -> u8 {
+    if n < 10u32 { (48u32 + n).to_u8() } else { (87u32 + n).to_u8() }
+}
+
+pub fn oc_hex8(v: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    for i in 0..8u64 {
+        let shift = (7u64 - i) * 4u64
+        out.push_byte(oc_hex_nibble(((v.to_u64() >> shift) & 15u64).to_u32()))
+    }
+    out.to_str() ?? "00000000"
+}
+
+pub fn oc_hex16(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        out.push_byte(oc_hex_nibble(((v >> shift) & 15u64).to_u32()))
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+pub fn oc_b01(v: bool) -> str {
+    if v { "1" } else { "0" }
+}
+
+pub fn oc_bare(s: str) -> str {
+    if s.starts_with("minecraft:") {
+        s[10u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn oc_strip_hash(s: str) -> str {
+    if s.starts_with("#") {
+        s[1u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn oc_byte_cmp(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    let i = 0u64
+    while i < n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return Ordering.Less }
+        if ab > bb { return Ordering.Greater }
+        i += 1u64
+    }
+    if al < bl { Ordering.Less } else if al > bl { Ordering.Greater } else { Ordering.Equal }
+}
+
+pub fn oc_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if std.f32.is_nan(v) {
+        return v
+    }
+    if v < lo { lo } else { std.f32.min(v, hi) }
+}
+
+
+// ---------------------------------------------------------------------------
+// std.json.Cursor helpers
+// ---------------------------------------------------------------------------
+
+pub fn oc_jget(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn oc_jkind(c: std.json.Cursor) -> std.json.Kind {
+    try { c.kind()? } catch { std.json.Bad { .. } => .Null }
+}
+
+pub fn oc_jstr_val(c: std.json.Cursor) -> Option<str> {
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn oc_ji64_val(c: std.json.Cursor) -> Option<i64> {
+    try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn oc_jf64_val(c: std.json.Cursor) -> Option<f64> {
+    let f = try { Option.Some(c.as_f64()?) } catch { std.json.Bad { .. } => .None }
+    match f {
+        .Some(v) => .Some(v),
+        .None => {
+            let iv = try { Option.Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+            match iv {
+                .Some(v) => .Some(v.to_f64()),
+                .None => .None,
+            }
+        },
+    }
+}
+
+pub fn oc_jbool_val(c: std.json.Cursor) -> Option<bool> {
+    try { .Some(c.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn oc_jstr(c: std.json.Cursor, key: str) -> Option<str> {
+    match oc_jget(c, key) {
+        .Some(v) => oc_jstr_val(v),
+        .None => .None,
+    }
+}
+
+pub fn oc_ji64(c: std.json.Cursor, key: str) -> Option<i64> {
+    match oc_jget(c, key) {
+        .Some(v) => oc_ji64_val(v),
+        .None => .None,
+    }
+}
+
+pub fn oc_jf64(c: std.json.Cursor, key: str) -> Option<f64> {
+    match oc_jget(c, key) {
+        .Some(v) => oc_jf64_val(v),
+        .None => .None,
+    }
+}
+
+pub fn oc_jbool(c: std.json.Cursor, key: str) -> Option<bool> {
+    match oc_jget(c, key) {
+        .Some(v) => oc_jbool_val(v),
+        .None => .None,
+    }
+}
+
+pub fn oc_flag(c: std.json.Cursor, key: str) -> bool {
+    match oc_jbool(c, key) {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+pub fn oc_arr_at(c: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    try { .Some(c.index(i)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn oc_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    try { c.next_elem()? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn oc_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
+    try { c.next_field()? } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn oc_key(f: std.json.Field) -> Option<str> {
+    try { .Some(f.key_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn oc_parse_snbt_opt(data: str) -> Option<xb_nbt.NbtCompound> {
+    try {
+        .Some(xb_nbt.parse_snbt_compound(data)?)
+    } catch {
+        xb_nbt.NbtError.UnexpectedEof
+        | xb_nbt.NbtError.InvalidTagId(_)
+        | xb_nbt.NbtError.InvalidMutf8(_)
+        | xb_nbt.NbtError.StringTooLong(_)
+        | xb_nbt.NbtError.RootNotCompound
+        | xb_nbt.NbtError.ListMissingType
+        | xb_nbt.NbtError.NegativeListLength(_)
+        | xb_nbt.NbtError.NegativeArrayLength(_)
+        | xb_nbt.NbtError.QuotaExceeded { .. }
+        | xb_nbt.NbtError.DepthExceeded(_)
+        | xb_nbt.NbtError.InflateError(_)
+        | xb_nbt.NbtError.SnbtError { .. } => .None,
+    }
+}
+
+pub fn oc_cursor_kind(c: std.json.Cursor) -> Result<std.json.Kind, str> {
+    try { .Ok(c.kind()?) } catch { e => .Err(e.format()) }
+}
+
+// ---------------------------------------------------------------------------
+// Data model and vanilla data loading
+// ---------------------------------------------------------------------------
+
+
+pub struct OcEnch {
+    pub name: str,
+    pub level: i32,
+}
+
+pub struct OcDamageType {
+    pub id: u32,
+    pub name: str,
+    pub msg_id: str,
+    pub scaling: u8,
+    pub death_message_type: u8,
+}
+
+pub struct OcData {
+    pub items: xb_data.ItemRegistry,
+    pub blocks: xb_data.BlockRegistry,
+    pub tags: xb_data.TagRegistry,
+    pub damage_types: Vec<OcDamageType>,
+    pub enchant_names: Vec<str>,
+}
+
+pub struct OcSyncedTables {
+    pub damage_types: Vec<OcDamageType>,
+    pub enchant_names: Vec<str>,
+}
+
+priv fn oc_scaling_code(s: str) -> u8 {
+    if s == "always" { 2u8 } else if s == "when_caused_by_living_non_player" { 1u8 } else { 0u8 }
+}
+
+priv fn oc_dmt_code(s: str) -> u8 {
+    if s == "fall_variants" { 1u8 } else if s == "intentional_game_design" { 2u8 } else { 0u8 }
+}
+
+
+pub fn oc_load_synced_from_json(text: str) -> Result<OcSyncedTables, str> {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let dts: Vec<OcDamageType> = []
+    let enchants: Vec<str> = []
+    let regs_opt = oc_jget(root, "registries")
+    match regs_opt {
+        .None => return .Err("synced registries missing"),
+        .Some(regs_c) => {
+            let cur = regs_c
+            loop {
+                let el_opt = oc_next_elem(mut cur)
+                let .Some(el) = el_opt else { break }
+                let rname = match oc_jget(el, "name") {
+                    .Some(x) => oc_jstr_val(x) ?? "",
+                    .None => "",
+                }
+                if rname == "minecraft:damage_type" {
+                    match oc_jget(el, "entries") {
+                        .Some(ents_c) => {
+                            let ecur = ents_c
+                            let dt_id = 0u32
+                            loop {
+                                let ee_opt = oc_next_elem(mut ecur)
+                                let .Some(ee) = ee_opt else { break }
+                                let ename = match oc_jget(ee, "name") {
+                                    .Some(x) => oc_jstr_val(x) ?? "",
+                                    .None => "",
+                                }
+                                let data_s = match oc_jget(ee, "data") {
+                                    .Some(x) => oc_jstr_val(x) ?? "",
+                                    .None => "",
+                                }
+                                let msg_id = ""
+                                let scaling = 0u8
+                                let dmt = 0u8
+                                if !data_s.is_empty() {
+                                    let comp = oc_parse_snbt_opt(data_s) ?? xb_nbt.NbtCompound.new()
+                                    match comp.get_str("message_id") {
+                                        .Some(v) => { msg_id = v },
+                                        .None => {},
+                                    }
+                                    match comp.get_str("scaling") {
+                                        .Some(v) => { scaling = oc_scaling_code(v) },
+                                        .None => {},
+                                    }
+                                    match comp.get_str("death_message_type") {
+                                        .Some(v) => { dmt = oc_dmt_code(v) },
+                                        .None => {},
+                                    }
+                                }
+                                dts.push(OcDamageType {
+                                    id: dt_id,
+                                    name: ename,
+                                    msg_id: msg_id,
+                                    scaling: scaling,
+                                    death_message_type: dmt,
+                                })
+                                dt_id += 1u32
+                            }
+                        },
+                        .None => {},
+                    }
+                } else if rname == "minecraft:enchantment" {
+                    match oc_jget(el, "entries") {
+                        .Some(ents_c) => {
+                            let ecur = ents_c
+                            loop {
+                                let ee_opt = oc_next_elem(mut ecur)
+                                let .Some(ee) = ee_opt else { break }
+                                let ename = match oc_jget(ee, "name") {
+                                    .Some(x) => oc_jstr_val(x) ?? "",
+                                    .None => "",
+                                }
+                                if !ename.is_empty() {
+                                    enchants.push(ename)
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        },
+    }
+    .Ok(OcSyncedTables { damage_types: dts, enchant_names: enchants })
+}
+
+pub fn oc_dt_lookup(data: OcData, name: str) -> Option<OcDamageType> {
+    for i in 0..data.damage_types.len() {
+        let dt = data.damage_types[i]
+        if dt.name == name || oc_bare(dt.name) == oc_bare(name) {
+            return .Some(OcDamageType {
+                id: dt.id,
+                name: dt.name.clone(),
+                msg_id: dt.msg_id.clone(),
+                scaling: dt.scaling,
+                death_message_type: dt.death_message_type,
+            })
+        }
+    }
+    .None
+}
+
+pub fn oc_dt_by_id(data: OcData, id: u32) -> OcDamageType {
+    if id.to_u64() < data.damage_types.len() {
+        let dt = data.damage_types[id.to_u64()]
+        return OcDamageType {
+            id: dt.id,
+            name: dt.name.clone(),
+            msg_id: dt.msg_id.clone(),
+            scaling: dt.scaling,
+            death_message_type: dt.death_message_type,
+        }
+    }
+    OcDamageType { id: id, name: "", msg_id: "", scaling: 0u8, death_message_type: 0u8 }
+}
+
+pub fn oc_dt_is(data: OcData, dt: OcDamageType, tag: str) -> bool {
+    data.tags.tag_contains("minecraft:damage_type", tag, dt.id)
+}
+
+pub fn oc_dt_is_by_id(data: OcData, id: u32, tag: str) -> bool {
+    data.tags.tag_contains("minecraft:damage_type", tag, id)
+}
+
+pub fn oc_dt_is_type(dt: OcDamageType, name: str) -> bool {
+    dt.name == name || oc_bare(dt.name) == oc_bare(name)
+}
+
+pub fn oc_enchant_known(data: OcData, name: str) -> bool {
+    let full = if name.contains(":") { name.clone() } else { "minecraft:$name" }
+    for i in 0..data.enchant_names.len() {
+        if data.enchant_names[i] == full {
+            return true
+        }
+    }
+    false
+}
+
+pub fn oc_item_components(data: OcData, name: str) -> Result<xb_nbt.NbtCompound, str> {
+    let rec_opt = data.items.by_name(name)
+    let .Some(rec) = rec_opt else { return .Err("item $name") }
+    if rec.components.is_empty() {
+        return .Err("no components for $name")
+    }
+    let comp = try {
+        xb_nbt.parse_snbt_compound(rec.components)?
+    } catch {
+        e => return .Err("components of $name: ${std.text.show(e)}"),
+    }
+    .Ok(comp)
+}
+
+pub fn oc_item_comp_tag(data: OcData, name: str, key: str) -> Result<xb_nbt.NbtTag, str> {
+    let comp = oc_item_components(data, name)?
+    match comp.get_cloned(key) {
+        .Some(t) => .Ok(t),
+        .None => .Err("$name has no $key"),
+    }
+}
+
+pub fn oc_nbt_f64(c: xb_nbt.NbtCompound, key: str) -> Option<f64> {
+    match c.get_cloned(key) {
+        .Some(t) => t.as_f64(),
+        .None => .None,
+    }
+}
+
+pub fn oc_item_max_damage(data: OcData, name: str) -> i32 {
+    let rec_opt = data.items.by_name(name)
+    let .Some(rec) = rec_opt else { return 0i32 }
+    if rec.components.is_empty() {
+        return 0i32
+    }
+    let .Some(comp) = oc_parse_snbt_opt(rec.components) else { return 0i32 }
+    match comp.get_int("minecraft:max_damage") {
+        .Some(v) => v,
+        .None => 0i32,
+    }
+}
+
+pub fn oc_item_rarity(data: OcData, name: str) -> i32 {
+    let rec_opt = data.items.by_name(name)
+    let .Some(rec) = rec_opt else { return 0i32 }
+    if rec.components.is_empty() {
+        return 0i32
+    }
+    let .Some(comp) = oc_parse_snbt_opt(rec.components) else { return 0i32 }
+    match comp.get_str("minecraft:rarity") {
+        .Some(s) => {
+            if s == "uncommon" { 1i32 } else if s == "rare" { 2i32 } else if s == "epic" { 3i32 } else { 0i32 }
+        },
+        .None => 0i32,
+    }
+}
+
+pub fn oc_item_is_armor(data: OcData, name: str) -> bool {
+    let id = match data.items.id_by_name(name) {
+        .Some(v) => v,
+        .None => 0u32,
+    }
+    data.tags.tag_contains("minecraft:item", "minecraft:enchantable/armor", id)
+}
+
+pub fn oc_tool_damage_per_block(data: OcData, name: str) -> Option<i32> {
+    let rec_opt = data.items.by_name(name)
+    let .Some(rec) = rec_opt else { return .None }
+    if rec.components.is_empty() {
+        return .None
+    }
+    let .Some(comp) = oc_parse_snbt_opt(rec.components) else { return .None }
+    match comp.get_compound("minecraft:tool") {
+        .Some(tool) => {
+            let d = oc_nbt_f64(tool, "damage_per_block") ?? 1.0f64
+            .Some(d.to_i32())
+        },
+        .None => .None,
+    }
+}
+
+pub fn oc_weapon_per_attack(data: OcData, name: str) -> Result<i32, str> {
+    let rec_opt = data.items.by_name(name)
+    let .Some(rec) = rec_opt else { return .Err("item $name") }
+    if rec.components.is_empty() {
+        return .Ok(0i32)
+    }
+    let comp = try {
+        xb_nbt.parse_snbt_compound(rec.components)?
+    } catch {
+        e => return .Err("components: ${std.text.show(e)}"),
+    }
+    match comp.get_compound("minecraft:weapon") {
+        .Some(weapon) => {
+            let d = oc_nbt_f64(weapon, "item_damage_per_attack") ?? 1.0f64
+            .Ok(d.to_i32())
+        },
+        .None => .Ok(0i32),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enchantment handling shared by combat and durability
+// ---------------------------------------------------------------------------
+
+pub fn oc_parse_enchants(c_opt: Option<std.json.Cursor>) -> Vec<OcEnch> {
+    let out: Vec<OcEnch> = []
+    match c_opt {
+        .None => return out,
+        .Some(c) => {
+            if !(oc_jkind(c) is .Object) {
+                return out
+            }
+            let it = c
+            loop {
+                let f_opt = oc_next_field(mut it)
+                let .Some(f) = f_opt else { break }
+                let .Some(name) = oc_key(f) else { continue }
+                let level = match oc_ji64_val(f.value) {
+                    .Some(v) => v.to_i32(),
+                    .None => 0i32,
+                }
+                out.push(OcEnch { name: name, level: level })
+            }
+        },
+    }
+    out.sort_by { a, b => oc_byte_cmp(a.name, b.name) }
+    out
+}
+
+pub fn oc_clone_enchants(v: Vec<OcEnch>) -> Vec<OcEnch> {
+    let out: Vec<OcEnch> = []
+    for i in 0..v.len() {
+        out.push(OcEnch { name: v[i].name.clone(), level: v[i].level })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Combat data model
+// ---------------------------------------------------------------------------
+
+
+@derive(Copy)
+struct OcWeaponInfo {
+    item_damage_per_attack: i32,
+    disable_blocking_for_seconds: f32,
+}
+
+@derive(Copy)
+struct OcItemDamageFunction {
+    threshold: f32,
+    base: f32,
+    factor: f32,
+}
+
+struct OcDamageReduction {
+    horizontal_blocking_angle: f32,
+    has_type: bool,
+    type_tag: str,
+    base: f32,
+    factor: f32,
+}
+
+struct OcBlocksAttacks {
+    block_delay_seconds: f32,
+    disable_cooldown_scale: f32,
+    damage_reductions: Vec<OcDamageReduction>,
+    item_damage: OcItemDamageFunction,
+    has_bypassed_by: bool,
+    bypassed_by_tag: str,
+}
+
+struct OcDamageSource {
+    ty: OcDamageType,
+    is_direct_flag: Option<bool>,
+    causing_is_living_non_player: bool,
+    source_position: Option<(f64, f64, f64)>,
+    direct_is_arrow: bool,
+}
+
+struct OcArmorPiece {
+    slot: u8,
+    present: bool,
+    damageable: bool,
+    equippable: bool,
+    enchants: Vec<OcEnch>,
+}
+
+struct OcHurtOut {
+    dealt: f32,
+    absorption: f32,
+    armor_damage: Vec<(u8, i32)>,
+}
+
+@derive(Copy)
+struct OcVictimInfo {
+    smite_sensitive: bool,
+    bane_sensitive: bool,
+    impaling_sensitive: bool,
+}
+
+@derive(Copy)
+struct OcAttacker {
+    attack_damage: f64,
+    attack_speed: f64,
+    attack_knockback: f64,
+    ticks: i32,
+    sprint: bool,
+    ground: bool,
+    fall: f64,
+    climb: bool,
+    water: bool,
+    blind: bool,
+    passenger: bool,
+    sweeping: f64,
+    known_x: f64,
+    known_z: f64,
+    movement_speed: f64,
+}
+
+priv fn oc_weapon_info_from_tag(tag: xb_nbt.NbtTag) -> Option<OcWeaponInfo> {
+    match tag {
+        .Compound(c) => {
+            let item_damage_per_attack = (oc_nbt_f64(c, "item_damage_per_attack") ?? 1.0f64).to_i32()
+            let disable_blocking_for_seconds = (oc_nbt_f64(c, "disable_blocking_for_seconds") ?? 0.0f64).to_f32()
+            .Some(OcWeaponInfo {
+                item_damage_per_attack: item_damage_per_attack,
+                disable_blocking_for_seconds: disable_blocking_for_seconds,
+            })
+        },
+        _ => .None,
+    }
+}
+
+priv fn oc_parse_blocks_attacks(tag: xb_nbt.NbtTag) -> Option<OcBlocksAttacks> {
+    match tag {
+        .Compound(c) => {
+            let reductions: Vec<OcDamageReduction> = []
+            match c.get_list("damage_reductions") {
+                .Some(list) => {
+                    for i in 0..list.len() {
+                        match list.get_compound(i) {
+                            .Some(rc) => {
+                                let angle = (oc_nbt_f64(rc, "horizontal_blocking_angle") ?? 90.0f64).to_f32()
+                                let has_type = false
+                                let type_tag = ""
+                                match rc.get_str("type") {
+                                    .Some(s) => {
+                                        has_type = true
+                                        type_tag = s
+                                    },
+                                    .None => {},
+                                }
+                                let base = (oc_nbt_f64(rc, "base") ?? 0.0f64).to_f32()
+                                let factor = (oc_nbt_f64(rc, "factor") ?? 0.0f64).to_f32()
+                                reductions.push(OcDamageReduction {
+                                    horizontal_blocking_angle: angle,
+                                    has_type: has_type,
+                                    type_tag: type_tag,
+                                    base: base,
+                                    factor: factor,
+                                })
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {
+                    reductions.push(OcDamageReduction {
+                        horizontal_blocking_angle: 90.0f32,
+                        has_type: false,
+                        type_tag: "",
+                        base: 0.0f32,
+                        factor: 1.0f32,
+                    })
+                },
+            }
+            let idm = OcItemDamageFunction { threshold: 1.0f32, base: 0.0f32, factor: 1.0f32 }
+            match c.get_compound("item_damage") {
+                .Some(idc) => {
+                    idm.threshold = (oc_nbt_f64(idc, "threshold") ?? 1.0f64).to_f32()
+                    idm.base = (oc_nbt_f64(idc, "base") ?? 0.0f64).to_f32()
+                    idm.factor = (oc_nbt_f64(idc, "factor") ?? 1.0f64).to_f32()
+                },
+                .None => {},
+            }
+            let has_bypassed_by = false
+            let bypassed_by_tag = ""
+            match c.get_str("bypassed_by") {
+                .Some(s) => {
+                    has_bypassed_by = true
+                    bypassed_by_tag = s
+                },
+                .None => {},
+            }
+            let block_delay_seconds = (oc_nbt_f64(c, "block_delay_seconds") ?? 0.0f64).to_f32()
+            let disable_cooldown_scale = (oc_nbt_f64(c, "disable_cooldown_scale") ?? 1.0f64).to_f32()
+            .Some(OcBlocksAttacks {
+                block_delay_seconds: block_delay_seconds,
+                disable_cooldown_scale: disable_cooldown_scale,
+                damage_reductions: reductions,
+                item_damage: idm,
+                has_bypassed_by: has_bypassed_by,
+                bypassed_by_tag: bypassed_by_tag,
+            })
+        },
+        _ => .None,
+    }
+}
+
+priv fn oc_source_for(c: std.json.Cursor, data: OcData) -> Result<OcDamageSource, str> {
+    let name = match oc_jstr(c, "damage_type") {
+        .Some(v) => v,
+        .None => return .Err("no damage_type"),
+    }
+    let dt_opt = oc_dt_lookup(data, name)
+    let .Some(ty) = dt_opt else { return .Err("damage type $name") }
+    .Ok(OcDamageSource {
+        ty: ty,
+        is_direct_flag: .None,
+        causing_is_living_non_player: false,
+        source_position: .None,
+        direct_is_arrow: false,
+    })
+}
+
+priv fn oc_fixed_source(data: OcData, type_name: str) -> OcDamageSource {
+    let ty = match oc_dt_lookup(data, type_name) {
+        .Some(t) => t,
+        .None => OcDamageType { id: 0u32, name: "", msg_id: "", scaling: 0u8, death_message_type: 0u8 },
+    }
+    OcDamageSource {
+        ty: ty,
+        is_direct_flag: .None,
+        causing_is_living_non_player: false,
+        source_position: .None,
+        direct_is_arrow: false,
+    }
+}
+
+priv fn oc_source_is(data: OcData, s: OcDamageSource, tag: str) -> bool {
+    oc_dt_is(data, s.ty, tag)
+}
+
+priv fn oc_source_scales(s: OcDamageSource) -> bool {
+    if s.ty.scaling == 2u8 {
+        true
+    } else if s.ty.scaling == 1u8 {
+        s.causing_is_living_non_player
+    } else {
+        false
+    }
+}
+
+priv fn oc_zombie_info() -> OcVictimInfo {
+    OcVictimInfo { smite_sensitive: true, bane_sensitive: false, impaling_sensitive: false }
+}
+
+priv fn oc_is_impale_target(name: str) -> bool {
+    name == "minecraft:zombie"
+        || name == "minecraft:drowned"
+        || name == "minecraft:squid"
+        || name == "minecraft:glow_squid"
+        || name == "minecraft:dolphin"
+        || name == "minecraft:guardian"
+        || name == "minecraft:elder_guardian"
+        || name == "minecraft:cow"
+        || name == "minecraft:cod"
+        || name == "minecraft:turtle"
+}
+
+priv fn oc_impaling_sensitive(name: str) -> bool {
+    name == "minecraft:squid"
+        || name == "minecraft:glow_squid"
+        || name == "minecraft:dolphin"
+        || name == "minecraft:guardian"
+        || name == "minecraft:elder_guardian"
+        || name == "minecraft:cod"
+        || name == "minecraft:turtle"
+}
+
+priv fn oc_attacker_from_case(c: std.json.Cursor) -> OcAttacker {
+    let attack_damage = oc_jf64(c, "attack_damage") ?? 1.0f64
+    let attack_speed = oc_jf64(c, "attack_speed") ?? 4.0f64
+    let attack_knockback = oc_jf64(c, "attack_knockback") ?? 0.0f64
+    let ticks = match oc_ji64(c, "ticks") {
+        .Some(v) => v.to_i32(),
+        .None => 0i32,
+    }
+    let ground = match oc_jbool(c, "ground") {
+        .Some(v) => v,
+        .None => true,
+    }
+    let fall = oc_jf64(c, "fall") ?? 0.0f64
+    let sweeping = oc_jf64(c, "sweeping") ?? 0.0f64
+    let known_x = match oc_jget(c, "known") {
+        .Some(k) => match oc_arr_at(k, 0u64) {
+            .Some(v) => oc_jf64_val(v) ?? 0.0f64,
+            .None => 0.0f64,
+        },
+        .None => 0.0f64,
+    }
+    let known_z = match oc_jget(c, "known") {
+        .Some(k) => match oc_arr_at(k, 1u64) {
+            .Some(v) => oc_jf64_val(v) ?? 0.0f64,
+            .None => 0.0f64,
+        },
+        .None => 0.0f64,
+    }
+    let movement_speed = oc_jf64(c, "movement_speed") ?? 0.1f64
+    OcAttacker {
+        attack_damage: attack_damage,
+        attack_speed: attack_speed,
+        attack_knockback: attack_knockback,
+        ticks: ticks,
+        sprint: oc_flag(c, "sprint"),
+        ground: ground,
+        fall: fall,
+        climb: oc_flag(c, "climb"),
+        water: oc_flag(c, "water"),
+        blind: oc_flag(c, "blind"),
+        passenger: oc_flag(c, "passenger"),
+        sweeping: sweeping,
+        known_x: known_x,
+        known_z: known_z,
+        movement_speed: movement_speed,
+    }
+}
+
+pub fn oc_can_critical_attack(a: OcAttacker) -> bool {
+    a.fall > 0.0f64
+        && !a.ground
+        && !a.climb
+        && !a.water
+        && !a.blind
+        && !a.passenger
+        && !a.sprint
+}
+
+pub fn oc_attack_strength_delay(speed: f64) -> f32 {
+    (1.0f64 / speed * 20.0f64).to_f32()
+}
+
+pub fn oc_attack_strength_scale(ticks: i32, speed: f64) -> f32 {
+    let delay = oc_attack_strength_delay(speed)
+    let v = (ticks.to_f32() + 0.5f32) / delay
+    oc_clamp_f32(v, 0.0f32, 1.0f32)
+}
+
+pub fn oc_base_damage_scale(scale: f32) -> f32 {
+    0.2f32 + scale * scale * 0.8f32
+}
+
+pub fn oc_modify_damage(enchants: Vec<OcEnch>, victim: OcVictimInfo, src: OcDamageSource, base: f32) -> f32 {
+    let value = base
+    for i in 0..enchants.len() {
+        let name = enchants[i].name
+        let level = enchants[i].level
+        if name == "minecraft:sharpness" {
+            value += 0.5f32 * level.to_f32() + 0.5f32
+        } else if name == "minecraft:smite" {
+            if victim.smite_sensitive {
+                value += 2.5f32 * level.to_f32()
+            }
+        } else if name == "minecraft:bane_of_arthropods" {
+            if victim.bane_sensitive {
+                value += 2.5f32 * level.to_f32()
+            }
+        } else if name == "minecraft:impaling" {
+            if victim.impaling_sensitive {
+                value += 2.5f32 * level.to_f32()
+            }
+        } else if name == "minecraft:power" {
+            if src.direct_is_arrow {
+                value += 0.5f32 * level.to_f32() + 0.5f32
+            }
+        }
+    }
+    value
+}
+
+pub fn oc_modify_knockback(enchants: Vec<OcEnch>, src: OcDamageSource, base: f32) -> f32 {
+    let value = base
+    for i in 0..enchants.len() {
+        let name = enchants[i].name
+        let level = enchants[i].level
+        if name == "minecraft:knockback" {
+            value += 1.0f32 * level.to_f32()
+        } else if name == "minecraft:punch" {
+            if src.direct_is_arrow {
+                value += 1.0f32 * level.to_f32()
+            }
+        }
+    }
+    value
+}
+
+pub fn oc_get_knockback(enchants: Vec<OcEnch>, src: OcDamageSource, attack_knockback: f32) -> f32 {
+    let kb = oc_modify_knockback(enchants, src, attack_knockback)
+    kb / 2.0f32
+}
+
+pub fn oc_damage_protection(data: OcData, pieces: Vec<OcArmorPiece>, src: OcDamageSource) -> f32 {
+    let total = 0.0f32
+    let bypass_inv = oc_source_is(data, src, "bypasses_invulnerability")
+    let is_fire = oc_source_is(data, src, "is_fire")
+    let is_explosion = oc_source_is(data, src, "is_explosion")
+    let is_projectile = oc_source_is(data, src, "is_projectile")
+    for i in 0..pieces.len() {
+        let p = pieces[i]
+        if !p.present {
+            continue
+        }
+        for j in 0..p.enchants.len() {
+            let name = p.enchants[j].name
+            let level = p.enchants[j].level
+            if name == "minecraft:protection" {
+                if !bypass_inv {
+                    total += 1.0f32 * level.to_f32()
+                }
+            } else if name == "minecraft:fire_protection" {
+                if is_fire && !bypass_inv {
+                    total += 2.0f32 * level.to_f32()
+                }
+            } else if name == "minecraft:blast_protection" {
+                if is_explosion && !bypass_inv {
+                    total += 2.0f32 * level.to_f32()
+                }
+            } else if name == "minecraft:projectile_protection" {
+                if is_projectile && !bypass_inv {
+                    total += 2.0f32 * level.to_f32()
+                }
+            }
+        }
+    }
+    total
+}
+
+pub fn oc_hurt_pipeline(
+    data: OcData,
+    damage_in: f32,
+    source: OcDamageSource,
+    armor: f32,
+    armor_toughness: f32,
+    absorption_in: f32,
+    resistance_amp: Option<i32>,
+    pieces: Vec<OcArmorPiece>,
+    helmet_present: bool,
+    is_player: bool,
+) -> OcHurtOut {
+    let _ = is_player
+    let damage = std.f32.max(damage_in, 0.0f32)
+    let absorption = absorption_in
+    let armor_damage: Vec<(u8, i32)> = []
+    if !oc_source_is(data, source, "bypasses_armor") {
+        if damage > 0.0f32 {
+            let durability_damage = std.f32.max(std.f32.floor(damage / 4.0f32), 1.0f32).to_i32()
+            for i in 0..pieces.len() {
+                let p = pieces[i]
+                if p.present && p.equippable && p.damageable {
+                    armor_damage.push((p.slot, durability_damage))
+                }
+            }
+        }
+        let total_armor = std.f32.floor(armor)
+        let toughness = 2.0f32 + armor_toughness / 4.0f32
+        let real_armor = oc_clamp_f32(total_armor - damage / toughness, total_armor * 0.2f32, 20.0f32)
+        let armor_fraction = real_armor / 25.0f32
+        damage = damage * (1.0f32 - armor_fraction)
+    }
+    if oc_source_is(data, source, "damages_helmet") && helmet_present {
+        damage *= 0.75f32
+    }
+    if !std.f32.is_finite(damage) {
+        damage = std.f32.MAX
+    }
+    if !oc_source_is(data, source, "bypasses_effects") {
+        match resistance_amp {
+            .Some(amp) => {
+                if !oc_source_is(data, source, "bypasses_resistance") {
+                    let absorb_value = (amp + 1i32) * 5i32
+                    let absorb = 25i32 - absorb_value
+                    let v = damage * absorb.to_f32()
+                    damage = std.f32.max(v / 25.0f32, 0.0f32)
+                }
+            },
+            .None => {},
+        }
+        if damage <= 0.0f32 {
+            damage = 0.0f32
+        } else if !oc_source_is(data, source, "bypasses_enchantments") {
+            let ep = oc_damage_protection(data, pieces, source)
+            if ep > 0.0f32 {
+                let real_armor = oc_clamp_f32(ep, 0.0f32, 20.0f32)
+                damage = damage * (1.0f32 - real_armor / 25.0f32)
+            }
+        }
+    }
+    let original = damage
+    let dealt = std.f32.max(damage - absorption, 0.0f32)
+    let absorbed = original - dealt
+    absorption = std.f32.max(absorption - absorbed, 0.0f32)
+    OcHurtOut { dealt: dealt, absorption: absorption, armor_damage: armor_damage }
+}
+
+priv fn oc_combat_armor_pieces(c: std.json.Cursor) -> Vec<OcArmorPiece> {
+    let out: Vec<OcArmorPiece> = []
+    let names = ["feet", "legs", "chest", "head"]
+    for i in 0..4u64 {
+        let name = names[i]
+        let present = false
+        let enchants: Vec<OcEnch> = []
+        match oc_jget(c, "slots") {
+            .Some(sc) => {
+                if oc_jkind(sc) is .Object {
+                    match oc_jget(sc, name) {
+                        .Some(vc) => {
+                            present = true
+                            enchants = oc_parse_enchants(.Some(vc))
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+        out.push(OcArmorPiece {
+            slot: i.to_u8(),
+            present: present,
+            damageable: present,
+            equippable: present,
+            enchants: enchants,
+        })
+    }
+    out
+}
+
+priv fn oc_combat_hurt_case(c: std.json.Cursor, data: OcData, is_absorb: bool) -> Result<str, str> {
+    let source = oc_source_for(c, data)?
+    let pieces = oc_combat_armor_pieces(c)
+    let resistance: Option<i32> = match oc_ji64(c, "resistance") {
+        .Some(v) => .Some(v.to_i32()),
+        .None => .None,
+    }
+    let absorption = match oc_jf64(c, "absorption") {
+        .Some(v) => v.to_f32(),
+        .None => 0.0f32,
+    }
+    let damage = match oc_jf64(c, "damage") {
+        .Some(v) => v.to_f32(),
+        .None => return .Err("no number damage"),
+    }
+    let armor = match oc_jf64(c, "armor") {
+        .Some(v) => v.to_f32(),
+        .None => return .Err("no number armor"),
+    }
+    let toughness = match oc_jf64(c, "armor_toughness") {
+        .Some(v) => v.to_f32(),
+        .None => return .Err("no number armor_toughness"),
+    }
+    let helmet_present = pieces[3u64].present
+    let out = oc_hurt_pipeline(data, damage, source, armor, toughness, absorption, resistance, pieces, helmet_present, false)
+    if is_absorb {
+        .Ok("value dealt=${oc_hex8(std.f32.to_bits(out.dealt))} left=${oc_hex8(std.f32.to_bits(out.absorption))}")
+    } else {
+        .Ok("value ${oc_hex8(std.f32.to_bits(out.dealt))}")
+    }
+}
+
+priv fn oc_combat_strength_case(c: std.json.Cursor) -> Result<str, str> {
+    let a = oc_attacker_from_case(c)
+    let speed = a.attack_speed
+    let delay = oc_attack_strength_delay(speed)
+    let scale = oc_attack_strength_scale(a.ticks, speed)
+    let factor = oc_base_damage_scale(scale)
+    .Ok("value delay=${oc_hex8(std.f32.to_bits(delay))} scale=${oc_hex8(std.f32.to_bits(scale))} factor=${oc_hex8(std.f32.to_bits(factor))}")
+}
+
+priv fn oc_combat_crit_case(c: std.json.Cursor) -> Result<str, str> {
+    let a = oc_attacker_from_case(c)
+    let ok = oc_can_critical_attack(a)
+    .Ok("value ${oc_b01(ok)}")
+}
+
+priv fn oc_combat_knockback_case(c: std.json.Cursor, data: OcData) -> Result<str, str> {
+    let a = oc_attacker_from_case(c)
+    let weapon = oc_parse_enchants(oc_jget(c, "weapon"))
+    let source = oc_source_for(c, data)?
+    let kb = oc_get_knockback(weapon, source, a.attack_knockback.to_f32())
+    .Ok("value ${oc_hex8(std.f32.to_bits(kb))}")
+}
+
+priv fn oc_combat_attack_case(c: std.json.Cursor, data: OcData) -> Result<str, str> {
+    let a = oc_attacker_from_case(c)
+    let weapon = oc_parse_enchants(oc_jget(c, "weapon"))
+    let source = oc_fixed_source(data, "minecraft:player_attack")
+    let victim = oc_zombie_info()
+    let scale = oc_attack_strength_scale(a.ticks, a.attack_speed)
+    let base0 = a.attack_damage.to_f32()
+    let enchanted = oc_modify_damage(weapon, victim, source, base0)
+    let magic = scale * (enchanted - base0)
+    let base = base0 * oc_base_damage_scale(scale)
+    let total = 0.0f32
+    let full = false
+    let crit = false
+    let kbattack = false
+    let kb = 0.0f32
+    let sweep = false
+    let sweep_dmg = 0.0f32
+    if base > 0.0f32 || magic > 0.0f32 {
+        full = scale > 0.9f32
+        kbattack = a.sprint && full
+        crit = full && oc_can_critical_attack(a)
+        let base_after_crit = base
+        if crit {
+            base_after_crit = base * 1.5f32
+        }
+        total = base_after_crit + magic
+        kb = oc_get_knockback(weapon, source, a.attack_knockback.to_f32())
+        if kbattack {
+            kb += 0.5f32
+        }
+        let sword_stats = weapon_stats_by_name("minecraft:diamond_sword")
+        let item_is_sword = sword_stats.class == WeaponClass.Sword
+        let max_speed = a.movement_speed * 2.5f64
+        let known_sq = a.known_x * a.known_x + a.known_z * a.known_z
+        sweep = full && !crit && !kbattack && a.ground && known_sq < max_speed * max_speed && item_is_sword
+        if sweep {
+            let sweep_base = 1.0f32 + a.sweeping.to_f32() * base_after_crit
+            let enchanted_sweep = oc_modify_damage(weapon, victim, source, sweep_base)
+            sweep_dmg = enchanted_sweep * scale
+        }
+    }
+    let full_s = oc_b01(full)
+    let crit_s = oc_b01(crit)
+    let kbattack_s = oc_b01(kbattack)
+    let sweep_s = oc_b01(sweep)
+    .Ok("value total=${oc_hex8(std.f32.to_bits(total))} magic=${oc_hex8(std.f32.to_bits(magic))} scale=${oc_hex8(std.f32.to_bits(scale))} full=$full_s crit=$crit_s kbattack=$kbattack_s kb=${oc_hex8(std.f32.to_bits(kb))} sweep=$sweep_s sweep_dmg=${oc_hex8(std.f32.to_bits(sweep_dmg))}")
+}
+
+pub fn oc_block_delay_ticks(ba: OcBlocksAttacks) -> i32 {
+    std.f32.round(ba.block_delay_seconds * 20.0f32).to_i32()
+}
+
+pub fn oc_is_blocking(data: OcData, using: bool, block_elapsed_ticks: i32, ba: OcBlocksAttacks, source: OcDamageSource) -> bool {
+    if !using {
+        return false
+    }
+    if ba.has_bypassed_by {
+        let tag = oc_strip_hash(ba.bypassed_by_tag)
+        if oc_source_is(data, source, tag) {
+            return false
+        }
+    }
+    block_elapsed_ticks >= oc_block_delay_ticks(ba)
+}
+
+pub fn oc_blocking_angle(victim_x: f64, victim_z: f64, victim_yaw_deg: f32, source_x: f64, source_z: f64) -> f64 {
+    let real_y_rot = -victim_yaw_deg * xb_math.DEG_TO_RAD
+    let view_x = xb_math.sin_f32(real_y_rot).to_f64()
+    let view_z = xb_math.cos_f32(real_y_rot).to_f64()
+    let dx = source_x - victim_x
+    let dz = source_z - victim_z
+    let dist = std.f64.sqrt(dx * dx + dz * dz)
+    let nx = 0.0f64
+    let nz = 0.0f64
+    if dist >= 9.999999747378752e-6 {
+        nx = dx / dist
+        nz = dz / dist
+    }
+    std.f64.acos(nx * view_x + nz * view_z)
+}
+
+pub fn oc_item_damage_apply(f: OcItemDamageFunction, dealt_damage: f32) -> i32 {
+    if dealt_damage < f.threshold {
+        0i32
+    } else {
+        xb_math.floor_f32(f.base + f.factor * dealt_damage)
+    }
+}
+
+pub fn oc_disable_blocking_ticks(ba: OcBlocksAttacks, base_seconds: f32) -> i32 {
+    let seconds = base_seconds * ba.disable_cooldown_scale
+    if seconds > 0.0f32 {
+        std.f32.round(seconds * 20.0f32).to_i32()
+    } else {
+        0i32
+    }
+}
+
+pub fn oc_resolve_blocked_damage(data: OcData, ba: OcBlocksAttacks, source: OcDamageSource, dealt_damage: f32, angle: f64) -> f32 {
+    let blocked = 0.0f32
+    for i in 0..ba.damage_reductions.len() {
+        let r = ba.damage_reductions[i]
+        let limit = (xb_math.DEG_TO_RAD * r.horizontal_blocking_angle).to_f64()
+        if angle > limit {
+            continue
+        }
+        if r.has_type {
+            let in_set = false
+            if r.type_tag.starts_with("#") {
+                in_set = oc_source_is(data, source, oc_strip_hash(r.type_tag))
+            } else {
+                in_set = oc_dt_is_type(source.ty, r.type_tag)
+            }
+            if !in_set {
+                continue
+            }
+        }
+        blocked += xb_math.clamp_finite_f32(r.base + r.factor * dealt_damage, 0.0f32, dealt_damage)
+    }
+    xb_math.clamp_finite_f32(blocked, 0.0f32, dealt_damage)
+}
+
+priv fn oc_combat_block_case(c: std.json.Cursor, data: OcData) -> Result<str, str> {
+    let shield_tag = oc_item_comp_tag(data, "minecraft:shield", "minecraft:blocks_attacks")?
+    let shield_opt = oc_parse_blocks_attacks(shield_tag)
+    let .Some(shield) = shield_opt else { return .Err("shield blocks_attacks") }
+    let sx = match oc_jf64(c, "sx") {
+        .Some(v) => v,
+        .None => return .Err("no number sx"),
+    }
+    let sz = match oc_jf64(c, "sz") {
+        .Some(v) => v,
+        .None => return .Err("no number sz"),
+    }
+    let yaw_f = match oc_jf64(c, "yaw") {
+        .Some(v) => v,
+        .None => return .Err("no number yaw"),
+    }
+    let damage_f = match oc_jf64(c, "damage") {
+        .Some(v) => v,
+        .None => return .Err("no number damage"),
+    }
+    let yaw = yaw_f.to_f32()
+    let damage = damage_f.to_f32()
+    let source = oc_source_for(c, data)?
+    source.source_position = .Some((sx, 64.0f64, sz))
+    let angle = oc_blocking_angle(0.5f64, 0.5f64, yaw, sx, sz)
+    let gate = oc_is_blocking(data, true, 2147483647i32, shield, source)
+    let blocked = 0.0f32
+    if damage > 0.0f32 && gate {
+        blocked = oc_resolve_blocked_damage(data, shield, source, damage, angle)
+    }
+    let durability = 0i32
+    if damage > 0.0f32 && gate {
+        durability = oc_item_damage_apply(shield.item_damage, blocked)
+    }
+    let ticks = 0i32
+    if oc_flag(c, "axe") && blocked > 0.0f32 {
+        let axe_tag = oc_item_comp_tag(data, "minecraft:iron_axe", "minecraft:weapon")?
+        let weapon_opt = oc_weapon_info_from_tag(axe_tag)
+        let .Some(weapon) = weapon_opt else { return .Err("axe weapon component") }
+        let seconds = weapon.disable_blocking_for_seconds
+        if seconds > 0.0f32 {
+            ticks = oc_disable_blocking_ticks(shield, seconds)
+        }
+    }
+    let angle_text = if std.f64.is_nan(angle) { "nan" } else { oc_hex8(std.f32.to_bits(angle.to_f32())) }
+    .Ok("value blocked=${oc_hex8(std.f32.to_bits(blocked))} angle=$angle_text dur=$durability ticks=$ticks")
+}
+
+priv fn oc_combat_difficulty_case(c: std.json.Cursor, data: OcData) -> Result<str, str> {
+    let source = oc_source_for(c, data)?
+    let causer_zombie = match oc_jstr(c, "causer") {
+        .Some(s) => s == "zombie",
+        .None => false,
+    }
+    source.causing_is_living_non_player = causer_zombie
+    let diff_s = match oc_jstr(c, "difficulty") {
+        .Some(s) => s,
+        .None => return .Err("no difficulty"),
+    }
+    let diff_code = 0u8
+    if diff_s == "peaceful" {
+        diff_code = 0u8
+    } else if diff_s == "easy" {
+        diff_code = 1u8
+    } else if diff_s == "normal" {
+        diff_code = 2u8
+    } else if diff_s == "hard" {
+        diff_code = 3u8
+    } else {
+        return .Err("difficulty $diff_s")
+    }
+    let damage = match oc_jf64(c, "damage") {
+        .Some(v) => v.to_f32(),
+        .None => return .Err("no number damage"),
+    }
+    let scales = oc_source_scales(source)
+    let scaled = damage
+    if scales {
+        if diff_code == 0u8 {
+            scaled = 0.0f32
+        } else if diff_code == 1u8 {
+            scaled = std.f32.min(damage / 2.0f32 + 1.0f32, damage)
+        } else if diff_code == 2u8 {
+            scaled = damage
+        } else {
+            scaled = damage * 3.0f32 / 2.0f32
+        }
+    }
+    .Ok("value ${oc_hex8(std.f32.to_bits(scaled))} scales=${oc_b01(scales)}")
+}
+
+pub fn oc_post_attack_ignite_ticks(enchants: Vec<OcEnch>, source_is_direct: bool) -> i32 {
+    let ticks = 0i32
+    if !source_is_direct {
+        return ticks
+    }
+    for i in 0..enchants.len() {
+        if enchants[i].name == "minecraft:fire_aspect" {
+            let duration = 4.0f32 * enchants[i].level.to_f32()
+            let t = xb_math.floor_f32(duration * 20.0f32)
+            if t > ticks {
+                ticks = t
+            }
+        }
+    }
+    ticks
+}
+
+priv fn oc_combat_fire_case(c: std.json.Cursor, data: OcData) -> Result<str, str> {
+    let weapon = oc_parse_enchants(oc_jget(c, "weapon"))
+    let ticks = oc_post_attack_ignite_ticks(weapon, true)
+    .Ok("value ticks=$ticks")
+}
+
+priv fn oc_combat_impale_case(c: std.json.Cursor, data: OcData) -> Result<str, str> {
+    let target = match oc_jstr(c, "target") {
+        .Some(s) => s,
+        .None => return .Err("no target"),
+    }
+    if !oc_is_impale_target(target) {
+        return .Err("target $target")
+    }
+    let base = match oc_jf64(c, "base") {
+        .Some(v) => v,
+        .None => return .Err("no number base"),
+    }
+    let weapon = oc_parse_enchants(oc_jget(c, "weapon"))
+    let source = oc_fixed_source(data, "minecraft:trident")
+    let victim = OcVictimInfo {
+        smite_sensitive: false,
+        bane_sensitive: false,
+        impaling_sensitive: oc_impaling_sensitive(target),
+    }
+    let dmg = oc_modify_damage(weapon, victim, source, base.to_f32())
+    .Ok("value ${oc_hex8(std.f32.to_bits(dmg))}")
+}
+
+priv fn oc_combat_punch_case(c: std.json.Cursor, data: OcData) -> Result<str, str> {
+    let bow = oc_parse_enchants(oc_jget(c, "bow"))
+    let source = oc_fixed_source(data, "minecraft:arrow")
+    let punch = oc_modify_knockback(bow, source, 0.0f32)
+    let vx = match oc_jf64(c, "vx") {
+        .Some(v) => v,
+        .None => return .Err("no number vx"),
+    }
+    if oc_jf64(c, "vy") is .None {
+        return .Err("no number vy")
+    }
+    let vz = match oc_jf64(c, "vz") {
+        .Some(v) => v,
+        .None => return .Err("no number vz"),
+    }
+    let resistance = match oc_jf64(c, "resistance") {
+        .Some(v) => v,
+        .None => return .Err("no number resistance"),
+    }
+    if punch <= 0.0f32 {
+        return .Ok("value none")
+    }
+    let len = std.f64.sqrt(vx * vx + vz * vz)
+    let flat_x = 0.0f64
+    let flat_z = 0.0f64
+    if len >= 9.999999747378752e-6 {
+        flat_x = vx / len
+        flat_z = vz / len
+    }
+    let factor = punch.to_f64() * 0.6f64 * std.f64.max(1.0f64 - resistance, 0.0f64)
+    let mx = flat_x * factor
+    let mz = flat_z * factor
+    if mx * mx + mz * mz > 0.0f64 {
+        .Ok("value ${oc_hex16(std.f64.to_bits(mx))} ${oc_hex16(std.f64.to_bits(mz))}")
+    } else {
+        .Ok("value none")
+    }
+}
+
+priv fn oc_combat_arrow_case(c: std.json.Cursor, data: OcData) -> Result<str, str> {
+    let vx = match oc_jf64(c, "vx") {
+        .Some(v) => v,
+        .None => return .Err("no number vx"),
+    }
+    let vy = match oc_jf64(c, "vy") {
+        .Some(v) => v,
+        .None => return .Err("no number vy"),
+    }
+    let vz = match oc_jf64(c, "vz") {
+        .Some(v) => v,
+        .None => return .Err("no number vz"),
+    }
+    let speed = std.f64.sqrt(vx * vx + vy * vy + vz * vz)
+    let base = match oc_jf64(c, "base") {
+        .Some(v) => v,
+        .None => return .Err("no number base"),
+    }
+    let base_after = base
+    match oc_jget(c, "bow") {
+        .Some(bow_c) => {
+            let enchants = oc_parse_enchants(.Some(bow_c))
+            let source = oc_fixed_source(data, "minecraft:arrow")
+            let victim = oc_zombie_info()
+            base_after = oc_modify_damage(enchants, victim, source, base.to_f32()).to_f64()
+        },
+        .None => {},
+    }
+    let pow = speed.to_f32().to_f64()
+    let prod = pow * base_after
+    let clamped = std.f64.min(std.f64.max(prod, 0.0f64), 2147483647.0f64)
+    let result = xb_math.ceil_f64(clamped)
+    .Ok("value $result")
+}
+
+pub fn oc_combat_run_case(c: std.json.Cursor, data: OcData) -> Result<str, str> {
+    let op = match oc_jstr(c, "op") {
+        .Some(s) => s,
+        .None => return .Err("no op"),
+    }
+    match op {
+        "hurt" => oc_combat_hurt_case(c, data, false),
+        "absorb" => oc_combat_hurt_case(c, data, true),
+        "knockback" => oc_combat_knockback_case(c, data),
+        "strength" => oc_combat_strength_case(c),
+        "crit" => oc_combat_crit_case(c),
+        "attack" => oc_combat_attack_case(c, data),
+        "block" => oc_combat_block_case(c, data),
+        "difficulty" => oc_combat_difficulty_case(c, data),
+        "fire" => oc_combat_fire_case(c, data),
+        "impale" => oc_combat_impale_case(c, data),
+        "punch" => oc_combat_punch_case(c, data),
+        "arrow" => oc_combat_arrow_case(c, data),
+        _ => .Err("op $op"),
+    }
+}
+
+
+pub fn oc_combat_run_case_json(line: str, data: OcData) -> Result<str, str> {
+    let line_bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(line_bytes.view_of())
+    match oc_cursor_kind(c) {
+        .Err(e) => .Err("json ${e}"),
+        .Ok(_) => oc_combat_run_case(c, data),
+    }
+}

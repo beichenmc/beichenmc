@@ -1,0 +1,533 @@
+/// Chunk-indexed `BlockEntityStore` for O(1) chunk load/save/unload and deterministic ticking.
+/// Zero host capabilities (`caps: []`).
+namespace xb_block_entities
+
+/// Events emitted by `BlockEntityStore.tick_all` and `tick_spawner_at`.
+pub enum BeTickEvent {
+    HopperPullGround { pos: xb_math.BlockPos }
+    HopperTransferred { pos: xb_math.BlockPos, target_pos: xb_math.BlockPos, pushed: bool, pulled: bool }
+    FurnaceLitChanged { pos: xb_math.BlockPos, lit: bool }
+    FurnaceSmelted { pos: xb_math.BlockPos }
+    SpawnerSpawn(SpawnerSpawnRequest)
+    BeaconPulse(BeaconEffectPulse)
+    JukeboxTicked { pos: xb_math.BlockPos, ticks_since_song_started: u64 }
+    BrewingChanged { pos: xb_math.BlockPos, brewed: bool, drop: xb_menu.ItemStack }
+}
+
+/// Chunk-indexed block entity storage keyed by `BlockPos.pack_long()`.
+pub struct BlockEntityStore {
+    pub entries: Map<i64, BlockEntity>,
+    pub by_chunk: Map<i64, Vec<i64>>,
+    pub lava_bucket_id: u32,
+    pub empty_bucket_id: u32,
+    pub blaze_powder_id: u32,
+    pub glass_bottle_id: u32,
+    priv sorted_keys: Vec<i64>,
+    priv keys_dirty: bool,
+    priv insert_order: Map<i64, u64>,
+    priv next_order: u64,
+    /// Bumped whenever block-entity item slots change outside player menu clicks.
+    pub content_revision: u64,
+}
+
+pub fn BlockEntityStore.new() -> BlockEntityStore {
+    BlockEntityStore {
+        entries: Map.new(),
+        by_chunk: Map.new(),
+        lava_bucket_id: 0u32,
+        empty_bucket_id: 0u32,
+        blaze_powder_id: xb_menu.FALLBACK_BLAZE_POWDER,
+        glass_bottle_id: xb_menu.FALLBACK_GLASS_BOTTLE,
+        sorted_keys: Vec.new(),
+        keys_dirty: false,
+        insert_order: Map.new(),
+        next_order: 0u64,
+        content_revision: 0u64,
+    }
+}
+
+/// Marks container content as changed so open menus refresh.
+pub fn BlockEntityStore.touch(mut s: BlockEntityStore) {
+    s.content_revision = s.content_revision.wrapping_add(1u64)
+}
+
+priv fn ensure_sorted_keys(mut s: BlockEntityStore) {
+    if !s.keys_dirty {
+        return
+    }
+    s.sorted_keys.clear()
+    let kv = s.entries.keys_view()
+    // Block entities tick in the order they were added to the world.
+    let pairs: Vec<(u64, i64)> = Vec.with_capacity(kv.len())
+    for i in 0..kv.len() {
+        pairs.push((s.insert_order.lookup(kv[i]) ?? 0u64, kv[i]))
+    }
+    pairs.sort()
+    for i in 0..pairs.len() {
+        s.sorted_keys.push(pairs[i].1)
+    }
+    s.keys_dirty = false
+}
+
+/// Returns the cached deterministically sorted list of block entity position keys.
+pub fn BlockEntityStore.sorted_keys_view(mut s: BlockEntityStore) -> [i64] {
+    ensure_sorted_keys(mut s)
+    s.sorted_keys.view_of()
+}
+
+pub fn BlockEntityStore.len(s: BlockEntityStore) -> u64 {
+    s.entries.len()
+}
+
+pub fn BlockEntityStore.is_empty(s: BlockEntityStore) -> bool {
+    s.entries.len() == 0
+}
+
+pub fn BlockEntityStore.chunk_keys_count(s: BlockEntityStore, cpos: xb_math.ChunkPos) -> u64 {
+    match s.by_chunk.get_view(cpos.pack_long()) {
+        .Some(keys) => keys.len(),
+        .None => 0,
+    }
+}
+
+priv fn add_chunk_index(mut by_chunk: Map<i64, Vec<i64>>, ckey: i64, pkey: i64) {
+    if by_chunk.remove(ckey) is .Some(keys) {
+        if !keys.contains(pkey) {
+            keys.push(pkey)
+        }
+        by_chunk.insert(ckey, move keys)
+    } else {
+        by_chunk.insert(ckey, [pkey])
+    }
+}
+
+priv fn remove_chunk_index(mut by_chunk: Map<i64, Vec<i64>>, ckey: i64, pkey: i64) {
+    let .Some(keys) = by_chunk.remove(ckey) else { return }
+    let idx_opt: Option<u64> = .None
+    for i in 0..keys.len() {
+        if keys[i] == pkey {
+            idx_opt = .Some(i)
+            break
+        }
+    }
+    if idx_opt is .Some(idx) {
+        let last = keys.len() - 1
+        if idx != last {
+            keys[idx] = keys[last]
+        }
+        let _ = keys.pop() catch { NotFound => 0i64 }
+    }
+    if !keys.is_empty() {
+        by_chunk.insert(ckey, move keys)
+    }
+}
+
+pub fn BlockEntityStore.insert(mut s: BlockEntityStore, pos: xb_math.BlockPos, move be: BlockEntity) {
+    let pkey = pos.pack_long()
+    let existed = s.entries.contains(pkey)
+    s.entries.insert(pkey, move be)
+    if !existed {
+        add_chunk_index(mut s.by_chunk, pos.chunk_pos().pack_long(), pkey)
+        if !s.insert_order.contains(pkey) {
+            let ord = s.next_order
+            s.next_order = ord + 1u64
+            s.insert_order.insert(pkey, ord)
+        }
+        s.keys_dirty = true
+    }
+}
+
+pub fn BlockEntityStore.get_view(s: BlockEntityStore, pos: xb_math.BlockPos) -> Option<view BlockEntity> {
+    s.entries.get_view(pos.pack_long())
+}
+
+pub fn BlockEntityStore.remove(mut s: BlockEntityStore, pos: xb_math.BlockPos) -> Option<BlockEntity> {
+    let pkey = pos.pack_long()
+    let removed = s.entries.remove(pkey)
+    if removed.is_some() {
+        remove_chunk_index(mut s.by_chunk, pos.chunk_pos().pack_long(), pkey)
+        s.keys_dirty = true
+    }
+    removed
+}
+
+/// Exports all block entities in chunk `cpos` as MC 26.4 Anvil `block_entities` compounds.
+pub fn BlockEntityStore.export_chunk_nbt(
+    s: BlockEntityStore,
+    cpos: xb_math.ChunkPos,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> Vec<xb_nbt.NbtCompound> {
+    let .Some(keys) = s.by_chunk.get_view(cpos.pack_long()) else { return [] }
+    let out: Vec<xb_nbt.NbtCompound> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let pkey = keys[i]
+        if s.entries.get_view(pkey) is .Some(be) {
+            let pos = xb_math.BlockPos.unpack_long(pkey)
+            out.push(encode_block_entity_nbt(pos, be, items_reg))
+        }
+    }
+    out
+}
+
+/// Imports Anvil `block_entities` compounds into chunk `cpos`, ignoring entries outside `cpos`
+/// or with invalid/unknown IDs.
+pub fn BlockEntityStore.import_chunk_nbt(
+    mut s: BlockEntityStore,
+    cpos: xb_math.ChunkPos,
+    list: [xb_nbt.NbtCompound],
+    items_reg: Option<view xb_data.ItemRegistry>,
+) {
+    for i in 0..list.len() {
+        if decode_block_entity_nbt(list[i], items_reg) is .Some((pos, be)) {
+            if pos.chunk_pos() == cpos {
+                s.insert(pos, move be)
+            }
+        }
+    }
+}
+
+/// Unloads and removes all block entities belonging to chunk `cpos`. Returns the count removed.
+pub fn BlockEntityStore.unload_chunk(mut s: BlockEntityStore, cpos: xb_math.ChunkPos) -> u64 {
+    let .Some(keys) = s.by_chunk.remove(cpos.pack_long()) else { return 0 }
+    let removed: u64 = 0
+    for i in 0..keys.len() {
+        if s.entries.remove(keys[i]).is_some() {
+            removed += 1
+        }
+        let _ = s.insert_order.remove(keys[i])
+    }
+    if removed > 0 {
+        s.keys_dirty = true
+    }
+    removed
+}
+
+/// Inserts one item from a source facing `source_facing` into the container at
+/// `pos` through the opposite face, using the same routing rules as a hopper.
+pub fn BlockEntityStore.insert_item_through_face(
+    mut s: BlockEntityStore,
+    pos: xb_math.BlockPos,
+    source_facing: u8,
+    recipes: xb_menu.RecipeBook,
+    current_tick: u64,
+    move stack: xb_menu.ItemStack,
+) -> bool {
+    let key = pos.pack_long()
+    let .Some(target) = s.entries.remove(key) else { return false }
+    let h = HopperBe.new(source_facing)
+    h.slots[0] = move stack
+    let blaze_bid = s.blaze_powder_id
+    let (moved, out) = push_from_hopper_into_entry(mut h, move target, recipes, current_tick, blaze_bid)
+    s.entries.insert(key, move out)
+    if moved {
+        s.content_revision = s.content_revision.wrapping_add(1u64)
+    }
+    moved
+}
+
+/// Sums total items across all block entities currently in the store.
+pub fn BlockEntityStore.total_items(s: BlockEntityStore) -> u64 {
+    let total: u64 = 0
+    let keys = s.entries.keys_view()
+    for i in 0..keys.len() {
+        if s.entries.get_view(keys[i]) is .Some(be) {
+            total += be.total_items()
+        }
+    }
+    total
+}
+
+priv fn push_from_hopper_into_entry(
+    mut h: HopperBe,
+    move target: BlockEntity,
+    recipes: xb_menu.RecipeBook,
+    current_tick: u64,
+    blaze_powder_id: u32,
+) -> (bool, BlockEntity) {
+    match move target {
+        .Chest(c) => {
+            let moved = hopper_push_into_container(mut h, mut c)
+            (moved, BlockEntity.Chest(move c))
+        },
+        .Barrel(c) => {
+            let moved = hopper_push_into_container(mut h, mut c)
+            (moved, BlockEntity.Barrel(move c))
+        },
+        .ShulkerBox(c) => {
+            let moved = hopper_push_into_container(mut h, mut c)
+            (moved, BlockEntity.ShulkerBox(move c))
+        },
+        .Hopper(dst) => {
+            let moved = hopper_push_into_hopper(mut h, mut dst, current_tick)
+            (moved, BlockEntity.Hopper(move dst))
+        },
+        .Furnace(f) => {
+            let moved = hopper_push_into_furnace_with_recipes(mut h, mut f, recipes)
+            (moved, BlockEntity.Furnace(move f))
+        },
+        .BrewingStand(s) => {
+            let moved = hopper_push_into_brewing(mut h, mut s, recipes, blaze_powder_id)
+            (moved, BlockEntity.BrewingStand(move s))
+        },
+        .Dispenser(d) => {
+            let moved = hopper_push_into_small_container(mut h, mut d.slots)
+            (moved, BlockEntity.Dispenser(move d))
+        },
+        .Dropper(d) => {
+            let moved = hopper_push_into_small_container(mut h, mut d.slots)
+            (moved, BlockEntity.Dropper(move d))
+        },
+        .Crafter(c) => {
+            let moved = hopper_push_into_crafter(mut h, mut c)
+            (moved, BlockEntity.Crafter(move c))
+        },
+        .ChiseledBookshelf(b) => {
+            let moved = hopper_push_into_bookshelf(mut h, mut b)
+            (moved, BlockEntity.ChiseledBookshelf(move b))
+        },
+        other => (false, move other),
+    }
+}
+
+priv fn pull_into_hopper_from_entry(
+    mut h: HopperBe,
+    move src: BlockEntity,
+    empty_bucket_id: u32,
+    glass_bottle_id: u32,
+) -> (bool, BlockEntity) {
+    match move src {
+        .Chest(c) => {
+            let moved = hopper_pull_from_container(mut h, mut c)
+            (moved, BlockEntity.Chest(move c))
+        },
+        .Barrel(c) => {
+            let moved = hopper_pull_from_container(mut h, mut c)
+            (moved, BlockEntity.Barrel(move c))
+        },
+        .ShulkerBox(c) => {
+            let moved = hopper_pull_from_container(mut h, mut c)
+            (moved, BlockEntity.ShulkerBox(move c))
+        },
+        .Hopper(above) => {
+            let moved = hopper_pull_from_hopper(mut h, mut above)
+            (moved, BlockEntity.Hopper(move above))
+        },
+        .Furnace(f) => {
+            let moved = hopper_pull_from_furnace(mut h, mut f, empty_bucket_id)
+            (moved, BlockEntity.Furnace(move f))
+        },
+        .BrewingStand(s) => {
+            let moved = hopper_pull_from_brewing(mut h, mut s, glass_bottle_id)
+            (moved, BlockEntity.BrewingStand(move s))
+        },
+        .Dispenser(d) => {
+            let moved = hopper_pull_from_small_container(mut h, mut d.slots)
+            (moved, BlockEntity.Dispenser(move d))
+        },
+        .Dropper(d) => {
+            let moved = hopper_pull_from_small_container(mut h, mut d.slots)
+            (moved, BlockEntity.Dropper(move d))
+        },
+        .Crafter(c) => {
+            let moved = hopper_pull_from_small_container(mut h, mut c.slots)
+            (moved, BlockEntity.Crafter(move c))
+        },
+        .ChiseledBookshelf(b) => {
+            let moved = hopper_pull_from_small_container(mut h, mut b.slots)
+            (moved, BlockEntity.ChiseledBookshelf(move b))
+        },
+        other => (false, move other),
+    }
+}
+
+priv fn is_pullable_block_entity(be: BlockEntity) -> bool {
+    match be {
+        .Chest(_) | .Barrel(_) | .ShulkerBox(_) | .Hopper(_) | .Furnace(_)
+        | .BrewingStand(_) | .Dispenser(_) | .Dropper(_) | .Crafter(_)
+        | .ChiseledBookshelf(_) => true,
+        _ => false,
+    }
+}
+
+/// Ticks a single spawner at `pos` with caller-supplied nearby player & matching entity counts.
+pub fn BlockEntityStore.tick_spawner_at(
+    mut s: BlockEntityStore,
+    pos: xb_math.BlockPos,
+    has_nearby_player: bool,
+    nearby_matching: u32,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_events: Vec<BeTickEvent>,
+) -> bool {
+    let pkey = pos.pack_long()
+    let .Some(be) = s.entries.remove(pkey) else { return false }
+    let spawned = false
+    let next_be = match move be {
+        .Spawner(sp) => {
+            if tick_spawner_be(mut sp, has_nearby_player, nearby_matching, mut rng) is .Some(req) {
+                out_events.push(BeTickEvent.SpawnerSpawn(SpawnerSpawnRequest {
+                    pos,
+                    entity_type: req.entity_type,
+                    count: req.count,
+                    spawn_range: req.spawn_range,
+                    entity_nbt: move req.entity_nbt,
+                }))
+                spawned = true
+            }
+            BlockEntity.Spawner(move sp)
+        },
+        other => move other,
+    }
+    s.entries.insert(pkey, move next_be)
+    spawned
+}
+
+/// Ticks all active hoppers (in deterministic position order), furnaces, beacons, and jukeboxes.
+/// Spawners require player-proximity context and should be ticked via `tick_spawner_at`.
+/// Zero heap allocations when the store is empty.
+pub fn BlockEntityStore.tick_all(
+    mut s: BlockEntityStore,
+    _world: xb_world_core.WorldMap,
+    recipes: xb_menu.RecipeBook,
+    current_tick: u64,
+    mut out_events: Vec<BeTickEvent>,
+) {
+    if s.entries.len() == 0 {
+        return
+    }
+
+    ensure_sorted_keys(mut s)
+    let lava_bid = s.lava_bucket_id
+    let empty_bid = s.empty_bucket_id
+    let blaze_bid = s.blaze_powder_id
+    let glass_bid = s.glass_bottle_id
+
+    for i in 0..s.sorted_keys.len() {
+        let pkey = s.sorted_keys[i]
+        let .Some(be) = s.entries.remove(pkey) else { continue }
+        let pos = xb_math.BlockPos.unpack_long(pkey)
+
+        match move be {
+            .Hopper(h) => {
+                let ready = hopper_begin_tick(mut h, current_tick)
+                if ready {
+                    let pushed = false
+                    let pulled = false
+                    let pull_ground = false
+                    let tpos = hopper_target_pos(pos, h.facing_dir)
+
+                    // 1. Push FIRST into target block entity at pos.offset(facing_dir).
+                    if !h.is_empty() {
+                        let tkey = tpos.pack_long()
+                        if tkey != pkey {
+                            if s.entries.remove(tkey) is .Some(target) {
+                                let (did_push, target_out) = push_from_hopper_into_entry(mut h, move target, recipes, current_tick, blaze_bid)
+                                pushed = did_push
+                                s.entries.insert(tkey, move target_out)
+                            }
+                        }
+                    }
+
+                    // 2. Pull SECOND from container directly above (pos.y + 1), else request ground pull.
+                    if !h.is_full() {
+                        let apos = pos.offset(0, 1, 0)
+                        let akey = apos.pack_long()
+                        let had_container_above = false
+                        if akey != pkey {
+                            if s.entries.remove(akey) is .Some(above) {
+                                if is_pullable_block_entity(above) {
+                                    had_container_above = true
+                                    let (did_pull, above_out) = pull_into_hopper_from_entry(mut h, move above, empty_bid, glass_bid)
+                                    pulled = did_pull
+                                    s.entries.insert(akey, move above_out)
+                                } else {
+                                    s.entries.insert(akey, move above)
+                                }
+                            }
+                        }
+                        if !had_container_above {
+                            pull_ground = true
+                        }
+                    }
+
+                    let out = hopper_finish_tick(
+                        mut h,
+                        HopperTickOutcome {
+                            moved: pushed || pulled,
+                            pushed,
+                            pulled,
+                            pull_ground,
+                        },
+                    )
+                    if out.moved {
+                        s.content_revision = s.content_revision.wrapping_add(1u64)
+                        out_events.push(BeTickEvent.HopperTransferred {
+                            pos,
+                            target_pos: tpos,
+                            pushed: out.pushed,
+                            pulled: out.pulled,
+                        })
+                    }
+                    if out.pull_ground {
+                        out_events.push(BeTickEvent.HopperPullGround { pos })
+                    }
+                }
+                s.entries.insert(pkey, BlockEntity.Hopper(move h))
+            },
+            .Furnace(f) => {
+                let out = tick_furnace_be_with_buckets(mut f, recipes, lava_bid, empty_bid)
+                if out.lit_changed {
+                    out_events.push(BeTickEvent.FurnaceLitChanged { pos, lit: f.lit })
+                }
+                if out.smelted_one {
+                    out_events.push(BeTickEvent.FurnaceSmelted { pos })
+                }
+                if out.smelted_one || out.fuel_consumed {
+                    s.content_revision = s.content_revision.wrapping_add(1u64)
+                }
+                s.entries.insert(pkey, BlockEntity.Furnace(move f))
+            },
+            .Beacon(b) => {
+                if tick_beacon_be(b, pos, current_tick) is .Some(pulse) {
+                    out_events.push(BeTickEvent.BeaconPulse(pulse))
+                }
+                s.entries.insert(pkey, BlockEntity.Beacon(move b))
+            },
+            .Jukebox(j) => {
+                if tick_jukebox_be(mut j) {
+                    out_events.push(BeTickEvent.JukeboxTicked {
+                        pos,
+                        ticks_since_song_started: j.ticks_since_song_started,
+                    })
+                }
+                s.entries.insert(pkey, BlockEntity.Jukebox(move j))
+            },
+            .BrewingStand(bs) => {
+                bs.blaze_powder_id = blaze_bid
+                let prev_time = bs.brew_time
+                let prev_fuel = bs.fuel_charges
+                let prev_ing = bs.ingredient.count
+                let brewed = xb_menu.tick_brewing(mut bs, recipes)
+                let dropped = std.mem.replace(mut bs.pending_drop, xb_menu.ItemStack.empty())
+                if brewed || bs.brew_time != prev_time || bs.fuel_charges != prev_fuel
+                    || bs.ingredient.count != prev_ing || !xb_menu.is_empty(dropped)
+                {
+                    s.content_revision = s.content_revision.wrapping_add(1u64)
+                    out_events.push(BeTickEvent.BrewingChanged { pos, brewed, drop: move dropped })
+                }
+                s.entries.insert(pkey, BlockEntity.BrewingStand(move bs))
+            },
+            .Crafter(c) => {
+                if c.crafting_ticks_remaining >= 0 {
+                    c.crafting_ticks_remaining -= 1
+                    if c.crafting_ticks_remaining < 0 && c.crafting {
+                        c.crafting = false
+                    }
+                }
+                s.entries.insert(pkey, BlockEntity.Crafter(move c))
+            },
+            other => {
+                s.entries.insert(pkey, move other)
+            },
+        }
+    }
+}

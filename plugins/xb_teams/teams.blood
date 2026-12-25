@@ -1,0 +1,1643 @@
+/// Pure-Blood team and clan management state engine for `xb_teams` (`caps: []`).
+///
+/// All runtime state lives inside `HotPluginContext` (`kv`, `flags`, `counters`, `lists`)
+/// so teams, roles, alliances, stats, and chat modes survive live `/xreload` swaps verbatim.
+/// Persistent snapshots are synced through `ctx.emit_save_plugin_data` /
+/// `ctx.emit_delete_plugin_data` and restored from `ctx.persisted_data` on `HOT_EVENT_LOAD`.
+///
+/// Every string stored into `ctx.*` maps, lists, or fields is wrapped with
+/// `xb_api.own_str(...)` to avoid dangling pointers into an unloaded `.so`'s `.rodata`.
+namespace xb_teams
+
+pub const PLUGIN_VERSION: str = "0.1.0"
+
+// Role hierarchy (Owner > Admin > Member).
+pub const ROLE_NONE: u8 = 0u8
+pub const ROLE_MEMBER: u8 = 1u8
+pub const ROLE_ADMIN: u8 = 2u8
+pub const ROLE_OWNER: u8 = 3u8
+
+// Chat mode discriminants stored per player in `ctx.counters`.
+pub const CHAT_PUBLIC: i64 = 0i64
+pub const CHAT_TEAM: i64 = 1i64
+pub const CHAT_ALLY: i64 = 2i64
+
+// Default policy constants.
+pub const MAX_TEAM_SIZE: u64 = 16u64
+pub const MAX_NAME_LEN: u64 = 16u64
+pub const MAX_TAG_LEN: u64 = 6u64
+pub const MAX_DESC_LEN: u64 = 80u64
+pub const INVITE_EXPIRY_TICKS: u64 = 2400u64
+pub const KILL_SCORE_POINTS: i64 = 10i64
+pub const DEATH_SCORE_PENALTY: i64 = 5i64
+pub const TOP_PAGE_SIZE: u64 = 10u64
+
+// Runtime state keys in `HotPluginContext`.
+pub const KEY_VERSION: str = "tm:version"
+pub const KEY_RELOADS: str = "tm:reloads"
+pub const KEY_TEAM_COUNT: str = "tm:team_count"
+pub const KEY_TEAMS_LIST: str = "tm:teams"
+
+// Persistence keys in `HotPluginContext.persisted_data`.
+pub const PERSIST_INDEX: str = "teams:index"
+pub const PERSIST_DATA_PREFIX: str = "teams:data:"
+
+/// Team home coordinates stored in world units.
+@derive(Show)
+pub struct TeamHome {
+    pub world: str,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// Snapshot of a team member entry.
+@derive(Show)
+pub struct MemberEntry {
+    pub lower: str,
+    pub display: str,
+    pub role: u8,
+}
+
+/// Full team record used for persistence and leaderboard ranking.
+@derive(Show)
+pub struct TeamRecord {
+    pub id: str,
+    pub name: str,
+    pub tag: str,
+    pub color: str,
+    pub desc: str,
+    pub pvp: bool,
+    pub kills: u64,
+    pub deaths: u64,
+    pub score: i64,
+    pub created_tick: u64,
+    pub home: Option<TeamHome>,
+    pub members: Vec<MemberEntry>,
+    pub allies: Vec<str>,
+    pub ally_requests: Vec<str>,
+}
+
+/// Result of a plugin operation carrying success flag and display text.
+@derive(Show)
+pub struct OpResult {
+    pub ok: bool,
+    pub message: str,
+}
+
+// ---------------------------------------------------------------------------
+// Text, parsing, and validation helpers
+// ---------------------------------------------------------------------------
+
+/// Returns an ASCII-lowercased copy of `s` (non-ASCII bytes preserved).
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Trims and ASCII-lowercases a lookup key.
+pub fn norm_key(raw: str) -> str {
+    to_ascii_lower(raw.trim())
+}
+
+/// Strips CR/LF bytes so single-line persistence records remain unambiguous.
+pub fn sanitize_single_line(raw: str) -> str {
+    let trimmed = raw.trim()
+    let b = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0u64..trimmed.len() {
+        let ch = trimmed.byte(i)
+        if ch != 10u8 && ch != 13u8 {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Strips CR/LF and `|` bytes from delimiter-separated fields.
+priv fn sanitize_pipe_field(raw: str) -> str {
+    let trimmed = raw.trim()
+    let b = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0u64..trimmed.len() {
+        let ch = trimmed.byte(i)
+        if ch != 10u8 && ch != 13u8 && ch != 124u8 {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+pub fn parse_i64_opt(s: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn f64_to_fixed4(v: f64) -> i64 {
+    let scaled = v * 10000.0
+    if scaled >= 0.0 {
+        (scaled + 0.5).to_i64()
+    } else {
+        (scaled - 0.5).to_i64()
+    }
+}
+
+priv fn fixed4_to_f64(n: i64) -> f64 {
+    n.to_f64() / 10000.0
+}
+
+pub fn role_label(role: u8) -> str {
+    if role == ROLE_OWNER { "Owner" }
+    else if role == ROLE_ADMIN { "Admin" }
+    else if role == ROLE_MEMBER { "Member" }
+    else { "None" }
+}
+
+/// Formats KDR to two decimal places using deterministic integer arithmetic.
+pub fn format_kdr(kills: u64, deaths: u64) -> str {
+    if deaths == 0u64 {
+        return "$kills.00"
+    }
+    let scaled = (kills * 100u64) / deaths
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    if frac < 10u64 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+/// Validates a team name or tag: ASCII letters, digits, `_`, or `-`.
+pub fn validate_ident(raw: str, max_len: u64) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return .Err("Must be 1 to $max_len characters long.")
+    }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_punct = b == 95u8 || b == 45u8
+        if !is_lower && !is_upper && !is_digit && !is_punct {
+            return .Err("Only letters, numbers, '_' and '-' are allowed.")
+        }
+    }
+    .Ok(trimmed.clone())
+}
+
+/// Maps a Minecraft color name to its scoreboard team color ordinal (`0..=15`).
+pub fn color_to_ordinal(raw: str) -> Option<u8> {
+    let c = norm_key(raw)
+    if c == "black" { .Some(0u8) }
+    else if c == "dark_blue" { .Some(1u8) }
+    else if c == "dark_green" { .Some(2u8) }
+    else if c == "dark_aqua" { .Some(3u8) }
+    else if c == "dark_red" { .Some(4u8) }
+    else if c == "dark_purple" { .Some(5u8) }
+    else if c == "gold" { .Some(6u8) }
+    else if c == "gray" { .Some(7u8) }
+    else if c == "dark_gray" { .Some(8u8) }
+    else if c == "blue" { .Some(9u8) }
+    else if c == "green" { .Some(10u8) }
+    else if c == "aqua" { .Some(11u8) }
+    else if c == "red" { .Some(12u8) }
+    else if c == "light_purple" { .Some(13u8) }
+    else if c == "yellow" { .Some(14u8) }
+    else if c == "white" { .Some(15u8) }
+    else { .None }
+}
+
+priv fn valid_colors_text() -> str {
+    "black, dark_blue, dark_green, dark_aqua, dark_red, dark_purple, gold, gray, dark_gray, blue, green, aqua, red, light_purple, yellow, white"
+}
+
+priv fn default_tag_for(name: str) -> str {
+    let n = if name.len() > MAX_TAG_LEN { MAX_TAG_LEN } else { name.len() }
+    name[0u64..n].clone()
+}
+
+// ---------------------------------------------------------------------------
+// State key builders
+// ---------------------------------------------------------------------------
+
+priv fn key_p2t(player_lower: str) -> str { "tm:p2t:$player_lower" }
+priv fn key_pid(player_lower: str) -> str { "tm:pid:$player_lower" }
+priv fn key_chat_mode(player_lower: str) -> str { "tm:chat:$player_lower" }
+priv fn key_invites(player_lower: str) -> str { "tm:inv:$player_lower" }
+
+/// Bytewise lexicographical comparison returning `-1`, `0`, or `1`.
+priv fn cmp_str(a: str, b: str) -> i32 {
+    let al = a.len()
+    let bl = b.len()
+    let min_len = if al < bl { al } else { bl }
+    for i in 0u64..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb {
+            return -1
+        }
+        if ab > bb {
+            return 1
+        }
+    }
+    if al < bl { -1 } else if al > bl { 1 } else { 0 }
+}
+
+priv fn key_ally_pair(tid_a: str, tid_b: str) -> str {
+    if cmp_str(tid_a, tid_b) < 0 {
+        "tm:ally:$tid_a:$tid_b"
+    } else {
+        "tm:ally:$tid_b:$tid_a"
+    }
+}
+
+priv fn key_t_name(tid: str) -> str { "tm:t:$tid:name" }
+priv fn key_t_tag(tid: str) -> str { "tm:t:$tid:tag" }
+priv fn key_t_color(tid: str) -> str { "tm:t:$tid:color" }
+priv fn key_t_desc(tid: str) -> str { "tm:t:$tid:desc" }
+priv fn key_t_pvp(tid: str) -> str { "tm:t:$tid:pvp" }
+priv fn key_t_kills(tid: str) -> str { "tm:t:$tid:kills" }
+priv fn key_t_deaths(tid: str) -> str { "tm:t:$tid:deaths" }
+priv fn key_t_score(tid: str) -> str { "tm:t:$tid:score" }
+priv fn key_t_created(tid: str) -> str { "tm:t:$tid:created" }
+priv fn key_t_home(tid: str) -> str { "tm:t:$tid:home" }
+priv fn key_t_members(tid: str) -> str { "tm:t:$tid:members" }
+priv fn key_t_allies(tid: str) -> str { "tm:t:$tid:allies" }
+priv fn key_t_ally_reqs(tid: str) -> str { "tm:t:$tid:ally_reqs" }
+priv fn key_m_role(tid: str, lower: str) -> str { "tm:m:$tid:$lower:role" }
+priv fn key_m_disp(tid: str, lower: str) -> str { "tm:m:$tid:$lower:disp" }
+priv fn key_persist_team(tid: str) -> str { "$PERSIST_DATA_PREFIX$tid" }
+
+// ---------------------------------------------------------------------------
+// List helpers (all stored strings wrapped with `xb_api.own_str`)
+// ---------------------------------------------------------------------------
+
+priv fn get_list_copy(ctx: xb_api.HotPluginContext, key: str) -> Vec<str> {
+    match ctx.lists.get_view(key) {
+        .Some(view_items) => {
+            let out: Vec<str> = Vec.with_capacity(view_items.len())
+            for i in 0u64..view_items.len() {
+                out.push(xb_api.own_str(view_items[i]))
+            }
+            out
+        },
+        .None => [],
+    }
+}
+
+priv fn list_contains_item(ctx: xb_api.HotPluginContext, key: str, item: str) -> bool {
+    match ctx.lists.get_view(key) {
+        .Some(items) => {
+            for i in 0u64..items.len() {
+                if items[i] == item {
+                    return true
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn list_add_unique(mut ctx: xb_api.HotPluginContext, key: str, item: str) {
+    let items = get_list_copy(ctx, key)
+    for i in 0u64..items.len() {
+        if items[i] == item {
+            return
+        }
+    }
+    items.push(xb_api.own_str(item))
+    ctx.lists.insert(xb_api.own_str(key), move items)
+}
+
+priv fn list_remove_item(mut ctx: xb_api.HotPluginContext, key: str, item: str) -> bool {
+    let .Some(existing) = ctx.lists.remove(key) else { return false }
+    let kept: Vec<str> = Vec.with_capacity(existing.len())
+    let removed = false
+    for i in 0u64..existing.len() {
+        if existing[i] == item {
+            removed = true
+        } else {
+            kept.push(xb_api.own_str(existing[i]))
+        }
+    }
+    if !kept.is_empty() {
+        ctx.lists.insert(xb_api.own_str(key), move kept)
+    }
+    removed
+}
+
+// ---------------------------------------------------------------------------
+// Basic lookups and online-ID tracking
+// ---------------------------------------------------------------------------
+
+pub fn team_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_TEAM_COUNT) ?? 0i64
+}
+
+pub fn team_exists(ctx: xb_api.HotPluginContext, tid: str) -> bool {
+    ctx.kv.contains(key_t_name(tid))
+}
+
+/// O(1) lookup returning the canonical lowercase team ID for `player_name`.
+pub fn player_team_id(ctx: xb_api.HotPluginContext, player_name: str) -> Option<str> {
+    let lower = norm_key(player_name)
+    if lower.is_empty() {
+        return .None
+    }
+    ctx.kv.lookup(key_p2t(lower))
+}
+
+/// Returns the player's role inside `tid` (`ROLE_NONE` if not a member).
+pub fn member_role(ctx: xb_api.HotPluginContext, tid: str, player_name: str) -> u8 {
+    let lower = norm_key(player_name)
+    let v = ctx.counters.lookup(key_m_role(tid, lower)) ?? 0i64
+    v.to_u8()
+}
+
+pub fn player_chat_mode(ctx: xb_api.HotPluginContext, player_name: str) -> i64 {
+    let lower = norm_key(player_name)
+    ctx.counters.lookup(key_chat_mode(lower)) ?? CHAT_PUBLIC
+}
+
+pub fn set_player_chat_mode(mut ctx: xb_api.HotPluginContext, player_name: str, mode: i64) {
+    let lower = norm_key(player_name)
+    if lower.is_empty() {
+        return
+    }
+    if mode == CHAT_PUBLIC {
+        let _ = ctx.counters.remove(key_chat_mode(lower))
+    } else {
+        ctx.counters.insert(xb_api.own_str(key_chat_mode(lower)), mode)
+    }
+}
+
+/// Tracks a player's online connection ID so team/ally chat can route `SendMessage` actions.
+pub fn record_online_player(mut ctx: xb_api.HotPluginContext, player_name: str, actor_id: u64) {
+    if actor_id == 0u64 {
+        return
+    }
+    let lower = norm_key(player_name)
+    if lower.is_empty() {
+        return
+    }
+    ctx.counters.insert(xb_api.own_str(key_pid(lower)), actor_id.cast_signed())
+}
+
+pub fn remove_online_player(mut ctx: xb_api.HotPluginContext, player_name: str) {
+    let lower = norm_key(player_name)
+    if !lower.is_empty() {
+        let _ = ctx.counters.remove(key_pid(lower))
+    }
+}
+
+pub fn lookup_online_id(ctx: xb_api.HotPluginContext, player_lower: str) -> Option<u64> {
+    match ctx.counters.lookup(key_pid(player_lower)) {
+        .Some(v) if v > 0i64 => .Some(v.cast_unsigned()),
+        _ => .None,
+    }
+}
+
+/// Refreshes a member's stored display name if their username casing changed.
+pub fn refresh_member_display(mut ctx: xb_api.HotPluginContext, player_name: str) {
+    let lower = norm_key(player_name)
+    let .Some(tid) = ctx.kv.lookup(key_p2t(lower)) else { return }
+    let cur = ctx.kv.lookup(key_m_disp(tid, lower)) ?? ""
+    if cur != player_name {
+        ctx.kv.insert(xb_api.own_str(key_m_disp(tid, lower)), xb_api.own_str(player_name))
+        persist_team(mut ctx, tid)
+    }
+}
+
+pub fn team_pvp_enabled(ctx: xb_api.HotPluginContext, tid: str) -> bool {
+    ctx.flags.lookup(key_t_pvp(tid)) ?? false
+}
+
+/// O(1) check returning `true` when two teams are mutually allied.
+pub fn are_allied(ctx: xb_api.HotPluginContext, tid_a: str, tid_b: str) -> bool {
+    if tid_a == tid_b {
+        return false
+    }
+    ctx.flags.lookup(key_ally_pair(tid_a, tid_b)) ?? false
+}
+
+/// O(1) friendly-fire check for `HOT_EVENT_PLAYER_DAMAGE`.
+/// Returns `true` when damage from `attacker_name` to `victim_name` should be cancelled.
+pub fn should_cancel_damage(
+    ctx: xb_api.HotPluginContext,
+    victim_name: str,
+    attacker_name: str,
+) -> bool {
+    if team_count(ctx) <= 0i64 {
+        return false
+    }
+    if victim_name.is_empty() || attacker_name.is_empty() {
+        return false
+    }
+    let v_low = norm_key(victim_name)
+    let a_low = norm_key(attacker_name)
+    if v_low == a_low {
+        return false
+    }
+    let .Some(v_tid) = ctx.kv.lookup(key_p2t(v_low)) else { return false }
+    let .Some(a_tid) = ctx.kv.lookup(key_p2t(a_low)) else { return false }
+    if v_tid == a_tid {
+        return !team_pvp_enabled(ctx, v_tid)
+    }
+    are_allied(ctx, v_tid, a_tid)
+}
+
+// ---------------------------------------------------------------------------
+// Home encode / decode (fixed-point 1/10000 block for exact lossless round-trips)
+// ---------------------------------------------------------------------------
+
+priv fn encode_home(home: TeamHome) -> str {
+    let w = sanitize_pipe_field(home.world)
+    let fx = f64_to_fixed4(home.x)
+    let fy = f64_to_fixed4(home.y)
+    let fz = f64_to_fixed4(home.z)
+    "$w|$fx|$fy|$fz"
+}
+
+priv fn decode_home(raw: str) -> Option<TeamHome> {
+    let parts = raw.split("|")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let world = parts[0].trim()
+    if world.is_empty() {
+        return .None
+    }
+    let .Some(fx) = parse_i64_opt(parts[1]) else { return .None }
+    let .Some(fy) = parse_i64_opt(parts[2]) else { return .None }
+    let .Some(fz) = parse_i64_opt(parts[3]) else { return .None }
+    .Some(TeamHome {
+        world: xb_api.own_str(world),
+        x: fixed4_to_f64(fx),
+        y: fixed4_to_f64(fy),
+        z: fixed4_to_f64(fz),
+    })
+}
+
+pub fn get_team_home(ctx: xb_api.HotPluginContext, tid: str) -> Option<TeamHome> {
+    let raw = ctx.kv.lookup(key_t_home(tid)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    decode_home(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Record loading, persistence, and scoreboard sync
+// ---------------------------------------------------------------------------
+
+/// Reads a full `TeamRecord` snapshot from `HotPluginContext`.
+pub fn load_team_record(ctx: xb_api.HotPluginContext, tid: str) -> Option<TeamRecord> {
+    let .Some(name) = ctx.kv.lookup(key_t_name(tid)) else { return .None }
+    let tag = ctx.kv.lookup(key_t_tag(tid)) ?? ""
+    let color = ctx.kv.lookup(key_t_color(tid)) ?? "aqua"
+    let desc = ctx.kv.lookup(key_t_desc(tid)) ?? ""
+    let pvp = team_pvp_enabled(ctx, tid)
+    let kills = (ctx.counters.lookup(key_t_kills(tid)) ?? 0i64).cast_unsigned()
+    let deaths = (ctx.counters.lookup(key_t_deaths(tid)) ?? 0i64).cast_unsigned()
+    let score = ctx.counters.lookup(key_t_score(tid)) ?? 0i64
+    let created_tick = (ctx.counters.lookup(key_t_created(tid)) ?? 0i64).cast_unsigned()
+    let home = get_team_home(ctx, tid)
+
+    let member_lowers = get_list_copy(ctx, key_t_members(tid))
+    let members: Vec<MemberEntry> = Vec.with_capacity(member_lowers.len())
+    for i in 0u64..member_lowers.len() {
+        let low = member_lowers[i].clone()
+        let disp = ctx.kv.lookup(key_m_disp(tid, low)) ?? low.clone()
+        let role_i = ctx.counters.lookup(key_m_role(tid, low)) ?? 1i64
+        members.push(MemberEntry {
+            lower: xb_api.own_str(low),
+            display: xb_api.own_str(disp),
+            role: role_i.to_u8(),
+        })
+    }
+
+    let allies = get_list_copy(ctx, key_t_allies(tid))
+    let ally_requests = get_list_copy(ctx, key_t_ally_reqs(tid))
+
+    .Some(TeamRecord {
+        id: xb_api.own_str(tid),
+        name: xb_api.own_str(name),
+        tag: xb_api.own_str(tag),
+        color: xb_api.own_str(color),
+        desc: xb_api.own_str(desc),
+        pvp,
+        kills,
+        deaths,
+        score,
+        created_tick,
+        home,
+        members,
+        allies,
+        ally_requests,
+    })
+}
+
+priv fn serialize_team(rec: TeamRecord) -> str {
+    let lines: Vec<str> = Vec.with_capacity(16)
+    lines.push("id=${rec.id}")
+    lines.push("name=${sanitize_single_line(rec.name)}")
+    lines.push("tag=${sanitize_single_line(rec.tag)}")
+    lines.push("color=${sanitize_single_line(rec.color)}")
+    lines.push("desc=${sanitize_single_line(rec.desc)}")
+    let pvp_s = if rec.pvp { "1" } else { "0" }
+    lines.push("pvp=$pvp_s")
+    lines.push("kills=${rec.kills}")
+    lines.push("deaths=${rec.deaths}")
+    lines.push("score=${rec.score}")
+    lines.push("created=${rec.created_tick}")
+    if rec.home is .Some(h) {
+        lines.push("home=${encode_home(h)}")
+    }
+    for i in 0u64..rec.members.len() {
+        let m = rec.members[i]
+        let disp = sanitize_pipe_field(m.display)
+        lines.push("m=${m.role.to_u64()}|${m.lower}|$disp")
+    }
+    for i in 0u64..rec.allies.len() {
+        lines.push("a=${rec.allies[i]}")
+    }
+    for i in 0u64..rec.ally_requests.len() {
+        lines.push("r=${rec.ally_requests[i]}")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn deserialize_team(raw: str) -> Option<TeamRecord> {
+    let id = ""
+    let name = ""
+    let tag = ""
+    let color = "aqua"
+    let desc = ""
+    let pvp = false
+    let kills: u64 = 0u64
+    let deaths: u64 = 0u64
+    let score: i64 = 0i64
+    let created_tick: u64 = 0u64
+    let home: Option<TeamHome> = .None
+    let members: Vec<MemberEntry> = []
+    let allies: Vec<str> = []
+    let ally_requests: Vec<str> = []
+
+    let lines = raw.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("id=") {
+            id = norm_key(line[3u64..line.len()])
+        } else if line.starts_with("name=") {
+            name = line[5u64..line.len()].clone()
+        } else if line.starts_with("tag=") {
+            tag = line[4u64..line.len()].clone()
+        } else if line.starts_with("color=") {
+            color = norm_key(line[6u64..line.len()])
+        } else if line.starts_with("desc=") {
+            desc = line[5u64..line.len()].clone()
+        } else if line.starts_with("pvp=") {
+            pvp = line[4u64..line.len()].trim() == "1"
+        } else if line.starts_with("kills=") {
+            if parse_u64_opt(line[6u64..line.len()]) is .Some(v) {
+                kills = v
+            }
+        } else if line.starts_with("deaths=") {
+            if parse_u64_opt(line[7u64..line.len()]) is .Some(v) {
+                deaths = v
+            }
+        } else if line.starts_with("score=") {
+            if parse_i64_opt(line[6u64..line.len()]) is .Some(v) {
+                score = v
+            }
+        } else if line.starts_with("created=") {
+            if parse_u64_opt(line[8u64..line.len()]) is .Some(v) {
+                created_tick = v
+            }
+        } else if line.starts_with("home=") {
+            home = decode_home(line[5u64..line.len()])
+        } else if line.starts_with("m=") {
+            let payload = xb_api.own_str(line[2u64..line.len()])
+            let parts = payload.split("|")
+            if parts.len() == 3u64 {
+                if parse_u64_opt(parts[0]) is .Some(rv) {
+                    let low = norm_key(parts[1])
+                    let disp = parts[2].trim()
+                    if !low.is_empty() {
+                        let final_disp = if disp.is_empty() { low.clone() } else { disp.clone() }
+                        members.push(MemberEntry {
+                            lower: xb_api.own_str(low),
+                            display: xb_api.own_str(final_disp),
+                            role: rv.to_u8(),
+                        })
+                    }
+                }
+            }
+        } else if line.starts_with("a=") {
+            let a_id = norm_key(line[2u64..line.len()])
+            if !a_id.is_empty() {
+                allies.push(xb_api.own_str(a_id))
+            }
+        } else if line.starts_with("r=") {
+            let r_id = norm_key(line[2u64..line.len()])
+            if !r_id.is_empty() {
+                ally_requests.push(xb_api.own_str(r_id))
+            }
+        }
+    }
+
+    if id.is_empty() || name.is_empty() {
+        return .None
+    }
+    if color_to_ordinal(color).is_none() {
+        color = "aqua"
+    }
+    .Some(TeamRecord {
+        id: xb_api.own_str(id),
+        name: xb_api.own_str(name),
+        tag: xb_api.own_str(tag),
+        color: xb_api.own_str(color),
+        desc: xb_api.own_str(desc),
+        pvp,
+        kills,
+        deaths,
+        score,
+        created_tick,
+        home,
+        members,
+        allies,
+        ally_requests,
+    })
+}
+
+priv fn persist_index(mut ctx: xb_api.HotPluginContext) {
+    let ids = get_list_copy(ctx, KEY_TEAMS_LIST)
+    let joined = std.text.join(ids, ",")
+    ctx.emit_save_plugin_data(PERSIST_INDEX, joined)
+}
+
+priv fn persist_team(mut ctx: xb_api.HotPluginContext, tid: str) {
+    if load_team_record(ctx, tid) is .Some(rec) {
+        let encoded = serialize_team(rec)
+        ctx.emit_save_plugin_data(key_persist_team(tid), encoded)
+    }
+}
+
+priv fn delete_team_runtime(mut ctx: xb_api.HotPluginContext, tid: str) {
+    let members = get_list_copy(ctx, key_t_members(tid))
+    for i in 0u64..members.len() {
+        let low = members[i].clone()
+        let _ = ctx.kv.remove(key_p2t(low))
+        let _ = ctx.counters.remove(key_m_role(tid, low))
+        let _ = ctx.kv.remove(key_m_disp(tid, low))
+    }
+    let allies = get_list_copy(ctx, key_t_allies(tid))
+    for i in 0u64..allies.len() {
+        let _ = ctx.flags.remove(key_ally_pair(tid, allies[i]))
+    }
+    let _ = ctx.kv.remove(key_t_name(tid))
+    let _ = ctx.kv.remove(key_t_tag(tid))
+    let _ = ctx.kv.remove(key_t_color(tid))
+    let _ = ctx.kv.remove(key_t_desc(tid))
+    let _ = ctx.kv.remove(key_t_home(tid))
+    let _ = ctx.flags.remove(key_t_pvp(tid))
+    let _ = ctx.counters.remove(key_t_kills(tid))
+    let _ = ctx.counters.remove(key_t_deaths(tid))
+    let _ = ctx.counters.remove(key_t_score(tid))
+    let _ = ctx.counters.remove(key_t_created(tid))
+    let _ = ctx.lists.remove(key_t_members(tid))
+    let _ = ctx.lists.remove(key_t_allies(tid))
+    let _ = ctx.lists.remove(key_t_ally_reqs(tid))
+    let _ = list_remove_item(mut ctx, KEY_TEAMS_LIST, tid)
+}
+
+priv fn write_team_runtime(mut ctx: xb_api.HotPluginContext, rec: TeamRecord) {
+    let tid = rec.id.clone()
+    ctx.kv.insert(xb_api.own_str(key_t_name(tid)), xb_api.own_str(rec.name))
+    ctx.kv.insert(xb_api.own_str(key_t_tag(tid)), xb_api.own_str(rec.tag))
+    ctx.kv.insert(xb_api.own_str(key_t_color(tid)), xb_api.own_str(rec.color))
+    ctx.kv.insert(xb_api.own_str(key_t_desc(tid)), xb_api.own_str(rec.desc))
+    ctx.flags.insert(xb_api.own_str(key_t_pvp(tid)), rec.pvp)
+    ctx.counters.insert(xb_api.own_str(key_t_kills(tid)), rec.kills.cast_signed())
+    ctx.counters.insert(xb_api.own_str(key_t_deaths(tid)), rec.deaths.cast_signed())
+    ctx.counters.insert(xb_api.own_str(key_t_score(tid)), rec.score)
+    ctx.counters.insert(xb_api.own_str(key_t_created(tid)), rec.created_tick.cast_signed())
+    if rec.home is .Some(h) {
+        ctx.kv.insert(xb_api.own_str(key_t_home(tid)), xb_api.own_str(encode_home(h)))
+    } else {
+        let _ = ctx.kv.remove(key_t_home(tid))
+    }
+
+    let member_lowers: Vec<str> = Vec.with_capacity(rec.members.len())
+    for i in 0u64..rec.members.len() {
+        let m = rec.members[i]
+        member_lowers.push(xb_api.own_str(m.lower))
+        ctx.kv.insert(xb_api.own_str(key_p2t(m.lower)), xb_api.own_str(tid))
+        ctx.counters.insert(xb_api.own_str(key_m_role(tid, m.lower)), m.role.to_i64())
+        ctx.kv.insert(xb_api.own_str(key_m_disp(tid, m.lower)), xb_api.own_str(m.display))
+    }
+    ctx.lists.insert(xb_api.own_str(key_t_members(tid)), move member_lowers)
+
+    let ally_copy: Vec<str> = Vec.with_capacity(rec.allies.len())
+    for i in 0u64..rec.allies.len() {
+        let other = rec.allies[i].clone()
+        ally_copy.push(xb_api.own_str(other))
+        ctx.flags.insert(xb_api.own_str(key_ally_pair(tid, other)), true)
+    }
+    ctx.lists.insert(xb_api.own_str(key_t_allies(tid)), move ally_copy)
+
+    let req_copy: Vec<str> = Vec.with_capacity(rec.ally_requests.len())
+    for i in 0u64..rec.ally_requests.len() {
+        req_copy.push(xb_api.own_str(rec.ally_requests[i]))
+    }
+    ctx.lists.insert(xb_api.own_str(key_t_ally_reqs(tid)), move req_copy)
+
+    list_add_unique(mut ctx, KEY_TEAMS_LIST, tid)
+}
+
+/// Emits scoreboard `SetTeamMeta` for `tid` (or clears it when empty/disbanded).
+pub fn emit_team_meta_sync(mut ctx: xb_api.HotPluginContext, tid: str) {
+    let sb_name = "t_$tid"
+    match load_team_record(ctx, tid) {
+        .Some(rec) => {
+            let prefix = if rec.tag.is_empty() { "" } else { "[${rec.tag}] " }
+            let color_ord = color_to_ordinal(rec.color) ?? 11u8
+            let members: Vec<str> = Vec.with_capacity(rec.members.len())
+            for i in 0u64..rec.members.len() {
+                members.push(xb_api.own_str(rec.members[i].display))
+            }
+            ctx.emit_set_team_meta(
+                sb_name,
+                rec.name,
+                prefix,
+                "",
+                color_ord,
+                xb_api.NAMETAG_ALWAYS,
+                members.view_of(),
+            )
+        },
+        .None => {
+            let empty: Vec<str> = []
+            ctx.emit_set_team_meta(sb_name, tid, "", "", 15u8, xb_api.NAMETAG_ALWAYS, empty.view_of())
+        },
+    }
+}
+
+/// Loads all teams from `ctx.persisted_data`, rebuilds O(1) runtime indexes, and emits
+/// scoreboard `SetTeamMeta` updates. Returns the number of loaded teams.
+pub fn load_from_persisted(mut ctx: xb_api.HotPluginContext) -> u64 {
+    let old_ids = get_list_copy(ctx, KEY_TEAMS_LIST)
+    for i in 0u64..old_ids.len() {
+        delete_team_runtime(mut ctx, old_ids[i])
+    }
+    ctx.counters.insert(xb_api.own_str(KEY_TEAM_COUNT), 0i64)
+
+    let idx_raw = ctx.get_persisted_data(PERSIST_INDEX) ?? ""
+    if idx_raw.trim().is_empty() {
+        return 0u64
+    }
+
+    let parts = idx_raw.split(",")
+    let loaded: u64 = 0u64
+    for i in 0u64..parts.len() {
+        let tid = norm_key(parts[i])
+        if tid.is_empty() {
+            continue
+        }
+        let data_opt = ctx.get_persisted_data(key_persist_team(tid))
+        if data_opt is .Some(raw) {
+            if deserialize_team(raw) is .Some(rec) {
+                let rec_id = rec.id.clone()
+                write_team_runtime(mut ctx, rec)
+                loaded += 1u64
+                emit_team_meta_sync(mut ctx, rec_id)
+            }
+        }
+    }
+    ctx.counters.insert(xb_api.own_str(KEY_TEAM_COUNT), loaded.cast_signed())
+    loaded
+}
+
+/// Emits scoreboard `SetTeamMeta` for every currently loaded team.
+pub fn sync_all_team_meta(mut ctx: xb_api.HotPluginContext) {
+    let ids = get_list_copy(ctx, KEY_TEAMS_LIST)
+    for i in 0u64..ids.len() {
+        emit_team_meta_sync(mut ctx, ids[i])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Role check helper
+// ---------------------------------------------------------------------------
+
+priv fn require_team_role(
+    ctx: xb_api.HotPluginContext,
+    actor_name: str,
+    min_role: u8,
+) -> Result<str, str> {
+    let .Some(tid) = player_team_id(ctx, actor_name) else {
+        return .Err("You are not in a team.")
+    }
+    let role = member_role(ctx, tid, actor_name)
+    if role < min_role {
+        return .Err("Requires at least ${role_label(min_role)} rank in your team.")
+    }
+    .Ok(tid)
+}
+
+priv fn cleanup_ally_refs_for_removed_team(mut ctx: xb_api.HotPluginContext, removed_tid: str) {
+    let all_ids = get_list_copy(ctx, KEY_TEAMS_LIST)
+    for i in 0u64..all_ids.len() {
+        let other_tid = all_ids[i].clone()
+        if other_tid == removed_tid {
+            continue
+        }
+        let r1 = list_remove_item(mut ctx, key_t_allies(other_tid), removed_tid)
+        let r2 = list_remove_item(mut ctx, key_t_ally_reqs(other_tid), removed_tid)
+        let _ = ctx.flags.remove(key_ally_pair(other_tid, removed_tid))
+        if r1 || r2 {
+            persist_team(mut ctx, other_tid)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Team lifecycle operations
+// ---------------------------------------------------------------------------
+
+pub fn op_create(
+    mut ctx: xb_api.HotPluginContext,
+    owner_name: str,
+    raw_name: str,
+) -> OpResult {
+    let owner_lower = norm_key(owner_name)
+    if owner_lower.is_empty() {
+        return OpResult { ok: false, message: "Invalid player name." }
+    }
+    if player_team_id(ctx, owner_name).is_some() {
+        return OpResult { ok: false, message: "You are already in a team. Leave or disband it first." }
+    }
+    let name = match validate_ident(raw_name, MAX_NAME_LEN) {
+        .Ok(v) => v,
+        .Err(e) => { return OpResult { ok: false, message: e } },
+    }
+    let tid = norm_key(name)
+    if team_exists(ctx, tid) {
+        return OpResult { ok: false, message: "A team named '$name' already exists." }
+    }
+    let tag = default_tag_for(name)
+    let members: Vec<MemberEntry> = [
+        MemberEntry {
+            lower: xb_api.own_str(owner_lower),
+            display: xb_api.own_str(owner_name),
+            role: ROLE_OWNER,
+        }
+    ]
+    let rec = TeamRecord {
+        id: xb_api.own_str(tid),
+        name: xb_api.own_str(name),
+        tag: xb_api.own_str(tag),
+        color: xb_api.own_str("aqua"),
+        desc: xb_api.own_str(""),
+        pvp: false,
+        kills: 0u64,
+        deaths: 0u64,
+        score: 0i64,
+        created_tick: ctx.tick,
+        home: .None,
+        members,
+        allies: [],
+        ally_requests: [],
+    }
+    write_team_runtime(mut ctx, rec)
+    let next_count = team_count(ctx) + 1i64
+    ctx.counters.insert(xb_api.own_str(KEY_TEAM_COUNT), next_count)
+    persist_index(mut ctx)
+    persist_team(mut ctx, tid)
+    emit_team_meta_sync(mut ctx, tid)
+    OpResult { ok: true, message: "Created team '$name' [$tag]." }
+}
+
+pub fn op_disband(mut ctx: xb_api.HotPluginContext, actor_name: str) -> OpResult {
+    let tid = match require_team_role(ctx, actor_name, ROLE_OWNER) {
+        .Ok(v) => v,
+        .Err(e) => { return OpResult { ok: false, message: e } },
+    }
+    let name = ctx.kv.lookup(key_t_name(tid)) ?? tid.clone()
+    let members = get_list_copy(ctx, key_t_members(tid))
+    for i in 0u64..members.len() {
+        let _ = ctx.counters.remove(key_chat_mode(members[i]))
+    }
+    delete_team_runtime(mut ctx, tid)
+    cleanup_ally_refs_for_removed_team(mut ctx, tid)
+    let cur = team_count(ctx)
+    let next = if cur > 0i64 { cur - 1i64 } else { 0i64 }
+    ctx.counters.insert(xb_api.own_str(KEY_TEAM_COUNT), next)
+    ctx.emit_delete_plugin_data(key_persist_team(tid))
+    persist_index(mut ctx)
+    emit_team_meta_sync(mut ctx, tid)
+    OpResult { ok: true, message: "Disbanded team '$name'." }
+}
+
+pub fn op_invite(
+    mut ctx: xb_api.HotPluginContext,
+    actor_name: str,
+    target_name: str,
+) -> OpResult {
+    let tid = match require_team_role(ctx, actor_name, ROLE_ADMIN) {
+        .Ok(v) => v,
+        .Err(e) => { return OpResult { ok: false, message: e } },
+    }
+    let target_clean = target_name.trim()
+    let target_lower = norm_key(target_clean)
+    if target_lower.is_empty() {
+        return OpResult { ok: false, message: "Usage: /team invite <player>" }
+    }
+    if player_team_id(ctx, target_clean).is_some() {
+        return OpResult { ok: false, message: "$target_clean is already in a team." }
+    }
+    let members = get_list_copy(ctx, key_t_members(tid))
+    if members.len() >= MAX_TEAM_SIZE {
+        return OpResult { ok: false, message: "Your team is full (max $MAX_TEAM_SIZE members)." }
+    }
+    let team_name = ctx.kv.lookup(key_t_name(tid)) ?? tid.clone()
+    let inv_key = key_invites(target_lower)
+    let existing = get_list_copy(ctx, inv_key)
+    let kept: Vec<str> = Vec.with_capacity(existing.len() + 1u64)
+    for i in 0u64..existing.len() {
+        let parts = existing[i].split("|")
+        if parts.len() == 3u64 {
+            let inv_tid = parts[0]
+            if parse_u64_opt(parts[2]) is .Some(exp) {
+                if inv_tid != tid && ctx.tick <= exp {
+                    kept.push(xb_api.own_str(existing[i]))
+                }
+            }
+        }
+    }
+    let expires = ctx.tick + INVITE_EXPIRY_TICKS
+    let safe_inviter = sanitize_pipe_field(actor_name)
+    kept.push(xb_api.own_str("$tid|$safe_inviter|$expires"))
+    ctx.lists.insert(xb_api.own_str(inv_key), move kept)
+    if lookup_online_id(ctx, target_lower) is .Some(target_id) {
+        ctx.emit_message(target_id, "[Teams] $actor_name invited you to join '$team_name'. Use /team join $team_name.")
+    }
+    OpResult { ok: true, message: "Invited $target_clean to '$team_name'." }
+}
+
+pub fn op_join(
+    mut ctx: xb_api.HotPluginContext,
+    actor_name: str,
+    team_query: str,
+) -> OpResult {
+    let actor_lower = norm_key(actor_name)
+    if player_team_id(ctx, actor_name).is_some() {
+        return OpResult { ok: false, message: "You are already in a team." }
+    }
+    let inv_key = key_invites(actor_lower)
+    let .Some(existing) = ctx.lists.remove(inv_key) else {
+        return OpResult { ok: false, message: "You have no pending team invites." }
+    }
+    let valid: Vec<str> = Vec.with_capacity(existing.len())
+    for i in 0u64..existing.len() {
+        let parts = existing[i].split("|")
+        if parts.len() == 3u64 {
+            if parse_u64_opt(parts[2]) is .Some(exp) {
+                if ctx.tick <= exp {
+                    valid.push(xb_api.own_str(existing[i]))
+                }
+            }
+        }
+    }
+    if valid.is_empty() {
+        return OpResult { ok: false, message: "You have no pending team invites." }
+    }
+
+    let query_lower = norm_key(team_query)
+    let chosen_idx: u64 = 0u64
+    let found = false
+    if query_lower.is_empty() {
+        chosen_idx = valid.len() - 1u64
+        found = true
+    } else {
+        for i in 0u64..valid.len() {
+            let parts = valid[i].split("|")
+            if parts.len() == 3u64 && parts[0] == query_lower {
+                chosen_idx = i
+                found = true
+            }
+        }
+    }
+    if !found {
+        ctx.lists.insert(xb_api.own_str(inv_key), move valid)
+        return OpResult { ok: false, message: "No active invite from team '$team_query'." }
+    }
+
+    let chosen_parts = valid[chosen_idx].split("|")
+    let tid = chosen_parts[0].clone()
+    let remaining: Vec<str> = Vec.with_capacity(valid.len())
+    for i in 0u64..valid.len() {
+        if i != chosen_idx {
+            remaining.push(xb_api.own_str(valid[i]))
+        }
+    }
+    if !remaining.is_empty() {
+        ctx.lists.insert(xb_api.own_str(inv_key), move remaining)
+    }
+
+    if !team_exists(ctx, tid) {
+        return OpResult { ok: false, message: "That team no longer exists." }
+    }
+    let members = get_list_copy(ctx, key_t_members(tid))
+    if members.len() >= MAX_TEAM_SIZE {
+        return OpResult { ok: false, message: "That team is now full." }
+    }
+
+    list_add_unique(mut ctx, key_t_members(tid), actor_lower)
+    ctx.kv.insert(xb_api.own_str(key_p2t(actor_lower)), xb_api.own_str(tid))
+    ctx.counters.insert(xb_api.own_str(key_m_role(tid, actor_lower)), ROLE_MEMBER.to_i64())
+    ctx.kv.insert(xb_api.own_str(key_m_disp(tid, actor_lower)), xb_api.own_str(actor_name))
+    let team_name = ctx.kv.lookup(key_t_name(tid)) ?? tid.clone()
+    persist_team(mut ctx, tid)
+    emit_team_meta_sync(mut ctx, tid)
+    OpResult { ok: true, message: "Joined team '$team_name'." }
+}
+
+pub fn op_leave(mut ctx: xb_api.HotPluginContext, actor_name: str) -> OpResult {
+    let actor_lower = norm_key(actor_name)
+    let .Some(tid) = player_team_id(ctx, actor_name) else {
+        return OpResult { ok: false, message: "You are not in a team." }
+    }
+    let members = get_list_copy(ctx, key_t_members(tid))
+    let role = member_role(ctx, tid, actor_name)
+    if role == ROLE_OWNER && members.len() > 1u64 {
+        return OpResult { ok: false, message: "Transfer ownership (/team promote or /team owner) or /team disband before leaving." }
+    }
+    let team_name = ctx.kv.lookup(key_t_name(tid)) ?? tid.clone()
+    let _ = ctx.counters.remove(key_chat_mode(actor_lower))
+    if members.len() <= 1u64 {
+        delete_team_runtime(mut ctx, tid)
+        cleanup_ally_refs_for_removed_team(mut ctx, tid)
+        let cur = team_count(ctx)
+        let next = if cur > 0i64 { cur - 1i64 } else { 0i64 }
+        ctx.counters.insert(xb_api.own_str(KEY_TEAM_COUNT), next)
+        ctx.emit_delete_plugin_data(key_persist_team(tid))
+        persist_index(mut ctx)
+        emit_team_meta_sync(mut ctx, tid)
+        return OpResult { ok: true, message: "Left and disbanded '$team_name'." }
+    }
+    let _ = list_remove_item(mut ctx, key_t_members(tid), actor_lower)
+    let _ = ctx.kv.remove(key_p2t(actor_lower))
+    let _ = ctx.counters.remove(key_m_role(tid, actor_lower))
+    let _ = ctx.kv.remove(key_m_disp(tid, actor_lower))
+    persist_team(mut ctx, tid)
+    emit_team_meta_sync(mut ctx, tid)
+    OpResult { ok: true, message: "Left team '$team_name'." }
+}
+
+pub fn op_kick(
+    mut ctx: xb_api.HotPluginContext,
+    actor_name: str,
+    target_name: str,
+) -> OpResult {
+    let tid = match require_team_role(ctx, actor_name, ROLE_ADMIN) {
+        .Ok(v) => v,
+        .Err(e) => { return OpResult { ok: false, message: e } },
+    }
+    let actor_lower = norm_key(actor_name)
+    let target_lower = norm_key(target_name)
+    if target_lower.is_empty() {
+        return OpResult { ok: false, message: "Usage: /team kick <player>" }
+    }
+    if actor_lower == target_lower {
+        return OpResult { ok: false, message: "Use /team leave to leave your own team." }
+    }
+    if !list_contains_item(ctx, key_t_members(tid), target_lower) {
+        return OpResult { ok: false, message: "That player is not in your team." }
+    }
+    let actor_role = member_role(ctx, tid, actor_name)
+    let target_role = member_role(ctx, tid, target_lower)
+    if actor_role <= target_role {
+        return OpResult { ok: false, message: "You cannot kick a member of equal or higher rank." }
+    }
+    let kicked_disp = ctx.kv.lookup(key_m_disp(tid, target_lower)) ?? target_name.trim().clone()
+    let _ = list_remove_item(mut ctx, key_t_members(tid), target_lower)
+    let _ = ctx.kv.remove(key_p2t(target_lower))
+    let _ = ctx.counters.remove(key_m_role(tid, target_lower))
+    let _ = ctx.kv.remove(key_m_disp(tid, target_lower))
+    let _ = ctx.counters.remove(key_chat_mode(target_lower))
+    persist_team(mut ctx, tid)
+    emit_team_meta_sync(mut ctx, tid)
+    OpResult { ok: true, message: "Kicked $kicked_disp from the team." }
+}
+
+pub fn op_promote(
+    mut ctx: xb_api.HotPluginContext,
+    actor_name: str,
+    target_name: str,
+) -> OpResult {
+    let tid = match require_team_role(ctx, actor_name, ROLE_OWNER) {
+        .Ok(v) => v,
+        .Err(e) => { return OpResult { ok: false, message: e } },
+    }
+    let actor_lower = norm_key(actor_name)
+    let target_lower = norm_key(target_name)
+    if target_lower.is_empty() {
+        return OpResult { ok: false, message: "Usage: /team promote <player>" }
+    }
+    if !list_contains_item(ctx, key_t_members(tid), target_lower) {
+        return OpResult { ok: false, message: "That player is not in your team." }
+    }
+    let target_role = member_role(ctx, tid, target_lower)
+    let target_disp = ctx.kv.lookup(key_m_disp(tid, target_lower)) ?? target_name.trim().clone()
+    if target_role == ROLE_MEMBER {
+        ctx.counters.insert(xb_api.own_str(key_m_role(tid, target_lower)), ROLE_ADMIN.to_i64())
+        persist_team(mut ctx, tid)
+        return OpResult { ok: true, message: "Promoted $target_disp to Admin." }
+    }
+    if target_role == ROLE_ADMIN {
+        ctx.counters.insert(xb_api.own_str(key_m_role(tid, actor_lower)), ROLE_ADMIN.to_i64())
+        ctx.counters.insert(xb_api.own_str(key_m_role(tid, target_lower)), ROLE_OWNER.to_i64())
+        persist_team(mut ctx, tid)
+        return OpResult { ok: true, message: "Transferred team ownership to $target_disp." }
+    }
+    OpResult { ok: false, message: "$target_disp is already Owner." }
+}
+
+/// Explicit ownership handoff to any other team member.
+pub fn op_transfer_owner(
+    mut ctx: xb_api.HotPluginContext,
+    actor_name: str,
+    target_name: str,
+) -> OpResult {
+    let tid = match require_team_role(ctx, actor_name, ROLE_OWNER) {
+        .Ok(v) => v,
+        .Err(e) => { return OpResult { ok: false, message: e } },
+    }
+    let actor_lower = norm_key(actor_name)
+    let target_lower = norm_key(target_name)
+    if target_lower.is_empty() {
+        return OpResult { ok: false, message: "Usage: /team owner <player>" }
+    }
+    if actor_lower == target_lower {
+        return OpResult { ok: false, message: "You are already the Owner." }
+    }
+    if !list_contains_item(ctx, key_t_members(tid), target_lower) {
+        return OpResult { ok: false, message: "That player is not in your team." }
+    }
+    let target_disp = ctx.kv.lookup(key_m_disp(tid, target_lower)) ?? target_name.trim().clone()
+    ctx.counters.insert(xb_api.own_str(key_m_role(tid, actor_lower)), ROLE_ADMIN.to_i64())
+    ctx.counters.insert(xb_api.own_str(key_m_role(tid, target_lower)), ROLE_OWNER.to_i64())
+    persist_team(mut ctx, tid)
+    OpResult { ok: true, message: "Transferred team ownership to $target_disp." }
+}
+
+pub fn op_demote(
+    mut ctx: xb_api.HotPluginContext,
+    actor_name: str,
+    target_name: str,
+) -> OpResult {
+    let tid = match require_team_role(ctx, actor_name, ROLE_OWNER) {
+        .Ok(v) => v,
+        .Err(e) => { return OpResult { ok: false, message: e } },
+    }
+    let target_lower = norm_key(target_name)
+    if target_lower.is_empty() {
+        return OpResult { ok: false, message: "Usage: /team demote <player>" }
+    }
+    if !list_contains_item(ctx, key_t_members(tid), target_lower) {
+        return OpResult { ok: false, message: "That player is not in your team." }
+    }
+    let target_role = member_role(ctx, tid, target_lower)
+    let target_disp = ctx.kv.lookup(key_m_disp(tid, target_lower)) ?? target_name.trim().clone()
+    if target_role != ROLE_ADMIN {
+        return OpResult { ok: false, message: "Only Admins can be demoted to Member." }
+    }
+    ctx.counters.insert(xb_api.own_str(key_m_role(tid, target_lower)), ROLE_MEMBER.to_i64())
+    persist_team(mut ctx, tid)
+    OpResult { ok: true, message: "Demoted $target_disp to Member." }
+}
+
+// ---------------------------------------------------------------------------
+// Customization, home, and PvP settings
+// ---------------------------------------------------------------------------
+
+pub fn op_set_tag(mut ctx: xb_api.HotPluginContext, actor_name: str, raw_tag: str) -> OpResult {
+    let tid = match require_team_role(ctx, actor_name, ROLE_ADMIN) {
+        .Ok(v) => v,
+        .Err(e) => { return OpResult { ok: false, message: e } },
+    }
+    let tag = match validate_ident(raw_tag, MAX_TAG_LEN) {
+        .Ok(v) => v,
+        .Err(e) => { return OpResult { ok: false, message: e } },
+    }
+    ctx.kv.insert(xb_api.own_str(key_t_tag(tid)), xb_api.own_str(tag))
+    persist_team(mut ctx, tid)
+    emit_team_meta_sync(mut ctx, tid)
+    OpResult { ok: true, message: "Team tag set to [$tag]." }
+}
+
+pub fn op_set_color(mut ctx: xb_api.HotPluginContext, actor_name: str, raw_color: str) -> OpResult {
+    let tid = match require_team_role(ctx, actor_name, ROLE_ADMIN) {
+        .Ok(v) => v,
+        .Err(e) => { return OpResult { ok: false, message: e } },
+    }
+    let color = norm_key(raw_color)
+    if color_to_ordinal(color).is_none() {
+        return OpResult { ok: false, message: "Invalid color. Valid: ${valid_colors_text()}" }
+    }
+    ctx.kv.insert(xb_api.own_str(key_t_color(tid)), xb_api.own_str(color))
+    persist_team(mut ctx, tid)
+    emit_team_meta_sync(mut ctx, tid)
+    OpResult { ok: true, message: "Team color set to '$color'." }
+}
+
+pub fn op_set_desc(mut ctx: xb_api.HotPluginContext, actor_name: str, raw_desc: str) -> OpResult {
+    let tid = match require_team_role(ctx, actor_name, ROLE_ADMIN) {
+        .Ok(v) => v,
+        .Err(e) => { return OpResult { ok: false, message: e } },
+    }
+    let desc = sanitize_single_line(raw_desc)
+    if desc.len() > MAX_DESC_LEN {
+        return OpResult { ok: false, message: "Description exceeds maximum length ($MAX_DESC_LEN)." }
+    }
+    ctx.kv.insert(xb_api.own_str(key_t_desc(tid)), xb_api.own_str(desc))
+    persist_team(mut ctx, tid)
+    OpResult { ok: true, message: "Team description updated." }
+}
+
+pub fn op_set_home(
+    mut ctx: xb_api.HotPluginContext,
+    actor_name: str,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> OpResult {
+    let tid = match require_team_role(ctx, actor_name, ROLE_ADMIN) {
+        .Ok(v) => v,
+        .Err(e) => { return OpResult { ok: false, message: e } },
+    }
+    let clean_world = sanitize_pipe_field(world)
+    let w = if clean_world.is_empty() { "world" } else { clean_world }
+    let home = TeamHome { world: xb_api.own_str(w), x, y, z }
+    ctx.kv.insert(xb_api.own_str(key_t_home(tid)), xb_api.own_str(encode_home(home)))
+    persist_team(mut ctx, tid)
+    OpResult { ok: true, message: "Team home set in '$w' at (${x.to_i64()}, ${y.to_i64()}, ${z.to_i64()})." }
+}
+
+pub fn op_go_home(mut ctx: xb_api.HotPluginContext, actor_name: str, actor_id: u64) -> OpResult {
+    let .Some(tid) = player_team_id(ctx, actor_name) else {
+        return OpResult { ok: false, message: "You are not in a team." }
+    }
+    let .Some(home) = get_team_home(ctx, tid) else {
+        return OpResult { ok: false, message: "Your team has not set a home yet (/team sethome)." }
+    }
+    ctx.emit_teleport_world(actor_id, home.world, home.x, home.y, home.z, 0.0f32, 0.0f32)
+    OpResult { ok: true, message: "Teleported to team home in '${home.world}'." }
+}
+
+pub fn op_del_home(mut ctx: xb_api.HotPluginContext, actor_name: str) -> OpResult {
+    let tid = match require_team_role(ctx, actor_name, ROLE_ADMIN) {
+        .Ok(v) => v,
+        .Err(e) => { return OpResult { ok: false, message: e } },
+    }
+    let _ = ctx.kv.remove(key_t_home(tid))
+    persist_team(mut ctx, tid)
+    OpResult { ok: true, message: "Team home removed." }
+}
+
+pub fn op_pvp(mut ctx: xb_api.HotPluginContext, actor_name: str, arg: str) -> OpResult {
+    let tid = match require_team_role(ctx, actor_name, ROLE_ADMIN) {
+        .Ok(v) => v,
+        .Err(e) => { return OpResult { ok: false, message: e } },
+    }
+    let sub = norm_key(arg)
+    let next = if sub.is_empty() {
+        !team_pvp_enabled(ctx, tid)
+    } else if sub == "on" || sub == "true" || sub == "enable" {
+        true
+    } else if sub == "off" || sub == "false" || sub == "disable" {
+        false
+    } else {
+        return OpResult { ok: false, message: "Usage: /team pvp [on|off]" }
+    }
+    ctx.flags.insert(xb_api.own_str(key_t_pvp(tid)), next)
+    persist_team(mut ctx, tid)
+    let state = if next { "ON" } else { "OFF" }
+    OpResult { ok: true, message: "Team friendly fire is now $state." }
+}
+
+// ---------------------------------------------------------------------------
+// Mutual alliances
+// ---------------------------------------------------------------------------
+
+pub fn op_ally(mut ctx: xb_api.HotPluginContext, actor_name: str, other_raw: str) -> OpResult {
+    let tid = match require_team_role(ctx, actor_name, ROLE_ADMIN) {
+        .Ok(v) => v,
+        .Err(e) => { return OpResult { ok: false, message: e } },
+    }
+    let other_tid = norm_key(other_raw)
+    if other_tid.is_empty() {
+        return OpResult { ok: false, message: "Usage: /team ally <team>" }
+    }
+    if tid == other_tid {
+        return OpResult { ok: false, message: "You cannot ally with your own team." }
+    }
+    let .Some(other_name) = ctx.kv.lookup(key_t_name(other_tid)) else {
+        return OpResult { ok: false, message: "Team '$other_raw' not found." }
+    }
+    if are_allied(ctx, tid, other_tid) {
+        return OpResult { ok: false, message: "You are already allied with '$other_name'." }
+    }
+    // Mutual acceptance: if the other team already requested us, establish alliance.
+    let accepted = list_remove_item(mut ctx, key_t_ally_reqs(tid), other_tid)
+    if accepted {
+        let _ = list_remove_item(mut ctx, key_t_ally_reqs(other_tid), tid)
+        list_add_unique(mut ctx, key_t_allies(tid), other_tid)
+        list_add_unique(mut ctx, key_t_allies(other_tid), tid)
+        ctx.flags.insert(xb_api.own_str(key_ally_pair(tid, other_tid)), true)
+        persist_team(mut ctx, tid)
+        persist_team(mut ctx, other_tid)
+        return OpResult { ok: true, message: "Alliance established with '$other_name'!" }
+    }
+    if list_contains_item(ctx, key_t_ally_reqs(other_tid), tid) {
+        return OpResult { ok: false, message: "Ally request to '$other_name' is already pending." }
+    }
+    list_add_unique(mut ctx, key_t_ally_reqs(other_tid), tid)
+    persist_team(mut ctx, other_tid)
+    let own_name = ctx.kv.lookup(key_t_name(tid)) ?? tid.clone()
+    OpResult { ok: true, message: "Ally request sent to '$other_name'. They can accept with /team ally $own_name." }
+}
+
+pub fn op_unally(mut ctx: xb_api.HotPluginContext, actor_name: str, other_raw: str) -> OpResult {
+    let tid = match require_team_role(ctx, actor_name, ROLE_ADMIN) {
+        .Ok(v) => v,
+        .Err(e) => { return OpResult { ok: false, message: e } },
+    }
+    let other_tid = norm_key(other_raw)
+    if other_tid.is_empty() {
+        return OpResult { ok: false, message: "Usage: /team unally <team>" }
+    }
+    let other_display = ctx.kv.lookup(key_t_name(other_tid)) ?? other_raw.trim().clone()
+    let r1 = list_remove_item(mut ctx, key_t_allies(tid), other_tid)
+    let r2 = list_remove_item(mut ctx, key_t_ally_reqs(tid), other_tid)
+    let r3 = list_remove_item(mut ctx, key_t_allies(other_tid), tid)
+    let r4 = list_remove_item(mut ctx, key_t_ally_reqs(other_tid), tid)
+    let _ = ctx.flags.remove(key_ally_pair(tid, other_tid))
+    if !r1 && !r2 && !r3 && !r4 {
+        return OpResult { ok: false, message: "Not allied with '$other_display'." }
+    }
+    persist_team(mut ctx, tid)
+    if team_exists(ctx, other_tid) {
+        persist_team(mut ctx, other_tid)
+    }
+    OpResult { ok: true, message: "Removed alliance with '$other_display'." }
+}
+
+// ---------------------------------------------------------------------------
+// Info, list, and leaderboard
+// ---------------------------------------------------------------------------
+
+pub fn op_info(ctx: xb_api.HotPluginContext, actor_name: str, query_raw: str) -> OpResult {
+    let tid = if query_raw.trim().is_empty() {
+        match player_team_id(ctx, actor_name) {
+            .Some(t) => t,
+            .None => { return OpResult { ok: false, message: "You are not in a team. Use /team info <team>." } },
+        }
+    } else {
+        norm_key(query_raw)
+    }
+    let .Some(rec) = load_team_record(ctx, tid) else {
+        return OpResult { ok: false, message: "Team '$query_raw' not found." }
+    }
+    let member_labels: Vec<str> = Vec.with_capacity(rec.members.len())
+    for i in 0u64..rec.members.len() {
+        let m = rec.members[i]
+        let marker = if m.role == ROLE_OWNER { "*" } else if m.role == ROLE_ADMIN { "+" } else { "" }
+        member_labels.push("$marker${m.display}")
+    }
+    let allies_text = if rec.allies.is_empty() {
+        "none"
+    } else {
+        std.text.join(rec.allies, ", ")
+    }
+    let pvp_text = if rec.pvp { "on" } else { "off" }
+    let home_text = match rec.home {
+        .Some(h) => "${h.world} (${h.x.to_i64()}, ${h.y.to_i64()}, ${h.z.to_i64()})",
+        .None => "unset",
+    }
+    let desc_part = if rec.desc.is_empty() { "" } else { " | Desc: ${rec.desc}" }
+    let kdr = format_kdr(rec.kills, rec.deaths)
+    let members_joined = std.text.join(member_labels, ", ")
+    OpResult {
+        ok: true,
+        message: "[${rec.tag}] ${rec.name} (color: ${rec.color}, pvp: $pvp_text)$desc_part | Score: ${rec.score} | K/D: ${rec.kills}/${rec.deaths} ($kdr) | Home: $home_text | Allies: $allies_text | Members (${rec.members.len()}/$MAX_TEAM_SIZE): $members_joined",
+    }
+}
+
+pub fn op_list(ctx: xb_api.HotPluginContext) -> OpResult {
+    let ids = get_list_copy(ctx, KEY_TEAMS_LIST)
+    if ids.is_empty() {
+        return OpResult { ok: true, message: "No teams exist yet. Create one with /team create <name>." }
+    }
+    let entries: Vec<str> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        let tid = ids[i].clone()
+        let name = ctx.kv.lookup(key_t_name(tid)) ?? tid.clone()
+        let tag = ctx.kv.lookup(key_t_tag(tid)) ?? ""
+        let count = match ctx.lists.get_view(key_t_members(tid)) {
+            .Some(v) => v.len(),
+            .None => 0u64,
+        }
+        entries.push("[$tag] $name ($count/$MAX_TEAM_SIZE)")
+    }
+    let joined = std.text.join(entries, ", ")
+    OpResult { ok: true, message: "Teams (${ids.len()}): $joined" }
+}
+
+/// Computes the paginated leaderboard sorted by score desc, kills desc, id asc.
+pub fn op_top(ctx: xb_api.HotPluginContext, page_raw: str) -> OpResult {
+    let ids = get_list_copy(ctx, KEY_TEAMS_LIST)
+    if ids.is_empty() {
+        return OpResult { ok: true, message: "No teams on the leaderboard yet." }
+    }
+    let records: Vec<TeamRecord> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        if load_team_record(ctx, ids[i]) is .Some(rec) {
+            records.push(move rec)
+        }
+    }
+    records.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else if a.kills > b.kills {
+            .Less
+        } else if a.kills < b.kills {
+            .Greater
+        } else {
+            let id_cmp = cmp_str(a.id, b.id)
+            if id_cmp < 0 {
+                .Less
+            } else if id_cmp > 0 {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+
+    let total = records.len()
+    let total_pages = (total + TOP_PAGE_SIZE - 1u64) / TOP_PAGE_SIZE
+    let requested = if page_raw.trim().is_empty() {
+        1u64
+    } else {
+        parse_u64_opt(page_raw) ?? 1u64
+    }
+    let page = if requested < 1u64 {
+        1u64
+    } else if requested > total_pages {
+        total_pages
+    } else {
+        requested
+    }
+    let start = (page - 1u64) * TOP_PAGE_SIZE
+    let end_raw = start + TOP_PAGE_SIZE
+    let end = if end_raw > total { total } else { end_raw }
+
+    let lines: Vec<str> = Vec.with_capacity(end - start + 1u64)
+    lines.push("Top Teams (page $page/$total_pages):")
+    for i in start..end {
+        let r = records[i]
+        let rank = i + 1u64
+        let kdr = format_kdr(r.kills, r.deaths)
+        lines.push("#$rank [${r.tag}] ${r.name} - Score ${r.score} | K/D ${r.kills}/${r.deaths} ($kdr)")
+    }
+    OpResult { ok: true, message: std.text.join(lines, "\n") }
+}
+
+// ---------------------------------------------------------------------------
+// Stats tracking
+// ---------------------------------------------------------------------------
+
+/// Records a player death (and optional PvP kill) into team stats and persists updates.
+pub fn record_death(
+    mut ctx: xb_api.HotPluginContext,
+    victim_name: str,
+    killer_name: str,
+) {
+    if team_count(ctx) <= 0i64 {
+        return
+    }
+    let v_low = norm_key(victim_name)
+    let victim_tid = if v_low.is_empty() { "" } else { ctx.kv.lookup(key_p2t(v_low)) ?? "" }
+    if !victim_tid.is_empty() {
+        let deaths = (ctx.counters.lookup(key_t_deaths(victim_tid)) ?? 0i64) + 1i64
+        let score = (ctx.counters.lookup(key_t_score(victim_tid)) ?? 0i64) - DEATH_SCORE_PENALTY
+        ctx.counters.insert(xb_api.own_str(key_t_deaths(victim_tid)), deaths)
+        ctx.counters.insert(xb_api.own_str(key_t_score(victim_tid)), score)
+        persist_team(mut ctx, victim_tid)
+    }
+
+    let k_low = norm_key(killer_name)
+    if k_low.is_empty() || k_low == v_low {
+        return
+    }
+    let .Some(k_tid) = ctx.kv.lookup(key_p2t(k_low)) else { return }
+    // Do not award kill credit for same-team kills.
+    if !victim_tid.is_empty() && victim_tid == k_tid {
+        return
+    }
+    let kills = (ctx.counters.lookup(key_t_kills(k_tid)) ?? 0i64) + 1i64
+    let score = (ctx.counters.lookup(key_t_score(k_tid)) ?? 0i64) + KILL_SCORE_POINTS
+    ctx.counters.insert(xb_api.own_str(key_t_kills(k_tid)), kills)
+    ctx.counters.insert(xb_api.own_str(key_t_score(k_tid)), score)
+    persist_team(mut ctx, k_tid)
+}
+
+// ---------------------------------------------------------------------------
+// Team and ally chat routing
+// ---------------------------------------------------------------------------
+
+priv fn send_to_team_members(
+    mut ctx: xb_api.HotPluginContext,
+    tid: str,
+    sender_id: u64,
+    sender_lower: str,
+    formatted: str,
+) -> bool {
+    let members = get_list_copy(ctx, key_t_members(tid))
+    let sent_sender = false
+    for i in 0u64..members.len() {
+        let low = members[i].clone()
+        if low == sender_lower {
+            sent_sender = true
+        }
+        if lookup_online_id(ctx, low) is .Some(mid) {
+            ctx.emit_message(mid, formatted)
+        } else if low == sender_lower && sender_id != 0u64 {
+            ctx.emit_message(sender_id, formatted)
+        }
+    }
+    sent_sender
+}
+
+/// Routes a message to own team (`ally_mode == false`) or own team + allied teams
+/// (`ally_mode == true`). Returns the formatted line on success.
+pub fn route_team_chat(
+    mut ctx: xb_api.HotPluginContext,
+    sender_id: u64,
+    sender_name: str,
+    message: str,
+    ally_mode: bool,
+) -> OpResult {
+    let .Some(tid) = player_team_id(ctx, sender_name) else {
+        set_player_chat_mode(mut ctx, sender_name, CHAT_PUBLIC)
+        return OpResult { ok: false, message: "You are not in a team." }
+    }
+    let body = message.trim()
+    if body.is_empty() {
+        return OpResult { ok: false, message: "Message cannot be empty." }
+    }
+    let tag = ctx.kv.lookup(key_t_tag(tid)) ?? ""
+    let name = ctx.kv.lookup(key_t_name(tid)) ?? tid.clone()
+    let badge = if tag.is_empty() { name } else { tag }
+    let channel_label = if ally_mode { "Ally" } else { "Team" }
+    let formatted = "[$channel_label] [$badge] $sender_name: $body"
+    let sender_lower = norm_key(sender_name)
+
+    let _ = send_to_team_members(mut ctx, tid, sender_id, sender_lower, formatted)
+    if ally_mode {
+        let allies = get_list_copy(ctx, key_t_allies(tid))
+        for i in 0u64..allies.len() {
+            let _ = send_to_team_members(mut ctx, allies[i], 0u64, "", formatted)
+        }
+    }
+    OpResult { ok: true, message: formatted }
+}

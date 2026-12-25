@@ -1,0 +1,236 @@
+/// Vanilla MC 26.4 village raid state machine, difficulty wave counts,
+/// escalating wave composition, raider tracking, Victory/Loss & Hero of the Village.
+/// Zero host capabilities (`caps: []`).
+namespace xb_survival
+
+pub const RAID_TIMEOUT_TICKS: u64 = 48000
+pub const RAID_CELEBRATION_TICKS: u32 = 300u32
+
+/// Lifecycle phase of an active or finished village raid.
+@derive(Copy, Eq, Show)
+pub enum RaidStatus {
+    Ongoing
+    Victory
+    Loss
+    Stopped
+}
+
+/// Illager/raid mob archetype spawned across raid waves.
+@derive(Copy, Eq, Show)
+pub enum RaiderKind {
+    Pillager
+    Vindicator
+    Evoker
+    Witch
+    Ravager
+}
+
+/// One group of raiders to spawn for a wave.
+@derive(Copy, Eq, Show)
+pub struct WaveSpawnEntry {
+    pub kind: RaiderKind,
+    pub count: u8,
+}
+
+/// Vanilla max health for each raider type.
+pub fn raider_max_hp(kind: RaiderKind) -> f32 {
+    match kind {
+        .Pillager => 24.0f32,
+        .Vindicator => 24.0f32,
+        .Evoker => 24.0f32,
+        .Witch => 26.0f32,
+        .Ravager => 100.0f32,
+    }
+}
+
+/// Vanilla total raid waves: Easy=3, Normal=5, Hard=7 (+1 bonus wave when `bad_omen_level > 1`).
+pub fn total_waves_for_difficulty(difficulty: u8, bad_omen_level: u8) -> u8 {
+    let base: u8 = match difficulty {
+        0u8 => 0u8,
+        1u8 => 3u8,
+        2u8 => 5u8,
+        _ => 7u8,
+    }
+    if base > 0u8 && bad_omen_level > 1u8 {
+        base + 1u8
+    } else {
+        base
+    }
+}
+
+/// Generates an escalating vanilla-style wave composition for `wave` (`1..=total_waves`).
+pub fn generate_wave_composition(
+    wave: u8,
+    total_waves: u8,
+    difficulty: u8,
+    bonus_wave: bool,
+) -> Vec<WaveSpawnEntry> {
+    let out: Vec<WaveSpawnEntry> = []
+    if wave == 0u8 || total_waves == 0u8 {
+        return out
+    }
+    let diff = if difficulty == 0u8 { 1u8 } else { difficulty }
+    let w = wave
+    let pillagers: u8 = 2u8 + w + (if diff >= 3u8 { 1u8 } else { 0u8 })
+    out.push(WaveSpawnEntry { kind: RaiderKind.Pillager, count: pillagers })
+
+    if w >= 2u8 || diff >= 3u8 || bonus_wave {
+        let vindicators: u8 = if bonus_wave {
+            4u8
+        } else if w >= 5u8 {
+            3u8
+        } else if w >= 3u8 {
+            2u8
+        } else {
+            1u8
+        }
+        out.push(WaveSpawnEntry { kind: RaiderKind.Vindicator, count: vindicators })
+    }
+
+    if w == 3u8 || w == 5u8 || w >= 7u8 || bonus_wave {
+        let ravagers: u8 = if bonus_wave || (w >= 7u8 && diff >= 3u8) { 2u8 } else { 1u8 }
+        out.push(WaveSpawnEntry { kind: RaiderKind.Ravager, count: ravagers })
+    }
+
+    if w >= 4u8 || bonus_wave {
+        let witches: u8 = if w >= 6u8 || bonus_wave { 2u8 } else { 1u8 }
+        out.push(WaveSpawnEntry { kind: RaiderKind.Witch, count: witches })
+    }
+
+    if w >= 5u8 || (w == total_waves && diff >= 2u8) || bonus_wave {
+        let evokers: u8 = if bonus_wave || w >= 7u8 { 2u8 } else { 1u8 }
+        out.push(WaveSpawnEntry { kind: RaiderKind.Evoker, count: evokers })
+    }
+    out
+}
+
+/// Complete server-side state for one village raid.
+pub struct RaidState {
+    pub raid_id: u32,
+    pub center: xb_math.BlockPos,
+    pub status: RaidStatus,
+    pub difficulty: u8,
+    pub bad_omen_level: u8,
+    pub current_wave: u8,
+    pub total_waves: u8,
+    pub raiders_alive: Vec<u32>,
+    pub total_wave_hp: f32,
+    pub active_ticks: u64,
+    pub celebration_ticks: u32,
+    pub hero_players: Vec<u32>,
+}
+
+/// Starts a new raid centered on a village POI.
+pub fn RaidState.start(
+    raid_id: u32,
+    center: xb_math.BlockPos,
+    difficulty: u8,
+    bad_omen_level: u8,
+) -> RaidState {
+    let total_waves = total_waves_for_difficulty(difficulty, bad_omen_level)
+    let status = if total_waves == 0u8 { RaidStatus.Stopped } else { RaidStatus.Ongoing }
+    RaidState {
+        raid_id,
+        center,
+        status,
+        difficulty,
+        bad_omen_level,
+        current_wave: 0u8,
+        total_waves,
+        raiders_alive: [],
+        total_wave_hp: 0.0f32,
+        active_ticks: 0,
+        celebration_ticks: 0u32,
+        hero_players: [],
+    }
+}
+
+priv fn record_hero_unique(mut heroes: Vec<u32>, player_id: u32) {
+    if !heroes.contains(player_id) {
+        heroes.push(player_id)
+    }
+}
+
+/// Advances to the next wave, assigns sequential entity IDs into `raiders_alive`,
+/// updates `total_wave_hp`, and returns the generated wave composition.
+pub fn RaidState.spawn_next_wave(
+    mut raid: RaidState,
+    mut next_entity_id: u32,
+) -> Vec<WaveSpawnEntry> {
+    if raid.status != .Ongoing || raid.current_wave >= raid.total_waves {
+        return []
+    }
+    raid.current_wave += 1u8
+    let base_waves = total_waves_for_difficulty(raid.difficulty, 1u8)
+    let bonus = raid.bad_omen_level > 1u8 && raid.current_wave > base_waves
+    let comp = generate_wave_composition(raid.current_wave, raid.total_waves, raid.difficulty, bonus)
+    let hp_sum = 0.0f32
+    for i in 0..comp.len() {
+        let entry = comp[i]
+        let unit_hp = raider_max_hp(entry.kind)
+        for _ in 0..entry.count.to_u64() {
+            raid.raiders_alive.push(next_entity_id)
+            next_entity_id += 1u32
+            hp_sum += unit_hp
+        }
+    }
+    raid.total_wave_hp = hp_sum
+    comp
+}
+
+/// Marks a raider killed (swap-remove from `raiders_alive`), updates wave HP, and
+/// credits `killer_player_id` toward Hero of the Village.
+pub fn RaidState.on_raider_killed(
+    mut raid: RaidState,
+    entity_id: u32,
+    killer_player_id: Option<u32>,
+    remaining_hp: f32,
+) -> bool {
+    let found_idx: i64 = -1
+    for i in 0..raid.raiders_alive.len() {
+        if raid.raiders_alive[i] == entity_id {
+            found_idx = i.to_i64()
+            break
+        }
+    }
+    if found_idx < 0 {
+        return false
+    }
+    let idx = found_idx.to_u64()
+    let last = raid.raiders_alive.len() - 1
+    if idx != last {
+        raid.raiders_alive[idx] = raid.raiders_alive[last]
+    }
+    let _ = raid.raiders_alive.pop() catch { NotFound => 0u32 }
+    raid.total_wave_hp = if remaining_hp < 0.0f32 { 0.0f32 } else { remaining_hp }
+    if killer_player_id is .Some(pid) {
+        record_hero_unique(mut raid.hero_players, pid)
+    }
+    true
+}
+
+/// Advances the raid by one server tick. Transitions to `Loss` if all village POIs/beds
+/// are gone or `48000` ticks elapse, or to `Victory` once all waves are cleared.
+pub fn RaidState.tick_raid(mut raid: RaidState, village_poi_count: u32) -> RaidStatus {
+    if raid.status != .Ongoing {
+        if raid.status == .Victory && raid.celebration_ticks > 0u32 {
+            raid.celebration_ticks -= 1u32
+        }
+        return raid.status
+    }
+    raid.active_ticks += 1
+    if village_poi_count == 0u32 || raid.active_ticks >= RAID_TIMEOUT_TICKS {
+        raid.status = .Loss
+        return .Loss
+    }
+    if raid.raiders_alive.is_empty() {
+        if raid.current_wave >= raid.total_waves {
+            raid.status = .Victory
+            raid.celebration_ticks = RAID_CELEBRATION_TICKS
+            return .Victory
+        }
+        let auto_eid = 1_000_000u32 + raid.raid_id * 1000u32 + raid.current_wave.to_u32() * 64u32
+        let _ = raid.spawn_next_wave(mut auto_eid)
+    }
+    .Ongoing
+}

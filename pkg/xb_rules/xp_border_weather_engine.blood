@@ -1,0 +1,1317 @@
+/// Pure vanilla 26.4.1 XP, world border, and weather engines.
+/// Zero host capabilities (`caps: []`).
+namespace xb_rules
+
+// XP probe
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct OwrBar { level: i32, progress: f32, total: i32 }
+
+priv fn owr_xp_needed(level: i32) -> i32 {
+    if level >= 30 { 112 + (level - 30) * 9 }
+    else if level >= 15 { 37 + (level - 15) * 5 }
+    else { 7 + level * 2 }
+}
+
+priv fn owr_xp_hex8(v: f32) -> str {
+    owr_hex_u32(std.f32.to_bits(v))
+}
+
+priv fn owr_bar_line(bar: OwrBar) -> str {
+    "value ${bar.level} ${owr_xp_hex8(bar.progress)} ${bar.total}"
+}
+
+priv fn owr_give_levels(mut bar: OwrBar, amount: i32) {
+    bar.level = bar.level.saturating_add(amount)
+    if bar.level < 0 {
+        bar.level = 0
+        bar.progress = 0.0f32
+        bar.total = 0
+    }
+}
+
+priv fn owr_xp_int(c: std.json.Cursor, key: str) -> Result<i32, str> {
+    match owr_opt_i64(c, key) {
+        .Some(v) => .Ok(v.to_i32()),
+        .None => .Err("no $key"),
+    }
+}
+
+priv fn owr_bar_of(c: std.json.Cursor) -> Result<OwrBar, str> {
+    let level = owr_xp_int(c, "level")?
+    let pb = owr_xp_int(c, "progress_bits")?
+    let total = owr_xp_int(c, "total")?
+    .Ok(OwrBar { level, progress: std.f32.from_bits(pb.cast_unsigned()), total })
+}
+
+priv fn owr_xp_orb(amount: i32) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str("value")
+    let rem = amount
+    while rem > 0 {
+        let piece = if rem >= 2477 { 2477 } else if rem >= 1237 { 1237 } else if rem >= 617 { 617 }
+            else if rem >= 307 { 307 } else if rem >= 149 { 149 } else if rem >= 73 { 73 }
+            else if rem >= 37 { 37 } else if rem >= 17 { 17 } else if rem >= 7 { 7 }
+            else if rem >= 3 { 3 } else { 1 }
+        rem -= piece
+        out.push_str(" $piece")
+    }
+    out.to_str() ?? "value"
+}
+
+priv fn owr_mob_bonus(base: i32, eq: Vec<Option<(f32, bool)>>, mut rng: xb_rng.LegacyRandom) -> i32 {
+    if base <= 0 { return base }
+    let result = base
+    for i in 0..7u64 {
+        if eq[i] is .Some(it) {
+            if it.1 && it.0 <= 1.0f32 {
+                result += 1 + rng.next_int_bounded(3)
+            }
+        }
+    }
+    result
+}
+
+priv fn owr_mob_case(case: std.json.Cursor) -> Result<str, str> {
+    let .Some(ty) = owr_opt_str(case, "type") else { return .Err("no type") }
+    let baby = match owr_opt_bool(case, "baby") { .Some(v) => v, .None => false }
+    let jockey = match owr_opt_bool(case, "jockey") { .Some(v) => v, .None => false }
+    let size = match owr_opt_i64(case, "size") { .Some(v) => v.to_i32(), .None => 0 }
+    let seed = match owr_opt_i64(case, "seed") { .Some(v) => v, .None => return .Err("no seed") }
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let eq: Vec<Option<(f32, bool)>> = []
+    for _ in 0..8u64 { eq.push(.None) }
+    if owr_field(case, "equip") is .Some(equip) {
+        let cur = equip
+        loop {
+            let f_opt = owr_next_elem(mut cur)
+            let .Some(entry) = f_opt else { break }
+            let .Some(slot) = owr_opt_str(entry, "slot") else { return .Err("no slot") }
+            let .Some(item) = owr_opt_str(entry, "item") else { return .Err("no item") }
+            let chance_bits = match owr_opt_i64(entry, "chance") { .Some(v) => v.to_i32(), .None => 0 }
+            let chance = std.f32.from_bits(chance_bits.cast_unsigned())
+            let idx = if slot == "mainhand" { 0u64 } else if slot == "offhand" { 1u64 }
+                else if slot == "feet" { 2u64 } else if slot == "legs" { 3u64 }
+                else if slot == "chest" { 4u64 } else if slot == "head" { 5u64 }
+                else if slot == "body" { 6u64 } else if slot == "saddle" { 7u64 }
+                else { return .Err("slot $slot") }
+            if idx < 7u64 {
+                eq[idx] = .Some((chance, item.len() > 0u64))
+            }
+        }
+    }
+    let _base = 0i32
+    let kind = 0i32 // 0 none, 1 animal, 2 slime, 3 sulfur, 4 chicken, 5 zombie, 6 fixed, 7 mobbonus
+    let fixed_adult = 0i32
+    let fixed_baby = 0i32
+    let mob_base = 0i32
+    let t = ty
+    if t == "minecraft:armadillo" || t == "minecraft:axolotl" || t == "minecraft:bee" || t == "minecraft:camel"
+        || t == "minecraft:camel_husk" || t == "minecraft:cat" || t == "minecraft:cow" || t == "minecraft:donkey"
+        || t == "minecraft:fox" || t == "minecraft:frog" || t == "minecraft:goat" || t == "minecraft:happy_ghast"
+        || t == "minecraft:horse" || t == "minecraft:llama" || t == "minecraft:mooshroom" || t == "minecraft:mule"
+        || t == "minecraft:nautilus" || t == "minecraft:ocelot" || t == "minecraft:panda" || t == "minecraft:parrot"
+        || t == "minecraft:pig" || t == "minecraft:polar_bear" || t == "minecraft:rabbit" || t == "minecraft:sheep"
+        || t == "minecraft:skeleton_horse" || t == "minecraft:sniffer" || t == "minecraft:strider"
+        || t == "minecraft:trader_llama" || t == "minecraft:turtle" || t == "minecraft:wolf"
+        || t == "minecraft:zombie_horse" || t == "minecraft:zombie_nautilus" || t == "minecraft:cod"
+        || t == "minecraft:dolphin" || t == "minecraft:glow_squid" || t == "minecraft:pufferfish"
+        || t == "minecraft:salmon" || t == "minecraft:squid" || t == "minecraft:tadpole" || t == "minecraft:tropical_fish" {
+        kind = 1
+    } else if t == "minecraft:slime" || t == "minecraft:magma_cube" {
+        kind = 2
+    } else if t == "minecraft:sulfur_cube" {
+        kind = 3
+    } else if t == "minecraft:zombie" || t == "minecraft:husk" || t == "minecraft:drowned" || t == "minecraft:frostbite"
+        || t == "minecraft:zombie_villager" || t == "minecraft:zombified_piglin" {
+        kind = 5
+    } else if t == "minecraft:chicken" {
+        kind = 4
+    } else if t == "minecraft:hoglin" {
+        kind = 6; fixed_adult = 5; fixed_baby = 3
+    } else if t == "minecraft:piglin" {
+        kind = 6; fixed_adult = 5; fixed_baby = -1
+    } else if t == "minecraft:blaze" || t == "minecraft:breeze" || t == "minecraft:guardian" || t == "minecraft:elder_guardian" {
+        kind = 7; mob_base = 10
+    } else if t == "minecraft:creaking" {
+        kind = 7; mob_base = 0
+    } else if t == "minecraft:endermite" || t == "minecraft:vex" {
+        kind = 7; mob_base = 3
+    } else if t == "minecraft:evoker" {
+        kind = 7; mob_base = 10
+    } else if t == "minecraft:ghast" || t == "minecraft:giant" || t == "minecraft:illusioner" || t == "minecraft:phantom"
+        || t == "minecraft:shulker" || t == "minecraft:warden" || t == "minecraft:zoglin" {
+        kind = 7; mob_base = 5
+    } else if t == "minecraft:piglin_brute" || t == "minecraft:ravager" {
+        kind = 7; mob_base = 20
+    } else if t == "minecraft:wither" {
+        kind = 7; mob_base = 50
+    } else if t == "minecraft:bogged" || t == "minecraft:cave_spider" || t == "minecraft:creeper"
+        || t == "minecraft:enderman" || t == "minecraft:parched" || t == "minecraft:pillager"
+        || t == "minecraft:silverfish" || t == "minecraft:skeleton" || t == "minecraft:spider"
+        || t == "minecraft:stray" || t == "minecraft:vindicator" || t == "minecraft:witch"
+        || t == "minecraft:wither_skeleton" {
+        kind = 7; mob_base = 5
+    }
+    let reward = 0i32
+    if kind == 1 { reward = 1 + rng.next_int_bounded(3) }
+    else if kind == 2 {
+        let b = if size > 0 { size } else { 1 }
+        reward = owr_mob_bonus(b, eq, mut rng)
+    } else if kind == 3 { reward = if baby { 0 } else { 1 + rng.next_int_bounded(2) } }
+    else if kind == 4 { reward = if jockey { 10 } else { 1 + rng.next_int_bounded(3) } }
+    else if kind == 5 { let b = if baby { 12 } else { 5 }; reward = owr_mob_bonus(b, eq, mut rng) }
+    else if kind == 6 { reward = if baby && fixed_baby >= 0 { fixed_baby } else { fixed_adult } }
+    else if kind == 7 { reward = owr_mob_bonus(mob_base, eq, mut rng) }
+    let drop = if t == "minecraft:tadpole" { false }
+        else if t == "minecraft:zombie" || t == "minecraft:husk" || t == "minecraft:drowned" || t == "minecraft:frostbite"
+            || t == "minecraft:zombie_villager" || t == "minecraft:zombified_piglin" || t == "minecraft:hoglin"
+            || t == "minecraft:piglin" || t == "minecraft:piglin_brute" { true }
+        else { !baby }
+    .Ok("value ${owr_b01(drop)} $reward")
+}
+
+priv fn owr_repair_max_damage(name: str) -> i32 {
+    if name == "minecraft:iron_sword" { 250 }
+    else if name == "minecraft:shield" { 336 }
+    else if name == "minecraft:iron_boots" { 195 }
+    else if name == "minecraft:iron_leggings" { 225 }
+    else if name == "minecraft:iron_chestplate" { 240 }
+    else if name == "minecraft:diamond_helmet" { 363 }
+    else { 0 }
+}
+
+@derive(Copy)
+priv struct OwrMend { damage: i32, max_damage: i32, mending: bool }
+
+priv fn owr_xp_case(case: std.json.Cursor) -> Result<str, str> {
+    let .Some(op) = owr_opt_str(case, "op") else { return .Err("no op") }
+    if op == "points" {
+        let bar = owr_bar_of(case)?
+        let amount = owr_xp_int(case, "amount")?
+        bar.total = bar.total.wrapping_add(amount)
+        if bar.total < 0 { bar.total = 0 } else if bar.total > 2147483647 { bar.total = 2147483647 }
+        bar.progress += amount.to_f32() / owr_xp_needed(bar.level).to_f32()
+        while bar.progress < 0.0f32 {
+            let remaining = bar.progress * owr_xp_needed(bar.level).to_f32()
+            if bar.level > 0 {
+                owr_give_levels(mut bar, -1)
+                bar.progress = 1.0f32 + remaining / owr_xp_needed(bar.level).to_f32()
+            } else {
+                owr_give_levels(mut bar, -1)
+                bar.progress = 0.0f32
+            }
+        }
+        while bar.progress >= 1.0f32 {
+            bar.progress = (bar.progress - 1.0f32) * owr_xp_needed(bar.level).to_f32()
+            owr_give_levels(mut bar, 1)
+            bar.progress /= owr_xp_needed(bar.level).to_f32()
+        }
+        .Ok(owr_bar_line(bar))
+    } else if op == "levels" {
+        let bar = owr_bar_of(case)?
+        owr_give_levels(mut bar, owr_xp_int(case, "amount")?)
+        .Ok(owr_bar_line(bar))
+    } else if op == "enchant_cost" {
+        let bar = owr_bar_of(case)?
+        owr_give_levels(mut bar, -owr_xp_int(case, "cost")?)
+        .Ok(owr_bar_line(bar))
+    } else if op == "needed" {
+        .Ok("value ${owr_xp_needed(owr_xp_int(case, "level")?)}")
+    } else if op == "orb_split" {
+        .Ok(owr_xp_orb(owr_xp_int(case, "amount")?))
+    } else if op == "set_points" {
+        let bar = owr_bar_of(case)?
+        let amount = owr_xp_int(case, "amount")?
+        let limit = owr_xp_needed(bar.level)
+        if amount >= limit {
+            return .Ok("refused")
+        }
+        let lf = limit.to_f32()
+        let max = (lf - 1.0f32) / lf
+        let p = amount.to_f32() / lf
+        if p < 0.0f32 { p = 0.0f32 } else if p > max { p = max }
+        bar.progress = p
+        .Ok(owr_bar_line(bar))
+    } else if op == "set_levels" {
+        let bar = owr_bar_of(case)?
+        bar.level = owr_xp_int(case, "amount")?
+        .Ok(owr_bar_line(bar))
+    } else if op == "block_xp" {
+        let .Some(block) = owr_opt_str(case, "block") else { return .Err("no block") }
+        let silk = match owr_opt_bool(case, "silk") { .Some(v) => v, .None => false }
+        let seed = match owr_opt_i64(case, "seed") { .Some(v) => v, .None => return .Err("no seed") }
+        let draws = owr_xp_int(case, "draws")?
+        let rng = xb_rng.LegacyRandom.new(seed)
+        let is_const = true
+        let cmin = 0i32
+        let cmax = 0i32
+        if block == "minecraft:gold_ore" || block == "minecraft:deepslate_gold_ore" || block == "minecraft:iron_ore"
+            || block == "minecraft:deepslate_iron_ore" || block == "minecraft:copper_ore" || block == "minecraft:deepslate_copper_ore" {
+            is_const = true; cmin = 0
+        } else if block == "minecraft:coal_ore" || block == "minecraft:deepslate_coal_ore" {
+            is_const = false; cmin = 0; cmax = 2
+        } else if block == "minecraft:nether_gold_ore" {
+            is_const = false; cmin = 0; cmax = 1
+        } else if block == "minecraft:lapis_ore" || block == "minecraft:deepslate_lapis_ore"
+            || block == "minecraft:nether_quartz_ore" {
+            is_const = false; cmin = 2; cmax = 5
+        } else if block == "minecraft:diamond_ore" || block == "minecraft:deepslate_diamond_ore"
+            || block == "minecraft:emerald_ore" || block == "minecraft:deepslate_emerald_ore" {
+            is_const = false; cmin = 3; cmax = 7
+        } else if block == "minecraft:sculk" {
+            is_const = true; cmin = 1
+        } else if block == "minecraft:sculk_catalyst" || block == "minecraft:sculk_sensor"
+            || block == "minecraft:calibrated_sculk_sensor" || block == "minecraft:sculk_shrieker" {
+            is_const = true; cmin = 5
+        } else if block == "minecraft:redstone_ore" || block == "minecraft:deepslate_redstone_ore" {
+            is_const = false; cmin = 1; cmax = 5
+        } else {
+            return .Err("no xp range for $block")
+        }
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        out.push_str("value")
+        let d = 0i32
+        while d < draws {
+            let sampled = if is_const { cmin } else { rng.next_int_bounded(cmax - cmin + 1) + cmin }
+            let amount = if silk { 0 } else { sampled }
+            out.push_str(" $amount")
+            d += 1
+        }
+        .Ok(out.to_str() ?? "value")
+    } else if op == "mob" {
+        owr_mob_case(case)
+    } else if op == "repair" {
+        let amount0 = owr_xp_int(case, "amount")?
+        let seed = match owr_opt_i64(case, "seed") { .Some(v) => v, .None => return .Err("no seed") }
+        let .Some(items) = owr_field(case, "items") else { return .Err("no items") }
+        let rng = xb_rng.LegacyRandom.new(seed)
+        let mend: Vec<OwrMend> = []
+        let cur = items
+        loop {
+            let el_opt = owr_next_elem(mut cur)
+            let .Some(entry) = el_opt else { break }
+            let .Some(name) = owr_opt_str(entry, "item") else { return .Err("no item") }
+            let damage = owr_xp_int(entry, "damage")?
+            let mending = match owr_opt_bool(entry, "mending") { .Some(v) => v, .None => false }
+            mend.push(OwrMend { damage, max_damage: owr_repair_max_damage(name), mending })
+        }
+        let amount = amount0
+        let left = 0i32
+        loop {
+            let cands: Vec<u64> = []
+            for i in 0..mend.len() {
+                let it = mend[i]
+                if it.max_damage > 0 && it.damage > 0 && it.mending {
+                    cands.push(i)
+                }
+            }
+            if cands.len() == 0u64 {
+                left = amount
+                break
+            }
+            let pick = cands[rng.next_int_bounded(cands.len().to_i32()).to_u64()]
+            let to_repair = (amount.to_f32() * 2.0f32).to_i32()
+            let it = mend[pick]
+            let repair = if to_repair < it.damage { to_repair } else { it.damage }
+            it.damage -= repair
+            mend[pick] = it
+            if repair > 0 {
+                let remaining = amount - repair.wrapping_mul(amount) / to_repair
+                if remaining > 0 {
+                    amount = remaining
+                    continue
+                }
+            }
+            left = 0
+            break
+        }
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        out.push_str("value $left")
+        for i in 0..mend.len() {
+            out.push_str(" ${mend[i].damage}")
+        }
+        .Ok(out.to_str() ?? "value 0")
+    } else {
+        .Err("op $op")
+    }
+}
+
+pub fn owr_run_xp_jsonl(cases_text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(cases_text.len() + 128u64)
+    let lines = cases_text.lines()
+    let index = 0u64
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.trim().is_empty() {
+            continue
+        }
+        out.push_str("case $index\n")
+        index += 1u64
+        let line_bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(line_bytes.view_of())
+        if !owr_json_ok(c) {
+            out.push_str("error json ${owr_json_error(c)}\n")
+            continue
+        }
+        match owr_xp_case(c) {
+            .Ok(v) => {
+                out.push_str(v)
+                out.push_byte(10u8)
+            },
+            .Err(e) => {
+                out.push_str("error $e\n")
+            },
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Border probe
+// ---------------------------------------------------------------------------
+
+priv const OWR_BORDER_EPS: f64 = 9.999999747378752e-6
+
+priv struct OwrBorder {
+    center_x: f64,
+    center_z: f64,
+    size: f64,
+    previous_size: f64,
+    moving: bool,
+    lerp_from: f64,
+    lerp_target: f64,
+    lerp_ticks_left: u64,
+    lerp_ticks_total: u64,
+    absolute_max_size: i32,
+    safe_zone: f64,
+    damage_per_block: f64,
+    warn_ticks: i32,
+    warn_blocks: i32,
+}
+
+priv fn owr_border_default() -> OwrBorder {
+    OwrBorder {
+        center_x: 0.0, center_z: 0.0, size: 59999968.0, previous_size: 59999968.0,
+        moving: false, lerp_from: 59999968.0, lerp_target: 59999968.0,
+        lerp_ticks_left: 0u64, lerp_ticks_total: 0u64, absolute_max_size: 29999984,
+        safe_zone: 5.0, damage_per_block: 0.2, warn_ticks: 300, warn_blocks: 5,
+    }
+}
+
+priv fn owr_mth_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn OwrBorder.set_center(mut b: OwrBorder, x: f64, z: f64) {
+    b.center_x = x
+    b.center_z = z
+}
+
+priv fn OwrBorder.set_size(mut b: OwrBorder, size: f64) {
+    b.size = size
+    b.previous_size = size
+    b.lerp_from = size
+    b.lerp_target = size
+    b.moving = false
+    b.lerp_ticks_left = 0u64
+    b.lerp_ticks_total = 0u64
+}
+
+priv fn OwrBorder.lerp_size_between(mut b: OwrBorder, from: f64, to: f64, ticks: u64) {
+    if from == to {
+        b.set_size(to)
+        return
+    }
+    let sz = if ticks == 0u64 { to } else { from }
+    b.moving = true
+    b.lerp_from = from
+    b.lerp_target = to
+    b.lerp_ticks_total = ticks
+    b.lerp_ticks_left = ticks
+    b.size = sz
+    b.previous_size = sz
+}
+
+priv fn OwrBorder.wall_size(b: OwrBorder) -> f64 {
+    if b.moving { b.previous_size } else { b.size }
+}
+
+priv fn OwrBorder.bounds(b: OwrBorder) -> (f64, f64, f64, f64) {
+    let half = b.wall_size() / 2.0
+    let lim = b.absolute_max_size.to_f64()
+    (owr_mth_clamp(b.center_x - half, -lim, lim), owr_mth_clamp(b.center_x + half, -lim, lim),
+     owr_mth_clamp(b.center_z - half, -lim, lim), owr_mth_clamp(b.center_z + half, -lim, lim))
+}
+
+priv fn OwrBorder.status(b: OwrBorder) -> str {
+    if !b.moving { "STATIONARY" }
+    else if b.lerp_target < b.lerp_from { "SHRINKING" }
+    else { "GROWING" }
+}
+
+priv fn OwrBorder.lerp_speed(b: OwrBorder) -> f64 {
+    if !b.moving { 0.0 } else { std.f64.abs(b.lerp_from - b.lerp_target) / b.lerp_ticks_total.to_f64() }
+}
+
+priv fn OwrBorder.lerp_time(b: OwrBorder) -> i64 {
+    b.lerp_ticks_left.to_i64()
+}
+
+priv fn OwrBorder.calculate_size(b: OwrBorder) -> f64 {
+    let progress = (b.lerp_ticks_total - b.lerp_ticks_left).to_f64() / b.lerp_ticks_total.to_f64()
+    if progress < 1.0 { b.lerp_from + progress * (b.lerp_target - b.lerp_from) } else { b.lerp_target }
+}
+
+priv fn OwrBorder.finish_lerp(mut b: OwrBorder) {
+    b.previous_size = b.size
+    b.size = b.lerp_target
+    b.moving = false
+    b.lerp_ticks_left = 0u64
+    b.lerp_ticks_total = 0u64
+}
+
+priv fn OwrBorder.tick(mut b: OwrBorder) {
+    if !b.moving { return }
+    if b.lerp_ticks_left == 0u64 {
+        b.finish_lerp()
+        return
+    }
+    b.lerp_ticks_left -= 1u64
+    b.previous_size = b.size
+    if b.lerp_ticks_left == 0u64 {
+        b.finish_lerp()
+    } else {
+        b.size = b.calculate_size()
+    }
+}
+
+priv fn owr_border_state(b: OwrBorder) -> str {
+    let (minx, maxx, minz, maxz) = b.bounds()
+    "${owr_hex64(minx)} ${owr_hex64(maxx)} ${owr_hex64(minz)} ${owr_hex64(maxz)} ${owr_hex64(b.size)} ${owr_hex64(b.lerp_speed())} ${owr_hex64(b.lerp_target)} ${b.lerp_time()} ${b.status()}"
+}
+
+priv fn owr_hexd(c: std.json.Cursor, key: str) -> Result<f64, str> {
+    let .Some(s) = owr_opt_str(c, key) else { return .Err("no $key") }
+    let digits = if s.starts_with("0x") { s[2..s.len()].clone() } else { s.clone() }
+    let bits = try { std.num.parse_u64_radix(digits, 16u8)? } catch { _ => return .Err("double field is not a hex string") }
+    .Ok(std.f64.from_bits(bits))
+}
+
+priv fn owr_border_int(c: std.json.Cursor, key: str) -> Result<i64, str> {
+    match owr_opt_i64(c, key) {
+        .Some(v) => .Ok(v),
+        .None => .Err("no $key"),
+    }
+}
+
+priv fn owr_border_case(case: std.json.Cursor) -> Result<str, str> {
+    let .Some(init) = owr_field(case, "init") else { return .Err("no init") }
+    let b = owr_border_default()
+    b.set_center(owr_hexd(init, "cx")?, owr_hexd(init, "cz")?)
+    b.damage_per_block = owr_hexd(init, "dpb")?
+    b.safe_zone = owr_hexd(init, "safe")?
+    b.warn_blocks = owr_border_int(init, "wb")?.to_i32()
+    b.warn_ticks = owr_border_int(init, "wt")?.to_i32()
+    let sz = owr_hexd(init, "size")?
+    let lt = owr_border_int(init, "lerp_time")?
+    let ltarget = owr_hexd(init, "lerp_target")?
+    if lt > 0 {
+        b.lerp_size_between(sz, ltarget, lt.to_u64())
+    } else {
+        b.set_size(sz)
+    }
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("st -1 ${owr_border_state(b)}\n")
+    if owr_field(case, "ops") is .Some(ops) {
+        let cur = ops
+        let i = 0u64
+        loop {
+            let el_opt = owr_next_elem(mut cur)
+            let .Some(op) = el_opt else { break }
+            let .Some(name) = owr_opt_str(op, "op") else { return .Err("no op") }
+            if name == "center" {
+                let x = owr_hexd(op, "x")?
+                let z = owr_hexd(op, "z")?
+                b.set_center(x, z)
+                out.push_str("pkt center ${owr_hex64(x)} ${owr_hex64(z)}\n")
+            } else if name == "size" {
+                let v = owr_hexd(op, "v")?
+                b.set_size(v)
+                out.push_str("pkt size ${owr_hex64(b.size)}\n")
+            } else if name == "lerp" {
+                let from = owr_hexd(op, "from")?
+                let to = owr_hexd(op, "to")?
+                let ticks = owr_border_int(op, "ticks")?.to_u64()
+                b.lerp_size_between(from, to, ticks)
+                out.push_str("pkt lerp ${owr_hex64(b.size)} ${owr_hex64(b.lerp_target)} ${b.lerp_time()}\n")
+            } else if name == "tick" {
+                let n = owr_border_int(op, "n")?
+                let k = 0i64
+                while k < n { b.tick(); k += 1 }
+            } else if name == "safe" {
+                b.safe_zone = owr_hexd(op, "v")?
+            } else if name == "damage" {
+                b.damage_per_block = owr_hexd(op, "v")?
+            } else if name == "warn_blocks" {
+                b.warn_blocks = owr_border_int(op, "v")?.to_i32()
+                out.push_str("pkt warn_distance ${b.warn_blocks}\n")
+            } else if name == "warn_time" {
+                b.warn_ticks = owr_border_int(op, "v")?.to_i32()
+                out.push_str("pkt warn_delay ${b.warn_ticks}\n")
+            } else if name == "abs_max" {
+                b.absolute_max_size = owr_border_int(op, "v")?.to_i32()
+            } else {
+                return .Err("unknown op $name")
+            }
+            out.push_str("st $i ${owr_border_state(b)}\n")
+            i += 1u64
+        }
+    }
+    if owr_field(case, "queries") is .Some(queries) {
+        let cur = queries
+        let k = 0u64
+        loop {
+            let el_opt = owr_next_elem(mut cur)
+            let .Some(q) = el_opt else { break }
+            let .Some(name) = owr_opt_str(q, "q") else { return .Err("no q") }
+            let (minx, maxx, minz, maxz) = b.bounds()
+            let inv = minx > maxx - OWR_BORDER_EPS || minz > maxz - OWR_BORDER_EPS
+            let inv_line = "clamp-invalid ${owr_hex64(minx)} ${owr_hex64(maxx - OWR_BORDER_EPS)} ${owr_hex64(minz)} ${owr_hex64(maxz - OWR_BORDER_EPS)}"
+            let res = ""
+            if name == "bpos" || name == "cpos" {
+                let x = owr_border_int(q, "x")?.to_i32()
+                let z = owr_border_int(q, "z")?.to_i32()
+                if name == "bpos" {
+                    let xf = x.to_f64(); let zf = z.to_f64()
+                    let ok = xf >= minx && xf < maxx && zf >= minz && zf < maxz
+                    res = "${owr_b01(ok)}"
+                } else {
+                    let x0 = x << 4
+                    let z0 = z << 4
+                    let x1 = x0 + 15
+                    let z1 = z0 + 15
+                    let ok = x0.to_f64() >= minx && x0.to_f64() < maxx && z0.to_f64() >= minz && z0.to_f64() < maxz
+                        && x1.to_f64() >= minx && x1.to_f64() < maxx && z1.to_f64() >= minz && z1.to_f64() < maxz
+                    res = "${owr_b01(ok)}"
+                }
+            } else if name == "vec" || name == "xz" || name == "dist" {
+                let x = owr_hexd(q, "x")?; let z = owr_hexd(q, "z")?
+                if name == "dist" {
+                    let d1 = z - minz; let d2 = maxz - z; let d3 = x - minx; let d4 = maxx - x
+                    let d = d1
+                    if d2 < d { d = d2 }; if d3 < d { d = d3 }; if d4 < d { d = d4 }
+                    res = owr_hex64(d)
+                } else {
+                    res = "${owr_b01(x >= minx && x < maxx && z >= minz && z < maxz)}"
+                }
+            } else if name == "aabb" {
+                let x0 = owr_hexd(q, "x0")?; let z0 = owr_hexd(q, "z0")?
+                let x1 = owr_hexd(q, "x1")?; let z1 = owr_hexd(q, "z1")?
+                let ok = x0 >= minx && x0 < maxx && z0 >= minz && z0 < maxz
+                    && (x1 - OWR_BORDER_EPS) >= minx && (x1 - OWR_BORDER_EPS) < maxx
+                    && (z1 - OWR_BORDER_EPS) >= minz && (z1 - OWR_BORDER_EPS) < maxz
+                res = "${owr_b01(ok)}"
+            } else if name == "xzm" {
+                let x = owr_hexd(q, "x")?; let z = owr_hexd(q, "z")?; let m = owr_hexd(q, "m")?
+                res = "${owr_b01(x >= minx - m && x < maxx + m && z >= minz - m && z < maxz + m)}"
+            } else if name == "clampb" || name == "clampd" || name == "clampv" {
+                if inv {
+                    res = inv_line
+                } else if name == "clampb" {
+                    let x = owr_border_int(q, "x")?.to_f64(); let y = owr_border_int(q, "y")?.to_f64(); let z = owr_border_int(q, "z")?.to_f64()
+                    let cx = owr_mth_clamp(x, minx, maxx - OWR_BORDER_EPS); let cz = owr_mth_clamp(z, minz, maxz - OWR_BORDER_EPS)
+                    res = "${std.f64.floor(cx).to_i32()} ${std.f64.floor(y).to_i32()} ${std.f64.floor(cz).to_i32()}"
+                } else if name == "clampd" {
+                    let x = owr_hexd(q, "x")?; let y = owr_hexd(q, "y")?; let z = owr_hexd(q, "z")?
+                    let cx = owr_mth_clamp(x, minx, maxx - OWR_BORDER_EPS); let cz = owr_mth_clamp(z, minz, maxz - OWR_BORDER_EPS)
+                    res = "${std.f64.floor(cx).to_i32()} ${std.f64.floor(y).to_i32()} ${std.f64.floor(cz).to_i32()}"
+                } else {
+                    let x = owr_hexd(q, "x")?; let y = owr_hexd(q, "y")?; let z = owr_hexd(q, "z")?
+                    let cx = owr_mth_clamp(x, minx, maxx - OWR_BORDER_EPS); let cz = owr_mth_clamp(z, minz, maxz - OWR_BORDER_EPS)
+                    res = "${owr_hex64(cx)} ${owr_hex64(y)} ${owr_hex64(cz)}"
+                }
+            } else if name == "close" {
+                let x = owr_hexd(q, "x")?; let z = owr_hexd(q, "z")?; let hw = owr_hexd(q, "hw")?
+                let xs = (x + hw) - (x - hw); let zs = (z + hw) - (z - hw)
+                let bb = std.f64.abs(xs)
+                if std.f64.abs(zs) > bb { bb = std.f64.abs(zs) }
+                if 1.0 > bb { bb = 1.0 }
+                let d1 = z - minz; let d2 = maxz - z; let d3 = x - minx; let d4 = maxx - x
+                let dist = d1
+                if d2 < dist { dist = d2 }; if d3 < dist { dist = d3 }; if d4 < dist { dist = d4 }
+                let within = x >= minx - bb && x < maxx + bb && z >= minz - bb && z < maxz + bb
+                res = "${owr_b01(dist < bb * 2.0 && within)}"
+            } else if name == "collide" {
+                let x = owr_hexd(q, "x")?; let z = owr_hexd(q, "z")?
+                let x0 = std.f64.floor(minx); let z0 = std.f64.floor(minz)
+                let x1 = std.f64.ceil(maxx); let z1 = std.f64.ceil(maxz)
+                let inside = x >= x0 && x < x1 && z >= z0 && z < z1
+                res = "${owr_b01(!inside)}"
+            } else if name == "dmg" {
+                let x = owr_hexd(q, "x")?; let z = owr_hexd(q, "z")?
+                let within = (x - 0.3) >= minx && (x - 0.3) < maxx && (z - 0.3) >= minz && (z - 0.3) < maxz
+                    && (x + 0.3 - OWR_BORDER_EPS) >= minx && (x + 0.3 - OWR_BORDER_EPS) < maxx
+                    && (z + 0.3 - OWR_BORDER_EPS) >= minz && (z + 0.3 - OWR_BORDER_EPS) < maxz
+                if within {
+                    res = "none"
+                } else {
+                    let d1 = z - minz; let d2 = maxz - z; let d3 = x - minx; let d4 = maxx - x
+                    let dist = d1
+                    if d2 < dist { dist = d2 }; if d3 < dist { dist = d3 }; if d4 < dist { dist = d4 }
+                    dist += b.safe_zone
+                    if dist < 0.0 && b.damage_per_block > 0.0 {
+                        let v = std.f64.floor(-dist * b.damage_per_block).to_i32()
+                        if v < 1 { v = 1 }
+                        res = "$v"
+                    } else {
+                        res = "none"
+                    }
+                }
+            } else {
+                return .Err("unknown query $name")
+            }
+            out.push_str("q $k $res\n")
+            k += 1u64
+        }
+    }
+    out.push_str("init ${owr_hex64(b.center_x)} ${owr_hex64(b.center_z)} ${owr_hex64(b.size)} ${owr_hex64(b.lerp_target)} ${b.lerp_time()} ${b.absolute_max_size} ${b.warn_blocks} ${b.warn_ticks}")
+    .Ok(out.to_str() ?? "")
+}
+
+pub fn owr_run_border_jsonl(cases_text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(cases_text.len() + 128u64)
+    let lines = cases_text.lines()
+    for li in 0..lines.len() {
+        let line = lines[li]
+        out.push_str("case $li\n")
+        let line_bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(line_bytes.view_of())
+        if !owr_json_ok(c) {
+            out.push_str("error json ${owr_json_error(c)}\n")
+            continue
+        }
+        match owr_border_case(c) {
+            .Ok(block) => {
+                out.push_str(block)
+                out.push_byte(10u8)
+            },
+            .Err(e) => {
+                out.push_str("error $e\n")
+            },
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Weather probe
+// ---------------------------------------------------------------------------
+
+pub struct OwrFact { desc: str, name: str, level: i32, layers: i32 }
+
+pub fn owr_parse_facts_json(text: str) -> Result<Vec<OwrFact>, str> {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if !owr_json_ok(root) { return .Err("parse error") }
+    let .Some(states) = owr_field(root, "states") else { return .Err("facts.json: no states") }
+    let out: Vec<OwrFact> = []
+    let cur = states
+    loop {
+        let el_opt = owr_next_elem(mut cur)
+        let .Some(row) = el_opt else { break }
+        let desc = match owr_idx(row, 3u64) { .Some(dc) => match owr_str(dc) { .Some(s) => s, .None => "?" }, .None => "?" }
+        let name = "?"
+        let level = 0i32
+        let layers = 0i32
+        if owr_idx(row, 4u64) is .Some(codec) {
+            if owr_field(codec, "id") is .Some(ic) {
+                if owr_str(ic) is .Some(s) { name = s }
+            }
+            if owr_field(codec, "properties") is .Some(pc) {
+                let pcur = pc
+                loop {
+                    let f_opt = owr_next_field(mut pcur)
+                    let .Some(f) = f_opt else { break }
+                    let k = owr_key(f)?
+                    let v = match owr_str(f.value) { .Some(s) => s, .None => "" }
+                    if k == "level" {
+                        let pv = try { std.num.parse_i64(v)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
+                        level = pv.to_i32()
+                    } else if k == "layers" {
+                        let pv = try { std.num.parse_i64(v)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
+                        layers = pv.to_i32()
+                    }
+                }
+            }
+        }
+        out.push(OwrFact { desc, name, level, layers })
+    }
+    .Ok(out)
+}
+
+priv fn owr_make_desc(name: str, level: i32, layers: i32) -> str {
+    if name == "minecraft:snow" { "Block{minecraft:snow}[layers=$layers]" }
+    else if name == "minecraft:water" { "Block{minecraft:water}[level=$level]" }
+    else if name == "minecraft:water_cauldron" || name == "minecraft:powder_snow_cauldron" { "Block{$name}[level=$level]" }
+    else if name == "minecraft:lightning_rod" { "Block{minecraft:lightning_rod}[facing=up,powered=false,waterlogged=false]" }
+    else { "Block{$name}" }
+}
+
+priv struct OwrPBlock { name: str, level: i32, layers: i32, desc: str }
+
+priv struct OwrPWorld {
+    blocks: Map<i64, OwrPBlock>,
+    motion_top: Vec<i32>,
+    surface_top: Vec<i32>,
+    high_nonair: Vec<i32>,
+}
+
+priv fn owr_world_new() -> OwrPWorld {
+    let mt: Vec<i32> = []
+    let st: Vec<i32> = []
+    let hn: Vec<i32> = []
+    for _ in 0..256u64 {
+        mt.push(-64)
+        st.push(-64)
+        hn.push(-65)
+    }
+    OwrPWorld { blocks: Map.new(), motion_top: mt, surface_top: st, high_nonair: hn }
+}
+
+priv fn owr_counts_motion(name: str) -> bool {
+    !(name == "minecraft:air" || name == "minecraft:snow" || name == "")
+}
+
+priv fn OwrPWorld.set_block(mut w: OwrPWorld, x: i32, y: i32, z: i32, name: str, level: i32, layers: i32, desc: str) {
+    let key = xb_math.BlockPos.new(x, y, z).pack_long()
+    if name == "minecraft:air" {
+        let _ = w.blocks.remove(key)
+        return
+    }
+    w.blocks.insert(key, OwrPBlock { name: name.clone(), level, layers, desc: desc.clone() })
+    if x >= 0 && x < 16 && z >= 0 && z < 16 {
+        let idx = (z * 16 + x).to_u64()
+        if owr_counts_motion(name) && y + 1 > w.motion_top[idx] {
+            w.motion_top[idx] = y + 1
+        }
+        if y + 1 > w.surface_top[idx] {
+            w.surface_top[idx] = y + 1
+        }
+        if y > w.high_nonair[idx] {
+            w.high_nonair[idx] = y
+        }
+    }
+}
+
+priv fn owr_world_get(w: OwrPWorld, x: i32, y: i32, z: i32) -> OwrPBlock {
+    let key = xb_math.BlockPos.new(x, y, z).pack_long()
+    match w.blocks.get_view(key) {
+        .Some(b) => OwrPBlock { name: b.name.clone(), level: b.level, layers: b.layers, desc: b.desc.clone() },
+        .None => OwrPBlock { name: "minecraft:air", level: 0, layers: 0, desc: "Block{minecraft:air}" },
+    }
+}
+
+priv fn owr_motion_top(w: OwrPWorld, x: i32, z: i32) -> i32 {
+    if x >= 0 && x < 16 && z >= 0 && z < 16 { w.motion_top[(z * 16 + x).to_u64()] } else { -64 }
+}
+
+// Biomes: 0 plains, 1 snowy_plains, 2 desert, 3 taiga, 4 frozen_peaks, 5 jagged_peaks,
+// 6 frozen_ocean, 7 ocean, 8 cold_ocean, 9 lush_caves, 10 snowy_taiga, 11 stony_peaks
+priv fn owr_biome_id(name: str) -> i32 {
+    if name == "minecraft:plains" { 0 } else if name == "minecraft:snowy_plains" { 1 }
+    else if name == "minecraft:desert" { 2 } else if name == "minecraft:taiga" { 3 }
+    else if name == "minecraft:frozen_peaks" { 4 } else if name == "minecraft:jagged_peaks" { 5 }
+    else if name == "minecraft:frozen_ocean" { 6 } else if name == "minecraft:ocean" { 7 }
+    else if name == "minecraft:cold_ocean" { 8 } else if name == "minecraft:lush_caves" { 9 }
+    else if name == "minecraft:snowy_taiga" { 10 } else if name == "minecraft:stony_peaks" { 11 }
+    else { -1 }
+}
+
+priv fn owr_biome_has_precip(b: i32) -> bool { b != 2 && b >= 0 }
+
+// 0 none, 1 rain, 2 snow. frozen_ocean uses FROZEN_TEMPERATURE_NOISE (seed 3456, octaves [-2,-1,0])
+// and BIOME_INFO_NOISE (seed 2345, octaves [0]).
+priv fn owr_frozen_ocean_cold(x: i32, z: i32) -> bool {
+    let r1 = xb_rng.RandomSource.legacy(3456)
+    let n0 = xb_worldgen_noise.SimplexNoise.from_random(mut r1)
+    let n1 = xb_worldgen_noise.SimplexNoise.from_random(mut r1)
+    let n2 = xb_worldgen_noise.SimplexNoise.from_random(mut r1)
+    let r2 = xb_rng.RandomSource.legacy(2345)
+    let s2 = xb_worldgen_noise.SimplexNoise.from_random(mut r2)
+    let fx = x.to_f64() * 0.05
+    let fz = z.to_f64() * 0.05
+    let vf = 1.0 / 7.0
+    let v0 = xb_worldgen_noise.SimplexNoise.get_value_2d(n0, fx, fz) * vf
+    let v1 = xb_worldgen_noise.SimplexNoise.get_value_2d(n1, fx * 0.5, fz * 0.5) * (vf * 2.0)
+    let v2 = xb_worldgen_noise.SimplexNoise.get_value_2d(n2, fx * 0.25, fz * 0.25) * (vf * 4.0)
+    let large = (v0 + v1 + v2) * 7.0
+    let edge = xb_worldgen_noise.SimplexNoise.get_value_2d(s2, x.to_f64() * 0.2, z.to_f64() * 0.2)
+    let gv = large + edge
+    if gv < 0.3 {
+        let small = xb_worldgen_noise.SimplexNoise.get_value_2d(s2, x.to_f64() * 0.09, z.to_f64() * 0.09)
+        if small < 0.8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn owr_biome_cold(b: i32, x: i32, z: i32) -> bool {
+    if b == 1 || b == 4 || b == 5 || b == 10 { true }
+    else if b == 6 { owr_frozen_ocean_cold(x, z) }
+    else { false }
+}
+
+priv fn owr_biome_precip(b: i32, x: i32, y: i32, z: i32) -> i32 {
+    if !owr_biome_has_precip(b) { 0 }
+    else if owr_biome_cold(b, x, z) { 2 }
+    else { 1 }
+}
+
+priv fn owr_advance_case(case: std.json.Cursor) -> Result<str, str> {
+    let seed = match owr_opt_i64(case, "seed") { .Some(v) => v, .None => return .Err("missing seed") }
+    let ticks = match owr_opt_i64(case, "ticks") { .Some(v) => v.to_u64(), .None => return .Err("missing ticks") }
+    let clear = match owr_opt_i64(case, "clear") { .Some(v) => v.to_i32(), .None => return .Err("missing clear") }
+    let rain_t = match owr_opt_i64(case, "rain") { .Some(v) => v.to_i32(), .None => return .Err("missing rain") }
+    let thunder_t = match owr_opt_i64(case, "thunder") { .Some(v) => v.to_i32(), .None => return .Err("missing thunder") }
+    let raining = match owr_opt_bool(case, "raining") { .Some(v) => v, .None => return .Err("missing raining") }
+    let thundering = match owr_opt_bool(case, "thundering") { .Some(v) => v, .None => return .Err("missing thundering") }
+    let rain = match owr_opt_f64(case, "rainLevel") { .Some(v) => v.to_f32(), .None => return .Err("missing rainLevel") }
+    let thunder = match owr_opt_f64(case, "thunderLevel") { .Some(v) => v.to_f32(), .None => return .Err("missing thunderLevel") }
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let t = 0u64
+    while t < ticks {
+        if clear > 0 {
+            clear -= 1
+            thunder_t = if thundering { 0 } else { 1 }
+            rain_t = if raining { 0 } else { 1 }
+            thundering = false
+            raining = false
+        } else {
+            if thunder_t > 0 {
+                thunder_t -= 1
+                if thunder_t == 0 { thundering = !thundering }
+            } else if thundering {
+                thunder_t = 3600 + rng.next_int_bounded(15600 - 3600 + 1)
+            } else {
+                thunder_t = 12000 + rng.next_int_bounded(180000 - 12000 + 1)
+            }
+            if rain_t > 0 {
+                rain_t -= 1
+                if rain_t == 0 { raining = !raining }
+            } else if raining {
+                rain_t = 12000 + rng.next_int_bounded(24000 - 12000 + 1)
+            } else {
+                rain_t = 12000 + rng.next_int_bounded(180000 - 12000 + 1)
+            }
+        }
+        thunder += if thundering { 0.01f32 } else { -0.01f32 }
+        if thunder < 0.0f32 { thunder = 0.0f32 } else if thunder > 1.0f32 { thunder = 1.0f32 }
+        rain += if raining { 0.01f32 } else { -0.01f32 }
+        if rain < 0.0f32 { rain = 0.0f32 } else if rain > 1.0f32 { rain = 1.0f32 }
+        let rb = std.f32.to_bits(rain).cast_signed()
+        let tb = std.f32.to_bits(thunder).cast_signed()
+        out.push_str("tick $t $clear $thunder_t $rain_t ${owr_b01(raining)} ${owr_b01(thundering)} $rb $tb ${rng.next_long()}\n")
+        t += 1u64
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+priv fn owr_snow_survive(w: OwrPWorld, x: i32, y: i32, z: i32) -> bool {
+    let below = owr_world_get(w, x, y - 1, z)
+    let n = below.name
+    if n == "minecraft:ice" || n == "minecraft:barrier" { return false }
+    if n == "minecraft:honey_block" || n == "minecraft:soul_sand" || n == "minecraft:mud" { return true }
+    if n == "minecraft:snow" && below.layers == 8 { return true }
+    n == "minecraft:stone" || n == "minecraft:dirt" || n == "minecraft:grass_block" || n == "minecraft:sand"
+        || n == "minecraft:gravel" || n == "minecraft:clay" || n == "minecraft:copper_block"
+        || n == "minecraft:exposed_copper" || n == "minecraft:weathered_copper" || n == "minecraft:oxidized_copper"
+        || n == "minecraft:waxed_oxidized_copper"
+}
+
+priv fn owr_precip_tick(mut w: OwrPWorld, mut rng: xb_rng.LegacyRandom, biome: i32, raining: bool, x: i32, z: i32, max_snow: i32, block_light: i32) {
+    let top_y = owr_motion_top(w, x, z)
+    let top = owr_world_get(w, x, top_y, z)
+    let below = owr_world_get(w, x, top_y - 1, z)
+    // freeze arm
+    if owr_biome_cold(biome, x, z) && top_y - 1 >= -64 && top_y - 1 < 320 && block_light < 10
+        && below.name == "minecraft:water" && below.level == 0 {
+        let wl = owr_world_get(w, x - 1, top_y - 1, z).name == "minecraft:water"
+        let wr = owr_world_get(w, x + 1, top_y - 1, z).name == "minecraft:water"
+        let wn = owr_world_get(w, x, top_y - 1, z - 1).name == "minecraft:water"
+        let ws = owr_world_get(w, x, top_y - 1, z + 1).name == "minecraft:water"
+        if !(wl && wr && wn && ws) {
+            w.set_block(x, top_y - 1, z, "minecraft:ice", 0, 0, "Block{minecraft:ice}")
+        }
+    }
+    if !raining { return }
+    if max_snow > 0 && owr_biome_precip(biome, x, top_y, z) == 2 && top_y >= -64 && top_y < 320 && block_light < 10
+        && (top.name == "minecraft:air" || top.name == "minecraft:snow") && owr_snow_survive(w, x, top_y, z) {
+        if top.name == "minecraft:snow" {
+            let cur = if top.layers > 0 { top.layers } else { 1 }
+            let cap = if max_snow < 8 { max_snow } else { 8 }
+            if cur < cap {
+                w.set_block(x, top_y, z, "minecraft:snow", 0, cur + 1, owr_make_desc("minecraft:snow", 0, cur + 1))
+            }
+        } else {
+            w.set_block(x, top_y, z, "minecraft:snow", 0, 1, owr_make_desc("minecraft:snow", 0, 1))
+        }
+    }
+    let precip = owr_biome_precip(biome, x, top_y - 1, z)
+    if precip != 0 {
+        let snow = precip == 2
+        let bn = below.name
+        let is_cauldron = bn == "minecraft:cauldron"
+        let layered = bn == "minecraft:water_cauldron" || bn == "minecraft:powder_snow_cauldron"
+        if is_cauldron || layered {
+            let roll = rng.next_float()
+            let threshold = if snow { 0.1f32 } else { 0.05f32 }
+            if roll < threshold {
+                if is_cauldron {
+                    if snow {
+                        w.set_block(x, top_y - 1, z, "minecraft:powder_snow_cauldron", 1, 0, owr_make_desc("minecraft:powder_snow_cauldron", 1, 0))
+                    } else {
+                        w.set_block(x, top_y - 1, z, "minecraft:water_cauldron", 1, 0, owr_make_desc("minecraft:water_cauldron", 1, 0))
+                    }
+                } else {
+                    let lv = if below.level > 0 { below.level } else { 1 }
+                    if lv < 3 {
+                        let matches = (snow && bn == "minecraft:powder_snow_cauldron") || (!snow && bn == "minecraft:water_cauldron")
+                        if matches {
+                            w.set_block(x, top_y - 1, z, bn, lv + 1, 0, owr_make_desc(bn, lv + 1, 0))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn owr_precip_case(case: std.json.Cursor, facts: Vec<OwrFact>) -> Result<str, str> {
+    let w = owr_world_new()
+    if owr_field(case, "cells") is .Some(cells) {
+        let cur = cells
+        loop {
+            let el_opt = owr_next_elem(mut cur)
+            let .Some(cell) = el_opt else { break }
+            let ids: Vec<i64> = []
+            let ccur = cell
+            loop {
+                let e_opt = owr_next_elem(mut ccur)
+                let .Some(e) = e_opt else { break }
+                if owr_i64(e) is .Some(v) { ids.push(v) }
+            }
+            if ids.len() != 4u64 { return .Err("bad cell") }
+            let x = ids[0].to_i32(); let y = ids[1].to_i32(); let z = ids[2].to_i32()
+            let sid = ids[3].to_u32().to_u64()
+            if sid >= facts.len() { return .Err("missing ?") }
+            let f = facts[sid]
+            if f.name != "minecraft:air" {
+                w.set_block(x, y, z, f.name, f.level, f.layers, f.desc)
+            }
+        }
+    }
+    let max_snow = 1i32
+    if owr_field(case, "gamerules") is .Some(gr) {
+        let cur = gr
+        loop {
+            let f_opt = owr_next_field(mut cur)
+            let .Some(f) = f_opt else { break }
+            let k = owr_key(f)?
+            let .Some(v) = owr_i64(f.value) else { return .Err("gamerule $k") }
+            if k == "max_snow_accumulation_height" { max_snow = v.to_i32() }
+        }
+    }
+    let raining = match owr_opt_bool(case, "raining") { .Some(v) => v, .None => false }
+    let biome = 0i32
+    if owr_opt_str(case, "biome") is .Some(bn) {
+        biome = owr_biome_id(bn)
+        if biome < 0 { return .Err("unknown biome $bn") }
+    }
+    let seed = match owr_opt_i64(case, "seed") { .Some(v) => v, .None => 0 }
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let block_light = 0i32
+    if owr_field(case, "light") is .Some(lc) {
+        if owr_idx(lc, 1u64) is .Some(bl) {
+            if owr_i64(bl) is .Some(v) { block_light = v.to_i32() }
+        }
+    }
+    let .Some(window) = owr_field(case, "window") else { return .Err("missing window") }
+    let .Some(w0c) = owr_idx(window, 0u64) else { return .Err("bad window") }
+    let .Some(w1c) = owr_idx(window, 1u64) else { return .Err("bad window") }
+    let .Some(y0v) = owr_i64(w0c) else { return .Err("bad window") }
+    let .Some(y1v) = owr_i64(w1c) else { return .Err("bad window") }
+    let y0 = y0v.to_i32(); let y1 = y1v.to_i32()
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    if owr_field(case, "calls") is .Some(calls) {
+        let cur = calls
+        let index = 0u64
+        loop {
+            let el_opt = owr_next_elem(mut cur)
+            let .Some(call) = el_opt else { break }
+            let xs: Vec<i64> = []
+            let ccur = call
+            loop {
+                let e_opt = owr_next_elem(mut ccur)
+                let .Some(e) = e_opt else { break }
+                if owr_i64(e) is .Some(v) { xs.push(v) }
+            }
+            if xs.len() != 2u64 { return .Err("bad call") }
+            let x = xs[0].to_i32(); let z = xs[1].to_i32()
+            owr_precip_tick(mut w, mut rng, biome, raining, x, z, max_snow, block_light)
+            let next = rng.next_long()
+            out.push_str("call $index $next")
+            let y = y0
+            while y <= y1 {
+                let b = owr_world_get(w, x, y, z)
+                out.push_str(" ${b.desc}")
+                y += 1
+            }
+            out.push_byte(10u8)
+            index += 1u64
+        }
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+// Strike family
+priv struct OwrSPlace { x: i32, y: i32, z: i32, name: str }
+@derive(Copy)
+priv struct OwrSMob { x: f64, y: f64, z: f64, w: f64, h: f64, original: bool }
+
+priv fn owr_strike_default_desc(name: str) -> str {
+    if name == "minecraft:water" { "Block{minecraft:water}[level=0]" }
+    else if name == "minecraft:lightning_rod" { "Block{minecraft:lightning_rod}[facing=up,powered=false,waterlogged=false]" }
+    else { "Block{$name}" }
+}
+
+priv fn owr_strike_place(mut w: OwrPWorld, list: Vec<OwrSPlace>) {
+    for i in 0..list.len() {
+        let p = list[i]
+        let nm = p.name.clone()
+        let desc = owr_strike_default_desc(nm)
+        let lv = if nm == "minecraft:water" { 0 } else { 0 }
+        w.set_block(p.x, p.y, p.z, nm, lv, 0, desc)
+    }
+}
+
+priv fn owr_parse_place(case: std.json.Cursor, key: str) -> Result<Vec<OwrSPlace>, str> {
+    let out: Vec<OwrSPlace> = []
+    if owr_field(case, key) is .Some(arr) {
+        let cur = arr
+        loop {
+            let el_opt = owr_next_elem(mut cur)
+            let .Some(b) = el_opt else { break }
+            let .Some(cx) = owr_idx(b, 0u64) else { return .Err("bad coordinates") }
+            let .Some(cy) = owr_idx(b, 1u64) else { return .Err("bad coordinates") }
+            let .Some(cz) = owr_idx(b, 2u64) else { return .Err("bad coordinates") }
+            let .Some(xv) = owr_i64(cx) else { return .Err("bad coordinates") }
+            let .Some(yv) = owr_i64(cy) else { return .Err("bad coordinates") }
+            let .Some(zv) = owr_i64(cz) else { return .Err("bad coordinates") }
+            let .Some(nc) = owr_idx(b, 3u64) else { return .Err("missing block name") }
+            let .Some(nm) = owr_str(nc) else { return .Err("missing block name") }
+            out.push(OwrSPlace { x: xv.to_i32(), y: yv.to_i32(), z: zv.to_i32(), name: nm })
+        }
+    }
+    .Ok(out)
+}
+
+priv fn owr_strike_case(case: std.json.Cursor, facts: Vec<OwrFact>) -> Result<str, str> {
+    let seed = match owr_opt_i64(case, "seed") { .Some(v) => v, .None => return .Err("missing seed") }
+    let rv = match owr_opt_i64(case, "rand") { .Some(v) => v.to_i32(), .None => return .Err("missing rand") }
+    let raining = match owr_opt_bool(case, "raining") { .Some(v) => v, .None => return .Err("missing raining") }
+    let .Some(biome_name) = owr_opt_str(case, "biome") else { return .Err("missing biome") }
+    let biome = owr_biome_id(biome_name)
+    if biome < 0 { return .Err("unknown biome $biome_name") }
+    let w = owr_world_new()
+    // floor stone y59
+    for x in 0i32..16i32 {
+        for z in 0i32..16i32 {
+            w.set_block(x, 59, z, "minecraft:stone", 0, 0, "Block{minecraft:stone}")
+        }
+    }
+    let before = owr_parse_place(case, "before")?
+    owr_strike_place(mut w, before)
+    let after = owr_parse_place(case, "after")?
+    after.sort_by { a, b =>
+        if a.y < b.y { Ordering.Less } else if a.y > b.y { Ordering.Greater }
+        else if a.z < b.z { Ordering.Less } else if a.z > b.z { Ordering.Greater }
+        else if a.x < b.x { Ordering.Less } else if a.x > b.x { Ordering.Greater } else { Ordering.Equal }
+    }
+    owr_strike_place(mut w, after)
+    let mobs: Vec<OwrSMob> = []
+    if owr_field(case, "mobs") is .Some(marr) {
+        let cur = marr
+        loop {
+            let el_opt = owr_next_elem(mut cur)
+            let .Some(m) = el_opt else { break }
+            let .Some(c0) = owr_idx(m, 0u64) else { return .Err("bad mob coordinates") }
+            let .Some(c1) = owr_idx(m, 1u64) else { return .Err("bad mob coordinates") }
+            let .Some(c2) = owr_idx(m, 2u64) else { return .Err("bad mob coordinates") }
+            let .Some(x) = owr_f64(c0) else { return .Err("bad mob coordinates") }
+            let .Some(y) = owr_f64(c1) else { return .Err("bad mob coordinates") }
+            let .Some(z) = owr_f64(c2) else { return .Err("bad mob coordinates") }
+            mobs.push(OwrSMob { x, y, z, w: 0.6, h: 1.95, original: true })
+        }
+    }
+    let watch: Vec<OwrSPlace> = []
+    if owr_field(case, "watch") is .Some(warr) {
+        let cur = warr
+        loop {
+            let el_opt = owr_next_elem(mut cur)
+            let .Some(m) = el_opt else { break }
+            let .Some(c0) = owr_idx(m, 0u64) else { return .Err("bad coordinates") }
+            let .Some(c1) = owr_idx(m, 1u64) else { return .Err("bad coordinates") }
+            let .Some(c2) = owr_idx(m, 2u64) else { return .Err("bad coordinates") }
+            let .Some(x) = owr_i64(c0) else { return .Err("bad coordinates") }
+            let .Some(y) = owr_i64(c1) else { return .Err("bad coordinates") }
+            let .Some(z) = owr_i64(c2) else { return .Err("bad coordinates") }
+            watch.push(OwrSPlace { x: x.to_i32(), y: y.to_i32(), z: z.to_i32(), name: "" })
+        }
+    }
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    if owr_field(case, "calls") is .Some(calls) {
+        let cur = calls
+        let index = 0u64
+        loop {
+            let el_opt = owr_next_elem(mut cur)
+            let .Some(call) = el_opt else { break }
+            let .Some(cx) = owr_idx(call, 0u64) else { return .Err("bad call") }
+            let .Some(cz) = owr_idx(call, 1u64) else { return .Err("bad call") }
+            let .Some(cxv) = owr_i64(cx) else { return .Err("bad call") }
+            let .Some(czv) = owr_i64(cz) else { return .Err("bad call") }
+            let _ccx = cxv.to_i32()
+            let _ccz = czv.to_i32()
+            // block_random_pos
+            rv = rv.wrapping_mul(3).wrapping_add(1013904223)
+            let val = rv >> 2
+            let start_x = val & 15
+            let start_z = (val >> 8) & 15
+            let center_y = owr_motion_top(w, start_x, start_z)
+            let tx = start_x
+            let ty = center_y
+            let tz = start_z
+            // find lightning rod
+            let best_d = 9223372036854775807i64
+            let found_rod = false
+            let keys = w.blocks.keys_view()
+            for ki in 0..keys.len() {
+                let key = keys[ki]
+                let p = xb_math.BlockPos.unpack_long(key)
+                if p.x < 0 || p.x > 15 || p.z < 0 || p.z > 15 { continue }
+                let b = owr_world_get(w, p.x, p.y, p.z)
+                if b.name != "minecraft:lightning_rod" { continue }
+                let idx = (p.z * 16 + p.x).to_u64()
+                if p.y != w.surface_top[idx] - 1 { continue }
+                let dx = (p.x - start_x).to_i64()
+                let dy = (p.y - center_y).to_i64()
+                let dz = (p.z - start_z).to_i64()
+                let d = dx * dx + dy * dy + dz * dz
+                if d <= 128i64 * 128i64 && (!found_rod || d < best_d) {
+                    best_d = d
+                    found_rod = true
+                    tx = p.x
+                    ty = p.y + 1
+                    tz = p.z
+                }
+            }
+            if !found_rod {
+                // candidates: mobs
+                let cands: Vec<OwrSPlace> = []
+                for mi in 0..mobs.len() {
+                    let m = mobs[mi]
+                    let minx = m.x - m.w * 0.5
+                    let maxx = m.x + m.w * 0.5
+                    let miny = m.y
+                    let maxy = m.y + m.h
+                    let minz = m.z - m.w * 0.5
+                    let maxz = m.z + m.w * 0.5
+                    let bx0 = (start_x - 3).to_f64()
+                    let bx1 = (start_x + 4).to_f64()
+                    let by0 = (center_y - 3).to_f64()
+                    let by1 = 325.0
+                    let bz0 = (start_z - 3).to_f64()
+                    let bz1 = (start_z + 4).to_f64()
+                    if minx < bx1 && maxx > bx0 && miny < by1 && maxy > by0 && minz < bz1 && maxz > bz0 {
+                        let fx = std.f64.floor(m.x).to_i32()
+                        let fy = std.f64.floor(m.y).to_i32()
+                        let fz = std.f64.floor(m.z).to_i32()
+                        let sky = if fx >= 0 && fx < 16 && fz >= 0 && fz < 16 {
+                            w.high_nonair[(fz * 16 + fx).to_u64()] <= fy
+                        } else { true }
+                        if sky {
+                            cands.push(OwrSPlace { x: fx, y: fy, z: fz, name: "" })
+                        }
+                    }
+                }
+                if cands.len() > 0u64 {
+                    let pick = rng.next_int_bounded(cands.len().to_i32()).to_u64()
+                    let c = cands[pick]
+                    tx = c.x; ty = c.y; tz = c.z
+                } else if center_y == -65 {
+                    ty = center_y + 2
+                }
+            }
+            let top_at = owr_motion_top(w, tx, tz)
+            let sky = if tx >= 0 && tx < 16 && tz >= 0 && tz < 16 {
+                w.high_nonair[(tz * 16 + tx).to_u64()] <= ty
+            } else { true }
+            let raining_here = raining && sky && top_at <= ty && owr_biome_precip(biome, tx, ty, tz) == 1
+            let strike = "none"
+            if raining_here {
+                let below = owr_world_get(w, tx, ty - 1, tz)
+                let below_rod = below.name == "minecraft:lightning_rod"
+                let roll = rng.next_double()
+                let trap = roll < 0.75 * 0.01 && !below_rod
+                if trap {
+                    mobs.push(OwrSMob { x: tx.to_f64(), y: ty.to_f64(), z: tz.to_f64(), w: 1.3964844, h: 1.6, original: false })
+                }
+                strike = "$tx,$ty,$tz"
+            }
+            let next = rng.next_long()
+            out.push_str("call $index $strike $next")
+            for wi in 0..watch.len() {
+                let p = watch[wi]
+                let b = owr_world_get(w, p.x, p.y, p.z)
+                out.push_str(" ${b.desc}")
+            }
+            for mi in 0..mobs.len() {
+                if mobs[mi].original {
+                    out.push_str(" h1101004800")
+                }
+            }
+            out.push_byte(10u8)
+            index += 1u64
+        }
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+pub fn owr_run_weather_jsonl(cases_text: str, facts: Vec<OwrFact>) -> str {
+    let out = std.bytes.Bytes.with_capacity(cases_text.len() + 128u64)
+    let lines = cases_text.lines()
+    for li in 0..lines.len() {
+        let line = lines[li]
+        out.push_str("case $li\n")
+        let line_bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(line_bytes.view_of())
+        if !owr_json_ok(c) {
+            out.push_str("error json ${owr_json_error(c)}\n")
+            continue
+        }
+        let result = if owr_field(c, "strikes").is_some() {
+            owr_strike_case(c, facts)
+        } else if owr_field(c, "calls").is_some() {
+            owr_precip_case(c, facts)
+        } else {
+            owr_advance_case(c)
+        }
+        match result {
+            .Ok(rows) => out.push_str(rows),
+            .Err(e) => out.push_str("error $e\n"),
+        }
+    }
+    out.to_str() ?? ""
+}

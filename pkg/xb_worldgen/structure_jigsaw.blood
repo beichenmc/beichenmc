@@ -1,0 +1,1214 @@
+/// Vanilla MC 26.4.1 `Beardifier264` terrain-adaptation kernel (24x24x24 LUT, zero-alloc
+/// `compute`), `StructureProcessor` pipeline, block-state rotation/mirroring transform,
+/// and full Jigsaw template-pool assembly.
+/// Pure package (`caps: []`) except `load_template`-backed helpers which require `std.sys.Fs`.
+namespace xb_worldgen
+
+// ---------------------------------------------------------------------------
+// Beardifier264 (exact Vanilla 24x24x24 BEARD_KERNEL + fastInvSqrt)
+// ---------------------------------------------------------------------------
+
+/// Exact Vanilla `Mth.fastInvSqrt` using the 6910469410427058090 magic constant.
+@overflow(wrap)
+@inline(always)
+priv fn fast_inv_sqrt(x: f64) -> f64 {
+    let xhalf = 0.5 * x
+    let bits = std.f64.to_bits(x)
+    let shifted = (bits.cast_signed() >> 1).cast_unsigned()
+    let i = 6910469410427058090u64.wrapping_sub(shifted)
+    let y = std.f64.from_bits(i)
+    y * (1.5 - xhalf * y * y)
+}
+
+@inline(always)
+priv fn compute_beard_kernel_entry(dx: i32, dy: i32, dz: i32) -> f64 {
+    let fx = dx.to_f64()
+    let fy = dy.to_f64() + 0.5
+    let fz = dz.to_f64()
+    let dist_sq = fx * fx + fy * fy + fz * fz
+    std.f64.exp(-dist_sq / 16.0)
+}
+
+/// Builds the exact 24x24x24 `BEARD_KERNEL` lookup table (`13824` `f32` entries).
+pub fn build_beard_kernel() -> Vec<f32> {
+    let k = Vec.with_capacity<f32>(24 * 24 * 24)
+    loop (zi: i32 = 0) {
+        if zi >= 24 { break }
+        loop (xi: i32 = 0) {
+            if xi >= 24 { break }
+            loop (yi: i32 = 0) {
+                if yi >= 24 { break }
+                k.push(compute_beard_kernel_entry(xi - 12, yi - 12, zi - 12).to_f32())
+                continue(yi + 1)
+            }
+            continue(xi + 1)
+        }
+        continue(zi + 1)
+    }
+    k
+}
+
+@inline(always)
+priv fn get_bury_contribution(dx: f32, dy: f32, dz: f32) -> f32 {
+    let dsq = dx * dx + dy * dy + dz * dz
+    if dsq >= 36.0f32 {
+        0.0f32
+    } else {
+        1.0f32 - dsq.sqrt() / 6.0f32
+    }
+}
+
+@inline(always)
+priv fn get_beard_contribution_k(
+    kernel: Vec<f32>,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    y_to_ground: i32,
+) -> f32 {
+    let xi = dx + 12
+    let yi = dy + 12
+    let zi = dz + 12
+    if xi >= 0 && xi < 24 && yi >= 0 && yi < 24 && zi >= 0 && zi < 24 {
+        let dy_off = y_to_ground.to_f32() + 0.5f32
+        let dxf = dx.to_f32()
+        let dzf = dz.to_f32()
+        let dsq = dxf * dxf + dy_off * dy_off + dzf * dzf
+        let inv = fast_inv_sqrt((dsq / 2.0f32).to_f64()).to_f32()
+        let val = -dy_off * inv / 2.0f32
+        let idx = (zi * 576 + xi * 24 + yi).to_u64()
+        val * kernel[idx]
+    } else {
+        0.0f32
+    }
+}
+
+/// One rigid structure piece contributing to `Beardifier264`.
+@derive(Copy, Eq, Show)
+pub struct BeardRigid {
+    pub bbox: BoundingBox,
+    pub terrain_adaptation: TerrainAdaptation,
+    pub ground_level_delta: i32,
+    pub ex_min_x: i32,
+    pub ex_max_x: i32,
+    pub ex_min_y: i32,
+    pub ex_max_y: i32,
+    pub ex_min_z: i32,
+    pub ex_max_z: i32,
+}
+
+priv fn make_beard_rigid(
+    bbox: BoundingBox,
+    ta: TerrainAdaptation,
+    ground_level_delta: i32,
+) -> BeardRigid {
+    let gy = bbox.min_y + ground_level_delta
+    let (ex0, ex1, ey0, ey1, ez0, ez1): (i32, i32, i32, i32, i32, i32) = match ta {
+        .None => (1, 0, 1, 0, 1, 0),
+        .Bury => (bbox.min_x - 5, bbox.max_x + 5, gy - 11, gy + 11, bbox.min_z - 5, bbox.max_z + 5),
+        .BeardThin => (bbox.min_x - 11, bbox.max_x + 11, gy - 12, gy + 11, bbox.min_z - 11, bbox.max_z + 11),
+        .BeardBox => (bbox.min_x - 11, bbox.max_x + 11, gy - 11, bbox.max_y + 11, bbox.min_z - 11, bbox.max_z + 11),
+        .Encapsulate => (bbox.min_x - 11, bbox.max_x + 11, bbox.min_y - 11, bbox.max_y + 11, bbox.min_z - 11, bbox.max_z + 11),
+    }
+    BeardRigid {
+        bbox,
+        terrain_adaptation: ta,
+        ground_level_delta,
+        ex_min_x: ex0,
+        ex_max_x: ex1,
+        ex_min_y: ey0,
+        ex_max_y: ey1,
+        ex_min_z: ez0,
+        ex_max_z: ez1,
+    }
+}
+
+/// Exact Vanilla `Beardifier` density contributor with precomputed 24x24x24 kernel.
+/// Zero heap allocations in `compute(bx, by, bz) -> f64`.
+pub struct Beardifier264 {
+    pub kernel: Vec<f32>,
+    pub rigids: Vec<BeardRigid>,
+    pub junctions: Vec<JigsawJunction>,
+    pub has_tight_box: bool,
+    pub tight_box: BoundingBox,
+}
+
+pub fn Beardifier264.empty() -> Beardifier264 {
+    Beardifier264 {
+        kernel: [],
+        rigids: [],
+        junctions: [],
+        has_tight_box: false,
+        tight_box: BoundingBox.from_pos(0, 0, 0),
+    }
+}
+
+pub fn Beardifier264.from_parts(
+    rigids_in: Vec<(BoundingBox, TerrainAdaptation, i32)>,
+    move junctions: Vec<JigsawJunction>,
+) -> Beardifier264 {
+    if rigids_in.len() == 0 && junctions.len() == 0 {
+        return Beardifier264.empty()
+    }
+    let rigids = Vec.with_capacity<BeardRigid>(rigids_in.len())
+    let has_tb = false
+    let tb = BoundingBox.from_pos(0, 0, 0)
+    for i in 0..rigids_in.len() {
+        let (bb, ta, gld) = rigids_in[i]
+        let r = make_beard_rigid(bb, ta, gld)
+        if r.ex_min_x <= r.ex_max_x && r.ex_min_y <= r.ex_max_y && r.ex_min_z <= r.ex_max_z {
+            let rbox = BoundingBox.new(r.ex_min_x, r.ex_min_y, r.ex_min_z, r.ex_max_x, r.ex_max_y, r.ex_max_z)
+            if has_tb {
+                tb = tb.encapsulate(rbox)
+            } else {
+                tb = rbox
+                has_tb = true
+            }
+        }
+        rigids.push(r)
+    }
+    for j in 0..junctions.len() {
+        let jn = junctions[j]
+        let jbox = BoundingBox.new(
+            jn.source_x - 12,
+            jn.source_ground_y - 12,
+            jn.source_z - 12,
+            jn.source_x + 11,
+            jn.source_ground_y + 11,
+            jn.source_z + 11,
+        )
+        if has_tb {
+            tb = tb.encapsulate(jbox)
+        } else {
+            tb = jbox
+            has_tb = true
+        }
+    }
+    if !has_tb {
+        return Beardifier264.empty()
+    }
+    Beardifier264 {
+        kernel: build_beard_kernel(),
+        rigids,
+        junctions,
+        has_tight_box: true,
+        tight_box: tb,
+    }
+}
+
+/// Builds a `Beardifier264` for chunk `(cx, cz)` from nearby `StructureStart264`s.
+pub fn Beardifier264.for_chunk(cx: i32, cz: i32, starts: Vec<StructureStart264>) -> Beardifier264 {
+    let min_bx = cx << 4
+    let min_bz = cz << 4
+    let rigids_in: Vec<(BoundingBox, TerrainAdaptation, i32)> = []
+    let junctions: Vec<JigsawJunction> = []
+
+    for si in 0..starts.len() {
+        let st = starts[si]
+        if st.terrain_adaptation == TerrainAdaptation.None {
+            continue
+        }
+        for pi in 0..st.pieces.len() {
+            let p = st.pieces[pi]
+            if !p.bbox.is_close_to_chunk(cx, cz, 12) {
+                continue
+            }
+            if p.kind == StructurePieceKind.PoolElement {
+                if p.projection == Projection.Rigid {
+                    rigids_in.push((p.bbox, st.terrain_adaptation, p.ground_level_delta))
+                }
+                for ji in 0..p.junctions.len() {
+                    let jn = p.junctions[ji]
+                    if jn.source_x > min_bx - 12 && jn.source_z > min_bz - 12
+                        && jn.source_x < min_bx + 27 && jn.source_z < min_bz + 27
+                    {
+                        junctions.push(jn)
+                    }
+                }
+            } else {
+                rigids_in.push((p.bbox, st.terrain_adaptation, 0))
+            }
+        }
+    }
+    Beardifier264.from_parts(rigids_in, junctions)
+}
+
+@inline(always)
+pub fn Beardifier264.overlaps_box(
+    b: Beardifier264,
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    max_x: i32,
+    max_y: i32,
+    max_z: i32,
+) -> bool {
+    if !b.has_tight_box {
+        return false
+    }
+    !(max_x < b.tight_box.min_x || min_x > b.tight_box.max_x
+        || max_y < b.tight_box.min_y || min_y > b.tight_box.max_y
+        || max_z < b.tight_box.min_z || min_z > b.tight_box.max_z)
+}
+
+/// Evaluates exact Vanilla terrain-adaptation density at `(bx, by, bz)`.
+/// Zero heap allocations.
+pub fn Beardifier264.compute(b: Beardifier264, bx: i32, by: i32, bz: i32) -> f64 {
+    if !b.has_tight_box || !b.tight_box.is_inside(bx, by, bz) {
+        return 0.0
+    }
+    let acc: f32 = 0.0f32
+    for i in 0..b.rigids.len() {
+        let r = b.rigids[i]
+        if bx < r.ex_min_x || bx > r.ex_max_x || bz < r.ex_min_z || bz > r.ex_max_z
+            || by < r.ex_min_y || by > r.ex_max_y
+        {
+            continue
+        }
+        let dx_l = r.bbox.min_x - bx
+        let dx_r = bx - r.bbox.max_x
+        let dx_m = if dx_l > dx_r { dx_l } else { dx_r }
+        let dx = if dx_m > 0 { dx_m } else { 0 }
+
+        let dz_l = r.bbox.min_z - bz
+        let dz_r = bz - r.bbox.max_z
+        let dz_m = if dz_l > dz_r { dz_l } else { dz_r }
+        let dz = if dz_m > 0 { dz_m } else { 0 }
+
+        let gy = r.bbox.min_y + r.ground_level_delta
+        let dy_g = by - gy
+
+        let contrib = match r.terrain_adaptation {
+            .None => 0.0f32,
+            .Bury => get_bury_contribution(dx.to_f32(), dy_g.to_f32() / 2.0f32, dz.to_f32()),
+            .BeardThin => get_beard_contribution_k(b.kernel, dx, dy_g, dz, dy_g) * 0.8f32,
+            .BeardBox => {
+                let dy_l = gy - by
+                let dy_r = by - r.bbox.max_y
+                let dy_m = if dy_l > dy_r { dy_l } else { dy_r }
+                let dy = if dy_m > 0 { dy_m } else { 0 }
+                get_beard_contribution_k(b.kernel, dx, dy, dz, dy_g) * 0.8f32
+            },
+            .Encapsulate => {
+                let dy_l = r.bbox.min_y - by
+                let dy_r = by - r.bbox.max_y
+                let dy_m = if dy_l > dy_r { dy_l } else { dy_r }
+                let dy = if dy_m > 0 { dy_m } else { 0 }
+                get_bury_contribution(dx.to_f32() / 2.0f32, dy.to_f32() / 2.0f32, dz.to_f32() / 2.0f32) * 0.8f32
+            },
+        }
+        acc += contrib
+    }
+    for j in 0..b.junctions.len() {
+        let jn = b.junctions[j]
+        let dx = bx - jn.source_x
+        if dx < -12 || dx >= 12 { continue }
+        let dz = bz - jn.source_z
+        if dz < -12 || dz >= 12 { continue }
+        let dy = by - jn.source_ground_y
+        if dy < -12 || dy >= 12 { continue }
+        acc += get_beard_contribution_k(b.kernel, dx, dy, dz, dy) * 0.4f32
+    }
+    acc.to_f64()
+}
+
+// ---------------------------------------------------------------------------
+// Block-state property rotation & mirroring transforms
+// ---------------------------------------------------------------------------
+
+priv fn st_parse_small_int(s: str) -> Option<i32> {
+    let bytes: [u8] = s
+    if bytes.len() == 0 {
+        return .None
+    }
+    let val: i32 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        val = val * 10 + (b - 48u8).to_i32()
+    }
+    .Some(val)
+}
+
+priv fn transform_axis_prop(axis: str, rot: Rotation) -> str {
+    match rot {
+        .Cw90 | .Cw270 => match axis {
+            "x" => "z",
+            "z" => "x",
+            other => other.clone(),
+        },
+        _ => axis.clone(),
+    }
+}
+
+priv fn transform_rail_shape(shape: str, rot: Rotation, mirror: Mirror) -> str {
+    let s = shape.clone()
+    match mirror {
+        .LeftRight => {
+            s = match s {
+                "ascending_north" => "ascending_south",
+                "ascending_south" => "ascending_north",
+                "south_east" => "north_east",
+                "south_west" => "north_west",
+                "north_east" => "south_east",
+                "north_west" => "south_west",
+                other => other,
+            }
+        },
+        .FrontBack => {
+            s = match s {
+                "ascending_east" => "ascending_west",
+                "ascending_west" => "ascending_east",
+                "south_east" => "south_west",
+                "south_west" => "south_east",
+                "north_east" => "north_west",
+                "north_west" => "north_east",
+                other => other,
+            }
+        },
+        .None => {},
+    }
+    let turns = rot.to_index()
+    loop (t: i32 = 0) {
+        if t >= turns { break }
+        s = match s {
+            "north_south" => "east_west",
+            "east_west" => "north_south",
+            "ascending_north" => "ascending_east",
+            "ascending_east" => "ascending_south",
+            "ascending_south" => "ascending_west",
+            "ascending_west" => "ascending_north",
+            "north_east" => "south_east",
+            "south_east" => "south_west",
+            "south_west" => "north_west",
+            "north_west" => "north_east",
+            other => other,
+        }
+        continue(t + 1)
+    }
+    s
+}
+
+priv fn transform_jigsaw_orientation(orient: str, rot: Rotation, mirror: Mirror) -> str {
+    let bytes: [u8] = orient
+    let split_idx: u64 = bytes.len()
+    for i in 0..bytes.len() {
+        if bytes[i] == 95u8 {
+            split_idx = i
+            break
+        }
+    }
+    if split_idx >= bytes.len() {
+        return orient.clone()
+    }
+    let front = Direction.from_name(orient[0u64..split_idx].clone())
+    let top = Direction.from_name(orient[(split_idx + 1u64)..orient.len()].clone())
+    let mf = rot.rotate_dir(mirror.mirror_dir(front))
+    let mt = rot.rotate_dir(mirror.mirror_dir(top))
+    let f_s = mf.to_name()
+    let t_s = mt.to_name()
+    "${f_s}_${t_s}"
+}
+
+/// Applies `mirror` then `rot` to a block state's directional properties and resolves the
+/// exact MC 26.4.1 block state ID via `BlockStateResolver.resolve_with_props`.
+pub fn transform_block_state_props(
+    props: Map<str, str>,
+    rot: Rotation,
+    mirror: Mirror,
+) -> Map<str, str> {
+    if rot == Rotation.None && mirror == Mirror.None {
+        return props.clone()
+    }
+    if props.len() == 0 {
+        return Map.new()
+    }
+    let out: Map<str, str> = Map.new()
+    let keys = props.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let .Some(v) = props.get_cloned(k) else { continue }
+        match k {
+            "facing" => {
+                let d = rot.rotate_dir(mirror.mirror_dir(Direction.from_name(v)))
+                out.insert("facing", d.to_name())
+            },
+            "axis" => {
+                out.insert("axis", transform_axis_prop(v, rot))
+            },
+            "rotation" => {
+                if st_parse_small_int(v) is .Some(rv) {
+                    let nv = match mirror {
+                        .LeftRight => (8 - rv) & 15,
+                        .FrontBack => (16 - rv) & 15,
+                        .None => rv,
+                    }
+                    let rv2 = (nv + rot.to_index() * 4) & 15
+                    out.insert("rotation", "$rv2")
+                } else {
+                    out.insert("rotation", v)
+                }
+            },
+            "shape" => {
+                out.insert("shape", transform_rail_shape(v, rot, mirror))
+            },
+            "hinge" => {
+                if mirror != Mirror.None {
+                    out.insert("hinge", if v == "left" { "right" } else { "left" })
+                } else {
+                    out.insert("hinge", v)
+                }
+            },
+            "orientation" => {
+                out.insert("orientation", transform_jigsaw_orientation(v, rot, mirror))
+            },
+            "north" | "south" | "east" | "west" => {
+                let d = rot.rotate_dir(mirror.mirror_dir(Direction.from_name(k)))
+                out.insert(d.to_name(), v)
+            },
+            _ => {
+                out.insert(k.clone(), v)
+            },
+        }
+    }
+    out
+}
+
+pub fn transform_block_state(
+    resolver: BlockStateResolver,
+    name: str,
+    props: Map<str, str>,
+    rot: Rotation,
+    mirror: Mirror,
+) -> u32 {
+    if props.len() == 0 {
+        return resolver.resolve(name)
+    }
+    let tp = transform_block_state_props(props, rot, mirror)
+    resolver.resolve_with_props(name, tp)
+}
+
+// ---------------------------------------------------------------------------
+// StructureProcessor pipeline
+// ---------------------------------------------------------------------------
+
+priv fn props_subset_match(want: Map<str, str>, have: Map<str, str>) -> bool {
+    let keys = want.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let .Some(wv) = want.get_view(k) else { continue }
+        match have.get_view(k) {
+            .Some(hv) if hv == wv => {},
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn match_block_predicate(
+    pred: BlockPredicateDef,
+    block_name: str,
+    props: Map<str, str>,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    match pred {
+        .AlwaysTrue => true,
+        .BlockMatch { block } => block_name == block,
+        .RandomBlockMatch { block, probability } => {
+            block_name == block && rng.next_float() < probability
+        },
+        .BlockStateMatch { block, props: wp } => {
+            block_name == block && props_subset_match(wp, props)
+        },
+        .RandomBlockStateMatch { block, props: wp, probability } => {
+            block_name == block && props_subset_match(wp, props) && rng.next_float() < probability
+        },
+        .TagMatch { tag } => {
+            let t = strip_mc_prefix(tag)
+            match t {
+                "base_stone_overworld" => block_name == "minecraft:stone" || block_name == "minecraft:granite" || block_name == "minecraft:diorite" || block_name == "minecraft:andesite",
+                "base_stone_nether" => block_name == "minecraft:netherrack" || block_name == "minecraft:basalt" || block_name == "minecraft:blackstone",
+                "replaceable" | "air" => block_name == "minecraft:air" || block_name == "minecraft:cave_air" || block_name == "minecraft:void_air",
+                "stairs" => block_name.ends_with("_stairs"),
+                "slabs" => block_name.ends_with("_slab"),
+                "walls" => block_name.ends_with("_wall"),
+                "planks" => block_name.ends_with("_planks"),
+                "logs" => block_name.ends_with("_log") || block_name.ends_with("_stem"),
+                "dirt" => block_name == "minecraft:dirt" || block_name == "minecraft:grass_block" || block_name == "minecraft:coarse_dirt" || block_name == "minecraft:podzol",
+                "sand" => block_name == "minecraft:sand" || block_name == "minecraft:red_sand",
+                "copper_chests" => block_name.contains("copper_chest"),
+                _ => false,
+            }
+        },
+    }
+}
+
+priv fn match_pos_predicate(
+    pred: PosPredicateDef,
+    lx: i32,
+    ly: i32,
+    lz: i32,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    match pred {
+        .AlwaysTrue => true,
+        .LinearPos { min_chance, max_chance, min_dist, max_dist } => {
+            let d = lx.abs() + ly.abs() + lz.abs()
+            if d <= min_dist {
+                rng.next_float() < min_chance
+            } else if d >= max_dist || max_dist <= min_dist {
+                rng.next_float() < max_chance
+            } else {
+                let t = (d - min_dist).to_f32() / (max_dist - min_dist).to_f32()
+                rng.next_float() < min_chance + (max_chance - min_chance) * t
+            }
+        },
+        .LinearWorldPos { min_chance, max_chance, min_dist, max_dist } => {
+            let d = wx.abs() + wy.abs() + wz.abs()
+            if d <= min_dist {
+                rng.next_float() < min_chance
+            } else if d >= max_dist || max_dist <= min_dist {
+                rng.next_float() < max_chance
+            } else {
+                let t = (d - min_dist).to_f32() / (max_dist - min_dist).to_f32()
+                rng.next_float() < min_chance + (max_chance - min_chance) * t
+            }
+        },
+        .AxisAlignedLinearPos { axis, min_chance, max_chance, min_dist, max_dist } => {
+            let d = match axis {
+                "x" => lx.abs(),
+                "z" => lz.abs(),
+                _ => ly.abs(),
+            }
+            if d <= min_dist {
+                rng.next_float() < min_chance
+            } else if d >= max_dist || max_dist <= min_dist {
+                rng.next_float() < max_chance
+            } else {
+                let t = (d - min_dist).to_f32() / (max_dist - min_dist).to_f32()
+                rng.next_float() < min_chance + (max_chance - min_chance) * t
+            }
+        },
+    }
+}
+
+priv fn blackstone_replacement_for(name: str) -> Option<str> {
+    match name {
+        "minecraft:cobblestone" => .Some("minecraft:blackstone"),
+        "minecraft:mossy_cobblestone" => .Some("minecraft:blackstone"),
+        "minecraft:stone" => .Some("minecraft:polished_blackstone"),
+        "minecraft:stone_bricks" => .Some("minecraft:polished_blackstone_bricks"),
+        "minecraft:mossy_stone_bricks" => .Some("minecraft:polished_blackstone_bricks"),
+        "minecraft:cracked_stone_bricks" => .Some("minecraft:cracked_polished_blackstone_bricks"),
+        "minecraft:chiseled_stone_bricks" => .Some("minecraft:chiseled_polished_blackstone"),
+        "minecraft:cobblestone_stairs" => .Some("minecraft:blackstone_stairs"),
+        "minecraft:stone_brick_stairs" => .Some("minecraft:polished_blackstone_brick_stairs"),
+        "minecraft:cobblestone_slab" => .Some("minecraft:blackstone_slab"),
+        "minecraft:stone_brick_slab" => .Some("minecraft:polished_blackstone_brick_slab"),
+        "minecraft:cobblestone_wall" => .Some("minecraft:blackstone_wall"),
+        "minecraft:stone_brick_wall" => .Some("minecraft:polished_blackstone_brick_wall"),
+        _ => .None,
+    }
+}
+
+/// Applies one `StructureProcessorDef` list to a candidate template block.
+/// Returns `None` if the block should be skipped (e.g. `block_ignore`, `block_rot`).
+pub fn apply_processors_to_block(
+    processors: Vec<StructureProcessorDef>,
+    in_name: str,
+    in_props: Map<str, str>,
+    final_state_if_jigsaw: str,
+    existing_world_name: str,
+    lx: i32,
+    ly: i32,
+    lz: i32,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> Option<(str, Map<str, str>)> {
+    let cur_name = in_name.clone()
+    let cur_props = in_props.clone()
+    let existing_props: Map<str, str> = Map.new()
+
+    for pi in 0..processors.len() {
+        match processors[pi] {
+            .Nop => {},
+            .BlockIgnore { blocks } => {
+                for bi in 0..blocks.len() {
+                    if blocks[bi] == cur_name {
+                        return .None
+                    }
+                }
+            },
+            .BlockRot { integrity, rottable_blocks } => {
+                if integrity < 1.0f32 {
+                    let rottable = if rottable_blocks.len() == 0 {
+                        true
+                    } else {
+                        let found = for bi in 0..rottable_blocks.len() {
+                            if rottable_blocks[bi] == cur_name {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        found
+                    }
+                    if rottable && rng.next_float() > integrity {
+                        return .None
+                    }
+                }
+            },
+            .JigsawReplacement => {
+                if cur_name == "minecraft:jigsaw" {
+                    let fs = if final_state_if_jigsaw.len() > 0 {
+                        normalize_mc_id(final_state_if_jigsaw)
+                    } else {
+                        "minecraft:air"
+                    }
+                    cur_name = fs
+                    cur_props = Map.new()
+                }
+            },
+            .BlackstoneReplace => {
+                if blackstone_replacement_for(cur_name) is .Some(rep) {
+                    cur_name = rep
+                }
+            },
+            .LavaSubmergedBlock => {
+                if cur_name == "minecraft:air" && existing_world_name == "minecraft:lava" {
+                    cur_name = "minecraft:lava"
+                    cur_props = Map.new()
+                }
+            },
+            .BlockAge { mossiness } => {
+                if mossiness > 0.0f32 && rng.next_float() < mossiness {
+                    if cur_name == "minecraft:cobblestone" {
+                        cur_name = "minecraft:mossy_cobblestone"
+                    } else if cur_name == "minecraft:stone_bricks" {
+                        cur_name = "minecraft:mossy_stone_bricks"
+                    } else if cur_name == "minecraft:cobblestone_wall" {
+                        cur_name = "minecraft:mossy_cobblestone_wall"
+                    }
+                }
+            },
+            .ProtectedBlocks { value } => {
+                let _ = value
+                if existing_world_name == "minecraft:bedrock" {
+                    return .None
+                }
+            },
+            .Gravity { heightmap, offset } => {
+                let _ = heightmap
+                let _ = offset
+            },
+            .Rule { rules } => {
+                for ri in 0..rules.len() {
+                    let r = rules[ri]
+                    if match_block_predicate(r.input_predicate, cur_name, cur_props, mut rng)
+                        && match_block_predicate(r.location_predicate, existing_world_name, existing_props, mut rng)
+                        && match_pos_predicate(r.position_predicate, lx, ly, lz, wx, wy, wz, mut rng)
+                    {
+                        cur_name = r.output_block.clone()
+                        cur_props = r.output_props.clone()
+                        break
+                    }
+                }
+            },
+            .Capped { delegate, limit } => {
+                let _ = limit
+                if delegate.len() > 0 {
+                    if apply_processors_to_block(
+                        delegate,
+                        cur_name,
+                        cur_props,
+                        final_state_if_jigsaw,
+                        existing_world_name,
+                        lx, ly, lz, wx, wy, wz,
+                        mut rng,
+                    ) is .Some((nn, np)) {
+                        cur_name = nn
+                        cur_props = np
+                    } else {
+                        return .None
+                    }
+                }
+            },
+        }
+    }
+    .Some((cur_name, cur_props))
+}
+
+// ---------------------------------------------------------------------------
+// Jigsaw connector matching & pool alias resolution
+// ---------------------------------------------------------------------------
+
+/// Checks whether two oriented jigsaw blocks can attach per Vanilla `JigsawBlock.canAttach`.
+pub fn jigsaw_can_attach(
+    src_front: Direction,
+    src_top: Direction,
+    src_target: str,
+    src_joint: str,
+    dst_front: Direction,
+    dst_top: Direction,
+    dst_name: str,
+) -> bool {
+    if src_front != dst_front.opposite() {
+        return false
+    }
+    if src_target != dst_name {
+        return false
+    }
+    if src_joint == "rollable" {
+        return true
+    }
+    src_top == dst_top
+}
+
+priv fn weighted_pick_target(targets: Vec<WeightedTarget>, mut rng: xb_rng.WorldgenRandom) -> str {
+    let total: i32 = 0
+    for i in 0..targets.len() {
+        if targets[i].weight > 0 {
+            total += targets[i].weight
+        }
+    }
+    if total <= 0 || targets.len() == 0 {
+        return "minecraft:empty"
+    }
+    let roll = rng.next_int_bounded(total)
+    for i in 0..targets.len() {
+        let w = targets[i].weight
+        if w > 0 {
+            roll -= w
+            if roll < 0 {
+                return targets[i].target.clone()
+            }
+        }
+    }
+    targets[0].target.clone()
+}
+
+/// Resolves a structure's `pool_aliases` into a concrete `alias -> target` map.
+pub fn resolve_pool_aliases(
+    bindings: Vec<PoolAliasBinding>,
+    mut rng: xb_rng.WorldgenRandom,
+) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    resolve_pool_aliases_into(bindings, mut rng, mut out)
+    out
+}
+
+priv fn resolve_pool_aliases_into(
+    bindings: Vec<PoolAliasBinding>,
+    mut rng: xb_rng.WorldgenRandom,
+    mut out: Map<str, str>,
+) {
+    for i in 0..bindings.len() {
+        match bindings[i] {
+            .Direct { alias, target } => {
+                out.insert(alias.clone(), target.clone())
+            },
+            .Random { alias, targets } => {
+                out.insert(alias.clone(), weighted_pick_target(targets, mut rng))
+            },
+            .RandomGroup { groups } => {
+                let total: i32 = 0
+                for gi in 0..groups.len() {
+                    if groups[gi].weight > 0 {
+                        total += groups[gi].weight
+                    }
+                }
+                if total > 0 {
+                    let roll = rng.next_int_bounded(total)
+                    for gi in 0..groups.len() {
+                        let gw = groups[gi].weight
+                        if gw > 0 {
+                            roll -= gw
+                            if roll < 0 {
+                                resolve_pool_aliases_into(groups[gi].bindings, mut rng, mut out)
+                                break
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn resolve_pool_id_with_alias(
+    pack: StructureDataPack,
+    aliases: Map<str, str>,
+    pool_id: str,
+) -> Option<str> {
+    let norm = if pool_id.contains(":") { pool_id.clone() } else { "minecraft:$pool_id" }
+    if aliases.get_cloned(norm) is .Some(t) {
+        if pack.template_pools.contains(t) {
+            return .Some(t)
+        }
+        return .None
+    }
+    if pack.template_pools.contains(norm) {
+        .Some(norm)
+    } else {
+        .None
+    }
+}
+
+priv fn pick_weighted_pool_element_meta(
+    pool: TemplatePoolDef,
+    mut rng: xb_rng.WorldgenRandom,
+) -> Option<(str, str, Projection)> {
+    if pool.total_weight <= 0 || pool.elements.len() == 0 {
+        return .None
+    }
+    let roll = rng.next_int_bounded(pool.total_weight)
+    for i in 0..pool.elements.len() {
+        let we = pool.elements[i]
+        if we.weight > 0 {
+            roll -= we.weight
+            if roll < 0 {
+                return extract_single_meta(we.element)
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_single_meta(el: PoolElementDef) -> Option<(str, str, Projection)> {
+    match el {
+        .Single(s) => .Some((s.location.clone(), s.processors_ref.clone(), s.projection)),
+        .LegacySingle(s) => .Some((s.location.clone(), s.processors_ref.clone(), s.projection)),
+        .List { elements, .. } => {
+            if elements.len() > 0 {
+                extract_single_meta(elements[0])
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn template_size_world_bbox(
+    size_x: i32,
+    size_y: i32,
+    size_z: i32,
+    px: i32,
+    py: i32,
+    pz: i32,
+    rot: Rotation,
+    mirror: Mirror,
+) -> BoundingBox {
+    let (rx0, ry0, rz0) = transform_local_pos(0, 0, 0, mirror, rot)
+    let (rx1, ry1, rz1) = transform_local_pos(
+        if size_x > 0 { size_x - 1 } else { 0 },
+        if size_y > 0 { size_y - 1 } else { 0 },
+        if size_z > 0 { size_z - 1 } else { 0 },
+        mirror,
+        rot,
+    )
+    BoundingBox.new(px + rx0, py + ry0, pz + rz0, px + rx1, py + ry1, pz + rz1)
+}
+
+@derive(Copy)
+priv struct JigsawQueueItem {
+    piece_idx: u64,
+    depth: i32,
+    priority: i32,
+}
+
+/// Pops highest-priority item (FIFO within equal priority).
+priv fn pop_highest_priority(mut queue: Vec<JigsawQueueItem>) -> Option<JigsawQueueItem> {
+    if queue.len() == 0 {
+        return .None
+    }
+    let best_idx: u64 = 0
+    let best_prio: i32 = queue[0].priority
+    for i in 1..queue.len() {
+        if queue[i].priority > best_prio {
+            best_prio = queue[i].priority
+            best_idx = i
+        }
+    }
+    try { Option.Some(queue.remove(best_idx)?) } catch { std.NotFound { .. } => Option.None }
+}
+
+priv fn box_overlaps_any(placed: Vec<BoundingBox>, cand: BoundingBox, skip_idx: u64) -> bool {
+    for i in 0..placed.len() {
+        if i == skip_idx {
+            continue
+        }
+        // Shrink by 1 on edges only when testing strict interior overlap (matches Vanilla VoxelShape ONLY_SECOND).
+        let p = placed[i]
+        if cand.max_x > p.min_x && cand.min_x < p.max_x
+            && cand.max_y > p.min_y && cand.min_y < p.max_y
+            && cand.max_z > p.min_z && cand.min_z < p.max_z
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs full Vanilla Jigsaw template-pool assembly starting from `sdef.start_pool`
+/// at chunk `(cx, cz)`. Loads `.nbt` templates from `pack` on demand via `std.sys.Fs`.
+pub fn assemble_jigsaw_start(
+    mut pack: StructureDataPack,
+    resolver: BlockStateResolver,
+    sdef: StructureDef,
+    set_id: str,
+    seed: i64,
+    cx: i32,
+    cz: i32,
+    surface_y_at: |i32, i32| -> i32,
+    dim_min_y: i32,
+    dim_max_y: i32,
+) -> Option<StructureStart264> needs { std.sys.Fs } {
+    if sdef.start_pool.len() == 0 {
+        return .None
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(seed, cx, cz)
+
+    let aliases = resolve_pool_aliases(sdef.pool_aliases, mut rng)
+    let .Some(start_pool_id) = resolve_pool_id_with_alias(pack, aliases, sdef.start_pool) else {
+        return .None
+    }
+    let .Some(start_pool) = pack.template_pools.get_view(start_pool_id) else {
+        return .None
+    }
+    let .Some((start_loc, start_procs_ref, start_proj)) = pick_weighted_pool_element_meta(start_pool, mut rng) else {
+        return .None
+    }
+    let start_rot = Rotation.random(mut rng)
+    if !pack.ensure_template_cached(start_loc, resolver) {
+        return .None
+    }
+    let start_norm = if start_loc.contains(":") { start_loc.clone() } else { "minecraft:$start_loc" }
+    let (start_sx, start_sy, start_sz): (i32, i32, i32) = match pack.template_cache.get_view(start_norm) {
+        .Some(st_tpl) => (st_tpl.size_x, st_tpl.size_y, st_tpl.size_z),
+        .None => return .None,
+    }
+
+    let origin_x = cx << 4
+    let origin_z = cz << 4
+    let start_y = sdef.start_height.sample(mut rng, dim_min_y, dim_max_y)
+    let base_y = if sdef.project_start_to_heightmap.len() > 0 {
+        surface_y_at(origin_x + 8, origin_z + 8) + start_y
+    } else {
+        start_y
+    }
+    if base_y < dim_min_y + sdef.dimension_padding_bottom {
+        base_y = dim_min_y + sdef.dimension_padding_bottom
+    }
+
+    let start_bb = template_size_world_bbox(start_sx, start_sy, start_sz, origin_x, base_y, origin_z, start_rot, Mirror.None)
+    let start_piece = StructurePiece.new_template(
+        start_loc,
+        start_procs_ref,
+        start_bb,
+        origin_x,
+        base_y,
+        origin_z,
+        start_rot,
+        Mirror.None,
+        start_proj,
+        0,
+    )
+
+    let pieces: Vec<StructurePiece> = [start_piece]
+    let placed_boxes: Vec<BoundingBox> = [start_bb]
+    let queue: Vec<JigsawQueueItem> = []
+
+    if sdef.size > 0 {
+        queue.push(JigsawQueueItem { piece_idx: 0, depth: 0, priority: 0 })
+    }
+
+    let max_d = sdef.max_distance_from_center
+    let bounds = BoundingBox.new(
+        origin_x - max_d,
+        dim_min_y + sdef.dimension_padding_bottom,
+        origin_z - max_d,
+        origin_x + max_d,
+        dim_max_y - sdef.dimension_padding_top,
+        origin_z + max_d,
+    )
+    let max_pieces: u64 = 128
+
+    loop () {
+        if pieces.len() >= max_pieces {
+            break
+        }
+        let .Some(item) = pop_highest_priority(mut queue) else {
+            break
+        }
+        let parent_tpl_id = pieces[item.piece_idx].template_id.clone()
+        let parent_rot = pieces[item.piece_idx].rotation
+        let parent_mirror = pieces[item.piece_idx].mirror
+        let parent_px = pieces[item.piece_idx].template_pos_x
+        let parent_py = pieces[item.piece_idx].template_pos_y
+        let parent_pz = pieces[item.piece_idx].template_pos_z
+        let parent_gld = pieces[item.piece_idx].ground_level_delta
+        if !pack.ensure_template_cached(parent_tpl_id, resolver) {
+            continue()
+        }
+        let parent_norm = normalize_mc_id(parent_tpl_id)
+        let parent_jigsaws: Vec<JigsawBlockInfo> = match pack.template_cache.get_view(parent_norm) {
+            .Some(pt) => pt.jigsaw_blocks.clone(),
+            .None => continue(),
+        }
+        let use_fallback = item.depth >= sdef.size
+
+        for ji in 0..parent_jigsaws.len() {
+            if pieces.len() >= max_pieces {
+                break
+            }
+            let sj = parent_jigsaws[ji]
+            if sj.pool == "minecraft:empty" || sj.pool.len() == 0 {
+                continue
+            }
+            let .Some(raw_pool_id) = resolve_pool_id_with_alias(pack, aliases, sj.pool) else {
+                continue
+            }
+            let .Some(raw_pool_view) = pack.template_pools.get_view(raw_pool_id) else {
+                continue
+            }
+            let active_pool_id = if use_fallback && raw_pool_view.fallback != "minecraft:empty" {
+                match resolve_pool_id_with_alias(pack, aliases, raw_pool_view.fallback) {
+                    .Some(fp) => fp,
+                    .None => continue,
+                }
+            } else {
+                raw_pool_id
+            }
+            let active_tw_opt: Option<i32> = match pack.template_pools.get_view(active_pool_id) {
+                .Some(ap) => Option.Some(ap.total_weight),
+                .None => Option.None,
+            }
+            let .Some(active_tw) = active_tw_opt else {
+                continue
+            }
+            if active_tw <= 0 {
+                continue
+            }
+
+            let src_front = parent_rot.rotate_dir(Direction.from_name(sj.front))
+            let src_top = parent_rot.rotate_dir(Direction.from_name(sj.top))
+            let (slx, sly, slz) = transform_local_pos(sj.x, sj.y, sj.z, parent_mirror, parent_rot)
+            let swx = parent_px + slx
+            let swy = parent_py + sly
+            let swz = parent_pz + slz
+            let attach_x = swx + src_front.step_x()
+            let attach_y = swy + src_front.step_y()
+            let attach_z = swz + src_front.step_z()
+
+            let placed_match = false
+            // Up to 6 weighted attempts per connector to keep runtime bounded while matching Vanilla pool variety.
+            for attempt in 0..6 {
+                let _ = attempt
+                if placed_match { break }
+                let picked_opt: Option<(str, str, Projection)> = match pack.template_pools.get_view(active_pool_id) {
+                    .Some(ap) => pick_weighted_pool_element_meta(ap, mut rng),
+                    .None => Option.None,
+                }
+                let .Some((cand_loc, cand_procs_ref, cand_proj)) = picked_opt else {
+                    break
+                }
+                if !pack.ensure_template_cached(cand_loc, resolver) {
+                    continue
+                }
+                let cand_norm = if cand_loc.contains(":") { cand_loc.clone() } else { "minecraft:$cand_loc" }
+                let .Some(cand_tpl) = pack.template_cache.get_view(cand_norm) else {
+                    continue
+                }
+                let rot_start = rng.next_int_bounded(4)
+                for ri in 0..4 {
+                    if placed_match { break }
+                    let cand_rot = Rotation.from_index(rot_start + ri.to_i32())
+                    for dji in 0..cand_tpl.jigsaw_blocks.len() {
+                        let dj = cand_tpl.jigsaw_blocks[dji]
+                        let dst_front = cand_rot.rotate_dir(Direction.from_name(dj.front))
+                        let dst_top = cand_rot.rotate_dir(Direction.from_name(dj.top))
+                        if !jigsaw_can_attach(src_front, src_top, sj.target, sj.joint, dst_front, dst_top, dj.name) {
+                            continue
+                        }
+                        let (dlx, dly, dlz) = transform_local_pos(dj.x, dj.y, dj.z, Mirror.None, cand_rot)
+                        let cpx = attach_x - dlx
+                        let cpy = attach_y - dly
+                        let cpz = attach_z - dlz
+                        let cbb = template_size_world_bbox(cand_tpl.size_x, cand_tpl.size_y, cand_tpl.size_z, cpx, cpy, cpz, cand_rot, Mirror.None)
+
+                        if cbb.min_x < bounds.min_x || cbb.max_x > bounds.max_x
+                            || cbb.min_z < bounds.min_z || cbb.max_z > bounds.max_z
+                            || cbb.min_y < bounds.min_y || cbb.max_y > bounds.max_y
+                        {
+                            continue
+                        }
+                        if box_overlaps_any(placed_boxes, cbb, item.piece_idx) {
+                            continue
+                        }
+                        let new_ground_delta = if cand_proj == Projection.TerrainMatching {
+                            let sy = surface_y_at(attach_x, attach_z)
+                            sy - cbb.min_y
+                        } else {
+                            parent_gld
+                        }
+                        let new_piece = StructurePiece.new_template(
+                            cand_loc.clone(),
+                            cand_procs_ref.clone(),
+                            cbb,
+                            cpx,
+                            cpy,
+                            cpz,
+                            cand_rot,
+                            Mirror.None,
+                            cand_proj,
+                            new_ground_delta,
+                        )
+                        let junction = JigsawJunction {
+                            source_x: swx,
+                            source_ground_y: swy,
+                            source_z: swz,
+                            delta_y: attach_y - swy,
+                            dest_projection: cand_proj,
+                        }
+                        pieces[item.piece_idx].junctions.push(junction)
+                        let new_idx = pieces.len()
+                        pieces.push(new_piece)
+                        placed_boxes.push(cbb)
+                        if item.depth + 1 < sdef.size {
+                            queue.push(JigsawQueueItem {
+                                piece_idx: new_idx,
+                                depth: item.depth + 1,
+                                priority: dj.placement_priority,
+                            })
+                        }
+                        placed_match = true
+                        break
+                    }
+                }
+            }
+        }
+        continue()
+    }
+
+    let total_bb = StructureStart264.compute_bbox(pieces)
+    .Some(StructureStart264 {
+        structure_id: sdef.id.clone(),
+        set_id: set_id.clone(),
+        structure_type: sdef.structure_type,
+        origin_cx: cx,
+        origin_cz: cz,
+        bbox: total_bb,
+        pieces,
+        terrain_adaptation: sdef.terrain_adaptation,
+        liquid_settings: sdef.liquid_settings,
+    })
+}

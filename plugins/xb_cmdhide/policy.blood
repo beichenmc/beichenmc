@@ -1,0 +1,687 @@
+/// Pure-Blood command-visibility, tab-completion filtering, and OP-protection policy engine.
+///
+/// All mutable state is stored inside `HotPluginContext` persistent maps (`kv`, `flags`, `lists`)
+/// using `xb_api.own_str(...)` so live `.so` hot-reloads preserve configuration with zero dangling
+/// `.rodata` pointers.
+namespace xb_cmdhide
+
+pub const KEY_INIT: str = "ch.init"
+pub const KEY_OP_PROTECT: str = "ch.op_protect"
+pub const KEY_OP_KICK: str = "ch.op_kick"
+pub const KEY_PL_MSG: str = "ch.pl_msg"
+pub const KEY_KICK_MSG: str = "ch.kick_msg"
+pub const KEY_UNKNOWN_MSG: str = "ch.unknown_msg"
+pub const KEY_GROUPS: str = "ch.groups"
+pub const KEY_ALLOWED_OPS: str = "ch.allowed_ops"
+pub const PREFIX_PLAYER_GROUP: str = "ch.player_group."
+pub const PREFIX_GROUP_ALLOW: str = "ch.grp_allow."
+pub const PREFIX_GROUP_INHERIT: str = "ch.grp_inh."
+
+pub const DEFAULT_GROUP: str = "default"
+pub const STAFF_GROUP: str = "staff"
+pub const ADMIN_GROUP: str = "admin"
+pub const DEFAULT_PL_MESSAGE: str = "Plugins (0):"
+pub const DEFAULT_KICK_MESSAGE: str = "You are not allowed to be an operator"
+pub const VANILLA_UNKNOWN_CMD: str = "Unknown or incomplete command, see below for error"
+
+/// Result of checking a single group entry against a candidate command root.
+@derive(Copy, Eq)
+priv enum EntryMatch {
+    None
+    Allow
+    Deny
+}
+
+/// Converts ASCII uppercase letters (`A`-`Z`) to lowercase, returning a host-owned copy.
+pub fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let has_upper = for i in 0..n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_upper {
+        return xb_api.own_str(s)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Normalizes a command token (strips leading `/`, trims whitespace, lowercases).
+pub fn normalize_cmd_token(raw: str) -> str {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    ascii_lower(body)
+}
+
+/// Extracts the lowercased root command token from a full command line or suggestion.
+pub fn extract_cmd_root(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let body = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if body.is_empty() {
+        return ""
+    }
+    let end = body.len()
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            end = i
+            break
+        }
+    }
+    ascii_lower(body[0..end])
+}
+
+/// Returns true when the command input already moved past the root token into arguments.
+pub fn has_cmd_args(raw: str) -> bool {
+    let n = raw.len()
+    let i: u64 = 0u64
+    // Skip leading whitespace only so trailing space after a command (e.g. "/msg ") counts as args.
+    while i < n && (raw.byte(i) == 32u8 || raw.byte(i) == 9u8) {
+        i += 1u64
+    }
+    if i < n && raw.byte(i) == 47u8 {
+        i += 1u64
+    }
+    while i < n && (raw.byte(i) == 32u8 || raw.byte(i) == 9u8) {
+        i += 1u64
+    }
+    for j in i..n {
+        let b = raw.byte(j)
+        if b == 32u8 || b == 9u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Splits a trimmed string on ASCII spaces/tabs, omitting empty segments.
+pub fn split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+            i += 1
+        }
+        let start = i
+        while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 {
+            i += 1
+        }
+        if i > start {
+            out.push(xb_api.own_str(s[start..i]))
+        }
+    }
+    out
+}
+
+/// Returns true if `name` is a non-empty safe Minecraft-style username (alphanumeric + `_`).
+pub fn is_safe_player_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > 32u64 {
+        return false
+    }
+    for i in 0..n {
+        let b = name.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn own_str_list(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(xb_api.own_str(items[i]))
+    }
+    out
+}
+
+priv fn key_for_player_group(player_name: str) -> str {
+    let lower = ascii_lower(player_name)
+    xb_api.own_str("${PREFIX_PLAYER_GROUP}$lower")
+}
+
+priv fn key_for_group_allow(group_name: str) -> str {
+    let lower = ascii_lower(group_name)
+    xb_api.own_str("${PREFIX_GROUP_ALLOW}$lower")
+}
+
+priv fn key_for_group_inherit(group_name: str) -> str {
+    let lower = ascii_lower(group_name)
+    xb_api.own_str("${PREFIX_GROUP_INHERIT}$lower")
+}
+
+priv fn ensure_group_registered(mut ctx: xb_api.HotPluginContext, group_name: str) -> str {
+    let lower = ascii_lower(group_name)
+    if ctx.lists.get_view(KEY_GROUPS) is .Some(groups) {
+        if groups.contains(lower) {
+            return lower
+        }
+        let updated: Vec<str> = own_str_list(groups.view_of())
+        updated.push(lower.clone())
+        ctx.lists.insert(xb_api.own_str(KEY_GROUPS), move updated)
+    } else {
+        let fresh: Vec<str> = [lower.clone()]
+        ctx.lists.insert(xb_api.own_str(KEY_GROUPS), move fresh)
+    }
+    let allow_key = key_for_group_allow(lower)
+    if !ctx.lists.contains(allow_key) {
+        ctx.lists.insert(allow_key, [])
+    }
+    let inh_key = key_for_group_inherit(lower)
+    if !ctx.lists.contains(inh_key) {
+        ctx.lists.insert(inh_key, [])
+    }
+    lower
+}
+
+/// Seeds default groups (`default`, `staff`, `admin`), messages, and OP-protection flags
+/// once without overwriting customized values across live `/xreload` swaps.
+pub fn ensure_defaults(mut ctx: xb_api.HotPluginContext) {
+    if ctx.flags.lookup(KEY_INIT) ?? false {
+        return
+    }
+    ctx.flags.insert(xb_api.own_str(KEY_INIT), true)
+    if !ctx.flags.contains(KEY_OP_PROTECT) {
+        ctx.flags.insert(xb_api.own_str(KEY_OP_PROTECT), false)
+    }
+    if !ctx.flags.contains(KEY_OP_KICK) {
+        ctx.flags.insert(xb_api.own_str(KEY_OP_KICK), false)
+    }
+    if !ctx.kv.contains(KEY_PL_MSG) {
+        ctx.kv.insert(xb_api.own_str(KEY_PL_MSG), xb_api.own_str(DEFAULT_PL_MESSAGE))
+    }
+    if !ctx.kv.contains(KEY_KICK_MSG) {
+        ctx.kv.insert(xb_api.own_str(KEY_KICK_MSG), xb_api.own_str(DEFAULT_KICK_MESSAGE))
+    }
+    if !ctx.kv.contains(KEY_UNKNOWN_MSG) {
+        ctx.kv.insert(xb_api.own_str(KEY_UNKNOWN_MSG), xb_api.own_str(VANILLA_UNKNOWN_CMD))
+    }
+    if !ctx.lists.contains(KEY_ALLOWED_OPS) {
+        ctx.lists.insert(xb_api.own_str(KEY_ALLOWED_OPS), [])
+    }
+    if !ctx.lists.contains(KEY_GROUPS) {
+        let default_cmds = own_str_list([
+            "help",
+            "list",
+            "msg",
+            "tell",
+            "w",
+            "teammsg",
+            "chat",
+            "chatcolor",
+            "sit",
+        ])
+        let staff_cmds = own_str_list(["vanish", "invsee", "co", "tp"])
+        let staff_inh = own_str_list([DEFAULT_GROUP])
+        let admin_cmds = own_str_list(["*"])
+        let groups = own_str_list([DEFAULT_GROUP, STAFF_GROUP, ADMIN_GROUP])
+        ctx.lists.insert(xb_api.own_str(KEY_GROUPS), move groups)
+        ctx.lists.insert(key_for_group_allow(DEFAULT_GROUP), move default_cmds)
+        ctx.lists.insert(key_for_group_inherit(DEFAULT_GROUP), [])
+        ctx.lists.insert(key_for_group_allow(STAFF_GROUP), move staff_cmds)
+        ctx.lists.insert(key_for_group_inherit(STAFF_GROUP), move staff_inh)
+        ctx.lists.insert(key_for_group_allow(ADMIN_GROUP), move admin_cmds)
+        ctx.lists.insert(key_for_group_inherit(ADMIN_GROUP), [])
+    }
+}
+
+/// Returns the configured custom `/pl` message.
+pub fn get_pl_message(ctx: xb_api.HotPluginContext) -> str {
+    ctx.kv.lookup(KEY_PL_MSG) ?? xb_api.own_str(DEFAULT_PL_MESSAGE)
+}
+
+/// Sets the custom `/pl` message.
+pub fn set_pl_message(mut ctx: xb_api.HotPluginContext, message: str) {
+    ctx.kv.insert(xb_api.own_str(KEY_PL_MSG), xb_api.own_str(message))
+}
+
+/// Returns the configured OP-protection kick message.
+pub fn get_kick_message(ctx: xb_api.HotPluginContext) -> str {
+    ctx.kv.lookup(KEY_KICK_MSG) ?? xb_api.own_str(DEFAULT_KICK_MESSAGE)
+}
+
+/// Returns the configured vanilla-style unknown-command reply.
+pub fn get_unknown_message(ctx: xb_api.HotPluginContext) -> str {
+    ctx.kv.lookup(KEY_UNKNOWN_MSG) ?? xb_api.own_str(VANILLA_UNKNOWN_CMD)
+}
+
+/// Returns whether `op_protection` is enabled.
+pub fn is_op_protection_enabled(ctx: xb_api.HotPluginContext) -> bool {
+    ctx.flags.lookup(KEY_OP_PROTECT) ?? false
+}
+
+/// Enables or disables `op_protection`.
+pub fn set_op_protection(mut ctx: xb_api.HotPluginContext, enabled: bool) {
+    ctx.flags.insert(xb_api.own_str(KEY_OP_PROTECT), enabled)
+}
+
+/// Returns whether unauthorized operators are also kicked after `/deop`.
+pub fn is_op_kick_enabled(ctx: xb_api.HotPluginContext) -> bool {
+    ctx.flags.lookup(KEY_OP_KICK) ?? false
+}
+
+/// Enables or disables kicking unauthorized operators after `/deop`.
+pub fn set_op_kick(mut ctx: xb_api.HotPluginContext, enabled: bool) {
+    ctx.flags.insert(xb_api.own_str(KEY_OP_KICK), enabled)
+}
+
+/// Returns true when `player_name` is in `allowed_operators` (case-insensitive).
+pub fn is_allowed_operator(ctx: xb_api.HotPluginContext, player_name: str) -> bool {
+    let lower = ascii_lower(player_name)
+    if ctx.lists.get_view(KEY_ALLOWED_OPS) is .Some(ops) {
+        return ops.contains(lower)
+    }
+    false
+}
+
+/// Adds a player to `allowed_operators` (case-insensitive, deduplicated).
+pub fn add_allowed_operator(mut ctx: xb_api.HotPluginContext, player_name: str) -> bool {
+    let lower = ascii_lower(player_name)
+    if lower.is_empty() {
+        return false
+    }
+    if ctx.lists.get_view(KEY_ALLOWED_OPS) is .Some(ops) {
+        if ops.contains(lower) {
+            return false
+        }
+        let updated = own_str_list(ops.view_of())
+        updated.push(lower)
+        ctx.lists.insert(xb_api.own_str(KEY_ALLOWED_OPS), move updated)
+        return true
+    }
+    let fresh: Vec<str> = [lower]
+    ctx.lists.insert(xb_api.own_str(KEY_ALLOWED_OPS), move fresh)
+    true
+}
+
+/// Removes a player from `allowed_operators` (case-insensitive).
+pub fn remove_allowed_operator(mut ctx: xb_api.HotPluginContext, player_name: str) -> bool {
+    let lower = ascii_lower(player_name)
+    if ctx.lists.get_view(KEY_ALLOWED_OPS) is .Some(ops) {
+        if !ops.contains(lower) {
+            return false
+        }
+        let updated: Vec<str> = []
+        for i in 0..ops.len() {
+            if ops[i] != lower {
+                updated.push(xb_api.own_str(ops[i]))
+            }
+        }
+        ctx.lists.insert(xb_api.own_str(KEY_ALLOWED_OPS), move updated)
+        return true
+    }
+    false
+}
+
+/// Returns a player's explicitly assigned group, if any.
+pub fn get_assigned_group(ctx: xb_api.HotPluginContext, player_name: str) -> Option<str> {
+    ctx.kv.lookup(key_for_player_group(player_name))
+}
+
+/// Resolves a player's effective group name (falls back to `default`).
+pub fn resolve_player_group(ctx: xb_api.HotPluginContext, player_name: str) -> str {
+    match get_assigned_group(ctx, player_name) {
+        .Some(g) => {
+            if ctx.lists.contains(key_for_group_allow(g)) {
+                g
+            } else {
+                xb_api.own_str(DEFAULT_GROUP)
+            }
+        },
+        .None => xb_api.own_str(DEFAULT_GROUP),
+    }
+}
+
+/// Assigns a player to a group (creating the group if it does not yet exist).
+pub fn set_player_group(mut ctx: xb_api.HotPluginContext, player_name: str, group_name: str) -> str {
+    let g = ensure_group_registered(mut ctx, group_name)
+    ctx.kv.insert(key_for_player_group(player_name), g.clone())
+    g
+}
+
+/// Sets the inherited parent groups for `group_name`.
+pub fn set_group_inherits(mut ctx: xb_api.HotPluginContext, group_name: str, parents: [str]) -> str {
+    let g = ensure_group_registered(mut ctx, group_name)
+    let normalized: Vec<str> = []
+    for i in 0..parents.len() {
+        let p = ascii_lower(parents[i])
+        if !p.is_empty() && p != g && !normalized.contains(p) {
+            let _ = ensure_group_registered(mut ctx, p)
+            normalized.push(p)
+        }
+    }
+    ctx.lists.insert(key_for_group_inherit(g), move normalized)
+    g
+}
+
+/// Creates a group if absent and returns its normalized name.
+pub fn create_group(mut ctx: xb_api.HotPluginContext, group_name: str) -> str {
+    ensure_group_registered(mut ctx, group_name)
+}
+
+/// Adds an explicit command allow entry to `group_name`, removing any matching `!cmd` deny entry.
+pub fn allow_group_command(mut ctx: xb_api.HotPluginContext, group_name: str, raw_cmd: str) -> str {
+    let g = ensure_group_registered(mut ctx, group_name)
+    let cmd = normalize_cmd_token(raw_cmd)
+    let clean = if cmd.starts_with("!") {
+        xb_api.own_str(cmd[1..cmd.len()])
+    } else {
+        cmd
+    }
+    let deny_entry = xb_api.own_str("!$clean")
+    let allow_key = key_for_group_allow(g)
+    let updated: Vec<str> = []
+    let found = false
+    if ctx.lists.get_view(allow_key) is .Some(existing) {
+        for i in 0..existing.len() {
+            let e = existing[i]
+            if e == deny_entry {
+                continue
+            }
+            if e == clean {
+                found = true
+            }
+            updated.push(xb_api.own_str(e))
+        }
+    }
+    if !found && !clean.is_empty() {
+        updated.push(clean.clone())
+    }
+    ctx.lists.insert(allow_key, move updated)
+    clean
+}
+
+/// Denies a command in `group_name` (removes any matching allow entry and records `!<cmd>`).
+pub fn deny_group_command(mut ctx: xb_api.HotPluginContext, group_name: str, raw_cmd: str) -> str {
+    let g = ensure_group_registered(mut ctx, group_name)
+    let cmd = normalize_cmd_token(raw_cmd)
+    let clean = if cmd.starts_with("!") {
+        xb_api.own_str(cmd[1..cmd.len()])
+    } else {
+        cmd
+    }
+    if clean.is_empty() {
+        return clean
+    }
+    let deny_entry = xb_api.own_str("!$clean")
+    let allow_key = key_for_group_allow(g)
+    let updated: Vec<str> = []
+    let has_deny = false
+    if ctx.lists.get_view(allow_key) is .Some(existing) {
+        for i in 0..existing.len() {
+            let e = existing[i]
+            if e == clean {
+                continue
+            }
+            if e == deny_entry {
+                has_deny = true
+            }
+            updated.push(xb_api.own_str(e))
+        }
+    }
+    if !has_deny {
+        updated.push(deny_entry)
+    }
+    ctx.lists.insert(allow_key, move updated)
+    clean
+}
+
+priv fn match_group_entry(ctx: xb_api.HotPluginContext, group_name: str, cmd_root: str) -> EntryMatch {
+    let allow_key = key_for_group_allow(group_name)
+    let deny_token = xb_api.own_str("!$cmd_root")
+    if ctx.lists.get_view(allow_key) is .Some(entries) {
+        // Explicit deny inside the group always beats an allow entry in the same group.
+        for i in 0..entries.len() {
+            if entries[i] == deny_token {
+                return .Deny
+            }
+        }
+        for i in 0..entries.len() {
+            if entries[i] == cmd_root {
+                return .Allow
+            }
+        }
+    }
+    .None
+}
+
+priv fn group_has_wildcard(ctx: xb_api.HotPluginContext, group_name: str) -> bool {
+    let allow_key = key_for_group_allow(group_name)
+    if ctx.lists.get_view(allow_key) is .Some(entries) {
+        return entries.contains("*")
+    }
+    false
+}
+
+/// Evaluates whether `cmd_root` is visible to `group_name` using cycle-safe transitive inheritance.
+///
+/// Namespaced commands (`plugin:cmd`, `bukkit:plugins`, `minecraft:me`) are blocked unless the
+/// exact namespaced entry is explicitly allowed or the main group uses wildcard bypass (`*`).
+pub fn is_command_allowed(ctx: xb_api.HotPluginContext, group_name: str, raw_cmd: str) -> bool {
+    let cmd_root = extract_cmd_root(raw_cmd)
+    if cmd_root.is_empty() {
+        return false
+    }
+    let start = if ctx.lists.contains(key_for_group_allow(group_name)) {
+        ascii_lower(group_name)
+    } else {
+        xb_api.own_str(DEFAULT_GROUP)
+    }
+    let main_wildcard = group_has_wildcard(ctx, start)
+
+    // BFS across the group and its inherited parents (cycle-safe, nearest parent wins).
+    let queue: Vec<str> = [start]
+    let visited: Vec<str> = []
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head].clone()
+        head += 1
+        if visited.contains(cur) {
+            continue
+        }
+        visited.push(cur.clone())
+        let m = match_group_entry(ctx, cur, cmd_root)
+        if m == .Deny {
+            return false
+        }
+        if m == .Allow {
+            return true
+        }
+        let inh_key = key_for_group_inherit(cur)
+        if ctx.lists.get_view(inh_key) is .Some(parents) {
+            for i in 0..parents.len() {
+                let p = parents[i]
+                if !visited.contains(p) {
+                    queue.push(xb_api.own_str(p))
+                }
+            }
+        }
+    }
+    main_wildcard
+}
+
+/// Returns true when the actor bypasses command hiding / tab-completion restrictions.
+///
+/// Operators (`actor_op_level >= 2`) bypass unless explicitly assigned to a non-wildcard group.
+pub fn actor_bypasses(ctx: xb_api.HotPluginContext) -> bool {
+    if ctx.actor_op_level >= 2u8 {
+        match get_assigned_group(ctx, ctx.actor_name) {
+            .Some(g) => {
+                if !ctx.lists.contains(key_for_group_allow(g)) {
+                    return true
+                }
+                return group_has_wildcard(ctx, g)
+            },
+            .None => return true,
+        }
+    }
+    let g = resolve_player_group(ctx, ctx.actor_name)
+    group_has_wildcard(ctx, g)
+}
+
+/// Returns true for intercepted plugin-list commands (`/pl`, `/plugins`, `/bukkit:pl`, `/bukkit:plugins`).
+pub fn is_plugins_command(cmd_root: str) -> bool {
+    cmd_root == "pl"
+        || cmd_root == "plugins"
+        || cmd_root == "bukkit:pl"
+        || cmd_root == "bukkit:plugins"
+}
+
+/// Checks `op_protection` for the current actor. When a non-allowlisted operator (`op_level >= 2`)
+/// is detected while enabled, emits `RunConsoleCommand("deop <player>")` and optional `Kick`.
+/// Returns `true` when an unauthorized operator was caught and acted upon.
+pub fn check_op_protection(mut ctx: xb_api.HotPluginContext) -> bool {
+    if !is_op_protection_enabled(ctx) {
+        return false
+    }
+    if ctx.actor_op_level < 2u8 {
+        return false
+    }
+    if ctx.actor_name.is_empty() || ctx.actor_name == "CONSOLE" {
+        return false
+    }
+    if !is_safe_player_name(ctx.actor_name) {
+        return false
+    }
+    if is_allowed_operator(ctx, ctx.actor_name) {
+        return false
+    }
+    let target_name = xb_api.own_str(ctx.actor_name)
+    ctx.emit_run_console_command("deop $target_name")
+    if is_op_kick_enabled(ctx) && ctx.actor_id != 0u64 {
+        let kick_msg = get_kick_message(ctx)
+        ctx.emit_kick(ctx.actor_id, kick_msg)
+    }
+    true
+}
+
+/// Filters `ctx.suggestions` in-place, preserving only entries visible to the actor's group.
+/// Returns the number of suggestions removed.
+pub fn filter_suggestions(mut ctx: xb_api.HotPluginContext) -> u64 {
+    let original_len = ctx.suggestions.len()
+    if original_len == 0u64 {
+        return 0u64
+    }
+    if actor_bypasses(ctx) {
+        // Re-wrap kept suggestions so no `.rodata` slices survive `dlclose`.
+        for i in 0..original_len {
+            let owned = xb_api.own_str(ctx.suggestions[i])
+            ctx.suggestions[i] = move owned
+        }
+        return 0u64
+    }
+    let group = resolve_player_group(ctx, ctx.actor_name)
+    // If completing arguments of a command (input already contains whitespace), check the root command.
+    if has_cmd_args(ctx.text_arg) {
+        let root = extract_cmd_root(ctx.text_arg)
+        if !is_command_allowed(ctx, group, root) {
+            ctx.suggestions.clear()
+            return original_len
+        }
+        for i in 0..original_len {
+            let owned = xb_api.own_str(ctx.suggestions[i])
+            ctx.suggestions[i] = move owned
+        }
+        return 0u64
+    }
+    let kept: Vec<str> = Vec.with_capacity(original_len)
+    for i in 0..original_len {
+        let s = ctx.suggestions[i]
+        if is_command_allowed(ctx, group, s) {
+            kept.push(xb_api.own_str(s))
+        }
+    }
+    let removed = original_len - kept.len()
+    ctx.suggestions = move kept
+    removed
+}
+
+/// Formats a compact status summary line for `/cmdhide status`.
+pub fn format_status(ctx: xb_api.HotPluginContext) -> str {
+    let group_count = match ctx.lists.get_view(KEY_GROUPS) {
+        .Some(g) => g.len(),
+        .None => 0u64,
+    }
+    let op_count = match ctx.lists.get_view(KEY_ALLOWED_OPS) {
+        .Some(o) => o.len(),
+        .None => 0u64,
+    }
+    let prot = if is_op_protection_enabled(ctx) { "on" } else { "off" }
+    let kick = if is_op_kick_enabled(ctx) { "on" } else { "off" }
+    let pl_msg = get_pl_message(ctx)
+    xb_api.own_str("[cmdhide] groups=$group_count op_protect=$prot op_kick=$kick allowed_ops=$op_count reloads=${ctx.reload_count} pl_msg=\"$pl_msg\"")
+}
+
+/// Formats a summary of one group or all registered groups.
+pub fn format_group_info(ctx: xb_api.HotPluginContext, group_name: str) -> str {
+    let g = ascii_lower(group_name)
+    let allow_key = key_for_group_allow(g)
+    if !ctx.lists.contains(allow_key) {
+        return xb_api.own_str("[cmdhide] unknown group '$g'")
+    }
+    let cmds = match ctx.lists.get_view(allow_key) {
+        .Some(items) => {
+            if items.is_empty() {
+                xb_api.own_str("(none)")
+            } else {
+                std.text.join(own_str_list(items.view_of()), ",")
+            }
+        },
+        .None => xb_api.own_str("(none)"),
+    }
+    let inh_key = key_for_group_inherit(g)
+    let inh = match ctx.lists.get_view(inh_key) {
+        .Some(items) => {
+            if items.is_empty() {
+                xb_api.own_str("(none)")
+            } else {
+                std.text.join(own_str_list(items.view_of()), ",")
+            }
+        },
+        .None => xb_api.own_str("(none)"),
+    }
+    xb_api.own_str("[cmdhide] group=$g inherit=[$inh] cmds=[$cmds]")
+}
+
+/// Formats the list of all configured groups.
+pub fn format_all_groups(ctx: xb_api.HotPluginContext) -> str {
+    match ctx.lists.get_view(KEY_GROUPS) {
+        .Some(groups) => {
+            if groups.is_empty() {
+                return xb_api.own_str("[cmdhide] groups=[]")
+            }
+            let list_str = std.text.join(own_str_list(groups.view_of()), ",")
+            xb_api.own_str("[cmdhide] groups=[$list_str]")
+        },
+        .None => xb_api.own_str("[cmdhide] groups=[]"),
+    }
+}

@@ -1,0 +1,857 @@
+/// Transactional 46-slot player inventory matching MC 26.4 `InventoryMenu`.
+namespace xb_menu
+
+pub const SLOT_CRAFT_RESULT: u64 = 0
+pub const SLOT_CRAFT_START: u64 = 1
+pub const SLOT_CRAFT_END: u64 = 4
+pub const SLOT_ARMOR_START: u64 = 5
+pub const SLOT_ARMOR_END: u64 = 8
+pub const SLOT_MAIN_START: u64 = 9
+pub const SLOT_MAIN_END: u64 = 35
+pub const SLOT_HOTBAR_START: u64 = 36
+pub const SLOT_HOTBAR_END: u64 = 44
+pub const SLOT_OFFHAND: u64 = 45
+pub const INV_SLOT_COUNT: u64 = 46
+
+@derive(Copy, Eq, Show)
+pub enum ClickMode {
+    Pickup
+    QuickMove
+    Swap
+    Throw
+    PickupAll
+    QuickCraft
+    Clone
+}
+
+pub struct GroundDrop {
+    pub stack: ItemStack,
+}
+
+pub struct ClickOutcome {
+    pub changed: bool,
+    pub drops: Vec<GroundDrop>,
+    pub state_id: i32,
+}
+
+pub struct PlayerInventory {
+    pub slots: Vec<ItemStack>,
+    pub cursor: ItemStack,
+    pub selected: u8,
+    pub state_id: i32,
+    pub quickcraft_type: i32,
+    pub quickcraft_status: i32,
+    pub quickcraft_slots: Vec<i32>,
+    /// Sleeping state (`Player.sleepCounter` / `LivingEntity.sleepingPos`).
+    pub sleeping: bool,
+    pub sleep_x: i32,
+    pub sleep_y: i32,
+    pub sleep_z: i32,
+    pub sleep_timer: i32,
+    /// Open-menu session state for workstation menus without a block-entity payload.
+    pub smithing_sessions: Map<u64, SmithingSession>,
+    pub loom_sessions: Map<u64, LoomSession>,
+    pub cartography_sessions: Map<u64, CartographySession>,
+    pub beacon_sessions: Map<u64, BeaconSession>,
+    /// Packed secondary position for a double chest (`0` when single).
+    pub open_aux_pos: i64,
+    /// Bundle slot selection: flat inventory slot / `BUNDLE_SELECTED_KEY_*` -> index.
+    pub bundle_selected: Map<u64, i32>,
+    /// Bundle click sounds queued for the tick/handler to play at the player.
+    pub bundle_sounds: Vec<u8>,
+    /// Known recipes, highlights, and the four recipe-book settings.
+    pub recipe_book: PlayerRecipeBook,
+}
+
+pub fn PlayerInventory.new() -> PlayerInventory {
+    let slots: Vec<ItemStack> = Vec.with_capacity(INV_SLOT_COUNT)
+    for _ in 0..INV_SLOT_COUNT {
+        slots.push(ItemStack.empty())
+    }
+    PlayerInventory {
+        slots,
+        cursor: ItemStack.empty(),
+        selected: 0u8,
+        state_id: 0,
+        quickcraft_type: 0,
+        quickcraft_status: 0,
+        quickcraft_slots: [],
+        sleeping: false,
+        sleep_x: 0,
+        sleep_y: 0,
+        sleep_z: 0,
+        sleep_timer: 0,
+        smithing_sessions: Map.new(),
+        loom_sessions: Map.new(),
+        cartography_sessions: Map.new(),
+        beacon_sessions: Map.new(),
+        open_aux_pos: 0i64,
+        bundle_selected: Map.new(),
+        bundle_sounds: [],
+        recipe_book: PlayerRecipeBook.new(),
+    }
+}
+
+/// Monotonic container sync state ID in `0..=32767`.
+pub fn next_state_id(mut inv: PlayerInventory) -> i32 {
+    inv.state_id = advance_state_id(inv.state_id)
+    inv.state_id
+}
+
+/// `Slot.mayPlace`: slot 0 (craft result) never accepts items; armor slots
+/// only accept their matching armor type; every other slot accepts anything.
+/// Curse of binding locks a worn armour piece in its slot.
+pub fn slot_binding_locked(inv: PlayerInventory, slot: u64, is_creative: bool) -> bool {
+    if is_creative || slot < SLOT_ARMOR_START || slot > SLOT_ARMOR_END {
+        return false
+    }
+    if slot >= inv.slots.len() {
+        return false
+    }
+    let st = inv.slots[slot]
+    !is_empty(st) && level_of(st, "minecraft:binding_curse") > 0
+}
+
+pub fn can_place_in_slot(slot: i32, stack: ItemStack) -> bool {
+    if slot < 0 {
+        return false
+    }
+    let idx = slot.to_u64()
+    if idx >= INV_SLOT_COUNT {
+        return false
+    }
+    if idx == SLOT_CRAFT_RESULT {
+        return false
+    }
+    if idx >= SLOT_ARMOR_START && idx <= SLOT_ARMOR_END {
+        return armor_slot_for_stack(stack) == slot
+    }
+    true
+}
+
+priv fn reset_quickcraft(mut inv: PlayerInventory) {
+    inv.quickcraft_status = 0
+    inv.quickcraft_slots.clear()
+}
+
+priv fn pickup_place_at(mut inv: PlayerInventory, idx: u64, button: i8) -> bool {
+    if idx >= inv.slots.len() {
+        return false
+    }
+    let slot_i = idx.to_i32()
+    if button == 0i8 {
+        if is_empty(inv.cursor) {
+            if !is_empty(inv.slots[idx]) {
+                inv.cursor = std.mem.replace(mut inv.slots[idx], ItemStack.empty())
+                return true
+            }
+        } else if is_empty(inv.slots[idx]) {
+            if can_place_in_slot(slot_i, inv.cursor) {
+                inv.slots[idx] = std.mem.replace(mut inv.cursor, ItemStack.empty())
+                return true
+            }
+        } else if can_stack_with(inv.slots[idx], inv.cursor) {
+            if can_place_in_slot(slot_i, inv.cursor) {
+                let avail = inv.cursor.count
+                let moved = merge_stack_into(mut inv.slots[idx], mut inv.cursor, avail)
+                return moved > 0u8
+            }
+        } else if can_place_in_slot(slot_i, inv.cursor) {
+            let old_cursor = std.mem.replace(mut inv.cursor, ItemStack.empty())
+            inv.cursor = std.mem.replace(mut inv.slots[idx], old_cursor)
+            return true
+        }
+    } else if button == 1i8 {
+        if is_empty(inv.cursor) {
+            if !is_empty(inv.slots[idx]) {
+                let half = (inv.slots[idx].count + 1u8) / 2u8
+                inv.cursor = split_stack(mut inv.slots[idx], half)
+                return true
+            }
+        } else if is_empty(inv.slots[idx]) {
+            if can_place_in_slot(slot_i, inv.cursor) {
+                let one = split_stack(mut inv.cursor, 1u8)
+                if !is_empty(one) {
+                    inv.slots[idx] = one
+                    return true
+                }
+            }
+        } else if can_stack_with(inv.slots[idx], inv.cursor) {
+            if can_place_in_slot(slot_i, inv.cursor) {
+                let moved = merge_stack_into(mut inv.slots[idx], mut inv.cursor, 1u8)
+                return moved > 0u8
+            }
+        } else if can_place_in_slot(slot_i, inv.cursor) {
+            let old_cursor = std.mem.replace(mut inv.cursor, ItemStack.empty())
+            inv.cursor = std.mem.replace(mut inv.slots[idx], old_cursor)
+            return true
+        }
+    }
+    false
+}
+
+priv fn apply_quickcraft_click(
+    mut inv: PlayerInventory,
+    slot: i16,
+    button: i8,
+    is_creative: bool,
+) -> bool {
+    let btn = button.to_i32()
+    let qc_status = btn & 3
+    let qc_type = (btn >> 2) & 3
+    let expected = inv.quickcraft_status
+    if (expected != 1 || qc_status != 2) && expected != qc_status {
+        reset_quickcraft(mut inv)
+        return false
+    }
+    if is_empty(inv.cursor) {
+        reset_quickcraft(mut inv)
+        return false
+    }
+    if qc_status == 0 {
+        if qc_type == 0 || qc_type == 1 || (qc_type == 2 && is_creative) {
+            inv.quickcraft_type = qc_type
+            inv.quickcraft_status = 1
+            inv.quickcraft_slots.clear()
+        } else {
+            reset_quickcraft(mut inv)
+        }
+        return false
+    }
+    if qc_status == 1 {
+        if slot <= 0i16 || slot.to_u64() >= inv.slots.len() {
+            return false
+        }
+        let idx = slot.to_u64()
+        if !is_empty(inv.slots[idx]) {
+            if !can_stack_with(inv.slots[idx], inv.cursor)
+                || inv.slots[idx].count >= max_stack_size(inv.slots[idx])
+            {
+                return false
+            }
+        }
+        if !can_place_in_slot(slot.to_i32(), inv.cursor) {
+            return false
+        }
+        if inv.quickcraft_type != 2 && inv.cursor.count.to_u64() <= inv.quickcraft_slots.len() {
+            return false
+        }
+        for i in 0..inv.quickcraft_slots.len() {
+            if inv.quickcraft_slots[i] == slot.to_i32() {
+                return false
+            }
+        }
+        inv.quickcraft_slots.push(slot.to_i32())
+        return false
+    }
+    if qc_status == 2 {
+        if expected != 1 {
+            reset_quickcraft(mut inv)
+            return false
+        }
+        let num_slots = inv.quickcraft_slots.len()
+        if num_slots == 0 {
+            reset_quickcraft(mut inv)
+            return false
+        }
+        if num_slots == 1 {
+            let only = inv.quickcraft_slots[0]
+            let qc_type = inv.quickcraft_type
+            reset_quickcraft(mut inv)
+            if only > 0 && only.to_u64() < inv.slots.len() {
+                if qc_type == 0 {
+                    return pickup_place_at(mut inv, only.to_u64(), 0i8)
+                }
+                if qc_type == 1 {
+                    return pickup_place_at(mut inv, only.to_u64(), 1i8)
+                }
+            }
+            return false
+        }
+        let source = clone_stack(inv.cursor)
+        let max_stack = max_stack_size(source)
+        let per_slot: u8 = if inv.quickcraft_type == 0 {
+            let q = source.count / num_slots.to_u8()
+            if q < 1u8 { 1u8 } else { q }
+        } else if inv.quickcraft_type == 1 {
+            1u8
+        } else if inv.quickcraft_type == 2 {
+            max_stack
+        } else {
+            source.count
+        }
+        let remaining: i32 = source.count.to_i32()
+        let changed = false
+        for i in 0..num_slots {
+            let sidx = inv.quickcraft_slots[i]
+            if sidx <= 0 {
+                continue
+            }
+            let idx = sidx.to_u64()
+            if idx >= inv.slots.len() {
+                continue
+            }
+            if !can_place_in_slot(sidx, source) {
+                continue
+            }
+            if inv.quickcraft_type != 2 && source.count.to_u64() < num_slots {
+                continue
+            }
+            if !is_empty(inv.slots[idx]) {
+                if !can_stack_with(inv.slots[idx], source)
+                    || inv.slots[idx].count >= max_stack_size(inv.slots[idx])
+                {
+                    continue
+                }
+            }
+            let carry: u8 = if is_empty(inv.slots[idx]) { 0u8 } else { inv.slots[idx].count }
+            let cap: u8 = if is_empty(inv.slots[idx]) { max_stack } else { max_stack_size(inv.slots[idx]) }
+            let desired: u16 = carry.to_u16() + per_slot.to_u16()
+            let cap16: u16 = cap.to_u16()
+            let new_count: u8 = if desired > cap16 { cap } else { desired.to_u8() }
+            if new_count > carry {
+                let added = new_count - carry
+                if is_empty(inv.slots[idx]) {
+                    inv.slots[idx] = clone_stack(source)
+                }
+                inv.slots[idx].count = new_count
+                remaining -= added.to_i32()
+                changed = true
+            }
+        }
+        if remaining <= 0 {
+            clear_stack(mut inv.cursor)
+        } else if remaining < inv.cursor.count.to_i32() {
+            inv.cursor.count = remaining.to_u8()
+        }
+        reset_quickcraft(mut inv)
+        return changed
+    }
+    reset_quickcraft(mut inv)
+    false
+}
+
+pub fn bump_state(mut inv: PlayerInventory) -> i32 {
+    next_state_id(mut inv)
+}
+
+pub fn select_hotbar(mut inv: PlayerInventory, slot: u8) -> bool {
+    if slot > 8u8 {
+        return false
+    }
+    inv.selected = slot
+    true
+}
+
+pub fn selected_slot_index(inv: PlayerInventory) -> u64 {
+    let sel = if inv.selected > 8u8 { 8u8 } else { inv.selected }
+    SLOT_HOTBAR_START + sel.to_u64()
+}
+
+pub fn total_item_count(inv: PlayerInventory) -> u64 {
+    let total: u64 = if is_empty(inv.cursor) { 0u64 } else { inv.cursor.count.to_u64() }
+    for i in 0..inv.slots.len() {
+        if !is_empty(inv.slots[i]) {
+            total += inv.slots[i].count.to_u64()
+        }
+    }
+    total
+}
+
+/// Inserts `stack` into compatible existing stacks and then empty slots across
+/// hotbar (`36..=44`) and main (`9..=35`). Returns any unplaced overflow so
+/// items are never silently lost.
+pub fn give_item(mut inv: PlayerInventory, move stack: ItemStack) -> ItemStack {
+    if is_empty(stack) {
+        return ItemStack.empty()
+    }
+    let rem = stack
+    // Pass 1: merge into compatible hotbar stacks.
+    for i in SLOT_HOTBAR_START..=SLOT_HOTBAR_END {
+        let avail = rem.count
+        let moved = merge_stack_into(mut inv.slots[i], mut rem, avail)
+        if moved > 0u8 {
+            let _ = bump_state(mut inv)
+        }
+        if is_empty(rem) {
+            return ItemStack.empty()
+        }
+    }
+    // Pass 2: merge into compatible main inventory stacks.
+    for i in SLOT_MAIN_START..=SLOT_MAIN_END {
+        let avail = rem.count
+        let moved = merge_stack_into(mut inv.slots[i], mut rem, avail)
+        if moved > 0u8 {
+            let _ = bump_state(mut inv)
+        }
+        if is_empty(rem) {
+            return ItemStack.empty()
+        }
+    }
+    // Pass 3: place into empty hotbar slots.
+    for i in SLOT_HOTBAR_START..=SLOT_HOTBAR_END {
+        if is_empty(inv.slots[i]) {
+            let avail = rem.count
+            let moved = merge_stack_into(mut inv.slots[i], mut rem, avail)
+            if moved > 0u8 {
+                let _ = bump_state(mut inv)
+            }
+            if is_empty(rem) {
+                return ItemStack.empty()
+            }
+        }
+    }
+    // Pass 4: place into empty main inventory slots.
+    for i in SLOT_MAIN_START..=SLOT_MAIN_END {
+        if is_empty(inv.slots[i]) {
+            let avail = rem.count
+            let moved = merge_stack_into(mut inv.slots[i], mut rem, avail)
+            if moved > 0u8 {
+                let _ = bump_state(mut inv)
+            }
+            if is_empty(rem) {
+                return ItemStack.empty()
+            }
+        }
+    }
+    rem
+}
+
+/// Vanilla backwards `moveItemStackTo` into the player inventory: merge then
+/// place into hotbar slots from the end (8..0), then main slots (26..0).
+/// Used by result slots and container→player quick moves.
+pub fn insert_stack_backwards(mut inv: PlayerInventory, move stack: ItemStack) -> ItemStack {
+    if is_empty(stack) {
+        return ItemStack.empty()
+    }
+    let rem = stack
+    for off in 0..9u64 {
+        let i = SLOT_HOTBAR_END - off
+        if !is_empty(inv.slots[i]) && can_stack_with(inv.slots[i], rem) {
+            let avail = rem.count
+            let moved = merge_stack_into(mut inv.slots[i], mut rem, avail)
+            if moved > 0u8 {
+                let _ = bump_state(mut inv)
+            }
+            if is_empty(rem) {
+                return ItemStack.empty()
+            }
+        }
+    }
+    for off in 0..27u64 {
+        let i = SLOT_MAIN_END - off
+        if !is_empty(inv.slots[i]) && can_stack_with(inv.slots[i], rem) {
+            let avail = rem.count
+            let moved = merge_stack_into(mut inv.slots[i], mut rem, avail)
+            if moved > 0u8 {
+                let _ = bump_state(mut inv)
+            }
+            if is_empty(rem) {
+                return ItemStack.empty()
+            }
+        }
+    }
+    for off in 0..9u64 {
+        let i = SLOT_HOTBAR_END - off
+        if is_empty(inv.slots[i]) {
+            let avail = rem.count
+            let moved = merge_stack_into(mut inv.slots[i], mut rem, avail)
+            if moved > 0u8 {
+                let _ = bump_state(mut inv)
+            }
+            if is_empty(rem) {
+                return ItemStack.empty()
+            }
+        }
+    }
+    for off in 0..27u64 {
+        let i = SLOT_MAIN_END - off
+        if is_empty(inv.slots[i]) {
+            let avail = rem.count
+            let moved = merge_stack_into(mut inv.slots[i], mut rem, avail)
+            if moved > 0u8 {
+                let _ = bump_state(mut inv)
+            }
+            if is_empty(rem) {
+                return ItemStack.empty()
+            }
+        }
+    }
+    rem
+}
+
+/// Moves items from `inv.slots[src]` into range `[start..=end]` (merge pass then empty pass).
+pub fn move_slot_to_range(mut inv: PlayerInventory, src: u64, start: u64, end: u64) -> bool {
+    if src >= inv.slots.len() || start >= inv.slots.len() || end >= inv.slots.len() || start > end {
+        return false
+    }
+    if is_empty(inv.slots[src]) {
+        return false
+    }
+    let src_stack = std.mem.replace(mut inv.slots[src], ItemStack.empty())
+    let changed = false
+    for i in start..=end {
+        if i == src { continue }
+        if !is_empty(inv.slots[i]) {
+            let avail = src_stack.count
+            let moved = merge_stack_into(mut inv.slots[i], mut src_stack, avail)
+            if moved > 0u8 {
+                changed = true
+            }
+            if is_empty(src_stack) {
+                return true
+            }
+        }
+    }
+    for i in start..=end {
+        if i == src { continue }
+        if is_empty(inv.slots[i]) {
+            let avail = src_stack.count
+            let moved = merge_stack_into(mut inv.slots[i], mut src_stack, avail)
+            if moved > 0u8 {
+                changed = true
+            }
+            if is_empty(src_stack) {
+                return true
+            }
+        }
+    }
+    inv.slots[src] = src_stack
+    changed
+}
+
+/// Atomically applies a container click without creating or losing items.
+pub fn apply_click(mut inv: PlayerInventory, slot: i16, button: i8, mode: ClickMode) -> ClickOutcome {
+    apply_click_with_creative(mut inv, slot, button, mode, false)
+}
+
+/// `AbstractContainerMenu.doClick` parity, including creative-only modes.
+pub fn apply_click_with_creative(
+    mut inv: PlayerInventory,
+    slot: i16,
+    button: i8,
+    mode: ClickMode,
+    is_creative: bool,
+) -> ClickOutcome {
+    let drops: Vec<GroundDrop> = []
+    let changed = false
+    let is_quickcraft = match mode {
+        .QuickCraft => true,
+        _ => false,
+    }
+    if !is_quickcraft && (inv.quickcraft_status != 0 || !inv.quickcraft_slots.is_empty()) {
+        reset_quickcraft(mut inv)
+    }
+
+    match mode {
+        .Pickup => {
+            if slot == -999i16 {
+                if !is_empty(inv.cursor) {
+                    if button == 0i8 {
+                        let dropped = std.mem.replace(mut inv.cursor, ItemStack.empty())
+                        drops.push(GroundDrop { stack: dropped })
+                        changed = true
+                    } else if button == 1i8 {
+                        let dropped = split_stack(mut inv.cursor, 1u8)
+                        if !is_empty(dropped) {
+                            drops.push(GroundDrop { stack: dropped })
+                            changed = true
+                        }
+                    }
+                }
+            } else if slot >= 0i16 && slot.to_u64() < inv.slots.len() {
+                let idx = slot.to_u64()
+                if !slot_binding_locked(inv, idx, is_creative) {
+                    changed = pickup_place_at(mut inv, idx, button)
+                }
+            }
+        },
+        .QuickMove => {
+            if slot > 0i16 && slot.to_u64() < inv.slots.len() {
+                let idx = slot.to_u64()
+                if !is_empty(inv.slots[idx]) && !slot_binding_locked(inv, idx, is_creative) {
+                    let equipped = false
+                    if idx >= SLOT_MAIN_START && idx <= SLOT_HOTBAR_END {
+                        let armor_slot = armor_slot_for_stack(inv.slots[idx])
+                        if armor_slot >= 5 && armor_slot <= 8 {
+                            let aidx = armor_slot.to_u64()
+                            if aidx < inv.slots.len()
+                                && is_empty(inv.slots[aidx])
+                                && can_place_in_slot(armor_slot, inv.slots[idx])
+                            {
+                                inv.slots[aidx] = std.mem.replace(mut inv.slots[idx], ItemStack.empty())
+                                equipped = true
+                                changed = true
+                            }
+                        }
+                    }
+                    if !equipped {
+                        if idx >= SLOT_MAIN_START && idx <= SLOT_MAIN_END {
+                            changed = move_slot_to_range(mut inv, idx, SLOT_HOTBAR_START, SLOT_HOTBAR_END)
+                        } else if idx >= SLOT_HOTBAR_START && idx <= SLOT_HOTBAR_END {
+                            changed = move_slot_to_range(mut inv, idx, SLOT_MAIN_START, SLOT_MAIN_END)
+                        } else {
+                            let c1 = move_slot_to_range(mut inv, idx, SLOT_MAIN_START, SLOT_MAIN_END)
+                            let c2 = if !is_empty(inv.slots[idx]) {
+                                move_slot_to_range(mut inv, idx, SLOT_HOTBAR_START, SLOT_HOTBAR_END)
+                            } else {
+                                false
+                            }
+                            changed = c1 || c2
+                        }
+                    }
+                }
+            }
+        },
+        .Swap => {
+            if slot >= 0i16 && slot.to_u64() < inv.slots.len() {
+                let idx = slot.to_u64()
+                let target_opt: Option<u64> = if button >= 0i8 && button <= 8i8 {
+                    .Some(SLOT_HOTBAR_START + button.to_u64())
+                } else if button == 40i8 {
+                    .Some(SLOT_OFFHAND)
+                } else {
+                    .None
+                }
+                if target_opt is .Some(target) && target != idx && target < inv.slots.len()
+                    && !slot_binding_locked(inv, idx, is_creative)
+                {
+                    if can_place_in_slot(slot.to_i32(), inv.slots[target])
+                        && (!is_empty(inv.slots[idx]) || !is_empty(inv.slots[target]))
+                    {
+                        let tmp = std.mem.replace(mut inv.slots[idx], ItemStack.empty())
+                        inv.slots[idx] = std.mem.replace(mut inv.slots[target], tmp)
+                        changed = true
+                    }
+                }
+            }
+        },
+        .Throw => {
+            if slot >= 0i16 && slot.to_u64() < inv.slots.len() && is_empty(inv.cursor) {
+                let idx = slot.to_u64()
+                if !is_empty(inv.slots[idx]) && !slot_binding_locked(inv, idx, is_creative) {
+                    if button == 0i8 {
+                        let dropped = split_stack(mut inv.slots[idx], 1u8)
+                        if !is_empty(dropped) {
+                            drops.push(GroundDrop { stack: dropped })
+                            changed = true
+                        }
+                    } else if button == 1i8 {
+                        let dropped = std.mem.replace(mut inv.slots[idx], ItemStack.empty())
+                        drops.push(GroundDrop { stack: dropped })
+                        changed = true
+                    }
+                }
+            }
+        },
+        .PickupAll => {
+            if !is_empty(inv.cursor) && inv.cursor.count < inv.cursor.max_stack {
+                // Pass 1: pull from partial compatible stacks first (never craft result slot 0).
+                for i in 1..inv.slots.len() {
+                    if inv.cursor.count >= inv.cursor.max_stack { break }
+                    if can_stack_with(inv.cursor, inv.slots[i]) && inv.slots[i].count < inv.slots[i].max_stack {
+                        let avail = inv.slots[i].count
+                        let moved = merge_stack_into(mut inv.cursor, mut inv.slots[i], avail)
+                        if moved > 0u8 {
+                            changed = true
+                        }
+                    }
+                }
+                // Pass 2: pull from full compatible stacks if still room.
+                for i in 1..inv.slots.len() {
+                    if inv.cursor.count >= inv.cursor.max_stack { break }
+                    if can_stack_with(inv.cursor, inv.slots[i]) {
+                        let avail = inv.slots[i].count
+                        let moved = merge_stack_into(mut inv.cursor, mut inv.slots[i], avail)
+                        if moved > 0u8 {
+                            changed = true
+                        }
+                    }
+                }
+            }
+        },
+        .QuickCraft => {
+            changed = apply_quickcraft_click(mut inv, slot, button, is_creative)
+        },
+        .Clone => {
+            if is_creative && is_empty(inv.cursor) && slot >= 0i16 && slot.to_u64() < inv.slots.len() {
+                let idx = slot.to_u64()
+                if !is_empty(inv.slots[idx]) {
+                    let cap = max_stack_size(inv.slots[idx])
+                    let copy = clone_stack(inv.slots[idx])
+                    copy.count = cap
+                    inv.cursor = copy
+                    changed = true
+                }
+            }
+        },
+    }
+
+    let state_id = if changed { bump_state(mut inv) } else { inv.state_id }
+    ClickOutcome { changed, drops, state_id }
+}
+
+pub fn swap_offhand(mut inv: PlayerInventory) -> bool {
+    let sel = selected_slot_index(inv)
+    if sel >= inv.slots.len() || SLOT_OFFHAND >= inv.slots.len() {
+        return false
+    }
+    if is_empty(inv.slots[sel]) && is_empty(inv.slots[SLOT_OFFHAND]) {
+        return false
+    }
+    let tmp = std.mem.replace(mut inv.slots[sel], ItemStack.empty())
+    inv.slots[sel] = std.mem.replace(mut inv.slots[SLOT_OFFHAND], tmp)
+    let _ = bump_state(mut inv)
+    true
+}
+
+pub fn drop_selected(mut inv: PlayerInventory, drop_all: bool) -> Option<ItemStack> {
+    let sel = selected_slot_index(inv)
+    if sel >= inv.slots.len() || is_empty(inv.slots[sel]) {
+        return .None
+    }
+    let dropped = if drop_all {
+        std.mem.replace(mut inv.slots[sel], ItemStack.empty())
+    } else {
+        split_stack(mut inv.slots[sel], 1u8)
+    }
+    if is_empty(dropped) {
+        return .None
+    }
+    let _ = bump_state(mut inv)
+    .Some(dropped)
+}
+
+pub fn consume_from_slot(mut inv: PlayerInventory, slot: u64, amount: u8) -> bool {
+    if amount == 0u8 || slot >= inv.slots.len() {
+        return false
+    }
+    if is_empty(inv.slots[slot]) || inv.slots[slot].count < amount {
+        return false
+    }
+    inv.slots[slot].count -= amount
+    if inv.slots[slot].count == 0u8 {
+        clear_stack(mut inv.slots[slot])
+    }
+    let _ = bump_state(mut inv)
+    true
+}
+
+pub fn consume_selected(mut inv: PlayerInventory, amount: u8) -> bool {
+    consume_from_slot(mut inv, selected_slot_index(inv), amount)
+}
+
+/// On container close or disconnect: moves cursor stack back into inventory,
+/// returning any overflow as a ground drop so no ghost cursor items remain.
+pub fn return_cursor_or_drop(mut inv: PlayerInventory) -> Option<ItemStack> {
+    if is_empty(inv.cursor) {
+        return .None
+    }
+    let held = std.mem.replace(mut inv.cursor, ItemStack.empty())
+    let overflow = give_item(mut inv, move held)
+    let _ = bump_state(mut inv)
+    if is_empty(overflow) {
+        .None
+    } else {
+        .Some(overflow)
+    }
+}
+
+/// On container close: returns the cursor and 2x2 crafting grid (`1..=4`) to
+/// inventory slots `9..=44`, clears the craft result preview, and returns only
+/// genuine overflow stacks that must be dropped.
+pub fn return_cursor_and_craft_grid_or_drop(mut inv: PlayerInventory) -> Vec<ItemStack> {
+    let overflow: Vec<ItemStack> = []
+    let changed = false
+    if !is_empty(inv.cursor) {
+        let held = std.mem.replace(mut inv.cursor, ItemStack.empty())
+        let rem = give_item(mut inv, move held)
+        changed = true
+        if !is_empty(rem) {
+            overflow.push(move rem)
+        }
+    }
+    for i in SLOT_CRAFT_START..=SLOT_CRAFT_END {
+        if i < inv.slots.len() && !is_empty(inv.slots[i]) {
+            let grid_stack = std.mem.replace(mut inv.slots[i], ItemStack.empty())
+            let rem = give_item(mut inv, move grid_stack)
+            changed = true
+            if !is_empty(rem) {
+                overflow.push(move rem)
+            }
+        }
+    }
+    if SLOT_CRAFT_RESULT < inv.slots.len() && !is_empty(inv.slots[SLOT_CRAFT_RESULT]) {
+        clear_stack(mut inv.slots[SLOT_CRAFT_RESULT])
+        changed = true
+    }
+    if inv.quickcraft_status != 0 || !inv.quickcraft_slots.is_empty() {
+        reset_quickcraft(mut inv)
+    }
+    if changed {
+        let _ = bump_state(mut inv)
+    }
+    overflow
+}
+
+/// Empties all 46 slots plus cursor into the returned list without losing or duplicating items.
+pub fn drop_all_on_death(mut inv: PlayerInventory) -> Vec<ItemStack> {
+    let dropped: Vec<ItemStack> = []
+    if !is_empty(inv.cursor) {
+        dropped.push(std.mem.replace(mut inv.cursor, ItemStack.empty()))
+    }
+    for i in 0..inv.slots.len() {
+        if !is_empty(inv.slots[i]) {
+            dropped.push(std.mem.replace(mut inv.slots[i], ItemStack.empty()))
+        }
+    }
+    if !dropped.is_empty() {
+        let _ = bump_state(mut inv)
+    }
+    dropped
+}
+
+test "inventory state_id wraps 32767 to 0 across click path and helpers" {
+    let inv = PlayerInventory.new()
+    inv.slots[SLOT_HOTBAR_START] = ItemStack.new(FALLBACK_OAK_PLANKS, 10u8, 64u8)
+    inv.cursor = ItemStack.new(FALLBACK_OAK_PLANKS, 3u8, 64u8)
+    inv.state_id = 32767
+
+    let o1 = apply_click(mut inv, SLOT_HOTBAR_START.to_i16(), 1i8, .Pickup)
+    assert o1.changed
+    assert o1.state_id == 0
+    assert inv.state_id == 0
+    assert o1.state_id >= 0 && o1.state_id <= 32767
+    assert inv.cursor.item_id == FALLBACK_OAK_PLANKS && inv.cursor.count == 2u8
+    assert inv.slots[SLOT_HOTBAR_START].item_id == FALLBACK_OAK_PLANKS
+    assert inv.slots[SLOT_HOTBAR_START].count == 11u8
+    assert total_item_count(inv) == 13
+
+    let o2 = apply_click(mut inv, SLOT_MAIN_START.to_i16(), 0i8, .Pickup)
+    assert o2.changed
+    assert o2.state_id == 1
+    assert inv.state_id == 1
+    assert is_empty(inv.cursor)
+    assert inv.slots[SLOT_MAIN_START].item_id == FALLBACK_OAK_PLANKS
+    assert inv.slots[SLOT_MAIN_START].count == 2u8
+    assert inv.slots[SLOT_HOTBAR_START].item_id == FALLBACK_OAK_PLANKS
+    assert inv.slots[SLOT_HOTBAR_START].count == 11u8
+    assert total_item_count(inv) == 13
+
+    let o3 = apply_click(mut inv, (SLOT_MAIN_START + 1).to_i16(), 0i8, .Pickup)
+    assert !o3.changed
+    assert o3.state_id == 1
+    assert inv.state_id == 1
+
+    inv.state_id = 32767
+    assert next_state_id(mut inv) == 0
+    assert inv.state_id == 0
+    inv.state_id = 32767
+    assert bump_state(mut inv) == 0
+    assert inv.state_id == 0
+    assert advance_state_id(32767) == 0
+
+    inv.state_id = 32768
+    assert bump_state(mut inv) == advance_state_id(32768)
+    assert inv.state_id == 1
+}

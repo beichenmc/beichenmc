@@ -1,0 +1,321 @@
+/// Pure Minecraft VarInt framing and threshold zlib compression helpers.
+/// Reuses caller-owned `CompressScratch` / `InflateScratch` buffers to avoid per-frame allocations.
+namespace xb_net
+
+/// Result of attempting to decode one complete Minecraft frame from an inbox buffer.
+@derive(Copy, Eq, Show)
+pub enum DecodeStatus {
+    NeedMore
+    Decoded { next: u64 }
+}
+
+/// Returns the encoded VarInt byte length (1..=5) for an unsigned 32-bit value.
+pub fn varint_len(value: u32) -> u64 {
+    if value < 128u32 {
+        1
+    } else if value < 16384u32 {
+        2
+    } else if value < 2097152u32 {
+        3
+    } else if value < 268435456u32 {
+        4
+    } else {
+        5
+    }
+}
+
+/// Maximum VarInt header bytes needed before a compressed frame body (up to 5 outer + 5 inner).
+priv const FRAME_HDR_RESERVE: u64 = 10u64
+
+priv fn write_varint_at(mut dst: [u8], at: u64, value: u32) -> u64 {
+    let pos = at
+    loop (v: u32 = value) {
+        let low = (v & 127u32).to_u8()
+        let rest = v >> 7u32
+        if rest == 0u32 {
+            dst[pos] = low
+            break pos + 1u64
+        }
+        dst[pos] = low | 128u8
+        pos += 1u64
+        continue(rest)
+    }
+}
+
+priv fn write_varint_vec(value: u32, mut out: Vec<u8>) {
+    loop (v: u32 = value) {
+        let low = (v & 127u32).to_u8()
+        let rest = v >> 7u32
+        if rest == 0u32 {
+            out.push(low)
+            break
+        }
+        out.push(low | 128u8)
+        continue(rest)
+    }
+}
+
+/// Encodes one uncompressed or below-threshold Minecraft wire frame directly into `out` (`Vec<u8>`).
+/// Caller must ensure `threshold < 0 || payload.len() == 0 || payload.len() < threshold`.
+/// On error, no bytes are appended to `out`.
+priv fn encode_mc_frame_uncompressed_vec(
+    payload: [u8],
+    threshold: i32,
+    max_frame_bytes: u64,
+    mut out: Vec<u8>,
+) fails { NetError } {
+    let payload_len = payload.len()
+    if threshold < 0 {
+        if payload_len > max_frame_bytes || payload_len > std.u32.MAX.to_u64() {
+            fail .FrameTooLarge
+        }
+        let plen_u32 = payload_len.to_u32()
+        out.reserve_u8(varint_len(plen_u32) + payload_len)
+        write_varint_vec(plen_u32, mut out)
+        if payload_len > 0 {
+            out.push_bytes(payload)
+        }
+        return
+    }
+    if payload_len >= max_frame_bytes || payload_len > std.u32.MAX.to_u64() - 1u64 {
+        fail .FrameTooLarge
+    }
+    let frame_len = 1u64 + payload_len
+    if frame_len > max_frame_bytes {
+        fail .FrameTooLarge
+    }
+    let flen_u32 = frame_len.to_u32()
+    out.reserve_u8(varint_len(flen_u32) + 1u64 + payload_len)
+    write_varint_vec(flen_u32, mut out)
+    out.push(0u8)
+    if payload_len > 0 {
+        out.push_bytes(payload)
+    }
+}
+
+/// Encodes one compressed Minecraft wire frame directly into `out` (`Vec<u8>`) with reserved
+/// leading header space so the compressed payload is never copied a second time.
+/// Clears `out` before encoding and on error. Returns the byte offset `wire_start` in `out`
+/// where the valid wire frame begins (`out.view_of()[wire_start..out.len()]`).
+priv fn encode_mc_frame_compressed_headroom(
+    payload: [u8],
+    max_frame_bytes: u64,
+    mut scratch: std.compress.deflate.CompressScratch,
+    mut out: Vec<u8>,
+) -> u64 fails { NetError } {
+    out.clear()
+    let payload_len = payload.len()
+    if payload_len > MAX_UNCOMPRESSED_BYTES || payload_len > std.u32.MAX.to_u64() {
+        fail .FrameTooLarge
+    }
+    out.resize_u8(FRAME_HDR_RESERVE, 0u8)
+    let comp_len = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+        payload,
+        DEFAULT_COMPRESSION_LEVEL,
+        mut scratch,
+        mut out,
+    )
+    let uncomp_u32 = payload_len.to_u32()
+    let inner_len = varint_len(uncomp_u32)
+    if comp_len > max_frame_bytes || inner_len > max_frame_bytes - comp_len {
+        out.clear()
+        fail .FrameTooLarge
+    }
+    let frame_len = inner_len + comp_len
+    if frame_len > std.u32.MAX.to_u64() {
+        out.clear()
+        fail .FrameTooLarge
+    }
+    let flen_u32 = frame_len.to_u32()
+    let outer_len = varint_len(flen_u32)
+    let start = FRAME_HDR_RESERVE - (outer_len + inner_len)
+    let hdr = out.items.slice_u8_mut(0u64, FRAME_HDR_RESERVE)
+    let after_outer = write_varint_at(mut hdr, start, flen_u32)
+    let _ = write_varint_at(mut hdr, after_outer, uncomp_u32)
+    start
+}
+
+/// Encodes one Minecraft wire frame into `out` using the connection's compression `threshold`:
+/// - `threshold < 0`: `VarInt(payload.len()) || payload`
+/// - `threshold >= 0` and (`payload.len() == 0` or `payload.len() < threshold`): `VarInt(1 + payload.len()) || VarInt(0) || payload`
+/// - `threshold >= 0` and `payload.len() > 0` and `payload.len() >= threshold`: `VarInt(varint_len(uncomp) + comp.len()) || VarInt(uncomp) || zlib(payload)`
+///
+/// Clears and reuses `comp_buf` as temporary compression storage. On error, no bytes are appended to `out`.
+pub fn encode_mc_frame(
+    payload: [u8],
+    threshold: i32,
+    max_frame_bytes: u64,
+    mut scratch: std.compress.deflate.CompressScratch,
+    mut comp_buf: Vec<u8>,
+    mut out: std.bytes.Bytes,
+) fails { NetError } {
+    let payload_len = payload.len()
+    if threshold < 0 {
+        if payload_len > max_frame_bytes || payload_len > std.u32.MAX.to_u64() {
+            fail .FrameTooLarge
+        }
+        let plen_u32 = payload_len.to_u32()
+        out.reserve(varint_len(plen_u32) + payload_len)
+        xb_compat.encode_varint(plen_u32, mut out)
+        if payload_len > 0 {
+            out.push_bytes(payload)
+        }
+        return
+    }
+    let thr = threshold.to_u64()
+    if payload_len == 0 || payload_len < thr {
+        if payload_len >= max_frame_bytes || payload_len > std.u32.MAX.to_u64() - 1u64 {
+            fail .FrameTooLarge
+        }
+        let frame_len = 1u64 + payload_len
+        if frame_len > max_frame_bytes {
+            fail .FrameTooLarge
+        }
+        let flen_u32 = frame_len.to_u32()
+        out.reserve(varint_len(flen_u32) + 1u64 + payload_len)
+        xb_compat.encode_varint(flen_u32, mut out)
+        out.push_byte(0u8)
+        if payload_len > 0 {
+            out.push_bytes(payload)
+        }
+        return
+    }
+    if payload_len > MAX_UNCOMPRESSED_BYTES || payload_len > std.u32.MAX.to_u64() {
+        fail .FrameTooLarge
+    }
+    comp_buf.clear()
+    let comp_len = std.compress.deflate.deflate_zlib_level_with_scratch_into(
+        payload,
+        DEFAULT_COMPRESSION_LEVEL,
+        mut scratch,
+        mut comp_buf,
+    )
+    let uncomp_u32 = payload_len.to_u32()
+    let hdr_len = varint_len(uncomp_u32)
+    if comp_len > max_frame_bytes || hdr_len > max_frame_bytes - comp_len {
+        fail .FrameTooLarge
+    }
+    let frame_len = hdr_len + comp_len
+    if frame_len > std.u32.MAX.to_u64() {
+        fail .FrameTooLarge
+    }
+    let flen_u32 = frame_len.to_u32()
+    out.reserve(varint_len(flen_u32) + frame_len)
+    xb_compat.encode_varint(flen_u32, mut out)
+    xb_compat.encode_varint(uncomp_u32, mut out)
+    if comp_len > 0 {
+        out.push_bytes(comp_buf.view_of())
+    }
+}
+
+/// Attempts to decode one complete Minecraft frame starting at `inbox[at..]`.
+///
+/// On `.Decoded { next }`, `payload` contains the unframed (and decompressed, if applicable)
+/// bytes and `next` is the offset of the following frame in `inbox`.
+/// On `.NeedMore`, `payload` is cleared and the caller should wait for more socket bytes.
+/// Never traps on corrupt, truncated, or zip-bomb inputs.
+pub fn decode_mc_frame_from_inbox(
+    inbox: [u8],
+    at: u64,
+    threshold: i32,
+    max_frame_bytes: u64,
+    max_uncompressed_bytes: u64,
+    mut scratch: std.compress.deflate.InflateScratch,
+    mut payload: Vec<u8>,
+) -> DecodeStatus fails { NetError } {
+    payload.clear()
+    let total_len = inbox.len()
+    if at >= total_len {
+        return .NeedMore
+    }
+    let outer_opt: Option<xb_compat.VarIntDecoded> = try {
+        .Some(xb_compat.decode_varint(inbox, at)?)
+    } catch {
+        xb_compat.VarIntError.Incomplete {} => .None,
+        xb_compat.VarIntError.TooLong {} => {
+            fail .FrameTooLarge
+        },
+    }
+    let .Some(outer) = outer_opt else {
+        return .NeedMore
+    }
+    // MC VarInt21FrameDecoder caps outer frame-length prefix at 3 bytes (<= 2_097_151).
+    if outer.next - at > 3 {
+        fail .FrameTooLarge
+    }
+    let frame_len = outer.value.to_u64()
+    if frame_len > max_frame_bytes {
+        fail .FrameTooLarge
+    }
+    let body_start = outer.next
+    if body_start > total_len {
+        return .NeedMore
+    }
+    let avail = total_len - body_start
+    if frame_len > avail {
+        return .NeedMore
+    }
+    let body_end = body_start + frame_len
+    let body = inbox[body_start..body_end]
+    if threshold < 0 {
+        if frame_len > 0 {
+            payload.push_bytes(body)
+        }
+        return .Decoded { next: body_end }
+    }
+    // Compressed wire framing requires at least the inner `data_len` VarInt.
+    if frame_len == 0 {
+        fail .DecompressFailed
+    }
+    let inner: xb_compat.VarIntDecoded = try {
+        xb_compat.decode_varint(body, 0)?
+    } catch {
+        xb_compat.VarIntError.Incomplete {} => {
+            fail .DecompressFailed
+        },
+        xb_compat.VarIntError.TooLong {} => {
+            fail .DecompressFailed
+        },
+    }
+    let data_len = inner.value.to_u64()
+    let data_start = inner.next
+    if data_start > frame_len {
+        fail .DecompressFailed
+    }
+    let rest = body[data_start..frame_len]
+    if data_len == 0 {
+        if rest.len() > 0 {
+            payload.push_bytes(rest)
+        }
+        return .Decoded { next: body_end }
+    }
+    if data_len < threshold.to_u64() {
+        fail .DecompressFailed
+    }
+    if data_len > max_uncompressed_bytes {
+        fail .FrameTooLarge
+    }
+    let opts = std.compress.deflate.Options {
+        max_out: data_len,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: data_len,
+    }
+    let written = try {
+        std.compress.deflate.inflate_zlib_with_scratch_into(
+            rest,
+            opts,
+            mut scratch,
+            mut payload,
+        )?
+    } catch {
+        _ => {
+            payload.clear()
+            fail .DecompressFailed
+        },
+    }
+    if written != data_len {
+        payload.clear()
+        fail .DecompressFailed
+    }
+    .Decoded { next: body_end }
+}

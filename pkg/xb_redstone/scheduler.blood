@@ -1,0 +1,345 @@
+/// Vanilla MC 26.4 `LevelTicks` deterministic scheduled block tick priority queue.
+/// Zero host capabilities (`caps: []`).
+namespace xb_redstone
+
+/// Exact vanilla `TickPriority` integer levels. Lower value runs earlier.
+pub const TICK_PRIORITY_EXTREMELY_HIGH: i8 = -3i8
+pub const TICK_PRIORITY_VERY_HIGH: i8 = -2i8
+pub const TICK_PRIORITY_HIGH: i8 = -1i8
+pub const TICK_PRIORITY_NORMAL: i8 = 0i8
+pub const TICK_PRIORITY_LOW: i8 = 1i8
+pub const TICK_PRIORITY_VERY_LOW: i8 = 2i8
+pub const TICK_PRIORITY_EXTREMELY_LOW: i8 = 3i8
+
+/// Vanilla MC 26.4 `TickPriority` enum matching `ExtremelyHigh (-3)` through `ExtremelyLow (3)`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TickPriority {
+    ExtremelyHigh
+    VeryHigh
+    High
+    Normal
+    Low
+    VeryLow
+    ExtremelyLow
+}
+
+pub fn TickPriority.value(p: TickPriority) -> i8 {
+    match p {
+        .ExtremelyHigh => TICK_PRIORITY_EXTREMELY_HIGH,
+        .VeryHigh => TICK_PRIORITY_VERY_HIGH,
+        .High => TICK_PRIORITY_HIGH,
+        .Normal => TICK_PRIORITY_NORMAL,
+        .Low => TICK_PRIORITY_LOW,
+        .VeryLow => TICK_PRIORITY_VERY_LOW,
+        .ExtremelyLow => TICK_PRIORITY_EXTREMELY_LOW,
+    }
+}
+
+pub fn TickPriority.from_i8(v: i8) -> TickPriority {
+    if v <= TICK_PRIORITY_EXTREMELY_HIGH {
+        TickPriority.ExtremelyHigh
+    } else if v == TICK_PRIORITY_VERY_HIGH {
+        TickPriority.VeryHigh
+    } else if v == TICK_PRIORITY_HIGH {
+        TickPriority.High
+    } else if v == TICK_PRIORITY_NORMAL {
+        TickPriority.Normal
+    } else if v == TICK_PRIORITY_LOW {
+        TickPriority.Low
+    } else if v == TICK_PRIORITY_VERY_LOW {
+        TickPriority.VeryLow
+    } else {
+        TickPriority.ExtremelyLow
+    }
+}
+
+/// One scheduled block tick ordered by `(trigger_tick ASC, priority ASC, sub_tick_order ASC)`.
+@derive(Copy, Eq, Show)
+pub struct ScheduledBlockTick {
+    pub pos: xb_math.BlockPos,
+    pub target_id: u32,
+    pub trigger_tick: u64,
+    pub priority: i8,
+    pub sub_tick_order: u64,
+}
+
+/// Deduplication key matching vanilla `hasScheduledTick(pos, target)`.
+@derive(Copy, Eq, Hash, Show)
+pub struct TickDedupKey {
+    pub packed_pos: i64,
+    pub target_id: u32,
+}
+
+pub fn TickDedupKey.new(pos: xb_math.BlockPos, target_id: u32) -> TickDedupKey {
+    TickDedupKey {
+        packed_pos: pos.pack_long(),
+        target_id,
+    }
+}
+
+/// Strict total ordering matching vanilla `ScheduledTick.DRAIN_ORDER`:
+/// `(trigger_tick ASC, priority ASC, sub_tick_order ASC)`.
+pub fn tick_precedes(a: ScheduledBlockTick, b: ScheduledBlockTick) -> bool {
+    if a.trigger_tick != b.trigger_tick {
+        return a.trigger_tick < b.trigger_tick
+    }
+    if a.priority != b.priority {
+        return a.priority < b.priority
+    }
+    a.sub_tick_order < b.sub_tick_order
+}
+
+/// Binary min-heap `LevelTicks` priority queue with `(pos, target_id)` deduplication.
+pub struct TickScheduler {
+    heap: Vec<ScheduledBlockTick>,
+    pending: Set<TickDedupKey>,
+    next_sub_tick_order: u64,
+}
+
+pub fn TickScheduler.new() -> TickScheduler {
+    TickScheduler.with_capacity(64)
+}
+
+pub fn TickScheduler.with_capacity(cap: u64) -> TickScheduler {
+    TickScheduler {
+        heap: Vec.with_capacity(cap),
+        pending: Set.new(),
+        next_sub_tick_order: 0u64,
+    }
+}
+
+pub fn TickScheduler.len(sched: TickScheduler) -> u64 {
+    sched.heap.len()
+}
+
+pub fn TickScheduler.is_empty(sched: TickScheduler) -> bool {
+    sched.heap.is_empty()
+}
+
+/// O(1) zero-allocation check whether at least one scheduled tick is due at `current_tick`.
+pub fn TickScheduler.has_due_at(sched: TickScheduler, current_tick: u64) -> bool {
+    if sched.heap.is_empty() {
+        return false
+    }
+    sched.heap[0].trigger_tick <= current_tick
+}
+
+/// O(1) check whether `(pos, target_id)` already has a pending scheduled tick.
+pub fn TickScheduler.has_scheduled_tick(
+    sched: TickScheduler,
+    pos: xb_math.BlockPos,
+    target_id: u32,
+) -> bool {
+    sched.pending.contains(TickDedupKey.new(pos, target_id))
+}
+
+/// Returns the next due tick without removing it, if any tick has `trigger_tick <= current_tick`.
+pub fn TickScheduler.peek_due(sched: TickScheduler, current_tick: u64) -> Option<ScheduledBlockTick> {
+    if sched.heap.is_empty() {
+        return .None
+    }
+    let top = sched.heap[0]
+    if top.trigger_tick <= current_tick {
+        .Some(top)
+    } else {
+        .None
+    }
+}
+
+/// Schedules a tick at `current_tick + delay` with `priority`.
+/// Returns `false` if `(pos, target_id)` is already pending (vanilla deduplication rule).
+pub fn TickScheduler.schedule(
+    mut sched: TickScheduler,
+    pos: xb_math.BlockPos,
+    target_id: u32,
+    current_tick: u64,
+    delay: u64,
+    priority: TickPriority,
+) -> bool {
+    let key = TickDedupKey.new(pos, target_id)
+    if sched.pending.contains(key) {
+        return false
+    }
+    let _ = sched.pending.insert(key)
+    let trigger_tick = current_tick + delay
+    let order = sched.next_sub_tick_order
+    sched.next_sub_tick_order += 1u64
+    let entry = ScheduledBlockTick {
+        pos,
+        target_id,
+        trigger_tick,
+        priority: priority.value(),
+        sub_tick_order: order,
+    }
+    sched.heap.push(entry)
+    sift_up(mut sched.heap, sched.heap.len() - 1)
+    true
+}
+
+/// Schedules a tick with an explicit raw `i8` priority (clamped to `-3..=3`).
+pub fn TickScheduler.schedule_raw(
+    mut sched: TickScheduler,
+    pos: xb_math.BlockPos,
+    target_id: u32,
+    current_tick: u64,
+    delay: u64,
+    priority: i8,
+) -> bool {
+    sched.schedule(pos, target_id, current_tick, delay, TickPriority.from_i8(priority))
+}
+
+/// Pops the earliest due tick (`trigger_tick <= current_tick`), removing it from the dedup set.
+pub fn TickScheduler.pop_due(mut sched: TickScheduler, current_tick: u64) -> Option<ScheduledBlockTick> {
+    if sched.heap.is_empty() {
+        return .None
+    }
+    if sched.heap[0].trigger_tick > current_tick {
+        return .None
+    }
+    let top = sched.heap[0]
+    let last_idx = sched.heap.len() - 1
+    let last = sched.heap.pop() catch {
+        NotFound => return .None
+    }
+    if last_idx > 0 {
+        sched.heap[0] = last
+        sift_down(mut sched.heap, 0)
+    }
+    let _ = sched.pending.remove(TickDedupKey.new(top.pos, top.target_id))
+    .Some(top)
+}
+
+/// Drains all ticks due at or before `current_tick` into `out` in exact vanilla order.
+/// Returns the number of ticks drained.
+pub fn TickScheduler.drain_due_at(
+    mut sched: TickScheduler,
+    current_tick: u64,
+    mut out: Vec<ScheduledBlockTick>,
+) -> u64 {
+    let count: u64 = 0u64
+    loop {
+        let .Some(t) = sched.pop_due(current_tick) else { break }
+        out.push(t)
+        count += 1u64
+    }
+    count
+}
+
+/// Clears all pending scheduled ticks while retaining backing heap capacity.
+pub fn TickScheduler.clear(mut sched: TickScheduler) {
+    sched.heap.clear()
+    sched.pending = Set.new()
+}
+/// Copies every pending scheduled tick without mutating the scheduler (snapshot encoding).
+pub fn TickScheduler.scheduled_ticks(sched: TickScheduler) -> Vec<ScheduledBlockTick> {
+    let out: Vec<ScheduledBlockTick> = Vec.with_capacity(sched.heap.len())
+    for i in 0..sched.heap.len() {
+        out.push(sched.heap[i])
+    }
+    out
+}
+
+/// Next sub-tick order value assigned to newly scheduled block ticks.
+pub fn TickScheduler.next_sub_tick_order(sched: TickScheduler) -> u64 {
+    sched.next_sub_tick_order
+}
+
+/// Replaces every pending scheduled tick from a snapshot, preserving due ticks and order.
+pub fn TickScheduler.restore_scheduled_ticks(
+    mut sched: TickScheduler,
+    ticks: [ScheduledBlockTick],
+    next_sub_tick_order: u64,
+) {
+    sched.heap.clear()
+    sched.pending = Set.new()
+    for i in 0..ticks.len() {
+        let t = ticks[i]
+        let key = TickDedupKey.new(t.pos, t.target_id)
+        if sched.pending.contains(key) {
+            continue
+        }
+        let _ = sched.pending.insert(key)
+        sched.heap.push(t)
+        sift_up(mut sched.heap, sched.heap.len() - 1)
+    }
+    sched.next_sub_tick_order = next_sub_tick_order
+}
+
+/// Removes all pending scheduled ticks belonging to chunk `cpos` while preserving heap order.
+/// Returns the number of ticks removed.
+pub fn TickScheduler.purge_chunk(mut sched: TickScheduler, cpos: xb_math.ChunkPos) -> u64 {
+    if sched.heap.is_empty() {
+        return 0u64
+    }
+    let n = sched.heap.len()
+    let write_idx: u64 = 0u64
+    let removed: u64 = 0u64
+    for i in 0..n {
+        let entry = sched.heap[i]
+        if entry.pos.chunk_pos() == cpos {
+            let _ = sched.pending.remove(TickDedupKey.new(entry.pos, entry.target_id))
+            removed += 1u64
+        } else {
+            sched.heap[write_idx] = entry
+            write_idx += 1u64
+        }
+    }
+    if removed == 0u64 {
+        return 0u64
+    }
+    while sched.heap.len() > write_idx {
+        let _ = sched.heap.pop() catch { NotFound => break }
+    }
+    if write_idx > 1u64 {
+        loop (idx: u64 = write_idx / 2u64) {
+            if idx == 0u64 {
+                break
+            }
+            let cur = idx - 1u64
+            sift_down(mut sched.heap, cur)
+            continue(cur)
+        }
+    }
+    removed
+}
+
+priv fn sift_up(mut heap: Vec<ScheduledBlockTick>, start: u64) {
+    loop (idx: u64 = start) {
+        if idx == 0 {
+            break
+        }
+        let parent = (idx - 1) / 2
+        if tick_precedes(heap[idx], heap[parent]) {
+            let tmp = heap[idx]
+            heap[idx] = heap[parent]
+            heap[parent] = tmp
+            continue(parent)
+        }
+        break
+    }
+}
+
+priv fn sift_down(mut heap: Vec<ScheduledBlockTick>, start: u64) {
+    let n = heap.len()
+    loop (idx: u64 = start) {
+        let left = idx * 2 + 1
+        if left >= n {
+            break
+        }
+        let smallest = idx
+        if tick_precedes(heap[left], heap[smallest]) {
+            smallest = left
+        }
+        let right = left + 1
+        if right < n && tick_precedes(heap[right], heap[smallest]) {
+            smallest = right
+        }
+        if smallest == idx {
+            break
+        }
+        let tmp = heap[idx]
+        heap[idx] = heap[smallest]
+        heap[smallest] = tmp
+        continue(smallest)
+    }
+}

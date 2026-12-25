@@ -1,0 +1,547 @@
+namespace xb_datapack
+
+priv fn mk_pack_map(pairs: Vec<(str, str)>) -> Map<str, Vec<u8>> {
+    let m: Map<str, Vec<u8>> = Map.new()
+    for i in 0..pairs.len() {
+        let (k, v) = pairs[i]
+        m.insert(k.clone(), std.bytes.of_str(v))
+    }
+    m
+}
+
+priv fn mk_mem_pack(name: str, pairs: Vec<(str, str)>) -> InMemoryPack {
+    InMemoryPack.new(name, mk_pack_map(pairs))
+}
+
+priv fn make_dir_tree(root: str, rel_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts = rel_dir.split("/")
+    let cur = root.clone()
+    for i in 0..parts.len() {
+        if parts[i].is_empty() {
+            continue
+        }
+        cur = std.path.join(cur, parts[i])
+        let exists = try { std.sys.Fs.exists(cur)? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists {
+            std.sys.Fs.create_dir(cur)?
+        }
+    }
+}
+
+priv fn write_pack_file(
+    pack_root: str,
+    rel: str,
+    body: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slash_opt: Option<u64> = try { .Some(std.text.rfind(rel, "/")?) } catch {
+        NotFound => .None,
+    }
+    if slash_opt is .Some(idx) {
+        let dir_rel = rel[0..idx].clone()
+        make_dir_tree(pack_root, dir_rel)?
+    }
+    let full = std.path.join(pack_root, rel)
+    std.sys.write_text(full, body)?
+}
+
+@overflow(wrap)
+priv fn rng_next(mut state: u64) -> u64 {
+    let x = state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    state = x
+    x
+}
+
+test "zip roundtrip stored and deflate with crc32 verification" {
+    let inputs: Vec<ZipInput> = [
+        zip_text_input("pack.mcmeta", r#"{"pack":{"min_format":100,"max_format":110,"description":"zip"}}"#, false),
+        zip_text_input("data/demo/function/hello.mcfunction", "say hello\nsay hello\nsay hello\nsay hello\n", true),
+        zip_text_input("data/demo/empty.txt", "", false),
+        zip_text_input("data/demo/empty_deflate.txt", "", true),
+    ]
+    let archive = build_zip(inputs)
+    let files = ZipArchive.read_all(archive.view_of(), ZipLimits.default())?
+    assert files.len() == 4
+    let .Some(mcmeta) = files.get_cloned_str("pack.mcmeta") else { std.test.fail_msg("missing pack.mcmeta"); return }
+    assert std.text.from_utf8_slice(mcmeta.view_of())? == r#"{"pack":{"min_format":100,"max_format":110,"description":"zip"}}"#
+    let .Some(fn_bytes) = files.get_cloned_str("data/demo/function/hello.mcfunction") else { std.test.fail_msg("missing fn"); return }
+    assert std.text.from_utf8_slice(fn_bytes.view_of())? == "say hello\nsay hello\nsay hello\nsay hello\n"
+    let .Some(e0) = files.get_cloned_str("data/demo/empty.txt") else { std.test.fail_msg("missing empty"); return }
+    assert e0.is_empty()
+    let .Some(e1) = files.get_cloned_str("data/demo/empty_deflate.txt") else { std.test.fail_msg("missing empty_deflate"); return }
+    assert e1.is_empty()
+}
+
+test "zip security rejects traversal absolute drive nul bad crc and bombs" {
+    let bad_paths: Vec<str> = [
+        "../evil.txt",
+        "data/../../evil.txt",
+        "/etc/passwd",
+        "data\\..\\evil.txt",
+        "C:\\Windows\\system32\\cmd.exe",
+        "\\abs\\path.txt",
+    ]
+    for i in 0..bad_paths.len() {
+        let p = bad_paths[i]
+        let rejected = try {
+            let _ = validate_zip_path(p)?
+            false
+        } catch {
+            DatapackError.ZipSecurity(_) => true,
+            other => {
+                std.test.fail_msg("unexpected error: ${std.text.show(other)}")
+                false
+            },
+        }
+        assert rejected
+    }
+
+    let nul_vec: Vec<u8> = [97, 0, 98]
+    let nul_str = std.text.from_utf8_slice(nul_vec.view_of())?
+    let nul_rejected = try {
+        let _ = validate_zip_path(nul_str)?
+        false
+    } catch {
+        DatapackError.ZipSecurity(_) => true,
+        other => {
+            std.test.fail_msg("unexpected error: ${std.text.show(other)}")
+            false
+        },
+    }
+    assert nul_rejected
+
+    // Bad CRC32 rejection on real ZIP archive.
+    let good = build_zip([zip_text_input("a.txt", "hello world", false)])
+    let corrupted = good.clone()
+    // Flip a payload byte right after LFH(30) + name(5) = 35.
+    corrupted[35] = corrupted[35] ^ 0xFF
+    let crc_err = try {
+        let _ = ZipArchive.read_all(corrupted.view_of(), ZipLimits.default())?
+        false
+    } catch {
+        DatapackError.ZipCrc(_) => true,
+        other => {
+            std.test.fail_msg("unexpected error: ${std.text.show(other)}")
+            false
+        },
+    }
+    assert crc_err
+
+    // Path traversal inside crafted archive Central Directory.
+    let trav_zip = build_zip([zip_text_input("../escape.txt", "nope", false)])
+    let trav_err = try {
+        let _ = ZipArchive.read_all(trav_zip.view_of(), ZipLimits.default())?
+        false
+    } catch {
+        DatapackError.ZipSecurity(_) => true,
+        other => {
+            std.test.fail_msg("unexpected error: ${std.text.show(other)}")
+            false
+        },
+    }
+    assert trav_err
+
+    // Zip bomb per-entry cap and total cap.
+    let big = str.with_capacity(2048)
+    for _ in 0..2048 {
+        big.push("A")
+    }
+    let bomb = build_zip([
+        zip_text_input("a.txt", big, true),
+        zip_text_input("b.txt", big, true),
+    ])
+    let entry_cap = ZipLimits { max_entry_bytes: 1024, max_total_bytes: 8192, max_entries: 16 }
+    let entry_too_big = try {
+        let _ = ZipArchive.read_all(bomb.view_of(), entry_cap)?
+        false
+    } catch {
+        DatapackError.ZipTooLarge(_) => true,
+        DatapackError.ZipInflate(_) => true,
+        other => {
+            std.test.fail_msg("unexpected error: ${std.text.show(other)}")
+            false
+        },
+    }
+    assert entry_too_big
+
+    let total_cap = ZipLimits { max_entry_bytes: 4096, max_total_bytes: 3000, max_entries: 16 }
+    let total_too_big = try {
+        let _ = ZipArchive.read_all(bomb.view_of(), total_cap)?
+        false
+    } catch {
+        DatapackError.ZipTooLarge(_) => true,
+        other => {
+            std.test.fail_msg("unexpected error: ${std.text.show(other)}")
+            false
+        },
+    }
+    assert total_too_big
+}
+
+test "pack mcmeta supports modern 26.4 and legacy formats" {
+    let modern_arr = parse_pack_mcmeta(
+        std.bytes.of_str(r#"{"pack":{"min_format":[107,0],"max_format":[109,2],"description":{"text":"Modern Pack"}}}"#).view_of(),
+    )?
+    assert modern_arr.min_format == PackFormat.new(107, 0)
+    assert modern_arr.max_format == PackFormat.new(109, 2)
+    assert modern_arr.description == "Modern Pack"
+
+    let modern_int = parse_pack_mcmeta(
+        std.bytes.of_str(r#"{"pack":{"min_format":101,"max_format":200,"description":"Wide"}}"#).view_of(),
+    )?
+    assert modern_int.min_format == PackFormat.from_major(101)
+    assert modern_int.max_format == PackFormat.from_major(200)
+
+    let leg_single = parse_pack_mcmeta(
+        std.bytes.of_str(r#"{"pack":{"pack_format":48,"description":"Legacy"}}"#).view_of(),
+    )?
+    assert leg_single.pack_format == .Some(48)
+    assert leg_single.min_format == PackFormat.from_major(48)
+    assert leg_single.max_format == PackFormat.from_major(48)
+
+    let leg_arr = parse_pack_mcmeta(
+        std.bytes.of_str(r#"{"pack":{"pack_format":48,"supported_formats":[45,61],"description":"Arr"}}"#).view_of(),
+    )?
+    assert leg_arr.min_format == PackFormat.from_major(45)
+    assert leg_arr.max_format == PackFormat.from_major(61)
+
+    let leg_obj = parse_pack_mcmeta(
+        std.bytes.of_str(r#"{"pack":{"pack_format":48,"supported_formats":{"min_inclusive":40,"max_inclusive":55},"description":"Obj"}}"#).view_of(),
+    )?
+    assert leg_obj.min_format == PackFormat.from_major(40)
+    assert leg_obj.max_format == PackFormat.from_major(55)
+
+    // Invalid: min > max.
+    let inverted = try {
+        let _ = parse_pack_mcmeta(
+            std.bytes.of_str(r#"{"pack":{"min_format":10,"max_format":5,"description":"bad"}}"#).view_of(),
+        )?
+        false
+    } catch {
+        DatapackError.InvalidMeta(_) => true,
+        other => {
+            std.test.fail_msg("unexpected error: ${std.text.show(other)}")
+            false
+        },
+    }
+    assert inverted
+}
+
+test "mcfunction comments continuations macros and non-recursive safety" {
+    let src = "# header comment\r\n   \r\nexecute \\\r\n  as @a \\\r\n  run say hi\r\n# mid comment\r\n$$say $$(greeting) $$(target)\r\n"
+    let f = parse_mcfunction("demo:greet", "pack_a", src)?
+    assert f.lines.len() == 2
+    assert f.lines[0].raw == "execute as @a run say hi"
+    assert !f.lines[0].is_macro
+    assert f.lines[1].is_macro
+    assert f.macro_params.len() == 2
+    assert f.macro_params[0] == "greeting"
+    assert f.macro_params[1] == "target"
+
+    // Non-recursive expansion: value of `greeting` contains `$(target)` literally.
+    let args: Map<str, str> = Map.new()
+    args.insert("greeting", r"$(target)")
+    args.insert("target", "world")
+    let out = expand_function(f, args)?
+    assert out.len() == 2
+    assert out[0] == "execute as @a run say hi"
+    assert out[1] == r"say $(target) world"
+
+    // Missing arg fails cleanly with MissingMacroArg.
+    let partial: Map<str, str> = Map.new()
+    partial.insert("greeting", "hi")
+    let missing_err = try {
+        let _ = expand_function(f, partial)?
+        false
+    } catch {
+        DatapackError.MissingMacroArg(_) => true,
+        other => {
+            std.test.fail_msg("unexpected error: ${std.text.show(other)}")
+            false
+        },
+    }
+    assert missing_err
+
+    // Invalid macro key rejected.
+    let bad_key = try {
+        let _ = parse_mcfunction("demo:bad", "pack_a", "$$say $$(bad-key)\n")?
+        false
+    } catch {
+        DatapackError.InvalidMacroKey(_) => true,
+        other => {
+            std.test.fail_msg("unexpected error: ${std.text.show(other)}")
+            false
+        },
+    }
+    assert bad_key
+}
+
+test "tags merge replace semantics nested refs cycle detection and optional refs" {
+    let base = mk_mem_pack("base", [
+        ("pack.mcmeta", r#"{"pack":{"min_format":1,"max_format":200,"description":"base"}}"#),
+        ("data/demo/tags/block/rocks.json", r#"{"values":["minecraft:stone","minecraft:granite"]}"#),
+        ("data/demo/tags/item/gems.json", r#"{"values":["minecraft:diamond","minecraft:emerald"]}"#),
+        ("data/demo/tags/block/all_rocks.json", r##"{"values":["#demo:rocks",{"id":"#demo:missing_opt","required":false},"minecraft:andesite"]}"##),
+        ("data/demo/tags/block/bad_req.json", r##"{"values":[{"id":"#demo:missing_req","required":true}]}"##),
+        ("data/demo/tags/block/cyc_a.json", r##"{"values":["#demo:cyc_b"]}"##),
+        ("data/demo/tags/block/cyc_b.json", r##"{"values":["#demo:cyc_a"]}"##),
+        ("data/minecraft/tags/function/load.json", r#"{"values":["demo:init"]}"#),
+        ("data/minecraft/tags/functions/tick.json", r#"{"values":["demo:step"]}"#),
+        ("data/demo/function/init.mcfunction", "say init\n"),
+        ("data/demo/functions/step.mcfunction", "say step\n"),
+    ])
+    let append_pack = mk_mem_pack("mid", [
+        ("pack.mcmeta", r#"{"pack":{"min_format":1,"max_format":200,"description":"mid"}}"#),
+        ("data/demo/tags/blocks/rocks.json", r#"{"replace":false,"values":["minecraft:granite","minecraft:diorite"]}"#),
+        ("data/demo/tags/item/gems.json", r#"{"replace":true,"values":["minecraft:amethyst_shard"]}"#),
+        ("data/minecraft/tags/function/load.json", r#"{"replace":false,"values":["demo:late_init"]}"#),
+        ("data/demo/function/late_init.mcfunction", "say late\n"),
+    ])
+    let cfg = LoadConfig.default()
+    cfg.enabled_order = ["base", "mid"]
+    let ov = DatapackOverlay.build_from_packs([append_pack, base], cfg)
+
+    let rocks = ov.resolve_tag(.Block, "demo:rocks")?
+    assert rocks == ["minecraft:stone", "minecraft:granite", "minecraft:diorite"]
+
+    let all_rocks = ov.resolve_tag(.Block, "#demo:all_rocks")?
+    assert all_rocks == ["minecraft:stone", "minecraft:granite", "minecraft:diorite", "minecraft:andesite"]
+
+    let gems = ov.resolve_tag(.Item, "demo:gems")?
+    assert gems == ["minecraft:amethyst_shard"]
+
+    assert ov.load_functions() == ["demo:init", "demo:late_init"]
+    assert ov.tick_functions() == ["demo:step"]
+
+    let missing_req = try {
+        let _ = ov.resolve_tag(.Block, "demo:bad_req")?
+        false
+    } catch {
+        DatapackError.NotFound(_) => true,
+        other => {
+            std.test.fail_msg("unexpected error: ${std.text.show(other)}")
+            false
+        },
+    }
+    assert missing_req
+
+    let cyc_err = try {
+        let _ = ov.resolve_tag(.Block, "demo:cyc_a")?
+        false
+    } catch {
+        DatapackError.TagCycle(_) => true,
+        other => {
+            std.test.fail_msg("unexpected error: ${std.text.show(other)}")
+            false
+        },
+    }
+    assert cyc_err
+}
+
+test "recipes loot tables predicates advancements override and malformed json skips" {
+    let p1 = mk_mem_pack("p1", [
+        ("pack.mcmeta", r#"{"pack":{"min_format":1,"max_format":200,"description":"p1"}}"#),
+        ("data/custom/recipe/gem.json", r#"{"type":"minecraft:crafting_shapeless","group":"gems","result":{"id":"minecraft:diamond","count":1}}"#),
+        ("data/custom/loot_tables/chests/box.json", r#"{"type":"minecraft:chest","random_sequence":"custom:seq1","pools":[{"rolls":1},{"rolls":2}]}"#),
+        ("data/custom/predicate/rain.json", r#"{"condition":"minecraft:weather_check","raining":true}"#),
+        ("data/custom/advancement/first.json", r#"{"parent":"minecraft:story/root","criteria":{"a":{"trigger":"minecraft:impossible"},"b":{"trigger":"minecraft:tick"}},"rewards":{"function":"custom:reward"}}"#),
+        ("data/custom/recipe/broken.json", "{not json"),
+        ("data/custom/loot_table/broken.json", r#"{"pools":"nope"}"#),
+    ])
+    let p2 = mk_mem_pack("p2", [
+        ("pack.mcmeta", r#"{"pack":{"min_format":1,"max_format":200,"description":"p2"}}"#),
+        ("data/custom/recipes/gem.json", r#"{"type":"minecraft:smelting","result":{"id":"minecraft:emerald","count":3}}"#),
+    ])
+    let cfg = LoadConfig.default()
+    cfg.enabled_order = ["p1", "p2"]
+    let ov = DatapackOverlay.build_from_packs([p1, p2], cfg)
+
+    let .Some(rec) = ov.get_recipe("custom:gem") else { std.test.fail_msg("missing recipe"); return }
+    assert rec.pack_name == "p2"
+    assert rec.recipe_type == "minecraft:smelting"
+    assert rec.result_id == "minecraft:emerald"
+    assert rec.result_count == 3
+
+    let .Some(lt) = ov.get_loot_table("custom:chests/box") else { std.test.fail_msg("missing loot table"); return }
+    assert lt.loot_type == "minecraft:chest"
+    assert lt.pool_count == 2
+    assert lt.random_sequence == "custom:seq1"
+
+    let .Some(pred) = ov.get_predicate("custom:rain") else { std.test.fail_msg("missing predicate"); return }
+    assert pred.condition == "minecraft:weather_check"
+
+    let .Some(adv) = ov.get_advancement("custom:first") else { std.test.fail_msg("missing advancement"); return }
+    assert adv.parent == .Some("minecraft:story/root")
+    assert adv.criteria == ["a", "b"]
+    assert adv.reward_function == .Some("custom:reward")
+
+    assert ov.get_recipe("custom:broken").is_none()
+    assert ov.get_loot_table("custom:broken").is_none()
+    assert ov.diagnostics().len() == 2
+
+    let summary = ov.summary_json()
+    let c = std.json.Cursor.new(std.bytes.of_str(summary).view_of())
+    let counts = c.field("counts")?
+    assert counts.u64_or("recipes", 0)? == 1
+    assert counts.u64_or("diagnostics", 0)? == 2
+}
+
+test "load_dir scans directory and zip packs respects priority disable and reload" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.new_in("/tmp", "xb-dp-")?
+        defer tmp.close_quiet()
+        let dp_dir = tmp.join("datapacks")?
+        std.sys.Fs.create_dir(dp_dir)?
+
+        // Directory pack: alpha
+        let alpha_dir = std.path.join(dp_dir, "alpha")
+        std.sys.Fs.create_dir(alpha_dir)?
+        write_pack_file(alpha_dir, "pack.mcmeta", r#"{"pack":{"min_format":1,"max_format":200,"description":"alpha"}}"#)?
+        write_pack_file(alpha_dir, "data/ns/function/msg.mcfunction", "say from alpha\n")?
+        write_pack_file(alpha_dir, "data/ns/tags/entity_type/boss.json", r#"{"values":["minecraft:wither"]}"#)?
+
+        // Zip pack: beta.zip (overrides ns:msg)
+        let beta_bytes = build_zip([
+            zip_text_input("pack.mcmeta", r#"{"pack":{"min_format":100,"max_format":120,"description":"beta"}}"#, true),
+            zip_text_input("data/ns/function/msg.mcfunction", "$$say from $$(who)\n", true),
+            zip_text_input("data/minecraft/tags/function/load.json", r#"{"values":["ns:msg"]}"#, false),
+        ])
+        std.sys.Fs.write(std.path.join(dp_dir, "beta.zip"), beta_bytes)?
+
+        // Incompatible directory pack: old_pack
+        let old_dir = std.path.join(dp_dir, "old_pack")
+        std.sys.Fs.create_dir(old_dir)?
+        write_pack_file(old_dir, "pack.mcmeta", r#"{"pack":{"pack_format":15,"description":"too old"}}"#)?
+        write_pack_file(old_dir, "data/ns/function/old.mcfunction", "say old\n")?
+
+        // Corrupt zip pack (log-and-skip)
+        std.sys.Fs.write(std.path.join(dp_dir, "corrupt.zip"), std.bytes.of_str("not a zip archive"))?
+
+        let cfg = LoadConfig.default()
+        cfg.min_supported_format = 100
+        cfg.max_supported_format = 120
+        cfg.enabled_order = ["alpha", "beta.zip"]
+
+        let ov = DatapackOverlay.load_dir(dp_dir, cfg)
+        let args: Map<str, str> = Map.new()
+        args.insert("who", "beta_zip")
+        assert ov.expand_function_by_id("ns:msg", args)? == ["say from beta_zip"]
+        assert ov.get_function("ns:old").is_none()
+        assert ov.resolve_tag(.EntityType, "ns:boss")? == ["minecraft:wither"]
+        assert ov.enabled_packs().len() == 2
+        assert ov.diagnostics().len() >= 2
+
+        // Reload with beta.zip disabled via `file/` alias -> alpha wins back!
+        let cfg2 = LoadConfig.default()
+        cfg2.min_supported_format = 100
+        cfg2.max_supported_format = 120
+        cfg2.disabled = ["file/beta.zip"]
+        let ov2 = DatapackOverlay.reload(dp_dir, cfg2)
+        assert ov2.disabled_packs().len() == 1
+        assert ov2.expand_function_by_id("ns:msg", Map.new())? == ["say from alpha"]
+    }
+}
+
+test "fuzz zip reader never traps on arbitrary bytes" (seed: u64) {
+    let st = seed ^ 0x9E3779B97F4A7C15
+    if st == 0 {
+        st = 1
+    }
+    let lim = ZipLimits { max_entry_bytes: 4096, max_total_bytes: 8192, max_entries: 32 }
+    let handled: u64 = 0
+    for trial in 0..24 {
+        let len = rng_next(mut st) % 160
+        let buf = Vec.with_capacity<u8>(len)
+        for _ in 0..len {
+            buf.push((rng_next(mut st) & 0xFF).to_u8())
+        }
+        // Also mutate a real tiny archive on even trials.
+        if (trial & 1) == 0 {
+            let base = build_zip([zip_text_input("a.txt", "hello", true)])
+            if !base.is_empty() {
+                let idx = rng_next(mut st) % base.len()
+                base[idx] = (rng_next(mut st) & 0xFF).to_u8()
+            }
+            let r0 = try {
+                let _ = ZipArchive.read_all(base.view_of(), lim)?
+                true
+            } catch {
+                DatapackError.ZipFormat(_) => true,
+                DatapackError.ZipSecurity(_) => true,
+                DatapackError.ZipCrc(_) => true,
+                DatapackError.ZipInflate(_) => true,
+                DatapackError.ZipTooLarge(_) => true,
+                other => {
+                    std.test.fail_msg("unexpected zip error: ${std.text.show(other)}")
+                    false
+                },
+            }
+            assert r0
+        }
+        let r1 = try {
+            let _ = ZipArchive.read_all(buf.view_of(), lim)?
+            true
+        } catch {
+            DatapackError.ZipFormat(_) => true,
+            DatapackError.ZipSecurity(_) => true,
+            DatapackError.ZipCrc(_) => true,
+            DatapackError.ZipInflate(_) => true,
+            DatapackError.ZipTooLarge(_) => true,
+            other => {
+                std.test.fail_msg("unexpected zip error: ${std.text.show(other)}")
+                false
+            },
+        }
+        if r1 {
+            handled += 1
+        }
+    }
+    assert handled == 24
+}
+
+test "fuzz mcfunction parser and macro expansion never trap" (seed: u64) {
+    let st = seed ^ 0xBF58476D1CE4E5B9
+    if st == 0 {
+        st = 7
+    }
+    let alphabet = "abcxyz012_#$()\\ \r\n\t-!"
+    let handled: u64 = 0
+    for _ in 0..32 {
+        let n = rng_next(mut st) % 96
+        let s = str.with_capacity(n)
+        for _ in 0..n {
+            let idx = rng_next(mut st) % alphabet.len()
+            s.push(alphabet[idx..(idx + 1)])
+        }
+        let parsed: Option<McFunction> = try { .Some(parse_mcfunction("fuzz:fn", "fuzz", s)?) } catch {
+            DatapackError.InvalidMacroKey(_) => .None,
+            other => {
+                std.test.fail_msg("unexpected parse error: ${std.text.show(other)}")
+                .None
+            },
+        }
+        if parsed is .Some(f) {
+            let args: Map<str, str> = Map.new()
+            args.insert("a", r"$(b)")
+            args.insert("x", "1")
+            let ok = try {
+                let _ = expand_function(f, args)?
+                true
+            } catch {
+                DatapackError.MissingMacroArg(_) => true,
+                DatapackError.InvalidMacroKey(_) => true,
+                other => {
+                    std.test.fail_msg("unexpected expand error: ${std.text.show(other)}")
+                    false
+                },
+            }
+            assert ok
+        }
+        handled += 1
+    }
+    assert handled == 32
+}

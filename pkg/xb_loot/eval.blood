@@ -1,0 +1,925 @@
+/// Deterministic vanilla-order loot table evaluator for `xb_loot`.
+/// Pure package (`caps: []`). All RNG draws happen in vanilla order.
+namespace xb_loot
+
+// ---------------------------------------------------------------------------
+// Item ID resolution (with deterministic fallback when `ItemRegistry` is absent)
+// ---------------------------------------------------------------------------
+
+/// FNV-1a 32-bit hash folded to a strictly non-zero `u32` so fallback IDs are never empty (`0`).
+@overflow(wrap)
+pub fn fallback_item_id(name: str) -> u32 {
+    let norm = normalize_id(name)
+    let h: u32 = 2166136261u32
+    for i in 0..norm.len() {
+        h = (h ^ norm.byte(i).to_u32()) * 16777619u32
+    }
+    let masked = h & 0x7FFFFFFEu32
+    masked + 1u32
+}
+
+priv fn resolve_item(name: str, items: Option<view xb_data.ItemRegistry>) -> (u32, u8) {
+    if items is .Some(reg) {
+        if reg.by_name(name) is .Some(rec) {
+            if rec.id == 0u32 {
+                return (0u32, 0u8)
+            }
+            let cap = if rec.max_stack_size == 0u8 { 64u8 } else { rec.max_stack_size }
+            return (rec.id, cap)
+        }
+        return (0u32, 0u8)
+    }
+    let norm = normalize_id(name)
+    if norm == "minecraft:air" || norm.is_empty() {
+        return (0u32, 0u8)
+    }
+    (fallback_item_id(norm), 64u8)
+}
+
+/// Maps a known vanilla potion ID string to its compact `u8` id used by `xb_menu.ItemStack`.
+pub fn potion_name_to_id(name: str) -> u8 {
+    let norm = normalize_id(name)
+    match norm {
+        "minecraft:water" => 1u8,
+        "minecraft:mundane" => 2u8,
+        "minecraft:thick" => 3u8,
+        "minecraft:awkward" => 4u8,
+        "minecraft:night_vision" => 5u8,
+        "minecraft:long_night_vision" => 6u8,
+        "minecraft:invisibility" => 7u8,
+        "minecraft:long_invisibility" => 8u8,
+        "minecraft:leaping" => 9u8,
+        "minecraft:long_leaping" => 10u8,
+        "minecraft:strong_leaping" => 11u8,
+        "minecraft:fire_resistance" => 12u8,
+        "minecraft:long_fire_resistance" => 13u8,
+        "minecraft:swiftness" => 14u8,
+        "minecraft:long_swiftness" => 15u8,
+        "minecraft:strong_swiftness" => 16u8,
+        "minecraft:slowness" => 17u8,
+        "minecraft:long_slowness" => 18u8,
+        "minecraft:strong_slowness" => 19u8,
+        "minecraft:healing" => 20u8,
+        "minecraft:strong_healing" => 21u8,
+        "minecraft:harming" => 22u8,
+        "minecraft:strong_harming" => 23u8,
+        "minecraft:poison" => 24u8,
+        "minecraft:long_poison" => 25u8,
+        "minecraft:strong_poison" => 26u8,
+        "minecraft:regeneration" => 27u8,
+        "minecraft:long_regeneration" => 28u8,
+        "minecraft:strong_regeneration" => 29u8,
+        "minecraft:strength" => 30u8,
+        "minecraft:long_strength" => 31u8,
+        "minecraft:strong_strength" => 32u8,
+        "minecraft:weakness" => 33u8,
+        "minecraft:long_weakness" => 34u8,
+        "minecraft:luck" => 35u8,
+        "minecraft:slow_falling" => 36u8,
+        "minecraft:long_slow_falling" => 37u8,
+        "minecraft:water_breathing" => 38u8,
+        "minecraft:long_water_breathing" => 39u8,
+        "minecraft:turtle_master" => 40u8,
+        _ => 0u8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Condition Evaluation
+// ---------------------------------------------------------------------------
+
+priv fn has_block_prop(ctx: LootContext, prop: str, value: str) -> bool {
+    if prop.is_empty() {
+        return true
+    }
+    for i in 0..ctx.block_props.len() {
+        let (k, v) = ctx.block_props[i]
+        if k == prop {
+            return v == value
+        }
+    }
+    false
+}
+
+priv fn match_tool_tag(tag: str, tool_name: str) -> bool {
+    let norm_tag = normalize_id(if tag.starts_with("#") { tag[1..tag.len()].clone() } else { tag.clone() })
+    let norm_tool = normalize_id(tool_name)
+    if norm_tag == "minecraft:cluster_max_harvestables" || norm_tag == "minecraft:pickaxes" {
+        return norm_tool.ends_with("_pickaxe")
+    }
+    if norm_tag == "minecraft:axes" {
+        return norm_tool.ends_with("_axe")
+    }
+    if norm_tag == "minecraft:shovels" {
+        return norm_tool.ends_with("_shovel")
+    }
+    if norm_tag == "minecraft:hoes" {
+        return norm_tool.ends_with("_hoe")
+    }
+    if norm_tag == "minecraft:swords" {
+        return norm_tool.ends_with("_sword")
+    }
+    false
+}
+
+/// Returns vanilla MC 26.4 maximum durability for known tools and armor (`0` if non-damageable/unknown).
+pub fn default_item_max_damage(name: str) -> u16 {
+    let norm = normalize_id(name)
+    match norm {
+        "minecraft:wooden_sword" | "minecraft:wooden_pickaxe" | "minecraft:wooden_axe"
+            | "minecraft:wooden_shovel" | "minecraft:wooden_hoe" => 59u16,
+        "minecraft:stone_sword" | "minecraft:stone_pickaxe" | "minecraft:stone_axe"
+            | "minecraft:stone_shovel" | "minecraft:stone_hoe" => 131u16,
+        "minecraft:iron_sword" | "minecraft:iron_pickaxe" | "minecraft:iron_axe"
+            | "minecraft:iron_shovel" | "minecraft:iron_hoe" => 250u16,
+        "minecraft:golden_sword" | "minecraft:golden_pickaxe" | "minecraft:golden_axe"
+            | "minecraft:golden_shovel" | "minecraft:golden_hoe" => 32u16,
+        "minecraft:diamond_sword" | "minecraft:diamond_pickaxe" | "minecraft:diamond_axe"
+            | "minecraft:diamond_shovel" | "minecraft:diamond_hoe" => 1561u16,
+        "minecraft:netherite_sword" | "minecraft:netherite_pickaxe" | "minecraft:netherite_axe"
+            | "minecraft:netherite_shovel" | "minecraft:netherite_hoe" => 2031u16,
+        "minecraft:leather_helmet" => 55u16,
+        "minecraft:leather_chestplate" => 80u16,
+        "minecraft:leather_leggings" => 75u16,
+        "minecraft:leather_boots" => 65u16,
+        "minecraft:chainmail_helmet" | "minecraft:iron_helmet" => 165u16,
+        "minecraft:chainmail_chestplate" | "minecraft:iron_chestplate" => 240u16,
+        "minecraft:chainmail_leggings" | "minecraft:iron_leggings" => 225u16,
+        "minecraft:chainmail_boots" | "minecraft:iron_boots" => 195u16,
+        "minecraft:golden_helmet" => 77u16,
+        "minecraft:golden_chestplate" => 112u16,
+        "minecraft:golden_leggings" => 105u16,
+        "minecraft:golden_boots" => 91u16,
+        "minecraft:diamond_helmet" => 363u16,
+        "minecraft:diamond_chestplate" => 528u16,
+        "minecraft:diamond_leggings" => 495u16,
+        "minecraft:diamond_boots" => 429u16,
+        "minecraft:netherite_helmet" => 407u16,
+        "minecraft:netherite_chestplate" => 592u16,
+        "minecraft:netherite_leggings" => 555u16,
+        "minecraft:netherite_boots" => 481u16,
+        "minecraft:turtle_helmet" => 275u16,
+        "minecraft:wolf_armor" => 64u16,
+        "minecraft:bow" => 384u16,
+        "minecraft:crossbow" => 465u16,
+        "minecraft:fishing_rod" | "minecraft:flint_and_steel" | "minecraft:brush" => 64u16,
+        "minecraft:shears" => 238u16,
+        "minecraft:shield" => 336u16,
+        "minecraft:trident" => 250u16,
+        "minecraft:elytra" => 432u16,
+        "minecraft:carrot_on_a_stick" => 25u16,
+        "minecraft:warped_fungus_on_a_stick" => 100u16,
+        "minecraft:mace" => 500u16,
+        _ => 0u16,
+    }
+}
+
+pub fn eval_condition(
+    cond: view LootCondition,
+    ctx: LootContext,
+    mut rng: xb_rng.RandomSource,
+) -> bool {
+    match cond {
+        .SurvivesExplosion => {
+            if ctx.explosion_radius <= 0.0f32 {
+                true
+            } else {
+                rng.next_float() <= (1.0f32 / ctx.explosion_radius)
+            }
+        },
+        .KilledByPlayer => ctx.killed_by_player,
+        .RandomChance(chance) => rng.next_float() < chance,
+        .RandomChanceWithEnchantedBonus { unenchanted, per_level } => {
+            let lvl = ctx.looting_level.to_i32()
+            let chance = if lvl == 0 {
+                unenchanted
+            } else {
+                unenchanted + lvl.to_f32() * per_level
+            }
+            rng.next_float() < chance
+        },
+        .MatchTool { item_name, silk_touch } => {
+            if silk_touch && !ctx.silk_touch {
+                return false
+            }
+            if item_name is .Some(want) {
+                if !want.is_empty() {
+                    if ctx.tool_name.is_empty() {
+                        return false
+                    }
+                    if want.starts_with("#") {
+                        return match_tool_tag(want, ctx.tool_name)
+                    }
+                    return normalize_id(ctx.tool_name) == normalize_id(want)
+                }
+            }
+            true
+        },
+        .BlockStateProperty { block: _, prop, value } => has_block_prop(ctx, prop, value),
+        .Inverted(terms) => !eval_all_conditions(terms.view_of(), ctx, mut rng),
+        .AnyOf(terms) => {
+            for i in 0..terms.len() {
+                if eval_condition(terms[i], ctx, mut rng) {
+                    return true
+                }
+            }
+            false
+        },
+        .AllOf(terms) => eval_all_conditions(terms.view_of(), ctx, mut rng),
+        .AlwaysTrue => true,
+        .TableBonus { chances } => {
+            if chances.is_empty() {
+                return false
+            }
+            let idx = ctx.fortune_level.to_u64()
+            let max_idx = chances.len() - 1
+            let pick = if idx > max_idx { max_idx } else { idx }
+            rng.next_float() < chances[pick]
+        },
+        .OnFire => ctx.on_fire,
+        .ShearTool => {
+            if ctx.tool_name.is_empty() {
+                return false
+            }
+            let norm = normalize_id(ctx.tool_name)
+            norm == "minecraft:shears"
+        },
+        .Unsupported => false,
+    }
+}
+
+pub fn eval_all_conditions(
+    conds: [LootCondition],
+    ctx: LootContext,
+    mut rng: xb_rng.RandomSource,
+) -> bool {
+    for i in 0..conds.len() {
+        if !eval_condition(conds[i], ctx, mut rng) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Function Evaluation (operating on a mutable draft item)
+// ---------------------------------------------------------------------------
+
+priv struct DraftDrop {
+    name: str,
+    item_id: u32,
+    count: i32,
+    damage_frac: f32,
+    has_damage: bool,
+    enchants: Vec<xb_menu.EnchantEntry>,
+    potion_id: u8,
+    components: xb_nbt.NbtCompound,
+}
+
+priv fn draft_add_enchant(mut drop: DraftDrop, name: str, level: i32) {
+    if level <= 0 {
+        return
+    }
+    let lv: u8 = if level > 255 { 255u8 } else { level.to_u8() }
+    let found: i64 = -1i64
+    for i in 0..drop.enchants.len() {
+        if drop.enchants.get_view(i) is .Some(e) {
+            if e.name == name {
+                found = i.to_i64()
+            }
+        }
+    }
+    if found >= 0i64 {
+        let idx = found.to_u64()
+        if drop.enchants[idx].level < lv {
+            drop.enchants[idx].level = lv
+        }
+    } else {
+        drop.enchants.push(xb_menu.EnchantEntry { name: name.clone(), level: lv })
+    }
+}
+
+priv fn draft_transmute_book(mut drop: DraftDrop, reg: xb_menu.EnchantmentRegistry) {
+    drop.name = "minecraft:enchanted_book"
+    if reg.item_id("minecraft:enchanted_book") is .Some(eb) {
+        drop.item_id = eb
+    }
+    drop.count = 1
+    drop.damage_frac = 1.0f32
+    drop.has_damage = false
+    drop.potion_id = 0u8
+    drop.enchants.clear()
+    drop.components = xb_nbt.NbtCompound.new()
+}
+
+priv fn loot_option_candidates(reg: xb_menu.EnchantmentRegistry, options: view EnchantOptions) -> Vec<i32> {
+    let no_names: Vec<str> = []
+    match options {
+        .All => reg.option_candidates(.None, no_names.view_of()),
+        .Tag(tag) => reg.option_candidates(.Some(tag.clone()), no_names.view_of()),
+        .Names(names) => reg.option_candidates(.None, names.view_of()),
+    }
+}
+
+priv fn loot_be_container_component(be: xb_nbt.NbtCompound) -> xb_nbt.NbtList {
+    let out = xb_nbt.NbtList.new()
+    if be.get_list("Items") is .Some(items) {
+        for i in 0..items.len() {
+            if items.get_compound(i) is .Some(ic) {
+                let item = xb_nbt.NbtCompound.new()
+                if ic.get_cloned("id") is .Some(id_tag) {
+                    item.insert("id", move id_tag)
+                }
+                let cnt = ic.get_int("count") ?? 1i32
+                item.put_int("count", cnt)
+                if ic.get_compound("components") is .Some(cs) {
+                    item.put_compound("components", move cs)
+                }
+                let slot: i32 = match ic.get_int("Slot") {
+                    .Some(v) => v,
+                    .None => match ic.get_byte("Slot") {
+                        .Some(v) => v.to_i32(),
+                        .None => ic.get_int("slot") ?? 0i32,
+                    },
+                }
+                let entry = xb_nbt.NbtCompound.new()
+                entry.put_int("slot", slot)
+                entry.put_compound("item", move item)
+                out.push(xb_nbt.NbtTag.Compound(move entry))
+            }
+        }
+    }
+    out
+}
+
+priv fn apply_copy_components(
+    mut drop: DraftDrop,
+    ctx: LootContext,
+    include: [str],
+) {
+    let .Some(be) = ctx.block_entity else { return }
+    for i in 0..include.len() {
+        let key = include[i]
+        if key == "minecraft:custom_name" {
+            if be.get_cloned("CustomName") is .Some(tag) {
+                drop.components.insert("minecraft:custom_name", move tag)
+            }
+        } else if key == "minecraft:lock" {
+            if be.get_cloned("lock") is .Some(tag) {
+                drop.components.insert("minecraft:lock", move tag)
+            } else if be.get_cloned("Lock") is .Some(tag) {
+                drop.components.insert("minecraft:lock", move tag)
+            }
+        } else if key == "minecraft:container" {
+            let cont = loot_be_container_component(be)
+            if cont.len() > 0u64 {
+                drop.components.insert("minecraft:container", xb_nbt.NbtTag.List(move cont))
+            }
+        } else if key == "minecraft:container_loot" {
+            if be.get_str("LootTable") is .Some(lt) {
+                let cl = xb_nbt.NbtCompound.new()
+                cl.put_str("loot_table", lt.clone())
+                let seed = match be.get_long("LootTableSeed") {
+                    .Some(s) => s,
+                    .None => 0i64,
+                }
+                cl.put_long("seed", seed)
+                drop.components.insert("minecraft:container_loot", xb_nbt.NbtTag.Compound(move cl))
+            }
+        } else if key == "minecraft:pot_decorations" {
+            if be.get_cloned("sherds") is .Some(tag) {
+                drop.components.insert("minecraft:pot_decorations", move tag)
+            }
+        } else if key == "minecraft:banner_patterns" {
+            if be.get_cloned("Patterns") is .Some(tag) {
+                drop.components.insert("minecraft:banner_patterns", move tag)
+            } else if be.get_cloned("patterns") is .Some(tag) {
+                drop.components.insert("minecraft:banner_patterns", move tag)
+            }
+        } else if key == "minecraft:bees" {
+            if be.get_cloned("Bees") is .Some(tag) {
+                drop.components.insert("minecraft:bees", move tag)
+            } else if be.get_cloned("bees") is .Some(tag) {
+                drop.components.insert("minecraft:bees", move tag)
+            }
+        }
+    }
+}
+
+priv fn apply_function(
+    func: view LootFunction,
+    mut drop: DraftDrop,
+    reg: LootTableRegistry,
+    ctx: LootContext,
+    mut rng: xb_rng.RandomSource,
+    force_smelt: bool,
+) {
+    match func {
+        .SetCount { count, add } => {
+            let delta = count.get_int(mut rng)
+            let next = if add { drop.count + delta } else { delta }
+            drop.count = clamp_count(next)
+        },
+        .ApplyBonusOreDrops => {
+            let lvl = ctx.fortune_level.to_i32()
+            if lvl > 0 && drop.count > 0 {
+                let raw = rng.next_int_bounded(lvl + 2) - 1
+                let bonus = if raw < 0 { 0 } else { raw }
+                let mult = bonus.to_i64() + 1
+                let next = drop.count.to_i64() * mult
+                drop.count = if next > MAX_FUNCTION_COUNT.to_i64() { MAX_FUNCTION_COUNT } else { next.to_i32() }
+            }
+        },
+        .ApplyBonusUniform { bonus_multiplier } => {
+            let lvl = ctx.fortune_level.to_i32()
+            if lvl > 0 && bonus_multiplier > 0 && drop.count > 0 {
+                let bound = bonus_multiplier.to_i64() * lvl.to_i64() + 1
+                let safe_bound = if bound > 2147483647 { 2147483647 } else { bound.to_i32() }
+                let bonus = rng.next_int_bounded(safe_bound)
+                drop.count = clamp_count(drop.count + bonus)
+            }
+        },
+        .ApplyBonusBinomial { extra, p } => {
+            let lvl = ctx.fortune_level.to_i32()
+            let total = lvl + extra
+            if total > 0 && drop.count > 0 {
+                let steps = if total > MAX_BINOMIAL_N { MAX_BINOMIAL_N } else { total }
+                let add: i32 = 0
+                for _ in 0..steps {
+                    if rng.next_float() < p {
+                        add += 1
+                    }
+                }
+                drop.count = clamp_count(drop.count + add)
+            }
+        },
+        .EnchantedCountIncrease { count, limit } => {
+            let lvl = ctx.looting_level.to_i32()
+            if lvl > 0 && drop.count > 0 {
+                let add_f = count.get_float(mut rng) * lvl.to_f32()
+                let next = drop.count + round_i32(add_f)
+                let capped = if limit > 0 && next > limit { limit } else { next }
+                drop.count = clamp_count(capped)
+            }
+        },
+        .FurnaceSmelt => {
+            if (force_smelt || ctx.on_fire) && drop.count > 0 {
+                if reg.smelt_result(drop.name) is .Some(smelted) {
+                    drop.name = smelted
+                }
+            }
+        },
+        .ExplosionDecay => {
+            if ctx.explosion_radius > 0.0f32 && drop.count > 0 {
+                let prob = 1.0f32 / ctx.explosion_radius
+                let kept: i32 = 0
+                let n = if drop.count > MAX_FUNCTION_COUNT { MAX_FUNCTION_COUNT } else { drop.count }
+                for _ in 0..n {
+                    if rng.next_float() <= prob {
+                        kept += 1
+                    }
+                }
+                drop.count = kept
+            }
+        },
+        .SetDamage { min, max } => {
+            let lo = clamp_f32(min, 0.0f32, 1.0f32)
+            let hi = clamp_f32(max, lo, 1.0f32)
+            let frac = if hi <= lo { lo } else { rng.next_float() * (hi - lo) + lo }
+            drop.damage_frac = frac
+            drop.has_damage = true
+        },
+        .EnchantWithLevels { levels, options, include_additional_cost } => {
+            let cost = levels.get_int(mut rng)
+            let ench = reg.enchantments
+            let is_book = drop.name == "minecraft:book"
+            let candidates = loot_option_candidates(ench, options)
+            let ench_val0 = ench.enchantability_of(drop.item_id)
+            let ench_val = if is_book && ench_val0 < 0 { 1 } else { ench_val0 }
+            let picks = xb_menu.select_enchantment(
+                ench,
+                mut rng,
+                ench_val,
+                drop.item_id,
+                is_book,
+                cost,
+                candidates.view_of(),
+            )
+            if is_book {
+                draft_transmute_book(mut drop, ench)
+            }
+            for i in 0..picks.len() {
+                let p = picks[i]
+                if ench.name_of(p.id) is .Some(en) {
+                    draft_add_enchant(mut drop, en, p.level)
+                }
+            }
+            if include_additional_cost && ctx.additional_cost_component_allowed && cost > 0 {
+                drop.components.put_int("minecraft:additional_trade_cost", cost)
+            }
+        },
+        .EnchantRandomly { options, only_compatible, include_additional_cost } => {
+            let ench = reg.enchantments
+            let is_book = drop.name == "minecraft:book"
+            let raw_candidates = loot_option_candidates(ench, options)
+            let candidates: Vec<i32> = []
+            if !is_book && only_compatible {
+                for i in 0..raw_candidates.len() {
+                    let cid = raw_candidates[i]
+                    if ench.def_supported_item(cid, drop.item_id) {
+                        candidates.push(cid)
+                    }
+                }
+            } else {
+                for i in 0..raw_candidates.len() {
+                    candidates.push(raw_candidates[i])
+                }
+            }
+            if !candidates.is_empty() {
+                let pick_i = rng.next_int_bounded(candidates.len().to_i32())
+                let pi = if pick_i < 0 { 0u64 } else { pick_i.to_u64() }
+                if candidates.get_view(pi) is .Some(picked) {
+                    let cid = picked
+                    let max_level = 1
+                    if ench.def_at(cid) is .Some(d) {
+                        max_level = if d.max_level < 1 { 1 } else { d.max_level }
+                    }
+                    let level = if max_level == 1 { 1 } else { 1 + rng.next_int_bounded(max_level) }
+                    if is_book {
+                        draft_transmute_book(mut drop, ench)
+                    }
+                    if ench.name_of(cid) is .Some(en) {
+                        draft_add_enchant(mut drop, en, level)
+                    }
+                    if include_additional_cost && ctx.additional_cost_component_allowed {
+                        let extra = 2 + rng.next_int_bounded(5 + level * 10) + 3 * level
+                        drop.components.put_int("minecraft:additional_trade_cost", extra)
+                    }
+                }
+            }
+        },
+        .SetPotion { potion_id } => {
+            drop.potion_id = potion_id
+        },
+        .LimitCount { min, max } => {
+            let cur = drop.count
+            let after_min = if cur < min { min } else { cur }
+            let after_max = if max >= 0 && after_min > max { max } else { after_min }
+            drop.count = clamp_count(after_max)
+        },
+        .CopyComponents { include } => {
+            apply_copy_components(mut drop, ctx, include.view_of())
+        },
+        .Conditional { conditions, inner } => {
+            if eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+                apply_functions_inner(inner.view_of(), mut drop, reg, ctx, mut rng, true)
+            }
+        },
+    }
+}
+
+priv fn apply_functions_inner(
+    funcs: [LootFunction],
+    mut drop: DraftDrop,
+    reg: LootTableRegistry,
+    ctx: LootContext,
+    mut rng: xb_rng.RandomSource,
+    force_smelt: bool,
+) {
+    for i in 0..funcs.len() {
+        apply_function(funcs[i], mut drop, reg, ctx, mut rng, force_smelt)
+    }
+}
+
+priv fn apply_functions(
+    funcs: [LootFunction],
+    mut drop: DraftDrop,
+    reg: LootTableRegistry,
+    ctx: LootContext,
+    mut rng: xb_rng.RandomSource,
+) {
+    apply_functions_inner(funcs, mut drop, reg, ctx, mut rng, false)
+}
+
+priv fn clamp_count(v: i32) -> i32 {
+    if v <= 0 {
+        return 0
+    }
+    if v > MAX_FUNCTION_COUNT {
+        return MAX_FUNCTION_COUNT
+    }
+    v
+}
+
+priv fn emit_draft(
+    move drop: DraftDrop,
+    items: Option<view xb_data.ItemRegistry>,
+    mut out: Vec<xb_menu.ItemStack>,
+) {
+    if drop.count <= 0 {
+        return
+    }
+    let (item_id, max_stack) = resolve_item(drop.name, items)
+    if item_id == 0u32 {
+        return
+    }
+    let cap = if max_stack == 0u8 { 1u8 } else { max_stack }
+    let remaining = drop.count
+    while remaining > 0 {
+        let take = if remaining > cap.to_i32() { cap.to_i32() } else { remaining }
+        let stack = xb_menu.ItemStack.new(item_id, take.to_u8(), cap)
+        if xb_menu.is_empty(stack) {
+            return
+        }
+        if drop.potion_id != 0u8 {
+            stack.potion_id = drop.potion_id
+        }
+        if drop.has_damage {
+            let max_d: u16 = if stack.max_damage > 0u16 {
+                stack.max_damage
+            } else {
+                let known = default_item_max_damage(drop.name)
+                if known > 0u16 { known } else { 100u16 }
+            }
+            stack.max_damage = max_d
+            let dmg_f = (1.0f32 - clamp_f32(drop.damage_frac, 0.0f32, 1.0f32)) * max_d.to_f32()
+            let dmg_i = floor_i32(dmg_f)
+            let max_allowed = if max_d > 0u16 { max_d.to_i32() - 1 } else { 0 }
+            let clamped = if dmg_i < 0 { 0 } else if dmg_i > max_allowed { max_allowed } else { dmg_i }
+            stack.damage = clamped.to_u16()
+        }
+        for i in 0..drop.enchants.len() {
+            if drop.enchants.get_view(i) is .Some(e) {
+                xb_menu.set_enchant_named(mut stack, e.name, e.level)
+            }
+        }
+        if drop.components.len() > 0u64 {
+            stack.components = xb_nbt.clone_compound(drop.components)
+        }
+        out.push(move stack)
+        remaining -= take
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry Expansion & Weighted Selection
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum ExpandedLeaf {
+    Item(view LootEntry)
+    Empty(i32, i32)
+    TableRef(view LootEntry)
+}
+
+priv fn effective_weight(base_weight: i32, quality: i32, luck: f32) -> i32 {
+    let raw = floor_i32(base_weight.to_f32() + quality.to_f32() * luck)
+    if raw < 0 { 0 } else { raw }
+}
+
+priv fn leaf_weight(leaf: ExpandedLeaf, luck: f32) -> i32 {
+    match leaf {
+        .Item(e) => match e {
+            .Item { weight, quality, .. } => effective_weight(weight, quality, luck),
+            _ => 0,
+        },
+        .Empty(weight, quality) => effective_weight(weight, quality, luck),
+        .TableRef(e) => match e {
+            .LootTableRef { weight, quality, .. } => effective_weight(weight, quality, luck),
+            _ => 0,
+        },
+    }
+}
+
+priv fn expand_entry(
+    entry: view LootEntry,
+    ctx: LootContext,
+    mut rng: xb_rng.RandomSource,
+    mut out: Vec<ExpandedLeaf>,
+) -> bool {
+    match entry {
+        .Item { conditions, .. } => {
+            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+                return false
+            }
+            out.push(.Item(entry))
+            true
+        },
+        .Empty { weight, quality, conditions } => {
+            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+                return false
+            }
+            out.push(.Empty(weight, quality))
+            true
+        },
+        .LootTableRef { conditions, .. } => {
+            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+                return false
+            }
+            out.push(.TableRef(entry))
+            true
+        },
+        .Alternatives { children, conditions } => {
+            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+                return false
+            }
+            for i in 0..children.len() {
+                if expand_entry(children[i], ctx, mut rng, mut out) {
+                    return true
+                }
+            }
+            false
+        },
+        .Sequence { children, conditions } => {
+            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+                return false
+            }
+            for i in 0..children.len() {
+                if !expand_entry(children[i], ctx, mut rng, mut out) {
+                    return false
+                }
+            }
+            true
+        },
+        .Group { children, conditions } => {
+            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+                return false
+            }
+            let any = false
+            for i in 0..children.len() {
+                if expand_entry(children[i], ctx, mut rng, mut out) {
+                    any = true
+                }
+            }
+            any
+        },
+    }
+}
+
+priv fn execute_pool_roll(
+    pool: view LootPool,
+    table_funcs: [LootFunction],
+    reg: LootTableRegistry,
+    ctx: LootContext,
+    items: Option<view xb_data.ItemRegistry>,
+    mut rng: xb_rng.RandomSource,
+    mut out: Vec<xb_menu.ItemStack>,
+    depth: u32,
+) {
+    let expanded: Vec<ExpandedLeaf> = []
+    let total_weight: i64 = 0
+    for i in 0..pool.entries.len() {
+        let before = expanded.len()
+        let _ = expand_entry(pool.entries[i], ctx, mut rng, mut expanded)
+        for j in before..expanded.len() {
+            total_weight += leaf_weight(expanded[j], ctx.luck).to_i64()
+        }
+    }
+    if expanded.is_empty() || total_weight <= 0 {
+        return
+    }
+    let chosen_idx: u64 = 0
+    if expanded.len() > 1 {
+        let bound = if total_weight > 2147483647 { 2147483647 } else { total_weight.to_i32() }
+        let pick = rng.next_int_bounded(bound)
+        let rem = pick
+        for i in 0..expanded.len() {
+            rem -= leaf_weight(expanded[i], ctx.luck)
+            if rem < 0 {
+                chosen_idx = i
+                break
+            }
+        }
+    }
+    let chosen = expanded[chosen_idx]
+    match chosen {
+        .Empty(_, _) => {},
+        .Item(e) => {
+            match e {
+                .Item { name, functions, .. } => {
+                    let resolved = resolve_item(name, items)
+                    let drop = DraftDrop {
+                        name: name.clone(),
+                        item_id: resolved.0,
+                        count: 1,
+                        damage_frac: 1.0f32,
+                        has_damage: false,
+                        enchants: [],
+                        potion_id: 0u8,
+                        components: xb_nbt.NbtCompound.new(),
+                    }
+                    apply_functions(functions.view_of(), mut drop, reg, ctx, mut rng)
+                    apply_functions(pool.functions.view_of(), mut drop, reg, ctx, mut rng)
+                    apply_functions(table_funcs, mut drop, reg, ctx, mut rng)
+                    emit_draft(move drop, items, mut out)
+                },
+                _ => {},
+            }
+        },
+        .TableRef(e) => {
+            match e {
+                .LootTableRef { table_id, .. } => {
+                    if depth < MAX_LOOT_DEPTH {
+                        roll_loot_table_depth(reg, table_id, ctx, items, mut rng, mut out, depth + 1u32)
+                    }
+                },
+                _ => {},
+            }
+        },
+    }
+}
+
+priv fn roll_loot_table_depth(
+    reg: LootTableRegistry,
+    table_id: str,
+    ctx: LootContext,
+    items: Option<view xb_data.ItemRegistry>,
+    mut rng: xb_rng.RandomSource,
+    mut out: Vec<xb_menu.ItemStack>,
+    depth: u32,
+) {
+    if depth > MAX_LOOT_DEPTH {
+        return
+    }
+    let .Some(table) = reg.get_view(table_id) else { return }
+    for p in 0..table.pools.len() {
+        let pool = table.pools[p]
+        if !eval_all_conditions(pool.conditions.view_of(), ctx, mut rng) {
+            continue
+        }
+        let base_rolls = pool.rolls.get_int(mut rng)
+        let bonus = floor_i32(pool.bonus_rolls.get_float(mut rng) * ctx.luck)
+        let total_rolls = base_rolls + bonus
+        let safe_rolls = if total_rolls < 0 { 0 } else if total_rolls > MAX_POOL_ROLLS { MAX_POOL_ROLLS } else { total_rolls }
+        for _ in 0..safe_rolls {
+            execute_pool_roll(pool, table.functions.view_of(), reg, ctx, items, mut rng, mut out, depth)
+        }
+    }
+}
+
+/// Random numbers for loot: the level's own stream, and one lasting stream per named sequence.
+/// Most tables name a sequence (`random_sequence`), so their rolls depend only on the world seed
+/// and on how often that sequence was used before.
+pub struct LootRandom {
+    pub level: xb_rng.LegacyRandom,
+    pub world_seed: i64,
+    pub sequences: Map<str, xb_rng.RandomSource>,
+}
+
+pub fn LootRandom.new(level_seed: i64, world_seed: i64) -> LootRandom {
+    LootRandom { level: xb_rng.LegacyRandom.new(level_seed), world_seed, sequences: Map.new() }
+}
+
+/// Draws from the level's stream.
+pub fn LootRandom.next_int_bounded(mut r: LootRandom, bound: i32) -> i32 {
+    r.level.next_int_bounded(bound)
+}
+
+/// First state of the sequence `name` in a world with seed `world_seed`.
+priv fn named_sequence(name: str, world_seed: i64) -> xb_rng.RandomSource {
+    let h = xb_rng.seed_from_hash_of(name)
+    let seed = xb_rng.upgrade_seed_to_128bit_unmixed(world_seed).xor(h.lo, h.hi).mixed()
+    .Xoroshiro(xb_rng.XoroshiroRandom.from_seed128(seed))
+}
+
+/// Evaluates `table_id` with an explicit random stream (seeded containers), using exact vanilla
+/// pool roll, expansion, weighting, and function order.
+pub fn roll_loot_table(
+    reg: LootTableRegistry,
+    table_id: str,
+    ctx: LootContext,
+    items: Option<view xb_data.ItemRegistry>,
+    mut rng: xb_rng.LegacyRandom,
+    mut out: Vec<xb_menu.ItemStack>,
+) {
+    let source: xb_rng.RandomSource = .Legacy(rng)
+    roll_loot_table_depth(reg, table_id, ctx, items, mut source, mut out, 0u32)
+    if source is .Legacy(after) {
+        rng = after
+    }
+}
+
+/// Evaluates `table_id` for live loot: from its named sequence, else from the level's stream.
+pub fn roll_loot(
+    reg: LootTableRegistry,
+    table_id: str,
+    ctx: LootContext,
+    items: Option<view xb_data.ItemRegistry>,
+    mut rng: LootRandom,
+    mut out: Vec<xb_menu.ItemStack>,
+) {
+    let sequence: str = match reg.get_view(table_id) {
+        .Some(t) => t.random_sequence.clone(),
+        .None => "",
+    }
+    if sequence.is_empty() {
+        roll_loot_table(reg, table_id, ctx, items, mut rng.level, mut out)
+        return
+    }
+    let source = match rng.sequences.remove(sequence) {
+        .Some(s) => move s,
+        .None => named_sequence(sequence, rng.world_seed),
+    }
+    roll_loot_table_depth(reg, table_id, ctx, items, mut source, mut out, 0u32)
+    rng.sequences.insert(move sequence, move source)
+}

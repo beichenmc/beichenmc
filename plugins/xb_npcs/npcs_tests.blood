@@ -1,0 +1,433 @@
+/// Unit, zero-alloc idle-tick, and VM-fuzz tests for `xb_npcs`.
+namespace xb_npcs
+
+priv fn dispatch_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    world: str,
+    cmd: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, 1u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = actor_name.clone()
+    ctx.actor_op_level = op_level
+    ctx.world_name = world.clone()
+    ctx.text_arg = cmd.clone()
+    ctx.pos_x = x
+    ctx.pos_y = y
+    ctx.pos_z = z
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_interact(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    actor_uuid: str,
+    op_level: u8,
+    entity_key: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_ENTITY_INTERACT, tick, 1u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = actor_name.clone()
+    ctx.actor_uuid = actor_uuid.clone()
+    ctx.actor_op_level = op_level
+    ctx.text_arg = entity_key.clone()
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_move(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_MOVE, tick, 1u64)
+    ctx.actor_id = actor_id
+    ctx.world_name = world.clone()
+    ctx.pos_x = x
+    ctx.pos_y = y
+    ctx.pos_z = z
+    handle_event(mut ctx)
+}
+
+priv fn count_spawn_actions(ctx: xb_api.HotPluginContext) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..ctx.actions.len() {
+        if ctx.actions[i] is .SpawnDisplayEntity { .. } {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn count_update_actions(ctx: xb_api.HotPluginContext) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..ctx.actions.len() {
+        if ctx.actions[i] is .UpdateDisplayEntity { .. } {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn count_remove_actions(ctx: xb_api.HotPluginContext) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..ctx.actions.len() {
+        if ctx.actions[i] is .RemoveDisplayEntity { .. } {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "abi_version and sentinel on_event handle match HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+    assert on_event(0u64) == xb_api.HOT_ABI_VERSION.cast_signed()
+}
+
+test "create list info movehere tp remove lifecycle and op gates" {
+    let ctx = xb_api.HotPluginContext.new("xb_npcs")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Unrelated command passes through
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 0u8, "world", "/help", 0.0, 64.0, 0.0) == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+
+    // Non-op create is denied
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, "Alice", 0u8, "world", "/npc create guide", 10.0, 64.0, -5.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
+    assert ctx.reply_text.contains("Permission denied")
+    assert npc_count(ctx) == 0u64
+
+    // Empty list
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, "Alice", 0u8, "world", "/npc list", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("No NPCs defined")
+
+    // Op create with default villager type
+    assert dispatch_cmd(mut ctx, 4u64, 2u64, "Admin", 2u8, "lobby", "/npc create Guide", 10.5, 64.0, -5.5) == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
+    assert npc_count(ctx) == 1u64
+    assert ctx.get_persisted_data("npc:def:guide").is_some()
+    assert count_spawn_actions(ctx) == 2u64
+    assert ctx.reply_text.contains("minecraft:villager")
+
+    // Duplicate create rejected
+    assert dispatch_cmd(mut ctx, 5u64, 2u64, "Admin", 2u8, "lobby", "/npc create guide zombie", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("already exists")
+
+    // Non-op can list and info
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Alice", 0u8, "lobby", "/npc list", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("guide") && ctx.reply_text.contains("lobby")
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, "Alice", 0u8, "lobby", "/npc info guide", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("minecraft:villager") && ctx.reply_text.contains("lookat: true") && ctx.reply_text.contains("500ms")
+
+    // movehere same world emits updates
+    assert dispatch_cmd(mut ctx, 8u64, 2u64, "Admin", 2u8, "lobby", "/npc movehere guide", 20.0, 70.0, 30.0) == xb_api.HOT_RET_CANCEL
+    assert count_update_actions(ctx) == 2u64
+    assert count_remove_actions(ctx) == 0u64
+
+    // movehere different world respawns cleanly
+    assert dispatch_cmd(mut ctx, 9u64, 2u64, "Admin", 2u8, "arena", "/npc movehere guide", 0.0, 65.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert count_remove_actions(ctx) == 2u64
+    assert count_spawn_actions(ctx) == 2u64
+
+    // tp emits TeleportWorld
+    assert dispatch_cmd(mut ctx, 10u64, 2u64, "Admin", 2u8, "lobby", "/npc tp guide", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .TeleportWorld { target, world, x, y, z, .. }
+        && target == 2u64 && world == "arena" && x == 0.0 && y == 65.0 && z == 0.0
+
+    // remove despawns both entities and deletes persisted data
+    assert dispatch_cmd(mut ctx, 11u64, 2u64, "Admin", 2u8, "lobby", "/npc remove guide", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert npc_count(ctx) == 0u64
+    assert count_remove_actions(ctx) == 2u64
+    assert ctx.get_persisted_data("npc:def:guide").is_none()
+}
+
+test "displayname type lookat scale glowing cooldown and permission commands" {
+    let ctx = xb_api.HotPluginContext.new("xb_npcs")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, 2u64, "Admin", 2u8, "world", "/npc create shop iron_golem", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("minecraft:iron_golem")
+
+    // displayname update & clear
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Admin", 2u8, "world", "/npc displayname shop <green>Shop Keeper</green>", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert count_update_actions(ctx) == 1u64
+    assert get_npc(ctx, "shop") is .Some(n1) && n1.display_name == "<green>Shop Keeper</green>"
+
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, "Admin", 2u8, "world", "/npc displayname shop none", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert count_remove_actions(ctx) == 1u64
+    assert get_npc(ctx, "shop") is .Some(n2) && n2.display_name.is_empty()
+
+    assert dispatch_cmd(mut ctx, 4u64, 2u64, "Admin", 2u8, "world", "/npc displayname shop Trader", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert count_spawn_actions(ctx) == 1u64
+
+    // type update removes and respawns body
+    assert dispatch_cmd(mut ctx, 5u64, 2u64, "Admin", 2u8, "world", "/npc type shop wandering_trader", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert count_remove_actions(ctx) == 1u64 && count_spawn_actions(ctx) == 1u64
+    assert get_npc(ctx, "shop") is .Some(n3) && n3.entity_type == "minecraft:wandering_trader"
+
+    // scale clamped to 0.1..=10.0
+    assert dispatch_cmd(mut ctx, 6u64, 2u64, "Admin", 2u8, "world", "/npc scale shop 25.0", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_npc(ctx, "shop") is .Some(n4) && n4.scale == 10.0
+    assert count_update_actions(ctx) == 2u64
+
+    assert dispatch_cmd(mut ctx, 7u64, 2u64, "Admin", 2u8, "world", "/npc scale shop 0.01", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_npc(ctx, "shop") is .Some(n5) && n5.scale == 0.1
+
+    // glowing
+    assert dispatch_cmd(mut ctx, 8u64, 2u64, "Admin", 2u8, "world", "/npc glowing shop true", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_npc(ctx, "shop") is .Some(n6) && n6.glowing
+    assert count_update_actions(ctx) == 2u64
+
+    // lookat toggle updates cached flag
+    assert has_any_lookat(ctx)
+    assert dispatch_cmd(mut ctx, 9u64, 2u64, "Admin", 2u8, "world", "/npc lookat shop false", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert !has_any_lookat(ctx)
+
+    // cooldown accepts ticks or ms
+    assert dispatch_cmd(mut ctx, 10u64, 2u64, "Admin", 2u8, "world", "/npc cooldown shop 20t", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_npc(ctx, "shop") is .Some(n7) && n7.cooldown_ms == 1000u64
+    assert dispatch_cmd(mut ctx, 11u64, 2u64, "Admin", 2u8, "world", "/npc cooldown shop 250ms", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_npc(ctx, "shop") is .Some(n8) && n8.cooldown_ms == 250u64
+
+    // permission set and clear
+    assert dispatch_cmd(mut ctx, 12u64, 2u64, "Admin", 2u8, "world", "/npc permission shop npc.vip", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_npc(ctx, "shop") is .Some(n9) && n9.permission == "npc.vip"
+    assert dispatch_cmd(mut ctx, 13u64, 2u64, "Admin", 2u8, "world", "/npc permission shop none", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_npc(ctx, "shop") is .Some(n10) && n10.permission.is_empty()
+}
+
+test "action management and entity interact placeholders cooldown and permission" {
+    let ctx = xb_api.HotPluginContext.new("xb_npcs")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    let _ = dispatch_cmd(mut ctx, 1u64, 2u64, "Admin", 2u8, "world", "/npc create warp", 0.0, 64.0, 0.0)
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Admin", 2u8, "world", "/npc action add warp [message] Hello {player} ({uuid})", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 3u64, 2u64, "Admin", 2u8, "world", "/npc action add warp [console] give {player} apple 1", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 4u64, 2u64, "Admin", 2u8, "world", "/npc action add warp [player] spawn", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 5u64, 2u64, "Admin", 2u8, "world", "/npc action add warp [teleport] lobby 0.5 64 0.5 90 0", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 6u64, 2u64, "Admin", 2u8, "world", "/npc action list warp", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("1. [message]") && ctx.reply_text.contains("4. [teleport]")
+
+    // Interact on unknown entity passes through
+    assert dispatch_interact(mut ctx, 10u64, 1u64, "Alice", "u-1", 0u8, "holo:other") == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Interact on NPC body executes all 4 actions with placeholder expansion
+    assert dispatch_interact(mut ctx, 10u64, 1u64, "Alice", "uuid-123", 0u8, "npc:warp") == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert ctx.actions.len() == 4u64
+    assert ctx.actions[0] is .SendMessage { target, text }
+        && target == 1u64 && text == "Hello Alice (uuid-123)"
+    assert ctx.actions[1] is .RunConsoleCommand { command }
+        && command == "give Alice apple 1"
+    assert ctx.actions[2] is .RunConsoleCommand { command }
+        && command == "execute as Alice run spawn"
+    assert ctx.actions[3] is .TeleportWorld { target, world, x, y, z, .. }
+        && target == 1u64 && world == "lobby" && x == 0.5 && y == 64.0 && z == 0.5
+
+    // Cooldown rejects immediate second click (500ms = 10 ticks)
+    assert dispatch_interact(mut ctx, 12u64, 1u64, "Alice", "uuid-123", 0u8, "npc:warp:label") == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_reason == "npc_cooldown"
+    assert ctx.actions.len() == 1u64
+
+    // Different player is NOT blocked by Alice's cooldown
+    assert dispatch_interact(mut ctx, 12u64, 3u64, "Bob", "uuid-999", 0u8, "npc:warp:label") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.len() == 4u64
+
+    // Alice can click again after cooldown expires
+    assert dispatch_interact(mut ctx, 20u64, 1u64, "Alice", "uuid-123", 0u8, "npc:warp") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.len() == 4u64
+
+    // Permission gate blocks non-op, allows op >= 2
+    let _ = dispatch_cmd(mut ctx, 21u64, 2u64, "Admin", 2u8, "world", "/npc permission warp npcs.vip", 0.0, 64.0, 0.0)
+    assert dispatch_interact(mut ctx, 40u64, 1u64, "Alice", "uuid-123", 0u8, "npc:warp") == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_reason == "npc_permission_denied"
+    assert dispatch_interact(mut ctx, 40u64, 2u64, "Admin", "uuid-admin", 2u8, "npc:warp") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.len() == 4u64
+
+    // action remove and clear
+    assert dispatch_cmd(mut ctx, 41u64, 2u64, "Admin", 2u8, "world", "/npc action remove warp 2", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_npc(ctx, "warp") is .Some(w1) && w1.actions.len() == 3u64
+    assert dispatch_cmd(mut ctx, 42u64, 2u64, "Admin", 2u8, "world", "/npc action clear warp", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_npc(ctx, "warp") is .Some(w2) && w2.actions.is_empty()
+}
+
+test "lookat tracking updates every 5 ticks only within radius and same world" {
+    let ctx = xb_api.HotPluginContext.new("xb_npcs")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    let _ = dispatch_cmd(mut ctx, 1u64, 2u64, "Admin", 2u8, "world", "/npc create watcher", 0.0, 64.0, 0.0)
+    // Player in another world is ignored
+    assert dispatch_move(mut ctx, 2u64, 1u64, "nether", 4.0, 64.0, 0.0) == xb_api.HOT_RET_ALLOW
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 5u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Player in same world outside radius (8.0) is ignored
+    assert dispatch_move(mut ctx, 6u64, 1u64, "world", 20.0, 64.0, 0.0) == xb_api.HOT_RET_ALLOW
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 10u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Player moves to +X inside radius; tick 11 (not divisible by 5) skips
+    assert dispatch_move(mut ctx, 11u64, 1u64, "world", 5.0, 64.0, 0.0) == xb_api.HOT_RET_ALLOW
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 11u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Tick 15 rotates NPC to face +X (yaw ~ -90)
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 15u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .UpdateDisplayEntity { entity_key, yaw, .. }
+        && entity_key == "npc:watcher" && angle_diff_deg(yaw.to_f64(), -90.0) < 0.5
+
+    // Tick 20 with same player position skips (< 2 degrees change)
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 20u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Cardinal look angle sanity
+    let (yaw_s, pitch_s) = look_angles(0.0, 64.0, 0.0, 0.0, 64.0, 5.0)
+    assert angle_diff_deg(yaw_s, 0.0) < 0.05 && f64_abs(pitch_s) < 0.05
+    let (yaw_w, _) = look_angles(0.0, 64.0, 0.0, -5.0, 64.0, 0.0)
+    assert angle_diff_deg(yaw_w, 90.0) < 0.05
+    let (_, pitch_up) = look_angles(0.0, 64.0, 0.0, 0.0, 74.0, 1.0)
+    assert pitch_up < -45.0
+}
+
+test "unload despawns all entities and reload restores persisted NPCs" {
+    let ctx = xb_api.HotPluginContext.new("xb_npcs")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    let _ = dispatch_cmd(mut ctx, 1u64, 2u64, "Admin", 2u8, "world", "/npc create alpha", 1.0, 64.0, 1.0)
+    let _ = dispatch_cmd(mut ctx, 2u64, 2u64, "Admin", 2u8, "world", "/npc create beta skeleton", 2.0, 64.0, 2.0)
+    let _ = dispatch_cmd(mut ctx, 3u64, 2u64, "Admin", 2u8, "world", "/npc action add alpha [message] Hi {player}", 0.0, 64.0, 0.0)
+    assert npc_count(ctx) == 2u64
+
+    // HOT_EVENT_UNLOAD despawns body + nameplate for both NPCs (4 removes)
+    ctx.prepare_event(xb_api.HOT_EVENT_UNLOAD, 4u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert count_remove_actions(ctx) == 4u64
+
+    // /npc reload restores both from persisted_data and respawns (4 spawns)
+    assert dispatch_cmd(mut ctx, 5u64, 2u64, "Admin", 2u8, "world", "/npc reload", 0.0, 64.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert npc_count(ctx) == 2u64
+    assert count_spawn_actions(ctx) == 4u64
+    assert get_npc(ctx, "alpha") is .Some(a) && a.actions.len() == 1u64
+    assert get_npc(ctx, "beta") is .Some(b) && b.entity_type == "minecraft:skeleton"
+
+    // HOT_EVENT_RELOAD preserves live state
+    ctx.reload_count += 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 6u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert npc_count(ctx) == 2u64
+    assert has_any_lookat(ctx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_tick_zero_alloc(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+test "idle tick allocates zero bytes" {
+    let ctx = xb_api.HotPluginContext.new("xb_npcs")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    // Non-multiple of 5 with player online
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 1u64, 1u64)
+    assert run_tick_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Multiple of 5 with players online but zero lookat NPCs
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 5u64, 2u64)
+    assert run_tick_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Create a lookat NPC; still zero alloc when 0 players are online
+    let _ = dispatch_cmd(mut ctx, 6u64, 2u64, "Admin", 2u8, "world", "/npc create idle_npc", 0.0, 64.0, 0.0)
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 10u64, 0u64)
+    assert run_tick_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+}
+
+priv fn run_npcs_fuzz_ops(ops: [u8]) -> (u64, bool, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_npcs")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    for idx in 0u64..ops.len() {
+        let step = idx + 1u64
+        let b = ops[idx].to_u64()
+        let op = b % 9u64
+        let slot = (b / 9u64) % 3u64
+        let name = if slot == 0u64 { "n0" } else if slot == 1u64 { "n1" } else { "n2" }
+        let x = ((b / 27u64) % 10u64).to_f64()
+
+        if op == 0u64 {
+            let _ = dispatch_cmd(mut ctx, step, 2u64, "Admin", 2u8, "world", "/npc create $name", x, 64.0, 0.0)
+        } else if op == 1u64 {
+            let _ = dispatch_cmd(mut ctx, step, 2u64, "Admin", 2u8, "world", "/npc remove $name", 0.0, 64.0, 0.0)
+        } else if op == 2u64 {
+            let flag = if (b % 2u64) == 0u64 { "true" } else { "false" }
+            let _ = dispatch_cmd(mut ctx, step, 2u64, "Admin", 2u8, "world", "/npc lookat $name $flag", 0.0, 64.0, 0.0)
+        } else if op == 3u64 {
+            let _ = dispatch_cmd(mut ctx, step, 2u64, "Admin", 2u8, "world", "/npc scale $name $x", 0.0, 64.0, 0.0)
+            if get_npc(ctx, name) is .Some(n) {
+                assert n.scale >= MIN_SCALE && n.scale <= MAX_SCALE
+            }
+        } else if op == 4u64 {
+            let _ = dispatch_cmd(mut ctx, step, 2u64, "Admin", 2u8, "world", "/npc action add $name [message] Hi {player}", 0.0, 64.0, 0.0)
+        } else if op == 5u64 {
+            let _ = dispatch_interact(mut ctx, step, 1u64, "Alice", "u1", 0u8, "npc:$name")
+        } else if op == 6u64 {
+            let _ = dispatch_move(mut ctx, step, 1u64, "world", x, 64.0, 3.0)
+        } else if op == 7u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_TICK, step * 5u64, 1u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+        } else {
+            let _ = dispatch_cmd(mut ctx, step, 2u64, "Admin", 2u8, "world", "/npc reload", 0.0, 64.0, 0.0)
+        }
+
+        // Invariant: any_lookat flag matches actual NPC definitions
+        let expected_any = false
+        let names = npc_names(ctx)
+        for j in 0..names.len() {
+            if get_npc(ctx, names[j]) is .Some(n) {
+                if n.look_at {
+                    expected_any = true
+                }
+            }
+        }
+        assert has_any_lookat(ctx) == expected_any
+    }
+
+    (npc_count(ctx), has_any_lookat(ctx), ctx.events_handled)
+}
+
+test "fuzz xb_npcs lifecycle lookat scale persistence and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(64u64)
+    let r1 = run_npcs_fuzz_ops(ops.view_of())
+    let r2 = run_npcs_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}

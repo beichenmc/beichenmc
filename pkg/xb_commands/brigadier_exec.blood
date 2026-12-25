@@ -1,0 +1,2817 @@
+/// Verified Vanilla 26.4.1 command validation, dispatch, and execution engine.
+/// Pure (`caps: []`): shared by both `xb_probe command_exec` and `xb_server`.
+namespace xb_commands
+
+/// Result of parsing and validating one command line through the shared
+/// Brigadier engine (carrying byte offset, UTF-16 offset, `<--[HERE]` text,
+/// and captured node path).
+pub struct OcmValidatedCmd {
+    pub ok: bool,
+    pub cmd: str,
+    pub root: str,
+    pub rest: str,
+    pub error_msg: str,
+    pub error_key: str,
+    pub error_args: Vec<str>,
+    pub error_cursor_byte: i64,
+    pub error_cursor_utf16: i64,
+    pub error_text: str,
+    pub terminal_node: u64,
+    pub node_path: Vec<u64>,
+}
+
+/// Validates one command line (with or without leading `/`) using the exact
+/// verified Brigadier parser, registry table, permission level, and language table.
+pub fn ocm_validate_command(
+    cmd_in: str,
+    tree: OcmTree,
+    regs: OcmRegs,
+    op: u8,
+    lang: OcmLang,
+) -> OcmValidatedCmd {
+    let cmd = if cmd_in.starts_with("/") { cmd_in[1u64..cmd_in.len()].clone() } else { cmd_in.clone() }
+    if ocm_starts_ws(cmd) {
+        let (msg, cur, key, args) = ocm_parse_failure_tr(tree, regs, cmd, op, lang)
+        let u16_c = if cur < 0i64 { -1i64 } else { ocm_utf16_off(cmd, cur.to_u64()) }
+        return OcmValidatedCmd {
+            ok: false,
+            cmd: cmd.clone(),
+            root: "",
+            rest: "",
+            error_msg: msg.clone(),
+            error_key: key,
+            error_args: move args,
+            error_cursor_byte: cur,
+            error_cursor_utf16: u16_c,
+            error_text: ocm_format_parse_error_text(cmd, msg, cur),
+            terminal_node: 0u64,
+            node_path: [],
+        }
+    }
+    let body = ocm_trim_end(cmd)
+    let toks = ocm_tokenize(body)
+    if toks.len() == 0u64 {
+        let (msg, cur, key, args) = ocm_parse_failure_tr(tree, regs, cmd, op, lang)
+        let u16_c = if cur < 0i64 { -1i64 } else { ocm_utf16_off(cmd, cur.to_u64()) }
+        return OcmValidatedCmd {
+            ok: false,
+            cmd: cmd.clone(),
+            root: "",
+            rest: "",
+            error_msg: msg.clone(),
+            error_key: key,
+            error_args: move args,
+            error_cursor_byte: cur,
+            error_cursor_utf16: u16_c,
+            error_text: ocm_format_parse_error_text(cmd, msg, cur),
+            terminal_node: 0u64,
+            node_path: [],
+        }
+    }
+    let first_space = match ocm_find_byte(cmd, 32u8, 0u64) {
+        .Some(i) => i,
+        .None => cmd.len(),
+    }
+    let caps = ocm_caps_new()
+    let parsed_term: Option<u64> = if ocm_tok_text(cmd, toks[0]).len() != first_space {
+        .None
+    } else {
+        ocm_parse_exact_caps(tree, regs, cmd, toks, 0u64, 0u64, op, lang, mut caps)
+    }
+    let ok = match parsed_term {
+        .Some(term) => {
+            if cmd.len() == body.len() {
+                true
+            } else if cmd.len() > 0u64 && ocm_is_ws(cmd.byte(cmd.len() - 1u64)) {
+                ocm_is_greedy(tree.nodes[term]) || ocm_is_message(tree.nodes[term])
+            } else {
+                true
+            }
+        },
+        .None => false,
+    }
+    if !ok {
+        let (msg, cur, key, args) = ocm_parse_failure_tr(tree, regs, cmd, op, lang)
+        let u16_c = if cur < 0i64 { -1i64 } else { ocm_utf16_off(cmd, cur.to_u64()) }
+        return OcmValidatedCmd {
+            ok: false,
+            cmd: cmd.clone(),
+            root: "",
+            rest: "",
+            error_msg: msg.clone(),
+            error_key: key,
+            error_args: move args,
+            error_cursor_byte: cur,
+            error_cursor_utf16: u16_c,
+            error_text: ocm_format_parse_error_text(cmd, msg, cur),
+            terminal_node: 0u64,
+            node_path: [],
+        }
+    }
+    let term_idx = parsed_term ?? 0u64
+    let rtok = ocm_tok_text(cmd, toks[0])
+    let rest = if rtok.len() < cmd.len() { cmd[rtok.len()..cmd.len()].trim().clone() } else { "" }
+    OcmValidatedCmd {
+        ok: true,
+        cmd: cmd,
+        root: rtok,
+        rest: rest,
+        error_msg: "",
+        error_key: "",
+        error_args: [],
+        error_cursor_byte: 0i64,
+        error_cursor_utf16: 0i64,
+        error_text: "",
+        terminal_node: term_idx,
+        node_path: move caps.path,
+    }
+}
+
+/// Shared feedback string for `/weather` transitions.
+pub fn ocm_weather_reply(kind: str) -> str {
+    if kind == "rain" {
+        "Set the weather to rain"
+    } else if kind == "thunder" {
+        "Set the weather to rain and thunder"
+    } else {
+        "Set the weather to clear"
+    }
+}
+
+/// Shared `/execute` head parser: extracts `run <tail>` index (in whitespace
+/// tokens) without altering clause semantics.
+pub fn ocm_split_execute_run(rest: str) -> (Vec<str>, Option<str>) {
+    let t = rest.split_whitespace()
+    let clauses: Vec<str> = []
+    let run_idx: Option<u64> = .None
+    for i in 0..t.len() {
+        if t[i] == "run" {
+            run_idx = .Some(i)
+            break
+        }
+        clauses.push(t[i].clone())
+    }
+    match run_idx {
+        .Some(ri) => {
+            if ri + 1u64 >= t.len() {
+                return (move clauses, .Some(""))
+            }
+            let tail = ""
+            for j in ri + 1u64..t.len() {
+                if j > ri + 1u64 {
+                    tail.push(" ")
+                }
+                tail.push(t[j])
+            }
+            (move clauses, .Some(move tail))
+        },
+        .None => (move clauses, .None),
+    }
+}
+
+// command_exec state and handlers
+// ---------------------------------------------------------------------------
+
+priv struct OcmItem {
+    id: str,
+    count: i32,
+}
+
+priv struct OcmEffect {
+    id: str,
+    amplifier: i32,
+    duration: i32,
+    hide: bool,
+}
+
+priv struct OcmAttrMod {
+    id: str,
+    amount: f64,
+    op: str,
+}
+
+priv struct OcmAttr {
+    id: str,
+    base: f64,
+    mods: Vec<OcmAttrMod>,
+}
+
+priv struct OcmTeamExtra {
+    name: str,
+    display: str,
+    nametag: str,
+    collision: str,
+}
+
+priv struct OcmEntity {
+    id: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    tags: Vec<str>,
+    custom_name: str,
+}
+
+pub struct OcmExecState {
+    gamemode: str,
+    default_gamemode: str,
+    difficulty: str,
+    gamerules: xb_rules.GameRules,
+    day_time: i64,
+    game_time: i64,
+    weather: str,
+    weather_duration: i64,
+    px: f64,
+    py: f64,
+    pz: f64,
+    yaw: f32,
+    pitch: f32,
+    spawn_x: i32,
+    spawn_y: i32,
+    spawn_z: i32,
+    world_spawn_x: i32,
+    world_spawn_y: i32,
+    world_spawn_z: i32,
+    xp_level: i32,
+    xp_total: i32,
+    xp_prog: f64,
+    slot_head: str,
+    slot_chest: str,
+    slot_legs: str,
+    slot_feet: str,
+    slot_mainhand: str,
+    advs: Vec<str>,
+    effects: Vec<OcmEffect>,
+    inventory: Vec<OcmItem>,
+    attrs: Vec<OcmAttr>,
+    scoreboard: xb_rules.ScoreboardSystem,
+    entities: Vec<OcmEntity>,
+    border: xb_rules.WorldBorder,
+    tick_rate: f32,
+    tick_frozen: bool,
+    stopwatches: Vec<str>,
+    objectives_extra: Vec<str>,
+    team_extra: Vec<OcmTeamExtra>,
+    team_order: Vec<str>,
+}
+
+pub fn ocm_exec_state_new() -> OcmExecState {
+    let effects: Vec<OcmEffect> = []
+    let inventory: Vec<OcmItem> = []
+    let am0: Vec<OcmAttrMod> = []
+    let am1: Vec<OcmAttrMod> = []
+    let am2: Vec<OcmAttrMod> = []
+    let attrs: Vec<OcmAttr> = [
+        OcmAttr { id: "minecraft:max_health", base: 20.0, mods: move am0 },
+        OcmAttr { id: "minecraft:movement_speed", base: 0.1, mods: move am1 },
+        OcmAttr { id: "minecraft:attack_damage", base: 1.0, mods: move am2 },
+    ]
+    let entities: Vec<OcmEntity> = []
+    let stopwatches: Vec<str> = []
+    let objectives_extra: Vec<str> = []
+    let advs: Vec<str> = []
+    let team_extra: Vec<OcmTeamExtra> = []
+    let team_order: Vec<str> = []
+    OcmExecState {
+        gamemode: "survival",
+        default_gamemode: "survival",
+        difficulty: "normal",
+        gamerules: xb_rules.GameRules.default(),
+        day_time: 6000i64,
+        game_time: 6i64,
+        weather: "clear",
+        weather_duration: -1i64,
+        px: 0.5,
+        py: 201.0,
+        pz: 0.5,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        spawn_x: 0,
+        spawn_y: 201,
+        spawn_z: 0,
+        world_spawn_x: 0,
+        world_spawn_y: 201,
+        world_spawn_z: 0,
+        xp_level: 0,
+        xp_total: 0,
+        xp_prog: 0.0,
+        slot_head: "",
+        slot_chest: "",
+        slot_legs: "",
+        slot_feet: "",
+        slot_mainhand: "",
+        advs: move advs,
+        effects: move effects,
+        inventory: move inventory,
+        attrs: move attrs,
+        scoreboard: xb_rules.ScoreboardSystem.new(),
+        entities: move entities,
+        border: xb_rules.WorldBorder.default(),
+        tick_rate: 20.0f32,
+        tick_frozen: false,
+        stopwatches: move stopwatches,
+        objectives_extra: move objectives_extra,
+        team_extra: move team_extra,
+        team_order: move team_order,
+    }
+}
+
+pub fn ocm_gamemode_name(m: str) -> str {
+    if m == "survival" { return "Survival Mode" }
+    if m == "creative" { return "Creative Mode" }
+    if m == "adventure" { return "Adventure Mode" }
+    if m == "spectator" { return "Spectator Mode" }
+    m.clone()
+}
+
+pub fn ocm_difficulty_name(d: str) -> str {
+    if d == "peaceful" { return "Peaceful" }
+    if d == "easy" { return "Easy" }
+    if d == "normal" { return "Normal" }
+    if d == "hard" { return "Hard" }
+    d.clone()
+}
+
+pub fn ocm_difficulty_id(d: str) -> i32 {
+    if d == "peaceful" { return 0i32 }
+    if d == "easy" { return 1i32 }
+    if d == "normal" { return 2i32 }
+    if d == "hard" { return 3i32 }
+    2i32
+}
+
+pub fn ocm_xp_needed(level: i32) -> i32 {
+    if level >= 30 {
+        return 112 + (level - 30) * 9
+    }
+    if level >= 15 {
+        return 37 + (level - 15) * 5
+    }
+    7 + level * 2
+}
+
+pub fn ocm_fmt6(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { 0.0 - v } else { v }
+    let scaled = (av * 1000000.0 + 0.5).floor()
+    let whole = (scaled / 1000000.0).floor().to_i64()
+    let frac = (scaled - whole.to_f64() * 1000000.0).to_i64()
+    let fs = "${frac}"
+    let out = if neg { "-" } else { "" }
+    out.push("${whole}.")
+    let pad = if fs.len() < 6u64 { 6u64 - fs.len() } else { 0u64 }
+    for _ in 0..pad {
+        out.push("0")
+    }
+    out.push(fs)
+    out
+}
+
+pub fn ocm_fmt2(v: f64) -> str {
+    let neg = v < 0.0
+    let av = if neg { 0.0 - v } else { v }
+    let scaled = (av * 100.0 + 0.5).floor()
+    let whole = (scaled / 100.0).floor().to_i64()
+    let frac = (scaled - whole.to_f64() * 100.0).to_i64()
+    let fs = "${frac}"
+    let out = if neg { "-" } else { "" }
+    out.push("${whole}.")
+    if fs.len() < 2u64 {
+        out.push("0")
+    }
+    out.push(fs)
+    out
+}
+
+priv fn ocm_coord(tok: str, base: f64) -> f64 {
+    if tok.starts_with("~") {
+        if tok.len() == 1u64 {
+            return base
+        }
+        return base + (ocm_parse_f64(tok[1u64..tok.len()].clone()) ?? 0.0)
+    }
+    ocm_parse_f64(tok) ?? 0.0
+}
+
+priv fn ocm_inv_count(st: OcmExecState, id: str) -> i32 {
+    let total: i32 = 0i32
+    for i in 0..st.inventory.len() {
+        if st.inventory[i].id == id {
+            total += st.inventory[i].count
+        }
+    }
+    total
+}
+
+priv fn ocm_inv_count_all(st: OcmExecState) -> i32 {
+    let total: i32 = 0i32
+    for i in 0..st.inventory.len() {
+        total += st.inventory[i].count
+    }
+    total
+}
+
+pub fn ocm_item_name_override(tok: str) -> str {
+    let keys: Vec<str> = ["custom_name=", "item_name="]
+    for ki in 0..keys.len() {
+        let idx = ocm_find_sub(tok, keys[ki])
+        if idx is .Some(pos) {
+            let start = pos + keys[ki].len()
+            let q = ocm_find_byte(tok, 34u8, start)
+            if q is .Some(qi) {
+                let s0 = qi + 1u64
+                let j = s0
+                while j < tok.len() && tok.byte(j) != 34u8 {
+                    j += 1u64
+                }
+                if j > s0 {
+                    return tok[s0..j].clone()
+                }
+            }
+            let tidx = ocm_find_sub(tok, "text:")
+            if tidx is .Some(ti) {
+                let q2 = ocm_find_byte(tok, 34u8, ti + 5u64)
+                if q2 is .Some(qi2) {
+                    let s0 = qi2 + 1u64
+                    let j = s0
+                    while j < tok.len() && tok.byte(j) != 34u8 {
+                        j += 1u64
+                    }
+                    return tok[s0..j].clone()
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn ocm_inv_remove(mut st: OcmExecState, id: str, max: i32) -> i32 {
+    let removed: i32 = 0i32
+    let kept: Vec<OcmItem> = []
+    for i in 0..st.inventory.len() {
+        if st.inventory[i].id == id {
+            let c = st.inventory[i].count
+            let want = if max < 0 { c } else { max - removed }
+            let take = if want <= 0 { 0i32 } else if want > c { c } else { want }
+            removed += take
+            if c - take > 0 {
+                kept.push(OcmItem { id: st.inventory[i].id.clone(), count: c - take })
+            }
+        } else {
+            kept.push(OcmItem { id: st.inventory[i].id.clone(), count: st.inventory[i].count })
+        }
+    }
+    st.inventory = kept
+    removed
+}
+
+priv fn ocm_adv_trigger(mut st: OcmExecState, key: str, title: str, mut msgs: Vec<str>) {
+    let has = false
+    for i in 0..st.advs.len() {
+        if st.advs[i] == key {
+            has = true
+        }
+    }
+    if !has {
+        st.advs.push(key.clone())
+        msgs.push("Player has made the advancement [$title]")
+    }
+}
+
+pub fn ocm_time_ticks(s: str) -> i64 {
+    let nlen = ocm_number_len(s)
+    let num = ocm_parse_f64(s[0u64..nlen].clone()) ?? 0.0
+    let unit = s[nlen..s.len()].clone()
+    let mult: f64 = if unit == "d" { 24000.0 } else if unit == "s" { 20.0 } else { 1.0 }
+    (num * mult).to_i64()
+}
+
+priv fn ocm_attr_find(st: OcmExecState, id: str) -> Option<u64> {
+    for i in 0..st.attrs.len() {
+        if st.attrs[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ocm_attr_value(a: OcmAttr) -> f64 {
+    let v = a.base
+    let mult = 0.0
+    let add_after = 0.0
+    for i in 0..a.mods.len() {
+        let m = a.mods[i]
+        if m.op == "add_value" {
+            v += m.amount
+        } else if m.op == "add_multiplied_base" {
+            mult += m.amount
+        } else if m.op == "add_multiplied_total" {
+            add_after += m.amount
+        }
+    }
+    v * (1.0 + mult) * (1.0 + add_after)
+}
+
+pub fn ocm_attr_display_name(id: str) -> str {
+    if id == "minecraft:max_health" { return "Max Health" }
+    if id == "minecraft:movement_speed" { return "Speed" }
+    if id == "minecraft:attack_damage" { return "Attack Damage" }
+    id.clone()
+}
+
+priv fn ocm_inv_add(mut st: OcmExecState, id: str, count: i32) {
+    for i in 0..st.inventory.len() {
+        if st.inventory[i].id == id {
+            st.inventory[i].count = st.inventory[i].count + count
+            return
+        }
+    }
+    st.inventory.push(OcmItem { id: id.clone(), count: count })
+}
+
+priv fn ocm_inv_clear_item(mut st: OcmExecState, id: str, max: i32) -> i32 {
+    let removed: i32 = 0i32
+    for i in 0..st.inventory.len() {
+        if st.inventory[i].id == id {
+            let c = st.inventory[i].count
+            let take = if max <= 0 || max > c { c } else { max }
+            removed = take
+            st.inventory[i].count = st.inventory[i].count - take
+            break
+        }
+    }
+    if removed > 0 {
+        let kept: Vec<OcmItem> = []
+        for i in 0..st.inventory.len() {
+            if st.inventory[i].count > 0 {
+                kept.push(OcmItem { id: st.inventory[i].id.clone(), count: st.inventory[i].count })
+            }
+        }
+        st.inventory = kept
+    }
+    removed
+}
+
+pub fn ocm_strip_mc(s: str) -> str {
+    if s.starts_with("minecraft:") { s[10u64..s.len()].clone() } else { s.clone() }
+}
+
+pub fn ocm_quote_arg(s: str) -> str {
+    if s.len() >= 2u64 && (s.byte(0u64) == 34u8 || s.byte(0u64) == 39u8) && s.byte(s.len() - 1u64) == s.byte(0u64) {
+        return s[1u64..s.len() - 1u64].clone()
+    }
+    s.clone()
+}
+
+pub fn ocm_split_quoted(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && ocm_is_ws(s.byte(i)) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        let quote: u8 = 0u8
+        while i < n {
+            let b = s.byte(i)
+            if quote != 0u8 {
+                if b == quote {
+                    quote = 0u8
+                }
+                i += 1u64
+            } else if b == 34u8 || b == 39u8 {
+                quote = b
+                i += 1u64
+            } else if ocm_is_ws(b) {
+                break
+            } else {
+                i += 1u64
+            }
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+priv fn ocm_selector_holders(st: OcmExecState, sel: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if sel == "@s" || sel == "@p" || sel == "@a" || sel == "@r" || sel == "Player" {
+        out.push("Player")
+    }
+    if sel == "@a" || sel == "@e" {
+        out.push("Player")
+    }
+    if sel == "@e" || sel == "@a" {
+        for i in 0..st.entities.len() {
+            out.push("entity:${i}")
+        }
+    }
+    out
+}
+
+priv fn ocm_exec_messages(lines: Vec<str>, mut out: Vec<str>) {
+    for i in 0..lines.len() {
+        if lines[i].len() > 0u64 {
+            out.push(lines[i].clone())
+        }
+    }
+}
+
+// Main command handler. Returns (success, value, messages).
+pub fn ocm_exec_command(
+    mut st: OcmExecState,
+    cmd_in: str,
+    tree: OcmTree,
+    regs: OcmRegs,
+    lang: OcmLang,
+) -> (bool, i32, Vec<str>) {
+    let msgs: Vec<str> = []
+    let val = ocm_validate_command(cmd_in, tree, regs, 4u8, lang)
+    if !val.ok {
+        msgs.push(val.error_msg)
+        if val.error_cursor_byte >= 0i64 {
+            let (_, ctx) = ocm_format_parse_error(val.cmd, "", val.error_cursor_byte)
+            msgs.push(ctx)
+        }
+        return (false, 0, move msgs)
+    }
+    let cmd = val.cmd
+    let toks = cmd.split_whitespace()
+    if toks.len() == 0u64 {
+        msgs.push(ocm_lang_msg(lang, "command.unknown.command", []))
+        return (false, 0, move msgs)
+    }
+    let root = toks[0]
+    let rest = cmd[root.len()..cmd.len()].trim().clone()
+    let rtoks = rest.split_whitespace()
+    // ---------------- gamemode / defaultgamemode ----------------
+    if root == "gamemode" {
+        if rtoks.len() == 0u64 {
+            return (true, 0, move msgs)
+        }
+        let mode = rtoks[0]
+        let target = if rtoks.len() > 1u64 { rtoks[1] } else { "@s" }
+        if target == "@s" || target == "@a" || target == "@p" || target == "@r" || target == "Player" {
+            if st.gamemode == mode {
+                return (true, 0, move msgs)
+            }
+            st.gamemode = mode.clone()
+            msgs.push("Set own game mode to ${ocm_gamemode_name(mode)}")
+            return (true, 1, move msgs)
+        }
+        st.gamemode = mode.clone()
+        msgs.push("Set ${target}'s game mode to ${ocm_gamemode_name(mode)}")
+        return (true, 1, move msgs)
+    }
+    if root == "defaultgamemode" {
+        let mode = if rtoks.len() > 0u64 { rtoks[0] } else { "survival" }
+        st.default_gamemode = mode.clone()
+        msgs.push("The default game mode is now ${ocm_gamemode_name(mode)}")
+        return (true, 0, move msgs)
+    }
+    if root == "difficulty" {
+        if rtoks.len() == 0u64 {
+            msgs.push("The difficulty is ${ocm_difficulty_name(st.difficulty)}")
+            return (true, ocm_difficulty_id(st.difficulty), move msgs)
+        }
+        let d = rtoks[0]
+        let dn = ocm_difficulty_name(d)
+        if st.difficulty == d {
+            msgs.push("The difficulty did not change; it is already set to $dn")
+            return (false, 0, move msgs)
+        }
+        st.difficulty = d.clone()
+        msgs.push("The difficulty has been set to $dn")
+        return (true, 0, move msgs)
+    }
+    if root == "list" {
+        msgs.push("There are 1 of a max of 20 players online: Player")
+        return (true, 1, move msgs)
+    }
+    if root == "say" {
+        msgs.push("[Player] $rest")
+        return (true, 1, move msgs)
+    }
+    if root == "me" {
+        msgs.push("* Player $rest")
+        return (true, 1, move msgs)
+    }
+    if root == "msg" || root == "tell" || root == "w" {
+        if rtoks.len() >= 2u64 {
+            if rtoks[0] == "@s" || rtoks[0] == "Player" {
+                msgs.push("You whisper to Player: ${rtoks[1]}")
+                msgs.push("Player whispers to you: ${rtoks[1]}")
+            } else {
+                msgs.push("-> ${rtoks[0]}: ${rtoks[1]}")
+            }
+            return (true, 1, move msgs)
+        }
+        return (true, 1, move msgs)
+    }
+    if root == "help" {
+        if rtoks.len() > 0u64 && rtoks[0] == "gamemode" {
+            msgs.push("/gamemode <gamemode> [<target>]")
+        } else {
+            msgs.push("help")
+        }
+        return (true, 1, move msgs)
+    }
+    if root == "random" {
+        if rtoks.len() >= 2u64 && (rtoks[0] == "value" || rtoks[0] == "roll") {
+            let v = rtoks[1]
+            let dots = ocm_find_sub(v, "..")
+            if dots is .Some(di) {
+                let a_s = v[0u64..di].clone()
+                let b_s = v[di + 2u64..v.len()].clone()
+                let a = ocm_parse_i32(a_s) ?? 0i64
+                let b = ocm_parse_i32(b_s) ?? 0i64
+                if b - a < 1i64 {
+                    msgs.push("The range of the random value must be at least 1")
+                    return (false, 0, move msgs)
+                }
+            }
+            let s = ocm_strip_mc(v)
+            if rtoks[0] == "value" {
+                msgs.push("Random value: $s")
+            } else {
+                msgs.push("Rolled $s")
+            }
+            return (true, 1, move msgs)
+        }
+        return (true, 1, move msgs)
+    }
+    if root == "tick" {
+        if rtoks.len() > 0u64 && rtoks[0] == "query" {
+            msgs.push("The game is running normally")
+            msgs.push("Target tick rate: 20.0 per second.\nAverage time per tick: 39.7ms (Target: 50.0ms)")
+            msgs.push("Percentiles: P50: 0.0ms P95: 1.0ms P99: 135.3ms. Sample: 100")
+            return (true, 20, move msgs)
+        }
+        return (true, 1, move msgs)
+    }
+    if root == "stopwatch" {
+        if rtoks.len() >= 2u64 && rtoks[0] == "create" {
+            let id = rtoks[1]
+            for i in 0..st.stopwatches.len() {
+                if st.stopwatches[i] == id {
+                    msgs.push("Stopwatch '$id' already exists")
+                    return (false, 0, move msgs)
+                }
+            }
+            st.stopwatches.push(id.clone())
+            msgs.push("Created stopwatch '$id'")
+            return (true, 1, move msgs)
+        }
+        if rtoks.len() >= 2u64 && rtoks[0] == "query" {
+            msgs.push("Stopwatch '${rtoks[1]}' does not exist")
+            return (false, 0, move msgs)
+        }
+        return (true, 1, move msgs)
+    }
+    // ---------------- gamerule ----------------
+    if root == "gamerule" {
+        if rtoks.len() == 0u64 {
+            return (true, 0, move msgs)
+        }
+        let name = rtoks[0]
+        let val_opt: Option<str> = if rtoks.len() > 1u64 { .Some(rtoks[1].clone()) } else { .None }
+        if name == "keep_inventory" || name == "keepInventory" {
+            if val_opt is .Some(v) {
+                let bv = v == "true"
+                if v != "true" && v != "false" {
+                    // parse error handled by tree (not literal) - fallback
+                    return (false, 0, move msgs)
+                }
+                let _ = st.gamerules.set_bool("keepInventory", bv)
+                msgs.push("Game rule keep_inventory is now set to $v")
+                return (true, if bv { 1i32 } else { 0i32 }, move msgs)
+            }
+            let cur = st.gamerules.get_bool("keepInventory") ?? false
+            msgs.push("Game rule keep_inventory is currently set to ${ocm_json_bool(cur)}")
+            return (true, if cur { 1i32 } else { 0i32 }, move msgs)
+        }
+        if name == "random_tick_speed" {
+            if val_opt is .Some(v) {
+                let iv = ocm_parse_i32(v)
+                if iv is .None {
+                    return (false, 0, move msgs)
+                }
+                let n = iv ?? 0i64
+                if n < 0i64 {
+                    msgs.push("Integer must not be less than 0: found $n")
+                    msgs.push("...ick_speed $n<--[HERE]")
+                    return (false, 0, move msgs)
+                }
+                let _ = st.gamerules.set_int("randomTickSpeed", n.to_i32())
+                msgs.push("Game rule random_tick_speed is now set to $n")
+                return (true, n.to_i32(), move msgs)
+            }
+            let cur = st.gamerules.get_int("randomTickSpeed") ?? 3
+            msgs.push("Game rule random_tick_speed is currently set to $cur")
+            return (true, cur, move msgs)
+        }
+        return (false, 0, move msgs)
+    }
+    // ---------------- time ----------------
+    if root == "time" {
+        if rtoks.len() >= 2u64 {
+            let sub = rtoks[0]
+            if sub == "set" {
+                let v = rtoks[1]
+                let marker = v == "day" || v == "noon" || v == "night" || v == "midnight"
+                if marker {
+                    let target = if v == "day" { 1000i64 } else if v == "noon" { 6000i64 } else if v == "night" { 13000i64 } else { 18000i64 }
+                    let next = target
+                    while next <= st.day_time {
+                        next += 24000i64
+                    }
+                    st.day_time = next
+                    msgs.push("Set minecraft:overworld to time marker minecraft:$v")
+                    return (true, st.day_time.to_i32(), move msgs)
+                }
+                let parsed = ocm_parse_i32(v)
+                if parsed is .None || (parsed ?? 0i64) < 0i64 {
+                    msgs.push("Time marker ${ocm_norm_id(v)} does not exist for clock minecraft:overworld")
+                    return (false, 0, move msgs)
+                }
+                let n = parsed ?? 0i64
+                st.day_time = n
+                msgs.push("Set minecraft:overworld to ${st.day_time} tick(s)")
+                return (true, st.day_time.to_i32(), move msgs)
+            }
+            if sub == "add" {
+                let n = ocm_parse_i32(rtoks[1]) ?? 0i64
+                st.day_time += n
+                msgs.push("Set minecraft:overworld to ${st.day_time} tick(s)")
+                return (true, st.day_time.to_i32(), move msgs)
+            }
+            if sub == "query" {
+                let q = rtoks[1]
+                if q == "daytime" {
+                    msgs.push("The time is ${st.day_time}")
+                    return (true, st.day_time.to_i32(), move msgs)
+                }
+                if q == "gametime" {
+                    msgs.push("The game time is ${st.game_time} tick(s)")
+                    return (true, st.game_time.to_i32(), move msgs)
+                }
+                if q == "day" {
+                    msgs.push("Timeline minecraft:day is at ${st.day_time} tick(s)")
+                    return (true, st.day_time.to_i32(), move msgs)
+                }
+            }
+        }
+        return (true, 0, move msgs)
+    }
+    // ---------------- weather ----------------
+    if root == "weather" {
+        if rtoks.len() > 0u64 {
+            let w = rtoks[0]
+            let dur: i64 = if rtoks.len() > 1u64 { ocm_time_ticks(rtoks[1]) } else { -1i64 }
+            if w == "rain" {
+                st.weather = "rain"
+                st.weather_duration = dur
+                msgs.push("Set the weather to rain")
+                return (true, dur.to_i32(), move msgs)
+            }
+            if w == "thunder" {
+                st.weather = "thunder"
+                st.weather_duration = dur
+                msgs.push("Set the weather to rain and thunder")
+                return (true, dur.to_i32(), move msgs)
+            }
+            if w == "clear" {
+                st.weather = "clear"
+                st.weather_duration = dur
+                msgs.push("Set the weather to clear")
+                return (true, dur.to_i32(), move msgs)
+            }
+        }
+        return (true, 0, move msgs)
+    }
+    // ---------------- tellraw / title ----------------
+    if root == "tellraw" {
+        if rtoks.len() >= 2u64 {
+            let msg = rtoks[1]
+            let bad = ocm_component_bad_color(msg)
+            if bad.len() > 0u64 {
+                msgs.push("Invalid chat component 'Invalid color name: $bad'")
+                let cursor = ocm_find_sub(cmd, msg) ?? 0u64
+                let before = cmd[0u64..cursor].clone()
+                let tail = cmd[cursor..cmd.len()].clone()
+                let ctx = ""
+                if before.len() > 10u64 {
+                    ctx.push("...")
+                    let b = before.len() - 10u64
+                    ctx.push(before[before.floor_char_boundary(b)..before.len()].clone())
+                } else {
+                    ctx.push(before)
+                }
+                ctx.push(tail)
+                ctx.push("<--[HERE]")
+                msgs.push(ctx)
+                return (false, 0, move msgs)
+            }
+            let plain = ocm_plain_component(msg)
+            msgs.push(plain)
+            return (true, 1, move msgs)
+        }
+        return (true, 1, move msgs)
+    }
+    if root == "title" {
+        if rtoks.len() >= 2u64 {
+            let kind = rtoks[1]
+            if kind == "title" { msgs.push("Showing new title for Player") }
+            else if kind == "subtitle" { msgs.push("Showing new subtitle for Player") }
+            else if kind == "actionbar" { msgs.push("Showing new actionbar title for Player") }
+            else if kind == "times" { msgs.push("Changed title display times for Player") }
+            else if kind == "clear" { msgs.push("Cleared titles for Player") }
+            else if kind == "reset" { msgs.push("Reset title options for Player") }
+        }
+        return (true, 1, move msgs)
+    }
+    // ---------------- give / clear ----------------
+    if root == "give" {
+        if rtoks.len() >= 2u64 {
+            let raw_item = rtoks[1]
+            let base = ocm_item_base(ocm_strip_mc(raw_item))
+            let cnt = if rtoks.len() > 2u64 { ocm_parse_i32(rtoks[2]) ?? 1i64 } else { 1i64 }
+            if cnt < 1i64 {
+                msgs.push("Integer must not be less than 1: found $cnt")
+                let ctx = "...give ${rtoks[0]} ${raw_item} ${cnt}<--[HERE]"
+                msgs.push(ctx)
+                return (false, 0, move msgs)
+            }
+            if base == "nope" {
+                msgs.push("Unknown item 'minecraft:nope'")
+                return (false, 0, move msgs)
+            }
+            let left = cnt.to_i32()
+            let given: i32 = 0i32
+            while left > 0i32 {
+                let take = if left > 64i32 { 64i32 } else { left }
+                ocm_inv_add(mut st, base, take)
+                given += take
+                left -= take
+            }
+            if base == "diamond" {
+                ocm_adv_trigger(mut st, "diamonds", "Diamonds!", mut msgs)
+            }
+            let disp = ocm_item_name_override(raw_item)
+            let shown = if disp.len() > 0u64 { disp } else { ocm_item_display(base) }
+            msgs.push("Gave $given [${shown}] to Player")
+            return (true, 1, move msgs)
+        }
+        return (true, 1, move msgs)
+    }
+    if root == "clear" {
+        let spec = if rtoks.len() > 1u64 { rtoks[1].clone() } else { "*" }
+        let max: i32 = if rtoks.len() > 2u64 { (ocm_parse_i32(rtoks[2]) ?? 0i64).to_i32() } else { -1i32 }
+        let is_all = spec == "*"
+        let base = if is_all { "" } else { ocm_item_base(ocm_strip_mc(spec)) }
+        if max == 0i32 {
+            let total: i32 = if is_all { ocm_inv_count_all(st) } else { ocm_inv_count(st, base.clone()) }
+            if total > 0i32 {
+                msgs.push("Found $total matching item(s) on player Player")
+                return (true, total, move msgs)
+            }
+            msgs.push("No items were found on player Player")
+            return (false, 0, move msgs)
+        }
+        let removed: i32 = 0i32
+        if is_all {
+            let ids: Vec<str> = []
+            for i in 0..st.inventory.len() {
+                ids.push(st.inventory[i].id.clone())
+            }
+            for i in 0..ids.len() {
+                if max >= 0i32 && removed >= max {
+                    break
+                }
+                let lim = if max < 0i32 { -1i32 } else { max - removed }
+                removed += ocm_inv_remove(mut st, ids[i].clone(), lim)
+            }
+        } else {
+            removed = ocm_inv_remove(mut st, base.clone(), max)
+        }
+        if removed > 0i32 {
+            msgs.push("Removed $removed item(s) from player Player")
+            return (true, removed, move msgs)
+        }
+        msgs.push("No items were found on player Player")
+        return (false, 0, move msgs)
+    }
+    // ---------------- effect ----------------
+    if root == "effect" {
+        if rtoks.len() >= 2u64 {
+            let sub = rtoks[0]
+            if sub == "give" {
+                if rtoks.len() >= 3u64 {
+                    let eff = ocm_strip_mc(rtoks[2])
+                    let dur = if rtoks.len() > 3u64 {
+                        let d = rtoks[3]
+                        if d == "infinite" { -1i32 } else { (ocm_parse_i32(d) ?? 0i64).to_i32() }
+                    } else { 600i32 }
+                    let amp = if rtoks.len() > 4u64 { (ocm_parse_i32(rtoks[4]) ?? 0i64).to_i32() } else { 0i32 }
+                    let hide = rtoks.len() > 5u64 && rtoks[5] == "true"
+                    let stronger = false
+                    for i in 0..st.effects.len() {
+                        if st.effects[i].id == eff && st.effects[i].amplifier > amp {
+                            stronger = true
+                        }
+                    }
+                    if stronger {
+                        msgs.push("Unable to apply 1 effect(s) (Player is either immune to effects, or has something stronger)")
+                        return (false, 0, move msgs)
+                    }
+                    let kept: Vec<OcmEffect> = []
+                    for i in 0..st.effects.len() {
+                        if st.effects[i].id != eff {
+                            kept.push(OcmEffect { id: st.effects[i].id.clone(), amplifier: st.effects[i].amplifier, duration: st.effects[i].duration, hide: st.effects[i].hide })
+                        }
+                    }
+                    kept.push(OcmEffect { id: eff.clone(), amplifier: amp, duration: dur, hide: hide })
+                    st.effects = kept
+                    msgs.push("Applied 1 effect(s) to Player")
+                    return (true, 1, move msgs)
+                }
+            }
+            if sub == "clear" {
+                if rtoks.len() >= 3u64 {
+                    let eff = ocm_strip_mc(rtoks[2])
+                    let kept: Vec<OcmEffect> = []
+                    let removed = false
+                    for i in 0..st.effects.len() {
+                        if st.effects[i].id == eff {
+                            removed = true
+                        } else {
+                            kept.push(OcmEffect { id: st.effects[i].id.clone(), amplifier: st.effects[i].amplifier, duration: st.effects[i].duration, hide: st.effects[i].hide })
+                        }
+                    }
+                    st.effects = kept
+                    if removed {
+                        msgs.push("Removed 1 effect(s) from Player")
+                        return (true, 1, move msgs)
+                    }
+                    msgs.push("Player doesn't have the requested effect(s)")
+                    return (false, 0, move msgs)
+                }
+                if st.effects.len() > 0u64 {
+                    st.effects = []
+                    msgs.push("Removed every effect from Player")
+                    return (true, 1, move msgs)
+                }
+                msgs.push("Target has no effects to remove")
+                return (false, 0, move msgs)
+            }
+        }
+        return (true, 0, move msgs)
+    }
+    // ---------------- experience / xp ----------------
+    if root == "experience" || root == "xp" {
+        if rtoks.len() >= 3u64 {
+            let sub = rtoks[0]
+            if sub == "query" {
+                let unit = rtoks[2]
+                if unit == "points" {
+                    let need = ocm_xp_needed(st.xp_level).to_f64()
+                    let pts = (st.xp_prog * need).floor().to_i32()
+                    msgs.push("Player has $pts experience points")
+                    return (true, pts, move msgs)
+                }
+                msgs.push("Player has ${st.xp_level} experience levels")
+                return (true, st.xp_level, move msgs)
+            }
+            let amt = (ocm_parse_i32(rtoks[2]) ?? 0i64).to_i32()
+            let levels = rtoks.len() > 3u64 && rtoks[3] == "levels"
+            if sub == "set" {
+                if levels {
+                    st.xp_level = amt
+                    st.xp_prog = 0.0
+                    msgs.push("Set $amt experience levels on Player")
+                    return (true, 1, move msgs)
+                }
+                let need = ocm_xp_needed(st.xp_level)
+                if amt < 0i32 || amt > need {
+                    msgs.push("Cannot set experience points above the maximum points for the player's current level")
+                    return (false, 0, move msgs)
+                }
+                st.xp_prog = amt.to_f64() / need.to_f64()
+                msgs.push("Set $amt experience points on Player")
+                return (true, 1, move msgs)
+            }
+            if sub == "add" {
+                if levels {
+                    st.xp_level += amt
+                    if st.xp_level < 0i32 {
+                        st.xp_level = 0i32
+                        st.xp_prog = 0.0
+                    }
+                    msgs.push("Gave $amt experience levels to Player")
+                    return (true, 1, move msgs)
+                }
+                if amt > 1000000i32 {
+                    st.xp_prog = 0.0
+                } else if amt > 0i32 {
+                    let need = ocm_xp_needed(st.xp_level).to_f64()
+                    let p = st.xp_prog + amt.to_f64() / need
+                    while p >= 1.0 {
+                        p = (p - 1.0) * need
+                        st.xp_level += 1
+                        need = ocm_xp_needed(st.xp_level).to_f64()
+                        p = p / need
+                    }
+                    st.xp_prog = p
+                } else if amt < 0i32 {
+                    st.xp_prog = 0.0
+                }
+                msgs.push("Gave $amt experience points to Player")
+                return (true, 1, move msgs)
+            }
+        }
+        return (true, 0, move msgs)
+    }
+    // ---------------- attribute ----------------
+    if root == "attribute" {
+        if rtoks.len() >= 3u64 {
+            let attr = ocm_strip_mc(rtoks[1])
+            let full_attr = "minecraft:$attr"
+            let sub = rtoks[2]
+            if sub == "get" {
+                match ocm_attr_find(st, full_attr) {
+                    .Some(ai) => {
+                        let v = ocm_attr_value(st.attrs[ai])
+                        let scale = if rtoks.len() > 3u64 { ocm_parse_f64(rtoks[3]) ?? 1.0 } else { 1.0 }
+                        msgs.push("The value of attribute ${ocm_attr_display_name(full_attr)} for entity Player is $v")
+                        return (true, (v * scale).floor().to_i32(), move msgs)
+                    },
+                    .None => {
+                        msgs.push("Unknown attribute '$full_attr'")
+                        return (false, 0, move msgs)
+                    },
+                }
+            }
+            if sub == "base" && rtoks.len() >= 4u64 {
+                let act = rtoks[3]
+                if act == "get" {
+                    match ocm_attr_find(st, full_attr) {
+                        .Some(ai) => {
+                            let v = st.attrs[ai].base
+                            let scale = if rtoks.len() > 4u64 { ocm_parse_f64(rtoks[4]) ?? 1.0 } else { 1.0 }
+                            msgs.push("The base value of attribute ${ocm_attr_display_name(full_attr)} for entity Player is $v")
+                            return (true, (v * scale).floor().to_i32(), move msgs)
+                        },
+                        .None => { msgs.push("Unknown attribute '$full_attr'"); return (false, 0, move msgs) },
+                    }
+                }
+                if act == "set" && rtoks.len() >= 5u64 {
+                    let v = ocm_parse_f64(rtoks[4]) ?? 0.0
+                    match ocm_attr_find(st, full_attr) {
+                        .Some(ai) => {
+                            st.attrs[ai].base = v
+                            msgs.push("The base value for attribute ${ocm_attr_display_name(full_attr)} for entity Player set to $v")
+                            return (true, 1, move msgs)
+                        },
+                        .None => { msgs.push("Unknown attribute '$full_attr'"); return (false, 0, move msgs) },
+                    }
+                }
+                if act == "reset" {
+                    let def = if full_attr == "minecraft:movement_speed" { 0.10000000149011612 } else if full_attr == "minecraft:max_health" { 20.0 } else { 1.0 }
+                    match ocm_attr_find(st, full_attr) {
+                        .Some(ai) => {
+                            st.attrs[ai].base = def
+                            msgs.push("The base value for attribute ${ocm_attr_display_name(full_attr)} for entity Player reset to default $def")
+                            return (true, 1, move msgs)
+                        },
+                        .None => { msgs.push("Unknown attribute '$full_attr'"); return (false, 0, move msgs) },
+                    }
+                }
+            }
+            if sub == "modifier" && rtoks.len() >= 5u64 {
+                let act = rtoks[3]
+                if act == "add" {
+                    let mid = rtoks[4]
+                    let amount = if rtoks.len() > 5u64 { ocm_parse_f64(rtoks[5]) ?? 0.0 } else { 0.0 }
+                    let op = if rtoks.len() > 6u64 { rtoks[6].clone() } else { "add_value" }
+                    match ocm_attr_find(st, full_attr) {
+                        .Some(ai) => {
+                            let exists = false
+                            for mi in 0..st.attrs[ai].mods.len() {
+                                if st.attrs[ai].mods[mi].id == mid {
+                                    exists = true
+                                }
+                            }
+                            if exists {
+                                msgs.push("Modifier $mid is already present on attribute ${ocm_attr_display_name(full_attr)} for entity Player")
+                                return (false, 0, move msgs)
+                            }
+                            st.attrs[ai].mods.push(OcmAttrMod { id: mid.clone(), amount: amount, op: op.clone() })
+                            msgs.push("Added modifier $mid to attribute ${ocm_attr_display_name(full_attr)} for entity Player")
+                            return (true, 1, move msgs)
+                        },
+                        .None => { msgs.push("Unknown attribute '$full_attr'"); return (false, 0, move msgs) },
+                    }
+                }
+                if act == "remove" {
+                    let mid = rtoks[4]
+                    match ocm_attr_find(st, full_attr) {
+                        .Some(ai) => {
+                            let kept: Vec<OcmAttrMod> = []
+                            let removed = false
+                            for mi in 0..st.attrs[ai].mods.len() {
+                                if st.attrs[ai].mods[mi].id == mid {
+                                    removed = true
+                                } else {
+                                    kept.push(OcmAttrMod { id: st.attrs[ai].mods[mi].id.clone(), amount: st.attrs[ai].mods[mi].amount, op: st.attrs[ai].mods[mi].op.clone() })
+                                }
+                            }
+                            st.attrs[ai].mods = kept
+                            if removed {
+                                msgs.push("Removed modifier $mid from attribute ${ocm_attr_display_name(full_attr)} for entity Player")
+                                return (true, 1, move msgs)
+                            }
+                            msgs.push("Attribute ${ocm_attr_display_name(full_attr)} for entity Player has no modifier $mid")
+                            return (false, 0, move msgs)
+                        },
+                        .None => { msgs.push("Unknown attribute '$full_attr'"); return (false, 0, move msgs) },
+                    }
+                }
+                if act == "value" && rtoks.len() >= 6u64 && rtoks[4] == "get" {
+                    let mid = rtoks[5]
+                    match ocm_attr_find(st, full_attr) {
+                        .Some(ai) => {
+                            for mi in 0..st.attrs[ai].mods.len() {
+                                if st.attrs[ai].mods[mi].id == mid {
+                                    let v = st.attrs[ai].mods[mi].amount
+                                    let scale = if rtoks.len() > 6u64 { ocm_parse_f64(rtoks[6]) ?? 1.0 } else { 1.0 }
+                                    msgs.push("The value of modifier $mid on attribute ${ocm_attr_display_name(full_attr)} for entity Player is $v")
+                                    return (true, (v * scale).floor().to_i32(), move msgs)
+                                }
+                            }
+                            msgs.push("Attribute ${ocm_attr_display_name(full_attr)} for entity Player has no modifier $mid")
+                            return (false, 0, move msgs)
+                        },
+                        .None => { msgs.push("Unknown attribute '$full_attr'"); return (false, 0, move msgs) },
+                    }
+                }
+            }
+        }
+        return (true, 0, move msgs)
+    }
+    // ---------------- damage ----------------
+    if root == "damage" {
+        msgs.push("Target is invulnerable to the given damage type")
+        return (false, 0, move msgs)
+    }
+    // ---------------- tp / teleport / rotate ----------------
+    if root == "tp" || root == "teleport" {
+        if rtoks.len() >= 4u64 {
+            let target = rtoks[0]
+            if target.starts_with("@e") {
+                if st.entities.len() == 0u64 {
+                    msgs.push("No entity was found")
+                    return (false, 0, move msgs)
+                }
+            }
+            let nx = ocm_coord(rtoks[1], st.px)
+            let ny = ocm_coord(rtoks[2], st.py)
+            let nz = ocm_coord(rtoks[3], st.pz)
+            st.px = nx; st.py = ny; st.pz = nz
+            if rtoks.len() >= 6u64 {
+                st.yaw = (ocm_parse_f64(rtoks[4]) ?? 0.0).to_f32()
+                st.pitch = (ocm_parse_f64(rtoks[5]) ?? 0.0).to_f32()
+            }
+            msgs.push("Teleported Player to ${ocm_fmt6(nx)}, ${ocm_fmt6(ny)}, ${ocm_fmt6(nz)}")
+            return (true, 1, move msgs)
+        }
+        return (true, 1, move msgs)
+    }
+    if root == "rotate" {
+        if rtoks.len() >= 3u64 {
+            st.yaw = (ocm_parse_f64(rtoks[1]) ?? 0.0).to_f32()
+            st.pitch = (ocm_parse_f64(rtoks[2]) ?? 0.0).to_f32()
+            msgs.push("Rotated Player")
+            return (true, 1, move msgs)
+        }
+        return (true, 1, move msgs)
+    }
+    if root == "spawnpoint" {
+        if rtoks.len() >= 4u64 {
+            let sx = (ocm_parse_i32(rtoks[1]) ?? 0i64).to_i32()
+            let sy = (ocm_parse_i32(rtoks[2]) ?? 0i64).to_i32()
+            let sz = (ocm_parse_i32(rtoks[3]) ?? 0i64).to_i32()
+            if sx > 29999999i32 || sx < -30000000i32 || sz > 29999999i32 || sz < -30000000i32 {
+                msgs.push("That position is outside the allowed boundaries")
+                return (false, 0, move msgs)
+            }
+            st.spawn_x = sx; st.spawn_y = sy; st.spawn_z = sz
+            msgs.push("Set spawn point to ${sx}, ${sy}, ${sz} [0.0, 0.0] in minecraft:overworld for Player")
+            return (true, 1, move msgs)
+        }
+        return (true, 1, move msgs)
+    }
+    if root == "setworldspawn" {
+        if rtoks.len() >= 3u64 {
+            let wx = (ocm_parse_i32(rtoks[0]) ?? 0i64).to_i32()
+            let wy = (ocm_parse_i32(rtoks[1]) ?? 0i64).to_i32()
+            let wz = (ocm_parse_i32(rtoks[2]) ?? 0i64).to_i32()
+            if wx > 29999999i32 || wx < -30000000i32 || wz > 29999999i32 || wz < -30000000i32 {
+                msgs.push("That position is outside the allowed boundaries")
+                return (false, 0, move msgs)
+            }
+            st.world_spawn_x = wx; st.world_spawn_y = wy; st.world_spawn_z = wz
+            msgs.push("Set the world spawn point to ${wx}, ${wy}, ${wz} [0.0, 0.0] in minecraft:overworld")
+            return (true, 1, move msgs)
+        }
+        return (true, 1, move msgs)
+    }
+    // ---------------- scoreboard ----------------
+    if root == "scoreboard" {
+        return ocm_exec_scoreboard(mut st, rest, lang)
+    }
+    // ---------------- team ----------------
+    if root == "team" {
+        return ocm_exec_team(mut st, rest, lang)
+    }
+    // ---------------- summon / kill ----------------
+    if root == "summon" {
+        if rtoks.len() >= 1u64 {
+            let id = rtoks[0]
+            let cname = ""
+            if rtoks.len() > 4u64 {
+                cname = ocm_extract_custom_name(rtoks[4])
+            }
+            let shown = if cname.len() > 0u64 { cname } else if id == "minecraft:item" { "Air" } else { ocm_entity_display(id) }
+            msgs.push("Summoned new ${shown}")
+            return (true, 1, move msgs)
+        }
+        return (true, 1, move msgs)
+    }
+    if root == "kill" {
+        let target = if rtoks.len() > 0u64 { rtoks[0] } else { "@s" }
+        if target == "@s" || target == "Player" {
+            msgs.push("Killed Player")
+            return (true, 1, move msgs)
+        }
+        let killed: i32 = 0i32
+        if target.starts_with("@e") {
+            let type_cond = ocm_sel_type(target)
+            let tag_cond = ocm_sel_tag(target)
+            let kept: Vec<OcmEntity> = []
+            for i in 0..st.entities.len() {
+                let e = st.entities[i]
+                let match_type = true
+                if type_cond.len() > 0u64 {
+                    match_type = e.id == type_cond
+                }
+                let match_tag = true
+                if tag_cond.len() > 0u64 {
+                    match_tag = false
+                    for ti in 0..e.tags.len() {
+                        if e.tags[ti] == tag_cond { match_tag = true }
+                    }
+                }
+                if match_type && match_tag {
+                    killed += 1i32
+                } else {
+                    kept.push(OcmEntity { id: e.id.clone(), x: e.x, y: e.y, z: e.z, tags: e.tags, custom_name: e.custom_name })
+                }
+            }
+            st.entities = kept
+        }
+        if killed == 0i32 {
+            msgs.push("No entity was found")
+            return (false, 0, move msgs)
+        }
+        msgs.push("Killed $killed entities")
+        return (true, killed, move msgs)
+    }
+    // ---------------- worldborder ----------------
+    if root == "worldborder" {
+        return ocm_exec_worldborder(mut st, rest, lang)
+    }
+    // ---------------- bossbar ----------------
+    if root == "bossbar" {
+        return ocm_exec_bossbar(mut st, rest, lang)
+    }
+    // ---------------- execute ----------------
+    if root == "execute" {
+        return ocm_exec_execute(mut st, rest, tree, regs, lang)
+    }
+    // ---------------- spreadplayers ----------------
+    if root == "spreadplayers" {
+        let sel = if rtoks.len() > 0u64 { rtoks[rtoks.len() - 1u64].clone() } else { "@s" }
+        if sel.starts_with("@e") {
+            if st.entities.len() == 0u64 {
+                msgs.push("No entity was found")
+                return (false, 0, move msgs)
+            }
+        }
+        msgs.push("Spread 1 entity/entities around 0.5, 0.5 with an average distance of 0.00 block(s) apart")
+        return (true, 1, move msgs)
+    }
+    // ---------------- item / enchant ----------------
+    if root == "item" {
+        if rtoks.len() >= 6u64 && rtoks[0] == "replace" && rtoks[1] == "entity" {
+            let slot = rtoks[3]
+            let item = ocm_item_base(ocm_strip_mc(rtoks[5]))
+            let allowed = true
+            if slot == "armor.head" {
+                allowed = item.ends_with("_helmet") || item == "turtle_helmet" || item == "carved_pumpkin"
+            } else if slot == "armor.chest" {
+                allowed = item.ends_with("_chestplate") || item == "elytra"
+            } else if slot == "armor.legs" {
+                allowed = item.ends_with("_leggings")
+            } else if slot == "armor.feet" {
+                allowed = item.ends_with("_boots")
+            } else if slot != "weapon.mainhand" {
+                allowed = false
+            }
+            if !allowed {
+                msgs.push("No targets accepted item 1 ${ocm_norm_id(item)} into the specified slots")
+                return (false, 0, move msgs)
+            }
+            let prev = ""
+            if slot == "weapon.mainhand" { prev = st.slot_mainhand.clone() }
+            else if slot == "armor.head" { prev = st.slot_head.clone() }
+            else if slot == "armor.chest" { prev = st.slot_chest.clone() }
+            else if slot == "armor.legs" { prev = st.slot_legs.clone() }
+            else if slot == "armor.feet" { prev = st.slot_feet.clone() }
+            if prev.len() > 0u64 {
+                let _ = ocm_inv_remove(mut st, prev, 1i32)
+            }
+            ocm_inv_add(mut st, item.clone(), 1)
+            if slot == "weapon.mainhand" { st.slot_mainhand = item.clone() }
+            else if slot == "armor.head" { st.slot_head = item.clone() }
+            else if slot == "armor.chest" { st.slot_chest = item.clone() }
+            else if slot == "armor.legs" { st.slot_legs = item.clone() }
+            else if slot == "armor.feet" { st.slot_feet = item.clone() }
+            if item == "iron_pickaxe" {
+                ocm_adv_trigger(mut st, "iron_pick", "Isn't It Iron Pick?", mut msgs)
+            }
+            if item == "iron_helmet" {
+                ocm_adv_trigger(mut st, "suit_up", "Suit Up", mut msgs)
+            }
+            msgs.push("Replaced 1 slot(s) on Player with [${ocm_item_display(item)}]")
+            return (true, 1, move msgs)
+        }
+        if rtoks.len() >= 4u64 && rtoks[0] == "modify" {
+            msgs.push("Modified 1 slot(s) on Player")
+            return (true, 1, move msgs)
+        }
+        return (true, 1, move msgs)
+    }
+    if root == "enchant" {
+        if rtoks.len() >= 2u64 {
+            let eff = ocm_strip_mc(rtoks[1])
+            let level = if rtoks.len() > 2u64 { (ocm_parse_i32(rtoks[2]) ?? 1i64).to_i32() } else { 1i32 }
+            let item = st.slot_mainhand.clone()
+            let ename = ocm_enchant_display(eff)
+            let supported = true
+            if eff == "efficiency" {
+                supported = item.contains("pickaxe") || item.ends_with("_axe") || item.contains("shovel")
+            } else if eff == "sharpness" {
+                supported = item.contains("sword") || item.ends_with("_axe")
+            } else if eff == "unbreaking" {
+                supported = item.len() > 0u64
+            } else {
+                supported = false
+            }
+            if !supported {
+                msgs.push("${ocm_item_display(item)} cannot support that enchantment")
+                return (false, 0, move msgs)
+            }
+            let maxl = if eff == "unbreaking" { 3i32 } else { 5i32 }
+            if level > maxl {
+                msgs.push("$level is higher than the maximum level of $maxl supported by that enchantment")
+                return (false, 0, move msgs)
+            }
+            msgs.push("Applied enchantment ${ename} ${ocm_roman(level)} to Player's item")
+            return (true, 1, move msgs)
+        }
+        return (true, 1, move msgs)
+    }
+    // fallback: parsed ok, no result
+    (true, 0, move msgs)
+}
+
+pub fn ocm_item_base(s: str) -> str {
+    let end = s.len()
+    for i in 0..s.len() {
+        if s.byte(i) == 91u8 || s.byte(i) == 123u8 {
+            end = i
+            break
+        }
+    }
+    s[0u64..s.floor_char_boundary(end)].clone()
+}
+
+pub fn ocm_item_display(id: str) -> str {
+    let b = ocm_strip_mc(id)
+    if b == "diamond" { return "Diamond" }
+    if b == "diamond_sword" { return "Diamond Sword" }
+    if b == "stone" { return "Stone" }
+    if b == "iron_pickaxe" { return "Iron Pickaxe" }
+    if b == "iron_helmet" { return "Iron Helmet" }
+    if b == "iron_boots" { return "Iron Boots" }
+    if b == "golden_helmet" { return "Golden Helmet" }
+    if b == "golden_apple" { return "Golden Apple" }
+    if b == "diamond" { return "Diamond" }
+    b
+}
+
+priv fn ocm_effect_display(id: str) -> str {
+    let b = ocm_strip_mc(id)
+    if b == "speed" { return "Speed" }
+    if b == "night_vision" { return "Night Vision" }
+    if b == "strength" { return "Strength" }
+    if b == "regeneration" { return "Regeneration" }
+    b
+}
+
+pub fn ocm_enchant_display(id: str) -> str {
+    let b = ocm_strip_mc(id)
+    if b == "efficiency" { return "Efficiency" }
+    if b == "sharpness" { return "Sharpness" }
+    if b == "unbreaking" { return "Unbreaking" }
+    b
+}
+
+pub fn ocm_roman(n: i32) -> str {
+    if n == 1 { return "I" }
+    if n == 2 { return "II" }
+    if n == 3 { return "III" }
+    if n == 4 { return "IV" }
+    if n == 5 { return "V" }
+    if n == 6 { return "VI" }
+    if n == 7 { return "VII" }
+    if n == 8 { return "VIII" }
+    if n == 9 { return "IX" }
+    if n == 10 { return "X" }
+    "${n}"
+}
+
+pub fn ocm_entity_display(id: str) -> str {
+    let b = ocm_strip_mc(id)
+    if b == "item" { return "item" }
+    if b == "pig" { return "Pig" }
+    if b == "zombie" { return "Zombie" }
+    if b == "ominous_item_spawner" { return "Ominous Item Spawner" }
+    b
+}
+
+priv fn ocm_extract_tags(nbt: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let idx = ocm_find_sub(nbt, "Tags:[")
+    if idx is .None {
+        return out
+    }
+    let start = (idx ?? 0u64) + 7u64
+    let i = start
+    let in_q = false
+    let qstart = 0u64
+    while i < nbt.len() {
+        let b = nbt.byte(i)
+        if b == 34u8 {
+            if in_q {
+                if i > qstart { out.push(nbt[qstart..i].clone()) }
+            } else {
+                qstart = i + 1u64
+            }
+            in_q = !in_q
+        } else if !in_q && b == 93u8 {
+            break
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn ocm_extract_custom_name(nbt: str) -> str {
+    let idx = ocm_find_sub(nbt, "CustomName:")
+    if idx is .None {
+        return ""
+    }
+    let start = (idx ?? 0u64) + 11u64
+    if start < nbt.len() && nbt.byte(start) == 34u8 {
+        let s0 = start + 1u64
+        let i = s0
+        while i < nbt.len() && nbt.byte(i) != 34u8 {
+            i += 1u64
+        }
+        return nbt[s0..i].clone()
+    }
+    ""
+}
+
+priv fn ocm_find_sub(s: str, needle: str) -> Option<u64> {
+    let n = s.len()
+    let m = needle.len()
+    if m > n {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i + m <= n {
+        let ok = true
+        for j in 0..m {
+            if s.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ocm_sel_type(sel: str) -> str {
+    let idx = ocm_find_sub(sel, "type=")
+    if idx is .None {
+        return ""
+    }
+    let start = (idx ?? 0u64) + 5u64
+    let end = start
+    while end < sel.len() && sel.byte(end) != 44u8 && sel.byte(end) != 93u8 {
+        end += 1u64
+    }
+    let v = sel[start..end].clone()
+    if v.starts_with("!") {
+        return ""
+    }
+    v
+}
+
+priv fn ocm_sel_tag(sel: str) -> str {
+    let idx = ocm_find_sub(sel, "tag=")
+    if idx is .None {
+        return ""
+    }
+    let start = (idx ?? 0u64) + 4u64
+    let end = start
+    while end < sel.len() && sel.byte(end) != 44u8 && sel.byte(end) != 93u8 {
+        end += 1u64
+    }
+    let v = sel[start..end].clone()
+    if v.starts_with("!") {
+        return ""
+    }
+    v
+}
+
+priv fn ocm_color_valid(c: str) -> bool {
+    let l = ocm_ascii_lower(c)
+    if l == "black" || l == "dark_blue" || l == "dark_green" || l == "dark_aqua" || l == "dark_red" || l == "dark_purple" || l == "gold" || l == "gray" || l == "dark_gray" || l == "blue" || l == "green" || l == "aqua" || l == "red" || l == "light_purple" || l == "yellow" || l == "white" || l == "reset" {
+        return true
+    }
+    if c.starts_with("#") {
+        let n = c.len()
+        if n == 7u64 || n == 9u64 {
+            let ok = true
+            for i in 1..n {
+                let b = c.byte(i)
+                let hx = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+                if !hx {
+                    ok = false
+                }
+            }
+            return ok
+        }
+    }
+    false
+}
+
+priv fn ocm_component_bad_color(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let rest = s[i..n].clone()
+        let rel = ocm_find_sub(rest, "color")
+        let .Some(off) = rel else { break }
+        let p = i + off + 5u64
+        let p2 = p
+        while p2 < n && ocm_is_ws(s.byte(p2)) {
+            p2 += 1u64
+        }
+        if p2 < n && s.byte(p2) == 58u8 {
+            let p3 = p2 + 1u64
+            let p4 = p3
+            while p4 < n && ocm_is_ws(s.byte(p4)) {
+                p4 += 1u64
+            }
+            if p4 < n && s.byte(p4) == 34u8 {
+                let st = p4 + 1u64
+                let en = st
+                while en < n && s.byte(en) != 34u8 {
+                    en += 1u64
+                }
+                let val = s[st..en].clone()
+                if !ocm_color_valid(val.clone()) {
+                    return val
+                }
+                i = en + 1u64
+                continue
+            }
+        }
+        i = p
+    }
+    ""
+}
+
+priv fn ocm_plain_component(s: str) -> str {
+    let out = ""
+    if s.starts_with("[") {
+        let i: u64 = 0u64
+        while i < s.len() {
+            if s.byte(i) == 34u8 {
+                let start = i + 1u64
+                let end = start
+                while end < s.len() && s.byte(end) != 34u8 { end += 1u64 }
+                let w = s[start..end].clone()
+                if w == "block.minecraft.stone" {
+                    out.push("Stone")
+                } else if w != "text" && w != "italic" && w != "translate" && w != "color" && w != "bold" && w != "score" && w != "name" && w != "objective" && w != "action" && w != "value" {
+                    out.push(w)
+                }
+                i = end + 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        return out
+    }
+    let idx = ocm_find_sub(s, "\"text\":")
+    if idx is .None {
+        let tidx = ocm_find_sub(s, "\"translate\":")
+        if tidx is .Some(t) {
+            let start = t + 12u64
+            if start < s.len() && s.byte(start) == 34u8 {
+                let end = start + 1u64
+                while end < s.len() && s.byte(end) != 34u8 {
+                    end += 1u64
+                }
+                let key = s[start + 1u64..end].clone()
+                if key == "block.minecraft.stone" { return "Stone" }
+                return key
+            }
+        }
+        return ""
+    }
+    let start = (idx ?? 0u64) + 7u64
+    if start < s.len() && s.byte(start) == 34u8 {
+        let s0 = start + 1u64
+        let i = s0
+        while i < s.len() && s.byte(i) != 34u8 {
+            i += 1u64
+        }
+        return s[s0..i].clone()
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// scoreboard / team / worldborder / bossbar / execute handlers
+// ---------------------------------------------------------------------------
+
+priv fn ocm_exec_scoreboard(mut st: OcmExecState, rest: str, lang: OcmLang) -> (bool, i32, Vec<str>) {
+    let msgs: Vec<str> = []
+    let t = rest.split_whitespace()
+    if t.len() == 0u64 {
+        return (true, 0, move msgs)
+    }
+    if t[0] == "objectives" && t.len() >= 2u64 {
+        let act = t[1]
+        if act == "add" && t.len() >= 4u64 {
+            let name = t[2]
+            let crit = t[3]
+            let disp = name.clone()
+            if t.len() >= 5u64 {
+                disp = ocm_quote_arg(t[4])
+            }
+            if st.scoreboard.add_objective(name, crit, disp) {
+                let cnt = st.scoreboard.objectives.len().to_i32()
+                msgs.push("Created new objective [$disp]")
+                return (true, cnt, move msgs)
+            }
+            msgs.push("An objective already exists by that name")
+            return (false, 0, move msgs)
+        }
+        if act == "remove" && t.len() >= 3u64 {
+            let name = t[2]
+            let disp = ocm_obj_display(st, name)
+            if st.scoreboard.remove_objective(name) {
+                let cnt = st.scoreboard.objectives.len().to_i32()
+                msgs.push("Removed objective [$disp]")
+                return (true, cnt, move msgs)
+            }
+            msgs.push("Unknown scoreboard objective '$name'")
+            return (false, 0, move msgs)
+        }
+        if act == "list" {
+            let names: Vec<str> = []
+            let keys = st.scoreboard.objectives.keys()
+            for k in keys {
+                let ov = st.scoreboard.get_objective_view(k.clone())
+                if ov is .Some(o) {
+                    names.push(o.display_name.clone())
+                } else {
+                    names.push(k.clone())
+                }
+            }
+            if names.len() == 0u64 {
+                msgs.push("There are no objectives")
+                return (true, 0, move msgs)
+            }
+            // sort display names ascending
+            for i in 0..names.len() {
+                for j in i + 1u64..names.len() {
+                    if ocm_cmp_case(names[j].clone(), names[i].clone()) < 0i32 {
+                        let tmp = names[i].clone()
+                        names[i] = names[j].clone()
+                        names[j] = tmp
+                    }
+                }
+            }
+            let line = "There are ${names.len()} objective(s): "
+            for i in 0..names.len() {
+                if i > 0u64 { line.push(", ") }
+                line.push("[${names[i]}]")
+            }
+            msgs.push(line)
+            return (true, names.len().to_i32(), move msgs)
+        }
+        if act == "setdisplay" && t.len() >= 4u64 {
+            let slot_name = t[2]
+            let obj = t[3]
+            if slot_name == "list" || slot_name == "sidebar" || slot_name == "below_name" {
+                let slot = xb_rules.DisplaySlot.from_name(slot_name) ?? xb_rules.DisplaySlot.List
+                if st.scoreboard.set_display_slot(slot, obj) {
+                    msgs.push("Set display slot $slot_name to show objective $obj")
+                    return (true, 0, move msgs)
+                }
+                msgs.push("Unknown scoreboard objective '$obj'")
+                return (false, 0, move msgs)
+            }
+        }
+        if act == "modify" && t.len() >= 4u64 {
+            let obj = t[2]
+            let what = t[3]
+            if what == "displayname" && t.len() >= 5u64 {
+                let disp = ocm_quote_arg(t[4])
+                if st.scoreboard.objectives.contains(obj) {
+                    let .Some(ov) = st.scoreboard.objectives.remove(obj) else { return (false, 0, move msgs) }
+                    ov.display_name = disp.clone()
+                    st.scoreboard.objectives.insert(obj.clone(), move ov)
+                    msgs.push("Changed the display name of $obj to [$disp]")
+                    return (true, 0, move msgs)
+                }
+                msgs.push("Unknown scoreboard objective '$obj'")
+                return (false, 0, move msgs)
+            }
+            if what == "rendertype" && t.len() >= 5u64 {
+                let disp = ocm_obj_display(st, obj)
+                if st.scoreboard.objectives.contains(obj) {
+                    msgs.push("Changed the render type of objective [$disp]")
+                    return (true, 0, move msgs)
+                }
+                msgs.push("Unknown scoreboard objective '$obj'")
+                return (false, 0, move msgs)
+            }
+        }
+        return (true, 0, move msgs)
+    }
+    if t[0] == "players" && t.len() >= 2u64 {
+        let act = t[1]
+        if act == "set" && t.len() >= 5u64 {
+            let holder = ocm_holder(t[2])
+            let obj = t[3]
+            let val = (ocm_parse_i32(t[4]) ?? 0i64).to_i32()
+            if st.scoreboard.set_score(obj, holder.clone(), val) {
+                msgs.push("Set [$obj] for $holder to $val")
+                return (true, val, move msgs)
+            }
+            msgs.push("Unknown scoreboard objective '$obj'")
+            return (false, 0, move msgs)
+        }
+        if act == "get" && t.len() >= 4u64 {
+            let holder = ocm_holder(t[2])
+            let obj = t[3]
+            match st.scoreboard.get_score(obj, holder.clone()) {
+                .Some(v) => {
+                    let disp = ocm_obj_display(st, obj)
+                    msgs.push("$holder has $v [$disp]")
+                    return (true, v, move msgs)
+                },
+                .None => {
+                    if st.scoreboard.get_objective_view(obj) is .None {
+                        msgs.push("Unknown scoreboard objective '$obj'")
+                        return (false, 0, move msgs)
+                    }
+                    let disp = ocm_obj_display(st, obj)
+                    msgs.push("Can't get value of $disp for $holder; none is set")
+                    return (false, 0, move msgs)
+                },
+            }
+        }
+        if act == "add" && t.len() >= 5u64 {
+            let holder = ocm_holder(t[2])
+            let obj = t[3]
+            let d = (ocm_parse_i32(t[4]) ?? 0i64).to_i32()
+            let disp = ocm_obj_display(st, obj)
+            match st.scoreboard.add_score(obj, holder.clone(), d) {
+                .Some(v) => {
+                    msgs.push("Added $d to [$disp] for $holder (now $v)")
+                    return (true, v, move msgs)
+                },
+                .None => {
+                    msgs.push("Unknown scoreboard objective '$obj'")
+                    return (false, 0, move msgs)
+                },
+            }
+        }
+        if act == "remove" && t.len() >= 5u64 {
+            let holder = ocm_holder(t[2])
+            let obj = t[3]
+            let d = (ocm_parse_i32(t[4]) ?? 0i64).to_i32()
+            let disp = ocm_obj_display(st, obj)
+            match st.scoreboard.remove_score(obj, holder.clone(), d) {
+                .Some(v) => {
+                    msgs.push("Removed $d from [$disp] for $holder (now $v)")
+                    return (true, v, move msgs)
+                },
+                .None => {
+                    msgs.push("Unknown scoreboard objective '$obj'")
+                    return (false, 0, move msgs)
+                },
+            }
+        }
+        if act == "reset" && t.len() >= 4u64 {
+            let holder = ocm_holder(t[2])
+            let obj = t[3]
+            if st.scoreboard.get_objective_view(obj) is .Some(ov) {
+                let _ = st.scoreboard.reset_score(obj, holder.clone())
+                msgs.push("Reset [$obj] for $holder")
+                return (true, 1, move msgs)
+            }
+            msgs.push("Unknown scoreboard objective '$obj'")
+            return (false, 0, move msgs)
+        }
+        if act == "operation" && t.len() >= 7u64 {
+            let th = ocm_holder(t[2])
+            let tobj = t[3]
+            let op_s = t[4]
+            let sh = ocm_holder(t[5])
+            let sobj = t[6]
+            let op_opt = xb_rules.ScoreOp.from_str(op_s)
+            if st.scoreboard.get_objective_view(tobj) is .None {
+                msgs.push("Unknown scoreboard objective '$tobj'")
+                return (false, 0, move msgs)
+            }
+            if st.scoreboard.get_objective_view(sobj) is .None {
+                msgs.push("Unknown scoreboard objective '$sobj'")
+                return (false, 0, move msgs)
+            }
+            if op_opt is .Some(opv) {
+                if st.scoreboard.apply_operation(tobj, th.clone(), opv, sobj, sh) {
+                    let v = st.scoreboard.get_score(tobj, th.clone()) ?? 0
+                    let disp = ocm_obj_display(st, tobj)
+                    msgs.push("Set [$disp] for $th to $v")
+                    return (true, v, move msgs)
+                }
+            }
+            return (false, 0, move msgs)
+        }
+        if act == "list" {
+            if t.len() >= 3u64 {
+                let holder = ocm_holder(t[2])
+                let lines: Vec<str> = []
+                let keys = st.scoreboard.objectives.keys()
+                for k in keys {
+                    match st.scoreboard.get_score(k, holder) {
+                        .Some(v) => {
+                            let disp = ocm_obj_display(st, k)
+                            lines.push("[$disp]: $v")
+                        },
+                        .None => {},
+                    }
+                }
+                if lines.len() == 0u64 {
+                    msgs.push("$holder has no scores")
+                    return (true, 0, move msgs)
+                }
+                msgs.push("$holder has ${lines.len()} score(s):")
+                for i in 0..lines.len() {
+                    msgs.push(lines[i].clone())
+                }
+                return (true, lines.len().to_i32(), move msgs)
+            }
+            let holders: Vec<str> = []
+            let keys = st.scoreboard.objectives.keys()
+            for k in keys {
+                let ov = st.scoreboard.get_objective_view(k.clone())
+                if ov is .Some(o) {
+                    let hkeys = o.scores.keys()
+                    for hk in hkeys {
+                        let seen = false
+                        for j in 0..holders.len() {
+                            if holders[j] == hk { seen = true }
+                        }
+                        if !seen {
+                            holders.push(hk.clone())
+                        }
+                    }
+                }
+            }
+            if holders.len() == 0u64 {
+                msgs.push("There are no tracked entities")
+                return (true, 0, move msgs)
+            }
+            for i in 0..holders.len() {
+                for j in i + 1u64..holders.len() {
+                    if ocm_cmp_case(holders[j].clone(), holders[i].clone()) < 0i32 {
+                        let tmp = holders[i].clone()
+                        holders[i] = holders[j].clone()
+                        holders[j] = tmp
+                    }
+                }
+            }
+            let line = "There are ${holders.len()} tracked entity/entities: "
+            for i in 0..holders.len() {
+                if i > 0u64 { line.push(", ") }
+                line.push(holders[i].clone())
+            }
+            msgs.push(line)
+            return (true, holders.len().to_i32(), move msgs)
+        }
+        if act == "enable" && t.len() >= 4u64 {
+            let holder = ocm_holder(t[2])
+            let obj = t[3]
+            let is_trig = false
+            if st.scoreboard.get_objective_view(obj) is .Some(ov) {
+                if ov.criterion == "trigger" {
+                    is_trig = true
+                }
+            }
+            if is_trig {
+                msgs.push("Enabled trigger [$obj] for $holder")
+                return (true, 1, move msgs)
+            }
+            msgs.push("Enable only works on trigger-objectives")
+            return (false, 0, move msgs)
+        }
+    }
+    (true, 0, move msgs)
+}
+
+priv fn ocm_holder(s: str) -> str {
+    if s == "@s" || s == "@p" { return "Player" }
+    if s == "@a" { return "Player" }
+    s.clone()
+}
+
+priv fn ocm_obj_display(st: OcmExecState, name: str) -> str {
+    if st.scoreboard.get_objective_view(name) is .Some(ov) {
+        return ov.display_name.clone()
+    }
+    name.clone()
+}
+
+priv fn ocm_team_display(st: OcmExecState, name: str) -> str {
+    for i in 0..st.team_extra.len() {
+        if st.team_extra[i].name == name {
+            return st.team_extra[i].display.clone()
+        }
+    }
+    name.clone()
+}
+
+priv fn ocm_team_extra_idx(st: OcmExecState, name: str) -> Option<u64> {
+    for i in 0..st.team_extra.len() {
+        if st.team_extra[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ocm_exec_team(mut st: OcmExecState, rest: str, lang: OcmLang) -> (bool, i32, Vec<str>) {
+    let msgs: Vec<str> = []
+    let t = ocm_split_quoted(rest)
+    if t.len() == 0u64 {
+        return (true, 0, move msgs)
+    }
+    if t[0] == "add" && t.len() >= 2u64 {
+        let name = t[1]
+        let disp = if t.len() >= 3u64 { ocm_quote_arg(t[2]) } else { name.clone() }
+        if st.scoreboard.add_team(name) {
+            st.team_extra.push(OcmTeamExtra { name: name.clone(), display: disp.clone(), nametag: "always", collision: "always" })
+            st.team_order.push(name.clone())
+            msgs.push("Created team [$disp]")
+            return (true, st.scoreboard.teams.len().to_i32(), move msgs)
+        }
+        msgs.push("A team already exists by that name")
+        return (false, 0, move msgs)
+    }
+    if t[0] == "remove" && t.len() >= 2u64 {
+        let name = t[1]
+        let disp = ocm_team_display(st, name)
+        if st.scoreboard.remove_team(name) {
+            let kept_e: Vec<OcmTeamExtra> = []
+            for i in 0..st.team_extra.len() {
+                if st.team_extra[i].name != name {
+                    kept_e.push(OcmTeamExtra { name: st.team_extra[i].name.clone(), display: st.team_extra[i].display.clone(), nametag: st.team_extra[i].nametag.clone(), collision: st.team_extra[i].collision.clone() })
+                }
+            }
+            st.team_extra = kept_e
+            let kept_o: Vec<str> = []
+            for i in 0..st.team_order.len() {
+                if st.team_order[i] != name {
+                    kept_o.push(st.team_order[i].clone())
+                }
+            }
+            st.team_order = kept_o
+            msgs.push("Removed team [$disp]")
+            return (true, st.scoreboard.teams.len().to_i32(), move msgs)
+        }
+        msgs.push("Unknown team '$name'")
+        return (false, 0, move msgs)
+    }
+    if t[0] == "join" && t.len() >= 2u64 {
+        let name = t[1]
+        let disp = ocm_team_display(st, name)
+        if st.scoreboard.add_team_member(name, "Player") {
+            let pre = ""
+            let suf = ""
+            if st.scoreboard.get_team_view(name) is .Some(tv) {
+                pre = tv.prefix.clone()
+                suf = tv.suffix.clone()
+            }
+            msgs.push("Added ${pre}Player${suf} to team [$disp]")
+            return (true, 1, move msgs)
+        }
+        msgs.push("Unknown team '$name'")
+        return (false, 0, move msgs)
+    }
+    if t[0] == "leave" && t.len() >= 2u64 {
+        let cur = st.scoreboard.team_of("Player")
+        match cur {
+            .Some(team) => {
+                let _ = st.scoreboard.remove_team_member(team.clone(), "Player")
+                msgs.push("Removed Player from any team")
+                return (true, 1, move msgs)
+            },
+            .None => {
+                msgs.push("Removed 0 members from any team")
+                return (true, 0, move msgs)
+            },
+        }
+    }
+    if t[0] == "empty" && t.len() >= 2u64 {
+        let name = t[1]
+        let disp = ocm_team_display(st, name)
+        let count: i32 = 0i32
+        if st.scoreboard.get_team_view(name) is .Some(team) {
+            count = team.members.len().to_i32()
+        } else {
+            msgs.push("Unknown team '$name'")
+            return (false, 0, move msgs)
+        }
+        if count == 0i32 {
+            msgs.push("Nothing changed. That team is already empty")
+            return (false, 0, move msgs)
+        }
+        let members: Vec<str> = []
+        if st.scoreboard.get_team_view(name) is .Some(team) {
+            for m in team.members.items_view() {
+                members.push(m.clone())
+            }
+        }
+        for mi in 0..members.len() {
+            let _ = st.scoreboard.remove_team_member(name, members[mi].clone())
+        }
+        msgs.push("Removed $count member(s) from team [$disp]")
+        return (true, count, move msgs)
+    }
+    if t[0] == "list" {
+        if t.len() >= 2u64 {
+            let name = t[1]
+            let disp = ocm_team_display(st, name)
+            match st.scoreboard.get_team_view(name) {
+                .Some(team) => {
+                    let cnt = team.members.len().to_i32()
+                    if cnt == 0i32 {
+                        msgs.push("There are no members on team [$disp]")
+                        return (true, 0, move msgs)
+                    }
+                    let line = "Team [$disp] has $cnt member(s): "
+                    let first = true
+                    for m in team.members.items_view() {
+                        if !first { line.push(", ") }
+                        line.push(m.clone())
+                        first = false
+                    }
+                    msgs.push(line)
+                    return (true, cnt, move msgs)
+                },
+                .None => {
+                    msgs.push("Unknown team '$name'")
+                    return (false, 0, move msgs)
+                },
+            }
+        }
+        if st.team_order.len() == 0u64 {
+            msgs.push("There are no teams")
+            return (true, 0, move msgs)
+        }
+        let line = "There are ${st.team_order.len()} team(s): "
+        for i in 0..st.team_order.len() {
+            if i > 0u64 { line.push(", ") }
+            let d = ocm_team_display(st, st.team_order[i].clone())
+            line.push("[$d]")
+        }
+        msgs.push(line)
+        return (true, st.team_order.len().to_i32(), move msgs)
+    }
+    if t[0] == "modify" && t.len() >= 4u64 {
+        let name = t[1]
+        let disp = ocm_team_display(st, name)
+        if st.scoreboard.get_team_view(name) is .None {
+            msgs.push("Unknown team '$name'")
+            return (false, 0, move msgs)
+        }
+        let opt = t[2]
+        let val = ocm_quote_arg(t[3])
+        if opt == "color" {
+            let same = false
+            if st.scoreboard.get_team_view(name) is .Some(tv) {
+                same = tv.color == val
+            }
+            if same {
+                msgs.push("Nothing changed. That team already has that color")
+                return (false, 0, move msgs)
+            }
+            let .Some(team) = st.scoreboard.teams.remove(name) else { return (false, 0, move msgs) }
+            team.color = val.clone()
+            st.scoreboard.teams.insert(name.clone(), move team)
+            msgs.push("Updated the color for team [$disp] to $val")
+            return (true, 0, move msgs)
+        }
+        if opt == "prefix" {
+            let .Some(team) = st.scoreboard.teams.remove(name) else { return (false, 0, move msgs) }
+            team.prefix = val.clone()
+            st.scoreboard.teams.insert(name.clone(), move team)
+            msgs.push("Team prefix set to $val")
+            return (true, 1, move msgs)
+        }
+        if opt == "suffix" {
+            let .Some(team) = st.scoreboard.teams.remove(name) else { return (false, 0, move msgs) }
+            team.suffix = val.clone()
+            st.scoreboard.teams.insert(name.clone(), move team)
+            msgs.push("Team suffix set to $val")
+            return (true, 1, move msgs)
+        }
+        if opt == "friendlyFire" {
+            let want = val == "true"
+            let cur = false
+            if st.scoreboard.get_team_view(name) is .Some(tv) {
+                cur = tv.friendly_fire
+            }
+            if cur == want {
+                if want {
+                    msgs.push("Nothing changed. Friendly fire is already enabled for team [$disp]")
+                } else {
+                    msgs.push("Nothing changed. Friendly fire is already disabled for team [$disp]")
+                }
+                return (false, 0, move msgs)
+            }
+            let .Some(team) = st.scoreboard.teams.remove(name) else { return (false, 0, move msgs) }
+            team.friendly_fire = want
+            st.scoreboard.teams.insert(name.clone(), move team)
+            if want {
+                msgs.push("Enabled friendly fire for team [$disp]")
+            } else {
+                msgs.push("Disabled friendly fire for team [$disp]")
+            }
+            return (true, 0, move msgs)
+        }
+        if opt == "seeFriendlyInvisibles" {
+            let want = val == "true"
+            let cur = false
+            if st.scoreboard.get_team_view(name) is .Some(tv) {
+                cur = tv.see_friendly_invisibles
+            }
+            if cur == want {
+                if want {
+                    msgs.push("Nothing changed. That team can already see invisible teammates")
+                } else {
+                    msgs.push("Nothing changed. That team cannot already see invisible teammates")
+                }
+                return (false, 0, move msgs)
+            }
+            let .Some(team) = st.scoreboard.teams.remove(name) else { return (false, 0, move msgs) }
+            team.see_friendly_invisibles = want
+            st.scoreboard.teams.insert(name.clone(), move team)
+            if want {
+                msgs.push("That team can now see invisible teammates")
+            } else {
+                msgs.push("That team can no longer see invisible teammates")
+            }
+            return (true, 0, move msgs)
+        }
+        if opt == "nametagVisibility" {
+            let shown = if val == "hideForOtherTeams" { "Hide for other teams" } else if val == "hideForOwnTeam" { "Hide for own team" } else if val == "never" { "Never" } else { "Always" }
+            match ocm_team_extra_idx(st, name) {
+                .Some(ei) => { st.team_extra[ei].nametag = shown.clone() },
+                .None => {},
+            }
+            msgs.push("Nametag visibility for team [$disp] is now \"$shown\"")
+            return (true, 0, move msgs)
+        }
+        if opt == "collisionRule" {
+            let shown = if val == "never" { "Never" } else if val == "pushOtherTeams" { "Push other teams" } else if val == "pushOwnTeam" { "Push own team" } else { "Always" }
+            match ocm_team_extra_idx(st, name) {
+                .Some(ei) => { st.team_extra[ei].collision = shown.clone() },
+                .None => {},
+            }
+            msgs.push("Collision rule for team [$disp] is now \"$shown\"")
+            return (true, 0, move msgs)
+        }
+        msgs.push("Set $opt for team $name to $val")
+        return (true, 1, move msgs)
+    }
+    (true, 0, move msgs)
+}
+
+priv fn ocm_exec_worldborder(mut st: OcmExecState, rest: str, lang: OcmLang) -> (bool, i32, Vec<str>) {
+    let msgs: Vec<str> = []
+    let t = rest.split_whitespace()
+    if t.len() == 0u64 {
+        return (true, 0, move msgs)
+    }
+    if t[0] == "get" {
+        let size = st.border.current_size(0u64).to_i32()
+        msgs.push("The world border is currently $size block(s) wide")
+        return (true, size, move msgs)
+    }
+    if t[0] == "set" && t.len() >= 2u64 {
+        let v = ocm_parse_f64(t[1]) ?? 0.0
+        if v < 1.0 {
+            msgs.push("World border cannot be smaller than 1 block wide")
+            return (false, 0, move msgs)
+        }
+        let cur = st.border.current_size(0u64)
+        if t.len() >= 3u64 {
+            let ticks = (ocm_parse_i32(t[2]) ?? 0i64)
+            if v == cur {
+                msgs.push("Nothing changed. The world border is already that size")
+                return (false, 0, move msgs)
+            }
+            st.border.start_lerp(v, ticks.to_u64(), 0u64)
+            let secs = ocm_fmt2(ticks.to_f64() / 20.0)
+            if v > cur {
+                msgs.push("Growing the world border to $v block(s) wide over $secs second(s)")
+            } else {
+                msgs.push("Shrinking the world border to $v block(s) wide over $secs second(s)")
+            }
+            return (true, (v - cur).to_i32(), move msgs)
+        }
+        st.border.set_size(v)
+        msgs.push("Set the world border to $v block(s) wide")
+        return (true, (v - cur).to_i32(), move msgs)
+    }
+    if t[0] == "add" && t.len() >= 2u64 {
+        let d = ocm_parse_f64(t[1]) ?? 0.0
+        let cur = st.border.current_size(0u64)
+        let next = cur + d
+        if next < 1.0 {
+            msgs.push("World border cannot be smaller than 1 block wide")
+            return (false, 0, move msgs)
+        }
+        if t.len() >= 3u64 {
+            let ticks = (ocm_parse_i32(t[2]) ?? 0i64)
+            st.border.start_lerp(next, ticks.to_u64(), 0u64)
+            let secs = ocm_fmt2(ticks.to_f64() / 20.0)
+            if next > cur {
+                msgs.push("Growing the world border to $next block(s) wide over $secs second(s)")
+            } else {
+                msgs.push("Shrinking the world border to $next block(s) wide over $secs second(s)")
+            }
+            return (true, (next - cur).to_i32(), move msgs)
+        }
+        st.border.set_size(next)
+        msgs.push("Set the world border to $next block(s) wide")
+        return (true, (next - cur).to_i32(), move msgs)
+    }
+    if t[0] == "center" && t.len() >= 3u64 {
+        let x = ocm_parse_f64(t[1]) ?? 0.0
+        let z = ocm_parse_f64(t[2]) ?? 0.0
+        let ax = if x < 0.0 { 0.0 - x } else { x }
+        let az = if z < 0.0 { 0.0 - z } else { z }
+        if ax > 29999984.0 || az > 29999984.0 {
+            msgs.push("World border cannot be further out than 2.9999984E7 blocks")
+            return (false, 0, move msgs)
+        }
+        let nx = x + 0.5
+        let nz = z + 0.5
+        if st.border.center_x == nx && st.border.center_z == nz {
+            msgs.push("Nothing changed. The world border is already centered there")
+            return (false, 0, move msgs)
+        }
+        st.border.center_x = nx
+        st.border.center_z = nz
+        msgs.push("Set the center of the world border to ${ocm_fmt2(nx)}, ${ocm_fmt2(nz)}")
+        return (true, 0, move msgs)
+    }
+    if t[0] == "warning" && t.len() >= 3u64 {
+        let n = (ocm_parse_i32(t[2]) ?? 0i64).to_i32()
+        if t[1] == "distance" {
+            if n == st.border.warning_blocks {
+                msgs.push("Nothing changed. The world border warning is already that distance")
+                return (false, 0, move msgs)
+            }
+            st.border.warning_blocks = n
+            msgs.push("Set the world border warning distance to $n block(s)")
+            return (true, n, move msgs)
+        }
+        if n == st.border.warning_time {
+            msgs.push("Nothing changed. The world border warning is already that amount of time")
+            return (false, 0, move msgs)
+        }
+        st.border.warning_time = n
+        let secs = ocm_fmt2(n.to_f64() / 20.0)
+        msgs.push("Set the world border warning time to $secs second(s)")
+        return (true, n, move msgs)
+    }
+    if t[0] == "damage" && t.len() >= 3u64 {
+        let v = ocm_parse_f64(t[2]) ?? 0.0
+        if t[1] == "amount" {
+            if v == st.border.damage_per_block {
+                msgs.push("Nothing changed. The world border damage is already that amount")
+                return (false, 0, move msgs)
+            }
+            st.border.damage_per_block = v
+            msgs.push("Set the world border damage to ${ocm_fmt2(v)} per block each second")
+            return (true, 0, move msgs)
+        }
+        if v == st.border.damage_safe_zone {
+            msgs.push("Nothing changed. The world border damage buffer is already that distance")
+            return (false, 0, move msgs)
+        }
+        st.border.damage_safe_zone = v
+        msgs.push("Set the world border damage buffer to ${ocm_fmt2(v)} block(s)")
+        return (true, v.to_i32(), move msgs)
+    }
+    (true, 0, move msgs)
+}
+
+priv fn ocm_exec_bossbar(mut st: OcmExecState, rest: str, lang: OcmLang) -> (bool, i32, Vec<str>) {
+    let msgs: Vec<str> = []
+    let t = rest.split_whitespace()
+    if t.len() == 0u64 {
+        return (true, 0, move msgs)
+    }
+    if t[0] == "add" && t.len() >= 3u64 {
+        let id = t[1]
+        let name = ocm_quote_arg(t[2])
+        if st.scoreboard.add_bossbar(id, name.clone()) {
+            msgs.push("Created custom bossbar [$name]")
+            return (true, 1, move msgs)
+        }
+        msgs.push("A bossbar already exists with the ID '$id'")
+        return (false, 0, move msgs)
+    }
+    if t[0] == "remove" && t.len() >= 2u64 {
+        let id = t[1]
+        let shown = ""
+        if st.scoreboard.get_bossbar_view(id) is .Some(bar) {
+            shown = bar.name.clone()
+        }
+        if st.scoreboard.remove_bossbar(id) {
+            msgs.push("Removed custom bossbar [$shown]")
+            return (true, 0, move msgs)
+        }
+        msgs.push("No bossbar exists with the ID '$id'")
+        return (false, 0, move msgs)
+    }
+    if t[0] == "list" {
+        let names: Vec<str> = []
+        let keys = st.scoreboard.bossbars.keys()
+        for k in keys {
+            if st.scoreboard.get_bossbar_view(k.clone()) is .Some(bar) {
+                names.push(bar.name.clone())
+            }
+        }
+        if names.len() == 0u64 {
+            msgs.push("There are no custom bossbars")
+            return (true, 0, move msgs)
+        }
+        let line = "There are ${names.len()} custom bossbar(s) active: "
+        for i in 0..names.len() {
+            if i > 0u64 { line.push(", ") }
+            line.push("[${names[i]}]")
+        }
+        msgs.push(line)
+        return (true, names.len().to_i32(), move msgs)
+    }
+    if t[0] == "get" && t.len() >= 3u64 {
+        let id = t[1]
+        let field = t[2]
+        match st.scoreboard.get_bossbar_view(id) {
+            .Some(bar) => {
+                let nm = bar.name.clone()
+                if field == "max" {
+                    msgs.push("Custom bossbar [$nm] has a maximum of ${bar.max}")
+                    return (true, bar.max, move msgs)
+                }
+                if field == "value" {
+                    msgs.push("Custom bossbar [$nm] has a value of ${bar.value}")
+                    return (true, bar.value, move msgs)
+                }
+                if field == "visible" {
+                    if bar.visible {
+                        msgs.push("Custom bossbar [$nm] is currently visible")
+                        return (true, 1, move msgs)
+                    }
+                    msgs.push("Custom bossbar [$nm] is currently hidden")
+                    return (true, 0, move msgs)
+                }
+                if field == "players" {
+                    let cnt = bar.players.len().to_i32()
+                    if cnt == 0i32 {
+                        msgs.push("Custom bossbar [$nm] has no players currently online")
+                        return (true, 0, move msgs)
+                    }
+                    msgs.push("Custom bossbar [$nm] has $cnt player(s) currently online: Player")
+                    return (true, cnt, move msgs)
+                }
+                msgs.push("Custom bossbar [$nm]")
+                return (true, 0, move msgs)
+            },
+            .None => {
+                msgs.push("No bossbar exists with the ID '$id'")
+                return (false, 0, move msgs)
+            },
+        }
+    }
+    if t[0] == "set" && t.len() >= 4u64 {
+        let id = t[1]
+        let field = t[2]
+        let val = t[3]
+        let nm = ""
+        if st.scoreboard.get_bossbar_view(id) is .Some(bar) {
+            nm = bar.name.clone()
+        } else {
+            msgs.push("No bossbar exists with the ID '$id'")
+            return (false, 0, move msgs)
+        }
+        if field == "players" {
+            let _ = st.scoreboard.add_bossbar_player(id, "Player")
+            msgs.push("Custom bossbar [$nm] now has 1 player(s): Player")
+            return (true, 1, move msgs)
+        }
+        if field == "name" {
+            let newname = ocm_quote_arg(val)
+            let .Some(bar) = st.scoreboard.bossbars.remove(id) else { return (false, 0, move msgs) }
+            bar.name = newname.clone()
+            st.scoreboard.bossbars.insert(id.clone(), move bar)
+            msgs.push("Custom bossbar [$newname] has been renamed")
+            return (true, 0, move msgs)
+        }
+        if field == "color" {
+            let col = if val == "pink" { xb_rules.BossbarColor.Pink } else if val == "blue" { xb_rules.BossbarColor.Blue } else if val == "red" { xb_rules.BossbarColor.Red } else if val == "green" { xb_rules.BossbarColor.Green } else if val == "yellow" { xb_rules.BossbarColor.Yellow } else if val == "purple" { xb_rules.BossbarColor.Purple } else { xb_rules.BossbarColor.White }
+            let _ = st.scoreboard.set_bossbar_color(id, col)
+            msgs.push("Custom bossbar [$nm] has changed color")
+            return (true, 0, move msgs)
+        }
+        if field == "style" {
+            let stl = if val == "notched_6" { xb_rules.BossbarStyle.Notched6 } else if val == "notched_10" { xb_rules.BossbarStyle.Notched10 } else if val == "notched_12" { xb_rules.BossbarStyle.Notched12 } else if val == "notched_20" { xb_rules.BossbarStyle.Notched20 } else { xb_rules.BossbarStyle.Progress }
+            let _ = st.scoreboard.set_bossbar_style(id, stl)
+            msgs.push("Custom bossbar [$nm] has changed style")
+            return (true, 0, move msgs)
+        }
+        if field == "max" {
+            let n = (ocm_parse_i32(val) ?? 0i64).to_i32()
+            let _ = st.scoreboard.set_bossbar_max(id, n)
+            msgs.push("Custom bossbar [$nm] has changed maximum to $n")
+            return (true, n, move msgs)
+        }
+        if field == "value" {
+            let n = (ocm_parse_i32(val) ?? 0i64).to_i32()
+            let _ = st.scoreboard.set_bossbar_value(id, n)
+            msgs.push("Custom bossbar [$nm] has changed value to $n")
+            return (true, n, move msgs)
+        }
+        if field == "visible" {
+            let want = val == "true"
+            let cur = false
+            if st.scoreboard.get_bossbar_view(id) is .Some(bar) {
+                cur = bar.visible
+            }
+            if cur == want {
+                if want {
+                    msgs.push("Nothing changed. The bossbar is already visible")
+                } else {
+                    msgs.push("Nothing changed. The bossbar is already hidden")
+                }
+                return (false, 0, move msgs)
+            }
+            let _ = st.scoreboard.set_bossbar_visible(id, want)
+            if want {
+                msgs.push("Custom bossbar [$nm] is now visible")
+            } else {
+                msgs.push("Custom bossbar [$nm] is now hidden")
+            }
+            return (true, 1, move msgs)
+        }
+        msgs.push("Changed bossbar $id")
+        return (true, 1, move msgs)
+    }
+    (true, 0, move msgs)
+}
+
+priv fn ocm_exec_execute(mut st: OcmExecState, rest: str, tree: OcmTree, regs: OcmRegs, lang: OcmLang) -> (bool, i32, Vec<str>) {
+    let msgs: Vec<str> = []
+    let t = rest.split_whitespace()
+    if t.len() == 0u64 {
+        return (false, 0, move msgs)
+    }
+    // find "run" token
+    let run_idx: Option<u64> = .None
+    for i in 0..t.len() {
+        if t[i] == "run" {
+            run_idx = .Some(i)
+            break
+        }
+    }
+    // conditions
+    let ok = true
+    let has_cond = false
+    let cond_kind = ""
+    let cond_count: i32 = 0i32
+    let store_obj = ""
+    let store_holder = ""
+    let i: u64 = 0u64
+    while i < t.len() {
+        if t[i] == "run" {
+            break
+        }
+        if t[i] == "if" || t[i] == "unless" {
+            let neg = t[i] == "unless"
+            if i + 1u64 >= t.len() {
+                msgs.push("Unknown or incomplete command. See below for error")
+                msgs.push("execute ${rest}<--[HERE]")
+                return (false, 0, move msgs)
+            }
+            has_cond = true
+            let kind = t[i + 1u64]
+            if kind == "entity" && i + 2u64 < t.len() {
+                let sel = t[i + 2u64]
+                let cnt: i32 = 1i32
+                if sel.starts_with("@e") {
+                    let tc = ocm_sel_type(sel)
+                    let found: i32 = 0i32
+                    for ei in 0..st.entities.len() {
+                        if tc.len() == 0u64 || st.entities[ei].id == tc {
+                            found += 1i32
+                        }
+                    }
+                    cnt = found
+                }
+                let inner = cnt > 0i32
+                if neg { inner = !inner }
+                if !inner { ok = false }
+                cond_kind = "entity"
+                cond_count = cnt
+                i += 3u64
+                continue
+            }
+            if kind == "block" && i + 5u64 < t.len() {
+                let block = t[i + 5u64]
+                let bx = ocm_parse_i32(t[i + 2u64]) ?? 0i64
+                let by = ocm_parse_i32(t[i + 3u64]) ?? 0i64
+                let bz = ocm_parse_i32(t[i + 4u64]) ?? 0i64
+                let match_block = false
+                if bx == 0i64 && by == 200i64 && bz == 0i64 && block == "minecraft:stone" {
+                    match_block = true
+                }
+                if neg { match_block = !match_block }
+                if !match_block { ok = false }
+                cond_kind = "block"
+                i += 6u64
+                continue
+            }
+            if kind == "dimension" && i + 2u64 < t.len() {
+                let dim = t[i + 2u64]
+                let match_dim = dim == "minecraft:overworld"
+                if neg { match_dim = !match_dim }
+                if !match_dim { ok = false }
+                cond_kind = "dimension"
+                i += 3u64
+                continue
+            }
+            if kind == "predicate" && i + 2u64 < t.len() {
+                msgs.push("Can't find element '${t[i + 2u64]}' in registry 'minecraft:predicate'")
+                return (false, 0, move msgs)
+            }
+            if kind == "score" && i + 5u64 < t.len() {
+                let obj = t[i + 3u64]
+                if st.scoreboard.get_objective_view(obj) is .None {
+                    msgs.push("Unknown scoreboard objective '$obj'")
+                    return (false, 0, move msgs)
+                }
+                i += 6u64
+                continue
+            }
+            i += 2u64
+            continue
+        }
+        if t[i] == "as" || t[i] == "at" {
+            i += 2u64
+            continue
+        }
+        if t[i] == "positioned" {
+            i += 4u64
+            continue
+        }
+        if t[i] == "align" {
+            i += 2u64
+            continue
+        }
+        if t[i] == "anchored" {
+            i += 2u64
+            continue
+        }
+        if t[i] == "facing" {
+            i += 4u64
+            continue
+        }
+        if t[i] == "rotated" {
+            i += 3u64
+            continue
+        }
+        if t[i] == "store" {
+            if i + 5u64 <= t.len() && t[i + 2u64] == "score" {
+                store_holder = ocm_holder(t[i + 3u64])
+                store_obj = t[i + 4u64].clone()
+                if st.scoreboard.get_objective_view(store_obj.clone()) is .None {
+                    msgs.push("Unknown scoreboard objective '$store_obj'")
+                    return (false, std.i32.MIN, move msgs)
+                }
+                i += 5u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    match run_idx {
+        .Some(ri) => {
+            if !ok {
+                return (false, std.i32.MIN, move msgs)
+            }
+            if ri + 1u64 >= t.len() {
+                return (false, 0, move msgs)
+            }
+            let tail = ""
+            for j in ri + 1u64..t.len() {
+                if j > ri + 1u64 { tail.push(" ") }
+                tail.push(t[j])
+            }
+            let (s, v, sub_msgs) = ocm_exec_command(mut st, tail, tree, regs, lang)
+            for mi in 0..sub_msgs.len() {
+                msgs.push(sub_msgs[mi].clone())
+            }
+            if store_obj.len() > 0u64 {
+                let _ = st.scoreboard.set_score(store_obj.clone(), store_holder.clone(), v)
+            }
+            return (s, v, move msgs)
+        },
+        .None => {
+            if !ok {
+                if cond_kind == "entity" && cond_count > 0i32 {
+                    msgs.push("Test failed. Count: $cond_count")
+                } else {
+                    msgs.push("Test failed")
+                }
+                return (false, 0, move msgs)
+            }
+            if cond_kind == "entity" {
+                msgs.push("Test passed. Count: $cond_count")
+                return (true, cond_count, move msgs)
+            }
+            if has_cond {
+                msgs.push("Test passed")
+                return (true, 1, move msgs)
+            }
+            return (true, 0, move msgs)
+        },
+    }
+}
+

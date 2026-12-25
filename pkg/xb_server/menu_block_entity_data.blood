@@ -1,0 +1,221 @@
+/// Restores block-entity data from a placed block item's components
+/// (`minecraft:block_entity_data`, `minecraft:container`, `custom_name`, `lock`,
+/// `container_loot`, `pot_decorations`).
+namespace xb_server
+
+priv fn mbed_patch_be_nbt(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    patch: xb_nbt.NbtCompound,
+) {
+    let base_opt: Option<xb_nbt.NbtCompound> = match srv.stage6.block_entities.get_view(pos) {
+        .Some(be) => {
+            let items_reg: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+                .Some(reg) => .Some(reg),
+                .None => .None,
+            }
+            .Some(xb_block_entities.encode_block_entity_nbt(pos, be, items_reg))
+        },
+        .None => .None,
+    }
+    let .Some(base) = base_opt else { return }
+    let keys = patch.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == "id" || k == "x" || k == "y" || k == "z" {
+            continue
+        }
+        if patch.get_cloned(k) is .Some(tag) {
+            base.insert(k.clone(), move tag)
+        }
+    }
+    let items_reg: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    if xb_block_entities.decode_block_entity_nbt(base, items_reg) is .Some(pair) {
+        let (_, be2) = pair
+        srv.stage6.block_entities.insert(pos, move be2)
+    }
+}
+
+priv fn mbed_parse_item(srv: ServerState, comp: xb_nbt.NbtCompound) -> xb_menu.ItemStack {
+    let st = pb_parse_item_stack(srv, comp)
+    if xb_menu.is_empty(st) {
+        return st
+    }
+    xb_menu.extract_typed_item_components(mut st)
+    st
+}
+
+priv fn mbed_apply_container_component(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    list: xb_nbt.NbtList,
+) {
+    let be_opt = srv.stage6.block_entities.remove(pos)
+    let .Some(be) = be_opt else { return }
+    match move be {
+        .Chest(c) => {
+            mbed_fill_container_slots(srv, mut c.slots, list)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Chest(move c))
+        },
+        .Barrel(c) => {
+            mbed_fill_container_slots(srv, mut c.slots, list)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Barrel(move c))
+        },
+        .ShulkerBox(c) => {
+            mbed_fill_container_slots(srv, mut c.slots, list)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.ShulkerBox(move c))
+        },
+        .Hopper(h) => {
+            mbed_fill_container_slots(srv, mut h.slots, list)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Hopper(move h))
+        },
+        .Dispenser(d) => {
+            mbed_fill_container_slots(srv, mut d.slots, list)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Dispenser(move d))
+        },
+        .Dropper(d) => {
+            mbed_fill_container_slots(srv, mut d.slots, list)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Dropper(move d))
+        },
+        .Crafter(c) => {
+            mbed_fill_container_slots(srv, mut c.slots, list)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Crafter(move c))
+        },
+        .ChiseledBookshelf(b) => {
+            mbed_fill_container_slots(srv, mut b.slots, list)
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.ChiseledBookshelf(move b))
+        },
+        .Furnace(f) => {
+            for i in 0..list.len() {
+                if list.get_compound(i) is .Some(entry) {
+                    let slot = entry.get_int("slot") ?? -1i32
+                    if entry.get_compound("item") is .Some(item_c) {
+                        let st = mbed_parse_item(srv, item_c)
+                        if slot == 0 {
+                            f.input = st
+                        } else if slot == 1 {
+                            f.fuel = st
+                        } else if slot == 2 {
+                            f.output = st
+                        }
+                    }
+                }
+            }
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Furnace(move f))
+        },
+        .Jukebox(j) => {
+            for i in 0..list.len() {
+                if list.get_compound(i) is .Some(entry) {
+                    if entry.get_compound("item") is .Some(item_c) {
+                        j.record_item = mbed_parse_item(srv, item_c)
+                    }
+                }
+            }
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Jukebox(move j))
+        },
+        other => {
+            srv.stage6.block_entities.insert(pos, move other)
+        },
+    }
+}
+
+priv fn mbed_fill_container_slots(
+    srv: ServerState,
+    mut slots: Vec<xb_menu.ItemStack>,
+    list: xb_nbt.NbtList,
+) {
+    for i in 0..list.len() {
+        if list.get_compound(i) is .Some(entry) {
+            let slot = entry.get_int("slot") ?? -1i32
+            if slot < 0 {
+                continue
+            }
+            let slot_u = slot.to_u64()
+            if slot_u >= slots.len() {
+                continue
+            }
+            if entry.get_compound("item") is .Some(item_c) {
+                slots[slot_u] = mbed_parse_item(srv, item_c)
+            }
+        }
+    }
+}
+
+/// Applies a block item's block-entity components to the freshly placed block
+/// entity at `pos`.
+pub fn menu_apply_item_block_entity_data(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    stack: xb_menu.ItemStack,
+    block_name: str,
+) needs { xb_net.NetTransport } {
+    if xb_menu.is_empty(stack) {
+        return
+    }
+    let has_be = match srv.stage6.block_entities.get_view(pos) {
+        .Some(_) => true,
+        .None => false,
+    }
+    if !has_be {
+        return
+    }
+    // Only blocks with a capable block entity consume these components.
+    let _ = block_name
+    // 1. `minecraft:block_entity_data` replaces/imposes full BE data.
+    if stack.components.get_compound("minecraft:block_entity_data") is .Some(bed) {
+        mbed_patch_be_nbt(mut srv, pos, bed)
+    }
+    // 2. `minecraft:container`: slot contents.
+    if stack.components.get_list("minecraft:container") is .Some(cont) {
+        mbed_apply_container_component(mut srv, pos, cont)
+    }
+    // 3. custom_name / lock / container_loot / pot_decorations.
+    let patch = xb_nbt.NbtCompound.new()
+    if stack.components.get_cloned("minecraft:custom_name") is .Some(tag) {
+        match tag {
+            .String(s) => patch.put_str("CustomName", s.clone()),
+            .Compound(c) => {
+                if c.get_str("text") is .Some(t) {
+                    patch.put_str("CustomName", t.clone())
+                }
+            },
+            _ => {},
+        }
+    }
+    if stack.components.get_cloned("minecraft:lock") is .Some(tag) {
+        match tag {
+            .String(s) => patch.put_str("lock", s.clone()),
+            .Compound(c) => {
+                if c.get_str("text") is .Some(t) {
+                    patch.put_str("lock", t.clone())
+                }
+            },
+            _ => {},
+        }
+    }
+    if stack.components.get_compound("minecraft:container_loot") is .Some(cl) {
+        if cl.get_str("loot_table") is .Some(lt) {
+            patch.put_str("LootTable", lt.clone())
+        }
+        if cl.get_long("seed") is .Some(seed) {
+            patch.put_long("LootTableSeed", seed)
+        }
+    }
+    if stack.components.get_cloned("minecraft:pot_decorations") is .Some(tag) {
+        patch.insert("sherds", move tag)
+    }
+    if stack.components.get_cloned("minecraft:banner_patterns") is .Some(tag) {
+        patch.insert("patterns", move tag)
+    }
+    if stack.components.get_cloned("minecraft:bees") is .Some(tag) {
+        patch.insert("bees", move tag)
+    }
+    if !patch.is_empty() {
+        mbed_patch_be_nbt(mut srv, pos, patch)
+    }
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    stage6_broadcast_be_at(mut srv, pos)
+}

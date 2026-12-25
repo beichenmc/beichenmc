@@ -1,0 +1,800 @@
+/// Canonical mob combat oracle engine (`mob_combat` core).
+/// Pure (`caps: []`): all filesystem and CLI I/O stays in `apps/xb_probe`.
+namespace xb_mobs
+
+// ---------------------------------------------------------------------------
+// mob_combat probe
+// ---------------------------------------------------------------------------
+
+struct omt_ent_t {
+    id: i32,
+    pos: omt_v3_t,
+    eye_y: f64,
+    is_alive: bool,
+    bb_height: f32,
+}
+
+priv fn omt_zombie_target(move pos: omt_v3_t) -> omt_ent_t {
+    let eye_y = pos.y + 1.79
+    omt_ent_t { id: 3i32, pos: move pos, eye_y, is_alive: true, bb_height: 1.95f32 }
+}
+
+priv fn omt_wall_cells(origin: omt_v3_t, dx: f64, dz: f64) -> Vec<omt_cell_t> {
+    let x = xb_math.floor_f64(origin.x + dx * 0.5)
+    let z = xb_math.floor_f64(origin.z + dz * 0.5)
+    let cells: Vec<omt_cell_t> = []
+    for y in 60i32..=72i32 {
+        cells.push(omt_cell_t { x: x, y: y, z: z })
+    }
+    cells
+}
+
+priv fn omt_bow_power(time: i32) -> f32 {
+    let f0 = time.to_f32() / 20.0f32
+    let f = (f0 * f0 + f0 * 2.0f32) / 3.0f32
+    if f > 1.0f32 { 1.0f32 } else { f }
+}
+
+priv fn omt_combat_bow(c: std.json.Cursor) -> Result<str, str> {
+    let origin = omt_v3_t { x: 0.5, y: 64.0, z: 0.5 }
+    let .Some(dx) = omt_jf64(c, "dx") else { return .Err("no number dx") }
+    let .Some(dz) = omt_jf64(c, "dz") else { return .Err("no number dz") }
+    let difficulty = match omt_jstr(c, "difficulty") { .Some(s) => s, .None => "" }
+    let interval = if difficulty == "hard" { 20i32 } else { 40i32 }
+    let .Some(see0) = omt_ji64(c, "see") else { return .Err("no integer see") }
+    let .Some(att0) = omt_ji64(c, "attack_time") else { return .Err("no integer attack_time") }
+    let .Some(st0) = omt_ji64(c, "strafing_time") else { return .Err("no integer strafing_time") }
+    let .Some(cw0) = omt_jbool(c, "clockwise") else { return .Err("no flag clockwise") }
+    let .Some(bw0) = omt_jbool(c, "backwards") else { return .Err("no flag backwards") }
+    let .Some(using0) = omt_jbool(c, "using") else { return .Err("no flag using") }
+    let .Some(use_ticks0) = omt_ji64(c, "use_ticks") else { return .Err("no integer use_ticks") }
+    let .Some(steps) = omt_ji64(c, "steps") else { return .Err("no integer steps") }
+    let .Some(seed) = omt_ji64(c, "seed") else { return .Err("no integer seed") }
+    let target = omt_zombie_target(move omt_v3_t { x: origin.x + dx, y: origin.y, z: origin.z + dz })
+    let radius_sqr = 15.0f32 * 15.0f32
+    let see = see0.to_i32()
+    let att = att0.to_i32()
+    let st = st0.to_i32()
+    let cw = cw0
+    let bw = bw0
+    let using = using0
+    let use_ticks = if using0 { use_ticks0.to_i32() } else { 0i32 }
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let running = false
+    let shots = 0i32
+    let power = 0.0f32
+    let out = std.bytes.Bytes.with_capacity(256u64 + steps.to_u64() * 96u64)
+    out.push_str("value")
+    let step = 0i64
+    while step < steps {
+        // GoalSelector loop (target present, holding bow -> canUse always true).
+        if !running {
+            running = true
+        } else {
+            let d2 = omt_v3_dist2(origin, target.pos)
+            let had = see > 0i32
+            if true != had {
+                see = 0i32
+            }
+            see += 1i32
+            if !(d2 > radius_sqr.to_f64()) && see >= 20i32 {
+                st += 1i32
+            } else {
+                st = -1i32
+            }
+            if st >= 20i32 {
+                if rng.next_float() < 0.3f32 { cw = !cw }
+                if rng.next_float() < 0.3f32 { bw = !bw }
+                st = 0i32
+            }
+            if st > -1i32 {
+                if d2 > (radius_sqr * 0.75f32).to_f64() {
+                    bw = false
+                } else if d2 < (radius_sqr * 0.25f32).to_f64() {
+                    bw = true
+                }
+            }
+            if using {
+                if use_ticks >= 20i32 {
+                    using = false
+                    let pull = use_ticks
+                    use_ticks = 0i32
+                    shots += 1i32
+                    power = omt_bow_power(pull)
+                    att = interval
+                }
+            } else {
+                att -= 1i32
+                if att <= 0i32 && see >= -60i32 {
+                    using = true
+                    use_ticks = 0i32
+                }
+            }
+        }
+        if using {
+            use_ticks += 1i32
+        }
+        let ut = if using { use_ticks } else { 0i32 }
+        let draw = rng.next_float()
+        out.push_str(" s${step}:r=${omt_b01(running)},see=${see},att=${att},st=${st},cw=${omt_b01(cw)},bw=${omt_b01(bw)},use=${omt_b01(using)},ut=${ut},shots=${shots},pow=${omt_hex32(power)},rng=${omt_hex32(draw)}")
+        step += 1i64
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+priv fn omt_combat_swell(c: std.json.Cursor) -> Result<str, str> {
+    let origin = omt_v3_t { x: 0.5, y: 64.0, z: 0.5 }
+    let .Some(dx) = omt_jf64(c, "dx") else { return .Err("no number dx") }
+    let .Some(dz) = omt_jf64(c, "dz") else { return .Err("no number dz") }
+    let .Some(dir0) = omt_ji64(c, "swell_dir") else { return .Err("no integer swell_dir") }
+    let .Some(steps) = omt_ji64(c, "steps") else { return .Err("no integer steps") }
+    let .Some(seed) = omt_ji64(c, "seed") else { return .Err("no integer seed") }
+    let target = omt_zombie_target(move omt_v3_t { x: origin.x + dx, y: origin.y, z: origin.z + dz })
+    let swell_dir = dir0.to_i32()
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let running = false
+    let has_saved = false
+    let out = std.bytes.Bytes.with_capacity(128u64 + steps.to_u64() * 48u64)
+    out.push_str("value")
+    let step = 0i64
+    while step < steps {
+        let d2 = omt_v3_dist2(origin, target.pos)
+        let can_use = swell_dir > 0i32 || (target.is_alive && d2 < 9.0)
+        if !running {
+            if can_use {
+                has_saved = true
+                running = true
+            }
+        } else if can_use {
+            if has_saved && target.is_alive {
+                if d2 > 49.0 {
+                    swell_dir = -1i32
+                } else {
+                    swell_dir = 1i32
+                }
+            } else {
+                swell_dir = -1i32
+            }
+        } else {
+            has_saved = false
+            running = false
+        }
+        let draw = rng.next_float()
+        out.push_str(" s${step}:r=${omt_b01(running)},dir=${swell_dir},rng=${omt_hex32(draw)}")
+        step += 1i64
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+priv fn omt_combat_leap(c: std.json.Cursor) -> Result<str, str> {
+    let mob = omt_vec_of(c, "mob")?
+    let target = omt_vec_of(c, "target")?
+    let movement = omt_vec_of(c, "movement")?
+    let .Some(ydv) = omt_jf64(c, "yd") else { return .Err("no number yd") }
+    let yd = ydv.to_f32()
+    let mob_pos = omt_v3_t { x: mob.x, y: 64.0, z: mob.z }
+    let target_pos = omt_v3_t { x: target.x, y: 64.0, z: target.z }
+    let d = omt_v3_dist2(mob_pos, target_pos)
+    if !(d >= 4.0 && d <= 16.0) {
+        return .Err("canUse is false for a leap case")
+    }
+    let delta = omt_v3_t { x: target_pos.x - mob_pos.x, y: 0.0, z: target_pos.z - mob_pos.z }
+    let len_sqr = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z
+    if len_sqr > 1.0e-7 {
+        let len = len_sqr.sqrt()
+        let nx = delta.x / len
+        let ny = delta.y / len
+        let nz = delta.z / len
+        delta = omt_v3_t {
+            x: nx * 0.4 + movement.x * 0.2,
+            y: ny * 0.4 + movement.y * 0.2,
+            z: nz * 0.4 + movement.z * 0.2,
+        }
+    }
+    delta.y = yd.to_f64()
+    .Ok("value ${omt_hex64(delta.x)} ${omt_hex64(delta.y)} ${omt_hex64(delta.z)}")
+}
+
+priv fn omt_shoot_direction(xd: f64, yd: f64, zd: f64, pow: f32) -> omt_v3_t {
+    let len = (xd * xd + yd * yd + zd * zd).sqrt()
+    let nx = if len < 9.999999747378752e-6 { 0.0 } else { xd / len }
+    let ny = if len < 9.999999747378752e-6 { 0.0 } else { yd / len }
+    let nz = if len < 9.999999747378752e-6 { 0.0 } else { zd / len }
+    let p = pow.to_f64()
+    omt_v3_t { x: nx * p, y: ny * p, z: nz * p }
+}
+
+priv fn omt_hurting_projectile_velocity(dir: omt_v3_t) -> omt_v3_t {
+    let a = omt_v3_normalize(dir)
+    let b = omt_v3_normalize(a)
+    omt_v3_t { x: b.x * 0.1, y: b.y * 0.1, z: b.z * 0.1 }
+}
+
+priv fn omt_combat_witch(c: std.json.Cursor) -> Result<str, str> {
+    let feet = omt_v3_t { x: 0.5, y: 64.0, z: 0.5 }
+    let .Some(dx) = omt_jf64(c, "dx") else { return .Err("no number dx") }
+    let .Some(dz) = omt_jf64(c, "dz") else { return .Err("no number dz") }
+    let .Some(raider) = omt_jbool(c, "raider") else { return .Err("no flag raider") }
+    let .Some(health_v) = omt_jf64(c, "health") else { return .Err("no number health") }
+    let delta = omt_vec_of(c, "delta")?
+    let .Some(slowness) = omt_jbool(c, "slowness") else { return .Err("no flag slowness") }
+    let .Some(poison) = omt_jbool(c, "poison") else { return .Err("no flag poison") }
+    let .Some(weakness) = omt_jbool(c, "weakness") else { return .Err("no flag weakness") }
+    let .Some(seed) = omt_ji64(c, "seed") else { return .Err("no integer seed") }
+    let health = health_v.to_f32()
+    let witch_eye_y = feet.y + omt_eye_height_f32("minecraft:witch").to_f64()
+    let target_eye_y = feet.y + omt_eye_height_f32(if raider { "minecraft:vindicator" } else { "minecraft:zombie" }).to_f64()
+    let xd = (feet.x + dx) + delta.x - feet.x
+    let yd = target_eye_y - 1.100000023841858 - feet.y
+    let zd = (feet.z + dz) + delta.z - feet.z
+    let dist = (xd * xd + zd * zd).sqrt()
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let potion = "minecraft:harming"
+    if raider {
+        if health <= 4.0f32 { potion = "minecraft:healing" } else { potion = "minecraft:regeneration" }
+    } else if dist >= 8.0 && !slowness {
+        potion = "minecraft:slowness"
+    } else if health >= 8.0f32 && !poison {
+        potion = "minecraft:poison"
+    } else if dist <= 3.0 && !weakness && rng.next_float() < 0.25f32 {
+        potion = "minecraft:weakness"
+    } else {
+        potion = "minecraft:harming"
+    }
+    let clears = raider
+    let spawn = omt_v3_t { x: feet.x, y: witch_eye_y - 0.10000000149011612, z: feet.z }
+    let pow = if dist <= 2.0 { 0.45f32 } else { 0.75f32 }
+    let _pitch = rng.next_float()
+    let vel = omt_shoot_direction(xd, yd + dist * 0.2, zd, pow)
+    let r = rng.next_float()
+    .Ok("value potion=${potion} clears=${omt_b01(clears)} spawn=${omt_bits3(spawn)} vel=${omt_bits3(vel)} rng=${omt_hex32(r)}")
+}
+
+priv fn omt_combat_shot(c: std.json.Cursor) -> Result<str, str> {
+    let feet = omt_v3_t { x: 0.5, y: 64.0, z: 0.5 }
+    let .Some(dx) = omt_jf64(c, "dx") else { return .Err("no number dx") }
+    let .Some(dz) = omt_jf64(c, "dz") else { return .Err("no number dz") }
+    let _seed = omt_ji64(c, "seed")
+    let eye_y = feet.y + omt_eye_height_f32("minecraft:skeleton").to_f64()
+    let target_feet = omt_v3_t { x: feet.x + dx, y: feet.y, z: feet.z + dz }
+    let target_height = 1.95f32
+    let xd = target_feet.x - feet.x
+    let yd = (target_feet.y + target_height.to_f64() * 0.3333333333333333) - (eye_y - 0.10000000149011612)
+    let zd = target_feet.z - feet.z
+    let dist = (xd * xd + zd * zd).sqrt()
+    let spawn = omt_v3_t { x: feet.x, y: eye_y - 0.10000000149011612, z: feet.z }
+    let vel = omt_shoot_direction(xd, yd + dist * 0.2, zd, 1.6f32)
+    .Ok("value spawn=${omt_bits3(spawn)} vel=${omt_bits3(vel)}")
+}
+
+priv fn omt_combat_blaze(c: std.json.Cursor) -> Result<str, str> {
+    let origin = omt_v3_t { x: 0.5, y: 64.0, z: 0.5 }
+    let .Some(dx) = omt_jf64(c, "dx") else { return .Err("no number dx") }
+    let .Some(dz) = omt_jf64(c, "dz") else { return .Err("no number dz") }
+    let .Some(att0) = omt_ji64(c, "attack_time") else { return .Err("no integer attack_time") }
+    let .Some(ls0) = omt_ji64(c, "last_seen") else { return .Err("no integer last_seen") }
+    let .Some(wall) = omt_jbool(c, "wall") else { return .Err("no flag wall") }
+    let .Some(steps) = omt_ji64(c, "steps") else { return .Err("no integer steps") }
+    let .Some(seed) = omt_ji64(c, "seed") else { return .Err("no integer seed") }
+    let target = omt_zombie_target(move omt_v3_t { x: origin.x + dx, y: origin.y, z: origin.z + dz })
+    let cells: Vec<omt_cell_t> = if wall { omt_wall_cells(origin, dx, dz) } else { [] }
+    let mob_eye = omt_v3_t { x: origin.x, y: origin.y + omt_eye_height_f32("minecraft:blaze").to_f64(), z: origin.z }
+    let target_eye = omt_v3_t { x: target.pos.x, y: target.eye_y, z: target.pos.z }
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let attack_step = 0i32
+    let attack_time = att0.to_i32()
+    let last_seen = ls0.to_i32()
+    let running = false
+    let charged = false
+    let melee = 0i32
+    let fireballs = 0i32
+    let out = std.bytes.Bytes.with_capacity(512u64 + steps.to_u64() * 128u64)
+    out.push_str("value")
+    let step = 0i64
+    while step < steps {
+        let spawn_s = ""
+        let events = std.bytes.Bytes.with_capacity(32u64)
+        if !running {
+            running = true
+            attack_step = 0i32
+        } else {
+            attack_time -= 1i32
+            let los = omt_grid_los(mob_eye, target_eye, cells, wall)
+            if los { last_seen = 0i32 } else { last_seen += 1i32 }
+            let distance = omt_v3_dist2(origin, target.pos)
+            if distance < 4.0 {
+                if los {
+                    if attack_time <= 0i32 {
+                        attack_time = 20i32
+                        melee += 1i32
+                    }
+                }
+            } else if distance < 48.0 * 48.0 && los {
+                let xd = target.pos.x - origin.x
+                let yd = (target.pos.y + target.bb_height.to_f64() * 0.5) - (origin.y + 1.8f32.to_f64() * 0.5)
+                let zd = target.pos.z - origin.z
+                if attack_time <= 0i32 {
+                    attack_step += 1i32
+                    if attack_step == 1i32 {
+                        attack_time = 60i32
+                        charged = true
+                    } else if attack_step <= 4i32 {
+                        attack_time = 6i32
+                    } else {
+                        attack_time = 100i32
+                        attack_step = 0i32
+                        charged = false
+                    }
+                    if attack_step > 1i32 {
+                        let sqd = distance.sqrt().sqrt() * 0.5
+                        let dev = 2.297 * sqd
+                        let x = xd + dev * (rng.next_double() - rng.next_double())
+                        let z = zd + dev * (rng.next_double() - rng.next_double())
+                        events.push_str("L 1018 0,64,0 0;")
+                        fireballs += 1i32
+                        let pos = omt_v3_t { x: origin.x, y: origin.y + 1.8f32.to_f64() * 0.5 + 0.5, z: origin.z }
+                        let dir = omt_v3_t { x: x, y: yd, z: z }
+                        let vel = omt_hurting_projectile_velocity(dir)
+                        spawn_s = " sp=${omt_bits3(pos)}|${omt_bits3(vel)}"
+                    }
+                }
+            }
+        }
+        let draw = rng.next_float()
+        out.push_str(" s${step}:r=${omt_b01(running)},st=${attack_step},at=${attack_time},ls=${last_seen},ch=${omt_b01(charged)},mel=${melee},fb=${fireballs}${spawn_s},ev=${events.to_str() ?? ""},rng=${omt_hex32(draw)}")
+        step += 1i64
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+priv fn omt_view_vector(x_rot: f32, y_rot: f32) -> omt_v3_t {
+    let real_x = x_rot * 0.017453292f32
+    let real_y = -y_rot * 0.017453292f32
+    let y_cos = xb_math.cos_f32(real_y)
+    let y_sin = xb_math.sin_f32(real_y)
+    let x_cos = xb_math.cos_f32(real_x)
+    let x_sin = xb_math.sin_f32(real_x)
+    omt_v3_t { x: (y_sin * x_cos).to_f64(), y: (-x_sin).to_f64(), z: (y_cos * x_cos).to_f64() }
+}
+
+priv fn omt_combat_ghast(c: std.json.Cursor) -> Result<str, str> {
+    let origin = omt_v3_t { x: 0.5, y: 64.0, z: 0.5 }
+    let .Some(dx) = omt_jf64(c, "dx") else { return .Err("no number dx") }
+    let .Some(dz) = omt_jf64(c, "dz") else { return .Err("no number dz") }
+    let .Some(yawv) = omt_jf64(c, "yaw") else { return .Err("no number yaw") }
+    let .Some(pitchv) = omt_jf64(c, "pitch") else { return .Err("no number pitch") }
+    let .Some(wall) = omt_jbool(c, "wall") else { return .Err("no flag wall") }
+    let .Some(steps) = omt_ji64(c, "steps") else { return .Err("no integer steps") }
+    let .Some(seed) = omt_ji64(c, "seed") else { return .Err("no integer seed") }
+    let yaw = yawv.to_f32()
+    let pitch = pitchv.to_f32()
+    let target = omt_zombie_target(move omt_v3_t { x: origin.x + dx, y: origin.y, z: origin.z + dz })
+    let cells: Vec<omt_cell_t> = if wall { omt_wall_cells(origin, dx, dz) } else { [] }
+    let mob_eye = omt_v3_t { x: origin.x, y: origin.y + omt_eye_height_f32("minecraft:ghast").to_f64(), z: origin.z }
+    let target_eye = omt_v3_t { x: target.pos.x, y: target.eye_y, z: target.pos.z }
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let charge_time = 0i32
+    let running = false
+    let charging = false
+    let fireballs = 0i32
+    let out = std.bytes.Bytes.with_capacity(512u64 + steps.to_u64() * 128u64)
+    out.push_str("value")
+    let step = 0i64
+    while step < steps {
+        let spawn_s = ""
+        let events = std.bytes.Bytes.with_capacity(32u64)
+        if !running {
+            running = true
+            charge_time = 0i32
+        } else {
+            let los = omt_grid_los(mob_eye, target_eye, cells, wall)
+            let distance = omt_v3_dist2(origin, target.pos)
+            if distance < 4096.0 && los {
+                charge_time += 1i32
+                if charge_time == 10i32 {
+                    events.push_str("L 1015 0,64,0 0;")
+                }
+                if charge_time == 20i32 {
+                    let view = omt_view_vector(pitch, yaw)
+                    let xdd = target.pos.x - (origin.x + view.x * 4.0)
+                    let ydd = (target.pos.y + target.bb_height.to_f64() * 0.5) - (0.5 + (origin.y + 4.0 * 0.5))
+                    let zdd = target.pos.z - (origin.z + view.z * 4.0)
+                    events.push_str("L 1016 0,64,0 0;")
+                    fireballs += 1i32
+                    let pos = omt_v3_t { x: origin.x + view.x * 4.0, y: origin.y + 4.0 * 0.5 + 0.5, z: origin.z + view.z * 4.0 }
+                    let dir = omt_v3_t { x: xdd, y: ydd, z: zdd }
+                    let vel = omt_hurting_projectile_velocity(dir)
+                    spawn_s = " sp=${omt_bits3(pos)}|${omt_bits3(vel)}"
+                    charge_time = -40i32
+                }
+            } else if charge_time > 0i32 {
+                charge_time -= 1i32
+            }
+            charging = charge_time > 10i32
+        }
+        let draw = rng.next_float()
+        out.push_str(" s${step}:r=${omt_b01(running)},ct=${charge_time},ch=${omt_b01(charging)},fb=${fireballs}${spawn_s},ev=${events.to_str() ?? ""},rng=${omt_hex32(draw)}")
+        step += 1i64
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+priv fn omt_combat_teleport(c: std.json.Cursor) -> Result<str, str> {
+    let origin = omt_v3_t { x: 0.5, y: 64.0, z: 0.5 }
+    let .Some(seed) = omt_ji64(c, "seed") else { return .Err("no integer seed") }
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let x = origin.x + (rng.next_double() - 0.5) * 64.0
+    let yi = rng.next_int_bounded(64i32) - 32i32
+    let y = origin.y + yi.to_f64()
+    let z = origin.z + (rng.next_double() - 0.5) * 64.0
+    let dest = omt_v3_t { x: x, y: y, z: z }
+    let r = rng.next_float()
+    .Ok("value dest=${omt_bits3(dest)} rng=${omt_hex32(r)}")
+}
+
+priv fn omt_combat_towards(c: std.json.Cursor) -> Result<str, str> {
+    let origin = omt_v3_t { x: 0.5, y: 64.0, z: 0.5 }
+    let .Some(dx) = omt_jf64(c, "dx") else { return .Err("no number dx") }
+    let .Some(dz) = omt_jf64(c, "dz") else { return .Err("no number dz") }
+    let .Some(seed) = omt_ji64(c, "seed") else { return .Err("no integer seed") }
+    let target = omt_v3_t { x: origin.x + dx, y: origin.y, z: origin.z + dz }
+    let height = 2.9f32.to_f64()
+    let target_eye_y = target.y + omt_eye_height_f32("minecraft:zombie").to_f64()
+    let ddx = origin.x - target.x
+    let ddy = origin.y + height * 0.5 - target_eye_y
+    let ddz = origin.z - target.z
+    let len = (ddx * ddx + ddy * ddy + ddz * ddz).sqrt()
+    let dir = if len < 9.999999747378752e-6 {
+        omt_v3_t { x: 0.0, y: 0.0, z: 0.0 }
+    } else {
+        omt_v3_t { x: ddx / len, y: ddy / len, z: ddz / len }
+    }
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let x = origin.x + (rng.next_double() - 0.5) * 8.0 - dir.x * 16.0
+    let yi = rng.next_int_bounded(16i32) - 8i32
+    let y = origin.y + yi.to_f64() - dir.y * 16.0
+    let z = origin.z + (rng.next_double() - 0.5) * 8.0 - dir.z * 16.0
+    let dest = omt_v3_t { x: x, y: y, z: z }
+    let r = rng.next_float()
+    .Ok("value dest=${omt_bits3(dest)} rng=${omt_hex32(r)}")
+}
+
+// --- stare ---
+
+struct omt_sp_t {
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    sneak: bool,
+    pumpkin: bool,
+    dead: bool,
+    creative: bool,
+    spectator: bool,
+    turn_tick: i64,
+    turn_yaw: f64,
+    pumpkin_tick: i64,
+    creative_tick: i64,
+    die_tick: i64,
+}
+
+priv fn omt_stare_stares(p: omt_sp_t, epos: omt_v3_t, gaze_y: f64, wall_active: bool, cells: Vec<omt_cell_t>) -> bool {
+    if p.pumpkin {
+        return false
+    }
+    let eye_h = if p.sneak { 1.27 } else { 1.62 }
+    let snap_eye = p.y + eye_h
+    let dx = epos.x - p.x
+    let dy = gaze_y - snap_eye
+    let dz = epos.z - p.z
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+    let dir = omt_v3_normalize(omt_v3_t { x: dx, y: dy, z: dz })
+    let view = omt_view_vector(p.pitch, p.yaw)
+    let look = omt_v3_normalize(view)
+    let dot = look.x * dir.x + look.y * dir.y + look.z * dir.z
+    if !(dot > 1.0 - 0.025 / dist) {
+        return false
+    }
+    let from = omt_v3_t { x: p.x, y: snap_eye, z: p.z }
+    let to = omt_v3_t { x: epos.x, y: gaze_y, z: epos.z }
+    omt_grid_los(from, to, cells, wall_active)
+}
+
+priv fn omt_stare_can_attack(p: omt_sp_t) -> bool {
+    !p.spectator && !p.creative && !p.dead
+}
+
+priv fn omt_sp_valid(p: omt_sp_t) -> bool {
+    !p.spectator && !p.creative && !p.dead
+}
+
+priv fn omt_stare_landing(x: f64, y: f64, z: f64, wall_active: bool, wx: i32, wz: i32) -> Option<omt_v3_t> {
+    let bx = xb_math.floor_f64(x)
+    let bz = xb_math.floor_f64(z)
+    if bx < -32i32 || bx > 47i32 || bz < -32i32 || bz > 47i32 {
+        return .None
+    }
+    let top = if bx >= -15i32 && bx <= 15i32 && bz >= -15i32 && bz <= 15i32 {
+        if wall_active && bx == wx && bz == wz { 72i32 } else { 59i32 }
+    } else {
+        64i32
+    }
+    if y < (top + 1i32).to_f64() {
+        return .None
+    }
+    .Some(omt_v3_t { x: x, y: (top + 1i32).to_f64(), z: z })
+}
+
+priv fn omt_stare_run(c: std.json.Cursor, stare_index: i64) -> Result<str, str> {
+    let .Some(players_arr) = omt_jget(c, "players") else { return .Err("no players") }
+    let .Some(ticks64) = omt_ji64(c, "ticks") else { return .Err("no ticks") }
+    let .Some(wall) = omt_jbool(c, "wall") else { return .Err("no flag wall") }
+    let players: Vec<omt_sp_t> = []
+    let pcur = players_arr
+    loop {
+        let p_opt = omt_next_elem(mut pcur)
+        let .Some(pel) = p_opt else { break }
+        let .Some(px) = omt_jf64(pel, "x") else { return .Err("no number x") }
+        let .Some(py) = omt_jf64(pel, "y") else { return .Err("no number y") }
+        let .Some(pz) = omt_jf64(pel, "z") else { return .Err("no number z") }
+        let .Some(yaw) = omt_jf64(pel, "yaw") else { return .Err("no number yaw") }
+        let .Some(pitch) = omt_jf64(pel, "pitch") else { return .Err("no number pitch") }
+        let .Some(sneak) = omt_jbool(pel, "sneak") else { return .Err("no flag sneak") }
+        let .Some(pumpkin) = omt_jbool(pel, "pumpkin") else { return .Err("no flag pumpkin") }
+        let turn_tick = match omt_ji64(pel, "turn_tick") { .Some(v) => v, .None => -1i64 }
+        let turn_yaw = match omt_jf64(pel, "turn_yaw") { .Some(v) => v, .None => 0.0 }
+        let pumpkin_tick = match omt_ji64(pel, "pumpkin_tick") { .Some(v) => v, .None => -1i64 }
+        let creative_tick = match omt_ji64(pel, "creative_tick") { .Some(v) => v, .None => -1i64 }
+        let die_tick = match omt_ji64(pel, "die_tick") { .Some(v) => v, .None => -1i64 }
+        players.push(omt_sp_t {
+            x: px, y: py, z: pz, yaw: yaw.to_f32(), pitch: pitch.to_f32(),
+            sneak: sneak, pumpkin: pumpkin, dead: false, creative: false, spectator: false,
+            turn_tick: turn_tick, turn_yaw: turn_yaw, pumpkin_tick: pumpkin_tick,
+            creative_tick: creative_tick, die_tick: die_tick
+        })
+    }
+    if players.len() > 4u64 {
+        return .Err("${players.len()} players, 4 slots")
+    }
+    let nplayers = players.len()
+    let cells: Vec<omt_cell_t> = []
+    let wx = 0i32
+    let wz = 0i32
+    if wall {
+        let p0 = players[0u64]
+        wx = xb_math.floor_f64(0.5 + (p0.x - 0.5) * 0.5)
+        wz = xb_math.floor_f64(0.5 + (p0.z - 0.5) * 0.5)
+        for yy in 60i32..=72i32 {
+            cells.push(omt_cell_t { x: wx, y: yy, z: wz })
+        }
+    }
+    let epos = omt_v3_t { x: 0.5, y: 64.0, z: 0.5 }
+    let eid_actual = 5i32 + stare_index.to_i32()
+    let erng = omt_grng_stream(0x5EEDE55EC7A1u64, eid_actual.to_u64())
+    let goal_running = false
+    let pending = false
+    let pending_idx = 0i64
+    let aggro_time = 0i32
+    let goal_target_idx = -1i32
+    let mob_target_idx = -1i32
+    let target_acquired_tick = -1i32
+    let creepy = false
+    let stared_at = false
+    let teleport_time = 0i32
+    let out = std.bytes.Bytes.with_capacity(128u64 + ticks64.to_u64() * 64u64)
+    out.push_str("value")
+    let creepy_before = false
+    let t = 0i64
+    while t < ticks64 {
+        // clear-path events
+        for i in 0..nplayers {
+            let p = players[i]
+            let changed = false
+            if p.turn_tick == t {
+                p.yaw = p.turn_yaw.to_f32()
+                changed = true
+            }
+            if p.pumpkin_tick == t {
+                p.pumpkin = true
+                changed = true
+            }
+            if p.creative_tick == t {
+                p.creative = true
+                changed = true
+            }
+            if p.die_tick == t {
+                p.dead = true
+                changed = true
+            }
+            if changed {
+                players[i] = p
+            }
+        }
+        let gaze_y = epos.y + omt_eye_height_f32("minecraft:enderman").to_f64()
+        // --- targets_probe_tick (target selector only, cadence id 1) ---
+        let odd = (t.to_i32() + 1i32) % 2i32 != 0i32
+        let full_pass = !(odd && t.to_i32() > 1i32)
+        if full_pass {
+            if goal_running {
+                let keep = false
+                if pending {
+                    let pid = pending_idx.to_u64()
+                    if pid < nplayers {
+                        keep = omt_stare_stares(players[pid], epos, gaze_y, wall, cells)
+                    }
+                } else if goal_target_idx >= 0i32 {
+                    let tid = goal_target_idx.to_u64()
+                    if tid < nplayers {
+                        let can_seen = !players[tid].spectator && !players[tid].dead
+                        let can_atk = omt_stare_can_attack(players[tid])
+                        if can_seen && can_atk {
+                            keep = true
+                        }
+                    }
+                }
+                if !keep {
+                    goal_running = false
+                    pending = false
+                    goal_target_idx = -1i32
+                    mob_target_idx = -1i32
+                    target_acquired_tick = -1i32
+                    creepy = false
+                    stared_at = false
+                    // target_change_tick reset not otherwise observed
+                }
+            }
+            if !goal_running {
+                // goal 1: stare_or_angry canUse -> nearest staring player
+                let best_d = 0.0
+                let have_best = false
+                let best_idx = -1i64
+                for i in 0..nplayers {
+                    let st = omt_stare_stares(players[i], epos, gaze_y, wall, cells)
+                    if !st {
+                        continue
+                    }
+                    let p = players[i]
+                    let d = omt_v3_dist2(epos, omt_v3_t { x: p.x, y: p.y, z: p.z })
+                    if have_best && d >= best_d {
+                        continue
+                    }
+                    // cond.test (has_los true here; LOS checked separately below)
+                    let can_seen = !p.spectator && !p.dead
+                    let can_atk = omt_stare_can_attack(players[i])
+                    if !can_seen || !can_atk {
+                        continue
+                    }
+                    let eye_h = if p.sneak { 1.27 } else { 1.62 }
+                    let p_eye = omt_v3_t { x: p.x, y: p.y + eye_h, z: p.z }
+                    let e_eye = omt_v3_t { x: epos.x, y: gaze_y, z: epos.z }
+                    if !omt_grid_los(e_eye, p_eye, cells, wall) {
+                        continue
+                    }
+                    best_d = d
+                    have_best = true
+                    best_idx = i.to_i64()
+                }
+                if best_idx >= 0i64 {
+                    pending = true
+                    pending_idx = best_idx
+                    aggro_time = 3i32
+                    stared_at = true
+                    goal_running = true
+                } else {
+                    // goal 3: endermite target (no candidates; canUse draws nextInt(5))
+                    let _ = omt_grng_next_int(mut erng, 5i32)
+                }
+            }
+            if goal_running {
+                // tick running goals
+                if !(mob_target_idx >= 0i32 && mob_target_idx.to_u64() < nplayers && omt_sp_valid(players[mob_target_idx.to_u64()])) {
+                    goal_target_idx = -1i32
+                }
+                if pending {
+                    aggro_time -= 1i32
+                    if aggro_time <= 0i32 {
+                        let idx = pending_idx.to_i32()
+                        pending = false
+                        // ctx.set_target(Some(live player)) -> set_mob_target(raw Some)
+                        if mob_target_idx != idx {
+                            target_acquired_tick = t.to_i32()
+                        }
+                        creepy = true
+                        goal_target_idx = idx
+                        if idx >= 0i32 && idx.to_u64() < nplayers && omt_sp_valid(players[idx.to_u64()]) {
+                            mob_target_idx = idx
+                        } else {
+                            mob_target_idx = -1i32
+                        }
+                    }
+                }
+            }
+        }
+        // --- post_tick ---
+        let target_set_this_tick = target_acquired_tick == t.to_i32()
+        let goal_ticks_now = !(((t.to_i32() + eid_actual) % 2i32 != 0i32) && t.to_i32() > 1i32)
+        if !target_set_this_tick && goal_ticks_now {
+            if mob_target_idx >= 0i32 && mob_target_idx.to_u64() < nplayers && omt_sp_valid(players[mob_target_idx.to_u64()]) {
+                let idx = mob_target_idx.to_u64()
+                let p = players[idx]
+                let d2 = (p.x - epos.x) * (p.x - epos.x) + (p.y - epos.y) * (p.y - epos.y) + (p.z - epos.z) * (p.z - epos.z)
+                let stared = omt_stare_stares(players[idx], epos, gaze_y, wall, cells)
+                let teleport_now = false
+                let towards = false
+                if stared {
+                    if d2 < 16.0 { teleport_now = true }
+                    teleport_time = 0i32
+                } else if d2 > 256.0 {
+                    if teleport_time >= 15i32 { towards = true }
+                    teleport_time += 1i32
+                }
+                if teleport_now {
+                    let x = epos.x + (omt_grng_next_f64(mut erng) - 0.5) * 64.0
+                    let yi = omt_grng_next_int(mut erng, 64i32) - 32i32
+                    let y = epos.y + yi.to_f64()
+                    let z = epos.z + (omt_grng_next_f64(mut erng) - 0.5) * 64.0
+                    match omt_stare_landing(x, y, z, wall, wx, wz) {
+                        .Some(np) => { epos = np },
+                        .None => {},
+                    }
+                }
+                if towards {
+                    let eye_h = if p.sneak { 1.27 } else { 1.62 }
+                    let player_eye = p.y + eye_h
+                    let height = 2.9f32.to_f64()
+                    let ddx = epos.x - p.x
+                    let ddy = epos.y + height * 0.5 - player_eye
+                    let ddz = epos.z - p.z
+                    let len = (ddx * ddx + ddy * ddy + ddz * ddz).sqrt()
+                    let dir = if len < 9.999999747378752e-6 {
+                        omt_v3_t { x: 0.0, y: 0.0, z: 0.0 }
+                    } else {
+                        omt_v3_t { x: ddx / len, y: ddy / len, z: ddz / len }
+                    }
+                    let x = epos.x + (omt_grng_next_f64(mut erng) - 0.5) * 8.0 - dir.x * 16.0
+                    let yi = omt_grng_next_int(mut erng, 16i32) - 8i32
+                    let y = epos.y + yi.to_f64() - dir.y * 16.0
+                    let z = epos.z + (omt_grng_next_f64(mut erng) - 0.5) * 8.0 - dir.z * 16.0
+                    match omt_stare_landing(x, y, z, wall, wx, wz) {
+                        .Some(np) => {
+                            epos = np
+                            teleport_time = 0i32
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
+        let tgt = if mob_target_idx >= 0i32 && mob_target_idx.to_u64() < nplayers && omt_sp_valid(players[mob_target_idx.to_u64()]) { mob_target_idx } else { -1i32 }
+        let stares_s = std.bytes.Bytes.with_capacity(8u64)
+        for i in 0..nplayers {
+            let st = omt_stare_stares(players[i], epos, gaze_y, wall, cells)
+            stares_s.push_str(omt_b01(st))
+        }
+        let snd = !creepy_before && creepy && stared_at
+        out.push_str(" t${t}:tgt=${tgt},cr=${omt_b01(creepy)},sa=${omt_b01(stared_at)},st=${stares_s.to_str() ?? ""},snd=${omt_b01(snd)}")
+        creepy_before = creepy
+        t += 1i64
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+pub fn omt_combat_run_case(c: std.json.Cursor, stare_index: i64) -> Result<(str, i64), str> {
+    let .Some(op) = omt_jstr(c, "op") else { return .Err("no op") }
+    if op == "bow" { return .Ok((omt_combat_bow(c)?, stare_index)) }
+    if op == "swell" { return .Ok((omt_combat_swell(c)?, stare_index)) }
+    if op == "leap" { return .Ok((omt_combat_leap(c)?, stare_index)) }
+    if op == "witch" { return .Ok((omt_combat_witch(c)?, stare_index)) }
+    if op == "shot" { return .Ok((omt_combat_shot(c)?, stare_index)) }
+    if op == "blaze" { return .Ok((omt_combat_blaze(c)?, stare_index)) }
+    if op == "ghast" { return .Ok((omt_combat_ghast(c)?, stare_index)) }
+    if op == "teleport" { return .Ok((omt_combat_teleport(c)?, stare_index)) }
+    if op == "towards" { return .Ok((omt_combat_towards(c)?, stare_index)) }
+    if op == "stare" {
+        let v = omt_stare_run(c, stare_index)?
+        return .Ok((v, stare_index + 1i64))
+    }
+    .Err("unsupported op ${op}")
+}
+

@@ -1,0 +1,199 @@
+/// Velocity Modern Forwarding (v1..v4, HMAC-SHA256 `velocity:player_info`).
+/// Byte-exact wire match to `beichen-net/src/velocity.rs` and `beichen-proxy/src/forwarding.rs`.
+namespace xb_proto
+
+pub const VELOCITY_CHANNEL: str = "velocity:player_info"
+pub const VELOCITY_REQUESTED_VERSION: u8 = 4
+pub const MAX_PROFILE_PROPERTIES: u64 = 16
+pub const MAX_FORWARDED_PROPERTIES_PARSE: u64 = 64
+pub const MAX_FORWARDING_DATA_LEN: u64 = 1_048_576
+
+@derive(Copy, Eq, Show)
+pub enum ForwardingMode {
+    None
+    Modern
+}
+
+@derive(Eq, Show)
+pub struct ProfileProperty {
+    pub name: str,
+    pub value: str,
+    pub signature: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct PlayerProfile {
+    pub uuid: Uuid,
+    pub name: str,
+    pub properties: Vec<ProfileProperty>,
+    pub forwarded_addr: str,
+}
+
+/// Validates a Minecraft username (`1..=16` ASCII alphanumeric or `_` characters),
+/// matching `beichen-net`'s `valid_player_name`.
+pub fn valid_player_name(name: str) -> bool {
+    let n = name.len()
+    if n < 1 || n > 16 {
+        return false
+    }
+    for i in 0..n {
+        let b = name.byte(i)
+        let is_alpha = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_under = b == 95u8
+        if !is_alpha && !is_digit && !is_under {
+            return false
+        }
+    }
+    true
+}
+
+/// Constant-time 32-byte equality comparison.
+pub fn ct_eq_32(a: [u8; 32], b: [u8; 32]) -> bool {
+    let diff: u8 = 0
+    for i in 0..32 {
+        diff |= a[i] ^ b[i]
+    }
+    diff == 0
+}
+
+/// Computes HMAC-SHA256(secret, data) using `std.crypto.HmacSha256`.
+pub fn hmac_sha256(secret: [u8], data: [u8]) -> [u8; 32] {
+    let mac = std.crypto.HmacSha256.new(secret)
+    mac.update(data)
+    mac.finish()
+}
+
+/// Verifies the HMAC-SHA256 signature and parses a Velocity Modern Forwarding (v1..v4) payload.
+/// Keeps at most `MAX_PROFILE_PROPERTIES` (16) properties on the wire profile while allowing
+/// up to 64 inside the signed payload (matching Velocity/Paper behavior).
+pub fn verify_modern_forwarding(secret: [u8], payload: [u8]) -> PlayerProfile fails { ProtoError } {
+    if secret.len() == 0 || payload.len() < 32 || payload.len() > MAX_FORWARDING_DATA_LEN + 64 {
+        fail .InvalidForwarding
+    }
+    let sig_slice = payload[0..32]
+    let data = payload[32..payload.len()]
+    let expected = hmac_sha256(secret, data)
+    let got: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        got[i] = sig_slice[i]
+    }
+    if !ct_eq_32(expected, got) {
+        fail .InvalidForwarding
+    }
+
+    let r = PacketReader.new(data)
+    let version = r.read_varint()?
+    if version < 1 || version > 4 {
+        fail .InvalidForwarding
+    }
+    let forwarded_addr = r.read_str(DEFAULT_MAX_STRING_UNITS)?
+    let uuid = r.read_uuid()?
+    let username = r.read_str(DEFAULT_MAX_STRING_UNITS)?
+    if !valid_player_name(username) {
+        fail .InvalidForwarding
+    }
+    let count = r.read_varint()?
+    if count < 0 || count.to_u64() > MAX_FORWARDED_PROPERTIES_PARSE {
+        fail .InvalidForwarding
+    }
+    let n = count.to_u64()
+    let keep = if n > MAX_PROFILE_PROPERTIES { MAX_PROFILE_PROPERTIES } else { n }
+    let props: Vec<ProfileProperty> = Vec.with_capacity(keep)
+    for i in 0..n {
+        let name = r.read_str(DEFAULT_MAX_STRING_UNITS)?
+        let value = r.read_str(DEFAULT_MAX_STRING_UNITS)?
+        let has_sig = r.read_bool()?
+        let sig: Option<str> = if has_sig {
+            .Some(r.read_str(DEFAULT_MAX_STRING_UNITS)?)
+        } else {
+            .None
+        }
+        if i < MAX_PROFILE_PROPERTIES {
+            props.push(ProfileProperty { name, value, signature: sig })
+        }
+    }
+    PlayerProfile {
+        uuid,
+        name: username,
+        properties: move props,
+        forwarded_addr,
+    }
+}
+
+/// Builds a signed Velocity Modern Forwarding payload (`HMAC-SHA256(secret, data) || data`).
+pub fn build_modern_forwarding_payload(
+    secret: [u8],
+    version: u8,
+    addr: str,
+    uuid: Uuid,
+    username: str,
+    props: [ProfileProperty],
+) -> Vec<u8> {
+    let w = PacketWriter.with_capacity(128 + props.len() * 128)
+    w.write_varint(version.to_i32())
+    w.write_str(addr)
+    w.write_uuid(uuid)
+    w.write_str(username)
+    w.write_varint(props.len().to_i32())
+    for i in 0..props.len() {
+        w.write_str(props[i].name)
+        w.write_str(props[i].value)
+        match props[i].signature {
+            .Some(sig) => {
+                w.write_bool(true)
+                w.write_str(sig)
+            },
+            .None => {
+                w.write_bool(false)
+            },
+        }
+    }
+    let data = w.view_of()
+    let mac = hmac_sha256(secret, data)
+    let out = std.bytes.Bytes.with_capacity(32 + data.len())
+    out.push_bytes(mac)
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Helper to encode a game-profile property list capped at `MAX_PROFILE_PROPERTIES` (16).
+pub fn write_profile_properties(props: [ProfileProperty], mut w: PacketWriter) {
+    let count = if props.len() > MAX_PROFILE_PROPERTIES { MAX_PROFILE_PROPERTIES } else { props.len() }
+    w.write_varint(count.to_i32())
+    for i in 0..count {
+        w.write_str(props[i].name)
+        w.write_str(props[i].value)
+        match props[i].signature {
+            .Some(sig) => {
+                w.write_bool(true)
+                w.write_str(sig)
+            },
+            .None => {
+                w.write_bool(false)
+            },
+        }
+    }
+}
+
+/// Helper to decode a game-profile property list enforcing `MAX_PROFILE_PROPERTIES` (16).
+pub fn read_profile_properties(mut r: PacketReader) -> Vec<ProfileProperty> fails { ProtoError } {
+    let count = r.read_varint()?
+    if count < 0 || count.to_u64() > MAX_PROFILE_PROPERTIES {
+        fail .InvalidData("invalid profile property count")
+    }
+    let n = count.to_u64()
+    let out: Vec<ProfileProperty> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let name = r.read_str(64)?
+        let value = r.read_str(DEFAULT_MAX_STRING_UNITS)?
+        let has_sig = r.read_bool()?
+        let signature: Option<str> = if has_sig {
+            .Some(r.read_str(1024)?)
+        } else {
+            .None
+        }
+        out.push(ProfileProperty { name, value, signature })
+    }
+    out
+}

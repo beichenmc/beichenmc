@@ -1,0 +1,68 @@
+# Contributing to BeichenMC
+
+Thanks for helping improve BeichenMC (`xbeichen`). Everything in this repository is pure Blood (`0.0.23`) and licensed under the [MIT License](LICENSE).
+
+---
+
+## 1. Environment Setup
+
+Install the pinned Blood `0.0.23` toolchain (pre-alpha):
+
+Linux prerequisites: glibc 2.27+, Clang 16+, and a Haswell/Zen or newer CPU (set `BLOOD_CPU=generic` for older/mixed CPUs).
+
+```bash
+curl -fsSL https://github.com/anomalyco/blood/raw/v0.0.23/tools/install/install.sh -o /tmp/blood-install.sh
+echo "efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3  /tmp/blood-install.sh" | sha256sum -c -
+sh /tmp/blood-install.sh --version 0.0.23
+rm -f /tmp/blood-install.sh
+blood --version
+```
+
+Use an isolated `BLOOD_DB` directory if running multiple worktrees or checks in parallel:
+
+```bash
+export BLOOD_DB=/tmp/blood-db-dev
+```
+
+---
+
+## 2. Required Verification Checks
+
+Run all five checks locally before opening a pull request:
+
+```bash
+blood check --all-errors
+./tools/check-arch.sh
+./tools/check-eula.sh
+python3 tools/pre_public_audit.py --repo .
+blood test --all-reaching --skip-tag vanilla
+```
+
+What each gate enforces:
+- **`blood check --all-errors`** — type checking, effect checking, and capability checking across the 78-package workspace.
+- **`./tools/check-arch.sh`** — Tier 0–5 acyclic DAG, `caps: []` on every `plugins/*/package.blood`, `<= 3,000` LOC cap (no growing ratcheted legacy files, no new monoliths), and zero-warning `blood lint` on `pkg/xb_server` and `pkg/xb_net`.
+- **`./tools/check-eula.sh`** — MIT `LICENSE`, zero Mojang assets, noreply git authors, and zero forbidden internal strings.
+- **`python3 tools/pre_public_audit.py --repo .`** — full open-source hygiene audit across tracked files, docs, and remotes.
+- **`blood test --all-reaching`** — full workspace tests. The `vanilla` tag requires locally extracted `vanilla-data/` (see the README). Source-only CI excludes those tests. Some additional comparisons use local oracle JSON under `tests/fixtures/` when available.
+
+If you change wire behavior, combat, worldgen, or performance-sensitive paths, also run the relevant `tools/*_e2e.py --self-test` or full parity/benchmark script (`tools/perf_v2_bench.py`) and report exact before/after numbers.
+
+---
+
+## 3. Architecture & Coding Rules
+
+- **Respect the Tier DAG (`tools/check-arch.sh`):** Lower tiers must never depend on higher tiers; same-tier edges must remain acyclic.
+- **Keep plugins capability-free:** Every package under `plugins/` must declare `caps: []` and depend only on `xb_api` (and pure `caps: []` math/helpers) with `caps: []`.
+- **Keep modules focused (`<= 3,000` LOC):** Split new subsystems into domain modules rather than expanding large files.
+- **Preserve line endings:** Use Unix LF (`\n`) line endings in all source, shell, workflow, and documentation files.
+- **Performance hygiene:** Avoid uncached `O(players^2)` per-tick scans, diff before sending packets, and preserve `@budget(max_heap_allocs: 0)` annotations on hot paths.
+
+---
+
+## 4. Licensing, Clean-Room & EULA Rules
+
+- **MIT only:** Contributions to `xbeichen` are licensed under the MIT License. Keep GPLv3 code strictly out of this repo — JVM/Paper bridge contributions belong in the separate [`beichen-paper-bridge`](https://github.com/beichenmc/beichen-paper-bridge) repository.
+- **Zero Mojang assets:** Never commit `vanilla-data/`, `.jar`, `.class`, `.nbt`, `.mca`, `en_us.json`, or accepted `eula.txt`. See [docs/EULA_COMPLIANCE.md](docs/EULA_COMPLIANCE.md).
+- **Clean-room implementations:** Implement features independently from public protocol/format specifications and black-box behavioral tests. Do not copy proprietary or GPLv3 code/assets or cite proprietary source files.
+- **No personal PII in commits:** Configure a noreply Git email address (e.g., `git config user.email "<id>+<handle>@users.noreply.github.com"`) before committing.
+- **No secrets or internal infrastructure references:** Never commit tokens, passwords, private keys, or internal hostnames.

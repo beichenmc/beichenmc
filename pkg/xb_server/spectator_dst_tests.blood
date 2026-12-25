@@ -1,0 +1,181 @@
+/// Deterministic DST tests for spectator click-to-POV, camera sync, and exit triggers.
+namespace xb_server
+
+// ---------------------------------------------------------------------------
+// Spectator click-to-POV DST test
+// ---------------------------------------------------------------------------
+
+priv fn spec_drain_cameras(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+) -> Vec<i32> fails { xb_proto.ProtoError } {
+    let frames = drain_s2c(hub, id)
+    let out: Vec<i32> = []
+    for i in 0..frames.len() {
+        let (pid, r) = read_pkt_id(frames[i].view_of())?
+        if pid == xb_proto.PLAY_CB_SET_CAMERA {
+            out.push(xb_proto.SetCamera.decode(mut r)?.entity_id)
+        }
+    }
+    out
+}
+
+priv fn spec_has_cam(cams: [i32], want: i32) -> bool {
+    for i in 0..cams.len() {
+        if cams[i] == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn spec_send_interact(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    id: xb_net.ConnId,
+    target_eid: i32,
+) {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.Interact {
+        entity_id: target_eid,
+        hand: 0,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        using_secondary_action: false,
+    }.encode(mut w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_INTERACT, w)
+}
+
+test "spectator click-to-pov rules, sync, and exit triggers" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+
+    let err_seen = false
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(hub_lay) } {
+      try {
+        let p1 = join_offline_player(mut srv, hub, "SpecA")
+        let p2 = join_offline_player(mut srv, hub, "SurvB")
+        let p3 = join_offline_player(mut srv, hub, "SpecC")
+        send_c2s_empty(hub, p1, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, p2, xb_proto.PLAY_SB_PLAYER_LOADED)
+        send_c2s_empty(hub, p3, xb_proto.PLAY_SB_PLAYER_LOADED)
+
+        let _ = handle_rcon_command(mut srv, "xgamemode SpecA spectator")
+        let _ = handle_rcon_command(mut srv, "xgamemode SurvB survival")
+        let _ = handle_rcon_command(mut srv, "xgamemode SpecC spectator")
+        step_tick(mut srv, .Some(0u64))
+
+        let p1_eid = match srv.sessions.get_view(p1.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let p2_eid = match srv.sessions.get_view(p2.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        let p3_eid = match srv.sessions.get_view(p3.raw) { .Some(s) => s.entity_id, .None => 0i32 }
+        assert p1_eid > 0 && p2_eid > 0 && p3_eid > 0
+
+        let _ = spec_drain_cameras(hub, p1)?
+
+        // Self-spectate disallowed.
+        s5_send_attack(hub, p1, p1_eid)
+        spec_send_interact(hub, p1, p1_eid)
+        step_tick(mut srv, .Some(0u64))
+        assert spec_drain_cameras(hub, p1)?.is_empty()
+        assert !srv.spectate_targets.contains(p1.raw)
+
+        // Spectating another spectator disallowed.
+        s5_send_attack(hub, p1, p3_eid)
+        spec_send_interact(hub, p1, p3_eid)
+        step_tick(mut srv, .Some(0u64))
+        assert spec_drain_cameras(hub, p1)?.is_empty()
+        assert !srv.spectate_targets.contains(p1.raw)
+
+        // Left-click survival player enters POV with no damage.
+        let hp_before = match srv.sessions.get_view(p2.raw) { .Some(s) => s.vitals.health, .None => 0.0f32 }
+        s5_send_attack(hub, p1, p2_eid)
+        step_tick(mut srv, .Some(0u64))
+        let cams1 = spec_drain_cameras(hub, p1)?
+        assert spec_has_cam(cams1.view_of(), p2_eid)
+        assert (srv.spectate_targets.lookup(p1.raw) ?? 0i32) == p2_eid
+        let hp_after = match srv.sessions.get_view(p2.raw) { .Some(s) => s.vitals.health, .None => 0.0f32 }
+        assert hp_after == hp_before
+
+        // Target moves -> spectator server position follows target.
+        let (p2x, p2y, p2z): (f64, f64, f64) = match srv.sessions.get_view(p2.raw) {
+            .Some(s) => (s.x, s.y, s.z),
+            .None => (0.0f64, 0.0f64, 0.0f64),
+        }
+        let target_x = p2x + 3.0
+        s5_send_move_pos_rot(hub, p2, target_x, p2y, p2z, 45.0f32, 12.0f32)
+        step_tick(mut srv, .Some(0u64))
+        let p1_x_after = match srv.sessions.get_view(p1.raw) { .Some(s) => s.x, .None => 0.0f64 }
+        assert std.f64.abs(p1_x_after - target_x) < 0.01
+
+        // Sneak exits POV back to self.
+        handle_player_input_pkt(mut srv, p1.raw, xb_proto.INPUT_SHIFT)
+        step_tick(mut srv, .Some(0u64))
+        assert spec_has_cam(spec_drain_cameras(hub, p1)?.view_of(), p1_eid)
+        assert !srv.spectate_targets.contains(p1.raw)
+        handle_player_input_pkt(mut srv, p1.raw, 0u8)
+
+        // Interact on a mob enters POV; killing the mob auto-exits.
+        let _ = handle_rcon_command(mut srv, "summon minecraft:cow $p2x $p2y $p2z")
+        let mob_keys = srv.stage8.mobs.id_to_row.keys_view()
+        assert !mob_keys.is_empty()
+        let mob_eid: i32 = 0i32
+        let best_d2: f64 = 1.0e18
+        for mi in 0..mob_keys.len() {
+            let cand = mob_keys[mi]
+            if srv.stage8.mobs.pos_of(cand) is .Some(mpos) {
+                let dx = mpos.0 - p2x
+                let dy = mpos.1 - p2y
+                let dz = mpos.2 - p2z
+                let d2 = dx * dx + dy * dy + dz * dz
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    mob_eid = cand.cast_signed()
+                }
+            }
+        }
+        assert mob_eid > 0 && best_d2 < 16.0
+        spec_send_interact(hub, p1, mob_eid)
+        step_tick(mut srv, .Some(0u64))
+        assert spec_has_cam(spec_drain_cameras(hub, p1)?.view_of(), mob_eid)
+        let _ = srv.stage8.mobs.despawn_mob(mob_eid.cast_unsigned())
+        step_tick(mut srv, .Some(0u64))
+        assert spec_has_cam(spec_drain_cameras(hub, p1)?.view_of(), p1_eid)
+        assert !srv.spectate_targets.contains(p1.raw)
+
+        // Target switching to Spectator auto-exits POV.
+        assert spectator_enter_pov(mut srv, p1.raw, p2_eid, false)
+        let _ = spec_drain_cameras(hub, p1)?
+        let _ = handle_rcon_command(mut srv, "xgamemode SurvB spectator")
+        assert spec_has_cam(spec_drain_cameras(hub, p1)?.view_of(), p1_eid)
+        assert !srv.spectate_targets.contains(p1.raw)
+
+        // Spectator leaving Spectator auto-exits POV.
+        let _ = handle_rcon_command(mut srv, "xgamemode SurvB survival")
+        assert spectator_enter_pov(mut srv, p1.raw, p2_eid, false)
+        let _ = spec_drain_cameras(hub, p1)?
+        let _ = handle_rcon_command(mut srv, "xgamemode SpecA survival")
+        assert spec_has_cam(spec_drain_cameras(hub, p1)?.view_of(), p1_eid)
+        assert !srv.spectate_targets.contains(p1.raw)
+
+        // Target disconnecting auto-exits POV.
+        let _ = handle_rcon_command(mut srv, "xgamemode SpecA spectator")
+        assert spectator_enter_pov(mut srv, p1.raw, p2_eid, false)
+        let _ = spec_drain_cameras(hub, p1)?
+        remove_session(mut srv, p2.raw)
+        assert spec_has_cam(spec_drain_cameras(hub, p1)?.view_of(), p1_eid)
+        assert !srv.spectate_targets.contains(p1.raw)
+      } catch {
+          err => {
+              let _ = err
+              err_seen = true
+          },
+      }
+    }
+    assert !err_seen
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

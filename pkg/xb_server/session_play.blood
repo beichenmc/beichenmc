@@ -1,0 +1,2580 @@
+/// Connection cleanup, Login -> Configuration -> Play transitions, and
+/// packet/command dispatchers for `xb_server`.
+namespace xb_server
+
+// ---------------------------------------------------------------------------
+// Connection cleanup
+// ---------------------------------------------------------------------------
+
+priv fn remove_session(
+    mut srv: ServerState,
+    conn_raw: u64,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let was_play = srv.play_conns.contains(conn_raw)
+    let quit_snap: Option<xb_api.PlayerSnapshot> = if was_play {
+        match srv.sessions.get_view(conn_raw) {
+            .Some(sess) => .Some(player_snapshot_from_session(sess)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let _ = srv.play_conns.remove(conn_raw)
+    let _ = srv.vanished_players.remove(conn_raw)
+    let _ = srv.mounted_seats.remove(conn_raw)
+    let _ = srv.spectate_targets.remove(conn_raw)
+    menu_remote_clear(mut srv, conn_raw)
+    players_cache_remove(mut srv.players_cache, conn_raw)
+    let _ = srv.chunk_batch_pacing.remove(conn_raw)
+    dim_stop_streams(mut srv, conn_raw)
+    s8_on_session_closed(mut srv, conn_raw)
+    let left_dim = stage10_player_dim(srv.stage10, conn_raw)
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    let _ = srv.entity_to_conn.remove(s.entity_id)
+    let _ = srv.stage7.entity_tags.remove(s.entity_id)
+    stage10_on_player_disconnect(mut srv.stage10, conn_raw, s.entity_id)
+    cleanup_player_containers_on_disconnect(mut srv, conn_raw)
+    let disc_eid = s.entity_id
+    on_player_disconnect_pvp(mut srv, mut s)
+    spectator_on_target_gone(mut srv, disc_eid)
+    if was_play {
+        let left_name = s.name.clone()
+        let left_eid = s.entity_id
+        let left_uuid = s.uuid
+        award_custom_holder(mut srv, left_name, "minecraft:leave_game")
+
+        tr_remove_entity(mut srv, left_eid)
+        tr_forget_conn(mut srv, conn_raw)
+
+        srv.writer.clear()
+        xb_proto.PlayerInfoRemove { profile_ids: [left_uuid] }.encode(mut srv.writer)
+        broadcast_except(mut srv, conn_raw, xb_proto.PLAY_CB_PLAYER_INFO_REMOVE)
+
+        broadcast_system_chat(mut srv, "$left_name left the game", .Some("yellow"), false)
+        srv.log_line("$left_name left the game")
+        if quit_snap is .Some(snap) {
+            dispatch_plugin_player_quit(mut srv, snap)
+        }
+        dispatch_native_player_quit(mut srv, left_eid, left_uuid.to_dashed_str(), left_name)
+        srv.departed_players.push(DepartedPlayer { session: move s, dim: left_dim })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Login -> Configuration -> Play transitions
+// ---------------------------------------------------------------------------
+
+/// Tells everyone's player list about the player's new game mode.
+pub fn broadcast_game_mode(mut srv: ServerState, s: Session) needs { xb_net.NetTransport } {
+    if srv.hot_plugins.viewer_profile_masks.is_empty() {
+        srv.writer.clear()
+        let encoded = try {
+            xb_proto.PlayerInfoUpdate {
+                actions_mask: xb_proto.PI_UPDATE_GAME_MODE,
+                entries: [make_player_info_entry(s)],
+            }.encode(mut srv.writer)?
+            true
+        } catch {
+            err => {
+                srv.log_line("game mode info encode error: ${std.text.show(err)}")
+                false
+            },
+        }
+        if encoded {
+            broadcast_all_play(mut srv, xb_proto.PLAY_CB_PLAYER_INFO_UPDATE)
+        }
+        return
+    }
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        srv.writer.clear()
+        let entry = make_player_info_entry_for_viewer(srv, conns[i], s)
+        let ok = try {
+            xb_proto.PlayerInfoUpdate {
+                actions_mask: xb_proto.PI_UPDATE_GAME_MODE,
+                entries: [move entry],
+            }.encode(mut srv.writer)?
+            true
+        } catch {
+            err => {
+                srv.log_line("game mode info encode error: ${std.text.show(err)}")
+                false
+            },
+        }
+        if ok {
+            let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conns[i] }, xb_proto.PLAY_CB_PLAYER_INFO_UPDATE)
+        }
+    }
+}
+
+priv fn make_player_info_entry(s: Session) -> xb_proto.PlayerInfoEntry {
+    let props: Vec<xb_proto.ProfileProperty> = Vec.with_capacity(s.properties.len())
+    for i in 0..s.properties.len() {
+        let p = s.properties[i]
+        let sig: Option<str> = match p.signature {
+            .Some(sv) => .Some(sv.clone()),
+            .None => .None,
+        }
+        props.push(xb_proto.ProfileProperty {
+            name: p.name.clone(),
+            value: p.value.clone(),
+            signature: sig,
+        })
+    }
+    xb_proto.PlayerInfoEntry {
+        profile_id: s.uuid,
+        name: s.name.clone(),
+        properties: move props,
+        game_mode: s.vitals.gamemode.to_wire_u8().to_i32(),
+        listed: true,
+        latency: 0,
+        display_name: .None,
+        list_order: 0,
+        show_hat: true,
+    }
+}
+
+priv fn make_add_entity(s: Session, entity_type_id: i32) -> xb_proto.AddEntity {
+    xb_proto.AddEntity {
+        id: s.entity_id,
+        uuid: s.uuid,
+        entity_type: entity_type_id,
+        x: s.x,
+        y: s.y,
+        z: s.z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        x_rot: xb_proto.pack_angle_byte(s.pitch),
+        y_rot: xb_proto.pack_angle_byte(s.yaw),
+        y_head_rot: xb_proto.pack_angle_byte(s.yaw),
+        data: 0,
+    }
+}
+
+priv fn finish_login(mut srv: ServerState, mut s: Session) -> bool needs { xb_plugins.HotLoader, std.sys.Fs, xb_net.NetTransport } {
+    if !srv.access.loaded {
+        access_ensure_loaded(mut srv)
+        if srv.config.white_list is .Some(wl) {
+            srv.access.whitelist_enabled = wl
+        }
+    }
+    if access_login_denial(mut srv, s.name, s.uuid, s.peer) is .Some(deny_reason) {
+        send_login_disconnect(mut srv, s.conn_id, deny_reason)
+        return false
+    }
+    let dup_raw = find_duplicate_session(srv, s.name, s.uuid)
+    if dup_raw != 0u64 {
+        if srv.sessions.get_view(dup_raw) is .Some(old) {
+            server_send_play_disconnect(mut srv, old.conn_id, "You are already logged in from another location")
+        }
+        remove_session(mut srv, dup_raw)
+    }
+    if srv.play_conns.len() >= srv.config.max_players.to_u64() && !player_bypasses_limit(srv, s.uuid, s.name) {
+        send_login_disconnect(mut srv, s.conn_id, "Server is full")
+        return false
+    }
+    if srv.config.compression_threshold >= 0 {
+        srv.writer.clear()
+        xb_proto.SetupCompression { threshold: srv.config.compression_threshold }.encode(mut srv.writer)
+        if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.LOGIN_CB_SETUP_COMPRESSION) {
+            return false
+        }
+        // MC 26.4: SetupCompression only stages the threshold; wire compression activates
+        // in both directions strictly AFTER LoginAcknowledged is received.
+        s.pending_compression_threshold = srv.config.compression_threshold
+    } else {
+        s.pending_compression_threshold = -1
+    }
+
+    let props: Vec<xb_proto.ProfileProperty> = Vec.with_capacity(s.properties.len())
+    for i in 0..s.properties.len() {
+        let p = s.properties[i]
+        let sig: Option<str> = match p.signature {
+            .Some(sv) => .Some(sv.clone()),
+            .None => .None,
+        }
+        props.push(xb_proto.ProfileProperty {
+            name: p.name.clone(),
+            value: p.value.clone(),
+            signature: sig,
+        })
+    }
+    let opts: u8 = if s.pending_compression_threshold >= 0 { xb_proto.CONNECTION_OPT_COMPRESSION } else { 0u8 }
+    let lf = xb_proto.LoginFinished.new(s.uuid, s.name, move props, s.uuid, opts)
+    srv.writer.clear()
+    lf.encode(mut srv.writer)
+    if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.LOGIN_CB_LOGIN_FINISHED) {
+        return false
+    }
+    s.phase = .LoginAwaitAck
+    true
+}
+
+priv fn send_configuration_registries_and_finish(
+    mut srv: ServerState,
+    mut s: Session,
+) -> bool needs { xb_net.NetTransport } {
+    if s.config_sent_finish {
+        return true
+    }
+    s.config_sent_finish = true
+    let count = if s.client_has_core_pack {
+        srv.reg_cache_no_nbt.len()
+    } else {
+        srv.reg_cache_with_nbt.len()
+    }
+    for i in 0..count {
+        let pkt = if s.client_has_core_pack {
+            clone_byte_vec(srv.reg_cache_no_nbt[i].view_of())
+        } else {
+            clone_byte_vec(srv.reg_cache_with_nbt[i].view_of())
+        }
+        if !send_raw_packet(mut srv, s.conn_id, pkt.view_of()) {
+            return false
+        }
+    }
+    if srv.update_tags_cache is .Some(tags_pkt) {
+        let tp = clone_byte_vec(tags_pkt.view_of())
+        if !send_raw_packet(mut srv, s.conn_id, tp.view_of()) {
+            return false
+        }
+    }
+    srv.writer.clear()
+    xb_proto.FinishConfiguration {}.encode(mut srv.writer)
+    send_packet_from_writer(mut srv, s.conn_id, xb_proto.CONFIG_CB_FINISH_CONFIGURATION)
+}
+
+priv fn enter_play(
+    mut srv: ServerState,
+    move s: Session,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    s.phase = .Play
+    s.entity_id = srv.next_entity_id
+    srv.next_entity_id += 1
+    s.op_level = extra_session_op_level(srv, s.uuid, s.name)
+    s.x = srv.spawn_x
+    s.y = srv.spawn_y
+    s.z = srv.spawn_z
+    s.yaw = 0.0
+    s.pitch = 0.0
+    s.on_ground = true
+    s.last_keepalive_sent_tick = srv.tick
+    s.pending_keepalive_id = .None
+    persistence_flush_departed(mut srv)
+    s.vitals.gamemode = extra_default_gamemode(srv)
+    let is_new_player = !persistence_player_exists(srv, s.uuid.to_dashed_str())
+    persistence_load_player(mut srv, mut s)
+    if is_new_player {
+        let (spx, spy, spz) = default_player_spawn_pos(mut srv, .Overworld, s.vitals.gamemode)
+        s.x = spx
+        s.y = spy
+        s.z = spz
+        s.last_tick_x = spx
+        s.last_tick_y = spy
+        s.last_tick_z = spz
+    }
+
+    let pdim = stage10_player_dim(srv.stage10, s.conn_id.raw)
+    let vd = srv.config.clamped_view_distance().to_i32()
+    let sim_d = configured_simulation_distance(srv).to_i32()
+    let spawn_x_i32 = floor_to_i32(s.x)
+    let spawn_y_i32 = if srv.stage9.enabled { floor_to_i32(srv.spawn_y) } else { srv.flat_spec.surface_y() }
+    let spawn_z_i32 = floor_to_i32(s.z)
+    let login_dim_key: str = s10_dim_name(pdim)
+    let login_dim_type_id: u32 = s10_dim_type_id(srv.stage10, pdim)
+
+    // 1. Login (Play, ID 51)
+    let login_pkt = xb_proto.Login {
+        player_id: s.entity_id,
+        hardcore: srv.config.hardcore,
+        levels: ["minecraft:overworld", "minecraft:the_end", "minecraft:the_nether"],
+        max_players: srv.config.max_players.to_i32(),
+        chunk_radius: vd,
+        simulation_distance: sim_d,
+        reduced_debug_info: false,
+        show_death_screen: true,
+        do_limited_crafting: srv.stage7.gamerules.limited_crafting,
+        common: xb_proto.CommonPlayerSpawnInfo {
+            dimension_type: login_dim_type_id.cast_signed(),
+            dimension: login_dim_key.clone(),
+            game_type: s.vitals.gamemode.to_wire_u8().to_i32(),
+            previous_game_type: .None,
+            is_flat: !srv.stage9.enabled,
+            last_death_location: last_death_global(s),
+            portal_cooldown: 0,
+            sea_level: s10_dim_sea_level(srv, pdim),
+        },
+        online_mode: false,
+        enforces_secure_chat: false,
+    }
+    srv.writer.clear()
+    login_pkt.encode(mut srv.writer)
+    if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_LOGIN) {
+        return false
+    }
+
+    // 2. Difficulty, Abilities, HeldSlot, SpawnPosition, WorldBorder, ChunkCacheCenter
+    srv.writer.clear()
+    xb_proto.ChangeDifficulty { difficulty: clamp_difficulty(srv.difficulty).to_i32(), locked: false }.encode(mut srv.writer)
+    if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_CHANGE_DIFFICULTY) {
+        return false
+    }
+
+    if !send_player_abilities_for_mode(mut srv, s.conn_id, s.vitals.gamemode) {
+        return false
+    }
+
+    srv.writer.clear()
+    xb_proto.SetHeldSlot { slot: 0 }.encode(mut srv.writer)
+    if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_SET_HELD_SLOT) {
+        return false
+    }
+
+    srv.writer.clear()
+    xb_proto.SetDefaultSpawnPosition {
+        respawn: xb_proto.RespawnData {
+            global_pos: xb_proto.GlobalPos {
+                dimension: login_dim_key.clone(),
+                pos: xb_math.BlockPos.new(spawn_x_i32, spawn_y_i32, spawn_z_i32),
+            },
+            yaw: 0.0,
+            pitch: 0.0,
+        },
+    }.encode(mut srv.writer)
+    if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_SET_DEFAULT_SPAWN_POSITION) {
+        return false
+    }
+    wb_send_initialize(mut srv, s.conn_id)
+
+    let center = xb_math.BlockPos.new(spawn_x_i32, spawn_y_i32, spawn_z_i32).chunk_pos()
+    srv.writer.clear()
+    xb_proto.SetChunkCacheCenter { x: center.x, z: center.z }.encode(mut srv.writer)
+    if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_SET_CHUNK_CACHE_CENTER) {
+        return false
+    }
+
+    // 3. Weather trio while raining, then GameEvent StartWaitingForLevelChunks (13, 0.0)
+    if srv.stage7.weather.shows_rain() {
+        let rl = srv.stage7.weather.rain_level
+        let tl = srv.stage7.weather.thunder_level
+        srv.writer.clear()
+        xb_proto.GameEvent { event: 1u8, param: 0.0f32 }.encode(mut srv.writer)
+        if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_GAME_EVENT) {
+            return false
+        }
+        srv.writer.clear()
+        xb_proto.GameEvent { event: 7u8, param: rl }.encode(mut srv.writer)
+        if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_GAME_EVENT) {
+            return false
+        }
+        srv.writer.clear()
+        xb_proto.GameEvent { event: 8u8, param: tl }.encode(mut srv.writer)
+        if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_GAME_EVENT) {
+            return false
+        }
+    }
+    srv.writer.clear()
+    xb_proto.GameEvent { event: GAME_EVENT_START_WAITING_FOR_CHUNKS, param: 0.0 }.encode(mut srv.writer)
+    if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_GAME_EVENT) {
+        return false
+    }
+    s7_send_ticking_state_to(mut srv, s.conn_id)
+    send_commands_packet(mut srv, s.conn_id, s.op_level)
+
+    // 5. PlayerPosition before chunks (vanilla join order).
+    srv.writer.clear()
+    xb_proto.PlayerPosition {
+        teleport_id: 1,
+        change: xb_proto.PositionMoveRotation {
+            x: s.x,
+            y: s.y,
+            z: s.z,
+            dx: 0.0,
+            dy: 0.0,
+            dz: 0.0,
+            y_rot: s.yaw,
+            x_rot: s.pitch,
+        },
+        relatives: 0,
+    }.encode(mut srv.writer)
+    if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_PLAYER_POSITION) {
+        return false
+    }
+
+    // PostEffects (84) and ServerData (89) before chunks.
+    srv.writer.clear()
+    xb_proto.encode_cb_post_effects_empty(mut srv.writer)
+    if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_POST_EFFECTS) {
+        return false
+    }
+    srv.writer.clear()
+    xb_proto.encode_cb_server_data(srv.config.motd.clone(), mut srv.writer)
+    if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_SERVER_DATA) {
+        return false
+    }
+
+    // 6. PlayerInfoUpdate: existing players to joiner, then joiner to all.
+    let actions = xb_proto.PI_ADD_PLAYER
+        | xb_proto.PI_INITIALIZE_CHAT
+        | xb_proto.PI_UPDATE_GAME_MODE
+        | xb_proto.PI_UPDATE_LISTED
+        | xb_proto.PI_UPDATE_LATENCY
+        | xb_proto.PI_UPDATE_DISPLAY_NAME
+        | xb_proto.PI_UPDATE_LIST_ORDER
+        | xb_proto.PI_UPDATE_HAT
+
+    let existing = snapshot_play_conns(srv)
+    let existing_entries: Vec<xb_proto.PlayerInfoEntry> = Vec.with_capacity(existing.len())
+    for i in 0..existing.len() {
+        if srv.sessions.get_view(existing[i]) is .Some(other) {
+            existing_entries.push(make_player_info_entry_for_viewer(srv, s.conn_id.raw, other))
+        }
+    }
+    srv.writer.clear()
+    let ex_ok = try {
+        xb_proto.PlayerInfoUpdate {
+            actions_mask: actions,
+            entries: move existing_entries,
+        }.encode(mut srv.writer)?
+        true
+    } catch {
+        err => {
+            srv.log_line("existing player info encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+    if !ex_ok {
+        return false
+    }
+    if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) {
+        return false
+    }
+
+    let joiner_info = xb_proto.PlayerInfoUpdate {
+        actions_mask: actions,
+        entries: [make_player_info_entry(s)],
+    }
+    srv.writer.clear()
+    let enc_ok = try {
+        joiner_info.encode(mut srv.writer)?
+        true
+    } catch {
+        err => {
+            srv.log_line("player info encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+    if !enc_ok {
+        return false
+    }
+    if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_PLAYER_INFO_UPDATE) {
+        return false
+    }
+
+    // Broadcast joiner PlayerInfoUpdate to existing players.
+    let pi_buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    pi_buf.clear()
+    xb_compat.encode_varint(xb_proto.PLAY_CB_PLAYER_INFO_UPDATE.cast_unsigned(), mut pi_buf)
+    pi_buf.push_bytes(srv.writer.view_of())
+    for i in 0..existing.len() {
+        let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: existing[i] }, pi_buf.view_of())
+    }
+    srv.tx_buf = move pi_buf
+
+    let chunk_conn_id = s.conn_id
+    let chunk_pdim = pdim
+    let chunk_sx = s.x
+    let chunk_sz = s.z
+    let chunk_vd = player_view_distance(srv, s)
+    let _ = srv.play_conns.insert(s.conn_id.raw)
+    srv.entity_to_conn.insert(s.entity_id, s.conn_id.raw)
+
+    // 7. Spawn player entity, initial vitals/attributes/inventory before chunks.
+    on_player_enter_play_pvp(mut srv, mut s)
+
+    // 8. Broadcast join message
+    let conn_raw = s.conn_id.raw
+    let join_name = s.name.clone()
+    let join_conn_raw = s.conn_id.raw
+    let join_snap = player_snapshot_from_session(s)
+    players_cache_upsert(mut srv.players_cache, clone_player_snapshot(join_snap))
+    srv.sessions.insert(join_conn_raw, move s)
+    tr_mark_all_scan_now(mut srv)
+    broadcast_system_chat(mut srv, "$join_name joined the game", .Some("yellow"), false)
+    srv.log_line("$join_name joined the game")
+    dispatch_plugin_player_join(mut srv, join_snap)
+    dispatch_native_player_join(mut srv, join_conn_raw)
+    menu_send_recipe_book_on_join(mut srv, conn_raw)
+    s7_on_player_joined(mut srv, conn_raw)
+    // 4. ChunkBatchStart -> LevelChunkWithLight* -> ChunkBatchFinished (via ChunkStreamer + Tickets)
+    // In Stage 9 vanilla worldgen mode, pre-warm only the immediate r <= 1 ring synchronously
+    // and leave the remaining view-distance chunks in pending_send for paced streaming.
+    srv.chunk_batch_pacing.insert(
+        conn_raw,
+        new_chunk_batch_pacing(s8_dim_to_u8(chunk_pdim), true, srv.tick),
+    )
+    let batch_ok = true
+    if chunk_pdim != .Overworld {
+        s10_send_dim_chunks(mut srv, chunk_conn_id, chunk_pdim, chunk_sx, chunk_sz)
+    } else {
+        let entered = std.mem.replace(mut srv.stream_entered_buf, [])
+        entered.clear()
+        srv.streamer.add_player(chunk_conn_id.raw, center, chunk_vd, mut entered)
+        let to_send = std.mem.replace(mut srv.stream_send_buf, [])
+        to_send.clear()
+        if srv.stage9.enabled {
+            let warm_count: u64 = 0u64
+            for i in 0..entered.len() {
+                let cpos = entered[i]
+                let _ = srv.tickets.add_ticket(cpos, .PlayerView, .None)
+                let dx = (cpos.x - center.x).abs()
+                let dz = (cpos.z - center.z).abs()
+                if dx <= 1 && dz <= 1 {
+                    ensure_chunk_loaded(mut srv, cpos)
+                    warm_count += 1u64
+                }
+            }
+            if warm_count > 0u64 {
+                srv.streamer.pop_send_batch(chunk_conn_id.raw, warm_count, mut to_send)
+            }
+        } else {
+            for i in 0..entered.len() {
+                let cpos = entered[i]
+                let _ = srv.tickets.add_ticket(cpos, .PlayerView, .None)
+                ensure_chunk_loaded(mut srv, cpos)
+            }
+            loop {
+                let before = to_send.len()
+                srv.streamer.pop_send_batch(chunk_conn_id.raw, 64, mut to_send)
+                if to_send.len() == before {
+                    break
+                }
+            }
+        }
+        batch_ok = send_chunk_batch_to_player(mut srv, chunk_conn_id, to_send.view_of())
+        entered.clear()
+        to_send.clear()
+        srv.stream_entered_buf = move entered
+        srv.stream_send_buf = move to_send
+    }
+    if !batch_ok {
+        let _ = srv.chunk_batch_pacing.remove(chunk_conn_id.raw)
+        let cleanup_left = std.mem.replace(mut srv.stream_left_buf, [])
+        cleanup_left.clear()
+        srv.streamer.remove_player(chunk_conn_id.raw, mut cleanup_left)
+        for i in 0..cleanup_left.len() {
+            let _ = srv.tickets.remove_ticket(cleanup_left[i], .PlayerView)
+        }
+        cleanup_left.clear()
+        srv.stream_left_buf = move cleanup_left
+        return false
+    }
+
+    send_existing_mobs_to_player(mut srv, chunk_conn_id, chunk_sx, chunk_sz)
+    s8_on_session_joined(mut srv, conn_raw)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Packet dispatchers
+// ---------------------------------------------------------------------------
+
+priv fn broadcast_player_move_diff(
+    mut srv: ServerState,
+    conn_raw: u64,
+    entity_id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+    pos_changed: bool,
+    rot_changed: bool,
+) needs { xb_net.NetTransport } {
+    if !pos_changed && !rot_changed {
+        return
+    }
+    if srv.play_conns.len() <= 1 {
+        // Nobody follows this player: the next move starts from a full position.
+        let _ = srv.player_move_base.remove(entity_id)
+        return
+    }
+    // Clients add up steps of 1/4096 block, so steps are differences of rounded positions.
+    let qx = xb_math.floor_f64_i64(x * 4096.0 + 0.5)
+    let qy = xb_math.floor_f64_i64(y * 4096.0 + 0.5)
+    let qz = xb_math.floor_f64_i64(z * 4096.0 + 0.5)
+    let near = false
+    let step_x: i64 = 0
+    let step_y: i64 = 0
+    let step_z: i64 = 0
+    if srv.player_move_base.lookup(entity_id) is .Some((bx, by, bz, was_on_ground)) {
+        step_x = qx - bx
+        step_y = qy - by
+        step_z = qz - bz
+        near = was_on_ground == on_ground
+            && step_x >= -32768 && step_x <= 32767
+            && step_y >= -32768 && step_y <= 32767
+            && step_z >= -32768 && step_z <= 32767
+    }
+    srv.player_move_base.insert(entity_id, (qx, qy, qz, on_ground))
+    srv.writer.clear()
+    if !near {
+        xb_proto.EntityPositionSync {
+            id: entity_id,
+            position: xb_proto.PositionPath.Linear { x, y, z },
+            y_rot: yaw,
+            x_rot: pitch,
+            y_head_rot: yaw,
+            on_ground,
+        }.encode(mut srv.writer)
+        tr_broadcast_to_trackers(mut srv, entity_id, xb_proto.PLAY_CB_ENTITY_POSITION_SYNC)
+    } else if !pos_changed {
+        xb_proto.MoveEntityRot {
+            entity_id,
+            on_ground,
+            y_rot: xb_proto.pack_angle_byte(yaw),
+            x_rot: xb_proto.pack_angle_byte(pitch),
+        }.encode(mut srv.writer)
+        tr_broadcast_to_trackers(mut srv, entity_id, xb_proto.PLAY_CB_MOVE_ENTITY_ROT)
+    } else if rot_changed {
+        xb_proto.MoveEntityPosRot {
+            entity_id,
+            delta: .Linear { xa: step_x.to_i16(), ya: step_y.to_i16(), za: step_z.to_i16() },
+            y_rot: xb_proto.pack_angle_byte(yaw),
+            x_rot: xb_proto.pack_angle_byte(pitch),
+            on_ground,
+        }.encode(mut srv.writer)
+        tr_broadcast_to_trackers(mut srv, entity_id, xb_proto.PLAY_CB_MOVE_ENTITY_POS_ROT)
+    } else {
+        xb_proto.MoveEntityPos {
+            entity_id,
+            delta: .Linear { xa: step_x.to_i16(), ya: step_y.to_i16(), za: step_z.to_i16() },
+            on_ground,
+        }.encode(mut srv.writer)
+        tr_broadcast_to_trackers(mut srv, entity_id, xb_proto.PLAY_CB_MOVE_ENTITY_POS)
+    }
+
+    if rot_changed {
+        let rh = xb_proto.RotateHead {
+            entity_id,
+            y_head_rot: xb_proto.pack_angle_byte(yaw),
+        }
+        srv.writer.clear()
+        rh.encode(mut srv.writer)
+        tr_broadcast_to_trackers(mut srv, entity_id, xb_proto.PLAY_CB_ROTATE_HEAD)
+    }
+}
+
+priv fn is_valid_coord(v: f64) -> bool {
+    v == v && v >= -30000000.0 && v <= 30000000.0
+}
+
+priv fn is_valid_angle(a: f32) -> bool {
+    a == a && a >= -1000000000.0f32 && a <= 1000000000.0f32
+}
+
+priv fn clamp_player_pitch(p: f32) -> f32 {
+    if p < -90.0f32 {
+        -90.0f32
+    } else if p > 90.0f32 {
+        90.0f32
+    } else {
+        p
+    }
+}
+
+priv fn collect_visible_player_names_csv(srv: ServerState, viewer_op_level: u8) -> (u64, str) {
+    let ids = srv.play_conns.items_view()
+    let b = std.text.Builder.with_capacity(ids.len() * 12)
+    let count: u64 = 0u64
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        let hidden = match srv.vanished_players.lookup(cid) {
+            .Some(see_level) => viewer_op_level < see_level,
+            .None => false,
+        }
+        if !hidden {
+            if srv.sessions.get_view(cid) is .Some(p) {
+                if count > 0u64 {
+                    b.push_str(", ")
+                }
+                b.push_str(p.name)
+                count += 1u64
+            }
+        }
+    }
+    (count, b.finish())
+}
+
+priv fn collect_player_names_csv(srv: ServerState) -> str {
+    let (_, names) = collect_visible_player_names_csv(srv, 4u8)
+    names
+}
+
+/// Executes one command line for a player or the console/RCON.
+/// Sends feedback to the player connection; returns the reply for console callers.
+priv fn execute_command_line(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    player_name: str,
+    px: f64,
+    py: f64,
+    pz: f64,
+    yaw: f32,
+    pitch: f32,
+    raw_cmd: str,
+    is_console: bool,
+    silent: bool,
+) -> (str, bool) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let trimmed = raw_cmd.trim()
+    let cmd = if trimmed.starts_with("/") { trimmed[1..trimmed.len()].trim() } else { trimmed.clone() }
+    if cmd.is_empty() {
+        return ("", false)
+    }
+    let op: u8 = if is_console {
+        4u8
+    } else {
+        match srv.sessions.get_view(conn_id.raw) {
+            .Some(sess) => ac_op_level(srv, sess),
+            .None => 0u8,
+        }
+    }
+    let reply = ""
+    let stop = false
+    if cmd == "list" {
+        let (count, names) = collect_visible_player_names_csv(srv, op)
+        reply = if count == 0 {
+            "There are 0 of a max of ${srv.config.max_players} players online"
+        } else {
+            "There are $count of a max of ${srv.config.max_players} players online: $names"
+        }
+    } else if cmd == "tps" {
+        if is_console {
+            let snap = srv.metrics_snapshot()
+            let (mean_ms, p50_ms, p95_ms, p99_ms) = compute_mspt_stats(srv)
+            reply = "TPS: ${snap.tps} (tick=${srv.tick}, mspt=${srv.mspt_last_ms}ms, mean=${mean_ms}ms, p50=${p50_ms}ms, p95=${p95_ms}ms, p99=${p99_ms}ms, n=${srv.mspt_count})"
+        } else {
+            let snap = srv.metrics_snapshot()
+            reply = xb_tui.render_status_line(snap)
+        }
+    } else if cmd == "pos" && !is_console {
+        reply = "pos=($px, $py, $pz) yaw=$yaw pitch=$pitch"
+    } else if cmd == "help" || cmd.starts_with("help ") {
+        let help_arg = if cmd.len() > 4u64 { cmd[4..cmd.len()].trim() } else { "" }
+        reply = extra_help_reply(help_arg, op)
+    } else if cmd == "stop" {
+        if op < 4u8 {
+            reply = "You do not have permission to use this command"
+        } else {
+            srv.should_stop = true
+            srv.log_line(if is_console { "Stopping the server (RCON)" } else { "Stopping the server" })
+            reply = "Stopping the server"
+            stop = true
+        }
+    } else if cmd == "save-all" || cmd.starts_with("save-all ") {
+        let arg = if cmd.len() > 8u64 { cmd[8..cmd.len()].trim() } else { "" }
+        if !arg.is_empty() && arg != "flush" {
+            reply = "Unknown or incomplete command. See below for error"
+        } else if op < 4u8 {
+            reply = "You do not have permission to use this command"
+        } else {
+            match save_all_world(mut srv) {
+                .Ok(n) => {
+                    reply = "Saving the game (this may take a moment!)\nSaved the game"
+                    // The project's tools read the chunk count from the console reply.
+                    if is_console {
+                        reply = "$reply\nSaved $n dirty chunks"
+                    }
+                },
+                .Err(e) => reply = e,
+            }
+        }
+    } else if xb_commands.is_extra_command_root(cmd) {
+        let parsed_opt: Option<xb_commands.ExtraCommand> = try {
+            .Some(xb_commands.parse_extra_command(cmd)?)
+        } catch {
+            xb_commands.ParseError { message, cursor } => {
+                reply = s7_error_reply(cmd, message, cursor)
+                .None
+            },
+        }
+        if parsed_opt is .Some(ec) {
+            reply = handle_extra_command(mut srv, conn_id, player_name, px, py, pz, yaw, pitch, move ec)
+        }
+    } else if handle_stage7_command(mut srv, cmd.clone(), if is_console { .None } else { .Some(conn_id.raw) }) is .Some((r, s)) {
+        if srv.stage8.difficulty != srv.difficulty {
+            let synced_diff = clamp_difficulty(srv.stage8.difficulty)
+            srv.difficulty = synced_diff
+            srv.stage8.difficulty = synced_diff
+            srv.writer.clear()
+            xb_proto.ChangeDifficulty { difficulty: synced_diff.to_i32(), locked: false }.encode(mut srv.writer)
+            broadcast_all_play(mut srv, xb_proto.PLAY_CB_CHANGE_DIFFICULTY)
+        }
+        reply = r
+        stop = s
+    } else {
+        reply = s7_error_reply(cmd, "Unknown or incomplete command. See below for error", 0u64)
+    }
+    reply = s7_handler_error_reply(cmd, reply)
+    if !is_console && (reply.starts_with("You do not have permission") || reply.starts_with("Failed: permission denied")) {
+        reply = "Unknown or incomplete command. See below for error"
+    }
+    if is_console && reply.contains("\n") {
+        // Vanilla RCON concatenates the separate feedback lines of one command.
+        let parts = reply.split("\n")
+        let b = std.text.Builder.with_capacity(reply.len())
+        for pi in 0..parts.len() {
+            b.push_str(parts[pi])
+        }
+        reply = b.finish()
+    }
+    if !is_console && reply.starts_with("Unknown or incomplete command") && !raw_cmd.trim().is_empty() && !reply.contains("<--[HERE]") {
+        let cclean = raw_cmd.trim()
+        let cn = cclean.len()
+        let cst = if cn > 10u64 { cn - 10u64 } else { 0u64 }
+        let ctail = cclean[cst..cn].clone()
+        reply = "$reply\n...$ctail<--[HERE]"
+    }
+    if is_console && !silent && !reply.is_empty()
+        && srv.stage7.gamerules.send_command_feedback
+        && access_broadcast_console_to_ops(srv)
+    {
+        let tc = raw_cmd.trim()
+        let is_silent_console = tc.starts_with("x") || tc == "status" || tc == "tps" || tc == "hotrestart"
+            || tc == "list" || tc.starts_with("list ")
+            || tc == "seed" || tc.starts_with("seed ")
+            || tc.starts_with("time query")
+            || tc == "tick query" || tc.starts_with("tick step")
+            || tc.starts_with("data get")
+            || tc.starts_with("locate ")
+            || tc == "banlist" || tc.starts_with("banlist ")
+            || tc == "scoreboard objectives list"
+            || tc.starts_with("scoreboard players list")
+            || tc.starts_with("scoreboard players get")
+            || tc == "team list" || tc.starts_with("team list ")
+            || tc == "bossbar list" || tc.starts_with("bossbar get ")
+            || tc == "datapack list" || tc.starts_with("datapack list ")
+            || tc.starts_with("forceload query")
+            || tc == "worldborder get"
+            || tc.starts_with("experience query ") || tc.starts_with("xp query ")
+            || (tc.starts_with("gamerule ") && split_ws_tokens(tc).len() == 2u64)
+        let is_error = reply.starts_with("Unknown")
+            || reply.starts_with("Invalid")
+            || reply.starts_with("Syntax error")
+            || reply.starts_with("Failed:")
+            || reply.starts_with("You do not have permission")
+            || reply.starts_with("No entity")
+            || reply.starts_with("No player")
+        if !is_silent_console && !is_error {
+            let pids = srv.play_conns.items_view()
+            for pi in 0..pids.len() {
+                let ocid = pids[pi]
+                let is_op = match srv.sessions.get_view(ocid) {
+                    .Some(os) => ac_op_level(srv, os) >= 3u8,
+                    .None => false,
+                }
+                if !is_op {
+                    continue
+                }
+                let parts = reply.split("\n")
+                for pj in 0..parts.len() {
+                    let pline = parts[pj].clone()
+                    if pline.is_empty() {
+                        continue
+                    }
+                    let admin = "[Server: $pline]"
+                    let _ = send_system_chat_styled(
+                        mut srv, xb_net.ConnId { raw: ocid }, admin, .Some("gray"), .Some(true),
+                    )
+                }
+            }
+        }
+    }
+    if !is_console && !reply.is_empty() && !silent && srv.stage7.gamerules.send_command_feedback {
+        let parts = reply.split("\n")
+        for pi in 0..parts.len() {
+            let line = parts[pi].clone()
+            if line.is_empty() {
+                continue
+            }
+            let color: Option<str> = if line.starts_with("Syntax error")
+                || line.starts_with("Failed:")
+                || line.starts_with("Unknown ")
+                || line.starts_with("Invalid ")
+                || line.starts_with("No entity ")
+                || line.starts_with("No player ")
+                || line.starts_with("You do not have permission") {
+                .Some("red")
+            } else {
+                .None
+            }
+            let _ = send_system_chat(mut srv, conn_id, line, color, false)
+        }
+        // Vanilla relays successful command feedback to other operators as
+        // italic gray `[Name: text]` admin chat.
+        let is_error = reply.starts_with("Unknown")
+            || reply.starts_with("Invalid")
+            || reply.starts_with("Syntax error")
+            || reply.starts_with("Failed:")
+            || reply.starts_with("You do not have permission")
+            || reply.starts_with("No entity")
+            || reply.starts_with("No player")
+        if !is_error {
+            let pids = srv.play_conns.items_view()
+            for pi in 0..pids.len() {
+                let ocid = pids[pi]
+                if ocid == conn_id.raw {
+                    continue
+                }
+                let is_op = match srv.sessions.get_view(ocid) {
+                    .Some(os) => ac_op_level(srv, os) >= 3u8,
+                    .None => false,
+                }
+                if !is_op {
+                    continue
+                }
+                let parts = reply.split("\n")
+                for pj in 0..parts.len() {
+                    let pline = parts[pj].clone()
+                    if pline.is_empty() {
+                        continue
+                    }
+                    let admin = "[$player_name: $pline]"
+                    let _ = send_system_chat_styled(
+                        mut srv, xb_net.ConnId { raw: ocid }, admin, .Some("gray"), .Some(true),
+                    )
+                }
+            }
+        }
+    }
+    (reply, stop)
+}
+
+priv fn handle_builtin_player_command(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    player_name: str,
+    px: f64,
+    py: f64,
+    pz: f64,
+    yaw: f32,
+    pitch: f32,
+    raw_cmd: str,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (_, _) = execute_command_line(
+        mut srv, conn_id, player_name, px, py, pz, yaw, pitch, raw_cmd, false, false,
+    )
+}
+
+/// Check the destination in the player's dimension before applying either
+/// position packet. Never generate a column just because the client named it.
+priv fn apply_streamed_move(
+    mut srv: ServerState,
+    mut s: Session,
+    x: f64,
+    y: f64,
+    z: f64,
+    on_ground: bool,
+) -> bool needs { xb_net.NetTransport } {
+    if srv.config.prevent_unloaded_moves && (x != s.x || z != s.z) {
+        let dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+        let target = xb_math.ChunkPos.new(floor_to_i32(x) >> 4, floor_to_i32(z) >> 4)
+        if !dim_has_chunk(srv, dim, target) {
+            pb_send_corrective_position(mut srv, s.conn_id, s.x, s.y, s.z, s.yaw, s.pitch)
+            return false
+        }
+    }
+    validate_and_apply_player_move(mut srv, mut s, x, y, z, on_ground)
+}
+
+priv fn handle_frame(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    payload: [u8],
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    srv.rx_packets_total += 1
+    srv.rx_window += 1
+    extra_touch_player(mut srv, conn_id.raw)
+
+    let .Some(s) = srv.sessions.remove(conn_id.raw) else { return }
+    let r = xb_proto.PacketReader.new(payload)
+    let pid_opt: Option<i32> = try {
+        .Some(r.read_varint()?)
+    } catch {
+        err => {
+            srv.log_line("malformed packet id: ${std.text.show(err)}")
+            .None
+        },
+    }
+    let .Some(pkt_id) = pid_opt else {
+        xb_net.NetTransport.disconnect(conn_id, "malformed packet id")
+        if srv.play_conns.contains(conn_id.raw) {
+            srv.sessions.insert(conn_id.raw, move s)
+            remove_session(mut srv, conn_id.raw)
+        }
+        return
+    }
+
+    let keep_session = true
+
+    match s.phase {
+        .Handshake => {
+            if pkt_id != xb_proto.HANDSHAKE_SB_INTENTION {
+                xb_net.NetTransport.disconnect(conn_id, "expected handshake intention")
+                keep_session = false
+            } else {
+                let hs_opt: Option<xb_proto.Intention> = try {
+                    .Some(xb_proto.Intention.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("handshake decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                match hs_opt {
+                    .None => {
+                        xb_net.NetTransport.disconnect(conn_id, "invalid handshake")
+                        keep_session = false
+                    },
+                    .Some(hs) => {
+                        s.protocol_version = hs.protocol_version
+                        s.server_addr = hs.server_address
+                        if hs.next_state == xb_proto.INTENT_STATUS {
+                            s.phase = .Status
+                        } else if hs.next_state == xb_proto.INTENT_LOGIN || hs.next_state == xb_proto.INTENT_TRANSFER {
+                            if !xb_proto.is_supported_protocol_version(hs.protocol_version) {
+                                send_login_disconnect(
+                                    mut srv,
+                                    conn_id,
+                                    "Outdated client! Please use Minecraft 26.4 or 26.4.1 (protocol 778/779)",
+                                )
+                                keep_session = false
+                            } else {
+                                s.phase = .LoginAwaitHello
+                            }
+                        } else {
+                            xb_net.NetTransport.disconnect(conn_id, "invalid next_state")
+                            keep_session = false
+                        }
+                    },
+                }
+            }
+        },
+        .Status => {
+            if pkt_id == xb_proto.STATUS_SB_STATUS_REQUEST {
+                let resp_proto = if xb_proto.is_supported_protocol_version(s.protocol_version) {
+                    s.protocol_version
+                } else {
+                    xb_proto.PROTOCOL_VERSION
+                }
+                let resp_version = if resp_proto == xb_proto.PROTOCOL_VERSION_26_4_1 {
+                    "26.4.1"
+                } else {
+                    VERSION_NAME
+                }
+                let json = xb_proto.status_response_json(
+                    resp_version,
+                    resp_proto,
+                    srv.config.max_players.to_i32(),
+                    srv.play_conns.len().to_i32(),
+                    srv.config.motd,
+                )
+                srv.writer.clear()
+                xb_proto.StatusResponse { status_json: json }.encode(mut srv.writer)
+                keep_session = send_packet_from_writer(mut srv, conn_id, xb_proto.STATUS_CB_STATUS_RESPONSE)
+            } else if pkt_id == xb_proto.STATUS_SB_PING_REQUEST {
+                let ping_opt: Option<xb_proto.PingRequest> = try {
+                    .Some(xb_proto.PingRequest.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("ping decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                match ping_opt {
+                    .Some(p) => {
+                        srv.writer.clear()
+                        xb_proto.PongResponse { time: p.time }.encode(mut srv.writer)
+                        keep_session = send_packet_from_writer(mut srv, conn_id, xb_proto.STATUS_CB_PONG_RESPONSE)
+                    },
+                    .None => {
+                        xb_net.NetTransport.disconnect(conn_id, "invalid ping")
+                        keep_session = false
+                    },
+                }
+            } else {
+                xb_net.NetTransport.disconnect(conn_id, "unexpected status packet")
+                keep_session = false
+            }
+        },
+        .LoginAwaitHello => {
+            if pkt_id != xb_proto.LOGIN_SB_HELLO {
+                send_login_disconnect(mut srv, conn_id, "Expected login start")
+                keep_session = false
+            } else {
+                let hello_opt: Option<xb_proto.Hello> = try {
+                    .Some(xb_proto.Hello.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("hello decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                match hello_opt {
+                    .None => {
+                        send_login_disconnect(mut srv, conn_id, "Invalid login start")
+                        keep_session = false
+                    },
+                    .Some(hello) => {
+                        match srv.config.forwarding {
+                            .Modern => {
+                                if srv.velocity_secret_bytes.is_empty() {
+                                    send_login_disconnect(mut srv, conn_id, "Proxy forwarding misconfigured")
+                                    keep_session = false
+                                } else if !is_trusted_proxy_peer(srv, s.peer) {
+                                    srv.log_line("velocity: rejected untrusted proxy peer \"${s.peer}\"")
+                                    send_login_disconnect(mut srv, conn_id, "Untrusted proxy")
+                                    keep_session = false
+                                } else {
+                                    let msg_id = srv.next_query_id
+                                    srv.next_query_id += 1
+                                    s.velocity_msg_id = msg_id
+                                    s.name = hello.name
+                                    s.phase = .LoginAwaitVelocity
+                                    srv.writer.clear()
+                                    xb_proto.CustomQuery {
+                                        msg_id,
+                                        channel: xb_proto.VELOCITY_CHANNEL,
+                                        data: [xb_proto.VELOCITY_REQUESTED_VERSION],
+                                    }.encode(mut srv.writer)
+                                    keep_session = send_packet_from_writer(mut srv, conn_id, xb_proto.LOGIN_CB_CUSTOM_QUERY)
+                                }
+                            },
+                            .None => {
+                                if srv.config.online_mode {
+                                    send_login_disconnect(mut srv, conn_id, "Online mode authentication is unsupported without proxy forwarding")
+                                    keep_session = false
+                                } else if !xb_proto.valid_player_name(hello.name) {
+                                    send_login_disconnect(mut srv, conn_id, "Invalid username")
+                                    keep_session = false
+                                } else {
+                                    s.name = hello.name
+                                    s.uuid = xb_proto.Uuid.offline_player(s.name)
+                                    s.properties = []
+                                    s.forwarded_addr = s.peer.clone()
+                                    keep_session = finish_login(mut srv, mut s)
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+        },
+        .LoginAwaitVelocity => {
+            if pkt_id != xb_proto.LOGIN_SB_CUSTOM_QUERY_ANSWER {
+                send_login_disconnect(mut srv, conn_id, "Expected proxy forwarding response")
+                keep_session = false
+            } else {
+                let ans_opt: Option<xb_proto.CustomQueryAnswer> = try {
+                    .Some(xb_proto.CustomQueryAnswer.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("custom query answer decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                match ans_opt {
+                    .None => {
+                        send_login_disconnect(mut srv, conn_id, "Invalid forwarding response")
+                        keep_session = false
+                    },
+                    .Some(ans) => {
+                        if ans.msg_id != s.velocity_msg_id {
+                            send_login_disconnect(mut srv, conn_id, "Forwarding message id mismatch")
+                            keep_session = false
+                        } else if !is_trusted_proxy_peer(srv, s.peer) {
+                            srv.log_line("velocity: rejected untrusted proxy peer \"${s.peer}\"")
+                            send_login_disconnect(mut srv, conn_id, "Untrusted proxy")
+                            keep_session = false
+                        } else if ans.payload is .Some(raw) {
+                            let secret_copy = clone_byte_vec(srv.velocity_secret_bytes.view_of())
+                            let prof_opt: Option<xb_proto.PlayerProfile> = try {
+                                .Some(xb_proto.verify_modern_forwarding(
+                                    secret_copy.view_of(),
+                                    raw.view_of(),
+                                )?)
+                            } catch {
+                                err => {
+                                    srv.log_line("velocity verify failed: ${std.text.show(err)}")
+                                    .None
+                                },
+                            }
+                            match prof_opt {
+                                .None => {
+                                    send_login_disconnect(mut srv, conn_id, "Invalid proxy forwarding signature")
+                                    keep_session = false
+                                },
+                                .Some(prof) => {
+                                    let orig_peer = s.peer.clone()
+                                    s.uuid = prof.uuid
+                                    s.name = prof.name
+                                    s.properties = move prof.properties
+                                    s.forwarded_addr = prof.forwarded_addr
+                                    let log_addr = if s.forwarded_addr.is_empty() {
+                                        orig_peer.clone()
+                                    } else if s.forwarded_addr.contains(":") {
+                                        s.forwarded_addr.clone()
+                                    } else {
+                                        "${s.forwarded_addr}${peer_port_suffix(orig_peer)}"
+                                    }
+                                    if !ac_peer_ip(s.forwarded_addr).is_empty() {
+                                        s.peer = s.forwarded_addr.clone()
+                                    }
+                                    srv.log_line("velocity: forwarded identity for \"${s.name}\" (uuid ${s.uuid.to_dashed_str()}, addr $log_addr) (proxy $orig_peer)")
+                                    keep_session = finish_login(mut srv, mut s)
+                                },
+                            }
+                        } else {
+                            send_login_disconnect(mut srv, conn_id, "This server requires you to connect through the proxy.")
+                            keep_session = false
+                        }
+                    },
+                }
+            }
+        },
+        .LoginAwaitAck => {
+            if pkt_id != xb_proto.LOGIN_SB_LOGIN_ACKNOWLEDGED {
+                send_login_disconnect(mut srv, conn_id, "Expected login acknowledged")
+                keep_session = false
+            } else {
+                // MC 26.4: activate wire compression strictly after LoginAcknowledged.
+                if s.pending_compression_threshold >= 0 {
+                    let comp_ok = try {
+                        xb_net.NetTransport.set_compression(s.conn_id, s.pending_compression_threshold)?
+                        true
+                    } catch {
+                        xb_net.NetError.Io(_) | xb_net.NetError.InvalidConn | xb_net.NetError.FrameTooLarge
+                            | xb_net.NetError.DecompressFailed | xb_net.NetError.OutboxFull
+                            | xb_net.NetError.BindFailed(_) => false,
+                    }
+                    if !comp_ok {
+                        xb_net.NetTransport.disconnect(s.conn_id, "compression setup failed")
+                        keep_session = false
+                    } else {
+                        s.compression_enabled = true
+                    }
+                }
+                if keep_session {
+                    s.phase = .Configuration
+                    // Vanilla configuration order: brand, enabled features, known packs.
+                    srv.writer.clear()
+                    srv.writer.write_str("minecraft:brand")
+                    srv.writer.write_varint(srv.config.brand.len().to_i32())
+                    for bi in 0..srv.config.brand.len() {
+                        srv.writer.write_u8(srv.config.brand.byte(bi))
+                    }
+                    if !send_packet_from_writer(mut srv, conn_id, xb_proto.CONFIG_CB_CUSTOM_PAYLOAD) {
+                        keep_session = false
+                    }
+                    if keep_session {
+                        srv.writer.clear()
+                        xb_proto.encode_cb_update_enabled_features(["minecraft:vanilla"], mut srv.writer)
+                        if !send_packet_from_writer(mut srv, conn_id, xb_proto.CONFIG_CB_UPDATE_ENABLED_FEATURES) {
+                            keep_session = false
+                        }
+                    }
+                    if keep_session {
+                        let skp = xb_proto.SelectKnownPacks {
+                            known_packs: [
+                                xb_proto.KnownPack {
+                                    r#namespace: "minecraft",
+                                    id: "core",
+                                    version: srv.core_pack_version.clone(),
+                                },
+                            ],
+                        }
+                        srv.writer.clear()
+                        skp.encode(mut srv.writer)
+                        keep_session = send_packet_from_writer(mut srv, conn_id, xb_proto.CONFIG_CB_SELECT_KNOWN_PACKS)
+                    }
+                }
+            }
+        },
+        .Configuration => {
+            if pkt_id == xb_proto.CONFIG_SB_SELECT_KNOWN_PACKS {
+                let skp_opt: Option<xb_proto.SelectKnownPacks> = try {
+                    .Some(xb_proto.SelectKnownPacks.decode_serverbound(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("known packs decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                match skp_opt {
+                    .None => {
+                        xb_net.NetTransport.disconnect(conn_id, "invalid known packs")
+                        keep_session = false
+                    },
+                    .Some(skp) => {
+                        let has_core = for i in 0..skp.known_packs.len() {
+                            let p = skp.known_packs[i]
+                            if p.r#namespace == "minecraft" && p.id == "core" && p.version == srv.core_pack_version {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        s.client_has_core_pack = has_core
+                        keep_session = send_configuration_registries_and_finish(mut srv, mut s)
+                    },
+                }
+            } else if pkt_id == xb_proto.CONFIG_SB_FINISH_CONFIGURATION {
+                if s.config_sent_finish {
+                    if enter_play(mut srv, move s) {
+                        return
+                    }
+                    return
+                } else {
+                    xb_net.NetTransport.disconnect(conn_id, "finish configuration before registries")
+                    keep_session = false
+                }
+            } else if pkt_id == xb_proto.CONFIG_SB_CLIENT_INFORMATION {
+                let info: Option<xb_proto.ClientInformation> = try {
+                    .Some(xb_proto.ClientInformation.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("client information decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                if info is .Some(ci) {
+                    s.client_view_distance = requested_view_distance(ci)
+                    s.skin_parts = ci.model_customisation
+                    s.main_hand = ci.main_hand.to_u8()
+                }
+                keep_session = true
+            } else if pkt_id == xb_proto.CONFIG_SB_COOKIE_RESPONSE
+                || pkt_id == xb_proto.CONFIG_SB_CUSTOM_PAYLOAD
+                || pkt_id == xb_proto.CONFIG_SB_KEEP_ALIVE
+                || pkt_id == xb_proto.CONFIG_SB_PONG
+                || pkt_id == xb_proto.CONFIG_SB_RESOURCE_PACK {
+                // Accepted cleanly during configuration.
+                keep_session = true
+            } else {
+                keep_session = true
+            }
+        },
+        .Play => {
+            if pkt_id == xb_proto.PLAY_SB_ACCEPT_TELEPORTATION
+                || pkt_id == xb_proto.PLAY_SB_CLIENT_TICK_END {
+                keep_session = true
+            } else if pkt_id == xb_proto.PLAY_SB_CLIENT_INFORMATION {
+                let ci_opt: Option<xb_proto.PlayClientInformation> = try {
+                    .Some(xb_proto.PlayClientInformation.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("client information decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                if ci_opt is .Some(ci) {
+                    s.skin_parts = ci.information.model_customisation
+                    s.main_hand = ci.information.main_hand.to_u8()
+                    let before = player_view_distance(srv, s)
+                    s.client_view_distance = requested_view_distance(ci.information)
+                    if player_view_distance(srv, s) != before {
+                        srv.pending_view_changes.push(conn_id.raw)
+                    }
+                    flush_player_metadata_if_dirty(mut srv, mut s)
+                }
+                keep_session = true
+            } else if pkt_id == xb_proto.PLAY_SB_CHUNK_BATCH_RECEIVED {
+                let cbr_opt: Option<xb_proto.ChunkBatchReceived> = try {
+                    .Some(xb_proto.ChunkBatchReceived.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("chunk batch received decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                if cbr_opt is .Some(cbr) {
+                    if std.f32.is_finite(cbr.desired_chunks_per_tick) && cbr.desired_chunks_per_tick > 0.0f32 {
+                        srv.streamer.on_chunk_batch_received(conn_id.raw, cbr.desired_chunks_per_tick)
+                        srv.stage10.dim_streamer.on_chunk_batch_received(conn_id.raw, cbr.desired_chunks_per_tick)
+                        chunk_batch_on_received(mut srv, conn_id.raw)
+                    }
+                }
+            } else if pkt_id == xb_proto.PLAY_SB_PLAYER_LOADED {
+                s.loaded = true
+            } else if pkt_id == xb_proto.PLAY_SB_KEEP_ALIVE {
+                let ka_opt: Option<xb_proto.PlayKeepAliveSb> = try {
+                    .Some(xb_proto.PlayKeepAliveSb.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("keepalive decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                if ka_opt is .Some(ka) {
+                    if s.pending_keepalive_id is .Some(expected) {
+                        if ka.id == expected {
+                            s.pending_keepalive_id = .None
+                        }
+                    }
+                }
+            } else if pkt_id == xb_proto.PLAY_SB_MOVE_PLAYER_POS {
+                let mv_opt: Option<xb_proto.MovePlayerPos> = try {
+                    .Some(xb_proto.MovePlayerPos.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("move pos decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                if mv_opt is .Some(mv) {
+                    if !is_valid_coord(mv.x) || !is_valid_coord(mv.y) || !is_valid_coord(mv.z) {
+                        xb_net.NetTransport.disconnect(conn_id, "invalid move position")
+                        keep_session = false
+                    } else if !s.vitals.dead {
+                        let prev_x = s.x
+                        let prev_y = s.y
+                        let prev_z = s.z
+                        let prev_on_ground = s.on_ground
+                        let pos_changed = mv.x != prev_x || mv.y != prev_y || mv.z != prev_z
+                        if apply_streamed_move(mut srv, mut s, mv.x, mv.y, mv.z, mv.on_ground) {
+                            s.vx_horiz = mv.x - prev_x
+                            s.vz_horiz = mv.z - prev_z
+                            update_player_move_and_fall(mut srv, mut s, s.y, prev_on_ground)
+                            players_cache_update_pose(mut srv.players_cache, conn_id.raw, s.x, s.y, s.z, s.yaw, s.pitch, s.on_ground)
+                            if pos_changed {
+                                handle_player_chunk_center_change(mut srv, conn_id, s.x, s.y, s.z)
+                            }
+                            broadcast_player_move_diff(
+                                mut srv,
+                                conn_id.raw,
+                                s.entity_id,
+                                s.x,
+                                s.y,
+                                s.z,
+                                s.yaw,
+                                s.pitch,
+                                s.on_ground,
+                                pos_changed,
+                                false,
+                            )
+                            if !srv.hot_plugins.is_empty() && pos_changed {
+                                let mdx = s.x - s.last_plugin_move_x
+                                let mdy = s.y - s.last_plugin_move_y
+                                let mdz = s.z - s.last_plugin_move_z
+                                if mdx * mdx + mdy * mdy + mdz * mdz >= 0.0625 {
+                                    s.last_plugin_move_x = s.x
+                                    s.last_plugin_move_y = s.y
+                                    s.last_plugin_move_z = s.z
+                                    let mv_name = s.name.clone()
+                                    let mv_x = s.x
+                                    let mv_y = s.y
+                                    let mv_z = s.z
+                                    srv.sessions.insert(conn_id.raw, move s)
+                                    let _ = dispatch_plugin_player_move(mut srv, conn_id.raw, mv_name, mv_x, mv_y, mv_z)
+                                    flush_pending_console_cmds(mut srv)
+                                    return
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if pkt_id == xb_proto.PLAY_SB_MOVE_PLAYER_POS_ROT {
+                let mv_opt: Option<xb_proto.MovePlayerPosRot> = try {
+                    .Some(xb_proto.MovePlayerPosRot.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("move pos rot decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                if mv_opt is .Some(mv) {
+                    if !is_valid_coord(mv.x) || !is_valid_coord(mv.y) || !is_valid_coord(mv.z)
+                        || !is_valid_angle(mv.y_rot) || !is_valid_angle(mv.x_rot) {
+                        xb_net.NetTransport.disconnect(conn_id, "invalid move position or rotation")
+                        keep_session = false
+                    } else if !s.vitals.dead {
+                        let prev_x = s.x
+                        let prev_y = s.y
+                        let prev_z = s.z
+                        let prev_on_ground = s.on_ground
+                        let clamped_pitch = clamp_player_pitch(mv.x_rot)
+                        let pos_changed = mv.x != prev_x || mv.y != prev_y || mv.z != prev_z
+                        let rot_changed = mv.y_rot != s.yaw || clamped_pitch != s.pitch
+                        if apply_streamed_move(mut srv, mut s, mv.x, mv.y, mv.z, mv.on_ground) {
+                            s.vx_horiz = mv.x - prev_x
+                            s.vz_horiz = mv.z - prev_z
+                            s.yaw = mv.y_rot
+                            s.pitch = clamped_pitch
+                            update_player_move_and_fall(mut srv, mut s, s.y, prev_on_ground)
+                            players_cache_update_pose(mut srv.players_cache, conn_id.raw, s.x, s.y, s.z, s.yaw, s.pitch, s.on_ground)
+                            if pos_changed {
+                                handle_player_chunk_center_change(mut srv, conn_id, s.x, s.y, s.z)
+                            }
+                            broadcast_player_move_diff(
+                                mut srv,
+                                conn_id.raw,
+                                s.entity_id,
+                                s.x,
+                                s.y,
+                                s.z,
+                                s.yaw,
+                                s.pitch,
+                                s.on_ground,
+                                pos_changed,
+                                rot_changed,
+                            )
+                            if !srv.hot_plugins.is_empty() && pos_changed {
+                                let mdx = s.x - s.last_plugin_move_x
+                                let mdy = s.y - s.last_plugin_move_y
+                                let mdz = s.z - s.last_plugin_move_z
+                                if mdx * mdx + mdy * mdy + mdz * mdz >= 0.0625 {
+                                    s.last_plugin_move_x = s.x
+                                    s.last_plugin_move_y = s.y
+                                    s.last_plugin_move_z = s.z
+                                    let mv_name = s.name.clone()
+                                    let mv_x = s.x
+                                    let mv_y = s.y
+                                    let mv_z = s.z
+                                    srv.sessions.insert(conn_id.raw, move s)
+                                    let _ = dispatch_plugin_player_move(mut srv, conn_id.raw, mv_name, mv_x, mv_y, mv_z)
+                                    flush_pending_console_cmds(mut srv)
+                                    return
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if pkt_id == xb_proto.PLAY_SB_MOVE_PLAYER_ROT {
+                let mv_opt: Option<xb_proto.MovePlayerRot> = try {
+                    .Some(xb_proto.MovePlayerRot.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("move rot decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                if mv_opt is .Some(mv) {
+                    if !is_valid_angle(mv.y_rot) || !is_valid_angle(mv.x_rot) {
+                        xb_net.NetTransport.disconnect(conn_id, "invalid move rotation")
+                        keep_session = false
+                    } else if !s.vitals.dead {
+                        let clamped_pitch = clamp_player_pitch(mv.x_rot)
+                        let rot_changed = mv.y_rot != s.yaw || clamped_pitch != s.pitch
+                        let prev_y = s.y
+                        let prev_on_ground = s.on_ground
+                        s.yaw = mv.y_rot
+                        s.pitch = clamped_pitch
+                        s.on_ground = mv.on_ground
+                        update_player_move_and_fall(mut srv, mut s, prev_y, prev_on_ground)
+                        players_cache_update_pose(mut srv.players_cache, conn_id.raw, s.x, s.y, s.z, s.yaw, s.pitch, s.on_ground)
+                        broadcast_player_move_diff(
+                            mut srv,
+                            conn_id.raw,
+                            s.entity_id,
+                            s.x,
+                            s.y,
+                            s.z,
+                            s.yaw,
+                            s.pitch,
+                            s.on_ground,
+                            false,
+                            rot_changed,
+                        )
+                    }
+                }
+            } else if pkt_id == xb_proto.PLAY_SB_MOVE_PLAYER_STATUS_ONLY {
+                let mv_opt: Option<xb_proto.MovePlayerStatusOnly> = try {
+                    .Some(xb_proto.MovePlayerStatusOnly.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("move status decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                if mv_opt is .Some(mv) {
+                    if !s.vitals.dead {
+                        let prev_y = s.y
+                        let prev_on_ground = s.on_ground
+                        s.on_ground = mv.on_ground
+                        update_player_move_and_fall(mut srv, mut s, prev_y, prev_on_ground)
+                        players_cache_update_pose(mut srv.players_cache, conn_id.raw, s.x, s.y, s.z, s.yaw, s.pitch, s.on_ground)
+                        if s.on_ground != prev_on_ground {
+                            broadcast_player_move_diff(
+                                mut srv,
+                                conn_id.raw,
+                                s.entity_id,
+                                s.x,
+                                s.y,
+                                s.z,
+                                s.yaw,
+                                s.pitch,
+                                s.on_ground,
+                                true,
+                                false,
+                            )
+                        }
+                    }
+                }
+            } else if pkt_id == xb_proto.PLAY_SB_CHAT {
+                // Commands name their dimension themselves.
+                dim_leave(mut srv)
+                let chat_opt: Option<xb_proto.Chat> = try {
+                    .Some(xb_proto.Chat.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("chat decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                if chat_opt is .Some(ch) {
+                    let sender_name = s.name.clone()
+                    let sender_uuid = s.uuid
+                    let snap = player_snapshot_from_session(s)
+                    srv.sessions.insert(conn_id.raw, move s)
+                    let decision = dispatch_plugin_player_chat(mut srv, snap, ch.message)
+                    if srv.sessions.contains(conn_id.raw) {
+                        let plain_path = srv.hot_plugins.is_empty()
+                            && srv.plugin_prefixes.is_empty()
+                            && srv.plugin_suffixes.is_empty()
+                            && srv.plugin_chat_colors.is_empty()
+                        match decision {
+                            .Cancel { reason: _ } => (),
+                            .ModifyChat { message: m } => {
+                                let (nat_cancel, final_msg) = dispatch_native_player_chat(mut srv, conn_id.raw, m)
+                                if !nat_cancel {
+                                    if plain_path {
+                                        chat_broadcast_player_chat(
+                                            mut srv,
+                                            sender_uuid,
+                                            sender_name,
+                                            final_msg,
+                                            ch.timestamp,
+                                            ch.salt,
+                                        )
+                                        srv.log_line("<${sender_name}> $final_msg")
+                                    } else {
+                                        let formatted = format_chat_with_plugins(mut srv, conn_id.raw, sender_name, final_msg)
+                                        if formatted is .Some(line) {
+                                            broadcast_system_chat(mut srv, line, .None, false)
+                                            srv.log_line(line)
+                                        }
+                                    }
+                                }
+                            },
+                            .Allow => {
+                                let (nat_cancel, final_msg) = dispatch_native_player_chat(mut srv, conn_id.raw, ch.message)
+                                if !nat_cancel {
+                                    if plain_path {
+                                        chat_broadcast_player_chat(
+                                            mut srv,
+                                            sender_uuid,
+                                            sender_name,
+                                            final_msg,
+                                            ch.timestamp,
+                                            ch.salt,
+                                        )
+                                        srv.log_line("<${sender_name}> $final_msg")
+                                    } else {
+                                        let formatted = format_chat_with_plugins(mut srv, conn_id.raw, sender_name, final_msg)
+                                        if formatted is .Some(line) {
+                                            broadcast_system_chat(mut srv, line, .None, false)
+                                            srv.log_line(line)
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    flush_pending_console_cmds(mut srv)
+                    return
+                }
+            } else if pkt_id == xb_proto.PLAY_SB_CHAT_COMMAND {
+                // Commands name their dimension themselves.
+                dim_leave(mut srv)
+                let cc_opt: Option<xb_proto.ChatCommand> = try {
+                    .Some(xb_proto.ChatCommand.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("chat command decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                if cc_opt is .Some(cc) {
+                    let cmd_name = s.name.clone()
+                    let cmd_x = s.x
+                    let cmd_y = s.y
+                    let cmd_z = s.z
+                    let cmd_yaw = s.yaw
+                    let cmd_pitch = s.pitch
+                    let snap = player_snapshot_from_session(s)
+                    srv.sessions.insert(conn_id.raw, move s)
+                    let handled = dispatch_plugin_command(mut srv, snap, cc.command)
+                    if !handled && srv.sessions.contains(conn_id.raw) {
+                        let (nat_handled, nat_out) = dispatch_native_command(mut srv, .Some(conn_id.raw), cc.command)
+                        if nat_handled {
+                            if !nat_out.is_empty() {
+                                let _ = send_system_chat(mut srv, conn_id, nat_out, .None, false)
+                            }
+                        } else if srv.sessions.contains(conn_id.raw) {
+                            handle_builtin_player_command(
+                                mut srv,
+                                conn_id,
+                                cmd_name,
+                                cmd_x,
+                                cmd_y,
+                                cmd_z,
+                                cmd_yaw,
+                                cmd_pitch,
+                                cc.command,
+                            )
+                        }
+                    }
+                    flush_pending_console_cmds(mut srv)
+                    return
+                }
+            } else if pkt_id == xb_proto.PLAY_SB_SET_CARRIED_ITEM {
+                let sc_opt: Option<xb_proto.SetCarriedItem> = try {
+                    .Some(xb_proto.SetCarriedItem.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("set carried item decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if sc_opt is .Some(sc) {
+                    handle_set_carried_item_pkt(mut srv, conn_id.raw, sc.slot)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_PLAYER_COMMAND {
+                let pc_opt: Option<xb_proto.PlayerCommand> = try {
+                    .Some(xb_proto.PlayerCommand.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("player command decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if pc_opt is .Some(pc) {
+                    if !menu_player_command(mut srv, conn_id.raw, pc.action) {
+                        handle_player_command_pkt(mut srv, conn_id.raw, pc.action)
+                    }
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_PLAYER_INPUT {
+                let pi_opt: Option<xb_proto.PlayerInput> = try {
+                    .Some(xb_proto.PlayerInput.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("player input decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if pi_opt is .Some(pi) {
+                    handle_player_input_pkt(mut srv, conn_id.raw, pi.flags)
+                    handle_vehicle_input(mut srv, conn_id.raw, pi.flags)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_PLAYER_ACTION {
+                let pa_opt: Option<xb_proto.PlayerAction> = try {
+                    .Some(xb_proto.PlayerAction.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("player action decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if pa_opt is .Some(pa) {
+                    if pa.action <= 3 {
+                        if pa.action != xb_proto.PLAYER_ACTION_ABORT_DESTROY_BLOCK
+                            && is_under_spawn_protection(srv, conn_id.raw, pa.pos) {
+                            let _ = send_block_changed_ack(mut srv, conn_id, pa.sequence)
+                            if srv.world.get_chunk_view(pa.pos.chunk_pos()).is_some() {
+                                let st = srv.world.get_block(pa.pos)
+                                srv.writer.clear()
+                                xb_proto.BlockUpdate { pos: pa.pos, state_id: st }.encode(mut srv.writer)
+                                let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_BLOCK_UPDATE)
+                            }
+                            if srv.sessions.remove(conn_id.raw) is .Some(ds) {
+                                ds.dig_active = false
+                                srv.sessions.insert(conn_id.raw, move ds)
+                            }
+                        } else {
+                            handle_player_dig_action(mut srv, conn_id.raw, pa)
+                        }
+                    } else {
+                        handle_player_action_pkt(mut srv, conn_id.raw, pa.action)
+                    }
+                    flush_pending_console_cmds(mut srv)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_USE_ITEM_ON {
+                let uio_opt: Option<xb_proto.UseItemOn> = try {
+                    .Some(xb_proto.UseItemOn.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("use item on decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                let snap = player_snapshot_from_session(s)
+                let sel_slot = xb_menu.selected_slot_index(s.inventory)
+                let held_id = if !xb_menu.is_empty(s.inventory.slots[sel_slot]) {
+                    s.inventory.slots[sel_slot].item_id
+                } else {
+                    0u32
+                }
+                let selected_i64 = s.inventory.selected.to_i64()
+                let was_blocking = s.shield_blocking
+                srv.sessions.insert(conn_id.raw, move s)
+                if uio_opt is .Some(uio) {
+                    if spawn_protection_blocks_use_item_on(srv, conn_id.raw, uio) {
+                        wi_send_use_confirm_block_updates(mut srv, conn_id, uio.block_hit.pos, uio.block_hit.direction)
+                        let _ = send_block_changed_ack(mut srv, conn_id, uio.sequence)
+                        flush_pending_console_cmds(mut srv)
+                        return
+                    }
+                    let bx = uio.block_hit.pos.x
+                    let by = uio.block_hit.pos.y
+                    let bz = uio.block_hit.pos.z
+                    let st = srv.world.get_block(uio.block_hit.pos)
+                    let block_name = match srv.block_registry {
+                        .Some(reg) => reg.format_state(st) ?? "",
+                        .None => "",
+                    }
+                    let held_name = if held_id != 0u32 {
+                        item_name_by_id(srv, held_id)
+                    } else {
+                        ""
+                    }
+                    let held_channel = if !held_name.is_empty() {
+                        "right:$held_name"
+                    } else {
+                        ""
+                    }
+                    let interact_dec = dispatch_plugin_block_interact(
+                        mut srv,
+                        conn_id.raw,
+                        bx,
+                        by,
+                        bz,
+                        st,
+                        block_name,
+                        held_channel,
+                        selected_i64,
+                    )
+                    let interact_blocked = (interact_dec is .Cancel { .. })
+                        || dispatch_native_block_interact(mut srv, conn_id.raw, bx, by, bz, uio.block_hit.direction.to_u8(), uio.hand.to_u8())
+                    let place_blocked = if !interact_blocked && !held_name.is_empty() {
+                        let place_dec = dispatch_plugin_block_place(mut srv, snap, bx, by, bz, st)
+                        (place_dec is .Cancel { .. })
+                            || dispatch_native_block_place(mut srv, conn_id.raw, bx, by, bz, st)
+                    } else {
+                        false
+                    }
+                    if !interact_blocked && !place_blocked {
+                        handle_use_item_on_vanilla(mut srv, conn_id.raw, uio)
+                        apply_shield_blocking_delay(mut srv, conn_id.raw, was_blocking)
+                    } else {
+                        let _ = send_block_changed_ack(mut srv, conn_id, uio.sequence)
+                    }
+                    flush_pending_console_cmds(mut srv)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_CONTAINER_CLOSE {
+                let ccl_opt: Option<xb_proto.ContainerCloseSb> = try {
+                    .Some(xb_proto.ContainerCloseSb.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("container close decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if ccl_opt is .Some(ccl) {
+                    handle_container_close_pkt(mut srv, conn_id.raw, ccl.container_id)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_INTERACT {
+                let inter_opt: Option<xb_proto.Interact> = try {
+                    .Some(xb_proto.Interact.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("interact decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                let sneaking = s.sneaking
+                srv.sessions.insert(conn_id.raw, move s)
+                if inter_opt is .Some(inter) {
+                    if is_loaded_spectator(srv, conn_id.raw) {
+                        let _ = spectator_enter_pov(mut srv, conn_id.raw, inter.entity_id, true)
+                        return
+                    }
+                    if menu_entity_interact(mut srv, conn_id.raw, inter.entity_id, inter.hand, sneaking) {
+                        return
+                    }
+                    if inter.hand != 0 || !s8_vehicle_interact(mut srv, conn_id.raw, inter.entity_id, sneaking) {
+                        let _ = handle_stage8_mob_interact(mut srv, conn_id.raw, inter.entity_id, inter.hand)
+                        handle_interact_entity_pkt(mut srv, conn_id.raw, inter)
+                    }
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_MOVE_VEHICLE {
+                let mv_opt: Option<xb_proto.MoveVehicleSb> = try {
+                    .Some(xb_proto.MoveVehicleSb.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("move vehicle decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if mv_opt is .Some(mv) {
+                    handle_move_vehicle_pkt(mut srv, conn_id.raw, mv)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_PADDLE_BOAT {
+                let pb_opt: Option<xb_proto.PaddleBoat> = try {
+                    .Some(xb_proto.PaddleBoat.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("paddle boat decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if pb_opt is .Some(pb) {
+                    handle_paddle_boat_pkt(mut srv, conn_id.raw, pb)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_SELECT_TRADE {
+                let st_opt: Option<xb_proto.SelectTradePacket> = try {
+                    .Some(xb_proto.SelectTradePacket.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("select trade decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if st_opt is .Some(stp) {
+                    trading_select_trade(mut srv, conn_id.raw, stp.item)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_RECIPE_BOOK_CHANGE_SETTINGS {
+                let rset_opt: Option<xb_proto.RecipeBookChangeSettings> = try {
+                    .Some(xb_proto.RecipeBookChangeSettings.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("recipe settings decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if rset_opt is .Some(rset) {
+                    menu_recipe_book_change_settings(
+                        mut srv,
+                        conn_id.raw,
+                        rset.book_type,
+                        rset.is_open,
+                        rset.is_filtering,
+                    )
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_RECIPE_BOOK_SEEN_RECIPE {
+                let rseen_opt: Option<xb_proto.RecipeBookSeenRecipe> = try {
+                    .Some(xb_proto.RecipeBookSeenRecipe.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("recipe seen decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if rseen_opt is .Some(rseen) {
+                    menu_recipe_book_seen(mut srv, conn_id.raw, rseen.recipe)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_PLACE_RECIPE {
+                let pr_opt: Option<xb_proto.PlaceRecipe> = try {
+                    .Some(xb_proto.PlaceRecipe.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("place recipe decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if pr_opt is .Some(pr) {
+                    menu_place_recipe_pkt(mut srv, conn_id.raw, pr)
+                    menu_recipe_book_after_click(mut srv, conn_id.raw, "")
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_EDIT_BOOK {
+                let eb_opt: Option<xb_proto.EditBook> = try {
+                    .Some(xb_proto.EditBook.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("edit book decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if eb_opt is .Some(eb) {
+                    handle_edit_book_pkt(mut srv, conn_id.raw, eb)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_SIGN_UPDATE {
+                let su_opt: Option<xb_proto.SignUpdate> = try {
+                    .Some(xb_proto.SignUpdate.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("sign update decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if su_opt is .Some(su) {
+                    if !is_under_spawn_protection(srv, conn_id.raw, su.pos) {
+                        handle_sign_update_pkt(mut srv, conn_id.raw, su)
+                    }
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_CONTAINER_BUTTON_CLICK {
+                let bc_opt: Option<xb_proto.ContainerButtonClick> = try {
+                    .Some(xb_proto.ContainerButtonClick.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("container button click decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if bc_opt is .Some(bc) {
+                    handle_container_button_click_pkt(mut srv, conn_id.raw, bc)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_PUNCH {
+                srv.sessions.insert(conn_id.raw, move s)
+                handle_punch_pkt(mut srv, conn_id.raw)
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_SET_CREATIVE_MODE_SLOT {
+                let scs_opt: Option<xb_proto.SetCreativeModeSlot> = try {
+                    .Some(xb_proto.SetCreativeModeSlot.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("set creative mode slot decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if scs_opt is .Some(scs) {
+                    handle_creative_slot_pkt(mut srv, conn_id.raw, scs)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_PLAYER_ABILITIES {
+                let abilities: Option<xb_proto.PlayerAbilitiesSb> = try {
+                    .Some(xb_proto.PlayerAbilitiesSb.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("player abilities decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                if abilities is .Some(ab) {
+                    s.flying = (ab.flags & 2u8) != 0u8 && s.vitals.gamemode.allows_flying()
+                }
+                keep_session = true
+            } else if pkt_id == xb_proto.PLAY_SB_USE_ITEM {
+                let ui_opt: Option<xb_proto.UseItem> = try {
+                    .Some(xb_proto.UseItem.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("use item decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                let ix = floor_to_i32(s.x)
+                let iy = floor_to_i32(s.y)
+                let iz = floor_to_i32(s.z)
+                let was_blocking = s.shield_blocking
+                srv.sessions.insert(conn_id.raw, move s)
+                if ui_opt is .Some(ui) {
+                    if spawn_protection_blocks_use_item(mut srv, conn_id, ui) {
+                        flush_pending_console_cmds(mut srv)
+                        return
+                    }
+                    let blocked = if !srv.hot_plugins.is_empty() {
+                        let dec = dispatch_plugin_block_event(
+                            mut srv,
+                            xb_api.HOT_EVENT_PLAYER_INTERACT,
+                            conn_id.raw,
+                            ix,
+                            iy,
+                            iz,
+                            0u32,
+                        )
+                        dec is .Cancel { .. }
+                    } else {
+                        false
+                    }
+                    if !blocked {
+                        handle_use_item_vanilla(mut srv, conn_id.raw, ui.hand, ui.sequence, ui.y_rot, ui.x_rot)
+                        apply_shield_blocking_delay(mut srv, conn_id.raw, was_blocking)
+                    } else {
+                        let _ = send_block_changed_ack(mut srv, conn_id, ui.sequence)
+                    }
+                    flush_pending_console_cmds(mut srv)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_CONTAINER_CLICK {
+                let cc_opt: Option<xb_proto.ContainerClick> = try {
+                    .Some(xb_proto.ContainerClick.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("container click decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if cc_opt is .Some(cc) {
+                    let crafted_id = ""
+                    let before_grid_total = 0u64
+                    let craft_item_id: u32 = 0u32
+                    let craft_item_name = ""
+                    let craft_item_count: i64 = 0i64
+                    let craft_grid_kind = ""
+                    let trade_entity_id: i32 = 0
+                    let trade_kind = "minecraft:villager"
+                    let trade_item_id: u32 = 0u32
+                    let trade_item_name = ""
+                    let trade_item_count: i64 = 0i64
+                    if cc.container_id == 0i32 && cc.slot_num == 0i16 {
+                        if srv.sessions.get_view(conn_id.raw) is .Some(sv) {
+                            let grid: Vec<xb_menu.ItemStack> = Vec.with_capacity(4)
+                            for gi in 1u64..=4u64 {
+                                grid.push(xb_menu.clone_stack(sv.inventory.slots[gi]))
+                            }
+                            if xb_menu.match_crafting_id(srv.recipes, 2, 2, grid.view_of()) is .Some(mid) {
+                                crafted_id = mid
+                            }
+                            if !srv.hot_plugins.is_empty() {
+                                if xb_menu.match_crafting_grid(srv.recipes, 2, 2, grid.view_of()) is .Some(prev) {
+                                    if !xb_menu.is_empty(prev) {
+                                        craft_item_id = prev.item_id
+                                        craft_item_name = item_name_by_id(srv, prev.item_id)
+                                        craft_item_count = prev.count.to_i64()
+                                        craft_grid_kind = "crafting_2x2"
+                                    }
+                                }
+                            }
+                            for gi in 1u64..=4u64 {
+                                before_grid_total += sv.inventory.slots[gi].count.to_u64()
+                            }
+                        }
+                    } else if !srv.hot_plugins.is_empty() && cc.container_id != 0i32 {
+                        let open_kind: u8 = match srv.sessions.get_view(conn_id.raw) {
+                            .Some(sv) => if sv.open_container_id == cc.container_id { sv.open_container_kind } else { OPEN_CONT_NONE },
+                            .None => OPEN_CONT_NONE,
+                        }
+                        if open_kind == OPEN_CONT_CRAFTING && cc.slot_num == 0i16 {
+                            if srv.craft_tables.get_view(conn_id.raw) is .Some(ct) {
+                                if !xb_menu.is_empty(ct.result) {
+                                    craft_item_id = ct.result.item_id
+                                    craft_item_name = item_name_by_id(srv, ct.result.item_id)
+                                    craft_item_count = ct.result.count.to_i64()
+                                    craft_grid_kind = "crafting_3x3"
+                                }
+                                for gi in 0..ct.grid.len() {
+                                    before_grid_total += ct.grid[gi].count.to_u64()
+                                }
+                            }
+                        } else if open_kind == OPEN_CONT_TRADING && cc.slot_num == 2i16 {
+                            if srv.merchant_sessions.get_view(conn_id.raw) is .Some(ms) {
+                                if !xb_menu.is_empty(ms.result) {
+                                    trade_entity_id = ms.entity_id
+                                    trade_item_id = ms.result.item_id
+                                    trade_item_name = item_name_by_id(srv, ms.result.item_id)
+                                    trade_item_count = ms.result.count.to_i64()
+                                    if ms.entity_id >= 0 {
+                                        if srv.stage8.mobs.kind_of(ms.entity_id.cast_unsigned()) is .Some(mk) {
+                                            trade_kind = xb_mobs.mob_spec(mk).registry_name
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let blocked = false
+                    let craft_override = ""
+                    if !srv.hot_plugins.is_empty() {
+                        let dec = dispatch_plugin_container_event(
+                            mut srv,
+                            xb_api.HOT_EVENT_CONTAINER_CLICK,
+                            conn_id.raw,
+                            cc.container_id.to_i64(),
+                            cc.slot_num.to_i64(),
+                            "",
+                        )
+                        blocked = dec is .Cancel { .. }
+                        if !blocked && craft_item_id != 0u32 {
+                            let (cdec, cov) = dispatch_plugin_item_craft(
+                                mut srv,
+                                conn_id.raw,
+                                craft_item_id,
+                                craft_item_name,
+                                craft_item_count,
+                                craft_grid_kind,
+                            )
+                            if cdec is .Cancel { .. } {
+                                blocked = true
+                                if srv.sessions.remove(conn_id.raw) is .Some(cs) {
+                                    if cc.container_id == 0i32 {
+                                        let _ = send_container_content(mut srv, cs.conn_id, cs.inventory)
+                                    } else {
+                                        let _ = wi_send_open_content(mut srv, mut cs)
+                                    }
+                                    let _ = send_set_cursor_item(mut srv, cs.conn_id, cs.inventory.cursor)
+                                    srv.sessions.insert(conn_id.raw, move cs)
+                                }
+                            } else {
+                                craft_override = cov
+                            }
+                        }
+                        if !blocked && trade_item_id != 0u32 {
+                            let tdec = dispatch_plugin_villager_trade(
+                                mut srv,
+                                conn_id.raw,
+                                trade_entity_id,
+                                trade_kind,
+                                trade_item_id,
+                                trade_item_name,
+                                trade_item_count,
+                            )
+                            if tdec is .Cancel { .. } {
+                                blocked = true
+                                if srv.sessions.remove(conn_id.raw) is .Some(ts) {
+                                    let _ = trading_resend_content(mut srv, ts)
+                                    let _ = send_set_cursor_item(mut srv, ts.conn_id, ts.inventory.cursor)
+                                    srv.sessions.insert(conn_id.raw, move ts)
+                                }
+                            }
+                        }
+                    }
+                    if !blocked {
+                        if !menu_bundle_inventory_click(mut srv, conn_id.raw, cc) {
+                            handle_container_click_pkt(mut srv, conn_id.raw, cc)
+                        }
+                    }
+                    let crafted_actual = ""
+                    let did_craft = false
+                    if cc.container_id == 0i32 && (!crafted_id.is_empty() || !craft_override.is_empty()) {
+                        if srv.sessions.get_view(conn_id.raw) is .Some(sv2) {
+                            let after_grid_total = 0u64
+                            for gi in 1u64..=4u64 {
+                                after_grid_total += sv2.inventory.slots[gi].count.to_u64()
+                            }
+                            if after_grid_total < before_grid_total {
+                                did_craft = true
+                                crafted_actual = crafted_id
+                            }
+                        }
+                    } else if cc.container_id != 0i32 && !craft_override.is_empty() && craft_grid_kind == "crafting_3x3" {
+                        if srv.craft_tables.get_view(conn_id.raw) is .Some(ct2) {
+                            let after_grid_total = 0u64
+                            for gi in 0..ct2.grid.len() {
+                                after_grid_total += ct2.grid[gi].count.to_u64()
+                            }
+                            if after_grid_total < before_grid_total {
+                                did_craft = true
+                            }
+                        }
+                    }
+                    if !blocked && did_craft && !craft_override.is_empty() && craft_item_id != 0u32 {
+                        plugin_apply_craft_override(
+                            mut srv,
+                            conn_id.raw,
+                            cc.container_id,
+                            craft_item_id,
+                            craft_item_count,
+                            craft_override,
+                        )
+                    }
+                    menu_recipe_book_after_click(mut srv, conn_id.raw, crafted_actual)
+                    flush_pending_console_cmds(mut srv)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_SET_BEACON {
+                let sb_opt: Option<xb_proto.SetBeacon> = try {
+                    .Some(xb_proto.SetBeacon.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("set beacon decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if sb_opt is .Some(sb) {
+                    menu_beacon_set_pkt(mut srv, conn_id.raw, sb.primary, sb.secondary)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_BUNDLE_ITEM_SELECTED {
+                let bs_opt: Option<xb_proto.BundleItemSelected> = try {
+                    .Some(xb_proto.BundleItemSelected.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("bundle selected decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if bs_opt is .Some(bs) {
+                    menu_bundle_selected_pkt(mut srv, conn_id.raw, bs.slot_id, bs.selected_item_index)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_CONTAINER_SLOT_STATE_CHANGED {
+                let cs_opt: Option<xb_proto.ContainerSlotStateChanged> = try {
+                    .Some(xb_proto.ContainerSlotStateChanged.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("container slot state decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if cs_opt is .Some(cs) {
+                    menu_crafter_slot_state_pkt(mut srv, conn_id.raw, cs.slot_id, cs.container_id, cs.new_state)
+                }
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_ATTACK {
+                let ak_opt: Option<xb_proto.Attack> = try {
+                    .Some(xb_proto.Attack.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("attack decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                let att_name = s.name.clone()
+                srv.sessions.insert(conn_id.raw, move s)
+                if ak_opt is .Some(ak) {
+                    if is_loaded_spectator(srv, conn_id.raw) {
+                        let _ = spectator_enter_pov(mut srv, conn_id.raw, ak.entity_id, true)
+                        return
+                    }
+                    let blocked = false
+                    let was_mob = false
+                    let mob_label = ""
+                    if !srv.hot_plugins.is_empty() {
+                        let target_eid = ak.entity_id
+                        if srv.entity_to_conn.lookup(target_eid) is .Some(victim_conn) {
+                            let dec = dispatch_plugin_combat_event(
+                                mut srv,
+                                xb_api.HOT_EVENT_PLAYER_DAMAGE,
+                                victim_conn,
+                                conn_id.raw,
+                                att_name,
+                                0.0,
+                                "player_attack",
+                            )
+                            blocked = dec is .Cancel { .. }
+                        } else if target_eid >= 0 {
+                            let mob_eid = target_eid.cast_unsigned()
+                            if srv.stage8.mobs.kind_of(mob_eid) is .Some(mk) {
+                                was_mob = true
+                                mob_label = xb_mobs.mob_spec(mk).registry_name
+                                let est_dmg: f32 = match srv.sessions.get_view(conn_id.raw) {
+                                    .Some(att_s) => {
+                                        let sel = xb_menu.selected_slot_index(att_s.inventory)
+                                        let ws = weapon_stats_of(srv, att_s.inventory.slots[sel])
+                                        let str_b = xb_player.strength_bonus(att_s.vitals.effects)
+                                        let wk_p = xb_player.weakness_penalty(att_s.vitals.effects)
+                                        let raw = ws.base_damage + str_b - wk_p
+                                        if raw > 0.0f32 { raw } else { 0.0f32 }
+                                    },
+                                    .None => 1.0f32,
+                                }
+                                let (eff_dmg, post_hp) = preview_mob_damage(srv, mob_eid, est_dmg, .PlayerAttack)
+                                let vdetail = match srv.stage7.entity_tags.get_view(target_eid) {
+                                    .Some(tset) => {
+                                        if tset.is_empty() {
+                                            ""
+                                        } else {
+                                            let parts: Vec<str> = []
+                                            let items = tset.items_view()
+                                            for ti in 0..items.len() {
+                                                parts.push(items[ti].clone())
+                                            }
+                                            "tags=${std.text.join(parts, ",")}"
+                                        }
+                                    },
+                                    .None => "",
+                                }
+                                let mdec = dispatch_plugin_mob_damage(
+                                    mut srv,
+                                    conn_id.raw,
+                                    target_eid,
+                                    mob_label,
+                                    vdetail,
+                                    eff_dmg.to_f64(),
+                                    post_hp,
+                                )
+                                blocked = mdec is .Cancel { .. }
+                            }
+                        }
+                    }
+                    if !blocked {
+                        handle_attack_pkt(mut srv, conn_id.raw, ak.entity_id)
+                        if was_mob && ak.entity_id >= 0 {
+                            let mob_eid = ak.entity_id.cast_unsigned()
+                            if !srv.stage8.mobs.contains(mob_eid) {
+                                let _ = dispatch_plugin_combat_event(
+                                    mut srv,
+                                    xb_api.HOT_EVENT_ENTITY_KILL,
+                                    conn_id.raw,
+                                    mob_eid.to_u64(),
+                                    mob_label,
+                                    0.0,
+                                    "player_attack",
+                                )
+                            }
+                        }
+                    }
+                    flush_pending_plugin_events(mut srv)
+                    flush_pending_console_cmds(mut srv)
+                }
+                return
+            } else if xb_proto.is_play_extra_serverbound(pkt_id) {
+                play_extra_dispatch(mut srv, conn_id, move s, pkt_id, mut r)
+                return
+            } else if pkt_id == xb_proto.PLAY_SB_CLIENT_COMMAND {
+                let cl_opt: Option<xb_proto.ClientCommand> = try {
+                    .Some(xb_proto.ClientCommand.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("client command decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                let was_dead = s.vitals.dead
+                srv.sessions.insert(conn_id.raw, move s)
+                if cl_opt is .Some(cl) {
+                    handle_client_command_pkt(mut srv, conn_id.raw, cl.action)
+                    if cl.action == xb_proto.CLIENT_CMD_PERFORM_RESPAWN && was_dead {
+                        if srv.sessions.get_view(conn_id.raw) is .Some(rs) {
+                            let rc = xb_math.BlockPos.new(
+                                floor_to_i32(rs.x),
+                                floor_to_i32(rs.y),
+                                floor_to_i32(rs.z),
+                            ).chunk_pos()
+                            srv.writer.clear()
+                            xb_proto.SetChunkCacheCenter { x: rc.x, z: rc.z }.encode(mut srv.writer)
+                            let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_CHUNK_CACHE_CENTER)
+                        }
+                    }
+                    flush_pending_plugin_events(mut srv)
+                    flush_pending_console_cmds(mut srv)
+                }
+                return
+            } else if pkt_id == PLAY_SB_CUSTOM_PAYLOAD_ID {
+                let cp_opt: Option<(str, Vec<u8>)> = try {
+                    let ch = r.read_str(xb_proto.DEFAULT_MAX_STRING_UNITS)?
+                    let rem = r.remaining()
+                    if rem > 32767u64 {
+                        .None
+                    } else {
+                        let data = xb_api.own_bytes(r.read_bytes(rem)?)
+                        .Some((ch, data))
+                    }
+                } catch {
+                    err => {
+                        srv.log_line("custom payload decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if cp_opt is .Some((ch, data)) {
+                    play_record_client_payload(mut srv, conn_id.raw, ch, data.view_of())
+                    let _ = dispatch_plugin_message_event(mut srv, conn_id.raw, ch, data.view_of())
+                    flush_pending_console_cmds(mut srv)
+                }
+                return
+            } else if pkt_id == PLAY_SB_RENAME_ITEM_ID {
+                let rn_opt: Option<str> = try {
+                    .Some(r.read_str(xb_proto.DEFAULT_MAX_STRING_UNITS)?)
+                } catch {
+                    err => {
+                        srv.log_line("rename item decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if rn_opt is .Some(raw_name) {
+                    let dec = dispatch_plugin_anvil_rename(mut srv, conn_id.raw, raw_name)
+                    let final_name = match dec {
+                        .ModifyChat { message } => message,
+                        .Cancel { reason: _ } => "",
+                        .Allow => raw_name,
+                    }
+                    if srv.sessions.remove(conn_id.raw) is .Some(sess) {
+                        sess.last_anvil_rename = final_name
+                        sess.open_container_content_state_id = -1
+                        srv.sessions.insert(conn_id.raw, move sess)
+                    }
+                    flush_pending_console_cmds(mut srv)
+                }
+                return
+            } else if pkt_id == PLAY_SB_COMMAND_SUGGESTION_ID {
+                let cs_opt: Option<(i32, str)> = try {
+                    let tid = r.read_varint()?
+                    let txt = r.read_str(xb_proto.DEFAULT_MAX_STRING_UNITS)?
+                    .Some((tid, txt))
+                } catch {
+                    err => {
+                        srv.log_line("command suggestion decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                srv.sessions.insert(conn_id.raw, move s)
+                if cs_opt is .Some((tid, txt)) {
+                    match dispatch_native_tab_complete(mut srv, conn_id.raw, txt) {
+                        .Some(ms) => send_command_suggestions_pkt(mut srv, conn_id, tid, txt, ms.view_of()),
+                        .None => play_handle_command_suggestion(mut srv, conn_id, tid, txt),
+                    }
+                    flush_pending_console_cmds(mut srv)
+                }
+                return
+            } else if xb_proto.is_known_serverbound_play_id(pkt_id) {
+                // Known 26.4 serverbound play id with no branch yet (seen
+                // advancements, id 51, is owned by AdvancementLane).
+                srv.sessions.insert(conn_id.raw, move s)
+                return
+            } else {
+                xb_net.NetTransport.disconnect(conn_id, "unknown packet id")
+                keep_session = false
+            }
+        },
+    }
+
+    if keep_session {
+        srv.sessions.insert(conn_id.raw, move s)
+    } else {
+        xb_net.NetTransport.disconnect(conn_id, "session closed")
+        if srv.play_conns.contains(conn_id.raw) {
+            srv.sessions.insert(conn_id.raw, move s)
+            remove_session(mut srv, conn_id.raw)
+        }
+    }
+}
+

@@ -1,0 +1,483 @@
+/// Vanilla MC 26.4.1 passive equine genetics, breeding, taming, and camel pose/dash rules.
+/// Pure capability-free module (`caps: []`).
+namespace xb_mobs
+
+/// Vanilla equine health bounds (`15..=30`).
+pub const EQUINE_MIN_HP: f32 = 15.0f32
+pub const EQUINE_MAX_HP: f32 = 30.0f32
+
+/// Vanilla equine jump strength bounds (`0.4..=1.0`, float-derived lower bound).
+pub const EQUINE_MIN_JUMP: f64 = 0.4000000059604645
+pub const EQUINE_MAX_JUMP: f64 = 0.4000000059604645 + 0.2 + 0.2 + 0.2
+
+/// Vanilla equine movement speed bounds (`0.1125..=0.3375`, float-derived lower bound).
+pub const EQUINE_MIN_SPEED: f64 = 0.44999998807907104 * 0.25
+pub const EQUINE_MAX_SPEED: f64 = (0.44999998807907104 + 0.3 + 0.3 + 0.3) * 0.25
+
+/// Vanilla breeding cross factor (`0.15`) for offspring attribute reflection.
+pub const EQUINE_BREEDING_CROSS_FACTOR: f64 = 0.15
+
+pub const EQUINE_VARIANT_COUNT: i32 = 7
+pub const EQUINE_MARKING_COUNT: i32 = 5
+pub const EQUINE_MAX_TEMPER: i32 = 100
+pub const EQUINE_LLAMA_MAX_TEMPER: i32 = 30
+pub const EQUINE_DONKEY_SPEED: f64 = 0.175
+pub const EQUINE_DONKEY_JUMP: f64 = 0.5
+
+pub const CAMEL_DASH_COOLDOWN_TICKS: u16 = 55u16
+pub const CAMEL_DASH_CLEAR_AT_TICKS: u16 = 50u16
+pub const CAMEL_SIT_TRANSITION_TICKS: u64 = 40
+pub const CAMEL_STAND_TRANSITION_TICKS: u64 = 52
+pub const CAMEL_MIN_POSE_TICKS: u64 = 400
+pub const CAMEL_MAX_HP: f32 = 32.0f32
+pub const CAMEL_BASE_SPEED: f64 = 0.09
+pub const CAMEL_BASE_JUMP: f64 = 0.42
+pub const CAMEL_REGEN_INTERVAL_TICKS: u64 = 40
+pub const CAMEL_REGEN_AMOUNT: f32 = 1.0f32
+
+priv const PE_CAMEL_HORIZ_FACTOR: f64 = 22.2222
+priv const PE_CAMEL_VERT_FACTOR: f64 = 1.4285
+
+priv fn pe_abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+/// Vanilla horse/donkey/mule/camel genetics, coat variant, temper, and equipment state.
+@derive(Copy, Show)
+pub struct EquineGenetics {
+    pub max_hp: f32,
+    pub movement_speed: f64,
+    pub jump_strength: f64,
+    pub variant_color: u8,
+    pub variant_marking: u8,
+    pub temper: i32,
+    pub saddled: bool,
+    pub chested: bool,
+    pub armor_item_id: u32,
+    pub armor_points: f32,
+}
+
+/// Generates randomized vanilla horse attributes and coat variant.
+pub fn EquineGenetics.random_horse(mut rng: xb_rng.LegacyRandom) -> EquineGenetics {
+    let hp_roll = 15 + rng.next_int_bounded(8) + rng.next_int_bounded(9)
+    let jump = EQUINE_MIN_JUMP
+        + rng.next_double() * 0.2
+        + rng.next_double() * 0.2
+        + rng.next_double() * 0.2
+    let speed = (0.44999998807907104
+        + rng.next_double() * 0.3
+        + rng.next_double() * 0.3
+        + rng.next_double() * 0.3) * 0.25
+    let color = rng.next_int_bounded(EQUINE_VARIANT_COUNT).to_u8()
+    let marking = rng.next_int_bounded(EQUINE_MARKING_COUNT).to_u8()
+    EquineGenetics {
+        max_hp: hp_roll.to_f32(),
+        movement_speed: speed,
+        jump_strength: jump,
+        variant_color: color,
+        variant_marking: marking,
+        temper: 0,
+        saddled: false,
+        chested: false,
+        armor_item_id: 0u32,
+        armor_points: 0.0f32,
+    }
+}
+
+/// Generates vanilla donkey attributes (random HP 15..=30, fixed speed 0.175 and jump 0.5).
+pub fn EquineGenetics.random_donkey(mut rng: xb_rng.LegacyRandom) -> EquineGenetics {
+    let hp_roll = 15 + rng.next_int_bounded(8) + rng.next_int_bounded(9)
+    EquineGenetics {
+        max_hp: hp_roll.to_f32(),
+        movement_speed: EQUINE_DONKEY_SPEED,
+        jump_strength: EQUINE_DONKEY_JUMP,
+        variant_color: 0u8,
+        variant_marking: 0u8,
+        temper: 0,
+        saddled: false,
+        chested: false,
+        armor_item_id: 0u32,
+        armor_points: 0.0f32,
+    }
+}
+
+/// Generates baseline mule attributes when spawned directly (random HP 15..=30).
+pub fn EquineGenetics.random_mule(mut rng: xb_rng.LegacyRandom) -> EquineGenetics {
+    let hp_roll = 15 + rng.next_int_bounded(8) + rng.next_int_bounded(9)
+    EquineGenetics {
+        max_hp: hp_roll.to_f32(),
+        movement_speed: EQUINE_DONKEY_SPEED,
+        jump_strength: EQUINE_DONKEY_JUMP,
+        variant_color: 0u8,
+        variant_marking: 0u8,
+        temper: 0,
+        saddled: false,
+        chested: false,
+        armor_item_id: 0u32,
+        armor_points: 0.0f32,
+    }
+}
+
+/// Returns default camel genetics (always friendly/tamed with max HP 32).
+pub fn EquineGenetics.default_camel() -> EquineGenetics {
+    EquineGenetics {
+        max_hp: CAMEL_MAX_HP,
+        movement_speed: CAMEL_BASE_SPEED,
+        jump_strength: CAMEL_BASE_JUMP,
+        variant_color: 0u8,
+        variant_marking: 0u8,
+        temper: EQUINE_MAX_TEMPER,
+        saddled: false,
+        chested: false,
+        armor_item_id: 0u32,
+        armor_points: 0.0f32,
+    }
+}
+
+/// Returns the offspring species for a pair of equine parents, or `.None` if incompatible.
+/// Mules, skeleton horses, and zombie horses cannot breed.
+pub fn equine_offspring_kind(kind_a: MobKind, kind_b: MobKind) -> Option<MobKind> {
+    if kind_a == .Horse && kind_b == .Horse {
+        return .Some(.Horse)
+    }
+    if (kind_a == .Horse && kind_b == .Donkey) || (kind_a == .Donkey && kind_b == .Horse) {
+        return .Some(.Mule)
+    }
+    if kind_a == .Donkey && kind_b == .Donkey {
+        return .Some(.Donkey)
+    }
+    if kind_a == .Camel && kind_b == .Camel {
+        return .Some(.Camel)
+    }
+    if kind_a == .Llama && kind_b == .Llama {
+        return .Some(.Llama)
+    }
+    if kind_a == .TraderLlama && kind_b == .TraderLlama {
+        return .Some(.TraderLlama)
+    }
+    .None
+}
+
+/// Vanilla 26.4.1 equine offspring attribute inheritance with cross-factor reflection.
+/// Both parent values clamp into `[range_min, range_max]`, three uniform draws define
+/// quality offset around the parent mean, and overshoots reflect back inside bounds.
+pub fn equine_create_offspring_attribute(
+    parent_a: f64,
+    parent_b: f64,
+    range_min: f64,
+    range_max: f64,
+    mut rng: xb_rng.LegacyRandom,
+) -> f64 {
+    let a = xb_math.clamp_f64(parent_a, range_min, range_max)
+    let b = xb_math.clamp_f64(parent_b, range_min, range_max)
+    let margin = EQUINE_BREEDING_CROSS_FACTOR * (range_max - range_min)
+    let spread = pe_abs_f64(a - b) + margin * 2.0
+    let average = (a + b) * 0.5
+    let quality = (rng.next_double() + rng.next_double() + rng.next_double()) / 3.0 - 0.5
+    let value = average + spread * quality
+    if value > range_max {
+        range_max - (value - range_max)
+    } else if value < range_min {
+        range_min + (range_min - value)
+    } else {
+        value
+    }
+}
+
+/// Classic 3-roll equine stat average `(parent_a + parent_b + roll) / 3.0`, clamped.
+pub fn equine_blend_stat_three_roll(
+    parent_a: f64,
+    parent_b: f64,
+    roll: f64,
+    range_min: f64,
+    range_max: f64,
+) -> f64 {
+    xb_math.clamp_f64((parent_a + parent_b + roll) / 3.0, range_min, range_max)
+}
+
+/// Rolls inherited horse coat color (4/9 parent A, 4/9 parent B, 1/9 random)
+/// and markings (2/5 parent A, 2/5 parent B, 1/5 random).
+pub fn equine_inherit_coat(
+    color_a: u8,
+    marking_a: u8,
+    color_b: u8,
+    marking_b: u8,
+    mut rng: xb_rng.LegacyRandom,
+) -> (u8, u8) {
+    let skin_pick = rng.next_int_bounded(9)
+    let color = if skin_pick < 4 {
+        color_a % 7u8
+    } else if skin_pick < 8 {
+        color_b % 7u8
+    } else {
+        rng.next_int_bounded(EQUINE_VARIANT_COUNT).to_u8()
+    }
+    let mark_pick = rng.next_int_bounded(5)
+    let marking = if mark_pick < 2 {
+        marking_a % 5u8
+    } else if mark_pick < 4 {
+        marking_b % 5u8
+    } else {
+        rng.next_int_bounded(EQUINE_MARKING_COUNT).to_u8()
+    }
+    (color, marking)
+}
+
+/// Breeds two equine parents using Vanilla 26.4.1 offspring rules.
+/// Returns `.None` for incompatible species (e.g. mule, skeleton horse, zombie horse).
+pub fn equine_breed_offspring(
+    kind_a: MobKind,
+    a: EquineGenetics,
+    kind_b: MobKind,
+    b: EquineGenetics,
+    mut rng: xb_rng.LegacyRandom,
+) -> Option<(MobKind, EquineGenetics)> {
+    let .Some(child_kind) = equine_offspring_kind(kind_a, kind_b) else {
+        return .None
+    }
+    if child_kind == .Camel {
+        return .Some((.Camel, EquineGenetics.default_camel()))
+    }
+    let (color, marking) = if child_kind == .Horse {
+        equine_inherit_coat(a.variant_color, a.variant_marking, b.variant_color, b.variant_marking, mut rng)
+    } else {
+        (0u8, 0u8)
+    }
+    let hp = equine_create_offspring_attribute(
+        a.max_hp.to_f64(),
+        b.max_hp.to_f64(),
+        EQUINE_MIN_HP.to_f64(),
+        EQUINE_MAX_HP.to_f64(),
+        mut rng,
+    ).to_f32()
+    let jump = equine_create_offspring_attribute(
+        a.jump_strength,
+        b.jump_strength,
+        EQUINE_MIN_JUMP,
+        EQUINE_MAX_JUMP,
+        mut rng,
+    )
+    let speed = equine_create_offspring_attribute(
+        a.movement_speed,
+        b.movement_speed,
+        EQUINE_MIN_SPEED,
+        EQUINE_MAX_SPEED,
+        mut rng,
+    )
+    .Some((
+        child_kind,
+        EquineGenetics {
+            max_hp: hp,
+            movement_speed: speed,
+            jump_strength: jump,
+            variant_color: color,
+            variant_marking: marking,
+            temper: 0,
+            saddled: false,
+            chested: false,
+            armor_item_id: 0u32,
+            armor_points: 0.0f32,
+        },
+    ))
+}
+
+/// Runs one taming temper step with a custom `max_temper` (100 for horses, 30 for llamas).
+/// Rolls `0..max_temper`; if strictly below `temper` the mount tames, else `temper += 5`.
+pub fn equine_try_tame_step_with_max(
+    g: EquineGenetics,
+    max_temper: i32,
+    mut rng: xb_rng.LegacyRandom,
+) -> (EquineGenetics, bool) {
+    let bound = if max_temper > 0 { max_temper } else { 1 }
+    let roll = rng.next_int_bounded(bound)
+    if roll < g.temper {
+        return (g, true)
+    }
+    let next = EquineGenetics {
+        max_hp: g.max_hp,
+        movement_speed: g.movement_speed,
+        jump_strength: g.jump_strength,
+        variant_color: g.variant_color,
+        variant_marking: g.variant_marking,
+        temper: xb_math.clamp_i32(g.temper + 5, 0, bound),
+        saddled: g.saddled,
+        chested: g.chested,
+        armor_item_id: g.armor_item_id,
+        armor_points: g.armor_points,
+    }
+    (next, false)
+}
+
+/// Runs one horse/donkey/mule taming temper step (max temper 100).
+pub fn equine_try_tame_step(
+    g: EquineGenetics,
+    mut rng: xb_rng.LegacyRandom,
+) -> (EquineGenetics, bool) {
+    equine_try_tame_step_with_max(g, EQUINE_MAX_TEMPER, mut rng)
+}
+
+/// Returns `(heal_hp, age_up_secs, temper_gain, triggers_love)` for horse food items.
+pub fn equine_horse_food_stats(item_name: str) -> (f32, i32, i32, bool) {
+    let name = if item_name.starts_with("minecraft:") {
+        item_name[10..item_name.len()]
+    } else {
+        item_name
+    }
+    match name {
+        "wheat" => (2.0f32, 20, 3, false),
+        "sugar" => (1.0f32, 30, 3, false),
+        "hay_block" => (20.0f32, 180, 0, false),
+        "apple" => (3.0f32, 60, 3, false),
+        "red_mushroom" => (3.0f32, 0, 3, false),
+        "carrot" => (3.0f32, 60, 3, false),
+        "golden_carrot" => (4.0f32, 60, 5, true),
+        "golden_apple" => (10.0f32, 240, 10, true),
+        "enchanted_golden_apple" => (10.0f32, 240, 10, true),
+        _ => (0.0f32, 0, 0, false),
+    }
+}
+
+/// Returns vanilla armor points for standard horse armor item names.
+pub fn equine_armor_points_for(item_name: str) -> f32 {
+    let name = if item_name.starts_with("minecraft:") {
+        item_name[10..item_name.len()]
+    } else {
+        item_name
+    }
+    match name {
+        "leather_horse_armor" => 3.0f32,
+        "iron_horse_armor" => 5.0f32,
+        "golden_horse_armor" => 7.0f32,
+        "diamond_horse_armor" => 11.0f32,
+        _ => 0.0f32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Camel pose and dash state machine
+// ---------------------------------------------------------------------------
+
+/// Per-camel sitting pose and dash cooldown state.
+@derive(Copy, Eq, Show)
+pub struct CamelState {
+    pub sitting: bool,
+    pub pose_tick: u64,
+    pub dash_cooldown: u16,
+    pub dashing: bool,
+    pub last_pose_change_tick: u64,
+}
+
+pub fn CamelState.new() -> CamelState {
+    CamelState {
+        sitting: false,
+        pose_tick: 0,
+        dash_cooldown: 0u16,
+        dashing: false,
+        last_pose_change_tick: 0,
+    }
+}
+
+/// True while the camel is transitioning between sitting and standing.
+pub fn camel_in_pose_transition(c: CamelState, game_time: u64) -> bool {
+    let elapsed = if game_time >= c.last_pose_change_tick {
+        game_time - c.last_pose_change_tick
+    } else {
+        0
+    }
+    let window = if c.sitting { CAMEL_SIT_TRANSITION_TICKS } else { CAMEL_STAND_TRANSITION_TICKS }
+    elapsed < window
+}
+
+/// True while a camel refuses walk commands (sitting or mid-transition).
+pub fn camel_refuse_to_move(c: CamelState, game_time: u64) -> bool {
+    c.sitting || camel_in_pose_transition(c, game_time)
+}
+
+/// Toggles sitting pose and records the transition timestamp. Returns the new sitting flag.
+pub fn camel_toggle_sit(mut c: CamelState, game_time: u64) -> bool {
+    c.sitting = !c.sitting
+    c.last_pose_change_tick = game_time
+    c.pose_tick = 0
+    c.sitting
+}
+
+/// Forces an instant standing pose (e.g. entering water).
+pub fn camel_stand_up_instantly(mut c: CamelState, game_time: u64) {
+    c.sitting = false
+    let skip = CAMEL_STAND_TRANSITION_TICKS + 1
+    c.last_pose_change_tick = if game_time > skip { game_time - skip } else { 0 }
+    c.pose_tick = skip
+}
+
+/// Attempts a camel dash using explicit movement speed, jump strength, and ground state.
+/// Returns dash velocity impulse `(vx, vy, vz)` and arms the 55-tick cooldown.
+pub fn camel_try_dash_with_stats(
+    mut c: CamelState,
+    charge: f32,
+    yaw_deg: f32,
+    movement_speed: f64,
+    jump_strength: f64,
+    on_ground: bool,
+    in_water: bool,
+) -> Option<(f64, f64, f64)> {
+    if c.sitting || c.dash_cooldown > 0u16 || !on_ground || in_water || charge <= 0.0f32 {
+        return .None
+    }
+    let amt = xb_math.clamp_f32(charge, 0.0f32, 1.0f32).to_f64()
+    let rad = yaw_deg * xb_math.DEG_TO_RAD
+    let lx = -xb_math.sin_f32(rad).to_f64()
+    let lz = xb_math.cos_f32(rad).to_f64()
+    let horiz = PE_CAMEL_HORIZ_FACTOR * amt * movement_speed
+    let vert = PE_CAMEL_VERT_FACTOR * amt * jump_strength
+    c.dashing = true
+    c.dash_cooldown = CAMEL_DASH_COOLDOWN_TICKS
+    .Some((lx * horiz, vert, lz * horiz))
+}
+
+/// Attempts a camel dash with baseline camel attributes while standing on ground.
+pub fn camel_try_dash(
+    mut c: CamelState,
+    charge: f32,
+    yaw_deg: f32,
+    in_water: bool,
+) -> Option<(f64, f64, f64)> {
+    camel_try_dash_with_stats(mut c, charge, yaw_deg, CAMEL_BASE_SPEED, CAMEL_BASE_JUMP, true, in_water)
+}
+
+/// Advances camel dash/pose timers by one tick.
+/// Returns `(dash_became_ready, stood_up_from_water)`.
+pub fn camel_tick(
+    mut c: CamelState,
+    game_time: u64,
+    on_ground: bool,
+    in_water: bool,
+) -> (bool, bool) {
+    let dash_became_ready = false
+    let stood_up_from_water = false
+    if c.dashing && c.dash_cooldown < CAMEL_DASH_CLEAR_AT_TICKS && (on_ground || in_water) {
+        c.dashing = false
+    }
+    if c.dash_cooldown > 0u16 {
+        c.dash_cooldown -= 1u16
+        if c.dash_cooldown == 0u16 {
+            dash_became_ready = true
+        }
+    }
+    if in_water && c.sitting {
+        camel_stand_up_instantly(mut c, game_time)
+        stood_up_from_water = true
+    } else if game_time >= c.last_pose_change_tick {
+        c.pose_tick = game_time - c.last_pose_change_tick
+    }
+    (dash_became_ready, stood_up_from_water)
+}
+
+/// Passive camel health regeneration step (1 HP every 40 ticks while alive and injured).
+pub fn camel_regen_heal(hp: f32, max_hp: f32, tick: u64) -> f32 {
+    if hp > 0.0f32 && hp < max_hp && (tick % CAMEL_REGEN_INTERVAL_TICKS) == 0 {
+        let next = hp + CAMEL_REGEN_AMOUNT
+        if next > max_hp { max_hp } else { next }
+    } else {
+        hp
+    }
+}

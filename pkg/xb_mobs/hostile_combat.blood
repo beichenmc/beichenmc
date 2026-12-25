@@ -1,0 +1,775 @@
+/// Vanilla MC 26.4.1 behavioral parity for Shulker, Guardian/ElderGuardian, Phantom,
+/// Raids (Pillager/Evoker/Vex/Ravager), Skeleton Horse Trap, Witch, and Spider/Jockey.
+/// Pure capability-free module (`caps: []`).
+namespace xb_mobs
+
+pub const SHULKER_CLOSED_ARMOR_BONUS: f32 = 20.0f32
+pub const SHULKER_FIRE_INTERVAL: u8 = 20u8
+
+pub const GUARDIAN_LASER_TICKS: u16 = 80u16
+pub const ELDER_GUARDIAN_LASER_TICKS: u16 = 60u16
+pub const GUARDIAN_THORNS_DAMAGE: f32 = 2.0f32
+pub const ELDER_GUARDIAN_CURSE_COOLDOWN: u16 = 1200u16
+pub const ELDER_GUARDIAN_CURSE_DURATION: i32 = 6000
+pub const ELDER_GUARDIAN_CURSE_AMPLIFIER: u8 = 2u8
+pub const ELDER_GUARDIAN_CURSE_RANGE: f64 = 50.0
+
+pub const PHANTOM_PHASE_CIRCLE: u8 = 0u8
+pub const PHANTOM_PHASE_SWOOP: u8 = 1u8
+pub const PHANTOM_INSOMNIA_THRESHOLD: i32 = 72000
+
+pub const RAID_STATUS_ONGOING: u8 = 0u8
+pub const RAID_STATUS_VICTORY: u8 = 1u8
+pub const RAID_STATUS_LOSS: u8 = 2u8
+pub const RAID_STATUS_STOPPED: u8 = 3u8
+pub const RAID_WAVE_COOLDOWN_TICKS: u16 = 300u16
+pub const RAID_TIMEOUT_TICKS: u64 = 48000
+
+pub const DIFF_PEACEFUL: u8 = 0u8
+pub const DIFF_EASY: u8 = 1u8
+pub const DIFF_NORMAL: u8 = 2u8
+pub const DIFF_HARD: u8 = 3u8
+
+pub const RAVAGER_STUN_TICKS: u8 = 40u8
+pub const RAVAGER_ROAR_TICKS: u8 = 20u8
+pub const RAVAGER_ROAR_FIRE_TICK: u8 = 10u8
+pub const RAVAGER_ROAR_DAMAGE: f32 = 6.0f32
+pub const RAVAGER_ROAR_RANGE: f64 = 4.0
+
+pub const SKELETON_TRAP_MAX_TIME: u16 = 18000u16
+pub const SKELETON_TRAP_TRIGGER_RANGE_SQ: f64 = 100.0
+
+pub const WITCH_DRINK_TICKS: u8 = 32u8
+pub const WITCH_THROW_COOLDOWN_TICKS: u16 = 60u16
+pub const WITCH_SELF_NONE: u8 = 0u8
+pub const WITCH_SELF_WATER_BREATHING: u8 = 1u8
+pub const WITCH_SELF_FIRE_RESISTANCE: u8 = 2u8
+pub const WITCH_SELF_HEALING: u8 = 3u8
+pub const WITCH_SELF_SWIFTNESS: u8 = 4u8
+pub const WITCH_THROW_NONE: u8 = 0u8
+pub const WITCH_THROW_SLOWNESS: u8 = 10u8
+pub const WITCH_THROW_POISON: u8 = 11u8
+pub const WITCH_THROW_WEAKNESS: u8 = 12u8
+pub const WITCH_THROW_INSTANT_DAMAGE: u8 = 13u8
+pub const WITCH_THROW_REGENERATION: u8 = 14u8
+pub const WITCH_THROW_HEALING: u8 = 15u8
+
+pub const SPIDER_CLIMB_VY: f64 = 0.2
+pub const SPIDER_HOSTILE_LIGHT_LIMIT: u8 = 12u8
+
+// ---------------------------------------------------------------------------
+// Shulker
+// ---------------------------------------------------------------------------
+
+/// Per-shulker shell peek, attachment, firing cadence, teleport cooldown, and dye color state.
+@derive(Copy, Eq, Show)
+pub struct ShulkerCombatState {
+    pub peek_amount: u8,
+    pub attack_time: u8,
+    pub attached_face: u8,
+    pub teleport_cooldown: u16,
+    pub color: u8,
+}
+
+pub fn ShulkerCombatState.new(attached_face: u8, color: u8) -> ShulkerCombatState {
+    ShulkerCombatState {
+        peek_amount: 0u8,
+        attack_time: SHULKER_FIRE_INTERVAL,
+        attached_face,
+        teleport_cooldown: 0u16,
+        color,
+    }
+}
+
+/// Vanilla +20 armor bonus while the shell is completely closed (`peek_amount == 0`).
+pub fn shulker_closed_armor_bonus(state: ShulkerCombatState) -> f32 {
+    if state.peek_amount == 0u8 { SHULKER_CLOSED_ARMOR_BONUS } else { 0.0f32 }
+}
+
+/// Arrows/projectiles bounce off a closed shulker shell (`peek_amount == 0`).
+pub fn shulker_is_projectile_immune(state: ShulkerCombatState) -> bool {
+    state.peek_amount == 0u8
+}
+
+/// Vanilla shulker self-duplication chance when hit by a shulker bullet:
+/// `chance = 1.0 - (nearby_shulkers - 1) / 5.0` when `nearby_shulkers <= 5`.
+pub fn shulker_can_duplicate(
+    nearby_shulkers: u8,
+    hit_by_own_bullet: bool,
+    mut rng: xb_rng.LegacyRandom,
+) -> bool {
+    if !hit_by_own_bullet || nearby_shulkers > 5u8 {
+        return false
+    }
+    let others = if nearby_shulkers > 0u8 { nearby_shulkers - 1u8 } else { 0u8 }
+    let chance = 1.0 - others.to_f64() / 5.0
+    rng.next_double() < chance
+}
+
+/// Steps shulker shell peeking and bullet fire cadence. Returns `true` when firing a bullet.
+pub fn shulker_tick(mut state: ShulkerCombatState, has_target: bool) -> bool {
+    if state.teleport_cooldown > 0u16 {
+        state.teleport_cooldown -= 1u16
+    }
+    if !has_target {
+        if state.peek_amount > 0u8 {
+            state.peek_amount -= 1u8
+        }
+        state.attack_time = SHULKER_FIRE_INTERVAL
+        return false
+    }
+    if state.peek_amount < 30u8 {
+        state.peek_amount = 30u8
+    }
+    if state.attack_time > 0u8 {
+        state.attack_time -= 1u8
+        return false
+    }
+    state.attack_time = SHULKER_FIRE_INTERVAL
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Guardian & Elder Guardian
+// ---------------------------------------------------------------------------
+
+/// Per-guardian laser charging, defensive spikes, and Elder Guardian curse timer.
+@derive(Copy, Eq, Show)
+pub struct GuardianState {
+    pub laser_target_id: u32,
+    pub laser_ticks: u16,
+    pub spikes_extended: bool,
+    pub curse_cooldown: u16,
+    pub is_elder: bool,
+}
+
+pub fn GuardianState.new(is_elder: bool) -> GuardianState {
+    GuardianState {
+        laser_target_id: 0u32,
+        laser_ticks: 0u16,
+        spikes_extended: true,
+        curse_cooldown: if is_elder { ELDER_GUARDIAN_CURSE_COOLDOWN } else { 0u16 },
+        is_elder,
+    }
+}
+
+/// Action emitted by `guardian_tick`.
+@derive(Copy, Eq, Show)
+pub enum GuardianTickAction {
+    None
+    LaserFire { target_id: u32 }
+    ElderCurse
+}
+
+pub fn guardian_laser_duration(is_elder: bool) -> u16 {
+    if is_elder { ELDER_GUARDIAN_LASER_TICKS } else { GUARDIAN_LASER_TICKS }
+}
+
+/// Vanilla Guardian laser indirect-magic damage component (`1.0` base, `+2.0` hard, `+2.0` elder).
+pub fn guardian_laser_damage(is_elder: bool, is_hard: bool) -> f32 {
+    let dmg = 1.0f32
+    if is_hard {
+        dmg += 2.0f32
+    }
+    if is_elder {
+        dmg += 2.0f32
+    }
+    dmg
+}
+
+/// Defensive thorns damage reflected to a direct melee attacker when spikes are extended.
+pub fn guardian_thorns_damage(state: GuardianState, is_direct_melee: bool) -> f32 {
+    if state.spikes_extended && is_direct_melee { GUARDIAN_THORNS_DAMAGE } else { 0.0f32 }
+}
+
+/// Steps Guardian laser charging and Elder Guardian 1200-tick Mining Fatigue III curse.
+pub fn guardian_tick(
+    mut state: GuardianState,
+    target_id: u32,
+    has_los: bool,
+) -> GuardianTickAction {
+    if state.is_elder {
+        if state.curse_cooldown <= 1u16 {
+            state.curse_cooldown = ELDER_GUARDIAN_CURSE_COOLDOWN
+            // Keep laser progressing on the next tick; prioritize curse broadcast.
+            return .ElderCurse
+        }
+        state.curse_cooldown -= 1u16
+    }
+    if target_id == 0u32 || !has_los {
+        state.laser_target_id = 0u32
+        state.laser_ticks = 0u16
+        state.spikes_extended = true
+        return .None
+    }
+    state.spikes_extended = false
+    if state.laser_target_id != target_id {
+        state.laser_target_id = target_id
+        state.laser_ticks = 0u16
+    }
+    state.laser_ticks += 1u16
+    if state.laser_ticks >= guardian_laser_duration(state.is_elder) {
+        state.laser_ticks = 0u16
+        return .LaserFire { target_id }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Phantom
+// ---------------------------------------------------------------------------
+
+/// Per-phantom circling / swooping orbit state.
+@derive(Copy, Show)
+pub struct PhantomState {
+    pub phase: u8,
+    pub anchor_x: f64,
+    pub anchor_y: f64,
+    pub anchor_z: f64,
+    pub orbit_angle: f64,
+    pub orbit_radius: f64,
+    pub orbit_height: f64,
+    pub clockwise: bool,
+    pub swoop_cooldown: u16,
+    pub size: u8,
+}
+
+pub fn PhantomState.new(
+    ax: f64,
+    ay: f64,
+    az: f64,
+    size: u8,
+    mut rng: xb_rng.LegacyRandom,
+) -> PhantomState {
+    let radius = 5.0 + rng.next_double() * 10.0
+    let height = 20.0 + rng.next_double() * 15.0
+    let angle = rng.next_double() * 6.283185307179586
+    PhantomState {
+        phase: PHANTOM_PHASE_CIRCLE,
+        anchor_x: ax,
+        anchor_y: ay,
+        anchor_z: az,
+        orbit_angle: angle,
+        orbit_radius: radius,
+        orbit_height: height,
+        clockwise: rng.next_bool(),
+        swoop_cooldown: 40u16,
+        size: if size > 64u8 { 64u8 } else { size },
+    }
+}
+
+/// Phantoms burn in exposed daylight while not in water.
+pub fn phantom_burns_in_daylight(is_daytime: bool, sky_visible: bool, in_water: bool) -> bool {
+    is_daytime && sky_visible && !in_water
+}
+
+/// Vanilla insomnia spawn probability `(ticks_since_rest - 72000) / ticks_since_rest` when > 72000.
+pub fn phantom_insomnia_spawn_weight(ticks_since_rest: i32) -> f64 {
+    if ticks_since_rest <= PHANTOM_INSOMNIA_THRESHOLD {
+        return 0.0
+    }
+    let over = (ticks_since_rest - PHANTOM_INSOMNIA_THRESHOLD).to_f64()
+    over / ticks_since_rest.to_f64()
+}
+
+/// Steps Phantom circling/swooping state. Nearby cats abort swoops.
+/// Returns `(target_x, target_y, target_z, swoop_attack_triggered)`.
+pub fn phantom_tick(
+    mut state: PhantomState,
+    has_target: bool,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    near_cat: bool,
+) -> (f64, f64, f64, bool) {
+    if near_cat || !has_target {
+        state.phase = PHANTOM_PHASE_CIRCLE
+        if near_cat && state.swoop_cooldown < 60u16 {
+            state.swoop_cooldown = 60u16
+        }
+    }
+    if state.phase == PHANTOM_PHASE_CIRCLE {
+        let dir = if state.clockwise { -1.0 } else { 1.0 }
+        let step = 15.0 / (state.orbit_radius * 2.0 + 1.0)
+        state.orbit_angle = state.orbit_angle + dir * step * xb_math.DEG_TO_RAD.to_f64()
+        let gx = state.anchor_x + std.f64.cos(state.orbit_angle) * state.orbit_radius
+        let gy = state.anchor_y + state.orbit_height
+        let gz = state.anchor_z + std.f64.sin(state.orbit_angle) * state.orbit_radius
+        if state.swoop_cooldown > 0u16 {
+            state.swoop_cooldown -= 1u16
+        } else if has_target && !near_cat {
+            state.phase = PHANTOM_PHASE_SWOOP
+        }
+        return (gx, gy, gz, false)
+    }
+    // Swoop phase: dive directly toward target, then transition back to circling with cooldown.
+    state.phase = PHANTOM_PHASE_CIRCLE
+    state.swoop_cooldown = 80u16
+    (tx, ty, tz, true)
+}
+
+// ---------------------------------------------------------------------------
+// Raid Coordination, Vex, Ravager
+// ---------------------------------------------------------------------------
+
+/// Total non-bonus raid waves for vanilla difficulty (`0` peaceful, `1` easy, `2` normal, `3` hard).
+pub fn raid_total_waves(difficulty: u8) -> u8 {
+    match difficulty {
+        1u8 => 3u8,
+        2u8 => 5u8,
+        3u8 => 7u8,
+        _ => 0u8,
+    }
+}
+
+priv fn hn_raider_count_for_wave(kind: MobKind, wave: u8) -> u8 {
+    let idx = wave.to_u64()
+    if idx == 0 || idx > 7 {
+        return 0u8
+    }
+    match kind {
+        .Vindicator => match idx { 2 => 2u8, 4 => 1u8, 5 => 4u8, 6 => 2u8, 7 => 5u8, _ => 0u8 },
+        .Evoker => match idx { 5 => 1u8, 6 => 1u8, 7 => 2u8, _ => 0u8 },
+        .Pillager => match idx { 1 => 4u8, 2 => 3u8, 3 => 3u8, 4 => 4u8, 5 => 4u8, 6 => 4u8, 7 => 2u8, _ => 0u8 },
+        .Witch => match idx { 4 => 3u8, 7 => 1u8, _ => 0u8 },
+        .Ravager => match idx { 3 => 1u8, 5 => 1u8, 7 => 2u8, _ => 0u8 },
+        _ => 0u8,
+    }
+}
+
+/// Exact vanilla wave composition table (`Vindicator`, `Evoker`, `Pillager`, `Witch`, `Ravager`).
+/// Bonus wave spawns use the final non-bonus wave for the current difficulty plus bonus raiders on Hard/Bad Omen > 1.
+pub fn raid_wave_composition(wave: u8, difficulty: u8, bonus: bool) -> Vec<(MobKind, u8)> {
+    let out: Vec<(MobKind, u8)> = []
+    let max_waves = raid_total_waves(difficulty)
+    if max_waves == 0u8 {
+        return out
+    }
+    let effective_wave = if bonus { max_waves } else { wave }
+    let kinds: Vec<MobKind> = [.Vindicator, .Evoker, .Pillager, .Witch, .Ravager]
+    for i in 0..kinds.len() {
+        let k = kinds[i]
+        let count = hn_raider_count_for_wave(k, effective_wave)
+        if bonus && (k == .Vindicator || k == .Pillager) && difficulty >= DIFF_NORMAL {
+            count += 1u8
+        }
+        if count > 0u8 {
+            out.push((k, count))
+        }
+    }
+    out
+}
+
+/// Active village raid coordination state.
+pub struct RaidState {
+    pub raid_id: u32,
+    pub center: xb_math.BlockPos,
+    pub bad_omen_level: u8,
+    pub wave: u8,
+    pub total_waves: u8,
+    pub difficulty: u8,
+    pub bonus_spawned: bool,
+    pub ticks_active: u64,
+    pub wave_cooldown: u16,
+    pub active_raiders: Vec<u32>,
+    pub status: u8,
+}
+
+pub fn RaidState.new(
+    raid_id: u32,
+    center: xb_math.BlockPos,
+    bad_omen_level: u8,
+    difficulty: u8,
+) -> RaidState {
+    let omen = if bad_omen_level < 1u8 {
+        1u8
+    } else if bad_omen_level > 5u8 {
+        5u8
+    } else {
+        bad_omen_level
+    }
+    let total = raid_total_waves(difficulty)
+    RaidState {
+        raid_id,
+        center,
+        bad_omen_level: omen,
+        wave: 0u8,
+        total_waves: total,
+        difficulty,
+        bonus_spawned: false,
+        ticks_active: 0,
+        wave_cooldown: RAID_WAVE_COOLDOWN_TICKS,
+        active_raiders: [],
+        status: if total == 0u8 { RAID_STATUS_STOPPED } else { RAID_STATUS_ONGOING },
+    }
+}
+
+pub fn RaidState.remove_raider(mut r: RaidState, eid: u32) {
+    let len = r.active_raiders.len()
+    for i in 0..len {
+        if r.active_raiders[i] == eid {
+            let last = len - 1
+            r.active_raiders[i] = r.active_raiders[last]
+            let _ = r.active_raiders.pop() ?? 0u32
+            return
+        }
+    }
+}
+
+/// Advances raid clock and wave transitions.
+/// Returns `0` = none, `1` = start next wave, `2` = victory, `3` = loss/timeout.
+pub fn RaidState.tick(mut r: RaidState) -> u8 {
+    if r.status != RAID_STATUS_ONGOING {
+        return 0u8
+    }
+    r.ticks_active += 1
+    if r.ticks_active >= RAID_TIMEOUT_TICKS {
+        r.status = RAID_STATUS_LOSS
+        return 3u8
+    }
+    if r.active_raiders.len() > 0 {
+        return 0u8
+    }
+    if r.wave >= r.total_waves {
+        if r.bad_omen_level > 1u8 && !r.bonus_spawned {
+            if r.wave_cooldown > 0u16 {
+                r.wave_cooldown -= 1u16
+                return 0u8
+            }
+            r.bonus_spawned = true
+            r.wave += 1u8
+            r.wave_cooldown = RAID_WAVE_COOLDOWN_TICKS
+            return 1u8
+        }
+        r.status = RAID_STATUS_VICTORY
+        return 2u8
+    }
+    if r.wave_cooldown > 0u16 {
+        r.wave_cooldown -= 1u16
+        return 0u8
+    }
+    r.wave += 1u8
+    r.wave_cooldown = RAID_WAVE_COOLDOWN_TICKS
+    1u8
+}
+
+/// Per-vex owner binding, limited lifespan, and charging state.
+@derive(Copy, Eq, Show)
+pub struct VexState {
+    pub owner_id: u32,
+    pub bound_origin: Option<xb_math.BlockPos>,
+    pub limited_life_ticks: i32,
+    pub charging: bool,
+}
+
+pub fn VexState.new(
+    owner_id: u32,
+    bound_origin: Option<xb_math.BlockPos>,
+    mut rng: xb_rng.LegacyRandom,
+) -> VexState {
+    let life = 600 + rng.next_int_bounded(1781)
+    VexState {
+        owner_id,
+        bound_origin,
+        limited_life_ticks: life,
+        charging: false,
+    }
+}
+
+/// Steps Vex limited life. Returns `1.0f32` starvation damage every 20 ticks after expiry.
+pub fn vex_tick(mut state: VexState) -> f32 {
+    if state.limited_life_ticks > 0 {
+        state.limited_life_ticks -= 1
+        return 0.0f32
+    }
+    state.limited_life_ticks = 20
+    1.0f32
+}
+
+/// Per-ravager stun, roar, attack animation, and leaf-breaking state.
+@derive(Copy, Eq, Show)
+pub struct RavagerState {
+    pub stunned_ticks: u8,
+    pub roar_ticks: u8,
+    pub attack_ticks: u8,
+    pub breaks_leaves: bool,
+}
+
+pub fn RavagerState.new() -> RavagerState {
+    RavagerState {
+        stunned_ticks: 0u8,
+        roar_ticks: 0u8,
+        attack_ticks: 0u8,
+        breaks_leaves: true,
+    }
+}
+
+/// Vanilla 50% shield-block stun roll (40 ticks) when not already roaring.
+pub fn ravager_on_shield_block(mut state: RavagerState, mut rng: xb_rng.LegacyRandom) -> bool {
+    if state.roar_ticks > 0u8 {
+        return false
+    }
+    if rng.next_double() < 0.5 {
+        state.stunned_ticks = RAVAGER_STUN_TICKS
+        return true
+    }
+    false
+}
+
+/// Steps Ravager stun/roar/attack timers. Returns `true` on the tick its AoE roar fires (`roar_ticks == 10`).
+pub fn ravager_tick(mut state: RavagerState) -> bool {
+    let roared = false
+    if state.roar_ticks > 0u8 {
+        state.roar_ticks -= 1u8
+        if state.roar_ticks == RAVAGER_ROAR_FIRE_TICK {
+            roared = true
+        }
+    }
+    if state.attack_ticks > 0u8 {
+        state.attack_ticks -= 1u8
+    }
+    if state.stunned_ticks > 0u8 {
+        state.stunned_ticks -= 1u8
+        if state.stunned_ticks == 0u8 {
+            state.roar_ticks = RAVAGER_ROAR_TICKS
+        }
+    }
+    roared
+}
+
+// ---------------------------------------------------------------------------
+// Skeleton Horse Trap
+// ---------------------------------------------------------------------------
+
+/// Per-skeleton-horse storm trap state.
+@derive(Copy, Eq, Show)
+pub struct SkeletonTrapState {
+    pub trap_active: bool,
+    pub trap_time: u16,
+    pub triggered: bool,
+}
+
+pub fn SkeletonTrapState.new() -> SkeletonTrapState {
+    SkeletonTrapState {
+        trap_active: true,
+        trap_time: 0u16,
+        triggered: false,
+    }
+}
+
+/// Triggers when a player approaches within 10 blocks (`dist_sq <= 100.0`).
+pub fn skeleton_trap_should_trigger(dist_sq_to_player: f64) -> bool {
+    dist_sq_to_player <= SKELETON_TRAP_TRIGGER_RANGE_SQ
+}
+
+/// Steps a skeleton horse trap. Returns `0` = wait, `1` = trigger (lightning + 4 horsemen), `2` = expired.
+pub fn skeleton_trap_tick(mut state: SkeletonTrapState, dist_sq_to_player: f64) -> u8 {
+    if !state.trap_active || state.triggered {
+        return 0u8
+    }
+    if skeleton_trap_should_trigger(dist_sq_to_player) {
+        state.trap_active = false
+        state.triggered = true
+        return 1u8
+    }
+    state.trap_time += 1u16
+    if state.trap_time >= SKELETON_TRAP_MAX_TIME {
+        state.trap_active = false
+        return 2u8
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// Witch
+// ---------------------------------------------------------------------------
+
+/// Per-witch self-drink and potion-throwing cooldown state.
+@derive(Copy, Eq, Show)
+pub struct WitchState {
+    pub drink_ticks: u8,
+    pub drinking_potion: u8,
+    pub throw_cooldown: u16,
+    pub raid_heal_cooldown: u16,
+}
+
+pub fn WitchState.new() -> WitchState {
+    WitchState {
+        drink_ticks: 0u8,
+        drinking_potion: WITCH_SELF_NONE,
+        throw_cooldown: 0u16,
+        raid_heal_cooldown: 0u16,
+    }
+}
+
+/// Exact vanilla Witch self-drink priority selection.
+pub fn witch_select_self_potion(
+    in_water: bool,
+    has_water_breathing: bool,
+    on_fire: bool,
+    has_fire_res: bool,
+    hp: f32,
+    max_hp: f32,
+    target_dist_sq: f64,
+    has_speed: bool,
+) -> u8 {
+    if in_water && !has_water_breathing {
+        return WITCH_SELF_WATER_BREATHING
+    }
+    if on_fire && !has_fire_res {
+        return WITCH_SELF_FIRE_RESISTANCE
+    }
+    if hp < max_hp {
+        return WITCH_SELF_HEALING
+    }
+    if target_dist_sq > 121.0 && !has_speed {
+        return WITCH_SELF_SWIFTNESS
+    }
+    WITCH_SELF_NONE
+}
+
+/// Exact vanilla Witch thrown-potion selection for hostile targets or injured raid allies.
+pub fn witch_select_throw_potion(
+    is_raid_ally: bool,
+    target_dist_sq: f64,
+    target_hp: f32,
+    target_has_slowness: bool,
+    target_has_poison: bool,
+    target_has_weakness: bool,
+    mut rng: xb_rng.LegacyRandom,
+) -> u8 {
+    if is_raid_ally {
+        if target_hp <= 4.0f32 {
+            return WITCH_THROW_HEALING
+        }
+        return WITCH_THROW_REGENERATION
+    }
+    if target_dist_sq > 64.0 && !target_has_slowness {
+        return WITCH_THROW_SLOWNESS
+    }
+    if target_hp >= 8.0f32 && !target_has_poison {
+        return WITCH_THROW_POISON
+    }
+    if target_dist_sq <= 9.0 && !target_has_weakness && rng.next_double() < 0.25 {
+        return WITCH_THROW_WEAKNESS
+    }
+    WITCH_THROW_INSTANT_DAMAGE
+}
+
+/// Steps Witch drinking and ranged throw cooldowns.
+/// Returns `(applied_self_potion, thrown_potion)`.
+pub fn witch_tick(
+    mut state: WitchState,
+    has_target: bool,
+    in_water: bool,
+    has_water_breathing: bool,
+    on_fire: bool,
+    has_fire_res: bool,
+    hp: f32,
+    max_hp: f32,
+    target_dist_sq: f64,
+    has_speed: bool,
+    target_hp: f32,
+    is_raid_ally: bool,
+    target_has_slowness: bool,
+    target_has_poison: bool,
+    target_has_weakness: bool,
+    mut rng: xb_rng.LegacyRandom,
+) -> (u8, u8) {
+    if state.throw_cooldown > 0u16 {
+        state.throw_cooldown -= 1u16
+    }
+    if state.raid_heal_cooldown > 0u16 {
+        state.raid_heal_cooldown -= 1u16
+    }
+    let applied_self = WITCH_SELF_NONE
+    let thrown = WITCH_THROW_NONE
+    if state.drink_ticks > 0u8 {
+        state.drink_ticks -= 1u8
+        if state.drink_ticks == 0u8 {
+            applied_self = state.drinking_potion
+            state.drinking_potion = WITCH_SELF_NONE
+        }
+        return (applied_self, thrown)
+    }
+    let want_self = witch_select_self_potion(
+        in_water,
+        has_water_breathing,
+        on_fire,
+        has_fire_res,
+        hp,
+        max_hp,
+        target_dist_sq,
+        has_speed,
+    )
+    if want_self != WITCH_SELF_NONE {
+        state.drinking_potion = want_self
+        state.drink_ticks = WITCH_DRINK_TICKS
+        return (applied_self, thrown)
+    }
+    if has_target && state.throw_cooldown == 0u16 {
+        thrown = witch_select_throw_potion(
+            is_raid_ally,
+            target_dist_sq,
+            target_hp,
+            target_has_slowness,
+            target_has_poison,
+            target_has_weakness,
+            mut rng,
+        )
+        state.throw_cooldown = WITCH_THROW_COOLDOWN_TICKS
+    }
+    (applied_self, thrown)
+}
+
+// ---------------------------------------------------------------------------
+// Spider & Jockey
+// ---------------------------------------------------------------------------
+
+/// Per-spider climbing, cave-spider flag, and one-time jockey roll state.
+@derive(Copy, Eq, Show)
+pub struct SpiderState {
+    pub climbing: bool,
+    pub is_cave_spider: bool,
+    pub jockey_rolled: bool,
+}
+
+pub fn SpiderState.new(is_cave_spider: bool) -> SpiderState {
+    SpiderState {
+        climbing: false,
+        is_cave_spider,
+        jockey_rolled: false,
+    }
+}
+
+/// Returns upward climb velocity (`0.2`) when horizontally colliding with a solid wall.
+pub fn spider_climb_velocity(horizontal_collision: bool) -> Option<f64> {
+    if horizontal_collision { .Some(SPIDER_CLIMB_VY) } else { .None }
+}
+
+/// Spiders are hostile in darkness (`light_level < 12`) or when provoked.
+pub fn spider_is_hostile_in_light(light_level: u8, provoked: bool) -> bool {
+    provoked || light_level < SPIDER_HOSTILE_LIGHT_LIMIT
+}
+
+/// Vanilla 1% skeleton-jockey spawn roll with dimension/biome rider variants.
+pub fn spider_roll_jockey(
+    is_nether: bool,
+    is_cold: bool,
+    is_swamp: bool,
+    mut rng: xb_rng.LegacyRandom,
+) -> Option<MobKind> {
+    if rng.next_int_bounded(100) != 0 {
+        return .None
+    }
+    if is_nether {
+        return .Some(.WitherSkeleton)
+    }
+    if is_cold {
+        return .Some(.Stray)
+    }
+    if is_swamp {
+        return .Some(.Bogged)
+    }
+    .Some(.Skeleton)
+}

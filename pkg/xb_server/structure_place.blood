@@ -1,0 +1,1832 @@
+/// Vanilla `/place structure` and `/place template` loader and placer.
+/// Reads gzip-compressed NBT structure templates and jigsaw pool JSONs
+/// strictly from `--vanilla-data` at runtime. No Mojang assets are bundled.
+namespace xb_server
+
+pub const SP_MAX_JIGSAW_PIECES: u64 = 24u64
+pub const SP_MAX_JIGSAW_DEPTH: u32 = 4u32
+pub const SP_MAX_TOTAL_BLOCKS: u64 = 220000u64
+
+pub struct SpPaletteEntry {
+    pub name: str,
+    pub props: Vec<(str, str)>,
+}
+
+pub struct SpTemplateBlock {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub state: u32,
+    pub nbt: Option<xb_nbt.NbtCompound>,
+}
+
+pub struct SpTemplate {
+    pub size_x: i32,
+    pub size_y: i32,
+    pub size_z: i32,
+    pub palette: Vec<SpPaletteEntry>,
+    pub blocks: Vec<SpTemplateBlock>,
+}
+
+struct SpJigsawAnchor {
+    world_x: i32,
+    world_y: i32,
+    world_z: i32,
+    front: str,
+    pool: str,
+    target: str,
+    depth: u32,
+}
+
+struct SpBounds {
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    max_x: i32,
+    max_y: i32,
+    max_z: i32,
+}
+
+struct SpPlaceStats {
+    placed: u64,
+    block_entities: u64,
+}
+
+struct SpPoolEntry {
+    location: str,
+    weight: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic hashing & RNG helpers
+// ---------------------------------------------------------------------------
+
+priv fn sp_splitmix64(seed: u64) -> u64 {
+    let z = seed.wrapping_add(0x9E3779B97F4A7C15u64)
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn sp_hash_pos(seed: i64, x: i32, y: i32, z: i32) -> u64 {
+    let h = seed.cast_unsigned()
+    h = sp_splitmix64(h ^ x.to_i64().cast_unsigned().wrapping_mul(0x9E3779B97F4A7C15u64))
+    h = sp_splitmix64(h ^ y.to_i64().cast_unsigned().wrapping_mul(0xBF58476D1CE4E5B9u64))
+    sp_splitmix64(h ^ z.to_i64().cast_unsigned().wrapping_mul(0x94D049BB133111EBu64))
+}
+
+priv fn sp_integrity_pass(seed: i64, x: i32, y: i32, z: i32, integrity: f32) -> bool {
+    if integrity >= 1.0f32 {
+        return true
+    }
+    if integrity <= 0.0f32 {
+        return false
+    }
+    let h = sp_hash_pos(seed, x, y, z)
+    let unit = ((h >> 40u64).to_f64()) / 16777216.0
+    unit.to_f32() < integrity
+}
+
+// ---------------------------------------------------------------------------
+// Path & identifier helpers
+// ---------------------------------------------------------------------------
+
+priv fn sp_strip_ns(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("minecraft:") {
+        t[10u64..t.len()].clone()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn sp_norm_id(raw: str) -> str {
+    let t = raw.trim()
+    if t.contains(":") {
+        t.clone()
+    } else {
+        "minecraft:$t"
+    }
+}
+
+priv fn sp_is_safe_rel_path(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.contains("\\") || rel.contains("..") {
+        return false
+    }
+    !rel.contains(":")
+}
+
+priv fn sp_rot_steps(rot: str) -> u32 {
+    match rot {
+        "clockwise_90" => 1u32,
+        "180" => 2u32,
+        "counterclockwise_90" => 3u32,
+        _ => 0u32,
+    }
+}
+
+priv fn sp_rot_name(steps: u32) -> str {
+    match steps & 3u32 {
+        1u32 => "clockwise_90",
+        2u32 => "180",
+        3u32 => "counterclockwise_90",
+        _ => "none",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Position & blockstate property rotation / mirror transforms
+// ---------------------------------------------------------------------------
+
+pub fn sp_transformed_size(sx: i32, sy: i32, sz: i32, rot: str) -> (i32, i32, i32) {
+    let steps = sp_rot_steps(rot)
+    if steps == 1u32 || steps == 3u32 {
+        (sz, sy, sx)
+    } else {
+        (sx, sy, sz)
+    }
+}
+
+/// Transforms template-local coordinates `(x, y, z)` within `(sx, sy, sz)` by
+/// mirror then clockwise Y rotation, shifted into non-negative anchor bounds.
+pub fn sp_transform_pos(
+    x: i32,
+    y: i32,
+    z: i32,
+    sx: i32,
+    sz: i32,
+    rot: str,
+    mirror: str,
+) -> (i32, i32, i32) {
+    let mx = if mirror == "front_back" { sx - 1 - x } else { x }
+    let mz = if mirror == "left_right" { sz - 1 - z } else { z }
+    let steps = sp_rot_steps(rot)
+    match steps {
+        1u32 => (sz - 1 - mz, y, mx),
+        2u32 => (sx - 1 - mx, y, sz - 1 - mz),
+        3u32 => (mz, y, sx - 1 - mx),
+        _ => (mx, y, mz),
+    }
+}
+
+priv fn sp_mirror_dir(dir: str, mirror: str) -> str {
+    if mirror == "left_right" {
+        match dir {
+            "north" => "south",
+            "south" => "north",
+            _ => dir.clone(),
+        }
+    } else if mirror == "front_back" {
+        match dir {
+            "east" => "west",
+            "west" => "east",
+            _ => dir.clone(),
+        }
+    } else {
+        dir.clone()
+    }
+}
+
+priv fn sp_rot_dir_cw(dir: str) -> str {
+    match dir {
+        "north" => "east",
+        "east" => "south",
+        "south" => "west",
+        "west" => "north",
+        _ => dir.clone(),
+    }
+}
+
+pub fn sp_transform_dir(dir: str, rot: str, mirror: str) -> str {
+    let d = sp_mirror_dir(dir, mirror)
+    let steps = sp_rot_steps(rot)
+    for _ in 0..steps {
+        d = sp_rot_dir_cw(d)
+    }
+    d
+}
+
+priv fn sp_opposite_dir(dir: str) -> str {
+    match dir {
+        "north" => "south",
+        "south" => "north",
+        "east" => "west",
+        "west" => "east",
+        "up" => "down",
+        "down" => "up",
+        _ => dir.clone(),
+    }
+}
+
+priv fn sp_rot_from_dirs(from_dir: str, to_dir: str) -> str {
+    if from_dir == "up" || from_dir == "down" || to_dir == "up" || to_dir == "down" {
+        return "none"
+    }
+    let d = from_dir.clone()
+    for steps in 0u32..4u32 {
+        if d == to_dir {
+            return sp_rot_name(steps)
+        }
+        d = sp_rot_dir_cw(d)
+    }
+    "none"
+}
+
+priv fn sp_transform_rotation16(raw: str, rot: str, mirror: str) -> str {
+    let v_opt: Option<i32> = try {
+        let parsed = std.text.parse_i64(raw.trim())?
+        .Some(parsed.to_i32())
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    let .Some(v0) = v_opt else { return raw.clone() }
+    let v = ((v0 % 16) + 16) % 16
+    if mirror == "left_right" {
+        v = (8 - v + 16) % 16
+    } else if mirror == "front_back" {
+        v = (16 - v) % 16
+    }
+    let steps = sp_rot_steps(rot).to_i32()
+    v = (v + steps * 4) % 16
+    "${v}"
+}
+
+priv fn sp_transform_axis(axis: str, rot: str) -> str {
+    let steps = sp_rot_steps(rot)
+    if steps == 1u32 || steps == 3u32 {
+        match axis {
+            "x" => "z",
+            "z" => "x",
+            _ => axis.clone(),
+        }
+    } else {
+        axis.clone()
+    }
+}
+
+priv fn sp_transform_rail_shape(shape: str, rot: str, mirror: str) -> str {
+    let s = if mirror == "left_right" {
+        match shape {
+            "ascending_north" => "ascending_south",
+            "ascending_south" => "ascending_north",
+            "south_east" => "north_east",
+            "south_west" => "north_west",
+            "north_east" => "south_east",
+            "north_west" => "south_west",
+            _ => shape.clone(),
+        }
+    } else if mirror == "front_back" {
+        match shape {
+            "ascending_east" => "ascending_west",
+            "ascending_west" => "ascending_east",
+            "south_east" => "south_west",
+            "south_west" => "south_east",
+            "north_east" => "north_west",
+            "north_west" => "north_east",
+            _ => shape.clone(),
+        }
+    } else {
+        shape.clone()
+    }
+    let steps = sp_rot_steps(rot)
+    for _ in 0..steps {
+        s = match s {
+            "north_south" => "east_west",
+            "east_west" => "north_south",
+            "ascending_north" => "ascending_east",
+            "ascending_east" => "ascending_south",
+            "ascending_south" => "ascending_west",
+            "ascending_west" => "ascending_north",
+            "north_east" => "south_east",
+            "south_east" => "south_west",
+            "south_west" => "north_west",
+            "north_west" => "north_east",
+            _ => s,
+        }
+    }
+    s
+}
+
+priv fn sp_transform_orientation(ori: str, rot: str, mirror: str) -> str {
+    let parts = ori.split("_")
+    if parts.len() != 2u64 {
+        return ori.clone()
+    }
+    let front = sp_transform_dir(parts[0], rot, mirror)
+    let top = sp_transform_dir(parts[1], rot, mirror)
+    "${front}_${top}"
+}
+
+priv fn sp_jigsaw_front(props: [(str, str)]) -> str {
+    for i in 0..props.len() {
+        if props[i].0 == "orientation" {
+            let parts = props[i].1.split("_")
+            if !parts.is_empty() {
+                return parts[0].clone()
+            }
+        }
+    }
+    "north"
+}
+
+pub fn sp_transform_props(
+    props: [(str, str)],
+    rot: str,
+    mirror: str,
+) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let has_mirror = mirror == "left_right" || mirror == "front_back"
+    for i in 0..props.len() {
+        let k = props[i].0
+        let v = props[i].1
+        if k == "facing" {
+            out.insert("facing", sp_transform_dir(v, rot, mirror))
+        } else if k == "axis" {
+            out.insert("axis", sp_transform_axis(v, rot))
+        } else if k == "rotation" {
+            out.insert("rotation", sp_transform_rotation16(v, rot, mirror))
+        } else if k == "shape" {
+            out.insert("shape", sp_transform_rail_shape(v, rot, mirror))
+        } else if k == "hinge" {
+            if has_mirror {
+                let nh = match v {
+                    "left" => "right",
+                    "right" => "left",
+                    _ => v.clone(),
+                }
+                out.insert("hinge", nh)
+            } else {
+                out.insert("hinge", v.clone())
+            }
+        } else if k == "orientation" {
+            out.insert("orientation", sp_transform_orientation(v, rot, mirror))
+        } else if k == "north" || k == "south" || k == "east" || k == "west" {
+            let nk = sp_transform_dir(k, rot, mirror)
+            out.insert(nk, v.clone())
+        } else {
+            out.insert(k.clone(), v.clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Gzip + Binary NBT Structure Template decoding
+// ---------------------------------------------------------------------------
+
+priv fn sp_read_vec3_int(comp: xb_nbt.NbtCompound, key: str) -> Option<(i32, i32, i32)> {
+    let .Some(list) = comp.get_list(key) else { return .None }
+    if list.len() < 3u64 {
+        return .None
+    }
+    let a = list.get_cloned(0u64)
+    let b = list.get_cloned(1u64)
+    let c = list.get_cloned(2u64)
+    match (a, b, c) {
+        (.Some(.Int(x)), .Some(.Int(y)), .Some(.Int(z))) => .Some((x, y, z)),
+        _ => .None,
+    }
+}
+
+pub fn sp_decode_template_bytes(bytes: [u8]) -> Option<SpTemplate> {
+    let is_gz = bytes.len() >= 2u64 && bytes[0] == 0x1fu8 && bytes[1] == 0x8bu8
+    let named_opt: Option<xb_nbt.NamedNbt> = try {
+        if is_gz {
+            .Some(xb_nbt.decode_named_gzip(bytes)?)
+        } else {
+            .Some(xb_nbt.decode_named(bytes)?)
+        }
+    } catch {
+        xb_nbt.NbtError.UnexpectedEof
+        | xb_nbt.NbtError.InvalidTagId(_)
+        | xb_nbt.NbtError.InvalidMutf8(_)
+        | xb_nbt.NbtError.StringTooLong(_)
+        | xb_nbt.NbtError.RootNotCompound
+        | xb_nbt.NbtError.ListMissingType
+        | xb_nbt.NbtError.NegativeListLength(_)
+        | xb_nbt.NbtError.NegativeArrayLength(_)
+        | xb_nbt.NbtError.QuotaExceeded { .. }
+        | xb_nbt.NbtError.DepthExceeded(_)
+        | xb_nbt.NbtError.InflateError(_)
+        | xb_nbt.NbtError.SnbtError { .. } => .None,
+    }
+    let .Some(named) = named_opt else { return .None }
+    let root = named.root
+    let .Some((sx, sy, sz)) = sp_read_vec3_int(root, "size") else { return .None }
+    if sx <= 0 || sy <= 0 || sz <= 0 || sx > 256 || sy > 384 || sz > 256 {
+        return .None
+    }
+
+    let palette: Vec<SpPaletteEntry> = []
+    if root.get_list("palette") is .Some(plist) {
+        for i in 0..plist.len() {
+            if plist.get_cloned(i) is .Some(.Compound(entry)) {
+                let raw_name = match entry.get_str("id") {
+                    .Some(s) => s,
+                    .None => entry.get_str("Name") ?? "minecraft:air",
+                }
+                let name = sp_norm_id(raw_name)
+                let props: Vec<(str, str)> = []
+                let pcomp_opt: Option<xb_nbt.NbtCompound> = match entry.get_compound("properties") {
+                    .Some(pc) => .Some(pc),
+                    .None => entry.get_compound("Properties"),
+                }
+                if pcomp_opt is .Some(pc) {
+                    let keys = pc.keys_view()
+                    for ki in 0..keys.len() {
+                        let k = keys[ki]
+                        if pc.get_str(k) is .Some(v) {
+                            props.push((k.clone(), v))
+                        }
+                    }
+                }
+                palette.push(SpPaletteEntry { name, props })
+            }
+        }
+    }
+
+    let blocks: Vec<SpTemplateBlock> = []
+    if root.get_list("blocks") is .Some(blist) {
+        for i in 0..blist.len() {
+            if blist.get_cloned(i) is .Some(.Compound(bc)) {
+                if sp_read_vec3_int(bc, "pos") is .Some((bx, by, bz)) {
+                    let st = (bc.get_int("state") ?? 0).cast_unsigned()
+                    let nbt_opt: Option<xb_nbt.NbtCompound> = match bc.get_compound("nbt") {
+                        .Some(nc) => .Some(nc),
+                        .None => .None,
+                    }
+                    blocks.push(SpTemplateBlock { x: bx, y: by, z: bz, state: st, nbt: nbt_opt })
+                }
+            }
+        }
+    }
+
+    .Some(SpTemplate { size_x: sx, size_y: sy, size_z: sz, palette, blocks })
+}
+
+priv fn sp_load_template_from_vd(vd_dir: str, raw_id: str) -> Option<SpTemplate> needs { std.sys.Fs } {
+    let rel = sp_strip_ns(raw_id)
+    if !sp_is_safe_rel_path(rel) {
+        return .None
+    }
+    let full = if rel.ends_with(".nbt") {
+        std.path.join(vd_dir, "worldgen/structure/$rel")
+    } else {
+        std.path.join(vd_dir, "worldgen/structure/${rel}.nbt")
+    }
+    let bytes = try {
+        std.sys.Fs.read(full)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    sp_decode_template_bytes(bytes.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Palette resolution & block entity helpers
+// ---------------------------------------------------------------------------
+
+priv fn sp_resolve_state_id(
+    srv: ServerState,
+    name: str,
+    props: [(str, str)],
+    rot: str,
+    mirror: str,
+) -> Option<u32> {
+    let full = sp_norm_id(name)
+    if srv.block_registry is .Some(reg) {
+        if !props.is_empty() {
+            let tprops = sp_transform_props(props, rot, mirror)
+            if reg.state_from_name_and_props(full, tprops) is .Some(sid) {
+                return .Some(sid)
+            }
+        }
+        if reg.default_state_id(full) is .Some(sid) {
+            return .Some(sid)
+        }
+    }
+    match s6_resolve_block_state(srv, full) {
+        .Some((_, sid)) => .Some(sid),
+        .None => .None,
+    }
+}
+
+priv fn sp_resolve_final_state(
+    srv: ServerState,
+    final_spec: str,
+    rot: str,
+    mirror: str,
+) -> Option<(str, u32)> {
+    let trimmed = final_spec.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let (base_name, props_opt) = s7_parse_block_props(trimmed)
+    let full = sp_norm_id(base_name)
+    let prop_vec: Vec<(str, str)> = []
+    if props_opt is .Some(pmap) {
+        let keys = pmap.keys_view()
+        for ki in 0..keys.len() {
+            let k = keys[ki]
+            if pmap.lookup(k) is .Some(v) {
+                prop_vec.push((k.clone(), v.clone()))
+            }
+        }
+    }
+    match sp_resolve_state_id(srv, full, prop_vec.view_of(), rot, mirror) {
+        .Some(sid) => .Some((full, sid)),
+        .None => .None,
+    }
+}
+
+priv fn sp_apply_block_entity_nbt(
+    mut srv: ServerState,
+    bpos: xb_math.BlockPos,
+    block_name: str,
+    src_nbt: xb_nbt.NbtCompound,
+    seed: i64,
+) -> bool {
+    let be_name = s6_be_registry_name(block_name)
+    if be_name.is_empty() {
+        return false
+    }
+    let comp = xb_nbt.clone_compound(src_nbt)
+    comp.put_str("id", be_name.clone())
+    comp.put_int("x", bpos.x)
+    comp.put_int("y", bpos.y)
+    comp.put_int("z", bpos.z)
+
+    // Roll loot table into containers (chests/barrels) when present.
+    if (be_name == "minecraft:chest" || be_name == "minecraft:barrel") && comp.get_str("LootTable") is .Some(lt_raw) {
+        let loot_table = sp_norm_id(lt_raw)
+        let lt_seed = comp.get_long("LootTableSeed") ?? sp_hash_pos(seed ^ 0x4348455354i64, bpos.x, bpos.y, bpos.z).cast_signed()
+        let rng = xb_rng.LegacyRandom.new(lt_seed)
+        let rolled: Vec<xb_menu.ItemStack> = []
+        xb_loot.roll_loot_table(
+            srv.stage7.loot_reg,
+            loot_table,
+            xb_loot.LootContext.default(),
+            items_reg_view(srv),
+            mut rng,
+            mut rolled,
+        )
+        let container = xb_block_entities.ContainerBe.new()
+        let limit = if rolled.len() < container.slots.len() { rolled.len() } else { container.slots.len() }
+        for si in 0..limit {
+            container.slots[si] = xb_menu.clone_stack(rolled[si])
+        }
+        if comp.get_str("CustomName") is .Some(cname) {
+            container.custom_name = move cname
+        }
+        if comp.get_str("lock") is .Some(lk) {
+            container.lock = move lk
+        }
+        let extra = xb_nbt.NbtCompound.new()
+        extra.put_str("LootTable", loot_table)
+        container.extra = move extra
+        let be = if be_name == "minecraft:barrel" {
+            xb_block_entities.BlockEntity.Barrel(move container)
+        } else {
+            xb_block_entities.BlockEntity.Chest(move container)
+        }
+        srv.stage6.block_entities.insert(bpos, move be)
+        stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos())
+        xb_block_entities.BlockEntityStore.touch(mut srv.stage6.block_entities)
+        return true
+    }
+
+    let dec_opt = xb_block_entities.decode_block_entity_nbt(comp, items_reg_view(srv))
+    let .Some((dpos, be)) = dec_opt else {
+        return false
+    }
+    srv.stage6.block_entities.insert(dpos, move be)
+    stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos())
+    xb_block_entities.BlockEntityStore.touch(mut srv.stage6.block_entities)
+    true
+}
+
+priv fn sp_set_single_block(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    bpos: xb_math.BlockPos,
+    state_id: u32,
+    block_name: str,
+    nbt_opt: Option<xb_nbt.NbtCompound>,
+    seed: i64,
+    mut loaded_chunks: Set<i64>,
+    mut dirty_chunks: Set<i64>,
+) -> (bool, bool) needs { std.sys.Fs, xb_net.NetTransport } {
+    if !s7_valid_block_xz(bpos.x, bpos.z) {
+        return (false, false)
+    }
+    if bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
+        return (false, false)
+    }
+    let cpos = bpos.chunk_pos()
+    let ckey = cpos.pack_long()
+    if loaded_chunks.insert(ckey) {
+        cmd_ensure_chunk_loaded(mut srv, dim, cpos)
+    }
+    let old_st = srv.world.get_block(bpos)
+    let changed = false
+    if old_st != state_id {
+        if srv.world.set_block_checked(bpos, state_id) {
+            changed = true
+            let _ = dirty_chunks.insert(ckey)
+            stage6_update_light_for_change(mut srv, bpos, old_st, state_id)
+            srv.stage6.block_updates_pending = true
+            let needs_be = !s6_be_registry_name(block_name).is_empty()
+                || !s6_be_registry_name(s6_block_name_for_state(srv, old_st)).is_empty()
+            if needs_be {
+                srv.stage6.silent_replace = true
+                stage6_on_block_mutated(mut srv, bpos, old_st, state_id)
+                srv.stage6.silent_replace = false
+            }
+        }
+    }
+    let be_ok = false
+    if nbt_opt is .Some(nc) {
+        if sp_apply_block_entity_nbt(mut srv, bpos, block_name, nc, seed) {
+            be_ok = true
+            let _ = dirty_chunks.insert(ckey)
+        }
+    }
+    (changed, be_ok)
+}
+
+priv fn sp_flush_dirty_chunks(mut srv: ServerState, dirty_chunks: Set<i64>) {
+    let items = dirty_chunks.items_view()
+    for i in 0..items.len() {
+        let cp = xb_math.ChunkPos.unpack_long(items[i])
+        stage6_mark_chunk_dirty(mut srv, cp)
+    }
+    if !items.is_empty() {
+        srv.stage6.block_updates_pending = true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Core template placement
+// ---------------------------------------------------------------------------
+
+priv fn sp_place_template_core(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    tpl: SpTemplate,
+    origin: xb_math.BlockPos,
+    rot: str,
+    mirror: str,
+    integrity: f32,
+    seed: i64,
+    structure_mode: bool,
+    mut loaded_chunks: Set<i64>,
+    mut dirty_chunks: Set<i64>,
+    budget_left: u64,
+) -> (SpPlaceStats, Vec<SpJigsawAnchor>) needs { std.sys.Fs, xb_net.NetTransport } {
+    let stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
+    let jigsaws: Vec<SpJigsawAnchor> = []
+
+    let pal_ids: Vec<u32> = Vec.with_capacity(tpl.palette.len())
+    let pal_valid: Vec<bool> = Vec.with_capacity(tpl.palette.len())
+    for pi in 0..tpl.palette.len() {
+        let entry = tpl.palette[pi]
+        if entry.name == "minecraft:structure_void" {
+            pal_ids.push(0u32)
+            pal_valid.push(false)
+        } else if structure_mode && entry.name == "minecraft:structure_block" {
+            pal_ids.push(0u32)
+            pal_valid.push(false)
+        } else {
+            match sp_resolve_state_id(srv, entry.name, entry.props.view_of(), rot, mirror) {
+                .Some(sid) => {
+                    pal_ids.push(sid)
+                    pal_valid.push(true)
+                },
+                .None => {
+                    pal_ids.push(0u32)
+                    pal_valid.push(false)
+                },
+            }
+        }
+    }
+
+    for i in 0..tpl.blocks.len() {
+        if stats.placed >= budget_left {
+            break
+        }
+        let blk = tpl.blocks[i]
+        let p_idx = blk.state.to_u64()
+        if p_idx >= tpl.palette.len() {
+            continue
+        }
+        let entry = tpl.palette[p_idx]
+        if entry.name == "minecraft:structure_void" {
+            continue
+        }
+        if structure_mode && entry.name == "minecraft:structure_block" {
+            continue
+        }
+        if !sp_integrity_pass(seed, blk.x, blk.y, blk.z, integrity) {
+            continue
+        }
+        let (tx, ty, tz) = sp_transform_pos(blk.x, blk.y, blk.z, tpl.size_x, tpl.size_z, rot, mirror)
+        let bpos = xb_math.BlockPos.new(origin.x + tx, origin.y + ty, origin.z + tz)
+
+        if structure_mode && entry.name == "minecraft:jigsaw" {
+            let final_state = "minecraft:air"
+            if blk.nbt is .Some(nc) {
+                let pool = sp_norm_id(nc.get_str("pool") ?? "minecraft:empty")
+                let target = sp_norm_id(nc.get_str("target") ?? "minecraft:empty")
+                final_state = nc.get_str("final_state") ?? "minecraft:air"
+                if pool != "minecraft:empty" && target != "minecraft:empty" {
+                    let raw_front = sp_jigsaw_front(entry.props.view_of())
+                    let front = sp_transform_dir(raw_front, rot, mirror)
+                    jigsaws.push(SpJigsawAnchor {
+                        world_x: bpos.x,
+                        world_y: bpos.y,
+                        world_z: bpos.z,
+                        front,
+                        pool,
+                        target,
+                        depth: 0u32,
+                    })
+                }
+            }
+            if sp_resolve_final_state(srv, final_state, rot, mirror) is .Some((fname, fsid)) {
+                let (changed, _) = sp_set_single_block(
+                    mut srv, dim, bpos, fsid, fname, .None, seed, mut loaded_chunks, mut dirty_chunks,
+                )
+                if changed {
+                    stats.placed += 1u64
+                }
+            }
+            continue
+        }
+
+        if !pal_valid[p_idx] {
+            continue
+        }
+        let sid = pal_ids[p_idx]
+        let (changed, be_ok) = sp_set_single_block(
+            mut srv, dim, bpos, sid, entry.name, blk.nbt, seed, mut loaded_chunks, mut dirty_chunks,
+        )
+        if changed {
+            stats.placed += 1u64
+        }
+        if be_ok {
+            stats.block_entities += 1u64
+        }
+    }
+
+    (stats, jigsaws)
+}
+
+// ---------------------------------------------------------------------------
+// JSON template pool resolution & bounded jigsaw expansion
+// ---------------------------------------------------------------------------
+
+priv fn sp_read_json_file(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn sp_load_pool_entries(vd_dir: str, pool_id: str) -> Vec<SpPoolEntry> needs { std.sys.Fs } {
+    let out: Vec<SpPoolEntry> = []
+    let rel = sp_strip_ns(pool_id)
+    if !sp_is_safe_rel_path(rel) || rel == "empty" {
+        return out
+    }
+    let full = std.path.join(vd_dir, "worldgen/worldgen/template_pool/${rel}.json")
+    let .Some(val) = sp_read_json_file(full) else { return out }
+    let .Some(elems_v) = val.get_view("elements") else { return out }
+    match elems_v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i]
+                let weight_i64 = match item.get_view("weight") {
+                    .Some(wv) => wv.as_i64() ?? 1i64,
+                    .None => 1i64,
+                }
+                let weight = if weight_i64 <= 0i64 { 1u64 } else { weight_i64.cast_unsigned() }
+                if item.get_view("element") is .Some(ev) {
+                    if ev.get_view("location") is .Some(lv) {
+                        if lv.as_str() is .Some(loc) {
+                            let norm = sp_norm_id(loc)
+                            if norm != "minecraft:empty" {
+                                out.push(SpPoolEntry { location: norm, weight })
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn sp_pick_weighted_location(entries: [SpPoolEntry], rng_seed: u64) -> Option<str> {
+    if entries.is_empty() {
+        return .None
+    }
+    let total: u64 = 0u64
+    for i in 0..entries.len() {
+        total += entries[i].weight
+    }
+    if total == 0u64 {
+        return .Some(entries[0].location.clone())
+    }
+    let pick = sp_splitmix64(rng_seed) % total
+    let acc: u64 = 0u64
+    for i in 0..entries.len() {
+        acc += entries[i].weight
+        if pick < acc {
+            return .Some(entries[i].location.clone())
+        }
+    }
+    .Some(entries[0].location.clone())
+}
+
+priv fn sp_find_matching_jigsaw(tpl: SpTemplate, target_name: str) -> Option<(i32, i32, i32, str)> {
+    let fallback: Option<(i32, i32, i32, str)> = .None
+    let want = sp_norm_id(target_name)
+    for i in 0..tpl.blocks.len() {
+        let blk = tpl.blocks[i]
+        let pi = blk.state.to_u64()
+        if pi >= tpl.palette.len() {
+            continue
+        }
+        let entry = tpl.palette[pi]
+        if entry.name != "minecraft:jigsaw" {
+            continue
+        }
+        let front = sp_jigsaw_front(entry.props.view_of())
+        if blk.nbt is .Some(nc) {
+            let jname = sp_norm_id(nc.get_str("name") ?? "minecraft:empty")
+            if jname == want {
+                return .Some((blk.x, blk.y, blk.z, front))
+            }
+        }
+        if fallback is .None {
+            fallback = .Some((blk.x, blk.y, blk.z, front))
+        }
+    }
+    fallback
+}
+
+priv fn sp_bounds_overlap(a: SpBounds, b: SpBounds) -> bool {
+    a.min_x <= b.max_x && a.max_x >= b.min_x
+        && a.min_y <= b.max_y && a.max_y >= b.min_y
+        && a.min_z <= b.max_z && a.max_z >= b.min_z
+}
+
+priv fn sp_place_jigsaw_from_pool(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    vd_dir: str,
+    start_pool: str,
+    origin: xb_math.BlockPos,
+    seed: i64,
+    mut loaded_chunks: Set<i64>,
+    mut dirty_chunks: Set<i64>,
+) -> Option<SpPlaceStats> needs { std.sys.Fs, xb_net.NetTransport } {
+    let start_entries = sp_load_pool_entries(vd_dir, start_pool)
+    let .Some(start_loc) = sp_pick_weighted_location(start_entries.view_of(), seed.cast_unsigned()) else {
+        return .None
+    }
+    let .Some(start_tpl) = sp_load_template_from_vd(vd_dir, start_loc) else {
+        return .None
+    }
+    let total_stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
+    let placed_boxes: Vec<SpBounds> = []
+    let queue: Vec<SpJigsawAnchor> = []
+
+    let (st0, j0) = sp_place_template_core(
+        mut srv, dim, start_tpl, origin, "none", "none", 1.0f32, seed, true,
+        mut loaded_chunks, mut dirty_chunks, SP_MAX_TOTAL_BLOCKS,
+    )
+    total_stats.placed += st0.placed
+    total_stats.block_entities += st0.block_entities
+    // Do not block child expansion inside oversized air-wrapper start pieces like bastion air_base.
+    let start_is_wrapper = start_loc.contains("air_base") || start_loc.contains("big_air_full")
+    if !start_is_wrapper {
+        placed_boxes.push(SpBounds {
+            min_x: origin.x,
+            min_y: origin.y,
+            min_z: origin.z,
+            max_x: origin.x + start_tpl.size_x - 1,
+            max_y: origin.y + start_tpl.size_y - 1,
+            max_z: origin.z + start_tpl.size_z - 1,
+        })
+    }
+    for ji in 0..j0.len() {
+        let a = j0[ji]
+        queue.push(SpJigsawAnchor {
+            world_x: a.world_x,
+            world_y: a.world_y,
+            world_z: a.world_z,
+            front: a.front,
+            pool: a.pool,
+            target: a.target,
+            depth: 1u32,
+        })
+    }
+
+    let placed_pieces: u64 = 1u64
+    let q_idx: u64 = 0u64
+    while q_idx < queue.len() && placed_pieces < SP_MAX_JIGSAW_PIECES && total_stats.placed < SP_MAX_TOTAL_BLOCKS {
+        let ax = queue[q_idx].world_x
+        let ay = queue[q_idx].world_y
+        let az = queue[q_idx].world_z
+        let afront = queue[q_idx].front.clone()
+        let apool = queue[q_idx].pool.clone()
+        let atarget = queue[q_idx].target.clone()
+        let adepth = queue[q_idx].depth
+        q_idx += 1u64
+        if adepth > SP_MAX_JIGSAW_DEPTH {
+            continue
+        }
+        let child_entries = sp_load_pool_entries(vd_dir, apool)
+        let child_seed = sp_hash_pos(seed ^ placed_pieces.cast_signed(), ax, ay, az)
+        let .Some(child_loc) = sp_pick_weighted_location(child_entries.view_of(), child_seed) else {
+            continue
+        }
+        let .Some(child_tpl) = sp_load_template_from_vd(vd_dir, child_loc) else {
+            continue
+        }
+        let .Some((jx, jy, jz, jfront)) = sp_find_matching_jigsaw(child_tpl, atarget) else {
+            continue
+        }
+        let desired_child_front = sp_opposite_dir(afront)
+        let child_rot = sp_rot_from_dirs(jfront, desired_child_front)
+        let (rx, ry, rz) = sp_transform_pos(jx, jy, jz, child_tpl.size_x, child_tpl.size_z, child_rot, "none")
+        let (dx, dy, dz): (i32, i32, i32) = match afront {
+            "north" => (0, 0, -1),
+            "south" => (0, 0, 1),
+            "east" => (1, 0, 0),
+            "west" => (-1, 0, 0),
+            "up" => (0, 1, 0),
+            "down" => (0, -1, 0),
+            _ => (0, 0, 0),
+        }
+        let child_origin = xb_math.BlockPos.new(
+            ax + dx - rx,
+            ay + dy - ry,
+            az + dz - rz,
+        )
+        let (csx, csy, csz) = sp_transformed_size(child_tpl.size_x, child_tpl.size_y, child_tpl.size_z, child_rot)
+        let cbox = SpBounds {
+            min_x: child_origin.x,
+            min_y: child_origin.y,
+            min_z: child_origin.z,
+            max_x: child_origin.x + csx - 1,
+            max_y: child_origin.y + csy - 1,
+            max_z: child_origin.z + csz - 1,
+        }
+        let overlaps = for bi in 0..placed_boxes.len() {
+            if sp_bounds_overlap(cbox, placed_boxes[bi]) {
+                break true
+            }
+        } else {
+            false
+        }
+        if overlaps {
+            continue
+        }
+        let budget = SP_MAX_TOTAL_BLOCKS - total_stats.placed
+        let (cst, cj) = sp_place_template_core(
+            mut srv, dim, child_tpl, child_origin, child_rot, "none", 1.0f32,
+            child_seed.cast_signed(), true, mut loaded_chunks, mut dirty_chunks, budget,
+        )
+        total_stats.placed += cst.placed
+        total_stats.block_entities += cst.block_entities
+        placed_boxes.push(cbox)
+        placed_pieces += 1u64
+        if adepth < SP_MAX_JIGSAW_DEPTH {
+            for ji in 0..cj.len() {
+                let a = cj[ji]
+                queue.push(SpJigsawAnchor {
+                    world_x: a.world_x,
+                    world_y: a.world_y,
+                    world_z: a.world_z,
+                    front: a.front,
+                    pool: a.pool,
+                    target: a.target,
+                    depth: adepth + 1u32,
+                })
+            }
+        }
+    }
+
+    .Some(total_stats)
+}
+
+// ---------------------------------------------------------------------------
+// Authentic procedural builders for vanilla non-NBT structures
+// ---------------------------------------------------------------------------
+
+priv fn sp_put_named(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    pos: xb_math.BlockPos,
+    block_name: str,
+    nbt_opt: Option<xb_nbt.NbtCompound>,
+    seed: i64,
+    mut loaded_chunks: Set<i64>,
+    mut dirty_chunks: Set<i64>,
+    mut stats: SpPlaceStats,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    if sp_resolve_state_id(srv, block_name, [], "none", "none") is .Some(sid) {
+        let (c, b) = sp_set_single_block(mut srv, dim, pos, sid, block_name, nbt_opt, seed, mut loaded_chunks, mut dirty_chunks)
+        if c {
+            stats.placed += 1u64
+        }
+        if b {
+            stats.block_entities += 1u64
+        }
+    }
+}
+
+priv fn sp_fill_named(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    block_name: str,
+    seed: i64,
+    mut loaded_chunks: Set<i64>,
+    mut dirty_chunks: Set<i64>,
+    mut stats: SpPlaceStats,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let .Some(sid) = sp_resolve_state_id(srv, block_name, [], "none", "none") else { return }
+    for y in y0..=y1 {
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let bpos = xb_math.BlockPos.new(x, y, z)
+                let (c, _) = sp_set_single_block(mut srv, dim, bpos, sid, block_name, .None, seed, mut loaded_chunks, mut dirty_chunks)
+                if c {
+                    stats.placed += 1u64
+                }
+            }
+        }
+    }
+}
+
+priv fn sp_make_chest_loot_nbt(loot_table: str) -> xb_nbt.NbtCompound {
+    let nc = xb_nbt.NbtCompound.new()
+    nc.put_str("id", "minecraft:chest")
+    nc.put_str("LootTable", loot_table.clone())
+    nc
+}
+
+priv fn sp_make_spawner_nbt(entity_id: str) -> xb_nbt.NbtCompound {
+    let nc = xb_nbt.NbtCompound.new()
+    nc.put_str("id", "minecraft:mob_spawner")
+    let entity = xb_nbt.NbtCompound.new()
+    entity.put_str("id", entity_id.clone())
+    let sd = xb_nbt.NbtCompound.new()
+    sd.put_compound("entity", move entity)
+    nc.put_compound("SpawnData", move sd)
+    nc.put_short("MinSpawnDelay", 200i16)
+    nc.put_short("MaxSpawnDelay", 800i16)
+    nc.put_short("SpawnCount", 4i16)
+    nc.put_short("MaxNearbyEntities", 6i16)
+    nc.put_short("RequiredPlayerRange", 16i16)
+    nc.put_short("SpawnRange", 4i16)
+    nc
+}
+
+priv fn sp_build_nether_fortress(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    origin: xb_math.BlockPos,
+    seed: i64,
+    mut loaded_chunks: Set<i64>,
+    mut dirty_chunks: Set<i64>,
+) -> SpPlaceStats needs { std.sys.Fs, xb_net.NetTransport } {
+    let stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
+    let ox = origin.x
+    let oy = origin.y
+    let oz = origin.z
+
+    // Main bridge (x: -10..10, z: -2..2) and crossroad (x: -2..2, z: -10..10).
+    sp_fill_named(mut srv, dim, ox - 10, oy, oz - 2, ox + 10, oy, oz + 2, "minecraft:nether_bricks", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 10, oy + 1, oz - 2, ox + 10, oy + 4, oz + 2, "minecraft:air", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 2, oy, oz - 10, ox + 2, oy, oz + 10, "minecraft:nether_bricks", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 2, oy + 1, oz - 10, ox + 2, oy + 4, oz + 10, "minecraft:air", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+
+    // Fences along the bridges.
+    sp_fill_named(mut srv, dim, ox - 10, oy + 1, oz - 2, ox + 10, oy + 1, oz - 2, "minecraft:nether_brick_fence", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 10, oy + 1, oz + 2, ox + 10, oy + 1, oz + 2, "minecraft:nether_brick_fence", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 2, oy + 1, oz - 10, ox - 2, oy + 1, oz + 10, "minecraft:nether_brick_fence", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox + 2, oy + 1, oz - 10, ox + 2, oy + 1, oz + 10, "minecraft:nether_brick_fence", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    // Open central crossroad.
+    sp_fill_named(mut srv, dim, ox - 1, oy + 1, oz - 1, ox + 1, oy + 3, oz + 1, "minecraft:air", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+
+    // Four arched support pillars under the crossroad & ends.
+    let pillar_xs: [i32; 4] = [ox - 9, ox - 2, ox + 2, ox + 9]
+    let pillar_zs: [i32; 2] = [oz - 2, oz + 2]
+    for xi in 0..4u64 {
+        for zi in 0..2u64 {
+            sp_fill_named(mut srv, dim, pillar_xs[xi], oy - 12, pillar_zs[zi], pillar_xs[xi], oy - 1, pillar_zs[zi], "minecraft:nether_bricks", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+        }
+    }
+
+    // Blaze spawner platform on east wing (ox+11..ox+17, oz-3..oz+3).
+    sp_fill_named(mut srv, dim, ox + 11, oy, oz - 3, ox + 17, oy, oz + 3, "minecraft:nether_bricks", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox + 11, oy + 1, oz - 3, ox + 17, oy + 3, oz + 3, "minecraft:air", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox + 11, oy + 1, oz - 3, ox + 17, oy + 1, oz - 3, "minecraft:nether_brick_fence", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox + 11, oy + 1, oz + 3, ox + 17, oy + 1, oz + 3, "minecraft:nether_brick_fence", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox + 17, oy + 1, oz - 3, ox + 17, oy + 1, oz + 3, "minecraft:nether_brick_fence", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_put_named(mut srv, dim, xb_math.BlockPos.new(ox + 14, oy + 2, oz), "minecraft:spawner", .Some(sp_make_spawner_nbt("minecraft:blaze")), seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_put_named(mut srv, dim, xb_math.BlockPos.new(ox + 16, oy + 1, oz - 2), "minecraft:chest", .Some(sp_make_chest_loot_nbt("minecraft:chests/nether_bridge")), seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+
+    // Nether wart room on west wing (ox-17..ox-11, oz-3..oz+3).
+    sp_fill_named(mut srv, dim, ox - 17, oy, oz - 3, ox - 11, oy, oz + 3, "minecraft:nether_bricks", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 17, oy + 1, oz - 3, ox - 17, oy + 5, oz + 3, "minecraft:nether_bricks", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 17, oy + 1, oz - 3, ox - 11, oy + 5, oz - 3, "minecraft:nether_bricks", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 17, oy + 1, oz + 3, ox - 11, oy + 5, oz + 3, "minecraft:nether_bricks", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 17, oy + 5, oz - 3, ox - 11, oy + 5, oz + 3, "minecraft:nether_bricks", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 16, oy + 1, oz - 2, ox - 12, oy + 4, oz + 2, "minecraft:air", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 15, oy, oz - 1, ox - 13, oy, oz + 1, "minecraft:soul_sand", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 15, oy + 1, oz - 1, ox - 13, oy + 1, oz + 1, "minecraft:nether_wart", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_put_named(mut srv, dim, xb_math.BlockPos.new(ox - 16, oy + 1, oz + 2), "minecraft:chest", .Some(sp_make_chest_loot_nbt("minecraft:chests/nether_bridge")), seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+
+    // Lava well room on north wing (ox-3..ox+3, oz-16..oz-11).
+    sp_fill_named(mut srv, dim, ox - 3, oy, oz - 16, ox + 3, oy, oz - 11, "minecraft:nether_bricks", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 1, oy, oz - 14, ox + 1, oy, oz - 13, "minecraft:lava", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_put_named(mut srv, dim, xb_math.BlockPos.new(ox + 2, oy + 1, oz - 15), "minecraft:chest", .Some(sp_make_chest_loot_nbt("minecraft:chests/nether_bridge")), seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+
+    stats
+}
+
+priv fn sp_build_ocean_monument(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    origin: xb_math.BlockPos,
+    seed: i64,
+    mut loaded_chunks: Set<i64>,
+    mut dirty_chunks: Set<i64>,
+) -> SpPlaceStats needs { std.sys.Fs, xb_net.NetTransport } {
+    let stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
+    let ox = origin.x
+    let oy = origin.y
+    let oz = origin.z
+
+    // Outer stepped prismarine base (29x29 footprint).
+    sp_fill_named(mut srv, dim, ox - 14, oy, oz - 14, ox + 14, oy + 1, oz + 14, "minecraft:prismarine", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 12, oy + 2, oz - 12, ox + 12, oy + 8, oz + 12, "minecraft:prismarine_bricks", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    // Hollow interior chamber.
+    sp_fill_named(mut srv, dim, ox - 10, oy + 2, oz - 10, ox + 10, oy + 7, oz + 10, "minecraft:air", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    // Stepped pyramid roof.
+    sp_fill_named(mut srv, dim, ox - 10, oy + 9, oz - 10, ox + 10, oy + 10, oz + 10, "minecraft:prismarine", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 7, oy + 11, oz - 7, ox + 7, oy + 12, oz + 7, "minecraft:prismarine_bricks", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 4, oy + 13, oz - 4, ox + 4, oy + 14, oz + 4, "minecraft:dark_prismarine", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 2, oy + 15, oz - 2, ox + 2, oy + 16, oz + 2, "minecraft:prismarine", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+
+    // Grand entrance opening + sea lanterns.
+    sp_fill_named(mut srv, dim, ox - 2, oy + 2, oz + 10, ox + 2, oy + 5, oz + 14, "minecraft:air", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_put_named(mut srv, dim, xb_math.BlockPos.new(ox - 3, oy + 5, oz + 12), "minecraft:sea_lantern", .None, seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_put_named(mut srv, dim, xb_math.BlockPos.new(ox + 3, oy + 5, oz + 12), "minecraft:sea_lantern", .None, seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_put_named(mut srv, dim, xb_math.BlockPos.new(ox, oy + 16, oz), "minecraft:sea_lantern", .None, seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+
+    // Central treasure vault: gold core encased in dark prismarine.
+    sp_fill_named(mut srv, dim, ox - 2, oy + 2, oz - 2, ox + 2, oy + 6, oz + 2, "minecraft:dark_prismarine", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_fill_named(mut srv, dim, ox - 1, oy + 3, oz - 1, ox + 1, oy + 5, oz + 1, "minecraft:gold_block", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    // Wet sponge accent & corner lanterns.
+    sp_fill_named(mut srv, dim, ox - 8, oy + 2, oz - 8, ox - 6, oy + 3, oz - 6, "minecraft:wet_sponge", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_put_named(mut srv, dim, xb_math.BlockPos.new(ox - 10, oy + 7, oz - 10), "minecraft:sea_lantern", .None, seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_put_named(mut srv, dim, xb_math.BlockPos.new(ox + 10, oy + 7, oz - 10), "minecraft:sea_lantern", .None, seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_put_named(mut srv, dim, xb_math.BlockPos.new(ox - 10, oy + 7, oz + 10), "minecraft:sea_lantern", .None, seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    sp_put_named(mut srv, dim, xb_math.BlockPos.new(ox + 10, oy + 7, oz + 10), "minecraft:sea_lantern", .None, seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+
+    stats
+}
+
+// ---------------------------------------------------------------------------
+// Multi-piece vanilla .nbt assemblers
+// ---------------------------------------------------------------------------
+
+priv fn sp_place_piece(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    vd_dir: str,
+    rel: str,
+    pos: xb_math.BlockPos,
+    rot: str,
+    seed: i64,
+    mut loaded_chunks: Set<i64>,
+    mut dirty_chunks: Set<i64>,
+    mut stats: SpPlaceStats,
+) -> Option<(i32, i32, i32)> needs { std.sys.Fs, xb_net.NetTransport } {
+    let .Some(tpl) = sp_load_template_from_vd(vd_dir, rel) else { return .None }
+    let budget = if stats.placed < SP_MAX_TOTAL_BLOCKS { SP_MAX_TOTAL_BLOCKS - stats.placed } else { 0u64 }
+    let sz = sp_transformed_size(tpl.size_x, tpl.size_y, tpl.size_z, rot)
+    let (st, _) = sp_place_template_core(
+        mut srv, dim, tpl, pos, rot, "none", 1.0f32, seed, true,
+        mut loaded_chunks, mut dirty_chunks, budget,
+    )
+    stats.placed += st.placed
+    stats.block_entities += st.block_entities
+    .Some(sz)
+}
+
+priv fn sp_assemble_end_city(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    vd_dir: str,
+    origin: xb_math.BlockPos,
+    seed: i64,
+    mut loaded_chunks: Set<i64>,
+    mut dirty_chunks: Set<i64>,
+) -> Option<SpPlaceStats> needs { std.sys.Fs, xb_net.NetTransport } {
+    let stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
+    let .Some((_, y0, _)) = sp_place_piece(mut srv, dim, vd_dir, "end_city/base_floor", origin, "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats) else {
+        return .None
+    }
+    let cur_y = origin.y + y0 - 1
+    if sp_place_piece(mut srv, dim, vd_dir, "end_city/second_floor_1", xb_math.BlockPos.new(origin.x - 1, cur_y, origin.z - 1), "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats) is .Some((_, y1, _)) {
+        cur_y += y1 - 1
+    }
+    if sp_place_piece(mut srv, dim, vd_dir, "end_city/third_floor_1", xb_math.BlockPos.new(origin.x - 1, cur_y, origin.z - 1), "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats) is .Some((_, y2, _)) {
+        cur_y += y2 - 1
+    }
+    let _ = sp_place_piece(mut srv, dim, vd_dir, "end_city/tower_base", xb_math.BlockPos.new(origin.x + 2, cur_y, origin.z + 2), "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    let _ = sp_place_piece(mut srv, dim, vd_dir, "end_city/tower_piece", xb_math.BlockPos.new(origin.x + 2, cur_y + 4, origin.z + 2), "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    let _ = sp_place_piece(mut srv, dim, vd_dir, "end_city/tower_top", xb_math.BlockPos.new(origin.x + 1, cur_y + 8, origin.z + 1), "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    let _ = sp_place_piece(mut srv, dim, vd_dir, "end_city/bridge_piece", xb_math.BlockPos.new(origin.x + 4, cur_y + 4, origin.z + 9), "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    let _ = sp_place_piece(mut srv, dim, vd_dir, "end_city/ship", xb_math.BlockPos.new(origin.x - 2, cur_y + 6, origin.z + 15), "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    .Some(stats)
+}
+
+priv fn sp_assemble_pillager_outpost(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    vd_dir: str,
+    origin: xb_math.BlockPos,
+    seed: i64,
+    mut loaded_chunks: Set<i64>,
+    mut dirty_chunks: Set<i64>,
+) -> Option<SpPlaceStats> needs { std.sys.Fs, xb_net.NetTransport } {
+    let stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
+    let _ = sp_place_piece(mut srv, dim, vd_dir, "pillager_outpost/base_plate", origin, "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    let .Some(_) = sp_place_piece(mut srv, dim, vd_dir, "pillager_outpost/watchtower", xb_math.BlockPos.new(origin.x, origin.y + 1, origin.z), "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats) else {
+        return .None
+    }
+    let _ = sp_place_piece(mut srv, dim, vd_dir, "pillager_outpost/feature_cage1", xb_math.BlockPos.new(origin.x + 16, origin.y + 1, origin.z), "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    let _ = sp_place_piece(mut srv, dim, vd_dir, "pillager_outpost/feature_targets", xb_math.BlockPos.new(origin.x - 10, origin.y + 1, origin.z + 4), "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    .Some(stats)
+}
+
+priv fn sp_assemble_mansion(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    vd_dir: str,
+    origin: xb_math.BlockPos,
+    seed: i64,
+    mut loaded_chunks: Set<i64>,
+    mut dirty_chunks: Set<i64>,
+) -> Option<SpPlaceStats> needs { std.sys.Fs, xb_net.NetTransport } {
+    let stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
+    let .Some(_) = sp_place_piece(mut srv, dim, vd_dir, "woodland_mansion/entrance", origin, "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats) else {
+        return .None
+    }
+    let _ = sp_place_piece(mut srv, dim, vd_dir, "woodland_mansion/1x1_a1", xb_math.BlockPos.new(origin.x, origin.y, origin.z + 9), "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    let _ = sp_place_piece(mut srv, dim, vd_dir, "woodland_mansion/1x1_a2", xb_math.BlockPos.new(origin.x + 9, origin.y, origin.z + 9), "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    let _ = sp_place_piece(mut srv, dim, vd_dir, "woodland_mansion/1x2_a1", xb_math.BlockPos.new(origin.x - 9, origin.y, origin.z + 9), "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    let _ = sp_place_piece(mut srv, dim, vd_dir, "woodland_mansion/roof", xb_math.BlockPos.new(origin.x, origin.y + 8, origin.z + 9), "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats)
+    .Some(stats)
+}
+
+priv fn sp_assemble_ruined_portal(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    vd_dir: str,
+    origin: xb_math.BlockPos,
+    seed: i64,
+    mut loaded_chunks: Set<i64>,
+    mut dirty_chunks: Set<i64>,
+) -> Option<SpPlaceStats> needs { std.sys.Fs, xb_net.NetTransport } {
+    let stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
+    let idx = (sp_splitmix64(seed.cast_unsigned()) % 10u64) + 1u64
+    let .Some(_) = sp_place_piece(mut srv, dim, vd_dir, "ruined_portal/portal_$idx", origin, "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats) else {
+        return .None
+    }
+    .Some(stats)
+}
+
+priv fn sp_assemble_igloo(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    vd_dir: str,
+    origin: xb_math.BlockPos,
+    seed: i64,
+    mut loaded_chunks: Set<i64>,
+    mut dirty_chunks: Set<i64>,
+) -> Option<SpPlaceStats> needs { std.sys.Fs, xb_net.NetTransport } {
+    let stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
+    let .Some(_) = sp_place_piece(mut srv, dim, vd_dir, "igloo/top", origin, "none", seed, mut loaded_chunks, mut dirty_chunks, mut stats) else {
+        return .None
+    }
+    .Some(stats)
+}
+
+priv fn sp_first_nbt_in_dir(vd_dir: str, rel_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if !sp_is_safe_rel_path(rel_dir) {
+        return .None
+    }
+    let full_dir = std.path.join(vd_dir, "worldgen/structure/$rel_dir")
+    let entries = try {
+        std.sys.Fs.list(full_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    for i in 0..entries.len() {
+        let ent = entries[i]
+        if ent.kind is .File && ent.name.ends_with(".nbt") {
+            return .Some("$rel_dir/${ent.name}")
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Public command entry points (called from stage7_bridge.blood)
+// ---------------------------------------------------------------------------
+
+pub fn exec_s7_place(
+    mut srv: ServerState,
+    cmd: xb_commands.PlaceCmd,
+    ctx: CmdExecCtx,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    let entered = dim_enter(mut srv, ctx.dim)
+    let reply = exec_s7_place_here(mut srv, cmd, ctx)
+    if entered {
+        dim_leave(mut srv)
+    }
+    reply
+}
+
+priv fn exec_s7_place_here(
+    mut srv: ServerState,
+    cmd: xb_commands.PlaceCmd,
+    ctx: CmdExecCtx,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    let loaded_chunks: Set<i64> = Set.new()
+    let dirty_chunks: Set<i64> = Set.new()
+    let default_seed = srv.level_dat.seed ^ srv.tick.cast_signed()
+
+    match cmd {
+        .Template { id, pos, rotation, mirror, integrity, seed } => {
+            let bpos = match pos {
+                .Some(c) => s7_resolve_block_pos(c, ctx),
+                .None => xb_math.BlockPos.new(floor_to_i32(ctx.ox), floor_to_i32(ctx.oy), floor_to_i32(ctx.oz)),
+            }
+            if !s7_valid_block_xz(bpos.x, bpos.z) || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
+                return "Failed: position (${bpos.x}, ${bpos.y}, ${bpos.z}) is out of world bounds"
+            }
+            let .Some(vd_dir) = srv.config.vanilla_data_dir else {
+                return "Failed: --vanilla-data is required to load template '$id'"
+            }
+            let .Some(tpl) = sp_load_template_from_vd(vd_dir, id) else {
+                return "There is no template with type \"$id\""
+            }
+            let use_seed = seed ?? default_seed
+            let (stats, _) = sp_place_template_core(
+                mut srv, ctx.dim, tpl, bpos, rotation, mirror, integrity, use_seed, false,
+                mut loaded_chunks, mut dirty_chunks, SP_MAX_TOTAL_BLOCKS,
+            )
+            sp_flush_dirty_chunks(mut srv, dirty_chunks)
+            "Placed the template \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
+        },
+        .Structure { id, pos } => {
+            let bpos = match pos {
+                .Some(c) => s7_resolve_block_pos(c, ctx),
+                .None => xb_math.BlockPos.new(floor_to_i32(ctx.ox), floor_to_i32(ctx.oy), floor_to_i32(ctx.oz)),
+            }
+            if !s7_valid_block_xz(bpos.x, bpos.z) || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
+                return "Failed: position (${bpos.x}, ${bpos.y}, ${bpos.z}) is out of world bounds"
+            }
+            let bare = sp_strip_ns(id)
+            if bare == "fortress" {
+                let stats = sp_build_nether_fortress(mut srv, ctx.dim, bpos, default_seed, mut loaded_chunks, mut dirty_chunks)
+                sp_flush_dirty_chunks(mut srv, dirty_chunks)
+                return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
+            }
+            if bare == "monument" {
+                let stats = sp_build_ocean_monument(mut srv, ctx.dim, bpos, default_seed, mut loaded_chunks, mut dirty_chunks)
+                sp_flush_dirty_chunks(mut srv, dirty_chunks)
+                return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
+            }
+            let .Some(vd_dir) = srv.config.vanilla_data_dir else {
+                return "Failed: --vanilla-data is required to place structure '$id'"
+            }
+
+            let stats_opt: Option<SpPlaceStats> = match bare {
+                "end_city" => sp_assemble_end_city(mut srv, ctx.dim, vd_dir, bpos, default_seed, mut loaded_chunks, mut dirty_chunks),
+                "pillager_outpost" => sp_assemble_pillager_outpost(mut srv, ctx.dim, vd_dir, bpos, default_seed, mut loaded_chunks, mut dirty_chunks),
+                "mansion" => sp_assemble_mansion(mut srv, ctx.dim, vd_dir, bpos, default_seed, mut loaded_chunks, mut dirty_chunks),
+                "ruined_portal" => sp_assemble_ruined_portal(mut srv, ctx.dim, vd_dir, bpos, default_seed, mut loaded_chunks, mut dirty_chunks),
+                "igloo" => sp_assemble_igloo(mut srv, ctx.dim, vd_dir, bpos, default_seed, mut loaded_chunks, mut dirty_chunks),
+                _ => .None,
+            }
+            if stats_opt is .Some(stats) {
+                sp_flush_dirty_chunks(mut srv, dirty_chunks)
+                return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
+            }
+
+            // Generic worldgen/worldgen/structure/<bare>.json -> start_pool -> jigsaw expansion.
+            if sp_is_safe_rel_path(bare) {
+                let json_path = std.path.join(vd_dir, "worldgen/worldgen/structure/${bare}.json")
+                if sp_read_json_file(json_path) is .Some(sjson) {
+                    if sjson.get_view("start_pool") is .Some(spv) {
+                        if spv.as_str() is .Some(start_pool) {
+                            if sp_place_jigsaw_from_pool(
+                                mut srv, ctx.dim, vd_dir, start_pool, bpos, default_seed,
+                                mut loaded_chunks, mut dirty_chunks,
+                            ) is .Some(stats) {
+                                sp_flush_dirty_chunks(mut srv, dirty_chunks)
+                                return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Direct template fallback: worldgen/structure/<bare>.nbt or first .nbt in directory.
+            if sp_load_template_from_vd(vd_dir, id) is .Some(tpl) {
+                let (stats, _) = sp_place_template_core(
+                    mut srv, ctx.dim, tpl, bpos, "none", "none", 1.0f32, default_seed, true,
+                    mut loaded_chunks, mut dirty_chunks, SP_MAX_TOTAL_BLOCKS,
+                )
+                sp_flush_dirty_chunks(mut srv, dirty_chunks)
+                return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
+            }
+            if sp_first_nbt_in_dir(vd_dir, bare) is .Some(first_rel) {
+                if sp_load_template_from_vd(vd_dir, first_rel) is .Some(tpl) {
+                    let (stats, _) = sp_place_template_core(
+                        mut srv, ctx.dim, tpl, bpos, "none", "none", 1.0f32, default_seed, true,
+                        mut loaded_chunks, mut dirty_chunks, SP_MAX_TOTAL_BLOCKS,
+                    )
+                    sp_flush_dirty_chunks(mut srv, dirty_chunks)
+                    return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
+                }
+            }
+
+            "There is no structure with type \"$id\""
+        },
+    }
+}
+
+priv fn sp_dim_for_world(world: str) -> xb_survival.SurvivalDim {
+    let low = ascii_lower_str(world.trim())
+    if low == "world_nether" || low == "nether" || low == "the_nether" || low == "minecraft:the_nether" {
+        xb_survival.SurvivalDim.Nether
+    } else if low == "world_the_end" || low == "end" || low == "the_end" || low == "minecraft:the_end" {
+        xb_survival.SurvivalDim.TheEnd
+    } else {
+        xb_survival.SurvivalDim.Overworld
+    }
+}
+
+priv fn sp_norm_rotation(rotation: str) -> str {
+    let low = ascii_lower_str(rotation.trim())
+    match low {
+        "90" | "cw_90" | "clockwise_90" => "clockwise_90",
+        "180" | "cw_180" => "180",
+        "270" | "ccw_90" | "counterclockwise_90" => "counterclockwise_90",
+        _ => "none",
+    }
+}
+
+/// Plugin-callable structure placement reusing the real `structure_place.blood`
+/// loader/assemblers with rotation support and immediate client chunk/block sync.
+pub fn plugin_place_structure(
+    mut srv: ServerState,
+    world: str,
+    structure_id: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    rotation: str,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    let dim = sp_dim_for_world(world)
+    let rot = sp_norm_rotation(rotation)
+    let entered = dim_enter(mut srv, dim)
+    let bpos = xb_math.BlockPos.new(x, y, z)
+    let loaded_chunks: Set<i64> = Set.new()
+    let dirty_chunks: Set<i64> = Set.new()
+    let default_seed = srv.level_dat.seed ^ srv.tick.cast_signed()
+    let reply = if !s7_valid_block_xz(bpos.x, bpos.z) || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
+        "Failed: position (${bpos.x}, ${bpos.y}, ${bpos.z}) is out of world bounds"
+    } else if rot != "none" {
+        match srv.config.vanilla_data_dir {
+            .Some(vd_dir) => {
+                if sp_load_template_from_vd(vd_dir, structure_id) is .Some(tpl) {
+                    let (stats, _) = sp_place_template_core(
+                        mut srv, dim, tpl, bpos, rot, "none", 1.0f32, default_seed, true,
+                        mut loaded_chunks, mut dirty_chunks, SP_MAX_TOTAL_BLOCKS,
+                    )
+                    sp_flush_dirty_chunks(mut srv, dirty_chunks)
+                    "Placed the template \"$structure_id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} rot=$rot (${stats.placed} blocks, ${stats.block_entities} block entities)"
+                } else {
+                    let bare = sp_strip_ns(structure_id)
+                    if sp_first_nbt_in_dir(vd_dir, bare) is .Some(first_rel) {
+                        if sp_load_template_from_vd(vd_dir, first_rel) is .Some(tpl2) {
+                            let (stats, _) = sp_place_template_core(
+                                mut srv, dim, tpl2, bpos, rot, "none", 1.0f32, default_seed, true,
+                                mut loaded_chunks, mut dirty_chunks, SP_MAX_TOTAL_BLOCKS,
+                            )
+                            sp_flush_dirty_chunks(mut srv, dirty_chunks)
+                            "Placed the structure \"$structure_id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} rot=$rot (${stats.placed} blocks, ${stats.block_entities} block entities)"
+                        } else {
+                            exec_s7_place_here(
+                                mut srv,
+                                xb_commands.PlaceCmd.Structure { id: structure_id.clone(), pos: .None },
+                                CmdExecCtx { origin_id: 0, origin_name: "plugin", ox: x.to_f64(), oy: y.to_f64(), oz: z.to_f64(), yaw: 0.0f32, pitch: 0.0f32, is_rcon: true, op_level: 4u8, depth: 0u32, dim },
+                            )
+                        }
+                    } else {
+                        exec_s7_place_here(
+                            mut srv,
+                            xb_commands.PlaceCmd.Structure { id: structure_id.clone(), pos: .None },
+                            CmdExecCtx { origin_id: 0, origin_name: "plugin", ox: x.to_f64(), oy: y.to_f64(), oz: z.to_f64(), yaw: 0.0f32, pitch: 0.0f32, is_rcon: true, op_level: 4u8, depth: 0u32, dim },
+                        )
+                    }
+                }
+            },
+            .None => exec_s7_place_here(
+                mut srv,
+                xb_commands.PlaceCmd.Structure { id: structure_id.clone(), pos: .None },
+                CmdExecCtx { origin_id: 0, origin_name: "plugin", ox: x.to_f64(), oy: y.to_f64(), oz: z.to_f64(), yaw: 0.0f32, pitch: 0.0f32, is_rcon: true, op_level: 4u8, depth: 0u32, dim },
+            ),
+        }
+    } else {
+        exec_s7_place_here(
+            mut srv,
+            xb_commands.PlaceCmd.Structure { id: structure_id.clone(), pos: .None },
+            CmdExecCtx { origin_id: 0, origin_name: "plugin", ox: x.to_f64(), oy: y.to_f64(), oz: z.to_f64(), yaw: 0.0f32, pitch: 0.0f32, is_rcon: true, op_level: 4u8, depth: 0u32, dim },
+        )
+    }
+    stage6_flush_block_updates(mut srv)
+    if entered {
+        dim_leave(mut srv)
+    }
+    reply
+}
+
+priv fn sp_flat_state_at_y(spec: xb_world_core.FlatSpec, y: i32) -> u32 {
+    if y < spec.min_y {
+        return 0u32
+    }
+    let cur_y = spec.min_y
+    for i in 0..spec.layers.len() {
+        let count_i = spec.layers[i].count.to_i32()
+        if count_i <= 0 {
+            continue
+        }
+        if y < cur_y + count_i {
+            return spec.layers[i].state_id
+        }
+        cur_y += count_i
+    }
+    0u32
+}
+
+priv fn sp_is_terrain_fill(seed_or_fill: str) -> bool {
+    let low = ascii_lower_str(seed_or_fill.trim())
+    if low == "terrain" || low == "flat" || low == "default" || low.starts_with("seed=") {
+        return true
+    }
+    if low.is_empty() {
+        return false
+    }
+    // Numeric seed string (optional leading '-').
+    let start: u64 = if low.byte(0) == 45u8 { 1u64 } else { 0u64 }
+    if start >= low.len() {
+        return false
+    }
+    for i in start..low.len() {
+        let b = low.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Physically regenerates all blocks in the axis-aligned box `(x1,y1,z1)..=(x2,y2,z2)`,
+/// clears stale block entities inside the box, updates light, and immediately broadcasts
+/// live section/block updates to nearby viewers.
+pub fn plugin_regen_region(
+    mut srv: ServerState,
+    world: str,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    x2: i32,
+    y2: i32,
+    z2: i32,
+    seed_or_fill: str,
+) -> str needs { xb_net.NetTransport } {
+    let min_x = if x1 <= x2 { x1 } else { x2 }
+    let max_x = if x1 <= x2 { x2 } else { x1 }
+    let raw_min_y = if y1 <= y2 { y1 } else { y2 }
+    let raw_max_y = if y1 <= y2 { y2 } else { y1 }
+    let min_z = if z1 <= z2 { z1 } else { z2 }
+    let max_z = if z1 <= z2 { z2 } else { z1 }
+    let world_min_y = srv.light.min_y()
+    let world_max_y = srv.light.max_y() - 1
+    let min_y = if raw_min_y < world_min_y { world_min_y } else { raw_min_y }
+    let max_y = if raw_max_y > world_max_y { world_max_y } else { raw_max_y }
+    if min_y > max_y {
+        return "RegenRegion skipped: empty Y range"
+    }
+    let dx = (max_x.to_i64() - min_x.to_i64()) + 1i64
+    let dy = (max_y.to_i64() - min_y.to_i64()) + 1i64
+    let dz = (max_z.to_i64() - min_z.to_i64()) + 1i64
+    if dx <= 0i64 || dy <= 0i64 || dz <= 0i64 || dx * dy * dz > 65536i64 {
+        return "RegenRegion skipped: box volume exceeds 65536 limit"
+    }
+    let dim = sp_dim_for_world(world)
+    let entered = dim_enter(mut srv, dim)
+    let min_cx = min_x >> 4
+    let max_cx = max_x >> 4
+    let min_cz = min_z >> 4
+    let max_cz = max_z >> 4
+    let lcx = min_cx
+    while lcx <= max_cx {
+        let lcz = min_cz
+        while lcz <= max_cz {
+            ensure_chunk_loaded_no_fs(mut srv, xb_math.ChunkPos.new(lcx, lcz))
+            lcz += 1
+        }
+        lcx += 1
+    }
+    let fill_trim = seed_or_fill.trim()
+    let use_terrain = sp_is_terrain_fill(fill_trim)
+    let fixed_state: u32 = if use_terrain || fill_trim.is_empty() || ascii_lower_str(fill_trim) == "air" || ascii_lower_str(fill_trim) == "minecraft:air" {
+        0u32
+    } else {
+        match s7_resolve_block_spec(srv, fill_trim) {
+            .Some((_, st)) => st,
+            .None => 0u32,
+        }
+    }
+    let changed: u64 = 0u64
+    let cleared_bes: u64 = 0u64
+    let cx = min_x
+    while cx <= max_x {
+        let cz = min_z
+        while cz <= max_z {
+            let cy = min_y
+            while cy <= max_y {
+                let pos = xb_math.BlockPos.new(cx, cy, cz)
+                let pkey = pos.pack_long()
+                if srv.stage6.block_entities.remove(pos).is_some() {
+                    cleared_bes += 1u64
+                    let _ = srv.stage6.last_comp_signals.remove(pkey)
+                    let _ = srv.stage6.redstone.comparator_overrides.remove(pkey)
+                    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                }
+                let target_state = if use_terrain {
+                    sp_flat_state_at_y(srv.flat_spec, cy)
+                } else {
+                    fixed_state
+                }
+                let old_state = srv.world.get_block(pos)
+                if old_state != target_state {
+                    if srv.world.set_block_checked(pos, target_state) {
+                        srv.light.on_block_changed(srv.world, pos, old_state, target_state)
+                        stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                        changed += 1u64
+                    }
+                }
+                cy += 1
+            }
+            cz += 1
+        }
+        cx += 1
+    }
+    let _ = srv.light.run_updates(srv.world)
+    let dirty_lights = srv.light.take_dirty_chunks()
+    for i in 0..dirty_lights.len() {
+        let dl = dirty_lights[i]
+        stage6_mark_chunk_dirty(mut srv, dl.pos)
+        send_light_update_to_viewers(mut srv, dl)
+    }
+    if changed > 0u64 {
+        srv.stage6.block_updates_pending = true
+        stage6_flush_block_updates(mut srv)
+    }
+    if entered {
+        dim_leave(mut srv)
+    }
+    "RegenRegion $world ($min_x,$min_y,$min_z)..($max_x,$max_y,$max_z): $changed blocks, $cleared_bes block entities cleared"
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic in-memory unit tests (no Mojang assets committed)
+// ---------------------------------------------------------------------------
+
+test "structure transform pos and props for rotation and mirror" {
+    assert sp_transform_pos(0, 2, 1, 4, 3, "none", "none") == (0, 2, 1)
+    assert sp_transform_pos(0, 2, 1, 4, 3, "clockwise_90", "none") == (1, 2, 0)
+    assert sp_transform_pos(0, 2, 1, 4, 3, "180", "none") == (3, 2, 1)
+    assert sp_transform_pos(0, 2, 1, 4, 3, "counterclockwise_90", "none") == (1, 2, 3)
+    assert sp_transform_pos(0, 0, 0, 4, 3, "none", "left_right") == (0, 0, 2)
+    assert sp_transform_pos(0, 0, 0, 4, 3, "none", "front_back") == (3, 0, 0)
+
+    let props: Vec<(str, str)> = [
+        ("facing", "north"),
+        ("axis", "x"),
+        ("hinge", "left"),
+        ("east", "true"),
+        ("west", "false"),
+        ("orientation", "north_up"),
+        ("rotation", "2"),
+    ]
+    let m1 = sp_transform_props(props.view_of(), "clockwise_90", "none")
+    assert m1.lookup("facing") == .Some("east")
+    assert m1.lookup("axis") == .Some("z")
+    assert m1.lookup("south") == .Some("true")
+    assert m1.lookup("north") == .Some("false")
+    assert m1.lookup("orientation") == .Some("east_up")
+    assert m1.lookup("rotation") == .Some("6")
+
+    let m2 = sp_transform_props(props.view_of(), "none", "left_right")
+    assert m2.lookup("facing") == .Some("south")
+    assert m2.lookup("hinge") == .Some("right")
+}
+
+test "decode synthetic gzip NBT structure template" {
+    let root = xb_nbt.NbtCompound.new()
+    let sz = xb_nbt.NbtList.new()
+    sz.push(.Int(2))
+    sz.push(.Int(2))
+    sz.push(.Int(1))
+    root.put_list("size", move sz)
+
+    let pal = xb_nbt.NbtList.new()
+    let p0 = xb_nbt.NbtCompound.new()
+    p0.put_str("id", "minecraft:stone_bricks")
+    pal.push(.Compound(move p0))
+    let p1 = xb_nbt.NbtCompound.new()
+    p1.put_str("id", "minecraft:oak_stairs")
+    let pp1 = xb_nbt.NbtCompound.new()
+    pp1.put_str("facing", "north")
+    pp1.put_str("half", "bottom")
+    p1.put_compound("properties", move pp1)
+    pal.push(.Compound(move p1))
+    root.put_list("palette", move pal)
+
+    let blocks = xb_nbt.NbtList.new()
+    let b0 = xb_nbt.NbtCompound.new()
+    let bp0 = xb_nbt.NbtList.new()
+    bp0.push(.Int(0))
+    bp0.push(.Int(0))
+    bp0.push(.Int(0))
+    b0.put_list("pos", move bp0)
+    b0.put_int("state", 0)
+    blocks.push(.Compound(move b0))
+
+    let b1 = xb_nbt.NbtCompound.new()
+    let bp1 = xb_nbt.NbtList.new()
+    bp1.push(.Int(1))
+    bp1.push(.Int(1))
+    bp1.push(.Int(0))
+    b1.put_list("pos", move bp1)
+    b1.put_int("state", 1)
+    blocks.push(.Compound(move b1))
+    root.put_list("blocks", move blocks)
+
+    let gz = xb_nbt.encode_named_gzip("", root) catch { _ => { assert false; return } }
+    let .Some(tpl) = sp_decode_template_bytes(gz.view_of()) else { assert false; return }
+    assert tpl.size_x == 2 && tpl.size_y == 2 && tpl.size_z == 1
+    assert tpl.palette.len() == 2u64
+    assert tpl.palette[0].name == "minecraft:stone_bricks"
+    assert tpl.palette[1].name == "minecraft:oak_stairs"
+    assert tpl.palette[1].props.len() == 2u64
+    assert tpl.blocks.len() == 2u64
+    assert tpl.blocks[1].x == 1 && tpl.blocks[1].y == 1 && tpl.blocks[1].state == 1u32
+}
+
+test "deterministic integrity filtering" {
+    assert sp_integrity_pass(42i64, 1, 2, 3, 1.0f32)
+    assert !sp_integrity_pass(42i64, 1, 2, 3, 0.0f32)
+    let a = sp_integrity_pass(123i64, 4, 5, 6, 0.5f32)
+    let b = sp_integrity_pass(123i64, 4, 5, 6, 0.5f32)
+    assert a == b
+}

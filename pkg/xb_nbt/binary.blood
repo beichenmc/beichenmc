@@ -1,0 +1,730 @@
+/// Big-endian binary NBT codec (named/Anvil & rootless network 1.20.2+/26.4),
+/// zero-allocation binary validator, and zlib/gzip compression helpers.
+namespace xb_nbt
+
+// ---- Primitive big-endian reader helpers (zero-alloc, overflow-safe) ----
+
+@inline
+fn read_u8(bytes: [u8], at: u64) -> (u8, u64) fails { NbtError } {
+    if at >= bytes.len() {
+        fail .UnexpectedEof
+    }
+    (bytes[at], at + 1u64)
+}
+
+@inline
+fn read_u16_be(bytes: [u8], at: u64) -> (u16, u64) fails { NbtError } {
+    if (at > bytes.len() || bytes.len() - at < 2u64) {
+        fail .UnexpectedEof
+    }
+    let b0 = bytes[at].to_u16()
+    let b1 = bytes[at + 1u64].to_u16()
+    ((b0 << 8u16) | b1, at + 2u64)
+}
+
+@inline
+fn read_i16_be(bytes: [u8], at: u64) -> (i16, u64) fails { NbtError } {
+    let (u, next) = read_u16_be(bytes, at)?
+    (u.to_i16(), next)
+}
+
+@inline
+fn read_u32_be(bytes: [u8], at: u64) -> (u32, u64) fails { NbtError } {
+    if (at > bytes.len() || bytes.len() - at < 4u64) {
+        fail .UnexpectedEof
+    }
+    let b0 = bytes[at].to_u32()
+    let b1 = bytes[at + 1u64].to_u32()
+    let b2 = bytes[at + 2u64].to_u32()
+    let b3 = bytes[at + 3u64].to_u32()
+    ((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3, at + 4u64)
+}
+
+@inline
+fn read_i32_be(bytes: [u8], at: u64) -> (i32, u64) fails { NbtError } {
+    let (u, next) = read_u32_be(bytes, at)?
+    (u.to_i32(), next)
+}
+
+@inline
+fn read_u64_be(bytes: [u8], at: u64) -> (u64, u64) fails { NbtError } {
+    if (at > bytes.len() || bytes.len() - at < 8u64) {
+        fail .UnexpectedEof
+    }
+    let b0 = bytes[at].to_u64()
+    let b1 = bytes[at + 1u64].to_u64()
+    let b2 = bytes[at + 2u64].to_u64()
+    let b3 = bytes[at + 3u64].to_u64()
+    let b4 = bytes[at + 4u64].to_u64()
+    let b5 = bytes[at + 5u64].to_u64()
+    let b6 = bytes[at + 6u64].to_u64()
+    let b7 = bytes[at + 7u64].to_u64()
+    let v = (b0 << 56u64) | (b1 << 48u64) | (b2 << 40u64) | (b3 << 32u64)
+        | (b4 << 24u64) | (b5 << 16u64) | (b6 << 8u64) | b7
+    (v, at + 8u64)
+}
+
+@inline
+fn read_i64_be(bytes: [u8], at: u64) -> (i64, u64) fails { NbtError } {
+    let (u, next) = read_u64_be(bytes, at)?
+    (u.to_i64(), next)
+}
+
+@inline
+fn read_f32_be(bytes: [u8], at: u64) -> (f32, u64) fails { NbtError } {
+    let (u, next) = read_u32_be(bytes, at)?
+    (std.f32.from_bits(u), next)
+}
+
+@inline
+fn read_f64_be(bytes: [u8], at: u64) -> (f64, u64) fails { NbtError } {
+    let (u, next) = read_u64_be(bytes, at)?
+    (std.f64.from_bits(u), next)
+}
+
+fn read_utf(bytes: [u8], at: u64) -> (str, u64) fails { NbtError } {
+    let (len_u16, p1) = read_u16_be(bytes, at)?
+    let n = len_u16.to_u64()
+    if (p1 > bytes.len() || bytes.len() - p1 < n) {
+        fail .UnexpectedEof
+    }
+    let s = mutf8_decode(bytes[p1..p1 + n])?
+    (move s, p1 + n)
+}
+
+// ---- Zero-allocation binary NBT validator / skipper ----
+
+@inline
+fn skip_bytes(bytes: [u8], at: u64, count: u64) -> u64 fails { NbtError } {
+    if (at > bytes.len() || bytes.len() - at < count) {
+        fail .UnexpectedEof
+    }
+    at + count
+}
+
+@inline
+fn skip_utf(bytes: [u8], at: u64) -> u64 fails { NbtError } {
+    let (len_u16, p1) = read_u16_be(bytes, at)?
+    let n = len_u16.to_u64()
+    if (p1 > bytes.len() || bytes.len() - p1 < n) {
+        fail .UnexpectedEof
+    }
+    validate_mutf8(bytes[p1..p1 + n])?
+    p1 + n
+}
+
+fn skip_payload(bytes: [u8], at: u64, tag_id: u8, depth: u32, max_depth: u32) -> u64 fails { NbtError } {
+    if tag_id == TAG_BYTE {
+        skip_bytes(bytes, at, 1u64)?
+    } else if tag_id == TAG_SHORT {
+        skip_bytes(bytes, at, 2u64)?
+    } else if (tag_id == TAG_INT || tag_id == TAG_FLOAT) {
+        skip_bytes(bytes, at, 4u64)?
+    } else if (tag_id == TAG_LONG || tag_id == TAG_DOUBLE) {
+        skip_bytes(bytes, at, 8u64)?
+    } else if tag_id == TAG_BYTE_ARRAY {
+        let (len, p1) = read_i32_be(bytes, at)?
+        if len < 0i32 {
+            fail .NegativeArrayLength(len)
+        }
+        skip_bytes(bytes, p1, len.to_u64())?
+    } else if tag_id == TAG_STRING {
+        skip_utf(bytes, at)?
+    } else if tag_id == TAG_LIST {
+        if depth >= max_depth {
+            fail .DepthExceeded(max_depth)
+        }
+        let next_depth = depth + 1u32
+        let (elem_id, p1) = read_u8(bytes, at)?
+        let (len, p2) = read_i32_be(bytes, p1)?
+        if len < 0i32 {
+            fail .NegativeListLength(len)
+        }
+        let count = len.to_u64()
+        if count == 0u64 {
+            return p2
+        }
+        if elem_id == TAG_END {
+            fail .ListMissingType
+        }
+        if elem_id == TAG_BYTE {
+            return skip_bytes(bytes, p2, count)?
+        } else if elem_id == TAG_SHORT {
+            if count > (bytes.len() - p2) / 2u64 { fail .UnexpectedEof }
+            return p2 + count * 2u64
+        } else if (elem_id == TAG_INT || elem_id == TAG_FLOAT) {
+            if count > (bytes.len() - p2) / 4u64 { fail .UnexpectedEof }
+            return p2 + count * 4u64
+        } else if (elem_id == TAG_LONG || elem_id == TAG_DOUBLE) {
+            if count > (bytes.len() - p2) / 8u64 { fail .UnexpectedEof }
+            return p2 + count * 8u64
+        } else if elem_id > TAG_LONG_ARRAY {
+            fail .InvalidTagId(elem_id)
+        }
+        loop (i: u64 = 0u64, pos: u64 = p2) {
+            if i >= count {
+                break pos
+            }
+            let np = skip_payload(bytes, pos, elem_id, next_depth, max_depth)?
+            continue(i + 1u64, np)
+        }
+    } else if tag_id == TAG_COMPOUND {
+        if depth >= max_depth {
+            fail .DepthExceeded(max_depth)
+        }
+        let next_depth = depth + 1u32
+        loop (pos: u64 = at) {
+            let (entry_id, p1) = read_u8(bytes, pos)?
+            if entry_id == TAG_END {
+                break p1
+            }
+            if entry_id > TAG_LONG_ARRAY {
+                fail .InvalidTagId(entry_id)
+            }
+            let p2 = skip_utf(bytes, p1)?
+            let p3 = skip_payload(bytes, p2, entry_id, next_depth, max_depth)?
+            continue(p3)
+        }
+    } else if tag_id == TAG_INT_ARRAY {
+        let (len, p1) = read_i32_be(bytes, at)?
+        if len < 0i32 {
+            fail .NegativeArrayLength(len)
+        }
+        let count = len.to_u64()
+        if count > (bytes.len() - p1) / 4u64 {
+            fail .UnexpectedEof
+        }
+        p1 + count * 4u64
+    } else if tag_id == TAG_LONG_ARRAY {
+        let (len, p1) = read_i32_be(bytes, at)?
+        if len < 0i32 {
+            fail .NegativeArrayLength(len)
+        }
+        let count = len.to_u64()
+        if count > (bytes.len() - p1) / 8u64 {
+            fail .UnexpectedEof
+        }
+        p1 + count * 8u64
+    } else {
+        fail .InvalidTagId(tag_id)
+    }
+}
+
+/// Validates a named root compound (disk/Anvil format) without allocating or copying.
+/// Returns the number of bytes consumed.
+pub fn validate_named(bytes: [u8]) -> u64 fails { NbtError } {
+    validate_named_with(bytes, 0u64, MAX_DEPTH)?
+}
+
+/// Validates a named root compound starting at `at` with an explicit recursion depth cap.
+/// Returns the number of bytes consumed from `at`.
+pub fn validate_named_with(bytes: [u8], at: u64, max_depth: u32) -> u64 fails { NbtError } {
+    let (tag_id, p1) = read_u8(bytes, at)?
+    if tag_id != TAG_COMPOUND {
+        fail .RootNotCompound
+    }
+    let p2 = skip_utf(bytes, p1)?
+    let p3 = skip_payload(bytes, p2, TAG_COMPOUND, 0u32, max_depth)?
+    p3 - at
+}
+
+/// Validates a rootless network NBT compound (`0x0A` ... `0x00`) without allocating or copying.
+/// Returns the number of bytes consumed.
+pub fn validate_network(bytes: [u8]) -> u64 fails { NbtError } {
+    validate_network_with(bytes, 0u64, MAX_DEPTH)?
+}
+
+/// Validates a rootless network compound starting at `at` with an explicit depth cap.
+/// Returns the number of bytes consumed from `at`.
+pub fn validate_network_with(bytes: [u8], at: u64, max_depth: u32) -> u64 fails { NbtError } {
+    let (tag_id, p1) = read_u8(bytes, at)?
+    if tag_id != TAG_COMPOUND {
+        fail .RootNotCompound
+    }
+    let p2 = skip_payload(bytes, p1, TAG_COMPOUND, 0u32, max_depth)?
+    p2 - at
+}
+
+/// Validates any network NBT tag starting at `at` (including lone `0x00` `TAG_End`).
+/// Returns the number of bytes consumed from `at`.
+pub fn validate_network_tag(bytes: [u8], at: u64, max_depth: u32) -> u64 fails { NbtError } {
+    let (tag_id, p1) = read_u8(bytes, at)?
+    if tag_id == TAG_END {
+        return 1u64
+    }
+    let p2 = skip_payload(bytes, p1, tag_id, 0u32, max_depth)?
+    p2 - at
+}
+
+// ---- Binary decoder ----
+
+fn read_payload(bytes: [u8], at: u64, tag_id: u8, mut acc: Accounter) -> (NbtTag, u64) fails { NbtError } {
+    if tag_id == TAG_BYTE {
+        acc.account(9u64)?
+        let (b, p1) = read_u8(bytes, at)?
+        (.Byte(b.to_i8()), p1)
+    } else if tag_id == TAG_SHORT {
+        acc.account(10u64)?
+        let (v, p1) = read_i16_be(bytes, at)?
+        (.Short(v), p1)
+    } else if tag_id == TAG_INT {
+        acc.account(12u64)?
+        let (v, p1) = read_i32_be(bytes, at)?
+        (.Int(v), p1)
+    } else if tag_id == TAG_LONG {
+        acc.account(16u64)?
+        let (v, p1) = read_i64_be(bytes, at)?
+        (.Long(v), p1)
+    } else if tag_id == TAG_FLOAT {
+        acc.account(12u64)?
+        let (v, p1) = read_f32_be(bytes, at)?
+        (.Float(v), p1)
+    } else if tag_id == TAG_DOUBLE {
+        acc.account(16u64)?
+        let (v, p1) = read_f64_be(bytes, at)?
+        (.Double(v), p1)
+    } else if tag_id == TAG_BYTE_ARRAY {
+        acc.account(24u64)?
+        let (len, p1) = read_i32_be(bytes, at)?
+        if len < 0i32 {
+            fail .NegativeArrayLength(len)
+        }
+        let count = len.to_u64()
+        acc.account_each(1u64, count)?
+        if count > bytes.len() - p1 {
+            fail .UnexpectedEof
+        }
+        let out = Vec.with_capacity<i8>(count)
+        for i in 0..count {
+            out.push(bytes[p1 + i].to_i8())
+        }
+        (.ByteArray(move out), p1 + count)
+    } else if tag_id == TAG_STRING {
+        acc.account(36u64)?
+        let (s, p1) = read_utf(bytes, at)?
+        acc.account_each(2u64, utf16_len(s))?
+        (.String(move s), p1)
+    } else if tag_id == TAG_LIST {
+        read_list(bytes, at, mut acc)?
+    } else if tag_id == TAG_COMPOUND {
+        read_compound(bytes, at, mut acc)?
+    } else if tag_id == TAG_INT_ARRAY {
+        acc.account(24u64)?
+        let (len, p1) = read_i32_be(bytes, at)?
+        if len < 0i32 {
+            fail .NegativeArrayLength(len)
+        }
+        let count = len.to_u64()
+        acc.account_each(4u64, count)?
+        if count > (bytes.len() - p1) / 4u64 {
+            fail .UnexpectedEof
+        }
+        let out = Vec.with_capacity<i32>(count)
+        loop (i: u64 = 0u64, pos: u64 = p1) {
+            if i >= count {
+                break (.IntArray(move out), pos)
+            }
+            let (v, np) = read_i32_be(bytes, pos)?
+            out.push(v)
+            continue(i + 1u64, np)
+        }
+    } else if tag_id == TAG_LONG_ARRAY {
+        acc.account(24u64)?
+        let (len, p1) = read_i32_be(bytes, at)?
+        if len < 0i32 {
+            fail .NegativeArrayLength(len)
+        }
+        let count = len.to_u64()
+        acc.account_each(8u64, count)?
+        if count > (bytes.len() - p1) / 8u64 {
+            fail .UnexpectedEof
+        }
+        let out = Vec.with_capacity<i64>(count)
+        loop (i: u64 = 0u64, pos: u64 = p1) {
+            if i >= count {
+                break (.LongArray(move out), pos)
+            }
+            let (v, np) = read_i64_be(bytes, pos)?
+            out.push(v)
+            continue(i + 1u64, np)
+        }
+    } else {
+        fail .InvalidTagId(tag_id)
+    }
+}
+
+fn read_list(bytes: [u8], at: u64, mut acc: Accounter) -> (NbtTag, u64) fails { NbtError } {
+    acc.push_depth()?
+    defer { acc.pop_depth() }
+    acc.account(36u64)?
+    let (elem_id, p1) = read_u8(bytes, at)?
+    let (len, p2) = read_i32_be(bytes, p1)?
+    if len < 0i32 {
+        fail .NegativeListLength(len)
+    }
+    if (elem_id == TAG_END && len > 0i32) {
+        fail .ListMissingType
+    }
+    let count = len.to_u64()
+    acc.account_each(4u64, count)?
+    if count == 0u64 {
+        return (.List(NbtList.new()), p2)
+    }
+    let init_cap = if count < 1024u64 { count } else { 1024u64 }
+    let items = Vec.with_capacity<NbtTag>(init_cap)
+    loop (i: u64 = 0u64, pos: u64 = p2) {
+        if i >= count {
+            break (.List(NbtList.from_vec(move items)), pos)
+        }
+        let (tag, np) = read_payload(bytes, pos, elem_id, mut acc)?
+        // Unwrap MC 1.21.5+/26.4 heterogeneous list wrapper `{"": <value>}`.
+        let unwrapped = match tag {
+            .Compound(c) => {
+                if (c.len() == 1u64 && c.contains("")) {
+                    match c.remove("") {
+                        .Some(inner) => move inner,
+                        .None => NbtTag.Compound(move c),
+                    }
+                } else {
+                    NbtTag.Compound(move c)
+                }
+            },
+            other => move other,
+        }
+        items.push(move unwrapped)
+        continue(i + 1u64, np)
+    }
+}
+
+fn read_compound(bytes: [u8], at: u64, mut acc: Accounter) -> (NbtTag, u64) fails { NbtError } {
+    acc.push_depth()?
+    defer { acc.pop_depth() }
+    acc.account(48u64)?
+    let map = NbtCompound.new()
+    loop (pos: u64 = at) {
+        let (entry_id, p1) = read_u8(bytes, pos)?
+        if entry_id == TAG_END {
+            break (.Compound(move map), p1)
+        }
+        if entry_id > TAG_LONG_ARRAY {
+            fail .InvalidTagId(entry_id)
+        }
+        let (key, p2) = read_utf(bytes, p1)?
+        acc.account(28u64)?
+        acc.account_each(2u64, utf16_len(key))?
+        let (val, p3) = read_payload(bytes, p2, entry_id, mut acc)?
+        let existed = map.contains(key)
+        map.insert(move key, move val)
+        if (!existed) {
+            acc.account(36u64)?
+        }
+        continue(p3)
+    }
+}
+
+/// Decodes a named root compound (disk/Anvil format) using `Accounter.unlimited()`.
+pub fn decode_named(bytes: [u8]) -> NamedNbt fails { NbtError } {
+    let acc = Accounter.unlimited()
+    let (named, _) = decode_named_with(bytes, 0u64, mut acc)?
+    named
+}
+
+/// Decodes a named root compound starting at `at` with an explicit `Accounter`.
+/// Returns `(NamedNbt, next_offset)`.
+pub fn decode_named_with(bytes: [u8], at: u64, mut acc: Accounter) -> (NamedNbt, u64) fails { NbtError } {
+    let (tag_id, p1) = read_u8(bytes, at)?
+    if tag_id != TAG_COMPOUND {
+        fail .RootNotCompound
+    }
+    let (name, p2) = read_utf(bytes, p1)?
+    let (tag, p3) = read_payload(bytes, p2, TAG_COMPOUND, mut acc)?
+    match tag {
+        .Compound(root) => (NamedNbt { name: move name, root: move root }, p3),
+        _ => { fail .RootNotCompound },
+    }
+}
+
+/// Decodes a rootless network NBT compound (MC 1.20.2+ / 26.4) using `Accounter.default_quota()`.
+pub fn decode_network(bytes: [u8]) -> NbtCompound fails { NbtError } {
+    let acc = Accounter.default_quota()
+    let (root, _) = decode_network_with(bytes, 0u64, mut acc)?
+    root
+}
+
+/// Decodes a rootless network NBT compound starting at `at` with an explicit `Accounter`.
+/// Returns `(NbtCompound, next_offset)`.
+pub fn decode_network_with(bytes: [u8], at: u64, mut acc: Accounter) -> (NbtCompound, u64) fails { NbtError } {
+    let (tag, next) = decode_network_tag(bytes, at, mut acc)?
+    match tag {
+        .Compound(root) => (move root, next),
+        _ => { fail .RootNotCompound },
+    }
+}
+
+/// Decodes any rootless network NBT tag (`NbtIo.readAnyTag`). A lone `0x00` yields `NbtTag.End`.
+pub fn decode_network_tag(bytes: [u8], at: u64, mut acc: Accounter) -> (NbtTag, u64) fails { NbtError } {
+    let (tag_id, p1) = read_u8(bytes, at)?
+    if tag_id == TAG_END {
+        return (.End, p1)
+    }
+    read_payload(bytes, p1, tag_id, mut acc)?
+}
+
+// ---- Binary encoder ----
+
+fn write_payload(tag: NbtTag, mut out: std.bytes.Bytes) fails { NbtError } {
+    match tag {
+        .End => {},
+        .Byte(v) => { out.push_byte(v.to_u8()) },
+        .Short(v) => { out.push_u16_be(v.to_u16()) },
+        .Int(v) => { out.push_u32_be(v.to_u32()) },
+        .Long(v) => { out.push_u64_be(v.to_u64()) },
+        .Float(v) => { out.push_u32_be(std.f32.to_bits(v)) },
+        .Double(v) => { out.push_u64_be(std.f64.to_bits(v)) },
+        .ByteArray(v) => {
+            out.push_u32_be(v.len().to_u32())
+            for i in 0..v.len() {
+                out.push_byte(v[i].to_u8())
+            }
+        },
+        .String(s) => { mutf8_write_utf(s, mut out)? },
+        .List(l) => { write_list(l, mut out)? },
+        .Compound(c) => { write_compound(c, mut out)? },
+        .IntArray(v) => {
+            out.push_u32_be(v.len().to_u32())
+            for i in 0..v.len() {
+                out.push_u32_be(v[i].to_u32())
+            }
+        },
+        .LongArray(v) => {
+            out.push_u32_be(v.len().to_u32())
+            for i in 0..v.len() {
+                out.push_u64_be(v[i].to_u64())
+            }
+        },
+    }
+}
+
+fn is_hetero_wrapper(c: NbtCompound) -> bool {
+    c.len() == 1u64 && c.contains("")
+}
+
+fn write_list(list: NbtList, mut out: std.bytes.Bytes) fails { NbtError } {
+    let n = list.items.len()
+    let elem_id: u8 = if n == 0u64 { TAG_END } else { list.items[0u64].id() }
+    for i in 0..n {
+        let id = list.items[i].id()
+        if id == TAG_END {
+            fail .InvalidTagId(TAG_END)
+        }
+        if elem_id != id {
+            elem_id = TAG_COMPOUND
+        }
+    }
+    out.push_byte(elem_id)
+    out.push_u32_be(n.to_u32())
+    if elem_id != TAG_COMPOUND {
+        for i in 0..n {
+            write_payload(list.items[i], mut out)?
+        }
+    } else {
+        for i in 0..n {
+            match list.items[i] {
+                .Compound(c) => {
+                    if is_hetero_wrapper(c) {
+                        // Double-wrap genuine `{"": v}` compounds so decode unwraps accurately.
+                        out.push_byte(TAG_COMPOUND)
+                        mutf8_write_utf("", mut out)?
+                        write_compound(c, mut out)?
+                        out.push_byte(TAG_END)
+                    } else {
+                        write_compound(c, mut out)?
+                    }
+                },
+                other => {
+                    out.push_byte(other.id())
+                    if other.id() != TAG_END {
+                        mutf8_write_utf("", mut out)?
+                        write_payload(other, mut out)?
+                    }
+                    out.push_byte(TAG_END)
+                },
+            }
+        }
+    }
+}
+
+fn write_compound(c: NbtCompound, mut out: std.bytes.Bytes) fails { NbtError } {
+    let keys = c.entries.keys_view()
+    let vals = c.entries.values_view()
+    for i in 0..keys.len() {
+        let tid = vals[i].id()
+        out.push_byte(tid)
+        if tid != TAG_END {
+            mutf8_write_utf(keys[i], mut out)?
+            write_payload(vals[i], mut out)?
+        }
+    }
+    out.push_byte(TAG_END)
+}
+
+/// Encodes a named root compound (disk/Anvil format): `0x0A` + MUTF-8 name + entries + `0x00`.
+pub fn encode_named(root_name: str, root: NbtCompound, mut out: std.bytes.Bytes) fails { NbtError } {
+    out.push_byte(TAG_COMPOUND)
+    mutf8_write_utf(root_name, mut out)?
+    write_compound(root, mut out)?
+}
+
+/// Encodes a rootless network compound (MC 1.20.2+ / 26.4): `0x0A` directly followed by entries + `0x00`.
+pub fn encode_network(root: NbtCompound, mut out: std.bytes.Bytes) fails { NbtError } {
+    out.push_byte(TAG_COMPOUND)
+    write_compound(root, mut out)?
+}
+
+/// Encodes any tag in rootless network format (`NbtIo.writeAnyTag`). `NbtTag.End` writes `0x00`.
+pub fn encode_network_tag(tag: NbtTag, mut out: std.bytes.Bytes) fails { NbtError } {
+    let tid = tag.id()
+    out.push_byte(tid)
+    if tid != TAG_END {
+        write_payload(tag, mut out)?
+    }
+}
+
+// ---- Compression helpers (zlib / gzip / auto-detect) ----
+
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    Raw,
+    Gzip,
+    Zlib,
+}
+
+/// Detects gzip (`0x1F 0x8B`), zlib (RFC 1950 CMF/FLG check, no preset dict), or raw NBT.
+pub fn detect_compression(bytes: [u8]) -> Compression {
+    if bytes.len() < 2u64 {
+        return .Raw
+    }
+    let b0 = bytes[0u64]
+    let b1 = bytes[1u64]
+    if (b0 == 31u8 && b1 == 139u8) {
+        return .Gzip
+    }
+    let cm = b0 & 15u8
+    let cinfo = b0 >> 4u8
+    let fdict = (b1 & 32u8) != 0u8
+    let header = (b0.to_u16() << 8u16) | b1.to_u16()
+    if (cm == 8u8 && cinfo <= 7u8 && !fdict && (header % 31u16) == 0u16) {
+        return .Zlib
+    }
+    .Raw
+}
+
+/// Zlib-compresses `input` onto `out` using reusable `CompressScratch`.
+pub fn encode_zlib_with_scratch(
+    input: [u8],
+    level: u8,
+    mut scratch: std.compress.deflate.CompressScratch,
+    mut out: Vec<u8>,
+) -> u64 {
+    std.compress.deflate.deflate_zlib_level_with_scratch_into(input, level, mut scratch, mut out)
+}
+
+/// Zlib-decompresses `input` onto `out` using reusable `InflateScratch` with hard `max_out` cap.
+pub fn decode_zlib_with_scratch(
+    input: [u8],
+    max_out: u64,
+    mut scratch: std.compress.deflate.InflateScratch,
+    mut out: Vec<u8>,
+) -> u64 fails { NbtError } {
+    let opts = std.compress.deflate.Options {
+        max_out: max_out,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: 0u64,
+    }
+    let written = std.compress.deflate.inflate_zlib_with_scratch_into(input, opts, mut scratch, mut out) catch {
+        err => { fail .InflateError(std.text.show(err)) },
+    }
+    written
+}
+
+/// Encodes a named root compound and zlib-compresses it using reusable scratch buffers.
+pub fn encode_named_zlib_with_scratch(
+    root_name: str,
+    root: NbtCompound,
+    level: u8,
+    mut raw_buf: std.bytes.Bytes,
+    mut scratch: std.compress.deflate.CompressScratch,
+    mut out: Vec<u8>,
+) -> u64 fails { NbtError } {
+    raw_buf.clear()
+    encode_named(root_name, root, mut raw_buf)?
+    encode_zlib_with_scratch(raw_buf.view_of(), level, mut scratch, mut out)
+}
+
+/// Zlib-decompresses `input` into reusable `raw_buf` and decodes a named root compound.
+pub fn decode_named_zlib_with_scratch(
+    input: [u8],
+    max_out: u64,
+    mut scratch: std.compress.deflate.InflateScratch,
+    mut raw_buf: Vec<u8>,
+) -> NamedNbt fails { NbtError } {
+    raw_buf.clear()
+    let _ = decode_zlib_with_scratch(input, max_out, mut scratch, mut raw_buf)?
+    // Decouple NBT heap-estimate quota from raw wire byte cap so small `max_out`
+    // buffers do not trip spurious `QuotaExceeded` on valid compressed payloads.
+    let heap_quota = if max_out > DEFAULT_QUOTA { max_out } else { DEFAULT_QUOTA }
+    let acc = Accounter.new(heap_quota)
+    let (named, _) = decode_named_with(raw_buf.view_of(), 0u64, mut acc)?
+    named
+}
+
+/// Encodes and zlib-compresses a named root compound (Anvil region compression=2 format).
+pub fn encode_named_zlib(root_name: str, root: NbtCompound) -> Vec<u8> fails { NbtError } {
+    let raw = std.bytes.Bytes.new()
+    encode_named(root_name, root, mut raw)?
+    std.compress.deflate.deflate_zlib(raw.view_of())
+}
+
+/// Decodes a zlib-compressed named root compound using `UNCOMPRESSED_QUOTA`.
+pub fn decode_named_zlib(input: [u8]) -> NamedNbt fails { NbtError } {
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let raw = Vec.new<u8>()
+    decode_named_zlib_with_scratch(input, UNCOMPRESSED_QUOTA, mut scratch, mut raw)?
+}
+
+/// Gzip-compresses raw bytes (RFC 1952).
+pub fn encode_gzip(input: [u8]) -> Vec<u8> {
+    std.compress.gzip.compress(input)
+}
+
+/// Gzip-decompresses bytes with a hard `max_out` limit.
+pub fn decode_gzip(input: [u8], max_out: u64) -> Vec<u8> fails { NbtError } {
+    let out = std.compress.gzip.decompress(input, max_out) catch {
+        err => { fail .InflateError(std.text.show(err)) },
+    }
+    out
+}
+
+/// Encodes and gzip-compresses a named root compound (`level.dat` format).
+pub fn encode_named_gzip(root_name: str, root: NbtCompound) -> Vec<u8> fails { NbtError } {
+    let raw = std.bytes.Bytes.new()
+    encode_named(root_name, root, mut raw)?
+    encode_gzip(raw.view_of())
+}
+
+/// Decodes a gzip-compressed named root compound using `UNCOMPRESSED_QUOTA`.
+pub fn decode_named_gzip(input: [u8]) -> NamedNbt fails { NbtError } {
+    let raw = decode_gzip(input, UNCOMPRESSED_QUOTA)?
+    let acc = Accounter.uncompressed_quota()
+    let (named, _) = decode_named_with(raw.view_of(), 0u64, mut acc)?
+    named
+}
+
+/// Auto-detects gzip, zlib, or raw encoding and decodes a named root compound.
+pub fn decode_named_auto(bytes: [u8]) -> NamedNbt fails { NbtError } {
+    match detect_compression(bytes) {
+        .Gzip => decode_named_gzip(bytes)?,
+        .Zlib => decode_named_zlib(bytes)?,
+        .Raw => decode_named(bytes)?,
+    }
+}

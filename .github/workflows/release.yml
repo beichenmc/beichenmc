@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label / tag (for example v1.0.0-alpha.1)"
+        required: true
+        type: string
+      publish_release:
+        description: "Create/update GitHub Release with built assets (leave false for artifact-only)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ inputs.version || github.ref }}
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: "0.0.23"
+  BLOOD_INSTALLER_REF: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+  BLOOD_INSTALLER_SHA256: "efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3"
+  BLOOD_CPU: "generic"
+
+jobs:
+  build-and-stage:
+    name: Build & Stage Linux x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      artifact_name: ${{ steps.meta.outputs.artifact_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure Blood cache paths
+        run: |
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
+          echo "BLOOD_DB=$RUNNER_TEMP/blood-db" >> "$GITHUB_ENV"
+
+      - name: Determine release version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          VERSION="$INPUT_VERSION"
+          if [ -z "$VERSION" ]; then
+            echo "FAIL: version input is required" >&2
+            exit 1
+          fi
+          if ! [[ "$VERSION" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+            echo "FAIL: invalid version label: $VERSION" >&2
+            exit 1
+          fi
+          if [ "$PUBLISH_RELEASE" = "true" ] && ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "FAIL: publish_release requires a semver tag like v1.0.0-alpha.1 (got: $VERSION)" >&2
+            exit 1
+          fi
+          case "$VERSION" in
+            *-*) PRERELEASE="true" ;;
+            *)   PRERELEASE="false" ;;
+          esac
+          ARTIFACT_NAME="beichenmc-${VERSION}-linux-x86_64"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=$ARTIFACT_NAME" >> "$GITHUB_OUTPUT"
+          echo "Release version: $VERSION (prerelease=$PRERELEASE, publish=$PUBLISH_RELEASE)"
+
+      - name: Install system prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            libssl-dev \
+            binutils \
+            curl \
+            ca-certificates \
+            tar \
+            gzip \
+            python3
+
+      - name: Cache Blood ${{ env.BLOOD_VERSION }} toolchain
+        id: cache-blood
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+            ~/.blood/bin
+            ~/.blood/default
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-22bc7b48
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.cache-blood.outputs.cache-hit != 'true'
+        run: |
+          installer="$(mktemp "$RUNNER_TEMP/blood-install.XXXXXX.sh")"
+          trap 'rm -f "$installer"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/raw/${BLOOD_INSTALLER_REF}/tools/install/install.sh" -o "$installer"
+          echo "${BLOOD_INSTALLER_SHA256}  ${installer}" | sha256sum -c -
+          sh "$installer" --version "$BLOOD_VERSION"
+
+      - name: Add Blood to PATH and verify
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Cache Blood incremental store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}
+            ${{ env.BLOOD_DB }}
+          key: blood-release-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('**/package.blood', 'workspace.blood', 'package.lock') }}
+          restore-keys: |
+            blood-release-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Build and stage release bundle
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          ./tools/stage_release.sh \
+            --version "$RELEASE_VERSION" \
+            --arch "linux-x86_64" \
+            --out "dist/release"
+
+      - name: Verify SHA256SUMS
+        run: |
+          cd dist/release
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}
+          path: |
+            dist/release/*.tar.gz
+            dist/release/SHA256SUMS
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release (manual opt-in)
+    needs: build-and-stage
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download staged artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-and-stage.outputs.artifact_name }}
+          path: dist/release
+
+      - name: Verify SHA256SUMS
+        run: |
+          cd dist/release
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-and-stage.outputs.version }}
+          prerelease: ${{ needs.build-and-stage.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/release/*.tar.gz
+            dist/release/SHA256SUMS

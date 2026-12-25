@@ -1,0 +1,173 @@
+/// Exact vanilla MC 26.4 block harvesting, tool speeds, and break-tick calculation.
+/// Zero host capabilities (`caps: []`), zero heap allocations on hot paths.
+namespace xb_blocks
+
+/// Tool specification for breaking speed and harvest checks.
+@derive(Copy, Eq, Show)
+pub struct ToolSpec {
+    pub kind: ToolKind,
+    pub tier: ToolTier,
+    pub efficiency_lvl: u8,
+}
+
+pub fn ToolSpec.hand() -> ToolSpec {
+    ToolSpec { kind: ToolKind.Hand, tier: ToolTier.None, efficiency_lvl: 0u8 }
+}
+
+pub fn ToolSpec.new(kind: ToolKind, tier: ToolTier, efficiency_lvl: u8) -> ToolSpec {
+    ToolSpec { kind, tier, efficiency_lvl }
+}
+
+/// Environmental penalties affecting block break speed.
+@derive(Copy, Eq, Show)
+pub struct MiningEnv {
+    pub in_water_no_aqua: bool,
+    pub not_on_ground: bool,
+}
+
+pub fn MiningEnv.normal() -> MiningEnv {
+    MiningEnv { in_water_no_aqua: false, not_on_ground: false }
+}
+
+pub fn MiningEnv.underwater() -> MiningEnv {
+    MiningEnv { in_water_no_aqua: true, not_on_ground: false }
+}
+
+pub fn MiningEnv.airborne() -> MiningEnv {
+    MiningEnv { in_water_no_aqua: false, not_on_ground: true }
+}
+
+pub fn MiningEnv.underwater_airborne() -> MiningEnv {
+    MiningEnv { in_water_no_aqua: true, not_on_ground: true }
+}
+
+/// Vanilla MC 26.4 tool tier base speed multipliers:
+/// `None=1.0, Wood=2.0, Stone=4.0, Iron=6.0, Diamond=8.0, Netherite=9.0, Gold=12.0`.
+pub fn ToolTier.speed_multiplier(tier: ToolTier) -> f32 {
+    match tier {
+        .None => 1.0f32,
+        .Wood => 2.0f32,
+        .Stone => 4.0f32,
+        .Iron => 6.0f32,
+        .Diamond => 8.0f32,
+        .Netherite => 9.0f32,
+        .Gold => 12.0f32,
+    }
+}
+
+/// Harvest level rank (`Gold` shares Wood harvest rank in vanilla MC 26.4).
+pub fn ToolTier.harvest_rank(tier: ToolTier) -> u8 {
+    match tier {
+        .None => 0u8,
+        .Wood => 1u8,
+        .Gold => 1u8,
+        .Stone => 2u8,
+        .Iron => 3u8,
+        .Diamond => 4u8,
+        .Netherite => 4u8,
+    }
+}
+
+/// Returns `true` if `tool_kind` + `tool_tier` can harvest drops from `meta`.
+/// Stone needs Wood+, iron ore needs Stone+, diamond ore needs Iron+, obsidian needs Diamond+.
+pub fn can_harvest_drops(meta: BlockMeta, tool_kind: ToolKind, tool_tier: ToolTier) -> bool {
+    if !meta.requires_correct_tool {
+        return true
+    }
+    tool_kind == meta.preferred_tool && tool_tier.harvest_rank() >= meta.min_harvest_tier.harvest_rank()
+}
+
+priv fn base_destroy_speed(meta: BlockMeta, tool: ToolSpec) -> f32 {
+    if tool.kind != ToolKind.Hand && tool.kind == meta.preferred_tool {
+        tool.tier.speed_multiplier()
+    } else if tool.kind == ToolKind.Shears && meta.kind == BlockKind.OakLeaves {
+        15.0f32
+    } else if tool.kind == ToolKind.Sword && meta.kind == BlockKind.OakLeaves {
+        1.5f32
+    } else {
+        1.0f32
+    }
+}
+
+priv fn mining_fatigue_factor(lvl: u8) -> f32 {
+    if lvl == 0u8 {
+        1.0f32
+    } else if lvl == 1u8 {
+        0.3f32
+    } else if lvl == 2u8 {
+        0.09f32
+    } else if lvl == 3u8 {
+        0.0027f32
+    } else {
+        0.00081f32
+    }
+}
+
+/// Exact vanilla MC 26.4 per-tick destroy progress:
+/// `speed / hardness / (can_harvest ? 30.0 : 100.0)` with Efficiency (`+(lvl*lvl + 1)`),
+/// Haste (`*(1 + 0.2*lvl)`), Mining Fatigue, underwater (no Aqua Affinity `/5`), and airborne (`/5`).
+/// Returns `0.0` for unbreakable blocks (`hardness < 0`) and `1.0` for instabreak (`hardness == 0`).
+pub fn destroy_progress_per_tick(
+    meta: BlockMeta,
+    tool: ToolSpec,
+    haste_lvl: u8,
+    mining_fatigue_lvl: u8,
+    env: MiningEnv,
+) -> f32 {
+    if meta.hardness < 0.0f32 {
+        return 0.0f32
+    }
+    if meta.hardness == 0.0f32 {
+        return 1.0f32
+    }
+    let speed = base_destroy_speed(meta, tool)
+    if tool.efficiency_lvl > 0u8 && speed > 1.0f32 {
+        let el = tool.efficiency_lvl.to_f32()
+        speed += el * el + 1.0f32
+    }
+    if haste_lvl > 0u8 {
+        speed *= 1.0f32 + haste_lvl.to_f32() * 0.2f32
+    }
+    if mining_fatigue_lvl > 0u8 {
+        speed *= mining_fatigue_factor(mining_fatigue_lvl)
+    }
+    if env.in_water_no_aqua {
+        speed /= 5.0f32
+    }
+    if env.not_on_ground {
+        speed /= 5.0f32
+    }
+    let divisor = if can_harvest_drops(meta, tool.kind, tool.tier) {
+        30.0f32
+    } else {
+        100.0f32
+    }
+    speed / meta.hardness / divisor
+}
+
+/// Exact number of ticks required to break a block.
+/// Returns `.None` for unbreakable blocks (`hardness < 0`), `.Some(0)` for instabreak (`hardness == 0`).
+pub fn break_ticks_required(
+    meta: BlockMeta,
+    tool: ToolSpec,
+    haste_lvl: u8,
+    mining_fatigue_lvl: u8,
+    env: MiningEnv,
+) -> Option<u32> {
+    if meta.hardness < 0.0f32 {
+        return .None
+    }
+    if meta.hardness == 0.0f32 {
+        return .Some(0u32)
+    }
+    let progress = destroy_progress_per_tick(meta, tool, haste_lvl, mining_fatigue_lvl, env)
+    if progress <= 0.0f32 {
+        return .None
+    }
+    if progress >= 1.0f32 {
+        return .Some(0u32)
+    }
+    let raw = 1.0 / progress.to_f64() - 1.0e-6
+    let ticks = xb_math.ceil_f64(raw)
+    if ticks <= 0 { .Some(0u32) } else { .Some(ticks.to_u32()) }
+}

@@ -1,0 +1,1572 @@
+/// Enderman and shulker live behaviour: teleport landing search, stare/freeze
+/// handling, hurt reactions, water/rain damage, bright-day teleport, carried
+/// block goals, metadata, and shulker attachment teleport.
+namespace xb_server
+
+/// Transient per-enderman AI state (not saved to world NBT, kept across hot restart).
+@derive(Copy, Show)
+pub struct EndermanState {
+    pub teleport_time: i32,
+    pub pending_target: u32,
+    pub aggro_time: i32,
+    pub tick_count: i32,
+    pub target_change_tick: i32,
+    pub last_target: u32,
+    pub just_set_target: bool,
+    pub creepy: bool,
+    pub stared_at: bool,
+    pub frozen: bool,
+}
+
+pub fn EndermanState.new() -> EndermanState {
+    EndermanState {
+        teleport_time: 0,
+        pending_target: 0u32,
+        aggro_time: 0,
+        tick_count: 0,
+        target_change_tick: 0,
+        last_target: 0u32,
+        just_set_target: false,
+        creepy: false,
+        stared_at: false,
+        frozen: false,
+    }
+}
+
+/// Per-shulker attachment state (metadata 16/17).
+@derive(Copy, Show)
+pub struct ShulkerState {
+    pub attach_face: u8,
+    pub peek: u8,
+}
+
+pub fn ShulkerState.new() -> ShulkerState {
+    ShulkerState { attach_face: 0u8, peek: 0u8 }
+}
+
+priv const ER_TELEPORT_AVOID_TAG: str = "minecraft:enderman_does_not_teleport_to"
+priv const ER_TELEPORT_TARGET_TAG: str = "minecraft:entities_can_teleport_to"
+priv const ER_HOLDABLE_TAG: str = "minecraft:enderman_holdable"
+priv const SH_TELEPORT_AVOID_TAG: str = "minecraft:shulker_does_not_teleport_to"
+
+// ---------------------------------------------------------------------------
+// Small shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn er_is_enderman(srv: ServerState, ueid: u32) -> bool {
+    match srv.stage8.mobs.kind_of(ueid) {
+        .Some(k) => k == xb_mobs.MobKind.Enderman,
+        .None => false,
+    }
+}
+
+pub fn enderman_is_kind(srv: ServerState, ueid: u32) -> bool {
+    er_is_enderman(srv, ueid)
+}
+
+/// `WorldMap` holding dimension `dim` in the current active-dimension layout.
+priv fn er_world(srv: ServerState, dim: u8) -> view xb_world_core.WorldMap {
+    if dim == srv.active_dim {
+        return srv.world
+    }
+    let slot = if dim == 0u8 { srv.active_dim } else { dim }
+    if slot == 1u8 {
+        srv.stage10.nether_world
+    } else {
+        srv.stage10.end_world
+    }
+}
+
+priv fn er_clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn er_clamp_border(v: f64, lo: f64, hi: f64) -> f64 {
+    let max_edge = hi - 9.999999747378752e-6f64
+    if !(v >= lo) {
+        lo
+    } else if v > max_edge {
+        max_edge
+    } else {
+        v
+    }
+}
+
+priv fn er_state_block_name(srv: ServerState, st: u32) -> str {
+    if st != 0u32 {
+        if srv.block_registry is .Some(reg) {
+            if reg.state_by_id(st) is .Some(sr) {
+                if reg.block_by_id(sr.block_id) is .Some(br) {
+                    return br.name.clone()
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn er_state_block_id(srv: ServerState, st: u32) -> u32 {
+    if st != 0u32 {
+        if srv.block_registry is .Some(reg) {
+            if reg.state_by_id(st) is .Some(sr) {
+                return sr.block_id
+            }
+        }
+    }
+    0u32
+}
+
+priv fn er_state_is_air(srv: ServerState, st: u32) -> bool {
+    if st == 0u32 {
+        return true
+    }
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(st) is .Some(sr) {
+            return sr.is_air
+        }
+    }
+    srv.stage6.blocks.meta(st).is_air
+}
+
+priv fn er_state_blocks_motion(srv: ServerState, st: u32) -> bool {
+    if st == 0u32 {
+        return false
+    }
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(st) is .Some(sr) {
+            return sr.blocks_motion
+        }
+    }
+    let m = srv.stage6.blocks.meta(st)
+    m.solid_support && !m.is_air && !m.liquid
+}
+
+priv fn er_state_is_water(srv: ServerState, st: u32) -> bool {
+    if st == 0u32 {
+        return false
+    }
+    er_state_block_name(srv, st) == "minecraft:water"
+}
+
+priv fn er_state_in_tag(srv: ServerState, st: u32, tag: str) -> bool {
+    if st == 0u32 {
+        return false
+    }
+    if srv.tags is .Some(tags) {
+        if srv.block_registry is .Some(reg) {
+            if reg.state_by_id(st) is .Some(sr) {
+                if tags.tag_contains("minecraft:block", tag, sr.block_id) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if tag == ER_TELEPORT_TARGET_TAG {
+        return er_state_blocks_motion(srv, st)
+    }
+    if tag == ER_TELEPORT_AVOID_TAG || tag == SH_TELEPORT_AVOID_TAG {
+        let n = er_state_block_name(srv, st)
+        return n == "minecraft:bedrock" || n == "minecraft:lava"
+            || n == "minecraft:fire" || n == "minecraft:soul_fire"
+            || n == "minecraft:magma_block" || n == "minecraft:cactus"
+    }
+    if tag == ER_HOLDABLE_TAG {
+        let n = er_state_block_name(srv, st)
+        return n == "minecraft:dirt" || n == "minecraft:grass_block"
+            || n == "minecraft:sand" || n == "minecraft:red_sand"
+            || n == "minecraft:gravel" || n == "minecraft:clay"
+            || n == "minecraft:pumpkin" || n == "minecraft:carved_pumpkin"
+            || n == "minecraft:melon" || n == "minecraft:tnt" || n == "minecraft:cactus"
+    }
+    false
+}
+
+priv fn er_air_state(srv: ServerState) -> u32 {
+    if srv.block_registry is .Some(reg) {
+        if reg.default_state_id("minecraft:air") is .Some(sid) {
+            return sid
+        }
+    }
+    0u32
+}
+
+priv fn er_state_block_default(srv: ServerState, st: u32) -> u32 {
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(st) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(br) {
+                return br.default_state_id
+            }
+        }
+    }
+    st
+}
+
+// ---------------------------------------------------------------------------
+// Carried block NBT (vanilla `carriedBlockState`)
+// ---------------------------------------------------------------------------
+
+priv fn er_state_to_nbt(srv: ServerState, st: u32) -> xb_nbt.NbtCompound {
+    let comp = xb_nbt.NbtCompound.new()
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(st) is .Some(sr) {
+            if reg.block_by_id(sr.block_id) is .Some(br) {
+                comp.put_str("Name", br.name.clone())
+                if st != br.default_state_id {
+                    if reg.state_props(st) is .Some(props) {
+                        let pc = xb_nbt.NbtCompound.new()
+                        for i in 0..props.len() {
+                            pc.put_str(props[i].0.clone(), props[i].1.clone())
+                        }
+                        comp.put_compound("Properties", move pc)
+                    }
+                }
+            }
+        }
+    }
+    comp
+}
+
+priv fn er_decode_state_nbt(srv: ServerState, tag: view xb_nbt.NbtTag) -> u32 {
+    match tag {
+        .String(s) => {
+            if srv.block_registry is .Some(reg) {
+                if reg.default_state_id(s.clone()) is .Some(sid) {
+                    return sid
+                }
+            }
+            0u32
+        },
+        .Compound(c) => {
+            let .Some(name_v) = c.get_str("Name") else { return 0u32 }
+            let name = name_v.clone()
+            let props: Map<str, str> = Map.new()
+            if c.get_compound("Properties") is .Some(pc) {
+                let ks = pc.keys_view()
+                for i in 0..ks.len() {
+                    if pc.get_str(ks[i]) is .Some(v) {
+                        props.insert(ks[i].clone(), v.clone())
+                    }
+                }
+            }
+            if srv.block_registry is .Some(reg) {
+                if reg.state_from_name_and_props(name, props) is .Some(sid) {
+                    return sid
+                }
+            }
+            0u32
+        },
+        _ => 0u32,
+    }
+}
+
+pub fn enderman_carried_state(srv: ServerState, ueid: u32) -> u32 {
+    if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(c) {
+        if c.get_view("carriedBlockState") is .Some(tag) {
+            return er_decode_state_nbt(srv, tag)
+        }
+    }
+    0u32
+}
+
+priv fn er_set_carried(mut srv: ServerState, ueid: u32, st: u32) {
+    let c = match srv.stage8.mob_nbt_extra.remove(ueid) {
+        .Some(old) => old,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let _ = c.remove("carriedBlockState")
+    if st != 0u32 {
+        let nc = er_state_to_nbt(srv, st)
+        c.put_compound("carriedBlockState", move nc)
+    }
+    if !c.is_empty() {
+        srv.stage8.mob_nbt_extra.insert(ueid, move c)
+    }
+}
+
+pub fn enderman_metadata(srv: ServerState, eid: u32) -> (u32, bool, bool) {
+    let carried = enderman_carried_state(srv, eid)
+    let creepy = false
+    let stared = false
+    if srv.stage8.enderman_state.lookup(eid) is .Some(st) {
+        creepy = st.creepy
+        stared = st.stared_at
+    }
+    (carried, creepy, stared)
+}
+
+pub fn shulker_metadata(srv: ServerState, eid: u32) -> (u8, u8) {
+    if srv.stage8.shulker_state.lookup(eid) is .Some(st) {
+        return (st.attach_face, st.peek)
+    }
+    (0u8, 0u8)
+}
+
+// ---------------------------------------------------------------------------
+// Metadata packets
+// ---------------------------------------------------------------------------
+
+priv fn er_send_enderman_meta(
+    mut srv: ServerState,
+    ueid: u32,
+    carried: u32,
+    creepy: bool,
+    stared: bool,
+) needs { xb_net.NetTransport } {
+    let b = xb_proto.EntityDataBuilder.new()
+    b.w.write_u8(16u8)
+    b.w.write_varint(15i32)
+    b.w.write_varint(carried.cast_signed())
+    b.push_bool(17u8, creepy)
+    b.push_bool(18u8, stared)
+    let meta = b.finish(ueid.cast_signed())
+    srv.writer.clear()
+    meta.encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, ueid.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_DATA)
+}
+
+priv fn er_send_shulker_meta(mut srv: ServerState, ueid: u32, face: u8, peek: u8) needs { xb_net.NetTransport } {
+    let b = xb_proto.EntityDataBuilder.new()
+    b.w.write_u8(16u8)
+    b.w.write_varint(12i32)
+    b.w.write_varint(face.to_i32())
+    b.push_byte(17u8, peek)
+    b.push_byte(18u8, 0u8)
+    let meta = b.finish(ueid.cast_signed())
+    srv.writer.clear()
+    meta.encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, ueid.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_DATA)
+}
+
+priv fn er_entity_event(mut srv: ServerState, ueid: u32, event_id: i8) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.EntityEvent { entity_id: ueid.cast_signed(), event_id }.encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, ueid.cast_signed(), xb_proto.PLAY_CB_ENTITY_EVENT)
+}
+
+priv fn er_level_event_dim(
+    mut srv: ServerState,
+    dim: u8,
+    pos: xb_math.BlockPos,
+    event_type: i32,
+    data: i32,
+) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    srv.writer.clear()
+    xb_proto.LevelEvent {
+        event_type,
+        pos,
+        data,
+        global: false,
+    }.encode(mut srv.writer)
+    s8_broadcast_to_viewers_dim(mut srv, dim, pos.x.to_f64(), pos.z.to_f64(), xb_proto.PLAY_CB_LEVEL_EVENT)
+}
+
+priv fn er_sound_dim(
+    mut srv: ServerState,
+    dim: u8,
+    sound_id: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) needs { xb_net.NetTransport } {
+    let prev = srv.stage8.pending_dim
+    srv.stage8.pending_dim = dim
+    broadcast_sound(mut srv, sound_id, xb_proto.SOUND_SRC_HOSTILE, x, y, z, 1.0f32, 1.0f32, .None)
+    srv.stage8.pending_dim = prev
+}
+
+// ---------------------------------------------------------------------------
+// Player stare detection
+// ---------------------------------------------------------------------------
+
+priv fn er_normalized(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let d = (x * x + y * y + z * z).sqrt()
+    if d < 9.999999747378752e-6f64 {
+        (0.0, 0.0, 0.0)
+    } else {
+        (x / d, y / d, z / d)
+    }
+}
+
+/// `Entity.getViewVector(1.0F)` from yaw/pitch in degrees.
+priv fn er_view_vector(yaw: f32, pitch: f32) -> (f64, f64, f64) {
+    let rx = pitch * xb_math.DEG_TO_RAD
+    let ry = -yaw * xb_math.DEG_TO_RAD
+    let x_cos = xb_math.cos_f32(rx).to_f64()
+    let x_sin = xb_math.sin_f32(rx).to_f64()
+    let y_cos = xb_math.cos_f32(ry).to_f64()
+    let y_sin = xb_math.sin_f32(ry).to_f64()
+    (y_sin * x_cos, -x_sin, y_cos * x_cos)
+}
+
+priv fn er_stack_is_gaze_disguise(srv: ServerState, stack: xb_menu.ItemStack) -> bool {
+    if xb_menu.is_empty(stack) {
+        return false
+    }
+    if item_name_by_id(srv, stack.item_id) == "minecraft:carved_pumpkin" {
+        return true
+    }
+    if srv.tags is .Some(tags) {
+        return tags.tag_contains("minecraft:item", "minecraft:gaze_disguise_equipment", stack.item_id)
+    }
+    false
+}
+
+priv fn er_player_eye_y(py: f64, sneaking: bool) -> f64 {
+    let offset = if sneaking { 1.27f64 } else { 1.62f64 }
+    py + offset
+}
+
+/// `Enderman.isBeingStaredBy(player)` for one connected session.
+priv fn er_player_stares(
+    srv: ServerState,
+    dim: u8,
+    ex: f64,
+    ey: f64,
+    ez: f64,
+    gaze_y: f64,
+    conn_raw: u64,
+) -> bool {
+    let px: f64 = 0.0
+    let py: f64 = 0.0
+    let pz: f64 = 0.0
+    let eye_y: f64 = 0.0
+    let yaw: f32 = 0.0f32
+    let pitch: f32 = 0.0f32
+    let disguised = false
+    let valid = false
+    if srv.sessions.get_view(conn_raw) is .Some(p) {
+        if !p.vitals.dead {
+            valid = true
+            px = p.x
+            py = p.y
+            pz = p.z
+            eye_y = er_player_eye_y(py, p.sneaking)
+            yaw = p.yaw
+            pitch = p.pitch
+            let head_idx = xb_menu.SLOT_ARMOR_START
+            if head_idx < p.inventory.slots.len() {
+                let head = p.inventory.slots[head_idx]
+                if er_stack_is_gaze_disguise(srv, head) {
+                    disguised = true
+                }
+            }
+        }
+    }
+    if !valid || disguised {
+        return false
+    }
+    let dx = ex - px
+    let dy = gaze_y - eye_y
+    let dz = ez - pz
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+    let dir = er_normalized(dx, dy, dz)
+    let look = er_view_vector(yaw, pitch)
+    let dot = look.0 * dir.0 + look.1 * dir.1 + look.2 * dir.2
+    if !(dot > 1.0f64 - 0.025f64 / dist) {
+        return false
+    }
+    if dx * dx + dy * dy + dz * dz > 16384.0f64 {
+        return false
+    }
+    let world = er_world(srv, dim)
+    xb_ai.has_line_of_sight(world, srv.stage8.node_table, px, eye_y, pz, ex, gaze_y, ez)
+}
+
+priv fn er_valid_player_session(srv: ServerState, target_id: u32, dim: u8) -> Option<u64> {
+    if target_id == 0u32 {
+        return .None
+    }
+    let .Some(cid) = find_conn_by_entity_id(srv, target_id.cast_signed()) else { return .None }
+    if srv.sessions.get_view(cid) is .Some(p) {
+        if p.vitals.dead || p.vitals.gamemode.is_invulnerable() {
+            return .None
+        }
+    } else {
+        return .None
+    }
+    if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+        return .None
+    }
+    .Some(cid)
+}
+
+/// `(conn, x, y, z, eye_y)` of a live player target in the enderman's dimension.
+priv fn er_target_player(
+    srv: ServerState,
+    target_id: u32,
+    dim: u8,
+) -> Option<(u64, f64, f64, f64, f64)> {
+    let .Some(cid) = er_valid_player_session(srv, target_id, dim) else { return .None }
+    if srv.sessions.get_view(cid) is .Some(p) {
+        return .Some((cid, p.x, p.y, p.z, er_player_eye_y(p.y, p.sneaking)))
+    }
+    .None
+}
+
+priv fn er_find_staring_player(
+    srv: ServerState,
+    ueid: u32,
+    dim: u8,
+    ex: f64,
+    ey: f64,
+    ez: f64,
+    gaze_y: f64,
+    range: f64,
+) -> Option<u32> {
+    let best_d2 = range * range
+    let best: Option<u32> = .None
+    let pids = srv.play_conns.items_view()
+    for pi in 0..pids.len() {
+        let cid = pids[pi]
+        let ok = false
+        let peid: u32 = 0u32
+        let cd2: f64 = 0.0
+        if srv.sessions.get_view(cid) is .Some(p) {
+            if !p.vitals.dead && !p.vitals.gamemode.is_invulnerable() {
+                if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) == dim {
+                    if srv.stage8.rider_vehicle.lookup(p.entity_id) is .Some(vid) {
+                        if vid == ueid {
+                            continue
+                        }
+                    }
+                    let dx = p.x - ex
+                    let dy = p.y - ey
+                    let dz = p.z - ez
+                    cd2 = dx * dx + dy * dy + dz * dz
+                    if cd2 <= best_d2 {
+                        ok = true
+                        peid = p.entity_id.cast_unsigned()
+                    }
+                }
+            }
+        }
+        if !ok {
+            continue
+        }
+        if er_player_stares(srv, dim, ex, ey, ez, gaze_y, cid) {
+            best_d2 = cd2
+            best = .Some(peid)
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Enderman teleport
+// ---------------------------------------------------------------------------
+
+/// `Enderman.isBeingStaredBy(player)` for an arbitrary entity id (probe helper).
+pub fn enderman_is_being_stared_by(srv: ServerState, ueid: u32, player_conn_raw: u64) -> bool {
+    let .Some(pos) = srv.stage8.mobs.pos_of(ueid) else { return false }
+    let dim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+    er_player_stares(srv, dim, pos.0, pos.1, pos.2, pos.1 + xb_mobs.mob_eye_height(.Enderman), player_conn_raw)
+}
+
+/// The downward teleport landing search (`LivingEntity.randomTeleport`):
+/// clamps X/Z into the border, finds the first `#entities_can_teleport_to`
+/// block below, then requires no avoidance tag, no collision, no fluid, and the
+/// enderman's block below not water.
+priv fn er_random_teleport_landing(
+    srv: ServerState,
+    dim: u8,
+    xx: f64,
+    yy: f64,
+    zz: f64,
+) -> Option<(f64, f64, f64)> {
+    let spec = xb_mobs.mob_spec(.Enderman)
+    let w = spec.width
+    let h = spec.height
+    let wb = srv.stage7.world_border
+    let half = xb_rules.WorldBorder.current_size(wb, srv.tick) * 0.5
+    let lim = 29999984.0f64
+    let min_x = std.f64.max(wb.center_x - half, -lim)
+    let max_x = std.f64.min(wb.center_x + half, lim)
+    let min_z = std.f64.max(wb.center_z - half, -lim)
+    let max_z = std.f64.min(wb.center_z + half, lim)
+    let cx = er_clamp_border(xx, min_x, max_x)
+    let cz = er_clamp_border(zz, min_z, max_z)
+    let y = yy
+    let bx = xb_math.floor_f64(cx)
+    let by = xb_math.floor_f64(y)
+    let bz = xb_math.floor_f64(cz)
+    let chunk = xb_math.BlockPos.new(bx, by, bz).chunk_pos()
+    if !dim_has_chunk(srv, dim, chunk) {
+        return .None
+    }
+    let min_y = ns_min_y(dim)
+    let landed = false
+    let landing = xb_math.BlockPos.new(bx, by, bz)
+    while by > min_y {
+        by -= 1
+        let pos = xb_math.BlockPos.new(bx, by, bz)
+        let st = dim_get_block(srv, dim, pos)
+        if er_state_in_tag(srv, st, ER_TELEPORT_TARGET_TAG) {
+            landing = pos
+            landed = true
+            break
+        }
+        y -= 1.0f64
+    }
+    if !landed {
+        return .None
+    }
+    let landing_state = dim_get_block(srv, dim, landing)
+    if er_state_in_tag(srv, landing_state, ER_TELEPORT_AVOID_TAG) {
+        return .None
+    }
+    if xb_mobs.mob_box_collides(er_world(srv, dim), srv.stage8.node_table, cx, y, cz, w, h) {
+        return .None
+    }
+    if xb_mobs.mob_box_in_liquid(er_world(srv, dim), srv.stage8.node_table, cx, y, cz, w, h) {
+        return .None
+    }
+    // No cell of the target box may sit in the avoidance tag.
+    let half_w = w * 0.5f64
+    let x0 = xb_math.floor_f64(cx - half_w)
+    let x1 = xb_math.floor_f64(cx + half_w)
+    let y0 = xb_math.floor_f64(y)
+    let y1 = xb_math.floor_f64(y + h)
+    let z0 = xb_math.floor_f64(cz - half_w)
+    let z1 = xb_math.floor_f64(cz + half_w)
+    let ix = x0
+    while ix <= x1 {
+        let iy = y0
+        while iy <= y1 {
+            let iz = z0
+            while iz <= z1 {
+                let st = dim_get_block(srv, dim, xb_math.BlockPos.new(ix, iy, iz))
+                if er_state_in_tag(srv, st, ER_TELEPORT_AVOID_TAG) {
+                    return .None
+                }
+                iz += 1
+            }
+            iy += 1
+        }
+        ix += 1
+    }
+    // `Enderman.canRandomlyTeleportTo`: the block below the landing is not water.
+    let below = xb_math.BlockPos.new(xb_math.floor_f64(cx), xb_math.floor_f64(y) - 1, xb_math.floor_f64(cz))
+    if er_state_is_water(srv, dim_get_block(srv, dim, below)) {
+        return .None
+    }
+    .Some((cx, y, cz))
+}
+
+priv fn er_pack_diff(old: xb_math.BlockPos, new_pos: xb_math.BlockPos, radius: i32) -> i32 {
+    let r = er_clamp_i32(radius, 0i32, 127i32)
+    let dx = er_clamp_i32(new_pos.x - old.x, -127i32, 127i32)
+    let dy = er_clamp_i32(new_pos.y - old.y, -127i32, 127i32)
+    let dz = er_clamp_i32(new_pos.z - old.z, -127i32, 127i32)
+    let a = (dx + r) & 0xFF
+    let b = (dy + r) & 0xFF
+    let c = (dz + r) & 0xFF
+    (a << 16) | (b << 8) | c
+}
+
+priv fn er_move_to(mut srv: ServerState, ueid: u32, x: f64, y: f64, z: f64) needs { xb_net.NetTransport } {
+    let yaw: f32 = 0.0f32
+    let pitch: f32 = 0.0f32
+    if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        let n = srv.stage8.mobs.hot.len()
+        if row < n {
+            {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.x[row] = x
+                v.y[row] = y
+                v.z[row] = z
+                v.vx[row] = 0.0
+                v.vy[row] = 0.0
+                v.vz[row] = 0.0
+                v.on_ground[row] = false
+                yaw = v.yaw[row]
+                pitch = v.pitch[row]
+            }
+        }
+    }
+    let _ = srv.stage8.mobs.paths.remove(ueid)
+    let _ = srv.stage8.mobs.move_intents.remove(ueid)
+    let _ = srv.stage8.mobs.fall_distance.remove(ueid)
+    srv.stage8.last_sent_pos.insert(ueid, (x, y, z))
+    s8_broadcast_mob_move_sync(mut srv, ueid, x, y, z, yaw, pitch, false)
+}
+
+/// `Enderman.teleport(x, y, z)` (`random_teleport` + sound/event/particles).
+pub fn enderman_teleport_to(mut srv: ServerState, ueid: u32, xx: f64, yy: f64, zz: f64) -> bool needs { xb_net.NetTransport } {
+    if srv.stage8.mobs.rider_of.contains(ueid) {
+        return false
+    }
+    let .Some(old) = srv.stage8.mobs.pos_of(ueid) else { return false }
+    let dim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+    let landing = er_random_teleport_landing(srv, dim, xx, yy, zz)
+    let .Some(dest) = landing else { return false }
+    er_move_to(mut srv, ueid, dest.0, dest.1, dest.2)
+    // `if (showParticles) level.broadcastEntityEvent(this, (byte)46)`.
+    er_entity_event(mut srv, ueid, 46i8)
+    let silent = false
+    if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(c) {
+        silent = c.get_bool("Silent") ?? false
+    }
+    if !silent {
+        let old_block = xb_math.BlockPos.new(
+            xb_math.floor_f64(old.0),
+            xb_math.floor_f64(old.1),
+            xb_math.floor_f64(old.2),
+        )
+        let new_block = xb_math.BlockPos.new(
+            xb_math.floor_f64(dest.0),
+            xb_math.floor_f64(dest.1),
+            xb_math.floor_f64(dest.2),
+        )
+        let packed = er_pack_diff(old_block, new_block, 127i32)
+        er_level_event_dim(mut srv, dim, old_block, 2018i32, packed)
+        er_sound_dim(mut srv, dim, "minecraft:entity.enderman.teleport", old.0, old.1, old.2)
+        er_sound_dim(mut srv, dim, "minecraft:entity.enderman.teleport", dest.0, dest.1, dest.2)
+    }
+    true
+}
+
+/// `Enderman.teleport()`: random destination `±32 × 64 × ±32` around the feet.
+pub fn enderman_teleport_random(mut srv: ServerState, ueid: u32) -> bool needs { xb_net.NetTransport } {
+    let .Some(feet) = srv.stage8.mobs.pos_of(ueid) else { return false }
+    let jx = (srv.stage8.rng.next_double() - 0.5f64) * 64.0f64
+    let jy = (srv.stage8.rng.next_int_bounded(64) - 32i32).to_f64()
+    let jz = (srv.stage8.rng.next_double() - 0.5f64) * 64.0f64
+    enderman_teleport_to(mut srv, ueid, feet.0 + jx, feet.1 + jy, feet.2 + jz)
+}
+
+/// `Enderman.repeatedlyTryToTeleport`: up to 64 random teleport attempts.
+pub fn enderman_repeatedly_try_to_teleport(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
+    if srv.stage8.mobs.rider_of.contains(ueid) {
+        return
+    }
+    for _ in 0..64 {
+        if enderman_teleport_random(mut srv, ueid) {
+            return
+        }
+    }
+}
+
+/// `Enderman.teleportTowards(entity)`: 16 blocks from the enderman away from
+/// the target's eyes, with the reference x/z/y jitter. Draw order matches.
+pub fn enderman_teleport_towards(
+    mut srv: ServerState,
+    ueid: u32,
+    target_x: f64,
+    target_y: f64,
+    target_z: f64,
+    target_eye_y: f64,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(feet) = srv.stage8.mobs.pos_of(ueid) else { return false }
+    let height = xb_mobs.mob_spec(.Enderman).height
+    let dx = feet.0 - target_x
+    let dy = feet.1 + height * 0.5f64 - target_eye_y
+    let dz = feet.2 - target_z
+    let dir = er_normalized(dx, dy, dz)
+    let jx = (srv.stage8.rng.next_double() - 0.5f64) * 8.0f64
+    let jy = (srv.stage8.rng.next_int_bounded(16) - 8i32).to_f64()
+    let jz = (srv.stage8.rng.next_double() - 0.5f64) * 8.0f64
+    let nx = feet.0 + jx - dir.0 * 16.0f64
+    let ny = feet.1 + jy - dir.1 * 16.0f64
+    let nz = feet.2 + jz - dir.2 * 16.0f64
+    enderman_teleport_to(mut srv, ueid, nx, ny, nz)
+}
+
+// ---------------------------------------------------------------------------
+// Enderman hurt hooks
+// ---------------------------------------------------------------------------
+
+pub fn enderman_is_projectile_kind(kind: xb_combat.DamageKind) -> bool {
+    kind == .Arrow || kind == .Trident
+}
+
+/// `Enderman.hurtServer` projectile arm: the hit is cancelled and the enderman
+/// retries random teleports.
+pub fn enderman_on_projectile_hit(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
+    if !er_is_enderman(srv, ueid) {
+        return
+    }
+    enderman_repeatedly_try_to_teleport(mut srv, ueid)
+}
+
+/// `Enderman.hurtServer` tail after a landed non-projectile hit: when the
+/// causing entity is not living, 90% of hits randomly teleport.
+pub fn enderman_after_hurt(mut srv: ServerState, ueid: u32, has_living_causer: bool) needs { xb_net.NetTransport } {
+    if !er_is_enderman(srv, ueid) || has_living_causer {
+        return
+    }
+    if !srv.stage8.mobs.contains(ueid) {
+        return
+    }
+    let roll = xb_mobs.mob_roll(ueid, srv.tick ^ 0x9E3779B97F4A7C15u64, 10u64)
+    if roll != 0u64 {
+        let _ = enderman_teleport_random(mut srv, ueid)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enderman carried block goals
+// ---------------------------------------------------------------------------
+
+/// Clear-line check from the enderman's block centre to the target block centre,
+/// allowing only the target cell (outline clip approximation).
+priv fn er_line_reaches_block(srv: ServerState, dim: u8, from_x: f64, from_y: f64, from_z: f64, target: xb_math.BlockPos) -> bool {
+    let tx = target.x.to_f64() + 0.5f64
+    let ty = target.y.to_f64() + 0.5f64
+    let tz = target.z.to_f64() + 0.5f64
+    let dx = tx - from_x
+    let dy = ty - from_y
+    let dz = tz - from_z
+    let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+    if dist <= 1.0e-6f64 {
+        return true
+    }
+    let steps = xb_math.floor_f64(dist * 8.0f64).to_u64()
+    if steps > 1u64 {
+        for i in 1u64..steps {
+            let t = i.to_f64() / steps.to_f64()
+            let px = xb_math.floor_f64(from_x + dx * t)
+            let py = xb_math.floor_f64(from_y + dy * t)
+            let pz = xb_math.floor_f64(from_z + dz * t)
+            let p = xb_math.BlockPos.new(px, py, pz)
+            if p.x == target.x && p.y == target.y && p.z == target.z {
+                break
+            }
+            if srv.stage8.node_table.is_occluding(dim_get_block(srv, dim, p)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn er_cell_has_no_living_entity(srv: ServerState, dim: u8, ueid: u32, pos: xb_math.BlockPos) -> bool {
+    let min_x = pos.x.to_f64()
+    let min_y = pos.y.to_f64()
+    let min_z = pos.z.to_f64()
+    let max_x = min_x + 1.0f64
+    let max_y = min_y + 1.0f64
+    let max_z = min_z + 1.0f64
+    let pids = srv.play_conns.items_view()
+    for pi in 0..pids.len() {
+        let cid = pids[pi]
+        if srv.sessions.get_view(cid) is .Some(p) {
+            if p.vitals.dead {
+                continue
+            }
+            if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim {
+                continue
+            }
+            let half = 0.3f64
+            let ph = if p.sneaking { 1.5f64 } else { 1.8f64 }
+            if p.x + half > min_x && p.x - half < max_x
+                && p.y + ph > min_y && p.y < max_y
+                && p.z + half > min_z && p.z - half < max_z
+            {
+                return false
+            }
+        }
+    }
+    let n = srv.stage8.mobs.hot.len()
+    let v = srv.stage8.mobs.hot.view_of()
+    for i in 0..n {
+        if !v.alive[i] {
+            continue
+        }
+        let oeid = v.entity_id[i]
+        if oeid == ueid {
+            continue
+        }
+        if (srv.stage8.entity_dims.lookup(oeid.cast_signed()) ?? 0u8) != dim {
+            continue
+        }
+        let .Some(ok) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
+        let ospec = xb_mobs.mob_spec(ok)
+        let half = ospec.width * 0.5f64
+        let ox = v.x[i]
+        let oy = v.y[i]
+        let oz = v.z[i]
+        if ox + half > min_x && ox - half < max_x
+            && oy + ospec.height > min_y && oy < max_y
+            && oz + half > min_z && oz - half < max_z
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn er_set_block_world(
+    mut srv: ServerState,
+    dim: u8,
+    pos: xb_math.BlockPos,
+    state: u32,
+) -> bool needs { xb_net.NetTransport } {
+    if dim == srv.active_dim {
+        return set_block_and_propagate(mut srv, pos, state)
+    }
+    smp_set_block_dim(mut srv, dim, pos, state)
+}
+
+priv fn er_take_leave_goals(mut srv: ServerState, ueid: u32, dim: u8, row: u64) needs { xb_net.NetTransport } {
+    let n = srv.stage8.mobs.hot.len()
+    if row >= n {
+        return
+    }
+    let mx: f64 = 0.0
+    let my: f64 = 0.0
+    let mz: f64 = 0.0
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        if !v.alive[row] {
+            return
+        }
+        mx = v.x[row]
+        my = v.y[row]
+        mz = v.z[row]
+    }
+    let carried = enderman_carried_state(srv, ueid)
+    if !srv.stage7.gamerules.mob_griefing {
+        return
+    }
+    if carried != 0u32 {
+        // EndermanLeaveBlockGoal: 1 in reducedTickDelay(2000) = 1/1000.
+        if xb_mobs.mob_roll(ueid, srv.tick ^ 0x71000001u64, 1000u64) != 0u64 {
+            return
+        }
+        let r1 = srv.stage8.rng.next_double()
+        let r2 = srv.stage8.rng.next_double()
+        let r3 = srv.stage8.rng.next_double()
+        let xt = xb_math.floor_f64(mx - 1.0f64 + r1 * 2.0f64)
+        let yt = xb_math.floor_f64(my + r2 * 2.0f64)
+        let zt = xb_math.floor_f64(mz - 1.0f64 + r3 * 2.0f64)
+        let pos = xb_math.BlockPos.new(xt, yt, zt)
+        let target_st = dim_get_block(srv, dim, pos)
+        if !er_state_is_air(srv, target_st) {
+            return
+        }
+        let below_pos = xb_math.BlockPos.new(xt, yt - 1, zt)
+        let below_st = dim_get_block(srv, dim, below_pos)
+        if er_state_is_air(srv, below_st) {
+            return
+        }
+        if er_state_block_name(srv, below_st) == "minecraft:bedrock" {
+            return
+        }
+        let below_top = srv.stage8.node_table.top(below_st)
+        if !(below_top >= 1.0f32) {
+            return
+        }
+        if !xb_blocks.can_survive(er_world(srv, dim), srv.stage6.blocks, pos, carried) {
+            return
+        }
+        if !er_cell_has_no_living_entity(srv, dim, ueid, pos) {
+            return
+        }
+        let placed = xb_blocks.update_shape(
+            er_world(srv, dim),
+            srv.stage6.blocks,
+            pos,
+            carried,
+            xb_math.Direction.Down,
+            below_st,
+        )
+        if er_state_is_air(srv, placed) {
+            return
+        }
+        if er_set_block_world(mut srv, dim, pos, placed) {
+            er_set_carried(mut srv, ueid, 0u32)
+            let st = srv.stage8.enderman_state.lookup(ueid) ?? EndermanState.new()
+            er_send_enderman_meta(mut srv, ueid, 0u32, st.creepy, st.stared_at)
+        }
+        return
+    }
+    // EndermanTakeBlockGoal: 1 in reducedTickDelay(20) = 1/10.
+    if xb_mobs.mob_roll(ueid, srv.tick ^ 0x71000002u64, 10u64) != 0u64 {
+        return
+    }
+    let r1 = srv.stage8.rng.next_double()
+    let r2 = srv.stage8.rng.next_double()
+    let r3 = srv.stage8.rng.next_double()
+    let xt = xb_math.floor_f64(mx - 2.0f64 + r1 * 4.0f64)
+    let yt = xb_math.floor_f64(my + r2 * 3.0f64)
+    let zt = xb_math.floor_f64(mz - 2.0f64 + r3 * 4.0f64)
+    let pos = xb_math.BlockPos.new(xt, yt, zt)
+    let target_st = dim_get_block(srv, dim, pos)
+    if !er_state_in_tag(srv, target_st, ER_HOLDABLE_TAG) {
+        return
+    }
+    let bx = xb_math.floor_f64(mx)
+    let bz = xb_math.floor_f64(mz)
+    let from_x = bx.to_f64() + 0.5f64
+    let from_y = yt.to_f64() + 0.5f64
+    let from_z = bz.to_f64() + 0.5f64
+    if !er_line_reaches_block(srv, dim, from_x, from_y, from_z, pos) {
+        return
+    }
+    if er_set_block_world(mut srv, dim, pos, er_air_state(srv)) {
+        let carried_st = er_state_block_default(srv, target_st)
+        er_set_carried(mut srv, ueid, carried_st)
+        // `Enderman.setCarriedBlock` → `requiresCustomPersistence`.
+        {
+            let hot_len = srv.stage8.mobs.hot.len()
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            if row < hot_len && v.alive[row] {
+                v.persistent[row] = true
+            }
+        }
+        let st = srv.stage8.enderman_state.lookup(ueid) ?? EndermanState.new()
+        er_send_enderman_meta(mut srv, ueid, carried_st, st.creepy, st.stared_at)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enderman pre/post ticks
+// ---------------------------------------------------------------------------
+
+/// `(tickCount + id) % 2 != 0 && tickCount > 1` skips a goal that does not
+/// require every-tick updates.
+priv fn er_look_goal_ticks(tick_count: i32, eid: i32) -> bool {
+    !(tick_count.wrapping_add(eid) % 2 != 0 && tick_count > 1)
+}
+
+pub fn enderman_tick_pre(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.mobs.is_empty() {
+        return
+    }
+    let ids = std.mem.replace(mut srv.stage8.smp_ids_buf, [])
+    ids.clear()
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        let n = srv.stage8.mobs.hot.len()
+        for i in 0..n {
+            if v.alive[i] && v.kind_id[i] == xb_mobs.MobKind.Enderman.to_id() {
+                ids.push(v.entity_id[i])
+            }
+        }
+    }
+    let frozen = std.mem.replace(mut srv.stage8.enderman_frozen_buf, [])
+    frozen.clear()
+    if !ids.is_empty() {
+        for i in 0..ids.len() {
+            er_pre_one(mut srv, ids[i], mut frozen)
+        }
+    }
+    ids.clear()
+    srv.stage8.smp_ids_buf = move ids
+    srv.stage8.enderman_frozen_buf = move frozen
+}
+
+priv fn er_pre_one(mut srv: ServerState, ueid: u32, mut frozen: Vec<i32>) needs { xb_net.NetTransport } {
+    let .Some(row) = srv.stage8.mobs.row_of(ueid) else { return }
+    let dim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+    let mx: f64 = 0.0
+    let my: f64 = 0.0
+    let mz: f64 = 0.0
+    let target = 0u32
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        if row >= srv.stage8.mobs.hot.len() || !v.alive[row] {
+            return
+        }
+        mx = v.x[row]
+        my = v.y[row]
+        mz = v.z[row]
+        target = v.target_entity_id[row]
+    }
+    let st = match srv.stage8.enderman_state.lookup(ueid) {
+        .Some(s) => s,
+        .None => EndermanState.new(),
+    }
+    st.tick_count += 1
+    st.just_set_target = false
+    if srv.stage7.entity_no_ai.contains(ueid.cast_signed()) {
+        srv.stage8.enderman_state.insert(ueid, st)
+        return
+    }
+    let eye_h = xb_mobs.mob_eye_height(.Enderman)
+    let gaze_y = my + eye_h
+    let look_ticks = er_look_goal_ticks(st.tick_count, ueid.cast_signed())
+    let spec = xb_mobs.mob_spec(.Enderman)
+
+    // EndermanLookForPlayerGoal pending target / acquisition (even selector steps).
+    if look_ticks {
+        if st.pending_target != 0u32 {
+            let qualifies = false
+            if er_valid_player_session(srv, st.pending_target, dim) is .Some(cid) {
+                if target == st.pending_target || er_player_stares(srv, dim, mx, my, mz, gaze_y, cid) {
+                    qualifies = true
+                }
+            }
+            if !qualifies {
+                st.pending_target = 0u32
+                st.aggro_time = 0
+                if st.stared_at {
+                    st.stared_at = false
+                    er_send_enderman_meta(mut srv, ueid, enderman_carried_state(srv, ueid), st.creepy, false)
+                }
+            } else {
+                st.aggro_time -= 1
+                if st.aggro_time <= 0 {
+                    let pid = st.pending_target
+                    st.pending_target = 0u32
+                    {
+                        let hot_len = srv.stage8.mobs.hot.len()
+                        let v2 = srv.stage8.mobs.hot.view_of_mut()
+                        if row < hot_len && v2.alive[row] {
+                            v2.target_entity_id[row] = pid
+                        }
+                    }
+                    target = pid
+                    st.just_set_target = true
+                    st.target_change_tick = st.tick_count
+                }
+            }
+        } else {
+            let has_player_target = false
+            if er_valid_player_session(srv, target, dim) is .Some(_) {
+                has_player_target = true
+            }
+            if !has_player_target {
+                if er_find_staring_player(
+                    srv, ueid, dim, mx, my, mz, gaze_y, spec.follow_range,
+                ) is .Some(pid) {
+                    st.pending_target = pid
+                    st.aggro_time = 3
+                    if !st.stared_at {
+                        st.stared_at = true
+                        er_send_enderman_meta(mut srv, ueid, enderman_carried_state(srv, ueid), st.creepy, true)
+                    }
+                }
+            }
+        }
+    }
+
+    // EndermanFreezeWhenLookedAt: a player target staring from within 16 blocks
+    // freezes movement and jumps.
+    if look_ticks {
+        let new_frozen = false
+        if target != 0u32 {
+            if er_valid_player_session(srv, target, dim) is .Some(cid) {
+                if er_target_player(srv, target, dim) is .Some(tp) {
+                    let ddx = tp.1 - mx
+                    let ddy = tp.2 - my
+                    let ddz = tp.3 - mz
+                    if ddx * ddx + ddy * ddy + ddz * ddz <= 256.0f64 {
+                        new_frozen = er_player_stares(srv, dim, mx, my, mz, gaze_y, cid)
+                    }
+                }
+            }
+        }
+        st.frozen = new_frozen
+    }
+    if st.frozen {
+        frozen.push(ueid.cast_signed())
+        let _ = srv.stage8.mobs.paths.remove(ueid)
+        let _ = srv.stage8.mobs.move_intents.remove(ueid)
+        let look_yaw: f32 = 0.0f32
+        let has_look = false
+        if target != 0u32 {
+            if er_target_player(srv, target, dim) is .Some(tp2) {
+                let ddx = tp2.1 - mx
+                let ddz = tp2.3 - mz
+                look_yaw = (xb_ai.atan2(ddz, ddx) * xb_ai.RAD_TO_DEG_F64 - 90.0f64).to_f32()
+                has_look = true
+            }
+        }
+        {
+            let hot_len = srv.stage8.mobs.hot.len()
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            if row < hot_len && v.alive[row] {
+                v.vx[row] = 0.0
+                v.vz[row] = 0.0
+                if has_look {
+                    v.yaw[row] = xb_ai.rotlerp(v.yaw[row], look_yaw, 30.0f32)
+                }
+            }
+        }
+    }
+
+    srv.stage8.enderman_state.insert(ueid, st)
+    er_take_leave_goals(mut srv, ueid, dim, row)
+}
+
+pub fn enderman_tick_post(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.mobs.is_empty() {
+        return
+    }
+    let ids = std.mem.replace(mut srv.stage8.smp_ids_buf, [])
+    ids.clear()
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        let n = srv.stage8.mobs.hot.len()
+        for i in 0..n {
+            if v.alive[i] && v.kind_id[i] == xb_mobs.MobKind.Enderman.to_id() {
+                ids.push(v.entity_id[i])
+            }
+        }
+    }
+    if !ids.is_empty() {
+        for i in 0..ids.len() {
+            er_post_one(mut srv, ids[i])
+        }
+    }
+    ids.clear()
+    srv.stage8.smp_ids_buf = move ids
+}
+
+priv fn er_can_see_sky(srv: ServerState, dim: u8, bx: i32, by: i32, bz: i32) -> bool {
+    let pos = xb_math.BlockPos.new(bx, by, bz)
+    let .Some(top) = ns_motion_top_y(srv, dim, pos.chunk_pos(), (bx & 15).to_u64(), (bz & 15).to_u64()) else {
+        return false
+    }
+    top <= by
+}
+
+priv fn er_post_one(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
+    let .Some(row) = srv.stage8.mobs.row_of(ueid) else { return }
+    let dim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+    let no_ai = srv.stage7.entity_no_ai.contains(ueid.cast_signed())
+    let spec = xb_mobs.mob_spec(.Enderman)
+    let eye_h = xb_mobs.mob_eye_height(.Enderman)
+
+    // 1. Water/rain sensitivity (`LivingEntity.aiStep`): hurt 1 drown when in
+    // water or rain; the hurt tail teleports 90% of the time.
+    if srv.stage8.mobs.pos_of(ueid) is .Some(pos0) {
+        let in_water = xb_mobs.mob_box_in_water(
+            er_world(srv, dim),
+            srv.stage8.node_table,
+            pos0.0,
+            pos0.1,
+            pos0.2,
+            spec.width,
+            spec.height,
+        )
+        let in_rain = false
+        if dim == 0u8 && srv.stage7.weather.raining {
+            in_rain = er_can_see_sky(
+                srv,
+                dim,
+                xb_math.floor_f64(pos0.0),
+                xb_math.floor_f64(pos0.1),
+                xb_math.floor_f64(pos0.2),
+            )
+        }
+        if in_water || in_rain {
+            let _ = smp_hurt_mob(mut srv, ueid, 1.0f32, .Generic)
+        }
+    }
+    if !srv.stage8.mobs.contains(ueid) {
+        return
+    }
+    let st = match srv.stage8.enderman_state.lookup(ueid) {
+        .Some(s) => s,
+        .None => EndermanState.new(),
+    }
+    let look_ticks = er_look_goal_ticks(st.tick_count, ueid.cast_signed())
+    let cleared_target = false
+
+    // 2. Bright-day teleport (`Enderman.customServerAiStep`).
+    if !no_ai && dim == 0u8 {
+        let dark = ns_sky_darken(srv)
+        if dark < 4 && (st.tick_count - st.target_change_tick) >= 600 {
+            if srv.stage8.mobs.pos_of(ueid) is .Some(pos1) {
+                let bx = xb_math.floor_f64(pos1.0)
+                let by = xb_math.floor_f64(pos1.1)
+                let bz = xb_math.floor_f64(pos1.2)
+                if er_can_see_sky(srv, dim, bx, by, bz) {
+                    let eye_pos = xb_math.BlockPos.new(bx, xb_math.floor_f64(pos1.1 + eye_h), bz)
+                    let raw = ns_raw_brightness(srv, dim, eye_pos, dark)
+                    let v = raw.to_f32() / 15.0f32
+                    let curved = v / (4.0f32 - 3.0f32 * v)
+                    let light = curved.to_f64()
+                    if light > 0.5f64 {
+                        let roll = srv.stage8.rng.next_double()
+                        if roll * 30.0f64 < (light - 0.4f64) * 2.0f64 {
+                            // `setTarget(null)` then random teleport.
+                            {
+                                let hot_len = srv.stage8.mobs.hot.len()
+                                let v2 = srv.stage8.mobs.hot.view_of_mut()
+                                if row < hot_len && v2.alive[row] {
+                                    v2.target_entity_id[row] = 0u32
+                                    v2.anger_ticks[row] = 0u16
+                                }
+                            }
+                            cleared_target = true
+                            let _ = enderman_teleport_random(mut srv, ueid)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !srv.stage8.mobs.contains(ueid) {
+        srv.stage8.enderman_state.insert(ueid, st)
+        return
+    }
+
+    // 3. EndermanLookForPlayerGoal.tick's teleport arms (even selector steps).
+    if !no_ai && look_ticks && !cleared_target && !st.just_set_target {
+        if srv.stage8.mobs.pos_of(ueid) is .Some(pos2) {
+            let target_now = 0u32
+            if srv.stage8.mobs.row_of(ueid) is .Some(r2) {
+                let n2 = srv.stage8.mobs.hot.len()
+                if r2 < n2 {
+                    let v = srv.stage8.mobs.hot.view_of()
+                    target_now = v.target_entity_id[r2]
+                }
+            }
+            if er_target_player(srv, target_now, dim) is .Some(tp) {
+                if !srv.stage8.mobs.rider_of.contains(ueid) {
+                    let dx = tp.1 - pos2.0
+                    let dy = tp.2 - pos2.1
+                    let dz = tp.3 - pos2.2
+                    let d2 = dx * dx + dy * dy + dz * dz
+                    let stared = er_player_stares(srv, dim, pos2.0, pos2.1, pos2.2, pos2.1 + eye_h, tp.0)
+                    if stared {
+                        if d2 < 16.0f64 {
+                            let _ = enderman_teleport_random(mut srv, ueid)
+                        }
+                        st.teleport_time = 0
+                    } else if d2 > 256.0f64 {
+                        let towards = st.teleport_time >= 15
+                        st.teleport_time += 1
+                        if towards {
+                            if enderman_teleport_towards(mut srv, ueid, tp.1, tp.2, tp.3, tp.4) {
+                                st.teleport_time = 0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    st.just_set_target = false
+
+    // 4. Metadata sync: DATA_CREEPY follows target presence; DATA_STARED_AT
+    // clears when the target is cleared.
+    let target_now = 0u32
+    if srv.stage8.mobs.row_of(ueid) is .Some(r3) {
+        let n3 = srv.stage8.mobs.hot.len()
+        if r3 < n3 {
+            let v = srv.stage8.mobs.hot.view_of()
+            target_now = v.target_entity_id[r3]
+        }
+    }
+    if target_now != st.last_target {
+        st.last_target = target_now
+        if target_now != 0u32 {
+            st.target_change_tick = st.tick_count
+        } else {
+            st.target_change_tick = 0
+        }
+        let send = false
+        let creepy_now = target_now != 0u32
+        if creepy_now != st.creepy {
+            st.creepy = creepy_now
+            send = true
+        }
+        if target_now == 0u32 && st.stared_at {
+            st.stared_at = false
+            send = true
+        }
+        if send && srv.stage8.mobs.contains(ueid) {
+            er_send_enderman_meta(
+                mut srv,
+                ueid,
+                enderman_carried_state(srv, ueid),
+                st.creepy,
+                st.stared_at,
+            )
+        }
+    }
+    if cleared_target {
+        st.target_change_tick = 0
+    }
+    if srv.stage8.mobs.contains(ueid) {
+        srv.stage8.enderman_state.insert(ueid, st)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shulker attachment / teleport
+// ---------------------------------------------------------------------------
+
+priv fn sh_step(face: u8) -> (i32, i32, i32) {
+    match face {
+        0u8 => (0, -1, 0),
+        1u8 => (0, 1, 0),
+        2u8 => (0, 0, -1),
+        3u8 => (0, 0, 1),
+        4u8 => (-1, 0, 0),
+        _ => (1, 0, 0),
+    }
+}
+
+priv fn sh_can_stay(srv: ServerState, dim: u8, pos: xb_math.BlockPos, face: u8) -> bool {
+    if !er_state_is_air(srv, dim_get_block(srv, dim, pos)) {
+        return false
+    }
+    let stp = sh_step(face)
+    let support = xb_math.BlockPos.new(pos.x + stp.0, pos.y + stp.1, pos.z + stp.2)
+    er_state_blocks_motion(srv, dim_get_block(srv, dim, support))
+}
+
+priv fn sh_find_surface(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> Option<u8> {
+    for dir in 0u8..6u8 {
+        if sh_can_stay(srv, dim, pos, dir) {
+            return .Some(dir)
+        }
+    }
+    .None
+}
+
+pub fn shulker_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.mobs.is_empty() {
+        return
+    }
+    let ids = std.mem.replace(mut srv.stage8.smp_ids_buf, [])
+    ids.clear()
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        let n = srv.stage8.mobs.hot.len()
+        for i in 0..n {
+            if v.alive[i] && v.kind_id[i] == xb_mobs.MobKind.Shulker.to_id() {
+                ids.push(v.entity_id[i])
+            }
+        }
+    }
+    if !ids.is_empty() {
+        for i in 0..ids.len() {
+            sh_one(mut srv, ids[i])
+        }
+    }
+    ids.clear()
+    srv.stage8.smp_ids_buf = move ids
+}
+
+/// Pins the shulker to the block grid, then re-attaches or teleports elsewhere.
+priv fn sh_one(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
+    let .Some(row) = srv.stage8.mobs.row_of(ueid) else { return }
+    let dim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
+    let no_ai = srv.stage7.entity_no_ai.contains(ueid.cast_signed())
+    let mx: f64 = 0.0
+    let my: f64 = 0.0
+    let mz: f64 = 0.0
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        if row >= srv.stage8.mobs.hot.len() || !v.alive[row] {
+            return
+        }
+        mx = v.x[row]
+        my = v.y[row]
+        mz = v.z[row]
+    }
+    // `Shulker.travelShulker` snap: floor(x)+0.5, floor(feetY+0.5), floor(z)+0.5.
+    let sx = xb_math.floor_f64(mx).to_f64() + 0.5f64
+    let sy = xb_math.floor_f64(my + 0.5f64).to_f64()
+    let sz = xb_math.floor_f64(mz).to_f64() + 0.5f64
+    if (sx - mx).abs() > 1.0e-9f64 || (sy - my).abs() > 1.0e-9f64 || (sz - mz).abs() > 1.0e-9f64 {
+        mx = sx
+        my = sy
+        mz = sz
+        er_move_to(mut srv, ueid, mx, my, mz)
+    } else {
+        if srv.stage8.mobs.row_of(ueid) is .Some(r0) {
+            let n0 = srv.stage8.mobs.hot.len()
+            if r0 < n0 {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.vx[r0] = 0.0
+                v.vy[r0] = 0.0
+                v.vz[r0] = 0.0
+            }
+        }
+    }
+    let st = match srv.stage8.shulker_state.lookup(ueid) {
+        .Some(s) => s,
+        .None => ShulkerState.new(),
+    }
+    if no_ai || srv.stage8.mobs.rider_of.contains(ueid) {
+        srv.stage8.shulker_state.insert(ueid, st)
+        return
+    }
+    let cell = xb_math.BlockPos.new(
+        xb_math.floor_f64(mx),
+        xb_math.floor_f64(my + 0.5f64),
+        xb_math.floor_f64(mz),
+    )
+    if sh_can_stay(srv, dim, cell, st.attach_face) {
+        srv.stage8.shulker_state.insert(ueid, st)
+        return
+    }
+    // `Shulker.findNewAttachment`.
+    if sh_find_surface(srv, dim, cell) is .Some(face) {
+        if face != st.attach_face {
+            st.attach_face = face
+            er_send_shulker_meta(mut srv, ueid, st.attach_face, st.peek)
+        }
+        srv.stage8.shulker_state.insert(ueid, st)
+        return
+    }
+    // `Shulker.teleportSomewhere`: 5 attempts in ±8 around the current cell.
+    let min_y = ns_min_y(dim)
+    let spec = xb_mobs.mob_spec(.Shulker)
+    let wb = srv.stage7.world_border
+    for _ in 0u64..5u64 {
+        let ox = srv.stage8.rng.next_int_bounded(17) - 8i32
+        let oy = srv.stage8.rng.next_int_bounded(17) - 8i32
+        let oz = srv.stage8.rng.next_int_bounded(17) - 8i32
+        let target = xb_math.BlockPos.new(cell.x + ox, cell.y + oy, cell.z + oz)
+        if target.y <= min_y {
+            continue
+        }
+        if !er_state_is_air(srv, dim_get_block(srv, dim, target)) {
+            continue
+        }
+        if !wb.is_inside(srv.tick, target.x.to_f64(), target.z.to_f64()) {
+            continue
+        }
+        let cx = target.x.to_f64() + 0.5f64
+        let cy = target.y.to_f64() + 1.0e-6f64
+        let cz = target.z.to_f64() + 0.5f64
+        if xb_mobs.mob_box_collides(er_world(srv, dim), srv.stage8.node_table, cx, cy, cz, spec.width - 2.0e-6f64, spec.height - 2.0e-6f64) {
+            continue
+        }
+        let face: u8 = 0u8
+        let has_face = false
+        if sh_find_surface(srv, dim, target) is .Some(fv) {
+            face = fv
+            has_face = true
+        }
+        if !has_face {
+            continue
+        }
+        let stp = sh_step(face)
+        let behind = xb_math.BlockPos.new(target.x + stp.0, target.y + stp.1, target.z + stp.2)
+        if er_state_in_tag(srv, dim_get_block(srv, dim, behind), SH_TELEPORT_AVOID_TAG) {
+            continue
+        }
+        let old_block = cell
+        st.attach_face = face
+        st.peek = 0u8
+        er_sound_dim(mut srv, dim, "minecraft:entity.shulker.teleport", mx, my, mz)
+        er_move_to(mut srv, ueid, target.x.to_f64() + 0.5f64, target.y.to_f64(), target.z.to_f64() + 0.5f64)
+        let packed = er_pack_diff(old_block, target, 8i32)
+        er_level_event_dim(mut srv, dim, old_block, 2016i32, packed)
+        {
+            let hot_len = srv.stage8.mobs.hot.len()
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            if row < hot_len && v.alive[row] {
+                v.target_entity_id[row] = 0u32
+                v.anger_ticks[row] = 0u16
+            }
+        }
+        er_send_shulker_meta(mut srv, ueid, st.attach_face, st.peek)
+        srv.stage8.shulker_state.insert(ueid, st)
+        return
+    }
+    srv.stage8.shulker_state.insert(ueid, st)
+}

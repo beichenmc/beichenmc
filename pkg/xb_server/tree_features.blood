@@ -1,0 +1,1360 @@
+/// Loads the vanilla configured features, block-state providers, tags and
+/// grower table used by live sapling growth and bone meal into the plain
+/// structs defined in `xb_blocks.tree_growth`.
+namespace xb_server
+
+pub enum TreeFeatureLoadError {
+    Message(str)
+}
+
+priv fn tfe_read(vd_dir: str, rel: str) -> std.json.Value needs { std.sys.Fs } fails { TreeFeatureLoadError } {
+    let path = std.path.join(vd_dir, rel)
+    let text = try {
+        std.text.from_utf8(std.sys.Fs.read(path)?)?
+    } catch {
+        _ => { fail .Message("tree feature file unreadable: $path") },
+    }
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => { fail .Message("tree feature json invalid: $path") },
+    }
+}
+
+priv fn tfe_feature_index(reg: xb_blocks.TreeFeatureRegistry, name: str) -> i32 fails { TreeFeatureLoadError } {
+    match reg.by_name.lookup(name) {
+        .Some(i) => i.to_i32(),
+        .None => { fail .Message("tree feature missing: $name") },
+    }
+}
+
+priv fn tfe_field(v: view std.json.Value, key: str) -> Option<view std.json.Value> {
+    v.get_view(key)
+}
+
+priv fn tfe_str(v: view std.json.Value, key: str, def: str) -> str {
+    if v.get_view(key) is .Some(f) {
+        if f.as_str() is .Some(s) {
+            return s
+        }
+    }
+    def.clone()
+}
+
+priv fn tfe_i32(v: view std.json.Value, key: str, def: i32) -> i32 {
+    if v.get_view(key) is .Some(f) {
+        if f.as_i64() is .Some(n) {
+            return n.to_i32()
+        }
+        if f.as_f64() is .Some(n) {
+            return n.to_i32()
+        }
+    }
+    def
+}
+
+priv fn tfe_f32(v: view std.json.Value, key: str, def: f32) -> f32 {
+    if v.get_view(key) is .Some(f) {
+        if f.as_f64() is .Some(n) {
+            return n.to_f32()
+        }
+        if f.as_i64() is .Some(n) {
+            return n.to_f32()
+        }
+    }
+    def
+}
+
+priv fn tfe_bool(v: view std.json.Value, key: str, def: bool) -> bool {
+    if v.get_view(key) is .Some(f) {
+        if f.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    def
+}
+
+priv fn tfe_norm(name: str) -> str {
+    if name.contains(":") {
+        name.clone()
+    } else {
+        "minecraft:$name"
+    }
+}
+
+priv fn tfe_bare(name: str) -> str {
+    if name.starts_with("minecraft:") {
+        return name[10..name.len()].clone()
+    }
+    name.clone()
+}
+
+priv fn tfe_tag_has(tags: Option<view xb_data.TagRegistry>, tag: str, block_id: u32) -> bool {
+    if tags is .Some(t) {
+        return t.tag_contains("minecraft:block", tag, block_id)
+    }
+    false
+}
+
+priv fn tfe_set_bit(mut bits: Vec<u64>, idx: u32) {
+    let i = idx.to_u64()
+    let w = i >> 6u64
+    if w >= bits.len() {
+        return
+    }
+    bits[w] = bits[w] | (1u64 << (i & 63u64))
+}
+
+priv fn tfe_set_add(
+    mut set: xb_blocks.TgBlockSet,
+    blocks: view xb_data.BlockRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+    raw: str,
+) {
+    let name = raw.trim()
+    if name.is_empty() {
+        return
+    }
+    if name.starts_with("#") {
+        let tag = name[1..name.len()].clone()
+        let n = blocks.block_count()
+        for bi in 0..n {
+            let bid = bi.to_u32()
+            if tfe_tag_has(tags, tag, bid) {
+                tfe_set_bit(mut set.bits, bid)
+                set.ids.push(bid)
+            }
+        }
+        return
+    }
+    let full = tfe_norm(name)
+    if blocks.block_id_by_name(full) is .Some(bid) {
+        tfe_set_bit(mut set.bits, bid)
+        set.ids.push(bid)
+    }
+}
+
+priv fn tfe_make_set(
+    blocks: view xb_data.BlockRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+    v: view std.json.Value,
+) -> xb_blocks.TgBlockSet {
+    let n = blocks.block_count()
+    let words = (n + 63u64) / 64u64
+    let bits: Vec<u64> = Vec.with_capacity(words)
+    for _ in 0..words {
+        bits.push(0u64)
+    }
+    let set = xb_blocks.TgBlockSet { bits, ids: [] }
+    if v.as_str() is .Some(s) {
+        tfe_set_add(mut set, blocks, tags, s)
+        return set
+    }
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(s) {
+                    tfe_set_add(mut set, blocks, tags, s)
+                }
+            }
+        },
+        _ => {},
+    }
+    set
+}
+
+priv fn tfe_parse_state(
+    blocks: view xb_data.BlockRegistry,
+    v: view std.json.Value,
+) -> u32 {
+    if v.as_str() is .Some(s) {
+        let full = tfe_norm(s)
+        return blocks.default_state_id(full) ?? 0u32
+    }
+    let name0 = if v.get_view("id") is .Some(f) {
+        f.as_str() ?? ""
+    } else if v.get_view("Name") is .Some(f) {
+        f.as_str() ?? ""
+    } else {
+        ""
+    }
+    let name = tfe_norm(name0)
+    let props: Map<str, str> = Map.new()
+    let pv: Option<view std.json.Value> = if v.get_view("properties") is .Some(f) {
+        .Some(f)
+    } else {
+        v.get_view("Properties")
+    }
+    if pv is .Some(p) {
+        match p {
+            .Object { keys, .. } => {
+                for i in 0..keys.len() {
+                    let k = keys[i].clone()
+                    if p.get_view(k) is .Some(val) {
+                        if val.as_str() is .Some(s) {
+                            props.insert(k, s)
+                        } else if val.as_bool() is .Some(b) {
+                            props.insert(k, if b { "true" } else { "false" })
+                        } else if val.as_i64() is .Some(n) {
+                            props.insert(k, std.text.show(n))
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if blocks.state_from_name_and_props(name, props) is .Some(sid) {
+        return sid
+    }
+    blocks.default_state_id(name) ?? 0u32
+}
+
+priv fn tfe_offset(v: view std.json.Value) -> xb_math.BlockPos {
+    if tfe_field(v, "offset") is .Some(f) {
+        match f {
+            .List { items } => {
+                if items.len() >= 3 {
+                    let x = (items[0].as_i64() ?? 0i64).to_i32()
+                    let y = (items[1].as_i64() ?? 0i64).to_i32()
+                    let z = (items[2].as_i64() ?? 0i64).to_i32()
+                    return xb_math.BlockPos.new(x, y, z)
+                }
+            },
+            _ => {},
+        }
+    }
+    xb_math.BlockPos.ZERO
+}
+
+priv fn tfe_dir_index(name: str) -> u8 {
+    match name {
+        "down" => 0u8,
+        "up" => 1u8,
+        "north" => 2u8,
+        "south" => 3u8,
+        "west" => 4u8,
+        _ => 5u8,
+    }
+}
+
+priv fn tfe_parse_int(v: view std.json.Value) -> xb_blocks.TgInt {
+    let out = xb_blocks.TgInt.empty()
+    if v.as_i64() is .Some(n) {
+        out.kind = 0u8
+        out.constant = n.to_i32()
+        return out
+    }
+    let ty = tfe_norm(tfe_str(v, "type", "minecraft:constant"))
+    if ty == "minecraft:uniform" {
+        out.kind = 1u8
+        out.min = tfe_i32(v, "min_inclusive", 0i32)
+        out.max = tfe_i32(v, "max_inclusive", 0i32)
+    } else if ty == "minecraft:trapezoid" {
+        out.kind = 2u8
+        out.min = tfe_i32(v, "min", 0i32)
+        out.max = tfe_i32(v, "max", 0i32)
+        out.plateau = tfe_i32(v, "plateau", 0i32)
+    } else if ty == "minecraft:weighted_list" {
+        out.kind = 3u8
+        if tfe_field(v, "distribution") is .Some(f) {
+            match f {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        if items[i].get_view("data") is .Some(d) {
+                            out.children.push(tfe_parse_int(d))
+                            out.weights.push(tfe_i32(items[i], "weight", 1i32))
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    } else if ty == "minecraft:biased_to_bottom" {
+        out.kind = 4u8
+        out.min = tfe_i32(v, "min_inclusive", 0i32)
+        out.max = tfe_i32(v, "max_inclusive", 0i32)
+    } else if ty == "minecraft:clamped" {
+        out.kind = 5u8
+        out.min = tfe_i32(v, "min_inclusive", 0i32)
+        out.max = tfe_i32(v, "max_inclusive", 0i32)
+        if tfe_field(v, "source") is .Some(s) {
+            out.children.push(tfe_parse_int(s))
+        }
+    } else if ty == "minecraft:clamped_normal" {
+        out.kind = 6u8
+        out.constant = tfe_i32(v, "min_inclusive", 0i32)
+        out.max = tfe_i32(v, "max_inclusive", 0i32)
+        out.min = tfe_f32(v, "mean", 0.0f32).to_i32()
+        out.plateau = tfe_f32(v, "deviation", 1.0f32).to_i32()
+    } else {
+        out.kind = 0u8
+        out.constant = tfe_i32(v, "value", 0i32)
+    }
+    out
+}
+
+priv fn tfe_int_or_const(v: view std.json.Value, key: str, def: i32) -> xb_blocks.TgInt {
+    if tfe_field(v, key) is .Some(f) {
+        if f.as_i64() is .Some(n) {
+            let ip = xb_blocks.TgInt.empty()
+            ip.kind = 0u8
+            ip.constant = n.to_i32()
+            return ip
+        }
+        return tfe_parse_int(f)
+    }
+    let ip = xb_blocks.TgInt.empty()
+    ip.kind = 0u8
+    ip.constant = def
+    ip
+}
+
+priv fn tfe_parse_predicate(
+    blocks: view xb_data.BlockRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+    v: view std.json.Value,
+) -> xb_blocks.TgPredicate {
+    let out = xb_blocks.TgPredicate.true_pred()
+    let ty = tfe_norm(tfe_str(v, "type", "minecraft:true"))
+    if ty == "minecraft:all_of" || ty == "minecraft:any_of" {
+        out.kind = if ty == "minecraft:all_of" { 1u8 } else { 2u8 }
+        if tfe_field(v, "predicates") is .Some(f) {
+            match f {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        out.children.push(tfe_parse_predicate(blocks, tags, items[i]))
+                    }
+                },
+                _ => {},
+            }
+        }
+    } else if ty == "minecraft:not" {
+        out.kind = 3u8
+        if tfe_field(v, "predicate") is .Some(f) {
+            out.children.push(tfe_parse_predicate(blocks, tags, f))
+        }
+    } else if ty == "minecraft:matching_blocks" {
+        out.kind = 4u8
+        out.offset = tfe_offset(v)
+        if tfe_field(v, "blocks") is .Some(f) {
+            out.set = tfe_make_set(blocks, tags, f)
+        }
+    } else if ty == "minecraft:matching_block_tag" {
+        out.kind = 5u8
+        out.offset = tfe_offset(v)
+        let tg = tfe_str(v, "tag", "")
+        if !tg.is_empty() {
+            let n = blocks.block_count()
+            let w = (n + 63u64) / 64u64
+            for _ in 0..w {
+                out.set.bits.push(0u64)
+            }
+            tfe_set_add(mut out.set, blocks, tags, "#${tg}")
+        }
+    } else if ty == "minecraft:solid" {
+        out.kind = 6u8
+        out.offset = tfe_offset(v)
+    } else if ty == "minecraft:replaceable" {
+        out.kind = 7u8
+        out.offset = tfe_offset(v)
+    } else if ty == "minecraft:has_sturdy_face" {
+        out.kind = 8u8
+        out.offset = tfe_offset(v)
+        out.direction = tfe_dir_index(tfe_str(v, "direction", "down"))
+    } else if ty == "minecraft:inside_world_bounds" {
+        out.kind = 9u8
+        out.offset = tfe_offset(v)
+    } else if ty == "minecraft:would_survive" {
+        out.kind = 10u8
+        out.offset = tfe_offset(v)
+        if tfe_field(v, "state") is .Some(f) {
+            out.state = tfe_parse_state(blocks, f)
+        }
+    }
+    out
+}
+
+priv fn tfe_parse_provider(
+    blocks: view xb_data.BlockRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+    vd_dir: str,
+    v: view std.json.Value,
+) -> xb_blocks.TgStateProvider needs { std.sys.Fs } fails { TreeFeatureLoadError } {
+    let out = xb_blocks.TgStateProvider.empty()
+    if v.as_str() is .Some(s) {
+        let bare = tfe_bare(tfe_norm(s))
+        let doc = tfe_read(vd_dir, "worldgen/worldgen/block_state_provider/${bare}.json")?
+        return tfe_parse_provider(blocks, tags, vd_dir, doc)?
+    }
+    let has_type = tfe_field(v, "type") is .Some(_)
+    if !has_type {
+        out.kind = 0u8
+        out.state = tfe_parse_state(blocks, v)
+        return out
+    }
+    let ty = tfe_norm(tfe_str(v, "type", "minecraft:simple"))
+    if ty == "minecraft:simple" || ty == "minecraft:simple_state_provider" {
+        out.kind = 0u8
+        if tfe_field(v, "state") is .Some(f) {
+            out.state = tfe_parse_state(blocks, f)
+        } else {
+            out.state = tfe_parse_state(blocks, v)
+        }
+    } else if ty == "minecraft:weighted" || ty == "minecraft:weighted_state_provider" {
+        out.kind = 1u8
+        if tfe_field(v, "entries") is .Some(f) {
+            match f {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        if tfe_field(items[i], "data") is .Some(d) {
+                            out.states.push(tfe_parse_state(blocks, d))
+                            out.weights.push(tfe_i32(items[i], "weight", 1i32))
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    } else if ty == "minecraft:randomized_int" || ty == "minecraft:randomized_int_state_provider" {
+        out.kind = 2u8
+        out.property = tfe_str(v, "property", "")
+        if tfe_field(v, "source") is .Some(f) {
+            out.children.push(tfe_parse_provider(blocks, tags, vd_dir, f)?)
+        }
+        if tfe_field(v, "values") is .Some(f) {
+            out.values = tfe_parse_int(f)
+        }
+    } else if ty == "minecraft:rule_based" || ty == "minecraft:rule_based_state_provider" {
+        out.kind = 3u8
+        if tfe_field(v, "rules") is .Some(f) {
+            match f {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        if tfe_field(items[i], "if_true") is .Some(pr) {
+                            out.rules.push(tfe_parse_predicate(blocks, tags, pr))
+                        }
+                        if tfe_field(items[i], "then") is .Some(th) {
+                            out.children.push(tfe_parse_provider(blocks, tags, vd_dir, th)?)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        if tfe_field(v, "fallback") is .Some(fb) {
+            out.has_fallback = true
+            out.children.push(tfe_parse_provider(blocks, tags, vd_dir, fb)?)
+        }
+    }
+    out
+}
+
+priv fn tfe_parse_placement_list(
+    blocks: view xb_data.BlockRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+    v: view std.json.Value,
+    key: str,
+) -> Vec<xb_blocks.TgPlacementMod> {
+    let out: Vec<xb_blocks.TgPlacementMod> = []
+    if tfe_field(v, key) is .Some(f) {
+        match f {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item = items[i]
+                    let ty = tfe_norm(tfe_str(item, "type", ""))
+                    let m = xb_blocks.TgPlacementMod.empty()
+                    if ty == "minecraft:count" {
+                        m.kind = 0u8
+                        if tfe_field(item, "count") is .Some(c) {
+                            m.count = tfe_parse_int(c)
+                        }
+                    } else if ty == "minecraft:offset" {
+                        m.kind = 1u8
+                        m.offset_x = tfe_int_or_const(item, "x", 0i32)
+                        m.offset_y = tfe_int_or_const(item, "y", 0i32)
+                        m.offset_z = tfe_int_or_const(item, "z", 0i32)
+                    } else if ty == "minecraft:block_predicate_filter" {
+                        m.kind = 2u8
+                        if tfe_field(item, "predicate") is .Some(p) {
+                            m.predicate = tfe_parse_predicate(blocks, tags, p)
+                        }
+                    } else if ty == "minecraft:environment_scan" {
+                        m.kind = 3u8
+                        m.direction = tfe_dir_index(tfe_str(item, "direction_of_search", "down"))
+                        m.max_steps = tfe_i32(item, "max_steps", 0i32)
+                        if tfe_field(item, "target_condition") is .Some(p) {
+                            m.target_condition = tfe_parse_predicate(blocks, tags, p)
+                        }
+                        if tfe_field(item, "allowed_search_condition") is .Some(p) {
+                            m.allowed_condition = tfe_parse_predicate(blocks, tags, p)
+                        }
+                    } else {
+                        continue
+                    }
+                    out.push(m)
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn tfe_parse_decorator(
+    blocks: view xb_data.BlockRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+    vd_dir: str,
+    v: view std.json.Value,
+) -> xb_blocks.TgDecorator needs { std.sys.Fs } fails { TreeFeatureLoadError } {
+    let d = xb_blocks.TgDecorator.empty()
+    let ty = tfe_norm(tfe_str(v, "type", ""))
+    if ty == "minecraft:trunk_vine" {
+        d.kind = 0u8
+    } else if ty == "minecraft:leave_vine" {
+        d.kind = 1u8
+        d.probability = tfe_f32(v, "probability", 0.0f32)
+    } else if ty == "minecraft:pale_moss" {
+        d.kind = 2u8
+        d.leaves_probability = tfe_f32(v, "leaves_probability", 0.0f32)
+        d.trunk_probability = tfe_f32(v, "trunk_probability", 0.0f32)
+        d.ground_probability = tfe_f32(v, "ground_probability", 0.0f32)
+    } else if ty == "minecraft:creaking_heart" {
+        d.kind = 3u8
+        d.probability = tfe_f32(v, "probability", 0.0f32)
+    } else if ty == "minecraft:cocoa" {
+        d.kind = 4u8
+        d.probability = tfe_f32(v, "probability", 0.0f32)
+    } else if ty == "minecraft:beehive" {
+        d.kind = 5u8
+        d.probability = tfe_f32(v, "probability", 0.0f32)
+    } else if ty == "minecraft:alter_ground" {
+        d.kind = 6u8
+        if tfe_field(v, "provider") is .Some(p) {
+            d.provider = tfe_parse_provider(blocks, tags, vd_dir, p)?
+        }
+    } else if ty == "minecraft:attached_to_leaves" {
+        d.kind = 7u8
+        d.probability = tfe_f32(v, "probability", 0.0f32)
+        d.exclusion_radius_xz = tfe_i32(v, "exclusion_radius_xz", 0i32)
+        d.exclusion_radius_y = tfe_i32(v, "exclusion_radius_y", 0i32)
+        d.required_empty_blocks = tfe_i32(v, "required_empty_blocks", 0i32)
+        if tfe_field(v, "block_provider") is .Some(p) {
+            d.provider = tfe_parse_provider(blocks, tags, vd_dir, p)?
+        }
+        if tfe_field(v, "directions") is .Some(f) {
+            match f {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        if items[i].as_str() is .Some(s) {
+                            d.directions.push(tfe_dir_index(s))
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    } else if ty == "minecraft:place_on_ground" {
+        d.kind = 8u8
+        d.tries = tfe_i32(v, "tries", 128i32)
+        d.radius = tfe_i32(v, "radius", 2i32)
+        d.height = tfe_i32(v, "height", 1i32)
+        if tfe_field(v, "block_state_provider") is .Some(p) {
+            d.provider = tfe_parse_provider(blocks, tags, vd_dir, p)?
+        }
+    } else if ty == "minecraft:shelf_mushroom" {
+        d.kind = 9u8
+        d.probability = tfe_f32(v, "probability", 0.0f32)
+    } else {
+        d.kind = 10u8
+        d.probability = tfe_f32(v, "probability", 0.0f32)
+        if tfe_field(v, "block_provider") is .Some(p) {
+            d.provider = tfe_parse_provider(blocks, tags, vd_dir, p)?
+        }
+        if tfe_field(v, "directions") is .Some(f) {
+            match f {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        if items[i].as_str() is .Some(s) {
+                            d.directions.push(tfe_dir_index(s))
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    d
+}
+
+priv fn tfe_parse_tree(
+    blocks: view xb_data.BlockRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+    vd_dir: str,
+    v: view std.json.Value,
+) -> xb_blocks.TgTree needs { std.sys.Fs } fails { TreeFeatureLoadError } {
+    let t = xb_blocks.TgTree.empty()
+    if tfe_field(v, "trunk_provider") is .Some(p) {
+        t.trunk_provider = tfe_parse_provider(blocks, tags, vd_dir, p)?
+    }
+    if tfe_field(v, "foliage_provider") is .Some(p) {
+        t.foliage_provider = tfe_parse_provider(blocks, tags, vd_dir, p)?
+    }
+    if tfe_field(v, "below_trunk_provider") is .Some(p) {
+        t.below_provider = tfe_parse_provider(blocks, tags, vd_dir, p)?
+    }
+    t.ignore_vines = tfe_bool(v, "ignore_vines", false)
+    if tfe_field(v, "trunk_placer") is .Some(tp) {
+        let ty = tfe_norm(tfe_str(tp, "type", ""))
+        t.base_height = tfe_i32(tp, "base_height", 0i32)
+        t.height_rand_a = tfe_i32(tp, "height_rand_a", 0i32)
+        t.height_rand_b = tfe_i32(tp, "height_rand_b", 0i32)
+        if ty == "minecraft:straight_trunk_placer" {
+            t.trunk_kind = 0u8
+        } else if ty == "minecraft:forking_trunk_placer" {
+            t.trunk_kind = 1u8
+        } else if ty == "minecraft:giant_trunk_placer" {
+            t.trunk_kind = 2u8
+        } else if ty == "minecraft:mega_jungle_trunk_placer" {
+            t.trunk_kind = 3u8
+        } else if ty == "minecraft:dark_oak_trunk_placer" {
+            t.trunk_kind = 4u8
+        } else if ty == "minecraft:fancy_trunk_placer" {
+            t.trunk_kind = 5u8
+        } else if ty == "minecraft:bending_trunk_placer" {
+            t.trunk_kind = 6u8
+            t.min_height_for_leaves = tfe_i32(tp, "min_height_for_leaves", 1i32)
+            if tfe_field(tp, "bend_length") is .Some(f) {
+                t.bend_length = tfe_parse_int(f)
+            }
+        } else if ty == "minecraft:upwards_branching_trunk_placer" {
+            t.trunk_kind = 7u8
+            if tfe_field(tp, "extra_branch_steps") is .Some(f) {
+                t.extra_branch_steps = tfe_parse_int(f)
+            }
+            if tfe_field(tp, "extra_branch_length") is .Some(f) {
+                t.extra_branch_length = tfe_parse_int(f)
+            }
+            t.branch_probability = tfe_f32(tp, "place_branch_per_log_probability", 0.0f32)
+            if tfe_field(tp, "can_grow_through") is .Some(f) {
+                t.can_grow_through = tfe_make_set(blocks, tags, f)
+            }
+        } else if ty == "minecraft:poplar_trunk_placer" {
+            t.trunk_kind = 8u8
+            if tfe_field(tp, "trunk_height_above_branches") is .Some(f) {
+                t.trunk_height_above_branches = tfe_parse_int(f)
+            }
+            if tfe_field(tp, "branch_amount") is .Some(f) {
+                t.branch_amount = tfe_parse_int(f)
+            }
+        } else {
+            t.trunk_kind = 9u8
+            if tfe_field(tp, "branch_count") is .Some(f) {
+                t.branch_count = tfe_parse_int(f)
+            }
+            if tfe_field(tp, "branch_horizontal_length") is .Some(f) {
+                t.branch_horizontal_length = tfe_parse_int(f)
+            }
+            if tfe_field(tp, "branch_start_offset_from_top") is .Some(f) {
+                t.branch_start_min = tfe_i32(f, "min_inclusive", 0i32)
+                t.branch_start_max = tfe_i32(f, "max_inclusive", 0i32)
+            }
+            if tfe_field(tp, "branch_end_offset_from_top") is .Some(f) {
+                t.branch_end_offset_from_top = tfe_parse_int(f)
+            }
+        }
+    }
+    if tfe_field(v, "foliage_placer") is .Some(fp) {
+        let ty = tfe_norm(tfe_str(fp, "type", ""))
+        let rdef = xb_blocks.TgInt.empty()
+        rdef.kind = 0u8
+        rdef.constant = 0i32
+        let odef = xb_blocks.TgInt.empty()
+        odef.kind = 0u8
+        odef.constant = 0i32
+        t.radius = rdef
+        t.offset = odef
+        if tfe_field(fp, "radius") is .Some(f) {
+            t.radius = tfe_parse_int(f)
+        }
+        if tfe_field(fp, "offset") is .Some(f) {
+            t.offset = tfe_parse_int(f)
+        }
+        if ty == "minecraft:blob_foliage_placer" {
+            t.foliage_kind = 0u8
+            t.foliage_height_const = tfe_i32(fp, "height", 0i32)
+        } else if ty == "minecraft:spruce_foliage_placer" {
+            t.foliage_kind = 1u8
+            if tfe_field(fp, "trunk_height") is .Some(f) {
+                t.spruce_trunk_height = tfe_parse_int(f)
+            }
+        } else if ty == "minecraft:pine_foliage_placer" {
+            t.foliage_kind = 2u8
+            if tfe_field(fp, "height") is .Some(f) {
+                t.pine_height = tfe_parse_int(f)
+            }
+        } else if ty == "minecraft:acacia_foliage_placer" {
+            t.foliage_kind = 3u8
+        } else if ty == "minecraft:bush_foliage_placer" {
+            t.foliage_kind = 4u8
+            t.foliage_height_const = tfe_i32(fp, "height", 0i32)
+        } else if ty == "minecraft:fancy_foliage_placer" {
+            t.foliage_kind = 5u8
+            t.foliage_height_const = tfe_i32(fp, "height", 0i32)
+        } else if ty == "minecraft:jungle_foliage_placer" {
+            t.foliage_kind = 6u8
+            t.foliage_height_const = tfe_i32(fp, "height", 0i32)
+        } else if ty == "minecraft:mega_pine_foliage_placer" {
+            t.foliage_kind = 7u8
+            if tfe_field(fp, "crown_height") is .Some(f) {
+                t.crown_height = tfe_parse_int(f)
+            }
+        } else if ty == "minecraft:dark_oak_foliage_placer" {
+            t.foliage_kind = 8u8
+        } else if ty == "minecraft:random_spread_foliage_placer" {
+            t.foliage_kind = 9u8
+            if tfe_field(fp, "foliage_height") is .Some(f) {
+                t.spread_height = tfe_parse_int(f)
+            }
+            t.leaf_attempts = tfe_i32(fp, "leaf_placement_attempts", 0i32)
+        } else if ty == "minecraft:poplar_foliage_placer" {
+            t.foliage_kind = 10u8
+            if tfe_field(fp, "height") is .Some(f) {
+                t.poplar_height = tfe_parse_int(f)
+            }
+            t.poplar_side_hole = tfe_f32(fp, "side_hole_chance", 0.0f32)
+        } else {
+            t.foliage_kind = 11u8
+            if tfe_field(fp, "height") is .Some(f) {
+                t.cherry_height = tfe_parse_int(f)
+            }
+            t.cherry_wide_hole = tfe_f32(fp, "wide_bottom_layer_hole_chance", 0.0f32)
+            t.cherry_corner_hole = tfe_f32(fp, "corner_hole_chance", 0.0f32)
+            t.cherry_hanging = tfe_f32(fp, "hanging_leaves_chance", 0.0f32)
+            t.cherry_hanging_ext = tfe_f32(fp, "hanging_leaves_extension_chance", 0.0f32)
+        }
+    }
+    if tfe_field(v, "minimum_size") is .Some(ms) {
+        let ty = tfe_norm(tfe_str(ms, "type", "minecraft:two_layers_feature_size"))
+        t.size_limit = tfe_i32(ms, "limit", 1i32)
+        t.lower_size = tfe_i32(ms, "lower_size", 0i32)
+        t.upper_size = tfe_i32(ms, "upper_size", 1i32)
+        if ty == "minecraft:three_layers_feature_size" {
+            t.size_kind = 1u8
+            t.upper_limit = tfe_i32(ms, "upper_limit", 1i32)
+            t.middle_size = tfe_i32(ms, "middle_size", 1i32)
+        } else {
+            t.size_kind = 0u8
+        }
+        if tfe_field(ms, "min_clipped_height") is .Some(f) {
+            t.has_min_clipped_height = true
+            t.min_clipped_height = tfe_i32(ms, "min_clipped_height", 0i32)
+        }
+    }
+    if tfe_field(v, "root_placer") is .Some(rp) {
+        t.has_root_placer = true
+        if tfe_field(rp, "root_provider") is .Some(p) {
+            t.root_provider = tfe_parse_provider(blocks, tags, vd_dir, p)?
+        }
+        if tfe_field(rp, "trunk_offset_y") is .Some(f) {
+            t.root_trunk_offset_y = tfe_parse_int(f)
+        }
+        if tfe_field(rp, "above_root_placement") is .Some(ar) {
+            t.has_above_root = true
+            t.above_root_chance = tfe_f32(ar, "above_root_placement_chance", 0.0f32)
+            if tfe_field(ar, "above_root_provider") is .Some(p) {
+                t.above_root_provider = tfe_parse_provider(blocks, tags, vd_dir, p)?
+            }
+        }
+        if tfe_field(rp, "mangrove_root_placement") is .Some(mr) {
+            t.max_root_width = tfe_i32(mr, "max_root_width", 0i32)
+            t.max_root_length = tfe_i32(mr, "max_root_length", 0i32)
+            t.random_skew_chance = tfe_f32(mr, "random_skew_chance", 0.0f32)
+            if tfe_field(mr, "can_grow_through") is .Some(f) {
+                t.mang_can_grow_through = tfe_make_set(blocks, tags, f)
+            }
+            if tfe_field(mr, "muddy_roots_in") is .Some(f) {
+                t.mang_muddy_in = tfe_make_set(blocks, tags, f)
+            }
+            if tfe_field(mr, "muddy_roots_provider") is .Some(p) {
+                t.muddy_roots_provider = tfe_parse_provider(blocks, tags, vd_dir, p)?
+            }
+        }
+    }
+    if tfe_field(v, "decorators") is .Some(f) {
+        match f {
+            .List { items } => {
+                for i in 0..items.len() {
+                    t.decorators.push(tfe_parse_decorator(blocks, tags, vd_dir, items[i])?)
+                }
+            },
+            _ => {},
+        }
+    }
+    t
+}
+
+priv fn tfe_append_def(mut reg: xb_blocks.TreeFeatureRegistry, move def: xb_blocks.TgFeatureDef) -> i32 {
+    let idx = reg.defs.len().to_i32()
+    reg.defs.push(move def)
+    idx
+}
+
+priv fn tfe_parse_feature_ref_inline(
+    mut reg: xb_blocks.TreeFeatureRegistry,
+    blocks: view xb_data.BlockRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+    vd_dir: str,
+    v: view std.json.Value,
+) -> (str, i32) needs { std.sys.Fs } fails { TreeFeatureLoadError } {
+    if v.as_str() is .Some(s) {
+        return (tfe_norm(s), -1i32)
+    }
+    let idx = tfe_parse_feature_into(mut reg, blocks, tags, vd_dir, v)?
+    return ("", idx)
+}
+
+priv fn tfe_parse_placed(
+    mut reg: xb_blocks.TreeFeatureRegistry,
+    blocks: view xb_data.BlockRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+    vd_dir: str,
+    v: view std.json.Value,
+) -> xb_blocks.TgPlaced needs { std.sys.Fs } fails { TreeFeatureLoadError } {
+    let out = xb_blocks.TgPlaced.empty()
+    if v.as_str() is .Some(s) {
+        let r = tfe_parse_feature_ref_inline(mut reg, blocks, tags, vd_dir, v)?
+        out.feature = xb_blocks.TgFeatureRef { name: r.0, inline_idx: r.1 }
+        return out
+    }
+    if tfe_field(v, "feature") is .Some(f) {
+        let r = tfe_parse_feature_ref_inline(mut reg, blocks, tags, vd_dir, f)?
+        out.feature = xb_blocks.TgFeatureRef { name: r.0, inline_idx: r.1 }
+    }
+    out.placement = tfe_parse_placement_list(blocks, tags, v, "placement")
+    out
+}
+
+priv fn tfe_parse_feature_into(
+    mut reg: xb_blocks.TreeFeatureRegistry,
+    blocks: view xb_data.BlockRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+    vd_dir: str,
+    v: view std.json.Value,
+) -> i32 needs { std.sys.Fs } fails { TreeFeatureLoadError } {
+    let d = xb_blocks.TgFeatureDef.empty()
+    let ty = tfe_norm(tfe_str(v, "type", "minecraft:no_op"))
+    if ty == "minecraft:tree" {
+        d.kind = 0u8
+        d.tree = tfe_parse_tree(blocks, tags, vd_dir, v)?
+    } else if ty == "minecraft:simple_block" {
+        d.kind = 1u8
+        if tfe_field(v, "to_place") is .Some(p) {
+            d.simple.provider = tfe_parse_provider(blocks, tags, vd_dir, p)?
+        }
+        d.simple.schedule_tick = tfe_bool(v, "schedule_tick", false)
+    } else if ty == "minecraft:block_column" {
+        d.kind = 2u8
+        d.column.direction = tfe_dir_index(tfe_str(v, "direction", "up"))
+        d.column.prioritize_tip = tfe_bool(v, "prioritize_tip", false)
+        if tfe_field(v, "allowed_placement") is .Some(p) {
+            d.column.allowed_placement = tfe_parse_predicate(blocks, tags, p)
+        }
+        if tfe_field(v, "layers") is .Some(f) {
+            match f {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        d.column.heights.push(tfe_int_or_const(items[i], "height", 0i32))
+                        if tfe_field(items[i], "provider") is .Some(p) {
+                            d.column.providers.push(tfe_parse_provider(blocks, tags, vd_dir, p)?)
+                        } else {
+                            d.column.providers.push(xb_blocks.TgStateProvider.empty())
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    } else if ty == "minecraft:vegetation_patch" || ty == "minecraft:waterlogged_vegetation_patch" {
+        d.kind = 3u8
+        d.patch.surface_floor = tfe_str(v, "surface", "floor") == "floor"
+        d.patch.extra_bottom_block_chance = tfe_f32(v, "extra_bottom_block_chance", 0.0f32)
+        d.patch.vertical_range = tfe_i32(v, "vertical_range", 0i32)
+        d.patch.vegetation_chance = tfe_f32(v, "vegetation_chance", 0.0f32)
+        d.patch.extra_edge_column_chance = tfe_f32(v, "extra_edge_column_chance", 0.0f32)
+        if tfe_field(v, "depth") is .Some(f) {
+            d.patch.depth = tfe_parse_int(f)
+        }
+        if tfe_field(v, "xz_radius") is .Some(f) {
+            d.patch.xz_radius = tfe_parse_int(f)
+        }
+        if tfe_field(v, "ground_state") is .Some(p) {
+            d.patch.ground_state = tfe_parse_provider(blocks, tags, vd_dir, p)?
+        }
+        if tfe_field(v, "replaceable") is .Some(f) {
+            d.patch.replaceable = tfe_make_set(blocks, tags, f)
+        }
+        if tfe_field(v, "vegetation_feature") is .Some(f) {
+            d.patch.vegetation_feature = tfe_parse_placed(mut reg, blocks, tags, vd_dir, f)?
+        }
+    } else if ty == "minecraft:huge_red_mushroom" || ty == "minecraft:huge_brown_mushroom" {
+        d.kind = if ty == "minecraft:huge_red_mushroom" { 4u8 } else { 5u8 }
+        d.mushroom.foliage_radius = tfe_i32(v, "foliage_radius", 2i32)
+        if tfe_field(v, "cap_provider") is .Some(p) {
+            d.mushroom.cap_provider = tfe_parse_provider(blocks, tags, vd_dir, p)?
+        }
+        if tfe_field(v, "stem_provider") is .Some(p) {
+            d.mushroom.stem_provider = tfe_parse_provider(blocks, tags, vd_dir, p)?
+        }
+        if tfe_field(v, "can_place_on") is .Some(p) {
+            d.mushroom.can_place_on = tfe_parse_predicate(blocks, tags, p)
+        }
+    } else if ty == "minecraft:huge_fungus" {
+        d.kind = 6u8
+        if tfe_field(v, "valid_base_block") is .Some(f) {
+            d.fungus.valid_base_state = tfe_parse_state(blocks, f)
+        }
+        if tfe_field(v, "stem_state") is .Some(f) {
+            d.fungus.stem_state = tfe_parse_state(blocks, f)
+        }
+        if tfe_field(v, "hat_state") is .Some(f) {
+            d.fungus.hat_state = tfe_parse_state(blocks, f)
+        }
+        if tfe_field(v, "decor_state") is .Some(f) {
+            d.fungus.decor_state = tfe_parse_state(blocks, f)
+        }
+        if tfe_field(v, "replaceable_blocks") is .Some(f) {
+            d.fungus.replaceable_blocks = tfe_parse_predicate(blocks, tags, f)
+        }
+        d.fungus.planted = tfe_bool(v, "planted", false)
+        let hat_s = d.fungus.hat_state
+        if blocks.state_by_id(hat_s) is .Some(sr) {
+            if blocks.block_by_id(sr.block_id) is .Some(br) {
+                d.fungus.hat_has_vines = br.name == "minecraft:nether_wart_block"
+            }
+        }
+    } else if ty == "minecraft:overlay" {
+        d.kind = 9u8
+        if tfe_field(v, "features") is .Some(f) {
+            match f {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        d.placed_children.push(tfe_parse_placed(mut reg, blocks, tags, vd_dir, items[i])?)
+                    }
+                },
+                _ => {
+                    d.placed_children.push(tfe_parse_placed(mut reg, blocks, tags, vd_dir, f)?)
+                },
+            }
+        }
+    } else if ty == "minecraft:weighted_random_selector" {
+        d.kind = 10u8
+        if tfe_field(v, "features") is .Some(f) {
+            match f {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        if tfe_field(items[i], "data") is .Some(dd) {
+                            d.placed_children.push(tfe_parse_placed(mut reg, blocks, tags, vd_dir, dd)?)
+                            d.weights.push(tfe_i32(items[i], "weight", 1i32))
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    } else if ty == "minecraft:simple_random_selector" {
+        d.kind = 11u8
+        if tfe_field(v, "features") is .Some(f) {
+            match f {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        d.placed_children.push(tfe_parse_placed(mut reg, blocks, tags, vd_dir, items[i])?)
+                    }
+                },
+                _ => {},
+            }
+        }
+    } else if ty == "minecraft:random_selector" {
+        d.kind = 12u8
+        if tfe_field(v, "features") is .Some(f) {
+            match f {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        if tfe_field(items[i], "feature") is .Some(dd) {
+                            d.placed_children.push(tfe_parse_placed(mut reg, blocks, tags, vd_dir, dd)?)
+                            d.chances.push(tfe_f32(items[i], "chance", 0.0f32))
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        if tfe_field(v, "default") is .Some(dd) {
+            d.default_feature = tfe_parse_placed(mut reg, blocks, tags, vd_dir, dd)?
+        }
+    } else if ty == "minecraft:sequence" {
+        d.kind = 13u8
+        if tfe_field(v, "features") is .Some(f) {
+            match f {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        d.placed_children.push(tfe_parse_placed(mut reg, blocks, tags, vd_dir, items[i])?)
+                    }
+                },
+                _ => {},
+            }
+        }
+    } else if ty == "minecraft:random_boolean_selector" {
+        d.kind = 14u8
+        if tfe_field(v, "feature_true") is .Some(f) {
+            d.placed_children.push(tfe_parse_placed(mut reg, blocks, tags, vd_dir, f)?)
+        }
+        if tfe_field(v, "feature_false") is .Some(f) {
+            d.placed_children.push(tfe_parse_placed(mut reg, blocks, tags, vd_dir, f)?)
+        }
+    } else {
+        d.kind = 15u8
+    }
+    tfe_append_def(mut reg, d)
+}
+
+priv fn tfe_state_bits_from_tag(
+    blocks: view xb_data.BlockRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+    tag: str,
+) -> Vec<u64> {
+    let n = blocks.state_count()
+    let words = (n + 63u64) / 64u64
+    let bits: Vec<u64> = Vec.with_capacity(words)
+    for _ in 0..words {
+        bits.push(0u64)
+    }
+    for sid in 0..n {
+        if blocks.state_by_id(sid.to_u32()) is .Some(sr) {
+            if tfe_tag_has(tags, tag, sr.block_id) {
+                tfe_set_bit(mut bits, sid.to_u32())
+            }
+        }
+    }
+    bits
+}
+
+priv fn tfe_state_bits_blocks(
+    blocks: view xb_data.BlockRegistry,
+    block_name: str,
+) -> Vec<u64> {
+    let n = blocks.state_count()
+    let words = (n + 63u64) / 64u64
+    let bits: Vec<u64> = Vec.with_capacity(words)
+    for _ in 0..words {
+        bits.push(0u64)
+    }
+    if blocks.block_id_by_name(block_name) is .Some(want) {
+        for sid in 0..n {
+            if blocks.state_by_id(sid.to_u32()) is .Some(sr) {
+                if sr.block_id == want {
+                    tfe_set_bit(mut bits, sid.to_u32())
+                }
+            }
+        }
+    }
+    bits
+}
+
+priv fn tfe_has_state_prop(blocks: view xb_data.BlockRegistry, sid: u32, key: str, value: str) -> bool {
+    if blocks.state_props(sid) is .Some(props) {
+        for i in 0..props.len() {
+            let pair = props[i]
+            if pair.0 == key && pair.1 == value {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn tfe_build_state_tables(
+    mut reg: xb_blocks.TreeFeatureRegistry,
+    blocks: view xb_data.BlockRegistry,
+) {
+    let n = blocks.state_count()
+    for sid in 0..n {
+        let sid32 = sid.to_u32()
+        let bid = if blocks.state_by_id(sid32) is .Some(sr) { sr.block_id } else { 0u32 }
+        let name = if blocks.block_by_id(bid) is .Some(br) { br.name } else { "" }
+        let solid = if blocks.state_by_id(sid32) is .Some(sr) { sr.is_solid } else { false }
+        reg.state_solid.push(solid)
+        reg.state_solid_render.push(solid)
+        let fluid = 0u8
+        if name == "minecraft:water" {
+            fluid = 1u8
+        } else if name == "minecraft:lava" {
+            fluid = 2u8
+        } else if tfe_has_state_prop(blocks, sid32, "waterlogged", "true") {
+            fluid = 1u8
+        }
+        reg.state_fluid.push(fluid)
+        let source = false
+        if fluid == 1u8 {
+            if name == "minecraft:water" {
+                source = !tfe_has_state_prop(blocks, sid32, "level", "1")
+            } else {
+                source = true
+            }
+        } else if fluid == 2u8 {
+            source = !tfe_has_state_prop(blocks, sid32, "level", "1")
+        }
+        reg.state_fluid_source.push(source)
+        let kind = 0u8
+        if name == "minecraft:short_grass" || name == "minecraft:fern" || name == "minecraft:tall_grass"
+            || name == "minecraft:large_fern" || name == "minecraft:sunflower"
+            || name == "minecraft:lilac" || name == "minecraft:rose_bush" || name == "minecraft:peony"
+            || name == "minecraft:dandelion" || name == "minecraft:poppy" || name == "minecraft:allium"
+            || name == "minecraft:azure_bluet" || name == "minecraft:red_tulip"
+            || name == "minecraft:orange_tulip" || name == "minecraft:white_tulip"
+            || name == "minecraft:pink_tulip" || name == "minecraft:oxeye_daisy"
+            || name == "minecraft:cornflower" || name == "minecraft:lily_of_the_valley"
+            || name == "minecraft:torchflower" || name == "minecraft:wither_rose"
+            || name == "minecraft:pink_petals" || name == "minecraft:wildflowers"
+            || name == "minecraft:bush" || name == "minecraft:firefly_bush"
+            || name == "minecraft:red_shrub" || name == "minecraft:sweet_berry_bush"
+            || name == "minecraft:closed_eyeblossom" || name == "minecraft:open_eyeblossom"
+        {
+            kind = 1u8
+        } else if name == "minecraft:azalea" || name == "minecraft:flowering_azalea" {
+            kind = 2u8
+        } else if name == "minecraft:crimson_roots" {
+            kind = 3u8
+        } else if name == "minecraft:warped_roots" {
+            kind = 4u8
+        } else if name == "minecraft:nether_sprouts" {
+            kind = 5u8
+        } else if name == "minecraft:crimson_fungus" {
+            kind = 6u8
+        } else if name == "minecraft:warped_fungus" {
+            kind = 7u8
+        } else if name == "minecraft:moss_carpet" {
+            kind = 8u8
+        } else if name == "minecraft:pale_moss_carpet" {
+            if tfe_has_state_prop(blocks, sid32, "bottom", "true") {
+                kind = 9u8
+            } else {
+                kind = 10u8
+            }
+        }
+        reg.state_survive.push(kind)
+        let dbl = name == "minecraft:tall_grass" || name == "minecraft:large_fern"
+            || name == "minecraft:sunflower" || name == "minecraft:lilac"
+            || name == "minecraft:rose_bush" || name == "minecraft:peony"
+            || name == "minecraft:small_dripleaf" || name == "minecraft:pitcher_plant"
+            || name == "minecraft:pitcher_crop" || name == "minecraft:tall_seagrass"
+        reg.state_double_plant.push(dbl)
+    }
+}
+
+priv fn tfe_load_inner(
+    mut reg: xb_blocks.TreeFeatureRegistry,
+    vd_dir: str,
+    blocks: view xb_data.BlockRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+    table: xb_blocks.BlockSemanticsTable,
+) needs { std.sys.Fs } fails { TreeFeatureLoadError } {
+    let n_states = blocks.state_count()
+    reg.state_count = n_states
+    tfe_build_state_tables(mut reg, blocks)
+    reg.tag_flowers = tfe_state_bits_from_tag(blocks, tags, "minecraft:flowers")
+    reg.tag_leaves = tfe_state_bits_from_tag(blocks, tags, "minecraft:leaves")
+    reg.tag_replaceable_by_trees = tfe_state_bits_from_tag(blocks, tags, "minecraft:replaceable_by_trees")
+    reg.tag_replaceable_by_mushrooms = tfe_state_bits_from_tag(blocks, tags, "minecraft:replaceable_by_mushrooms")
+    reg.tag_logs = tfe_state_bits_from_tag(blocks, tags, "minecraft:logs")
+    reg.tag_vine = tfe_state_bits_blocks(blocks, "minecraft:vine")
+    reg.tag_prevents_leaf_decay = tfe_state_bits_from_tag(blocks, tags, "minecraft:prevents_nearby_leaf_decay")
+    reg.tag_nylium = tfe_state_bits_from_tag(blocks, tags, "minecraft:nylium")
+    reg.tag_air = tfe_state_bits_from_tag(blocks, tags, "minecraft:air")
+    reg.air_state = blocks.default_state_id("minecraft:air") ?? 0u32
+    reg.water_state = blocks.default_state_id("minecraft:water") ?? 0u32
+    reg.block_vine = blocks.default_state_id("minecraft:vine") ?? 0u32
+    reg.block_cocoa = blocks.default_state_id("minecraft:cocoa") ?? 0u32
+    reg.block_bee_nest = blocks.default_state_id("minecraft:bee_nest") ?? 0u32
+    reg.block_pale_hanging_moss = blocks.default_state_id("minecraft:pale_hanging_moss") ?? 0u32
+    reg.block_shelf_mushroom = blocks.default_state_id("minecraft:shelf_mushroom") ?? 0u32
+    reg.block_creaking_heart = blocks.default_state_id("minecraft:creaking_heart") ?? 0u32
+    reg.block_pale_moss_carpet = blocks.default_state_id("minecraft:pale_moss_carpet") ?? 0u32
+    reg.block_tall_grass = blocks.default_state_id("minecraft:tall_grass") ?? 0u32
+    reg.block_short_grass = blocks.default_state_id("minecraft:short_grass") ?? 0u32
+    reg.block_hanging_roots = blocks.default_state_id("minecraft:hanging_roots") ?? 0u32
+    reg.block_pale_moss_block = blocks.default_state_id("minecraft:pale_moss_block") ?? 0u32
+    reg.block_moss_block = blocks.default_state_id("minecraft:moss_block") ?? 0u32
+    reg.block_weeping_vines = blocks.default_state_id("minecraft:weeping_vines") ?? 0u32
+    reg.block_weeping_vines_plant = blocks.default_state_id("minecraft:weeping_vines_plant") ?? 0u32
+    reg.block_twisting_vines = blocks.default_state_id("minecraft:twisting_vines") ?? 0u32
+    reg.block_twisting_vines_plant = blocks.default_state_id("minecraft:twisting_vines_plant") ?? 0u32
+    reg.block_brown_mushroom = blocks.block_id_by_name("minecraft:brown_mushroom") ?? 0u32
+    reg.block_red_mushroom = blocks.block_id_by_name("minecraft:red_mushroom") ?? 0u32
+    reg.block_grass_block = blocks.block_id_by_name("minecraft:grass_block") ?? 0u32
+    let _ = table
+
+    let names: Vec<str> = []
+    names.push("minecraft:oak")
+    names.push("minecraft:fancy_oak")
+    names.push("minecraft:oak_bees_005")
+    names.push("minecraft:fancy_oak_bees_005")
+    names.push("minecraft:spruce")
+    names.push("minecraft:mega_spruce")
+    names.push("minecraft:mega_pine")
+    names.push("minecraft:mangrove")
+    names.push("minecraft:tall_mangrove")
+    names.push("minecraft:azalea_tree")
+    names.push("minecraft:birch")
+    names.push("minecraft:birch_bees_005")
+    names.push("minecraft:jungle_tree_no_vine")
+    names.push("minecraft:mega_jungle_tree")
+    names.push("minecraft:acacia")
+    names.push("minecraft:cherry")
+    names.push("minecraft:cherry_bees_005")
+    names.push("minecraft:dark_oak")
+    names.push("minecraft:pale_oak_bonemeal")
+    names.push("minecraft:red_poplar")
+    names.push("minecraft:orange_poplar")
+    names.push("minecraft:yellow_poplar")
+    names.push("minecraft:huge_brown_mushroom")
+    names.push("minecraft:huge_red_mushroom")
+    names.push("minecraft:crimson_fungus_planted")
+    names.push("minecraft:warped_fungus_planted")
+    names.push("minecraft:nylium_bonemeal")
+    names.push("minecraft:moss_patch_bonemeal")
+    names.push("minecraft:pale_moss_patch_bonemeal")
+    names.push("minecraft:moss_vegetation")
+    names.push("minecraft:pale_moss_vegetation")
+    names.push("minecraft:grass")
+    names.push("minecraft:pale_moss_patch")
+    for i in 0..names.len() {
+        let full = names[i]
+        let bare = tfe_bare(full)
+        let doc = tfe_read(vd_dir, "worldgen/worldgen/feature/${bare}.json")?
+        let idx = tfe_parse_feature_into(mut reg, blocks, tags, vd_dir, doc)?
+        reg.by_name.insert(full.clone(), idx.to_u32())
+    }
+    let grass_doc = tfe_read(vd_dir, "worldgen/worldgen/placed_feature/grass_bonemeal.json")?
+    reg.grass_placed = tfe_parse_placed(mut reg, blocks, tags, vd_dir, grass_doc)?
+    reg.huge_brown_idx = tfe_feature_index(reg, "minecraft:huge_brown_mushroom")?
+    reg.huge_red_idx = tfe_feature_index(reg, "minecraft:huge_red_mushroom")?
+    reg.nylium_bonemeal_idx = tfe_feature_index(reg, "minecraft:nylium_bonemeal")?
+    reg.moss_bonemeal_idx = tfe_feature_index(reg, "minecraft:moss_patch_bonemeal")?
+    reg.pale_moss_bonemeal_idx = tfe_feature_index(reg, "minecraft:pale_moss_patch_bonemeal")?
+    reg.crimson_fungus_planted_idx = tfe_feature_index(reg, "minecraft:crimson_fungus_planted")?
+    reg.warped_fungus_planted_idx = tfe_feature_index(reg, "minecraft:warped_fungus_planted")?
+
+    // Grower table (TreeGrower).
+    tfe_add_grower(mut reg, blocks, "minecraft:oak_sapling",
+        "minecraft:oak=9,minecraft:fancy_oak=1",
+        "", "minecraft:oak_bees_005=9,minecraft:fancy_oak_bees_005=1", "minecraft:oak")?
+    tfe_add_grower(mut reg, blocks, "minecraft:spruce_sapling",
+        "minecraft:spruce=1", "minecraft:mega_spruce=1,minecraft:mega_pine=1", "", "minecraft:spruce")?
+    tfe_add_grower(mut reg, blocks, "minecraft:mangrove_propagule",
+        "minecraft:mangrove=15,minecraft:tall_mangrove=85", "", "", "minecraft:mangrove")?
+    tfe_add_grower(mut reg, blocks, "minecraft:azalea",
+        "minecraft:azalea_tree=1", "", "", "minecraft:azalea_tree")?
+    tfe_add_grower(mut reg, blocks, "minecraft:flowering_azalea",
+        "minecraft:azalea_tree=1", "", "", "minecraft:azalea_tree")?
+    tfe_add_grower(mut reg, blocks, "minecraft:birch_sapling",
+        "minecraft:birch=1", "", "minecraft:birch_bees_005=1", "minecraft:birch")?
+    tfe_add_grower(mut reg, blocks, "minecraft:jungle_sapling",
+        "minecraft:jungle_tree_no_vine=1", "minecraft:mega_jungle_tree=1", "", "minecraft:jungle_tree_no_vine")?
+    tfe_add_grower(mut reg, blocks, "minecraft:acacia_sapling",
+        "minecraft:acacia=1", "", "", "minecraft:acacia")?
+    tfe_add_grower(mut reg, blocks, "minecraft:cherry_sapling",
+        "minecraft:cherry=1", "", "minecraft:cherry_bees_005=1", "minecraft:cherry")?
+    tfe_add_grower(mut reg, blocks, "minecraft:dark_oak_sapling",
+        "", "minecraft:dark_oak=1", "", "")?
+    tfe_add_grower(mut reg, blocks, "minecraft:pale_oak_sapling",
+        "", "minecraft:pale_oak_bonemeal=1", "", "")?
+    tfe_add_grower(mut reg, blocks, "minecraft:poplar_sapling",
+        "minecraft:red_poplar=1,minecraft:orange_poplar=1,minecraft:yellow_poplar=1",
+        "", "", "minecraft:red_poplar")?
+}
+
+priv fn tfe_parse_entry(
+    reg: xb_blocks.TreeFeatureRegistry,
+    entry: str,
+    mut out: Vec<(u32, i32)>,
+) fails { TreeFeatureLoadError } {
+    let eq = try { entry.find("=")? } catch { NotFound { .. } => fail .Message("bad grower entry") }
+    let name = entry[0..eq].clone()
+    let w = try { std.num.parse_i64(entry[eq + 1u64..entry.len()])? } catch {
+        std.Malformed { .. } => fail .Message("bad grower weight"),
+        std.Overflow { .. } => fail .Message("bad grower weight"),
+    }
+    let idx = match reg.by_name.lookup(name) {
+        .Some(v) => v,
+        .None => fail .Message("missing grower feature $name".clone()),
+    }
+    out.push((idx, w.to_i32()))
+}
+
+priv fn tfe_add_grower(
+    mut reg: xb_blocks.TreeFeatureRegistry,
+    blocks: view xb_data.BlockRegistry,
+    block_name: str,
+    trees: str,
+    mega: str,
+    flowers: str,
+    shortest: str,
+) fails { TreeFeatureLoadError } {
+    let bid = match blocks.block_id_by_name(block_name) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let g = xb_blocks.TgGrower.empty()
+    let tree_parts = trees.split(",")
+    for i in 0..tree_parts.len() {
+        if !tree_parts[i].is_empty() {
+            tfe_parse_entry(reg, tree_parts[i], mut g.trees)?
+        }
+    }
+    let mega_parts = mega.split(",")
+    for i in 0..mega_parts.len() {
+        if !mega_parts[i].is_empty() {
+            tfe_parse_entry(reg, mega_parts[i], mut g.mega)?
+        }
+    }
+    let flower_parts = flowers.split(",")
+    for i in 0..flower_parts.len() {
+        if !flower_parts[i].is_empty() {
+            tfe_parse_entry(reg, flower_parts[i], mut g.flowers)?
+        }
+    }
+    if !shortest.is_empty() {
+        if reg.by_name.lookup(shortest) is .Some(fi) {
+            let d = reg.defs[fi.to_u64()]
+            if d.kind == 0u8 {
+                g.min_height = d.tree.base_height
+            }
+        }
+    }
+    reg.growers.insert(bid, move g)
+}
+
+pub fn tree_features_load_server(mut srv: ServerState, vd_dir: str) needs { std.sys.Fs } {
+    let blocks_view: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let tags_view: Option<view xb_data.TagRegistry> = match srv.tags {
+        .Some(t) => .Some(t),
+        .None => .None,
+    }
+    let .Some(blocks) = blocks_view else { return }
+    let reg = xb_blocks.TreeFeatureRegistry.empty()
+    let problem = try {
+        tfe_load_inner(mut reg, vd_dir, blocks, tags_view, srv.stage6.blocks)?
+        ""
+    } catch {
+        TreeFeatureLoadError.Message(m) => m,
+    }
+    if !problem.is_empty() {
+        srv.log_line("trees and bone meal features are off: $problem")
+        return
+    }
+    srv.tree_features = move reg
+}

@@ -1,0 +1,238 @@
+/// Clean OpenSSL 3 TLS 1.2/1.3 HTTPS client wrapper backed by `c_shim/xb_http_tls.c`.
+///
+/// - `get(url, limit)` performs synchronous verified HTTPS GET strictly against
+///   `piston-meta.mojang.com` or `piston-data.mojang.com` (official manifest and
+///   64,187,408-byte server jar). Intended for off-tick bootstrap/update calls.
+/// - `submit(url, json_body, auth_header, loopback_port)` validates strictly
+///   against `discord.com` or `discordapp.com` on port 443, copies bounded input,
+///   and enqueues onto a lazy process-local bounded FIFO pthread without blocking
+///   on network, DNS, or queue capacity.
+/// - `poll_status()` drains the next HTTP status (`100..599`) or negative failure
+///   code from the worker, returning `.None` when empty.
+/// - `shutdown()` performs bounded graceful join and cleanup (safe before first
+///   `submit` and safe to call repeatedly).
+namespace xb_http_tls
+
+pub shareable extern service Native {
+    fn get_begin(url: [u8], limit: u64, mut err_out: [u8]) -> u64 = "xb_http_tls_get_begin";
+    fn get_len(handle: u64) -> i64 = "xb_http_tls_get_len";
+    fn get_copy(handle: u64, mut out: [u8]) -> i64 = "xb_http_tls_get_copy";
+    fn get_free(handle: u64) -> i32 = "xb_http_tls_get_free";
+    fn submit(url: [u8], json_body: [u8], auth_header: [u8], loopback_port: u32) -> i32 = "xb_http_tls_submit";
+    fn poll_status() -> i32 = "xb_http_tls_poll_status";
+    fn shutdown() -> i32 = "xb_http_tls_shutdown";
+}
+
+pub const MAX_URL_LEN: u64 = 2048u64
+pub const MAX_PATH_LEN: u64 = 2048u64
+pub const MAX_POST_BODY_LEN: u64 = 262144u64
+pub const MAX_AUTH_HEADER_LEN: u64 = 2048u64
+pub const MAX_GET_LIMIT: u64 = 134217728u64
+
+priv fn bytes_match_str(data: [u8], start: u64, end: u64, needle: str) -> bool {
+    let span = end - start
+    if span != needle.len() {
+        return false
+    }
+    for i in 0u64..span {
+        if data[start + i] != needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_url_bytes(url: [u8], is_post: bool) -> bool {
+    let url_len = url.len()
+    if url_len < 10u64 || url_len > MAX_URL_LEN {
+        return false
+    }
+    if !bytes_match_str(url, 0u64, 8u64, "https://") {
+        return false
+    }
+    for i in 0u64..url_len {
+        let b = url[i]
+        // Printable ASCII excluding whitespace, CTLs, '\\' (92), and '#' (35).
+        if b < 33u8 || b > 126u8 || b == 92u8 || b == 35u8 {
+            return false
+        }
+    }
+    let slash: u64 = url_len
+    for i in 8u64..url_len {
+        // '/' == 47
+        if url[i] == 47u8 {
+            slash = i
+            break
+        }
+    }
+    if slash == url_len || slash == 8u64 {
+        return false
+    }
+    let path_len = url_len - slash
+    if path_len == 0u64 || path_len > MAX_PATH_LEN {
+        return false
+    }
+    if path_len > 1u64 && url[slash + 1u64] == 47u8 {
+        return false
+    }
+    let colon: u64 = slash
+    for i in 8u64..slash {
+        let b = url[i]
+        // Reject userinfo '@' (64) and query '?' (63) in authority.
+        if b == 64u8 || b == 63u8 {
+            return false
+        }
+        // ':' == 58
+        if b == 58u8 {
+            if colon != slash {
+                return false
+            }
+            colon = i
+        }
+    }
+    let host_end: u64 = slash
+    if colon != slash {
+        if !bytes_match_str(url, colon + 1u64, slash, "443") {
+            return false
+        }
+        host_end = colon
+    }
+    if is_post {
+        bytes_match_str(url, 8u64, host_end, "discord.com") ||
+            bytes_match_str(url, 8u64, host_end, "discordapp.com")
+    } else {
+        bytes_match_str(url, 8u64, host_end, "piston-meta.mojang.com") ||
+            bytes_match_str(url, 8u64, host_end, "piston-data.mojang.com")
+    }
+}
+
+priv fn validate_auth_bytes(auth: [u8]) -> bool {
+    let auth_len = auth.len()
+    if auth_len == 0u64 {
+        return true
+    }
+    if auth_len > MAX_AUTH_HEADER_LEN {
+        return false
+    }
+    // Reject leading or trailing space (32).
+    if auth[0u64] == 32u8 || auth[auth_len - 1u64] == 32u8 {
+        return false
+    }
+    for i in 0u64..auth_len {
+        let b = auth[i]
+        // Reject CRLF, HTAB, NUL, DEL, controls, and non-ASCII.
+        if b < 32u8 || b > 126u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_get_url(url: str) -> bool {
+    let b = std.bytes.of_str(url)
+    validate_url_bytes(b.view_of(), false)
+}
+
+pub fn validate_post_url(url: str) -> bool {
+    let b = std.bytes.of_str(url)
+    validate_url_bytes(b.view_of(), true)
+}
+
+pub fn validate_auth_header(auth_header: str) -> bool {
+    let b = std.bytes.of_str(auth_header)
+    validate_auth_bytes(b.view_of())
+}
+
+priv fn err_from_buf(buf: std.bytes.Bytes) -> str {
+    let view = buf.view_of()
+    let end = std.bytes.find_byte(view, 0u64, view.len(), 0u8)
+    if end == 0u64 {
+        return "https get failed"
+    }
+    std.text.from_utf8_lossy(view[0u64..end])
+}
+
+/// Verified synchronous HTTPS GET for allowlisted official Mojang hosts only
+/// (`piston-meta.mojang.com`, `piston-data.mojang.com` on port 443).
+pub fn get(url: str, limit: u64) -> Result<Vec<u8>, str> needs { Native } {
+    if limit == 0u64 {
+        return .Err("limit must be positive")
+    }
+    if limit > MAX_GET_LIMIT {
+        return .Err("limit exceeds maximum allowed size")
+    }
+    let url_b = std.bytes.of_str(url)
+    let url_v = url_b.view_of()
+    if !validate_url_bytes(url_v, false) {
+        return .Err("url rejected by get allowlist")
+    }
+    let err_buf = std.bytes.Bytes.zeroed(256u64)
+    let handle = Native.get_begin(url_v, limit, mut err_buf.slice_mut(0u64, 256u64))
+    if handle == 0u64 {
+        return .Err(err_from_buf(err_buf))
+    }
+    let len_i = Native.get_len(handle)
+    if len_i < 0i64 {
+        let _ = Native.get_free(handle)
+        return .Err("https response length invalid")
+    }
+    let body_len = len_i.to_u64()
+    if body_len > limit {
+        let _ = Native.get_free(handle)
+        return .Err("https response exceeded limit")
+    }
+    if body_len == 0u64 {
+        let _ = Native.get_free(handle)
+        return .Ok(Vec.new())
+    }
+    let out = std.bytes.Bytes.zeroed(body_len)
+    let copied = Native.get_copy(handle, mut out.slice_mut(0u64, body_len))
+    let _ = Native.get_free(handle)
+    if copied != len_i {
+        return .Err("https response copy failed")
+    }
+    let buf = out
+    .Ok(std.bytes.Bytes.into_vec(move buf))
+}
+
+/// Non-blocking enqueue of a verified HTTPS POST to exact `discord.com` or
+/// `discordapp.com` on port 443.  Returns `false` on validation rejection,
+/// shutdown, or queue saturation without blocking on network, DNS, or queue.
+/// When `loopback_port > 0`, ONLY validated Discord connections are redirected
+/// to `127.0.0.1:loopback_port` while keeping original SNI, hostname check,
+/// `Host`, and path.
+pub fn submit(url: str, json_body: str, auth_header: str, loopback_port: u16) -> bool needs { Native } {
+    let url_b = std.bytes.of_str(url)
+    let url_v = url_b.view_of()
+    if !validate_url_bytes(url_v, true) {
+        return false
+    }
+    let body_b = std.bytes.of_str(json_body)
+    let body_v = body_b.view_of()
+    if body_v.len() > MAX_POST_BODY_LEN {
+        return false
+    }
+    let auth_b = std.bytes.of_str(auth_header)
+    let auth_v = auth_b.view_of()
+    if !validate_auth_bytes(auth_v) {
+        return false
+    }
+    Native.submit(url_v, body_v, auth_v, loopback_port.to_u32()) != 0i32
+}
+
+/// Returns the next completed HTTP status (`100..599`) or negative failure code
+/// from the background worker FIFO, or `.None` when empty.
+pub fn poll_status() -> Option<i32> needs { Native } {
+    let st = Native.poll_status()
+    if st == 0i32 {
+        .None
+    } else {
+        .Some(st)
+    }
+}
+
+/// Bounded graceful join and cleanup of the lazy background POST worker.
+/// Safe when called before any `submit` and safe when called repeatedly.
+pub fn shutdown() needs { Native } {
+    let _ = Native.shutdown()
+}

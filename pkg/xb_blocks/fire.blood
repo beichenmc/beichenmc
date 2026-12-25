@@ -1,0 +1,483 @@
+/// Vanilla 26.4.1 Fire subsystem (`block_update` / `fire`), shared by both `xb_probe`
+/// and live world ticks. Pure package module (zero host capabilities, zero `Fs`/`Stdio`).
+namespace xb_blocks
+
+/// Live-world overrides for fire and lava random-tick evaluation.
+/// `ObuFireEnv.oracle(dimension)` reproduces the sparse-oracle defaults (`-3..=3` loaded chunks,
+/// plains biome, normal difficulty, `tnt_explodes = true`, `can_spread_fire_around = true`).
+@derive(Copy, Eq, Show)
+pub struct ObuFireEnv {
+    pub live_mode: bool,
+    pub can_spread_fire_around: bool,
+    pub block_spread_allowed: bool,
+    pub increased_burnout: bool,
+    pub difficulty_id: i32,
+    pub tnt_explodes: bool,
+    pub rain_biome_allows: bool,
+    pub min_y: i32,
+    pub max_y: i32,
+}
+
+/// Default sparse-oracle environment matching the `xb_probe` `block_update` / `fire` harness.
+pub fn ObuFireEnv.oracle(dimension: str) -> ObuFireEnv {
+    let nether_or_end = dimension == "minecraft:the_nether" || dimension == "minecraft:the_end"
+    ObuFireEnv {
+        live_mode: false,
+        can_spread_fire_around: true,
+        block_spread_allowed: true,
+        increased_burnout: false,
+        difficulty_id: 2i32,
+        tnt_explodes: true,
+        rain_biome_allows: true,
+        min_y: if nether_or_end { 0i32 } else { -64i32 },
+        max_y: if nether_or_end { 256i32 } else { 320i32 },
+    }
+}
+
+/// Typed side-effect events queued into `ObuLevel.fire_events` when `l.live` is `true`
+/// instead of appending strings to `ObuLevel.log`.
+@derive(Show)
+pub enum ObuFireEvent {
+    ScheduleFireTick { x: i32, y: i32, z: i32, delay: i64, priority: i32 }
+    PrimeTnt { x: i32, y: i32, z: i32, launch_angle: f64 }
+    Sound { x: i32, y: i32, z: i32, name: str }
+    GameEvent { x: i32, y: i32, z: i32, name: str }
+}
+
+priv fn obu_active_fire_env(l: ObuLevel) -> ObuFireEnv {
+    if l.live { l.fire_env } else { ObuFireEnv.oracle(l.dimension) }
+}
+
+pub fn obu_fire_can_survive(facts: ObuFacts, l: ObuLevel, state: u32, x: i32, y: i32, z: i32) -> bool {
+    let below = l.get_block(x, y - 1, z)
+    if obu_state_name(facts, state) == "minecraft:soul_fire" {
+        return obu_state_has_tag(facts, below, OBU_TAG_SOUL_FIRE_BASE_BLOCKS)
+    }
+    if obu_sturdy(facts, below, 1i32) { return true }
+    for i in 0..6i32 {
+        let (dx, dy, dz) = obu_dir_step(i)
+        let nb = l.get_block(x + dx, y + dy, z + dz)
+        if obu_can_burn(facts, nb) { return true }
+    }
+    false
+}
+
+pub fn obu_fire_state_for_pos(facts: ObuFacts, l: ObuLevel, x: i32, y: i32, z: i32) -> u32 {
+    let below = l.get_block(x, y - 1, z)
+    if obu_state_has_tag(facts, below, OBU_TAG_SOUL_FIRE_BASE_BLOCKS) {
+        return obu_default_state(facts, "minecraft:soul_fire")
+    }
+    let state = obu_default_state(facts, "minecraft:fire")
+    if !obu_sturdy(facts, below, 1i32) && !obu_can_burn(facts, below) {
+        for i in 2..6i32 {
+            let (dx, dy, dz) = obu_dir_step(i)
+            let nb = l.get_block(x + dx, y + dy, z + dz)
+            if obu_can_burn(facts, nb) {
+                state = obu_with_prop(facts, state, obu_dir_prop_name(i), "true")
+            }
+        }
+        let above = l.get_block(x, y + 1, z)
+        if obu_can_burn(facts, above) {
+            state = obu_with_prop(facts, state, "up", "true")
+        }
+    }
+    state
+}
+
+pub fn obu_fire_state_with_age(facts: ObuFacts, l: ObuLevel, x: i32, y: i32, z: i32, age: i32) -> u32 {
+    let st = obu_fire_state_for_pos(facts, l, x, y, z)
+    if obu_state_name(facts, st) == "minecraft:fire" {
+        let clamped = if age < 0i32 { 0i32 } else if age > 15i32 { 15i32 } else { age }
+        return obu_with_prop(facts, st, "age", "$clamped")
+    }
+    st
+}
+
+// ---------------------------------------------------------------------------
+// Lava random tick: `canSpreadFireAround` gate, loaded-chunk guards,
+// `blocks_lava_fire_spread` tag, and `ignitedByLava` flammability.
+// ---------------------------------------------------------------------------
+
+priv fn obu_is_loaded_in(l: ObuLevel, env: ObuFireEnv, x: i32, y: i32, z: i32) -> bool {
+    if y < env.min_y || y >= env.max_y { return false }
+    let cx = x >> 4
+    let cz = z >> 4
+    if l.live {
+        return l.world.contains_chunk(xb_math.ChunkPos.new(cx, cz))
+    }
+    cx >= -3i32 && cx <= 3i32 && cz >= -3i32 && cz <= 3i32
+}
+
+pub fn obu_is_loaded(l: ObuLevel, x: i32, y: i32, z: i32) -> bool {
+    obu_is_loaded_in(l, obu_active_fire_env(l), x, y, z)
+}
+
+priv fn obu_can_spread_fire_around(l: ObuLevel, env: ObuFireEnv) -> bool {
+    let _ = l
+    env.can_spread_fire_around
+}
+
+priv fn obu_block_spread_allowed(
+    l: ObuLevel,
+    env: ObuFireEnv,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+    block: str,
+) -> bool {
+    let _ = l
+    let _ = sx
+    let _ = sy
+    let _ = sz
+    let _ = tx
+    let _ = ty
+    let _ = tz
+    let _ = block
+    env.block_spread_allowed
+}
+
+priv fn obu_lava_flammable(
+    facts: ObuFacts,
+    l: ObuLevel,
+    env: ObuFireEnv,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    let sti = obu_get_loaded_block(l, env, x, y, z)
+    if sti < 0i32 { return false }
+    let idx = sti.to_u64()
+    if idx < facts.rows.len() {
+        return facts.rows[idx].ignited_lava
+    }
+    false
+}
+
+priv fn obu_has_flammable_neighbor(
+    facts: ObuFacts,
+    l: ObuLevel,
+    env: ObuFireEnv,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    for i in 0..6i32 {
+        let (dx, dy, dz) = obu_dir_step(i)
+        if obu_lava_flammable(facts, l, env, x + dx, y + dy, z + dz) { return true }
+    }
+    false
+}
+
+pub fn obu_lava_random_tick(mut l: ObuLevel, facts: ObuFacts, x: i32, y: i32, z: i32) {
+    let env = obu_active_fire_env(l)
+    if !obu_can_spread_fire_around(l, env) {
+        return
+    }
+    let passes = l.rng.next_int_bounded(3i32)
+    if passes > 0i32 {
+        let tx = x
+        let ty = y
+        let tz = z
+        for _ in 0..passes {
+            let dx = l.rng.next_int_bounded(3i32) - 1i32
+            let dz = l.rng.next_int_bounded(3i32) - 1i32
+            tx += dx
+            ty += 1i32
+            tz += dz
+            let sti = obu_get_loaded_block(l, env, tx, ty, tz)
+            if sti < 0i32 { return }
+            let st = sti.to_u32()
+            if obu_is_air(facts, st) {
+                if obu_has_flammable_neighbor(facts, l, env, tx, ty, tz)
+                    && obu_block_spread_allowed(l, env, x, y, z, tx, ty, tz, "minecraft:lava") {
+                    let fire = obu_fire_state_for_pos(facts, l, tx, ty, tz)
+                    let _ = obu_set_block(mut l, facts, tx, ty, tz, fire, 3u32)
+                    return
+                }
+            } else if obu_state_has_tag(facts, st, OBU_TAG_BLOCKS_LAVA_FIRE_SPREAD) {
+                return
+            }
+        }
+    } else {
+        for _ in 0..3i32 {
+            let dx = l.rng.next_int_bounded(3i32) - 1i32
+            let dz = l.rng.next_int_bounded(3i32) - 1i32
+            let tx = x + dx
+            let tz = z + dz
+            if !obu_is_loaded_in(l, env, tx, y, tz) { return }
+            let above = l.get_block(tx, y + 1i32, tz)
+            if obu_is_air(facts, above)
+                && obu_lava_flammable(facts, l, env, tx, y, tz)
+                && obu_is_loaded_in(l, env, tx, y + 1i32, tz)
+                && obu_block_spread_allowed(l, env, x, y, z, tx, y + 1i32, tz, "minecraft:lava") {
+                // The horizontal ignition branch samples the fire state at the fuel, then
+                // places it one cell higher (soul soil under the fuel can select soul fire).
+                let fire = obu_fire_state_for_pos(facts, l, tx, y, tz)
+                let _ = obu_set_block(mut l, facts, tx, y + 1i32, tz, fire, 3u32)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Weather precipitation check (`Level.isRainingAt` and `FireBlock.isNearRain`).
+// Live calls scan only the target column of `l.world` up to `col.world_surface`;
+// sparse oracle calls scan `l.blocks` in chunks `-3..=3`.
+// ---------------------------------------------------------------------------
+
+priv fn obu_raining_at_in(
+    l: ObuLevel,
+    facts: ObuFacts,
+    env: ObuFireEnv,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    if !l.raining || !env.rain_biome_allows { return false }
+    if l.sky_light < 15u8 { return false }
+    let cx = x >> 4
+    let cz = z >> 4
+    if l.live {
+        let .Some(col) = l.world.get_chunk_view(xb_math.ChunkPos.new(cx, cz)) else { return false }
+        let lx = (x & 15).to_u64()
+        let lz = (z & 15).to_u64()
+        let top_y = col.world_surface.first_available(lx, lz)
+        let col_max = col.max_y()
+        let limit_y = if top_y < col_max { top_y } else { col_max }
+        let py = if y < col.min_y { col.min_y } else { y }
+        while py < limit_y {
+            let st = col.get_block(lx, py, lz)
+            if st != 0u32 {
+                if obu_state_has_tag(facts, st, OBU_TAG_BLOCKS_MOTION)
+                    || obu_has_fluid_state(facts, st) {
+                    return false
+                }
+            }
+            py += 1i32
+        }
+        return true
+    }
+    // Sparse-oracle fallback: loaded chunks are `-3..=3` in the plains biome.
+    if cx < -3i32 || cx > 3i32 || cz < -3i32 || cz > 3i32 { return false }
+    let keys = l.blocks.keys_view()
+    for i in 0..keys.len() {
+        let p = xb_math.BlockPos.unpack_long(keys[i])
+        if p.x == x && p.z == z && p.y >= y {
+            let st = l.get_block(p.x, p.y, p.z)
+            if obu_state_has_tag(facts, st, OBU_TAG_BLOCKS_MOTION)
+                || obu_has_fluid_state(facts, st) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn obu_raining_at(l: ObuLevel, facts: ObuFacts, x: i32, y: i32, z: i32) -> bool {
+    obu_raining_at_in(l, facts, obu_active_fire_env(l), x, y, z)
+}
+
+priv fn obu_is_near_rain_in(
+    l: ObuLevel,
+    facts: ObuFacts,
+    env: ObuFireEnv,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    obu_raining_at_in(l, facts, env, x, y, z)
+        || obu_raining_at_in(l, facts, env, x - 1i32, y, z)
+        || obu_raining_at_in(l, facts, env, x + 1i32, y, z)
+        || obu_raining_at_in(l, facts, env, x, y, z - 1i32)
+        || obu_raining_at_in(l, facts, env, x, y, z + 1i32)
+}
+
+pub fn obu_is_near_rain(l: ObuLevel, facts: ObuFacts, x: i32, y: i32, z: i32) -> bool {
+    obu_is_near_rain_in(l, facts, obu_active_fire_env(l), x, y, z)
+}
+
+pub fn obu_infiniburn(l: ObuLevel, facts: ObuFacts, below: u32) -> bool {
+    let bit = if l.dimension == "minecraft:the_nether" { OBU_TAG_INFINIBURN_NETHER }
+        else if l.dimension == "minecraft:the_end" { OBU_TAG_INFINIBURN_END }
+        else { OBU_TAG_INFINIBURN_OVERWORLD }
+    obu_state_has_tag(facts, below, bit)
+}
+
+// ---------------------------------------------------------------------------
+// FireBlock.tick: burnout, ignition, TNT priming.
+// ---------------------------------------------------------------------------
+
+priv fn obu_burnout_dir_at(k: u32) -> i32 {
+    if k == 0u32 { 5i32 }
+    else if k == 1u32 { 4i32 }
+    else if k == 2u32 { 0i32 }
+    else if k == 3u32 { 1i32 }
+    else if k == 4u32 { 2i32 }
+    else { 3i32 }
+}
+
+priv fn obu_increased_burnout(l: ObuLevel, env: ObuFireEnv) -> bool {
+    let _ = l
+    env.increased_burnout
+}
+
+priv fn obu_burnout_chance(k: u32, increased: bool) -> i32 {
+    let base = if k == 2u32 || k == 3u32 { 250i32 } else { 300i32 }
+    if increased { base - 50i32 } else { base }
+}
+
+priv fn obu_difficulty_id(l: ObuLevel, env: ObuFireEnv) -> i32 {
+    let _ = l
+    env.difficulty_id
+}
+
+priv fn obu_prime_tnt(mut l: ObuLevel, env: ObuFireEnv, x: i32, y: i32, z: i32) {
+    if !env.tnt_explodes {
+        return
+    }
+    // `TntBlock.prime` draws the launch angle double, spawns PrimedTnt, plays
+    // TNT_PRIMED at the bottom centre, then posts PRIME_FUSE.
+    let angle = l.rng.next_double()
+    if l.live {
+        l.fire_events.push(.PrimeTnt { x, y, z, launch_angle: angle })
+        l.fire_events.push(.Sound { x, y, z, name: "minecraft:entity.tnt.primed" })
+        l.fire_events.push(.GameEvent { x, y, z, name: "minecraft:prime_fuse" })
+    } else {
+        l.spawn_entity("minecraft:tnt")
+        l.sound_at(x, y, z, "minecraft:entity.tnt.primed")
+        l.game_event(x, y, z, "minecraft:prime_fuse")
+    }
+}
+
+priv fn obu_check_burn_out(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    env: ObuFireEnv,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    nx: i32,
+    ny: i32,
+    nz: i32,
+    chance: i32,
+    age: i32,
+) {
+    let old = l.get_block(nx, ny, nz)
+    let odds = obu_flammability(facts, old).1
+    let roll = l.rng.next_int_bounded(chance)
+    if roll >= odds { return }
+    if !obu_block_spread_allowed(l, env, sx, sy, sz, nx, ny, nz, "minecraft:fire") { return }
+    let young = l.rng.next_int_bounded(age + 10i32)
+    if young < 5i32 && !obu_raining_at_in(l, facts, env, nx, ny, nz) {
+        let bump = l.rng.next_int_bounded(5i32) / 4i32
+        let na = if age + bump > 15i32 { 15i32 } else { age + bump }
+        let ns = obu_fire_state_with_age(facts, l, nx, ny, nz, na)
+        let _ = obu_set_block(mut l, facts, nx, ny, nz, ns, 3u32)
+    } else {
+        let _ = obu_set_block(mut l, facts, nx, ny, nz, 0u32, 3u32)
+    }
+    if obu_state_name(facts, old) == "minecraft:tnt" {
+        obu_prime_tnt(mut l, env, nx, ny, nz)
+    }
+}
+
+pub fn obu_fire_tick(mut l: ObuLevel, facts: ObuFacts, x: i32, y: i32, z: i32) {
+    let env = obu_active_fire_env(l)
+    let state = l.get_block(x, y, z)
+    if obu_state_name(facts, state) != "minecraft:fire" { return }
+    let delay = 30i64 + l.rng.next_int_bounded(10i32).to_i64()
+    if l.live {
+        l.fire_events.push(.ScheduleFireTick { x, y, z, delay, priority: 0i32 })
+    } else {
+        l.schedule_block_tick(x, y, z, "minecraft:fire", delay, 0i32)
+    }
+    if !obu_can_spread_fire_around(l, env) { return }
+    if !obu_fire_can_survive(facts, l, state, x, y, z) {
+        let _ = obu_set_block(mut l, facts, x, y, z, 0u32, 3u32)
+    }
+    let below = l.get_block(x, y - 1i32, z)
+    let infini = obu_infiniburn(l, facts, below)
+    let age = obu_prop_int(facts, state, "age", 0i32)
+    if !infini && l.raining && obu_is_near_rain_in(l, facts, env, x, y, z) {
+        let roll = l.rng.next_float()
+        if roll < 0.2f32 + age.to_f32() * 0.03f32 {
+            let _ = obu_set_block(mut l, facts, x, y, z, 0u32, 3u32)
+            return
+        }
+    }
+    let bump = l.rng.next_int_bounded(3i32) / 2i32
+    let new_age = if age + bump > 15i32 { 15i32 } else { age + bump }
+    if new_age != age {
+        let ns = obu_with_prop(facts, state, "age", "$new_age")
+        let _ = obu_set_block(mut l, facts, x, y, z, ns, 260u32)
+    }
+    if !infini {
+        let any_burn = false
+        for i in 0..6i32 {
+            let (dx, dy, dz) = obu_dir_step(i)
+            let nb = l.get_block(x + dx, y + dy, z + dz)
+            if obu_can_burn(facts, nb) { any_burn = true }
+        }
+        if !any_burn {
+            if !obu_sturdy(facts, below, 1i32) || age > 3i32 {
+                let _ = obu_set_block(mut l, facts, x, y, z, 0u32, 3u32)
+            }
+            return
+        }
+        if age == 15i32 {
+            let roll = l.rng.next_int_bounded(4i32)
+            if roll == 0i32 && !obu_can_burn(facts, below) {
+                let _ = obu_set_block(mut l, facts, x, y, z, 0u32, 3u32)
+                return
+            }
+        }
+    }
+    let increased = obu_increased_burnout(l, env)
+    for k in 0..6u32 {
+        let dir_idx = obu_burnout_dir_at(k)
+        let (dx, dy, dz) = obu_dir_step(dir_idx)
+        let chance = obu_burnout_chance(k, increased)
+        obu_check_burn_out(mut l, facts, env, x, y, z, x + dx, y + dy, z + dz, chance, age)
+    }
+    let difficulty = obu_difficulty_id(l, env)
+    let raining_now = l.raining
+    for dx in -1i32..=1i32 {
+        for dz in -1i32..=1i32 {
+            for dy in -1i32..=4i32 {
+                if dx == 0i32 && dy == 0i32 && dz == 0i32 { continue }
+                let rate = 100i32
+                if dy > 1i32 { rate += (dy - 1i32) * 100i32 }
+                let tx = x + dx
+                let ty = y + dy
+                let tz = z + dz
+                let target = l.get_block(tx, ty, tz)
+                if !obu_is_air(facts, target) { continue }
+                let odds_here = 0i32
+                for fi in 0..6i32 {
+                    let (fx, fy, fz) = obu_dir_step(fi)
+                    let nb = l.get_block(tx + fx, ty + fy, tz + fz)
+                    let fl = obu_flammability(facts, nb)
+                    if fl.0 > odds_here { odds_here = fl.0 }
+                }
+                if odds_here <= 0i32 { continue }
+                let base_odds = (odds_here + 40i32 + difficulty * 7i32) / (age + 30i32)
+                let odds = if increased { base_odds / 2i32 } else { base_odds }
+                if odds <= 0i32 { continue }
+                let roll = l.rng.next_int_bounded(rate)
+                if roll <= odds {
+                    if !raining_now || !obu_is_near_rain_in(l, facts, env, tx, ty, tz) {
+                        let bump3 = l.rng.next_int_bounded(5i32) / 4i32
+                        let sa = if age + bump3 > 15i32 { 15i32 } else { age + bump3 }
+                        if obu_block_spread_allowed(l, env, x, y, z, tx, ty, tz, "minecraft:fire") {
+                            let ns = obu_fire_state_with_age(facts, l, tx, ty, tz, sa)
+                            let _ = obu_set_block(mut l, facts, tx, ty, tz, ns, 3u32)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

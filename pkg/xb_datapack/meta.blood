@@ -1,0 +1,313 @@
+/// `pack.mcmeta` parser/validator and canonical datapack resource ID utilities.
+namespace xb_datapack
+
+priv fn parse_format_value(c: std.json.Cursor, field_name: str) -> PackFormat fails { DatapackError } {
+    let k = try { c.kind()? } catch {
+        std.json.Bad { .. } => { fail .InvalidMeta("bad JSON for $field_name") },
+    }
+    if k == .Number {
+        let major = try { c.as_i64()? } catch {
+            std.json.Bad { .. } => { fail .InvalidMeta("expected integer for $field_name") },
+        }
+        return PackFormat.from_major(major)
+    }
+    if k == .Array {
+        let cur = c
+        let first = try { cur.next_elem()? } catch {
+            std.json.Bad { .. } => { fail .InvalidMeta("bad array for $field_name") },
+        }
+        let .Some(c0) = first else {
+            fail .InvalidMeta("empty format array for $field_name")
+        }
+        let major = try { c0.as_i64()? } catch {
+            std.json.Bad { .. } => { fail .InvalidMeta("expected major integer in $field_name") },
+        }
+        let second = try { cur.next_elem()? } catch {
+            std.json.Bad { .. } => { fail .InvalidMeta("bad minor element in $field_name") },
+        }
+        let minor: i64 = match second {
+            .Some(c1) => {
+                try { c1.as_i64()? } catch {
+                    std.json.Bad { .. } => { fail .InvalidMeta("expected minor integer in $field_name") },
+                }
+            },
+            .None => 0,
+        }
+        return PackFormat.new(major, minor)
+    }
+    fail .InvalidMeta("expected integer or [major, minor] array for $field_name")
+}
+
+priv fn parse_supported_formats(c: std.json.Cursor) -> (PackFormat, PackFormat) fails { DatapackError } {
+    let k = try { c.kind()? } catch {
+        std.json.Bad { .. } => { fail .InvalidMeta("bad supported_formats") },
+    }
+    if k == .Number {
+        let n = try { c.as_i64()? } catch {
+            std.json.Bad { .. } => { fail .InvalidMeta("bad supported_formats integer") },
+        }
+        let f = PackFormat.from_major(n)
+        return (f, f)
+    }
+    if k == .Array {
+        let cur = c
+        let e0 = try { cur.next_elem()? } catch {
+            std.json.Bad { .. } => { fail .InvalidMeta("bad supported_formats array") },
+        }
+        let .Some(c0) = e0 else {
+            fail .InvalidMeta("empty supported_formats array")
+        }
+        let min_v = try { c0.as_i64()? } catch {
+            std.json.Bad { .. } => { fail .InvalidMeta("bad supported_formats min") },
+        }
+        let e1 = try { cur.next_elem()? } catch {
+            std.json.Bad { .. } => { fail .InvalidMeta("bad supported_formats array") },
+        }
+        let max_v: i64 = match e1 {
+            .Some(c1) => {
+                try { c1.as_i64()? } catch {
+                    std.json.Bad { .. } => { fail .InvalidMeta("bad supported_formats max") },
+                }
+            },
+            .None => min_v,
+        }
+        return (PackFormat.from_major(min_v), PackFormat.from_major(max_v))
+    }
+    if k == .Object {
+        let opt_min = try { c.opt_i64("min_inclusive")? } catch {
+            std.json.Bad { .. } => { fail .InvalidMeta("bad supported_formats.min_inclusive") },
+        }
+        let opt_max = try { c.opt_i64("max_inclusive")? } catch {
+            std.json.Bad { .. } => { fail .InvalidMeta("bad supported_formats.max_inclusive") },
+        }
+        let .Some(min_v) = opt_min else {
+            fail .InvalidMeta("missing supported_formats.min_inclusive")
+        }
+        let .Some(max_v) = opt_max else {
+            fail .InvalidMeta("missing supported_formats.max_inclusive")
+        }
+        return (PackFormat.from_major(min_v), PackFormat.from_major(max_v))
+    }
+    fail .InvalidMeta("unsupported supported_formats shape")
+}
+
+priv fn parse_description(c: std.json.Cursor) -> str fails { DatapackError } {
+    let opt = try { c.opt_field("description")? } catch {
+        std.json.Bad { .. } => { fail .InvalidMeta("bad description field") },
+    }
+    let .Some(dc) = opt else {
+        return ""
+    }
+    let k = try { dc.kind()? } catch {
+        std.json.Bad { .. } => { fail .InvalidMeta("bad description value") },
+    }
+    if k == .Str {
+        return try { dc.as_str()? } catch {
+            std.json.Bad { .. } => { fail .InvalidMeta("bad description string") },
+        }
+    }
+    if k == .Object {
+        let opt_text = try { dc.opt_str("text")? } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if opt_text is .Some(t) {
+            return t
+        }
+        let raw = try { dc.raw()? } catch {
+            std.json.Bad { .. } => { fail .InvalidMeta("bad description object") },
+        }
+        return try { std.text.from_utf8_slice(raw)? } catch {
+            std.Malformed { .. } => { fail .InvalidMeta("description is not valid UTF-8") },
+        }
+    }
+    if k == .Array {
+        let raw = try { dc.raw()? } catch {
+            std.json.Bad { .. } => { fail .InvalidMeta("bad description array") },
+        }
+        return try { std.text.from_utf8_slice(raw)? } catch {
+            std.Malformed { .. } => { fail .InvalidMeta("description is not valid UTF-8") },
+        }
+    }
+    fail .InvalidMeta("description must be string or text component")
+}
+
+/// Parses and validates `pack.mcmeta` bytes (pure, zero `needs`).
+///
+/// Supports both modern MC 26.4 `min_format` / `max_format` (int or `[major, minor]`)
+/// and legacy `pack_format` + optional `supported_formats` (int, `[min, max]`, or
+/// `{min_inclusive, max_inclusive}`).
+pub fn parse_pack_mcmeta(bytes: [u8]) -> PackMeta fails { DatapackError } {
+    let root = std.json.Cursor.new(bytes)
+    let rk = try { root.kind()? } catch {
+        std.json.Bad { .. } => { fail .InvalidMeta("pack.mcmeta is not valid JSON") },
+    }
+    if rk != .Object {
+        fail .InvalidMeta("pack.mcmeta root must be a JSON object")
+    }
+    let pack = try { root.field("pack")? } catch {
+        std.json.Bad { .. } => { fail .InvalidMeta("pack.mcmeta missing 'pack' object") },
+    }
+    let pk = try { pack.kind()? } catch {
+        std.json.Bad { .. } => { fail .InvalidMeta("pack.mcmeta 'pack' is invalid") },
+    }
+    if pk != .Object {
+        fail .InvalidMeta("pack.mcmeta 'pack' must be an object")
+    }
+
+    let description = parse_description(pack)?
+    let pack_format = try { pack.opt_i64("pack_format")? } catch {
+        std.json.Bad { .. } => { fail .InvalidMeta("bad pack_format integer") },
+    }
+    let opt_min = try { pack.opt_field("min_format")? } catch {
+        std.json.Bad { .. } => { fail .InvalidMeta("bad min_format field") },
+    }
+    let opt_max = try { pack.opt_field("max_format")? } catch {
+        std.json.Bad { .. } => { fail .InvalidMeta("bad max_format field") },
+    }
+    let opt_sup = try { pack.opt_field("supported_formats")? } catch {
+        std.json.Bad { .. } => { fail .InvalidMeta("bad supported_formats field") },
+    }
+
+    let min_fmt: PackFormat = PackFormat.from_major(0)
+    let max_fmt: PackFormat = PackFormat.from_major(0)
+    let have_range = false
+
+    if opt_min.is_some() || opt_max.is_some() {
+        let .Some(min_c) = opt_min else {
+            fail .InvalidMeta("max_format requires min_format")
+        }
+        let .Some(max_c) = opt_max else {
+            fail .InvalidMeta("min_format requires max_format")
+        }
+        min_fmt = parse_format_value(min_c, "min_format")?
+        max_fmt = parse_format_value(max_c, "max_format")?
+        have_range = true
+    } else if opt_sup is .Some(sup_c) {
+        let (sf_min, sf_max) = parse_supported_formats(sup_c)?
+        min_fmt = sf_min
+        max_fmt = sf_max
+        have_range = true
+    } else if pack_format is .Some(pf) {
+        min_fmt = PackFormat.from_major(pf)
+        max_fmt = PackFormat.from_major(pf)
+        have_range = true
+    }
+
+    if !have_range {
+        fail .InvalidMeta("pack.mcmeta must declare min_format/max_format or pack_format")
+    }
+    if !PackFormat.le(min_fmt, max_fmt) {
+        fail .InvalidMeta("pack.mcmeta min_format exceeds max_format")
+    }
+
+    PackMeta {
+        description,
+        pack_format,
+        min_format: min_fmt,
+        max_format: max_fmt,
+    }
+}
+
+/// Returns `true` when the pack's supported format range overlaps `config`.
+pub fn is_pack_compatible(meta: PackMeta, config: LoadConfig) -> bool {
+    meta.max_format.major >= config.min_supported_format
+        && meta.min_format.major <= config.max_supported_format
+}
+
+/// Strips an optional `file/` prefix so `"alpha"` and `"file/alpha"` match uniformly.
+pub fn normalize_pack_key(raw: str) -> str {
+    if raw.starts_with("file/") && raw.len() > 5 {
+        raw[5..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+/// Validates a Minecraft resource namespace (`[a-z0-9_.-]+`).
+pub fn is_valid_namespace(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 95
+            || b == 45
+            || b == 46
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a Minecraft resource path (`[a-z0-9_./-]+`, no leading/trailing `/`, no `..`).
+pub fn is_valid_resource_path(s: str) -> bool {
+    if s.is_empty() || s.starts_with("/") || s.ends_with("/") {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 95
+            || b == 45
+            || b == 46
+            || b == 47
+        if !ok {
+            return false
+        }
+    }
+    let parts = s.split("/")
+    for i in 0..parts.len() {
+        if parts[i].is_empty() || parts[i] == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// Normalizes a tag or resource identifier (strips optional leading `#`, defaults missing
+/// namespace to `minecraft:`).
+pub fn canonical_id(raw: str) -> str {
+    let s = if raw.starts_with("#") {
+        raw[1..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    if s.contains(":") {
+        s
+    } else {
+        "minecraft:$s"
+    }
+}
+
+/// Strips a trailing extension (e.g. `.json`, `.mcfunction`) when present.
+pub fn strip_ext(path: str, ext: str) -> str {
+    if path.ends_with(ext) && path.len() > ext.len() {
+        path[0..(path.len() - ext.len())].clone()
+    } else {
+        path.clone()
+    }
+}
+
+/// Splits `data/<ns>/<rest>` into `(ns, rest)` when the path matches.
+pub fn split_data_entry(rel_path: str) -> Option<(str, str)> {
+    if !rel_path.starts_with("data/") {
+        return .None
+    }
+    let after_data = rel_path[5..rel_path.len()]
+    let slash = try { after_data.find("/")? } catch {
+        NotFound => { return .None },
+    }
+    let ns = after_data[0..slash].clone()
+    if !is_valid_namespace(ns) {
+        return .None
+    }
+    let rest = after_data[(slash + 1)..after_data.len()].clone()
+    if rest.is_empty() {
+        return .None
+    }
+    .Some((ns, rest))
+}

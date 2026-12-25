@@ -1,0 +1,2598 @@
+/// Vanilla advancement criterion predicates: item, entity, block, location,
+/// distance, damage source/damage, and loot-condition lists. Pure package.
+namespace xb_advancements
+
+// ---------------------------------------------------------------------------
+// Identifier helpers
+// ---------------------------------------------------------------------------
+
+pub fn norm_id(raw: str) -> str {
+    let s = raw.trim()
+    if s.contains(":") {
+        s.clone()
+    } else {
+        "minecraft:$s"
+    }
+}
+
+pub fn strip_hash(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("#") {
+        s[1..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounds
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct IntBounds {
+    pub min: Option<i64>,
+    pub max: Option<i64>,
+}
+
+pub fn IntBounds.any() -> IntBounds {
+    IntBounds { min: .None, max: .None }
+}
+
+pub fn IntBounds.matches(b: IntBounds, v: i64) -> bool {
+    if b.min is .Some(lo) {
+        if v < lo {
+            return false
+        }
+    }
+    if b.max is .Some(hi) {
+        if v > hi {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy)
+pub struct FloatBounds {
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+pub fn FloatBounds.any() -> FloatBounds {
+    FloatBounds { min: .None, max: .None }
+}
+
+pub fn FloatBounds.matches(b: FloatBounds, v: f64) -> bool {
+    if b.min is .Some(lo) {
+        if v < lo {
+            return false
+        }
+    }
+    if b.max is .Some(hi) {
+        if v > hi {
+            return false
+        }
+    }
+    true
+}
+
+/// `MinMaxBounds.Doubles.matchesSqr`: bounds apply to the squared input.
+pub fn FloatBounds.matches_sqr(b: FloatBounds, sq: f64) -> bool {
+    if b.min is .Some(lo) {
+        if sq < lo * lo {
+            return false
+        }
+    }
+    if b.max is .Some(hi) {
+        if sq > hi * hi {
+            return false
+        }
+    }
+    true
+}
+
+priv fn json_i64(v: view std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(n) {
+        return .Some(n)
+    }
+    if v.as_f64() is .Some(f) {
+        return .Some(f.to_i64())
+    }
+    .None
+}
+
+priv fn json_f64(v: view std.json.Value) -> Option<f64> {
+    if v.as_f64() is .Some(f) {
+        return .Some(f)
+    }
+    if v.as_i64() is .Some(n) {
+        return .Some(n.to_f64())
+    }
+    .None
+}
+
+pub fn parse_int_bounds(v: view std.json.Value) -> IntBounds {
+    match v {
+        .Object { keys, .. } => {
+            let min: Option<i64> = .None
+            let max: Option<i64> = .None
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k == "min" {
+                    if v.get_view(k) is .Some(bv) {
+                        min = json_i64(bv)
+                    }
+                } else if k == "max" {
+                    if v.get_view(k) is .Some(bv) {
+                        max = json_i64(bv)
+                    }
+                }
+            }
+            IntBounds { min, max }
+        },
+        _ => {
+            if json_i64(v) is .Some(n) {
+                IntBounds { min: .Some(n), max: .Some(n) }
+            } else {
+                IntBounds.any()
+            }
+        },
+    }
+}
+
+pub fn parse_float_bounds(v: view std.json.Value) -> FloatBounds {
+    match v {
+        .Object { keys, .. } => {
+            let min: Option<f64> = .None
+            let max: Option<f64> = .None
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k == "min" {
+                    if v.get_view(k) is .Some(bv) {
+                        min = json_f64(bv)
+                    }
+                } else if k == "max" {
+                    if v.get_view(k) is .Some(bv) {
+                        max = json_f64(bv)
+                    }
+                }
+            }
+            FloatBounds { min, max }
+        },
+        _ => {
+            if json_f64(v) is .Some(f) {
+                FloatBounds { min: .Some(f), max: .Some(f) }
+            } else {
+                FloatBounds.any()
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Holder sets (registry ids and #tags)
+// ---------------------------------------------------------------------------
+
+pub struct HolderSet {
+    pub entries: Vec<str>,
+}
+
+pub fn HolderSet.empty() -> HolderSet {
+    HolderSet { entries: [] }
+}
+
+pub fn HolderSet.is_empty(h: HolderSet) -> bool {
+    h.entries.is_empty()
+}
+
+priv fn holder_entry(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("#") {
+        "#${norm_id(t[1..t.len()])}"
+    } else {
+        norm_id(t)
+    }
+}
+
+pub fn parse_holder_set(v: view std.json.Value) -> HolderSet {
+    let entries: Vec<str> = []
+    if v.as_str() is .Some(s) {
+        entries.push(holder_entry(s))
+        return HolderSet { entries: move entries }
+    }
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(s) {
+                    entries.push(holder_entry(s))
+                }
+            }
+        },
+        _ => {},
+    }
+    HolderSet { entries: move entries }
+}
+
+pub fn HolderSet.matches(
+    h: HolderSet,
+    target_name: str,
+    target_id: Option<u32>,
+    registry: str,
+    tags: Option<view xb_data.TagRegistry>,
+) -> bool {
+    if h.entries.is_empty() {
+        return true
+    }
+    for i in 0..h.entries.len() {
+        let e = h.entries[i]
+        if e.starts_with("#") {
+            if target_id is .Some(id) {
+                if tags is .Some(t) {
+                    let tag = e[1..e.len()].clone()
+                    if xb_data.TagRegistry.tag_contains(t, registry, tag, id) {
+                        return true
+                    }
+                }
+            }
+        } else if e == target_name {
+            return true
+        }
+    }
+    false
+}
+
+/// Holder set match over names only (structures and enchantments have no
+/// embedded registry id in the snapshot).
+pub fn HolderSet.matches_name(h: HolderSet, target_name: str) -> bool {
+    if h.entries.is_empty() {
+        return true
+    }
+    for i in 0..h.entries.len() {
+        let e = h.entries[i]
+        if !e.starts_with("#") && e == target_name {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// JSON value tree (for component matching)
+// ---------------------------------------------------------------------------
+
+pub enum JVal {
+    Null
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    List(Vec<JVal>)
+    Map(Vec<(str, JVal)>)
+}
+
+pub fn parse_jval(v: view std.json.Value) -> JVal {
+    if v.as_bool() is .Some(b) {
+        return .Bool(b)
+    }
+    if v.as_str() is .Some(s) {
+        return .Str(s)
+    }
+    if v.as_f64() is .Some(f) {
+        return .Num(f)
+    }
+    match v {
+        .List { items } => {
+            let out: Vec<JVal> = []
+            for i in 0..items.len() {
+                out.push(parse_jval(items[i]))
+            }
+            .List(move out)
+        },
+        .Object { keys, .. } => {
+            let out: Vec<(str, JVal)> = []
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                if v.get_view(k) is .Some(fv) {
+                    out.push((k, parse_jval(fv)))
+                }
+            }
+            .Map(move out)
+        },
+        _ => .Null,
+    }
+}
+
+pub fn jval_num(v: JVal) -> Option<f64> {
+    match v {
+        .Num(n) => .Some(n),
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 }),
+        _ => .None,
+    }
+}
+
+pub fn jval_equal(a: JVal, b: JVal) -> bool {
+    match a {
+        .Null => match b { .Null => true, _ => false },
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false },
+        .Num(x) => match b { .Num(y) => x == y, _ => false },
+        .Str(x) => match b { .Str(y) => x == y, _ => false },
+        .List(xs) => match b {
+            .List(ys) => {
+                if xs.len() != ys.len() {
+                    return false
+                }
+                for i in 0..xs.len() {
+                    if !jval_equal(xs[i], ys[i]) {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Map(xs) => match b {
+            .Map(ys) => {
+                if xs.len() != ys.len() {
+                    return false
+                }
+                for i in 0..xs.len() {
+                    let (k, xv) = xs[i]
+                    let found = false
+                    for j in 0..ys.len() {
+                        let (yk, yv) = ys[j]
+                        if yk == k {
+                            if !jval_equal(xv, yv) {
+                                return false
+                            }
+                            found = true
+                            break
+                        }
+                    }
+                    if !found {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+pub fn jval_matches_nbt(j: JVal, tag: view xb_nbt.NbtTag) -> bool {
+    match j {
+        .Bool(b) => match tag {
+            .Byte(v) => (v.to_i64() != 0i64) == b,
+            .Short(v) => (v.to_i64() != 0i64) == b,
+            .Int(v) => (v.to_i64() != 0i64) == b,
+            .Long(v) => (v != 0i64) == b,
+            _ => false,
+        },
+        .Num(n) => match tag {
+            .Byte(v) => v.to_f64() == n,
+            .Short(v) => v.to_f64() == n,
+            .Int(v) => v.to_f64() == n,
+            .Long(v) => v.to_f64() == n,
+            .Float(v) => v.to_f64() == n,
+            .Double(v) => v == n,
+            _ => false,
+        },
+        .Str(s) => match tag {
+            .String(t) => t == s,
+            _ => false,
+        },
+        .List(items) => match tag {
+            .List(l) => {
+                if l.items.len() != items.len() {
+                    return false
+                }
+                for i in 0..items.len() {
+                    if l.items.get_view(i) is .Some(elem) {
+                        if !jval_matches_nbt(items[i], elem) {
+                            return false
+                        }
+                    } else {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Map(entries) => match tag {
+            .Compound(c) => {
+                if c.len() != entries.len() {
+                    return false
+                }
+                for i in 0..entries.len() {
+                    let (k, v) = entries[i]
+                    if c.get_view(k) is .Some(elem) {
+                        if !jval_matches_nbt(v, elem) {
+                            return false
+                        }
+                    } else {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Null => false,
+    }
+}
+
+pub fn jval_matches_compound(j: JVal, c: xb_nbt.NbtCompound) -> bool {
+    match j {
+        .Map(entries) => {
+            for i in 0..entries.len() {
+                let (k, v) = entries[i]
+                if c.get_view(k) is .Some(elem) {
+                    if !jval_matches_nbt(v, elem) {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Item predicates
+// ---------------------------------------------------------------------------
+
+pub struct EnchantPred {
+    pub has_enchantments: bool,
+    pub enchantments: HolderSet,
+    pub levels: IntBounds,
+}
+
+pub enum ItemSubPredicate {
+    Enchantments(Vec<EnchantPred>)
+    ComponentKey { key: str, value: JVal }
+}
+
+pub struct ComponentEntry {
+    pub key: str,
+    pub value: JVal,
+}
+
+pub struct ItemPredicate {
+    pub items: HolderSet,
+    pub has_items: bool,
+    pub count: IntBounds,
+    pub has_count: bool,
+    pub components: Vec<ComponentEntry>,
+    pub sub_predicates: Vec<ItemSubPredicate>,
+}
+
+pub fn ItemPredicate.any() -> ItemPredicate {
+    ItemPredicate {
+        items: HolderSet.empty(),
+        has_items: false,
+        count: IntBounds.any(),
+        has_count: false,
+        components: [],
+        sub_predicates: [],
+    }
+}
+
+pub fn parse_enchant_preds(v: view std.json.Value) -> Vec<EnchantPred> {
+    let out: Vec<EnchantPred> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let e = items[i]
+                let enchantments = HolderSet.empty()
+                let has_enchantments = false
+                let levels = IntBounds.any()
+                match e {
+                    .Object { keys, .. } => {
+                        for j in 0..keys.len() {
+                            let k = keys[j]
+                            if k == "enchantments" {
+                                if e.get_view(k) is .Some(ev) {
+                                    enchantments = parse_holder_set(ev)
+                                    has_enchantments = !enchantments.is_empty()
+                                }
+                            } else if k == "levels" {
+                                if e.get_view(k) is .Some(lv) {
+                                    levels = parse_int_bounds(lv)
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                out.push(EnchantPred { has_enchantments, enchantments, levels })
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn parse_item_predicate(v: view std.json.Value) -> ItemPredicate {
+    if v.as_str() is .Some(s) {
+        let entries: Vec<str> = []
+        entries.push(holder_entry(s))
+        return ItemPredicate {
+            items: HolderSet { entries: move entries },
+            has_items: true,
+            count: IntBounds.any(),
+            has_count: false,
+            components: [],
+            sub_predicates: [],
+        }
+    }
+    let items = HolderSet.empty()
+    let has_items = false
+    let count = IntBounds.any()
+    let has_count = false
+    let components: Vec<ComponentEntry> = []
+    let sub_predicates: Vec<ItemSubPredicate> = []
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k == "items" || k == "item" {
+                    if v.get_view(k) is .Some(iv) {
+                        items = parse_holder_set(iv)
+                        has_items = !items.is_empty()
+                    }
+                } else if k == "count" {
+                    if v.get_view(k) is .Some(cv) {
+                        count = parse_int_bounds(cv)
+                        has_count = true
+                    }
+                } else if k == "components" {
+                    if v.get_view(k) is .Some(cv) {
+                        match cv {
+                            .Object { keys: ckeys, .. } => {
+                                for j in 0..ckeys.len() {
+                                    let ck = ckeys[j].clone()
+                                    if cv.get_view(ck) is .Some(cval) {
+                                        components.push(ComponentEntry { key: ck, value: parse_jval(cval) })
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                } else if k == "predicates" {
+                    if v.get_view(k) is .Some(pv) {
+                        match pv {
+                            .Object { keys: pkeys, .. } => {
+                                for j in 0..pkeys.len() {
+                                    let pk = pkeys[j].clone()
+                                    if pk == "minecraft:enchantments" {
+                                        if pv.get_view(pk) is .Some(ev) {
+                                            sub_predicates.push(.Enchantments(parse_enchant_preds(ev)))
+                                        }
+                                    } else if pv.get_view(pk) is .Some(val_v) {
+                                        sub_predicates.push(.ComponentKey { key: pk, value: parse_jval(val_v) })
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    ItemPredicate { items, has_items, count, has_count, components, sub_predicates }
+}
+
+priv fn item_component_value(
+    stack: xb_menu.ItemStack,
+    key: str,
+) -> Option<JVal> {
+    if key == "minecraft:damage" {
+        return .Some(.Num(stack.damage.to_f64()))
+    }
+    if stack.components.get_view(key) is .Some(tag) {
+        return .Some(nbt_to_jval(tag))
+    }
+    .None
+}
+
+pub fn nbt_to_jval(tag: view xb_nbt.NbtTag) -> JVal {
+    match tag {
+        .Byte(v) => .Num(v.to_f64()),
+        .Short(v) => .Num(v.to_f64()),
+        .Int(v) => .Num(v.to_f64()),
+        .Long(v) => .Num(v.to_f64()),
+        .Float(v) => .Num(v.to_f64()),
+        .Double(v) => .Num(v),
+        .String(s) => .Str(s.clone()),
+        .List(l) => {
+            let out: Vec<JVal> = []
+            for i in 0..l.items.len() {
+                if l.items.get_view(i) is .Some(elem) {
+                    out.push(nbt_to_jval(elem))
+                }
+            }
+            .List(move out)
+        },
+        .Compound(c) => {
+            let out: Vec<(str, JVal)> = []
+            let keys = c.keys_view()
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                if c.get_view(k) is .Some(elem) {
+                    out.push((k, nbt_to_jval(elem)))
+                }
+            }
+            .Map(move out)
+        },
+        _ => .Null,
+    }
+}
+
+priv fn item_component_matches(
+    ce: ComponentEntry,
+    stack: xb_menu.ItemStack,
+) -> bool {
+    if item_component_value(stack, ce.key) is .Some(actual) {
+        return jval_equal(ce.value, actual)
+    }
+    false
+}
+
+priv fn enchant_pred_matches(ep: EnchantPred, stack: xb_menu.ItemStack) -> bool {
+    for i in 0..stack.enchants.len() {
+        let e = stack.enchants[i]
+        if ep.has_enchantments && !ep.enchantments.matches_name(e.name) {
+            continue
+        }
+        if !ep.levels.matches(e.level.to_i64()) {
+            continue
+        }
+        return true
+    }
+    false
+}
+
+priv fn item_sub_matches(sub: ItemSubPredicate, stack: xb_menu.ItemStack, items: Option<view xb_data.ItemRegistry>) -> bool {
+    match sub {
+        .Enchantments(preds) => {
+            for i in 0..preds.len() {
+                if !enchant_pred_matches(preds[i], stack) {
+                    return false
+                }
+            }
+            true
+        },
+        .ComponentKey { key, value } => {
+            if key == "minecraft:enchantments" {
+                return true
+            }
+            if stack.components.get_view(key) is .Some(tag) {
+                let actual = nbt_to_jval(tag)
+                return jval_equal(value, actual)
+            }
+            if items is .Some(reg) {
+                if reg.by_id(stack.item_id) is .Some(rec) {
+                    if rec.components.contains(key) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+    }
+}
+
+/// `ItemPredicate.test(stack)`.
+pub fn item_predicate_matches(
+    p: ItemPredicate,
+    stack: xb_menu.ItemStack,
+    item_name: str,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+) -> bool {
+    if xb_menu.is_empty(stack) {
+        return false
+    }
+    if p.has_items {
+        if !p.items.matches(item_name, .Some(stack.item_id), "minecraft:item", tags) {
+            return false
+        }
+    }
+    if p.has_count {
+        if !p.count.matches(stack.count.to_i64()) {
+            return false
+        }
+    }
+    for i in 0..p.components.len() {
+        if !item_component_matches(p.components[i], stack) {
+            return false
+        }
+    }
+    for i in 0..p.sub_predicates.len() {
+        if !item_sub_matches(p.sub_predicates[i], stack, items) {
+            return false
+        }
+    }
+    true
+}
+
+/// Optional single item predicate (`Option<ItemPredicate>` replacement: empty = match).
+pub fn opt_item_matches(
+    preds: Vec<ItemPredicate>,
+    stack: xb_menu.ItemStack,
+    item_name: str,
+    has_stack: bool,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+) -> bool {
+    if preds.is_empty() {
+        return true
+    }
+    if !has_stack {
+        return false
+    }
+    item_predicate_matches(preds[0], stack, item_name, items, tags)
+}
+
+// ---------------------------------------------------------------------------
+// Block predicates
+// ---------------------------------------------------------------------------
+
+pub struct StateProp {
+    pub ranged: bool,
+    pub name: str,
+    pub exact: str,
+    pub min: str,
+    pub max: str,
+}
+
+pub struct BlockPredicate {
+    pub blocks: HolderSet,
+    pub has_blocks: bool,
+    pub props: Vec<StateProp>,
+}
+
+pub fn BlockPredicate.any() -> BlockPredicate {
+    BlockPredicate { blocks: HolderSet.empty(), has_blocks: false, props: [] }
+}
+
+priv fn prop_value_str(v: view std.json.Value) -> str {
+    if v.as_str() is .Some(s) {
+        return s
+    }
+    if v.as_bool() is .Some(b) {
+        if b {
+            return "true"
+        }
+        return "false"
+    }
+    if v.as_i64() is .Some(n) {
+        return "$n"
+    }
+    if v.as_f64() is .Some(f) {
+        return "$f"
+    }
+    ""
+}
+
+pub fn parse_state_props(v: view std.json.Value) -> Vec<StateProp> {
+    let props: Vec<StateProp> = []
+    let map_v: Option<view std.json.Value> = match v {
+        .Object { keys, .. } => {
+            let has_props = false
+            for i in 0..keys.len() {
+                if keys[i] == "properties" {
+                    has_props = true
+                }
+            }
+            if has_props {
+                v.get_view("properties")
+            } else {
+                .Some(v)
+            }
+        },
+        _ => .None,
+    }
+    if map_v is .Some(mv) {
+        match mv {
+            .Object { keys, .. } => {
+                for i in 0..keys.len() {
+                    let pk = keys[i].clone()
+                    if mv.get_view(pk) is .Some(pv) {
+                        if pv.as_str() is .Some(s) {
+                            props.push(StateProp { ranged: false, name: pk, exact: s, min: "", max: "" })
+                        } else if pv.as_bool() is .Some(b) {
+                            let sv = if b { "true" } else { "false" }
+                            props.push(StateProp { ranged: false, name: pk, exact: sv, min: "", max: "" })
+                        } else {
+                            match pv {
+                                .Object { keys: rkeys, .. } => {
+                                    let mn = ""
+                                    let mx = ""
+                                    for j in 0..rkeys.len() {
+                                        let rk = rkeys[j]
+                                        if rk == "min" {
+                                            if pv.get_view(rk) is .Some(rv) {
+                                                mn = prop_value_str(rv)
+                                            }
+                                        } else if rk == "max" {
+                                            if pv.get_view(rk) is .Some(rv) {
+                                                mx = prop_value_str(rv)
+                                            }
+                                        }
+                                    }
+                                    props.push(StateProp { ranged: true, name: pk, exact: "", min: mn, max: mx })
+                                },
+                                _ => {
+                                    let sv = prop_value_str(pv)
+                                    if !sv.is_empty() {
+                                        props.push(StateProp { ranged: false, name: pk, exact: sv, min: "", max: "" })
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    props
+}
+
+priv fn parse_num_str(s: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(s.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn parse_block_predicate(v: view std.json.Value) -> BlockPredicate {
+    let blocks = HolderSet.empty()
+    let has_blocks = false
+    let props: Vec<StateProp> = []
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k == "blocks" || k == "block" {
+                    if v.get_view(k) is .Some(bv) {
+                        blocks = parse_holder_set(bv)
+                        has_blocks = !blocks.is_empty()
+                    }
+                } else if k == "state" {
+                    if v.get_view(k) is .Some(sv) {
+                        let parsed = parse_state_props(sv)
+                        for j in 0..parsed.len() {
+                            props.push(parsed[j].clone())
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    BlockPredicate { blocks, has_blocks, props }
+}
+
+/// Block predicate against a snapshot of state id, block name/id, and properties.
+pub fn block_predicate_matches(
+    p: BlockPredicate,
+    block_name: str,
+    block_id: u32,
+    props: [(str, str)],
+    tags: Option<view xb_data.TagRegistry>,
+) -> bool {
+    if p.has_blocks {
+        if !p.blocks.matches(block_name, .Some(block_id), "minecraft:block", tags) {
+            return false
+        }
+    }
+    for i in 0..p.props.len() {
+        let sp = p.props[i]
+        let found = false
+        let actual = ""
+        for j in 0..props.len() {
+            let (k, v) = props[j]
+            if k == sp.name {
+                found = true
+                actual = v.clone()
+                break
+            }
+        }
+        if !found {
+            return false
+        }
+        if sp.ranged {
+            let av = parse_num_str(actual)
+            if av is .Some(num) {
+                if !sp.min.is_empty() {
+                    if parse_num_str(sp.min) is .Some(lo) {
+                        if num < lo {
+                            return false
+                        }
+                    }
+                }
+                if !sp.max.is_empty() {
+                    if parse_num_str(sp.max) is .Some(hi) {
+                        if num > hi {
+                            return false
+                        }
+                    }
+                }
+            } else {
+                let num2 = parse_num_str(actual)
+                if num2 is .None {
+                    return false
+                }
+                let nv = num2 ?? 0.0
+                if !sp.min.is_empty() {
+                    if parse_num_str(sp.min) is .Some(lo) {
+                        if nv < lo {
+                            return false
+                        }
+                    }
+                }
+                if !sp.max.is_empty() {
+                    if parse_num_str(sp.max) is .Some(hi) {
+                        if nv > hi {
+                            return false
+                        }
+                    }
+                }
+            }
+        } else if actual != sp.exact {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Location / distance predicates
+// ---------------------------------------------------------------------------
+
+pub struct LocationData {
+    pub has_pos: bool,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub dimension: str,
+    pub biome: str,
+    pub biome_id: u32,
+    pub block_state: u32,
+    pub block_name: str,
+    pub block_id: u32,
+    pub block_props: Vec<(str, str)>,
+    pub fluid_name: str,
+    pub fluid_id: u32,
+    pub light: i32,
+    pub can_see_sky: bool,
+    pub smokey: bool,
+    pub structures: Vec<str>,
+}
+
+pub fn LocationData.empty() -> LocationData {
+    LocationData {
+        has_pos: false,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        dimension: "",
+        biome: "",
+        biome_id: 0u32,
+        block_state: 0u32,
+        block_name: "",
+        block_id: 0u32,
+        block_props: [],
+        fluid_name: "",
+        fluid_id: 0u32,
+        light: 0,
+        can_see_sky: false,
+        smokey: false,
+        structures: [],
+    }
+}
+
+pub struct LocOffsets {
+    pub entries: Vec<(i32, i32, i32, LocationData)>,
+}
+
+pub fn LocOffsets.empty() -> LocOffsets {
+    LocOffsets { entries: [] }
+}
+
+pub fn LocOffsets.find(l: LocOffsets, dx: i32, dy: i32, dz: i32) -> i64 {
+    for i in 0..l.entries.len() {
+        let (x, y, z, _) = l.entries[i]
+        if x == dx && y == dy && z == dz {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+pub fn LocOffsets.at(l: LocOffsets, dx: i32, dy: i32, dz: i32) -> Option<LocationData> {
+    let idx = LocOffsets.find(l, dx, dy, dz)
+    if idx < 0i64 {
+        return .None
+    }
+    let (_, _, _, src) = l.entries[idx.to_u64()]
+    let props: Vec<(str, str)> = []
+    for i in 0..src.block_props.len() {
+        let (k, v) = src.block_props[i]
+        props.push((k.clone(), v.clone()))
+    }
+    let structs: Vec<str> = []
+    for i in 0..src.structures.len() {
+        structs.push(src.structures[i].clone())
+    }
+    .Some(LocationData {
+        has_pos: src.has_pos,
+        x: src.x,
+        y: src.y,
+        z: src.z,
+        dimension: src.dimension.clone(),
+        biome: src.biome.clone(),
+        biome_id: src.biome_id,
+        block_state: src.block_state,
+        block_name: src.block_name.clone(),
+        block_id: src.block_id,
+        block_props: move props,
+        fluid_name: src.fluid_name.clone(),
+        fluid_id: src.fluid_id,
+        light: src.light,
+        can_see_sky: src.can_see_sky,
+        smokey: src.smokey,
+        structures: move structs,
+    })
+}
+
+pub struct LocationPredicate {
+    pub x: FloatBounds,
+    pub y: FloatBounds,
+    pub z: FloatBounds,
+    pub has_biomes: bool,
+    pub biomes: HolderSet,
+    pub has_structures: bool,
+    pub structures: HolderSet,
+    pub has_dimension: bool,
+    pub dimension: str,
+    pub has_smokey: bool,
+    pub smokey: bool,
+    pub has_block: bool,
+    pub block: BlockPredicate,
+    pub has_light: bool,
+    pub light: IntBounds,
+    pub has_fluid: bool,
+    pub fluid: HolderSet,
+    pub has_can_see_sky: bool,
+    pub can_see_sky: bool,
+}
+
+pub fn LocationPredicate.any() -> LocationPredicate {
+    LocationPredicate {
+        x: FloatBounds.any(),
+        y: FloatBounds.any(),
+        z: FloatBounds.any(),
+        has_biomes: false,
+        biomes: HolderSet.empty(),
+        has_structures: false,
+        structures: HolderSet.empty(),
+        has_dimension: false,
+        dimension: "",
+        has_smokey: false,
+        smokey: false,
+        has_block: false,
+        block: BlockPredicate.any(),
+        has_light: false,
+        light: IntBounds.any(),
+        has_fluid: false,
+        fluid: HolderSet.empty(),
+        has_can_see_sky: false,
+        can_see_sky: false,
+    }
+}
+
+pub fn parse_location_predicate(v: view std.json.Value) -> LocationPredicate {
+    let out = LocationPredicate.any()
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = norm_id(keys[i])
+                if k == "minecraft:position" {
+                    if v.get_view("position") is .Some(pv) {
+                        match pv {
+                            .Object { keys: pkeys, .. } => {
+                                for j in 0..pkeys.len() {
+                                    let pk = pkeys[j]
+                                    if pk == "x" {
+                                        if pv.get_view(pk) is .Some(bv) {
+                                            out.x = parse_float_bounds(bv)
+                                        }
+                                    } else if pk == "y" {
+                                        if pv.get_view(pk) is .Some(bv) {
+                                            out.y = parse_float_bounds(bv)
+                                        }
+                                    } else if pk == "z" {
+                                        if pv.get_view(pk) is .Some(bv) {
+                                            out.z = parse_float_bounds(bv)
+                                        }
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                } else if k == "minecraft:biomes" {
+                    if v.get_view("biomes") is .Some(bv) {
+                        out.biomes = parse_holder_set(bv)
+                        out.has_biomes = !out.biomes.is_empty()
+                    }
+                } else if k == "minecraft:structures" {
+                    if v.get_view("structures") is .Some(bv) {
+                        out.structures = parse_holder_set(bv)
+                        out.has_structures = !out.structures.is_empty()
+                    }
+                } else if k == "minecraft:dimension" {
+                    if v.get_view("dimension") is .Some(dv) {
+                        if dv.as_str() is .Some(s) {
+                            out.dimension = norm_id(s)
+                            out.has_dimension = true
+                        }
+                    }
+                } else if k == "minecraft:smokey" {
+                    if v.get_view("smokey") is .Some(bv) {
+                        if bv.as_bool() is .Some(b) {
+                            out.smokey = b
+                            out.has_smokey = true
+                        }
+                    }
+                } else if k == "minecraft:block" {
+                    if v.get_view("block") is .Some(bv) {
+                        out.block = parse_block_predicate(bv)
+                        out.has_block = true
+                    }
+                } else if k == "minecraft:light" {
+                    if v.get_view("light") is .Some(bv) {
+                        if bv.as_i64() is .Some(n) {
+                            out.light = IntBounds { min: .Some(n), max: .Some(n) }
+                            out.has_light = true
+                        } else {
+                            match bv {
+                                .Object { keys: lkeys, .. } => {
+                                    let lb = IntBounds.any()
+                                    for j in 0..lkeys.len() {
+                                        if lkeys[j] == "min" {
+                                            if bv.get_view("min") is .Some(vv) {
+                                                lb.min = json_i64(vv)
+                                            }
+                                        } else if lkeys[j] == "max" {
+                                            if bv.get_view("max") is .Some(vv) {
+                                                lb.max = json_i64(vv)
+                                            }
+                                        }
+                                    }
+                                    out.light = lb
+                                    out.has_light = true
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                } else if k == "minecraft:fluid" {
+                    if v.get_view("fluid") is .Some(fv) {
+                        if fv.as_str() is .Some(_) {
+                            out.fluid = parse_holder_set(fv)
+                        } else {
+                            match fv {
+                                .Object { keys: fkeys, .. } => {
+                                    for j in 0..fkeys.len() {
+                                        let fk = fkeys[j]
+                                        if fk == "fluid" || fk == "fluids" {
+                                            if fv.get_view(fk) is .Some(hv) {
+                                                out.fluid = parse_holder_set(hv)
+                                            }
+                                        }
+                                    }
+                                },
+                                _ => {
+                                    out.fluid = parse_holder_set(fv)
+                                },
+                            }
+                        }
+                        out.has_fluid = !out.fluid.is_empty()
+                    }
+                } else if k == "minecraft:can_see_sky" {
+                    if v.get_view("can_see_sky") is .Some(bv) {
+                        if bv.as_bool() is .Some(b) {
+                            out.can_see_sky = b
+                            out.has_can_see_sky = true
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn location_predicate_matches(
+    p: LocationPredicate,
+    snap: LocationData,
+    tags: Option<view xb_data.TagRegistry>,
+) -> bool {
+    let check_pos = false
+    if p.x.min is .Some(_) { check_pos = true }
+    if p.x.max is .Some(_) { check_pos = true }
+    if p.y.min is .Some(_) { check_pos = true }
+    if p.y.max is .Some(_) { check_pos = true }
+    if p.z.min is .Some(_) { check_pos = true }
+    if p.z.max is .Some(_) { check_pos = true }
+    if check_pos && !snap.has_pos {
+        return false
+    }
+    if !p.x.matches(snap.x) || !p.y.matches(snap.y) || !p.z.matches(snap.z) {
+        return false
+    }
+    if p.has_dimension && p.dimension != snap.dimension {
+        return false
+    }
+    if p.has_biomes {
+        if !p.biomes.matches(snap.biome, .Some(snap.biome_id), "minecraft:worldgen/biome", tags) {
+            return false
+        }
+    }
+    if p.has_structures {
+        let matched = false
+        for i in 0..snap.structures.len() {
+            if p.structures.matches_name(snap.structures[i]) {
+                matched = true
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    if p.has_smokey && p.smokey != snap.smokey {
+        return false
+    }
+    if p.has_block {
+        if !block_predicate_matches(p.block, snap.block_name, snap.block_id, snap.block_props.view_of(), tags) {
+            return false
+        }
+    }
+    if p.has_light {
+        if !p.light.matches(snap.light.to_i64()) {
+            return false
+        }
+    }
+    if p.has_fluid {
+        if !p.fluid.matches(snap.fluid_name, .Some(snap.fluid_id), "minecraft:fluid", tags) {
+            return false
+        }
+    }
+    if p.has_can_see_sky && p.can_see_sky != snap.can_see_sky {
+        return false
+    }
+    true
+}
+
+pub struct DistancePredicate {
+    pub x: FloatBounds,
+    pub y: FloatBounds,
+    pub z: FloatBounds,
+    pub horizontal: FloatBounds,
+    pub absolute: FloatBounds,
+}
+
+pub fn DistancePredicate.any() -> DistancePredicate {
+    DistancePredicate {
+        x: FloatBounds.any(),
+        y: FloatBounds.any(),
+        z: FloatBounds.any(),
+        horizontal: FloatBounds.any(),
+        absolute: FloatBounds.any(),
+    }
+}
+
+pub fn parse_distance_predicate(v: view std.json.Value) -> DistancePredicate {
+    let out = DistancePredicate.any()
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k == "x" {
+                    if v.get_view(k) is .Some(bv) {
+                        out.x = parse_float_bounds(bv)
+                    }
+                } else if k == "y" {
+                    if v.get_view(k) is .Some(bv) {
+                        out.y = parse_float_bounds(bv)
+                    }
+                } else if k == "z" {
+                    if v.get_view(k) is .Some(bv) {
+                        out.z = parse_float_bounds(bv)
+                    }
+                } else if k == "horizontal" {
+                    if v.get_view(k) is .Some(bv) {
+                        out.horizontal = parse_float_bounds(bv)
+                    }
+                } else if k == "absolute" {
+                    if v.get_view(k) is .Some(bv) {
+                        out.absolute = parse_float_bounds(bv)
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn distance_predicate_matches(
+    p: DistancePredicate,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+) -> bool {
+    let xd = (x0 - x1).to_f32()
+    let yd = (y0 - y1).to_f32()
+    let zd = (z0 - z1).to_f32()
+    if !p.x.matches(xd.abs().to_f64()) {
+        return false
+    }
+    if !p.y.matches(yd.abs().to_f64()) {
+        return false
+    }
+    if !p.z.matches(zd.abs().to_f64()) {
+        return false
+    }
+    let horiz_sq = (xd * xd + zd * zd).to_f64()
+    if !p.horizontal.matches_sqr(horiz_sq) {
+        return false
+    }
+    let abs_sq = (xd * xd + yd * yd + zd * zd).to_f64()
+    p.absolute.matches_sqr(abs_sq)
+}
+
+// ---------------------------------------------------------------------------
+// Entity predicate
+// ---------------------------------------------------------------------------
+
+pub struct EffectPred {
+    pub has_id: bool,
+    pub id: str,
+    pub amplifier: IntBounds,
+    pub duration: IntBounds,
+    pub ambient: Option<bool>,
+    pub visible: Option<bool>,
+}
+
+pub struct EquipSnap {
+    pub slot: str,
+    pub stack: xb_menu.ItemStack,
+    pub name: str,
+}
+
+pub struct EntitySnap {
+    pub exists: bool,
+    pub entity_type: str,
+    pub entity_type_id: i64,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub has_pos: bool,
+    pub loc: LocationData,
+    pub loc_offsets: LocOffsets,
+    pub stepping_on: LocationData,
+    pub equipment: Vec<EquipSnap>,
+    pub effects: Vec<(str, i32, i32, bool, bool)>,
+    pub flags: Vec<(str, bool)>,
+    pub components: Vec<(str, JVal)>,
+    pub has_nbt: bool,
+    pub nbt: xb_nbt.NbtCompound,
+    pub has_team: bool,
+    pub team: str,
+    pub vehicle: Vec<EntitySnap>,
+    pub passengers: Vec<EntitySnap>,
+    pub targeted: Vec<EntitySnap>,
+    pub looking_at: Vec<EntitySnap>,
+    pub lightning_blocks_set_on_fire: i32,
+    pub cube_size: i32,
+    pub has_raid: bool,
+    pub is_captain: bool,
+    pub sheared: bool,
+    pub in_open_water: bool,
+}
+
+pub fn EntitySnap.empty() -> EntitySnap {
+    EntitySnap {
+        exists: false,
+        entity_type: "",
+        entity_type_id: -1i64,
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        has_pos: false,
+        loc: LocationData.empty(),
+        loc_offsets: LocOffsets.empty(),
+        stepping_on: LocationData.empty(),
+        equipment: [],
+        effects: [],
+        flags: [],
+        components: [],
+        has_nbt: false,
+        nbt: xb_nbt.NbtCompound.new(),
+        has_team: false,
+        team: "",
+        vehicle: [],
+        passengers: [],
+        targeted: [],
+        looking_at: [],
+        lightning_blocks_set_on_fire: 0,
+        cube_size: 0,
+        has_raid: false,
+        is_captain: false,
+        sheared: false,
+        in_open_water: false,
+    }
+}
+
+pub fn EntitySnap.flag(s: EntitySnap, name: str) -> bool {
+    for i in 0..s.flags.len() {
+        let (k, v) = s.flags[i]
+        if k == name {
+            return v
+        }
+    }
+    false
+}
+
+pub struct EntityPredicate {
+    pub unknown: bool,
+    pub has_type: bool,
+    pub entity_type: HolderSet,
+    pub has_distance: bool,
+    pub distance: DistancePredicate,
+    pub flags: Vec<(str, bool)>,
+    pub equipment: Vec<(str, ItemPredicate)>,
+    pub effects: Vec<EffectPred>,
+    pub has_location: bool,
+    pub location: LocationPredicate,
+    pub has_stepping_on: bool,
+    pub stepping_on: LocationPredicate,
+    pub has_nbt: bool,
+    pub nbt: JVal,
+    pub has_team: bool,
+    pub team: str,
+    pub vehicle: Vec<EntityPredicate>,
+    pub passengers: Vec<EntityPredicate>,
+    pub passenger_any: bool,
+    pub targeted: Vec<EntityPredicate>,
+    pub looking_at: Vec<EntityPredicate>,
+    pub components: Vec<(str, JVal)>,
+    pub has_lightning: bool,
+    pub lightning_blocks_set_on_fire: IntBounds,
+    pub has_cube: bool,
+    pub cube_size: IntBounds,
+    pub has_raider: bool,
+    pub raider_has_raid: bool,
+    pub raider_is_captain: bool,
+    pub has_sheep: bool,
+    pub sheep_sheared: bool,
+    pub has_fishing_hook: bool,
+    pub fishing_open_water: bool,
+}
+
+pub fn EntityPredicate.empty() -> EntityPredicate {
+    EntityPredicate {
+        unknown: false,
+        has_type: false,
+        entity_type: HolderSet.empty(),
+        has_distance: false,
+        distance: DistancePredicate.any(),
+        flags: [],
+        equipment: [],
+        effects: [],
+        has_location: false,
+        location: LocationPredicate.any(),
+        has_stepping_on: false,
+        stepping_on: LocationPredicate.any(),
+        has_nbt: false,
+        nbt: .Null,
+        has_team: false,
+        team: "",
+        vehicle: [],
+        passengers: [],
+        passenger_any: false,
+        targeted: [],
+        looking_at: [],
+        components: [],
+        has_lightning: false,
+        lightning_blocks_set_on_fire: IntBounds.any(),
+        has_cube: false,
+        cube_size: IntBounds.any(),
+        has_raider: false,
+        raider_has_raid: false,
+        raider_is_captain: false,
+        has_sheep: false,
+        sheep_sheared: false,
+        has_fishing_hook: false,
+        fishing_open_water: false,
+    }
+}
+
+pub fn parse_effect_pred_map(v: view std.json.Value) -> Vec<EffectPred> {
+    let out: Vec<EffectPred> = []
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let id = norm_id(keys[i])
+                let key = keys[i]
+                let amp = IntBounds.any()
+                let dur = IntBounds.any()
+                let ambient: Option<bool> = .None
+                let visible: Option<bool> = .None
+                if v.get_view(key) is .Some(ev) {
+                    match ev {
+                        .Object { keys: ekeys, .. } => {
+                            for j in 0..ekeys.len() {
+                                let ek = ekeys[j]
+                                if ek == "amplifier" {
+                                    if ev.get_view(ek) is .Some(x) {
+                                        amp = parse_int_bounds(x)
+                                    }
+                                } else if ek == "duration" {
+                                    if ev.get_view(ek) is .Some(x) {
+                                        dur = parse_int_bounds(x)
+                                    }
+                                } else if ek == "ambient" {
+                                    if ev.get_view(ek) is .Some(x) {
+                                        ambient = x.as_bool()
+                                    }
+                                } else if ek == "visible" {
+                                    if ev.get_view(ek) is .Some(x) {
+                                        visible = x.as_bool()
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                out.push(EffectPred {
+                    has_id: true,
+                    id,
+                    amplifier: amp,
+                    duration: dur,
+                    ambient,
+                    visible,
+                })
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn parse_entity_predicate(v: view std.json.Value) -> EntityPredicate {
+    let out = EntityPredicate.empty()
+    match v {
+        .Object { keys, .. } => {
+            for ki in 0..keys.len() {
+                let rawk = keys[ki]
+                let k = norm_id(rawk)
+                let val_opt = v.get_view(rawk)
+                if val_opt is .None {
+                    continue
+                }
+                let val = val_opt ?? v
+                if k == "minecraft:entity_type" || k == "minecraft:type" {
+                    out.entity_type = parse_holder_set(val)
+                    out.has_type = !out.entity_type.is_empty()
+                } else if k == "minecraft:distance" {
+                    out.distance = parse_distance_predicate(val)
+                    out.has_distance = true
+                } else if k == "minecraft:flags" {
+                    match val {
+                        .Object { keys: fkeys, .. } => {
+                            for j in 0..fkeys.len() {
+                                let fk = fkeys[j].clone()
+                                if val.get_view(fk) is .Some(fv) {
+                                    if fv.as_bool() is .Some(b) {
+                                        out.flags.push((fk, b))
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                } else if k == "minecraft:equipment" {
+                    match val {
+                        .Object { keys: ekeys, .. } => {
+                            for j in 0..ekeys.len() {
+                                let slot = ekeys[j].clone()
+                                if val.get_view(slot) is .Some(iv) {
+                                    out.equipment.push((slot, parse_item_predicate(iv)))
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                } else if k == "minecraft:effects" {
+                    let eps = parse_effect_pred_map(val)
+                    for j in 0..eps.len() {
+                        out.effects.push(eps[j].clone())
+                    }
+                } else if k == "minecraft:location" {
+                    out.location = parse_location_predicate(val)
+                    out.has_location = true
+                } else if k == "minecraft:stepping_on" {
+                    out.stepping_on = parse_location_predicate(val)
+                    out.has_stepping_on = true
+                } else if k == "minecraft:nbt" {
+                    out.nbt = parse_jval(val)
+                    out.has_nbt = true
+                } else if k == "minecraft:team" || k == "team" {
+                    if val.as_str() is .Some(s) {
+                        out.team = s
+                        out.has_team = true
+                    }
+                } else if k == "minecraft:vehicle" {
+                    let vp = parse_entity_predicate(val)
+                    out.vehicle.push(move vp)
+                } else if k == "minecraft:passenger" || k == "minecraft:passengers" {
+                    match val {
+                        .List { items } => {
+                            for j in 0..items.len() {
+                                let vp = parse_entity_predicate(items[j])
+                                out.passengers.push(move vp)
+                            }
+                        },
+                        _ => {
+                            let vp = parse_entity_predicate(val)
+                            out.passengers.push(move vp)
+                            out.passenger_any = true
+                        },
+                    }
+                } else if k == "minecraft:targeted_entity" {
+                    let vp = parse_entity_predicate(val)
+                    out.targeted.push(move vp)
+                } else if k == "minecraft:components" {
+                    match val {
+                        .Object { keys: ckeys, .. } => {
+                            for j in 0..ckeys.len() {
+                                let ck = ckeys[j].clone()
+                                if val.get_view(ck) is .Some(cv) {
+                                    out.components.push((ck, parse_jval(cv)))
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                } else if k == "minecraft:type_specific/player" {
+                    match val {
+                        .Object { keys: pkeys, .. } => {
+                            for j in 0..pkeys.len() {
+                                if pkeys[j] == "looking_at" {
+                                    if val.get_view("looking_at") is .Some(lv) {
+                                        let vp = parse_entity_predicate(lv)
+                                        out.looking_at.push(move vp)
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                } else if k == "minecraft:type_specific/lightning" {
+                    out.has_lightning = true
+                    match val {
+                        .Object { keys: lkeys, .. } => {
+                            for j in 0..lkeys.len() {
+                                let lk = lkeys[j]
+                                if lk == "blocks_set_on_fire" {
+                                    if val.get_view(lk) is .Some(bv) {
+                                        out.lightning_blocks_set_on_fire = parse_int_bounds(bv)
+                                    }
+                                } else if lk == "entity_struck" {
+                                    if val.get_view(lk) is .Some(ev) {
+                                        let vp = parse_entity_predicate(ev)
+                                        out.targeted.push(move vp)
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                } else if k == "minecraft:type_specific/cube_mob" {
+                    out.has_cube = true
+                    match val {
+                        .Object { keys: ckeys, .. } => {
+                            for j in 0..ckeys.len() {
+                                if ckeys[j] == "size" {
+                                    if val.get_view("size") is .Some(sv) {
+                                        out.cube_size = parse_int_bounds(sv)
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                } else if k == "minecraft:type_specific/raider" {
+                    out.has_raider = true
+                    match val {
+                        .Object { keys: rkeys, .. } => {
+                            for j in 0..rkeys.len() {
+                                let rk = rkeys[j]
+                                if rk == "has_raid" {
+                                    if val.get_view(rk) is .Some(bv) {
+                                        if bv.as_bool() is .Some(b) {
+                                            out.raider_has_raid = b
+                                        }
+                                    }
+                                } else if rk == "is_captain" {
+                                    if val.get_view(rk) is .Some(bv) {
+                                        if bv.as_bool() is .Some(b) {
+                                            out.raider_is_captain = b
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                } else if k == "minecraft:type_specific/sheep" {
+                    out.has_sheep = true
+                    match val {
+                        .Object { keys: skeys, .. } => {
+                            for j in 0..skeys.len() {
+                                if skeys[j] == "sheared" {
+                                    if val.get_view("sheared") is .Some(bv) {
+                                        if bv.as_bool() is .Some(b) {
+                                            out.sheep_sheared = b
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                } else if k == "minecraft:type_specific/fishing_hook" {
+                    out.has_fishing_hook = true
+                    match val {
+                        .Object { keys: fkeys, .. } => {
+                            for j in 0..fkeys.len() {
+                                if fkeys[j] == "in_open_water" {
+                                    if val.get_view("in_open_water") is .Some(bv) {
+                                        if bv.as_bool() is .Some(b) {
+                                            out.fishing_open_water = b
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                } else {
+                    out.unknown = true
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn entity_predicate_matches(
+    p: EntityPredicate,
+    snap: EntitySnap,
+    origin_x: f64,
+    origin_y: f64,
+    origin_z: f64,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+) -> bool {
+    if p.unknown {
+        return false
+    }
+    if !snap.exists {
+        return false
+    }
+    if p.has_type {
+        let tid: Option<u32> = if snap.entity_type_id >= 0i64 {
+            .Some(snap.entity_type_id.to_u32())
+        } else {
+            .None
+        }
+        if !p.entity_type.matches(snap.entity_type, tid, "minecraft:entity_type", tags) {
+            return false
+        }
+    }
+    if p.has_distance {
+        if !snap.has_pos {
+            return false
+        }
+        if !distance_predicate_matches(p.distance, origin_x, origin_y, origin_z, snap.x, snap.y, snap.z) {
+            return false
+        }
+    }
+    for i in 0..p.flags.len() {
+        let (name, want) = p.flags[i]
+        if snap.flag(name) != want {
+            return false
+        }
+    }
+    for i in 0..p.equipment.len() {
+        let (slot, ip) = p.equipment[i]
+        let found = false
+        for j in 0..snap.equipment.len() {
+            let eq = snap.equipment[j]
+            if eq.slot == slot {
+                if xb_menu.is_empty(eq.stack) {
+                    return false
+                }
+                if !item_predicate_matches(ip, eq.stack, eq.name, items, tags) {
+                    return false
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    for i in 0..p.effects.len() {
+        let ep = p.effects[i]
+        let found = false
+        for j in 0..snap.effects.len() {
+            let (eid, amp, dur, ambient, visible) = snap.effects[j]
+            if eid != ep.id {
+                continue
+            }
+            if !ep.amplifier.matches(amp.to_i64()) {
+                continue
+            }
+            if !ep.duration.matches(dur.to_i64()) {
+                continue
+            }
+            if ep.ambient is .Some(a) {
+                if ambient != a {
+                    continue
+                }
+            }
+            if ep.visible is .Some(v) {
+                if visible != v {
+                    continue
+                }
+            }
+            found = true
+            break
+        }
+        if !found {
+            return false
+        }
+    }
+    if p.has_location {
+        if !location_predicate_matches(p.location, snap.loc, tags) {
+            return false
+        }
+    }
+    if p.has_stepping_on {
+        if !location_predicate_matches(p.stepping_on, snap.stepping_on, tags) {
+            return false
+        }
+    }
+    if p.has_nbt {
+        if !snap.has_nbt {
+            return false
+        }
+        if !jval_matches_compound(p.nbt, snap.nbt) {
+            return false
+        }
+    }
+    if p.has_team {
+        if !snap.has_team || snap.team != p.team {
+            return false
+        }
+    }
+    for i in 0..p.vehicle.len() {
+        let matched = false
+        for j in 0..snap.vehicle.len() {
+            if entity_predicate_matches(p.vehicle[i], snap.vehicle[j], origin_x, origin_y, origin_z, items, tags) {
+                matched = true
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    for i in 0..p.passengers.len() {
+        let matched = false
+        for j in 0..snap.passengers.len() {
+            if entity_predicate_matches(p.passengers[i], snap.passengers[j], origin_x, origin_y, origin_z, items, tags) {
+                matched = true
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    for i in 0..p.targeted.len() {
+        let matched = false
+        for j in 0..snap.targeted.len() {
+            if entity_predicate_matches(p.targeted[i], snap.targeted[j], origin_x, origin_y, origin_z, items, tags) {
+                matched = true
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    for i in 0..p.looking_at.len() {
+        let matched = false
+        for j in 0..snap.looking_at.len() {
+            if entity_predicate_matches(p.looking_at[i], snap.looking_at[j], origin_x, origin_y, origin_z, items, tags) {
+                matched = true
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    for i in 0..p.components.len() {
+        let (ck, cv) = p.components[i]
+        let found = false
+        for j in 0..snap.components.len() {
+            let (sk, sv) = snap.components[j]
+            if sk == ck {
+                if !jval_equal(cv, sv) {
+                    return false
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    if p.has_lightning {
+        if !p.lightning_blocks_set_on_fire.matches(snap.lightning_blocks_set_on_fire.to_i64()) {
+            return false
+        }
+    }
+    if p.has_cube {
+        if !p.cube_size.matches(snap.cube_size.to_i64()) {
+            return false
+        }
+    }
+    if p.has_raider {
+        if snap.has_raid != p.raider_has_raid || snap.is_captain != p.raider_is_captain {
+            return false
+        }
+    }
+    if p.has_sheep {
+        if snap.sheared != p.sheep_sheared {
+            return false
+        }
+    }
+    if p.has_fishing_hook {
+        if snap.in_open_water != p.fishing_open_water {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Damage source / damage predicates
+// ---------------------------------------------------------------------------
+
+pub struct TagCheck {
+    pub tag: str,
+    pub expected: bool,
+}
+
+pub struct DamageSourcePredicate {
+    pub tags: Vec<TagCheck>,
+    pub direct_entity: Vec<EntityPredicate>,
+    pub source_entity: Vec<EntityPredicate>,
+    pub has_is_direct: bool,
+    pub is_direct: bool,
+}
+
+pub fn DamageSourcePredicate.any() -> DamageSourcePredicate {
+    DamageSourcePredicate {
+        tags: [],
+        direct_entity: [],
+        source_entity: [],
+        has_is_direct: false,
+        is_direct: false,
+    }
+}
+
+pub struct DamagePredicate {
+    pub dealt: FloatBounds,
+    pub taken: FloatBounds,
+    pub has_source_entity: bool,
+    pub source_entity: EntityPredicate,
+    pub has_blocked: bool,
+    pub blocked: bool,
+    pub has_type: bool,
+    pub dmg_type: DamageSourcePredicate,
+}
+
+pub fn parse_damage_source_predicate(v: view std.json.Value) -> DamageSourcePredicate {
+    let out = DamageSourcePredicate.any()
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = norm_id(keys[i])
+                if k == "minecraft:tags" {
+                    if v.get_view("tags") is .Some(tv) {
+                        match tv {
+                            .List { items } => {
+                                for j in 0..items.len() {
+                                    let e = items[j]
+                                    let tag = ""
+                                    let expected = true
+                                    match e {
+                                        .Object { keys: ekeys, .. } => {
+                                            for q in 0..ekeys.len() {
+                                                let ek = ekeys[q]
+                                                if ek == "id" {
+                                                    if e.get_view(ek) is .Some(iv) {
+                                                        if iv.as_str() is .Some(s) {
+                                                            tag = norm_id(strip_hash(s))
+                                                        }
+                                                    }
+                                                } else if ek == "expected" {
+                                                    if e.get_view(ek) is .Some(bv) {
+                                                        if bv.as_bool() is .Some(b) {
+                                                            expected = b
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        _ => {},
+                                    }
+                                    if !tag.is_empty() {
+                                        out.tags.push(TagCheck { tag, expected })
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                } else if k == "minecraft:direct_entity" {
+                    if v.get_view("direct_entity") is .Some(ev) {
+                        let ep = parse_entity_predicate(ev)
+                        out.direct_entity.push(move ep)
+                    }
+                } else if k == "minecraft:source_entity" {
+                    if v.get_view("source_entity") is .Some(ev) {
+                        let ep = parse_entity_predicate(ev)
+                        out.source_entity.push(move ep)
+                    }
+                } else if k == "minecraft:is_direct" {
+                    if v.get_view("is_direct") is .Some(bv) {
+                        if bv.as_bool() is .Some(b) {
+                            out.is_direct = b
+                            out.has_is_direct = true
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn parse_damage_predicate(v: view std.json.Value) -> DamagePredicate {
+    let out = DamagePredicate {
+        dealt: FloatBounds.any(),
+        taken: FloatBounds.any(),
+        has_source_entity: false,
+        source_entity: EntityPredicate.empty(),
+        has_blocked: false,
+        blocked: false,
+        has_type: false,
+        dmg_type: DamageSourcePredicate.any(),
+    }
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k == "dealt" {
+                    if v.get_view(k) is .Some(bv) {
+                        out.dealt = parse_float_bounds(bv)
+                    }
+                } else if k == "taken" {
+                    if v.get_view(k) is .Some(bv) {
+                        out.taken = parse_float_bounds(bv)
+                    }
+                } else if k == "source_entity" {
+                    if v.get_view(k) is .Some(ev) {
+                        out.source_entity = parse_entity_predicate(ev)
+                        out.has_source_entity = true
+                    }
+                } else if k == "blocked" {
+                    if v.get_view(k) is .Some(bv) {
+                        if bv.as_bool() is .Some(b) {
+                            out.blocked = b
+                            out.has_blocked = true
+                        }
+                    }
+                } else if k == "type" {
+                    if v.get_view(k) is .Some(tv) {
+                        out.dmg_type = parse_damage_source_predicate(tv)
+                        out.has_type = true
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub struct DamageSourceSnap {
+    pub damage_type: str,
+    pub damage_type_id: i64,
+    pub is_direct: bool,
+    pub has_direct: bool,
+    pub direct_entity: EntitySnap,
+    pub has_source: bool,
+    pub source_entity: EntitySnap,
+}
+
+pub fn DamageSourceSnap.empty() -> DamageSourceSnap {
+    DamageSourceSnap {
+        damage_type: "",
+        damage_type_id: -1i64,
+        is_direct: true,
+        has_direct: false,
+        direct_entity: EntitySnap.empty(),
+        has_source: false,
+        source_entity: EntitySnap.empty(),
+    }
+}
+
+pub fn damage_source_matches(
+    p: DamageSourcePredicate,
+    snap: DamageSourceSnap,
+    origin_x: f64,
+    origin_y: f64,
+    origin_z: f64,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+) -> bool {
+    for i in 0..p.tags.len() {
+        let tc = p.tags[i]
+        let present = false
+        if snap.damage_type_id >= 0i64 && tags is .Some(t) {
+            present = xb_data.TagRegistry.tag_contains(
+                t,
+                "minecraft:damage_type",
+                tc.tag,
+                snap.damage_type_id.cast_unsigned().to_u32(),
+            )
+        }
+        if present != tc.expected {
+            return false
+        }
+    }
+    if p.has_is_direct {
+        if snap.is_direct != p.is_direct {
+            return false
+        }
+    }
+    for i in 0..p.direct_entity.len() {
+        if !snap.has_direct {
+            return false
+        }
+        if !entity_predicate_matches(p.direct_entity[i], snap.direct_entity, origin_x, origin_y, origin_z, items, tags) {
+            return false
+        }
+    }
+    for i in 0..p.source_entity.len() {
+        if !snap.has_source {
+            return false
+        }
+        if !entity_predicate_matches(p.source_entity[i], snap.source_entity, origin_x, origin_y, origin_z, items, tags) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn damage_predicate_matches(
+    p: DamagePredicate,
+    snap: DamageSourceSnap,
+    dealt: f64,
+    taken: f64,
+    blocked: bool,
+    origin_x: f64,
+    origin_y: f64,
+    origin_z: f64,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+) -> bool {
+    if !p.dealt.matches(dealt) || !p.taken.matches(taken) {
+        return false
+    }
+    if p.has_blocked && blocked != p.blocked {
+        return false
+    }
+    if p.has_source_entity {
+        if !entity_predicate_matches(p.source_entity, snap.source_entity, origin_x, origin_y, origin_z, items, tags) {
+            return false
+        }
+    }
+    if p.has_type {
+        if !damage_source_matches(p.dmg_type, snap, origin_x, origin_y, origin_z, items, tags) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Loot-condition lists
+// ---------------------------------------------------------------------------
+
+pub enum LootCondition {
+    AlwaysTrue
+    AllOf(Vec<LootCondition>)
+    AnyOf(Vec<LootCondition>)
+    Inverted(Vec<LootCondition>)
+    EntityProperties { target: str, predicate: EntityPredicate }
+    LocationCheck { predicate: LocationPredicate, dx: i32, dy: i32, dz: i32 }
+    MatchTool { predicate: ItemPredicate }
+    MatchBlock { predicate: BlockPredicate }
+    Unsupported
+}
+
+pub fn parse_one_condition(v: view std.json.Value) -> LootCondition {
+    if v.as_str() is .Some(s) {
+        if norm_id(s) == "minecraft:always_true" {
+            return .AlwaysTrue
+        }
+        return .Unsupported
+    }
+    let ctype = ""
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k == "type" || k == "condition" {
+                    if v.get_view(k) is .Some(tv) {
+                        if tv.as_str() is .Some(s) {
+                            ctype = norm_id(s)
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    if ctype == "minecraft:all_of" {
+        let terms: Vec<LootCondition> = []
+        if v.get_view("terms") is .Some(tv) {
+            match tv {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        terms.push(parse_one_condition(items[i]))
+                    }
+                },
+                _ => {},
+            }
+        }
+        return .AllOf(move terms)
+    }
+    if ctype == "minecraft:any_of" {
+        let terms: Vec<LootCondition> = []
+        if v.get_view("terms") is .Some(tv) {
+            match tv {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        terms.push(parse_one_condition(items[i]))
+                    }
+                },
+                _ => {},
+            }
+        }
+        return .AnyOf(move terms)
+    }
+    if ctype == "minecraft:inverted" {
+        let terms: Vec<LootCondition> = []
+        if v.get_view("term") is .Some(tv) {
+            terms.push(parse_one_condition(tv))
+        } else if v.get_view("terms") is .Some(tv) {
+            match tv {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        terms.push(parse_one_condition(items[i]))
+                    }
+                },
+                _ => {},
+            }
+        }
+        return .Inverted(move terms)
+    }
+    if ctype == "minecraft:entity_properties" {
+        let target = "this"
+        if v.get_view("entity") is .Some(ev) {
+            if ev.as_str() is .Some(s) {
+                target = s.clone()
+            }
+        }
+        let pred = EntityPredicate.empty()
+        if v.get_view("predicate") is .Some(pv) {
+            pred = parse_entity_predicate(pv)
+        }
+        return .EntityProperties { target: move target, predicate: move pred }
+    }
+    if ctype == "minecraft:location_check" {
+        let pred = LocationPredicate.any()
+        if v.get_view("predicate") is .Some(pv) {
+            pred = parse_location_predicate(pv)
+        }
+        let dx: i32 = 0
+        let dy: i32 = 0
+        let dz: i32 = 0
+        if v.get_view("offsetX") is .Some(ov) {
+            if json_i64(ov) is .Some(n) {
+                dx = n.to_i32()
+            }
+        }
+        if v.get_view("offsetY") is .Some(ov) {
+            if json_i64(ov) is .Some(n) {
+                dy = n.to_i32()
+            }
+        }
+        if v.get_view("offsetZ") is .Some(ov) {
+            if json_i64(ov) is .Some(n) {
+                dz = n.to_i32()
+            }
+        }
+        return .LocationCheck { predicate: move pred, dx, dy, dz }
+    }
+    if ctype == "minecraft:match_tool" {
+        let pred = ItemPredicate.any()
+        if v.get_view("predicate") is .Some(pv) {
+            pred = parse_item_predicate(pv)
+        }
+        return .MatchTool { predicate: move pred }
+    }
+    if ctype == "minecraft:match_block" {
+        let pred = parse_block_predicate(v)
+        return .MatchBlock { predicate: move pred }
+    }
+    if ctype == "minecraft:always_true" {
+        return .AlwaysTrue
+    }
+    .Unsupported
+}
+
+pub fn parse_condition_list(v: view std.json.Value) -> Vec<LootCondition> {
+    let out: Vec<LootCondition> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(parse_one_condition(items[i]))
+            }
+        },
+        _ => {
+            out.push(parse_one_condition(v))
+        },
+    }
+    out
+}
+
+priv fn cond_list_match(
+    conds: [LootCondition],
+    this: EntitySnap,
+    origin_x: f64,
+    origin_y: f64,
+    origin_z: f64,
+    base_loc: LocationData,
+    base_offsets: LocOffsets,
+    has_tool: bool,
+    tool_stack: xb_menu.ItemStack,
+    tool_name: str,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+) -> bool {
+    for i in 0..conds.len() {
+        if !condition_matches(
+            conds[i],
+            this,
+            origin_x,
+            origin_y,
+            origin_z,
+            base_loc,
+            base_offsets,
+            has_tool,
+            tool_stack,
+            tool_name,
+            items,
+            tags,
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn condition_matches(
+    cond: LootCondition,
+    this: EntitySnap,
+    origin_x: f64,
+    origin_y: f64,
+    origin_z: f64,
+    base_loc: LocationData,
+    base_offsets: LocOffsets,
+    has_tool: bool,
+    tool_stack: xb_menu.ItemStack,
+    tool_name: str,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+) -> bool {
+    match cond {
+        .AlwaysTrue => true,
+        .Unsupported => false,
+        .AllOf(terms) => cond_list_match(
+            terms.view_of(),
+            this,
+            origin_x,
+            origin_y,
+            origin_z,
+            base_loc,
+            base_offsets,
+            has_tool,
+            tool_stack,
+            tool_name,
+            items,
+            tags,
+        ),
+        .AnyOf(terms) => {
+            for i in 0..terms.len() {
+                if condition_matches(
+                    terms[i],
+                    this,
+                    origin_x,
+                    origin_y,
+                    origin_z,
+                    base_loc,
+                    base_offsets,
+                    has_tool,
+                    tool_stack,
+                    tool_name,
+                    items,
+                    tags,
+                ) {
+                    return true
+                }
+            }
+            false
+        },
+        .Inverted(terms) => !cond_list_match(
+            terms.view_of(),
+            this,
+            origin_x,
+            origin_y,
+            origin_z,
+            base_loc,
+            base_offsets,
+            has_tool,
+            tool_stack,
+            tool_name,
+            items,
+            tags,
+        ),
+        .EntityProperties { target, predicate } => {
+            if target != "this" && target != "minecraft:this" {
+                return false
+            }
+            entity_predicate_matches(predicate, this, origin_x, origin_y, origin_z, items, tags)
+        },
+        .LocationCheck { predicate, dx, dy, dz } => {
+            if dx == 0 && dy == 0 && dz == 0 {
+                return location_predicate_matches(predicate, base_loc, tags)
+            }
+            if LocOffsets.at(base_offsets, dx, dy, dz) is .Some(at) {
+                return location_predicate_matches(predicate, at, tags)
+            }
+            false
+        },
+        .MatchTool { predicate } => {
+            if !has_tool {
+                return item_predicate_matches(predicate, tool_stack, tool_name, items, tags)
+            }
+            item_predicate_matches(predicate, tool_stack, tool_name, items, tags)
+        },
+        .MatchBlock { predicate } => block_predicate_matches(
+            predicate,
+            base_loc.block_name,
+            base_loc.block_id,
+            base_loc.block_props.view_of(),
+            tags,
+        ),
+    }
+}
+
+pub fn conditions_match(
+    conds: [LootCondition],
+    this: EntitySnap,
+    origin_x: f64,
+    origin_y: f64,
+    origin_z: f64,
+    base_loc: LocationData,
+    base_offsets: LocOffsets,
+    has_tool: bool,
+    tool_stack: xb_menu.ItemStack,
+    tool_name: str,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+) -> bool {
+    cond_list_match(
+        conds,
+        this,
+        origin_x,
+        origin_y,
+        origin_z,
+        base_loc,
+        base_offsets,
+        has_tool,
+        tool_stack,
+        tool_name,
+        items,
+        tags,
+    )
+}
+
+/// Collects every non-zero `location_check` offset referenced by a condition list.
+pub fn collect_condition_offsets(conds: [LootCondition], mut out: Vec<(i32, i32, i32)>) {
+    for i in 0..conds.len() {
+        collect_one_offset(conds[i], mut out)
+    }
+}
+
+priv fn collect_one_offset(cond: LootCondition, mut out: Vec<(i32, i32, i32)>) {
+    match cond {
+        .AllOf(terms) => collect_condition_offsets(terms.view_of(), mut out),
+        .AnyOf(terms) => collect_condition_offsets(terms.view_of(), mut out),
+        .Inverted(terms) => collect_condition_offsets(terms.view_of(), mut out),
+        .LocationCheck { predicate: _, dx, dy, dz } => {
+            if dx != 0 || dy != 0 || dz != 0 {
+                let exists = false
+                for i in 0..out.len() {
+                    let (ox, oy, oz) = out[i]
+                    if ox == dx && oy == dy && oz == dz {
+                        exists = true
+                    }
+                }
+                if !exists {
+                    out.push((dx, dy, dz))
+                }
+            }
+        },
+        _ => {},
+    }
+}

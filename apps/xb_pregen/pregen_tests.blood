@@ -1,0 +1,131 @@
+/// Tests for `xb_worldgen.pipeline` and `xb_pregen`.
+namespace xb_pregen
+
+test "worldgen profile and salt parity" {
+    assert xb_worldgen.WorldgenProfile.Vanilla.as_str() == "vanilla"
+    assert xb_worldgen.WorldgenProfile.Flat.as_str() == "flat"
+    assert xb_worldgen.WorldgenProfile.Vanilla.generator_id() == "minecraft:normal"
+    assert xb_worldgen.WorldgenProfile.Flat.generator_id() == "minecraft:flat"
+    assert xb_worldgen.WorldgenProfile.parse("vanilla") == .Ok(xb_worldgen.WorldgenProfile.Vanilla)
+    assert xb_worldgen.WorldgenProfile.parse("minecraft:normal") == .Ok(xb_worldgen.WorldgenProfile.Vanilla)
+    assert xb_worldgen.WorldgenProfile.parse("FLAT") == .Ok(xb_worldgen.WorldgenProfile.Flat)
+    assert xb_worldgen.WorldgenProfile.parse("minecraft:flat") == .Ok(xb_worldgen.WorldgenProfile.Flat)
+    assert xb_worldgen.WorldgenProfile.parse("turbo") is .Err(_)
+    assert xb_worldgen.WorldgenProfile.parse("legacy") is .Err(_)
+    assert xb_worldgen.WorldgenProfile.parse("invalid") is .Err(_)
+
+    let unsalted = xb_worldgen.WorldgenConfig.vanilla()
+    assert !unsalted.is_salted()
+    assert unsalted.effective_seed(20260930i64) == 20260930i64
+    assert xb_worldgen.WorldgenConfig.parse_salt("") == 0u64
+    assert xb_worldgen.WorldgenConfig.parse_salt("0") == 0u64
+    assert xb_worldgen.WorldgenConfig.parse_salt("0x0") == 0u64
+    assert xb_worldgen.WorldgenConfig.parse_salt("0x1234abcd") == 0x1234abcdu64
+    assert xb_worldgen.WorldgenConfig.parse_salt("42") == 42u64
+
+    let s1 = xb_worldgen.WorldgenConfig.parse_salt("alpha-secret")
+    let s2 = xb_worldgen.WorldgenConfig.parse_salt("beta-secret")
+    assert s1 != 0u64
+    assert s1 != s2
+    let c1 = xb_worldgen.WorldgenConfig.new(xb_worldgen.WorldgenProfile.Vanilla, s1)
+    let c2 = xb_worldgen.WorldgenConfig.new(xb_worldgen.WorldgenProfile.Flat, s1)
+    assert c1.effective_seed(42i64) == c2.effective_seed(42i64)
+    assert c1.effective_seed(42i64) != 42i64
+}
+
+test "chunk status staircase and rect geometry" {
+    assert xb_worldgen.ChunkStatus.Empty.index() == 0u8
+    assert xb_worldgen.ChunkStatus.Full.index() == 11u8
+    assert xb_worldgen.ChunkStatus.Features.at_least(xb_worldgen.ChunkStatus.Carvers)
+    assert !xb_worldgen.ChunkStatus.Noise.at_least(xb_worldgen.ChunkStatus.Surface)
+    assert xb_worldgen.ChunkStatus.Noise.name() == "noise"
+    assert xb_worldgen.ChunkStatus.Features.resource_name() == "minecraft:features"
+    assert xb_worldgen.ChunkStatus.Empty.parent() == .None
+    assert xb_worldgen.ChunkStatus.Full.next() == .None
+
+    // Matches beichen-pregen geometry: radius 256 + 7*16 = 368 -> [-23..=23] -> 47x47 = 2209.
+    let r256 = xb_worldgen.PregenRect.from_block_radius(0, 0, 256 + 7 * 16)
+    assert r256.x0 == -23
+    assert r256.x1 == 23
+    assert r256.count() == 2209u64
+
+    // radius 192 + 112 = 304 -> [-19..=19] -> 39x39 = 1521.
+    let r192 = xb_worldgen.PregenRect.from_block_radius(0, 0, 192 + 7 * 16)
+    assert r192.count() == 1521u64
+
+    // default radius 96 + 112 = 208 -> [-13..=13] -> 27x27 = 729.
+    let r96 = xb_worldgen.PregenRect.from_block_radius(0, 0, 96 + 7 * 16)
+    assert r96.count() == 729u64
+}
+
+test "pipeline 1t equals 4t determinism" {
+    let blocks = xb_worldgen.WorldgenBlocks.default_fallback()
+    let rect = xb_worldgen.PregenRect.new(-2, 2, -2, 2)
+    let cfg1 = xb_worldgen.PipelineConfig.new(
+        20260930i64,
+        xb_worldgen.DimensionKind.Overworld,
+        xb_worldgen.WorldgenConfig.vanilla(),
+        blocks,
+        1u64,
+    )
+    let cfg4 = xb_worldgen.PipelineConfig.new(
+        20260930i64,
+        xb_worldgen.DimensionKind.Overworld,
+        xb_worldgen.WorldgenConfig.vanilla(),
+        blocks,
+        4u64,
+    )
+    let (b1, b4) = provide { std.tasks.PoolTasks } {
+        provide { std.tasks.SimClock } {
+            (xb_worldgen.pregen_rect_parallel(cfg1, rect), xb_worldgen.pregen_rect_parallel(cfg4, rect))
+        }
+    }
+    assert b1.generated_count == 25u64
+    assert b4.generated_count == 25u64
+    for i in 0..b1.chunks.len() {
+        let fp1 = xb_worldgen.fingerprint_chunk(b1.chunks[i].chunk)
+        let fp4 = xb_worldgen.fingerprint_chunk(b4.chunks[i].chunk)
+        assert fp1 == fp4
+        assert b1.chunks[i].primary_biome == b4.chunks[i].primary_biome
+    }
+}
+
+test "cli parse aliases" {
+    let argv: Vec<str> = [
+        "--seed", "42",
+        "--pregen-radius", "192",
+        "--cells", "1",
+        "--threads", "4",
+        "--profile", "vanilla",
+        "--salt", "uhc-2026",
+        "--out", "/tmp/test_out",
+        "--overwrite",
+        "--timing",
+    ]
+    let parsed = parse_cli(argv.view_of(), 8u64)
+    let .Ok(.Some(a)) = parsed else {
+        assert false
+        return
+    }
+    assert a.seed == 42i64
+    assert a.radius == 192
+    assert a.cells == 1u64
+    assert a.threads == 4u64
+    assert a.profile == xb_worldgen.WorldgenProfile.Vanilla
+    assert a.salt == .Some("uhc-2026")
+    assert a.overwrite
+    assert a.timing
+
+    let argv_flat: Vec<str> = ["--seed", "7", "--profile", "flat", "--out", "/tmp/test_flat"]
+    let .Ok(.Some(af)) = parse_cli(argv_flat.view_of(), 4u64) else {
+        assert false
+        return
+    }
+    assert af.profile == xb_worldgen.WorldgenProfile.Flat
+
+    let argv_turbo: Vec<str> = ["--seed", "7", "--profile", "turbo", "--out", "/tmp/test_turbo"]
+    assert parse_cli(argv_turbo.view_of(), 4u64) is .Err(_)
+
+    let argv_legacy: Vec<str> = ["--seed", "7", "--profile", "legacy", "--out", "/tmp/test_legacy"]
+    assert parse_cli(argv_legacy.view_of(), 4u64) is .Err(_)
+}

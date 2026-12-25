@@ -1,0 +1,471 @@
+/// Unit, zero-alloc idle tick, lifecycle, persistence, and deterministic VM fuzz tests for `xb_holograms`.
+namespace xb_holograms
+
+priv fn dispatch_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    online: u64,
+    op_level: u8,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    cmd: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, online)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Admin")
+    ctx.actor_op_level = op_level
+    ctx.world_name = xb_api.own_str(world)
+    ctx.pos_x = x
+    ctx.pos_y = y
+    ctx.pos_z = z
+    ctx.text_arg = xb_api.own_str(cmd)
+    handle_event(mut ctx)
+}
+
+priv fn count_spawns(ctx: xb_api.HotPluginContext) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SpawnDisplayEntity { .. } {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn count_updates(ctx: xb_api.HotPluginContext) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .UpdateDisplayEntity { .. } {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn count_removes(ctx: xb_api.HotPluginContext) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .RemoveDisplayEntity { .. } {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn approx_eq(a: f64, b: f64) -> bool {
+    let diff = if a > b { a - b } else { b - a }
+    diff < 0.001
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_tick_zero_alloc(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+test "abi_version and sentinel on_event handle match HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+    assert on_event(0u64) == xb_api.HOT_ABI_VERSION.cast_signed()
+}
+
+test "create line edit move tp list info delete and op guard" {
+    let ctx = xb_api.HotPluginContext.new("xb_holograms")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Non-op create rejected
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, 0u8, "spawn", 1.0, 65.0, 2.0, "/holo create welcome Hello World") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command
+    assert ctx.cancel_event
+    assert get_hologram(ctx, "welcome").is_none()
+    assert count_spawns(ctx) == 0u64
+
+    // Create preserves original case and spawns entity
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, 2u8, "spawn", 1.5, 65.0, 2.5, "/holo create Welcome Hello World!") == xb_api.HOT_RET_CANCEL
+    assert count_spawns(ctx) == 1u64
+    let saw_welcome_spawn = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SpawnDisplayEntity { entity_key, entity_kind, world, text, billboard, scale, .. }
+            && entity_key == "holo:welcome:line:0"
+            && entity_kind == "text_display"
+            && world == "spawn"
+            && text == "Hello World!"
+            && billboard == xb_api.BILLBOARD_CENTER
+            && approx_eq(scale.to_f64(), 1.0) {
+            saw_welcome_spawn = true
+        }
+    }
+    assert saw_welcome_spawn
+
+    // Default initial line uses hologram name when omitted
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, 2u8, "spawn", 0.0, 70.0, 0.0, "/hd create hub") == xb_api.HOT_RET_CANCEL
+    assert count_spawns(ctx) == 1u64
+    let saw_hub_spawn = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SpawnDisplayEntity { text, .. } && text == "hub" {
+            saw_hub_spawn = true
+        }
+    }
+    assert saw_hub_spawn
+
+    // Duplicate create rejected
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, 2u8, "spawn", 0.0, 70.0, 0.0, "/hologram create welcome Dup") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("already exists")
+
+    // Add, insert, edit, setline, removeline via direct aliases and `line` subcommand
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, 2u8, "spawn", 0.0, 0.0, 0.0, "/holo addline welcome Second Line") == xb_api.HOT_RET_CANCEL
+    assert count_spawns(ctx) == 1u64
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, 2u8, "spawn", 0.0, 0.0, 0.0, "/holo insertline welcome 2 Middle Line") == xb_api.HOT_RET_CANCEL
+    assert count_updates(ctx) == 2u64
+    assert count_spawns(ctx) == 1u64
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, 2u8, "spawn", 0.0, 0.0, 0.0, "/holo edit welcome 3 Final Line") == xb_api.HOT_RET_CANCEL
+    assert count_updates(ctx) == 3u64
+    assert dispatch_cmd(mut ctx, 8u64, 1u64, 2u8, "spawn", 0.0, 0.0, 0.0, "/holo line welcome set 1 Top Line") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 9u64, 1u64, 2u8, "spawn", 0.0, 0.0, 0.0, "/holo removeline welcome 2") == xb_api.HOT_RET_CANCEL
+    assert count_removes(ctx) == 1u64
+    let .Some(h_after) = get_hologram(ctx, "welcome") else {
+        assert false
+        return
+    }
+    assert h_after.pages[0].lines.len() == 2u64
+    assert h_after.pages[0].lines[0].content == "Top Line"
+    assert h_after.pages[0].lines[1].content == "Final Line"
+
+    // Move explicit coordinates adjusts line Y by `-idx * spacing`
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, 2u8, "spawn", 0.0, 0.0, 0.0, "/holo move welcome 10 80 -5") == xb_api.HOT_RET_CANCEL
+    assert count_updates(ctx) == 2u64
+    let saw_u0 = false
+    let saw_u1 = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .UpdateDisplayEntity { entity_key, x, y, z, .. } {
+            if entity_key == "holo:welcome:line:0" && approx_eq(x, 10.0) && approx_eq(y, 80.0) && approx_eq(z, -5.0) {
+                saw_u0 = true
+            }
+            if entity_key == "holo:welcome:line:1" && approx_eq(y, 80.0 - DEFAULT_SPACING) {
+                saw_u1 = true
+            }
+        }
+    }
+    assert saw_u0 && saw_u1
+
+    // Movehere moves to actor position and world
+    assert dispatch_cmd(mut ctx, 11u64, 1u64, 2u8, "lobby", 3.0, 64.0, 4.0, "/holo movehere welcome") == xb_api.HOT_RET_CANCEL
+    let .Some(h_moved) = get_hologram(ctx, "welcome") else {
+        assert false
+        return
+    }
+    assert h_moved.world == "lobby"
+    assert approx_eq(h_moved.x, 3.0)
+    assert approx_eq(h_moved.y, 64.0)
+    assert approx_eq(h_moved.z, 4.0)
+
+    // Teleport emits TeleportWorld
+    assert dispatch_cmd(mut ctx, 12u64, 1u64, 2u8, "spawn", 0.0, 0.0, 0.0, "/holo tp welcome") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .TeleportWorld { target, world, x, y, z, .. }
+        && target == 1u64 && world == "lobby" && approx_eq(x, 3.0) && approx_eq(y, 64.0) && approx_eq(z, 4.0)
+
+    // List and info available to non-op players
+    assert dispatch_cmd(mut ctx, 13u64, 1u64, 0u8, "spawn", 0.0, 0.0, 0.0, "/holo list") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("welcome")
+    assert ctx.reply_text.contains("hub")
+    assert ctx.reply_text.contains("lines=2")
+    assert dispatch_cmd(mut ctx, 14u64, 1u64, 0u8, "spawn", 0.0, 0.0, 0.0, "/holo info welcome") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Top Line")
+    assert ctx.reply_text.contains("Final Line")
+    assert ctx.reply_text.contains("billboard=center")
+
+    // Unrelated commands pass through
+    assert dispatch_cmd(mut ctx, 15u64, 1u64, 0u8, "spawn", 0.0, 0.0, 0.0, "/say hello") == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+
+    // Delete despawns all line entities and clears persisted data
+    assert dispatch_cmd(mut ctx, 16u64, 1u64, 2u8, "spawn", 0.0, 0.0, 0.0, "/holo delete welcome") == xb_api.HOT_RET_CANCEL
+    assert count_removes(ctx) == 2u64
+    assert get_hologram(ctx, "welcome").is_none()
+    assert ctx.get_persisted_data("holo:data:welcome").is_none()
+}
+
+test "item display lines spawn and swap entity kinds cleanly" {
+    let ctx = xb_api.HotPluginContext.new("xb_holograms")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, 2u8, "world", 0.0, 65.0, 0.0, "/holo create trophy #ICON:DIAMOND") == xb_api.HOT_RET_CANCEL
+    let saw_diamond = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SpawnDisplayEntity { entity_key, entity_kind, text, .. }
+            && entity_key == "holo:trophy:line:0"
+            && entity_kind == "item_display"
+            && text == "minecraft:diamond" {
+            saw_diamond = true
+        }
+    }
+    assert saw_diamond
+
+    // Add item line using `item:` prefix
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, 2u8, "world", 0.0, 65.0, 0.0, "/holo addline trophy item:gold_ingot") == xb_api.HOT_RET_CANCEL
+    let saw_item = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SpawnDisplayEntity { entity_key, entity_kind, text, .. }
+            && entity_key == "holo:trophy:line:1"
+            && entity_kind == "item_display"
+            && text == "minecraft:gold_ingot" {
+            saw_item = true
+        }
+    }
+    assert saw_item
+
+    // Replace item display line with text display -> must remove old entity and spawn new one
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, 2u8, "world", 0.0, 65.0, 0.0, "/holo setline trophy 1 Shiny Prize") == xb_api.HOT_RET_CANCEL
+    assert count_removes(ctx) == 1u64
+    assert count_spawns(ctx) == 1u64
+    let saw_text = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SpawnDisplayEntity { entity_key, entity_kind, text, .. }
+            && entity_key == "holo:trophy:line:0"
+            && entity_kind == "text_display"
+            && text == "Shiny Prize" {
+            saw_text = true
+        }
+    }
+    assert saw_text
+}
+
+test "appearance commands billboard scale background shadow seethrough spacing viewrange clamp" {
+    let ctx = xb_api.HotPluginContext.new("xb_holograms")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo create style Line 1") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo addline style Line 2") == xb_api.HOT_RET_CANCEL
+
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo billboard style vertical") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo scale style 99.0") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo background style #80112233") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo shadow style true") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo seethrough style true") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 8u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo spacing style 0.5") == xb_api.HOT_RET_CANCEL
+    let saw_spaced = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .UpdateDisplayEntity { entity_key, y, .. }
+            && entity_key == "holo:style:line:1" && approx_eq(y, 63.5) {
+            saw_spaced = true
+        }
+    }
+    assert saw_spaced
+    assert dispatch_cmd(mut ctx, 9u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo viewrange style 500") == xb_api.HOT_RET_CANCEL
+
+    let .Some(h) = get_hologram(ctx, "style") else {
+        assert false
+        return
+    }
+    assert h.billboard == xb_api.BILLBOARD_VERTICAL
+    assert approx_eq(h.scale.to_f64(), 10.0)
+    assert h.background == 0x8011_2233u32.cast_signed()
+    assert !h.default_background
+    assert h.shadow
+    assert h.seethrough
+    assert approx_eq(h.spacing, 0.5)
+    assert approx_eq(h.viewrange.to_f64(), 128.0)
+
+    // Lower clamps and transparent/default background
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo scale style 0.01") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 11u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo spacing style 0.001") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 12u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo viewrange style 0.1") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 13u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo background style transparent") == xb_api.HOT_RET_CANCEL
+    let .Some(h2) = get_hologram(ctx, "style") else {
+        assert false
+        return
+    }
+    assert approx_eq(h2.scale.to_f64(), 0.1)
+    assert approx_eq(h2.spacing, 0.05)
+    assert approx_eq(h2.viewrange.to_f64(), 1.0)
+    assert h2.background == 0i32
+    assert !h2.default_background
+}
+
+test "multi-page add next prev set remove syncs display entities cleanly" {
+    let ctx = xb_api.HotPluginContext.new("xb_holograms")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo create board P1 Line 1") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo addline board P1 Line 2") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo addline board P1 Line 3") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo page board add P2 Only Line") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo page board add P3 First") == xb_api.HOT_RET_CANCEL
+
+    // Switch 3-line page 1 -> 1-line page 2: updates line 0, removes lines 1 and 2
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo page board next") == xb_api.HOT_RET_CANCEL
+    assert count_updates(ctx) == 1u64
+    assert count_removes(ctx) == 2u64
+
+    // Next -> page 3, Prev -> page 2, Set 1 -> page 1 (spawns lines 1 and 2 back)
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo page board next") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 8u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo page board prev") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 9u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo page board set 1") == xb_api.HOT_RET_CANCEL
+    assert count_updates(ctx) == 1u64
+    assert count_spawns(ctx) == 2u64
+
+    // Remove page 2 succeeds; cannot remove down to 0 pages
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo page board remove 2") == xb_api.HOT_RET_CANCEL
+    let .Some(h) = get_hologram(ctx, "board") else {
+        assert false
+        return
+    }
+    assert h.pages.len() == 2u64
+    assert dispatch_cmd(mut ctx, 11u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo page board remove 2") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 12u64, 1u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo page board remove 1") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("at least 1 page")
+}
+
+test "dynamic placeholder tick diffs unchanged lines and zero-alloc idle paths" {
+    let ctx = xb_api.HotPluginContext.new("xb_holograms")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    // Static hologram -> dynamic_count == 0 -> idle tick allocates 0 bytes
+    assert dispatch_cmd(mut ctx, 1u64, 3u64, 2u8, "lobby", 0.0, 64.0, 0.0, "/holo create static Just Static") == xb_api.HOT_RET_CANCEL
+    assert dynamic_count(ctx) == 0i64
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 20u64, 3u64)
+    assert run_tick_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Create dynamic hologram with placeholders + static second line
+    assert dispatch_cmd(mut ctx, 2u64, 3u64, 2u8, "lobby", 0.0, 66.0, 0.0, "/holo create status Online: {online}/{max_players} @ {world}") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 3u64, 3u64, 2u8, "lobby", 0.0, 66.0, 0.0, "/holo addline status Fixed Footer") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 4u64, 3u64, 2u8, "lobby", 0.0, 66.0, 0.0, "/holo addline status Tick: {tick}") == xb_api.HOT_RET_CANCEL
+    assert dynamic_count(ctx) == 1i64
+
+    // Non-20 tick boundary -> zero allocations
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 21u64, 3u64)
+    assert run_tick_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Zero players online -> zero allocations
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 40u64, 0u64)
+    assert run_tick_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Tick 40, online still 3 -> only {tick} line changed; {online} line unchanged & static line skipped
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 40u64, 3u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .UpdateDisplayEntity { entity_key, text, .. }
+        && entity_key == "holo:status:line:2" && text == "Tick: 40"
+
+    // Tick 60, online changed to 5 -> both dynamic lines update, static footer skipped
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 60u64, 5u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 2u64
+    assert ctx.actions[0] is .UpdateDisplayEntity { entity_key, text, .. }
+        && entity_key == "holo:status:line:0" && text == "Online: 5/20 @ lobby"
+    assert ctx.actions[1] is .UpdateDisplayEntity { entity_key, text, .. }
+        && entity_key == "holo:status:line:2" && text == "Tick: 60"
+
+    // Same tick & online again -> zero updates emitted
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 60u64, 5u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+}
+
+test "unload despawns all entities reload respawns and load restores persisted state" {
+    let ctx = xb_api.HotPluginContext.new("xb_holograms")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, 2u8, "world", 1.0, 65.0, 2.0, "/holo create one First") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, 2u8, "world", 1.0, 65.0, 2.0, "/holo addline one Second") == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, 2u8, "nether", 5.0, 70.0, -3.0, "/holo create two Online {online}") == xb_api.HOT_RET_CANCEL
+
+    // HOT_EVENT_RELOAD preserves live holograms without despawning
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 4u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+    assert dynamic_count(ctx) == 1i64
+    assert get_hologram(ctx, "one").is_some()
+
+    // /holo reload despawns all 3 entities and respawns all 3 cleanly
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, 2u8, "world", 0.0, 0.0, 0.0, "/holo reload") == xb_api.HOT_RET_CANCEL
+    assert count_removes(ctx) == 3u64
+    assert count_spawns(ctx) == 3u64
+    assert dynamic_count(ctx) == 1i64
+
+    // HOT_EVENT_UNLOAD despawns all 3 entities (zero orphans)
+    ctx.prepare_event(xb_api.HOT_EVENT_UNLOAD, 6u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert count_removes(ctx) == 3u64
+
+    // Fresh context simulates server restart: copy persisted_data and fire LOAD
+    let restarted = xb_api.HotPluginContext.new("xb_holograms")
+    let idx_val = ctx.get_persisted_data(PERSIST_INDEX) ?? ""
+    let d1 = ctx.get_persisted_data("holo:data:one") ?? ""
+    let d2 = ctx.get_persisted_data("holo:data:two") ?? ""
+    restarted.persisted_data.insert(xb_api.own_str(PERSIST_INDEX), xb_api.own_str(idx_val))
+    restarted.persisted_data.insert(xb_api.own_str("holo:data:one"), xb_api.own_str(d1))
+    restarted.persisted_data.insert(xb_api.own_str("holo:data:two"), xb_api.own_str(d2))
+    restarted.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 2u64)
+    assert handle_event(mut restarted) == xb_api.HOT_RET_ALLOW
+    assert count_spawns(restarted) == 3u64
+    assert dynamic_count(restarted) == 1i64
+    assert get_hologram(restarted, "one").is_some()
+    assert get_hologram(restarted, "two").is_some()
+}
+
+priv fn run_holo_fuzz_ops(ops: [u8]) -> (u64, i64, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_holograms")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    for i in 0u64..ops.len() {
+        let step = i + 1u64
+        let b = ops[i].to_u64()
+        let op = b % 9u64
+        let slot = (b / 9u64) % 3u64
+        let name = if slot == 0u64 { "a" } else if slot == 1u64 { "b" } else { "c" }
+        if op == 0u64 {
+            let txt = if (b % 2u64) == 0u64 { "Hi {online}" } else { "Static" }
+            let _ = dispatch_cmd(mut ctx, step, 2u64, 2u8, "world", slot.to_f64(), 64.0, 0.0, "/holo create $name $txt")
+        } else if op == 1u64 {
+            let _ = dispatch_cmd(mut ctx, step, 2u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo addline $name Line $step")
+        } else if op == 2u64 {
+            let _ = dispatch_cmd(mut ctx, step, 2u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo removeline $name 1")
+        } else if op == 3u64 {
+            let _ = dispatch_cmd(mut ctx, step, 2u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo page $name add Extra")
+        } else if op == 4u64 {
+            let _ = dispatch_cmd(mut ctx, step, 2u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo page $name next")
+        } else if op == 5u64 {
+            let _ = dispatch_cmd(mut ctx, step, 2u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo scale $name 1.5")
+        } else if op == 6u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_TICK, step * 20u64, (b % 4u64))
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+        } else if op == 7u64 {
+            let _ = dispatch_cmd(mut ctx, step, 2u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo delete $name")
+        } else {
+            let _ = dispatch_cmd(mut ctx, step, 2u64, 2u8, "world", 0.0, 64.0, 0.0, "/holo reload")
+        }
+
+        // Invariant: dynamic_count always equals exact count of active dynamic holograms
+        let names = get_holo_names(ctx)
+        let actual_dyn: i64 = 0i64
+        for j in 0u64..names.len() {
+            if get_hologram(ctx, names[j]) is .Some(h) {
+                if holo_has_dynamic_lines(h) {
+                    actual_dyn += 1i64
+                }
+            }
+        }
+        assert dynamic_count(ctx) == actual_dyn
+    }
+
+    (get_holo_names(ctx).len(), dynamic_count(ctx), ctx.events_handled)
+}
+
+test "fuzz xb_holograms lifecycle pages dynamic count and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(64u64)
+    let r1 = run_holo_fuzz_ops(ops.view_of())
+    let r2 = run_holo_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}

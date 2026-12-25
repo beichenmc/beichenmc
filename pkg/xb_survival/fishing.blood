@@ -1,0 +1,187 @@
+/// Vanilla MC 26.4 fishing bobber open-water volume check, lure wait reduction,
+/// bite window timing, and `xb_loot` fishing catch rolls.
+/// Zero host capabilities (`caps: []`).
+namespace xb_survival
+
+pub const FISHING_WAIT_MIN_BASE: i32 = 100
+pub const FISHING_WAIT_MAX_BASE: i32 = 600
+pub const FISHING_WAIT_LURE_REDUCTION: i32 = 100
+pub const FISHING_WAIT_MIN_CLAMP: i32 = 20
+pub const FISHING_BITE_MIN_TICKS: i32 = 20
+pub const FISHING_BITE_MAX_TICKS: i32 = 40
+
+/// Live state of a cast fishing bobber entity.
+@derive(Copy, Show)
+pub struct FishingBobber {
+    pub entity_id: u32,
+    pub owner_id: u32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub open_water: bool,
+    pub luck_of_the_sea: u8,
+    pub lure: u8,
+    pub wait_ticks: i32,
+    pub bite_ticks: i32,
+    pub hooked: bool,
+}
+
+/// Transition produced by advancing a fishing bobber by one server tick.
+@derive(Copy, Eq, Show)
+pub enum FishingTickResult {
+    Waiting
+    BiteStarted
+    BiteActive
+    BiteMissed
+}
+
+/// Outcome of reeling in a fishing bobber.
+pub struct FishingCatch {
+    pub caught: bool,
+    pub items: Vec<xb_menu.ItemStack>,
+    pub xp: u32,
+}
+
+pub fn FishingBobber.new(
+    entity_id: u32,
+    owner_id: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    open_water: bool,
+    luck_of_the_sea: u8,
+    lure: u8,
+) -> FishingBobber {
+    FishingBobber {
+        entity_id,
+        owner_id,
+        x,
+        y,
+        z,
+        open_water,
+        luck_of_the_sea,
+        lure,
+        wait_ticks: 0,
+        bite_ticks: 0,
+        hooked: false,
+    }
+}
+
+/// Checks the vanilla `5x4x5` open-water volume (`dx in -2..=2`, `dz in -2..=2`, `dy in -2..=1`)
+/// around `(bx, by, bz)` required for treasure loot eligibility.
+/// Lower two layers (`by-2`, `by-1`) must be water; layer `by` must be water or air;
+/// layer `by+1` must be air (no roof or lily pad obstruction).
+pub fn check_open_water(
+    world: xb_world_core.WorldMap,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    fluids: xb_fluids.FluidTable,
+) -> bool {
+    for dx_i in 0..5 {
+        let dx = dx_i.to_i32() - 2
+        for dz_i in 0..5 {
+            let dz = dz_i.to_i32() - 2
+            // Lower two layers must be water.
+            let st_m2 = world.get_block(xb_math.BlockPos.new(bx + dx, by - 2, bz + dz))
+            if !fluids.is_same_fluid(st_m2, xb_fluids.FluidKind.Water) {
+                return false
+            }
+            let st_m1 = world.get_block(xb_math.BlockPos.new(bx + dx, by - 1, bz + dz))
+            if !fluids.is_same_fluid(st_m1, xb_fluids.FluidKind.Water) {
+                return false
+            }
+            // Middle layer (`by`) may be water or air (not solid/lily pad).
+            let st_0 = world.get_block(xb_math.BlockPos.new(bx + dx, by, bz + dz))
+            if st_0 != fluids.air_state && !fluids.is_same_fluid(st_0, xb_fluids.FluidKind.Water) {
+                return false
+            }
+            // Top layer (`by + 1`) must be open air above the bobber.
+            let st_p1 = world.get_block(xb_math.BlockPos.new(bx + dx, by + 1, bz + dz))
+            if st_p1 != fluids.air_state {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Computes initial fishing wait time in ticks: `max(20, [100..=600] - lure * 100)`.
+pub fn roll_fishing_wait_ticks(lure: u8, mut rng: xb_loot.LootRandom) -> i32 {
+    let base = FISHING_WAIT_MIN_BASE + rng.next_int_bounded(FISHING_WAIT_MAX_BASE - FISHING_WAIT_MIN_BASE + 1)
+    let reduced = base - lure.to_i32() * FISHING_WAIT_LURE_REDUCTION
+    if reduced < FISHING_WAIT_MIN_CLAMP { FISHING_WAIT_MIN_CLAMP } else { reduced }
+}
+
+/// Advances a fishing bobber by one server tick, managing wait countdown and `20..=40t` bite window.
+pub fn tick_fishing_bobber(
+    mut b: FishingBobber,
+    mut rng: xb_loot.LootRandom,
+) -> FishingTickResult {
+    if b.hooked {
+        b.bite_ticks -= 1
+        if b.bite_ticks <= 0 {
+            b.hooked = false
+            b.bite_ticks = 0
+            b.wait_ticks = roll_fishing_wait_ticks(b.lure, mut rng)
+            return .BiteMissed
+        }
+        return .BiteActive
+    }
+    if b.wait_ticks <= 0 {
+        b.wait_ticks = roll_fishing_wait_ticks(b.lure, mut rng)
+        return .Waiting
+    }
+    b.wait_ticks -= 1
+    if b.wait_ticks <= 0 {
+        b.hooked = true
+        b.bite_ticks = FISHING_BITE_MIN_TICKS + rng.next_int_bounded(FISHING_BITE_MAX_TICKS - FISHING_BITE_MIN_TICKS + 1)
+        return .BiteStarted
+    }
+    .Waiting
+}
+
+/// Reels in a fishing bobber, rolling `minecraft:gameplay/fishing` via `xb_loot` with
+/// `luck = luck_of_the_sea`. Outside open water, treasure drops are suppressed.
+pub fn reel_in_bobber(
+    b: FishingBobber,
+    loot_reg: xb_loot.LootTableRegistry,
+    items: Option<view xb_data.ItemRegistry>,
+    mut rng: xb_loot.LootRandom,
+) -> FishingCatch {
+    if !b.hooked {
+        return FishingCatch { caught: false, items: [], xp: 0u32 }
+    }
+    let ctx = xb_loot.LootContext {
+        luck: b.luck_of_the_sea.to_f32(),
+        looting_level: 0u8,
+        fortune_level: 0u8,
+        silk_touch: false,
+        killed_by_player: true,
+        on_fire: false,
+        explosion_radius: 0.0f32,
+        tool_name: "minecraft:fishing_rod",
+        block_props: [],
+        additional_cost_component_allowed: false,
+        block_entity: .None,
+    }
+    let out: Vec<xb_menu.ItemStack> = []
+    if b.open_water {
+        xb_loot.roll_loot(loot_reg, "minecraft:gameplay/fishing", ctx, items, mut rng, mut out)
+    } else {
+        // Non-open water disables the treasure pool; keep vanilla fish/junk relative weights + luck.
+        let junk_w = xb_loot.floor_i32(10.0f32 + (-2.0f32) * ctx.luck)
+        let fish_w = xb_loot.floor_i32(85.0f32 + (-1.0f32) * ctx.luck)
+        let safe_junk = if junk_w < 0 { 0 } else { junk_w }
+        let safe_fish = if fish_w < 0 { 0 } else { fish_w }
+        let total = safe_junk + safe_fish
+        let table_id = if total > 0 && rng.next_int_bounded(total) < safe_junk {
+            "minecraft:gameplay/fishing/junk"
+        } else {
+            "minecraft:gameplay/fishing/fish"
+        }
+        xb_loot.roll_loot(loot_reg, table_id, ctx, items, mut rng, mut out)
+    }
+    let xp = 1u32 + rng.next_int_bounded(6).to_u32()
+    FishingCatch { caught: !out.is_empty(), items: out, xp }
+}

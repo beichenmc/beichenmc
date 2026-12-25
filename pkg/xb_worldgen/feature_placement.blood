@@ -1,0 +1,2041 @@
+/// Safe 3x3 chunk region writer, block tags, predicates, state providers,
+/// rule tests, numeric providers, placement modifiers, and biome climate
+/// helpers for MC 26.4.1 feature decoration. Pure package (`caps: []`).
+namespace xb_worldgen
+
+// ---------------------------------------------------------------------------
+// Heightmaps
+// ---------------------------------------------------------------------------
+
+/// Heightmap categories sampled by placement modifiers and features.
+@derive(Copy, Eq, Hash, Show)
+pub enum HeightmapKind {
+    WorldSurfaceWg
+    OceanFloorWg
+    MotionBlocking
+    MotionBlockingNoLeaves
+}
+
+pub fn HeightmapKind.from_name(name: str) -> HeightmapKind {
+    match name {
+        "WORLD_SURFACE_WG" | "WORLD_SURFACE" | "minecraft:world_surface_wg" => .WorldSurfaceWg,
+        "OCEAN_FLOOR_WG" | "OCEAN_FLOOR" | "minecraft:ocean_floor_wg" => .OceanFloorWg,
+        "MOTION_BLOCKING_NO_LEAVES" | "minecraft:motion_blocking_no_leaves" => .MotionBlockingNoLeaves,
+        _ => .MotionBlocking,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vertical anchors & numeric providers
+// ---------------------------------------------------------------------------
+
+/// Vertical anchor matching MC 26.4.1 height provider bounds.
+@derive(Copy, Eq, Show)
+pub enum VerticalAnchor {
+    Absolute(i32)
+    AboveBottom(i32)
+    BelowTop(i32)
+}
+
+pub fn VerticalAnchor.resolve(a: VerticalAnchor, min_y: i32, height: i32) -> i32 {
+    match a {
+        .Absolute(y) => y,
+        .AboveBottom(off) => min_y + off,
+        .BelowTop(off) => min_y + height - 1 - off,
+    }
+}
+
+/// Weighted integer entry for `IntProvider.WeightedList`.
+@derive(Copy, Eq, Show)
+pub struct WeightedIntEntry {
+    pub value_idx: u32,
+    pub weight: i32,
+}
+
+/// Flat arena-friendly integer provider covering all Vanilla int provider kinds.
+@derive(Copy, Eq, Show)
+pub enum IntProviderNode {
+    Constant(i32)
+    Uniform(i32, i32)
+    BiasedToBottom(i32, i32)
+    Clamped(u32, i32, i32)
+    ClampedNormal(f64, f64, i32, i32)
+    WeightedList(u32, u32)
+}
+
+/// Storage arena for flat `IntProviderNode` trees and weighted entry slices.
+pub struct IntProviderArena {
+    pub nodes: Vec<IntProviderNode>,
+    pub weighted: Vec<WeightedIntEntry>,
+}
+
+pub fn IntProviderArena.new() -> IntProviderArena {
+    IntProviderArena {
+        nodes: [],
+        weighted: [],
+    }
+}
+
+pub fn IntProviderArena.push_const(mut a: IntProviderArena, v: i32) -> u32 {
+    let idx = a.nodes.len().to_u32()
+    a.nodes.push(.Constant(v))
+    idx
+}
+
+pub fn IntProviderArena.push_uniform(mut a: IntProviderArena, lo: i32, hi: i32) -> u32 {
+    let idx = a.nodes.len().to_u32()
+    a.nodes.push(.Uniform(lo, hi))
+    idx
+}
+
+pub fn IntProviderArena.push_node(mut a: IntProviderArena, move node: IntProviderNode) -> u32 {
+    let idx = a.nodes.len().to_u32()
+    a.nodes.push(move node)
+    idx
+}
+
+/// Evaluates an `IntProvider` node from the arena with a bounded recursion guard.
+pub fn IntProviderArena.sample(
+    a: IntProviderArena,
+    idx: u32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> i32 {
+    ft_sample_int_node_depth(a, idx, mut rng, 0)
+}
+
+priv fn ft_sample_int_node_depth(
+    a: IntProviderArena,
+    idx: u32,
+    mut rng: xb_rng.WorldgenRandom,
+    depth: i32,
+) -> i32 {
+    if depth > 8 || idx.to_u64() >= a.nodes.len() {
+        return 0
+    }
+    match a.nodes[idx.to_u64()] {
+        .Constant(v) => v,
+        .Uniform(lo, hi) => {
+            if hi <= lo {
+                lo
+            } else {
+                lo + rng.next_int_bounded(hi - lo + 1)
+            }
+        },
+        .BiasedToBottom(lo, hi) => {
+            if hi <= lo {
+                lo
+            } else {
+                let first = rng.next_int_bounded(hi - lo + 1) + 1
+                lo + rng.next_int_bounded(first)
+            }
+        },
+        .Clamped(src, lo, hi) => {
+            let v = ft_sample_int_node_depth(a, src, mut rng, depth + 1)
+            xb_math.clamp_i32(v, lo, hi)
+        },
+        .ClampedNormal(mean, dev, lo, hi) => {
+            // Box-Muller normal sample using two uniform draws from WorldgenRandom.
+            let u1 = rng.next_double()
+            let u2 = rng.next_double()
+            let safe_u1 = if u1 < 1.0e-12 { 1.0e-12 } else { u1 }
+            let r = std.f64.sqrt(-2.0 * std.f64.ln(safe_u1))
+            let z = r * std.f64.cos(6.283185307179586 * u2)
+            let raw = mean + dev * z
+            let v = xb_math.floor_f64(raw + 0.5)
+            xb_math.clamp_i32(v, lo, hi)
+        },
+        .WeightedList(start, count) => {
+            let total: i32 = 0
+            let s = start.to_u64()
+            let c = count.to_u64()
+            for i in 0..c {
+                if s + i < a.weighted.len() {
+                    total += a.weighted[s + i].weight
+                }
+            }
+            if total <= 0 {
+                return 0
+            }
+            let pick = rng.next_int_bounded(total)
+            let acc: i32 = 0
+            for i in 0..c {
+                if s + i < a.weighted.len() {
+                    let e = a.weighted[s + i]
+                    acc += e.weight
+                    if pick < acc {
+                        return ft_sample_int_node_depth(a, e.value_idx, mut rng, depth + 1)
+                    }
+                }
+            }
+            0
+        },
+    }
+}
+
+/// Float provider covering Vanilla `constant`, `uniform`, `clamped_normal`, and `trapezoid`.
+@derive(Copy, Show)
+pub enum FloatProvider {
+    Constant(f32)
+    Uniform(f32, f32)
+    ClampedNormal(f32, f32, f32, f32)
+    Trapezoid(f32, f32, f32)
+}
+
+pub fn FloatProvider.sample(p: FloatProvider, mut rng: xb_rng.WorldgenRandom) -> f32 {
+    match p {
+        .Constant(v) => v,
+        .Uniform(lo, hi) => {
+            if hi <= lo {
+                lo
+            } else {
+                rng.next_float() * (hi - lo) + lo
+            }
+        },
+        .ClampedNormal(mean, dev, lo, hi) => {
+            let u1 = rng.next_double()
+            let u2 = rng.next_double()
+            let safe_u1 = if u1 < 1.0e-12 { 1.0e-12 } else { u1 }
+            let r = std.f64.sqrt(-2.0 * std.f64.ln(safe_u1))
+            let z = r * std.f64.cos(6.283185307179586 * u2)
+            let v = mean + dev * z.to_f32()
+            xb_math.clamp_f32(v, lo, hi)
+        },
+        .Trapezoid(lo, hi, plateau) => {
+            if hi <= lo {
+                return lo
+            }
+            let range = hi - lo
+            let plateau_clamped = xb_math.clamp_f32(plateau, 0.0f32, range)
+            let ramp = (range - plateau_clamped) * 0.5f32
+            let a = rng.next_float() * (range - ramp)
+            let b = rng.next_float() * ramp
+            lo + a + b
+        },
+    }
+}
+
+/// Weighted height entry for `HeightProvider.WeightedList`.
+@derive(Copy, Eq, Show)
+pub struct WeightedHeightEntry {
+    pub height_idx: u32,
+    pub weight: i32,
+}
+
+/// Height provider covering all Vanilla height provider types.
+@derive(Copy, Eq, Show)
+pub enum HeightProviderNode {
+    Constant(VerticalAnchor)
+    Uniform(VerticalAnchor, VerticalAnchor)
+    BiasedToBottom(VerticalAnchor, VerticalAnchor, i32)
+    VeryBiasedToBottom(VerticalAnchor, VerticalAnchor, i32)
+    Trapezoid(VerticalAnchor, VerticalAnchor, i32)
+    WeightedList(u32, u32)
+}
+
+/// Storage arena for height providers.
+pub struct HeightProviderArena {
+    pub nodes: Vec<HeightProviderNode>,
+    pub weighted: Vec<WeightedHeightEntry>,
+}
+
+pub fn HeightProviderArena.new() -> HeightProviderArena {
+    HeightProviderArena {
+        nodes: [],
+        weighted: [],
+    }
+}
+
+pub fn HeightProviderArena.push_node(mut a: HeightProviderArena, move node: HeightProviderNode) -> u32 {
+    let idx = a.nodes.len().to_u32()
+    a.nodes.push(move node)
+    idx
+}
+
+pub fn HeightProviderArena.sample(
+    a: HeightProviderArena,
+    idx: u32,
+    mut rng: xb_rng.WorldgenRandom,
+    min_y: i32,
+    height: i32,
+) -> i32 {
+    ft_sample_height_node_depth(a, idx, mut rng, min_y, height, 0)
+}
+
+priv fn ft_sample_height_node_depth(
+    a: HeightProviderArena,
+    idx: u32,
+    mut rng: xb_rng.WorldgenRandom,
+    min_y: i32,
+    height: i32,
+    depth: i32,
+) -> i32 {
+    if depth > 8 || idx.to_u64() >= a.nodes.len() {
+        return min_y
+    }
+    match a.nodes[idx.to_u64()] {
+        .Constant(anchor) => anchor.resolve(min_y, height),
+        .Uniform(lo_a, hi_a) => {
+            let lo = lo_a.resolve(min_y, height)
+            let hi = hi_a.resolve(min_y, height)
+            if lo > hi {
+                lo
+            } else {
+                lo + rng.next_int_bounded(hi - lo + 1)
+            }
+        },
+        .BiasedToBottom(lo_a, hi_a, inner) => {
+            let lo = lo_a.resolve(min_y, height)
+            let hi = hi_a.resolve(min_y, height)
+            if hi - lo - inner + 1 <= 0 {
+                lo
+            } else {
+                let n = rng.next_int_bounded(hi - lo - inner + 1)
+                let inner_safe = if inner < 1 { 1 } else { inner }
+                lo + rng.next_int_bounded(n + inner_safe)
+            }
+        },
+        .VeryBiasedToBottom(lo_a, hi_a, inner) => {
+            let lo = lo_a.resolve(min_y, height)
+            let hi = hi_a.resolve(min_y, height)
+            let inner_safe = if inner < 1 { 1 } else { inner }
+            if hi - lo - inner_safe + 1 <= 0 {
+                lo
+            } else {
+                let upper = rng.next_int_bounded(hi - lo - inner_safe + 1)
+                let mid = rng.next_int_bounded(upper + inner_safe)
+                lo + rng.next_int_bounded(mid + 1)
+            }
+        },
+        .Trapezoid(lo_a, hi_a, plateau) => {
+            let lo = lo_a.resolve(min_y, height)
+            let hi = hi_a.resolve(min_y, height)
+            if lo >= hi {
+                return lo
+            }
+            let span = hi - lo
+            if plateau >= span {
+                return lo + rng.next_int_bounded(span + 1)
+            }
+            let ramp = (span - plateau) / 2
+            let spread = span - ramp
+            lo + rng.next_int_bounded(spread + 1) + rng.next_int_bounded(ramp + 1)
+        },
+        .WeightedList(start, count) => {
+            let total: i32 = 0
+            let s = start.to_u64()
+            let c = count.to_u64()
+            for i in 0..c {
+                if s + i < a.weighted.len() {
+                    total += a.weighted[s + i].weight
+                }
+            }
+            if total <= 0 {
+                return min_y
+            }
+            let pick = rng.next_int_bounded(total)
+            let acc: i32 = 0
+            for i in 0..c {
+                if s + i < a.weighted.len() {
+                    let e = a.weighted[s + i]
+                    acc += e.weight
+                    if pick < acc {
+                        return ft_sample_height_node_depth(a, e.height_idx, mut rng, min_y, height, depth + 1)
+                    }
+                }
+            }
+            min_y
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Block tag table
+// ---------------------------------------------------------------------------
+
+/// Compact block-tag membership table mapping tag names (e.g. `minecraft:stone_ore_replaceables`)
+/// to sorted `Vec<u32>` state IDs. Built from `data/tags.json` when available, with
+/// built-in fallback tags for standalone tests.
+pub struct BlockTagTable {
+    pub tag_names: Vec<str>,
+    pub tag_starts: Vec<u32>,
+    pub tag_lens: Vec<u32>,
+    pub members: Vec<u32>,
+    pub tag_bit_min: Vec<u32>,
+    pub tag_bit_start: Vec<u32>,
+    pub tag_bit_words: Vec<u32>,
+    pub tag_bits: Vec<u64>,
+}
+
+pub fn BlockTagTable.empty() -> BlockTagTable {
+    BlockTagTable {
+        tag_names: [],
+        tag_starts: [],
+        tag_lens: [],
+        members: [],
+        tag_bit_min: [],
+        tag_bit_start: [],
+        tag_bit_words: [],
+        tag_bits: [],
+    }
+}
+
+pub fn BlockTagTable.add_tag(mut t: BlockTagTable, name: str, mut ids: Vec<u32>) -> u32 {
+    ids.sort()
+    let start = t.members.len().to_u32()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if i == 0 || id != ids[i - 1] {
+            t.members.push(id)
+        }
+    }
+    let actual_len = t.members.len().to_u32() - start
+    let idx = t.tag_names.len().to_u32()
+    t.tag_names.push(name.clone())
+    t.tag_starts.push(start)
+    t.tag_lens.push(actual_len)
+    if actual_len > 0u32 {
+        let min_id = t.members[start.to_u64()]
+        let max_id = t.members[(start + actual_len - 1u32).to_u64()]
+        let span = max_id - min_id
+        if span <= 32768u32 {
+            let bstart = t.tag_bits.len().to_u32()
+            let words = (span >> 6u32) + 1u32
+            for _ in 0u32..words { t.tag_bits.push(0u64) }
+            for mi in 0u32..actual_len {
+                let off = t.members[(start + mi).to_u64()] - min_id
+                let wi = (bstart + (off >> 6u32)).to_u64()
+                t.tag_bits[wi] = t.tag_bits[wi] | (1u64 << (off & 63u32).to_u64())
+            }
+            t.tag_bit_min.push(min_id)
+            t.tag_bit_start.push(bstart)
+            t.tag_bit_words.push(words)
+        } else {
+            t.tag_bit_min.push(0u32)
+            t.tag_bit_start.push(0u32)
+            t.tag_bit_words.push(0u32)
+        }
+    } else {
+        t.tag_bit_min.push(0u32)
+        t.tag_bit_start.push(0u32)
+        t.tag_bit_words.push(0u32)
+    }
+    idx
+}
+
+pub fn BlockTagTable.find_tag(t: BlockTagTable, name: str) -> Option<u32> {
+    let bare = if name.starts_with("#") { name[1..name.len()].clone() } else { name.clone() }
+    let full = if bare.starts_with("minecraft:") { bare.clone() } else { "minecraft:$bare" }
+    for i in 0..t.tag_names.len() {
+        let tn = t.tag_names[i]
+        if tn == bare || tn == full {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// O(1) bounded bitset membership check with binary-search fallback (zero allocations).
+pub fn BlockTagTable.contains_id(t: BlockTagTable, tag_idx: u32, state_id: u32) -> bool {
+    let ti = tag_idx.to_u64()
+    if ti >= t.tag_starts.len() {
+        return false
+    }
+    let words = t.tag_bit_words[ti]
+    if words != 0u32 {
+        let min_id = t.tag_bit_min[ti]
+        if state_id < min_id { return false }
+        let off = state_id - min_id
+        let wi = off >> 6u32
+        if wi >= words { return false }
+        let bstart = t.tag_bit_start[ti].to_u64()
+        return ((t.tag_bits[bstart + wi.to_u64()] >> (off & 63u32).to_u64()) & 1u64) != 0u64
+    }
+    let start = t.tag_starts[ti].to_u64()
+    let len = t.tag_lens[ti].to_u64()
+    let lo: u64 = 0
+    let hi: u64 = len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = t.members[start + mid]
+        if v == state_id {
+            return true
+        } else if v < state_id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+/// Builds deterministic fallback block tags for tests without `data/tags.json`.
+pub fn BlockTagTable.default_fallback(r: BlockStateResolver) -> BlockTagTable {
+    let t = BlockTagTable.empty()
+    let _ = t.add_tag("minecraft:air", mut [r.blocks.air, r.cave_air, r.void_air])
+    let _ = t.add_tag("minecraft:stone_ore_replaceables", mut [r.blocks.stone, r.granite, r.diorite, r.andesite])
+    let _ = t.add_tag("minecraft:deepslate_ore_replaceables", mut [r.blocks.deepslate, r.tuff])
+    let _ = t.add_tag("minecraft:height_specific_ore_replaceables", mut [r.blocks.stone, r.blocks.deepslate])
+    let _ = t.add_tag("minecraft:base_stone_overworld", mut [r.blocks.stone, r.granite, r.diorite, r.andesite, r.tuff, r.blocks.deepslate])
+    let _ = t.add_tag("minecraft:base_stone_nether", mut [r.blocks.netherrack, r.blocks.basalt, r.blocks.blackstone])
+    let _ = t.add_tag("minecraft:dirt", mut [r.blocks.dirt, r.blocks.grass_block, r.podzol, r.coarse_dirt, r.mycelium, r.rooted_dirt, r.moss_block, r.mud])
+    let _ = t.add_tag("minecraft:sand", mut [r.blocks.sand, r.blocks.red_sand])
+    let _ = t.add_tag("minecraft:leaves", mut [
+        r.blocks.oak_leaves, r.blocks.birch_leaves, r.blocks.spruce_leaves,
+        r.jungle_leaves, r.acacia_leaves, r.dark_oak_leaves,
+        r.mangrove_leaves, r.cherry_leaves, r.pale_oak_leaves,
+    ])
+    let _ = t.add_tag("minecraft:logs", mut [
+        r.blocks.oak_log, r.blocks.birch_log, r.blocks.spruce_log,
+        r.jungle_log, r.acacia_log, r.dark_oak_log,
+        r.mangrove_log, r.cherry_log, r.pale_oak_log,
+        r.crimson_stem, r.warped_stem,
+    ])
+    let _ = t.add_tag("minecraft:replaceable", mut [
+        r.blocks.air, r.cave_air, r.void_air, r.blocks.water, r.blocks.lava,
+        r.short_grass, r.tall_grass, r.fern, r.dead_bush, r.snow, r.vine, r.seagrass, r.kelp,
+    ])
+    let _ = t.add_tag("minecraft:replaceable_by_trees", mut [
+        r.blocks.air, r.cave_air, r.void_air, r.blocks.water,
+        r.blocks.oak_leaves, r.blocks.birch_leaves, r.blocks.spruce_leaves,
+        r.jungle_leaves, r.acacia_leaves, r.dark_oak_leaves,
+        r.mangrove_leaves, r.cherry_leaves, r.pale_oak_leaves,
+        r.short_grass, r.tall_grass, r.fern, r.dead_bush, r.vine, r.snow,
+    ])
+    let _ = t.add_tag("minecraft:features_cannot_replace", mut [r.blocks.bedrock, r.blocks.chest, r.blocks.spawner, r.blocks.end_portal_frame])
+    let _ = t.add_tag("minecraft:dripstone_replaceable_blocks", mut [r.blocks.stone, r.granite, r.diorite, r.andesite, r.tuff, r.blocks.deepslate, r.dripstone_block])
+    let _ = t.add_tag("minecraft:lush_ground_replaceable", mut [r.blocks.stone, r.blocks.deepslate, r.blocks.dirt, r.clay, r.moss_block, r.tuff, r.granite, r.diorite, r.andesite])
+    let _ = t.add_tag("minecraft:sculk_replaceable_world_gen", mut [r.blocks.stone, r.blocks.deepslate, r.tuff, r.calcite, r.blocks.dirt, r.blocks.gravel, r.blocks.sand])
+    let _ = t.add_tag("minecraft:geode_invalid_blocks", mut [r.blocks.bedrock, r.blocks.water, r.blocks.lava, r.blocks.ice, r.blocks.packed_ice, r.blue_ice])
+    let _ = t.add_tag("minecraft:nylium", mut [r.blocks.crimson_nylium, r.blocks.warped_nylium])
+    let _ = t.add_tag("minecraft:ice", mut [r.blocks.ice, r.blocks.packed_ice, r.blue_ice])
+    let _ = t.add_tag("minecraft:snow", mut [r.snow, r.blocks.snow_block, r.powder_snow])
+    let _ = t.add_tag("minecraft:terracotta", mut [
+        r.terracotta, r.white_terracotta, r.orange_terracotta, r.yellow_terracotta,
+        r.brown_terracotta, r.red_terracotta, r.light_gray_terracotta,
+    ])
+    let _ = t.add_tag("minecraft:cannot_support_snow_layer", mut [r.blocks.ice, r.blocks.packed_ice])
+    let _ = t.add_tag("minecraft:lava_pool_stone_cannot_replace", mut [r.blocks.bedrock, r.blocks.chest, r.blocks.spawner, r.blocks.obsidian])
+    let _ = t.add_tag("minecraft:small_flowers", mut [r.dandelion, r.poppy])
+    t
+}
+
+// ---------------------------------------------------------------------------
+// Region3x3 (safe 3x3 chunk neighborhood matching WorldGenRegion)
+// ---------------------------------------------------------------------------
+
+/// Safe 3x3 chunk neighborhood centered at `(center_cx, center_cz)`.
+/// Reads and writes outside `[center_cx-1..=center_cx+1, center_cz-1..=center_cz+1]`
+/// are safely clamped/ignored and counted in `out_of_region_writes`.
+pub struct Region3x3 {
+    pub center_cx: i32,
+    pub center_cz: i32,
+    pub min_y: i32,
+    pub height: i32,
+    pub max_y: i32,
+    pub dim: DimensionKind,
+    pub chunks: Vec<xb_world_core.ChunkColumn>,
+    pub resolver: BlockStateResolver,
+    pub out_of_region_writes: u64,
+    pub modified_blocks: u64,
+    pub modified_mask: u16 = 0u16,
+}
+
+/// Constructs a `Region3x3` from 9 chunks ordered row-major `(dz + 1) * 3 + (dx + 1)`.
+pub fn Region3x3.from_chunks(
+    center_cx: i32,
+    center_cz: i32,
+    move chunks: Vec<xb_world_core.ChunkColumn>,
+    dim: DimensionKind,
+    move resolver: BlockStateResolver,
+) -> Region3x3 {
+    let min_y = if chunks.len() > 0 { chunks[0].min_y } else { dim.min_y() }
+    let height = if chunks.len() > 0 { chunks[0].height() } else { dim.height() }
+    Region3x3 {
+        center_cx,
+        center_cz,
+        min_y,
+        height,
+        max_y: min_y + height,
+        dim,
+        chunks,
+        resolver,
+        out_of_region_writes: 0,
+        modified_blocks: 0,
+        modified_mask: 0u16,
+    }
+}
+
+/// Creates a fresh empty 3x3 region filled with `biome_id` (convenient for tests).
+pub fn Region3x3.empty(
+    center_cx: i32,
+    center_cz: i32,
+    dim: DimensionKind,
+    biome_id: u32,
+    move resolver: BlockStateResolver,
+) -> Region3x3 {
+    let chunks: Vec<xb_world_core.ChunkColumn> = Vec.with_capacity(9)
+    let min_y = dim.min_y()
+    let sc = dim.section_count()
+    loop (dz: i32 = -1) {
+        if dz > 1 { break }
+        loop (dx: i32 = -1) {
+            if dx > 1 { break }
+            let pos = xb_math.ChunkPos.new(center_cx + dx, center_cz + dz)
+            chunks.push(xb_world_core.ChunkColumn.empty(pos, min_y, sc, biome_id))
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    Region3x3.from_chunks(center_cx, center_cz, move chunks, dim, move resolver)
+}
+
+/// Releases the 9 chunks back to the caller in row-major order.
+pub fn Region3x3.into_chunks(move r: Region3x3) -> Vec<xb_world_core.ChunkColumn> {
+    r.chunks
+}
+
+@inline(always)
+pub fn Region3x3.chunk_slot(r: Region3x3, wx: i32, wz: i32) -> i32 {
+    let cx = wx >> 4
+    let cz = wz >> 4
+    let dx = cx - r.center_cx + 1
+    let dz = cz - r.center_cz + 1
+    if dx < 0 || dx > 2 || dz < 0 || dz > 2 {
+        -1
+    } else {
+        dz * 3 + dx
+    }
+}
+
+@inline(always)
+pub fn Region3x3.is_in_bounds(r: Region3x3, wx: i32, wy: i32, wz: i32) -> bool {
+    if wy < r.min_y || wy >= r.max_y {
+        return false
+    }
+    r.chunk_slot(wx, wz) >= 0
+}
+
+@inline
+@overflow(wrap)
+pub fn Region3x3.get_block(r: Region3x3, wx: i32, wy: i32, wz: i32) -> u32 {
+    if wy < r.min_y || wy >= r.max_y {
+        return r.resolver.blocks.air
+    }
+    let dx = (wx >> 4) - r.center_cx
+    let dz = (wz >> 4) - r.center_cz
+    let slot = if dx == 0 && dz == 0 {
+        4u64
+    } else if dx < -1 || dx > 1 || dz < -1 || dz > 1 {
+        return r.resolver.blocks.air
+    } else {
+        ((dz + 1) * 3 + (dx + 1)).to_u64()
+    }
+    let lx = (wx & 15).to_u64()
+    let lz = (wz & 15).to_u64()
+    let rel_y = (wy - r.min_y).to_u64()
+    let si = rel_y >> 4
+    let ly = rel_y & 15
+    r.chunks[slot].sections[si].get_block(lx, ly, lz)
+}
+
+/// Writes `state` at `(wx, wy, wz)`. Writes outside the 3x3 region are ignored
+/// and increment `out_of_region_writes`. Returns `true` iff the block changed.
+@inline
+@overflow(wrap)
+pub fn Region3x3.set_block(mut r: Region3x3, wx: i32, wy: i32, wz: i32, state: u32) -> bool {
+    if wy < r.min_y || wy >= r.max_y {
+        return false
+    }
+    let dx = (wx >> 4) - r.center_cx
+    let dz = (wz >> 4) - r.center_cz
+    let su = if dx == 0 && dz == 0 {
+        4u64
+    } else if dx < -1 || dx > 1 || dz < -1 || dz > 1 {
+        r.out_of_region_writes += 1
+        return false
+    } else {
+        ((dz + 1) * 3 + (dx + 1)).to_u64()
+    }
+    let lx = (wx & 15).to_u64()
+    let lz = (wz & 15).to_u64()
+    let rel_y = (wy - r.min_y).to_u64()
+    let si = rel_y >> 4
+    let ly = rel_y & 15
+    let prev = r.chunks[su].sections[si].set_block(lx, ly, lz, state)
+    if prev != state {
+        r.chunks[su].dirty = true
+        r.modified_blocks += 1
+        r.modified_mask = r.modified_mask | (1u16 << su.to_u16())
+        true
+    } else {
+        false
+    }
+}
+
+pub fn Region3x3.get_biome(r: Region3x3, wx: i32, wy: i32, wz: i32) -> u32 {
+    let slot = r.chunk_slot(wx, wz)
+    if slot < 0 || slot.to_u64() >= r.chunks.len() {
+        return r.dim.default_biome_id()
+    }
+    let y_clamped = xb_math.clamp_i32(wy, r.min_y, r.max_y - 1)
+    let rel_y = (y_clamped - r.min_y).to_u64()
+    let si = rel_y >> 4
+    let qy = (rel_y & 15) >> 2
+    let qx = ((wx & 15) >> 2).to_u64()
+    let qz = ((wz & 15) >> 2).to_u64()
+    if si >= r.chunks[slot.to_u64()].sections.len() {
+        return r.dim.default_biome_id()
+    }
+    r.chunks[slot.to_u64()].sections[si].get_biome(qx, qy, qz)
+}
+
+@inline(always)
+pub fn Region3x3.is_air(r: Region3x3, wx: i32, wy: i32, wz: i32) -> bool {
+    r.resolver.is_air(r.get_block(wx, wy, wz))
+}
+
+@inline(always)
+pub fn Region3x3.is_fluid(r: Region3x3, wx: i32, wy: i32, wz: i32) -> bool {
+    r.resolver.is_fluid(r.get_block(wx, wy, wz))
+}
+
+@inline(always)
+pub fn Region3x3.is_water(r: Region3x3, wx: i32, wy: i32, wz: i32) -> bool {
+    r.get_block(wx, wy, wz) == r.resolver.blocks.water
+}
+
+pub fn Region3x3.is_leaf_state(r: Region3x3, state: u32) -> bool {
+    r.resolver.is_leaf_state(state)
+}
+
+pub fn Region3x3.is_replaceable_state(r: Region3x3, state: u32) -> bool {
+    let res = r.resolver
+    res.is_air(state)
+        || res.is_fluid(state)
+        || state == res.short_grass
+        || state == res.tall_grass
+        || state == res.fern
+        || state == res.dead_bush
+        || state == res.snow
+        || state == res.vine
+        || state == res.seagrass
+        || state == res.kelp
+}
+
+pub fn Region3x3.is_tree_replaceable_state(r: Region3x3, state: u32) -> bool {
+    r.is_replaceable_state(state) || r.is_leaf_state(state)
+}
+
+/// Vanilla `TreeFeature.validTreePos`: air, leaves, or non-fluid replaceable vegetation.
+pub fn Region3x3.is_valid_tree_pos(r: Region3x3, state: u32) -> bool {
+    let res = r.resolver
+    res.is_air(state)
+        || r.is_leaf_state(state)
+        || state == res.short_grass
+        || state == res.tall_grass
+        || state == res.fern
+        || state == res.dead_bush
+        || state == res.snow
+        || state == res.vine
+}
+
+pub fn Region3x3.is_solid_state(r: Region3x3, state: u32) -> bool {
+    !r.is_replaceable_state(state)
+        && state != r.resolver.dandelion
+        && state != r.resolver.poppy
+        && state != r.resolver.brown_mushroom
+        && state != r.resolver.red_mushroom
+        && state != r.resolver.sugar_cane
+        && state != r.resolver.lily_pad
+}
+
+pub fn Region3x3.is_cannot_replace_state(r: Region3x3, state: u32) -> bool {
+    let b = r.resolver.blocks
+    state == b.bedrock || state == b.chest || state == b.spawner || state == b.end_portal_frame
+}
+
+/// Scans the column at `(wx, wz)` for the first available Y matching `kind`.
+pub fn Region3x3.get_heightmap(r: Region3x3, kind: HeightmapKind, wx: i32, wz: i32) -> i32 {
+    let slot = r.chunk_slot(wx, wz)
+    if slot < 0 || slot.to_u64() >= r.chunks.len() {
+        return r.min_y
+    }
+    let lx = (wx & 15).to_u64()
+    let lz = (wz & 15).to_u64()
+    let si_start = r.chunks[slot.to_u64()].sections.len()
+    let air = r.resolver.blocks.air
+    let skip_air = air == 0u32
+    loop (si_p1: u64 = si_start) {
+        if si_p1 == 0 {
+            break r.min_y
+        }
+        let si = si_p1 - 1
+        if skip_air && r.chunks[slot.to_u64()].sections[si].has_only_air() {
+            continue(si)
+        }
+        let hit: Option<i32> = .None
+        loop (ly_p1: u64 = 16) {
+            if ly_p1 == 0 { break }
+            let ly = ly_p1 - 1
+            let st = r.chunks[slot.to_u64()].sections[si].get_block(lx, ly, lz)
+            if st == air {
+                continue(ly)
+            }
+            let matches = match kind {
+                .WorldSurfaceWg => !r.resolver.is_air(st),
+                .OceanFloorWg => r.is_solid_state(st),
+                .MotionBlocking => r.is_solid_state(st) || r.resolver.is_fluid(st),
+                .MotionBlockingNoLeaves => {
+                    (r.is_solid_state(st) && !r.is_leaf_state(st)) || r.resolver.is_fluid(st)
+                },
+            }
+            if matches {
+                hit = .Some(r.min_y + (si * 16 + ly).to_i32() + 1)
+                break
+            }
+            continue(ly)
+        }
+        if hit is .Some(y) {
+            break y
+        }
+        continue(si)
+    }
+}
+
+pub fn Region3x3.recompute_all_heightmaps(mut r: Region3x3) {
+    for chunk in mut r.chunks {
+        chunk.recompute_heightmaps()
+    }
+    r.modified_mask = 0u16
+}
+
+/// Recomputes heightmaps only for chunk slots written during decoration.
+pub fn Region3x3.recompute_dirty_heightmaps(mut r: Region3x3) {
+    let mask = r.modified_mask
+    if mask == 0u16 {
+        return
+    }
+    for i in 0..r.chunks.len() {
+        if i < 16 && (mask & (1u16 << i.to_u16())) != 0u16 {
+            r.chunks[i].recompute_heightmaps()
+        }
+    }
+    r.modified_mask = 0u16
+}
+
+// ---------------------------------------------------------------------------
+// Biome climate & freeze/snow helpers
+// ---------------------------------------------------------------------------
+
+/// Per-biome climate metadata used by `freeze_top_layer` and temperature predicates.
+@derive(Copy, Show)
+pub struct BiomeClimate {
+    pub temperature: f32,
+    pub downfall: f32,
+    pub has_precipitation: bool,
+    pub frozen_modifier: bool,
+}
+
+pub fn BiomeClimate.default_for_biome(biome_id: u32) -> BiomeClimate {
+    match biome_id {
+        9u32 => BiomeClimate { temperature: 0.0f32, downfall: 0.5f32, has_precipitation: true, frozen_modifier: false },
+        45u32 => BiomeClimate { temperature: 0.0f32, downfall: 0.5f32, has_precipitation: true, frozen_modifier: false },
+        58u32 => BiomeClimate { temperature: -0.5f32, downfall: 0.4f32, has_precipitation: true, frozen_modifier: false },
+        43u32 => BiomeClimate { temperature: -0.2f32, downfall: 0.8f32, has_precipitation: true, frozen_modifier: false },
+        57u32 => BiomeClimate { temperature: -0.3f32, downfall: 0.9f32, has_precipitation: true, frozen_modifier: false },
+        41u32 => BiomeClimate { temperature: -0.7f32, downfall: 0.9f32, has_precipitation: true, frozen_modifier: false },
+        46u32 => BiomeClimate { temperature: -0.7f32, downfall: 0.9f32, has_precipitation: true, frozen_modifier: false },
+        40u32 | 36u32 => BiomeClimate { temperature: 0.0f32, downfall: 0.5f32, has_precipitation: true, frozen_modifier: true },
+        42u32 => BiomeClimate { temperature: 0.0f32, downfall: 0.5f32, has_precipitation: true, frozen_modifier: false },
+        56u32 => BiomeClimate { temperature: 0.05f32, downfall: 0.3f32, has_precipitation: true, frozen_modifier: false },
+        4u32 | 8u32 | 38u32 | 68u32 | 5u32 | 55u32 | 67u32 => {
+            BiomeClimate { temperature: 2.0f32, downfall: 0.0f32, has_precipitation: false, frozen_modifier: false }
+        },
+        17u32 | 18u32 | 19u32 | 20u32 | 21u32 => {
+            BiomeClimate { temperature: 2.0f32, downfall: 0.0f32, has_precipitation: false, frozen_modifier: false }
+        },
+        22u32 | 23u32 | 24u32 | 25u32 | 26u32 => {
+            BiomeClimate { temperature: 0.5f32, downfall: 0.5f32, has_precipitation: false, frozen_modifier: false }
+        },
+        3u32 | 52u32 | 53u32 => {
+            BiomeClimate { temperature: 0.25f32, downfall: 0.8f32, has_precipitation: true, frozen_modifier: false }
+        },
+        10u32 | 65u32 | 66u32 => {
+            BiomeClimate { temperature: 0.2f32, downfall: 0.3f32, has_precipitation: true, frozen_modifier: false }
+        },
+        6u32 | 27u32 | 59u32 => {
+            BiomeClimate { temperature: 0.95f32, downfall: 0.9f32, has_precipitation: true, frozen_modifier: false }
+        },
+        _ => BiomeClimate { temperature: 0.8f32, downfall: 0.4f32, has_precipitation: true, frozen_modifier: false },
+    }
+}
+
+/// Height-adjusted biome temperature matching Vanilla temperature lapse above sea level + 17.
+pub fn biome_height_adjusted_temperature(
+    climate: BiomeClimate,
+    x: i32,
+    y: i32,
+    z: i32,
+    sea_level: i32,
+) -> f32 {
+    let base = if climate.frozen_modifier {
+        let h = hash_pos_u64(3456, x >> 3, 0, z >> 3)
+        if (h & 7) == 0 { 0.2f32 } else { climate.temperature }
+    } else {
+        climate.temperature
+    }
+    let snow_level = sea_level + 17
+    if y > snow_level {
+        let n_bits = hash_pos_u64(1234, x >> 3, 0, z >> 3)
+        let n = ((n_bits & 1023).to_f32() / 1024.0f32 - 0.5f32) * 8.0f32
+        base - (n + (y - snow_level).to_f32()) * 0.05f32 / 40.0f32
+    } else {
+        base
+    }
+}
+
+pub fn biome_warm_enough_to_rain(
+    climate: BiomeClimate,
+    x: i32,
+    y: i32,
+    z: i32,
+    sea_level: i32,
+) -> bool {
+    biome_height_adjusted_temperature(climate, x, y, z, sea_level) >= 0.15f32
+}
+
+pub fn biome_cold_enough_to_snow(
+    climate: BiomeClimate,
+    x: i32,
+    y: i32,
+    z: i32,
+    sea_level: i32,
+) -> bool {
+    !biome_warm_enough_to_rain(climate, x, y, z, sea_level)
+}
+
+// ---------------------------------------------------------------------------
+// BlockStateProvider
+// ---------------------------------------------------------------------------
+
+/// Weighted block state entry.
+@derive(Copy, Eq, Show)
+pub struct WeightedStateEntry {
+    pub state_id: u32,
+    pub weight: i32,
+}
+
+/// Flat arena-friendly block state provider supporting all Vanilla provider variants.
+@derive(Copy, Show)
+pub enum BlockStateProviderNode {
+    Simple(u32)
+    Weighted(u32, u32)
+    Noise(u32, u32, f64, i64)
+    NoiseThreshold(f64, u32, u32, u32, u32, u32, i64)
+    DualNoise(u32, u32, f64, f64, i64)
+    Rotated(u32)
+    RandomizedInt(u32, u32, u32)
+    RandomBlock(u32, u32)
+    RuleBased(u32)
+}
+
+/// Arena backing `BlockStateProviderNode` graphs.
+pub struct StateProviderArena {
+    pub nodes: Vec<BlockStateProviderNode>,
+    pub weighted: Vec<WeightedStateEntry>,
+    pub states: Vec<u32>,
+}
+
+pub fn StateProviderArena.new() -> StateProviderArena {
+    StateProviderArena {
+        nodes: [],
+        weighted: [],
+        states: [],
+    }
+}
+
+pub fn StateProviderArena.push_simple(mut a: StateProviderArena, state_id: u32) -> u32 {
+    let idx = a.nodes.len().to_u32()
+    a.nodes.push(.Simple(state_id))
+    idx
+}
+
+pub fn StateProviderArena.push_node(mut a: StateProviderArena, move node: BlockStateProviderNode) -> u32 {
+    let idx = a.nodes.len().to_u32()
+    a.nodes.push(move node)
+    idx
+}
+
+priv fn ft_provider_hash_noise(seed: i64, x: i32, y: i32, z: i32, scale: f64) -> f64 {
+    let sx = xb_math.floor_f64(x.to_f64() * scale)
+    let sy = xb_math.floor_f64(y.to_f64() * scale)
+    let sz = xb_math.floor_f64(z.to_f64() * scale)
+    let h = hash_pos_u64(seed, sx, sy, sz)
+    (h & 65535).to_f64() / 32767.5 - 1.0
+}
+
+pub fn StateProviderArena.get_state(
+    a: StateProviderArena,
+    idx: u32,
+    mut rng: xb_rng.WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> u32 {
+    ft_get_state_depth(a, idx, mut rng, x, y, z, 0)
+}
+
+priv fn ft_get_state_depth(
+    a: StateProviderArena,
+    idx: u32,
+    mut rng: xb_rng.WorldgenRandom,
+    x: i32,
+    y: i32,
+    z: i32,
+    depth: i32,
+) -> u32 {
+    if depth > 6 || idx.to_u64() >= a.nodes.len() {
+        return 0u32
+    }
+    match a.nodes[idx.to_u64()] {
+        .Simple(s) => s,
+        .Rotated(s) => s,
+        .Weighted(start, count) => {
+            let total: i32 = 0
+            let s = start.to_u64()
+            let c = count.to_u64()
+            for i in 0..c {
+                if s + i < a.weighted.len() {
+                    total += a.weighted[s + i].weight
+                }
+            }
+            if total <= 0 {
+                return if s < a.weighted.len() { a.weighted[s].state_id } else { 0u32 }
+            }
+            let pick = rng.next_int_bounded(total)
+            let acc: i32 = 0
+            for i in 0..c {
+                if s + i < a.weighted.len() {
+                    let e = a.weighted[s + i]
+                    acc += e.weight
+                    if pick < acc {
+                        return e.state_id
+                    }
+                }
+            }
+            a.weighted[s].state_id
+        },
+        .Noise(start, count, scale, seed) => {
+            if count == 0 {
+                return 0u32
+            }
+            let n = ft_provider_hash_noise(seed, x, y, z, scale)
+            let clamped = xb_math.clamp_f64((1.0 + n) * 0.5, 0.0, 0.9999)
+            let i = xb_math.floor_f64(clamped * count.to_f64()).to_u64()
+            let s = start.to_u64()
+            if s + i < a.states.len() { a.states[s + i] } else { 0u32 }
+        },
+        .NoiseThreshold(threshold, low_start, low_count, high_start, high_count, default_state, seed) => {
+            let n = ft_provider_hash_noise(seed, x, y, z, 0.025)
+            if n < threshold {
+                if low_count > 0 {
+                    let i = rng.next_int_bounded(low_count.to_i32()).to_u64()
+                    let s = low_start.to_u64()
+                    if s + i < a.states.len() { return a.states[s + i] }
+                }
+                default_state
+            } else if rng.next_float() < 0.33333334f32 && high_count > 0 {
+                let i = rng.next_int_bounded(high_count.to_i32()).to_u64()
+                let s = high_start.to_u64()
+                if s + i < a.states.len() { a.states[s + i] } else { default_state }
+            } else {
+                default_state
+            }
+        },
+        .DualNoise(start, count, scale, slow_scale, seed) => {
+            if count == 0 {
+                return 0u32
+            }
+            let n1 = ft_provider_hash_noise(seed, x, y, z, scale)
+            let n2 = ft_provider_hash_noise(seed ^ 0x51a9, x, y, z, slow_scale)
+            let combined = (n1 + n2) * 0.25 + 0.5
+            let clamped = xb_math.clamp_f64(combined, 0.0, 0.9999)
+            let i = xb_math.floor_f64(clamped * count.to_f64()).to_u64()
+            let s = start.to_u64()
+            if s + i < a.states.len() { a.states[s + i] } else { 0u32 }
+        },
+        .RandomizedInt(source_idx, _, _) => {
+            ft_get_state_depth(a, source_idx, mut rng, x, y, z, depth + 1)
+        },
+        .RandomBlock(start, count) => {
+            if count == 0 {
+                return 0u32
+            }
+            let i = rng.next_int_bounded(count.to_i32()).to_u64()
+            let s = start.to_u64()
+            if s + i < a.states.len() { a.states[s + i] } else { 0u32 }
+        },
+        .RuleBased(fallback_state) => fallback_state,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BlockPredicate
+// ---------------------------------------------------------------------------
+
+/// Flat arena-friendly block predicate covering all Vanilla predicate types.
+@derive(Copy, Eq, Show)
+pub enum BlockPredicateNode {
+    AlwaysTrue
+    MatchingBlocks(i32, i32, i32, u32, u32)
+    MatchingBlockTag(i32, i32, i32, u32)
+    MatchingFluids(i32, i32, i32, u32, u32)
+    Solid(i32, i32, i32)
+    Replaceable(i32, i32, i32)
+    WouldSurvive(i32, i32, i32, u32)
+    InsideWorldBounds(i32, i32, i32)
+    HasSturdyFace(i32, i32, i32, u8)
+    Unobstructed(i32, i32, i32)
+    Not(u32)
+    AllOf(u32, u32)
+    AnyOf(u32, u32)
+}
+
+/// Arena storing flat `BlockPredicateNode` trees and auxiliary arrays.
+pub struct BlockPredicateArena {
+    pub nodes: Vec<BlockPredicateNode>,
+    pub children: Vec<u32>,
+    pub states: Vec<u32>,
+}
+
+pub fn BlockPredicateArena.new() -> BlockPredicateArena {
+    BlockPredicateArena {
+        nodes: [],
+        children: [],
+        states: [],
+    }
+}
+
+pub fn BlockPredicateArena.push_node(mut a: BlockPredicateArena, node: BlockPredicateNode) -> u32 {
+    let idx = a.nodes.len().to_u32()
+    a.nodes.push(node)
+    idx
+}
+
+pub fn BlockPredicateArena.test(
+    a: BlockPredicateArena,
+    idx: u32,
+    r: Region3x3,
+    tags: BlockTagTable,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+) -> bool {
+    ft_eval_block_pred_depth(a, idx, r, tags, wx, wy, wz, 0)
+}
+
+priv fn ft_eval_block_pred_depth(
+    a: BlockPredicateArena,
+    idx: u32,
+    r: Region3x3,
+    tags: BlockTagTable,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    depth: i32,
+) -> bool {
+    if depth > 12 || idx.to_u64() >= a.nodes.len() {
+        return true
+    }
+    match a.nodes[idx.to_u64()] {
+        .AlwaysTrue => true,
+        .MatchingBlocks(ox, oy, oz, start, count) => {
+            let st = r.get_block(wx + ox, wy + oy, wz + oz)
+            let s = start.to_u64()
+            let c = count.to_u64()
+            for i in 0..c {
+                if s + i < a.states.len() && a.states[s + i] == st {
+                    return true
+                }
+            }
+            false
+        },
+        .MatchingBlockTag(ox, oy, oz, tag_idx) => {
+            let st = r.get_block(wx + ox, wy + oy, wz + oz)
+            tags.contains_id(tag_idx, st)
+        },
+        .MatchingFluids(ox, oy, oz, start, count) => {
+            let st = r.get_block(wx + ox, wy + oy, wz + oz)
+            let s = start.to_u64()
+            let c = count.to_u64()
+            for i in 0..c {
+                if s + i < a.states.len() && a.states[s + i] == st {
+                    return true
+                }
+            }
+            false
+        },
+        .Solid(ox, oy, oz) => {
+            r.is_solid_state(r.get_block(wx + ox, wy + oy, wz + oz))
+        },
+        .Replaceable(ox, oy, oz) => {
+            r.is_replaceable_state(r.get_block(wx + ox, wy + oy, wz + oz))
+        },
+        .WouldSurvive(ox, oy, oz, state) => {
+            let cur = r.get_block(wx + ox, wy + oy, wz + oz)
+            if !r.is_replaceable_state(cur) {
+                return false
+            }
+            let below = r.get_block(wx + ox, wy + oy - 1, wz + oz)
+            if state == r.resolver.cactus {
+                below == r.resolver.blocks.sand || below == r.resolver.blocks.red_sand || below == r.resolver.cactus
+            } else if state == r.resolver.sugar_cane {
+                below == r.resolver.blocks.sand
+                    || below == r.resolver.blocks.grass_block
+                    || below == r.resolver.blocks.dirt
+                    || below == r.resolver.sugar_cane
+            } else if state == r.resolver.dead_bush {
+                below == r.resolver.blocks.sand
+                    || below == r.resolver.blocks.red_sand
+                    || below == r.resolver.terracotta
+                    || below == r.resolver.blocks.dirt
+            } else {
+                // Saplings & plants require dirt-like soil (not stone/water/leaves/air).
+                below == r.resolver.blocks.grass_block
+                    || below == r.resolver.blocks.dirt
+                    || below == r.resolver.podzol
+                    || below == r.resolver.coarse_dirt
+                    || below == r.resolver.mycelium
+                    || below == r.resolver.rooted_dirt
+                    || below == r.resolver.moss_block
+                    || below == r.resolver.mud
+            }
+        },
+        .InsideWorldBounds(ox, oy, oz) => {
+            let y = wy + oy
+            let _ = ox
+            let _ = oz
+            y >= r.min_y && y < r.max_y
+        },
+        .HasSturdyFace(ox, oy, oz, _dir) => {
+            r.is_solid_state(r.get_block(wx + ox, wy + oy, wz + oz))
+        },
+        .Unobstructed(ox, oy, oz) => {
+            r.is_replaceable_state(r.get_block(wx + ox, wy + oy, wz + oz))
+        },
+        .Not(child) => !ft_eval_block_pred_depth(a, child, r, tags, wx, wy, wz, depth + 1),
+        .AllOf(start, count) => {
+            let s = start.to_u64()
+            let c = count.to_u64()
+            for i in 0..c {
+                if s + i < a.children.len() {
+                    if !ft_eval_block_pred_depth(a, a.children[s + i], r, tags, wx, wy, wz, depth + 1) {
+                        return false
+                    }
+                }
+            }
+            true
+        },
+        .AnyOf(start, count) => {
+            let s = start.to_u64()
+            let c = count.to_u64()
+            for i in 0..c {
+                if s + i < a.children.len() {
+                    if ft_eval_block_pred_depth(a, a.children[s + i], r, tags, wx, wy, wz, depth + 1) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RuleTest (for ores & replace targets)
+// ---------------------------------------------------------------------------
+
+/// Flat arena-friendly rule test covering all Vanilla ore/feature rule tests.
+@derive(Copy, Show)
+pub enum RuleTestNode {
+    AlwaysTrue
+    BlockMatch(u32)
+    BlockStateMatch(u32)
+    TagMatch(u32)
+    RandomBlockMatch(u32, f32)
+    RandomBlockStateMatch(u32, f32)
+    HeightMatch(i32, i32)
+    AllOf(u32, u32)
+    AnyOf(u32, u32)
+}
+
+/// Arena storing flat `RuleTestNode` trees.
+pub struct RuleTestArena {
+    pub nodes: Vec<RuleTestNode>,
+    pub children: Vec<u32>,
+}
+
+pub fn RuleTestArena.new() -> RuleTestArena {
+    RuleTestArena {
+        nodes: [],
+        children: [],
+    }
+}
+
+pub fn RuleTestArena.push_node(mut a: RuleTestArena, node: RuleTestNode) -> u32 {
+    let idx = a.nodes.len().to_u32()
+    a.nodes.push(node)
+    idx
+}
+
+pub fn RuleTestArena.test(
+    a: RuleTestArena,
+    idx: u32,
+    state: u32,
+    wy: i32,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    ft_eval_rule_test_depth(a, idx, state, wy, tags, mut rng, 0)
+}
+
+priv fn ft_eval_rule_test_depth(
+    a: RuleTestArena,
+    idx: u32,
+    state: u32,
+    wy: i32,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+    depth: i32,
+) -> bool {
+    if depth > 8 || idx.to_u64() >= a.nodes.len() {
+        return false
+    }
+    match a.nodes[idx.to_u64()] {
+        .AlwaysTrue => true,
+        .BlockMatch(target) => state == target,
+        .BlockStateMatch(target) => state == target,
+        .TagMatch(tag_idx) => tags.contains_id(tag_idx, state),
+        .RandomBlockMatch(target, prob) => state == target && rng.next_float() < prob,
+        .RandomBlockStateMatch(target, prob) => state == target && rng.next_float() < prob,
+        .HeightMatch(lo, hi) => wy >= lo && wy <= hi,
+        .AllOf(start, count) => {
+            let s = start.to_u64()
+            let c = count.to_u64()
+            for i in 0..c {
+                if s + i < a.children.len() {
+                    if !ft_eval_rule_test_depth(a, a.children[s + i], state, wy, tags, mut rng, depth + 1) {
+                        return false
+                    }
+                }
+            }
+            true
+        },
+        .AnyOf(start, count) => {
+            let s = start.to_u64()
+            let c = count.to_u64()
+            for i in 0..c {
+                if s + i < a.children.len() {
+                    if ft_eval_rule_test_depth(a, a.children[s + i], state, wy, tags, mut rng, depth + 1) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PlacementModifier (all 16 Vanilla types)
+// ---------------------------------------------------------------------------
+
+/// All MC 26.4.1 placement modifiers, referencing arenas by `u32` index.
+@derive(Copy, Show)
+pub enum PlacementModifier {
+    Count(u32)
+    CountOnEveryLayer(u32)
+    RarityFilter(i32)
+    InSquare
+    HeightRange(u32)
+    Heightmap(HeightmapKind)
+    Biome
+    BlockPredicateFilter(u32)
+    EnvironmentScan(i8, u32, u32, i32)
+    RandomOffset(u32, u32)
+    SurfaceRelativeThresholdFilter(HeightmapKind, i32, i32)
+    SurfaceWaterDepthFilter(i32)
+    NoiseBasedCount(f64, i32, f64)
+    NoiseThresholdCount(f64, i32, i32)
+    FixedPlacement(u32, u32)
+    CarvingMask(bool)
+}
+
+/// Optional carving mask bitset reference for `PlacementModifier.CarvingMask`.
+@derive(Copy, Eq, Show)
+pub struct PlacementContext {
+    pub origin_x: i32,
+    pub origin_z: i32,
+    pub min_y: i32,
+    pub height: i32,
+    pub biome_id_filter: u32,
+    pub seed: i64,
+}
+
+/// Lightweight deterministic 2D noise helper matching Vanilla `BIOME_INFO_NOISE` scale.
+@overflow(wrap)
+pub fn biome_info_noise_2d(seed: i64, x: f64, z: f64) -> f64 {
+    let xi = xb_math.floor_f64(x)
+    let zi = xb_math.floor_f64(z)
+    let xf = x - xi.to_f64()
+    let zf = z - zi.to_f64()
+    let u = xf * xf * (3.0 - 2.0 * xf)
+    let v = zf * zf * (3.0 - 2.0 * zf)
+    let h00 = (hash_pos_u64(seed, xi, 0, zi) & 65535).to_f64() / 32767.5 - 1.0
+    let h10 = (hash_pos_u64(seed, xi + 1, 0, zi) & 65535).to_f64() / 32767.5 - 1.0
+    let h01 = (hash_pos_u64(seed, xi, 0, zi + 1) & 65535).to_f64() / 32767.5 - 1.0
+    let h11 = (hash_pos_u64(seed, xi + 1, 0, zi + 1) & 65535).to_f64() / 32767.5 - 1.0
+    let a = h00 + (h10 - h00) * u
+    let b = h01 + (h11 - h01) * u
+    a + (b - a) * v
+}
+
+/// Expands a placement modifier chain into candidate `xb_math.BlockPos` positions.
+pub fn eval_placement_chain(
+    modifiers: [PlacementModifier],
+    fixed_positions: [xb_math.BlockPos],
+    int_arena: IntProviderArena,
+    height_arena: HeightProviderArena,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    r: Region3x3,
+    mut rng: xb_rng.WorldgenRandom,
+    origin: xb_math.BlockPos,
+    placed_idx: u32,
+    biome_has_feature_fn_flag: bool,
+    seed: i64,
+    mut out_positions: Vec<xb_math.BlockPos>,
+) {
+    let current: Vec<xb_math.BlockPos> = []
+    let next_buf: Vec<xb_math.BlockPos> = []
+    eval_placement_chain_scratch(
+        modifiers,
+        fixed_positions,
+        int_arena,
+        height_arena,
+        pred_arena,
+        tags,
+        r,
+        mut rng,
+        origin,
+        placed_idx,
+        biome_has_feature_fn_flag,
+        seed,
+        mut current,
+        mut next_buf,
+        mut out_positions,
+    )
+}
+
+/// Biome filter mode for `eval_placement_chain_biome_aware`.
+@derive(Copy, Eq, Show)
+pub enum BiomePlacementFilter {
+    Reject
+    AllowRegion
+    CheckPerPosition
+}
+
+/// Zero-alloc variant of `eval_placement_chain` reusing caller-owned scratch vectors.
+pub fn eval_placement_chain_scratch(
+    modifiers: [PlacementModifier],
+    fixed_positions: [xb_math.BlockPos],
+    int_arena: IntProviderArena,
+    height_arena: HeightProviderArena,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    r: Region3x3,
+    mut rng: xb_rng.WorldgenRandom,
+    origin: xb_math.BlockPos,
+    placed_idx: u32,
+    biome_has_feature_fn_flag: bool,
+    seed: i64,
+    mut current: Vec<xb_math.BlockPos>,
+    mut next_buf: Vec<xb_math.BlockPos>,
+    mut out_positions: Vec<xb_math.BlockPos>,
+) {
+    let empty_lut: Vec<i32> = []
+    let empty_masks: Vec<Vec<u64>> = []
+    let mode: BiomePlacementFilter = if biome_has_feature_fn_flag { .AllowRegion } else { .Reject }
+    eval_placement_chain_biome_aware(
+        modifiers,
+        fixed_positions,
+        int_arena,
+        height_arena,
+        pred_arena,
+        tags,
+        empty_lut,
+        empty_masks,
+        mode,
+        r,
+        mut rng,
+        origin,
+        placed_idx,
+        seed,
+        mut current,
+        mut next_buf,
+        mut out_positions,
+    )
+}
+
+/// Zero-alloc placement evaluator with exact per-position `.Biome` gating.
+pub fn eval_placement_chain_biome_aware(
+    modifiers: [PlacementModifier],
+    fixed_positions: [xb_math.BlockPos],
+    int_arena: IntProviderArena,
+    height_arena: HeightProviderArena,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    biome_slot_lut: [i32],
+    biome_feature_mask: [Vec<u64>],
+    biome_mode: BiomePlacementFilter,
+    r: Region3x3,
+    mut rng: xb_rng.WorldgenRandom,
+    origin: xb_math.BlockPos,
+    placed_idx: u32,
+    seed: i64,
+    mut current: Vec<xb_math.BlockPos>,
+    mut next_buf: Vec<xb_math.BlockPos>,
+    mut out_positions: Vec<xb_math.BlockPos>,
+) {
+    out_positions.clear()
+    current.clear()
+    current.push(origin)
+
+    for mi in 0..modifiers.len() {
+        let mod_def = modifiers[mi]
+        next_buf.clear()
+        for pi in 0..current.len() {
+            let p = current[pi]
+            match mod_def {
+                .Count(ip_idx) => {
+                    let n = int_arena.sample(ip_idx, mut rng)
+                    if n > 0 {
+                        let cap = if n > 256 { 256 } else { n }
+                        for _ in 0..cap.to_u64() {
+                            next_buf.push(p)
+                        }
+                    }
+                },
+                .CountOnEveryLayer(ip_idx) => {
+                    let layer: i32 = 0
+                    loop () {
+                        let placed_any = false
+                        let count = int_arena.sample(ip_idx, mut rng)
+                        let cap = if count > 16 { 16 } else { count }
+                        for _ in 0..cap.to_u64() {
+                            let x = rng.next_int_bounded(16) + p.x
+                            let z = rng.next_int_bounded(16) + p.z
+                            let top_y = r.get_heightmap(.MotionBlocking, x, z)
+                            let found_y = ft_find_on_ground_y(r, x, top_y, z, layer)
+                            if found_y != -99999 {
+                                next_buf.push(xb_math.BlockPos.new(x, found_y, z))
+                                placed_any = true
+                            }
+                        }
+                        layer += 1
+                        if !placed_any || layer > 8 {
+                            break
+                        }
+                    }
+                },
+                .RarityFilter(chance) => {
+                    if chance <= 1 || rng.next_float() < 1.0f32 / chance.to_f32() {
+                        next_buf.push(p)
+                    }
+                },
+                .InSquare => {
+                    let dx = rng.next_int_bounded(16)
+                    let dz = rng.next_int_bounded(16)
+                    next_buf.push(xb_math.BlockPos.new(p.x + dx, p.y, p.z + dz))
+                },
+                .HeightRange(hp_idx) => {
+                    let y = height_arena.sample(hp_idx, mut rng, r.min_y, r.height)
+                    next_buf.push(xb_math.BlockPos.new(p.x, y, p.z))
+                },
+                .Heightmap(kind) => {
+                    let y = r.get_heightmap(kind, p.x, p.z)
+                    if y > r.min_y {
+                        next_buf.push(xb_math.BlockPos.new(p.x, y, p.z))
+                    }
+                },
+                .Biome => {
+                    match biome_mode {
+                        .Reject => {},
+                        .AllowRegion => {
+                            next_buf.push(p)
+                        },
+                        .CheckPerPosition => {
+                            if r.is_in_bounds(p.x, p.y, p.z) {
+                                let bid = r.get_biome(p.x, p.y, p.z).to_u64()
+                                if bid < biome_slot_lut.len() {
+                                    let slot = biome_slot_lut[bid]
+                                    if slot >= 0 {
+                                        let su = slot.to_u64()
+                                        let wi = (placed_idx >> 6).to_u64()
+                                        if su < biome_feature_mask.len() && wi < biome_feature_mask[su].len() {
+                                            let bit = 1u64 << (placed_idx & 63).to_u64()
+                                            if (biome_feature_mask[su][wi] & bit) != 0 {
+                                                next_buf.push(p)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                },
+                .BlockPredicateFilter(pred_idx) => {
+                    if pred_arena.test(pred_idx, r, tags, p.x, p.y, p.z) {
+                        next_buf.push(p)
+                    }
+                },
+                .EnvironmentScan(dir_y, target_pred, allowed_pred, max_steps) => {
+                    let dy: i32 = if dir_y >= 0 { 1 } else { -1 }
+                    let cy = p.y
+                    let steps = if max_steps > 32 { 32 } else { max_steps }
+                    let ok = false
+                    for _ in 0..steps.to_u64() {
+                        if cy < r.min_y || cy >= r.max_y {
+                            break
+                        }
+                        if pred_arena.test(target_pred, r, tags, p.x, cy, p.z) {
+                            ok = true
+                            break
+                        }
+                        if !pred_arena.test(allowed_pred, r, tags, p.x, cy, p.z) {
+                            break
+                        }
+                        cy += dy
+                    }
+                    if ok {
+                        next_buf.push(xb_math.BlockPos.new(p.x, cy, p.z))
+                    }
+                },
+                .RandomOffset(xz_ip, y_ip) => {
+                    let ox = int_arena.sample(xz_ip, mut rng)
+                    let oy = int_arena.sample(y_ip, mut rng)
+                    let oz = int_arena.sample(xz_ip, mut rng)
+                    next_buf.push(xb_math.BlockPos.new(p.x + ox, p.y + oy, p.z + oz))
+                },
+                .SurfaceRelativeThresholdFilter(kind, min_inc, max_inc) => {
+                    let surface = r.get_heightmap(kind, p.x, p.z).to_i64()
+                    let py = p.y.to_i64()
+                    if py >= surface + min_inc.to_i64() && py <= surface + max_inc.to_i64() {
+                        next_buf.push(p)
+                    }
+                },
+                .SurfaceWaterDepthFilter(max_depth) => {
+                    let world_top = r.get_heightmap(.WorldSurfaceWg, p.x, p.z)
+                    let floor_top = r.get_heightmap(.OceanFloorWg, p.x, p.z)
+                    if world_top - floor_top <= max_depth {
+                        next_buf.push(p)
+                    }
+                },
+                .NoiseBasedCount(noise_to_count_ratio, noise_factor, noise_offset) => {
+                    let nv = biome_info_noise_2d(seed ^ 2345, p.x.to_f64() / noise_factor.to_f64(), p.z.to_f64() / noise_factor.to_f64())
+                    let n = xb_math.ceil_f64((nv + noise_offset) * noise_to_count_ratio)
+                    if n > 0 {
+                        let cap = if n > 64 { 64 } else { n }
+                        for _ in 0..cap.to_u64() {
+                            next_buf.push(p)
+                        }
+                    }
+                },
+                .NoiseThresholdCount(noise_level, below_noise, above_noise) => {
+                    let nv = biome_info_noise_2d(seed ^ 2345, p.x.to_f64() / 200.0, p.z.to_f64() / 200.0)
+                    let n = if nv < noise_level { below_noise } else { above_noise }
+                    if n > 0 {
+                        let cap = if n > 64 { 64 } else { n }
+                        for _ in 0..cap.to_u64() {
+                            next_buf.push(p)
+                        }
+                    }
+                },
+                .FixedPlacement(start, count) => {
+                    let s = start.to_u64()
+                    let c = count.to_u64()
+                    let cx = p.x >> 4
+                    let cz = p.z >> 4
+                    for i in 0..c {
+                        if s + i < fixed_positions.len() {
+                            let fp = fixed_positions[s + i]
+                            if (fp.x >> 4) == cx && (fp.z >> 4) == cz {
+                                next_buf.push(fp)
+                            }
+                        }
+                    }
+                },
+                .CarvingMask(_liquid_step) => {
+                    next_buf.push(p)
+                },
+            }
+        }
+        let old_cur = std.mem.replace(mut current, Vec.new())
+        let swapped = std.mem.replace(mut next_buf, move old_cur)
+        let _ = std.mem.replace(mut current, move swapped)
+        if current.is_empty() {
+            return
+        }
+    }
+    for i in 0..current.len() {
+        out_positions.push(current[i])
+    }
+}
+
+priv fn ft_find_on_ground_y(r: Region3x3, wx: i32, start_y: i32, wz: i32, target_layer: i32) -> i32 {
+    let found_layers: i32 = 0
+    let prev_solid = false
+    let cur_y = if start_y >= r.max_y { r.max_y - 1 } else { start_y }
+    while cur_y > r.min_y {
+        let st = r.get_block(wx, cur_y, wz)
+        let is_solid = r.is_solid_state(st)
+        if !is_solid && prev_solid {
+            // transitioned going down from air into solid — handled below
+        }
+        if is_solid && !prev_solid {
+            if found_layers == target_layer {
+                return cur_y + 1
+            }
+            found_layers += 1
+        }
+        prev_solid = is_solid
+        cur_y -= 1
+    }
+    -99999
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla 11-Step Decoration & Initial Mob Spawns
+// ---------------------------------------------------------------------------
+
+/// Runs the exact Vanilla 11-step decoration pipeline across `region` centered
+/// at `(region.center_cx, region.center_cz)` using `set_decoration_seed` and
+/// `set_feature_seed(decoration_seed, feature_index, step)`.
+/// Reusable scratch buffers for `apply_vanilla_decoration_with_scratch`.
+/// Construct once per worker thread and pass across chunks to avoid repeated heap churn.
+pub struct DecorationScratch {
+    pub present_biomes: Vec<u32>,
+    pub union_mask: Vec<u64>,
+    pub positions: Vec<xb_math.BlockPos>,
+    pub current: Vec<xb_math.BlockPos>,
+    pub next_buf: Vec<xb_math.BlockPos>,
+}
+
+pub fn DecorationScratch.new() -> DecorationScratch {
+    DecorationScratch {
+        present_biomes: Vec.with_capacity(16),
+        union_mask: Vec.with_capacity(16),
+        positions: Vec.with_capacity(64),
+        current: Vec.with_capacity(64),
+        next_buf: Vec.with_capacity(64),
+    }
+}
+
+pub fn apply_vanilla_decoration(
+    seed: i64,
+    dim: DimensionKind,
+    pack: FeatureDataPack,
+    resolver: BlockStateResolver,
+    mut r: Region3x3,
+) {
+    let dscratch = DecorationScratch.new()
+    apply_vanilla_decoration_with_scratch(seed, dim, pack, resolver, mut r, mut dscratch, false)
+}
+
+/// Runs the exact Vanilla 11-step decoration pipeline reusing `dscratch`.
+/// When `skip_heightmaps` is `true`, skips the end-of-chunk `recompute_dirty_heightmaps`
+/// walk (safe when the caller immediately recomputes heightmaps on the center chunk).
+pub fn apply_vanilla_decoration_with_scratch(
+    seed: i64,
+    dim: DimensionKind,
+    pack: FeatureDataPack,
+    resolver: BlockStateResolver,
+    mut r: Region3x3,
+    mut dscratch: DecorationScratch,
+    skip_heightmaps: bool,
+) {
+    let _ = resolver
+    let _ = dim
+    let min_bx = r.center_cx << 4
+    let min_bz = r.center_cz << 4
+    let origin = xb_math.BlockPos.new(min_bx, r.min_y, min_bz)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+    let decoration_seed = rng.set_decoration_seed(seed, min_bx, min_bz)
+
+    // Collect union of all biomes present in the 3x3 region via BiomePalette fast-path
+    // and deduplicate with a 128-bit bitmask (zero linear `.contains` scans).
+    dscratch.present_biomes.clear()
+    let present_biomes = dscratch.present_biomes
+    let seen_lo: u64 = 0
+    let seen_hi: u64 = 0
+    for ci in 0..r.chunks.len() {
+        let sc = r.chunks[ci].sections.len()
+        for si in 0..sc {
+            let bp = r.chunks[ci].sections[si].biomes
+            match bp {
+                .SingleValue { biome } => {
+                    if biome < 64u32 {
+                        let bit = 1u64 << biome.to_u64()
+                        if (seen_lo & bit) == 0 {
+                            seen_lo = seen_lo | bit
+                            present_biomes.push(biome)
+                        }
+                    } else if biome < 128u32 {
+                        let bit = 1u64 << (biome - 64u32).to_u64()
+                        if (seen_hi & bit) == 0 {
+                            seen_hi = seen_hi | bit
+                            present_biomes.push(biome)
+                        }
+                    } else if !present_biomes.contains(biome) {
+                        present_biomes.push(biome)
+                    }
+                },
+                .Indirect { palette, .. } => {
+                    for pi in 0..palette.len() {
+                        let biome = palette[pi]
+                        if biome < 64u32 {
+                            let bit = 1u64 << biome.to_u64()
+                            if (seen_lo & bit) == 0 {
+                                seen_lo = seen_lo | bit
+                                present_biomes.push(biome)
+                            }
+                        } else if biome < 128u32 {
+                            let bit = 1u64 << (biome - 64u32).to_u64()
+                            if (seen_hi & bit) == 0 {
+                                seen_hi = seen_hi | bit
+                                present_biomes.push(biome)
+                            }
+                        } else if !present_biomes.contains(biome) {
+                            present_biomes.push(biome)
+                        }
+                    }
+                },
+                .Direct { .. } => {
+                    for qidx in 0..64 {
+                        let biome = bp.get_at(qidx)
+                        if biome < 64u32 {
+                            let bit = 1u64 << biome.to_u64()
+                            if (seen_lo & bit) == 0 {
+                                seen_lo = seen_lo | bit
+                                present_biomes.push(biome)
+                            }
+                        } else if biome < 128u32 {
+                            let bit = 1u64 << (biome - 64u32).to_u64()
+                            if (seen_hi & bit) == 0 {
+                                seen_hi = seen_hi | bit
+                                present_biomes.push(biome)
+                            }
+                        } else if !present_biomes.contains(biome) {
+                            present_biomes.push(biome)
+                        }
+                    }
+                },
+            }
+        }
+    }
+    if present_biomes.is_empty() {
+        present_biomes.push(dim.default_biome_id())
+    }
+
+    // Precompute a single feature-presence union bitmask across all biomes in the 3x3 region.
+    // Eliminates every per-feature Map lookup and inner biome loop.
+    let mask_words = (pack.placed.len() + 63) / 64
+    let union_mask = dscratch.union_mask
+    if union_mask.len() < mask_words {
+        let need = mask_words - union_mask.len()
+        for _ in 0..need {
+            union_mask.push(0u64)
+        }
+    }
+    for wi in 0..mask_words {
+        union_mask[wi] = 0u64
+    }
+    for bi in 0..present_biomes.len() {
+        let slot = pack.biome_slot(present_biomes[bi])
+        if slot >= 0 {
+            let su = slot.to_u64()
+            if su < pack.biome_feature_mask.len() {
+                let bmask = pack.biome_feature_mask[su]
+                let wlen = if bmask.len() < mask_words { bmask.len() } else { mask_words }
+                for wi in 0..wlen {
+                    union_mask[wi] = union_mask[wi] | bmask[wi]
+                }
+            }
+        }
+    }
+
+    // Reusable scratch vectors across all ~300 placed features and across chunks.
+    let positions = dscratch.positions
+    let current = dscratch.current
+    let next_buf = dscratch.next_buf
+
+    // Walk all 11 GenerationStep.Decoration steps in exact FeatureSorter order.
+    let total_steps = pack.step_features.len()
+    for step_i in 0..total_steps {
+        let step_list = pack.step_features[step_i].len()
+        for pos_i in 0..step_list {
+            let placed_idx = pack.step_features[step_i][pos_i]
+            let wi = (placed_idx >> 6).to_u64()
+            if wi >= union_mask.len() {
+                continue
+            }
+            if (union_mask[wi] & (1u64 << (placed_idx & 63).to_u64())) == 0 {
+                continue
+            }
+            // Check exact per-position biome match only when the 3x3 region mixes biomes
+            // that do not all include this placed feature (uniform chunks stay O(1)).
+            let all_match = true
+            if present_biomes.len() > 1 {
+                for bi in 0..present_biomes.len() {
+                    let s = pack.biome_slot(present_biomes[bi])
+                    let has = if s >= 0 && s.to_u64() < pack.biome_feature_mask.len() && wi < pack.biome_feature_mask[s.to_u64()].len() {
+                        (pack.biome_feature_mask[s.to_u64()][wi] & (1u64 << (placed_idx & 63).to_u64())) != 0
+                    } else {
+                        false
+                    }
+                    if !has {
+                        all_match = false
+                        break
+                    }
+                }
+            }
+            rng.set_feature_seed(decoration_seed, pos_i.to_i32(), step_i.to_i32())
+            let _ = execute_placed_feature_scratch(
+                pack,
+                placed_idx,
+                mut r,
+                origin,
+                mut rng,
+                seed,
+                !all_match,
+                0,
+                mut positions,
+                mut current,
+                mut next_buf,
+            )
+        }
+    }
+    if !skip_heightmaps {
+        r.recompute_dirty_heightmaps()
+    }
+    dscratch.present_biomes = move present_biomes
+    dscratch.union_mask = move union_mask
+    dscratch.positions = move positions
+    dscratch.current = move current
+    dscratch.next_buf = move next_buf
+}
+
+// ---------------------------------------------------------------------------
+// Initial Chunk Mob Spawns (matching Vanilla `spawnOriginalMobs`)
+// ---------------------------------------------------------------------------
+
+/// One initial mob spawn emitted for a newly generated chunk.
+@derive(Eq, Show)
+pub struct InitialMobSpawn {
+    pub entity_type: str,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+priv fn ft_weighted_spawner_pick(
+    list: [SpawnerData],
+    mut rng: xb_rng.LegacyRandom,
+) -> Option<u64> {
+    let total: i32 = 0
+    for i in 0..list.len() {
+        total += list[i].weight
+    }
+    if total <= 0 {
+        return .None
+    }
+    let pick = rng.next_int_bounded(total)
+    for i in 0..list.len() {
+        pick -= list[i].weight
+        if pick < 0 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Generates initial creature packs for a newly generated chunk matching
+/// Vanilla `spawnOriginalMobs` (`creature_spawn_probability` loop + pack size).
+pub fn apply_vanilla_initial_spawns(
+    seed: i64,
+    dim: DimensionKind,
+    pack: FeatureDataPack,
+    chunk: xb_world_core.ChunkColumn,
+    biome_id: u32,
+    cx: i32,
+    cz: i32,
+) -> Vec<InitialMobSpawn> {
+    let out: Vec<InitialMobSpawn> = []
+    if dim != .Overworld {
+        return out
+    }
+    let bdata_opt = pack.biome_data(biome_id)
+    let prob: f32 = 0.1f32
+    let creatures: Vec<SpawnerData> = []
+    if bdata_opt is .Some(bd) {
+        prob = bd.creature_spawn_probability
+        creatures = bd.mobs_in_category(.Creature)
+    }
+    if creatures.is_empty() || prob <= 0.0f32 {
+        return out
+    }
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let x_scale = rng.next_long() | 1
+    let z_scale = rng.next_long() | 1
+    let spawn_seed = ((cx << 4).to_i64() * x_scale + (cz << 4).to_i64() * z_scale) ^ seed
+    rng.set_seed(spawn_seed)
+
+    let min_bx = cx << 4
+    let min_bz = cz << 4
+    while rng.next_float() < prob {
+        let pick_opt = ft_weighted_spawner_pick(creatures, mut rng)
+        if pick_opt is .None {
+            break
+        }
+        let entry = creatures[pick_opt ?? 0]
+        let count = if entry.max_count <= entry.min_count {
+            entry.min_count
+        } else {
+            entry.min_count + rng.next_int_bounded(entry.max_count - entry.min_count + 1)
+        }
+        let lx = rng.next_int_bounded(16)
+        let lz = rng.next_int_bounded(16)
+        let start_x = lx
+        let start_z = lz
+        for _ in 0..count.to_u64() {
+            let sx = xb_math.clamp_i32(lx, 0, 15).to_u64()
+            let sz = xb_math.clamp_i32(lz, 0, 15).to_u64()
+            let sy = chunk.world_surface.first_available(sx, sz)
+            if sy > chunk.min_y && sy < chunk.max_y() {
+                out.push(InitialMobSpawn {
+                    entity_type: entry.entity_type.clone(),
+                    x: min_bx + sx.to_i32(),
+                    y: sy,
+                    z: min_bz + sz.to_i32(),
+                })
+            }
+            lx += rng.next_int_bounded(5) - rng.next_int_bounded(5)
+            lz += rng.next_int_bounded(5) - rng.next_int_bounded(5)
+            if lx < 0 || lx >= 16 || lz < 0 || lz >= 16 {
+                lx = start_x + rng.next_int_bounded(5) - rng.next_int_bounded(5)
+                lz = start_z + rng.next_int_bounded(5) - rng.next_int_bounded(5)
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,656 @@
+/// Unit, parity, real MC 26.4 JSON loader, recursion-guard, and VM fuzz tests for `xb_loot`.
+namespace xb_loot
+
+priv fn count_item(out: [xb_menu.ItemStack], item_id: u32) -> u64 {
+    let total: u64 = 0
+    for i in 0..out.len() {
+        if out[i].item_id == item_id {
+            total += out[i].count.to_u64()
+        }
+    }
+    total
+}
+
+priv fn assert_valid_drops(out: [xb_menu.ItemStack]) {
+    for i in 0..out.len() {
+        assert out[i].item_id != 0u32
+        assert out[i].count > 0u8
+        assert out[i].count <= out[i].max_stack
+        assert !xb_menu.is_empty(out[i])
+    }
+}
+
+priv fn make_ctx(silk: bool, fortune: u8, looting: u8, killed_by_player: bool, on_fire: bool, radius: f32, luck: f32) -> LootContext {
+    LootContext {
+        luck,
+        looting_level: looting,
+        fortune_level: fortune,
+        silk_touch: silk,
+        killed_by_player,
+        on_fire,
+        explosion_radius: radius,
+        tool_name: "",
+        block_props: [],
+        additional_cost_component_allowed: false,
+        block_entity: .None,
+    }
+}
+
+priv fn test_enchant_registry() -> xb_menu.EnchantmentRegistry {
+    let r = xb_menu.EnchantmentRegistry.new()
+    let d = xb_menu.EnchantDef.new("minecraft:sharpness", 5, 10, 1)
+    d.min_cost_base = 1
+    d.max_cost_base = 50
+    r.defs.push(move d)
+    r.by_name.insert("minecraft:sharpness", 0)
+    move r
+}
+
+test "stone drops stone with silk touch and cobblestone otherwise" {
+    let reg = LootTableRegistry.default_builtin()
+    let stone_id = fallback_item_id("minecraft:stone")
+    let cobble_id = fallback_item_id("minecraft:cobblestone")
+
+    let out_silk: Vec<xb_menu.ItemStack> = []
+    let rng1 = xb_rng.LegacyRandom.new(12345)
+    roll_loot_table(reg, "minecraft:blocks/stone", make_ctx(true, 0u8, 0u8, false, false, 0.0f32, 0.0f32), .None, mut rng1, mut out_silk)
+    assert_valid_drops(out_silk.view_of())
+    assert count_item(out_silk.view_of(), stone_id) == 1
+    assert count_item(out_silk.view_of(), cobble_id) == 0
+
+    let out_norm: Vec<xb_menu.ItemStack> = []
+    let rng2 = xb_rng.LegacyRandom.new(12345)
+    roll_loot_table(reg, "minecraft:blocks/stone", make_ctx(false, 0u8, 0u8, false, false, 0.0f32, 0.0f32), .None, mut rng2, mut out_norm)
+    assert_valid_drops(out_norm.view_of())
+    assert count_item(out_norm.view_of(), cobble_id) == 1
+    assert count_item(out_norm.view_of(), stone_id) == 0
+}
+
+test "diamond_ore fortune 0 vs fortune III exact draw and statistical mean" {
+    let reg = LootTableRegistry.default_builtin()
+    let dia_id = fallback_item_id("minecraft:diamond")
+    let ore_id = fallback_item_id("minecraft:diamond_ore")
+
+    // Silk touch drops ore without consuming RNG.
+    let rng_silk = xb_rng.LegacyRandom.new(777)
+    let before_silk = rng_silk.seed
+    let out_silk: Vec<xb_menu.ItemStack> = []
+    roll_loot_table(reg, "minecraft:blocks/diamond_ore", make_ctx(true, 3u8, 0u8, false, false, 0.0f32, 0.0f32), .None, mut rng_silk, mut out_silk)
+    assert rng_silk.seed == before_silk
+    assert count_item(out_silk.view_of(), ore_id) == 1
+
+    // Fortune 0 always drops exactly 1 diamond (no bonus RNG draw when no explosion).
+    let rng0 = xb_rng.LegacyRandom.new(42)
+    let before0 = rng0.seed
+    let out0: Vec<xb_menu.ItemStack> = []
+    roll_loot_table(reg, "minecraft:blocks/diamond_ore", make_ctx(false, 0u8, 0u8, false, false, 0.0f32, 0.0f32), .None, mut rng0, mut out0)
+    assert rng0.seed == before0
+    assert count_item(out0.view_of(), dia_id) == 1
+
+    // Fortune III exact seeded draw matches vanilla `nextInt(5) - 1` clamped >= 0.
+    let expected_rng = xb_rng.LegacyRandom.new(9999)
+    let raw = expected_rng.next_int_bounded(5) - 1
+    let expected_count = (if raw < 0 { 0 } else { raw } + 1).to_u64()
+
+    let rng3 = xb_rng.LegacyRandom.new(9999)
+    let out3: Vec<xb_menu.ItemStack> = []
+    roll_loot_table(reg, "minecraft:blocks/diamond_ore", make_ctx(false, 3u8, 0u8, false, false, 0.0f32, 0.0f32), .None, mut rng3, mut out3)
+    assert rng3.seed == expected_rng.seed
+    assert count_item(out3.view_of(), dia_id) == expected_count
+
+    // Statistical check over 1000 trials: expected mean = (1+1+2+3+4)/5 = 2.2.
+    let sum: u64 = 0
+    let rng_stat = xb_rng.LegacyRandom.new(2026)
+    let out_stat: Vec<xb_menu.ItemStack> = []
+    let ctx3 = make_ctx(false, 3u8, 0u8, false, false, 0.0f32, 0.0f32)
+    for _ in 0..1000 {
+        out_stat.clear()
+        roll_loot_table(reg, "minecraft:blocks/diamond_ore", ctx3, .None, mut rng_stat, mut out_stat)
+        assert_valid_drops(out_stat.view_of())
+        let c = count_item(out_stat.view_of(), dia_id)
+        assert c >= 1 && c <= 4
+        sum += c
+    }
+    let mean = sum.to_f32() / 1000.0f32
+    assert mean > 2.0f32 && mean < 2.4f32
+}
+
+test "cow drops cooked_beef on fire and raw beef otherwise" {
+    let reg = LootTableRegistry.default_builtin()
+    let raw_id = fallback_item_id("minecraft:beef")
+    let cooked_id = fallback_item_id("minecraft:cooked_beef")
+
+    let out_fire: Vec<xb_menu.ItemStack> = []
+    let rng1 = xb_rng.LegacyRandom.new(314159)
+    roll_loot_table(reg, "minecraft:entities/cow", make_ctx(false, 0u8, 0u8, true, true, 0.0f32, 0.0f32), .None, mut rng1, mut out_fire)
+    assert_valid_drops(out_fire.view_of())
+    assert count_item(out_fire.view_of(), cooked_id) >= 1
+    assert count_item(out_fire.view_of(), raw_id) == 0
+
+    let out_normal: Vec<xb_menu.ItemStack> = []
+    let rng2 = xb_rng.LegacyRandom.new(314159)
+    roll_loot_table(reg, "minecraft:entities/cow", make_ctx(false, 0u8, 0u8, true, false, 0.0f32, 0.0f32), .None, mut rng2, mut out_normal)
+    assert_valid_drops(out_normal.view_of())
+    assert count_item(out_normal.view_of(), raw_id) >= 1
+    assert count_item(out_normal.view_of(), cooked_id) == 0
+}
+
+test "blaze respects killed_by_player condition" {
+    let reg = LootTableRegistry.default_builtin()
+    let rod_id = fallback_item_id("minecraft:blaze_rod")
+
+    // Not killed by player -> never drops blaze_rod, never consumes RNG.
+    let rng_env = xb_rng.LegacyRandom.new(555)
+    let before = rng_env.seed
+    let out_env: Vec<xb_menu.ItemStack> = []
+    for _ in 0..50 {
+        roll_loot_table(reg, "minecraft:entities/blaze", make_ctx(false, 0u8, 0u8, false, false, 0.0f32, 0.0f32), .None, mut rng_env, mut out_env)
+    }
+    assert out_env.is_empty()
+    assert rng_env.seed == before
+
+    // Killed by player with Looting III -> frequently drops blaze_rod.
+    let total_rods: u64 = 0
+    let rng_p = xb_rng.LegacyRandom.new(555)
+    let out_p: Vec<xb_menu.ItemStack> = []
+    let ctx_p = make_ctx(false, 0u8, 3u8, true, false, 0.0f32, 0.0f32)
+    for _ in 0..100 {
+        out_p.clear()
+        roll_loot_table(reg, "minecraft:entities/blaze", ctx_p, .None, mut rng_p, mut out_p)
+        assert_valid_drops(out_p.view_of())
+        total_rods += count_item(out_p.view_of(), rod_id)
+    }
+    assert total_rods > 50
+}
+
+test "explosion_decay drops each item with probability 1/radius" {
+    let reg = LootTableRegistry.new()
+    reg.insert(LootTable {
+        random_sequence: "",
+        id: "minecraft:test/decay",
+        pools: [
+            LootPool {
+                rolls: .Constant(1.0f32),
+                bonus_rolls: .Constant(0.0f32),
+                entries: [
+                    .Item {
+                        name: "minecraft:cobblestone",
+                        weight: 1,
+                        quality: 0,
+                        conditions: [],
+                        functions: [
+                            .SetCount { count: .Constant(10.0f32), add: false },
+                            .ExplosionDecay,
+                        ],
+                    },
+                ],
+                conditions: [],
+                functions: [],
+            },
+        ],
+        functions: [],
+    })
+    let cobble_id = fallback_item_id("minecraft:cobblestone")
+
+    // Radius 4.0 -> p = 0.25 -> ~250 items over 100 rolls of 10.
+    let total: u64 = 0
+    let rng = xb_rng.LegacyRandom.new(101010)
+    let out: Vec<xb_menu.ItemStack> = []
+    let ctx4 = make_ctx(false, 0u8, 0u8, false, false, 4.0f32, 0.0f32)
+    for _ in 0..100 {
+        out.clear()
+        roll_loot_table(reg, "minecraft:test/decay", ctx4, .None, mut rng, mut out)
+        assert_valid_drops(out.view_of())
+        total += count_item(out.view_of(), cobble_id)
+    }
+    assert total > 180 && total < 320
+
+    // Radius 1.0 -> p = 1.0 -> always keeps all 10.
+    let out1: Vec<xb_menu.ItemStack> = []
+    roll_loot_table(reg, "minecraft:test/decay", make_ctx(false, 0u8, 0u8, false, false, 1.0f32, 0.0f32), .None, mut rng, mut out1)
+    assert count_item(out1.view_of(), cobble_id) == 10
+}
+
+test "alternatives short-circuits without touching second branch RNG" {
+    let reg = LootTableRegistry.new()
+    reg.insert(LootTable {
+        random_sequence: "",
+        id: "minecraft:test/alts",
+        pools: [
+            LootPool {
+                rolls: .Constant(1.0f32),
+                bonus_rolls: .Constant(0.0f32),
+                entries: [
+                    .Alternatives {
+                        children: [
+                            .Item {
+                                name: "minecraft:diamond",
+                                weight: 1,
+                                quality: 0,
+                                conditions: [.KilledByPlayer],
+                                functions: [],
+                            },
+                            .Item {
+                                name: "minecraft:coal",
+                                weight: 1,
+                                quality: 0,
+                                conditions: [.RandomChance(0.5f32)],
+                                functions: [],
+                            },
+                        ],
+                        conditions: [],
+                    },
+                ],
+                conditions: [],
+                functions: [],
+            },
+        ],
+        functions: [],
+    })
+    let dia_id = fallback_item_id("minecraft:diamond")
+    let rng = xb_rng.LegacyRandom.new(4242)
+    let before = rng.seed
+    let out: Vec<xb_menu.ItemStack> = []
+    roll_loot_table(reg, "minecraft:test/alts", make_ctx(false, 0u8, 0u8, true, false, 0.0f32, 0.0f32), .None, mut rng, mut out)
+    // First child matched deterministically, so second child's RandomChance never drew RNG.
+    assert rng.seed == before
+    assert count_item(out.view_of(), dia_id) == 1
+}
+
+test "weighted selection responds to luck quality bonus" {
+    let reg = LootTableRegistry.new()
+    reg.insert(LootTable {
+        random_sequence: "",
+        id: "minecraft:test/weighted",
+        pools: [
+            LootPool {
+                rolls: .Constant(1.0f32),
+                bonus_rolls: .Constant(0.0f32),
+                entries: [
+                    .Item { name: "minecraft:stick", weight: 10, quality: -1, conditions: [], functions: [] },
+                    .Item { name: "minecraft:emerald", weight: 1, quality: 5, conditions: [], functions: [] },
+                ],
+                conditions: [],
+                functions: [],
+            },
+        ],
+        functions: [],
+    })
+    let em_id = fallback_item_id("minecraft:emerald")
+
+    let low_luck_hits: u64 = 0
+    let rng_lo = xb_rng.LegacyRandom.new(888)
+    let out: Vec<xb_menu.ItemStack> = []
+    let ctx_lo = make_ctx(false, 0u8, 0u8, false, false, 0.0f32, 0.0f32)
+    for _ in 0..200 {
+        out.clear()
+        roll_loot_table(reg, "minecraft:test/weighted", ctx_lo, .None, mut rng_lo, mut out)
+        low_luck_hits += count_item(out.view_of(), em_id)
+    }
+
+    let high_luck_hits: u64 = 0
+    let rng_hi = xb_rng.LegacyRandom.new(888)
+    let ctx_hi = make_ctx(false, 0u8, 0u8, false, false, 0.0f32, 4.0f32)
+    for _ in 0..200 {
+        out.clear()
+        roll_loot_table(reg, "minecraft:test/weighted", ctx_hi, .None, mut rng_hi, mut out)
+        high_luck_hits += count_item(out.view_of(), em_id)
+    }
+    // With luck=4: stick weight = max(0, 10-4) = 6, emerald weight = 1+20 = 21.
+    assert high_luck_hits > low_luck_hits * 3
+}
+
+test "binomial number provider matches exact vanilla nextFloat loop" {
+    let ref_rng = xb_rng.LegacyRandom.new(1234567)
+    let expected: i32 = 0
+    for _ in 0..5 {
+        if ref_rng.next_float() < 0.4f32 {
+            expected += 1
+        }
+    }
+    let test_rng = xb_rng.RandomSource.legacy(1234567)
+    let got = NumberProvider.Binomial { n: 5, p: 0.4f32 }.get_int(mut test_rng)
+    assert got == expected
+    // Both streams must have consumed the same number of draws.
+    assert test_rng.next_int() == ref_rng.next_int()
+}
+
+test "same seed produces identical drops across repeated rolls" {
+    let reg = LootTableRegistry.default_builtin()
+    let ctx = make_ctx(false, 2u8, 1u8, true, true, 0.0f32, 1.5f32)
+    let rng_a = xb_rng.LegacyRandom.new(987654321)
+    let out_a: Vec<xb_menu.ItemStack> = []
+    roll_loot_table(reg, "minecraft:chests/simple_dungeon", ctx, .None, mut rng_a, mut out_a)
+
+    let rng_b = xb_rng.LegacyRandom.new(987654321)
+    let out_b: Vec<xb_menu.ItemStack> = []
+    roll_loot_table(reg, "minecraft:chests/simple_dungeon", ctx, .None, mut rng_b, mut out_b)
+
+    assert rng_a.seed == rng_b.seed
+    assert out_a.len() == out_b.len()
+    for i in 0..out_a.len() {
+        assert out_a[i].item_id == out_b[i].item_id
+        assert out_a[i].count == out_b[i].count
+        assert out_a[i].damage == out_b[i].damage
+        assert out_a[i].potion_id == out_b[i].potion_id
+    }
+}
+
+test "cyclic LootTableRef respects MAX_LOOT_DEPTH guard" {
+    let reg = LootTableRegistry.new()
+    reg.insert(LootTable {
+        random_sequence: "",
+        id: "minecraft:test/cycle_a",
+        pools: [
+            LootPool {
+                rolls: .Constant(1.0f32),
+                bonus_rolls: .Constant(0.0f32),
+                entries: [.LootTableRef { table_id: "minecraft:test/cycle_b", weight: 1, quality: 0, conditions: [] }],
+                conditions: [],
+                functions: [],
+            },
+        ],
+        functions: [],
+    })
+    reg.insert(LootTable {
+        random_sequence: "",
+        id: "minecraft:test/cycle_b",
+        pools: [
+            LootPool {
+                rolls: .Constant(1.0f32),
+                bonus_rolls: .Constant(0.0f32),
+                entries: [
+                    .LootTableRef { table_id: "minecraft:test/cycle_a", weight: 1, quality: 0, conditions: [] },
+                    .Item { name: "minecraft:gold_nugget", weight: 1, quality: 0, conditions: [], functions: [] },
+                ],
+                conditions: [],
+                functions: [],
+            },
+        ],
+        functions: [],
+    })
+    let rng = xb_rng.LegacyRandom.new(1)
+    let out: Vec<xb_menu.ItemStack> = []
+    roll_loot_table(reg, "minecraft:test/cycle_a", LootContext.default(), .None, mut rng, mut out)
+    assert_valid_drops(out.view_of())
+}
+
+test "functions LimitCount, SetDamage, SetPotion, EnchantWithLevels, ApplyBonusUniform, ApplyBonusBinomial" {
+    let reg = LootTableRegistry.new()
+    reg.enchantments = test_enchant_registry()
+    reg.insert(LootTable {
+        random_sequence: "",
+        id: "minecraft:test/funcs",
+        pools: [
+            LootPool {
+                rolls: .Constant(1.0f32),
+                bonus_rolls: .Constant(0.0f32),
+                entries: [
+                    .Item {
+                        name: "minecraft:iron_sword",
+                        weight: 1,
+                        quality: 0,
+                        conditions: [],
+                        functions: [
+                            .ApplyBonusUniform { bonus_multiplier: 2 },
+                            .ApplyBonusBinomial { extra: 2, p: 0.5f32 },
+                            .LimitCount { min: 1, max: 3 },
+                            .SetDamage { min: 0.5f32, max: 0.5f32 },
+                            .SetPotion { potion_id: 17u8 },
+                            .EnchantWithLevels { levels: .Uniform { min: 20.0f32, max: 30.0f32 }, options: .All, include_additional_cost: false },
+                        ],
+                    },
+                ],
+                conditions: [],
+                functions: [],
+            },
+        ],
+        functions: [],
+    })
+    let rng = xb_rng.LegacyRandom.new(202612)
+    let out: Vec<xb_menu.ItemStack> = []
+    roll_loot_table(reg, "minecraft:test/funcs", make_ctx(false, 3u8, 0u8, false, false, 0.0f32, 0.0f32), .None, mut rng, mut out)
+    assert_valid_drops(out.view_of())
+    assert out.len() == 1
+    assert out[0].count >= 1u8 && out[0].count <= 3u8
+    assert out[0].potion_id == 17u8
+    assert out[0].max_damage == 250u16
+    assert out[0].damage == 125u16
+}
+
+test "furnace_smelt preserves attached conditional wrapper" {
+    let json = """
+    {
+      "type": "minecraft:entity",
+      "pools": [{
+        "rolls": 1,
+        "entries": [{
+          "type": "minecraft:item",
+          "name": "minecraft:potato",
+          "modifier": {
+            "type": "minecraft:furnace_smelt",
+            "condition": { "type": "minecraft:killed_by_player" }
+          }
+        }]
+      }]
+    }
+    """
+    let reg = LootTableRegistry.new()
+    populate_builtin_smelting(mut reg)
+    let .Some(table) = parse_loot_table_json("minecraft:test/cond_smelt", std.bytes.of_str(json).view_of()) else {
+        assert false
+        return
+    }
+    reg.insert(move table)
+
+    let rng = xb_rng.LegacyRandom.new(123)
+    let out: Vec<xb_menu.ItemStack> = []
+    // Not on fire, killed_by_player=true -> conditional furnace_smelt MUST run.
+    roll_loot_table(reg, "minecraft:test/cond_smelt", make_ctx(false, 0u8, 0u8, true, false, 0.0f32, 0.0f32), .None, mut rng, mut out)
+    assert count_item(out.view_of(), fallback_item_id("minecraft:baked_potato")) == 1
+    assert count_item(out.view_of(), fallback_item_id("minecraft:potato")) == 0
+
+    // on_fire=true, killed_by_player=false -> wrapper condition fails, must NOT smelt.
+    out.clear()
+    roll_loot_table(reg, "minecraft:test/cond_smelt", make_ctx(false, 0u8, 0u8, false, true, 0.0f32, 0.0f32), .None, mut rng, mut out)
+    assert count_item(out.view_of(), fallback_item_id("minecraft:potato")) == 1
+    assert count_item(out.view_of(), fallback_item_id("minecraft:baked_potato")) == 0
+}
+
+test "real zombie, slime, and amethyst_cluster loot tables match MC 26.4 predicates" {
+    provide { std.sys.Host } {
+        let root = "vanilla-data"
+        let loot_exists = try { std.sys.Fs.exists(xb_data.join_path(root, "loot/entities/zombie.json"))? } catch { std.sys.IoError { .. } => false }
+        if !loot_exists {
+            return
+        }
+        let reg = LootTableRegistry.load_from_vanilla_data(root)
+        let rng = xb_rng.LegacyRandom.new(2026)
+    let source = xb_rng.RandomSource.legacy(2026)
+        let out: Vec<xb_menu.ItemStack> = []
+
+        // Normal zombies drop rotten flesh, NEVER zombie-horse red_mushroom or chicken-jockey music_disc.
+        let flesh_id = fallback_item_id("minecraft:rotten_flesh")
+        let shroom_id = fallback_item_id("minecraft:red_mushroom")
+        let disc_id = fallback_item_id("minecraft:music_disc_lava_chicken")
+        let saw_flesh: u64 = 0
+        for i in 0..200 {
+            out.clear()
+            let ctx = make_ctx(false, 0u8, (i % 4).to_u8(), true, false, 0.0f32, 0.0f32)
+            roll_loot_table(reg, "minecraft:entities/zombie", ctx, .None, mut rng, mut out)
+            assert_valid_drops(out.view_of())
+            saw_flesh += count_item(out.view_of(), flesh_id)
+            assert count_item(out.view_of(), shroom_id) == 0
+            assert count_item(out.view_of(), disc_id) == 0
+        }
+        assert saw_flesh > 100
+
+        // Unsupported evaluates to false directly; Inverted([Unsupported]) passes conservatively.
+        let inv_cond = LootCondition.Inverted([.Unsupported])
+        let unsup_cond = LootCondition.Unsupported
+        assert !eval_condition(unsup_cond, LootContext.default(), mut source)
+        assert eval_condition(inv_cond, LootContext.default(), mut source)
+        // entities/slime.json pool requires cube_mob.size==1 (unknown in LootContext -> fail closed).
+        assert reg.get_view("minecraft:entities/slime").is_some()
+
+        // Amethyst cluster: empty hand drops 2 shards, pickaxe (#cluster_max_harvestables) drops 4.
+        let shard_id = fallback_item_id("minecraft:amethyst_shard")
+        out.clear()
+        roll_loot_table(reg, "minecraft:blocks/amethyst_cluster", LootContext.default(), .None, mut rng, mut out)
+        assert count_item(out.view_of(), shard_id) == 2
+
+        let ctx_pick = LootContext {
+            luck: 0.0f32,
+            looting_level: 0u8,
+            fortune_level: 0u8,
+            silk_touch: false,
+            killed_by_player: false,
+            on_fire: false,
+            explosion_radius: 0.0f32,
+            tool_name: "minecraft:diamond_pickaxe",
+            block_props: [],
+            additional_cost_component_allowed: false,
+            block_entity: .None,
+        }
+        out.clear()
+        roll_loot_table(reg, "minecraft:blocks/amethyst_cluster", ctx_pick, .None, mut rng, mut out)
+        assert count_item(out.view_of(), shard_id) == 4
+    }
+}
+
+test "loads real MC 26.4 vanilla-data loot tables when present" {
+    provide { std.sys.Host } {
+        let root = "vanilla-data"
+        let loot_exists = try { std.sys.Fs.exists(xb_data.join_path(root, "loot"))? } catch { std.sys.IoError { .. } => false }
+        if !loot_exists {
+            return
+        }
+        let reg = LootTableRegistry.load_from_vanilla_data(root)
+        assert reg.len() >= 50
+        assert reg.get_view("minecraft:blocks/stone").is_some()
+        assert reg.get_view("minecraft:blocks/diamond_ore").is_some()
+        assert reg.get_view("minecraft:blocks/oak_leaves").is_some()
+        assert reg.get_view("minecraft:entities/zombie").is_some()
+        assert reg.get_view("minecraft:entities/skeleton").is_some()
+        assert reg.get_view("minecraft:entities/creeper").is_some()
+        assert reg.get_view("minecraft:entities/cow").is_some()
+        assert reg.get_view("minecraft:entities/blaze").is_some()
+        assert reg.get_view("minecraft:chests/simple_dungeon").is_some()
+        assert reg.get_view("minecraft:gameplay/fishing").is_some()
+
+        // Smoke-roll loaded MC 26.4 tables.
+        let rng = xb_rng.LegacyRandom.new(42)
+        let out: Vec<xb_menu.ItemStack> = []
+        roll_loot_table(reg, "minecraft:blocks/diamond_ore", make_ctx(false, 3u8, 0u8, false, false, 0.0f32, 0.0f32), .None, mut rng, mut out)
+        assert_valid_drops(out.view_of())
+        assert count_item(out.view_of(), fallback_item_id("minecraft:diamond")) >= 1
+
+        out.clear()
+        roll_loot_table(reg, "minecraft:blocks/stone", make_ctx(false, 0u8, 0u8, false, false, 0.0f32, 0.0f32), .None, mut rng, mut out)
+        assert_valid_drops(out.view_of())
+        assert count_item(out.view_of(), fallback_item_id("minecraft:cobblestone")) == 1
+
+        out.clear()
+        roll_loot_table(reg, "minecraft:entities/cow", make_ctx(false, 0u8, 0u8, true, true, 0.0f32, 0.0f32), .None, mut rng, mut out)
+        assert_valid_drops(out.view_of())
+        assert count_item(out.view_of(), fallback_item_id("minecraft:cooked_beef")) >= 1
+
+        out.clear()
+        roll_loot_table(reg, "minecraft:chests/simple_dungeon", LootContext.default(), .None, mut rng, mut out)
+        assert_valid_drops(out.view_of())
+        assert !out.is_empty()
+
+        out.clear()
+        roll_loot_table(reg, "minecraft:gameplay/fishing", LootContext.default(), .None, mut rng, mut out)
+        assert_valid_drops(out.view_of())
+    }
+}
+
+test "vm fuzz loot rolls never trap, emit valid stacks, and honor recursion guard" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let reg = LootTableRegistry.default_builtin()
+    reg.insert(LootTable {
+        random_sequence: "",
+        id: "minecraft:test/fuzz_cycle",
+        pools: [
+            LootPool {
+                rolls: .Constant(1.0f32),
+                bonus_rolls: .Constant(0.0f32),
+                entries: [
+                    .LootTableRef { table_id: "minecraft:test/fuzz_cycle", weight: 2, quality: 1, conditions: [] },
+                    .Item { name: "minecraft:diamond", weight: 1, quality: 0, conditions: [], functions: [.ExplosionDecay] },
+                    .Empty { weight: 1, quality: 0, conditions: [] },
+                ],
+                conditions: [],
+                functions: [],
+            },
+        ],
+        functions: [],
+    })
+
+    let tables = [
+        "minecraft:blocks/stone",
+        "minecraft:blocks/diamond_ore",
+        "minecraft:blocks/oak_leaves",
+        "minecraft:entities/zombie",
+        "minecraft:entities/skeleton",
+        "minecraft:entities/creeper",
+        "minecraft:entities/cow",
+        "minecraft:entities/blaze",
+        "minecraft:chests/simple_dungeon",
+        "minecraft:gameplay/fishing",
+        "minecraft:test/fuzz_cycle",
+    ]
+    let rng = xb_rng.LegacyRandom.new(seed.cast_signed())
+    let out: Vec<xb_menu.ItemStack> = []
+    let ops = random.pick(24) + 4
+    for _ in 0..ops {
+        let tid = tables[random.pick(tables.len())]
+        let ctx = LootContext {
+            luck: (random.pick(10).to_i32() - 3).to_f32(),
+            looting_level: random.pick(5).to_u8(),
+            fortune_level: random.pick(5).to_u8(),
+            silk_touch: random.pick(2) == 1,
+            killed_by_player: random.pick(2) == 1,
+            on_fire: random.pick(2) == 1,
+            explosion_radius: random.pick(6).to_f32(),
+            tool_name: if random.pick(3) == 0 { "minecraft:shears" } else { "" },
+            block_props: [],
+            additional_cost_component_allowed: false,
+            block_entity: .None,
+        }
+        out.clear()
+        roll_loot_table(reg, tid, ctx, .None, mut rng, mut out)
+        assert_valid_drops(out.view_of())
+    }
+}
+
+test "named loot sequences continue across rolls and do not touch the level stream" {
+    let reg = LootTableRegistry.new()
+    let json = "{\"random_sequence\":\"minecraft:gameplay/test\",\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"minecraft:stone\",\"modifier\":{\"type\":\"minecraft:set_count\",\"count\":{\"type\":\"minecraft:uniform\",\"min\":1.0,\"max\":60.0}}}]}]}"
+    let .Some(table) = parse_loot_table_json("minecraft:gameplay/test", std.bytes.of_str(json).view_of()) else { assert false; return }
+    reg.insert(move table)
+    let a = LootRandom.new(1, 42)
+    let b = LootRandom.new(999, 42)
+    let other = LootRandom.new(1, 43)
+    let untouched = a.level.seed
+    let differs_by_seed = false
+    let changes_between_rolls = false
+    let last = 0u8
+    for _ in 0u32..12u32 {
+        let x: Vec<xb_menu.ItemStack> = []
+        let y: Vec<xb_menu.ItemStack> = []
+        let z: Vec<xb_menu.ItemStack> = []
+        roll_loot(reg, "minecraft:gameplay/test", LootContext.default(), .None, mut a, mut x)
+        roll_loot(reg, "minecraft:gameplay/test", LootContext.default(), .None, mut b, mut y)
+        roll_loot(reg, "minecraft:gameplay/test", LootContext.default(), .None, mut other, mut z)
+        assert x.len() == 1u64 && x[0].count == y[0].count
+        if x[0].count != z[0].count { differs_by_seed = true }
+        if x[0].count != last { changes_between_rolls = true }
+        last = x[0].count
+    }
+    assert a.level.seed == untouched
+    assert differs_by_seed && changes_between_rolls
+}

@@ -1,0 +1,555 @@
+/// Data-driven brewing recipes (loaded from `vanilla-data/menu/brewing.json`)
+/// and `PotionIngredient` / `BrewingRecipe.matches` over `ItemStack`.
+namespace xb_menu
+
+/// One `PotionIngredient`: an item holder set plus an optional
+/// `minecraft:potion_contents` predicate.
+pub struct BrewingIngredient {
+    pub item_ids: Vec<u32>,
+    pub has_potion_pred: bool,
+    /// Empty with `has_potion_pred` = "any potion".
+    pub potion_ids: Vec<u8>,
+}
+
+/// One `recipe/brewing/*.json` row.
+pub struct BrewingRecipe {
+    pub id: str,
+    pub input: BrewingIngredient,
+    pub reagent: BrewingIngredient,
+    pub output_item_id: u32,
+    pub output_potion: u8,
+}
+
+pub fn brewing_ingredient_single(item_id: u32) -> BrewingIngredient {
+    BrewingIngredient {
+        item_ids: [item_id],
+        has_potion_pred: false,
+        potion_ids: [],
+    }
+}
+
+pub fn brewing_ingredient_potion(item_id: u32, potion_id: u8) -> BrewingIngredient {
+    BrewingIngredient {
+        item_ids: [item_id],
+        has_potion_pred: true,
+        potion_ids: [potion_id],
+    }
+}
+
+fn vec_contains_u32(ids: [u32], id: u32) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == id {
+            return true
+        }
+    }
+    false
+}
+
+fn vec_contains_u8(ids: [u8], id: u8) -> bool {
+    for i in 0..ids.len() {
+        if ids[i] == id {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `stack`'s effective potion id is one of `ing.potion_ids`
+/// (or the predicate accepts any potion when the set is empty).
+fn brewing_ingredient_matches(ing: BrewingIngredient, stack: ItemStack) -> bool {
+    if is_empty(stack) {
+        return false
+    }
+    if !vec_contains_u32(ing.item_ids.view_of(), stack.item_id) {
+        return false
+    }
+    if !ing.has_potion_pred {
+        return true
+    }
+    // `minecraft:potion_contents` is present when the stack carries a potion
+    // or an explicit component patch entry.
+    if stack.potion_id == 0u8 && !stack.components.contains("minecraft:potion_contents") {
+        return false
+    }
+    if ing.potion_ids.is_empty() {
+        return true
+    }
+    vec_contains_u8(ing.potion_ids.view_of(), brewing_potion_id(stack))
+}
+
+/// Index of the first brewing row whose `input` and `reagent` both test true.
+pub fn brewing_find(book: RecipeBook, source: ItemStack, ingredient: ItemStack) -> Option<u64> {
+    if is_empty(source) || is_empty(ingredient) {
+        return .None
+    }
+    for i in 0..book.brewing.len() {
+        let r = book.brewing[i]
+        if brewing_ingredient_matches(r.input, source) && brewing_ingredient_matches(r.reagent, ingredient) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `BrewingRecipe.matches`: is there a row for `(source, ingredient)`?
+pub fn brewing_has_mix(book: RecipeBook, source: ItemStack, ingredient: ItemStack) -> bool {
+    brewing_find(book, source, ingredient).is_some()
+}
+
+/// `BrewingRecipe.assemble` (`PotionContents.createItemStack`): a stack of the
+/// row's output item carrying the output potion. Returns the source unchanged
+/// when no row matches (`doBrew`).
+pub fn brewing_mix(book: RecipeBook, source: ItemStack, ingredient: ItemStack) -> ItemStack {
+    let idx_opt = brewing_find(book, source, ingredient)
+    if idx_opt is .Some(idx) {
+        let r = book.brewing[idx]
+        let out = ItemStack.new(r.output_item_id, 1u8, 1u8)
+        out.potion_id = r.output_potion
+        return out
+    }
+    clone_stack(source)
+}
+
+/// `PotionIngredient.isPotionInput`: the `BREWING_INPUTS` item set, or the
+/// `#minecraft:brewing_potion_inputs` tag.
+pub fn brewing_is_potion_input(book: RecipeBook, stack: ItemStack) -> bool {
+    if is_empty(stack) {
+        return false
+    }
+    vec_contains_u32(book.brewing_input_ids.view_of(), stack.item_id)
+}
+
+/// Returns `true` when `item_id` appears as a reagent in any loaded brewing recipe.
+pub fn brewing_is_reagent(book: RecipeBook, item_id: u32) -> bool {
+    if item_id == 0u32 {
+        return false
+    }
+    for i in 0..book.brewing.len() {
+        let ids = book.brewing[i].reagent.item_ids
+        for j in 0..ids.len() {
+            if ids[j] == item_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `ingredient` is a valid brewing reagent and at least one
+/// non-empty bottle slot has a matching brewing recipe.
+pub fn brewing_can_brew(book: RecipeBook, bottles: [ItemStack], ingredient: ItemStack) -> bool {
+    if is_empty(ingredient) || !brewing_is_reagent(book, ingredient.item_id) {
+        return false
+    }
+    for i in 0..bottles.len() {
+        if !is_empty(bottles[i]) && brewing_has_mix(book, bottles[i], ingredient) {
+            return true
+        }
+    }
+    false
+}
+
+/// Vanilla 26.4.1 brewing length: `ceil(400.0f32 / speed)` with non-positive
+/// speed falling back to `1.0f32`, clamped to at least 1 tick.
+pub fn brewing_duration_for_speed(speed_multiplier: f32) -> u32 {
+    let sp = if speed_multiplier > 0.0f32 { speed_multiplier } else { 1.0f32 }
+    let ticks = std.f32.ceil(400.0f32 / sp).to_i32()
+    if ticks < 1 { 1u32 } else { ticks.to_u32() }
+}
+
+/// `(uses, speed_multiplier)` for a brewing fuel stack, or `.None` if `stack`
+/// is not accepted in the fuel slot. Blaze powder defaults to `(20, 1.0)`; an
+/// explicit `minecraft:brewing_fuel` component overrides either field.
+pub fn brewing_fuel_params(stack: ItemStack, blaze_powder_id: u32) -> Option<(u8, f32)> {
+    if is_empty(stack) {
+        return .None
+    }
+    let has_comp = stack.components.contains("minecraft:brewing_fuel")
+    if stack.item_id != blaze_powder_id && !has_comp {
+        return .None
+    }
+    let uses_out: u8 = 20u8
+    let speed_out: f32 = 1.0f32
+    if stack.components.get_compound("minecraft:brewing_fuel") is .Some(fuel) {
+        if fuel.get_view("uses") is .Some(utag) {
+            if utag.as_f64() is .Some(uval) {
+                if uval <= 0.0 {
+                    uses_out = 0u8
+                } else if uval >= 255.0 {
+                    uses_out = 255u8
+                } else {
+                    uses_out = uval.to_u8()
+                }
+            }
+        }
+        if fuel.get_view("speed_multiplier") is .Some(stag) {
+            if stag.as_f64() is .Some(sval) {
+                speed_out = sval.to_f32()
+            }
+        }
+    }
+    .Some((uses_out, speed_out))
+}
+
+/// Single-source `Slot.mayPlace` for brewing stand slots (`0..=2` bottles,
+/// `3` reagent, `4` fuel). `allow_empty` controls empty-cursor placement.
+pub fn brewing_can_place_in_slot(
+    book: RecipeBook,
+    slot: u64,
+    stack: ItemStack,
+    blaze_powder_id: u32,
+    allow_empty: bool,
+) -> bool {
+    if is_empty(stack) {
+        return allow_empty
+    }
+    if slot <= 2u64 {
+        brewing_is_potion_input(book, stack)
+    } else if slot == 3u64 {
+        brewing_is_reagent(book, stack.item_id)
+    } else if slot == 4u64 {
+        (stack.item_id == blaze_powder_id && blaze_powder_id != 0u32)
+            || stack.components.contains("minecraft:brewing_fuel")
+    } else {
+        true
+    }
+}
+
+/// Converts `BrewingSession`'s elapsed `brew_time` into vanilla's count-down
+/// `BrewTime` wire/NBT value (`0` when idle).
+pub fn brewing_remaining_ticks(s: BrewingSession) -> u32 {
+    if s.brew_time > 0u32 && s.brew_total >= s.brew_time {
+        s.brew_total - s.brew_time + 1u32
+    } else {
+        0u32
+    }
+}
+
+/// Populates `book.crafting_remainders` with Vanilla's `Item.getCraftingRemainder`
+/// entries (buckets -> bucket, dragon_breath/honey_bottle -> glass_bottle).
+pub fn brewing_register_remainders(mut book: RecipeBook, items: xb_data.ItemRegistry) {
+    let rem_defs: Vec<(str, str)> = []
+    rem_defs.push(("minecraft:water_bucket", "minecraft:bucket"))
+    rem_defs.push(("minecraft:lava_bucket", "minecraft:bucket"))
+    rem_defs.push(("minecraft:milk_bucket", "minecraft:bucket"))
+    rem_defs.push(("minecraft:dragon_breath", "minecraft:glass_bottle"))
+    rem_defs.push(("minecraft:honey_bottle", "minecraft:glass_bottle"))
+    for ri in 0..rem_defs.len() {
+        let src = rem_defs[ri].0
+        let dst = rem_defs[ri].1
+        if items.id_by_name(src) is .Some(sid) {
+            if items.id_by_name(dst) is .Some(did) {
+                let maxs = resolve_item_max_stack(items, did)
+                book.crafting_remainders.insert(sid, ItemStack.new(did, 1u8, maxs))
+            }
+        }
+    }
+}
+
+/// Advances a `BrewingSession` by one Vanilla 26.4.1 `BrewingStandBlockEntity.serverTick`.
+/// Returns `true` when a brew completes. Preserves exact tick order, fuel
+/// refill/consumption, completion-before-ingredient-change check, and remainders.
+/// Zero heap allocations on idle ticks.
+pub fn brewing_step_stand(mut s: BrewingSession, book: RecipeBook) -> bool {
+    if s.fuel_charges == 0u8 && !is_empty(s.blaze_powder) {
+        if brewing_fuel_params(s.blaze_powder, s.blaze_powder_id) is .Some((uses, speed)) {
+            let fuel_item = s.blaze_powder.item_id
+            s.blaze_powder.count -= 1u8
+            if s.blaze_powder.count == 0u8 {
+                clear_stack(mut s.blaze_powder)
+            }
+            s.fuel_charges = uses
+            s.fuel_total = uses
+            s.speed_multiplier = speed
+            if lookup_crafting_remainder(book, fuel_item) is .Some(rem) {
+                if is_empty(s.blaze_powder) {
+                    s.blaze_powder = move rem
+                } else {
+                    s.pending_drop = move rem
+                }
+            }
+        }
+    }
+
+    if s.brew_time > 0u32 {
+        let brewable = brewing_can_brew(book, s.bottles.view_of(), s.ingredient)
+        let is_done = s.brew_time >= s.brew_total
+        if is_done && brewable {
+            s.brew_time = 0u32
+            let reagent_id = s.ingredient.item_id
+            for i in 0..s.bottles.len() {
+                if !is_empty(s.bottles[i]) {
+                    let mixed = brewing_mix(book, s.bottles[i], s.ingredient)
+                    s.bottles[i] = move mixed
+                }
+            }
+            s.ingredient.count -= 1u8
+            if s.ingredient.count == 0u8 {
+                clear_stack(mut s.ingredient)
+                if lookup_crafting_remainder(book, reagent_id) is .Some(rem) {
+                    s.ingredient = move rem
+                }
+            } else if lookup_crafting_remainder(book, reagent_id) is .Some(rem) {
+                s.pending_drop = move rem
+            }
+            return true
+        }
+        if !brewable || s.ingredient.item_id != s.ingredient_id {
+            s.brew_time = 0u32
+            return false
+        }
+        s.brew_time += 1u32
+        return false
+    }
+
+    if brewing_can_brew(book, s.bottles.view_of(), s.ingredient) && s.fuel_charges > 0u8 {
+        s.fuel_charges -= 1u8
+        s.brew_total = brewing_duration_for_speed(s.speed_multiplier)
+        s.brew_time = 1u32
+        s.ingredient_id = s.ingredient.item_id
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// brewing.json loader
+// ---------------------------------------------------------------------------
+
+priv fn brewing_resolve_potion_name(
+    raw: str,
+    tags: Option<view xb_data.TagRegistry>,
+    mut out: Vec<u8>,
+) {
+    if raw.starts_with("#") {
+        let tag_name = raw[1..raw.len()]
+        if tags is .Some(treg) {
+            if treg.tag_ids("minecraft:potion", tag_name) is .Some(ids) {
+                for i in 0..ids.len() {
+                    let sym = potion_symbolic_from_protocol(ids[i])
+                    if sym != 0u8 && !vec_contains_u8(out.view_of(), sym) {
+                        out.push(sym)
+                    }
+                }
+            }
+        }
+        return
+    }
+    let sym = potion_id_of(raw)
+    if sym != 0u8 && !vec_contains_u8(out.view_of(), sym) {
+        out.push(sym)
+    }
+}
+
+priv fn parse_potion_set(
+    mut p: std.json.Pull,
+    tags: Option<view xb_data.TagRegistry>,
+    mut out: Vec<u8>,
+) fails { std.json.Bad } {
+    let k = p.peek_kind()?
+    if k is .Str {
+        let s = p.read_str()?
+        brewing_resolve_potion_name(s, tags, mut out)
+    } else if k is .Array {
+        p.enter_array()?
+        loop {
+            let ek = p.next_elem_kind()?
+            if ek.is_none() { break }
+            if ek is .Some(std.json.Kind.Str) {
+                let s = p.read_str()?
+                brewing_resolve_potion_name(s, tags, mut out)
+            } else {
+                p.skip_value()?
+            }
+        }
+    } else {
+        p.skip_value()?
+    }
+}
+
+/// Parses a `PotionIngredient` JSON object:
+/// `{ "item": ..., "potion_contents": { "potions": ... } }`.
+priv fn parse_brewing_ingredient(
+    mut p: std.json.Pull,
+    items: xb_data.ItemRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+) -> BrewingIngredient fails { std.json.Bad } {
+    let item_ids: Vec<u32> = []
+    let has_potion_pred = false
+    let potion_ids: Vec<u8> = []
+    if p.peek_kind()? is .Object {
+        p.enter_object()?
+    } else {
+        let choice = parse_ingredient_choice(mut p, items, tags)?
+        return BrewingIngredient { item_ids: choice.item_ids, has_potion_pred, potion_ids }
+    }
+    loop {
+        let ko = p.next_field_key()?
+        let .Some(key) = ko else { break }
+        if xb_data.key_eq(key, "item") {
+            let choice = parse_ingredient_choice(mut p, items, tags)?
+            for i in 0..choice.item_ids.len() {
+                item_ids.push(choice.item_ids[i])
+            }
+        } else if xb_data.key_eq(key, "potion_contents") {
+            has_potion_pred = true
+            if p.peek_kind()? is .Object {
+                p.enter_object()?
+                loop {
+                    let pko = p.next_field_key()?
+                    let .Some(pkey) = pko else { break }
+                    if xb_data.key_eq(pkey, "potions") {
+                        parse_potion_set(mut p, tags, mut potion_ids)?
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    BrewingIngredient { item_ids, has_potion_pred, potion_ids }
+}
+
+priv fn parse_brewing_row(
+    mut p: std.json.Pull,
+    items: xb_data.ItemRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+) -> Option<BrewingRecipe> fails { std.json.Bad } {
+    if p.peek_kind()? is .Object {
+        p.enter_object()?
+    } else {
+        p.skip_value()?
+        return .None
+    }
+    let id = ""
+    let input: BrewingIngredient = BrewingIngredient { item_ids: [], has_potion_pred: false, potion_ids: [] }
+    let reagent: BrewingIngredient = BrewingIngredient { item_ids: [], has_potion_pred: false, potion_ids: [] }
+    let output_item_id: u32 = 0u32
+    let output_potion: u8 = 0u8
+    let have_input = false
+    let have_reagent = false
+    loop {
+        let ko = p.next_field_key()?
+        let .Some(key) = ko else { break }
+        if xb_data.key_eq(key, "_id") {
+            id = p.read_str()?
+        } else if xb_data.key_eq(key, "input") {
+            input = parse_brewing_ingredient(mut p, items, tags)?
+            have_input = true
+        } else if xb_data.key_eq(key, "reagent") {
+            reagent = parse_brewing_ingredient(mut p, items, tags)?
+            have_reagent = true
+        } else if xb_data.key_eq(key, "output") {
+            if p.peek_kind()? is .Object {
+                p.enter_object()?
+                loop {
+                    let oko = p.next_field_key()?
+                    let .Some(okey) = oko else { break }
+                    if xb_data.key_eq(okey, "id") {
+                        let oid = p.read_str()?
+                        if items.id_by_name(oid) is .Some(v) {
+                            output_item_id = v
+                        }
+                    } else if xb_data.key_eq(okey, "components") {
+                        if p.peek_kind()? is .Object {
+                            p.enter_object()?
+                            loop {
+                                let cko = p.next_field_key()?
+                                let .Some(ckey) = cko else { break }
+                                if xb_data.key_eq(ckey, "minecraft:potion_contents") {
+                                    if p.peek_kind()? is .Object {
+                                        p.enter_object()?
+                                        loop {
+                                            let pko = p.next_field_key()?
+                                            let .Some(pkey) = pko else { break }
+                                            if xb_data.key_eq(pkey, "potion") {
+                                                let pname = p.read_str()?
+                                                output_potion = potion_id_of(pname)
+                                            } else {
+                                                p.skip_value()?
+                                            }
+                                        }
+                                    } else {
+                                        p.skip_value()?
+                                    }
+                                } else {
+                                    p.skip_value()?
+                                }
+                            }
+                        } else {
+                            p.skip_value()?
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !have_input || !have_reagent || output_item_id == 0u32 || output_potion == 0u8 {
+        return .None
+    }
+    .Some(BrewingRecipe { id, input, reagent, output_item_id, output_potion })
+}
+
+/// Parses `menu/brewing.json` into `book.brewing`, then builds the
+/// `brewing_input_ids` set from the recipes plus `#minecraft:brewing_potion_inputs`.
+pub fn parse_brewing_json(
+    bytes: [u8],
+    items: xb_data.ItemRegistry,
+    tags: Option<view xb_data.TagRegistry>,
+    mut book: RecipeBook,
+) fails { std.json.Bad } {
+    let p = std.json.Pull.new(bytes)
+    p.enter_array()?
+    loop {
+        let ek = p.next_elem_kind()?
+        if ek.is_none() { break }
+        if parse_brewing_row(mut p, items, tags)? is .Some(rec) {
+            book.brewing.push(move rec)
+        }
+    }
+    let inputs: Vec<u32> = []
+    for i in 0..book.brewing.len() {
+        let ids = book.brewing[i].input.item_ids
+        for j in 0..ids.len() {
+            if !vec_contains_u32(inputs.view_of(), ids[j]) {
+                inputs.push(ids[j])
+            }
+        }
+    }
+    if tags is .Some(treg) {
+        if treg.tag_ids("minecraft:item", "minecraft:brewing_potion_inputs") is .Some(tids) {
+            for i in 0..tids.len() {
+                if !vec_contains_u32(inputs.view_of(), tids[i]) {
+                    inputs.push(tids[i])
+                }
+            }
+        }
+    }
+    book.brewing_input_ids = move inputs
+}
+
+/// Fallback row builder for the clean-room PvP book.
+pub fn brewing_fallback_row(
+    input_item: u32,
+    input_potion: u8,
+    reagent_item: u32,
+    output_item: u32,
+    output_potion: u8,
+) -> BrewingRecipe {
+    BrewingRecipe {
+        id: "fallback:brewing",
+        input: brewing_ingredient_potion(input_item, input_potion),
+        reagent: brewing_ingredient_single(reagent_item),
+        output_item_id: output_item,
+        output_potion,
+    }
+}

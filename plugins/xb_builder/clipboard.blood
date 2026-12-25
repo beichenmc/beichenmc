@@ -1,0 +1,476 @@
+/// Per-player clipboard (`//copy`, `//cut`, `//paste`, `//rotate`, `//flip`),
+/// brush bindings (`//brush`), global mask (`//mask`), and `//cancel`.
+namespace xb_builder
+
+pub struct Clipboard {
+    pub ox: i32,
+    pub oy: i32,
+    pub oz: i32,
+    pub dx: i32,
+    pub dy: i32,
+    pub dz: i32,
+    pub blocks: Vec<u32>,
+}
+
+priv fn clip_index(x: i32, y: i32, z: i32, dx: i32, dz: i32) -> u64 {
+    ((y.to_i64() * dz.to_i64() + z.to_i64()) * dx.to_i64() + x.to_i64()).to_u64()
+}
+
+priv fn serialize_clipboard(c: Clipboard) -> str {
+    let buf = std.bytes.Bytes.with_capacity(32u64 + c.blocks.len() * 3u64)
+    buf.push_i64(c.ox.to_i64())
+    buf.push_byte(44u8)
+    buf.push_i64(c.oy.to_i64())
+    buf.push_byte(44u8)
+    buf.push_i64(c.oz.to_i64())
+    buf.push_byte(124u8)
+    buf.push_i64(c.dx.to_i64())
+    buf.push_byte(44u8)
+    buf.push_i64(c.dy.to_i64())
+    buf.push_byte(44u8)
+    buf.push_i64(c.dz.to_i64())
+    buf.push_byte(124u8)
+    for i in 0u64..c.blocks.len() {
+        if i > 0u64 {
+            buf.push_byte(44u8)
+        }
+        buf.push_u64(c.blocks[i].to_u64())
+    }
+    buf.into_str_lossy()
+}
+
+pub fn load_clipboard(ctx: xb_api.HotPluginContext, lower: str) -> Option<Clipboard> {
+    let raw = match ctx.kv.get_cloned("clip:$lower") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let sections = raw.split("|")
+    if sections.len() != 3u64 {
+        return .None
+    }
+    let origin = parse_pos_triplet(sections[0])?
+    let dims = parse_pos_triplet(sections[1])?
+    let vol = checked_volume_i64(dims.x.to_i64(), dims.y.to_i64(), dims.z.to_i64(), MAX_EDIT_VOLUME)?
+    let block_parts = sections[2].split(",")
+    if block_parts.len() != vol.to_u64() {
+        return .None
+    }
+    let blocks: Vec<u32> = Vec.with_capacity(vol.to_u64())
+    for i in 0u64..block_parts.len() {
+        let parsed: Option<u64> = try { .Some(std.num.parse_u64(block_parts[i])?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        match parsed {
+            .Some(v) if v <= std.u32.MAX.to_u64() => blocks.push(v.to_u32()),
+            _ => return .None,
+        }
+    }
+    .Some(Clipboard {
+        ox: origin.x,
+        oy: origin.y,
+        oz: origin.z,
+        dx: dims.x,
+        dy: dims.y,
+        dz: dims.z,
+        blocks,
+    })
+}
+
+pub fn save_clipboard(mut ctx: xb_api.HotPluginContext, lower: str, c: Clipboard) {
+    ctx.kv.insert(clip_kv_key(lower), serialize_clipboard(c))
+}
+
+priv fn rotate_90_cw(c: Clipboard) -> Clipboard {
+    let ndx = c.dz
+    let ndy = c.dy
+    let ndz = c.dx
+    let nox = -(c.oz + c.dz - 1)
+    let noy = c.oy
+    let noz = c.ox
+    let out: Vec<u32> = Vec.with_capacity(c.blocks.len())
+    for _ in 0u64..c.blocks.len() {
+        out.push(BLOCK_AIR)
+    }
+    let y = 0
+    while y < c.dy {
+        let z = 0
+        while z < c.dz {
+            let x = 0
+            while x < c.dx {
+                let src = c.blocks[clip_index(x, y, z, c.dx, c.dz)]
+                let nx = c.dz - 1 - z
+                let nz = x
+                out[clip_index(nx, y, nz, ndx, ndz)] = src
+                x += 1
+            }
+            z += 1
+        }
+        y += 1
+    }
+    Clipboard {
+        ox: nox,
+        oy: noy,
+        oz: noz,
+        dx: ndx,
+        dy: ndy,
+        dz: ndz,
+        blocks: out,
+    }
+}
+
+priv fn flip_axis(c: Clipboard, axis: str) -> Option<Clipboard> {
+    let nox = c.ox
+    let noy = c.oy
+    let noz = c.oz
+    let fx = false
+    let fy = false
+    let fz = false
+    match axis {
+        "x" => { fx = true; nox = -(c.ox + c.dx - 1) },
+        "y" => { fy = true; noy = -(c.oy + c.dy - 1) },
+        "z" => { fz = true; noz = -(c.oz + c.dz - 1) },
+        _ => return .None,
+    }
+    let out: Vec<u32> = Vec.with_capacity(c.blocks.len())
+    for _ in 0u64..c.blocks.len() {
+        out.push(BLOCK_AIR)
+    }
+    let y = 0
+    while y < c.dy {
+        let ny = if fy { c.dy - 1 - y } else { y }
+        let z = 0
+        while z < c.dz {
+            let nz = if fz { c.dz - 1 - z } else { z }
+            let x = 0
+            while x < c.dx {
+                let nx = if fx { c.dx - 1 - x } else { x }
+                let src = c.blocks[clip_index(x, y, z, c.dx, c.dz)]
+                out[clip_index(nx, ny, nz, c.dx, c.dz)] = src
+                x += 1
+            }
+            z += 1
+        }
+        y += 1
+    }
+    .Some(Clipboard {
+        ox: nox,
+        oy: noy,
+        oz: noz,
+        dx: c.dx,
+        dy: c.dy,
+        dz: c.dz,
+        blocks: out,
+    })
+}
+
+priv fn copy_selection(mut ctx: xb_api.HotPluginContext, lower: str, cut: bool) {
+    let b = match require_bounded_selection(mut ctx, lower) {
+        .Some(bounds) => bounds,
+        .None => return,
+    }
+    let origin = actor_block_pos(ctx)
+    let dx = b.dim_x().to_i32()
+    let dy = b.dim_y().to_i32()
+    let dz = b.dim_z().to_i32()
+    let vol = b.volume_checked() ?? 0i64
+    let blocks: Vec<u32> = Vec.with_capacity(vol.to_u64())
+    let batch = EditBatch.new()
+    let y = b.min_y
+    while y <= b.max_y {
+        let z = b.min_z
+        while z <= b.max_z {
+            let x = b.min_x
+            while x <= b.max_x {
+                let st = get_known_block(ctx, x, y, z)
+                blocks.push(st)
+                if cut && st != BLOCK_AIR {
+                    batch.diffs.push(BlockDiff { x, y, z, prev: st, next: BLOCK_AIR })
+                }
+                if x == b.max_x { break }
+                x += 1
+            }
+            if z == b.max_z { break }
+            z += 1
+        }
+        if y == b.max_y { break }
+        y += 1
+    }
+    let clip = Clipboard {
+        ox: b.min_x - origin.x,
+        oy: b.min_y - origin.y,
+        oz: b.min_z - origin.z,
+        dx,
+        dy,
+        dz,
+        blocks,
+    }
+    save_clipboard(mut ctx, lower, clip)
+    if cut {
+        let changed = commit_batch(mut ctx, lower, batch)
+        reply(mut ctx, "[Builder] Cut $vol blocks into clipboard ($changed cleared).")
+    } else {
+        reply(mut ctx, "[Builder] Copied $vol blocks (${dx}x${dy}x${dz}) into clipboard.")
+    }
+}
+
+priv fn cmd_paste(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    let skip_air = false
+    for i in 0u64..args.len() {
+        if to_lower_ascii(args[i]) == "-a" {
+            skip_air = true
+        }
+    }
+    let clip = match load_clipboard(ctx, lower) {
+        .Some(c) => c,
+        .None => {
+            reply(mut ctx, "[Builder] Clipboard is empty. Run //copy first.")
+            return
+        },
+    }
+    let origin = actor_block_pos(ctx)
+    let gmask = load_global_mask(ctx, lower)
+    let batch = EditBatch.new()
+    let y = 0
+    while y < clip.dy {
+        let z = 0
+        while z < clip.dz {
+            let x = 0
+            while x < clip.dx {
+                let st = clip.blocks[clip_index(x, y, z, clip.dx, clip.dz)]
+                if !skip_air || st != BLOCK_AIR {
+                    let wx = origin.x + clip.ox + x
+                    let wy = origin.y + clip.oy + y
+                    let wz = origin.z + clip.oz + z
+                    let prev = get_known_block(ctx, wx, wy, wz)
+                    if mask_allows(gmask, prev) && prev != st {
+                        batch.diffs.push(BlockDiff { x: wx, y: wy, z: wz, prev, next: st })
+                    }
+                }
+                x += 1
+            }
+            z += 1
+        }
+        y += 1
+    }
+    let changed = commit_batch(mut ctx, lower, batch)
+    reply(mut ctx, "[Builder] Pasted $changed blocks.")
+}
+
+priv fn cmd_rotate(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //rotate <90|180|270>")
+        return
+    }
+    let steps = match args[0].trim() {
+        "90" => 1u64,
+        "180" => 2u64,
+        "270" => 3u64,
+        _ => {
+            reply(mut ctx, "[Builder] Rotation angle must be 90, 180, or 270.")
+            return
+        },
+    }
+    let clip = match load_clipboard(ctx, lower) {
+        .Some(c) => c,
+        .None => {
+            reply(mut ctx, "[Builder] Clipboard is empty.")
+            return
+        },
+    }
+    for _ in 0u64..steps {
+        clip = rotate_90_cw(clip)
+    }
+    save_clipboard(mut ctx, lower, clip)
+    reply(mut ctx, "[Builder] Rotated clipboard by ${args[0]} degrees (${clip.dx}x${clip.dy}x${clip.dz}).")
+}
+
+priv fn cmd_flip(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    let axis = if args.is_empty() { "x" } else { to_lower_ascii(args[0].trim()) }
+    let clip = match load_clipboard(ctx, lower) {
+        .Some(c) => c,
+        .None => {
+            reply(mut ctx, "[Builder] Clipboard is empty.")
+            return
+        },
+    }
+    let flipped = match flip_axis(clip, axis) {
+        .Some(c) => c,
+        .None => {
+            reply(mut ctx, "[Builder] Flip axis must be x, y, or z.")
+            return
+        },
+    }
+    save_clipboard(mut ctx, lower, flipped)
+    reply(mut ctx, "[Builder] Flipped clipboard along $axis.")
+}
+
+priv fn cmd_brush(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    if args.is_empty() {
+        reply(mut ctx, "[Builder] Usage: //brush sphere|cyl <pattern> <radius> [height] | none")
+        return
+    }
+    let kind = to_lower_ascii(args[0].trim())
+    if kind == "none" {
+        let _ = ctx.kv.remove("brush:$lower")
+        reply(mut ctx, "[Builder] Cleared active brush.")
+        return
+    }
+    if kind != "sphere" && kind != "cyl" {
+        reply(mut ctx, "[Builder] Brush type must be sphere, cyl, or none.")
+        return
+    }
+    if args.len() < 3u64 {
+        reply(mut ctx, "[Builder] Usage: //brush $kind <pattern> <radius> [height]")
+        return
+    }
+    if parse_pattern(args[1]) is .None {
+        reply(mut ctx, "[Builder] Invalid pattern: ${args[1]}")
+        return
+    }
+    let radius = match parse_i32_checked(args[2]) {
+        .Some(r) if r >= 0 && r <= MAX_RADIUS => r,
+        _ => {
+            reply(mut ctx, "[Builder] Brush radius must be 0..$MAX_RADIUS.")
+            return
+        },
+    }
+    if kind == "sphere" {
+        ctx.kv.insert(brush_kv_key(lower), xb_api.own_str("sphere:$radius:${args[1]}"))
+        reply(mut ctx, "[Builder] Bound sphere brush (${args[1]}, r=$radius).")
+    } else {
+        let height = if args.len() >= 4u64 {
+            match parse_i32_checked(args[3]) {
+                .Some(h) if h > 0 && h <= MAX_RADIUS * 2 => h,
+                _ => {
+                    reply(mut ctx, "[Builder] Brush height must be 1..${MAX_RADIUS * 2}.")
+                    return
+                },
+            }
+        } else {
+            1
+        }
+        ctx.kv.insert(brush_kv_key(lower), xb_api.own_str("cyl:$radius:$height:${args[1]}"))
+        reply(mut ctx, "[Builder] Bound cyl brush (${args[1]}, r=$radius, h=$height).")
+    }
+}
+
+priv fn cmd_mask(mut ctx: xb_api.HotPluginContext, lower: str, args: [str]) {
+    if args.is_empty() {
+        match ctx.kv.get_view("mask:$lower") {
+            .Some(m) => reply(mut ctx, "[Builder] Active mask: $m"),
+            .None => reply(mut ctx, "[Builder] No active mask."),
+        }
+        return
+    }
+    let spec = args[0].trim()
+    if to_lower_ascii(spec) == "none" {
+        let _ = ctx.kv.remove("mask:$lower")
+        reply(mut ctx, "[Builder] Cleared active mask.")
+        return
+    }
+    if parse_mask(spec) is .None {
+        reply(mut ctx, "[Builder] Invalid mask: $spec")
+        return
+    }
+    ctx.kv.insert(mask_kv_key(lower), xb_api.own_str(spec))
+    reply(mut ctx, "[Builder] Set active mask: $spec")
+}
+
+/// Fires the player's bound brush at `(ctx.block_x, ctx.block_y, ctx.block_z)`.
+pub fn handle_brush_interact(mut ctx: xb_api.HotPluginContext, lower: str) -> bool {
+    let spec = match ctx.kv.get_cloned("brush:$lower") {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let parts = spec.split(":")
+    if parts.len() < 3u64 {
+        return false
+    }
+    let center = xb_math.BlockPos.new(ctx.block_x, ctx.block_y, ctx.block_z)
+    if parts[0] == "sphere" {
+        let r = parse_i32_checked(parts[1]) ?? -1
+        let pat_str = spec[7u64 + parts[1].len() + 1u64..spec.len()]
+        let pat = match parse_pattern(pat_str) {
+            .Some(p) => p,
+            .None => return false,
+        }
+        match apply_sphere(mut ctx, lower, center, pat, r, false) {
+            .Some(changed) => {
+                reply(mut ctx, "[Builder] Brush applied ($changed blocks).")
+                return true
+            },
+            .None => {
+                reply(mut ctx, "[Builder] Brush exceeds volume limit.")
+                return true
+            },
+        }
+    }
+    if parts[0] == "cyl" && parts.len() >= 4u64 {
+        let r = parse_i32_checked(parts[1]) ?? -1
+        let h = parse_i32_checked(parts[2]) ?? 1
+        let pat_str = spec[4u64 + parts[1].len() + 1u64 + parts[2].len() + 1u64..spec.len()]
+        let pat = match parse_pattern(pat_str) {
+            .Some(p) => p,
+            .None => return false,
+        }
+        match apply_cyl(mut ctx, lower, center, pat, r, h, false) {
+            .Some(changed) => {
+                reply(mut ctx, "[Builder] Brush applied ($changed blocks).")
+                return true
+            },
+            .None => {
+                reply(mut ctx, "[Builder] Brush exceeds volume limit.")
+                return true
+            },
+        }
+    }
+    false
+}
+
+/// Dispatches clipboard, brush, mask, and cancel commands.
+pub fn dispatch_clipboard_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    lower: str,
+    cmd: str,
+    args: [str],
+) -> bool {
+    if cmd == "copy" {
+        copy_selection(mut ctx, lower, false)
+        return true
+    }
+    if cmd == "cut" {
+        copy_selection(mut ctx, lower, true)
+        return true
+    }
+    if cmd == "paste" {
+        cmd_paste(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "rotate" {
+        cmd_rotate(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "flip" {
+        cmd_flip(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "brush" {
+        cmd_brush(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "mask" {
+        cmd_mask(mut ctx, lower, args)
+        return true
+    }
+    if cmd == "cancel" {
+        let had_brush = ctx.kv.remove("brush:$lower").is_some()
+        if had_brush {
+            reply(mut ctx, "[Builder] Cancelled active brush.")
+        } else {
+            reply(mut ctx, "[Builder] Nothing active to cancel.")
+        }
+        return true
+    }
+    false
+}

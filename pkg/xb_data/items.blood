@@ -1,0 +1,129 @@
+/// Loader for `vanilla-data/data/items.json`.
+namespace xb_data
+
+pub struct ItemRecord {
+    pub id: u32,
+    pub name: str,
+    pub max_stack_size: u8,
+    pub block_id: Option<u32>,
+    pub components: str,
+}
+
+pub struct ItemRegistry {
+    pub items: Vec<ItemRecord>,
+    pub by_name: Map<str, u32>,
+}
+
+pub fn ItemRegistry.load(root: str) -> ItemRegistry needs { std.sys.Fs } fails { DataError } {
+    let path = join_path(join_path(root, "data"), "items.json")
+    let bytes = read_file_bytes(path)?
+    ItemRegistry.parse(bytes.view_of(), path)?
+}
+
+pub fn ItemRegistry.parse(bytes: [u8], path: str) -> ItemRegistry fails { DataError } {
+    let p = std.json.Pull.new(bytes)
+    try { p.enter_object()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "expected top-level object" } }
+
+    let items: Vec<ItemRecord> = Vec.with_capacity(2048)
+    let by_name: Map<str, u32> = Map.new()
+    let saw_items = false
+
+    loop {
+        let key_opt = try { p.next_field_key()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid items.json key" } }
+        let .Some(key) = key_opt else { break }
+        if key_eq(key, "items") {
+            saw_items = true
+            try { p.enter_array()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "items must be an array" } }
+            loop {
+                let kind_opt = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid item array element" } }
+                if kind_opt.is_none() {
+                    break
+                }
+                let rec = parse_item_record(mut p, path)?
+                if rec.id.to_u64() != items.len() {
+                    fail .InvalidSchema { path: path.clone(), message: "item ids must be dense and contiguous" }
+                }
+                by_name.insert(rec.name.clone(), rec.id)
+                items.push(move rec)
+            }
+        } else {
+            try { p.skip_value()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid items.json value" } }
+        }
+    }
+
+    if !saw_items {
+        fail .MissingField { path: path.clone(), field: "items" }
+    }
+    ItemRegistry { items, by_name }
+}
+
+priv fn parse_item_record(mut p: std.json.Pull, path: str) -> ItemRecord fails { DataError } {
+    try { p.enter_object()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "item entry must be object" } }
+    let id: Option<u32> = .None
+    let name: Option<str> = .None
+    let max_stack_size: u8 = 64u8
+    let block_id: Option<u32> = .None
+    let components = ""
+
+    loop {
+        let key_opt = try { p.next_field_key()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid item key" } }
+        let .Some(key) = key_opt else { break }
+        if key_eq(key, "id") {
+            let v = try { p.read_u64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid item id" } }
+            id = .Some(expect_u32(v, path, "id")?)
+        } else if key_eq(key, "name") {
+            let v = try { p.read_str()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid item name" } }
+            name = .Some(v)
+        } else if key_eq(key, "max_stack_size") {
+            let v = try { p.read_u64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid max_stack_size" } }
+            max_stack_size = expect_u8(v, path, "max_stack_size")?
+        } else if key_eq(key, "block_id") {
+            let k = try { p.peek_kind()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid block_id" } }
+            if k is .Null {
+                try { p.read_null()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid block_id null" } }
+                block_id = .None
+            } else {
+                let v = try { p.read_u64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid block_id" } }
+                block_id = .Some(expect_u32(v, path, "block_id")?)
+            }
+        } else if key_eq(key, "components") {
+            let k = try { p.peek_kind()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid components" } }
+            if k is .Null {
+                try { p.read_null()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid components null" } }
+                components = ""
+            } else {
+                let v = try { p.read_str()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid components" } }
+                components = v
+            }
+        } else {
+            try { p.skip_value()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid item field value" } }
+        }
+    }
+
+    let .Some(id_val) = id else { fail .MissingField { path: path.clone(), field: "id" } }
+    let .Some(name_val) = name else { fail .MissingField { path: path.clone(), field: "name" } }
+    ItemRecord { id: id_val, name: name_val, max_stack_size, block_id, components }
+}
+
+pub fn ItemRegistry.count(r: ItemRegistry) -> u64 {
+    r.items.len()
+}
+
+pub fn ItemRegistry.by_id(r: ItemRegistry, id: u32) -> Option<view ItemRecord> {
+    r.items.get_view(id.to_u64())
+}
+
+pub fn ItemRegistry.id_by_name(r: ItemRegistry, name: str) -> Option<u32> {
+    if r.by_name.lookup(name) is .Some(v) {
+        return .Some(v)
+    }
+    if name.contains(":") {
+        return .None
+    }
+    r.by_name.lookup("minecraft:$name")
+}
+
+pub fn ItemRegistry.by_name(r: ItemRegistry, name: str) -> Option<view ItemRecord> {
+    let .Some(id) = r.id_by_name(name) else { return .None }
+    r.items.get_view(id.to_u64())
+}

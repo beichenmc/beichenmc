@@ -1,0 +1,1388 @@
+/// Complete Vanilla MC 26.4.1 multi-noise biome builder (all 68 Overworld biomes,
+/// 5 Nether biomes, 5 End biomes), flat R-tree spatial index with warm-start cursor,
+/// `BiomeSource264`, and `BiomeManager264` SHA-256 seed obfuscation + 4x4x4 Voronoi zoom.
+/// Pure package (`caps: []`).
+namespace xb_worldgen_noise
+
+const QUANTIZATION_FACTOR_264: f32 = 10000.0f32
+const CHILDREN_PER_NODE_264: u64 = 19
+
+/// Exact Vanilla `Climate.quantizeCoord(float)`: `(long)(coord * 10000.0F)`.
+@inline(always)
+pub fn quantize_coord_f32(coord: f32) -> i64 {
+    (coord * QUANTIZATION_FACTOR_264).to_i64()
+}
+
+/// Exact Vanilla `Climate.unquantizeCoord(long)`.
+@inline(always)
+pub fn unquantize_coord_f32(coord: i64) -> f32 {
+    coord.to_f32() / QUANTIZATION_FACTOR_264
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sq_i64(x: i64) -> i64 {
+    x * x
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn java_abs_i64(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+/// Quantized climate parameter interval `[min, max)` (MC 26.4 half-open upper bound).
+@derive(Copy, Eq, Hash, Show)
+pub struct Parameter264 {
+    pub min: i64,
+    pub max: i64,
+}
+
+pub fn Parameter264.point(v: f32) -> Parameter264 {
+    Parameter264.span(v, v)
+}
+
+pub fn Parameter264.span(min: f32, max: f32) -> Parameter264 {
+    Parameter264 {
+        min: quantize_coord_f32(min),
+        max: quantize_coord_f32(max),
+    }
+}
+
+pub fn Parameter264.span_params(a: Parameter264, b: Parameter264) -> Parameter264 {
+    Parameter264 { min: a.min, max: b.max }
+}
+
+pub fn Parameter264.union(a: Parameter264, b: Parameter264) -> Parameter264 {
+    let lo = if a.min < b.min { a.min } else { b.min }
+    let hi = if a.max > b.max { a.max } else { b.max }
+    Parameter264 { min: lo, max: hi }
+}
+
+/// MC 26.4 `Parameter.distance(long)` with half-open upper bound `[min, max)`.
+@inline(always)
+@overflow(wrap)
+pub fn Parameter264.distance_to(p: Parameter264, target: i64) -> i64 {
+    let above = target - p.max + 1
+    let below = p.min - target
+    if above > 0 {
+        above
+    } else if below > 0 {
+        below
+    } else {
+        0
+    }
+}
+
+/// 7-parameter climate point `[T, H, C, E, D, W, offset]`.
+@derive(Eq, Hash, Show)
+pub struct ParameterPoint264 {
+    pub temperature: Parameter264,
+    pub humidity: Parameter264,
+    pub continentalness: Parameter264,
+    pub erosion: Parameter264,
+    pub depth: Parameter264,
+    pub weirdness: Parameter264,
+    pub offset: i64,
+}
+
+pub fn ParameterPoint264.parameters(
+    temperature: Parameter264,
+    humidity: Parameter264,
+    continentalness: Parameter264,
+    erosion: Parameter264,
+    depth: Parameter264,
+    weirdness: Parameter264,
+    offset: f32,
+) -> ParameterPoint264 {
+    ParameterPoint264 {
+        temperature,
+        humidity,
+        continentalness,
+        erosion,
+        depth,
+        weirdness,
+        offset: quantize_coord_f32(offset),
+    }
+}
+
+pub fn ParameterPoint264.parameters_f(
+    temperature: f32,
+    humidity: f32,
+    continentalness: f32,
+    erosion: f32,
+    depth: f32,
+    weirdness: f32,
+    offset: f32,
+) -> ParameterPoint264 {
+    ParameterPoint264.parameters(
+        Parameter264.point(temperature),
+        Parameter264.point(humidity),
+        Parameter264.point(continentalness),
+        Parameter264.point(erosion),
+        Parameter264.point(depth),
+        Parameter264.point(weirdness),
+        offset,
+    )
+}
+
+@inline(always)
+pub fn ParameterPoint264.to_space(p: ParameterPoint264) -> [Parameter264; 7] {
+    [
+        p.temperature,
+        p.humidity,
+        p.continentalness,
+        p.erosion,
+        p.depth,
+        p.weirdness,
+        Parameter264 { min: p.offset, max: p.offset },
+    ]
+}
+
+/// Quantized 6D climate sample target.
+@derive(Copy, Eq, Hash, Show)
+pub struct TargetPoint264 {
+    pub temperature: i64,
+    pub humidity: i64,
+    pub continentalness: i64,
+    pub erosion: i64,
+    pub depth: i64,
+    pub weirdness: i64,
+}
+
+pub fn TargetPoint264.target(
+    temperature: f32,
+    humidity: f32,
+    continentalness: f32,
+    erosion: f32,
+    depth: f32,
+    weirdness: f32,
+) -> TargetPoint264 {
+    TargetPoint264 {
+        temperature: quantize_coord_f32(temperature),
+        humidity: quantize_coord_f32(humidity),
+        continentalness: quantize_coord_f32(continentalness),
+        erosion: quantize_coord_f32(erosion),
+        depth: quantize_coord_f32(depth),
+        weirdness: quantize_coord_f32(weirdness),
+    }
+}
+
+@inline(always)
+pub fn TargetPoint264.to_array(t: TargetPoint264) -> [i64; 7] {
+    [
+        t.temperature,
+        t.humidity,
+        t.continentalness,
+        t.erosion,
+        t.depth,
+        t.weirdness,
+        0,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Flat RTree (19 children/node, exact tie-breaking + warm start)
+// ---------------------------------------------------------------------------
+
+struct FlatRTreeNode {
+    space: [Parameter264; 7],
+    children_start: u32,
+    children_end: u32,
+    value_idx: i32,
+}
+
+struct BuildNode {
+    space: [Parameter264; 7],
+    value_idx: i32,
+    children: Vec<u32>,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn node_distance_264(space: [Parameter264; 7], target: [i64; 7]) -> i64 {
+    let d: i64 = 0
+    for i in 0u64..7u64 {
+        d += sq_i64(space[i].distance_to(target[i]))
+    }
+    d
+}
+
+@overflow(wrap)
+priv fn space_cost_264(space: [Parameter264; 7]) -> i64 {
+    let c: i64 = 0
+    for i in 0u64..7u64 {
+        c += java_abs_i64(space[i].max - space[i].min)
+    }
+    c
+}
+
+priv fn merge_spaces_264(pool: [BuildNode], idxs: [u32]) -> [Parameter264; 7] {
+    let out = pool[idxs[0].to_u64()].space
+    for k in 1..idxs.len() {
+        let s = pool[idxs[k].to_u64()].space
+        for d in 0u64..7u64 {
+            out[d] = Parameter264.union(out[d], s[d])
+        }
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn center_264(node: BuildNode, dim: u64, absolute: bool) -> i64 {
+    let p = node.space[dim]
+    let c = (p.min + p.max) / 2
+    if absolute { java_abs_i64(c) } else { c }
+}
+
+@overflow(wrap)
+priv fn total_magnitude_264(node: BuildNode) -> i64 {
+    let total: i64 = 0
+    for d in 0u64..7u64 {
+        let p = node.space[d]
+        total += java_abs_i64((p.min + p.max) / 2)
+    }
+    total
+}
+
+priv fn cmp_node_dim(a: BuildNode, b: BuildNode, start_dim: u64, absolute: bool) -> bool {
+    for d in 0u64..7u64 {
+        let dim = (start_dim + d) % 7
+        let ca = center_264(a, dim, absolute)
+        let cb = center_264(b, dim, absolute)
+        if ca < cb { return true }
+        if ca > cb { return false }
+    }
+    false
+}
+
+/// Stable merge sort of node indices by rotated dimension centers.
+priv fn stable_sort_dim(pool: [BuildNode], move idxs: Vec<u32>, start_dim: u64, absolute: bool) -> Vec<u32> {
+    let n = idxs.len()
+    if n <= 1 {
+        return idxs
+    }
+    let tmp = Vec.with_capacity<u32>(n)
+    for _ in 0..n { tmp.push(0u32) }
+    let width: u64 = 1
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid = left + width
+            if mid > n { mid = n }
+            let right = mid + width
+            if right > n { right = n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                // Keep left element on tie for stability (`a <= b` <=> `!(b < a)`).
+                if !cmp_node_dim(pool[idxs[j].to_u64()], pool[idxs[i].to_u64()], start_dim, absolute) {
+                    tmp[k] = idxs[i]
+                    i += 1
+                } else {
+                    tmp[k] = idxs[j]
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid {
+                tmp[k] = idxs[i]
+                i += 1
+                k += 1
+            }
+            while j < right {
+                tmp[k] = idxs[j]
+                j += 1
+                k += 1
+            }
+            left += width * 2
+        }
+        for p in 0..n {
+            idxs[p] = tmp[p]
+        }
+        width *= 2
+    }
+    idxs
+}
+
+/// Stable merge sort of node indices by total L1 center magnitude.
+priv fn stable_sort_mag(pool: [BuildNode], move idxs: Vec<u32>) -> Vec<u32> {
+    let n = idxs.len()
+    if n <= 1 {
+        return idxs
+    }
+    let tmp = Vec.with_capacity<u32>(n)
+    for _ in 0..n { tmp.push(0u32) }
+    let width: u64 = 1
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid = left + width
+            if mid > n { mid = n }
+            let right = mid + width
+            if right > n { right = n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if total_magnitude_264(pool[idxs[i].to_u64()]) <= total_magnitude_264(pool[idxs[j].to_u64()]) {
+                    tmp[k] = idxs[i]
+                    i += 1
+                } else {
+                    tmp[k] = idxs[j]
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid {
+                tmp[k] = idxs[i]
+                i += 1
+                k += 1
+            }
+            while j < right {
+                tmp[k] = idxs[j]
+                j += 1
+                k += 1
+            }
+            left += width * 2
+        }
+        for p in 0..n {
+            idxs[p] = tmp[p]
+        }
+        width *= 2
+    }
+    idxs
+}
+
+priv fn clone_u32_vec(v: Vec<u32>) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(v.len())
+    for i in 0..v.len() { out.push(v[i]) }
+    out
+}
+
+priv fn bucketize_264(idxs: [u32], children_per_node: u64) -> Vec<Vec<u32>> {
+    let n = idxs.len().to_f64()
+    let c = children_per_node.to_f64()
+    let exp = floor_263_i32(std.f64.ln(n - 0.01) / std.f64.ln(c)).to_f64()
+    let expected = std.f64.pow(c, exp).to_i32().to_u64()
+    if expected == 0 {
+        expected = 1
+    }
+    let buckets: Vec<Vec<u32>> = []
+    let cur: Vec<u32> = []
+    for i in 0..idxs.len() {
+        cur.push(idxs[i])
+        if cur.len() >= expected {
+            buckets.push(move cur)
+            cur = []
+        }
+    }
+    if cur.len() > 0 {
+        buckets.push(move cur)
+    }
+    buckets
+}
+
+priv fn build_rtree_node(mut pool: Vec<BuildNode>, move idxs_in: Vec<u32>, children_per_node: u64) -> u32 {
+    if idxs_in.len() == 1 {
+        return idxs_in[0]
+    }
+    if idxs_in.len() <= children_per_node {
+        let sorted = stable_sort_mag(pool.view_of(), move idxs_in)
+        let space = merge_spaces_264(pool.view_of(), sorted.view_of())
+        let id = pool.len().to_u32()
+        pool.push(BuildNode { space, value_idx: -1, children: sorted })
+        return id
+    }
+    let min_cost: i64 = std.i64.MAX
+    let min_dim: u64 = 0
+    let min_buckets: Vec<Vec<u32>> = []
+    let working = idxs_in
+    for d in 0u64..7u64 {
+        working = stable_sort_dim(pool.view_of(), move working, d, false)
+        let buckets = bucketize_264(working.view_of(), children_per_node)
+        let total_cost: i64 = 0
+        for b in 0..buckets.len() {
+            total_cost += space_cost_264(merge_spaces_264(pool.view_of(), buckets[b].view_of()))
+        }
+        if min_cost > total_cost {
+            min_cost = total_cost
+            min_dim = d
+            min_buckets = buckets
+        }
+    }
+    let wrapped: Vec<u32> = Vec.with_capacity<u32>(min_buckets.len())
+    for b in 0..min_buckets.len() {
+        let bk = clone_u32_vec(min_buckets[b])
+        let space = merge_spaces_264(pool.view_of(), bk.view_of())
+        let wid = pool.len().to_u32()
+        pool.push(BuildNode { space, value_idx: -1, children: bk })
+        wrapped.push(wid)
+    }
+    let sorted_wrapped = stable_sort_dim(pool.view_of(), move wrapped, min_dim, true)
+    let built: Vec<u32> = Vec.with_capacity<u32>(sorted_wrapped.len())
+    for i in 0..sorted_wrapped.len() {
+        let wid = sorted_wrapped[i].to_u64()
+        let child_idxs = clone_u32_vec(pool[wid].children)
+        let bid = build_rtree_node(mut pool, move child_idxs, children_per_node)
+        built.push(bid)
+    }
+    let space = merge_spaces_264(pool.view_of(), built.view_of())
+    let id = pool.len().to_u32()
+    pool.push(BuildNode { space, value_idx: -1, children: built })
+    id
+}
+
+priv fn flatten_place(pool: [BuildNode], build_id: u32, flat_idx: u64, mut flat: Vec<FlatRTreeNode>) {
+    let bn = pool[build_id.to_u64()]
+    if bn.value_idx >= 0 || bn.children.len() == 0 {
+        return
+    }
+    let start = flat.len().to_u32()
+    for i in 0..bn.children.len() {
+        let cn = pool[bn.children[i].to_u64()]
+        flat.push(FlatRTreeNode {
+            space: cn.space,
+            children_start: 0u32,
+            children_end: 0u32,
+            value_idx: cn.value_idx,
+        })
+    }
+    let end = flat.len().to_u32()
+    flat[flat_idx] = FlatRTreeNode {
+        space: flat[flat_idx].space,
+        children_start: start,
+        children_end: end,
+        value_idx: flat[flat_idx].value_idx,
+    }
+    for i in 0..bn.children.len() {
+        flatten_place(pool, bn.children[i], start.to_u64() + i, mut flat)
+    }
+}
+
+/// Immutable MC 26.4.1 `Climate.ParameterList` with flat R-tree and warm-start cursor.
+pub struct ParameterList264 {
+    nodes: Vec<FlatRTreeNode>,
+    biome_names: Vec<str>,
+    last_result: i32,
+}
+
+pub fn ParameterList264.new(move points: Vec<ParameterPoint264>, move names: Vec<str>) -> ParameterList264 {
+    let pool: Vec<BuildNode> = Vec.with_capacity<BuildNode>(points.len() * 2 + 16)
+    let leaf_ids: Vec<u32> = Vec.with_capacity<u32>(points.len())
+    for i in 0..points.len() {
+        let id = pool.len().to_u32()
+        pool.push(BuildNode {
+            space: points[i].to_space(),
+            value_idx: i.to_i32(),
+            children: [],
+        })
+        leaf_ids.push(id)
+    }
+    let root_id = build_rtree_node(mut pool, move leaf_ids, CHILDREN_PER_NODE_264)
+    let flat: Vec<FlatRTreeNode> = []
+    let rn = pool[root_id.to_u64()]
+    flat.push(FlatRTreeNode {
+        space: rn.space,
+        children_start: 0u32,
+        children_end: 0u32,
+        value_idx: rn.value_idx,
+    })
+    flatten_place(pool.view_of(), root_id, 0u64, mut flat)
+    ParameterList264 { nodes: flat, biome_names: names, last_result: -1 }
+}
+
+priv fn rtree_search_node(
+    nodes: [FlatRTreeNode],
+    index: u64,
+    target: [i64; 7],
+    init_closest: i32,
+    init_dist: i64,
+) -> (i32, i64) {
+    let node = nodes[index]
+    if node.value_idx >= 0 {
+        return (index.to_i32(), node_distance_264(node.space, target))
+    }
+    let closest = init_closest
+    let min_dist = init_dist
+    let start = node.children_start.to_u64()
+    let end = node.children_end.to_u64()
+    for child in start..end {
+        let cn = nodes[child]
+        let cdist = node_distance_264(cn.space, target)
+        // Strict `>` — ties keep the current candidate.
+        if min_dist > cdist {
+            let (leaf, ldist) = if cn.value_idx >= 0 {
+                (child.to_i32(), cdist)
+            } else {
+                rtree_search_node(nodes, child, target, closest, min_dist)
+            }
+            if min_dist > ldist {
+                min_dist = ldist
+                closest = leaf
+            }
+        }
+    }
+    (closest, min_dist)
+}
+
+pub fn ParameterList264.find_value_idx(mut list: ParameterList264, target: TargetPoint264) -> u64 {
+    let arr = target.to_array()
+    let init_closest = list.last_result
+    let init_dist: i64 = if init_closest >= 0 {
+        node_distance_264(list.nodes[init_closest.to_u64()].space, arr)
+    } else {
+        std.i64.MAX
+    }
+    let (leaf, _) = rtree_search_node(list.nodes.view_of(), 0u64, arr, init_closest, init_dist)
+    list.last_result = leaf
+    list.nodes[leaf.to_u64()].value_idx.to_u64()
+}
+
+pub fn ParameterList264.find_value(mut list: ParameterList264, target: TargetPoint264) -> str {
+    let idx = list.find_value_idx(target)
+    list.biome_names[idx].clone()
+}
+
+pub fn ParameterList264.find_value_cold(list: ParameterList264, target: TargetPoint264) -> str {
+    let arr = target.to_array()
+    let (leaf, _) = rtree_search_node(list.nodes.view_of(), 0u64, arr, -1, std.i64.MAX)
+    list.biome_names[list.nodes[leaf.to_u64()].value_idx.to_u64()].clone()
+}
+
+pub fn ParameterList264.reset_cursor(mut list: ParameterList264) {
+    list.last_result = -1
+}
+
+pub fn ParameterList264.len(list: ParameterList264) -> u64 {
+    list.biome_names.len()
+}
+
+// ---------------------------------------------------------------------------
+// OverworldBiomeBuilder264 (all 68 MC 26.4.1 biomes)
+// ---------------------------------------------------------------------------
+
+struct OwBuilder {
+    full_range: Parameter264,
+    temps: [Parameter264; 5],
+    hums: [Parameter264; 5],
+    eros: [Parameter264; 7],
+    frozen_range: Parameter264,
+    unfrozen_range: Parameter264,
+    mushroom_c: Parameter264,
+    deep_ocean_c: Parameter264,
+    ocean_c: Parameter264,
+    coast_c: Parameter264,
+    inland_c: Parameter264,
+    near_c: Parameter264,
+    mid_c: Parameter264,
+    far_c: Parameter264,
+}
+
+priv fn ow_builder() -> OwBuilder {
+    let temps = [
+        Parameter264.span(-1.0f32, -0.45f32),
+        Parameter264.span(-0.45f32, -0.15f32),
+        Parameter264.span(-0.15f32, 0.2f32),
+        Parameter264.span(0.2f32, 0.55f32),
+        Parameter264.span(0.55f32, 1.0f32),
+    ]
+    let hums = [
+        Parameter264.span(-1.0f32, -0.35f32),
+        Parameter264.span(-0.35f32, -0.1f32),
+        Parameter264.span(-0.1f32, 0.1f32),
+        Parameter264.span(0.1f32, 0.3f32),
+        Parameter264.span(0.3f32, 1.0f32),
+    ]
+    let eros = [
+        Parameter264.span(-1.0f32, -0.78f32),
+        Parameter264.span(-0.78f32, -0.375f32),
+        Parameter264.span(-0.375f32, -0.2225f32),
+        Parameter264.span(-0.2225f32, 0.05f32),
+        Parameter264.span(0.05f32, 0.45f32),
+        Parameter264.span(0.45f32, 0.55f32),
+        Parameter264.span(0.55f32, 1.0f32),
+    ]
+    OwBuilder {
+        full_range: Parameter264.span(-1.0f32, 1.0f32),
+        temps,
+        hums,
+        eros,
+        frozen_range: temps[0],
+        unfrozen_range: Parameter264.span_params(temps[1], temps[4]),
+        mushroom_c: Parameter264.span(-1.2f32, -1.05f32),
+        deep_ocean_c: Parameter264.span(-1.05f32, -0.455f32),
+        ocean_c: Parameter264.span(-0.455f32, -0.19f32),
+        coast_c: Parameter264.span(-0.19f32, -0.11f32),
+        inland_c: Parameter264.span(-0.11f32, 0.55f32),
+        near_c: Parameter264.span(-0.11f32, 0.03f32),
+        mid_c: Parameter264.span(0.03f32, 0.3f32),
+        far_c: Parameter264.span(0.3f32, 1.0f32),
+    }
+}
+
+priv fn ow_ocean(row: u64, ti: u64) -> str {
+    if row == 0 {
+        match ti {
+            0 => "minecraft:deep_frozen_ocean",
+            1 => "minecraft:deep_cold_ocean",
+            2 => "minecraft:deep_ocean",
+            3 => "minecraft:deep_lukewarm_ocean",
+            _ => "minecraft:warm_ocean",
+        }
+    } else {
+        match ti {
+            0 => "minecraft:frozen_ocean",
+            1 => "minecraft:cold_ocean",
+            2 => "minecraft:ocean",
+            3 => "minecraft:lukewarm_ocean",
+            _ => "minecraft:warm_ocean",
+        }
+    }
+}
+
+priv fn ow_middle_base(ti: u64, hi: u64) -> str {
+    match ti * 5 + hi {
+        0 => "minecraft:snowy_plains",
+        1 => "minecraft:snowy_plains",
+        2 => "minecraft:snowy_plains",
+        3 => "minecraft:snowy_taiga",
+        4 => "minecraft:taiga",
+        5 => "minecraft:plains",
+        6 => "minecraft:plains",
+        7 => "minecraft:forest",
+        8 => "minecraft:taiga",
+        9 => "minecraft:old_growth_spruce_taiga",
+        10 => "minecraft:flower_forest",
+        11 => "minecraft:plains",
+        12 => "minecraft:forest",
+        13 => "minecraft:birch_forest",
+        14 => "minecraft:dark_forest",
+        15 => "minecraft:savanna",
+        16 => "minecraft:savanna",
+        17 => "minecraft:forest",
+        18 => "minecraft:jungle",
+        19 => "minecraft:jungle",
+        _ => "minecraft:desert",
+    }
+}
+
+priv fn ow_middle_variant(ti: u64, hi: u64) -> str {
+    match ti * 5 + hi {
+        0 => "minecraft:ice_spikes",
+        2 => "minecraft:snowy_taiga",
+        5 => "minecraft:dappled_forest",
+        9 => "minecraft:old_growth_pine_taiga",
+        10 => "minecraft:sunflower_plains",
+        13 => "minecraft:old_growth_birch_forest",
+        17 => "minecraft:plains",
+        18 => "minecraft:sparse_jungle",
+        19 => "minecraft:bamboo_jungle",
+        _ => "",
+    }
+}
+
+priv fn ow_plateau_base(ti: u64, hi: u64) -> str {
+    match ti * 5 + hi {
+        0 => "minecraft:snowy_plains",
+        1 => "minecraft:snowy_plains",
+        2 => "minecraft:snowy_plains",
+        3 => "minecraft:snowy_taiga",
+        4 => "minecraft:snowy_taiga",
+        5 => "minecraft:meadow",
+        6 => "minecraft:meadow",
+        7 => "minecraft:forest",
+        8 => "minecraft:taiga",
+        9 => "minecraft:old_growth_spruce_taiga",
+        10 => "minecraft:meadow",
+        11 => "minecraft:meadow",
+        12 => "minecraft:meadow",
+        13 => "minecraft:meadow",
+        14 => "minecraft:pale_garden",
+        15 => "minecraft:savanna_plateau",
+        16 => "minecraft:savanna_plateau",
+        17 => "minecraft:forest",
+        18 => "minecraft:forest",
+        19 => "minecraft:jungle",
+        20 => "minecraft:badlands",
+        21 => "minecraft:badlands",
+        22 => "minecraft:badlands",
+        _ => "minecraft:wooded_badlands",
+    }
+}
+
+priv fn ow_plateau_variant(ti: u64, hi: u64) -> str {
+    match ti * 5 + hi {
+        0 => "minecraft:ice_spikes",
+        5 => "minecraft:cherry_grove",
+        7 => "minecraft:meadow",
+        8 => "minecraft:meadow",
+        9 => "minecraft:old_growth_pine_taiga",
+        10 => "minecraft:cherry_grove",
+        11 => "minecraft:cherry_grove",
+        12 => "minecraft:forest",
+        13 => "minecraft:birch_forest",
+        20 => "minecraft:eroded_badlands",
+        21 => "minecraft:eroded_badlands",
+        _ => "",
+    }
+}
+
+priv fn ow_shattered_opt(ti: u64, hi: u64) -> str {
+    match ti * 5 + hi {
+        0 => "minecraft:windswept_gravelly_hills",
+        1 => "minecraft:windswept_gravelly_hills",
+        2 => "minecraft:windswept_hills",
+        3 => "minecraft:windswept_forest",
+        4 => "minecraft:windswept_forest",
+        5 => "minecraft:windswept_gravelly_hills",
+        6 => "minecraft:windswept_gravelly_hills",
+        7 => "minecraft:windswept_hills",
+        8 => "minecraft:windswept_forest",
+        9 => "minecraft:windswept_forest",
+        10 => "minecraft:windswept_hills",
+        11 => "minecraft:windswept_hills",
+        12 => "minecraft:windswept_hills",
+        13 => "minecraft:windswept_forest",
+        14 => "minecraft:windswept_forest",
+        _ => "",
+    }
+}
+
+priv fn ow_pick_middle(ti: u64, hi: u64, w: Parameter264) -> str {
+    if w.max < 0 {
+        return ow_middle_base(ti, hi)
+    }
+    let v = ow_middle_variant(ti, hi)
+    if v.is_empty() { ow_middle_base(ti, hi) } else { v }
+}
+
+priv fn ow_pick_badlands(hi: u64, w: Parameter264) -> str {
+    if hi < 2 {
+        if w.max < 0 { "minecraft:badlands" } else { "minecraft:eroded_badlands" }
+    } else if hi < 3 {
+        "minecraft:badlands"
+    } else {
+        "minecraft:wooded_badlands"
+    }
+}
+
+priv fn ow_pick_middle_or_badlands(ti: u64, hi: u64, w: Parameter264) -> str {
+    if ti == 4 { ow_pick_badlands(hi, w) } else { ow_pick_middle(ti, hi, w) }
+}
+
+priv fn ow_pick_plateau(ti: u64, hi: u64, w: Parameter264) -> str {
+    if w.max >= 0 {
+        let v = ow_plateau_variant(ti, hi)
+        if !v.is_empty() { return v }
+    }
+    ow_plateau_base(ti, hi)
+}
+
+priv fn ow_pick_slope(ti: u64, hi: u64, w: Parameter264) -> str {
+    if ti >= 3 {
+        ow_pick_plateau(ti, hi, w)
+    } else if hi <= 1 {
+        "minecraft:snowy_slopes"
+    } else {
+        "minecraft:grove"
+    }
+}
+
+priv fn ow_pick_middle_or_badlands_or_slope(ti: u64, hi: u64, w: Parameter264) -> str {
+    if ti == 0 {
+        ow_pick_slope(ti, hi, w)
+    } else {
+        ow_pick_middle_or_badlands(ti, hi, w)
+    }
+}
+
+priv fn ow_pick_peak(ti: u64, hi: u64, w: Parameter264) -> str {
+    if ti <= 2 {
+        if w.max < 0 { "minecraft:jagged_peaks" } else { "minecraft:frozen_peaks" }
+    } else if ti == 3 {
+        "minecraft:stony_peaks"
+    } else {
+        ow_pick_badlands(hi, w)
+    }
+}
+
+priv fn ow_pick_shattered(ti: u64, hi: u64, w: Parameter264) -> str {
+    let s = ow_shattered_opt(ti, hi)
+    if s.is_empty() { ow_pick_middle(ti, hi, w) } else { s }
+}
+
+priv fn ow_maybe_windswept_savanna(ti: u64, hi: u64, w: Parameter264, base: str) -> str {
+    if ti > 1 && hi < 4 && w.max >= 0 {
+        "minecraft:windswept_savanna"
+    } else {
+        base.clone()
+    }
+}
+
+priv fn ow_pick_beach(ti: u64) -> str {
+    if ti == 0 {
+        "minecraft:snowy_beach"
+    } else if ti == 4 {
+        "minecraft:desert"
+    } else {
+        "minecraft:beach"
+    }
+}
+
+priv fn ow_pick_shattered_coast(ti: u64, hi: u64, w: Parameter264) -> str {
+    let b = if w.max >= 0 { ow_pick_middle(ti, hi, w) } else { ow_pick_beach(ti) }
+    ow_maybe_windswept_savanna(ti, hi, w, b)
+}
+
+priv fn push_surface(
+    mut pts: Vec<ParameterPoint264>,
+    mut names: Vec<str>,
+    t: Parameter264,
+    h: Parameter264,
+    c: Parameter264,
+    e: Parameter264,
+    w: Parameter264,
+    name: str,
+) {
+    pts.push(ParameterPoint264.parameters(t, h, c, e, Parameter264.point(0.0f32), w, 0.0f32))
+    names.push(name.clone())
+    pts.push(ParameterPoint264.parameters(t, h, c, e, Parameter264.point(1.0f32), w, 0.0f32))
+    names.push(name.clone())
+}
+
+priv fn push_underground(
+    mut pts: Vec<ParameterPoint264>,
+    mut names: Vec<str>,
+    t: Parameter264,
+    h: Parameter264,
+    c: Parameter264,
+    e: Parameter264,
+    w: Parameter264,
+    name: str,
+) {
+    pts.push(ParameterPoint264.parameters(t, h, c, e, Parameter264.span(0.2f32, 0.9f32), w, 0.0f32))
+    names.push(name.clone())
+}
+
+priv fn push_bottom(
+    mut pts: Vec<ParameterPoint264>,
+    mut names: Vec<str>,
+    t: Parameter264,
+    h: Parameter264,
+    c: Parameter264,
+    e: Parameter264,
+    w: Parameter264,
+    name: str,
+) {
+    pts.push(ParameterPoint264.parameters(t, h, c, e, Parameter264.point(1.1f32), w, 0.0f32))
+    names.push(name.clone())
+}
+
+priv fn ow_add_peaks(b: OwBuilder, mut pts: Vec<ParameterPoint264>, mut names: Vec<str>, w: Parameter264) {
+    for ti in 0u64..5u64 {
+        let t = b.temps[ti]
+        for hi in 0u64..5u64 {
+            let h = b.hums[hi]
+            let mid = ow_pick_middle(ti, hi, w)
+            let mid_bad = ow_pick_middle_or_badlands(ti, hi, w)
+            let mid_bad_sl = ow_pick_middle_or_badlands_or_slope(ti, hi, w)
+            let plat = ow_pick_plateau(ti, hi, w)
+            let shat = ow_pick_shattered(ti, hi, w)
+            let shat_ws = ow_maybe_windswept_savanna(ti, hi, w, shat)
+            let peak = ow_pick_peak(ti, hi, w)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.coast_c, b.far_c), b.eros[0], w, peak)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.coast_c, b.near_c), b.eros[1], w, mid_bad_sl)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.mid_c, b.far_c), b.eros[1], w, peak)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.coast_c, b.near_c), Parameter264.span_params(b.eros[2], b.eros[3]), w, mid)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.mid_c, b.far_c), b.eros[2], w, plat)
+            push_surface(mut pts, mut names, t, h, b.mid_c, b.eros[3], w, mid_bad)
+            push_surface(mut pts, mut names, t, h, b.far_c, b.eros[3], w, plat)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.coast_c, b.far_c), b.eros[4], w, mid)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.coast_c, b.near_c), b.eros[5], w, shat_ws)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.mid_c, b.far_c), b.eros[5], w, shat)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.coast_c, b.far_c), b.eros[6], w, mid)
+        }
+    }
+}
+
+priv fn ow_add_high_slice(b: OwBuilder, mut pts: Vec<ParameterPoint264>, mut names: Vec<str>, w: Parameter264) {
+    for ti in 0u64..5u64 {
+        let t = b.temps[ti]
+        for hi in 0u64..5u64 {
+            let h = b.hums[hi]
+            let mid = ow_pick_middle(ti, hi, w)
+            let mid_bad = ow_pick_middle_or_badlands(ti, hi, w)
+            let mid_bad_sl = ow_pick_middle_or_badlands_or_slope(ti, hi, w)
+            let plat = ow_pick_plateau(ti, hi, w)
+            let shat = ow_pick_shattered(ti, hi, w)
+            let mid_ws = ow_maybe_windswept_savanna(ti, hi, w, mid)
+            let slope = ow_pick_slope(ti, hi, w)
+            let peak = ow_pick_peak(ti, hi, w)
+            push_surface(mut pts, mut names, t, h, b.coast_c, Parameter264.span_params(b.eros[0], b.eros[1]), w, mid)
+            push_surface(mut pts, mut names, t, h, b.near_c, b.eros[0], w, slope)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.mid_c, b.far_c), b.eros[0], w, peak)
+            push_surface(mut pts, mut names, t, h, b.near_c, b.eros[1], w, mid_bad_sl)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.mid_c, b.far_c), b.eros[1], w, slope)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.coast_c, b.near_c), Parameter264.span_params(b.eros[2], b.eros[3]), w, mid)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.mid_c, b.far_c), b.eros[2], w, plat)
+            push_surface(mut pts, mut names, t, h, b.mid_c, b.eros[3], w, mid_bad)
+            push_surface(mut pts, mut names, t, h, b.far_c, b.eros[3], w, plat)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.coast_c, b.far_c), b.eros[4], w, mid)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.coast_c, b.near_c), b.eros[5], w, mid_ws)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.mid_c, b.far_c), b.eros[5], w, shat)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.coast_c, b.far_c), b.eros[6], w, mid)
+        }
+    }
+}
+
+priv fn ow_add_mid_slice(b: OwBuilder, mut pts: Vec<ParameterPoint264>, mut names: Vec<str>, w: Parameter264) {
+    push_surface(mut pts, mut names, b.full_range, b.full_range, b.coast_c, Parameter264.span_params(b.eros[0], b.eros[2]), w, "minecraft:stony_shore")
+    push_surface(mut pts, mut names, Parameter264.span_params(b.temps[1], b.temps[2]), b.full_range, Parameter264.span_params(b.near_c, b.far_c), b.eros[6], w, "minecraft:swamp")
+    push_surface(mut pts, mut names, Parameter264.span_params(b.temps[3], b.temps[4]), b.full_range, Parameter264.span_params(b.near_c, b.far_c), b.eros[6], w, "minecraft:mangrove_swamp")
+    for ti in 0u64..5u64 {
+        let t = b.temps[ti]
+        for hi in 0u64..5u64 {
+            let h = b.hums[hi]
+            let mid = ow_pick_middle(ti, hi, w)
+            let mid_bad = ow_pick_middle_or_badlands(ti, hi, w)
+            let mid_bad_sl = ow_pick_middle_or_badlands_or_slope(ti, hi, w)
+            let shat = ow_pick_shattered(ti, hi, w)
+            let plat = ow_pick_plateau(ti, hi, w)
+            let beach = ow_pick_beach(ti)
+            let mid_ws = ow_maybe_windswept_savanna(ti, hi, w, mid)
+            let shat_coast = ow_pick_shattered_coast(ti, hi, w)
+            let slope = ow_pick_slope(ti, hi, w)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.near_c, b.far_c), b.eros[0], w, slope)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.near_c, b.mid_c), b.eros[1], w, mid_bad_sl)
+            let far_e1 = if ti == 0 { slope } else { plat }
+            push_surface(mut pts, mut names, t, h, b.far_c, b.eros[1], w, far_e1)
+            push_surface(mut pts, mut names, t, h, b.near_c, b.eros[2], w, mid)
+            push_surface(mut pts, mut names, t, h, b.mid_c, b.eros[2], w, mid_bad)
+            push_surface(mut pts, mut names, t, h, b.far_c, b.eros[2], w, plat)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.coast_c, b.near_c), b.eros[3], w, mid)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.mid_c, b.far_c), b.eros[3], w, mid_bad)
+            if w.max < 0 {
+                push_surface(mut pts, mut names, t, h, b.coast_c, b.eros[4], w, beach)
+                push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.near_c, b.far_c), b.eros[4], w, mid)
+            } else {
+                push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.coast_c, b.far_c), b.eros[4], w, mid)
+            }
+            push_surface(mut pts, mut names, t, h, b.coast_c, b.eros[5], w, shat_coast)
+            push_surface(mut pts, mut names, t, h, b.near_c, b.eros[5], w, mid_ws)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.mid_c, b.far_c), b.eros[5], w, shat)
+            if w.max < 0 {
+                push_surface(mut pts, mut names, t, h, b.coast_c, b.eros[6], w, beach)
+            } else {
+                push_surface(mut pts, mut names, t, h, b.coast_c, b.eros[6], w, mid)
+            }
+            if ti == 0 {
+                push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.near_c, b.far_c), b.eros[6], w, mid)
+            }
+        }
+    }
+}
+
+priv fn ow_add_low_slice(b: OwBuilder, mut pts: Vec<ParameterPoint264>, mut names: Vec<str>, w: Parameter264) {
+    push_surface(mut pts, mut names, b.full_range, b.full_range, b.coast_c, Parameter264.span_params(b.eros[0], b.eros[2]), w, "minecraft:stony_shore")
+    push_surface(mut pts, mut names, Parameter264.span_params(b.temps[1], b.temps[2]), b.full_range, Parameter264.span_params(b.near_c, b.far_c), b.eros[6], w, "minecraft:swamp")
+    push_surface(mut pts, mut names, Parameter264.span_params(b.temps[3], b.temps[4]), b.full_range, Parameter264.span_params(b.near_c, b.far_c), b.eros[6], w, "minecraft:mangrove_swamp")
+    for ti in 0u64..5u64 {
+        let t = b.temps[ti]
+        for hi in 0u64..5u64 {
+            let h = b.hums[hi]
+            let mid = ow_pick_middle(ti, hi, w)
+            let mid_bad = ow_pick_middle_or_badlands(ti, hi, w)
+            let mid_bad_sl = ow_pick_middle_or_badlands_or_slope(ti, hi, w)
+            let beach = ow_pick_beach(ti)
+            let mid_ws = ow_maybe_windswept_savanna(ti, hi, w, mid)
+            let shat_coast = ow_pick_shattered_coast(ti, hi, w)
+            push_surface(mut pts, mut names, t, h, b.near_c, Parameter264.span_params(b.eros[0], b.eros[1]), w, mid_bad)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.mid_c, b.far_c), Parameter264.span_params(b.eros[0], b.eros[1]), w, mid_bad_sl)
+            push_surface(mut pts, mut names, t, h, b.near_c, Parameter264.span_params(b.eros[2], b.eros[3]), w, mid)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.mid_c, b.far_c), Parameter264.span_params(b.eros[2], b.eros[3]), w, mid_bad)
+            push_surface(mut pts, mut names, t, h, b.coast_c, Parameter264.span_params(b.eros[3], b.eros[4]), w, beach)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.near_c, b.far_c), b.eros[4], w, mid)
+            push_surface(mut pts, mut names, t, h, b.coast_c, b.eros[5], w, shat_coast)
+            push_surface(mut pts, mut names, t, h, b.near_c, b.eros[5], w, mid_ws)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.mid_c, b.far_c), b.eros[5], w, mid)
+            push_surface(mut pts, mut names, t, h, b.coast_c, b.eros[6], w, beach)
+            if ti == 0 {
+                push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.near_c, b.far_c), b.eros[6], w, mid)
+            }
+        }
+    }
+}
+
+priv fn ow_add_valleys(b: OwBuilder, mut pts: Vec<ParameterPoint264>, mut names: Vec<str>, w: Parameter264) {
+    let e01 = Parameter264.span_params(b.eros[0], b.eros[1])
+    let fr_c = if w.max < 0 { "minecraft:stony_shore" } else { "minecraft:frozen_river" }
+    let uf_c = if w.max < 0 { "minecraft:stony_shore" } else { "minecraft:river" }
+    push_surface(mut pts, mut names, b.frozen_range, b.full_range, b.coast_c, e01, w, fr_c)
+    push_surface(mut pts, mut names, b.unfrozen_range, b.full_range, b.coast_c, e01, w, uf_c)
+    push_surface(mut pts, mut names, b.frozen_range, b.full_range, b.near_c, e01, w, "minecraft:frozen_river")
+    push_surface(mut pts, mut names, b.unfrozen_range, b.full_range, b.near_c, e01, w, "minecraft:river")
+    push_surface(mut pts, mut names, b.frozen_range, b.full_range, Parameter264.span_params(b.coast_c, b.far_c), Parameter264.span_params(b.eros[2], b.eros[5]), w, "minecraft:frozen_river")
+    push_surface(mut pts, mut names, b.unfrozen_range, b.full_range, Parameter264.span_params(b.coast_c, b.far_c), Parameter264.span_params(b.eros[2], b.eros[5]), w, "minecraft:river")
+    push_surface(mut pts, mut names, b.frozen_range, b.full_range, b.coast_c, b.eros[6], w, "minecraft:frozen_river")
+    push_surface(mut pts, mut names, b.unfrozen_range, b.full_range, b.coast_c, b.eros[6], w, "minecraft:river")
+    push_surface(mut pts, mut names, Parameter264.span_params(b.temps[1], b.temps[2]), b.full_range, Parameter264.span_params(b.inland_c, b.far_c), b.eros[6], w, "minecraft:swamp")
+    push_surface(mut pts, mut names, Parameter264.span_params(b.temps[3], b.temps[4]), b.full_range, Parameter264.span_params(b.inland_c, b.far_c), b.eros[6], w, "minecraft:mangrove_swamp")
+    push_surface(mut pts, mut names, b.frozen_range, b.full_range, Parameter264.span_params(b.inland_c, b.far_c), b.eros[6], w, "minecraft:frozen_river")
+    for ti in 0u64..5u64 {
+        let t = b.temps[ti]
+        for hi in 0u64..5u64 {
+            let h = b.hums[hi]
+            let mid_bad = ow_pick_middle_or_badlands(ti, hi, w)
+            push_surface(mut pts, mut names, t, h, Parameter264.span_params(b.mid_c, b.far_c), e01, w, mid_bad)
+        }
+    }
+}
+
+/// Builds the full Vanilla MC 26.4.1 Overworld parameter list (all 68 biomes).
+pub fn overworld_parameter_list_264() -> ParameterList264 {
+    let b = ow_builder()
+    let pts: Vec<ParameterPoint264> = Vec.with_capacity<ParameterPoint264>(7600)
+    let names: Vec<str> = Vec.with_capacity<str>(7600)
+    // Off-coast biomes
+    push_surface(mut pts, mut names, b.full_range, b.full_range, b.mushroom_c, b.full_range, b.full_range, "minecraft:mushroom_fields")
+    for ti in 0u64..5u64 {
+        let t = b.temps[ti]
+        push_surface(mut pts, mut names, t, b.full_range, b.deep_ocean_c, b.full_range, b.full_range, ow_ocean(0, ti))
+        push_surface(mut pts, mut names, t, b.full_range, b.ocean_c, b.full_range, b.full_range, ow_ocean(1, ti))
+    }
+    // Inland slices (exact 13 weirdness slices)
+    ow_add_mid_slice(b, mut pts, mut names, Parameter264.span(-1.0f32, -0.93333334f32))
+    ow_add_high_slice(b, mut pts, mut names, Parameter264.span(-0.93333334f32, -0.7666667f32))
+    ow_add_peaks(b, mut pts, mut names, Parameter264.span(-0.7666667f32, -0.56666666f32))
+    ow_add_high_slice(b, mut pts, mut names, Parameter264.span(-0.56666666f32, -0.4f32))
+    ow_add_mid_slice(b, mut pts, mut names, Parameter264.span(-0.4f32, -0.26666668f32))
+    ow_add_low_slice(b, mut pts, mut names, Parameter264.span(-0.26666668f32, -0.05f32))
+    ow_add_valleys(b, mut pts, mut names, Parameter264.span(-0.05f32, 0.05f32))
+    ow_add_low_slice(b, mut pts, mut names, Parameter264.span(0.05f32, 0.26666668f32))
+    ow_add_mid_slice(b, mut pts, mut names, Parameter264.span(0.26666668f32, 0.4f32))
+    ow_add_high_slice(b, mut pts, mut names, Parameter264.span(0.4f32, 0.56666666f32))
+    ow_add_peaks(b, mut pts, mut names, Parameter264.span(0.56666666f32, 0.7666667f32))
+    ow_add_high_slice(b, mut pts, mut names, Parameter264.span(0.7666667f32, 0.93333334f32))
+    ow_add_mid_slice(b, mut pts, mut names, Parameter264.span(0.93333334f32, 1.0f32))
+    // Underground biomes (MC 26.4.1 order + non-lush humidity clamp [-1.0, 0.7])
+    let non_lush_h = Parameter264.span(-1.0f32, 0.7f32)
+    push_underground(mut pts, mut names, b.full_range, non_lush_h, Parameter264.span(0.8f32, 1.0f32), b.full_range, b.full_range, "minecraft:dripstone_caves")
+    push_underground(mut pts, mut names, b.full_range, Parameter264.span(0.7f32, 1.0f32), b.full_range, b.full_range, b.full_range, "minecraft:lush_caves")
+    push_underground(mut pts, mut names, b.full_range, non_lush_h, Parameter264.span_params(b.coast_c, b.inland_c), Parameter264.span_params(b.eros[5], b.eros[6]), Parameter264.span(-1.1f32, -0.85f32), "minecraft:sulfur_caves")
+    push_bottom(mut pts, mut names, b.full_range, b.full_range, b.full_range, Parameter264.span_params(b.eros[0], b.eros[1]), b.full_range, "minecraft:deep_dark")
+    push_underground(mut pts, mut names, Parameter264.span(-1.0f32, -0.8f32), non_lush_h, Parameter264.span_params(b.deep_ocean_c, b.ocean_c), b.full_range, Parameter264.span(0.5f32, 1.1f32), "minecraft:ice_caves")
+    ParameterList264.new(move pts, move names)
+}
+
+/// Builds the exact Vanilla Nether 5-biome parameter list.
+pub fn nether_parameter_list_264() -> ParameterList264 {
+    let pts: Vec<ParameterPoint264> = [
+        ParameterPoint264.parameters_f(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        ParameterPoint264.parameters_f(0.0f32, -0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        ParameterPoint264.parameters_f(0.4f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        ParameterPoint264.parameters_f(0.0f32, 0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.375f32),
+        ParameterPoint264.parameters_f(-0.5f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.175f32),
+    ]
+    let names: Vec<str> = [
+        "minecraft:nether_wastes",
+        "minecraft:soul_sand_valley",
+        "minecraft:crimson_forest",
+        "minecraft:warped_forest",
+        "minecraft:basalt_deltas",
+    ]
+    ParameterList264.new(move pts, move names)
+}
+
+// ---------------------------------------------------------------------------
+// BiomeSource264
+// ---------------------------------------------------------------------------
+
+/// Multi-noise (Overworld/Nether) or End biome source matching MC 26.4.1.
+pub struct BiomeSource264 {
+    pub is_end: bool,
+    pub params: Option<ParameterList264>,
+}
+
+pub fn BiomeSource264.overworld() -> BiomeSource264 {
+    BiomeSource264 { is_end: false, params: .Some(overworld_parameter_list_264()) }
+}
+
+pub fn BiomeSource264.nether() -> BiomeSource264 {
+    BiomeSource264 { is_end: false, params: .Some(nether_parameter_list_264()) }
+}
+
+pub fn BiomeSource264.the_end() -> BiomeSource264 {
+    BiomeSource264 { is_end: true, params: .None }
+}
+
+pub fn BiomeSource264.from_dimension(dim_name: str) -> BiomeSource264 {
+    if dim_name == "minecraft:the_nether" || dim_name == "the_nether" || dim_name == "minecraft:nether" || dim_name == "nether" {
+        BiomeSource264.nether()
+    } else if dim_name == "minecraft:the_end" || dim_name == "the_end" || dim_name == "minecraft:end" || dim_name == "end" {
+        BiomeSource264.the_end()
+    } else {
+        BiomeSource264.overworld()
+    }
+}
+
+pub fn BiomeSource264.get_noise_biome_name_target(mut s: BiomeSource264, target: TargetPoint264) -> str {
+    let taken = std.mem.replace(mut s.params, .None)
+    match taken {
+        .Some(p) => {
+            let local = p
+            let name = local.find_value(target)
+            s.params = .Some(move local)
+            name
+        },
+        .None => "minecraft:the_end",
+    }
+}
+
+pub fn BiomeSource264.get_noise_biome_name_with_erosion(
+    mut s: BiomeSource264,
+    qx: i32,
+    qy: i32,
+    qz: i32,
+    rs: RandomState264,
+) -> str {
+    if s.is_end {
+        let bx = qx << 2
+        let by = qy << 2
+        let bz = qz << 2
+        let cx = (bx >> 4).to_i64()
+        let cz = (bz >> 4).to_i64()
+        if cx * cx + cz * cz <= 4096 {
+            return "minecraft:the_end"
+        }
+        let wx = ((bx >> 4) * 2 + 1) * 8
+        let wz = ((bz >> 4) * 2 + 1) * 8
+        let h = rs.sample_end_erosion(wx, by, wz)
+        if h > 0.25f32 {
+            "minecraft:end_highlands"
+        } else if h >= -0.0625f32 {
+            "minecraft:end_midlands"
+        } else if h < -0.21875f32 {
+            "minecraft:small_end_islands"
+        } else {
+            "minecraft:end_barrens"
+        }
+    } else {
+        let target = rs.sample_climate_quarts(qx, qy, qz)
+        s.get_noise_biome_name_target(target)
+    }
+}
+
+pub fn BiomeSource264.get_noise_biome_name(
+    mut s: BiomeSource264,
+    qx: i32,
+    qy: i32,
+    qz: i32,
+    rs: RandomState264,
+) -> str {
+    s.get_noise_biome_name_with_erosion(qx, qy, qz, rs)
+}
+
+// ---------------------------------------------------------------------------
+// BiomeManager264 (SHA-256 obfuscate_seed + exact Voronoi 4x4x4 zoom)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn bm_lcg_next(rval: i64, c: i64) -> i64 {
+    let mixed = rval * (rval * 6364136223846793005 + 1442695040888963407)
+    mixed + c
+}
+
+@inline(always)
+priv fn bm_get_fiddle(rval: i64) -> f64 {
+    let uniform = ((rval >> 24) & 1023).to_f64() / 1024.0
+    (uniform - 0.5) * 0.9
+}
+
+@inline(always)
+priv fn bm_corner_fiddles(seed: i64, xr: i32, yr: i32, zr: i32) -> (f64, f64, f64) {
+    let r = seed
+    r = bm_lcg_next(r, xr.to_i64())
+    r = bm_lcg_next(r, yr.to_i64())
+    r = bm_lcg_next(r, zr.to_i64())
+    r = bm_lcg_next(r, xr.to_i64())
+    r = bm_lcg_next(r, yr.to_i64())
+    r = bm_lcg_next(r, zr.to_i64())
+    let fx = bm_get_fiddle(r)
+    r = bm_lcg_next(r, seed)
+    let fy = bm_get_fiddle(r)
+    r = bm_lcg_next(r, seed)
+    let fz = bm_get_fiddle(r)
+    (fx, fy, fz)
+}
+
+/// Reusable memo for zero-alloc Voronoi 4x4x4 zoom within parent cells.
+pub struct ZoomFiddleMemo264 {
+    valid: bool,
+    seed: i64,
+    px: i32,
+    py: i32,
+    pz: i32,
+    xz_sub: i32,
+    fx: [f64; 8],
+    fy: [f64; 8],
+    fz: [f64; 8],
+    tx2: [f64; 8],
+    tz2: [f64; 8],
+}
+
+pub fn ZoomFiddleMemo264.new() -> ZoomFiddleMemo264 {
+    ZoomFiddleMemo264 {
+        valid: false,
+        seed: 0,
+        px: 0,
+        py: 0,
+        pz: 0,
+        xz_sub: -1,
+        fx: [0.0; 8],
+        fy: [0.0; 8],
+        fz: [0.0; 8],
+        tx2: [0.0; 8],
+        tz2: [0.0; 8],
+    }
+}
+
+/// Exact Vanilla `BiomeManager.getBiome` Voronoi zoom returning the winning quart `(qx, qy, qz)`.
+@overflow(wrap)
+pub fn zoom_quart_memo_264(
+    mut memo: ZoomFiddleMemo264,
+    biome_zoom_seed: i64,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> (i32, i32, i32) {
+    let abs_x = x - 2
+    let abs_y = y - 2
+    let abs_z = z - 2
+    let px = abs_x >> 2
+    let py = abs_y >> 2
+    let pz = abs_z >> 2
+    if !memo.valid || memo.seed != biome_zoom_seed || memo.px != px || memo.py != py || memo.pz != pz {
+        for i in 0u64..8u64 {
+            let ii = i.to_i32()
+            let (fx, fy, fz) = bm_corner_fiddles(
+                biome_zoom_seed,
+                px + (ii >> 2),
+                py + ((ii >> 1) & 1),
+                pz + (ii & 1),
+            )
+            memo.fx[i] = fx
+            memo.fy[i] = fy
+            memo.fz[i] = fz
+        }
+        memo.valid = true
+        memo.seed = biome_zoom_seed
+        memo.px = px
+        memo.py = py
+        memo.pz = pz
+        memo.xz_sub = -1
+    }
+    let xz_sub = ((abs_x & 3) << 2) | (abs_z & 3)
+    if memo.xz_sub != xz_sub {
+        let fx0 = (abs_x & 3).to_f64() * 0.25
+        let fx1 = fx0 - 1.0
+        let fz0 = (abs_z & 3).to_f64() * 0.25
+        let fz1 = fz0 - 1.0
+        for i in 0u64..8u64 {
+            let dx = if (i & 4) == 0 { fx0 } else { fx1 }
+            let dz = if (i & 1) == 0 { fz0 } else { fz1 }
+            let tx = dx + memo.fx[i]
+            let tz = dz + memo.fz[i]
+            memo.tx2[i] = tx * tx
+            memo.tz2[i] = tz * tz
+        }
+        memo.xz_sub = xz_sub
+    }
+    let fract_y = (abs_y & 3).to_f64() * 0.25
+    let fy0 = fract_y
+    let fy1 = fract_y - 1.0
+    let min_i: u64 = 0
+    let ty0 = fy0 + memo.fy[0]
+    let min_d = (memo.tz2[0] + ty0 * ty0) + memo.tx2[0]
+    for i in 1u64..8u64 {
+        let dy = if (i & 2) == 0 { fy0 } else { fy1 }
+        let ty = dy + memo.fy[i]
+        let d = (memo.tz2[i] + ty * ty) + memo.tx2[i]
+        if min_d > d {
+            min_i = i
+            min_d = d
+        }
+    }
+    let mi = min_i.to_i32()
+    (px + (mi >> 2), py + ((mi >> 1) & 1), pz + (mi & 1))
+}
+
+/// Exact Vanilla `BiomeManager.getBiome` zoom without memo.
+pub fn zoom_quart_264(biome_zoom_seed: i64, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+    let memo = ZoomFiddleMemo264.new()
+    zoom_quart_memo_264(mut memo, biome_zoom_seed, x, y, z)
+}
+
+/// Exact Vanilla `BiomeManager.obfuscateSeed`: SHA-256 of little-endian 8-byte seed,
+/// returning the first 8 digest bytes as little-endian `i64`.
+pub fn obfuscate_seed(seed: i64) -> i64 {
+    let u = seed.cast_unsigned()
+    let bytes: [u8; 8] = [
+        (u & 0xFFu64).to_u8(),
+        ((u >> 8) & 0xFFu64).to_u8(),
+        ((u >> 16) & 0xFFu64).to_u8(),
+        ((u >> 24) & 0xFFu64).to_u8(),
+        ((u >> 32) & 0xFFu64).to_u8(),
+        ((u >> 40) & 0xFFu64).to_u8(),
+        ((u >> 48) & 0xFFu64).to_u8(),
+        ((u >> 56) & 0xFFu64).to_u8(),
+    ]
+    let bv: [u8] = bytes
+    let digest = std.crypto.sha256(bv)
+    let lo = digest[0].to_u64()
+        | (digest[1].to_u64() << 8)
+        | (digest[2].to_u64() << 16)
+        | (digest[3].to_u64() << 24)
+        | (digest[4].to_u64() << 32)
+        | (digest[5].to_u64() << 40)
+        | (digest[6].to_u64() << 48)
+        | (digest[7].to_u64() << 56)
+    lo.cast_signed()
+}
+
+/// Vanilla MC 26.4.1 `BiomeManager` wrapping a `BiomeSource264` and obfuscated zoom seed.
+pub struct BiomeManager264 {
+    pub source: BiomeSource264,
+    pub biome_zoom_seed: i64,
+    pub memo: ZoomFiddleMemo264,
+}
+
+pub fn BiomeManager264.for_seed(move source: BiomeSource264, world_seed: i64) -> BiomeManager264 {
+    BiomeManager264 {
+        source,
+        biome_zoom_seed: obfuscate_seed(world_seed),
+        memo: ZoomFiddleMemo264.new(),
+    }
+}
+
+pub fn BiomeManager264.obfuscate_seed(seed: i64) -> i64 {
+    obfuscate_seed(seed)
+}
+
+pub fn BiomeManager264.zoom_quart(mut mgr: BiomeManager264, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
+    zoom_quart_memo_264(mut mgr.memo, mgr.biome_zoom_seed, x, y, z)
+}
+
+pub fn BiomeManager264.get_biome_name(
+    mut mgr: BiomeManager264,
+    x: i32,
+    y: i32,
+    z: i32,
+    rs: RandomState264,
+) -> str {
+    let (qx, qy, qz) = zoom_quart_memo_264(mut mgr.memo, mgr.biome_zoom_seed, x, y, z)
+    mgr.source.get_noise_biome_name(qx, qy, qz, rs)
+}

@@ -1,0 +1,2597 @@
+/// Hot-restart snapshot codecs for mobs, Stage 8, and full-snapshot
+/// `encode_hot_snapshot` / `restore_hot_snapshot` entry points.
+namespace xb_server
+
+const HOT_SNAPSHOT_MAGIC: [u8; 8] = [0x58u8, 0x42u8, 0x48u8, 0x52u8, 0x53u8, 0x4eu8, 0x41u8, 0x50u8]
+const HOT_SNAPSHOT_SCHEMA: u32 = 8u32
+
+priv fn villager_prof_to_u8(p: xb_mobs.VillagerProfession) -> u8 {
+    match p {
+        .None => 0u8,
+        .Farmer => 1u8,
+        .Librarian => 2u8,
+        .Armorer => 3u8,
+        .Weaponsmith => 4u8,
+        .Toolsmith => 5u8,
+        .Cleric => 6u8,
+        .Fletcher => 7u8,
+        .Butcher => 8u8,
+        .Cartographer => 9u8,
+        .Fisherman => 10u8,
+        .Leatherworker => 11u8,
+        .Mason => 12u8,
+        .Shepherd => 13u8,
+        .Nitwit => 14u8,
+    }
+}
+
+priv fn villager_prof_from_u8(v: u8) -> xb_mobs.VillagerProfession {
+    match v {
+        1u8 => .Farmer,
+        2u8 => .Librarian,
+        3u8 => .Armorer,
+        4u8 => .Weaponsmith,
+        5u8 => .Toolsmith,
+        6u8 => .Cleric,
+        7u8 => .Fletcher,
+        8u8 => .Butcher,
+        9u8 => .Cartographer,
+        10u8 => .Fisherman,
+        11u8 => .Leatherworker,
+        12u8 => .Mason,
+        13u8 => .Shepherd,
+        14u8 => .Nitwit,
+        _ => .None,
+    }
+}
+
+priv fn put_mobs(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeError } {
+    let v = srv.stage8.mobs.hot.view_of()
+    let n = srv.stage8.mobs.hot.len()
+    put_u32(mut b, n.to_u32())
+    for i in 0..n {
+        put_u32(mut b, v.entity_id[i])
+        put_u8(mut b, v.kind_id[i])
+        put_f64(mut b, v.x[i])
+        put_f64(mut b, v.y[i])
+        put_f64(mut b, v.z[i])
+        put_f64(mut b, v.vx[i])
+        put_f64(mut b, v.vy[i])
+        put_f64(mut b, v.vz[i])
+        put_f32(mut b, v.yaw[i])
+        put_f32(mut b, v.pitch[i])
+        put_f32(mut b, v.hp[i])
+        put_f32(mut b, v.max_hp[i])
+        put_u8(mut b, v.hurt_time[i])
+        put_u8(mut b, v.attack_cooldown[i])
+        put_u8(mut b, v.fuse_ticks[i])
+        put_bool(mut b, v.fuse_active[i])
+        put_u32(mut b, v.target_entity_id[i])
+        put_u32(mut b, v.no_action_ticks[i])
+        put_i32(mut b, v.age_ticks[i])
+        put_u32(mut b, v.love_ticks[i].to_u32())
+        put_u32(mut b, v.breed_cooldown[i].to_u32())
+        put_u32(mut b, v.anger_ticks[i].to_u32())
+        put_bool(mut b, v.persistent[i])
+        put_bool(mut b, v.on_ground[i])
+        put_bool(mut b, v.alive[i])
+    }
+    let ikeys = srv.stage8.mobs.id_to_row.keys_view()
+    put_u32(mut b, ikeys.len().to_u32())
+    for i in 0..ikeys.len() {
+        let k = ikeys[i]
+        put_u32(mut b, k)
+        put_u64(mut b, srv.stage8.mobs.id_to_row.get(k) ?? 0u64)
+    }
+    put_u32(mut b, srv.stage8.mobs.next_entity_id)
+    put_map_u32_u32(mut b, srv.stage8.mobs.tame_owners)
+    let cs_keys = srv.stage8.mobs.creeper_states.keys_view()
+    put_u32(mut b, cs_keys.len().to_u32())
+    for i in 0..cs_keys.len() {
+        let k = cs_keys[i]
+        put_u32(mut b, k)
+        let cs = srv.stage8.mobs.creeper_states.lookup(k) ?? xb_mobs.CreeperState.new()
+        put_bool(mut b, cs.powered)
+        put_bool(mut b, cs.ignited)
+        put_u8(mut b, cs.fuse_length)
+        put_i32(mut b, cs.explosion_radius)
+    }
+    put_map_u32_u32(mut b, srv.stage8.mobs.leashed_to)
+    put_map_u32_u32(mut b, srv.stage8.mobs.rider_of)
+    put_map_u32_u8(mut b, srv.stage8.mobs.dragon_phase)
+    put_map_u32_u16(mut b, srv.stage8.mobs.warden_anger)
+    let hw_keys = srv.stage8.mobs.hurt_window.keys_view()
+    put_u32(mut b, hw_keys.len().to_u32())
+    for i in 0..hw_keys.len() {
+        let k = hw_keys[i]
+        put_u32(mut b, k)
+        let (remaining, raw_dmg) = srv.stage8.mobs.hurt_window.lookup(k) ?? (0u8, 0.0f32)
+        put_u8(mut b, remaining)
+        put_f32(mut b, raw_dmg)
+    }
+    let ft_keys = srv.stage8.mobs.fire_ticks.keys_view()
+    put_u32(mut b, ft_keys.len().to_u32())
+    for i in 0..ft_keys.len() {
+        let k = ft_keys[i]
+        put_u32(mut b, k)
+        put_i32(mut b, srv.stage8.mobs.fire_ticks.lookup(k) ?? 0i32)
+    }
+    put_map_u32_bool(mut b, srv.stage8.mobs.fire_resist)
+    let air_keys = srv.stage8.mobs.air_supply.keys_view()
+    put_u32(mut b, air_keys.len().to_u32())
+    for i in 0..air_keys.len() {
+        let k = air_keys[i]
+        put_u32(mut b, k)
+        put_i32(mut b, srv.stage8.mobs.air_supply.lookup(k) ?? 0i32)
+    }
+    put_map_u32_bool(mut b, srv.stage8.mobs.bee_has_stung)
+    put_map_u32_u16(mut b, srv.stage8.mobs.bee_sting_ticks)
+    let ps_keys = srv.stage8.mobs.puffer_state.keys_view()
+    put_u32(mut b, ps_keys.len().to_u32())
+    for i in 0..ps_keys.len() {
+        let k = ps_keys[i]
+        put_u32(mut b, k)
+        let (a, b2, c) = srv.stage8.mobs.puffer_state.lookup(k) ?? (0i32, 0i32, 0i32)
+        put_i32(mut b, a)
+        put_i32(mut b, b2)
+        put_i32(mut b, c)
+    }
+    put_map_u32_bool(mut b, srv.stage8.mobs.bat_resting)
+    let ca_keys = srv.stage8.mobs.convert_afflict.keys_view()
+    put_u32(mut b, ca_keys.len().to_u32())
+    for i in 0..ca_keys.len() {
+        let k = ca_keys[i]
+        put_u32(mut b, k)
+        put_i32(mut b, srv.stage8.mobs.convert_afflict.lookup(k) ?? 0i32)
+    }
+    let ct_keys = srv.stage8.mobs.convert_time.keys_view()
+    put_u32(mut b, ct_keys.len().to_u32())
+    for i in 0..ct_keys.len() {
+        let k = ct_keys[i]
+        put_u32(mut b, k)
+        put_i32(mut b, srv.stage8.mobs.convert_time.lookup(k) ?? 0i32)
+    }
+    let vkeys = srv.stage8.mobs.villagers.keys_view()
+    put_u32(mut b, vkeys.len().to_u32())
+    for i in 0..vkeys.len() {
+        let k = vkeys[i]
+        put_u32(mut b, k)
+        if srv.stage8.mobs.villagers.get_view(k) is .Some(vd) {
+            put_u8(mut b, villager_prof_to_u8(vd.profession))
+            put_u8(mut b, vd.level)
+            put_u32(mut b, vd.xp)
+            put_u32(mut b, vd.offers.len().to_u32())
+            for j in 0..vd.offers.len() {
+                let o = vd.offers[j]
+                put_str(mut b, o.buy_a_item)
+                put_i32(mut b, o.buy_a_count)
+                put_str(mut b, o.buy_b_item)
+                put_i32(mut b, o.buy_b_count)
+                put_str(mut b, o.sell_item)
+                put_i32(mut b, o.sell_count)
+                put_u32(mut b, o.uses)
+                put_u32(mut b, o.max_uses)
+                put_u32(mut b, o.xp)
+                put_f32(mut b, o.price_multiplier)
+                put_i32(mut b, o.demand)
+                put_i32(mut b, o.special_price_diff)
+                put_bool(mut b, o.reward_exp)
+                put_stack(mut b, o.sell_stack)?
+            }
+            put_u8(mut b, vd.restocks_today)
+            put_u64(mut b, vd.last_restock_tick)
+            put_opt_block_pos(mut b, vd.job_site)
+            put_opt_block_pos(mut b, vd.potential_job_site)
+            put_opt_block_pos(mut b, vd.bed_pos)
+            let gkeys = vd.gossip_major_positive.keys_view()
+            put_u32(mut b, gkeys.len().to_u32())
+            for j in 0..gkeys.len() {
+                let gk = gkeys[j]
+                put_str(mut b, gk)
+                put_i32(mut b, vd.gossip_major_positive.lookup(gk) ?? 0)
+            }
+            let mkeys = vd.gossip_minor_positive.keys_view()
+            put_u32(mut b, mkeys.len().to_u32())
+            for j in 0..mkeys.len() {
+                let mk = mkeys[j]
+                put_str(mut b, mk)
+                put_i32(mut b, vd.gossip_minor_positive.lookup(mk) ?? 0)
+            }
+            let tkeys = vd.gossip_trading.keys_view()
+            put_u32(mut b, tkeys.len().to_u32())
+            for j in 0..tkeys.len() {
+                let tk = tkeys[j]
+                put_str(mut b, tk)
+                put_i32(mut b, vd.gossip_trading.lookup(tk) ?? 0)
+            }
+        }
+    }
+    put_map_u32_bool(mut b, srv.stage8.mobs.sun_protected)
+    let ea_keys = srv.stage8.mobs.equipment_armor.keys_view()
+    put_u32(mut b, ea_keys.len().to_u32())
+    for i in 0..ea_keys.len() {
+        let k = ea_keys[i]
+        put_u32(mut b, k)
+        let (a, t) = srv.stage8.mobs.equipment_armor.get(k) ?? (0.0f32, 0.0f32)
+        put_f32(mut b, a)
+        put_f32(mut b, t)
+    }
+    put_map_u32_f32(mut b, srv.stage8.mobs.equipment_attack)
+    put_map_u32_bool(mut b, srv.stage8.mobs.equipment_ranged)
+    put_map_u32_f64(mut b, srv.stage8.mobs.follow_range_override)
+    put_map_u32_f64(mut b, srv.stage8.mobs.movement_speed_override)
+    put_map_u32_f64(mut b, srv.stage8.mobs.effect_speed)
+    put_map_u32_f32(mut b, srv.stage8.mobs.effect_damage)
+    put_map_u32_f32(mut b, srv.stage8.mobs.effect_resist)
+    let pk = srv.stage8.mobs.paths.keys_view()
+    put_u32(mut b, pk.len().to_u32())
+    for i in 0..pk.len() {
+        let k = pk[i]
+        put_u32(mut b, k)
+        if srv.stage8.mobs.paths.get_view(k) is .Some(p) {
+            put_u32(mut b, p.nodes.len().to_u32())
+            for j in 0..p.nodes.len() {
+                put_block_pos(mut b, p.nodes[j])
+            }
+            put_u64(mut b, p.next_index)
+            put_bool(mut b, p.reached_target)
+        }
+    }
+    let bk = srv.stage8.mobs.brains.keys_view()
+    put_u32(mut b, bk.len().to_u32())
+    for i in 0..bk.len() {
+        let k = bk[i]
+        put_u32(mut b, k)
+        if srv.stage8.mobs.brains.get_view(k) is .Some(br) {
+            put_u32(mut b, br.memories.len().to_u32())
+            for j in 0..br.memories.len() {
+                let m = br.memories[j]
+                put_u8(mut b, memory_key_to_u8(m.key))
+                match m.value {
+                    .BlockPos(bp) => {
+                        put_u8(mut b, 0u8)
+                        put_block_pos(mut b, bp)
+                    },
+                    .EntityId(eid) => {
+                        put_u8(mut b, 1u8)
+                        put_i32(mut b, eid)
+                    },
+                    .Tick(t) => {
+                        put_u8(mut b, 2u8)
+                        put_u64(mut b, t)
+                    },
+                    .Flag(f) => {
+                        put_u8(mut b, 3u8)
+                        put_bool(mut b, f)
+                    },
+                }
+                match m.ttl_ticks {
+                    .Some(t) => {
+                        put_bool(mut b, true)
+                        put_u64(mut b, t)
+                    },
+                    .None => put_bool(mut b, false),
+                }
+            }
+            put_u8(mut b, activity_to_u8(br.active_activity))
+            put_u8(mut b, activity_to_u8(br.default_activity))
+        }
+    }
+    let slk = srv.stage8.mobs.selectors.keys_view()
+    put_u32(mut b, slk.len().to_u32())
+    for i in 0..slk.len() {
+        let k = slk[i]
+        put_u32(mut b, k)
+        if srv.stage8.mobs.selectors.get_view(k) is .Some(gs) {
+            put_u32(mut b, gs.slots.len().to_u32())
+            for j in 0..gs.slots.len() {
+                let sl = gs.slots[j]
+                put_i32(mut b, sl.priority)
+                put_u8(mut b, goal_kind_to_u8(sl.kind))
+                put_u8(mut b, sl.flags)
+                put_bool(mut b, sl.active)
+                put_u32(mut b, sl.cooldown)
+            }
+            put_u32(mut b, gs.interruptible.len().to_u32())
+            for j in 0..gs.interruptible.len() {
+                put_bool(mut b, gs.interruptible[j])
+            }
+            put_u8(mut b, gs.active_flags)
+            put_u8(mut b, gs.disabled_flags)
+        }
+    }
+    let mik = srv.stage8.mobs.move_intents.keys_view()
+    put_u32(mut b, mik.len().to_u32())
+    for i in 0..mik.len() {
+        let k = mik[i]
+        put_u32(mut b, k)
+        if srv.stage8.mobs.move_intents.get_view(k) is .Some(mi) {
+            put_f64(mut b, mi.x)
+            put_f64(mut b, mi.y)
+            put_f64(mut b, mi.z)
+            put_f64(mut b, mi.speed)
+        }
+    }
+    let mgk = srv.stage8.mobs.melee_gate.keys_view()
+    put_u32(mut b, mgk.len().to_u32())
+    for i in 0..mgk.len() {
+        let k = mgk[i]
+        put_u32(mut b, k)
+        let (tick, chasing) = srv.stage8.mobs.melee_gate.get(k) ?? (0u64, false)
+        put_u64(mut b, tick)
+        put_bool(mut b, chasing)
+    }
+    let stk = srv.stage8.mobs.stroll_targets.keys_view()
+    put_u32(mut b, stk.len().to_u32())
+    for i in 0..stk.len() {
+        let k = stk[i]
+        put_u32(mut b, k)
+        let (sx, sy, sz, exp) = srv.stage8.mobs.stroll_targets.get(k) ?? (0.0, 0.0, 0.0, 0u64)
+        put_f64(mut b, sx)
+        put_f64(mut b, sy)
+        put_f64(mut b, sz)
+        put_u64(mut b, exp)
+    }
+    put_map_u32_u64(mut b, srv.stage8.mobs.look_until)
+    put_map_u32_f64(mut b, srv.stage8.mobs.fall_distance)
+    put_map_u32_u32(mut b, srv.stage8.mobs.tick_counts)
+    put_map_u32_u32(mut b, srv.stage8.mobs.wither_invul)
+    let wk = srv.stage8.mobs.wither_state.keys_view()
+    put_u32(mut b, wk.len().to_u32())
+    for i in 0..wk.len() {
+        let k = wk[i]
+        put_u32(mut b, k)
+        if srv.stage8.mobs.wither_state.get_view(k) is .Some(w) {
+            put_i32(mut b, w.target_a)
+            put_i32(mut b, w.target_b)
+            put_i32(mut b, w.target_c)
+            put_i32(mut b, w.next_b)
+            put_i32(mut b, w.next_c)
+            put_i32(mut b, w.idle_b)
+            put_i32(mut b, w.idle_c)
+            put_i32(mut b, w.main_next)
+            put_i32(mut b, w.destroy_blocks)
+            put_i32(mut b, w.invul)
+            put_i32(mut b, w.last_hurt_by)
+            put_bool(mut b, w.nav_has)
+            put_f64(mut b, w.nav_x)
+            put_f64(mut b, w.nav_y)
+            put_f64(mut b, w.nav_z)
+            put_f64(mut b, w.yya)
+            put_f64(mut b, w.zza)
+            put_bool(mut b, w.bar_sent)
+            put_f32(mut b, w.bar_progress)
+            put_u64(mut b, w.look_until)
+            put_f32(mut b, w.look_yaw)
+            put_f32(mut b, w.look_pitch)
+            put_i32(mut b, w.meta_a)
+            put_i32(mut b, w.meta_b)
+            put_i32(mut b, w.meta_c)
+            put_i32(mut b, w.meta_inv)
+            put_bool(mut b, w.meta_ready)
+            put_u64(mut b, w.rng.seed)
+            put_f64(mut b, w.rng.gaussian.next_next)
+            put_bool(mut b, w.rng.gaussian.have_next)
+        }
+    }
+    put_u32(mut b, srv.stage8.mobs.wither_deaths.len().to_u32())
+    for i in 0..srv.stage8.mobs.wither_deaths.len() {
+        let (eid, wx, wy, wz) = srv.stage8.mobs.wither_deaths[i]
+        put_u32(mut b, eid)
+        put_f64(mut b, wx)
+        put_f64(mut b, wy)
+        put_f64(mut b, wz)
+    }
+    let wsk = srv.stage8.mobs.wither_stars.keys_view()
+    put_u32(mut b, wsk.len().to_u32())
+    for i in 0..wsk.len() {
+        let k = wsk[i]
+        put_i32(mut b, k)
+        put_u32(mut b, srv.stage8.mobs.wither_stars.get(k) ?? 0u32)
+    }
+}
+
+priv fn read_mobs(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 {
+        fail .BadValue
+    }
+    let mut_mobs = xb_mobs.MobWorld.with_capacity(n)
+    for _ in 0..n {
+        mut_mobs.hot.push(xb_mobs.MobHot {
+            entity_id: hr_u32(mut r)?,
+            kind_id: hr_u8(mut r)?,
+            x: hr_f64(mut r)?,
+            y: hr_f64(mut r)?,
+            z: hr_f64(mut r)?,
+            vx: hr_f64(mut r)?,
+            vy: hr_f64(mut r)?,
+            vz: hr_f64(mut r)?,
+            yaw: hr_f32(mut r)?,
+            pitch: hr_f32(mut r)?,
+            hp: hr_f32(mut r)?,
+            max_hp: hr_f32(mut r)?,
+            hurt_time: hr_u8(mut r)?,
+            attack_cooldown: hr_u8(mut r)?,
+            fuse_ticks: hr_u8(mut r)?,
+            fuse_active: hr_bool(mut r)?,
+            target_entity_id: hr_u32(mut r)?,
+            no_action_ticks: hr_u32(mut r)?,
+            age_ticks: hr_i32(mut r)?,
+            love_ticks: hr_u32(mut r)?.to_u16(),
+            breed_cooldown: hr_u32(mut r)?.to_u16(),
+            anger_ticks: hr_u32(mut r)?.to_u16(),
+            persistent: hr_bool(mut r)?,
+            on_ground: hr_bool(mut r)?,
+            alive: hr_bool(mut r)?,
+            last_dx: 0.0, last_dy: 0.0, last_dz: 0.0,
+        })
+    }
+    let in_len = hr_u32(mut r)?.to_u64()
+    if in_len > 100_000u64 {
+        fail .BadValue
+    }
+    for _ in 0..in_len {
+        let k = hr_u32(mut r)?
+        let v = hr_u64(mut r)?
+        mut_mobs.id_to_row.insert(k, v)
+    }
+    mut_mobs.next_entity_id = hr_u32(mut r)?
+    read_map_u32_u32(mut r, mut mut_mobs.tame_owners)?
+    let cs_n = hr_u32(mut r)?.to_u64()
+    if cs_n > 100_000u64 {
+        fail .BadValue
+    }
+    for _ in 0..cs_n {
+        let k = hr_u32(mut r)?
+        let powered = hr_bool(mut r)?
+        let ignited = hr_bool(mut r)?
+        let fuse_length = hr_u8(mut r)?
+        let explosion_radius = hr_i32(mut r)?
+        mut_mobs.creeper_states.insert(k, xb_mobs.CreeperState {
+            powered: powered,
+            ignited: ignited,
+            fuse_length: fuse_length,
+            explosion_radius: explosion_radius,
+        })
+    }
+    read_map_u32_u32(mut r, mut mut_mobs.leashed_to)?
+    read_map_u32_u32(mut r, mut mut_mobs.rider_of)?
+    read_map_u32_u8(mut r, mut mut_mobs.dragon_phase)?
+    read_map_u32_u16(mut r, mut mut_mobs.warden_anger)?
+    let hw_n = hr_u32(mut r)?.to_u64()
+    if hw_n > 100_000u64 {
+        fail .BadValue
+    }
+    for _ in 0..hw_n {
+        let k = hr_u32(mut r)?
+        let remaining = hr_u8(mut r)?
+        let raw_dmg = hr_f32(mut r)?
+        mut_mobs.hurt_window.insert(k, (remaining, raw_dmg))
+    }
+    let ft_n = hr_u32(mut r)?.to_u64()
+    if ft_n > 100_000u64 {
+        fail .BadValue
+    }
+    for _ in 0..ft_n {
+        let k = hr_u32(mut r)?
+        let v = hr_i32(mut r)?
+        mut_mobs.fire_ticks.insert(k, v)
+    }
+    read_map_u32_bool(mut r, mut mut_mobs.fire_resist)?
+    let air_n = hr_u32(mut r)?.to_u64()
+    if air_n > 100_000u64 {
+        fail .BadValue
+    }
+    for _ in 0..air_n {
+        let k = hr_u32(mut r)?
+        let v = hr_i32(mut r)?
+        mut_mobs.air_supply.insert(k, v)
+    }
+    read_map_u32_bool(mut r, mut mut_mobs.bee_has_stung)?
+    read_map_u32_u16(mut r, mut mut_mobs.bee_sting_ticks)?
+    let ps_n = hr_u32(mut r)?.to_u64()
+    if ps_n > 100_000u64 {
+        fail .BadValue
+    }
+    for _ in 0..ps_n {
+        let k = hr_u32(mut r)?
+        let a = hr_i32(mut r)?
+        let b2 = hr_i32(mut r)?
+        let c = hr_i32(mut r)?
+        mut_mobs.puffer_state.insert(k, (a, b2, c))
+    }
+    read_map_u32_bool(mut r, mut mut_mobs.bat_resting)?
+    let ca_n = hr_u32(mut r)?.to_u64()
+    if ca_n > 100_000u64 {
+        fail .BadValue
+    }
+    for _ in 0..ca_n {
+        let k = hr_u32(mut r)?
+        let v = hr_i32(mut r)?
+        mut_mobs.convert_afflict.insert(k, v)
+    }
+    let ct_n = hr_u32(mut r)?.to_u64()
+    if ct_n > 100_000u64 {
+        fail .BadValue
+    }
+    for _ in 0..ct_n {
+        let k = hr_u32(mut r)?
+        let v = hr_i32(mut r)?
+        mut_mobs.convert_time.insert(k, v)
+    }
+    let vn = hr_u32(mut r)?.to_u64()
+    if vn > 100_000u64 {
+        fail .BadValue
+    }
+    for _ in 0..vn {
+        let k = hr_u32(mut r)?
+        let prof = villager_prof_from_u8(hr_u8(mut r)?)
+        let vd = xb_mobs.VillagerData.new(prof)
+        vd.profession = prof
+        vd.level = hr_u8(mut r)?
+        vd.xp = hr_u32(mut r)?
+        let on = hr_u32(mut r)?.to_u64()
+        if on > 1024u64 {
+            fail .BadValue
+        }
+        vd.offers.clear()
+        for _ in 0..on {
+            let buy_a = hr_str(mut r)?
+            let buy_a_count = hr_i32(mut r)?
+            let buy_b = hr_str(mut r)?
+            let buy_b_count = hr_i32(mut r)?
+            let sell = hr_str(mut r)?
+            let sell_count = hr_i32(mut r)?
+            let uses = hr_u32(mut r)?
+            let max_uses = hr_u32(mut r)?
+            let xp = hr_u32(mut r)?
+            let price_multiplier = hr_f32(mut r)?
+            let demand = hr_i32(mut r)?
+            let special_price_diff = hr_i32(mut r)?
+            let reward_exp = hr_bool(mut r)?
+            let sell_stack = read_stack(mut r)?
+            vd.offers.push(xb_mobs.MerchantOffer {
+                buy_a_item: move buy_a,
+                buy_a_count,
+                buy_b_item: move buy_b,
+                buy_b_count,
+                sell_item: move sell,
+                sell_count,
+                sell_stack,
+                uses,
+                max_uses,
+                xp,
+                price_multiplier,
+                demand,
+                special_price_diff,
+                reward_exp,
+            })
+        }
+        vd.restocks_today = hr_u8(mut r)?
+        vd.last_restock_tick = hr_u64(mut r)?
+        vd.job_site = hr_opt_block_pos(mut r)?
+        vd.potential_job_site = hr_opt_block_pos(mut r)?
+        vd.bed_pos = hr_opt_block_pos(mut r)?
+        let gn = hr_u32(mut r)?.to_u64()
+        if gn > 4096u64 {
+            fail .BadValue
+        }
+        vd.gossip_major_positive.clear()
+        vd.gossip_minor_positive.clear()
+        vd.gossip_trading.clear()
+        for _ in 0..gn {
+            let gk = hr_str(mut r)?
+            let gv = hr_i32(mut r)?
+            vd.gossip_major_positive.insert(gk, gv)
+        }
+        let mn = hr_u32(mut r)?.to_u64()
+        if mn > 4096u64 {
+            fail .BadValue
+        }
+        for _ in 0..mn {
+            let mk = hr_str(mut r)?
+            let mv = hr_i32(mut r)?
+            vd.gossip_minor_positive.insert(mk, mv)
+        }
+        let tn = hr_u32(mut r)?.to_u64()
+        if tn > 4096u64 {
+            fail .BadValue
+        }
+        for _ in 0..tn {
+            let tk = hr_str(mut r)?
+            let tv = hr_i32(mut r)?
+            vd.gossip_trading.insert(tk, tv)
+        }
+        mut_mobs.villagers.insert(k, move vd)
+    }
+    read_map_u32_bool(mut r, mut mut_mobs.sun_protected)?
+    let ea_n = hr_u32(mut r)?.to_u64()
+    if ea_n > 1_000_000u64 {
+        fail .BadValue
+    }
+    mut_mobs.equipment_armor.clear()
+    for _ in 0..ea_n {
+        let k = hr_u32(mut r)?
+        let a = hr_f32(mut r)?
+        let t = hr_f32(mut r)?
+        mut_mobs.equipment_armor.insert(k, (a, t))
+    }
+    read_map_u32_f32(mut r, mut mut_mobs.equipment_attack)?
+    read_map_u32_bool(mut r, mut mut_mobs.equipment_ranged)?
+    read_map_u32_f64(mut r, mut mut_mobs.follow_range_override)?
+    read_map_u32_f64(mut r, mut mut_mobs.movement_speed_override)?
+    read_map_u32_f64(mut r, mut mut_mobs.effect_speed)?
+    read_map_u32_f32(mut r, mut mut_mobs.effect_damage)?
+    read_map_u32_f32(mut r, mut mut_mobs.effect_resist)?
+    let p_n = hr_u32(mut r)?.to_u64()
+    if p_n > 100_000u64 {
+        fail .BadValue
+    }
+    mut_mobs.paths.clear()
+    for _ in 0..p_n {
+        let k = hr_u32(mut r)?
+        let nn = hr_u32(mut r)?.to_u64()
+        if nn > 10_000u64 {
+            fail .BadValue
+        }
+        let nodes: Vec<xb_math.BlockPos> = Vec.with_capacity(nn)
+        for _ in 0..nn {
+            nodes.push(hr_block_pos(mut r)?)
+        }
+        let next_index = hr_u64(mut r)?
+        let reached_target = hr_bool(mut r)?
+        mut_mobs.paths.insert(k, xb_ai.Path {
+            nodes: move nodes,
+            next_index,
+            reached_target,
+        })
+    }
+    let br_n = hr_u32(mut r)?.to_u64()
+    if br_n > 100_000u64 {
+        fail .BadValue
+    }
+    mut_mobs.brains.clear()
+    for _ in 0..br_n {
+        let k = hr_u32(mut r)?
+        let mem_n = hr_u32(mut r)?.to_u64()
+        if mem_n > 1024u64 {
+            fail .BadValue
+        }
+        let memories: Vec<xb_ai.MemoryEntry> = Vec.with_capacity(mem_n)
+        for _ in 0..mem_n {
+            let key = memory_key_from_u8(hr_u8(mut r)?)
+            let tag = hr_u8(mut r)?
+            let value: xb_ai.MemoryValue = if tag == 0u8 {
+                .BlockPos(hr_block_pos(mut r)?)
+            } else if tag == 1u8 {
+                .EntityId(hr_i32(mut r)?)
+            } else if tag == 2u8 {
+                .Tick(hr_u64(mut r)?)
+            } else {
+                .Flag(hr_bool(mut r)?)
+            }
+            let ttl: Option<u64> = if hr_bool(mut r)? {
+                .Some(hr_u64(mut r)?)
+            } else {
+                .None
+            }
+            memories.push(xb_ai.MemoryEntry {
+                key,
+                value,
+                ttl_ticks: ttl,
+            })
+        }
+        let br = xb_ai.Brain {
+            memories: move memories,
+            active_activity: activity_from_u8(hr_u8(mut r)?),
+            default_activity: activity_from_u8(hr_u8(mut r)?),
+        }
+        mut_mobs.brains.insert(k, move br)
+    }
+    let gs_n = hr_u32(mut r)?.to_u64()
+    if gs_n > 100_000u64 {
+        fail .BadValue
+    }
+    mut_mobs.selectors.clear()
+    for _ in 0..gs_n {
+        let k = hr_u32(mut r)?
+        let slot_n = hr_u32(mut r)?.to_u64()
+        if slot_n > 1024u64 {
+            fail .BadValue
+        }
+        let slots: Vec<xb_ai.GoalSlot> = Vec.with_capacity(slot_n)
+        for _ in 0..slot_n {
+            let priority = hr_i32(mut r)?
+            let kind = goal_kind_from_u8(hr_u8(mut r)?)
+            let flags = hr_u8(mut r)?
+            let active = hr_bool(mut r)?
+            let cooldown = hr_u32(mut r)?
+            slots.push(xb_ai.GoalSlot {
+                priority,
+                kind,
+                flags,
+                active,
+                cooldown,
+            })
+        }
+        let int_n = hr_u32(mut r)?.to_u64()
+        if int_n > 1024u64 {
+            fail .BadValue
+        }
+        let intr: Vec<bool> = Vec.with_capacity(int_n)
+        for _ in 0..int_n {
+            intr.push(hr_bool(mut r)?)
+        }
+        let gs = xb_ai.GoalSelector.new()
+        gs.slots = move slots
+        gs.interruptible = move intr
+        gs.active_flags = hr_u8(mut r)?
+        gs.disabled_flags = hr_u8(mut r)?
+        mut_mobs.selectors.insert(k, move gs)
+    }
+    let mi_n = hr_u32(mut r)?.to_u64()
+    if mi_n > 100_000u64 {
+        fail .BadValue
+    }
+    mut_mobs.move_intents.clear()
+    for _ in 0..mi_n {
+        let k = hr_u32(mut r)?
+        let mi = xb_mobs.MoveIntent {
+            x: hr_f64(mut r)?,
+            y: hr_f64(mut r)?,
+            z: hr_f64(mut r)?,
+            speed: hr_f64(mut r)?,
+        }
+        mut_mobs.move_intents.insert(k, mi)
+    }
+    let mg_n = hr_u32(mut r)?.to_u64()
+    if mg_n > 100_000u64 {
+        fail .BadValue
+    }
+    mut_mobs.melee_gate.clear()
+    for _ in 0..mg_n {
+        let k = hr_u32(mut r)?
+        let tick = hr_u64(mut r)?
+        let chasing = hr_bool(mut r)?
+        mut_mobs.melee_gate.insert(k, (tick, chasing))
+    }
+    let st_n = hr_u32(mut r)?.to_u64()
+    if st_n > 100_000u64 {
+        fail .BadValue
+    }
+    mut_mobs.stroll_targets.clear()
+    for _ in 0..st_n {
+        let k = hr_u32(mut r)?
+        let sx = hr_f64(mut r)?
+        let sy = hr_f64(mut r)?
+        let sz = hr_f64(mut r)?
+        let exp = hr_u64(mut r)?
+        mut_mobs.stroll_targets.insert(k, (sx, sy, sz, exp))
+    }
+    read_map_u32_u64(mut r, mut mut_mobs.look_until)?
+    read_map_u32_f64(mut r, mut mut_mobs.fall_distance)?
+    read_map_u32_u32(mut r, mut mut_mobs.tick_counts)?
+    read_map_u32_u32(mut r, mut mut_mobs.wither_invul)?
+    let w_n = hr_u32(mut r)?.to_u64()
+    if w_n > 100_000u64 {
+        fail .BadValue
+    }
+    mut_mobs.wither_state.clear()
+    for _ in 0..w_n {
+        let k = hr_u32(mut r)?
+        let w = xb_mobs.WitherMemory {
+            target_a: hr_i32(mut r)?,
+            target_b: hr_i32(mut r)?,
+            target_c: hr_i32(mut r)?,
+            next_b: hr_i32(mut r)?,
+            next_c: hr_i32(mut r)?,
+            idle_b: hr_i32(mut r)?,
+            idle_c: hr_i32(mut r)?,
+            main_next: hr_i32(mut r)?,
+            destroy_blocks: hr_i32(mut r)?,
+            invul: hr_i32(mut r)?,
+            last_hurt_by: hr_i32(mut r)?,
+            nav_has: hr_bool(mut r)?,
+            nav_x: hr_f64(mut r)?,
+            nav_y: hr_f64(mut r)?,
+            nav_z: hr_f64(mut r)?,
+            yya: hr_f64(mut r)?,
+            zza: hr_f64(mut r)?,
+            bar_sent: hr_bool(mut r)?,
+            bar_progress: hr_f32(mut r)?,
+            look_until: hr_u64(mut r)?,
+            look_yaw: hr_f32(mut r)?,
+            look_pitch: hr_f32(mut r)?,
+            meta_a: hr_i32(mut r)?,
+            meta_b: hr_i32(mut r)?,
+            meta_c: hr_i32(mut r)?,
+            meta_inv: hr_i32(mut r)?,
+            meta_ready: hr_bool(mut r)?,
+            rng: xb_rng.LegacyRandom {
+                seed: hr_u64(mut r)?,
+                gaussian: xb_rng.Gaussian {
+                    next_next: hr_f64(mut r)?,
+                    have_next: hr_bool(mut r)?,
+                },
+            },
+        }
+        mut_mobs.wither_state.insert(k, w)
+    }
+    let wd_n = hr_u32(mut r)?.to_u64()
+    if wd_n > 100_000u64 {
+        fail .BadValue
+    }
+    mut_mobs.wither_deaths.clear()
+    for _ in 0..wd_n {
+        let eid = hr_u32(mut r)?
+        let wx = hr_f64(mut r)?
+        let wy = hr_f64(mut r)?
+        let wz = hr_f64(mut r)?
+        mut_mobs.wither_deaths.push((eid, wx, wy, wz))
+    }
+    let ws_n = hr_u32(mut r)?.to_u64()
+    if ws_n > 100_000u64 {
+        fail .BadValue
+    }
+    mut_mobs.wither_stars.clear()
+    for _ in 0..ws_n {
+        let k = hr_i32(mut r)?
+        let v = hr_u32(mut r)?
+        mut_mobs.wither_stars.insert(k, v)
+    }
+    // Rebuild lazily-created AI side tables for each live mob row.
+    for i in 0..mut_mobs.hot.len() {
+        let eid = mut_mobs.hot.view_of().entity_id[i]
+        let kind_opt = xb_mobs.MobKind.from_id(mut_mobs.hot.view_of().kind_id[i])
+        if kind_opt is .Some(kind) {
+            let spec = xb_mobs.mob_spec(kind)
+            if !spec.is_vehicle && !mut_mobs.selectors.contains(eid) {
+                mut_mobs.selectors.insert(eid, xb_mobs.default_selector_for_kind(kind))
+            }
+            if kind == .Villager {
+                if !mut_mobs.brains.contains(eid) {
+                    mut_mobs.brains.insert(eid, xb_ai.Brain.new())
+                }
+                if !mut_mobs.villagers.contains(eid) {
+                    mut_mobs.villagers.insert(eid, xb_mobs.VillagerData.new(.None))
+                }
+            } else if kind == .EnderDragon {
+                if !mut_mobs.dragon_phase.contains(eid) {
+                    mut_mobs.dragon_phase.insert(eid, 0u8)
+                }
+            } else if kind == .Warden {
+                if !mut_mobs.warden_anger.contains(eid) {
+                    mut_mobs.warden_anger.insert(eid, 0u16)
+                }
+            }
+        }
+    }
+    srv.stage8.mobs = move mut_mobs
+}
+
+priv fn put_effect_set(mut b: std.bytes.Bytes, set: xb_player.EffectSet) {
+    let kinds: Vec<xb_player.EffectKind> = Vec.with_capacity(16)
+    xb_player.active_kinds(set, mut kinds)
+    put_u32(mut b, kinds.len().to_u32())
+    for i in 0..kinds.len() {
+        let inst = xb_player.get_effect(set, kinds[i]) ?? xb_player.EffectInstance.new(kinds[i], 0u8, 0)
+        put_u32(mut b, inst.kind.to_mc_id())
+        put_u8(mut b, inst.amplifier)
+        put_i32(mut b, inst.duration_ticks)
+        put_bool(mut b, inst.ambient)
+        put_bool(mut b, inst.show_particles)
+        put_bool(mut b, inst.show_icon)
+    }
+}
+
+priv fn read_effect_set(mut r: HotReader) -> xb_player.EffectSet fails { HotBridgeError } {
+    let set = xb_player.EffectSet.new()
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 32u64 {
+        fail .BadValue
+    }
+    for _ in 0..n {
+        let mc_id = hr_u32(mut r)?
+        let amplifier = hr_u8(mut r)?
+        let duration_ticks = hr_i32(mut r)?
+        let ambient = hr_bool(mut r)?
+        let show_particles = hr_bool(mut r)?
+        let show_icon = hr_bool(mut r)?
+        if xb_player.EffectKind.from_mc_id(mc_id) is .Some(kind) {
+            let inst = xb_player.EffectInstance.new(kind, amplifier, duration_ticks)
+            inst.ambient = ambient
+            inst.show_particles = show_particles
+            inst.show_icon = show_icon
+            xb_player.apply(mut set, inst)
+        }
+    }
+    set
+}
+
+priv fn put_stage8(mut b: std.bytes.Bytes, srv: ServerState) fails { HotBridgeError } {
+    put_u64(mut b, srv.stage8.spawner.eligible_chunks)
+    put_i64(mut b, srv.stage8.rng.rng.seed_lo)
+    put_i64(mut b, srv.stage8.rng.rng.seed_hi)
+    put_f64(mut b, srv.stage8.rng.gaussian.next_next)
+    put_bool(mut b, srv.stage8.rng.gaussian.have_next)
+    put_loot_random(mut b, srv.stage8.loot_rng)
+    put_mobs(mut b, srv)?
+    put_u32(mut b, srv.stage8.xp_orbs.len().to_u32())
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let o = srv.stage8.xp_orbs[i]
+        put_i32(mut b, o.entity_id)
+        put_f64(mut b, o.x)
+        put_f64(mut b, o.y)
+        put_f64(mut b, o.z)
+        put_f64(mut b, o.vx)
+        put_f64(mut b, o.vy)
+        put_f64(mut b, o.vz)
+        put_f32(mut b, o.yaw)
+        put_i32(mut b, o.value)
+        put_i32(mut b, o.count)
+        put_u32(mut b, o.age)
+        put_bool(mut b, o.on_ground)
+        put_i32(mut b, o.following)
+        put_bool(mut b, o.alive)
+        put_u8(mut b, o.dim)
+    }
+    put_u32(mut b, srv.stage8.extras.len().to_u32())
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        put_i32(mut b, e.entity_id)
+        put_u8(mut b, e.kind)
+        put_f64(mut b, e.x)
+        put_f64(mut b, e.y)
+        put_f64(mut b, e.z)
+        put_f64(mut b, e.vx)
+        put_f64(mut b, e.vy)
+        put_f64(mut b, e.vz)
+        put_f32(mut b, e.yaw)
+        put_f32(mut b, e.pitch)
+        put_bool(mut b, e.on_ground)
+        put_u32(mut b, e.age)
+        put_i32(mut b, e.fuse)
+        put_i32(mut b, e.size)
+        put_bool(mut b, e.no_ai)
+        put_bool(mut b, e.in_ground)
+        put_bool(mut b, e.alive)
+        put_u8(mut b, e.dim)
+    }
+    let vkeys = srv.stage8.vehicle_state.keys_view()
+    put_u32(mut b, vkeys.len().to_u32())
+    for i in 0..vkeys.len() {
+        let k = vkeys[i]
+        put_u32(mut b, k)
+        if srv.stage8.vehicle_state.get_view(k) is .Some(s) {
+            put_i32(mut b, s.boat_status)
+            put_i32(mut b, s.boat_old_status)
+            put_f64(mut b, s.water_level)
+            put_f32(mut b, s.land_friction)
+            put_f64(mut b, s.out_of_control_ticks)
+            put_f64(mut b, s.last_yd)
+            put_f64(mut b, s.delta_rotation)
+            put_bool(mut b, s.cart_flipped)
+            put_bool(mut b, s.cart_on_rails)
+            put_bool(mut b, s.paddle_left)
+            put_bool(mut b, s.paddle_right)
+            put_f64(mut b, s.fall_distance)
+        }
+    }
+    let pkeys = srv.stage8.vehicle_passengers.keys_view()
+    put_u32(mut b, pkeys.len().to_u32())
+    for i in 0..pkeys.len() {
+        let k = pkeys[i]
+        put_u32(mut b, k)
+        if srv.stage8.vehicle_passengers.get_view(k) is .Some(ps) {
+            put_u32(mut b, ps.len().to_u32())
+            for j in 0..ps.len() {
+                put_i32(mut b, ps[j])
+            }
+        }
+    }
+    put_map_i32_u32(mut b, srv.stage8.rider_vehicle)
+    let dp = srv.stage8.dirty_passenger_vehicles.view_of()
+    put_u32(mut b, dp.len().to_u32())
+    for i in 0..dp.len() {
+        put_u32(mut b, dp[i])
+    }
+    let pmk = srv.stage8.pending_root_mount.keys_view()
+    put_u32(mut b, pmk.len().to_u32())
+    for i in 0..pmk.len() {
+        let k = pmk[i]
+        put_i32(mut b, k)
+        let pair = srv.stage8.pending_root_mount.lookup(k) ?? (0i32, 0i32)
+        put_i32(mut b, pair.0)
+        put_i32(mut b, pair.1)
+    }
+    let rvk = srv.stage8.root_vehicle_cache.keys_view()
+    put_u32(mut b, rvk.len().to_u32())
+    for i in 0..rvk.len() {
+        let k = rvk[i]
+        put_i32(mut b, k)
+        if srv.stage8.root_vehicle_cache.get_view(k) is .Some(c) {
+            let cbuf = std.bytes.Bytes.with_capacity(64)
+            xb_nbt.encode_network(c, mut cbuf) catch {
+                _ => { fail .BadValue },
+            }
+            put_bytes(mut b, cbuf.view_of())
+        }
+    }
+    put_map_i32_u8(mut b, srv.stage8.player_input)
+    put_map_i32_u8(mut b, srv.stage8.player_pickup_delay)
+    put_map_i32_xyz(mut b, srv.stage8.player_vehicle_last_good)
+    put_map_i32_u64(mut b, srv.stage8.player_vehicle_last_reset)
+    put_map_i32_xyz(mut b, srv.stage8.last_sent_extra_pos)
+    let wkeys = srv.stage8.waypoint_rows.keys_view()
+    put_u32(mut b, wkeys.len().to_u32())
+    for i in 0..wkeys.len() {
+        let k = wkeys[i]
+        put_i32(mut b, k)
+        if srv.stage8.waypoint_rows.get_view(k) is .Some(rows) {
+            put_u32(mut b, rows.len().to_u32())
+            for j in 0..rows.len() {
+                let wr = rows[j]
+                put_i32(mut b, wr.source_eid)
+                put_u64(mut b, wr.uuid_most)
+                put_u64(mut b, wr.uuid_least)
+                put_u8(mut b, wr.kind)
+                put_i32(mut b, wr.last_x)
+                put_i32(mut b, wr.last_y)
+                put_i32(mut b, wr.last_z)
+                put_f32(mut b, wr.last_azimuth)
+            }
+        }
+    }
+    let wlkeys = srv.stage8.waypoint_last_pos.keys_view()
+    put_u32(mut b, wlkeys.len().to_u32())
+    for i in 0..wlkeys.len() {
+        let k = wlkeys[i]
+        put_i32(mut b, k)
+        let (x, y, z) = srv.stage8.waypoint_last_pos.get(k) ?? (0, 0, 0)
+        put_i32(mut b, x)
+        put_i32(mut b, y)
+        put_i32(mut b, z)
+    }
+    let dirty = srv.stage8.waypoint_dirty.items_view()
+    put_u32(mut b, dirty.len().to_u32())
+    for i in 0..dirty.len() {
+        put_i32(mut b, dirty[i])
+    }
+    put_map_u64_i32(mut b, srv.stage8.conn_entity)
+    put_map_u32_xyz(mut b, srv.stage8.last_sent_pos)
+    put_map_u32_bool(mut b, srv.stage8.last_sent_on_fire)
+    let mekeys = srv.stage8.mob_effects.keys_view()
+    put_u32(mut b, mekeys.len().to_u32())
+    for i in 0..mekeys.len() {
+        let k = mekeys[i]
+        put_u32(mut b, k)
+        if srv.stage8.mob_effects.get_view(k) is .Some(set) {
+            put_effect_set(mut b, set)
+        }
+    }
+    let edkeys = srv.stage8.entity_dims.keys_view()
+    put_u32(mut b, edkeys.len().to_u32())
+    for i in 0..edkeys.len() {
+        let k = edkeys[i]
+        put_i32(mut b, k)
+        put_u8(mut b, srv.stage8.entity_dims.lookup(k) ?? 0u8)
+    }
+    let nkeys = srv.stage8.mob_nbt_extra.keys_view()
+    put_u32(mut b, nkeys.len().to_u32())
+    for i in 0..nkeys.len() {
+        let k = nkeys[i]
+        put_u32(mut b, k)
+        if srv.stage8.mob_nbt_extra.get_view(k) is .Some(c) {
+            let cbuf = std.bytes.Bytes.with_capacity(64)
+            xb_nbt.encode_network(c, mut cbuf) catch {
+                _ => { fail .BadValue },
+            }
+            put_bytes(mut b, cbuf.view_of())
+        }
+    }
+    let eskeys = srv.stage8.enderman_state.keys_view()
+    put_u32(mut b, eskeys.len().to_u32())
+    for i in 0..eskeys.len() {
+        let k = eskeys[i]
+        put_u32(mut b, k)
+        if srv.stage8.enderman_state.lookup(k) is .Some(st) {
+            put_i32(mut b, st.teleport_time)
+            put_u32(mut b, st.pending_target)
+            put_i32(mut b, st.aggro_time)
+            put_i32(mut b, st.tick_count)
+            put_i32(mut b, st.target_change_tick)
+            put_u32(mut b, st.last_target)
+            put_bool(mut b, st.just_set_target)
+            put_bool(mut b, st.creepy)
+            put_bool(mut b, st.stared_at)
+            put_bool(mut b, st.frozen)
+        }
+    }
+    let sskeys = srv.stage8.shulker_state.keys_view()
+    put_u32(mut b, sskeys.len().to_u32())
+    for i in 0..sskeys.len() {
+        let k = sskeys[i]
+        put_u32(mut b, k)
+        if srv.stage8.shulker_state.lookup(k) is .Some(st) {
+            put_u8(mut b, st.attach_face)
+            put_u8(mut b, st.peek)
+        }
+    }
+    let vkkeys = srv.stage8.vehicle_kinds.keys_view()
+    put_u32(mut b, vkkeys.len().to_u32())
+    for i in 0..vkkeys.len() {
+        let k = vkkeys[i]
+        put_u32(mut b, k)
+        if srv.stage8.vehicle_kinds.get_view(k) is .Some(s) {
+            put_str(mut b, s)
+        }
+    }
+    let vikeys = srv.stage8.vehicle_items.keys_view()
+    put_u32(mut b, vikeys.len().to_u32())
+    for i in 0..vikeys.len() {
+        let k = vikeys[i]
+        put_u32(mut b, k)
+        if srv.stage8.vehicle_items.get_view(k) is .Some(items) {
+            put_stack_list(mut b, items.view_of())?
+        }
+    }
+    put_i32(mut b, srv.stage8.last_summon_eid)
+    put_u8(mut b, srv.stage8.difficulty)
+    put_u8(mut b, srv.stage8.pending_dim)
+    put_u8(mut b, srv.stage8.phys_dim)
+    let vf_keys = srv.stage8.villager_food.keys_view()
+    put_u32(mut b, vf_keys.len().to_u32())
+    for i in 0..vf_keys.len() {
+        let k = vf_keys[i]
+        put_u32(mut b, k)
+        put_i32(mut b, srv.stage8.villager_food.lookup(k) ?? 0i32)
+    }
+    let mi_keys = srv.stage8.mob_inventory.keys_view()
+    put_u32(mut b, mi_keys.len().to_u32())
+    for i in 0..mi_keys.len() {
+        let k = mi_keys[i]
+        put_u32(mut b, k)
+        if srv.stage8.mob_inventory.get_view(k) is .Some(items) {
+            put_stack_list(mut b, items.view_of())?
+        }
+    }
+    let vs_keys = srv.stage8.villager_slept.keys_view()
+    put_u32(mut b, vs_keys.len().to_u32())
+    for i in 0..vs_keys.len() {
+        let k = vs_keys[i]
+        put_u32(mut b, k)
+        put_u64(mut b, srv.stage8.villager_slept.lookup(k) ?? 0u64)
+    }
+    put_map_u32_u16(mut b, srv.stage8.mob_ticks_frozen)
+    put_map_u32_u16(mut b, srv.stage8.mob_barter)
+    put_map_u32_u16(mut b, srv.stage8.mob_zombify_ticks)
+    let to_keys = srv.stage8.trident_owner.keys_view()
+    put_u32(mut b, to_keys.len().to_u32())
+    for i in 0..to_keys.len() {
+        let k = to_keys[i]
+        put_i32(mut b, k)
+        put_i32(mut b, srv.stage8.trident_owner.lookup(k) ?? 0i32)
+    }
+    put_map_i32_u8(mut b, srv.stage8.trident_loyalty)
+    let td_keys = srv.stage8.trident_dealt.keys_view()
+    put_u32(mut b, td_keys.len().to_u32())
+    for i in 0..td_keys.len() {
+        let k = td_keys[i]
+        put_i32(mut b, k)
+        put_bool(mut b, srv.stage8.trident_dealt.lookup(k) ?? false)
+    }
+    let sh_keys = srv.stage8.shriekers.keys_view()
+    put_u32(mut b, sh_keys.len().to_u32())
+    for i in 0..sh_keys.len() {
+        let k = sh_keys[i]
+        put_i64(mut b, k)
+        let (ticks, count) = srv.stage8.shriekers.lookup(k) ?? (0u32, 0u8)
+        put_u32(mut b, ticks)
+        put_u8(mut b, count)
+    }
+    let em_keys = srv.stage8.extra_meta.keys_view()
+    put_u32(mut b, em_keys.len().to_u32())
+    for i in 0..em_keys.len() {
+        let k = em_keys[i]
+        put_i32(mut b, k)
+        let m = srv.stage8.extra_meta.lookup(k) ?? S8ExtraMeta {
+            pickup: 0u8,
+            damage: 0.0,
+            life: 0,
+            crit: false,
+            pierce: 0u8,
+            in_ground_time: 0,
+            owner_hi: 0u64,
+            owner_lo: 0u64,
+            owner_eid: 0i32,
+            item_id: 0u32,
+            accel_power: 0.1,
+            fire_ticks: 0,
+            hp: 0.0f32,
+            fall_distance: 0.0,
+            potion_id: 0u8,
+            life_time: 0,
+            target_x: 0.0,
+            target_y: 0.0,
+            target_z: 0.0,
+            survive: false,
+            impaling: 0u8,
+            channeling: false,
+            loyalty_returning: false,
+            cloud_radius: 3.0f32,
+            cloud_duration: -1,
+            cloud_radius_on_use: 0.0f32,
+            cloud_radius_per_tick: 0.0f32,
+            cloud_duration_on_use: 0,
+            cloud_wait_time: 20,
+            cloud_reapp: 20,
+            cloud_color: -13083194,
+            cloud_waiting: false,
+            cloud_has_effects: false,
+            cloud_dragon_particle: false,
+            spike_sent: false,
+            target_eid: 0,
+            flight_steps: 0,
+            move_dir: 255u8,
+            spawn_after: 0,
+            act_attack_hi: 0u64,
+            act_attack_lo: 0u64,
+            act_attack_time: 0,
+            act_interact_hi: 0u64,
+            act_interact_lo: 0u64,
+            act_interact_time: 0,
+            has_attack: false,
+            has_interaction: false,
+        }
+        put_u8(mut b, m.pickup)
+        put_f64(mut b, m.damage)
+        put_i32(mut b, m.life)
+        put_bool(mut b, m.crit)
+        put_u8(mut b, m.pierce)
+        put_i32(mut b, m.in_ground_time)
+        put_u64(mut b, m.owner_hi)
+        put_u64(mut b, m.owner_lo)
+        put_i32(mut b, m.owner_eid)
+        put_u32(mut b, m.item_id)
+        put_f64(mut b, m.accel_power)
+        put_i32(mut b, m.fire_ticks)
+        put_f32(mut b, m.hp)
+        put_f64(mut b, m.fall_distance)
+        put_u8(mut b, m.potion_id)
+        put_i32(mut b, m.life_time)
+        put_f64(mut b, m.target_x)
+        put_f64(mut b, m.target_y)
+        put_f64(mut b, m.target_z)
+        put_bool(mut b, m.survive)
+        put_u8(mut b, m.impaling)
+        put_bool(mut b, m.channeling)
+        put_bool(mut b, m.loyalty_returning)
+        put_f32(mut b, m.cloud_radius)
+        put_i32(mut b, m.cloud_duration)
+        put_f32(mut b, m.cloud_radius_on_use)
+        put_f32(mut b, m.cloud_radius_per_tick)
+        put_i32(mut b, m.cloud_duration_on_use)
+        put_i32(mut b, m.cloud_wait_time)
+        put_i32(mut b, m.cloud_reapp)
+        put_i32(mut b, m.cloud_color)
+        put_bool(mut b, m.cloud_waiting)
+        put_bool(mut b, m.cloud_has_effects)
+        put_bool(mut b, m.cloud_dragon_particle)
+        put_bool(mut b, m.spike_sent)
+        put_i32(mut b, m.target_eid)
+        put_i32(mut b, m.flight_steps)
+        put_u8(mut b, m.move_dir)
+        put_i64(mut b, m.spawn_after)
+        put_u64(mut b, m.act_attack_hi)
+        put_u64(mut b, m.act_attack_lo)
+        put_i64(mut b, m.act_attack_time)
+        put_u64(mut b, m.act_interact_hi)
+        put_u64(mut b, m.act_interact_lo)
+        put_i64(mut b, m.act_interact_time)
+        put_bool(mut b, m.has_attack)
+        put_bool(mut b, m.has_interaction)
+    }
+    let sea = srv.stage8.sent_extra_add.items_view()
+    put_u32(mut b, sea.len().to_u32())
+    for i in 0..sea.len() {
+        put_i32(mut b, sea[i])
+    }
+    let dec_keys = srv.stage8.dirty_entity_chunks.keys_view()
+    put_u32(mut b, dec_keys.len().to_u32())
+    for i in 0..dec_keys.len() {
+        let k = dec_keys[i]
+        put_i64(mut b, k)
+        put_u8(mut b, srv.stage8.dirty_entity_chunks.lookup(k) ?? 0u8)
+    }
+    let uow = srv.stage8.unreadable_ow.items_view()
+    put_u32(mut b, uow.len().to_u32())
+    for i in 0..uow.len() {
+        put_i64(mut b, uow[i])
+    }
+    let unw = srv.stage8.unreadable_nw.items_view()
+    put_u32(mut b, unw.len().to_u32())
+    for i in 0..unw.len() {
+        put_i64(mut b, unw[i])
+    }
+    let uen = srv.stage8.unreadable_end.items_view()
+    put_u32(mut b, uen.len().to_u32())
+    for i in 0..uen.len() {
+        put_i64(mut b, uen[i])
+    }
+    let vfuel_keys = srv.stage8.vehicle_fuel.keys_view()
+    put_u32(mut b, vfuel_keys.len().to_u32())
+    for i in 0..vfuel_keys.len() {
+        let k = vfuel_keys[i]
+        put_u32(mut b, k)
+        put_i32(mut b, srv.stage8.vehicle_fuel.lookup(k) ?? 0i32)
+    }
+    let vpush_keys = srv.stage8.vehicle_push.keys_view()
+    put_u32(mut b, vpush_keys.len().to_u32())
+    for i in 0..vpush_keys.len() {
+        let k = vpush_keys[i]
+        put_u32(mut b, k)
+        let (px, pz) = srv.stage8.vehicle_push.lookup(k) ?? (0.0, 0.0)
+        put_f64(mut b, px)
+        put_f64(mut b, pz)
+    }
+    let vtnt_keys = srv.stage8.vehicle_tnt_fuse.keys_view()
+    put_u32(mut b, vtnt_keys.len().to_u32())
+    for i in 0..vtnt_keys.len() {
+        let k = vtnt_keys[i]
+        put_u32(mut b, k)
+        put_i32(mut b, srv.stage8.vehicle_tnt_fuse.lookup(k) ?? -1i32)
+    }
+    let ven_keys = srv.stage8.vehicle_enabled.keys_view()
+    put_u32(mut b, ven_keys.len().to_u32())
+    for i in 0..ven_keys.len() {
+        let k = ven_keys[i]
+        put_u32(mut b, k)
+        put_bool(mut b, srv.stage8.vehicle_enabled.lookup(k) ?? true)
+    }
+    let vmeta_keys = srv.stage8.vehicle_fuel_meta.keys_view()
+    put_u32(mut b, vmeta_keys.len().to_u32())
+    for i in 0..vmeta_keys.len() {
+        let k = vmeta_keys[i]
+        put_u32(mut b, k)
+        put_bool(mut b, srv.stage8.vehicle_fuel_meta.lookup(k) ?? false)
+    }
+    let mlph_keys = srv.stage8.mob_last_player_hurt.keys_view()
+    put_u32(mut b, mlph_keys.len().to_u32())
+    for i in 0..mlph_keys.len() {
+        let k = mlph_keys[i]
+        put_u32(mut b, k)
+        let (conn_raw, hurt_tick) = srv.stage8.mob_last_player_hurt.lookup(k) ?? (0u64, 0u64)
+        put_u64(mut b, conn_raw)
+        put_u64(mut b, hurt_tick)
+    }
+    put_u32(mut b, srv.stage8.nat_generated.len().to_u32())
+    for i in 0..srv.stage8.nat_generated.len() {
+        put_i64(mut b, srv.stage8.nat_generated[i])
+    }
+    for d in 0..3u64 {
+        put_chunk_compounds(mut b, srv.stage8.suspended_entities[d])?
+    }
+    put_map_u32_u32(mut b, srv.stage8.mob_love_cause)
+    put_map_u32_u8(mut b, srv.stage8.pending_jockeys)
+    put_map_u32_u16(mut b, srv.stage8.mob_freeze_ticks)
+    put_set_u32(mut b, srv.stage8.catalyst_consumed_xp)
+    put_map_u32_u64(mut b, srv.stage8.warden_vibration_cooldown)
+    put_map_u32_u64(mut b, srv.stage8.warden_recent_projectile)
+    put_map_u32_i64(mut b, srv.stage8.warden_disturbance)
+    put_set_i32(mut b, srv.stage8.item_portal_inside)
+    let tkeys = srv.stage8.tracking.tracked.keys_view()
+    put_u32(mut b, tkeys.len().to_u32())
+    for i in 0..tkeys.len() {
+        let cid = tkeys[i]
+        put_u64(mut b, cid)
+        if srv.stage8.tracking.tracked.get_view(cid) is .Some(set) {
+            let iv = set.items_view()
+            put_u32(mut b, iv.len().to_u32())
+            for j in 0..iv.len() {
+                put_i32(mut b, iv[j])
+            }
+        } else {
+            put_u32(mut b, 0u32)
+        }
+    }
+    let ikeys = srv.stage8.tracking.item_dims.keys_view()
+    put_u32(mut b, ikeys.len().to_u32())
+    for i in 0..ikeys.len() {
+        put_i32(mut b, ikeys[i])
+        put_u8(mut b, srv.stage8.tracking.item_dims.lookup(ikeys[i]) ?? 0u8)
+    }
+    put_map_i32_i32(mut b, srv.stage8.tracking.entity_types)
+}
+
+priv fn read_stage8(mut r: HotReader, mut srv: ServerState) fails { HotBridgeError } {
+    let eligible = hr_u64(mut r)?
+    srv.stage8.spawner = xb_mobs.MobSpawnerEngine.new(eligible)
+    let rlo = hr_i64(mut r)?
+    let rhi = hr_i64(mut r)?
+    let rnn = hr_f64(mut r)?
+    let rhn = hr_bool(mut r)?
+    srv.stage8.rng = xb_rng.XoroshiroRandom {
+        rng: xb_rng.Xoroshiro128PlusPlus.new(rlo, rhi),
+        gaussian: xb_rng.Gaussian { next_next: rnn, have_next: rhn },
+    }
+    read_loot_random(mut r, mut srv.stage8.loot_rng)?
+    read_mobs(mut r, mut srv)?
+    let xn = hr_u32(mut r)?.to_u64()
+    if xn > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.xp_orbs.clear()
+    for _ in 0..xn {
+        srv.stage8.xp_orbs.push(S8XpOrb {
+            entity_id: hr_i32(mut r)?,
+            x: hr_f64(mut r)?,
+            y: hr_f64(mut r)?,
+            z: hr_f64(mut r)?,
+            vx: hr_f64(mut r)?,
+            vy: hr_f64(mut r)?,
+            vz: hr_f64(mut r)?,
+            yaw: hr_f32(mut r)?,
+            value: hr_i32(mut r)?,
+            count: hr_i32(mut r)?,
+            age: hr_u32(mut r)?,
+            on_ground: hr_bool(mut r)?,
+            following: hr_i32(mut r)?,
+            alive: hr_bool(mut r)?,
+            dim: hr_u8(mut r)?,
+        })
+    }
+    let en = hr_u32(mut r)?.to_u64()
+    if en > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.extras.clear()
+    for _ in 0..en {
+        srv.stage8.extras.push(S8ExtraEntity {
+            entity_id: hr_i32(mut r)?,
+            kind: hr_u8(mut r)?,
+            x: hr_f64(mut r)?,
+            y: hr_f64(mut r)?,
+            z: hr_f64(mut r)?,
+            vx: hr_f64(mut r)?,
+            vy: hr_f64(mut r)?,
+            vz: hr_f64(mut r)?,
+            yaw: hr_f32(mut r)?,
+            pitch: hr_f32(mut r)?,
+            on_ground: hr_bool(mut r)?,
+            age: hr_u32(mut r)?,
+            fuse: hr_i32(mut r)?,
+            size: hr_i32(mut r)?,
+            no_ai: hr_bool(mut r)?,
+            in_ground: hr_bool(mut r)?,
+            alive: hr_bool(mut r)?,
+            dim: hr_u8(mut r)?,
+        })
+    }
+    let vn = hr_u32(mut r)?.to_u64()
+    if vn > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.vehicle_state.clear()
+    for _ in 0..vn {
+        let k = hr_u32(mut r)?
+        let s = S8VehicleState {
+            boat_status: hr_i32(mut r)?,
+            boat_old_status: hr_i32(mut r)?,
+            water_level: hr_f64(mut r)?,
+            land_friction: hr_f32(mut r)?,
+            out_of_control_ticks: hr_f64(mut r)?,
+            last_yd: hr_f64(mut r)?,
+            delta_rotation: hr_f64(mut r)?,
+            cart_flipped: hr_bool(mut r)?,
+            cart_on_rails: hr_bool(mut r)?,
+            paddle_left: hr_bool(mut r)?,
+            paddle_right: hr_bool(mut r)?,
+            fall_distance: hr_f64(mut r)?,
+        }
+        srv.stage8.vehicle_state.insert(k, move s)
+    }
+    let pn = hr_u32(mut r)?.to_u64()
+    if pn > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.vehicle_passengers.clear()
+    for _ in 0..pn {
+        let k = hr_u32(mut r)?
+        let cnt = hr_u32(mut r)?.to_u64()
+        if cnt > 1024u64 {
+            fail .BadValue
+        }
+        let ps: Vec<i32> = Vec.with_capacity(cnt)
+        for _ in 0..cnt {
+            ps.push(hr_i32(mut r)?)
+        }
+        srv.stage8.vehicle_passengers.insert(k, move ps)
+    }
+    read_map_i32_u32(mut r, mut srv.stage8.rider_vehicle)?
+    let dp_n = hr_u32(mut r)?.to_u64()
+    if dp_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.dirty_passenger_vehicles.clear()
+    for _ in 0..dp_n {
+        srv.stage8.dirty_passenger_vehicles.push(hr_u32(mut r)?)
+    }
+    let pmk_n = hr_u32(mut r)?.to_u64()
+    if pmk_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.pending_root_mount.clear()
+    for _ in 0..pmk_n {
+        let k = hr_i32(mut r)?
+        let a = hr_i32(mut r)?
+        let f = hr_i32(mut r)?
+        srv.stage8.pending_root_mount.insert(k, (a, f))
+    }
+    let rvk_n = hr_u32(mut r)?.to_u64()
+    if rvk_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.root_vehicle_cache.clear()
+    for _ in 0..rvk_n {
+        let k = hr_i32(mut r)?
+        let raw = hr_bytes(mut r)?
+        if raw.len() > 0 {
+            let comp_res: Result<xb_nbt.NbtCompound, xb_nbt.NbtError> = try {
+                .Ok(xb_nbt.decode_network(raw.view_of())?)
+            } catch {
+                e => .Err(e),
+            }
+            let .Ok(comp) = comp_res else {
+                fail .BadValue
+            }
+            srv.stage8.root_vehicle_cache.insert(k, move comp)
+        }
+    }
+    read_map_i32_u8(mut r, mut srv.stage8.player_input)?
+    read_map_i32_u8(mut r, mut srv.stage8.player_pickup_delay)?
+    read_map_i32_xyz(mut r, mut srv.stage8.player_vehicle_last_good)?
+    read_map_i32_u64(mut r, mut srv.stage8.player_vehicle_last_reset)?
+    read_map_i32_xyz(mut r, mut srv.stage8.last_sent_extra_pos)?
+    let wn = hr_u32(mut r)?.to_u64()
+    if wn > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.waypoint_rows.clear()
+    for _ in 0..wn {
+        let k = hr_i32(mut r)?
+        let cnt = hr_u32(mut r)?.to_u64()
+        if cnt > 4096u64 {
+            fail .BadValue
+        }
+        let rows: Vec<S8WaypointConn> = Vec.with_capacity(cnt)
+        for _ in 0..cnt {
+            rows.push(S8WaypointConn {
+                source_eid: hr_i32(mut r)?,
+                uuid_most: hr_u64(mut r)?,
+                uuid_least: hr_u64(mut r)?,
+                kind: hr_u8(mut r)?,
+                last_x: hr_i32(mut r)?,
+                last_y: hr_i32(mut r)?,
+                last_z: hr_i32(mut r)?,
+                last_azimuth: hr_f32(mut r)?,
+            })
+        }
+        srv.stage8.waypoint_rows.insert(k, move rows)
+    }
+    let wln = hr_u32(mut r)?.to_u64()
+    if wln > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.waypoint_last_pos.clear()
+    for _ in 0..wln {
+        let k = hr_i32(mut r)?
+        let x = hr_i32(mut r)?
+        let y = hr_i32(mut r)?
+        let z = hr_i32(mut r)?
+        srv.stage8.waypoint_last_pos.insert(k, (x, y, z))
+    }
+    let dn = hr_u32(mut r)?.to_u64()
+    if dn > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.waypoint_dirty.clear()
+    for _ in 0..dn {
+        let _ = srv.stage8.waypoint_dirty.insert(hr_i32(mut r)?)
+    }
+    read_map_u64_i32(mut r, mut srv.stage8.conn_entity)?
+    read_map_u32_xyz(mut r, mut srv.stage8.last_sent_pos)?
+    read_map_u32_bool(mut r, mut srv.stage8.last_sent_on_fire)?
+    let me_n = hr_u32(mut r)?.to_u64()
+    if me_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.mob_effects.clear()
+    for _ in 0..me_n {
+        let k = hr_u32(mut r)?
+        let set = read_effect_set(mut r)?
+        srv.stage8.mob_effects.insert(k, move set)
+    }
+    let ed_n = hr_u32(mut r)?.to_u64()
+    if ed_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.entity_dims.clear()
+    for _ in 0..ed_n {
+        let k = hr_i32(mut r)?
+        let dim = hr_u8(mut r)?
+        if dim > 2u8 {
+            fail .BadValue
+        }
+        srv.stage8.entity_dims.insert(k, dim)
+    }
+    let nb_n = hr_u32(mut r)?.to_u64()
+    if nb_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.mob_nbt_extra.clear()
+    for _ in 0..nb_n {
+        let k = hr_u32(mut r)?
+        let raw = hr_bytes(mut r)?
+        if raw.len() == 0 {
+            srv.stage8.mob_nbt_extra.insert(k, xb_nbt.NbtCompound.new())
+        } else {
+            let comp_res: Result<xb_nbt.NbtCompound, xb_nbt.NbtError> = try {
+                .Ok(xb_nbt.decode_network(raw.view_of())?)
+            } catch {
+                e => .Err(e),
+            }
+            let .Ok(comp) = comp_res else {
+                fail .BadValue
+            }
+            srv.stage8.mob_nbt_extra.insert(k, move comp)
+        }
+    }
+    let es_n = hr_u32(mut r)?.to_u64()
+    if es_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.enderman_state.clear()
+    for _ in 0..es_n {
+        let k = hr_u32(mut r)?
+        let st = EndermanState.new()
+        st.teleport_time = hr_i32(mut r)?
+        st.pending_target = hr_u32(mut r)?
+        st.aggro_time = hr_i32(mut r)?
+        st.tick_count = hr_i32(mut r)?
+        st.target_change_tick = hr_i32(mut r)?
+        st.last_target = hr_u32(mut r)?
+        st.just_set_target = hr_bool(mut r)?
+        st.creepy = hr_bool(mut r)?
+        st.stared_at = hr_bool(mut r)?
+        st.frozen = hr_bool(mut r)?
+        srv.stage8.enderman_state.insert(k, st)
+    }
+    let ss_n = hr_u32(mut r)?.to_u64()
+    if ss_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.shulker_state.clear()
+    for _ in 0..ss_n {
+        let k = hr_u32(mut r)?
+        let st = ShulkerState.new()
+        st.attach_face = hr_u8(mut r)?
+        st.peek = hr_u8(mut r)?
+        srv.stage8.shulker_state.insert(k, st)
+    }
+    let vk_n = hr_u32(mut r)?.to_u64()
+    if vk_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.vehicle_kinds.clear()
+    for _ in 0..vk_n {
+        let k = hr_u32(mut r)?
+        let name = hr_str(mut r)?
+        srv.stage8.vehicle_kinds.insert(k, name)
+    }
+    let vi_n = hr_u32(mut r)?.to_u64()
+    if vi_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.vehicle_items.clear()
+    for _ in 0..vi_n {
+        let k = hr_u32(mut r)?
+        let items = read_stack_list(mut r, 256u64)?
+        srv.stage8.vehicle_items.insert(k, move items)
+    }
+    srv.stage8.last_summon_eid = hr_i32(mut r)?
+    srv.stage8.difficulty = hr_u8(mut r)?
+    let pending_dim = hr_u8(mut r)?
+    if pending_dim > 2u8 {
+        fail .BadValue
+    }
+    srv.stage8.pending_dim = pending_dim
+    let phys_dim = hr_u8(mut r)?
+    if phys_dim > 2u8 {
+        fail .BadValue
+    }
+    srv.stage8.phys_dim = phys_dim
+    let vf_n = hr_u32(mut r)?.to_u64()
+    if vf_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.villager_food.clear()
+    for _ in 0..vf_n {
+        let k = hr_u32(mut r)?
+        let v = hr_i32(mut r)?
+        srv.stage8.villager_food.insert(k, v)
+    }
+    let mi_n = hr_u32(mut r)?.to_u64()
+    if mi_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.mob_inventory.clear()
+    for _ in 0..mi_n {
+        let k = hr_u32(mut r)?
+        let items = read_stack_list(mut r, 256u64)?
+        srv.stage8.mob_inventory.insert(k, move items)
+    }
+    let vs_n = hr_u32(mut r)?.to_u64()
+    if vs_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.villager_slept.clear()
+    for _ in 0..vs_n {
+        let k = hr_u32(mut r)?
+        let v = hr_u64(mut r)?
+        srv.stage8.villager_slept.insert(k, v)
+    }
+    read_map_u32_u16(mut r, mut srv.stage8.mob_ticks_frozen)?
+    read_map_u32_u16(mut r, mut srv.stage8.mob_barter)?
+    read_map_u32_u16(mut r, mut srv.stage8.mob_zombify_ticks)?
+    let to_n = hr_u32(mut r)?.to_u64()
+    if to_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.trident_owner.clear()
+    for _ in 0..to_n {
+        let k = hr_i32(mut r)?
+        let v = hr_i32(mut r)?
+        srv.stage8.trident_owner.insert(k, v)
+    }
+    read_map_i32_u8(mut r, mut srv.stage8.trident_loyalty)?
+    let td_n = hr_u32(mut r)?.to_u64()
+    if td_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.trident_dealt.clear()
+    for _ in 0..td_n {
+        let k = hr_i32(mut r)?
+        let v = hr_bool(mut r)?
+        srv.stage8.trident_dealt.insert(k, v)
+    }
+    let sh_n = hr_u32(mut r)?.to_u64()
+    if sh_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.shriekers.clear()
+    for _ in 0..sh_n {
+        let k = hr_i64(mut r)?
+        let ticks = hr_u32(mut r)?
+        let count = hr_u8(mut r)?
+        srv.stage8.shriekers.insert(k, (ticks, count))
+    }
+    let em_n = hr_u32(mut r)?.to_u64()
+    if em_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.extra_meta.clear()
+    for _ in 0..em_n {
+        let k = hr_i32(mut r)?
+        let m = S8ExtraMeta {
+            pickup: hr_u8(mut r)?,
+            damage: hr_f64(mut r)?,
+            life: hr_i32(mut r)?,
+            crit: hr_bool(mut r)?,
+            pierce: hr_u8(mut r)?,
+            in_ground_time: hr_i32(mut r)?,
+            owner_hi: hr_u64(mut r)?,
+            owner_lo: hr_u64(mut r)?,
+            owner_eid: hr_i32(mut r)?,
+            item_id: hr_u32(mut r)?,
+            accel_power: hr_f64(mut r)?,
+            fire_ticks: hr_i32(mut r)?,
+            hp: hr_f32(mut r)?,
+            fall_distance: hr_f64(mut r)?,
+            potion_id: hr_u8(mut r)?,
+            life_time: hr_i32(mut r)?,
+            target_x: hr_f64(mut r)?,
+            target_y: hr_f64(mut r)?,
+            target_z: hr_f64(mut r)?,
+            survive: hr_bool(mut r)?,
+            impaling: hr_u8(mut r)?,
+            channeling: hr_bool(mut r)?,
+            loyalty_returning: hr_bool(mut r)?,
+            cloud_radius: hr_f32(mut r)?,
+            cloud_duration: hr_i32(mut r)?,
+            cloud_radius_on_use: hr_f32(mut r)?,
+            cloud_radius_per_tick: hr_f32(mut r)?,
+            cloud_duration_on_use: hr_i32(mut r)?,
+            cloud_wait_time: hr_i32(mut r)?,
+            cloud_reapp: hr_i32(mut r)?,
+            cloud_color: hr_i32(mut r)?,
+            cloud_waiting: hr_bool(mut r)?,
+            cloud_has_effects: hr_bool(mut r)?,
+            cloud_dragon_particle: hr_bool(mut r)?,
+            spike_sent: hr_bool(mut r)?,
+            target_eid: hr_i32(mut r)?,
+            flight_steps: hr_i32(mut r)?,
+            move_dir: hr_u8(mut r)?,
+            spawn_after: hr_i64(mut r)?,
+            act_attack_hi: hr_u64(mut r)?,
+            act_attack_lo: hr_u64(mut r)?,
+            act_attack_time: hr_i64(mut r)?,
+            act_interact_hi: hr_u64(mut r)?,
+            act_interact_lo: hr_u64(mut r)?,
+            act_interact_time: hr_i64(mut r)?,
+            has_attack: hr_bool(mut r)?,
+            has_interaction: hr_bool(mut r)?,
+        }
+        srv.stage8.extra_meta.insert(k, m)
+    }
+    let sea_n = hr_u32(mut r)?.to_u64()
+    if sea_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.sent_extra_add.clear()
+    for _ in 0..sea_n {
+        let _ = srv.stage8.sent_extra_add.insert(hr_i32(mut r)?)
+    }
+    let dec_n = hr_u32(mut r)?.to_u64()
+    if dec_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.dirty_entity_chunks.clear()
+    for _ in 0..dec_n {
+        let k = hr_i64(mut r)?
+        let d = hr_u8(mut r)?
+        if d > 2u8 {
+            fail .BadValue
+        }
+        srv.stage8.dirty_entity_chunks.insert(k, d)
+    }
+    let uow_n = hr_u32(mut r)?.to_u64()
+    if uow_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.unreadable_ow.clear()
+    for _ in 0..uow_n {
+        let _ = srv.stage8.unreadable_ow.insert(hr_i64(mut r)?)
+    }
+    let unw_n = hr_u32(mut r)?.to_u64()
+    if unw_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.unreadable_nw.clear()
+    for _ in 0..unw_n {
+        let _ = srv.stage8.unreadable_nw.insert(hr_i64(mut r)?)
+    }
+    let uen_n = hr_u32(mut r)?.to_u64()
+    if uen_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.unreadable_end.clear()
+    for _ in 0..uen_n {
+        let _ = srv.stage8.unreadable_end.insert(hr_i64(mut r)?)
+    }
+    let vfuel_n = hr_u32(mut r)?.to_u64()
+    if vfuel_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.vehicle_fuel.clear()
+    for _ in 0..vfuel_n {
+        let k = hr_u32(mut r)?
+        let v = hr_i32(mut r)?
+        srv.stage8.vehicle_fuel.insert(k, v)
+    }
+    let vpush_n = hr_u32(mut r)?.to_u64()
+    if vpush_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.vehicle_push.clear()
+    for _ in 0..vpush_n {
+        let k = hr_u32(mut r)?
+        let px = hr_f64(mut r)?
+        let pz = hr_f64(mut r)?
+        srv.stage8.vehicle_push.insert(k, (px, pz))
+    }
+    let vtnt_n = hr_u32(mut r)?.to_u64()
+    if vtnt_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.vehicle_tnt_fuse.clear()
+    for _ in 0..vtnt_n {
+        let k = hr_u32(mut r)?
+        let v = hr_i32(mut r)?
+        srv.stage8.vehicle_tnt_fuse.insert(k, v)
+    }
+    let ven_n = hr_u32(mut r)?.to_u64()
+    if ven_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.vehicle_enabled.clear()
+    for _ in 0..ven_n {
+        let k = hr_u32(mut r)?
+        let v = hr_bool(mut r)?
+        srv.stage8.vehicle_enabled.insert(k, v)
+    }
+    let vmeta_n = hr_u32(mut r)?.to_u64()
+    if vmeta_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.vehicle_fuel_meta.clear()
+    for _ in 0..vmeta_n {
+        let k = hr_u32(mut r)?
+        let v = hr_bool(mut r)?
+        srv.stage8.vehicle_fuel_meta.insert(k, v)
+    }
+    let mlph_n = hr_u32(mut r)?.to_u64()
+    if mlph_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.mob_last_player_hurt.clear()
+    for _ in 0..mlph_n {
+        let k = hr_u32(mut r)?
+        let conn_raw = hr_u64(mut r)?
+        let hurt_tick = hr_u64(mut r)?
+        srv.stage8.mob_last_player_hurt.insert(k, (conn_raw, hurt_tick))
+    }
+    let ng_n = hr_u32(mut r)?.to_u64()
+    if ng_n > 1_000_000u64 {
+        fail .BadValue
+    }
+    srv.stage8.nat_generated.clear()
+    for _ in 0..ng_n {
+        srv.stage8.nat_generated.push(hr_i64(mut r)?)
+    }
+    for d in 0..3u64 {
+        srv.stage8.suspended_entities[d] = read_chunk_compounds(mut r)?
+    }
+    read_map_u32_u32(mut r, mut srv.stage8.mob_love_cause)?
+    read_map_u32_u8(mut r, mut srv.stage8.pending_jockeys)?
+    read_map_u32_u16(mut r, mut srv.stage8.mob_freeze_ticks)?
+    read_set_u32(mut r, mut srv.stage8.catalyst_consumed_xp)?
+    read_map_u32_u64(mut r, mut srv.stage8.warden_vibration_cooldown)?
+    read_map_u32_u64(mut r, mut srv.stage8.warden_recent_projectile)?
+    read_map_u32_i64(mut r, mut srv.stage8.warden_disturbance)?
+    read_set_i32(mut r, mut srv.stage8.item_portal_inside)?
+    srv.stage8.tracking.tracked.clear()
+    let tn = hr_u32(mut r)?.to_u64()
+    if tn > 100_000u64 {
+        fail .BadValue
+    }
+    for _ in 0..tn {
+        let cid = hr_u64(mut r)?
+        let sn = hr_u32(mut r)?.to_u64()
+        if sn > 1_000_000u64 {
+            fail .BadValue
+        }
+        let set: Set<i32> = Set.new()
+        for _ in 0..sn {
+            let _ = set.insert(hr_i32(mut r)?)
+        }
+        srv.stage8.tracking.tracked.insert(cid, move set)
+    }
+    srv.stage8.tracking.item_dims.clear()
+    let in_n = hr_u32(mut r)?.to_u64()
+    if in_n > 1_000_000u64 {
+        fail .BadValue
+    }
+    for _ in 0..in_n {
+        let eid = hr_i32(mut r)?
+        let dim = hr_u8(mut r)?
+        srv.stage8.tracking.item_dims.insert(eid, dim)
+    }
+    read_map_i32_i32(mut r, mut srv.stage8.tracking.entity_types)?
+}
+
+priv fn find_handoff_index(handoff: xb_net.ReactorHandoff, conn_id: u64) -> Option<u64> {
+    for i in 0..handoff.conns.len() {
+        if handoff.conns[i].conn_id == conn_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_handoff_conn(handoff: xb_net.ReactorHandoff, conn_id: u64) -> Option<i32> {
+    match find_handoff_index(handoff, conn_id) {
+        .Some(i) => .Some(handoff.conns[i].fd),
+        .None => .None,
+    }
+}
+
+/// Encodes the full play-session + live-world snapshot. Fails if any play
+/// connection is missing from the reactor handoff (so no play connection is
+/// ever dropped) or if a session/stream record cannot be read.
+pub fn encode_hot_snapshot(
+    mut srv: ServerState,
+    handoff: xb_net.ReactorHandoff,
+) -> Vec<u8> fails { HotBridgeError } {
+    // `save_all_world` flushes departed players before the snapshot is taken;
+    // anything still queued would be lost across the handoff.
+    if !srv.departed_players.is_empty() {
+        fail .BadValue
+    }
+    let b = std.bytes.Bytes.with_capacity(4096)
+    for i in 0..8 {
+        put_u8(mut b, HOT_SNAPSHOT_MAGIC[i])
+    }
+    put_u32(mut b, HOT_SNAPSHOT_SCHEMA)
+    put_i32(mut b, xb_proto.PROTOCOL_VERSION)
+    put_u64(mut b, 0u64)
+    put_u64(mut b, 0u64)
+    put_u64(mut b, srv.tick)
+    put_i32(mut b, srv.next_entity_id)
+    put_i32(mut b, srv.next_teleport_id)
+    put_i32(mut b, srv.next_query_id)
+    put_i64(mut b, srv.next_keepalive_id)
+    put_i32(mut b, srv.next_container_id)
+    put_u64(mut b, handoff.next_id)
+    put_u32(mut b, handoff.bound_port.to_u32())
+    put_u8(mut b, srv.difficulty)
+    put_i64(mut b, srv.initial_world_time)
+    put_i64(mut b, srv.uuid_salt)
+    put_i64(mut b, srv.initial_day_time)
+    put_f64(mut b, srv.spawn_x)
+    put_f64(mut b, srv.spawn_y)
+    put_f64(mut b, srv.spawn_z)
+    put_u8(mut b, srv.active_dim)
+
+    let op_view = srv.ops.items_view()
+    put_u32(mut b, op_view.len().to_u32())
+    for i in 0..op_view.len() {
+        put_str(mut b, op_view[i])
+    }
+    let vp_keys = srv.vanished_players.keys_view()
+    put_u32(mut b, vp_keys.len().to_u32())
+    for i in 0..vp_keys.len() {
+        let k = vp_keys[i]
+        put_u64(mut b, k)
+        put_u8(mut b, srv.vanished_players.get(k) ?? 0u8)
+    }
+    let ms_keys = srv.mounted_seats.keys_view()
+    put_u32(mut b, ms_keys.len().to_u32())
+    for i in 0..ms_keys.len() {
+        let k = ms_keys[i]
+        put_u64(mut b, k)
+        let (x, y, z, seat) = srv.mounted_seats.get(k) ?? (0.0, 0.0, 0.0, 0u8)
+        put_f64(mut b, x)
+        put_f64(mut b, y)
+        put_f64(mut b, z)
+        put_u8(mut b, seat)
+    }
+    let pd_keys = srv.player_data_memory.keys_view()
+    put_u32(mut b, pd_keys.len().to_u32())
+    for i in 0..pd_keys.len() {
+        let k = pd_keys[i]
+        put_str(mut b, k)
+        if srv.player_data_memory.get_view(k) is .Some(c) {
+            let cbuf = std.bytes.Bytes.with_capacity(64)
+            xb_nbt.encode_network(c, mut cbuf) catch {
+                _ => { fail .BadValue },
+            }
+            put_bytes(mut b, cbuf.view_of())
+        }
+    }
+
+    put_extra(mut b, srv.extra)
+    put_stage7(mut b, srv)?
+    put_stage9(mut b, srv)
+    put_stage10(mut b, srv)?
+    put_stage6(mut b, srv)?
+    for code in 1u8..3u8 {
+        let used = if code == 1u8 { srv.stage10.nether_blocks.is_some() } else { srv.stage10.end_blocks.is_some() }
+        let entered = if used { dim_enter(mut srv, dim_of_code(code)) } else { false }
+        put_bool(mut b, entered)
+        if entered {
+            put_stage6(mut b, srv)?
+            dim_leave(mut srv)
+        }
+    }
+    put_stage8(mut b, srv)?
+    put_projectiles(mut b, srv)
+    put_ground_stacks(mut b, srv)?
+    put_entities(mut b, srv)
+    put_tracker(mut b, srv)
+    put_craft_tables(mut b, srv.craft_tables)?
+    put_anvils(mut b, srv.anvils)?
+    put_ender_chests(mut b, srv.ender_chests)?
+    put_enchanting(mut b, srv.enchant_sessions)?
+    put_stonecutter(mut b, srv.stonecutter_sessions)?
+    put_grindstone(mut b, srv.grindstone_sessions)?
+    put_merchants(mut b, srv.merchant_sessions)?
+
+    let play_ids = srv.play_conns.items_view()
+    put_u32(mut b, play_ids.len().to_u32())
+    for i in 0..play_ids.len() {
+        let cid = play_ids[i]
+        let .Some(hi) = find_handoff_index(handoff, cid) else {
+            fail .BadValue
+        }
+        let hc = handoff.conns[hi]
+        let .Some(s) = srv.sessions.get_view(cid) else {
+            fail .BadValue
+        }
+        if s.phase != .Play {
+            fail .BadValue
+        }
+        put_u64(mut b, cid)
+        put_str(mut b, hc.peer)
+        put_i32(mut b, hc.compression_threshold)
+        put_bytes(mut b, hc.unread_inbound.view_of())
+        put_bytes(mut b, hc.unsent_outbound.view_of())
+        // Streamer state (overworld or secondary-dimension streamer) is restored.
+        let stream_is_dim: u8 = if srv.stage10.dim_streamer.get_player_view(cid).is_some() { 1u8 } else { 0u8 }
+        put_u8(mut b, stream_is_dim)
+        if stream_is_dim == 1u8 {
+            match srv.stage10.dim_streamer.get_player_view(cid) {
+                .Some(pv) => {
+                    put_i32(mut b, pv.center.x)
+                    put_i32(mut b, pv.center.z)
+                    put_u8(mut b, pv.view_distance)
+                    put_f32(mut b, pv.desired_chunks_per_tick)
+                    let loaded = pv.loaded.items_view()
+                    put_u32(mut b, loaded.len().to_u32())
+                    for j in 0..loaded.len() {
+                        put_i64(mut b, loaded[j])
+                    }
+                    put_u32(mut b, pv.pending_send.len().to_u32())
+                    for j in 0..pv.pending_send.len() {
+                        put_i32(mut b, pv.pending_send[j].x)
+                        put_i32(mut b, pv.pending_send[j].z)
+                    }
+                },
+                .None => {
+                    fail .BadValue
+                },
+            }
+        } else {
+            match srv.streamer.get_player_view(cid) {
+                .Some(pv) => {
+                    put_i32(mut b, pv.center.x)
+                    put_i32(mut b, pv.center.z)
+                    put_u8(mut b, pv.view_distance)
+                    put_f32(mut b, pv.desired_chunks_per_tick)
+                    let loaded = pv.loaded.items_view()
+                    put_u32(mut b, loaded.len().to_u32())
+                    for j in 0..loaded.len() {
+                        put_i64(mut b, loaded[j])
+                    }
+                    put_u32(mut b, pv.pending_send.len().to_u32())
+                    for j in 0..pv.pending_send.len() {
+                        put_i32(mut b, pv.pending_send[j].x)
+                        put_i32(mut b, pv.pending_send[j].z)
+                    }
+                },
+                .None => {
+                    let cpos = xb_math.BlockPos.new(floor_to_i32(s.x), floor_to_i32(s.y), floor_to_i32(s.z)).chunk_pos()
+                    put_i32(mut b, cpos.x)
+                    put_i32(mut b, cpos.z)
+                    put_u8(mut b, srv.config.clamped_view_distance())
+                    put_f32(mut b, xb_world_sim.DEFAULT_CHUNKS_PER_TICK)
+                    put_u32(mut b, 0u32)
+                    put_u32(mut b, 0u32)
+                },
+            }
+        }
+        put_session(mut b, s)?
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Restores every encoded field into `srv` (which must already have completed
+/// `open_world_persistence`) and returns the descriptor set for adoption.
+pub fn restore_hot_snapshot(
+    mut srv: ServerState,
+    blob: [u8],
+    conn_fds: Map<u64, i32>,
+    listener_fd: i32,
+) -> xb_net.ReactorHandoff needs { std.sys.Fs } fails { HotBridgeError } {
+    if blob.len() < 16u64 {
+        fail .Truncated
+    }
+    let r = hr_new(blob)
+    for i in 0..8 {
+        if blob[i] != HOT_SNAPSHOT_MAGIC[i] {
+            fail .BadMagic
+        }
+    }
+    r.pos = 8
+    let schema = hr_u32(mut r)?
+    if schema != HOT_SNAPSHOT_SCHEMA {
+        fail .BadVersion
+    }
+    let _protocol = hr_i32(mut r)?
+    let _generation = hr_u64(mut r)?
+    let _freeze_ms = hr_u64(mut r)?
+    srv.tick = hr_u64(mut r)?
+    srv.next_entity_id = hr_i32(mut r)?
+    srv.next_teleport_id = hr_i32(mut r)?
+    srv.next_query_id = hr_i32(mut r)?
+    srv.next_keepalive_id = hr_i64(mut r)?
+    srv.next_container_id = hr_i32(mut r)?
+    let next_conn_id = hr_u64(mut r)?
+    let listener_port = hr_u32(mut r)?.to_u16()
+    srv.difficulty = hr_u8(mut r)?
+    srv.initial_world_time = hr_i64(mut r)?
+    srv.uuid_salt = hr_i64(mut r)?
+    srv.initial_day_time = hr_i64(mut r)?
+    srv.spawn_x = hr_f64(mut r)?
+    srv.spawn_y = hr_f64(mut r)?
+    srv.spawn_z = hr_f64(mut r)?
+    let restored_active_dim = hr_u8(mut r)?
+
+    let op_n = hr_u32(mut r)?.to_u64()
+    if op_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.ops.clear()
+    for _ in 0..op_n {
+        let name = hr_str(mut r)?
+        let _ = srv.ops.insert(name)
+    }
+    let vp_n = hr_u32(mut r)?.to_u64()
+    if vp_n > 1_000_000u64 {
+        fail .BadValue
+    }
+    srv.vanished_players.clear()
+    for _ in 0..vp_n {
+        let k = hr_u64(mut r)?
+        let v = hr_u8(mut r)?
+        srv.vanished_players.insert(k, v)
+    }
+    let ms_n = hr_u32(mut r)?.to_u64()
+    if ms_n > 1_000_000u64 {
+        fail .BadValue
+    }
+    srv.mounted_seats.clear()
+    for _ in 0..ms_n {
+        let k = hr_u64(mut r)?
+        let x = hr_f64(mut r)?
+        let y = hr_f64(mut r)?
+        let z = hr_f64(mut r)?
+        let seat = hr_u8(mut r)?
+        srv.mounted_seats.insert(k, (x, y, z, seat))
+    }
+    let pd_n = hr_u32(mut r)?.to_u64()
+    if pd_n > 100_000u64 {
+        fail .BadValue
+    }
+    srv.player_data_memory.clear()
+    for _ in 0..pd_n {
+        let k = hr_str(mut r)?
+        let raw = hr_bytes(mut r)?
+        if raw.len() == 0 {
+            srv.player_data_memory.insert(k, xb_nbt.NbtCompound.new())
+        } else {
+            let comp_res: Result<xb_nbt.NbtCompound, xb_nbt.NbtError> = try {
+                .Ok(xb_nbt.decode_network(raw.view_of())?)
+            } catch {
+                e => .Err(e),
+            }
+            let .Ok(comp) = comp_res else {
+                fail .BadValue
+            }
+            srv.player_data_memory.insert(k, move comp)
+        }
+    }
+    read_extra(mut r, mut srv)?
+
+    read_stage7(mut r, mut srv)?
+    adv_sync_restore(mut srv)
+    srv.stage7.adv_index.clear()
+    srv.stage7.adv_last_inside.clear()
+    srv.stage7.adv_fall_start.clear()
+    srv.stage7.adv_fall_explosion_cause.clear()
+    srv.stage7.adv_lev_start.clear()
+    srv.stage7.adv_lava_ride_start.clear()
+    srv.stage7.adv_cure_cause.clear()
+    if srv.stage7.forced_chunks.get_view(0i64) is .Some(fset) {
+        let fitems = fset.items_view()
+        for i in 0..fitems.len() {
+            let cp = xb_math.ChunkPos.unpack_long(fitems[i])
+            let _ = srv.tickets.add_ticket(cp, .Forced, .None)
+        }
+    }
+    read_stage9(mut r, mut srv)?
+    let (nw_keys, end_keys) = read_stage10(mut r, mut srv)?
+    // Disk owns secondary-dimension chunk blocks; reload the chunks that were
+    // loaded at handoff. Snapshot entities restored below replace disk entities.
+    for i in 0..nw_keys.len() {
+        let _ = persistence_load_dim_chunk(mut srv, .Nether, xb_math.ChunkPos.unpack_long(nw_keys[i]))
+    }
+    for i in 0..end_keys.len() {
+        let _ = persistence_load_dim_chunk(mut srv, .TheEnd, xb_math.ChunkPos.unpack_long(end_keys[i]))
+    }
+    read_stage6(mut r, mut srv)?
+    s6_rt_ensure_tags(mut srv)
+    for code in 1u8..3u8 {
+        let has_dim_blocks = hr_bool(mut r)?
+        if has_dim_blocks {
+            if !dim_enter(mut srv, dim_of_code(code)) {
+                fail .BadValue
+            }
+            read_stage6(mut r, mut srv)?
+            s6_rt_ensure_tags(mut srv)
+            dim_leave(mut srv)
+        }
+    }
+    for code in 1u8..3u8 {
+        let used = if code == 1u8 {
+            srv.stage10.nether_blocks.is_some()
+        } else {
+            srv.stage10.end_blocks.is_some()
+        }
+        if used && dim_enter(mut srv, dim_of_code(code)) {
+            let dim_chunk_keys = srv.world.chunks.keys_view()
+            for i in 0..dim_chunk_keys.len() {
+                let cpos = xb_math.ChunkPos.unpack_long(dim_chunk_keys[i])
+                if srv.light.get_chunk_light(cpos) is .None {
+                    srv.light.init_chunk(srv.world, cpos)
+                }
+            }
+            dim_leave(mut srv)
+        }
+    }
+    read_stage8(mut r, mut srv)?
+    read_projectiles(mut r, mut srv)?
+    read_ground_stacks(mut r, mut srv)?
+    read_entities(mut r, mut srv)?
+    read_tracker(mut r, mut srv)?
+    read_craft_tables(mut r, mut srv)?
+    read_anvils(mut r, mut srv)?
+    read_ender_chests(mut r, mut srv)?
+    read_enchanting(mut r, mut srv)?
+    read_stonecutter(mut r, mut srv)?
+    read_grindstone(mut r, mut srv)?
+    read_merchants(mut r, mut srv)?
+
+    let conn_n = hr_u32(mut r)?.to_u64()
+    if conn_n > 100_000u64 {
+        fail .BadValue
+    }
+    let hconns: Vec<xb_net.HandoffConn> = Vec.with_capacity(conn_n)
+    let stream_ids: Vec<u64> = Vec.with_capacity(conn_n)
+    let stream_cx: Vec<i32> = Vec.with_capacity(conn_n)
+    let stream_cz: Vec<i32> = Vec.with_capacity(conn_n)
+    let stream_vd: Vec<u8> = Vec.with_capacity(conn_n)
+    let stream_desired: Vec<f32> = Vec.with_capacity(conn_n)
+    let stream_loaded: Vec<Vec<i64>> = Vec.with_capacity(conn_n)
+    let stream_is_dim: Vec<u8> = Vec.with_capacity(conn_n)
+    srv.play_conns.clear()
+    srv.sessions.clear()
+    srv.entity_to_conn.clear()
+    for _ in 0..conn_n {
+        let cid = hr_u64(mut r)?
+        let peer = hr_str(mut r)?
+        let threshold = hr_i32(mut r)?
+        let unread = hr_bytes(mut r)?
+        let unsent = hr_bytes(mut r)?
+        let is_dim = hr_u8(mut r)?
+        let cx = hr_i32(mut r)?
+        let cz = hr_i32(mut r)?
+        let vd = hr_u8(mut r)?
+        let desired = hr_f32(mut r)?
+        let loaded_n = hr_u32(mut r)?.to_u64()
+        if loaded_n > 1_000_000u64 {
+            fail .BadValue
+        }
+        let loaded_keys: Vec<i64> = Vec.with_capacity(loaded_n)
+        for _ in 0..loaded_n {
+            loaded_keys.push(hr_i64(mut r)?)
+        }
+        let pending_n = hr_u32(mut r)?.to_u64()
+        if pending_n > 1_000_000u64 {
+            fail .BadValue
+        }
+        for _ in 0..pending_n {
+            let _ = hr_i32(mut r)?
+            let _ = hr_i32(mut r)?
+        }
+        let sess = read_session(mut r, cid, peer.clone())?
+        if sess.entity_handle is .Some(h) {
+            let slot = h.slot.to_u64()
+            let rows = srv.entities.rows.view_of()
+            if slot >= srv.entities.rows.len() || rows.entity_id[slot] != sess.entity_id {
+                fail .BadValue
+            }
+        }
+        let fd_opt = conn_fds.lookup(cid)
+        let .Some(fd) = fd_opt else {
+            fail .BadValue
+        }
+        hconns.push(xb_net.HandoffConn {
+            conn_id: cid,
+            fd,
+            peer: peer.clone(),
+            compression_threshold: threshold,
+            unread_inbound: move unread,
+            unsent_outbound: move unsent,
+        })
+        stream_ids.push(cid)
+        stream_cx.push(cx)
+        stream_cz.push(cz)
+        stream_vd.push(vd)
+        stream_desired.push(desired)
+        stream_loaded.push(move loaded_keys)
+        stream_is_dim.push(is_dim)
+        let eid = sess.entity_id
+        let _ = srv.play_conns.insert(cid)
+        srv.entity_to_conn.insert(eid, cid)
+        srv.sessions.insert(cid, move sess)
+    }
+
+    // Rebuild the chunk streamers and prune pending chunks already loaded.
+    srv.streamer = xb_world_sim.ChunkStreamer.new()
+    srv.stage10.dim_streamer = xb_world_sim.ChunkStreamer.new()
+    for i in 0..stream_ids.len() {
+        let cid = stream_ids[i]
+        let center = xb_math.ChunkPos.new(stream_cx[i], stream_cz[i])
+        let entered: Vec<xb_math.ChunkPos> = Vec.with_capacity(64)
+        let in_other_dim = stage10_player_dim(srv.stage10, cid) != .Overworld
+        let _ = stream_is_dim[i]
+        if in_other_dim {
+            srv.stage10.dim_streamer.add_player(cid, center, stream_vd[i], mut entered)
+            srv.stage10.dim_streamer.restore_loaded_keys(cid, stream_loaded[i].view_of())
+            srv.stage10.dim_streamer.on_chunk_batch_received(cid, stream_desired[i])
+        } else {
+            srv.streamer.add_player(cid, center, stream_vd[i], mut entered)
+            srv.streamer.restore_loaded_keys(cid, stream_loaded[i].view_of())
+            for j in 0..entered.len() {
+                let _ = srv.tickets.add_ticket(entered[j], .PlayerView, .None)
+            }
+            srv.streamer.on_chunk_batch_received(cid, stream_desired[i])
+        }
+    }
+
+    // Rebuild the plugin-visible player cache from restored sessions.
+    srv.players_cache = new_players_cache()
+    let restored_ids = snapshot_play_conns(srv)
+    for i in 0..restored_ids.len() {
+        let cid = restored_ids[i]
+        let key_opt: Option<str> = .None
+        if srv.sessions.get_view(cid) is .Some(s) {
+            let snap = player_snapshot_from_session(s)
+            players_cache_upsert(mut srv.players_cache, clone_player_snapshot(snap))
+            key_opt = .Some(s.uuid.to_dashed_str())
+        }
+        if key_opt is .Some(key) {
+            adv_ensure_index(mut srv, key)
+        }
+    }
+
+    // Prune stale tracking entries for connections not in play_conns while
+    // keeping every live player's tracked baseline verbatim (zero duplicate AddEntity).
+    let tracked_stale: Vec<u64> = []
+    {
+        let tkeys = srv.stage8.tracking.tracked.keys_view()
+        for i in 0..tkeys.len() {
+            let cid = tkeys[i]
+            if !srv.play_conns.contains(cid) {
+                tracked_stale.push(cid)
+            }
+        }
+    }
+    for i in 0..tracked_stale.len() {
+        let _ = srv.stage8.tracking.tracked.remove(tracked_stale[i])
+    }
+    // Reconcile every live connection on the first post-resume tick so any
+    // scan_now dropped across handoff completes immediately without waiting for tick % 3.
+    srv.stage8.tracking.scan_now.clear()
+    tr_mark_all_scan_now(mut srv)
+
+    srv.active_dim = restored_active_dim
+    // Clients kept their scoreboard/teams across the handoff: record the
+    // restored state as already sent so nothing is replayed.
+    sb_seed_baseline(mut srv)
+    xb_net.ReactorHandoff {
+        listener_fd,
+        bound_port: listener_port,
+        next_id: next_conn_id,
+        conns: move hconns,
+    }
+}
+
+// ---------------------------------------------------------------------------
+priv fn memory_key_to_u8(k: xb_ai.MemoryKey) -> u8 {
+    match k {
+        .HomePos => 0u8,
+        .JobSitePos => 1u8,
+        .MeetingPoint => 2u8,
+        .AttackTarget => 3u8,
+        .HurtBy => 4u8,
+        .NearestVisiblePlayer => 5u8,
+        .WalkTarget => 6u8,
+        .LookTarget => 7u8,
+        .LastSlept => 8u8,
+        .LastWorked => 9u8,
+        .AngryAt => 10u8,
+        .RoarTarget => 11u8,
+    }
+}
+
+priv fn memory_key_from_u8(v: u8) -> xb_ai.MemoryKey {
+    match v {
+        0u8 => .HomePos,
+        1u8 => .JobSitePos,
+        2u8 => .MeetingPoint,
+        3u8 => .AttackTarget,
+        4u8 => .HurtBy,
+        5u8 => .NearestVisiblePlayer,
+        6u8 => .WalkTarget,
+        7u8 => .LookTarget,
+        8u8 => .LastSlept,
+        9u8 => .LastWorked,
+        10u8 => .AngryAt,
+        _ => .RoarTarget,
+    }
+}
+
+priv fn activity_to_u8(a: xb_ai.Activity) -> u8 {
+    match a {
+        .Core => 0u8,
+        .Idle => 1u8,
+        .Work => 2u8,
+        .Meet => 3u8,
+        .Rest => 4u8,
+        .Fight => 5u8,
+        .Panic => 6u8,
+        .Raid => 7u8,
+    }
+}
+
+priv fn activity_from_u8(v: u8) -> xb_ai.Activity {
+    match v {
+        0u8 => .Core,
+        1u8 => .Idle,
+        2u8 => .Work,
+        3u8 => .Meet,
+        4u8 => .Rest,
+        5u8 => .Fight,
+        6u8 => .Panic,
+        _ => .Raid,
+    }
+}
+
+priv fn goal_kind_to_u8(k: xb_ai.GoalKind) -> u8 {
+    match k {
+        .Float => 0u8,
+        .Panic => 1u8,
+        .MeleeAttack => 2u8,
+        .RangedBowAttack => 3u8,
+        .FollowTarget => 4u8,
+        .RandomStroll => 5u8,
+        .LookAtPlayer => 6u8,
+        .Breed => 7u8,
+        .Tempt => 8u8,
+        .FleeSun => 9u8,
+        .AvoidEntity => 10u8,
+        .NearestAttackableTarget => 11u8,
+        .HurtByTarget => 12u8,
+    }
+}
+
+priv fn goal_kind_from_u8(v: u8) -> xb_ai.GoalKind {
+    match v {
+        0u8 => .Float,
+        1u8 => .Panic,
+        2u8 => .MeleeAttack,
+        3u8 => .RangedBowAttack,
+        4u8 => .FollowTarget,
+        5u8 => .RandomStroll,
+        6u8 => .LookAtPlayer,
+        7u8 => .Breed,
+        8u8 => .Tempt,
+        9u8 => .FleeSun,
+        10u8 => .AvoidEntity,
+        11u8 => .NearestAttackableTarget,
+        _ => .HurtByTarget,
+    }
+}
+

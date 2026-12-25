@@ -1,0 +1,234 @@
+/// Thin CLI driver for the `command_parse` and `command_exec` differential parity oracles.
+/// Delegates all Brigadier tree, parser, validator, error, suggestion, and execution
+/// logic to `xb_commands`.
+namespace xb_probe
+
+// ---------------------------------------------------------------------------
+// Probe IO / fixture path helpers (oracle-only; live runtime never uses cache paths)
+// ---------------------------------------------------------------------------
+
+priv fn ocm_read_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("read error"),
+        std.Malformed { .. } => return .Err("invalid utf-8"),
+    }
+    .Ok(text)
+}
+
+priv fn ocm_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn ocm_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn ocm_load_tree(resources_dir: str) -> xb_commands.OcmTree needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        "${resources_dir}/commands.json",
+        "${resources_dir}/tree.json",
+        "vanilla-data/data/commands.json",
+        "../vanilla-data/data/commands.json",
+        "beichenmc/vanilla-data/data/commands.json",
+        ".vanilla-cache/26.4.1/generated/reports/commands.json",
+    ]
+    for i in 0..candidates.len() {
+        if ocm_exists(candidates[i]) {
+            match ocm_read_text(candidates[i]) {
+                .Ok(t) => {
+                    let tree = xb_commands.ocm_load_tree_from_json(t)
+                    if tree.ok {
+                        return tree
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+    }
+    xb_commands.ocm_fallback_tree()
+}
+
+priv fn ocm_load_lang(resources_dir: str) -> xb_commands.OcmLang needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        "${resources_dir}/en_us.json",
+        "vanilla-data/data/en_us.json",
+        "../vanilla-data/data/en_us.json",
+        "beichenmc/vanilla-data/data/en_us.json",
+    ]
+    for ci in 0..candidates.len() {
+        if !ocm_exists(candidates[ci]) {
+            continue
+        }
+        let text = match ocm_read_text(candidates[ci]) {
+            .Ok(t) => t,
+            .Err(_) => continue,
+        }
+        let lang = xb_commands.ocm_load_lang_from_json(text)
+        if lang.ok {
+            return lang
+        }
+    }
+    xb_commands.ocm_empty_lang()
+}
+
+priv fn ocm_load_regs(resources_dir: str) -> xb_commands.OcmRegs needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        "${resources_dir}/registries.json",
+        ".local/parity/26.4.1/command-parse/registries.json",
+        "vanilla-data/data/registries.json",
+        "../vanilla-data/data/registries.json",
+        "beichenmc/vanilla-data/data/registries.json",
+    ]
+    for ci in 0..candidates.len() {
+        if !ocm_exists(candidates[ci]) {
+            continue
+        }
+        let text = match ocm_read_text(candidates[ci]) {
+            .Ok(t) => t,
+            .Err(_) => continue,
+        }
+        let regs = xb_commands.ocm_load_regs_from_json(text)
+        if regs.ok {
+            return regs
+        }
+    }
+    xb_commands.ocm_empty_regs()
+}
+
+// ---------------------------------------------------------------------------
+// command_parse entrypoint
+// ---------------------------------------------------------------------------
+
+pub fn run_oracle_command_parse(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3u64 {
+        write_stderr_line("usage: parity-probe command_parse <corpus.txt> <permission> <out.jsonl>")
+        return 2u8
+    }
+    let op_u32: u32 = try {
+        std.num.parse_u32(args[1])?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            write_stderr_line("parity-probe: permission must be a number: ${args[1]}")
+            return 2u8
+        },
+    }
+    let op: u8 = op_u32.to_u8()
+    let text = match ocm_read_text(args[0]) {
+        .Ok(t) => t,
+        .Err(e) => {
+            write_stderr_line("parity-probe command_parse: ${args[0]}: $e")
+            return 2u8
+        },
+    }
+    let resources_dir = ""
+    let tree = ocm_load_tree(resources_dir)
+    let lang = ocm_load_lang(resources_dir)
+    let regs = ocm_load_regs(resources_dir)
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2u64 + 128u64)
+    let lines = text.lines()
+    for li in 0..lines.len() {
+        let line = lines[li]
+        let ok = xb_commands.ocm_parse_ok(tree, regs, line, op, lang)
+        let parse_part = if ok {
+            "{\"ok\":true,\"nodes\":[]}"
+        } else {
+            let (msg, cur) = xb_commands.ocm_parse_failure(tree, regs, line, op, lang)
+            let cur2 = if cur < 0i64 { -1i64 } else { xb_commands.ocm_utf16_off(line, cur.to_u64()) }
+            "{\"ok\":false,\"error\":${xb_commands.ocm_json_str(msg)},\"cursor\":$cur2}"
+        }
+        let s = xb_commands.ocm_suggest(tree, line, op, regs, lang)
+        out.push_str("{\"in\":${xb_commands.ocm_json_str(line)},\"parse\":$parse_part,\"sugg\":{\"start\":${s.start},\"end\":${s.end},\"list\":[")
+        for si in 0..s.texts.len() {
+            if si > 0u64 { out.push_str(",") }
+            out.push_str(xb_commands.ocm_json_str(s.texts[si]))
+        }
+        out.push_str("]}}\n")
+    }
+    let out_text = out.to_str() ?? ""
+    if !ocm_write_text(args[2], out_text) {
+        write_stderr_line("parity-probe command_parse: ${args[2]}: write error")
+        return 2u8
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// command_exec entrypoint
+// ---------------------------------------------------------------------------
+
+pub fn run_oracle_command_exec(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 2u64 {
+        write_stderr_line("usage: parity-probe command_exec <script.jsonl> <out.jsonl>")
+        return 2u8
+    }
+    let text = match ocm_read_text(args[0]) {
+        .Ok(t) => t,
+        .Err(e) => {
+            write_stderr_line("parity-probe command_exec: ${args[0]}: $e")
+            return 2u8
+        },
+    }
+    let resources_dir = ""
+    let tree = ocm_load_tree(resources_dir)
+    let regs = ocm_load_regs(resources_dir)
+    let lang = ocm_load_lang(resources_dir)
+    let st = xb_commands.ocm_exec_state_new()
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2u64 + 128u64)
+    let lines = text.lines()
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.trim().is_empty() {
+            continue
+        }
+        let bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(bytes.view_of())
+        if !(xb_commands.ocm_jkind(c) is .Object) {
+            write_stderr_line("parity-probe command_exec: script line ${li + 1u64}: invalid json")
+            return 2u8
+        }
+        let op = xb_commands.ocm_opt_str(c, "op") ?? ""
+        if op != "cmd" {
+            continue
+        }
+        let command = xb_commands.ocm_opt_str(c, "cmd") ?? ""
+        let record = xb_commands.ocm_opt_bool(c, "record") ?? true
+        let (success, value, msgs) = xb_commands.ocm_exec_command(mut st, command, tree, regs, lang)
+        if record {
+            out.push_str("{\"cmd\":${xb_commands.ocm_json_str(command)},\"messages\":[")
+            for mi in 0..msgs.len() {
+                if mi > 0u64 { out.push_str(",") }
+                out.push_str(xb_commands.ocm_json_str(msgs[mi]))
+            }
+            out.push_str("],\"results\":[")
+            let is_parse_err = false
+            for mi in 0..msgs.len() {
+                if msgs[mi].contains("<--[HERE]") {
+                    is_parse_err = true
+                }
+            }
+            if !is_parse_err {
+                if !success && value == std.i32.MIN {
+                    // no result reported
+                } else if success {
+                    out.push_str("[true,$value]")
+                } else {
+                    out.push_str("[false,0]")
+                }
+            }
+            out.push_str("]}\n")
+        }
+    }
+    let out_text = out.to_str() ?? ""
+    if !ocm_write_text(args[1], out_text) {
+        write_stderr_line("parity-probe command_exec: ${args[1]}: write error")
+        return 2u8
+    }
+    0u8
+}

@@ -1,0 +1,1912 @@
+/// Cuboid region model, spatial chunk-grid index, flag inheritance, evaluation,
+/// formatting, and persistence helpers for `xb_regions`.
+///
+/// All live state is stored directly in `HotPluginContext` (`kv`, `lists`, `flags`,
+/// `counters`, `persisted_data`) so regions, selections, flags, and chunk indices
+/// survive live `/xreload` swaps verbatim. Every string stored in `ctx` is copied with
+/// `xb_api.own_str(...)` so unloading an old `.so` never leaves dangling pointers.
+namespace xb_regions
+
+pub const PLUGIN_VERSION: str = "0.1.0"
+pub const GLOBAL_REGION_ID: str = "__global__"
+pub const DEFAULT_WORLD_NAME: str = "world"
+
+// Runtime state keys in `HotPluginContext`.
+pub const KEY_VERSION: str = "rg:ver"
+pub const KEY_WORLDS: str = "rg:worlds"
+pub const KEY_TOTAL_REGIONS: str = "rg:cnt"
+pub const KEY_MOVE_FLAG_COUNT: str = "rg:move_flag_cnt"
+pub const KEY_CMD_FLAG_COUNT: str = "rg:cmd_flag_cnt"
+pub const KEY_RELOADS: str = "rg:reloads"
+
+// Host-persisted KV keys in `ctx.persisted_data`.
+pub const PERSIST_WORLDS: str = "worlds"
+
+// Flag kind discriminants.
+pub const FLAG_KIND_UNKNOWN: u8 = 0u8
+pub const FLAG_KIND_STATE: u8 = 1u8
+pub const FLAG_KIND_STRING: u8 = 2u8
+pub const FLAG_KIND_LIST: u8 = 3u8
+pub const FLAG_KIND_LOCATION: u8 = 4u8
+
+/// Decoded cuboid or global region metadata stored in `ctx.kv["rg:r:<world>:<id>"]`.
+pub struct RegionMeta {
+    pub id: str,
+    pub world: str,
+    pub is_global: bool,
+    pub min_x: i32,
+    pub min_y: i32,
+    pub min_z: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+    pub max_z: i32,
+    pub priority: i32,
+    pub parent: str,
+}
+
+/// Decoded integer block coordinate with owning world name.
+pub struct BlockPos {
+    pub world: str,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+/// Decoded region teleport target stored in flag `"teleport"`.
+pub struct TeleportPoint {
+    pub world: str,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+/// ASCII-lowercases `s` while leaving non-ASCII bytes intact.
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Replaces ASCII underscores `'_'` with hyphens `'-'` and lowercases.
+pub fn normalize_flag_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = trimmed.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else if ch == 95u8 {
+            b.push_byte(45u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Normalizes a world name for keys and lookups (empty defaults to `"world"`).
+pub fn normalize_world(raw: str) -> str {
+    let low = to_ascii_lower(raw.trim())
+    if low.is_empty() {
+        return xb_api.own_str(DEFAULT_WORLD_NAME)
+    }
+    low
+}
+
+/// Returns `true` if `a < b` lexicographically by byte value.
+pub fn str_less_than(a: str, b: str) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    let limit = if na < nb { na } else { nb }
+    for i in 0u64..limit {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+    }
+    na < nb
+}
+
+/// Splits `s` on ASCII spaces and tabs, skipping empty tokens.
+pub fn split_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let trimmed = s.trim()
+    let n = trimmed.len()
+    let start: u64 = 0u64
+    let in_tok = false
+    for i in 0u64..n {
+        let ch = trimmed.byte(i)
+        let is_ws = ch == 32u8 || ch == 9u8
+        if is_ws {
+            if in_tok {
+                out.push(xb_api.own_str(trimmed[start..i]))
+                in_tok = false
+            }
+        } else if !in_tok {
+            start = i
+            in_tok = true
+        }
+    }
+    if in_tok {
+        out.push(xb_api.own_str(trimmed[start..n]))
+    }
+    out
+}
+
+/// Joins string slices with `sep`.
+pub fn join_str_vec(items: [str], sep: str) -> str {
+    if items.is_empty() {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            b.push_str(sep)
+        }
+        b.push_str(items[i])
+    }
+    b.into_str_lossy()
+}
+
+/// Joins `tokens[start..]` with single spaces, preserving original case.
+pub fn join_tokens_from(tokens: [str], start: u64) -> str {
+    if start >= tokens.len() {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    for i in start..tokens.len() {
+        if i > start {
+            b.push_byte(32u8)
+        }
+        b.push_str(tokens[i])
+    }
+    b.into_str_lossy()
+}
+
+/// Splits a comma-separated string into non-empty owned entries.
+pub fn split_csv(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    let owned = xb_api.own_str(trimmed)
+    let parts = owned.split(",")
+    for i in 0u64..parts.len() {
+        let item = parts[i].trim()
+        if !item.is_empty() {
+            out.push(xb_api.own_str(item))
+        }
+    }
+    out
+}
+
+/// Parses a list of command names (comma or space separated), lowercased without leading `'/'`.
+pub fn parse_cmd_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let start: u64 = 0u64
+    let in_tok = false
+    for i in 0u64..n {
+        let ch = raw.byte(i)
+        let is_sep = ch == 32u8 || ch == 9u8 || ch == 44u8
+        if is_sep {
+            if in_tok {
+                let tok = xb_api.own_str(raw[start..i])
+                let norm = normalize_cmd_name(tok)
+                if !norm.is_empty() && !out.contains(norm) {
+                    out.push(xb_api.own_str(norm))
+                }
+                in_tok = false
+            }
+        } else if !in_tok {
+            start = i
+            in_tok = true
+        }
+    }
+    if in_tok {
+        let tok = xb_api.own_str(raw[start..n])
+        let norm = normalize_cmd_name(tok)
+        if !norm.is_empty() && !out.contains(norm) {
+            out.push(xb_api.own_str(norm))
+        }
+    }
+    out
+}
+
+/// Lowercases a command name and strips leading `'/'` characters.
+pub fn normalize_cmd_name(raw: str) -> str {
+    let t = raw.trim()
+    let n = t.len()
+    let start: u64 = 0u64
+    while start < n && t.byte(start) == 47u8 {
+        start += 1u64
+    }
+    if start >= n {
+        return ""
+    }
+    let body = xb_api.own_str(t[start..n])
+    to_ascii_lower(body)
+}
+
+/// Escapes backslashes, newlines, and carriage returns for line-oriented persistence.
+pub fn escape_persisted_value(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch == 92u8 {
+            b.push_str("\\\\")
+        } else if ch == 10u8 {
+            b.push_str("\\n")
+        } else if ch == 13u8 {
+            b.push_str("\\r")
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Unescapes values written by `escape_persisted_value`.
+pub fn unescape_persisted_value(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let ch = s.byte(i)
+        if ch == 92u8 && i + 1u64 < n {
+            let nxt = s.byte(i + 1u64)
+            if nxt == 92u8 {
+                b.push_byte(92u8)
+                i += 2u64
+                continue
+            } else if nxt == 110u8 {
+                b.push_byte(10u8)
+                i += 2u64
+                continue
+            } else if nxt == 114u8 {
+                b.push_byte(13u8)
+                i += 2u64
+                continue
+            }
+        }
+        b.push_byte(ch)
+        i += 1u64
+    }
+    b.into_str_lossy()
+}
+
+pub fn parse_i64_safe(s: str) -> Option<i64> {
+    let opt: Option<i64> = try {
+        .Some(std.num.parse_i64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    opt
+}
+
+pub fn parse_i32_safe(s: str) -> Option<i32> {
+    match parse_i64_safe(s) {
+        .Some(v) => {
+            if v < -2147483648i64 || v > 2147483647i64 {
+                .None
+            } else {
+                .Some(v.to_i32())
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn parse_f64_safe(s: str) -> Option<f64> {
+    let opt: Option<f64> = try {
+        .Some(std.num.parse_f64(s.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    opt
+}
+
+/// Floors a floating-point coordinate to `i32` block coordinate.
+pub fn floor_to_i32(v: f64) -> i32 {
+    let t = v.to_i64()
+    if v < t.to_f64() {
+        (t - 1i64).to_i32()
+    } else {
+        t.to_i32()
+    }
+}
+
+/// Euclidean floor-division by 16 for chunk coordinates (handles negatives cleanly).
+pub fn floor_div_16(v: i32) -> i32 {
+    let x = v.to_i64()
+    if x >= 0i64 {
+        (x / 16i64).to_i32()
+    } else {
+        ((x - 15i64) / 16i64).to_i32()
+    }
+}
+
+/// Validates and normalizes a region ID (`1..=64` ASCII `[a-z0-9_-]`).
+pub fn validate_region_id(raw: str) -> Option<str> {
+    let low = to_ascii_lower(raw.trim())
+    let n = low.len()
+    if n == 0u64 || n > 64u64 {
+        return .None
+    }
+    for i in 0u64..n {
+        let ch = low.byte(i)
+        let ok = (ch >= 48u8 && ch <= 57u8)
+            || (ch >= 97u8 && ch <= 122u8)
+            || ch == 95u8
+            || ch == 45u8
+        if !ok {
+            return .None
+        }
+    }
+    .Some(low)
+}
+
+/// Normalizes a region ID for lookup without failing on format.
+pub fn normalize_region_lookup(raw: str) -> str {
+    to_ascii_lower(raw.trim())
+}
+
+/// Canonicalizes a supported flag name or returns `""` if unsupported.
+pub fn canonical_flag_name(raw: str) -> str {
+    let norm = normalize_flag_name(raw)
+    if norm == "build"
+        || norm == "block-break"
+        || norm == "block-place"
+        || norm == "interact"
+        || norm == "use"
+        || norm == "chest-access"
+        || norm == "pvp"
+        || norm == "invincible"
+        || norm == "fall-damage"
+        || norm == "entry"
+        || norm == "exit"
+        || norm == "greeting"
+        || norm == "farewell"
+        || norm == "entry-deny-message"
+        || norm == "blocked-cmds"
+        || norm == "allowed-cmds"
+        || norm == "teleport" {
+        return norm
+    }
+    ""
+}
+
+/// Returns the flag value kind discriminant for a canonical flag name.
+pub fn flag_kind(flag: str) -> u8 {
+    if flag == "build"
+        || flag == "block-break"
+        || flag == "block-place"
+        || flag == "interact"
+        || flag == "use"
+        || flag == "chest-access"
+        || flag == "pvp"
+        || flag == "invincible"
+        || flag == "fall-damage"
+        || flag == "entry"
+        || flag == "exit" {
+        return FLAG_KIND_STATE
+    }
+    if flag == "greeting" || flag == "farewell" || flag == "entry-deny-message" {
+        return FLAG_KIND_STRING
+    }
+    if flag == "blocked-cmds" || flag == "allowed-cmds" {
+        return FLAG_KIND_LIST
+    }
+    if flag == "teleport" {
+        return FLAG_KIND_LOCATION
+    }
+    FLAG_KIND_UNKNOWN
+}
+
+/// Returns `true` for flags that trigger on `HOT_EVENT_PLAYER_MOVE`.
+pub fn is_move_flag(flag: str) -> bool {
+    flag == "entry" || flag == "exit" || flag == "greeting" || flag == "farewell"
+}
+
+/// Returns `true` for flags that trigger on `HOT_EVENT_COMMAND`.
+pub fn is_cmd_flag(flag: str) -> bool {
+    flag == "blocked-cmds" || flag == "allowed-cmds"
+}
+
+/// Returns `true` for state flags that default-deny non-members inside non-global regions.
+pub fn is_member_protected_flag(flag: str) -> bool {
+    flag == "build"
+        || flag == "block-break"
+        || flag == "block-place"
+        || flag == "interact"
+        || flag == "use"
+        || flag == "chest-access"
+}
+
+/// Parses a tri-state value (`"allow"` or `"deny"`), returning `""` if invalid.
+pub fn parse_state_value(raw: str) -> str {
+    let low = to_ascii_lower(raw.trim())
+    if low == "allow" || low == "true" || low == "yes" || low == "on" {
+        return "allow"
+    }
+    if low == "deny" || low == "false" || low == "no" || low == "off" {
+        return "deny"
+    }
+    ""
+}
+
+/// Returns `true` when `raw` requests clearing a flag or parent reference.
+pub fn is_clear_keyword(raw: str) -> bool {
+    let low = to_ascii_lower(raw.trim())
+    low == "none" || low == "clear" || low == "unset" || low == "null"
+}
+
+/// Returns `true` if `block_name` names a container block checked by `chest-access`.
+pub fn is_container_block(block_name: str) -> bool {
+    let n = to_ascii_lower(block_name.trim())
+    if n.is_empty() {
+        return false
+    }
+    n.contains("chest")
+        || n.contains("barrel")
+        || n.contains("shulker_box")
+        || n.contains("furnace")
+        || n.contains("smoker")
+        || n.contains("hopper")
+        || n.contains("dispenser")
+        || n.contains("dropper")
+        || n.contains("brewing_stand")
+}
+
+// ---------------------------------------------------------------------------
+// State key builders
+// ---------------------------------------------------------------------------
+
+pub fn key_world_list(world: str) -> str {
+    "rg:list:$world"
+}
+
+pub fn key_region(world: str, id: str) -> str {
+    "rg:r:$world:$id"
+}
+
+pub fn key_owners(world: str, id: str) -> str {
+    "rg:owners:$world:$id"
+}
+
+pub fn key_members(world: str, id: str) -> str {
+    "rg:members:$world:$id"
+}
+
+pub fn key_flag(world: str, id: str, flag: str) -> str {
+    "rg:f:$world:$id:$flag"
+}
+
+pub fn key_chunk(world: str, cx: i32, cz: i32) -> str {
+    "rg:idx:$world:$cx:$cz"
+}
+
+pub fn key_wand(actor_id: u64) -> str {
+    "rg:wand:$actor_id"
+}
+
+pub fn key_sel1(actor_id: u64) -> str {
+    "rg:sel1:$actor_id"
+}
+
+pub fn key_sel2(actor_id: u64) -> str {
+    "rg:sel2:$actor_id"
+}
+
+pub fn key_last_pos(actor_id: u64) -> str {
+    "rg:last:$actor_id"
+}
+
+pub fn persist_key_world(world: str) -> str {
+    "w:$world"
+}
+
+pub fn persist_key_region(world: str, id: str) -> str {
+    "r:$world:$id"
+}
+
+// ---------------------------------------------------------------------------
+// Encoding / decoding helpers
+// ---------------------------------------------------------------------------
+
+pub fn encode_block_pos(world: str, x: i32, y: i32, z: i32) -> str {
+    "$world|$x|$y|$z"
+}
+
+pub fn decode_block_pos(raw: str) -> Option<BlockPos> {
+    let owned = xb_api.own_str(raw)
+    let parts = owned.split("|")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let .Some(x) = parse_i32_safe(parts[1]) else { return .None }
+    let .Some(y) = parse_i32_safe(parts[2]) else { return .None }
+    let .Some(z) = parse_i32_safe(parts[3]) else { return .None }
+    .Some(BlockPos {
+        world: xb_api.own_str(parts[0]),
+        x,
+        y,
+        z,
+    })
+}
+
+pub fn encode_region_meta(meta: RegionMeta) -> str {
+    let kind = if meta.is_global { "g" } else { "c" }
+    "$kind|${meta.min_x}|${meta.min_y}|${meta.min_z}|${meta.max_x}|${meta.max_y}|${meta.max_z}|${meta.priority}|${meta.parent}"
+}
+
+pub fn decode_region_meta(world: str, id: str, raw: str) -> Option<RegionMeta> {
+    let owned = xb_api.own_str(raw)
+    let parts = owned.split("|")
+    if parts.len() < 8u64 {
+        return .None
+    }
+    let is_global = parts[0] == "g" || id == GLOBAL_REGION_ID
+    let .Some(min_x) = parse_i32_safe(parts[1]) else { return .None }
+    let .Some(min_y) = parse_i32_safe(parts[2]) else { return .None }
+    let .Some(min_z) = parse_i32_safe(parts[3]) else { return .None }
+    let .Some(max_x) = parse_i32_safe(parts[4]) else { return .None }
+    let .Some(max_y) = parse_i32_safe(parts[5]) else { return .None }
+    let .Some(max_z) = parse_i32_safe(parts[6]) else { return .None }
+    let .Some(priority) = parse_i32_safe(parts[7]) else { return .None }
+    let parent_str = if parts.len() >= 9u64 { xb_api.own_str(parts[8]) } else { "" }
+    .Some(RegionMeta {
+        id: xb_api.own_str(id),
+        world: xb_api.own_str(world),
+        is_global,
+        min_x,
+        min_y,
+        min_z,
+        max_x,
+        max_y,
+        max_z,
+        priority,
+        parent: parent_str,
+    })
+}
+
+pub fn encode_teleport_point(tp: TeleportPoint) -> str {
+    "${tp.world}|${tp.x}|${tp.y}|${tp.z}|${tp.yaw}|${tp.pitch}"
+}
+
+pub fn decode_teleport_point(raw: str) -> Option<TeleportPoint> {
+    let owned = xb_api.own_str(raw)
+    let parts = owned.split("|")
+    if parts.len() < 4u64 {
+        return .None
+    }
+    let .Some(x) = parse_f64_safe(parts[1]) else { return .None }
+    let .Some(y) = parse_f64_safe(parts[2]) else { return .None }
+    let .Some(z) = parse_f64_safe(parts[3]) else { return .None }
+    let yaw: f32 = if parts.len() >= 5u64 {
+        (parse_f64_safe(parts[4]) ?? 0.0).to_f32()
+    } else {
+        0.0f32
+    }
+    let pitch: f32 = if parts.len() >= 6u64 {
+        (parse_f64_safe(parts[5]) ?? 0.0).to_f32()
+    } else {
+        0.0f32
+    }
+    .Some(TeleportPoint {
+        world: xb_api.own_str(parts[0]),
+        x,
+        y,
+        z,
+        yaw,
+        pitch,
+    })
+}
+
+/// Returns `true` if `(x, y, z)` lies within `meta` (inclusive bounds).
+pub fn meta_contains(meta: RegionMeta, x: i32, y: i32, z: i32) -> bool {
+    if meta.is_global {
+        return true
+    }
+    x >= meta.min_x && x <= meta.max_x
+        && y >= meta.min_y && y <= meta.max_y
+        && z >= meta.min_z && z <= meta.max_z
+}
+
+/// Returns the cuboid center coordinates `(cx, cy, cz)`.
+pub fn meta_center(meta: RegionMeta) -> (f64, f64, f64) {
+    (
+        (meta.min_x.to_f64() + meta.max_x.to_f64()) * 0.5 + 0.5,
+        (meta.min_y.to_f64() + meta.max_y.to_f64()) * 0.5,
+        (meta.min_z.to_f64() + meta.max_z.to_f64()) * 0.5 + 0.5,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Wand and selection state
+// ---------------------------------------------------------------------------
+
+pub fn is_wand_enabled(ctx: xb_api.HotPluginContext, actor_id: u64) -> bool {
+    ctx.flags.lookup(key_wand(actor_id)) ?? false
+}
+
+pub fn set_wand_enabled(mut ctx: xb_api.HotPluginContext, actor_id: u64, enabled: bool) {
+    ctx.flags.insert(xb_api.own_str(key_wand(actor_id)), enabled)
+}
+
+pub fn set_pos1(mut ctx: xb_api.HotPluginContext, actor_id: u64, world: str, x: i32, y: i32, z: i32) {
+    let wn = normalize_world(world)
+    ctx.kv.insert(xb_api.own_str(key_sel1(actor_id)), xb_api.own_str(encode_block_pos(wn, x, y, z)))
+}
+
+pub fn set_pos2(mut ctx: xb_api.HotPluginContext, actor_id: u64, world: str, x: i32, y: i32, z: i32) {
+    let wn = normalize_world(world)
+    ctx.kv.insert(xb_api.own_str(key_sel2(actor_id)), xb_api.own_str(encode_block_pos(wn, x, y, z)))
+}
+
+pub fn get_pos1(ctx: xb_api.HotPluginContext, actor_id: u64) -> Option<BlockPos> {
+    let raw = ctx.kv.lookup(key_sel1(actor_id)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    decode_block_pos(raw)
+}
+
+pub fn get_pos2(ctx: xb_api.HotPluginContext, actor_id: u64) -> Option<BlockPos> {
+    let raw = ctx.kv.lookup(key_sel2(actor_id)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    decode_block_pos(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Counters and lookups
+// ---------------------------------------------------------------------------
+
+pub fn total_region_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_TOTAL_REGIONS) ?? 0i64
+}
+
+pub fn move_flag_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_MOVE_FLAG_COUNT) ?? 0i64
+}
+
+pub fn cmd_flag_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_CMD_FLAG_COUNT) ?? 0i64
+}
+
+pub fn reload_count_val(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_RELOADS) ?? 0i64
+}
+
+pub fn get_list_owned(ctx: xb_api.HotPluginContext, key: str) -> Vec<str> {
+    match ctx.lists.get_view(key) {
+        .Some(items) => xb_api.own_str_vec(items.view_of()),
+        .None => [],
+    }
+}
+
+pub fn get_region(ctx: xb_api.HotPluginContext, world: str, raw_id: str) -> Option<RegionMeta> {
+    let wn = normalize_world(world)
+    let id = normalize_region_lookup(raw_id)
+    let raw = ctx.kv.lookup(key_region(wn, id)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    decode_region_meta(wn, id, raw)
+}
+
+pub fn region_exists(ctx: xb_api.HotPluginContext, world: str, raw_id: str) -> bool {
+    let wn = normalize_world(world)
+    let id = normalize_region_lookup(raw_id)
+    ctx.kv.contains(key_region(wn, id))
+}
+
+pub fn get_region_priority(ctx: xb_api.HotPluginContext, world: str, id: str) -> i32 {
+    match get_region(ctx, world, id) {
+        .Some(meta) => meta.priority,
+        .None => 0,
+    }
+}
+
+pub fn get_worlds(ctx: xb_api.HotPluginContext) -> Vec<str> {
+    get_list_owned(ctx, KEY_WORLDS)
+}
+
+pub fn get_world_region_ids(ctx: xb_api.HotPluginContext, world: str) -> Vec<str> {
+    get_list_owned(ctx, key_world_list(normalize_world(world)))
+}
+
+pub fn get_owners(ctx: xb_api.HotPluginContext, world: str, id: str) -> Vec<str> {
+    get_list_owned(ctx, key_owners(normalize_world(world), normalize_region_lookup(id)))
+}
+
+pub fn get_members(ctx: xb_api.HotPluginContext, world: str, id: str) -> Vec<str> {
+    get_list_owned(ctx, key_members(normalize_world(world), normalize_region_lookup(id)))
+}
+
+pub fn get_flag_str(ctx: xb_api.HotPluginContext, world: str, id: str, flag: str) -> str {
+    let wn = normalize_world(world)
+    let rid = normalize_region_lookup(id)
+    ctx.kv.lookup(key_flag(wn, rid, flag)) ?? ""
+}
+
+pub fn get_flag_list(ctx: xb_api.HotPluginContext, world: str, id: str, flag: str) -> Vec<str> {
+    let wn = normalize_world(world)
+    let rid = normalize_region_lookup(id)
+    get_list_owned(ctx, key_flag(wn, rid, flag))
+}
+
+pub fn has_any_flag_set(ctx: xb_api.HotPluginContext, world: str, id: str, flag: str) -> bool {
+    let kind = flag_kind(flag)
+    if kind == FLAG_KIND_LIST {
+        let items = get_flag_list(ctx, world, id, flag)
+        return !items.is_empty()
+    }
+    !get_flag_str(ctx, world, id, flag).is_empty()
+}
+
+pub fn chunk_region_ids(ctx: xb_api.HotPluginContext, world: str, cx: i32, cz: i32) -> Vec<str> {
+    get_list_owned(ctx, key_chunk(normalize_world(world), cx, cz))
+}
+
+// ---------------------------------------------------------------------------
+// Spatial chunk-grid index maintenance
+// ---------------------------------------------------------------------------
+
+priv fn add_id_to_list(mut ctx: xb_api.HotPluginContext, key: str, id: str) {
+    let list: Vec<str> = match ctx.lists.remove(key) {
+        .Some(existing) => existing,
+        .None => Vec.with_capacity(4u64),
+    }
+    if !list.contains(id) {
+        list.push(xb_api.own_str(id))
+    }
+    ctx.lists.insert(xb_api.own_str(key), move list)
+}
+
+priv fn remove_id_from_list(mut ctx: xb_api.HotPluginContext, key: str, id: str) {
+    let .Some(list) = ctx.lists.remove(key) else { return }
+    let kept: Vec<str> = Vec.with_capacity(list.len())
+    for i in 0u64..list.len() {
+        if list[i] != id {
+            kept.push(xb_api.own_str(list[i]))
+        }
+    }
+    if !kept.is_empty() {
+        ctx.lists.insert(xb_api.own_str(key), move kept)
+    }
+}
+
+priv fn index_add_region(mut ctx: xb_api.HotPluginContext, meta: RegionMeta) {
+    if meta.is_global {
+        return
+    }
+    let min_cx = floor_div_16(meta.min_x)
+    let max_cx = floor_div_16(meta.max_x)
+    let min_cz = floor_div_16(meta.min_z)
+    let max_cz = floor_div_16(meta.max_z)
+    let cx: i32 = min_cx
+    while cx <= max_cx {
+        let cz: i32 = min_cz
+        while cz <= max_cz {
+            add_id_to_list(mut ctx, key_chunk(meta.world, cx, cz), meta.id)
+            cz += 1
+        }
+        cx += 1
+    }
+}
+
+priv fn index_remove_region(mut ctx: xb_api.HotPluginContext, meta: RegionMeta) {
+    if meta.is_global {
+        return
+    }
+    let min_cx = floor_div_16(meta.min_x)
+    let max_cx = floor_div_16(meta.max_x)
+    let min_cz = floor_div_16(meta.min_z)
+    let max_cz = floor_div_16(meta.max_z)
+    let cx: i32 = min_cx
+    while cx <= max_cx {
+        let cz: i32 = min_cz
+        while cz <= max_cz {
+            remove_id_from_list(mut ctx, key_chunk(meta.world, cx, cz), meta.id)
+            cz += 1
+        }
+        cx += 1
+    }
+}
+
+priv fn clear_prefix_kv(mut ctx: xb_api.HotPluginContext, prefix: str) {
+    let keys = ctx.kv.keys_view()
+    let to_remove: Vec<str> = []
+    for i in 0u64..keys.len() {
+        if keys[i].starts_with(prefix) {
+            to_remove.push(xb_api.own_str(keys[i]))
+        }
+    }
+    for i in 0u64..to_remove.len() {
+        let _ = ctx.kv.remove(to_remove[i])
+    }
+}
+
+priv fn clear_prefix_lists(mut ctx: xb_api.HotPluginContext, prefix: str) {
+    let keys = ctx.lists.keys_view()
+    let to_remove: Vec<str> = []
+    for i in 0u64..keys.len() {
+        if keys[i].starts_with(prefix) {
+            to_remove.push(xb_api.own_str(keys[i]))
+        }
+    }
+    for i in 0u64..to_remove.len() {
+        let _ = ctx.lists.remove(to_remove[i])
+    }
+}
+
+/// Counts total indexed chunk buckets currently held in `ctx.lists`.
+pub fn indexed_chunk_count(ctx: xb_api.HotPluginContext) -> u64 {
+    let keys = ctx.lists.keys_view()
+    let count: u64 = 0u64
+    for i in 0u64..keys.len() {
+        if keys[i].starts_with("rg:idx:") {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Rebuilds the entire spatial chunk index and all feature counters from live regions.
+pub fn rebuild_index_and_counters(mut ctx: xb_api.HotPluginContext) {
+    clear_prefix_lists(mut ctx, "rg:idx:")
+    let worlds = get_worlds(ctx)
+    let total: i64 = 0i64
+    let move_cnt: i64 = 0i64
+    let cmd_cnt: i64 = 0i64
+    for wi in 0u64..worlds.len() {
+        let w = worlds[wi]
+        let ids = get_world_region_ids(ctx, w)
+        for ri in 0u64..ids.len() {
+            let rid = ids[ri]
+            if get_region(ctx, w, rid) is .Some(meta) {
+                if !meta.is_global {
+                    total += 1i64
+                    index_add_region(mut ctx, meta)
+                }
+                if region_has_move_flags(ctx, w, rid) {
+                    move_cnt += 1i64
+                }
+                if region_has_cmd_flags(ctx, w, rid) {
+                    cmd_cnt += 1i64
+                }
+            }
+        }
+    }
+    ctx.counters.insert(xb_api.own_str(KEY_TOTAL_REGIONS), total)
+    ctx.counters.insert(xb_api.own_str(KEY_MOVE_FLAG_COUNT), move_cnt)
+    ctx.counters.insert(xb_api.own_str(KEY_CMD_FLAG_COUNT), cmd_cnt)
+}
+
+pub fn region_has_move_flags(ctx: xb_api.HotPluginContext, world: str, id: str) -> bool {
+    !get_flag_str(ctx, world, id, "entry").is_empty()
+        || !get_flag_str(ctx, world, id, "exit").is_empty()
+        || !get_flag_str(ctx, world, id, "greeting").is_empty()
+        || !get_flag_str(ctx, world, id, "farewell").is_empty()
+}
+
+pub fn region_has_cmd_flags(ctx: xb_api.HotPluginContext, world: str, id: str) -> bool {
+    !get_flag_list(ctx, world, id, "blocked-cmds").is_empty()
+        || !get_flag_list(ctx, world, id, "allowed-cmds").is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Sorting and spatial queries
+// ---------------------------------------------------------------------------
+
+/// Sorts region IDs by `priority DESC, id ASC` (deterministic tie-break).
+pub fn sort_region_ids(ctx: xb_api.HotPluginContext, world: str, ids: [str]) -> Vec<str> {
+    let n = ids.len()
+    let used: Vec<bool> = Vec.with_capacity(n)
+    let prios: Vec<i32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        used.push(false)
+        prios.push(get_region_priority(ctx, world, ids[i]))
+    }
+    let out: Vec<str> = Vec.with_capacity(n)
+    for _step in 0u64..n {
+        let best_idx: u64 = 0u64
+        let has_best = false
+        for j in 0u64..n {
+            if used[j] {
+                continue
+            }
+            if !has_best {
+                best_idx = j
+                has_best = true
+            } else {
+                let pj = prios[j]
+                let pb = prios[best_idx]
+                if pj > pb || (pj == pb && str_less_than(ids[j], ids[best_idx])) {
+                    best_idx = j
+                }
+            }
+        }
+        if has_best {
+            used[best_idx] = true
+            out.push(xb_api.own_str(ids[best_idx]))
+        }
+    }
+    out
+}
+
+/// Returns non-global region IDs covering `(world, x, y, z)` sorted by `priority DESC, id ASC`.
+pub fn non_global_regions_at(ctx: xb_api.HotPluginContext, world: str, x: i32, y: i32, z: i32) -> Vec<str> {
+    let wn = normalize_world(world)
+    let cx = floor_div_16(x)
+    let cz = floor_div_16(z)
+    let candidates = chunk_region_ids(ctx, wn, cx, cz)
+    if candidates.is_empty() {
+        return []
+    }
+    let matched: Vec<str> = []
+    for i in 0u64..candidates.len() {
+        let rid = candidates[i]
+        if get_region(ctx, wn, rid) is .Some(meta) {
+            if !meta.is_global && meta_contains(meta, x, y, z) {
+                matched.push(xb_api.own_str(rid))
+            }
+        }
+    }
+    if matched.len() <= 1u64 {
+        return matched
+    }
+    sort_region_ids(ctx, wn, matched.view_of())
+}
+
+/// Returns all applicable region IDs at `(world, x, y, z)`: non-global sorted by
+/// `priority DESC, id ASC`, followed by `__global__` when defined.
+pub fn regions_at(ctx: xb_api.HotPluginContext, world: str, x: i32, y: i32, z: i32) -> Vec<str> {
+    let wn = normalize_world(world)
+    let result = non_global_regions_at(ctx, wn, x, y, z)
+    if region_exists(ctx, wn, GLOBAL_REGION_ID) {
+        result.push(xb_api.own_str(GLOBAL_REGION_ID))
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Flag inheritance, cycle detection, and membership checks
+// ---------------------------------------------------------------------------
+
+/// Checks whether setting `child.parent = parent_id` would create a cycle.
+/// Returns `""` when valid, or an error message if invalid.
+pub fn validate_parent_assignment(
+    ctx: xb_api.HotPluginContext,
+    world: str,
+    child_id: str,
+    parent_id: str,
+) -> str {
+    let wn = normalize_world(world)
+    let child = normalize_region_lookup(child_id)
+    let parent = normalize_region_lookup(parent_id)
+    if child == GLOBAL_REGION_ID {
+        return "Cannot assign a parent to '__global__'."
+    }
+    if !region_exists(ctx, wn, child) {
+        return "Region '$child' does not exist in world '$wn'."
+    }
+    if parent == child {
+        return "A region cannot be its own parent."
+    }
+    if !region_exists(ctx, wn, parent) {
+        return "Parent region '$parent' does not exist in world '$wn'."
+    }
+    let visited: Vec<str> = []
+    let cursor = xb_api.own_str(parent)
+    while !cursor.is_empty() {
+        if cursor == child {
+            return "Inheritance cycle detected: '$parent' already inherits from '$child'."
+        }
+        if visited.contains(cursor) {
+            return "Existing cycle detected in parent chain."
+        }
+        visited.push(xb_api.own_str(cursor))
+        let next_parent = match get_region(ctx, wn, cursor) {
+            .Some(meta) => xb_api.own_str(meta.parent),
+            .None => "",
+        }
+        cursor = next_parent
+    }
+    ""
+}
+
+/// Resolves a string/state flag on `region_id`, walking its parent chain with a cycle guard.
+pub fn resolve_flag_in_chain(
+    ctx: xb_api.HotPluginContext,
+    world: str,
+    region_id: str,
+    flag: str,
+) -> str {
+    let wn = normalize_world(world)
+    let visited: Vec<str> = []
+    let cursor = normalize_region_lookup(region_id)
+    while !cursor.is_empty() {
+        if visited.contains(cursor) {
+            return ""
+        }
+        visited.push(xb_api.own_str(cursor))
+        let val = get_flag_str(ctx, wn, cursor, flag)
+        if !val.is_empty() {
+            return val
+        }
+        let next_parent = match get_region(ctx, wn, cursor) {
+            .Some(meta) => xb_api.own_str(meta.parent),
+            .None => "",
+        }
+        cursor = next_parent
+    }
+    ""
+}
+
+/// Resolves a list flag (`blocked-cmds`/`allowed-cmds`) walking the parent chain.
+pub fn resolve_flag_list_in_chain(
+    ctx: xb_api.HotPluginContext,
+    world: str,
+    region_id: str,
+    flag: str,
+) -> Vec<str> {
+    let wn = normalize_world(world)
+    let visited: Vec<str> = []
+    let cursor = normalize_region_lookup(region_id)
+    while !cursor.is_empty() {
+        if visited.contains(cursor) {
+            return []
+        }
+        visited.push(xb_api.own_str(cursor))
+        let items = get_flag_list(ctx, wn, cursor, flag)
+        if !items.is_empty() {
+            return items
+        }
+        let next_parent = match get_region(ctx, wn, cursor) {
+            .Some(meta) => xb_api.own_str(meta.parent),
+            .None => "",
+        }
+        cursor = next_parent
+    }
+    []
+}
+
+priv fn list_matches_actor(items: [str], name_low: str, uuid_low: str) -> bool {
+    for i in 0u64..items.len() {
+        let e = items[i]
+        if (!name_low.is_empty() && e == name_low)
+            || (!uuid_low.is_empty() && e == uuid_low) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when `actor_name` or `actor_uuid` is an owner or member of
+/// `region_id` or any ancestor region (with cycle guard).
+pub fn is_member_in_chain(
+    ctx: xb_api.HotPluginContext,
+    world: str,
+    region_id: str,
+    actor_name: str,
+    actor_uuid: str,
+) -> bool {
+    let wn = normalize_world(world)
+    let name_low = to_ascii_lower(actor_name.trim())
+    let uuid_low = to_ascii_lower(actor_uuid.trim())
+    if name_low.is_empty() && uuid_low.is_empty() {
+        return false
+    }
+    let visited: Vec<str> = []
+    let cursor = normalize_region_lookup(region_id)
+    while !cursor.is_empty() {
+        if visited.contains(cursor) {
+            return false
+        }
+        visited.push(xb_api.own_str(cursor))
+        let owners = get_owners(ctx, wn, cursor)
+        if list_matches_actor(owners.view_of(), name_low, uuid_low) {
+            return true
+        }
+        let members = get_members(ctx, wn, cursor)
+        if list_matches_actor(members.view_of(), name_low, uuid_low) {
+            return true
+        }
+        let next_parent = match get_region(ctx, wn, cursor) {
+            .Some(meta) => xb_api.own_str(meta.parent),
+            .None => "",
+        }
+        cursor = next_parent
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Flag query evaluation
+// ---------------------------------------------------------------------------
+
+/// Resolves a state flag across priority-sorted `ids`; `"deny"` wins ties at the same priority.
+priv fn resolve_state_across_ids(
+    ctx: xb_api.HotPluginContext,
+    world: str,
+    ids: [str],
+    flag: str,
+) -> str {
+    let best_prio: i32 = 0
+    let has_best = false
+    let winning = ""
+    for i in 0u64..ids.len() {
+        let rid = ids[i]
+        let prio = get_region_priority(ctx, world, rid)
+        if has_best && prio < best_prio {
+            break
+        }
+        let st = resolve_flag_in_chain(ctx, world, rid, flag)
+        if !st.is_empty() {
+            best_prio = prio
+            has_best = true
+            if winning == "deny" {
+                winning = "deny"
+            } else {
+                winning = xb_api.own_str(st)
+            }
+        }
+    }
+    winning
+}
+
+/// Evaluates whether a build-family action (`block-break`, `block-place`, `interact`,
+/// `use`, `chest-access`, `build`) is allowed at `(world, x, y, z)`.
+/// Returns `(allowed, reason)`.
+pub fn query_action_allowed(
+    ctx: xb_api.HotPluginContext,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    primary_flag: str,
+    secondary_flag: str,
+    actor_name: str,
+    actor_uuid: str,
+    actor_op_level: u8,
+) -> (bool, str) {
+    if actor_op_level >= 2u8 {
+        return (true, "")
+    }
+    let wn = normalize_world(world)
+    let non_global = non_global_regions_at(ctx, wn, x, y, z)
+    if !non_global.is_empty() {
+        // Owners and members of any covering non-global region at the winning priority bypass.
+        let top_prio = get_region_priority(ctx, wn, non_global[0])
+        for i in 0u64..non_global.len() {
+            let rid = non_global[i]
+            if get_region_priority(ctx, wn, rid) >= top_prio {
+                if is_member_in_chain(ctx, wn, rid, actor_name, actor_uuid) {
+                    return (true, "")
+                }
+            }
+        }
+        let st = resolve_state_across_ids(ctx, wn, non_global.view_of(), primary_flag)
+        if st.is_empty() && !secondary_flag.is_empty() {
+            st = resolve_state_across_ids(ctx, wn, non_global.view_of(), secondary_flag)
+        }
+        if st.is_empty() && primary_flag != "build" {
+            st = resolve_state_across_ids(ctx, wn, non_global.view_of(), "build")
+        }
+        if st == "allow" {
+            return (true, "")
+        }
+        if st == "deny" {
+            return (false, "region_${primary_flag}_denied")
+        }
+        // Default protection inside non-global regions: non-members denied.
+        return (false, "region_protected")
+    }
+    // Check __global__ fallback when no non-global region covers the coordinate.
+    if region_exists(ctx, wn, GLOBAL_REGION_ID) {
+        if is_member_in_chain(ctx, wn, GLOBAL_REGION_ID, actor_name, actor_uuid) {
+            return (true, "")
+        }
+        let st = resolve_flag_in_chain(ctx, wn, GLOBAL_REGION_ID, primary_flag)
+        if st.is_empty() && !secondary_flag.is_empty() {
+            st = resolve_flag_in_chain(ctx, wn, GLOBAL_REGION_ID, secondary_flag)
+        }
+        if st.is_empty() && primary_flag != "build" {
+            st = resolve_flag_in_chain(ctx, wn, GLOBAL_REGION_ID, "build")
+        }
+        if st == "deny" {
+            return (false, "region_${primary_flag}_denied")
+        }
+    }
+    (true, "")
+}
+
+/// Evaluates a non-build state flag (`pvp`, `invincible`, `fall-damage`, etc.) at `(world, x, y, z)`.
+/// Returns `"allow"`, `"deny"`, or `""` when unset.
+pub fn query_state_flag(
+    ctx: xb_api.HotPluginContext,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    flag: str,
+) -> str {
+    let wn = normalize_world(world)
+    let non_global = non_global_regions_at(ctx, wn, x, y, z)
+    if !non_global.is_empty() {
+        let st = resolve_state_across_ids(ctx, wn, non_global.view_of(), flag)
+        if !st.is_empty() {
+            return st
+        }
+    }
+    if region_exists(ctx, wn, GLOBAL_REGION_ID) {
+        return resolve_flag_in_chain(ctx, wn, GLOBAL_REGION_ID, flag)
+    }
+    ""
+}
+
+/// Returns `true` when `cmd_name` is permitted at `(world, x, y, z)` for `actor_op_level`.
+pub fn query_command_allowed(
+    ctx: xb_api.HotPluginContext,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    cmd_name: str,
+    actor_op_level: u8,
+) -> (bool, str) {
+    if actor_op_level >= 2u8 {
+        return (true, "")
+    }
+    let norm = normalize_cmd_name(cmd_name)
+    if norm.is_empty() {
+        return (true, "")
+    }
+    let applicable = regions_at(ctx, world, x, y, z)
+    if applicable.is_empty() {
+        return (true, "")
+    }
+    // Highest-priority region defining `allowed-cmds` acts as a whitelist.
+    for i in 0u64..applicable.len() {
+        let allow_list = resolve_flag_list_in_chain(ctx, world, applicable[i], "allowed-cmds")
+        if !allow_list.is_empty() {
+            if allow_list.contains(norm) {
+                return (true, "")
+            }
+            return (false, "cmd_not_allowed")
+        }
+    }
+    // Otherwise check `blocked-cmds` across all applicable regions.
+    for i in 0u64..applicable.len() {
+        let block_list = resolve_flag_list_in_chain(ctx, world, applicable[i], "blocked-cmds")
+        if block_list.contains(norm) {
+            return (false, "cmd_blocked")
+        }
+    }
+    (true, "")
+}
+
+// ---------------------------------------------------------------------------
+// Persistence (SavePluginData / DeletePluginData / Reload)
+// ---------------------------------------------------------------------------
+
+priv fn canonical_flags_list() -> Vec<str> {
+    [
+        "build",
+        "block-break",
+        "block-place",
+        "interact",
+        "use",
+        "chest-access",
+        "pvp",
+        "invincible",
+        "fall-damage",
+        "entry",
+        "exit",
+        "greeting",
+        "farewell",
+        "entry-deny-message",
+        "blocked-cmds",
+        "allowed-cmds",
+        "teleport",
+    ]
+}
+
+pub fn encode_region_persisted(ctx: xb_api.HotPluginContext, world: str, id: str) -> str {
+    let wn = normalize_world(world)
+    let rid = normalize_region_lookup(id)
+    let .Some(meta) = get_region(ctx, wn, rid) else { return "" }
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("meta=")
+    b.push_str(encode_region_meta(meta))
+    let owners = get_owners(ctx, wn, rid)
+    if !owners.is_empty() {
+        b.push_str("\nowners=")
+        b.push_str(join_str_vec(owners.view_of(), ","))
+    }
+    let members = get_members(ctx, wn, rid)
+    if !members.is_empty() {
+        b.push_str("\nmembers=")
+        b.push_str(join_str_vec(members.view_of(), ","))
+    }
+    let all_flags = canonical_flags_list()
+    for i in 0u64..all_flags.len() {
+        let fk = all_flags[i]
+        let kind = flag_kind(fk)
+        if kind == FLAG_KIND_LIST {
+            let items = get_flag_list(ctx, wn, rid, fk)
+            if !items.is_empty() {
+                b.push_str("\nflag:")
+                b.push_str(fk)
+                b.push_str("=")
+                b.push_str(join_str_vec(items.view_of(), ","))
+            }
+        } else {
+            let val = get_flag_str(ctx, wn, rid, fk)
+            if !val.is_empty() {
+                b.push_str("\nflag:")
+                b.push_str(fk)
+                b.push_str("=")
+                b.push_str(escape_persisted_value(val))
+            }
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn save_region_persisted(mut ctx: xb_api.HotPluginContext, world: str, id: str) {
+    let wn = normalize_world(world)
+    let rid = normalize_region_lookup(id)
+    let encoded = encode_region_persisted(ctx, wn, rid)
+    if !encoded.is_empty() {
+        ctx.emit_save_plugin_data(persist_key_region(wn, rid), encoded)
+    }
+    let ids = get_world_region_ids(ctx, wn)
+    if ids.is_empty() {
+        ctx.emit_delete_plugin_data(persist_key_world(wn))
+    } else {
+        ctx.emit_save_plugin_data(persist_key_world(wn), join_str_vec(ids.view_of(), ","))
+    }
+    let worlds = get_worlds(ctx)
+    if worlds.is_empty() {
+        ctx.emit_delete_plugin_data(PERSIST_WORLDS)
+    } else {
+        ctx.emit_save_plugin_data(PERSIST_WORLDS, join_str_vec(worlds.view_of(), ","))
+    }
+}
+
+priv fn save_world_index_persisted(mut ctx: xb_api.HotPluginContext, world: str) {
+    let wn = normalize_world(world)
+    let ids = get_world_region_ids(ctx, wn)
+    if ids.is_empty() {
+        ctx.emit_delete_plugin_data(persist_key_world(wn))
+    } else {
+        ctx.emit_save_plugin_data(persist_key_world(wn), join_str_vec(ids.view_of(), ","))
+    }
+    let worlds = get_worlds(ctx)
+    if worlds.is_empty() {
+        ctx.emit_delete_plugin_data(PERSIST_WORLDS)
+    } else {
+        ctx.emit_save_plugin_data(PERSIST_WORLDS, join_str_vec(worlds.view_of(), ","))
+    }
+}
+
+priv fn apply_persisted_line(mut ctx: xb_api.HotPluginContext, world: str, id: str, line: str) -> bool {
+    if line.starts_with("meta=") {
+        let raw_meta = xb_api.own_str(line[5..line.len()])
+        if decode_region_meta(world, id, raw_meta) is .Some(meta) {
+            ctx.kv.insert(xb_api.own_str(key_region(world, id)), xb_api.own_str(encode_region_meta(meta)))
+            return true
+        }
+        return false
+    }
+    if line.starts_with("owners=") {
+        let raw_owners = xb_api.own_str(line[7..line.len()])
+        let owners = split_csv(raw_owners)
+        if !owners.is_empty() {
+            ctx.lists.insert(xb_api.own_str(key_owners(world, id)), move owners)
+        }
+        return true
+    }
+    if line.starts_with("members=") {
+        let raw_members = xb_api.own_str(line[8..line.len()])
+        let members = split_csv(raw_members)
+        if !members.is_empty() {
+            ctx.lists.insert(xb_api.own_str(key_members(world, id)), move members)
+        }
+        return true
+    }
+    if line.starts_with("flag:") {
+        let body = xb_api.own_str(line[5..line.len()])
+        let eq_opt: Option<u64> = try {
+            .Some(body.find("=")?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        let .Some(eq_idx) = eq_opt else { return false }
+        let fk_raw = xb_api.own_str(body[0..eq_idx])
+        let fk = canonical_flag_name(fk_raw)
+        if fk.is_empty() {
+            return false
+        }
+        let val_raw = xb_api.own_str(body[eq_idx + 1u64..body.len()])
+        let kind = flag_kind(fk)
+        if kind == FLAG_KIND_LIST {
+            let items = parse_cmd_list(val_raw)
+            if !items.is_empty() {
+                ctx.lists.insert(xb_api.own_str(key_flag(world, id, fk)), move items)
+            }
+        } else {
+            let unesc = unescape_persisted_value(val_raw)
+            if !unesc.is_empty() {
+                ctx.kv.insert(xb_api.own_str(key_flag(world, id, fk)), xb_api.own_str(unesc))
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Clears runtime region maps and reloads all regions from `ctx.persisted_data`.
+/// Returns the total number of restored regions (including `__global__`).
+pub fn reload_from_persisted(mut ctx: xb_api.HotPluginContext) -> u64 {
+    clear_prefix_kv(mut ctx, "rg:r:")
+    clear_prefix_kv(mut ctx, "rg:f:")
+    clear_prefix_lists(mut ctx, "rg:idx:")
+    clear_prefix_lists(mut ctx, "rg:list:")
+    clear_prefix_lists(mut ctx, "rg:owners:")
+    clear_prefix_lists(mut ctx, "rg:members:")
+    clear_prefix_lists(mut ctx, "rg:f:")
+    let _ = ctx.lists.remove(KEY_WORLDS)
+
+    let restored: u64 = 0u64
+    let worlds_csv = ctx.persisted_data.lookup(PERSIST_WORLDS) ?? ""
+    let worlds = split_csv(worlds_csv)
+    for wi in 0u64..worlds.len() {
+        let w = normalize_world(worlds[wi])
+        let ids_csv = ctx.persisted_data.lookup(persist_key_world(w)) ?? ""
+        let ids = split_csv(ids_csv)
+        for ri in 0u64..ids.len() {
+            let rid = normalize_region_lookup(ids[ri])
+            let raw = ctx.persisted_data.lookup(persist_key_region(w, rid)) ?? ""
+            if raw.is_empty() {
+                continue
+            }
+            let owned = xb_api.own_str(raw)
+            let lines = owned.split("\n")
+            let has_meta = false
+            for li in 0u64..lines.len() {
+                let line = lines[li]
+                if line.starts_with("meta=") {
+                    if apply_persisted_line(mut ctx, w, rid, line) {
+                        has_meta = true
+                    }
+                } else if !line.is_empty() {
+                    let _ = apply_persisted_line(mut ctx, w, rid, line)
+                }
+            }
+            if has_meta {
+                add_id_to_list(mut ctx, KEY_WORLDS, w)
+                add_id_to_list(mut ctx, key_world_list(w), rid)
+                restored += 1u64
+            }
+        }
+    }
+    rebuild_index_and_counters(mut ctx)
+    restored
+}
+
+// ---------------------------------------------------------------------------
+// CRUD operations
+// ---------------------------------------------------------------------------
+
+/// Defines a cuboid or `__global__` region. Returns `""` on success or an error message.
+pub fn define_region(
+    mut ctx: xb_api.HotPluginContext,
+    world: str,
+    raw_id: str,
+    is_global: bool,
+    a_x: i32,
+    a_y: i32,
+    a_z: i32,
+    b_x: i32,
+    b_y: i32,
+    b_z: i32,
+) -> str {
+    let wn = normalize_world(world)
+    let .Some(id) = validate_region_id(raw_id) else {
+        return "Invalid region ID (use 1..=64 chars: a-z, 0-9, '_', '-')."
+    }
+    if region_exists(ctx, wn, id) {
+        return "Region '$id' already exists in world '$wn'."
+    }
+    let min_x = if a_x < b_x { a_x } else { b_x }
+    let max_x = if a_x > b_x { a_x } else { b_x }
+    let min_y = if a_y < b_y { a_y } else { b_y }
+    let max_y = if a_y > b_y { a_y } else { b_y }
+    let min_z = if a_z < b_z { a_z } else { b_z }
+    let max_z = if a_z > b_z { a_z } else { b_z }
+    let meta = RegionMeta {
+        id: xb_api.own_str(id),
+        world: xb_api.own_str(wn),
+        is_global: is_global || id == GLOBAL_REGION_ID,
+        min_x: if is_global { 0 } else { min_x },
+        min_y: if is_global { 0 } else { min_y },
+        min_z: if is_global { 0 } else { min_z },
+        max_x: if is_global { 0 } else { max_x },
+        max_y: if is_global { 0 } else { max_y },
+        max_z: if is_global { 0 } else { max_z },
+        priority: 0,
+        parent: "",
+    }
+    ctx.kv.insert(xb_api.own_str(key_region(wn, id)), xb_api.own_str(encode_region_meta(meta)))
+    add_id_to_list(mut ctx, KEY_WORLDS, wn)
+    add_id_to_list(mut ctx, key_world_list(wn), id)
+    if !meta.is_global {
+        index_add_region(mut ctx, meta)
+        let cur = total_region_count(ctx)
+        ctx.counters.insert(xb_api.own_str(KEY_TOTAL_REGIONS), cur + 1i64)
+    }
+    save_region_persisted(mut ctx, wn, id)
+    ""
+}
+
+/// Ensures `__global__` exists for `world` without error if already present.
+pub fn ensure_global_region(mut ctx: xb_api.HotPluginContext, world: str) {
+    let wn = normalize_world(world)
+    if !region_exists(ctx, wn, GLOBAL_REGION_ID) {
+        let _ = define_region(mut ctx, wn, GLOBAL_REGION_ID, true, 0, 0, 0, 0, 0, 0)
+    }
+}
+
+/// Updates the cuboid bounds of an existing non-global region and updates the chunk index.
+pub fn redefine_region(
+    mut ctx: xb_api.HotPluginContext,
+    world: str,
+    raw_id: str,
+    a_x: i32,
+    a_y: i32,
+    a_z: i32,
+    b_x: i32,
+    b_y: i32,
+    b_z: i32,
+) -> str {
+    let wn = normalize_world(world)
+    let id = normalize_region_lookup(raw_id)
+    if id == GLOBAL_REGION_ID {
+        return "Cannot redefine '__global__'."
+    }
+    let .Some(old) = get_region(ctx, wn, id) else {
+        return "Region '$id' does not exist in world '$wn'."
+    }
+    index_remove_region(mut ctx, old)
+    let updated = RegionMeta {
+        id: xb_api.own_str(old.id),
+        world: xb_api.own_str(old.world),
+        is_global: false,
+        min_x: if a_x < b_x { a_x } else { b_x },
+        min_y: if a_y < b_y { a_y } else { b_y },
+        min_z: if a_z < b_z { a_z } else { b_z },
+        max_x: if a_x > b_x { a_x } else { b_x },
+        max_y: if a_y > b_y { a_y } else { b_y },
+        max_z: if a_z > b_z { a_z } else { b_z },
+        priority: old.priority,
+        parent: xb_api.own_str(old.parent),
+    }
+    ctx.kv.insert(xb_api.own_str(key_region(wn, id)), xb_api.own_str(encode_region_meta(updated)))
+    index_add_region(mut ctx, updated)
+    save_region_persisted(mut ctx, wn, id)
+    ""
+}
+
+/// Removes a region, updates spatial chunk index, detaches child parent references,
+/// recomputes feature counters, and deletes persisted data.
+pub fn remove_region(mut ctx: xb_api.HotPluginContext, world: str, raw_id: str) -> str {
+    let wn = normalize_world(world)
+    let id = normalize_region_lookup(raw_id)
+    let .Some(old) = get_region(ctx, wn, id) else {
+        return "Region '$id' does not exist in world '$wn'."
+    }
+    index_remove_region(mut ctx, old)
+    let _ = ctx.kv.remove(key_region(wn, id))
+    let _ = ctx.lists.remove(key_owners(wn, id))
+    let _ = ctx.lists.remove(key_members(wn, id))
+    let all_flags = canonical_flags_list()
+    for i in 0u64..all_flags.len() {
+        let fk = key_flag(wn, id, all_flags[i])
+        let _ = ctx.kv.remove(fk)
+        let _ = ctx.lists.remove(fk)
+    }
+    remove_id_from_list(mut ctx, key_world_list(wn), id)
+    // Detach any regions whose parent pointed to the deleted region.
+    let remaining = get_world_region_ids(ctx, wn)
+    if remaining.is_empty() {
+        remove_id_from_list(mut ctx, KEY_WORLDS, wn)
+    } else {
+        for i in 0u64..remaining.len() {
+            let cid = remaining[i]
+            if get_region(ctx, wn, cid) is .Some(child) {
+                if child.parent == id {
+                    let detached = RegionMeta {
+                        id: xb_api.own_str(child.id),
+                        world: xb_api.own_str(child.world),
+                        is_global: child.is_global,
+                        min_x: child.min_x,
+                        min_y: child.min_y,
+                        min_z: child.min_z,
+                        max_x: child.max_x,
+                        max_y: child.max_y,
+                        max_z: child.max_z,
+                        priority: child.priority,
+                        parent: "",
+                    }
+                    ctx.kv.insert(xb_api.own_str(key_region(wn, cid)), xb_api.own_str(encode_region_meta(detached)))
+                    save_region_persisted(mut ctx, wn, cid)
+                }
+            }
+        }
+    }
+    rebuild_index_and_counters(mut ctx)
+    ctx.emit_delete_plugin_data(persist_key_region(wn, id))
+    save_world_index_persisted(mut ctx, wn)
+    ""
+}
+
+pub fn set_region_priority(mut ctx: xb_api.HotPluginContext, world: str, raw_id: str, priority: i32) -> str {
+    let wn = normalize_world(world)
+    let id = normalize_region_lookup(raw_id)
+    let .Some(old) = get_region(ctx, wn, id) else {
+        return "Region '$id' does not exist in world '$wn'."
+    }
+    let updated = RegionMeta {
+        id: xb_api.own_str(old.id),
+        world: xb_api.own_str(old.world),
+        is_global: old.is_global,
+        min_x: old.min_x,
+        min_y: old.min_y,
+        min_z: old.min_z,
+        max_x: old.max_x,
+        max_y: old.max_y,
+        max_z: old.max_z,
+        priority,
+        parent: xb_api.own_str(old.parent),
+    }
+    ctx.kv.insert(xb_api.own_str(key_region(wn, id)), xb_api.own_str(encode_region_meta(updated)))
+    save_region_persisted(mut ctx, wn, id)
+    ""
+}
+
+pub fn set_region_parent(mut ctx: xb_api.HotPluginContext, world: str, raw_id: str, raw_parent: str) -> str {
+    let wn = normalize_world(world)
+    let id = normalize_region_lookup(raw_id)
+    let clearing = is_clear_keyword(raw_parent)
+    let new_parent = if clearing { "" } else { normalize_region_lookup(raw_parent) }
+    if !clearing {
+        let err = validate_parent_assignment(ctx, wn, id, new_parent)
+        if !err.is_empty() {
+            return err
+        }
+    } else if !region_exists(ctx, wn, id) {
+        return "Region '$id' does not exist in world '$wn'."
+    }
+    let .Some(old) = get_region(ctx, wn, id) else {
+        return "Region '$id' does not exist in world '$wn'."
+    }
+    let updated = RegionMeta {
+        id: xb_api.own_str(old.id),
+        world: xb_api.own_str(old.world),
+        is_global: old.is_global,
+        min_x: old.min_x,
+        min_y: old.min_y,
+        min_z: old.min_z,
+        max_x: old.max_x,
+        max_y: old.max_y,
+        max_z: old.max_z,
+        priority: old.priority,
+        parent: xb_api.own_str(new_parent),
+    }
+    ctx.kv.insert(xb_api.own_str(key_region(wn, id)), xb_api.own_str(encode_region_meta(updated)))
+    save_region_persisted(mut ctx, wn, id)
+    ""
+}
+
+pub fn set_flag_str(mut ctx: xb_api.HotPluginContext, world: str, raw_id: str, flag: str, value: str) {
+    let wn = normalize_world(world)
+    let id = normalize_region_lookup(raw_id)
+    let had_move = region_has_move_flags(ctx, wn, id)
+    let fk = key_flag(wn, id, flag)
+    if value.is_empty() {
+        let _ = ctx.kv.remove(fk)
+    } else {
+        ctx.kv.insert(xb_api.own_str(fk), xb_api.own_str(value))
+    }
+    let has_move = region_has_move_flags(ctx, wn, id)
+    if had_move != has_move {
+        let cur = move_flag_count(ctx)
+        let next = if has_move { cur + 1i64 } else if cur > 0i64 { cur - 1i64 } else { 0i64 }
+        ctx.counters.insert(xb_api.own_str(KEY_MOVE_FLAG_COUNT), next)
+    }
+    save_region_persisted(mut ctx, wn, id)
+}
+
+pub fn set_flag_list(mut ctx: xb_api.HotPluginContext, world: str, raw_id: str, flag: str, items: [str]) {
+    let wn = normalize_world(world)
+    let id = normalize_region_lookup(raw_id)
+    let had_cmd = region_has_cmd_flags(ctx, wn, id)
+    let fk = key_flag(wn, id, flag)
+    if items.is_empty() {
+        let _ = ctx.lists.remove(fk)
+    } else {
+        ctx.lists.insert(xb_api.own_str(fk), xb_api.own_str_vec(items))
+    }
+    let has_cmd = region_has_cmd_flags(ctx, wn, id)
+    if had_cmd != has_cmd {
+        let cur = cmd_flag_count(ctx)
+        let next = if has_cmd { cur + 1i64 } else if cur > 0i64 { cur - 1i64 } else { 0i64 }
+        ctx.counters.insert(xb_api.own_str(KEY_CMD_FLAG_COUNT), next)
+    }
+    save_region_persisted(mut ctx, wn, id)
+}
+
+pub fn add_owner(mut ctx: xb_api.HotPluginContext, world: str, raw_id: str, target: str) -> str {
+    let wn = normalize_world(world)
+    let id = normalize_region_lookup(raw_id)
+    if !region_exists(ctx, wn, id) {
+        return "Region '$id' does not exist in world '$wn'."
+    }
+    let norm = to_ascii_lower(target.trim())
+    if norm.is_empty() {
+        return "Target cannot be empty."
+    }
+    add_id_to_list(mut ctx, key_owners(wn, id), norm)
+    save_region_persisted(mut ctx, wn, id)
+    ""
+}
+
+pub fn remove_owner(mut ctx: xb_api.HotPluginContext, world: str, raw_id: str, target: str) -> str {
+    let wn = normalize_world(world)
+    let id = normalize_region_lookup(raw_id)
+    if !region_exists(ctx, wn, id) {
+        return "Region '$id' does not exist in world '$wn'."
+    }
+    let norm = to_ascii_lower(target.trim())
+    remove_id_from_list(mut ctx, key_owners(wn, id), norm)
+    save_region_persisted(mut ctx, wn, id)
+    ""
+}
+
+pub fn add_member(mut ctx: xb_api.HotPluginContext, world: str, raw_id: str, target: str) -> str {
+    let wn = normalize_world(world)
+    let id = normalize_region_lookup(raw_id)
+    if !region_exists(ctx, wn, id) {
+        return "Region '$id' does not exist in world '$wn'."
+    }
+    let norm = to_ascii_lower(target.trim())
+    if norm.is_empty() {
+        return "Target cannot be empty."
+    }
+    add_id_to_list(mut ctx, key_members(wn, id), norm)
+    save_region_persisted(mut ctx, wn, id)
+    ""
+}
+
+pub fn remove_member(mut ctx: xb_api.HotPluginContext, world: str, raw_id: str, target: str) -> str {
+    let wn = normalize_world(world)
+    let id = normalize_region_lookup(raw_id)
+    if !region_exists(ctx, wn, id) {
+        return "Region '$id' does not exist in world '$wn'."
+    }
+    let norm = to_ascii_lower(target.trim())
+    remove_id_from_list(mut ctx, key_members(wn, id), norm)
+    save_region_persisted(mut ctx, wn, id)
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Formatting
+// ---------------------------------------------------------------------------
+
+pub fn format_region_info(ctx: xb_api.HotPluginContext, world: str, raw_id: str) -> str {
+    let wn = normalize_world(world)
+    let id = normalize_region_lookup(raw_id)
+    let .Some(meta) = get_region(ctx, wn, id) else {
+        return "[Regions] Region '$id' not found in world '$wn'."
+    }
+    let b = std.bytes.Bytes.with_capacity(192u64)
+    b.push_str("[Regions] ")
+    b.push_str(meta.id)
+    b.push_str(" (world: ")
+    b.push_str(meta.world)
+    if meta.is_global {
+        b.push_str(", type: global")
+    } else {
+        b.push_str(", bounds: (")
+        b.push_i64(meta.min_x.to_i64())
+        b.push_str(",")
+        b.push_i64(meta.min_y.to_i64())
+        b.push_str(",")
+        b.push_i64(meta.min_z.to_i64())
+        b.push_str(")..(")
+        b.push_i64(meta.max_x.to_i64())
+        b.push_str(",")
+        b.push_i64(meta.max_y.to_i64())
+        b.push_str(",")
+        b.push_i64(meta.max_z.to_i64())
+        b.push_str(")")
+    }
+    b.push_str(", priority: ")
+    b.push_i64(meta.priority.to_i64())
+    b.push_str(")")
+    if !meta.parent.is_empty() {
+        b.push_str(" | parent: ")
+        b.push_str(meta.parent)
+    }
+    let owners = get_owners(ctx, wn, meta.id)
+    b.push_str(" | owners: ")
+    if owners.is_empty() {
+        b.push_str("none")
+    } else {
+        b.push_str(join_str_vec(owners.view_of(), ", "))
+    }
+    let members = get_members(ctx, wn, meta.id)
+    b.push_str(" | members: ")
+    if members.is_empty() {
+        b.push_str("none")
+    } else {
+        b.push_str(join_str_vec(members.view_of(), ", "))
+    }
+    let all_flags = canonical_flags_list()
+    let flag_parts: Vec<str> = []
+    for i in 0u64..all_flags.len() {
+        let fk = all_flags[i]
+        let kind = flag_kind(fk)
+        if kind == FLAG_KIND_LIST {
+            let items = get_flag_list(ctx, wn, meta.id, fk)
+            if !items.is_empty() {
+                let joined = join_str_vec(items.view_of(), ",")
+                flag_parts.push(xb_api.own_str("$fk=[$joined]"))
+            }
+        } else {
+            let val = get_flag_str(ctx, wn, meta.id, fk)
+            if !val.is_empty() {
+                flag_parts.push(xb_api.own_str("$fk=$val"))
+            }
+        }
+    }
+    b.push_str(" | flags: ")
+    if flag_parts.is_empty() {
+        b.push_str("none")
+    } else {
+        b.push_str(join_str_vec(flag_parts.view_of(), ", "))
+    }
+    b.into_str_lossy()
+}
+
+pub fn format_region_list(ctx: xb_api.HotPluginContext, world: str) -> str {
+    let wn = normalize_world(world)
+    let ids = get_world_region_ids(ctx, wn)
+    if ids.is_empty() {
+        return "[Regions] No regions defined in world '$wn'."
+    }
+    let sorted = sort_region_ids(ctx, wn, ids.view_of())
+    let joined = join_str_vec(sorted.view_of(), ", ")
+    "[Regions] World '$wn' (${sorted.len()}): $joined"
+}

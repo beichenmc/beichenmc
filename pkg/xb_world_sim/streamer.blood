@@ -1,0 +1,502 @@
+/// Dynamic per-player chunk streaming, closest-first send queuing,
+/// `ChunkBatchReceived` pacing, and viewer routing for diff-before-send updates.
+namespace xb_world_sim
+
+pub const DEFAULT_CHUNKS_PER_TICK: f32 = 16.0
+pub const MIN_CHUNKS_PER_TICK: f32 = 1.0
+pub const MAX_CHUNKS_PER_TICK: f32 = 64.0
+
+/// Per-player chunk streaming state.
+/// `loaded` contains chunks already sent to this client; `pending_send` stores the
+/// closest-first queue in reverse order (next closest at the end) so popping a batch
+/// is O(1) amortized while `pending_send.len()` remains the logical pending count.
+pub struct PlayerChunkState {
+    pub center: xb_math.ChunkPos,
+    pub view_distance: u8,
+    pub loaded: Set<i64>,
+    pub pending_send: Vec<xb_math.ChunkPos>,
+    pub desired_chunks_per_tick: f32,
+}
+
+/// Tracks dynamic chunk streaming windows across all connected players.
+pub struct ChunkStreamer {
+    players: Map<u64, PlayerChunkState>,
+}
+
+pub fn ChunkStreamer.new() -> ChunkStreamer {
+    ChunkStreamer { players: Map.new() }
+}
+
+pub fn ChunkStreamer.player_count(st: ChunkStreamer) -> u64 {
+    st.players.len()
+}
+
+pub fn ChunkStreamer.get_player_view(st: ChunkStreamer, player_id: u64) -> Option<view PlayerChunkState> {
+    st.players.get_view(player_id)
+}
+
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn in_chebyshev_square(center: xb_math.ChunkPos, radius: u8, pos: xb_math.ChunkPos) -> bool {
+    let r = radius.to_i64()
+    let dx = abs_i64(pos.x.to_i64() - center.x.to_i64())
+    let dz = abs_i64(pos.z.to_i64() - center.z.to_i64())
+    dx <= r && dz <= r
+}
+
+priv fn cmp_chunk_dist(cx: i64, cz: i64, a: xb_math.ChunkPos, b: xb_math.ChunkPos) -> Ordering {
+    let adx = a.x.to_i64() - cx
+    let adz = a.z.to_i64() - cz
+    let bdx = b.x.to_i64() - cx
+    let bdz = b.z.to_i64() - cz
+
+    let a_euclid = adx * adx + adz * adz
+    let b_euclid = bdx * bdx + bdz * bdz
+    if a_euclid < b_euclid { return .Less }
+    if a_euclid > b_euclid { return .Greater }
+
+    let a_cheb = std.num.max(abs_i64(adx), abs_i64(adz))
+    let b_cheb = std.num.max(abs_i64(bdx), abs_i64(bdz))
+    if a_cheb < b_cheb { return .Less }
+    if a_cheb > b_cheb { return .Greater }
+
+    if a.z < b.z { return .Less }
+    if a.z > b.z { return .Greater }
+    if a.x < b.x { return .Less }
+    if a.x > b.x { return .Greater }
+    .Equal
+}
+
+priv fn sort_closest_first(center: xb_math.ChunkPos, mut list: Vec<xb_math.ChunkPos>) {
+    let cx = center.x.to_i64()
+    let cz = center.z.to_i64()
+    list.sort_by { a, b => cmp_chunk_dist(cx, cz, a, b) }
+}
+
+/// Registers a player centered at `center` with `view_distance`.
+/// Populates `pending_send` and `out_entered` sorted closest-first.
+pub fn ChunkStreamer.add_player(
+    mut st: ChunkStreamer,
+    player_id: u64,
+    center: xb_math.ChunkPos,
+    view_distance: u8,
+    mut out_entered: Vec<xb_math.ChunkPos>,
+) {
+    let r = view_distance.to_i64()
+    let side = (r * 2 + 1).to_u64()
+    let total = side * side
+    let pending: Vec<xb_math.ChunkPos> = Vec.with_capacity(total)
+
+    let dz: i64 = -r
+    while dz <= r {
+        let dx: i64 = -r
+        while dx <= r {
+            let p = xb_math.ChunkPos.new((center.x.to_i64() + dx).to_i32(), (center.z.to_i64() + dz).to_i32())
+            pending.push(p)
+            dx += 1
+        }
+        dz += 1
+    }
+    sort_closest_first(center, mut pending)
+    for i in 0..pending.len() {
+        out_entered.push(pending[i])
+    }
+    pending.reverse()
+
+    let state = PlayerChunkState {
+        center,
+        view_distance,
+        loaded: Set.new(),
+        pending_send: move pending,
+        desired_chunks_per_tick: DEFAULT_CHUNKS_PER_TICK,
+    }
+    st.players.insert(player_id, move state)
+}
+
+/// Updates a player's chunk center.
+/// - Fast path: when `new_center == old_center`, returns `false` immediately in O(1) with zero allocations.
+/// - Slow path (border crossed): computes exact leaving chunks (appended to `out_left`, removed from
+///   `loaded` and `pending_send`) and entering chunks (appended to `out_entered` and `pending_send`
+///   sorted closest-first without duplicating already-tracked chunks), returning `true`.
+pub fn ChunkStreamer.update_player_center(
+    mut st: ChunkStreamer,
+    player_id: u64,
+    new_center: xb_math.ChunkPos,
+    mut out_entered: Vec<xb_math.ChunkPos>,
+    mut out_left: Vec<xb_math.ChunkPos>,
+) -> bool {
+    let .Some(p_view) = st.players.get_view(player_id) else {
+        return false
+    }
+    if p_view.center == new_center {
+        return false
+    }
+
+    let .Some(state) = st.players.remove(player_id) else {
+        return false
+    }
+    let old_center = state.center
+    let vd = state.view_distance
+
+    // 1. Collect leaving chunks from `loaded` and drop them.
+    let lview = state.loaded.items_view()
+    let left_loaded_keys: Vec<i64> = Vec.new()
+    for i in 0..lview.len() {
+        let key = lview[i]
+        let pos = xb_math.ChunkPos.unpack_long(key)
+        if !in_chebyshev_square(new_center, vd, pos) {
+            left_loaded_keys.push(key)
+            out_left.push(pos)
+        }
+    }
+    for i in 0..left_loaded_keys.len() {
+        let _ = state.loaded.remove(left_loaded_keys[i])
+    }
+
+    // 2. Partition `pending_send`: keep chunks still inside new window; emit leaving ones.
+    let plen = state.pending_send.len()
+    let kept_pending: Vec<xb_math.ChunkPos> = Vec.with_capacity(plen)
+    for i in 0..plen {
+        let pos = state.pending_send[plen - 1u64 - i]
+        if in_chebyshev_square(new_center, vd, pos) {
+            kept_pending.push(pos)
+        } else {
+            out_left.push(pos)
+        }
+    }
+
+    // 3. Emit entering chunks inside new window that were not inside old window.
+    let entered_now: Vec<xb_math.ChunkPos> = Vec.new()
+    let r = vd.to_i64()
+    let dz: i64 = -r
+    while dz <= r {
+        let dx: i64 = -r
+        while dx <= r {
+            let pos = xb_math.ChunkPos.new((new_center.x.to_i64() + dx).to_i32(), (new_center.z.to_i64() + dz).to_i32())
+            if !in_chebyshev_square(old_center, vd, pos) {
+                entered_now.push(pos)
+                kept_pending.push(pos)
+            }
+            dx += 1
+        }
+        dz += 1
+    }
+
+    sort_closest_first(new_center, mut entered_now)
+    for i in 0..entered_now.len() {
+        out_entered.push(entered_now[i])
+    }
+    sort_closest_first(new_center, mut kept_pending)
+    kept_pending.reverse()
+
+    state.center = new_center
+    state.pending_send = move kept_pending
+    st.players.insert(player_id, move state)
+    true
+}
+
+/// Updates a player's center chunk, splitting dropped chunks into:
+/// - `out_left_loaded`: chunks previously sent to the client (require `ForgetLevelChunk` + ticket drop)
+/// - `out_left_pending`: chunks never sent to the client (ticket drop only, no `ForgetLevelChunk`).
+/// Same-center fast path is O(1) with zero heap allocations.
+pub fn ChunkStreamer.update_player_center_split(
+    mut st: ChunkStreamer,
+    player_id: u64,
+    new_center: xb_math.ChunkPos,
+    mut out_entered: Vec<xb_math.ChunkPos>,
+    mut out_left_loaded: Vec<xb_math.ChunkPos>,
+    mut out_left_pending: Vec<xb_math.ChunkPos>,
+) -> bool {
+    let same = match st.players.get_view(player_id) {
+        .Some(p) => p.center == new_center,
+        .None => return false,
+    }
+    if same {
+        return false
+    }
+    let .Some(state) = st.players.remove(player_id) else {
+        return false
+    }
+    let old_center = state.center
+    let vd = state.view_distance
+
+    let lview = state.loaded.items_view()
+    let left_loaded_keys: Vec<i64> = Vec.new()
+    for i in 0..lview.len() {
+        let key = lview[i]
+        let pos = xb_math.ChunkPos.unpack_long(key)
+        if !in_chebyshev_square(new_center, vd, pos) {
+            left_loaded_keys.push(key)
+            out_left_loaded.push(pos)
+        }
+    }
+    for i in 0..left_loaded_keys.len() {
+        let _ = state.loaded.remove(left_loaded_keys[i])
+    }
+
+    let plen = state.pending_send.len()
+    let kept_pending: Vec<xb_math.ChunkPos> = Vec.with_capacity(plen)
+    for i in 0..plen {
+        let pos = state.pending_send[plen - 1u64 - i]
+        if in_chebyshev_square(new_center, vd, pos) {
+            kept_pending.push(pos)
+        } else {
+            out_left_pending.push(pos)
+        }
+    }
+
+    let entered_now: Vec<xb_math.ChunkPos> = Vec.new()
+    let r = vd.to_i64()
+    let dz: i64 = -r
+    while dz <= r {
+        let dx: i64 = -r
+        while dx <= r {
+            let pos = xb_math.ChunkPos.new((new_center.x.to_i64() + dx).to_i32(), (new_center.z.to_i64() + dz).to_i32())
+            if !in_chebyshev_square(old_center, vd, pos) {
+                entered_now.push(pos)
+                kept_pending.push(pos)
+            }
+            dx += 1
+        }
+        dz += 1
+    }
+
+    sort_closest_first(new_center, mut entered_now)
+    for i in 0..entered_now.len() {
+        out_entered.push(entered_now[i])
+    }
+    sort_closest_first(new_center, mut kept_pending)
+    kept_pending.reverse()
+
+    state.center = new_center
+    state.pending_send = move kept_pending
+    st.players.insert(player_id, move state)
+    true
+}
+
+/// Removes a player and appends every chunk they held a view ticket on (`loaded` ∪ `pending_send`).
+pub fn ChunkStreamer.remove_player(
+    mut st: ChunkStreamer,
+    player_id: u64,
+    mut out_left: Vec<xb_math.ChunkPos>,
+) {
+    let .Some(state) = st.players.remove(player_id) else {
+        return
+    }
+    let lview = state.loaded.items_view()
+    for i in 0..lview.len() {
+        out_left.push(xb_math.ChunkPos.unpack_long(lview[i]))
+    }
+    let plen = state.pending_send.len()
+    for i in 0..plen {
+        out_left.push(state.pending_send[plen - 1u64 - i])
+    }
+}
+
+/// Updates a player's pacing budget from `ChunkBatchReceived`.
+/// Ignores NaN, infinite, and non-positive values; clamps accepted values to `[1.0, 64.0]`.
+pub fn ChunkStreamer.on_chunk_batch_received(
+    mut st: ChunkStreamer,
+    player_id: u64,
+    desired_per_tick: f32,
+) {
+    if !std.f32.is_finite(desired_per_tick) || desired_per_tick <= 0.0 {
+        return
+    }
+    let clamped = if desired_per_tick < MIN_CHUNKS_PER_TICK {
+        MIN_CHUNKS_PER_TICK
+    } else if desired_per_tick > MAX_CHUNKS_PER_TICK {
+        MAX_CHUNKS_PER_TICK
+    } else {
+        desired_per_tick
+    }
+    let .Some(state) = st.players.remove(player_id) else {
+        return
+    }
+    state.desired_chunks_per_tick = clamped
+    st.players.insert(player_id, move state)
+}
+
+/// Pops up to `min(max_chunks, desired_chunks_per_tick)` closest pending chunks for `player_id`,
+/// records them in `loaded`, and appends them to `out_to_send`.
+/// Each popped chunk is one `Vec.pop` from the reversed queue (O(1) amortized per item).
+pub fn ChunkStreamer.pop_send_batch(
+    mut st: ChunkStreamer,
+    player_id: u64,
+    max_chunks: u64,
+    mut out_to_send: Vec<xb_math.ChunkPos>,
+) {
+    if max_chunks == 0 {
+        return
+    }
+    let .Some(p_view) = st.players.get_view(player_id) else {
+        return
+    }
+    if p_view.pending_send.is_empty() {
+        return
+    }
+    let .Some(state) = st.players.remove(player_id) else {
+        return
+    }
+    let budget = state.desired_chunks_per_tick.to_u64()
+    let capped_budget = if budget < 1 { 1 } else if budget > 64 { 64 } else { budget }
+    let limit = std.num.min(max_chunks, capped_budget)
+    let avail = state.pending_send.len()
+    let take = std.num.min(limit, avail)
+
+    for _ in 0..take {
+        let pos = state.pending_send.pop() catch { NotFound => break }
+        let _ = state.loaded.insert(pos.pack_long())
+        out_to_send.push(pos)
+    }
+    st.players.insert(player_id, move state)
+}
+
+/// Returns the next pending chunk (closest to the player) without consuming it.
+pub fn ChunkStreamer.peek_pending_send(st: ChunkStreamer, player_id: u64) -> Option<xb_math.ChunkPos> {
+    let .Some(p) = st.players.get_view(player_id) else {
+        return .None
+    }
+    let len = p.pending_send.len()
+    if len == 0 {
+        return .None
+    }
+    .Some(p.pending_send[len - 1u64])
+}
+
+/// Returns the `logical_index`-th pending chunk (0 = closest) without consuming it.
+pub fn ChunkStreamer.pending_send_at(
+    st: ChunkStreamer,
+    player_id: u64,
+    logical_index: u64,
+) -> Option<xb_math.ChunkPos> {
+    let .Some(p) = st.players.get_view(player_id) else {
+        return .None
+    }
+    let len = p.pending_send.len()
+    if logical_index >= len {
+        return .None
+    }
+    .Some(p.pending_send[len - 1u64 - logical_index])
+}
+
+/// Logical number of chunks still pending for `player_id`.
+pub fn ChunkStreamer.pending_send_len(st: ChunkStreamer, player_id: u64) -> u64 {
+    match st.players.get_view(player_id) {
+        .Some(p) => p.pending_send.len(),
+        .None => 0u64,
+    }
+}
+
+/// Returns `true` iff `pos` has already been sent to `player_id`.
+pub fn ChunkStreamer.restore_loaded_keys(
+    mut st: ChunkStreamer,
+    player_id: u64,
+    keys: [i64],
+) {
+    let .Some(state) = st.players.remove(player_id) else {
+        return
+    }
+    for i in 0..keys.len() {
+        let _ = state.loaded.insert(keys[i])
+    }
+    if !state.pending_send.is_empty() {
+        let kept: Vec<xb_math.ChunkPos> = Vec.with_capacity(state.pending_send.len())
+        for i in 0..state.pending_send.len() {
+            let p = state.pending_send[i]
+            if !state.loaded.contains(p.pack_long()) {
+                kept.push(p)
+            }
+        }
+        state.pending_send = move kept
+    }
+    st.players.insert(player_id, move state)
+}
+
+pub fn ChunkStreamer.has_chunk_loaded(
+    st: ChunkStreamer,
+    player_id: u64,
+    pos: xb_math.ChunkPos,
+) -> bool {
+    let .Some(state) = st.players.get_view(player_id) else {
+        return false
+    }
+    state.loaded.contains(pos.pack_long())
+}
+
+/// Appends every player who currently has `pos` loaded (for diff-before-send
+/// `SectionBlocksUpdate` and `LightUpdate` routing).
+pub fn ChunkStreamer.collect_viewers_of_chunk(
+    st: ChunkStreamer,
+    pos: xb_math.ChunkPos,
+    mut out_players: Vec<u64>,
+) {
+    let ckey = pos.pack_long()
+    let keys = st.players.keys_view()
+    for i in 0..keys.len() {
+        let pid = keys[i]
+        if st.players.get_view(pid) is .Some(state) {
+            if state.loaded.contains(ckey) {
+                out_players.push(pid)
+            }
+        }
+    }
+}
+
+test "streamer reversed pending queue preserves closest-first pops across walks" {
+    let st = ChunkStreamer.new()
+    let entered: Vec<xb_math.ChunkPos> = Vec.new()
+    let left: Vec<xb_math.ChunkPos> = Vec.new()
+    let sent: Vec<xb_math.ChunkPos> = Vec.new()
+    st.add_player(1u64, xb_math.ChunkPos.new(0, 0), 2u8, mut entered)
+    assert entered.len() == 25
+    assert st.pending_send_len(1u64) == 25
+    assert st.peek_pending_send(1u64) == .Some(xb_math.ChunkPos.new(0, 0))
+    for i in 0..entered.len() {
+        assert st.pending_send_at(1u64, i) == .Some(entered[i])
+    }
+    assert st.pending_send_at(1u64, 25u64).is_none()
+
+    st.on_chunk_batch_received(1u64, 3.0)
+    st.pop_send_batch(1u64, 64u64, mut sent)
+    assert sent.len() == 3
+    assert sent[0] == entered[0]
+    assert sent[2] == entered[2]
+    assert st.pending_send_len(1u64) == 22
+    assert st.peek_pending_send(1u64) == .Some(entered[3])
+
+    entered.clear()
+    left.clear()
+    assert st.update_player_center(1u64, xb_math.ChunkPos.new(1, 0), mut entered, mut left)
+    assert entered.len() == 5
+    assert left.len() == 5
+    let plen = st.pending_send_len(1u64)
+    let prev: Option<xb_math.ChunkPos> = .None
+    for i in 0..plen {
+        let .Some(cpos) = st.pending_send_at(1u64, i) else {
+            continue
+        }
+        if prev is .Some(pp) {
+            let ord = cmp_chunk_dist(1i64, 0i64, pp, cpos)
+            assert !(ord is .Greater)
+        }
+        prev = .Some(cpos)
+    }
+
+    sent.clear()
+    st.on_chunk_batch_received(1u64, 64.0)
+    st.pop_send_batch(1u64, 64u64, mut sent)
+    assert sent.len() == plen
+    assert st.pending_send_len(1u64) == 0
+    assert st.peek_pending_send(1u64).is_none()
+    let sent_before = sent.len()
+    st.pop_send_batch(1u64, 64u64, mut sent)
+    assert sent.len() == sent_before
+
+    left.clear()
+    st.remove_player(1u64, mut left)
+    assert st.player_count() == 0
+    assert st.pending_send_len(1u64) == 0
+}

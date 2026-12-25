@@ -1,0 +1,188 @@
+/// Thin CLI/IO drivers for the `loot`, `explosion`, `splash`, and `portal` parity oracles.
+/// Delegates all simulation logic to `xb_loot` and `xb_survival`.
+namespace xb_probe
+
+priv fn olp_exists(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn olp_data_dir() -> str needs { std.sys.Fs } {
+    if olp_exists("vanilla-data/data/blocks.json") { return "vanilla-data" }
+    if olp_exists("../vanilla-data/data/blocks.json") { return "../vanilla-data" }
+    if olp_exists("beichenmc/vanilla-data/data/blocks.json") { return "beichenmc/vanilla-data" }
+    "vanilla-data"
+}
+
+priv fn olp_read_text(path: str, label: str) -> Result<str, str> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("${label} read error"),
+        std.Malformed { .. } => return .Err("${label} utf-8 error"),
+    }
+    .Ok(text)
+}
+
+priv fn olp_write_out(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn olp_load_data() -> Result<xb_loot.OlpData, str> needs { std.sys.Fs } {
+    let dir = olp_data_dir()
+    let blocks = try { xb_data.BlockRegistry.load(dir)? } catch { e => return .Err("blocks: ${std.text.show(e)}") }
+    let entities = try { xb_data.EntityRegistry.load(dir)? } catch { e => return .Err("entities: ${std.text.show(e)}") }
+    let items = try { xb_data.ItemRegistry.load(dir)? } catch { e => return .Err("items: ${std.text.show(e)}") }
+    let tags = try { xb_data.TagRegistry.load(dir)? } catch { e => return .Err("tags: ${std.text.show(e)}") }
+    .Ok(xb_loot.olp_data_from_regs(move blocks, move entities, move items, move tags))
+}
+
+priv fn olp_load_facts(path: str) -> Result<xb_loot.OlpFacts, str> needs { std.sys.Fs } {
+    let text = olp_read_text(path, "facts")?
+    xb_loot.olp_parse_facts_json(text)
+}
+
+priv fn olp_load_shapes() -> Result<xb_loot.OlpShapes, str> needs { std.sys.Fs } {
+    let path = xb_data.join_path(xb_data.join_path(olp_data_dir(), "data"), "blocks.json")
+    let text = olp_read_text(path, "blocks.json")?
+    xb_loot.olp_parse_shapes_json(text)
+}
+
+priv fn olp_index_read_loot(dir: str, prefix: str, mut raw_texts: Map<str, str>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        let full = xb_data.join_path(dir, name)
+        if kind is .Dir {
+            olp_index_read_loot(full, "$prefix$name/", mut raw_texts)
+        } else if kind is .File && name.ends_with(".json") {
+            let text = try {
+                std.sys.Fs.read_text(full)?
+            } catch {
+                std.sys.IoError { .. } => continue,
+                std.Malformed { .. } => continue,
+            }
+            let stem = name[0..name.len() - 5u64].clone()
+            raw_texts.insert("$prefix$stem", text)
+        }
+    }
+}
+
+priv fn olp_load_loot_reg() -> xb_loot.OlpLootReg needs { std.sys.Fs } {
+    let raw_texts: Map<str, str> = Map.new()
+    olp_index_read_loot(xb_data.join_path(olp_data_dir(), "loot"), "minecraft:", mut raw_texts)
+    xb_loot.olp_loot_reg_from_texts(move raw_texts)
+}
+
+priv fn olp_load_loot_meta(data: xb_loot.OlpData) -> Result<xb_loot.OlpLootMeta, str> needs { std.sys.Fs } {
+    let dir = olp_data_dir()
+    let data_sub = xb_data.join_path(dir, "data")
+    let sr_text = olp_read_text(xb_data.join_path(data_sub, "synced_registries.json"), "synced_registries.json")?
+    let b_text = olp_read_text(xb_data.join_path(data_sub, "blocks.json"), "blocks.json")?
+    xb_loot.olp_load_loot_meta_from_json(sr_text, b_text, data)
+}
+
+pub fn run_oracle_explosion(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3u64 {
+        write_stderr_line("usage: parity-probe explosion <resources dir> <cases.jsonl> <out.txt>")
+        return 2u8
+    }
+    let facts = match olp_load_facts(std.path.join(args[0], "facts.json")) {
+        .Ok(f) => f,
+        .Err(e) => { write_stderr_line("facts: ${e}"); return 2u8 },
+    }
+    let data = match olp_load_data() {
+        .Ok(d) => d,
+        .Err(e) => { write_stderr_line("data: ${e}"); return 2u8 },
+    }
+    let shapes = match olp_load_shapes() {
+        .Ok(s) => s,
+        .Err(e) => { write_stderr_line("shapes: ${e}"); return 2u8 },
+    }
+    let text = match olp_read_text(args[1], "cases") {
+        .Ok(t) => t,
+        .Err(e) => { write_stderr_line("cases: ${e}"); return 2u8 },
+    }
+    let s = xb_survival.olp_run_explosion_jsonl(text, data, facts, shapes)
+    if !olp_write_out(args[2], s) {
+        write_stderr_line("out: write error")
+        return 2u8
+    }
+    0u8
+}
+
+pub fn run_oracle_portal(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3u64 {
+        write_stderr_line("usage: parity-probe portal <resources dir> <cases.jsonl> <out.txt>")
+        return 2u8
+    }
+    let facts = match olp_load_facts(std.path.join(args[0], "facts.json")) {
+        .Ok(f) => f,
+        .Err(e) => { write_stderr_line("parity-probe: ${e}"); return 2u8 },
+    }
+    let data = match olp_load_data() {
+        .Ok(d) => d,
+        .Err(e) => { write_stderr_line("parity-probe: ${e}"); return 2u8 },
+    }
+    let shapes = match olp_load_shapes() {
+        .Ok(s) => s,
+        .Err(e) => { write_stderr_line("parity-probe: ${e}"); return 2u8 },
+    }
+    let text = match olp_read_text(args[1], "cases") {
+        .Ok(t) => t,
+        .Err(e) => { write_stderr_line("parity-probe: ${args[1]}: ${e}"); return 2u8 },
+    }
+    let s = xb_survival.olp_run_portal_jsonl(text, data, facts, shapes)
+    if !olp_write_out(args[2], s) {
+        write_stderr_line("parity-probe: ${args[2]}: write error")
+        return 2u8
+    }
+    0u8
+}
+
+pub fn run_oracle_splash(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3u64 {
+        write_stderr_line("usage: parity-probe splash <resources dir> <cases.jsonl> <out.txt>")
+        return 2u8
+    }
+    let data = match olp_load_data() {
+        .Ok(d) => d,
+        .Err(e) => { write_stderr_line("parity-probe: ${e}"); return 2u8 },
+    }
+    let text = match olp_read_text(args[1], "cases") {
+        .Ok(t) => t,
+        .Err(e) => { write_stderr_line("parity-probe: ${args[1]}: ${e}"); return 2u8 },
+    }
+    let s = xb_survival.olp_run_splash_jsonl(text, data)
+    if !olp_write_out(args[2], s) {
+        write_stderr_line("parity-probe: ${args[2]}: write error")
+        return 2u8
+    }
+    0u8
+}
+
+pub fn run_oracle_loot(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3u64 {
+        write_stderr_line("usage: parity-probe loot <resources dir> <cases.jsonl> <out.txt>")
+        return 2u8
+    }
+    let data = match olp_load_data() {
+        .Ok(d) => d,
+        .Err(e) => { write_stderr_line("loot tables: ${e}"); return 2u8 },
+    }
+    let meta = match olp_load_loot_meta(data) {
+        .Ok(m) => m,
+        .Err(e) => { write_stderr_line("loot meta: ${e}"); return 2u8 },
+    }
+    let reg = olp_load_loot_reg()
+    let text = match olp_read_text(args[1], "cases") {
+        .Ok(t) => t,
+        .Err(e) => { write_stderr_line("parity-probe: ${args[1]}: ${e}"); return 2u8 },
+    }
+    let s = xb_loot.olp_run_loot_jsonl(text, data, meta, reg)
+    if !olp_write_out(args[2], s) {
+        write_stderr_line("parity-probe: ${args[2]}: write error")
+        return 2u8
+    }
+    0u8
+}

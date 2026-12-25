@@ -1,0 +1,2371 @@
+/// Vanilla MC 26.4 block semantics lookup table, canonical IDs, and state helpers.
+/// Zero host capabilities (`caps: []`).
+namespace xb_blocks
+
+/// Canonical functional block classification for fast O(1) dispatch.
+@derive(Copy, Eq, Hash, Show)
+pub enum BlockKind {
+    Air
+    Stone
+    Cobblestone
+    Dirt
+    GrassBlock
+    Farmland
+    Sand
+    RedSand
+    Gravel
+    Anvil
+    ConcretePowder
+    OakLog
+    OakLeaves
+    Wheat
+    Fire
+    Ice
+    Water
+    Lava
+    Snow
+    CopperBlock
+    ExposedCopper
+    WeatheredCopper
+    OxidizedCopper
+    Torch
+    WallTorch
+    Fence
+    Pane
+    Stairs
+    Door
+    Obsidian
+    Bedrock
+    DiamondOre
+    IronOre
+    TallGrass
+    Sapling
+    Generic
+}
+
+/// Harvest tool category matching vanilla MC 26.4 tool tags.
+@derive(Copy, Eq, Hash, Show)
+pub enum ToolKind {
+    Hand
+    Pickaxe
+    Axe
+    Shovel
+    Hoe
+    Sword
+    Shears
+}
+
+/// Harvest tool tier matching vanilla MC 26.4 material speeds and mining levels.
+@derive(Copy, Eq, Hash, Show)
+pub enum ToolTier {
+    None
+    Wood
+    Stone
+    Iron
+    Diamond
+    Netherite
+    Gold
+}
+
+/// Per-state semantic metadata indexed by MC 26.4 block state ID.
+@derive(Copy, Show)
+pub struct BlockMeta {
+    pub kind: BlockKind,
+    pub hardness: f32,
+    pub blast_resistance: f32,
+    pub requires_correct_tool: bool,
+    pub preferred_tool: ToolKind,
+    pub min_harvest_tier: ToolTier,
+    pub falls_by_gravity: bool,
+    pub flammable_burn_odds: u8,
+    pub flammable_encourage_odds: u8,
+    pub random_ticking: bool,
+    pub solid_support: bool,
+    pub replaceable: bool,
+    pub liquid: bool,
+    pub occludes: bool,
+    pub redstone_conductor: bool,
+    pub is_air: bool,
+}
+
+/// Default state IDs for canonical blocks used by physics, updates, and random ticks.
+@derive(Show)
+pub struct CanonicalBlockIds {
+    pub air: u32,
+    pub stone: u32,
+    pub cobblestone: u32,
+    pub dirt: u32,
+    pub grass_block: u32,
+    pub farmland_dry: u32,
+    pub farmland_moist: u32,
+    pub sand: u32,
+    pub red_sand: u32,
+    pub gravel: u32,
+    pub anvil: u32,
+    pub concrete_powder: u32,
+    pub oak_log: u32,
+    pub oak_leaves: u32,
+    pub wheat: u32,
+    pub fire: u32,
+    pub ice: u32,
+    pub water: u32,
+    pub lava: u32,
+    pub snow: u32,
+    pub copper_block: u32,
+    pub exposed_copper: u32,
+    pub weathered_copper: u32,
+    pub oxidized_copper: u32,
+    pub torch: u32,
+    pub wall_torch: u32,
+    pub fence: u32,
+    pub pane: u32,
+    pub stairs: u32,
+    pub door: u32,
+    pub obsidian: u32,
+    pub bedrock: u32,
+    pub diamond_ore: u32,
+    pub iron_ore: u32,
+    pub tall_grass: u32,
+    pub sapling: u32,
+}
+
+// Packed per-state auxiliary data (`state_aux: u32`):
+//   bits  0..=3: primary value (crop age 0..7, leaf distance 1..7, farmland moisture 0..7,
+//                snow layers 1..8, fire age 0..15, fence/pane connection mask 0..15)
+//   bits  4..=7: facing (`Direction.index()` 0..5, or 6 = none)
+//   bit       8: leaf `persistent` flag
+//   bits  9..=12: light emission (0..15)
+priv const AUX_VAL_MASK: u32 = 0x0Fu32
+priv const AUX_FACING_SHIFT: u32 = 4u32
+priv const AUX_FACING_MASK: u32 = 0x0Fu32
+priv const AUX_PERSISTENT_BIT: u32 = 0x0100u32
+priv const AUX_LIGHT_SHIFT: u32 = 9u32
+priv const AUX_LIGHT_MASK: u32 = 0x0Fu32
+priv const AUX_SOLID_BIT: u32 = 0x2000u32
+
+/// Dense block semantics lookup table indexed directly by `state_id` for O(1) hot-path reads.
+pub struct BlockSemanticsTable {
+    metas: Vec<BlockMeta>,
+    state_aux: Vec<u32>,
+    state_block_id: Vec<u32>,
+    block_item_names: Vec<str>,
+    block_conn_row: Vec<i32>,
+    conn_variants: Vec<u32>,
+    wheat_ages: Vec<u32>,
+    /// Registry block name per block id.
+    block_names: Vec<str>,
+    /// Block properties `(key, values)` per block id.
+    block_props: Vec<Vec<(str, Vec<str>)>>,
+    /// Packed value indices (8 bits per property, property 0 in the low byte) per state id.
+    state_prop_codes: Vec<u64>,
+    /// Block id -> default state id.
+    block_defaults: Map<str, u32>,
+    /// Block name -> block id.
+    block_ids: Map<str, u32>,
+    /// Default state id per block id.
+    block_default_ids: Vec<u32>,
+    /// Next oxidation block id per block id (0 = none).
+    copper_next_ids: Vec<u32>,
+    /// Pre-classified shape family code per block id (`shape_rules.blood`).
+    shape_family: Vec<u16>,
+    /// Per-state face support bit masks (bit = Direction index 0..5): full/center/rigid.
+    state_sturdy_full: Vec<u8>,
+    state_sturdy_center: Vec<u8>,
+    state_sturdy_rigid: Vec<u8>,
+    /// Per-state note-block instrument enum id from the block state data.
+    state_instrument: Vec<u8>,
+    /// Per-state entity-sensor bit mask (`SENSOR_*`).
+    state_sensor_mask: Vec<u32>,
+    /// Wall low/tall band + post-center coverage per state (bits 2..5 N/S/W/E, bit 1 center).
+    state_wall_band: Vec<u8>,
+    /// Per-block tag bitmask populated lazily from `TagRegistry`.
+    block_tag_flags: Vec<u32>,
+    /// Per block: which `SUP_*` ground tags it belongs to.
+    block_support_flags: Vec<u32>,
+    /// Per block: the `SUP_*` ground tag it has to stand on (0 = no tag rule).
+    block_support_rule: Vec<u32>,
+    /// Whether `AUX_SOLID_BIT` was filled from the vanilla block data.
+    solid_from_data: bool,
+    pub ids: CanonicalBlockIds,
+    unknown_meta: BlockMeta,
+}
+
+// Entity-sensor block bit masks stored per state in `state_sensor_mask`.
+pub const SENSOR_PRESSURE_PLATE: u32 = 1u32
+pub const SENSOR_TRIPWIRE: u32 = 2u32
+pub const SENSOR_TRIPWIRE_HOOK: u32 = 4u32
+pub const SENSOR_BIG_DRIPLEAF: u32 = 8u32
+pub const SENSOR_TURTLE_EGG: u32 = 16u32
+pub const SENSOR_FARMLAND: u32 = 32u32
+pub const SENSOR_TARGET: u32 = 64u32
+pub const SENSOR_SCULK_SENSOR: u32 = 128u32
+pub const SENSOR_CALIBRATED_SCULK_SENSOR: u32 = 256u32
+pub const SENSOR_SCULK_SHRIEKER: u32 = 512u32
+pub const SENSOR_HONEY_BLOCK: u32 = 1024u32
+pub const SENSOR_SOUL_SAND: u32 = 2048u32
+pub const SENSOR_BUBBLE_COLUMN: u32 = 4096u32
+pub const SENSOR_CACTUS: u32 = 8192u32
+pub const SENSOR_SWEET_BERRY: u32 = 16384u32
+pub const SENSOR_MAGMA: u32 = 32768u32
+pub const SENSOR_CAMPFIRE: u32 = 65536u32
+pub const SENSOR_SOUL_CAMPFIRE: u32 = 131072u32
+pub const SENSOR_WITHER_ROSE: u32 = 262144u32
+pub const SENSOR_POWDER_SNOW: u32 = 524288u32
+pub const SENSOR_LILY_PAD: u32 = 1048576u32
+pub const SENSOR_FROGSPAWN: u32 = 2097152u32
+pub const SENSOR_SCULK_CATALYST: u32 = 4194304u32
+
+priv fn classify_sensor_mask(name: str) -> u32 {
+    if name == "minecraft:tripwire" { return SENSOR_TRIPWIRE }
+    if name == "minecraft:tripwire_hook" { return SENSOR_TRIPWIRE_HOOK }
+    if name == "minecraft:big_dripleaf" { return SENSOR_BIG_DRIPLEAF }
+    if name == "minecraft:turtle_egg" { return SENSOR_TURTLE_EGG }
+    if name == "minecraft:farmland" { return SENSOR_FARMLAND }
+    if name == "minecraft:target" { return SENSOR_TARGET }
+    if name == "minecraft:sculk_sensor" { return SENSOR_SCULK_SENSOR }
+    if name == "minecraft:calibrated_sculk_sensor" { return SENSOR_CALIBRATED_SCULK_SENSOR }
+    if name == "minecraft:sculk_shrieker" { return SENSOR_SCULK_SHRIEKER }
+    if name == "minecraft:sculk_catalyst" { return SENSOR_SCULK_CATALYST }
+    if name == "minecraft:honey_block" { return SENSOR_HONEY_BLOCK }
+    if name == "minecraft:soul_sand" { return SENSOR_SOUL_SAND }
+    if name == "minecraft:bubble_column" { return SENSOR_BUBBLE_COLUMN }
+    if name == "minecraft:cactus" { return SENSOR_CACTUS }
+    if name == "minecraft:sweet_berry_bush" { return SENSOR_SWEET_BERRY }
+    if name == "minecraft:magma_block" { return SENSOR_MAGMA }
+    if name == "minecraft:campfire" { return SENSOR_CAMPFIRE }
+    if name == "minecraft:soul_campfire" { return SENSOR_SOUL_CAMPFIRE }
+    if name == "minecraft:wither_rose" { return SENSOR_WITHER_ROSE }
+    if name == "minecraft:powder_snow" { return SENSOR_POWDER_SNOW }
+    if name == "minecraft:lily_pad" { return SENSOR_LILY_PAD }
+    if name == "minecraft:frogspawn" { return SENSOR_FROGSPAWN }
+    if name.ends_with("_pressure_plate") { return SENSOR_PRESSURE_PLATE }
+    0u32
+}
+
+// Tag bit masks stored in `block_tag_flags`.
+pub const BTAG_SUPPORTS_VEGETATION: u32 = 1u32
+pub const BTAG_MAINTAINS_FARMLAND: u32 = 2u32
+pub const BTAG_SNOW: u32 = 4u32
+pub const BTAG_CANNOT_SUPPORT_SEAGRASS: u32 = 8u32
+pub const BTAG_SUPPORTS_DRY_VEGETATION: u32 = 16u32
+pub const BTAG_SUPPORTS_BAMBOO: u32 = 32u32
+pub const BTAG_SUPPORTS_CROPS: u32 = 64u32
+pub const BTAG_GROWS_CROPS: u32 = 128u32
+pub const BTAG_SUPPORTS_NETHER_WART: u32 = 256u32
+pub const BTAG_SUPPORTS_SUGAR_CANE_ADJACENTLY: u32 = 512u32
+pub const BTAG_SUPPORTS_AZALEA: u32 = 1024u32
+pub const BTAG_SUPPORTS_MANGROVE_PROPAGULE: u32 = 2048u32
+pub const BTAG_SUPPORTS_HANGING_MANGROVE_PROPAGULE: u32 = 4096u32
+pub const BTAG_CANNOT_SUPPORT_SNOW_LAYER: u32 = 8192u32
+pub const BTAG_SUPPORT_OVERRIDE_SNOW_LAYER: u32 = 16384u32
+pub const BTAG_CANNOT_SUPPORT_KELP: u32 = 32768u32
+pub const BTAG_SUPPORTS_CHORUS_FLOWER: u32 = 65536u32
+pub const BTAG_SUPPORTS_WARPED_ROOTS: u32 = 131072u32
+pub const BTAG_SUPPORTS_CRIMSON_ROOTS: u32 = 262144u32
+pub const BTAG_SUPPORTS_NETHER_SPROUTS: u32 = 524288u32
+pub const BTAG_SUPPORTS_WARPED_FUNGUS: u32 = 1048576u32
+pub const BTAG_SUPPORTS_CRIMSON_FUNGUS: u32 = 2097152u32
+pub const BTAG_RAILS: u32 = 4194304u32
+pub const BTAG_SAND: u32 = 8388608u32
+pub const BTAG_SUPPORT_OVERRIDE_CACTUS_FLOWER: u32 = 16777216u32
+pub const BTAG_SUPPORTS_PUMPKIN_STEM_FRUIT: u32 = 33554432u32
+pub const BTAG_SUPPORTS_MELON_STEM_FRUIT: u32 = 67108864u32
+pub const BTAG_LEAVES: u32 = 134217728u32
+pub const BTAG_PREVENTS_NEARBY_LEAF_DECAY: u32 = 268435456u32
+pub const BTAG_SUPPORTS_SUGAR_CANE: u32 = 536870912u32
+pub const BTAG_COPPER: u32 = 1073741824u32
+pub const BTAG_WALL_POST_OVERRIDE: u32 = 2147483648u32
+
+// Ground tag masks stored in `block_support_flags` and `block_support_rule`.
+pub const SUP_VEGETATION: u32 = 1u32
+pub const SUP_DRY_VEGETATION: u32 = 2u32
+pub const SUP_WITHER_ROSE: u32 = 4u32
+pub const SUP_AZALEA: u32 = 8u32
+pub const SUP_BAMBOO: u32 = 16u32
+pub const SUP_BIG_DRIPLEAF: u32 = 32u32
+pub const SUP_SMALL_DRIPLEAF: u32 = 64u32
+pub const SUP_CROPS: u32 = 128u32
+pub const SUP_NETHER_WART: u32 = 256u32
+pub const SUP_COCOA: u32 = 512u32
+pub const SUP_CRIMSON_FUNGUS: u32 = 1024u32
+pub const SUP_WARPED_FUNGUS: u32 = 2048u32
+pub const SUP_CRIMSON_ROOTS: u32 = 4096u32
+pub const SUP_WARPED_ROOTS: u32 = 8192u32
+pub const SUP_NETHER_SPROUTS: u32 = 16384u32
+pub const SUP_MANGROVE_PROPAGULE: u32 = 32768u32
+pub const SUP_HANGING_MANGROVE_PROPAGULE: u32 = 65536u32
+pub const SUP_CACTUS: u32 = 131072u32
+pub const SUP_CHORUS_PLANT: u32 = 262144u32
+pub const SUP_CHORUS_FLOWER: u32 = 524288u32
+pub const SUP_LILY_PAD: u32 = 1048576u32
+pub const SUP_MELON_STEM: u32 = 2097152u32
+pub const SUP_PUMPKIN_STEM: u32 = 4194304u32
+
+/// Builds the per-block mask of ground tags (`minecraft:supports_*`).
+pub fn compute_block_support_flags(tbl: BlockSemanticsTable, tags: xb_data.TagRegistry) -> Vec<u32> {
+    let n_blocks = tbl.block_count()
+    let flags: Vec<u32> = Vec.with_capacity(n_blocks)
+    for b in 0..n_blocks {
+        let id = b.to_u32()
+        let m: u32 = 0u32
+        if tags.tag_contains("minecraft:block", "minecraft:supports_vegetation", id) { m = m | SUP_VEGETATION }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_dry_vegetation", id) { m = m | SUP_DRY_VEGETATION }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_wither_rose", id) { m = m | SUP_WITHER_ROSE }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_azalea", id) { m = m | SUP_AZALEA }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_bamboo", id) { m = m | SUP_BAMBOO }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_big_dripleaf", id) { m = m | SUP_BIG_DRIPLEAF }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_small_dripleaf", id) { m = m | SUP_SMALL_DRIPLEAF }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_crops", id) { m = m | SUP_CROPS }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_nether_wart", id) { m = m | SUP_NETHER_WART }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_cocoa", id) { m = m | SUP_COCOA }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_crimson_fungus", id) { m = m | SUP_CRIMSON_FUNGUS }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_warped_fungus", id) { m = m | SUP_WARPED_FUNGUS }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_crimson_roots", id) { m = m | SUP_CRIMSON_ROOTS }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_warped_roots", id) { m = m | SUP_WARPED_ROOTS }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_nether_sprouts", id) { m = m | SUP_NETHER_SPROUTS }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_mangrove_propagule", id) { m = m | SUP_MANGROVE_PROPAGULE }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_hanging_mangrove_propagule", id) { m = m | SUP_HANGING_MANGROVE_PROPAGULE }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_cactus", id) { m = m | SUP_CACTUS }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_chorus_plant", id) { m = m | SUP_CHORUS_PLANT }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_chorus_flower", id) { m = m | SUP_CHORUS_FLOWER }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_lily_pad", id) { m = m | SUP_LILY_PAD }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_melon_stem", id) { m = m | SUP_MELON_STEM }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_pumpkin_stem", id) { m = m | SUP_PUMPKIN_STEM }
+        flags.push(m)
+    }
+    flags
+}
+
+/// The ground tag a block has to stand on, by name (startup only).
+priv fn support_rule_for_name(full_name: str) -> u32 {
+    let bare = if full_name.starts_with("minecraft:") { full_name[10..full_name.len()].clone() } else { full_name.clone() }
+    if bare == "dead_bush" || bare == "short_dry_grass" || bare == "tall_dry_grass" { return SUP_DRY_VEGETATION }
+    if bare == "wither_rose" { return SUP_WITHER_ROSE }
+    if bare == "azalea" || bare == "flowering_azalea" { return SUP_AZALEA }
+    if bare == "bamboo" || bare == "bamboo_sapling" { return SUP_BAMBOO }
+    if bare == "nether_wart" { return SUP_NETHER_WART }
+    if bare == "crimson_fungus" { return SUP_CRIMSON_FUNGUS }
+    if bare == "warped_fungus" { return SUP_WARPED_FUNGUS }
+    if bare == "crimson_roots" { return SUP_CRIMSON_ROOTS }
+    if bare == "warped_roots" { return SUP_WARPED_ROOTS }
+    if bare == "nether_sprouts" { return SUP_NETHER_SPROUTS }
+    if bare == "melon_stem" || bare == "attached_melon_stem" { return SUP_MELON_STEM }
+    if bare == "pumpkin_stem" || bare == "attached_pumpkin_stem" { return SUP_PUMPKIN_STEM }
+    let fam = classify_shape_family(full_name)
+    if fam == SF_CROP || bare == "pitcher_crop" { return SUP_CROPS }
+    if fam == SF_SAPLING || fam == SF_FLOWER || fam == SF_VEGETATION || fam == SF_DOUBLE_PLANT
+        || fam == SF_PINK_PETALS || fam == SF_SWEET_BERRY
+    {
+        return SUP_VEGETATION
+    }
+    0u32
+}
+
+priv fn support_rules_for(names: [str]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        out.push(support_rule_for_name(names[i]))
+    }
+    out
+}
+
+/// Builds the per-block tag bitmask vector (tags plus the block-name copper family).
+pub fn compute_block_tag_flags(tbl: BlockSemanticsTable, tags: xb_data.TagRegistry) -> Vec<u32> {
+    let n_blocks = tbl.block_count()
+    let flags: Vec<u32> = Vec.with_capacity(n_blocks)
+    for b in 0..n_blocks {
+        let id = b.to_u32()
+        let m: u32 = 0u32
+        if tags.tag_contains("minecraft:block", "minecraft:supports_vegetation", id) { m = m | BTAG_SUPPORTS_VEGETATION }
+        if tags.tag_contains("minecraft:block", "minecraft:maintains_farmland", id) { m = m | BTAG_MAINTAINS_FARMLAND }
+        if tags.tag_contains("minecraft:block", "minecraft:snow", id) { m = m | BTAG_SNOW }
+        if tags.tag_contains("minecraft:block", "minecraft:cannot_support_seagrass", id) { m = m | BTAG_CANNOT_SUPPORT_SEAGRASS }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_dry_vegetation", id) { m = m | BTAG_SUPPORTS_DRY_VEGETATION }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_bamboo", id) { m = m | BTAG_SUPPORTS_BAMBOO }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_crops", id) { m = m | BTAG_SUPPORTS_CROPS }
+        if tags.tag_contains("minecraft:block", "minecraft:grows_crops", id) { m = m | BTAG_GROWS_CROPS }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_nether_wart", id) { m = m | BTAG_SUPPORTS_NETHER_WART }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_sugar_cane_adjacently", id) { m = m | BTAG_SUPPORTS_SUGAR_CANE_ADJACENTLY }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_azalea", id) { m = m | BTAG_SUPPORTS_AZALEA }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_mangrove_propagule", id) { m = m | BTAG_SUPPORTS_MANGROVE_PROPAGULE }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_hanging_mangrove_propagule", id) { m = m | BTAG_SUPPORTS_HANGING_MANGROVE_PROPAGULE }
+        if tags.tag_contains("minecraft:block", "minecraft:cannot_support_snow_layer", id) { m = m | BTAG_CANNOT_SUPPORT_SNOW_LAYER }
+        if tags.tag_contains("minecraft:block", "minecraft:support_override_snow_layer", id) { m = m | BTAG_SUPPORT_OVERRIDE_SNOW_LAYER }
+        if tags.tag_contains("minecraft:block", "minecraft:cannot_support_kelp", id) { m = m | BTAG_CANNOT_SUPPORT_KELP }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_chorus_flower", id) { m = m | BTAG_SUPPORTS_CHORUS_FLOWER }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_warped_roots", id) { m = m | BTAG_SUPPORTS_WARPED_ROOTS }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_crimson_roots", id) { m = m | BTAG_SUPPORTS_CRIMSON_ROOTS }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_nether_sprouts", id) { m = m | BTAG_SUPPORTS_NETHER_SPROUTS }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_warped_fungus", id) { m = m | BTAG_SUPPORTS_WARPED_FUNGUS }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_crimson_fungus", id) { m = m | BTAG_SUPPORTS_CRIMSON_FUNGUS }
+        if tags.tag_contains("minecraft:block", "minecraft:rails", id) { m = m | BTAG_RAILS }
+        if tags.tag_contains("minecraft:block", "minecraft:sand", id) { m = m | BTAG_SAND }
+        if tags.tag_contains("minecraft:block", "minecraft:support_override_cactus_flower", id) { m = m | BTAG_SUPPORT_OVERRIDE_CACTUS_FLOWER }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_pumpkin_stem_fruit", id) { m = m | BTAG_SUPPORTS_PUMPKIN_STEM_FRUIT }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_melon_stem_fruit", id) { m = m | BTAG_SUPPORTS_MELON_STEM_FRUIT }
+        if tags.tag_contains("minecraft:block", "minecraft:leaves", id) { m = m | BTAG_LEAVES }
+        if tags.tag_contains("minecraft:block", "minecraft:prevents_nearby_leaf_decay", id) { m = m | BTAG_PREVENTS_NEARBY_LEAF_DECAY }
+        if tags.tag_contains("minecraft:block", "minecraft:supports_sugar_cane", id) { m = m | BTAG_SUPPORTS_SUGAR_CANE }
+        if tags.tag_contains("minecraft:block", "minecraft:wall_post_override", id) { m = m | BTAG_WALL_POST_OVERRIDE }
+        let bname = tbl.block_name_at(id)
+        if bname.contains("copper") && !bname.contains("waxed_") {
+            m = m | BTAG_COPPER
+        }
+        flags.push(m)
+    }
+    flags
+}
+
+priv fn pack_state_aux(val: u8, facing: u8, persistent: bool, light_emission: u8) -> u32 {
+    let p = (val & 0x0Fu8).to_u32()
+    let f = ((facing & 0x0Fu8).to_u32()) << AUX_FACING_SHIFT
+    let pers: u32 = if persistent { AUX_PERSISTENT_BIT } else { 0u32 }
+    let l = ((light_emission & 0x0Fu8).to_u32()) << AUX_LIGHT_SHIFT
+    p | f | pers | l
+}
+
+pub fn default_air_meta() -> BlockMeta {
+    BlockMeta {
+        kind: BlockKind.Air,
+        hardness: 0.0f32,
+        blast_resistance: 0.0f32,
+        requires_correct_tool: false,
+        preferred_tool: ToolKind.Hand,
+        min_harvest_tier: ToolTier.None,
+        falls_by_gravity: false,
+        flammable_burn_odds: 0u8,
+        flammable_encourage_odds: 0u8,
+        random_ticking: false,
+        solid_support: false,
+        replaceable: true,
+        liquid: false,
+        occludes: false,
+        redstone_conductor: false,
+        is_air: true,
+    }
+}
+
+pub fn default_generic_solid_meta(hardness: f32) -> BlockMeta {
+    BlockMeta {
+        kind: BlockKind.Generic,
+        hardness,
+        blast_resistance: 3.0f32,
+        requires_correct_tool: false,
+        preferred_tool: ToolKind.Hand,
+        min_harvest_tier: ToolTier.None,
+        falls_by_gravity: false,
+        flammable_burn_odds: 0u8,
+        flammable_encourage_odds: 0u8,
+        random_ticking: false,
+        solid_support: true,
+        replaceable: false,
+        liquid: false,
+        occludes: true,
+        redstone_conductor: true,
+        is_air: false,
+    }
+}
+
+priv fn default_blast_resistance_for_kind(kind: BlockKind) -> f32 {
+    match kind {
+        .Air | .Fire | .TallGrass | .Wheat | .Torch | .WallTorch | .Sapling => 0.0f32,
+        .Snow => 0.1f32,
+        .OakLeaves => 0.2f32,
+        .Dirt | .Sand | .RedSand | .ConcretePowder | .Ice | .Pane => 0.5f32,
+        .GrassBlock | .Farmland | .Gravel => 0.6f32,
+        .OakLog => 2.0f32,
+        .DiamondOre | .IronOre | .Door | .Fence | .Stairs | .Generic => 3.0f32,
+        .Stone | .Cobblestone | .CopperBlock | .ExposedCopper | .WeatheredCopper | .OxidizedCopper => 6.0f32,
+        .Water | .Lava => 100.0f32,
+        .Obsidian | .Anvil => 1200.0f32,
+        .Bedrock => 3600000.0f32,
+    }
+}
+
+priv fn blast_resistance_for_name_kind(raw_name: str, kind: BlockKind) -> f32 {
+    let name = strip_mc_prefix(raw_name)
+    if name == "netherite_block" || name == "ancient_debris" || name == "respawn_anchor"
+        || name == "reinforced_deepslate" || name == "enchanting_table" || name == "ender_chest"
+    {
+        1200.0f32
+    } else if name == "barrier" {
+        3600000.8f32
+    } else if name == "end_portal_frame" || name == "end_portal" || name == "nether_portal"
+        || name == "command_block" || name == "structure_block" || name == "jigsaw" || name == "bedrock"
+    {
+        3600000.0f32
+    } else {
+        default_blast_resistance_for_kind(kind)
+    }
+}
+
+priv fn strip_mc_prefix(raw_name: str) -> str {
+    let prefix = "minecraft:"
+    if raw_name.starts_with(prefix) {
+        raw_name[prefix.len()..raw_name.len()].clone()
+    } else {
+        raw_name.clone()
+    }
+}
+
+priv fn is_wood_block_name(name: str) -> bool {
+    name.starts_with("oak_") || name.starts_with("spruce_") || name.starts_with("birch_")
+        || name.starts_with("jungle_") || name.starts_with("acacia_") || name.starts_with("dark_oak_")
+        || name.starts_with("mangrove_") || name.starts_with("cherry_") || name.starts_with("pale_oak_")
+        || name.starts_with("bamboo_") || name.starts_with("crimson_") || name.starts_with("warped_")
+}
+
+priv fn is_nether_wood_name(name: str) -> bool {
+    name.starts_with("crimson_") || name.starts_with("warped_")
+}
+
+/// `(burn odds, ignite/encourage odds)` for fire spread, matched by registry name.
+priv fn flammable_for_name(raw_name: str) -> (u8, u8) {
+    let name = strip_mc_prefix(raw_name)
+    if name.starts_with("waxed_") || name.starts_with("crimson_") || name.starts_with("warped_") {
+        return (0u8, 0u8)
+    }
+    if name == "minecraft:tnt" || name == "tnt" {
+        return (100u8, 15u8)
+    }
+    if name == "bookshelf" || name.ends_with("_bookshelf") {
+        return (20u8, 30u8)
+    }
+    if name.ends_with("_leaves") {
+        return (60u8, 30u8)
+    }
+    if name.ends_with("_planks") || name.ends_with("_slab") || name.ends_with("_stairs")
+        || name.ends_with("_fence") || name.ends_with("_fence_gate") || name.ends_with("_door")
+        || name.ends_with("_trapdoor") || name.ends_with("_sign") || name.ends_with("_button")
+        || name.ends_with("_pressure_plate") || name == "bamboo_mosaic" || name == "crafting_table"
+        || name == "fletching_table" || name == "cartography_table" || name == "smithing_table"
+        || name == "loom" || name == "composter" || name == "beehive" || name == "bee_nest"
+        || name == "target" || name == "chiseled_bookshelf" || name == "lectern" || name == "jukebox"
+        || name == "note_block" || name == "daylight_detector" || name == "dried_kelp_block"
+        || name == "hay_block"
+    {
+        return (20u8, 5u8)
+    }
+    if name.ends_with("_log") || name.ends_with("_wood") || name.ends_with("_stem")
+        || name.ends_with("_hyphae") || name == "bamboo_block" || name == "stripped_bamboo_block"
+    {
+        return (5u8, 5u8)
+    }
+    if name == "short_grass" || name == "grass" || name == "fern" || name == "tall_grass"
+        || name == "large_fern" || name == "dead_bush" || name == "short_dry_grass"
+        || name == "tall_dry_grass" || name == "firefly_bush" || name == "bush"
+        || name == "pink_petals" || name == "wildflowers" || name == "sunflower" || name == "lilac"
+        || name == "rose_bush" || name == "peony" || name == "pitcher_plant"
+        || name == "dandelion" || name == "poppy" || name == "allium" || name == "azure_bluet"
+        || name == "blue_orchid" || name == "cornflower" || name == "lily_of_the_valley"
+        || name == "oxeye_daisy" || name == "torchflower" || name.ends_with("_tulip")
+    {
+        return (100u8, 60u8)
+    }
+    if name == "vine" || name == "cave_vines" || name == "cave_vines_plant"
+        || name == "weeping_vines" || name == "weeping_vines_plant"
+        || name == "twisting_vines" || name == "twisting_vines_plant"
+    {
+        return (15u8, 100u8)
+    }
+    if name == "wool" || name.ends_with("_wool") || name.ends_with("_carpet") || name == "moss_carpet" {
+        return (60u8, 30u8)
+    }
+    if name.ends_with("_banner") || name == "banner" {
+        return (20u8, 5u8)
+    }
+    (0u8, 0u8)
+}
+
+priv fn refine_meta_for_name(bm: BlockMeta, raw_name: str) -> BlockMeta {
+    let name = strip_mc_prefix(raw_name)
+    let resist = blast_resistance_for_name_kind(raw_name, bm.kind)
+    let final_resist = if resist > bm.blast_resistance { resist } else { bm.blast_resistance }
+    if name == "iron_bars" {
+        return BlockMeta {
+            kind: bm.kind, hardness: bm.hardness, blast_resistance: final_resist, requires_correct_tool: true,
+            preferred_tool: ToolKind.Pickaxe, min_harvest_tier: ToolTier.Wood,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: bm.random_ticking, solid_support: bm.solid_support,
+            replaceable: bm.replaceable, liquid: bm.liquid, occludes: bm.occludes,
+            redstone_conductor: bm.redstone_conductor, is_air: bm.is_air,
+        }
+    }
+    if name == "nether_brick_fence" || (bm.kind == BlockKind.Stairs && !is_wood_block_name(name)) || name == "iron_door" || name.contains("copper_door") {
+        return BlockMeta {
+            kind: bm.kind, hardness: bm.hardness, blast_resistance: final_resist, requires_correct_tool: true,
+            preferred_tool: ToolKind.Pickaxe, min_harvest_tier: ToolTier.Wood,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: bm.random_ticking, solid_support: bm.solid_support,
+            replaceable: bm.replaceable, liquid: bm.liquid, occludes: bm.occludes,
+            redstone_conductor: bm.redstone_conductor, is_air: bm.is_air,
+        }
+    }
+    if is_nether_wood_name(name) && (bm.flammable_burn_odds > 0u8 || bm.flammable_encourage_odds > 0u8) {
+        return BlockMeta {
+            kind: bm.kind, hardness: bm.hardness, blast_resistance: final_resist, requires_correct_tool: bm.requires_correct_tool,
+            preferred_tool: bm.preferred_tool, min_harvest_tier: bm.min_harvest_tier,
+            falls_by_gravity: bm.falls_by_gravity, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: bm.random_ticking, solid_support: bm.solid_support,
+            replaceable: bm.replaceable, liquid: bm.liquid, occludes: bm.occludes,
+            redstone_conductor: bm.redstone_conductor, is_air: bm.is_air,
+        }
+    }
+    if final_resist != bm.blast_resistance {
+        return BlockMeta {
+            kind: bm.kind, hardness: bm.hardness, blast_resistance: final_resist, requires_correct_tool: bm.requires_correct_tool,
+            preferred_tool: bm.preferred_tool, min_harvest_tier: bm.min_harvest_tier,
+            falls_by_gravity: bm.falls_by_gravity, flammable_burn_odds: bm.flammable_burn_odds,
+            flammable_encourage_odds: bm.flammable_encourage_odds,
+            random_ticking: bm.random_ticking, solid_support: bm.solid_support,
+            replaceable: bm.replaceable, liquid: bm.liquid, occludes: bm.occludes,
+            redstone_conductor: bm.redstone_conductor, is_air: bm.is_air,
+        }
+    }
+    bm
+}
+
+priv fn classify_block_name(raw_name: str) -> BlockKind {
+    let name = strip_mc_prefix(raw_name)
+    if name == "air" || name == "cave_air" || name == "void_air" {
+        BlockKind.Air
+    } else if name == "stone" || name == "deepslate" || name == "granite" || name == "diorite" || name == "andesite" {
+        BlockKind.Stone
+    } else if name == "cobblestone" || name == "cobbled_deepslate" {
+        BlockKind.Cobblestone
+    } else if name == "dirt" || name == "coarse_dirt" || name == "rooted_dirt" {
+        BlockKind.Dirt
+    } else if name == "grass_block" {
+        BlockKind.GrassBlock
+    } else if name == "farmland" {
+        BlockKind.Farmland
+    } else if name == "sand" {
+        BlockKind.Sand
+    } else if name == "red_sand" {
+        BlockKind.RedSand
+    } else if name == "gravel" {
+        BlockKind.Gravel
+    } else if name == "anvil" || name == "chipped_anvil" || name == "damaged_anvil" {
+        BlockKind.Anvil
+    } else if name.ends_with("_concrete_powder") {
+        BlockKind.ConcretePowder
+    } else if name.ends_with("_log") || name.ends_with("_wood") || name.ends_with("_stem") {
+        BlockKind.OakLog
+    } else if name.ends_with("_leaves") {
+        BlockKind.OakLeaves
+    } else if name == "wheat" {
+        BlockKind.Wheat
+    } else if name == "fire" || name == "soul_fire" {
+        BlockKind.Fire
+    } else if name == "ice" {
+        BlockKind.Ice
+    } else if name == "water" {
+        BlockKind.Water
+    } else if name == "lava" {
+        BlockKind.Lava
+    } else if name == "snow" {
+        BlockKind.Snow
+    } else if name == "copper_block" {
+        BlockKind.CopperBlock
+    } else if name == "exposed_copper" {
+        BlockKind.ExposedCopper
+    } else if name == "weathered_copper" {
+        BlockKind.WeatheredCopper
+    } else if name == "oxidized_copper" {
+        BlockKind.OxidizedCopper
+    } else if name == "torch" || name == "soul_torch" {
+        BlockKind.Torch
+    } else if name == "wall_torch" || name == "soul_wall_torch" {
+        BlockKind.WallTorch
+    } else if name.ends_with("_fence") || name == "nether_brick_fence" {
+        BlockKind.Fence
+    } else if name.ends_with("_pane") || name == "iron_bars" {
+        BlockKind.Pane
+    } else if name.ends_with("_stairs") {
+        BlockKind.Stairs
+    } else if name.ends_with("_door") {
+        BlockKind.Door
+    } else if name == "obsidian" || name == "crying_obsidian" {
+        BlockKind.Obsidian
+    } else if name == "bedrock" {
+        BlockKind.Bedrock
+    } else if name == "diamond_ore" || name == "deepslate_diamond_ore" {
+        BlockKind.DiamondOre
+    } else if name == "iron_ore" || name == "deepslate_iron_ore" {
+        BlockKind.IronOre
+    } else if name == "short_grass" || name == "tall_grass" || name == "grass" || name == "fern" {
+        BlockKind.TallGrass
+    } else if name.ends_with("_sapling") {
+        BlockKind.Sapling
+    } else {
+        BlockKind.Generic
+    }
+}
+
+priv fn base_meta_for_kind(kind: BlockKind, fallback_hardness: f32) -> BlockMeta {
+    let blast_resistance = default_blast_resistance_for_kind(kind)
+    match kind {
+        .Air => default_air_meta(),
+        .Stone => BlockMeta {
+            kind, hardness: 1.5f32, blast_resistance, requires_correct_tool: true,
+            preferred_tool: ToolKind.Pickaxe, min_harvest_tier: ToolTier.Wood,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .Cobblestone => BlockMeta {
+            kind, hardness: 2.0f32, blast_resistance, requires_correct_tool: true,
+            preferred_tool: ToolKind.Pickaxe, min_harvest_tier: ToolTier.Wood,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .Dirt => BlockMeta {
+            kind, hardness: 0.5f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Shovel, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .GrassBlock => BlockMeta {
+            kind, hardness: 0.6f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Shovel, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: true, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .Farmland => BlockMeta {
+            kind, hardness: 0.6f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Shovel, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: true, solid_support: true, replaceable: false, liquid: false,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .Sand => BlockMeta {
+            kind, hardness: 0.5f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Shovel, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: true, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .RedSand => BlockMeta {
+            kind, hardness: 0.5f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Shovel, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: true, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .Gravel => BlockMeta {
+            kind, hardness: 0.6f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Shovel, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: true, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .Anvil => BlockMeta {
+            kind, hardness: 5.0f32, blast_resistance, requires_correct_tool: true,
+            preferred_tool: ToolKind.Pickaxe, min_harvest_tier: ToolTier.Wood,
+            falls_by_gravity: true, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: true, replaceable: false, liquid: false,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .ConcretePowder => BlockMeta {
+            kind, hardness: 0.5f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Shovel, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: true, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .OakLog => BlockMeta {
+            kind, hardness: 2.0f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Axe, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 5u8, flammable_encourage_odds: 5u8,
+            random_ticking: false, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .OakLeaves => BlockMeta {
+            kind, hardness: 0.2f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Hoe, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 60u8, flammable_encourage_odds: 30u8,
+            random_ticking: true, solid_support: false, replaceable: false, liquid: false,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .Wheat => BlockMeta {
+            kind, hardness: 0.0f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Hand, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: true, solid_support: false, replaceable: false, liquid: false,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .Fire => BlockMeta {
+            kind, hardness: 0.0f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Hand, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: false, replaceable: true, liquid: false,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .Ice => BlockMeta {
+            kind, hardness: 0.5f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Pickaxe, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: true, solid_support: true, replaceable: false, liquid: false,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .Water => BlockMeta {
+            kind, hardness: 100.0f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Hand, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: false, replaceable: true, liquid: true,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .Lava => BlockMeta {
+            kind, hardness: 100.0f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Hand, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: true, solid_support: false, replaceable: true, liquid: true,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .Snow => BlockMeta {
+            kind, hardness: 0.1f32, blast_resistance, requires_correct_tool: true,
+            preferred_tool: ToolKind.Shovel, min_harvest_tier: ToolTier.Wood,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: true, solid_support: false, replaceable: true, liquid: false,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .CopperBlock => BlockMeta {
+            kind, hardness: 3.0f32, blast_resistance, requires_correct_tool: true,
+            preferred_tool: ToolKind.Pickaxe, min_harvest_tier: ToolTier.Stone,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: true, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .ExposedCopper => BlockMeta {
+            kind, hardness: 3.0f32, blast_resistance, requires_correct_tool: true,
+            preferred_tool: ToolKind.Pickaxe, min_harvest_tier: ToolTier.Stone,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: true, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .WeatheredCopper => BlockMeta {
+            kind, hardness: 3.0f32, blast_resistance, requires_correct_tool: true,
+            preferred_tool: ToolKind.Pickaxe, min_harvest_tier: ToolTier.Stone,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: true, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .OxidizedCopper => BlockMeta {
+            kind, hardness: 3.0f32, blast_resistance, requires_correct_tool: true,
+            preferred_tool: ToolKind.Pickaxe, min_harvest_tier: ToolTier.Stone,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .Torch => BlockMeta {
+            kind, hardness: 0.0f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Hand, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: false, replaceable: false, liquid: false,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .WallTorch => BlockMeta {
+            kind, hardness: 0.0f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Hand, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: false, replaceable: false, liquid: false,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .Fence => BlockMeta {
+            kind, hardness: 2.0f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Axe, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 20u8, flammable_encourage_odds: 5u8,
+            random_ticking: false, solid_support: false, replaceable: false, liquid: false,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .Pane => BlockMeta {
+            kind, hardness: 0.3f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Pickaxe, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: false, replaceable: false, liquid: false,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .Stairs => BlockMeta {
+            kind, hardness: 2.0f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Axe, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 20u8, flammable_encourage_odds: 5u8,
+            random_ticking: false, solid_support: true, replaceable: false, liquid: false,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .Door => BlockMeta {
+            kind, hardness: 3.0f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Axe, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: false, replaceable: false, liquid: false,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .Obsidian => BlockMeta {
+            kind, hardness: 50.0f32, blast_resistance, requires_correct_tool: true,
+            preferred_tool: ToolKind.Pickaxe, min_harvest_tier: ToolTier.Diamond,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .Bedrock => BlockMeta {
+            kind, hardness: -1.0f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Hand, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .DiamondOre => BlockMeta {
+            kind, hardness: 3.0f32, blast_resistance, requires_correct_tool: true,
+            preferred_tool: ToolKind.Pickaxe, min_harvest_tier: ToolTier.Iron,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .IronOre => BlockMeta {
+            kind, hardness: 3.0f32, blast_resistance, requires_correct_tool: true,
+            preferred_tool: ToolKind.Pickaxe, min_harvest_tier: ToolTier.Stone,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: false, solid_support: true, replaceable: false, liquid: false,
+            occludes: true, redstone_conductor: true, is_air: false,
+        },
+        .TallGrass => BlockMeta {
+            kind, hardness: 0.0f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Hand, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 100u8, flammable_encourage_odds: 60u8,
+            random_ticking: false, solid_support: false, replaceable: true, liquid: false,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .Sapling => BlockMeta {
+            kind, hardness: 0.0f32, blast_resistance, requires_correct_tool: false,
+            preferred_tool: ToolKind.Hand, min_harvest_tier: ToolTier.None,
+            falls_by_gravity: false, flammable_burn_odds: 0u8, flammable_encourage_odds: 0u8,
+            random_ticking: true, solid_support: false, replaceable: false, liquid: false,
+            occludes: false, redstone_conductor: false, is_air: false,
+        },
+        .Generic => default_generic_solid_meta(fallback_hardness),
+    }
+}
+
+priv fn parse_small_u8(s: str) -> u8 {
+    let acc: u32 = 0u32
+    let zero: u8 = '0'
+    let nine: u8 = '9'
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= zero && ch <= nine {
+            acc = acc * 10u32 + (ch - zero).to_u32()
+        }
+    }
+    if acc > 15u32 { 15u8 } else { acc.to_u8() }
+}
+
+priv fn parse_facing(s: str) -> u8 {
+    if s == "down" {
+        xb_math.Direction.Down.index()
+    } else if s == "up" {
+        xb_math.Direction.Up.index()
+    } else if s == "north" {
+        xb_math.Direction.North.index()
+    } else if s == "south" {
+        xb_math.Direction.South.index()
+    } else if s == "west" {
+        xb_math.Direction.West.index()
+    } else if s == "east" {
+        xb_math.Direction.East.index()
+    } else {
+        6u8
+    }
+}
+
+priv fn resolve_id(reg: xb_data.BlockRegistry, name: str, fallback: u32) -> u32 {
+    reg.default_state_id(name) ?? fallback
+}
+
+priv fn register_connect_variants(
+    reg: xb_data.BlockRegistry,
+    block_name: str,
+    mut conn_variants: Vec<u32>,
+) -> i32 {
+    let row = (conn_variants.len() / 16).to_i32()
+    for mask in 0u32..16u32 {
+        let props: Map<str, str> = Map.new()
+        props.insert("north", if (mask & 1u32) != 0u32 { "true" } else { "false" })
+        props.insert("east", if (mask & 2u32) != 0u32 { "true" } else { "false" })
+        props.insert("south", if (mask & 4u32) != 0u32 { "true" } else { "false" })
+        props.insert("west", if (mask & 8u32) != 0u32 { "true" } else { "false" })
+        let st = reg.state_from_name_and_props(block_name, props)
+            ?? (reg.default_state_id(block_name) ?? 0u32)
+        conn_variants.push(st)
+    }
+    row
+}
+
+priv fn aux_from_props(reg: xb_data.BlockRegistry, state_id: u32, kind: BlockKind, light_emission: u8) -> u32 {
+    let val: u8 = 0u8
+    let facing: u8 = 6u8
+    let persistent = false
+    if kind == BlockKind.Wheat || kind == BlockKind.OakLeaves || kind == BlockKind.Farmland
+        || kind == BlockKind.Snow || kind == BlockKind.Fire || kind == BlockKind.WallTorch
+        || kind == BlockKind.Fence || kind == BlockKind.Pane
+    {
+        if reg.state_props(state_id) is .Some(props) {
+            let conn_mask: u8 = 0u8
+            for pi in 0..props.len() {
+                let (k, v) = props[pi]
+                if k == "age" || k == "distance" || k == "moisture" || k == "layers" {
+                    val = parse_small_u8(v)
+                } else if k == "facing" {
+                    facing = parse_facing(v)
+                } else if k == "persistent" {
+                    persistent = v == "true"
+                } else if k == "north" && v == "true" {
+                    conn_mask = conn_mask | 1u8
+                } else if k == "east" && v == "true" {
+                    conn_mask = conn_mask | 2u8
+                } else if k == "south" && v == "true" {
+                    conn_mask = conn_mask | 4u8
+                } else if k == "west" && v == "true" {
+                    conn_mask = conn_mask | 8u8
+                }
+            }
+            if kind == BlockKind.Fence || kind == BlockKind.Pane {
+                val = conn_mask
+            }
+        }
+    }
+    pack_state_aux(val, facing, persistent, light_emission)
+}
+
+/// Builds a `BlockSemanticsTable` from a loaded `xb_data.BlockRegistry`.
+pub fn BlockSemanticsTable.from_registry(reg: xb_data.BlockRegistry) -> BlockSemanticsTable {
+    let n_blocks = reg.blocks.len()
+    let n_states = reg.states.len()
+    let metas: Vec<BlockMeta> = Vec.with_capacity(n_states)
+    let state_aux: Vec<u32> = Vec.with_capacity(n_states)
+    let state_block_id: Vec<u32> = Vec.with_capacity(n_states)
+    let block_item_names: Vec<str> = Vec.with_capacity(n_blocks)
+    let block_conn_row: Vec<i32> = Vec.with_capacity(n_blocks)
+    let conn_variants: Vec<u32> = []
+    let block_kinds: Vec<BlockKind> = Vec.with_capacity(n_blocks)
+    let block_names: Vec<str> = Vec.with_capacity(n_blocks)
+    let block_props: Vec<Vec<(str, Vec<str>)>> = Vec.with_capacity(n_blocks)
+    let block_defaults: Map<str, u32> = Map.new()
+    let block_ids: Map<str, u32> = Map.new()
+    let block_default_ids: Vec<u32> = Vec.with_capacity(n_blocks)
+
+    for bi in 0..n_blocks {
+        let blk = reg.blocks[bi]
+        let kind = classify_block_name(blk.name)
+        block_kinds.push(kind)
+        let drop_name = match blk.item {
+            .Some(it) => if it.is_empty() { blk.name.clone() } else { it.clone() },
+            .None => blk.name.clone(),
+        }
+        block_item_names.push(drop_name)
+        block_names.push(blk.name.clone())
+        block_defaults.insert(blk.name.clone(), blk.default_state_id)
+        block_ids.insert(blk.name.clone(), bi.to_u32())
+        block_default_ids.push(blk.default_state_id)
+        let props: Vec<(str, Vec<str>)> = Vec.with_capacity(blk.property_keys.len())
+        for pi in 0..blk.property_keys.len() {
+            let key = blk.property_keys[pi].clone()
+            let vals: Vec<str> = Vec.with_capacity(blk.property_values[pi].len())
+            for vi in 0..blk.property_values[pi].len() {
+                vals.push(blk.property_values[pi][vi].clone())
+            }
+            props.push((move key, move vals))
+        }
+        block_props.push(move props)
+        if kind == BlockKind.Fence || kind == BlockKind.Pane {
+            let row = register_connect_variants(reg, blk.name, mut conn_variants)
+            block_conn_row.push(row)
+        } else {
+            block_conn_row.push(-1)
+        }
+    }
+    let copper_next_ids: Vec<u32> = Vec.with_capacity(n_blocks)
+    for bi in 0..n_blocks {
+        let cname = copper_next_name_calc(block_names[bi])
+        if cname != "" {
+            copper_next_ids.push(block_ids.lookup(cname) ?? 0u32)
+        } else {
+            copper_next_ids.push(0u32)
+        }
+    }
+    let support_rules = support_rules_for(block_names.view_of())
+    let shape_family: Vec<u16> = Vec.with_capacity(n_blocks)
+    for bi in 0..n_blocks {
+        shape_family.push(classify_shape_family(block_names[bi]))
+    }
+    let state_prop_codes: Vec<u64> = Vec.with_capacity(n_states)
+    let state_instrument: Vec<u8> = Vec.with_capacity(n_states)
+    let state_sensor_mask: Vec<u32> = Vec.with_capacity(n_states)
+
+    for sid in 0..n_states {
+        let sr = reg.states[sid]
+        let blk = reg.blocks[sr.block_id.to_u64()]
+        let kind = block_kinds[sr.block_id.to_u64()]
+        let bid = sr.block_id.to_u64()
+        let nprops = if bid < block_props.len() { block_props[bid].len() } else { 0u64 }
+        let code: u64 = 0u64
+        if nprops > 0u64 && bid < block_names.len() {
+            if reg.blocks.get_view(bid) is .Some(blk_view) {
+                if sid >= blk_view.min_state_id.to_u64() && sid <= blk_view.max_state_id.to_u64() {
+                    let rem = sid - blk_view.min_state_id.to_u64()
+                    loop (i: u64 = nprops) {
+                        if i == 0u64 {
+                            break
+                        }
+                        let idx = i - 1u64
+                        let base = block_props[bid][idx].1.len()
+                        if base == 0u64 {
+                            break
+                        }
+                        let digit = rem % base
+                        rem = rem / base
+                        code = code | (digit << (idx * 8u64))
+                        continue(idx)
+                    }
+                }
+            }
+        }
+        state_prop_codes.push(code)
+        state_instrument.push(sr.instrument)
+        state_sensor_mask.push(classify_sensor_mask(block_names[bid]))
+        let bm = refine_meta_for_name(base_meta_for_kind(kind, sr.destroy_speed), blk.name)
+        let final_resist = if sr.explosion_resistance >= 0.0f32 {
+            if bm.blast_resistance >= 1200.0f32 && sr.explosion_resistance < 1200.0f32 {
+                bm.blast_resistance
+            } else {
+                sr.explosion_resistance
+            }
+        } else {
+            bm.blast_resistance
+        }
+        let final_meta = BlockMeta {
+            kind: bm.kind,
+            hardness: sr.destroy_speed,
+            blast_resistance: final_resist,
+            requires_correct_tool: bm.requires_correct_tool,
+            preferred_tool: bm.preferred_tool,
+            min_harvest_tier: bm.min_harvest_tier,
+            falls_by_gravity: bm.falls_by_gravity,
+            flammable_burn_odds: {
+                let p = flammable_for_name(blk.name)
+                if p.0 > bm.flammable_burn_odds { p.0 } else { bm.flammable_burn_odds }
+            },
+            flammable_encourage_odds: {
+                let p = flammable_for_name(blk.name)
+                if p.1 > bm.flammable_encourage_odds { p.1 } else { bm.flammable_encourage_odds }
+            },
+            random_ticking: bm.random_ticking || sr.random_tick,
+            solid_support: if kind == BlockKind.Generic { sr.is_solid && sr.blocks_motion } else { bm.solid_support },
+            replaceable: sr.replaceable || bm.replaceable,
+            liquid: sr.liquid || bm.liquid,
+            occludes: sr.occludes,
+            redstone_conductor: sr.redstone_conductor,
+            is_air: sr.is_air,
+        }
+        metas.push(final_meta)
+        state_block_id.push(sr.block_id)
+        let solid_bit: u32 = if sr.is_solid { AUX_SOLID_BIT } else { 0u32 }
+        state_aux.push(aux_from_props(reg, sid.to_u32(), kind, sr.light_emission) | solid_bit)
+    }
+
+    let wheat_def = resolve_id(reg, "minecraft:wheat", 0u32)
+    let wheat_ages: Vec<u32> = Vec.with_capacity(8)
+    for age in 0u32..8u32 {
+        let props: Map<str, str> = Map.new()
+        props.insert("age", "$age")
+        wheat_ages.push(reg.state_from_name_and_props("minecraft:wheat", props) ?? wheat_def)
+    }
+
+    let farmland_def = resolve_id(reg, "minecraft:farmland", 0u32)
+    let moist_props: Map<str, str> = Map.new()
+    moist_props.insert("moisture", "7")
+    let farmland_moist = reg.state_from_name_and_props("minecraft:farmland", moist_props) ?? farmland_def
+
+    let ids = CanonicalBlockIds {
+        air: resolve_id(reg, "minecraft:air", 0u32),
+        stone: resolve_id(reg, "minecraft:stone", 1u32),
+        cobblestone: resolve_id(reg, "minecraft:cobblestone", 2u32),
+        dirt: resolve_id(reg, "minecraft:dirt", 3u32),
+        grass_block: resolve_id(reg, "minecraft:grass_block", 4u32),
+        farmland_dry: farmland_def,
+        farmland_moist,
+        sand: resolve_id(reg, "minecraft:sand", 7u32),
+        red_sand: resolve_id(reg, "minecraft:red_sand", 8u32),
+        gravel: resolve_id(reg, "minecraft:gravel", 9u32),
+        anvil: resolve_id(reg, "minecraft:anvil", 10u32),
+        concrete_powder: resolve_id(reg, "minecraft:white_concrete_powder", 11u32),
+        oak_log: resolve_id(reg, "minecraft:oak_log", 12u32),
+        oak_leaves: resolve_id(reg, "minecraft:oak_leaves", 13u32),
+        wheat: wheat_def,
+        fire: resolve_id(reg, "minecraft:fire", 35u32),
+        ice: resolve_id(reg, "minecraft:ice", 36u32),
+        water: resolve_id(reg, "minecraft:water", 37u32),
+        lava: resolve_id(reg, "minecraft:lava", 38u32),
+        snow: resolve_id(reg, "minecraft:snow", 39u32),
+        copper_block: resolve_id(reg, "minecraft:copper_block", 40u32),
+        exposed_copper: resolve_id(reg, "minecraft:exposed_copper", 41u32),
+        weathered_copper: resolve_id(reg, "minecraft:weathered_copper", 42u32),
+        oxidized_copper: resolve_id(reg, "minecraft:oxidized_copper", 43u32),
+        torch: resolve_id(reg, "minecraft:torch", 44u32),
+        wall_torch: resolve_id(reg, "minecraft:wall_torch", 45u32),
+        fence: resolve_id(reg, "minecraft:oak_fence", 49u32),
+        pane: resolve_id(reg, "minecraft:glass_pane", 65u32),
+        stairs: resolve_id(reg, "minecraft:oak_stairs", 81u32),
+        door: resolve_id(reg, "minecraft:oak_door", 82u32),
+        obsidian: resolve_id(reg, "minecraft:obsidian", 83u32),
+        bedrock: resolve_id(reg, "minecraft:bedrock", 84u32),
+        diamond_ore: resolve_id(reg, "minecraft:diamond_ore", 85u32),
+        iron_ore: resolve_id(reg, "minecraft:iron_ore", 86u32),
+        tall_grass: resolve_id(reg, "minecraft:short_grass", 87u32),
+        sapling: resolve_id(reg, "minecraft:oak_sapling", 88u32),
+    }
+
+    let sturdy = compute_sturdy_masks(n_states, reg.shapes)
+    let tbl = BlockSemanticsTable {
+        metas,
+        state_aux,
+        state_block_id,
+        block_item_names,
+        block_conn_row,
+        conn_variants,
+        wheat_ages,
+        block_names,
+        block_props,
+        state_prop_codes,
+        block_defaults,
+        block_ids,
+        block_default_ids,
+        copper_next_ids,
+        shape_family,
+        state_sturdy_full: sturdy.0,
+        state_sturdy_center: sturdy.1,
+        state_sturdy_rigid: sturdy.2,
+        state_instrument,
+        state_sensor_mask,
+        state_wall_band: sturdy.3,
+        block_tag_flags: Vec.new(),
+        block_support_flags: Vec.new(),
+        block_support_rule: support_rules,
+        solid_from_data: true,
+        ids,
+        unknown_meta: default_generic_solid_meta(1.5f32),
+    }
+    apply_support_shapes(mut tbl)
+    tbl
+}
+
+priv fn push_entry(
+    mut metas: Vec<BlockMeta>,
+    mut state_aux: Vec<u32>,
+    mut state_block_id: Vec<u32>,
+    meta: BlockMeta,
+    block_id: u32,
+    aux: u32,
+) {
+    metas.push(meta)
+    state_aux.push(aux)
+    state_block_id.push(block_id)
+}
+
+priv fn fallback_blast_proof_meta(hardness: f32, blast_resistance: f32, occludes: bool) -> BlockMeta {
+    BlockMeta {
+        kind: BlockKind.Generic,
+        hardness,
+        blast_resistance,
+        requires_correct_tool: false,
+        preferred_tool: ToolKind.Pickaxe,
+        min_harvest_tier: ToolTier.None,
+        falls_by_gravity: false,
+        flammable_burn_odds: 0u8,
+        flammable_encourage_odds: 0u8,
+        random_ticking: false,
+        solid_support: true,
+        replaceable: false,
+        liquid: false,
+        occludes,
+        redstone_conductor: occludes,
+        is_air: false,
+    }
+}
+
+/// Deterministic fallback semantics table for unit tests without `vanilla-data/`.
+pub fn BlockSemanticsTable.default_fallback() -> BlockSemanticsTable {
+    let metas: Vec<BlockMeta> = Vec.with_capacity(112)
+    let state_aux: Vec<u32> = Vec.with_capacity(112)
+    let state_block_id: Vec<u32> = Vec.with_capacity(112)
+    let block_item_names: Vec<str> = [
+        "minecraft:air",
+        "minecraft:stone",
+        "minecraft:cobblestone",
+        "minecraft:dirt",
+        "minecraft:grass_block",
+        "minecraft:farmland",
+        "minecraft:sand",
+        "minecraft:red_sand",
+        "minecraft:gravel",
+        "minecraft:anvil",
+        "minecraft:white_concrete_powder",
+        "minecraft:oak_log",
+        "minecraft:oak_leaves",
+        "minecraft:wheat",
+        "minecraft:fire",
+        "minecraft:ice",
+        "minecraft:water",
+        "minecraft:lava",
+        "minecraft:snow",
+        "minecraft:copper_block",
+        "minecraft:exposed_copper",
+        "minecraft:weathered_copper",
+        "minecraft:oxidized_copper",
+        "minecraft:torch",
+        "minecraft:wall_torch",
+        "minecraft:oak_fence",
+        "minecraft:glass_pane",
+        "minecraft:oak_stairs",
+        "minecraft:oak_door",
+        "minecraft:obsidian",
+        "minecraft:bedrock",
+        "minecraft:diamond_ore",
+        "minecraft:iron_ore",
+        "minecraft:short_grass",
+        "minecraft:oak_sapling",
+        "minecraft:netherite_block",
+        "minecraft:ancient_debris",
+        "minecraft:respawn_anchor",
+        "minecraft:reinforced_deepslate",
+        "minecraft:end_portal_frame",
+        "minecraft:end_portal",
+        "minecraft:nether_portal",
+        "minecraft:command_block",
+        "minecraft:barrier",
+        "minecraft:structure_block",
+        "minecraft:jigsaw",
+        "minecraft:enchanting_table",
+        "minecraft:ender_chest",
+    ]
+    let block_conn_row: Vec<i32> = Vec.with_capacity(56)
+    let conn_variants: Vec<u32> = Vec.with_capacity(32)
+    for _ in 0..56 {
+        block_conn_row.push(-1)
+    }
+
+    // 0: air
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Air, 0.0f32), 0u32, 0u32)
+    // 1: stone
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Stone, 1.5f32), 1u32, 0u32)
+    // 2: cobblestone
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Cobblestone, 2.0f32), 2u32, 0u32)
+    // 3: dirt
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Dirt, 0.5f32), 3u32, 0u32)
+    // 4: grass_block
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.GrassBlock, 0.6f32), 4u32, 0u32)
+    // 5: farmland dry (moisture=0), 6: farmland moist (moisture=7)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Farmland, 0.6f32), 5u32, pack_state_aux(0u8, 6u8, false, 0u8))
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Farmland, 0.6f32), 5u32, pack_state_aux(7u8, 6u8, false, 0u8))
+    // 7: sand, 8: red_sand, 9: gravel, 10: anvil, 11: concrete_powder, 12: oak_log
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Sand, 0.5f32), 6u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.RedSand, 0.5f32), 7u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Gravel, 0.6f32), 8u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Anvil, 5.0f32), 9u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.ConcretePowder, 0.5f32), 10u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.OakLog, 2.0f32), 11u32, 0u32)
+
+    // 13..=19: oak_leaves persistent=false, distance=1..=7
+    for d in 1u8..=7u8 {
+        push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.OakLeaves, 0.2f32), 12u32, pack_state_aux(d, 6u8, false, 0u8))
+    }
+    // 20..=26: oak_leaves persistent=true, distance=1..=7
+    for d in 1u8..=7u8 {
+        push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.OakLeaves, 0.2f32), 12u32, pack_state_aux(d, 6u8, true, 0u8))
+    }
+    // 27..=34: wheat age=0..=7
+    let wheat_ages: Vec<u32> = Vec.with_capacity(8)
+    for age in 0u8..=7u8 {
+        wheat_ages.push(metas.len().to_u32())
+        push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Wheat, 0.0f32), 13u32, pack_state_aux(age, 6u8, false, 0u8))
+    }
+    // 35: fire (emit 15), 36: ice, 37: water, 38: lava (emit 15), 39: snow
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Fire, 0.0f32), 14u32, pack_state_aux(0u8, 6u8, false, 15u8))
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Ice, 0.5f32), 15u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Water, 100.0f32), 16u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Lava, 100.0f32), 17u32, pack_state_aux(0u8, 6u8, false, 15u8))
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Snow, 0.1f32), 18u32, pack_state_aux(1u8, 6u8, false, 0u8))
+    // 40..=43: copper stages
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.CopperBlock, 3.0f32), 19u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.ExposedCopper, 3.0f32), 20u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.WeatheredCopper, 3.0f32), 21u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.OxidizedCopper, 3.0f32), 22u32, 0u32)
+    // 44: torch (emit 14)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Torch, 0.0f32), 23u32, pack_state_aux(0u8, 6u8, false, 14u8))
+    // 45..=48: wall_torch facing North(2), South(3), West(4), East(5)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.WallTorch, 0.0f32), 24u32, pack_state_aux(0u8, 2u8, false, 14u8))
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.WallTorch, 0.0f32), 24u32, pack_state_aux(0u8, 3u8, false, 14u8))
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.WallTorch, 0.0f32), 24u32, pack_state_aux(0u8, 4u8, false, 14u8))
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.WallTorch, 0.0f32), 24u32, pack_state_aux(0u8, 5u8, false, 14u8))
+    // 49..=64: oak_fence (mask 0..15)
+    block_conn_row[25] = 0
+    for mask in 0u8..16u8 {
+        conn_variants.push(metas.len().to_u32())
+        push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Fence, 2.0f32), 25u32, pack_state_aux(mask, 6u8, false, 0u8))
+    }
+    // 65..=80: glass_pane (mask 0..15)
+    block_conn_row[26] = 1
+    for mask in 0u8..16u8 {
+        conn_variants.push(metas.len().to_u32())
+        push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Pane, 0.3f32), 26u32, pack_state_aux(mask, 6u8, false, 0u8))
+    }
+    // 81..=88: stairs, door, obsidian, bedrock, diamond_ore, iron_ore, tall_grass, sapling
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Stairs, 2.0f32), 27u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Door, 3.0f32), 28u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Obsidian, 50.0f32), 29u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Bedrock, -1.0f32), 30u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.DiamondOre, 3.0f32), 31u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.IronOre, 3.0f32), 32u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.TallGrass, 0.0f32), 33u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, base_meta_for_kind(BlockKind.Sapling, 0.0f32), 34u32, 0u32)
+    // 89..=101: blast-proof Generic blocks (1200.0 / 3600000.0)
+    push_entry(mut metas, mut state_aux, mut state_block_id, fallback_blast_proof_meta(50.0f32, 1200.0f32, true), 35u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, fallback_blast_proof_meta(30.0f32, 1200.0f32, true), 36u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, fallback_blast_proof_meta(50.0f32, 1200.0f32, true), 37u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, fallback_blast_proof_meta(55.0f32, 1200.0f32, true), 38u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, fallback_blast_proof_meta(-1.0f32, 3600000.0f32, false), 39u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, fallback_blast_proof_meta(-1.0f32, 3600000.0f32, false), 40u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, fallback_blast_proof_meta(-1.0f32, 3600000.0f32, false), 41u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, fallback_blast_proof_meta(-1.0f32, 3600000.0f32, true), 42u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, fallback_blast_proof_meta(-1.0f32, 3600000.8f32, false), 43u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, fallback_blast_proof_meta(-1.0f32, 3600000.0f32, true), 44u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, fallback_blast_proof_meta(-1.0f32, 3600000.0f32, true), 45u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, fallback_blast_proof_meta(5.0f32, 1200.0f32, false), 46u32, 0u32)
+    push_entry(mut metas, mut state_aux, mut state_block_id, fallback_blast_proof_meta(22.5f32, 1200.0f32, false), 47u32, 0u32)
+
+    let ids = CanonicalBlockIds {
+        air: 0u32,
+        stone: 1u32,
+        cobblestone: 2u32,
+        dirt: 3u32,
+        grass_block: 4u32,
+        farmland_dry: 5u32,
+        farmland_moist: 6u32,
+        sand: 7u32,
+        red_sand: 8u32,
+        gravel: 9u32,
+        anvil: 10u32,
+        concrete_powder: 11u32,
+        oak_log: 12u32,
+        oak_leaves: 13u32,
+        wheat: 27u32,
+        fire: 35u32,
+        ice: 36u32,
+        water: 37u32,
+        lava: 38u32,
+        snow: 39u32,
+        copper_block: 40u32,
+        exposed_copper: 41u32,
+        weathered_copper: 42u32,
+        oxidized_copper: 43u32,
+        torch: 44u32,
+        wall_torch: 45u32,
+        fence: 49u32,
+        pane: 65u32,
+        stairs: 81u32,
+        door: 82u32,
+        obsidian: 83u32,
+        bedrock: 84u32,
+        diamond_ore: 85u32,
+        iron_ore: 86u32,
+        tall_grass: 87u32,
+        sapling: 88u32,
+    }
+
+    let block_names: Vec<str> = Vec.with_capacity(block_item_names.len())
+    for i in 0..block_item_names.len() {
+        block_names.push(block_item_names[i].clone())
+    }
+    let block_defaults: Map<str, u32> = Map.new()
+    let block_ids: Map<str, u32> = Map.new()
+    let block_default_ids: Vec<u32> = Vec.with_capacity(block_names.len())
+    let copper_next_ids: Vec<u32> = Vec.with_capacity(block_names.len())
+    for bi in 0..block_names.len() {
+        block_ids.insert(block_names[bi].clone(), bi.to_u32())
+        block_default_ids.push(0u32)
+        copper_next_ids.push(0u32)
+    }
+    let support_rules = support_rules_for(block_names.view_of())
+    let shape_family: Vec<u16> = Vec.with_capacity(block_names.len())
+    for bi in 0..block_names.len() {
+        let bname = block_names[bi].clone()
+        let cname = copper_next_name_calc(bname)
+        if cname != "" {
+            copper_next_ids[bi] = block_ids.lookup(cname) ?? 0u32
+        }
+        shape_family.push(classify_shape_family(bname))
+    }
+    for i in 0..state_block_id.len() {
+        let bid = state_block_id[i].to_u64()
+        if bid < block_names.len() {
+            let bname = block_names[bid].clone()
+            if block_defaults.lookup(bname) is .None {
+                block_defaults.insert(bname, i.to_u32())
+            }
+        }
+    }
+    let state_sturdy_full: Vec<u8> = Vec.with_capacity(state_block_id.len())
+    let state_sturdy_center: Vec<u8> = Vec.with_capacity(state_block_id.len())
+    let state_sturdy_rigid: Vec<u8> = Vec.with_capacity(state_block_id.len())
+    let state_instrument: Vec<u8> = Vec.with_capacity(state_block_id.len())
+    let state_sensor_mask: Vec<u32> = Vec.with_capacity(state_block_id.len())
+    let state_wall_band: Vec<u8> = Vec.with_capacity(state_block_id.len())
+    for i in 0..state_block_id.len() {
+        let solid = metas[i].solid_support
+        let m: u8 = if solid { 63u8 } else { 0u8 }
+        state_sturdy_full.push(m)
+        state_sturdy_center.push(m)
+        state_sturdy_rigid.push(m)
+        state_instrument.push(0u8)
+        let bid = state_block_id[i].to_u64()
+        if bid < block_names.len() {
+            state_sensor_mask.push(classify_sensor_mask(block_names[bid]))
+        } else {
+            state_sensor_mask.push(0u32)
+        }
+        state_wall_band.push(0u8)
+    }
+    BlockSemanticsTable {
+        metas,
+        state_aux,
+        state_block_id,
+        block_item_names,
+        block_conn_row,
+        conn_variants,
+        wheat_ages,
+        block_names,
+        block_props: [],
+        state_prop_codes: [],
+        block_defaults,
+        block_ids,
+        block_default_ids,
+        copper_next_ids,
+        shape_family,
+        state_sturdy_full,
+        state_sturdy_center,
+        state_sturdy_rigid,
+        state_instrument,
+        state_sensor_mask,
+        state_wall_band,
+        block_tag_flags: Vec.new(),
+        block_support_flags: Vec.new(),
+        block_support_rule: support_rules,
+        solid_from_data: false,
+        ids,
+        unknown_meta: default_generic_solid_meta(1.5f32),
+    }
+}
+
+priv fn sturdy_pixel_covered(boxes: [xb_data.BlockBox], dir_idx: u8, px: i32, py: i32, pz: i32) -> bool {
+    let u = px.to_f64() / 16.0f64 + 0.03125f64
+    let v = py.to_f64() / 16.0f64 + 0.03125f64
+    let n = boxes.len()
+    for i in 0..n {
+        let b = boxes[i]
+        let plane = if dir_idx == 0u8 {
+            b.min_y <= 0.0001f64
+        } else if dir_idx == 1u8 {
+            b.max_y >= 0.9999f64
+        } else if dir_idx == 2u8 {
+            b.min_z <= 0.0001f64
+        } else if dir_idx == 3u8 {
+            b.max_z >= 0.9999f64
+        } else if dir_idx == 4u8 {
+            b.min_x <= 0.0001f64
+        } else {
+            b.max_x >= 0.9999f64
+        }
+        if !plane { continue }
+        let (u0, u1, v0, v1) = if dir_idx == 0u8 || dir_idx == 1u8 {
+            (b.min_x, b.max_x, b.min_z, b.max_z)
+        } else if dir_idx == 2u8 || dir_idx == 3u8 {
+            (b.min_x, b.max_x, b.min_y, b.max_y)
+        } else {
+            (b.min_z, b.max_z, b.min_y, b.max_y)
+        }
+        if u >= u0 && u <= u1 && v >= v0 && v <= v1 {
+            let _ = pz
+            return true
+        }
+    }
+    false
+}
+
+priv fn compute_shape_sturdy(boxes: [xb_data.BlockBox]) -> (u8, u8, u8) {
+    let f = 0u8
+    let c = 0u8
+    let r = 0u8
+    for dir_idx in 0..6u8 {
+        let bit = 1u8 << dir_idx
+        let full = true
+        let center = true
+        let rigid = true
+        for gx in 0..16i32 {
+            for gy in 0..16i32 {
+                let cov = sturdy_pixel_covered(boxes, dir_idx, gx, gy, 0i32)
+                if !cov { full = false }
+                let in_center = gx >= 7i32 && gx <= 8i32 && gy >= 7i32 && gy <= 8i32
+                if in_center && !cov { center = false }
+                let outer = gx < 2i32 || gx >= 14i32 || gy < 2i32 || gy >= 14i32
+                if outer && !cov { rigid = false }
+            }
+        }
+        if full { f = f | bit }
+        if center { c = c | bit }
+        if rigid { r = r | bit }
+    }
+    (f, c, r)
+}
+
+/// Corrects the face masks of the blocks that support others differently from their collision
+/// shape: leaves hold nothing, mud, soul sand and honey hold like full blocks, and snow layers
+/// have a full underside (and are full blocks at eight layers).
+priv fn apply_support_shapes(mut tbl: BlockSemanticsTable) {
+    for i in 0..tbl.state_sturdy_full.len() {
+        let st = i.to_u32()
+        let bid = tbl.block_id_of_state(st).to_u64()
+        let fam = if bid < tbl.shape_family.len() { tbl.shape_family[bid] } else { SF_NONE }
+        let mask: Option<u8> = if fam == SF_LEAVES {
+            .Some(0u8)
+        } else if fam == SF_SNOW {
+            .Some(if tbl.state_prop_num(st, "layers") == .Some(8) { 0x3Fu8 } else { 1u8 << xb_math.Direction.Down.index() })
+        } else if tbl.state_name_is(st, "minecraft:mud") || tbl.state_name_is(st, "minecraft:soul_sand")
+            || tbl.state_name_is(st, "minecraft:honey_block")
+        {
+            .Some(0x3Fu8)
+        } else {
+            .None
+        }
+        if mask is .Some(m) {
+            tbl.state_sturdy_full[i] = m
+            tbl.state_sturdy_center[i] = m
+            tbl.state_sturdy_rigid[i] = m
+        }
+    }
+}
+
+priv fn compute_sturdy_masks(n_states: u64, shapes: xb_data.CollisionShapes) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let shape_full: Vec<u8> = Vec.with_capacity(shapes.ranges.len())
+    let shape_center: Vec<u8> = Vec.with_capacity(shapes.ranges.len())
+    let shape_rigid: Vec<u8> = Vec.with_capacity(shapes.ranges.len())
+    let shape_band: Vec<u8> = Vec.with_capacity(shapes.ranges.len())
+    let flat = shapes.flat_boxes.view_of()
+    for idx in 0..shapes.ranges.len() {
+        let range = shapes.ranges[idx]
+        let start = range.0.to_u64()
+        let end = range.1.to_u64()
+        if start <= end && end <= flat.len() {
+            let m = compute_shape_sturdy(flat[start..end])
+            shape_full.push(m.0)
+            shape_center.push(m.1)
+            shape_rigid.push(m.2)
+            shape_band.push(compute_shape_wall_band(flat[start..end]))
+        } else {
+            shape_full.push(0u8)
+            shape_center.push(0u8)
+            shape_rigid.push(0u8)
+            shape_band.push(0u8)
+        }
+    }
+    let full: Vec<u8> = Vec.with_capacity(n_states)
+    let center: Vec<u8> = Vec.with_capacity(n_states)
+    let rigid: Vec<u8> = Vec.with_capacity(n_states)
+    let band: Vec<u8> = Vec.with_capacity(n_states)
+    for sid in 0..n_states {
+        let si = sid
+        if si >= shapes.state_shape.len() {
+            full.push(0u8)
+            center.push(0u8)
+            rigid.push(0u8)
+            band.push(0u8)
+            continue
+        }
+        let idx = shapes.state_shape[si]
+        if idx == xb_data.NO_SHAPE_DATA || idx.to_u64() >= shape_full.len() {
+            full.push(0u8)
+            center.push(0u8)
+            rigid.push(0u8)
+            band.push(0u8)
+        } else {
+            full.push(shape_full[idx.to_u64()])
+            center.push(shape_center[idx.to_u64()])
+            rigid.push(shape_rigid[idx.to_u64()])
+            band.push(shape_band[idx.to_u64()])
+        }
+    }
+    (full, center, rigid, band)
+}
+
+priv fn wall_band_point_covered(boxes: [xb_data.BlockBox], cx: f64, cz: f64) -> bool {
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        if cx >= b.min_x && cx <= b.max_x && cz >= b.min_z && cz <= b.max_z {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compute_shape_wall_band(boxes: [xb_data.BlockBox]) -> u8 {
+    // Bits 2..5 = North, South, West, East bands; bit 1 = 2x2px center post.
+    let n_ok = true
+    let s_ok = true
+    let w_ok = true
+    let e_ok = true
+    let c_ok = true
+    for gx in 0..16i32 {
+        for gz in 0..16i32 {
+            let cx = gx.to_f64() / 16.0f64 + 0.03125f64
+            let cz = gz.to_f64() / 16.0f64 + 0.03125f64
+            let cov = wall_band_point_covered(boxes, cx, cz)
+            let in_center = cx >= 0.4375f64 && cx <= 0.5625f64 && cz >= 0.4375f64 && cz <= 0.5625f64
+            if in_center && !cov { c_ok = false }
+            let in_n = cx >= 0.4375f64 && cx <= 0.5625f64 && cz <= 0.5625f64 && cz >= 0.0f64
+            if in_n && !cov { n_ok = false }
+            let in_s = cx >= 0.4375f64 && cx <= 0.5625f64 && cz >= 0.4375f64 && cz <= 1.0f64
+            if in_s && !cov { s_ok = false }
+            let in_w = cz >= 0.4375f64 && cz <= 0.5625f64 && cx >= 0.0f64 && cx <= 0.5625f64
+            if in_w && !cov { w_ok = false }
+            let in_e = cz >= 0.4375f64 && cz <= 0.5625f64 && cx >= 0.4375f64 && cx <= 1.0f64
+            if in_e && !cov { e_ok = false }
+        }
+    }
+    let m = 0u8
+    if c_ok { m = m | 2u8 }
+    if n_ok { m = m | (1u8 << 2u8) }
+    if s_ok { m = m | (1u8 << 3u8) }
+    if w_ok { m = m | (1u8 << 4u8) }
+    if e_ok { m = m | (1u8 << 5u8) }
+    m
+}
+
+pub fn BlockSemanticsTable.meta(tbl: BlockSemanticsTable, state_id: u32) -> BlockMeta {
+    let idx = state_id.to_u64()
+    if idx < tbl.metas.len() {
+        tbl.metas[idx]
+    } else {
+        tbl.unknown_meta
+    }
+}
+
+pub fn BlockSemanticsTable.aux_value(tbl: BlockSemanticsTable, state_id: u32) -> u8 {
+    let idx = state_id.to_u64()
+    if idx < tbl.state_aux.len() {
+        (tbl.state_aux[idx] & AUX_VAL_MASK).to_u8()
+    } else {
+        0u8
+    }
+}
+
+pub fn BlockSemanticsTable.facing(tbl: BlockSemanticsTable, state_id: u32) -> Option<xb_math.Direction> {
+    let idx = state_id.to_u64()
+    if idx >= tbl.state_aux.len() {
+        return .None
+    }
+    let f = ((tbl.state_aux[idx] >> AUX_FACING_SHIFT) & AUX_FACING_MASK).to_u8()
+    xb_math.Direction.from_index(f)
+}
+
+pub fn BlockSemanticsTable.is_persistent_leaf(tbl: BlockSemanticsTable, state_id: u32) -> bool {
+    let idx = state_id.to_u64()
+    if idx < tbl.state_aux.len() {
+        (tbl.state_aux[idx] & AUX_PERSISTENT_BIT) != 0u32
+    } else {
+        false
+    }
+}
+
+pub fn BlockSemanticsTable.light_emission(tbl: BlockSemanticsTable, state_id: u32) -> u8 {
+    let idx = state_id.to_u64()
+    if idx < tbl.state_aux.len() {
+        ((tbl.state_aux[idx] >> AUX_LIGHT_SHIFT) & AUX_LIGHT_MASK).to_u8()
+    } else {
+        0u8
+    }
+}
+
+/// Resolves exact connected fence/pane state ID for a 4-bit N/E/S/W mask (`north=1, east=2, south=4, west=8`).
+pub fn BlockSemanticsTable.connect_state(tbl: BlockSemanticsTable, state_id: u32, mask: u8) -> Option<u32> {
+    let idx = state_id.to_u64()
+    if idx >= tbl.state_block_id.len() {
+        return .None
+    }
+    let bid = tbl.state_block_id[idx].to_u64()
+    if bid >= tbl.block_conn_row.len() {
+        return .None
+    }
+    let row = tbl.block_conn_row[bid]
+    if row < 0 {
+        return .None
+    }
+    let slot = row.to_u64() * 16 + (mask & 0x0Fu8).to_u64()
+    if slot < tbl.conn_variants.len() {
+        .Some(tbl.conn_variants[slot])
+    } else {
+        .None
+    }
+}
+
+/// Returns the wheat block state ID for `age` in `0..=7`.
+pub fn BlockSemanticsTable.wheat_state_at_age(tbl: BlockSemanticsTable, age: u8) -> u32 {
+    let clamped = if age > 7u8 { 7u64 } else { age.to_u64() }
+    if clamped < tbl.wheat_ages.len() {
+        tbl.wheat_ages[clamped]
+    } else {
+        tbl.ids.wheat
+    }
+}
+
+/// Returns the next copper oxidation state ID if the block can oxidize.
+pub fn BlockSemanticsTable.next_oxidized_state(tbl: BlockSemanticsTable, state_id: u32) -> Option<u32> {
+    match tbl.meta(state_id).kind {
+        .CopperBlock => .Some(tbl.ids.exposed_copper),
+        .ExposedCopper => .Some(tbl.ids.weathered_copper),
+        .WeatheredCopper => .Some(tbl.ids.oxidized_copper),
+        _ => .None,
+    }
+}
+
+/// Returns the real drop item name for `state_id`, preserving registry names for
+/// `Generic` blocks and stone variants (granite/diorite/andesite/deepslate) instead of
+/// collapsing them to `"minecraft:air"` or `"minecraft:cobblestone"`.
+pub fn BlockSemanticsTable.drop_item_name(tbl: BlockSemanticsTable, state_id: u32) -> str {
+    let idx = state_id.to_u64()
+    let meta = tbl.meta(state_id)
+    let raw_name = if idx < tbl.state_block_id.len() {
+        let bid = tbl.state_block_id[idx].to_u64()
+        if bid < tbl.block_item_names.len() {
+            tbl.block_item_names[bid].clone()
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+    match meta.kind {
+        .Air | .Fire | .Ice | .Water | .Lava => "minecraft:air",
+        .Generic => if raw_name.is_empty() { "minecraft:air" } else { raw_name },
+        .Stone => {
+            if raw_name == "minecraft:stone" || raw_name.is_empty() {
+                "minecraft:cobblestone"
+            } else if raw_name == "minecraft:deepslate" {
+                "minecraft:cobbled_deepslate"
+            } else {
+                raw_name
+            }
+        },
+        _ => meta.kind.item_name(),
+    }
+}
+
+/// Block id owning `state_id` (`0` when unknown).
+pub fn BlockSemanticsTable.block_id_of_state(tbl: BlockSemanticsTable, state_id: u32) -> u32 {
+    let idx = state_id.to_u64()
+    if idx < tbl.state_block_id.len() {
+        tbl.state_block_id[idx]
+    } else {
+        0u32
+    }
+}
+
+/// Hardened `*_concrete` default state for a `*_concrete_powder` state of the same colour.
+/// Returns `state_id` unchanged when it is not a concrete-powder state.
+pub fn BlockSemanticsTable.concrete_state_for(tbl: BlockSemanticsTable, state_id: u32) -> u32 {
+    if tbl.meta(state_id).kind != BlockKind.ConcretePowder {
+        return state_id
+    }
+    let sidx = state_id.to_u64()
+    if sidx >= tbl.state_block_id.len() {
+        return state_id
+    }
+    let bid = tbl.state_block_id[sidx]
+    if bid.to_u64() >= tbl.block_item_names.len() {
+        return state_id
+    }
+    let powder_name = tbl.block_item_names[bid.to_u64()]
+    if !powder_name.ends_with("_concrete_powder") {
+        return state_id
+    }
+    let concrete_name = powder_name.replace("_concrete_powder", "_concrete")
+    for b in 0..tbl.block_item_names.len() {
+        if tbl.block_item_names[b] == concrete_name {
+            let cbid = b.to_u32()
+            for s in 0..tbl.state_block_id.len() {
+                if tbl.state_block_id[s] == cbid {
+                    return s.to_u32()
+                }
+            }
+        }
+    }
+    state_id
+}
+
+/// Returns a human-readable canonical item name for a block kind (used for drop specs).
+pub fn BlockKind.item_name(kind: BlockKind) -> str {
+    match kind {
+        .Air => "minecraft:air",
+        .Stone => "minecraft:cobblestone",
+        .Cobblestone => "minecraft:cobblestone",
+        .Dirt => "minecraft:dirt",
+        .GrassBlock => "minecraft:dirt",
+        .Farmland => "minecraft:dirt",
+        .Sand => "minecraft:sand",
+        .RedSand => "minecraft:red_sand",
+        .Gravel => "minecraft:gravel",
+        .Anvil => "minecraft:anvil",
+        .ConcretePowder => "minecraft:white_concrete_powder",
+        .OakLog => "minecraft:oak_log",
+        .OakLeaves => "minecraft:oak_sapling",
+        .Wheat => "minecraft:wheat_seeds",
+        .Fire => "minecraft:air",
+        .Ice => "minecraft:air",
+        .Water => "minecraft:air",
+        .Lava => "minecraft:air",
+        .Snow => "minecraft:snowball",
+        .CopperBlock => "minecraft:copper_block",
+        .ExposedCopper => "minecraft:exposed_copper",
+        .WeatheredCopper => "minecraft:weathered_copper",
+        .OxidizedCopper => "minecraft:oxidized_copper",
+        .Torch => "minecraft:torch",
+        .WallTorch => "minecraft:torch",
+        .Fence => "minecraft:oak_fence",
+        .Pane => "minecraft:glass_pane",
+        .Stairs => "minecraft:oak_stairs",
+        .Door => "minecraft:oak_door",
+        .Obsidian => "minecraft:obsidian",
+        .Bedrock => "minecraft:bedrock",
+        .DiamondOre => "minecraft:diamond",
+        .IronOre => "minecraft:raw_iron",
+        .TallGrass => "minecraft:wheat_seeds",
+        .Sapling => "minecraft:oak_sapling",
+        .Generic => "minecraft:air",
+    }
+}
+
+/// Returns the state ID for `oak_leaves` with given `distance` (`1..=7`) and `persistent` flag in fallback tables.
+pub fn fallback_leaf_state(distance: u8, persistent: bool) -> u32 {
+    let clamped = if distance < 1u8 { 1u8 } else if distance > 7u8 { 7u8 } else { distance }
+    let base: u32 = if persistent { 20u32 } else { 13u32 }
+    base + (clamped - 1u8).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Registry state names, properties and tag flags (zero-alloc lookups)
+// ---------------------------------------------------------------------------
+
+priv fn parse_dec_u64_str(raw: str) -> Option<u64> {
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let zero: u8 = '0'
+    let nine: u8 = '9'
+    for i in 0..raw.len() {
+        let ch = raw.byte(i)
+        if ch < zero || ch > nine {
+            return .None
+        }
+        acc = acc * 10u64 + (ch - zero).to_u64()
+    }
+    .Some(acc)
+}
+
+/// Number of registry blocks (0 in the fallback table).
+pub fn BlockSemanticsTable.block_count(tbl: BlockSemanticsTable) -> u64 {
+    tbl.block_names.len()
+}
+
+/// True when the table came from a real block registry with property data.
+pub fn BlockSemanticsTable.has_state_props(tbl: BlockSemanticsTable) -> bool {
+    tbl.state_prop_codes.len() == tbl.metas.len() && tbl.state_prop_codes.len() > 0u64
+}
+
+/// Block name for `block_id` (clone; hot paths use `state_name_is`).
+pub fn BlockSemanticsTable.block_name_at(tbl: BlockSemanticsTable, block_id: u32) -> str {
+    let idx = block_id.to_u64()
+    if idx < tbl.block_names.len() {
+        tbl.block_names[idx].clone()
+    } else {
+        ""
+    }
+}
+
+/// Block name for `state_id` (clone).
+pub fn BlockSemanticsTable.state_block_name(tbl: BlockSemanticsTable, state_id: u32) -> str {
+    let bid = tbl.block_id_of_state(state_id)
+    tbl.block_name_at(bid)
+}
+
+priv fn copper_next_name_calc(name: str) -> str {
+    let bare = strip_mc_prefix(name)
+    let pref = if name.starts_with("minecraft:") { "minecraft:" } else { "" }
+    if bare.starts_with("waxed_") {
+        return ""
+    }
+    if bare.starts_with("exposed_") {
+        let rest = bare[8..bare.len()].clone()
+        return "${pref}weathered_${rest}"
+    }
+    if bare.starts_with("weathered_") {
+        let rest = bare[10..bare.len()].clone()
+        return "${pref}oxidized_${rest}"
+    }
+    if bare.starts_with("oxidized_") {
+        return ""
+    }
+    if bare == "copper_block" {
+        return "${pref}exposed_copper"
+    }
+    if bare == "copper_chest" {
+        return "${pref}exposed_copper_chest"
+    }
+    if bare == "copper_lantern" {
+        return "${pref}exposed_copper_lantern"
+    }
+    if bare == "copper_golem_statue" {
+        return "${pref}exposed_copper_golem_statue"
+    }
+    if bare.ends_with("_door") || bare.ends_with("_trapdoor") || bare.ends_with("_bars")
+        || bare.ends_with("_grate") || bare.ends_with("_bulb") || bare.ends_with("_chain")
+        || bare.ends_with("_lightning_rod") || bare.ends_with("_statue")
+        || bare.starts_with("cut_copper") || bare.starts_with("chiseled_copper")
+    {
+        return "${pref}exposed_${bare}"
+    }
+    ""
+}
+
+/// Next oxidation state for `state_id` (0 when the block does not weather further).
+pub fn BlockSemanticsTable.copper_next_state(tbl: BlockSemanticsTable, state_id: u32) -> u32 {
+    let bid = tbl.block_id_of_state(state_id).to_u64()
+    if bid >= tbl.copper_next_ids.len() {
+        return 0u32
+    }
+    let next_bid = tbl.copper_next_ids[bid]
+    if next_bid == 0u32 || next_bid.to_u64() >= tbl.block_default_ids.len() {
+        return 0u32
+    }
+    let next_default = tbl.block_default_ids[next_bid.to_u64()]
+    let sidx = state_id.to_u64()
+    if sidx >= tbl.state_block_id.len() || sidx >= tbl.state_prop_codes.len() {
+        return next_default
+    }
+    let obid = tbl.state_block_id[sidx].to_u64()
+    if obid >= tbl.block_props.len() {
+        return next_default
+    }
+    let n = tbl.block_props[obid].len()
+    let code = tbl.state_prop_codes[sidx]
+    let cur = next_default
+    for i in 0..n {
+        let vi = (code >> (i * 8u64)) & 255u64
+        if vi < tbl.block_props[obid][i].1.len() {
+            let key = tbl.block_props[obid][i].0.clone()
+            let val = tbl.block_props[obid][i].1[vi].clone()
+            if tbl.with_prop(cur, key, val) is .Some(next) {
+                cur = next
+            }
+        }
+    }
+    cur
+}
+
+/// Block id for registry name `full_name` (`0` when unknown).
+pub fn BlockSemanticsTable.block_id_of_name(tbl: BlockSemanticsTable, full_name: str) -> u32 {
+    tbl.block_ids.lookup(full_name) ?? 0u32
+}
+
+/// True when `state_id` belongs to block `full_name`.
+pub fn BlockSemanticsTable.state_name_is(tbl: BlockSemanticsTable, state_id: u32, full_name: str) -> bool {
+    let bid = tbl.block_id_of_state(state_id).to_u64()
+    if bid < tbl.block_names.len() {
+        tbl.block_names[bid] == full_name
+    } else {
+        false
+    }
+}
+
+/// Default state id for block `full_name`.
+pub fn BlockSemanticsTable.default_state_of(tbl: BlockSemanticsTable, full_name: str) -> Option<u32> {
+    tbl.block_defaults.lookup(full_name)
+}
+
+/// Property value index for `(state_id, key)`, or `None` when absent.
+priv fn prop_index_of(tbl: BlockSemanticsTable, state_id: u32, key: str) -> Option<(u64, u64, u64)> {
+    let sidx = state_id.to_u64()
+    if sidx >= tbl.state_block_id.len() || sidx >= tbl.state_prop_codes.len() {
+        return .None
+    }
+    let bid = tbl.state_block_id[sidx].to_u64()
+    if bid >= tbl.block_props.len() {
+        return .None
+    }
+    let n = tbl.block_props[bid].len()
+    for i in 0..n {
+        if tbl.block_props[bid][i].0 == key {
+            let code = tbl.state_prop_codes[sidx]
+            let vi = ((code >> (i * 8u64)) & 255u64)
+            if vi < tbl.block_props[bid][i].1.len() {
+                return .Some((bid, i, vi))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Value of `key` on `state_id` (clone), when the state carries it.
+pub fn BlockSemanticsTable.state_prop(tbl: BlockSemanticsTable, state_id: u32, key: str) -> Option<str> {
+    let .Some(found) = prop_index_of(tbl, state_id, key) else { return .None }
+    let bid = found.0
+    let i = found.1
+    let vi = found.2
+    .Some(tbl.block_props[bid][i].1[vi].clone())
+}
+
+/// True when `key` exists on `state_id` and equals `val`.
+pub fn BlockSemanticsTable.state_prop_is(tbl: BlockSemanticsTable, state_id: u32, key: str, val: str) -> bool {
+    let .Some(found) = prop_index_of(tbl, state_id, key) else { return false }
+    tbl.block_props[found.0][found.1].1[found.2] == val
+}
+
+/// Numeric property value on `state_id`, or `None` when absent or non-numeric.
+pub fn BlockSemanticsTable.state_prop_num(tbl: BlockSemanticsTable, state_id: u32, key: str) -> Option<i32> {
+    let .Some(raw) = tbl.state_prop(state_id, key) else { return .None }
+    let .Some(v) = parse_dec_u64_str(raw) else { return .None }
+    .Some(v.to_i32())
+}
+
+/// Boolean property value (`"true"`) on `state_id`.
+pub fn BlockSemanticsTable.state_prop_true(tbl: BlockSemanticsTable, state_id: u32, key: str) -> bool {
+    tbl.state_prop_is(state_id, key, "true")
+}
+
+priv fn state_value_index(
+    tbl: BlockSemanticsTable,
+    state_id: u32,
+    prop_idx: u64,
+    new_vi: u64,
+) -> Option<u32> {
+    let sidx = state_id.to_u64()
+    if sidx >= tbl.state_block_id.len() || sidx >= tbl.state_prop_codes.len() {
+        return .None
+    }
+    let bid = tbl.state_block_id[sidx].to_u64()
+    if bid >= tbl.block_props.len() {
+        return .None
+    }
+    let n = tbl.block_props[bid].len()
+    if prop_idx >= n || new_vi >= tbl.block_props[bid][prop_idx].1.len() {
+        return .None
+    }
+    let code = tbl.state_prop_codes[sidx]
+    let old_vi = (code >> (prop_idx * 8u64)) & 255u64
+    if old_vi == new_vi {
+        return .Some(state_id)
+    }
+    // state - min = sum(digit[i] * stride[i]) with stride[i] = product of bases after i.
+    let stride: u64 = 1u64
+    let j = prop_idx + 1u64
+    while j < n {
+        let base = tbl.block_props[bid][j].1.len()
+        if base == 0u64 {
+            return .None
+        }
+        stride = stride * base
+        j += 1u64
+    }
+    let delta = new_vi.to_i64() - old_vi.to_i64()
+    let candidate = state_id.to_i64() + delta * stride.to_i64()
+    if candidate < 0i64 || candidate > 4294967295i64 {
+        return .None
+    }
+    .Some(candidate.to_u32())
+}
+
+/// Returns `state_id` with `key` set to string value `val`, or `None` when the block has no such value.
+pub fn BlockSemanticsTable.with_prop(tbl: BlockSemanticsTable, state_id: u32, key: str, val: str) -> Option<u32> {
+    let .Some(found) = prop_index_of(tbl, state_id, key) else { return .None }
+    let bid = found.0
+    let pi = found.1
+    let nv = tbl.block_props[bid][pi].1.len()
+    for vi in 0..nv {
+        if tbl.block_props[bid][pi].1[vi] == val {
+            return state_value_index(tbl, state_id, pi, vi)
+        }
+    }
+    .None
+}
+
+/// Returns `state_id` with numeric property `key` set to `num`; the value is matched against the block's declared value strings.
+pub fn BlockSemanticsTable.with_prop_num(tbl: BlockSemanticsTable, state_id: u32, key: str, num: i32) -> Option<u32> {
+    if num < 0 {
+        return .None
+    }
+    let .Some(found) = prop_index_of(tbl, state_id, key) else { return .None }
+    let bid = found.0
+    let pi = found.1
+    let target = num.to_u64()
+    let nv = tbl.block_props[bid][pi].1.len()
+    for vi in 0..nv {
+        let parsed = parse_dec_u64_str(tbl.block_props[bid][pi].1[vi])
+        if parsed is .Some(p) && p == target {
+            return state_value_index(tbl, state_id, pi, vi)
+        }
+    }
+    .None
+}
+
+/// `Block.withPropertiesOf`: default state of `new_block_name` carrying over every property shared with `old_state`.
+pub fn BlockSemanticsTable.with_properties_of(
+    tbl: BlockSemanticsTable,
+    old_state: u32,
+    new_block_name: str,
+) -> Option<u32> {
+    let .Some(start) = tbl.default_state_of(new_block_name) else { return .None }
+    let sidx = old_state.to_u64()
+    if sidx >= tbl.state_block_id.len() || sidx >= tbl.state_prop_codes.len() {
+        return .Some(start)
+    }
+    let obid = tbl.state_block_id[sidx].to_u64()
+    if obid >= tbl.block_props.len() {
+        return .Some(start)
+    }
+    let n = tbl.block_props[obid].len()
+    let code = tbl.state_prop_codes[sidx]
+    let cur: u32 = start
+    for i in 0..n {
+        let vi = (code >> (i * 8u64)) & 255u64
+        if vi < tbl.block_props[obid][i].1.len() {
+            let key = tbl.block_props[obid][i].0.clone()
+            let val = tbl.block_props[obid][i].1[vi].clone()
+            if tbl.with_prop(cur, key, val) is .Some(next) {
+                cur = next
+            }
+        }
+    }
+    .Some(cur)
+}
+
+/// Per-state entity-sensor bit mask (`SENSOR_*`).
+pub fn BlockSemanticsTable.sensor_mask_of(tbl: BlockSemanticsTable, state_id: u32) -> u32 {
+    let i = state_id.to_u64()
+    if i < tbl.state_sensor_mask.len() {
+        tbl.state_sensor_mask[i]
+    } else {
+        0u32
+    }
+}
+
+/// Replaces the cached tag flag vector.
+/// Pre-classified shape family code for a state's block (`shape_rules.blood`).
+pub fn BlockSemanticsTable.shape_family_of(tbl: BlockSemanticsTable, state_id: u32) -> u16 {
+    let bid = tbl.block_id_of_state(state_id).to_u64()
+    if bid < tbl.shape_family.len() {
+        tbl.shape_family[bid]
+    } else {
+        0u16
+    }
+}
+
+pub fn BlockSemanticsTable.state_instrument_of(tbl: BlockSemanticsTable, state_id: u32) -> u8 {
+    let i = state_id.to_u64()
+    if i < tbl.state_instrument.len() {
+        tbl.state_instrument[i]
+    } else {
+        0u8
+    }
+}
+
+pub fn BlockSemanticsTable.wall_band_covered(tbl: BlockSemanticsTable, state_id: u32, dir_idx: u8) -> bool {
+    let i = state_id.to_u64()
+    if i >= tbl.state_wall_band.len() || dir_idx < 2u8 || dir_idx > 5u8 { return false }
+    (tbl.state_wall_band[i] & (1u8 << dir_idx)) != 0u8
+}
+
+pub fn BlockSemanticsTable.wall_center_covered(tbl: BlockSemanticsTable, state_id: u32) -> bool {
+    let i = state_id.to_u64()
+    if i >= tbl.state_wall_band.len() { return false }
+    (tbl.state_wall_band[i] & 2u8) != 0u8
+}
+
+pub fn BlockSemanticsTable.face_sturdy_full(tbl: BlockSemanticsTable, state_id: u32, dir_idx: u8) -> bool {
+    let i = state_id.to_u64()
+    if i >= tbl.state_sturdy_full.len() || dir_idx >= 6u8 { return false }
+    (tbl.state_sturdy_full[i] & (1u8 << dir_idx)) != 0u8
+}
+
+pub fn BlockSemanticsTable.face_sturdy_center(tbl: BlockSemanticsTable, state_id: u32, dir_idx: u8) -> bool {
+    let i = state_id.to_u64()
+    if i >= tbl.state_sturdy_center.len() || dir_idx >= 6u8 { return false }
+    (tbl.state_sturdy_center[i] & (1u8 << dir_idx)) != 0u8
+}
+
+pub fn BlockSemanticsTable.face_sturdy_rigid(tbl: BlockSemanticsTable, state_id: u32, dir_idx: u8) -> bool {
+    let i = state_id.to_u64()
+    if i >= tbl.state_sturdy_rigid.len() || dir_idx >= 6u8 { return false }
+    (tbl.state_sturdy_rigid[i] & (1u8 << dir_idx)) != 0u8
+}
+
+pub fn BlockSemanticsTable.set_tag_flags(mut tbl: BlockSemanticsTable, move flags: Vec<u32>) {
+    tbl.block_tag_flags = move flags
+}
+
+pub fn BlockSemanticsTable.set_support_flags(mut tbl: BlockSemanticsTable, move flags: Vec<u32>) {
+    tbl.block_support_flags = move flags
+}
+
+/// The `SUP_*` ground tag the block needs below (or beside) it; 0 when it has no such rule.
+pub fn BlockSemanticsTable.support_rule_of(tbl: BlockSemanticsTable, state_id: u32) -> u32 {
+    let bid = tbl.block_id_of_state(state_id).to_u64()
+    if bid < tbl.block_support_rule.len() { tbl.block_support_rule[bid] } else { 0u32 }
+}
+
+/// Whether the block of `state_id` is in one of the `SUP_*` tags of `mask`.
+/// Without loaded tags crops accept farmland, everything else any solid block.
+pub fn BlockSemanticsTable.supports(tbl: BlockSemanticsTable, state_id: u32, mask: u32) -> bool {
+    if tbl.block_support_flags.is_empty() {
+        let m = tbl.meta(state_id)
+        let crop = (mask & (SUP_CROPS | SUP_MELON_STEM | SUP_PUMPKIN_STEM)) != 0u32
+        return m.kind == BlockKind.Farmland || (m.solid_support && !crop)
+    }
+    let bid = tbl.block_id_of_state(state_id).to_u64()
+    bid < tbl.block_support_flags.len() && (tbl.block_support_flags[bid] & mask) != 0u32
+}
+
+/// Vanilla's "solid" flag: true for nearly every block with a large enough collision shape,
+/// including slabs, stairs, fences and chests.
+pub fn BlockSemanticsTable.legacy_solid(tbl: BlockSemanticsTable, state_id: u32) -> bool {
+    let idx = state_id.to_u64()
+    if tbl.solid_from_data && idx < tbl.state_aux.len() {
+        (tbl.state_aux[idx] & AUX_SOLID_BIT) != 0u32
+    } else {
+        tbl.meta(state_id).solid_support
+    }
+}
+
+/// True once tag flags have been populated.
+pub fn BlockSemanticsTable.has_tag_flags(tbl: BlockSemanticsTable) -> bool {
+    tbl.block_tag_flags.len() == tbl.block_names.len() && tbl.block_names.len() > 0u64
+}
+
+/// True when any bit in `mask` is set on the block owning `state_id`.
+pub fn BlockSemanticsTable.state_has_tag(tbl: BlockSemanticsTable, state_id: u32, mask: u32) -> bool {
+    let bid = tbl.block_id_of_state(state_id).to_u64()
+    if bid < tbl.block_tag_flags.len() {
+        (tbl.block_tag_flags[bid] & mask) != 0u32
+    } else {
+        false
+    }
+}

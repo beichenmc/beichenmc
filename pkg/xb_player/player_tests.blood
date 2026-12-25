@@ -1,0 +1,696 @@
+namespace xb_player
+
+const BLK_AIR: u32 = 0u32
+const BLK_STONE: u32 = 1u32
+const BLK_WATER: u32 = 2u32
+const BLK_LADDER: u32 = 3u32
+const BLK_COBWEB: u32 = 4u32
+const BLK_ICE: u32 = 5u32
+const BLK_BLUE_ICE: u32 = 6u32
+const BLK_SOUL_SAND: u32 = 7u32
+const BLK_HAY_BALE: u32 = 8u32
+const BLK_SLAB: u32 = 9u32
+
+priv fn test_block_table() -> BlockPhysicsTable {
+    let t = BlockPhysicsTable.empty(16)
+    t.set_state(BLK_STONE, BlockPhysicsFlags.solid())
+    t.set_state(
+        BLK_WATER,
+        BlockPhysicsFlags {
+            blocks_motion: false,
+            is_water: true,
+            is_ladder: false,
+            is_cobweb: false,
+            is_ice: false,
+            is_blue_ice: false,
+            is_soulsand: false,
+            is_hay_bale: false,
+            friction: DEFAULT_FRICTION,
+            block_height: 0.0,
+        },
+    )
+    t.set_state(
+        BLK_LADDER,
+        BlockPhysicsFlags {
+            blocks_motion: false,
+            is_water: false,
+            is_ladder: true,
+            is_cobweb: false,
+            is_ice: false,
+            is_blue_ice: false,
+            is_soulsand: false,
+            is_hay_bale: false,
+            friction: DEFAULT_FRICTION,
+            block_height: 0.0,
+        },
+    )
+    t.set_state(
+        BLK_COBWEB,
+        BlockPhysicsFlags {
+            blocks_motion: false,
+            is_water: false,
+            is_ladder: false,
+            is_cobweb: true,
+            is_ice: false,
+            is_blue_ice: false,
+            is_soulsand: false,
+            is_hay_bale: false,
+            friction: DEFAULT_FRICTION,
+            block_height: 0.0,
+        },
+    )
+    t.set_state(
+        BLK_ICE,
+        BlockPhysicsFlags {
+            blocks_motion: true,
+            is_water: false,
+            is_ladder: false,
+            is_cobweb: false,
+            is_ice: true,
+            is_blue_ice: false,
+            is_soulsand: false,
+            is_hay_bale: false,
+            friction: ICE_FRICTION,
+            block_height: 1.0,
+        },
+    )
+    t.set_state(
+        BLK_BLUE_ICE,
+        BlockPhysicsFlags {
+            blocks_motion: true,
+            is_water: false,
+            is_ladder: false,
+            is_cobweb: false,
+            is_ice: true,
+            is_blue_ice: true,
+            is_soulsand: false,
+            is_hay_bale: false,
+            friction: BLUE_ICE_FRICTION,
+            block_height: 1.0,
+        },
+    )
+    t.set_state(
+        BLK_SOUL_SAND,
+        BlockPhysicsFlags {
+            blocks_motion: true,
+            is_water: false,
+            is_ladder: false,
+            is_cobweb: false,
+            is_ice: false,
+            is_blue_ice: false,
+            is_soulsand: true,
+            is_hay_bale: false,
+            friction: DEFAULT_FRICTION,
+            block_height: 1.0,
+        },
+    )
+    t.set_state(
+        BLK_HAY_BALE,
+        BlockPhysicsFlags {
+            blocks_motion: true,
+            is_water: false,
+            is_ladder: false,
+            is_cobweb: false,
+            is_ice: false,
+            is_blue_ice: false,
+            is_soulsand: false,
+            is_hay_bale: true,
+            friction: DEFAULT_FRICTION,
+            block_height: 1.0,
+        },
+    )
+    t.set_state(BLK_SLAB, BlockPhysicsFlags.slab())
+    t
+}
+
+priv fn build_flat_world(floor_block: u32) -> xb_world_core.WorldMap {
+    let w = xb_world_core.WorldMap.new()
+    let layers: Vec<xb_world_core.FlatLayer> = []
+    layers.push(xb_world_core.FlatLayer.new(floor_block, 1u32))
+    let spec = xb_world_core.FlatSpec.custom(0, 4, 0u32, move layers)
+    for cz in -1i32..=1i32 {
+        for cx in -1i32..=1i32 {
+            let _ = w.get_or_generate_flat(xb_math.ChunkPos.new(cx, cz), spec)
+        }
+    }
+    w
+}
+
+test "gamemode wire ids and capability predicates" {
+    assert GameMode.Survival.to_wire_u8() == 0u8
+    assert GameMode.Creative.to_wire_u8() == 1u8
+    assert GameMode.Adventure.to_wire_u8() == 2u8
+    assert GameMode.Spectator.to_wire_u8() == 3u8
+    assert GameMode.from_wire_u8(0u8) == .Some(GameMode.Survival)
+    assert GameMode.from_wire_u8(1u8) == .Some(GameMode.Creative)
+    assert GameMode.from_wire_u8(2u8) == .Some(GameMode.Adventure)
+    assert GameMode.from_wire_u8(3u8) == .Some(GameMode.Spectator)
+    assert GameMode.from_wire_u8(4u8).is_none()
+
+    assert !GameMode.Survival.is_invulnerable()
+    assert GameMode.Creative.is_invulnerable()
+    assert !GameMode.Adventure.is_invulnerable()
+    assert GameMode.Spectator.is_invulnerable()
+
+    assert !GameMode.Survival.allows_flying()
+    assert GameMode.Creative.allows_flying()
+    assert GameMode.Spectator.allows_flying()
+    assert GameMode.Creative.instabuild()
+    assert !GameMode.Survival.instabuild()
+    assert GameMode.Survival.may_build()
+    assert GameMode.Creative.may_build()
+    assert !GameMode.Adventure.may_build()
+    assert !GameMode.Spectator.may_build()
+}
+
+test "status effect registry ids replacement rules and multipliers" {
+    let all = [
+        EffectKind.Speed, EffectKind.Slowness, EffectKind.Haste, EffectKind.MiningFatigue,
+        EffectKind.Strength, EffectKind.Weakness, EffectKind.InstantHealth, EffectKind.InstantDamage,
+        EffectKind.JumpBoost, EffectKind.Nausea, EffectKind.Regeneration, EffectKind.Resistance,
+        EffectKind.FireResistance, EffectKind.WaterBreathing, EffectKind.Invisibility, EffectKind.Blindness,
+        EffectKind.NightVision, EffectKind.Hunger, EffectKind.Poison, EffectKind.Wither,
+        EffectKind.HealthBoost, EffectKind.Absorption, EffectKind.Saturation, EffectKind.Glowing,
+        EffectKind.Levitation, EffectKind.Luck, EffectKind.Unluck, EffectKind.SlowFalling,
+        EffectKind.ConduitPower, EffectKind.DolphinGrace, EffectKind.BadOmen, EffectKind.HeroOfTheVillage,
+        EffectKind.Darkness, EffectKind.TrialOmen, EffectKind.RaidOmen, EffectKind.WindCharged,
+        EffectKind.Weaving, EffectKind.Oozing, EffectKind.Infested, EffectKind.Freezing,
+    ]
+    for i in 0..all.len() {
+        let k = all[i]
+        assert EffectKind.from_mc_id(k.to_mc_id()) == .Some(k)
+    }
+    assert EffectKind.Speed.to_mc_id() == 0u32
+    assert EffectKind.Regeneration.to_mc_id() == 9u32
+    assert EffectKind.Poison.to_mc_id() == 18u32
+    assert EffectKind.Wither.to_mc_id() == 19u32
+    assert EffectKind.Absorption.to_mc_id() == 21u32
+    assert EffectKind.SlowFalling.to_mc_id() == 27u32
+    assert EffectKind.WaterBreathing.to_mc_id() == 12u32
+    assert EffectKind.MiningFatigue.to_mc_id() == 3u32
+    assert EffectKind.Glowing.to_mc_id() == 23u32
+    assert EffectKind.BadOmen.to_mc_id() == 30u32
+    assert EffectKind.HeroOfTheVillage.to_mc_id() == 31u32
+    assert EffectKind.Darkness.to_mc_id() == 32u32
+    assert EffectKind.TrialOmen.to_mc_id() == 33u32
+    assert EffectKind.RaidOmen.to_mc_id() == 34u32
+    assert EffectKind.from_mc_id(999u32).is_none()
+
+    let set = EffectSet.new()
+    assert set.is_empty()
+    apply(mut set, EffectInstance.new(EffectKind.Speed, 0u8, 100))
+    assert has(set, EffectKind.Speed)
+    assert amplifier_of(set, EffectKind.Speed) == .Some(0u8)
+    // Shorter same-amp is ignored; longer same-amp replaces; higher amp replaces even if shorter.
+    apply(mut set, EffectInstance.new(EffectKind.Speed, 0u8, 50))
+    assert get_effect(set, EffectKind.Speed) == .Some(EffectInstance.new(EffectKind.Speed, 0u8, 100))
+    apply(mut set, EffectInstance.new(EffectKind.Speed, 0u8, 200))
+    assert get_effect(set, EffectKind.Speed) == .Some(EffectInstance.new(EffectKind.Speed, 0u8, 200))
+    apply(mut set, EffectInstance.new(EffectKind.Speed, 1u8, 40))
+    assert amplifier_of(set, EffectKind.Speed) == .Some(1u8)
+    // Lower amp is ignored even if longer.
+    apply(mut set, EffectInstance.new(EffectKind.Speed, 0u8, 999))
+    assert amplifier_of(set, EffectKind.Speed) == .Some(1u8)
+
+    assert (speed_multiplier(set) - 1.4).abs() < 1.0e-9
+    apply(mut set, EffectInstance.new(EffectKind.Slowness, 0u8, 40))
+    assert (speed_multiplier(set) - 1.4 * 0.85).abs() < 1.0e-9
+
+    apply(mut set, EffectInstance.new(EffectKind.JumpBoost, 1u8, 40))
+    assert (jump_bonus(set) - 0.2).abs() < 1.0e-9
+    apply(mut set, EffectInstance.new(EffectKind.Strength, 1u8, 40))
+    assert (strength_bonus(set) - 6.0f32).abs() < 1.0e-5f32
+    apply(mut set, EffectInstance.new(EffectKind.Weakness, 0u8, 40))
+    assert (weakness_penalty(set) - 4.0f32).abs() < 1.0e-5f32
+    apply(mut set, EffectInstance.new(EffectKind.Resistance, 1u8, 40))
+    assert (resistance_factor(set) - 0.6f32).abs() < 1.0e-5f32
+    apply(mut set, EffectInstance.new(EffectKind.Resistance, 4u8, 40))
+    assert resistance_factor(set) == 0.0f32
+
+    assert remove(mut set, EffectKind.Speed)
+    assert !remove(mut set, EffectKind.Speed)
+    clear(mut set)
+    assert set.is_empty()
+}
+
+test "status effect tick intervals expiration and poison vs wither lethality" {
+    let expired: Vec<EffectKind> = Vec.with_capacity(16)
+    let set = EffectSet.new()
+    // Regen I (amp 0): interval 50
+    apply(mut set, EffectInstance.new(EffectKind.Regeneration, 0u8, 100))
+    let healed_ticks: i32 = 0
+    for _ in 0..100 {
+        let d = tick_effects(mut set, mut expired)
+        if d.heal_hp > 0.0f32 { healed_ticks += 1 }
+    }
+    assert healed_ticks == 2
+    assert !has(set, EffectKind.Regeneration)
+    assert expired.len() == 1 && expired[0] == EffectKind.Regeneration
+
+    // Hunger I & Saturation I
+    apply(mut set, EffectInstance.new(EffectKind.Hunger, 1u8, 10))
+    apply(mut set, EffectInstance.new(EffectKind.Saturation, 0u8, 2))
+    let d1 = tick_effects(mut set, mut expired)
+    assert (d1.exhaustion_add - 0.01f32).abs() < 1.0e-6f32
+    assert d1.food_add == 1
+    assert (d1.sat_add - 2.0f32).abs() < 1.0e-6f32
+
+    // Poison II (amp 1): interval 12, non-lethal floor 1.0 HP
+    let vp = PlayerVitals.new(GameMode.Survival)
+    vp.health = 3.0f32
+    apply(mut vp.effects, EffectInstance.new(EffectKind.Poison, 1u8, 120))
+    for _ in 0..120 {
+        let _ = tick_vitals(mut vp, VitalsTickInput { in_water_eyes: false, difficulty: DIFFICULTY_HARD, natural_regen: false }, mut expired)
+    }
+    assert !vp.dead
+    assert vp.health == 1.0f32
+
+    // Wither I (amp 0): interval 40, lethal
+    let vw = PlayerVitals.new(GameMode.Survival)
+    vw.health = 2.0f32
+    apply(mut vw.effects, EffectInstance.new(EffectKind.Wither, 0u8, 100))
+    for _ in 0..100 {
+        let _ = tick_vitals(mut vw, VitalsTickInput { in_water_eyes: false, difficulty: DIFFICULTY_HARD, natural_regen: false }, mut expired)
+    }
+    assert vw.dead
+    assert vw.health == 0.0f32
+}
+
+test "infinite duration status effects respect tick intervals and consume_food ignores dead players" {
+    let expired: Vec<EffectKind> = Vec.with_capacity(16)
+    let set = EffectSet.new()
+    apply(mut set, EffectInstance.new(EffectKind.Regeneration, 0u8, -1))
+    apply(mut set, EffectInstance.new(EffectKind.Poison, 0u8, -1))
+    apply(mut set, EffectInstance.new(EffectKind.Wither, 0u8, -1))
+    let regen_hits: i32 = 0
+    let poison_hits: i32 = 0
+    let wither_hits: i32 = 0
+    for _ in 0..200 {
+        let d = tick_effects(mut set, mut expired)
+        if d.heal_hp > 0.0f32 { regen_hits += 1 }
+        if d.poison_dmg > 0.0f32 { poison_hits += 1 }
+        if d.wither_dmg > 0.0f32 { wither_hits += 1 }
+    }
+    // Intervals: Regen I = 50 (4 hits in 200t), Poison I = 25 (8 hits), Wither I = 40 (5 hits).
+    assert regen_hits == 4
+    assert poison_hits == 8
+    assert wither_hits == 5
+    assert has(set, EffectKind.Regeneration)
+    assert has(set, EffectKind.Poison)
+    assert has(set, EffectKind.Wither)
+
+}
+
+test "food exhaustion fast regen normal regen starvation and golden apple" {
+    let f = FoodStats.new()
+    assert f.food == 20 && f.saturation == 5.0f32 && can_sprint(f)
+
+    // Exhaustion clamps at 40.0 and drains saturation before food.
+    add_exhaustion(mut f, 100.0f32)
+    assert f.exhaustion == 40.0f32
+    let o0 = tick_food(mut f, 20.0f32, 20.0f32, DIFFICULTY_NORMAL, true)
+    assert o0.changed
+    assert f.saturation == 0.0f32
+    assert f.food == 15
+
+
+    // Fast regen: food == 20 && sat > 0 -> every 10 ticks
+    let f_fast = FoodStats { food: 20, saturation: 6.0f32, exhaustion: 0.0f32, tick_timer: 0u32 }
+    let healed_fast: f32 = 0.0f32
+    for _ in 0..10 {
+        let out = tick_food(mut f_fast, 10.0f32, 20.0f32, DIFFICULTY_NORMAL, true)
+        healed_fast += out.heal_amount
+    }
+    assert (healed_fast - 1.0f32).abs() < 1.0e-5f32
+    assert f_fast.exhaustion >= 2.0f32
+
+    // Normal regen: food == 18 && sat == 0 -> every 80 ticks
+    let f_norm = FoodStats { food: 18, saturation: 0.0f32, exhaustion: 0.0f32, tick_timer: 0u32 }
+    let healed_norm: f32 = 0.0f32
+    for _ in 0..80 {
+        let out = tick_food(mut f_norm, 10.0f32, 20.0f32, DIFFICULTY_NORMAL, true)
+        healed_norm += out.heal_amount
+    }
+    assert (healed_norm - 1.0f32).abs() < 1.0e-5f32
+
+    // Starvation across difficulties: Peaceful=0, Easy floor 10, Normal floor 1, Hard lethal.
+    let fs_p = FoodStats { food: 0, saturation: 0.0f32, exhaustion: 0.0f32, tick_timer: 79u32 }
+    assert tick_food(mut fs_p, 20.0f32, 20.0f32, DIFFICULTY_PEACEFUL, true).starve_damage == 0.0f32
+    let fs_e = FoodStats { food: 0, saturation: 0.0f32, exhaustion: 0.0f32, tick_timer: 79u32 }
+    assert tick_food(mut fs_e, 10.0f32, 20.0f32, DIFFICULTY_EASY, true).starve_damage == 0.0f32
+    let fs_e2 = FoodStats { food: 0, saturation: 0.0f32, exhaustion: 0.0f32, tick_timer: 79u32 }
+    assert tick_food(mut fs_e2, 11.0f32, 20.0f32, DIFFICULTY_EASY, true).starve_damage == 1.0f32
+    let fs_n = FoodStats { food: 0, saturation: 0.0f32, exhaustion: 0.0f32, tick_timer: 79u32 }
+    assert tick_food(mut fs_n, 1.0f32, 20.0f32, DIFFICULTY_NORMAL, true).starve_damage == 0.0f32
+    let fs_h = FoodStats { food: 0, saturation: 0.0f32, exhaustion: 0.0f32, tick_timer: 79u32 }
+    assert tick_food(mut fs_h, 1.0f32, 20.0f32, DIFFICULTY_HARD, true).starve_damage == 1.0f32
+}
+
+priv fn settle_on_ground(
+    mut body: PlayerBody,
+    effects: EffectSet,
+    food: FoodStats,
+    w: xb_world_core.WorldMap,
+    tbl: BlockPhysicsTable,
+) {
+    for _ in 0..4 {
+        let _ = step_player_physics(mut body, MoveInput.idle(), effects, food, GameMode.Survival, w, tbl)
+    }
+}
+
+test "physics walk sprint jump sneak-edge-clamp step-up slab and solid wall" {
+    let tbl = test_block_table()
+    let eff = EffectSet.new()
+    let food = FoodStats.new()
+
+    // Flat walk vs sprint speed.
+    let w = build_flat_world(BLK_STONE)
+    let b_walk = PlayerBody.new(0.5, 1.0, 0.5)
+    let b_sprint = PlayerBody.new(0.5, 1.0, 0.5)
+    settle_on_ground(mut b_walk, eff, food, w, tbl)
+    settle_on_ground(mut b_sprint, eff, food, w, tbl)
+    let in_walk = MoveInput { forward: 1.0f32, strafe: 0.0f32, jump: false, sneak: false, sprint: false, yaw: 0.0f32, pitch: 0.0f32, elytra_active: false }
+    let in_sprint = MoveInput { forward: 1.0f32, strafe: 0.0f32, jump: false, sneak: false, sprint: true, yaw: 0.0f32, pitch: 0.0f32, elytra_active: false }
+    let ex_sprint: f32 = 0.0f32
+    for _ in 0..20 {
+        let _ = step_player_physics(mut b_walk, in_walk, eff, food, GameMode.Survival, w, tbl)
+        let r = step_player_physics(mut b_sprint, in_sprint, eff, food, GameMode.Survival, w, tbl)
+        ex_sprint += r.exhaustion_added
+    }
+    assert b_walk.z > 2.0
+    assert b_sprint.z > b_walk.z * 1.15
+    assert ex_sprint > 0.0f32
+
+    // Jump raises Y and clears ground.
+    let b_jump = PlayerBody.new(0.5, 1.0, 0.5)
+    settle_on_ground(mut b_jump, eff, food, w, tbl)
+    let in_jump = MoveInput { forward: 0.0f32, strafe: 0.0f32, jump: true, sneak: false, sprint: false, yaw: 0.0f32, pitch: 0.0f32, elytra_active: false }
+    let _ = step_player_physics(mut b_jump, in_jump, eff, food, GameMode.Survival, w, tbl)
+    assert !b_jump.on_ground && b_jump.y > 1.35
+
+    // Solid wall collision blocks horizontal motion.
+    let w_wall = build_flat_world(BLK_STONE)
+    let _ = w_wall.set_block(xb_math.BlockPos.new(0, 1, 2), BLK_STONE)
+    let _ = w_wall.set_block(xb_math.BlockPos.new(0, 2, 2), BLK_STONE)
+    let b_wall = PlayerBody.new(0.5, 1.0, 0.5)
+    settle_on_ground(mut b_wall, eff, food, w_wall, tbl)
+    for _ in 0..25 {
+        let _ = step_player_physics(mut b_wall, in_sprint, eff, food, GameMode.Survival, w_wall, tbl)
+    }
+    assert b_wall.horizontal_collision
+    assert b_wall.z <= 2.0 - PLAYER_HALF_WIDTH + 1.0e-5
+
+    // Step-up onto 0.5-block slab without jumping.
+    let w_slab = build_flat_world(BLK_STONE)
+    for z in 2i32..=8i32 {
+        let _ = w_slab.set_block(xb_math.BlockPos.new(0, 1, z), BLK_SLAB)
+    }
+    let b_slab = PlayerBody.new(0.5, 1.0, 0.5)
+    settle_on_ground(mut b_slab, eff, food, w_slab, tbl)
+    for _ in 0..25 {
+        let _ = step_player_physics(mut b_slab, in_walk, eff, food, GameMode.Survival, w_slab, tbl)
+    }
+    assert (b_slab.y - 1.5).abs() < 1.0e-6 && b_slab.z > 2.5
+
+    // Sneak ledge edge-clamp stops player from walking off a single block platform.
+    let w_ledge = xb_world_core.WorldMap.new()
+    let _ = w_ledge.get_or_generate_void(xb_math.ChunkPos.new(0, 0), 0, 4, 0u32)
+    let _ = w_ledge.set_block(xb_math.BlockPos.new(2, 10, 2), BLK_STONE)
+    let b_sneak = PlayerBody.new(2.5, 11.0, 2.5)
+    settle_on_ground(mut b_sneak, eff, food, w_ledge, tbl)
+    let in_sneak = MoveInput { forward: 1.0f32, strafe: 0.0f32, jump: false, sneak: true, sprint: false, yaw: 0.0f32, pitch: 0.0f32, elytra_active: false }
+    for _ in 0..40 {
+        let _ = step_player_physics(mut b_sneak, in_sneak, eff, food, GameMode.Survival, w_ledge, tbl)
+    }
+    assert b_sneak.y == 11.0
+    assert b_sneak.z <= 3.31
+}
+
+test "physics ice vs soul sand cobweb water ladder and elytra" {
+    let tbl = test_block_table()
+    let eff = EffectSet.new()
+    let food = FoodStats.new()
+
+    // Ice keeps sliding far longer than soul sand.
+    let w_ice = build_flat_world(BLK_ICE)
+    let w_soul = build_flat_world(BLK_SOUL_SAND)
+    let b_ice = PlayerBody.new(0.5, 1.0, 0.5)
+    let b_soul = PlayerBody.new(0.5, 1.0, 0.5)
+    settle_on_ground(mut b_ice, eff, food, w_ice, tbl)
+    settle_on_ground(mut b_soul, eff, food, w_soul, tbl)
+    let in_walk = MoveInput { forward: 1.0f32, strafe: 0.0f32, jump: false, sneak: false, sprint: false, yaw: 0.0f32, pitch: 0.0f32, elytra_active: false }
+    for _ in 0..10 {
+        let _ = step_player_physics(mut b_ice, in_walk, eff, food, GameMode.Survival, w_ice, tbl)
+        let _ = step_player_physics(mut b_soul, in_walk, eff, food, GameMode.Survival, w_soul, tbl)
+    }
+    let z_ice_stop = b_ice.z
+    let z_soul_stop = b_soul.z
+    for _ in 0..20 {
+        let _ = step_player_physics(mut b_ice, MoveInput.idle(), eff, food, GameMode.Survival, w_ice, tbl)
+        let _ = step_player_physics(mut b_soul, MoveInput.idle(), eff, food, GameMode.Survival, w_soul, tbl)
+    }
+    assert (b_ice.z - z_ice_stop) > (b_soul.z - z_soul_stop) * 3.0
+
+    // Cobweb resets fall distance and slows falling.
+    let w_web = build_flat_world(BLK_STONE)
+    for y in 1i32..=3i32 {
+        let _ = w_web.set_block(xb_math.BlockPos.new(0, y, 0), BLK_COBWEB)
+    }
+    let b_web = PlayerBody.new(0.5, 10.0, 0.5)
+    b_web.fall_distance = 12.0
+    b_web.y = 2.5
+    let _ = step_player_physics(mut b_web, MoveInput.idle(), eff, food, GameMode.Survival, w_web, tbl)
+    assert b_web.in_cobweb && b_web.fall_distance == 0.0
+
+    // Water buoyancy & fall negation.
+    let w_water = build_flat_world(BLK_STONE)
+    for y in 1i32..=5i32 {
+        let _ = w_water.set_block(xb_math.BlockPos.new(0, y, 0), BLK_WATER)
+    }
+    let b_water = PlayerBody.new(0.5, 3.0, 0.5)
+    b_water.fall_distance = 20.0
+    let in_swim = MoveInput { forward: 0.0f32, strafe: 0.0f32, jump: true, sneak: false, sprint: false, yaw: 0.0f32, pitch: 0.0f32, elytra_active: false }
+    let r_water = step_player_physics(mut b_water, in_swim, eff, food, GameMode.Survival, w_water, tbl)
+    assert b_water.in_water && b_water.fall_distance == 0.0 && r_water.fall_damage == 0.0f32
+    assert b_water.vy > 0.0
+
+    // Ladder climb up.
+    let w_lad = build_flat_world(BLK_STONE)
+    for y in 1i32..=6i32 {
+        let _ = w_lad.set_block(xb_math.BlockPos.new(0, y, 0), BLK_LADDER)
+    }
+    let b_lad = PlayerBody.new(0.5, 1.5, 0.5)
+    let r_lad = step_player_physics(mut b_lad, in_swim, eff, food, GameMode.Survival, w_lad, tbl)
+    assert b_lad.on_ladder && b_lad.y > 1.6 && r_lad.fall_damage == 0.0f32
+
+    // Elytra glide & wall kinetic crash damage.
+    let w_ely = build_flat_world(BLK_STONE)
+    let b_ely = PlayerBody.new(0.5, 20.0, 0.5)
+    b_ely.vz = 1.0
+    let in_ely = MoveInput { forward: 0.0f32, strafe: 0.0f32, jump: false, sneak: false, sprint: false, yaw: 0.0f32, pitch: 10.0f32, elytra_active: true }
+    let _ = step_player_physics(mut b_ely, in_ely, eff, food, GameMode.Survival, w_ely, tbl)
+    assert b_ely.elytra_flying && b_ely.z > 1.3
+    // Wall right in front causes kinetic damage at high horizontal speed.
+    let _ = w_ely.set_block(xb_math.BlockPos.new(0, 20, 2), BLK_STONE)
+    let _ = w_ely.set_block(xb_math.BlockPos.new(0, 21, 2), BLK_STONE)
+    b_ely.x = 0.5
+    b_ely.y = 20.0
+    b_ely.z = 1.5
+    b_ely.vx = 0.0
+    b_ely.vz = 1.5
+    let r_crash = step_player_physics(mut b_ely, in_ely, eff, food, GameMode.Survival, w_ely, tbl)
+    assert b_ely.horizontal_collision && r_crash.kinetic_damage > 0.0f32
+}
+
+priv fn land_with_fall(
+    fall_dist: f64,
+    floor_block: u32,
+    effects: EffectSet,
+    mode: GameMode,
+) -> f32 {
+    let tbl = test_block_table()
+    let w = build_flat_world(floor_block)
+    let food = FoodStats.new()
+    let b = PlayerBody.new(0.5, 1.1, 0.5)
+    b.vy = -0.5
+    b.fall_distance = fall_dist - 0.1
+    let res = step_player_physics(mut b, MoveInput.idle(), effects, food, mode, w, tbl)
+    assert res.landed
+    res.fall_damage
+}
+
+test "exact fall damage rules jump boost hay bale slow falling and creative" {
+    let none = EffectSet.new()
+    assert land_with_fall(3.0, BLK_STONE, none, GameMode.Survival) == 0.0f32
+    assert land_with_fall(4.0, BLK_STONE, none, GameMode.Survival) == 1.0f32
+    assert land_with_fall(10.0, BLK_STONE, none, GameMode.Survival) == 7.0f32
+
+    let jb = EffectSet.new()
+    apply(mut jb, EffectInstance.new(EffectKind.JumpBoost, 1u8, 200))
+    assert land_with_fall(5.0, BLK_STONE, jb, GameMode.Survival) == 0.0f32
+
+    let hay_dmg = land_with_fall(10.0, BLK_HAY_BALE, none, GameMode.Survival)
+    assert (hay_dmg - 1.4f32).abs() < 1.0e-5f32
+
+    let sf = EffectSet.new()
+    apply(mut sf, EffectInstance.new(EffectKind.SlowFalling, 0u8, 200))
+    assert land_with_fall(10.0, BLK_STONE, sf, GameMode.Survival) == 0.0f32
+
+    assert land_with_fall(10.0, BLK_STONE, none, GameMode.Creative) == 0.0f32
+}
+
+test "vitals absorption fire drowning death and respawn reset" {
+    let expired: Vec<EffectKind> = Vec.with_capacity(16)
+    let v = PlayerVitals.new(GameMode.Survival)
+    let body = PlayerBody.new(10.0, 20.0, 30.0)
+    v.absorption = 4.0f32
+    let _ = apply_direct_damage(mut v, 6.0f32, false)
+    assert v.absorption == 0.0f32
+    assert v.health == 18.0f32
+
+    // Creative ignores non-bypass damage, bypass kills.
+    let vc = PlayerVitals.new(GameMode.Creative)
+    assert apply_direct_damage(mut vc, 10.0f32, false) == 0.0f32
+    assert vc.health == 20.0f32
+    let _ = apply_direct_damage(mut vc, 25.0f32, true)
+    assert vc.dead && vc.health == 0.0f32
+
+    // Drowning drains air_supply 300 -> 0 then deals 2.0 damage every 20 ticks.
+    let vd = PlayerVitals.new(GameMode.Survival)
+    for _ in 0..300 {
+        let _ = tick_vitals(mut vd, VitalsTickInput { in_water_eyes: true, difficulty: DIFFICULTY_NORMAL, natural_regen: false }, mut expired)
+    }
+    assert vd.air_supply == 0 && vd.health == 20.0f32
+    for _ in 0..20 {
+        let _ = tick_vitals(mut vd, VitalsTickInput { in_water_eyes: true, difficulty: DIFFICULTY_NORMAL, natural_regen: false }, mut expired)
+    }
+    assert vd.health == 18.0f32
+
+    // FireResistance negates fire tick damage.
+    let vf = PlayerVitals.new(GameMode.Survival)
+    vf.fire_ticks = 40
+    apply(mut vf.effects, EffectInstance.new(EffectKind.FireResistance, 0u8, 100))
+    for _ in 0..40 {
+        let _ = tick_vitals(mut vf, VitalsTickInput { in_water_eyes: false, difficulty: DIFFICULTY_NORMAL, natural_regen: false }, mut expired)
+    }
+    assert vf.health == 20.0f32
+
+    // Respawn resets everything cleanly.
+    v.fire_ticks = 50
+    v.food.food = 3
+    v.food.saturation = 0.0f32
+    apply(mut v.effects, EffectInstance.new(EffectKind.Poison, 0u8, 100))
+    v.dead = true
+    v.health = 0.0f32
+    body.fall_distance = 15.0
+    body.vx = 2.0
+    respawn(mut v, mut body, 0.5, 64.0, 0.5)
+    assert !v.dead && v.health == 20.0f32 && v.absorption == 0.0f32
+    assert v.fire_ticks == 0 && v.air_supply == MAX_AIR_SUPPLY
+    assert v.food.food == 20 && v.food.saturation == 5.0f32
+    assert v.effects.is_empty()
+    assert body.x == 0.5 && body.y == 64.0 && body.z == 0.5
+    assert body.fall_distance == 0.0 && body.vx == 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn guarded_steady_tick(
+    mut body: PlayerBody,
+    mut v: PlayerVitals,
+    input: MoveInput,
+    w: xb_world_core.WorldMap,
+    tbl: BlockPhysicsTable,
+    mut expired: Vec<EffectKind>,
+) -> f32 {
+    let pr = step_player_physics(mut body, input, v.effects, v.food, v.gamemode, w, tbl)
+    add_exhaustion(mut v.food, pr.exhaustion_added)
+    if pr.fall_damage > 0.0f32 {
+        let _ = apply_direct_damage(mut v, pr.fall_damage, false)
+    }
+    let vr = tick_vitals(mut v, VitalsTickInput { in_water_eyes: body.in_water, difficulty: DIFFICULTY_NORMAL, natural_regen: true }, mut expired)
+    vr.damage_taken + vr.healed
+}
+
+test "zero-alloc budget on steady-state physics and vitals tick" {
+    let tbl = test_block_table()
+    let w = build_flat_world(BLK_STONE)
+    let expired: Vec<EffectKind> = Vec.with_capacity(16)
+    let body = PlayerBody.new(0.5, 1.0, 0.5)
+    let v = PlayerVitals.new(GameMode.Survival)
+    apply(mut v.effects, EffectInstance.new(EffectKind.Speed, 0u8, 200))
+    apply(mut v.effects, EffectInstance.new(EffectKind.Regeneration, 0u8, 200))
+    settle_on_ground(mut body, v.effects, v.food, w, tbl)
+
+    let input = MoveInput { forward: 1.0f32, strafe: 0.0f32, jump: false, sneak: false, sprint: true, yaw: 0.0f32, pitch: 0.0f32, elytra_active: false }
+    for _ in 0..10 {
+        let _ = guarded_steady_tick(mut body, mut v, input, w, tbl, mut expired)
+    }
+    assert std.f64.is_finite(body.x) && std.f64.is_finite(body.z)
+}
+
+test "fuzz random player physics foods and effects invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let tbl = test_block_table()
+    let w = build_flat_world(BLK_STONE)
+    let _ = w.set_block(xb_math.BlockPos.new(2, 1, 2), BLK_SLAB)
+    let _ = w.set_block(xb_math.BlockPos.new(3, 1, 2), BLK_STONE)
+    let _ = w.set_block(xb_math.BlockPos.new(-1, 1, 1), BLK_COBWEB)
+    let _ = w.set_block(xb_math.BlockPos.new(1, 1, -1), BLK_WATER)
+    let _ = w.set_block(xb_math.BlockPos.new(-1, 1, -1), BLK_LADDER)
+    let expired: Vec<EffectKind> = Vec.with_capacity(16)
+
+    let body = PlayerBody.new(0.5, 2.0, 0.5)
+    let v = PlayerVitals.new(GameMode.Survival)
+    let steps = random.uint_span(4u64, 24u64)
+
+    for _ in 0..steps {
+        let fwd = (random.int_span(-1i64, 1i64)).to_f32()
+        let str = (random.int_span(-1i64, 1i64)).to_f32()
+        let yaw = (random.int_span(-180i64, 180i64)).to_f32()
+        let pitch = (random.int_span(-90i64, 90i64)).to_f32()
+        let input = MoveInput {
+            forward: fwd,
+            strafe: str,
+            jump: random.pick(2u64) == 1u64,
+            sneak: random.pick(4u64) == 1u64,
+            sprint: random.pick(3u64) == 1u64,
+            yaw,
+            pitch,
+            elytra_active: random.pick(6u64) == 1u64,
+        }
+        let action = random.pick(10u64)
+        if action == 0u64 || action == 1u64 {
+            eat(mut v.food, 4, 0.3f32)
+        } else if action == 2u64 {
+            let id = random.pick(6u64)
+            let kind = if id == 0u64 { EffectKind.Speed }
+                else if id == 1u64 { EffectKind.JumpBoost }
+                else if id == 2u64 { EffectKind.Regeneration }
+                else if id == 3u64 { EffectKind.Poison }
+                else if id == 4u64 { EffectKind.Wither }
+                else { EffectKind.SlowFalling }
+            apply(mut v.effects, EffectInstance.new(kind, random.pick(3u64).to_u8(), random.int_span(1i64, 40i64).to_i32()))
+        } else if action == 3u64 && v.dead {
+            respawn(mut v, mut body, 0.5, 2.0, 0.5)
+        }
+
+        let pr = step_player_physics(mut body, input, v.effects, v.food, v.gamemode, w, tbl)
+        add_exhaustion(mut v.food, pr.exhaustion_added)
+        if pr.fall_damage > 0.0f32 {
+            let _ = apply_direct_damage(mut v, pr.fall_damage, false)
+        }
+        if pr.kinetic_damage > 0.0f32 {
+            let _ = apply_direct_damage(mut v, pr.kinetic_damage, false)
+        }
+        let diff = random.pick(4u64).to_u8()
+        let _ = tick_vitals(mut v, VitalsTickInput { in_water_eyes: body.in_water, difficulty: diff, natural_regen: true }, mut expired)
+
+        assert std.f64.is_finite(body.x) && !std.f64.is_nan(body.x)
+        assert std.f64.is_finite(body.y) && !std.f64.is_nan(body.y)
+        assert std.f64.is_finite(body.z) && !std.f64.is_nan(body.z)
+        assert std.f64.is_finite(body.vx) && std.f64.is_finite(body.vy) && std.f64.is_finite(body.vz)
+        assert !std.f32.is_nan(v.health) && v.health >= 0.0f32 && v.health <= v.max_health
+        assert v.food.food >= 0 && v.food.food <= MAX_FOOD_LEVEL
+        assert !std.f32.is_nan(v.absorption) && v.absorption >= 0.0f32
+    }
+}

@@ -1,0 +1,611 @@
+/// MC 26.4 fluid kinds, fluid states, dimension flow rules, and O(1) block-state lookup table.
+/// Zero host capabilities (`caps: []`).
+namespace xb_fluids
+
+/// Vanilla fluid type discriminant.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum FluidKind {
+    Empty
+    Water
+    Lava
+}
+
+/// Decoded fluid state matching MC 26.4 `level=0..15` block-state encoding:
+/// - `level == 0` with `falling == false`: source block (full depth, amount 8).
+/// - `level == 1..=7` with `falling == false`: horizontal flowing fluid (amount `8 - level`).
+/// - `level == 8..=15` with `falling == true`: falling fluid (canonical level `8`, full depth amount 8).
+/// - `waterlogged == true`: water source embedded inside a waterloggable block.
+@derive(Copy, Eq, Show)
+pub struct FluidState {
+    pub kind: FluidKind,
+    pub level: u8,
+    pub falling: bool,
+    pub waterlogged: bool,
+}
+
+pub const FluidState.EMPTY: FluidState = FluidState {
+    kind: FluidKind.Empty,
+    level: 0u8,
+    falling: false,
+    waterlogged: false,
+}
+
+pub fn FluidState.source(kind: FluidKind) -> FluidState {
+    if kind == FluidKind.Empty {
+        FluidState.EMPTY
+    } else {
+        FluidState { kind, level: 0u8, falling: false, waterlogged: false }
+    }
+}
+
+pub fn FluidState.flowing(kind: FluidKind, level: u8) -> FluidState {
+    if kind == FluidKind.Empty {
+        FluidState.EMPTY
+    } else if level == 0u8 {
+        FluidState.source(kind)
+    } else if level >= 8u8 {
+        let clamped = if level <= 15u8 { level } else { 8u8 }
+        FluidState { kind, level: clamped, falling: true, waterlogged: false }
+    } else {
+        FluidState { kind, level, falling: false, waterlogged: false }
+    }
+}
+
+pub fn FluidState.falling(kind: FluidKind) -> FluidState {
+    if kind == FluidKind.Empty {
+        FluidState.EMPTY
+    } else {
+        FluidState { kind, level: 8u8, falling: true, waterlogged: false }
+    }
+}
+
+pub fn FluidState.waterlogged_source() -> FluidState {
+    FluidState {
+        kind: FluidKind.Water,
+        level: 0u8,
+        falling: false,
+        waterlogged: true,
+    }
+}
+
+pub fn FluidState.from_mc_level(kind: FluidKind, mc_level: u8) -> FluidState {
+    FluidState.flowing(kind, mc_level)
+}
+
+pub fn FluidState.to_mc_level(s: FluidState) -> u8 {
+    if s.kind == FluidKind.Empty {
+        0u8
+    } else if s.falling {
+        if s.level >= 8u8 && s.level <= 15u8 { s.level } else { 8u8 }
+    } else if s.level <= 7u8 {
+        s.level
+    } else {
+        7u8
+    }
+}
+
+pub fn FluidState.is_empty(s: FluidState) -> bool {
+    s.kind == FluidKind.Empty
+}
+
+pub fn FluidState.is_source(s: FluidState) -> bool {
+    s.kind != FluidKind.Empty && s.level == 0u8 && !s.falling
+}
+
+pub fn FluidState.is_flowing(s: FluidState) -> bool {
+    s.kind != FluidKind.Empty && (s.level > 0u8 || s.falling)
+}
+
+/// Vanilla logical fluid amount in `0..=8` (source and falling both have amount `8`).
+pub fn FluidState.amount(s: FluidState) -> u8 {
+    if s.kind == FluidKind.Empty {
+        0u8
+    } else if s.falling || s.level == 0u8 || s.level >= 8u8 {
+        8u8
+    } else {
+        8u8 - s.level
+    }
+}
+
+/// Vanilla `FluidState.getOwnHeight()` (`amount / 9.0`).
+pub fn FluidState.own_height(s: FluidState) -> f32 {
+    s.amount().to_f32() / 9.0f32
+}
+
+/// Validates that `FluidState` fields conform to MC 26.4 level invariants.
+pub fn FluidState.is_valid(s: FluidState) -> bool {
+    if s.kind == FluidKind.Empty {
+        s.level == 0u8 && !s.falling && !s.waterlogged
+    } else if s.waterlogged {
+        s.kind == FluidKind.Water && s.level == 0u8 && !s.falling
+    } else if s.falling {
+        s.level >= 8u8 && s.level <= 15u8
+    } else {
+        s.level <= 7u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dimension Rules
+// ---------------------------------------------------------------------------
+
+/// Per-dimension fluid physics parameters.
+/// Overworld: water delay 5t / drop-off 1 (reach 7), lava delay 30t / drop-off 2 (reach 3).
+/// Nether (`is_ultrawarm = true`): lava delay 10t / drop-off 1 (reach 7), water evaporates.
+@derive(Copy, Eq, Show)
+pub struct FluidDimensionRules {
+    pub is_ultrawarm: bool,
+}
+
+pub fn FluidDimensionRules.overworld() -> FluidDimensionRules {
+    FluidDimensionRules { is_ultrawarm: false }
+}
+
+pub fn FluidDimensionRules.nether() -> FluidDimensionRules {
+    FluidDimensionRules { is_ultrawarm: true }
+}
+
+pub fn FluidDimensionRules.tick_delay(rules: FluidDimensionRules, kind: FluidKind) -> u64 {
+    match kind {
+        .Empty => 0u64,
+        .Water => 5u64,
+        .Lava => if rules.is_ultrawarm { 10u64 } else { 30u64 },
+    }
+}
+
+pub fn FluidDimensionRules.drop_off(rules: FluidDimensionRules, kind: FluidKind) -> u8 {
+    match kind {
+        .Empty => 0u8,
+        .Water => 1u8,
+        .Lava => if rules.is_ultrawarm { 1u8 } else { 2u8 },
+    }
+}
+
+pub fn FluidDimensionRules.slope_find_distance(rules: FluidDimensionRules, kind: FluidKind) -> i32 {
+    match kind {
+        .Empty => 0,
+        .Water => 4,
+        .Lava => if rules.is_ultrawarm { 4 } else { 2 },
+    }
+}
+
+pub fn FluidDimensionRules.can_convert_to_source(_rules: FluidDimensionRules, kind: FluidKind) -> bool {
+    kind == FluidKind.Water
+}
+
+pub fn FluidDimensionRules.evaporates_water(rules: FluidDimensionRules) -> bool {
+    rules.is_ultrawarm
+}
+
+// ---------------------------------------------------------------------------
+// Packed per-state flags (u16)
+//   bits 0..=1: FluidKind (0 = Empty, 1 = Water, 2 = Lava)
+//   bits 2..=5: MC level (0..=15)
+//   bit  6:     falling
+//   bit  7:     waterlogged
+//   bit  8:     waterloggable
+//   bit  9:     replaceable
+//   bit 10:     solid
+//   bit 11:     occludes_fluid
+//   bit 12:     liquid
+// ---------------------------------------------------------------------------
+
+priv const FLAG_KIND_MASK: u16 = 0x0003u16
+priv const FLAG_LEVEL_SHIFT: u16 = 2u16
+priv const FLAG_LEVEL_MASK: u16 = 0x003Cu16
+priv const FLAG_FALLING: u16 = 0x0040u16
+priv const FLAG_WATERLOGGED: u16 = 0x0080u16
+priv const FLAG_WATERLOGGABLE: u16 = 0x0100u16
+priv const FLAG_REPLACEABLE: u16 = 0x0200u16
+priv const FLAG_SOLID: u16 = 0x0400u16
+priv const FLAG_OCCLUDES_FLUID: u16 = 0x0800u16
+priv const FLAG_LIQUID: u16 = 0x1000u16
+
+// Default unknown non-zero block state: solid, opaque, non-replaceable, non-fluid.
+priv const FLAGS_UNKNOWN_SOLID: u16 = FLAG_SOLID | FLAG_OCCLUDES_FLUID
+
+priv fn kind_to_bits(kind: FluidKind) -> u16 {
+    match kind {
+        .Empty => 0u16,
+        .Water => 1u16,
+        .Lava => 2u16,
+    }
+}
+
+priv fn bits_to_kind(raw: u16) -> FluidKind {
+    match raw & FLAG_KIND_MASK {
+        1u16 => FluidKind.Water,
+        2u16 => FluidKind.Lava,
+        _ => FluidKind.Empty,
+    }
+}
+
+priv fn pack_fluid_bits(fs: FluidState) -> u16 {
+    let kb = kind_to_bits(fs.kind)
+    let lv = (FluidState.to_mc_level(fs) & 0x0Fu8).to_u16() << FLAG_LEVEL_SHIFT
+    let f: u16 = if fs.falling { FLAG_FALLING } else { 0u16 }
+    let wl: u16 = if fs.waterlogged { FLAG_WATERLOGGED } else { 0u16 }
+    kb | lv | f | wl
+}
+
+priv fn unpack_fluid_state(raw: u16) -> FluidState {
+    let kind = bits_to_kind(raw)
+    if kind == FluidKind.Empty {
+        return FluidState.EMPTY
+    }
+    let level = ((raw & FLAG_LEVEL_MASK) >> FLAG_LEVEL_SHIFT).to_u8()
+    let falling = (raw & FLAG_FALLING) != 0u16
+    let waterlogged = (raw & FLAG_WATERLOGGED) != 0u16
+    FluidState { kind, level, falling, waterlogged }
+}
+
+// ---------------------------------------------------------------------------
+// Symbolic fallback state IDs for standalone tests / vanilla-data-free runs
+// ---------------------------------------------------------------------------
+
+pub const SYM_AIR: u32 = 0u32
+pub const SYM_STONE: u32 = 1u32
+pub const SYM_COBBLESTONE: u32 = 2u32
+pub const SYM_OBSIDIAN: u32 = 3u32
+pub const SYM_BASALT: u32 = 4u32
+pub const SYM_SOUL_SOIL: u32 = 5u32
+pub const SYM_BLUE_ICE: u32 = 6u32
+pub const SYM_DIRT: u32 = 7u32
+pub const SYM_GLASS: u32 = 8u32
+pub const SYM_WATER_BASE: u32 = 100u32
+pub const SYM_LAVA_BASE: u32 = 200u32
+pub const SYM_WATERLOGGABLE_DRY: u32 = 300u32
+pub const SYM_WATERLOGGABLE_WET: u32 = 301u32
+
+// ---------------------------------------------------------------------------
+// FluidTable
+// ---------------------------------------------------------------------------
+
+/// Dense O(1) fluid metadata lookup table indexed by block `state_id`.
+pub struct FluidTable {
+    pub air_state: u32,
+    pub obsidian_state: u32,
+    pub cobblestone_state: u32,
+    pub stone_state: u32,
+    pub basalt_state: u32,
+    pub soul_soil_state: u32,
+    pub blue_ice_state: u32,
+    water_states: Vec<u32>,
+    lava_states: Vec<u32>,
+    state_flags: Vec<u16>,
+    unknown_default: u16,
+    waterlog_to_wet: Map<u32, u32>,
+    waterlog_to_dry: Map<u32, u32>,
+}
+
+priv fn ensure_flag_len(mut tbl: FluidTable, state_id: u32) {
+    let idx = state_id.to_u64()
+    if idx >= tbl.state_flags.len() {
+        let missing = (idx + 1) - tbl.state_flags.len()
+        tbl.state_flags.reserve(missing)
+        for _ in 0..missing {
+            tbl.state_flags.push(tbl.unknown_default)
+        }
+    }
+}
+
+priv fn set_state_flags(mut tbl: FluidTable, state_id: u32, flags: u16) {
+    ensure_flag_len(mut tbl, state_id)
+    tbl.state_flags[state_id.to_u64()] = flags
+}
+
+priv fn make_level_vec(base: u32) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity(16)
+    for i in 0..16 {
+        v.push(base + i.to_u32())
+    }
+    v
+}
+
+/// Builds a standalone symbolic `FluidTable` with deterministic IDs when `vanilla-data/` is absent.
+pub fn FluidTable.symbolic_default() -> FluidTable {
+    let water_states = make_level_vec(SYM_WATER_BASE)
+    let lava_states = make_level_vec(SYM_LAVA_BASE)
+    let tbl = FluidTable {
+        air_state: SYM_AIR,
+        obsidian_state: SYM_OBSIDIAN,
+        cobblestone_state: SYM_COBBLESTONE,
+        stone_state: SYM_STONE,
+        basalt_state: SYM_BASALT,
+        soul_soil_state: SYM_SOUL_SOIL,
+        blue_ice_state: SYM_BLUE_ICE,
+        water_states,
+        lava_states,
+        state_flags: Vec.with_capacity(320),
+        unknown_default: FLAGS_UNKNOWN_SOLID,
+        waterlog_to_wet: Map.new(),
+        waterlog_to_dry: Map.new(),
+    }
+
+    set_state_flags(mut tbl, SYM_AIR, FLAG_REPLACEABLE)
+    set_state_flags(mut tbl, SYM_STONE, FLAGS_UNKNOWN_SOLID)
+    set_state_flags(mut tbl, SYM_COBBLESTONE, FLAGS_UNKNOWN_SOLID)
+    set_state_flags(mut tbl, SYM_OBSIDIAN, FLAGS_UNKNOWN_SOLID)
+    set_state_flags(mut tbl, SYM_BASALT, FLAGS_UNKNOWN_SOLID)
+    set_state_flags(mut tbl, SYM_SOUL_SOIL, FLAGS_UNKNOWN_SOLID)
+    set_state_flags(mut tbl, SYM_BLUE_ICE, FLAGS_UNKNOWN_SOLID)
+    set_state_flags(mut tbl, SYM_DIRT, FLAGS_UNKNOWN_SOLID)
+    set_state_flags(mut tbl, SYM_GLASS, FLAG_SOLID)
+
+    for lvl in 0..16 {
+        let wfs = FluidState.from_mc_level(FluidKind.Water, lvl.to_u8())
+        set_state_flags(
+            mut tbl,
+            SYM_WATER_BASE + lvl.to_u32(),
+            pack_fluid_bits(wfs) | FLAG_REPLACEABLE | FLAG_LIQUID,
+        )
+        let lfs = FluidState.from_mc_level(FluidKind.Lava, lvl.to_u8())
+        set_state_flags(
+            mut tbl,
+            SYM_LAVA_BASE + lvl.to_u32(),
+            pack_fluid_bits(lfs) | FLAG_REPLACEABLE | FLAG_LIQUID,
+        )
+    }
+
+    tbl.register_waterloggable_pair(SYM_WATERLOGGABLE_DRY, SYM_WATERLOGGABLE_WET, false)
+    tbl
+}
+
+priv fn resolve_named_level_states(
+    reg: xb_data.BlockRegistry,
+    name: str,
+    fallback_base: u32,
+) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(16)
+    for lvl in 0..16 {
+        let props: Map<str, str> = Map.new()
+        props.insert("level", std.text.show(lvl.to_u8()))
+        let sid = reg.state_from_name_and_props(name, props) ?? (fallback_base + lvl.to_u32())
+        out.push(sid)
+    }
+    out
+}
+
+priv fn register_waterlog_pairs_for_block(mut tbl: FluidTable, b: xb_data.BlockRecord) {
+    let wl_idx: i64 = -1
+    for i in 0..b.property_keys.len() {
+        if b.property_keys[i] == "waterlogged" {
+            wl_idx = i.to_i64()
+            break
+        }
+    }
+    if wl_idx < 0 {
+        return
+    }
+    let wi = wl_idx.to_u64()
+    let vals = b.property_values[wi].view_of()
+    if vals.len() != 2 {
+        return
+    }
+    // Compute radix stride for the waterlogged property.
+    let stride: u64 = 1
+    for j in (wi + 1)..b.property_keys.len() {
+        stride = stride * b.property_values[j].len()
+    }
+    let true_digit: u64 = if vals[0] == "true" { 0 } else if vals[1] == "true" { 1 } else { return }
+    let false_digit: u64 = if vals[0] == "false" { 0 } else if vals[1] == "false" { 1 } else { return }
+    let group_span = stride * 2
+    let total = (b.max_state_id - b.min_state_id).to_u64() + 1
+    let wet_bits = pack_fluid_bits(FluidState.waterlogged_source())
+
+    loop (off: u64 = 0) {
+        if off >= total {
+            break
+        }
+        let digit = (off / stride) % 2
+        if digit == false_digit {
+            let group_base = (off / group_span) * group_span
+            let rem = off % stride
+            let wet_off = group_base + true_digit * stride + rem
+            if wet_off < total {
+                let dry_id = b.min_state_id + off.to_u32()
+                let wet_id = b.min_state_id + wet_off.to_u32()
+                tbl.waterlog_to_wet.insert(dry_id, wet_id)
+                tbl.waterlog_to_dry.insert(wet_id, dry_id)
+                let dry_cur = tbl.state_flags[dry_id.to_u64()]
+                tbl.state_flags[dry_id.to_u64()] = (dry_cur & (0xFFFFu16 ^ FLAG_REPLACEABLE)) | FLAG_WATERLOGGABLE
+                let wet_cur = tbl.state_flags[wet_id.to_u64()]
+                // Waterlogged blocks act as water source while keeping solid geometry.
+                tbl.state_flags[wet_id.to_u64()] = (wet_cur & (0xFFFFu16 ^ (FLAG_KIND_MASK | FLAG_LEVEL_MASK | FLAG_FALLING | FLAG_REPLACEABLE))) | wet_bits | FLAG_WATERLOGGABLE
+            }
+        }
+        continue(off + 1)
+    }
+}
+
+/// Builds a `FluidTable` from a loaded MC 26.4 `xb_data.BlockRegistry`.
+/// Falls back to symbolic IDs for any block missing from a partial registry.
+pub fn FluidTable.from_registry(blocks: xb_data.BlockRegistry) -> FluidTable {
+    let air_state = blocks.default_state_id("minecraft:air") ?? SYM_AIR
+    let obsidian_state = blocks.default_state_id("minecraft:obsidian") ?? SYM_OBSIDIAN
+    let cobblestone_state = blocks.default_state_id("minecraft:cobblestone") ?? SYM_COBBLESTONE
+    let stone_state = blocks.default_state_id("minecraft:stone") ?? SYM_STONE
+    let basalt_state = blocks.default_state_id("minecraft:basalt") ?? SYM_BASALT
+    let soul_soil_state = blocks.default_state_id("minecraft:soul_soil") ?? SYM_SOUL_SOIL
+    let blue_ice_state = blocks.default_state_id("minecraft:blue_ice") ?? SYM_BLUE_ICE
+    let water_states = resolve_named_level_states(blocks, "minecraft:water", SYM_WATER_BASE)
+    let lava_states = resolve_named_level_states(blocks, "minecraft:lava", SYM_LAVA_BASE)
+
+    let n = blocks.states.len()
+    let state_flags: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n {
+        let st = blocks.states[i]
+        let f: u16 = 0u16
+        if st.is_air || st.replaceable {
+            f = f | FLAG_REPLACEABLE
+        }
+        if st.is_solid || st.blocks_motion {
+            f = f | FLAG_SOLID
+        }
+        if st.occludes {
+            f = f | FLAG_OCCLUDES_FLUID
+        }
+        if st.liquid {
+            f = f | FLAG_LIQUID
+        }
+        state_flags.push(f)
+    }
+
+    let tbl = FluidTable {
+        air_state,
+        obsidian_state,
+        cobblestone_state,
+        stone_state,
+        basalt_state,
+        soul_soil_state,
+        blue_ice_state,
+        water_states,
+        lava_states,
+        state_flags,
+        unknown_default: FLAGS_UNKNOWN_SOLID,
+        waterlog_to_wet: Map.new(),
+        waterlog_to_dry: Map.new(),
+    }
+
+    for lvl in 0..16 {
+        let wid = tbl.water_states[lvl]
+        let wfs = FluidState.from_mc_level(FluidKind.Water, lvl.to_u8())
+        set_state_flags(mut tbl, wid, pack_fluid_bits(wfs) | FLAG_REPLACEABLE | FLAG_LIQUID)
+        let lid = tbl.lava_states[lvl]
+        let lfs = FluidState.from_mc_level(FluidKind.Lava, lvl.to_u8())
+        set_state_flags(mut tbl, lid, pack_fluid_bits(lfs) | FLAG_REPLACEABLE | FLAG_LIQUID)
+    }
+
+    for bi in 0..blocks.blocks.len() {
+        register_waterlog_pairs_for_block(mut tbl, blocks.blocks[bi])
+    }
+
+    tbl
+}
+
+/// Registers a custom solid block state (e.g. for standalone tests).
+pub fn FluidTable.register_solid(mut tbl: FluidTable, state_id: u32, occludes_fluid: bool) {
+    let f = if occludes_fluid { FLAGS_UNKNOWN_SOLID } else { FLAG_SOLID }
+    set_state_flags(mut tbl, state_id, f)
+}
+
+/// Registers a custom replaceable non-solid block state (e.g. tall grass, snow layer).
+pub fn FluidTable.register_replaceable(mut tbl: FluidTable, state_id: u32) {
+    set_state_flags(mut tbl, state_id, FLAG_REPLACEABLE)
+}
+
+/// Registers a dry/waterlogged state pair preserving solid geometry.
+pub fn FluidTable.register_waterloggable_pair(
+    mut tbl: FluidTable,
+    dry_state: u32,
+    wet_state: u32,
+    occludes_fluid: bool,
+) {
+    let geom: u16 = if occludes_fluid { FLAG_SOLID | FLAG_OCCLUDES_FLUID } else { FLAG_SOLID }
+    set_state_flags(mut tbl, dry_state, geom | FLAG_WATERLOGGABLE)
+    set_state_flags(
+        mut tbl,
+        wet_state,
+        geom | FLAG_WATERLOGGABLE | pack_fluid_bits(FluidState.waterlogged_source()),
+    )
+    tbl.waterlog_to_wet.insert(dry_state, wet_state)
+    tbl.waterlog_to_dry.insert(wet_state, dry_state)
+}
+
+pub fn FluidTable.raw_flags(tbl: FluidTable, state_id: u32) -> u16 {
+    let idx = state_id.to_u64()
+    if idx < tbl.state_flags.len() {
+        tbl.state_flags[idx]
+    } else {
+        tbl.unknown_default
+    }
+}
+
+/// O(1) zero-allocation fluid state decode for any block `state_id`.
+pub fn FluidTable.fluid_of(tbl: FluidTable, state_id: u32) -> FluidState {
+    unpack_fluid_state(tbl.raw_flags(state_id))
+}
+
+pub fn FluidTable.is_fluid(tbl: FluidTable, state_id: u32) -> bool {
+    (tbl.raw_flags(state_id) & FLAG_KIND_MASK) != 0u16
+}
+
+pub fn FluidTable.is_same_fluid(tbl: FluidTable, state_id: u32, kind: FluidKind) -> bool {
+    bits_to_kind(tbl.raw_flags(state_id)) == kind
+}
+
+pub fn FluidTable.is_waterlogged(tbl: FluidTable, state_id: u32) -> bool {
+    (tbl.raw_flags(state_id) & FLAG_WATERLOGGED) != 0u16
+}
+
+pub fn FluidTable.is_waterloggable(tbl: FluidTable, state_id: u32) -> bool {
+    (tbl.raw_flags(state_id) & FLAG_WATERLOGGABLE) != 0u16
+}
+
+pub fn FluidTable.is_replaceable(tbl: FluidTable, state_id: u32) -> bool {
+    (tbl.raw_flags(state_id) & FLAG_REPLACEABLE) != 0u16
+}
+
+pub fn FluidTable.is_liquid(tbl: FluidTable, state_id: u32) -> bool {
+    (tbl.raw_flags(state_id) & FLAG_LIQUID) != 0u16
+}
+
+pub fn FluidTable.occludes_fluid(tbl: FluidTable, state_id: u32) -> bool {
+    (tbl.raw_flags(state_id) & FLAG_OCCLUDES_FLUID) != 0u16
+}
+
+/// Returns `true` if `state_id` provides solid support (for infinite water source formation).
+pub fn FluidTable.is_solid_support(tbl: FluidTable, state_id: u32) -> bool {
+    let f = tbl.raw_flags(state_id)
+    (f & FLAG_SOLID) != 0u16 && (f & FLAG_REPLACEABLE) == 0u16
+}
+
+/// Returns `true` if incoming fluid `kind` may flow into / replace `state_id` (excluding opposite fluid interactions).
+pub fn FluidTable.can_replace_for_flow(tbl: FluidTable, state_id: u32, kind: FluidKind) -> bool {
+    if kind == FluidKind.Empty {
+        return false
+    }
+    let f = tbl.raw_flags(state_id)
+    if (f & FLAG_WATERLOGGED) != 0u16 {
+        return false
+    }
+    let existing = bits_to_kind(f)
+    if existing == kind {
+        return true
+    }
+    if existing != FluidKind.Empty {
+        return false
+    }
+    (f & FLAG_REPLACEABLE) != 0u16
+}
+
+/// Maps a MC `level=0..=15` to its water block `state_id`.
+pub fn FluidTable.water_state_for_level(tbl: FluidTable, level: u8) -> u32 {
+    let idx = if level <= 15u8 { level.to_u64() } else { 8 }
+    tbl.water_states[idx]
+}
+
+/// Maps a MC `level=0..=15` to its lava block `state_id`.
+pub fn FluidTable.lava_state_for_level(tbl: FluidTable, level: u8) -> u32 {
+    let idx = if level <= 15u8 { level.to_u64() } else { 8 }
+    tbl.lava_states[idx]
+}
+
+/// Converts a non-waterlogged `FluidState` to its MC block `state_id`.
+pub fn FluidTable.state_for_fluid(tbl: FluidTable, fs: FluidState) -> u32 {
+    match fs.kind {
+        .Empty => tbl.air_state,
+        .Water => tbl.water_state_for_level(FluidState.to_mc_level(fs)),
+        .Lava => tbl.lava_state_for_level(FluidState.to_mc_level(fs)),
+    }
+}
+
+/// Resolves the toggled block `state_id` when setting `waterlogged` on a waterloggable block.
+/// Returns `.None` if `state_id` is not waterloggable or already has the requested flag.
+pub fn FluidTable.toggle_waterlogged(tbl: FluidTable, state_id: u32, waterlogged: bool) -> Option<u32> {
+    if waterlogged {
+        tbl.waterlog_to_wet.lookup(state_id)
+    } else {
+        tbl.waterlog_to_dry.lookup(state_id)
+    }
+}

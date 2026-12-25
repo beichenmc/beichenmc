@@ -1,0 +1,1118 @@
+/// Unit tests, zero-alloc `@budget` guard, Anvil NBT round-trip tests, and
+/// VM-fuzzable item conservation tests for `xb_block_entities`.
+namespace xb_block_entities
+
+// ---------------------------------------------------------------------------
+// Zero-alloc @budget guard
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn run_empty_tick_all_budget(
+    mut store: BlockEntityStore,
+    world: xb_world_core.WorldMap,
+    recipes: xb_menu.RecipeBook,
+    mut events: Vec<BeTickEvent>,
+) {
+    store.tick_all(world, recipes, 1u64, mut events)
+}
+
+test "empty BlockEntityStore tick_all satisfies @budget(max_heap_allocs: 0)" {
+    let store = BlockEntityStore.new()
+    let world = xb_world_core.WorldMap.new()
+    let recipes = xb_menu.RecipeBook.empty()
+    let events: Vec<BeTickEvent> = []
+    run_empty_tick_all_budget(mut store, world, recipes, mut events)
+    assert events.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Hopper tests
+// ---------------------------------------------------------------------------
+
+test "hopper transfers at exact 8-tick cadence" {
+    let store = BlockEntityStore.new()
+    let world = xb_world_core.WorldMap.new()
+    let recipes = xb_menu.RecipeBook.empty()
+    let hpos = xb_math.BlockPos.new(0, 64, 0)
+    let cpos = xb_math.BlockPos.new(0, 63, 0)
+
+    let h = HopperBe.new(0u8)
+    h.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 4u8, 64u8)
+    let c = ContainerBe.new()
+    store.insert(hpos, BlockEntity.Hopper(move h))
+    store.insert(cpos, BlockEntity.Chest(move c))
+
+    let transfer_ticks: Vec<u64> = []
+    let events: Vec<BeTickEvent> = []
+    for tick in 1..=30 {
+        events.clear()
+        store.tick_all(world, recipes, tick, mut events)
+        for i in 0..events.len() {
+            if events[i] is .HopperTransferred { .. } {
+                transfer_ticks.push(tick)
+            }
+        }
+    }
+
+    assert transfer_ticks.len() == 4
+    assert transfer_ticks[0] == 1u64
+    assert transfer_ticks[1] == 9u64
+    assert transfer_ticks[2] == 17u64
+    assert transfer_ticks[3] == 25u64
+    assert store.total_items() == 4u64
+}
+
+test "3-hopper chain with 7t cooldown sync is order-independent" {
+    // Chain: H0 (y=66) -> H1 (y=65) -> H2 (y=64) -> Chest (y=63)
+    let recipes = xb_menu.RecipeBook.empty()
+    let world = xb_world_core.WorldMap.new()
+
+    let p0 = xb_math.BlockPos.new(0, 66, 0)
+    let p1 = xb_math.BlockPos.new(0, 65, 0)
+    let p2 = xb_math.BlockPos.new(0, 64, 0)
+    let pc = xb_math.BlockPos.new(0, 63, 0)
+
+    let store = BlockEntityStore.new()
+    let h0 = HopperBe.new(0u8)
+    h0.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_IRON_INGOT, 3u8, 64u8)
+    store.insert(p0, BlockEntity.Hopper(move h0))
+    store.insert(p1, BlockEntity.Hopper(HopperBe.new(0u8)))
+    store.insert(p2, BlockEntity.Hopper(HopperBe.new(0u8)))
+    store.insert(pc, BlockEntity.Chest(ContainerBe.new()))
+
+    // Direct unit check on the 7t vs 8t cooldown rule for empty destination hoppers.
+    let src_a = HopperBe.new(0u8)
+    src_a.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 1u8, 64u8)
+    let dst_already_ticked = HopperBe.new(0u8)
+    dst_already_ticked.last_ticked = 5u64
+    assert hopper_push_into_hopper(mut src_a, mut dst_already_ticked, 5u64)
+    assert dst_already_ticked.transfer_cooldown == 7
+
+    let src_b = HopperBe.new(0u8)
+    src_b.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 1u8, 64u8)
+    let dst_not_yet_ticked = HopperBe.new(0u8)
+    dst_not_yet_ticked.last_ticked = 4u64
+    assert hopper_push_into_hopper(mut src_b, mut dst_not_yet_ticked, 5u64)
+    assert dst_not_yet_ticked.transfer_cooldown == 8
+
+    let events: Vec<BeTickEvent> = []
+    for tick in 1..=60 {
+        events.clear()
+        store.tick_all(world, recipes, tick, mut events)
+        assert store.total_items() == 3u64
+    }
+
+    let .Some(BlockEntity.Chest(chest_view)) = store.get_view(pc) else { assert false }
+    assert chest_view.total_items() == 3u64
+}
+
+test "redstone-locked hopper neither pushes nor pulls" {
+    let store = BlockEntityStore.new()
+    let world = xb_world_core.WorldMap.new()
+    let recipes = xb_menu.RecipeBook.empty()
+
+    let above_pos = xb_math.BlockPos.new(2, 65, 0)
+    let hop_pos = xb_math.BlockPos.new(2, 64, 0)
+    let below_pos = xb_math.BlockPos.new(2, 63, 0)
+
+    let above = ContainerBe.new()
+    above.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_COBBLESTONE, 5u8, 64u8)
+    let hop = HopperBe.new(0u8)
+    hop.redstone_locked = true
+    hop.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_IRON_INGOT, 5u8, 64u8)
+    let below = ContainerBe.new()
+
+    store.insert(above_pos, BlockEntity.Chest(move above))
+    store.insert(hop_pos, BlockEntity.Hopper(move hop))
+    store.insert(below_pos, BlockEntity.Chest(move below))
+
+    let events: Vec<BeTickEvent> = []
+    for tick in 1..=20 {
+        events.clear()
+        store.tick_all(world, recipes, tick, mut events)
+    }
+
+    let .Some(BlockEntity.Chest(abv)) = store.get_view(above_pos) else { assert false }
+    let .Some(BlockEntity.Hopper(hv)) = store.get_view(hop_pos) else { assert false }
+    let .Some(BlockEntity.Chest(blw)) = store.get_view(below_pos) else { assert false }
+    assert abv.total_items() == 5u64
+    assert hv.total_items() == 5u64
+    assert blw.total_items() == 0u64
+}
+
+test "hopper push/pull respects furnace top(input), side(fuel), bottom(output)" {
+    let store = BlockEntityStore.new()
+    let world = xb_world_core.WorldMap.new()
+    let recipes = xb_menu.RecipeBook.default_pvp_fallback()
+
+    let fpos = xb_math.BlockPos.new(10, 64, 10)
+    let top_pos = xb_math.BlockPos.new(10, 65, 10)
+    let side_pos = xb_math.BlockPos.new(9, 64, 10)
+    let bot_pos = xb_math.BlockPos.new(10, 63, 10)
+
+    let top_h = HopperBe.new(0u8)
+    top_h.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_RAW_IRON, 2u8, 64u8)
+    let side_h = HopperBe.new(5u8)
+    side_h.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 2u8, 64u8)
+    let f = FurnaceBe.new(.Regular)
+    f.output = xb_menu.ItemStack.new(xb_menu.FALLBACK_IRON_INGOT, 1u8, 64u8)
+    let bot_h = HopperBe.new(0u8)
+
+    store.insert(top_pos, BlockEntity.Hopper(move top_h))
+    store.insert(side_pos, BlockEntity.Hopper(move side_h))
+    store.insert(fpos, BlockEntity.Furnace(move f))
+    store.insert(bot_pos, BlockEntity.Hopper(move bot_h))
+
+    let events: Vec<BeTickEvent> = []
+    store.tick_all(world, recipes, 1u64, mut events)
+
+    let .Some(BlockEntity.Furnace(fv)) = store.get_view(fpos) else { assert false }
+    let .Some(BlockEntity.Hopper(bv)) = store.get_view(bot_pos) else { assert false }
+    assert fv.input.item_id == xb_menu.FALLBACK_RAW_IRON
+    assert fv.input.count == 1u8
+    // The furnace ticks after both hoppers, so it lights with the coal it just received.
+    assert xb_menu.is_empty(fv.fuel)
+    assert fv.burn_time > 0
+    assert xb_menu.is_empty(fv.output)
+    assert bv.slots[0].item_id == xb_menu.FALLBACK_IRON_INGOT
+    assert bv.slots[0].count == 1u8
+    // Five items minus the burned coal.
+    assert store.total_items() == 4u64
+}
+
+test "hopper emits HopperPullGround when no container exists above" {
+    let store = BlockEntityStore.new()
+    let world = xb_world_core.WorldMap.new()
+    let recipes = xb_menu.RecipeBook.empty()
+    let pos = xb_math.BlockPos.new(4, 64, 4)
+    store.insert(pos, BlockEntity.Hopper(HopperBe.new(0u8)))
+
+    let events: Vec<BeTickEvent> = []
+    store.tick_all(world, recipes, 1u64, mut events)
+    let saw_ground = false
+    for i in 0..events.len() {
+        if events[i] is .HopperPullGround { .. } {
+            saw_ground = true
+        }
+    }
+    assert saw_ground
+}
+
+// ---------------------------------------------------------------------------
+// Furnace tests
+// ---------------------------------------------------------------------------
+
+test "furnace regular cooks in 200t while blast and smoker cook in 100t" {
+    let recipes = xb_menu.RecipeBook.default_pvp_fallback()
+
+    let reg = FurnaceBe.new(.Regular)
+    reg.input = xb_menu.ItemStack.new(xb_menu.FALLBACK_RAW_IRON, 1u8, 64u8)
+    reg.fuel = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 1u8, 64u8)
+
+    let blast = FurnaceBe.new(.Blast)
+    blast.input = xb_menu.ItemStack.new(xb_menu.FALLBACK_RAW_IRON, 1u8, 64u8)
+    blast.fuel = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 1u8, 64u8)
+
+    let smoker = FurnaceBe.new(.Smoker)
+    smoker.input = xb_menu.ItemStack.new(xb_menu.FALLBACK_RAW_PORKCHOP, 1u8, 64u8)
+    smoker.fuel = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 1u8, 64u8)
+
+    let reg_done: u64 = 0
+    let blast_done: u64 = 0
+    let smoker_done: u64 = 0
+    let lit_changes: i32 = 0
+
+    for t in 1..=210 {
+        let ro = tick_furnace_be(mut reg, recipes)
+        if ro.lit_changed { lit_changes += 1 }
+        if ro.smelted_one { reg_done = t }
+
+        let bo = tick_furnace_be(mut blast, recipes)
+        if bo.smelted_one { blast_done = t }
+
+        let so = tick_furnace_be(mut smoker, recipes)
+        if so.smelted_one { smoker_done = t }
+    }
+
+    // Tick 1 ignites fuel and advances cookingProgress on the same tick (ticks 1..=200 / 1..=100).
+    assert reg_done == 200u64
+    assert blast_done == 100u64
+    assert smoker_done == 100u64
+    assert lit_changes >= 1
+    assert reg.output.count == 1u8
+    assert blast.output.count == 1u8
+    assert smoker.output.count == 1u8
+}
+
+// ---------------------------------------------------------------------------
+// Misc BE tests (Beacon, Spawner, Sign, Jukebox, Conduit, Comparator)
+// ---------------------------------------------------------------------------
+
+test "comparator_signal_from_slots matches exact vanilla formula" {
+    let empty: Vec<xb_menu.ItemStack> = [xb_menu.ItemStack.empty(), xb_menu.ItemStack.empty()]
+    assert comparator_signal_from_slots(empty.view_of()) == 0u8
+
+    let c = ContainerBe.new()
+    c.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 1u8, 64u8)
+    assert c.comparator_signal() == 1u8
+
+    for i in 0..27 {
+        c.slots[i] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 64u8, 64u8)
+    }
+    assert c.comparator_signal() == 15u8
+
+    let h = HopperBe.new(0u8)
+    h.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 64u8, 64u8)
+    assert h.comparator_signal() == 3u8
+
+    let f = FurnaceBe.new(.Regular)
+    assert f.comparator_signal() == 0u8
+    f.input = xb_menu.ItemStack.new(xb_menu.FALLBACK_RAW_IRON, 64u8, 64u8)
+    f.fuel = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 64u8, 64u8)
+    f.output = xb_menu.ItemStack.new(xb_menu.FALLBACK_IRON_INGOT, 64u8, 64u8)
+    assert f.comparator_signal() == 15u8
+}
+
+test "beacon computes pyramid levels 0..4 and emits pulse every 80 ticks" {
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.custom(-64, 16, 0u32, [])
+    let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(0, 0), spec)
+    let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(-1, 0), spec)
+    let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(0, -1), spec)
+    let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(-1, -1), spec)
+
+    let pos = xb_math.BlockPos.new(0, 10, 0)
+    let iron = 42u32
+    let gold = 41u32
+    let valid: Vec<u32> = [iron, gold]
+    let b = BeaconBe.new()
+    b.primary_effect = .Some(1u8)
+
+    assert recompute_beacon_pyramid(mut b, world, pos, valid.view_of()) == 0u8
+    assert tick_beacon_be(b, pos, 80u64).is_none()
+
+    let layer: i32 = 1
+    while layer <= 4 {
+        let block = if layer % 2 == 0 { gold } else { iron }
+        let dx: i32 = -layer
+        while dx <= layer {
+            let dz: i32 = -layer
+            while dz <= layer {
+                let _ = world.set_block(xb_math.BlockPos.new(dx, 10 - layer, dz), block)
+                dz += 1
+            }
+            dx += 1
+        }
+        assert recompute_beacon_pyramid(mut b, world, pos, valid.view_of()) == layer.to_u8()
+        layer += 1
+    }
+
+    assert tick_beacon_be(b, pos, 79u64).is_none()
+    let .Some(pulse) = tick_beacon_be(b, pos, 80u64) else { assert false }
+    assert pulse.levels == 4u8
+    assert pulse.range_blocks == 50u32
+}
+
+test "spawner pauses without nearby player and spawns after delay" {
+    let sp = SpawnerBe.new("minecraft:zombie")
+    sp.delay = 2i16
+    let rng = xb_rng.LegacyRandom.new(12345i64)
+
+    assert tick_spawner_be(mut sp, false, 0u32, mut rng).is_none()
+    assert sp.delay == 2i16
+
+    assert tick_spawner_be(mut sp, true, 0u32, mut rng).is_none()
+    assert sp.delay == 1i16
+
+    let .Some(req) = tick_spawner_be(mut sp, true, 0u32, mut rng) else { assert false }
+    assert req.entity_type == "minecraft:zombie"
+    assert req.count == 4i16
+    assert sp.delay >= 200i16 && sp.delay < 800i16
+
+    // Respects max_nearby cap while still resetting delay.
+    sp.delay = 1i16
+    assert tick_spawner_be(mut sp, true, 6u32, mut rng).is_none()
+    assert sp.delay >= 200i16
+}
+
+test "sign wax, jukebox comparator/tick, and conduit frame activation" {
+    let s = SignBe.new()
+    assert sign_set_line(mut s, false, 0, "hello")
+    assert s.front_lines[0] == "hello"
+    assert sign_wax(mut s)
+    assert !sign_wax(mut s)
+    assert !sign_set_line(mut s, false, 0, "blocked")
+    assert s.front_lines[0] == "hello"
+
+    let j = JukeboxBe.new()
+    assert jukebox_comparator_signal(j) == 0u8
+    jukebox_insert_record(mut j, xb_menu.ItemStack.new(900u32, 1u8, 1u8), 13u8)
+    assert jukebox_comparator_signal(j) == 13u8
+    assert tick_jukebox_be(mut j)
+    assert j.ticks_since_song_started == 1u64
+    let ejected = jukebox_eject_record(mut j)
+    assert ejected.item_id == 900u32
+    assert jukebox_comparator_signal(j) == 0u8
+
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.custom(-64, 16, 0u32, [])
+    let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(0, 0), spec)
+    let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(-1, 0), spec)
+    let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(0, -1), spec)
+    let _ = world.get_or_generate_flat(xb_math.ChunkPos.new(-1, -1), spec)
+    let cpos = xb_math.BlockPos.new(0, 20, 0)
+    let prismarine = 168u32
+    let water = 9u32
+    let dx: i32 = -1
+    while dx <= 1 {
+        let dy: i32 = -1
+        while dy <= 1 {
+            let dz: i32 = -1
+            while dz <= 1 {
+                if dx != 0 || dy != 0 || dz != 0 {
+                    let _ = world.set_block(xb_math.BlockPos.new(dx, 20 + dy, dz), water)
+                }
+                dz += 1
+            }
+            dy += 1
+        }
+        dx += 1
+    }
+    let placed: i32 = 0
+    let fx: i32 = -2
+    while fx <= 2 {
+        let fy: i32 = -2
+        while fy <= 2 {
+            let fz: i32 = -2
+            while fz <= 2 {
+                let ax = if fx < 0 { -fx } else { fx }
+                let ay = if fy < 0 { -fy } else { fy }
+                let az = if fz < 0 { -fz } else { fz }
+                if (ax == 2 || ay == 2 || az == 2) && (fx == 0 || fy == 0 || fz == 0) {
+                    let _ = world.set_block(xb_math.BlockPos.new(fx, 20 + fy, fz), prismarine)
+                    placed += 1
+                }
+                fz += 1
+            }
+            fy += 1
+        }
+        fx += 1
+    }
+    assert placed == 42
+    let c = ConduitBe.new()
+    assert recompute_conduit_frame(mut c, world, cpos, [prismarine], [water])
+    assert c.frame_blocks == 42u8
+    assert c.hunting_range == 8u8
+    assert conduit_power_range(c) == 96u32
+}
+
+// ---------------------------------------------------------------------------
+// Anvil NBT round-trip test for ALL 10 BlockEntity variants
+// ---------------------------------------------------------------------------
+
+test "anvil NBT round-trip preserves all block entity kinds and chunk index" {
+    let store = BlockEntityStore.new()
+    let cpos = xb_math.ChunkPos.new(3, -2)
+    let base_x = cpos.min_block_x()
+    let base_z = cpos.min_block_z()
+
+    let chest = ContainerBe.new()
+    chest.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 12u8, 64u8)
+    chest.custom_name = "Loot"
+    store.insert(xb_math.BlockPos.new(base_x + 0, 64, base_z), BlockEntity.Chest(move chest))
+
+    let barrel = ContainerBe.new()
+    barrel.slots[5] = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 32u8, 64u8)
+    store.insert(xb_math.BlockPos.new(base_x + 1, 64, base_z), BlockEntity.Barrel(move barrel))
+
+    let shulker = ContainerBe.new()
+    shulker.slots[26] = xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 7u8, 64u8)
+    shulker.lock = "key"
+    store.insert(xb_math.BlockPos.new(base_x + 2, 64, base_z), BlockEntity.ShulkerBox(move shulker))
+
+    let hop = HopperBe.new(3u8)
+    hop.slots[2] = xb_menu.ItemStack.new(xb_menu.FALLBACK_IRON_INGOT, 5u8, 64u8)
+    hop.transfer_cooldown = 6
+    hop.redstone_locked = true
+    hop.last_ticked = 42u64
+    store.insert(xb_math.BlockPos.new(base_x + 3, 64, base_z), BlockEntity.Hopper(move hop))
+
+    let furn = FurnaceBe.new(.Blast)
+    furn.input = xb_menu.ItemStack.new(xb_menu.FALLBACK_RAW_IRON, 4u8, 64u8)
+    furn.fuel = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 2u8, 64u8)
+    furn.burn_time = 400u32
+    furn.burn_duration = 800u32
+    furn.cook_time = 55u32
+    furn.cook_total = 100u32
+    furn.lit = true
+    store.insert(xb_math.BlockPos.new(base_x + 4, 64, base_z), BlockEntity.Furnace(move furn))
+
+    let sp = SpawnerBe.new("minecraft:skeleton")
+    sp.delay = 123i16
+    sp.spawn_count = 3i16
+    store.insert(xb_math.BlockPos.new(base_x + 5, 64, base_z), BlockEntity.Spawner(move sp))
+
+    let sg = SignBe.new()
+    sg.front_lines[0] = "Line 1"
+    sg.back_lines[3] = "Back 4"
+    sg.waxed = true
+    sg.glowing = true
+    store.insert(xb_math.BlockPos.new(base_x + 6, 64, base_z), BlockEntity.Sign(move sg))
+
+    let bc = BeaconBe.new()
+    bc.levels = 3u8
+    bc.primary_effect = .Some(3u8)
+    bc.secondary_effect = .Some(10u8)
+    store.insert(xb_math.BlockPos.new(base_x + 7, 64, base_z), BlockEntity.Beacon(move bc))
+
+    let cd = ConduitBe.new()
+    cd.active = true
+    cd.frame_blocks = 42u8
+    cd.hunting_range = 8u8
+    store.insert(xb_math.BlockPos.new(base_x + 8, 64, base_z), BlockEntity.Conduit(move cd))
+
+    let jk = JukeboxBe.new()
+    jukebox_insert_record(mut jk, xb_menu.ItemStack.new(777u32, 1u8, 1u8), 9u8)
+    jk.ticks_since_song_started = 150u64
+    store.insert(xb_math.BlockPos.new(base_x + 9, 64, base_z), BlockEntity.Jukebox(move jk))
+
+    assert store.len() == 10
+    assert store.chunk_keys_count(cpos) == 10
+
+    let nbt_list = store.export_chunk_nbt(cpos, .None)
+    assert nbt_list.len() == 10
+
+    assert store.unload_chunk(cpos) == 10
+    assert store.is_empty()
+    assert store.chunk_keys_count(cpos) == 0
+
+    let reloaded = BlockEntityStore.new()
+    reloaded.import_chunk_nbt(cpos, nbt_list.view_of(), .None)
+    assert reloaded.len() == 10
+    assert reloaded.chunk_keys_count(cpos) == 10
+
+    let .Some(BlockEntity.Chest(rc)) = reloaded.get_view(xb_math.BlockPos.new(base_x + 0, 64, base_z)) else { assert false }
+    assert rc.slots[0].count == 12u8 && rc.custom_name == "Loot"
+
+    let .Some(BlockEntity.Hopper(rh)) = reloaded.get_view(xb_math.BlockPos.new(base_x + 3, 64, base_z)) else { assert false }
+    assert rh.transfer_cooldown == 6 && rh.facing_dir == 0u8 && rh.last_ticked == 0u64 && !rh.redstone_locked
+
+    let .Some(BlockEntity.Furnace(rf)) = reloaded.get_view(xb_math.BlockPos.new(base_x + 4, 64, base_z)) else { assert false }
+    assert rf.variant == .Blast && rf.burn_time == 400u32 && rf.cook_time == 55u32 && rf.lit
+
+    let .Some(BlockEntity.Spawner(rsp)) = reloaded.get_view(xb_math.BlockPos.new(base_x + 5, 64, base_z)) else { assert false }
+    assert rsp.entity_type == "minecraft:skeleton" && rsp.delay == 123i16 && rsp.spawn_count == 3i16
+
+    let .Some(BlockEntity.Sign(rsg)) = reloaded.get_view(xb_math.BlockPos.new(base_x + 6, 64, base_z)) else { assert false }
+    assert rsg.front_lines[0] == "Line 1" && rsg.back_lines[3] == "Back 4" && rsg.waxed && rsg.glowing
+
+    let .Some(BlockEntity.Beacon(rbc)) = reloaded.get_view(xb_math.BlockPos.new(base_x + 7, 64, base_z)) else { assert false }
+    assert rbc.levels == 3u8 && rbc.primary_effect == .Some(3u8) && rbc.secondary_effect == .Some(10u8)
+
+    let .Some(BlockEntity.Conduit(rcd)) = reloaded.get_view(xb_math.BlockPos.new(base_x + 8, 64, base_z)) else { assert false }
+    assert !rcd.active && rcd.frame_blocks == 0u8 && rcd.hunting_range == 0u8
+
+    let .Some(BlockEntity.Jukebox(rjk)) = reloaded.get_view(xb_math.BlockPos.new(base_x + 9, 64, base_z)) else { assert false }
+    assert rjk.record_item.item_id == 777u32 && rjk.ticks_since_song_started == 150u64 && rjk.playing
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood VM-fuzzable item conservation test
+// ---------------------------------------------------------------------------
+
+test "vm fuzz hopper+chest+furnace network conserves 100 percent of items" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let _ = seed
+    let store = BlockEntityStore.new()
+    let world = xb_world_core.WorldMap.new()
+    // Empty recipe book guarantees no smelting transformations occur so total item count is invariant.
+    let recipes = xb_menu.RecipeBook.empty()
+
+    let p_chest_top = xb_math.BlockPos.new(0, 67, 0)
+    let p_h0 = xb_math.BlockPos.new(0, 66, 0)
+    let p_h1 = xb_math.BlockPos.new(0, 65, 0)
+    let p_furn = xb_math.BlockPos.new(0, 64, 0)
+    let p_h_side = xb_math.BlockPos.new(-1, 64, 0)
+    let p_h_out = xb_math.BlockPos.new(0, 63, 0)
+    let p_chest_bot = xb_math.BlockPos.new(0, 62, 0)
+
+    let initial_total: u64 = 0
+    let c_top = ContainerBe.new()
+    let n0 = (random.pick(20) + 5).to_u8()
+    c_top.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_RAW_IRON, n0, 64u8)
+    initial_total += n0.to_u64()
+
+    let h0 = HopperBe.new(0u8)
+    let n1 = (random.pick(12) + 1).to_u8()
+    h0.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, n1, 64u8)
+    initial_total += n1.to_u64()
+
+    let h1 = HopperBe.new(0u8)
+    let furn = FurnaceBe.new(.Regular)
+
+    let h_side = HopperBe.new(5u8)
+    let n2 = (random.pick(12) + 1).to_u8()
+    h_side.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, n2, 64u8)
+    initial_total += n2.to_u64()
+
+    let h_out = HopperBe.new(0u8)
+    let n3 = (random.pick(8) + 1).to_u8()
+    furn.output = xb_menu.ItemStack.new(xb_menu.FALLBACK_IRON_INGOT, n3, 64u8)
+    initial_total += n3.to_u64()
+
+    let c_bot = ContainerBe.new()
+
+    store.insert(p_chest_top, BlockEntity.Chest(move c_top))
+    store.insert(p_h0, BlockEntity.Hopper(move h0))
+    store.insert(p_h1, BlockEntity.Hopper(move h1))
+    store.insert(p_furn, BlockEntity.Furnace(move furn))
+    store.insert(p_h_side, BlockEntity.Hopper(move h_side))
+    store.insert(p_h_out, BlockEntity.Hopper(move h_out))
+    store.insert(p_chest_bot, BlockEntity.Chest(move c_bot))
+
+    let steps = random.pick(40) + 16
+    let events: Vec<BeTickEvent> = []
+    for tick in 1..=steps {
+        // Randomly toggle redstone lock on hoppers to exercise stalled/resumed chains.
+        let toggle = random.pick(4)
+        let target_pos = if toggle == 0 {
+            p_h0
+        } else if toggle == 1 {
+            p_h1
+        } else if toggle == 2 {
+            p_h_side
+        } else {
+            p_h_out
+        }
+        if random.pick(3) == 0 {
+            if store.remove(target_pos) is .Some(BlockEntity.Hopper(hx)) {
+                hx.redstone_locked = !hx.redstone_locked
+                store.insert(target_pos, BlockEntity.Hopper(move hx))
+            }
+        }
+        events.clear()
+        store.tick_all(world, recipes, tick, mut events)
+        assert store.total_items() == initial_total
+    }
+}
+
+test "hopper tick-0 cooldown, fuel filter, lava bucket return, and cross-chunk target_pos" {
+    let recipes = xb_menu.RecipeBook.default_pvp_fallback()
+
+    // 1. Tick-0 edge case: dst already ticked at world tick 0 -> chain cooldown 7!
+    let src = HopperBe.new(5u8)
+    src.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_COBBLESTONE, 1u8, 64u8)
+    let dst = HopperBe.new(0u8)
+    let _ = hopper_begin_tick(mut dst, 0u64)
+    assert hopper_push_into_hopper(mut src, mut dst, 0u64)
+    assert dst.transfer_cooldown == HOPPER_CHAIN_COOLDOWN
+
+    // 2. Side hopper fuel filter rejects non-fuel item (cobblestone) and accepts coal.
+    let side = HopperBe.new(5u8)
+    side.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_COBBLESTONE, 1u8, 64u8)
+    let f = FurnaceBe.new(.Regular)
+    assert !hopper_push_into_furnace_with_recipes(mut side, mut f, recipes)
+    side.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 1u8, 64u8)
+    assert hopper_push_into_furnace_with_recipes(mut side, mut f, recipes)
+    assert f.fuel.item_id == xb_menu.FALLBACK_COAL
+
+    // 3. Lava bucket leaves empty bucket when consumed and hopper pulls empty bucket.
+    let lava_id = 900u32
+    let bucket_id = 901u32
+    recipes.fuels.insert(lava_id, 20000u32)
+    let fl = FurnaceBe.new(.Regular)
+    fl.input = xb_menu.ItemStack.new(xb_menu.FALLBACK_RAW_IRON, 1u8, 64u8)
+    fl.fuel = xb_menu.ItemStack.new(lava_id, 1u8, 1u8)
+    let out = tick_furnace_be_with_buckets(mut fl, recipes, lava_id, bucket_id)
+    assert out.fuel_consumed
+    assert fl.fuel.item_id == bucket_id
+    assert fl.fuel.count == 1u8
+    let pull_h = HopperBe.new(0u8)
+    assert hopper_pull_from_furnace(mut pull_h, mut fl, bucket_id)
+    assert pull_h.slots[0].item_id == bucket_id
+
+    // 4. Cross-chunk transfer event carries target_pos x=16 (chunk 1,0).
+    let store = BlockEntityStore.new()
+    let world = xb_world_core.WorldMap.new()
+    let hpos = xb_math.BlockPos.new(15, 64, 0)
+    let cpos = xb_math.BlockPos.new(16, 64, 0)
+    let hx = HopperBe.new(5u8) // East
+    hx.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_IRON_INGOT, 1u8, 64u8)
+    store.insert(hpos, BlockEntity.Hopper(move hx))
+    store.insert(cpos, BlockEntity.Chest(ContainerBe.new()))
+    let events: Vec<BeTickEvent> = []
+    store.tick_all(world, recipes, 1u64, mut events)
+    let saw_cross = false
+    for i in 0..events.len() {
+        if events[i] is .HopperTransferred { pos, target_pos, pushed, pulled: _ } {
+            if pushed && pos == hpos && target_pos == cpos {
+                saw_cross = true
+            }
+        }
+    }
+    assert saw_cross
+}
+
+test "brewing NBT uses vanilla keys and accepts legacy Short/Byte" {
+    let pos = xb_math.BlockPos.new(1, 2, 3)
+    let bs = xb_menu.BrewingSession.new()
+    bs.bottles[0] = xb_menu.ItemStack.new_potion(xb_menu.FALLBACK_POTION, xb_menu.POTION_WATER)
+    bs.ingredient = xb_menu.ItemStack.new(xb_menu.FALLBACK_NETHER_WART, 1u8, 64u8)
+    bs.blaze_powder = xb_menu.ItemStack.new(xb_menu.FALLBACK_BLAZE_POWDER, 1u8, 64u8)
+    bs.fuel_charges = 19u8
+    bs.fuel_total = 20u8
+    bs.brew_time = 1u32
+    bs.brew_total = 400u32
+    bs.speed_multiplier = 1.0f32
+    let comp = encode_block_entity_nbt(pos, BlockEntity.BrewingStand(bs), .None)
+    assert (comp.get_str("id") ?? "") == "minecraft:brewing_stand"
+    assert (comp.get_int("BrewTime") ?? -1) == 400
+    assert (comp.get_int("total_brew_time") ?? -1) == 400
+    assert (comp.get_int("Fuel") ?? -1) == 19
+    assert (comp.get_int("total_fuel") ?? -1) == 20
+    assert (comp.get_float("speed_multiplier") ?? 0.0f32) == 1.0f32
+    let list_opt = comp.get_list("Items")
+    let .Some(items) = list_opt else { assert false }
+    assert items.len() == 3u64
+    let ic = items.get_compound(0u64) ?? xb_nbt.NbtCompound.new()
+    assert (ic.get_byte("Slot") ?? -1i8) == 0i8
+    let comps = ic.get_compound("components") ?? xb_nbt.NbtCompound.new()
+    let pc = comps.get_compound("minecraft:potion_contents") ?? xb_nbt.NbtCompound.new()
+    assert (pc.get_str("potion") ?? "") == "minecraft:water"
+
+    let decoded = decode_block_entity_nbt(comp, .None)
+    let .Some(pair) = decoded else { assert false }
+    let (dpos, be) = pair
+    assert dpos == pos
+    let .BrewingStand(rb) = be else { assert false }
+    assert rb.brew_time == 1u32 && rb.brew_total == 400u32
+    assert rb.fuel_charges == 19u8 && rb.fuel_total == 20u8
+    assert rb.bottles[0].potion_id == xb_menu.POTION_WATER
+    assert rb.ingredient.item_id == xb_menu.FALLBACK_NETHER_WART
+
+    // Legacy Short BrewTime + Byte Fuel.
+    let legacy = xb_nbt.NbtCompound.new()
+    legacy.put_str("id", "minecraft:brewing_stand")
+    legacy.put_int("x", 1)
+    legacy.put_int("y", 2)
+    legacy.put_int("z", 3)
+    legacy.put_short("BrewTime", 200i16)
+    legacy.put_byte("Fuel", 7i8)
+    let legacy_dec = decode_block_entity_nbt(legacy, .None)
+    let .Some(lpair) = legacy_dec else { assert false }
+    let (_, lbe) = lpair
+    let .BrewingStand(lb) = lbe else { assert false }
+    assert lb.brew_time == 201u32 && lb.brew_total == 400u32
+    assert lb.fuel_charges == 7u8
+}
+
+test "new block entity kinds round-trip with literal vanilla keys" {
+    let pos = xb_math.BlockPos.new(0, 64, 0)
+    let d = DispenserBe.new()
+    d.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 3u8, 64u8)
+    let dcomp = encode_block_entity_nbt(pos, BlockEntity.Dispenser(move d), .None)
+    assert (dcomp.get_str("id") ?? "") == "minecraft:dispenser"
+    let dlist = dcomp.get_list("Items")
+    assert dlist is .Some(ditems) && ditems.len() == 1u64
+    let ddec = decode_block_entity_nbt(dcomp, .None)
+    let .Some(dp) = ddec else { assert false }
+    let (_, dbe) = dp
+    let .Dispenser(rd) = dbe else { assert false }
+    assert rd.slots[0].item_id == xb_menu.FALLBACK_DIAMOND && rd.slots[0].count == 3u8
+
+    let c = CrafterBe.new()
+    c.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_LOG, 64u8, 64u8)
+    c.disabled_slots = 0x1FEu16
+    let ccomp = encode_block_entity_nbt(pos, BlockEntity.Crafter(move c), .None)
+    assert (ccomp.get_str("id") ?? "") == "minecraft:crafter"
+    let ds = ccomp.get_int_array("disabled_slots")
+    assert ds is .Some(arr) && arr.len() == 8u64
+    let cdec = decode_block_entity_nbt(ccomp, .None)
+    let .Some(cp) = cdec else { assert false }
+    let (_, cbe) = cp
+    let .Crafter(rc) = cbe else { assert false }
+    assert rc.disabled_slots == 0x1FEu16 && rc.slots[0].count == 64u8
+    assert rc.comparator_signal() == 9u8
+
+    let p = DecoratedPotBe.new()
+    p.item = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 1u8, 64u8)
+    let pcomp = encode_block_entity_nbt(pos, BlockEntity.DecoratedPot(move p), .None)
+    assert (pcomp.get_str("id") ?? "") == "minecraft:decorated_pot"
+    assert pcomp.get_compound("item") is .Some(_)
+    let pdec = decode_block_entity_nbt(pcomp, .None)
+    let .Some(pp) = pdec else { assert false }
+    let (_, pbe) = pp
+    let .DecoratedPot(rp) = pbe else { assert false }
+    assert rp.item.item_id == xb_menu.FALLBACK_DIAMOND
+
+    let l = LecternBe.new()
+    l.book = xb_menu.ItemStack.new(xb_menu.FALLBACK_APPLE, 1u8, 64u8)
+    l.page = 2
+    let lcomp = encode_block_entity_nbt(pos, BlockEntity.Lectern(move l), .None)
+    assert (lcomp.get_str("id") ?? "") == "minecraft:lectern"
+    assert lcomp.get_compound("Book") is .Some(_)
+    assert (lcomp.get_int("Page") ?? -1) == 2
+    let ldec = decode_block_entity_nbt(lcomp, .None)
+    let .Some(lp) = ldec else { assert false }
+    let (_, lbe) = lp
+    let .Lectern(rl) = lbe else { assert false }
+    assert rl.page == 2 && rl.book.item_id == xb_menu.FALLBACK_APPLE
+
+    let b = BookshelfBe.new()
+    b.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_APPLE, 1u8, 64u8)
+    b.last_interacted_slot = 4
+    let bcomp = encode_block_entity_nbt(pos, BlockEntity.ChiseledBookshelf(move b), .None)
+    assert (bcomp.get_str("id") ?? "") == "minecraft:chiseled_bookshelf"
+    assert (bcomp.get_int("last_interacted_slot") ?? -1) == 4
+    let bdec = decode_block_entity_nbt(bcomp, .None)
+    let .Some(bp) = bdec else { assert false }
+    let (_, bbe) = bp
+    let .ChiseledBookshelf(rb) = bbe else { assert false }
+    assert rb.last_interacted_slot == 4 && rb.slots[0].item_id == xb_menu.FALLBACK_APPLE
+    assert rb.comparator_signal() == 5u8
+}
+
+test "hopper inserts into and extracts from a brewing stand" {
+    let recipes = xb_menu.RecipeBook.default_pvp_fallback()
+    let world = xb_world_core.WorldMap.new()
+    let store = BlockEntityStore.new()
+    let bpos = xb_math.BlockPos.new(0, 64, 0)
+    let htop = xb_math.BlockPos.new(0, 65, 0)
+    let bs = xb_menu.BrewingSession.new()
+    bs.bottles[0] = xb_menu.ItemStack.new_potion(xb_menu.FALLBACK_POTION, xb_menu.POTION_WATER)
+    store.insert(bpos, BlockEntity.BrewingStand(move bs))
+    let ht = HopperBe.new(0u8) // Down: enters the brewing stand's top face.
+    ht.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_NETHER_WART, 2u8, 64u8)
+    store.insert(htop, BlockEntity.Hopper(move ht))
+    let events: Vec<BeTickEvent> = []
+    store.tick_all(world, recipes, 1u64, mut events)
+    let be_top = store.get_view(bpos)
+    let .Some(be_top_v) = be_top else { assert false }
+    let .BrewingStand(after_top) = be_top_v else { assert false }
+    assert after_top.ingredient.item_id == xb_menu.FALLBACK_NETHER_WART
+    assert after_top.ingredient.count == 1u8
+    let total_before = store.total_items()
+
+    // Hopper below pulls a bottle out of the brewing stand.
+    let store2 = BlockEntityStore.new()
+    let bpos2 = xb_math.BlockPos.new(0, 65, 0)
+    let hbot = xb_math.BlockPos.new(0, 64, 0)
+    let bs2 = xb_menu.BrewingSession.new()
+    bs2.bottles[1] = xb_menu.ItemStack.new_potion(xb_menu.FALLBACK_POTION, xb_menu.POTION_AWKWARD)
+    bs2.ingredient = xb_menu.ItemStack.new(xb_menu.FALLBACK_NETHER_WART, 1u8, 64u8)
+    store2.insert(bpos2, BlockEntity.BrewingStand(move bs2))
+    store2.insert(hbot, BlockEntity.Hopper(HopperBe.new(0u8)))
+    let ev2: Vec<BeTickEvent> = []
+    store2.tick_all(world, recipes, 1u64, mut ev2)
+    let h_view = store2.get_view(hbot)
+    let .Some(h_view_v) = h_view else { assert false }
+    let .Hopper(pulled_h) = h_view_v else { assert false }
+    assert pulled_h.slots[0].potion_id == xb_menu.POTION_AWKWARD
+    assert store2.total_items() == 2u64
+    assert total_before == 3u64
+}
+
+test "two viewers of one chest see the same block entity contents" {
+    let store = BlockEntityStore.new()
+    let pos = xb_math.BlockPos.new(5, 64, 5)
+    let c = ContainerBe.new()
+    c.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 5u8, 64u8)
+    store.insert(pos, BlockEntity.Chest(move c))
+    // Viewer A reads.
+    let va = store.get_view(pos)
+    let .Some(va_v) = va else { assert false }
+    let .Chest(view_a) = va_v else { assert false }
+    assert view_a.slots[0].count == 5u8
+    // Viewer B removes one item.
+    if store.remove(pos) is .Some(owned) {
+        match move owned {
+            .Chest(ch) => {
+                ch.slots[0].count -= 1u8
+                store.insert(pos, BlockEntity.Chest(move ch))
+            },
+            other => store.insert(pos, move other),
+        }
+    }
+    // Viewer A re-reads: the same store entry changed.
+    let va2 = store.get_view(pos)
+    let .Some(va2_v) = va2 else { assert false }
+    let .Chest(view_a2) = va2_v else { assert false }
+    assert view_a2.slots[0].count == 4u8
+}
+
+test "campfire NBT round-trip uses vanilla keys and keeps cooking timers" {
+    let pos = xb_math.BlockPos.new(3, 70, -4)
+    let c = CampfireBe.new()
+    c.items[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_RAW_IRON, 1u8, 64u8)
+    c.cooking_progress[0] = 123
+    c.cooking_time[0] = 600
+    c.items[2] = xb_menu.ItemStack.new(xb_menu.FALLBACK_APPLE, 1u8, 64u8)
+    c.cooking_progress[2] = 5
+    c.cooking_time[2] = 600
+    let comp = encode_block_entity_nbt(pos, BlockEntity.Campfire(move c), .None)
+    assert (comp.get_str("id") ?? "") == "minecraft:campfire"
+    let items_opt = comp.get_list("Items")
+    assert items_opt is .Some(items) && items.len() == 2u64
+    let ct = comp.get_int_array("CookingTimes")
+    assert ct is .Some(arr) && arr.len() == 4u64 && arr[0] == 123 && arr[2] == 5
+    let ctt = comp.get_int_array("CookingTotalTimes")
+    assert ctt is .Some(arr2) && arr2.len() == 4u64 && arr2[0] == 600
+    let dec = decode_block_entity_nbt(comp, .None)
+    let .Some(pair) = dec else { assert false }
+    let (dpos, be) = pair
+    assert dpos == pos
+    let .Campfire(rc) = be else { assert false }
+    assert rc.items[0].item_id == xb_menu.FALLBACK_RAW_IRON && rc.cooking_progress[0] == 123
+    assert rc.cooking_time[0] == 600 && rc.items[2].item_id == xb_menu.FALLBACK_APPLE
+    assert xb_menu.is_empty(rc.items[1])
+    // Update tag always writes Items, even when empty, and omits the cook arrays.
+    let empty = CampfireBe.new()
+    let tag = encode_campfire_update_tag(empty, .None)
+    let eitems = tag.get_list("Items")
+    assert eitems is .Some(el) && el.len() == 0u64
+    assert tag.get_int_array("CookingTimes") is .None
+}
+
+test "campfire cooks lit and cools unlit at 2 per tick" {
+    let reg_items: Vec<xb_data.ItemRecord> = [
+        xb_data.ItemRecord { id: 0u32, name: "minecraft:air", max_stack_size: 64u8, block_id: .None, components: "" },
+        xb_data.ItemRecord { id: 1u32, name: "minecraft:beef", max_stack_size: 64u8, block_id: .None, components: "" },
+        xb_data.ItemRecord { id: 2u32, name: "minecraft:cooked_beef", max_stack_size: 64u8, block_id: .None, components: "" },
+        xb_data.ItemRecord { id: 3u32, name: "minecraft:stone", max_stack_size: 64u8, block_id: .None, components: "" },
+    ]
+    let by_name: Map<str, u32> = Map.new()
+    by_name.insert("minecraft:beef", 1u32)
+    by_name.insert("minecraft:cooked_beef", 2u32)
+    by_name.insert("minecraft:stone", 3u32)
+    let reg = xb_data.ItemRegistry { items: move reg_items, by_name: move by_name }
+    let book = xb_menu.RecipeBook.empty()
+    let ids: Vec<u32> = [1u32]
+    book.campfire.push(xb_menu.CookingRecipe {
+        id: "test:campfire",
+        input_ids: move ids,
+        input_tag: "",
+        result_item_id: 2u32,
+        result_count: 1u8,
+        result_max_stack: 64u8,
+        cooking_time: 600u32,
+        experience: 0.35f32,
+    })
+    let recipe_opt = campfire_cooking_recipe(book, .Some(reg), 1u32)
+    let .Some(recipe) = recipe_opt else { assert false }
+    assert recipe.cooking_time == 600u32 && recipe.result_item_id == 2u32
+    assert campfire_cooking_recipe(book, .Some(reg), 3u32) is .None
+    let c = CampfireBe.new()
+    let beef = xb_menu.ItemStack.new(1u32, 3u8, 64u8)
+    assert c.place_food(beef, recipe)
+    assert c.items[0].count == 1u8 && c.cooking_time[0] == 600 && c.cooking_progress[0] == 0
+    assert c.place_food(beef, recipe)
+    assert c.items[1].count == 1u8
+    let finished: Vec<xb_menu.ItemStack> = []
+    c.cooking_progress[0] = 5
+    assert tick_campfire_be(mut c, false, book, .Some(reg), mut finished)
+    assert c.cooking_progress[0] == 3
+    assert finished.is_empty()
+    for _ in 0..600 {
+        let _ = tick_campfire_be(mut c, true, book, .Some(reg), mut finished)
+    }
+    assert finished.len() == 2u64
+    assert finished[0].item_id == 2u32 && finished[0].count == 1u8
+    assert xb_menu.is_empty(c.items[0]) && xb_menu.is_empty(c.items[1])
+}
+
+priv fn benbt_item_entry(slot: i8, name: str, count: i32) -> xb_nbt.NbtCompound {
+    let c = xb_nbt.NbtCompound.new()
+    c.put_byte("Slot", slot)
+    c.put_str("id", name.clone())
+    c.put_int("count", count)
+    c
+}
+
+test "block entity NBT round-trip preserves unknown keys and full item components" {
+    let reg_items: Vec<xb_data.ItemRecord> = [
+        xb_data.ItemRecord { id: 0u32, name: "minecraft:air", max_stack_size: 64u8, block_id: .None, components: "" },
+        xb_data.ItemRecord { id: 1u32, name: "minecraft:raw_iron", max_stack_size: 64u8, block_id: .None, components: "" },
+        xb_data.ItemRecord { id: 2u32, name: "minecraft:coal", max_stack_size: 64u8, block_id: .None, components: "" },
+        xb_data.ItemRecord { id: 3u32, name: "minecraft:iron_ingot", max_stack_size: 64u8, block_id: .None, components: "" },
+        xb_data.ItemRecord { id: 4u32, name: "minecraft:diamond_sword", max_stack_size: 1u8, block_id: .None, components: "" },
+        xb_data.ItemRecord { id: 5u32, name: "minecraft:shulker_box", max_stack_size: 1u8, block_id: .None, components: "" },
+        xb_data.ItemRecord { id: 6u32, name: "minecraft:dirt", max_stack_size: 64u8, block_id: .None, components: "" },
+    ]
+    let by_name: Map<str, u32> = Map.new()
+    by_name.insert("minecraft:raw_iron", 1u32)
+    by_name.insert("minecraft:coal", 2u32)
+    by_name.insert("minecraft:iron_ingot", 3u32)
+    by_name.insert("minecraft:diamond_sword", 4u32)
+    by_name.insert("minecraft:shulker_box", 5u32)
+    by_name.insert("minecraft:dirt", 6u32)
+    let reg = xb_data.ItemRegistry { items: move reg_items, by_name: move by_name }
+
+    // Furnace: int timers, unmodelled speed_multiplier/RecipesUsed/components.
+    let furnace = xb_nbt.NbtCompound.new()
+    furnace.put_str("id", "minecraft:furnace")
+    furnace.put_int("x", 0)
+    furnace.put_int("y", 64)
+    furnace.put_int("z", 0)
+    furnace.put_int("lit_time_remaining", 1436)
+    furnace.put_int("lit_total_time", 1600)
+    furnace.put_int("cooking_time_spent", 164)
+    furnace.put_int("cooking_total_time", 200)
+    furnace.put_float("speed_multiplier", 1.0f32)
+    let recipes_used = xb_nbt.NbtCompound.new()
+    recipes_used.put_int("minecraft:iron_ingot_from_smelting_raw_iron", 1)
+    furnace.put_compound("RecipesUsed", move recipes_used)
+    let furnace_items = xb_nbt.NbtList.new()
+    furnace_items.push(.Compound(benbt_item_entry(0i8, "minecraft:raw_iron", 9)))
+    furnace_items.push(.Compound(benbt_item_entry(1i8, "minecraft:coal", 7)))
+    furnace_items.push(.Compound(benbt_item_entry(2i8, "minecraft:iron_ingot", 1)))
+    furnace.put_list("Items", move furnace_items)
+    furnace.put_compound("components", xb_nbt.NbtCompound.new())
+    let fdec = decode_block_entity_nbt(furnace, .Some(reg))
+    let .Some(fp) = fdec else { assert false }
+    let (fpos, fbe) = fp
+    let fenc = encode_block_entity_nbt(fpos, fbe, .Some(reg))
+    assert xb_nbt.compounds_equal_unordered(furnace, fenc)
+
+    // Chest: enchanted named sword + nested shulker box container contents.
+    let chest = xb_nbt.NbtCompound.new()
+    chest.put_str("id", "minecraft:chest")
+    chest.put_int("x", 1)
+    chest.put_int("y", 64)
+    chest.put_int("z", 0)
+    let sword_comps = xb_nbt.NbtCompound.new()
+    let ench = xb_nbt.NbtCompound.new()
+    ench.put_int("minecraft:sharpness", 5)
+    sword_comps.put_compound("minecraft:enchantments", move ench)
+    sword_comps.put_str("minecraft:custom_name", "{\"text\":\"Excalibur\"}")
+    let sword = benbt_item_entry(0i8, "minecraft:diamond_sword", 1)
+    sword.put_compound("components", move sword_comps)
+    let shulker_comps = xb_nbt.NbtCompound.new()
+    let nested_list = xb_nbt.NbtList.new()
+    let inner_item = xb_nbt.NbtCompound.new()
+    inner_item.put_str("id", "minecraft:dirt")
+    inner_item.put_int("count", 64)
+    let nested_entry = xb_nbt.NbtCompound.new()
+    nested_entry.put_int("slot", 8)
+    nested_entry.put_compound("item", move inner_item)
+    nested_list.push(.Compound(move nested_entry))
+    shulker_comps.put_list("minecraft:container", move nested_list)
+    let shulker = benbt_item_entry(1i8, "minecraft:shulker_box", 1)
+    shulker.put_compound("components", move shulker_comps)
+    let chest_items = xb_nbt.NbtList.new()
+    chest_items.push(.Compound(move sword))
+    chest_items.push(.Compound(move shulker))
+    chest.put_list("Items", move chest_items)
+    chest.put_compound("components", xb_nbt.NbtCompound.new())
+    let cdec = decode_block_entity_nbt(chest, .Some(reg))
+    let .Some(cp) = cdec else { assert false }
+    let (cpos, cbe) = cp
+    let cenc = encode_block_entity_nbt(cpos, cbe, .Some(reg))
+    assert xb_nbt.compounds_equal_unordered(chest, cenc)
+    let .Chest(rc) = cbe else { assert false }
+    assert rc.slots[0].enchants.len() == 1u64
+    if rc.slots[0].enchants.get_view(0) is .Some(e) {
+        assert e.name == "minecraft:sharpness" && e.level == 5u8
+    }
+    assert rc.slots[0].components.get_str("minecraft:custom_name") == .Some("{\"text\":\"Excalibur\"}")
+    assert rc.slots[1].components.get_list("minecraft:container") is .Some(_)
+
+    // Item stack copy/split/merge keep components; only equal components merge.
+    let dirt_a = xb_menu.ItemStack.new(6u32, 10u8, 64u8)
+    dirt_a.components.insert("minecraft:custom_name", .String("{\"text\":\"Dirt\"}"))
+    let dirt_copy = xb_menu.clone_stack(dirt_a)
+    assert xb_menu.can_stack_with(dirt_a, dirt_copy)
+    assert dirt_copy.components.get_str("minecraft:custom_name") == .Some("{\"text\":\"Dirt\"}")
+    let dirt_plain = xb_menu.ItemStack.new(6u32, 10u8, 64u8)
+    assert !xb_menu.can_stack_with(dirt_a, dirt_plain)
+    let split = xb_menu.split_stack(mut dirt_a, 4u8)
+    assert split.count == 4u8 && dirt_a.count == 6u8
+    assert split.components.get_str("minecraft:custom_name") == .Some("{\"text\":\"Dirt\"}")
+    assert dirt_a.components.get_str("minecraft:custom_name") == .Some("{\"text\":\"Dirt\"}")
+    let merged = xb_menu.ItemStack.new(6u32, 20u8, 64u8)
+    merged.components.insert("minecraft:custom_name", .String("{\"text\":\"Dirt\"}"))
+    let moved = xb_menu.merge_stack_into(mut merged, mut dirt_a, 10u8)
+    assert moved == 6u8 && merged.count == 26u8
+    assert merged.components.get_str("minecraft:custom_name") == .Some("{\"text\":\"Dirt\"}")
+
+    // Spawner: full SpawnData entity NBT and SpawnPotentials.
+    let spawner = xb_nbt.NbtCompound.new()
+    spawner.put_str("id", "minecraft:mob_spawner")
+    spawner.put_int("x", 2)
+    spawner.put_int("y", 64)
+    spawner.put_int("z", 0)
+    spawner.put_short("Delay", 1000i16)
+    spawner.put_short("MinSpawnDelay", 200i16)
+    spawner.put_short("MaxSpawnDelay", 800i16)
+    spawner.put_short("SpawnCount", 4i16)
+    spawner.put_short("MaxNearbyEntities", 6i16)
+    spawner.put_short("RequiredPlayerRange", 16i16)
+    spawner.put_short("SpawnRange", 4i16)
+    let spawn_entity = xb_nbt.NbtCompound.new()
+    spawn_entity.put_str("id", "minecraft:zombie")
+    spawn_entity.put_bool("PersistenceRequired", true)
+    let spawn_tags = xb_nbt.NbtList.new()
+    spawn_tags.push(.String("source_spawner_zombie"))
+    spawn_entity.put_list("Tags", move spawn_tags)
+    let spawn_data = xb_nbt.NbtCompound.new()
+    spawn_data.put_compound("entity", move spawn_entity)
+    spawner.put_compound("SpawnData", move spawn_data)
+    let potentials = xb_nbt.NbtList.new()
+    let p1_entity = xb_nbt.NbtCompound.new()
+    p1_entity.put_str("id", "minecraft:skeleton")
+    let p1_data = xb_nbt.NbtCompound.new()
+    p1_data.put_compound("entity", move p1_entity)
+    let p1 = xb_nbt.NbtCompound.new()
+    p1.put_compound("data", move p1_data)
+    p1.put_int("weight", 1)
+    potentials.push(.Compound(move p1))
+    let p2_entity = xb_nbt.NbtCompound.new()
+    p2_entity.put_str("id", "minecraft:creeper")
+    let p2_data = xb_nbt.NbtCompound.new()
+    p2_data.put_compound("entity", move p2_entity)
+    let p2 = xb_nbt.NbtCompound.new()
+    p2.put_compound("data", move p2_data)
+    p2.put_int("weight", 2)
+    potentials.push(.Compound(move p2))
+    spawner.put_list("SpawnPotentials", move potentials)
+    spawner.put_compound("components", xb_nbt.NbtCompound.new())
+    let sdec = decode_block_entity_nbt(spawner, .Some(reg))
+    let .Some(sp) = sdec else { assert false }
+    let (spos, sbe) = sp
+    let senc = encode_block_entity_nbt(spos, sbe, .Some(reg))
+    assert xb_nbt.compounds_equal_unordered(spawner, senc)
+
+    // Sign: per-side colour and glowing flags.
+    let sign = xb_nbt.NbtCompound.new()
+    sign.put_str("id", "minecraft:sign")
+    sign.put_int("x", 3)
+    sign.put_int("y", 64)
+    sign.put_int("z", 0)
+    sign.put_bool("is_waxed", true)
+    let front_msgs = xb_nbt.NbtList.new()
+    front_msgs.push(.String("{\"text\":\"SOURCE-SIGN\"}"))
+    front_msgs.push(.String("{\"text\":\"L2\"}"))
+    front_msgs.push(.String(""))
+    front_msgs.push(.String(""))
+    let front = xb_nbt.NbtCompound.new()
+    front.put_bool("has_glowing_text", false)
+    front.put_str("color", "red")
+    front.put_list("messages", move front_msgs)
+    sign.put_compound("front_text", move front)
+    let back_msgs = xb_nbt.NbtList.new()
+    for _ in 0..4u64 {
+        back_msgs.push(.String(""))
+    }
+    let back = xb_nbt.NbtCompound.new()
+    back.put_bool("has_glowing_text", true)
+    back.put_str("color", "blue")
+    back.put_list("messages", move back_msgs)
+    sign.put_compound("back_text", move back)
+    sign.put_compound("components", xb_nbt.NbtCompound.new())
+    let gdec = decode_block_entity_nbt(sign, .Some(reg))
+    let .Some(gp) = gdec else { assert false }
+    let (gpos, gbe) = gp
+    let genc = encode_block_entity_nbt(gpos, gbe, .Some(reg))
+    assert xb_nbt.compounds_equal_unordered(sign, genc)
+}

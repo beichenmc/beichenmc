@@ -1,0 +1,3349 @@
+/// Vanilla 26.4.1 block item placement engine (`ObuLevel`/`ObuFacts`),
+/// shared by `xb_probe` and live `WorldMap` gameplay.
+/// Zero host capabilities (`caps: []`).
+namespace xb_blocks
+
+// ---------------------------------------------------------------------------
+// Unified ObuLevel/ObuFacts placement engine (reuses 4000/4000 block_update)
+// ---------------------------------------------------------------------------
+
+pub struct OplpClick {
+    pub hx: i32,
+    pub hy: i32,
+    pub hz: i32,
+    pub face: i32,
+    pub cur_x: f64,
+    pub cur_y: f64,
+    pub cur_z: f64,
+    pub inside: bool,
+    pub yaw: f32,
+    pub x_rot: f32,
+    pub sneak: bool,
+    pub item_name: str,
+    pub block_name: str,
+    pub can_gm: bool,
+}
+
+pub struct OplpCtx {
+    pub px: i32,
+    pub py: i32,
+    pub pz: i32,
+    pub hx: i32,
+    pub hy: i32,
+    pub hz: i32,
+    pub replacing: bool,
+    pub face: i32,
+    pub cur_x: f64,
+    pub cur_y: f64,
+    pub cur_z: f64,
+    pub yaw: f32,
+    pub x_rot: f32,
+    pub secondary: bool,
+    pub block_name: str,
+    pub item_name: str,
+}
+
+@derive(Copy)
+pub struct OplpPlan {
+    pub px: i32,
+    pub py: i32,
+    pub pz: i32,
+    pub state: u32,
+    pub replacing: bool,
+}
+
+priv fn oplp_box_intersects(
+    ax0: f64, ay0: f64, az0: f64, ax1: f64, ay1: f64, az1: f64,
+    bx0: f64, by0: f64, bz0: f64, bx1: f64, by1: f64, bz1: f64,
+) -> bool {
+    ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0 && az0 < bz1 && az1 > bz0
+}
+
+priv fn oplp_has_prop(facts: ObuFacts, state: u32, key: str) -> bool {
+    obu_prop(facts, state, key) is .Some(_)
+}
+
+priv fn oplp_set_prop(facts: ObuFacts, state: u32, key: str, value: str) -> u32 {
+    if oplp_has_prop(facts, state, key) {
+        obu_with_prop(facts, state, key, value)
+    } else {
+        state
+    }
+}
+
+priv fn oplp_has_fluid(facts: ObuFacts, state: u32) -> bool {
+    let idx = state.to_u64()
+    idx < facts.rows.len() && facts.rows[idx].has_fluid
+}
+
+priv fn oplp_is_water_source(facts: ObuFacts, state: u32) -> bool {
+    match obu_fluid_cell(facts, state) {
+        .Some(c) => c.kind == 1i32 && c.source,
+        .None => false,
+    }
+}
+
+priv fn oplp_is_water_any(facts: ObuFacts, state: u32) -> bool {
+    match obu_fluid_cell(facts, state) {
+        .Some(c) => c.kind == 1i32,
+        .None => false,
+    }
+}
+
+priv fn oplp_is_water_amount8(facts: ObuFacts, state: u32) -> bool {
+    match obu_fluid_cell(facts, state) {
+        .Some(c) => c.kind == 1i32 && c.amount == 8i32,
+        .None => false,
+    }
+}
+
+priv fn oplp_is_liquid_state(facts: ObuFacts, state: u32) -> bool {
+    let idx = state.to_u64()
+    idx < facts.reg.states.len() && facts.reg.states[idx].liquid
+}
+
+priv fn oplp_waterlog(facts: ObuFacts, l: ObuLevel, state: u32, x: i32, y: i32, z: i32) -> u32 {
+    if oplp_has_prop(facts, state, "waterlogged") {
+        let w = if oplp_is_water_source(facts, l.get_block(x, y, z)) { "true" } else { "false" }
+        obu_with_prop(facts, state, "waterlogged", w)
+    } else {
+        state
+    }
+}
+
+priv fn oplp_block_item(facts: ObuFacts, block_name: str) -> Option<str> {
+    let .Some(bid) = facts.reg.block_id_by_name(block_name) else { return .None }
+    let .Some(b) = facts.reg.blocks.get_view(bid.to_u64()) else { return .None }
+    match b.item {
+        .Some(it) => .Some(it.clone()),
+        .None => .None,
+    }
+}
+
+priv fn oplp_same_item(facts: ObuFacts, block_name: str, item_name: str) -> bool {
+    match oplp_block_item(facts, block_name) {
+        .Some(it) => it == item_name,
+        .None => false,
+    }
+}
+
+pub fn oplp_block_for_item(facts: ObuFacts, item_name: str) -> Option<str> {
+    if facts.reg.block_id_by_name(item_name) is .Some(_) {
+        return .Some(item_name.clone())
+    }
+    for i in 0..facts.reg.blocks.len() {
+        let .Some(b) = facts.reg.blocks.get_view(i) else { continue }
+        match b.item {
+            .Some(it) => {
+                if it == item_name {
+                    return .Some(b.name.clone())
+                }
+            },
+            .None => {},
+        }
+    }
+    .None
+}
+
+pub fn oplp_item_exists(facts: ObuFacts, items: xb_data.ItemRegistry, item_name: str) -> bool {
+    if items.by_name.contains(item_name) { return true }
+    if facts.reg.block_id_by_name(item_name) is .Some(_) { return true }
+    if facts.block_items.contains(item_name) { return true }
+    for i in 0..facts.reg.blocks.len() {
+        let .Some(b) = facts.reg.blocks.get_view(i) else { continue }
+        if b.name == item_name { return true }
+        match b.item {
+            .Some(it) => {
+                if it == item_name { return true }
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+priv fn oplp_dir_from_name(name: str) -> i32 {
+    if name == "down" { 0i32 }
+    else if name == "up" { 1i32 }
+    else if name == "north" { 2i32 }
+    else if name == "south" { 3i32 }
+    else if name == "west" { 4i32 }
+    else if name == "east" { 5i32 }
+    else { -1i32 }
+}
+
+priv fn oplp_dir_from_yaw(yaw: f64) -> i32 {
+    let idx = std.f64.floor(yaw * 4.0f64 / 360.0f64 + 0.5f64).to_i32() & 3i32
+    if idx == 0i32 { 3i32 }
+    else if idx == 1i32 { 4i32 }
+    else if idx == 2i32 { 2i32 }
+    else { 5i32 }
+}
+
+priv fn oplp_dir_axis(d: i32) -> str {
+    if d == 0i32 || d == 1i32 { "y" }
+    else if d == 2i32 || d == 3i32 { "z" }
+    else { "x" }
+}
+
+priv fn oplp_ordered_by_nearest(yaw: f32, x_rot: f32) -> Vec<i32> {
+    let pitch = x_rot * 0.017453292f32
+    let yaw_r = -yaw * 0.017453292f32
+    let pitch_sin = xb_math.sin(pitch.to_f64())
+    let pitch_cos = xb_math.cos(pitch.to_f64())
+    let yaw_sin = xb_math.sin(yaw_r.to_f64())
+    let yaw_cos = xb_math.cos(yaw_r.to_f64())
+    let x_pos = yaw_sin > 0.0f32
+    let y_pos = pitch_sin < 0.0f32
+    let z_pos = yaw_cos > 0.0f32
+    let x_yaw = if x_pos { yaw_sin } else { -yaw_sin }
+    let y_mag = if y_pos { -pitch_sin } else { pitch_sin }
+    let z_yaw = if z_pos { yaw_cos } else { -yaw_cos }
+    let x_mag = x_yaw * pitch_cos
+    let z_mag = z_yaw * pitch_cos
+    let ax = if x_pos { 5i32 } else { 4i32 }
+    let ay = if y_pos { 1i32 } else { 0i32 }
+    let az = if z_pos { 3i32 } else { 2i32 }
+    let out: Vec<i32> = Vec.with_capacity(6u64)
+    if x_yaw > z_yaw {
+        if y_mag > x_mag {
+            out.push(ay)
+            out.push(ax)
+            out.push(az)
+            out.push(obu_opposite_idx(az))
+            out.push(obu_opposite_idx(ax))
+            out.push(obu_opposite_idx(ay))
+        } else if z_mag > y_mag {
+            out.push(ax)
+            out.push(az)
+            out.push(ay)
+            out.push(obu_opposite_idx(ay))
+            out.push(obu_opposite_idx(az))
+            out.push(obu_opposite_idx(ax))
+        } else {
+            out.push(ax)
+            out.push(ay)
+            out.push(az)
+            out.push(obu_opposite_idx(az))
+            out.push(obu_opposite_idx(ay))
+            out.push(obu_opposite_idx(ax))
+        }
+    } else if y_mag > z_mag {
+        out.push(ay)
+        out.push(az)
+        out.push(ax)
+        out.push(obu_opposite_idx(ax))
+        out.push(obu_opposite_idx(az))
+        out.push(obu_opposite_idx(ay))
+    } else if x_mag > y_mag {
+        out.push(az)
+        out.push(ax)
+        out.push(ay)
+        out.push(obu_opposite_idx(ay))
+        out.push(obu_opposite_idx(ax))
+        out.push(obu_opposite_idx(az))
+    } else {
+        out.push(az)
+        out.push(ay)
+        out.push(ax)
+        out.push(obu_opposite_idx(ax))
+        out.push(obu_opposite_idx(ay))
+        out.push(obu_opposite_idx(az))
+    }
+    out
+}
+
+priv fn oplp_nearest_looking_dirs(yaw: f32, x_rot: f32, replace_clicked: bool, clicked_face: i32) -> Vec<i32> {
+    let dirs = oplp_ordered_by_nearest(yaw, x_rot)
+    if replace_clicked { return dirs }
+    let wanted = obu_opposite_idx(clicked_face)
+    let index = -1i32
+    for i in 0..dirs.len() {
+        if dirs[i] == wanted {
+            index = i.to_i32()
+            break
+        }
+    }
+    if index > 0i32 && index.to_u64() < dirs.len() {
+        let out: Vec<i32> = Vec.with_capacity(6u64)
+        out.push(wanted)
+        for i in 0..dirs.len() {
+            if i != index.to_u64() {
+                out.push(dirs[i])
+            }
+        }
+        return out
+    }
+    dirs
+}
+
+priv fn oplp_rotation_segment(angle: f32) -> i32 {
+    std.f64.floor((angle * (16.0f32 / 360.0f32) + 0.5f32).to_f64()).to_i32() & 15i32
+}
+
+priv fn oplp_rot16(yaw: f64) -> i32 {
+    std.f64.floor(yaw * 16.0f64 / 360.0f64 + 0.5f64).to_i32() & 15i32
+}
+
+priv fn oplp_dir_segment(d: i32) -> i32 {
+    let data2d = if d == 3i32 { 0i32 } else if d == 4i32 { 1i32 } else if d == 2i32 { 2i32 } else { 3i32 }
+    data2d * 4i32
+}
+
+priv fn oplp_segment_dir(seg: str) -> i32 {
+    if seg == "0" { 2i32 }
+    else if seg == "4" { 5i32 }
+    else if seg == "8" { 3i32 }
+    else if seg == "12" { 4i32 }
+    else { -1i32 }
+}
+
+priv fn oplp_block_has_prop(facts: ObuFacts, block_name: str, key: str) -> bool {
+    let .Some(bid) = facts.reg.block_id_by_name(block_name) else { return false }
+    let .Some(b) = facts.reg.blocks.get_view(bid.to_u64()) else { return false }
+    for i in 0..b.property_keys.len() {
+        if b.property_keys[i] == key { return true }
+    }
+    false
+}
+
+priv fn oplp_block_facing_has_vertical(facts: ObuFacts, block_name: str) -> bool {
+    let .Some(bid) = facts.reg.block_id_by_name(block_name) else { return false }
+    let .Some(b) = facts.reg.blocks.get_view(bid.to_u64()) else { return false }
+    for i in 0..b.property_keys.len() {
+        if b.property_keys[i] == "facing" {
+            let vals = b.property_values[i].view_of()
+            for j in 0..vals.len() {
+                if vals[j] == "up" || vals[j] == "down" { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn oplp_is_bars_keys(facts: ObuFacts, block_name: str) -> bool {
+    let .Some(bid) = facts.reg.block_id_by_name(block_name) else { return false }
+    let .Some(b) = facts.reg.blocks.get_view(bid.to_u64()) else { return false }
+    if b.property_keys.len() != 5u64 { return false }
+    b.property_keys[0] == "east" && b.property_keys[1] == "north" && b.property_keys[2] == "south"
+        && b.property_keys[3] == "waterlogged" && b.property_keys[4] == "west"
+}
+
+priv fn oplp_is_double_high(facts: ObuFacts, block_name: str) -> bool {
+    if obu_tag_has(facts.block_tags, "minecraft:doors", block_name, 0u32) { return false }
+    let .Some(bid) = facts.reg.block_id_by_name(block_name) else { return false }
+    let .Some(b) = facts.reg.blocks.get_view(bid.to_u64()) else { return false }
+    for i in 0..b.property_keys.len() {
+        if b.property_keys[i] == "half" {
+            let vals = b.property_values[i].view_of()
+            for j in 0..vals.len() {
+                if vals[j] == "upper" { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn oplp_is_candle(name: str) -> bool {
+    (name == "minecraft:candle" || name.ends_with("_candle")) && !name.ends_with("_candle_cake")
+}
+
+priv fn oplp_is_candle_cake(name: str) -> bool {
+    name.ends_with("_candle_cake")
+}
+
+priv fn oplp_is_multiface(name: str) -> bool {
+    name == "minecraft:glow_lichen" || name == "minecraft:sculk_vein" || name == "minecraft:resin_clump"
+}
+
+priv fn oplp_is_carpet(facts: ObuFacts, name: str) -> bool {
+    obu_tag_has(facts.block_tags, "minecraft:wool_carpets", name, 0u32) || name == "minecraft:moss_carpet"
+}
+
+priv fn oplp_is_pressure_plate(facts: ObuFacts, name: str) -> bool {
+    obu_tag_has(facts.block_tags, "minecraft:pressure_plates", name, 0u32)
+}
+
+priv fn oplp_is_chest_family(name: str) -> bool {
+    name == "minecraft:chest" || name == "minecraft:trapped_chest" || name.ends_with("copper_chest")
+}
+
+priv fn oplp_is_coral_block(name: str) -> bool {
+    name.starts_with("minecraft:") && name.ends_with("_coral_block") && !name.starts_with("minecraft:dead_")
+}
+
+priv fn oplp_is_coral_plant_type(name: str) -> bool {
+    name.starts_with("minecraft:") && (name.ends_with("_coral") || name.ends_with("_coral_fan"))
+}
+
+priv fn oplp_is_coral_wall_fan(name: str) -> bool {
+    name.starts_with("minecraft:") && name.ends_with("_coral_wall_fan")
+}
+
+priv fn oplp_is_huge_mushroom(name: str) -> bool {
+    name == "minecraft:brown_mushroom_block" || name == "minecraft:red_mushroom_block" || name == "minecraft:mushroom_stem"
+}
+
+priv fn oplp_is_speleothem(facts: ObuFacts, name: str) -> bool {
+    obu_tag_has(facts.block_tags, "minecraft:speleothems", name, 0u32)
+        || name == "minecraft:pointed_dripstone" || name == "minecraft:sulfur_spike" || name == "minecraft:icicle"
+}
+
+priv fn oplp_is_cluster(name: str) -> bool {
+    name == "minecraft:small_amethyst_bud" || name == "minecraft:medium_amethyst_bud"
+        || name == "minecraft:large_amethyst_bud" || name == "minecraft:amethyst_cluster"
+        || name == "minecraft:ice_crystal"
+}
+
+priv fn oplp_is_shulker_box(name: str) -> bool {
+    name == "minecraft:shulker_box" || name.ends_with("_shulker_box")
+}
+
+priv fn oplp_is_standing_banner_or_sign(name: str) -> bool {
+    name.starts_with("minecraft:")
+        && (name.ends_with("_banner") || name.ends_with("_sign"))
+        && !name.contains("wall") && !name.contains("hanging")
+}
+
+priv fn oplp_is_lantern(name: str) -> bool {
+    name == "minecraft:lantern" || name == "minecraft:soul_lantern" || name.ends_with("copper_lantern")
+}
+
+priv fn oplp_is_facing_cw(name: str) -> bool {
+    name == "minecraft:anvil" || name == "minecraft:chipped_anvil" || name == "minecraft:damaged_anvil"
+}
+
+priv fn oplp_is_facing_nearest(name: str) -> bool {
+    name == "minecraft:dispenser" || name == "minecraft:dropper" || name == "minecraft:observer"
+        || name == "minecraft:piston" || name == "minecraft:sticky_piston" || name == "minecraft:barrel"
+        || name == "minecraft:hopper" || name == "minecraft:command_block"
+        || name == "minecraft:chain_command_block" || name == "minecraft:repeating_command_block"
+        || name == "minecraft:crafter" || name == "minecraft:tripwire_hook" || name == "minecraft:cocoa"
+        || name == "minecraft:piston_head"
+}
+
+priv fn oplp_is_soil(facts: ObuFacts, name: str) -> bool {
+    if name == "minecraft:grass_block" || name == "minecraft:mycelium" || name == "minecraft:podzol"
+        || name == "minecraft:dirt" || name == "minecraft:coarse_dirt" || name == "minecraft:rooted_dirt"
+        || name == "minecraft:dirt_path" || name == "minecraft:farmland" || name == "minecraft:mud"
+        || name == "minecraft:muddy_mangrove_roots" {
+        return true
+    }
+    obu_tag_has(facts.block_tags, "minecraft:dirt", name, 0u32) && oplp_block_has_prop(facts, name, "snowy")
+}
+
+priv fn oplp_is_facing_player(name: str) -> bool {
+    name == "minecraft:calibrated_sculk_sensor" || name.ends_with("_bed")
+        || name == "minecraft:campfire" || name == "minecraft:soul_campfire"
+        || name == "minecraft:bell" || name == "minecraft:decorated_pot"
+        || name == "minecraft:small_dripleaf" || name == "minecraft:big_dripleaf"
+        || name == "minecraft:big_dripleaf_stem" || name == "minecraft:crafter"
+        || name == "minecraft:trial_spawner" || name == "minecraft:creaking_heart"
+}
+
+priv fn oplp_is_game_master(name: str) -> bool {
+    name == "minecraft:command_block" || name == "minecraft:chain_command_block"
+        || name == "minecraft:repeating_command_block" || name == "minecraft:structure_block"
+        || name == "minecraft:jigsaw" || name == "minecraft:test_block"
+        || name == "minecraft:test_instance_block"
+}
+
+priv fn oplp_wall_variant(facts: ObuFacts, item_name: str) -> Option<str> {
+    let wall = if item_name.ends_with("_hanging_sign") && !item_name.contains("_wall_") {
+        item_name.replace("_hanging_sign", "_wall_hanging_sign")
+    } else if item_name.ends_with("_sign") && !item_name.contains("wall") && !item_name.contains("hanging") {
+        item_name.replace("_sign", "_wall_sign")
+    } else if item_name.ends_with("torch") && !item_name.contains("wall") {
+        if item_name.ends_with("_torch") {
+            item_name.replace("_torch", "_wall_torch")
+        } else {
+            item_name.replace("torch", "wall_torch")
+        }
+    } else if item_name.ends_with("_banner") && !item_name.contains("wall") {
+        item_name.replace("_banner", "_wall_banner")
+    } else if item_name.ends_with("_skull") && !item_name.contains("wall") {
+        item_name.replace("_skull", "_wall_skull")
+    } else if item_name.ends_with("_head") && !item_name.contains("wall") {
+        item_name.replace("_head", "_wall_head")
+    } else if item_name.ends_with("_coral_fan") && !item_name.contains("wall") {
+        item_name.replace("_coral_fan", "_coral_wall_fan")
+    } else {
+        return .None
+    }
+    if facts.reg.block_id_by_name(wall) is .Some(_) { .Some(wall) } else { .None }
+}
+
+priv fn oplp_multiface_can_attach(facts: ObuFacts, l: ObuLevel, x: i32, y: i32, z: i32, towards: i32) -> bool {
+    let (dx, dy, dz) = obu_dir_step(towards)
+    let nx = x + dx
+    let ny = y + dy
+    let nz = z + dz
+    let st = l.get_block(nx, ny, nz)
+    let face = obu_opposite_idx(towards)
+    obu_sturdy_at(facts, l, st, nx, ny, nz, face) || obu_full_collision_at(facts, l, st, nx, ny, nz)
+}
+
+priv fn oplp_multiface_has_vacant(facts: ObuFacts, state: u32) -> bool {
+    for d in 0..6i32 {
+        if obu_prop_eq(facts, state, obu_dir_prop_name(d), "false") { return true }
+    }
+    false
+}
+
+priv fn oplp_multiface_can_survive(facts: ObuFacts, l: ObuLevel, state: u32, x: i32, y: i32, z: i32) -> bool {
+    let any = false
+    for d in 0..6i32 {
+        if !obu_prop_bool(facts, state, obu_dir_prop_name(d), false) { continue }
+        if !oplp_multiface_can_attach(facts, l, x, y, z, d) { return false }
+        any = true
+    }
+    any
+}
+
+priv fn oplp_can_support_center(facts: ObuFacts, l: ObuLevel, x: i32, y: i32, z: i32, dir_to_face: i32) -> bool {
+    let st = l.get_block(x, y, z)
+    if dir_to_face == 0i32 && obu_tag_has(facts.block_tags, "minecraft:unstable_bottom_center", obu_state_name(facts, st), 0u32) {
+        return false
+    }
+    obu_sturdy_center_at(facts, l, st, x, y, z, dir_to_face)
+}
+
+priv fn oplp_collision_face_full(facts: ObuFacts, l: ObuLevel, state: u32, x: i32, y: i32, z: i32, dir_idx: i32) -> bool {
+    let boxes = if obu_piston_is_moving(facts, state) && obu_mp_find(l, x, y, z) >= 0i32 {
+        obu_moving_boxes_at(facts, l, x, y, z)
+    } else {
+        obu_shape_boxes(facts, state)
+    }
+    obu_boxes_cover(boxes, dir_idx, (0.0f64, 0.0f64, 1.0f64, 1.0f64))
+}
+
+priv fn oplp_can_be_replaced(
+    facts: ObuFacts,
+    state: u32,
+    item_name: str,
+    replacing_clicked: bool,
+    clicked_face: i32,
+    click_y_frac: f64,
+    secondary_use: bool,
+) -> bool {
+    if obu_is_air(facts, state) { return true }
+    let name = obu_state_name(facts, state)
+    if name == "minecraft:scaffolding" {
+        return oplp_same_item(facts, name, item_name)
+    }
+    if oplp_is_multiface(name) && (!oplp_same_item(facts, name, item_name) || oplp_multiface_has_vacant(facts, state)) {
+        return true
+    }
+    if name == "minecraft:snow" {
+        let layers = obu_prop_int(facts, state, "layers", 1i32)
+        if !oplp_same_item(facts, name, item_name) || layers >= 8i32 {
+            return layers == 1i32
+        }
+        if replacing_clicked { return clicked_face == 1i32 }
+        return true
+    }
+    if obu_tag_has(facts.block_tags, "minecraft:slabs", name, 0u32) {
+        let ty = match obu_prop(facts, state, "type") { .Some(v) => v, .None => "bottom" }
+        if ty == "double" || !oplp_same_item(facts, name, item_name) { return false }
+        if !replacing_clicked { return true }
+        let above = click_y_frac > 0.5f64
+        if ty == "bottom" {
+            return clicked_face == 1i32 || (above && oplp_dir_axis(clicked_face) != "y")
+        }
+        return clicked_face == 0i32 || (!above && oplp_dir_axis(clicked_face) != "y")
+    }
+    if oplp_is_candle(name) && !secondary_use && oplp_same_item(facts, name, item_name)
+        && obu_prop_int(facts, state, "candles", 1i32) < 4i32 {
+        return true
+    }
+    if (name == "minecraft:leaf_litter" || name == "minecraft:pink_petals" || name == "minecraft:wildflowers")
+        && !secondary_use && oplp_same_item(facts, name, item_name) {
+        let pkey = if name == "minecraft:leaf_litter" { "segment_amount" } else { "flower_amount" }
+        if obu_prop_int(facts, state, pkey, 1i32) < 4i32 { return true }
+    }
+    if name == "minecraft:sea_pickle" && oplp_same_item(facts, name, item_name)
+        && obu_prop_int(facts, state, "pickles", 1i32) < 4i32 {
+        return true
+    }
+    if name == "minecraft:turtle_egg" && !secondary_use && oplp_same_item(facts, name, item_name)
+        && obu_prop_int(facts, state, "eggs", 1i32) < 4i32 {
+        return true
+    }
+    if name == "minecraft:kelp_plant" && item_name == "minecraft:kelp" {
+        return false
+    }
+    if name == "minecraft:dead_bush" || oplp_is_liquid_state(facts, state) {
+        return !oplp_same_item(facts, name, item_name)
+    }
+    if !obu_replaceable(facts, state) { return false }
+    match oplp_block_item(facts, name) {
+        .Some(bi) => bi != item_name,
+        .None => true,
+    }
+}
+
+priv fn oplp_scaffold_distance(facts: ObuFacts, l: ObuLevel, x: i32, y: i32, z: i32) -> i32 {
+    let below = l.get_block(x, y - 1i32, z)
+    let d = 7i32
+    if obu_state_name(facts, below) == "minecraft:scaffolding" {
+        d = obu_prop_int(facts, below, "distance", 7i32)
+    } else if obu_sturdy_at(facts, l, below, x, y - 1i32, z, 1i32) {
+        return 0i32
+    }
+    for dir_idx in 2..6i32 {
+        let (dx, dy, dz) = obu_dir_step(dir_idx)
+        let n = l.get_block(x + dx, y + dy, z + dz)
+        if obu_state_name(facts, n) == "minecraft:scaffolding" {
+            let nd = obu_prop_int(facts, n, "distance", 7i32) + 1i32
+            if nd < d { d = nd }
+        }
+    }
+    if d > 7i32 { 7i32 } else { d }
+}
+
+priv fn oplp_is_vine_survives(facts: ObuFacts, l: ObuLevel, state: u32, x: i32, y: i32, z: i32) -> bool {
+    let up = obu_prop_bool(facts, state, "up", false)
+    if up && obu_vine_attaches(facts, l, x, y + 1i32, z, 1i32) { return true }
+    for d in 2..6i32 {
+        if !obu_prop_bool(facts, state, obu_dir_prop_name(d), false) { continue }
+        let (dx, dy, dz) = obu_dir_step(d)
+        if obu_vine_attaches(facts, l, x + dx, y + dy, z + dz, d) { return true }
+        let above = l.get_block(x, y + 1i32, z)
+        if obu_state_name(facts, above) == "minecraft:vine"
+            && obu_prop_bool(facts, above, obu_dir_prop_name(d), false) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn oplp_soil_survives(facts: ObuFacts, l: ObuLevel, name: str, x: i32, y: i32, z: i32) -> bool {
+    let above = l.get_block(x, y + 1i32, z)
+    let an = obu_state_name(facts, above)
+    if name == "minecraft:dirt_path" {
+        return !obu_solid(facts, above) || obu_tag_has(facts.block_tags, "minecraft:fence_gates", an, 0u32)
+    }
+    if name == "minecraft:farmland" {
+        return !obu_solid(facts, above) || obu_tag_has(facts.block_tags, "minecraft:maintains_farmland", an, 0u32)
+    }
+    true
+}
+
+priv fn oplp_bell_survives(facts: ObuFacts, l: ObuLevel, state: u32, x: i32, y: i32, z: i32) -> bool {
+    let att = match obu_prop(facts, state, "attachment") { .Some(v) => v, .None => "floor" }
+    if att == "ceiling" {
+        return oplp_can_support_center(facts, l, x, y + 1i32, z, 0i32)
+    }
+    if att == "floor" {
+        return obu_sturdy_at(facts, l, l.get_block(x, y - 1i32, z), x, y - 1i32, z, 1i32)
+    }
+    let f = obu_facing_idx(facts, state)
+    let use_f = if f < 0i32 { 2i32 } else { f }
+    let (dx, dy, dz) = obu_dir_step(use_f)
+    obu_sturdy_at(facts, l, l.get_block(x + dx, y + dy, z + dz), x + dx, y + dy, z + dz, obu_opposite_idx(use_f))
+}
+
+priv fn oplp_is_vegetation_plant(name: str) -> bool {
+    name == "minecraft:poppy" || name == "minecraft:dandelion" || name == "minecraft:golden_dandelion"
+        || name == "minecraft:oxeye_daisy" || name == "minecraft:cornflower"
+        || name == "minecraft:lily_of_the_valley" || name == "minecraft:azure_bluet"
+        || name == "minecraft:red_tulip" || name == "minecraft:orange_tulip"
+        || name == "minecraft:white_tulip" || name == "minecraft:pink_tulip"
+        || name == "minecraft:allium" || name == "minecraft:blue_orchid"
+        || name == "minecraft:torchflower" || name == "minecraft:sunflower"
+        || name == "minecraft:lilac" || name == "minecraft:rose_bush"
+        || name == "minecraft:peony" || name == "minecraft:pitcher_plant"
+        || name == "minecraft:bush" || name == "minecraft:red_shrub"
+        || name == "minecraft:pink_petals" || name == "minecraft:wildflowers"
+        || name == "minecraft:firefly_bush" || name == "minecraft:open_eyeblossom"
+        || name == "minecraft:closed_eyeblossom" || name == "minecraft:tall_grass"
+        || name == "minecraft:large_fern" || name == "minecraft:short_grass"
+        || name == "minecraft:grass" || name == "minecraft:fern"
+}
+
+priv fn oplp_can_survive_state(facts: ObuFacts, l: ObuLevel, state: u32, x: i32, y: i32, z: i32) -> bool {
+    let name = obu_state_name(facts, state)
+    let below = l.get_block(x, y - 1i32, z)
+    let below_name = obu_state_name(facts, below)
+    let above = l.get_block(x, y + 1i32, z)
+    let above_name = obu_state_name(facts, above)
+    if name == "minecraft:repeater" || name == "minecraft:comparator" {
+        return obu_sturdy_rigid_at(facts, l, below, x, y - 1i32, z, 1i32)
+    }
+    if name == "minecraft:pale_hanging_moss" {
+        return above_name == name || obu_tag_has(facts.block_tags, "minecraft:supports_pale_hanging_moss", above_name, 0u32)
+    }
+    if name == "minecraft:bell" {
+        return oplp_bell_survives(facts, l, state, x, y, z)
+    }
+    if name == "minecraft:shelf_mushroom" {
+        let f = obu_facing_idx(facts, state)
+        let use_f = if f < 0i32 { 2i32 } else { f }
+        let opp = obu_opposite_idx(use_f)
+        let (dx, dy, dz) = obu_dir_step(opp)
+        return obu_sturdy_at(facts, l, l.get_block(x + dx, y + dy, z + dz), x + dx, y + dy, z + dz, use_f)
+    }
+    if oplp_is_multiface(name) {
+        return oplp_multiface_can_survive(facts, l, state, x, y, z)
+    }
+    if name == "minecraft:attached_pumpkin_stem" {
+        return obu_tag_has(facts.block_tags, "minecraft:supports_pumpkin_stem", below_name, 0u32)
+    }
+    if name == "minecraft:attached_melon_stem" {
+        return obu_tag_has(facts.block_tags, "minecraft:supports_melon_stem", below_name, 0u32)
+    }
+    if name == "minecraft:pumpkin_stem" {
+        return obu_tag_has(facts.block_tags, "minecraft:supports_pumpkin_stem", below_name, 0u32)
+    }
+    if name == "minecraft:melon_stem" {
+        return obu_tag_has(facts.block_tags, "minecraft:supports_melon_stem", below_name, 0u32)
+    }
+    if name == "minecraft:bamboo_sapling" || name == "minecraft:bamboo" {
+        return obu_tag_has(facts.block_tags, "minecraft:supports_bamboo", below_name, 0u32)
+    }
+    if name == "minecraft:azalea" || name == "minecraft:flowering_azalea" {
+        return obu_tag_has(facts.block_tags, "minecraft:supports_azalea", below_name, 0u32)
+    }
+    if obu_is_sapling_name(name) {
+        return obu_tag_has(facts.block_tags, "minecraft:supports_vegetation", below_name, 0u32)
+    }
+    if name == "minecraft:wither_rose" {
+        return obu_tag_has(facts.block_tags, "minecraft:supports_wither_rose", below_name, 0u32)
+    }
+    if name == "minecraft:sweet_berry_bush" {
+        return obu_tag_has(facts.block_tags, "minecraft:supports_vegetation", below_name, 0u32)
+    }
+    if name == "minecraft:brown_mushroom" || name == "minecraft:red_mushroom" {
+        return obu_mushroom_survives_rt(facts, l, x, y, z)
+    }
+    if name == "minecraft:wheat" || name == "minecraft:carrots" || name == "minecraft:potatoes"
+        || name == "minecraft:beetroots" || name == "minecraft:torchflower_crop" {
+        return obu_tag_has(facts.block_tags, "minecraft:supports_crops", below_name, 0u32)
+    }
+    if name == "minecraft:nether_wart" {
+        return obu_tag_has(facts.block_tags, "minecraft:supports_nether_wart", below_name, 0u32)
+    }
+    if name == "minecraft:mangrove_propagule" {
+        if obu_prop_bool(facts, state, "hanging", false) {
+            return obu_tag_has(facts.block_tags, "minecraft:supports_hanging_mangrove_propagule", above_name, 0u32)
+        }
+        return obu_tag_has(facts.block_tags, "minecraft:supports_mangrove_propagule", below_name, 0u32)
+    }
+    if name == "minecraft:pitcher_crop" {
+        if obu_prop_eq(facts, state, "half", "upper") {
+            return below_name == name && obu_prop_eq(facts, below, "half", "lower")
+        }
+        return obu_tag_has(facts.block_tags, "minecraft:supports_crops", below_name, 0u32)
+    }
+    if oplp_is_standing_banner_or_sign(name) {
+        return obu_solid(facts, below)
+    }
+    if name.ends_with("_wall_sign") || name.ends_with("_wall_banner") {
+        let f = obu_facing_idx(facts, state)
+        let use_f = if f < 0i32 { 2i32 } else { f }
+        let (dx, dy, dz) = obu_dir_step(obu_opposite_idx(use_f))
+        return obu_solid(facts, l.get_block(x + dx, y + dy, z + dz))
+    }
+    if name.ends_with("_wall_hanging_sign") || name.ends_with("_wall_head") || name.ends_with("_wall_skull") {
+        return true
+    }
+    if name.ends_with("_hanging_sign") && !name.contains("wall") {
+        return obu_sturdy_center_at(facts, l, above, x, y + 1i32, z, 0i32)
+    }
+    if oplp_is_coral_wall_fan(name) {
+        let f = obu_facing_idx(facts, state)
+        let use_f = if f < 0i32 { 2i32 } else { f }
+        let opp = obu_opposite_idx(use_f)
+        let (dx, dy, dz) = obu_dir_step(opp)
+        return obu_sturdy_at(facts, l, l.get_block(x + dx, y + dy, z + dz), x + dx, y + dy, z + dz, use_f)
+    }
+    if oplp_is_coral_plant_type(name) {
+        return obu_sturdy_at(facts, l, below, x, y - 1i32, z, 1i32)
+    }
+    if name == "minecraft:chorus_plant" {
+        let block_above_and_below = !obu_is_air(facts, above) && !obu_is_air(facts, below)
+        for d in 2..6i32 {
+            let (dx, dy, dz) = obu_dir_step(d)
+            let nx = x + dx
+            let ny = y + dy
+            let nz = z + dz
+            if obu_state_name(facts, l.get_block(nx, ny, nz)) == "minecraft:chorus_plant" {
+                if block_above_and_below {
+                    return false
+                }
+                let under_name = obu_state_name(facts, l.get_block(nx, ny - 1i32, nz))
+                if under_name == "minecraft:chorus_plant"
+                    || obu_tag_has(facts.block_tags, "minecraft:supports_chorus_plant", under_name, 0u32) {
+                    return true
+                }
+            }
+        }
+        return below_name == "minecraft:chorus_plant"
+            || obu_tag_has(facts.block_tags, "minecraft:supports_chorus_plant", below_name, 0u32)
+    }
+    if name == "minecraft:chorus_flower" {
+        if below_name == "minecraft:chorus_plant" || obu_tag_has(facts.block_tags, "minecraft:supports_chorus_flower", below_name, 0u32) {
+            return true
+        }
+        if !obu_is_air(facts, below) { return false }
+        let one = false
+        for d in 2..6i32 {
+            let (dx, dy, dz) = obu_dir_step(d)
+            let nb = l.get_block(x + dx, y + dy, z + dz)
+            if obu_state_name(facts, nb) == "minecraft:chorus_plant" {
+                if one { return false }
+                one = true
+            } else if !obu_is_air(facts, nb) {
+                return false
+            }
+        }
+        return one
+    }
+    if name == "minecraft:cocoa" {
+        let f = obu_facing_idx(facts, state)
+        let use_f = if f < 0i32 { 2i32 } else { f }
+        let (dx, dy, dz) = obu_dir_step(use_f)
+        return obu_tag_has(facts.block_tags, "minecraft:supports_cocoa", obu_state_name(facts, l.get_block(x + dx, y + dy, z + dz)), 0u32)
+    }
+    if name == "minecraft:cactus" {
+        for i in 2..6i32 {
+            let (dx, dy, dz) = obu_dir_step(i)
+            let nb = l.get_block(x + dx, y + dy, z + dz)
+            if obu_solid(facts, nb) || obu_state_name(facts, nb) == "minecraft:lava" { return false }
+        }
+        return (below_name == "minecraft:cactus" || obu_tag_has(facts.block_tags, "minecraft:supports_cactus", below_name, 0u32))
+            && !obu_is_liquid_name(above_name)
+    }
+    if name == "minecraft:sugar_cane" {
+        return obu_sugar_cane_survives(facts, l, x, y, z)
+    }
+    if name == "minecraft:cake" || oplp_is_candle_cake(name) {
+        return obu_solid(facts, below)
+    }
+    if name == "minecraft:cactus_flower" {
+        return obu_tag_has(facts.block_tags, "minecraft:support_override_cactus_flower", below_name, 0u32)
+            || obu_sturdy_center_at(facts, l, below, x, y - 1i32, z, 1i32)
+    }
+    if name == "minecraft:big_dripleaf" {
+        return below_name == "minecraft:big_dripleaf" || below_name == "minecraft:big_dripleaf_stem"
+            || obu_tag_has(facts.block_tags, "minecraft:supports_big_dripleaf", below_name, 0u32)
+    }
+    if name == "minecraft:small_dripleaf" {
+        if obu_tag_has(facts.block_tags, "minecraft:supports_small_dripleaf", below_name, 0u32) {
+            return true
+        }
+        return oplp_is_water_any(facts, l.get_block(x, y, z))
+            && obu_tag_has(facts.block_tags, "minecraft:supports_vegetation", below_name, 0u32)
+    }
+    if oplp_is_candle(name) {
+        return obu_sturdy_center_at(facts, l, below, x, y - 1i32, z, 1i32)
+    }
+    if name == "minecraft:vine" {
+        return oplp_is_vine_survives(facts, l, state, x, y, z)
+    }
+    if name == "minecraft:cave_vines" || name == "minecraft:cave_vines_plant" {
+        return obu_cave_vines_survive(facts, l, x, y, z)
+    }
+    if name == "minecraft:kelp" || name == "minecraft:kelp_plant" {
+        if obu_tag_has(facts.block_tags, "minecraft:cannot_support_kelp", below_name, 0u32) { return false }
+        return below_name == "minecraft:kelp" || below_name == "minecraft:kelp_plant"
+            || obu_sturdy_at(facts, l, below, x, y - 1i32, z, 1i32)
+    }
+    if name == "minecraft:twisting_vines" || name == "minecraft:twisting_vines_plant" {
+        return obu_nether_vine_survives(facts, l, x, y, z, "minecraft:twisting_vines", "minecraft:twisting_vines_plant", 1i32)
+    }
+    if name == "minecraft:weeping_vines" || name == "minecraft:weeping_vines_plant" {
+        return obu_nether_vine_survives(facts, l, x, y, z, "minecraft:weeping_vines", "minecraft:weeping_vines_plant", 0i32)
+    }
+    if oplp_is_carpet(facts, name) {
+        return !obu_is_air(facts, below)
+    }
+    if name == "minecraft:pale_moss_carpet" {
+        if obu_prop_eq(facts, state, "bottom", "false") {
+            return below_name == name && obu_prop_eq(facts, below, "bottom", "true")
+        }
+        return !obu_is_air(facts, below)
+    }
+    if oplp_is_pressure_plate(facts, name) {
+        return obu_pressure_plate_survives(facts, l, x, y, z)
+    }
+    if name == "minecraft:tripwire_hook" {
+        let f = obu_facing_idx(facts, state)
+        if f < 2i32 { return false }
+        let opp = obu_opposite_idx(f)
+        let (dx, dy, dz) = obu_dir_step(opp)
+        return obu_sturdy_at(facts, l, l.get_block(x + dx, y + dy, z + dz), x + dx, y + dy, z + dz, f)
+    }
+    if name == "minecraft:snow" {
+        if obu_tag_has(facts.block_tags, "minecraft:cannot_support_snow_layer", below_name, 0u32) { return false }
+        if obu_tag_has(facts.block_tags, "minecraft:support_override_snow_layer", below_name, 0u32) { return true }
+        return oplp_collision_face_full(facts, l, below, x, y - 1i32, z, 1i32)
+            || (below_name == "minecraft:snow" && obu_prop_int(facts, below, "layers", 1i32) == 8i32)
+    }
+    if oplp_is_speleothem(facts, name) {
+        let vd = if obu_prop_eq(facts, state, "vertical_direction", "down") { 0i32 } else { 1i32 }
+        return obu_speleothem_valid_place(facts, l, x, y, z, name, vd)
+    }
+    if obu_tag_has(facts.block_tags, "minecraft:doors", name, 0u32) {
+        return obu_sturdy_at(facts, l, below, x, y - 1i32, z, 1i32)
+    }
+    if name == "minecraft:grindstone" { return true }
+    if obu_tag_has(facts.block_tags, "minecraft:buttons", name, 0u32) || name == "minecraft:lever"
+        || (oplp_has_prop(facts, state, "face") && oplp_has_prop(facts, state, "facing")) {
+        let face = match obu_prop(facts, state, "face") { .Some(v) => v, .None => "wall" }
+        let cd = if face == "ceiling" { 0i32 } else if face == "floor" { 1i32 } else { obu_facing_idx(facts, state) }
+        if cd < 0i32 { return false }
+        let opp = obu_opposite_idx(cd)
+        let (dx, dy, dz) = obu_dir_step(opp)
+        return obu_sturdy_at(facts, l, l.get_block(x + dx, y + dy, z + dz), x + dx, y + dy, z + dz, cd)
+    }
+    if name == "minecraft:torch" || name.ends_with("_torch") {
+        if oplp_has_prop(facts, state, "facing") {
+            let f = obu_facing_idx(facts, state)
+            if f < 2i32 { return false }
+            let opp = obu_opposite_idx(f)
+            let (dx, dy, dz) = obu_dir_step(opp)
+            return obu_sturdy_at(facts, l, l.get_block(x + dx, y + dy, z + dz), x + dx, y + dy, z + dz, f)
+        }
+        return obu_sturdy_center_at(facts, l, below, x, y - 1i32, z, 1i32)
+    }
+    if name == "minecraft:ladder" {
+        let f = obu_facing_idx(facts, state)
+        if f < 2i32 { return false }
+        let opp = obu_opposite_idx(f)
+        let (dx, dy, dz) = obu_dir_step(opp)
+        return obu_sturdy_at(facts, l, l.get_block(x + dx, y + dy, z + dz), x + dx, y + dy, z + dz, f)
+    }
+    if oplp_is_lantern(name) {
+        if obu_prop_bool(facts, state, "hanging", false) {
+            return oplp_can_support_center(facts, l, x, y + 1i32, z, 0i32)
+        }
+        return oplp_can_support_center(facts, l, x, y - 1i32, z, 1i32)
+    }
+    if name == "minecraft:hanging_roots" || name == "minecraft:spore_blossom" {
+        if name == "minecraft:spore_blossom" && oplp_is_water_any(facts, l.get_block(x, y, z)) { return false }
+        return obu_sturdy_at(facts, l, above, x, y + 1i32, z, 0i32)
+    }
+    if oplp_is_cluster(name) {
+        let f = obu_facing_idx(facts, state)
+        let use_f = if f < 0i32 { 1i32 } else { f }
+        let opp = obu_opposite_idx(use_f)
+        let (dx, dy, dz) = obu_dir_step(opp)
+        return obu_sturdy_at(facts, l, l.get_block(x + dx, y + dy, z + dz), x + dx, y + dy, z + dz, use_f)
+    }
+    if name == "minecraft:redstone_wire" {
+        return obu_sturdy_at(facts, l, below, x, y - 1i32, z, 1i32) || below_name == "minecraft:hopper"
+    }
+    if (name == "minecraft:rail" || name.ends_with("_rail")) && oplp_has_prop(facts, state, "shape") {
+        return obu_sturdy_rigid_at(facts, l, below, x, y - 1i32, z, 1i32)
+    }
+    if name == "minecraft:seagrass" || name == "minecraft:tall_seagrass" {
+        if obu_prop_eq(facts, state, "half", "upper") {
+            return below_name == name && obu_prop_eq(facts, below, "half", "lower")
+        }
+        return obu_sturdy_at(facts, l, below, x, y - 1i32, z, 1i32)
+            && !obu_tag_has(facts.block_tags, "minecraft:cannot_support_seagrass", below_name, 0u32)
+            && oplp_is_water_any(facts, l.get_block(x, y, z))
+    }
+    if name == "minecraft:sea_pickle" {
+        return obu_collision_face_at(facts, l, below, x, y - 1i32, z, 1i32)
+            || obu_sturdy_at(facts, l, below, x, y - 1i32, z, 1i32)
+    }
+    if name == "minecraft:dead_bush" || name == "minecraft:short_dry_grass" || name == "minecraft:tall_dry_grass" {
+        return obu_tag_has(facts.block_tags, "minecraft:supports_dry_vegetation", below_name, 0u32)
+    }
+    if name == "minecraft:warped_roots" { return obu_tag_has(facts.block_tags, "minecraft:supports_warped_roots", below_name, 0u32) }
+    if name == "minecraft:crimson_roots" { return obu_tag_has(facts.block_tags, "minecraft:supports_crimson_roots", below_name, 0u32) }
+    if name == "minecraft:nether_sprouts" { return obu_tag_has(facts.block_tags, "minecraft:supports_nether_sprouts", below_name, 0u32) }
+    if name == "minecraft:warped_fungus" { return obu_tag_has(facts.block_tags, "minecraft:supports_warped_fungus", below_name, 0u32) }
+    if name == "minecraft:crimson_fungus" { return obu_tag_has(facts.block_tags, "minecraft:supports_crimson_fungus", below_name, 0u32) }
+    if name == "minecraft:leaf_litter" {
+        return obu_sturdy_at(facts, l, below, x, y - 1i32, z, 1i32)
+    }
+    if oplp_is_vegetation_plant(name) {
+        if obu_prop_eq(facts, state, "half", "upper") {
+            return below_name == name && obu_prop_eq(facts, below, "half", "lower")
+        }
+        return obu_tag_has(facts.block_tags, "minecraft:supports_vegetation", below_name, 0u32)
+    }
+    if name == "minecraft:lily_pad" || name == "minecraft:frogspawn" {
+        let fluid_ok = match obu_fluid_cell(facts, below) {
+            .Some(c) => c.kind == 1i32 && c.source,
+            .None => false,
+        }
+        let block_ok = obu_tag_has(facts.block_tags, "minecraft:supports_lily_pad", below_name, 0u32)
+        return (fluid_ok || block_ok) && !oplp_has_fluid(facts, l.get_block(x, y, z))
+    }
+    if name == "minecraft:fire" {
+        return obu_fire_can_survive(facts, l, state, x, y, z)
+    }
+    if name == "minecraft:soul_fire" {
+        return obu_tag_has(facts.block_tags, "minecraft:soul_fire_base_blocks", below_name, 0u32)
+    }
+    true
+}
+
+priv fn oplp_apply_facing(facts: ObuFacts, block_name: str, state: u32, d: i32) -> u32 {
+    if !oplp_has_prop(facts, state, "facing") { return state }
+    let horiz_only = !oplp_block_facing_has_vertical(facts, block_name)
+    let dd = if horiz_only && d < 2i32 { 2i32 } else { d }
+    obu_with_prop(facts, state, "facing", obu_dir_prop_name(dd))
+}
+
+priv fn oplp_door_hinge(facts: ObuFacts, l: ObuLevel, x: i32, y: i32, z: i32, facing: i32, click_x: f64, click_z: f64) -> str {
+    let left_d = obu_counter_clockwise(facing)
+    let right_d = obu_clockwise(facing)
+    let (ldx, _, ldz) = obu_dir_step(left_d)
+    let (rdx, _, rdz) = obu_dir_step(right_d)
+    let bl = if obu_full_collision_at(facts, l, l.get_block(x + ldx, y, z + ldz), x + ldx, y, z + ldz) { -1i32 } else { 0i32 }
+    let bla = if obu_full_collision_at(facts, l, l.get_block(x + ldx, y + 1i32, z + ldz), x + ldx, y + 1i32, z + ldz) { -1i32 } else { 0i32 }
+    let br = if obu_full_collision_at(facts, l, l.get_block(x + rdx, y, z + rdz), x + rdx, y, z + rdz) { 1i32 } else { 0i32 }
+    let bra = if obu_full_collision_at(facts, l, l.get_block(x + rdx, y + 1i32, z + rdz), x + rdx, y + 1i32, z + rdz) { 1i32 } else { 0i32 }
+    let balance = bl + bla + br + bra
+    let ls = l.get_block(x + ldx, y, z + ldz)
+    let rs = l.get_block(x + rdx, y, z + rdz)
+    let door_left = obu_tag_has(facts.block_tags, "minecraft:doors", obu_state_name(facts, ls), 0u32) && obu_prop_eq(facts, ls, "half", "lower")
+    let door_right = obu_tag_has(facts.block_tags, "minecraft:doors", obu_state_name(facts, rs), 0u32) && obu_prop_eq(facts, rs, "half", "lower")
+    if (!door_left || door_right) && balance <= 0i32 {
+        if (!door_right || door_left) && balance >= 0i32 {
+            let (sx, _, sz) = obu_dir_step(facing)
+            let cx = click_x - x.to_f64()
+            let cz = click_z - z.to_f64()
+            let left_side = (sx >= 0i32 || !(cz < 0.5f64))
+                && (sx <= 0i32 || !(cz > 0.5f64))
+                && (sz >= 0i32 || !(cx > 0.5f64))
+                && (sz <= 0i32 || !(cx < 0.5f64))
+            return if left_side { "left" } else { "right" }
+        }
+        return "left"
+    }
+    "right"
+}
+
+priv fn oplp_chest_partner_facing(facts: ObuFacts, l: ObuLevel, me_name: str, x: i32, y: i32, z: i32, d: i32) -> i32 {
+    let (dx, dy, dz) = obu_dir_step(d)
+    let st = l.get_block(x + dx, y + dy, z + dz)
+    if obu_chest_can_connect(facts, me_name, st) && obu_prop_eq(facts, st, "type", "single") {
+        return obu_facing_idx(facts, st)
+    }
+    -1i32
+}
+
+priv fn oplp_copper_chest_stage(name: str) -> (i32, bool) {
+    let bare = if name.starts_with("minecraft:") { name[10u64..name.len()].clone() } else { name.clone() }
+    let waxed = bare.starts_with("waxed_")
+    let stem = if waxed { bare[6u64..bare.len()].clone() } else { bare }
+    let stage = if stem == "copper_chest" { 0i32 }
+        else if stem == "exposed_copper_chest" { 1i32 }
+        else if stem == "weathered_copper_chest" { 2i32 }
+        else if stem == "oxidized_copper_chest" { 3i32 }
+        else { -1i32 }
+    (stage, waxed)
+}
+
+priv fn oplp_copper_chest_name(stage: i32, waxed: bool) -> str {
+    if !waxed {
+        if stage == 0i32 { "minecraft:copper_chest" }
+        else if stage == 1i32 { "minecraft:exposed_copper_chest" }
+        else if stage == 2i32 { "minecraft:weathered_copper_chest" }
+        else { "minecraft:oxidized_copper_chest" }
+    } else {
+        if stage == 0i32 { "minecraft:waxed_copper_chest" }
+        else if stage == 1i32 { "minecraft:waxed_exposed_copper_chest" }
+        else if stage == 2i32 { "minecraft:waxed_weathered_copper_chest" }
+        else { "minecraft:waxed_oxidized_copper_chest" }
+    }
+}
+
+priv fn oplp_chest_place(facts: ObuFacts, l: ObuLevel, me_name: str, state: u32, x: i32, y: i32, z: i32, clicked_face: i32, secondary: bool) -> u32 {
+    let f = obu_facing_idx(facts, state)
+    let facing = if f < 2i32 { 2i32 } else { f }
+    let ty = "single"
+    if clicked_face >= 2i32 && secondary {
+        let opp = obu_opposite_idx(clicked_face)
+        let pf = oplp_chest_partner_facing(facts, l, me_name.clone(), x, y, z, opp)
+        if pf >= 2i32 && obu_axis_code(pf) != obu_axis_code(clicked_face) {
+            facing = pf
+            ty = if obu_counter_clockwise(facing) == opp { "right" } else { "left" }
+        }
+    }
+    if ty == "single" && !secondary {
+        let cw = oplp_chest_partner_facing(facts, l, me_name.clone(), x, y, z, obu_clockwise(facing))
+        let ccw = oplp_chest_partner_facing(facts, l, me_name.clone(), x, y, z, obu_counter_clockwise(facing))
+        if cw == facing { ty = "left" }
+        else if ccw == facing { ty = "right" }
+    }
+    let st = obu_with_prop(facts, obu_with_prop(facts, state, "facing", obu_dir_prop_name(facing)), "type", ty.clone())
+    let (stage, waxed) = oplp_copper_chest_stage(me_name)
+    if stage >= 0i32 && ty != "single" {
+        let cd = obu_chest_connected_dir(facts, st)
+        let (dx, dy, dz) = obu_dir_step(cd)
+        let other = l.get_block(x + dx, y + dy, z + dz)
+        let (ostage, owaxed) = oplp_copper_chest_stage(obu_state_name(facts, other))
+        if ostage >= 0i32 {
+            let w1 = if waxed != owaxed { false } else { waxed }
+            let w2 = if waxed != owaxed { false } else { owaxed }
+            let pick_stage = if stage <= ostage { stage } else { ostage }
+            let pick_waxed = if stage <= ostage { w1 } else { w2 }
+            return obu_chest_with_props(facts, obu_default_state(facts, oplp_copper_chest_name(pick_stage, pick_waxed)), st)
+        }
+    }
+    st
+}
+
+priv fn oplp_speleothem_thickness(facts: ObuFacts, l: ObuLevel, x: i32, y: i32, z: i32, me: str, tip_dir: i32, merge_opp: bool) -> str {
+    let base = obu_opposite_idx(tip_dir)
+    let (fdx, fdy, fdz) = obu_dir_step(tip_dir)
+    let in_front = l.get_block(x + fdx, y + fdy, z + fdz)
+    let if_name = obu_state_name(facts, in_front)
+    let want_base = if base == 1i32 { "up" } else { "down" }
+    let want_tip = if tip_dir == 1i32 { "up" } else { "down" }
+    if if_name == me && obu_prop_eq(facts, in_front, "vertical_direction", want_base) {
+        if !merge_opp && !obu_prop_eq(facts, in_front, "thickness", "tip_merge") {
+            return "tip"
+        }
+        return "tip_merge"
+    }
+    if !(oplp_is_speleothem(facts, if_name) && obu_prop_eq(facts, in_front, "vertical_direction", want_tip)) {
+        return "tip"
+    }
+    let if_th = match obu_prop(facts, in_front, "thickness") { .Some(v) => v, .None => "tip" }
+    if if_th != "tip" && if_th != "tip_merge" {
+        let (bdx, bdy, bdz) = obu_dir_step(base)
+        let behind = l.get_block(x + bdx, y + bdy, z + bdz)
+        if !(oplp_is_speleothem(facts, obu_state_name(facts, behind)) && obu_prop_eq(facts, behind, "vertical_direction", want_tip)) {
+            return "base"
+        }
+        return "middle"
+    }
+    "frustum"
+}
+
+pub fn oplp_state_for_placement(mut l: ObuLevel, facts: ObuFacts, ctx: view OplpCtx) -> Option<u32> {
+    let bname = ctx.block_name.clone()
+    if !facts.reg.by_name.contains(bname) { return .None }
+    let me = obu_default_state(facts, bname)
+    let click_x = ctx.cur_x + ctx.hx.to_f64()
+    let click_y = ctx.cur_y + ctx.hy.to_f64()
+    let click_z = ctx.cur_z + ctx.hz.to_f64()
+    let cur = l.get_block(ctx.px, ctx.py, ctx.pz)
+    let cur_name = obu_state_name(facts, cur)
+
+    if bname == "minecraft:repeater" || bname == "minecraft:comparator" {
+        let placed = oplp_apply_facing(facts, bname, me, oplp_dir_from_yaw(ctx.yaw.to_f64() + 180.0f64))
+        if bname == "minecraft:comparator" { return .Some(placed) }
+        let locked = obu_is_locked(facts, l, ctx.px, ctx.py, ctx.pz, placed)
+        return .Some(obu_with_prop(facts, placed, "locked", if locked { "true" } else { "false" }))
+    }
+    if bname == "minecraft:note_block" {
+        let above = l.get_block(ctx.px, ctx.py + 1i32, ctx.pz)
+        let inst = if obu_note_works_above(facts, above) {
+            obu_note_instrument(facts, above)
+        } else {
+            let below = l.get_block(ctx.px, ctx.py - 1i32, ctx.pz)
+            if obu_note_works_above(facts, below) { "harp" } else { obu_note_instrument(facts, below) }
+        }
+        return .Some(obu_with_prop(facts, me, "instrument", inst))
+    }
+    if oplp_is_coral_block(bname) {
+        if !obu_coral_block_in_water(facts, l, ctx.px, ctx.py, ctx.pz) {
+            let delay = 60i64 + l.rng.next_int_bounded(40i32).to_i64()
+            l.schedule_block_tick(ctx.px, ctx.py, ctx.pz, bname.clone(), delay, 0i32)
+        }
+        return .Some(me)
+    }
+    if obu_is_shelf_name(facts, bname) {
+        let powered = obu_has_neighbor_signal(facts, l, ctx.px, ctx.py, ctx.pz)
+        let st = oplp_apply_facing(facts, bname, me, oplp_dir_from_yaw(ctx.yaw.to_f64() + 180.0f64))
+        st = obu_with_prop(facts, st, "powered", if powered { "true" } else { "false" })
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if obu_tag_has(facts.block_tags, "minecraft:slabs", bname, 0u32) {
+        if cur_name == bname {
+            return .Some(oplp_set_prop(facts, oplp_set_prop(facts, cur, "type", "double"), "waterlogged", "false"))
+        }
+        let ty = if ctx.face != 0i32 && (ctx.face == 1i32 || !(click_y - ctx.py.to_f64() > 0.5f64)) { "bottom" } else { "top" }
+        let st = oplp_set_prop(facts, me, "type", ty)
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if (bname.contains("wall_sign") || bname.ends_with("_wall_banner")) && oplp_has_prop(facts, me, "facing") {
+        let dirs = oplp_nearest_looking_dirs(ctx.yaw, ctx.x_rot, ctx.replacing, ctx.face)
+        for i in 0..dirs.len() {
+            let d = dirs[i]
+            if d < 2i32 { continue }
+            let facing = obu_opposite_idx(d)
+            let (dx, dy, dz) = obu_dir_step(d)
+            if obu_solid(facts, l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz)) {
+                let st = obu_with_prop(facts, me, "facing", obu_dir_prop_name(facing))
+                return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+            }
+        }
+        return .None
+    }
+    if bname.ends_with("_hanging_sign") && !bname.contains("wall") && oplp_has_prop(facts, me, "attached") {
+        let above = l.get_block(ctx.px, ctx.py + 1i32, ctx.pz)
+        let look = oplp_dir_from_yaw(ctx.yaw.to_f64())
+        let attached = !oplp_collision_face_full(facts, l, above, ctx.px, ctx.py + 1i32, ctx.pz, 0i32) || ctx.secondary
+        if obu_tag_has(facts.block_tags, "minecraft:all_hanging_signs", obu_state_name(facts, above), 0u32) && !ctx.secondary {
+            let ad = match obu_prop(facts, above, "facing") {
+                .Some(fv) => oplp_dir_from_name(fv),
+                .None => match obu_prop(facts, above, "rotation") {
+                    .Some(rv) => oplp_segment_dir(rv),
+                    .None => -1i32,
+                },
+            }
+            if ad >= 2i32 && obu_axis_code(ad) == obu_axis_code(look) {
+                attached = false
+            }
+        }
+        let rot = if attached { oplp_rotation_segment(ctx.yaw + 180.0f32) } else { oplp_dir_segment(obu_opposite_idx(look)) }
+        let st = obu_with_prop(facts, me, "attached", if attached { "true" } else { "false" })
+        st = obu_with_prop(facts, st, "rotation", "$rot")
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if bname.ends_with("_wall_head") || bname.ends_with("_wall_skull") {
+        let dirs = oplp_nearest_looking_dirs(ctx.yaw, ctx.x_rot, ctx.replacing, ctx.face)
+        for i in 0..dirs.len() {
+            let d = dirs[i]
+            if d < 2i32 { continue }
+            let (dx, dy, dz) = obu_dir_step(d)
+            let nb = l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz)
+            if !oplp_can_be_replaced(facts, nb, ctx.item_name, ctx.replacing, ctx.face, ctx.cur_y, ctx.secondary) {
+                let st = obu_with_prop(facts, me, "facing", obu_dir_prop_name(obu_opposite_idx(d)))
+                if oplp_has_prop(facts, st, "powered") {
+                    let pw = obu_has_neighbor_signal(facts, l, ctx.px, ctx.py, ctx.pz)
+                    st = obu_with_prop(facts, st, "powered", if pw { "true" } else { "false" })
+                }
+                return .Some(st)
+            }
+        }
+        return .None
+    }
+    if bname.ends_with("_wall_hanging_sign") && oplp_has_prop(facts, me, "facing") {
+        let dirs = oplp_nearest_looking_dirs(ctx.yaw, ctx.x_rot, ctx.replacing, ctx.face)
+        for i in 0..dirs.len() {
+            let d = dirs[i]
+            if d < 2i32 || obu_axis_code(d) == obu_axis_code(ctx.face) { continue }
+            let facing = obu_opposite_idx(d)
+            let cw = obu_clockwise(facing)
+            let ccw = obu_counter_clockwise(facing)
+            let (cwx, cwy, cwz) = obu_dir_step(cw)
+            let (ccx, ccy, ccz) = obu_dir_step(ccw)
+            let st_cw = l.get_block(ctx.px + cwx, ctx.py + cwy, ctx.pz + cwz)
+            let st_ccw = l.get_block(ctx.px + ccx, ctx.py + ccy, ctx.pz + ccz)
+            let ok_cw = if obu_tag_has(facts.block_tags, "minecraft:wall_hanging_signs", obu_state_name(facts, st_cw), 0u32) {
+                let f2 = obu_facing_idx(facts, st_cw)
+                f2 >= 2i32 && obu_axis_code(f2) == obu_axis_code(facing)
+            } else {
+                obu_sturdy_at(facts, l, st_cw, ctx.px + cwx, ctx.py + cwy, ctx.pz + cwz, ccw)
+            }
+            let ok_ccw = if obu_tag_has(facts.block_tags, "minecraft:wall_hanging_signs", obu_state_name(facts, st_ccw), 0u32) {
+                let f2 = obu_facing_idx(facts, st_ccw)
+                f2 >= 2i32 && obu_axis_code(f2) == obu_axis_code(facing)
+            } else {
+                obu_sturdy_at(facts, l, st_ccw, ctx.px + ccx, ctx.py + ccy, ctx.pz + ccz, cw)
+            }
+            if ok_cw || ok_ccw {
+                let st = obu_with_prop(facts, me, "facing", obu_dir_prop_name(facing))
+                return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+            }
+        }
+        return .None
+    }
+    if oplp_is_huge_mushroom(bname) {
+        let st = me
+        for d in 0..6i32 {
+            let (dx, dy, dz) = obu_dir_step(d)
+            let same = obu_state_name(facts, l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz)) == bname
+            st = obu_with_prop(facts, st, obu_dir_prop_name(d), if same { "false" } else { "true" })
+        }
+        return .Some(st)
+    }
+    if bname == "minecraft:big_dripleaf" {
+        let below = l.get_block(ctx.px, ctx.py - 1i32, ctx.pz)
+        let bn = obu_state_name(facts, below)
+        let st = if bn == "minecraft:big_dripleaf" || bn == "minecraft:big_dripleaf_stem" {
+            match obu_prop(facts, below, "facing") {
+                .Some(fv) => obu_with_prop(facts, me, "facing", fv),
+                .None => me,
+            }
+        } else {
+            oplp_apply_facing(facts, bname, me, oplp_dir_from_yaw(ctx.yaw.to_f64() + 180.0f64))
+        }
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if oplp_is_candle(bname) && cur_name == bname {
+        let n = obu_prop_int(facts, cur, "candles", 1i32)
+        let next = (n % 4i32) + 1i32
+        return .Some(obu_with_prop(facts, cur, "candles", "$next"))
+    }
+    if bname == "minecraft:leaf_litter" || bname == "minecraft:pink_petals" || bname == "minecraft:wildflowers" {
+        let pkey = if bname == "minecraft:leaf_litter" { "segment_amount" } else { "flower_amount" }
+        if cur_name == bname {
+            let n = obu_prop_int(facts, cur, pkey, 1i32) + 1i32
+            let next = if n > 4i32 { 4i32 } else { n }
+            return .Some(obu_with_prop(facts, cur, pkey, "$next"))
+        }
+        let opp = obu_opposite_idx(oplp_dir_from_yaw(ctx.yaw.to_f64()))
+        return .Some(obu_with_prop(facts, me, "facing", obu_dir_prop_name(opp)))
+    }
+    if bname == "minecraft:cocoa" {
+        let dirs = oplp_ordered_by_nearest(ctx.yaw, ctx.x_rot)
+        for i in 0..dirs.len() {
+            let d = dirs[i]
+            if d < 2i32 { continue }
+            let st = obu_with_prop(facts, me, "facing", obu_dir_prop_name(d))
+            let (dx, dy, dz) = obu_dir_step(d)
+            if obu_tag_has(facts.block_tags, "minecraft:supports_cocoa", obu_state_name(facts, l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz)), 0u32) {
+                return .Some(st)
+            }
+        }
+        return .None
+    }
+    if bname == "minecraft:kelp" {
+        if !oplp_is_water_amount8(facts, cur) { return .None }
+        let an = obu_state_name(facts, l.get_block(ctx.px, ctx.py + 1i32, ctx.pz))
+        if an == "minecraft:kelp" || an == "minecraft:kelp_plant" {
+            return .Some(obu_default_state(facts, "minecraft:kelp_plant"))
+        }
+        let age = l.rng.next_int_bounded(25i32)
+        return .Some(obu_with_prop(facts, me, "age", "$age"))
+    }
+    if bname == "minecraft:twisting_vines" || bname == "minecraft:weeping_vines" {
+        let is_twist = bname == "minecraft:twisting_vines"
+        let body_name = if is_twist { "minecraft:twisting_vines_plant" } else { "minecraft:weeping_vines_plant" }
+        let gdir = if is_twist { 1i32 } else { 0i32 }
+        let (dx, dy, dz) = obu_dir_step(gdir)
+        let an = obu_state_name(facts, l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz))
+        if an == bname || an == body_name {
+            return .Some(obu_default_state(facts, body_name))
+        }
+        let age = l.rng.next_int_bounded(25i32)
+        return .Some(obu_with_prop(facts, me, "age", "$age"))
+    }
+    if bname == "minecraft:cave_vines" || bname == "minecraft:cave_vines_plant" {
+        let bn = obu_state_name(facts, l.get_block(ctx.px, ctx.py - 1i32, ctx.pz))
+        if obu_is_cave_vine(bn) {
+            return .Some(obu_default_state(facts, "minecraft:cave_vines_plant"))
+        }
+        let age = l.rng.next_int_bounded(25i32)
+        return .Some(obu_with_prop(facts, obu_default_state(facts, "minecraft:cave_vines"), "age", "$age"))
+    }
+    if bname == "minecraft:mangrove_propagule" {
+        let st = obu_with_prop(facts, me, "age", "4")
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if bname == "minecraft:potent_sulfur" {
+        let above = l.get_block(ctx.px, ctx.py + 1i32, ctx.pz)
+        if !oplp_is_water_source(facts, above) {
+            return .Some(obu_with_prop(facts, me, "potent_sulfur_state", "dry"))
+        }
+        let below = l.get_block(ctx.px, ctx.py - 1i32, ctx.pz)
+        let bname2 = obu_state_name(facts, below)
+        let bsrc = match obu_fluid_cell(facts, below) { .Some(c) => c.source, .None => true }
+        if obu_tag_has(facts.block_tags, "minecraft:causes_continuous_geyser_eruptions", bname2, 0u32) && bsrc {
+            return .Some(obu_with_prop(facts, me, "potent_sulfur_state", "continuous"))
+        }
+        if obu_tag_has(facts.block_tags, "minecraft:causes_periodic_geyser_eruptions", bname2, 0u32) && bsrc {
+            return .Some(obu_with_prop(facts, me, "potent_sulfur_state", "dormant"))
+        }
+        return .Some(obu_with_prop(facts, me, "potent_sulfur_state", "wet"))
+    }
+    if bname == "minecraft:bell" {
+        let facing = oplp_dir_from_yaw(ctx.yaw.to_f64())
+        let st = obu_with_prop(facts, obu_with_prop(facts, me, "facing", obu_dir_prop_name(facing)), "powered", "false")
+        if ctx.face <= 1i32 {
+            let att = if ctx.face == 0i32 { "ceiling" } else { "floor" }
+            let cand = obu_with_prop(facts, st, "attachment", att)
+            return if oplp_bell_survives(facts, l, cand, ctx.px, ctx.py, ctx.pz) { .Some(cand) } else { .None }
+        }
+        let a = if ctx.face >= 4i32 { 4i32 } else { 2i32 }
+        let b = if ctx.face >= 4i32 { 5i32 } else { 3i32 }
+        let (adx, ady, adz) = obu_dir_step(a)
+        let (bdx, bdy, bdz) = obu_dir_step(b)
+        let sa = obu_sturdy_at(facts, l, l.get_block(ctx.px + adx, ctx.py + ady, ctx.pz + adz), ctx.px + adx, ctx.py + ady, ctx.pz + adz, obu_opposite_idx(a))
+        let sb = obu_sturdy_at(facts, l, l.get_block(ctx.px + bdx, ctx.py + bdy, ctx.pz + bdz), ctx.px + bdx, ctx.py + bdy, ctx.pz + bdz, obu_opposite_idx(b))
+        if sa && sb { return .Some(obu_with_prop(facts, st, "attachment", "double_wall")) }
+        if sa || sb {
+            let wall = if sa { a } else { b }
+            return .Some(obu_with_prop(facts, obu_with_prop(facts, st, "attachment", "single_wall"), "facing", obu_dir_prop_name(wall)))
+        }
+        let ceil = obu_with_prop(facts, st, "attachment", "ceiling")
+        if oplp_bell_survives(facts, l, ceil, ctx.px, ctx.py, ctx.pz) { return .Some(ceil) }
+        let flr = obu_with_prop(facts, st, "attachment", "floor")
+        if oplp_bell_survives(facts, l, flr, ctx.px, ctx.py, ctx.pz) { return .Some(flr) }
+        return .None
+    }
+    if bname == "minecraft:chorus_plant" {
+        return .Some(obu_chorus_plant_connections(facts, l, ctx.px, ctx.py, ctx.pz))
+    }
+    if bname == "minecraft:pale_moss_carpet" {
+        let st = me
+        for d in 2..6i32 {
+            let (dx, dy, dz) = obu_dir_step(d)
+            let side = if obu_sturdy_at(facts, l, l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz), ctx.px + dx, ctx.py + dy, ctx.pz + dz, obu_opposite_idx(d)) { "low" } else { "none" }
+            st = obu_with_prop(facts, st, obu_dir_prop_name(d), side)
+        }
+        return .Some(st)
+    }
+    if bname == "minecraft:shelf_mushroom" {
+        let dirs = oplp_ordered_by_nearest(ctx.yaw, ctx.x_rot)
+        for i in 0..dirs.len() {
+            let d = dirs[i]
+            if d < 2i32 { continue }
+            let facing = obu_opposite_idx(d)
+            let (dx, dy, dz) = obu_dir_step(d)
+            if obu_sturdy_at(facts, l, l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz), ctx.px + dx, ctx.py + dy, ctx.pz + dz, facing) {
+                return .Some(obu_with_prop(facts, me, "facing", obu_dir_prop_name(facing)))
+            }
+        }
+        return .None
+    }
+    if bname == "minecraft:turtle_egg" {
+        if cur_name == "minecraft:turtle_egg" {
+            let eggs = obu_prop_int(facts, cur, "eggs", 1i32)
+            let next = if eggs < 3i32 { eggs + 1i32 } else { 4i32 }
+            return .Some(obu_with_prop(facts, cur, "eggs", "$next"))
+        }
+        return .Some(me)
+    }
+    if bname == "minecraft:redstone_lamp" {
+        let lit = obu_has_neighbor_signal(facts, l, ctx.px, ctx.py, ctx.pz)
+        return .Some(obu_with_prop(facts, me, "lit", if lit { "true" } else { "false" }))
+    }
+    if bname == "minecraft:vine" {
+        let clicked_vine = cur_name == "minecraft:vine"
+        let res = if clicked_vine { cur } else { me }
+        let dirs = oplp_nearest_looking_dirs(ctx.yaw, ctx.x_rot, ctx.replacing, ctx.face)
+        for i in 0..dirs.len() {
+            let d = dirs[i]
+            if d == 0i32 { continue }
+            let dn = obu_dir_prop_name(d)
+            if clicked_vine && obu_prop_bool(facts, cur, dn, false) { continue }
+            let (dx, dy, dz) = obu_dir_step(d)
+            let ok = obu_vine_attaches(facts, l, ctx.px + dx, ctx.py + dy, ctx.pz + dz, d)
+            if !ok && d >= 2i32 {
+                let above = l.get_block(ctx.px, ctx.py + 1i32, ctx.pz)
+                if obu_state_name(facts, above) == "minecraft:vine" && obu_prop_bool(facts, above, dn, false) {
+                    ok = true
+                }
+            }
+            if ok {
+                return .Some(obu_with_prop(facts, res, dn, "true"))
+            }
+        }
+        return if clicked_vine { .Some(res) } else { .None }
+    }
+    if oplp_is_multiface(bname) {
+        let same = cur_name == bname
+        let dirs = oplp_nearest_looking_dirs(ctx.yaw, ctx.x_rot, ctx.replacing, ctx.face)
+        for i in 0..dirs.len() {
+            let d = dirs[i]
+            if !oplp_multiface_can_attach(facts, l, ctx.px, ctx.py, ctx.pz, d) { continue }
+            let dn = obu_dir_prop_name(d)
+            if same && obu_prop_bool(facts, cur, dn, false) { continue }
+            let base = if same { cur } else { oplp_waterlog(facts, l, me, ctx.px, ctx.py, ctx.pz) }
+            return .Some(obu_with_prop(facts, base, dn, "true"))
+        }
+        return .None
+    }
+    if bname == "minecraft:tripwire_hook" {
+        let dirs = oplp_nearest_looking_dirs(ctx.yaw, ctx.x_rot, ctx.replacing, ctx.face)
+        for i in 0..dirs.len() {
+            let d = dirs[i]
+            if d < 2i32 { continue }
+            let facing = obu_opposite_idx(d)
+            let (dx, dy, dz) = obu_dir_step(d)
+            if obu_sturdy_at(facts, l, l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz), ctx.px + dx, ctx.py + dy, ctx.pz + dz, facing) {
+                return .Some(obu_with_prop(facts, me, "facing", obu_dir_prop_name(facing)))
+            }
+        }
+        return .None
+    }
+    if bname == "minecraft:tripwire" {
+        let st = me
+        for d in 2..6i32 {
+            let (dx, dy, dz) = obu_dir_step(d)
+            let nb = l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz)
+            let conn = obu_tw_should_connect(facts, nb, d)
+            st = obu_with_prop(facts, st, obu_dir_prop_name(d), if conn { "true" } else { "false" })
+        }
+        return .Some(st)
+    }
+    if bname == "minecraft:crafter" {
+        let dirs = oplp_ordered_by_nearest(ctx.yaw, ctx.x_rot)
+        let front = obu_opposite_idx(dirs[0])
+        let horiz = oplp_dir_from_yaw(ctx.yaw.to_f64())
+        let top = if front == 0i32 { obu_opposite_idx(horiz) } else if front == 1i32 { horiz } else { 1i32 }
+        let st = obu_with_prop(facts, me, "orientation", "${obu_dir_prop_name(front)}_${obu_dir_prop_name(top)}")
+        let trig = obu_has_neighbor_signal(facts, l, ctx.hx, ctx.hy, ctx.hz)
+        return .Some(obu_with_prop(facts, st, "triggered", if trig { "true" } else { "false" }))
+    }
+    if oplp_is_coral_wall_fan(bname) {
+        let dirs = oplp_nearest_looking_dirs(ctx.yaw, ctx.x_rot, ctx.replacing, ctx.face)
+        for i in 0..dirs.len() {
+            let d = dirs[i]
+            if d < 2i32 { continue }
+            let facing = obu_opposite_idx(d)
+            let (dx, dy, dz) = obu_dir_step(d)
+            if obu_sturdy_at(facts, l, l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz), ctx.px + dx, ctx.py + dy, ctx.pz + dz, facing) {
+                let st = obu_with_prop(facts, me, "facing", obu_dir_prop_name(facing))
+                return .Some(oplp_waterlog_amount8(facts, l, st, ctx.px, ctx.py, ctx.pz))
+            }
+        }
+        return .None
+    }
+    if oplp_is_shulker_box(bname) {
+        return .Some(obu_with_prop(facts, me, "facing", obu_dir_prop_name(ctx.face)))
+    }
+    if bname == "minecraft:campfire" || bname == "minecraft:soul_campfire" {
+        let below = l.get_block(ctx.px, ctx.py - 1i32, ctx.pz)
+        let st = oplp_apply_facing(facts, bname, me, oplp_dir_from_yaw(ctx.yaw.to_f64()))
+        st = obu_with_prop(facts, st, "signal_fire", if obu_state_name(facts, below) == "minecraft:hay_block" { "true" } else { "false" })
+        st = oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz)
+        let lit = !obu_prop_bool(facts, st, "waterlogged", false)
+        return .Some(obu_with_prop(facts, st, "lit", if lit { "true" } else { "false" }))
+    }
+
+    // Kind-based dispatch matching blocks/mod.rs classify + state_for_placement_dyn.
+    if bname == "minecraft:water" || bname == "minecraft:lava" || bname == "minecraft:fire"
+        || bname == "minecraft:soul_fire" || bname == "minecraft:nether_portal" {
+        return .None
+    }
+    if oplp_is_facing_cw(bname) {
+        let st = oplp_apply_facing(facts, bname, me, obu_clockwise(oplp_dir_from_yaw(ctx.yaw.to_f64())))
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if bname.ends_with("_concrete_powder") {
+        let st = if oplp_is_water_any(facts, cur) || obu_concrete_powder_touches_liquid(facts, l, ctx.px, ctx.py, ctx.pz) {
+            obu_concrete_of(facts, bname)
+        } else {
+            me
+        }
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if oplp_is_speleothem(facts, bname) {
+        let def_tip = if ctx.x_rot > 0.0f32 { 1i32 } else { 0i32 }
+        let tip = if obu_speleothem_valid_place(facts, l, ctx.px, ctx.py, ctx.pz, bname.clone(), def_tip) {
+            def_tip
+        } else if obu_speleothem_valid_place(facts, l, ctx.px, ctx.py, ctx.pz, bname.clone(), obu_opposite_idx(def_tip)) {
+            obu_opposite_idx(def_tip)
+        } else {
+            return .None
+        }
+        let th = oplp_speleothem_thickness(facts, l, ctx.px, ctx.py, ctx.pz, bname, tip, !ctx.secondary)
+        let st = obu_with_prop(facts, me, "vertical_direction", obu_dir_prop_name(tip))
+        st = obu_with_prop(facts, st, "thickness", th)
+        if bname == "minecraft:icicle" {
+            let (bdx, bdy, bdz) = obu_dir_step(obu_opposite_idx(tip))
+            let behind = l.get_block(ctx.px + bdx, ctx.py + bdy, ctx.pz + bdz)
+            let want_vd = obu_dir_prop_name(tip)
+            let same_behind = obu_state_name(facts, behind) == bname
+                && obu_prop_eq(facts, behind, "vertical_direction", want_vd)
+            st = oplp_set_prop(facts, st, "attached", if same_behind { "false" } else { "true" })
+        } else {
+            st = oplp_set_prop(facts, st, "attached", "false")
+        }
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if bname == "minecraft:redstone_wire" {
+        let cross = me
+        for d in 2..6i32 {
+            cross = obu_with_prop(facts, cross, obu_dir_prop_name(d), "side")
+        }
+        return .Some(obu_wire_connection_state(facts, l, cross, ctx.px, ctx.py, ctx.pz))
+    }
+    if bname == "minecraft:snow" {
+        if obu_state_name(facts, l.get_block(ctx.hx, ctx.hy, ctx.hz)) == "minecraft:snow" {
+            let cs = l.get_block(ctx.hx, ctx.hy, ctx.hz)
+            let layers = obu_prop_int(facts, cs, "layers", 1i32)
+            if layers < 8i32 && (ctx.replacing || ctx.face == 1i32) {
+                let n = layers + 1i32
+                let next = if n > 8i32 { 8i32 } else { n }
+                return .Some(oplp_waterlog(facts, l, obu_with_prop(facts, cs, "layers", "$next"), ctx.px, ctx.py, ctx.pz))
+            }
+        }
+        return .Some(oplp_waterlog(facts, l, obu_with_prop(facts, me, "layers", "1"), ctx.px, ctx.py, ctx.pz))
+    }
+    if bname == "minecraft:scaffolding" {
+        let d = oplp_scaffold_distance(facts, l, ctx.px, ctx.py, ctx.pz)
+        let bottom = d > 0i32 && obu_state_name(facts, l.get_block(ctx.px, ctx.py - 1i32, ctx.pz)) != "minecraft:scaffolding"
+        let st = obu_with_prop(facts, me, "distance", "$d")
+        st = oplp_set_prop(facts, st, "bottom", if bottom { "true" } else { "false" })
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if oplp_is_lantern(bname) {
+        let dirs = oplp_nearest_looking_dirs(ctx.yaw, ctx.x_rot, ctx.replacing, ctx.face)
+        for i in 0..dirs.len() {
+            let d = dirs[i]
+            if d <= 1i32 {
+                let hanging = d == 1i32
+                let sy = if hanging { ctx.py + 1i32 } else { ctx.py - 1i32 }
+                let face_to = if hanging { 0i32 } else { 1i32 }
+                if oplp_can_support_center(facts, l, ctx.px, sy, ctx.pz, face_to) {
+                    let st = obu_with_prop(facts, me, "hanging", if hanging { "true" } else { "false" })
+                    return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+                }
+            }
+        }
+        return .None
+    }
+    if bname.ends_with("_lightning_rod") || bname == "minecraft:lightning_rod" {
+        let opp = obu_opposite_idx(ctx.face)
+        let (dx, dy, dz) = obu_dir_step(opp)
+        let behind = l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz)
+        let f = if obu_state_name(facts, behind) == bname && obu_facing_idx(facts, behind) == ctx.face { opp } else { ctx.face }
+        let st = oplp_set_prop(facts, me, "facing", obu_dir_prop_name(f))
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if bname == "minecraft:end_rod" || oplp_is_cluster(bname) {
+        let st = oplp_set_prop(facts, me, "facing", obu_dir_prop_name(ctx.face))
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if obu_tag_has(facts.block_tags, "minecraft:stairs", bname, 0u32) {
+        let facing = oplp_dir_from_yaw(ctx.yaw.to_f64())
+        let half = if ctx.face != 0i32 && (ctx.face == 1i32 || !(click_y - ctx.py.to_f64() > 0.5f64)) { "bottom" } else { "top" }
+        let st = obu_with_prop(facts, obu_with_prop(facts, me, "facing", obu_dir_prop_name(facing)), "half", half)
+        st = obu_update_stairs_state(facts, l, st, ctx.px, ctx.py, ctx.pz)
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if obu_tag_has(facts.block_tags, "minecraft:walls", bname, 0u32) {
+        let bools: Vec<bool> = Vec.with_capacity(4u64)
+        for i in 0..4i32 {
+            let d = 2i32 + i
+            let (dx, dy, dz) = obu_dir_step(d)
+            let nb = l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz)
+            let solid = obu_sturdy_at(facts, l, nb, ctx.px + dx, ctx.py + dy, ctx.pz + dz, obu_opposite_idx(d))
+            bools.push(obu_wall_connects(facts, nb, solid, d))
+        }
+        let top = l.get_block(ctx.px, ctx.py + 1i32, ctx.pz)
+        let above = obu_wall_above_xz(facts, top)
+        let st = obu_wall_recompute(facts, me, bools, above, top)
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if obu_tag_has(facts.block_tags, "minecraft:fence_gates", bname, 0u32) {
+        let facing = oplp_dir_from_yaw(ctx.yaw.to_f64())
+        let st = obu_with_prop(facts, me, "facing", obu_dir_prop_name(facing))
+        if oplp_has_prop(facts, st, "in_wall") {
+            let (ldx, _, ldz) = obu_dir_step(obu_counter_clockwise(facing))
+            let (rdx, _, rdz) = obu_dir_step(obu_clockwise(facing))
+            let wl = obu_tag_has(facts.block_tags, "minecraft:walls", obu_state_name(facts, l.get_block(ctx.px + ldx, ctx.py, ctx.pz + ldz)), 0u32)
+            let wr = obu_tag_has(facts.block_tags, "minecraft:walls", obu_state_name(facts, l.get_block(ctx.px + rdx, ctx.py, ctx.pz + rdz)), 0u32)
+            st = obu_with_prop(facts, st, "in_wall", if wl || wr { "true" } else { "false" })
+        }
+        let pw = if obu_has_neighbor_signal(facts, l, ctx.px, ctx.py, ctx.pz) { "true" } else { "false" }
+        st = oplp_set_prop(facts, oplp_set_prop(facts, st, "open", pw.clone()), "powered", pw)
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if obu_tag_has(facts.block_tags, "minecraft:fences", bname, 0u32) || oplp_is_bars_keys(facts, bname) {
+        let st = obu_update_fence_like(facts, l, me, ctx.px, ctx.py, ctx.pz)
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if obu_tag_has(facts.block_tags, "minecraft:doors", bname, 0u32) {
+        let above = l.get_block(ctx.px, ctx.py + 1i32, ctx.pz)
+        if !obu_is_air(facts, above) && !obu_replaceable(facts, above) { return .None }
+        let facing = oplp_dir_from_yaw(ctx.yaw.to_f64())
+        let hinge = oplp_door_hinge(facts, l, ctx.px, ctx.py, ctx.pz, facing, click_x, click_z)
+        let pw = obu_has_neighbor_signal(facts, l, ctx.px, ctx.py, ctx.pz) || obu_has_neighbor_signal(facts, l, ctx.px, ctx.py + 1i32, ctx.pz)
+        let pws = if pw { "true" } else { "false" }
+        let st = obu_with_prop(facts, me, "facing", obu_dir_prop_name(facing))
+        st = obu_with_prop(facts, st, "hinge", hinge)
+        st = obu_with_prop(facts, st, "half", "lower")
+        st = oplp_set_prop(facts, oplp_set_prop(facts, st, "open", pws.clone()), "powered", pws)
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if obu_tag_has(facts.block_tags, "minecraft:trapdoors", bname, 0u32) {
+        let st = if !ctx.replacing && ctx.face >= 2i32 {
+            let half = if click_y - ctx.py.to_f64() > 0.5f64 { "top" } else { "bottom" }
+            obu_with_prop(facts, obu_with_prop(facts, me, "facing", obu_dir_prop_name(ctx.face)), "half", half)
+        } else {
+            let horiz = oplp_dir_from_yaw(ctx.yaw.to_f64() + 180.0f64)
+            let half = if ctx.face == 1i32 { "bottom" } else { "top" }
+            obu_with_prop(facts, obu_with_prop(facts, me, "facing", obu_dir_prop_name(horiz)), "half", half)
+        }
+        let pw = if obu_has_neighbor_signal(facts, l, ctx.px, ctx.py, ctx.pz) { "true" } else { "false" }
+        st = oplp_set_prop(facts, oplp_set_prop(facts, st, "open", pw.clone()), "powered", pw)
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if obu_tag_has(facts.block_tags, "minecraft:buttons", bname, 0u32) || bname == "minecraft:lever"
+        || bname == "minecraft:grindstone" || (oplp_has_prop(facts, me, "face") && oplp_has_prop(facts, me, "facing")) {
+        let horiz = oplp_dir_from_yaw(ctx.yaw.to_f64())
+        let dirs = oplp_nearest_looking_dirs(ctx.yaw, ctx.x_rot, ctx.replacing, ctx.face)
+        for i in 0..dirs.len() {
+            let d = dirs[i]
+            let cand = if d <= 1i32 {
+                let face = if d == 1i32 { "ceiling" } else { "floor" }
+                obu_with_prop(facts, obu_with_prop(facts, me, "face", face), "facing", obu_dir_prop_name(horiz))
+            } else {
+                obu_with_prop(facts, obu_with_prop(facts, me, "face", "wall"), "facing", obu_dir_prop_name(obu_opposite_idx(d)))
+            }
+            if oplp_can_survive_state(facts, l, cand, ctx.px, ctx.py, ctx.pz) {
+                return .Some(oplp_waterlog(facts, l, cand, ctx.px, ctx.py, ctx.pz))
+            }
+        }
+        return .None
+    }
+    if bname == "minecraft:torch" || bname.ends_with("_torch") {
+        if oplp_has_prop(facts, me, "facing") {
+            let dirs = oplp_nearest_looking_dirs(ctx.yaw, ctx.x_rot, ctx.replacing, ctx.face)
+            for i in 0..dirs.len() {
+                let d = dirs[i]
+                if d < 2i32 { continue }
+                let facing = obu_opposite_idx(d)
+                let (dx, dy, dz) = obu_dir_step(d)
+                if obu_sturdy_at(facts, l, l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz), ctx.px + dx, ctx.py + dy, ctx.pz + dz, facing) {
+                    return .Some(oplp_waterlog(facts, l, obu_with_prop(facts, me, "facing", obu_dir_prop_name(facing)), ctx.px, ctx.py, ctx.pz))
+                }
+            }
+            return .None
+        }
+        return .Some(oplp_waterlog(facts, l, me, ctx.px, ctx.py, ctx.pz))
+    }
+    if bname == "minecraft:ladder" {
+        if !ctx.replacing {
+            let opp = obu_opposite_idx(ctx.face)
+            let (dx, dy, dz) = obu_dir_step(opp)
+            let bs = l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz)
+            if obu_state_name(facts, bs) == bname && obu_facing_idx(facts, bs) == ctx.face { return .None }
+        }
+        let dirs = oplp_nearest_looking_dirs(ctx.yaw, ctx.x_rot, ctx.replacing, ctx.face)
+        for i in 0..dirs.len() {
+            let d = dirs[i]
+            if d < 2i32 { continue }
+            let facing = obu_opposite_idx(d)
+            let (dx, dy, dz) = obu_dir_step(d)
+            if obu_sturdy_at(facts, l, l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz), ctx.px + dx, ctx.py + dy, ctx.pz + dz, facing) {
+                let st = obu_with_prop(facts, me, "facing", obu_dir_prop_name(facing))
+                return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+            }
+        }
+        return .None
+    }
+    if obu_tag_has(facts.block_tags, "minecraft:leaves", bname, 0u32) {
+        let st = obu_with_prop(facts, me, "persistent", "true")
+        let dist = 7i32
+        for d in 0..6i32 {
+            let (dx, dy, dz) = obu_dir_step(d)
+            let nd = obu_leaves_dist_of(facts, l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz)) + 1i32
+            if nd < dist { dist = nd }
+            if dist == 1i32 { break }
+        }
+        st = obu_with_prop(facts, st, "distance", "$dist")
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if bname == "minecraft:muddy_mangrove_roots" {
+        return .Some(oplp_waterlog(facts, l, obu_with_prop(facts, me, "axis", oplp_dir_axis(ctx.face)), ctx.px, ctx.py, ctx.pz))
+    }
+    if oplp_is_soil(facts, bname) {
+        let st = me
+        if oplp_has_prop(facts, st, "snowy") {
+            let above_name = obu_state_name(facts, l.get_block(ctx.px, ctx.py + 1i32, ctx.pz))
+            let snowy = obu_tag_has(facts.block_tags, "minecraft:snow", above_name, 0u32)
+            st = obu_with_prop(facts, st, "snowy", if snowy { "true" } else { "false" })
+        }
+        if (bname == "minecraft:farmland" || bname == "minecraft:dirt_path") && !oplp_soil_survives(facts, l, bname, ctx.px, ctx.py, ctx.pz) {
+            return .Some(obu_default_state(facts, "minecraft:dirt"))
+        }
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if (bname == "minecraft:rail" || bname.ends_with("_rail")) && oplp_has_prop(facts, me, "shape") {
+        let h = oplp_dir_from_yaw(ctx.yaw.to_f64())
+        let shape = if h == 4i32 || h == 5i32 { "east_west" } else { "north_south" }
+        return .Some(oplp_waterlog(facts, l, obu_with_prop(facts, me, "shape", shape), ctx.px, ctx.py, ctx.pz))
+    }
+    if bname == "minecraft:bamboo" {
+        if oplp_has_fluid(facts, cur) { return .None }
+        let below = l.get_block(ctx.px, ctx.py - 1i32, ctx.pz)
+        let bn = obu_state_name(facts, below)
+        if !obu_tag_has(facts.block_tags, "minecraft:supports_bamboo", bn, 0u32) { return .None }
+        if bn == "minecraft:bamboo_sapling" {
+            return .Some(obu_with_prop(facts, me, "age", "0"))
+        }
+        if bn == "minecraft:bamboo" {
+            let age = if obu_prop_eq(facts, below, "age", "1") { "1" } else { "0" }
+            return .Some(obu_with_prop(facts, me, "age", age))
+        }
+        let above = l.get_block(ctx.px, ctx.py + 1i32, ctx.pz)
+        if obu_state_name(facts, above) == "minecraft:bamboo" {
+            let age = match obu_prop(facts, above, "age") { .Some(v) => v, .None => "0" }
+            return .Some(obu_with_prop(facts, me, "age", age))
+        }
+        return .Some(obu_default_state(facts, "minecraft:bamboo_sapling"))
+    }
+    if bname == "minecraft:sea_pickle" && cur_name == bname {
+        let n = obu_prop_int(facts, cur, "pickles", 1i32) + 1i32
+        let next = if n > 4i32 { 4i32 } else { n }
+        return .Some(oplp_waterlog(facts, l, obu_with_prop(facts, cur, "pickles", "$next"), ctx.px, ctx.py, ctx.pz))
+    }
+    if oplp_has_prop(facts, me, "rotation") {
+        let st = if (bname.ends_with("_sign") || bname.ends_with("_banner")) && !bname.contains("wall") {
+            obu_with_prop(facts, me, "rotation", "${oplp_rotation_segment(ctx.yaw + 180.0f32)}")
+        } else {
+            obu_with_prop(facts, me, "rotation", "${oplp_rot16(ctx.yaw.to_f64())}")
+        }
+        if bname.ends_with("_head") || bname.ends_with("_skull") {
+            let pw = obu_has_neighbor_signal(facts, l, ctx.px, ctx.py, ctx.pz)
+            st = oplp_set_prop(facts, st, "powered", if pw { "true" } else { "false" })
+        }
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if oplp_has_prop(facts, me, "axis") && !oplp_has_prop(facts, me, "facing") {
+        return .Some(oplp_waterlog(facts, l, obu_with_prop(facts, me, "axis", oplp_dir_axis(ctx.face)), ctx.px, ctx.py, ctx.pz))
+    }
+    if oplp_has_prop(facts, me, "facing") {
+        let st = me
+        if oplp_is_facing_player(bname) {
+            st = oplp_apply_facing(facts, bname, me, oplp_dir_from_yaw(ctx.yaw.to_f64()))
+        } else if oplp_is_facing_nearest(bname) {
+            if bname == "minecraft:observer" {
+                st = oplp_apply_facing(facts, bname, me, oplp_ordered_by_nearest(ctx.yaw, ctx.x_rot)[0])
+            } else if bname == "minecraft:hopper" {
+                let f = if ctx.face >= 2i32 { obu_opposite_idx(ctx.face) } else { 0i32 }
+                st = oplp_apply_facing(facts, bname, me, f)
+            } else {
+                st = oplp_apply_facing(facts, bname, me, obu_opposite_idx(oplp_ordered_by_nearest(ctx.yaw, ctx.x_rot)[0]))
+            }
+        } else if oplp_block_facing_has_vertical(facts, bname) {
+            st = oplp_apply_facing(facts, bname, me, obu_opposite_idx(oplp_ordered_by_nearest(ctx.yaw, ctx.x_rot)[0]))
+        } else {
+            st = oplp_apply_facing(facts, bname, me, oplp_dir_from_yaw(ctx.yaw.to_f64() + 180.0f64))
+            if oplp_is_chest_family(bname) {
+                st = oplp_chest_place(facts, l, bname.clone(), st, ctx.px, ctx.py, ctx.pz, ctx.face, ctx.secondary)
+            }
+        }
+        return .Some(oplp_waterlog(facts, l, st, ctx.px, ctx.py, ctx.pz))
+    }
+    if oplp_is_coral_plant_type(bname) {
+        return .Some(oplp_waterlog_amount8(facts, l, me, ctx.px, ctx.py, ctx.pz))
+    }
+    .Some(oplp_waterlog(facts, l, me, ctx.px, ctx.py, ctx.pz))
+}
+
+pub fn oplp_get_placement_state(mut l: ObuLevel, facts: ObuFacts, ctx: view OplpCtx) -> Option<u32> {
+    let item_name = ctx.item_name.clone()
+    let has_wall = oplp_wall_variant(facts, item_name) is .Some(_)
+    let st_opt: Option<u32> = if has_wall {
+        let .Some(standing) = oplp_block_for_item(facts, item_name) else { return .None }
+        let .Some(wall) = oplp_wall_variant(facts, item_name) else { return .None }
+        let attachment = if item_name.ends_with("_hanging_sign") { 1i32 } else { 0i32 }
+        let skip = obu_opposite_idx(attachment)
+        let wall_ctx = OplpCtx {
+            px: ctx.px, py: ctx.py, pz: ctx.pz, hx: ctx.hx, hy: ctx.hy, hz: ctx.hz,
+            replacing: ctx.replacing, face: ctx.face, cur_x: ctx.cur_x, cur_y: ctx.cur_y, cur_z: ctx.cur_z,
+            yaw: ctx.yaw, x_rot: ctx.x_rot, secondary: ctx.secondary,
+            block_name: wall, item_name: item_name.clone(),
+        }
+        let wall_state = oplp_state_for_placement(mut l, facts, wall_ctx)
+        let dirs = oplp_nearest_looking_dirs(ctx.yaw, ctx.x_rot, ctx.replacing, ctx.face)
+        let picked: Option<u32> = .None
+        for i in 0..dirs.len() {
+            let d = dirs[i]
+            if d == skip { continue }
+            let cand: Option<u32> = if d == attachment {
+                let stand_ctx = OplpCtx {
+                    px: ctx.px, py: ctx.py, pz: ctx.pz, hx: ctx.hx, hy: ctx.hy, hz: ctx.hz,
+                    replacing: ctx.replacing, face: ctx.face, cur_x: ctx.cur_x, cur_y: ctx.cur_y, cur_z: ctx.cur_z,
+                    yaw: ctx.yaw, x_rot: ctx.x_rot, secondary: ctx.secondary,
+                    block_name: standing.clone(), item_name: item_name.clone(),
+                }
+                oplp_state_for_placement(mut l, facts, stand_ctx)
+            } else {
+                wall_state
+            }
+            match cand {
+                .Some(st) => {
+                    if oplp_can_survive_state(facts, l, st, ctx.px, ctx.py, ctx.pz) {
+                        picked = .Some(st)
+                        break
+                    }
+                },
+                .None => {},
+            }
+        }
+        picked
+    } else {
+        oplp_state_for_placement(mut l, facts, ctx)
+    }
+    let .Some(st) = st_opt else { return .None }
+    let bname = ctx.block_name.clone()
+    if bname.ends_with("_bed") {
+        let f = obu_facing_idx(facts, st)
+        if f < 2i32 { return .None }
+        let (dx, dy, dz) = obu_dir_step(f)
+        if !oplp_can_be_replaced(facts, l.get_block(ctx.px + dx, ctx.py + dy, ctx.pz + dz), item_name, false, f, 0.5f64, false) {
+            return .None
+        }
+    }
+    if oplp_is_double_high(facts, bname) {
+        if !oplp_can_be_replaced(facts, l.get_block(ctx.px, ctx.py + 1i32, ctx.pz), item_name, false, 1i32, 0.0f64, false) {
+            return .None
+        }
+    }
+    if !has_wall && !oplp_can_survive_state(facts, l, st, ctx.px, ctx.py, ctx.pz) {
+        return .None
+    }
+    .Some(st)
+}
+
+pub fn oplp_plan_item_placement(mut l: ObuLevel, facts: ObuFacts, click: view OplpClick) -> Option<OplpPlan> {
+    if oplp_is_game_master(click.block_name) && !click.can_gm { return .None }
+    let clicked = l.get_block(click.hx, click.hy, click.hz)
+    let replacing = oplp_can_be_replaced(facts, clicked, click.item_name, true, click.face, click.cur_y, click.sneak)
+    let px = click.hx
+    let py = click.hy
+    let pz = click.hz
+    if !replacing {
+        let (dx, dy, dz) = obu_dir_step(click.face)
+        px = click.hx + dx
+        py = click.hy + dy
+        pz = click.hz + dz
+        if !oplp_can_be_replaced(facts, l.get_block(px, py, pz), click.item_name, false, click.face, click.cur_y, click.sneak) {
+            return .None
+        }
+    }
+    if click.block_name == "minecraft:scaffolding" {
+        let rep = l.get_block(px, py, pz)
+        if obu_state_name(facts, rep) != "minecraft:scaffolding" {
+            if oplp_scaffold_distance(facts, l, px, py, pz) == 7i32 { return .None }
+        } else {
+            let dir = if click.sneak {
+                if click.inside { obu_opposite_idx(click.face) } else { click.face }
+            } else if click.face == 1i32 {
+                oplp_dir_from_yaw(click.yaw.to_f64())
+            } else {
+                1i32
+            }
+            let (dx, dy, dz) = obu_dir_step(dir)
+            let cx = px + dx
+            let cy = py + dy
+            let cz = pz + dz
+            let horiz = 0i32
+            let found = false
+            while horiz < 7i32 {
+                let st = l.get_block(cx, cy, cz)
+                if obu_state_name(facts, st) != "minecraft:scaffolding" {
+                    if oplp_can_be_replaced(facts, st, click.item_name, false, dir, 0.5f64, false) {
+                        px = cx
+                        py = cy
+                        pz = cz
+                        replacing = true
+                        found = true
+                    }
+                    break
+                }
+                cx += dx
+                cy += dy
+                cz += dz
+                if oplp_dir_axis(dir) != "y" { horiz += 1i32 }
+            }
+            if !found { return .None }
+        }
+    }
+    let ctx = OplpCtx {
+        px, py, pz, hx: click.hx, hy: click.hy, hz: click.hz,
+        replacing, face: click.face, cur_x: click.cur_x, cur_y: click.cur_y, cur_z: click.cur_z,
+        yaw: click.yaw, x_rot: click.x_rot, secondary: click.sneak,
+        block_name: click.block_name.clone(), item_name: click.item_name.clone(),
+    }
+    match oplp_get_placement_state(mut l, facts, ctx) {
+        .Some(state) => .Some(OplpPlan { px, py, pz, state, replacing }),
+        .None => .None,
+    }
+}
+
+pub fn oplp_placement_fits(facts: ObuFacts, state: u32, x: i32, y: i32, z: i32, px: f64, py: f64, pz: f64, sneak: bool) -> bool {
+    let boxes = obu_shape_boxes(facts, state)
+    if boxes.len() == 0u64 { return true }
+    let height = if sneak { 1.5f64 } else { 1.8f64 }
+    let ex0 = px - 0.3f64
+    let ey0 = py
+    let ez0 = pz - 0.3f64
+    let ex1 = px + 0.3f64
+    let ey1 = py + height
+    let ez1 = pz + 0.3f64
+    let bx = x.to_f64()
+    let by = y.to_f64()
+    let bz = z.to_f64()
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        if oplp_box_intersects(
+            bx + b.min_x, by + b.min_y, bz + b.min_z,
+            bx + b.max_x, by + b.max_y, bz + b.max_z,
+            ex0, ey0, ez0, ex1, ey1, ez1,
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn oplp_is_live_coral_plant_type(name: str) -> bool {
+    name.starts_with("minecraft:")
+        && (name.ends_with("_coral") || name.ends_with("_coral_fan"))
+        && !name.starts_with("minecraft:dead_")
+}
+
+priv fn oplp_is_live_coral_wall_fan(name: str) -> bool {
+    name.starts_with("minecraft:")
+        && name.ends_with("_coral_wall_fan")
+        && !name.starts_with("minecraft:dead_")
+}
+
+priv fn oplp_waterlog_amount8(facts: ObuFacts, l: ObuLevel, state: u32, x: i32, y: i32, z: i32) -> u32 {
+    if oplp_has_prop(facts, state, "waterlogged") {
+        let w = if oplp_is_water_amount8(facts, l.get_block(x, y, z)) { "true" } else { "false" }
+        obu_with_prop(facts, state, "waterlogged", w)
+    } else {
+        state
+    }
+}
+
+priv fn oplp_shelf_is_connectable(facts: ObuFacts, state: u32) -> bool {
+    obu_is_shelf_name(facts, obu_state_name(facts, state))
+        && obu_prop_bool(facts, state, "powered", false)
+}
+
+priv fn oplp_shelf_facing(facts: ObuFacts, state: u32) -> i32 {
+    let f = obu_facing_idx(facts, state)
+    if f < 0i32 { 2i32 } else { f }
+}
+
+priv fn oplp_shelf_part(facts: ObuFacts, state: u32) -> str {
+    match obu_prop(facts, state, "side_chain") {
+        .Some(v) => v,
+        .None => "unconnected",
+    }
+}
+
+priv fn oplp_shelf_when_conn_right(part: str) -> str {
+    if part == "unconnected" || part == "left" { "left" } else { "center" }
+}
+
+priv fn oplp_shelf_when_conn_left(part: str) -> str {
+    if part == "unconnected" || part == "right" { "right" } else { "center" }
+}
+
+priv fn oplp_shelf_when_disconn_right(part: str) -> str {
+    if part == "unconnected" || part == "left" { "unconnected" } else { "right" }
+}
+
+priv fn oplp_shelf_when_disconn_left(part: str) -> str {
+    if part == "unconnected" || part == "right" { "unconnected" } else { "left" }
+}
+
+priv fn oplp_shelf_collect_towards(
+    facts: ObuFacts,
+    l: ObuLevel,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    facing: i32,
+    is_left: bool,
+    end_part: str,
+) -> i32 {
+    let d = if is_left { obu_clockwise(facing) } else { obu_counter_clockwise(facing) }
+    let (dx, dy, dz) = obu_dir_step(d)
+    let count = 0i32
+    for steps in 1..3i32 {
+        let st = l.get_block(cx + dx * steps, cy + dy * steps, cz + dz * steps)
+        if !oplp_shelf_is_connectable(facts, st) || oplp_shelf_facing(facts, st) != facing {
+            break
+        }
+        let part = oplp_shelf_part(facts, st)
+        if part == "center" || part == end_part {
+            count += 1i32
+        }
+        if part != "center" {
+            break
+        }
+    }
+    count
+}
+
+priv fn oplp_shelf_chain_len(facts: ObuFacts, l: ObuLevel, x: i32, y: i32, z: i32) -> i32 {
+    let st = l.get_block(x, y, z)
+    if !oplp_shelf_is_connectable(facts, st) { return 0i32 }
+    let facing = oplp_shelf_facing(facts, st)
+    1i32
+        + oplp_shelf_collect_towards(facts, l, x, y, z, facing, true, "left")
+        + oplp_shelf_collect_towards(facts, l, x, y, z, facing, false, "right")
+}
+
+priv fn oplp_shelf_set_part(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    new_part: str,
+    depth: u32,
+) {
+    let state = l.get_block(x, y, z)
+    if oplp_shelf_part(facts, state) == new_part { return }
+    let next = obu_with_prop(facts, state, "side_chain", new_part)
+    let _ = oplp_set_block_depth(mut l, facts, x, y, z, next, 3u32, depth + 1u32)
+}
+
+priv fn oplp_shelf_powering_down(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    depth: u32,
+) {
+    let facing = oplp_shelf_facing(facts, state)
+    let (ldx, ldy, ldz) = obu_dir_step(obu_clockwise(facing))
+    let lx = x + ldx
+    let ly = y + ldy
+    let lz = z + ldz
+    let lstate = l.get_block(lx, ly, lz)
+    if oplp_shelf_is_connectable(facts, lstate) && oplp_shelf_facing(facts, lstate) == facing {
+        let lp = oplp_shelf_part(facts, lstate)
+        oplp_shelf_set_part(mut l, facts, lx, ly, lz, oplp_shelf_when_disconn_right(lp), depth)
+    }
+    let (rdx, rdy, rdz) = obu_dir_step(obu_counter_clockwise(facing))
+    let rx = x + rdx
+    let ry = y + rdy
+    let rz = z + rdz
+    let rstate = l.get_block(rx, ry, rz)
+    if oplp_shelf_is_connectable(facts, rstate) && oplp_shelf_facing(facts, rstate) == facing {
+        let rp = oplp_shelf_part(facts, rstate)
+        oplp_shelf_set_part(mut l, facts, rx, ry, rz, oplp_shelf_when_disconn_left(rp), depth)
+    }
+}
+
+priv fn oplp_shelf_powering_up(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    old: u32,
+    depth: u32,
+) {
+    if !oplp_shelf_is_connectable(facts, state) { return }
+    let getting_conn = oplp_shelf_part(facts, state) != "unconnected"
+    let was_conn = oplp_shelf_is_connectable(facts, old) && oplp_shelf_part(facts, old) != "unconnected"
+    if getting_conn || was_conn { return }
+    let facing = oplp_shelf_facing(facts, state)
+    let (ldx, ldy, ldz) = obu_dir_step(obu_clockwise(facing))
+    let lx = x + ldx
+    let ly = y + ldy
+    let lz = z + ldz
+    let lstate = l.get_block(lx, ly, lz)
+    let lok = oplp_shelf_is_connectable(facts, lstate) && oplp_shelf_facing(facts, lstate) == facing
+    let lpart = if lok { oplp_shelf_part(facts, lstate) } else { "unconnected" }
+    let existing_left = if lok { oplp_shelf_chain_len(facts, l, lx, ly, lz) } else { 0i32 }
+    let (rdx, rdy, rdz) = obu_dir_step(obu_counter_clockwise(facing))
+    let rx = x + rdx
+    let ry = y + rdy
+    let rz = z + rdz
+    let rstate = l.get_block(rx, ry, rz)
+    let rok = oplp_shelf_is_connectable(facts, rstate) && oplp_shelf_facing(facts, rstate) == facing
+    let rpart = if rok { oplp_shelf_part(facts, rstate) } else { "unconnected" }
+    let existing_right = if rok { oplp_shelf_chain_len(facts, l, rx, ry, rz) } else { 0i32 }
+    let new_part = "unconnected"
+    let cur_len = 1i32
+    if existing_left > 0i32 && cur_len + existing_left <= 3i32 {
+        new_part = oplp_shelf_when_conn_left(new_part)
+        oplp_shelf_set_part(mut l, facts, lx, ly, lz, oplp_shelf_when_conn_right(lpart), depth)
+        cur_len += existing_left
+    }
+    if existing_right > 0i32 && cur_len + existing_right <= 3i32 {
+        new_part = oplp_shelf_when_conn_right(new_part)
+        oplp_shelf_set_part(mut l, facts, rx, ry, rz, oplp_shelf_when_conn_left(rpart), depth)
+    }
+    oplp_shelf_set_part(mut l, facts, x, y, z, new_part, depth)
+}
+
+priv fn oplp_shelf_on_place(mut l: ObuLevel, facts: ObuFacts, x: i32, y: i32, z: i32, state: u32, old: u32) {
+    if obu_prop_bool(facts, state, "powered", false) {
+        oplp_shelf_powering_up(mut l, facts, x, y, z, state, old, 1u32)
+    } else {
+        oplp_shelf_powering_down(mut l, facts, x, y, z, state, 1u32)
+    }
+}
+
+priv fn oplp_shelf_neighbor_changed(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    depth: u32,
+) {
+    let signal = obu_has_neighbor_signal(facts, l, x, y, z)
+    if obu_prop_bool(facts, state, "powered", false) == signal { return }
+    let next = obu_with_prop(facts, state, "powered", if signal { "true" } else { "false" })
+    if !signal {
+        next = obu_with_prop(facts, next, "side_chain", "unconnected")
+    }
+    let _ = oplp_set_block_depth(mut l, facts, x, y, z, next, 3u32, depth + 1u32)
+    let snd = if signal { "minecraft:block.shelf.activate" } else { "minecraft:block.shelf.deactivate" }
+    l.sound_at(x, y, z, snd)
+    let ev = if signal { "minecraft:block_activate" } else { "minecraft:block_deactivate" }
+    l.game_event(x, y, z, ev)
+}
+
+priv fn oplp_sponge_absorb_node(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    depth: u32,
+) -> bool {
+    if x == sx && y == sy && z == sz { return true }
+    let state = l.get_block(x, y, z)
+    let name = obu_state_name(facts, state)
+    if obu_prop_bool(facts, state, "waterlogged", false) {
+        let dry = obu_with_prop(facts, state, "waterlogged", "false")
+        let _ = oplp_set_block_depth(mut l, facts, x, y, z, dry, 3u32, depth + 1u32)
+        if !oplp_can_survive_state(facts, l, dry, x, y, z) {
+            let _ = oplp_destroy_block(mut l, facts, x, y, z, true, depth + 1u32)
+        }
+        return true
+    }
+    if name == "minecraft:bubble_column" {
+        let _ = oplp_set_block_depth(mut l, facts, x, y, z, 0u32, 11u32, depth + 1u32)
+        return true
+    }
+    if name == "minecraft:water" {
+        let fl = if obu_prop_int(facts, state, "level", 0i32) == 0i32 { 11u32 } else { 3u32 }
+        let _ = oplp_set_block_depth(mut l, facts, x, y, z, 0u32, fl, depth + 1u32)
+        return true
+    }
+    if name == "minecraft:kelp" || name == "minecraft:kelp_plant"
+        || name == "minecraft:seagrass" || name == "minecraft:tall_seagrass" {
+        obu_drop_block_resources(mut l, facts, state, x, y, z)
+        let _ = oplp_set_block_depth(mut l, facts, x, y, z, 0u32, 3u32, depth + 1u32)
+        return true
+    }
+    false
+}
+
+priv fn oplp_sponge_try_absorb(mut l: ObuLevel, facts: ObuFacts, sx: i32, sy: i32, sz: i32, depth: u32) {
+    let visited: Set<i64> = Set.new()
+    let qx: Vec<i32> = Vec.with_capacity(64u64)
+    let qy: Vec<i32> = Vec.with_capacity(64u64)
+    let qz: Vec<i32> = Vec.with_capacity(64u64)
+    let qd: Vec<i32> = Vec.with_capacity(64u64)
+    qx.push(sx)
+    qy.push(sy)
+    qz.push(sz)
+    qd.push(0i32)
+    let head = 0u64
+    let count = 0i32
+    while head < qx.len() {
+        let x = qx[head]
+        let y = qy[head]
+        let z = qz[head]
+        let d = qd[head]
+        head += 1u64
+        let key = xb_math.BlockPos.new(x, y, z).pack_long()
+        if visited.contains(key) { continue }
+        let _ = visited.insert(key)
+        if !oplp_sponge_absorb_node(mut l, facts, sx, sy, sz, x, y, z, depth) { continue }
+        count += 1i32
+        if count >= 65i32 { break }
+        if d < 6i32 {
+            for i in 0..6i32 {
+                let (dx, dy, dz) = obu_dir_step(i)
+                qx.push(x + dx)
+                qy.push(y + dy)
+                qz.push(z + dz)
+                qd.push(d + 1i32)
+            }
+        }
+    }
+    if count > 1i32 {
+        let wet = obu_default_state(facts, "minecraft:wet_sponge")
+        let _ = oplp_set_block_depth(mut l, facts, sx, sy, sz, wet, 2u32, depth + 1u32)
+        l.sound_at(sx, sy, sz, "minecraft:block.sponge.absorb")
+    }
+}
+
+priv fn oplp_wet_sponge_on_place(mut l: ObuLevel, facts: ObuFacts, x: i32, y: i32, z: i32) {
+    if l.dimension != "minecraft:the_nether" { return }
+    let dry = obu_default_state(facts, "minecraft:sponge")
+    let _ = oplp_set_block_depth(mut l, facts, x, y, z, dry, 3u32, 1u32)
+    l.level_event(2009i32, x, y, z, 0i32)
+    let _ = l.rng.next_float()
+    l.sound_at(x, y, z, "minecraft:block.wet_sponge.dries")
+}
+
+priv fn oplp_snow_survives(facts: ObuFacts, l: ObuLevel, x: i32, y: i32, z: i32) -> bool {
+    let below = l.get_block(x, y - 1i32, z)
+    let bn = obu_state_name(facts, below)
+    if obu_tag_has(facts.block_tags, "minecraft:cannot_support_snow_layer", bn, 0u32) { return false }
+    if obu_tag_has(facts.block_tags, "minecraft:support_override_snow_layer", bn, 0u32) { return true }
+    oplp_collision_face_full(facts, l, below, x, y - 1i32, z, 1i32)
+        || (bn == "minecraft:snow" && obu_prop_int(facts, below, "layers", 1i32) == 8i32)
+}
+
+priv fn oplp_big_dripleaf_stem_survives(facts: ObuFacts, l: ObuLevel, x: i32, y: i32, z: i32) -> bool {
+    let bn = obu_state_name(facts, l.get_block(x, y - 1i32, z))
+    let an = obu_state_name(facts, l.get_block(x, y + 1i32, z))
+    (bn == "minecraft:big_dripleaf_stem" || obu_tag_has(facts.block_tags, "minecraft:supports_big_dripleaf", bn, 0u32))
+        && (an == "minecraft:big_dripleaf_stem" || an == "minecraft:big_dripleaf")
+}
+
+priv fn oplp_nether_portal_is_empty(facts: ObuFacts, state: u32) -> bool {
+    if obu_is_air(facts, state) { return true }
+    let n = obu_state_name(facts, state)
+    n == "minecraft:fire" || n == "minecraft:soul_fire" || n == "minecraft:nether_portal"
+}
+
+priv fn oplp_nether_portal_dist_edge(facts: ObuFacts, l: ObuLevel, x: i32, y: i32, z: i32, dir_idx: i32) -> i32 {
+    let (dx, dy, dz) = obu_dir_step(dir_idx)
+    let cx = x
+    let cy = y
+    let cz = z
+    for w in 0..=21i32 {
+        let st = l.get_block(cx, cy, cz)
+        if !oplp_nether_portal_is_empty(facts, st) {
+            if obu_state_name(facts, st) == "minecraft:obsidian" { return w }
+            break
+        }
+        let below = l.get_block(cx, cy - 1i32, cz)
+        if obu_state_name(facts, below) != "minecraft:obsidian" { break }
+        cx += dx
+        cy += dy
+        cz += dz
+    }
+    0i32
+}
+
+priv fn oplp_nether_portal_complete(facts: ObuFacts, l: ObuLevel, x: i32, y: i32, z: i32, axis: str) -> bool {
+    let right_dir = if axis == "x" { 4i32 } else { 3i32 }
+    let left_dir = obu_opposite_idx(right_dir)
+    let (rdx, _, rdz) = obu_dir_step(right_dir)
+    let (ldx, _, ldz) = obu_dir_step(left_dir)
+    let min_y = if l.dimension == "minecraft:the_nether" || l.dimension == "minecraft:the_end" { 0i32 } else { -64i32 }
+    let bound = if y - 21i32 > min_y { y - 21i32 } else { min_y }
+    let py = y
+    while py > bound && oplp_nether_portal_is_empty(facts, l.get_block(x, py - 1i32, z)) {
+        py -= 1i32
+    }
+    let edge = oplp_nether_portal_dist_edge(facts, l, x, py, z, left_dir) - 1i32
+    if edge < 0i32 { return false }
+    let blx = x + ldx * edge
+    let blz = z + ldz * edge
+    let width = oplp_nether_portal_dist_edge(facts, l, blx, py, blz, right_dir)
+    if width < 2i32 || width > 21i32 { return false }
+    let portal_blocks = 0i32
+    let height = 0i32
+    let broken = false
+    for h in 0..21i32 {
+        if obu_state_name(facts, l.get_block(blx + ldx, py + h, blz + ldz)) != "minecraft:obsidian" {
+            height = h
+            broken = true
+            break
+        }
+        if obu_state_name(facts, l.get_block(blx + rdx * width, py + h, blz + rdz * width)) != "minecraft:obsidian" {
+            height = h
+            broken = true
+            break
+        }
+        let hit_non_empty = false
+        for i in 0..width {
+            let st = l.get_block(blx + rdx * i, py + h, blz + rdz * i)
+            if !oplp_nether_portal_is_empty(facts, st) {
+                hit_non_empty = true
+                break
+            }
+            if obu_state_name(facts, st) == "minecraft:nether_portal" {
+                portal_blocks += 1i32
+            }
+        }
+        if hit_non_empty {
+            height = h
+            broken = true
+            break
+        }
+        height = h + 1i32
+    }
+    let _ = broken
+    if height < 3i32 || height > 21i32 { return false }
+    for i in 0..width {
+        if obu_state_name(facts, l.get_block(blx + rdx * i, py + height, blz + rdz * i)) != "minecraft:obsidian" {
+            return false
+        }
+    }
+    portal_blocks == width * height
+}
+
+priv fn oplp_potent_sulfur_valid_state(facts: ObuFacts, l: ObuLevel, state: u32, x: i32, y: i32, z: i32) -> u32 {
+    let above = l.get_block(x, y + 1i32, z)
+    if !oplp_is_water_source(facts, above) {
+        return obu_with_prop(facts, state, "potent_sulfur_state", "dry")
+    }
+    let below = l.get_block(x, y - 1i32, z)
+    let bn = obu_state_name(facts, below)
+    let bsrc = match obu_fluid_cell(facts, below) { .Some(c) => c.source, .None => true }
+    if bsrc && obu_tag_has(facts.block_tags, "minecraft:causes_continuous_geyser_eruptions", bn, 0u32) {
+        return obu_with_prop(facts, state, "potent_sulfur_state", "continuous")
+    }
+    if bsrc && obu_tag_has(facts.block_tags, "minecraft:causes_periodic_geyser_eruptions", bn, 0u32) {
+        if obu_prop_eq(facts, state, "potent_sulfur_state", "erupting") { return state }
+        return obu_with_prop(facts, state, "potent_sulfur_state", "dormant")
+    }
+    obu_with_prop(facts, state, "potent_sulfur_state", "wet")
+}
+
+priv fn oplp_jukebox_shape(facts: ObuFacts, l: ObuLevel, state: u32, x: i32, y: i32, z: i32) -> u32 {
+    let above = l.get_block(x, y + 1i32, z)
+    let playlist = obu_tag_has(facts.block_tags, "minecraft:jukebox_containers", obu_state_name(facts, above), 0u32)
+    obu_with_prop(facts, state, "playlist_mode", if playlist { "true" } else { "false" })
+}
+
+priv fn oplp_update_wall_shape_with_neighbor(
+    facts: ObuFacts,
+    l: ObuLevel,
+    state: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+    dir_idx: i32,
+    nx: i32,
+    ny: i32,
+    nz: i32,
+    nstate: u32,
+) -> u32 {
+    if dir_idx == 0i32 { return state }
+    if dir_idx == 1i32 {
+        let bools: Vec<bool> = Vec.with_capacity(4u64)
+        bools.push(!obu_prop_eq(facts, state, "north", "none"))
+        bools.push(!obu_prop_eq(facts, state, "south", "none"))
+        bools.push(!obu_prop_eq(facts, state, "west", "none"))
+        bools.push(!obu_prop_eq(facts, state, "east", "none"))
+        let above = obu_wall_above_xz(facts, nstate)
+        return obu_wall_recompute(facts, state, bools, above, nstate)
+    }
+    let top = l.get_block(x, y + 1i32, z)
+    let above = obu_wall_above_xz(facts, top)
+    let bools: Vec<bool> = Vec.with_capacity(4u64)
+    for i in 0..4i32 {
+        let face = 2i32 + i
+        if face == dir_idx {
+            let solid = obu_sturdy_at(facts, l, nstate, nx, ny, nz, obu_opposite_idx(face))
+            bools.push(obu_wall_connects(facts, nstate, solid, face))
+        } else {
+            bools.push(!obu_prop_eq(facts, state, obu_dir_prop_name(face), "none"))
+        }
+    }
+    obu_wall_recompute(facts, state, bools, above, top)
+}
+
+pub fn oplp_update_shape(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    dir_idx: i32,
+    nx: i32,
+    ny: i32,
+    nz: i32,
+    nstate: u32,
+) -> u32 {
+    let name = obu_state_name(facts, state)
+    if name == "minecraft:snow" {
+        return if oplp_snow_survives(facts, l, x, y, z) { state } else { 0u32 }
+    }
+    if name == "minecraft:frogspawn" {
+        return if oplp_can_survive_state(facts, l, state, x, y, z) { state } else { 0u32 }
+    }
+    if name == "minecraft:jukebox" {
+        return oplp_jukebox_shape(facts, l, state, x, y, z)
+    }
+    if name == "minecraft:potent_sulfur" {
+        return oplp_potent_sulfur_valid_state(facts, l, state, x, y, z)
+    }
+    if name == "minecraft:creaking_heart" {
+        l.schedule_block_tick(x, y, z, name.clone(), 1i64, 0i32)
+        return state
+    }
+    if name == "minecraft:chorus_flower" {
+        if dir_idx != 1i32 && !oplp_can_survive_state(facts, l, state, x, y, z) {
+            l.schedule_block_tick(x, y, z, name.clone(), 1i64, 0i32)
+        }
+        return state
+    }
+    if name == "minecraft:chorus_plant" {
+        if !oplp_can_survive_state(facts, l, state, x, y, z) {
+            l.schedule_block_tick(x, y, z, name.clone(), 1i64, 0i32)
+            return state
+        }
+        let nn = obu_state_name(facts, nstate)
+        let conn = nn == "minecraft:chorus_plant" || nn == "minecraft:chorus_flower"
+            || (dir_idx == 0i32 && obu_tag_has(facts.block_tags, "minecraft:supports_chorus_plant", nn, 0u32))
+        return obu_with_prop(facts, state, obu_dir_prop_name(dir_idx), if conn { "true" } else { "false" })
+    }
+    if oplp_is_speleothem(facts, name) {
+        if obu_prop_bool(facts, state, "waterlogged", false) {
+            l.schedule_fluid_tick(x, y, z, "minecraft:water", obu_fluid_delay(l, "minecraft:water"))
+        }
+        if dir_idx != 0i32 && dir_idx != 1i32 { return state }
+        let tip = if obu_prop_eq(facts, state, "vertical_direction", "down") { 0i32 } else { 1i32 }
+        if tip == 0i32 && obu_has_scheduled_block_tick(l, x, y, z, name.clone()) { return state }
+        if dir_idx == obu_opposite_idx(tip) {
+            if !obu_speleothem_valid_place(facts, l, x, y, z, name.clone(), tip) {
+                let delay = if tip == 0i32 { 2i64 } else { 1i64 }
+                l.schedule_block_tick(x, y, z, name.clone(), delay, 0i32)
+            }
+            return state
+        }
+        let merge = obu_prop_eq(facts, state, "thickness", "tip_merge")
+        let th = oplp_speleothem_thickness(facts, l, x, y, z, name, tip, merge)
+        return obu_with_prop(facts, state, "thickness", th)
+    }
+    if name == "minecraft:big_dripleaf" {
+        if dir_idx == 0i32 && !oplp_can_survive_state(facts, l, state, x, y, z) {
+            return 0u32
+        }
+        if obu_prop_bool(facts, state, "waterlogged", false) {
+            l.schedule_fluid_tick(x, y, z, "minecraft:water", obu_fluid_delay(l, "minecraft:water"))
+        }
+        if dir_idx == 1i32 && obu_state_name(facts, nstate) == "minecraft:big_dripleaf" {
+            let stem = obu_default_state(facts, "minecraft:big_dripleaf_stem")
+            match obu_prop(facts, state, "facing") {
+                .Some(fv) => { stem = obu_with_prop(facts, stem, "facing", fv) },
+                .None => {},
+            }
+            match obu_prop(facts, state, "waterlogged") {
+                .Some(wv) => { stem = obu_with_prop(facts, stem, "waterlogged", wv) },
+                .None => {},
+            }
+            return stem
+        }
+        return state
+    }
+    if name == "minecraft:big_dripleaf_stem" {
+        if (dir_idx == 0i32 || dir_idx == 1i32) && !oplp_big_dripleaf_stem_survives(facts, l, x, y, z) {
+            l.schedule_block_tick(x, y, z, name.clone(), 1i64, 0i32)
+        }
+        if obu_prop_bool(facts, state, "waterlogged", false) {
+            l.schedule_fluid_tick(x, y, z, "minecraft:water", obu_fluid_delay(l, "minecraft:water"))
+        }
+        return state
+    }
+    if name == "minecraft:attached_melon_stem" || name == "minecraft:attached_pumpkin_stem" {
+        let is_melon = name == "minecraft:attached_melon_stem"
+        let fruit = if is_melon { "minecraft:melon" } else { "minecraft:pumpkin" }
+        let stem_name = if is_melon { "minecraft:melon_stem" } else { "minecraft:pumpkin_stem" }
+        let support = if is_melon { "minecraft:supports_melon_stem" } else { "minecraft:supports_pumpkin_stem" }
+        let f = obu_facing_idx(facts, state)
+        let use_f = if f < 0i32 { 2i32 } else { f }
+        if dir_idx == use_f && obu_state_name(facts, nstate) != fruit {
+            return obu_with_prop(facts, obu_default_state(facts, stem_name), "age", "7")
+        }
+        let bn = obu_state_name(facts, l.get_block(x, y - 1i32, z))
+        if !obu_tag_has(facts.block_tags, support, bn, 0u32) {
+            return 0u32
+        }
+        return state
+    }
+    if name == "minecraft:bell" {
+        if obu_prop_bool(facts, state, "waterlogged", false) {
+            l.schedule_fluid_tick(x, y, z, "minecraft:water", obu_fluid_delay(l, "minecraft:water"))
+        }
+        let att = match obu_prop(facts, state, "attachment") { .Some(v) => v, .None => "floor" }
+        let f0 = obu_facing_idx(facts, state)
+        let face = if f0 < 0i32 { 2i32 } else { f0 }
+        let connected = if att == "floor" { 0i32 } else if att == "ceiling" { 1i32 } else { face }
+        if connected == dir_idx && !oplp_bell_survives(facts, l, state, x, y, z) && att != "double_wall" {
+            return 0u32
+        }
+        if obu_axis_code(dir_idx) == obu_axis_code(face) {
+            let nb = l.get_block(nx, ny, nz)
+            if att == "double_wall" && !obu_sturdy_at(facts, l, nb, nx, ny, nz, dir_idx) {
+                let st = obu_with_prop(facts, state, "attachment", "single_wall")
+                return obu_with_prop(facts, st, "facing", obu_dir_prop_name(obu_opposite_idx(dir_idx)))
+            }
+            if att == "single_wall" && obu_opposite_idx(connected) == dir_idx
+                && obu_sturdy_at(facts, l, nb, nx, ny, nz, face) {
+                return obu_with_prop(facts, state, "attachment", "double_wall")
+            }
+        }
+        return state
+    }
+    if oplp_is_candle(name) {
+        if obu_prop_bool(facts, state, "waterlogged", false) {
+            l.schedule_fluid_tick(x, y, z, "minecraft:water", obu_fluid_delay(l, "minecraft:water"))
+        }
+        return state
+    }
+    if oplp_is_candle_cake(name) {
+        if dir_idx == 0i32 && !obu_solid(facts, l.get_block(x, y - 1i32, z)) {
+            return 0u32
+        }
+        return state
+    }
+    if name.ends_with("_hanging_sign") && !name.contains("wall") {
+        let pops = dir_idx == 1i32 && !oplp_can_support_center(facts, l, x, y + 1i32, z, 0i32)
+        if !pops && obu_prop_bool(facts, state, "waterlogged", false) {
+            l.schedule_fluid_tick(x, y, z, "minecraft:water", obu_fluid_delay(l, "minecraft:water"))
+        }
+        return if pops { 0u32 } else { state }
+    }
+    if name == "minecraft:lightning_rod" || name.ends_with("_lightning_rod") || name == "minecraft:end_rod" {
+        if obu_prop_bool(facts, state, "waterlogged", false) {
+            l.schedule_fluid_tick(x, y, z, "minecraft:water", obu_fluid_delay(l, "minecraft:water"))
+        }
+        return state
+    }
+    if oplp_is_multiface(name) {
+        if obu_prop_bool(facts, state, "waterlogged", false) {
+            l.schedule_fluid_tick(x, y, z, "minecraft:water", obu_fluid_delay(l, "minecraft:water"))
+        }
+        let dn = obu_dir_prop_name(dir_idx)
+        let has_any = false
+        for i in 0..6i32 {
+            if obu_prop_bool(facts, state, obu_dir_prop_name(i), false) { has_any = true }
+        }
+        if !obu_prop_bool(facts, state, dn, false) || oplp_multiface_can_attach(facts, l, x, y, z, dir_idx) {
+            return if has_any { state } else { 0u32 }
+        }
+        let rem = obu_with_prop(facts, state, dn, "false")
+        let rem_any = false
+        for i in 0..6i32 {
+            if obu_prop_bool(facts, rem, obu_dir_prop_name(i), false) { rem_any = true }
+        }
+        return if rem_any { rem } else { 0u32 }
+    }
+    if name == "minecraft:farmland" {
+        if dir_idx == 1i32 && !oplp_soil_survives(facts, l, name, x, y, z) {
+            l.schedule_block_tick(x, y, z, name.clone(), 1i64, 0i32)
+        }
+        return state
+    }
+    if name == "minecraft:pale_moss_carpet" {
+        return if oplp_can_survive_state(facts, l, state, x, y, z) { state } else { 0u32 }
+    }
+    if name == "minecraft:cocoa" {
+        let f0 = obu_facing_idx(facts, state)
+        let face = if f0 < 0i32 { 2i32 } else { f0 }
+        if dir_idx == face && !oplp_can_survive_state(facts, l, state, x, y, z) {
+            return 0u32
+        }
+        return state
+    }
+    if name == "minecraft:nether_portal" {
+        let axis = match obu_prop(facts, state, "axis") { .Some(v) => v, .None => "x" }
+        let wrong_axis = oplp_dir_axis(dir_idx) != axis && dir_idx >= 2i32
+        if !wrong_axis && obu_state_name(facts, nstate) != "minecraft:nether_portal"
+            && !oplp_nether_portal_complete(facts, l, x, y, z, axis) {
+            return 0u32
+        }
+        return state
+    }
+    if name.ends_with("_wall") && !name.contains("wall_torch") && !name.contains("wall_sign")
+        && !name.contains("wall_banner") && !name.contains("wall_hanging_sign") {
+        if obu_prop_bool(facts, state, "waterlogged", false) {
+            l.schedule_fluid_tick(x, y, z, "minecraft:water", obu_fluid_delay(l, "minecraft:water"))
+        }
+        return oplp_update_wall_shape_with_neighbor(facts, l, state, x, y, z, dir_idx, nx, ny, nz, nstate)
+    }
+    obu_update_shape(mut l, facts, x, y, z, state, dir_idx)
+}
+
+priv fn oplp_nq_add(mut l: ObuLevel, facts: ObuFacts, move entry: ObuNeighborEntry) {
+    let running = l.ncount > 0u32
+    let too_many = l.ncount >= 1000000u32
+    l.ncount += 1u32
+    if !too_many {
+        if running {
+            l.nadded.push(move entry)
+        } else {
+            l.nstack.push(move entry)
+        }
+    }
+    if !running {
+        oplp_nq_run(mut l, facts)
+    }
+}
+
+priv fn oplp_nq_exec_shape(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    dir_idx: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    nx: i32,
+    ny: i32,
+    nz: i32,
+    nstate: u32,
+    flags: u32,
+) {
+    let current = l.get_block(x, y, z)
+    if (flags & OBU_FLAG_SKIP_SHAPE_ON_WIRE) != 0u32 && obu_state_name(facts, current) == "minecraft:redstone_wire" {
+        return
+    }
+    if obu_is_air(facts, current) { return }
+    let next = oplp_update_shape(mut l, facts, x, y, z, current, dir_idx, nx, ny, nz, nstate)
+    if next == current { return }
+    if obu_is_air(facts, next) {
+        let _ = oplp_destroy_block(mut l, facts, x, y, z, (flags & OBU_FLAG_SUPPRESS_DROPS) == 0u32, 0u32)
+    } else {
+        let _ = oplp_set_block_depth(mut l, facts, x, y, z, next, flags & 0xFFFFFFDFu32, 0u32)
+    }
+}
+
+priv fn oplp_nq_changed_body(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    from_x: i32,
+    from_y: i32,
+    from_z: i32,
+    source_name: str,
+    depth: u32,
+) {
+    let name = obu_state_name(facts, state)
+    if obu_is_shelf_name(facts, name) {
+        oplp_shelf_neighbor_changed(mut l, facts, x, y, z, state, depth)
+        return
+    }
+    if name == "minecraft:jukebox" {
+        let next = oplp_jukebox_shape(facts, l, state, x, y, z)
+        if next != state {
+            let _ = oplp_set_block_depth(mut l, facts, x, y, z, next, 3u32, depth + 1u32)
+        }
+        return
+    }
+    if name == "minecraft:sponge" {
+        oplp_sponge_try_absorb(mut l, facts, x, y, z, depth)
+        return
+    }
+    if name == "minecraft:bell" {
+        let has = obu_has_neighbor_signal(facts, l, x, y, z)
+        let powered = obu_prop_bool(facts, state, "powered", false)
+        if has == powered { return }
+        if has {
+            l.queue_block_event(x, y, z, 1u8, 0u8, name.clone())
+            l.sound_at(x, y, z, "minecraft:block.bell.use")
+            l.game_event(x, y, z, "minecraft:block_change")
+            if !obu_has_scheduled_block_tick(l, x, y, z, name.clone()) {
+                l.schedule_block_tick(x, y, z, name.clone(), 1i64, 0i32)
+            }
+        }
+        let next = obu_with_prop(facts, state, "powered", if has { "true" } else { "false" })
+        let _ = oplp_set_block_depth(mut l, facts, x, y, z, next, 3u32, depth + 1u32)
+        return
+    }
+    obu_nq_changed_body(mut l, facts, x, y, z, state, from_x, from_y, from_z, source_name, depth)
+}
+
+priv fn oplp_nq_next(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    top: ObuNeighborEntry,
+) -> Option<ObuNeighborEntry> {
+    match top {
+        .Shape { dir_idx, x, y, z, nx, ny, nz, nstate, flags } => {
+            oplp_nq_exec_shape(mut l, facts, dir_idx, x, y, z, nx, ny, nz, nstate, flags)
+            return .None
+        },
+        .Multi { x, y, z, source_name, next, skip } => {
+            let dir_idx = obu_update_order_at(next.to_u32())
+            let nxt = next + 1i32
+            if dir_idx != skip {
+                let (dx, dy, dz) = obu_dir_step(dir_idx)
+                let nx = x + dx
+                let ny = y + dy
+                let nz = z + dz
+                let nst = l.get_block(nx, ny, nz)
+                if !obu_is_air(facts, nst) {
+                    oplp_nq_changed_body(mut l, facts, nx, ny, nz, nst, x, y, z, source_name, 0u32)
+                }
+            }
+            if nxt < 6i32 {
+                return .Some(ObuNeighborEntry.Multi { x, y, z, source_name: source_name.clone(), next: nxt, skip })
+            }
+            return .None
+        },
+        .Single { x, y, z, sx, sy, sz, source_name } => {
+            let st = l.get_block(x, y, z)
+            oplp_nq_changed_body(mut l, facts, x, y, z, st, sx, sy, sz, source_name, 0u32)
+            return .None
+        },
+        .Full { x, y, z, state, sx, sy, sz, source_name } => {
+            oplp_nq_changed_body(mut l, facts, x, y, z, state, sx, sy, sz, source_name, 0u32)
+            return .None
+        },
+    }
+    .None
+}
+
+priv fn oplp_nq_run(mut l: ObuLevel, facts: ObuFacts) {
+    let guard = 0u64
+    while guard < 20000000u64 {
+        guard += 1u64
+        while l.nadded.len() > 0u64 {
+            let e = try { l.nadded.pop()? } catch { std.NotFound => break }
+            l.nstack.push(e)
+        }
+        if l.nstack.len() == 0u64 { break }
+        let top = try { l.nstack.pop()? } catch { std.NotFound => break }
+        loop {
+            let .Some(next_top) = oplp_nq_next(mut l, facts, top) else { break }
+            if l.nadded.len() > 0u64 {
+                l.nstack.push(move next_top)
+                break
+            }
+            top = move next_top
+        }
+    }
+    l.nstack.clear()
+    l.nadded.clear()
+    l.ncount = 0u32
+}
+
+pub fn oplp_destroy_block(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    drop: bool,
+    depth: u32,
+) -> bool {
+    if depth > 1000000u32 { return false }
+    let state = l.get_block(x, y, z)
+    if obu_is_air(facts, state) { return false }
+    let name = obu_state_name(facts, state)
+    let event = if name == "minecraft:straw_bed" { 2014i32 } else { 2001i32 }
+    l.level_event(event, x, y, z, state.to_i32())
+    if drop && !obu_is_liquid_name(name) {
+        obu_drop_block_resources(mut l, facts, state, x, y, z)
+    }
+    let legacy = obu_legacy_block(facts, state)
+    let _ = oplp_set_block_depth(mut l, facts, x, y, z, legacy, OBU_FLAG_ALL, depth + 1u32)
+    if l.last_set_ok {
+        l.game_event(x, y, z, "minecraft:block_destroy")
+    }
+    l.last_set_ok
+}
+
+pub fn oplp_update_neighbors_at(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    source_name: str,
+) {
+    let entry = ObuNeighborEntry.Multi {
+        x, y, z,
+        source_name: source_name.clone(),
+        next: 0i32,
+        skip: -1i32,
+    }
+    oplp_nq_add(mut l, facts, move entry)
+}
+
+priv fn oplp_update_neighbors_in_front(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+) {
+    let f = obu_facing_idx(facts, state)
+    if f < 0i32 { return }
+    let (dx, dy, dz) = obu_dir_step(obu_opposite_idx(f))
+    let bx = x + dx
+    let by = y + dy
+    let bz = z + dz
+    let bname = obu_state_name(facts, state)
+    let single = ObuNeighborEntry.Single {
+        x: bx, y: by, z: bz,
+        sx: x, sy: y, sz: z,
+        source_name: bname.clone(),
+    }
+    oplp_nq_add(mut l, facts, move single)
+    let multi = ObuNeighborEntry.Multi {
+        x: bx, y: by, z: bz,
+        source_name: bname,
+        next: 0i32,
+        skip: f,
+    }
+    oplp_nq_add(mut l, facts, move multi)
+}
+
+pub fn oplp_update_neighbour_shapes(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    flags: u32,
+) {
+    for oi in 0..6u32 {
+        let dir_idx = obu_shape_order_at(oi)
+        let (dx, dy, dz) = obu_dir_step(dir_idx)
+        let nx = x + dx
+        let ny = y + dy
+        let nz = z + dz
+        let entry = ObuNeighborEntry.Shape {
+            dir_idx: obu_opposite_idx(dir_idx),
+            x: nx, y: ny, z: nz,
+            nx: x, ny: y, nz: z,
+            nstate: state,
+            flags,
+        }
+        oplp_nq_add(mut l, facts, move entry)
+    }
+}
+
+pub fn oplp_affect_neighbors_after_removal(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    old: u32,
+    moved: bool,
+) {
+    let name = obu_state_name(facts, old)
+    if name.ends_with("copper_golem_statue") || name == "minecraft:dispenser"
+        || name == "minecraft:dropper" || name == "minecraft:hopper" || name == "minecraft:crafter" {
+        let _top = l.ncount == 0u32
+        if _top { l.ncount = 1u32 }
+        obu_update_neighbour_for_output_signal(mut l, facts, x, y, z, old, 0u32)
+        if _top { oplp_nq_run(mut l, facts) }
+    }
+    if !moved && name.ends_with("_pressure_plate") {
+        let own = if name.ends_with("_weighted_pressure_plate") { obu_prop_int(facts, old, "power", 0i32) }
+            else if obu_prop_bool(facts, old, "powered", false) { 15i32 } else { 0i32 }
+        if own > 0i32 {
+            oplp_update_neighbors_at(mut l, facts, x, y, z, name.clone())
+            oplp_update_neighbors_at(mut l, facts, x, y - 1i32, z, name.clone())
+        }
+    }
+    if name == "minecraft:redstone_wire" {
+        if !moved {
+            for i in 0..6i32 {
+                let (dx, dy, dz) = obu_dir_step(i)
+                oplp_update_neighbors_at(mut l, facts, x + dx, y + dy, z + dz, name)
+            }
+        }
+        let _top = l.ncount == 0u32
+        if _top { l.ncount = 1u32 }
+        obu_wire_update_power_strength(mut l, facts, x, y, z, old, 0u32)
+        obu_wire_update_neighboring_wires(mut l, facts, x, y, z, 0u32)
+        if _top { oplp_nq_run(mut l, facts) }
+    }
+    if name == "minecraft:repeater" || name == "minecraft:comparator" {
+        if !moved {
+            oplp_update_neighbors_in_front(mut l, facts, x, y, z, old)
+        }
+    }
+    if name == "minecraft:observer" && obu_prop_bool(facts, old, "powered", false) {
+        if obu_has_scheduled_block_tick(l, x, y, z, name.clone()) {
+            let un = obu_with_prop(facts, old, "powered", "false")
+            oplp_update_neighbors_in_front(mut l, facts, x, y, z, un)
+        }
+    }
+    if (name == "minecraft:redstone_torch" || name == "minecraft:redstone_wall_torch") && !moved {
+        for i in 0..6i32 {
+            let (dx, dy, dz) = obu_dir_step(i)
+            oplp_update_neighbors_at(mut l, facts, x + dx, y + dy, z + dz, name)
+        }
+    }
+    if name == "minecraft:piston_head" {
+        let f = obu_piston_facing(facts, old)
+        if f >= 0i32 {
+            let (dx, dy, dz) = obu_dir_step(obu_opposite_idx(f))
+            let bx = x + dx
+            let by = y + dy
+            let bz = z + dz
+            let base = l.get_block(bx, by, bz)
+            if obu_piston_head_fits(facts, old, base) {
+                let _ = oplp_destroy_block(mut l, facts, bx, by, bz, true, 0u32)
+            }
+        }
+    }
+    if obu_is_shelf_name(facts, name) {
+        oplp_shelf_powering_down(mut l, facts, x, y, z, old, 0u32)
+    }
+    if !moved && obu_is_rail_state(facts, old) {
+        let _top = l.ncount == 0u32
+        if _top { l.ncount = 1u32 }
+        obu_rails_affect_after_removal(mut l, facts, x, y, z, old, moved)
+        if _top { oplp_nq_run(mut l, facts) }
+    }
+    if !moved && (name == "minecraft:lever" || name.ends_with("_button")) && obu_prop_bool(facts, old, "powered", false) {
+        let face = match obu_prop(facts, old, "face") { .Some(v) => v, .None => "wall" }
+        let cd = if face == "ceiling" { 0i32 } else if face == "floor" { 1i32 } else { obu_facing_idx(facts, old) }
+        if cd >= 0i32 {
+            let (dx, dy, dz) = obu_dir_step(obu_opposite_idx(cd))
+            oplp_update_neighbors_at(mut l, facts, x, y, z, name.clone())
+            oplp_update_neighbors_at(mut l, facts, x + dx, y + dy, z + dz, name.clone())
+        }
+    }
+    if name == "minecraft:tripwire_hook" && !moved {
+        let _top = l.ncount == 0u32
+        if _top { l.ncount = 1u32 }
+        obu_tw_on_removed(mut l, facts, x, y, z, old)
+        if _top { oplp_nq_run(mut l, facts) }
+    }
+    if name == "minecraft:tripwire" && !moved {
+        let oldp = obu_with_prop(facts, old, "powered", "true")
+        let _top = l.ncount == 0u32
+        if _top { l.ncount = 1u32 }
+        obu_tw_update_source(mut l, facts, x, y, z, oldp)
+        if _top { oplp_nq_run(mut l, facts) }
+    }
+}
+
+pub fn oplp_on_place(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    old: u32,
+    state: u32,
+    flags: u32,
+) {
+    let name = obu_state_name(facts, state)
+    let old_name = obu_state_name(facts, old)
+    if oplp_is_live_coral_plant_type(name) || oplp_is_live_coral_wall_fan(name) {
+        obu_coral_schedule_die(mut l, facts, x, y, z, state)
+    }
+    if name == "minecraft:sniffer_egg" {
+        l.game_event(x, y, z, "minecraft:block_place")
+        let bn = obu_state_name(facts, l.get_block(x, y - 1i32, z))
+        let boosted = obu_tag_has(facts.block_tags, "minecraft:sniffer_egg_hatch_boost", bn, 0u32)
+        if boosted {
+            l.level_event(3009i32, x, y, z, 0i32)
+        }
+        let hatch = if boosted { 12000i32 } else { 24000i32 }
+        let delay = (hatch / 3i32 + l.rng.next_int_bounded(300i32)).to_i64()
+        l.schedule_block_tick(x, y, z, name.clone(), delay, 0i32)
+    }
+    if obu_is_shelf_name(facts, name) {
+        oplp_shelf_on_place(mut l, facts, x, y, z, state, old)
+    }
+    if old_name != name && name == "minecraft:sponge" {
+        oplp_sponge_try_absorb(mut l, facts, x, y, z, 0u32)
+    }
+    if old_name != name && name == "minecraft:wet_sponge" {
+        oplp_wet_sponge_on_place(mut l, facts, x, y, z)
+    }
+    if old_name != name && name == "minecraft:hopper" {
+        let should_be_on = !obu_has_neighbor_signal(facts, l, x, y, z)
+        let on = obu_prop_bool(facts, state, "enabled", true)
+        if should_be_on != on {
+            let next = obu_with_prop(facts, state, "enabled", if should_be_on { "true" } else { "false" })
+            let _ = oplp_set_block_depth(mut l, facts, x, y, z, next, 2u32, 1u32)
+        }
+    }
+    if old_name != name && name == "minecraft:tripwire" {
+        let _top = l.ncount == 0u32
+        if _top { l.ncount = 1u32 }
+        obu_tw_update_source(mut l, facts, x, y, z, state)
+        if _top { oplp_nq_run(mut l, facts) }
+    }
+    if obu_piston_is_base(facts, state) && old_name != name {
+        let _top = l.ncount == 0u32
+        if _top { l.ncount = 1u32 }
+        obu_piston_check_extend(mut l, facts, x, y, z, state)
+        if _top { oplp_nq_run(mut l, facts) }
+    }
+    if name == "minecraft:fire" || name == "minecraft:soul_fire" {
+        if old_name != name && !obu_fire_can_survive(facts, l, state, x, y, z) {
+            let _ = oplp_set_block_depth(mut l, facts, x, y, z, 0u32, 3u32, 1u32)
+        }
+        if name == "minecraft:fire" {
+            let delay = 30i64 + l.rng.next_int_bounded(10i32).to_i64()
+            l.schedule_block_tick(x, y, z, name.clone(), delay, 0i32)
+        }
+    } else if obu_is_liquid_name(name) {
+        let _top = l.ncount == 0u32
+        if _top { l.ncount = 1u32 }
+        obu_liquid_on_place(mut l, facts, x, y, z, state)
+        if _top { oplp_nq_run(mut l, facts) }
+    } else if name == "minecraft:scaffolding" {
+        l.schedule_block_tick(x, y, z, name.clone(), 1i64, 0i32)
+    } else if name == "minecraft:sand" || name == "minecraft:red_sand" || name == "minecraft:gravel"
+        || name == "minecraft:suspicious_sand" || name == "minecraft:suspicious_gravel"
+        || name == "minecraft:dragon_egg"
+        || name.contains("concrete_powder") || name.contains("anvil") {
+        let delay = if name == "minecraft:dragon_egg" { 5i64 } else { 2i64 }
+        l.schedule_block_tick(x, y, z, name.clone(), delay, 0i32)
+    } else if name == "minecraft:redstone_wire" {
+        if old_name != name {
+            let _top = l.ncount == 0u32
+            if _top { l.ncount = 1u32 }
+            obu_wire_update_power_strength(mut l, facts, x, y, z, state, 1u32)
+            oplp_update_neighbors_at(mut l, facts, x, y + 1i32, z, name.clone())
+            oplp_update_neighbors_at(mut l, facts, x, y - 1i32, z, name.clone())
+            obu_wire_update_neighboring_wires(mut l, facts, x, y, z, 1u32)
+            if _top { oplp_nq_run(mut l, facts) }
+        }
+    } else if name == "minecraft:repeater" || name == "minecraft:comparator" {
+        oplp_update_neighbors_in_front(mut l, facts, x, y, z, state)
+    } else if name == "minecraft:target" {
+        if old_name != name {
+            let _top = l.ncount == 0u32
+            if _top { l.ncount = 1u32 }
+            obu_target_on_place(mut l, facts, x, y, z, state)
+            if _top { oplp_nq_run(mut l, facts) }
+        }
+    } else if name == "minecraft:tnt" {
+        if obu_has_neighbor_signal(facts, l, x, y, z) {
+            let _ = l.rng.next_double()
+            l.spawn_entity_at(x, y, z, "minecraft:tnt", 0u32)
+            l.sound_at(x, y, z, "minecraft:entity.tnt.primed")
+            l.game_event(x, y, z, "minecraft:prime_fuse")
+            let _ = oplp_set_block_depth(mut l, facts, x, y, z, 0u32, 11u32, 1u32)
+        }
+    } else if name.ends_with("copper_bulb") {
+        if old_name != name {
+            let signal = obu_has_neighbor_signal(facts, l, x, y, z)
+            let powered = obu_prop_bool(facts, state, "powered", false)
+            if signal != powered {
+                let next = state
+                if !powered {
+                    let lit = !obu_prop_bool(facts, state, "lit", false)
+                    next = obu_with_prop(facts, next, "lit", if lit { "true" } else { "false" })
+                    let snd = if lit { "minecraft:block.copper_bulb.turn_on" } else { "minecraft:block.copper_bulb.turn_off" }
+                    l.sound_at(x, y, z, snd)
+                }
+                let next2 = obu_with_prop(facts, next, "powered", if signal { "true" } else { "false" })
+                let _ = oplp_set_block_depth(mut l, facts, x, y, z, next2, 3u32, 1u32)
+            }
+        }
+    } else if name == "minecraft:observer" {
+        if old_name != name && obu_prop_bool(facts, state, "powered", false) {
+            if !obu_has_scheduled_block_tick(l, x, y, z, name.clone()) {
+                let next = obu_with_prop(facts, state, "powered", "false")
+                let _ = oplp_set_block_depth(mut l, facts, x, y, z, next, 18u32, 1u32)
+                oplp_update_neighbors_in_front(mut l, facts, x, y, z, next)
+            }
+        }
+    } else if name == "minecraft:redstone_torch" || name == "minecraft:redstone_wall_torch" {
+        for i in 0..6i32 {
+            let (dx, dy, dz) = obu_dir_step(i)
+            oplp_update_neighbors_at(mut l, facts, x + dx, y + dy, z + dz, name)
+        }
+    }
+    let moved = (flags & 64u32) != 0u32
+    if obu_is_rail_state(facts, state) {
+        let _top = l.ncount == 0u32
+        if _top { l.ncount = 1u32 }
+        obu_rails_on_place(mut l, facts, x, y, z, old, state, moved)
+        if _top { oplp_nq_run(mut l, facts) }
+    }
+}
+
+pub fn oplp_set_block(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    flags: u32,
+) -> u32 {
+    l.chain_count = 0u32
+    oplp_set_block_depth(mut l, facts, x, y, z, state, flags, 0u32)
+}
+
+priv fn oplp_propagate_written(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    old: u32,
+    state: u32,
+    flags: u32,
+    depth: u32,
+) -> u32 {
+    let old_name = obu_state_name(facts, old)
+    let new_name = obu_state_name(facts, state)
+    if old_name != new_name {
+        if (flags & 256u32) == 0u32 && (old_name == "minecraft:campfire" || old_name == "minecraft:soul_campfire") {
+            for _ in 0..12 {
+                let _ = l.rng.next_double()
+            }
+        }
+        let key = xb_math.BlockPos.new(x, y, z).pack_long()
+        let _ = l.containers.remove(key)
+        let _ = l.comparator_outputs.remove(key)
+    }
+    let moved = (flags & 64u32) != 0u32
+    if ((flags & 1u32) != 0u32 || moved) && (old_name != new_name || obu_is_rail_state(facts, state)) {
+        oplp_affect_neighbors_after_removal(mut l, facts, x, y, z, old, moved)
+    }
+    if obu_state_name(facts, l.get_block(x, y, z)) != new_name {
+        l.last_set_ok = false
+        return old
+    }
+    if (flags & 512u32) == 0u32 {
+        oplp_on_place(mut l, facts, x, y, z, old, state, flags)
+    }
+    let current = l.get_block(x, y, z)
+    if current != state {
+        l.last_set_ok = true
+        return old
+    }
+    if (flags & OBU_FLAG_NEIGHBORS) != 0u32 {
+        oplp_update_neighbors_at(mut l, facts, x, y, z, old_name)
+        if obu_has_analog_output(facts, state) {
+            let _top = l.ncount == 0u32
+            if _top { l.ncount = 1u32 }
+            obu_update_neighbour_for_output_signal(mut l, facts, x, y, z, state, depth)
+            if _top { oplp_nq_run(mut l, facts) }
+        }
+    }
+    if (flags & OBU_FLAG_KNOWN_SHAPE) == 0u32 {
+        let nf = flags & OBU_FLAG_CLEAR_33
+        let _top = l.ncount == 0u32
+        if _top { l.ncount = 1u32 }
+        obu_update_indirect_neighbour_shapes(mut l, facts, x, y, z, old, nf, depth)
+        oplp_update_neighbour_shapes(mut l, facts, x, y, z, state, nf)
+        obu_update_indirect_neighbour_shapes(mut l, facts, x, y, z, state, nf, depth)
+        if _top { oplp_nq_run(mut l, facts) }
+    }
+    l.last_set_ok = true
+    old
+}
+
+/// Placement-pipeline counterpart to `obu_propagate_committed_write`:
+/// propagates an already committed write from `old_state` to `state`
+/// without re-writing `(x, y, z)` or recording a duplicate delta in `l.changes`.
+pub fn oplp_propagate_committed_write(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    old_state: u32,
+    state: u32,
+    flags: u32,
+) -> u32 {
+    if old_state == state {
+        l.last_set_ok = false
+        return old_state
+    }
+    let pos = xb_math.BlockPos.new(x, y, z)
+    if (l.live && !l.world.contains_chunk(pos.chunk_pos())) || l.get_block(x, y, z) != state {
+        l.last_set_ok = false
+        return old_state
+    }
+    l.chain_count = 0u32
+    l.touch(x, y, z)
+    oplp_propagate_written(mut l, facts, x, y, z, old_state, state, flags, 0u32)
+}
+
+priv fn oplp_set_block_depth(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    flags: u32,
+    depth: u32,
+) -> u32 {
+    let _ = depth
+    let old = l.get_block(x, y, z)
+    if old == state {
+        l.last_set_ok = false
+        return old
+    }
+    l.touch(x, y, z)
+    if !l.set_raw_checked(x, y, z, state) {
+        l.last_set_ok = false
+        return old
+    }
+    oplp_propagate_written(mut l, facts, x, y, z, old, state, flags, depth)
+}
+
+pub fn oplp_place_block_tail(mut l: ObuLevel, facts: ObuFacts, plan: view OplpPlan, standing_name: str) {
+    if oplp_is_double_high(facts, standing_name) {
+        let filler = if oplp_is_water_any(facts, l.get_block(plan.px, plan.py + 1i32, plan.pz)) {
+            obu_default_state(facts, "minecraft:water")
+        } else {
+            0u32
+        }
+        let _ = oplp_set_block(mut l, facts, plan.px, plan.py + 1i32, plan.pz, filler, 27u32)
+    }
+    let _ = oplp_set_block(mut l, facts, plan.px, plan.py, plan.pz, plan.state, 11u32)
+    let placed = l.get_block(plan.px, plan.py, plan.pz)
+    let placed_name = obu_state_name(facts, placed)
+    if placed_name == obu_state_name(facts, plan.state) {
+        if placed_name == "minecraft:repeater" {
+            if xb_redstone.redstone_diode_should_power(obu_input_signal(facts, l, plan.px, plan.py, plan.pz, placed).to_u8()) {
+                l.schedule_block_tick(plan.px, plan.py, plan.pz, placed_name.clone(), 1i64, 0i32)
+            }
+        } else if placed_name == "minecraft:comparator" {
+            let input = obu_input_signal(facts, l, plan.px, plan.py, plan.pz, placed)
+            let side = obu_side_signal(facts, l, plan.px, plan.py, plan.pz, placed)
+            let on = xb_redstone.comparator_compute_output(
+                input.to_u8(),
+                side.to_u8(),
+                obu_prop_eq(facts, placed, "mode", "subtract"),
+            ) > 0u8
+            if on {
+                l.schedule_block_tick(plan.px, plan.py, plan.pz, placed_name.clone(), 1i64, 0i32)
+            }
+        }
+        if placed_name == "minecraft:crafter" && obu_prop_bool(facts, placed, "triggered", false) {
+            l.schedule_block_tick(plan.px, plan.py, plan.pz, placed_name.clone(), 4i64, 0i32)
+        }
+        if placed_name == "minecraft:tripwire_hook" {
+            let _top = l.ncount == 0u32
+            if _top { l.ncount = 1u32 }
+            obu_tw_calculate_state(mut l, facts, plan.px, plan.py, plan.pz, placed, false, false, -1i32, false, 0u32)
+            if _top { oplp_nq_run(mut l, facts) }
+        }
+        if placed_name == "minecraft:dried_ghast" {
+            let snd = if obu_prop_bool(facts, placed, "waterlogged", false) {
+                "minecraft:block.dried_ghast.place_in_water"
+            } else {
+                "minecraft:block.dried_ghast.place"
+            }
+            l.sound_at(plan.px, plan.py, plan.pz, snd)
+        }
+        if obu_tag_has(facts.block_tags, "minecraft:doors", placed_name, 0u32) {
+            let upper = obu_with_prop(facts, placed, "half", "upper")
+            upper = oplp_waterlog(facts, l, upper, plan.px, plan.py + 1i32, plan.pz)
+            let _ = oplp_set_block(mut l, facts, plan.px, plan.py + 1i32, plan.pz, upper, 3u32)
+        } else if placed_name.ends_with("_bed") {
+            let f = obu_facing_idx(facts, placed)
+            if f >= 2i32 {
+                let (dx, dy, dz) = obu_dir_step(f)
+                let head_st = obu_with_prop(facts, placed, "part", "head")
+                let _ = oplp_set_block(mut l, facts, plan.px + dx, plan.py + dy, plan.pz + dz, head_st, 3u32)
+            }
+        } else if oplp_is_double_high(facts, placed_name) {
+            let upper = obu_with_prop(facts, obu_default_state(facts, placed_name), "half", "upper")
+            upper = oplp_waterlog(facts, l, upper, plan.px, plan.py + 1i32, plan.pz)
+            let _ = oplp_set_block(mut l, facts, plan.px, plan.py + 1i32, plan.pz, upper, 3u32)
+        }
+        if obu_is_shelf_name(facts, placed_name) {
+            l.game_event(plan.px, plan.py, plan.pz, "minecraft:block_activate")
+        }
+    }
+    l.game_event(plan.px, plan.py, plan.pz, "minecraft:block_place")
+}

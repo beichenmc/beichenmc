@@ -1,0 +1,2577 @@
+/// Single-source Vanilla 26.4.1 item defaults, enchantment effect/condition
+/// evaluation, anvil/grindstone menu math, and item-entity physics/merge/hurt
+/// engine shared by live `xb_menu` gameplay and `xb_probe`.
+/// Pure package (`caps: []`); zero filesystem or stdio access.
+namespace xb_menu
+
+// ---------------------------------------------------------------------------
+// Shared string / SNBT helpers
+// ---------------------------------------------------------------------------
+
+priv fn ie_strip_ns(s: str) -> str {
+    if s.starts_with("minecraft:") {
+        s[10u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn ie_parse_snbt(data: str) -> Option<xb_nbt.NbtCompound> {
+    if data.is_empty() {
+        return .None
+    }
+    try {
+        .Some(xb_nbt.parse_snbt_compound(data)?)
+    } catch {
+        xb_nbt.NbtError.UnexpectedEof
+        | xb_nbt.NbtError.InvalidTagId(_)
+        | xb_nbt.NbtError.InvalidMutf8(_)
+        | xb_nbt.NbtError.StringTooLong(_)
+        | xb_nbt.NbtError.RootNotCompound
+        | xb_nbt.NbtError.ListMissingType
+        | xb_nbt.NbtError.NegativeListLength(_)
+        | xb_nbt.NbtError.NegativeArrayLength(_)
+        | xb_nbt.NbtError.QuotaExceeded { .. }
+        | xb_nbt.NbtError.DepthExceeded(_)
+        | xb_nbt.NbtError.InflateError(_)
+        | xb_nbt.NbtError.SnbtError { .. } => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsed item default components (`items.json` SNBT)
+// ---------------------------------------------------------------------------
+
+pub struct ItemDefaults {
+    pub name: str,
+    pub id: u32,
+    pub max_stack: i32,
+    pub max_damage: i32,
+    pub has_max_damage: bool,
+    pub has_damage: bool,
+    pub has_unbreakable: bool,
+    pub has_enchantments: bool,
+    pub enchantments_empty: bool,
+    pub has_enchantable: bool,
+    pub enchantable: i32,
+    pub repair_cost: i32,
+    pub repairable: Vec<str>,
+    pub has_stored_enchantments: bool,
+    pub has_brewing_fuel: bool,
+    pub has_potion_contents: bool,
+    pub has_damage_resistant: bool,
+    pub damage_resistant_types: Vec<str>,
+    pub raw_is_fire: bool,
+    pub raw_is_explosion: bool,
+}
+
+pub fn item_defaults_air() -> ItemDefaults {
+    ItemDefaults {
+        name: "",
+        id: 0u32,
+        max_stack: 64,
+        max_damage: 0,
+        has_max_damage: false,
+        has_damage: false,
+        has_unbreakable: false,
+        has_enchantments: false,
+        enchantments_empty: false,
+        has_enchantable: false,
+        enchantable: -1,
+        repair_cost: 0,
+        repairable: [],
+        has_stored_enchantments: false,
+        has_brewing_fuel: false,
+        has_potion_contents: false,
+        has_damage_resistant: false,
+        damage_resistant_types: [],
+        raw_is_fire: false,
+        raw_is_explosion: false,
+    }
+}
+
+pub fn item_defaults_clone(d: view ItemDefaults) -> ItemDefaults {
+    let rep: Vec<str> = Vec.with_capacity(d.repairable.len())
+    for k in 0..d.repairable.len() {
+        rep.push(d.repairable[k].clone())
+    }
+    let drt: Vec<str> = Vec.with_capacity(d.damage_resistant_types.len())
+    for k in 0..d.damage_resistant_types.len() {
+        drt.push(d.damage_resistant_types[k].clone())
+    }
+    ItemDefaults {
+        name: d.name.clone(),
+        id: d.id,
+        max_stack: d.max_stack,
+        max_damage: d.max_damage,
+        has_max_damage: d.has_max_damage,
+        has_damage: d.has_damage,
+        has_unbreakable: d.has_unbreakable,
+        has_enchantments: d.has_enchantments,
+        enchantments_empty: d.enchantments_empty,
+        has_enchantable: d.has_enchantable,
+        enchantable: d.enchantable,
+        repair_cost: d.repair_cost,
+        repairable: rep,
+        has_stored_enchantments: d.has_stored_enchantments,
+        has_brewing_fuel: d.has_brewing_fuel,
+        has_potion_contents: d.has_potion_contents,
+        has_damage_resistant: d.has_damage_resistant,
+        damage_resistant_types: drt,
+        raw_is_fire: d.raw_is_fire,
+        raw_is_explosion: d.raw_is_explosion,
+    }
+}
+
+priv fn ie_collect_str_or_list(c: xb_nbt.NbtCompound, key: str, mut out: Vec<str>) {
+    if c.get_cloned(key) is .Some(t) {
+        match t {
+            .String(s) => out.push(s),
+            .List(l) => {
+                for i in 0..l.len() {
+                    if l.get_str(i) is .Some(s) {
+                        out.push(s)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Parses an `xb_data.ItemRecord`'s default component SNBT once into `ItemDefaults`.
+pub fn item_defaults_from_record(rec: view xb_data.ItemRecord) -> ItemDefaults {
+    let base_max_stack = if rec.max_stack_size == 0u8 { 1 } else { rec.max_stack_size.to_i32() }
+    if rec.components.is_empty() {
+        let d = item_defaults_air()
+        d.name = rec.name.clone()
+        d.id = rec.id
+        d.max_stack = base_max_stack
+        return d
+    }
+    let parsed = ie_parse_snbt(rec.components) ?? xb_nbt.NbtCompound.new()
+    let max_stack = parsed.get_int("minecraft:max_stack_size") ?? base_max_stack
+    let has_max_damage = parsed.contains("minecraft:max_damage")
+    let max_damage = parsed.get_int("minecraft:max_damage") ?? 0
+    let has_damage = parsed.contains("minecraft:damage")
+    let has_unbreakable = parsed.contains("minecraft:unbreakable")
+    let has_enchantments = parsed.contains("minecraft:enchantments")
+    let enchantments_empty = match parsed.get_compound("minecraft:enchantments") {
+        .Some(c) => c.is_empty(),
+        .None => false,
+    }
+    let has_enchantable = parsed.contains("minecraft:enchantable")
+    let enchantable = if has_enchantable {
+        match parsed.get_compound("minecraft:enchantable") {
+            .Some(c) => c.get_int("value") ?? 0,
+            .None => 0,
+        }
+    } else {
+        -1
+    }
+    let repair_cost = parsed.get_int("minecraft:repair_cost") ?? 0
+    let repairable: Vec<str> = []
+    if parsed.get_compound("minecraft:repairable") is .Some(c) {
+        ie_collect_str_or_list(c, "items", mut repairable)
+    }
+    let has_stored_enchantments = parsed.contains("minecraft:stored_enchantments")
+    let has_brewing_fuel = parsed.contains("minecraft:brewing_fuel")
+    let has_potion_contents = parsed.contains("minecraft:potion_contents")
+    let damage_resistant_types: Vec<str> = []
+    if parsed.get_compound("minecraft:damage_resistant") is .Some(c) {
+        ie_collect_str_or_list(c, "types", mut damage_resistant_types)
+    }
+    let has_damage_resistant = parsed.contains("minecraft:damage_resistant")
+        || rec.components.contains("damage_resistant")
+    let raw_is_fire = rec.components.contains("is_fire")
+    let raw_is_explosion = rec.components.contains("is_explosion")
+    ItemDefaults {
+        name: rec.name.clone(),
+        id: rec.id,
+        max_stack,
+        max_damage,
+        has_max_damage,
+        has_damage,
+        has_unbreakable,
+        has_enchantments,
+        enchantments_empty,
+        has_enchantable,
+        enchantable,
+        repair_cost,
+        repairable,
+        has_stored_enchantments,
+        has_brewing_fuel,
+        has_potion_contents,
+        has_damage_resistant,
+        damage_resistant_types,
+        raw_is_fire,
+        raw_is_explosion,
+    }
+}
+
+pub fn item_defaults_by_name(items: xb_data.ItemRegistry, name: str) -> Option<ItemDefaults> {
+    let .Some(rec) = items.by_name(name) else { return .None }
+    .Some(item_defaults_from_record(rec))
+}
+
+priv fn item_defaults_for(
+    reg: EnchantmentRegistry,
+    items: xb_data.ItemRegistry,
+    item_id: u32,
+    item_name: str,
+) -> Option<ItemDefaults> {
+    if reg.defaults_of(item_id) is .Some(d) {
+        return .Some(item_defaults_clone(d))
+    }
+    item_defaults_by_name(items, item_name)
+}
+
+// ---------------------------------------------------------------------------
+// Enchantment value effects and loot conditions
+// ---------------------------------------------------------------------------
+
+priv fn ie_cond_field_str(c: xb_nbt.NbtCompound, name: str) -> Option<str> {
+    match c.get_str(name) {
+        .Some(s) => .Some(s),
+        .None => c.get_str("minecraft:$name"),
+    }
+}
+
+priv fn ie_cond_field_compound(c: xb_nbt.NbtCompound, name: str) -> Option<xb_nbt.NbtCompound> {
+    match c.get_compound(name) {
+        .Some(x) => .Some(x),
+        .None => c.get_compound("minecraft:$name"),
+    }
+}
+
+priv fn ie_eval_entity_pred(
+    tags: xb_data.TagRegistry,
+    pred: xb_nbt.NbtCompound,
+    present: bool,
+    id: u32,
+    name: str,
+) -> bool {
+    if ie_cond_field_str(pred, "entity_type") is .Some(ty) {
+        let matches = if ty.starts_with("#") {
+            if !present {
+                return false
+            }
+            let tag_name = ty[1u64..ty.len()].clone()
+            tags.tag_contains("minecraft:entity_type", tag_name, id)
+        } else {
+            if !present {
+                return false
+            }
+            ie_strip_ns(name) == ie_strip_ns(ty)
+        }
+        if !matches {
+            return false
+        }
+    }
+    if ie_cond_field_compound(pred, "flags") is .Some(flags) {
+        let names = [
+            "is_on_ground",
+            "is_on_fire",
+            "is_sneaking",
+            "is_sprinting",
+            "is_swimming",
+            "is_flying",
+            "is_baby",
+            "is_in_water",
+            "is_fall_flying",
+        ]
+        for i in 0..names.len() {
+            if flags.get_bool(names[i]) is .Some(want) {
+                if want {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Evaluates an enchantment effect `requirements` predicate.
+/// `ctx_kind`: `0` = damage context, `1` = entity context, `2` = item context.
+pub fn enchant_cond_eval(
+    tags: xb_data.TagRegistry,
+    cond: xb_nbt.NbtCompound,
+    ctx_kind: i32,
+    this_id: u32,
+    this_name: str,
+    dmg_type_id: u32,
+    is_direct: bool,
+) -> bool {
+    let cty = ie_strip_ns(match cond.get_str("condition") {
+        .Some(s) => s,
+        .None => cond.get_str("type") ?? "",
+    })
+    if cty == "all_of" {
+        let .Some(l) = cond.get_list("terms") else { return false }
+        for i in 0..l.len() {
+            let .Some(c) = l.get_compound(i) else { continue }
+            if !enchant_cond_eval(tags, c, ctx_kind, this_id, this_name, dmg_type_id, is_direct) {
+                return false
+            }
+        }
+        return true
+    }
+    if cty == "any_of" {
+        let .Some(l) = cond.get_list("terms") else { return false }
+        for i in 0..l.len() {
+            let .Some(c) = l.get_compound(i) else { continue }
+            if enchant_cond_eval(tags, c, ctx_kind, this_id, this_name, dmg_type_id, is_direct) {
+                return true
+            }
+        }
+        return false
+    }
+    if cty == "inverted" {
+        let .Some(c) = cond.get_compound("term") else { return false }
+        return !enchant_cond_eval(tags, c, ctx_kind, this_id, this_name, dmg_type_id, is_direct)
+    }
+    if cty == "damage_source_properties" {
+        if ctx_kind != 0 {
+            return false
+        }
+        let .Some(pred) = cond.get_compound("predicate") else { return true }
+        if pred.get_list("tags") is .Some(l) {
+            for i in 0..l.len() {
+                let .Some(c) = l.get_compound(i) else { continue }
+                let .Some(tag_raw) = c.get_str("id") else { continue }
+                let tag_name = if tag_raw.starts_with("#") {
+                    tag_raw[1u64..tag_raw.len()].clone()
+                } else {
+                    tag_raw
+                }
+                let expected = c.get_bool("expected") ?? true
+                let in_tag = tags.tag_contains("minecraft:damage_type", tag_name, dmg_type_id)
+                if in_tag != expected {
+                    return false
+                }
+            }
+        }
+        if pred.get_bool("is_direct") is .Some(want) {
+            if want != is_direct {
+                return false
+            }
+        }
+        if pred.contains("direct_entity") || pred.contains("source_entity") {
+            return false
+        }
+        return true
+    }
+    if cty == "entity_properties" {
+        if ctx_kind == 2 {
+            return false
+        }
+        let target = cond.get_str("entity") ?? "this"
+        let is_this = target == "this" || target == "victim"
+        let present = is_this && ctx_kind != 2
+        let .Some(pred) = cond.get_compound("predicate") else { return present }
+        if !present {
+            return false
+        }
+        return ie_eval_entity_pred(tags, pred, present, this_id, this_name)
+    }
+    false
+}
+
+priv fn ie_eval_value_effect(eff_c: xb_nbt.NbtCompound, level: i32, input: f32) -> (bool, f32) {
+    let ty = ie_strip_ns(eff_c.get_str("type") ?? "")
+    if ty == "add" {
+        if eff_c.get_view("value") is .Some(tv) {
+            return (true, input + eval_level_value(tv, level))
+        }
+        return (false, input)
+    }
+    if ty == "set" {
+        if eff_c.get_view("value") is .Some(tv) {
+            return (true, eval_level_value(tv, level))
+        }
+        return (false, input)
+    }
+    if ty == "multiply" {
+        if eff_c.get_view("factor") is .Some(tv) {
+            return (true, input * eval_level_value(tv, level))
+        }
+        return (false, input)
+    }
+    (false, input)
+}
+
+/// Applies all matching `EnchantmentValueEffect` entries under `key` using
+/// `enchanting.blood`'s shared `eval_level_value` evaluator.
+pub fn enchant_run_value_effects(
+    effects: xb_nbt.NbtCompound,
+    key: str,
+    level: i32,
+    input: f32,
+    tags: xb_data.TagRegistry,
+    ctx_kind: i32,
+    this_id: u32,
+    this_name: str,
+    dmg_type_id: u32,
+    is_direct: bool,
+) -> f32 {
+    let value = input
+    let .Some(l) = effects.get_list(key) else { return value }
+    for i in 0..l.len() {
+        let .Some(c) = l.get_compound(i) else { continue }
+        let .Some(eff_c) = c.get_compound("effect") else { continue }
+        let ok = match c.get_compound("requirements") {
+            .Some(req) => enchant_cond_eval(tags, req, ctx_kind, this_id, this_name, dmg_type_id, is_direct),
+            .None => true,
+        }
+        if ok {
+            let (applied, next) = ie_eval_value_effect(eff_c, level, value)
+            if applied {
+                value = next
+            }
+        }
+    }
+    value
+}
+
+pub fn enchant_apply_all(
+    reg: EnchantmentRegistry,
+    tags: xb_data.TagRegistry,
+    comps: [(str, i32)],
+    key: str,
+    input: f32,
+    ctx_kind: i32,
+    this_id: u32,
+    this_name: str,
+    dmg_type_id: u32,
+    is_direct: bool,
+) -> f32 {
+    let value = input
+    for i in 0..comps.len() {
+        let .Some(d) = reg.get_def(comps[i].0) else { continue }
+        value = enchant_run_value_effects(
+            d.effects,
+            key,
+            comps[i].1,
+            value,
+            tags,
+            ctx_kind,
+            this_id,
+            this_name,
+            dmg_type_id,
+            is_direct,
+        )
+    }
+    value
+}
+
+pub fn enchant_apply_in_slot(
+    reg: EnchantmentRegistry,
+    tags: xb_data.TagRegistry,
+    slot: str,
+    comps: [(str, i32)],
+    key: str,
+    input: f32,
+    ctx_kind: i32,
+    this_id: u32,
+    this_name: str,
+    dmg_type_id: u32,
+    is_direct: bool,
+) -> f32 {
+    let value = input
+    for i in 0..comps.len() {
+        let .Some(d) = reg.get_def(comps[i].0) else { continue }
+        if !enchant_def_matches_slot(d, slot) {
+            continue
+        }
+        value = enchant_run_value_effects(
+            d.effects,
+            key,
+            comps[i].1,
+            value,
+            tags,
+            ctx_kind,
+            this_id,
+            this_name,
+            dmg_type_id,
+            is_direct,
+        )
+    }
+    value
+}
+
+pub fn enchant_fishing_luck(
+    reg: EnchantmentRegistry,
+    tags: xb_data.TagRegistry,
+    rod: [(str, i32)],
+    entity_id: u32,
+    entity_name: str,
+) -> i32 {
+    let v = enchant_apply_all(reg, tags, rod, "minecraft:fishing_luck_bonus", 0.0f32, 1, entity_id, entity_name, 0u32, false)
+    if v > 0.0f32 { v.to_i32() } else { 0 }
+}
+
+pub fn enchant_fishing_time(
+    reg: EnchantmentRegistry,
+    tags: xb_data.TagRegistry,
+    rod: [(str, i32)],
+    entity_id: u32,
+    entity_name: str,
+) -> f32 {
+    let v = enchant_apply_all(reg, tags, rod, "minecraft:fishing_time_reduction", 0.0f32, 1, entity_id, entity_name, 0u32, false)
+    if v > 0.0f32 { v } else { 0.0f32 }
+}
+
+pub fn enchant_trident_return(
+    reg: EnchantmentRegistry,
+    tags: xb_data.TagRegistry,
+    weapon: [(str, i32)],
+    entity_id: u32,
+    entity_name: str,
+) -> i32 {
+    let v = enchant_apply_all(reg, tags, weapon, "minecraft:trident_return_acceleration", 0.0f32, 1, entity_id, entity_name, 0u32, false)
+    if v > 0.0f32 { v.to_i32() } else { 0 }
+}
+
+pub fn enchant_mending_repair(
+    reg: EnchantmentRegistry,
+    tags: xb_data.TagRegistry,
+    weapon: [(str, i32)],
+    durability: i32,
+) -> i32 {
+    let v = enchant_apply_all(reg, tags, weapon, "minecraft:repair_with_xp", durability.to_f32(), 2, 0u32, "", 0u32, false)
+    if v > 0.0f32 { v.to_i32() } else { 0 }
+}
+
+pub fn enchant_damage_protection_for(
+    reg: EnchantmentRegistry,
+    tags: xb_data.TagRegistry,
+    pieces: [(str, Vec<(str, i32)>)],
+    target_id: u32,
+    target_name: str,
+    dmg_type_id: u32,
+    is_direct: bool,
+) -> f32 {
+    let total = 0.0f32
+    for i in 0..pieces.len() {
+        total = enchant_apply_in_slot(
+            reg,
+            tags,
+            pieces[i].0,
+            pieces[i].1.view_of(),
+            "minecraft:damage_protection",
+            total,
+            0,
+            target_id,
+            target_name,
+            dmg_type_id,
+            is_direct,
+        )
+    }
+    total
+}
+
+pub fn enchant_modify_damage_for(
+    reg: EnchantmentRegistry,
+    tags: xb_data.TagRegistry,
+    weapon: [(str, i32)],
+    base: f32,
+    target_id: u32,
+    target_name: str,
+    dmg_type_id: u32,
+    is_direct: bool,
+) -> f32 {
+    enchant_apply_all(reg, tags, weapon, "minecraft:damage", base, 0, target_id, target_name, dmg_type_id, is_direct)
+}
+
+pub fn enchant_level_in_slots(
+    reg: EnchantmentRegistry,
+    pieces: [(str, Vec<(str, i32)>)],
+    ench: str,
+) -> i32 {
+    let .Some(d) = reg.get_def(ench) else { return 0 }
+    let full = enchant_norm_ref(ench)
+    let best = 0
+    for i in 0..pieces.len() {
+        if !enchant_def_matches_slot(d, pieces[i].0) {
+            continue
+        }
+        let comps = pieces[i].1.view_of()
+        for j in 0..comps.len() {
+            if comps[j].0 == ench || comps[j].0 == full {
+                if comps[j].1 > best {
+                    best = comps[j].1
+                }
+            }
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Full-fidelity MenuItemStack + Anvil / Grindstone engine
+// ---------------------------------------------------------------------------
+
+/// Full-component stack model used by shared anvil and grindstone computation.
+/// Preserves potion ids, arbitrary NBT components (including modifiers and
+/// custom potion contents), damage overrides, repair cost, custom name, and
+/// `enchantments` vs `stored_enchantments` distinction.
+pub struct MenuItemStack {
+    pub item: str,
+    pub item_id: u32,
+    pub count: i32,
+    pub has_damage: bool,
+    pub damage: i32,
+    pub has_repair_cost: bool,
+    pub repair_cost: i32,
+    pub has_custom_name: bool,
+    pub custom_name: str,
+    pub has_enchants: bool,
+    pub has_stored: bool,
+    pub enchants: Vec<EnchantPick>,
+    pub has_max_damage_override: bool,
+    pub max_damage_override: i32,
+    pub potion_id: u8,
+    pub components: xb_nbt.NbtCompound,
+}
+
+pub fn menu_stack_empty() -> MenuItemStack {
+    MenuItemStack {
+        item: "",
+        item_id: 0u32,
+        count: 0,
+        has_damage: false,
+        damage: 0,
+        has_repair_cost: false,
+        repair_cost: 0,
+        has_custom_name: false,
+        custom_name: "",
+        has_enchants: false,
+        has_stored: false,
+        enchants: [],
+        has_max_damage_override: false,
+        max_damage_override: 0,
+        potion_id: 0u8,
+        components: xb_nbt.NbtCompound.new(),
+    }
+}
+
+pub fn menu_stack_is_empty(s: MenuItemStack) -> bool {
+    s.item.is_empty() || s.count <= 0
+}
+
+pub fn menu_stack_clone(s: MenuItemStack) -> MenuItemStack {
+    let ench: Vec<EnchantPick> = Vec.with_capacity(s.enchants.len())
+    for i in 0..s.enchants.len() {
+        ench.push(s.enchants[i])
+    }
+    MenuItemStack {
+        item: s.item.clone(),
+        item_id: s.item_id,
+        count: s.count,
+        has_damage: s.has_damage,
+        damage: s.damage,
+        has_repair_cost: s.has_repair_cost,
+        repair_cost: s.repair_cost,
+        has_custom_name: s.has_custom_name,
+        custom_name: s.custom_name.clone(),
+        has_enchants: s.has_enchants,
+        has_stored: s.has_stored,
+        enchants: ench,
+        has_max_damage_override: s.has_max_damage_override,
+        max_damage_override: s.max_damage_override,
+        potion_id: s.potion_id,
+        components: xb_nbt.clone_compound(s.components),
+    }
+}
+
+pub fn menu_stack_ench_for_crafting(s: MenuItemStack) -> Vec<EnchantPick> {
+    let out: Vec<EnchantPick> = []
+    if s.item == "minecraft:enchanted_book" && s.has_stored {
+        for i in 0..s.enchants.len() {
+            out.push(s.enchants[i])
+        }
+        return out
+    }
+    if s.has_enchants {
+        for i in 0..s.enchants.len() {
+            out.push(s.enchants[i])
+        }
+    }
+    out
+}
+
+pub fn menu_stack_write_ench_map(mut s: MenuItemStack, move map: Vec<EnchantPick>) {
+    if map.is_empty() {
+        s.has_enchants = false
+        s.has_stored = false
+        s.enchants = []
+        let _ = s.components.remove("minecraft:enchantments")
+        let _ = s.components.remove("minecraft:stored_enchantments")
+        return
+    }
+    if s.item == "minecraft:enchanted_book" {
+        s.has_stored = true
+        s.has_enchants = false
+    } else {
+        s.has_enchants = true
+        s.has_stored = false
+    }
+    s.enchants = move map
+}
+
+priv fn ie_upsert_pick(mut map: Vec<EnchantPick>, id: i32, level: i32) {
+    for i in 0..map.len() {
+        if map[i].id == id {
+            map[i] = EnchantPick { id, level }
+            return
+        }
+    }
+    map.push(EnchantPick { id, level })
+}
+
+pub fn menu_stack_is_damageable(s: MenuItemStack, info: ItemDefaults) -> bool {
+    (s.has_max_damage_override || info.has_max_damage) && !info.has_unbreakable && (s.has_damage || info.has_damage)
+}
+
+pub fn menu_stack_max_damage(s: MenuItemStack, info: ItemDefaults) -> i32 {
+    if s.has_max_damage_override {
+        s.max_damage_override
+    } else if info.has_max_damage {
+        info.max_damage
+    } else {
+        0
+    }
+}
+
+pub fn menu_stack_damage(s: MenuItemStack) -> i32 {
+    if s.has_damage { s.damage } else { 0 }
+}
+
+pub fn menu_stack_repair_cost(s: MenuItemStack, info: ItemDefaults) -> i32 {
+    if s.has_repair_cost { s.repair_cost } else { info.repair_cost }
+}
+
+pub fn menu_stack_max_stack_size(info: ItemDefaults) -> i32 {
+    let v = info.max_stack
+    if v < 1 { 1 } else if v > 99 { 99 } else { v }
+}
+
+pub fn menu_stack_set_damage(mut s: MenuItemStack, v: i32) {
+    s.has_damage = true
+    s.damage = if v < 0 { 0 } else { v }
+}
+
+priv fn ie_comp_has_entries(comps: xb_nbt.NbtCompound, key: str) -> bool {
+    if comps.get_view(key) is .Some(tag) {
+        return match tag {
+            .Compound(ec) => !ec.is_empty(),
+            _ => false,
+        }
+    }
+    false
+}
+
+pub fn menu_stack_has_any_enchantments(s: MenuItemStack) -> bool {
+    if s.has_enchants && !s.enchants.is_empty() {
+        return true
+    }
+    if s.has_stored && !s.enchants.is_empty() {
+        return true
+    }
+    if ie_comp_has_entries(s.components, "minecraft:enchantments") {
+        return true
+    }
+    if ie_comp_has_entries(s.components, "minecraft:stored_enchantments") {
+        return true
+    }
+    false
+}
+
+pub fn menu_stack_matches(a: MenuItemStack, b: MenuItemStack) -> bool {
+    if a.count != b.count || a.item != b.item || a.potion_id != b.potion_id {
+        return false
+    }
+    if a.has_damage != b.has_damage || (a.has_damage && a.damage != b.damage) {
+        return false
+    }
+    if a.has_repair_cost != b.has_repair_cost || (a.has_repair_cost && a.repair_cost != b.repair_cost) {
+        return false
+    }
+    if a.has_custom_name != b.has_custom_name || (a.has_custom_name && a.custom_name != b.custom_name) {
+        return false
+    }
+    if a.has_enchants != b.has_enchants || a.has_stored != b.has_stored {
+        return false
+    }
+    if a.enchants.len() != b.enchants.len() {
+        return false
+    }
+    for i in 0..a.enchants.len() {
+        if a.enchants[i].id != b.enchants[i].id || a.enchants[i].level != b.enchants[i].level {
+            return false
+        }
+    }
+    a.components.len() == b.components.len()
+        && (a.components.len() == 0u64 || xb_nbt.compounds_equal_unordered(a.components, b.components))
+}
+
+priv fn ie_upsert_pick_max(mut map: Vec<EnchantPick>, id: i32, level: i32) {
+    if level <= 0 {
+        return
+    }
+    for i in 0..map.len() {
+        if map[i].id == id {
+            if level > map[i].level {
+                map[i] = EnchantPick { id, level }
+            }
+            return
+        }
+    }
+    map.push(EnchantPick { id, level })
+}
+
+priv fn ie_put_unknown_ench(
+    mut comps: xb_nbt.NbtCompound,
+    comp_key: str,
+    ench_name: str,
+    level: i32,
+) {
+    if level <= 0 {
+        return
+    }
+    let norm = enchant_norm_ref(ench_name)
+    let sub = comps.get_compound(comp_key) ?? xb_nbt.NbtCompound.new()
+    let prev = me_nbt_tag_level(sub, norm)
+    if level > prev {
+        sub.put_int(move norm, level)
+    }
+    comps.put_compound(comp_key.clone(), move sub)
+}
+
+priv fn ie_extract_ench_comp(
+    reg: EnchantmentRegistry,
+    mut comps: xb_nbt.NbtCompound,
+    key: str,
+    mut ench: Vec<EnchantPick>,
+) {
+    let .Some(ec) = comps.get_compound(key) else { return }
+    let rem = xb_nbt.NbtCompound.new()
+    let keys = ec.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let lv = me_nbt_tag_level(ec, k)
+        if lv <= 0 {
+            continue
+        }
+        if reg.id_of(k) is .Some(id) {
+            ie_upsert_pick_max(mut ench, id, lv)
+        } else {
+            let norm = enchant_norm_ref(k)
+            let prev = me_nbt_tag_level(rem, norm)
+            if lv > prev {
+                rem.put_int(move norm, lv)
+            }
+        }
+    }
+    if rem.is_empty() {
+        let _ = comps.remove(key)
+    } else {
+        comps.put_compound(key.clone(), move rem)
+    }
+}
+
+priv fn ie_upsert_entry_max(mut entries: Vec<EnchantEntry>, move name: str, level: u8) {
+    if level == 0u8 {
+        return
+    }
+    for i in 0..entries.len() {
+        if entries.get_view(i) is .Some(e) {
+            if e.name == name {
+                if entries[i].level < level {
+                    entries[i].level = level
+                }
+                return
+            }
+        }
+    }
+    entries.push(EnchantEntry { name: move name, level })
+}
+
+priv fn ie_drain_unknown_ench_comp(
+    reg: EnchantmentRegistry,
+    mut comps: xb_nbt.NbtCompound,
+    key: str,
+    mut entries: Vec<EnchantEntry>,
+) {
+    let .Some(ec) = comps.get_compound(key) else { return }
+    let keys = ec.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let lv = me_nbt_tag_level(ec, k)
+        if lv <= 0 {
+            continue
+        }
+        // Registered enchantments are authoritative in `ms.enchants` and must
+        // never resurrect from stale NBT components after removal/grindstone.
+        if reg.id_of(k).is_some() {
+            continue
+        }
+        let lu8: u8 = if lv > 255 { 255u8 } else { lv.to_u8() }
+        ie_upsert_entry_max(mut entries, enchant_norm_ref(k), lu8)
+    }
+    let _ = comps.remove(key)
+}
+
+/// Converts a live `ItemStack` into a full-fidelity `MenuItemStack`.
+pub fn menu_stack_from_item_stack(reg: EnchantmentRegistry, s: ItemStack) -> MenuItemStack {
+    if is_empty(s) {
+        return menu_stack_empty()
+    }
+    let item_name = reg.item_name(s.item_id)
+    let is_book = item_name == "minecraft:enchanted_book"
+    let unk_key = if is_book { "minecraft:stored_enchantments" } else { "minecraft:enchantments" }
+    let comps = xb_nbt.clone_compound(s.components)
+    let ench: Vec<EnchantPick> = []
+    for i in 0..s.enchants.len() {
+        if s.enchants.get_view(i) is .Some(e) {
+            if e.level == 0u8 {
+                continue
+            }
+            if reg.id_of(e.name) is .Some(id) {
+                ie_upsert_pick_max(mut ench, id, e.level.to_i32())
+            } else {
+                ie_put_unknown_ench(mut comps, unk_key, e.name, e.level.to_i32())
+            }
+        }
+    }
+    ie_extract_ench_comp(reg, mut comps, "minecraft:enchantments", mut ench)
+    ie_extract_ench_comp(reg, mut comps, "minecraft:stored_enchantments", mut ench)
+    let has_rc = comps.contains("minecraft:repair_cost")
+    let rc = comps.get_int("minecraft:repair_cost") ?? 0
+    let has_cn = comps.contains("minecraft:custom_name")
+    let cn = match comps.get_str("minecraft:custom_name") {
+        .Some(raw) => me_custom_name_text(raw),
+        .None => "",
+    }
+    let has_damage = s.max_damage > 0u16 || s.damage > 0u16
+    MenuItemStack {
+        item: item_name,
+        item_id: s.item_id,
+        count: s.count.to_i32(),
+        has_damage,
+        damage: s.damage.to_i32(),
+        has_repair_cost: has_rc,
+        repair_cost: rc,
+        has_custom_name: has_cn,
+        custom_name: cn,
+        has_enchants: !is_book && !ench.is_empty(),
+        has_stored: is_book && !ench.is_empty(),
+        enchants: ench,
+        has_max_damage_override: s.max_damage > 0u16,
+        max_damage_override: s.max_damage.to_i32(),
+        potion_id: s.potion_id,
+        components: move comps,
+    }
+}
+
+/// Converts a `MenuItemStack` back into a live `ItemStack`, preserving all
+/// extra components, potion id, durability, custom name, repair cost, and enchants.
+pub fn menu_stack_to_item_stack(reg: EnchantmentRegistry, move ms: MenuItemStack) -> ItemStack {
+    if menu_stack_is_empty(ms) {
+        return ItemStack.empty()
+    }
+    let max_s: u8 = if reg.defaults_of(ms.item_id) is .Some(d) {
+        let m = menu_stack_max_stack_size(d)
+        if m > 255 { 255u8 } else { m.to_u8() }
+    } else if ms.count > 1 {
+        64u8
+    } else {
+        1u8
+    }
+    let cnt: u8 = if ms.count <= 0 { 0u8 } else if ms.count > 255 { 255u8 } else { ms.count.to_u8() }
+    let out = ItemStack.new(ms.item_id, cnt, max_s)
+    out.potion_id = ms.potion_id
+    let comps = move ms.components
+    if ms.has_max_damage_override {
+        out.max_damage = if ms.max_damage_override < 0 { 0u16 } else if ms.max_damage_override > 65535 { 65535u16 } else { ms.max_damage_override.to_u16() }
+    } else if reg.defaults_of(ms.item_id) is .Some(d) {
+        if d.has_max_damage && !d.has_unbreakable {
+            out.max_damage = if d.max_damage < 0 { 0u16 } else if d.max_damage > 65535 { 65535u16 } else { d.max_damage.to_u16() }
+        }
+    }
+    if ms.has_damage {
+        out.damage = if ms.damage < 0 { 0u16 } else if ms.damage > 65535 { 65535u16 } else { ms.damage.to_u16() }
+    }
+    if ms.has_repair_cost && ms.repair_cost > 0 {
+        comps.put_int("minecraft:repair_cost", ms.repair_cost)
+    } else {
+        let _ = comps.remove("minecraft:repair_cost")
+    }
+    if ms.has_custom_name {
+        let keep_raw = match comps.get_view("minecraft:custom_name") {
+            .Some(tag) => match tag {
+                .String(raw) => me_custom_name_text(raw) == ms.custom_name,
+                _ => ms.custom_name.is_empty(),
+            },
+            .None => false,
+        }
+        if !keep_raw {
+            if ms.custom_name.is_empty() {
+                let _ = comps.remove("minecraft:custom_name")
+            } else {
+                comps.put_str("minecraft:custom_name", me_format_custom_name_json(ms.custom_name))
+            }
+        }
+    } else {
+        let _ = comps.remove("minecraft:custom_name")
+    }
+    if ms.has_enchants || ms.has_stored {
+        for i in 0..ms.enchants.len() {
+            let p = ms.enchants[i]
+            if reg.name_of(p.id) is .Some(nm) {
+                let lv: u8 = if p.level <= 0 { 0u8 } else if p.level > 255 { 255u8 } else { p.level.to_u8() }
+                if lv > 0u8 {
+                    ie_upsert_entry_max(mut out.enchants, move nm, lv)
+                }
+            }
+        }
+    }
+    ie_drain_unknown_ench_comp(reg, mut comps, "minecraft:enchantments", mut out.enchants)
+    ie_drain_unknown_ench_comp(reg, mut comps, "minecraft:stored_enchantments", mut out.enchants)
+    out.components = move comps
+    out
+}
+
+pub fn engine_increased_repair_cost(base: i32) -> i32 {
+    let v: i64 = base.to_i64() * 2i64 + 1i64
+    if v > 2147483647i64 {
+        2147483647i32
+    } else if v < 0i64 {
+        0i32
+    } else {
+        v.to_i32()
+    }
+}
+
+pub struct AnvilComputeResult {
+    pub stack: MenuItemStack,
+    pub cost: i32,
+    pub repair_item_count_cost: i32,
+    pub only_renaming: bool,
+}
+
+/// Vanilla 26.4.1 `AnvilMenu.createResult` single-source computation.
+/// `left_hover_name` is the item's translated default hover name (or current
+/// custom name if present) so renaming an unnamed item to its own default name
+/// incurs no fee.
+pub fn engine_anvil_compute(
+    reg: EnchantmentRegistry,
+    tags: xb_data.TagRegistry,
+    items: xb_data.ItemRegistry,
+    left: MenuItemStack,
+    right: MenuItemStack,
+    item_name: str,
+    left_hover_name: str,
+    creative: bool,
+) -> Option<AnvilComputeResult> {
+    if menu_stack_is_empty(left) {
+        return .None
+    }
+    let .Some(left_info) = item_defaults_for(reg, items, left.item_id, left.item) else { return .None }
+    if left.item == "minecraft:enchanted_book" && !(left.has_stored || left_info.has_stored_enchantments) {
+        return .None
+    }
+    let right_info = if menu_stack_is_empty(right) {
+        item_defaults_air()
+    } else {
+        item_defaults_for(reg, items, right.item_id, right.item) ?? item_defaults_clone(left_info)
+    }
+    let result = menu_stack_clone(left)
+    let price: i64 = 0i64
+    let naming_cost: i64 = 0i64
+    let tax: i64 = menu_stack_repair_cost(left, left_info).to_i64()
+        + menu_stack_repair_cost(right, right_info).to_i64()
+    let rcc = 0
+    let only_renaming = false
+    let ench = menu_stack_ench_for_crafting(left)
+
+    if !menu_stack_is_empty(right) {
+        let using_book = right.has_stored || right_info.has_stored_enchantments
+        let is_repair = false
+        for i in 0..left_info.repairable.len() {
+            if enchant_ref_accepts_item(tags, left_info.repairable[i], right.item_id, right.item) {
+                is_repair = true
+            }
+        }
+        if menu_stack_is_damageable(result, left_info) && is_repair {
+            let md = menu_stack_max_damage(result, left_info)
+            let d0 = menu_stack_damage(result)
+            let repair_amount = if d0 < md / 4 { d0 } else { md / 4 }
+            if repair_amount <= 0 {
+                return .Some(AnvilComputeResult {
+                    stack: menu_stack_empty(),
+                    cost: 0,
+                    repair_item_count_cost: 0,
+                    only_renaming: false,
+                })
+            }
+            let count = 0
+            while repair_amount > 0 && count < right.count {
+                menu_stack_set_damage(mut result, menu_stack_damage(result) - repair_amount)
+                price += 1i64
+                count += 1
+                let d = menu_stack_damage(result)
+                repair_amount = if d < md / 4 { d } else { md / 4 }
+            }
+            rcc = count
+        } else {
+            if !using_book && (left.item != right.item || !menu_stack_is_damageable(result, left_info)) {
+                return .Some(AnvilComputeResult {
+                    stack: menu_stack_empty(),
+                    cost: 0,
+                    repair_item_count_cost: 0,
+                    only_renaming: false,
+                })
+            }
+            if menu_stack_is_damageable(result, left_info) && !using_book {
+                let r1 = menu_stack_max_damage(left, left_info) - menu_stack_damage(left)
+                let r2 = menu_stack_max_damage(right, right_info) - menu_stack_damage(right)
+                let md = menu_stack_max_damage(result, left_info)
+                let additional = r2 + md * 12 / 100
+                let remaining = r1 + additional
+                let result_damage = md - remaining
+                if result_damage < 0 {
+                    result_damage = 0
+                }
+                if result_damage < menu_stack_damage(result) {
+                    menu_stack_set_damage(mut result, result_damage)
+                    price += 2i64
+                }
+            }
+            let additional = menu_stack_ench_for_crafting(right)
+            let any_compatible = false
+            let any_incompatible = false
+            for i in 0..additional.len() {
+                let sid = additional[i].id
+                let level_new = additional[i].level
+                let current = 0
+                for j in 0..ench.len() {
+                    if ench[j].id == sid {
+                        current = ench[j].level
+                    }
+                }
+                let level = if current == level_new {
+                    level_new + 1
+                } else if level_new > current {
+                    level_new
+                } else {
+                    current
+                }
+                let compatible = match reg.def_at(sid) {
+                    .Some(_) => reg.def_supported_item(sid, left.item_id),
+                    .None => true,
+                }
+                if creative || left.item == "minecraft:enchanted_book" {
+                    compatible = true
+                }
+                for j in 0..ench.len() {
+                    if ench[j].id == sid {
+                        continue
+                    }
+                    if !reg.compatible(sid, ench[j].id) {
+                        compatible = false
+                        price += 1i64
+                    }
+                }
+                if !compatible {
+                    any_incompatible = true
+                } else {
+                    any_compatible = true
+                    let fee = 1
+                    if reg.def_at(sid) is .Some(d) {
+                        if level > d.max_level {
+                            level = d.max_level
+                        }
+                        fee = d.anvil_cost
+                    }
+                    ie_upsert_pick(mut ench, sid, level)
+                    if using_book {
+                        fee = fee / 2
+                        if fee < 1 {
+                            fee = 1
+                        }
+                    }
+                    price += fee.to_i64() * level.to_i64()
+                    if left.count > 1 {
+                        price = 40i64
+                    }
+                }
+            }
+            if any_incompatible && !any_compatible {
+                return .Some(AnvilComputeResult {
+                    stack: menu_stack_empty(),
+                    cost: 0,
+                    repair_item_count_cost: 0,
+                    only_renaming: false,
+                })
+            }
+        }
+    }
+
+    let trimmed = item_name.trim()
+    if !trimmed.is_empty() {
+        if item_name != left_hover_name {
+            naming_cost = 1i64
+            price += naming_cost
+            result.has_custom_name = true
+            result.custom_name = item_name.clone()
+            let _ = result.components.remove("minecraft:custom_name")
+        }
+    } else if left.has_custom_name {
+        naming_cost = 1i64
+        price += naming_cost
+        result.has_custom_name = false
+        result.custom_name = ""
+        let _ = result.components.remove("minecraft:custom_name")
+    }
+
+    let cost: i32 = if price <= 0i64 {
+        0
+    } else {
+        let v = tax + price
+        if v < 0i64 {
+            0
+        } else if v > 2147483647i64 {
+            2147483647
+        } else {
+            v.to_i32()
+        }
+    }
+    if price <= 0i64 {
+        result = menu_stack_empty()
+    }
+    if naming_cost == price && naming_cost > 0i64 {
+        if cost >= 40 {
+            cost = 39
+        }
+        only_renaming = true
+    }
+    if cost >= 40 && !creative {
+        result = menu_stack_empty()
+    }
+    if !menu_stack_is_empty(result) {
+        let ri = item_defaults_for(reg, items, result.item_id, result.item) ?? item_defaults_clone(left_info)
+        let base_cost = menu_stack_repair_cost(result, ri)
+        let rr = menu_stack_repair_cost(right, right_info)
+        if rr > base_cost {
+            base_cost = rr
+        }
+        if naming_cost != price || naming_cost == 0i64 {
+            base_cost = engine_increased_repair_cost(base_cost)
+        }
+        if base_cost == 0 {
+            result.has_repair_cost = false
+            result.repair_cost = 0
+        } else {
+            result.has_repair_cost = true
+            result.repair_cost = base_cost
+        }
+        menu_stack_write_ench_map(mut result, move ench)
+    }
+    .Some(AnvilComputeResult {
+        stack: result,
+        cost,
+        repair_item_count_cost: rcc,
+        only_renaming,
+    })
+}
+
+priv fn ie_is_curse(reg: EnchantmentRegistry, tags: xb_data.TagRegistry, id: i32) -> bool {
+    if id < 0 {
+        return false
+    }
+    if tags.tag_contains("minecraft:enchantment", "curse", id.to_u32()) {
+        return true
+    }
+    reg.is_curse(id)
+}
+
+pub fn engine_grindstone_xp(
+    reg: EnchantmentRegistry,
+    tags: xb_data.TagRegistry,
+    s: MenuItemStack,
+) -> i32 {
+    let total = 0
+    let list = menu_stack_ench_for_crafting(s)
+    for i in 0..list.len() {
+        let id = list[i].id
+        let lvl = list[i].level
+        if ie_is_curse(reg, tags, id) {
+            continue
+        }
+        let .Some(d) = reg.def_at(id) else { continue }
+        total += enchant_def_min_cost(d, lvl)
+    }
+    total
+}
+
+pub fn engine_remove_non_curses(
+    reg: EnchantmentRegistry,
+    tags: xb_data.TagRegistry,
+    s: MenuItemStack,
+) -> MenuItemStack {
+    let out = menu_stack_clone(s)
+    let kept: Vec<EnchantPick> = []
+    let list = menu_stack_ench_for_crafting(s)
+    for i in 0..list.len() {
+        if ie_is_curse(reg, tags, list[i].id) {
+            kept.push(list[i])
+        }
+    }
+    menu_stack_write_ench_map(mut out, move kept)
+    let _ = out.components.remove("minecraft:enchantments")
+    let _ = out.components.remove("minecraft:stored_enchantments")
+    if out.item == "minecraft:enchanted_book" && out.enchants.is_empty() {
+        out.item = "minecraft:book"
+        out.item_id = reg.item_id("minecraft:book") ?? 0u32
+    }
+    let rc = 0
+    for _ in 0..out.enchants.len() {
+        rc = engine_increased_repair_cost(rc)
+    }
+    if rc == 0 {
+        out.has_repair_cost = false
+        out.repair_cost = 0
+    } else {
+        out.has_repair_cost = true
+        out.repair_cost = rc
+    }
+    out
+}
+
+pub fn engine_merge_grindstone_items(
+    reg: EnchantmentRegistry,
+    tags: xb_data.TagRegistry,
+    items: xb_data.ItemRegistry,
+    input: MenuItemStack,
+    additional: MenuItemStack,
+) -> Option<MenuItemStack> {
+    if input.item != additional.item {
+        return .None
+    }
+    let .Some(ii) = item_defaults_for(reg, items, input.item_id, input.item) else { return .None }
+    let .Some(ai) = item_defaults_for(reg, items, additional.item_id, additional.item) else { return .None }
+    let md1 = menu_stack_max_damage(input, ii)
+    let md2 = menu_stack_max_damage(additional, ai)
+    let durability = if md1 > md2 { md1 } else { md2 }
+    let remaining1 = md1 - menu_stack_damage(input)
+    let remaining2 = md2 - menu_stack_damage(additional)
+    let remaining = remaining1 + remaining2 + durability * 5 / 100
+    let count: i32 = 1
+    if !menu_stack_is_damageable(input, ii) {
+        if menu_stack_max_stack_size(ii) < 2 || !menu_stack_matches(input, additional) {
+            return .None
+        }
+        count = 2
+    }
+    let new_item = menu_stack_clone(input)
+    new_item.count = count
+    let ni = item_defaults_for(reg, items, new_item.item_id, new_item.item) ?? item_defaults_clone(ii)
+    if menu_stack_is_damageable(new_item, ni) {
+        new_item.has_max_damage_override = true
+        new_item.max_damage_override = durability
+        let d = durability - remaining
+        if d < 0 {
+            d = 0
+        }
+        menu_stack_set_damage(mut new_item, d)
+    }
+    let map = menu_stack_ench_for_crafting(new_item)
+    let src = menu_stack_ench_for_crafting(additional)
+    for i in 0..src.len() {
+        let id = src[i].id
+        let level = src[i].level
+        let current = 0
+        for j in 0..map.len() {
+            if map[j].id == id {
+                current = map[j].level
+            }
+        }
+        if ie_is_curse(reg, tags, id) && current != 0 {
+            continue
+        }
+        let capped = if level > 255 { 255 } else { level }
+        let lv = if current > capped { current } else { capped }
+        ie_upsert_pick(mut map, id, lv)
+    }
+    menu_stack_write_ench_map(mut new_item, move map)
+    .Some(engine_remove_non_curses(reg, tags, new_item))
+}
+
+/// Vanilla 26.4.1 `GrindstoneMenu.computeResult` single-source computation.
+pub fn engine_grindstone_compute(
+    reg: EnchantmentRegistry,
+    tags: xb_data.TagRegistry,
+    items: xb_data.ItemRegistry,
+    top: MenuItemStack,
+    bottom: MenuItemStack,
+) -> Option<MenuItemStack> {
+    let te = menu_stack_is_empty(top)
+    let be = menu_stack_is_empty(bottom)
+    if te && be {
+        return .None
+    }
+    if top.count > 1 || bottom.count > 1 {
+        return .None
+    }
+    if te || be {
+        let single = if te { menu_stack_clone(bottom) } else { menu_stack_clone(top) }
+        if !menu_stack_has_any_enchantments(single) {
+            return .None
+        }
+        return .Some(engine_remove_non_curses(reg, tags, single))
+    }
+    engine_merge_grindstone_items(reg, tags, items, top, bottom)
+}
+
+// ---------------------------------------------------------------------------
+// Item-entity physics, merge, scan, and hurt engine (Copy structs, zero alloc)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct ItemBlockState {
+    pub kind: i32, // 0 air, 1 water, 2 lava, 3 solid
+    pub level: i32,
+}
+
+@derive(Copy)
+pub struct ItemVec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+@derive(Copy)
+pub struct ItemAabb {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub min_z: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub max_z: f64,
+}
+
+@derive(Copy)
+pub struct ItemKinematics {
+    pub pos: ItemVec3,
+    pub vel: ItemVec3,
+    pub on_ground: bool,
+    pub tick_count: i32,
+}
+
+@derive(Copy)
+pub struct ItemMoveFlags {
+    pub horizontal: bool,
+    pub vertical: bool,
+    pub on_ground: bool,
+    pub x_blocked: bool,
+    pub z_blocked: bool,
+}
+
+@derive(Copy)
+pub struct ItemMoveColl {
+    pub x_collision: bool,
+    pub z_collision: bool,
+    pub vertical_collision: bool,
+    pub vertical_collision_below: bool,
+}
+
+@derive(Copy)
+pub struct ItemMergeView {
+    pub item: i32,
+    pub count: i32,
+    pub max_stack: i32,
+    pub pickup: i32,
+    pub age: i32,
+    pub target: bool,
+}
+
+@derive(Copy)
+pub struct ItemHurtResult {
+    pub accepted: bool,
+    pub health: i32,
+    pub destroyed: bool,
+}
+
+const IE_EPS: f64 = 1.0e-7
+const IE_STEP_EPS: f64 = 9.999999747378752e-6
+
+pub fn item_cell_key(x: i32, y: i32, z: i32) -> i64 {
+    let xb: i64 = (x.to_i64() & 0x1FFFFFi64) << 42i64
+    let zb: i64 = (z.to_i64() & 0x1FFFFFi64) << 21i64
+    let yb: i64 = y.to_i64() & 0x1FFFFFi64
+    xb | zb | yb
+}
+
+priv fn ie_state_at(cells: Map<i64, ItemBlockState>, x: i32, y: i32, z: i32) -> ItemBlockState {
+    match cells.get_view(item_cell_key(x, y, z)) {
+        .Some(v) => ItemBlockState { kind: v.kind, level: v.level },
+        .None => ItemBlockState { kind: 0, level: 0 },
+    }
+}
+
+priv fn ie_fluid_amount(level: i32) -> i32 {
+    if level >= 8 { 8 } else { 8 - level }
+}
+
+priv fn ie_fluid_height_at(cells: Map<i64, ItemBlockState>, x: i32, y: i32, z: i32) -> f64 {
+    let here = ie_state_at(cells, x, y, z)
+    if here.kind != 1 && here.kind != 2 {
+        return 0.0
+    }
+    let above = ie_state_at(cells, x, y + 1, z)
+    if above.kind == here.kind {
+        1.0
+    } else {
+        (ie_fluid_amount(here.level).to_f32() / 9.0f32).to_f64()
+    }
+}
+
+priv fn ie_aabb_deflated(a: ItemAabb, x: f64, y: f64, z: f64) -> ItemAabb {
+    ItemAabb {
+        min_x: a.min_x + x,
+        min_y: a.min_y + y,
+        min_z: a.min_z + z,
+        max_x: a.max_x - x,
+        max_y: a.max_y - y,
+        max_z: a.max_z - z,
+    }
+}
+
+pub fn item_aabb_shifted(a: ItemAabb, dx: f64, dy: f64, dz: f64) -> ItemAabb {
+    ItemAabb {
+        min_x: a.min_x + dx,
+        min_y: a.min_y + dy,
+        min_z: a.min_z + dz,
+        max_x: a.max_x + dx,
+        max_y: a.max_y + dy,
+        max_z: a.max_z + dz,
+    }
+}
+
+pub fn item_aabb_intersects(a: ItemAabb, b: ItemAabb) -> bool {
+    a.min_x < b.max_x && a.max_x > b.min_x
+        && a.min_y < b.max_y && a.max_y > b.min_y
+        && a.min_z < b.max_z && a.max_z > b.min_z
+}
+
+priv fn ie_aabb_expanded_towards(a: ItemAabb, dx: f64, dy: f64, dz: f64) -> ItemAabb {
+    let min_x = a.min_x
+    let max_x = a.max_x
+    let min_y = a.min_y
+    let max_y = a.max_y
+    let min_z = a.min_z
+    let max_z = a.max_z
+    if dx < 0.0 { min_x += dx } else if dx > 0.0 { max_x += dx }
+    if dy < 0.0 { min_y += dy } else if dy > 0.0 { max_y += dy }
+    if dz < 0.0 { min_z += dz } else if dz > 0.0 { max_z += dz }
+    ItemAabb { min_x, min_y, min_z, max_x, max_y, max_z }
+}
+
+pub fn item_kin_aabb(k: ItemKinematics) -> ItemAabb {
+    ItemAabb {
+        min_x: k.pos.x - 0.125,
+        min_y: k.pos.y - 0.125,
+        min_z: k.pos.z - 0.125,
+        max_x: k.pos.x + 0.125,
+        max_y: k.pos.y + 0.125,
+        max_z: k.pos.z + 0.125,
+    }
+}
+
+pub fn item_touches_fluid(cells: Map<i64, ItemBlockState>, a: ItemAabb, kind: i32) -> bool {
+    let s = ie_aabb_deflated(a, 0.001, 0.001, 0.001)
+    let x0 = std.f64.floor(s.min_x).to_i32()
+    let y0 = std.f64.floor(s.min_y).to_i32()
+    let z0 = std.f64.floor(s.min_z).to_i32()
+    let x1 = std.f64.ceil(s.max_x).to_i32() - 1
+    let y1 = std.f64.ceil(s.max_y).to_i32() - 1
+    let z1 = std.f64.ceil(s.max_z).to_i32() - 1
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let st = ie_state_at(cells, x, y, z)
+                if st.kind != kind {
+                    continue
+                }
+                let h = ie_fluid_height_at(cells, x, y, z)
+                if y.to_f64() + h >= s.min_y {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn item_fluid_height(cells: Map<i64, ItemBlockState>, a: ItemAabb, kind: i32) -> f64 {
+    let s = ie_aabb_deflated(a, 0.001, 0.001, 0.001)
+    let x0 = std.f64.floor(s.min_x).to_i32()
+    let y0 = std.f64.floor(s.min_y).to_i32()
+    let z0 = std.f64.floor(s.min_z).to_i32()
+    let x1 = std.f64.ceil(s.max_x).to_i32() - 1
+    let y1 = std.f64.ceil(s.max_y).to_i32() - 1
+    let z1 = std.f64.ceil(s.max_z).to_i32() - 1
+    let height = 0.0
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let st = ie_state_at(cells, x, y, z)
+                if st.kind != kind {
+                    continue
+                }
+                let h = ie_fluid_height_at(cells, x, y, z)
+                let top = y.to_f64() + h
+                if top < s.min_y {
+                    continue
+                }
+                let d = top - a.min_y
+                if d > height {
+                    height = d
+                }
+            }
+        }
+    }
+    height
+}
+
+priv fn ie_normalize3(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let len = std.f64.sqrt(x * x + y * y + z * z)
+    if len < 9.999999747378752e-6 {
+        (0.0, 0.0, 0.0)
+    } else {
+        (x / len, y / len, z / len)
+    }
+}
+
+priv fn ie_cardinal_dx(i: i32) -> i32 {
+    if i == 1 { 1 } else if i == 3 { -1 } else { 0 }
+}
+
+priv fn ie_cardinal_dz(i: i32) -> i32 {
+    if i == 0 { -1 } else if i == 2 { 1 } else { 0 }
+}
+
+priv fn ie_is_solid_face(cells: Map<i64, ItemBlockState>, x: i32, y: i32, z: i32, kind: i32) -> bool {
+    let st = ie_state_at(cells, x, y, z)
+    if st.kind == kind {
+        return false
+    }
+    st.kind == 3
+}
+
+priv fn ie_fluid_flow(cells: Map<i64, ItemBlockState>, px: i32, py: i32, pz: i32) -> (f64, f64, f64) {
+    let here = ie_state_at(cells, px, py, pz)
+    if here.kind != 1 && here.kind != 2 {
+        return (0.0, 0.0, 0.0)
+    }
+    let kind = here.kind
+    let own_here: f32 = ie_fluid_amount(here.level).to_f32() / 9.0f32
+    let fx = 0.0
+    let fz = 0.0
+    for i in 0..4i32 {
+        let dx = ie_cardinal_dx(i)
+        let dz = ie_cardinal_dz(i)
+        let nb = ie_state_at(cells, px + dx, py, pz + dz)
+        if nb.kind != 0 && nb.kind != kind {
+            continue
+        }
+        let nh: f32 = if nb.kind == kind {
+            ie_fluid_amount(nb.level).to_f32() / 9.0f32
+        } else {
+            0.0f32
+        }
+        let distance: f32 = 0.0f32
+        if nh == 0.0f32 {
+            if nb.kind != 3 {
+                let below = ie_state_at(cells, px + dx, py - 1, pz + dz)
+                if below.kind == kind {
+                    let bh = ie_fluid_amount(below.level).to_f32() / 9.0f32
+                    if bh > 0.0f32 {
+                        distance = own_here - (bh - 0.8888889f32)
+                    }
+                }
+            }
+        } else {
+            distance = own_here - nh
+        }
+        if distance != 0.0f32 {
+            fx += dx.to_f64() * distance.to_f64()
+            fz += dz.to_f64() * distance.to_f64()
+        }
+    }
+    let flow: (f64, f64, f64) = (fx, 0.0, fz)
+    if here.level >= 8 {
+        for i in 0..4i32 {
+            let nx = px + ie_cardinal_dx(i)
+            let nz = pz + ie_cardinal_dz(i)
+            if ie_is_solid_face(cells, nx, py, nz, kind) || ie_is_solid_face(cells, nx, py + 1, nz, kind) {
+                let f = ie_normalize3(flow.0, flow.1, flow.2)
+                flow = (f.0, f.1 - 6.0, f.2)
+                break
+            }
+        }
+    }
+    ie_normalize3(flow.0, flow.1, flow.2)
+}
+
+priv fn ie_current_impulse(
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    count: u64,
+    oldx: f64,
+    oldz: f64,
+    scale: f64,
+) -> Option<(f64, f64, f64)> {
+    if count == 0u64 || sx * sx + sy * sy + sz * sz < 9.999999747378752e-6 {
+        return .None
+    }
+    let n = ie_normalize3(sx, sy, sz)
+    let ix = n.0 * scale
+    let iy = n.1 * scale
+    let iz = n.2 * scale
+    let min = 0.003
+    let len = std.f64.sqrt(ix * ix + iy * iy + iz * iz)
+    if std.f64.abs(oldx) < min && std.f64.abs(oldz) < min && len < 0.0045000000000000005 {
+        let n2 = ie_normalize3(ix, iy, iz)
+        ix = n2.0 * 0.0045000000000000005
+        iy = n2.1 * 0.0045000000000000005
+        iz = n2.2 * 0.0045000000000000005
+    }
+    .Some((ix, iy, iz))
+}
+
+pub fn item_fluid_push(cells: Map<i64, ItemBlockState>, v: ItemVec3, a: ItemAabb) -> ItemVec3 {
+    let s = ie_aabb_deflated(a, 0.001, 0.001, 0.001)
+    let x0 = std.f64.floor(s.min_x).to_i32()
+    let y0 = std.f64.floor(s.min_y).to_i32()
+    let z0 = std.f64.floor(s.min_z).to_i32()
+    let x1 = std.f64.ceil(s.max_x).to_i32() - 1
+    let y1 = std.f64.ceil(s.max_y).to_i32() - 1
+    let z1 = std.f64.ceil(s.max_z).to_i32() - 1
+    let wh = 0.0
+    let wx = 0.0
+    let wy = 0.0
+    let wz = 0.0
+    let wc = 0u64
+    let lh = 0.0
+    let lx = 0.0
+    let ly = 0.0
+    let lz = 0.0
+    let lc = 0u64
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let st = ie_state_at(cells, x, y, z)
+                if st.kind != 1 && st.kind != 2 {
+                    continue
+                }
+                let above = ie_state_at(cells, x, y + 1, z)
+                let surface = if above.kind == st.kind {
+                    1.0
+                } else {
+                    (ie_fluid_amount(st.level).to_f32() / 9.0f32).to_f64()
+                }
+                let top = y.to_f64() + surface
+                if top < s.min_y {
+                    continue
+                }
+                let height = top - a.min_y
+                let f = ie_fluid_flow(cells, x, y, z)
+                if st.kind == 1 {
+                    if height > wh { wh = height }
+                    if wh < 0.4 {
+                        wx += f.0 * wh
+                        wy += f.1 * wh
+                        wz += f.2 * wh
+                    } else {
+                        wx += f.0
+                        wy += f.1
+                        wz += f.2
+                    }
+                    wc += 1u64
+                } else {
+                    if height > lh { lh = height }
+                    if lh < 0.4 {
+                        lx += f.0 * lh
+                        ly += f.1 * lh
+                        lz += f.2 * lh
+                    } else {
+                        lx += f.0
+                        ly += f.1
+                        lz += f.2
+                    }
+                    lc += 1u64
+                }
+            }
+        }
+    }
+    let vx = v.x
+    let vy = v.y
+    let vz = v.z
+    if ie_current_impulse(wx, wy, wz, wc, vx, vz, 0.014) is .Some(im) {
+        vx += im.0
+        vy += im.1
+        vz += im.2
+    }
+    if ie_current_impulse(lx, ly, lz, lc, vx, vz, 0.0023333333333333335) is .Some(im) {
+        vx += im.0
+        vy += im.1
+        vz += im.2
+    }
+    ItemVec3 { x: vx, y: vy, z: vz }
+}
+
+priv fn ie_clip_aabb(
+    fx: f64,
+    fy: f64,
+    fz: f64,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    minx: f64,
+    miny: f64,
+    minz: f64,
+    maxx: f64,
+    maxy: f64,
+    maxz: f64,
+) -> bool {
+    let dx = tx - fx
+    let dy = ty - fy
+    let dz = tz - fz
+    let best = 1.0
+    let hit = false
+    if dx > IE_EPS {
+        let s = (minx - fx) / dx
+        let by = fy + s * dy
+        let bz = fz + s * dz
+        if s > 0.0 && s < best && miny - IE_EPS < by && by < maxy + IE_EPS && minz - IE_EPS < bz && bz < maxz + IE_EPS {
+            best = s
+            hit = true
+        }
+    } else if dx < -IE_EPS {
+        let s = (maxx - fx) / dx
+        let by = fy + s * dy
+        let bz = fz + s * dz
+        if s > 0.0 && s < best && miny - IE_EPS < by && by < maxy + IE_EPS && minz - IE_EPS < bz && bz < maxz + IE_EPS {
+            best = s
+            hit = true
+        }
+    }
+    if dy > IE_EPS {
+        let s = (miny - fy) / dy
+        let bx = fx + s * dx
+        let bz = fz + s * dz
+        if s > 0.0 && s < best && minx - IE_EPS < bx && bx < maxx + IE_EPS && minz - IE_EPS < bz && bz < maxz + IE_EPS {
+            best = s
+            hit = true
+        }
+    } else if dy < -IE_EPS {
+        let s = (maxy - fy) / dy
+        let bx = fx + s * dx
+        let bz = fz + s * dz
+        if s > 0.0 && s < best && minx - IE_EPS < bx && bx < maxx + IE_EPS && minz - IE_EPS < bz && bz < maxz + IE_EPS {
+            best = s
+            hit = true
+        }
+    }
+    if dz > IE_EPS {
+        let s = (minz - fz) / dz
+        let bx = fx + s * dx
+        let by = fy + s * dy
+        if s > 0.0 && s < best && minx - IE_EPS < bx && bx < maxx + IE_EPS && miny - IE_EPS < by && by < maxy + IE_EPS {
+            hit = true
+        }
+    } else if dz < -IE_EPS {
+        let s = (maxz - fz) / dz
+        let bx = fx + s * dx
+        let by = fy + s * dy
+        if s > 0.0 && s < best && minx - IE_EPS < bx && bx < maxx + IE_EPS && miny - IE_EPS < by && by < maxy + IE_EPS {
+            hit = true
+        }
+    }
+    hit
+}
+
+priv fn ie_collided_along_vector(
+    b: ItemAabb,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    pminx: f64,
+    pminy: f64,
+    pminz: f64,
+    pmaxx: f64,
+    pmaxy: f64,
+    pmaxz: f64,
+) -> bool {
+    let fromx = (b.min_x + b.max_x) * 0.5
+    let fromy = (b.min_y + b.max_y) * 0.5
+    let fromz = (b.min_z + b.max_z) * 0.5
+    let tox = fromx + vx
+    let toy = fromy + vy
+    let toz = fromz + vz
+    let sx = b.max_x - b.min_x
+    let sy = b.max_y - b.min_y
+    let sz = b.max_z - b.min_z
+    let minx = pminx - (sx * 0.5 - IE_STEP_EPS)
+    let miny = pminy - (sy * 0.5 - IE_STEP_EPS)
+    let minz = pminz - (sz * 0.5 - IE_STEP_EPS)
+    let maxx = pmaxx + (sx * 0.5 - IE_STEP_EPS)
+    let maxy = pmaxy + (sy * 0.5 - IE_STEP_EPS)
+    let maxz = pmaxz + (sz * 0.5 - IE_STEP_EPS)
+    if (tox >= minx && tox < maxx && toy >= miny && toy < maxy && toz >= minz && toz < maxz)
+        || (fromx >= minx && fromx < maxx && fromy >= miny && fromy < maxy && fromz >= minz && fromz < maxz)
+    {
+        return true
+    }
+    ie_clip_aabb(fromx, fromy, fromz, tox, toy, toz, minx, miny, minz, maxx, maxy, maxz)
+}
+
+pub fn item_lava_contact_moving(
+    cells: Map<i64, ItemBlockState>,
+    a: ItemAabb,
+    from: ItemVec3,
+    to: ItemVec3,
+) -> bool {
+    let at_from = item_aabb_shifted(a, from.x - to.x, from.y - to.y, from.z - to.z)
+    let minx = if a.min_x < at_from.min_x { a.min_x } else { at_from.min_x }
+    let miny = if a.min_y < at_from.min_y { a.min_y } else { at_from.min_y }
+    let minz = if a.min_z < at_from.min_z { a.min_z } else { at_from.min_z }
+    let maxx = if a.max_x > at_from.max_x { a.max_x } else { at_from.max_x }
+    let maxy = if a.max_y > at_from.max_y { a.max_y } else { at_from.max_y }
+    let maxz = if a.max_z > at_from.max_z { a.max_z } else { at_from.max_z }
+    let x0 = std.f64.floor(minx).to_i32()
+    let y0 = std.f64.floor(miny).to_i32()
+    let z0 = std.f64.floor(minz).to_i32()
+    let x1 = std.f64.ceil(maxx).to_i32() - 1
+    let y1 = std.f64.ceil(maxy).to_i32() - 1
+    let z1 = std.f64.ceil(maxz).to_i32() - 1
+    for x in x0..=x1 {
+        for y in y0..=y1 {
+            for z in z0..=z1 {
+                let st = ie_state_at(cells, x, y, z)
+                if st.kind != 2 {
+                    continue
+                }
+                let h = ie_fluid_height_at(cells, x, y, z)
+                if h <= 0.0 {
+                    continue
+                }
+                if ie_collided_along_vector(
+                    at_from,
+                    to.x - from.x,
+                    to.y - from.y,
+                    to.z - from.z,
+                    x.to_f64(),
+                    y.to_f64(),
+                    z.to_f64(),
+                    x.to_f64() + 1.0,
+                    y.to_f64() + h,
+                    z.to_f64() + 1.0,
+                ) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn item_lava_contact(
+    cells: Map<i64, ItemBlockState>,
+    a: ItemAabb,
+    to: ItemVec3,
+    from: ItemVec3,
+    seg_to: ItemVec3,
+    req_x: f64,
+    req_z: f64,
+) -> bool {
+    let at_seg_to = item_aabb_shifted(a, seg_to.x - to.x, seg_to.y - to.y, seg_to.z - to.z)
+    let dx = seg_to.x - from.x
+    let dy = seg_to.y - from.y
+    let dz = seg_to.z - from.z
+    if dx == 0.0 && dy == 0.0 && dz == 0.0 {
+        return item_lava_contact_moving(cells, at_seg_to, from, seg_to)
+    }
+    let x_first = std.f64.abs(req_x) >= std.f64.abs(req_z)
+    let pos = from
+    for i in 0..3i32 {
+        let axis: i32 = if i == 0 {
+            1
+        } else if (i == 1) == x_first {
+            0
+        } else {
+            2
+        }
+        let delta = if axis == 0 { dx } else if axis == 1 { dy } else { dz }
+        if delta == 0.0 {
+            continue
+        }
+        let next = pos
+        if axis == 0 { next.x += delta } else if axis == 1 { next.y += delta } else { next.z += delta }
+        let at_next = item_aabb_shifted(at_seg_to, next.x - seg_to.x, next.y - seg_to.y, next.z - seg_to.z)
+        if item_lava_contact_moving(cells, at_next, pos, next) {
+            return true
+        }
+        pos = next
+    }
+    false
+}
+
+priv fn ie_mth_equal(a: f64, b: f64) -> bool {
+    std.f64.abs(b - a) < IE_STEP_EPS
+}
+
+priv fn ie_span(a: ItemAabb, ax: i32) -> (f64, f64) {
+    if ax == 0 { (a.min_x, a.max_x) } else if ax == 1 { (a.min_y, a.max_y) } else { (a.min_z, a.max_z) }
+}
+
+priv fn ie_voxel_one(axis: i32, moving: ItemAabb, p: ItemAabb, dist_in: f64) -> f64 {
+    let distance = dist_in
+    if !(p.max_x - p.min_x > IE_EPS && p.max_y - p.min_y > IE_EPS && p.max_z - p.min_z > IE_EPS) {
+        return distance
+    }
+    let a = axis
+    let b = (a + 1) % 3
+    let c = (a + 2) % 3
+    let (min_b, max_b) = ie_span(moving, b)
+    let (pb_min, pb_max) = ie_span(p, b)
+    if min_b + IE_EPS >= pb_max || max_b - IE_EPS < pb_min {
+        return distance
+    }
+    let (min_c, max_c) = ie_span(moving, c)
+    let (pc_min, pc_max) = ie_span(p, c)
+    if min_c + IE_EPS >= pc_max || max_c - IE_EPS < pc_min {
+        return distance
+    }
+    let (min_a, max_a) = ie_span(moving, a)
+    let (pa_min, pa_max) = ie_span(p, a)
+    if distance > 0.0 && max_a - IE_EPS < pa_min {
+        let new_distance = pa_min - max_a
+        if new_distance >= -IE_EPS && new_distance < distance {
+            distance = new_distance
+        }
+    } else if distance < 0.0 && min_a + IE_EPS >= pa_max {
+        let new_distance = pa_max - min_a
+        if new_distance <= IE_EPS && new_distance > distance {
+            distance = new_distance
+        }
+    }
+    distance
+}
+
+priv fn ie_collide_axis(
+    axis: i32,
+    moving: ItemAabb,
+    search: ItemAabb,
+    cells: Map<i64, ItemBlockState>,
+    dist_in: f64,
+) -> f64 {
+    let distance = dist_in
+    let x0 = std.f64.floor(search.min_x - IE_EPS).to_i32() - 1
+    let x1 = std.f64.floor(search.max_x + IE_EPS).to_i32() + 1
+    let y0 = std.f64.floor(search.min_y - IE_EPS).to_i32() - 1
+    let y1 = std.f64.floor(search.max_y + IE_EPS).to_i32() + 1
+    let z0 = std.f64.floor(search.min_z - IE_EPS).to_i32() - 1
+    let z1 = std.f64.floor(search.max_z + IE_EPS).to_i32() + 1
+    for z in z0..=z1 {
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let st = ie_state_at(cells, x, y, z)
+                if st.kind != 3 {
+                    continue
+                }
+                let unit = ItemAabb {
+                    min_x: x.to_f64(),
+                    min_y: y.to_f64(),
+                    min_z: z.to_f64(),
+                    max_x: x.to_f64() + 1.0,
+                    max_y: y.to_f64() + 1.0,
+                    max_z: z.to_f64() + 1.0,
+                }
+                if !item_aabb_intersects(search, unit) {
+                    continue
+                }
+                if std.f64.abs(distance) < IE_EPS {
+                    return 0.0
+                }
+                distance = ie_voxel_one(axis, moving, unit, distance)
+            }
+        }
+    }
+    distance
+}
+
+priv fn ie_flags_for(delta: ItemVec3, movement: ItemVec3) -> ItemMoveFlags {
+    let x_blocked = delta.x != movement.x
+    let z_blocked = delta.z != movement.z
+    let vertical = delta.y != movement.y
+    ItemMoveFlags {
+        horizontal: !ie_mth_equal(delta.x, movement.x) || !ie_mth_equal(delta.z, movement.z),
+        vertical,
+        on_ground: vertical && delta.y < 0.0,
+        x_blocked,
+        z_blocked,
+    }
+}
+
+priv fn ie_collide(a: ItemAabb, delta_in: ItemVec3, cells: Map<i64, ItemBlockState>) -> (ItemVec3, ItemMoveFlags) {
+    if delta_in.x == 0.0 && delta_in.y == 0.0 && delta_in.z == 0.0 {
+        return (delta_in, ie_flags_for(delta_in, delta_in))
+    }
+    let dx = if delta_in.x < -128.0 { -128.0 } else if delta_in.x > 128.0 { 128.0 } else { delta_in.x }
+    let dy = if delta_in.y < -128.0 { -128.0 } else if delta_in.y > 128.0 { 128.0 } else { delta_in.y }
+    let dz = if delta_in.z < -128.0 { -128.0 } else if delta_in.z > 128.0 { 128.0 } else { delta_in.z }
+    let delta = ItemVec3 { x: dx, y: dy, z: dz }
+    let search = ie_aabb_expanded_towards(a, dx, dy, dz)
+    let x_first = std.f64.abs(dx) >= std.f64.abs(dz)
+    let rx = 0.0
+    let ry = 0.0
+    let rz = 0.0
+    for i in 0..3i32 {
+        let axis = if i == 0 {
+            1
+        } else if (i == 1) == x_first {
+            0
+        } else {
+            2
+        }
+        let axis_delta = if axis == 0 { dx } else if axis == 1 { dy } else { dz }
+        if axis_delta != 0.0 {
+            let moved_box = item_aabb_shifted(a, rx, ry, rz)
+            let c = ie_collide_axis(axis, moved_box, search, cells, axis_delta)
+            if axis == 0 { rx = c } else if axis == 1 { ry = c } else { rz = c }
+        }
+    }
+    let resolved = ItemVec3 { x: rx, y: ry, z: rz }
+    (resolved, ie_flags_for(delta, resolved))
+}
+
+priv fn ie_should_apply_movement(req: ItemVec3, clipped: ItemVec3) -> bool {
+    let len = clipped.x * clipped.x + clipped.y * clipped.y + clipped.z * clipped.z
+    len > 1.0e-7 || req.x * req.x + req.y * req.y + req.z * req.z - len < 1.0e-7
+}
+
+priv fn ie_move_coll_from(req: ItemVec3, clipped: ItemVec3) -> ItemMoveColl {
+    let xc = !ie_mth_equal(clipped.x, req.x)
+    let zc = !ie_mth_equal(clipped.z, req.z)
+    let vc = clipped.y != req.y
+    ItemMoveColl { x_collision: xc, z_collision: zc, vertical_collision: vc, vertical_collision_below: vc && req.y < 0.0 }
+}
+
+priv fn ie_should_restitute(req: ItemVec3, coll: ItemMoveColl) -> bool {
+    (std.f64.abs(req.y) > 0.0 && coll.vertical_collision) || coll.x_collision || coll.z_collision
+}
+
+priv fn ie_restitute(req: ItemVec3, coll: ItemMoveColl) -> ItemVec3 {
+    let restitution = 0.0
+    let after = req
+    if coll.x_collision {
+        after.x = -req.x * restitution
+    }
+    if coll.z_collision {
+        after.z = -req.z * restitution
+    }
+    if coll.vertical_collision {
+        let rest2 = if coll.vertical_collision_below { 0.0 } else { restitution }
+        after.y = (0.0 - req.y) * 1.0 * rest2
+    }
+    after
+}
+
+priv fn ie_fluid_move(mut k: ItemKinematics, mult: f64) {
+    let bump = if k.vel.y < 0.05999999865889549 { 5.0e-4f32.to_f64() } else { 0.0 }
+    k.vel = ItemVec3 { x: k.vel.x * mult, y: k.vel.y + bump, z: k.vel.z * mult }
+}
+
+/// Steps one item-entity physics tick; returns `(rest_skipped, has_requested, requested)`.
+pub fn item_step_lane(
+    mut k: ItemKinematics,
+    cells: Map<i64, ItemBlockState>,
+    lane: i32,
+) -> (bool, bool, ItemVec3) {
+    let a = item_kin_aabb(k)
+    if item_touches_fluid(cells, a, 1) && item_fluid_height(cells, a, 1) > 0.10000000149011612 {
+        ie_fluid_move(mut k, 0.9900000095367432)
+    } else if item_touches_fluid(cells, a, 2) && item_fluid_height(cells, a, 2) > 0.10000000149011612 {
+        ie_fluid_move(mut k, 0.949999988079071)
+    } else {
+        k.vel.y -= 0.04
+    }
+    let horizontal_sq = k.vel.x * k.vel.x + k.vel.z * k.vel.z
+    if k.on_ground && !(horizontal_sq > 9.999999747378752e-6) && lane % 4 != 0 {
+        k.tick_count += 1
+        return (true, false, ItemVec3 { x: 0.0, y: 0.0, z: 0.0 })
+    }
+    let requested = k.vel
+    let (movement, flags) = ie_collide(a, k.vel, cells)
+    let has_req = false
+    if ie_should_apply_movement(requested, movement) {
+        k.pos = ItemVec3 { x: k.pos.x + movement.x, y: k.pos.y + movement.y, z: k.pos.z + movement.z }
+        has_req = true
+    }
+    k.on_ground = flags.on_ground
+    let coll = ie_move_coll_from(requested, movement)
+    if ie_should_restitute(requested, coll) {
+        k.vel = ie_restitute(requested, coll)
+    }
+    let friction: f32 = if k.on_ground { 0.6f32 * 0.98f32 } else { 0.98f32 }
+    let f = friction.to_f64()
+    let fy = 0.98f32.to_f64()
+    k.vel = ItemVec3 { x: k.vel.x * f, y: k.vel.y * fy, z: k.vel.z * f }
+    if k.on_ground && k.vel.y < 0.0 {
+        k.vel.y *= -0.5
+    }
+    k.tick_count += 1
+    (false, has_req, requested)
+}
+
+pub fn item_is_mergable(s: ItemMergeView) -> bool {
+    s.count > 0 && s.pickup != 32767 && s.age != -32768 && s.age < 6000 && s.count < s.max_stack
+}
+
+pub fn item_are_mergable(a: ItemMergeView, b: ItemMergeView, same_item: bool) -> bool {
+    if b.count + a.count > b.max_stack { false } else { same_item }
+}
+
+priv fn ie_merge_count(to_count: i32, to_max: i32, from_count: i32) -> i32 {
+    let room = (if to_max > 64 { 64 } else { to_max }) - to_count
+    if room < from_count { room } else { from_count }
+}
+
+pub fn item_try_merge(
+    mut a: ItemMergeView,
+    mut b: ItemMergeView,
+    same_target: bool,
+    same_item: bool,
+) -> bool {
+    if !(same_target && item_are_mergable(a, b, same_item)) {
+        return false
+    }
+    if b.count < a.count {
+        let delta = ie_merge_count(a.count, a.max_stack, b.count)
+        a.count += delta
+        b.count -= delta
+        if b.pickup > a.pickup { a.pickup = b.pickup }
+        if b.age < a.age { a.age = b.age }
+    } else {
+        let delta = ie_merge_count(b.count, b.max_stack, a.count)
+        b.count += delta
+        a.count -= delta
+        if a.pickup > b.pickup { b.pickup = a.pickup }
+        if a.age < b.age { b.age = a.age }
+    }
+    true
+}
+
+/// Scans `items[1..]` for merge candidates overlapping `items[0]`'s scan box.
+/// Returns `true` when the merge gate fired (`is_mergable && tick % rate == 0`).
+pub fn item_scan_merge(
+    mut items: Vec<ItemMergeView>,
+    boxes: [ItemAabb],
+    tick: i32,
+    moved: bool,
+) -> bool {
+    let rate = if moved { 2 } else { 40 }
+    let gate = item_is_mergable(items[0u64]) && (tick % rate == 0)
+    if !gate {
+        return false
+    }
+    let s = boxes[0u64]
+    let scan = ItemAabb {
+        min_x: s.min_x - 0.5,
+        min_y: s.min_y,
+        min_z: s.min_z - 0.5,
+        max_x: s.max_x + 0.5,
+        max_y: s.max_y,
+        max_z: s.max_z + 0.5,
+    }
+    let candidates: Vec<u64> = []
+    for j in 1..items.len() {
+        if item_aabb_intersects(scan, boxes[j]) && item_is_mergable(items[j]) {
+            candidates.push(j)
+        }
+    }
+    for ci in 0..candidates.len() {
+        let j = candidates[ci]
+        if !item_is_mergable(items[j]) {
+            continue
+        }
+        let same_target = items[0u64].target == items[j].target
+        let same_item = items[0u64].item == items[j].item
+        let head = items[0u64]
+        let tail = items[j]
+        let _ = item_try_merge(mut head, mut tail, same_target, same_item)
+        items[0u64] = head
+        items[j] = tail
+        if items[0u64].count <= 0 {
+            break
+        }
+    }
+    true
+}
+
+/// Evaluates `ItemEntity.hurtServer` using registry-backed `damage_resistant`
+/// and `#minecraft:bypasses_invulnerability` tags.
+pub fn item_apply_hurt(
+    rec: view xb_data.ItemRecord,
+    tags: xb_data.TagRegistry,
+    dmg_type_id: u32,
+    health: i32,
+    damage: f32,
+    invulnerable: bool,
+) -> ItemHurtResult {
+    let bypass = tags.tag_contains("minecraft:damage_type", "bypasses_invulnerability", dmg_type_id)
+    if invulnerable && !bypass {
+        return ItemHurtResult { accepted: false, health, destroyed: false }
+    }
+    let info = item_defaults_from_record(rec)
+    let can_hurt = true
+    if info.has_damage_resistant {
+        if !info.damage_resistant_types.is_empty() {
+            for i in 0..info.damage_resistant_types.len() {
+                let raw = info.damage_resistant_types[i]
+                let tag_name = if raw.starts_with("#") { raw[1u64..raw.len()].clone() } else { raw }
+                if tags.tag_contains("minecraft:damage_type", tag_name, dmg_type_id) {
+                    can_hurt = false
+                }
+            }
+        } else if info.raw_is_fire && tags.tag_contains("minecraft:damage_type", "is_fire", dmg_type_id) {
+            can_hurt = false
+        } else if info.raw_is_explosion && tags.tag_contains("minecraft:damage_type", "is_explosion", dmg_type_id) {
+            can_hurt = false
+        }
+    }
+    if !can_hurt {
+        return ItemHurtResult { accepted: false, health, destroyed: false }
+    }
+    let next_health = (health.to_f32() - damage).to_i32()
+    ItemHurtResult { accepted: true, health: next_health, destroyed: next_health <= 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Focused conversion / removal tests
+// ---------------------------------------------------------------------------
+
+priv fn ie_test_ench_registry() -> EnchantmentRegistry {
+    let r = EnchantmentRegistry.new()
+    let sharp = EnchantDef.new("minecraft:sharpness", 5, 10, 1)
+    sharp.min_cost_base = 1
+    sharp.min_cost_per_level = 11
+    sharp.max_cost_base = 21
+    sharp.max_cost_per_level = 11
+    sharp.supported_ids.push(1u32)
+    sharp.supported_names.push("minecraft:diamond_sword")
+    r.defs.push(move sharp)
+    r.by_name.insert("minecraft:sharpness", 0)
+
+    let unb = EnchantDef.new("minecraft:unbreaking", 3, 5, 2)
+    unb.min_cost_base = 5
+    unb.min_cost_per_level = 8
+    unb.max_cost_base = 55
+    unb.max_cost_per_level = 8
+    unb.supported_ids.push(1u32)
+    unb.supported_names.push("minecraft:diamond_sword")
+    r.defs.push(move unb)
+    r.by_name.insert("minecraft:unbreaking", 1)
+
+    let vanish = EnchantDef.new("minecraft:vanishing_curse", 1, 25, 8)
+    vanish.min_cost_base = 25
+    vanish.min_cost_per_level = 0
+    vanish.max_cost_base = 50
+    vanish.max_cost_per_level = 0
+    vanish.supported_ids.push(1u32)
+    vanish.supported_names.push("minecraft:diamond_sword")
+    r.defs.push(move vanish)
+    r.by_name.insert("minecraft:vanishing_curse", 2)
+    r.curse_ids.push(2)
+    let cur: Vec<i32> = [2]
+    r.tag_ids.insert("minecraft:curse", move cur)
+
+    for _ in 0..4 {
+        let empty_ids: Vec<u32> = []
+        let empty_names: Vec<str> = []
+        r.item_names.push("")
+        r.enchantability.push(-1)
+        r.repairable_ids.push(move empty_ids)
+        r.repairable_names.push(move empty_names)
+        r.item_defaults.push(item_defaults_air())
+    }
+    r.item_ids.insert("minecraft:diamond_sword", 1u32)
+    r.item_names[1u64] = "minecraft:diamond_sword"
+    r.enchantability[1u64] = 10
+    let sword_def = item_defaults_air()
+    sword_def.name = "minecraft:diamond_sword"
+    sword_def.id = 1u32
+    sword_def.max_stack = 1
+    sword_def.max_damage = 1561
+    sword_def.has_max_damage = true
+    sword_def.has_damage = true
+    r.item_defaults[1u64] = move sword_def
+
+    r.item_ids.insert("minecraft:enchanted_book", 2u32)
+    r.item_names[2u64] = "minecraft:enchanted_book"
+    let ebk_def = item_defaults_air()
+    ebk_def.name = "minecraft:enchanted_book"
+    ebk_def.id = 2u32
+    ebk_def.max_stack = 1
+    ebk_def.has_stored_enchantments = true
+    r.item_defaults[2u64] = move ebk_def
+
+    r.item_ids.insert("minecraft:book", 3u32)
+    r.item_names[3u64] = "minecraft:book"
+    let bk_def = item_defaults_air()
+    bk_def.name = "minecraft:book"
+    bk_def.id = 3u32
+    bk_def.max_stack = 64
+    r.item_defaults[3u64] = move bk_def
+    move r
+}
+
+test "menu_stack preserves rich custom_name and unextracted enchants on non-name anvil edit" {
+    let reg = ie_test_ench_registry()
+    let (tags, items) = me_tags_items_for_ench_reg(reg)
+    let rich = "{\"text\":\"Solaris\",\"color\":\"gold\",\"italic\":false}"
+
+    let sword = ItemStack.new_tool(1u32, 1561u16)
+    sword.components.put_str("minecraft:custom_name", rich.clone())
+    let raw_e = xb_nbt.NbtCompound.new()
+    raw_e.put_int("minecraft:sharpness", 3)
+    sword.components.put_compound("minecraft:enchantments", move raw_e)
+    let extra = xb_nbt.NbtCompound.new()
+    extra.put_int("keep", 7)
+    sword.components.put_compound("minecraft:custom_data", move extra)
+
+    let book = ItemStack.new(2u32, 1u8, 1u8)
+    let stored = xb_nbt.NbtCompound.new()
+    stored.put_int("minecraft:unbreaking", 2)
+    book.components.put_compound("minecraft:stored_enchantments", move stored)
+
+    let left_ms = menu_stack_from_item_stack(reg, sword)
+    let right_ms = menu_stack_from_item_stack(reg, book)
+    assert left_ms.has_enchants && left_ms.enchants.len() == 1u64
+    assert !left_ms.components.contains("minecraft:enchantments")
+    assert right_ms.has_stored && right_ms.enchants.len() == 1u64
+    assert !right_ms.components.contains("minecraft:stored_enchantments")
+
+    let .Some(res) = engine_anvil_compute(reg, tags, items, left_ms, right_ms, "Solaris", "Solaris", false) else {
+        assert false
+        return
+    }
+    assert !res.only_renaming
+    let out = menu_stack_to_item_stack(reg, move res.stack)
+    assert out.components.get_str("minecraft:custom_name") is .Some(cn) && cn == rich
+    assert out.components.get_compound("minecraft:custom_data") is .Some(cd) && cd.get_int("keep") is .Some(kv) && kv == 7
+    assert level_of(out, "minecraft:sharpness") == 3
+    assert level_of(out, "minecraft:unbreaking") == 2
+    assert !out.components.contains("minecraft:enchantments")
+    assert !out.components.contains("minecraft:stored_enchantments")
+}
+
+test "menu_stack handles explicit rename and clear without stale custom_name" {
+    let reg = ie_test_ench_registry()
+    let (tags, items) = me_tags_items_for_ench_reg(reg)
+    let rich = "{\"text\":\"A\\\"B\",\"color\":\"aqua\",\"bold\":true}"
+
+    let sword = ItemStack.new_tool(1u32, 1561u16)
+    sword.components.put_str("minecraft:custom_name", rich.clone())
+
+    let rt = menu_stack_to_item_stack(reg, menu_stack_from_item_stack(reg, sword))
+    assert rt.components.get_str("minecraft:custom_name") is .Some(cn) && cn == rich
+
+    let left_ms = menu_stack_from_item_stack(reg, rt)
+    let .Some(renamed) = engine_anvil_compute(reg, tags, items, menu_stack_clone(left_ms), menu_stack_empty(), "Dawnbreaker", "A\"B", false) else {
+        assert false
+        return
+    }
+    let out_renamed = menu_stack_to_item_stack(reg, move renamed.stack)
+    assert out_renamed.components.get_str("minecraft:custom_name") is .Some(rn) && rn == "{\"text\":\"Dawnbreaker\"}"
+
+    let .Some(cleared) = engine_anvil_compute(reg, tags, items, left_ms, menu_stack_empty(), "", "A\"B", false) else {
+        assert false
+        return
+    }
+    let out_cleared = menu_stack_to_item_stack(reg, move cleared.stack)
+    assert !out_cleared.components.contains("minecraft:custom_name")
+    let after = menu_stack_from_item_stack(reg, out_cleared)
+    assert !after.has_custom_name && after.custom_name.is_empty()
+}
+
+test "grindstone and cleared flags do not resurrect stale enchants" {
+    let reg = ie_test_ench_registry()
+    let (tags, items) = me_tags_items_for_ench_reg(reg)
+    let rich = "{\"text\":\"Cursed\",\"color\":\"red\"}"
+
+    let sword = ItemStack.new_tool(1u32, 1561u16)
+    sword.components.put_str("minecraft:custom_name", rich.clone())
+    let raw_e = xb_nbt.NbtCompound.new()
+    raw_e.put_int("minecraft:sharpness", 3)
+    raw_e.put_int("minecraft:vanishing_curse", 1)
+    sword.components.put_compound("minecraft:enchantments", move raw_e)
+    sword.components.put_int("minecraft:repair_cost", 3)
+
+    let top_ms = menu_stack_from_item_stack(reg, sword)
+    let .Some(gs_ms) = engine_grindstone_compute(reg, tags, items, top_ms, menu_stack_empty()) else {
+        assert false
+        return
+    }
+    let gs_out = menu_stack_to_item_stack(reg, move gs_ms)
+    assert gs_out.components.get_str("minecraft:custom_name") is .Some(cn) && cn == rich
+    assert level_of(gs_out, "minecraft:sharpness") == 0
+    assert level_of(gs_out, "minecraft:vanishing_curse") == 1
+    assert !gs_out.components.contains("minecraft:enchantments")
+    let gs_again = menu_stack_from_item_stack(reg, gs_out)
+    assert gs_again.enchants.len() == 1u64
+
+    let book = ItemStack.new(2u32, 1u8, 1u8)
+    let stored = xb_nbt.NbtCompound.new()
+    stored.put_int("minecraft:unbreaking", 2)
+    book.components.put_compound("minecraft:stored_enchantments", move stored)
+    let .Some(bk_ms) = engine_grindstone_compute(reg, tags, items, menu_stack_from_item_stack(reg, book), menu_stack_empty()) else {
+        assert false
+        return
+    }
+    let bk_out = menu_stack_to_item_stack(reg, move bk_ms)
+    assert bk_out.item_id == 3u32
+    assert bk_out.enchants.is_empty()
+    assert !bk_out.components.contains("minecraft:stored_enchantments")
+    assert !bk_out.components.contains("minecraft:enchantments")
+
+    let stale = menu_stack_empty()
+    stale.item = "minecraft:diamond_sword"
+    stale.item_id = 1u32
+    stale.count = 1
+    let stale_e = xb_nbt.NbtCompound.new()
+    stale_e.put_int("minecraft:sharpness", 4)
+    stale.components.put_compound("minecraft:enchantments", move stale_e)
+    let stale_out = menu_stack_to_item_stack(reg, move stale)
+    assert stale_out.enchants.is_empty()
+    assert !stale_out.components.contains("minecraft:enchantments")
+
+    let unk = ItemStack.new_tool(1u32, 1561u16)
+    let unk_e = xb_nbt.NbtCompound.new()
+    unk_e.put_int("minecraft:custom_mod_ench", 2)
+    unk.components.put_compound("minecraft:enchantments", move unk_e)
+    let unk_rt = menu_stack_to_item_stack(reg, menu_stack_from_item_stack(reg, unk))
+    assert level_of(unk_rt, "minecraft:custom_mod_ench") == 2
+    assert !unk_rt.components.contains("minecraft:enchantments")
+    let .Some(unk_gs) = engine_grindstone_compute(reg, tags, items, menu_stack_from_item_stack(reg, unk_rt), menu_stack_empty()) else {
+        assert false
+        return
+    }
+    let unk_gs_out = menu_stack_to_item_stack(reg, move unk_gs)
+    assert unk_gs_out.enchants.is_empty()
+    assert !unk_gs_out.components.contains("minecraft:enchantments")
+}

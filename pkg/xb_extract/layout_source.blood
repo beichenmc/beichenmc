@@ -1,0 +1,1462 @@
+/// Embedded Java 25 runtime layout extractor source (`XbLayout.java`).
+///
+/// Provides `layout_source() -> str`, returning a self-contained helper class
+/// that transforms official Minecraft data-generator output (`--all`) and the
+/// verified unbundled server JAR into XBeichen's runtime asset layout without
+/// static game data, Rust dependencies, decompilation, or existing caches.
+namespace xb_extract
+
+priv const XB_LAYOUT_JAVA: str = """
+// Self-contained Java 25 runtime asset layout builder for XBeichen.
+//
+// Run after XbRegistries and the official server data generator (`--all`).
+// Compile as XbLayout.java with the server JAR and its libraries (Gson) on the classpath:
+//   javac -proc:none -nowarn -d <classesDir> -cp <serverAndLibs> XbLayout.java
+// Invoke with three absolute paths:
+//   java -Xmx2g -Duser.timezone=UTC -cp <serverAndLibs>:<classesDir> XbLayout \\
+//      <ABSOLUTE_OUT_ROOT> <ABSOLUTE_GENERATED_DIR> <ABSOLUTE_UNBUNDLED_JAR>
+//
+// Owned by XbRegistries (read-only here, never overwritten or deleted):
+//   meta.json
+//   data/meta.json
+//   data/blocks.json
+//   data/items.json
+//   data/entities.json
+//   data/entity_data.json
+//   data/entity_events.json
+//   data/synced_registries.json
+//   data/tags.json
+//   loot/requires_correct_tool.txt
+//
+// Written by XbLayout under <ABSOLUTE_OUT_ROOT>:
+//   data/registries.json
+//   data/packets.json
+//   data/commands.json
+//   data/datapack.json (when emitted by generated/reports/)
+//   data/en_us.json
+//   data/command_roots.txt
+//   data/datapack_ids/{loot_table,predicate,dialog,worldgen_template_pool,worldgen_feature,recipe}.txt
+//   data/block_transformer/**
+//   data/recipe/**
+//   data/loot_table/**
+//   loot/{archaeology,barrels,blocks,brush,carve,charged_creeper,chests,dispensers,
+//         entities,equipment,pots,shearing,spawners,till,trades,trade_sets,trade_tags,
+//         enchantment_provider,predicate,context_int_provider,context_float_provider}/**
+//   loot/gameplay/{fishing.json,fishing/**,piglin_bartering.json,sniffer_digging.json,
+//                  cat_morning_gift.json,hero_of_the_village/**,armadillo_shed.json,
+//                  chicken_lay.json,panda_sneeze.json,turtle_grow.json}
+//   loot/harvest/{beehive.json,cave_vine.json,sweet_berry_bush.json}
+//   loot/smelting.json
+//   advancements/advancement/**/*.json
+//   worldgen/structure/**/*.nbt
+//   worldgen/worldgen/<17 kinds>/**/*.json
+//   worldgen/tags/worldgen/**/*.json
+//   worldgen/dimension/{overworld,the_nether,the_end}.json
+//   world/trial_spawner/**
+//   world/dimension_types.json
+//   world/biome_attributes.json
+//   world/timelines.json
+//   menu/{recipes,stonecutting,brewing,cooking,fuel,enchant_tags}.json
+//   player/entity_metadata.json
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitResult;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.Enumeration;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TimeZone;
+import java.util.TreeMap;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+
+public class XbLayout {
+   private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
+   private static final Gson PRETTY_GSON = new GsonBuilder()
+      .disableHtmlEscaping()
+      .setPrettyPrinting()
+      .create();
+
+   private static final Comparator<String> UTF8_ORDER = (a, b) -> Arrays.compareUnsigned(
+      a.getBytes(StandardCharsets.UTF_8),
+      b.getBytes(StandardCharsets.UTF_8)
+   );
+
+   private static final long MAX_ZIP_ENTRY_BYTES = 64L * 1024L * 1024L;
+   private static final int MAX_CONTEXT_PROVIDER_DEPTH = 32;
+   private static final String FAST_COOKING_CONDITION = "minecraft:block/fast_cooking";
+
+   private static final Set<String> PROTECTED_REL_PATHS = Set.of(
+      "meta.json",
+      "data/meta.json",
+      "data/blocks.json",
+      "data/items.json",
+      "data/entities.json",
+      "data/entity_data.json",
+      "data/entity_events.json",
+      "data/synced_registries.json",
+      "data/tags.json",
+      "loot/requires_correct_tool.txt"
+   );
+
+   private static final Set<String> WORLDGEN_JSON_KINDS = Set.of(
+      "biome",
+      "block_state_provider",
+      "carver",
+      "density_function",
+      "feature",
+      "flat_level_generator_preset",
+      "material_condition",
+      "material_rule",
+      "multi_noise_biome_source_parameter_list",
+      "noise",
+      "noise_settings",
+      "placed_feature",
+      "processor_list",
+      "structure",
+      "structure_set",
+      "template_pool",
+      "world_preset"
+   );
+
+   private static final List<String> DIMENSIONS = List.of(
+      "minecraft:overworld",
+      "minecraft:the_nether",
+      "minecraft:the_end"
+   );
+
+   private static final Set<String> BIOME_GAMEPLAY_KEYS = Set.of(
+      "minecraft:gameplay/can_pillager_patrol_spawn",
+      "minecraft:gameplay/increased_fire_burnout",
+      "minecraft:gameplay/snow_golem_melts"
+   );
+
+   private static final List<String> GAMEPLAY_LOOT_ENTRIES = List.of(
+      "fishing.json",
+      "fishing",
+      "piglin_bartering.json",
+      "sniffer_digging.json",
+      "cat_morning_gift.json",
+      "hero_of_the_village",
+      "armadillo_shed.json",
+      "chicken_lay.json",
+      "panda_sneeze.json",
+      "turtle_grow.json"
+   );
+
+   private static final List<String> HARVEST_LOOT_FILES = List.of(
+      "beehive.json",
+      "cave_vine.json",
+      "sweet_berry_bush.json"
+   );
+
+   private record DirMapping(String srcRel, String dstRel) {}
+
+   private static final List<DirMapping> LOOT_TREE_MAPPINGS = List.of(
+      new DirMapping("loot_table/archaeology", "archaeology"),
+      new DirMapping("loot_table/barrels", "barrels"),
+      new DirMapping("loot_table/blocks", "blocks"),
+      new DirMapping("loot_table/brush", "brush"),
+      new DirMapping("loot_table/carve", "carve"),
+      new DirMapping("loot_table/charged_creeper", "charged_creeper"),
+      new DirMapping("loot_table/chests", "chests"),
+      new DirMapping("loot_table/dispensers", "dispensers"),
+      new DirMapping("loot_table/entities", "entities"),
+      new DirMapping("loot_table/equipment", "equipment"),
+      new DirMapping("loot_table/pots", "pots"),
+      new DirMapping("loot_table/shearing", "shearing"),
+      new DirMapping("loot_table/spawners", "spawners"),
+      new DirMapping("loot_table/till", "till"),
+      new DirMapping("villager_trade", "trades"),
+      new DirMapping("trade_set", "trade_sets"),
+      new DirMapping("tags/villager_trade", "trade_tags"),
+      new DirMapping("enchantment_provider", "enchantment_provider"),
+      new DirMapping("predicate", "predicate"),
+      new DirMapping("context_int_provider", "context_int_provider"),
+      new DirMapping("context_float_provider", "context_float_provider")
+   );
+
+   private static final List<DirMapping> DATAPACK_ID_LISTS = List.of(
+      new DirMapping("loot_table", "loot_table"),
+      new DirMapping("predicate", "predicate"),
+      new DirMapping("dialog", "dialog"),
+      new DirMapping("worldgen/template_pool", "worldgen_template_pool"),
+      new DirMapping("worldgen/feature", "worldgen_feature")
+   );
+
+   private record IdRow(String id, JsonObject json) {}
+
+   public static void main(String[] args) throws Exception {
+      if (args.length != 3) {
+         throw new IllegalArgumentException(
+            "Expected 3 arguments: <ABSOLUTE_OUT_ROOT> <ABSOLUTE_GENERATED_DIR> <ABSOLUTE_UNBUNDLED_JAR>"
+         );
+      }
+      TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+      Locale.setDefault(Locale.ROOT);
+
+      Path outRoot = requireAbsoluteNormalized(args[0], "ABSOLUTE_OUT_ROOT");
+      Path generatedDir = requireAbsoluteNormalized(args[1], "ABSOLUTE_GENERATED_DIR");
+      Path unbundledJar = requireAbsoluteNormalized(args[2], "ABSOLUTE_UNBUNDLED_JAR");
+
+      if (!Files.isDirectory(generatedDir)) {
+         throw new IllegalArgumentException("Generated directory does not exist: " + generatedDir);
+      }
+      if (!Files.isDirectory(generatedDir.resolve("reports"))) {
+         throw new IllegalArgumentException("Missing generated/reports directory: " + generatedDir);
+      }
+      if (!Files.isDirectory(generatedDir.resolve("data/minecraft"))) {
+         throw new IllegalArgumentException("Missing generated/data/minecraft directory: " + generatedDir);
+      }
+      if (!Files.isRegularFile(unbundledJar) || Files.isSymbolicLink(unbundledJar)) {
+         throw new IllegalArgumentException("Unbundled server JAR is not a regular file: " + unbundledJar);
+      }
+      if (Files.isSymbolicLink(outRoot)) {
+         throw new IllegalStateException("Refusing symlink output root: " + outRoot);
+      }
+      Files.createDirectories(outRoot);
+
+      try (ZipFile jar = new ZipFile(unbundledJar.toFile(), StandardCharsets.UTF_8)) {
+         extractData(outRoot, generatedDir, jar);
+         extractLoot(outRoot, generatedDir);
+         extractAdvancements(outRoot, generatedDir);
+         extractWorldgen(outRoot, jar);
+         extractWorld(outRoot, generatedDir);
+         extractMenu(outRoot, generatedDir);
+         extractEntityMetadataFixture(outRoot);
+      }
+      System.out.println("XbLayout done -> " + outRoot);
+   }
+
+   // ------------------------------------------------------------------ data/
+
+   private static void extractData(Path outRoot, Path generatedDir, ZipFile jar) throws IOException {
+      Path dataOut = outRoot.resolve("data");
+      ensureSafeDir(outRoot, dataOut);
+
+      Path reports = generatedDir.resolve("reports");
+      copyFileToOut(outRoot, requireFile(reports.resolve("registries.json")), dataOut.resolve("registries.json"));
+      copyFileToOut(outRoot, requireFile(reports.resolve("packets.json")), dataOut.resolve("packets.json"));
+      Path commandsReport = requireFile(reports.resolve("commands.json"));
+      copyFileToOut(outRoot, commandsReport, dataOut.resolve("commands.json"));
+
+      Path datapackReport = reports.resolve("datapack.json");
+      if (Files.isRegularFile(datapackReport) && !Files.isSymbolicLink(datapackReport)) {
+         copyFileToOut(outRoot, datapackReport, dataOut.resolve("datapack.json"));
+      }
+
+      extractLangEnUs(outRoot, jar, dataOut.resolve("en_us.json"));
+      extractCommandRoots(outRoot, commandsReport, dataOut.resolve("command_roots.txt"));
+
+      Path mcData = generatedDir.resolve("data/minecraft");
+      Path dpOut = dataOut.resolve("datapack_ids");
+      ensureSafeDir(outRoot, dpOut);
+      for (DirMapping mapping : DATAPACK_ID_LISTS) {
+         Path base = mcData.resolve(mapping.srcRel());
+         List<String> ids = collectResourceIds(base);
+         writeUtf8ToOut(outRoot, dpOut.resolve(mapping.dstRel() + ".txt"), joinLines(ids));
+      }
+      extractLearnableRecipeIds(outRoot, mcData.resolve("recipe"), dpOut.resolve("recipe.txt"));
+
+      replaceTree(outRoot, requireDir(mcData.resolve("block_transformer")), dataOut.resolve("block_transformer"), false);
+      replaceTree(outRoot, requireDir(mcData.resolve("recipe")), dataOut.resolve("recipe"), false);
+      replaceTree(outRoot, requireDir(mcData.resolve("loot_table")), dataOut.resolve("loot_table"), false);
+   }
+
+   private static void extractLangEnUs(Path outRoot, ZipFile jar, Path dst) throws IOException {
+      byte[] langBytes = readRequiredZipEntry(jar, "assets/minecraft/lang/en_us.json");
+      JsonObject rawLang = parseJsonObject(langBytes, "assets/minecraft/lang/en_us.json");
+      TreeMap<String, String> langMap = new TreeMap<>(UTF8_ORDER);
+      for (Map.Entry<String, JsonElement> e : rawLang.entrySet()) {
+         JsonElement val = e.getValue();
+         if (!val.isJsonPrimitive() || !val.getAsJsonPrimitive().isString()) {
+            throw new IllegalStateException("en_us.json value for key '" + e.getKey() + "' is not a string");
+         }
+         langMap.put(e.getKey(), val.getAsString());
+      }
+
+      ZipEntry depEntry = findZipEntry(jar, "assets/minecraft/lang/deprecated.json");
+      if (depEntry != null) {
+         byte[] depBytes = readZipEntryBounded(jar, depEntry);
+         JsonObject dep = parseJsonObject(depBytes, "assets/minecraft/lang/deprecated.json");
+         if (dep.has("removed") && !dep.get("removed").isJsonNull()) {
+            JsonArray removed = dep.getAsJsonArray("removed");
+            for (JsonElement el : removed) {
+               if (!el.isJsonPrimitive() || !el.getAsJsonPrimitive().isString()) {
+                  throw new IllegalStateException("deprecated.json removed entry is not a string");
+               }
+               langMap.remove(el.getAsString());
+            }
+         }
+         if (dep.has("renamed") && !dep.get("renamed").isJsonNull()) {
+            JsonObject renamed = dep.getAsJsonObject("renamed");
+            for (Map.Entry<String, JsonElement> e : renamed.entrySet()) {
+               JsonElement targetEl = e.getValue();
+               if (!targetEl.isJsonPrimitive() || !targetEl.getAsJsonPrimitive().isString()) {
+                  throw new IllegalStateException("deprecated.json renamed target for '" + e.getKey() + "' is not a string");
+               }
+               String from = e.getKey();
+               String to = targetEl.getAsString();
+               String existing = langMap.remove(from);
+               if (existing != null) {
+                  langMap.put(to, existing);
+               } else {
+                  langMap.remove(to);
+               }
+            }
+         }
+      }
+
+      JsonObject out = new JsonObject();
+      for (Map.Entry<String, String> e : langMap.entrySet()) {
+         out.addProperty(e.getKey(), e.getValue());
+      }
+      writeUtf8ToOut(outRoot, dst, GSON.toJson(out) + "\\n");
+   }
+
+   private static void extractCommandRoots(Path outRoot, Path commandsReport, Path dst) throws IOException {
+      JsonObject root = parseJsonObject(commandsReport);
+      if (!root.has("children") || !root.get("children").isJsonObject()) {
+         throw new IllegalStateException("commands.json missing children object");
+      }
+      List<String> keys = new ArrayList<>(root.getAsJsonObject("children").keySet());
+      keys.sort(UTF8_ORDER);
+      writeUtf8ToOut(outRoot, dst, joinLines(keys));
+   }
+
+   private static List<String> collectResourceIds(Path base) throws IOException {
+      List<Path> files = new ArrayList<>();
+      collectFilesWithExt(base, ".json", files);
+      List<String> ids = new ArrayList<>(files.size());
+      for (Path p : files) {
+         String relUnix = toUnixRel(base, p);
+         ids.add("minecraft:" + stripJsonExt(relUnix));
+      }
+      ids.sort(UTF8_ORDER);
+      return ids;
+   }
+
+   private static void extractLearnableRecipeIds(Path outRoot, Path recipeBase, Path dst) throws IOException {
+      List<Path> files = new ArrayList<>();
+      collectFilesWithExt(recipeBase, ".json", files);
+      List<String> ids = new ArrayList<>();
+      for (Path p : files) {
+         JsonObject j = parseJsonObject(p);
+         String ty = optString(j, "type", "");
+         if (ty.equals("minecraft:brewing")
+            || ty.equals("minecraft:crafting_decorated_pot")
+            || ty.startsWith("minecraft:crafting_special_")) {
+            continue;
+         }
+         ids.add("minecraft:" + stripJsonExt(toUnixRel(recipeBase, p)));
+      }
+      ids.sort(UTF8_ORDER);
+      writeUtf8ToOut(outRoot, dst, joinLines(ids));
+   }
+
+   // ------------------------------------------------------------------ loot/
+
+   private static void extractLoot(Path outRoot, Path generatedDir) throws IOException {
+      Path mcGen = generatedDir.resolve("data/minecraft");
+      Path dataRoot = generatedDir.resolve("data");
+      Path lootOut = outRoot.resolve("loot");
+      ensureSafeDir(outRoot, lootOut);
+
+      for (DirMapping mapping : LOOT_TREE_MAPPINGS) {
+         replaceTree(outRoot, requireDir(mcGen.resolve(mapping.srcRel())), lootOut.resolve(mapping.dstRel()), false);
+      }
+
+      Path gpSrc = requireDir(mcGen.resolve("loot_table/gameplay"));
+      Path gpDst = lootOut.resolve("gameplay");
+      clearDirForReplace(outRoot, gpDst);
+      for (String rel : GAMEPLAY_LOOT_ENTRIES) {
+         Path safeRel = validateSafeRelPath(rel);
+         Path s = gpSrc.resolve(safeRel);
+         Path d = gpDst.resolve(safeRel);
+         if (Files.isSymbolicLink(s)) {
+            throw new IllegalStateException("Refusing symlink gameplay loot entry: " + s);
+         }
+         if (Files.isDirectory(s)) {
+            copyTree(outRoot, s, d, false);
+         } else if (Files.isRegularFile(s)) {
+            copyFileToOut(outRoot, s, d);
+         } else {
+            throw new IllegalStateException("Missing expected gameplay loot table: " + s);
+         }
+      }
+
+      Path hvSrc = requireDir(mcGen.resolve("loot_table/harvest"));
+      Path hvDst = lootOut.resolve("harvest");
+      clearDirForReplace(outRoot, hvDst);
+      for (String rel : HARVEST_LOOT_FILES) {
+         Path safeRel = validateSafeRelPath(rel);
+         copyFileToOut(outRoot, requireFile(hvSrc.resolve(safeRel)), hvDst.resolve(safeRel));
+      }
+
+      extractSmeltingJson(outRoot, mcGen.resolve("recipe"), dataRoot, lootOut.resolve("smelting.json"));
+   }
+
+   private static void extractSmeltingJson(Path outRoot, Path recipeDir, Path dataRoot, Path dst) throws IOException {
+      requireDir(recipeDir);
+      List<Path> recipeFiles = new ArrayList<>();
+      try (var stream = Files.list(recipeDir)) {
+         for (Path p : stream.toList()) {
+            if (Files.isSymbolicLink(p)) {
+               continue;
+            }
+            if (Files.isRegularFile(p) && p.getFileName().toString().endsWith(".json")) {
+               recipeFiles.add(p);
+            }
+         }
+      }
+      recipeFiles.sort((a, b) -> UTF8_ORDER.compare(a.getFileName().toString(), b.getFileName().toString()));
+
+      TreeMap<String, String> smelt = new TreeMap<>(UTF8_ORDER);
+      for (Path p : recipeFiles) {
+         JsonObject j = parseJsonObject(p);
+         String ty = optString(j, "type", "");
+         if (!ty.equals("minecraft:smelting") && !ty.equals("smelting")) {
+            continue;
+         }
+         if (!j.has("result") || j.get("result").isJsonNull()) {
+            throw new IllegalStateException(p + ": missing result");
+         }
+         String resultId = parseSmeltingResultId(p, j.get("result"));
+         if (!j.has("ingredient") || j.get("ingredient").isJsonNull()) {
+            throw new IllegalStateException(p + ": missing ingredient");
+         }
+         List<String> items = expandIngredientItems(dataRoot, j.get("ingredient"));
+         for (String item : items) {
+            String prev = smelt.get(item);
+            if (prev != null && !prev.equals(resultId)) {
+               throw new IllegalStateException(p + ": " + item + " already smelts to " + prev + ", not " + resultId);
+            }
+            smelt.put(item, resultId);
+         }
+      }
+
+      StringBuilder sb = new StringBuilder();
+      sb.append("{\\n");
+      int idx = 0;
+      int total = smelt.size();
+      for (Map.Entry<String, String> e : smelt.entrySet()) {
+         sb.append(GSON.toJson(e.getKey()));
+         sb.append(": ");
+         sb.append(GSON.toJson(e.getValue()));
+         if (idx + 1 < total) {
+            sb.append(',');
+         }
+         sb.append('\\n');
+         idx++;
+      }
+      sb.append("}\\n");
+      writeUtf8ToOut(outRoot, dst, sb.toString());
+   }
+
+   private static String parseSmeltingResultId(Path source, JsonElement resVal) {
+      if (resVal.isJsonPrimitive() && resVal.getAsJsonPrimitive().isString()) {
+         return resVal.getAsString();
+      }
+      if (resVal.isJsonObject()) {
+         JsonObject obj = resVal.getAsJsonObject();
+         if (obj.has("count") && !obj.get("count").isJsonNull()) {
+            JsonElement countEl = obj.get("count");
+            if (!countEl.isJsonPrimitive() || !countEl.getAsJsonPrimitive().isNumber()) {
+               throw new IllegalStateException(source + ": smelting count is not numeric");
+            }
+            double count = countEl.getAsDouble();
+            if (count != 1.0) {
+               throw new IllegalStateException(source + ": smelting count " + countEl + " != 1");
+            }
+         }
+         String id = optString(obj, "id", null);
+         if (id == null) {
+            id = optString(obj, "item", null);
+         }
+         if (id == null || id.isEmpty()) {
+            throw new IllegalStateException(source + ": missing smelting result id");
+         }
+         return id;
+      }
+      throw new IllegalStateException(source + ": unexpected smelting result shape");
+   }
+
+   private static List<String> expandIngredientItems(Path dataRoot, JsonElement ing) throws IOException {
+      if (ing.isJsonPrimitive() && ing.getAsJsonPrimitive().isString()) {
+         String s = ing.getAsString();
+         if (s.startsWith("#")) {
+            return expandItemTag(dataRoot, s.substring(1), new HashSet<>(), 0);
+         }
+         return List.of(s);
+      }
+      if (ing.isJsonArray()) {
+         List<String> out = new ArrayList<>();
+         for (JsonElement el : ing.getAsJsonArray()) {
+            out.addAll(expandIngredientItems(dataRoot, el));
+         }
+         return out;
+      }
+      if (ing.isJsonObject()) {
+         JsonObject obj = ing.getAsJsonObject();
+         String item = optString(obj, "item", null);
+         if (item != null) {
+            return List.of(item);
+         }
+         String tag = optString(obj, "tag", null);
+         if (tag != null) {
+            String rawTag = tag.startsWith("#") ? tag.substring(1) : tag;
+            return expandItemTag(dataRoot, rawTag, new HashSet<>(), 0);
+         }
+      }
+      throw new IllegalStateException("Unhandled smelting ingredient: " + ing);
+   }
+
+   private static List<String> expandItemTag(Path dataRoot, String tag, Set<String> seen, int depth) throws IOException {
+      if (depth >= MAX_CONTEXT_PROVIDER_DEPTH) {
+         throw new IllegalStateException("Item tag recursion depth exceeded: " + tag);
+      }
+      if (!seen.add(tag)) {
+         return List.of();
+      }
+      int colon = tag.indexOf(':');
+      String ns = colon >= 0 ? tag.substring(0, colon) : "minecraft";
+      String name = colon >= 0 ? tag.substring(colon + 1) : tag;
+      Path safeNs = validateSafeRelPath(ns);
+      Path safeName = validateSafeRelPath(name + ".json");
+      Path nsDir = resolveSafeUnder(dataRoot, safeNs);
+      Path tagBase = nsDir.resolve("tags/item").normalize();
+      Path tagFile = resolveSafeUnder(tagBase, safeName);
+      JsonObject j = parseJsonObject(requireFile(tagFile));
+      if (!j.has("values") || !j.get("values").isJsonArray()) {
+         throw new IllegalStateException(tagFile + ": missing values array");
+      }
+      List<String> out = new ArrayList<>();
+      for (JsonElement v : j.getAsJsonArray("values")) {
+         String id = "";
+         if (v.isJsonPrimitive() && v.getAsJsonPrimitive().isString()) {
+            id = v.getAsString();
+         } else if (v.isJsonObject()) {
+            id = optString(v.getAsJsonObject(), "id", "");
+         }
+         if (id.startsWith("#")) {
+            out.addAll(expandItemTag(dataRoot, id.substring(1), seen, depth + 1));
+         } else if (!id.isEmpty()) {
+            out.add(id);
+         }
+      }
+      return out;
+   }
+
+   // ---------------------------------------------------------- advancements/
+
+   private static void extractAdvancements(Path outRoot, Path generatedDir) throws IOException {
+      Path src = requireDir(generatedDir.resolve("data/minecraft/advancement"));
+      Path dst = outRoot.resolve("advancements/advancement");
+      replaceTree(outRoot, src, dst, true);
+   }
+
+   // -------------------------------------------------------------- worldgen/
+
+   private static void extractWorldgen(Path outRoot, ZipFile jar) throws IOException {
+      Path base = outRoot.resolve("worldgen");
+      clearDirForReplace(outRoot, base);
+
+      TreeMap<String, ZipEntry> matched = new TreeMap<>(UTF8_ORDER);
+      Enumeration<? extends ZipEntry> entries = jar.entries();
+      while (entries.hasMoreElements()) {
+         ZipEntry entry = entries.nextElement();
+         if (entry.isDirectory()) {
+            continue;
+         }
+         String name = entry.getName();
+         if (classifyWorldgenEntry(name) == null) {
+            continue;
+         }
+         if (matched.putIfAbsent(name, entry) != null) {
+            throw new IllegalStateException("Duplicate ZIP entry in server JAR: " + name);
+         }
+      }
+
+      byte[] normalPresetBytes = null;
+      for (Map.Entry<String, ZipEntry> e : matched.entrySet()) {
+         String name = e.getKey();
+         Path relOut = classifyWorldgenEntry(name);
+         byte[] bytes = readZipEntryBounded(jar, e.getValue());
+         if (name.equals("data/minecraft/worldgen/world_preset/normal.json")) {
+            normalPresetBytes = bytes;
+         }
+         Path dst = resolveSafeUnder(base, relOut);
+         writeBytesToOut(outRoot, dst, bytes);
+      }
+
+      if (normalPresetBytes == null) {
+         throw new IllegalStateException("Missing data/minecraft/worldgen/world_preset/normal.json in server JAR");
+      }
+      JsonObject preset = parseJsonObject(normalPresetBytes, "data/minecraft/worldgen/world_preset/normal.json");
+      if (!preset.has("dimensions") || !preset.get("dimensions").isJsonObject()) {
+         throw new IllegalStateException("world_preset/normal.json missing dimensions object");
+      }
+      JsonObject dims = preset.getAsJsonObject("dimensions");
+      Path dimDir = base.resolve("dimension");
+      ensureSafeDir(outRoot, dimDir);
+      for (String id : DIMENSIONS) {
+         if (!dims.has(id) || dims.get(id).isJsonNull()) {
+            throw new IllegalStateException("world_preset/normal.json missing dimension " + id);
+         }
+         String stem = id.startsWith("minecraft:") ? id.substring("minecraft:".length()) : id;
+         Path safeFile = validateSafeRelPath(stem + ".json");
+         String pretty = PRETTY_GSON.toJson(dims.get(id)) + "\\n";
+         writeUtf8ToOut(outRoot, resolveSafeUnder(dimDir, safeFile), pretty);
+      }
+   }
+
+   private static Path classifyWorldgenEntry(String entryName) {
+      if (entryName.startsWith("data/minecraft/structure/")) {
+         String rel = entryName.substring("data/minecraft/structure/".length());
+         if (!rel.endsWith(".nbt")) {
+            return null;
+         }
+         return Path.of("structure").resolve(validateSafeRelPath(rel)).normalize();
+      }
+      if (entryName.startsWith("data/minecraft/worldgen/")) {
+         String rel = entryName.substring("data/minecraft/worldgen/".length());
+         if (!rel.endsWith(".json")) {
+            return null;
+         }
+         int slash = rel.indexOf('/');
+         String kind = slash >= 0 ? rel.substring(0, slash) : "";
+         if (!WORLDGEN_JSON_KINDS.contains(kind)) {
+            return null;
+         }
+         return Path.of("worldgen").resolve(validateSafeRelPath(rel)).normalize();
+      }
+      if (entryName.startsWith("data/minecraft/tags/worldgen/")) {
+         String rel = entryName.substring("data/minecraft/tags/worldgen/".length());
+         if (!rel.endsWith(".json")) {
+            return null;
+         }
+         return Path.of("tags/worldgen").resolve(validateSafeRelPath(rel)).normalize();
+      }
+      return null;
+   }
+
+   // ----------------------------------------------------------------- world/
+
+   private static void extractWorld(Path outRoot, Path generatedDir) throws IOException {
+      Path mc = generatedDir.resolve("data/minecraft");
+      Path worldOut = outRoot.resolve("world");
+      ensureSafeDir(outRoot, worldOut);
+
+      replaceTree(outRoot, requireDir(mc.resolve("trial_spawner")), worldOut.resolve("trial_spawner"), false);
+
+      extractDimensionTypes(outRoot, mc.resolve("dimension_type"), worldOut.resolve("dimension_types.json"));
+      extractBiomeAttributes(outRoot, mc.resolve("worldgen/biome"), worldOut.resolve("biome_attributes.json"));
+      extractTimelines(outRoot, mc.resolve("timeline"), worldOut.resolve("timelines.json"));
+   }
+
+   private static void extractDimensionTypes(Path outRoot, Path srcDir, Path dst) throws IOException {
+      List<Path> files = new ArrayList<>();
+      collectFilesWithExt(srcDir, ".json", files);
+      TreeMap<String, JsonElement> map = new TreeMap<>(UTF8_ORDER);
+      for (Path p : files) {
+         String stem = stripJsonExt(p.getFileName().toString());
+         String key = "minecraft:" + stem;
+         if (map.containsKey(key)) {
+            throw new IllegalStateException("Duplicate dimension_type key: " + key);
+         }
+         JsonObject j = parseJsonObject(p);
+         JsonObject outObj = new JsonObject();
+         for (Map.Entry<String, JsonElement> e : j.entrySet()) {
+            if (e.getKey().equals("attributes") && e.getValue().isJsonObject()) {
+               JsonObject filtered = new JsonObject();
+               for (Map.Entry<String, JsonElement> ae : e.getValue().getAsJsonObject().entrySet()) {
+                  if (ae.getKey().startsWith("minecraft:gameplay/")) {
+                     filtered.add(ae.getKey(), ae.getValue().deepCopy());
+                  }
+               }
+               outObj.add("attributes", filtered);
+            } else {
+               outObj.add(e.getKey(), e.getValue().deepCopy());
+            }
+         }
+         map.put(key, outObj);
+      }
+      writeUtf8ToOut(outRoot, dst, GSON.toJson(toJsonObject(map)) + "\\n");
+   }
+
+   private static void extractBiomeAttributes(Path outRoot, Path srcDir, Path dst) throws IOException {
+      List<Path> files = new ArrayList<>();
+      collectFilesWithExt(srcDir, ".json", files);
+      TreeMap<String, JsonElement> map = new TreeMap<>(UTF8_ORDER);
+      for (Path p : files) {
+         String stem = stripJsonExt(p.getFileName().toString());
+         JsonObject j = parseJsonObject(p);
+         if (!j.has("attributes") || !j.get("attributes").isJsonObject()) {
+            continue;
+         }
+         JsonObject filtered = new JsonObject();
+         for (Map.Entry<String, JsonElement> ae : j.getAsJsonObject("attributes").entrySet()) {
+            if (BIOME_GAMEPLAY_KEYS.contains(ae.getKey())) {
+               filtered.add(ae.getKey(), ae.getValue().deepCopy());
+            }
+         }
+         if (filtered.size() > 0) {
+            String key = "minecraft:" + stem;
+            if (map.containsKey(key)) {
+               throw new IllegalStateException("Duplicate biome attribute key: " + key);
+            }
+            map.put(key, filtered);
+         }
+      }
+      writeUtf8ToOut(outRoot, dst, GSON.toJson(toJsonObject(map)) + "\\n");
+   }
+
+   private static void extractTimelines(Path outRoot, Path srcDir, Path dst) throws IOException {
+      List<Path> files = new ArrayList<>();
+      collectFilesWithExt(srcDir, ".json", files);
+      TreeMap<String, JsonElement> map = new TreeMap<>(UTF8_ORDER);
+      for (Path p : files) {
+         String stem = stripJsonExt(p.getFileName().toString());
+         JsonObject j = parseJsonObject(p);
+         if (!j.has("tracks") || !j.get("tracks").isJsonObject()) {
+            continue;
+         }
+         JsonObject tracks = new JsonObject();
+         for (Map.Entry<String, JsonElement> te : j.getAsJsonObject("tracks").entrySet()) {
+            String tk = te.getKey();
+            if (tk.startsWith("minecraft:gameplay/")
+               || tk.equals("minecraft:visual/sun_angle")
+               || tk.equals("minecraft:visual/moon_phase")) {
+               JsonElement val = te.getValue().deepCopy();
+               if (tk.equals("minecraft:visual/moon_phase") && val.isJsonObject()) {
+                  JsonObject trackObj = val.getAsJsonObject();
+                  if (!trackObj.has("ease")) {
+                     trackObj.addProperty("ease", "constant");
+                  }
+               }
+               tracks.add(tk, val);
+            }
+         }
+         if (tracks.size() > 0) {
+            JsonObject entry = new JsonObject();
+            if (j.has("clock")) {
+               entry.add("clock", j.get("clock").deepCopy());
+            }
+            if (j.has("period_ticks")) {
+               entry.add("period_ticks", j.get("period_ticks").deepCopy());
+            }
+            entry.add("tracks", tracks);
+            String key = "minecraft:" + stem;
+            if (map.containsKey(key)) {
+               throw new IllegalStateException("Duplicate timeline key: " + key);
+            }
+            map.put(key, entry);
+         }
+      }
+      writeUtf8ToOut(outRoot, dst, GSON.toJson(toJsonObject(map)) + "\\n");
+   }
+
+   // ------------------------------------------------------------------ menu/
+
+   private static void extractMenu(Path outRoot, Path generatedDir) throws IOException {
+      Path mc = generatedDir.resolve("data/minecraft");
+      Path menuOut = outRoot.resolve("menu");
+      ensureSafeDir(outRoot, menuOut);
+
+      Path recipeDir = requireDir(mc.resolve("recipe"));
+      List<Path> recipeFiles = new ArrayList<>();
+      collectFilesWithExt(recipeDir, ".json", recipeFiles);
+
+      List<IdRow> recipes = new ArrayList<>();
+      List<IdRow> stonecutting = new ArrayList<>();
+      List<IdRow> brewing = new ArrayList<>();
+      List<IdRow> cooking = new ArrayList<>();
+
+      for (Path p : recipeFiles) {
+         String relUnix = toUnixRel(recipeDir, p);
+         String id = "minecraft:" + stripJsonExt(relUnix);
+         JsonObject j = parseJsonObject(p);
+         String ty = optString(j, "type", "");
+
+         if (ty.equals("minecraft:brewing")) {
+            JsonObject copy = j.deepCopy();
+            copy.addProperty("_id", id);
+            brewing.add(new IdRow(id, copy));
+         } else if (ty.equals("minecraft:stonecutting")) {
+            JsonObject obj = new JsonObject();
+            if (j.has("ingredient")) {
+               obj.add("ingredient", j.get("ingredient").deepCopy());
+            }
+            if (j.has("result")) {
+               obj.add("result", j.get("result").deepCopy());
+            }
+            obj.addProperty("_id", id);
+            stonecutting.add(new IdRow(id, obj));
+         } else if (ty.startsWith("minecraft:crafting_") || ty.startsWith("minecraft:smithing_")) {
+            JsonObject copy = j.deepCopy();
+            copy.addProperty("_id", id);
+            recipes.add(new IdRow(id, copy));
+         } else if (isCookingType(ty) && p.getParent() != null && p.getParent().normalize().equals(recipeDir)) {
+            JsonObject obj = new JsonObject();
+            obj.addProperty("type", ty);
+            if (j.has("cookingtime")) {
+               obj.add("cookingtime", j.get("cookingtime").deepCopy());
+            }
+            if (j.has("experience")) {
+               obj.add("experience", j.get("experience").deepCopy());
+            }
+            if (j.has("ingredient")) {
+               obj.add("ingredient", j.get("ingredient").deepCopy());
+            }
+            if (j.has("result")) {
+               obj.add("result", j.get("result").deepCopy());
+            }
+            String category = optString(j, "category", "");
+            obj.addProperty("category", category.isEmpty() ? "misc" : category);
+            obj.addProperty("group", optString(j, "group", ""));
+            obj.addProperty("_id", id);
+            cooking.add(new IdRow(id, obj));
+         }
+      }
+
+      Comparator<IdRow> byId = (a, b) -> UTF8_ORDER.compare(a.id(), b.id());
+      recipes.sort(byId);
+      stonecutting.sort(byId);
+      brewing.sort(byId);
+      cooking.sort(byId);
+
+      writeUtf8ToOut(outRoot, menuOut.resolve("recipes.json"), GSON.toJson(toJsonArray(recipes)) + "\\n");
+      writeUtf8ToOut(outRoot, menuOut.resolve("stonecutting.json"), GSON.toJson(toJsonArray(stonecutting)));
+      writeUtf8ToOut(outRoot, menuOut.resolve("brewing.json"), GSON.toJson(toJsonArray(brewing)) + "\\n");
+      writeUtf8ToOut(outRoot, menuOut.resolve("cooking.json"), GSON.toJson(toJsonArray(cooking)));
+
+      extractFuelJson(outRoot, generatedDir, mc, menuOut.resolve("fuel.json"));
+      extractEnchantTagsJson(outRoot, mc.resolve("tags/enchantment"), menuOut.resolve("enchant_tags.json"));
+   }
+
+   private static boolean isCookingType(String ty) {
+      return ty.equals("minecraft:smelting")
+         || ty.equals("minecraft:blasting")
+         || ty.equals("minecraft:smoking")
+         || ty.equals("minecraft:campfire_cooking");
+   }
+
+   private static void extractFuelJson(Path outRoot, Path generatedDir, Path mc, Path dst) throws IOException {
+      Path fastPredPath = requireFile(mc.resolve("predicate/block/fast_cooking.json"));
+      JsonObject fastPred = parseJsonObject(fastPredPath);
+      if (!optString(fastPred, "type", "").equals("minecraft:match_block")) {
+         throw new IllegalStateException("predicate/block/fast_cooking.json has unexpected type");
+      }
+
+      Path itemReportsDir = requireDir(generatedDir.resolve("reports/minecraft/components/item"));
+      List<Path> reportFiles = new ArrayList<>();
+      collectFilesWithExt(itemReportsDir, ".json", reportFiles);
+
+      List<IdRow> rows = new ArrayList<>();
+      for (Path p : reportFiles) {
+         String stem = stripJsonExt(p.getFileName().toString());
+         JsonObject report = parseJsonObject(p);
+         if (!report.has("components") || !report.get("components").isJsonObject()) {
+            continue;
+         }
+         JsonObject components = report.getAsJsonObject("components");
+         if (!components.has("minecraft:cooking_fuel") || !components.get("minecraft:cooking_fuel").isJsonObject()) {
+            continue;
+         }
+         JsonObject cf = components.getAsJsonObject("minecraft:cooking_fuel");
+         if (!cf.has("burn_time") || cf.get("burn_time").isJsonNull()) {
+            throw new IllegalStateException(p + ": cooking_fuel missing burn_time");
+         }
+         if (!cf.has("speed_multiplier") || cf.get("speed_multiplier").isJsonNull()) {
+            throw new IllegalStateException(p + ": cooking_fuel missing speed_multiplier");
+         }
+         JsonElement burnNode = cf.get("burn_time");
+         JsonElement speedNode = cf.get("speed_multiplier");
+         long burnTime = (long) evalContextProvider(mc, "context_int_provider", burnNode, false, true, 0);
+         long fastBurnTime = (long) evalContextProvider(mc, "context_int_provider", burnNode, true, true, 0);
+         double speedMultiplier = evalContextProvider(mc, "context_float_provider", speedNode, false, false, 0);
+         double fastSpeedMultiplier = evalContextProvider(mc, "context_float_provider", speedNode, true, false, 0);
+
+         String itemId = "minecraft:" + stem;
+         JsonObject row = new JsonObject();
+         row.addProperty("item", itemId);
+         row.addProperty("burn_time", burnTime);
+         row.addProperty("fast_burn_time", fastBurnTime);
+         row.addProperty("speed_multiplier", speedMultiplier);
+         row.addProperty("fast_speed_multiplier", fastSpeedMultiplier);
+         rows.add(new IdRow(itemId, row));
+      }
+      rows.sort((a, b) -> UTF8_ORDER.compare(a.id(), b.id()));
+
+      JsonObject doc = new JsonObject();
+      doc.add("fast_cooking_blocks", fastPred.has("blocks") ? fastPred.get("blocks").deepCopy() : JsonNull.INSTANCE);
+      doc.add("fuel", toJsonArray(rows));
+      writeUtf8ToOut(outRoot, dst, GSON.toJson(doc));
+   }
+
+   private static double evalContextProvider(
+      Path mc,
+      String kind,
+      JsonElement node,
+      boolean fast,
+      boolean isInt,
+      int depth
+   ) throws IOException {
+      if (depth >= MAX_CONTEXT_PROVIDER_DEPTH) {
+         throw new IllegalStateException("Context provider recursion depth exceeded");
+      }
+      if (node.isJsonPrimitive()) {
+         JsonPrimitive prim = node.getAsJsonPrimitive();
+         if (prim.isNumber()) {
+            double v = prim.getAsDouble();
+            if (!Double.isFinite(v)) {
+               throw new IllegalStateException("Non-finite context provider number: " + node);
+            }
+            return v;
+         }
+         if (prim.isString()) {
+            String s = prim.getAsString();
+            if (!s.startsWith("minecraft:")) {
+               throw new IllegalStateException("Unsupported context provider ref: " + s);
+            }
+            Path safeRel = validateSafeRelPath(s.substring("minecraft:".length()) + ".json");
+            Path kindDir = mc.resolve(kind).normalize();
+            Path refPath = resolveSafeUnder(kindDir, safeRel);
+            JsonElement doc = parseJsonElement(requireFile(refPath));
+            return evalContextProvider(mc, kind, doc, fast, isInt, depth + 1);
+         }
+      }
+      if (node.isJsonObject()) {
+         JsonObject obj = node.getAsJsonObject();
+         String ty = optString(obj, "type", "");
+         if (ty.equals("minecraft:conditional")) {
+            String cond = optString(obj, "condition", "");
+            if (!cond.equals(FAST_COOKING_CONDITION)) {
+               throw new IllegalStateException("Unsupported fuel condition: " + cond);
+            }
+            JsonElement branch = fast ? obj.get("on_true") : obj.get("on_false");
+            if (branch == null || branch.isJsonNull()) {
+               throw new IllegalStateException("Conditional provider missing branch: " + node);
+            }
+            return evalContextProvider(mc, kind, branch, fast, isInt, depth + 1);
+         }
+         if (ty.equals("minecraft:div")) {
+            JsonElement left = obj.get("left");
+            JsonElement right = obj.get("right");
+            if (left == null || right == null) {
+               throw new IllegalStateException("div provider missing operand: " + node);
+            }
+            double l = evalContextProvider(mc, kind, left, fast, isInt, depth + 1);
+            double r = evalContextProvider(mc, kind, right, fast, isInt, depth + 1);
+            if (r == 0.0 || !Double.isFinite(l) || !Double.isFinite(r)) {
+               throw new IllegalStateException("Invalid div provider operands: " + node);
+            }
+            double q = l / r;
+            if (!Double.isFinite(q)) {
+               throw new IllegalStateException("Non-finite div provider result: " + node);
+            }
+            return isInt ? (double) ((long) q) : q;
+         }
+      }
+      throw new IllegalStateException("Unsupported context provider node: " + node);
+   }
+
+   private static void extractEnchantTagsJson(Path outRoot, Path enchDir, Path dst) throws IOException {
+      List<Path> files = new ArrayList<>();
+      collectFilesWithExt(enchDir, ".json", files);
+      TreeMap<String, List<String>> rawTags = new TreeMap<>(UTF8_ORDER);
+      for (Path p : files) {
+         String key = stripJsonExt(toUnixRel(enchDir, p));
+         JsonObject j = parseJsonObject(p);
+         List<String> items = new ArrayList<>();
+         if (j.has("values") && j.get("values").isJsonArray()) {
+            for (JsonElement v : j.getAsJsonArray("values")) {
+               if (v.isJsonPrimitive() && v.getAsJsonPrimitive().isString()) {
+                  items.add(v.getAsString());
+               } else if (v.isJsonObject()) {
+                  String id = optString(v.getAsJsonObject(), "id", null);
+                  if (id != null) {
+                     items.add(id);
+                  }
+               }
+            }
+         }
+         rawTags.put(key, items);
+      }
+
+      JsonObject resolved = new JsonObject();
+      for (String key : rawTags.keySet()) {
+         List<String> expanded = resolveEnchantTag(rawTags, key, new HashSet<>());
+         JsonArray arr = new JsonArray();
+         for (String s : expanded) {
+            arr.add(s);
+         }
+         resolved.add(key, arr);
+      }
+      writeUtf8ToOut(outRoot, dst, GSON.toJson(resolved) + "\\n");
+   }
+
+   private static List<String> resolveEnchantTag(
+      Map<String, List<String>> raw,
+      String key,
+      Set<String> seen
+   ) {
+      if (!seen.add(key)) {
+         return List.of();
+      }
+      List<String> out = new ArrayList<>();
+      List<String> items = raw.get(key);
+      if (items == null) {
+         return out;
+      }
+      for (String item : items) {
+         if (item.startsWith("#minecraft:")) {
+            String sub = item.substring("#minecraft:".length());
+            Set<String> subSeen = new HashSet<>(seen);
+            for (String x : resolveEnchantTag(raw, sub, subSeen)) {
+               if (!out.contains(x)) {
+                  out.add(x);
+               }
+            }
+         } else if (!out.contains(item)) {
+            out.add(item);
+         }
+      }
+      return out;
+   }
+
+   // ---------------------------------------------------------------- player/
+
+   private static void extractEntityMetadataFixture(Path outRoot) throws IOException {
+      Path src = requireFile(outRoot.resolve("data/entity_data.json"));
+      Path playerDir = outRoot.resolve("player");
+      ensureSafeDir(outRoot, playerDir);
+
+      JsonObject data = parseJsonObject(src);
+      if (!data.has("accessors") || !data.get("accessors").isJsonObject()) {
+         throw new IllegalStateException("entity_data.json missing accessors object");
+      }
+      if (!data.has("types") || !data.get("types").isJsonObject()) {
+         throw new IllegalStateException("entity_data.json missing types object");
+      }
+      JsonObject accessors = data.getAsJsonObject("accessors");
+      JsonObject types = data.getAsJsonObject("types");
+
+      TreeMap<String, JsonElement> fixture = new TreeMap<>(UTF8_ORDER);
+      for (Map.Entry<String, JsonElement> e : types.entrySet()) {
+         String entityName = e.getKey();
+         if (!e.getValue().isJsonArray()) {
+            throw new IllegalStateException("entity_data.json: " + entityName + " chain is not an array");
+         }
+         List<long[]> rows = new ArrayList<>();
+         for (JsonElement clsEl : e.getValue().getAsJsonArray()) {
+            if (!clsEl.isJsonPrimitive() || !clsEl.getAsJsonPrimitive().isString()) {
+               throw new IllegalStateException("entity_data.json: class name not string for " + entityName);
+            }
+            String cls = clsEl.getAsString();
+            if (!accessors.has(cls) || !accessors.get(cls).isJsonArray()) {
+               throw new IllegalStateException("entity_data.json: missing accessors for " + cls);
+            }
+            for (JsonElement recEl : accessors.getAsJsonArray(cls)) {
+               if (!recEl.isJsonObject()) {
+                  throw new IllegalStateException("entity_data.json: accessor record not object in " + cls);
+               }
+               JsonObject rec = recEl.getAsJsonObject();
+               long id = requireLong(rec, "id", cls);
+               long ser = requireLong(rec, "serializer", cls);
+               rows.add(new long[] { id, ser });
+            }
+         }
+         rows.sort(Comparator.comparingLong(r -> r[0]));
+         for (int i = 1; i < rows.size(); i++) {
+            if (rows.get(i)[0] == rows.get(i - 1)[0]) {
+               throw new IllegalStateException(entityName + ": duplicate accessor id " + rows.get(i)[0]);
+            }
+         }
+         JsonArray arr = new JsonArray();
+         for (long[] pair : rows) {
+            JsonArray row = new JsonArray();
+            row.add(pair[0]);
+            row.add(pair[1]);
+            arr.add(row);
+         }
+         fixture.put(entityName, arr);
+      }
+
+      writeUtf8ToOut(outRoot, playerDir.resolve("entity_metadata.json"), GSON.toJson(toJsonObject(fixture)));
+   }
+
+   // ---------------------------------------------------------------- helpers
+
+   private static Path requireAbsoluteNormalized(String raw, String label) {
+      if (raw == null || raw.isEmpty() || raw.indexOf('\\0') >= 0) {
+         throw new IllegalArgumentException("Invalid " + label + ": " + raw);
+      }
+      Path p = Path.of(raw);
+      if (!p.isAbsolute()) {
+         throw new IllegalArgumentException(label + " must be absolute: " + raw);
+      }
+      return p.normalize();
+   }
+
+   private static Path requireDir(Path dir) {
+      if (Files.isSymbolicLink(dir) || !Files.isDirectory(dir)) {
+         throw new IllegalStateException("Missing expected directory: " + dir);
+      }
+      return dir.normalize();
+   }
+
+   private static Path requireFile(Path file) {
+      if (Files.isSymbolicLink(file) || !Files.isRegularFile(file)) {
+         throw new IllegalStateException("Missing expected file: " + file);
+      }
+      return file.normalize();
+   }
+
+   private static Path validateSafeRelPath(String rel) {
+      if (rel == null || rel.isEmpty()
+         || rel.indexOf('\\0') >= 0
+         || rel.indexOf('\\\\') >= 0
+         || rel.indexOf(':') >= 0
+         || rel.startsWith("/")) {
+         throw new SecurityException("Unsafe relative path: " + rel);
+      }
+      Path out = null;
+      String[] segments = rel.split("/", -1);
+      for (String seg : segments) {
+         if (seg.isEmpty() || seg.equals(".") || seg.equals("..")) {
+            throw new SecurityException("Unsafe path segment in: " + rel);
+         }
+         out = out == null ? Path.of(seg) : out.resolve(seg);
+      }
+      if (out == null || out.isAbsolute()) {
+         throw new SecurityException("Unsafe normalized relative path: " + rel);
+      }
+      return out.normalize();
+   }
+
+   private static Path resolveSafeUnder(Path base, Path safeRel) {
+      Path normBase = base.normalize();
+      Path dst = normBase.resolve(safeRel).normalize();
+      if (!dst.startsWith(normBase)) {
+         throw new SecurityException("Path escapes base directory: " + dst + " (base " + normBase + ")");
+      }
+      return dst;
+   }
+
+   private static String relUnixUnderOut(Path outRoot, Path target) {
+      Path normRoot = outRoot.normalize();
+      Path normTarget = target.normalize();
+      if (!normTarget.startsWith(normRoot)) {
+         throw new SecurityException("Output path escapes outRoot: " + normTarget);
+      }
+      if (normTarget.equals(normRoot)) {
+         return "";
+      }
+      return normRoot.relativize(normTarget).toString().replace('\\\\', '/');
+   }
+
+   private static void assertNotProtectedWrite(Path outRoot, Path dst) {
+      String rel = relUnixUnderOut(outRoot, dst);
+      if (rel.isEmpty() || PROTECTED_REL_PATHS.contains(rel)) {
+         throw new SecurityException("Refusing to overwrite XbRegistries-owned path: " + rel);
+      }
+   }
+
+   private static void assertNotProtectedDelete(Path outRoot, Path dst) {
+      String rel = relUnixUnderOut(outRoot, dst);
+      if (rel.isEmpty()) {
+         throw new SecurityException("Refusing to delete output root");
+      }
+      String prefix = rel + "/";
+      for (String prot : PROTECTED_REL_PATHS) {
+         if (prot.equals(rel) || prot.startsWith(prefix)) {
+            throw new SecurityException("Refusing to delete XbRegistries-owned path or ancestor: " + rel);
+         }
+      }
+   }
+
+   private static void checkNoSymlinkAncestors(Path outRoot, Path target) {
+      Path normRoot = outRoot.normalize();
+      Path normTarget = target.normalize();
+      if (!normTarget.startsWith(normRoot)) {
+         throw new SecurityException("Path escapes outRoot: " + normTarget);
+      }
+      Path cur = normRoot;
+      if (Files.isSymbolicLink(cur)) {
+         throw new SecurityException("Refusing symlink at: " + cur);
+      }
+      if (normTarget.equals(normRoot)) {
+         return;
+      }
+      for (Path part : normRoot.relativize(normTarget)) {
+         cur = cur.resolve(part);
+         if (Files.isSymbolicLink(cur)) {
+            throw new SecurityException("Refusing symlink at: " + cur);
+         }
+      }
+   }
+
+   private static void ensureSafeDir(Path outRoot, Path dir) throws IOException {
+      checkNoSymlinkAncestors(outRoot, dir);
+      Files.createDirectories(dir);
+   }
+
+   private static void clearDirForReplace(Path outRoot, Path dst) throws IOException {
+      assertNotProtectedDelete(outRoot, dst);
+      if (Files.isSymbolicLink(dst)) {
+         throw new SecurityException("Refusing to replace symlink destination: " + dst);
+      }
+      Path parent = dst.getParent();
+      if (parent != null) {
+         checkNoSymlinkAncestors(outRoot, parent);
+      }
+      if (Files.exists(dst)) {
+         if (Files.isDirectory(dst)) {
+            deleteTreeNoFollow(dst);
+         } else {
+            Files.delete(dst);
+         }
+      }
+      Files.createDirectories(dst);
+   }
+
+   private static void deleteTreeNoFollow(Path dir) throws IOException {
+      Files.walkFileTree(dir, new SimpleFileVisitor<>() {
+         @Override
+         public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+            Files.delete(file);
+            return FileVisitResult.CONTINUE;
+         }
+
+         @Override
+         public FileVisitResult postVisitDirectory(Path d, IOException exc) throws IOException {
+            if (exc != null) {
+               throw exc;
+            }
+            Files.delete(d);
+            return FileVisitResult.CONTINUE;
+         }
+      });
+   }
+
+   private static void replaceTree(Path outRoot, Path src, Path dst, boolean jsonOnly) throws IOException {
+      assertNotProtectedDelete(outRoot, dst);
+      clearDirForReplace(outRoot, dst);
+      copyTree(outRoot, src, dst, jsonOnly);
+   }
+
+   private static void copyTree(Path outRoot, Path src, Path dst, boolean jsonOnly) throws IOException {
+      requireDir(src);
+      ensureSafeDir(outRoot, dst);
+      List<Path> children;
+      try (var stream = Files.list(src)) {
+         children = new ArrayList<>(stream.toList());
+      }
+      children.sort((a, b) -> UTF8_ORDER.compare(a.getFileName().toString(), b.getFileName().toString()));
+      for (Path child : children) {
+         if (Files.isSymbolicLink(child)) {
+            continue;
+         }
+         String name = child.getFileName().toString();
+         Path target = dst.resolve(validateSafeRelPath(name));
+         if (Files.isDirectory(child)) {
+            copyTree(outRoot, child, target, jsonOnly);
+         } else if (Files.isRegularFile(child)) {
+            if (!jsonOnly || name.endsWith(".json")) {
+               copyFileToOut(outRoot, child, target);
+            }
+         }
+      }
+   }
+
+   private static void copyFileToOut(Path outRoot, Path src, Path dst) throws IOException {
+      assertNotProtectedWrite(outRoot, dst);
+      checkNoSymlinkAncestors(outRoot, dst);
+      Path parent = dst.getParent();
+      if (parent != null) {
+         Files.createDirectories(parent);
+      }
+      Files.copy(src, dst, StandardCopyOption.REPLACE_EXISTING);
+   }
+
+   private static void writeBytesToOut(Path outRoot, Path dst, byte[] bytes) throws IOException {
+      assertNotProtectedWrite(outRoot, dst);
+      checkNoSymlinkAncestors(outRoot, dst);
+      Path parent = dst.getParent();
+      if (parent != null) {
+         Files.createDirectories(parent);
+      }
+      Files.write(dst, bytes);
+   }
+
+   private static void writeUtf8ToOut(Path outRoot, Path dst, String text) throws IOException {
+      writeBytesToOut(outRoot, dst, text.getBytes(StandardCharsets.UTF_8));
+   }
+
+   private static void collectFilesWithExt(Path dir, String ext, List<Path> out) throws IOException {
+      if (!Files.isDirectory(dir) || Files.isSymbolicLink(dir)) {
+         return;
+      }
+      List<Path> children;
+      try (var stream = Files.list(dir)) {
+         children = new ArrayList<>(stream.toList());
+      }
+      children.sort((a, b) -> UTF8_ORDER.compare(a.getFileName().toString(), b.getFileName().toString()));
+      for (Path child : children) {
+         if (Files.isSymbolicLink(child)) {
+            continue;
+         }
+         if (Files.isDirectory(child)) {
+            collectFilesWithExt(child, ext, out);
+         } else if (Files.isRegularFile(child) && child.getFileName().toString().endsWith(ext)) {
+            out.add(child);
+         }
+      }
+   }
+
+   private static ZipEntry findZipEntry(ZipFile jar, String name) {
+      ZipEntry entry = jar.getEntry(name);
+      if (entry != null && entry.isDirectory()) {
+         return null;
+      }
+      return entry;
+   }
+
+   private static byte[] readRequiredZipEntry(ZipFile jar, String name) throws IOException {
+      ZipEntry entry = findZipEntry(jar, name);
+      if (entry == null) {
+         throw new IllegalStateException("Missing required entry in server JAR: " + name);
+      }
+      return readZipEntryBounded(jar, entry);
+   }
+
+   private static byte[] readZipEntryBounded(ZipFile jar, ZipEntry entry) throws IOException {
+      long declared = entry.getSize();
+      if (declared > MAX_ZIP_ENTRY_BYTES) {
+         throw new SecurityException("ZIP entry exceeds size limit (" + declared + " bytes): " + entry.getName());
+      }
+      try (InputStream in = jar.getInputStream(entry)) {
+         ByteArrayOutputStream out = new ByteArrayOutputStream(
+            declared > 0 ? (int) Math.min(declared, 65536L) : 4096
+         );
+         byte[] buf = new byte[16384];
+         long total = 0L;
+         int read;
+         while ((read = in.read(buf)) >= 0) {
+            total += read;
+            if (total > MAX_ZIP_ENTRY_BYTES) {
+               throw new SecurityException("ZIP entry exceeded size limit while reading: " + entry.getName());
+            }
+            out.write(buf, 0, read);
+         }
+         return out.toByteArray();
+      }
+   }
+
+   private static JsonElement parseJsonElement(Path file) throws IOException {
+      String text = Files.readString(file, StandardCharsets.UTF_8);
+      return JsonParser.parseString(text);
+   }
+
+   private static JsonObject parseJsonObject(Path file) throws IOException {
+      JsonElement el = parseJsonElement(file);
+      if (!el.isJsonObject()) {
+         throw new IllegalStateException(file + ": expected JSON object");
+      }
+      return el.getAsJsonObject();
+   }
+
+   private static JsonObject parseJsonObject(byte[] bytes, String label) {
+      JsonElement el = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8));
+      if (!el.isJsonObject()) {
+         throw new IllegalStateException(label + ": expected JSON object");
+      }
+      return el.getAsJsonObject();
+   }
+
+   private static String optString(JsonObject obj, String key, String fallback) {
+      if (!obj.has(key)) {
+         return fallback;
+      }
+      JsonElement el = obj.get(key);
+      if (el.isJsonPrimitive() && el.getAsJsonPrimitive().isString()) {
+         return el.getAsString();
+      }
+      return fallback;
+   }
+
+   private static long requireLong(JsonObject obj, String key, String context) {
+      if (!obj.has(key) || obj.get(key).isJsonNull()) {
+         throw new IllegalStateException("Missing integer field '" + key + "' in " + context);
+      }
+      JsonElement el = obj.get(key);
+      if (!el.isJsonPrimitive() || !el.getAsJsonPrimitive().isNumber()) {
+         throw new IllegalStateException("Field '" + key + "' is not numeric in " + context);
+      }
+      double d = el.getAsDouble();
+      if (!Double.isFinite(d) || Math.rint(d) != d) {
+         throw new IllegalStateException("Field '" + key + "' is not an integer in " + context + ": " + el);
+      }
+      return el.getAsLong();
+   }
+
+   private static JsonObject toJsonObject(Map<String, JsonElement> sorted) {
+      JsonObject obj = new JsonObject();
+      for (Map.Entry<String, JsonElement> e : sorted.entrySet()) {
+         obj.add(e.getKey(), e.getValue());
+      }
+      return obj;
+   }
+
+   private static JsonArray toJsonArray(List<IdRow> rows) {
+      JsonArray arr = new JsonArray();
+      for (IdRow row : rows) {
+         arr.add(row.json());
+      }
+      return arr;
+   }
+
+   private static String toUnixRel(Path base, Path path) {
+      return base.normalize().relativize(path.normalize()).toString().replace('\\\\', '/');
+   }
+
+   private static String stripJsonExt(String path) {
+      return path.endsWith(".json") ? path.substring(0, path.length() - 5) : path;
+   }
+
+   private static String joinLines(List<String> lines) {
+      return lines.isEmpty() ? "\\n" : String.join("\\n", lines) + "\\n";
+   }
+}
+"""
+
+/// Returns the complete, self-contained Java 25 source for `XbLayout.java`.
+///
+/// Compile as `XbLayout.java` against the verified unbundled server JAR and its
+/// library JARs (including Gson), then invoke:
+/// `XbLayout <ABSOLUTE_OUT_ROOT> <ABSOLUTE_GENERATED_DIR> <ABSOLUTE_UNBUNDLED_JAR>`
+/// after `XbRegistries` and the official Minecraft data generator (`--all`).
+pub fn layout_source() -> str {
+    XB_LAYOUT_JAVA.clone()
+}

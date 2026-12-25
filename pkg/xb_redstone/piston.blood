@@ -1,0 +1,1245 @@
+/// Vanilla MC 26.4 `PistonStructureResolver`, piston block events, and
+/// `PistonMovingBlockEntity` (moving blocks, entity push geometry).
+/// Enforces exact 12-block push limit, immovable/destroyable rules,
+/// slime/honey non-sticking glue semantics, and sticky piston block spitting.
+namespace xb_redstone
+
+/// Exact vanilla piston push limit.
+pub const PISTON_PUSH_LIMIT: u64 = 12u64
+
+/// Maximum powered duration (in game ticks) for which a sticky piston spits its attached block.
+pub const PISTON_MAX_PULSE_SPIT_TICKS: u64 = 2u64
+
+@derive(Copy, Eq, Show)
+pub enum PistonStatus {
+    Ok
+    Blocked
+}
+
+/// Resolved piston movement plan.
+pub struct PistonPlan {
+    pub status: PistonStatus,
+    pub push_dir: xb_math.Direction,
+    pub to_push: Vec<xb_math.BlockPos>,
+    pub to_destroy: Vec<xb_math.BlockPos>,
+}
+
+/// `BlockEventData`: one queued block trigger (`ServerLevel.blockEvents`).
+@derive(Copy, Eq, Show)
+pub struct BlockEvent {
+    pub pos: xb_math.BlockPos,
+    pub block_id: u32,
+    pub b0: u8,
+    pub b1: u8,
+}
+
+/// Per-entity state of `PistonMovingBlockEntity`.
+@derive(Copy)
+pub struct MovingPiston {
+    pub pos: xb_math.BlockPos,
+    pub moved: u32,
+    pub direction: xb_math.Direction,
+    pub extending: bool,
+    pub source: bool,
+    pub progress: f32,
+    pub progress_o: f32,
+    pub last_ticked: u64,
+}
+
+pub fn MovingPiston.new(
+    pos: xb_math.BlockPos,
+    moved: u32,
+    direction: xb_math.Direction,
+    extending: bool,
+    source: bool,
+) -> MovingPiston {
+    MovingPiston {
+        pos,
+        moved,
+        direction,
+        extending,
+        source,
+        progress: 0.0f32,
+        progress_o: 0.0f32,
+        last_ticked: 0u64,
+    }
+}
+
+/// Snapshot passed to the host entity push for one moving-piston tick.
+@derive(Copy)
+pub struct MovingPush {
+    pub pos: xb_math.BlockPos,
+    pub moved: u32,
+    pub direction: xb_math.Direction,
+    pub extending: bool,
+    pub source: bool,
+    pub progress: f32,
+    pub new_progress: f32,
+}
+
+priv fn pos_list_contains(list: [xb_math.BlockPos], target: xb_math.BlockPos) -> bool {
+    for i in 0..list.len() {
+        if list[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pos_list_index_of(list: [xb_math.BlockPos], target: xb_math.BlockPos) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns `true` iff `state_id` is a slime or honey glue block.
+pub fn is_sticky_block(tbl: RedstoneTable, state_id: u32) -> bool {
+    let k = tbl.info(state_id).kind
+    k == RedstoneKind.SlimeBlock || k == RedstoneKind.HoneyBlock
+}
+
+/// Vanilla slime/honey glue rule:
+/// slime sticks to adjacent pushable blocks EXCEPT honey;
+/// honey sticks to adjacent pushable blocks EXCEPT slime.
+pub fn can_stick_together(tbl: RedstoneTable, state_a: u32, state_b: u32) -> bool {
+    piston_can_stick_kinds(tbl.info(state_a).kind, tbl.info(state_b).kind)
+}
+
+/// Returns `true` iff a block state can be destroyed (dropped/broken) by a moving piston.
+pub fn is_piston_destroyable(tbl: RedstoneTable, state_id: u32) -> bool {
+    if state_id == 0u32 {
+        return false
+    }
+    let k = tbl.info(state_id).kind
+    k == RedstoneKind.Destroyable
+        || k == RedstoneKind.RedstoneWire
+        || k == RedstoneKind.RedstoneTorch
+        || k == RedstoneKind.RedstoneWallTorch
+        || k == RedstoneKind.Lever
+        || k == RedstoneKind.StoneButton
+        || k == RedstoneKind.OakButton
+        || k == RedstoneKind.StonePressurePlate
+        || k == RedstoneKind.WeightedPressurePlateLight
+        || k == RedstoneKind.WeightedPressurePlateHeavy
+        || k == RedstoneKind.Repeater
+        || k == RedstoneKind.Comparator
+}
+
+/// Returns `true` iff a block state can be pushed/pulled by a piston (assuming not air or destroyable).
+pub fn is_piston_pushable(tbl: RedstoneTable, state_id: u32) -> bool {
+    if state_id == 0u32 {
+        return false
+    }
+    let info = tbl.info(state_id)
+    if info.has_block_entity {
+        return false
+    }
+    match info.kind {
+        .Immovable => false,
+        .PistonHead => false,
+        .MovingPiston => false,
+        .Dispenser => false,
+        .Dropper => false,
+        .Comparator => false,
+        .Container => false,
+        .Piston => !info.extended,
+        .StickyPiston => !info.extended,
+        _ => true,
+    }
+}
+
+priv fn blocked_plan(push_dir: xb_math.Direction) -> PistonPlan {
+    PistonPlan {
+        status: PistonStatus.Blocked,
+        push_dir,
+        to_push: [],
+        to_destroy: [],
+    }
+}
+
+priv struct ResolverCtx {
+    piston_pos: xb_math.BlockPos,
+    head_pos: xb_math.BlockPos,
+    ignore_head: bool,
+    push_dir: xb_math.Direction,
+    to_push: Vec<xb_math.BlockPos>,
+    to_destroy: Vec<xb_math.BlockPos>,
+}
+
+priv fn is_ignored_piston_part(ctx: ResolverCtx, pos: xb_math.BlockPos) -> bool {
+    pos == ctx.piston_pos || (ctx.ignore_head && pos == ctx.head_pos)
+}
+
+priv fn dir_at(idx: u64) -> xb_math.Direction {
+    match idx {
+        0 => xb_math.Direction.Down,
+        1 => xb_math.Direction.Up,
+        2 => xb_math.Direction.North,
+        3 => xb_math.Direction.South,
+        4 => xb_math.Direction.West,
+        _ => xb_math.Direction.East,
+    }
+}
+
+/// Rotates the newly appended slice of `to_push` so blocks moved by branching glue keep
+/// valid non-overlapping push order (mirrors vanilla `reorderListAtCollision`).
+priv fn reorder_at_collision(mut to_push: Vec<xb_math.BlockPos>, count: u64, insert_idx: u64) -> bool {
+    let n = to_push.len()
+    if count == 0 || n <= count || insert_idx >= (n - count) {
+        return false
+    }
+    let head: Vec<xb_math.BlockPos> = Vec.with_capacity(insert_idx)
+    let tail_mid: Vec<xb_math.BlockPos> = Vec.with_capacity(n - count - insert_idx)
+    let tail_new: Vec<xb_math.BlockPos> = Vec.with_capacity(count)
+    for i in 0..insert_idx {
+        head.push(to_push[i])
+    }
+    for i in insert_idx..(n - count) {
+        tail_mid.push(to_push[i])
+    }
+    for i in (n - count)..n {
+        tail_new.push(to_push[i])
+    }
+    to_push.clear()
+    for i in 0..head.len() {
+        to_push.push(head[i])
+    }
+    for i in 0..tail_new.len() {
+        to_push.push(tail_new[i])
+    }
+    for i in 0..tail_mid.len() {
+        to_push.push(tail_mid[i])
+    }
+    true
+}
+
+priv fn add_block_line(
+    mut ctx: ResolverCtx,
+    tbl: RedstoneTable,
+    world: xb_world_core.WorldMap,
+    origin: xb_math.BlockPos,
+    _entry_dir: xb_math.Direction,
+) -> bool {
+    let origin_state = world.get_block(origin)
+    if origin_state == 0u32 {
+        return true
+    }
+    if is_ignored_piston_part(ctx, origin) {
+        return true
+    }
+    if is_piston_destroyable(tbl, origin_state) {
+        if !pos_list_contains(ctx.to_destroy.view_of(), origin) {
+            ctx.to_destroy.push(origin)
+        }
+        return true
+    }
+    if !is_piston_pushable(tbl, origin_state) {
+        return false
+    }
+    if tbl.info(origin_state).push_only && _entry_dir != ctx.push_dir {
+        return true
+    }
+    if pos_list_contains(ctx.to_push.view_of(), origin) {
+        return true
+    }
+
+    let push_dir = ctx.push_dir
+    let opp = push_dir.opposite()
+    let added: u64 = 0u64
+
+    // 1. Walk backward along `push_dir.opposite()` gathering glued blocks pulled behind `origin`.
+    let back_chain: Vec<xb_math.BlockPos> = Vec.with_capacity(PISTON_PUSH_LIMIT)
+    let prev_pos = origin
+    let prev_state = origin_state
+    loop {
+        if !is_sticky_block(tbl, prev_state) {
+            break
+        }
+        let next_pos = prev_pos.offset_dir(opp, 1)
+        if is_ignored_piston_part(ctx, next_pos) {
+            break
+        }
+        let next_state = world.get_block(next_pos)
+        if next_state == 0u32 || is_piston_destroyable(tbl, next_state) {
+            break
+        }
+        if !can_stick_together(tbl, prev_state, next_state) {
+            break
+        }
+        if !is_piston_pushable(tbl, next_state) || tbl.info(next_state).push_only {
+            break
+        }
+        if pos_list_contains(ctx.to_push.view_of(), next_pos) {
+            break
+        }
+        if !piston_push_fits_limit(back_chain.len() + ctx.to_push.len(), 1u64) {
+            return false
+        }
+        back_chain.push(next_pos)
+        prev_pos = next_pos
+        prev_state = next_state
+    }
+
+    // Add backward chain furthest-back first.
+    loop (i: u64 = back_chain.len()) {
+        if i == 0 {
+            break
+        }
+        let idx = i - 1
+        ctx.to_push.push(back_chain[idx])
+        added += 1u64
+        continue(idx)
+    }
+
+    // 2. Walk forward along `push_dir` from `origin`.
+    let fwd_pos = origin
+    let reordered_start: Option<u64> = .None
+    loop {
+        if is_ignored_piston_part(ctx, fwd_pos) {
+            // During retraction the head occupies `piston_pos + facing` and is cleared by the retract.
+            if ctx.ignore_head && fwd_pos == ctx.head_pos {
+                break
+            }
+            return false
+        }
+        let st = world.get_block(fwd_pos)
+        if st == 0u32 {
+            break
+        }
+        if is_piston_destroyable(tbl, st) {
+            if !pos_list_contains(ctx.to_destroy.view_of(), fwd_pos) {
+                ctx.to_destroy.push(fwd_pos)
+            }
+            break
+        }
+        if pos_list_index_of(ctx.to_push.view_of(), fwd_pos) is .Some(existing_idx) {
+            if reorder_at_collision(mut ctx.to_push, added, existing_idx) {
+                reordered_start = .Some(existing_idx)
+            }
+            break
+        }
+        if !is_piston_pushable(tbl, st) {
+            return false
+        }
+        if !piston_push_fits_limit(ctx.to_push.len(), 1u64) {
+            return false
+        }
+        ctx.to_push.push(fwd_pos)
+        added += 1u64
+        fwd_pos = fwd_pos.offset_dir(push_dir, 1)
+    }
+
+    // 3. Branch perpendicular to `push_dir` from every sticky block we just appended.
+    // When `reorder_at_collision` moved the newly added slice, branch over that moved range.
+    let start_branch = match reordered_start {
+        .Some(ei) => ei,
+        .None => ctx.to_push.len() - added,
+    }
+    let end_branch = start_branch + added
+    for i in start_branch..end_branch {
+        let p = ctx.to_push[i]
+        let st = world.get_block(p)
+        if is_sticky_block(tbl, st) {
+            if !add_branching_blocks(mut ctx, tbl, world, p, st) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn add_branching_blocks(
+    mut ctx: ResolverCtx,
+    tbl: RedstoneTable,
+    world: xb_world_core.WorldMap,
+    from_pos: xb_math.BlockPos,
+    from_state: u32,
+) -> bool {
+    let push_dir = ctx.push_dir
+    let opp = push_dir.opposite()
+    for di in 0..6 {
+        let d = dir_at(di)
+        if d == push_dir || d == opp {
+            continue
+        }
+        let neighbor = from_pos.offset_dir(d, 1)
+        if is_ignored_piston_part(ctx, neighbor) {
+            continue
+        }
+        let n_state = world.get_block(neighbor)
+        if n_state == 0u32 {
+            continue
+        }
+        if !can_stick_together(tbl, from_state, n_state) {
+            continue
+        }
+        if is_piston_destroyable(tbl, n_state) {
+            continue
+        }
+        if !is_piston_pushable(tbl, n_state) {
+            return false
+        }
+        if !add_block_line(mut ctx, tbl, world, neighbor, d) {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolves the exact vanilla MC 26.4 `PistonStructureResolver` plan for extending or retracting
+/// a piston at `piston_pos` facing `piston_facing`.
+pub fn resolve_piston_structure(
+    tbl: RedstoneTable,
+    world: xb_world_core.WorldMap,
+    piston_pos: xb_math.BlockPos,
+    piston_facing: xb_math.Direction,
+    extending: bool,
+) -> PistonPlan {
+    let push_dir = if extending { piston_facing } else { piston_facing.opposite() }
+    let head_pos = piston_pos.offset_dir(piston_facing, 1)
+    let start_pos = if extending {
+        head_pos
+    } else {
+        piston_pos.offset_dir(piston_facing, 2)
+    }
+
+    let start_state = world.get_block(start_pos)
+    if start_state == 0u32 {
+        return PistonPlan {
+            status: PistonStatus.Ok,
+            push_dir,
+            to_push: [],
+            to_destroy: [],
+        }
+    }
+    if is_piston_destroyable(tbl, start_state) {
+        if extending {
+            let td: Vec<xb_math.BlockPos> = Vec.with_capacity(1)
+            td.push(start_pos)
+            return PistonPlan {
+                status: PistonStatus.Ok,
+                push_dir,
+                to_push: [],
+                to_destroy: td,
+            }
+        }
+        return PistonPlan {
+            status: PistonStatus.Ok,
+            push_dir,
+            to_push: [],
+            to_destroy: [],
+        }
+    }
+    if !is_piston_pushable(tbl, start_state) || (!extending && tbl.info(start_state).push_only) {
+        return blocked_plan(push_dir)
+    }
+
+    let ctx = ResolverCtx {
+        piston_pos,
+        head_pos,
+        ignore_head: !extending,
+        push_dir,
+        to_push: Vec.with_capacity(PISTON_PUSH_LIMIT),
+        to_destroy: [],
+    }
+    if !add_block_line(mut ctx, tbl, world, start_pos, push_dir) {
+        return blocked_plan(push_dir)
+    }
+    if !piston_push_fits_limit(ctx.to_push.len(), 0u64) {
+        return blocked_plan(push_dir)
+    }
+    PistonPlan {
+        status: PistonStatus.Ok,
+        push_dir,
+        to_push: ctx.to_push,
+        to_destroy: ctx.to_destroy,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Moving-piston entity storage
+// ---------------------------------------------------------------------------
+
+pub fn moving_piston_at(eng: RedstoneEngine, pos: xb_math.BlockPos) -> Option<MovingPiston> {
+    for i in 0..eng.moving_pistons.len() {
+        if eng.moving_pistons[i].pos == pos {
+            return .Some(eng.moving_pistons[i])
+        }
+    }
+    .None
+}
+
+pub fn set_moving_piston(mut eng: RedstoneEngine, m: MovingPiston) {
+    for i in 0..eng.moving_pistons.len() {
+        if eng.moving_pistons[i].pos == m.pos {
+            eng.moving_pistons[i] = m
+            return
+        }
+    }
+    eng.moving_pistons.push(m)
+}
+
+pub fn remove_moving_piston(mut eng: RedstoneEngine, pos: xb_math.BlockPos) -> Option<MovingPiston> {
+    let n = eng.moving_pistons.len()
+    let found: Option<u64> = .None
+    for i in 0..n {
+        if eng.moving_pistons[i].pos == pos {
+            found = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found else { return .None }
+    let removed = eng.moving_pistons[idx]
+    for i in (idx + 1u64)..n {
+        eng.moving_pistons[i - 1u64] = eng.moving_pistons[i]
+    }
+    let _ = eng.moving_pistons.pop() catch { NotFound { .. } => removed }
+    .Some(removed)
+}
+
+/// `BlockEvent` queueing with vanilla set deduplication (FIFO order).
+pub fn queue_block_event(
+    mut eng: RedstoneEngine,
+    pos: xb_math.BlockPos,
+    b0: u8,
+    b1: u8,
+    block_id: u32,
+) {
+    for i in 0..eng.block_events.len() {
+        let ev = eng.block_events[i]
+        if ev.pos == pos && ev.block_id == block_id && ev.b0 == b0 && ev.b1 == b1 {
+            return
+        }
+    }
+    eng.block_events.push(BlockEvent { pos, block_id, b0, b1 })
+}
+
+// ---------------------------------------------------------------------------
+// Piston block events
+// ---------------------------------------------------------------------------
+
+/// `PistonBaseBlock.checkIfExtend` (`PistonBaseBlock`), run from neighbour changes and
+/// placement. Queues the block event instead of mutating blocks immediately.
+pub fn check_if_extend(
+    mut eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    current_tick: u64,
+) {
+    let state = world.get_block(pos)
+    let info = eng.table.info(state)
+    if info.kind != RedstoneKind.Piston && info.kind != RedstoneKind.StickyPiston {
+        return
+    }
+    let d = info.facing
+    let is_extended = info.extended
+    let extend = piston_has_signal(eng, world, pos, d)
+    if extend && !is_extended {
+        let plan = resolve_piston_structure(eng.table, world, pos, d, true)
+        if plan.status == PistonStatus.Ok {
+            queue_block_event(mut eng, pos, 0u8, d.index(), info.block_id)
+        }
+    } else if !extend && is_extended {
+        let pushed = pos.offset_dir(d, 2)
+        let pushed_state = world.get_block(pushed)
+        let event: u8 = 1u8
+        if eng.table.info(pushed_state).kind == RedstoneKind.MovingPiston {
+            if moving_piston_at(eng, pushed) is .Some(m) {
+                if piston_should_spit_on_retract(m.extending, m.progress_o, m.last_ticked, current_tick, eng.handling_tick) {
+                    event = 2u8
+                }
+            }
+        }
+        queue_block_event(mut eng, pos, event, d.index(), info.block_id)
+    }
+}
+
+priv fn remove_block(mut world: xb_world_core.WorldMap, pos: xb_math.BlockPos) {
+    let _ = world.set_block(pos, 0u32)
+}
+
+/// Java `HashMap` bucket order of vanilla's `deleteAfterMove` keys (`PistonBaseBlock`).
+priv fn hashmap_bucket(p: xb_math.BlockPos, cap: i64) -> i64 {
+    piston_hashmap_bucket(p.x, p.y, p.z, cap)
+}
+
+priv fn hashmap_order(mut entries: Vec<(xb_math.BlockPos, u32)>, n: u64) {
+    let cap = piston_hashmap_cap(n)
+    // Stable insertion sort by bucket index.
+    for i in 1..entries.len() {
+        let key_entry = entries[i]
+        let key_bucket = hashmap_bucket(key_entry.0, cap)
+        loop (j: u64 = i) {
+            if j == 0 || hashmap_bucket(entries[j - 1u64].0, cap) <= key_bucket {
+                entries[j] = key_entry
+                break
+            }
+            entries[j] = entries[j - 1u64]
+            continue(j - 1u64)
+        }
+    }
+}
+
+priv fn delete_after_move_remove(mut list: Vec<(xb_math.BlockPos, u32)>, target: xb_math.BlockPos) {
+    let n = list.len()
+    let write: u64 = 0u64
+    for i in 0..n {
+        if list[i].0 != target {
+            list[write] = list[i]
+            write += 1u64
+        }
+    }
+    while list.len() > write {
+        let _ = list.pop() catch { NotFound { .. } => break }
+    }
+}
+
+/// `updateNeighborsAt(pos)` pulse used by the moving process: direct neighbours and
+/// observers react, and any adjacent piston re-checks its signal (quasi layer included).
+priv fn notify_block_and_quasi(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    current_tick: u64,
+    mut out_events: Vec<RedstoneEvent>,
+) {
+    eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
+}
+
+/// `PistonBaseBlock.moveBlocks` (`PistonBaseBlock`). Returns `(moved, pushed, destroyed)`.
+priv fn move_blocks(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    piston_pos: xb_math.BlockPos,
+    d: xb_math.Direction,
+    extending: bool,
+    current_tick: u64,
+    mut out_events: Vec<RedstoneEvent>,
+) -> (bool, u32, u32) {
+    let arm = piston_pos.offset_dir(d, 1)
+    let arm_state = world.get_block(arm)
+    if !extending && eng.table.info(arm_state).kind == RedstoneKind.PistonHead {
+        let _ = world.set_block(arm, 0u32)
+    }
+    let plan = resolve_piston_structure(eng.table, world, piston_pos, d, extending)
+    if plan.status != PistonStatus.Ok {
+        return (false, 0u32, 0u32)
+    }
+    let p_info = eng.table.info(world.get_block(piston_pos))
+    let sticky = p_info.kind == RedstoneKind.StickyPiston
+    let push_dir = if extending { d } else { d.opposite() }
+    let n_push = plan.to_push.len()
+    let shapes: Vec<u32> = Vec.with_capacity(n_push)
+    for i in 0..n_push {
+        shapes.push(world.get_block(plan.to_push[i]))
+    }
+    let delete_after_move: Vec<(xb_math.BlockPos, u32)> = Vec.with_capacity(n_push)
+    for i in 0..n_push {
+        delete_after_move.push((plan.to_push[i], shapes[i]))
+    }
+    let to_update: Vec<u32> = Vec.with_capacity(n_push + plan.to_destroy.len())
+
+    let destroyed_count: u32 = plan.to_destroy.len().to_u32()
+    // Destroy breakable blocks in reverse order.
+    loop (di: u64 = plan.to_destroy.len()) {
+        if di == 0 {
+            break
+        }
+        let idx = di - 1u64
+        let pos = plan.to_destroy[idx]
+        let state = world.get_block(pos)
+        out_events.push(RedstoneEvent.PistonBlockDestroyed { pos, state })
+        let _ = world.set_block(pos, 0u32)
+        to_update.push(state)
+        continue(idx)
+    }
+
+    // Move pushed blocks in reverse order: targets become moving_piston.
+    loop (pi: u64 = n_push) {
+        if pi == 0 {
+            break
+        }
+        let i = pi - 1u64
+        let p = plan.to_push[i]
+        let target = p.offset_dir(push_dir, 1)
+        delete_after_move_remove(mut delete_after_move, target)
+        let mv_state = eng.table.moving_piston_state(d, false)
+        let _ = world.set_block(target, mv_state)
+        set_moving_piston(mut eng, MovingPiston.new(target, shapes[i], d, extending, false))
+        to_update.push(shapes[i])
+        continue(i)
+    }
+
+    if extending {
+        let mv_state = eng.table.moving_piston_state(d, sticky)
+        let _ = world.set_block(arm, mv_state)
+        let head_state = eng.table.piston_head_state(d, sticky)
+        set_moving_piston(mut eng, MovingPiston.new(arm, head_state, d, true, true))
+        delete_after_move_remove(mut delete_after_move, arm)
+    }
+
+    hashmap_order(mut delete_after_move, n_push)
+
+    for i in 0..delete_after_move.len() {
+        let p = delete_after_move[i].0
+        let _ = world.set_block(p, 0u32)
+        let _ = remove_moving_piston(mut eng, p)
+    }
+
+    // Pass 1: destroyed blocks (reverse order), then pass 2: pushed source cells.
+    let idx: u64 = 0u64
+    loop (di: u64 = plan.to_destroy.len()) {
+        if di == 0 {
+            break
+        }
+        let pos = plan.to_destroy[di - 1u64]
+        idx += 1u64
+        notify_block_and_quasi(mut eng, mut world, pos, current_tick, mut out_events)
+        continue(di - 1u64)
+    }
+    loop (pi: u64 = n_push) {
+        if pi == 0 {
+            break
+        }
+        let i = pi - 1u64
+        let _ = to_update[idx]
+        idx += 1u64
+        notify_block_and_quasi(mut eng, mut world, plan.to_push[i], current_tick, mut out_events)
+        continue(i)
+    }
+    if extending {
+        notify_block_and_quasi(mut eng, mut world, arm, current_tick, mut out_events)
+    }
+    (true, n_push.to_u32(), destroyed_count)
+}
+
+/// `PistonBaseBlock.triggerEvent` (`PistonBaseBlock`). Returns true when handled.
+priv fn trigger_event(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    state: u32,
+    b0: u8,
+    b1: u8,
+    current_tick: u64,
+    mut out_events: Vec<RedstoneEvent>,
+) -> bool {
+    let info = eng.table.info(state)
+    let d = info.facing
+    let sticky = info.kind == RedstoneKind.StickyPiston
+    let extend = piston_has_signal(eng, world, pos, d)
+    if extend && (b0 == 1u8 || b0 == 2u8) {
+        let ext_state = eng.table.with_extended(state, true)
+        let _ = world.set_block(pos, ext_state)
+        return false
+    }
+    if !extend && b0 == 0u8 {
+        return false
+    }
+    if b0 == 0u8 {
+        let res = move_blocks(mut eng, mut world, pos, d, true, current_tick, mut out_events)
+        if !res.0 {
+            return false
+        }
+        let extended_state = eng.table.with_extended(state, true)
+        let _ = world.set_block(pos, extended_state)
+        eng.piston_extended_tick.insert(pos.pack_long(), current_tick)
+        notify_block_and_quasi(mut eng, mut world, pos, current_tick, mut out_events)
+        out_events.push(RedstoneEvent.PistonExtend {
+            pos,
+            facing: d,
+            pushed: res.1,
+            destroyed: res.2,
+        })
+        return true
+    }
+    if b0 != 1u8 && b0 != 2u8 {
+        return true
+    }
+
+    // Retract (b0 is 1 or 2).
+    let arm = pos.offset_dir(d, 1)
+    final_tick(mut eng, mut world, arm, current_tick, mut out_events)
+    let moving = eng.table.moving_piston_state(d, sticky)
+    let _ = world.set_block(pos, moving)
+    let retract_dir = if b1 < 6u8 {
+        xb_math.Direction.from_index(b1) ?? d
+    } else {
+        d
+    }
+    let moved = eng.table.retracted_base_state(retract_dir, sticky)
+    set_moving_piston(mut eng, MovingPiston.new(pos, moved, d, false, true))
+    notify_block_and_quasi(mut eng, mut world, pos, current_tick, mut out_events)
+
+    let pulled: u32 = 0u32
+    let spat_block = false
+    if sticky {
+        let two = pos.offset_dir(d, 2)
+        let two_state = world.get_block(two)
+        let piston_piece = false
+        if eng.table.info(two_state).kind == RedstoneKind.MovingPiston {
+            if moving_piston_at(eng, two) is .Some(m2) {
+                piston_piece = m2.direction == d && m2.extending
+            }
+        }
+        if piston_piece {
+            final_tick(mut eng, mut world, two, current_tick, mut out_events)
+            spat_block = true
+        } else if b0 == 1u8 && two_state != 0u32
+            && is_piston_pushable(eng.table, two_state)
+            && !eng.table.info(two_state).push_only
+        {
+            let r = move_blocks(mut eng, mut world, pos, d, false, current_tick, mut out_events)
+            if r.0 {
+                pulled = r.1
+            }
+        } else {
+            remove_block(mut world, arm)
+            if b0 == 2u8 {
+                spat_block = true
+            }
+        }
+    } else {
+        remove_block(mut world, arm)
+    }
+    out_events.push(RedstoneEvent.PistonRetract {
+        pos,
+        facing: d,
+        pulled,
+        spat_block,
+    })
+    true
+}
+
+/// `Level.doBlockEvent` for pistons: a block event whose cell no longer holds
+/// the same piston is dropped. Returns true when the event was handled.
+priv fn do_block_event(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    ev: BlockEvent,
+    current_tick: u64,
+    mut out_events: Vec<RedstoneEvent>,
+) -> bool {
+    let state = world.get_block(ev.pos)
+    let info = eng.table.info(state)
+    if info.block_id != ev.block_id
+        || (info.kind != RedstoneKind.Piston && info.kind != RedstoneKind.StickyPiston) {
+        return false
+    }
+    trigger_event(mut eng, mut world, ev.pos, state, ev.b0, ev.b1, current_tick, mut out_events)
+}
+
+/// `ServerLevel.runBlockEvents`: drains the FIFO block-event queue, including events
+/// queued while the run is in progress. Handled events are appended to `handled_out`.
+pub fn run_block_events(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    current_tick: u64,
+    mut out_events: Vec<RedstoneEvent>,
+    mut handled_out: Vec<BlockEvent>,
+) {
+    if eng.block_events.is_empty() {
+        return
+    }
+    eng.handling_tick = true
+    let work: Vec<BlockEvent> = std.mem.replace(mut eng.block_events, [])
+    let mut_head: u64 = 0u64
+    while mut_head < work.len() {
+        let ev = work[mut_head]
+        mut_head += 1u64
+        if do_block_event(mut eng, mut world, ev, current_tick, mut out_events) {
+            handled_out.push(ev)
+        }
+        // Events queued while the run is in progress are handled in the same run.
+        if mut_head == work.len() && !eng.block_events.is_empty() {
+            let more: Vec<BlockEvent> = std.mem.replace(mut eng.block_events, [])
+            for i in 0..more.len() {
+                work.push(more[i])
+            }
+        }
+    }
+    eng.handling_tick = false
+}
+
+/// `PistonMovingBlockEntity.finalTick` (`PistonMovingBlockEntity`): finish the move now when
+/// the cell still holds a moving piston.
+pub fn final_tick(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    current_tick: u64,
+    mut out_events: Vec<RedstoneEvent>,
+) {
+    let .Some(m) = moving_piston_at(eng, pos) else { return }
+    if m.progress_o >= 1.0f32 {
+        return
+    }
+    let _ = remove_moving_piston(mut eng, pos)
+    if eng.table.info(world.get_block(pos)).kind != RedstoneKind.MovingPiston {
+        return
+    }
+    let new_state = if m.source {
+        0u32
+    } else {
+        shape_updated_state(eng, world, pos, m.moved)
+    }
+    if new_state != 0u32 {
+        let ninfo = eng.table.info(new_state)
+        if ninfo.kind == RedstoneKind.Observer {
+            let has_tick = eng.scheduler.has_scheduled_tick(pos, ninfo.block_id)
+            if ninfo.lit {
+                if !has_tick {
+                    new_state = eng.table.with_powered(new_state, false)
+                }
+            } else if !has_tick {
+                let _ = eng.scheduler.schedule(
+                    pos,
+                    ninfo.block_id,
+                    current_tick,
+                    OBSERVER_DELAY_TICKS,
+                    TickPriority.Normal,
+                )
+            }
+        }
+    }
+    let _ = world.set_block(pos, new_state)
+    notify_block_and_quasi(mut eng, mut world, pos, current_tick, mut out_events)
+}
+
+priv fn shape_updated_state(
+    eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    moved: u32,
+) -> u32 {
+    let info = eng.table.info(moved)
+    if info.kind == RedstoneKind.PistonHead {
+        let base_pos = pos.offset_dir(info.facing.opposite(), 1)
+        let base = eng.table.info(world.get_block(base_pos))
+        let fits = (base.kind == RedstoneKind.Piston || base.kind == RedstoneKind.StickyPiston)
+            && base.extended && base.facing == info.facing
+        if !fits {
+            return 0u32
+        }
+    }
+    moved
+}
+
+/// `PistonMovingBlockEntity.tick` (`PistonMovingBlockEntity`): advance one moving piston.
+/// Returns the pre-advance push snapshot when entities must be pushed this tick.
+pub fn tick_moving_piston(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    current_tick: u64,
+    mut out_events: Vec<RedstoneEvent>,
+) -> Option<MovingPush> {
+    let .Some(found) = moving_piston_at(eng, pos) else { return .None }
+    let m = found
+    m.last_ticked = current_tick
+    m.progress_o = m.progress
+    set_moving_piston(mut eng, m)
+    if m.progress_o < 1.0f32 {
+        let new_progress = m.progress + 0.5f32
+        let push = MovingPush {
+            pos,
+            moved: m.moved,
+            direction: m.direction,
+            extending: m.extending,
+            source: m.source,
+            progress: m.progress,
+            new_progress,
+        }
+        m.progress = if new_progress > 1.0f32 { 1.0f32 } else { new_progress }
+        set_moving_piston(mut eng, m)
+        return .Some(push)
+    }
+    let _ = remove_moving_piston(mut eng, pos)
+    if eng.table.info(world.get_block(pos)).kind != RedstoneKind.MovingPiston {
+        return .None
+    }
+    let new_state = shape_updated_state(eng, world, pos, m.moved)
+    if new_state != 0u32 {
+        let ninfo = eng.table.info(new_state)
+        if ninfo.kind == RedstoneKind.Observer {
+            let has_tick = eng.scheduler.has_scheduled_tick(pos, ninfo.block_id)
+            if ninfo.lit {
+                if !has_tick {
+                    new_state = eng.table.with_powered(new_state, false)
+                }
+            } else if !has_tick {
+                let _ = eng.scheduler.schedule(
+                    pos,
+                    ninfo.block_id,
+                    current_tick,
+                    OBSERVER_DELAY_TICKS,
+                    TickPriority.Normal,
+                )
+            }
+        }
+    }
+    if new_state == 0u32 {
+        let _ = world.set_block(pos, m.moved)
+        out_events.push(RedstoneEvent.PistonBlockDestroyed { pos, state: m.moved })
+        notify_block_and_quasi(mut eng, mut world, pos, current_tick, mut out_events)
+    } else {
+        let _ = world.set_block(pos, new_state)
+        notify_block_and_quasi(mut eng, mut world, pos, current_tick, mut out_events)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Entity push geometry (`PistonMath` / `PistonMovingBlockEntity`)
+// ---------------------------------------------------------------------------
+
+pub fn moving_movement_direction(p: MovingPush) -> xb_math.Direction {
+    if p.extending { p.direction } else { p.direction.opposite() }
+}
+
+pub fn moving_extended_progress(p: MovingPush) -> f64 {
+    if p.extending {
+        (p.progress - 1.0f32).to_f64()
+    } else {
+        (1.0f32 - p.progress).to_f64()
+    }
+}
+
+priv fn dir_step_f64(d: xb_math.Direction) -> (f64, f64, f64) {
+    (d.step_x().to_f64(), d.step_y().to_f64(), d.step_z().to_f64())
+}
+
+priv fn move_by_position_and_progress(
+    pos: xb_math.BlockPos,
+    aabb: xb_math.Aabb,
+    direction: xb_math.Direction,
+    extending: bool,
+    progress: f32,
+) -> xb_math.Aabb {
+    let cur = if extending {
+        (progress - 1.0f32).to_f64()
+    } else {
+        (1.0f32 - progress).to_f64()
+    }
+    let (sx, sy, sz) = dir_step_f64(direction)
+    aabb.move_by(
+        pos.x.to_f64() + cur * sx,
+        pos.y.to_f64() + cur * sy,
+        pos.z.to_f64() + cur * sz,
+    )
+}
+
+priv fn movement_area(aabb: xb_math.Aabb, movement: xb_math.Direction, amount: f64) -> xb_math.Aabb {
+    let (sx, sy, sz) = dir_step_f64(movement)
+    let step = sx + sy + sz
+    let delta = amount * step
+    let min = if delta < 0.0 { delta } else { 0.0 }
+    let max = if delta > 0.0 { delta } else { 0.0 }
+    match movement {
+        .West => xb_math.Aabb.new(aabb.min_x + min, aabb.min_y, aabb.min_z, aabb.min_x + max, aabb.max_y, aabb.max_z),
+        .East => xb_math.Aabb.new(aabb.max_x + min, aabb.min_y, aabb.min_z, aabb.max_x + max, aabb.max_y, aabb.max_z),
+        .Down => xb_math.Aabb.new(aabb.min_x, aabb.min_y + min, aabb.min_z, aabb.max_x, aabb.min_y + max, aabb.max_z),
+        .North => xb_math.Aabb.new(aabb.min_x, aabb.min_y, aabb.min_z + min, aabb.max_x, aabb.max_y, aabb.min_z + max),
+        .South => xb_math.Aabb.new(aabb.min_x, aabb.min_y, aabb.max_z + min, aabb.max_x, aabb.max_y, aabb.max_z + max),
+        _ => xb_math.Aabb.new(aabb.min_x, aabb.max_y + min, aabb.min_z, aabb.max_x, aabb.max_y + max, aabb.max_z),
+    }
+}
+
+priv fn union_aabb(a: xb_math.Aabb, b: xb_math.Aabb) -> xb_math.Aabb {
+    let min_x = if a.min_x < b.min_x { a.min_x } else { b.min_x }
+    let min_y = if a.min_y < b.min_y { a.min_y } else { b.min_y }
+    let min_z = if a.min_z < b.min_z { a.min_z } else { b.min_z }
+    let max_x = if a.max_x > b.max_x { a.max_x } else { b.max_x }
+    let max_y = if a.max_y > b.max_y { a.max_y } else { b.max_y }
+    let max_z = if a.max_z > b.max_z { a.max_z } else { b.max_z }
+    xb_math.Aabb.new(min_x, min_y, min_z, max_x, max_y, max_z)
+}
+
+priv fn intersect_aabb(a: xb_math.Aabb, b: xb_math.Aabb) -> xb_math.Aabb {
+    let min_x = if a.min_x > b.min_x { a.min_x } else { b.min_x }
+    let min_y = if a.min_y > b.min_y { a.min_y } else { b.min_y }
+    let min_z = if a.min_z > b.min_z { a.min_z } else { b.min_z }
+    let max_x = if a.max_x < b.max_x { a.max_x } else { b.max_x }
+    let max_y = if a.max_y < b.max_y { a.max_y } else { b.max_y }
+    let max_z = if a.max_z < b.max_z { a.max_z } else { b.max_z }
+    xb_math.Aabb.new(min_x, min_y, min_z, max_x, max_y, max_z)
+}
+
+priv fn get_movement(outside: xb_math.Aabb, movement: xb_math.Direction, aabb: xb_math.Aabb) -> f64 {
+    match movement {
+        .East => outside.max_x - aabb.min_x,
+        .West => aabb.max_x - outside.min_x,
+        .Down => aabb.max_y - outside.min_y,
+        .South => outside.max_z - aabb.min_z,
+        .North => aabb.max_z - outside.min_z,
+        _ => outside.max_y - aabb.min_y,
+    }
+}
+
+/// The moving block's unit shape bounds as the push sees them at the current extension.
+pub fn moving_related_box(p: MovingPush) -> xb_math.Aabb {
+    if p.moved == 0u32 {
+        return xb_math.Aabb.new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    }
+    let unit = xb_math.Aabb.new(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    move_by_position_and_progress(p.pos, unit, p.direction, p.extending, p.progress)
+}
+
+/// The search slab `getMovementArea(aabb, movement, deltaProgress).minmax(aabb)`.
+pub fn moving_search_area(p: MovingPush, delta_progress: f64) -> Option<xb_math.Aabb> {
+    if p.moved == 0u32 {
+        return .None
+    }
+    let bounds = moving_related_box(p)
+    let movement = moving_movement_direction(p)
+    .Some(union_aabb(movement_area(bounds, movement, delta_progress), bounds))
+}
+
+/// `moveCollidedEntities` for one entity: distance to move along the movement direction.
+pub fn moving_collided_delta(
+    p: MovingPush,
+    entity: xb_math.Aabb,
+    delta_progress: f64,
+) -> Option<f64> {
+    if p.moved == 0u32 {
+        return .None
+    }
+    let movement = moving_movement_direction(p)
+    let shape = moving_related_box(p)
+    let moving = movement_area(shape, movement, delta_progress)
+    let delta: f64 = 0.0
+    if moving.intersects(entity) {
+        let d = get_movement(moving, movement, entity)
+        if d > delta {
+            delta = d
+        }
+    }
+    if !(delta > 0.0) {
+        return .None
+    }
+    let capped = if delta > delta_progress { delta_progress } else { delta }
+    .Some(capped + 0.01)
+}
+
+/// `fixEntityWithinPistonBase`: distance along `opposite(movement)` to push an entity out.
+pub fn moving_fix_within_base(p: MovingPush, entity: xb_math.Aabb, delta_progress: f64) -> Option<f64> {
+    let b = xb_math.Aabb.new(
+        p.pos.x.to_f64(), p.pos.y.to_f64(), p.pos.z.to_f64(),
+        p.pos.x.to_f64() + 1.0, p.pos.y.to_f64() + 1.0, p.pos.z.to_f64() + 1.0,
+    )
+    if !entity.intersects(b) {
+        return .None
+    }
+    let movement = moving_movement_direction(p)
+    let opposite = movement.opposite()
+    let delta = get_movement(b, opposite, entity) + 0.01
+    let inter = intersect_aabb(entity, b)
+    let delta_inter = get_movement(b, opposite, inter) + 0.01
+    let diff = delta - delta_inter
+    if diff < 0.0 {
+        diff = -diff
+    }
+    if diff < 0.01 {
+        let capped = if delta > delta_progress { delta_progress } else { delta }
+        return .Some(capped + 0.01)
+    }
+    .None
+}
+
+/// `moveStuckEntities` area for a honey block being moved horizontally.
+pub fn moving_sticky_area(p: MovingPush, is_honey: bool) -> Option<xb_math.Aabb> {
+    if !is_honey {
+        return .None
+    }
+    let movement = moving_movement_direction(p)
+    if movement == xb_math.Direction.Up || movement == xb_math.Direction.Down {
+        return .None
+    }
+    let local = xb_math.Aabb.new(0.0, 1.0, 0.0, 1.0, 1.500001, 1.0)
+    .Some(move_by_position_and_progress(p.pos, local, p.direction, p.extending, p.progress))
+}
+
+/// `Entity.isSupportedBy(pos)` approximation against the moving block's related box.
+pub fn moving_supported_by(p: MovingPush, entity: xb_math.Aabb) -> bool {
+    let b = moving_related_box(p)
+    let overlap = b.min_x < entity.max_x && b.max_x > entity.min_x
+        && b.min_z < entity.max_z && b.max_z > entity.min_z
+    overlap && b.max_y >= entity.min_y - 1.0e-6 && b.max_y <= entity.min_y
+}
+
+// ---------------------------------------------------------------------------
+// Direct execution helper (kept for callers/tests that drive one piston event)
+// ---------------------------------------------------------------------------
+
+/// Executes a piston extension or retraction immediately (starts the 2-tick move).
+/// Returns `true` if the piston state changed.
+pub fn execute_piston(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    piston_pos: xb_math.BlockPos,
+    extending: bool,
+    current_tick: u64,
+    mut out_events: Vec<RedstoneEvent>,
+) -> bool {
+    let p_state = world.get_block(piston_pos)
+    let p_info = eng.table.info(p_state)
+    let is_sticky = match p_info.kind {
+        .StickyPiston => true,
+        .Piston => false,
+        _ => return false,
+    }
+    let facing = p_info.facing
+    let pkey = piston_pos.pack_long()
+    if eng.active_pistons.contains(pkey) || eng.piston_depth >= MAX_PISTON_RECURSION_DEPTH {
+        return false
+    }
+    if extending {
+        if p_info.extended {
+            return false
+        }
+        let plan = resolve_piston_structure(eng.table, world, piston_pos, facing, true)
+        if plan.status == PistonStatus.Blocked {
+            out_events.push(RedstoneEvent.PistonBlocked { pos: piston_pos, facing })
+            return false
+        }
+    } else if !p_info.extended {
+        return false
+    }
+
+    let b0: u8 = 0u8
+    if !extending {
+        b0 = 1u8
+        if is_sticky {
+            let two = piston_pos.offset_dir(facing, 2)
+            let two_state = world.get_block(two)
+            if eng.table.info(two_state).kind == RedstoneKind.MovingPiston {
+                if moving_piston_at(eng, two) is .Some(m2) {
+                    if m2.direction == facing
+                        && piston_should_spit_on_retract(m2.extending, m2.progress_o, m2.last_ticked, current_tick, eng.handling_tick)
+                    {
+                        b0 = 2u8
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = eng.active_pistons.insert(pkey)
+    eng.piston_depth += 1u32
+    let changed = trigger_event(
+        mut eng,
+        mut world,
+        piston_pos,
+        p_state,
+        b0,
+        facing.index(),
+        current_tick,
+        mut out_events,
+    )
+    eng.piston_depth -= 1u32
+    let _ = eng.active_pistons.remove(pkey)
+    changed
+}

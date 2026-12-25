@@ -1,0 +1,307 @@
+/// Java Modified UTF-8 (MUTF-8) encoder, decoder, and zero-alloc validator.
+///
+/// Matches `java.io.DataOutput.writeUTF` / `DataInput.readUTF`:
+/// - `U+0000` encodes as the 2-byte overlong sequence `0xC0 0x80` (raw `0x00` rejected on decode).
+/// - Supplementary code points (`> U+FFFF`) encode as UTF-16 surrogate pairs, each surrogate as
+///   its own 3-byte sequence (6 bytes total).
+/// - Strings prefixed by a big-endian `u16` byte length must fit in 65535 encoded bytes.
+namespace xb_nbt
+
+/// True iff every byte is non-NUL ASCII (`0x01..=0x7F`).
+@inline
+pub fn is_plain_mutf8_ascii(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if (b == 0u8 || b >= 128u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// True iff valid UTF-8 `s` has byte-for-byte identical UTF-8 and MUTF-8 forms
+/// (no `U+0000` and no supplementary scalar `>= U+10000`, whose UTF-8 lead byte is `>= 0xF0`).
+@inline
+pub fn is_plain_mutf8_str(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if (b == 0u8 || b >= 240u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Number of UTF-16 code units in valid UTF-8 string `s`.
+pub fn utf16_len(s: str) -> u64 {
+    let bs: [u8] = s
+    let count: u64 = 0u64
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if (b & 192u8) != 128u8 {
+            if b >= 240u8 {
+                count += 2u64
+            } else {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+/// Encoded MUTF-8 byte length of `s`, or `.None` if it exceeds `MAX_UTF_BYTES` (65535).
+pub fn mutf8_encoded_len(s: str) -> Option<u64> {
+    if is_plain_mutf8_str(s) {
+        let n = s.len()
+        if n <= MAX_UTF_BYTES {
+            return .Some(n)
+        }
+        return .None
+    }
+    let total: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= s.len() {
+            break
+        }
+        let d = std.text.decode_char(s, i)
+        let cp = d.c
+        let add: u64 = if cp == 0u32 {
+            2u64
+        } else if cp <= 127u32 {
+            1u64
+        } else if cp <= 2047u32 {
+            2u64
+        } else if cp <= 65535u32 {
+            3u64
+        } else {
+            6u64
+        }
+        total += add
+        if total > MAX_UTF_BYTES {
+            return .None
+        }
+        continue(i + d.len)
+    }
+    .Some(total)
+}
+
+fn push_mutf8_unit(unit: u32, mut out: std.bytes.Bytes) {
+    if (unit >= 1u32 && unit <= 127u32) {
+        out.push_byte(unit.to_u8())
+    } else if (unit == 0u32 || unit <= 2047u32) {
+        out.push_byte((192u32 | (unit >> 6u32)).to_u8())
+        out.push_byte((128u32 | (unit & 63u32)).to_u8())
+    } else {
+        out.push_byte((224u32 | (unit >> 12u32)).to_u8())
+        out.push_byte((128u32 | ((unit >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (unit & 63u32)).to_u8())
+    }
+}
+
+/// Appends the raw MUTF-8 encoding of `s` (without `u16` length prefix) to `out`.
+pub fn mutf8_encode_into(s: str, mut out: std.bytes.Bytes) {
+    if is_plain_mutf8_str(s) {
+        out.push_str(s)
+        return
+    }
+    loop (i: u64 = 0u64) {
+        if i >= s.len() {
+            break
+        }
+        let d = std.text.decode_char(s, i)
+        let cp = d.c
+        if cp <= 65535u32 {
+            push_mutf8_unit(cp, mut out)
+        } else {
+            let v = cp - 65536u32
+            let high = 55296u32 + (v >> 10u32)
+            let low = 56320u32 + (v & 1023u32)
+            push_mutf8_unit(high, mut out)
+            push_mutf8_unit(low, mut out)
+        }
+        continue(i + d.len)
+    }
+}
+
+/// Writes `u16` big-endian encoded byte length followed by MUTF-8 bytes of `s`.
+pub fn mutf8_write_utf(s: str, mut out: std.bytes.Bytes) fails { NbtError } {
+    if is_plain_mutf8_str(s) {
+        let n = s.len()
+        if n > MAX_UTF_BYTES {
+            fail .StringTooLong(utf16_len(s))
+        }
+        out.push_u16_be(n.to_u16())
+        out.push_str(s)
+        return
+    }
+    let .Some(n) = mutf8_encoded_len(s) else {
+        fail .StringTooLong(utf16_len(s))
+    }
+    out.push_u16_be(n.to_u16())
+    mutf8_encode_into(s, mut out)
+}
+
+/// Validates a MUTF-8 payload without allocating or copying.
+pub fn validate_mutf8(bytes: [u8]) fails { NbtError } {
+    let n = bytes.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let a = bytes[i]
+        if (a >= 1u8 && a <= 127u8) {
+            continue(i + 1u64)
+        } else if (a >= 192u8 && a <= 223u8) {
+            if n - i < 2u64 {
+                fail .InvalidMutf8(i)
+            }
+            let b = bytes[i + 1u64]
+            if (b & 192u8) != 128u8 {
+                fail .InvalidMutf8(i)
+            }
+            continue(i + 2u64)
+        } else if (a >= 224u8 && a <= 239u8) {
+            if n - i < 3u64 {
+                fail .InvalidMutf8(i)
+            }
+            let b = bytes[i + 1u64]
+            let c = bytes[i + 2u64]
+            if ((b & 192u8) != 128u8 || (c & 192u8) != 128u8) {
+                fail .InvalidMutf8(i)
+            }
+            continue(i + 3u64)
+        } else {
+            // Raw 0x00, stray continuation (0x80..=0xBF), or 4-byte lead (0xF0..=0xFF).
+            fail .InvalidMutf8(i)
+        }
+    }
+}
+
+fn push_utf8_scalar(cp: u32, mut out: std.bytes.Bytes) {
+    if cp <= 127u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 2047u32 {
+        out.push_byte((192u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else if cp <= 65535u32 {
+        out.push_byte((224u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else {
+        out.push_byte((240u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 12u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    }
+}
+
+fn is_plain_non_nul_utf8(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if (b == 0u8 || b >= 240u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Decodes a Java MUTF-8 byte payload (without `u16` length prefix) into a UTF-8 `str`.
+///
+/// Fast paths avoid transcoding for non-NUL ASCII and plain BMP UTF-8.
+/// In the general path, `0xC0 0x80` maps to `U+0000`, valid UTF-16 surrogate pairs
+/// combine into supplementary scalars, and lone surrogates are replaced with `U+FFFD`.
+pub fn mutf8_decode(bytes: [u8]) -> str fails { NbtError } {
+    if is_plain_mutf8_ascii(bytes) {
+        let s = std.text.from_utf8_slice(bytes) catch {
+            std.Malformed { .. } => { fail .InvalidMutf8(0u64) },
+        }
+        return s
+    }
+    if is_plain_non_nul_utf8(bytes) {
+        let ok = try {
+            let s = std.text.from_utf8_slice(bytes)?
+            Option<str>.Some(move s)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if ok is .Some(s) {
+            return s
+        }
+    }
+    mutf8_decode_slow(bytes)?
+}
+
+fn mutf8_decode_slow(bytes: [u8]) -> str fails { NbtError } {
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0u64, pending_high: u32 = 0u32) {
+        if i >= n {
+            if pending_high != 0u32 {
+                // Trailing lone high surrogate -> U+FFFD
+                push_utf8_scalar(65533u32, mut out)
+            }
+            break
+        }
+        let a = bytes[i]
+        let (unit, next_i) = if (a >= 1u8 && a <= 127u8) {
+            (a.to_u32(), i + 1u64)
+        } else if (a >= 192u8 && a <= 223u8) {
+            if n - i < 2u64 {
+                fail .InvalidMutf8(i)
+            }
+            let b = bytes[i + 1u64]
+            if (b & 192u8) != 128u8 {
+                fail .InvalidMutf8(i)
+            }
+            ((((a.to_u32()) & 31u32) << 6u32) | ((b.to_u32()) & 63u32), i + 2u64)
+        } else if (a >= 224u8 && a <= 239u8) {
+            if n - i < 3u64 {
+                fail .InvalidMutf8(i)
+            }
+            let b = bytes[i + 1u64]
+            let c = bytes[i + 2u64]
+            if ((b & 192u8) != 128u8 || (c & 192u8) != 128u8) {
+                fail .InvalidMutf8(i)
+            }
+            let u = (((a.to_u32()) & 15u32) << 12u32) | (((b.to_u32()) & 63u32) << 6u32) | ((c.to_u32()) & 63u32)
+            (u, i + 3u64)
+        } else {
+            fail .InvalidMutf8(i)
+        }
+
+        if pending_high != 0u32 {
+            if (unit >= 56320u32 && unit <= 57343u32) {
+                // Valid surrogate pair: combine into supplementary scalar.
+                let cp = 65536u32 + ((pending_high - 55296u32) << 10u32) + (unit - 56320u32)
+                push_utf8_scalar(cp, mut out)
+                continue(next_i, 0u32)
+            } else {
+                // Prior high surrogate was lone; emit U+FFFD and re-process `unit`.
+                push_utf8_scalar(65533u32, mut out)
+                if (unit >= 55296u32 && unit <= 56319u32) {
+                    continue(next_i, unit)
+                } else if (unit >= 56320u32 && unit <= 57343u32) {
+                    push_utf8_scalar(65533u32, mut out)
+                    continue(next_i, 0u32)
+                } else {
+                    push_utf8_scalar(unit, mut out)
+                    continue(next_i, 0u32)
+                }
+            }
+        } else if (unit >= 55296u32 && unit <= 56319u32) {
+            continue(next_i, unit)
+        } else if (unit >= 56320u32 && unit <= 57343u32) {
+            // Lone low surrogate -> U+FFFD.
+            push_utf8_scalar(65533u32, mut out)
+            continue(next_i, 0u32)
+        } else {
+            push_utf8_scalar(unit, mut out)
+            continue(next_i, 0u32)
+        }
+    }
+    let decoded = out.into_str() catch {
+        std.Malformed { .. } => { fail .InvalidMutf8(0u64) },
+    }
+    decoded
+}

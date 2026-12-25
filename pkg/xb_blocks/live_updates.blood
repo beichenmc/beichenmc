@@ -1,0 +1,2773 @@
+/// Live-world adapter for the verified `xb_blocks` block-update engine (`ObuFacts` / `ObuLevel`).
+///
+/// Builds `ObuFacts` once from loaded `xb_data` / `xb_loot` registries (never reading oracle
+/// JSON files), swaps `xb_world_core.WorldMap` in and out of `ObuLevel` by move (zero copy),
+/// drives `obu_set_block` / `obu_on_place` / `obu_run_scheduled_tick` / `obu_run_block_events` /
+/// `obu_tick_moving_pistons` / `obu_block_random_tick` / `obu_lava_random_tick` directly on
+/// the live world, and surfaces typed deltas and side-effect events back to `xb_server`.
+///
+/// Zero host capabilities (`caps: []`).
+namespace xb_blocks
+
+// ---------------------------------------------------------------------------
+// Typed live side-effect events & snapshots
+// ---------------------------------------------------------------------------
+
+/// Typed live side-effect pushed directly into `ObuLevel.live_events` when `l.live == true`.
+@derive(Show)
+pub enum ObuLiveEvent {
+    LevelEvent { event: i32, pos: xb_math.BlockPos, data: i32 }
+    Sound { pos: xb_math.BlockPos, name: str }
+    GameEvent { pos: xb_math.BlockPos, name: str }
+    SpawnEntity { pos: xb_math.BlockPos, name: str, state: u32 }
+}
+
+/// Snapshot of one queued `ObuLevel.pending_events` entry about to execute.
+@derive(Show)
+pub struct ObuLiveBlockEvent {
+    pub pos: xb_math.BlockPos,
+    pub b0: u8,
+    pub b1: u8,
+    pub block_name: str,
+}
+
+/// Snapshot of one active `ObuLevel.moving_pistons` entry prior to its tick advance.
+@derive(Copy, Show)
+pub struct ObuLiveMovingPush {
+    pub pos: xb_math.BlockPos,
+    pub moved_state: u32,
+    pub direction: i32,
+    pub extending: bool,
+    pub source: bool,
+    pub progress: f32,
+    pub new_progress: f32,
+}
+
+/// Random-tick dispatch classification indexed directly by state ID (`ObuFacts.rt_kind`).
+/// `OBU_RT_NONE` covers both non-ticking blocks and states whose random-tick handler is an
+/// unconditional zero-RNG, zero-read, zero-write no-op (e.g. non-decaying leaves, unlit
+/// redstone ore, max-age vines/berries/wart/cocoa, inactive dried ghast, bamboo stage != 0).
+pub const OBU_RT_NONE: u8 = 0u8
+pub const OBU_RT_LAVA: u8 = 1u8
+pub const OBU_RT_NO_LIGHT: u8 = 2u8
+pub const OBU_RT_LIGHT: u8 = 3u8
+pub const OBU_RT_ICE: u8 = 4u8
+pub const OBU_RT_SNOW: u8 = 5u8
+
+priv fn obu_rt_prop_eq(props: [(str, str)], key: str, val: str) -> bool {
+    for i in 0..props.len() {
+        let (k, v) = props[i]
+        if k == key {
+            return v == val
+        }
+    }
+    false
+}
+
+priv fn obu_rt_prop_bool(props: [(str, str)], key: str, fallback: bool) -> bool {
+    for i in 0..props.len() {
+        let (k, v) = props[i]
+        if k == key {
+            return v == "true"
+        }
+    }
+    fallback
+}
+
+priv fn obu_rt_prop_i32(props: [(str, str)], key: str, fallback: i32) -> i32 {
+    for i in 0..props.len() {
+        let (k, v) = props[i]
+        if k == key {
+            return try {
+                std.num.parse_i64(v)?.to_i32()
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fallback,
+            }
+        }
+    }
+    fallback
+}
+
+/// Classifies one `(state_id, block_name)` once at table-build time into an `OBU_RT_*` tag
+/// matching `obu_live_section_random_ticks` / `obu_block_random_tick` exactly.
+pub fn obu_classify_rt_kind(reg: xb_data.BlockRegistry, state_id: u32, name: str) -> u8 {
+    if name == "minecraft:lava" {
+        return OBU_RT_LAVA
+    }
+    let .Some(sr) = reg.state_by_id(state_id) else {
+        return OBU_RT_NONE
+    }
+    if !sr.random_tick {
+        return OBU_RT_NONE
+    }
+    if name == "minecraft:bamboo_sapling" {
+        return OBU_RT_LIGHT
+    }
+    if name == "minecraft:bamboo" {
+        if reg.state_props(state_id) is .Some(props) {
+            if obu_rt_prop_i32(props.view_of(), "stage", 0i32) != 0i32 {
+                return OBU_RT_NONE
+            }
+        }
+        return OBU_RT_LIGHT
+    }
+    if name == "minecraft:cave_vines" || name == "minecraft:twisting_vines" || name == "minecraft:weeping_vines" {
+        if reg.state_props(state_id) is .Some(props) {
+            if obu_rt_prop_i32(props.view_of(), "age", 0i32) >= 25i32 {
+                return OBU_RT_NONE
+            }
+        }
+        return OBU_RT_NO_LIGHT
+    }
+    if name == "minecraft:mangrove_propagule" {
+        if reg.state_props(state_id) is .Some(props) {
+            let pv = props.view_of()
+            if obu_rt_prop_bool(pv, "hanging", false) && obu_rt_prop_i32(pv, "age", 0i32) >= 4i32 {
+                return OBU_RT_NONE
+            }
+        }
+        return OBU_RT_NO_LIGHT
+    }
+    if obu_is_sapling_name(name) {
+        return OBU_RT_LIGHT
+    }
+    if name == "minecraft:dried_ghast" {
+        if reg.state_props(state_id) is .Some(props) {
+            let pv = props.view_of()
+            if !obu_rt_prop_bool(pv, "waterlogged", false) && obu_rt_prop_i32(pv, "hydration", 0i32) <= 0i32 {
+                return OBU_RT_NONE
+            }
+        } else {
+            return OBU_RT_NONE
+        }
+        return OBU_RT_NO_LIGHT
+    }
+    if name == "minecraft:pointed_dripstone" || name == "minecraft:sulfur_spike" || name == "minecraft:turtle_egg" {
+        return OBU_RT_NO_LIGHT
+    }
+    if name == "minecraft:cocoa" {
+        if reg.state_props(state_id) is .Some(props) {
+            if obu_rt_prop_i32(props.view_of(), "age", 0i32) >= 2i32 {
+                return OBU_RT_NONE
+            }
+        }
+        return OBU_RT_NO_LIGHT
+    }
+    if name == "minecraft:chorus_flower" || name == "minecraft:budding_amethyst" {
+        return OBU_RT_NO_LIGHT
+    }
+    if name == "minecraft:brown_mushroom" || name == "minecraft:red_mushroom" {
+        return OBU_RT_LIGHT
+    }
+    if name == "minecraft:open_eyeblossom" || name == "minecraft:closed_eyeblossom"
+        || name == "minecraft:potted_open_eyeblossom" || name == "minecraft:potted_closed_eyeblossom"
+    {
+        return OBU_RT_NO_LIGHT
+    }
+    if name == "minecraft:redstone_ore" || name == "minecraft:deepslate_redstone_ore" {
+        if reg.state_props(state_id) is .Some(props) {
+            if !obu_rt_prop_bool(props.view_of(), "lit", false) {
+                return OBU_RT_NONE
+            }
+        } else {
+            return OBU_RT_NONE
+        }
+        return OBU_RT_NO_LIGHT
+    }
+    if name == "minecraft:nether_portal" || name == "minecraft:vine" {
+        return OBU_RT_NO_LIGHT
+    }
+    if name == "minecraft:kelp" {
+        if reg.state_props(state_id) is .Some(props) {
+            if obu_rt_prop_i32(props.view_of(), "age", 0i32) >= 25i32 {
+                return OBU_RT_NONE
+            }
+        }
+        return OBU_RT_NO_LIGHT
+    }
+    if name == "minecraft:nether_wart" {
+        if reg.state_props(state_id) is .Some(props) {
+            if obu_rt_prop_i32(props.view_of(), "age", 0i32) >= 3i32 {
+                return OBU_RT_NONE
+            }
+        }
+        return OBU_RT_NO_LIGHT
+    }
+    if name == "minecraft:pitcher_crop" || obu_is_crop_name(name) {
+        return OBU_RT_LIGHT
+    }
+    if name == "minecraft:sweet_berry_bush" {
+        if reg.state_props(state_id) is .Some(props) {
+            if obu_rt_prop_i32(props.view_of(), "age", 0i32) >= 3i32 {
+                return OBU_RT_NONE
+            }
+        }
+        return OBU_RT_LIGHT
+    }
+    if name == "minecraft:grass_block" || name == "minecraft:mycelium" {
+        return OBU_RT_LIGHT
+    }
+    if name == "minecraft:crimson_nylium" || name == "minecraft:warped_nylium" {
+        return OBU_RT_NO_LIGHT
+    }
+    if name.contains("leaves") {
+        if reg.state_props(state_id) is .Some(props) {
+            let pv = props.view_of()
+            if obu_rt_prop_bool(pv, "persistent", false) || obu_rt_prop_i32(pv, "distance", 7i32) != 7i32 {
+                return OBU_RT_NONE
+            }
+        }
+        return OBU_RT_NO_LIGHT
+    }
+    if name == "minecraft:farmland" {
+        return OBU_RT_LIGHT
+    }
+    if name == "minecraft:ice" {
+        return OBU_RT_ICE
+    }
+    if name == "minecraft:snow" {
+        return OBU_RT_SNOW
+    }
+    let (wstage, wnext) = obu_weathering_pair_stage(name)
+    if wstage >= 0i32 && wstage < 3i32 && !wnext.is_empty() {
+        if name.ends_with("copper_door") {
+            if reg.state_props(state_id) is .Some(props) {
+                if obu_rt_prop_eq(props.view_of(), "half", "upper") {
+                    return OBU_RT_NONE
+                }
+            }
+        }
+        if name.ends_with("copper_chest") {
+            if reg.state_props(state_id) is .Some(props) {
+                if obu_rt_prop_eq(props.view_of(), "type", "right") {
+                    return OBU_RT_NONE
+                }
+            }
+        }
+        return OBU_RT_NO_LIGHT
+    }
+    if name == "minecraft:sugar_cane" || name == "minecraft:cactus" {
+        return OBU_RT_NO_LIGHT
+    }
+    OBU_RT_NONE
+}
+
+priv fn obu_build_rt_table(reg: xb_data.BlockRegistry, state_names: [str]) -> Vec<u8> {
+    let n = state_names.len()
+    let table: Vec<u8> = Vec.with_capacity(n)
+    for sid in 0..n {
+        table.push(obu_classify_rt_kind(reg, sid.to_u32(), state_names[sid]))
+    }
+    table
+}
+
+priv fn obu_build_dirt_state(reg: xb_data.BlockRegistry) -> u32 {
+    if reg.block_by_name("minecraft:dirt") is .Some(b) {
+        if b.min_state_id == b.max_state_id && b.default_state_id != 0u32 {
+            return b.default_state_id
+        }
+    }
+    0u32
+}
+
+
+// ---------------------------------------------------------------------------
+// Precomputed per-state O(1) bitmasks, flammability, fast flags & RT subkind
+// ---------------------------------------------------------------------------
+
+pub const OBU_TAG_WALLS: u64 = 1u64 << 0u32
+pub const OBU_TAG_SOUL_FIRE_BASE_BLOCKS: u64 = 1u64 << 1u32
+pub const OBU_TAG_SUPPORTS_BAMBOO: u64 = 1u64 << 2u32
+pub const OBU_TAG_SUPPORTS_CHORUS_FLOWER: u64 = 1u64 << 3u32
+pub const OBU_TAG_BARS: u64 = 1u64 << 4u32
+pub const OBU_TAG_BLOCKS_MOTION: u64 = 1u64 << 5u32
+pub const OBU_TAG_CANNOT_SUPPORT_SEAGRASS: u64 = 1u64 << 6u32
+pub const OBU_TAG_FENCE_GATES: u64 = 1u64 << 7u32
+pub const OBU_TAG_LEAVES: u64 = 1u64 << 8u32
+pub const OBU_TAG_OVERRIDES_MUSHROOM_LIGHT_REQUIREMENT: u64 = 1u64 << 9u32
+pub const OBU_TAG_REPLACEABLE_BY_TREES: u64 = 1u64 << 10u32
+pub const OBU_TAG_SNOW: u64 = 1u64 << 11u32
+pub const OBU_TAG_SUPPORTS_SUGAR_CANE_ADJACENTLY: u64 = 1u64 << 12u32
+pub const OBU_TAG_WOODEN_FENCES: u64 = 1u64 << 13u32
+pub const OBU_TAG_BLOCKS_LAVA_FIRE_SPREAD: u64 = 1u64 << 14u32
+pub const OBU_TAG_CANDLE_CAKES: u64 = 1u64 << 15u32
+pub const OBU_TAG_CANNOT_SUPPORT_KELP: u64 = 1u64 << 16u32
+pub const OBU_TAG_COPPER_CHESTS: u64 = 1u64 << 17u32
+pub const OBU_TAG_ENABLES_BUBBLE_COLUMN_DRAG_DOWN: u64 = 1u64 << 18u32
+pub const OBU_TAG_ENABLES_BUBBLE_COLUMN_PUSH_UP: u64 = 1u64 << 19u32
+pub const OBU_TAG_GROWS_CROPS: u64 = 1u64 << 20u32
+pub const OBU_TAG_LOGS: u64 = 1u64 << 21u32
+pub const OBU_TAG_MAINTAINS_FARMLAND: u64 = 1u64 << 22u32
+pub const OBU_TAG_MANGROVE_LOGS_CAN_GROW_THROUGH: u64 = 1u64 << 23u32
+pub const OBU_TAG_MANGROVE_ROOTS_CAN_GROW_THROUGH: u64 = 1u64 << 24u32
+pub const OBU_TAG_PREVENTS_NEARBY_LEAF_DECAY: u64 = 1u64 << 25u32
+pub const OBU_TAG_SAND: u64 = 1u64 << 26u32
+pub const OBU_TAG_SHULKER_BOXES: u64 = 1u64 << 27u32
+pub const OBU_TAG_STAIRS: u64 = 1u64 << 28u32
+pub const OBU_TAG_SUPPORT_OVERRIDE_CACTUS_FLOWER: u64 = 1u64 << 29u32
+pub const OBU_TAG_SUPPORTS_AZALEA: u64 = 1u64 << 30u32
+pub const OBU_TAG_SUPPORTS_BIG_DRIPLEAF: u64 = 1u64 << 31u32
+pub const OBU_TAG_SUPPORTS_CACTUS: u64 = 1u64 << 32u32
+pub const OBU_TAG_SUPPORTS_CHORUS_PLANT: u64 = 1u64 << 33u32
+pub const OBU_TAG_SUPPORTS_CRIMSON_FUNGUS: u64 = 1u64 << 34u32
+pub const OBU_TAG_SUPPORTS_CRIMSON_ROOTS: u64 = 1u64 << 35u32
+pub const OBU_TAG_SUPPORTS_CROPS: u64 = 1u64 << 36u32
+pub const OBU_TAG_SUPPORTS_DRY_VEGETATION: u64 = 1u64 << 37u32
+pub const OBU_TAG_SUPPORTS_HANGING_MANGROVE_PROPAGULE: u64 = 1u64 << 38u32
+pub const OBU_TAG_SUPPORTS_MANGROVE_PROPAGULE: u64 = 1u64 << 39u32
+pub const OBU_TAG_SUPPORTS_NETHER_SPROUTS: u64 = 1u64 << 40u32
+pub const OBU_TAG_SUPPORTS_NETHER_WART: u64 = 1u64 << 41u32
+pub const OBU_TAG_SUPPORTS_SUGAR_CANE: u64 = 1u64 << 42u32
+pub const OBU_TAG_SUPPORTS_VEGETATION: u64 = 1u64 << 43u32
+pub const OBU_TAG_SUPPORTS_WARPED_FUNGUS: u64 = 1u64 << 44u32
+pub const OBU_TAG_SUPPORTS_WARPED_ROOTS: u64 = 1u64 << 45u32
+pub const OBU_TAG_SUPPORTS_WITHER_ROSE: u64 = 1u64 << 46u32
+pub const OBU_TAG_UNSTABLE_BOTTOM_CENTER: u64 = 1u64 << 47u32
+pub const OBU_TAG_WALL_POST_OVERRIDE: u64 = 1u64 << 48u32
+pub const OBU_TAG_WOODEN_SHELVES: u64 = 1u64 << 49u32
+pub const OBU_TAG_WOOL_CARPETS: u64 = 1u64 << 50u32
+pub const OBU_TAG_INFINIBURN_OVERWORLD: u64 = 1u64 << 51u32
+pub const OBU_TAG_INFINIBURN_NETHER: u64 = 1u64 << 52u32
+pub const OBU_TAG_INFINIBURN_END: u64 = 1u64 << 53u32
+
+pub const OBU_FF_CAN_BURN: u8 = 1u8
+pub const OBU_FF_SNOW: u8 = 2u8
+pub const OBU_FF_SNOW_1: u8 = 4u8
+pub const OBU_FF_DIRT: u8 = 8u8
+pub const OBU_FF_WATER: u8 = 16u8
+pub const OBU_FF_LAVA: u8 = 32u8
+pub const OBU_FF_WATERLOGGED: u8 = 64u8
+pub const OBU_FF_FULL_FLUID: u8 = 128u8
+
+pub const OBU_RTS_NONE: u8 = 0u8
+pub const OBU_RTS_BAMBOO_SAPLING: u8 = 1u8
+pub const OBU_RTS_BAMBOO: u8 = 2u8
+pub const OBU_RTS_CAVE_VINES: u8 = 3u8
+pub const OBU_RTS_TWIST_WEEP_VINES: u8 = 4u8
+pub const OBU_RTS_MANGROVE_PROPAGULE: u8 = 5u8
+pub const OBU_RTS_SAPLING: u8 = 6u8
+pub const OBU_RTS_DRIED_GHAST: u8 = 7u8
+pub const OBU_RTS_SPELEOTHEM: u8 = 8u8
+pub const OBU_RTS_TURTLE_EGG: u8 = 9u8
+pub const OBU_RTS_COCOA: u8 = 10u8
+pub const OBU_RTS_CHORUS_FLOWER: u8 = 11u8
+pub const OBU_RTS_BUDDING_AMETHYST: u8 = 12u8
+pub const OBU_RTS_MUSHROOM: u8 = 13u8
+pub const OBU_RTS_EYEBLOSSOM: u8 = 14u8
+pub const OBU_RTS_POTTED_EYEBLOSSOM: u8 = 15u8
+pub const OBU_RTS_REDSTONE_ORE: u8 = 16u8
+pub const OBU_RTS_NETHER_PORTAL: u8 = 17u8
+pub const OBU_RTS_STEM: u8 = 18u8
+pub const OBU_RTS_VINE: u8 = 19u8
+pub const OBU_RTS_KELP: u8 = 20u8
+pub const OBU_RTS_NETHER_WART: u8 = 21u8
+pub const OBU_RTS_PITCHER_CROP: u8 = 22u8
+pub const OBU_RTS_CROP: u8 = 23u8
+pub const OBU_RTS_SWEET_BERRY_BUSH: u8 = 24u8
+pub const OBU_RTS_GRASS_BLOCK: u8 = 25u8
+pub const OBU_RTS_MYCELIUM: u8 = 26u8
+pub const OBU_RTS_NYLIUM: u8 = 27u8
+pub const OBU_RTS_LEAVES: u8 = 28u8
+pub const OBU_RTS_FARMLAND: u8 = 29u8
+pub const OBU_RTS_ICE: u8 = 30u8
+pub const OBU_RTS_SNOW: u8 = 31u8
+pub const OBU_RTS_WEATHERING: u8 = 32u8
+pub const OBU_RTS_SUGAR_CANE: u8 = 33u8
+pub const OBU_RTS_CACTUS: u8 = 34u8
+
+priv fn obu_classify_rt_subkind_name(name: str) -> u8 {
+    if name == "minecraft:bamboo_sapling" { return OBU_RTS_BAMBOO_SAPLING }
+    if name == "minecraft:bamboo" { return OBU_RTS_BAMBOO }
+    if name == "minecraft:cave_vines" { return OBU_RTS_CAVE_VINES }
+    if name == "minecraft:twisting_vines" || name == "minecraft:weeping_vines" { return OBU_RTS_TWIST_WEEP_VINES }
+    if name == "minecraft:mangrove_propagule" { return OBU_RTS_MANGROVE_PROPAGULE }
+    if obu_is_sapling_name(name) { return OBU_RTS_SAPLING }
+    if name == "minecraft:dried_ghast" { return OBU_RTS_DRIED_GHAST }
+    if name == "minecraft:pointed_dripstone" || name == "minecraft:sulfur_spike" { return OBU_RTS_SPELEOTHEM }
+    if name == "minecraft:turtle_egg" { return OBU_RTS_TURTLE_EGG }
+    if name == "minecraft:cocoa" { return OBU_RTS_COCOA }
+    if name == "minecraft:chorus_flower" { return OBU_RTS_CHORUS_FLOWER }
+    if name == "minecraft:budding_amethyst" { return OBU_RTS_BUDDING_AMETHYST }
+    if name == "minecraft:brown_mushroom" || name == "minecraft:red_mushroom" { return OBU_RTS_MUSHROOM }
+    if name == "minecraft:open_eyeblossom" || name == "minecraft:closed_eyeblossom" { return OBU_RTS_EYEBLOSSOM }
+    if name == "minecraft:potted_open_eyeblossom" || name == "minecraft:potted_closed_eyeblossom" { return OBU_RTS_POTTED_EYEBLOSSOM }
+    if name == "minecraft:redstone_ore" || name == "minecraft:deepslate_redstone_ore" { return OBU_RTS_REDSTONE_ORE }
+    if name == "minecraft:nether_portal" { return OBU_RTS_NETHER_PORTAL }
+    if name == "minecraft:pumpkin_stem" || name == "minecraft:melon_stem" { return OBU_RTS_STEM }
+    if name == "minecraft:vine" { return OBU_RTS_VINE }
+    if name == "minecraft:kelp" { return OBU_RTS_KELP }
+    if name == "minecraft:nether_wart" { return OBU_RTS_NETHER_WART }
+    if name == "minecraft:pitcher_crop" { return OBU_RTS_PITCHER_CROP }
+    if obu_is_crop_name(name) { return OBU_RTS_CROP }
+    if name == "minecraft:sweet_berry_bush" { return OBU_RTS_SWEET_BERRY_BUSH }
+    if name == "minecraft:grass_block" { return OBU_RTS_GRASS_BLOCK }
+    if name == "minecraft:mycelium" { return OBU_RTS_MYCELIUM }
+    if name == "minecraft:crimson_nylium" || name == "minecraft:warped_nylium" { return OBU_RTS_NYLIUM }
+    if name.contains("leaves") { return OBU_RTS_LEAVES }
+    if name == "minecraft:farmland" { return OBU_RTS_FARMLAND }
+    if name == "minecraft:ice" { return OBU_RTS_ICE }
+    if name == "minecraft:snow" { return OBU_RTS_SNOW }
+    let (wstage, wnext) = obu_weathering_pair_stage(name)
+    if wstage >= 0i32 && wstage < 3i32 && !wnext.is_empty() { return OBU_RTS_WEATHERING }
+    if name == "minecraft:sugar_cane" { return OBU_RTS_SUGAR_CANE }
+    if name == "minecraft:cactus" { return OBU_RTS_CACTUS }
+    OBU_RTS_NONE
+}
+
+priv fn obu_build_rt_subkind_table(reg: xb_data.BlockRegistry, state_names: [str]) -> Vec<u8> {
+    let nb = reg.blocks.len()
+    let b_sk: Vec<u8> = Vec.with_capacity(nb)
+    for bi in 0..nb {
+        b_sk.push(obu_classify_rt_subkind_name(reg.blocks[bi].name))
+    }
+    let ns = state_names.len()
+    let out: Vec<u8> = Vec.with_capacity(ns)
+    for sid in 0..ns {
+        let bid = reg.states[sid].block_id.to_u64()
+        out.push(if bid < nb { b_sk[bid] } else { OBU_RTS_NONE })
+    }
+    out
+}
+
+priv fn obu_tag_mark_bit(
+    tags: Map<str, Vec<str>>,
+    name_to_bi: Map<str, u64>,
+    tag: str,
+    bit: u64,
+    mut b_mask: Vec<u64>,
+    depth: u32,
+) {
+    if depth > 16u32 {
+        return
+    }
+    let .Some(vals) = tags.get_view(tag) else {
+        return
+    }
+    let n = vals.len()
+    for i in 0..n {
+        let v = vals[i]
+        if v.starts_with("#") {
+            let sub = v[1u64..v.len()].clone()
+            obu_tag_mark_bit(tags, name_to_bi, sub, bit, mut b_mask, depth + 1u32)
+        } else if name_to_bi.lookup(v) is .Some(bi) {
+            b_mask[bi] = b_mask[bi] | bit
+        }
+    }
+}
+
+priv fn obu_build_tag_mask_table(
+    reg: xb_data.BlockRegistry,
+    block_tags: Map<str, Vec<str>>,
+    n_states: u64,
+) -> Vec<u64> {
+    let nb = reg.blocks.len()
+    let b_mask: Vec<u64> = Vec.with_capacity(nb)
+    let name_to_bi: Map<str, u64> = Map.with_capacity(nb * 2u64)
+    for bi in 0..nb {
+        b_mask.push(0u64)
+        name_to_bi.insert(reg.blocks[bi].name.clone(), bi)
+    }
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:walls", OBU_TAG_WALLS, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:soul_fire_base_blocks", OBU_TAG_SOUL_FIRE_BASE_BLOCKS, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_bamboo", OBU_TAG_SUPPORTS_BAMBOO, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_chorus_flower", OBU_TAG_SUPPORTS_CHORUS_FLOWER, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:bars", OBU_TAG_BARS, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:blocks_motion", OBU_TAG_BLOCKS_MOTION, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:cannot_support_seagrass", OBU_TAG_CANNOT_SUPPORT_SEAGRASS, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:fence_gates", OBU_TAG_FENCE_GATES, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:leaves", OBU_TAG_LEAVES, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:overrides_mushroom_light_requirement", OBU_TAG_OVERRIDES_MUSHROOM_LIGHT_REQUIREMENT, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:replaceable_by_trees", OBU_TAG_REPLACEABLE_BY_TREES, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:snow", OBU_TAG_SNOW, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_sugar_cane_adjacently", OBU_TAG_SUPPORTS_SUGAR_CANE_ADJACENTLY, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:wooden_fences", OBU_TAG_WOODEN_FENCES, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:blocks_lava_fire_spread", OBU_TAG_BLOCKS_LAVA_FIRE_SPREAD, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:candle_cakes", OBU_TAG_CANDLE_CAKES, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:cannot_support_kelp", OBU_TAG_CANNOT_SUPPORT_KELP, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:copper_chests", OBU_TAG_COPPER_CHESTS, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:enables_bubble_column_drag_down", OBU_TAG_ENABLES_BUBBLE_COLUMN_DRAG_DOWN, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:enables_bubble_column_push_up", OBU_TAG_ENABLES_BUBBLE_COLUMN_PUSH_UP, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:grows_crops", OBU_TAG_GROWS_CROPS, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:logs", OBU_TAG_LOGS, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:maintains_farmland", OBU_TAG_MAINTAINS_FARMLAND, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:mangrove_logs_can_grow_through", OBU_TAG_MANGROVE_LOGS_CAN_GROW_THROUGH, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:mangrove_roots_can_grow_through", OBU_TAG_MANGROVE_ROOTS_CAN_GROW_THROUGH, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:prevents_nearby_leaf_decay", OBU_TAG_PREVENTS_NEARBY_LEAF_DECAY, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:sand", OBU_TAG_SAND, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:shulker_boxes", OBU_TAG_SHULKER_BOXES, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:stairs", OBU_TAG_STAIRS, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:support_override_cactus_flower", OBU_TAG_SUPPORT_OVERRIDE_CACTUS_FLOWER, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_azalea", OBU_TAG_SUPPORTS_AZALEA, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_big_dripleaf", OBU_TAG_SUPPORTS_BIG_DRIPLEAF, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_cactus", OBU_TAG_SUPPORTS_CACTUS, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_chorus_plant", OBU_TAG_SUPPORTS_CHORUS_PLANT, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_crimson_fungus", OBU_TAG_SUPPORTS_CRIMSON_FUNGUS, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_crimson_roots", OBU_TAG_SUPPORTS_CRIMSON_ROOTS, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_crops", OBU_TAG_SUPPORTS_CROPS, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_dry_vegetation", OBU_TAG_SUPPORTS_DRY_VEGETATION, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_hanging_mangrove_propagule", OBU_TAG_SUPPORTS_HANGING_MANGROVE_PROPAGULE, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_mangrove_propagule", OBU_TAG_SUPPORTS_MANGROVE_PROPAGULE, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_nether_sprouts", OBU_TAG_SUPPORTS_NETHER_SPROUTS, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_nether_wart", OBU_TAG_SUPPORTS_NETHER_WART, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_sugar_cane", OBU_TAG_SUPPORTS_SUGAR_CANE, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_vegetation", OBU_TAG_SUPPORTS_VEGETATION, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_warped_fungus", OBU_TAG_SUPPORTS_WARPED_FUNGUS, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_warped_roots", OBU_TAG_SUPPORTS_WARPED_ROOTS, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:supports_wither_rose", OBU_TAG_SUPPORTS_WITHER_ROSE, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:unstable_bottom_center", OBU_TAG_UNSTABLE_BOTTOM_CENTER, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:wall_post_override", OBU_TAG_WALL_POST_OVERRIDE, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:wooden_shelves", OBU_TAG_WOODEN_SHELVES, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:wool_carpets", OBU_TAG_WOOL_CARPETS, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:infiniburn_overworld", OBU_TAG_INFINIBURN_OVERWORLD, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:infiniburn_nether", OBU_TAG_INFINIBURN_NETHER, mut b_mask, 0u32)
+    obu_tag_mark_bit(block_tags, name_to_bi, "minecraft:infiniburn_end", OBU_TAG_INFINIBURN_END, mut b_mask, 0u32)
+    let out: Vec<u64> = Vec.with_capacity(n_states)
+    for sid in 0..n_states {
+        let bid = if sid < reg.states.len() { reg.states[sid].block_id.to_u64() } else { nb }
+        out.push(if bid < nb { b_mask[bid] } else { 0u64 })
+    }
+    out
+}
+
+priv fn obu_flammability_name(name: str) -> (i32, i32) {
+    if name == "minecraft:oak_log" || name == "minecraft:spruce_log" || name == "minecraft:birch_log" || name == "minecraft:jungle_log" || name == "minecraft:acacia_log"
+        || name == "minecraft:cherry_log" || name == "minecraft:pale_oak_log" || name == "minecraft:poplar_log" || name == "minecraft:dark_oak_log" || name == "minecraft:mangrove_log"
+        || name == "minecraft:bamboo_block" || name == "minecraft:stripped_oak_log" || name == "minecraft:stripped_spruce_log" || name == "minecraft:stripped_birch_log" || name == "minecraft:stripped_jungle_log"
+        || name == "minecraft:stripped_acacia_log" || name == "minecraft:stripped_cherry_log" || name == "minecraft:stripped_dark_oak_log" || name == "minecraft:stripped_pale_oak_log" || name == "minecraft:stripped_poplar_log"
+        || name == "minecraft:stripped_mangrove_log" || name == "minecraft:stripped_bamboo_block" || name == "minecraft:stripped_oak_wood" || name == "minecraft:stripped_spruce_wood" || name == "minecraft:stripped_birch_wood"
+        || name == "minecraft:stripped_jungle_wood" || name == "minecraft:stripped_acacia_wood" || name == "minecraft:stripped_cherry_wood" || name == "minecraft:stripped_dark_oak_wood" || name == "minecraft:stripped_pale_oak_wood"
+        || name == "minecraft:stripped_poplar_wood" || name == "minecraft:stripped_mangrove_wood" || name == "minecraft:oak_wood" || name == "minecraft:spruce_wood" || name == "minecraft:birch_wood"
+        || name == "minecraft:jungle_wood" || name == "minecraft:acacia_wood" || name == "minecraft:cherry_wood" || name == "minecraft:pale_oak_wood" || name == "minecraft:poplar_wood"
+        || name == "minecraft:dark_oak_wood" || name == "minecraft:mangrove_wood" || name == "minecraft:coal_block"
+    { return (5i32, 5i32) }
+    if name == "minecraft:oak_planks" || name == "minecraft:spruce_planks" || name == "minecraft:birch_planks" || name == "minecraft:jungle_planks" || name == "minecraft:acacia_planks"
+        || name == "minecraft:cherry_planks" || name == "minecraft:dark_oak_planks" || name == "minecraft:pale_oak_planks" || name == "minecraft:poplar_planks" || name == "minecraft:mangrove_planks"
+        || name == "minecraft:bamboo_planks" || name == "minecraft:bamboo_mosaic" || name == "minecraft:oak_slab" || name == "minecraft:spruce_slab" || name == "minecraft:birch_slab"
+        || name == "minecraft:jungle_slab" || name == "minecraft:acacia_slab" || name == "minecraft:cherry_slab" || name == "minecraft:dark_oak_slab" || name == "minecraft:pale_oak_slab"
+        || name == "minecraft:poplar_slab" || name == "minecraft:mangrove_slab" || name == "minecraft:bamboo_slab" || name == "minecraft:bamboo_mosaic_slab" || name == "minecraft:oak_fence_gate"
+        || name == "minecraft:spruce_fence_gate" || name == "minecraft:birch_fence_gate" || name == "minecraft:jungle_fence_gate" || name == "minecraft:acacia_fence_gate" || name == "minecraft:cherry_fence_gate"
+        || name == "minecraft:dark_oak_fence_gate" || name == "minecraft:pale_oak_fence_gate" || name == "minecraft:poplar_fence_gate" || name == "minecraft:mangrove_fence_gate" || name == "minecraft:bamboo_fence_gate"
+        || name == "minecraft:oak_fence" || name == "minecraft:spruce_fence" || name == "minecraft:birch_fence" || name == "minecraft:jungle_fence" || name == "minecraft:acacia_fence"
+        || name == "minecraft:cherry_fence" || name == "minecraft:dark_oak_fence" || name == "minecraft:pale_oak_fence" || name == "minecraft:poplar_fence" || name == "minecraft:mangrove_fence"
+        || name == "minecraft:bamboo_fence" || name == "minecraft:oak_stairs" || name == "minecraft:birch_stairs" || name == "minecraft:spruce_stairs" || name == "minecraft:jungle_stairs"
+        || name == "minecraft:acacia_stairs" || name == "minecraft:cherry_stairs" || name == "minecraft:dark_oak_stairs" || name == "minecraft:pale_oak_stairs" || name == "minecraft:poplar_stairs"
+        || name == "minecraft:mangrove_stairs" || name == "minecraft:bamboo_stairs" || name == "minecraft:bamboo_mosaic_stairs" || name == "minecraft:mangrove_roots" || name == "minecraft:composter"
+        || name == "minecraft:beehive"
+    { return (5i32, 20i32) }
+    if name == "minecraft:pale_moss_block" || name == "minecraft:pale_moss_carpet" || name == "minecraft:pale_hanging_moss"
+    { return (5i32, 100i32) }
+    if name == "minecraft:target"
+    { return (15i32, 20i32) }
+    if name == "minecraft:cave_vines" || name == "minecraft:cave_vines_plant"
+    { return (15i32, 60i32) }
+    if name == "minecraft:tnt" || name == "minecraft:vine" || name == "minecraft:glow_lichen"
+    { return (15i32, 100i32) }
+    if name == "minecraft:bookshelf" || name == "minecraft:lectern" || name == "minecraft:bee_nest" || name == "minecraft:acacia_shelf" || name == "minecraft:bamboo_shelf"
+        || name == "minecraft:birch_shelf" || name == "minecraft:cherry_shelf" || name == "minecraft:dark_oak_shelf" || name == "minecraft:jungle_shelf" || name == "minecraft:mangrove_shelf"
+        || name == "minecraft:oak_shelf" || name == "minecraft:pale_oak_shelf" || name == "minecraft:poplar_shelf" || name == "minecraft:spruce_shelf"
+    { return (30i32, 20i32) }
+    if name == "minecraft:oak_leaves" || name == "minecraft:spruce_leaves" || name == "minecraft:birch_leaves" || name == "minecraft:jungle_leaves" || name == "minecraft:acacia_leaves"
+        || name == "minecraft:cherry_leaves" || name == "minecraft:dark_oak_leaves" || name == "minecraft:pale_oak_leaves" || name == "minecraft:red_poplar_leaves" || name == "minecraft:orange_poplar_leaves"
+        || name == "minecraft:yellow_poplar_leaves" || name == "minecraft:mangrove_leaves" || name == "minecraft:white_wool" || name == "minecraft:orange_wool" || name == "minecraft:magenta_wool"
+        || name == "minecraft:light_blue_wool" || name == "minecraft:yellow_wool" || name == "minecraft:lime_wool" || name == "minecraft:pink_wool" || name == "minecraft:gray_wool"
+        || name == "minecraft:light_gray_wool" || name == "minecraft:cyan_wool" || name == "minecraft:purple_wool" || name == "minecraft:blue_wool" || name == "minecraft:brown_wool"
+        || name == "minecraft:green_wool" || name == "minecraft:red_wool" || name == "minecraft:black_wool" || name == "minecraft:white_wool_stairs" || name == "minecraft:orange_wool_stairs"
+        || name == "minecraft:magenta_wool_stairs" || name == "minecraft:light_blue_wool_stairs" || name == "minecraft:yellow_wool_stairs" || name == "minecraft:lime_wool_stairs" || name == "minecraft:pink_wool_stairs"
+        || name == "minecraft:gray_wool_stairs" || name == "minecraft:light_gray_wool_stairs" || name == "minecraft:cyan_wool_stairs" || name == "minecraft:purple_wool_stairs" || name == "minecraft:blue_wool_stairs"
+        || name == "minecraft:brown_wool_stairs" || name == "minecraft:green_wool_stairs" || name == "minecraft:red_wool_stairs" || name == "minecraft:black_wool_stairs" || name == "minecraft:white_wool_slab"
+        || name == "minecraft:orange_wool_slab" || name == "minecraft:magenta_wool_slab" || name == "minecraft:light_blue_wool_slab" || name == "minecraft:yellow_wool_slab" || name == "minecraft:lime_wool_slab"
+        || name == "minecraft:pink_wool_slab" || name == "minecraft:gray_wool_slab" || name == "minecraft:light_gray_wool_slab" || name == "minecraft:cyan_wool_slab" || name == "minecraft:purple_wool_slab"
+        || name == "minecraft:blue_wool_slab" || name == "minecraft:brown_wool_slab" || name == "minecraft:green_wool_slab" || name == "minecraft:red_wool_slab" || name == "minecraft:black_wool_slab"
+        || name == "minecraft:straw_bed" || name == "minecraft:dried_kelp_block" || name == "minecraft:azalea_leaves" || name == "minecraft:flowering_azalea_leaves" || name == "minecraft:azalea"
+        || name == "minecraft:flowering_azalea" || name == "minecraft:hanging_roots"
+    { return (30i32, 60i32) }
+    if name == "minecraft:hay_block" || name == "minecraft:white_carpet" || name == "minecraft:orange_carpet" || name == "minecraft:magenta_carpet" || name == "minecraft:light_blue_carpet"
+        || name == "minecraft:yellow_carpet" || name == "minecraft:lime_carpet" || name == "minecraft:pink_carpet" || name == "minecraft:gray_carpet" || name == "minecraft:light_gray_carpet"
+        || name == "minecraft:cyan_carpet" || name == "minecraft:purple_carpet" || name == "minecraft:blue_carpet" || name == "minecraft:brown_carpet" || name == "minecraft:green_carpet"
+        || name == "minecraft:red_carpet" || name == "minecraft:black_carpet"
+    { return (60i32, 20i32) }
+    if name == "minecraft:bamboo" || name == "minecraft:scaffolding"
+    { return (60i32, 60i32) }
+    if name == "minecraft:short_grass" || name == "minecraft:fern" || name == "minecraft:dead_bush" || name == "minecraft:short_dry_grass" || name == "minecraft:tall_dry_grass"
+        || name == "minecraft:sunflower" || name == "minecraft:lilac" || name == "minecraft:rose_bush" || name == "minecraft:peony" || name == "minecraft:tall_grass"
+        || name == "minecraft:large_fern" || name == "minecraft:dandelion" || name == "minecraft:golden_dandelion" || name == "minecraft:poppy" || name == "minecraft:open_eyeblossom"
+        || name == "minecraft:closed_eyeblossom" || name == "minecraft:blue_orchid" || name == "minecraft:allium" || name == "minecraft:azure_bluet" || name == "minecraft:red_tulip"
+        || name == "minecraft:orange_tulip" || name == "minecraft:white_tulip" || name == "minecraft:pink_tulip" || name == "minecraft:oxeye_daisy" || name == "minecraft:cornflower"
+        || name == "minecraft:lily_of_the_valley" || name == "minecraft:torchflower" || name == "minecraft:pitcher_plant" || name == "minecraft:wither_rose" || name == "minecraft:pink_petals"
+        || name == "minecraft:wildflowers" || name == "minecraft:leaf_litter" || name == "minecraft:cactus_flower" || name == "minecraft:sweet_berry_bush" || name == "minecraft:spore_blossom"
+        || name == "minecraft:big_dripleaf" || name == "minecraft:big_dripleaf_stem" || name == "minecraft:small_dripleaf" || name == "minecraft:firefly_bush" || name == "minecraft:bush"
+        || name == "minecraft:red_shrub"
+    { return (60i32, 100i32) }
+    (0i32, 0i32)
+}
+
+priv fn obu_build_flam_and_flags(
+    reg: xb_data.BlockRegistry,
+    state_names: [str],
+    rows: [ObuFactRow],
+    fuel: Set<u32>,
+) -> (Vec<u16>, Vec<u8>) {
+    let nb = reg.blocks.len()
+    let b_flam: Vec<u16> = Vec.with_capacity(nb)
+    let b_kind: Vec<u8> = Vec.with_capacity(nb)
+    for bi in 0..nb {
+        let bn = reg.blocks[bi].name
+        let (ig, bu) = obu_flammability_name(bn)
+        b_flam.push(((ig.to_u32() & 0xFFu32) | ((bu.to_u32() & 0xFFu32) << 8u32)).to_u16())
+        let kf: u8 = 0u8
+        if bn == "minecraft:snow" { kf = OBU_FF_SNOW }
+        else if bn == "minecraft:dirt" { kf = OBU_FF_DIRT }
+        else if bn == "minecraft:water" { kf = OBU_FF_WATER }
+        else if bn == "minecraft:lava" { kf = OBU_FF_LAVA }
+        b_kind.push(kf)
+    }
+    let ns = state_names.len()
+    let flam: Vec<u16> = Vec.with_capacity(ns)
+    let flags: Vec<u8> = Vec.with_capacity(ns)
+    for sid in 0..ns {
+        let bid = if sid < reg.states.len() { reg.states[sid].block_id.to_u64() } else { nb }
+        let is_air = if sid < rows.len() { rows[sid].is_air } else { sid == 0u64 }
+        let has_fl = if sid < rows.len() { rows[sid].has_fluid } else { false }
+        let wl = obu_live_state_is_waterlogged(reg, sid.to_u32())
+        let f: u8 = 0u8
+        if fuel.contains(sid.to_u32()) { f = f | OBU_FF_CAN_BURN }
+        if wl { f = f | OBU_FF_WATERLOGGED }
+        if bid < nb {
+            let kf = b_kind[bid]
+            f = f | kf
+            if (kf & OBU_FF_SNOW) != 0u8 {
+                if reg.state_props(sid.to_u32()) is .Some(props) {
+                    if obu_rt_prop_i32(props.view_of(), "layers", 1i32) == 1i32 {
+                        f = f | OBU_FF_SNOW_1
+                    }
+                }
+            }
+            if (kf & (OBU_FF_WATER | OBU_FF_LAVA)) != 0u8 {
+                let lvl = 0i32
+                if reg.state_props(sid.to_u32()) is .Some(props) {
+                    lvl = obu_rt_prop_i32(props.view_of(), "level", 0i32)
+                }
+                if lvl == 0i32 || lvl >= 8i32 {
+                    f = f | OBU_FF_FULL_FLUID
+                }
+            } else if has_fl {
+                // Matches `obu_fluid_cell`: any non-water/lava `has_fluid` block (waterlogged,
+                // kelp, seagrass, bubble_column) behaves as `waterlogged_source()` (amount=8, water).
+                f = f | OBU_FF_FULL_FLUID | OBU_FF_WATER
+            }
+            if !is_air && !wl {
+                flam.push(b_flam[bid])
+            } else {
+                flam.push(0u16)
+            }
+        } else {
+            flam.push(0u16)
+        }
+        flags.push(f)
+    }
+    (flam, flags)
+}
+
+priv fn obu_build_spread_states(reg: xb_data.BlockRegistry, defaults: Map<str, u32>) -> (u32, u32, u32, u32) {
+    let gf = defaults.lookup("minecraft:grass_block") ?? 0u32
+    let mf = defaults.lookup("minecraft:mycelium") ?? 0u32
+    let gt = gf
+    let mt = mf
+    if reg.block_by_name("minecraft:grass_block") is .Some(b) {
+        for sid in b.min_state_id..=b.max_state_id {
+            if reg.state_props(sid) is .Some(props) {
+                if obu_rt_prop_bool(props.view_of(), "snowy", false) { gt = sid }
+                else { gf = sid }
+            }
+        }
+    }
+    if reg.block_by_name("minecraft:mycelium") is .Some(b) {
+        for sid in b.min_state_id..=b.max_state_id {
+            if reg.state_props(sid) is .Some(props) {
+                if obu_rt_prop_bool(props.view_of(), "snowy", false) { mt = sid }
+                else { mf = sid }
+            }
+        }
+    }
+    (gf, gt, mf, mt)
+}
+
+@inline(always)
+pub fn obu_state_has_tag(facts: ObuFacts, state: u32, bit: u64) -> bool {
+    let idx = state.to_u64()
+    if idx < facts.tag_mask.len() {
+        (facts.tag_mask[idx] & bit) != 0u64
+    } else {
+        false
+    }
+}
+
+@inline(always)
+pub fn obu_rt_subkind(facts: ObuFacts, state: u32) -> u8 {
+    let idx = state.to_u64()
+    if idx < facts.rt_subkind.len() {
+        facts.rt_subkind[idx]
+    } else {
+        OBU_RTS_NONE
+    }
+}
+
+@inline(always)
+pub fn obu_fast_flags(facts: ObuFacts, state: u32) -> u8 {
+    let idx = state.to_u64()
+    if idx < facts.fast_flags.len() {
+        facts.fast_flags[idx]
+    } else {
+        0u8
+    }
+}
+
+@inline(always)
+pub fn obu_flam_packed(facts: ObuFacts, state: u32) -> u16 {
+    let idx = state.to_u64()
+    if idx < facts.flam.len() {
+        facts.flam[idx]
+    } else {
+        0u16
+    }
+}
+
+@inline(always)
+pub fn obu_get_loaded_block(l: ObuLevel, env: ObuFireEnv, x: i32, y: i32, z: i32) -> i32 {
+    if y < env.min_y || y >= env.max_y { return -1i32 }
+    let cx = x >> 4
+    let cz = z >> 4
+    if l.live {
+        match l.world.get_chunk_view(xb_math.ChunkPos.new(cx, cz)) {
+            .Some(col) => {
+                let si_i = (y - col.min_y) >> 4
+                if si_i < 0 { return 0i32 }
+                let si = si_i.to_u64()
+                if si >= col.sections.len() { return 0i32 }
+                col.sections[si].get_block((x & 15).to_u64(), (y & 15).to_u64(), (z & 15).to_u64()).to_i32()
+            },
+            .None => -1i32,
+        }
+    } else {
+        if cx < -3i32 || cx > 3i32 || cz < -3i32 || cz > 3i32 { return -1i32 }
+        let key = xb_math.BlockPos.new(x, y, z).pack_long()
+        match l.blocks.lookup(key) {
+            .Some(v) => v.to_i32(),
+            .None => 0i32,
+        }
+    }
+}
+
+/// O(1) random-tick classification lookup indexed directly by `state`.
+@inline(always)
+pub fn obu_rt_kind(facts: ObuFacts, state: u32) -> u8 {
+    let idx = state.to_u64()
+    if idx < facts.rt_kind.len() {
+        facts.rt_kind[idx]
+    } else {
+        OBU_RT_NONE
+    }
+}
+
+/// Live fire / lava environment parameters mapped onto `ObuFireEnv` on `ObuLevel.fire_env`.
+@derive(Copy, Show)
+pub struct ObuLiveEnv {
+    pub dim_min_y: i32,
+    pub dim_max_y: i32,
+    pub difficulty_id: i32,
+    pub do_fire_tick: bool,
+    pub any_player: bool,
+}
+
+/// Converts `ObuLiveEnv` + rain/biome flags into `ObuFireEnv`.
+pub fn obu_live_fire_env(env: ObuLiveEnv, increased_burnout: bool, rain_biome_allows: bool) -> ObuFireEnv {
+    ObuFireEnv {
+        live_mode: true,
+        can_spread_fire_around: env.do_fire_tick && env.any_player,
+        block_spread_allowed: true,
+        increased_burnout,
+        difficulty_id: env.difficulty_id,
+        tnt_explodes: true,
+        rain_biome_allows,
+        min_y: env.dim_min_y,
+        max_y: env.dim_max_y,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registry duplication & pure ObuFacts construction (zero Fs, zero oracle files)
+// ---------------------------------------------------------------------------
+
+priv fn obu_dup_block_record(src: xb_data.BlockRecord) -> xb_data.BlockRecord {
+    let item: Option<str> = match src.item {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    let property_keys: Vec<str> = Vec.with_capacity(src.property_keys.len())
+    for i in 0..src.property_keys.len() {
+        property_keys.push(src.property_keys[i].clone())
+    }
+    let property_values: Vec<Vec<str>> = Vec.with_capacity(src.property_values.len())
+    for i in 0..src.property_values.len() {
+        let row = src.property_values[i]
+        let copy_row: Vec<str> = Vec.with_capacity(row.len())
+        for j in 0..row.len() {
+            copy_row.push(row[j].clone())
+        }
+        property_values.push(move copy_row)
+    }
+    xb_data.BlockRecord {
+        id: src.id,
+        name: src.name.clone(),
+        item,
+        default_state_id: src.default_state_id,
+        min_state_id: src.min_state_id,
+        max_state_id: src.max_state_id,
+        friction: src.friction,
+        speed_factor: src.speed_factor,
+        jump_factor: src.jump_factor,
+        explosion_resistance: src.explosion_resistance,
+        bounce_restitution: src.bounce_restitution,
+        has_block_entity: src.has_block_entity,
+        property_keys,
+        property_values,
+    }
+}
+
+priv fn obu_dup_block_registry(src: xb_data.BlockRegistry) -> xb_data.BlockRegistry {
+    let blocks: Vec<xb_data.BlockRecord> = Vec.with_capacity(src.blocks.len())
+    for i in 0..src.blocks.len() {
+        blocks.push(obu_dup_block_record(src.blocks[i]))
+    }
+    let states: Vec<xb_data.BlockStateRecord> = Vec.with_capacity(src.states.len())
+    for i in 0..src.states.len() {
+        states.push(src.states[i])
+    }
+    let by_name: Map<str, u32> = Map.new()
+    let keys = src.by_name.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if src.by_name.lookup(k) is .Some(v) {
+            by_name.insert(k.clone(), v)
+        }
+    }
+    let shapes = xb_data.CollisionShapes.duplicate(src.shapes)
+    xb_data.BlockRegistry { blocks, states, by_name, shapes }
+}
+
+priv fn obu_live_fluid_name_by_id(id: u32) -> str {
+    if id == 1u32 {
+        "minecraft:water"
+    } else if id == 2u32 {
+        "minecraft:lava"
+    } else {
+        "minecraft:empty"
+    }
+}
+
+priv fn obu_live_block_tags_from_registry(
+    reg: xb_data.BlockRegistry,
+    tags_opt: Option<view xb_data.TagRegistry>,
+) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    let .Some(tags) = tags_opt else { return out }
+    let .Some(bt_map) = tags.by_registry.get_view("minecraft:block") else { return out }
+    let tkeys = bt_map.keys_view()
+    for i in 0..tkeys.len() {
+        let tname = tkeys[i]
+        if bt_map.get_view(tname) is .Some(entry) {
+            let names: Vec<str> = Vec.with_capacity(entry.ids.len())
+            for j in 0..entry.ids.len() {
+                let bid = entry.ids[j].to_u64()
+                if bid < reg.blocks.len() {
+                    names.push(reg.blocks[bid].name.clone())
+                }
+            }
+            out.insert(tname.clone(), move names)
+        }
+    }
+    out
+}
+
+priv fn obu_live_fluid_tags_from_registry(
+    tags_opt: Option<view xb_data.TagRegistry>,
+) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    let .Some(tags) = tags_opt else { return out }
+    let .Some(ft_map) = tags.by_registry.get_view("minecraft:fluid") else { return out }
+    let tkeys = ft_map.keys_view()
+    for i in 0..tkeys.len() {
+        let tname = tkeys[i]
+        if ft_map.get_view(tname) is .Some(entry) {
+            let names: Vec<str> = Vec.with_capacity(entry.ids.len())
+            for j in 0..entry.ids.len() {
+                names.push(obu_live_fluid_name_by_id(entry.ids[j]))
+            }
+            out.insert(tname.clone(), move names)
+        }
+    }
+    out
+}
+
+/// Vanilla MC 26.4 `PushReaction` encoding expected by `ObuFactRow.push_reaction`:
+/// `0` = NORMAL, `1` = PUSH_ONLY, `2` = DESTROY, `3` = BLOCK.
+priv fn obu_live_push_reaction(name: str, sr: xb_data.BlockStateRecord, has_be: bool) -> u8 {
+    if sr.is_air {
+        return 0u8
+    }
+    if sr.destroy_speed < 0.0f32 {
+        return 3u8
+    }
+    if name == "minecraft:obsidian"
+        || name == "minecraft:crying_obsidian"
+        || name == "minecraft:bedrock"
+        || name == "minecraft:barrier"
+        || name == "minecraft:reinforced_deepslate"
+        || name == "minecraft:respawn_anchor"
+        || name == "minecraft:nether_portal"
+        || name == "minecraft:end_portal"
+        || name == "minecraft:end_portal_frame"
+        || name == "minecraft:end_gateway"
+        || name == "minecraft:lodestone"
+        || name == "minecraft:anvil"
+        || name == "minecraft:chipped_anvil"
+        || name == "minecraft:damaged_anvil"
+        || name == "minecraft:enchanting_table"
+        || name == "minecraft:piston_head"
+        || name == "minecraft:moving_piston"
+        || name == "minecraft:trial_spawner"
+        || name == "minecraft:vault"
+    {
+        return 3u8
+    }
+    if has_be {
+        return 3u8
+    }
+    if name.ends_with("_glazed_terracotta") {
+        return 1u8
+    }
+    if sr.liquid
+        || name == "minecraft:water"
+        || name == "minecraft:lava"
+        || name == "minecraft:bubble_column"
+        || name == "minecraft:fire"
+        || name == "minecraft:soul_fire"
+        || name == "minecraft:cobweb"
+        || name == "minecraft:pumpkin"
+        || name == "minecraft:carved_pumpkin"
+        || name == "minecraft:jack_o_lantern"
+        || name == "minecraft:melon"
+        || name == "minecraft:redstone_wire"
+        || name == "minecraft:repeater"
+        || name == "minecraft:comparator"
+        || name == "minecraft:lever"
+        || name == "minecraft:tripwire"
+        || name == "minecraft:tripwire_hook"
+        || name == "minecraft:torch"
+        || name == "minecraft:wall_torch"
+        || name == "minecraft:soul_torch"
+        || name == "minecraft:soul_wall_torch"
+        || name == "minecraft:redstone_torch"
+        || name == "minecraft:redstone_wall_torch"
+        || name == "minecraft:copper_torch"
+        || name == "minecraft:copper_wall_torch"
+        || name == "minecraft:ladder"
+        || name == "minecraft:snow"
+        || name == "minecraft:sugar_cane"
+        || name == "minecraft:cactus"
+        || name == "minecraft:bamboo"
+        || name == "minecraft:bamboo_sapling"
+        || name == "minecraft:vine"
+        || name == "minecraft:glow_lichen"
+        || name == "minecraft:sweet_berry_bush"
+        || name == "minecraft:wheat"
+        || name == "minecraft:carrots"
+        || name == "minecraft:potatoes"
+        || name == "minecraft:beetroots"
+        || name == "minecraft:nether_wart"
+        || name == "minecraft:melon_stem"
+        || name == "minecraft:pumpkin_stem"
+        || name == "minecraft:attached_melon_stem"
+        || name == "minecraft:attached_pumpkin_stem"
+        || name == "minecraft:chorus_plant"
+        || name == "minecraft:chorus_flower"
+        || name == "minecraft:cocoa"
+        || name == "minecraft:cake"
+        || name == "minecraft:flower_pot"
+        || name == "minecraft:lily_pad"
+        || name == "minecraft:kelp"
+        || name == "minecraft:kelp_plant"
+        || name == "minecraft:seagrass"
+        || name == "minecraft:tall_seagrass"
+        || name == "minecraft:dragon_egg"
+        || name == "minecraft:pointed_dripstone"
+        || name == "minecraft:small_dripleaf"
+        || name == "minecraft:big_dripleaf"
+        || name == "minecraft:big_dripleaf_stem"
+        || name == "minecraft:spore_blossom"
+        || name == "minecraft:hanging_roots"
+        || name == "minecraft:scaffolding"
+        || name == "minecraft:turtle_egg"
+        || name == "minecraft:sniffer_egg"
+        || name == "minecraft:frogspawn"
+        || name == "minecraft:bell"
+        || name.ends_with("_button")
+        || name.ends_with("_pressure_plate")
+        || name.ends_with("_door")
+        || name.ends_with("_bed")
+        || name.ends_with("_banner")
+        || name.ends_with("_sign")
+        || name.ends_with("_hanging_sign")
+        || name.ends_with("_skull")
+        || name.ends_with("_head")
+        || name.ends_with("_leaves")
+        || name.ends_with("_sapling")
+        || name.ends_with("_carpet")
+        || name.ends_with("_candle")
+        || name.ends_with("_candle_cake")
+        || name.ends_with("_coral")
+        || name.ends_with("_coral_fan")
+        || name.ends_with("_coral_wall_fan")
+        || name.ends_with("_amethyst_bud")
+        || name == "minecraft:amethyst_cluster"
+        || name == "minecraft:short_grass"
+        || name == "minecraft:tall_grass"
+        || name == "minecraft:fern"
+        || name == "minecraft:large_fern"
+        || name == "minecraft:dead_bush"
+        || name == "minecraft:short_dry_grass"
+        || name == "minecraft:tall_dry_grass"
+        || name == "minecraft:bush"
+        || name == "minecraft:firefly_bush"
+        || name == "minecraft:pink_petals"
+        || name == "minecraft:wildflowers"
+        || name == "minecraft:leaf_litter"
+        || name == "minecraft:dandelion"
+        || name == "minecraft:poppy"
+        || name == "minecraft:blue_orchid"
+        || name == "minecraft:allium"
+        || name == "minecraft:azure_bluet"
+        || name == "minecraft:red_tulip"
+        || name == "minecraft:orange_tulip"
+        || name == "minecraft:white_tulip"
+        || name == "minecraft:pink_tulip"
+        || name == "minecraft:oxeye_daisy"
+        || name == "minecraft:cornflower"
+        || name == "minecraft:lily_of_the_valley"
+        || name == "minecraft:wither_rose"
+        || name == "minecraft:torchflower"
+        || name == "minecraft:torchflower_crop"
+        || name == "minecraft:pitcher_crop"
+        || name == "minecraft:pitcher_plant"
+        || name == "minecraft:sunflower"
+        || name == "minecraft:lilac"
+        || name == "minecraft:rose_bush"
+        || name == "minecraft:peony"
+        || name == "minecraft:brown_mushroom"
+        || name == "minecraft:red_mushroom"
+        || name == "minecraft:crimson_fungus"
+        || name == "minecraft:warped_fungus"
+        || name == "minecraft:crimson_roots"
+        || name == "minecraft:warped_roots"
+        || name == "minecraft:nether_sprouts"
+        || name == "minecraft:weeping_vines"
+        || name == "minecraft:weeping_vines_plant"
+        || name == "minecraft:twisting_vines"
+        || name == "minecraft:twisting_vines_plant"
+        || name == "minecraft:cave_vines"
+        || name == "minecraft:cave_vines_plant"
+        || name == "minecraft:pale_hanging_moss"
+        || name == "minecraft:pale_moss_carpet"
+        || name == "minecraft:open_eyeblossom"
+        || name == "minecraft:closed_eyeblossom"
+        || name == "minecraft:cactus_flower"
+        || name == "minecraft:azalea"
+        || name == "minecraft:flowering_azalea"
+        || name == "minecraft:mangrove_propagule"
+        || name.starts_with("minecraft:potted_")
+        || name == "minecraft:shulker_box"
+        || name.ends_with("_shulker_box")
+    {
+        return 2u8
+    }
+    0u8
+}
+
+priv fn obu_live_state_is_waterlogged(reg: xb_data.BlockRegistry, state_id: u32) -> bool {
+    let .Some(props) = reg.state_props(state_id) else { return false }
+    for i in 0..props.len() {
+        let (k, v) = props[i]
+        if k == "waterlogged" {
+            return v == "true"
+        }
+    }
+    false
+}
+
+priv fn obu_live_has_fluid_state(reg: xb_data.BlockRegistry, name: str, sr: xb_data.BlockStateRecord, state_id: u32) -> bool {
+    if sr.liquid
+        || name == "minecraft:water"
+        || name == "minecraft:lava"
+        || name == "minecraft:bubble_column"
+        || name == "minecraft:kelp"
+        || name == "minecraft:kelp_plant"
+        || name == "minecraft:seagrass"
+        || name == "minecraft:tall_seagrass"
+    {
+        return true
+    }
+    obu_live_state_is_waterlogged(reg, state_id)
+}
+
+priv fn obu_live_clone_aabbs(src: [ObuAabb]) -> Vec<ObuAabb> {
+    let out: Vec<ObuAabb> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn obu_live_shape_flags(boxes: [ObuAabb]) -> (u8, u8, u8, bool, u8) {
+    if boxes.is_empty() {
+        return (0u8, 0u8, 0u8, false, 0u8)
+    }
+    let vec = obu_live_clone_aabbs(boxes)
+    let full_coll = obu_boxes_full_block(obu_live_clone_aabbs(vec.view_of()))
+    let sturdy: u8 = 0u8
+    let sturdy_center: u8 = 0u8
+    let sturdy_rigid: u8 = 0u8
+    let collision_faces: u8 = 0u8
+    for dir in 0..6i32 {
+        let bit = (1u32 << dir.to_u32()).to_u8()
+        if !obu_box_face_rects(obu_live_clone_aabbs(vec.view_of()), dir).is_empty() {
+            collision_faces = collision_faces | bit
+        }
+        if obu_boxes_cover(obu_live_clone_aabbs(vec.view_of()), dir, (0.0f64, 0.0f64, 1.0f64, 1.0f64)) {
+            sturdy = sturdy | bit
+        }
+        if obu_boxes_cover(obu_live_clone_aabbs(vec.view_of()), dir, (0.4375f64, 0.4375f64, 0.5625f64, 0.5625f64)) {
+            sturdy_center = sturdy_center | bit
+        }
+        let r0 = obu_boxes_cover(obu_live_clone_aabbs(vec.view_of()), dir, (0.0f64, 0.0f64, 1.0f64, 0.125f64))
+        let r1 = obu_boxes_cover(obu_live_clone_aabbs(vec.view_of()), dir, (0.0f64, 0.875f64, 1.0f64, 1.0f64))
+        let r2 = obu_boxes_cover(obu_live_clone_aabbs(vec.view_of()), dir, (0.0f64, 0.125f64, 0.125f64, 0.875f64))
+        let r3 = obu_boxes_cover(obu_live_clone_aabbs(vec.view_of()), dir, (0.875f64, 0.125f64, 1.0f64, 0.875f64))
+        if r0 && r1 && r2 && r3 {
+            sturdy_rigid = sturdy_rigid | bit
+        }
+    }
+    (sturdy, sturdy_center, sturdy_rigid, full_coll, collision_faces)
+}
+
+/// Builds `ObuFacts` once from loaded `xb_data` / `xb_loot` registries (no oracle files).
+pub fn ObuFacts.from_registry(
+    reg_in: xb_data.BlockRegistry,
+    tags_opt: Option<view xb_data.TagRegistry>,
+    items_opt: Option<view xb_data.ItemRegistry>,
+    loot_opt: Option<view xb_loot.LootTableRegistry>,
+) -> ObuFacts {
+    let reg = obu_dup_block_registry(reg_in)
+    let n_blocks = reg.blocks.len()
+    let n_states = reg.states.len()
+
+    // Shape index 0 is always empty so `obu_collision_idx(facts, s) == 0u16` matches `NO_SHAPE_DATA`.
+    let n_ranges = reg.shapes.ranges.len()
+    let shapes: Vec<Vec<ObuAabb>> = Vec.with_capacity(n_ranges + 1u64)
+    let shape_cache: Vec<(u8, u8, u8, bool, u8)> = Vec.with_capacity(n_ranges + 1u64)
+    shapes.push([])
+    shape_cache.push((0u8, 0u8, 0u8, false, 0u8))
+    for ri in 0..n_ranges {
+        let range = reg.shapes.ranges[ri]
+        let start = range.0.to_u64()
+        let end = range.1.to_u64()
+        let boxes: Vec<ObuAabb> = Vec.with_capacity(if end > start { end - start } else { 0u64 })
+        if start < end && end <= reg.shapes.flat_boxes.len() {
+            for bi in start..end {
+                let bb = reg.shapes.flat_boxes[bi]
+                boxes.push(ObuAabb {
+                    min_x: bb.min_x,
+                    min_y: bb.min_y,
+                    min_z: bb.min_z,
+                    max_x: bb.max_x,
+                    max_y: bb.max_y,
+                    max_z: bb.max_z,
+                })
+            }
+        }
+        shape_cache.push(obu_live_shape_flags(boxes.view_of()))
+        shapes.push(move boxes)
+    }
+
+    let defaults: Map<str, u32> = Map.new()
+    let block_items: Set<str> = Set.new()
+    let block_flam: Vec<bool> = Vec.with_capacity(n_blocks)
+    let block_push_base: Vec<bool> = Vec.with_capacity(n_blocks)
+    for bi in 0..n_blocks {
+        let blk = reg.blocks[bi]
+        defaults.insert(blk.name.clone(), blk.default_state_id)
+        if blk.item is .Some(it) {
+            if !it.is_empty() {
+                let _ = block_items.insert(blk.name.clone())
+            }
+        }
+        let flam = flammable_for_name(blk.name)
+        block_flam.push(flam.0 > 0u8 || flam.1 > 0u8)
+        block_push_base.push(blk.has_block_entity)
+    }
+
+    let state_names: Vec<str> = Vec.with_capacity(n_states)
+    let to_release: Vec<i32> = Vec.with_capacity(n_states)
+    let from_release: Vec<i32> = Vec.with_capacity(n_states)
+    let fuel: Set<u32> = Set.new()
+    let rows: Vec<ObuFactRow> = Vec.with_capacity(n_states)
+    for sid in 0..n_states {
+        let sr = reg.states[sid]
+        let bid = sr.block_id.to_u64()
+        let bname: str = if bid < n_blocks {
+            reg.blocks[bid].name.clone()
+        } else {
+            "minecraft:air"
+        }
+        let has_be = if bid < n_blocks { block_push_base[bid] } else { false }
+        let is_flam = if bid < n_blocks { block_flam[bid] } else { false }
+        let is_waterlogged = obu_live_state_is_waterlogged(reg, sid.to_u32())
+        let has_fluid = obu_live_has_fluid_state(reg, bname, sr, sid.to_u32())
+        if is_flam && !is_waterlogged && !sr.is_air {
+            let _ = fuel.insert(sid.to_u32())
+        }
+        let cidx_u64: u64 = if sr.collision_shape == xb_data.NO_SHAPE_DATA {
+            0u64
+        } else {
+            let cand = sr.collision_shape.to_u64() + 1u64
+            if cand < shapes.len() && cand < 65535u64 { cand } else { 0u64 }
+        }
+        let sf = shape_cache[cidx_u64]
+        let push_reaction = obu_live_push_reaction(bname, sr, has_be)
+        let light_shape = sr.occludes
+            || sr.light_damp > 0u8
+            || bname.ends_with("_slab")
+            || bname.ends_with("_stairs")
+        let view_blocking = sr.occludes || bname == "minecraft:powder_snow"
+        let inst = xb_data.instrument_name(sr.instrument)
+        state_names.push(bname.clone())
+        to_release.push(sid.to_i32())
+        from_release.push(sid.to_i32())
+        rows.push(ObuFactRow {
+            name: bname.clone(),
+            is_air: sr.is_air,
+            has_fluid,
+            description: bname,
+            sturdy: sf.0,
+            sturdy_center: sf.1,
+            sturdy_rigid: sf.2,
+            occludes: sr.occludes,
+            view_blocking,
+            light_shape,
+            full_collision: sf.3,
+            collision_idx: cidx_u64.to_u16(),
+            collision_faces: sf.4,
+            redstone_conductor: sr.redstone_conductor,
+            push_reaction,
+            destroy_speed: sr.destroy_speed,
+            has_be,
+            ignited_lava: is_flam,
+            instrument: inst,
+        })
+    }
+
+    let block_tags = obu_live_block_tags_from_registry(reg, tags_opt)
+    let fluid_tags = obu_live_fluid_tags_from_registry(tags_opt)
+    let drops = match loot_opt {
+        .Some(loot_reg) => {
+            let empty_req: Set<str> = Set.new()
+            obu_drop_tables_from_registries(loot_reg, items_opt, empty_req)
+        },
+        .None => {
+            let empty_dt = ObuDropTables.empty()
+            if items_opt is .Some(ireg) {
+                for i in 0..ireg.items.len() {
+                    if ireg.items.get_view(i) is .Some(rec) {
+                        let cap = if rec.max_stack_size == 0u8 { 64i32 } else { rec.max_stack_size.to_i32() }
+                        empty_dt.max_stack.insert(rec.name.clone(), cap)
+                    }
+                }
+            }
+            move empty_dt
+        },
+    }
+
+    let rt_kind = obu_build_rt_table(reg, state_names.view_of())
+    let rt_dirt_state = obu_build_dirt_state(reg)
+    let rt_subkind = obu_build_rt_subkind_table(reg, state_names.view_of())
+    let tag_mask = obu_build_tag_mask_table(reg, block_tags, state_names.len())
+    let (flam, fast_flags) = obu_build_flam_and_flags(reg, state_names.view_of(), rows.view_of(), fuel)
+    let (rt_grass_false, rt_grass_true, rt_mycelium_false, rt_mycelium_true) = obu_build_spread_states(reg, defaults)
+    ObuFacts {
+        rows,
+        state_names,
+        rt_kind,
+        rt_dirt_state,
+        rt_subkind,
+        tag_mask,
+        flam,
+        fast_flags,
+        rt_grass_false,
+        rt_grass_true,
+        rt_mycelium_false,
+        rt_mycelium_true,
+        to_release,
+        from_release,
+        fuel,
+        defaults,
+        block_items,
+        reg,
+        block_tags,
+        fluid_tags,
+        shapes,
+        drops,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live ObuLevel lifecycle & zero-copy WorldMap swap
+// ---------------------------------------------------------------------------
+
+/// Creates a persistent per-dimension live `ObuLevel` seeded from the world seed.
+/// Uses `obu_level_new_live` to avoid diagnostic `log` / `touched` / `before` pre-allocations.
+pub fn obu_live_level_new(
+    seed: i64,
+    dimension: str,
+    raining: bool,
+    thundering: bool,
+    time: i64,
+) -> ObuLevel {
+    let l = obu_level_new_live(
+        xb_world_core.WorldMap.new(),
+        seed,
+        dimension,
+        15u8,
+        0u8,
+        raining,
+        thundering,
+        time,
+    )
+    l.world_seed = seed
+    l.live = false
+    l
+}
+
+/// Refreshes mutable per-tick environment metadata before stepping `ObuLevel`.
+pub fn obu_live_sync_env(
+    mut l: ObuLevel,
+    dimension: str,
+    time: i64,
+    raining: bool,
+    thundering: bool,
+) {
+    if l.dimension != dimension {
+        l.dimension = dimension.clone()
+    }
+    l.time = time
+    l.raining = raining
+    l.thundering = thundering
+    let nether_or_end = dimension == "minecraft:the_nether" || dimension == "minecraft:the_end"
+    l.fire_env.live_mode = true
+    l.fire_env.min_y = if nether_or_end { 0i32 } else { -64i32 }
+    l.fire_env.max_y = if nether_or_end { 256i32 } else { 320i32 }
+}
+
+/// Sets `l.fire_env` from live server gamerules, player presence, and dimension bounds.
+pub fn obu_live_set_fire_env(
+    mut l: ObuLevel,
+    env: ObuLiveEnv,
+    increased_burnout: bool,
+    rain_biome_allows: bool,
+) {
+    l.fire_env = obu_live_fire_env(env, increased_burnout, rain_biome_allows)
+}
+
+/// Moves `world` into `l.world` for live execution (O(1), zero copy).
+pub fn obu_live_swap_in_world(mut l: ObuLevel, move world: xb_world_core.WorldMap) {
+    l.world = move world
+    l.live = true
+    l.changes.clear()
+}
+
+/// Moves `l.world` back out to the caller and exits live mode (O(1), zero copy).
+pub fn obu_live_swap_out_world(mut l: ObuLevel) -> xb_world_core.WorldMap {
+    l.live = false
+    std.mem.replace(mut l.world, xb_world_core.WorldMap.new())
+}
+
+/// True when `l` holds any pending scheduled ticks, block events, or moving pistons.
+pub fn obu_live_has_pending_work(l: ObuLevel) -> bool {
+    !l.bt.is_empty()
+        || !l.ft.is_empty()
+        || !l.pending_events.is_empty()
+        || !l.moving_pistons.is_empty()
+}
+
+/// Drains recorded `(pos, old_state, new_state)` live mutations (zero-alloc when empty).
+pub fn obu_live_take_changes(mut l: ObuLevel) -> Vec<(xb_math.BlockPos, u32, u32)> {
+    if l.changes.is_empty() {
+        return []
+    }
+    std.mem.replace(mut l.changes, [])
+}
+
+/// Drains typed `l.live_events` directly (zero-alloc when empty) and clears ephemeral buffers.
+pub fn obu_live_take_events(mut l: ObuLevel) -> Vec<ObuLiveEvent> {
+    if !l.touched.is_empty() { l.touched.clear() }
+    if !l.before.is_empty() { l.before.clear() }
+    if !l.block_events.is_empty() { l.block_events.clear() }
+    if l.live_events.is_empty() {
+        return []
+    }
+    std.mem.replace(mut l.live_events, [])
+}
+
+/// Drains typed `l.fire_events` queued by `fire.blood` in live mode (zero-alloc when empty).
+/// Applies `.ScheduleFireTick` straight into `l.bt` so live fire keeps rescheduling without
+/// callers needing to re-enter `ObuLevel`, returning the remaining side-effect events.
+pub fn obu_live_take_fire_events(mut l: ObuLevel) -> Vec<ObuFireEvent> {
+    if l.fire_events.is_empty() {
+        return []
+    }
+    let raw = std.mem.replace(mut l.fire_events, [])
+    let out: Vec<ObuFireEvent> = []
+    for i in 0..raw.len() {
+        match raw[i] {
+            .ScheduleFireTick { x, y, z, delay, priority } => {
+                l.schedule_block_tick(x, y, z, "minecraft:fire", delay, priority)
+            },
+            .PrimeTnt { x, y, z, launch_angle } => {
+                out.push(ObuFireEvent.PrimeTnt { x, y, z, launch_angle })
+            },
+            .Sound { x, y, z, name } => {
+                out.push(ObuFireEvent.Sound { x, y, z, name: name.clone() })
+            },
+            .GameEvent { x, y, z, name } => {
+                out.push(ObuFireEvent.GameEvent { x, y, z, name: name.clone() })
+            },
+        }
+    }
+    out
+}
+
+/// Drains typed `l.drop_events` queued by `drops.blood` in live mode (zero-alloc when empty).
+pub fn obu_live_take_drop_events(mut l: ObuLevel) -> Vec<ObuDropOutcome> {
+    if l.drop_events.is_empty() {
+        return []
+    }
+    std.mem.replace(mut l.drop_events, [])
+}
+
+// ---------------------------------------------------------------------------
+// Live block mutation, tick, random-tick, container & comparator entrypoints
+// ---------------------------------------------------------------------------
+
+/// Runs the verified post-write `obu_set_block_depth` pipeline (removal hooks, `on_place`,
+/// scheduled ticks for fluids/fire/falling/redstone/observers/pistons, neighbor updates,
+/// analog comparator wakeups, and indirect/direct shape updates) for a mutation that was
+/// ALREADY written into `l.world` (`use_on`, `world_interact`, `set_block_and_propagate`, etc.).
+pub fn obu_live_on_block_mutated(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    new_state: u32,
+    flags: u32,
+) {
+    if old_state == new_state {
+        return
+    }
+    l.chain_count = 0u32
+    let x = pos.x
+    let y = pos.y
+    let z = pos.z
+    let old_name = obu_state_name(facts, old_state)
+    let new_name = obu_state_name(facts, new_state)
+    if old_name != new_name {
+        let key = pos.pack_long()
+        let _ = l.containers.remove(key)
+        let _ = l.comparator_outputs.remove(key)
+    }
+    let moved = (flags & OBU_FLAG_MOVE_BY_PISTON) != 0u32
+    if ((flags & OBU_FLAG_NEIGHBORS) != 0u32 || moved) && (old_name != new_name || obu_is_rail_state(facts, new_state)) {
+        obu_affect_neighbors_after_removal(mut l, facts, x, y, z, old_state, moved)
+    }
+    if obu_state_name(facts, l.get_block(x, y, z)) != new_name {
+        return
+    }
+    if (flags & OBU_FLAG_SKIP_ON_PLACE) == 0u32 {
+        let _ = obu_on_place(mut l, facts, x, y, z, old_state, new_state, flags)
+    }
+    if l.get_block(x, y, z) != new_state {
+        return
+    }
+    if (flags & OBU_FLAG_NEIGHBORS) != 0u32 {
+        obu_update_neighbors_at(mut l, facts, x, y, z, old_name, 0u32)
+        if obu_has_analog_output(facts, new_state) {
+            obu_update_neighbour_for_output_signal(mut l, facts, x, y, z, new_state, 0u32)
+        }
+    }
+    if (flags & OBU_FLAG_KNOWN_SHAPE) == 0u32 {
+        let nf = flags & OBU_FLAG_CLEAR_33
+        obu_update_indirect_neighbour_shapes(mut l, facts, x, y, z, old_state, nf, 0u32)
+        obu_update_neighbour_shapes(mut l, facts, x, y, z, new_state, nf, 0u32)
+        obu_update_indirect_neighbour_shapes(mut l, facts, x, y, z, new_state, nf, 0u32)
+    }
+    l.last_set_ok = true
+}
+
+/// Runs due scheduled block/fluid ticks at `target_tick` without allocating when none are due.
+pub fn obu_live_run_scheduled_ticks(mut l: ObuLevel, facts: ObuFacts, target_tick: i64) {
+    let any_due = for i in 0..l.bt.len() {
+        if l.bt[i].trigger <= target_tick {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_due {
+        any_due = for i in 0..l.ft.len() {
+            if l.ft[i].trigger <= target_tick {
+                break true
+            }
+        } else {
+            false
+        }
+    }
+    if !any_due {
+        l.time = target_tick
+        return
+    }
+    // `obu_run_scheduled_tick` starts with `l.time += 1i64`.
+    l.time = target_tick - 1i64
+    let _ = obu_run_scheduled_tick(mut l, facts)
+    l.time = target_tick
+}
+
+/// Snapshots currently queued `pending_events` whose block matches `l.world`, right before
+/// `obu_run_block_events` executes and clears them (for `PLAY_CB_BLOCK_EVENT` broadcasts).
+pub fn obu_live_snapshot_block_events(l: ObuLevel, facts: ObuFacts) -> Vec<ObuLiveBlockEvent> {
+    if l.pending_events.is_empty() {
+        return []
+    }
+    let out: Vec<ObuLiveBlockEvent> = Vec.with_capacity(l.pending_events.len())
+    for i in 0..l.pending_events.len() {
+        let ev = l.pending_events[i]
+        let cur = l.get_block(ev.x, ev.y, ev.z)
+        let cur_name = obu_state_name(facts, cur)
+        if cur_name == ev.block_name {
+            out.push(ObuLiveBlockEvent {
+                pos: xb_math.BlockPos.new(ev.x, ev.y, ev.z),
+                b0: ev.b0,
+                b1: ev.b1,
+                block_name: ev.block_name.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Executes queued block events (pistons, note blocks) and returns those that matched live state.
+pub fn obu_live_run_block_events(mut l: ObuLevel, facts: ObuFacts) -> Vec<ObuLiveBlockEvent> {
+    if l.pending_events.is_empty() {
+        return []
+    }
+    let matched = obu_live_snapshot_block_events(l, facts)
+    l.handling_tick = true
+    obu_run_block_events(mut l, facts)
+    l.handling_tick = false
+    matched
+}
+
+/// Snapshots active moving pistons before ticking so the host can push overlapping entities.
+pub fn obu_live_snapshot_moving_pushes(l: ObuLevel) -> Vec<ObuLiveMovingPush> {
+    if l.moving_pistons.is_empty() {
+        return []
+    }
+    let out: Vec<ObuLiveMovingPush> = Vec.with_capacity(l.moving_pistons.len())
+    for i in 0..l.moving_pistons.len() {
+        let m = l.moving_pistons[i]
+        let np = if m.progress < 1.0f32 {
+            let cand = m.progress + 0.5f32
+            if cand > 1.0f32 { 1.0f32 } else { cand }
+        } else {
+            1.0f32
+        }
+        out.push(ObuLiveMovingPush {
+            pos: xb_math.BlockPos.new(m.x, m.y, m.z),
+            moved_state: m.moved,
+            direction: m.direction,
+            extending: m.extending,
+            source: m.source,
+            progress: m.progress,
+            new_progress: np,
+        })
+    }
+    out
+}
+
+/// Ticks active moving pistons and returns their pre-advance snapshots for entity pushing.
+pub fn obu_live_tick_moving_pistons(mut l: ObuLevel, facts: ObuFacts) -> Vec<ObuLiveMovingPush> {
+    if l.moving_pistons.is_empty() {
+        return []
+    }
+    let pushes = obu_live_snapshot_moving_pushes(l)
+    obu_tick_moving_pistons(mut l, facts)
+    pushes
+}
+
+/// Runs one complete live tick phase on `ObuLevel` (scheduled ticks -> block events -> moving pistons).
+pub fn obu_live_step_tick(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    target_tick: i64,
+) -> (Vec<ObuLiveBlockEvent>, Vec<ObuLiveMovingPush>) {
+    if !obu_live_has_pending_work(l) {
+        l.time = target_tick
+        return ([], [])
+    }
+    obu_live_run_scheduled_ticks(mut l, facts, target_tick)
+    let block_events = obu_live_run_block_events(mut l, facts)
+    let pushes = obu_live_tick_moving_pistons(mut l, facts)
+    (move block_events, move pushes)
+}
+
+priv fn obu_live_sample_light(
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    min_y: i32,
+    pos: xb_math.BlockPos,
+) -> (u8, u8) {
+    if light_opt is .Some(light) {
+        let sec_idx = ((pos.y - min_y) >> 4) + 1
+        if sec_idx >= 0 {
+            let si = sec_idx.to_u64()
+            let lx = (pos.x & 15).to_u64()
+            let ly = (pos.y & 15).to_u64()
+            let lz = (pos.z & 15).to_u64()
+            let sky: u8 = 0u8
+            let blk: u8 = 0u8
+            if si < light.sky.len() {
+                if light.sky[si] is .Some(arr) {
+                    if arr.len() == xb_world_core.LIGHT_LAYER_BYTES {
+                        sky = xb_world_core.light_nibble_get(arr.view_of(), lx, ly, lz)
+                    }
+                }
+            }
+            if si < light.block.len() {
+                if light.block[si] is .Some(arr) {
+                    if arr.len() == xb_world_core.LIGHT_LAYER_BYTES {
+                        blk = xb_world_core.light_nibble_get(arr.view_of(), lx, ly, lz)
+                    }
+                }
+            }
+            return (sky, blk)
+        }
+    }
+    (15u8, 0u8)
+}
+
+/// Runs `speed` verified random ticks inside `(cpos, section_idx)` on `l.world`,
+/// using the flat O(1) `facts.rt_kind` table, sampling directly from the borrowed
+/// section palette (one `get_chunk_view` per section when no active block is hit),
+/// reading light only for light-sensitive blocks, and routing lava through
+/// `obu_lava_random_tick` with `l.fire_env` set from `env`. Returns the last sampled
+/// active block position (or chunk origin when none were hit).
+pub fn obu_live_section_random_ticks(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    cpos: xb_math.ChunkPos,
+    section_idx: u64,
+    speed: u32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    env: ObuLiveEnv,
+) -> xb_math.BlockPos {
+    let last_pos = xb_math.BlockPos.new(cpos.min_block_x(), env.dim_min_y, cpos.min_block_z())
+    if speed == 0u32 {
+        return last_pos
+    }
+    let min_y = env.dim_min_y
+    let base_x = cpos.min_block_x()
+    let base_z = cpos.min_block_z()
+    let saved_sky = l.sky_light
+    let saved_blk = l.block_light
+    let saved_fire_env = l.fire_env
+    l.fire_env = obu_live_fire_env(env, false, true)
+    let remaining: u32 = speed
+    while remaining > 0u32 {
+        let hit_kind: u8 = OBU_RT_NONE
+        let hit_wx: i32 = 0i32
+        let hit_wy: i32 = 0i32
+        let hit_wz: i32 = 0i32
+        let hit_st: u32 = 0u32
+        let found_chunk = false
+        let rng = l.rng
+        if l.world.get_chunk_view(cpos) is .Some(chunk) {
+            if section_idx >= chunk.sections.len() || chunk.sections[section_idx].has_only_air() {
+                l.rng = rng
+                break
+            }
+            found_chunk = true
+            min_y = chunk.min_y
+            let sec_base_y = chunk.min_y + (section_idx * 16u64).to_i32()
+            let sec = chunk.sections[section_idx]
+            while remaining > 0u32 {
+                let r = rng.next_int()
+                remaining -= 1u32
+                let lx = (r & 15i32).to_u64()
+                let lz = ((r >> 8i32) & 15i32).to_u64()
+                let ly = ((r >> 16i32) & 15i32).to_u64()
+                let st = sec.get_block(lx, ly, lz)
+                let kind = obu_rt_kind(facts, st)
+                if kind != OBU_RT_NONE {
+                    hit_kind = kind
+                    hit_wx = base_x + lx.to_i32()
+                    hit_wy = sec_base_y + ly.to_i32()
+                    hit_wz = base_z + lz.to_i32()
+                    hit_st = st
+                    break
+                }
+            }
+        }
+        l.rng = rng
+        if !found_chunk || hit_kind == OBU_RT_NONE {
+            break
+        }
+        let pos = xb_math.BlockPos.new(hit_wx, hit_wy, hit_wz)
+        last_pos = pos
+        if hit_kind == OBU_RT_LAVA {
+            obu_lava_random_tick(mut l, facts, hit_wx, hit_wy, hit_wz)
+        } else if hit_kind == OBU_RT_ICE || hit_kind == OBU_RT_SNOW {
+            let (sky, blk) = obu_live_sample_light(light_opt, min_y, pos)
+            let threshold: i32 = if hit_kind == OBU_RT_SNOW {
+                11i32
+            } else {
+                11i32 - obu_light_damp_of(facts, hit_st)
+            }
+            if blk.to_i32() > threshold {
+                l.sky_light = sky
+                l.block_light = blk
+                obu_block_random_tick(mut l, facts, hit_wx, hit_wy, hit_wz, hit_st)
+            }
+        } else if hit_kind == OBU_RT_NO_LIGHT {
+            obu_block_random_tick(mut l, facts, hit_wx, hit_wy, hit_wz, hit_st)
+        } else {
+            let (sky, blk) = obu_live_sample_light(light_opt, min_y, pos)
+            l.sky_light = sky
+            l.block_light = blk
+            obu_block_random_tick(mut l, facts, hit_wx, hit_wy, hit_wz, hit_st)
+        }
+    }
+    l.sky_light = saved_sky
+    l.block_light = saved_blk
+    l.fire_env = saved_fire_env
+    last_pos
+}
+
+
+@overflow(wrap)
+priv fn obu_live_sample_light_sec(
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    section_idx: u64,
+    lx: u64,
+    ly: u64,
+    lz: u64,
+) -> (u8, u8) {
+    if light_opt is .Some(light) {
+        let si = section_idx + 1u64
+        let sky: u8 = 0u8
+        let blk: u8 = 0u8
+        if si < light.sky.len() {
+            if light.sky[si] is .Some(arr) {
+                if arr.len() == xb_world_core.LIGHT_LAYER_BYTES {
+                    sky = xb_world_core.light_nibble_get(arr.view_of(), lx, ly, lz)
+                }
+            }
+        }
+        if si < light.block.len() {
+            if light.block[si] is .Some(arr) {
+                if arr.len() == xb_world_core.LIGHT_LAYER_BYTES {
+                    blk = xb_world_core.light_nibble_get(arr.view_of(), lx, ly, lz)
+                }
+            }
+        }
+        return (sky, blk)
+    }
+    (15u8, 0u8)
+}
+
+@overflow(wrap)
+priv fn obu_col_get_local(
+    col: view xb_world_core.ChunkColumn,
+    cmin_y: i32,
+    nsec: u64,
+    lx: u64,
+    wy: i32,
+    lz: u64,
+) -> u32 {
+    let si_i = (wy - cmin_y) >> 4
+    if si_i < 0i32 { return 0u32 }
+    let si = si_i.to_u64()
+    if si >= nsec { return 0u32 }
+    col.sections[si].get_block(lx, (wy & 15i32).to_u64(), lz)
+}
+
+@inline(always)
+priv fn obu_fast_light_damp_lt15(facts: ObuFacts, state: u32) -> i32 {
+    // Returns 1 if definitely < 15 (no shape check needed), 0 if definitely >= 15, -1 if needs rect check.
+    let idx = state.to_u64()
+    let ld = if idx < facts.reg.states.len() { facts.reg.states[idx].light_damp.to_i32() } else { 0i32 }
+    if ld >= 15i32 { return 0i32 }
+    if idx < facts.rows.len() && facts.rows[idx].light_shape { return -1i32 }
+    1i32
+}
+
+/// Attempts all 4 grass/mycelium spread probes directly against borrowed `col`.
+/// Handles plants/flowers (`ld < 15 && !light_shape`) above grass AND covered dirt (`ld >= 15`).
+/// Returns `true` ONLY when the entire tick completed with ZERO mutations and exact RNG.
+@overflow(wrap)
+priv fn obu_live_spread_try_in_chunk(
+    col: view xb_world_core.ChunkColumn,
+    cmin_y: i32,
+    nsec: u64,
+    facts: ObuFacts,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    cur_si: u64,
+    lx: u64,
+    ly: u64,
+    lz: u64,
+    wy: i32,
+    mut rng: xb_rng.LegacyRandom,
+) -> (bool, i32, i32, i32, i32, xb_rng.LegacyRandom) {
+    let max_y = cmin_y + (nsec * 16u64).to_i32()
+    let above = if wy + 1i32 < max_y {
+        obu_col_get_local(col, cmin_y, nsec, lx, wy + 1i32, lz)
+    } else {
+        0u32
+    }
+    let alive = if obu_is_air(facts, above) {
+        true
+    } else {
+        let aff = obu_fast_flags(facts, above)
+        if (aff & OBU_FF_SNOW_1) != 0u8 {
+            true
+        } else if (aff & OBU_FF_FULL_FLUID) != 0u8 {
+            false
+        } else {
+            let dchk = obu_fast_light_damp_lt15(facts, above)
+            if dchk == 1i32 { true }
+            else if dchk == 0i32 { false }
+            else { return (false, -1i32, 0i32, 0i32, 0i32, rng) }
+        }
+    }
+    if !alive {
+        return (false, -1i32, 0i32, 0i32, 0i32, rng)
+    }
+    let (sky, blk) = obu_live_sample_light_sec(light_opt, cur_si, lx, ly, lz)
+    if sky < 9u8 && blk < 9u8 {
+        return (true, 4i32, 0i32, 0i32, 0i32, rng)
+    }
+    let dirt_st = facts.rt_dirt_state
+    if dirt_st == 0u32 {
+        return (false, -1i32, 0i32, 0i32, 0i32, rng)
+    }
+    let lxi = lx.to_i32()
+    let lzi = lz.to_i32()
+    for step in 0i32..4i32 {
+        let dx = rng.next_int_bounded(3i32) - 1i32
+        let dy = rng.next_int_bounded(5i32) - 3i32
+        let dz = rng.next_int_bounded(3i32) - 1i32
+        let nlx = lxi + dx
+        let ny = wy + dy
+        let nlz = lzi + dz
+        if nlx < 0i32 || nlx >= 16i32 || nlz < 0i32 || nlz >= 16i32 {
+            return (false, step, dx, dy, dz, rng)
+        }
+        let target_st = obu_col_get_local(col, cmin_y, nsec, nlx.to_u64(), ny, nlz.to_u64())
+        if target_st == dirt_st {
+            // Check if covered by opaque block or water right in chunk (cannot propagate -> no-op!).
+            let ab_t = if ny + 1i32 < max_y {
+                obu_col_get_local(col, cmin_y, nsec, nlx.to_u64(), ny + 1i32, nlz.to_u64())
+            } else {
+                0u32
+            }
+            if !obu_is_air(facts, ab_t) {
+                let tff = obu_fast_flags(facts, ab_t)
+                if (tff & OBU_FF_WATER) != 0u8 || (tff & OBU_FF_WATERLOGGED) != 0u8 {
+                    continue
+                }
+                if (tff & OBU_FF_SNOW_1) == 0u8 {
+                    if (tff & OBU_FF_FULL_FLUID) != 0u8 {
+                        continue
+                    }
+                    if obu_fast_light_damp_lt15(facts, ab_t) == 0i32 {
+                        continue
+                    }
+                }
+            }
+            return (false, step, dx, dy, dz, rng)
+        }
+    }
+    (true, 4i32, 0i32, 0i32, 0i32, rng)
+}
+
+/// Attempts lava random tick directly against borrowed `col` (exact Vanilla RNG).
+/// Returns `true` when completed with ZERO mutations and NO out-of-chunk reads.
+/// Returns `false` with exact resume state when a probe leaves `col` or might ignite fire.
+@overflow(wrap)
+priv fn obu_live_lava_try_in_chunk(
+    col: view xb_world_core.ChunkColumn,
+    cmin_y: i32,
+    nsec: u64,
+    env: ObuFireEnv,
+    facts: ObuFacts,
+    lx: u64,
+    ly_wy: i32,
+    lz: u64,
+    mut rng: xb_rng.LegacyRandom,
+) -> (bool, xb_rng.LegacyRandom) {
+    // Only handle when we can verify everything inside `col` with zero RNG re-draws!
+    // Check safe margin first? No: lava probes move up to +-3 in passes, so check each step;
+    // if a step leaves `col` or finds flammable fuel, abort to caller ONLY via a saved rng snapshot!
+    let saved_rng = rng
+    let rows = facts.rows.view_of()
+    let rlen = rows.len()
+    let passes = rng.next_int_bounded(3i32)
+    let cur_x = lx.to_i32()
+    let cur_y = ly_wy
+    let cur_z = lz.to_i32()
+    if passes > 0i32 {
+        for _ in 0i32..passes {
+            let dx = rng.next_int_bounded(3i32) - 1i32
+            let dz = rng.next_int_bounded(3i32) - 1i32
+            cur_x += dx
+            cur_y += 1i32
+            cur_z += dz
+            if cur_y < env.min_y || cur_y >= env.max_y {
+                return (true, rng)
+            }
+            if cur_x < 0i32 || cur_x >= 16i32 || cur_z < 0i32 || cur_z >= 16i32 {
+                return (false, saved_rng)
+            }
+            let st = obu_col_get_local(col, cmin_y, nsec, cur_x.to_u64(), cur_y, cur_z.to_u64())
+            if obu_is_air(facts, st) {
+                // Need all 6 neighbors strictly inside `col` to be sure none is flammable.
+                if cur_x == 0i32 || cur_x == 15i32 || cur_z == 0i32 || cur_z == 15i32 {
+                    return (false, saved_rng)
+                }
+                for di in 0i32..6i32 {
+                    let (nx, ny, nz) = obu_dir_step(di)
+                    let py = cur_y + ny
+                    if py >= env.min_y && py < env.max_y {
+                        let nb = obu_col_get_local(col, cmin_y, nsec, (cur_x + nx).to_u64(), py, (cur_z + nz).to_u64()).to_u64()
+                        if nb < rlen && rows[nb].ignited_lava {
+                            return (false, saved_rng)
+                        }
+                    }
+                }
+            } else if obu_state_has_tag(facts, st, OBU_TAG_BLOCKS_LAVA_FIRE_SPREAD) {
+                return (true, rng)
+            }
+        }
+        return (true, rng)
+    } else {
+        for _ in 0i32..3i32 {
+            let dx = rng.next_int_bounded(3i32) - 1i32
+            let dz = rng.next_int_bounded(3i32) - 1i32
+            let tx = cur_x + dx
+            let tz = cur_z + dz
+            if cur_y < env.min_y || cur_y >= env.max_y {
+                return (true, rng)
+            }
+            if tx < 0i32 || tx >= 16i32 || tz < 0i32 || tz >= 16i32 {
+                return (false, saved_rng)
+            }
+            let above = obu_col_get_local(col, cmin_y, nsec, tx.to_u64(), cur_y + 1i32, tz.to_u64())
+            if obu_is_air(facts, above) {
+                let fl = obu_col_get_local(col, cmin_y, nsec, tx.to_u64(), cur_y, tz.to_u64()).to_u64()
+                if fl < rlen && rows[fl].ignited_lava {
+                    return (false, saved_rng)
+                }
+            }
+        }
+        return (true, rng)
+    }
+}
+
+/// Checks if a non-empty `OBU_RT_*` hit inside `col` is a guaranteed zero-mutation no-op
+/// (preserving exact Vanilla RNG consumption). Returns `(handled, spread_step, dx, dy, dz, rng)`.
+@overflow(wrap)
+priv fn obu_live_in_chunk_try_hit(
+    col: view xb_world_core.ChunkColumn,
+    cmin_y: i32,
+    nsec: u64,
+    fire_env: ObuFireEnv,
+    facts: ObuFacts,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    cur_si: u64,
+    lx: u64,
+    ly: u64,
+    lz: u64,
+    wy: i32,
+    st: u32,
+    kind: u8,
+    sk: u8,
+    mut rng: xb_rng.LegacyRandom,
+) -> (bool, i32, i32, i32, i32, xb_rng.LegacyRandom) {
+    if kind == OBU_RT_LAVA {
+        if !fire_env.can_spread_fire_around {
+            return (true, -1i32, 0i32, 0i32, 0i32, rng)
+        }
+        let lr = obu_live_lava_try_in_chunk(col, cmin_y, nsec, fire_env, facts, lx, wy, lz, mut rng)
+        return (lr.0, -1i32, 0i32, 0i32, 0i32, lr.1)
+    }
+    if kind == OBU_RT_ICE || kind == OBU_RT_SNOW {
+        let (_, blk) = obu_live_sample_light_sec(light_opt, cur_si, lx, ly, lz)
+        let thr: i32 = if kind == OBU_RT_SNOW { 11i32 } else { 11i32 - obu_light_damp_of(facts, st) }
+        if blk.to_i32() <= thr {
+            return (true, -1i32, 0i32, 0i32, 0i32, rng)
+        }
+        return (false, -1i32, 0i32, 0i32, 0i32, rng)
+    }
+    if sk == OBU_RTS_GRASS_BLOCK || sk == OBU_RTS_MYCELIUM {
+        return obu_live_spread_try_in_chunk(col, cmin_y, nsec, facts, light_opt, cur_si, lx, ly, lz, wy, mut rng)
+    }
+    if sk == OBU_RTS_VINE {
+        if rng.next_int_bounded(4i32) != 0i32 {
+            return (true, -1i32, 0i32, 0i32, 0i32, rng)
+        }
+        return (false, -1i32, 0i32, 0i32, 0i32, rng)
+    }
+    if sk == OBU_RTS_KELP {
+        if rng.next_double() >= 0.14f64 {
+            return (true, -1i32, 0i32, 0i32, 0i32, rng)
+        }
+        return (false, -1i32, 0i32, 0i32, 0i32, rng)
+    }
+    if sk == OBU_RTS_CAVE_VINES || sk == OBU_RTS_TWIST_WEEP_VINES {
+        if rng.next_double() >= 0.1f64 {
+            return (true, -1i32, 0i32, 0i32, 0i32, rng)
+        }
+        return (false, -1i32, 0i32, 0i32, 0i32, rng)
+    }
+    if sk == OBU_RTS_MUSHROOM {
+        if rng.next_int_bounded(25i32) != 0i32 {
+            return (true, -1i32, 0i32, 0i32, 0i32, rng)
+        }
+        return (false, -1i32, 0i32, 0i32, 0i32, rng)
+    }
+    if sk == OBU_RTS_SUGAR_CANE || sk == OBU_RTS_CACTUS {
+        let max_y = cmin_y + (nsec * 16u64).to_i32()
+        let ab = if wy + 1i32 < max_y { obu_col_get_local(col, cmin_y, nsec, lx, wy + 1i32, lz) } else { 0u32 }
+        if !obu_is_air(facts, ab) {
+            return (true, -1i32, 0i32, 0i32, 0i32, rng)
+        }
+        return (false, -1i32, 0i32, 0i32, 0i32, rng)
+    }
+    if sk == OBU_RTS_NYLIUM {
+        let max_y = cmin_y + (nsec * 16u64).to_i32()
+        let ab = if wy + 1i32 < max_y { obu_col_get_local(col, cmin_y, nsec, lx, wy + 1i32, lz) } else { 0u32 }
+        if obu_is_air(facts, ab) || obu_fast_light_damp_lt15(facts, ab) == 1i32 {
+            return (true, -1i32, 0i32, 0i32, 0i32, rng)
+        }
+        return (false, -1i32, 0i32, 0i32, 0i32, rng)
+    }
+    (false, -1i32, 0i32, 0i32, 0i32, rng)
+}
+
+/// Cold helper for `Indirect` palettes with `bits > 8` or non-15-bit `Direct` palettes.
+@overflow(wrap)
+priv fn obu_live_sample_sec_slow(
+    sec: view xb_world_core.ChunkSection,
+    rt_tbl: [u8],
+    rt_len: u64,
+    sec_base_y: i32,
+    cur_rem: u32,
+    mut rng: xb_rng.LegacyRandom,
+) -> (u8, u64, u64, u64, i32, u32, u32, xb_rng.LegacyRandom) {
+    let rem = cur_rem
+    while rem > 0u32 {
+        let r = rng.next_int()
+        rem -= 1u32
+        let lx = (r & 15i32).to_u64()
+        let lz = ((r >> 8i32) & 15i32).to_u64()
+        let ly = ((r >> 16i32) & 15i32).to_u64()
+        let st = sec.get_block(lx, ly, lz)
+        let sidx = st.to_u64()
+        let kind = if sidx < rt_len { rt_tbl[sidx] } else { OBU_RT_NONE }
+        if kind != OBU_RT_NONE {
+            return (kind, lx, ly, lz, sec_base_y + ly.to_i32(), st, rem, rng)
+        }
+    }
+    (OBU_RT_NONE, 0u64, 0u64, 0u64, 0i32, 0u32, 0u32, rng)
+}
+
+/// Runs `speed` verified random ticks across all sections set in `mask` of chunk `cpos`
+/// with EXACT Vanilla 26.4.1 RNG call order.
+@overflow(wrap)
+priv fn obu_live_chunk_random_ticks_core(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    cpos: xb_math.ChunkPos,
+    start_mask: u64,
+    start_si: u64,
+    start_rem: u32,
+    start_in_sec: bool,
+    speed: u32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    defer_light: bool,
+) -> (bool, u64, u64, u32) {
+    if (start_mask == 0u64 && !start_in_sec) || speed == 0u32 {
+        return (false, 0u64, 0u64, 0u32)
+    }
+    let base_x = cpos.min_block_x()
+    let base_z = cpos.min_block_z()
+    let saved_sky = l.sky_light
+    let saved_blk = l.block_light
+    let fire_env = l.fire_env
+    let rt_tbl = facts.rt_kind.view_of()
+    let rt_len = rt_tbl.len()
+    let sk_tbl = facts.rt_subkind.view_of()
+    let sk_len = sk_tbl.len()
+    let rem_mask = start_mask
+    let cur_rem: u32 = start_rem
+    let cur_si: u64 = start_si
+    let in_section = start_in_sec
+
+    while rem_mask != 0u64 || in_section {
+        let hit_kind: u8 = OBU_RT_NONE
+        let hit_si: u64 = 0u64
+        let hit_lx: u64 = 0u64
+        let hit_ly: u64 = 0u64
+        let hit_lz: u64 = 0u64
+        let hit_wy: i32 = 0i32
+        let hit_st: u32 = 0u32
+        let spread_step: i32 = -1i32
+        let spread_dx: i32 = 0i32
+        let spread_dy: i32 = 0i32
+        let spread_dz: i32 = 0i32
+        let found_chunk = false
+        let need_light = false
+        let rng = l.rng
+
+        if l.world.get_chunk_view(cpos) is .Some(chunk) {
+            found_chunk = true
+            let nsec = chunk.sections.len()
+            let cmin_y = chunk.min_y
+            loop {
+                if !in_section {
+                    if rem_mask == 0u64 {
+                        break
+                    }
+                    let lsb = rem_mask & ((rem_mask ^ std.u64.MAX) + 1u64)
+                    cur_si = 63u64 - std.u64.leading_zeros(lsb)
+                    rem_mask = rem_mask & (rem_mask - 1u64)
+                    if cur_si >= nsec || chunk.sections[cur_si].has_only_air() {
+                        continue
+                    }
+                    cur_rem = speed
+                    in_section = true
+                }
+                let sec_base_y = cmin_y + (cur_si * 16u64).to_i32()
+                let sec = chunk.sections[cur_si]
+                let use_slow = false
+                match sec.blocks {
+                    .SingleValue { state } => {
+                        let sidx = state.to_u64()
+                        let kind = if sidx < rt_len { rt_tbl[sidx] } else { OBU_RT_NONE }
+                        if kind == OBU_RT_NONE || (kind == OBU_RT_LAVA && !fire_env.can_spread_fire_around) {
+                            while cur_rem > 0u32 {
+                                let _ = rng.next_int()
+                                cur_rem -= 1u32
+                            }
+                        } else if defer_light && kind != OBU_RT_LAVA && kind != OBU_RT_NO_LIGHT {
+                            need_light = true
+                            break
+                        } else {
+                            let sk = if sidx < sk_len { sk_tbl[sidx] } else { OBU_RTS_NONE }
+                            while cur_rem > 0u32 {
+                                let r = rng.next_int()
+                                cur_rem -= 1u32
+                                let lx = (r & 15i32).to_u64()
+                                let lz = ((r >> 8i32) & 15i32).to_u64()
+                                let ly = ((r >> 16i32) & 15i32).to_u64()
+                                let wy = sec_base_y + ly.to_i32()
+                                let hr = obu_live_in_chunk_try_hit(chunk, cmin_y, nsec, fire_env, facts, light_opt, cur_si, lx, ly, lz, wy, state, kind, sk, mut rng)
+                                rng = hr.5
+                                if hr.0 { continue }
+                                spread_step = hr.1
+                                spread_dx = hr.2
+                                spread_dy = hr.3
+                                spread_dz = hr.4
+                                hit_kind = kind
+                                hit_si = cur_si
+                                hit_lx = lx
+                                hit_ly = ly
+                                hit_lz = lz
+                                hit_wy = wy
+                                hit_st = state
+                                break
+                            }
+                        }
+                    },
+                    .Indirect { bits, palette, data } => {
+                        let pal = palette.view_of()
+                        let dat = data.view_of()
+                        if bits == 4u8 && dat.len() >= 256u64 {
+                            while cur_rem > 0u32 {
+                                let rng_pre = rng
+                                let r = rng.next_int()
+                                cur_rem -= 1u32
+                                let lx = (r & 15i32).to_u64()
+                                let lz = ((r >> 8i32) & 15i32).to_u64()
+                                let ly = ((r >> 16i32) & 15i32).to_u64()
+                                let idx = (ly << 8u64) | (lz << 4u64) | lx
+                                let pid = (dat[idx >> 4u64] >> ((idx & 15u64) << 2u64)) & 0xFu64
+                                let st = pal[pid]
+                                let sidx = st.to_u64()
+                                let kind = if sidx < rt_len { rt_tbl[sidx] } else { OBU_RT_NONE }
+                                if kind == OBU_RT_NONE { continue }
+                                if defer_light && kind != OBU_RT_LAVA && kind != OBU_RT_NO_LIGHT {
+                                    rng = rng_pre
+                                    cur_rem += 1u32
+                                    need_light = true
+                                    break
+                                }
+                                let sk = if sidx < sk_len { sk_tbl[sidx] } else { OBU_RTS_NONE }
+                                let wy = sec_base_y + ly.to_i32()
+                                let hr = obu_live_in_chunk_try_hit(chunk, cmin_y, nsec, fire_env, facts, light_opt, cur_si, lx, ly, lz, wy, st, kind, sk, mut rng)
+                                rng = hr.5
+                                if hr.0 { continue }
+                                spread_step = hr.1
+                                spread_dx = hr.2
+                                spread_dy = hr.3
+                                spread_dz = hr.4
+                                hit_kind = kind
+                                hit_si = cur_si
+                                hit_lx = lx
+                                hit_ly = ly
+                                hit_lz = lz
+                                hit_wy = wy
+                                hit_st = st
+                                break
+                            }
+                        } else if bits == 5u8 || bits == 6u8 || bits == 7u8 || bits == 8u8 {
+                            while cur_rem > 0u32 {
+                                let rng_pre = rng
+                                let r = rng.next_int()
+                                cur_rem -= 1u32
+                                let lx = (r & 15i32).to_u64()
+                                let lz = ((r >> 8i32) & 15i32).to_u64()
+                                let ly = ((r >> 16i32) & 15i32).to_u64()
+                                let idx = (ly << 8u64) | (lz << 4u64) | lx
+                                let pid: u64 = if bits == 5u8 {
+                                    let wi = (idx * 2731u64) >> 15u64
+                                    (dat[wi] >> ((idx - wi * 12u64) * 5u64)) & 31u64
+                                } else if bits == 6u8 {
+                                    let wi = (idx * 3277u64) >> 15u64
+                                    (dat[wi] >> ((idx - wi * 10u64) * 6u64)) & 63u64
+                                } else if bits == 7u8 {
+                                    let wi = (idx * 3641u64) >> 15u64
+                                    (dat[wi] >> ((idx - wi * 9u64) * 7u64)) & 127u64
+                                } else {
+                                    (dat[idx >> 3u64] >> ((idx & 7u64) << 3u64)) & 255u64
+                                }
+                                let st = pal[pid]
+                                let sidx = st.to_u64()
+                                let kind = if sidx < rt_len { rt_tbl[sidx] } else { OBU_RT_NONE }
+                                if kind == OBU_RT_NONE { continue }
+                                if defer_light && kind != OBU_RT_LAVA && kind != OBU_RT_NO_LIGHT {
+                                    rng = rng_pre
+                                    cur_rem += 1u32
+                                    need_light = true
+                                    break
+                                }
+                                let sk = if sidx < sk_len { sk_tbl[sidx] } else { OBU_RTS_NONE }
+                                let wy = sec_base_y + ly.to_i32()
+                                let hr = obu_live_in_chunk_try_hit(chunk, cmin_y, nsec, fire_env, facts, light_opt, cur_si, lx, ly, lz, wy, st, kind, sk, mut rng)
+                                rng = hr.5
+                                if hr.0 { continue }
+                                spread_step = hr.1
+                                spread_dx = hr.2
+                                spread_dy = hr.3
+                                spread_dz = hr.4
+                                hit_kind = kind
+                                hit_si = cur_si
+                                hit_lx = lx
+                                hit_ly = ly
+                                hit_lz = lz
+                                hit_wy = wy
+                                hit_st = st
+                                break
+                            }
+                        } else {
+                            use_slow = true
+                        }
+                    },
+                    .Direct { .. } => {
+                        use_slow = true
+                    },
+                }
+                if need_light {
+                    break
+                }
+                if use_slow {
+                    let rng_pre = rng
+                    let rem_pre = cur_rem
+                    let sr = obu_live_sample_sec_slow(sec, rt_tbl, rt_len, sec_base_y, cur_rem, mut rng)
+                    if defer_light && sr.0 != OBU_RT_NONE && sr.0 != OBU_RT_LAVA && sr.0 != OBU_RT_NO_LIGHT {
+                        rng = rng_pre
+                        cur_rem = rem_pre
+                        need_light = true
+                        break
+                    }
+                    hit_kind = sr.0
+                    hit_lx = sr.1
+                    hit_ly = sr.2
+                    hit_lz = sr.3
+                    hit_wy = sr.4
+                    hit_st = sr.5
+                    cur_rem = sr.6
+                    rng = sr.7
+                    if hit_kind != OBU_RT_NONE {
+                        hit_si = cur_si
+                    }
+                }
+                if hit_kind != OBU_RT_NONE {
+                    break
+                }
+                in_section = false
+            }
+        }
+        l.rng = rng
+        if need_light {
+            l.sky_light = saved_sky
+            l.block_light = saved_blk
+            return (true, rem_mask, cur_si, cur_rem)
+        }
+        if !found_chunk || hit_kind == OBU_RT_NONE {
+            break
+        }
+        if cur_rem == 0u32 {
+            in_section = false
+        }
+        let wx = base_x + hit_lx.to_i32()
+        let wz = base_z + hit_lz.to_i32()
+        if spread_step >= 0i32 {
+            let sk = obu_rt_subkind(facts, hit_st)
+            let tgt_f = if sk == OBU_RTS_GRASS_BLOCK { facts.rt_grass_false } else { facts.rt_mycelium_false }
+            let tgt_t = if sk == OBU_RTS_GRASS_BLOCK { facts.rt_grass_true } else { facts.rt_mycelium_true }
+            let dirt_st = facts.rt_dirt_state
+            for step in spread_step..4i32 {
+                let dx = if step == spread_step { spread_dx } else { l.rng.next_int_bounded(3i32) - 1i32 }
+                let dy = if step == spread_step { spread_dy } else { l.rng.next_int_bounded(5i32) - 3i32 }
+                let dz = if step == spread_step { spread_dz } else { l.rng.next_int_bounded(3i32) - 1i32 }
+                let tx = wx + dx
+                let ty = hit_wy + dy
+                let tz = wz + dz
+                let target_st = l.get_block(tx, ty, tz)
+                if target_st == dirt_st && obu_spreading_can_propagate(facts, l, tx, ty, tz) {
+                    let above_t = l.get_block(tx, ty + 1i32, tz)
+                    let ns = if obu_state_has_tag(facts, above_t, OBU_TAG_SNOW) { tgt_t } else { tgt_f }
+                    let _ = obu_set_block(mut l, facts, tx, ty, tz, ns, 3u32)
+                }
+            }
+        } else if hit_kind == OBU_RT_LAVA {
+            obu_lava_random_tick(mut l, facts, wx, hit_wy, wz)
+        } else if hit_kind == OBU_RT_ICE || hit_kind == OBU_RT_SNOW {
+            let (sky, blk) = obu_live_sample_light_sec(light_opt, hit_si, hit_lx, hit_ly, hit_lz)
+            let threshold: i32 = if hit_kind == OBU_RT_SNOW {
+                11i32
+            } else {
+                11i32 - obu_light_damp_of(facts, hit_st)
+            }
+            if blk.to_i32() > threshold {
+                l.sky_light = sky
+                l.block_light = blk
+                obu_block_random_tick(mut l, facts, wx, hit_wy, wz, hit_st)
+            }
+        } else if hit_kind == OBU_RT_NO_LIGHT {
+            obu_block_random_tick(mut l, facts, wx, hit_wy, wz, hit_st)
+        } else {
+            let (sky, blk) = obu_live_sample_light_sec(light_opt, hit_si, hit_lx, hit_ly, hit_lz)
+            l.sky_light = sky
+            l.block_light = blk
+            obu_block_random_tick(mut l, facts, wx, hit_wy, wz, hit_st)
+        }
+    }
+    l.sky_light = saved_sky
+    l.block_light = saved_blk
+    (false, 0u64, 0u64, 0u32)
+}
+
+pub fn obu_live_chunk_random_ticks(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    cpos: xb_math.ChunkPos,
+    mask: u64,
+    speed: u32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+) {
+    let _ = obu_live_chunk_random_ticks_core(mut l, facts, cpos, mask, 0u64, speed, false, speed, light_opt, false)
+}
+
+/// Runs random ticks across `mask` without looking up chunk light; if a light-sensitive
+/// block is sampled, rolls `l.rng` back before that sample and returns `(true, rem_mask, si, rem)`.
+pub fn obu_live_chunk_random_ticks_lazy(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    cpos: xb_math.ChunkPos,
+    mask: u64,
+    speed: u32,
+) -> (bool, u64, u64, u32) {
+    obu_live_chunk_random_ticks_core(mut l, facts, cpos, mask, 0u64, speed, false, speed, .None, true)
+}
+
+/// Resumes a deferred chunk random tick pass with `light_opt` supplied.
+pub fn obu_live_chunk_random_ticks_resume(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    cpos: xb_math.ChunkPos,
+    rem_mask: u64,
+    cur_si: u64,
+    cur_rem: u32,
+    speed: u32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+) {
+    let _ = obu_live_chunk_random_ticks_core(mut l, facts, cpos, rem_mask, cur_si, cur_rem, true, speed, light_opt, false)
+}
+
+/// Synchronizes a live container inventory snapshot into `l.containers` for comparator reads.
+pub fn obu_live_set_container(
+    mut l: ObuLevel,
+    pos: xb_math.BlockPos,
+    slots: [(u32, str, i32)],
+) {
+    let key = pos.pack_long()
+    if slots.is_empty() {
+        let _ = l.containers.remove(key)
+        return
+    }
+    let out: Vec<ObuStack> = Vec.with_capacity(slots.len())
+    for i in 0..slots.len() {
+        let s = slots[i]
+        if s.2 > 0i32 && !s.1.is_empty() && s.1 != "minecraft:air" {
+            out.push(ObuStack { slot: s.0, id: s.1.clone(), count: s.2 })
+        }
+    }
+    if out.is_empty() {
+        let _ = l.containers.remove(key)
+    } else {
+        l.containers.insert(key, move out)
+    }
+}
+
+/// Removes any cached live container snapshot at `pos`.
+pub fn obu_live_clear_container(mut l: ObuLevel, pos: xb_math.BlockPos) {
+    let _ = l.containers.remove(pos.pack_long())
+}
+
+/// Notifies neighboring comparators (including through a conducting block) that the analog
+/// output source at `pos` changed.
+pub fn obu_live_update_output_signal(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    pos: xb_math.BlockPos,
+) {
+    let cur = l.get_block(pos.x, pos.y, pos.z)
+    obu_update_neighbour_for_output_signal(mut l, facts, pos.x, pos.y, pos.z, cur, 0u32)
+}
+
+/// Queries live redstone signal presence at `pos` via the verified core.
+pub fn obu_live_has_neighbor_signal(l: ObuLevel, facts: ObuFacts, pos: xb_math.BlockPos) -> bool {
+    obu_has_neighbor_signal(facts, l, pos.x, pos.y, pos.z)
+}
+
+/// Arms the 2-tick pulse of a newly placed unpowered observer (`updateFromNeighbourShapes`
+/// runs `ObserverBlock.updateShape` on placement in vanilla).
+pub fn obu_live_schedule_observer_placed(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    pos: xb_math.BlockPos,
+) {
+    let cur = l.get_block(pos.x, pos.y, pos.z)
+    if obu_state_name(facts, cur) == "minecraft:observer"
+        && !obu_prop_bool(facts, cur, "powered", false)
+        && !obu_block_tick_will_run(l, pos.x, pos.y, pos.z, "minecraft:observer")
+    {
+        l.schedule_block_tick(pos.x, pos.y, pos.z, "minecraft:observer", 2i64, 0i32)
+    }
+}
+
+/// Mirrors `l.comparator_outputs` (clamped `0..=15`) into `out` so commands reading
+/// `RedstoneEngine.comparator_output_at` observe live `ObuLevel` values. Zero-alloc when
+/// both maps are empty.
+pub fn obu_live_sync_comparator_outputs(
+    l: ObuLevel,
+    mut out: Map<i64, u8>,
+) {
+    if l.comparator_outputs.is_empty() && out.is_empty() {
+        return
+    }
+    if !out.is_empty() {
+        let stale: Vec<i64> = []
+        let ok = out.keys_view()
+        for i in 0..ok.len() {
+            let k = ok[i]
+            if l.comparator_outputs.lookup(k) is .None {
+                stale.push(k)
+            }
+        }
+        for i in 0..stale.len() {
+            let _ = out.remove(stale[i])
+        }
+    }
+    if !l.comparator_outputs.is_empty() {
+        let ck = l.comparator_outputs.keys_view()
+        for i in 0..ck.len() {
+            let k = ck[i]
+            let raw = l.comparator_outputs.lookup(k) ?? 0i32
+            let clamped: u8 = if raw <= 0i32 {
+                0u8
+            } else if raw >= 15i32 {
+                15u8
+            } else {
+                raw.to_u8()
+            }
+            if clamped == 0u8 {
+                let _ = out.remove(k)
+            } else if (out.lookup(k) ?? 0u8) != clamped {
+                out.insert(k, clamped)
+            }
+        }
+    }
+}
+
+priv fn obu_live_cancel_comparator_tick(
+    mut l: ObuLevel,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    if l.bt.is_empty() {
+        return
+    }
+    let found = for i in 0..l.bt.len() {
+        let t = l.bt[i]
+        if t.x == x && t.y == y && t.z == z && t.name == "minecraft:comparator" {
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        return
+    }
+    let old_bt = std.mem.replace(mut l.bt, [])
+    let keep: Vec<ObuPendingTick> = Vec.with_capacity(old_bt.len())
+    for i in 0..old_bt.len() {
+        let t = old_bt[i]
+        if !(t.x == x && t.y == y && t.z == z && t.name == "minecraft:comparator") {
+            keep.push(ObuPendingTick {
+                x: t.x,
+                y: t.y,
+                z: t.z,
+                name: t.name.clone(),
+                trigger: t.trigger,
+                priority: t.priority,
+                order: t.order,
+            })
+        }
+    }
+    l.bt = move keep
+}
+
+priv fn obu_live_apply_override_to_comp(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    cst: u32,
+    override_sig: i32,
+) {
+    obu_live_cancel_comparator_tick(mut l, cx, cy, cz)
+    let base = obu_input_signal(facts, l, cx, cy, cz, cst)
+    let facing_dir = obu_facing_idx(facts, cst)
+    let input: i32 = if override_sig > 0i32 {
+        if override_sig > 15i32 { 15i32 } else { override_sig }
+    } else {
+        obu_analog_comparator_input(facts, l, cx, cy, cz, facing_dir, base)
+    }
+    let side = obu_alternate_signal(facts, l, cx, cy, cz, cst)
+    let mode = obu_prop(facts, cst, "mode") ?? "compare"
+    let out: i32 = if input == 0i32 {
+        0i32
+    } else {
+        xb_redstone.comparator_compute_output(input.to_u8(), side.to_u8(), mode == "subtract").to_i32()
+    }
+    let old = obu_comparator_stored(l, cx, cy, cz)
+    let is_on = obu_prop_bool(facts, cst, "powered", false)
+    let source_on = out > 0i32
+    if old != out || is_on != source_on {
+        if out == 0i32 {
+            let _ = l.comparator_outputs.remove(xb_math.BlockPos.new(cx, cy, cz).pack_long())
+        } else {
+            obu_comparator_store(mut l, cx, cy, cz, out)
+        }
+        if is_on != source_on {
+            let next = obu_with_prop(facts, cst, "powered", if source_on { "true" } else { "false" })
+            let _ = obu_set_block(mut l, facts, cx, cy, cz, next, 2u32)
+        }
+        obu_update_neighbors_in_front(mut l, facts, cx, cy, cz, cst, 0u32)
+    }
+}
+
+/// Applies an external analog output override (e.g. a container minecart on a
+/// `detector_rail` or an item frame behind a conducting block) to any comparator
+/// reading `pos`, canceling any queued entity-less comparator tick that would
+/// otherwise overwrite the output back to 0.
+pub fn obu_live_apply_override_signal(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    pos: xb_math.BlockPos,
+    override_sig: i32,
+) {
+    let x = pos.x
+    let y = pos.y
+    let z = pos.z
+    for d in 2..6i32 {
+        let (dx, dy, dz) = xb_redstone.dir_idx_step(d)
+        let expect_facing = xb_redstone.dir_idx_opposite(d)
+        let nx = x + dx
+        let ny = y + dy
+        let nz = z + dz
+        let nst = l.get_block(nx, ny, nz)
+        if obu_state_name(facts, nst) == "minecraft:comparator" {
+            if obu_facing_idx(facts, nst) == expect_facing {
+                obu_live_apply_override_to_comp(mut l, facts, nx, ny, nz, nst, override_sig)
+            }
+        } else if obu_conductor(facts, nst) && !obu_analog_has_output(facts, nst) {
+            let fx = nx + dx
+            let fy = ny + dy
+            let fz = nz + dz
+            let fst = l.get_block(fx, fy, fz)
+            if obu_state_name(facts, fst) == "minecraft:comparator"
+                && obu_facing_idx(facts, fst) == expect_facing
+            {
+                obu_live_apply_override_to_comp(mut l, facts, fx, fy, fz, fst, override_sig)
+            }
+        }
+    }
+}
+
+priv fn obu_live_keep_ticks(ticks: Vec<ObuPendingTick>, cpos: xb_math.ChunkPos) -> Vec<ObuPendingTick> {
+    let out: Vec<ObuPendingTick> = Vec.with_capacity(ticks.len())
+    for i in 0..ticks.len() {
+        let t = ticks[i]
+        if xb_math.BlockPos.new(t.x, t.y, t.z).chunk_pos() != cpos {
+            out.push(ObuPendingTick {
+                x: t.x,
+                y: t.y,
+                z: t.z,
+                name: t.name.clone(),
+                trigger: t.trigger,
+                priority: t.priority,
+                order: t.order,
+            })
+        }
+    }
+    out
+}
+
+/// Purges all queued ticks, events, moving pistons, comparator/container caches, and torch
+/// toggles belonging to unloaded chunk `cpos`.
+pub fn obu_live_purge_chunk(mut l: ObuLevel, cpos: xb_math.ChunkPos) {
+    if !l.bt.is_empty() {
+        let old_bt = std.mem.replace(mut l.bt, [])
+        l.bt = obu_live_keep_ticks(old_bt, cpos)
+    }
+    if !l.ft.is_empty() {
+        let old_ft = std.mem.replace(mut l.ft, [])
+        l.ft = obu_live_keep_ticks(old_ft, cpos)
+    }
+    if !l.pending_events.is_empty() {
+        let old_ev = std.mem.replace(mut l.pending_events, [])
+        let keep_ev: Vec<ObuQueuedEvent> = Vec.with_capacity(old_ev.len())
+        for i in 0..old_ev.len() {
+            let ev = old_ev[i]
+            if xb_math.BlockPos.new(ev.x, ev.y, ev.z).chunk_pos() != cpos {
+                keep_ev.push(ObuQueuedEvent {
+                    line: ev.line.clone(),
+                    x: ev.x,
+                    y: ev.y,
+                    z: ev.z,
+                    b0: ev.b0,
+                    b1: ev.b1,
+                    block_name: ev.block_name.clone(),
+                })
+            }
+        }
+        l.pending_events = move keep_ev
+    }
+    if !l.moving_pistons.is_empty() {
+        let old_mp = std.mem.replace(mut l.moving_pistons, [])
+        let keep_mp: Vec<ObuMovingPiston> = Vec.with_capacity(old_mp.len())
+        for i in 0..old_mp.len() {
+            let m = old_mp[i]
+            if xb_math.BlockPos.new(m.x, m.y, m.z).chunk_pos() != cpos {
+                keep_mp.push(ObuMovingPiston {
+                    x: m.x,
+                    y: m.y,
+                    z: m.z,
+                    moved: m.moved,
+                    direction: m.direction,
+                    extending: m.extending,
+                    source: m.source,
+                    progress: m.progress,
+                    progress_o: m.progress_o,
+                    last_ticked: m.last_ticked,
+                })
+            }
+        }
+        l.moving_pistons = move keep_mp
+    }
+    if !l.torch_toggles.is_empty() {
+        let old_tt = std.mem.replace(mut l.torch_toggles, [])
+        let keep_tt: Vec<(i64, i64)> = Vec.with_capacity(old_tt.len())
+        for i in 0..old_tt.len() {
+            let entry = old_tt[i]
+            if xb_math.BlockPos.unpack_long(entry.0).chunk_pos() != cpos {
+                keep_tt.push(entry)
+            }
+        }
+        l.torch_toggles = move keep_tt
+    }
+    if !l.comparator_outputs.is_empty() {
+        let drop_keys: Vec<i64> = []
+        let ck = l.comparator_outputs.keys_view()
+        for i in 0..ck.len() {
+            if xb_math.BlockPos.unpack_long(ck[i]).chunk_pos() == cpos {
+                drop_keys.push(ck[i])
+            }
+        }
+        for i in 0..drop_keys.len() {
+            let _ = l.comparator_outputs.remove(drop_keys[i])
+        }
+    }
+    if !l.containers.is_empty() {
+        let drop_keys: Vec<i64> = []
+        let ck = l.containers.keys_view()
+        for i in 0..ck.len() {
+            if xb_math.BlockPos.unpack_long(ck[i]).chunk_pos() == cpos {
+                drop_keys.push(ck[i])
+            }
+        }
+        for i in 0..drop_keys.len() {
+            let _ = l.containers.remove(drop_keys[i])
+        }
+    }
+}

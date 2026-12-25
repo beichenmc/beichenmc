@@ -1,0 +1,880 @@
+/// Exhaustive `pkg/verify` formal model, unit tests, zero-alloc budget check,
+/// and VM-fuzzable multi-player simulation tests for `xb_world_sim`.
+namespace xb_world_sim
+
+// ---------------------------------------------------------------------------
+// Exhaustive `pkg/verify` Formal Model
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct LifecycleModelState {
+    pub phase: ChunkLifecyclePhase,
+    pub tickets: u8,
+    pub grace_expired: bool,
+    pub mem_version: u8,
+    pub disk_version: u8,
+    pub flushing_version: u8,
+    pub unloaded_mid_flush: bool,
+    pub failed_flush_dropped_dirty: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum LifecycleAction {
+    AddTicket
+    DropTicket
+    MutateBlock
+    StartFlush
+    FinishFlushOk
+    FinishFlushFail
+    GraceExpire
+    TryUnload
+    ShutdownFlush
+}
+
+@derive(Copy)
+pub struct LifecycleModel {
+    pub max_tickets: u8,
+    pub max_version: u8,
+    pub plant_redirty_bug: bool,
+}
+
+pub fn lifecycle_model_step(
+    m: LifecycleModel,
+    s: LifecycleModelState,
+    a: LifecycleAction,
+) -> Option<LifecycleModelState> {
+    match a {
+        .AddTicket => {
+            if s.tickets >= m.max_tickets {
+                return .None
+            }
+            let next_phase = match s.phase {
+                .Unloaded => ChunkLifecyclePhase.LoadedClean,
+                p => p,
+            }
+            .Some(LifecycleModelState {
+                phase: next_phase,
+                tickets: s.tickets + 1u8,
+                grace_expired: false,
+                mem_version: s.mem_version,
+                disk_version: s.disk_version,
+                flushing_version: s.flushing_version,
+                unloaded_mid_flush: s.unloaded_mid_flush,
+                failed_flush_dropped_dirty: s.failed_flush_dropped_dirty,
+            })
+        },
+        .DropTicket => {
+            if s.tickets == 0u8 {
+                return .None
+            }
+            .Some(LifecycleModelState {
+                phase: s.phase,
+                tickets: s.tickets - 1u8,
+                grace_expired: false,
+                mem_version: s.mem_version,
+                disk_version: s.disk_version,
+                flushing_version: s.flushing_version,
+                unloaded_mid_flush: s.unloaded_mid_flush,
+                failed_flush_dropped_dirty: s.failed_flush_dropped_dirty,
+            })
+        },
+        .MutateBlock => {
+            if s.phase == ChunkLifecyclePhase.Unloaded || s.mem_version >= m.max_version {
+                return .None
+            }
+            let next_phase = match s.phase {
+                .LoadedClean => ChunkLifecyclePhase.LoadedDirty,
+                .FlushingClean => ChunkLifecyclePhase.FlushingRedirtied,
+                p => p,
+            }
+            .Some(LifecycleModelState {
+                phase: next_phase,
+                tickets: s.tickets,
+                grace_expired: false,
+                mem_version: s.mem_version + 1u8,
+                disk_version: s.disk_version,
+                flushing_version: s.flushing_version,
+                unloaded_mid_flush: s.unloaded_mid_flush,
+                failed_flush_dropped_dirty: s.failed_flush_dropped_dirty,
+            })
+        },
+        .StartFlush => {
+            if s.phase != ChunkLifecyclePhase.LoadedDirty {
+                return .None
+            }
+            .Some(LifecycleModelState {
+                phase: .FlushingClean,
+                tickets: s.tickets,
+                grace_expired: s.grace_expired,
+                mem_version: s.mem_version,
+                disk_version: s.disk_version,
+                flushing_version: s.mem_version,
+                unloaded_mid_flush: s.unloaded_mid_flush,
+                failed_flush_dropped_dirty: s.failed_flush_dropped_dirty,
+            })
+        },
+        .FinishFlushOk => {
+            match s.phase {
+                .FlushingClean => {
+                    .Some(LifecycleModelState {
+                        phase: .LoadedClean,
+                        tickets: s.tickets,
+                        grace_expired: s.grace_expired,
+                        mem_version: s.mem_version,
+                        disk_version: s.flushing_version,
+                        flushing_version: s.flushing_version,
+                        unloaded_mid_flush: s.unloaded_mid_flush,
+                        failed_flush_dropped_dirty: s.failed_flush_dropped_dirty,
+                    })
+                },
+                .FlushingRedirtied => {
+                    let next_phase = if m.plant_redirty_bug {
+                        ChunkLifecyclePhase.LoadedClean
+                    } else {
+                        ChunkLifecyclePhase.LoadedDirty
+                    }
+                    .Some(LifecycleModelState {
+                        phase: next_phase,
+                        tickets: s.tickets,
+                        grace_expired: s.grace_expired,
+                        mem_version: s.mem_version,
+                        disk_version: s.flushing_version,
+                        flushing_version: s.flushing_version,
+                        unloaded_mid_flush: s.unloaded_mid_flush,
+                        failed_flush_dropped_dirty: s.failed_flush_dropped_dirty,
+                    })
+                },
+                _ => .None,
+            }
+        },
+        .FinishFlushFail => {
+            match s.phase {
+                .FlushingClean | .FlushingRedirtied => {
+                    .Some(LifecycleModelState {
+                        phase: .LoadedDirty,
+                        tickets: s.tickets,
+                        grace_expired: s.grace_expired,
+                        mem_version: s.mem_version,
+                        disk_version: s.disk_version,
+                        flushing_version: s.flushing_version,
+                        unloaded_mid_flush: s.unloaded_mid_flush,
+                        failed_flush_dropped_dirty: s.failed_flush_dropped_dirty,
+                    })
+                },
+                _ => .None,
+            }
+        },
+        .GraceExpire => {
+            if s.phase != ChunkLifecyclePhase.LoadedClean || s.tickets != 0u8 || s.grace_expired {
+                return .None
+            }
+            .Some(LifecycleModelState {
+                phase: s.phase,
+                tickets: s.tickets,
+                grace_expired: true,
+                mem_version: s.mem_version,
+                disk_version: s.disk_version,
+                flushing_version: s.flushing_version,
+                unloaded_mid_flush: s.unloaded_mid_flush,
+                failed_flush_dropped_dirty: s.failed_flush_dropped_dirty,
+            })
+        },
+        .TryUnload => {
+            if s.tickets != 0u8 || s.phase != ChunkLifecyclePhase.LoadedClean || !s.grace_expired {
+                return .None
+            }
+            let mid_flush = s.phase == ChunkLifecyclePhase.FlushingClean || s.phase == ChunkLifecyclePhase.FlushingRedirtied
+            let next_mem = if s.disk_version == s.mem_version { 0u8 } else { s.mem_version }
+            let next_disk = if s.disk_version == s.mem_version { 0u8 } else { s.disk_version }
+            let next_flush = if s.disk_version == s.mem_version { 0u8 } else { s.flushing_version }
+            .Some(LifecycleModelState {
+                phase: .Unloaded,
+                tickets: 0u8,
+                grace_expired: false,
+                mem_version: next_mem,
+                disk_version: next_disk,
+                flushing_version: next_flush,
+                unloaded_mid_flush: mid_flush,
+                failed_flush_dropped_dirty: s.failed_flush_dropped_dirty,
+            })
+        },
+        .ShutdownFlush => {
+            match s.phase {
+                .LoadedDirty | .FlushingClean | .FlushingRedirtied => {
+                    .Some(LifecycleModelState {
+                        phase: .LoadedClean,
+                        tickets: s.tickets,
+                        grace_expired: s.grace_expired,
+                        mem_version: s.mem_version,
+                        disk_version: s.mem_version,
+                        flushing_version: s.mem_version,
+                        unloaded_mid_flush: s.unloaded_mid_flush,
+                        failed_flush_dropped_dirty: s.failed_flush_dropped_dirty,
+                    })
+                },
+                _ => .None,
+            }
+        },
+    }
+}
+
+impl verify.Named<LifecycleAction> for LifecycleModel {
+    fn action_name(_m: Self, a: LifecycleAction) -> str {
+        match a {
+            .AddTicket => "add_ticket",
+            .DropTicket => "drop_ticket",
+            .MutateBlock => "mutate_block",
+            .StartFlush => "start_flush",
+            .FinishFlushOk => "finish_flush_ok",
+            .FinishFlushFail => "finish_flush_fail",
+            .GraceExpire => "grace_expire",
+            .TryUnload => "try_unload",
+            .ShutdownFlush => "shutdown_flush",
+        }
+    }
+}
+
+impl verify.Model<LifecycleModelState, LifecycleAction> for LifecycleModel {
+    fn init(_m: Self, mut out: Vec<LifecycleModelState>) {
+        out.push(LifecycleModelState {
+            phase: .Unloaded,
+            tickets: 0u8,
+            grace_expired: false,
+            mem_version: 0u8,
+            disk_version: 0u8,
+            flushing_version: 0u8,
+            unloaded_mid_flush: false,
+            failed_flush_dropped_dirty: false,
+        })
+    }
+    fn actions(m: Self, s: LifecycleModelState, mut out: Vec<LifecycleAction>) {
+        if lifecycle_model_step(m, s, .AddTicket) is .Some(_) { out.push(LifecycleAction.AddTicket) }
+        if lifecycle_model_step(m, s, .DropTicket) is .Some(_) { out.push(LifecycleAction.DropTicket) }
+        if lifecycle_model_step(m, s, .MutateBlock) is .Some(_) { out.push(LifecycleAction.MutateBlock) }
+        if lifecycle_model_step(m, s, .StartFlush) is .Some(_) { out.push(LifecycleAction.StartFlush) }
+        if lifecycle_model_step(m, s, .FinishFlushOk) is .Some(_) { out.push(LifecycleAction.FinishFlushOk) }
+        if lifecycle_model_step(m, s, .FinishFlushFail) is .Some(_) { out.push(LifecycleAction.FinishFlushFail) }
+        if lifecycle_model_step(m, s, .GraceExpire) is .Some(_) { out.push(LifecycleAction.GraceExpire) }
+        if lifecycle_model_step(m, s, .TryUnload) is .Some(_) { out.push(LifecycleAction.TryUnload) }
+        if lifecycle_model_step(m, s, .ShutdownFlush) is .Some(_) { out.push(LifecycleAction.ShutdownFlush) }
+    }
+    fn step(m: Self, s: LifecycleModelState, a: LifecycleAction) -> Option<LifecycleModelState> {
+        lifecycle_model_step(m, s, a)
+    }
+    fn check(_m: Self, s: LifecycleModelState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: Unloaded chunk NEVER holds active tickets.
+        if s.phase == ChunkLifecyclePhase.Unloaded && s.tickets > 0u8 {
+            broken.push(verify.FailureId.invariant("lifecycle", verify.FailureKind.Custom("unloaded_with_tickets")))
+        }
+        // Invariant 2: Unloaded chunk NEVER has unsaved mutations.
+        if s.phase == ChunkLifecyclePhase.Unloaded && s.disk_version != s.mem_version {
+            broken.push(verify.FailureId.invariant("lifecycle", verify.FailureKind.Custom("unloaded_with_unsaved_mutations")))
+        }
+        // Invariant 3: FlushingClean / FlushingRedirtied NEVER unload mid-flush.
+        if s.unloaded_mid_flush {
+            broken.push(verify.FailureId.invariant("lifecycle", verify.FailureKind.Custom("unloaded_mid_flush")))
+        }
+        // Invariant 4: Failed flush NEVER drops dirty status.
+        if s.failed_flush_dropped_dirty {
+            broken.push(verify.FailureId.invariant("lifecycle", verify.FailureKind.Custom("failed_flush_dropped_dirty")))
+        }
+        // Invariant 5: Clean chunk MUST have disk_version == mem_version (catches lost re-dirty mutation!).
+        if s.phase == ChunkLifecyclePhase.LoadedClean && s.disk_version != s.mem_version {
+            broken.push(verify.FailureId.invariant("lifecycle", verify.FailureKind.Custom("clean_with_unsaved_mutation")))
+        }
+        // Extra defense: FlushingRedirtied must strictly trail mem_version.
+        if s.phase == ChunkLifecyclePhase.FlushingRedirtied && s.mem_version == s.flushing_version {
+            broken.push(verify.FailureId.invariant("lifecycle", verify.FailureKind.Custom("redirty_version_mismatch")))
+        }
+    }
+}
+
+test "pkg/verify exhaustively proves all 5 chunk persistence lifecycle invariants" {
+    let model = verify.spec<LifecycleModel, LifecycleModelState, LifecycleAction>(
+        LifecycleModel { max_tickets: 2u8, max_version: 3u8, plant_redirty_bug: false },
+    )
+    let report = model.try_explore(.{ name: "xb_chunk_lifecycle_proved" })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+test "pkg/verify catches planted FlushingRedirtied -> LoadedClean bug" {
+    let model = verify.spec<LifecycleModel, LifecycleModelState, LifecycleAction>(
+        LifecycleModel { max_tickets: 2u8, max_version: 3u8, plant_redirty_bug: true },
+    )
+    let report = model.try_explore(.{ name: "xb_chunk_lifecycle_planted_bug" })
+    assert report.verdict is verify.Proof.Violated { .. }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation steady-state budget guard
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn guarded_same_center_update(
+    mut st: ChunkStreamer,
+    player_id: u64,
+    center: xb_math.ChunkPos,
+    mut entered: Vec<xb_math.ChunkPos>,
+    mut left: Vec<xb_math.ChunkPos>,
+) -> bool {
+    st.update_player_center(player_id, center, mut entered, mut left)
+}
+
+test "update_player_center same-chunk fast path satisfies @budget(max_heap_allocs: 0)" {
+    let st = ChunkStreamer.new()
+    let entered: Vec<xb_math.ChunkPos> = Vec.new()
+    let left: Vec<xb_math.ChunkPos> = Vec.new()
+    let c = xb_math.ChunkPos.new(4, -7)
+    st.add_player(1u64, c, 4u8, mut entered)
+    entered.clear()
+
+    for _ in 0..50 {
+        let changed = guarded_same_center_update(mut st, 1u64, c, mut entered, mut left)
+        assert !changed
+    }
+    assert entered.is_empty()
+    assert left.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// ChunkTicketManager unit tests
+// ---------------------------------------------------------------------------
+
+test "ticket lifecycle handles load, duplicate requests, grace unload, and temp TTL" {
+    let mgr = ChunkTicketManager.new()
+    let p = xb_math.ChunkPos.new(0, 0)
+    let t = xb_math.ChunkPos.new(5, -3)
+
+    // First ticket requests load; second ticket reuses pending load.
+    assert mgr.add_ticket(p, .PlayerView, .None)
+    assert !mgr.add_ticket(p, .Spawn, .None)
+    assert mgr.total_tickets( ) == 2
+    assert mgr.loaded_count() == 0
+    assert mgr.phase_of(p) == ChunkLifecyclePhase.Unloaded
+
+    mgr.mark_loaded(p, false)
+    assert mgr.loaded_count() == 1
+    assert mgr.dirty_count() == 0
+    assert mgr.phase_of(p) == ChunkLifecyclePhase.LoadedClean
+
+    // Cannot unload while ticketed.
+    assert !mgr.complete_unload(p)
+
+    // Temp ticket with TTL = 5 ticks.
+    assert mgr.add_ticket(t, .Temp, .Some(5u64))
+    mgr.mark_loaded(t, false)
+    assert mgr.total_tickets() == 3
+
+    let dirty_out: Vec<xb_math.ChunkPos> = Vec.new()
+    let unload_out: Vec<xb_math.ChunkPos> = Vec.new()
+    // Tick 10 initializes Temp expiry to 15.
+    mgr.tick_unload_candidates(10u64, 4u64, mut dirty_out, mut unload_out)
+    assert unload_out.is_empty()
+    assert mgr.ticket_count(t) == 1
+
+    // Tick 14: Temp still alive.
+    mgr.tick_unload_candidates(14u64, 4u64, mut dirty_out, mut unload_out)
+    assert mgr.ticket_count(t) == 1
+    assert unload_out.is_empty()
+
+    // Tick 15: Temp expires, grace starts at 15.
+    mgr.tick_unload_candidates(15u64, 4u64, mut dirty_out, mut unload_out)
+    assert mgr.ticket_count(t) == 0
+    assert unload_out.is_empty()
+
+    // Tick 18: 3 < 4 grace ticks.
+    mgr.tick_unload_candidates(18u64, 4u64, mut dirty_out, mut unload_out)
+    assert unload_out.is_empty()
+
+    // Tick 19: 4 >= 4 grace ticks -> ready to unload!
+    mgr.tick_unload_candidates(19u64, 4u64, mut dirty_out, mut unload_out)
+    assert unload_out.len() == 1
+    assert unload_out[0] == t
+    assert mgr.complete_unload(t)
+    assert mgr.phase_of(t) == ChunkLifecyclePhase.Unloaded
+    assert mgr.loaded_count() == 1
+
+    // Drop remaining tickets on p -> wait grace period -> unload.
+    assert mgr.remove_ticket(p, .PlayerView)
+    assert !mgr.complete_unload(p)
+    assert mgr.remove_ticket(p, .Spawn)
+    assert !mgr.remove_ticket(p, .Spawn)
+    assert mgr.total_tickets() == 0
+
+    unload_out.clear()
+    mgr.tick_unload_candidates(20u64, 4u64, mut dirty_out, mut unload_out)
+    assert unload_out.is_empty()
+    mgr.tick_unload_candidates(24u64, 4u64, mut dirty_out, mut unload_out)
+    assert unload_out.len() == 1
+    assert unload_out[0] == p
+    assert mgr.complete_unload(p)
+    assert mgr.loaded_count() == 0
+    assert mgr.dirty_count() == 0
+    assert mgr.flushing_count() == 0
+}
+
+test "re-dirty during flush and failed flush preserve dirty state without silent loss" {
+    let mgr = ChunkTicketManager.new()
+    let p = xb_math.ChunkPos.new(-2, 7)
+
+    assert mgr.add_ticket(p, .Forced, .None)
+    mgr.mark_loaded(p, false)
+    mgr.mark_dirty(p)
+    assert mgr.phase_of(p) == ChunkLifecyclePhase.LoadedDirty
+    assert mgr.dirty_count() == 1
+    assert mgr.flushing_count() == 0
+
+    // Begin flush, then mutate mid-flush -> FlushingRedirtied.
+    assert mgr.begin_flush(p)
+    assert !mgr.begin_flush(p)
+    assert mgr.phase_of(p) == ChunkLifecyclePhase.FlushingClean
+    assert mgr.flushing_count() == 1
+    assert mgr.dirty_count() == 0
+
+    mgr.mark_dirty(p)
+    assert mgr.phase_of(p) == ChunkLifecyclePhase.FlushingRedirtied
+    assert mgr.flushing_count() == 1
+    assert mgr.dirty_count() == 1
+
+    // collect_all_dirty MUST include FlushingRedirtied!
+    let dirty_list: Vec<xb_math.ChunkPos> = Vec.new()
+    mgr.collect_all_dirty(mut dirty_list)
+    assert dirty_list.len() == 1
+    assert dirty_list[0] == p
+
+    // Unticketed FlushingRedirtied must NEVER be scheduled for unload!
+    assert mgr.remove_ticket(p, .Forced)
+    let to_flush: Vec<xb_math.ChunkPos> = Vec.new()
+    let to_unload: Vec<xb_math.ChunkPos> = Vec.new()
+    mgr.tick_unload_candidates(100u64, 0u64, mut to_flush, mut to_unload)
+    assert to_unload.is_empty()
+    assert to_flush.is_empty()
+    assert !mgr.complete_unload(p)
+
+    // Completing flush with ok=true MUST transition FlushingRedirtied -> LoadedDirty!
+    mgr.finish_flush(p, true)
+    assert mgr.phase_of(p) == ChunkLifecyclePhase.LoadedDirty
+    assert mgr.dirty_count() == 1
+    assert mgr.flushing_count() == 0
+
+    // Tick schedules LoadedDirty unticketed chunk for flush (NOT unload).
+    mgr.tick_unload_candidates(101u64, 0u64, mut to_flush, mut to_unload)
+    assert to_flush.len() == 1
+    assert to_flush[0] == p
+    assert to_unload.is_empty()
+
+    // Failed flush MUST roll back to LoadedDirty.
+    assert mgr.begin_flush(p)
+    mgr.finish_flush(p, false)
+    assert mgr.phase_of(p) == ChunkLifecyclePhase.LoadedDirty
+    assert mgr.dirty_count() == 1
+    assert mgr.flushing_count() == 0
+
+    // Clean flush succeeds -> LoadedClean -> unload succeeds.
+    assert mgr.begin_flush(p)
+    mgr.finish_flush(p, true)
+    assert mgr.phase_of(p) == ChunkLifecyclePhase.LoadedClean
+    assert mgr.dirty_count() == 0
+    assert mgr.flushing_count() == 0
+    assert mgr.complete_unload(p)
+    assert mgr.loaded_count() == 0
+}
+
+// ---------------------------------------------------------------------------
+// ChunkStreamer unit tests
+// ---------------------------------------------------------------------------
+
+test "streamer closest-first join, multi-border walk, pacing, viewer routing, and disconnect" {
+    let st = ChunkStreamer.new()
+    let entered: Vec<xb_math.ChunkPos> = Vec.new()
+    let left: Vec<xb_math.ChunkPos> = Vec.new()
+    let sent: Vec<xb_math.ChunkPos> = Vec.new()
+
+    // View distance 2 => 5x5 = 25 chunks.
+    st.add_player(1u64, xb_math.ChunkPos.new(0, 0), 2u8, mut entered)
+    assert entered.len() == 25
+    assert entered[0] == xb_math.ChunkPos.new(0, 0)
+
+    // Verify monotonically non-decreasing squared distance order.
+    let prev_d2: i64 = 0
+    for i in 0..entered.len() {
+        let p = entered[i]
+        let d2 = p.x.to_i64() * p.x.to_i64() + p.z.to_i64() * p.z.to_i64()
+        assert d2 >= prev_d2
+        prev_d2 = d2
+    }
+
+    // Default pacing is 16.0; ignore NaN/Inf/<=0 and clamp to [1.0, 64.0].
+    st.on_chunk_batch_received(1u64, 0.0)
+    st.on_chunk_batch_received(1u64, -5.0)
+    st.on_chunk_batch_received(1u64, 0.0 / 0.0)
+    st.on_chunk_batch_received(1u64, 1.0 / 0.0)
+    st.pop_send_batch(1u64, 64u64, mut sent)
+    assert sent.len() == 16
+    assert sent[0] == xb_math.ChunkPos.new(0, 0)
+    assert st.has_chunk_loaded(1u64, xb_math.ChunkPos.new(0, 0))
+
+    // Tighten budget to 3.0 chunks per tick.
+    st.on_chunk_batch_received(1u64, 3.0)
+    sent.clear()
+    st.pop_send_batch(1u64, 64u64, mut sent)
+    assert sent.len() == 3
+
+    // Walk across 3 chunk borders (0,0) -> (1,0) -> (2,0) -> (2,1).
+    let seen_sent: Set<i64> = Set.new()
+    if st.get_player_view(1u64) is .Some(pv) {
+        let lv = pv.loaded.items_view()
+        for i in 0..lv.len() {
+            let _ = seen_sent.insert(lv[i])
+        }
+    }
+
+    entered.clear()
+    left.clear()
+    assert st.update_player_center(1u64, xb_math.ChunkPos.new(1, 0), mut entered, mut left)
+    assert entered.len() == 5
+    assert left.len() == 5
+
+    // Verify no chunk in pending_send duplicates loaded or itself.
+    if st.get_player_view(1u64) is .Some(pv) {
+        let pend_set: Set<i64> = Set.new()
+        for i in 0..pv.pending_send.len() {
+            let k = pv.pending_send[i].pack_long()
+            assert !pv.loaded.contains(k)
+            assert pend_set.insert(k)
+        }
+        assert pv.loaded.len() + pv.pending_send.len() == 25
+    }
+
+    // Add player 2 far away at (100, 100) and verify viewer routing only targets players with chunk loaded.
+    let p2_entered: Vec<xb_math.ChunkPos> = Vec.new()
+    st.add_player(2u64, xb_math.ChunkPos.new(100, 100), 1u8, mut p2_entered)
+    let p2_sent: Vec<xb_math.ChunkPos> = Vec.new()
+    st.pop_send_batch(2u64, 9u64, mut p2_sent)
+
+    let viewers: Vec<u64> = Vec.new()
+    st.collect_viewers_of_chunk(xb_math.ChunkPos.new(0, 0), mut viewers)
+    assert viewers.len() == 1
+    assert viewers[0] == 1u64
+
+    viewers.clear()
+    st.collect_viewers_of_chunk(xb_math.ChunkPos.new(100, 100), mut viewers)
+    assert viewers.len() == 1
+    assert viewers[0] == 2u64
+
+    // Move player 1 completely out of range -> all 25 old chunks leave, 25 new enter.
+    entered.clear()
+    left.clear()
+    assert st.update_player_center(1u64, xb_math.ChunkPos.new(50, 50), mut entered, mut left)
+    assert entered.len() == 25
+    assert left.len() == 25
+    assert !st.has_chunk_loaded(1u64, xb_math.ChunkPos.new(0, 0))
+
+    // Disconnect both players -> zero leaked chunks.
+    left.clear()
+    st.remove_player(1u64, mut left)
+    assert left.len() == 25
+    left.clear()
+    st.remove_player(2u64, mut left)
+    assert left.len() == 9
+    assert st.player_count() == 0
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood VM-fuzzable multi-player simulation test
+// ---------------------------------------------------------------------------
+
+test "vm fuzz multi-player walks, block mutations, flushes, and disconnects keep tickets consistent" (
+    seed: u64,
+    mut random: std.Tape,
+) {
+    let mgr = ChunkTicketManager.new()
+    let st = ChunkStreamer.new()
+    let player_count: u64 = 4
+    let entered: Vec<xb_math.ChunkPos> = Vec.new()
+    let left: Vec<xb_math.ChunkPos> = Vec.new()
+    let sent: Vec<xb_math.ChunkPos> = Vec.new()
+    let to_flush: Vec<xb_math.ChunkPos> = Vec.new()
+    let to_unload: Vec<xb_math.ChunkPos> = Vec.new()
+    let dirty_all: Vec<xb_math.ChunkPos> = Vec.new()
+    let touched: Set<i64> = Set.new()
+
+    let px: Vec<i32> = Vec.new()
+    let pz: Vec<i32> = Vec.new()
+    let online: Vec<bool> = Vec.new()
+
+    for p in 0..player_count {
+        let sx = (random.pick(5).to_i32()) - 2
+        let sz = (random.pick(5).to_i32()) - 2
+        px.push(sx)
+        pz.push(sz)
+        online.push(true)
+        entered.clear()
+        st.add_player(p, xb_math.ChunkPos.new(sx, sz), 1u8, mut entered)
+        for i in 0..entered.len() {
+            let _ = touched.insert(entered[i].pack_long())
+            if mgr.add_ticket(entered[i], .PlayerView, .None) {
+                mgr.mark_loaded(entered[i], false)
+            }
+        }
+    }
+
+    let steps = random.pick(40) + 10
+    for tick in 0..steps {
+        let p = random.pick(player_count)
+        let op = random.pick(7)
+        if op == 0 {
+            // Walk player 1 chunk in a random cardinal direction.
+            if online[p] {
+                let dir = random.pick(4)
+                let nx = px[p] + if dir == 0 { 1 } else if dir == 1 { -1 } else { 0 }
+                let nz = pz[p] + if dir == 2 { 1 } else if dir == 3 { -1 } else { 0 }
+                px[p] = nx
+                pz[p] = nz
+                entered.clear()
+                left.clear()
+                let changed = st.update_player_center(p, xb_math.ChunkPos.new(nx, nz), mut entered, mut left)
+                assert changed
+                for i in 0..entered.len() {
+                    let _ = touched.insert(entered[i].pack_long())
+                    if mgr.add_ticket(entered[i], .PlayerView, .None) {
+                        mgr.mark_loaded(entered[i], false)
+                    }
+                }
+                for i in 0..left.len() {
+                    assert mgr.remove_ticket(left[i], .PlayerView)
+                }
+            }
+        } else if op == 1 {
+            // Stream a paced batch of chunks to player p.
+            if online[p] {
+                sent.clear()
+                st.pop_send_batch(p, random.pick(4) + 1, mut sent)
+                for i in 0..sent.len() {
+                    assert st.has_chunk_loaded(p, sent[i])
+                }
+            }
+        } else if op == 2 {
+            // Mutate a block in player p's center chunk (even if mid-flush!).
+            if online[p] {
+                mgr.mark_dirty(xb_math.ChunkPos.new(px[p], pz[p]))
+            }
+        } else if op == 3 {
+            // Start flush on a dirty chunk.
+            dirty_all.clear()
+            mgr.collect_all_dirty(mut dirty_all)
+            if !dirty_all.is_empty() {
+                let idx = random.pick(dirty_all.len())
+                let _ = mgr.begin_flush(dirty_all[idx])
+            }
+        } else if op == 4 {
+            // Finish flush (ok or simulated I/O error).
+            let target = xb_math.ChunkPos.new(px[p], pz[p])
+            let ok = random.pick(2) == 0
+            let was_redirtied = mgr.phase_of(target) == ChunkLifecyclePhase.FlushingRedirtied
+            let was_flushing = mgr.phase_of(target) == ChunkLifecyclePhase.FlushingClean
+            mgr.finish_flush(target, ok)
+            if was_redirtied || (was_flushing && !ok) {
+                assert mgr.phase_of(target) == ChunkLifecyclePhase.LoadedDirty
+            }
+            if was_flushing && ok {
+                assert mgr.phase_of(target) == ChunkLifecyclePhase.LoadedClean
+            }
+        } else if op == 5 {
+            // Tick unload candidates & verify safety invariants.
+            to_flush.clear()
+            to_unload.clear()
+            mgr.tick_unload_candidates(tick, 2u64, mut to_flush, mut to_unload)
+            for i in 0..to_flush.len() {
+                let pos = to_flush[i]
+                assert mgr.ticket_count(pos) == 0
+                assert mgr.phase_of(pos) == ChunkLifecyclePhase.LoadedDirty
+                assert mgr.begin_flush(pos)
+                mgr.finish_flush(pos, true)
+            }
+            for i in 0..to_unload.len() {
+                let pos = to_unload[i]
+                assert mgr.ticket_count(pos) == 0
+                assert mgr.phase_of(pos) == ChunkLifecyclePhase.LoadedClean
+                assert mgr.complete_unload(pos)
+            }
+        } else {
+            // Adjust ChunkBatchReceived budget.
+            if online[p] {
+                let desired = (random.pick(20).to_f32()) + 1.0
+                st.on_chunk_batch_received(p, desired)
+            }
+        }
+
+        // Global consistency invariant: total active tickets == sum of all online players' tracked chunks.
+        let expected_tickets: u64 = 0
+        for q in 0..player_count {
+            if online[q] {
+                if st.get_player_view(q) is .Some(pv) {
+                    expected_tickets += pv.loaded.len() + pv.pending_send.len()
+                }
+            }
+        }
+        assert mgr.total_tickets() == expected_tickets
+    }
+
+    // Disconnect all players, drain dirty chunks, advance grace period, and assert full cleanup!
+    for p in 0..player_count {
+        if online[p] {
+            left.clear()
+            st.remove_player(p, mut left)
+            for i in 0..left.len() {
+                assert mgr.remove_ticket(left[i], .PlayerView)
+            }
+            online[p] = false
+        }
+    }
+    assert st.player_count() == 0
+    assert mgr.total_tickets() == 0
+
+    // Drain any remaining dirty or flushing chunks (simulating graceful shutdown).
+    let base_tick = steps + 10
+    dirty_all.clear()
+    mgr.collect_all_dirty(mut dirty_all)
+    for i in 0..dirty_all.len() {
+        let pos = dirty_all[i]
+        let ph = mgr.phase_of(pos)
+        if ph == ChunkLifecyclePhase.FlushingRedirtied {
+            mgr.finish_flush(pos, true)
+        }
+        if mgr.phase_of(pos) == ChunkLifecyclePhase.LoadedDirty {
+            assert mgr.begin_flush(pos)
+            mgr.finish_flush(pos, true)
+        }
+    }
+    // Finish any remaining FlushingClean chunks across all chunks touched during the run.
+    let tv = touched.items_view()
+    for i in 0..tv.len() {
+        let pos = xb_math.ChunkPos.unpack_long(tv[i])
+        if mgr.phase_of(pos) == ChunkLifecyclePhase.FlushingClean {
+            mgr.finish_flush(pos, true)
+        }
+    }
+    to_flush.clear()
+    to_unload.clear()
+    mgr.tick_unload_candidates(base_tick, 0u64, mut to_flush, mut to_unload)
+    for i in 0..to_unload.len() {
+        assert mgr.complete_unload(to_unload[i])
+    }
+    assert mgr.dirty_count() == 0
+    assert mgr.flushing_count() == 0
+    assert mgr.loaded_count() == 0
+    assert mgr.total_tickets() == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn guarded_idle_ticket_tick(
+    mut mgr: ChunkTicketManager,
+    tick: u64,
+    mut to_flush: Vec<xb_math.ChunkPos>,
+    mut to_unload: Vec<xb_math.ChunkPos>,
+) {
+    mgr.tick_unload_candidates(tick, 100u64, mut to_flush, mut to_unload)
+}
+
+test "ChunkTicketManager steady-state tick_unload_candidates allocates 0 bytes when all chunks ticketed" {
+    let mgr = ChunkTicketManager.new()
+    for cx in -3i32..=3i32 {
+        for cz in -3i32..=3i32 {
+            let pos = xb_math.ChunkPos.new(cx, cz)
+            let _ = mgr.add_ticket(pos, .PlayerView, .None)
+            mgr.mark_loaded(pos, false)
+        }
+    }
+    let to_flush: Vec<xb_math.ChunkPos> = Vec.with_capacity(8)
+    let to_unload: Vec<xb_math.ChunkPos> = Vec.with_capacity(8)
+    for t in 1u64..=50u64 {
+        guarded_idle_ticket_tick(mut mgr, t, mut to_flush, mut to_unload)
+    }
+    assert to_flush.is_empty() && to_unload.is_empty()
+}
+
+test "ChunkStreamer update_player_center_split separates loaded vs unsent pending left chunks" {
+    let st = ChunkStreamer.new()
+    let entered: Vec<xb_math.ChunkPos> = Vec.new()
+    st.add_player(1u64, xb_math.ChunkPos.new(0, 0), 2u8, mut entered)
+    assert entered.len() == 25
+
+    // Send only 5 chunks so 20 remain pending
+    let batch: Vec<xb_math.ChunkPos> = Vec.new()
+    st.pop_send_batch(1u64, 5u64, mut batch)
+    assert batch.len() == 5
+
+    // Teleport far away (center 10, 0) -> all 25 old chunks leave: 5 loaded, 20 pending!
+    entered.clear()
+    let left_loaded: Vec<xb_math.ChunkPos> = Vec.new()
+    let left_pending: Vec<xb_math.ChunkPos> = Vec.new()
+    assert st.update_player_center_split(1u64, xb_math.ChunkPos.new(10, 0), mut entered, mut left_loaded, mut left_pending)
+    assert left_loaded.len() == 5
+    assert left_pending.len() == 20
+    assert entered.len() == 25
+}
+
+test "ChunkStreamer VD=6 delivers full 169-chunk ring past 121 and across tp/border shifts" {
+    let st = ChunkStreamer.new()
+    let entered: Vec<xb_math.ChunkPos> = Vec.new()
+    st.add_player(1u64, xb_math.ChunkPos.new(0, 0), 6u8, mut entered)
+    assert entered.len() == 169
+    assert st.pending_send_len(1u64) == 169
+
+    // Simulate join warm batch (9) + 10 paced batches of 16 (passes 121 -> 137 -> 153 -> 169)
+    let got: Vec<xb_math.ChunkPos> = Vec.new()
+    let seen: Set<i64> = Set.new()
+    st.pop_send_batch(1u64, 9u64, mut got)
+    assert got.len() == 9
+    assert st.pending_send_len(1u64) == 160
+    let steps = 0u64
+    while st.pending_send_len(1u64) > 0u64 {
+        let before = got.len()
+        st.pop_send_batch(1u64, 16u64, mut got)
+        assert got.len() > before
+        steps += 1u64
+        assert steps <= 12u64
+    }
+    assert got.len() == 169
+    for i in 0..got.len() {
+        let p = got[i]
+        assert p.x >= -6 && p.x <= 6 && p.z >= -6 && p.z <= 6
+        assert seen.insert(p.pack_long())
+    }
+    assert seen.len() == 169
+
+    // Simulate teleport jump to (100, -50) and confirm full 169 outer ring delivers without stalling at 121
+    entered.clear()
+    let left_loaded: Vec<xb_math.ChunkPos> = Vec.new()
+    let left_pending: Vec<xb_math.ChunkPos> = Vec.new()
+    assert st.update_player_center_split(1u64, xb_math.ChunkPos.new(100, -50), mut entered, mut left_loaded, mut left_pending)
+    assert left_loaded.len() == 169
+    assert left_pending.len() == 0
+    assert entered.len() == 169
+    assert st.pending_send_len(1u64) == 169
+    st.on_chunk_batch_received(1u64, 25.0)
+    got.clear()
+    while st.pending_send_len(1u64) > 0u64 {
+        let before = got.len()
+        st.pop_send_batch(1u64, 16u64, mut got)
+        assert got.len() > before
+    }
+    assert got.len() == 169
+
+    // Cardinal border shift removes 13 and enters 13, keeping full 169 window
+    entered.clear()
+    left_loaded.clear()
+    left_pending.clear()
+    assert st.update_player_center_split(1u64, xb_math.ChunkPos.new(101, -50), mut entered, mut left_loaded, mut left_pending)
+    assert left_loaded.len() == 13
+    assert left_pending.len() == 0
+    assert entered.len() == 13
+    assert st.pending_send_len(1u64) == 13
+    got.clear()
+    st.pop_send_batch(1u64, 16u64, mut got)
+    assert got.len() == 13
+    assert st.has_chunk_loaded(1u64, xb_math.ChunkPos.new(107, -56))
+    assert st.has_chunk_loaded(1u64, xb_math.ChunkPos.new(107, -44))
+    assert !st.has_chunk_loaded(1u64, xb_math.ChunkPos.new(94, -50))
+}

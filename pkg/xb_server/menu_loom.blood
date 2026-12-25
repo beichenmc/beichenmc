@@ -1,0 +1,202 @@
+/// Loom menu (`LoomMenu`): delegates dye lookup, selectable patterns, banner
+/// layers, result assembly, button selection, and result-slot clicks to shared
+/// `xb_menu` workstation logic.
+namespace xb_server
+
+pub const LOOM_RESULT_SLOT: i64 = 3i64
+pub const LOOM_MAX_LAYERS: u64 = 6u64
+
+pub fn dye_id_from_name(name: str) -> i32 {
+    xb_menu.dye_id_from_name(name)
+}
+
+pub fn dye_name_from_id(id: i32) -> str {
+    xb_menu.dye_name_from_id(id)
+}
+
+pub fn loom_dye_color(srv: ServerState, stack: xb_menu.ItemStack) -> i32 {
+    xb_menu.loom_dye_color(stack, menu_items(srv))
+}
+
+/// Selectable pattern registry indices for the pattern slot:
+/// empty -> `#minecraft:no_item_required`; otherwise the item's
+/// `provides_banner_patterns` holder set (tag or single/list).
+pub fn loom_selectable_patterns(srv: ServerState, pattern_item: xb_menu.ItemStack) -> Vec<i32> {
+    xb_menu.loom_selectable_patterns(pattern_item, menu_items(srv), menu_tags_view(srv), srv.synced_registries)
+}
+
+/// Banner layers from `minecraft:banner_patterns`:
+/// list of `{pattern: name|id, color: name|int}`.
+pub fn loom_banner_layers(srv: ServerState, banner: xb_menu.ItemStack) -> Vec<(i32, i32)> {
+    xb_menu.loom_banner_layers(banner, srv.synced_registries)
+}
+
+/// `LoomMenu.setupResultSlot`: banner clone with the selected pattern+color
+/// appended, refusing when the banner already has 6 layers.
+pub fn loom_make_result(
+    srv: ServerState,
+    banner: xb_menu.ItemStack,
+    dye: xb_menu.ItemStack,
+    pattern_index: i32,
+) -> xb_menu.ItemStack {
+    xb_menu.loom_make_result(banner, dye, pattern_index, menu_items(srv), srv.synced_registries)
+}
+
+/// Recomputes selectable patterns, selection and result for a session.
+pub fn menu_loom_recompute(mut srv: ServerState, mut sess: xb_menu.LoomSession) {
+    xb_menu.loom_recompute(mut sess, menu_items(srv), menu_tags_view(srv), srv.synced_registries)
+}
+
+pub fn menu_loom_open(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+) -> bool needs { xb_net.NetTransport } {
+    let cid = menu_begin_open(mut srv, mut s, OPEN_CONT_LOOM, pos)
+    let conn_raw = s.conn_id.raw
+    s.inventory.loom_sessions.insert(conn_raw, xb_menu.LoomSession.new())
+    if !menu_send_title_screen(mut srv, s.conn_id, cid, MENU_TYPE_LOOM, "", "container.loom") {
+        return false
+    }
+    let _ = menu_loom_send_content_cached(mut srv, mut s)
+    true
+}
+
+pub fn menu_loom_send_content(mut srv: ServerState, s: Session) -> bool needs { xb_net.NetTransport } {
+    let conn_raw = s.conn_id.raw
+    let top: Vec<xb_menu.ItemStack> = Vec.with_capacity(4)
+    let data_sel: i32 = 0
+    let has_sess = false
+    if s.inventory.loom_sessions.get_view(conn_raw) is .Some(sess) {
+        top.push(xb_menu.clone_stack(sess.banner))
+        top.push(xb_menu.clone_stack(sess.dye))
+        top.push(xb_menu.clone_stack(sess.pattern))
+        top.push(xb_menu.clone_stack(sess.result))
+        data_sel = xb_menu.loom_data_selected(sess)
+        has_sess = true
+    }
+    if !has_sess {
+        return false
+    }
+    let ok = menu_send_content_top(mut srv, s, s.open_container_id, top.view_of())
+    let _ = menu_send_slot_data(mut srv, s.conn_id, s.open_container_id, 0, data_sel)
+    ok
+}
+
+fn menu_loom_send_content_cached(mut srv: ServerState, mut s: Session) -> bool needs { xb_net.NetTransport } {
+    let cid = s.open_container_id
+    let conn_raw = s.conn_id.raw
+    let top: Vec<xb_menu.ItemStack> = Vec.with_capacity(4)
+    let data_sel: i32 = 0
+    let has_sess = false
+    if s.inventory.loom_sessions.get_view(conn_raw) is .Some(sess) {
+        top.push(xb_menu.clone_stack(sess.banner))
+        top.push(xb_menu.clone_stack(sess.dye))
+        top.push(xb_menu.clone_stack(sess.pattern))
+        top.push(xb_menu.clone_stack(sess.result))
+        data_sel = xb_menu.loom_data_selected(sess)
+        has_sess = true
+    }
+    if !has_sess {
+        return false
+    }
+    let ok = menu_send_content_top_cached(mut srv, mut s, cid, top.view_of())
+    let _ = menu_send_slot_data(mut srv, s.conn_id, cid, 0, data_sel)
+    ok
+}
+
+fn menu_loom_finish(
+    mut srv: ServerState,
+    mut s: Session,
+    move sess: xb_menu.LoomSession,
+    move drops: Vec<xb_menu.GroundDrop>,
+) needs { xb_net.NetTransport } {
+    let conn_raw = s.conn_id.raw
+    s.inventory.state_id = s.inventory.state_id & 32767
+    menu_loom_recompute(mut srv, mut sess)
+    s.inventory.loom_sessions.insert(conn_raw, move sess)
+    wi_spawn_click_drops(mut srv, s, mut drops)
+    let _ = menu_loom_send_content_cached(mut srv, mut s)
+}
+
+pub fn menu_loom_click(
+    mut srv: ServerState,
+    mut s: Session,
+    cc: xb_proto.ContainerClick,
+    mode: xb_menu.ClickMode,
+    is_creative: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let conn_raw = s.conn_id.raw
+    let sess_opt = s.inventory.loom_sessions.remove(conn_raw)
+    let .Some(sess) = sess_opt else {
+        let _ = menu_loom_send_content_cached(mut srv, mut s)
+        return true
+    }
+    let drops: Vec<xb_menu.GroundDrop> = []
+    if cc.slot_num == 3i16 {
+        let _ = xb_menu.loom_click_result(
+            mut s.inventory,
+            mut sess,
+            menu_items(srv),
+            menu_tags_view(srv),
+            srv.synced_registries,
+            mode,
+            cc.button_num,
+            is_creative,
+            mut drops,
+        )
+        menu_loom_finish(mut srv, mut s, move sess, move drops)
+        return true
+    }
+    let menu: Vec<xb_menu.ItemStack> = Vec.with_capacity(40)
+    menu.push(xb_menu.clone_stack(sess.banner))
+    menu.push(xb_menu.clone_stack(sess.dye))
+    menu.push(xb_menu.clone_stack(sess.pattern))
+    menu.push(xb_menu.clone_stack(sess.result))
+    for i in 0..36u64 {
+        menu.push(xb_menu.clone_stack(s.inventory.slots[9u64 + i]))
+    }
+    let click_drops = wi_menu_click_ctx(
+        mut s.inventory,
+        mut menu,
+        cc.slot_num,
+        cc.button_num,
+        mode,
+        is_creative,
+        4u64,
+        3,
+        mut srv,
+        WI_RULE_LOOM,
+        0i64,
+    )
+    sess.banner = std.mem.replace(mut menu[0], xb_menu.ItemStack.empty())
+    sess.dye = std.mem.replace(mut menu[1], xb_menu.ItemStack.empty())
+    sess.pattern = std.mem.replace(mut menu[2], xb_menu.ItemStack.empty())
+    for i in 0..36u64 {
+        s.inventory.slots[9u64 + i] = std.mem.replace(mut menu[4u64 + i], xb_menu.ItemStack.empty())
+    }
+    menu_loom_finish(mut srv, mut s, move sess, move click_drops)
+    true
+}
+
+/// `LoomMenu.clickMenuButton`: select pattern `button`.
+pub fn menu_loom_button(mut srv: ServerState, mut s: Session, button: i32) -> bool needs { xb_net.NetTransport } {
+    let conn_raw = s.conn_id.raw
+    let sess_opt = s.inventory.loom_sessions.remove(conn_raw)
+    let .Some(sess) = sess_opt else { return false }
+    let (ok, result_changed) = xb_menu.loom_select_button(
+        mut sess,
+        button,
+        menu_items(srv),
+        srv.synced_registries,
+    )
+    s.inventory.loom_sessions.insert(conn_raw, move sess)
+    if !ok {
+        return false
+    }
+    if result_changed {
+        let _ = xb_menu.next_state_id(mut s.inventory)
+    }
+    let _ = menu_loom_send_content_cached(mut srv, mut s)
+    true
+}

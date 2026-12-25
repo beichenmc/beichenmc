@@ -1,0 +1,565 @@
+/// Pure Vanilla MC 26.4.1 decision kernels for analog comparator output,
+/// redstone signal/diode rules, rail shape/slope/powered-rail propagation,
+/// and piston sticking/limit/ordering rules.
+/// Zero host capabilities (`caps: []`) and zero heap allocation on scalar queries.
+namespace xb_redstone
+
+/// Maximum recursive propagation distance for powered and activator rails.
+pub const POWERED_RAIL_MAX_DEPTH: i32 = 8i32
+
+// ---------------------------------------------------------------------------
+// Direction index helpers (0=Down, 1=Up, 2=North, 3=South, 4=West, 5=East)
+// ---------------------------------------------------------------------------
+
+pub fn dir_idx_opposite(idx: i32) -> i32 {
+    if idx == 0i32 { 1i32 }
+    else if idx == 1i32 { 0i32 }
+    else if idx == 2i32 { 3i32 }
+    else if idx == 3i32 { 2i32 }
+    else if idx == 4i32 { 5i32 }
+    else if idx == 5i32 { 4i32 }
+    else { -1i32 }
+}
+
+pub fn dir_idx_step(idx: i32) -> (i32, i32, i32) {
+    if idx == 0i32 { (0i32, -1i32, 0i32) }
+    else if idx == 1i32 { (0i32, 1i32, 0i32) }
+    else if idx == 2i32 { (0i32, 0i32, -1i32) }
+    else if idx == 3i32 { (0i32, 0i32, 1i32) }
+    else if idx == 4i32 { (-1i32, 0i32, 0i32) }
+    else if idx == 5i32 { (1i32, 0i32, 0i32) }
+    else { (0i32, 0i32, 0i32) }
+}
+
+pub fn dir_idx_clockwise(idx: i32) -> i32 {
+    if idx == 2i32 { 5i32 }
+    else if idx == 5i32 { 3i32 }
+    else if idx == 3i32 { 4i32 }
+    else if idx == 4i32 { 2i32 }
+    else { idx }
+}
+
+pub fn dir_idx_counter_clockwise(idx: i32) -> i32 {
+    if idx == 2i32 { 4i32 }
+    else if idx == 4i32 { 3i32 }
+    else if idx == 3i32 { 5i32 }
+    else if idx == 5i32 { 2i32 }
+    else { idx }
+}
+
+// ---------------------------------------------------------------------------
+// Analog comparator output kernels
+// ---------------------------------------------------------------------------
+
+pub fn analog_is_chest_family(name: str) -> bool {
+    name == "minecraft:chest" || name == "minecraft:trapped_chest" || name.ends_with("copper_chest")
+}
+
+pub fn analog_is_shulker_box(name: str) -> bool {
+    name == "minecraft:shulker_box" || name.ends_with("_shulker_box")
+}
+
+pub fn analog_container_size(name: str) -> i32 {
+    if analog_is_chest_family(name) || analog_is_shulker_box(name) || name == "minecraft:barrel" {
+        27i32
+    } else if name == "minecraft:hopper" || name == "minecraft:brewing_stand" {
+        5i32
+    } else if name == "minecraft:dispenser" || name == "minecraft:dropper" {
+        9i32
+    } else if name == "minecraft:furnace" || name == "minecraft:blast_furnace" || name == "minecraft:smoker" {
+        3i32
+    } else {
+        0i32
+    }
+}
+
+pub fn analog_clamp_max_stack(cap: i32) -> i32 {
+    if cap < 1i32 { 1i32 } else if cap > 99i32 { 99i32 } else { cap }
+}
+
+pub fn analog_slot_contribution(count: i32, max_stack: i32) -> f32 {
+    let cap = analog_clamp_max_stack(max_stack)
+    count.to_f32() / cap.to_f32()
+}
+
+pub fn analog_signal_from_total(total: f32, slots: i32) -> i32 {
+    if slots <= 0i32 { return 0i32 }
+    let avg = total / slots.to_f32()
+    let base = (avg * 14.0f32).to_i32()
+    if avg > 0.0f32 { base + 1i32 } else { base }
+}
+
+pub fn analog_chest_connected_dir(facing: i32, chest_type: str) -> i32 {
+    let f = if facing < 0i32 { 2i32 } else { facing }
+    if chest_type == "left" { dir_idx_clockwise(f) } else { dir_idx_counter_clockwise(f) }
+}
+
+pub fn analog_jukebox_disc_output(id: str) -> i32 {
+    if id == "minecraft:music_disc_13" { return 1i32 }
+    if id == "minecraft:music_disc_cat" { return 2i32 }
+    if id == "minecraft:music_disc_blocks" { return 3i32 }
+    if id == "minecraft:music_disc_chirp" { return 4i32 }
+    if id == "minecraft:music_disc_far" { return 5i32 }
+    if id == "minecraft:music_disc_mall" { return 6i32 }
+    if id == "minecraft:music_disc_mellohi" { return 7i32 }
+    if id == "minecraft:music_disc_stal" { return 8i32 }
+    if id == "minecraft:music_disc_strad" { return 9i32 }
+    if id == "minecraft:music_disc_ward" { return 10i32 }
+    if id == "minecraft:music_disc_11" { return 11i32 }
+    if id == "minecraft:music_disc_wait" { return 12i32 }
+    if id == "minecraft:music_disc_pigstep" { return 13i32 }
+    if id == "minecraft:music_disc_otherside" { return 14i32 }
+    if id == "minecraft:music_disc_relic" { return 14i32 }
+    if id == "minecraft:music_disc_5" { return 15i32 }
+    if id == "minecraft:music_disc_bounce" { return 8i32 }
+    if id == "minecraft:music_disc_creator" { return 12i32 }
+    if id == "minecraft:music_disc_creator_music_box" { return 11i32 }
+    if id == "minecraft:music_disc_flurry" { return 7i32 }
+    if id == "minecraft:music_disc_lava_chicken" { return 9i32 }
+    if id == "minecraft:music_disc_precipice" { return 13i32 }
+    if id == "minecraft:music_disc_tears" { return 10i32 }
+    0i32
+}
+
+pub fn analog_shelf_slot_mask(
+    facing: i32,
+    direction: i32,
+    has_slot0: bool,
+    has_slot1: bool,
+    has_slot2: bool,
+) -> i32 {
+    let f = if facing < 0i32 { 2i32 } else { facing }
+    if direction != dir_idx_opposite(f) { return 0i32 }
+    let mask = 0i32
+    if has_slot0 { mask = mask | 1i32 }
+    if has_slot1 { mask = mask | 2i32 }
+    if has_slot2 { mask = mask | 4i32 }
+    mask
+}
+
+pub fn analog_cake_output(bites: i32) -> i32 {
+    2i32 * (7i32 - bites)
+}
+
+pub fn analog_lectern_output(has_book: bool, has_slot0: bool) -> i32 {
+    if !has_book { 0i32 } else if has_slot0 { 15i32 } else { 14i32 }
+}
+
+pub fn analog_respawn_anchor_output(charges: i32) -> i32 {
+    (charges.to_f32() / 4.0f32 * 15.0f32).to_i32()
+}
+
+pub fn analog_copper_golem_pose_output(pose: str) -> i32 {
+    if pose == "sitting" { 2i32 }
+    else if pose == "running" { 3i32 }
+    else if pose == "star" { 4i32 }
+    else { 1i32 }
+}
+
+pub fn analog_block_has_output(name: str, is_wooden_shelf: bool) -> bool {
+    if name == "minecraft:cake" || name == "minecraft:end_portal_frame" || name == "minecraft:composter"
+        || name == "minecraft:cauldron" || name == "minecraft:water_cauldron"
+        || name == "minecraft:lava_cauldron" || name == "minecraft:powder_snow_cauldron"
+        || name == "minecraft:jukebox" || name == "minecraft:chiseled_bookshelf"
+        || name == "minecraft:copper_golem_statue" || name == "minecraft:beehive"
+        || name == "minecraft:bee_nest" || name == "minecraft:respawn_anchor"
+        || name == "minecraft:decorated_pot" || name == "minecraft:lectern"
+        || name == "minecraft:crafter" || name == "minecraft:command_block"
+        || name == "minecraft:chain_command_block" || name == "minecraft:repeating_command_block"
+        || name == "minecraft:sculk_sensor" || name == "minecraft:calibrated_sculk_sensor"
+        || name == "minecraft:creaking_heart" || name == "minecraft:detector_rail" {
+        return true
+    }
+    if name.ends_with("candle_cake") || name.ends_with("copper_bulb") {
+        return true
+    }
+    if name.ends_with("_shelf") && is_wooden_shelf {
+        return true
+    }
+    if name.ends_with("copper_golem_statue") {
+        return true
+    }
+    analog_container_size(name) > 0i32
+}
+
+/// Returns `true` when a comparator may read an analog source through a solid conductive block.
+pub fn analog_should_check_behind(base: i32, target_has_output: bool, target_conductor: bool) -> bool {
+    !target_has_output && base < 15i32 && target_conductor
+}
+
+// ---------------------------------------------------------------------------
+// Redstone signal & diode decision kernels
+// ---------------------------------------------------------------------------
+
+pub fn redstone_is_signal_source_name(name: str) -> bool {
+    if name == "minecraft:redstone_block"
+        || name == "minecraft:target" || name == "minecraft:daylight_detector"
+        || name == "minecraft:redstone_torch" || name == "minecraft:redstone_wall_torch"
+        || name == "minecraft:repeater" || name == "minecraft:observer" || name == "minecraft:comparator"
+        || name == "minecraft:sculk_sensor" || name == "minecraft:calibrated_sculk_sensor"
+        || name == "minecraft:trapped_chest" || name == "minecraft:jukebox" || name == "minecraft:lectern"
+        || name == "minecraft:detector_rail" || name == "minecraft:lever" || name == "minecraft:tripwire_hook" {
+        return true
+    }
+    if name.ends_with("_button") || name.ends_with("_pressure_plate") || name.ends_with("lightning_rod") {
+        return true
+    }
+    false
+}
+
+pub fn redstone_is_diode_name(name: str) -> bool {
+    name == "minecraft:repeater" || name == "minecraft:comparator"
+}
+
+pub fn wire_decay_strength(external_power: u8, max_neighbor_wire: u8) -> u8 {
+    let decayed = if max_neighbor_wire > 0u8 { max_neighbor_wire - 1u8 } else { 0u8 }
+    if decayed > external_power { decayed } else { external_power }
+}
+
+pub fn comparator_compute_output(input: u8, side: u8, subtract: bool) -> u8 {
+    if input == 0u8 || side > input {
+        return 0u8
+    }
+    if subtract { input - side } else { input }
+}
+
+pub fn diode_tick_priority(front_same_facing_diode: bool, turning_on: bool) -> TickPriority {
+    if front_same_facing_diode {
+        TickPriority.ExtremelyHigh
+    } else if !turning_on {
+        TickPriority.VeryHigh
+    } else {
+        TickPriority.High
+    }
+}
+
+pub fn comparator_tick_priority(front_same_facing_diode: bool) -> TickPriority {
+    if front_same_facing_diode { TickPriority.High } else { TickPriority.Normal }
+}
+
+pub fn redstone_torch_should_toggle(lit: bool, support_powered: bool) -> bool {
+    (lit && support_powered) || (!lit && !support_powered)
+}
+
+pub fn redstone_diode_should_power(input_signal: u8) -> bool {
+    input_signal > 0u8
+}
+
+// ---------------------------------------------------------------------------
+// Rail shape, slope, support, and powered-rail propagation kernels
+// ---------------------------------------------------------------------------
+
+pub fn is_rail_block_name(name: str) -> bool {
+    name == "minecraft:rail" || name == "minecraft:powered_rail"
+        || name == "minecraft:detector_rail" || name == "minecraft:activator_rail"
+}
+
+pub fn is_powered_or_activator_rail_name(name: str) -> bool {
+    name == "minecraft:powered_rail" || name == "minecraft:activator_rail"
+}
+
+pub fn is_straight_only_rail_name(name: str) -> bool {
+    is_rail_block_name(name) && name != "minecraft:rail"
+}
+
+pub fn rail_is_ascending_shape(shape: str) -> bool {
+    shape.starts_with("ascending_")
+}
+
+pub fn rail_fill_connections(x: i32, y: i32, z: i32, shape: str, mut conns: Vec<(i32, i32, i32)>) {
+    conns.clear()
+    if shape == "north_south" {
+        conns.push((x, y, z - 1i32))
+        conns.push((x, y, z + 1i32))
+    } else if shape == "east_west" {
+        conns.push((x - 1i32, y, z))
+        conns.push((x + 1i32, y, z))
+    } else if shape == "ascending_east" {
+        conns.push((x - 1i32, y, z))
+        conns.push((x + 1i32, y + 1i32, z))
+    } else if shape == "ascending_west" {
+        conns.push((x - 1i32, y + 1i32, z))
+        conns.push((x + 1i32, y, z))
+    } else if shape == "ascending_north" {
+        conns.push((x, y + 1i32, z - 1i32))
+        conns.push((x, y, z + 1i32))
+    } else if shape == "ascending_south" {
+        conns.push((x, y, z - 1i32))
+        conns.push((x, y + 1i32, z + 1i32))
+    } else if shape == "south_east" {
+        conns.push((x + 1i32, y, z))
+        conns.push((x, y, z + 1i32))
+    } else if shape == "south_west" {
+        conns.push((x - 1i32, y, z))
+        conns.push((x, y, z + 1i32))
+    } else if shape == "north_west" {
+        conns.push((x - 1i32, y, z))
+        conns.push((x, y, z - 1i32))
+    } else if shape == "north_east" {
+        conns.push((x + 1i32, y, z))
+        conns.push((x, y, z - 1i32))
+    }
+}
+
+pub fn rail_support_offset(shape: str) -> Option<(i32, i32, i32)> {
+    if shape == "ascending_east" { return .Some((1i32, 0i32, 0i32)) }
+    if shape == "ascending_west" { return .Some((-1i32, 0i32, 0i32)) }
+    if shape == "ascending_north" { return .Some((0i32, 0i32, -1i32)) }
+    if shape == "ascending_south" { return .Some((0i32, 0i32, 1i32)) }
+    .None
+}
+
+/// Applies ascending slope selection in vanilla priority order (`south` over `north`, `west` over `east`).
+pub fn rail_apply_slope(shape: str, up_n: bool, up_s: bool, up_e: bool, up_w: bool) -> str {
+    if shape == "north_south" {
+        let out = shape.clone()
+        if up_n { out = "ascending_north" }
+        if up_s { out = "ascending_south" }
+        return out
+    }
+    if shape == "east_west" {
+        let out = shape.clone()
+        if up_e { out = "ascending_east" }
+        if up_w { out = "ascending_west" }
+        return out
+    }
+    shape.clone()
+}
+
+/// Computes the unsloped shape when connecting a neighbor rail.
+/// Returns `""` when no cardinal connection is present so callers can skip slope lookups.
+pub fn rail_select_connect_base_shape(n: bool, s: bool, w: bool, e: bool, straight: bool) -> str {
+    let shape = ""
+    if n || s { shape = "north_south" }
+    if w || e { shape = "east_west" }
+    if !straight {
+        if s && e && !n && !w { shape = "south_east" }
+        if s && w && !n && !e { shape = "south_west" }
+        if n && w && !s && !e { shape = "north_west" }
+        if n && e && !s && !w { shape = "north_east" }
+    }
+    shape
+}
+
+/// Computes the unsloped placement shape when it does not depend on neighbor redstone power.
+/// Returns `.None` only for curved-rail T/cross junctions that require `has_signal`.
+pub fn rail_base_place_shape(
+    n: bool,
+    s: bool,
+    w: bool,
+    e: bool,
+    straight: bool,
+    default_shape: str,
+) -> Option<str> {
+    let shape = ""
+    let ns = n || s
+    let we = w || e
+    if ns && !we { shape = "north_south" }
+    if we && !ns { shape = "east_west" }
+    if !straight {
+        if s && e && !n && !w { shape = "south_east" }
+        if s && w && !n && !e { shape = "south_west" }
+        if n && w && !s && !e { shape = "north_west" }
+        if n && e && !s && !w { shape = "north_east" }
+    }
+    if shape == "" {
+        if ns && we {
+            if !straight {
+                return .None
+            }
+            return .Some(default_shape.clone())
+        }
+        if ns { return .Some("north_south") }
+        if we { return .Some("east_west") }
+    }
+    .Some(shape)
+}
+
+/// Resolves a curved-rail junction shape using neighbor redstone power.
+pub fn rail_curve_place_shape(
+    n: bool,
+    s: bool,
+    w: bool,
+    e: bool,
+    has_signal: bool,
+    default_shape: str,
+) -> str {
+    let ns = n || s
+    let we = w || e
+    let se = s && e
+    let sw = s && w
+    let ne = n && e
+    let nw = n && w
+    let shape = if ns && we {
+        default_shape.clone()
+    } else if ns {
+        "north_south"
+    } else if we {
+        "east_west"
+    } else {
+        ""
+    }
+    if has_signal {
+        if se { shape = "south_east" }
+        if sw { shape = "south_west" }
+        if ne { shape = "north_east" }
+        if nw { shape = "north_west" }
+    } else {
+        if nw { shape = "north_west" }
+        if ne { shape = "north_east" }
+        if sw { shape = "south_west" }
+        if se { shape = "south_east" }
+    }
+    shape
+}
+
+/// Next coordinate and axis metadata for recursive powered/activator rail signal search.
+/// `dir_axis`: `0 = other`, `1 = east_west`, `2 = north_south`.
+@derive(Copy, Eq, Show)
+pub struct PoweredRailStep {
+    pub nx: i32,
+    pub ny: i32,
+    pub nz: i32,
+    pub check_below: bool,
+    pub dir_axis: u8,
+}
+
+pub fn powered_rail_needs_check(depth: i32) -> bool {
+    depth < POWERED_RAIL_MAX_DEPTH
+}
+
+pub fn powered_rail_step(x: i32, y: i32, z: i32, shape: str, forward: bool) -> PoweredRailStep {
+    let nx = x
+    let ny = y
+    let nz = z
+    let check_below = true
+    let dir_axis = 0u8
+    if shape == "north_south" {
+        if forward { nz = z + 1i32 } else { nz = z - 1i32 }
+        dir_axis = 2u8
+    } else if shape == "east_west" {
+        if forward { nx = x - 1i32 } else { nx = x + 1i32 }
+        dir_axis = 1u8
+    } else if shape == "ascending_east" {
+        if forward {
+            nx = x - 1i32
+        } else {
+            nx = x + 1i32
+            ny = y + 1i32
+            check_below = false
+        }
+        dir_axis = 1u8
+    } else if shape == "ascending_west" {
+        if forward {
+            nx = x - 1i32
+            ny = y + 1i32
+            check_below = false
+        } else {
+            nx = x + 1i32
+        }
+        dir_axis = 1u8
+    } else if shape == "ascending_north" {
+        if forward {
+            nz = z + 1i32
+        } else {
+            nz = z - 1i32
+            ny = y + 1i32
+            check_below = false
+        }
+        dir_axis = 2u8
+    } else if shape == "ascending_south" {
+        if forward {
+            nz = z + 1i32
+            ny = y + 1i32
+            check_below = false
+        } else {
+            nz = z - 1i32
+        }
+        dir_axis = 2u8
+    }
+    PoweredRailStep { nx, ny, nz, check_below, dir_axis }
+}
+
+pub fn powered_rail_shapes_perpendicular(dir_axis: u8, mine_shape: str) -> bool {
+    (dir_axis == 1u8
+            && (mine_shape == "north_south" || mine_shape == "ascending_north" || mine_shape == "ascending_south"))
+        || (dir_axis == 2u8
+            && (mine_shape == "east_west" || mine_shape == "ascending_east" || mine_shape == "ascending_west"))
+}
+
+pub fn powered_rail_can_propagate(
+    own_name: str,
+    candidate_name: str,
+    dir_axis: u8,
+    candidate_shape: str,
+    candidate_powered: bool,
+) -> bool {
+    candidate_name == own_name
+        && candidate_powered
+        && !powered_rail_shapes_perpendicular(dir_axis, candidate_shape)
+}
+
+// ---------------------------------------------------------------------------
+// Piston decision kernels
+// ---------------------------------------------------------------------------
+
+pub fn piston_is_sticky_block_name(name: str) -> bool {
+    name == "minecraft:slime_block" || name == "minecraft:honey_block"
+}
+
+pub fn piston_can_stick_names(name_a: str, name_b: str) -> bool {
+    if (name_a == "minecraft:slime_block" && name_b == "minecraft:honey_block")
+        || (name_a == "minecraft:honey_block" && name_b == "minecraft:slime_block") {
+        return false
+    }
+    piston_is_sticky_block_name(name_a) || piston_is_sticky_block_name(name_b)
+}
+
+pub fn piston_can_stick_kinds(ka: RedstoneKind, kb: RedstoneKind) -> bool {
+    if (ka == RedstoneKind.SlimeBlock && kb == RedstoneKind.HoneyBlock)
+        || (ka == RedstoneKind.HoneyBlock && kb == RedstoneKind.SlimeBlock) {
+        return false
+    }
+    ka == RedstoneKind.SlimeBlock || ka == RedstoneKind.HoneyBlock
+        || kb == RedstoneKind.SlimeBlock || kb == RedstoneKind.HoneyBlock
+}
+
+pub fn piston_push_fits_limit(current_len: u64, add_count: u64) -> bool {
+    current_len + add_count <= PISTON_PUSH_LIMIT
+}
+
+pub fn piston_should_spit_on_retract(
+    extending: bool,
+    progress_o: f32,
+    last_ticked: u64,
+    current_tick: u64,
+    handling_tick: bool,
+) -> bool {
+    extending && (progress_o < 0.5f32 || last_ticked == current_tick || handling_tick)
+}
+
+pub fn piston_head_fits_spec(
+    head_sticky: bool,
+    head_facing: i32,
+    base_name: str,
+    base_extended: bool,
+    base_facing: i32,
+) -> bool {
+    let want = if head_sticky { "minecraft:sticky_piston" } else { "minecraft:piston" }
+    base_name == want && base_extended && base_facing == head_facing
+}
+
+pub fn piston_hashmap_cap(n: u64) -> i64 {
+    let cap: i64 = 16i64
+    while n > (cap / 4i64 * 3i64).to_u64() {
+        cap = cap << 1i64
+    }
+    cap
+}
+
+pub fn piston_hashmap_bucket(x: i32, y: i32, z: i32, cap: i64) -> i64 {
+    let h = (y.to_i64() + z.to_i64() * 31i64) * 31i64 + x.to_i64()
+    let h32 = h & 0xFFFFFFFFi64
+    let folded = h32 ^ (h32 >> 16i64)
+    folded & (cap - 1i64)
+}

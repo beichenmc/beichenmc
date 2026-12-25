@@ -1,0 +1,2563 @@
+/// MC 26.4.1 JSON `DensityFunction` compiler, flat `Copy`-arena evaluator,
+/// `NoisePack264` runtime loader, and `RandomState264`.
+/// Matches Rust `density.rs` + `random_state.rs` bit-for-bit in IEEE-754 `f32`.
+/// Pure package (`caps: []`); only `NoisePack264.load_from_vanilla_data` requires `std.sys.Fs`.
+namespace xb_worldgen_noise
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn canon_id_264(id: str) -> str {
+    if id.contains(":") {
+        id.clone()
+    } else {
+        "minecraft:$id"
+    }
+}
+
+priv fn strip_ns_264(id: str) -> str {
+    if id.starts_with("minecraft:") {
+        id[10..id.len()].clone()
+    } else {
+        id.clone()
+    }
+}
+
+priv fn dc_strip_json_ext(filename: str) -> str {
+    if filename.ends_with(".json") && filename.len() > 5 {
+        filename[0..(filename.len() - 5)].clone()
+    } else {
+        filename.clone()
+    }
+}
+
+priv fn dc_path_exists(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn dc_resolve_worldgen_subdir(root_dir: str, leaf: str) -> str needs { std.sys.Fs } {
+    let p1 = std.path.join(root_dir, leaf)
+    if dc_path_exists(p1) {
+        return p1
+    }
+    let p2 = std.path.join(std.path.join(root_dir, "worldgen"), leaf)
+    if dc_path_exists(p2) {
+        return p2
+    }
+    let p3 = std.path.join(std.path.join(std.path.join(root_dir, "worldgen"), "worldgen"), leaf)
+    if dc_path_exists(p3) {
+        return p3
+    }
+    p1
+}
+
+priv fn dc_collect_json_texts(
+    dir: str,
+    prefix: str,
+    mut out: Map<str, str>,
+) needs { std.sys.Fs } fails { WorldgenDataError } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => { fail WorldgenDataError.Io("failed to list $dir") },
+    }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    names.sort()
+    for i in 0..names.len() {
+        let leaf = names[i]
+        let full = std.path.join(dir, leaf)
+        if leaf.ends_with(".json") {
+            let text = try { std.sys.Fs.read_text(full)? } catch {
+                std.sys.IoError { .. } => { fail WorldgenDataError.Io("failed to read $full") },
+                std.Malformed { .. } => { fail WorldgenDataError.Parse("bad utf8 in $full") },
+            }
+            let stem = dc_strip_json_ext(leaf)
+            let id = if prefix.is_empty() { "minecraft:$stem" } else { "minecraft:$prefix/$stem" }
+            out.insert(move id, move text)
+        } else {
+            let is_dir = try { std.sys.Fs.lstat(full)?.kind == std.sys.FileKind.Dir } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if is_dir {
+                let sub = if prefix.is_empty() { leaf.clone() } else { "$prefix/$leaf" }
+                dc_collect_json_texts(full, sub, mut out)?
+            }
+        }
+    }
+}
+
+priv fn dc_collect_noise_params(
+    dir: str,
+    prefix: str,
+    mut out: Map<str, NoiseParameters263>,
+) needs { std.sys.Fs } fails { WorldgenDataError } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => { fail WorldgenDataError.Io("failed to list $dir") },
+    }
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        names.push(entries[i].name.clone())
+    }
+    names.sort()
+    for i in 0..names.len() {
+        let leaf = names[i]
+        let full = std.path.join(dir, leaf)
+        if leaf.ends_with(".json") {
+            let bytes = try { std.sys.Fs.read(full)? } catch {
+                std.sys.IoError { .. } => { fail WorldgenDataError.Io("failed to read $full") },
+            }
+            let stem = dc_strip_json_ext(leaf)
+            let id = if prefix.is_empty() { "minecraft:$stem" } else { "minecraft:$prefix/$stem" }
+            let params = NoiseParameters263.parse_json(id, bytes.view_of())?
+            out.insert(move id, move params)
+        } else {
+            let is_dir = try { std.sys.Fs.lstat(full)?.kind == std.sys.FileKind.Dir } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if is_dir {
+                let sub = if prefix.is_empty() { leaf.clone() } else { "$prefix/$leaf" }
+                dc_collect_noise_params(full, sub, mut out)?
+            }
+        }
+    }
+}
+
+priv fn cursor_req_field(c: std.json.Cursor, key: str) -> std.json.Cursor fails { WorldgenDataError } {
+    try { c.field(key)? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("missing field $key") },
+    }
+}
+
+priv fn cursor_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { WorldgenDataError } {
+    try { c.opt_field(key)? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad field $key") },
+    }
+}
+
+priv fn cursor_req_f32(c: std.json.Cursor, key: str) -> f32 fails { WorldgenDataError } {
+    let fc = cursor_req_field(c, key)?
+    let v = try { fc.as_f64()? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("expected number for $key") },
+    }
+    v.to_f32()
+}
+
+priv fn cursor_req_f64(c: std.json.Cursor, key: str) -> f64 fails { WorldgenDataError } {
+    let fc = cursor_req_field(c, key)?
+    try { fc.as_f64()? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("expected number for $key") },
+    }
+}
+
+priv fn cursor_req_i32(c: std.json.Cursor, key: str) -> i32 fails { WorldgenDataError } {
+    let fc = cursor_req_field(c, key)?
+    let v = try { fc.as_i64()? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("expected int for $key") },
+    }
+    v.to_i32()
+}
+
+priv fn cursor_req_str(c: std.json.Cursor, key: str) -> str fails { WorldgenDataError } {
+    let fc = cursor_req_field(c, key)?
+    try { fc.as_str()? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("expected string for $key") },
+    }
+}
+
+priv fn cursor_kind(c: std.json.Cursor) -> std.json.Kind fails { WorldgenDataError } {
+    try { c.kind()? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad json kind") },
+    }
+}
+
+priv fn bytes_to_str_lossy(raw: [u8]) -> str fails { WorldgenDataError } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    out.push_bytes(raw)
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => { fail WorldgenDataError.Parse("invalid utf8 in json slice") },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NoisePack264
+// ---------------------------------------------------------------------------
+
+/// Loaded Vanilla 26.4.1 `noise`, `density_function`, and `noise_settings` JSON pack.
+pub struct NoisePack264 {
+    pub noises: Map<str, NoiseParameters263>,
+    pub densities: Map<str, str>,
+    pub settings: Map<str, str>,
+}
+
+/// Loads all 63+ `noise/**/*.json`, 55+ `density_function/**/*.json`, and `noise_settings/*.json`.
+pub fn NoisePack264.load_from_vanilla_data(
+    vanilla_root: str,
+) -> NoisePack264 needs { std.sys.Fs } fails { WorldgenDataError } {
+    let noise_dir = dc_resolve_worldgen_subdir(vanilla_root, "noise")
+    let df_dir = dc_resolve_worldgen_subdir(vanilla_root, "density_function")
+    let settings_dir = dc_resolve_worldgen_subdir(vanilla_root, "noise_settings")
+    let noises: Map<str, NoiseParameters263> = Map.new()
+    let densities: Map<str, str> = Map.new()
+    let settings: Map<str, str> = Map.new()
+    dc_collect_noise_params(noise_dir, "", mut noises)?
+    dc_collect_json_texts(df_dir, "", mut densities)?
+    dc_collect_json_texts(settings_dir, "", mut settings)?
+    NoisePack264 { noises, densities, settings }
+}
+
+pub fn NoisePack264.noise_count(p: NoisePack264) -> u64 { p.noises.len() }
+pub fn NoisePack264.density_count(p: NoisePack264) -> u64 { p.densities.len() }
+pub fn NoisePack264.settings_count(p: NoisePack264) -> u64 { p.settings.len() }
+
+// ---------------------------------------------------------------------------
+// Compiled Flat Density Arena
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum UnaryOp264 {
+    Abs
+    Square
+    Cube
+    Sqrt
+    HalfNegative
+    QuarterNegative
+    Reciprocal
+    Negate
+    Squeeze
+    Log
+    Sign
+}
+
+@inline(always)
+priv fn eval_unary_264(op: UnaryOp264, x: f32) -> f32 {
+    match op {
+        .Abs => std.f32.abs(x),
+        .Square => x * x,
+        .Cube => x * x * x,
+        .Sqrt => std.f32.sqrt(x),
+        .HalfNegative => if x > 0.0f32 { x } else { x * 0.5f32 },
+        .QuarterNegative => if x > 0.0f32 { x } else { x * 0.25f32 },
+        .Reciprocal => 1.0f32 / x,
+        .Negate => -x,
+        .Squeeze => {
+            let c = clamp_f32_263(x, -1.0f32, 1.0f32)
+            c / 2.0f32 - c * c * c / 24.0f32
+        },
+        .Log => if x > 0.0f32 {
+            let l = std.f64.ln(x.to_f64()).to_f32()
+            if l > 0.0f32 { l } else { 0.0f32 }
+        } else {
+            0.0f32
+        },
+        .Sign => if x == 0.0f32 { 0.0f32 } else if x > 0.0f32 { 1.0f32 } else { -1.0f32 },
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BinaryOp264 {
+    Add
+    Sub
+    Mul
+    Div
+    Min
+    Max
+}
+
+@inline(always)
+priv fn eval_binary_vals_264(op: BinaryOp264, a: f32, b: f32) -> f32 {
+    match op {
+        .Add => a + b,
+        .Sub => a - b,
+        .Mul => if a == 0.0f32 { 0.0f32 } else { a * b },
+        .Div => if a == 0.0f32 { 0.0f32 } else { a / b },
+        .Min => f32_min_263(a, b),
+        .Max => f32_max_263(a, b),
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum RoundOp264 {
+    Floor
+    Round
+    Ceil
+    Truncate
+}
+
+@inline(always)
+priv fn eval_round_264(op: RoundOp264, input: f32, multiple: f32) -> f32 {
+    if multiple == 0.0f32 {
+        return input
+    }
+    let q = input / multiple
+    let r = match op {
+        .Floor => std.f32.floor(q),
+        .Round => std.f32.floor(q + 0.5f32),
+        .Ceil => std.f32.ceil(q),
+        .Truncate => if q > 0.0f32 { std.f32.floor(q) } else { std.f32.ceil(q) },
+    }
+    r * multiple
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DistMetric264 {
+    Euclidean
+    EuclideanSquared
+    Manhattan
+    Chebyshev
+}
+
+@inline(always)
+priv fn eval_dist_metric_264(m: DistMetric264, dx: f32, dy: f32, dz: f32) -> f32 {
+    match m {
+        .Euclidean => std.f32.sqrt(dx * dx + dy * dy + dz * dz),
+        .EuclideanSquared => dx * dx + dy * dy + dz * dz,
+        .Manhattan => std.f32.abs(dx) + std.f32.abs(dy) + std.f32.abs(dz),
+        .Chebyshev => {
+            let ax = std.f32.abs(dx)
+            let ay = std.f32.abs(dy)
+            let az = std.f32.abs(dz)
+            f32_max_263(f32_max_263(ax, ay), az)
+        },
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Axis264 {
+    X
+    Y
+    Z
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TilingMode264 {
+    ClampToEdge
+    Repeat
+    MirroredRepeat
+}
+
+@inline(always)
+priv fn eval_gradient_264(
+    axis: Axis264,
+    tiling: TilingMode264,
+    from_c: i32,
+    to_c: i32,
+    from_v: f32,
+    to_v: f32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> f32 {
+    let range = to_c - from_c
+    let factor = (to_v - from_v) / range.to_f32()
+    let coord = match axis {
+        .X => bx,
+        .Y => by,
+        .Z => bz,
+    }
+    match tiling {
+        .ClampToEdge => {
+            let lo = if from_c < to_c { from_c } else { to_c }
+            let hi = if from_c > to_c { from_c } else { to_c }
+            let clamped = if coord < lo { lo } else if coord > hi { hi } else { coord }
+            from_v + (clamped - from_c).to_f32() * factor
+        },
+        .Repeat => {
+            let rel = coord - from_c
+            from_v + rem_euclid_i32(rel, range).to_f32() * factor
+        },
+        .MirroredRepeat => {
+            let rel = coord - from_c
+            let tile = floor_div_i32(rel, range)
+            let local = rel - tile * range
+            if (tile & 1) == 0 {
+                from_v + local.to_f32() * factor
+            } else {
+                from_v + (range - local).to_f32() * factor
+            }
+        },
+    }
+}
+
+@derive(Copy)
+pub struct FlatSplineHeader264 {
+    pub coordinate: u32,
+    pub offset: u32,
+    pub len: u32,
+}
+
+@derive(Copy)
+pub struct FlatSplineVal264 {
+    pub is_sub: bool,
+    pub constant: f32,
+    pub sub_hdr: u32,
+}
+
+/// Arena-backed spline pool matching MC 26.4.1 Hermite cubic splines.
+pub struct SplineArena264 {
+    pub headers: Vec<FlatSplineHeader264>,
+    pub locations: Vec<f32>,
+    pub derivatives: Vec<f32>,
+    pub values: Vec<FlatSplineVal264>,
+}
+
+pub fn SplineArena264.new() -> SplineArena264 {
+    SplineArena264 { headers: [], locations: [], derivatives: [], values: [] }
+}
+
+pub struct BlendedEntry264 {
+    pub noise: BlendedNoise263,
+    pub fbm: FbmSet263,
+}
+
+@derive(Copy)
+pub enum ShiftKind264 {
+    Shift
+    ShiftA
+    ShiftB
+}
+
+@derive(Copy)
+pub enum DfNode264 {
+    Constant(f32)
+    Unary { op: UnaryOp264, input: u32 }
+    Binary { op: BinaryOp264, left: u32, right: u32 }
+    BinaryConst { op: BinaryOp264, other: u32, c: f32, c_is_left: bool }
+    Clamp { input: u32, lo: f32, hi: f32 }
+    Round { op: RoundOp264, input: u32, multiple: u32 }
+    Pow { base: u32, exponent: u32 }
+    Lerp { alpha: u32, first: u32, second: u32 }
+    Gradient { axis: Axis264, tiling: TilingMode264, from_c: i32, to_c: i32, from_v: f32, to_v: f32 }
+    Slice { axis: Axis264, coord: i32, input: u32 }
+    Noise { noise_idx: u32, xz_scale: f64, y_scale: f64, has_shift_x: bool, shift_x: u32, has_shift_z: bool, shift_z: u32 }
+    Shift { kind: ShiftKind264, noise_idx: u32 }
+    BlendAlpha
+    BlendOffset
+    Beardifier
+    BlendDensity(u32)
+    RangeChoice { input: u32, min_inc: f32, max_exc: f32, in_range: u32, out_range: u32 }
+    IntervalSelect { input: u32, thresh_off: u32, thresh_len: u32, fn_off: u32 }
+    Spline(u32)
+    Cache(u32)
+    Interpolated { input: u32, cell_xz: i32, cell_y: i32 }
+    FindTopSurface { density: u32, upper_bound: u32, lower_bound: i32, cell_height: i32 }
+    OldBlendedNoise(u32)
+    EndIsland(u32)
+    DistanceToPoint { x: i32, y: i32, z: i32, metric: DistMetric264 }
+}
+
+/// Compiled flat MC 26.4.1 density function graph.
+pub struct CompiledDensity264 {
+    pub nodes: Vec<DfNode264>,
+    pub node_y_dep: Vec<bool>,
+    pub root: u32,
+    pub noises: Vec<NoiseStack263>,
+    pub blended: Vec<BlendedEntry264>,
+    pub islands: Vec<EndIslandDensity263>,
+    pub splines: SplineArena264,
+    pub thresholds: Vec<f32>,
+    pub func_indices: Vec<u32>,
+}
+
+/// Single direct-mapped `Interpolated` 8-corner cell cache slot.
+@derive(Copy)
+pub struct InterpCellSlot264 {
+    pub valid: bool,
+    pub node: u32,
+    pub x0: i32,
+    pub y0: i32,
+    pub z0: i32,
+    pub c000: f32,
+    pub c100: f32,
+    pub c010: f32,
+    pub c110: f32,
+    pub c001: f32,
+    pub c101: f32,
+    pub c011: f32,
+    pub c111: f32,
+}
+
+priv fn dc_empty_interp_slot() -> InterpCellSlot264 {
+    InterpCellSlot264 {
+        valid: false,
+        node: 0u32,
+        x0: 0,
+        y0: 0,
+        z0: 0,
+        c000: 0.0f32,
+        c100: 0.0f32,
+        c010: 0.0f32,
+        c110: 0.0f32,
+        c001: 0.0f32,
+        c101: 0.0f32,
+        c011: 0.0f32,
+        c111: 0.0f32,
+    }
+}
+
+/// Reusable zero-allocation evaluation memo for `CompiledDensity264` (per-point CSE
+/// + per-column Y-invariant memo + column-cached `NoiseStackColumn263` + 64-slot `Interpolated` cache).
+pub struct DfEvalCache264 {
+    pub stamp: u32,
+    pub node_stamp: Vec<u32>,
+    pub node_val: Vec<f32>,
+    pub col_stamp: u32,
+    pub col_x: i32,
+    pub col_z: i32,
+    pub col_valid: bool,
+    pub col_node_stamp: Vec<u32>,
+    pub col_node_val: Vec<f32>,
+    pub noise_col_stamp: Vec<u32>,
+    pub noise_cols: Vec<NoiseStackColumn263>,
+    pub blended_cols: Vec<BlendedColumn263>,
+    pub interp_slots: Vec<InterpCellSlot264>,
+}
+
+pub fn DfEvalCache264.new(capacity_nodes: u64) -> DfEvalCache264 {
+    let cap = if capacity_nodes > 0 { capacity_nodes } else { 256 }
+    let ns = Vec.with_capacity<u32>(cap)
+    let nv = Vec.with_capacity<f32>(cap)
+    let cns = Vec.with_capacity<u32>(cap)
+    let cnv = Vec.with_capacity<f32>(cap)
+    for _ in 0..cap {
+        ns.push(0u32)
+        nv.push(0.0f32)
+        cns.push(0u32)
+        cnv.push(0.0f32)
+    }
+    let islots = Vec.with_capacity<InterpCellSlot264>(64)
+    for _ in 0u64..64u64 {
+        islots.push(dc_empty_interp_slot())
+    }
+    let ncs = Vec.with_capacity<u32>(32)
+    let ncols = Vec.with_capacity<NoiseStackColumn263>(32)
+    for _ in 0u64..32u64 {
+        ncs.push(0u32)
+        ncols.push(NoiseStackColumn263.empty())
+    }
+    let bcols = Vec.with_capacity<BlendedColumn263>(2)
+    for _ in 0u64..2u64 {
+        bcols.push(BlendedColumn263.empty())
+    }
+    DfEvalCache264 {
+        stamp: 0u32,
+        node_stamp: ns,
+        node_val: nv,
+        col_stamp: 0u32,
+        col_x: 0,
+        col_z: 0,
+        col_valid: false,
+        col_node_stamp: cns,
+        col_node_val: cnv,
+        noise_col_stamp: ncs,
+        noise_cols: ncols,
+        blended_cols: bcols,
+        interp_slots: islots,
+    }
+}
+
+@overflow(wrap)
+priv fn dc_cache_ensure(mut cache: DfEvalCache264, node_count: u64, noise_count: u64) {
+    if cache.node_stamp.len() < node_count {
+        let cur = cache.node_stamp.len()
+        for _ in cur..node_count {
+            cache.node_stamp.push(0u32)
+            cache.node_val.push(0.0f32)
+            cache.col_node_stamp.push(0u32)
+            cache.col_node_val.push(0.0f32)
+        }
+    }
+    if cache.noise_col_stamp.len() < noise_count {
+        let cur = cache.noise_col_stamp.len()
+        for _ in cur..noise_count {
+            cache.noise_col_stamp.push(0u32)
+            cache.noise_cols.push(NoiseStackColumn263.empty())
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn DfEvalCache264.begin_point(mut cache: DfEvalCache264, node_count: u64, noise_count: u64, bx: i32, bz: i32) {
+    if cache.node_stamp.len() < node_count || cache.noise_col_stamp.len() < noise_count {
+        dc_cache_ensure(mut cache, node_count, noise_count)
+    }
+    cache.stamp = cache.stamp + 1u32
+    if cache.stamp == 0u32 {
+        for ns_slot in mut cache.node_stamp { ns_slot = 0u32 }
+        cache.stamp = 1u32
+    }
+    if !cache.col_valid || cache.col_x != bx || cache.col_z != bz {
+        cache.col_x = bx
+        cache.col_z = bz
+        cache.col_valid = true
+        cache.col_stamp = cache.col_stamp + 1u32
+        if cache.col_stamp == 0u32 {
+            for cns_slot in mut cache.col_node_stamp { cns_slot = 0u32 }
+            for ncs_slot in mut cache.noise_col_stamp { ncs_slot = 0u32 }
+            for bcol in mut cache.blended_cols {
+                bcol.main_stamp = 0u32
+                bcol.min_stamp = 0u32
+                bcol.max_stamp = 0u32
+            }
+            cache.col_stamp = 1u32
+        }
+    }
+}
+
+/// Clears column memo when switching `CompiledDensity264` graphs while keeping heap capacity.
+pub fn DfEvalCache264.reset_graph(mut cache: DfEvalCache264) {
+    cache.col_valid = false
+    for s in mut cache.interp_slots {
+        s.valid = false
+    }
+}
+
+/// Structurally identifies Overworld-shaped `add(min(squeeze(upscale(4,8,4, inner)), right), beardifier)`.
+@derive(Copy)
+pub struct OverworldSplit264 {
+    pub inner_node: u32,
+    pub right_node: u32,
+}
+
+priv fn dc_peel_cache(df: CompiledDensity264, idx_in: u32) -> u32 {
+    let idx = idx_in
+    loop () {
+        match df.nodes[idx.to_u64()] {
+            .Cache(inner) => { idx = inner; continue() },
+            _ => break idx,
+        }
+    }
+}
+
+pub fn CompiledDensity264.match_overworld_split(df: CompiledDensity264) -> Option<OverworldSplit264> {
+    let root = dc_peel_cache(df, df.root)
+    let min_node: u32 = 0u32
+    match df.nodes[root.to_u64()] {
+        .Binary { op, left, right } => {
+            if !(op is .Add) { return .None }
+            let rl = dc_peel_cache(df, left)
+            let rr = dc_peel_cache(df, right)
+            if df.nodes[rr.to_u64()] is .Beardifier {
+                min_node = rl
+            } else if df.nodes[rl.to_u64()] is .Beardifier {
+                min_node = rr
+            } else {
+                return .None
+            }
+        },
+        _ => { return .None },
+    }
+    let squeeze_node: u32 = 0u32
+    let right_node: u32 = 0u32
+    match df.nodes[min_node.to_u64()] {
+        .Binary { op, left, right } => {
+            if !(op is .Min) { return .None }
+            squeeze_node = dc_peel_cache(df, left)
+            right_node = right
+        },
+        _ => { return .None },
+    }
+    let up_node: u32 = 0u32
+    match df.nodes[squeeze_node.to_u64()] {
+        .Unary { op, input } => {
+            if !(op is .Squeeze) { return .None }
+            up_node = dc_peel_cache(df, input)
+        },
+        _ => { return .None },
+    }
+    match df.nodes[up_node.to_u64()] {
+        .Interpolated { input, cell_xz, cell_y } => {
+            if cell_xz == 4 && cell_y == 8 {
+                .Some(OverworldSplit264 { inner_node: input, right_node })
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Structurally identifies `range_choice(upscale(4,8,4, toggle_inner), min_inc, max_exc, const_val, body)`.
+/// Used to skip per-block evaluation of `body` across any 4x8x4 cell where all 8 corners of
+/// `toggle_inner` lie strictly inside `[min_inc, max_exc)`.
+@derive(Copy)
+pub struct RangeUpscaleSkip264 {
+    pub toggle_node: u32,
+    pub toggle_inner: u32,
+    pub min_inc: f32,
+    pub max_exc: f32,
+    pub const_val: f32,
+}
+
+pub fn CompiledDensity264.match_range_upscale_skip(
+    df: CompiledDensity264,
+    root_node: u32,
+) -> Option<RangeUpscaleSkip264> {
+    let r = dc_peel_cache(df, root_node)
+    match df.nodes[r.to_u64()] {
+        .RangeChoice { input, min_inc, max_exc, in_range, .. } => {
+            let inp = dc_peel_cache(df, input)
+            let ir = dc_peel_cache(df, in_range)
+            match df.nodes[inp.to_u64()] {
+                .Interpolated { input: inner, cell_xz, cell_y } => {
+                    if cell_xz != 4 || cell_y != 8 {
+                        return .None
+                    }
+                    match df.nodes[ir.to_u64()] {
+                        .Constant(cv) => .Some(RangeUpscaleSkip264 {
+                            toggle_node: inp,
+                            toggle_inner: inner,
+                            min_inc,
+                            max_exc,
+                            const_val: cv,
+                        }),
+                        _ => .None,
+                    }
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Structurally identifies `cache*(upscale(4,8,4, inner))` at the root of a density graph.
+pub fn CompiledDensity264.match_root_upscale_484(df: CompiledDensity264) -> Option<u32> {
+    let r = dc_peel_cache(df, df.root)
+    match df.nodes[r.to_u64()] {
+        .Interpolated { input, cell_xz, cell_y } => {
+            if cell_xz == 4 && cell_y == 8 { .Some(input) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// Applies the `squeeze` unary op used around Overworld's `upscale(4,8,4)` terrain body.
+@inline(always)
+pub fn squeeze_f32_264(x: f32) -> f32 {
+    let c = clamp_f32_263(x, -1.0f32, 1.0f32)
+    c / 2.0f32 - c * c * c / 24.0f32
+}
+
+@overflow(wrap)
+priv fn dc_eval_spline_node_cached(
+    df: CompiledDensity264,
+    hdr_idx: u32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    beard: f32,
+    use_pt_memo: bool,
+    mut cache: DfEvalCache264,
+) -> f32 {
+    let hdr = df.splines.headers[hdr_idx.to_u64()]
+    let cm = cache.col_valid && bx == cache.col_x && bz == cache.col_z
+    let input = dc_eval_node_cached(df, hdr.coordinate, bx, by, bz, beard, use_pt_memo, cm, mut cache)
+    let off = hdr.offset.to_u64()
+    let len = hdr.len.to_i32()
+    let from: i32 = 0
+    let rem = len
+    while rem > 0 {
+        let half = rem / 2
+        let mid = from + half
+        if input < df.splines.locations[off + mid.to_u64()] {
+            rem = half
+        } else {
+            from = mid + 1
+            rem -= half + 1
+        }
+    }
+    let start = from - 1
+    let last = len - 1
+    if start < 0 {
+        let v0 = df.splines.values[off]
+        let base = if v0.is_sub {
+            dc_eval_spline_node_cached(df, v0.sub_hdr, bx, by, bz, beard, use_pt_memo, mut cache)
+        } else {
+            v0.constant
+        }
+        let d = df.splines.derivatives[off]
+        return if d == 0.0f32 { base } else { base + d * (input - df.splines.locations[off]) }
+    }
+    if start == last {
+        let li = off + last.to_u64()
+        let vl = df.splines.values[li]
+        let base = if vl.is_sub {
+            dc_eval_spline_node_cached(df, vl.sub_hdr, bx, by, bz, beard, use_pt_memo, mut cache)
+        } else {
+            vl.constant
+        }
+        let d = df.splines.derivatives[li]
+        return if d == 0.0f32 { base } else { base + d * (input - df.splines.locations[li]) }
+    }
+    let si = off + start.to_u64()
+    let x1 = df.splines.locations[si]
+    let x2 = df.splines.locations[si + 1]
+    let t = (input - x1) / (x2 - x1)
+    let v1 = df.splines.values[si]
+    let v2 = df.splines.values[si + 1]
+    let y1 = if v1.is_sub {
+        dc_eval_spline_node_cached(df, v1.sub_hdr, bx, by, bz, beard, use_pt_memo, mut cache)
+    } else {
+        v1.constant
+    }
+    let y2 = if v2.is_sub {
+        dc_eval_spline_node_cached(df, v2.sub_hdr, bx, by, bz, beard, use_pt_memo, mut cache)
+    } else {
+        v2.constant
+    }
+    let d1 = df.splines.derivatives[si]
+    let d2 = df.splines.derivatives[si + 1]
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let a = d1 * dx - dy
+    let b = -d2 * dx + dy
+    lerp_f32_263(t, y1, y2) + t * (1.0f32 - t) * lerp_f32_263(t, a, b)
+}
+
+@overflow(wrap)
+priv fn dc_eval_interval_select_cached(
+    df: CompiledDensity264,
+    input: u32,
+    thresh_off: u32,
+    thresh_len: u32,
+    fn_off: u32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    beard: f32,
+    use_pt_memo: bool,
+    mut cache: DfEvalCache264,
+) -> f32 {
+    let cm = cache.col_valid && bx == cache.col_x && bz == cache.col_z
+    let v = dc_eval_node_cached(df, input, bx, by, bz, beard, use_pt_memo, cm, mut cache)
+    let picked = thresh_len
+    for ti in 0u32..thresh_len {
+        if v < df.thresholds[(thresh_off + ti).to_u64()] {
+            picked = ti
+            break
+        }
+    }
+    let fn_node = df.func_indices[(fn_off + picked).to_u64()]
+    dc_eval_node_cached(df, fn_node, bx, by, bz, beard, use_pt_memo, cm, mut cache)
+}
+
+@overflow(wrap)
+priv fn dc_eval_interp_cached(
+    df: CompiledDensity264,
+    idx: u32,
+    input: u32,
+    cell_xz: i32,
+    cell_y: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    beard: f32,
+    use_pt_memo: bool,
+    mut cache: DfEvalCache264,
+) -> f32 {
+    let rx = rem_euclid_i32(bx, cell_xz)
+    let ry = rem_euclid_i32(by, cell_y)
+    let rz = rem_euclid_i32(bz, cell_xz)
+    if rx == 0 && ry == 0 && rz == 0 {
+        let cm0 = cache.col_valid && bx == cache.col_x && bz == cache.col_z
+        return dc_eval_node_cached(df, input, bx, by, bz, beard, use_pt_memo, cm0, mut cache)
+    }
+    let x0 = bx - rx
+    let y0 = by - ry
+    let z0 = bz - rz
+    let sidx = (idx & 63u32).to_u64()
+    let slot = cache.interp_slots[sidx]
+    let c000: f32 = 0.0f32
+    let c100: f32 = 0.0f32
+    let c010: f32 = 0.0f32
+    let c110: f32 = 0.0f32
+    let c001: f32 = 0.0f32
+    let c101: f32 = 0.0f32
+    let c011: f32 = 0.0f32
+    let c111: f32 = 0.0f32
+    if slot.valid && slot.node == idx && slot.x0 == x0 && slot.y0 == y0 && slot.z0 == z0 {
+        c000 = slot.c000
+        c100 = slot.c100
+        c010 = slot.c010
+        c110 = slot.c110
+        c001 = slot.c001
+        c101 = slot.c101
+        c011 = slot.c011
+        c111 = slot.c111
+    } else {
+        let cm0 = cache.col_valid && x0 == cache.col_x && z0 == cache.col_z
+        let cmx = cache.col_valid && (x0 + cell_xz) == cache.col_x && z0 == cache.col_z
+        let cmz = cache.col_valid && x0 == cache.col_x && (z0 + cell_xz) == cache.col_z
+        let cmxz = cache.col_valid && (x0 + cell_xz) == cache.col_x && (z0 + cell_xz) == cache.col_z
+        c000 = dc_eval_node_cached(df, input, x0, y0, z0, beard, false, cm0, mut cache)
+        c100 = dc_eval_node_cached(df, input, x0 + cell_xz, y0, z0, beard, false, cmx, mut cache)
+        c010 = dc_eval_node_cached(df, input, x0, y0 + cell_y, z0, beard, false, cm0, mut cache)
+        c110 = dc_eval_node_cached(df, input, x0 + cell_xz, y0 + cell_y, z0, beard, false, cmx, mut cache)
+        c001 = dc_eval_node_cached(df, input, x0, y0, z0 + cell_xz, beard, false, cmz, mut cache)
+        c101 = dc_eval_node_cached(df, input, x0 + cell_xz, y0, z0 + cell_xz, beard, false, cmxz, mut cache)
+        c011 = dc_eval_node_cached(df, input, x0, y0 + cell_y, z0 + cell_xz, beard, false, cmz, mut cache)
+        c111 = dc_eval_node_cached(df, input, x0 + cell_xz, y0 + cell_y, z0 + cell_xz, beard, false, cmxz, mut cache)
+        cache.interp_slots[sidx] = InterpCellSlot264 {
+            valid: true,
+            node: idx,
+            x0,
+            y0,
+            z0,
+            c000,
+            c100,
+            c010,
+            c110,
+            c001,
+            c101,
+            c011,
+            c111,
+        }
+    }
+    lerp3_f32_263(
+        rx.to_f32() / cell_xz.to_f32(),
+        ry.to_f32() / cell_y.to_f32(),
+        rz.to_f32() / cell_xz.to_f32(),
+        c000, c100, c010, c110, c001, c101, c011, c111,
+    )
+}
+
+@overflow(wrap)
+priv fn dc_eval_find_top_surface_cached(
+    df: CompiledDensity264,
+    density: u32,
+    upper_bound: u32,
+    lower_bound: i32,
+    cell_height: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    beard: f32,
+    use_pt_memo: bool,
+    mut cache: DfEvalCache264,
+) -> f32 {
+    let cm = cache.col_valid && bx == cache.col_x && bz == cache.col_z
+    let upper = dc_eval_node_cached(df, upper_bound, bx, by, bz, beard, use_pt_memo, cm, mut cache)
+    let probe_y = floor_263_f32(upper / cell_height.to_f32()) * cell_height
+    if probe_y <= lower_bound {
+        return lower_bound.to_f32()
+    }
+    let found = lower_bound.to_f32()
+    while probe_y >= lower_bound {
+        if dc_eval_node_cached(df, density, bx, probe_y, bz, beard, false, cm, mut cache) > 0.0f32 {
+            found = probe_y.to_f32()
+            break
+        }
+        if probe_y - lower_bound < cell_height {
+            break
+        }
+        probe_y -= cell_height
+    }
+    found
+}
+
+@overflow(wrap)
+priv fn dc_eval_node_cached(
+    df: CompiledDensity264,
+    idx: u32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    beard: f32,
+    use_pt_memo: bool,
+    col_match: bool,
+    mut cache: DfEvalCache264,
+) -> f32 {
+    let i = idx.to_u64()
+    if use_pt_memo && cache.node_stamp[i] == cache.stamp {
+        return cache.node_val[i]
+    }
+    let use_col = col_match && !df.node_y_dep[i]
+    if use_col && cache.col_node_stamp[i] == cache.col_stamp {
+        return cache.col_node_val[i]
+    }
+    let val: f32 = match df.nodes[i] {
+        .Constant(v) => { return v },
+        .BlendAlpha => { return 1.0f32 },
+        .BlendOffset => { return 0.0f32 },
+        .Beardifier => { return beard },
+        .Gradient { axis, tiling, from_c, to_c, from_v, to_v } => {
+            return eval_gradient_264(axis, tiling, from_c, to_c, from_v, to_v, bx, by, bz)
+        },
+        .DistanceToPoint { x, y, z, metric } => {
+            return eval_dist_metric_264(metric, (x - bx).to_f32(), (y - by).to_f32(), (z - bz).to_f32())
+        },
+        .Unary { op, input } => eval_unary_264(op, dc_eval_node_cached(df, input, bx, by, bz, beard, use_pt_memo, col_match, mut cache)),
+        .Binary { op, left, right } => {
+            let a = dc_eval_node_cached(df, left, bx, by, bz, beard, use_pt_memo, col_match, mut cache)
+            match op {
+                .Mul => if a == 0.0f32 { 0.0f32 } else { a * dc_eval_node_cached(df, right, bx, by, bz, beard, use_pt_memo, col_match, mut cache) },
+                .Div => if a == 0.0f32 { 0.0f32 } else { a / dc_eval_node_cached(df, right, bx, by, bz, beard, use_pt_memo, col_match, mut cache) },
+                _ => eval_binary_vals_264(op, a, dc_eval_node_cached(df, right, bx, by, bz, beard, use_pt_memo, col_match, mut cache)),
+            }
+        },
+        .BinaryConst { op, other, c, c_is_left } => {
+            let v = dc_eval_node_cached(df, other, bx, by, bz, beard, use_pt_memo, col_match, mut cache)
+            let a = if c_is_left { c } else { v }
+            let b = if c_is_left { v } else { c }
+            eval_binary_vals_264(op, a, b)
+        },
+        .Clamp { input, lo, hi } => clamp_f32_263(dc_eval_node_cached(df, input, bx, by, bz, beard, use_pt_memo, col_match, mut cache), lo, hi),
+        .Round { op, input, multiple } => {
+            let iv = dc_eval_node_cached(df, input, bx, by, bz, beard, use_pt_memo, col_match, mut cache)
+            let mv = dc_eval_node_cached(df, multiple, bx, by, bz, beard, use_pt_memo, col_match, mut cache)
+            eval_round_264(op, iv, mv)
+        },
+        .Pow { base, exponent } => {
+            let b = dc_eval_node_cached(df, base, bx, by, bz, beard, use_pt_memo, col_match, mut cache).to_f64()
+            let e = dc_eval_node_cached(df, exponent, bx, by, bz, beard, use_pt_memo, col_match, mut cache).to_f64()
+            std.f64.pow(b, e).to_f32()
+        },
+        .Lerp { alpha, first, second } => {
+            let a = dc_eval_node_cached(df, alpha, bx, by, bz, beard, use_pt_memo, col_match, mut cache)
+            if a == 0.0f32 {
+                dc_eval_node_cached(df, first, bx, by, bz, beard, use_pt_memo, col_match, mut cache)
+            } else if a == 1.0f32 {
+                dc_eval_node_cached(df, second, bx, by, bz, beard, use_pt_memo, col_match, mut cache)
+            } else {
+                let f = dc_eval_node_cached(df, first, bx, by, bz, beard, use_pt_memo, col_match, mut cache)
+                let s = dc_eval_node_cached(df, second, bx, by, bz, beard, use_pt_memo, col_match, mut cache)
+                lerp_f32_263(a, f, s)
+            }
+        },
+        .Slice { axis, coord, input } => {
+            match axis {
+                .X => dc_eval_node_cached(df, input, coord, by, bz, beard, false, cache.col_valid && coord == cache.col_x && bz == cache.col_z, mut cache),
+                .Y => dc_eval_node_cached(df, input, bx, coord, bz, beard, false, col_match, mut cache),
+                .Z => dc_eval_node_cached(df, input, bx, by, coord, beard, false, cache.col_valid && bx == cache.col_x && coord == cache.col_z, mut cache),
+            }
+        },
+        .Noise { noise_idx, xz_scale, y_scale, has_shift_x, shift_x, has_shift_z, shift_z } => {
+            let sx = if has_shift_x { dc_eval_node_cached(df, shift_x, bx, by, bz, beard, use_pt_memo, col_match, mut cache).to_f64() } else { 0.0 }
+            let sz = if has_shift_z { dc_eval_node_cached(df, shift_z, bx, by, bz, beard, use_pt_memo, col_match, mut cache).to_f64() } else { 0.0 }
+            let qx = bx.to_f64() * xz_scale + sx
+            let qz = bz.to_f64() * xz_scale + sz
+            let qy = by.to_f64() * y_scale
+            let ni = noise_idx.to_u64()
+            if col_match && y_scale != 0.0 {
+                let n = df.noises[ni]
+                if cache.noise_col_stamp[ni] == cache.col_stamp
+                    && std.f64.to_bits(cache.noise_cols[ni].x) == std.f64.to_bits(qx)
+                    && std.f64.to_bits(cache.noise_cols[ni].z) == std.f64.to_bits(qz) {
+                    n.get_in_column(cache.noise_cols[ni], qy)
+                } else {
+                    n.column_into(qx, qz, mut cache.noise_cols[ni])
+                    cache.noise_col_stamp[ni] = cache.col_stamp
+                    n.get_in_column(cache.noise_cols[ni], qy)
+                }
+            } else {
+                df.noises[ni].get(qx, qy, qz)
+            }
+        },
+        .Shift { kind, noise_idx } => {
+            let ni = noise_idx.to_u64()
+            let n = df.noises[ni]
+            match kind {
+                .Shift => {
+                    let qx = bx.to_f64() * 0.25
+                    let qy = by.to_f64() * 0.25
+                    let qz = bz.to_f64() * 0.25
+                    let sample = if col_match {
+                        if cache.noise_col_stamp[ni] == cache.col_stamp
+                            && std.f64.to_bits(cache.noise_cols[ni].x) == std.f64.to_bits(qx)
+                            && std.f64.to_bits(cache.noise_cols[ni].z) == std.f64.to_bits(qz) {
+                            n.get_in_column(cache.noise_cols[ni], qy)
+                        } else {
+                            n.column_into(qx, qz, mut cache.noise_cols[ni])
+                            cache.noise_col_stamp[ni] = cache.col_stamp
+                            n.get_in_column(cache.noise_cols[ni], qy)
+                        }
+                    } else {
+                        n.get(qx, qy, qz)
+                    }
+                    4.0f32 * sample
+                },
+                .ShiftA => 4.0f32 * n.get(bx.to_f64() * 0.25, 0.0, bz.to_f64() * 0.25),
+                .ShiftB => 4.0f32 * n.get(bz.to_f64() * 0.25, bx.to_f64() * 0.25, 0.0),
+            }
+        },
+        .BlendDensity(inner) => dc_eval_node_cached(df, inner, bx, by, bz, beard, use_pt_memo, col_match, mut cache),
+        .RangeChoice { input, min_inc, max_exc, in_range, out_range } => {
+            let v = dc_eval_node_cached(df, input, bx, by, bz, beard, use_pt_memo, col_match, mut cache)
+            if v >= min_inc && v < max_exc {
+                dc_eval_node_cached(df, in_range, bx, by, bz, beard, use_pt_memo, col_match, mut cache)
+            } else {
+                dc_eval_node_cached(df, out_range, bx, by, bz, beard, use_pt_memo, col_match, mut cache)
+            }
+        },
+        .IntervalSelect { input, thresh_off, thresh_len, fn_off } => {
+            dc_eval_interval_select_cached(df, input, thresh_off, thresh_len, fn_off, bx, by, bz, beard, use_pt_memo, mut cache)
+        },
+        .Spline(hdr_idx) => dc_eval_spline_node_cached(df, hdr_idx, bx, by, bz, beard, use_pt_memo, mut cache),
+        .Cache(input) => dc_eval_node_cached(df, input, bx, by, bz, beard, use_pt_memo, col_match, mut cache),
+        .Interpolated { input, cell_xz, cell_y } => {
+            dc_eval_interp_cached(df, idx, input, cell_xz, cell_y, bx, by, bz, beard, use_pt_memo, mut cache)
+        },
+        .FindTopSurface { density, upper_bound, lower_bound, cell_height } => {
+            dc_eval_find_top_surface_cached(df, density, upper_bound, lower_bound, cell_height, bx, by, bz, beard, use_pt_memo, mut cache)
+        },
+        .OldBlendedNoise(bi) => {
+            let bu = bi.to_u64()
+            let entry = df.blended[bu]
+            if col_match {
+                while cache.blended_cols.len() <= bu {
+                    cache.blended_cols.push(BlendedColumn263.empty())
+                }
+                entry.noise.compute_in_column(entry.fbm, mut cache.blended_cols[bu], cache.col_stamp, bx, by, bz)
+            } else {
+                entry.noise.compute(entry.fbm, bx, by, bz)
+            }
+        },
+        .EndIsland(ei) => df.islands[ei.to_u64()].sample(bx, bz),
+    }
+    if use_col {
+        cache.col_node_stamp[i] = cache.col_stamp
+        cache.col_node_val[i] = val
+    }
+    if use_pt_memo {
+        cache.node_stamp[i] = cache.stamp
+        cache.node_val[i] = val
+    }
+    val
+}
+
+pub fn CompiledDensity264.compute_cached(
+    df: CompiledDensity264,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    beard: f32,
+    mut cache: DfEvalCache264,
+) -> f32 {
+    cache.begin_point(df.nodes.len(), df.noises.len(), bx, bz)
+    dc_eval_node_cached(df, df.root, bx, by, bz, beard, true, true, mut cache)
+}
+
+pub fn CompiledDensity264.eval_at_node_cached(
+    df: CompiledDensity264,
+    node_idx: u32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    beard: f32,
+    mut cache: DfEvalCache264,
+) -> f32 {
+    cache.begin_point(df.nodes.len(), df.noises.len(), bx, bz)
+    dc_eval_node_cached(df, node_idx, bx, by, bz, beard, true, true, mut cache)
+}
+
+@overflow(wrap)
+priv fn dc_eval_spline_node(
+    df: CompiledDensity264,
+    hdr_idx: u32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    beard: f32,
+) -> f32 {
+    let hdr = df.splines.headers[hdr_idx.to_u64()]
+    let input = dc_eval_node(df, hdr.coordinate, bx, by, bz, beard)
+    let off = hdr.offset.to_u64()
+    let len = hdr.len.to_i32()
+    // Exact `Mth.binarySearch(0, len, i -> input < locs[i]) - 1`
+    let from: i32 = 0
+    let rem = len
+    while rem > 0 {
+        let half = rem / 2
+        let mid = from + half
+        if input < df.splines.locations[off + mid.to_u64()] {
+            rem = half
+        } else {
+            from = mid + 1
+            rem -= half + 1
+        }
+    }
+    let start = from - 1
+    let last = len - 1
+    if start < 0 {
+        let v0 = df.splines.values[off]
+        let base = if v0.is_sub { dc_eval_spline_node(df, v0.sub_hdr, bx, by, bz, beard) } else { v0.constant }
+        let d = df.splines.derivatives[off]
+        return if d == 0.0f32 { base } else { base + d * (input - df.splines.locations[off]) }
+    }
+    if start == last {
+        let li = off + last.to_u64()
+        let vl = df.splines.values[li]
+        let base = if vl.is_sub { dc_eval_spline_node(df, vl.sub_hdr, bx, by, bz, beard) } else { vl.constant }
+        let d = df.splines.derivatives[li]
+        return if d == 0.0f32 { base } else { base + d * (input - df.splines.locations[li]) }
+    }
+    let si = off + start.to_u64()
+    let x1 = df.splines.locations[si]
+    let x2 = df.splines.locations[si + 1]
+    let t = (input - x1) / (x2 - x1)
+    let v1 = df.splines.values[si]
+    let v2 = df.splines.values[si + 1]
+    let y1 = if v1.is_sub { dc_eval_spline_node(df, v1.sub_hdr, bx, by, bz, beard) } else { v1.constant }
+    let y2 = if v2.is_sub { dc_eval_spline_node(df, v2.sub_hdr, bx, by, bz, beard) } else { v2.constant }
+    let d1 = df.splines.derivatives[si]
+    let d2 = df.splines.derivatives[si + 1]
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let a = d1 * dx - dy
+    let b = -d2 * dx + dy
+    lerp_f32_263(t, y1, y2) + t * (1.0f32 - t) * lerp_f32_263(t, a, b)
+}
+
+@overflow(wrap)
+priv fn dc_eval_node(
+    df: CompiledDensity264,
+    idx: u32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    beard: f32,
+) -> f32 {
+    match df.nodes[idx.to_u64()] {
+        .Constant(v) => v,
+        .Unary { op, input } => eval_unary_264(op, dc_eval_node(df, input, bx, by, bz, beard)),
+        .Binary { op, left, right } => {
+            let a = dc_eval_node(df, left, bx, by, bz, beard)
+            match op {
+                .Mul => if a == 0.0f32 { 0.0f32 } else { a * dc_eval_node(df, right, bx, by, bz, beard) },
+                .Div => if a == 0.0f32 { 0.0f32 } else { a / dc_eval_node(df, right, bx, by, bz, beard) },
+                _ => eval_binary_vals_264(op, a, dc_eval_node(df, right, bx, by, bz, beard)),
+            }
+        },
+        .BinaryConst { op, other, c, c_is_left } => {
+            let v = dc_eval_node(df, other, bx, by, bz, beard)
+            let a = if c_is_left { c } else { v }
+            let b = if c_is_left { v } else { c }
+            eval_binary_vals_264(op, a, b)
+        },
+        .Clamp { input, lo, hi } => clamp_f32_263(dc_eval_node(df, input, bx, by, bz, beard), lo, hi),
+        .Round { op, input, multiple } => {
+            let iv = dc_eval_node(df, input, bx, by, bz, beard)
+            let mv = dc_eval_node(df, multiple, bx, by, bz, beard)
+            eval_round_264(op, iv, mv)
+        },
+        .Pow { base, exponent } => {
+            let b = dc_eval_node(df, base, bx, by, bz, beard).to_f64()
+            let e = dc_eval_node(df, exponent, bx, by, bz, beard).to_f64()
+            std.f64.pow(b, e).to_f32()
+        },
+        .Lerp { alpha, first, second } => {
+            let a = dc_eval_node(df, alpha, bx, by, bz, beard)
+            if a == 0.0f32 {
+                dc_eval_node(df, first, bx, by, bz, beard)
+            } else if a == 1.0f32 {
+                dc_eval_node(df, second, bx, by, bz, beard)
+            } else {
+                let f = dc_eval_node(df, first, bx, by, bz, beard)
+                let s = dc_eval_node(df, second, bx, by, bz, beard)
+                lerp_f32_263(a, f, s)
+            }
+        },
+        .Gradient { axis, tiling, from_c, to_c, from_v, to_v } => {
+            eval_gradient_264(axis, tiling, from_c, to_c, from_v, to_v, bx, by, bz)
+        },
+        .Slice { axis, coord, input } => {
+            match axis {
+                .X => dc_eval_node(df, input, coord, by, bz, beard),
+                .Y => dc_eval_node(df, input, bx, coord, bz, beard),
+                .Z => dc_eval_node(df, input, bx, by, coord, beard),
+            }
+        },
+        .Noise { noise_idx, xz_scale, y_scale, has_shift_x, shift_x, has_shift_z, shift_z } => {
+            let sx = if has_shift_x { dc_eval_node(df, shift_x, bx, by, bz, beard).to_f64() } else { 0.0 }
+            let sz = if has_shift_z { dc_eval_node(df, shift_z, bx, by, bz, beard).to_f64() } else { 0.0 }
+            df.noises[noise_idx.to_u64()].get(bx.to_f64() * xz_scale + sx, by.to_f64() * y_scale, bz.to_f64() * xz_scale + sz)
+        },
+        .Shift { kind, noise_idx } => {
+            let n = df.noises[noise_idx.to_u64()]
+            match kind {
+                .Shift => 4.0f32 * n.get(bx.to_f64() * 0.25, by.to_f64() * 0.25, bz.to_f64() * 0.25),
+                .ShiftA => 4.0f32 * n.get(bx.to_f64() * 0.25, 0.0, bz.to_f64() * 0.25),
+                .ShiftB => 4.0f32 * n.get(bz.to_f64() * 0.25, bx.to_f64() * 0.25, 0.0),
+            }
+        },
+        .BlendAlpha => 1.0f32,
+        .BlendOffset => 0.0f32,
+        .Beardifier => beard,
+        .BlendDensity(inner) => dc_eval_node(df, inner, bx, by, bz, beard),
+        .RangeChoice { input, min_inc, max_exc, in_range, out_range } => {
+            let v = dc_eval_node(df, input, bx, by, bz, beard)
+            if v >= min_inc && v < max_exc {
+                dc_eval_node(df, in_range, bx, by, bz, beard)
+            } else {
+                dc_eval_node(df, out_range, bx, by, bz, beard)
+            }
+        },
+        .IntervalSelect { input, thresh_off, thresh_len, fn_off } => {
+            let v = dc_eval_node(df, input, bx, by, bz, beard)
+            let picked = thresh_len
+            for i in 0u32..thresh_len {
+                if v < df.thresholds[(thresh_off + i).to_u64()] {
+                    picked = i
+                    break
+                }
+            }
+            let fn_node = df.func_indices[(fn_off + picked).to_u64()]
+            dc_eval_node(df, fn_node, bx, by, bz, beard)
+        },
+        .Spline(hdr_idx) => dc_eval_spline_node(df, hdr_idx, bx, by, bz, beard),
+        .Cache(input) => dc_eval_node(df, input, bx, by, bz, beard),
+        .Interpolated { input, cell_xz, cell_y } => {
+            let rx = rem_euclid_i32(bx, cell_xz)
+            let ry = rem_euclid_i32(by, cell_y)
+            let rz = rem_euclid_i32(bz, cell_xz)
+            if rx == 0 && ry == 0 && rz == 0 {
+                return dc_eval_node(df, input, bx, by, bz, beard)
+            }
+            let x0 = bx - rx
+            let y0 = by - ry
+            let z0 = bz - rz
+            let v000 = dc_eval_node(df, input, x0, y0, z0, beard)
+            let v100 = dc_eval_node(df, input, x0 + cell_xz, y0, z0, beard)
+            let v010 = dc_eval_node(df, input, x0, y0 + cell_y, z0, beard)
+            let v110 = dc_eval_node(df, input, x0 + cell_xz, y0 + cell_y, z0, beard)
+            let v001 = dc_eval_node(df, input, x0, y0, z0 + cell_xz, beard)
+            let v101 = dc_eval_node(df, input, x0 + cell_xz, y0, z0 + cell_xz, beard)
+            let v011 = dc_eval_node(df, input, x0, y0 + cell_y, z0 + cell_xz, beard)
+            let v111 = dc_eval_node(df, input, x0 + cell_xz, y0 + cell_y, z0 + cell_xz, beard)
+            lerp3_f32_263(
+                rx.to_f32() / cell_xz.to_f32(),
+                ry.to_f32() / cell_y.to_f32(),
+                rz.to_f32() / cell_xz.to_f32(),
+                v000, v100, v010, v110, v001, v101, v011, v111,
+            )
+        },
+        .FindTopSurface { density, upper_bound, lower_bound, cell_height } => {
+            let upper = dc_eval_node(df, upper_bound, bx, by, bz, beard)
+            let probe_y = floor_263_f32(upper / cell_height.to_f32()) * cell_height
+            if probe_y <= lower_bound {
+                return lower_bound.to_f32()
+            }
+            while probe_y >= lower_bound {
+                if dc_eval_node(df, density, bx, probe_y, bz, beard) > 0.0f32 {
+                    return probe_y.to_f32()
+                }
+                probe_y -= cell_height
+            }
+            lower_bound.to_f32()
+        },
+        .OldBlendedNoise(i) => {
+            let entry = df.blended[i.to_u64()]
+            entry.noise.compute(entry.fbm, bx, by, bz)
+        },
+        .EndIsland(i) => df.islands[i.to_u64()].sample(bx, bz),
+        .DistanceToPoint { x, y, z, metric } => {
+            eval_dist_metric_264(metric, (x - bx).to_f32(), (y - by).to_f32(), (z - bz).to_f32())
+        },
+    }
+}
+
+pub fn CompiledDensity264.compute(df: CompiledDensity264, bx: i32, by: i32, bz: i32) -> f32 {
+    dc_eval_node(df, df.root, bx, by, bz, 0.0f32)
+}
+
+pub fn CompiledDensity264.compute_with_beard(
+    df: CompiledDensity264,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    beard: f32,
+) -> f32 {
+    dc_eval_node(df, df.root, bx, by, bz, beard)
+}
+
+/// Evaluates `df` at `node_idx` (used when sharing one graph across multiple outputs).
+pub fn CompiledDensity264.eval_at_node(
+    df: CompiledDensity264,
+    node_idx: u32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    beard: f32,
+) -> f32 {
+    dc_eval_node(df, node_idx, bx, by, bz, beard)
+}
+
+// ---------------------------------------------------------------------------
+// Compiler
+// ---------------------------------------------------------------------------
+
+struct DfCompilerState {
+    seed: i64,
+    use_legacy: bool,
+    positional: xb_rng.PositionalRandomFactory,
+    nodes: Vec<DfNode264>,
+    noises: Vec<NoiseStack263>,
+    noise_by_id: Map<str, u32>,
+    blended: Vec<BlendedEntry264>,
+    islands: Vec<EndIslandDensity263>,
+    splines: SplineArena264,
+    thresholds: Vec<f32>,
+    func_indices: Vec<u32>,
+    named: Map<str, u32>,
+}
+
+priv fn dc_push_node(mut st: DfCompilerState, node: DfNode264) -> u32 {
+    let idx = st.nodes.len().to_u32()
+    st.nodes.push(node)
+    idx
+}
+
+priv fn dc_const_val(st: DfCompilerState, idx: u32) -> Option<f32> {
+    match st.nodes[idx.to_u64()] {
+        .Constant(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn dc_instantiate_noise(
+    pack: NoisePack264,
+    mut st: DfCompilerState,
+    raw_id: str,
+) -> u32 fails { WorldgenDataError } {
+    let id = canon_id_264(raw_id)
+    if st.noise_by_id.lookup(id) is .Some(existing) {
+        return existing
+    }
+    let .Some(params_view) = st_lookup_noise(pack, id) else {
+        fail WorldgenDataError.Parse("unknown noise $id")
+    }
+    let normal = NormalNoise263.new(params_view)
+    let stack = if id == "minecraft:nether/temperature" {
+        let r = xb_rng.RandomSource.legacy(st.seed)
+        normal.create_for_legacy_nether_biome(mut r)
+    } else if id == "minecraft:nether/vegetation" {
+        let r = xb_rng.RandomSource.legacy(st.seed + 1)
+        normal.create_for_legacy_nether_biome(mut r)
+    } else {
+        let r = st.positional.from_hash_of(id)
+        normal.create(mut r)
+    }
+    let idx = st.noises.len().to_u32()
+    st.noises.push(move stack)
+    st.noise_by_id.insert(id, idx)
+    idx
+}
+
+priv fn st_lookup_noise(pack: NoisePack264, id: str) -> Option<NoiseParameters263> {
+    match pack.noises.get_view(id) {
+        .Some(pv) => .Some(NoiseParameters263.clone_params(pv)),
+        .None => .None,
+    }
+}
+
+priv fn dc_is_zero_cursor(c: std.json.Cursor) -> bool fails { WorldgenDataError } {
+    match cursor_kind(c)? {
+        .Number => {
+            let v = try { c.as_f64()? } catch {
+                std.json.Bad { .. } => { return false },
+            }
+            v == 0.0
+        },
+        .Str => {
+            let s = try { c.as_str()? } catch {
+                std.json.Bad { .. } => { return false },
+            }
+            strip_ns_264(s) == "zero"
+        },
+        _ => false,
+    }
+}
+
+priv fn dc_parse_axis(name: str) -> Axis264 fails { WorldgenDataError } {
+    if name == "x" {
+        Axis264.X
+    } else if name == "y" {
+        Axis264.Y
+    } else if name == "z" {
+        Axis264.Z
+    } else {
+        fail WorldgenDataError.Parse("unknown axis $name")
+    }
+}
+
+priv fn dc_parse_tiling(c: std.json.Cursor) -> TilingMode264 fails { WorldgenDataError } {
+    match cursor_opt_field(c, "tiling")? {
+        .None => TilingMode264.ClampToEdge,
+        .Some(tc) => {
+            let s = try { tc.as_str()? } catch {
+                std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad tiling") },
+            }
+            if s == "clamp_to_edge" {
+                TilingMode264.ClampToEdge
+            } else if s == "repeat" {
+                TilingMode264.Repeat
+            } else if s == "mirrored_repeat" {
+                TilingMode264.MirroredRepeat
+            } else {
+                fail WorldgenDataError.Parse("unknown tiling mode $s")
+            }
+        },
+    }
+}
+
+priv fn dc_parse_metric(name: str) -> DistMetric264 fails { WorldgenDataError } {
+    if name == "euclidean" {
+        DistMetric264.Euclidean
+    } else if name == "euclidean_squared" {
+        DistMetric264.EuclideanSquared
+    } else if name == "manhattan" {
+        DistMetric264.Manhattan
+    } else if name == "chebyshev" {
+        DistMetric264.Chebyshev
+    } else {
+        fail WorldgenDataError.Parse("unknown distance metric $name")
+    }
+}
+
+priv fn dc_compile_spline(
+    pack: NoisePack264,
+    mut st: DfCompilerState,
+    c: std.json.Cursor,
+) -> u32 fails { WorldgenDataError } {
+    let coord_c = cursor_req_field(c, "coordinate")?
+    let coord_node = dc_compile_cursor(pack, mut st, coord_c)?
+    let pts_c = cursor_req_field(c, "points")?
+    let locs: Vec<f32> = []
+    let ders: Vec<f32> = []
+    let val_jsons: Vec<str> = []
+    let cur = pts_c
+    loop () {
+        let elem = try { cur.next_elem()? } catch {
+            std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad spline points array") },
+        }
+        match elem {
+            .None => break,
+            .Some(ec) => {
+                locs.push(cursor_req_f32(ec, "location")?)
+                ders.push(cursor_req_f32(ec, "derivative")?)
+                let vfield = cursor_req_field(ec, "value")?
+                let vraw = try { vfield.raw()? } catch {
+                    std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad spline value raw") },
+                }
+                val_jsons.push(bytes_to_str_lossy(vraw)?)
+                continue()
+            },
+        }
+    }
+    let hdr_idx = st.splines.headers.len().to_u32()
+    let off = st.splines.locations.len().to_u32()
+    let len = locs.len().to_u32()
+    st.splines.headers.push(FlatSplineHeader264 { coordinate: coord_node, offset: off, len })
+    for i in 0..locs.len() {
+        st.splines.locations.push(locs[i])
+        st.splines.derivatives.push(ders[i])
+        st.splines.values.push(FlatSplineVal264 { is_sub: false, constant: 0.0f32, sub_hdr: 0u32 })
+    }
+    for i in 0..val_jsons.len() {
+        let vtext = val_jsons[i].clone()
+        let vbytes: [u8] = vtext
+        let vc = std.json.Cursor.new(vbytes)
+        if (cursor_kind(vc)? is .Object) && cursor_opt_field(vc, "coordinate")?.is_some() {
+            let sub = dc_compile_spline(pack, mut st, vc)?
+            st.splines.values[off.to_u64() + i] = FlatSplineVal264 { is_sub: true, constant: 0.0f32, sub_hdr: sub }
+        } else {
+            let cv = try { vc.as_f64()? } catch {
+                std.json.Bad { .. } => { fail WorldgenDataError.Parse("expected spline value number or object") },
+            }
+            st.splines.values[off.to_u64() + i] = FlatSplineVal264 { is_sub: false, constant: cv.to_f32(), sub_hdr: 0u32 }
+        }
+    }
+    hdr_idx
+}
+
+priv fn dc_compile_named(
+    pack: NoisePack264,
+    mut st: DfCompilerState,
+    raw_name: str,
+) -> u32 fails { WorldgenDataError } {
+    let name = canon_id_264(raw_name)
+    if st.named.lookup(name) is .Some(existing) {
+        return existing
+    }
+    let .Some(json_view) = pack.densities.get_view(name) else {
+        fail WorldgenDataError.Parse("unknown density function $name")
+    }
+    let json_text = json_view.clone()
+    let raw: [u8] = json_text
+    let c = std.json.Cursor.new(raw)
+    let idx = dc_compile_cursor(pack, mut st, c)?
+    st.named.insert(name, idx)
+    idx
+}
+
+priv fn dc_compile_unary(
+    pack: NoisePack264,
+    mut st: DfCompilerState,
+    op: UnaryOp264,
+    c: std.json.Cursor,
+) -> u32 fails { WorldgenDataError } {
+    let ic = match cursor_opt_field(c, "input")? {
+        .Some(x) => x,
+        .None => cursor_req_field(c, "argument")?,
+    }
+    let input = dc_compile_cursor(pack, mut st, ic)?
+    if dc_const_val(st, input) is .Some(cv) {
+        return dc_push_node(mut st, DfNode264.Constant(eval_unary_264(op, cv)))
+    }
+    dc_push_node(mut st, DfNode264.Unary { op, input })
+}
+
+priv fn dc_compile_binary(
+    pack: NoisePack264,
+    mut st: DfCompilerState,
+    op: BinaryOp264,
+    c: std.json.Cursor,
+) -> u32 fails { WorldgenDataError } {
+    let lc = match cursor_opt_field(c, "left")? {
+        .Some(x) => x,
+        .None => cursor_req_field(c, "argument1")?,
+    }
+    let rc = match cursor_opt_field(c, "right")? {
+        .Some(x) => x,
+        .None => cursor_req_field(c, "argument2")?,
+    }
+    let l_is_num = cursor_kind(lc)? is .Number
+    let r_is_num = cursor_kind(rc)? is .Number
+    if l_is_num {
+        let lv = try { lc.as_f64()? } catch {
+            std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad left number") },
+        }
+        let lcf = lv.to_f32()
+        let other = dc_compile_cursor(pack, mut st, rc)?
+        if dc_const_val(st, other) is .Some(rv) {
+            return dc_push_node(mut st, DfNode264.Constant(eval_binary_vals_264(op, lcf, rv)))
+        }
+        return dc_push_node(mut st, DfNode264.BinaryConst { op, other, c: lcf, c_is_left: true })
+    }
+    if r_is_num {
+        let rv = try { rc.as_f64()? } catch {
+            std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad right number") },
+        }
+        let rcf = rv.to_f32()
+        let other = dc_compile_cursor(pack, mut st, lc)?
+        // Match Rust BinaryFunction constant-divisor -> reciprocal multiply fold!
+        if (op is .Div) && std.f32.is_finite(1.0f32 / rcf) {
+            let recip = 1.0f32 / rcf
+            if dc_const_val(st, other) is .Some(lv) {
+                return dc_push_node(mut st, DfNode264.Constant(eval_binary_vals_264(BinaryOp264.Mul, lv, recip)))
+            }
+            return dc_push_node(mut st, DfNode264.BinaryConst { op: BinaryOp264.Mul, other, c: recip, c_is_left: false })
+        }
+        if dc_const_val(st, other) is .Some(lv) {
+            return dc_push_node(mut st, DfNode264.Constant(eval_binary_vals_264(op, lv, rcf)))
+        }
+        return dc_push_node(mut st, DfNode264.BinaryConst { op, other, c: rcf, c_is_left: false })
+    }
+    let a = dc_compile_cursor(pack, mut st, lc)?
+    let b = dc_compile_cursor(pack, mut st, rc)?
+    let oa = dc_const_val(st, a)
+    let ob = dc_const_val(st, b)
+    match oa {
+        .Some(av) => match ob {
+            .Some(bv) => dc_push_node(mut st, DfNode264.Constant(eval_binary_vals_264(op, av, bv))),
+            .None => match op {
+                .Add => dc_push_node(mut st, DfNode264.BinaryConst { op, other: b, c: av, c_is_left: true }),
+                .Sub => dc_push_node(mut st, DfNode264.BinaryConst { op, other: b, c: av, c_is_left: true }),
+                .Mul => dc_push_node(mut st, DfNode264.BinaryConst { op, other: b, c: av, c_is_left: true }),
+                .Div => dc_push_node(mut st, DfNode264.BinaryConst { op, other: b, c: av, c_is_left: true }),
+                _ => dc_push_node(mut st, DfNode264.Binary { op, left: a, right: b }),
+            },
+        },
+        .None => match ob {
+            .Some(bv) => match op {
+                .Add => dc_push_node(mut st, DfNode264.BinaryConst { op, other: a, c: bv, c_is_left: false }),
+                .Sub => dc_push_node(mut st, DfNode264.BinaryConst { op, other: a, c: bv, c_is_left: false }),
+                .Mul => dc_push_node(mut st, DfNode264.BinaryConst { op, other: a, c: bv, c_is_left: false }),
+                .Div => dc_push_node(mut st, DfNode264.BinaryConst { op, other: a, c: bv, c_is_left: false }),
+                _ => dc_push_node(mut st, DfNode264.Binary { op, left: a, right: b }),
+            },
+            .None => dc_push_node(mut st, DfNode264.Binary { op, left: a, right: b }),
+        },
+    }
+}
+
+priv fn dc_compile_cursor(
+    pack: NoisePack264,
+    mut st: DfCompilerState,
+    c: std.json.Cursor,
+) -> u32 fails { WorldgenDataError } {
+    match cursor_kind(c)? {
+        .Number => {
+            let v = try { c.as_f64()? } catch {
+                std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad constant number") },
+            }
+            return dc_push_node(mut st, DfNode264.Constant(v.to_f32()))
+        },
+        .Str => {
+            let s = try { c.as_str()? } catch {
+                std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad df string ref") },
+            }
+            return dc_compile_named(pack, mut st, s)?
+        },
+        .Object => {},
+        _ => { fail WorldgenDataError.Parse("expected density number, string, or object") },
+    }
+    let ty_full = cursor_req_str(c, "type")?
+    let ty = strip_ns_264(ty_full)
+    if ty == "constant" {
+        let v = cursor_req_f32(c, "value")?
+        dc_push_node(mut st, DfNode264.Constant(v))
+    } else if ty == "abs" {
+        dc_compile_unary(pack, mut st, UnaryOp264.Abs, c)?
+    } else if ty == "square" {
+        dc_compile_unary(pack, mut st, UnaryOp264.Square, c)?
+    } else if ty == "cube" {
+        dc_compile_unary(pack, mut st, UnaryOp264.Cube, c)?
+    } else if ty == "sqrt" {
+        dc_compile_unary(pack, mut st, UnaryOp264.Sqrt, c)?
+    } else if ty == "half_negative" {
+        dc_compile_unary(pack, mut st, UnaryOp264.HalfNegative, c)?
+    } else if ty == "quarter_negative" {
+        dc_compile_unary(pack, mut st, UnaryOp264.QuarterNegative, c)?
+    } else if ty == "reciprocal" {
+        dc_compile_unary(pack, mut st, UnaryOp264.Reciprocal, c)?
+    } else if ty == "invert" {
+        dc_compile_unary(pack, mut st, UnaryOp264.Reciprocal, c)?
+    } else if ty == "negate" {
+        dc_compile_unary(pack, mut st, UnaryOp264.Negate, c)?
+    } else if ty == "squeeze" {
+        dc_compile_unary(pack, mut st, UnaryOp264.Squeeze, c)?
+    } else if ty == "log" {
+        dc_compile_unary(pack, mut st, UnaryOp264.Log, c)?
+    } else if ty == "sign" {
+        dc_compile_unary(pack, mut st, UnaryOp264.Sign, c)?
+    } else if ty == "add" {
+        dc_compile_binary(pack, mut st, BinaryOp264.Add, c)?
+    } else if ty == "sub" {
+        dc_compile_binary(pack, mut st, BinaryOp264.Sub, c)?
+    } else if ty == "mul" {
+        dc_compile_binary(pack, mut st, BinaryOp264.Mul, c)?
+    } else if ty == "div" {
+        dc_compile_binary(pack, mut st, BinaryOp264.Div, c)?
+    } else if ty == "min" {
+        dc_compile_binary(pack, mut st, BinaryOp264.Min, c)?
+    } else if ty == "max" {
+        dc_compile_binary(pack, mut st, BinaryOp264.Max, c)?
+    } else if ty == "clamp" {
+        let input = dc_compile_cursor(pack, mut st, cursor_req_field(c, "input")?)?
+        let lo = cursor_req_f32(c, "min")?
+        let hi = cursor_req_f32(c, "max")?
+        if dc_const_val(st, input) is .Some(cv) {
+            return dc_push_node(mut st, DfNode264.Constant(clamp_f32_263(cv, lo, hi)))
+        }
+        dc_push_node(mut st, DfNode264.Clamp { input, lo, hi })
+    } else if ty == "floor" {
+        let input = dc_compile_cursor(pack, mut st, cursor_req_field(c, "input")?)?
+        let mult = dc_compile_cursor(pack, mut st, cursor_req_field(c, "multiple")?)?
+        dc_push_node(mut st, DfNode264.Round { op: RoundOp264.Floor, input, multiple: mult })
+    } else if ty == "round" {
+        let input = dc_compile_cursor(pack, mut st, cursor_req_field(c, "input")?)?
+        let mult = dc_compile_cursor(pack, mut st, cursor_req_field(c, "multiple")?)?
+        dc_push_node(mut st, DfNode264.Round { op: RoundOp264.Round, input, multiple: mult })
+    } else if ty == "ceil" {
+        let input = dc_compile_cursor(pack, mut st, cursor_req_field(c, "input")?)?
+        let mult = dc_compile_cursor(pack, mut st, cursor_req_field(c, "multiple")?)?
+        dc_push_node(mut st, DfNode264.Round { op: RoundOp264.Ceil, input, multiple: mult })
+    } else if ty == "truncate" {
+        let input = dc_compile_cursor(pack, mut st, cursor_req_field(c, "input")?)?
+        let mult = dc_compile_cursor(pack, mut st, cursor_req_field(c, "multiple")?)?
+        dc_push_node(mut st, DfNode264.Round { op: RoundOp264.Truncate, input, multiple: mult })
+    } else if ty == "pow" {
+        let base = dc_compile_cursor(pack, mut st, cursor_req_field(c, "base")?)?
+        let exponent = dc_compile_cursor(pack, mut st, cursor_req_field(c, "exponent")?)?
+        dc_push_node(mut st, DfNode264.Pow { base, exponent })
+    } else if ty == "lerp" {
+        let alpha = dc_compile_cursor(pack, mut st, cursor_req_field(c, "alpha")?)?
+        let first = dc_compile_cursor(pack, mut st, cursor_req_field(c, "first")?)?
+        let second = dc_compile_cursor(pack, mut st, cursor_req_field(c, "second")?)?
+        if dc_const_val(st, alpha) is .Some(a) {
+            if a == 0.0f32 { return first }
+            if a == 1.0f32 { return second }
+            let of = dc_const_val(st, first)
+            let os = dc_const_val(st, second)
+            if of is .Some(fv) {
+                if os is .Some(sv) {
+                    return dc_push_node(mut st, DfNode264.Constant(lerp_f32_263(a, fv, sv)))
+                }
+            }
+        }
+        dc_push_node(mut st, DfNode264.Lerp { alpha, first, second })
+    } else if ty == "gradient" {
+        let axis = dc_parse_axis(cursor_req_str(c, "axis")?)?
+        let tiling = dc_parse_tiling(c)?
+        let from_c = cursor_req_i32(c, "from_coordinate")?
+        let to_c = cursor_req_i32(c, "to_coordinate")?
+        let from_v = cursor_req_f32(c, "from_value")?
+        let to_v = cursor_req_f32(c, "to_value")?
+        dc_push_node(mut st, DfNode264.Gradient { axis, tiling, from_c, to_c, from_v, to_v })
+    } else if ty == "y_clamped_gradient" {
+        let from_c = cursor_req_i32(c, "from_y")?
+        let to_c = cursor_req_i32(c, "to_y")?
+        let from_v = cursor_req_f32(c, "from_value")?
+        let to_v = cursor_req_f32(c, "to_value")?
+        dc_push_node(mut st, DfNode264.Gradient { axis: Axis264.Y, tiling: TilingMode264.ClampToEdge, from_c, to_c, from_v, to_v })
+    } else if ty == "slice" {
+        let axis = dc_parse_axis(cursor_req_str(c, "axis")?)?
+        let coord = cursor_req_i32(c, "coordinate")?
+        let input = dc_compile_cursor(pack, mut st, cursor_req_field(c, "input")?)?
+        dc_push_node(mut st, DfNode264.Slice { axis, coord, input })
+    } else if ty == "cache" || ty == "flat_cache" || ty == "cache_2d" || ty == "cache_once" || ty == "cache_all_in_cell" {
+        let ic = match cursor_opt_field(c, "input")? {
+            .Some(x) => x,
+            .None => cursor_req_field(c, "argument")?,
+        }
+        // Elide pass-through cache wrappers: DfEvalCache264 already memoizes per-point and Y-invariant nodes.
+        dc_compile_cursor(pack, mut st, ic)?
+    } else if ty == "interpolated" {
+        let ic = match cursor_opt_field(c, "input")? {
+            .Some(x) => x,
+            .None => cursor_req_field(c, "argument")?,
+        }
+        let input = dc_compile_cursor(pack, mut st, ic)?
+        let cx = try { c.i64_or("cell_size_xz", 4)? } catch { std.json.Bad { .. } => 4 }.to_i32()
+        let cy = try { c.i64_or("cell_size_y", 8)? } catch { std.json.Bad { .. } => 8 }.to_i32()
+        dc_push_node(mut st, DfNode264.Interpolated { input, cell_xz: cx, cell_y: cy })
+    } else if ty == "upscale" {
+        let input = dc_compile_cursor(pack, mut st, cursor_req_field(c, "input")?)?
+        let cx = cursor_req_i32(cursor_req_field(c, "x")?, "cell_size")?
+        let cy = cursor_req_i32(cursor_req_field(c, "y")?, "cell_size")?
+        dc_push_node(mut st, DfNode264.Interpolated { input, cell_xz: cx, cell_y: cy })
+    } else if ty == "blend_alpha" {
+        dc_push_node(mut st, DfNode264.BlendAlpha)
+    } else if ty == "blend_offset" {
+        dc_push_node(mut st, DfNode264.BlendOffset)
+    } else if ty == "blend_density" {
+        let ic = match cursor_opt_field(c, "input")? {
+            .Some(x) => x,
+            .None => cursor_req_field(c, "argument")?,
+        }
+        let input = dc_compile_cursor(pack, mut st, ic)?
+        dc_push_node(mut st, DfNode264.BlendDensity(input))
+    } else if ty == "beardifier" {
+        dc_push_node(mut st, DfNode264.Beardifier)
+    } else if ty == "noise" || ty == "shifted_noise" {
+        let noise_id = cursor_req_str(c, "noise")?
+        let noise_idx = dc_instantiate_noise(pack, mut st, noise_id)?
+        let xz_scale = cursor_req_f64(c, "xz_scale")?
+        let y_scale = cursor_req_f64(c, "y_scale")?
+        let has_sx = false
+        let sx_node: u32 = 0u32
+        if cursor_opt_field(c, "shift_x")? is .Some(sxc) {
+            if !dc_is_zero_cursor(sxc)? {
+                let s = dc_compile_cursor(pack, mut st, sxc)?
+                match dc_const_val(st, s) {
+                    .Some(cv) if cv == 0.0f32 => {},
+                    _ => { has_sx = true; sx_node = s },
+                }
+            }
+        }
+        let has_sz = false
+        let sz_node: u32 = 0u32
+        if cursor_opt_field(c, "shift_z")? is .Some(szc) {
+            if !dc_is_zero_cursor(szc)? {
+                let s = dc_compile_cursor(pack, mut st, szc)?
+                match dc_const_val(st, s) {
+                    .Some(cv) if cv == 0.0f32 => {},
+                    _ => { has_sz = true; sz_node = s },
+                }
+            }
+        }
+        dc_push_node(mut st, DfNode264.Noise {
+            noise_idx,
+            xz_scale,
+            y_scale,
+            has_shift_x: has_sx,
+            shift_x: sx_node,
+            has_shift_z: has_sz,
+            shift_z: sz_node,
+        })
+    } else if ty == "shift" {
+        let noise_idx = dc_instantiate_noise(pack, mut st, cursor_req_str(c, "argument")?)?
+        dc_push_node(mut st, DfNode264.Shift { kind: ShiftKind264.Shift, noise_idx })
+    } else if ty == "shift_a" {
+        let noise_id = match cursor_opt_field(c, "noise")? {
+            .Some(nc) => try { nc.as_str()? } catch { std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad shift_a noise") } },
+            .None => cursor_req_str(c, "argument")?,
+        }
+        let noise_idx = dc_instantiate_noise(pack, mut st, noise_id)?
+        dc_push_node(mut st, DfNode264.Shift { kind: ShiftKind264.ShiftA, noise_idx })
+    } else if ty == "shift_b" {
+        let noise_id = match cursor_opt_field(c, "noise")? {
+            .Some(nc) => try { nc.as_str()? } catch { std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad shift_b noise") } },
+            .None => cursor_req_str(c, "argument")?,
+        }
+        let noise_idx = dc_instantiate_noise(pack, mut st, noise_id)?
+        dc_push_node(mut st, DfNode264.Shift { kind: ShiftKind264.ShiftB, noise_idx })
+    } else if ty == "interval_select" {
+        let input = dc_compile_cursor(pack, mut st, cursor_req_field(c, "input")?)?
+        let t_off = st.thresholds.len().to_u32()
+        let tc = cursor_req_field(c, "thresholds")?
+        let t_cur = tc
+        loop () {
+            let elem = try { t_cur.next_elem()? } catch {
+                std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad interval_select thresholds") },
+            }
+            match elem {
+                .None => break,
+                .Some(ec) => {
+                    let v = try { ec.as_f64()? } catch {
+                        std.json.Bad { .. } => { fail WorldgenDataError.Parse("expected number in thresholds") },
+                    }
+                    st.thresholds.push(v.to_f32())
+                    continue()
+                },
+            }
+        }
+        let t_len = st.thresholds.len().to_u32() - t_off
+        let compiled_fns: Vec<u32> = []
+        let fc = cursor_req_field(c, "functions")?
+        let f_cur = fc
+        loop () {
+            let elem = try { f_cur.next_elem()? } catch {
+                std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad interval_select functions") },
+            }
+            match elem {
+                .None => break,
+                .Some(ec) => {
+                    compiled_fns.push(dc_compile_cursor(pack, mut st, ec)?)
+                    continue()
+                },
+            }
+        }
+        let f_off = st.func_indices.len().to_u32()
+        for i in 0..compiled_fns.len() {
+            st.func_indices.push(compiled_fns[i])
+        }
+        dc_push_node(mut st, DfNode264.IntervalSelect { input, thresh_off: t_off, thresh_len: t_len, fn_off: f_off })
+    } else if ty == "range_choice" {
+        let input = dc_compile_cursor(pack, mut st, cursor_req_field(c, "input")?)?
+        let min_inc = cursor_req_f32(c, "min_inclusive")?
+        let max_exc = cursor_req_f32(c, "max_exclusive")?
+        let in_r = dc_compile_cursor(pack, mut st, cursor_req_field(c, "when_in_range")?)?
+        let out_r = dc_compile_cursor(pack, mut st, cursor_req_field(c, "when_out_of_range")?)?
+        if dc_const_val(st, input) is .Some(cv) {
+            return if cv >= min_inc && cv < max_exc { in_r } else { out_r }
+        }
+        dc_push_node(mut st, DfNode264.RangeChoice { input, min_inc, max_exc, in_range: in_r, out_range: out_r })
+    } else if ty == "spline" || ty == "linear_spline" || ty == "interpolated_spline" {
+        let hdr = dc_compile_spline(pack, mut st, cursor_req_field(c, "spline")?)?
+        dc_push_node(mut st, DfNode264.Spline(hdr))
+    } else if ty == "old_blended_noise" {
+        let bn = BlendedNoise263.new(
+            cursor_req_f64(c, "xz_scale")?,
+            cursor_req_f64(c, "y_scale")?,
+            cursor_req_f64(c, "xz_factor")?,
+            cursor_req_f64(c, "y_factor")?,
+            cursor_req_f64(c, "smear_scale_multiplier")?,
+        )
+        let terrain = if st.use_legacy {
+            xb_rng.RandomSource.legacy(st.seed)
+        } else {
+            st.positional.from_hash_of("minecraft:terrain")
+        }
+        let fbm = bn.create_fbm_set(mut terrain)
+        let idx = st.blended.len().to_u32()
+        st.blended.push(BlendedEntry264 { noise: bn, fbm })
+        dc_push_node(mut st, DfNode264.OldBlendedNoise(idx))
+    } else if ty == "end_outer_islands" || ty == "end_islands" {
+        let ei = EndIslandDensity263.new(st.seed)
+        let idx = st.islands.len().to_u32()
+        st.islands.push(ei)
+        dc_push_node(mut st, DfNode264.EndIsland(idx))
+    } else if ty == "find_top_surface" {
+        let density = dc_compile_cursor(pack, mut st, cursor_req_field(c, "density")?)?
+        let upper = dc_compile_cursor(pack, mut st, cursor_req_field(c, "upper_bound")?)?
+        let lower = cursor_req_i32(c, "lower_bound")?
+        let ch = cursor_req_i32(c, "cell_height")?
+        dc_push_node(mut st, DfNode264.FindTopSurface { density, upper_bound: upper, lower_bound: lower, cell_height: ch })
+    } else if ty == "distance_to_point" {
+        let pc = cursor_req_field(c, "point")?
+        let px = try { pc.index(0)?.as_i64()? } catch { std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad point[0]") } }.to_i32()
+        let py = try { pc.index(1)?.as_i64()? } catch { std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad point[1]") } }.to_i32()
+        let pz = try { pc.index(2)?.as_i64()? } catch { std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad point[2]") } }.to_i32()
+        let metric = dc_parse_metric(cursor_req_str(c, "metric")?)?
+        dc_push_node(mut st, DfNode264.DistanceToPoint { x: px, y: py, z: pz, metric })
+    } else if ty == "weird_scaled_sampler" {
+        let ic = cursor_req_field(c, "input")?
+        dc_compile_cursor(pack, mut st, ic)?
+    } else {
+        fail WorldgenDataError.Parse("unsupported density function type: $ty_full")
+    }
+}
+
+priv fn dc_compute_y_deps(
+    nodes: [DfNode264],
+    splines: SplineArena264,
+    func_indices: [u32],
+) -> Vec<bool> {
+    let n = nodes.len()
+    let deps = Vec.with_capacity<bool>(n)
+    for _ in 0..n { deps.push(true) }
+    for i in 0..n {
+        let d = match nodes[i] {
+            .Constant(_) => false,
+            .BlendAlpha => false,
+            .BlendOffset => false,
+            .EndIsland(_) => false,
+            .Beardifier => true,
+            .BlendDensity(_) => true,
+            .OldBlendedNoise(_) => true,
+            .FindTopSurface { .. } => true,
+            .DistanceToPoint { .. } => true,
+            .Gradient { axis, .. } => axis is .Y,
+            .Slice { axis, input, .. } => if axis is .Y { false } else { deps[input.to_u64()] },
+            .Unary { input, .. } => deps[input.to_u64()],
+            .BinaryConst { other, .. } => deps[other.to_u64()],
+            .Clamp { input, .. } => deps[input.to_u64()],
+            .Cache(input) => deps[input.to_u64()],
+            .Interpolated { input, .. } => deps[input.to_u64()],
+            .Binary { left, right, .. } => deps[left.to_u64()] || deps[right.to_u64()],
+            .Pow { base, exponent } => deps[base.to_u64()] || deps[exponent.to_u64()],
+            .Round { input, multiple, .. } => deps[input.to_u64()] || deps[multiple.to_u64()],
+            .Lerp { alpha, first, second } => deps[alpha.to_u64()] || deps[first.to_u64()] || deps[second.to_u64()],
+            .RangeChoice { input, in_range, out_range, .. } => deps[input.to_u64()] || deps[in_range.to_u64()] || deps[out_range.to_u64()],
+            .Noise { y_scale, has_shift_x, shift_x, has_shift_z, shift_z, .. } => {
+                (y_scale != 0.0) || (has_shift_x && deps[shift_x.to_u64()]) || (has_shift_z && deps[shift_z.to_u64()])
+            },
+            .Shift { kind, .. } => kind is .Shift,
+            .IntervalSelect { input, thresh_len, fn_off, .. } => {
+                let any = deps[input.to_u64()]
+                for k in 0u32..(thresh_len + 1u32) {
+                    if deps[func_indices[(fn_off + k).to_u64()].to_u64()] {
+                        any = true
+                    }
+                }
+                any
+            },
+            .Spline(hdr_idx) => {
+                // Check header and reachable sub-splines conservatively.
+                let any = false
+                let stack: Vec<u32> = [hdr_idx]
+                while stack.len() > 0 {
+                    let h = try { stack.pop()? } catch { NotFound { .. } => { break } }
+                    let hdr = splines.headers[h.to_u64()]
+                    if deps[hdr.coordinate.to_u64()] {
+                        any = true
+                        break
+                    }
+                    let off = hdr.offset.to_u64()
+                    for k in 0u32..hdr.len {
+                        let v = splines.values[off + k.to_u64()]
+                        if v.is_sub {
+                            stack.push(v.sub_hdr)
+                        }
+                    }
+                }
+                any
+            },
+        }
+        deps[i] = d
+    }
+    deps
+}
+
+priv fn dc_finish(move st: DfCompilerState, root: u32) -> CompiledDensity264 {
+    let node_y_dep = dc_compute_y_deps(st.nodes.view_of(), st.splines, st.func_indices.view_of())
+    CompiledDensity264 {
+        nodes: st.nodes,
+        node_y_dep,
+        root,
+        noises: st.noises,
+        blended: st.blended,
+        islands: st.islands,
+        splines: st.splines,
+        thresholds: st.thresholds,
+        func_indices: st.func_indices,
+    }
+}
+
+priv fn dc_new_state(
+    seed: i64,
+    use_legacy: bool,
+    positional: xb_rng.PositionalRandomFactory,
+) -> DfCompilerState {
+    DfCompilerState {
+        seed,
+        use_legacy,
+        positional,
+        nodes: [],
+        noises: [],
+        noise_by_id: Map.new(),
+        blended: [],
+        islands: [],
+        splines: SplineArena264.new(),
+        thresholds: [],
+        func_indices: [],
+        named: Map.new(),
+    }
+}
+
+priv fn compile_cursor_standalone(
+    pack: NoisePack264,
+    seed: i64,
+    use_legacy: bool,
+    positional: xb_rng.PositionalRandomFactory,
+    c: std.json.Cursor,
+) -> CompiledDensity264 fails { WorldgenDataError } {
+    let st = dc_new_state(seed, use_legacy, positional)
+    let root = dc_compile_cursor(pack, mut st, c)?
+    dc_finish(move st, root)
+}
+
+priv fn compile_named_standalone(
+    pack: NoisePack264,
+    seed: i64,
+    use_legacy: bool,
+    positional: xb_rng.PositionalRandomFactory,
+    name: str,
+) -> CompiledDensity264 fails { WorldgenDataError } {
+    let st = dc_new_state(seed, use_legacy, positional)
+    let root = dc_compile_named(pack, mut st, name)?
+    dc_finish(move st, root)
+}
+
+// ---------------------------------------------------------------------------
+// RandomState264
+// ---------------------------------------------------------------------------
+
+/// Complete MC 26.4.1 `RandomState` holding all compiled router, aquifer, and ore-vein graphs.
+pub struct RandomState264 {
+    pub seed: i64,
+    pub settings_id: str,
+    pub legacy_random_source: bool,
+    pub sea_level: i32,
+    pub min_y: i32,
+    pub height: i32,
+    pub cell_width: i32,
+    pub cell_height: i32,
+    pub aquifers_enabled: bool,
+    pub ore_veins_enabled: bool,
+    pub disable_mob_generation: bool,
+    pub default_fluid: str,
+    pub positional: xb_rng.PositionalRandomFactory,
+    pub aquifer_random: xb_rng.PositionalRandomFactory,
+    pub ore_random: xb_rng.PositionalRandomFactory,
+    pub router_fields: Map<str, CompiledDensity264>,
+    pub aquifer_fields: Map<str, CompiledDensity264>,
+    pub ore_vein_fields: Map<str, CompiledDensity264>,
+    noise_cache: Map<str, NoiseStack263>,
+    noise_params_cache: Map<str, NoiseParameters263>,
+    random_factory_cache: Map<str, xb_rng.PositionalRandomFactory>,
+}
+
+priv fn compile_settings_field_if_present(
+    pack: NoisePack264,
+    seed: i64,
+    use_legacy: bool,
+    positional: xb_rng.PositionalRandomFactory,
+    parent: std.json.Cursor,
+    key: str,
+    mut out: Map<str, CompiledDensity264>,
+) fails { WorldgenDataError } {
+    if cursor_opt_field(parent, key)? is .Some(fc) {
+        let df = compile_cursor_standalone(pack, seed, use_legacy, positional, fc)?
+        out.insert(key.clone(), move df)
+    }
+}
+
+/// Creates a Vanilla 26.4.1 `RandomState264` for `settings_id` (e.g. `"minecraft:overworld"`) and `seed`.
+pub fn RandomState264.create(
+    pack: NoisePack264,
+    settings_id: str,
+    seed: i64,
+) -> RandomState264 fails { WorldgenDataError } {
+    let cid = canon_id_264(settings_id)
+    let .Some(sview) = pack.settings.get_view(cid) else {
+        fail WorldgenDataError.Parse("unknown noise_settings $cid")
+    }
+    let stext = sview.clone()
+    let sbytes: [u8] = stext
+    let root = std.json.Cursor.new(sbytes)
+    let legacy = try { root.bool_or("legacy_random_source", false)? } catch {
+        std.json.Bad { .. } => false,
+    }
+    let sea_level = try { root.i64_or("sea_level", 0)? } catch {
+        std.json.Bad { .. } => 0,
+    }.to_i32()
+    let disable_mobs = try { root.bool_or("disable_mob_generation", false)? } catch {
+        std.json.Bad { .. } => false,
+    }
+    let default_fluid = match cursor_opt_field(root, "default_fluid")? {
+        .Some(fc) => match cursor_kind(fc)? {
+            .Str => try { fc.as_str()? } catch { std.json.Bad { .. } => "minecraft:air" },
+            .Object => try { fc.str_or("Name", "minecraft:air")? } catch { std.json.Bad { .. } => "minecraft:air" },
+            _ => "minecraft:air",
+        },
+        .None => "minecraft:air",
+    }
+    let min_y: i32 = 0
+    let height: i32 = 256
+    let cell_width: i32 = 4
+    let cell_height: i32 = 8
+    if cursor_opt_field(root, "noise")? is .Some(nc) {
+        min_y = try { nc.i64_or("min_y", 0)? } catch { std.json.Bad { .. } => 0 }.to_i32()
+        height = try { nc.i64_or("height", 256)? } catch { std.json.Bad { .. } => 256 }.to_i32()
+        let size_h = try { nc.i64_or("size_horizontal", 1)? } catch { std.json.Bad { .. } => 1 }.to_i32()
+        let size_v = try { nc.i64_or("size_vertical", 2)? } catch { std.json.Bad { .. } => 2 }.to_i32()
+        cell_width = size_h * 4
+        cell_height = size_v * 4
+    }
+    let src = if legacy {
+        xb_rng.RandomSource.legacy(seed)
+    } else {
+        xb_rng.RandomSource.xoroshiro(seed)
+    }
+    let positional = src.fork_positional()
+    let aq_src = positional.from_hash_of("minecraft:aquifer")
+    let aquifer_random = aq_src.fork_positional()
+    let ore_src = positional.from_hash_of("minecraft:ore")
+    let ore_random = ore_src.fork_positional()
+
+    let router_fields: Map<str, CompiledDensity264> = Map.new()
+    if cursor_opt_field(root, "noise_router")? is .Some(nr) {
+        compile_settings_field_if_present(pack, seed, legacy, positional, nr, "temperature", mut router_fields)?
+        compile_settings_field_if_present(pack, seed, legacy, positional, nr, "vegetation", mut router_fields)?
+        compile_settings_field_if_present(pack, seed, legacy, positional, nr, "continents", mut router_fields)?
+        compile_settings_field_if_present(pack, seed, legacy, positional, nr, "erosion", mut router_fields)?
+        compile_settings_field_if_present(pack, seed, legacy, positional, nr, "depth", mut router_fields)?
+        compile_settings_field_if_present(pack, seed, legacy, positional, nr, "ridges", mut router_fields)?
+        compile_settings_field_if_present(pack, seed, legacy, positional, nr, "chunk_surface_level", mut router_fields)?
+        compile_settings_field_if_present(pack, seed, legacy, positional, nr, "final_density", mut router_fields)?
+    }
+
+    let aquifer_fields: Map<str, CompiledDensity264> = Map.new()
+    let aquifers_enabled = false
+    if cursor_opt_field(root, "aquifers")? is .Some(aq) {
+        if !(cursor_kind(aq)? is .Null) {
+            aquifers_enabled = true
+            compile_settings_field_if_present(pack, seed, legacy, positional, aq, "barrier", mut aquifer_fields)?
+            compile_settings_field_if_present(pack, seed, legacy, positional, aq, "fluid_level_floodedness", mut aquifer_fields)?
+            compile_settings_field_if_present(pack, seed, legacy, positional, aq, "fluid_level_spread", mut aquifer_fields)?
+            compile_settings_field_if_present(pack, seed, legacy, positional, aq, "lava", mut aquifer_fields)?
+            compile_settings_field_if_present(pack, seed, legacy, positional, aq, "exclusion", mut aquifer_fields)?
+            compile_settings_field_if_present(pack, seed, legacy, positional, aq, "surface_level", mut aquifer_fields)?
+        }
+    }
+
+    let mat_rule = try { root.str_or("material_rule", "")? } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad material_rule in $cid") },
+    }
+    let ore_veins_enabled = mat_rule == "minecraft:overworld" || cid == "minecraft:overworld"
+    let ore_vein_fields: Map<str, CompiledDensity264> = Map.new()
+    if pack.densities.contains("minecraft:overworld/ore_vein/toggle") {
+        let vt = compile_named_standalone(pack, seed, legacy, positional, "minecraft:overworld/ore_vein/toggle")?
+        ore_vein_fields.insert("vein_toggle", move vt)
+        let vg = compile_named_standalone(pack, seed, legacy, positional, "minecraft:overworld/ore_vein/gap")?
+        ore_vein_fields.insert("vein_gap", move vg)
+        let vr = compile_named_standalone(pack, seed, legacy, positional, "minecraft:overworld/ore_vein/richness")?
+        ore_vein_fields.insert("vein_richness", move vr)
+        let vm = compile_named_standalone(pack, seed, legacy, positional, "minecraft:overworld/ore_vein/mask")?
+        ore_vein_fields.insert("vein_mask", move vm)
+        let vc = compile_named_standalone(pack, seed, legacy, positional, "minecraft:overworld/ore_vein/copper_density")?
+        ore_vein_fields.insert("vein_copper_density", move vc)
+        let vi = compile_named_standalone(pack, seed, legacy, positional, "minecraft:overworld/ore_vein/iron_density")?
+        ore_vein_fields.insert("vein_iron_density", move vi)
+    }
+
+    let noise_params_cache: Map<str, NoiseParameters263> = Map.new()
+    let keys = pack.noises.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if pack.noises.get_view(k) is .Some(pv) {
+            noise_params_cache.insert(k.clone(), NoiseParameters263.clone_params(pv))
+        }
+    }
+
+    RandomState264 {
+        seed,
+        settings_id: cid,
+        legacy_random_source: legacy,
+        sea_level,
+        min_y,
+        height,
+        cell_width,
+        cell_height,
+        aquifers_enabled,
+        ore_veins_enabled,
+        disable_mob_generation: disable_mobs,
+        default_fluid,
+        positional,
+        aquifer_random,
+        ore_random,
+        router_fields,
+        aquifer_fields,
+        ore_vein_fields,
+        noise_cache: Map.new(),
+        noise_params_cache,
+        random_factory_cache: Map.new(),
+    }
+}
+
+/// Returns (and caches) a `NoiseStack263` for `noise_id` (e.g. `"minecraft:surface"`).
+pub fn RandomState264.surface_noise(
+    mut rs: RandomState264,
+    noise_id: str,
+) -> Option<NoiseStack263> {
+    let id = canon_id_264(noise_id)
+    if rs.noise_cache.get_view(id) is .Some(nv) {
+        return .Some(NoiseStack263.clone_stack(nv))
+    }
+    let .Some(pv) = rs.noise_params_cache.get_view(id) else {
+        return .None
+    }
+    let params = NoiseParameters263.clone_params(pv)
+    let normal = NormalNoise263.new(params)
+    let r = rs.positional.from_hash_of(id)
+    let stack = normal.create(mut r)
+    let out = NoiseStack263.clone_stack(stack)
+    rs.noise_cache.insert(id, move stack)
+    .Some(out)
+}
+
+/// Evaluates `Noise.get(x, y, z)` for `noise_id` bit-identically to Vanilla 26.4.1.
+pub fn RandomState264.noise_value(
+    mut rs: RandomState264,
+    noise_id: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> f32 {
+    let id = canon_id_264(noise_id)
+    if rs.noise_cache.get_view(id) is .Some(nv) {
+        return nv.get(x, y, z)
+    }
+    let .Some(pv) = rs.noise_params_cache.get_view(id) else {
+        return 0.0f32
+    }
+    let params = NoiseParameters263.clone_params(pv)
+    let normal = NormalNoise263.new(params)
+    let r = rs.positional.from_hash_of(id)
+    let stack = normal.create(mut r)
+    let val = stack.get(x, y, z)
+    rs.noise_cache.insert(id, move stack)
+    val
+}
+
+/// Cached `positional.from_hash_of(name).fork_positional()` matching `RandomState.getOrCreateRandomFactory`.
+pub fn RandomState264.get_or_create_random_factory(
+    mut rs: RandomState264,
+    name: str,
+) -> xb_rng.PositionalRandomFactory {
+    if rs.random_factory_cache.lookup(name) is .Some(f) {
+        return f
+    }
+    let src = rs.positional.from_hash_of(name)
+    let f = src.fork_positional()
+    rs.random_factory_cache.insert(name.clone(), f)
+    f
+}
+
+/// Evaluates any router field (`temperature`, `vegetation`, `continents`, `erosion`,
+/// `depth`, `ridges`, `chunk_surface_level`, `final_density`) in exact `f32`.
+pub fn RandomState264.eval_router_field(
+    rs: RandomState264,
+    field: str,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> f32 {
+    match rs.router_fields.get_view(field) {
+        .Some(df) => df.compute(bx, by, bz),
+        .None => 0.0f32,
+    }
+}
+
+/// Evaluates `final_density` using a reusable zero-alloc `DfEvalCache264`.
+pub fn RandomState264.eval_final_density_cached(
+    rs: RandomState264,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    beard: f32,
+    mut cache: DfEvalCache264,
+) -> f32 {
+    match rs.router_fields.get_view("final_density") {
+        .Some(df) => df.compute_cached(bx, by, bz, beard, mut cache),
+        .None => 0.0f32,
+    }
+}
+
+/// Evaluates an arbitrary node of `final_density` using `DfEvalCache264`.
+pub fn RandomState264.eval_final_node_cached(
+    rs: RandomState264,
+    node_idx: u32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    beard: f32,
+    mut cache: DfEvalCache264,
+) -> f32 {
+    match rs.router_fields.get_view("final_density") {
+        .Some(df) => df.eval_at_node_cached(node_idx, bx, by, bz, beard, mut cache),
+        .None => 0.0f32,
+    }
+}
+
+/// Returns Overworld-shaped `add(min(squeeze(upscale(4,8,4, inner)), right), beardifier)` split.
+pub fn RandomState264.match_overworld_final_split(rs: RandomState264) -> Option<OverworldSplit264> {
+    match rs.router_fields.get_view("final_density") {
+        .Some(df) => df.match_overworld_split(),
+        .None => .None,
+    }
+}
+
+/// Evaluates `final_density` with a beardifier offset supplied directly.
+pub fn RandomState264.eval_final_density_with_beardifier(
+    rs: RandomState264,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    beard: f32,
+) -> f32 {
+    match rs.router_fields.get_view("final_density") {
+        .Some(df) => df.compute_with_beard(bx, by, bz, beard),
+        .None => 0.0f32,
+    }
+}
+
+/// Evaluates an aquifer field (`barrier`, `fluid_level_floodedness`, `fluid_level_spread`,
+/// `lava`, `exclusion`, `surface_level`).
+pub fn RandomState264.eval_aquifer_field(
+    rs: RandomState264,
+    field: str,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> f32 {
+    match rs.aquifer_fields.get_view(field) {
+        .Some(df) => df.compute(bx, by, bz),
+        .None => 0.0f32,
+    }
+}
+
+/// Evaluates an ore-vein field (`vein_toggle`, `vein_gap`, `vein_richness`, `vein_mask`,
+/// `vein_copper_density`, `vein_iron_density`).
+pub fn RandomState264.eval_ore_vein_field(
+    rs: RandomState264,
+    field: str,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> f32 {
+    match rs.ore_vein_fields.get_view(field) {
+        .Some(df) => df.compute(bx, by, bz),
+        .None => 0.0f32,
+    }
+}
+
+/// Evaluates either a router field or an ore-vein field (matching Rust `RandomState::density_value`).
+pub fn RandomState264.density_value(
+    rs: RandomState264,
+    field: str,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> f32 {
+    if rs.router_fields.get_view(field) is .Some(df) {
+        return df.compute(bx, by, bz)
+    }
+    if rs.ore_vein_fields.get_view(field) is .Some(df) {
+        return df.compute(bx, by, bz)
+    }
+    0.0f32
+}
+
+/// Evaluates the preliminary surface level (`aquifers.surface_level` or `router.chunk_surface_level`)
+/// using a reusable `DfEvalCache264` so Y-independent `offset`/`factor`/climate subtrees are cached
+/// across all `find_top_surface` probe steps.
+pub fn RandomState264.preliminary_surface_level_cached(
+    rs: RandomState264,
+    bx: i32,
+    bz: i32,
+    mut cache: DfEvalCache264,
+) -> i32 {
+    if rs.aquifer_fields.get_view("surface_level") is .Some(df) {
+        return floor_263_f32(df.compute_cached(bx, 0, bz, 0.0f32, mut cache))
+    }
+    if rs.router_fields.get_view("chunk_surface_level") is .Some(df) {
+        return floor_263_f32(df.compute_cached(bx, 0, bz, 0.0f32, mut cache))
+    }
+    rs.sea_level
+}
+
+/// Evaluates the preliminary surface level (`aquifers.surface_level` or `router.chunk_surface_level`).
+pub fn RandomState264.preliminary_surface_level(rs: RandomState264, bx: i32, bz: i32) -> i32 {
+    if rs.aquifer_fields.get_view("surface_level") is .Some(df) {
+        return floor_263_f32(df.compute(bx, 0, bz))
+    }
+    if rs.router_fields.get_view("chunk_surface_level") is .Some(df) {
+        return floor_263_f32(df.compute(bx, 0, bz))
+    }
+    rs.sea_level
+}
+
+/// Cached 6-channel climate sampling at quart coordinates `(qx, qy, qz)`.
+pub fn RandomState264.sample_climate_quarts_cached(
+    rs: RandomState264,
+    qx: i32,
+    qy: i32,
+    qz: i32,
+    mut cache: DfEvalCache264,
+) -> TargetPoint264 {
+    let bx = qx << 2
+    let by = qy << 2
+    let bz = qz << 2
+    let temp = if rs.router_fields.get_view("temperature") is .Some(df) { cache.reset_graph(); df.compute_cached(bx, by, bz, 0.0f32, mut cache) } else { 0.0f32 }
+    let veg = if rs.router_fields.get_view("vegetation") is .Some(df) { cache.reset_graph(); df.compute_cached(bx, by, bz, 0.0f32, mut cache) } else { 0.0f32 }
+    let cont = if rs.router_fields.get_view("continents") is .Some(df) { cache.reset_graph(); df.compute_cached(bx, by, bz, 0.0f32, mut cache) } else { 0.0f32 }
+    let eros = if rs.router_fields.get_view("erosion") is .Some(df) { cache.reset_graph(); df.compute_cached(bx, by, bz, 0.0f32, mut cache) } else { 0.0f32 }
+    let depth = if rs.router_fields.get_view("depth") is .Some(df) { cache.reset_graph(); df.compute_cached(bx, by, bz, 0.0f32, mut cache) } else { 0.0f32 }
+    let ridg = if rs.router_fields.get_view("ridges") is .Some(df) { cache.reset_graph(); df.compute_cached(bx, by, bz, 0.0f32, mut cache) } else { 0.0f32 }
+    TargetPoint264.target(temp, veg, cont, eros, depth, ridg)
+}
+
+/// Evaluates the 6 climate channels at quart coordinates `(qx, qy, qz)` (`<< 2` to block coords).
+pub fn RandomState264.sample_climate_quarts(
+    rs: RandomState264,
+    qx: i32,
+    qy: i32,
+    qz: i32,
+) -> TargetPoint264 {
+    let bx = qx << 2
+    let by = qy << 2
+    let bz = qz << 2
+    TargetPoint264.target(
+        rs.eval_router_field("temperature", bx, by, bz),
+        rs.eval_router_field("vegetation", bx, by, bz),
+        rs.eval_router_field("continents", bx, by, bz),
+        rs.eval_router_field("erosion", bx, by, bz),
+        rs.eval_router_field("depth", bx, by, bz),
+        rs.eval_router_field("ridges", bx, by, bz),
+    )
+}
+
+/// Samples the End biome `erosion` density channel at block coordinates `(bx, by, bz)`.
+pub fn RandomState264.sample_end_erosion(
+    rs: RandomState264,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> f32 {
+    rs.eval_router_field("erosion", bx, by, bz)
+}
+
+/// Returns the list of all loaded noise IDs (`minecraft:...`).
+pub fn RandomState264.noise_ids(rs: RandomState264) -> Vec<str> {
+    let ks = rs.noise_params_cache.keys_view()
+    let out = Vec.with_capacity<str>(ks.len())
+    for i in 0..ks.len() { out.push(ks[i].clone()) }
+    out.sort()
+    out
+}

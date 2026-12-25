@@ -1,0 +1,309 @@
+/// A player hitting a mob with a melee weapon.
+///
+/// The hit itself (charge, critical, sweep, enchantments) comes from the same resolver as player
+/// against player; `hurt_mob` applies it.
+namespace xb_server
+
+/// Distance beyond the interaction range that the server still accepts.
+priv const ATTACK_REACH_SLACK: f64 = 3.0
+priv const SURVIVAL_ATTACK_RANGE: f64 = 3.0
+priv const CREATIVE_ATTACK_RANGE: f64 = 5.0
+/// Hunger cost of a hit that lands.
+priv const ATTACK_EXHAUSTION: f32 = 0.1
+
+/// Melee damage and attack speed of a held item from its `attribute_modifiers` component. The
+/// built-in table only supplies the weapon class, and the numbers when there is no item data.
+pub fn weapon_stats_of(srv: ServerState, stack: xb_menu.ItemStack) -> xb_combat.WeaponStats {
+    let stats = xb_combat.weapon_stats_by_name(item_name_by_id(srv, stack.item_id))
+    if xb_menu.is_empty(stack) {
+        return stats
+    }
+    let .Some(tag) = item_component_tag(srv, stack, "minecraft:attribute_modifiers") else { return stats }
+    let .List(mods) = tag else { return stats }
+    let damage: f64 = 1.0
+    let speed: f64 = 4.0
+    for i in 0..mods.len() {
+        let .Some(m) = mods.get_compound(i) else { continue }
+        let slot = m.get_str("slot") ?? "any"
+        if slot != "mainhand" && slot != "hand" && slot != "any" {
+            continue
+        }
+        if (m.get_str("operation") ?? "add_value") != "add_value" {
+            continue
+        }
+        let amount = m.get_double("amount") ?? 0.0
+        let kind = m.get_str("type") ?? ""
+        if kind == "minecraft:attack_damage" {
+            damage += amount
+        } else if kind == "minecraft:attack_speed" {
+            speed += amount
+        }
+    }
+    stats.base_damage = damage.to_f32()
+    stats.attack_speed = speed.to_f32()
+    stats
+}
+
+/// Durability one hit costs, from the `weapon` component (0 when the item is no weapon).
+priv fn weapon_wear(srv: ServerState, stack: xb_menu.ItemStack) -> u16 {
+    if item_component_tag(srv, stack, "minecraft:weapon") is .Some(.Compound(w)) {
+        let n = w.get_int("item_damage_per_attack") ?? 1
+        return if n < 0 { 0u16 } else { n.to_u16() }
+    }
+    0u16
+}
+
+/// Distance from a point to a mob's box, squared.
+priv fn mob_box_dist_sq(srv: ServerState, ueid: u32, px: f64, py: f64, pz: f64) -> f64 {
+    let .Some((x, y, z)) = srv.stage8.mobs.pos_of(ueid) else { return std.f64.INFINITY }
+    let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { return std.f64.INFINITY }
+    let spec = xb_mobs.mob_spec(kind)
+    let half = spec.width * 0.5
+    let dx = std.f64.max(0.0, (px - x).abs() - half)
+    let dz = std.f64.max(0.0, (pz - z).abs() - half)
+    let dy = if py < y { y - py } else if py > y + spec.height { py - y - spec.height } else { 0.0 }
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Handles an attack packet aimed at a mob. False when the target is no mob.
+pub fn damage_mob_from_player_attack(
+    mut srv: ServerState,
+    attacker_conn_raw: u64,
+    target_entity_id: i32,
+) -> bool needs { xb_net.NetTransport } {
+    if target_entity_id <= 0 {
+        return false
+    }
+    if decor_attack_entity(mut srv, attacker_conn_raw, target_entity_id) {
+        return true
+    }
+    if et_try_melee_extra(mut srv, attacker_conn_raw, target_entity_id) {
+        return true
+    }
+    let mob_eid = target_entity_id.cast_unsigned()
+    let .Some(kind) = srv.stage8.mobs.kind_of(mob_eid) else {
+        if s8_extra_is_slime(srv, target_entity_id) {
+            return s8_extra_melee_attack(mut srv, attacker_conn_raw, target_entity_id)
+        }
+        return false
+    }
+    let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(mob_eid) else { return false }
+    let .Some(s) = srv.sessions.remove(attacker_conn_raw) else { return true }
+    let creative = s.vitals.gamemode == .Creative
+    let range = (if creative { CREATIVE_ATTACK_RANGE } else { SURVIVAL_ATTACK_RANGE }) + ATTACK_REACH_SLACK
+    let sel = xb_menu.selected_slot_index(s.inventory)
+    let weapon_stack = xb_menu.clone_stack(s.inventory.slots[sel])
+    let same_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, attacker_conn_raw)) == s8_entity_dim_u8(srv, target_entity_id)
+    // Spears stab with their own packet; a plain attack with one does nothing.
+    if s.vitals.dead || s.vitals.gamemode == .Spectator || !same_dim
+        || mob_box_dist_sq(srv, mob_eid, s.x, s.y + PLAYER_EYE_HEIGHT, s.z) >= range * range
+        || item_has_component(srv, weapon_stack, "minecraft:piercing_weapon") {
+        srv.sessions.insert(attacker_conn_raw, move s)
+        return true
+    }
+    broadcast_swing(mut srv, s.entity_id, 0, .Some(attacker_conn_raw))
+
+    let weapon_name = item_name_by_id(srv, weapon_stack.item_id)
+    let reg = srv.stage7.loot_reg.enchantments
+    let target_class = mob_damage_class(xb_mobs.mob_spec(kind).registry_name)
+    let slow_falling = xb_player.has(s.vitals.effects, .SlowFalling)
+    let fall = if slow_falling { 0.0 } else { s.fall_distance }
+    let feet = block_name_at(srv, s.x, s.y + 0.1, s.z)
+    let magic = weapon_damage_bonus(reg, weapon_stack, target_class)
+    let attacker = xb_combat.AttackerState {
+        x: s.x,
+        y: s.y,
+        z: s.z,
+        yaw: s.yaw,
+        vx: s.vx_horiz,
+        vz: s.vz_horiz,
+        on_ground: s.on_ground,
+        fall_distance: fall,
+        sprinting: s.sprinting,
+        in_water: feet.contains("water"),
+        on_ladder: feet.contains("ladder") || feet.contains("vine"),
+        blind: xb_player.has(s.vitals.effects, .Blindness),
+        ticks_since_last_attack: s.ticks_since_attack,
+        weapon: weapon_stats_of(srv, weapon_stack),
+        sharpness_level: 0u8,
+        knockback_level: xb_menu.enchant_level(weapon_stack, .Knockback),
+        fire_aspect_level: xb_menu.enchant_level(weapon_stack, .FireAspect),
+        sweeping_level: xb_menu.enchant_level(weapon_stack, .SweepingEdge),
+        strength_bonus: xb_player.strength_bonus(s.vitals.effects),
+        weakness_penalty: xb_player.weakness_penalty(s.vitals.effects),
+        enchant_bonus: magic,
+        fall_bonus: mace_attack_bonus(reg, weapon_name, weapon_stack, fall, slow_falling),
+    }
+    // The mob's own armour and invulnerability are applied by `hurt_mob`.
+    let hit = xb_combat.resolve_melee_attack(attacker, xb_combat.TargetState {
+        entity_id: target_entity_id,
+        x: mx,
+        y: my,
+        z: mz,
+        yaw: 0.0f32,
+        hurt: xb_combat.HurtState {
+            health: 1.0f32,
+            max_health: 1.0f32,
+            absorption: 0.0f32,
+            invuln_ticks: 0u8,
+            last_hurt_raw: 0.0f32,
+            has_totem: false,
+            shield_blocking: false,
+            shield_cooldown_ticks: 0u16,
+            is_creative_or_spectator: false,
+        },
+        armor: xb_combat.ArmorProfile.empty(),
+        blocks: xb_combat.BlocksAttacks.none(),
+    })
+    let crit = hit.is_crit && !slow_falling
+    let charged = hit.damage_scale > 0.9f32
+    let sprint_hit = s.sprinting && charged
+    let eid = s.entity_id
+    let conn_id = s.conn_id
+    let (ax, ay, az) = (s.x, s.y, s.z)
+    let yaw_rad = s.yaw * xb_math.DEG_TO_RAD
+    let look_x = -xb_math.sin_f32(yaw_rad).to_f64()
+    let look_z = xb_math.cos_f32(yaw_rad).to_f64()
+    combat_send_enter_if_started(mut srv, conn_id, s)
+    s.ticks_since_attack = 0u32
+    srv.sessions.insert(attacker_conn_raw, move s.clone())
+
+    if sprint_hit {
+        attack_sound(mut srv, "minecraft:entity.player.attack.knockback", ax, ay, az)
+    }
+    let outcome = hurt_mob(mut srv, mob_eid, MobHit {
+        amount: hit.raw_damage, kind: .PlayerAttack, attacker: eid, direct: eid, from_x: ax, from_z: az,
+    })
+    if !outcome.applied {
+        attack_sound(mut srv, "minecraft:entity.player.attack.nodamage", ax, ay, az)
+        return true
+    }
+    let extra = hit_knockback(attacker.knockback_level, sprint_hit)
+    if !outcome.died {
+        if extra > 0.0 {
+            srv.stage8.mobs.knockback(mob_eid, extra, look_x, look_z)
+        }
+        if hit.fire_ticks > 0u32 {
+            s8_ignite_entity(mut srv, target_entity_id, hit.fire_ticks.to_i32())
+        }
+        let slow = bane_slowness_ticks(reg, weapon_stack, target_class)
+        if slow > 0 {
+            smp_apply_effect_to_entity(mut srv, target_entity_id, .Slowness, 3u8, slow)
+        }
+    }
+    s8_broadcast_mob_hurt(mut srv, mob_eid, kind, mx, my, mz, outcome.remaining_hp, outcome.died)
+    if hit.is_sweep {
+        attack_sound(mut srv, "minecraft:entity.player.attack.sweep", ax, ay, az)
+        sweep_mobs(mut srv, mob_eid, kind, (mx, my, mz), eid, (ax, ay, az), (look_x, look_z), hit.sweep_damage)
+    } else if crit {
+        attack_sound(mut srv, "minecraft:entity.player.attack.crit", ax, ay, az)
+    } else {
+        attack_sound(mut srv, if charged { "minecraft:entity.player.attack.strong" } else { "minecraft:entity.player.attack.weak" }, ax, ay, az)
+    }
+    let dim = s8_entity_dim_u8(srv, eid)
+    if crit {
+        attack_particles(mut srv, dim, target_entity_id, xb_proto.ANIMATE_CRIT, mx, mz)
+    }
+    if magic > 0.0f32 {
+        attack_particles(mut srv, dim, target_entity_id, xb_proto.ANIMATE_MAGIC_CRIT, mx, mz)
+    }
+    adv_on_player_hurt_entity(mut srv, attacker_conn_raw, target_entity_id, .PlayerAttack, hit.raw_damage, hit.raw_damage, false, eid, eid)
+    let wind = wind_burst_multiplier(reg, weapon_stack)
+    if wind > 0.0f32 && fall >= 1.5 {
+        wind_burst_explosion(mut srv, eid, ax, ay, az, wind)
+    }
+    // Wear, hunger and the brake a knockback hit puts on the attacker.
+    if srv.sessions.remove(attacker_conn_raw) is .Some(after) {
+        if extra > 0.0 {
+            after.vel_x = after.vel_x * 0.6
+            after.vel_z = after.vel_z * 0.6
+            after.sprinting = false
+        }
+        let wear = weapon_wear(srv, weapon_stack)
+        if wear > 0u16 && !creative && sel < after.inventory.slots.len() {
+            let _ = cf_damage_item_slot_session(mut srv, mut after, sel, wear)
+            let _ = xb_menu.bump_state(mut after.inventory)
+            let worn = xb_menu.clone_stack(after.inventory.slots[sel])
+            let _ = send_container_slot(mut srv, conn_id, after.inventory.state_id, sel.to_i16(), worn)
+        }
+        if !after.vitals.gamemode.is_invulnerable() {
+            xb_player.add_exhaustion(mut after.vitals.food, ATTACK_EXHAUSTION)
+        }
+        sync_session_to_entity_table(mut srv, after)
+        flush_player_metadata_if_dirty(mut srv, mut after)
+        srv.sessions.insert(attacker_conn_raw, move after)
+    }
+    true
+}
+
+/// Knockback strength on top of the ordinary push: half a block per level, one level for sprinting.
+priv fn hit_knockback(level: u8, sprint_hit: bool) -> f64 {
+    (level.to_f64() + (if sprint_hit { 1.0 } else { 0.0 })) * 0.5
+}
+
+/// Damages the living mobs around the target of a sword sweep.
+priv fn sweep_mobs(
+    mut srv: ServerState,
+    target: u32,
+    target_kind: xb_mobs.MobKind,
+    at: (f64, f64, f64),
+    attacker: i32,
+    from: (f64, f64, f64),
+    look: (f64, f64),
+    damage: f32,
+) needs { xb_net.NetTransport } {
+    let spec = xb_mobs.mob_spec(target_kind)
+    let half = spec.width * 0.5 + 1.0
+    let dim = s8_entity_dim_u8(srv, attacker)
+    let near: Vec<u32> = []
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..srv.stage8.mobs.hot.len() {
+            let eid = v.entity_id[i]
+            if !v.alive[i] || eid == target {
+                continue
+            }
+            let .Some(k) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
+            let o = xb_mobs.mob_spec(k)
+            if o.is_vehicle {
+                continue
+            }
+            let reach = half + o.width * 0.5
+            let ddx = v.x[i] - from.0
+            let ddy = v.y[i] - from.1
+            let ddz = v.z[i] - from.2
+            if (v.x[i] - at.0).abs() < reach && (v.z[i] - at.2).abs() < reach
+                && v.y[i] < at.1 + spec.height + 0.25 && v.y[i] + o.height > at.1 - 0.25
+                && ddx * ddx + ddy * ddy + ddz * ddz < 9.0 {
+                near.push(eid)
+            }
+        }
+    }
+    for i in 0..near.len() {
+        let eid = near[i]
+        if (srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8) != dim {
+            continue
+        }
+        let .Some(k) = srv.stage8.mobs.kind_of(eid) else { continue }
+        let .Some((x, y, z)) = srv.stage8.mobs.pos_of(eid) else { continue }
+        let r = hurt_mob(mut srv, eid, MobHit {
+            amount: damage, kind: .PlayerAttack, attacker, direct: attacker, from_x: from.0, from_z: from.2,
+        })
+        if r.applied {
+            if !r.died {
+                srv.stage8.mobs.knockback(eid, 0.4, look.0, look.1)
+            }
+            s8_broadcast_mob_hurt(mut srv, eid, k, x, y, z, r.remaining_hp, r.died)
+        }
+    }
+}
+
+priv fn attack_sound(mut srv: ServerState, name: str, x: f64, y: f64, z: f64) needs { xb_net.NetTransport } {
+    broadcast_sound(mut srv, name, xb_proto.SOUND_SRC_PLAYERS, x, y, z, 1.0f32, 1.0f32, .None)
+}
+
+priv fn attack_particles(mut srv: ServerState, dim: u8, target: i32, action: u8, x: f64, z: f64) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.Animate { entity_id: target, action }.encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, target, xb_proto.PLAY_CB_ANIMATE)
+}

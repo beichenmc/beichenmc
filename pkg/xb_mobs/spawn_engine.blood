@@ -1,0 +1,521 @@
+/// Canonical natural-spawning oracle engine (`spawn` and `spawn-geometry` cores).
+/// Pure (`caps: []`): all filesystem and CLI I/O stays in `apps/xb_probe`.
+namespace xb_mobs
+
+// ---------------------------------------------------------------------------
+// spawn probe
+// ---------------------------------------------------------------------------
+
+priv fn opf_category(name: str) -> Result<i32, str> {
+    if name == "monster" { return .Ok(0i32) }
+    if name == "creature" { return .Ok(1i32) }
+    if name == "ambient" { return .Ok(2i32) }
+    if name == "axolotls" { return .Ok(3i32) }
+    if name == "underground_water_creature" { return .Ok(4i32) }
+    if name == "water_creature" { return .Ok(5i32) }
+    if name == "water_ambient" { return .Ok(6i32) }
+    if name == "misc" { return .Ok(7i32) }
+    .Err("category $name")
+}
+
+priv fn opf_cat_max(idx: i32) -> i32 {
+    if idx == 0i32 { 70i32 }
+    else if idx == 1i32 { 10i32 }
+    else if idx == 2i32 { 15i32 }
+    else if idx == 3i32 { 5i32 }
+    else if idx == 4i32 { 5i32 }
+    else if idx == 5i32 { 5i32 }
+    else if idx == 6i32 { 20i32 }
+    else { -1i32 }
+}
+
+@derive(Copy)
+priv struct OpfCapPlayer {
+    x: f64,
+    z: f64,
+}
+
+priv struct OpfCapCalc {
+    near: Map<i64, Vec<i64>>,
+    counts: Vec<Vec<i32>>,
+    counted: Vec<bool>,
+}
+
+priv fn opf_cap_calc_new() -> OpfCapCalc {
+    OpfCapCalc { near: Map.new(), counts: [], counted: [] }
+}
+
+priv fn opf_player_close(p: OpfCapPlayer, cx: i32, cz: i32) -> bool {
+    let ccx = (cx << 4i32).to_f64() + 8.0
+    let ccz = (cz << 4i32).to_f64() + 8.0
+    let dx = ccx - p.x
+    let dz = ccz - p.z
+    dx * dx + dz * dz < 16384.0
+}
+
+priv fn opf_cap_near(mut calc: OpfCapCalc, cx: i32, cz: i32, players: Vec<OpfCapPlayer>) -> Vec<i64> {
+    let key = (cx.to_i64() << 32i64) | (cz.to_i64() & 0xFFFFFFFFi64)
+    match calc.near.lookup(key) {
+        .Some(v) => v.clone(),
+        .None => {
+            let out: Vec<i64> = []
+            for i in 0..players.len() {
+                if opf_player_close(players[i], cx, cz) { out.push(i.to_i64()) }
+            }
+            calc.near.insert(key, out.clone())
+            out
+        },
+    }
+}
+
+priv fn opf_cap_ensure_players(mut calc: OpfCapCalc, n: u64) {
+    while calc.counts.len() < n {
+        let row: Vec<i32> = Vec.with_capacity(8u64)
+        for _ in 0..8u64 { row.push(0i32) }
+        calc.counts.push(row)
+        calc.counted.push(false)
+    }
+}
+
+priv fn opf_cap_add_mob(mut calc: OpfCapCalc, cx: i32, cz: i32, cat: i32, players: Vec<OpfCapPlayer>) {
+    opf_cap_ensure_players(mut calc, players.len())
+    let near = opf_cap_near(mut calc, cx, cz, players)
+    for i in 0..near.len() {
+        let idx = near[i].to_u64()
+        calc.counts[idx][cat.to_u64()] += 1i32
+        calc.counted[idx] = true
+    }
+}
+
+priv fn opf_cap_can_spawn(mut calc: OpfCapCalc, cat: i32, cx: i32, cz: i32, players: Vec<OpfCapPlayer>) -> bool {
+    let limit = opf_cat_max(cat)
+    let near = opf_cap_near(mut calc, cx, cz, players)
+    for i in 0..near.len() {
+        let idx = near[i].to_u64()
+        if idx >= calc.counted.len() { return true }
+        if !calc.counted[idx] { return true }
+        if calc.counts[idx][cat.to_u64()] < limit { return true }
+    }
+    false
+}
+
+priv fn opf_spawn_cap_case(case: std.json.Cursor) -> Result<str, str> {
+    let players: Vec<OpfCapPlayer> = []
+    match xb_ai.opf_jget(case, "players") {
+        .None => return .Err("no players"),
+        .Some(parr) => {
+            if !(xb_ai.opf_jkind(parr) is .Array) { return .Err("no players") }
+            let it = parr
+            loop {
+                let p_opt = xb_ai.opf_next_elem(mut it)
+                let .Some(p) = p_opt else { break }
+                if xb_ai.opf_flag(p, "spectator") { continue }
+                let x = xb_ai.opf_req_f64(p, "x")?
+                let z = xb_ai.opf_req_f64(p, "z")?
+                players.push(OpfCapPlayer { x, z })
+            }
+        },
+    }
+    let calc = opf_cap_calc_new()
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    match xb_ai.opf_jget(case, "ops") {
+        .None => return .Err("no ops"),
+        .Some(ops) => {
+            if !(xb_ai.opf_jkind(ops) is .Array) { return .Err("no ops") }
+            let it = ops
+            loop {
+                let op_opt = xb_ai.opf_next_elem(mut it)
+                let .Some(op) = op_opt else { break }
+                if !(xb_ai.opf_jkind(op) is .Array) { return .Err("op") }
+                let name: Option<str> = match xb_ai.opf_arr_at(op, 0u64) { .Some(v) => xb_ai.opf_jstr_val(v), .None => .None }
+                let cx: Option<i64> = match xb_ai.opf_arr_at(op, 1u64) { .Some(v) => xb_ai.opf_ji64_val(v), .None => .None }
+                let cz: Option<i64> = match xb_ai.opf_arr_at(op, 2u64) { .Some(v) => xb_ai.opf_ji64_val(v), .None => .None }
+                let cat_name: Option<str> = match xb_ai.opf_arr_at(op, 3u64) { .Some(v) => xb_ai.opf_jstr_val(v), .None => .None }
+                let .Some(cx_v) = cx else { return .Err("cx") }
+                let .Some(cz_v) = cz else { return .Err("cz") }
+                let .Some(cat_s) = cat_name else { return .Err("category") }
+                let cat = opf_category(cat_s)?
+                let .Some(op_name) = name else { return .Err("op name") }
+                let cx_i = cx_v.to_i32()
+                let cz_i = cz_v.to_i32()
+                if op_name == "add" {
+                    opf_cap_add_mob(mut calc, cx_i, cz_i, cat, players)
+                    out.push_str("add\n")
+                } else if op_name == "can" {
+                    let can = opf_cap_can_spawn(mut calc, cat, cx_i, cz_i, players)
+                    out.push_str("can ${xb_ai.opf_b01(can)}\n")
+                } else {
+                    return .Err("op $op_name")
+                }
+            }
+        },
+    }
+    let s = out.to_str() ?? ""
+    .Ok(s.trim().clone())
+}
+
+priv fn opf_spawn_pos_case(case: std.json.Cursor) -> Result<str, str> {
+    let seed = xb_ai.opf_req_i64(case, "seed")?
+    let cx = match xb_ai.opf_jget(case, "chunk") {
+        .Some(ch) => {
+            if !(xb_ai.opf_jkind(ch) is .Array) { return .Err("chunk") }
+            match xb_ai.opf_arr_at(ch, 0u64) { .Some(v) => match xb_ai.opf_ji64_val(v) { .Some(x) => x.to_i32(), .None => return .Err("chunk x") }, .None => return .Err("chunk x") }
+        },
+        .None => return .Err("chunk"),
+    }
+    let cz = match xb_ai.opf_jget(case, "chunk") {
+        .Some(ch) => match xb_ai.opf_arr_at(ch, 1u64) { .Some(v) => match xb_ai.opf_ji64_val(v) { .Some(x) => x.to_i32(), .None => return .Err("chunk z") }, .None => return .Err("chunk z") },
+        .None => return .Err("chunk"),
+    }
+    let first: Vec<i32> = []
+    match xb_ai.opf_jget(case, "first") {
+        .None => return .Err("first"),
+        .Some(farr) => {
+            if !(xb_ai.opf_jkind(farr) is .Array) { return .Err("first") }
+            let it = farr
+            loop {
+                let e_opt = xb_ai.opf_next_elem(mut it)
+                let .Some(e) = e_opt else { break }
+                match xb_ai.opf_ji64_val(e) { .Some(v) => first.push(v.to_i32()), .None => return .Err("first value") }
+            }
+        },
+    }
+    if first.len() != 256u64 {
+        return .Err("first has ${first.len()} columns")
+    }
+    let draws = xb_ai.opf_req_i64(case, "draws")?.to_i32()
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    for _ in 0..draws {
+        let x = (cx << 4i32) + rng.next_int_bounded(16i32)
+        let z = (cz << 4i32) + rng.next_int_bounded(16i32)
+        let idx = ((x & 15) + (z & 15) * 16).to_u64()
+        let top_empty_y = first[idx]
+        let y = rng.next_int_bounded(top_empty_y - (-64i32) + 1i32) + (-64i32)
+        out.push_str("pos ${x} ${y} ${z}\n")
+    }
+    out.push_str("rng ${rng.next_int_bounded(1000000007i32)}\n")
+    let s = out.to_str() ?? ""
+    .Ok(s.trim().clone())
+}
+
+priv fn opf_spawn_global_case(case: std.json.Cursor) -> Result<str, str> {
+    let cat_name = xb_ai.opf_req_str(case, "category")?
+    let cat = opf_category(cat_name)?
+    let spawnable = xb_ai.opf_req_i64(case, "spawnable")?.to_i32()
+    let count = xb_ai.opf_req_i64(case, "count")?.to_i32()
+    let cap = opf_cat_max(cat) * spawnable / 289i32
+    .Ok("global ${xb_ai.opf_b01(count < cap)}")
+}
+
+priv fn opf_spawn_dark_case(case: std.json.Cursor) -> Result<str, str> {
+    let seed = xb_ai.opf_req_i64(case, "seed")?
+    let dim = xb_ai.opf_req_str(case, "dim")?
+    let block_limit: i32 = if dim == "overworld" { 0i32 } else if dim == "nether" { 15i32 } else if dim == "end" { 0i32 } else { return .Err("dim $dim") }
+    let light_min: i32 = if dim == "overworld" { 0i32 } else if dim == "nether" { 7i32 } else { 15i32 }
+    let light_max: i32 = if dim == "overworld" { 8i32 } else { light_min + 1i32 }
+    let sky = xb_ai.opf_req_i64(case, "sky")?.to_i32()
+    let block = xb_ai.opf_req_i64(case, "block")?.to_i32()
+    let thunder = match xb_ai.opf_opt_bool(case, "thunder") { .Some(v) => v, .None => return .Err("thunder") }
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let dark: bool = false
+    if sky <= rng.next_int_bounded(32i32) {
+        if block_limit < 15i32 && block > block_limit {
+            dark = false
+        } else {
+            let raw10 = sky - 10i32
+            let raw0 = sky
+            let brightness = if thunder {
+                if block > raw10 { block } else { raw10 }
+            } else {
+                if block > raw0 { block } else { raw0 }
+            }
+            let sample = if light_max == light_min + 1i32 { light_min } else { light_min + rng.next_int_bounded(light_max - light_min) }
+            dark = brightness <= sample
+        }
+    } else {
+        dark = false
+    }
+    .Ok("dark ${xb_ai.opf_b01(dark)} rng ${rng.next_int_bounded(1000000007i32)}")
+}
+
+// --- structure mode ---
+
+priv struct OpfSpawnEntry {
+    type_name: str,
+    min_count: i32,
+    max_count: i32,
+    weight: i32,
+}
+
+priv struct OpfStart {
+    id: str,
+    cx: i32,
+    cz: i32,
+    pieces: Vec<(i32, i32, i32, i32, i32, i32)>,
+}
+
+priv fn opf_start_has_piece(st: OpfStart, x: i32, y: i32, z: i32) -> bool {
+    for i in 0..st.pieces.len() {
+        let (x0, y0, z0, x1, y1, z1) = st.pieces[i]
+        if x >= x0 && x <= x1 && y >= y0 && y <= y1 && z >= z0 && z <= z1 { return true }
+    }
+    false
+}
+
+priv fn opf_start_in_hull(st: OpfStart, x: i32, y: i32, z: i32) -> bool {
+    if st.pieces.len() == 0u64 { return false }
+    let (x0, y0, z0, x1, y1, z1) = st.pieces[0]
+    let mx0 = x0
+    let my0 = y0
+    let mz0 = z0
+    let mx1 = x1
+    let my1 = y1
+    let mz1 = z1
+    for i in 0..st.pieces.len() {
+        let (a0, b0, c0, a1, b1, c1) = st.pieces[i]
+        if a0 < mx0 { mx0 = a0 }
+        if b0 < my0 { my0 = b0 }
+        if c0 < mz0 { mz0 = c0 }
+        if a1 > mx1 { mx1 = a1 }
+        if b1 > my1 { my1 = b1 }
+        if c1 > mz1 { mz1 = c1 }
+    }
+    x >= mx0 && x <= mx1 && y >= my0 && y <= my1 && z >= mz0 && z <= mz1
+}
+
+priv fn opf_struct_cats(id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if id == "minecraft:fortress" {
+        out.push("monster")
+    } else if id == "minecraft:monument" {
+        out.push("axolotls")
+        out.push("monster")
+        out.push("underground_water_creature")
+    } else if id == "minecraft:pillager_outpost" {
+        out.push("monster")
+    } else if id == "minecraft:swamp_hut" {
+        out.push("creature")
+        out.push("monster")
+    } else if id == "minecraft:ancient_city" {
+        out.push("ambient")
+        out.push("axolotls")
+        out.push("creature")
+        out.push("misc")
+        out.push("monster")
+        out.push("underground_water_creature")
+        out.push("water_ambient")
+        out.push("water_creature")
+    } else if id == "minecraft:trial_chambers" {
+        out.push("ambient")
+        out.push("axolotls")
+        out.push("creature")
+        out.push("misc")
+        out.push("monster")
+        out.push("underground_water_creature")
+        out.push("water_ambient")
+        out.push("water_creature")
+    }
+    out
+}
+
+priv fn opf_struct_override_piece(id: str) -> bool {
+    id == "minecraft:fortress" || id == "minecraft:swamp_hut" || id == "minecraft:trial_chambers"
+}
+
+priv fn opf_struct_spawns(id: str, cat_name: str) -> Vec<OpfSpawnEntry> {
+    let out: Vec<OpfSpawnEntry> = []
+    if id == "minecraft:fortress" && cat_name == "monster" {
+        out.push(OpfSpawnEntry { type_name: "minecraft:blaze", min_count: 2i32, max_count: 3i32, weight: 10i32 })
+        out.push(OpfSpawnEntry { type_name: "minecraft:zombified_piglin", min_count: 4i32, max_count: 4i32, weight: 5i32 })
+        out.push(OpfSpawnEntry { type_name: "minecraft:wither_skeleton", min_count: 5i32, max_count: 5i32, weight: 8i32 })
+        out.push(OpfSpawnEntry { type_name: "minecraft:skeleton", min_count: 5i32, max_count: 5i32, weight: 2i32 })
+        out.push(OpfSpawnEntry { type_name: "minecraft:magma_cube", min_count: 4i32, max_count: 4i32, weight: 3i32 })
+    } else if id == "minecraft:monument" && cat_name == "monster" {
+        out.push(OpfSpawnEntry { type_name: "minecraft:guardian", min_count: 2i32, max_count: 4i32, weight: 1i32 })
+    } else if id == "minecraft:pillager_outpost" && cat_name == "monster" {
+        out.push(OpfSpawnEntry { type_name: "minecraft:pillager", min_count: 1i32, max_count: 1i32, weight: 1i32 })
+    } else if id == "minecraft:swamp_hut" && cat_name == "creature" {
+        out.push(OpfSpawnEntry { type_name: "minecraft:cat", min_count: 1i32, max_count: 1i32, weight: 1i32 })
+    } else if id == "minecraft:swamp_hut" && cat_name == "monster" {
+        out.push(OpfSpawnEntry { type_name: "minecraft:witch", min_count: 1i32, max_count: 1i32, weight: 1i32 })
+    }
+    out
+}
+
+priv fn opf_spawn_structure_case(case: std.json.Cursor) -> Result<str, str> {
+    let seed = xb_ai.opf_req_i64(case, "seed")?
+    let dim = xb_ai.opf_req_str(case, "dim")?
+    let cx: i32 = match xb_ai.opf_jget(case, "chunk") { .Some(ch) => xb_ai.opf_arr_i64(ch, 0u64).to_i32(), .None => return .Err("chunk") }
+    let cz: i32 = match xb_ai.opf_jget(case, "chunk") { .Some(ch) => xb_ai.opf_arr_i64(ch, 1u64).to_i32(), .None => return .Err("chunk") }
+    let px: i32 = match xb_ai.opf_jget(case, "pos") { .Some(ch) => xb_ai.opf_arr_i64(ch, 0u64).to_i32(), .None => return .Err("pos") }
+    let py: i32 = match xb_ai.opf_jget(case, "pos") { .Some(ch) => xb_ai.opf_arr_i64(ch, 1u64).to_i32(), .None => return .Err("pos") }
+    let pz: i32 = match xb_ai.opf_jget(case, "pos") { .Some(ch) => xb_ai.opf_arr_i64(ch, 2u64).to_i32(), .None => return .Err("pos") }
+    let _ = seed
+    let _ = dim
+    let _ = cx
+    let _ = cz
+    let cat_name = xb_ai.opf_req_str(case, "category")?
+    let cat = opf_category(cat_name)?
+    let floor = xb_ai.opf_req_str(case, "floor")?
+    let floor_nether = if floor == "nether_bricks" { true } else if floor == "stone" { false } else { return .Err("floor $floor") }
+    let rng_seed = xb_ai.opf_req_i64(case, "rng")?
+
+    let starts: Vec<OpfStart> = []
+    match xb_ai.opf_jget(case, "starts") {
+        .None => return .Err("starts"),
+        .Some(sarr) => {
+            if !(xb_ai.opf_jkind(sarr) is .Array) { return .Err("starts") }
+            let it = sarr
+            loop {
+                let s_opt = xb_ai.opf_next_elem(mut it)
+                let .Some(sc) = s_opt else { break }
+                let id = xb_ai.opf_req_str(sc, "id")?
+                let scx: i32 = match xb_ai.opf_jget(sc, "start") {
+                    .Some(a) => xb_ai.opf_arr_i64(a, 0u64).to_i32(),
+                    .None => 0i32,
+                }
+                let scz: i32 = match xb_ai.opf_jget(sc, "start") {
+                    .Some(a) => xb_ai.opf_arr_i64(a, 1u64).to_i32(),
+                    .None => 0i32,
+                }
+                let pieces: Vec<(i32, i32, i32, i32, i32, i32)> = []
+                match xb_ai.opf_jget(sc, "pieces") {
+                    .Some(parr) => {
+                        let pit = parr
+                        loop {
+                            let b_opt = xb_ai.opf_next_elem(mut pit)
+                            let .Some(bc) = b_opt else { break }
+                            let a0 = xb_ai.opf_arr_i64(bc, 0u64).to_i32()
+                            let b0 = xb_ai.opf_arr_i64(bc, 1u64).to_i32()
+                            let c0 = xb_ai.opf_arr_i64(bc, 2u64).to_i32()
+                            let a1 = xb_ai.opf_arr_i64(bc, 3u64).to_i32()
+                            let b1 = xb_ai.opf_arr_i64(bc, 4u64).to_i32()
+                            let c1 = xb_ai.opf_arr_i64(bc, 5u64).to_i32()
+                            pieces.push((a0, b0, c0, a1, b1, c1))
+                        }
+                    },
+                    .None => {},
+                }
+                starts.push(OpfStart { id, cx: scx, cz: scz, pieces })
+            }
+        },
+    }
+    let ids: Vec<str> = []
+    for i in 0..starts.len() {
+        ids.push(starts[i].id.clone())
+    }
+    ids.sort()
+    let uniq: Vec<str> = []
+    for i in 0..ids.len() {
+        if i == 0u64 || ids[i] != uniq[uniq.len() - 1u64] { uniq.push(ids[i].clone()) }
+    }
+
+    let in_fortress_start = false
+    for i in 0..starts.len() {
+        if starts[i].id == "minecraft:fortress" && opf_start_in_hull(starts[i], px, py, pz) {
+            in_fortress_start = true
+        }
+    }
+    let fortress = cat == 0i32 && floor_nether && in_fortress_start
+
+    let label = "biome"
+    let list: Vec<OpfSpawnEntry> = []
+    if fortress {
+        label = "fortress"
+        list = opf_struct_spawns("minecraft:fortress", "monster")
+    } else {
+        let found = false
+        for i in 0..uniq.len() {
+            if found { break }
+            let id = uniq[i]
+            let cats = opf_struct_cats(id)
+            let has_cat = false
+            for j in 0..cats.len() {
+                if cats[j] == cat_name { has_cat = true }
+            }
+            if !has_cat { continue }
+            let piece_box = opf_struct_override_piece(id)
+            let covers = false
+            for si in 0..starts.len() {
+                if starts[si].id == id {
+                    if piece_box {
+                        if opf_start_has_piece(starts[si], px, py, pz) { covers = true }
+                    } else {
+                        if opf_start_in_hull(starts[si], px, py, pz) { covers = true }
+                    }
+                }
+            }
+            if covers {
+                let sp = opf_struct_spawns(id, cat_name)
+                if sp.len() > 0u64 {
+                    label = id.clone()
+                    list = sp
+                }
+                found = true
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("fortress ${xb_ai.opf_b01(fortress)}\n")
+    out.push_str("mobs ${label}\n")
+    if label == "biome" {
+        out.push_str("pick -\nrng -\n")
+    } else {
+        let rng = xb_rng.LegacyRandom.new(rng_seed)
+        let total: i32 = 0i32
+        for i in 0..list.len() { total += list[i].weight }
+        if total <= 0i32 {
+            out.push_str("pick none\n")
+        } else {
+            let selection = rng.next_int_bounded(total)
+            let sel = selection
+            let picked = false
+            for i in 0..list.len() {
+                if picked { break }
+                sel -= list[i].weight
+                if sel < 0i32 {
+                    out.push_str("pick ${list[i].type_name} ${list[i].min_count} ${list[i].max_count}\n")
+                    picked = true
+                }
+            }
+            if !picked {
+                out.push_str("pick none\n")
+            }
+        }
+        out.push_str("rng ${rng.next_int_bounded(1000000007i32)}\n")
+    }
+    for i in 0..uniq.len() {
+        let id = uniq[i]
+        let piece = false
+        for si in 0..starts.len() {
+            if starts[si].id == id && opf_start_has_piece(starts[si], px, py, pz) {
+                piece = true
+            }
+        }
+        out.push_str("piece ${id} ${xb_ai.opf_b01(piece)}\n")
+    }
+    let s = out.to_str() ?? ""
+    .Ok(s.trim().clone())
+}
+
+pub fn opf_spawn_run_case(case: std.json.Cursor) -> Result<str, str> {
+    let mode = xb_ai.opf_req_str(case, "mode")?
+    if mode == "cap" { return opf_spawn_cap_case(case) }
+    if mode == "pos" { return opf_spawn_pos_case(case) }
+    if mode == "global" { return opf_spawn_global_case(case) }
+    if mode == "dark" { return opf_spawn_dark_case(case) }
+    if mode == "structure" { return opf_spawn_structure_case(case) }
+    .Err("unsupported mode $mode")
+}
+
+
+pub fn opf_spawn_geometry_check(c: std.json.Cursor) -> Result<(), str> {
+    if !xb_ai.opf_json_ok(c) {
+        return .Err(xb_ai.opf_json_error(c))
+    }
+    let _ = xb_ai.opf_opt_i64(c, "seed")
+    let _ = xb_ai.opf_opt_str(c, "dim")
+    .Ok(())
+}

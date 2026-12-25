@@ -1,0 +1,340 @@
+/// Unit and VM-fuzz tests for `xb_chat`.
+namespace xb_chat
+
+test "abi_version matches HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+}
+
+test "load initializes default format and reload preserves overrides" {
+    let ctx = xb_api.HotPluginContext.new("xb_chat")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view(KEY_FORMAT) is .Some(f) && f == DEFAULT_FORMAT
+    assert ctx.kv.get_view(KEY_TEAM_PREFIX) is .Some(p) && p == DEFAULT_TEAM_PREFIX
+    assert ctx.flags.lookup(FLAG_ENABLED) is .Some(e) && e
+    assert ctx.flags.lookup(FLAG_COLOR_IN_CHAT) is .Some(c) && !c
+
+    // Override via /chat format and /chat disable, then reload.
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 1u64)
+    ctx.actor_name = "Admin"
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/chat format <{prefix}{name}> {color}{message}"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("Chat format updated")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2u64, 1u64)
+    ctx.actor_name = "Admin"
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/chat disable"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+
+    ctx.reload_count = 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 3u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view(KEY_FORMAT) is .Some(f2) && f2 == "<{prefix}{name}> {color}{message}"
+    assert ctx.flags.lookup(FLAG_ENABLED) is .Some(e2) && !e2
+}
+
+test "prefix suffix chatcolor composition and group format override" {
+    let ctx = xb_api.HotPluginContext.new("xb_chat")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 2u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 10u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Alice"
+    ctx.meta_prefix = "&6[VIP] "
+    ctx.meta_suffix = " &8[EU]"
+    ctx.meta_chat_color = "&a"
+    ctx.text_arg = "hello world"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "§6[VIP] Alice §8[EU]: §ahello world"
+
+    // Group-specific format overrides default format case-insensitively.
+    ctx.kv.insert(xb_api.own_str("group:alice"), xb_api.own_str("VIP"))
+    ctx.kv.insert(xb_api.own_str("group_fmt:vip"), xb_api.own_str("{prefix}{name} » {color}{message}"))
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 11u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Alice"
+    ctx.meta_prefix = "&6[VIP] "
+    ctx.meta_chat_color = "&f"
+    ctx.text_arg = "hi {prefix}"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    // Player message containing {prefix} must not be re-expanded.
+    assert ctx.reply_text == "§6[VIP] Alice » §fhi {prefix}"
+}
+
+test "legacy and hex colors respect sender permission" {
+    let ctx = xb_api.HotPluginContext.new("xb_chat")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Unprivileged sender cannot translate & codes or inject raw § codes.
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 1u64, 1u64)
+    ctx.actor_name = "Guest"
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "&aHi &#FF5500Tom & Jerry §cbad"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "Guest: &aHi &#FF5500Tom & Jerry bad"
+
+    // Operator gets legacy & -> § and &#RRGGBB -> §x§r§r§g§g§b§b translation.
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 2u64, 1u64)
+    ctx.actor_name = "Mod"
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = "&AHi &#FF5500Tom & Jerry"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "Mod: §aHi §x§f§f§5§5§0§0Tom & Jerry"
+
+    // Global color_in_chat flag enables formatting for regular players.
+    ctx.flags.insert(xb_api.own_str(FLAG_COLOR_IN_CHAT), true)
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 3u64, 1u64)
+    ctx.actor_name = "Player"
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "&bCool &k!"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "Player: §bCool §k!"
+}
+
+test "team prefix routing and /chat toggle modes" {
+    let ctx = xb_api.HotPluginContext.new("xb_chat")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 2u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Leading @ routes to team chat.
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 1u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "@rush mid"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "[Team] Alice: rush mid"
+
+    // Bare @ cancels with usage notice.
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 2u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "@   "
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert ctx.actions.len() == 1
+
+    // /chat team toggles mode on via /autoteamchat:chat alias too.
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 3u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "/autoteamchat:chat team"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("TEAM")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 4u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "on my way"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "[Team] Alice: on my way"
+
+    // /chat global returns to normal chat.
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 5u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "/chat global"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("GLOBAL")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 6u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "gg"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "Alice: gg"
+
+    // Bare /chat flips mode on; quit clears it.
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 7u64, 2u64)
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "/chat"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert is_team_chat_enabled(ctx, "Alice")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, 8u64, 1u64)
+    ctx.actor_name = "Alice"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !is_team_chat_enabled(ctx, "Alice")
+}
+
+test "player mention highlighting matches exact words without double-prefixing" {
+    let ctx = xb_api.HotPluginContext.new("xb_chat")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 3u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 1u64, 3u64)
+    ctx.actor_name = "Alice"
+    ctx.meta_chat_color = "&7"
+    ctx.online_players.push(xb_api.own_str("Alice"))
+    ctx.online_players.push(xb_api.own_str("Bob"))
+    ctx.online_players.push(xb_api.own_str("Charlie"))
+    ctx.text_arg = "hey @bob and charlie, not Bobby"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "Alice: §7hey §e@bob§r§7 and §echarlie§r§7, not Bobby"
+}
+
+test "anti-spam cooldown throttles rapid messages for non-ops" {
+    let ctx = xb_api.HotPluginContext.new("xb_chat")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 2u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 2u64)
+    ctx.actor_name = "Admin"
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/chat cooldown 20"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view(KEY_COOLDOWN_TICKS) is .Some(cd) && cd == "20"
+
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 100u64, 2u64)
+    ctx.actor_id = 5u64
+    ctx.actor_name = "Spammer"
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "first"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "Spammer: first"
+    assert ctx.counters.lookup("cooldown:spammer") is .Some(until) && until == 120i64
+
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 110u64, 2u64)
+    ctx.actor_id = 5u64
+    ctx.actor_name = "Spammer"
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "too soon"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert ctx.actions.len() == 1
+
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 120u64, 2u64)
+    ctx.actor_id = 5u64
+    ctx.actor_name = "Spammer"
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "ok now"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "Spammer: ok now"
+}
+
+test "non-ops cannot override chat format or toggle enable" {
+    let ctx = xb_api.HotPluginContext.new("xb_chat")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 1u64)
+    ctx.actor_name = "Guest"
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "/chat format hacked"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("permission")
+    assert ctx.kv.get_view(KEY_FORMAT) is .Some(f) && f == DEFAULT_FORMAT
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2u64, 1u64)
+    ctx.actor_name = "Guest"
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = "/chat disable"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("permission")
+    assert is_plugin_enabled(ctx)
+}
+
+priv fn fuzz_ascii_msg(ops: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(ops.len())
+    for i in 0..ops.len() {
+        let ch = (ops[i] % 95u8) + 32u8
+        b.push_byte(ch)
+    }
+    b.into_str_lossy()
+}
+
+priv fn run_chat_fuzz(ops: [u8]) -> (u64, u64, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_chat")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 2u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    let formatted_count: u64 = 0u64
+    let cancelled_count: u64 = 0u64
+    let msg = fuzz_ascii_msg(ops)
+
+    let split_len = if ops.len() > 24u64 { 24u64 } else { ops.len() }
+    for step in 0u64..split_len {
+        let code = ops[step].to_u64() % 5u64
+        if code == 0u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, step + 1u64, 2u64)
+            ctx.actor_id = 1u64
+            ctx.actor_name = "Alice"
+            ctx.actor_op_level = (ops[step] % 3u8)
+            ctx.online_players.push(xb_api.own_str("Alice"))
+            ctx.online_players.push(xb_api.own_str("Bob"))
+            ctx.text_arg = msg.clone()
+            let ret = handle_event(mut ctx)
+            if ret == xb_api.HOT_RET_CANCEL {
+                cancelled_count += 1u64
+            } else {
+                formatted_count += 1u64
+                if ctx.actor_op_level < 2u8 && !ctx.reply_text.contains("§e") {
+                    assert !ctx.reply_text.contains("§")
+                }
+            }
+        } else if code == 1u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, step + 1u64, 2u64)
+            ctx.actor_name = "Alice"
+            ctx.text_arg = "/chat"
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            assert ctx.handled_command
+        } else if code == 2u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, step + 1u64, 2u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+        } else if code == 3u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, step + 1u64, 2u64)
+            ctx.actor_id = 2u64
+            ctx.actor_name = "Bob"
+            ctx.text_arg = "&aHello &#123456@Alice"
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            formatted_count += 1u64
+        } else {
+            ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, step + 1u64, 1u64)
+            ctx.actor_name = "Alice"
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            assert !is_team_chat_enabled(ctx, "Alice")
+        }
+    }
+
+    (formatted_count, cancelled_count, ctx.events_handled)
+}
+
+/// Pure-Blood VM-fuzzable determinism and color-safety invariant test.
+test "fuzz xb_chat formatting and reload determinism" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(48u64)
+    let r1 = run_chat_fuzz(ops.view_of())
+    let r2 = run_chat_fuzz(ops.view_of())
+    assert r1 == r2
+}
+
+test "xb_chat applies rainbow meta_chat_color and clears cooldown on quit" {
+    let ctx = xb_api.HotPluginContext.new("xb_chat")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    ctx.kv.insert(xb_api.own_str(KEY_COOLDOWN_TICKS), xb_api.own_str("40"))
+
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 100u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.meta_prefix = xb_api.own_str("&c[Admin] ")
+    ctx.meta_chat_color = xb_api.own_str("rainbow")
+    ctx.text_arg = xb_api.own_str("hi")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "§c[Admin] Alice: §ch§6i"
+    assert ctx.counters.contains("cooldown:alice")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, 105u64, 0u64)
+    ctx.actor_name = xb_api.own_str("Alice")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !ctx.counters.contains("cooldown:alice")
+}

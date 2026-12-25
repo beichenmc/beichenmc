@@ -1,0 +1,244 @@
+/// Thin CLI driver for the `brew`, `enchant`, and `item` differential parity oracles.
+/// Delegates all JSON parsing, registry building, brewing/enchanting/item case execution
+/// to `xb_player` (over `xb_menu`).
+namespace xb_probe
+
+priv fn obe_eprintln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn obe_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn obe_data_dir(resources_dir: str) -> str needs { std.sys.Fs } {
+    let c1 = "${resources_dir}/../../../vanilla-data"
+    if obe_exists("${c1}/data/items.json") {
+        return c1
+    }
+    if obe_exists("vanilla-data/data/items.json") {
+        return "vanilla-data"
+    }
+    if obe_exists("../vanilla-data/data/items.json") {
+        return "../vanilla-data"
+    }
+    if obe_exists("beichenmc/vanilla-data/data/items.json") {
+        return "beichenmc/vanilla-data"
+    }
+    "vanilla-data"
+}
+
+priv fn obe_read_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("read error"),
+        std.Malformed { .. } => .Err("stream did not contain valid UTF-8"),
+    }
+}
+
+priv fn obe_load_reg(
+    dir: str,
+    items: xb_data.ItemRegistry,
+    tags: xb_data.TagRegistry,
+) -> Result<xb_menu.EnchantmentRegistry, str> needs { std.sys.Fs } {
+    let path = "${dir}/data/synced_registries.json"
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("read error"),
+    }
+    xb_player.obe_load_reg_from_bytes(bytes.view_of(), path, items, tags)
+}
+
+priv fn obe_load_brewing_book(
+    dir: str,
+    items: xb_data.ItemRegistry,
+    tags: xb_data.TagRegistry,
+) -> Result<xb_menu.RecipeBook, str> needs { std.sys.Fs } {
+    let path = "${dir}/menu/brewing.json"
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("read error"),
+    }
+    xb_player.obe_load_brewing_book_from_bytes(bytes.view_of(), items, tags)
+}
+
+priv fn obe_load_lang(dir: str) -> Map<str, str> needs { std.sys.Fs } {
+    match obe_read_text("${dir}/data/en_us.json") {
+        .Ok(t) => xb_player.obe_load_lang_from_json(t),
+        .Err(_) => Map.new(),
+    }
+}
+
+priv fn obe_load_facts(path: str) -> Result<xb_player.ObeFacts, str> needs { std.sys.Fs } {
+    let text = obe_read_text(path)?
+    xb_player.obe_load_facts_from_json(text)
+}
+
+priv fn obe_load_damage_type_names(dir: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let text = obe_read_text("${dir}/data/synced_registries.json")?
+    xb_player.obe_load_damage_type_names_from_json(text)
+}
+
+pub fn run_oracle_brew(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3u64 {
+        obe_eprintln("usage: parity-probe brew <resources dir> <cases.jsonl> <out.txt>")
+        return 2u8
+    }
+    let cases_path = args[1]
+    let out_path = args[2]
+    let text = match obe_read_text(cases_path) {
+        .Ok(t) => t,
+        .Err(e) => {
+            obe_eprintln("parity-probe: ${cases_path}: $e")
+            return 2u8
+        },
+    }
+    let dir = obe_data_dir(args[0])
+    let items = try {
+        xb_data.ItemRegistry.load(dir)?
+    } catch {
+        e => { obe_eprintln("parity-probe: ${cases_path}: ${std.text.show(e)}"); return 2u8 },
+    }
+    let regs = try {
+        xb_data.ProtocolRegistries.load(dir)?
+    } catch {
+        e => { obe_eprintln("parity-probe: ${cases_path}: ${std.text.show(e)}"); return 2u8 },
+    }
+    let tags = try {
+        xb_data.TagRegistry.load(dir)?
+    } catch {
+        e => { obe_eprintln("parity-probe: ${cases_path}: ${std.text.show(e)}"); return 2u8 },
+    }
+    let book = match obe_load_brewing_book(dir, items, tags) {
+        .Ok(b) => b,
+        .Err(e) => { obe_eprintln("parity-probe: ${cases_path}: $e"); return 2u8 },
+    }
+    let lines = text.lines()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128u64)
+    let index = 0u64
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.trim().is_empty() {
+            continue
+        }
+        out.push_str("case ${index}\n")
+        index += 1u64
+        match xb_player.obe_brew_run_case_json(line, items, regs, book) {
+            .Ok(v) => { out.push_str(v); out.push_byte(10u8) },
+            .Err(e) => out.push_str("error ${e}\n"),
+        }
+    }
+    let out_text = out.to_str() ?? ""
+    try { std.sys.write_text(out_path, out_text)? } catch { std.sys.IoError { .. } => { obe_eprintln("parity-probe: ${out_path}: write error"); return 2u8 } }
+    0u8
+}
+
+pub fn run_oracle_enchant(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3u64 {
+        obe_eprintln("usage: parity-probe enchant <resources dir> <cases.jsonl> <out.txt>")
+        return 2u8
+    }
+    let cases_path = args[1]
+    let out_path = args[2]
+    let text = match obe_read_text(cases_path) {
+        .Ok(t) => t,
+        .Err(e) => {
+            obe_eprintln("parity-probe: ${cases_path}: $e")
+            return 2u8
+        },
+    }
+    let dir = obe_data_dir(args[0])
+    let items = try {
+        xb_data.ItemRegistry.load(dir)?
+    } catch {
+        e => { obe_eprintln("parity-probe: ${cases_path}: ${std.text.show(e)}"); return 2u8 },
+    }
+    let blocks = try {
+        xb_data.BlockRegistry.load(dir)?
+    } catch {
+        e => { obe_eprintln("parity-probe: ${cases_path}: ${std.text.show(e)}"); return 2u8 },
+    }
+    let tags = try {
+        xb_data.TagRegistry.load(dir)?
+    } catch {
+        e => { obe_eprintln("parity-probe: ${cases_path}: ${std.text.show(e)}"); return 2u8 },
+    }
+    let reg = match obe_load_reg(dir, items, tags) {
+        .Ok(r) => r,
+        .Err(e) => { obe_eprintln("parity-probe: ${cases_path}: $e"); return 2u8 },
+    }
+    let lang = obe_load_lang(dir)
+    let lines = text.lines()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128u64)
+    let index = 0u64
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.trim().is_empty() {
+            continue
+        }
+        out.push_str("case ${index}\n")
+        index += 1u64
+        match xb_player.obe_enchant_run_case_json(line, items, blocks, tags, reg, lang) {
+            .Ok(v) => { out.push_str(v); out.push_byte(10u8) },
+            .Err(e) => out.push_str("error ${e}\n"),
+        }
+    }
+    let out_text = out.to_str() ?? ""
+    try { std.sys.write_text(out_path, out_text)? } catch { std.sys.IoError { .. } => { obe_eprintln("parity-probe: ${out_path}: write error"); return 2u8 } }
+    0u8
+}
+
+pub fn run_oracle_item(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3u64 {
+        obe_eprintln("usage: parity-probe item <resources dir> <cases.jsonl> <out.txt>")
+        return 2u8
+    }
+    let cases_path = args[1]
+    let out_path = args[2]
+    let text = match obe_read_text(cases_path) {
+        .Ok(t) => t,
+        .Err(e) => {
+            obe_eprintln("parity-probe: ${cases_path}: $e")
+            return 2u8
+        },
+    }
+    let facts_path = "${args[0]}/facts.json"
+    let facts = match obe_load_facts(facts_path) {
+        .Ok(f) => f,
+        .Err(e) => { obe_eprintln("parity-probe: ${facts_path}: $e"); return 2u8 },
+    }
+    let dir = obe_data_dir(args[0])
+    let items = try {
+        xb_data.ItemRegistry.load(dir)?
+    } catch {
+        e => { obe_eprintln("parity-probe: ${cases_path}: ${std.text.show(e)}"); return 2u8 },
+    }
+    let tags = try {
+        xb_data.TagRegistry.load(dir)?
+    } catch {
+        e => { obe_eprintln("parity-probe: ${cases_path}: ${std.text.show(e)}"); return 2u8 },
+    }
+    let dt_names = match obe_load_damage_type_names(dir) {
+        .Ok(v) => v,
+        .Err(e) => { obe_eprintln("parity-probe: ${cases_path}: $e"); return 2u8 },
+    }
+    let lines = text.lines()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128u64)
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.trim().is_empty() {
+            continue
+        }
+        out.push_str("case ${li}\n")
+        match xb_player.obe_item_run_case_json(line, facts, items, tags, dt_names) {
+            .Ok(v) => { out.push_str(v); out.push_byte(10u8) },
+            .Err(e) => out.push_str("error ${e}\n"),
+        }
+    }
+    let out_text = out.to_str() ?? ""
+    try { std.sys.write_text(out_path, out_text)? } catch { std.sys.IoError { .. } => { obe_eprintln("parity-probe: ${out_path}: write error"); return 2u8 } }
+    0u8
+}

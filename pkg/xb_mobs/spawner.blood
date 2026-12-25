@@ -1,0 +1,510 @@
+/// Vanilla MC 26.4 natural mob spawning, category mobcap enforcement, and despawn rules.
+namespace xb_mobs
+
+pub const SOFT_DESPAWN_NO_ACTION_TICKS: u32 = 600u32
+
+/// Candidate spawn probe evaluated by `MobSpawnerEngine`.
+@derive(Copy, Show)
+pub struct SpawnCandidate {
+    pub kind: MobKind,
+    pub pos: xb_math.BlockPos,
+    pub block_light: u8,
+    pub sky_light: u8,
+    pub is_night: bool,
+    pub surface_solid: bool,
+}
+
+/// Outcome of validating a `SpawnCandidate` against vanilla rules.
+@derive(Copy, Eq, Show)
+pub enum SpawnRejectReason {
+    Accepted
+    GameruleDisabled
+    PeacefulDifficulty
+    MobCapReached
+    TooCloseToPlayer
+    TooFarFromPlayer
+    InvalidSurface
+    TooBright
+}
+
+/// Vanilla chunk-scaled mobcap & natural spawning rule engine.
+@derive(Copy, Eq, Show)
+pub struct MobSpawnerEngine {
+    pub eligible_chunks: u64,
+}
+
+pub fn MobSpawnerEngine.new(eligible_chunks: u64) -> MobSpawnerEngine {
+    MobSpawnerEngine { eligible_chunks }
+}
+
+/// Computes the scaled mobcap `category.cap() * eligible_chunks / 289`.
+pub fn MobSpawnerEngine.category_cap(eng: MobSpawnerEngine, cat: MobCategory) -> u32 {
+    let base = cat.cap().to_u64()
+    if base == 0 {
+        return 0u32
+    }
+    ((base * eng.eligible_chunks) / MOB_CHUNK_AREA_DENOM).to_u32()
+}
+
+priv fn nearest_player_dist_sq(
+    players: [PlayerSnapshot],
+    x: f64,
+    y: f64,
+    z: f64,
+) -> Option<f64> {
+    let found = false
+    let best: f64 = 0.0
+    for i in 0..players.len() {
+        let p = players[i]
+        if !p.alive {
+            continue
+        }
+        let dx = p.x - x
+        let dy = p.y - y
+        let dz = p.z - z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if !found || d2 < best {
+            best = d2
+            found = true
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+/// Validates `cand` against gamerule, difficulty, category mobcap, player distance band
+/// (`24..=128` blocks), solid surface, and vanilla light level thresholds.
+pub fn MobSpawnerEngine.evaluate_spawn(
+    eng: MobSpawnerEngine,
+    mobs: MobWorld,
+    players: [PlayerSnapshot],
+    cand: SpawnCandidate,
+    rules: xb_rules.GameRules,
+    difficulty: u8,
+) -> SpawnRejectReason {
+    if !rules.do_mob_spawning {
+        return .GameruleDisabled
+    }
+    let spec = mob_spec(cand.kind)
+    if spec.category == .Monster && difficulty == 0u8 {
+        return .PeacefulDifficulty
+    }
+    if !cand.surface_solid {
+        return .InvalidSurface
+    }
+    if spec.category.cap() > 0u32 {
+        let cap = eng.category_cap(spec.category)
+        if cap == 0u32 || mobs.count_in_category(spec.category) >= cap {
+            return .MobCapReached
+        }
+    }
+
+    let sx = cand.pos.x.to_f64() + 0.5
+    let sy = cand.pos.y.to_f64()
+    let sz = cand.pos.z.to_f64() + 0.5
+    let .Some(dist_sq) = nearest_player_dist_sq(players, sx, sy, sz) else {
+        return .TooFarFromPlayer
+    }
+    if dist_sq < MOB_SPAWN_MIN_DISTANCE * MOB_SPAWN_MIN_DISTANCE {
+        return .TooCloseToPlayer
+    }
+    if dist_sq > MOB_DESPAWN_DISTANCE * MOB_DESPAWN_DISTANCE {
+        return .TooFarFromPlayer
+    }
+
+    if spec.category == .Monster {
+        if cand.block_light > 0u8 {
+            return .TooBright
+        }
+        if !cand.is_night && cand.sky_light > 7u8 {
+            return .TooBright
+        }
+    } else if spec.category == .Creature {
+        if cand.block_light < 9u8 && cand.sky_light < 9u8 {
+            return .TooBright
+        }
+    }
+
+    .Accepted
+}
+
+/// Evaluates `cand` and spawns the mob at block center if accepted.
+pub fn MobSpawnerEngine.try_spawn(
+    eng: MobSpawnerEngine,
+    mut mobs: MobWorld,
+    players: [PlayerSnapshot],
+    cand: SpawnCandidate,
+    rules: xb_rules.GameRules,
+    difficulty: u8,
+) -> Option<u32> {
+    if eng.evaluate_spawn(mobs, players, cand, rules, difficulty) != .Accepted {
+        return .None
+    }
+    let id = mobs.spawn_mob(
+        cand.kind,
+        cand.pos.x.to_f64() + 0.5,
+        cand.pos.y.to_f64(),
+        cand.pos.z.to_f64() + 0.5,
+    )
+    .Some(id)
+}
+
+// ---------------------------------------------------------------------------
+// Natural spawner data tables (biome lists, structure entries, per-type rules)
+// ---------------------------------------------------------------------------
+
+/// One weighted `SpawnerData` entry of a biome or structure spawn list.
+@derive(Copy, Show)
+pub struct SpawnerEntry {
+    pub kind: MobKind,
+    pub min_count: i32,
+    pub max_count: i32,
+    pub weight: i32,
+}
+
+/// One biome `spawn_costs` row (`charge`, `energy_budget`).
+@derive(Copy, Show)
+pub struct MobSpawnCharge {
+    pub kind: MobKind,
+    pub charge: f64,
+    pub energy_budget: f64,
+}
+
+/// Per-biome spawn lists (flattened by category) and spawn costs.
+pub struct BiomeSpawns {
+    pub entries: Vec<SpawnerEntry>,
+    pub starts: [u32; 7],
+    pub ends: [u32; 7],
+    pub charges: Vec<MobSpawnCharge>,
+}
+
+/// All loaded biome spawn tables, keyed by biome registry name.
+pub struct NatSpawnData {
+    pub biomes: Map<str, BiomeSpawns>,
+}
+
+/// Placement type indices (`SpawnPlacements.getPlacementType`).
+pub const NS_PLACE_NO_RESTRICTIONS: u8 = 0u8
+pub const NS_PLACE_IN_WATER: u8 = 1u8
+pub const NS_PLACE_ON_GROUND: u8 = 2u8
+pub const NS_PLACE_IN_LAVA: u8 = 3u8
+
+/// `checkSpawnRules` predicate indices (`SpawnPlacements`).
+pub const NS_RULE_MOB: u8 = 0u8
+pub const NS_RULE_MONSTER: u8 = 1u8
+pub const NS_RULE_ANY_LIGHT_MONSTER: u8 = 2u8
+pub const NS_RULE_ANIMAL: u8 = 3u8
+pub const NS_RULE_SLIME: u8 = 4u8
+pub const NS_RULE_DROWNED: u8 = 5u8
+pub const NS_RULE_GHAST: u8 = 6u8
+pub const NS_RULE_NOT_NETHER_WART: u8 = 7u8
+pub const NS_RULE_ZOMBIFIED_PIGLIN: u8 = 8u8
+pub const NS_RULE_BAT: u8 = 9u8
+pub const NS_RULE_SURFACE_MONSTER: u8 = 10u8
+pub const NS_RULE_MAGMA_CUBE: u8 = 11u8
+pub const NS_RULE_SILVERFISH: u8 = 12u8
+pub const NS_RULE_OCELOT: u8 = 13u8
+
+/// `Mob.checkSpawnObstruction` mode indices.
+pub const NS_OBSTRUCT_LIQUID_AND_COLLISION: u8 = 0u8
+pub const NS_OBSTRUCT_COLLISION_ONLY: u8 = 1u8
+pub const NS_OBSTRUCT_LIQUID_ONLY: u8 = 2u8
+
+/// `PathfinderMob.checkSpawnRules` instance rule indices.
+pub const NS_INSTANCE_ALWAYS: u8 = 0u8
+pub const NS_INSTANCE_MONSTER: u8 = 1u8
+pub const NS_INSTANCE_ANIMAL: u8 = 2u8
+pub const NS_INSTANCE_GUARDIAN: u8 = 3u8
+pub const NS_INSTANCE_SILVERFISH: u8 = 4u8
+pub const NS_INSTANCE_GIANT: u8 = 5u8
+pub const NS_INSTANCE_MOOSHROOM: u8 = 6u8
+pub const NS_INSTANCE_TURTLE: u8 = 7u8
+
+pub fn BiomeSpawns.from_lists(
+    move lists: Vec<Vec<SpawnerEntry>>,
+    move charges: Vec<MobSpawnCharge>,
+) -> BiomeSpawns {
+    let entries: Vec<SpawnerEntry> = Vec.new()
+    let starts: [u32; 7] = [0u32; 7]
+    let ends: [u32; 7] = [0u32; 7]
+    for c in 0..7u64 {
+        starts[c] = entries.len().to_u32()
+        let list = lists[c]
+        for i in 0..list.len() {
+            entries.push(list[i])
+        }
+        ends[c] = entries.len().to_u32()
+    }
+    BiomeSpawns { entries, starts, ends, charges }
+}
+
+pub fn BiomeSpawns.empty() -> BiomeSpawns {
+    let lists: Vec<Vec<SpawnerEntry>> = Vec.with_capacity(7)
+    for _ in 0..7u64 {
+        lists.push(Vec.new())
+    }
+    BiomeSpawns.from_lists(move lists, Vec.new())
+}
+
+pub fn NatSpawnData.empty() -> NatSpawnData {
+    NatSpawnData { biomes: Map.new() }
+}
+
+pub fn NatSpawnData.insert(mut d: NatSpawnData, name: str, move b: BiomeSpawns) {
+    d.biomes.insert(name.clone(), move b)
+}
+
+pub fn NatSpawnData.lookup(d: NatSpawnData, name: str) -> Option<view BiomeSpawns> {
+    d.biomes.get_view(name)
+}
+
+priv fn ns_entry(kind: MobKind, min_count: i32, max_count: i32, weight: i32) -> SpawnerEntry {
+    SpawnerEntry { kind, min_count, max_count, weight }
+}
+
+/// Built-in fallback spawn lists used when the vanilla biome JSON is absent.
+pub fn NatSpawnData.fallback() -> NatSpawnData {
+    let d = NatSpawnData.empty()
+
+    // Plains
+    let m: Vec<SpawnerEntry> = []
+    m.push(ns_entry(.Spider, 4, 4, 100))
+    m.push(ns_entry(.Zombie, 4, 4, 90))
+    m.push(ns_entry(.Skeleton, 4, 4, 100))
+    m.push(ns_entry(.Creeper, 4, 4, 100))
+    m.push(ns_entry(.Slime, 4, 4, 100))
+    m.push(ns_entry(.Enderman, 1, 4, 10))
+    m.push(ns_entry(.Witch, 1, 1, 5))
+    let c: Vec<SpawnerEntry> = []
+    c.push(ns_entry(.Sheep, 4, 4, 12))
+    c.push(ns_entry(.Pig, 4, 4, 10))
+    c.push(ns_entry(.Chicken, 4, 4, 10))
+    c.push(ns_entry(.Cow, 4, 4, 8))
+    c.push(ns_entry(.Horse, 2, 6, 5))
+    let pl: Vec<Vec<SpawnerEntry>> = Vec.with_capacity(7)
+    pl.push(move m)
+    pl.push(move c)
+    for _ in 2..7u64 { pl.push(Vec.new()) }
+    d.insert("minecraft:plains", BiomeSpawns.from_lists(move pl, Vec.new()))
+
+    // Swamp
+    let m2: Vec<SpawnerEntry> = []
+    m2.push(ns_entry(.Spider, 4, 4, 100))
+    m2.push(ns_entry(.Zombie, 4, 4, 95))
+    m2.push(ns_entry(.ZombieVillager, 1, 1, 5))
+    m2.push(ns_entry(.Skeleton, 4, 4, 70))
+    m2.push(ns_entry(.Creeper, 4, 4, 100))
+    m2.push(ns_entry(.Slime, 4, 4, 100))
+    m2.push(ns_entry(.Enderman, 1, 4, 10))
+    m2.push(ns_entry(.Witch, 1, 1, 5))
+    let c2: Vec<SpawnerEntry> = []
+    c2.push(ns_entry(.Sheep, 4, 4, 12))
+    c2.push(ns_entry(.Pig, 4, 4, 10))
+    c2.push(ns_entry(.Chicken, 4, 4, 10))
+    c2.push(ns_entry(.Cow, 4, 4, 8))
+    let sw: Vec<Vec<SpawnerEntry>> = Vec.with_capacity(7)
+    sw.push(move m2)
+    sw.push(move c2)
+    for _ in 2..7u64 { sw.push(Vec.new()) }
+    d.insert("minecraft:swamp", BiomeSpawns.from_lists(move sw, Vec.new()))
+
+    // Ocean / Deep ocean
+    for bname in ["minecraft:ocean", "minecraft:deep_ocean"] {
+        let m3: Vec<SpawnerEntry> = []
+        m3.push(ns_entry(.Spider, 4, 4, 100))
+        m3.push(ns_entry(.Zombie, 4, 4, 95))
+        m3.push(ns_entry(.ZombieVillager, 1, 1, 5))
+        m3.push(ns_entry(.Skeleton, 4, 4, 100))
+        m3.push(ns_entry(.Creeper, 4, 4, 100))
+        m3.push(ns_entry(.Slime, 4, 4, 100))
+        m3.push(ns_entry(.Enderman, 1, 4, 10))
+        m3.push(ns_entry(.Witch, 1, 1, 5))
+        m3.push(ns_entry(.Drowned, 1, 1, 5))
+        let wc: Vec<SpawnerEntry> = []
+        wc.push(ns_entry(.Squid, 1, 4, 1))
+        let wa: Vec<SpawnerEntry> = []
+        wa.push(ns_entry(.Cod, 3, 6, 10))
+        let oc: Vec<Vec<SpawnerEntry>> = Vec.with_capacity(7)
+        oc.push(move m3)
+        oc.push(Vec.new())
+        oc.push(Vec.new())
+        oc.push(Vec.new())
+        oc.push(move wc)
+        oc.push(move wa)
+        oc.push(Vec.new())
+        d.insert(bname, BiomeSpawns.from_lists(move oc, Vec.new()))
+    }
+
+    // Nether wastes
+    let m4: Vec<SpawnerEntry> = []
+    m4.push(ns_entry(.Ghast, 4, 4, 50))
+    m4.push(ns_entry(.ZombifiedPiglin, 4, 4, 100))
+    m4.push(ns_entry(.Enderman, 4, 4, 1))
+    m4.push(ns_entry(.Piglin, 4, 4, 15))
+    let nw: Vec<Vec<SpawnerEntry>> = Vec.with_capacity(7)
+    nw.push(move m4)
+    for _ in 1..7u64 { nw.push(Vec.new()) }
+    d.insert("minecraft:nether_wastes", BiomeSpawns.from_lists(move nw, Vec.new()))
+
+    // The End
+    let m5: Vec<SpawnerEntry> = []
+    m5.push(ns_entry(.Enderman, 4, 4, 10))
+    let en: Vec<Vec<SpawnerEntry>> = Vec.with_capacity(7)
+    en.push(move m5)
+    for _ in 1..7u64 { en.push(Vec.new()) }
+    d.insert("minecraft:the_end", BiomeSpawns.from_lists(move en, Vec.new()))
+
+    d
+}
+
+/// Weighted pick over `entries[start..end]` (`WeightedList.getRandom`).
+pub fn pick_spawner_entry(
+    entries: [SpawnerEntry],
+    start: u32,
+    end: u32,
+    mut rng: xb_rng.LegacyRandom,
+) -> Option<SpawnerEntry> {
+    let total: i32 = 0
+    for i in start..end {
+        total += entries[i.to_u64()].weight
+    }
+    if total <= 0 {
+        return .None
+    }
+    let selection = rng.next_int_bounded(total)
+    for i in start..end {
+        let e = entries[i.to_u64()]
+        selection -= e.weight
+        if selection < 0 {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+/// True when the list `entries[start..end]` contains `kind`.
+pub fn spawner_list_has(
+    entries: [SpawnerEntry],
+    start: u32,
+    end: u32,
+    kind: MobKind,
+) -> bool {
+    for i in start..end {
+        if entries[i.to_u64()].kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+/// `SpawnPlacements.getPlacementType` for the kinds this server models.
+pub fn spawn_placement_of(kind: MobKind) -> u8 {
+    match kind {
+        .Squid | .GlowSquid | .Cod | .Salmon | .TropicalFish | .Pufferfish
+        | .Axolotl | .Dolphin | .Nautilus | .ZombieNautilus
+        | .Guardian | .ElderGuardian | .Drowned => NS_PLACE_IN_WATER,
+        .Strider => NS_PLACE_IN_LAVA,
+        .Shulker | .Phantom | .TraderLlama | .Warden | .Evoker | .Vindicator | .Bee
+        | .Fox | .Panda | .Illusioner | .Vex | .WanderingTrader
+        | .Allay | .CopperGolem | .Sniffer | .Tadpole => NS_PLACE_NO_RESTRICTIONS,
+        _ => NS_PLACE_ON_GROUND,
+    }
+}
+
+/// `SpawnPlacements.checkSpawnRules` predicate for the kinds this server models.
+pub fn spawn_rule_of(kind: MobKind) -> u8 {
+    match kind {
+        .Cow | .Pig | .Sheep | .Chicken | .Horse | .Cat | .Wolf | .TraderLlama
+        | .Armadillo | .Camel | .Donkey | .Frog | .Goat | .HappyGhast | .Llama
+        | .Mooshroom | .Mule | .Parrot | .PolarBear | .Rabbit | .Turtle => NS_RULE_ANIMAL,
+        .Spider | .CaveSpider | .Enderman | .Endermite | .Zombie | .Skeleton | .Creeper
+        | .Witch | .Pillager | .Ravager | .Guardian | .ElderGuardian | .WitherSkeleton
+        | .PiglinBrute | .Stray | .Bogged | .ZombieVillager | .Wither | .Warden
+        | .Vindicator | .Evoker | .Illusioner | .Vex | .ZombieNautilus
+        | .SkeletonHorse | .ZombieHorse | .Creaking | .Frostbite | .Giant => NS_RULE_MONSTER,
+        .Blaze | .Breeze | .Zoglin => NS_RULE_ANY_LIGHT_MONSTER,
+        .Slime => NS_RULE_SLIME,
+        .MagmaCube => NS_RULE_MAGMA_CUBE,
+        .Piglin | .Hoglin => NS_RULE_NOT_NETHER_WART,
+        .ZombifiedPiglin => NS_RULE_ZOMBIFIED_PIGLIN,
+        .Ghast => NS_RULE_GHAST,
+        .Drowned => NS_RULE_DROWNED,
+        .Bat => NS_RULE_BAT,
+        .Husk | .CamelHusk | .Parched => NS_RULE_SURFACE_MONSTER,
+        .Silverfish => NS_RULE_SILVERFISH,
+        .Ocelot => NS_RULE_OCELOT,
+        _ => NS_RULE_MOB,
+    }
+}
+
+/// `EntityType.canSpawnFarFromPlayer`.
+pub fn spawn_kind_can_spawn_far(kind: MobKind) -> bool {
+    match kind {
+        .Cow | .Pig | .Sheep | .Chicken | .Horse | .Cat | .Bee | .Wolf | .TraderLlama
+        | .Pillager | .Shulker | .Villager | .IronGolem
+        | .Allay | .Armadillo | .Camel | .CopperGolem | .Donkey | .Fox | .Frog
+        | .Goat | .HappyGhast | .Llama | .Mooshroom | .Mule | .Ocelot | .Panda
+        | .Parrot | .PolarBear | .Rabbit | .SkeletonHorse | .Sniffer | .SnowGolem
+        | .Strider | .Tadpole | .Turtle | .WanderingTrader => true,
+        _ => false,
+    }
+}
+
+/// `EntityType.allowedInPeaceful`.
+pub fn spawn_kind_allowed_peaceful(kind: MobKind) -> bool {
+    match kind {
+        .Piglin | .EnderDragon | .Shulker
+        | .CamelHusk | .ZombieHorse | .ZombieNautilus | .SulfurCube => true,
+        _ => mob_spec(kind).category != .Monster,
+    }
+}
+
+/// `Mob.getMaxSpawnClusterSize`.
+pub fn spawn_max_cluster(kind: MobKind) -> i32 {
+    match kind {
+        .Ghast | .Pillager | .HappyGhast => 1,
+        .Horse | .Donkey | .Mule | .SkeletonHorse | .ZombieHorse
+        | .Camel | .Llama | .TraderLlama => 6,
+        .Wolf | .Cod | .TropicalFish | .Pufferfish | .Tadpole => 8,
+        .Salmon => 5,
+        _ => 4,
+    }
+}
+
+/// `Mob.checkSpawnObstruction` mode.
+pub fn spawn_obstruction_mode(kind: MobKind) -> u8 {
+    match kind {
+        .Ravager => NS_OBSTRUCT_LIQUID_ONLY,
+        .Axolotl | .Squid | .GlowSquid | .Dolphin | .Cod | .Salmon | .Pufferfish
+        | .TropicalFish | .Tadpole | .Nautilus | .ZombieNautilus | .Strider
+        | .Guardian | .ElderGuardian | .Drowned => NS_OBSTRUCT_COLLISION_ONLY,
+        _ => NS_OBSTRUCT_LIQUID_AND_COLLISION,
+    }
+}
+
+/// `PathfinderMob.checkSpawnRules` instance rule.
+pub fn spawn_instance_rule(kind: MobKind) -> u8 {
+    match kind {
+        .Guardian | .ElderGuardian => NS_INSTANCE_GUARDIAN,
+        .Silverfish => NS_INSTANCE_SILVERFISH,
+        .Giant => NS_INSTANCE_GIANT,
+        .Mooshroom => NS_INSTANCE_MOOSHROOM,
+        .Turtle => NS_INSTANCE_TURTLE,
+        .Bee | .Hoglin | .Enderman | .Pillager | .Warden | .Axolotl | .Slime
+        | .MagmaCube | .SulfurCube | .HappyGhast | .Strider | .Nautilus
+        | .ZombieNautilus | .Creaking => NS_INSTANCE_ALWAYS,
+        _ => if mob_spec(kind).category == .Monster { NS_INSTANCE_MONSTER } else { NS_INSTANCE_ANIMAL },
+    }
+}
+
+/// `MobCategory.getDespawnDistance`.
+pub fn spawn_despawn_distance(cat: MobCategory) -> f64 {
+    match cat {
+        .WaterAmbient => 64.0,
+        _ => 128.0,
+    }
+}
+
+/// Category index used for spawn tables/counts (axolotls fold into UndergroundWater).
+pub fn spawn_category_index(cat: MobCategory) -> u64 {
+    cat.index()
+}

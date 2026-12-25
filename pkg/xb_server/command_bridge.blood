@@ -1,0 +1,272 @@
+/// Parity command bridge. The orchestrator calls `handle_parity_command` before
+/// the Stage 7 handler; it owns `/forceload` (26.4 column positions, chunk tickets,
+/// per-dimension force set) and exposes the forced-chunk predicate for Stage 6.
+namespace xb_server
+
+priv fn cb_dim_name(dim: xb_survival.SurvivalDim) -> str {
+    match dim {
+        .Overworld => "minecraft:overworld",
+        .Nether => "minecraft:the_nether",
+        .TheEnd => "minecraft:the_end",
+    }
+}
+
+priv fn cb_dim_code(dim: xb_survival.SurvivalDim) -> i64 {
+    match dim {
+        .Overworld => 0i64,
+        .Nether => 1i64,
+        .TheEnd => 2i64,
+    }
+}
+
+priv fn cb_min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+priv fn cb_max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+// ---------------------------------------------------------------------------
+// Dimension-aware chunk access
+// ---------------------------------------------------------------------------
+
+pub fn cmd_world_has_chunk(srv: ServerState, dim: xb_survival.SurvivalDim, pos: xb_math.ChunkPos) -> bool {
+    dim_has_chunk(srv, s8_dim_to_u8(dim), pos)
+}
+
+pub fn cmd_world_get_block(srv: ServerState, dim: xb_survival.SurvivalDim, pos: xb_math.BlockPos) -> u32 {
+    dim_get_block(srv, s8_dim_to_u8(dim), pos)
+}
+
+/// Ensures `pos` is present in `dim`: loads it from disk or generates it, and marks the Overworld
+/// ticket loaded so unload grace logic sees it.
+pub fn cmd_ensure_chunk_loaded(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    pos: xb_math.ChunkPos,
+) needs { xb_net.NetTransport, std.sys.Fs } {
+    if dim == .Overworld {
+        let dirty_lights = ensure_chunk_loaded_internal(mut srv, pos)
+        for i in 0..dirty_lights.len() {
+            let dl = dirty_lights[i]
+            if dl.pos != pos {
+                srv.tickets.mark_dirty(dl.pos)
+                set_world_chunk_dirty(mut srv.world, dl.pos, true)
+                let _ = srv.chunk_cache.remove(dl.pos.pack_long())
+            }
+        }
+        return
+    }
+    dim_ensure_chunk(mut srv, s8_dim_to_u8(dim), pos)
+}
+
+// ---------------------------------------------------------------------------
+// Forceload state and command
+// ---------------------------------------------------------------------------
+
+pub fn cmd_is_chunk_forced(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    pos: xb_math.ChunkPos,
+) -> bool {
+    let code = cb_dim_code(dim)
+    match srv.stage7.forced_chunks.get_view(code) {
+        .Some(set) => set.contains(pos.pack_long()),
+        .None => false,
+    }
+}
+
+priv fn cb_forced_add(mut srv: ServerState, dim: xb_survival.SurvivalDim, pos: xb_math.ChunkPos) -> bool {
+    let code = cb_dim_code(dim)
+    let set = match srv.stage7.forced_chunks.remove(code) {
+        .Some(s) => s,
+        .None => Set.new(),
+    }
+    let added = set.insert(pos.pack_long())
+    srv.stage7.forced_chunks.insert(code, move set)
+    added
+}
+
+priv fn cb_forced_remove(mut srv: ServerState, dim: xb_survival.SurvivalDim, pos: xb_math.ChunkPos) -> bool {
+    let code = cb_dim_code(dim)
+    let set = match srv.stage7.forced_chunks.remove(code) {
+        .Some(s) => s,
+        .None => Set.new(),
+    }
+    let removed = set.remove(pos.pack_long())
+    srv.stage7.forced_chunks.insert(code, move set)
+    removed
+}
+
+priv fn cb_forced_list(srv: ServerState, dim: xb_survival.SurvivalDim) -> Vec<i64> {
+    let code = cb_dim_code(dim)
+    let out: Vec<i64> = []
+    if srv.stage7.forced_chunks.get_view(code) is .Some(set) {
+        let items = set.items_view()
+        for i in 0..items.len() {
+            out.push(items[i])
+        }
+    }
+    out
+}
+
+priv fn cb_chunk_sort_key(cp: xb_math.ChunkPos) -> i64 {
+    let xu = cp.x.cast_unsigned().to_u64()
+    let zu = cp.z.cast_unsigned().to_u64()
+    (xu | (zu << 32u64)).cast_signed()
+}
+
+priv fn cb_any_player_in_dim(srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        if srv.sessions.get_view(ids[i]) is .Some(s) {
+            if !s.vitals.dead && stage10_player_dim(srv.stage10, ids[i]) == dim {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn cb_unload_dim_chunk(mut srv: ServerState, dim: xb_survival.SurvivalDim, cpos: xb_math.ChunkPos) needs { std.sys.Fs, xb_net.NetTransport } {
+    if cb_any_player_in_dim(srv, dim) || s10_dim_chunk_ticketed(srv, dim, cpos.pack_long()) {
+        return
+    }
+    dim_unload_chunks(mut srv, dim, [cpos.pack_long()])
+}
+
+/// Executes a parsed `/forceload` command in `dim` (shared by the top-level
+/// command and `/execute ... run forceload`).
+pub fn cb_forceload_ast(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    cmd: xb_commands.ForceloadCmd,
+) -> str needs { xb_net.NetTransport, std.sys.Fs } {
+    match cmd {
+        .RemoveAll => {
+            let code = cb_dim_code(dim)
+            if srv.stage7.forced_chunks.remove(code) is .Some(set) {
+                let items = set.items_view()
+                let chunks: Vec<i64> = []
+                for i in 0..items.len() {
+                    chunks.push(items[i])
+                }
+                for i in 0..chunks.len() {
+                    let cp = xb_math.ChunkPos.unpack_long(chunks[i])
+                    cb_unload_dim_chunk(mut srv, dim, cp)
+                }
+            }
+            "Unmarked all force loaded chunks in ${cb_dim_name(dim)}"
+        },
+        .QueryPos { x, z } => {
+            let cp = xb_math.ChunkPos.new(x >> 4, z >> 4)
+            if cmd_is_chunk_forced(srv, dim, cp) {
+                "Chunk at [${cp.x}, ${cp.z}] in ${cb_dim_name(dim)} is marked for force loading"
+            } else {
+                "Chunk at [${cp.x}, ${cp.z}] in ${cb_dim_name(dim)} is not marked for force loading"
+            }
+        },
+        .Query => {
+            let keys = cb_forced_list(srv, dim)
+            keys.sort_by { a, b =>
+                let ka = cb_chunk_sort_key(xb_math.ChunkPos.unpack_long(a))
+                let kb = cb_chunk_sort_key(xb_math.ChunkPos.unpack_long(b))
+                if ka < kb {
+                    Ordering.Less
+                } else if ka > kb {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+            if keys.is_empty() {
+                return "No force loaded chunks were found in ${cb_dim_name(dim)}"
+            }
+            if keys.len() == 1u64 {
+                let cp = xb_math.ChunkPos.unpack_long(keys[0])
+                return "A force loaded chunk was found in ${cb_dim_name(dim)} at: [${cp.x}, ${cp.z}]"
+            }
+            let joined = std.bytes.Bytes.with_capacity(keys.len() * 16u64)
+            for i in 0..keys.len() {
+                let cp = xb_math.ChunkPos.unpack_long(keys[i])
+                if i != 0u64 {
+                    joined.push_str(", ")
+                }
+                joined.push_str("[${cp.x}, ${cp.z}]")
+            }
+            let text = joined.into_str_lossy()
+            "${keys.len()} force loaded chunks were found in ${cb_dim_name(dim)} at: $text"
+        },
+        .Add { x1, z1, x2, z2 } | .Remove { x1, z1, x2, z2 } => {
+            let is_add = match cmd {
+                .Add { .. } => true,
+                _ => false,
+            }
+            let cx0 = cb_min_i32(x1, x2) >> 4
+            let cx1 = cb_max_i32(x1, x2) >> 4
+            let cz0 = cb_min_i32(z1, z2) >> 4
+            let cz1 = cb_max_i32(z1, z2) >> 4
+            let total = (cx1 - cx0 + 1).to_i64() * (cz1 - cz0 + 1).to_i64()
+            if total > 256i64 {
+                return "Too many chunks in the specified area (maximum 256, but specified $total)"
+            }
+            let changed: Vec<xb_math.ChunkPos> = []
+            for cz in cz0..=cz1 {
+                for cx in cx0..=cx1 {
+                    let cp = xb_math.ChunkPos.new(cx, cz)
+                    if is_add {
+                        if cb_forced_add(mut srv, dim, cp) {
+                            cmd_ensure_chunk_loaded(mut srv, dim, cp)
+                            if dim == .Overworld {
+                                let _ = srv.tickets.add_ticket(cp, .Forced, .None)
+                            }
+                            changed.push(cp)
+                        }
+                    } else {
+                        if cb_forced_remove(mut srv, dim, cp) {
+                            if dim == .Overworld {
+                                let _ = srv.tickets.remove_ticket(cp, .Forced)
+                            } else {
+                                cb_unload_dim_chunk(mut srv, dim, cp)
+                            }
+                            changed.push(cp)
+                        }
+                    }
+                }
+            }
+            let verb = if is_add { "added" } else { "removed" }
+            if changed.is_empty() {
+                return "No chunks were ${verb} for force loading"
+            }
+            if changed.len() == 1u64 {
+                let cp = changed[0]
+                if is_add {
+                    return "Marked chunk [${cp.x}, ${cp.z}] in ${cb_dim_name(dim)} to be force loaded"
+                }
+                return "Unmarked chunk [${cp.x}, ${cp.z}] in ${cb_dim_name(dim)} for force loading"
+            }
+            if is_add {
+                return "Marked ${changed.len()} chunks in ${cb_dim_name(dim)} from [$cx0, $cz0] to [$cx1, $cz1] to be force loaded"
+            }
+            return "Unmarked ${changed.len()} chunks in ${cb_dim_name(dim)} from [$cx0, $cz0] to [$cx1, $cz1] for force loading"
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// Parity command entry point. Delegates directly to the single shared Stage 7
+/// route (`handle_stage7_command`), which validates via the shared verified
+/// `xb_commands` Brigadier engine and executes real server side effects.
+pub fn handle_parity_command(
+    mut srv: ServerState,
+    cmd: str,
+) -> Option<str> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    match handle_stage7_command(mut srv, cmd, .None) {
+        .Some((reply, _)) => .Some(reply),
+        .None => .None,
+    }
+}

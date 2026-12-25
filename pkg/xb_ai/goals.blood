@@ -1,0 +1,359 @@
+/// Vanilla-style priority + mutual-exclusion flag `GoalSelector` with zero-alloc steady-state evaluation.
+namespace xb_ai
+
+pub const GOAL_FLAG_NONE: u8 = 0u8
+pub const GOAL_FLAG_MOVE: u8 = 1u8
+pub const GOAL_FLAG_LOOK: u8 = 2u8
+pub const GOAL_FLAG_JUMP: u8 = 4u8
+pub const GOAL_FLAG_TARGET: u8 = 8u8
+
+/// Built-in mob AI goals matching standard Minecraft survival behaviors.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GoalKind {
+    Float
+    Panic
+    MeleeAttack
+    RangedBowAttack
+    FollowTarget
+    RandomStroll
+    LookAtPlayer
+    Breed
+    Tempt
+    FleeSun
+    AvoidEntity
+    NearestAttackableTarget
+    HurtByTarget
+}
+
+/// One registered goal entry with priority (lower runs first), flag bitmask, active state, and cooldown.
+@derive(Copy, Eq, Show)
+pub struct GoalSlot {
+    pub priority: i32,
+    pub kind: GoalKind,
+    pub flags: u8,
+    pub active: bool,
+    pub cooldown: u32,
+}
+
+pub fn GoalSlot.new(priority: i32, kind: GoalKind, flags: u8) -> GoalSlot {
+    GoalSlot { priority, kind, flags, active: false, cooldown: 0u32 }
+}
+
+/// Per-tick sensory snapshot passed to `GoalSelector.tick` without heap allocation.
+@derive(Show)
+pub struct GoalContext {
+    pub in_water: bool,
+    pub is_panicking: bool,
+    pub in_sunlight: bool,
+    pub is_breeding: bool,
+    pub tempted_pos: Option<xb_math.BlockPos>,
+    pub avoid_pos: Option<xb_math.BlockPos>,
+    pub hurt_by_entity_id: Option<i32>,
+    pub nearest_target_entity_id: Option<i32>,
+    pub target_pos: Option<xb_math.BlockPos>,
+    pub target_eye_pos: Option<(f64, f64, f64)>,
+    pub target_dist_sq: f64,
+    pub nearest_player_eye_pos: Option<(f64, f64, f64)>,
+    pub stroll_pos: Option<xb_math.BlockPos>,
+    pub flee_sun_pos: Option<xb_math.BlockPos>,
+    pub panic_pos: Option<xb_math.BlockPos>,
+    pub follow_pos: Option<xb_math.BlockPos>,
+    pub mate_pos: Option<xb_math.BlockPos>,
+    pub melee_reach_sq: f64,
+    pub ranged_max_sq: f64,
+}
+
+pub fn GoalContext.empty() -> GoalContext {
+    GoalContext {
+        in_water: false,
+        is_panicking: false,
+        in_sunlight: false,
+        is_breeding: false,
+        tempted_pos: .None,
+        avoid_pos: .None,
+        hurt_by_entity_id: .None,
+        nearest_target_entity_id: .None,
+        target_pos: .None,
+        target_eye_pos: .None,
+        target_dist_sq: 0.0,
+        nearest_player_eye_pos: .None,
+        stroll_pos: .None,
+        flee_sun_pos: .None,
+        panic_pos: .None,
+        follow_pos: .None,
+        mate_pos: .None,
+        melee_reach_sq: 4.0,
+        ranged_max_sq: 225.0,
+    }
+}
+
+/// Concrete action intent emitted by `GoalSelector.tick` each game tick.
+@derive(Show)
+pub struct MobIntent {
+    pub move_target: Option<xb_math.BlockPos>,
+    pub look_target: Option<(f64, f64, f64)>,
+    pub want_jump: bool,
+    pub want_attack_entity_id: Option<i32>,
+    pub speed_modifier: f64,
+}
+
+pub fn MobIntent.idle() -> MobIntent {
+    MobIntent {
+        move_target: .None,
+        look_target: .None,
+        want_jump: false,
+        want_attack_entity_id: .None,
+        speed_modifier: 1.0,
+    }
+}
+
+/// Priority-ordered, mutually-exclusive goal selector.
+/// Slots remain sorted by ascending `priority` so `tick` runs in deterministic O(G) zero-alloc time.
+pub struct GoalSelector {
+    pub slots: Vec<GoalSlot>,
+    pub interruptible: Vec<bool>,
+    pub active_flags: u8,
+    pub disabled_flags: u8,
+}
+
+pub fn GoalSelector.new() -> GoalSelector {
+    GoalSelector {
+        slots: [],
+        interruptible: [],
+        active_flags: GOAL_FLAG_NONE,
+        disabled_flags: GOAL_FLAG_NONE,
+    }
+}
+
+pub fn GoalSelector.with_capacity(cap: u64) -> GoalSelector {
+    GoalSelector {
+        slots: Vec.with_capacity(cap),
+        interruptible: Vec.with_capacity(cap),
+        active_flags: GOAL_FLAG_NONE,
+        disabled_flags: GOAL_FLAG_NONE,
+    }
+}
+
+/// Registers a goal sorted deterministically by ascending `priority`.
+pub fn GoalSelector.add_goal_with_interrupt(
+    mut gs: GoalSelector,
+    priority: i32,
+    kind: GoalKind,
+    flags: u8,
+    can_interrupt: bool,
+) {
+    let slot = GoalSlot.new(priority, kind, flags)
+    gs.slots.push(slot)
+    gs.interruptible.push(can_interrupt)
+    // Stable insertion step keeping ascending priority order.
+    let idx = gs.slots.len() - 1
+    loop (i: u64 = idx) {
+        if i == 0 { break }
+        if gs.slots[i].priority < gs.slots[i - 1].priority {
+            let tmp_s = gs.slots[i]
+            gs.slots[i] = gs.slots[i - 1]
+            gs.slots[i - 1] = tmp_s
+            let tmp_i = gs.interruptible[i]
+            gs.interruptible[i] = gs.interruptible[i - 1]
+            gs.interruptible[i - 1] = tmp_i
+            continue(i - 1)
+        }
+        break
+    }
+}
+
+pub fn GoalSelector.add_goal(mut gs: GoalSelector, priority: i32, kind: GoalKind, flags: u8) {
+    gs.add_goal_with_interrupt(priority, kind, flags, true)
+}
+
+pub fn GoalSelector.set_flag_disabled(mut gs: GoalSelector, flag: u8, disabled: bool) {
+    if disabled {
+        gs.disabled_flags = gs.disabled_flags | flag
+    } else {
+        gs.disabled_flags = gs.disabled_flags & (flag ^ 255u8)
+    }
+}
+
+pub fn GoalSelector.is_kind_active(gs: GoalSelector, kind: GoalKind) -> bool {
+    for i in 0..gs.slots.len() {
+        if gs.slots[i].active && gs.slots[i].kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+pub fn GoalSelector.active_flag_mask(gs: GoalSelector) -> u8 {
+    gs.active_flags
+}
+
+priv fn can_run_goal(kind: GoalKind, ctx: GoalContext) -> bool {
+    match kind {
+        .Float => ctx.in_water,
+        .Panic => ctx.is_panicking && ctx.panic_pos.is_some(),
+        .MeleeAttack => (ctx.nearest_target_entity_id.is_some() || ctx.hurt_by_entity_id.is_some()) && ctx.target_pos.is_some(),
+        .RangedBowAttack => (ctx.nearest_target_entity_id.is_some() || ctx.hurt_by_entity_id.is_some()) && ctx.target_dist_sq <= ctx.ranged_max_sq,
+        .FollowTarget => ctx.follow_pos.is_some() || ctx.target_pos.is_some(),
+        .RandomStroll => ctx.stroll_pos.is_some(),
+        .LookAtPlayer => ctx.nearest_player_eye_pos.is_some(),
+        .Breed => ctx.is_breeding && ctx.mate_pos.is_some(),
+        .Tempt => ctx.tempted_pos.is_some(),
+        .FleeSun => ctx.in_sunlight && ctx.flee_sun_pos.is_some(),
+        .AvoidEntity => ctx.avoid_pos.is_some(),
+        .NearestAttackableTarget => ctx.nearest_target_entity_id.is_some(),
+        .HurtByTarget => ctx.hurt_by_entity_id.is_some(),
+    }
+}
+
+priv fn apply_goal_intent(kind: GoalKind, ctx: GoalContext, mut intent: MobIntent) {
+    match kind {
+        .Float => {
+            intent.want_jump = true
+        },
+        .Panic => {
+            if ctx.panic_pos is .Some(pos) {
+                intent.move_target = .Some(pos)
+                intent.speed_modifier = 1.25
+            }
+        },
+        .MeleeAttack => {
+            if ctx.target_pos is .Some(pos) {
+                intent.move_target = .Some(pos)
+                intent.speed_modifier = 1.0
+            }
+            if ctx.target_eye_pos is .Some(eye) {
+                intent.look_target = .Some(eye)
+            }
+            if ctx.target_dist_sq <= ctx.melee_reach_sq {
+                if ctx.nearest_target_entity_id is .Some(id) {
+                    intent.want_attack_entity_id = .Some(id)
+                } else if ctx.hurt_by_entity_id is .Some(id) {
+                    intent.want_attack_entity_id = .Some(id)
+                }
+            }
+        },
+        .RangedBowAttack => {
+            if ctx.target_eye_pos is .Some(eye) {
+                intent.look_target = .Some(eye)
+            }
+            if ctx.target_dist_sq <= ctx.ranged_max_sq {
+                if ctx.nearest_target_entity_id is .Some(id) {
+                    intent.want_attack_entity_id = .Some(id)
+                } else if ctx.hurt_by_entity_id is .Some(id) {
+                    intent.want_attack_entity_id = .Some(id)
+                }
+            }
+        },
+        .FollowTarget => {
+            if ctx.follow_pos is .Some(pos) {
+                intent.move_target = .Some(pos)
+                intent.speed_modifier = 1.1
+            } else if ctx.target_pos is .Some(pos) {
+                intent.move_target = .Some(pos)
+                intent.speed_modifier = 1.1
+            }
+        },
+        .RandomStroll => {
+            if ctx.stroll_pos is .Some(pos) {
+                intent.move_target = .Some(pos)
+                intent.speed_modifier = 0.8
+            }
+        },
+        .LookAtPlayer => {
+            if ctx.nearest_player_eye_pos is .Some(eye) {
+                intent.look_target = .Some(eye)
+            }
+        },
+        .Breed => {
+            if ctx.mate_pos is .Some(pos) {
+                intent.move_target = .Some(pos)
+                intent.speed_modifier = 1.0
+            }
+        },
+        .Tempt => {
+            if ctx.tempted_pos is .Some(pos) {
+                intent.move_target = .Some(pos)
+                intent.speed_modifier = 1.1
+            }
+        },
+        .FleeSun => {
+            if ctx.flee_sun_pos is .Some(pos) {
+                intent.move_target = .Some(pos)
+                intent.speed_modifier = 1.2
+            }
+        },
+        .AvoidEntity => {
+            if ctx.avoid_pos is .Some(pos) {
+                intent.move_target = .Some(pos)
+                intent.speed_modifier = 1.25
+            }
+        },
+        .NearestAttackableTarget => {
+            if intent.want_attack_entity_id.is_none() {
+                intent.want_attack_entity_id = ctx.nearest_target_entity_id
+            }
+        },
+        .HurtByTarget => {
+            if intent.want_attack_entity_id.is_none() {
+                intent.want_attack_entity_id = ctx.hurt_by_entity_id
+            }
+        },
+    }
+}
+
+/// Evaluates goals deterministically by priority, enforcing flag mutual exclusion and
+/// preemption of interruptible lower-priority goals. Performs zero heap allocations.
+pub fn GoalSelector.tick(mut gs: GoalSelector, ctx: GoalContext) -> MobIntent {
+    let n = gs.slots.len()
+    let blocked_by_locked: u8 = 0u8
+
+    // Pass 1: decrement cooldowns, stop invalid/disabled goals, record uninterruptible locks.
+    for i in 0..n {
+        let slot = gs.slots[i]
+        if slot.cooldown > 0u32 {
+            slot.cooldown -= 1u32
+        }
+        if slot.active {
+            if (slot.flags & gs.disabled_flags) != 0u8 || !can_run_goal(slot.kind, ctx) {
+                slot.active = false
+            } else if !gs.interruptible[i] {
+                blocked_by_locked = blocked_by_locked | slot.flags
+            }
+        }
+        gs.slots[i] = slot
+    }
+
+    // Pass 2: activate/preempt in priority order with strict flag mutual exclusion.
+    let claimed_flags: u8 = 0u8
+    let intent = MobIntent.idle()
+
+    for i in 0..n {
+        let slot = gs.slots[i]
+        let disabled = (slot.flags & gs.disabled_flags) != 0u8
+        if disabled {
+            slot.active = false
+        } else if slot.active {
+            if !gs.interruptible[i] {
+                claimed_flags = claimed_flags | slot.flags
+            } else if (slot.flags & claimed_flags) != 0u8 {
+                slot.active = false
+            } else {
+                claimed_flags = claimed_flags | slot.flags
+            }
+        } else if slot.cooldown == 0u32
+            && can_run_goal(slot.kind, ctx)
+            && (slot.flags & blocked_by_locked) == 0u8
+            && (slot.flags & claimed_flags) == 0u8
+        {
+            slot.active = true
+            claimed_flags = claimed_flags | slot.flags
+        }
+        gs.slots[i] = slot
+        if slot.active {
+            apply_goal_intent(slot.kind, ctx, mut intent)
+        }
+    }
+
+    gs.active_flags = claimed_flags
+    intent
+}

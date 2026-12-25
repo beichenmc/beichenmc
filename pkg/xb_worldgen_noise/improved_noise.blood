@@ -1,0 +1,559 @@
+/// Bit-exact vanilla MC 26.4 `ImprovedNoise` (Perlin gradient noise) and 2D `SimplexNoise`
+/// for End outer islands. Pure package (`caps: []`); `sample` performs zero heap allocations.
+namespace xb_worldgen_noise
+
+/// Bitmasks over `hash & 15` selecting the two gradient operands and their signs.
+/// Encoding the 16-case vanilla gradient table as shifts keeps `grad_dot` branchless
+/// while producing the exact same two signed operands and single IEEE add per case.
+const GRAD_FIRST_Y_MASK: i32 = 0xaf00
+const GRAD_SECOND_Y_MASK: i32 = 0x500f
+const GRAD_FIRST_NEG_MASK: i32 = 0xeaaa
+const GRAD_SECOND_NEG_MASK: i32 = 0x8ccc
+
+/// Exact vanilla 16 gradient vectors matching `ImprovedNoise` / `SimplexNoise`.
+@inline(always)
+@overflow(wrap)
+priv fn grad_dot(hash: i32, x: f64, y: f64, z: f64) -> f64 {
+    let h = hash & 15
+    let first_y = ((GRAD_FIRST_Y_MASK >> h) & 1) != 0
+    let second_y = ((GRAD_SECOND_Y_MASK >> h) & 1) != 0
+    let first_neg = ((GRAD_FIRST_NEG_MASK >> h) & 1) != 0
+    let second_neg = ((GRAD_SECOND_NEG_MASK >> h) & 1) != 0
+    let a = if first_y { y } else { x }
+    let b = if second_y { y } else { z }
+    let sa = if first_neg { -a } else { a }
+    let sb = if second_neg { -b } else { b }
+    sa + sb
+}
+
+/// Exact `floor(v)` as `i32`; `to_i32_sat` saturates non-finite and out-of-range
+/// inputs to the same bounds as `xb_math.floor_f64`.
+@inline
+priv fn floor_coord_i32(v: f64) -> i32 {
+    std.f64.floor(v).to_i32_sat()
+}
+
+/// Exact `xb_math.floor_f64(v).to_f64()` without the i32 round-trip for in-range inputs.
+/// Adding `+ 0.0` keeps `+0.0` for `-0.0`, matching the integer round-trip.
+@inline
+priv fn floor_to_f64_exact(v: f64) -> f64 {
+    if v >= -2147483648.0 && v <= 2147483647.0 {
+        std.f64.floor(v) + 0.0
+    } else {
+        xb_math.floor_f64(v).to_f64()
+    }
+}
+
+/// Exact vanilla `Mth.smoothstep`: `t^3 * (t * (t * 6 - 15) + 10)`.
+@inline(always)
+pub fn fade(t: f64) -> f64 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+/// Derivative of `fade(t)`: `30 * t^2 * (t - 1)^2`.
+@inline(always)
+pub fn fade_derivative(t: f64) -> f64 {
+    30.0 * t * t * (t - 1.0) * (t - 1.0)
+}
+
+/// Exact vanilla `Mth.lerp3`.
+@inline(always)
+pub fn lerp3(
+    fx: f64,
+    fy: f64,
+    fz: f64,
+    c000: f64,
+    c100: f64,
+    c010: f64,
+    c110: f64,
+    c001: f64,
+    c101: f64,
+    c011: f64,
+    c111: f64,
+) -> f64 {
+    let x00 = xb_math.lerp(fx, c000, c100)
+    let x10 = xb_math.lerp(fx, c010, c110)
+    let x01 = xb_math.lerp(fx, c001, c101)
+    let x11 = xb_math.lerp(fx, c011, c111)
+    let y0 = xb_math.lerp(fy, x00, x10)
+    let y1 = xb_math.lerp(fy, x01, x11)
+    xb_math.lerp(fz, y0, y1)
+}
+
+/// Vanilla MC 26.4 `ImprovedNoise` with 256-entry permutation table and origin offsets.
+pub struct ImprovedNoise {
+    pub p: [u8; 256],
+    pub xo: f64,
+    pub yo: f64,
+    pub zo: f64,
+}
+
+/// Initializes an `ImprovedNoise` from any `xb_rng.RandomSource` using vanilla Fisher-Yates.
+pub fn ImprovedNoise.from_random(mut rng: xb_rng.RandomSource) -> ImprovedNoise {
+    let xo = rng.next_double() * 256.0
+    let yo = rng.next_double() * 256.0
+    let zo = rng.next_double() * 256.0
+    let p: [u8; 256] = [0u8; 256]
+    for i in 0..256 {
+        p[i] = i.to_u8()
+    }
+    for i in 0..256 {
+        let j = rng.next_int_bounded(256 - i.to_i32()).to_u64()
+        let swap_idx = i + j
+        let tmp = p[i]
+        p[i] = p[swap_idx]
+        p[swap_idx] = tmp
+    }
+    ImprovedNoise { p, xo, yo, zo }
+}
+
+/// Initializes an `ImprovedNoise` from a `xb_rng.XoroshiroRandom`.
+pub fn ImprovedNoise.from_xoroshiro(mut rng: xb_rng.XoroshiroRandom) -> ImprovedNoise {
+    let xo = rng.next_double() * 256.0
+    let yo = rng.next_double() * 256.0
+    let zo = rng.next_double() * 256.0
+    let p: [u8; 256] = [0u8; 256]
+    for i in 0..256 {
+        p[i] = i.to_u8()
+    }
+    for i in 0..256 {
+        let j = rng.next_int_bounded(256 - i.to_i32()).to_u64()
+        let swap_idx = i + j
+        let tmp = p[i]
+        p[i] = p[swap_idx]
+        p[swap_idx] = tmp
+    }
+    ImprovedNoise { p, xo, yo, zo }
+}
+
+/// Initializes an `ImprovedNoise` from a `xb_rng.LegacyRandom`.
+pub fn ImprovedNoise.from_legacy(mut rng: xb_rng.LegacyRandom) -> ImprovedNoise {
+    let xo = rng.next_double() * 256.0
+    let yo = rng.next_double() * 256.0
+    let zo = rng.next_double() * 256.0
+    let p: [u8; 256] = [0u8; 256]
+    for i in 0..256 {
+        p[i] = i.to_u8()
+    }
+    for i in 0..256 {
+        let j = rng.next_int_bounded(256 - i.to_i32()).to_u64()
+        let swap_idx = i + j
+        let tmp = p[i]
+        p[i] = p[swap_idx]
+        p[swap_idx] = tmp
+    }
+    ImprovedNoise { p, xo, yo, zo }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn perm(n: ImprovedNoise, v: i32) -> i32 {
+    n.p[(v & 255).to_u64()].to_i32()
+}
+
+/// Evaluates vanilla `ImprovedNoise` with optional `y_scale` / `y_max` stair-stepping.
+/// Zero heap allocations.
+@overflow(wrap)
+pub fn ImprovedNoise.sample_with_y_scale(
+    n: ImprovedNoise,
+    x: f64,
+    y: f64,
+    z: f64,
+    y_scale: f64,
+    y_max: f64,
+) -> f64 {
+    let dx = x + n.xo
+    let dy = y + n.yo
+    let dz = z + n.zo
+    let ix = floor_coord_i32(dx)
+    let iy = floor_coord_i32(dy)
+    let iz = floor_coord_i32(dz)
+    let fx = dx - ix.to_f64()
+    let fy = dy - iy.to_f64()
+    let fz = dz - iz.to_f64()
+    let y_adj = if y_scale != 0.0 {
+        let clamp_y = if y_max >= 0.0 && y_max < fy { y_max } else { fy }
+        floor_to_f64_exact(clamp_y / y_scale + 1.0000000116860974e-7) * y_scale
+    } else {
+        0.0
+    }
+    let gy = fy - y_adj
+
+    let a = perm(n, ix) + iy
+    let aa = perm(n, a) + iz
+    let ab = perm(n, a + 1) + iz
+    let b = perm(n, ix + 1) + iy
+    let ba = perm(n, b) + iz
+    let bb = perm(n, b + 1) + iz
+
+    // Scalar branchless corner dots + fades avoid stack array STLF stalls (measured 1.27x faster).
+    let gy1 = gy - 1.0
+    let fz1 = fz - 1.0
+    let fx1 = fx - 1.0
+    let u = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+    let v = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
+    let w = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0)
+    let c000 = grad_dot(perm(n, aa), fx, gy, fz)
+    let c100 = grad_dot(perm(n, ba), fx1, gy, fz)
+    let c010 = grad_dot(perm(n, ab), fx, gy1, fz)
+    let c110 = grad_dot(perm(n, bb), fx1, gy1, fz)
+    let c001 = grad_dot(perm(n, aa + 1), fx, gy, fz1)
+    let c101 = grad_dot(perm(n, ba + 1), fx1, gy, fz1)
+    let c011 = grad_dot(perm(n, ab + 1), fx, gy1, fz1)
+    let c111 = grad_dot(perm(n, bb + 1), fx1, gy1, fz1)
+    let x00 = c000 + u * (c100 - c000)
+    let x10 = c010 + u * (c110 - c010)
+    let x01 = c001 + u * (c101 - c001)
+    let x11 = c011 + u * (c111 - c011)
+    let y0 = x00 + v * (x10 - x00)
+    let y1 = x01 + v * (x11 - x01)
+    y0 + w * (y1 - y0)
+}
+
+/// Evaluates the 8-corner gradient dot + trilinear lerp from precomputed lattice indices
+/// and faded coordinates. Bit-for-bit identical to `ImprovedNoise.sample_with_y_scale`.
+@inline(always)
+@overflow(wrap)
+pub fn ImprovedNoise.eval_lattice(
+    n: ImprovedNoise,
+    aa_base: i32,
+    ab_base: i32,
+    ba_base: i32,
+    bb_base: i32,
+    iz: i32,
+    fx: f64,
+    fx1: f64,
+    u: f64,
+    gy: f64,
+    gy1: f64,
+    v: f64,
+    fz: f64,
+    fz1: f64,
+    w: f64,
+) -> f64 {
+    let aa = aa_base + iz
+    let ab = ab_base + iz
+    let ba = ba_base + iz
+    let bb = bb_base + iz
+    let c000 = grad_dot(perm(n, aa), fx, gy, fz)
+    let c100 = grad_dot(perm(n, ba), fx1, gy, fz)
+    let c010 = grad_dot(perm(n, ab), fx, gy1, fz)
+    let c110 = grad_dot(perm(n, bb), fx1, gy1, fz)
+    let c001 = grad_dot(perm(n, aa + 1), fx, gy, fz1)
+    let c101 = grad_dot(perm(n, ba + 1), fx1, gy, fz1)
+    let c011 = grad_dot(perm(n, ab + 1), fx, gy1, fz1)
+    let c111 = grad_dot(perm(n, bb + 1), fx1, gy1, fz1)
+    let x00 = c000 + u * (c100 - c000)
+    let x10 = c010 + u * (c110 - c010)
+    let x01 = c001 + u * (c101 - c001)
+    let x11 = c011 + u * (c111 - c011)
+    let y0 = x00 + v * (x10 - x00)
+    let y1 = x01 + v * (x11 - x01)
+    y0 + w * (y1 - y0)
+}
+
+@inline
+priv fn grad_dot_bounds(
+    hash: i32,
+    x_lo: f64,
+    x_hi: f64,
+    y_lo: f64,
+    y_hi: f64,
+    z_lo: f64,
+    z_hi: f64,
+) -> (f64, f64) {
+    let h = hash & 15
+    let first_y = ((GRAD_FIRST_Y_MASK >> h) & 1) != 0
+    let second_y = ((GRAD_SECOND_Y_MASK >> h) & 1) != 0
+    let first_neg = ((GRAD_FIRST_NEG_MASK >> h) & 1) != 0
+    let second_neg = ((GRAD_SECOND_NEG_MASK >> h) & 1) != 0
+    let (a_lo, a_hi) = if first_y { (y_lo, y_hi) } else { (x_lo, x_hi) }
+    let (b_lo, b_hi) = if second_y { (y_lo, y_hi) } else { (z_lo, z_hi) }
+    let (sa_lo, sa_hi) = if first_neg { (-a_hi, -a_lo) } else { (a_lo, a_hi) }
+    let (sb_lo, sb_hi) = if second_neg { (-b_hi, -b_lo) } else { (b_lo, b_hi) }
+    (sa_lo + sb_lo, sa_hi + sb_hi)
+}
+
+@inline
+priv fn lerp_bounds(t_lo: f64, t_hi: f64, a_lo: f64, a_hi: f64, b_lo: f64, b_hi: f64) -> (f64, f64) {
+    let l0 = a_lo + t_lo * (b_lo - a_lo)
+    let l1 = a_lo + t_hi * (b_lo - a_lo)
+    let h0 = a_hi + t_lo * (b_hi - a_hi)
+    let h1 = a_hi + t_hi * (b_hi - a_hi)
+    (std.f64.min(l0, l1), std.f64.max(h0, h1))
+}
+
+/// Computes a mathematically sound `[lo, hi]` bound for `sample(x, y, z)` over the axis-aligned
+/// box `[x0, x1] x [y0, y1] x [z0, z1]` when the box stays inside one Perlin lattice cell.
+/// Returns `None` if the box crosses a lattice boundary.
+pub fn ImprovedNoise.sample_box_bounds(
+    n: ImprovedNoise,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    z0: f64,
+    z1: f64,
+) -> Option<(f64, f64)> {
+    let dx0 = x0 + n.xo
+    let dx1 = x1 + n.xo
+    let dy0 = y0 + n.yo
+    let dy1 = y1 + n.yo
+    let dz0 = z0 + n.zo
+    let dz1 = z1 + n.zo
+    let ix = floor_coord_i32(dx0)
+    let iy = floor_coord_i32(dy0)
+    let iz = floor_coord_i32(dz0)
+    if floor_coord_i32(dx1) != ix || floor_coord_i32(dy1) != iy || floor_coord_i32(dz1) != iz {
+        return .None
+    }
+    let ix_f = ix.to_f64()
+    let iy_f = iy.to_f64()
+    let iz_f = iz.to_f64()
+    let fx0 = dx0 - ix_f
+    let fx1 = dx1 - ix_f
+    let fy0 = dy0 - iy_f
+    let fy1 = dy1 - iy_f
+    let fz0 = dz0 - iz_f
+    let fz1 = dz1 - iz_f
+    if fx0 < 0.0 || fx1 > 1.0 || fy0 < 0.0 || fy1 > 1.0 || fz0 < 0.0 || fz1 > 1.0 {
+        return .None
+    }
+
+    let a = perm(n, ix) + iy
+    let aa = perm(n, a) + iz
+    let ab = perm(n, a + 1) + iz
+    let b = perm(n, ix + 1) + iy
+    let ba = perm(n, b) + iz
+    let bb = perm(n, b + 1) + iz
+
+    let fx0_1 = fx0 - 1.0
+    let fx1_1 = fx1 - 1.0
+    let fy0_1 = fy0 - 1.0
+    let fy1_1 = fy1 - 1.0
+    let fz0_1 = fz0 - 1.0
+    let fz1_1 = fz1 - 1.0
+
+    let (d000_lo, d000_hi) = grad_dot_bounds(perm(n, aa), fx0, fx1, fy0, fy1, fz0, fz1)
+    let (d100_lo, d100_hi) = grad_dot_bounds(perm(n, ba), fx0_1, fx1_1, fy0, fy1, fz0, fz1)
+    let (d010_lo, d010_hi) = grad_dot_bounds(perm(n, ab), fx0, fx1, fy0_1, fy1_1, fz0, fz1)
+    let (d110_lo, d110_hi) = grad_dot_bounds(perm(n, bb), fx0_1, fx1_1, fy0_1, fy1_1, fz0, fz1)
+    let (d001_lo, d001_hi) = grad_dot_bounds(perm(n, aa + 1), fx0, fx1, fy0, fy1, fz0_1, fz1_1)
+    let (d101_lo, d101_hi) = grad_dot_bounds(perm(n, ba + 1), fx0_1, fx1_1, fy0, fy1, fz0_1, fz1_1)
+    let (d011_lo, d011_hi) = grad_dot_bounds(perm(n, ab + 1), fx0, fx1, fy0_1, fy1_1, fz0_1, fz1_1)
+    let (d111_lo, d111_hi) = grad_dot_bounds(perm(n, bb + 1), fx0_1, fx1_1, fy0_1, fy1_1, fz0_1, fz1_1)
+
+    let u_lo = xb_math.clamp_f64(fade(fx0), 0.0, 1.0)
+    let u_hi = xb_math.clamp_f64(fade(fx1), 0.0, 1.0)
+    let v_lo = xb_math.clamp_f64(fade(fy0), 0.0, 1.0)
+    let v_hi = xb_math.clamp_f64(fade(fy1), 0.0, 1.0)
+    let w_lo = xb_math.clamp_f64(fade(fz0), 0.0, 1.0)
+    let w_hi = xb_math.clamp_f64(fade(fz1), 0.0, 1.0)
+
+    let (x00_lo, x00_hi) = lerp_bounds(u_lo, u_hi, d000_lo, d000_hi, d100_lo, d100_hi)
+    let (x10_lo, x10_hi) = lerp_bounds(u_lo, u_hi, d010_lo, d010_hi, d110_lo, d110_hi)
+    let (x01_lo, x01_hi) = lerp_bounds(u_lo, u_hi, d001_lo, d001_hi, d101_lo, d101_hi)
+    let (x11_lo, x11_hi) = lerp_bounds(u_lo, u_hi, d011_lo, d011_hi, d111_lo, d111_hi)
+
+    let (y0_lo, y0_hi) = lerp_bounds(v_lo, v_hi, x00_lo, x00_hi, x10_lo, x10_hi)
+    let (y1_lo, y1_hi) = lerp_bounds(v_lo, v_hi, x01_lo, x01_hi, x11_lo, x11_hi)
+
+    let (z_lo, z_hi) = lerp_bounds(w_lo, w_hi, y0_lo, y0_hi, y1_lo, y1_hi)
+    .Some((z_lo - 1e-9, z_hi + 1e-9))
+}
+
+/// Evaluates vanilla `ImprovedNoise.noise(x, y, z)` (`y_scale = 0.0`, `y_max = 0.0`).
+/// Zero heap allocations.
+@overflow(wrap)
+pub fn ImprovedNoise.sample(n: ImprovedNoise, x: f64, y: f64, z: f64) -> f64 {
+    let dx = x + n.xo
+    let dy = y + n.yo
+    let dz = z + n.zo
+    let ix = floor_coord_i32(dx)
+    let iy = floor_coord_i32(dy)
+    let iz = floor_coord_i32(dz)
+    let fx = dx - ix.to_f64()
+    let fy = dy - iy.to_f64()
+    let fz = dz - iz.to_f64()
+    let a = perm(n, ix) + iy
+    let aa = perm(n, a) + iz
+    let ab = perm(n, a + 1) + iz
+    let b = perm(n, ix + 1) + iy
+    let ba = perm(n, b) + iz
+    let bb = perm(n, b + 1) + iz
+    let fy1 = fy - 1.0
+    let fz1 = fz - 1.0
+    let fx1 = fx - 1.0
+    let u = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+    let v = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
+    let w = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0)
+    let c000 = grad_dot(perm(n, aa), fx, fy, fz)
+    let c100 = grad_dot(perm(n, ba), fx1, fy, fz)
+    let c010 = grad_dot(perm(n, ab), fx, fy1, fz)
+    let c110 = grad_dot(perm(n, bb), fx1, fy1, fz)
+    let c001 = grad_dot(perm(n, aa + 1), fx, fy, fz1)
+    let c101 = grad_dot(perm(n, ba + 1), fx1, fy, fz1)
+    let c011 = grad_dot(perm(n, ab + 1), fx, fy1, fz1)
+    let c111 = grad_dot(perm(n, bb + 1), fx1, fy1, fz1)
+    let x00 = c000 + u * (c100 - c000)
+    let x10 = c010 + u * (c110 - c010)
+    let x01 = c001 + u * (c101 - c001)
+    let x11 = c011 + u * (c111 - c011)
+    let y0 = x00 + v * (x10 - x00)
+    let y1 = x01 + v * (x11 - x01)
+    y0 + w * (y1 - y0)
+}
+
+// ---------------------------------------------------------------------------
+// 2D SimplexNoise & EndIslands (exact vanilla End outer islands generator)
+// ---------------------------------------------------------------------------
+
+const SIMPLEX_F2: f64 = 0.3660254037844386
+const SIMPLEX_G2: f64 = 0.21132486540518713
+
+/// Vanilla 2D `SimplexNoise` used by `EndIslandDensityFunction`.
+pub struct SimplexNoise {
+    pub p: [u8; 256],
+    pub xo: f64,
+    pub yo: f64,
+    pub zo: f64,
+}
+
+pub fn SimplexNoise.from_random(mut rng: xb_rng.RandomSource) -> SimplexNoise {
+    let xo = rng.next_double() * 256.0
+    let yo = rng.next_double() * 256.0
+    let zo = rng.next_double() * 256.0
+    let p: [u8; 256] = [0u8; 256]
+    for i in 0..256 {
+        p[i] = i.to_u8()
+    }
+    for i in 0..256 {
+        let j = rng.next_int_bounded(256 - i.to_i32()).to_u64()
+        let swap_idx = i + j
+        let tmp = p[i]
+        p[i] = p[swap_idx]
+        p[swap_idx] = tmp
+    }
+    SimplexNoise { p, xo, yo, zo }
+}
+
+@inline(always)
+priv fn s_perm(s: SimplexNoise, v: i32) -> i32 {
+    s.p[(v & 255).to_u64()].to_i32()
+}
+
+@inline(always)
+priv fn s_corner(grad_idx: i32, dx: f64, dy: f64) -> f64 {
+    let t = 0.5 - dx * dx - dy * dy
+    if t < 0.0 {
+        0.0
+    } else {
+        let t2 = t * t
+        t2 * t2 * grad_dot(grad_idx, dx, dy, 0.0)
+    }
+}
+
+/// Realistic steady-state `ImprovedNoise` 3D sample benchmark.
+@overflow(wrap)
+pub fn bench_improved_noise_sample(mut b: std.perf.Bencher) -> u64 {
+    let rng = xb_rng.XoroshiroRandom.new(2026)
+    let n = ImprovedNoise.from_xoroshiro(mut rng)
+    let acc: u64 = 0
+    let step: u64 = 0
+    while b.step() {
+        for i in 0u64..128u64 {
+            let x = ((i * 37 + step) & 1023).to_f64() * 0.25 - 128.0
+            let y = ((i * 19 + step) & 255).to_f64() * 0.25 - 32.0
+            let z = ((i * 53 + step) & 1023).to_f64() * 0.25 - 128.0
+            let v = n.sample_with_y_scale(x, y, z, 0.25, 0.5)
+            acc = acc.wrapping_add(std.f64.to_bits(v))
+        }
+        step = step.wrapping_add(1)
+    }
+    acc
+}
+
+/// Evaluates vanilla 2D `SimplexNoise.getValue(x, y)`. Zero heap allocations.
+@overflow(wrap)
+pub fn SimplexNoise.get_value_2d(s: SimplexNoise, x: f64, y: f64) -> f64 {
+    let skew = (x + y) * SIMPLEX_F2
+    let i = floor_coord_i32(x + skew)
+    let j = floor_coord_i32(y + skew)
+    let unskew = (i + j).to_f64() * SIMPLEX_G2
+    let x0 = x - (i.to_f64() - unskew)
+    let y0 = y - (j.to_f64() - unskew)
+    let i1 = if x0 > y0 { 1 } else { 0 }
+    let j1 = if x0 > y0 { 0 } else { 1 }
+    let x1 = x0 - i1.to_f64() + SIMPLEX_G2
+    let y1 = y0 - j1.to_f64() + SIMPLEX_G2
+    let x2 = x0 - 1.0 + 2.0 * SIMPLEX_G2
+    let y2 = y0 - 1.0 + 2.0 * SIMPLEX_G2
+
+    let gi0 = s_perm(s, i + s_perm(s, j)) % 12
+    let gi1 = s_perm(s, i + i1 + s_perm(s, j + j1)) % 12
+    let gi2 = s_perm(s, i + 1 + s_perm(s, j + 1)) % 12
+
+    let n0 = s_corner(gi0, x0, y0)
+    let n1 = s_corner(gi1, x1, y1)
+    let n2 = s_corner(gi2, x2, y2)
+    70.0 * (n0 + n1 + n2)
+}
+
+/// Vanilla `EndIslandDensityFunction` state (`LegacyRandom(seed)` consuming 17292 ints).
+pub struct EndIslands {
+    pub seed: u64,
+    pub island_noise: SimplexNoise,
+}
+
+pub fn EndIslands.new(seed: i64) -> EndIslands {
+    let rng = xb_rng.RandomSource.legacy(seed)
+    for _ in 0..17292 {
+        let _ = rng.next_int()
+    }
+    EndIslands {
+        seed: seed.cast_unsigned(),
+        island_noise: SimplexNoise.from_random(mut rng),
+    }
+}
+
+/// Exact vanilla `EndIslandDensityFunction.getHeightValue(simplex, qx, qz)` for quarter coords.
+/// Returns height in `[-100.0, 80.0]`. Zero heap allocations.
+@overflow(wrap)
+pub fn EndIslands.height_value(e: EndIslands, qx: i32, qz: i32) -> f32 {
+    let ix = qx / 2
+    let iz = qz / 2
+    let ox = qx % 2
+    let oz = qz % 2
+    let fx = qx.to_f32()
+    let fz = qz.to_f32()
+    let h = xb_math.clamp_f32(100.0f32 - (fx * fx + fz * fz).sqrt() * 8.0f32, -100.0f32, 80.0f32)
+    for dx_u in 0..25 {
+        let dx = dx_u.to_i32() - 12
+        for dz_u in 0..25 {
+            let dz = dz_u.to_i32() - 12
+            let rx = (ix + dx).to_i64()
+            let rz = (iz + dz).to_i64()
+            if rx * rx + rz * rz > 4096 && e.island_noise.get_value_2d(rx.to_f64(), rz.to_f64()) < -0.9 {
+                let island_size = (((rx.abs() * 3439 + rz.abs() * 147) % 13) + 9).to_f32()
+                let fdx = (ox - dx * 2).to_f32()
+                let fdz = (oz - dz * 2).to_f32()
+                let t = xb_math.clamp_f32(
+                    100.0f32 - (fdx * fdx + fdz * fdz).sqrt() * island_size,
+                    -100.0f32,
+                    80.0f32,
+                )
+                h = std.f32.max(h, t)
+            }
+        }
+    }
+    h
+}
+
+/// Evaluates vanilla End island density at block coordinates `(block_x, block_z)`.
+/// Main central island > 0, void moat < 0, outer ring islands > 0.
+pub fn EndIslands.sample(e: EndIslands, block_x: i32, block_z: i32) -> f64 {
+    let qx = block_x >> 3
+    let qz = block_z >> 3
+    let h = e.height_value(qx, qz)
+    (h.to_f64() - 8.0) / 128.0
+}

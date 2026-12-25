@@ -1,0 +1,2754 @@
+/// Loader and compiled representation for all MC 26.4.1 Vanilla worldgen
+/// biomes (68), placed features (299), configured features (261), block tags,
+/// mob spawners, and topological `FeatureSorter` step ordering across all 11
+/// decoration steps. Parsing is pure (`caps: []`); disk loading uses `std.sys.Fs`.
+namespace xb_worldgen
+
+pub const DECORATION_STEP_COUNT: u64 = 11
+
+// ---------------------------------------------------------------------------
+// Mob categories & spawner definitions
+// ---------------------------------------------------------------------------
+
+/// Vanilla mob spawning categories in canonical ordinal order.
+@derive(Copy, Eq, Hash, Show)
+pub enum MobCategory {
+    Monster
+    Creature
+    Ambient
+    Axolotls
+    UndergroundWaterCreature
+    WaterCreature
+    WaterAmbient
+    Misc
+}
+
+pub fn MobCategory.index(c: MobCategory) -> u64 {
+    match c {
+        .Monster => 0,
+        .Creature => 1,
+        .Ambient => 2,
+        .Axolotls => 3,
+        .UndergroundWaterCreature => 4,
+        .WaterCreature => 5,
+        .WaterAmbient => 6,
+        .Misc => 7,
+    }
+}
+
+pub fn MobCategory.from_name(name: str) -> Option<MobCategory> {
+    match name {
+        "monster" => .Some(.Monster),
+        "creature" => .Some(.Creature),
+        "ambient" => .Some(.Ambient),
+        "axolotls" => .Some(.Axolotls),
+        "underground_water_creature" => .Some(.UndergroundWaterCreature),
+        "water_creature" => .Some(.WaterCreature),
+        "water_ambient" => .Some(.WaterAmbient),
+        "misc" => .Some(.Misc),
+        _ => .None,
+    }
+}
+
+/// One weighted spawner entry from a biome's natural mob spawn table.
+@derive(Eq, Show)
+pub struct SpawnerData {
+    pub entity_type: str,
+    pub min_count: i32,
+    pub max_count: i32,
+    pub weight: i32,
+    pub category: MobCategory,
+}
+
+/// Per-entity spawn cost entry (`energy_budget`, `charge`).
+@derive(Show)
+pub struct MobSpawnCost {
+    pub entity_type: str,
+    pub energy_budget: f64,
+    pub charge: f64,
+}
+
+/// Parsed per-biome feature steps, climate, and mob spawn metadata.
+pub struct BiomeFeatureData {
+    pub biome_id: u32,
+    pub name: str,
+    pub climate: BiomeClimate,
+    pub step_placed_indices: Vec<Vec<u32>>,
+    pub creature_spawn_probability: f32,
+    pub spawners: Vec<SpawnerData>,
+    pub spawn_costs: Vec<MobSpawnCost>,
+}
+
+pub fn BiomeFeatureData.empty(biome_id: u32, name: str) -> BiomeFeatureData {
+    let steps: Vec<Vec<u32>> = Vec.with_capacity(DECORATION_STEP_COUNT)
+    for _ in 0..DECORATION_STEP_COUNT {
+        steps.push([])
+    }
+    BiomeFeatureData {
+        biome_id,
+        name: name.clone(),
+        climate: BiomeClimate.default_for_biome(biome_id),
+        step_placed_indices: steps,
+        creature_spawn_probability: 0.1f32,
+        spawners: [],
+        spawn_costs: [],
+    }
+}
+
+/// Returns all spawner entries matching `cat` for this biome.
+pub fn BiomeFeatureData.mobs_in_category(b: BiomeFeatureData, cat: MobCategory) -> Vec<SpawnerData> {
+    let out: Vec<SpawnerData> = []
+    for i in 0..b.spawners.len() {
+        let s = b.spawners[i]
+        if s.category == cat {
+            out.push(SpawnerData {
+                entity_type: s.entity_type.clone(),
+                min_count: s.min_count,
+                max_count: s.max_count,
+                weight: s.weight,
+                category: s.category,
+            })
+        }
+    }
+    out
+}
+
+/// Looks up spawn cost for `entity_type`.
+pub fn BiomeFeatureData.spawn_cost(b: BiomeFeatureData, entity_type: str) -> Option<MobSpawnCost> {
+    for i in 0..b.spawn_costs.len() {
+        if b.spawn_costs[i].entity_type == entity_type {
+            return .Some(MobSpawnCost {
+                entity_type: b.spawn_costs[i].entity_type.clone(),
+                energy_budget: b.spawn_costs[i].energy_budget,
+                charge: b.spawn_costs[i].charge,
+            })
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Placed & Configured Feature Definitions
+// ---------------------------------------------------------------------------
+
+/// A parsed placed feature referencing a configured feature index + modifier chain.
+pub struct PlacedFeatureDef {
+    pub id: str,
+    pub feature_idx: u32,
+    pub modifiers: Vec<PlacementModifier>,
+}
+
+/// Ore replacement target pair (`rule_test_idx -> state_id`).
+@derive(Copy, Eq, Show)
+pub struct OreTargetDef {
+    pub rule_test_idx: u32,
+    pub state_id: u32,
+}
+
+/// Selector entry pairing a chance/weight with a placed feature index.
+@derive(Copy, Show)
+pub struct SelectorEntry {
+    pub placed_idx: u32,
+    pub weight_or_chance: f32,
+}
+
+/// Trunk placer kind & integer parameters.
+@derive(Copy, Eq, Show)
+pub enum TrunkPlacerKind {
+    Straight
+    Forking
+    Fancy
+    MegaJungle
+    DarkOak
+    Giant
+    Bending
+    UpwardsBranching
+    Cherry
+    Poplar
+}
+
+/// Parsed trunk placer configuration.
+@derive(Copy, Show)
+pub struct TrunkPlacerDef {
+    pub kind: TrunkPlacerKind,
+    pub base_height: i32,
+    pub height_rand_a: i32,
+    pub height_rand_b: i32,
+    pub extra_int_a: i32,
+    pub extra_int_b: i32,
+    pub bend_chance: f32,
+}
+
+/// Foliage placer kind.
+@derive(Copy, Eq, Show)
+pub enum FoliagePlacerKind {
+    Blob
+    Spruce
+    Pine
+    Acacia
+    Bush
+    Fancy
+    Jungle
+    MegaPine
+    DarkOak
+    RandomSpread
+    Cherry
+    Poplar
+}
+
+/// Parsed foliage placer configuration.
+@derive(Copy, Show)
+pub struct FoliagePlacerDef {
+    pub kind: FoliagePlacerKind,
+    pub radius_ip: u32,
+    pub offset_ip: u32,
+    pub height: i32,
+    pub crown_height_ip: u32,
+    pub hanging_leaves_chance: f32,
+    pub corner_hole_chance: f32,
+}
+
+/// Tree decorator kind.
+@derive(Copy, Eq, Show)
+pub enum TreeDecoratorKind {
+    Beehive
+    Cocoa
+    LeaveVine
+    TrunkVine
+    AlterGround
+    AttachedToLeaves
+    PlaceOnGround
+    PaleMoss
+    CreakingHeart
+    AttachedToLogs
+    ShelfMushroom
+}
+
+/// Parsed tree decorator entry.
+@derive(Copy, Show)
+pub struct TreeDecoratorDef {
+    pub kind: TreeDecoratorKind,
+    pub probability: f32,
+    pub provider_idx: u32,
+}
+
+/// Parsed tree configuration.
+pub struct TreeConfigDef {
+    pub trunk_provider_idx: u32,
+    pub foliage_provider_idx: u32,
+    pub below_trunk_provider_idx: u32,
+    pub has_root_placer: bool,
+    pub root_provider_idx: u32,
+    pub trunk: TrunkPlacerDef,
+    pub foliage: FoliagePlacerDef,
+    pub decorators: Vec<TreeDecoratorDef>,
+    pub ignore_vines: bool,
+}
+
+/// Parsed ore / scattered ore configuration.
+pub struct OreConfigDef {
+    pub size: i32,
+    pub discard_chance_on_air_exposure: f32,
+    pub targets: Vec<OreTargetDef>,
+}
+
+/// Parsed disk configuration.
+@derive(Copy, Show)
+pub struct DiskConfigDef {
+    pub state_provider_idx: u32,
+    pub target_pred_idx: u32,
+    pub radius_ip: u32,
+    pub half_height: i32,
+}
+
+/// Parsed lake configuration.
+@derive(Copy, Show)
+pub struct LakeConfigDef {
+    pub fluid_state: u32,
+    pub barrier_state: u32,
+}
+
+/// Parsed spring configuration.
+pub struct SpringConfigDef {
+    pub state_id: u32,
+    pub rock_count: i32,
+    pub hole_count: i32,
+    pub requires_block_below: bool,
+    pub valid_blocks: Vec<u32>,
+}
+
+/// Parsed geode configuration.
+@derive(Copy, Show)
+pub struct GeodeConfigDef {
+    pub filling_state: u32,
+    pub inner_layer_state: u32,
+    pub alternate_inner_state: u32,
+    pub middle_layer_state: u32,
+    pub outer_layer_state: u32,
+    pub invalid_blocks_threshold: i32,
+    pub crack_chance: f64,
+    pub use_alternate_layer0_chance: f64,
+}
+
+/// Parsed speleothem / dripstone cluster configuration.
+@derive(Copy, Show)
+pub struct SpeleothemConfigDef {
+    pub base_block: u32,
+    pub pointed_block: u32,
+    pub radius_ip: u32,
+    pub height_ip: u32,
+    pub floor_to_ceiling_search_range: i32,
+}
+
+/// Parsed vegetation patch / waterlogged vegetation patch configuration.
+@derive(Copy, Show)
+pub struct VegetationPatchConfigDef {
+    pub waterlogged: bool,
+    pub is_ceiling: bool,
+    pub depth_ip: u32,
+    pub vertical_range: i32,
+    pub xz_radius_ip: u32,
+    pub ground_provider_idx: u32,
+    pub vegetation_placed_idx: u32,
+    pub vegetation_chance: f32,
+    pub replaceable_tag_idx: u32,
+    pub has_replaceable_tag: bool,
+}
+
+/// Parsed huge mushroom configuration.
+@derive(Copy, Show)
+pub struct HugeMushroomConfigDef {
+    pub is_red: bool,
+    pub cap_provider_idx: u32,
+    pub stem_provider_idx: u32,
+    pub foliage_radius: i32,
+}
+
+/// Parsed huge nether fungus configuration.
+@derive(Copy, Show)
+pub struct HugeFungusConfigDef {
+    pub valid_base_block: u32,
+    pub stem_state: u32,
+    pub hat_state: u32,
+    pub decor_state: u32,
+    pub planted: bool,
+}
+
+/// Parsed block column layer.
+@derive(Copy, Show)
+pub struct BlockColumnLayer {
+    pub height_ip: u32,
+    pub provider_idx: u32,
+}
+
+/// Parsed block column configuration.
+pub struct BlockColumnConfigDef {
+    pub dir_y: i8,
+    pub prioritize_tip: bool,
+    pub allowed_pred_idx: u32,
+    pub layers: Vec<BlockColumnLayer>,
+}
+
+/// Parsed end spike entry.
+@derive(Copy, Eq, Show)
+pub struct EndSpikeDef {
+    pub center_x: i32,
+    pub center_z: i32,
+    pub radius: i32,
+    pub height: i32,
+    pub guarded: bool,
+}
+
+/// All MC 26.4.1 configured feature types.
+pub enum ConfiguredFeatureKind {
+    NoOp
+    Ore(OreConfigDef)
+    ScatteredOre(OreConfigDef)
+    Tree(TreeConfigDef)
+    FallenTree(u32, u32)
+    Disk(DiskConfigDef)
+    Lake(LakeConfigDef)
+    Spring(SpringConfigDef)
+    Geode(GeodeConfigDef)
+    SpeleothemCluster(SpeleothemConfigDef)
+    LargeSpeleothem(SpeleothemConfigDef)
+    SculkPatch(i32, i32)
+    Fossil(i32)
+    MonsterRoom
+    VegetationPatch(VegetationPatchConfigDef)
+    MultifaceGrowth(u32, i32, f32, bool, bool, bool)
+    GlowstoneBlob
+    BasaltColumns(u32, u32)
+    BasaltPillar
+    DeltaFeature(u32, u32, u32, u32)
+    ReplaceBlobs(u32, u32, u32)
+    TwistingVines(i32, i32, i32)
+    WeepingVines
+    HugeFungus(HugeFungusConfigDef)
+    EndSpike(Vec<EndSpikeDef>)
+    EndIsland
+    EndGateway(bool, i32, i32, i32)
+    EndPlatform
+    EndPodium(bool)
+    VoidStartPlatform
+    ChorusPlant
+    FreezeTopLayer
+    SimpleBlock(u32)
+    RandomPatch(i32, i32, i32, u32)
+    RandomSelector(Vec<SelectorEntry>, u32)
+    SimpleRandomSelector(Vec<u32>)
+    WeightedRandomSelector(Vec<SelectorEntry>)
+    RandomBooleanSelector(u32, u32)
+    Sequence(Vec<u32>)
+    Overlay(Vec<u32>)
+    BlockBlob(u32)
+    BlockPile(u32)
+    BlockColumn(BlockColumnConfigDef)
+    HugeMushroom(HugeMushroomConfigDef)
+    Bamboo(f32)
+    Kelp
+    Seagrass(f32)
+    SeaPickle(u32)
+    CoralTree
+    CoralMushroom
+    CoralClaw
+    Iceberg(u32)
+    Spike(u32, u32, u32)
+    BlueIce
+    DesertWell
+    BonusChest
+    Vines
+    RootSystem(u32, u32, u32, i32)
+    UnderwaterMagma(i32, i32, f32)
+    Crevasse(u32, u32, i32)
+    RandomNeighborSpread(u32, i32, i32)
+}
+
+/// Named configured feature definition.
+pub struct ConfiguredFeatureDef {
+    pub id: str,
+    pub kind_name: str,
+    pub kind: ConfiguredFeatureKind,
+}
+
+// ---------------------------------------------------------------------------
+// FeatureDataPack (loaded registry + sorted 11-step order)
+// ---------------------------------------------------------------------------
+
+/// Loaded MC 26.4.1 feature data pack containing all biomes, placed features,
+/// configured features, shared arenas, block tags, and topologically sorted
+/// decoration step tables.
+pub struct FeatureDataPack {
+    pub tags: BlockTagTable,
+    pub int_arena: IntProviderArena,
+    pub height_arena: HeightProviderArena,
+    pub pred_arena: BlockPredicateArena,
+    pub state_arena: StateProviderArena,
+    pub rule_arena: RuleTestArena,
+    pub fixed_positions: Vec<xb_math.BlockPos>,
+    pub biomes: Vec<BiomeFeatureData>,
+    pub biome_id_to_slot: Map<u32, u32>,
+    pub placed: Vec<PlacedFeatureDef>,
+    pub placed_id_to_idx: Map<str, u32>,
+    pub configured: Vec<ConfiguredFeatureDef>,
+    pub configured_id_to_idx: Map<str, u32>,
+    pub step_features: Vec<Vec<u32>>,
+    pub parse_errors: u64,
+    pub step_sort_ok: bool,
+    pub biome_feature_mask: Vec<Vec<u64>>,
+    pub biome_slot_lut: Vec<i32>,
+}
+
+pub fn FeatureDataPack.empty(r: BlockStateResolver) -> FeatureDataPack {
+    let steps: Vec<Vec<u32>> = Vec.with_capacity(DECORATION_STEP_COUNT)
+    for _ in 0..DECORATION_STEP_COUNT {
+        steps.push([])
+    }
+    let lut: Vec<i32> = Vec.with_capacity(128)
+    for _ in 0..128 {
+        lut.push(-1)
+    }
+    FeatureDataPack {
+        tags: BlockTagTable.default_fallback(r),
+        int_arena: IntProviderArena.new(),
+        height_arena: HeightProviderArena.new(),
+        pred_arena: BlockPredicateArena.new(),
+        state_arena: StateProviderArena.new(),
+        rule_arena: RuleTestArena.new(),
+        fixed_positions: [],
+        biomes: [],
+        biome_id_to_slot: Map.new(),
+        placed: [],
+        placed_id_to_idx: Map.new(),
+        configured: [],
+        configured_id_to_idx: Map.new(),
+        step_features: steps,
+        parse_errors: 0,
+        step_sort_ok: true,
+        biome_feature_mask: [],
+        biome_slot_lut: lut,
+    }
+}
+
+pub fn FeatureDataPack.biome_count(p: FeatureDataPack) -> u64 { p.biomes.len() }
+pub fn FeatureDataPack.placed_count(p: FeatureDataPack) -> u64 { p.placed.len() }
+pub fn FeatureDataPack.configured_count(p: FeatureDataPack) -> u64 { p.configured.len() }
+pub fn FeatureDataPack.step_count(p: FeatureDataPack) -> u64 { p.step_features.len() }
+pub fn FeatureDataPack.parse_error_count(p: FeatureDataPack) -> u64 { p.parse_errors }
+
+/// O(1) lookup from canonical `biome_id` to slot index in `p.biomes` (`-1` if absent).
+@inline(always)
+pub fn FeatureDataPack.biome_slot(p: FeatureDataPack, biome_id: u32) -> i32 {
+    let bi = biome_id.to_u64()
+    if bi < p.biome_slot_lut.len() {
+        p.biome_slot_lut[bi]
+    } else if p.biome_id_to_slot.lookup(biome_id) is .Some(slot) {
+        slot.to_i32()
+    } else {
+        -1
+    }
+}
+
+pub fn FeatureDataPack.biome_data(p: FeatureDataPack, biome_id: u32) -> Option<view BiomeFeatureData> {
+    let slot = p.biome_slot(biome_id)
+    if slot >= 0 {
+        p.biomes.get_view(slot.to_u64())
+    } else {
+        .None
+    }
+}
+
+pub fn FeatureDataPack.biome_has_feature(p: FeatureDataPack, biome_id: u32, placed_idx: u32) -> bool {
+    let slot = p.biome_slot(biome_id)
+    if slot >= 0 {
+        let si = slot.to_u64()
+        let wi = (placed_idx >> 6).to_u64()
+        if si < p.biome_feature_mask.len() && wi < p.biome_feature_mask[si].len() {
+            let bit = 1u64 << (placed_idx & 63).to_u64()
+            (p.biome_feature_mask[si][wi] & bit) != 0
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON Parsing Helpers (pure)
+// ---------------------------------------------------------------------------
+
+priv fn ft_strip_json_ext(name: str) -> str {
+    if name.ends_with(".json") {
+        name[0..name.len() - 5].clone()
+    } else {
+        name.clone()
+    }
+}
+
+priv fn ft_field_key_str(fld: std.json.Field) -> Option<str> {
+    try { Option.Some(std.text.from_utf8_slice(fld.key_raw)?) } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+priv fn ft_cursor_as_str(c: std.json.Cursor) -> Option<str> {
+    try { Option.Some(c.as_str()?) } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn ft_cursor_str_or_opt(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key)? } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+priv fn ft_ensure_mc_prefix(name: str) -> str {
+    if name.starts_with("minecraft:") {
+        name.clone()
+    } else {
+        "minecraft:$name"
+    }
+}
+
+priv fn ft_parse_block_state_cursor(c: std.json.Cursor, resolver: BlockStateResolver) -> u32 {
+    let as_s: Option<str> = try { Option.Some(c.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+    if as_s is .Some(name) {
+        return resolver.resolve(name)
+    }
+    let name_opt = (try { c.opt_str("id")? } catch { std.json.Bad { .. } => .None })
+    let name_final = match name_opt {
+        .Some(n) => n,
+        .None => (try { c.opt_str("Name")? } catch { std.json.Bad { .. } => .None }) ?? "minecraft:air",
+    }
+    let props_opt = (try { c.opt_field("properties")? } catch { std.json.Bad { .. } => .None })
+    let props_cursor: Option<std.json.Cursor> = match props_opt {
+        .Some(pc) => Option.Some(pc),
+        .None => try { c.opt_field("Properties")? } catch { std.json.Bad { .. } => .None },
+    }
+    if props_cursor is .Some(pc) {
+        let props: Map<str, str> = Map.new()
+        let mut_pc = pc
+        loop () {
+            let f_opt = try { mut_pc.next_field()? } catch { std.json.Bad { .. } => .None }
+            match f_opt {
+                .None => break,
+                .Some(fld) => {
+                    if ft_cursor_as_str(fld.value) is .Some(val) && !val.is_empty() {
+                        if ft_field_key_str(fld) is .Some(k) {
+                            props.insert(k, val)
+                        }
+                    }
+                    continue()
+                },
+            }
+        }
+        if props.len() > 0 {
+            return resolver.resolve_with_props(name_final, props)
+        }
+    }
+    resolver.resolve(name_final)
+}
+
+priv fn ft_parse_int_provider(
+    c: std.json.Cursor,
+    mut arena: IntProviderArena,
+) -> u32 {
+    let n_opt: Option<i64> = try { Option.Some(c.as_i64()?) } catch { std.json.Bad { .. } => Option.None }
+    if n_opt is .Some(n) {
+        return arena.push_const(n.to_i32())
+    }
+    let t = (try { c.str_or("type", "minecraft:constant")? } catch { std.json.Bad { .. } => "minecraft:constant" })
+    match t {
+        "minecraft:constant" | "constant" => {
+            let v = (try { c.opt_i64("value")? } catch { std.json.Bad { .. } => .None }) ?? 0
+            arena.push_const(v.to_i32())
+        },
+        "minecraft:uniform" | "uniform" => {
+            let lo = (try { c.opt_i64("min_inclusive")? } catch { std.json.Bad { .. } => .None }) ?? 0
+            let hi = (try { c.opt_i64("max_inclusive")? } catch { std.json.Bad { .. } => .None }) ?? lo
+            arena.push_uniform(lo.to_i32(), hi.to_i32())
+        },
+        "minecraft:biased_to_bottom" | "biased_to_bottom" => {
+            let lo = (try { c.opt_i64("min_inclusive")? } catch { std.json.Bad { .. } => .None }) ?? 0
+            let hi = (try { c.opt_i64("max_inclusive")? } catch { std.json.Bad { .. } => .None }) ?? lo
+            arena.push_node(.BiasedToBottom(lo.to_i32(), hi.to_i32()))
+        },
+        "minecraft:clamped" | "clamped" => {
+            let lo = (try { c.opt_i64("min_inclusive")? } catch { std.json.Bad { .. } => .None }) ?? 0
+            let hi = (try { c.opt_i64("max_inclusive")? } catch { std.json.Bad { .. } => .None }) ?? lo
+            let src_opt = try { c.opt_field("source")? } catch { std.json.Bad { .. } => .None }
+            let src = match src_opt {
+                .Some(sc) => ft_parse_int_provider(sc, mut arena),
+                .None => arena.push_const(lo.to_i32()),
+            }
+            arena.push_node(.Clamped(src, lo.to_i32(), hi.to_i32()))
+        },
+        "minecraft:clamped_normal" | "clamped_normal" => {
+            let mean = (try { c.f64_or("mean", 0.0)? } catch { std.json.Bad { .. } => 0.0 })
+            let dev = (try { c.f64_or("deviation", 1.0)? } catch { std.json.Bad { .. } => 1.0 })
+            let lo = (try { c.opt_i64("min_inclusive")? } catch { std.json.Bad { .. } => .None }) ?? 0
+            let hi = (try { c.opt_i64("max_inclusive")? } catch { std.json.Bad { .. } => .None }) ?? lo
+            arena.push_node(.ClampedNormal(mean, dev, lo.to_i32(), hi.to_i32()))
+        },
+        "minecraft:weighted_list" | "weighted_list" => {
+            let list_opt = try { c.opt_field("distribution")? } catch { std.json.Bad { .. } => .None }
+            let list_c: Option<std.json.Cursor> = match list_opt {
+                .Some(lc) => Option.Some(lc),
+                .None => try { c.opt_field("entries")? } catch { std.json.Bad { .. } => .None },
+            }
+            let tmp_entries: Vec<WeightedIntEntry> = []
+            if list_c is .Some(lc) {
+                let mut_lc = lc
+                loop () {
+                    let elem = try { mut_lc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match elem {
+                        .None => break,
+                        .Some(ec) => {
+                            let w = (try { ec.opt_i64("weight")? } catch { std.json.Bad { .. } => .None }) ?? 1
+                            let d_opt = try { ec.opt_field("data")? } catch { std.json.Bad { .. } => .None }
+                            let v_idx = match d_opt {
+                                .Some(dc) => ft_parse_int_provider(dc, mut arena),
+                                .None => arena.push_const(0),
+                            }
+                            tmp_entries.push(WeightedIntEntry { value_idx: v_idx, weight: w.to_i32() })
+                            continue()
+                        },
+                    }
+                }
+            }
+            let start = arena.weighted.len().to_u32()
+            let count = tmp_entries.len().to_u32()
+            for i in 0..tmp_entries.len() {
+                arena.weighted.push(tmp_entries[i])
+            }
+            arena.push_node(.WeightedList(start, count))
+        },
+        _ => arena.push_const(0),
+    }
+}
+
+priv fn ft_parse_vertical_anchor(c: std.json.Cursor) -> VerticalAnchor {
+    let abs_v = try { c.opt_i64("absolute")? } catch { std.json.Bad { .. } => .None }
+    if abs_v is .Some(v) {
+        return .Absolute(v.to_i32())
+    }
+    let ab_v = try { c.opt_i64("above_bottom")? } catch { std.json.Bad { .. } => .None }
+    if ab_v is .Some(v) {
+        return .AboveBottom(v.to_i32())
+    }
+    let bt_v = try { c.opt_i64("below_top")? } catch { std.json.Bad { .. } => .None }
+    if bt_v is .Some(v) {
+        return .BelowTop(v.to_i32())
+    }
+    .Absolute(0)
+}
+
+priv fn ft_parse_height_provider(
+    c: std.json.Cursor,
+    mut arena: HeightProviderArena,
+) -> u32 {
+    let t_opt = try { c.opt_str("type")? } catch { std.json.Bad { .. } => .None }
+    if t_opt is .None {
+        return arena.push_node(.Constant(ft_parse_vertical_anchor(c)))
+    }
+    let t = t_opt ?? "minecraft:constant"
+    let min_a: VerticalAnchor = match (try { c.opt_field("min_inclusive")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(mc) => ft_parse_vertical_anchor(mc),
+        .None => VerticalAnchor.Absolute(0),
+    }
+    let max_a: VerticalAnchor = match (try { c.opt_field("max_inclusive")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(mc) => ft_parse_vertical_anchor(mc),
+        .None => min_a,
+    }
+    match t {
+        "minecraft:constant" | "constant" => {
+            let v_a = match (try { c.opt_field("value")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(vc) => ft_parse_vertical_anchor(vc),
+                .None => min_a,
+            }
+            arena.push_node(.Constant(v_a))
+        },
+        "minecraft:uniform" | "uniform" => arena.push_node(.Uniform(min_a, max_a)),
+        "minecraft:biased_to_bottom" | "biased_to_bottom" => {
+            let inner = (try { c.opt_i64("inner")? } catch { std.json.Bad { .. } => .None }) ?? 1
+            arena.push_node(.BiasedToBottom(min_a, max_a, inner.to_i32()))
+        },
+        "minecraft:very_biased_to_bottom" | "very_biased_to_bottom" => {
+            let inner = (try { c.opt_i64("inner")? } catch { std.json.Bad { .. } => .None }) ?? 1
+            arena.push_node(.VeryBiasedToBottom(min_a, max_a, inner.to_i32()))
+        },
+        "minecraft:trapezoid" | "trapezoid" => {
+            let plateau = (try { c.opt_i64("plateau")? } catch { std.json.Bad { .. } => .None }) ?? 0
+            arena.push_node(.Trapezoid(min_a, max_a, plateau.to_i32()))
+        },
+        "minecraft:weighted_list" | "weighted_list" => {
+            let list_opt = try { c.opt_field("distribution")? } catch { std.json.Bad { .. } => .None }
+            let tmp: Vec<WeightedHeightEntry> = []
+            if list_opt is .Some(lc) {
+                let mut_lc = lc
+                loop () {
+                    let elem = try { mut_lc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match elem {
+                        .None => break,
+                        .Some(ec) => {
+                            let w = (try { ec.opt_i64("weight")? } catch { std.json.Bad { .. } => .None }) ?? 1
+                            let d_opt = try { ec.opt_field("data")? } catch { std.json.Bad { .. } => .None }
+                            let h_idx = match d_opt {
+                                .Some(dc) => ft_parse_height_provider(dc, mut arena),
+                                .None => arena.push_node(.Constant(.Absolute(0))),
+                            }
+                            tmp.push(WeightedHeightEntry { height_idx: h_idx, weight: w.to_i32() })
+                            continue()
+                        },
+                    }
+                }
+            }
+            let start = arena.weighted.len().to_u32()
+            let count = tmp.len().to_u32()
+            for i in 0..tmp.len() {
+                arena.weighted.push(tmp[i])
+            }
+            arena.push_node(.WeightedList(start, count))
+        },
+        _ => arena.push_node(.Constant(.Absolute(0))),
+    }
+}
+
+priv fn ft_ensure_tag_index(mut tags: BlockTagTable, name: str) -> u32 {
+    if tags.find_tag(name) is .Some(idx) {
+        idx
+    } else {
+        let full = ft_ensure_mc_prefix(if name.starts_with("#") { name[1..name.len()].clone() } else { name.clone() })
+        tags.add_tag(full, mut [])
+    }
+}
+
+priv fn ft_parse_offset_3(c: std.json.Cursor) -> (i32, i32, i32) {
+    let off_opt = try { c.opt_field("offset")? } catch { std.json.Bad { .. } => .None }
+    if off_opt is .Some(oc) {
+        let mut_oc = oc
+        let x: i32 = 0
+        let y: i32 = 0
+        let z: i32 = 0
+        if (try { mut_oc.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(e0) {
+            x = ((try { e0.as_i64()? } catch { std.json.Bad { .. } => 0 })).to_i32()
+        }
+        if (try { mut_oc.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(e1) {
+            y = ((try { e1.as_i64()? } catch { std.json.Bad { .. } => 0 })).to_i32()
+        }
+        if (try { mut_oc.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(e2) {
+            z = ((try { e2.as_i64()? } catch { std.json.Bad { .. } => 0 })).to_i32()
+        }
+        return (x, y, z)
+    }
+    (0, 0, 0)
+}
+
+priv fn ft_parse_block_predicate(
+    c: std.json.Cursor,
+    mut arena: BlockPredicateArena,
+    mut tags: BlockTagTable,
+    resolver: BlockStateResolver,
+) -> u32 {
+    let t = (try { c.str_or("type", "minecraft:true")? } catch { std.json.Bad { .. } => "minecraft:true" })
+    let (ox, oy, oz) = ft_parse_offset_3(c)
+    match t {
+        "minecraft:true" | "true" => arena.push_node(.AlwaysTrue),
+        "minecraft:solid" | "solid" => arena.push_node(.Solid(ox, oy, oz)),
+        "minecraft:replaceable" | "replaceable" => arena.push_node(.Replaceable(ox, oy, oz)),
+        "minecraft:inside_world_bounds" | "inside_world_bounds" => arena.push_node(.InsideWorldBounds(ox, oy, oz)),
+        "minecraft:unobstructed" | "unobstructed" => arena.push_node(.Unobstructed(ox, oy, oz)),
+        "minecraft:has_sturdy_face" | "has_sturdy_face" => arena.push_node(.HasSturdyFace(ox, oy, oz, 0u8)),
+        "minecraft:matching_block_tag" | "matching_block_tag" => {
+            let tag_name = (try { c.str_or("tag", "minecraft:air")? } catch { std.json.Bad { .. } => "minecraft:air" })
+            let tag_idx = ft_ensure_tag_index(mut tags, tag_name)
+            arena.push_node(.MatchingBlockTag(ox, oy, oz, tag_idx))
+        },
+        "minecraft:matching_blocks" | "matching_blocks" => {
+            let start = arena.states.len().to_u32()
+            let bo = try { c.opt_field("blocks")? } catch { std.json.Bad { .. } => .None }
+            if bo is .Some(bc) {
+                let single: Option<str> = try { Option.Some(bc.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+                if single is .Some(bn) {
+                    arena.states.push(resolver.resolve(bn))
+                } else {
+                    let mut_bc = bc
+                    loop () {
+                        let e = try { mut_bc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                        match e {
+                            .None => break,
+                            .Some(ec) => {
+                                if ft_cursor_as_str(ec) is .Some(bn) && !bn.is_empty() {
+                                    arena.states.push(resolver.resolve(bn))
+                                }
+                                continue()
+                            },
+                        }
+                    }
+                }
+            }
+            let count = arena.states.len().to_u32() - start
+            arena.push_node(.MatchingBlocks(ox, oy, oz, start, count))
+        },
+        "minecraft:matching_fluids" | "matching_fluids" => {
+            let start = arena.states.len().to_u32()
+            let fo = try { c.opt_field("fluids")? } catch { std.json.Bad { .. } => .None }
+            if fo is .Some(fc) {
+                let single: Option<str> = try { Option.Some(fc.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+                if single is .Some(fn_name) {
+                    arena.states.push(resolver.resolve(fn_name))
+                } else {
+                    let mut_fc = fc
+                    loop () {
+                        let e = try { mut_fc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                        match e {
+                            .None => break,
+                            .Some(ec) => {
+                                if ft_cursor_as_str(ec) is .Some(fn_name) && !fn_name.is_empty() {
+                                    arena.states.push(resolver.resolve(fn_name))
+                                }
+                                continue()
+                            },
+                        }
+                    }
+                }
+            }
+            let count = arena.states.len().to_u32() - start
+            arena.push_node(.MatchingFluids(ox, oy, oz, start, count))
+        },
+        "minecraft:would_survive" | "would_survive" => {
+            let st = match (try { c.opt_field("state")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_block_state_cursor(sc, resolver),
+                .None => resolver.blocks.air,
+            }
+            arena.push_node(.WouldSurvive(ox, oy, oz, st))
+        },
+        "minecraft:not" | "not" => {
+            let sub_opt = try { c.opt_field("predicate")? } catch { std.json.Bad { .. } => .None }
+            let child = match sub_opt {
+                .Some(sc) => ft_parse_block_predicate(sc, mut arena, mut tags, resolver),
+                .None => arena.push_node(.AlwaysTrue),
+            }
+            arena.push_node(.Not(child))
+        },
+        "minecraft:all_of" | "all_of" => {
+            let tmp: Vec<u32> = []
+            if (try { c.opt_field("predicates")? } catch { std.json.Bad { .. } => .None }) is .Some(pc) {
+                let mut_pc = pc
+                loop () {
+                    let e = try { mut_pc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            tmp.push(ft_parse_block_predicate(ec, mut arena, mut tags, resolver))
+                            continue()
+                        },
+                    }
+                }
+            }
+            let start = arena.children.len().to_u32()
+            let count = tmp.len().to_u32()
+            for i in 0..tmp.len() { arena.children.push(tmp[i]) }
+            arena.push_node(.AllOf(start, count))
+        },
+        "minecraft:any_of" | "any_of" => {
+            let tmp: Vec<u32> = []
+            if (try { c.opt_field("predicates")? } catch { std.json.Bad { .. } => .None }) is .Some(pc) {
+                let mut_pc = pc
+                loop () {
+                    let e = try { mut_pc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            tmp.push(ft_parse_block_predicate(ec, mut arena, mut tags, resolver))
+                            continue()
+                        },
+                    }
+                }
+            }
+            let start = arena.children.len().to_u32()
+            let count = tmp.len().to_u32()
+            for i in 0..tmp.len() { arena.children.push(tmp[i]) }
+            arena.push_node(.AnyOf(start, count))
+        },
+        _ => arena.push_node(.AlwaysTrue),
+    }
+}
+
+priv fn ft_parse_rule_test(
+    c: std.json.Cursor,
+    mut arena: RuleTestArena,
+    mut tags: BlockTagTable,
+    resolver: BlockStateResolver,
+) -> u32 {
+    let t = (try { c.str_or("predicate_type", "minecraft:always_true")? } catch { std.json.Bad { .. } => "minecraft:always_true" })
+    match t {
+        "minecraft:always_true" | "always_true" => arena.push_node(.AlwaysTrue),
+        "minecraft:block_match" | "block_match" => {
+            let bn = (try { c.str_or("block", "minecraft:stone")? } catch { std.json.Bad { .. } => "minecraft:stone" })
+            arena.push_node(.BlockMatch(resolver.resolve(bn)))
+        },
+        "minecraft:blockstate_match" | "blockstate_match" => {
+            let st = match (try { c.opt_field("block_state")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(bc) => ft_parse_block_state_cursor(bc, resolver),
+                .None => resolver.blocks.stone,
+            }
+            arena.push_node(.BlockStateMatch(st))
+        },
+        "minecraft:tag_match" | "tag_match" => {
+            let tn = (try { c.str_or("tag", "minecraft:stone_ore_replaceables")? } catch { std.json.Bad { .. } => "minecraft:stone_ore_replaceables" })
+            let tag_idx = ft_ensure_tag_index(mut tags, tn)
+            arena.push_node(.TagMatch(tag_idx))
+        },
+        "minecraft:random_block_match" | "random_block_match" => {
+            let bn = (try { c.str_or("block", "minecraft:stone")? } catch { std.json.Bad { .. } => "minecraft:stone" })
+            let prob = (try { c.f64_or("probability", 1.0)? } catch { std.json.Bad { .. } => 1.0 }).to_f32()
+            arena.push_node(.RandomBlockMatch(resolver.resolve(bn), prob))
+        },
+        "minecraft:random_blockstate_match" | "random_blockstate_match" => {
+            let st = match (try { c.opt_field("block_state")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(bc) => ft_parse_block_state_cursor(bc, resolver),
+                .None => resolver.blocks.stone,
+            }
+            let prob = (try { c.f64_or("probability", 1.0)? } catch { std.json.Bad { .. } => 1.0 }).to_f32()
+            arena.push_node(.RandomBlockStateMatch(st, prob))
+        },
+        "minecraft:height_match" | "height_match" => {
+            let lo = (try { c.opt_i64("min_inclusive")? } catch { std.json.Bad { .. } => .None }) ?? -64
+            let hi = (try { c.opt_i64("max_inclusive")? } catch { std.json.Bad { .. } => .None }) ?? 320
+            arena.push_node(.HeightMatch(lo.to_i32(), hi.to_i32()))
+        },
+        "minecraft:all_of" | "all_of" => {
+            let tmp: Vec<u32> = []
+            if (try { c.opt_field("rules")? } catch { std.json.Bad { .. } => .None }) is .Some(rc) {
+                let mut_rc = rc
+                loop () {
+                    let e = try { mut_rc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            tmp.push(ft_parse_rule_test(ec, mut arena, mut tags, resolver))
+                            continue()
+                        },
+                    }
+                }
+            }
+            let start = arena.children.len().to_u32()
+            let count = tmp.len().to_u32()
+            for i in 0..tmp.len() { arena.children.push(tmp[i]) }
+            arena.push_node(.AllOf(start, count))
+        },
+        "minecraft:any_of" | "any_of" => {
+            let tmp: Vec<u32> = []
+            if (try { c.opt_field("rules")? } catch { std.json.Bad { .. } => .None }) is .Some(rc) {
+                let mut_rc = rc
+                loop () {
+                    let e = try { mut_rc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            tmp.push(ft_parse_rule_test(ec, mut arena, mut tags, resolver))
+                            continue()
+                        },
+                    }
+                }
+            }
+            let start = arena.children.len().to_u32()
+            let count = tmp.len().to_u32()
+            for i in 0..tmp.len() { arena.children.push(tmp[i]) }
+            arena.push_node(.AnyOf(start, count))
+        },
+        _ => arena.push_node(.AlwaysTrue),
+    }
+}
+
+priv fn ft_parse_state_provider(
+    c: std.json.Cursor,
+    mut arena: StateProviderArena,
+    resolver: BlockStateResolver,
+) -> u32 {
+    let str_opt: Option<str> = try { Option.Some(c.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+    if str_opt is .Some(s) {
+        if s == "minecraft:soil_beneath_tree" {
+            return arena.push_simple(resolver.blocks.dirt)
+        }
+        return arena.push_simple(resolver.resolve(s))
+    }
+    let t_opt = try { c.opt_str("type")? } catch { std.json.Bad { .. } => .None }
+    if t_opt is .None {
+        return arena.push_simple(ft_parse_block_state_cursor(c, resolver))
+    }
+    let t = t_opt ?? "minecraft:simple_state_provider"
+    match t {
+        "minecraft:simple_state_provider" | "simple_state_provider" => {
+            let st = match (try { c.opt_field("state")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_block_state_cursor(sc, resolver),
+                .None => resolver.blocks.air,
+            }
+            arena.push_simple(st)
+        },
+        "minecraft:rotated_block_provider" | "rotated_block_provider" | "minecraft:rotated" | "rotated" => {
+            let st = match (try { c.opt_field("state")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_block_state_cursor(sc, resolver),
+                .None => match (try { c.opt_field("block")? } catch { std.json.Bad { .. } => .None }) {
+                    .Some(bc) => ft_parse_block_state_cursor(bc, resolver),
+                    .None => resolver.blocks.oak_log,
+                },
+            }
+            arena.push_node(.Rotated(st))
+        },
+        "minecraft:weighted_state_provider" | "weighted_state_provider" | "minecraft:weighted" | "weighted" => {
+            let start = arena.weighted.len().to_u32()
+            let lc: Option<std.json.Cursor> = match (try { c.opt_field("entries")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(x) => Option.Some(x),
+                .None => try { c.opt_field("distribution")? } catch { std.json.Bad { .. } => .None },
+            }
+            if lc is .Some(list) {
+                let mut_list = list
+                loop () {
+                    let e = try { mut_list.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            let w = (try { ec.opt_i64("weight")? } catch { std.json.Bad { .. } => .None }) ?? 1
+                            let st = match (try { ec.opt_field("data")? } catch { std.json.Bad { .. } => .None }) {
+                                .Some(dc) => ft_parse_block_state_cursor(dc, resolver),
+                                .None => resolver.blocks.air,
+                            }
+                            arena.weighted.push(WeightedStateEntry { state_id: st, weight: w.to_i32() })
+                            continue()
+                        },
+                    }
+                }
+            }
+            let count = arena.weighted.len().to_u32() - start
+            arena.push_node(.Weighted(start, count))
+        },
+        "minecraft:random_block" | "random_block" => {
+            let start = arena.states.len().to_u32()
+            if (try { c.opt_field("blocks")? } catch { std.json.Bad { .. } => .None }) is .Some(bc) {
+                let mut_bc = bc
+                loop () {
+                    let e = try { mut_bc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            arena.states.push(ft_parse_block_state_cursor(ec, resolver))
+                            continue()
+                        },
+                    }
+                }
+            }
+            let count = arena.states.len().to_u32() - start
+            arena.push_node(.RandomBlock(start, count))
+        },
+        "minecraft:rule_based" | "rule_based" => {
+            let fb = match (try { c.opt_field("fallback")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(fc) => ft_parse_block_state_cursor(fc, resolver),
+                .None => resolver.blocks.sand,
+            }
+            arena.push_node(.RuleBased(fb))
+        },
+        "minecraft:noise_provider" | "noise_provider" => {
+            let scale = (try { c.f64_or("scale", 0.025)? } catch { std.json.Bad { .. } => 0.025 })
+            let seed = (try { c.opt_i64("seed")? } catch { std.json.Bad { .. } => .None }) ?? 0
+            let start = arena.states.len().to_u32()
+            if (try { c.opt_field("states")? } catch { std.json.Bad { .. } => .None }) is .Some(sc) {
+                let mut_sc = sc
+                loop () {
+                    let e = try { mut_sc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            arena.states.push(ft_parse_block_state_cursor(ec, resolver))
+                            continue()
+                        },
+                    }
+                }
+            }
+            let count = arena.states.len().to_u32() - start
+            arena.push_node(.Noise(start, count, scale, seed))
+        },
+        "minecraft:noise_threshold_provider" | "noise_threshold_provider" => {
+            let thresh = (try { c.f64_or("threshold", 0.0)? } catch { std.json.Bad { .. } => 0.0 })
+            let seed = (try { c.opt_i64("seed")? } catch { std.json.Bad { .. } => .None }) ?? 0
+            let def_s = match (try { c.opt_field("default_state")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(dc) => ft_parse_block_state_cursor(dc, resolver),
+                .None => resolver.dandelion,
+            }
+            let low_start = arena.states.len().to_u32()
+            if (try { c.opt_field("low_states")? } catch { std.json.Bad { .. } => .None }) is .Some(sc) {
+                let mut_sc = sc
+                loop () {
+                    let e = try { mut_sc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            arena.states.push(ft_parse_block_state_cursor(ec, resolver))
+                            continue()
+                        },
+                    }
+                }
+            }
+            let low_count = arena.states.len().to_u32() - low_start
+            let high_start = arena.states.len().to_u32()
+            if (try { c.opt_field("high_states")? } catch { std.json.Bad { .. } => .None }) is .Some(sc) {
+                let mut_sc = sc
+                loop () {
+                    let e = try { mut_sc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            arena.states.push(ft_parse_block_state_cursor(ec, resolver))
+                            continue()
+                        },
+                    }
+                }
+            }
+            let high_count = arena.states.len().to_u32() - high_start
+            arena.push_node(.NoiseThreshold(thresh, low_start, low_count, high_start, high_count, def_s, seed))
+        },
+        "minecraft:dual_noise_provider" | "dual_noise_provider" => {
+            let scale = (try { c.f64_or("scale", 0.025)? } catch { std.json.Bad { .. } => 0.025 })
+            let slow = (try { c.f64_or("slow_scale", 0.01)? } catch { std.json.Bad { .. } => 0.01 })
+            let seed = (try { c.opt_i64("seed")? } catch { std.json.Bad { .. } => .None }) ?? 0
+            let start = arena.states.len().to_u32()
+            if (try { c.opt_field("states")? } catch { std.json.Bad { .. } => .None }) is .Some(sc) {
+                let mut_sc = sc
+                loop () {
+                    let e = try { mut_sc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            arena.states.push(ft_parse_block_state_cursor(ec, resolver))
+                            continue()
+                        },
+                    }
+                }
+            }
+            let count = arena.states.len().to_u32() - start
+            arena.push_node(.DualNoise(start, count, scale, slow, seed))
+        },
+        "minecraft:randomized_int_state_provider" | "randomized_int_state_provider" | "minecraft:randomized_int" | "randomized_int" => {
+            let src = match (try { c.opt_field("source")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_state_provider(sc, mut arena, resolver),
+                .None => arena.push_simple(resolver.blocks.air),
+            }
+            arena.push_node(.RandomizedInt(src, 0u32, 0u32))
+        },
+        _ => arena.push_simple(resolver.blocks.air),
+    }
+}
+
+priv fn ft_ensure_configured_slot(mut pack: FeatureDataPack, id: str) -> u32 {
+    let full = ft_ensure_mc_prefix(id)
+    if pack.configured_id_to_idx.lookup(full) is .Some(idx) {
+        return idx
+    }
+    let idx = pack.configured.len().to_u32()
+    pack.configured.push(ConfiguredFeatureDef {
+        id: full.clone(),
+        kind_name: "minecraft:no_op",
+        kind: .NoOp,
+    })
+    pack.configured_id_to_idx.insert(full, idx)
+    idx
+}
+
+priv fn ft_ensure_placed_slot(mut pack: FeatureDataPack, id: str) -> u32 {
+    let full = ft_ensure_mc_prefix(id)
+    if pack.placed_id_to_idx.lookup(full) is .Some(idx) {
+        return idx
+    }
+    let idx = pack.placed.len().to_u32()
+    pack.placed.push(PlacedFeatureDef {
+        id: full.clone(),
+        feature_idx: 0u32,
+        modifiers: [],
+    })
+    pack.placed_id_to_idx.insert(full, idx)
+    idx
+}
+
+priv fn ft_parse_placement_modifier(
+    c: std.json.Cursor,
+    mut pack: FeatureDataPack,
+    resolver: BlockStateResolver,
+) -> PlacementModifier {
+    let t = (try { c.str_or("type", "minecraft:biome")? } catch { std.json.Bad { .. } => "minecraft:biome" })
+    match t {
+        "minecraft:count" | "count" => {
+            let ip = match (try { c.opt_field("count")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(cc) => ft_parse_int_provider(cc, mut pack.int_arena),
+                .None => pack.int_arena.push_const(1),
+            }
+            .Count(ip)
+        },
+        "minecraft:count_on_every_layer" | "count_on_every_layer" => {
+            let ip = match (try { c.opt_field("count")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(cc) => ft_parse_int_provider(cc, mut pack.int_arena),
+                .None => pack.int_arena.push_const(1),
+            }
+            .CountOnEveryLayer(ip)
+        },
+        "minecraft:rarity_filter" | "rarity_filter" => {
+            let ch = (try { c.opt_i64("chance")? } catch { std.json.Bad { .. } => .None }) ?? 1
+            .RarityFilter(ch.to_i32())
+        },
+        "minecraft:in_square" | "in_square" => .InSquare,
+        "minecraft:height_range" | "height_range" => {
+            let hp = match (try { c.opt_field("height")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(hc) => ft_parse_height_provider(hc, mut pack.height_arena),
+                .None => pack.height_arena.push_node(.Constant(.Absolute(0))),
+            }
+            .HeightRange(hp)
+        },
+        "minecraft:heightmap" | "heightmap" => {
+            let hn = (try { c.str_or("heightmap", "MOTION_BLOCKING")? } catch { std.json.Bad { .. } => "MOTION_BLOCKING" })
+            .Heightmap(HeightmapKind.from_name(hn))
+        },
+        "minecraft:biome" | "biome" => .Biome,
+        "minecraft:block_predicate_filter" | "block_predicate_filter" => {
+            let pred = match (try { c.opt_field("predicate")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(pc) => ft_parse_block_predicate(pc, mut pack.pred_arena, mut pack.tags, resolver),
+                .None => pack.pred_arena.push_node(.AlwaysTrue),
+            }
+            .BlockPredicateFilter(pred)
+        },
+        "minecraft:environment_scan" | "environment_scan" => {
+            let dir_s = (try { c.str_or("direction_of_search", "down")? } catch { std.json.Bad { .. } => "down" })
+            let dir_y: i8 = if dir_s == "up" { 1i8 } else { -1i8 }
+            let target = match (try { c.opt_field("target_condition")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(tc) => ft_parse_block_predicate(tc, mut pack.pred_arena, mut pack.tags, resolver),
+                .None => pack.pred_arena.push_node(.AlwaysTrue),
+            }
+            let allowed = match (try { c.opt_field("allowed_search_condition")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(ac) => ft_parse_block_predicate(ac, mut pack.pred_arena, mut pack.tags, resolver),
+                .None => pack.pred_arena.push_node(.AlwaysTrue),
+            }
+            let max_s = (try { c.opt_i64("max_steps")? } catch { std.json.Bad { .. } => .None }) ?? 16
+            .EnvironmentScan(dir_y, target, allowed, max_s.to_i32())
+        },
+        "minecraft:random_offset" | "random_offset" | "minecraft:offset" | "offset" => {
+            let xz_ip = match (try { c.opt_field("xz_spread")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(xc) => ft_parse_int_provider(xc, mut pack.int_arena),
+                .None => match (try { c.opt_field("x")? } catch { std.json.Bad { .. } => .None }) {
+                    .Some(xc) => ft_parse_int_provider(xc, mut pack.int_arena),
+                    .None => pack.int_arena.push_const(0),
+                },
+            }
+            let y_ip = match (try { c.opt_field("y_spread")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(yc) => ft_parse_int_provider(yc, mut pack.int_arena),
+                .None => match (try { c.opt_field("y")? } catch { std.json.Bad { .. } => .None }) {
+                    .Some(yc) => ft_parse_int_provider(yc, mut pack.int_arena),
+                    .None => pack.int_arena.push_const(0),
+                },
+            }
+            .RandomOffset(xz_ip, y_ip)
+        },
+        "minecraft:surface_relative_threshold_filter" | "surface_relative_threshold_filter" => {
+            let hn = (try { c.str_or("heightmap", "OCEAN_FLOOR_WG")? } catch { std.json.Bad { .. } => "OCEAN_FLOOR_WG" })
+            let lo = (try { c.opt_i64("min_inclusive")? } catch { std.json.Bad { .. } => .None }) ?? -2147483648
+            let hi = (try { c.opt_i64("max_inclusive")? } catch { std.json.Bad { .. } => .None }) ?? 2147483647
+            .SurfaceRelativeThresholdFilter(HeightmapKind.from_name(hn), lo.to_i32(), hi.to_i32())
+        },
+        "minecraft:surface_water_depth_filter" | "surface_water_depth_filter" => {
+            let md = (try { c.opt_i64("max_water_depth")? } catch { std.json.Bad { .. } => .None }) ?? 0
+            .SurfaceWaterDepthFilter(md.to_i32())
+        },
+        "minecraft:noise_based_count" | "noise_based_count" => {
+            let ratio = (try { c.f64_or("noise_to_count_ratio", 1.0)? } catch { std.json.Bad { .. } => 1.0 })
+            let factor = (try { c.opt_i64("noise_factor")? } catch { std.json.Bad { .. } => .None }) ?? 80
+            let offset = (try { c.f64_or("noise_offset", 0.0)? } catch { std.json.Bad { .. } => 0.0 })
+            .NoiseBasedCount(ratio, factor.to_i32(), offset)
+        },
+        "minecraft:noise_threshold_count" | "noise_threshold_count" => {
+            let level = (try { c.f64_or("noise_level", 0.0)? } catch { std.json.Bad { .. } => 0.0 })
+            let below = (try { c.opt_i64("below_noise")? } catch { std.json.Bad { .. } => .None }) ?? 0
+            let above = (try { c.opt_i64("above_noise")? } catch { std.json.Bad { .. } => .None }) ?? 0
+            .NoiseThresholdCount(level, below.to_i32(), above.to_i32())
+        },
+        "minecraft:fixed_placement" | "fixed_placement" => {
+            let start = pack.fixed_positions.len().to_u32()
+            if (try { c.opt_field("positions")? } catch { std.json.Bad { .. } => .None }) is .Some(pc) {
+                let mut_pc = pc
+                loop () {
+                    let e = try { mut_pc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            let mut_ec = ec
+                            let px: i32 = 0
+                            let py: i32 = 0
+                            let pz: i32 = 0
+                            if (try { mut_ec.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(c0) {
+                                px = ((try { c0.as_i64()? } catch { std.json.Bad { .. } => 0 })).to_i32()
+                            }
+                            if (try { mut_ec.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(c1) {
+                                py = ((try { c1.as_i64()? } catch { std.json.Bad { .. } => 0 })).to_i32()
+                            }
+                            if (try { mut_ec.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(c2) {
+                                pz = ((try { c2.as_i64()? } catch { std.json.Bad { .. } => 0 })).to_i32()
+                            }
+                            pack.fixed_positions.push(xb_math.BlockPos.new(px, py, pz))
+                            continue()
+                        },
+                    }
+                }
+            }
+            let count = pack.fixed_positions.len().to_u32() - start
+            .FixedPlacement(start, count)
+        },
+        "minecraft:carving_mask" | "carving_mask" => {
+            let step = (try { c.str_or("step", "air")? } catch { std.json.Bad { .. } => "air" })
+            .CarvingMask(step == "liquid")
+        },
+        _ => .Biome,
+    }
+}
+
+priv fn ft_parse_inline_or_ref_placed(
+    c: std.json.Cursor,
+    mut pack: FeatureDataPack,
+    resolver: BlockStateResolver,
+    depth: i32,
+) -> u32 {
+    if depth > 6 {
+        return 0u32
+    }
+    let s_opt: Option<str> = try { Option.Some(c.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+    if s_opt is .Some(id) {
+        return ft_ensure_placed_slot(mut pack, id)
+    }
+    let synth_id = "inline_placed_${pack.placed.len()}"
+    let idx = pack.placed.len().to_u32()
+    pack.placed.push(PlacedFeatureDef {
+        id: synth_id.clone(),
+        feature_idx: 0u32,
+        modifiers: [],
+    })
+    pack.placed_id_to_idx.insert(synth_id, idx)
+    let feat_idx: u32 = 0u32
+    if (try { c.opt_field("feature")? } catch { std.json.Bad { .. } => .None }) is .Some(fc) {
+        let fs: Option<str> = try { Option.Some(fc.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+        if fs is .Some(fid) {
+            feat_idx = ft_ensure_configured_slot(mut pack, fid)
+        } else {
+            let synth_cf = "inline_cfg_${pack.configured.len()}"
+            feat_idx = ft_parse_configured_into_pack(synth_cf, fc, mut pack, resolver, depth + 1)
+        }
+    }
+    let mods: Vec<PlacementModifier> = []
+    if (try { c.opt_field("placement")? } catch { std.json.Bad { .. } => .None }) is .Some(pc) {
+        let mut_pc = pc
+        loop () {
+            let e = try { mut_pc.next_elem()? } catch { std.json.Bad { .. } => .None }
+            match e {
+                .None => break,
+                .Some(ec) => {
+                    mods.push(ft_parse_placement_modifier(ec, mut pack, resolver))
+                    continue()
+                },
+            }
+        }
+    }
+    pack.placed[idx.to_u64()].feature_idx = feat_idx
+    pack.placed[idx.to_u64()].modifiers = mods
+    idx
+}
+
+priv fn ft_parse_ore_targets(
+    c: std.json.Cursor,
+    mut pack: FeatureDataPack,
+    resolver: BlockStateResolver,
+) -> Vec<OreTargetDef> {
+    let out: Vec<OreTargetDef> = []
+    if (try { c.opt_field("targets")? } catch { std.json.Bad { .. } => .None }) is .Some(tc) {
+        let mut_tc = tc
+        loop () {
+            let e = try { mut_tc.next_elem()? } catch { std.json.Bad { .. } => .None }
+            match e {
+                .None => break,
+                .Some(ec) => {
+                    let st = match (try { ec.opt_field("state")? } catch { std.json.Bad { .. } => .None }) {
+                        .Some(sc) => ft_parse_block_state_cursor(sc, resolver),
+                        .None => resolver.blocks.coal_ore,
+                    }
+                    let rt = match (try { ec.opt_field("target")? } catch { std.json.Bad { .. } => .None }) {
+                        .Some(rc) => ft_parse_rule_test(rc, mut pack.rule_arena, mut pack.tags, resolver),
+                        .None => pack.rule_arena.push_node(.AlwaysTrue),
+                    }
+                    out.push(OreTargetDef { rule_test_idx: rt, state_id: st })
+                    continue()
+                },
+            }
+        }
+    }
+    out
+}
+
+priv fn ft_parse_trunk_placer(c: std.json.Cursor) -> TrunkPlacerDef {
+    let t = (try { c.str_or("type", "minecraft:straight_trunk_placer")? } catch { std.json.Bad { .. } => "minecraft:straight_trunk_placer" })
+    let base_h = ((try { c.opt_i64("base_height")? } catch { std.json.Bad { .. } => .None }) ?? 4).to_i32()
+    let rand_a = ((try { c.opt_i64("height_rand_a")? } catch { std.json.Bad { .. } => .None }) ?? 2).to_i32()
+    let rand_b = ((try { c.opt_i64("height_rand_b")? } catch { std.json.Bad { .. } => .None }) ?? 0).to_i32()
+    let kind = match t {
+        "minecraft:forking_trunk_placer" | "forking_trunk_placer" => TrunkPlacerKind.Forking,
+        "minecraft:fancy_trunk_placer" | "fancy_trunk_placer" => TrunkPlacerKind.Fancy,
+        "minecraft:mega_jungle_trunk_placer" | "mega_jungle_trunk_placer" => TrunkPlacerKind.MegaJungle,
+        "minecraft:dark_oak_trunk_placer" | "dark_oak_trunk_placer" => TrunkPlacerKind.DarkOak,
+        "minecraft:giant_trunk_placer" | "giant_trunk_placer" => TrunkPlacerKind.Giant,
+        "minecraft:bending_trunk_placer" | "bending_trunk_placer" => TrunkPlacerKind.Bending,
+        "minecraft:upwards_branching_trunk_placer" | "upwards_branching_trunk_placer" => TrunkPlacerKind.UpwardsBranching,
+        "minecraft:cherry_trunk_placer" | "cherry_trunk_placer" => TrunkPlacerKind.Cherry,
+        "minecraft:poplar_trunk_placer" | "poplar_trunk_placer" => TrunkPlacerKind.Poplar,
+        _ => TrunkPlacerKind.Straight,
+    }
+    let extra_a = ((try { c.opt_i64("min_height_for_leaves")? } catch { std.json.Bad { .. } => .None }) ?? 2).to_i32()
+    let extra_b = ((try { c.opt_i64("branch_count")? } catch { std.json.Bad { .. } => .None }) ?? 2).to_i32()
+    let bend_ch = (try { c.f64_or("place_branch_per_log_probability", 0.5)? } catch { std.json.Bad { .. } => 0.5 }).to_f32()
+    TrunkPlacerDef {
+        kind,
+        base_height: base_h,
+        height_rand_a: rand_a,
+        height_rand_b: rand_b,
+        extra_int_a: extra_a,
+        extra_int_b: extra_b,
+        bend_chance: bend_ch,
+    }
+}
+
+priv fn ft_parse_foliage_placer(c: std.json.Cursor, mut int_arena: IntProviderArena) -> FoliagePlacerDef {
+    let t = (try { c.str_or("type", "minecraft:blob_foliage_placer")? } catch { std.json.Bad { .. } => "minecraft:blob_foliage_placer" })
+    let radius_ip = match (try { c.opt_field("radius")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(rc) => ft_parse_int_provider(rc, mut int_arena),
+        .None => int_arena.push_const(2),
+    }
+    let offset_ip = match (try { c.opt_field("offset")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(oc) => ft_parse_int_provider(oc, mut int_arena),
+        .None => int_arena.push_const(0),
+    }
+    let crown_ip = match (try { c.opt_field("crown_height")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(cc) => ft_parse_int_provider(cc, mut int_arena),
+        .None => int_arena.push_const(3),
+    }
+    let height = ((try { c.opt_i64("height")? } catch { std.json.Bad { .. } => .None }) ?? 3).to_i32()
+    let hang = (try { c.f64_or("hanging_leaves_chance", 0.16)? } catch { std.json.Bad { .. } => 0.16 }).to_f32()
+    let corner = (try { c.f64_or("corner_hole_chance", 0.25)? } catch { std.json.Bad { .. } => 0.25 }).to_f32()
+    let kind = match t {
+        "minecraft:spruce_foliage_placer" | "spruce_foliage_placer" => FoliagePlacerKind.Spruce,
+        "minecraft:pine_foliage_placer" | "pine_foliage_placer" => FoliagePlacerKind.Pine,
+        "minecraft:acacia_foliage_placer" | "acacia_foliage_placer" => FoliagePlacerKind.Acacia,
+        "minecraft:bush_foliage_placer" | "bush_foliage_placer" => FoliagePlacerKind.Bush,
+        "minecraft:fancy_foliage_placer" | "fancy_foliage_placer" => FoliagePlacerKind.Fancy,
+        "minecraft:jungle_foliage_placer" | "jungle_foliage_placer" => FoliagePlacerKind.Jungle,
+        "minecraft:mega_pine_foliage_placer" | "mega_pine_foliage_placer" => FoliagePlacerKind.MegaPine,
+        "minecraft:dark_oak_foliage_placer" | "dark_oak_foliage_placer" => FoliagePlacerKind.DarkOak,
+        "minecraft:random_spread_foliage_placer" | "random_spread_foliage_placer" => FoliagePlacerKind.RandomSpread,
+        "minecraft:cherry_foliage_placer" | "cherry_foliage_placer" => FoliagePlacerKind.Cherry,
+        "minecraft:poplar_foliage_placer" | "poplar_foliage_placer" => FoliagePlacerKind.Poplar,
+        _ => FoliagePlacerKind.Blob,
+    }
+    FoliagePlacerDef {
+        kind,
+        radius_ip,
+        offset_ip,
+        height,
+        crown_height_ip: crown_ip,
+        hanging_leaves_chance: hang,
+        corner_hole_chance: corner,
+    }
+}
+
+priv fn ft_parse_tree_decorators(
+    c: std.json.Cursor,
+    mut state_arena: StateProviderArena,
+    resolver: BlockStateResolver,
+) -> Vec<TreeDecoratorDef> {
+    let out: Vec<TreeDecoratorDef> = []
+    let mut_c = c
+    loop () {
+        let e = try { mut_c.next_elem()? } catch { std.json.Bad { .. } => .None }
+        match e {
+            .None => break,
+            .Some(ec) => {
+                let t = ft_cursor_str_or_opt(ec, "type") ?? "none"
+                let prob = (try { ec.f64_or("probability", 0.2)? } catch { std.json.Bad { .. } => 0.2 }).to_f32()
+                let prov = match (try { ec.opt_field("provider")? } catch { std.json.Bad { .. } => .None }) {
+                    .Some(pc) => ft_parse_state_provider(pc, mut state_arena, resolver),
+                    .None => match (try { ec.opt_field("block_provider")? } catch { std.json.Bad { .. } => .None }) {
+                        .Some(bc) => ft_parse_state_provider(bc, mut state_arena, resolver),
+                        .None => state_arena.push_simple(resolver.podzol),
+                    },
+                }
+                let kind = match t {
+                    "minecraft:beehive" | "beehive" => TreeDecoratorKind.Beehive,
+                    "minecraft:cocoa" | "cocoa" => TreeDecoratorKind.Cocoa,
+                    "minecraft:leave_vine" | "leave_vine" => TreeDecoratorKind.LeaveVine,
+                    "minecraft:trunk_vine" | "trunk_vine" => TreeDecoratorKind.TrunkVine,
+                    "minecraft:alter_ground" | "alter_ground" => TreeDecoratorKind.AlterGround,
+                    "minecraft:attached_to_leaves" | "attached_to_leaves" => TreeDecoratorKind.AttachedToLeaves,
+                    "minecraft:place_on_ground" | "place_on_ground" => TreeDecoratorKind.PlaceOnGround,
+                    "minecraft:pale_moss" | "pale_moss" => TreeDecoratorKind.PaleMoss,
+                    "minecraft:creaking_heart" | "creaking_heart" => TreeDecoratorKind.CreakingHeart,
+                    "minecraft:attached_to_logs" | "attached_to_logs" => TreeDecoratorKind.AttachedToLogs,
+                    "minecraft:shelf_mushroom" | "shelf_mushroom" => TreeDecoratorKind.ShelfMushroom,
+                    _ => continue(),
+                }
+                out.push(TreeDecoratorDef { kind, probability: prob, provider_idx: prov })
+                continue()
+            },
+        }
+    }
+    out
+}
+
+priv fn ft_parse_configured_into_pack(
+    id: str,
+    c: std.json.Cursor,
+    mut pack: FeatureDataPack,
+    resolver: BlockStateResolver,
+    depth: i32,
+) -> u32 {
+    let idx = ft_ensure_configured_slot(mut pack, id)
+    if depth > 6 {
+        return idx
+    }
+    let t = (try { c.str_or("type", "minecraft:no_op")? } catch { std.json.Bad { .. } => "minecraft:no_op" })
+    let kind: ConfiguredFeatureKind = match t {
+        "minecraft:ore" | "ore" => {
+            let size = ((try { c.opt_i64("size")? } catch { std.json.Bad { .. } => .None }) ?? 4).to_i32()
+            let disc = (try { c.f64_or("discard_chance_on_air_exposure", 0.0)? } catch { std.json.Bad { .. } => 0.0 }).to_f32()
+            let targets = ft_parse_ore_targets(c, mut pack, resolver)
+            .Ore(OreConfigDef { size, discard_chance_on_air_exposure: disc, targets })
+        },
+        "minecraft:scattered_ore" | "scattered_ore" => {
+            let size = ((try { c.opt_i64("size")? } catch { std.json.Bad { .. } => .None }) ?? 4).to_i32()
+            let disc = (try { c.f64_or("discard_chance_on_air_exposure", 0.0)? } catch { std.json.Bad { .. } => 0.0 }).to_f32()
+            let targets = ft_parse_ore_targets(c, mut pack, resolver)
+            .ScatteredOre(OreConfigDef { size, discard_chance_on_air_exposure: disc, targets })
+        },
+        "minecraft:tree" | "tree" => {
+            let tp_idx = match (try { c.opt_field("trunk_provider")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(pc) => ft_parse_state_provider(pc, mut pack.state_arena, resolver),
+                .None => pack.state_arena.push_simple(resolver.blocks.oak_log),
+            }
+            let fp_idx = match (try { c.opt_field("foliage_provider")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(pc) => ft_parse_state_provider(pc, mut pack.state_arena, resolver),
+                .None => pack.state_arena.push_simple(resolver.blocks.oak_leaves),
+            }
+            let bt_idx = match (try { c.opt_field("below_trunk_provider")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(pc) => ft_parse_state_provider(pc, mut pack.state_arena, resolver),
+                .None => pack.state_arena.push_simple(resolver.blocks.dirt),
+            }
+            let has_root = false
+            let root_prov = pack.state_arena.push_simple(resolver.mangrove_roots)
+            if (try { c.opt_field("root_placer")? } catch { std.json.Bad { .. } => .None }) is .Some(rc) {
+                has_root = true
+                if (try { rc.opt_field("root_provider")? } catch { std.json.Bad { .. } => .None }) is .Some(rp) {
+                    root_prov = ft_parse_state_provider(rp, mut pack.state_arena, resolver)
+                }
+            }
+            let trunk = match (try { c.opt_field("trunk_placer")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(tc) => ft_parse_trunk_placer(tc),
+                .None => TrunkPlacerDef {
+                    kind: .Straight,
+                    base_height: 4,
+                    height_rand_a: 2,
+                    height_rand_b: 0,
+                    extra_int_a: 2,
+                    extra_int_b: 2,
+                    bend_chance: 0.5f32,
+                },
+            }
+            let foliage = match (try { c.opt_field("foliage_placer")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(fc) => ft_parse_foliage_placer(fc, mut pack.int_arena),
+                .None => FoliagePlacerDef {
+                    kind: .Blob,
+                    radius_ip: pack.int_arena.push_const(2),
+                    offset_ip: pack.int_arena.push_const(0),
+                    height: 3,
+                    crown_height_ip: pack.int_arena.push_const(3),
+                    hanging_leaves_chance: 0.0f32,
+                    corner_hole_chance: 0.25f32,
+                },
+            }
+            let decorators: Vec<TreeDecoratorDef> = match (try { c.opt_field("decorators")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(dc) => ft_parse_tree_decorators(dc, mut pack.state_arena, resolver),
+                .None => [],
+            }
+            let ignore_vines = (try { c.opt_bool("ignore_vines")? } catch { std.json.Bad { .. } => .None }) ?? false
+            .Tree(TreeConfigDef {
+                trunk_provider_idx: tp_idx,
+                foliage_provider_idx: fp_idx,
+                below_trunk_provider_idx: bt_idx,
+                has_root_placer: has_root,
+                root_provider_idx: root_prov,
+                trunk,
+                foliage,
+                decorators,
+                ignore_vines,
+            })
+        },
+        "minecraft:fallen_tree" | "fallen_tree" => {
+            let tp_idx = match (try { c.opt_field("trunk_provider")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(pc) => ft_parse_state_provider(pc, mut pack.state_arena, resolver),
+                .None => pack.state_arena.push_simple(resolver.blocks.oak_log),
+            }
+            let len_ip = match (try { c.opt_field("log_length")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(lc) => ft_parse_int_provider(lc, mut pack.int_arena),
+                .None => pack.int_arena.push_uniform(4, 7),
+            }
+            .FallenTree(tp_idx, len_ip)
+        },
+        "minecraft:disk" | "disk" => {
+            let sp = match (try { c.opt_field("state_provider")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_state_provider(sc, mut pack.state_arena, resolver),
+                .None => pack.state_arena.push_simple(resolver.blocks.sand),
+            }
+            let tgt = match (try { c.opt_field("target")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(tc) => ft_parse_block_predicate(tc, mut pack.pred_arena, mut pack.tags, resolver),
+                .None => pack.pred_arena.push_node(.AlwaysTrue),
+            }
+            let rad = match (try { c.opt_field("radius")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(rc) => ft_parse_int_provider(rc, mut pack.int_arena),
+                .None => pack.int_arena.push_uniform(2, 4),
+            }
+            let hh = ((try { c.opt_i64("half_height")? } catch { std.json.Bad { .. } => .None }) ?? 1).to_i32()
+            .Disk(DiskConfigDef { state_provider_idx: sp, target_pred_idx: tgt, radius_ip: rad, half_height: hh })
+        },
+        "minecraft:lake" | "lake" => {
+            let fl = match (try { c.opt_field("fluid")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(fc) => ft_parse_block_state_cursor(fc, resolver),
+                .None => resolver.blocks.lava,
+            }
+            let bar = match (try { c.opt_field("barrier")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(bc) => ft_parse_block_state_cursor(bc, resolver),
+                .None => resolver.blocks.stone,
+            }
+            .Lake(LakeConfigDef { fluid_state: fl, barrier_state: bar })
+        },
+        "minecraft:spring_feature" | "spring_feature" => {
+            let st = match (try { c.opt_field("state")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_block_state_cursor(sc, resolver),
+                .None => resolver.blocks.water,
+            }
+            let rock = ((try { c.opt_i64("rock_count")? } catch { std.json.Bad { .. } => .None }) ?? 4).to_i32()
+            let hole = ((try { c.opt_i64("hole_count")? } catch { std.json.Bad { .. } => .None }) ?? 1).to_i32()
+            let req = (try { c.opt_bool("requires_block_below")? } catch { std.json.Bad { .. } => .None }) ?? true
+            let valid: Vec<u32> = []
+            if (try { c.opt_field("valid_blocks")? } catch { std.json.Bad { .. } => .None }) is .Some(vc) {
+                let mut_vc = vc
+                loop () {
+                    let e = try { mut_vc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                                if ft_cursor_as_str(ec) is .Some(bn) && !bn.is_empty() {
+                                    valid.push(resolver.resolve(bn))
+                                }
+                            continue()
+                        },
+                    }
+                }
+            }
+            .Spring(SpringConfigDef { state_id: st, rock_count: rock, hole_count: hole, requires_block_below: req, valid_blocks: valid })
+        },
+        "minecraft:geode" | "geode" => {
+            let fill = resolver.blocks.air
+            let inner = resolver.amethyst_block
+            let alt = resolver.budding_amethyst
+            let mid = resolver.calcite
+            let outer = resolver.smooth_basalt
+            if (try { c.opt_field("blocks")? } catch { std.json.Bad { .. } => .None }) is .Some(bc) {
+                if (try { bc.opt_field("filling_provider")? } catch { std.json.Bad { .. } => .None }) is .Some(fc) {
+                    fill = ft_parse_block_state_cursor(fc, resolver)
+                }
+                if (try { bc.opt_field("inner_layer_provider")? } catch { std.json.Bad { .. } => .None }) is .Some(ic) {
+                    inner = ft_parse_block_state_cursor(ic, resolver)
+                }
+                if (try { bc.opt_field("alternate_inner_layer_provider")? } catch { std.json.Bad { .. } => .None }) is .Some(ac) {
+                    alt = ft_parse_block_state_cursor(ac, resolver)
+                }
+                if (try { bc.opt_field("middle_layer_provider")? } catch { std.json.Bad { .. } => .None }) is .Some(mc) {
+                    mid = ft_parse_block_state_cursor(mc, resolver)
+                }
+                if (try { bc.opt_field("outer_layer_provider")? } catch { std.json.Bad { .. } => .None }) is .Some(oc) {
+                    outer = ft_parse_block_state_cursor(oc, resolver)
+                }
+            }
+            let invalid = ((try { c.opt_i64("invalid_blocks_threshold")? } catch { std.json.Bad { .. } => .None }) ?? 1).to_i32()
+            let alt_ch = (try { c.f64_or("use_alternate_layer0_chance", 0.083)? } catch { std.json.Bad { .. } => 0.083 })
+            let crack_ch = match (try { c.opt_field("crack")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(cc) => (try { cc.f64_or("generate_crack_chance", 0.95)? } catch { std.json.Bad { .. } => 0.95 }),
+                .None => 0.95,
+            }
+            .Geode(GeodeConfigDef {
+                filling_state: fill,
+                inner_layer_state: inner,
+                alternate_inner_state: alt,
+                middle_layer_state: mid,
+                outer_layer_state: outer,
+                invalid_blocks_threshold: invalid,
+                crack_chance: crack_ch,
+                use_alternate_layer0_chance: alt_ch,
+            })
+        },
+        "minecraft:speleothem_cluster" | "speleothem_cluster" | "minecraft:dripstone_cluster" | "dripstone_cluster" => {
+            let base_b = match (try { c.opt_field("base_block")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(bc) => ft_parse_block_state_cursor(bc, resolver),
+                .None => resolver.dripstone_block,
+            }
+            let pt_b = match (try { c.opt_field("pointed_block")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(pc) => ft_parse_block_state_cursor(pc, resolver),
+                .None => resolver.pointed_dripstone,
+            }
+            let rad = match (try { c.opt_field("radius")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(rc) => ft_parse_int_provider(rc, mut pack.int_arena),
+                .None => pack.int_arena.push_uniform(2, 6),
+            }
+            let h = match (try { c.opt_field("height")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(hc) => ft_parse_int_provider(hc, mut pack.int_arena),
+                .None => pack.int_arena.push_uniform(3, 6),
+            }
+            let sr = ((try { c.opt_i64("floor_to_ceiling_search_range")? } catch { std.json.Bad { .. } => .None }) ?? 12).to_i32()
+            .SpeleothemCluster(SpeleothemConfigDef {
+                base_block: base_b,
+                pointed_block: pt_b,
+                radius_ip: rad,
+                height_ip: h,
+                floor_to_ceiling_search_range: sr,
+            })
+        },
+        "minecraft:large_speleothem" | "large_speleothem" | "minecraft:large_dripstone" | "large_dripstone" => {
+            let base_b = match (try { c.opt_field("base_block")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(bc) => ft_parse_block_state_cursor(bc, resolver),
+                .None => resolver.dripstone_block,
+            }
+            let rad = match (try { c.opt_field("column_radius")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(rc) => ft_parse_int_provider(rc, mut pack.int_arena),
+                .None => pack.int_arena.push_uniform(3, 12),
+            }
+            let sr = ((try { c.opt_i64("floor_to_ceiling_search_range")? } catch { std.json.Bad { .. } => .None }) ?? 30).to_i32()
+            .LargeSpeleothem(SpeleothemConfigDef {
+                base_block: base_b,
+                pointed_block: resolver.pointed_dripstone,
+                radius_ip: rad,
+                height_ip: pack.int_arena.push_const(1),
+                floor_to_ceiling_search_range: sr,
+            })
+        },
+        "minecraft:vegetation_patch" | "vegetation_patch" | "minecraft:waterlogged_vegetation_patch" | "waterlogged_vegetation_patch" => {
+            let wl = t.contains("waterlogged")
+            let surf = (try { c.str_or("surface", "floor")? } catch { std.json.Bad { .. } => "floor" })
+            let depth_ip = match (try { c.opt_field("depth")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(dc) => ft_parse_int_provider(dc, mut pack.int_arena),
+                .None => pack.int_arena.push_const(1),
+            }
+            let vrange = ((try { c.opt_i64("vertical_range")? } catch { std.json.Bad { .. } => .None }) ?? 5).to_i32()
+            let xz_ip = match (try { c.opt_field("xz_radius")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(xc) => ft_parse_int_provider(xc, mut pack.int_arena),
+                .None => pack.int_arena.push_uniform(4, 7),
+            }
+            let gp = match (try { c.opt_field("ground_state")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(gc) => ft_parse_state_provider(gc, mut pack.state_arena, resolver),
+                .None => pack.state_arena.push_simple(resolver.moss_block),
+            }
+            let veg_idx = match (try { c.opt_field("vegetation_feature")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(vc) => ft_parse_inline_or_ref_placed(vc, mut pack, resolver, depth + 1),
+                .None => 0u32,
+            }
+            let vch = (try { c.f64_or("vegetation_chance", 0.5)? } catch { std.json.Bad { .. } => 0.5 }).to_f32()
+            let rep_s = ft_cursor_str_or_opt(c, "replaceable") ?? "none"
+            let has_rep = rep_s != "none" && !rep_s.is_empty()
+            let rep_idx = if has_rep { ft_ensure_tag_index(mut pack.tags, rep_s) } else { 0u32 }
+            .VegetationPatch(VegetationPatchConfigDef {
+                waterlogged: wl,
+                is_ceiling: surf == "ceiling",
+                depth_ip,
+                vertical_range: vrange,
+                xz_radius_ip: xz_ip,
+                ground_provider_idx: gp,
+                vegetation_placed_idx: veg_idx,
+                vegetation_chance: vch,
+                replaceable_tag_idx: rep_idx,
+                has_replaceable_tag: has_rep,
+            })
+        },
+        "minecraft:multiface_growth" | "multiface_growth" => {
+            let blk = match (try { c.opt_field("block")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(bc) => ft_parse_block_state_cursor(bc, resolver),
+                .None => resolver.vine,
+            }
+            let sr = ((try { c.opt_i64("search_range")? } catch { std.json.Bad { .. } => .None }) ?? 10).to_i32()
+            let ch = (try { c.f64_or("chance_of_spreading", 0.5)? } catch { std.json.Bad { .. } => 0.5 }).to_f32()
+            let cf = (try { c.opt_bool("can_place_on_floor")? } catch { std.json.Bad { .. } => .None }) ?? true
+            let cc = (try { c.opt_bool("can_place_on_ceiling")? } catch { std.json.Bad { .. } => .None }) ?? true
+            let cw = (try { c.opt_bool("can_place_on_wall")? } catch { std.json.Bad { .. } => .None }) ?? true
+            .MultifaceGrowth(blk, sr, ch, cf, cc, cw)
+        },
+        "minecraft:delta_feature" | "delta_feature" => {
+            let contents = match (try { c.opt_field("contents")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(dc) => ft_parse_block_state_cursor(dc, resolver),
+                .None => resolver.blocks.lava,
+            }
+            let rim = match (try { c.opt_field("rim")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(rc) => ft_parse_block_state_cursor(rc, resolver),
+                .None => resolver.magma_block,
+            }
+            let sz = match (try { c.opt_field("size")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_int_provider(sc, mut pack.int_arena),
+                .None => pack.int_arena.push_uniform(3, 7),
+            }
+            let rsz = match (try { c.opt_field("rim_size")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(rc) => ft_parse_int_provider(rc, mut pack.int_arena),
+                .None => pack.int_arena.push_uniform(0, 2),
+            }
+            .DeltaFeature(contents, rim, sz, rsz)
+        },
+        "minecraft:netherrack_replace_blobs" | "netherrack_replace_blobs" => {
+            let tgt = match (try { c.opt_field("target")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(tc) => ft_parse_block_state_cursor(tc, resolver),
+                .None => resolver.blocks.netherrack,
+            }
+            let st = match (try { c.opt_field("state")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_block_state_cursor(sc, resolver),
+                .None => resolver.magma_block,
+            }
+            let rad = match (try { c.opt_field("radius")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(rc) => ft_parse_int_provider(rc, mut pack.int_arena),
+                .None => pack.int_arena.push_uniform(2, 5),
+            }
+            .ReplaceBlobs(tgt, st, rad)
+        },
+        "minecraft:huge_fungus" | "huge_fungus" => {
+            let vb = match (try { c.opt_field("valid_base_block")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(vc) => ft_parse_block_state_cursor(vc, resolver),
+                .None => resolver.blocks.crimson_nylium,
+            }
+            let ss = match (try { c.opt_field("stem_state")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_block_state_cursor(sc, resolver),
+                .None => resolver.crimson_stem,
+            }
+            let hs = match (try { c.opt_field("hat_state")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(hc) => ft_parse_block_state_cursor(hc, resolver),
+                .None => resolver.nether_wart_block,
+            }
+            let ds = match (try { c.opt_field("decor_state")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(dc) => ft_parse_block_state_cursor(dc, resolver),
+                .None => resolver.shroomlight,
+            }
+            let pl = (try { c.opt_bool("planted")? } catch { std.json.Bad { .. } => .None }) ?? false
+            .HugeFungus(HugeFungusConfigDef { valid_base_block: vb, stem_state: ss, hat_state: hs, decor_state: ds, planted: pl })
+        },
+        "minecraft:huge_brown_mushroom" | "huge_brown_mushroom" => {
+            let cap = match (try { c.opt_field("cap_provider")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(cc) => ft_parse_state_provider(cc, mut pack.state_arena, resolver),
+                .None => pack.state_arena.push_simple(resolver.brown_mushroom),
+            }
+            let stem = match (try { c.opt_field("stem_provider")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_state_provider(sc, mut pack.state_arena, resolver),
+                .None => pack.state_arena.push_simple(resolver.bone_block),
+            }
+            let rad = ((try { c.opt_i64("foliage_radius")? } catch { std.json.Bad { .. } => .None }) ?? 3).to_i32()
+            .HugeMushroom(HugeMushroomConfigDef { is_red: false, cap_provider_idx: cap, stem_provider_idx: stem, foliage_radius: rad })
+        },
+        "minecraft:huge_red_mushroom" | "huge_red_mushroom" => {
+            let cap = match (try { c.opt_field("cap_provider")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(cc) => ft_parse_state_provider(cc, mut pack.state_arena, resolver),
+                .None => pack.state_arena.push_simple(resolver.red_mushroom),
+            }
+            let stem = match (try { c.opt_field("stem_provider")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_state_provider(sc, mut pack.state_arena, resolver),
+                .None => pack.state_arena.push_simple(resolver.bone_block),
+            }
+            let rad = ((try { c.opt_i64("foliage_radius")? } catch { std.json.Bad { .. } => .None }) ?? 2).to_i32()
+            .HugeMushroom(HugeMushroomConfigDef { is_red: true, cap_provider_idx: cap, stem_provider_idx: stem, foliage_radius: rad })
+        },
+        "minecraft:end_spike" | "end_spike" => {
+            let spikes: Vec<EndSpikeDef> = []
+            if (try { c.opt_field("spikes")? } catch { std.json.Bad { .. } => .None }) is .Some(sc) {
+                let mut_sc = sc
+                loop () {
+                    let e = try { mut_sc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            let cx = ((try { ec.opt_i64("centerX")? } catch { std.json.Bad { .. } => .None }) ?? 0).to_i32()
+                            let cz = ((try { ec.opt_i64("centerZ")? } catch { std.json.Bad { .. } => .None }) ?? 0).to_i32()
+                            let rad = ((try { ec.opt_i64("radius")? } catch { std.json.Bad { .. } => .None }) ?? 2).to_i32()
+                            let h = ((try { ec.opt_i64("height")? } catch { std.json.Bad { .. } => .None }) ?? 76).to_i32()
+                            let g = (try { ec.opt_bool("guarded")? } catch { std.json.Bad { .. } => .None }) ?? false
+                            spikes.push(EndSpikeDef { center_x: cx, center_z: cz, radius: rad, height: h, guarded: g })
+                            continue()
+                        },
+                    }
+                }
+            }
+            .EndSpike(spikes)
+        },
+        "minecraft:end_island" | "end_island" => .EndIsland,
+        "minecraft:end_gateway" | "end_gateway" => {
+            let exact = (try { c.opt_bool("exact")? } catch { std.json.Bad { .. } => .None }) ?? false
+            let ex: i32 = 0
+            let ey: i32 = 0
+            let ez: i32 = 0
+            if (try { c.opt_field("exit")? } catch { std.json.Bad { .. } => .None }) is .Some(ec) {
+                let mut_ec = ec
+                if (try { mut_ec.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(e0) {
+                    ex = ((try { e0.as_i64()? } catch { std.json.Bad { .. } => 0 })).to_i32()
+                }
+                if (try { mut_ec.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(e1) {
+                    ey = ((try { e1.as_i64()? } catch { std.json.Bad { .. } => 0 })).to_i32()
+                }
+                if (try { mut_ec.next_elem()? } catch { std.json.Bad { .. } => .None }) is .Some(e2) {
+                    ez = ((try { e2.as_i64()? } catch { std.json.Bad { .. } => 0 })).to_i32()
+                }
+            }
+            .EndGateway(exact, ex, ey, ez)
+        },
+        "minecraft:end_platform" | "end_platform" => .EndPlatform,
+        "minecraft:end_podium" | "end_podium" => {
+            let active = (try { c.opt_bool("active")? } catch { std.json.Bad { .. } => .None }) ?? false
+            .EndPodium(active)
+        },
+        "minecraft:void_start_platform" | "void_start_platform" => .VoidStartPlatform,
+        "minecraft:chorus_plant" | "chorus_plant" => .ChorusPlant,
+        "minecraft:freeze_top_layer" | "freeze_top_layer" => .FreezeTopLayer,
+        "minecraft:monster_room" | "monster_room" => .MonsterRoom,
+        "minecraft:fossil" | "fossil" => {
+            let me = ((try { c.opt_i64("max_empty_corners_allowed")? } catch { std.json.Bad { .. } => .None }) ?? 4).to_i32()
+            .Fossil(me)
+        },
+        "minecraft:simple_block" | "simple_block" => {
+            let sp = match (try { c.opt_field("to_place")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_state_provider(sc, mut pack.state_arena, resolver),
+                .None => pack.state_arena.push_simple(resolver.short_grass),
+            }
+            .SimpleBlock(sp)
+        },
+        "minecraft:random_selector" | "random_selector" => {
+            let entries: Vec<SelectorEntry> = []
+            if (try { c.opt_field("features")? } catch { std.json.Bad { .. } => .None }) is .Some(fc) {
+                let mut_fc = fc
+                loop () {
+                    let e = try { mut_fc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            let ch = (try { ec.f64_or("chance", 0.5)? } catch { std.json.Bad { .. } => 0.5 }).to_f32()
+                            let pid = match (try { ec.opt_field("feature")? } catch { std.json.Bad { .. } => .None }) {
+                                .Some(sub) => ft_parse_inline_or_ref_placed(sub, mut pack, resolver, depth + 1),
+                                .None => 0u32,
+                            }
+                            entries.push(SelectorEntry { placed_idx: pid, weight_or_chance: ch })
+                            continue()
+                        },
+                    }
+                }
+            }
+            let def_idx = match (try { c.opt_field("default")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(dc) => ft_parse_inline_or_ref_placed(dc, mut pack, resolver, depth + 1),
+                .None => 0u32,
+            }
+            .RandomSelector(entries, def_idx)
+        },
+        "minecraft:simple_random_selector" | "simple_random_selector" => {
+            let items: Vec<u32> = []
+            if (try { c.opt_field("features")? } catch { std.json.Bad { .. } => .None }) is .Some(fc) {
+                let mut_fc = fc
+                loop () {
+                    let e = try { mut_fc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            items.push(ft_parse_inline_or_ref_placed(ec, mut pack, resolver, depth + 1))
+                            continue()
+                        },
+                    }
+                }
+            }
+            .SimpleRandomSelector(items)
+        },
+        "minecraft:weighted_random_selector" | "weighted_random_selector" => {
+            let entries: Vec<SelectorEntry> = []
+            if (try { c.opt_field("features")? } catch { std.json.Bad { .. } => .None }) is .Some(fc) {
+                let mut_fc = fc
+                loop () {
+                    let e = try { mut_fc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            let w = (try { ec.f64_or("weight", 1.0)? } catch { std.json.Bad { .. } => 1.0 }).to_f32()
+                            let pid = match (try { ec.opt_field("feature")? } catch { std.json.Bad { .. } => .None }) {
+                                .Some(sub) => ft_parse_inline_or_ref_placed(sub, mut pack, resolver, depth + 1),
+                                .None => 0u32,
+                            }
+                            entries.push(SelectorEntry { placed_idx: pid, weight_or_chance: w })
+                            continue()
+                        },
+                    }
+                }
+            }
+            .WeightedRandomSelector(entries)
+        },
+        "minecraft:random_boolean_selector" | "random_boolean_selector" => {
+            let ft = match (try { c.opt_field("feature_true")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sub) => ft_parse_inline_or_ref_placed(sub, mut pack, resolver, depth + 1),
+                .None => 0u32,
+            }
+            let ff = match (try { c.opt_field("feature_false")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sub) => ft_parse_inline_or_ref_placed(sub, mut pack, resolver, depth + 1),
+                .None => 0u32,
+            }
+            .RandomBooleanSelector(ft, ff)
+        },
+        "minecraft:sequence" | "sequence" => {
+            let items: Vec<u32> = []
+            if (try { c.opt_field("features")? } catch { std.json.Bad { .. } => .None }) is .Some(fc) {
+                let mut_fc = fc
+                loop () {
+                    let e = try { mut_fc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            items.push(ft_parse_inline_or_ref_placed(ec, mut pack, resolver, depth + 1))
+                            continue()
+                        },
+                    }
+                }
+            }
+            .Sequence(items)
+        },
+        "minecraft:overlay" | "overlay" => {
+            let items: Vec<u32> = []
+            if (try { c.opt_field("features")? } catch { std.json.Bad { .. } => .None }) is .Some(fc) {
+                let mut_fc = fc
+                loop () {
+                    let e = try { mut_fc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            items.push(ft_parse_inline_or_ref_placed(ec, mut pack, resolver, depth + 1))
+                            continue()
+                        },
+                    }
+                }
+            }
+            .Overlay(items)
+        },
+        "minecraft:block_blob" | "block_blob" => {
+            let st = match (try { c.opt_field("state")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_block_state_cursor(sc, resolver),
+                .None => resolver.blocks.cobblestone,
+            }
+            .BlockBlob(st)
+        },
+        "minecraft:block_pile" | "block_pile" => {
+            let sp = match (try { c.opt_field("state_provider")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_state_provider(sc, mut pack.state_arena, resolver),
+                .None => pack.state_arena.push_simple(resolver.blocks.snow_block),
+            }
+            .BlockPile(sp)
+        },
+        "minecraft:block_column" | "block_column" => {
+            let dir_s = (try { c.str_or("direction", "up")? } catch { std.json.Bad { .. } => "up" })
+            let dir_y: i8 = if dir_s == "down" { -1i8 } else { 1i8 }
+            let prio = (try { c.opt_bool("prioritize_tip")? } catch { std.json.Bad { .. } => .None }) ?? false
+            let allowed = match (try { c.opt_field("allowed_placement")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(ac) => ft_parse_block_predicate(ac, mut pack.pred_arena, mut pack.tags, resolver),
+                .None => pack.pred_arena.push_node(.AlwaysTrue),
+            }
+            let layers: Vec<BlockColumnLayer> = []
+            if (try { c.opt_field("layers")? } catch { std.json.Bad { .. } => .None }) is .Some(lc) {
+                let mut_lc = lc
+                loop () {
+                    let e = try { mut_lc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            let h_ip = match (try { ec.opt_field("height")? } catch { std.json.Bad { .. } => .None }) {
+                                .Some(hc) => ft_parse_int_provider(hc, mut pack.int_arena),
+                                .None => pack.int_arena.push_const(1),
+                            }
+                            let p_idx = match (try { ec.opt_field("provider")? } catch { std.json.Bad { .. } => .None }) {
+                                .Some(pc) => ft_parse_state_provider(pc, mut pack.state_arena, resolver),
+                                .None => pack.state_arena.push_simple(resolver.cactus),
+                            }
+                            layers.push(BlockColumnLayer { height_ip: h_ip, provider_idx: p_idx })
+                            continue()
+                        },
+                    }
+                }
+            }
+            .BlockColumn(BlockColumnConfigDef { dir_y, prioritize_tip: prio, allowed_pred_idx: allowed, layers })
+        },
+        "minecraft:bamboo" | "bamboo" => {
+            let prob = (try { c.f64_or("probability", 0.2)? } catch { std.json.Bad { .. } => 0.2 }).to_f32()
+            .Bamboo(prob)
+        },
+        "minecraft:iceberg" | "iceberg" => {
+            let st = match (try { c.opt_field("state")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_block_state_cursor(sc, resolver),
+                .None => resolver.blocks.packed_ice,
+            }
+            .Iceberg(st)
+        },
+        "minecraft:spike" | "spike" => {
+            let st = match (try { c.opt_field("state")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_block_state_cursor(sc, resolver),
+                .None => resolver.blocks.packed_ice,
+            }
+            let cpo = match (try { c.opt_field("can_place_on")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(pc) => ft_parse_block_predicate(pc, mut pack.pred_arena, mut pack.tags, resolver),
+                .None => pack.pred_arena.push_node(.AlwaysTrue),
+            }
+            let cr = match (try { c.opt_field("can_replace")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(rc) => ft_parse_block_predicate(rc, mut pack.pred_arena, mut pack.tags, resolver),
+                .None => pack.pred_arena.push_node(.AlwaysTrue),
+            }
+            .Spike(st, cpo, cr)
+        },
+        "minecraft:blue_ice" | "blue_ice" => .BlueIce,
+        "minecraft:bonus_chest" | "bonus_chest" => .BonusChest,
+        "minecraft:vines" | "vines" => .Vines,
+        "minecraft:root_system" | "root_system" => {
+            let rp = match (try { c.opt_field("root_state_provider")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(rc) => ft_parse_state_provider(rc, mut pack.state_arena, resolver),
+                .None => pack.state_arena.push_simple(resolver.rooted_dirt),
+            }
+            let hrp = match (try { c.opt_field("hanging_root_state_provider")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(hc) => ft_parse_state_provider(hc, mut pack.state_arena, resolver),
+                .None => pack.state_arena.push_simple(resolver.vine),
+            }
+            let sub = match (try { c.opt_field("feature")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(fc) => ft_parse_inline_or_ref_placed(fc, mut pack, resolver, depth + 1),
+                .None => 0u32,
+            }
+            let max_h = ((try { c.opt_i64("root_column_max_height")? } catch { std.json.Bad { .. } => .None }) ?? 32).to_i32()
+            .RootSystem(rp, hrp, sub, max_h)
+        },
+        "minecraft:underwater_magma" | "underwater_magma" => {
+            let fsr = ((try { c.opt_i64("floor_search_range")? } catch { std.json.Bad { .. } => .None }) ?? 5).to_i32()
+            let prad = ((try { c.opt_i64("placement_radius_around_floor")? } catch { std.json.Bad { .. } => .None }) ?? 2).to_i32()
+            let prob = (try { c.f64_or("placement_probability_per_valid_position", 0.5)? } catch { std.json.Bad { .. } => 0.5 }).to_f32()
+            .UnderwaterMagma(fsr, prad, prob)
+        },
+        "minecraft:crevasse" | "crevasse" => {
+            let fb = match (try { c.opt_field("fill_block")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(fc) => ft_parse_block_state_cursor(fc, resolver),
+                .None => resolver.blocks.packed_ice,
+            }
+            let sb = match (try { c.opt_field("surface_block")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(sc) => ft_parse_block_state_cursor(sc, resolver),
+                .None => resolver.blocks.snow_block,
+            }
+            let depth_v = ((try { c.opt_i64("carve_depth")? } catch { std.json.Bad { .. } => .None }) ?? 8).to_i32()
+            .Crevasse(fb, sb, depth_v)
+        },
+        "minecraft:random_neighbor_spread" | "random_neighbor_spread" => {
+            let blk = match (try { c.opt_field("block")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(bc) => ft_parse_block_state_cursor(bc, resolver),
+                .None => resolver.blocks.glowstone,
+            }
+            let attempts = ((try { c.opt_i64("attempts")? } catch { std.json.Bad { .. } => .None }) ?? 100).to_i32()
+            let xz_off = ((try { c.opt_i64("xz_offset")? } catch { std.json.Bad { .. } => .None }) ?? 8).to_i32()
+            .RandomNeighborSpread(blk, attempts, xz_off)
+        },
+        "minecraft:coral_tree" | "coral_tree" => .CoralTree,
+        "minecraft:coral_mushroom" | "coral_mushroom" => .CoralMushroom,
+        "minecraft:coral_claw" | "coral_claw" => .CoralClaw,
+        _ => .NoOp,
+    }
+    pack.configured[idx.to_u64()].kind_name = t
+    pack.configured[idx.to_u64()].kind = kind
+    idx
+}
+
+priv fn ft_parse_biome_json(
+    biome_name: str,
+    bytes: [u8],
+    mut pack: FeatureDataPack,
+) {
+    let bid = biome_id_from_name(biome_name)
+    let bdata = BiomeFeatureData.empty(bid, ft_ensure_mc_prefix(biome_name))
+    let c = std.json.Cursor.new(bytes)
+
+    let temp = (try { c.f64_or("temperature", 0.8)? } catch { std.json.Bad { .. } => 0.8 }).to_f32()
+    let down = (try { c.f64_or("downfall", 0.4)? } catch { std.json.Bad { .. } => 0.4 }).to_f32()
+    let has_precip = (try { c.opt_bool("has_precipitation")? } catch { std.json.Bad { .. } => .None }) ?? true
+    let temp_mod = (try { c.str_or("temperature_modifier", "none")? } catch { std.json.Bad { .. } => "none" })
+    bdata.climate = BiomeClimate {
+        temperature: temp,
+        downfall: down,
+        has_precipitation: has_precip,
+        frozen_modifier: temp_mod == "frozen",
+    }
+
+    // Parse 11 decoration feature steps
+    if (try { c.opt_field("features")? } catch { std.json.Bad { .. } => .None }) is .Some(fc) {
+        let mut_fc = fc
+        let step_idx: u64 = 0
+        loop () {
+            let step_opt = try { mut_fc.next_elem()? } catch { std.json.Bad { .. } => .None }
+            match step_opt {
+                .None => break,
+                .Some(sc) => {
+                    if bdata.step_placed_indices.len() < step_idx + 1 {
+                        let extra = (step_idx + 1) - bdata.step_placed_indices.len()
+                        bdata.step_placed_indices.reserve(extra)
+                        while bdata.step_placed_indices.len() <= step_idx {
+                            bdata.step_placed_indices.push([])
+                        }
+                    }
+                    let mut_sc = sc
+                    loop () {
+                        let f_opt = try { mut_sc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                        match f_opt {
+                            .None => break,
+                            .Some(fe) => {
+                                if ft_cursor_as_str(fe) is .Some(pid) && !pid.is_empty() {
+                                    let p_idx = ft_ensure_placed_slot(mut pack, pid)
+                                    bdata.step_placed_indices[step_idx].push(p_idx)
+                                }
+                                continue()
+                            },
+                        }
+                    }
+                    step_idx += 1
+                    continue()
+                },
+            }
+        }
+    }
+
+    // Parse MC 26.4.1 attributes (natural_mob_spawns + creature_world_gen_spawn_probability)
+    let spawn_doc: Option<std.json.Cursor> = .Some(c)
+    if (try { c.opt_field("attributes")? } catch { std.json.Bad { .. } => .None }) is .Some(attrs) {
+        if (try { attrs.opt_f64("minecraft:gameplay/creature_world_gen_spawn_probability")? } catch { std.json.Bad { .. } => .None }) is .Some(p) {
+            bdata.creature_spawn_probability = p.to_f32()
+        }
+        if (try { attrs.opt_field("minecraft:gameplay/natural_mob_spawns")? } catch { std.json.Bad { .. } => .None }) is .Some(nms) {
+            let arg_opt = try { nms.opt_field("argument")? } catch { std.json.Bad { .. } => .None }
+            spawn_doc = if arg_opt is .Some(a) { .Some(a) } else { .Some(nms) }
+        }
+    } else if (try { c.opt_f64("creature_spawn_probability")? } catch { std.json.Bad { .. } => .None }) is .Some(p) {
+        bdata.creature_spawn_probability = p.to_f32()
+    }
+
+    if spawn_doc is .Some(sdoc) {
+        let sp_obj: Option<std.json.Cursor> = match (try { sdoc.opt_field("spawns_by_category")? } catch { std.json.Bad { .. } => .None }) {
+            .Some(x) => Option.Some(x),
+            .None => try { sdoc.opt_field("spawners")? } catch { std.json.Bad { .. } => .None },
+        }
+        if sp_obj is .Some(so) {
+            let mut_so = so
+            loop () {
+                let fld_opt = try { mut_so.next_field()? } catch { std.json.Bad { .. } => .None }
+                match fld_opt {
+                    .None => break,
+                    .Some(fld) => {
+                        let cat_opt: Option<MobCategory> = match ft_field_key_str(fld) {
+                            .Some(cname) => MobCategory.from_name(cname),
+                            .None => .None,
+                        }
+                        if cat_opt is .Some(cat) {
+                            let mut_arr = fld.value
+                            loop () {
+                                let e_opt = try { mut_arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+                                match e_opt {
+                                    .None => break,
+                                    .Some(ec) => {
+                                        let etype = ft_cursor_str_or_opt(ec, "type") ?? "unknown"
+                                        let weight = ((try { ec.opt_i64("weight")? } catch { std.json.Bad { .. } => .None }) ?? 1).to_i32()
+                                        let min_c: i32 = 1
+                                        let max_c: i32 = 1
+                                        if (try { ec.opt_field("count")? } catch { std.json.Bad { .. } => .None }) is .Some(cc) {
+                                            let ci: Option<i64> = try { Option.Some(cc.as_i64()?) } catch { std.json.Bad { .. } => Option.None }
+                                            if ci is .Some(n) {
+                                                min_c = n.to_i32()
+                                                max_c = n.to_i32()
+                                            } else {
+                                                min_c = ((try { cc.opt_i64("min_inclusive")? } catch { std.json.Bad { .. } => .None }) ?? 1).to_i32()
+                                                max_c = ((try { cc.opt_i64("max_inclusive")? } catch { std.json.Bad { .. } => .None }) ?? min_c.to_i64()).to_i32()
+                                            }
+                                        } else {
+                                            min_c = ((try { ec.opt_i64("minCount")? } catch { std.json.Bad { .. } => .None }) ?? 1).to_i32()
+                                            max_c = ((try { ec.opt_i64("maxCount")? } catch { std.json.Bad { .. } => .None }) ?? min_c.to_i64()).to_i32()
+                                        }
+                                        if etype != "unknown" && !etype.is_empty() && weight > 0 {
+                                            bdata.spawners.push(SpawnerData {
+                                                entity_type: etype,
+                                                min_count: min_c,
+                                                max_count: max_c,
+                                                weight,
+                                                category: cat,
+                                            })
+                                        }
+                                        continue()
+                                    },
+                                }
+                            }
+                        }
+                        continue()
+                    },
+                }
+            }
+        }
+        if (try { sdoc.opt_field("spawn_costs")? } catch { std.json.Bad { .. } => .None }) is .Some(sco) {
+            let mut_sco = sco
+            loop () {
+                let fld_opt = try { mut_sco.next_field()? } catch { std.json.Bad { .. } => .None }
+                match fld_opt {
+                    .None => break,
+                    .Some(fld) => {
+                        let eb = (try { fld.value.f64_or("energy_budget", 0.0)? } catch { std.json.Bad { .. } => 0.0 })
+                        let ch = (try { fld.value.f64_or("charge", 0.0)? } catch { std.json.Bad { .. } => 0.0 })
+                        if ft_field_key_str(fld) is .Some(k) {
+                            bdata.spawn_costs.push(MobSpawnCost {
+                                entity_type: k,
+                                energy_budget: eb,
+                                charge: ch,
+                            })
+                        }
+                        continue()
+                    },
+                }
+            }
+        }
+    }
+
+    let slot = pack.biomes.len().to_u32()
+    pack.biomes.push(bdata)
+    pack.biome_id_to_slot.insert(bid, slot)
+}
+
+// ---------------------------------------------------------------------------
+// Topological FeatureSorter (exact Vanilla DAG order across 11 steps)
+// ---------------------------------------------------------------------------
+
+/// Builds the global per-step feature order across all loaded biomes using
+/// iterative post-order DFS over `(step, local_feature_index)` precedence edges.
+/// Returns `true` if acyclic (valid), `false` if a cycle was detected.
+pub fn FeatureDataPack.rebuild_feature_steps(mut pack: FeatureDataPack) -> bool {
+    let feature_to_local: Map<u32, u32> = Map.new()
+    let placed_of_local: Vec<u32> = []
+    let node_step: Vec<u32> = []
+    let node_placed: Vec<u32> = []
+    let node_key_to_id: Map<u64, u32> = Map.new()
+    let edges: Vec<Vec<u32>> = []
+    let max_step: u64 = DECORATION_STEP_COUNT
+
+    for bi in 0..pack.biomes.len() {
+        let steps = pack.biomes[bi].step_placed_indices.len()
+        if steps > max_step {
+            max_step = steps
+        }
+        let seq: Vec<u32> = []
+        for step_i in 0..steps {
+            let flist = pack.biomes[bi].step_placed_indices[step_i].len()
+            for fi in 0..flist {
+                let placed_idx = pack.biomes[bi].step_placed_indices[step_i][fi]
+                let local = match feature_to_local.lookup(placed_idx) {
+                    .Some(l) => l,
+                    .None => {
+                        let l = placed_of_local.len().to_u32()
+                        placed_of_local.push(placed_idx)
+                        feature_to_local.insert(placed_idx, l)
+                        l
+                    },
+                }
+                let key = (step_i << 32) | local.to_u64()
+                let nid = match node_key_to_id.lookup(key) {
+                    .Some(n) => n,
+                    .None => {
+                        let n = node_step.len().to_u32()
+                        node_step.push(step_i.to_u32())
+                        node_placed.push(placed_idx)
+                        node_key_to_id.insert(key, n)
+                        edges.push([])
+                        n
+                    },
+                }
+                seq.push(nid)
+            }
+        }
+        if seq.len() > 1 {
+            for i in 0..seq.len() - 1 {
+                let u = seq[i].to_u64()
+                let v = seq[i + 1]
+                if !edges[u].contains(v) {
+                    edges[u].push(v)
+                }
+            }
+        }
+    }
+
+    // Iterative post-order DFS with cycle detection (0=unvisited, 1=visiting, 2=done).
+    let n = node_step.len()
+    let color: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { color.push(0u8) }
+    let order: Vec<u32> = Vec.with_capacity(n)
+    let stack_node: Vec<u32> = []
+    let stack_exp: Vec<bool> = []
+    let has_cycle = false
+
+    for root in 0..n {
+        if color[root] != 0u8 {
+            continue
+        }
+        stack_node.push(root.to_u32())
+        stack_exp.push(false)
+        while stack_node.len() > 0 {
+            let cur = stack_node.pop() ?? 0u32
+            let exp = stack_exp.pop() ?? true
+            let cu = cur.to_u64()
+            if exp {
+                color[cu] = 2u8
+                order.push(cur)
+                continue
+            }
+            if color[cu] == 1u8 {
+                has_cycle = true
+                break
+            }
+            if color[cu] == 2u8 {
+                continue
+            }
+            color[cu] = 1u8
+            stack_node.push(cur)
+            stack_exp.push(true)
+            let ec = edges[cu].len()
+            loop (ei_p1: u64 = ec) {
+                if ei_p1 == 0 { break }
+                let ei = ei_p1 - 1
+                let nxt = edges[cu][ei]
+                if color[nxt.to_u64()] != 2u8 {
+                    stack_node.push(nxt)
+                    stack_exp.push(false)
+                }
+                continue(ei)
+            }
+        }
+        if has_cycle {
+            break
+        }
+    }
+
+    let steps_out: Vec<Vec<u32>> = Vec.with_capacity(max_step)
+    for _ in 0..max_step { steps_out.push([]) }
+
+    if !has_cycle {
+        loop (i_p1: u64 = order.len()) {
+            if i_p1 == 0 { break }
+            let i = i_p1 - 1
+            let nid = order[i].to_u64()
+            let st = node_step[nid].to_u64()
+            steps_out[st].push(node_placed[nid])
+            continue(i)
+        }
+    } else {
+        // Fallback deterministic order if malformed datapack introduces a cycle.
+        for nid in 0..n {
+            let st = node_step[nid].to_u64()
+            steps_out[st].push(node_placed[nid])
+        }
+    }
+    pack.step_features = steps_out
+
+    // Build per-biome feature presence bitmasks for O(1) lookup.
+    let mask_words = (pack.placed.len() + 63) / 64
+    let bmasks: Vec<Vec<u64>> = Vec.with_capacity(pack.biomes.len())
+    for bi in 0..pack.biomes.len() {
+        let bm: Vec<u64> = Vec.with_capacity(mask_words)
+        for _ in 0..mask_words { bm.push(0u64) }
+        for st in 0..pack.biomes[bi].step_placed_indices.len() {
+            for fi in 0..pack.biomes[bi].step_placed_indices[st].len() {
+                let pid = pack.biomes[bi].step_placed_indices[st][fi]
+                let wi = (pid >> 6).to_u64()
+                if wi < bm.len() {
+                    bm[wi] = bm[wi] | (1u64 << (pid & 63).to_u64())
+                }
+            }
+        }
+        bmasks.push(bm)
+    }
+    pack.biome_feature_mask = bmasks
+    // Rebuild O(1) biome_id -> slot LUT covering all canonical IDs (< 128).
+    let max_bid: u64 = 128
+    for bi in 0..pack.biomes.len() {
+        let bid = pack.biomes[bi].biome_id.to_u64()
+        if bid + 1 > max_bid {
+            max_bid = bid + 1
+        }
+    }
+    let lut: Vec<i32> = Vec.with_capacity(max_bid)
+    for _ in 0..max_bid { lut.push(-1) }
+    for bi in 0..pack.biomes.len() {
+        let bid = pack.biomes[bi].biome_id.to_u64()
+        if bid < lut.len() {
+            lut[bid] = bi.to_i32()
+        }
+    }
+    pack.biome_slot_lut = lut
+    pack.step_sort_ok = !has_cycle
+    !has_cycle
+}
+
+// ---------------------------------------------------------------------------
+// Fs-backed Vanilla 26.4.1 Loader
+// ---------------------------------------------------------------------------
+
+priv fn ft_load_block_tags_json(
+    vanilla_root: str,
+    resolver: BlockStateResolver,
+    mut tags: BlockTagTable,
+) needs { std.sys.Fs } {
+    let tags_path = std.path.join(vanilla_root, "data/tags.json")
+    let tags_exists = try { std.sys.Fs.exists(tags_path)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !tags_exists {
+        return
+    }
+    let bytes = try { std.sys.Fs.read(tags_path)? } catch {
+        std.sys.IoError { .. } => { return },
+    }
+    let root = std.json.Cursor.new(bytes)
+    let block_tags_opt = try { root.opt_field("minecraft:block")? } catch { std.json.Bad { .. } => .None }
+    if block_tags_opt is .None {
+        return
+    }
+    let bt = block_tags_opt ?? root
+    let mut_bt = bt
+    loop () {
+        let fld_opt = try { mut_bt.next_field()? } catch { std.json.Bad { .. } => .None }
+        match fld_opt {
+            .None => break,
+            .Some(fld) => {
+                let ids: Vec<u32> = []
+                let mut_arr = fld.value
+                loop () {
+                    let e_opt = try { mut_arr.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e_opt {
+                        .None => break,
+                        .Some(ec) => {
+                            let bid_opt: Option<u64> = try { Option.Some(ec.as_u64()?) } catch { std.json.Bad { .. } => Option.None }
+                            if bid_opt is .Some(bid) {
+                                if resolver.registry is .Some(reg) {
+                                    if reg.block_by_id(bid.to_u32()) is .Some(rec) {
+                                        if reg.default_state_id(rec.name) is .Some(sid) {
+                                            ids.push(sid)
+                                        }
+                                    }
+                                } else {
+                                    ids.push(bid.to_u32())
+                                }
+                            }
+                            continue()
+                        },
+                    }
+                }
+                if ft_field_key_str(fld) is .Some(k) {
+                    let _ = tags.add_tag(k, mut ids)
+                }
+                continue()
+            },
+        }
+    }
+}
+
+priv fn ft_load_features_dir_recursive(
+    dir: str,
+    prefix: str,
+    mut pack: FeatureDataPack,
+    resolver: BlockStateResolver,
+) needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => { fail xb_worldgen_noise.WorldgenDataError.Io("failed to list $dir") },
+    }
+    for i in 0..entries.len() {
+        let ent = entries[i]
+        let full = std.path.join(dir, ent.name)
+        if ent.kind == .Dir {
+            let sub_prefix = if prefix.is_empty() { ent.name.clone() } else { "$prefix/${ent.name}" }
+            ft_load_features_dir_recursive(full, sub_prefix, mut pack, resolver)?
+        } else if ent.name.ends_with(".json") {
+            let stem = ft_strip_json_ext(ent.name)
+            let fid = if prefix.is_empty() { "minecraft:$stem" } else { "minecraft:$prefix/$stem" }
+            let bytes = try { std.sys.Fs.read(full)? } catch {
+                std.sys.IoError { .. } => {
+                    pack.parse_errors += 1
+                    continue
+                },
+            }
+            let c = std.json.Cursor.new(bytes)
+            let _ = ft_parse_configured_into_pack(fid, c, mut pack, resolver, 0)
+        }
+    }
+}
+
+/// Loads all 68 biomes, 299 placed features, 261 configured features, and
+/// block tags from an extracted MC 26.4.1 `vanilla-data` root directory,
+/// then computes the topological 11-step `FeatureSorter` order.
+pub fn FeatureDataPack.load_from_vanilla_data(
+    vanilla_root: str,
+    resolver: BlockStateResolver,
+) -> FeatureDataPack needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    let pack = FeatureDataPack.empty(resolver)
+    let worldgen_dir = std.path.join(vanilla_root, "worldgen/worldgen")
+    let biome_dir = std.path.join(worldgen_dir, "biome")
+    let placed_dir = std.path.join(worldgen_dir, "placed_feature")
+    let feat_dir = std.path.join(worldgen_dir, "feature")
+
+    let biome_exists = try { std.sys.Fs.exists(biome_dir)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !biome_exists {
+        fail xb_worldgen_noise.WorldgenDataError.Io("missing biome directory: $biome_dir")
+    }
+
+    // 1. Block tags (optional enrichment; falls back cleanly to built-in tags).
+    ft_load_block_tags_json(vanilla_root, resolver, mut pack.tags)
+
+    // 2. Configured features (recursively includes `feature/coral/`).
+    let feat_exists = try { std.sys.Fs.exists(feat_dir)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if feat_exists {
+        ft_load_features_dir_recursive(feat_dir, "", mut pack, resolver)?
+    }
+
+    // 3. Placed features.
+    let placed_exists = try { std.sys.Fs.exists(placed_dir)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if placed_exists {
+        let p_entries = try { std.sys.Fs.list(placed_dir)? } catch {
+            std.sys.IoError { .. } => { fail xb_worldgen_noise.WorldgenDataError.Io("failed to list $placed_dir") },
+        }
+        for i in 0..p_entries.len() {
+            let ent = p_entries[i]
+            if !ent.name.ends_with(".json") { continue }
+            let full = std.path.join(placed_dir, ent.name)
+            let bytes = try { std.sys.Fs.read(full)? } catch {
+                std.sys.IoError { .. } => {
+                    pack.parse_errors += 1
+                    continue
+                },
+            }
+            let pid = ft_ensure_mc_prefix(ft_strip_json_ext(ent.name))
+            let idx = ft_ensure_placed_slot(mut pack, pid)
+            let c = std.json.Cursor.new(bytes)
+            let feat_idx: u32 = 0u32
+            if (try { c.opt_field("feature")? } catch { std.json.Bad { .. } => .None }) is .Some(fc) {
+                let fs: Option<str> = try { Option.Some(fc.as_str()?) } catch { std.json.Bad { .. } => Option.None }
+                if fs is .Some(fid) {
+                    feat_idx = ft_ensure_configured_slot(mut pack, fid)
+                } else {
+                    let synth_cf = "inline_cfg_${pack.configured.len()}"
+                    feat_idx = ft_parse_configured_into_pack(synth_cf, fc, mut pack, resolver, 1)
+                }
+            }
+            let mods: Vec<PlacementModifier> = []
+            if (try { c.opt_field("placement")? } catch { std.json.Bad { .. } => .None }) is .Some(pc) {
+                let mut_pc = pc
+                loop () {
+                    let e = try { mut_pc.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    match e {
+                        .None => break,
+                        .Some(ec) => {
+                            mods.push(ft_parse_placement_modifier(ec, mut pack, resolver))
+                            continue()
+                        },
+                    }
+                }
+            }
+            pack.placed[idx.to_u64()].feature_idx = feat_idx
+            pack.placed[idx.to_u64()].modifiers = mods
+        }
+    }
+
+    // 4. Biomes (68 MC 26.4.1 biomes).
+    let b_entries = try { std.sys.Fs.list(biome_dir)? } catch {
+        std.sys.IoError { .. } => { fail xb_worldgen_noise.WorldgenDataError.Io("failed to list $biome_dir") },
+    }
+    for i in 0..b_entries.len() {
+        let ent = b_entries[i]
+        if !ent.name.ends_with(".json") { continue }
+        let full = std.path.join(biome_dir, ent.name)
+        let bytes = try { std.sys.Fs.read(full)? } catch {
+            std.sys.IoError { .. } => {
+                pack.parse_errors += 1
+                continue
+            },
+        }
+        ft_parse_biome_json(ft_strip_json_ext(ent.name), bytes, mut pack)
+    }
+
+    // 5. Build exact Vanilla topological feature step ordering.
+    let _ = pack.rebuild_feature_steps()
+    pack
+}

@@ -1,0 +1,1550 @@
+/// Display-entity hologram model, serialization, placeholder expansion, entity
+/// synchronization, and state management helpers for `xb_holograms`.
+///
+/// All persistent runtime state lives in `HotPluginContext` (`kv`, `lists`,
+/// `counters`, `persisted_data`) so active holograms survive live `/xreload`
+/// swaps verbatim. Every string stored into `ctx.*` is wrapped with
+/// `xb_api.own_str(...)` so unloading an old `.so` never leaves dangling pointers.
+namespace xb_holograms
+
+pub const PLUGIN_VERSION: str = "0.1.0"
+
+// Line kind discriminants for `HoloLine`.
+pub const LINE_TEXT: u8 = 0u8
+pub const LINE_ITEM: u8 = 1u8
+
+// Display entity kind strings passed to `SpawnDisplayEntity`.
+pub const ENTITY_TEXT_DISPLAY: str = "text_display"
+pub const ENTITY_ITEM_DISPLAY: str = "item_display"
+
+// Defaults and clamping bounds.
+pub const DEFAULT_BACKGROUND: i32 = 0x4000_0000i32
+pub const DEFAULT_SCALE: f32 = 1.0f32
+pub const DEFAULT_SPACING: f64 = 0.28
+pub const DEFAULT_VIEW_RANGE: f32 = 1.0f32
+pub const DEFAULT_MAX_PLAYERS: i64 = 20i64
+
+pub const MIN_SCALE: f64 = 0.1
+pub const MAX_SCALE: f64 = 10.0
+pub const MIN_SPACING: f64 = 0.05
+pub const MAX_SPACING: f64 = 4.0
+pub const MIN_VIEW_RANGE: f64 = 1.0
+pub const MAX_VIEW_RANGE: f64 = 128.0
+pub const MAX_NAME_LEN: u64 = 48u64
+
+// Persistent state keys in `HotPluginContext` (hot-path key is <= 23B inline SSO).
+pub const KEY_VERSION: str = "holo:version"
+pub const KEY_NAMES: str = "holo:names"
+pub const KEY_DYNAMIC_NAMES: str = "holo:dyn_names"
+pub const KEY_DYNAMIC_COUNT: str = "holo:dynamic_count"
+pub const KEY_RELOADS: str = "holo:reloads"
+pub const KEY_MAX_PLAYERS: str = "holo:max_players"
+
+pub const PERSIST_INDEX: str = "holo:index"
+pub const PERSIST_PREFIX: str = "holo:data:"
+pub const CFG_MAX_PLAYERS: str = "cfg:max_players"
+
+/// Single hologram line (`LINE_TEXT` renders a text display; `LINE_ITEM` renders an item display).
+@derive(Show)
+pub struct HoloLine {
+    pub kind: u8,
+    pub content: str,
+}
+
+/// One page of hologram lines.
+@derive(Show)
+pub struct HoloPage {
+    pub lines: Vec<HoloLine>,
+}
+
+/// Complete hologram definition persisted in `ctx.kv` and `ctx.persisted_data`.
+@derive(Show)
+pub struct Hologram {
+    pub name: str,
+    pub world: str,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub billboard: u8,
+    pub background: i32,
+    pub default_background: bool,
+    pub shadow: bool,
+    pub seethrough: bool,
+    pub scale: f32,
+    pub spacing: f64,
+    pub viewrange: f32,
+    pub active_page: u64,
+    pub pages: Vec<HoloPage>,
+}
+
+/// Dynamic placeholder context evaluated during spawn, update, and periodic ticks.
+@derive(Show)
+pub struct PlaceholderCtx {
+    pub online: u64,
+    pub max_players: i64,
+    pub world: str,
+    pub tick: u64,
+}
+
+// ---------------------------------------------------------------------------
+// String, token, and number helpers
+// ---------------------------------------------------------------------------
+
+/// ASCII-lowercases `s` while leaving non-ASCII UTF-8 bytes unchanged.
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Returns `true` when ASCII byte `ch` is whitespace.
+priv fn is_ws_byte(ch: u8) -> bool {
+    ch == 32u8 || ch == 9u8 || ch == 13u8 || ch == 10u8
+}
+
+/// Trims leading ASCII whitespace while preserving exact trailing/internal characters and case.
+pub fn trim_start_ws(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n && is_ws_byte(s.byte(i)) {
+        i += 1u64
+    }
+    if i == 0u64 {
+        return xb_api.own_str(s)
+    }
+    if i >= n {
+        return ""
+    }
+    xb_api.own_str(s[i..n])
+}
+
+/// Splits off the first whitespace-delimited token, preserving original case in both parts.
+pub fn take_token(raw: str) -> (str, str) {
+    let s = trim_start_ws(raw)
+    let n = s.len()
+    if n == 0u64 {
+        return ("", "")
+    }
+    let i: u64 = 0u64
+    while i < n && !is_ws_byte(s.byte(i)) {
+        i += 1u64
+    }
+    let head = xb_api.own_str(s[0u64..i])
+    if i >= n {
+        return (head, "")
+    }
+    let tail = trim_start_ws(xb_api.own_str(s[i..n]))
+    (head, tail)
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    let opt: Option<u64> = try {
+        .Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    opt
+}
+
+pub fn parse_i64_opt(s: str) -> Option<i64> {
+    let opt: Option<i64> = try {
+        .Some(std.num.parse_i64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    opt
+}
+
+pub fn parse_f64_opt(s: str) -> Option<f64> {
+    let opt: Option<f64> = try {
+        .Some(std.num.parse_f64(s.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    opt
+}
+
+pub fn parse_bool_strict(s: str) -> Option<bool> {
+    let low = to_ascii_lower(s.trim())
+    if low == "true" || low == "on" || low == "yes" {
+        return .Some(true)
+    }
+    if low == "false" || low == "off" || low == "no" {
+        return .Some(false)
+    }
+    .None
+}
+
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if !(v == v) {
+        return lo
+    }
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    v
+}
+
+priv fn round_f64_to_i64(v: f64) -> i64 {
+    if !(v == v) {
+        return 0i64
+    }
+    if v >= 0.0 {
+        (v + 0.5).to_i64()
+    } else {
+        (v - 0.5).to_i64()
+    }
+}
+
+priv fn f64_to_fixed4(v: f64) -> i64 {
+    round_f64_to_i64(v * 10000.0)
+}
+
+priv fn fixed4_to_f64(n: i64) -> f64 {
+    n.to_f64() / 10000.0
+}
+
+/// Formats a floating-point number with 2 decimal places (`1.5 -> "1.50"`).
+pub fn format_fixed2(v: f64) -> str {
+    let scaled = round_f64_to_i64(v * 100.0)
+    let neg = scaled < 0i64
+    let mag: u64 = if neg {
+        0u64.wrapping_sub(scaled.cast_unsigned())
+    } else {
+        scaled.cast_unsigned()
+    }
+    let whole = mag / 100u64
+    let frac = mag % 100u64
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    if neg {
+        b.push_byte(45u8)
+    }
+    b.push_u64(whole)
+    b.push_byte(46u8)
+    if frac < 10u64 {
+        b.push_byte(48u8)
+    }
+    b.push_u64(frac)
+    b.into_str_lossy()
+}
+
+/// Formats a `u32` as uppercase 8-digit hex string (`0x40000000 -> "40000000"`).
+pub fn format_hex_u32(val: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let b = std.bytes.Bytes.with_capacity(8u64)
+    let shift: u64 = 28u64
+    let step: u64 = 0u64
+    while step < 8u64 {
+        let nibble = ((val.to_u64() >> shift) & 0xFu64)
+        b.push_byte(digits.byte(nibble))
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+        step += 1u64
+    }
+    b.into_str_lossy()
+}
+
+priv fn hex_digit_val(ch: u8) -> Option<u64> {
+    if ch >= 48u8 && ch <= 57u8 {
+        return .Some((ch - 48u8).to_u64())
+    }
+    if ch >= 65u8 && ch <= 70u8 {
+        return .Some((ch - 55u8).to_u64())
+    }
+    if ch >= 97u8 && ch <= 102u8 {
+        return .Some((ch - 87u8).to_u64())
+    }
+    .None
+}
+
+priv fn parse_hex_u32(s: str) -> Option<u32> {
+    let n = s.len()
+    if n == 0u64 || n > 8u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let .Some(d) = hex_digit_val(s.byte(i)) else { return .None }
+        acc = (acc << 4u64) | d
+    }
+    .Some(acc.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// Name, billboard, background, and line parsing
+// ---------------------------------------------------------------------------
+
+/// Normalizes and validates a hologram name (`1..=48` ASCII letters, digits, `_`, `-`).
+pub fn normalize_holo_name(raw: str) -> Option<str> {
+    let norm = to_ascii_lower(raw.trim())
+    let n = norm.len()
+    if n == 0u64 || n > MAX_NAME_LEN {
+        return .None
+    }
+    for i in 0u64..n {
+        let ch = norm.byte(i)
+        let ok = (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 48u8 && ch <= 57u8)
+            || ch == 95u8
+            || ch == 45u8
+        if !ok {
+            return .None
+        }
+    }
+    .Some(norm)
+}
+
+/// Parses a billboard constraint mode string to `xb_api.BILLBOARD_*`.
+pub fn parse_billboard(raw: str) -> Option<u8> {
+    let low = to_ascii_lower(raw.trim())
+    if low == "fixed" {
+        return .Some(xb_api.BILLBOARD_FIXED)
+    }
+    if low == "vertical" {
+        return .Some(xb_api.BILLBOARD_VERTICAL)
+    }
+    if low == "horizontal" {
+        return .Some(xb_api.BILLBOARD_HORIZONTAL)
+    }
+    if low == "center" {
+        return .Some(xb_api.BILLBOARD_CENTER)
+    }
+    .None
+}
+
+pub fn billboard_name(mode: u8) -> str {
+    if mode == xb_api.BILLBOARD_FIXED {
+        "fixed"
+    } else if mode == xb_api.BILLBOARD_VERTICAL {
+        "vertical"
+    } else if mode == xb_api.BILLBOARD_HORIZONTAL {
+        "horizontal"
+    } else {
+        "center"
+    }
+}
+
+/// Parses `#AARRGGBB`, `#RRGGBB`, `0xAARRGGBB`, `transparent`, or `default`
+/// into `(background_argb, is_default_background)`.
+pub fn parse_background(raw: str) -> Option<(i32, bool)> {
+    let low = to_ascii_lower(raw.trim())
+    if low == "transparent" || low == "none" || low == "clear" {
+        return .Some((0i32, false))
+    }
+    if low == "default" {
+        return .Some((DEFAULT_BACKGROUND, true))
+    }
+    let hex = if low.starts_with("#") {
+        xb_api.own_str(low[1u64..low.len()])
+    } else if low.starts_with("0x") {
+        xb_api.own_str(low[2u64..low.len()])
+    } else {
+        low
+    }
+    if hex.len() == 8u64 {
+        let .Some(v) = parse_hex_u32(hex) else { return .None }
+        return .Some((v.cast_signed(), false))
+    }
+    if hex.len() == 6u64 {
+        let .Some(v) = parse_hex_u32(hex) else { return .None }
+        let argb: u32 = 0xFF00_0000u32 | v
+        return .Some((argb.cast_signed(), false))
+    }
+    .None
+}
+
+pub fn format_background(argb: i32, is_default: bool) -> str {
+    if is_default {
+        return "default"
+    }
+    if argb == 0i32 {
+        return "transparent"
+    }
+    let hex = format_hex_u32(argb.cast_unsigned())
+    "#$hex"
+}
+
+/// Parses a user-entered hologram line.
+/// Lines prefixed with `#ICON:` or `item:` (case-insensitive prefix) become item displays.
+pub fn parse_line(raw: str) -> HoloLine {
+    let trimmed = raw.trim()
+    let low = to_ascii_lower(trimmed)
+    let item_tail: str = if low.starts_with("#icon:") {
+        xb_api.own_str(trimmed[6u64..trimmed.len()])
+    } else if low.starts_with("item:") {
+        xb_api.own_str(trimmed[5u64..trimmed.len()])
+    } else {
+        ""
+    }
+    let item_id = to_ascii_lower(item_tail.trim())
+    if !item_id.is_empty() {
+        let canonical = if item_id.contains(":") {
+            item_id
+        } else {
+            "minecraft:$item_id"
+        }
+        return HoloLine {
+            kind: LINE_ITEM,
+            content: canonical,
+        }
+    }
+    HoloLine {
+        kind: LINE_TEXT,
+        content: xb_api.own_str(raw),
+    }
+}
+
+pub fn clone_line(line: HoloLine) -> HoloLine {
+    HoloLine {
+        kind: line.kind,
+        content: xb_api.own_str(line.content),
+    }
+}
+
+pub fn line_entity_kind(line: HoloLine) -> str {
+    if line.kind == LINE_ITEM {
+        ENTITY_ITEM_DISPLAY
+    } else {
+        ENTITY_TEXT_DISPLAY
+    }
+}
+
+pub fn entity_key_for_line(name: str, idx: u64) -> str {
+    "holo:$name:line:$idx"
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic placeholders
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `content` contains any supported dynamic placeholder token.
+pub fn contains_dynamic_placeholder(content: str) -> bool {
+    content.contains("{online}")
+        || content.contains("{max_players}")
+        || content.contains("{world}")
+        || content.contains("{tick}")
+}
+
+/// Expands `{online}`, `{max_players}`, `{world}`, and `{tick}` in `content`.
+pub fn expand_placeholders(content: str, pctx: PlaceholderCtx) -> str {
+    if !contains_dynamic_placeholder(content) {
+        return xb_api.own_str(content)
+    }
+    let s = content.replace("{online}", "${pctx.online}")
+    let s2 = s.replace("{max_players}", "${pctx.max_players}")
+    let s3 = s2.replace("{world}", pctx.world)
+    s3.replace("{tick}", "${pctx.tick}")
+}
+
+/// Renders a single line to the text payload sent to the Display entity.
+pub fn render_line_text(line: HoloLine, pctx: PlaceholderCtx) -> str {
+    if line.kind == LINE_ITEM {
+        xb_api.own_str(line.content)
+    } else {
+        expand_placeholders(line.content, pctx)
+    }
+}
+
+pub fn line_is_dynamic(line: HoloLine) -> bool {
+    line.kind == LINE_TEXT && contains_dynamic_placeholder(line.content)
+}
+
+pub fn holo_has_dynamic_lines(h: Hologram) -> bool {
+    let p_idx = active_page_index(h)
+    if p_idx >= h.pages.len() {
+        return false
+    }
+    let page_lines = h.pages[p_idx].lines.view_of()
+    for i in 0u64..page_lines.len() {
+        if line_is_dynamic(page_lines[i]) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn active_page_index(h: Hologram) -> u64 {
+    if h.pages.is_empty() {
+        return 0u64
+    }
+    if h.active_page >= h.pages.len() {
+        return h.pages.len() - 1u64
+    }
+    h.active_page
+}
+
+/// Computes the Y coordinate for line `idx` (0 = top line, stacked downward by `idx * spacing`).
+pub fn line_y(h: Hologram, idx: u64) -> f64 {
+    h.y - (idx.to_f64() * h.spacing)
+}
+
+pub fn make_hologram(
+    name: str,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    initial_text: str,
+) -> Hologram {
+    let first_line = if initial_text.is_empty() {
+        HoloLine {
+            kind: LINE_TEXT,
+            content: xb_api.own_str(name),
+        }
+    } else {
+        parse_line(initial_text)
+    }
+    let page = HoloPage { lines: [first_line] }
+    Hologram {
+        name: xb_api.own_str(name),
+        world: xb_api.own_str(world),
+        x,
+        y,
+        z,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        billboard: xb_api.BILLBOARD_CENTER,
+        background: DEFAULT_BACKGROUND,
+        default_background: false,
+        shadow: false,
+        seethrough: false,
+        scale: DEFAULT_SCALE,
+        spacing: DEFAULT_SPACING,
+        viewrange: DEFAULT_VIEW_RANGE,
+        active_page: 0u64,
+        pages: [page],
+    }
+}
+
+pub fn make_placeholder_ctx(ctx: xb_api.HotPluginContext, world: str) -> PlaceholderCtx {
+    let max_p = ctx.counters.lookup(KEY_MAX_PLAYERS) ?? DEFAULT_MAX_PLAYERS
+    PlaceholderCtx {
+        online: ctx.players_online,
+        max_players: max_p,
+        world: xb_api.own_str(world),
+        tick: ctx.tick,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lossless line-oriented serialization
+// ---------------------------------------------------------------------------
+
+priv fn escape_val(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch == 92u8 {
+            b.push_byte(92u8)
+            b.push_byte(92u8)
+        } else if ch == 10u8 {
+            b.push_byte(92u8)
+            b.push_byte(110u8)
+        } else if ch == 13u8 {
+            b.push_byte(92u8)
+            b.push_byte(114u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+priv fn unescape_val(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let ch = s.byte(i)
+        if ch == 92u8 && (i + 1u64) < n {
+            let nxt = s.byte(i + 1u64)
+            if nxt == 92u8 {
+                b.push_byte(92u8)
+                i += 2u64
+                continue
+            } else if nxt == 110u8 {
+                b.push_byte(10u8)
+                i += 2u64
+                continue
+            } else if nxt == 114u8 {
+                b.push_byte(13u8)
+                i += 2u64
+                continue
+            }
+        }
+        b.push_byte(ch)
+        i += 1u64
+    }
+    b.into_str_lossy()
+}
+
+pub fn serialize_hologram(h: Hologram) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("V1\n")
+    b.push_str("name=")
+    b.push_str(h.name)
+    b.push_str("\nworld=")
+    b.push_str(escape_val(h.world))
+    b.push_str("\nx=")
+    b.push_i64(f64_to_fixed4(h.x))
+    b.push_str("\ny=")
+    b.push_i64(f64_to_fixed4(h.y))
+    b.push_str("\nz=")
+    b.push_i64(f64_to_fixed4(h.z))
+    b.push_str("\nyaw=")
+    b.push_i64(f64_to_fixed4(h.yaw.to_f64()))
+    b.push_str("\npitch=")
+    b.push_i64(f64_to_fixed4(h.pitch.to_f64()))
+    b.push_str("\nbillboard=")
+    b.push_u64(h.billboard.to_u64())
+    b.push_str("\nbackground=")
+    b.push_i64(h.background.to_i64())
+    b.push_str("\ndefault_bg=")
+    b.push_str(if h.default_background { "1" } else { "0" })
+    b.push_str("\nshadow=")
+    b.push_str(if h.shadow { "1" } else { "0" })
+    b.push_str("\nseethrough=")
+    b.push_str(if h.seethrough { "1" } else { "0" })
+    b.push_str("\nscale=")
+    b.push_i64(f64_to_fixed4(h.scale.to_f64()))
+    b.push_str("\nspacing=")
+    b.push_i64(f64_to_fixed4(h.spacing))
+    b.push_str("\nviewrange=")
+    b.push_i64(f64_to_fixed4(h.viewrange.to_f64()))
+    b.push_str("\nactive_page=")
+    b.push_u64(active_page_index(h))
+    for p in 0u64..h.pages.len() {
+        b.push_str("\npage")
+        let plines = h.pages[p].lines.view_of()
+        for l in 0u64..plines.len() {
+            let line = plines[l]
+            if line.kind == LINE_ITEM {
+                b.push_str("\nI:")
+            } else {
+                b.push_str("\nT:")
+            }
+            b.push_str(escape_val(line.content))
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn deserialize_hologram(raw: str) -> Option<Hologram> {
+    let owned = xb_api.own_str(raw)
+    let rows = owned.split("\n")
+    if rows.len() < 2u64 || rows[0] != "V1" {
+        return .None
+    }
+    let name: str = ""
+    let world: str = "world"
+    let x: f64 = 0.0
+    let y: f64 = 64.0
+    let z: f64 = 0.0
+    let yaw: f32 = 0.0f32
+    let pitch: f32 = 0.0f32
+    let billboard: u8 = xb_api.BILLBOARD_CENTER
+    let background: i32 = DEFAULT_BACKGROUND
+    let default_background: bool = false
+    let shadow: bool = false
+    let seethrough: bool = false
+    let scale: f32 = DEFAULT_SCALE
+    let spacing: f64 = DEFAULT_SPACING
+    let viewrange: f32 = DEFAULT_VIEW_RANGE
+    let active_page: u64 = 0u64
+    let pages: Vec<HoloPage> = []
+    let cur_lines: Vec<HoloLine> = []
+    let in_page: bool = false
+
+    for i in 1u64..rows.len() {
+        let row = rows[i]
+        if row == "page" {
+            if in_page {
+                pages.push(HoloPage { lines: move cur_lines })
+                cur_lines = []
+            } else {
+                in_page = true
+            }
+            continue
+        }
+        if in_page {
+            if row.starts_with("T:") {
+                let tail = xb_api.own_str(row[2u64..row.len()])
+                cur_lines.push(HoloLine {
+                    kind: LINE_TEXT,
+                    content: unescape_val(tail),
+                })
+            } else if row.starts_with("I:") {
+                let tail = xb_api.own_str(row[2u64..row.len()])
+                cur_lines.push(HoloLine {
+                    kind: LINE_ITEM,
+                    content: unescape_val(tail),
+                })
+            }
+            continue
+        }
+        if row.starts_with("name=") {
+            name = xb_api.own_str(row[5u64..row.len()])
+        } else if row.starts_with("world=") {
+            world = unescape_val(xb_api.own_str(row[6u64..row.len()]))
+        } else if row.starts_with("x=") {
+            if parse_i64_opt(xb_api.own_str(row[2u64..row.len()])) is .Some(v) {
+                x = fixed4_to_f64(v)
+            }
+        } else if row.starts_with("y=") {
+            if parse_i64_opt(xb_api.own_str(row[2u64..row.len()])) is .Some(v) {
+                y = fixed4_to_f64(v)
+            }
+        } else if row.starts_with("z=") {
+            if parse_i64_opt(xb_api.own_str(row[2u64..row.len()])) is .Some(v) {
+                z = fixed4_to_f64(v)
+            }
+        } else if row.starts_with("yaw=") {
+            if parse_i64_opt(xb_api.own_str(row[4u64..row.len()])) is .Some(v) {
+                yaw = fixed4_to_f64(v).to_f32()
+            }
+        } else if row.starts_with("pitch=") {
+            if parse_i64_opt(xb_api.own_str(row[6u64..row.len()])) is .Some(v) {
+                pitch = fixed4_to_f64(v).to_f32()
+            }
+        } else if row.starts_with("billboard=") {
+            if parse_u64_opt(xb_api.own_str(row[10u64..row.len()])) is .Some(v) {
+                billboard = v.to_u8()
+            }
+        } else if row.starts_with("background=") {
+            if parse_i64_opt(xb_api.own_str(row[11u64..row.len()])) is .Some(v) {
+                background = v.to_i32()
+            }
+        } else if row.starts_with("default_bg=") {
+            default_background = xb_api.own_str(row[11u64..row.len()]) == "1"
+        } else if row.starts_with("shadow=") {
+            shadow = xb_api.own_str(row[7u64..row.len()]) == "1"
+        } else if row.starts_with("seethrough=") {
+            seethrough = xb_api.own_str(row[11u64..row.len()]) == "1"
+        } else if row.starts_with("scale=") {
+            if parse_i64_opt(xb_api.own_str(row[6u64..row.len()])) is .Some(v) {
+                scale = clamp_f64(fixed4_to_f64(v), MIN_SCALE, MAX_SCALE).to_f32()
+            }
+        } else if row.starts_with("spacing=") {
+            if parse_i64_opt(xb_api.own_str(row[8u64..row.len()])) is .Some(v) {
+                spacing = clamp_f64(fixed4_to_f64(v), MIN_SPACING, MAX_SPACING)
+            }
+        } else if row.starts_with("viewrange=") {
+            if parse_i64_opt(xb_api.own_str(row[10u64..row.len()])) is .Some(v) {
+                viewrange = clamp_f64(fixed4_to_f64(v), MIN_VIEW_RANGE, MAX_VIEW_RANGE).to_f32()
+            }
+        } else if row.starts_with("active_page=") {
+            if parse_u64_opt(xb_api.own_str(row[12u64..row.len()])) is .Some(v) {
+                active_page = v
+            }
+        }
+    }
+
+    if in_page {
+        pages.push(HoloPage { lines: move cur_lines })
+    }
+    if pages.is_empty() {
+        pages.push(HoloPage { lines: [] })
+    }
+    let .Some(norm_name) = normalize_holo_name(name) else { return .None }
+    let safe_active = if active_page >= pages.len() {
+        pages.len() - 1u64
+    } else {
+        active_page
+    }
+    .Some(Hologram {
+        name: norm_name,
+        world,
+        x,
+        y,
+        z,
+        yaw,
+        pitch,
+        billboard,
+        background,
+        default_background,
+        shadow,
+        seethrough,
+        scale,
+        spacing,
+        viewrange,
+        active_page: safe_active,
+        pages: move pages,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Context key helpers and state accessors
+// ---------------------------------------------------------------------------
+
+priv fn key_def(name: str) -> str {
+    "holo:def:$name"
+}
+
+priv fn key_persist(name: str) -> str {
+    "holo:data:$name"
+}
+
+priv fn key_kinds(name: str) -> str {
+    "holo:kinds:$name"
+}
+
+priv fn key_last(name: str, idx: u64) -> str {
+    "holo:last:$name:$idx"
+}
+
+priv fn key_span(name: str) -> str {
+    "holo:span:$name"
+}
+
+pub fn get_holo_names(ctx: xb_api.HotPluginContext) -> Vec<str> {
+    match ctx.lists.get_view(KEY_NAMES) {
+        .Some(items) => xb_api.own_str_vec(items.view_of()),
+        .None => [],
+    }
+}
+
+pub fn get_dynamic_names(ctx: xb_api.HotPluginContext) -> Vec<str> {
+    match ctx.lists.get_view(KEY_DYNAMIC_NAMES) {
+        .Some(items) => xb_api.own_str_vec(items.view_of()),
+        .None => [],
+    }
+}
+
+pub fn get_spawned_kinds(ctx: xb_api.HotPluginContext, name: str) -> Vec<str> {
+    match ctx.lists.get_view(key_kinds(name)) {
+        .Some(items) => xb_api.own_str_vec(items.view_of()),
+        .None => [],
+    }
+}
+
+pub fn dynamic_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_DYNAMIC_COUNT) ?? 0i64
+}
+
+pub fn get_hologram(ctx: xb_api.HotPluginContext, raw_name: str) -> Option<Hologram> {
+    let .Some(norm) = normalize_holo_name(raw_name) else { return .None }
+    let encoded = ctx.kv.lookup(key_def(norm)) ?? ""
+    if encoded.is_empty() {
+        return .None
+    }
+    deserialize_hologram(encoded)
+}
+
+priv fn save_index_persist(mut ctx: xb_api.HotPluginContext, names: [str]) {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..names.len() {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        b.push_str(names[i])
+    }
+    let idx_str = b.into_str_lossy()
+    ctx.emit_save_plugin_data(PERSIST_INDEX, idx_str)
+}
+
+priv fn set_dynamic_membership(mut ctx: xb_api.HotPluginContext, name: str, is_dyn: bool) {
+    let cur = get_dynamic_names(ctx)
+    let next: Vec<str> = Vec.with_capacity(cur.len() + 1u64)
+    let found = false
+    for i in 0u64..cur.len() {
+        if cur[i] == name {
+            found = true
+            if is_dyn {
+                next.push(xb_api.own_str(cur[i]))
+            }
+        } else {
+            next.push(xb_api.own_str(cur[i]))
+        }
+    }
+    if is_dyn && !found {
+        next.push(xb_api.own_str(name))
+    }
+    let count = next.len().to_i64()
+    ctx.lists.insert(xb_api.own_str(KEY_DYNAMIC_NAMES), move next)
+    ctx.counters.insert(xb_api.own_str(KEY_DYNAMIC_COUNT), count)
+}
+
+priv fn add_holo_name(mut ctx: xb_api.HotPluginContext, name: str) {
+    let cur = get_holo_names(ctx)
+    let exists = false
+    for i in 0u64..cur.len() {
+        if cur[i] == name {
+            exists = true
+        }
+    }
+    if !exists {
+        cur.push(xb_api.own_str(name))
+    }
+    save_index_persist(mut ctx, cur.view_of())
+    ctx.lists.insert(xb_api.own_str(KEY_NAMES), move cur)
+}
+
+priv fn remove_holo_name(mut ctx: xb_api.HotPluginContext, name: str) {
+    let cur = get_holo_names(ctx)
+    let next: Vec<str> = Vec.with_capacity(cur.len())
+    for i in 0u64..cur.len() {
+        if cur[i] != name {
+            next.push(xb_api.own_str(cur[i]))
+        }
+    }
+    save_index_persist(mut ctx, next.view_of())
+    ctx.lists.insert(xb_api.own_str(KEY_NAMES), move next)
+}
+
+/// Saves hologram definition to runtime `ctx.kv`, updates dynamic index, and persists to host.
+pub fn save_hologram(mut ctx: xb_api.HotPluginContext, h: Hologram) {
+    let encoded = serialize_hologram(h)
+    ctx.kv.insert(xb_api.own_str(key_def(h.name)), xb_api.own_str(encoded))
+    add_holo_name(mut ctx, h.name)
+    set_dynamic_membership(mut ctx, h.name, holo_has_dynamic_lines(h))
+    ctx.emit_save_plugin_data(key_persist(h.name), encoded)
+}
+
+// ---------------------------------------------------------------------------
+// Entity spawning, diffing, syncing, and despawning
+// ---------------------------------------------------------------------------
+
+priv fn clear_last_texts_from(mut ctx: xb_api.HotPluginContext, name: str, start: u64, end_excl: u64) {
+    for i in start..end_excl {
+        let _ = ctx.kv.remove(key_last(name, i))
+    }
+}
+
+/// Spawns all active-page lines of `h` as display entities and records spawned kinds and texts.
+pub fn spawn_hologram_entities(mut ctx: xb_api.HotPluginContext, h: Hologram) {
+    let pctx = make_placeholder_ctx(ctx, h.world)
+    let p_idx = active_page_index(h)
+    let kinds: Vec<str> = []
+    if p_idx < h.pages.len() {
+        let lines = h.pages[p_idx].lines.view_of()
+        for i in 0u64..lines.len() {
+            let line = lines[i]
+            let ekind = line_entity_kind(line)
+            let ekey = entity_key_for_line(h.name, i)
+            let text = render_line_text(line, pctx)
+            ctx.emit_spawn_display_entity(
+                ekey,
+                ekind,
+                h.world,
+                h.x,
+                line_y(h, i),
+                h.z,
+                h.yaw,
+                h.pitch,
+                text,
+                h.scale,
+                h.billboard,
+                false,
+            )
+            ctx.kv.insert(xb_api.own_str(key_last(h.name, i)), xb_api.own_str(text))
+            kinds.push(xb_api.own_str(ekind))
+        }
+    }
+    let span = kinds.len().to_i64()
+    ctx.lists.insert(xb_api.own_str(key_kinds(h.name)), move kinds)
+    ctx.counters.insert(xb_api.own_str(key_span(h.name)), span)
+}
+
+/// Emits `UpdateDisplayEntity` for every active-page line (used after move/scale/billboard/spacing).
+pub fn update_all_hologram_entities(mut ctx: xb_api.HotPluginContext, h: Hologram) {
+    let pctx = make_placeholder_ctx(ctx, h.world)
+    let p_idx = active_page_index(h)
+    if p_idx >= h.pages.len() {
+        return
+    }
+    let lines = h.pages[p_idx].lines.view_of()
+    for i in 0u64..lines.len() {
+        let line = lines[i]
+        let ekey = entity_key_for_line(h.name, i)
+        let text = render_line_text(line, pctx)
+        ctx.emit_update_display_entity(
+            ekey,
+            h.x,
+            line_y(h, i),
+            h.z,
+            h.yaw,
+            h.pitch,
+            text,
+            h.scale,
+            h.billboard,
+            false,
+        )
+        ctx.kv.insert(xb_api.own_str(key_last(h.name, i)), xb_api.own_str(text))
+    }
+}
+
+/// Synchronizes spawned entities for `h`'s active page against previously spawned entity kinds.
+/// Respawns slots whose entity kind changed, spawns new slots, updates kept slots, and removes excess.
+pub fn sync_hologram_entities(mut ctx: xb_api.HotPluginContext, h: Hologram) {
+    let old_kinds = get_spawned_kinds(ctx, h.name)
+    let old_span = old_kinds.len()
+    let pctx = make_placeholder_ctx(ctx, h.world)
+    let p_idx = active_page_index(h)
+    let new_kinds: Vec<str> = []
+    let new_len: u64 = 0u64
+    if p_idx < h.pages.len() {
+        let lines = h.pages[p_idx].lines.view_of()
+        new_len = lines.len()
+        for i in 0u64..new_len {
+            let line = lines[i]
+            let ekind = line_entity_kind(line)
+            let ekey = entity_key_for_line(h.name, i)
+            let text = render_line_text(line, pctx)
+            if i < old_span {
+                if old_kinds[i] == ekind {
+                    ctx.emit_update_display_entity(
+                        ekey,
+                        h.x,
+                        line_y(h, i),
+                        h.z,
+                        h.yaw,
+                        h.pitch,
+                        text,
+                        h.scale,
+                        h.billboard,
+                        false,
+                    )
+                } else {
+                    ctx.emit_remove_display_entity(ekey)
+                    ctx.emit_spawn_display_entity(
+                        ekey,
+                        ekind,
+                        h.world,
+                        h.x,
+                        line_y(h, i),
+                        h.z,
+                        h.yaw,
+                        h.pitch,
+                        text,
+                        h.scale,
+                        h.billboard,
+                        false,
+                    )
+                }
+            } else {
+                ctx.emit_spawn_display_entity(
+                    ekey,
+                    ekind,
+                    h.world,
+                    h.x,
+                    line_y(h, i),
+                    h.z,
+                    h.yaw,
+                    h.pitch,
+                    text,
+                    h.scale,
+                    h.billboard,
+                    false,
+                )
+            }
+            ctx.kv.insert(xb_api.own_str(key_last(h.name, i)), xb_api.own_str(text))
+            new_kinds.push(xb_api.own_str(ekind))
+        }
+    }
+    if old_span > new_len {
+        for i in new_len..old_span {
+            ctx.emit_remove_display_entity(entity_key_for_line(h.name, i))
+        }
+        clear_last_texts_from(mut ctx, h.name, new_len, old_span)
+    }
+    ctx.lists.insert(xb_api.own_str(key_kinds(h.name)), move new_kinds)
+    ctx.counters.insert(xb_api.own_str(key_span(h.name)), new_len.to_i64())
+}
+
+/// Despawns all line entities belonging to `name` and clears its spawn tracking state.
+pub fn despawn_hologram_entities(mut ctx: xb_api.HotPluginContext, name: str) {
+    let span_from_counter = (ctx.counters.lookup(key_span(name)) ?? 0i64)
+    let old_kinds = get_spawned_kinds(ctx, name)
+    let count: u64 = if span_from_counter > 0i64 && span_from_counter.cast_unsigned() > old_kinds.len() {
+        span_from_counter.cast_unsigned()
+    } else {
+        old_kinds.len()
+    }
+    for i in 0u64..count {
+        ctx.emit_remove_display_entity(entity_key_for_line(name, i))
+    }
+    clear_last_texts_from(mut ctx, name, 0u64, count)
+    let _ = ctx.lists.remove(key_kinds(name))
+    let _ = ctx.counters.remove(key_span(name))
+}
+
+/// Despawns all line entities for every hologram registered in `ctx`.
+pub fn despawn_all_entities(mut ctx: xb_api.HotPluginContext) {
+    let names = get_holo_names(ctx)
+    for i in 0u64..names.len() {
+        despawn_hologram_entities(mut ctx, names[i])
+    }
+}
+
+/// Deletes a hologram completely: despawns entities, clears runtime state, and deletes persisted data.
+pub fn delete_hologram(mut ctx: xb_api.HotPluginContext, name: str) {
+    despawn_hologram_entities(mut ctx, name)
+    let _ = ctx.kv.remove(key_def(name))
+    remove_holo_name(mut ctx, name)
+    set_dynamic_membership(mut ctx, name, false)
+    ctx.emit_delete_plugin_data(key_persist(name))
+}
+
+/// Refreshes all active holograms containing dynamic placeholders.
+/// Diffs rendered text per line against `holo:last:<name>:<idx>` so unchanged lines emit nothing.
+pub fn refresh_dynamic_holograms(mut ctx: xb_api.HotPluginContext) {
+    let dyn_names = get_dynamic_names(ctx)
+    for i in 0u64..dyn_names.len() {
+        let name = dyn_names[i]
+        let .Some(h) = get_hologram(ctx, name) else { continue }
+        let p_idx = active_page_index(h)
+        if p_idx >= h.pages.len() {
+            continue
+        }
+        let pctx = make_placeholder_ctx(ctx, h.world)
+        let lines = h.pages[p_idx].lines.view_of()
+        for l in 0u64..lines.len() {
+            let line = lines[l]
+            if !line_is_dynamic(line) {
+                continue
+            }
+            let rendered = expand_placeholders(line.content, pctx)
+            let last_key = key_last(h.name, l)
+            let prev = ctx.kv.lookup(last_key) ?? ""
+            if rendered != prev {
+                ctx.emit_update_display_entity(
+                    entity_key_for_line(h.name, l),
+                    h.x,
+                    line_y(h, l),
+                    h.z,
+                    h.yaw,
+                    h.pitch,
+                    rendered,
+                    h.scale,
+                    h.billboard,
+                    false,
+                )
+                ctx.kv.insert(xb_api.own_str(last_key), xb_api.own_str(rendered))
+            }
+        }
+    }
+}
+
+/// Clears runtime hologram state (leaving `persisted_data` untouched).
+priv fn clear_runtime_state(mut ctx: xb_api.HotPluginContext) {
+    let names = get_holo_names(ctx)
+    for i in 0u64..names.len() {
+        let name = names[i]
+        despawn_hologram_entities(mut ctx, name)
+        let _ = ctx.kv.remove(key_def(name))
+    }
+    let _ = ctx.lists.remove(KEY_NAMES)
+    let _ = ctx.lists.remove(KEY_DYNAMIC_NAMES)
+    ctx.counters.insert(xb_api.own_str(KEY_DYNAMIC_COUNT), 0i64)
+}
+
+/// Loads persisted max_players config (if present) into `ctx.counters`.
+pub fn load_config(mut ctx: xb_api.HotPluginContext) {
+    let max_p = match ctx.get_persisted_data(CFG_MAX_PLAYERS) {
+        .Some(raw) => {
+            match parse_i64_opt(raw) {
+                .Some(v) if v > 0i64 => v,
+                _ => DEFAULT_MAX_PLAYERS,
+            }
+        }
+        .None => DEFAULT_MAX_PLAYERS,
+    }
+    ctx.counters.insert(xb_api.own_str(KEY_MAX_PLAYERS), max_p)
+}
+
+/// Restores all holograms from `ctx.persisted_data`, rebuilds runtime indexes,
+/// and spawns all display entities cleanly. Returns the number of loaded holograms.
+pub fn load_and_spawn_from_persisted(mut ctx: xb_api.HotPluginContext) -> u64 {
+    clear_runtime_state(mut ctx)
+    load_config(mut ctx)
+    let idx_raw = ctx.get_persisted_data(PERSIST_INDEX) ?? ""
+    if idx_raw.trim().is_empty() {
+        return 0u64
+    }
+    let owned_idx = xb_api.own_str(idx_raw)
+    let parts = owned_idx.split(",")
+    let loaded_names: Vec<str> = []
+    let dyn_names: Vec<str> = []
+    for i in 0u64..parts.len() {
+        let .Some(norm) = normalize_holo_name(parts[i]) else { continue }
+        let .Some(raw_holo) = ctx.get_persisted_data(key_persist(norm)) else { continue }
+        let .Some(h) = deserialize_hologram(raw_holo) else { continue }
+        ctx.kv.insert(xb_api.own_str(key_def(h.name)), xb_api.own_str(serialize_hologram(h)))
+        loaded_names.push(xb_api.own_str(h.name))
+        if holo_has_dynamic_lines(h) {
+            dyn_names.push(xb_api.own_str(h.name))
+        }
+        spawn_hologram_entities(mut ctx, h)
+    }
+    let loaded_count = loaded_names.len()
+    let dyn_count = dyn_names.len().to_i64()
+    ctx.lists.insert(xb_api.own_str(KEY_NAMES), move loaded_names)
+    ctx.lists.insert(xb_api.own_str(KEY_DYNAMIC_NAMES), move dyn_names)
+    ctx.counters.insert(xb_api.own_str(KEY_DYNAMIC_COUNT), dyn_count)
+    loaded_count
+}
+
+// ---------------------------------------------------------------------------
+// Immutable hologram page / line transformers
+// ---------------------------------------------------------------------------
+
+priv fn clone_pages_replacing(pages: [HoloPage], target_idx: u64, replacement: HoloPage) -> Vec<HoloPage> {
+    let out: Vec<HoloPage> = Vec.with_capacity(pages.len())
+    for p in 0u64..pages.len() {
+        if p == target_idx {
+            out.push(HoloPage { lines: clone_lines(replacement.lines.view_of()) })
+        } else {
+            out.push(HoloPage { lines: clone_lines(pages[p].lines.view_of()) })
+        }
+    }
+    out
+}
+
+priv fn clone_lines(lines: [HoloLine]) -> Vec<HoloLine> {
+    let out: Vec<HoloLine> = Vec.with_capacity(lines.len())
+    for i in 0u64..lines.len() {
+        out.push(clone_line(lines[i]))
+    }
+    out
+}
+
+priv fn with_active_lines(h: Hologram, move new_lines: Vec<HoloLine>) -> Hologram {
+    let p_idx = active_page_index(h)
+    let updated_page = HoloPage { lines: move new_lines }
+    let pages = clone_pages_replacing(h.pages.view_of(), p_idx, updated_page)
+    Hologram {
+        name: xb_api.own_str(h.name),
+        world: xb_api.own_str(h.world),
+        x: h.x,
+        y: h.y,
+        z: h.z,
+        yaw: h.yaw,
+        pitch: h.pitch,
+        billboard: h.billboard,
+        background: h.background,
+        default_background: h.default_background,
+        shadow: h.shadow,
+        seethrough: h.seethrough,
+        scale: h.scale,
+        spacing: h.spacing,
+        viewrange: h.viewrange,
+        active_page: p_idx,
+        pages: move pages,
+    }
+}
+
+pub fn holo_add_line(h: Hologram, raw_text: str) -> Hologram {
+    let p_idx = active_page_index(h)
+    let lines = clone_lines(h.pages[p_idx].lines.view_of())
+    lines.push(parse_line(raw_text))
+    with_active_lines(h, move lines)
+}
+
+pub fn holo_set_line(h: Hologram, idx_1based: u64, raw_text: str) -> Option<Hologram> {
+    let p_idx = active_page_index(h)
+    let old_lines = h.pages[p_idx].lines.view_of()
+    if idx_1based == 0u64 || idx_1based > old_lines.len() {
+        return .None
+    }
+    let target = idx_1based - 1u64
+    let lines: Vec<HoloLine> = Vec.with_capacity(old_lines.len())
+    for i in 0u64..old_lines.len() {
+        if i == target {
+            lines.push(parse_line(raw_text))
+        } else {
+            lines.push(clone_line(old_lines[i]))
+        }
+    }
+    .Some(with_active_lines(h, move lines))
+}
+
+pub fn holo_insert_line(h: Hologram, idx_1based: u64, raw_text: str) -> Option<Hologram> {
+    let p_idx = active_page_index(h)
+    let old_lines = h.pages[p_idx].lines.view_of()
+    if idx_1based == 0u64 || idx_1based > (old_lines.len() + 1u64) {
+        return .None
+    }
+    let target = idx_1based - 1u64
+    let lines: Vec<HoloLine> = Vec.with_capacity(old_lines.len() + 1u64)
+    let inserted = false
+    for i in 0u64..old_lines.len() {
+        if i == target {
+            lines.push(parse_line(raw_text))
+            inserted = true
+        }
+        lines.push(clone_line(old_lines[i]))
+    }
+    if !inserted {
+        lines.push(parse_line(raw_text))
+    }
+    .Some(with_active_lines(h, move lines))
+}
+
+pub fn holo_remove_line(h: Hologram, idx_1based: u64) -> Option<Hologram> {
+    let p_idx = active_page_index(h)
+    let old_lines = h.pages[p_idx].lines.view_of()
+    if idx_1based == 0u64 || idx_1based > old_lines.len() {
+        return .None
+    }
+    let target = idx_1based - 1u64
+    let lines: Vec<HoloLine> = Vec.with_capacity(old_lines.len())
+    for i in 0u64..old_lines.len() {
+        if i != target {
+            lines.push(clone_line(old_lines[i]))
+        }
+    }
+    .Some(with_active_lines(h, move lines))
+}
+
+pub fn holo_with_pages(h: Hologram, move pages: Vec<HoloPage>, active_page: u64) -> Hologram {
+    let safe_active = if pages.is_empty() {
+        0u64
+    } else if active_page >= pages.len() {
+        pages.len() - 1u64
+    } else {
+        active_page
+    }
+    Hologram {
+        name: xb_api.own_str(h.name),
+        world: xb_api.own_str(h.world),
+        x: h.x,
+        y: h.y,
+        z: h.z,
+        yaw: h.yaw,
+        pitch: h.pitch,
+        billboard: h.billboard,
+        background: h.background,
+        default_background: h.default_background,
+        shadow: h.shadow,
+        seethrough: h.seethrough,
+        scale: h.scale,
+        spacing: h.spacing,
+        viewrange: h.viewrange,
+        active_page: safe_active,
+        pages: move pages,
+    }
+}
+
+pub fn holo_add_page(h: Hologram, initial_text: str) -> Hologram {
+    let out: Vec<HoloPage> = Vec.with_capacity(h.pages.len() + 1u64)
+    for p in 0u64..h.pages.len() {
+        out.push(HoloPage { lines: clone_lines(h.pages[p].lines.view_of()) })
+    }
+    let new_lines: Vec<HoloLine> = if initial_text.is_empty() {
+        []
+    } else {
+        [parse_line(initial_text)]
+    }
+    out.push(HoloPage { lines: move new_lines })
+    holo_with_pages(h, move out, h.active_page)
+}
+
+pub fn holo_remove_page(h: Hologram, idx_1based: u64) -> Option<Hologram> {
+    if h.pages.len() <= 1u64 {
+        return .None
+    }
+    if idx_1based == 0u64 || idx_1based > h.pages.len() {
+        return .None
+    }
+    let target = idx_1based - 1u64
+    let out: Vec<HoloPage> = Vec.with_capacity(h.pages.len() - 1u64)
+    for p in 0u64..h.pages.len() {
+        if p != target {
+            out.push(HoloPage { lines: clone_lines(h.pages[p].lines.view_of()) })
+        }
+    }
+    let next_active = if h.active_page >= out.len() {
+        out.len() - 1u64
+    } else if target < h.active_page {
+        h.active_page - 1u64
+    } else {
+        h.active_page
+    }
+    .Some(holo_with_pages(h, move out, next_active))
+}
+
+pub fn holo_set_active_page(h: Hologram, target_0based: u64) -> Option<Hologram> {
+    if target_0based >= h.pages.len() {
+        return .None
+    }
+    let out: Vec<HoloPage> = Vec.with_capacity(h.pages.len())
+    for p in 0u64..h.pages.len() {
+        out.push(HoloPage { lines: clone_lines(h.pages[p].lines.view_of()) })
+    }
+    .Some(holo_with_pages(h, move out, target_0based))
+}
+
+pub fn holo_with_position(
+    h: Hologram,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> Hologram {
+    let out: Vec<HoloPage> = Vec.with_capacity(h.pages.len())
+    for p in 0u64..h.pages.len() {
+        out.push(HoloPage { lines: clone_lines(h.pages[p].lines.view_of()) })
+    }
+    Hologram {
+        name: xb_api.own_str(h.name),
+        world: xb_api.own_str(world),
+        x,
+        y,
+        z,
+        yaw: h.yaw,
+        pitch: h.pitch,
+        billboard: h.billboard,
+        background: h.background,
+        default_background: h.default_background,
+        shadow: h.shadow,
+        seethrough: h.seethrough,
+        scale: h.scale,
+        spacing: h.spacing,
+        viewrange: h.viewrange,
+        active_page: active_page_index(h),
+        pages: move out,
+    }
+}
+
+pub fn holo_with_style(
+    h: Hologram,
+    billboard: u8,
+    scale: f32,
+    background: i32,
+    default_background: bool,
+    shadow: bool,
+    seethrough: bool,
+    spacing: f64,
+    viewrange: f32,
+) -> Hologram {
+    let out: Vec<HoloPage> = Vec.with_capacity(h.pages.len())
+    for p in 0u64..h.pages.len() {
+        out.push(HoloPage { lines: clone_lines(h.pages[p].lines.view_of()) })
+    }
+    Hologram {
+        name: xb_api.own_str(h.name),
+        world: xb_api.own_str(h.world),
+        x: h.x,
+        y: h.y,
+        z: h.z,
+        yaw: h.yaw,
+        pitch: h.pitch,
+        billboard,
+        background,
+        default_background,
+        shadow,
+        seethrough,
+        scale,
+        spacing,
+        viewrange,
+        active_page: active_page_index(h),
+        pages: move out,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
+
+pub fn format_holo_info(h: Hologram) -> str {
+    let p_idx = active_page_index(h)
+    let page_total = if h.pages.is_empty() { 1u64 } else { h.pages.len() }
+    let bg_str = format_background(h.background, h.default_background)
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("[holo] Hologram ")
+    b.push_str(h.name)
+    b.push_str(" (page ")
+    b.push_u64(p_idx + 1u64)
+    b.push_str("/")
+    b.push_u64(page_total)
+    b.push_str(")\nLocation: ")
+    b.push_str(h.world)
+    b.push_str(" (")
+    b.push_str(format_fixed2(h.x))
+    b.push_str(", ")
+    b.push_str(format_fixed2(h.y))
+    b.push_str(", ")
+    b.push_str(format_fixed2(h.z))
+    b.push_str(")\nStyle: billboard=")
+    b.push_str(billboard_name(h.billboard))
+    b.push_str(", scale=")
+    b.push_str(format_fixed2(h.scale.to_f64()))
+    b.push_str(", spacing=")
+    b.push_str(format_fixed2(h.spacing))
+    b.push_str(", background=")
+    b.push_str(bg_str)
+    b.push_str(", shadow=")
+    b.push_str(if h.shadow { "true" } else { "false" })
+    b.push_str(", seethrough=")
+    b.push_str(if h.seethrough { "true" } else { "false" })
+    b.push_str(", viewrange=")
+    b.push_str(format_fixed2(h.viewrange.to_f64()))
+    if p_idx < h.pages.len() {
+        let lines = h.pages[p_idx].lines.view_of()
+        for i in 0u64..lines.len() {
+            let line = lines[i]
+            b.push_str("\n ")
+            b.push_u64(i + 1u64)
+            b.push_str(". ")
+            if line.kind == LINE_ITEM {
+                b.push_str("[Item: ")
+                b.push_str(line.content)
+                b.push_str("]")
+            } else {
+                b.push_str(line.content)
+            }
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn format_holo_list(ctx: xb_api.HotPluginContext) -> str {
+    let names = get_holo_names(ctx)
+    if names.is_empty() {
+        return "[holo] No holograms defined."
+    }
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("[holo] Holograms (")
+    b.push_u64(names.len())
+    b.push_str("):")
+    for i in 0u64..names.len() {
+        let .Some(h) = get_hologram(ctx, names[i]) else { continue }
+        let p_idx = active_page_index(h)
+        let line_count = if p_idx < h.pages.len() { h.pages[p_idx].lines.len() } else { 0u64 }
+        let page_count = if h.pages.is_empty() { 1u64 } else { h.pages.len() }
+        b.push_str("\n- ")
+        b.push_str(h.name)
+        b.push_str(" @ ")
+        b.push_str(h.world)
+        b.push_str(" (")
+        b.push_str(format_fixed2(h.x))
+        b.push_str(", ")
+        b.push_str(format_fixed2(h.y))
+        b.push_str(", ")
+        b.push_str(format_fixed2(h.z))
+        b.push_str(") lines=")
+        b.push_u64(line_count)
+        b.push_str(" pages=")
+        b.push_u64(page_count)
+    }
+    b.into_str_lossy()
+}
+
+pub fn format_help() -> str {
+    "[holo] Commands: /holo create|delete|remove|list|info|move|movehere|tp|teleport|line|addline|setline|insertline|removeline|edit|billboard|scale|background|shadow|seethrough|spacing|viewrange|page|reload"
+}

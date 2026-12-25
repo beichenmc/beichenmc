@@ -1,0 +1,326 @@
+/// Cartography table menu (`CartographyTableMenu`): map + additional slot,
+/// zoom-out (`paper`), lock (`glass_pane`) and copy (`map`) results backed by
+/// the `Stage10State.maps` map store.
+namespace xb_server
+
+pub const CARTOGRAPHY_RESULT_SLOT: i64 = 2i64
+pub const MAP_POST_LOCK: i32 = 0
+pub const MAP_POST_SCALE: i32 = 1
+
+pub fn menu_map_id_of(stack: xb_menu.ItemStack) -> Option<u32> {
+    if xb_menu.is_empty(stack) {
+        return .None
+    }
+    if stack.components.get_int("minecraft:map_id") is .Some(v) {
+        if v >= 0 {
+            return .Some(v.to_u32())
+        }
+    }
+    if stack.components.get_compound("minecraft:map_id") is .Some(c) {
+        if c.get_int("id") is .Some(v) && v >= 0 {
+            return .Some(v.to_u32())
+        }
+    }
+    .None
+}
+
+pub fn menu_map_set_id(mut stack: xb_menu.ItemStack, map_id: u32) {
+    stack.components.put_int("minecraft:map_id", map_id.cast_signed())
+}
+
+pub fn menu_map_post_of(stack: xb_menu.ItemStack) -> Option<i32> {
+    if xb_menu.is_empty(stack) {
+        return .None
+    }
+    if stack.components.get_int("minecraft:map_post_processing") is .Some(v) {
+        return .Some(v)
+    }
+    if stack.components.get_compound("minecraft:map_post_processing") is .Some(c) {
+        if c.get_int("id") is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+fn menu_map_flags(srv: ServerState, map_id: u32) -> Option<(bool, u8, xb_survival.SurvivalDim, i32, i32)> {
+    let st_opt = srv.stage10.maps.get_view(map_id)
+    let .Some(m) = st_opt else { return .None }
+    .Some((m.locked, m.scale, m.dimension, m.center_x, m.center_z))
+}
+
+/// Recomputes the cartography result (`setupResultSlot`).
+pub fn menu_cartography_recompute(srv: ServerState, mut sess: xb_menu.CartographySession) {
+    xb_menu.clear_stack(mut sess.result)
+    if xb_menu.is_empty(sess.map) || xb_menu.is_empty(sess.additional) {
+        return
+    }
+    let map_id_opt = menu_map_id_of(sess.map)
+    let .Some(map_id) = map_id_opt else { return }
+    let flags_opt = menu_map_flags(srv, map_id)
+    let .Some((locked, scale, _dim, _cx, _cz)) = flags_opt else { return }
+    let add_name = menu_item_name(srv, sess.additional.item_id)
+    let extendable = menu_tag_has_item(srv, "minecraft:extendable_maps", sess.map.item_id)
+    let post: Option<i32> = if add_name == "minecraft:paper" && extendable && !locked && scale < 4u8 {
+        .Some(MAP_POST_SCALE)
+    } else if add_name == "minecraft:glass_pane" && !locked {
+        .Some(MAP_POST_LOCK)
+    } else {
+        .None
+    }
+    if post is .Some(p) {
+        let out = xb_menu.clone_stack(sess.map)
+        out.count = 1u8
+        out.components.put_int("minecraft:map_post_processing", p)
+        sess.result = move out
+    } else if add_name == "minecraft:map" {
+        let out = xb_menu.clone_stack(sess.map)
+        out.count = 2u8
+        out.components.remove("minecraft:map_post_processing")
+        sess.result = move out
+    }
+}
+
+fn menu_next_map_id(srv: ServerState) -> u32 {
+    let max_id: i64 = -1i64
+    let keys = srv.stage10.maps.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k.to_i64() > max_id {
+            max_id = k.to_i64()
+        }
+        if srv.stage10.maps.get_view(k) is .Some(m) {
+            if m.map_id.to_i64() > max_id {
+                max_id = m.map_id.to_i64()
+            }
+        }
+    }
+    if max_id < 0 {
+        0u32
+    } else if max_id >= 2147483647i64 {
+        // Extremely unlikely wraparound; find a free id defensively.
+        let k = max_id.to_u32() + 1u32
+        k
+    } else {
+        (max_id + 1i64).to_u32()
+    }
+}
+
+fn menu_map_copy_state(srv: ServerState, old_id: u32, new_id: u32, mode: i32) -> Option<xb_survival.MapState> {
+    let st_opt = srv.stage10.maps.get_view(old_id)
+    let .Some(old) = st_opt else { return .None }
+    let scale = if mode == MAP_POST_SCALE {
+        if old.scale >= xb_survival.MAP_MAX_SCALE {
+            old.scale
+        } else {
+            old.scale + 1u8
+        }
+    } else {
+        old.scale
+    }
+    let n = xb_survival.MapState.new(new_id, old.center_x, old.center_z, scale, old.dimension)
+    if mode == MAP_POST_LOCK {
+        for i in 0..old.colors.len() {
+            n.colors[i] = old.colors[i]
+        }
+        for i in 0..old.decorations.len() {
+            if old.decorations.get_view(i) is .Some(d) {
+                let deco = xb_survival.MapDecoration {
+                    icon_type: d.icon_type,
+                    x: d.x,
+                    z: d.z,
+                    rotation: d.rotation,
+                    label_id: d.label_id,
+                }
+                n.decorations.push(deco)
+            }
+        }
+        n.locked = true
+        return .Some(move n)
+    }
+    // Zoom out: old pixels occupy the central 64x64 new pixels.
+    for oz in 0..128u64 {
+        for ox in 0..128u64 {
+            let nx: i64 = 64i64 + (ox.to_i64() - 64i64) / 2i64
+            let nz: i64 = 64i64 + (oz.to_i64() - 64i64) / 2i64
+            if nx >= 0i64 && nx < 128i64 && nz >= 0i64 && nz < 128i64 {
+                let old_idx = oz * 128u64 + ox
+                let new_idx = nz.to_u64() * 128u64 + nx.to_u64()
+                n.colors[new_idx] = old.colors[old_idx]
+            }
+        }
+    }
+    for i in 0..old.decorations.len() {
+        if old.decorations.get_view(i) is .Some(d) {
+            let deco = xb_survival.MapDecoration {
+                icon_type: d.icon_type,
+                x: d.x / 2i8,
+                z: d.z / 2i8,
+                rotation: d.rotation,
+                label_id: d.label_id,
+            }
+            n.decorations.push(deco)
+        }
+    }
+    n.locked = false
+    .Some(move n)
+}
+
+/// `Item.onCraftedBy` / `MapItem.onCraftedPostProcess`: clears the
+/// post-processing component and applies lock/zoom-out by allocating a new
+/// map datum and repointing `minecraft:map_id`.
+pub fn menu_cartography_post_process(mut srv: ServerState, move stack: xb_menu.ItemStack) -> xb_menu.ItemStack {
+    let post_opt = menu_map_post_of(stack)
+    let .Some(post) = post_opt else { return stack }
+    let _ = stack.components.remove("minecraft:map_post_processing")
+    let old_opt = menu_map_id_of(stack)
+    let .Some(old_id) = old_opt else { return stack }
+    let new_id = menu_next_map_id(srv)
+    if menu_map_copy_state(srv, old_id, new_id, post) is .Some(new_state) {
+        srv.stage10.maps.insert(new_id, move new_state)
+        menu_map_set_id(mut stack, new_id)
+    }
+    stack
+}
+
+pub fn menu_cartography_open(
+    mut srv: ServerState,
+    mut s: Session,
+    pos: xb_math.BlockPos,
+) -> bool needs { xb_net.NetTransport } {
+    let cid = menu_begin_open(mut srv, mut s, OPEN_CONT_CARTOGRAPHY, pos)
+    let conn_raw = s.conn_id.raw
+    s.inventory.cartography_sessions.insert(conn_raw, xb_menu.CartographySession.new())
+    if !menu_send_title_screen(mut srv, s.conn_id, cid, MENU_TYPE_CARTOGRAPHY, "", "container.cartography_table") {
+        return false
+    }
+    let _ = menu_cartography_send_content(mut srv, s);
+    true
+}
+
+pub fn menu_cartography_send_content(mut srv: ServerState, s: Session) -> bool needs { xb_net.NetTransport } {
+    let conn_raw = s.conn_id.raw
+    let sess_opt = s.inventory.cartography_sessions.get_view(conn_raw)
+    let .Some(sess) = sess_opt else { return false }
+    let top: Vec<xb_menu.ItemStack> = Vec.with_capacity(3)
+    top.push(xb_menu.clone_stack(sess.map))
+    top.push(xb_menu.clone_stack(sess.additional))
+    top.push(xb_menu.clone_stack(sess.result))
+    menu_send_content_top(mut srv, s, s.open_container_id, top.view_of())
+}
+
+fn menu_cartography_take_sound(mut srv: ServerState, pos: xb_math.BlockPos) needs { xb_net.NetTransport } {
+    let _ = broadcast_sound(
+        mut srv,
+        "minecraft:ui.cartography_table.take_result",
+        xb_proto.SOUND_SRC_BLOCKS,
+        pos.x.to_f64() + 0.5,
+        pos.y.to_f64() + 0.5,
+        pos.z.to_f64() + 0.5,
+        1.0f32,
+        1.0f32,
+        .None,
+    )
+}
+
+fn menu_cartography_finish(
+    mut srv: ServerState,
+    mut s: Session,
+    move sess: xb_menu.CartographySession,
+    move drops: Vec<xb_menu.GroundDrop>,
+) needs { xb_net.NetTransport } {
+    let conn_raw = s.conn_id.raw
+    menu_cartography_recompute(srv, mut sess)
+    s.inventory.cartography_sessions.insert(conn_raw, move sess)
+    wi_spawn_click_drops(mut srv, s, mut drops)
+    let _ = menu_cartography_send_content(mut srv, s)
+    let _ = wi_send_cursor(mut srv, s.conn_id, s.inventory.cursor, "")
+}
+
+pub fn menu_cartography_click(
+    mut srv: ServerState,
+    mut s: Session,
+    cc: xb_proto.ContainerClick,
+    mode: xb_menu.ClickMode,
+    is_creative: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let conn_raw = s.conn_id.raw
+    let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+    let sess_opt = s.inventory.cartography_sessions.remove(conn_raw)
+    let .Some(sess) = sess_opt else {
+        let _ = menu_cartography_send_content(mut srv, s)
+        return true
+    }
+    let drops: Vec<xb_menu.GroundDrop> = []
+    if cc.slot_num == 2i16 {
+        let preview = xb_menu.clone_stack(sess.result)
+        if !xb_menu.is_empty(preview) {
+            match mode {
+                .Pickup => {
+                    let can_fit = xb_menu.is_empty(s.inventory.cursor)
+                        || (xb_menu.can_stack_with(s.inventory.cursor, preview)
+                            && s.inventory.cursor.count.to_u32() + preview.count.to_u32()
+                                <= xb_menu.max_stack_size(s.inventory.cursor).to_u32())
+                    if can_fit {
+                        if xb_menu.take_cartography_result(mut sess) is .Some(taken) {
+                            let out = menu_cartography_post_process(mut srv, move taken)
+                            let avail = out.count
+                            let _ = xb_menu.merge_stack_into(mut s.inventory.cursor, mut out, avail)
+                            let _ = xb_menu.bump_state(mut s.inventory)
+                            menu_cartography_take_sound(mut srv, pos)
+                        }
+                    }
+                },
+                .QuickMove => {
+                    if xb_menu.take_cartography_result(mut sess) is .Some(taken) {
+                        let out = menu_cartography_post_process(mut srv, move taken)
+                        let rem = xb_menu.insert_stack_backwards(mut s.inventory, move out)
+                        if !xb_menu.is_empty(rem) {
+                            drops.push(xb_menu.GroundDrop { stack: rem })
+                        }
+                        let _ = xb_menu.bump_state(mut s.inventory)
+                        menu_cartography_take_sound(mut srv, pos)
+                    }
+                },
+                .Throw => {
+                    if xb_menu.take_cartography_result(mut sess) is .Some(taken) {
+                        let out = menu_cartography_post_process(mut srv, move taken)
+                        drops.push(xb_menu.GroundDrop { stack: out })
+                        let _ = xb_menu.bump_state(mut s.inventory)
+                        menu_cartography_take_sound(mut srv, pos)
+                    }
+                },
+                _ => {},
+            }
+        }
+        menu_cartography_finish(mut srv, mut s, move sess, move drops)
+        return true
+    }
+    let menu: Vec<xb_menu.ItemStack> = Vec.with_capacity(39)
+    menu.push(xb_menu.clone_stack(sess.map))
+    menu.push(xb_menu.clone_stack(sess.additional))
+    menu.push(xb_menu.clone_stack(sess.result))
+    for i in 0..36u64 {
+        menu.push(xb_menu.clone_stack(s.inventory.slots[9u64 + i]))
+    }
+    let click_drops = wi_menu_click_ctx(
+        mut s.inventory,
+        mut menu,
+        cc.slot_num,
+        cc.button_num,
+        mode,
+        is_creative,
+        3u64,
+        2,
+        mut srv,
+        WI_RULE_CARTOGRAPHY,
+        0i64,
+    )
+    sess.map = std.mem.replace(mut menu[0], xb_menu.ItemStack.empty())
+    sess.additional = std.mem.replace(mut menu[1], xb_menu.ItemStack.empty())
+    for i in 0..36u64 {
+        s.inventory.slots[9u64 + i] = std.mem.replace(mut menu[3u64 + i], xb_menu.ItemStack.empty())
+    }
+    menu_cartography_finish(mut srv, mut s, move sess, move click_drops)
+    true
+}

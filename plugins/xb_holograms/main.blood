@@ -1,0 +1,661 @@
+/// Tier-B hot-reloadable Display-entity hologram plugin for XBeichen (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// Handles `/holo`, `/hd`, and `/hologram` commands for creating, editing, moving,
+/// styling, paging, and persisting Display-entity holograms with dynamic placeholder
+/// refresh ticks and zero-orphan lifecycle management.
+namespace xb_holograms
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn reply(mut ctx: xb_api.HotPluginContext, msg: str) -> i32 {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    ctx.reply_text = xb_api.own_str(msg)
+    ctx.emit_message(ctx.actor_id, msg)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn require_op(mut ctx: xb_api.HotPluginContext) -> bool {
+    if ctx.actor_op_level < 2u8 {
+        let _ = reply(mut ctx, "[holo] Permission denied (requires op level 2+).")
+        return false
+    }
+    true
+}
+
+priv fn cmd_create(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let (raw_name, text_rest) = take_token(args)
+    if raw_name.is_empty() {
+        return reply(mut ctx, "[holo] Usage: /holo create <name> [text...]")
+    }
+    let .Some(name) = normalize_holo_name(raw_name) else {
+        return reply(mut ctx, "[holo] Invalid hologram name (1..=48 chars: a-z, 0-9, '_', '-').")
+    }
+    if get_hologram(ctx, name).is_some() {
+        return reply(mut ctx, "[holo] Hologram '$name' already exists.")
+    }
+    let world = if ctx.world_name.is_empty() { "world" } else { ctx.world_name }
+    let h = make_hologram(name, world, ctx.pos_x, ctx.pos_y, ctx.pos_z, text_rest)
+    save_hologram(mut ctx, h)
+    spawn_hologram_entities(mut ctx, h)
+    reply(mut ctx, "[holo] Created hologram '$name' at (${format_fixed2(h.x)}, ${format_fixed2(h.y)}, ${format_fixed2(h.z)}).")
+}
+
+priv fn cmd_delete(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let (raw_name, _) = take_token(args)
+    if raw_name.is_empty() {
+        return reply(mut ctx, "[holo] Usage: /holo delete <name>")
+    }
+    let .Some(name) = normalize_holo_name(raw_name) else {
+        return reply(mut ctx, "[holo] Invalid hologram name.")
+    }
+    if get_hologram(ctx, name).is_none() {
+        return reply(mut ctx, "[holo] Hologram '$name' not found.")
+    }
+    delete_hologram(mut ctx, name)
+    reply(mut ctx, "[holo] Deleted hologram '$name'.")
+}
+
+priv fn cmd_info(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    let (raw_name, _) = take_token(args)
+    if raw_name.is_empty() {
+        return reply(mut ctx, "[holo] Usage: /holo info <name>")
+    }
+    let .Some(h) = get_hologram(ctx, raw_name) else {
+        return reply(mut ctx, "[holo] Hologram '$raw_name' not found.")
+    }
+    reply(mut ctx, format_holo_info(h))
+}
+
+priv fn cmd_move(mut ctx: xb_api.HotPluginContext, args: str, here_only: bool) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let (raw_name, rest) = take_token(args)
+    if raw_name.is_empty() {
+        let usage = if here_only { "/holo movehere <name>" } else { "/holo move <name> [x y z]" }
+        return reply(mut ctx, "[holo] Usage: $usage")
+    }
+    let .Some(h) = get_hologram(ctx, raw_name) else {
+        return reply(mut ctx, "[holo] Hologram '$raw_name' not found.")
+    }
+    let updated = if here_only || rest.is_empty() {
+        let world = if ctx.world_name.is_empty() { h.world } else { ctx.world_name }
+        holo_with_position(h, world, ctx.pos_x, ctx.pos_y, ctx.pos_z)
+    } else {
+        let (sx, r1) = take_token(rest)
+        let (sy, r2) = take_token(r1)
+        let (sz, _) = take_token(r2)
+        let .Some(nx) = parse_f64_opt(sx) else {
+            return reply(mut ctx, "[holo] Usage: /holo move <name> [x y z]")
+        }
+        let .Some(ny) = parse_f64_opt(sy) else {
+            return reply(mut ctx, "[holo] Usage: /holo move <name> [x y z]")
+        }
+        let .Some(nz) = parse_f64_opt(sz) else {
+            return reply(mut ctx, "[holo] Usage: /holo move <name> [x y z]")
+        }
+        holo_with_position(h, h.world, nx, ny, nz)
+    }
+    save_hologram(mut ctx, updated)
+    update_all_hologram_entities(mut ctx, updated)
+    reply(mut ctx, "[holo] Moved '${updated.name}' to (${format_fixed2(updated.x)}, ${format_fixed2(updated.y)}, ${format_fixed2(updated.z)}).")
+}
+
+priv fn cmd_teleport(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let (raw_name, _) = take_token(args)
+    if raw_name.is_empty() {
+        return reply(mut ctx, "[holo] Usage: /holo tp <name>")
+    }
+    let .Some(h) = get_hologram(ctx, raw_name) else {
+        return reply(mut ctx, "[holo] Hologram '$raw_name' not found.")
+    }
+    ctx.emit_teleport_world(ctx.actor_id, h.world, h.x, h.y, h.z, h.yaw, h.pitch)
+    reply(mut ctx, "[holo] Teleported to '${h.name}'.")
+}
+
+priv fn apply_line_add(mut ctx: xb_api.HotPluginContext, raw_name: str, text: str) -> i32 {
+    if raw_name.is_empty() || text.is_empty() {
+        return reply(mut ctx, "[holo] Usage: /holo addline <name> <text...>")
+    }
+    let .Some(h) = get_hologram(ctx, raw_name) else {
+        return reply(mut ctx, "[holo] Hologram '$raw_name' not found.")
+    }
+    let updated = holo_add_line(h, text)
+    save_hologram(mut ctx, updated)
+    sync_hologram_entities(mut ctx, updated)
+    let count = updated.pages[active_page_index(updated)].lines.len()
+    reply(mut ctx, "[holo] Added line #$count to '${updated.name}'.")
+}
+
+priv fn apply_line_set(mut ctx: xb_api.HotPluginContext, raw_name: str, idx_str: str, text: str) -> i32 {
+    if raw_name.is_empty() || idx_str.is_empty() || text.is_empty() {
+        return reply(mut ctx, "[holo] Usage: /holo setline <name> <idx> <text...>")
+    }
+    let .Some(idx) = parse_u64_opt(idx_str) else {
+        return reply(mut ctx, "[holo] Line index must be a positive integer.")
+    }
+    let .Some(h) = get_hologram(ctx, raw_name) else {
+        return reply(mut ctx, "[holo] Hologram '$raw_name' not found.")
+    }
+    let .Some(updated) = holo_set_line(h, idx, text) else {
+        return reply(mut ctx, "[holo] Line index #$idx is out of range.")
+    }
+    save_hologram(mut ctx, updated)
+    sync_hologram_entities(mut ctx, updated)
+    reply(mut ctx, "[holo] Updated line #$idx on '${updated.name}'.")
+}
+
+priv fn apply_line_insert(mut ctx: xb_api.HotPluginContext, raw_name: str, idx_str: str, text: str) -> i32 {
+    if raw_name.is_empty() || idx_str.is_empty() || text.is_empty() {
+        return reply(mut ctx, "[holo] Usage: /holo insertline <name> <idx> <text...>")
+    }
+    let .Some(idx) = parse_u64_opt(idx_str) else {
+        return reply(mut ctx, "[holo] Line index must be a positive integer.")
+    }
+    let .Some(h) = get_hologram(ctx, raw_name) else {
+        return reply(mut ctx, "[holo] Hologram '$raw_name' not found.")
+    }
+    let .Some(updated) = holo_insert_line(h, idx, text) else {
+        return reply(mut ctx, "[holo] Insert index #$idx is out of range.")
+    }
+    save_hologram(mut ctx, updated)
+    sync_hologram_entities(mut ctx, updated)
+    reply(mut ctx, "[holo] Inserted line #$idx on '${updated.name}'.")
+}
+
+priv fn apply_line_remove(mut ctx: xb_api.HotPluginContext, raw_name: str, idx_str: str) -> i32 {
+    if raw_name.is_empty() || idx_str.is_empty() {
+        return reply(mut ctx, "[holo] Usage: /holo removeline <name> <idx>")
+    }
+    let .Some(idx) = parse_u64_opt(idx_str) else {
+        return reply(mut ctx, "[holo] Line index must be a positive integer.")
+    }
+    let .Some(h) = get_hologram(ctx, raw_name) else {
+        return reply(mut ctx, "[holo] Hologram '$raw_name' not found.")
+    }
+    let .Some(updated) = holo_remove_line(h, idx) else {
+        return reply(mut ctx, "[holo] Line index #$idx is out of range.")
+    }
+    save_hologram(mut ctx, updated)
+    sync_hologram_entities(mut ctx, updated)
+    reply(mut ctx, "[holo] Removed line #$idx from '${updated.name}'.")
+}
+
+priv fn cmd_line(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let (raw_name, rest) = take_token(args)
+    let (action_raw, action_args) = take_token(rest)
+    let action = to_ascii_lower(action_raw)
+    if action == "add" {
+        return apply_line_add(mut ctx, raw_name, action_args)
+    }
+    if action == "set" || action == "edit" {
+        let (idx_str, text) = take_token(action_args)
+        return apply_line_set(mut ctx, raw_name, idx_str, text)
+    }
+    if action == "insert" {
+        let (idx_str, text) = take_token(action_args)
+        return apply_line_insert(mut ctx, raw_name, idx_str, text)
+    }
+    if action == "remove" || action == "delete" {
+        let (idx_str, _) = take_token(action_args)
+        return apply_line_remove(mut ctx, raw_name, idx_str)
+    }
+    reply(mut ctx, "[holo] Usage: /holo line <name> <add|set|insert|remove> ...")
+}
+
+priv fn cmd_billboard(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let (raw_name, rest) = take_token(args)
+    let (mode_str, _) = take_token(rest)
+    if raw_name.is_empty() || mode_str.is_empty() {
+        return reply(mut ctx, "[holo] Usage: /holo billboard <name> <fixed|vertical|horizontal|center>")
+    }
+    let .Some(mode) = parse_billboard(mode_str) else {
+        return reply(mut ctx, "[holo] Invalid billboard mode (fixed, vertical, horizontal, center).")
+    }
+    let .Some(h) = get_hologram(ctx, raw_name) else {
+        return reply(mut ctx, "[holo] Hologram '$raw_name' not found.")
+    }
+    let updated = holo_with_style(
+        h,
+        mode,
+        h.scale,
+        h.background,
+        h.default_background,
+        h.shadow,
+        h.seethrough,
+        h.spacing,
+        h.viewrange,
+    )
+    save_hologram(mut ctx, updated)
+    update_all_hologram_entities(mut ctx, updated)
+    reply(mut ctx, "[holo] Set billboard of '${updated.name}' to ${billboard_name(mode)}.")
+}
+
+priv fn cmd_scale(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let (raw_name, rest) = take_token(args)
+    let (val_str, _) = take_token(rest)
+    if raw_name.is_empty() || val_str.is_empty() {
+        return reply(mut ctx, "[holo] Usage: /holo scale <name> <float>")
+    }
+    let .Some(raw_val) = parse_f64_opt(val_str) else {
+        return reply(mut ctx, "[holo] Scale must be a number.")
+    }
+    let .Some(h) = get_hologram(ctx, raw_name) else {
+        return reply(mut ctx, "[holo] Hologram '$raw_name' not found.")
+    }
+    let clamped = clamp_f64(raw_val, MIN_SCALE, MAX_SCALE).to_f32()
+    let updated = holo_with_style(
+        h,
+        h.billboard,
+        clamped,
+        h.background,
+        h.default_background,
+        h.shadow,
+        h.seethrough,
+        h.spacing,
+        h.viewrange,
+    )
+    save_hologram(mut ctx, updated)
+    update_all_hologram_entities(mut ctx, updated)
+    reply(mut ctx, "[holo] Set scale of '${updated.name}' to ${format_fixed2(clamped.to_f64())}.")
+}
+
+priv fn cmd_background(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let (raw_name, rest) = take_token(args)
+    let (bg_str, _) = take_token(rest)
+    if raw_name.is_empty() || bg_str.is_empty() {
+        return reply(mut ctx, "[holo] Usage: /holo background <name> <#AARRGGBB|transparent|default>")
+    }
+    let .Some((argb, is_def)) = parse_background(bg_str) else {
+        return reply(mut ctx, "[holo] Invalid background (use #AARRGGBB, #RRGGBB, transparent, or default).")
+    }
+    let .Some(h) = get_hologram(ctx, raw_name) else {
+        return reply(mut ctx, "[holo] Hologram '$raw_name' not found.")
+    }
+    let updated = holo_with_style(
+        h,
+        h.billboard,
+        h.scale,
+        argb,
+        is_def,
+        h.shadow,
+        h.seethrough,
+        h.spacing,
+        h.viewrange,
+    )
+    save_hologram(mut ctx, updated)
+    reply(mut ctx, "[holo] Set background of '${updated.name}' to ${format_background(argb, is_def)}.")
+}
+
+priv fn cmd_bool_flag(mut ctx: xb_api.HotPluginContext, args: str, is_shadow: bool) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let (raw_name, rest) = take_token(args)
+    let (val_str, _) = take_token(rest)
+    let label = if is_shadow { "shadow" } else { "seethrough" }
+    if raw_name.is_empty() || val_str.is_empty() {
+        return reply(mut ctx, "[holo] Usage: /holo $label <name> <true|false>")
+    }
+    let .Some(flag_val) = parse_bool_strict(val_str) else {
+        return reply(mut ctx, "[holo] Expected true or false.")
+    }
+    let .Some(h) = get_hologram(ctx, raw_name) else {
+        return reply(mut ctx, "[holo] Hologram '$raw_name' not found.")
+    }
+    let next_shadow = if is_shadow { flag_val } else { h.shadow }
+    let next_see = if is_shadow { h.seethrough } else { flag_val }
+    let updated = holo_with_style(
+        h,
+        h.billboard,
+        h.scale,
+        h.background,
+        h.default_background,
+        next_shadow,
+        next_see,
+        h.spacing,
+        h.viewrange,
+    )
+    save_hologram(mut ctx, updated)
+    reply(mut ctx, "[holo] Set $label of '${updated.name}' to $flag_val.")
+}
+
+priv fn cmd_spacing(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let (raw_name, rest) = take_token(args)
+    let (val_str, _) = take_token(rest)
+    if raw_name.is_empty() || val_str.is_empty() {
+        return reply(mut ctx, "[holo] Usage: /holo spacing <name> <float>")
+    }
+    let .Some(raw_val) = parse_f64_opt(val_str) else {
+        return reply(mut ctx, "[holo] Spacing must be a number.")
+    }
+    let .Some(h) = get_hologram(ctx, raw_name) else {
+        return reply(mut ctx, "[holo] Hologram '$raw_name' not found.")
+    }
+    let clamped = clamp_f64(raw_val, MIN_SPACING, MAX_SPACING)
+    let updated = holo_with_style(
+        h,
+        h.billboard,
+        h.scale,
+        h.background,
+        h.default_background,
+        h.shadow,
+        h.seethrough,
+        clamped,
+        h.viewrange,
+    )
+    save_hologram(mut ctx, updated)
+    update_all_hologram_entities(mut ctx, updated)
+    reply(mut ctx, "[holo] Set spacing of '${updated.name}' to ${format_fixed2(clamped)}.")
+}
+
+priv fn cmd_viewrange(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let (raw_name, rest) = take_token(args)
+    let (val_str, _) = take_token(rest)
+    if raw_name.is_empty() || val_str.is_empty() {
+        return reply(mut ctx, "[holo] Usage: /holo viewrange <name> <float>")
+    }
+    let .Some(raw_val) = parse_f64_opt(val_str) else {
+        return reply(mut ctx, "[holo] Viewrange must be a number.")
+    }
+    let .Some(h) = get_hologram(ctx, raw_name) else {
+        return reply(mut ctx, "[holo] Hologram '$raw_name' not found.")
+    }
+    let clamped = clamp_f64(raw_val, MIN_VIEW_RANGE, MAX_VIEW_RANGE).to_f32()
+    let updated = holo_with_style(
+        h,
+        h.billboard,
+        h.scale,
+        h.background,
+        h.default_background,
+        h.shadow,
+        h.seethrough,
+        h.spacing,
+        clamped,
+    )
+    save_hologram(mut ctx, updated)
+    reply(mut ctx, "[holo] Set viewrange of '${updated.name}' to ${format_fixed2(clamped.to_f64())}.")
+}
+
+priv fn cmd_page(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let (raw_name, rest) = take_token(args)
+    let (action_raw, action_args) = take_token(rest)
+    let action = to_ascii_lower(action_raw)
+    if raw_name.is_empty() || action.is_empty() {
+        return reply(mut ctx, "[holo] Usage: /holo page <name> <add|remove|next|prev|set> [idx]")
+    }
+    let .Some(h) = get_hologram(ctx, raw_name) else {
+        return reply(mut ctx, "[holo] Hologram '$raw_name' not found.")
+    }
+    if action == "add" {
+        let updated = holo_add_page(h, action_args)
+        save_hologram(mut ctx, updated)
+        return reply(mut ctx, "[holo] Added page #${updated.pages.len()} to '${updated.name}'.")
+    }
+    if action == "remove" || action == "delete" {
+        let idx_1based = if action_args.is_empty() {
+            active_page_index(h) + 1u64
+        } else {
+            let .Some(v) = parse_u64_opt(action_args) else {
+                return reply(mut ctx, "[holo] Page index must be a positive integer.")
+            }
+            v
+        }
+        let .Some(updated) = holo_remove_page(h, idx_1based) else {
+            return reply(mut ctx, "[holo] Cannot remove page #$idx_1based (must keep at least 1 page).")
+        }
+        save_hologram(mut ctx, updated)
+        sync_hologram_entities(mut ctx, updated)
+        return reply(mut ctx, "[holo] Removed page #$idx_1based from '${updated.name}' (now ${active_page_index(updated) + 1u64}/${updated.pages.len()}).")
+    }
+    if action == "next" {
+        let count = h.pages.len()
+        if count == 0u64 {
+            return reply(mut ctx, "[holo] Hologram '${h.name}' has no pages.")
+        }
+        let target = (active_page_index(h) + 1u64) % count
+        let .Some(updated) = holo_set_active_page(h, target) else {
+            return reply(mut ctx, "[holo] Failed to switch page.")
+        }
+        save_hologram(mut ctx, updated)
+        sync_hologram_entities(mut ctx, updated)
+        return reply(mut ctx, "[holo] Switched '${updated.name}' to page ${target + 1u64}/${count}.")
+    }
+    if action == "prev" {
+        let count = h.pages.len()
+        if count == 0u64 {
+            return reply(mut ctx, "[holo] Hologram '${h.name}' has no pages.")
+        }
+        let target = (active_page_index(h) + count - 1u64) % count
+        let .Some(updated) = holo_set_active_page(h, target) else {
+            return reply(mut ctx, "[holo] Failed to switch page.")
+        }
+        save_hologram(mut ctx, updated)
+        sync_hologram_entities(mut ctx, updated)
+        return reply(mut ctx, "[holo] Switched '${updated.name}' to page ${target + 1u64}/${count}.")
+    }
+    if action == "set" {
+        let (idx_str, _) = take_token(action_args)
+        let .Some(idx_1based) = parse_u64_opt(idx_str) else {
+            return reply(mut ctx, "[holo] Usage: /holo page <name> set <idx>")
+        }
+        if idx_1based == 0u64 || idx_1based > h.pages.len() {
+            return reply(mut ctx, "[holo] Page #$idx_1based is out of range (1..=${h.pages.len()}).")
+        }
+        let .Some(updated) = holo_set_active_page(h, idx_1based - 1u64) else {
+            return reply(mut ctx, "[holo] Failed to switch page.")
+        }
+        save_hologram(mut ctx, updated)
+        sync_hologram_entities(mut ctx, updated)
+        return reply(mut ctx, "[holo] Switched '${updated.name}' to page $idx_1based/${updated.pages.len()}.")
+    }
+    reply(mut ctx, "[holo] Usage: /holo page <name> <add|remove|next|prev|set> [idx]")
+}
+
+priv fn cmd_reload(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let loaded = load_and_spawn_from_persisted(mut ctx)
+    let reloads = (ctx.counters.lookup(KEY_RELOADS) ?? 0i64) + 1i64
+    ctx.counters.insert(xb_api.own_str(KEY_RELOADS), reloads)
+    ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+    reply(mut ctx, "[holo] Reloaded $loaded hologram(s) (reloads=$reloads).")
+}
+
+priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let trimmed = trim_start_ws(ctx.text_arg)
+    let body = if trimmed.starts_with("/") {
+        xb_api.own_str(trimmed[1u64..trimmed.len()])
+    } else {
+        trimmed
+    }
+    let (raw_cmd, args) = take_token(body)
+    let cmd = to_ascii_lower(raw_cmd)
+    if cmd != "holo" && cmd != "hd" && cmd != "hologram" {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let (raw_sub, sub_args) = take_token(args)
+    let sub = to_ascii_lower(raw_sub)
+    if sub.is_empty() || sub == "help" {
+        return reply(mut ctx, format_help())
+    }
+    if sub == "create" {
+        return cmd_create(mut ctx, sub_args)
+    }
+    if sub == "delete" || sub == "remove" {
+        return cmd_delete(mut ctx, sub_args)
+    }
+    if sub == "list" {
+        return reply(mut ctx, format_holo_list(ctx))
+    }
+    if sub == "info" {
+        return cmd_info(mut ctx, sub_args)
+    }
+    if sub == "move" {
+        return cmd_move(mut ctx, sub_args, false)
+    }
+    if sub == "movehere" {
+        return cmd_move(mut ctx, sub_args, true)
+    }
+    if sub == "tp" || sub == "teleport" {
+        return cmd_teleport(mut ctx, sub_args)
+    }
+    if sub == "line" {
+        return cmd_line(mut ctx, sub_args)
+    }
+    if sub == "addline" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        let (name, text) = take_token(sub_args)
+        return apply_line_add(mut ctx, name, text)
+    }
+    if sub == "setline" || sub == "edit" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        let (name, r1) = take_token(sub_args)
+        let (idx_str, text) = take_token(r1)
+        return apply_line_set(mut ctx, name, idx_str, text)
+    }
+    if sub == "insertline" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        let (name, r1) = take_token(sub_args)
+        let (idx_str, text) = take_token(r1)
+        return apply_line_insert(mut ctx, name, idx_str, text)
+    }
+    if sub == "removeline" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        let (name, r1) = take_token(sub_args)
+        let (idx_str, _) = take_token(r1)
+        return apply_line_remove(mut ctx, name, idx_str)
+    }
+    if sub == "billboard" {
+        return cmd_billboard(mut ctx, sub_args)
+    }
+    if sub == "scale" {
+        return cmd_scale(mut ctx, sub_args)
+    }
+    if sub == "background" {
+        return cmd_background(mut ctx, sub_args)
+    }
+    if sub == "shadow" {
+        return cmd_bool_flag(mut ctx, sub_args, true)
+    }
+    if sub == "seethrough" {
+        return cmd_bool_flag(mut ctx, sub_args, false)
+    }
+    if sub == "spacing" {
+        return cmd_spacing(mut ctx, sub_args)
+    }
+    if sub == "viewrange" {
+        return cmd_viewrange(mut ctx, sub_args)
+    }
+    if sub == "page" {
+        return cmd_page(mut ctx, sub_args)
+    }
+    if sub == "reload" {
+        return cmd_reload(mut ctx)
+    }
+    reply(mut ctx, format_help())
+}
+
+priv fn handle_tick(mut ctx: xb_api.HotPluginContext) -> i32 {
+    // Zero-alloc idle fast path: skip unless online, on 20-tick boundary, and dynamic holograms exist.
+    if ctx.players_online == 0u64 || (ctx.tick % 20u64) != 0u64 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if (ctx.counters.lookup(KEY_DYNAMIC_COUNT) ?? 0i64) <= 0i64 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    refresh_dynamic_holograms(mut ctx)
+    xb_api.HOT_RET_ALLOW
+}
+
+/// Pure, deterministic event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1
+
+    if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+        return handle_tick(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        let _ = load_and_spawn_from_persisted(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        despawn_all_entities(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

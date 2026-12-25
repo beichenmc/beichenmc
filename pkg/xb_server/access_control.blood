@@ -1,0 +1,1865 @@
+/// Vanilla JSON access-control stores: `ops.json`, `whitelist.json`,
+/// `banned-players.json`, `banned-ips.json` in the server working directory.
+/// Loaded on opening the world or, for an embedded server, on first use.
+/// Untouched entries are written back verbatim. An unreadable file is never overwritten.
+namespace xb_server
+
+pub const AC_OPS_FILE: str = "ops.json"
+pub const AC_WHITELIST_FILE: str = "whitelist.json"
+pub const AC_BANNED_PLAYERS_FILE: str = "banned-players.json"
+pub const AC_BANNED_IPS_FILE: str = "banned-ips.json"
+pub const AC_FOREVER: str = "forever"
+pub const AC_DEFAULT_BAN_REASON: str = "Banned by an operator."
+
+/// One `ops.json` entry. `raw` is its original JSON text while untouched.
+pub struct AcOpEntry {
+    pub raw: str,
+    pub uuid: str,
+    pub name: str,
+    pub level: u8,
+    pub bypasses_player_limit: bool,
+}
+
+/// One `banned-players.json` or `banned-ips.json` entry.
+pub struct AcBanEntry {
+    pub raw: str,
+    pub uuid: str,
+    pub name: str,
+    pub ip: str,
+    pub created: str,
+    pub source: str,
+    pub expires: str,
+    pub reason: str,
+}
+
+/// One `whitelist.json` entry.
+pub struct AcWhiteEntry {
+    pub raw: str,
+    pub uuid: str,
+    pub name: str,
+}
+
+/// Access-control state mirrored from (and written back to) the JSON files.
+pub struct AccessState {
+    pub loaded: bool,
+    pub ops: Vec<AcOpEntry>,
+    pub ops_protected: bool,
+    pub whitelist: Vec<AcWhiteEntry>,
+    pub whitelist_protected: bool,
+    pub banned_players: Vec<AcBanEntry>,
+    pub bans_protected: bool,
+    pub banned_ips: Vec<AcBanEntry>,
+    pub ip_bans_protected: bool,
+    pub whitelist_enabled: bool,
+    pub enforce_whitelist: bool,
+    /// server.properties `broadcast-rcon-to-ops` (vanilla default true).
+    pub broadcast_rcon_to_ops: bool,
+    /// server.properties `broadcast-console-to-ops` (vanilla default true).
+    pub broadcast_console_to_ops: bool,
+    /// True while a command from the RCON source is executing.
+    pub in_rcon: bool,
+}
+
+pub fn AccessState.new() -> AccessState {
+    AccessState {
+        loaded: false,
+        ops: [],
+        ops_protected: false,
+        whitelist: [],
+        whitelist_protected: false,
+        banned_players: [],
+        bans_protected: false,
+        banned_ips: [],
+        ip_bans_protected: false,
+        whitelist_enabled: false,
+        enforce_whitelist: false,
+        broadcast_rcon_to_ops: true,
+        broadcast_console_to_ops: true,
+        in_rcon: false,
+    }
+}
+
+priv fn ac_dir(srv: ServerState) -> str {
+    let d = srv.config.work_dir
+    if d.is_empty() { "." } else { d.clone() }
+}
+
+priv fn ac_path(srv: ServerState, file: str) -> str {
+    let d = ac_dir(srv)
+    if d == "." { file.clone() } else { std.path.join(d, file) }
+}
+
+/// Unreadable files are logged and never overwritten.
+pub fn ac_now_secs(srv: ServerState) -> i64 {
+    srv.unix_millis / 1000i64
+}
+
+priv fn ac_pad(n: i64, width: u64) -> str {
+    let s = "${n}"
+    let b = std.text.Builder.with_capacity(width)
+    if s.len() < width {
+        for _ in 0..(width - s.len()) {
+            b.push_str("0")
+        }
+    }
+    b.push_str(s)
+    b.finish()
+}
+
+priv fn ac_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if (a % b) != 0i64 && ((a < 0i64) != (b < 0i64)) { q - 1i64 } else { q }
+}
+
+/// `yyyy-MM-dd HH:mm:ss +0000` (`BanListEntry.DATE_FORMAT`, UTC).
+pub fn ac_format_stamp(secs: i64) -> str {
+    let days = ac_floor_div(secs, 86400i64)
+    let rem = secs - days * 86400i64
+    let z = days + 719468i64
+    let era = ac_floor_div(z, 146097i64)
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0 = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let y = if m <= 2i64 { y0 + 1i64 } else { y0 }
+    let hh = rem / 3600i64
+    let mi = (rem % 3600i64) / 60i64
+    let ss = rem % 60i64
+    "${ac_pad(y, 4u64)}-${ac_pad(m, 2u64)}-${ac_pad(d, 2u64)} ${ac_pad(hh, 2u64)}:${ac_pad(mi, 2u64)}:${ac_pad(ss, 2u64)} +0000"
+}
+
+priv fn ac_digits(s: str, from: u64, to: u64) -> i64 {
+    if to > s.len() || from >= to {
+        return -1i64
+    }
+    let v: i64 = 0i64
+    for i in from..to {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 {
+            return -1i64
+        }
+        v = v * 10i64 + (c - 48u8).to_i64()
+    }
+    v
+}
+
+priv fn ac_is_leap_year(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || y % 400i64 == 0i64
+}
+
+priv fn ac_days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2i64 {
+        if ac_is_leap_year(y) { 29i64 } else { 28i64 }
+    } else if m == 4i64 || m == 6i64 || m == 9i64 || m == 11i64 {
+        30i64
+    } else {
+        31i64
+    }
+}
+
+/// Parses a `yyyy-MM-dd HH:mm:ss [+HHMM|+HH:MM|Z]` stamp back to Unix seconds.
+/// `None` for `forever` and anything that does not parse (never expires).
+pub fn ac_parse_stamp(text: str) -> Option<i64> {
+    let s = text.trim()
+    if s.len() < 19u64 {
+        return .None
+    }
+    if s.byte(4u64) != 45u8 || s.byte(7u64) != 45u8 || s.byte(10u64) != 32u8 {
+        return .None
+    }
+    if s.byte(13u64) != 58u8 || s.byte(16u64) != 58u8 {
+        return .None
+    }
+    let y = ac_digits(s, 0u64, 4u64)
+    let m = ac_digits(s, 5u64, 7u64)
+    let day = ac_digits(s, 8u64, 10u64)
+    let hh = ac_digits(s, 11u64, 13u64)
+    let mm = ac_digits(s, 14u64, 16u64)
+    let ss = ac_digits(s, 17u64, 19u64)
+    if y < 0i64 || m < 1i64 || m > 12i64 || day < 1i64 || day > ac_days_in_month(y, m) {
+        return .None
+    }
+    if hh < 0i64 || hh > 23i64 || mm < 0i64 || mm > 59i64 || ss < 0i64 || ss > 59i64 {
+        return .None
+    }
+    let rest = s[19u64..s.len()].trim()
+    let offset_secs: i64 = 0i64
+    if !rest.is_empty() && rest != "Z" && rest != "z" {
+        let first = rest.byte(0u64)
+        if first != 43u8 && first != 45u8 {
+            return .None
+        }
+        let sign: i64 = if first == 45u8 { -1i64 } else { 1i64 }
+        let oh: i64 = -1i64
+        let om: i64 = -1i64
+        if rest.len() == 5u64 {
+            oh = ac_digits(rest, 1u64, 3u64)
+            om = ac_digits(rest, 3u64, 5u64)
+        } else if rest.len() == 6u64 && rest.byte(3u64) == 58u8 {
+            oh = ac_digits(rest, 1u64, 3u64)
+            om = ac_digits(rest, 4u64, 6u64)
+        } else {
+            return .None
+        }
+        if oh < 0i64 || oh > 23i64 || om < 0i64 || om > 59i64 {
+            return .None
+        }
+        offset_secs = sign * (oh * 3600i64 + om * 60i64)
+    }
+    let y2 = if m <= 2i64 { y - 1i64 } else { y }
+    let era = ac_floor_div(y2, 400i64)
+    let yoe = y2 - era * 400i64
+    let doy = (153i64 * (if m > 2i64 { m - 3i64 } else { m + 9i64 }) + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days = era * 146097i64 + doe - 719468i64
+    .Some(days * 86400i64 + hh * 3600i64 + mm * 60i64 + ss - offset_secs)
+}
+
+priv fn ac_ban_expired(expires: str, now: i64) -> bool {
+    if expires.is_empty() || expires == AC_FOREVER {
+        return false
+    }
+    if ac_parse_stamp(expires) is .Some(t) {
+        t < now
+    } else {
+        false
+    }
+}
+
+priv fn ac_lower(raw: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = raw.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    b.into_str_lossy()
+}
+
+pub fn ac_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+/// Canonical identity key: lowercase hex without dashes.
+pub fn ac_uuid_norm(raw: str) -> str {
+    let low = ac_lower(raw)
+    let b = std.bytes.Bytes.with_capacity(low.len())
+    for i in 0..low.len() {
+        let c = low.byte(i)
+        if c != 45u8 && c != 32u8 {
+            b.push_byte(c)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Canonical address spelling: lowercased, brackets removed, IPv4-mapped `::ffff:` prefix removed.
+pub fn ac_ip_key(text: str) -> str {
+    let s = ac_lower(text.trim())
+    if s.len() >= 2u64 && s.byte(0u64) == 91u8 {
+        let close = ac_find_byte(s, 93u8)
+        if close > 1i64 {
+            s = s[1u64..close.to_u64()].clone()
+        } else {
+            return ""
+        }
+    }
+    if s.len() > 7u64 && s[0u64..7u64] == "::ffff:" {
+        s[7u64..s.len()].clone()
+    } else {
+        s
+    }
+}
+
+priv fn ac_hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn ac_escape(value: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let n = value.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = value.byte(i)
+        if c == 34u8 {
+            b.push_str("\\\"")
+        } else if c == 92u8 {
+            b.push_str("\\\\")
+        } else if c == 8u8 {
+            b.push_str("\\b")
+        } else if c == 12u8 {
+            b.push_str("\\f")
+        } else if c == 10u8 {
+            b.push_str("\\n")
+        } else if c == 13u8 {
+            b.push_str("\\r")
+        } else if c == 9u8 {
+            b.push_str("\\t")
+        } else if c < 32u8 {
+            b.push_str("\\u00")
+            b.push_byte(ac_hex_digit(c / 16u8))
+            b.push_byte(ac_hex_digit(c % 16u8))
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    b.into_str_lossy()
+}
+
+/// Extracts the raw `{...}` element texts of a top-level JSON array.
+priv fn ac_split_array_objects(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n && ac_ws(text.byte(i)) {
+        i += 1u64
+    }
+    if i >= n || text.byte(i) != 91u8 {
+        return .None
+    }
+    i += 1u64
+    loop {
+        while i < n && ac_ws(text.byte(i)) {
+            i += 1u64
+        }
+        if i >= n {
+            return .None
+        }
+        if text.byte(i) == 93u8 {
+            return .Some(move out)
+        }
+        let start = i
+        if text.byte(i) == 123u8 {
+            let depth: u64 = 0u64
+            let in_str = false
+            let esc = false
+            while i < n {
+                let c = text.byte(i)
+                if in_str {
+                    if esc {
+                        esc = false
+                    } else if c == 92u8 {
+                        esc = true
+                    } else if c == 34u8 {
+                        in_str = false
+                    }
+                } else if c == 34u8 {
+                    in_str = true
+                } else if c == 123u8 {
+                    depth += 1u64
+                } else if c == 125u8 {
+                    depth -= 1u64
+                    if depth == 0u64 {
+                        i += 1u64
+                        break
+                    }
+                }
+                i += 1u64
+            }
+            if depth != 0u64 {
+                return .None
+            }
+        } else {
+            // The access-list schema permits objects only.
+            return .None
+        }
+        out.push(text[start..i].clone())
+        while i < n && ac_ws(text.byte(i)) {
+            i += 1u64
+        }
+        if i >= n {
+            return .None
+        }
+        let sep = text.byte(i)
+        if sep == 44u8 {
+            i += 1u64
+        } else if sep == 93u8 {
+            return .Some(move out)
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn ac_ws(c: u8) -> bool {
+    c == 32u8 || c == 10u8 || c == 13u8 || c == 9u8
+}
+
+/// Raw JSON text of one object plus its parsed value.
+priv struct AcRawObj {
+    raw: str,
+    val: std.json.Value,
+}
+
+/// Reads a JSON array of objects. `.None` (logged) for an unreadable or malformed file.
+priv fn ac_read_objects(path: str, mut srv: ServerState) -> Option<Vec<AcRawObj>> needs { std.sys.Fs } {
+    let exists_opt: Option<bool> = try {
+        .Some(std.sys.Fs.exists(path)?)
+    } catch {
+        err => {
+            let _ = err
+            srv.log_line("access list: cannot stat $path")
+            .None
+        }
+    }
+    let .Some(exists) = exists_opt else { return .None }
+    if !exists {
+        let empty: Vec<AcRawObj> = []
+        return .Some(move empty)
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8(std.sys.Fs.read(path)?)?)
+    } catch {
+        err => {
+            let _ = err
+            srv.log_line("access list: cannot read $path")
+            .None
+        }
+    }
+    let .Some(text) = text_opt else { return .None }
+    let root_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        err => {
+            let _ = err
+            srv.log_line("access list: cannot parse $path; treated as empty")
+            .None
+        }
+    }
+    let .Some(root) = root_opt else { return .None }
+    let items = match move root {
+        .List { items } => move items,
+        _ => {
+            srv.log_line("access list: $path is not a JSON array; treated as empty")
+            return .None
+        },
+    }
+    // The parser already validated every value. Split only to preserve the
+    // original bytes of unmodified objects, including third-party metadata.
+    let .Some(raws) = ac_split_array_objects(text) else {
+        srv.log_line("access list: $path has malformed entries; treated as empty")
+        return .None
+    }
+    let out: Vec<AcRawObj> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let raw = std.mem.replace(mut raws[i], "")
+        let val = std.mem.replace(mut items[i], .Null)
+        out.push(AcRawObj { raw: move raw, val: move val })
+    }
+    .Some(move out)
+}
+
+priv fn ac_field_str(v: view std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(fv) {
+        if fv.as_str() is .Some(s) {
+            return s.clone()
+        }
+    }
+    ""
+}
+
+priv fn ac_has(v: view std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+priv fn ac_field_level(v: view std.json.Value) -> u8 {
+    if v.get_view("level") is .Some(fv) {
+        match fv.as_i64() {
+            .Some(n) => {
+                if n <= 0i64 {
+                    0u8
+                } else if n == 1i64 {
+                    1u8
+                } else if n == 2i64 {
+                    2u8
+                } else if n == 3i64 {
+                    3u8
+                } else {
+                    4u8
+                }
+            },
+            .None => 0u8,
+        }
+    } else {
+        0u8
+    }
+}
+
+priv fn ac_field_bool(v: view std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(fv) {
+        match fv {
+            .Bool(b) => return b,
+            _ => return false,
+        }
+    }
+    false
+}
+
+priv fn ac_write_array_ok(
+    dir: str,
+    path: str,
+    entries: Vec<str>,
+    protected: bool,
+    mut srv: ServerState,
+) -> bool needs { std.sys.Fs } {
+    if protected {
+        srv.log_line("access list: $path was unreadable; not overwriting it")
+        return false
+    }
+    let b = std.text.Builder.with_capacity(64u64)
+    b.push_str("[")
+    for i in 0..entries.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        b.push_str("\n  ")
+        b.push_str(entries[i])
+    }
+    b.push_str("\n]\n")
+    let text = b.finish()
+    try {
+        if dir != "." {
+            xb_anvil.ensure_dir_all(dir)?
+        }
+        let data = std.bytes.of_str(text)
+        xb_anvil.atomic_write_file(path, move data)?
+        true
+    } catch {
+        err => {
+            srv.log_line("access list: cannot write $path: ${std.text.show(err)}")
+            false
+        },
+    }
+}
+
+priv fn ac_op_json(e: AcOpEntry) -> str {
+    let b = std.text.Builder.with_capacity(96u64)
+    b.push_str("{\"uuid\":\"")
+    b.push_str(ac_escape(e.uuid))
+    b.push_str("\",\"name\":\"")
+    b.push_str(ac_escape(e.name))
+    b.push_str("\",\"level\":${e.level},\"bypassesPlayerLimit\":")
+    b.push_str(if e.bypasses_player_limit { "true" } else { "false" })
+    b.push_str("}")
+    b.finish()
+}
+
+priv fn ac_white_json(e: AcWhiteEntry) -> str {
+    let b = std.text.Builder.with_capacity(64u64)
+    b.push_str("{\"uuid\":\"")
+    b.push_str(ac_escape(e.uuid))
+    b.push_str("\",\"name\":\"")
+    b.push_str(ac_escape(e.name))
+    b.push_str("\"}")
+    b.finish()
+}
+
+priv fn ac_player_ban_json(e: AcBanEntry) -> str {
+    let b = std.text.Builder.with_capacity(128u64)
+    b.push_str("{\"uuid\":\"")
+    b.push_str(ac_escape(e.uuid))
+    b.push_str("\",\"name\":\"")
+    b.push_str(ac_escape(e.name))
+    b.push_str("\",\"created\":\"")
+    b.push_str(ac_escape(e.created))
+    b.push_str("\",\"source\":\"")
+    b.push_str(ac_escape(e.source))
+    b.push_str("\",\"expires\":\"")
+    b.push_str(ac_escape(e.expires))
+    b.push_str("\",\"reason\":\"")
+    b.push_str(ac_escape(e.reason))
+    b.push_str("\"}")
+    b.finish()
+}
+
+priv fn ac_ip_ban_json(e: AcBanEntry) -> str {
+    let b = std.text.Builder.with_capacity(128u64)
+    b.push_str("{\"ip\":\"")
+    b.push_str(ac_escape(e.ip))
+    b.push_str("\",\"created\":\"")
+    b.push_str(ac_escape(e.created))
+    b.push_str("\",\"source\":\"")
+    b.push_str(ac_escape(e.source))
+    b.push_str("\",\"expires\":\"")
+    b.push_str(ac_escape(e.expires))
+    b.push_str("\",\"reason\":\"")
+    b.push_str(ac_escape(e.reason))
+    b.push_str("\"}")
+    b.finish()
+}
+
+priv fn ac_serialize_ops(list: [AcOpEntry]) -> Vec<str> {
+    let entries: Vec<str> = []
+    for i in 0..list.len() {
+        let e = list[i]
+        if e.raw.is_empty() {
+            entries.push(ac_op_json(e))
+        } else {
+            entries.push(e.raw.clone())
+        }
+    }
+    entries
+}
+
+priv fn ac_serialize_whitelist(list: [AcWhiteEntry]) -> Vec<str> {
+    let entries: Vec<str> = []
+    for i in 0..list.len() {
+        let e = list[i]
+        if e.raw.is_empty() {
+            entries.push(ac_white_json(e))
+        } else {
+            entries.push(e.raw.clone())
+        }
+    }
+    entries
+}
+
+priv fn ac_serialize_banned_players(list: [AcBanEntry]) -> Vec<str> {
+    let entries: Vec<str> = []
+    for i in 0..list.len() {
+        let e = list[i]
+        if e.raw.is_empty() {
+            entries.push(ac_player_ban_json(e))
+        } else {
+            entries.push(e.raw.clone())
+        }
+    }
+    entries
+}
+
+priv fn ac_serialize_banned_ips(list: [AcBanEntry]) -> Vec<str> {
+    let entries: Vec<str> = []
+    for i in 0..list.len() {
+        let e = list[i]
+        if e.raw.is_empty() {
+            entries.push(ac_ip_ban_json(e))
+        } else {
+            entries.push(e.raw.clone())
+        }
+    }
+    entries
+}
+
+/// Rebuilds the legacy `srv.ops` mirror strictly from active (`level > 0`) entries.
+priv fn ac_sync_ops_mirror(mut srv: ServerState) {
+    srv.ops.clear()
+    for i in 0..srv.access.ops.len() {
+        let e = srv.access.ops[i]
+        if e.level == 0u8 {
+            continue
+        }
+        if !e.name.is_empty() {
+            let _ = srv.ops.insert(e.name.clone())
+        }
+        let ul = ac_lower(e.uuid.trim())
+        if !ul.is_empty() {
+            let _ = srv.ops.insert(ul)
+        }
+    }
+}
+
+pub fn access_save_ops(mut srv: ServerState) needs { std.sys.Fs } {
+    srv.access.loaded = true
+    let entries = ac_serialize_ops(srv.access.ops.view_of())
+    let dir = ac_dir(srv)
+    let path = ac_path(srv, AC_OPS_FILE)
+    let prot = srv.access.ops_protected
+    let _ = ac_write_array_ok(dir, path, entries, prot, mut srv)
+}
+
+pub fn access_save_whitelist(mut srv: ServerState) needs { std.sys.Fs } {
+    srv.access.loaded = true
+    let entries = ac_serialize_whitelist(srv.access.whitelist.view_of())
+    let dir = ac_dir(srv)
+    let path = ac_path(srv, AC_WHITELIST_FILE)
+    let prot = srv.access.whitelist_protected
+    let _ = ac_write_array_ok(dir, path, entries, prot, mut srv)
+}
+
+pub fn access_save_banned_players(mut srv: ServerState) needs { std.sys.Fs } {
+    srv.access.loaded = true
+    let entries = ac_serialize_banned_players(srv.access.banned_players.view_of())
+    let dir = ac_dir(srv)
+    let path = ac_path(srv, AC_BANNED_PLAYERS_FILE)
+    let prot = srv.access.bans_protected
+    let _ = ac_write_array_ok(dir, path, entries, prot, mut srv)
+}
+
+pub fn access_save_banned_ips(mut srv: ServerState) needs { std.sys.Fs } {
+    srv.access.loaded = true
+    let entries = ac_serialize_banned_ips(srv.access.banned_ips.view_of())
+    let dir = ac_dir(srv)
+    let path = ac_path(srv, AC_BANNED_IPS_FILE)
+    let prot = srv.access.ip_bans_protected
+    let _ = ac_write_array_ok(dir, path, entries, prot, mut srv)
+}
+
+priv fn ac_prop_path(srv: ServerState) -> str {
+    ac_path(srv, "server.properties")
+}
+
+priv fn ac_find_byte(s: str, byte: u8) -> i64 {
+    for i in 0..s.len() {
+        if s.byte(i) == byte {
+            return i.to_i64()
+        }
+    }
+    -1i64
+}
+
+priv fn ac_prop_rewrite(
+    dir: str,
+    path: str,
+    key: str,
+    value: str,
+    mut srv: ServerState,
+) -> bool needs { std.sys.Fs } {
+    let exists_opt: Option<bool> = try {
+        .Some(std.sys.Fs.exists(path)?)
+    } catch {
+        err => {
+            let _ = err
+            srv.log_line("server.properties: cannot stat $path")
+            .None
+        }
+    }
+    let .Some(exists) = exists_opt else { return false }
+    let text_opt: Option<str> = if exists {
+        try {
+            let bytes = std.sys.Fs.read_regular_bounded(path, xb_config.MAX_CONFIG_FILE_BYTES)?
+            .Some(std.text.from_utf8_slice(bytes.view_of())?)
+        } catch {
+            err => {
+                let _ = err
+                srv.log_line("server.properties: cannot read $path")
+                .None
+            }
+        }
+    } else {
+        .Some("#Minecraft server properties\n")
+    }
+    let .Some(text) = text_opt else { return false }
+    let out = match xb_config.props_rewrite(text, key, value) {
+        .Ok(rewritten) => rewritten,
+        .Err(err) => {
+            srv.log_line("server.properties: cannot parse $path: $err")
+            return false
+        },
+    }
+    try {
+        if dir != "." {
+            xb_anvil.ensure_dir_all(dir)?
+        }
+        let data = std.bytes.of_str(out)
+        xb_anvil.atomic_write_file(path, move data)?
+        true
+    } catch {
+        err => {
+            srv.log_line("server.properties: cannot write $path: ${std.text.show(err)}")
+            false
+        },
+    }
+}
+
+priv fn ac_load_properties(mut srv: ServerState) needs { std.sys.Fs } {
+    let prop_path = ac_prop_path(srv)
+    let prop_exists_opt: Option<bool> = try {
+        .Some(std.sys.Fs.exists(prop_path)?)
+    } catch {
+        err => {
+            let _ = err
+            srv.log_line("server.properties: cannot stat ${prop_path}")
+            .None
+        }
+    }
+    let prop_exists = prop_exists_opt ?? false
+    if prop_exists {
+        let prop_text: Option<str> = try {
+            let bytes = std.sys.Fs.read_regular_bounded(prop_path, xb_config.MAX_CONFIG_FILE_BYTES)?
+            .Some(std.text.from_utf8_slice(bytes.view_of())?)
+        } catch {
+            err => {
+                let _ = err
+                srv.log_line("server.properties: cannot read ${prop_path}")
+                .None
+            }
+        }
+        if prop_text is .Some(pt) {
+            match xb_config.parse_properties(pt) {
+                .Ok(doc) => {
+                    if xb_config.props_lookup(doc, "white-list") is .Some(wl) {
+                        srv.access.whitelist_enabled = ac_parse_bool(wl)
+                    }
+                    if xb_config.props_lookup(doc, "enforce-whitelist") is .Some(ew) {
+                        srv.access.enforce_whitelist = ac_parse_bool(ew)
+                    }
+                    if xb_config.props_lookup(doc, "broadcast-rcon-to-ops") is .Some(br) {
+                        srv.access.broadcast_rcon_to_ops = ac_parse_bool(br)
+                    }
+                    if xb_config.props_lookup(doc, "broadcast-console-to-ops") is .Some(bc) {
+                        srv.access.broadcast_console_to_ops = ac_parse_bool(bc)
+                    }
+                },
+                .Err(err) => {
+                    srv.log_line("server.properties: cannot parse ${prop_path}: $err")
+                },
+            }
+        }
+    }
+    // TOML `white_list` override takes precedence over `server.properties`.
+    if srv.config.white_list is .Some(wl_override) {
+        srv.access.whitelist_enabled = wl_override
+    }
+    if srv.config.enforce_whitelist is .Some(enforce) {
+        srv.access.enforce_whitelist = enforce
+    }
+}
+
+priv fn ac_parse_bool(v: str) -> bool {
+    ac_eq_ignore_case(v.trim(), "true")
+}
+
+/// Loads the four files (and the whitelist flags from `server.properties`, when
+/// that file exists) once per server lifetime.
+pub fn access_ensure_loaded(mut srv: ServerState) needs { std.sys.Fs } {
+    if srv.access.loaded {
+        return
+    }
+    srv.access.loaded = true
+
+    // ops.json
+    let ops_path = ac_path(srv, AC_OPS_FILE)
+    let ops_objs = ac_read_objects(ops_path, mut srv)
+    match ops_objs {
+        .Some(objs) => {
+            for i in 0..objs.len() {
+                let obj = objs[i]
+                let ov = obj.val
+                let u = ac_field_str(ov, "uuid")
+                let nm = ac_field_str(ov, "name")
+                let lvl = ac_field_level(ov)
+                let bypass = ac_field_bool(ov, "bypassesPlayerLimit")
+                srv.access.ops.push(AcOpEntry {
+                    raw: obj.raw.clone(),
+                    uuid: u,
+                    name: nm,
+                    level: lvl,
+                    bypasses_player_limit: bypass,
+                })
+            }
+        },
+        .None => {
+            srv.access.ops_protected = true
+        },
+    }
+
+    // whitelist.json
+    let wl_path = ac_path(srv, AC_WHITELIST_FILE)
+    let wl_objs = ac_read_objects(wl_path, mut srv)
+    match wl_objs {
+        .Some(objs) => {
+            for i in 0..objs.len() {
+                let obj = objs[i]
+                let ov = obj.val
+                let u = ac_field_str(ov, "uuid")
+                let nm = ac_field_str(ov, "name")
+                srv.access.whitelist.push(AcWhiteEntry { raw: obj.raw.clone(), uuid: u, name: nm })
+            }
+        },
+        .None => {
+            srv.access.whitelist_protected = true
+        },
+    }
+
+    // banned-players.json
+    let bp_path = ac_path(srv, AC_BANNED_PLAYERS_FILE)
+    let bp_objs = ac_read_objects(bp_path, mut srv)
+    match bp_objs {
+        .Some(objs) => {
+            for i in 0..objs.len() {
+                let obj = objs[i]
+                let ov = obj.val
+                srv.access.banned_players.push(AcBanEntry {
+                    raw: obj.raw.clone(),
+                    uuid: ac_field_str(ov, "uuid"),
+                    name: ac_field_str(ov, "name"),
+                    ip: "",
+                    created: ac_field_str(ov, "created"),
+                    source: ac_field_str(ov, "source"),
+                    expires: ac_field_str(ov, "expires"),
+                    reason: ac_field_str(ov, "reason"),
+                })
+            }
+        },
+        .None => {
+            srv.access.bans_protected = true
+        },
+    }
+
+    // banned-ips.json
+    let bi_path = ac_path(srv, AC_BANNED_IPS_FILE)
+    let bi_objs = ac_read_objects(bi_path, mut srv)
+    match bi_objs {
+        .Some(objs) => {
+            for i in 0..objs.len() {
+                let obj = objs[i]
+                let ov = obj.val
+                srv.access.banned_ips.push(AcBanEntry {
+                    raw: obj.raw.clone(),
+                    uuid: "",
+                    name: "",
+                    ip: ac_field_str(ov, "ip"),
+                    created: ac_field_str(ov, "created"),
+                    source: ac_field_str(ov, "source"),
+                    expires: ac_field_str(ov, "expires"),
+                    reason: ac_field_str(ov, "reason"),
+                })
+            }
+        },
+        .None => {
+            srv.access.ip_bans_protected = true
+        },
+    }
+
+    // Mirror active ops into `srv.ops` (plugin bridge / hot-restart snapshots still read it).
+    ac_sync_ops_mirror(mut srv)
+
+    // `white-list` / `enforce-whitelist` / broadcast flags from `server.properties`,
+    // then apply TOML `srv.config.white_list` override when set.
+    ac_load_properties(mut srv)
+
+    ac_prune_expired(mut srv)
+}
+
+/// Drops expired bans from disk and memory (committing in memory only on write success).
+pub fn ac_prune_expired(mut srv: ServerState) needs { std.sys.Fs } {
+    let now = ac_now_secs(srv)
+    let dir = ac_dir(srv)
+    if !srv.access.bans_protected {
+        let p_kept: Vec<AcBanEntry> = []
+        for i in 0..srv.access.banned_players.len() {
+            let e = srv.access.banned_players[i]
+            if !ac_ban_expired(e.expires, now) {
+                p_kept.push(e.clone())
+            }
+        }
+        if p_kept.len() != srv.access.banned_players.len() {
+            let entries = ac_serialize_banned_players(p_kept.view_of())
+            let path = ac_path(srv, AC_BANNED_PLAYERS_FILE)
+            if ac_write_array_ok(dir, path, entries, false, mut srv) {
+                srv.access.banned_players = move p_kept
+            }
+        }
+    }
+    if !srv.access.ip_bans_protected {
+        let i_kept: Vec<AcBanEntry> = []
+        for i in 0..srv.access.banned_ips.len() {
+            let e = srv.access.banned_ips[i]
+            if !ac_ban_expired(e.expires, now) {
+                i_kept.push(e.clone())
+            }
+        }
+        if i_kept.len() != srv.access.banned_ips.len() {
+            let entries = ac_serialize_banned_ips(i_kept.view_of())
+            let path = ac_path(srv, AC_BANNED_IPS_FILE)
+            if ac_write_array_ok(dir, path, entries, false, mut srv) {
+                srv.access.banned_ips = move i_kept
+            }
+        }
+    }
+}
+
+/// Extracts the host IP literal from `ip:port`, `[ipv6]:port`, `[ipv6]`, or bare IPv4/IPv6.
+pub fn ac_peer_ip(peer: str) -> str {
+    let s = peer.trim()
+    let n = s.len()
+    if n == 0u64 {
+        return ""
+    }
+    if s.byte(0u64) == 91u8 {
+        let close = ac_find_byte(s, 93u8)
+        if close > 1i64 {
+            return s[1u64..close.to_u64()].clone()
+        }
+        return ""
+    }
+    let colons: u64 = 0u64
+    let last_colon: i64 = -1i64
+    for i in 0..n {
+        if s.byte(i) == 58u8 {
+            colons += 1u64
+            last_colon = i.to_i64()
+        }
+    }
+    if colons == 1u64 && last_colon > 0i64 {
+        s[0u64..last_colon.to_u64()].clone()
+    } else if colons == 1u64 && last_colon == 0i64 {
+        ""
+    } else {
+        s
+    }
+}
+
+priv fn ac_is_op_identity(srv: ServerState, uuid_key: str, name: str) -> bool {
+    ac_op_level_for(srv, uuid_key, name) > 0u8
+}
+
+/// The player's operator level from `ops.json` (identity is the UUID; a
+/// UUID-less legacy entry matches by name). Falls back to the session level and
+/// legacy `srv.ops` only before `access_ensure_loaded` has run.
+pub fn ac_op_level(srv: ServerState, s: Session) -> u8 {
+    let key = ac_uuid_norm(s.uuid.to_dashed_str())
+    let best = ac_op_level_for(srv, key, s.name)
+    if best > 0u8 {
+        return best
+    }
+    if srv.access.loaded {
+        return 0u8
+    }
+    if s.op_level > 0u8 {
+        return s.op_level
+    }
+    if srv.ops.contains(s.name) || srv.ops.contains(s.uuid.to_dashed_str()) {
+        4u8
+    } else {
+        0u8
+    }
+}
+
+pub fn ac_op_level_for(srv: ServerState, uuid_key: str, name: str) -> u8 {
+    let best: u8 = 0u8
+    for i in 0..srv.access.ops.len() {
+        let e = srv.access.ops[i]
+        let ek = ac_uuid_norm(e.uuid)
+        let hit = false
+        if !ek.is_empty() {
+            hit = !uuid_key.is_empty() && ek == uuid_key
+        } else if !e.name.is_empty() {
+            hit = !name.is_empty() && ac_eq_ignore_case(e.name, name)
+        }
+        if hit && e.level > best {
+            best = e.level
+        }
+    }
+    best
+}
+
+pub fn ac_whitelisted(srv: ServerState, uuid_key: str, name: str) -> bool {
+    for i in 0..srv.access.whitelist.len() {
+        let w = srv.access.whitelist[i]
+        let wk = ac_uuid_norm(w.uuid)
+        if wk.is_empty() {
+            if !w.name.is_empty() && !name.is_empty() && ac_eq_ignore_case(w.name, name) {
+                return true
+            }
+        } else if !uuid_key.is_empty() && wk == uuid_key {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ac_player_banned(srv: ServerState, uuid_key: str, name: str) -> bool {
+    let now = ac_now_secs(srv)
+    for i in 0..srv.access.banned_players.len() {
+        let b = srv.access.banned_players[i]
+        if ac_ban_expired(b.expires, now) {
+            continue
+        }
+        let bk = ac_uuid_norm(b.uuid)
+        if !bk.is_empty() && !uuid_key.is_empty() && bk == uuid_key {
+            return true
+        }
+        if !b.name.is_empty() && !name.is_empty() && ac_eq_ignore_case(b.name, name) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ac_ip_banned(srv: ServerState, ip: str) -> bool {
+    let want = ac_ip_key(ip)
+    if want.is_empty() {
+        return false
+    }
+    let now = ac_now_secs(srv)
+    for i in 0..srv.access.banned_ips.len() {
+        let b = srv.access.banned_ips[i]
+        if ac_ban_expired(b.expires, now) {
+            continue
+        }
+        let bk = ac_ip_key(b.ip)
+        if !bk.is_empty() && bk == want {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ac_ban_message(ip: bool, reason: str, expires: str) -> str {
+    let r = if reason.is_empty() { AC_DEFAULT_BAN_REASON } else { reason.clone() }
+    let base = if ip {
+        "Your IP address is banned from this server.\nReason: $r"
+    } else {
+        "You are banned from this server.\nReason: $r"
+    }
+    if !expires.is_empty() && expires != AC_FOREVER {
+        "${base}\nYour ban will be removed on $expires"
+    } else {
+        base
+    }
+}
+
+/// Login gate (vanilla `PlayerList.canPlayerLogin`): `.Some(text)` refuses.
+pub fn access_login_denial(
+    mut srv: ServerState,
+    name: str,
+    uuid: xb_proto.Uuid,
+    peer: str,
+) -> Option<str> needs { std.sys.Fs } {
+    access_ensure_loaded(mut srv)
+    ac_prune_expired(mut srv)
+    let now = ac_now_secs(srv)
+    let key = ac_uuid_norm(uuid.to_dashed_str())
+    for i in 0..srv.access.banned_players.len() {
+        let b = srv.access.banned_players[i]
+        if ac_ban_expired(b.expires, now) {
+            continue
+        }
+        let bk = ac_uuid_norm(b.uuid)
+        let hit = (!bk.is_empty() && !key.is_empty() && bk == key)
+            || (!b.name.is_empty() && !name.is_empty() && ac_eq_ignore_case(b.name, name))
+        if hit {
+            return .Some(ac_ban_message(false, b.reason, b.expires))
+        }
+    }
+    if srv.access.whitelist_enabled {
+        if !ac_is_op_identity(srv, key, name) && !ac_whitelisted(srv, key, name) {
+            return .Some("You are not white-listed on this server!")
+        }
+    }
+    let ipk = ac_ip_key(ac_peer_ip(peer))
+    if !ipk.is_empty() {
+        for i in 0..srv.access.banned_ips.len() {
+            let b = srv.access.banned_ips[i]
+            if ac_ban_expired(b.expires, now) {
+                continue
+            }
+            let bk = ac_ip_key(b.ip)
+            if !bk.is_empty() && bk == ipk {
+                return .Some(ac_ban_message(true, b.reason, b.expires))
+            }
+        }
+    }
+    .None
+}
+
+/// Adds an operator entry. `false` when already an operator, protected, or persist failed.
+pub fn access_op_add(mut srv: ServerState, uuid_dashed: str, name: str, level: u8) -> bool needs { std.sys.Fs } {
+    access_ensure_loaded(mut srv)
+    let key = ac_uuid_norm(uuid_dashed)
+    let nm = name.trim()
+    if key.is_empty() && nm.is_empty() {
+        return false
+    }
+    let dir = ac_dir(srv)
+    let path = ac_path(srv, AC_OPS_FILE)
+    if srv.access.ops_protected {
+        srv.log_line("access list: $path was unreadable; not overwriting it")
+        return false
+    }
+    let next: Vec<AcOpEntry> = []
+    for i in 0..srv.access.ops.len() {
+        let e = srv.access.ops[i]
+        let ek = ac_uuid_norm(e.uuid)
+        if (!ek.is_empty() && !key.is_empty() && ek == key)
+            || (!e.name.is_empty() && !nm.is_empty() && ac_eq_ignore_case(e.name, nm))
+        {
+            return false
+        }
+        next.push(e.clone())
+    }
+    let u = ac_lower(uuid_dashed.trim())
+    let clamped_level = if level > 4u8 { 4u8 } else { level }
+    next.push(AcOpEntry {
+        raw: "",
+        uuid: u,
+        name: nm.clone(),
+        level: clamped_level,
+        bypasses_player_limit: false,
+    })
+    let entries = ac_serialize_ops(next.view_of())
+    if !ac_write_array_ok(dir, path, entries, false, mut srv) {
+        return false
+    }
+    srv.access.ops = move next
+    ac_sync_ops_mirror(mut srv)
+    true
+}
+
+/// Removes every operator entry for the identity. `false` when none matched, protected, or persist failed.
+pub fn access_op_remove(mut srv: ServerState, uuid_dashed: str, name: str) -> bool needs { std.sys.Fs } {
+    access_ensure_loaded(mut srv)
+    let key = ac_uuid_norm(uuid_dashed)
+    let nm = name.trim()
+    if key.is_empty() && nm.is_empty() {
+        return false
+    }
+    let dir = ac_dir(srv)
+    let path = ac_path(srv, AC_OPS_FILE)
+    if srv.access.ops_protected {
+        srv.log_line("access list: $path was unreadable; not overwriting it")
+        return false
+    }
+    let kept: Vec<AcOpEntry> = []
+    for i in 0..srv.access.ops.len() {
+        let e = srv.access.ops[i]
+        let ek = ac_uuid_norm(e.uuid)
+        let hit = (!ek.is_empty() && !key.is_empty() && ek == key)
+            || (!e.name.is_empty() && !nm.is_empty() && ac_eq_ignore_case(e.name, nm))
+        if !hit {
+            kept.push(e.clone())
+        }
+    }
+    if kept.len() == srv.access.ops.len() {
+        return false
+    }
+    let entries = ac_serialize_ops(kept.view_of())
+    if !ac_write_array_ok(dir, path, entries, false, mut srv) {
+        return false
+    }
+    srv.access.ops = move kept
+    ac_sync_ops_mirror(mut srv)
+    true
+}
+
+/// Adds a player ban (`expires` = `forever`). `false` when already banned, protected, or persist failed.
+pub fn access_ban_player(
+    mut srv: ServerState,
+    uuid_dashed: str,
+    name: str,
+    source: str,
+    reason: str,
+) -> bool needs { std.sys.Fs } {
+    access_ensure_loaded(mut srv)
+    ac_prune_expired(mut srv)
+    let key = ac_uuid_norm(uuid_dashed)
+    let nm = name.trim()
+    if key.is_empty() && nm.is_empty() {
+        return false
+    }
+    let dir = ac_dir(srv)
+    let path = ac_path(srv, AC_BANNED_PLAYERS_FILE)
+    if srv.access.bans_protected {
+        srv.log_line("access list: $path was unreadable; not overwriting it")
+        return false
+    }
+    let now_secs = ac_now_secs(srv)
+    let next: Vec<AcBanEntry> = []
+    for i in 0..srv.access.banned_players.len() {
+        let b = srv.access.banned_players[i]
+        if ac_ban_expired(b.expires, now_secs) {
+            continue
+        }
+        let bk = ac_uuid_norm(b.uuid)
+        if (!bk.is_empty() && !key.is_empty() && bk == key)
+            || (!b.name.is_empty() && !nm.is_empty() && ac_eq_ignore_case(b.name, nm))
+        {
+            return false
+        }
+        next.push(b.clone())
+    }
+    let now = ac_format_stamp(now_secs)
+    next.push(AcBanEntry {
+        raw: "",
+        uuid: ac_lower(uuid_dashed.trim()),
+        name: nm.clone(),
+        ip: "",
+        created: now,
+        source: source.clone(),
+        expires: AC_FOREVER.clone(),
+        reason: reason.clone(),
+    })
+    let entries = ac_serialize_banned_players(next.view_of())
+    if !ac_write_array_ok(dir, path, entries, false, mut srv) {
+        return false
+    }
+    srv.access.banned_players = move next
+    true
+}
+
+/// Lifts a player ban by name (case-insensitive); `false` when none matched, protected, or persist failed.
+pub fn access_pardon_player(mut srv: ServerState, name: str) -> bool needs { std.sys.Fs } {
+    access_ensure_loaded(mut srv)
+    ac_prune_expired(mut srv)
+    let nm = name.trim()
+    if nm.is_empty() {
+        return false
+    }
+    let dir = ac_dir(srv)
+    let path = ac_path(srv, AC_BANNED_PLAYERS_FILE)
+    if srv.access.bans_protected {
+        srv.log_line("access list: $path was unreadable; not overwriting it")
+        return false
+    }
+    let off = ac_uuid_norm(xb_proto.Uuid.offline_player(nm).to_dashed_str())
+    let kept: Vec<AcBanEntry> = []
+    for i in 0..srv.access.banned_players.len() {
+        let b = srv.access.banned_players[i]
+        let bk = ac_uuid_norm(b.uuid)
+        let hit = (!b.name.is_empty() && ac_eq_ignore_case(b.name, nm))
+            || (b.name.is_empty() && !bk.is_empty() && bk == off)
+        if !hit {
+            kept.push(b.clone())
+        }
+    }
+    if kept.len() == srv.access.banned_players.len() {
+        return false
+    }
+    let entries = ac_serialize_banned_players(kept.view_of())
+    if !ac_write_array_ok(dir, path, entries, false, mut srv) {
+        return false
+    }
+    srv.access.banned_players = move kept
+    true
+}
+
+/// Adds an IP ban. `false` when invalid, already banned, protected, or persist failed.
+pub fn access_ban_ip(mut srv: ServerState, ip: str, source: str, reason: str) -> bool needs { std.sys.Fs } {
+    access_ensure_loaded(mut srv)
+    ac_prune_expired(mut srv)
+    let want = ac_ip_key(ip)
+    if want.is_empty() {
+        return false
+    }
+    let dir = ac_dir(srv)
+    let path = ac_path(srv, AC_BANNED_IPS_FILE)
+    if srv.access.ip_bans_protected {
+        srv.log_line("access list: $path was unreadable; not overwriting it")
+        return false
+    }
+    if ac_ip_banned(srv, ip) {
+        return false
+    }
+    let now_secs = ac_now_secs(srv)
+    let next: Vec<AcBanEntry> = []
+    for i in 0..srv.access.banned_ips.len() {
+        let b = srv.access.banned_ips[i]
+        if ac_ban_expired(b.expires, now_secs) {
+            continue
+        }
+        next.push(b.clone())
+    }
+    let now = ac_format_stamp(now_secs)
+    next.push(AcBanEntry {
+        raw: "",
+        uuid: "",
+        name: "",
+        ip: ip.trim().clone(),
+        created: now,
+        source: source.clone(),
+        expires: AC_FOREVER.clone(),
+        reason: reason.clone(),
+    })
+    let entries = ac_serialize_banned_ips(next.view_of())
+    if !ac_write_array_ok(dir, path, entries, false, mut srv) {
+        return false
+    }
+    srv.access.banned_ips = move next
+    true
+}
+
+pub fn access_pardon_ip(mut srv: ServerState, ip: str) -> bool needs { std.sys.Fs } {
+    access_ensure_loaded(mut srv)
+    ac_prune_expired(mut srv)
+    let want = ac_ip_key(ip)
+    if want.is_empty() {
+        return false
+    }
+    let dir = ac_dir(srv)
+    let path = ac_path(srv, AC_BANNED_IPS_FILE)
+    if srv.access.ip_bans_protected {
+        srv.log_line("access list: $path was unreadable; not overwriting it")
+        return false
+    }
+    let kept: Vec<AcBanEntry> = []
+    for i in 0..srv.access.banned_ips.len() {
+        let b = srv.access.banned_ips[i]
+        let bk = ac_ip_key(b.ip)
+        if bk.is_empty() || bk != want {
+            kept.push(b.clone())
+        }
+    }
+    if kept.len() == srv.access.banned_ips.len() {
+        return false
+    }
+    let entries = ac_serialize_banned_ips(kept.view_of())
+    if !ac_write_array_ok(dir, path, entries, false, mut srv) {
+        return false
+    }
+    srv.access.banned_ips = move kept
+    true
+}
+
+pub fn access_whitelist_add(mut srv: ServerState, uuid_dashed: str, name: str) -> bool needs { std.sys.Fs } {
+    access_ensure_loaded(mut srv)
+    let key = ac_uuid_norm(uuid_dashed)
+    let nm = name.trim()
+    if key.is_empty() && nm.is_empty() {
+        return false
+    }
+    let dir = ac_dir(srv)
+    let path = ac_path(srv, AC_WHITELIST_FILE)
+    if srv.access.whitelist_protected {
+        srv.log_line("access list: $path was unreadable; not overwriting it")
+        return false
+    }
+    let next: Vec<AcWhiteEntry> = []
+    for i in 0..srv.access.whitelist.len() {
+        let w = srv.access.whitelist[i]
+        let wk = ac_uuid_norm(w.uuid)
+        if !wk.is_empty() && !key.is_empty() && wk == key {
+            return false
+        }
+        if wk.is_empty() && !w.name.is_empty() && !nm.is_empty() && ac_eq_ignore_case(w.name, nm) {
+            return false
+        }
+        next.push(w.clone())
+    }
+    next.push(AcWhiteEntry {
+        raw: "",
+        uuid: ac_lower(uuid_dashed.trim()),
+        name: nm.clone(),
+    })
+    let entries = ac_serialize_whitelist(next.view_of())
+    if !ac_write_array_ok(dir, path, entries, false, mut srv) {
+        return false
+    }
+    srv.access.whitelist = move next
+    true
+}
+
+pub fn access_whitelist_remove(mut srv: ServerState, uuid_dashed: str, name: str) -> bool needs { std.sys.Fs } {
+    access_ensure_loaded(mut srv)
+    let key = ac_uuid_norm(uuid_dashed)
+    let nm = name.trim()
+    if key.is_empty() && nm.is_empty() {
+        return false
+    }
+    let dir = ac_dir(srv)
+    let path = ac_path(srv, AC_WHITELIST_FILE)
+    if srv.access.whitelist_protected {
+        srv.log_line("access list: $path was unreadable; not overwriting it")
+        return false
+    }
+    let kept: Vec<AcWhiteEntry> = []
+    for i in 0..srv.access.whitelist.len() {
+        let w = srv.access.whitelist[i]
+        let wk = ac_uuid_norm(w.uuid)
+        let hit = if wk.is_empty() {
+            !w.name.is_empty() && !nm.is_empty() && ac_eq_ignore_case(w.name, nm)
+        } else {
+            (!key.is_empty() && wk == key) || (!w.name.is_empty() && !nm.is_empty() && ac_eq_ignore_case(w.name, nm))
+        }
+        if !hit {
+            kept.push(w.clone())
+        }
+    }
+    if kept.len() == srv.access.whitelist.len() {
+        return false
+    }
+    let entries = ac_serialize_whitelist(kept.view_of())
+    if !ac_write_array_ok(dir, path, entries, false, mut srv) {
+        return false
+    }
+    srv.access.whitelist = move kept
+    true
+}
+
+/// Re-reads `whitelist.json` and whitelist/broadcast flags (re-applying the
+/// TOML `white_list` override) without touching the ban/ops stores.
+pub fn access_reload_whitelist(mut srv: ServerState) needs { std.sys.Fs } {
+    if !srv.access.loaded {
+        access_ensure_loaded(mut srv)
+        return
+    }
+    let path = ac_path(srv, AC_WHITELIST_FILE)
+    let objs = ac_read_objects(path, mut srv)
+    match objs {
+        .Some(list) => {
+            let fresh: Vec<AcWhiteEntry> = []
+            for i in 0..list.len() {
+                let obj = list[i]
+                let ov = obj.val
+                fresh.push(AcWhiteEntry {
+                    raw: obj.raw.clone(),
+                    uuid: ac_field_str(ov, "uuid"),
+                    name: ac_field_str(ov, "name"),
+                })
+            }
+            srv.access.whitelist = move fresh
+            srv.access.whitelist_protected = false
+        },
+        .None => {
+            srv.access.whitelist_protected = true
+        },
+    }
+    ac_load_properties(mut srv)
+}
+
+/// Sets `white-list` and atomically persists it to `server.properties`.
+/// In-memory state only changes when persistence succeeds.
+pub fn access_set_whitelist(mut srv: ServerState, on: bool) needs { std.sys.Fs } {
+    access_ensure_loaded(mut srv)
+    let dir = ac_dir(srv)
+    let path = ac_prop_path(srv)
+    let value = if on { "true" } else { "false" }
+    if ac_prop_rewrite(dir, path, "white-list", value, mut srv) {
+        srv.access.whitelist_enabled = on
+    }
+}
+
+pub fn access_broadcast_rcon_to_ops(srv: ServerState) -> bool {
+    srv.access.broadcast_rcon_to_ops
+}
+
+pub fn access_broadcast_console_to_ops(srv: ServerState) -> bool {
+    if srv.access.in_rcon {
+        srv.access.broadcast_rcon_to_ops
+    } else {
+        srv.access.broadcast_console_to_ops
+    }
+}
+
+pub fn access_set_in_rcon(mut srv: ServerState, v: bool) {
+    srv.access.in_rcon = v
+}
+
+pub fn access_whitelist_enabled(srv: ServerState) -> bool {
+    srv.access.whitelist_enabled
+}
+
+pub fn access_enforce_whitelist(srv: ServerState) -> bool {
+    srv.access.enforce_whitelist
+}
+
+/// `MinecraftServer.kickUnlistedPlayers`: with `enforce-whitelist` and the
+/// whitelist on, disconnect every online player that is neither listed nor op.
+pub fn access_kick_unlisted(mut srv: ServerState) -> u64 needs { xb_plugins.HotLoader, std.sys.Fs, xb_net.NetTransport } {
+    access_ensure_loaded(mut srv)
+    if !srv.access.enforce_whitelist || !srv.access.whitelist_enabled {
+        return 0u64
+    }
+    let keys = srv.sessions.keys_view()
+    let conns: Vec<u64> = []
+    let names: Vec<str> = []
+    let uuids: Vec<str> = []
+    for i in 0..keys.len() {
+        if srv.sessions.get_view(keys[i]) is .Some(ts) {
+            if ts.entity_id != 0 {
+                conns.push(keys[i])
+                names.push(ts.name.clone())
+                uuids.push(ac_uuid_norm(ts.uuid.to_dashed_str()))
+            }
+        }
+    }
+    let kicked: u64 = 0u64
+    for i in 0..conns.len() {
+        let key = uuids[i].clone()
+        let nm = names[i].clone()
+        if ac_is_op_identity(srv, key, nm) || ac_whitelisted(srv, key, nm) {
+            continue
+        }
+        server_send_play_disconnect(mut srv, xb_net.ConnId { raw: conns[i] }, "You are not white-listed on this server!")
+        remove_session(mut srv, conns[i])
+        kicked += 1u64
+    }
+    kicked
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic edge tests (MemFs; no world_dir coupling)
+// ---------------------------------------------------------------------------
+
+priv fn ac_test_server(work_dir: str, now_secs: i64, wl_override: Option<bool>) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.work_dir = work_dir.clone()
+    cfg.world_dir = .None
+    cfg.white_list = wl_override
+    let srv = ServerState.minimal(move cfg)
+    srv.unix_millis = now_secs * 1000i64
+    srv
+}
+
+test "access_control cold persistence for ops, whitelist, bans, and ip bans without world_dir" {
+    provide { std.sys.MemFs } {
+        let dir = "/ac_cold_srv"
+        let now: i64 = 1766620800i64
+        let alice_u = xb_proto.Uuid.offline_player("Alice")
+        let bob_u = xb_proto.Uuid.offline_player("Bob")
+        let alice_str = alice_u.to_dashed_str()
+        let bob_str = bob_u.to_dashed_str()
+
+        let srv1 = ac_test_server(dir, now, .None)
+        assert access_op_add(mut srv1, alice_str, "Alice", 4u8)
+        assert !access_op_add(mut srv1, alice_str, "alice", 4u8)
+        assert access_whitelist_add(mut srv1, bob_str, "Bob")
+        assert !access_whitelist_add(mut srv1, bob_str, "Bob")
+        access_set_whitelist(mut srv1, true)
+        assert access_ban_player(mut srv1, bob_str, "Bob", "RCON", "bad\u{07}reason\nline")
+        let bp_raw = std.sys.Fs.read_text("$dir/banned-players.json")?
+        assert bp_raw.contains("\\u0007")
+        assert bp_raw.contains("\\n")
+        assert access_ban_ip(mut srv1, "[::1]", "RCON", "ipv6 ban")
+        assert access_ban_ip(mut srv1, "::ffff:192.0.2.10", "RCON", "mapped ban")
+
+        // Atomic writes must leave no `.tmp` files behind.
+        assert !(std.sys.Fs.exists("$dir/ops.json.tmp") ?? true)
+        assert !(std.sys.Fs.exists("$dir/whitelist.json.tmp") ?? true)
+        assert !(std.sys.Fs.exists("$dir/banned-players.json.tmp") ?? true)
+        assert !(std.sys.Fs.exists("$dir/banned-ips.json.tmp") ?? true)
+        assert !(std.sys.Fs.exists("$dir/server.properties.tmp") ?? true)
+
+        // Cold restart with brand-new ServerState and world_dir = None.
+        let srv2 = ac_test_server(dir, now + 60i64, .None)
+        access_ensure_loaded(mut srv2)
+        assert access_whitelist_enabled(srv2)
+        assert ac_op_level_for(srv2, ac_uuid_norm(alice_str), "Alice") == 4u8
+        assert ac_whitelisted(srv2, ac_uuid_norm(bob_str), "Bob")
+        assert access_login_denial(mut srv2, "Alice", alice_u, "127.0.0.1:25565").is_none()
+        assert access_login_denial(mut srv2, "Bob", bob_u, "127.0.0.1:25565").is_some()
+        assert access_login_denial(mut srv2, "Alice", alice_u, "[::1]:25565").is_some()
+        assert access_login_denial(mut srv2, "Alice", alice_u, "[::ffff:192.0.2.10]:25565").is_some()
+        assert access_login_denial(mut srv2, "Alice", alice_u, "192.0.2.10:25565").is_some()
+        assert access_login_denial(mut srv2, "Stranger", xb_proto.Uuid.offline_player("Stranger"), "127.0.0.1:25565").is_some()
+
+        // Mixed-case deop must clear both `access.ops` and `srv.ops` mirror.
+        assert access_op_remove(mut srv2, alice_str, "alice")
+        assert !srv2.ops.contains("Alice")
+        assert !srv2.ops.contains(alice_str.clone())
+        let stale_sess = Session.new(xb_net.ConnId { raw: 1u64 }, "127.0.0.1:12345")
+        stale_sess.name = "Alice"
+        stale_sess.uuid = alice_u
+        stale_sess.op_level = 4u8
+        assert ac_op_level(srv2, stale_sess) == 0u8
+
+        // Pardon player and IP bans, then confirm after another cold restart.
+        assert access_pardon_player(mut srv2, "bob")
+        assert access_pardon_ip(mut srv2, "[::1]")
+        assert access_pardon_ip(mut srv2, "192.0.2.10")
+        let srv3 = ac_test_server(dir, now + 120i64, .None)
+        assert access_login_denial(mut srv3, "Bob", bob_u, "[::1]:25565").is_none()
+        assert access_login_denial(mut srv3, "Bob", bob_u, "192.0.2.10:25565").is_none()
+        assert access_login_denial(mut srv3, "Alice", alice_u, "127.0.0.1:25565").is_some()
+    }
+}
+
+test "access_control preserves foreign metadata and rejects malformed writes without divergence" {
+    provide { std.sys.MemFs } {
+        let dir = "/ac_meta_srv"
+        let now: i64 = 1766620800i64
+        std.sys.Fs.make_dir_all(dir)?
+        let keep_op = "{\"uuid\":\"00000000-0000-3000-8000-000000000001\",\"name\":\"KeepOp\",\"level\":3,\"bypassesPlayerLimit\":true,\"note\":\"brace } \\\"ok\\\"\"}"
+        std.sys.write_text("$dir/ops.json", "[\n  $keep_op\n]\n")?
+        let keep_wl = "{\"uuid\":\"00000000-0000-3000-8000-000000000002\",\"name\":\"KeepWl\",\"meta\":{\"tier\":2}}"
+        std.sys.write_text("$dir/whitelist.json", "[\n  $keep_wl\n]\n")?
+        let bad_bans = "{not-an-array"
+        std.sys.write_text("$dir/banned-players.json", bad_bans)?
+        std.sys.write_text("$dir/banned-ips.json", "[1, 2, 3]")?
+
+        let srv = ac_test_server(dir, now, .None)
+        let new_u = xb_proto.Uuid.offline_player("NewPlayer").to_dashed_str()
+        assert access_op_add(mut srv, new_u, "NewPlayer", 4u8)
+        assert access_whitelist_add(mut srv, new_u, "NewPlayer")
+
+        let ops_disk = std.sys.Fs.read_text("$dir/ops.json")?
+        let wl_disk = std.sys.Fs.read_text("$dir/whitelist.json")?
+        assert ops_disk.contains(keep_op)
+        assert wl_disk.contains(keep_wl)
+
+        // Malformed files stay protected: mutations return false, memory and disk stay unchanged.
+        assert srv.access.bans_protected
+        assert srv.access.ip_bans_protected
+        assert !access_ban_player(mut srv, new_u, "NewPlayer", "RCON", "nope")
+        assert !access_ban_ip(mut srv, "203.0.113.5", "RCON", "nope")
+        assert srv.access.banned_players.is_empty()
+        assert srv.access.banned_ips.is_empty()
+        assert std.sys.Fs.read_text("$dir/banned-players.json")? == bad_bans
+        assert std.sys.Fs.read_text("$dir/banned-ips.json")? == "[1, 2, 3]"
+    }
+}
+
+test "access_control level escalation guards, expiry, timezone stamps, and empty-ip safety" {
+    provide { std.sys.MemFs } {
+        let dir = "/ac_sec_srv"
+        let now: i64 = 1766620800i64
+        std.sys.Fs.make_dir_all(dir)?
+        let ops_json = std.text.join([
+            "[",
+            "  {\"uuid\":\"00000000-0000-3000-8000-000000000010\",\"name\":\"ZeroLvl\",\"level\":0},",
+            "  {\"uuid\":\"00000000-0000-3000-8000-000000000011\",\"name\":\"MissingLvl\"},",
+            "  {\"uuid\":\"00000000-0000-3000-8000-000000000012\",\"name\":\"StrLvl\",\"level\":\"4\"},",
+            "  {\"uuid\":\"00000000-0000-3000-8000-000000000013\",\"name\":\"NegLvl\",\"level\":-2}",
+            "]\n",
+        ], "\n")
+        std.sys.write_text("$dir/ops.json", ops_json)?
+        std.sys.write_text("$dir/server.properties", "white-list=true\nenforce-whitelist=true\n")?
+
+        // Expired UTC, expired +0200, non-expired -0500, and invalid leap-day (never expires).
+        let bp_json = std.text.join([
+            "[",
+            "  {\"uuid\":\"00000000-0000-3000-8000-000000000020\",\"name\":\"OldUtc\",\"expires\":\"2020-01-01 00:00:00 +0000\",\"reason\":\"old\"},",
+            "  {\"uuid\":\"00000000-0000-3000-8000-000000000021\",\"name\":\"OldTz\",\"expires\":\"2025-12-25 01:30:00 +0200\",\"reason\":\"tz\"},",
+            "  {\"uuid\":\"00000000-0000-3000-8000-000000000022\",\"name\":\"ActiveTz\",\"expires\":\"2025-12-24 20:00:00 -0500\",\"reason\":\"active\"},",
+            "  {\"uuid\":\"00000000-0000-3000-8000-000000000023\",\"name\":\"BadDate\",\"expires\":\"2026-02-29 00:00:00 +0000\",\"reason\":\"bad\"}",
+            "]\n",
+        ], "\n")
+        std.sys.write_text("$dir/banned-players.json", bp_json)?
+        std.sys.write_text("$dir/banned-ips.json", "[{\"ip\":\"\",\"reason\":\"blank\"}]\n")?
+
+        assert ac_parse_stamp("2026-02-29 00:00:00 +0000").is_none()
+        assert ac_parse_stamp("2024-02-29 00:00:00 +0000").is_some()
+        assert ac_parse_stamp("2025-12-25 25:00:00 +0000").is_none()
+        assert ac_peer_ip("[::1]:25565") == "::1"
+        assert ac_peer_ip("::1") == "::1"
+        assert ac_peer_ip("127.0.0.1:25565") == "127.0.0.1"
+        assert ac_ip_key("[::FFFF:127.0.0.1]:25565") == "127.0.0.1"
+
+        let srv = ac_test_server(dir, now, .None)
+        access_ensure_loaded(mut srv)
+        assert srv.ops.len() == 0u64
+        assert ac_op_level_for(srv, "00000000000030008000000000000010", "ZeroLvl") == 0u8
+        assert ac_op_level_for(srv, "00000000000030008000000000000011", "MissingLvl") == 0u8
+        assert ac_op_level_for(srv, "00000000000030008000000000000012", "StrLvl") == 0u8
+        assert ac_op_level_for(srv, "00000000000030008000000000000013", "NegLvl") == 0u8
+        assert !ac_is_op_identity(srv, "00000000000030008000000000000010", "ZeroLvl")
+        assert !ac_player_banned(srv, "00000000000030008000000000000020", "OldUtc")
+        assert !ac_player_banned(srv, "00000000000030008000000000000021", "OldTz")
+        assert ac_player_banned(srv, "00000000000030008000000000000022", "ActiveTz")
+        assert ac_player_banned(srv, "00000000000030008000000000000023", "BadDate")
+        assert !ac_ip_banned(srv, "")
+        let bp_disk = std.sys.Fs.read_text("$dir/banned-players.json")?
+        assert !bp_disk.contains("OldUtc")
+        assert !bp_disk.contains("OldTz")
+        assert bp_disk.contains("ActiveTz")
+        assert bp_disk.contains("BadDate")
+    }
+}
+
+test "access_control white_list TOML override wins on load and reload" {
+    provide { std.sys.MemFs } {
+        let dir = "/ac_toml_srv"
+        let now: i64 = 1766620800i64
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/server.properties", "white-list: true\nwhite-list   false\n")?
+
+        let srv_props = ac_test_server(dir, now, .None)
+        access_ensure_loaded(mut srv_props)
+        assert !access_whitelist_enabled(srv_props)
+
+        let srv_on = ac_test_server(dir, now, .Some(true))
+        access_ensure_loaded(mut srv_on)
+        assert access_whitelist_enabled(srv_on)
+        access_reload_whitelist(mut srv_on)
+        assert access_whitelist_enabled(srv_on)
+
+        std.sys.write_text("$dir/server.properties", "white-list: true\n")?
+        let srv_off = ac_test_server(dir, now, .Some(false))
+        access_ensure_loaded(mut srv_off)
+        assert !access_whitelist_enabled(srv_off)
+        access_reload_whitelist(mut srv_off)
+        assert !access_whitelist_enabled(srv_off)
+    }
+}
+
+test "access_control properties parsing and rewrite preserve bom, eol, comments, continuations, and reject malformed" {
+    provide { std.sys.MemFs } {
+        let dir = "/ac_props_srv"
+        let now: i64 = 1766620800i64
+        std.sys.Fs.make_dir_all(dir)?
+        let initial = "\u{feff}# white-list=ignored\r\nmotd=hi\\\r\n  world\r\nwhite-\\\r\n  list: \\\r\n  \\u0074rue\r\n! keep bang\r\nwhite\\u002dlist   true\r\nmax-players=20\r\n"
+        std.sys.write_text("$dir/server.properties", initial)?
+
+        let srv = ac_test_server(dir, now, .None)
+        access_ensure_loaded(mut srv)
+        assert access_whitelist_enabled(srv)
+
+        access_set_whitelist(mut srv, false)
+        assert !access_whitelist_enabled(srv)
+        access_set_whitelist(mut srv, true)
+        assert access_whitelist_enabled(srv)
+
+        let updated = std.sys.Fs.read_text("$dir/server.properties")?
+        let expected = "\u{feff}# white-list=ignored\r\nmotd=hi\\\r\n  world\r\nwhite-list=true\r\n! keep bang\r\nmax-players=20\r\n"
+        assert updated == expected
+        assert !(std.sys.Fs.exists("$dir/server.properties.tmp") ?? true)
+        let wl_count: u64 = 0u64
+        match xb_config.parse_properties(updated) {
+            .Ok(doc) => {
+                for i in 0u64..doc.entries.len() {
+                    if doc.entries[i].key == "white-list" {
+                        wl_count += 1u64
+                    }
+                }
+            },
+            .Err(_) => assert false,
+        }
+        assert wl_count == 1u64
+
+        // Malformed `\u` escape must never be overwritten and must not change in-memory state.
+        let bad = "white\\uZZZZ=true\n"
+        std.sys.write_text("$dir/server.properties", bad)?
+        access_set_whitelist(mut srv, false)
+        assert access_whitelist_enabled(srv)
+        assert std.sys.Fs.read_text("$dir/server.properties")? == bad
+    }
+}
+
+test "access_control kick_unlisted loads lazily before checking flags and respects uuid-only pardon" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let dir = "/ac_kick_srv"
+        let now: i64 = 1766620800i64
+        std.sys.Fs.make_dir_all(dir)?
+        let guest_u = xb_proto.Uuid.offline_player("Guest")
+        std.sys.write_text("$dir/server.properties", "white-list=true\nenforce-whitelist=true\n")?
+        std.sys.write_text("$dir/banned-players.json", "[{\"uuid\":\"${guest_u.to_dashed_str()}\",\"name\":\"\",\"reason\":\"u\"}]\n")?
+
+        let srv = ac_test_server(dir, now, .None)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            let c = xb_net.client_connect(hub, "127.0.0.1:41001")
+            let s = Session.new(c, "127.0.0.1:41001")
+            s.name = "Guest"
+            s.uuid = guest_u
+            s.entity_id = 1
+            srv.sessions.insert(c.raw, move s)
+            assert access_kick_unlisted(mut srv) == 1u64
+        }
+        std.sync.Shared.release_mutex(move hub)
+        assert access_pardon_player(mut srv, "Guest")
+        assert !ac_player_banned(srv, ac_uuid_norm(guest_u.to_dashed_str()), "Guest")
+    }
+}

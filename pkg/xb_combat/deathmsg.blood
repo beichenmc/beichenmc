@@ -1,0 +1,1088 @@
+/// Pure combat tracker, death message formatting, and canonical JSON serializer.
+namespace xb_combat
+
+// ---------------------------------------------------------------------------
+// Death messages: text components and canonical JSON
+// ---------------------------------------------------------------------------
+
+struct OcTeamStyle {
+    prefix: str,
+    suffix: str,
+    has_color: bool,
+    color: str,
+}
+
+struct OcEntityName {
+    type_id: str,
+    uuid: str,
+    is_player: bool,
+    player_name: str,
+    has_custom: bool,
+    custom: str,
+    team_present: bool,
+    team_prefix: str,
+    team_suffix: str,
+    team_has_color: bool,
+    team_color: str,
+}
+
+struct OcItemName {
+    item_id: str,
+    custom_name: str,
+    rarity_color: str,
+}
+
+@derive(Copy)
+pub struct OcCombatEntry {
+    type_id: u32,
+    damage: f32,
+    has_fall_location: bool,
+    fall_location: u8,
+    fall_distance: f32,
+    causing: Option<u32>,
+    direct: Option<u32>,
+    causing_item: Option<u32>,
+    causing_living: bool,
+}
+
+pub struct OcCombatTracker {
+    entries: Vec<OcCombatEntry>,
+    last_damage_time: i32,
+    combat_start_time: i32,
+    combat_end_time: i32,
+    in_combat: bool,
+    taking_damage: bool,
+}
+
+pub struct OcText {
+    kind: u8,
+    text: str,
+    args: Vec<OcText>,
+    has_color: bool,
+    color: str,
+    italic: bool,
+    click_kind: u8,
+    click_value: str,
+    hover_kind: u8,
+    hover_id: str,
+    hover_uuid: str,
+    hover_children: Vec<OcText>,
+    has_insertion: bool,
+    insertion: str,
+    extra: Vec<OcText>,
+}
+
+priv fn oc_hex_digit(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_i32()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 97u8 + 10u8).to_i32()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 65u8 + 10u8).to_i32()
+    } else {
+        -1i32
+    }
+}
+
+priv fn oc_lower_hex_char(d: i32) -> u8 {
+    if d < 10i32 {
+        (48i32 + d).to_u8()
+    } else {
+        (87i32 + d).to_u8()
+    }
+}
+
+pub fn oc_legacy_color_name(idx: i32) -> str {
+    if idx == 0i32 {
+        "black"
+    } else if idx == 1i32 {
+        "dark_blue"
+    } else if idx == 2i32 {
+        "dark_green"
+    } else if idx == 3i32 {
+        "dark_aqua"
+    } else if idx == 4i32 {
+        "dark_red"
+    } else if idx == 5i32 {
+        "dark_purple"
+    } else if idx == 6i32 {
+        "gold"
+    } else if idx == 7i32 {
+        "gray"
+    } else if idx == 8i32 {
+        "dark_gray"
+    } else if idx == 9i32 {
+        "blue"
+    } else if idx == 10i32 {
+        "green"
+    } else if idx == 11i32 {
+        "aqua"
+    } else if idx == 12i32 {
+        "red"
+    } else if idx == 13i32 {
+        "light_purple"
+    } else if idx == 14i32 {
+        "yellow"
+    } else {
+        "white"
+    }
+}
+
+pub fn oc_uuid_hyphenated(raw: str) -> Result<str, str> {
+    let hex: Vec<u8> = []
+    if raw.len() == 36u64 {
+        for i in 0..36u64 {
+            let b = raw.byte(i)
+            if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+                if b != 45u8 {
+                    return .Err("uuid: invalid uuid")
+                }
+            } else {
+                let d = oc_hex_digit(b)
+                if d < 0i32 {
+                    return .Err("uuid: invalid uuid")
+                }
+                hex.push(oc_lower_hex_char(d))
+            }
+        }
+    } else if raw.len() == 32u64 {
+        for i in 0..32u64 {
+            let d = oc_hex_digit(raw.byte(i))
+            if d < 0i32 {
+                return .Err("uuid: invalid uuid")
+            }
+            hex.push(oc_lower_hex_char(d))
+        }
+    } else {
+        return .Err("uuid: invalid uuid")
+    }
+    if hex.len() != 32u64 {
+        return .Err("uuid: invalid uuid")
+    }
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0..32u64 {
+        if i == 8u64 || i == 12u64 || i == 16u64 || i == 20u64 {
+            out.push_byte(45u8)
+        }
+        out.push_byte(hex[i])
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+priv fn oc_team_styles(c: std.json.Cursor) -> Result<Map<str, OcTeamStyle>, str> {
+    let out: Map<str, OcTeamStyle> = Map.new()
+    match oc_jget(c, "teams") {
+        .None => return .Ok(out),
+        .Some(teams_c) => {
+            if !(oc_jkind(teams_c) is .Object) {
+                return .Ok(out)
+            }
+            let it = teams_c
+            loop {
+                let f_opt = oc_next_field(mut it)
+                let .Some(f) = f_opt else { break }
+                let .Some(tname) = oc_key(f) else { return .Err("team key") }
+                let style_c = f.value
+                let prefix = match oc_jstr(style_c, "prefix") {
+                    .Some(s) => s,
+                    .None => return .Err("no string prefix"),
+                }
+                let suffix = match oc_jstr(style_c, "suffix") {
+                    .Some(s) => s,
+                    .None => return .Err("no string suffix"),
+                }
+                let has_color = false
+                let color = ""
+                match oc_jget(style_c, "color") {
+                    .Some(cc) => {
+                        if !(oc_jkind(cc) is .Null) {
+                            match oc_jstr_val(cc) {
+                                .Some(code) => {
+                                    if code.len() == 0u64 {
+                                        return .Err("team colour")
+                                    }
+                                    let idx = oc_hex_digit(code.byte(0u64))
+                                    if idx < 0i32 {
+                                        return .Err("team colour")
+                                    }
+                                    has_color = true
+                                    color = oc_legacy_color_name(idx)
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                out.insert(tname, OcTeamStyle {
+                    prefix: prefix,
+                    suffix: suffix,
+                    has_color: has_color,
+                    color: color,
+                })
+            }
+        },
+    }
+    .Ok(out)
+}
+
+priv fn oc_team_scan_entity(v: std.json.Cursor, styles: Map<str, OcTeamStyle>, mut out: Map<str, OcTeamStyle>) -> Result<(), str> {
+    let kind = match oc_jstr(v, "kind") {
+        .Some(s) => s,
+        .None => return .Err("no string kind"),
+    }
+    if kind != "player" {
+        return .Ok(())
+    }
+    let team_opt = oc_jstr(v, "team")
+    let .Some(team_name) = team_opt else { return .Ok(()) }
+    let style_opt = styles.lookup(team_name)
+    let .Some(style) = style_opt else { return .Err("team $team_name has no style") }
+    let name = match oc_jstr(v, "name") {
+        .Some(s) => s,
+        .None => return .Err("no string name"),
+    }
+    out.insert(name, style)
+    .Ok(())
+}
+
+priv fn oc_team_by_name(c: std.json.Cursor, styles: Map<str, OcTeamStyle>) -> Result<Map<str, OcTeamStyle>, str> {
+    let out: Map<str, OcTeamStyle> = Map.new()
+    let victim_opt = oc_jget(c, "victim")
+    let .Some(victim_c) = victim_opt else { return .Err("no victim") }
+    oc_team_scan_entity(victim_c, styles, mut out)?
+    match oc_jget(c, "ops") {
+        .Some(ops_c) => {
+            if oc_jkind(ops_c) is .Array {
+                let it = ops_c
+                loop {
+                    let el_opt = oc_next_elem(mut it)
+                    let .Some(op) = el_opt else { break }
+                    match oc_jget(op, "causing") {
+                        .Some(vc) => if !(oc_jkind(vc) is .Null) { oc_team_scan_entity(vc, styles, mut out)? },
+                        .None => {},
+                    }
+                    match oc_jget(op, "direct") {
+                        .Some(vc) => if !(oc_jkind(vc) is .Null) { oc_team_scan_entity(vc, styles, mut out)? },
+                        .None => {},
+                    }
+                    match oc_jget(op, "kill_credit") {
+                        .Some(vc) => if !(oc_jkind(vc) is .Null) { oc_team_scan_entity(vc, styles, mut out)? },
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    .Ok(out)
+}
+
+priv fn oc_entity_name(v: std.json.Cursor, teams: Map<str, OcTeamStyle>) -> Result<OcEntityName, str> {
+    let uuid_raw = match oc_jstr(v, "uuid") {
+        .Some(s) => s,
+        .None => return .Err("no string uuid"),
+    }
+    let uuid = oc_uuid_hyphenated(uuid_raw)?
+    let kind = match oc_jstr(v, "kind") {
+        .Some(s) => s,
+        .None => return .Err("no string kind"),
+    }
+    if kind == "player" {
+        let name = match oc_jstr(v, "name") {
+            .Some(s) => s,
+            .None => return .Err("no string name"),
+        }
+        let team_present = false
+        let team_prefix = ""
+        let team_suffix = ""
+        let team_has_color = false
+        let team_color = ""
+        match teams.lookup(name) {
+            .Some(style) => {
+                team_present = true
+                team_prefix = style.prefix.clone()
+                team_suffix = style.suffix.clone()
+                team_has_color = style.has_color
+                team_color = style.color.clone()
+            },
+            .None => {},
+        }
+        return .Ok(OcEntityName {
+            type_id: "minecraft:player",
+            uuid: uuid,
+            is_player: true,
+            player_name: name,
+            has_custom: false,
+            custom: "",
+            team_present: team_present,
+            team_prefix: team_prefix,
+            team_suffix: team_suffix,
+            team_has_color: team_has_color,
+            team_color: team_color,
+        })
+    }
+    let type_id = match oc_jstr(v, "type") {
+        .Some(s) => s,
+        .None => return .Err("no string type"),
+    }
+    let has_custom = false
+    let custom = ""
+    match oc_jstr(v, "custom") {
+        .Some(s) => {
+            has_custom = true
+            custom = s
+        },
+        .None => {},
+    }
+    .Ok(OcEntityName {
+        type_id: type_id,
+        uuid: uuid,
+        is_player: false,
+        player_name: "",
+        has_custom: has_custom,
+        custom: custom,
+        team_present: false,
+        team_prefix: "",
+        team_suffix: "",
+        team_has_color: false,
+        team_color: "",
+    })
+}
+
+pub fn oc_rarity_color(rarity: i32, enchanted: bool) -> str {
+    let r = rarity
+    if enchanted {
+        if r == 0i32 || r == 1i32 {
+            r = 2i32
+        } else if r == 2i32 {
+            r = 3i32
+        }
+    }
+    if r == 1i32 {
+        "yellow"
+    } else if r == 2i32 {
+        "aqua"
+    } else if r == 3i32 {
+        "light_purple"
+    } else {
+        "white"
+    }
+}
+
+priv fn oc_held_item(v: std.json.Cursor, data: OcData) -> Result<Option<OcItemName>, str> {
+    let held_opt = oc_jget(v, "held")
+    let .Some(hc) = held_opt else { return .Ok(.None) }
+    if oc_jkind(hc) is .Null {
+        return .Ok(.None)
+    }
+    let custom_opt = oc_jstr(hc, "custom")
+    let .Some(custom) = custom_opt else { return .Ok(.None) }
+    let enchanted = oc_flag(hc, "enchanted")
+    let item = match oc_jstr(hc, "item") {
+        .Some(s) => s,
+        .None => return .Err("no string item"),
+    }
+    let rarity = oc_item_rarity(data, item)
+    let color = oc_rarity_color(rarity, enchanted)
+    .Ok(.Some(OcItemName { item_id: item, custom_name: custom, rarity_color: color }))
+}
+
+pub fn oc_fall_location(climb: Option<str>) -> (bool, u8) {
+    match climb {
+        .None => (false, 0u8),
+        .Some(s) => {
+            if s == "water" {
+                (true, 7u8)
+            } else if s == "ladder" {
+                (true, 1u8)
+            } else if s == "trapdoor" {
+                (true, 1u8)
+            } else if s == "vines" {
+                (true, 2u8)
+            } else if s == "weeping_vines" {
+                (true, 3u8)
+            } else if s == "twisting_vines" {
+                (true, 4u8)
+            } else if s == "scaffolding" {
+                (true, 5u8)
+            } else if s == "other_climbable" {
+                (true, 6u8)
+            } else {
+                (false, 0u8)
+            }
+        },
+    }
+}
+
+priv fn oc_optional_entity(op: std.json.Cursor, key: str, teams: Map<str, OcTeamStyle>, mut entities: Vec<OcEntityName>) -> Result<Option<u32>, str> {
+    match oc_jget(op, key) {
+        .None => .Ok(.None),
+        .Some(vc) => {
+            if oc_jkind(vc) is .Null {
+                return .Ok(.None)
+            }
+            let e = oc_entity_name(vc, teams)?
+            let idx = entities.len().to_u32()
+            entities.push(e)
+            .Ok(.Some(idx))
+        },
+    }
+}
+
+pub fn oc_text_literal(s: str) -> OcText {
+    OcText {
+        kind: 0u8,
+        text: s.clone(),
+        args: [],
+        has_color: false,
+        color: "",
+        italic: false,
+        click_kind: 0u8,
+        click_value: "",
+        hover_kind: 0u8,
+        hover_id: "",
+        hover_uuid: "",
+        hover_children: [],
+        has_insertion: false,
+        insertion: "",
+        extra: [],
+    }
+}
+
+pub fn oc_text_translatable(key: str) -> OcText {
+    OcText {
+        kind: 1u8,
+        text: key.clone(),
+        args: [],
+        has_color: false,
+        color: "",
+        italic: false,
+        click_kind: 0u8,
+        click_value: "",
+        hover_kind: 0u8,
+        hover_id: "",
+        hover_uuid: "",
+        hover_children: [],
+        has_insertion: false,
+        insertion: "",
+        extra: [],
+    }
+}
+
+priv fn oc_text_push_arg(mut t: OcText, arg: OcText) {
+    t.args.push(arg.clone())
+}
+
+priv fn oc_text_add_extra(mut t: OcText, child: OcText) {
+    t.extra.push(child.clone())
+}
+
+priv fn oc_text_set_color(mut t: OcText, color: str) {
+    t.has_color = true
+    t.color = color.clone()
+}
+
+priv fn oc_text_set_italic(mut t: OcText, v: bool) {
+    t.italic = v
+}
+
+priv fn oc_text_set_click(mut t: OcText, kind: u8, value: str) {
+    t.click_kind = kind
+    t.click_value = value.clone()
+}
+
+priv fn oc_text_set_hover_text(mut t: OcText, child: OcText) {
+    t.hover_kind = 1u8
+    t.hover_children.push(child.clone())
+}
+
+priv fn oc_text_set_hover_entity(mut t: OcText, id: str, uuid: str, name: OcText) {
+    t.hover_kind = 2u8
+    t.hover_id = id.clone()
+    t.hover_uuid = uuid.clone()
+    t.hover_children.push(name.clone())
+}
+
+priv fn oc_text_set_hover_item(mut t: OcText, id: str) {
+    t.hover_kind = 3u8
+    t.hover_id = id.clone()
+}
+
+priv fn oc_text_set_insertion(mut t: OcText, s: str) {
+    t.has_insertion = true
+    t.insertion = s.clone()
+}
+
+priv fn oc_entity_base_name(e: OcEntityName) -> OcText {
+    if e.is_player {
+        return oc_text_literal(e.player_name)
+    }
+    if e.has_custom {
+        return oc_text_literal(e.custom)
+    }
+    let t = e.type_id.replace(":", ".")
+    oc_text_translatable("entity.$t")
+}
+
+priv fn oc_entity_display(e: OcEntityName) -> OcText {
+    let hover_name = oc_entity_base_name(e)
+    let root = oc_text_literal("")
+    if e.team_present {
+        oc_text_add_extra(mut root, oc_text_literal(e.team_prefix))
+        oc_text_add_extra(mut root, oc_text_literal(e.player_name))
+        oc_text_add_extra(mut root, oc_text_literal(e.team_suffix))
+        if e.team_has_color {
+            oc_text_set_color(mut root, e.team_color)
+        }
+    } else {
+        root = oc_entity_base_name(e)
+    }
+    oc_text_set_hover_entity(mut root, e.type_id, e.uuid, hover_name)
+    if e.is_player {
+        oc_text_set_click(mut root, 2u8, "/tell ${e.player_name} ")
+        oc_text_set_insertion(mut root, e.player_name)
+    } else {
+        oc_text_set_insertion(mut root, e.uuid)
+    }
+    root
+}
+
+priv fn oc_entity_display_eq(a: OcEntityName, b: OcEntityName) -> bool {
+    a.type_id == b.type_id
+        && a.uuid == b.uuid
+        && a.is_player == b.is_player
+        && a.player_name == b.player_name
+        && a.has_custom == b.has_custom
+        && a.custom == b.custom
+        && a.team_present == b.team_present
+        && a.team_prefix == b.team_prefix
+        && a.team_suffix == b.team_suffix
+        && a.team_has_color == b.team_has_color
+        && a.team_color == b.team_color
+}
+
+priv fn oc_item_display(item: OcItemName) -> OcText {
+    let wrapper = oc_text_literal("")
+    oc_text_add_extra(mut wrapper, oc_text_literal(item.custom_name))
+    oc_text_set_italic(mut wrapper, true)
+    let bracketed = oc_text_translatable("chat.square_brackets")
+    oc_text_push_arg(mut bracketed, wrapper)
+    oc_text_set_color(mut bracketed, item.rarity_color)
+    oc_text_set_hover_item(mut bracketed, item.item_id)
+    bracketed
+}
+
+priv fn oc_wrap_in_square_brackets(inner: OcText) -> OcText {
+    let t = oc_text_translatable("chat.square_brackets")
+    oc_text_push_arg(mut t, inner)
+    t
+}
+
+priv fn oc_json_str(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte(34u8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+pub fn oc_canon_text_json(t: OcText, mut out: std.bytes.Bytes) {
+    out.push_str("{\"c\":")
+    if t.kind == 0u8 {
+        out.push_str("{\"text\":")
+        oc_json_str(t.text, mut out)
+        out.push_str("}")
+    } else {
+        out.push_str("{\"args\":[")
+        for i in 0..t.args.len() {
+            if i > 0u64 {
+                out.push_str(",")
+            }
+            oc_canon_text_json(t.args[i], mut out)
+        }
+        out.push_str("],\"key\":")
+        oc_json_str(t.text, mut out)
+        out.push_str("}")
+    }
+    let has_style = t.has_color || t.italic || t.click_kind != 0u8 || t.hover_kind != 0u8 || t.has_insertion
+    if has_style {
+        out.push_str(",\"s\":{")
+        let first = true
+        if t.click_kind != 0u8 {
+            if !first {
+                out.push_str(",")
+            }
+            first = false
+            out.push_str("\"click\":{\"action\":")
+            if t.click_kind == 1u8 {
+                oc_json_str("open_url", mut out)
+            } else {
+                oc_json_str("suggest_command", mut out)
+            }
+            out.push_str(",\"value\":")
+            oc_json_str(t.click_value, mut out)
+            out.push_str("}")
+        }
+        if t.has_color {
+            if !first {
+                out.push_str(",")
+            }
+            first = false
+            out.push_str("\"color\":")
+            oc_json_str(t.color, mut out)
+        }
+        if t.hover_kind != 0u8 {
+            if !first {
+                out.push_str(",")
+            }
+            first = false
+            out.push_str("\"hover\":{")
+            if t.hover_kind == 1u8 {
+                out.push_str("\"action\":\"show_text\",\"value\":")
+                if t.hover_children.len() > 0u64 {
+                    oc_canon_text_json(t.hover_children[0u64], mut out)
+                }
+            } else if t.hover_kind == 2u8 {
+                out.push_str("\"action\":\"show_entity\",\"id\":")
+                oc_json_str(t.hover_id, mut out)
+                out.push_str(",\"name\":")
+                if t.hover_children.len() > 0u64 {
+                    oc_canon_text_json(t.hover_children[0u64], mut out)
+                }
+                out.push_str(",\"uuid\":")
+                oc_json_str(t.hover_uuid, mut out)
+            } else {
+                out.push_str("\"action\":\"show_item\",\"id\":")
+                oc_json_str(t.hover_id, mut out)
+            }
+            out.push_str("}")
+        }
+        if t.has_insertion {
+            if !first {
+                out.push_str(",")
+            }
+            first = false
+            out.push_str("\"insertion\":")
+            oc_json_str(t.insertion, mut out)
+        }
+        if t.italic {
+            if !first {
+                out.push_str(",")
+            }
+            first = false
+            out.push_str("\"italic\":true")
+        }
+        out.push_str("}")
+    }
+    if t.extra.len() > 0u64 {
+        out.push_str(",\"x\":[")
+        for i in 0..t.extra.len() {
+            if i > 0u64 {
+                out.push_str(",")
+            }
+            oc_canon_text_json(t.extra[i], mut out)
+        }
+        out.push_str("]")
+    }
+    out.push_str("}")
+}
+
+priv fn oc_assisted_fall(victim_arg: OcText, attacker: OcText, item_opt: Option<u32>, items: Vec<OcItemName>, key: str) -> OcText {
+    match item_opt {
+        .Some(idx) => {
+            let item_disp = oc_item_display(items[idx.to_u64()])
+            let t = oc_text_translatable("${key}.item")
+            oc_text_push_arg(mut t, victim_arg)
+            oc_text_push_arg(mut t, attacker)
+            oc_text_push_arg(mut t, item_disp)
+            t
+        },
+        .None => {
+            let t = oc_text_translatable(key)
+            oc_text_push_arg(mut t, victim_arg)
+            oc_text_push_arg(mut t, attacker)
+            t
+        },
+    }
+}
+
+priv fn oc_localized_death_message(
+    killing: OcCombatEntry,
+    victim: OcEntityName,
+    kill_credit: Option<u32>,
+    entities: Vec<OcEntityName>,
+    items: Vec<OcItemName>,
+    data: OcData,
+) -> OcText {
+    let dt = oc_dt_by_id(data, killing.type_id)
+    let base = "death.attack.${dt.msg_id}"
+    if killing.causing.is_none() && killing.direct.is_none() {
+        match kill_credit {
+            .Some(idx) => {
+                let credit_disp = oc_entity_display(entities[idx.to_u64()])
+                let t = oc_text_translatable("${base}.player")
+                oc_text_push_arg(mut t, oc_entity_display(victim))
+                oc_text_push_arg(mut t, credit_disp)
+                t
+            },
+            .None => {
+                let t = oc_text_translatable(base)
+                oc_text_push_arg(mut t, oc_entity_display(victim))
+                t
+            },
+        }
+    } else {
+        let name_idx = match killing.causing {
+            .Some(i) => i,
+            .None => match killing.direct {
+                .Some(i) => i,
+                .None => 0u32,
+            },
+        }
+        let name_disp = oc_entity_display(entities[name_idx.to_u64()])
+        match killing.causing_item {
+            .Some(item_idx) => {
+                let item_disp = oc_item_display(items[item_idx.to_u64()])
+                let t = oc_text_translatable("${base}.item")
+                oc_text_push_arg(mut t, oc_entity_display(victim))
+                oc_text_push_arg(mut t, name_disp)
+                oc_text_push_arg(mut t, item_disp)
+                t
+            },
+            .None => {
+                let t = oc_text_translatable(base)
+                oc_text_push_arg(mut t, oc_entity_display(victim))
+                oc_text_push_arg(mut t, name_disp)
+                t
+            },
+        }
+    }
+}
+
+pub fn oc_fall_location_key(loc: u8) -> str {
+    if loc == 1u8 {
+        "death.fell.accident.ladder"
+    } else if loc == 2u8 {
+        "death.fell.accident.vines"
+    } else if loc == 3u8 {
+        "death.fell.accident.weeping_vines"
+    } else if loc == 4u8 {
+        "death.fell.accident.twisting_vines"
+    } else if loc == 5u8 {
+        "death.fell.accident.scaffolding"
+    } else if loc == 6u8 {
+        "death.fell.accident.other_climbable"
+    } else if loc == 7u8 {
+        "death.fell.accident.water"
+    } else {
+        "death.fell.accident.generic"
+    }
+}
+
+priv fn oc_fall_message(
+    knock_off: OcCombatEntry,
+    killing_blow: OcCombatEntry,
+    victim: OcEntityName,
+    entities: Vec<OcEntityName>,
+    items: Vec<OcItemName>,
+    data: OcData,
+) -> OcText {
+    let ko_is_fall = oc_dt_is_by_id(data, knock_off.type_id, "is_fall")
+    let ko_is_always = oc_dt_is_by_id(data, knock_off.type_id, "always_most_significant_fall")
+    if !ko_is_fall && !ko_is_always {
+        match knock_off.causing {
+            .Some(a_idx) => {
+                let attacker_e = entities[a_idx.to_u64()]
+                let same_as_killer = false
+                match killing_blow.causing {
+                    .Some(k_idx) => {
+                        let killer_e = entities[k_idx.to_u64()]
+                        same_as_killer = oc_entity_display_eq(attacker_e, killer_e)
+                    },
+                    .None => {},
+                }
+                if !same_as_killer {
+                    let attacker_disp = oc_entity_display(attacker_e)
+                    return oc_assisted_fall(oc_entity_display(victim), attacker_disp, knock_off.causing_item, items, "death.fell.assist")
+                }
+            },
+            .None => {},
+        }
+        match killing_blow.causing {
+            .Some(k_idx) => {
+                let killer_disp = oc_entity_display(entities[k_idx.to_u64()])
+                return oc_assisted_fall(oc_entity_display(victim), killer_disp, killing_blow.causing_item, items, "death.fell.finish")
+            },
+            .None => {},
+        }
+        let t = oc_text_translatable("death.fell.killer")
+        oc_text_push_arg(mut t, oc_entity_display(victim))
+        return t
+    }
+    let loc = if knock_off.has_fall_location { knock_off.fall_location } else { 0u8 }
+    let key = oc_fall_location_key(loc)
+    let t = oc_text_translatable(key)
+    oc_text_push_arg(mut t, oc_entity_display(victim))
+    t
+}
+
+priv fn oc_most_significant_fall(data: OcData, entries: Vec<OcCombatEntry>) -> Option<OcCombatEntry> {
+    let result_idx = -1i64
+    let alternative_idx = -1i64
+    let alt_damage = 0.0f32
+    let best_fall = 0.0f32
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let fake_fall = oc_dt_is_by_id(data, e.type_id, "always_most_significant_fall")
+        let fall_distance = if fake_fall { std.f32.MAX } else { e.fall_distance }
+        let is_fall = oc_dt_is_by_id(data, e.type_id, "is_fall")
+        if (is_fall || fake_fall) && fall_distance > 0.0f32 && (result_idx < 0i64 || fall_distance > best_fall) {
+            if i > 0u64 {
+                result_idx = (i - 1u64).to_i64()
+            } else {
+                result_idx = i.to_i64()
+            }
+            best_fall = fall_distance
+        }
+        if e.has_fall_location && (alternative_idx < 0i64 || e.damage > alt_damage) {
+            alternative_idx = i.to_i64()
+            alt_damage = e.damage
+        }
+    }
+    if best_fall > 5.0f32 && result_idx >= 0i64 {
+        return entries.get_cloned(result_idx.to_u64())
+    }
+    if alt_damage > 5.0f32 && alternative_idx >= 0i64 {
+        return entries.get_cloned(alternative_idx.to_u64())
+    }
+    .None
+}
+
+priv fn oc_death_message(
+    data: OcData,
+    entries: Vec<OcCombatEntry>,
+    victim: OcEntityName,
+    kill_credit: Option<u32>,
+    entities: Vec<OcEntityName>,
+    items: Vec<OcItemName>,
+) -> OcText {
+    if entries.len() == 0u64 {
+        let t = oc_text_translatable("death.attack.generic")
+        oc_text_push_arg(mut t, oc_entity_display(victim))
+        return t
+    }
+    let killing = entries[entries.len() - 1u64]
+    let dt = oc_dt_by_id(data, killing.type_id)
+    if dt.death_message_type == 1u8 {
+        match oc_most_significant_fall(data, entries) {
+            .Some(ko) => return oc_fall_message(ko, killing, victim, entities, items, data),
+            .None => {},
+        }
+    }
+    if dt.death_message_type == 2u8 {
+        let key = "death.attack.${dt.msg_id}"
+        let link = oc_wrap_in_square_brackets(oc_text_translatable("${key}.link"))
+        oc_text_set_click(mut link, 1u8, "https://bugs.mojang.com/browse/MCPE-28723")
+        oc_text_set_hover_text(mut link, oc_text_literal("MCPE-28723"))
+        let t = oc_text_translatable("${key}.message")
+        oc_text_push_arg(mut t, oc_entity_display(victim))
+        oc_text_push_arg(mut t, link)
+        return t
+    }
+    oc_localized_death_message(killing, victim, kill_credit, entities, items, data)
+}
+
+pub fn oc_tracker_new() -> OcCombatTracker {
+    OcCombatTracker {
+        entries: [],
+        last_damage_time: 0i32,
+        combat_start_time: 0i32,
+        combat_end_time: 0i32,
+        in_combat: false,
+        taking_damage: false,
+    }
+}
+
+pub fn oc_tracker_combat_duration(t: OcCombatTracker, at_tick: i32) -> i32 {
+    if t.in_combat {
+        at_tick - t.combat_start_time
+    } else {
+        t.combat_end_time - t.combat_start_time
+    }
+}
+
+pub fn oc_tracker_recheck_status(mut t: OcCombatTracker, at_tick: i32, alive: bool) -> Option<i32> {
+    let reset = if t.in_combat { 300i32 } else { 100i32 }
+    if t.taking_damage && (!alive || at_tick - t.last_damage_time > reset) {
+        let was = t.in_combat
+        t.taking_damage = false
+        t.in_combat = false
+        t.combat_end_time = at_tick
+        let left: Option<i32> = .None
+        if was {
+            left = .Some(oc_tracker_combat_duration(t, at_tick))
+        }
+        t.entries.clear()
+        return left
+    }
+    .None
+}
+
+pub fn oc_tracker_record_damage(mut t: OcCombatTracker, at_tick: i32, alive: bool, entry: OcCombatEntry) -> (Option<i32>, bool) {
+    let left = oc_tracker_recheck_status(mut t, at_tick, alive)
+    let enters = entry.causing_living
+    t.entries.push(entry)
+    t.last_damage_time = at_tick
+    t.taking_damage = true
+    let entered = false
+    if !t.in_combat && alive && enters {
+        t.in_combat = true
+        t.combat_start_time = at_tick
+        t.combat_end_time = at_tick
+        entered = true
+    }
+    (left, entered)
+}
+
+pub fn oc_tracker_tick_recheck(mut t: OcCombatTracker, at_tick: i32, alive: bool) -> Option<i32> {
+    if at_tick % 20i32 == 0i32 {
+        oc_tracker_recheck_status(mut t, at_tick, alive)
+    } else {
+        .None
+    }
+}
+
+priv fn oc_tracker_death_message(
+    data: OcData,
+    tracker: OcCombatTracker,
+    victim: OcEntityName,
+    kill_credit: Option<u32>,
+    entities: Vec<OcEntityName>,
+    items: Vec<OcItemName>,
+) -> OcText {
+    oc_death_message(data, tracker.entries, victim, kill_credit, entities, items)
+}
+
+pub fn oc_deathmsg_run_case(c: std.json.Cursor, data: OcData) -> Result<str, str> {
+    let styles = oc_team_styles(c)?
+    let teams = oc_team_by_name(c, styles)?
+    let victim_c_opt = oc_jget(c, "victim")
+    let .Some(victim_c) = victim_c_opt else { return .Err("no victim") }
+    let victim = oc_entity_name(victim_c, teams)?
+    let ops_c_opt = oc_jget(c, "ops")
+    let .Some(ops_c) = ops_c_opt else { return .Err("no ops") }
+    if !(oc_jkind(ops_c) is .Array) {
+        return .Err("no ops")
+    }
+    let tracker = oc_tracker_new()
+    let entities: Vec<OcEntityName> = []
+    let items: Vec<OcItemName> = []
+    let out = std.bytes.Bytes.new()
+    let ops_it = ops_c
+    loop {
+        let op_opt = oc_next_elem(mut ops_it)
+        let .Some(op) = op_opt else { break }
+        let t = match oc_ji64(op, "t") {
+            .Some(v) => v.to_i32(),
+            .None => return .Err("no t"),
+        }
+        let opname = match oc_jstr(op, "op") {
+            .Some(s) => s,
+            .None => return .Err("no string op"),
+        }
+        if opname == "tick" {
+            match oc_tracker_tick_recheck(mut tracker, t, true) {
+                .Some(d) => out.push_str("end $d\n"),
+                .None => {},
+            }
+        } else if opname == "hit" {
+            let type_name = match oc_jstr(op, "type") {
+                .Some(s) => s,
+                .None => return .Err("no string type"),
+            }
+            let dt_opt = oc_dt_lookup(data, type_name)
+            let .Some(ty) = dt_opt else { return .Err("damage type $type_name") }
+            let fall = match oc_jf64(op, "fall") {
+                .Some(v) => v,
+                .None => 0.0f64,
+            }
+            let damage = match oc_jf64(op, "damage") {
+                .Some(v) => v.to_f32(),
+                .None => return .Err("no damage"),
+            }
+            let causing_opt = oc_optional_entity(op, "causing", teams, mut entities)?
+            let direct_opt = oc_optional_entity(op, "direct", teams, mut entities)?
+            let causing_item_opt: Option<u32> = .None
+            match oc_jget(op, "causing") {
+                .Some(cc) => {
+                    if !(oc_jkind(cc) is .Null) {
+                        match oc_held_item(cc, data)? {
+                            .Some(it) => {
+                                let idx = items.len().to_u32()
+                                items.push(it)
+                                causing_item_opt = .Some(idx)
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+            let causing_living = causing_opt.is_some()
+            let climb = oc_jstr(op, "climb")
+            let fl_pair = oc_fall_location(climb)
+            let entry = OcCombatEntry {
+                type_id: ty.id,
+                damage: damage,
+                has_fall_location: fl_pair.0,
+                fall_location: fl_pair.1,
+                fall_distance: fall.to_f32(),
+                causing: causing_opt,
+                direct: direct_opt,
+                causing_item: causing_item_opt,
+                causing_living: causing_living,
+            }
+            let edges = oc_tracker_record_damage(mut tracker, t, true, entry)
+            match edges.0 {
+                .Some(d) => out.push_str("end $d\n"),
+                .None => {},
+            }
+            if edges.1 {
+                out.push_str("enter\n")
+            }
+        } else if opname == "death" {
+            let credit_opt = oc_optional_entity(op, "kill_credit", teams, mut entities)?
+            let msg = oc_tracker_death_message(data, tracker, victim, credit_opt, entities, items)
+            out.push_str("msg ")
+            oc_canon_text_json(msg, mut out)
+            out.push_byte(10u8)
+            match oc_tracker_recheck_status(mut tracker, t, false) {
+                .Some(d) => out.push_str("end $d\n"),
+                .None => {},
+            }
+        } else {
+            return .Err("unknown op $opname")
+        }
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+
+pub fn oc_deathmsg_run_case_json(line: str, data: OcData) -> Result<str, str> {
+    let line_bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(line_bytes.view_of())
+    match oc_cursor_kind(c) {
+        .Err(e) => .Err("json ${e}"),
+        .Ok(_) => oc_deathmsg_run_case(c, data),
+    }
+}

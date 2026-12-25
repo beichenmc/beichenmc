@@ -1,0 +1,416 @@
+/// Vanilla MC 26.4 villager professions, merchant offers, reputation discounts,
+/// XP/level progression, and workstation restocking.
+namespace xb_mobs
+
+pub const VILLAGER_MAX_LEVEL: u8 = 5u8
+pub const VILLAGER_MAX_RESTOCKS_PER_DAY: u8 = 2u8
+pub const VILLAGER_DAY_TICKS: u64 = 24000
+
+/// Supported vanilla villager professions.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum VillagerProfession {
+    None
+    Farmer
+    Librarian
+    Armorer
+    Weaponsmith
+    Toolsmith
+    Cleric
+    Fletcher
+    Butcher
+    Cartographer
+    Fisherman
+    Leatherworker
+    Mason
+    Shepherd
+    Nitwit
+}
+
+pub fn VillagerProfession.folder_name(p: VillagerProfession) -> str {
+    match p {
+        .Farmer => "farmer",
+        .Librarian => "librarian",
+        .Armorer => "armorer",
+        .Weaponsmith => "weaponsmith",
+        .Toolsmith => "toolsmith",
+        .Cleric => "cleric",
+        .Fletcher => "fletcher",
+        .Butcher => "butcher",
+        .Cartographer => "cartographer",
+        .Fisherman => "fisherman",
+        .Leatherworker => "leatherworker",
+        .Mason => "mason",
+        .Shepherd => "shepherd",
+        _ => "none",
+    }
+}
+
+/// One trade offer held by a villager merchant.
+/// Non-`Copy` because string/stack fields put the struct above 64 bytes.
+pub struct MerchantOffer {
+    pub buy_a_item: str,
+    pub buy_a_count: i32,
+    pub buy_b_item: str,
+    pub buy_b_count: i32,
+    pub sell_item: str,
+    pub sell_count: i32,
+    pub sell_stack: xb_menu.ItemStack,
+    pub uses: u32,
+    pub max_uses: u32,
+    pub xp: u32,
+    pub price_multiplier: f32,
+    pub demand: i32,
+    pub special_price_diff: i32,
+    pub reward_exp: bool,
+}
+
+pub fn MerchantOffer.new(
+    buy_a_item: str,
+    buy_a_count: i32,
+    sell_item: str,
+    sell_count: i32,
+    max_uses: u32,
+    xp: u32,
+    price_multiplier: f32,
+) -> MerchantOffer {
+    MerchantOffer {
+        buy_a_item: buy_a_item.clone(),
+        buy_a_count,
+        buy_b_item: "",
+        buy_b_count: 0,
+        sell_item: sell_item.clone(),
+        sell_count,
+        sell_stack: xb_menu.ItemStack.empty(),
+        uses: 0u32,
+        max_uses,
+        xp,
+        price_multiplier,
+        demand: 0,
+        special_price_diff: 0,
+        reward_exp: true,
+    }
+}
+
+pub fn MerchantOffer.with_second_cost(
+    buy_a_item: str,
+    buy_a_count: i32,
+    buy_b_item: str,
+    buy_b_count: i32,
+    sell_item: str,
+    sell_count: i32,
+    max_uses: u32,
+    xp: u32,
+    price_multiplier: f32,
+) -> MerchantOffer {
+    MerchantOffer {
+        buy_a_item: buy_a_item.clone(),
+        buy_a_count,
+        buy_b_item: buy_b_item.clone(),
+        buy_b_count,
+        sell_item: sell_item.clone(),
+        sell_count,
+        sell_stack: xb_menu.ItemStack.empty(),
+        uses: 0u32,
+        max_uses,
+        xp,
+        price_multiplier,
+        demand: 0,
+        special_price_diff: 0,
+        reward_exp: true,
+    }
+}
+
+pub fn MerchantOffer.with_sell_stack(
+    move offer: MerchantOffer,
+    move stack: xb_menu.ItemStack,
+) -> MerchantOffer {
+    offer.sell_stack = move stack
+    offer
+}
+
+pub fn MerchantOffer.clone_offer(offer: MerchantOffer) -> MerchantOffer {
+    MerchantOffer {
+        buy_a_item: offer.buy_a_item.clone(),
+        buy_a_count: offer.buy_a_count,
+        buy_b_item: offer.buy_b_item.clone(),
+        buy_b_count: offer.buy_b_count,
+        sell_item: offer.sell_item.clone(),
+        sell_count: offer.sell_count,
+        sell_stack: xb_menu.clone_stack(offer.sell_stack),
+        uses: offer.uses,
+        max_uses: offer.max_uses,
+        xp: offer.xp,
+        price_multiplier: offer.price_multiplier,
+        demand: offer.demand,
+        special_price_diff: offer.special_price_diff,
+        reward_exp: offer.reward_exp,
+    }
+}
+
+pub fn MerchantOffer.is_disabled(offer: MerchantOffer) -> bool {
+    offer.uses >= offer.max_uses
+}
+
+/// Computes the effective primary cost after vanilla demand, `special_price_diff`,
+/// and `major_positive` gossip discount. Result is clamped to `1..=64`.
+pub fn MerchantOffer.effective_price_a(offer: MerchantOffer, major_positive: i32) -> i32 {
+    let base = offer.buy_a_count
+    let demand_floor = (base.wrapping_mul(offer.demand).to_f32() * offer.price_multiplier).floor().to_i32()
+    let demand_delta = if demand_floor > 0 { demand_floor } else { 0 }
+    let rep_discount = (major_positive.to_f32() * offer.price_multiplier).floor().to_i32()
+    let adjusted = base + demand_delta + offer.special_price_diff - rep_discount
+    xb_math.clamp_i32(adjusted, 1, 64)
+}
+
+/// Per-villager trading state, POI bindings, and player reputation map.
+pub struct VillagerData {
+    pub profession: VillagerProfession,
+    pub level: u8,
+    pub xp: u32,
+    pub offers: Vec<MerchantOffer>,
+    pub restocks_today: u8,
+    pub last_restock_tick: u64,
+    pub job_site: Option<xb_math.BlockPos>,
+    pub potential_job_site: Option<xb_math.BlockPos>,
+    pub bed_pos: Option<xb_math.BlockPos>,
+    pub gossip_major_positive: Map<str, i32>,
+    /// Raw `minor_positive` gossip value per player (weight 1, max 200).
+    pub gossip_minor_positive: Map<str, i32>,
+    /// Raw `trading` gossip value per player (weight 1, max 25).
+    pub gossip_trading: Map<str, i32>,
+    /// Player UUID waiting for a `trading` reputation event on the next tick.
+    pub pending_trade_player: Option<str>,
+}
+
+/// Minimum total XP required to reach `level` (`1..=5`).
+pub fn villager_xp_for_level(level: u8) -> u32 {
+    match level {
+        1u8 => 0u32,
+        2u8 => 10u32,
+        3u8 => 70u32,
+        4u8 => 150u32,
+        _ => 250u32,
+    }
+}
+
+/// Computes the villager level (`1..=5`) corresponding to accumulated `xp`.
+pub fn villager_level_for_xp(xp: u32) -> u8 {
+    if xp >= 250u32 {
+        5u8
+    } else if xp >= 150u32 {
+        4u8
+    } else if xp >= 70u32 {
+        3u8
+    } else if xp >= 10u32 {
+        2u8
+    } else {
+        1u8
+    }
+}
+
+pub fn VillagerData.new(profession: VillagerProfession) -> VillagerData {
+    VillagerData {
+        profession,
+        level: 1u8,
+        xp: 0u32,
+        offers: [],
+        restocks_today: 0u8,
+        last_restock_tick: 0,
+        job_site: .None,
+        potential_job_site: .None,
+        bed_pos: .None,
+        gossip_major_positive: Map.new(),
+        gossip_minor_positive: Map.new(),
+        gossip_trading: Map.new(),
+        pending_trade_player: .None,
+    }
+}
+
+pub fn VillagerData.with_job_site(
+    profession: VillagerProfession,
+    pos: xb_math.BlockPos,
+) -> VillagerData {
+    let v = VillagerData.new(profession)
+    v.job_site = .Some(pos)
+    v
+}
+
+/// Adds clamped (`0..=100`) positive trade gossip for a player UUID key.
+pub fn add_villager_gossip(mut v: VillagerData, player_uuid: str, delta: i32) {
+    let prev = v.gossip_major_positive.lookup(player_uuid) ?? 0
+    let next = xb_math.clamp_i32(prev + delta, 0, 100)
+    v.gossip_major_positive.insert(player_uuid.clone(), next)
+}
+
+/// Adds clamped (`0..=200`) minor-positive gossip for a player UUID key.
+pub fn add_villager_minor_gossip(mut v: VillagerData, player_uuid: str, delta: i32) {
+    let prev = v.gossip_minor_positive.lookup(player_uuid) ?? 0
+    let next = xb_math.clamp_i32(prev + delta, 0, 200)
+    v.gossip_minor_positive.insert(player_uuid.clone(), next)
+}
+
+/// Adds `trading` gossip (weight 1, capped at 25) for a player UUID key.
+pub fn add_villager_trading_gossip(mut v: VillagerData, player_uuid: str, delta: i32) {
+    let prev = v.gossip_trading.lookup(player_uuid) ?? 0
+    let next = xb_math.clamp_i32(prev + delta, 0, 25)
+    v.gossip_trading.insert(player_uuid.clone(), next)
+}
+
+/// Sum of weighted trade reputation (major_positive x5 + trading x1).
+pub fn villager_trade_reputation(v: VillagerData, player_uuid: str) -> i32 {
+    (v.gossip_major_positive.lookup(player_uuid) ?? 0) * 5
+        + (v.gossip_minor_positive.lookup(player_uuid) ?? 0)
+        + (v.gossip_trading.lookup(player_uuid) ?? 0)
+}
+
+/// Outcome of attempting a single villager trade.
+@derive(Show)
+pub enum TradeResult {
+    Ok {
+        sell_item: str,
+        sell_count: i32,
+        charged_a: i32,
+        charged_b: i32,
+        xp_gained: u32,
+        leveled_up: bool,
+        new_level: u8,
+    }
+    InvalidOffer
+    OutOfStock
+    InsufficientPayment
+}
+
+/// Executes one trade against `v`, enforcing `max_uses`, reputation discount,
+/// XP gain, and automatic level-up. New tier offers are generated by the
+/// server trading layer, which owns the data-driven trade registry.
+pub fn execute_trade(
+    mut v: VillagerData,
+    offer_idx: u64,
+    player_uuid: str,
+    inv_has_payment: bool,
+) -> TradeResult {
+    if offer_idx >= v.offers.len() {
+        return .InvalidOffer
+    }
+    let offer = v.offers[offer_idx]
+    if offer.is_disabled() {
+        return .OutOfStock
+    }
+    if !inv_has_payment {
+        return .InsufficientPayment
+    }
+    let rep = v.gossip_major_positive.lookup(player_uuid) ?? 0
+    let charged_a = offer.effective_price_a(rep)
+    let charged_b = offer.buy_b_count
+    let sell_item = offer.sell_item.clone()
+    let sell_count = offer.sell_count
+    let xp_gained = offer.xp
+
+    let updated = MerchantOffer {
+        buy_a_item: offer.buy_a_item.clone(),
+        buy_a_count: offer.buy_a_count,
+        buy_b_item: offer.buy_b_item.clone(),
+        buy_b_count: offer.buy_b_count,
+        sell_item: offer.sell_item.clone(),
+        sell_count: offer.sell_count,
+        sell_stack: xb_menu.clone_stack(offer.sell_stack),
+        uses: offer.uses + 1u32,
+        max_uses: offer.max_uses,
+        xp: offer.xp,
+        price_multiplier: offer.price_multiplier,
+        demand: offer.demand,
+        special_price_diff: offer.special_price_diff,
+        reward_exp: offer.reward_exp,
+    }
+    v.offers[offer_idx] = move updated
+
+    v.xp += xp_gained
+    let prev_level = v.level
+    let target_level = villager_level_for_xp(v.xp)
+    let leveled_up = false
+    if target_level > prev_level && prev_level < VILLAGER_MAX_LEVEL {
+        leveled_up = true
+        v.level = target_level
+    }
+
+    .Ok {
+        sell_item,
+        sell_count,
+        charged_a,
+        charged_b,
+        xp_gained,
+        leveled_up,
+        new_level: v.level,
+    }
+}
+
+/// Restocks all trade offers up to 2 times per Minecraft day (24,000 ticks) when a `job_site` POI is set.
+pub fn restock_villager(mut v: VillagerData, world_tick: u64) -> bool {
+    if v.profession == .None || v.profession == .Nitwit || v.job_site.is_none() {
+        return false
+    }
+    let cur_day = world_tick / VILLAGER_DAY_TICKS
+    let last_day = v.last_restock_tick / VILLAGER_DAY_TICKS
+    if cur_day != last_day {
+        // Day rollover: `catchUpDemand` resets uses and applies missed demand updates.
+        let missed = 2i32 - v.restocks_today.to_i32()
+        if missed > 0 {
+            for i in 0..v.offers.len() {
+                let upd = MerchantOffer.clone_offer(v.offers[i])
+                upd.uses = 0u32
+                v.offers[i] = move upd
+            }
+            for _ in 0..missed {
+                for i in 0..v.offers.len() {
+                    let o = v.offers[i]
+                    let upd = MerchantOffer.clone_offer(o)
+                    upd.demand = o.demand + o.uses.to_i32() * 2 - o.max_uses.to_i32()
+                    v.offers[i] = move upd
+                }
+            }
+        }
+        v.restocks_today = 0u8
+        v.last_restock_tick = world_tick
+        return true
+    }
+    if v.restocks_today >= VILLAGER_MAX_RESTOCKS_PER_DAY {
+        return false
+    }
+    if v.restocks_today > 0u8 && world_tick <= v.last_restock_tick + 2400u64 {
+        return false
+    }
+    let needs = false
+    for i in 0..v.offers.len() {
+        if v.offers[i].uses > 0u32 {
+            needs = true
+            break
+        }
+    }
+    if !needs {
+        return false
+    }
+    for i in 0..v.offers.len() {
+        let o = v.offers[i]
+        let next_demand = o.demand + o.uses.to_i32() * 2 - o.max_uses.to_i32()
+        let upd = MerchantOffer {
+            buy_a_item: o.buy_a_item.clone(),
+            buy_a_count: o.buy_a_count,
+            buy_b_item: o.buy_b_item.clone(),
+            buy_b_count: o.buy_b_count,
+            sell_item: o.sell_item.clone(),
+            sell_count: o.sell_count,
+            sell_stack: xb_menu.clone_stack(o.sell_stack),
+            uses: 0u32,
+            max_uses: o.max_uses,
+            xp: o.xp,
+            price_multiplier: o.price_multiplier,
+            demand: next_demand,
+            special_price_diff: 0,
+            reward_exp: o.reward_exp,
+        }
+        v.offers[i] = move upd
+    }
+    v.restocks_today += 1u8
+    v.last_restock_tick = world_tick
+    true
+}

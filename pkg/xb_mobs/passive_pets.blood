@@ -1,0 +1,598 @@
+/// Vanilla MC 26.4.1 pet mechanics for parrot, cat, wolf, and fox.
+/// Pure capability-free module (`caps: []`).
+namespace xb_mobs
+
+pub const PARROT_VARIANT_COUNT: u8 = 5u8
+pub const PARROT_RIDE_COOLDOWN_READY: u16 = 100u16
+pub const PARROT_PARTY_MAX_DIST_SQ: f64 = 12.0
+
+pub const CAT_VARIANT_COUNT: u8 = 11u8
+pub const CAT_GIFT_MIN_SLEEP_TICKS: u32 = 100u32
+pub const CAT_GIFT_CHANCE: f32 = 0.7f32
+pub const CAT_CREEPER_DETER_RADIUS_SQ: f64 = 36.0
+pub const CAT_PHANTOM_DETER_RADIUS_SQ: f64 = 256.0
+
+pub const WOLF_VARIANT_COUNT: u8 = 9u8
+pub const WOLF_ARMOR_MAX_DURABILITY: i32 = 64
+pub const WOLF_ARMOR_SCUTE_REPAIR: i32 = 8
+pub const WOLF_PACK_ALERT_RADIUS_SQ: f64 = 256.0
+
+pub const FOX_VARIANT_RED: u8 = 0u8
+pub const FOX_VARIANT_SNOW: u8 = 1u8
+pub const FOX_EAT_FINISH_TICKS: u16 = 600u16
+pub const FOX_POUNCE_CHARGE_TICKS: u8 = 10u8
+
+priv fn pe_strip_ns(name: str) -> view str {
+    if name.starts_with("minecraft:") {
+        name[10..name.len()]
+    } else {
+        name
+    }
+}
+
+priv fn pe_is_snow_biome(biome: str) -> bool {
+    match pe_strip_ns(biome) {
+        "snowy_taiga" => true,
+        "snowy_plains" => true,
+        "grove" => true,
+        "snowy_slopes" => true,
+        "jagged_peaks" => true,
+        "frozen_peaks" => true,
+        "ice_spikes" => true,
+        "snowy_beach" => true,
+        "frozen_river" => true,
+        "frozen_ocean" => true,
+        "deep_frozen_ocean" => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parrot
+// ---------------------------------------------------------------------------
+
+/// Per-parrot shoulder perch, mimic cooldown, and jukebox party state.
+/// Variants `0..=4`: red_blue, blue, green, yellow_blue, gray.
+/// `perched_shoulder`: `0` = none, `1` = left, `2` = right.
+@derive(Copy, Eq, Show)
+pub struct ParrotState {
+    pub variant: u8,
+    pub sitting: bool,
+    pub tamed: bool,
+    pub perched_owner_id: u32,
+    pub perched_shoulder: u8,
+    pub mimic_cooldown: u16,
+    pub ride_cooldown: u16,
+    pub party_jukebox: Option<xb_math.BlockPos>,
+}
+
+pub fn ParrotState.new(variant: u8) -> ParrotState {
+    ParrotState {
+        variant: variant % PARROT_VARIANT_COUNT,
+        sitting: false,
+        tamed: false,
+        perched_owner_id: 0u32,
+        perched_shoulder: 0u8,
+        mimic_cooldown: 0u16,
+        ride_cooldown: 0u16,
+        party_jukebox: .None,
+    }
+}
+
+/// Attempts to perch a tamed, standing parrot on its owner's empty shoulder.
+/// Left shoulder (`1`) is chosen before right (`2`). Returns `0` if unable to perch.
+pub fn parrot_try_perch(
+    mut p: ParrotState,
+    owner_id: u32,
+    left_occupied: bool,
+    right_occupied: bool,
+) -> u8 {
+    if !p.tamed || p.sitting || p.perched_shoulder != 0u8 || owner_id == 0u32 {
+        return 0u8
+    }
+    if p.ride_cooldown <= PARROT_RIDE_COOLDOWN_READY {
+        return 0u8
+    }
+    let slot = if !left_occupied {
+        1u8
+    } else if !right_occupied {
+        2u8
+    } else {
+        0u8
+    }
+    if slot == 0u8 {
+        return 0u8
+    }
+    p.perched_owner_id = owner_id
+    p.perched_shoulder = slot
+    p.ride_cooldown = 0u16
+    slot
+}
+
+/// Clears shoulder perch state and resets ride cooldown. Returns `true` if previously perched.
+pub fn parrot_dismount(mut p: ParrotState) -> bool {
+    if p.perched_shoulder == 0u8 {
+        return false
+    }
+    p.perched_owner_id = 0u32
+    p.perched_shoulder = 0u8
+    p.ride_cooldown = 0u16
+    true
+}
+
+/// True when owner conditions force perched parrots to dismount.
+pub fn parrot_should_dismount(
+    owner_fall_distance: f32,
+    owner_in_water: bool,
+    owner_sleeping: bool,
+    owner_flying: bool,
+    owner_took_damage: bool,
+) -> bool {
+    owner_fall_distance > 0.5f32
+        || owner_in_water
+        || owner_sleeping
+        || owner_flying
+        || owner_took_damage
+}
+
+/// Exact Vanilla 26.4.1 parrot imitation sound table (41 entries).
+/// `CaveSpider` reuses the spider imitation sound.
+pub fn parrot_mimic_sound_for_hostile(kind: MobKind) -> Option<str> {
+    match kind {
+        .Blaze => .Some("minecraft:entity.parrot.imitate.blaze"),
+        .Bogged => .Some("minecraft:entity.parrot.imitate.bogged"),
+        .Breeze => .Some("minecraft:entity.parrot.imitate.breeze"),
+        .CamelHusk => .Some("minecraft:entity.parrot.imitate.camel_husk"),
+        .CaveSpider => .Some("minecraft:entity.parrot.imitate.spider"),
+        .Creaking => .Some("minecraft:entity.parrot.imitate.creaking"),
+        .Creeper => .Some("minecraft:entity.parrot.imitate.creeper"),
+        .Drowned => .Some("minecraft:entity.parrot.imitate.drowned"),
+        .ElderGuardian => .Some("minecraft:entity.parrot.imitate.elder_guardian"),
+        .EnderDragon => .Some("minecraft:entity.parrot.imitate.ender_dragon"),
+        .Endermite => .Some("minecraft:entity.parrot.imitate.endermite"),
+        .Evoker => .Some("minecraft:entity.parrot.imitate.evoker"),
+        .Ghast => .Some("minecraft:entity.parrot.imitate.ghast"),
+        .Guardian => .Some("minecraft:entity.parrot.imitate.guardian"),
+        .Hoglin => .Some("minecraft:entity.parrot.imitate.hoglin"),
+        .Husk => .Some("minecraft:entity.parrot.imitate.husk"),
+        .Illusioner => .Some("minecraft:entity.parrot.imitate.illusioner"),
+        .MagmaCube => .Some("minecraft:entity.parrot.imitate.magma_cube"),
+        .Parched => .Some("minecraft:entity.parrot.imitate.parched"),
+        .Phantom => .Some("minecraft:entity.parrot.imitate.phantom"),
+        .Piglin => .Some("minecraft:entity.parrot.imitate.piglin"),
+        .PiglinBrute => .Some("minecraft:entity.parrot.imitate.piglin_brute"),
+        .Pillager => .Some("minecraft:entity.parrot.imitate.pillager"),
+        .Ravager => .Some("minecraft:entity.parrot.imitate.ravager"),
+        .Shulker => .Some("minecraft:entity.parrot.imitate.shulker"),
+        .Silverfish => .Some("minecraft:entity.parrot.imitate.silverfish"),
+        .Skeleton => .Some("minecraft:entity.parrot.imitate.skeleton"),
+        .Slime => .Some("minecraft:entity.parrot.imitate.slime"),
+        .Spider => .Some("minecraft:entity.parrot.imitate.spider"),
+        .Stray => .Some("minecraft:entity.parrot.imitate.stray"),
+        .Vex => .Some("minecraft:entity.parrot.imitate.vex"),
+        .Vindicator => .Some("minecraft:entity.parrot.imitate.vindicator"),
+        .Warden => .Some("minecraft:entity.parrot.imitate.warden"),
+        .Witch => .Some("minecraft:entity.parrot.imitate.witch"),
+        .Wither => .Some("minecraft:entity.parrot.imitate.wither"),
+        .WitherSkeleton => .Some("minecraft:entity.parrot.imitate.wither_skeleton"),
+        .Zoglin => .Some("minecraft:entity.parrot.imitate.zoglin"),
+        .Zombie => .Some("minecraft:entity.parrot.imitate.zombie"),
+        .ZombieHorse => .Some("minecraft:entity.parrot.imitate.zombie_horse"),
+        .ZombieNautilus => .Some("minecraft:entity.parrot.imitate.zombie_nautilus"),
+        .ZombieVillager => .Some("minecraft:entity.parrot.imitate.zombie_villager"),
+        _ => .None,
+    }
+}
+
+/// Clears a parrot's jukebox link if stopped or beyond 3.46 blocks (`dist_sq > 12.0`).
+pub fn parrot_check_party(
+    mut p: ParrotState,
+    px: f64,
+    py: f64,
+    pz: f64,
+    jukebox_playing: bool,
+) {
+    let .Some(jpos) = p.party_jukebox else { return }
+    if !jukebox_playing {
+        p.party_jukebox = .None
+        return
+    }
+    let dx = px - (jpos.x.to_f64() + 0.5)
+    let dy = py - (jpos.y.to_f64() + 0.5)
+    let dz = pz - (jpos.z.to_f64() + 0.5)
+    if (dx * dx + dy * dy + dz * dz) > PARROT_PARTY_MAX_DIST_SQ {
+        p.party_jukebox = .None
+    }
+}
+
+/// Advances parrot ride/mimic cooldowns by one tick. Returns `true` when mimic cooldown hits zero.
+pub fn parrot_tick(mut p: ParrotState) -> bool {
+    if p.perched_shoulder == 0u8 && p.ride_cooldown < std.u16.MAX {
+        p.ride_cooldown += 1u16
+    }
+    if p.mimic_cooldown > 0u16 {
+        p.mimic_cooldown -= 1u16
+        return p.mimic_cooldown == 0u16
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Cat
+// ---------------------------------------------------------------------------
+
+/// Per-cat variant (`0..=10`), collar dye (`0..=15`), sleep-on-owner, and gift state.
+@derive(Copy, Eq, Show)
+pub struct CatState {
+    pub variant: u8,
+    pub collar_color: u8,
+    pub sitting: bool,
+    pub tamed: bool,
+    pub lying_on_owner: bool,
+    pub morning_gift_ready: bool,
+}
+
+pub fn CatState.new(variant: u8) -> CatState {
+    CatState {
+        variant: variant % CAT_VARIANT_COUNT,
+        collar_color: 14u8,
+        sitting: false,
+        tamed: false,
+        lying_on_owner: false,
+        morning_gift_ready: false,
+    }
+}
+
+/// Rolls the exact vanilla cat morning gift table (weights 10/10/10/10/10/10/2, total 62).
+pub fn cat_roll_morning_gift(mut rng: xb_rng.LegacyRandom) -> str {
+    let pick = rng.next_int_bounded(62)
+    if pick < 10 {
+        "rabbit_hide"
+    } else if pick < 20 {
+        "rabbit_foot"
+    } else if pick < 30 {
+        "chicken"
+    } else if pick < 40 {
+        "feather"
+    } else if pick < 50 {
+        "rotten_flesh"
+    } else if pick < 60 {
+        "string"
+    } else {
+        "phantom_membrane"
+    }
+}
+
+/// Evaluates owner wake-up: if the tamed cat was lying on the owner after >= 100 sleep ticks,
+/// rolls a 70% chance to yield a vanilla morning gift item name.
+pub fn cat_on_owner_wake(
+    mut c: CatState,
+    owner_sleep_ticks: u32,
+    mut rng: xb_rng.LegacyRandom,
+) -> Option<str> {
+    let was_lying = c.lying_on_owner
+    c.lying_on_owner = false
+    if !c.tamed || !was_lying || owner_sleep_ticks < CAT_GIFT_MIN_SLEEP_TICKS {
+        return .None
+    }
+    if rng.next_float() < CAT_GIFT_CHANCE {
+        c.morning_gift_ready = true
+        return .Some(cat_roll_morning_gift(mut rng))
+    }
+    .None
+}
+
+/// True when a creeper is within 6.0 horizontal blocks of a cat (flee and cancel swell).
+pub fn cat_deters_creeper(cat_x: f64, cat_z: f64, creeper_x: f64, creeper_z: f64) -> bool {
+    let dx = cat_x - creeper_x
+    let dz = cat_z - creeper_z
+    (dx * dx + dz * dz) <= CAT_CREEPER_DETER_RADIUS_SQ
+}
+
+/// True when a phantom's squared distance to a cat is within 16.0 blocks (`dist_sq <= 256.0`).
+pub fn cat_deters_phantom(dist_sq: f64) -> bool {
+    dist_sq <= CAT_PHANTOM_DETER_RADIUS_SQ
+}
+
+// ---------------------------------------------------------------------------
+// Wolf
+// ---------------------------------------------------------------------------
+
+/// Per-wolf biome variant (`0..=8`), collar dye, wolf armor, and pack anger state.
+@derive(Copy, Eq, Show)
+pub struct WolfState {
+    pub variant: u8,
+    pub collar_color: u8,
+    pub sitting: bool,
+    pub tamed: bool,
+    pub has_armor: bool,
+    pub armor_durability: i32,
+    pub armor_crack_stage: u8,
+    pub pack_anger_target: u32,
+    pub pack_anger_ticks: u16,
+}
+
+pub fn WolfState.new(variant: u8) -> WolfState {
+    WolfState {
+        variant: variant % WOLF_VARIANT_COUNT,
+        collar_color: 14u8,
+        sitting: false,
+        tamed: false,
+        has_armor: false,
+        armor_durability: 0,
+        armor_crack_stage: 0u8,
+        pack_anger_target: 0u32,
+        pack_anger_ticks: 0u16,
+    }
+}
+
+/// Maps a biome name (with or without `minecraft:`) to its vanilla wolf variant (`0..=8`).
+pub fn wolf_variant_for_biome(biome: str) -> u8 {
+    match pe_strip_ns(biome) {
+        "savanna_plateau" => 1u8,
+        "windswept_savanna" => 1u8,
+        "grove" => 2u8,
+        "old_growth_pine_taiga" => 3u8,
+        "snowy_taiga" => 4u8,
+        "sparse_jungle" => 5u8,
+        "forest" => 6u8,
+        "old_growth_spruce_taiga" => 7u8,
+        "wooded_badlands" => 8u8,
+        _ => 0u8,
+    }
+}
+
+/// Computes wolf armor crack stage (`0` none, `1` <=48, `2` <=32, `3` <=16).
+pub fn wolf_crack_stage(durability: i32) -> u8 {
+    if durability <= 16 {
+        3u8
+    } else if durability <= 32 {
+        2u8
+    } else if durability <= 48 {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+/// Equips full-durability wolf armor on a tamed unarmored wolf.
+pub fn wolf_equip_armor(mut w: WolfState) -> bool {
+    if !w.tamed || w.has_armor {
+        return false
+    }
+    w.has_armor = true
+    w.armor_durability = WOLF_ARMOR_MAX_DURABILITY
+    w.armor_crack_stage = 0u8
+    true
+}
+
+/// Shears wolf armor off the wolf, returning its remaining durability if worn.
+pub fn wolf_shear_armor(mut w: WolfState) -> Option<i32> {
+    if !w.has_armor {
+        return .None
+    }
+    let rem = w.armor_durability
+    w.has_armor = false
+    w.armor_durability = 0
+    w.armor_crack_stage = 0u8
+    .Some(rem)
+}
+
+/// Repairs worn damaged wolf armor by +8 durability using one armadillo scute.
+/// Callers implementing player interaction also gate on `w.sitting`.
+pub fn wolf_repair_armor_with_scute(mut w: WolfState) -> bool {
+    if !w.has_armor || w.armor_durability >= WOLF_ARMOR_MAX_DURABILITY {
+        return false
+    }
+    let next = w.armor_durability + WOLF_ARMOR_SCUTE_REPAIR
+    w.armor_durability = if next > WOLF_ARMOR_MAX_DURABILITY {
+        WOLF_ARMOR_MAX_DURABILITY
+    } else {
+        next
+    }
+    w.armor_crack_stage = wolf_crack_stage(w.armor_durability)
+    true
+}
+
+/// Absorbs incoming damage with worn wolf armor unless bypassed.
+/// Returns `(leftover_damage, armor_broken, new_crack_stage)`.
+/// When wolf armor breaks it absorbs the triggering hit completely (leftover `0.0`).
+pub fn wolf_absorb_damage_with_armor(
+    mut w: WolfState,
+    raw_damage: f32,
+    bypasses_wolf_armor: bool,
+) -> (f32, bool, u8) {
+    if !w.has_armor || bypasses_wolf_armor || raw_damage <= 0.0f32 {
+        return (raw_damage, false, w.armor_crack_stage)
+    }
+    let loss = raw_damage.ceil().to_i32()
+    if loss < w.armor_durability {
+        w.armor_durability -= loss
+        w.armor_crack_stage = wolf_crack_stage(w.armor_durability)
+        (0.0f32, false, w.armor_crack_stage)
+    } else {
+        w.has_armor = false
+        w.armor_durability = 0
+        w.armor_crack_stage = 0u8
+        (0.0f32, true, 0u8)
+    }
+}
+
+/// Returns entity IDs of untamed wolves within 16.0 blocks to alert into pack anger.
+pub fn wolf_alert_pack(
+    wolf_ids: [u32],
+    wolf_xs: [f64],
+    wolf_zs: [f64],
+    tamed_flags: [bool],
+    src_x: f64,
+    src_z: f64,
+    target_id: u32,
+) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if target_id == 0u32 {
+        return out
+    }
+    let n = wolf_ids.len()
+    for i in 0..n {
+        if i >= wolf_xs.len() || i >= wolf_zs.len() || i >= tamed_flags.len() {
+            break
+        }
+        if tamed_flags[i] {
+            continue
+        }
+        let dx = wolf_xs[i] - src_x
+        let dz = wolf_zs[i] - src_z
+        if (dx * dx + dz * dz) <= WOLF_PACK_ALERT_RADIUS_SQ {
+            out.push(wolf_ids[i])
+        }
+    }
+    out
+}
+
+/// Advances wolf pack anger countdown by one tick.
+pub fn wolf_tick(mut w: WolfState) {
+    if w.pack_anger_ticks > 0u16 {
+        w.pack_anger_ticks -= 1u16
+        if w.pack_anger_ticks == 0u16 {
+            w.pack_anger_target = 0u32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fox
+// ---------------------------------------------------------------------------
+
+/// Per-fox coat variant (`0` red, `1` snow), posture, trusted entities, and eating state.
+@derive(Copy, Eq, Show)
+pub struct FoxState {
+    pub variant: u8,
+    pub sleeping: bool,
+    pub crouching: bool,
+    pub pouncing: bool,
+    pub pounce_charge: u8,
+    pub sitting: bool,
+    pub trusted_a: u32,
+    pub trusted_b: u32,
+    pub berry_cooldown: u16,
+    pub eat_ticks: u16,
+    pub holding_item_id: u32,
+}
+
+pub fn FoxState.new(variant: u8) -> FoxState {
+    FoxState {
+        variant: if variant == FOX_VARIANT_SNOW { FOX_VARIANT_SNOW } else { FOX_VARIANT_RED },
+        sleeping: false,
+        crouching: false,
+        pouncing: false,
+        pounce_charge: 0u8,
+        sitting: false,
+        trusted_a: 0u32,
+        trusted_b: 0u32,
+        berry_cooldown: 0u16,
+        eat_ticks: 0u16,
+        holding_item_id: 0u32,
+    }
+}
+
+/// Selects red (`0`) or snow (`1`) fox variant for the given biome.
+pub fn fox_variant_for_biome(biome: str) -> u8 {
+    if pe_is_snow_biome(biome) { FOX_VARIANT_SNOW } else { FOX_VARIANT_RED }
+}
+
+/// Adds a trusted entity ID to the fox's two-slot trust list.
+/// Returns `true` if the list changed.
+pub fn fox_add_trusted(mut f: FoxState, entity_id: u32) -> bool {
+    if entity_id == 0u32 || f.trusted_a == entity_id || f.trusted_b == entity_id {
+        return false
+    }
+    if f.trusted_a == 0u32 {
+        f.trusted_a = entity_id
+    } else if f.trusted_b == 0u32 {
+        f.trusted_b = entity_id
+    } else {
+        f.trusted_b = f.trusted_a
+        f.trusted_a = entity_id
+    }
+    true
+}
+
+/// True when `entity_id` is stored in either fox trust slot.
+pub fn fox_is_trusted(f: FoxState, entity_id: u32) -> bool {
+    entity_id != 0u32 && (f.trusted_a == entity_id || f.trusted_b == entity_id)
+}
+
+/// True when a fox should sleep (daytime, sheltered from sky, and no nearby threat).
+pub fn fox_should_sleep(is_day: bool, sky_exposed: bool, has_threat: bool) -> bool {
+    is_day && !sky_exposed && !has_threat
+}
+
+/// True when a fox can begin or continue a pounce leap.
+pub fn fox_can_pounce(f: FoxState, on_ground: bool, in_water: bool) -> bool {
+    !f.sleeping && !f.sitting && !f.pouncing && on_ground && !in_water
+}
+
+/// Advances crouch-charge and emits pounce launch velocity `(vx, vy, vz)` when ready.
+pub fn fox_step_pounce(
+    mut f: FoxState,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> Option<(f64, f64, f64)> {
+    if f.sleeping || f.sitting || f.pouncing {
+        return .None
+    }
+    f.crouching = true
+    f.pounce_charge += 1u8
+    if f.pounce_charge < FOX_POUNCE_CHARGE_TICKS {
+        return .None
+    }
+    f.pouncing = true
+    f.crouching = false
+    f.pounce_charge = 0u8
+    let horiz_sq = dx * dx + dz * dz
+    let inv = if horiz_sq > 1.0e-8 { xb_math.fast_inv_sqrt(horiz_sq) } else { 0.0 }
+    let vx = dx * inv * 0.6
+    let vz = dz * inv * 0.6
+    let vy = xb_math.clamp_f64(0.65 + dy * 0.1, 0.55, 0.95)
+    .Some((vx, vy, vz))
+}
+
+/// Harvests a sweet berry bush: age 2 yields 1..=2 berries, age 3 yields 2..=3, resetting age to 1.
+/// Returns `(berries_yielded, new_bush_age)`.
+pub fn fox_harvest_sweet_berries(bush_age: u8, mut rng: xb_rng.LegacyRandom) -> (u8, u8) {
+    if bush_age < 2u8 {
+        return (0u8, bush_age)
+    }
+    let bonus = if bush_age >= 3u8 { 1u8 } else { 0u8 }
+    let count = 1u8 + rng.next_int_bounded(2).to_u8() + bonus
+    (count, 1u8)
+}
+
+/// Advances fox sleep-wake, crouch, berry cooldown, and held-food eating timers.
+/// Returns `true` if the fox finished eating its held item this tick.
+pub fn fox_tick(
+    mut f: FoxState,
+    thundering: bool,
+    in_water: bool,
+    has_target: bool,
+) -> bool {
+    if thundering || in_water || has_target {
+        f.sleeping = false
+    }
+    if in_water || f.sleeping {
+        f.sitting = false
+    }
+    if f.berry_cooldown > 0u16 {
+        f.berry_cooldown -= 1u16
+    }
+    if f.holding_item_id != 0u32 && !f.sleeping && !has_target {
+        f.eat_ticks += 1u16
+        if f.eat_ticks > FOX_EAT_FINISH_TICKS {
+            f.eat_ticks = 0u16
+            f.holding_item_id = 0u32
+            return true
+        }
+    }
+    false
+}

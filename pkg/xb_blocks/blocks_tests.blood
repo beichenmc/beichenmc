@@ -1,0 +1,307 @@
+/// Unit tests, zero-alloc `@budget` check, and VM fuzz test for `xb_blocks`.
+namespace xb_blocks
+
+priv fn new_test_world() -> xb_world_core.WorldMap {
+    let world = xb_world_core.WorldMap.new()
+    let c0 = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_void(c0, 0, 2, 1u32)
+    world
+}
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bench_destroy_progress_zero_alloc(meta: BlockMeta) -> f32 {
+    let tool = ToolSpec.new(ToolKind.Pickaxe, ToolTier.Diamond, 5u8)
+    destroy_progress_per_tick(meta, tool, 2u8, 0u8, MiningEnv.normal())
+}
+
+// ---------------------------------------------------------------------------
+// Harvest & tool tier tests
+// ---------------------------------------------------------------------------
+
+test "harvest tool tiers and drop eligibility match vanilla MC 26.4" {
+    let tbl = BlockSemanticsTable.default_fallback()
+    let stone = tbl.meta(tbl.ids.stone)
+    let iron = tbl.meta(tbl.ids.iron_ore)
+    let diamond = tbl.meta(tbl.ids.diamond_ore)
+    let obsidian = tbl.meta(tbl.ids.obsidian)
+
+    assert !can_harvest_drops(stone, ToolKind.Hand, ToolTier.None)
+    assert can_harvest_drops(stone, ToolKind.Pickaxe, ToolTier.Wood)
+    assert can_harvest_drops(stone, ToolKind.Pickaxe, ToolTier.Gold)
+
+    assert !can_harvest_drops(iron, ToolKind.Pickaxe, ToolTier.Wood)
+    assert !can_harvest_drops(iron, ToolKind.Pickaxe, ToolTier.Gold)
+    assert can_harvest_drops(iron, ToolKind.Pickaxe, ToolTier.Stone)
+
+    assert !can_harvest_drops(diamond, ToolKind.Pickaxe, ToolTier.Stone)
+    assert can_harvest_drops(diamond, ToolKind.Pickaxe, ToolTier.Iron)
+
+    assert !can_harvest_drops(obsidian, ToolKind.Pickaxe, ToolTier.Iron)
+    assert can_harvest_drops(obsidian, ToolKind.Pickaxe, ToolTier.Diamond)
+    assert can_harvest_drops(obsidian, ToolKind.Pickaxe, ToolTier.Netherite)
+}
+
+test "harvest speed multipliers, Efficiency V, bedrock unbreakable, and instabreak" {
+    let tbl = BlockSemanticsTable.default_fallback()
+    assert approx_eq(ToolTier.None.speed_multiplier(), 1.0f32, 1.0e-5f32)
+    assert approx_eq(ToolTier.Wood.speed_multiplier(), 2.0f32, 1.0e-5f32)
+    assert approx_eq(ToolTier.Stone.speed_multiplier(), 4.0f32, 1.0e-5f32)
+    assert approx_eq(ToolTier.Iron.speed_multiplier(), 6.0f32, 1.0e-5f32)
+    assert approx_eq(ToolTier.Diamond.speed_multiplier(), 8.0f32, 1.0e-5f32)
+    assert approx_eq(ToolTier.Netherite.speed_multiplier(), 9.0f32, 1.0e-5f32)
+    assert approx_eq(ToolTier.Gold.speed_multiplier(), 12.0f32, 1.0e-5f32)
+
+    let bedrock = tbl.meta(tbl.ids.bedrock)
+    let diamond_pick = ToolSpec.new(ToolKind.Pickaxe, ToolTier.Diamond, 0u8)
+    assert break_ticks_required(bedrock, diamond_pick, 0u8, 0u8, MiningEnv.normal()) is .None
+
+    let wheat = tbl.meta(tbl.ids.wheat)
+    assert break_ticks_required(wheat, ToolSpec.hand(), 0u8, 0u8, MiningEnv.normal()) is .Some(0u32)
+
+    // Obsidian (50.0) with Diamond pick (8.0) -> 8 / 50 / 30 = 0.0053333 -> 188 ticks.
+    let obsidian = tbl.meta(tbl.ids.obsidian)
+    let obs_ticks = break_ticks_required(obsidian, diamond_pick, 0u8, 0u8, MiningEnv.normal())
+    assert obs_ticks is .Some(188u32)
+
+    // Obsidian with Diamond Pickaxe + Efficiency V (8 + 26 = 34.0) -> 34 / 50 / 30 -> 45 ticks.
+    let eff5_pick = ToolSpec.new(ToolKind.Pickaxe, ToolTier.Diamond, 5u8)
+    let eff5_ticks = break_ticks_required(obsidian, eff5_pick, 0u8, 0u8, MiningEnv.normal())
+    assert eff5_ticks is .Some(45u32)
+
+    // Stone (1.5) with Iron Pickaxe (6.0) -> 6 / 1.5 / 30 = 0.13333 -> 8 ticks.
+    let stone = tbl.meta(tbl.ids.stone)
+    let iron_pick = ToolSpec.new(ToolKind.Pickaxe, ToolTier.Iron, 0u8)
+    assert break_ticks_required(stone, iron_pick, 0u8, 0u8, MiningEnv.normal()) is .Some(8u32)
+
+    // Underwater & airborne penalty divides by 25.
+    let normal_p = destroy_progress_per_tick(stone, iron_pick, 0u8, 0u8, MiningEnv.normal())
+    let pen_p = destroy_progress_per_tick(stone, iron_pick, 0u8, 0u8, MiningEnv.underwater_airborne())
+    assert approx_eq(normal_p / pen_p, 25.0f32, 1.0e-3f32)
+}
+
+test "destroy_progress_per_tick satisfies @budget(max_heap_allocs: 0)" {
+    let tbl = BlockSemanticsTable.default_fallback()
+    let obsidian = tbl.meta(tbl.ids.obsidian)
+    let p = bench_destroy_progress_zero_alloc(obsidian)
+    assert p > 0.0f32
+}
+
+// ---------------------------------------------------------------------------
+// updateShape & neighborChanged tests
+// ---------------------------------------------------------------------------
+
+test "updateShape order and torch pop cascade" {
+    assert update_shape_order_at(0) == xb_math.Direction.West
+    assert update_shape_order_at(1) == xb_math.Direction.East
+    assert update_shape_order_at(2) == xb_math.Direction.North
+    assert update_shape_order_at(3) == xb_math.Direction.South
+    assert update_shape_order_at(4) == xb_math.Direction.Down
+    assert update_shape_order_at(5) == xb_math.Direction.Up
+
+    let tbl = BlockSemanticsTable.default_fallback()
+    let world = new_test_world()
+    let base_pos = xb_math.BlockPos.new(4, 5, 4)
+    let torch_pos = xb_math.BlockPos.new(4, 6, 4)
+    let snow_pos = xb_math.BlockPos.new(4, 7, 4)
+
+    let _ = world.set_block(base_pos, tbl.ids.stone)
+    let _ = world.set_block(torch_pos, tbl.ids.torch)
+    let _ = world.set_block(snow_pos, tbl.ids.snow)
+
+    // Remove stone beneath torch; cascade pops torch then snow!
+    let _ = world.set_block(base_pos, tbl.ids.air)
+    let edits: Vec<BlockEditEvent> = []
+    let drops: Vec<BlockDropSpec> = []
+    propagate_neighbor_updates(mut world, tbl, base_pos, DEFAULT_MAX_UPDATE_DEPTH, mut edits, mut drops)
+
+    assert world.get_block(torch_pos) == tbl.ids.air
+    assert world.get_block(snow_pos) == tbl.ids.air
+    assert edits.len() == 2
+    assert drops.len() == 2
+    assert drops[0].item_name == "minecraft:torch"
+    assert drops[1].item_name == "minecraft:snowball"
+}
+
+// ---------------------------------------------------------------------------
+// Falling blocks tests
+// ---------------------------------------------------------------------------
+
+test "falling sand lands on stone, breaks on torch, and anvil deals capped fall damage" {
+    let tbl = BlockSemanticsTable.default_fallback()
+    let world = new_test_world()
+    assert can_fall_through(tbl, tbl.ids.air)
+    assert can_fall_through(tbl, tbl.ids.water)
+    assert can_fall_through(tbl, tbl.ids.lava)
+    assert can_fall_through(tbl, tbl.ids.fire)
+    assert !can_fall_through(tbl, tbl.ids.stone)
+
+    // Sand falls from y=10 onto stone at y=5 -> lands at y=6.
+    let _ = world.set_block(xb_math.BlockPos.new(2, 5, 2), tbl.ids.stone)
+    let _ = world.set_block(xb_math.BlockPos.new(2, 10, 2), tbl.ids.sand)
+    let .Some(fb) = check_spawn_falling(mut world, tbl, xb_math.BlockPos.new(2, 10, 2)) else {
+        assert false
+        return
+    }
+    assert world.get_block(xb_math.BlockPos.new(2, 10, 2)) == tbl.ids.air
+
+    let landed = false
+    for _ in 0..100 {
+        let res = step_falling_block(mut fb, mut world, tbl)
+        if res is .Landed { pos, state_id, anvil_damage } {
+            assert pos == xb_math.BlockPos.new(2, 6, 2)
+            assert state_id == tbl.ids.sand
+            assert anvil_damage == 0u32
+            landed = true
+            break
+        }
+    }
+    assert landed
+    assert world.get_block(xb_math.BlockPos.new(2, 6, 2)) == tbl.ids.sand
+
+    // Sand falls onto torch at y=6 -> breaks to drop.
+    let _ = world.set_block(xb_math.BlockPos.new(5, 5, 5), tbl.ids.stone)
+    let _ = world.set_block(xb_math.BlockPos.new(5, 6, 5), tbl.ids.torch)
+    let _ = world.set_block(xb_math.BlockPos.new(5, 10, 5), tbl.ids.sand)
+    let .Some(fb2) = check_spawn_falling(mut world, tbl, xb_math.BlockPos.new(5, 10, 5)) else {
+        assert false
+        return
+    }
+    let broke = false
+    for _ in 0..100 {
+        let res = step_falling_block(mut fb2, mut world, tbl)
+        if res is .BrokenToDrop { pos, state_id } {
+            assert pos == xb_math.BlockPos.new(5, 6, 5)
+            assert state_id == tbl.ids.sand
+            broke = true
+            break
+        }
+    }
+    assert broke
+
+    // Anvil falling 10 blocks -> floor(10 - 1) * 2 = 18; 30 blocks -> capped at 40.
+    assert compute_anvil_fall_damage(10.0) == 18u32
+    assert compute_anvil_fall_damage(30.0) == 40u32
+    let _ = world.set_block(xb_math.BlockPos.new(9, 5, 9), tbl.ids.stone)
+    let _ = world.set_block(xb_math.BlockPos.new(9, 16, 9), tbl.ids.anvil)
+    let .Some(fb_anvil) = check_spawn_falling(mut world, tbl, xb_math.BlockPos.new(9, 16, 9)) else {
+        assert false
+        return
+    }
+    let anvil_ok = false
+    for _ in 0..120 {
+        let res = step_falling_block(mut fb_anvil, mut world, tbl)
+        if res is .Landed { pos, state_id, anvil_damage } {
+            assert pos == xb_math.BlockPos.new(9, 6, 9)
+            assert state_id == tbl.ids.anvil
+            assert anvil_damage == 18u32
+            anvil_ok = true
+            break
+        }
+    }
+    assert anvil_ok
+}
+
+// ---------------------------------------------------------------------------
+// Random ticks tests
+// ---------------------------------------------------------------------------
+
+priv fn pick_fuzz_block(tbl: BlockSemanticsTable, mut t: std.Tape) -> u32 {
+    let k = t.pick(8u64)
+    if k == 0u64 { tbl.ids.air }
+    else if k == 1u64 { tbl.ids.stone }
+    else if k == 2u64 { tbl.ids.torch }
+    else if k == 3u64 { tbl.ids.snow }
+    else if k == 4u64 { tbl.ids.fence }
+    else if k == 5u64 { tbl.ids.pane }
+    else if k == 6u64 { tbl.ids.wheat }
+    else { tbl.ids.tall_grass }
+}
+
+test "fuzz bounded neighbor updates terminate cleanly without looping" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let tbl = BlockSemanticsTable.default_fallback()
+    let world = new_test_world()
+    let placements = random.uint_span(4u64, 24u64)
+    for _ in 0..placements {
+        let x = random.int_span(2i64, 8i64).to_i32()
+        let y = random.int_span(2i64, 8i64).to_i32()
+        let z = random.int_span(2i64, 8i64).to_i32()
+        let st = pick_fuzz_block(tbl, mut random)
+        let _ = world.set_block(xb_math.BlockPos.new(x, y, z), st)
+    }
+
+    let ox = random.int_span(2i64, 8i64).to_i32()
+    let oy = random.int_span(2i64, 8i64).to_i32()
+    let oz = random.int_span(2i64, 8i64).to_i32()
+    let origin = xb_math.BlockPos.new(ox, oy, oz)
+    let _ = world.set_block(origin, tbl.ids.air)
+
+    let edits: Vec<BlockEditEvent> = []
+    let drops: Vec<BlockDropSpec> = []
+    propagate_neighbor_updates(mut world, tbl, origin, 32u32, mut edits, mut drops)
+
+    assert edits.len() <= 4096
+    for i in 0..edits.len() {
+        let ev = edits[i]
+        assert ev.old_state != ev.new_state
+    }
+}
+
+test "falling block sweep prevents tunneling and anvil uses ceil fall damage" {
+    let tbl = BlockSemanticsTable.default_fallback()
+    let world = new_test_world()
+
+    // Fractional anvil fall damage: ceil(2.2 - 1.0) * 2 = 4 (floor would give 2).
+    assert compute_anvil_fall_damage(2.2) == 4u32
+    assert compute_anvil_fall_damage(10.0) == 18u32
+    assert compute_anvil_fall_damage(30.0) == 40u32
+
+    // Floor at y=5; falling sand at y=7 with terminal velocity vy=-2.0 must NOT tunnel through y=5!
+    let _ = world.set_block(xb_math.BlockPos.new(3, 5, 3), tbl.ids.stone)
+    let fb = FallingBlockEntity {
+        pos_x: 3.5,
+        pos_y: 7.0,
+        pos_z: 3.5,
+        vy: -2.0,
+        state_id: tbl.ids.sand,
+        start_y: 40.0,
+        fall_ticks: 50u32,
+        hurt_entities: false,
+        alive: true,
+    }
+    let (res, old_st) = step_falling_block_with_old(mut fb, mut world, tbl)
+    assert res is .Landed { pos: xb_math.BlockPos { x: 3, y: 6, z: 3 }, state_id: _, anvil_damage: _ }
+    assert old_st == tbl.ids.air
+    assert world.get_block(xb_math.BlockPos.new(3, 6, 3)) == tbl.ids.sand
+}
+
+test "wheat pops on stone because it requires farmland" {
+    let tbl = BlockSemanticsTable.default_fallback()
+    let world = new_test_world()
+    let stone_pos = xb_math.BlockPos.new(4, 5, 4)
+    let wheat_pos = xb_math.BlockPos.new(4, 6, 4)
+    let _ = world.set_block(stone_pos, tbl.ids.stone)
+    let _ = world.set_block(wheat_pos, tbl.ids.wheat)
+    assert apply_update_shape(world, tbl, wheat_pos, xb_math.Direction.Down) == .Some(tbl.ids.air)
+    let _ = world.set_block(stone_pos, tbl.ids.farmland_moist)
+    assert apply_update_shape(world, tbl, wheat_pos, xb_math.Direction.Down).is_none()
+}
+
+test "blast-proof generic blocks keep high blast resistance and real drop names" {
+    let tbl = BlockSemanticsTable.default_fallback()
+    // 89=netherite_block, 90=ancient_debris, 93=end_portal_frame, 100=enchanting_table, 101=ender_chest
+    assert tbl.meta(89u32).blast_resistance >= 1200.0f32
+    assert tbl.meta(90u32).blast_resistance >= 1200.0f32
+    assert tbl.meta(93u32).blast_resistance >= 3600000.0f32
+    assert tbl.meta(100u32).blast_resistance >= 1200.0f32
+    assert tbl.meta(101u32).blast_resistance >= 1200.0f32
+    assert tbl.drop_item_name(89u32) == "minecraft:netherite_block"
+    assert tbl.drop_item_name(90u32) == "minecraft:ancient_debris"
+    assert tbl.drop_item_name(93u32) == "minecraft:end_portal_frame"
+    assert tbl.drop_item_name(100u32) == "minecraft:enchanting_table"
+    assert tbl.drop_item_name(101u32) == "minecraft:ender_chest"
+}

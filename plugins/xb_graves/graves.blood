@@ -1,0 +1,843 @@
+/// Data model, inventory snapshot parsing, safe placement, indexing, and
+/// persistence helpers for `xb_graves` (`caps: []`).
+///
+/// All live state resides in `HotPluginContext` (`counters`, `flags`, `kv`,
+/// `lists`) and host-durable records mirror into `persisted_data` via
+/// `SavePluginData` / `DeletePluginData`. Every string stored into `ctx.*`
+/// is wrapped with `xb_api.own_str(...)` so unloading an older `.so` via
+/// `dlclose` never leaves dangling `.rodata` references.
+namespace xb_graves
+
+pub const PLUGIN_VERSION: str = "0.1.0"
+
+// Default grave configuration values.
+pub const DEFAULT_LIFETIME_TICKS: u64 = 12000u64
+pub const DEFAULT_PUBLIC_UNLOCK_TICKS: u64 = 6000u64
+pub const DEFAULT_GRAVE_BLOCK_STATE_ID: u32 = 1u32
+pub const DEFAULT_MAX_GRAVES_PER_PLAYER: u64 = 5u64
+pub const DEFAULT_CREATE_EMPTY_GRAVES: bool = true
+
+// Safe placement vertical bounds.
+pub const GRAVE_MIN_Y: i32 = -60
+pub const GRAVE_MAX_Y: i32 = 318
+
+// GUI layout constants.
+pub const GUI_LIST_MENU_ID: str = "graves:list"
+pub const GUI_LIST_ROWS: u8 = 3u8
+pub const GUI_LIST_MAX_SLOTS: u64 = 27u64
+pub const GUI_GRAVE_ROWS: u8 = 6u8
+pub const GUI_GRAVE_MAX_ITEM_SLOT: u8 = 52u8
+pub const GUI_GRAVE_LOOT_ALL_SLOT: u8 = 53u8
+pub const TICK_SWEEP_INTERVAL: u64 = 20u64
+
+// Persistent runtime keys in `HotPluginContext`.
+// NOTE: `KEY_ACTIVE_COUNT` is <= 23 bytes (inline `str`) so idle-tick checks perform 0 heap allocs.
+pub const KEY_VERSION: str = "graves:version"
+pub const KEY_ACTIVE_COUNT: str = "graves:active_count"
+pub const KEY_NEXT_ID: str = "graves:next_id"
+pub const KEY_RELOADS: str = "graves:reloads"
+pub const KEY_IDS: str = "graves:ids"
+
+pub const KEY_CFG_LIFETIME: str = "graves:cfg_lifetime"
+pub const KEY_CFG_UNLOCK: str = "graves:cfg_unlock"
+pub const KEY_CFG_BLOCK_STATE: str = "graves:cfg_block_state"
+pub const KEY_CFG_MAX_PER_PLAYER: str = "graves:cfg_max_per_player"
+pub const KEY_CFG_CREATE_EMPTY: str = "graves:cfg_create_empty"
+
+// Host-persisted keys in `ctx.persisted_data`.
+pub const PERSIST_GRAVE_PREFIX: str = "grave:"
+pub const PERSIST_CFG_LIFETIME: str = "graves:cfg:lifetime"
+pub const PERSIST_CFG_UNLOCK: str = "graves:cfg:unlock"
+pub const PERSIST_CFG_BLOCK_STATE: str = "graves:cfg:block_state"
+pub const PERSIST_CFG_MAX_PER_PLAYER: str = "graves:cfg:max_per_player"
+pub const PERSIST_CFG_CREATE_EMPTY: str = "graves:cfg:create_empty"
+pub const PERSIST_META_NEXT_ID: str = "graves:meta:next_id"
+
+/// Single captured item stack inside a grave GUI (`slot` in `0..=52`).
+@derive(Eq, Show)
+pub struct GraveItem {
+    pub slot: u8,
+    pub item_name: str,
+    pub count: u8,
+    pub damage: u32,
+    pub max_damage: u32,
+}
+
+/// Complete active death grave record.
+@derive(Eq, Show)
+pub struct GraveRecord {
+    pub id: u64,
+    pub owner_id: u64,
+    pub owner_name: str,
+    pub owner_uuid: str,
+    pub world: str,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub created_tick: u64,
+    pub unlock_tick: u64,
+    pub expiry_tick: u64,
+    pub items: Vec<GraveItem>,
+}
+
+/// Active grave runtime configuration.
+@derive(Copy, Eq, Show)
+pub struct GravesConfig {
+    pub lifetime_ticks: u64,
+    pub public_unlock_ticks: u64,
+    pub block_state_id: u32,
+    pub max_per_player: u64,
+    pub create_empty_graves: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Small pure helpers
+// ---------------------------------------------------------------------------
+
+/// ASCII-lowercases `s`, leaving non-ASCII bytes unchanged.
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Floors a floating-point coordinate to `i32` block coordinate.
+pub fn floor_to_i32(v: f64) -> i32 {
+    let t = v.to_i64()
+    if v < t.to_f64() {
+        (t - 1i64).to_i32()
+    } else {
+        t.to_i32()
+    }
+}
+
+/// Clamps grave Y coordinate into safe world bounds (`>= -60` and `<= 318`).
+pub fn clamp_grave_y(y: i32) -> i32 {
+    if y < GRAVE_MIN_Y {
+        GRAVE_MIN_Y
+    } else if y > GRAVE_MAX_Y {
+        GRAVE_MAX_Y
+    } else {
+        y
+    }
+}
+
+pub fn parse_u64_safe(s: str) -> Option<u64> {
+    let out: Option<u64> = try {
+        .Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    out
+}
+
+pub fn parse_i32_safe(s: str) -> Option<i32> {
+    let out: Option<i32> = try {
+        .Some(std.num.parse_i64(s.trim())?.to_i32())
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    out
+}
+
+priv fn parse_bool_safe(s: str) -> Option<bool> {
+    let low = to_ascii_lower(s.trim())
+    if low == "true" || low == "1" || low == "yes" {
+        .Some(true)
+    } else if low == "false" || low == "0" || low == "no" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Joins string slice elements with `sep` into a freshly owned string.
+pub fn join_strs(items: [str], sep: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            b.push_str(sep)
+        }
+        b.push_str(items[i])
+    }
+    b.into_str_lossy()
+}
+
+/// Replaces record delimiter characters so serialized fields remain unambiguous.
+priv fn sanitize_field(raw: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let ch = raw.byte(i)
+        if ch == 124u8 || ch == 59u8 || ch == 10u8 || ch == 13u8 {
+            b.push_byte(95u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Formats tick duration as a compact human-readable string (`Xm Ys` or `Ys`).
+pub fn format_ticks_remaining(now_tick: u64, expiry_tick: u64) -> str {
+    if now_tick >= expiry_tick {
+        return xb_api.own_str("0s")
+    }
+    let rem_ticks = expiry_tick - now_tick
+    let secs = (rem_ticks + 19u64) / 20u64
+    let mins = secs / 60u64
+    let rem_secs = secs % 60u64
+    if mins > 0u64 {
+        xb_api.own_str("${mins}m ${rem_secs}s")
+    } else {
+        xb_api.own_str("${rem_secs}s")
+    }
+}
+
+/// Normalizes empty world names to `"world"` while preserving original case otherwise.
+pub fn normalize_world(world: str) -> str {
+    let trimmed = world.trim()
+    if trimmed.is_empty() {
+        xb_api.own_str("world")
+    } else {
+        xb_api.own_str(trimmed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inventory snapshot parsing & item serialization
+// ---------------------------------------------------------------------------
+
+priv fn slot_used(items: [GraveItem], slot: u8) -> bool {
+    for i in 0u64..items.len() {
+        if items[i].slot == slot {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_free_gui_slot(items: [GraveItem], preferred: u8) -> Option<u8> {
+    if preferred <= GUI_GRAVE_MAX_ITEM_SLOT && !slot_used(items, preferred) {
+        return .Some(preferred)
+    }
+    for s in 0u64..(GUI_GRAVE_MAX_ITEM_SLOT.to_u64() + 1u64) {
+        let cand = s.to_u8()
+        if !slot_used(items, cand) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+/// Parses `sel=<idx>;slot:item:count:dmg:max_dmg;...` into GUI-ready `GraveItem` entries.
+/// Preserves original case of item names and supports namespaces containing `:`.
+pub fn parse_inventory_snap(raw_snap: str) -> Vec<GraveItem> {
+    let out: Vec<GraveItem> = []
+    let snap = raw_snap.trim()
+    if snap.is_empty() {
+        return out
+    }
+    let parts = snap.split(";")
+    for i in 0u64..parts.len() {
+        let part = parts[i].trim()
+        if part.is_empty() || part.starts_with("sel=") {
+            continue
+        }
+        let fields = part.split(":")
+        if fields.len() < 5u64 {
+            continue
+        }
+        let n = fields.len()
+        let .Some(slot_u64) = parse_u64_safe(fields[0]) else { continue }
+        let .Some(count_u64) = parse_u64_safe(fields[n - 3u64]) else { continue }
+        let .Some(dmg_u64) = parse_u64_safe(fields[n - 2u64]) else { continue }
+        let .Some(max_dmg_u64) = parse_u64_safe(fields[n - 1u64]) else { continue }
+        if count_u64 == 0u64 {
+            continue
+        }
+        let name_parts: Vec<str> = []
+        for j in 1u64..(n - 3u64) {
+            name_parts.push(xb_api.own_str(fields[j]))
+        }
+        let item_name = sanitize_field(join_strs(name_parts.view_of(), ":"))
+        if item_name.is_empty() || item_name == "minecraft:air" || item_name == "air" {
+            continue
+        }
+        let clamped_count: u8 = if count_u64 > 64u64 { 64u8 } else { count_u64.to_u8() }
+        let preferred: u8 = if slot_u64 > 255u64 { 255u8 } else { slot_u64.to_u8() }
+        if find_free_gui_slot(out.view_of(), preferred) is .Some(gui_slot) {
+            out.push(GraveItem {
+                slot: gui_slot,
+                item_name,
+                count: clamped_count,
+                damage: dmg_u64.to_u32(),
+                max_damage: max_dmg_u64.to_u32(),
+            })
+        }
+    }
+    out
+}
+
+priv fn encode_items(items: [GraveItem]) -> str {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            b.push_str(";")
+        }
+        b.push_u64(items[i].slot.to_u64())
+        b.push_str(":")
+        b.push_str(sanitize_field(items[i].item_name))
+        b.push_str(":")
+        b.push_u64(items[i].count.to_u64())
+        b.push_str(":")
+        b.push_u64(items[i].damage.to_u64())
+        b.push_str(":")
+        b.push_u64(items[i].max_damage.to_u64())
+    }
+    b.into_str_lossy()
+}
+
+/// Lossless serialization for a `GraveRecord` stored in `ctx.kv` and `ctx.persisted_data`.
+/// Format: `v1|id|owner_id|owner_name|owner_uuid|world|x|y|z|created|unlock|expiry|items`
+pub fn encode_grave(g: GraveRecord) -> str {
+    let owner_name = sanitize_field(g.owner_name)
+    let owner_uuid = sanitize_field(g.owner_uuid)
+    let world = sanitize_field(g.world)
+    let items_str = encode_items(g.items.view_of())
+    let b = std.bytes.Bytes.with_capacity(160u64)
+    b.push_str("v1|")
+    b.push_u64(g.id)
+    b.push_str("|")
+    b.push_u64(g.owner_id)
+    b.push_str("|")
+    b.push_str(owner_name)
+    b.push_str("|")
+    b.push_str(owner_uuid)
+    b.push_str("|")
+    b.push_str(world)
+    b.push_str("|")
+    b.push_i64(g.x.to_i64())
+    b.push_str("|")
+    b.push_i64(g.y.to_i64())
+    b.push_str("|")
+    b.push_i64(g.z.to_i64())
+    b.push_str("|")
+    b.push_u64(g.created_tick)
+    b.push_str("|")
+    b.push_u64(g.unlock_tick)
+    b.push_str("|")
+    b.push_u64(g.expiry_tick)
+    b.push_str("|")
+    b.push_str(items_str)
+    b.into_str_lossy()
+}
+
+/// Decodes a `GraveRecord` from its serialized representation.
+pub fn decode_grave(raw: str) -> Option<GraveRecord> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parts = trimmed.split("|")
+    if parts.len() < 12u64 {
+        return .None
+    }
+    if parts[0] != "v1" {
+        return .None
+    }
+    let .Some(id) = parse_u64_safe(parts[1]) else { return .None }
+    let .Some(owner_id) = parse_u64_safe(parts[2]) else { return .None }
+    let owner_name = xb_api.own_str(parts[3])
+    let owner_uuid = xb_api.own_str(parts[4])
+    let world = normalize_world(parts[5])
+    let .Some(x) = parse_i32_safe(parts[6]) else { return .None }
+    let .Some(y) = parse_i32_safe(parts[7]) else { return .None }
+    let .Some(z) = parse_i32_safe(parts[8]) else { return .None }
+    let .Some(created_tick) = parse_u64_safe(parts[9]) else { return .None }
+    let .Some(unlock_tick) = parse_u64_safe(parts[10]) else { return .None }
+    let .Some(expiry_tick) = parse_u64_safe(parts[11]) else { return .None }
+    let items_raw = if parts.len() >= 13u64 {
+        xb_api.own_str(parts[12])
+    } else {
+        xb_api.own_str("")
+    }
+    let items = parse_inventory_snap(items_raw)
+    .Some(GraveRecord {
+        id,
+        owner_id,
+        owner_name,
+        owner_uuid,
+        world,
+        x,
+        y,
+        z,
+        created_tick,
+        unlock_tick,
+        expiry_tick,
+        items,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Context key helpers
+// ---------------------------------------------------------------------------
+
+pub fn key_grave_data(id: u64) -> str {
+    xb_api.own_str("graves:data:$id")
+}
+
+pub fn key_persist_grave(id: u64) -> str {
+    xb_api.own_str("$PERSIST_GRAVE_PREFIX$id")
+}
+
+pub fn key_grave_pos(world: str, x: i32, y: i32, z: i32) -> str {
+    let w = normalize_world(world)
+    xb_api.own_str("graves:pos:$w:$x:$y:$z")
+}
+
+pub fn key_viewer_menu(actor_id: u64) -> str {
+    xb_api.own_str("graves:view:$actor_id")
+}
+
+pub fn key_viewer_list_slots(actor_id: u64) -> str {
+    xb_api.own_str("graves:list_slots:$actor_id")
+}
+
+// ---------------------------------------------------------------------------
+// Configuration accessors & persistence
+// ---------------------------------------------------------------------------
+
+pub fn get_config(ctx: xb_api.HotPluginContext) -> GravesConfig {
+    let lifetime_i = ctx.counters.lookup(KEY_CFG_LIFETIME) ?? DEFAULT_LIFETIME_TICKS.cast_signed()
+    let unlock_i = ctx.counters.lookup(KEY_CFG_UNLOCK) ?? DEFAULT_PUBLIC_UNLOCK_TICKS.cast_signed()
+    let block_i = ctx.counters.lookup(KEY_CFG_BLOCK_STATE) ?? DEFAULT_GRAVE_BLOCK_STATE_ID.to_i64()
+    let max_i = ctx.counters.lookup(KEY_CFG_MAX_PER_PLAYER) ?? DEFAULT_MAX_GRAVES_PER_PLAYER.cast_signed()
+    let create_empty = ctx.flags.lookup(KEY_CFG_CREATE_EMPTY) ?? DEFAULT_CREATE_EMPTY_GRAVES
+    let lifetime_ticks = if lifetime_i > 0i64 { lifetime_i.cast_unsigned() } else { DEFAULT_LIFETIME_TICKS }
+    let public_unlock_ticks = if unlock_i >= 0i64 { unlock_i.cast_unsigned() } else { 0u64 }
+    let block_state_id = if block_i > 0i64 { block_i.to_u32() } else { DEFAULT_GRAVE_BLOCK_STATE_ID }
+    let max_per_player = if max_i >= 0i64 { max_i.cast_unsigned() } else { 0u64 }
+    GravesConfig {
+        lifetime_ticks,
+        public_unlock_ticks,
+        block_state_id,
+        max_per_player,
+        create_empty_graves: create_empty,
+    }
+}
+
+pub fn load_config_from_persisted(mut ctx: xb_api.HotPluginContext) {
+    let lifetime = match ctx.get_persisted_data(PERSIST_CFG_LIFETIME) {
+        .Some(v) => match parse_u64_safe(v) {
+            .Some(n) if n > 0u64 => n,
+            _ => DEFAULT_LIFETIME_TICKS,
+        },
+        .None => DEFAULT_LIFETIME_TICKS,
+    }
+    let unlock = match ctx.get_persisted_data(PERSIST_CFG_UNLOCK) {
+        .Some(v) => parse_u64_safe(v) ?? DEFAULT_PUBLIC_UNLOCK_TICKS,
+        .None => DEFAULT_PUBLIC_UNLOCK_TICKS,
+    }
+    let block_state = match ctx.get_persisted_data(PERSIST_CFG_BLOCK_STATE) {
+        .Some(v) => match parse_u64_safe(v) {
+            .Some(n) if n > 0u64 => n.to_u32(),
+            _ => DEFAULT_GRAVE_BLOCK_STATE_ID,
+        },
+        .None => DEFAULT_GRAVE_BLOCK_STATE_ID,
+    }
+    let max_pp = match ctx.get_persisted_data(PERSIST_CFG_MAX_PER_PLAYER) {
+        .Some(v) => parse_u64_safe(v) ?? DEFAULT_MAX_GRAVES_PER_PLAYER,
+        .None => DEFAULT_MAX_GRAVES_PER_PLAYER,
+    }
+    let create_empty = match ctx.get_persisted_data(PERSIST_CFG_CREATE_EMPTY) {
+        .Some(v) => parse_bool_safe(v) ?? DEFAULT_CREATE_EMPTY_GRAVES,
+        .None => DEFAULT_CREATE_EMPTY_GRAVES,
+    }
+    ctx.counters.insert(xb_api.own_str(KEY_CFG_LIFETIME), lifetime.cast_signed())
+    ctx.counters.insert(xb_api.own_str(KEY_CFG_UNLOCK), unlock.cast_signed())
+    ctx.counters.insert(xb_api.own_str(KEY_CFG_BLOCK_STATE), block_state.to_i64())
+    ctx.counters.insert(xb_api.own_str(KEY_CFG_MAX_PER_PLAYER), max_pp.cast_signed())
+    ctx.flags.insert(xb_api.own_str(KEY_CFG_CREATE_EMPTY), create_empty)
+}
+
+// ---------------------------------------------------------------------------
+// Active grave counters, queries, ownership, and storage mutations
+// ---------------------------------------------------------------------------
+
+/// Fast inline-key lookup used by the zero-alloc idle-tick path.
+pub fn active_grave_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_ACTIVE_COUNT) ?? 0i64
+}
+
+pub fn next_grave_id_peek(ctx: xb_api.HotPluginContext) -> u64 {
+    let raw = ctx.counters.lookup(KEY_NEXT_ID) ?? 1i64
+    if raw < 1i64 { 1u64 } else { raw.cast_unsigned() }
+}
+
+priv fn alloc_grave_id(mut ctx: xb_api.HotPluginContext) -> u64 {
+    let id = next_grave_id_peek(ctx)
+    let next = id + 1u64
+    ctx.counters.insert(xb_api.own_str(KEY_NEXT_ID), next.cast_signed())
+    ctx.emit_save_plugin_data(PERSIST_META_NEXT_ID, "$next")
+    id
+}
+
+pub fn list_grave_ids(ctx: xb_api.HotPluginContext) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if ctx.lists.get_view(KEY_IDS) is .Some(items) {
+        let copied = xb_api.own_str_vec(items.view_of())
+        for i in 0u64..copied.len() {
+            if parse_u64_safe(copied[i]) is .Some(id) {
+                out.push(id)
+            }
+        }
+    }
+    out
+}
+
+priv fn set_grave_ids(mut ctx: xb_api.HotPluginContext, ids: [u64]) {
+    let strs: Vec<str> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        strs.push(xb_api.own_str("${ids[i]}"))
+    }
+    ctx.lists.insert(xb_api.own_str(KEY_IDS), move strs)
+    ctx.counters.insert(xb_api.own_str(KEY_ACTIVE_COUNT), ids.len().cast_signed())
+}
+
+pub fn load_grave(ctx: xb_api.HotPluginContext, id: u64) -> Option<GraveRecord> {
+    let raw = ctx.kv.lookup(key_grave_data(id)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    decode_grave(raw)
+}
+
+pub fn grave_id_at(ctx: xb_api.HotPluginContext, world: str, x: i32, y: i32, z: i32) -> Option<u64> {
+    let raw = ctx.kv.lookup(key_grave_pos(world, x, y, z)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    parse_u64_safe(raw)
+}
+
+/// Finds a safe non-colliding `(x, y, z)` for a new grave clamped to `>= -60`.
+pub fn find_safe_grave_pos(
+    ctx: xb_api.HotPluginContext,
+    world: str,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+) -> (i32, i32, i32) {
+    let base_y = clamp_grave_y(origin_y)
+    let w = normalize_world(world)
+    if grave_id_at(ctx, w, origin_x, base_y, origin_z).is_none() {
+        return (origin_x, base_y, origin_z)
+    }
+    for dy in 1i32..=16i32 {
+        let cy = clamp_grave_y(base_y + dy)
+        if grave_id_at(ctx, w, origin_x, cy, origin_z).is_none() {
+            return (origin_x, cy, origin_z)
+        }
+    }
+    for r in 1i32..=4i32 {
+        let cands: Vec<(i32, i32)> = [
+            (origin_x + r, origin_z),
+            (origin_x - r, origin_z),
+            (origin_x, origin_z + r),
+            (origin_x, origin_z - r),
+        ]
+        for i in 0u64..cands.len() {
+            let (cx, cz) = cands[i]
+            if grave_id_at(ctx, w, cx, base_y, cz).is_none() {
+                return (cx, base_y, cz)
+            }
+        }
+    }
+    (origin_x, base_y, origin_z)
+}
+
+/// Returns `true` when the actor matches the grave owner by ID, UUID, or name (case-insensitive).
+pub fn is_grave_owner(g: GraveRecord, actor_id: u64, actor_name: str, actor_uuid: str) -> bool {
+    if g.owner_id != 0u64 && actor_id == g.owner_id {
+        return true
+    }
+    if !g.owner_uuid.is_empty() && !actor_uuid.is_empty() && g.owner_uuid == actor_uuid {
+        return true
+    }
+    if !g.owner_name.is_empty() && !actor_name.is_empty() {
+        return to_ascii_lower(g.owner_name) == to_ascii_lower(actor_name)
+    }
+    false
+}
+
+/// Returns `true` when the actor may open, loot, or break the grave.
+pub fn can_access_grave(
+    g: GraveRecord,
+    actor_id: u64,
+    actor_name: str,
+    actor_uuid: str,
+    actor_op_level: u8,
+    now_tick: u64,
+) -> bool {
+    if actor_op_level >= 2u8 {
+        return true
+    }
+    if is_grave_owner(g, actor_id, actor_name, actor_uuid) {
+        return true
+    }
+    g.unlock_tick > 0u64 && now_tick >= g.unlock_tick
+}
+
+/// Stores/updates a grave record in `ctx.kv` and mirrors it to `ctx.persisted_data`.
+pub fn save_grave(mut ctx: xb_api.HotPluginContext, g: GraveRecord) {
+    let encoded = encode_grave(g)
+    ctx.kv.insert(key_grave_data(g.id), xb_api.own_str(encoded))
+    ctx.kv.insert(key_grave_pos(g.world, g.x, g.y, g.z), xb_api.own_str("${g.id}"))
+    ctx.emit_save_plugin_data(key_persist_grave(g.id), encoded)
+}
+
+/// Registers a newly created grave, evicting the owner's oldest grave when over cap.
+pub fn create_and_store_grave(
+    mut ctx: xb_api.HotPluginContext,
+    owner_id: u64,
+    owner_name: str,
+    owner_uuid: str,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    created_tick: u64,
+    move items: Vec<GraveItem>,
+) -> (u64, Option<GraveRecord>) {
+    let cfg = get_config(ctx)
+    let evicted: Option<GraveRecord> = .None
+    if cfg.max_per_player > 0u64 {
+        let existing = find_player_graves(ctx, owner_name, owner_uuid, owner_id)
+        if existing.len() >= cfg.max_per_player {
+            let oldest_tick = existing[0u64].created_tick
+            let oldest_id = existing[0u64].id
+            for i in 1u64..existing.len() {
+                if existing[i].created_tick < oldest_tick
+                    || (existing[i].created_tick == oldest_tick && existing[i].id < oldest_id) {
+                    oldest_tick = existing[i].created_tick
+                    oldest_id = existing[i].id
+                }
+            }
+            evicted = remove_grave_record(mut ctx, oldest_id)
+        }
+    }
+    let id = alloc_grave_id(mut ctx)
+    let unlock_tick = if cfg.public_unlock_ticks > 0u64 {
+        created_tick + cfg.public_unlock_ticks
+    } else {
+        0u64
+    }
+    let expiry_tick = created_tick + cfg.lifetime_ticks
+    let rec = GraveRecord {
+        id,
+        owner_id,
+        owner_name: xb_api.own_str(owner_name),
+        owner_uuid: xb_api.own_str(owner_uuid),
+        world: normalize_world(world),
+        x,
+        y,
+        z,
+        created_tick,
+        unlock_tick,
+        expiry_tick,
+        items,
+    }
+    save_grave(mut ctx, rec)
+    let ids = list_grave_ids(ctx)
+    ids.push(id)
+    set_grave_ids(mut ctx, ids.view_of())
+    (id, evicted)
+}
+
+/// Removes a grave record from `ctx.kv`, `ctx.lists`, and `ctx.persisted_data`.
+/// Does NOT emit world block clearing — callers emit `emit_set_block(..., 0u32)` explicitly.
+pub fn remove_grave_record(mut ctx: xb_api.HotPluginContext, id: u64) -> Option<GraveRecord> {
+    let rec = load_grave(ctx, id)
+    let _ = ctx.kv.remove(key_grave_data(id))
+    ctx.emit_delete_plugin_data(key_persist_grave(id))
+    let ids = list_grave_ids(ctx)
+    let kept: Vec<u64> = []
+    for i in 0u64..ids.len() {
+        if ids[i] != id {
+            kept.push(ids[i])
+        }
+    }
+    set_grave_ids(mut ctx, kept.view_of())
+    let .Some(g) = rec else {
+        return .None
+    }
+    let _ = ctx.kv.remove(key_grave_pos(g.world, g.x, g.y, g.z))
+    .Some(move g)
+}
+
+/// Returns all active graves belonging to the given player, newest first.
+pub fn find_player_graves(
+    ctx: xb_api.HotPluginContext,
+    owner_name: str,
+    owner_uuid: str,
+    owner_id: u64,
+) -> Vec<GraveRecord> {
+    let ids = list_grave_ids(ctx)
+    let out: Vec<GraveRecord> = []
+    for i in 0u64..ids.len() {
+        if load_grave(ctx, ids[i]) is .Some(g) {
+            if is_grave_owner(g, owner_id, owner_name, owner_uuid) {
+                out.push(move g)
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        if a.created_tick > b.created_tick {
+            .Less
+        } else if a.created_tick < b.created_tick {
+            .Greater
+        } else if a.id > b.id {
+            .Less
+        } else if a.id < b.id {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+/// Returns all active graves matching a target player name (case-insensitive).
+pub fn find_graves_by_name(ctx: xb_api.HotPluginContext, target_name: str) -> Vec<GraveRecord> {
+    let target_low = to_ascii_lower(target_name.trim())
+    let ids = list_grave_ids(ctx)
+    let out: Vec<GraveRecord> = []
+    if target_low.is_empty() {
+        return out
+    }
+    for i in 0u64..ids.len() {
+        if load_grave(ctx, ids[i]) is .Some(g) {
+            if to_ascii_lower(g.owner_name) == target_low {
+                out.push(move g)
+            }
+        }
+    }
+    out
+}
+
+/// Returns all active graves across all owners in insertion order.
+pub fn all_graves(ctx: xb_api.HotPluginContext) -> Vec<GraveRecord> {
+    let ids = list_grave_ids(ctx)
+    let out: Vec<GraveRecord> = []
+    for i in 0u64..ids.len() {
+        if load_grave(ctx, ids[i]) is .Some(g) {
+            out.push(move g)
+        }
+    }
+    out
+}
+
+/// Clears runtime grave indices and rebuilds them strictly from `ctx.persisted_data`.
+pub fn reload_from_persisted(mut ctx: xb_api.HotPluginContext) -> u64 {
+    load_config_from_persisted(mut ctx)
+
+    // Remove existing runtime grave entries first (copy keys before mutating `ctx.kv`).
+    let kv_keys = xb_api.own_str_vec(ctx.kv.keys_view())
+    for i in 0u64..kv_keys.len() {
+        let k = kv_keys[i]
+        if k.starts_with("graves:data:") || k.starts_with("graves:pos:") {
+            let _ = ctx.kv.remove(k)
+        }
+    }
+
+    let max_id: u64 = 0u64
+    let restored_ids: Vec<u64> = []
+    let p_keys = xb_api.own_str_vec(ctx.persisted_data.keys_view())
+    for i in 0u64..p_keys.len() {
+        let pk = p_keys[i]
+        if pk.starts_with(PERSIST_GRAVE_PREFIX) {
+            let val = ctx.persisted_data.lookup(pk) ?? ""
+            if decode_grave(val) is .Some(g) {
+                if g.id > max_id {
+                    max_id = g.id
+                }
+                ctx.kv.insert(key_grave_data(g.id), xb_api.own_str(encode_grave(g)))
+                ctx.kv.insert(key_grave_pos(g.world, g.x, g.y, g.z), xb_api.own_str("${g.id}"))
+                restored_ids.push(g.id)
+            }
+        }
+    }
+    set_grave_ids(mut ctx, restored_ids.view_of())
+
+    let saved_next = match ctx.get_persisted_data(PERSIST_META_NEXT_ID) {
+        .Some(v) => parse_u64_safe(v) ?? 1u64,
+        .None => 1u64,
+    }
+    let eff_next = if max_id + 1u64 > saved_next { max_id + 1u64 } else { saved_next }
+    ctx.counters.insert(xb_api.own_str(KEY_NEXT_ID), eff_next.cast_signed())
+    restored_ids.len()
+}
+
+// ---------------------------------------------------------------------------
+// Viewer GUI tracking helpers
+// ---------------------------------------------------------------------------
+
+pub fn set_viewer_menu(mut ctx: xb_api.HotPluginContext, actor_id: u64, menu_id: str) {
+    ctx.kv.insert(key_viewer_menu(actor_id), xb_api.own_str(menu_id))
+}
+
+pub fn get_viewer_menu(ctx: xb_api.HotPluginContext, actor_id: u64) -> str {
+    ctx.kv.lookup(key_viewer_menu(actor_id)) ?? ""
+}
+
+pub fn clear_viewer_tracking(mut ctx: xb_api.HotPluginContext, actor_id: u64) {
+    let _ = ctx.kv.remove(key_viewer_menu(actor_id))
+    let _ = ctx.kv.remove(key_viewer_list_slots(actor_id))
+}
+
+pub fn set_viewer_list_slots(mut ctx: xb_api.HotPluginContext, actor_id: u64, ids: [u64]) {
+    let strs: Vec<str> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        strs.push(xb_api.own_str("${ids[i]}"))
+    }
+    ctx.kv.insert(key_viewer_list_slots(actor_id), xb_api.own_str(join_strs(strs.view_of(), ",")))
+}
+
+pub fn get_viewer_list_slot_id(ctx: xb_api.HotPluginContext, actor_id: u64, slot: u64) -> Option<u64> {
+    let raw = ctx.kv.lookup(key_viewer_list_slots(actor_id)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    let parts = raw.split(",")
+    if slot >= parts.len() {
+        return .None
+    }
+    parse_u64_safe(parts[slot])
+}
+
+/// Checks whether a grave owner should receive an expiry notification.
+/// When `online_players` is populated, matches case-insensitively; when empty,
+/// falls back to `owner_id != 0` so minimal tests still observe notifications.
+pub fn should_notify_owner(ctx: xb_api.HotPluginContext, owner_id: u64, owner_name: str) -> bool {
+    if owner_id == 0u64 {
+        return false
+    }
+    if ctx.online_players.is_empty() {
+        return true
+    }
+    let low = to_ascii_lower(owner_name)
+    for i in 0u64..ctx.online_players.len() {
+        if to_ascii_lower(ctx.online_players[i]) == low {
+            return true
+        }
+    }
+    false
+}

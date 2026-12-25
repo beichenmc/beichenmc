@@ -1,0 +1,1009 @@
+/// Canonical entity tracking/sync packet delta engine (`caps: []`).
+/// Matches the Rust parity-probe implementations byte for byte.
+namespace xb_entity
+
+// ---------------------------------------------------------------------------
+// Shared helpers (all private symbols prefixed osd_)
+// ---------------------------------------------------------------------------
+
+priv fn osd_hex_nibble(n: u32) -> u8 {
+    if n < 10u32 { (48u32 + n).to_u8() } else { (87u32 + n).to_u8() }
+}
+
+priv fn osd_hex_bytes(bs: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bs.len() * 2u64)
+    let i: u64 = 0
+    while i < bs.len() {
+        let b = bs[i]
+        out.push_byte(osd_hex_nibble((b >> 4u8).to_u32()))
+        out.push_byte(osd_hex_nibble((b & 15u8).to_u32()))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn osd_b01(v: bool) -> str {
+    if v { "1" } else { "0" }
+}
+
+priv fn osd_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn osd_idx(c: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    try { .Some(c.index(i)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn osd_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    try { c.next_elem()? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn osd_jstr_val(c: std.json.Cursor) -> Option<str> {
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn osd_ji64_val(c: std.json.Cursor) -> Option<i64> {
+    try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn osd_jf64_val(c: std.json.Cursor) -> Option<f64> {
+    let f: Option<f64> = try { Option.Some(c.as_f64()?) } catch { std.json.Bad { .. } => .None }
+    match f {
+        .Some(v) => .Some(v),
+        .None => match osd_ji64_val(c) {
+            .Some(iv) => .Some(iv.to_f64()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn osd_jbool_val(c: std.json.Cursor) -> Option<bool> {
+    try { .Some(c.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn osd_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match osd_field(c, key) {
+        .Some(fc) => osd_jstr_val(fc),
+        .None => .None,
+    }
+}
+
+priv fn osd_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    match osd_field(c, key) {
+        .Some(fc) => osd_ji64_val(fc),
+        .None => .None,
+    }
+}
+
+priv fn osd_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    match osd_field(c, key) {
+        .Some(fc) => osd_jf64_val(fc),
+        .None => .None,
+    }
+}
+
+priv fn osd_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    match osd_field(c, key) {
+        .Some(fc) => osd_jbool_val(fc),
+        .None => .None,
+    }
+}
+
+priv fn osd_flag(c: std.json.Cursor, key: str) -> bool {
+    match osd_opt_bool(c, key) {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+priv fn osd_req_f64(c: std.json.Cursor, key: str) -> Result<f64, str> {
+    match osd_opt_f64(c, key) {
+        .Some(v) => .Ok(v),
+        .None => .Err("no number $key"),
+    }
+}
+
+priv fn osd_req_i64(c: std.json.Cursor, key: str) -> Result<i64, str> {
+    match osd_opt_i64(c, key) {
+        .Some(v) => .Ok(v),
+        .None => .Err("no $key"),
+    }
+}
+
+priv fn osd_req_str(c: std.json.Cursor, key: str) -> Result<str, str> {
+    match osd_opt_str(c, key) {
+        .Some(v) => .Ok(v),
+        .None => .Err("no $key"),
+    }
+}
+
+priv fn osd_req_flag(c: std.json.Cursor, key: str) -> Result<bool, str> {
+    match osd_opt_bool(c, key) {
+        .Some(v) => .Ok(v),
+        .None => .Err("no flag $key"),
+    }
+}
+
+priv fn osd_cursor_kind(c: std.json.Cursor) -> Result<std.json.Kind, str> {
+    try { .Ok(c.kind()?) } catch { e => .Err(e.format()) }
+}
+
+
+priv fn osd_put_varint(mut b: std.bytes.Bytes, v: i32) {
+    xb_compat.encode_varint(v.cast_unsigned(), mut b)
+}
+
+priv fn osd_put_i16(mut b: std.bytes.Bytes, v: i16) {
+    b.push_u16_be((v.to_i32() & 65535).to_u16())
+}
+
+priv fn osd_put_u8(mut b: std.bytes.Bytes, v: u8) {
+    b.push_byte(v)
+}
+
+priv fn osd_put_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+priv fn osd_put_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_be(std.f32.to_bits(v))
+}
+
+priv fn osd_put_f64(mut b: std.bytes.Bytes, v: f64) {
+    b.push_u64_be(std.f64.to_bits(v))
+}
+
+// ---------------------------------------------------------------------------
+// entity_sync
+// ---------------------------------------------------------------------------
+
+priv const OSD_NEVER_INTERVAL: i64 = 2147483647
+
+@derive(Copy)
+priv struct OsdStep {
+    x: f64,
+    y: f64,
+    z: f64,
+    tick_offset: i32,
+}
+
+@derive(Copy)
+priv struct OsdDeltaStep {
+    ticks: i32,
+    xa: i16,
+    ya: i16,
+    za: i16,
+}
+
+priv struct OsdDelta {
+    ok: bool,
+    stepped: bool,
+    xa: i16,
+    ya: i16,
+    za: i16,
+    start_immediately: bool,
+    steps: Vec<OsdDeltaStep>,
+}
+
+priv struct OsdPath {
+    stepped: bool,
+    end_x: f64,
+    end_y: f64,
+    end_z: f64,
+    steps: Vec<OsdStep>,
+    start_immediately: bool,
+}
+
+priv struct OsdMoveChoice {
+    kind: i32,
+    delta: OsdDelta,
+}
+
+priv struct OsdPacket {
+    id: i32,
+    hex: str,
+}
+
+priv struct OsdTracker {
+    eid: i32,
+    update_interval: i64,
+    track_delta: bool,
+    tick_count: i64,
+    base_x: f64,
+    base_y: f64,
+    base_z: f64,
+    last_sent_y_rot: u8,
+    last_sent_x_rot: u8,
+    last_sent_y_head_rot: u8,
+    was_on_ground: bool,
+    teleport_delay: i32,
+    last_mov_x: f64,
+    last_mov_y: f64,
+    last_mov_z: f64,
+    needs_sync: bool,
+    was_riding: bool,
+    sync_position: bool,
+    requires_precise_position: bool,
+    horizontal_collision: bool,
+    vertical_collision: bool,
+    is_player: bool,
+    is_item: bool,
+    is_arrow: bool,
+    has_stepped: bool,
+    steps: Vec<OsdStep>,
+    ticks_since_last_step: i32,
+    pred_x: f64,
+    pred_y: f64,
+    pred_z: f64,
+    fall_flying: bool,
+    sync_velocity: bool,
+}
+
+priv struct OsdState {
+    x: f64,
+    y: f64,
+    z: f64,
+    y_rot: f32,
+    x_rot: f32,
+    y_head: f32,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    on_ground: bool,
+    sync: bool,
+    needs_sync: bool,
+    ride: bool,
+    hc: bool,
+    vc: bool,
+    sv: bool,
+    fly_set: bool,
+    fly: bool,
+    mv_set: bool,
+    mv_x: f64,
+    mv_y: f64,
+    mv_z: f64,
+}
+
+priv fn osd_is_living(ty: str) -> bool {
+    ty == "minecraft:zombie" || ty == "minecraft:skeleton" || ty == "minecraft:player"
+}
+
+priv fn osd_update_interval(ty: str) -> i64 {
+    if ty == "minecraft:player" {
+        return 2i64
+    }
+    if ty == "minecraft:item" || ty == "minecraft:experience_orb" || ty == "minecraft:arrow" || ty == "minecraft:falling_block" {
+        return 20i64
+    }
+    if ty == "minecraft:snowball" || ty == "minecraft:egg" || ty == "minecraft:ender_pearl"
+        || ty == "minecraft:splash_potion" || ty == "minecraft:lingering_potion"
+        || ty == "minecraft:experience_bottle" || ty == "minecraft:ice_ball" || ty == "minecraft:firework_rocket"
+        || ty == "minecraft:tnt" {
+        return 10i64
+    }
+    if ty == "minecraft:fireball" || ty == "minecraft:small_fireball" || ty == "minecraft:dragon_fireball" {
+        return 10i64
+    }
+    if ty == "minecraft:area_effect_cloud" || ty == "minecraft:glow_item_frame"
+        || ty == "minecraft:item_frame" || ty == "minecraft:leash_knot" || ty == "minecraft:painting" {
+        return OSD_NEVER_INTERVAL
+    }
+    if ty == "minecraft:mannequin" {
+        return 2i64
+    }
+    3i64
+}
+
+priv fn osd_track_deltas(ty: str) -> bool {
+    if ty == "minecraft:bat" || ty == "minecraft:cushion" || ty == "minecraft:end_crystal"
+        || ty == "minecraft:evoker_fangs" || ty == "minecraft:glow_item_frame" || ty == "minecraft:item_frame"
+        || ty == "minecraft:leash_knot" || ty == "minecraft:llama_spit" || ty == "minecraft:painting"
+        || ty == "minecraft:wither" || ty == "minecraft:player" {
+        return false
+    }
+    true
+}
+
+priv fn osd_pack_degrees(f: f32) -> u8 {
+    (std.f32.floor(f * 256.0f32 / 360.0f32).to_i32() & 255).to_u8()
+}
+
+priv fn osd_enc(v: f64) -> i64 {
+    std.f64.floor(v * 4096.0 + 0.5).to_i64()
+}
+
+priv fn osd_parse_state(c: std.json.Cursor) -> Result<OsdState, str> {
+    let x = osd_req_f64(c, "x")?
+    let y = osd_req_f64(c, "y")?
+    let z = osd_req_f64(c, "z")?
+    let yrot = osd_req_f64(c, "yrot")?.to_f32()
+    let xrot = osd_req_f64(c, "xrot")?.to_f32()
+    let yhead = osd_req_f64(c, "yhead")?.to_f32()
+    let dx = osd_req_f64(c, "dx")?
+    let dy = osd_req_f64(c, "dy")?
+    let dz = osd_req_f64(c, "dz")?
+    let fly_set = false
+    let fly = false
+    match osd_opt_bool(c, "fly") {
+        .Some(v) => {
+            fly_set = true
+            fly = v
+        },
+        .None => {},
+    }
+    let mv_set = false
+    let mv_x = 0.0
+    let mv_y = 0.0
+    let mv_z = 0.0
+    match osd_field(c, "mv") {
+        .Some(mc) => {
+            let k = try { mc.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+            if k == std.json.Kind.Array {
+                let a0 = match osd_idx(mc, 0u64) { .Some(e) => e, .None => return .Err("bad mv 0") }
+                let x0 = match osd_jf64_val(a0) { .Some(v) => v, .None => return .Err("bad mv 0") }
+                let a1 = match osd_idx(mc, 1u64) { .Some(e) => e, .None => return .Err("bad mv 1") }
+                let x1 = match osd_jf64_val(a1) { .Some(v) => v, .None => return .Err("bad mv 1") }
+                let a2 = match osd_idx(mc, 2u64) { .Some(e) => e, .None => return .Err("bad mv 2") }
+                let x2 = match osd_jf64_val(a2) { .Some(v) => v, .None => return .Err("bad mv 2") }
+                mv_set = true
+                mv_x = x0
+                mv_y = x1
+                mv_z = x2
+            }
+        },
+        .None => {},
+    }
+    .Ok(OsdState {
+        x, y, z,
+        y_rot: yrot,
+        x_rot: xrot,
+        y_head: yhead,
+        dx, dy, dz,
+        on_ground: osd_flag(c, "og"),
+        sync: osd_flag(c, "sync"),
+        needs_sync: osd_flag(c, "needs_sync"),
+        ride: osd_flag(c, "ride"),
+        hc: osd_flag(c, "hc"),
+        vc: osd_flag(c, "vc"),
+        sv: osd_flag(c, "sv"),
+        fly_set, fly,
+        mv_set, mv_x, mv_y, mv_z,
+    })
+}
+
+priv fn osd_tracker_new(eid: i32, ty: str, x: f64, y: f64, z: f64) -> OsdTracker {
+    OsdTracker {
+        eid,
+        update_interval: osd_update_interval(ty),
+        track_delta: osd_track_deltas(ty),
+        tick_count: 0i64,
+        base_x: 0.0,
+        base_y: 0.0,
+        base_z: 0.0,
+        last_sent_y_rot: 0u8,
+        last_sent_x_rot: 0u8,
+        last_sent_y_head_rot: 0u8,
+        was_on_ground: true,
+        teleport_delay: 0i32,
+        last_mov_x: 0.0,
+        last_mov_y: 0.0,
+        last_mov_z: 0.0,
+        needs_sync: true,
+        was_riding: false,
+        sync_position: false,
+        requires_precise_position: false,
+        horizontal_collision: false,
+        vertical_collision: false,
+        is_player: ty == "minecraft:player",
+        is_item: ty == "minecraft:item",
+        is_arrow: ty == "minecraft:arrow" || ty == "minecraft:spectral_arrow" || ty == "minecraft:trident",
+        has_stepped: osd_is_living(ty),
+        steps: [],
+        ticks_since_last_step: -1i32,
+        pred_x: 0.0,
+        pred_y: 0.0,
+        pred_z: 0.0,
+        fall_flying: false,
+        sync_velocity: false,
+    }
+}
+
+priv fn osd_tracker_init(mut tr: OsdTracker, init: OsdState, track_deltas: bool) {
+    tr.base_x = init.x
+    tr.base_y = init.y
+    tr.base_z = init.z
+    tr.last_sent_y_rot = osd_pack_degrees(init.y_rot)
+    tr.last_sent_x_rot = osd_pack_degrees(init.x_rot)
+    tr.last_sent_y_head_rot = osd_pack_degrees(init.y_head)
+    tr.was_on_ground = init.on_ground
+    tr.last_mov_x = init.dx
+    tr.last_mov_y = init.dy
+    tr.last_mov_z = init.dz
+    tr.track_delta = track_deltas
+    tr.needs_sync = false
+}
+
+priv fn osd_stepped_apply(mut tr: OsdTracker, dx: f64, dy: f64, dz: f64) {
+    if tr.has_stepped {
+        tr.pred_x += dx
+        tr.pred_y += dy
+        tr.pred_z += dz
+    }
+}
+
+priv fn osd_stepped_add_step(mut tr: OsdTracker, px: f64, py: f64, pz: f64) {
+    if tr.ticks_since_last_step > 0 {
+        tr.steps.push(OsdStep { x: px, y: py, z: pz, tick_offset: tr.ticks_since_last_step })
+        tr.ticks_since_last_step = 0
+    }
+}
+
+priv fn osd_stepped_update(mut tr: OsdTracker, tx: f64, ty: f64, tz: f64) {
+    if !tr.has_stepped {
+        return
+    }
+    let ddx = tr.pred_x
+    let ddy = tr.pred_y
+    let ddz = tr.pred_z
+    if ddx * ddx + ddy * ddy + ddz * ddz > 9.999999747378752e-6 {
+        let i: u64 = 0
+        while i < tr.steps.len() {
+            tr.steps[i].x += ddx
+            tr.steps[i].y += ddy
+            tr.steps[i].z += ddz
+            i += 1u64
+        }
+    }
+    tr.pred_x = 0.0
+    tr.pred_y = 0.0
+    tr.pred_z = 0.0
+    tr.ticks_since_last_step += 1
+    if tr.sync_position {
+        tr.sync_position = false
+        osd_stepped_add_step(mut tr, tx, ty, tz)
+    }
+}
+
+priv fn osd_stepped_clear(mut tr: OsdTracker) {
+    tr.steps.clear()
+    tr.ticks_since_last_step = 0
+}
+
+priv fn osd_path_linear(x: f64, y: f64, z: f64) -> OsdPath {
+    OsdPath { stepped: false, end_x: x, end_y: y, end_z: z, steps: [], start_immediately: false }
+}
+
+priv fn osd_stepped_position_path(mut tr: OsdTracker, cx: f64, cy: f64, cz: f64, start_immediately: bool) -> OsdPath {
+    osd_stepped_add_step(mut tr, cx, cy, cz)
+    if tr.steps.len() == 0u64 {
+        return osd_path_linear(cx, cy, cz)
+    }
+    let out: Vec<OsdStep> = []
+    let i: u64 = 0
+    while i < tr.steps.len() {
+        out.push(OsdStep {
+            x: tr.steps[i].x,
+            y: tr.steps[i].y,
+            z: tr.steps[i].z,
+            tick_offset: tr.steps[i].tick_offset,
+        })
+        i += 1u64
+    }
+    OsdPath {
+        stepped: true,
+        end_x: 0.0,
+        end_y: 0.0,
+        end_z: 0.0,
+        steps: move out,
+        start_immediately,
+    }
+}
+
+priv fn osd_fits_i16(v: i64) -> bool {
+    v >= -32768i64 && v <= 32767i64
+}
+
+priv fn osd_try_encode_path(tr: OsdTracker, path: OsdPath) -> OsdDelta {
+    if !path.stepped {
+        let xa = osd_enc(path.end_x) - osd_enc(tr.base_x)
+        let ya = osd_enc(path.end_y) - osd_enc(tr.base_y)
+        let za = osd_enc(path.end_z) - osd_enc(tr.base_z)
+        if !(osd_fits_i16(xa) && osd_fits_i16(ya) && osd_fits_i16(za)) {
+            return OsdDelta { ok: false, stepped: false, xa: 0i16, ya: 0i16, za: 0i16, start_immediately: false, steps: [] }
+        }
+        return OsdDelta {
+            ok: true,
+            stepped: false,
+            xa: xa.to_i16(),
+            ya: ya.to_i16(),
+            za: za.to_i16(),
+            start_immediately: false,
+            steps: [],
+        }
+    }
+    let bx = tr.base_x
+    let by = tr.base_y
+    let bz = tr.base_z
+    let out: Vec<OsdDeltaStep> = []
+    let i: u64 = 0
+    while i < path.steps.len() {
+        let s = path.steps[i]
+        let xa = osd_enc(s.x) - osd_enc(bx)
+        let ya = osd_enc(s.y) - osd_enc(by)
+        let za = osd_enc(s.z) - osd_enc(bz)
+        if !(osd_fits_i16(xa) && osd_fits_i16(ya) && osd_fits_i16(za)) {
+            return OsdDelta { ok: false, stepped: true, xa: 0i16, ya: 0i16, za: 0i16, start_immediately: false, steps: [] }
+        }
+        out.push(OsdDeltaStep {
+            ticks: s.tick_offset,
+            xa: xa.to_i16(),
+            ya: ya.to_i16(),
+            za: za.to_i16(),
+        })
+        bx = s.x
+        by = s.y
+        bz = s.z
+        i += 1u64
+    }
+    OsdDelta {
+        ok: true,
+        stepped: true,
+        xa: 0i16,
+        ya: 0i16,
+        za: 0i16,
+        start_immediately: path.start_immediately,
+        steps: move out,
+    }
+}
+
+priv fn osd_delta_has_axis(delta: OsdDelta, z: bool) -> bool {
+    if !delta.stepped {
+        if z { delta.za != 0i16 } else { delta.xa != 0i16 }
+    } else {
+        let i: u64 = 0
+        while i < delta.steps.len() {
+            let v = if z { delta.steps[i].za } else { delta.steps[i].xa }
+            if v != 0i16 {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    }
+}
+
+priv fn osd_encoding_precision_loss(d: f64) -> f64 {
+    osd_enc(d).to_f64() / 4096.0 - d
+}
+
+priv fn osd_full_precision_required(is_item: bool, vc: bool, hc: bool, px: f64, pz: f64, delta: OsdDelta) -> bool {
+    if !is_item {
+        return false
+    }
+    let has_dx = osd_delta_has_axis(delta, false)
+    let has_dz = osd_delta_has_axis(delta, true)
+    let loss_x = osd_encoding_precision_loss(px) != 0.0
+    let loss_z = osd_encoding_precision_loss(pz) != 0.0
+    (vc && ((has_dx && loss_x) || (has_dz && loss_z)))
+        || (hc && ((has_dx && loss_z) || (has_dz && loss_x)))
+}
+
+priv fn osd_path_end(path: OsdPath) -> (f64, f64, f64) {
+    if !path.stepped {
+        return (path.end_x, path.end_y, path.end_z)
+    }
+    if path.steps.len() == 0u64 {
+        return (0.0, 0.0, 0.0)
+    }
+    let last = path.steps[path.steps.len() - 1u64]
+    (last.x, last.y, last.z)
+}
+
+priv fn osd_snap_tick_for_sync(tick_count: i64, interval: i64) -> i64 {
+    if interval == OSD_NEVER_INTERVAL {
+        return 0i64
+    }
+    tick_count / interval * interval + interval
+}
+
+priv fn osd_forces_position_sync(tr: OsdTracker, on_ground: bool) -> bool {
+    tr.requires_precise_position || tr.teleport_delay > 400 || tr.was_riding || tr.was_on_ground != on_ground
+}
+
+priv fn osd_choose_move_packet(
+    mut tr: OsdTracker,
+    path: OsdPath,
+    on_ground: bool,
+    should_send_position: bool,
+    should_send_rotation: bool,
+) -> OsdMoveChoice {
+    if osd_forces_position_sync(tr, on_ground) {
+        tr.was_on_ground = on_ground
+        tr.teleport_delay = 0
+        return OsdMoveChoice { kind: 1i32, delta: OsdDelta { ok: false, stepped: false, xa: 0i16, ya: 0i16, za: 0i16, start_immediately: false, steps: [] } }
+    }
+    if !should_send_position {
+        if should_send_rotation {
+            return OsdMoveChoice { kind: 4i32, delta: OsdDelta { ok: false, stepped: false, xa: 0i16, ya: 0i16, za: 0i16, start_immediately: false, steps: [] } }
+        }
+        return OsdMoveChoice { kind: 0i32, delta: OsdDelta { ok: false, stepped: false, xa: 0i16, ya: 0i16, za: 0i16, start_immediately: false, steps: [] } }
+    }
+    let delta = osd_try_encode_path(tr, path)
+    if delta.ok {
+        let (ex, _ey, ez) = osd_path_end(path)
+        if !osd_full_precision_required(tr.is_item, tr.vertical_collision, tr.horizontal_collision, ex, ez, delta) {
+            return OsdMoveChoice { kind: if should_send_rotation { 3i32 } else { 2i32 }, delta }
+        }
+    }
+    OsdMoveChoice { kind: 1i32, delta: OsdDelta { ok: false, stepped: false, xa: 0i16, ya: 0i16, za: 0i16, start_immediately: false, steps: [] } }
+}
+
+priv fn osd_rot_delta(a: u8, b: u8) -> i32 {
+    let d = (a.to_i32() - b.to_i32()) & 255
+    let sd = if d >= 128 { d - 256 } else { d }
+    if sd < 0 { -sd } else { sd }
+}
+
+priv fn osd_delta_step_count(delta: OsdDelta) -> i32 {
+    if delta.stepped {
+        delta.steps.len().to_i32()
+    } else {
+        0i32
+    }
+}
+
+priv fn osd_encode_delta(mut b: std.bytes.Bytes, delta: OsdDelta) {
+    if !delta.stepped {
+        osd_put_i16(mut b, delta.xa)
+        osd_put_i16(mut b, delta.ya)
+        osd_put_i16(mut b, delta.za)
+    } else {
+        osd_put_bool(mut b, delta.start_immediately)
+        let i: u64 = 0
+        while i < delta.steps.len() {
+            let s = delta.steps[i]
+            osd_put_varint(mut b, s.ticks)
+            osd_put_i16(mut b, s.xa)
+            osd_put_i16(mut b, s.ya)
+            osd_put_i16(mut b, s.za)
+            i += 1u64
+        }
+    }
+}
+
+priv fn osd_encode_pos_path(mut b: std.bytes.Bytes, path: OsdPath) {
+    if !path.stepped {
+        osd_put_varint(mut b, 0i32)
+        osd_put_f64(mut b, path.end_x)
+        osd_put_f64(mut b, path.end_y)
+        osd_put_f64(mut b, path.end_z)
+    } else {
+        osd_put_varint(mut b, 1i32)
+        osd_put_varint(mut b, path.steps.len().to_i32())
+        let i: u64 = 0
+        while i < path.steps.len() {
+            let s = path.steps[i]
+            osd_put_f64(mut b, s.x)
+            osd_put_f64(mut b, s.y)
+            osd_put_f64(mut b, s.z)
+            osd_put_varint(mut b, s.tick_offset)
+            i += 1u64
+        }
+        osd_put_bool(mut b, path.start_immediately)
+    }
+}
+
+priv const OSD_LP_DATA_MASK: u64 = 32767u64
+priv const OSD_LP_MAX_QUANT: f64 = 32766.0
+priv const OSD_LP_ABS_MAX: f64 = 1.7179869183e10
+priv const OSD_LP_ABS_MIN: f64 = 3.051944088384301e-5
+
+priv fn osd_lp_sanitize(v: f64) -> f64 {
+    if std.f64.is_nan(v) {
+        return 0.0
+    }
+    if v < -OSD_LP_ABS_MAX {
+        return -OSD_LP_ABS_MAX
+    }
+    if v > OSD_LP_ABS_MAX {
+        return OSD_LP_ABS_MAX
+    }
+    v
+}
+
+priv fn osd_lp_pack(v: f64) -> u64 {
+    std.f64.round((v * 0.5 + 0.5) * OSD_LP_MAX_QUANT).to_u64() & OSD_LP_DATA_MASK
+}
+
+priv fn osd_write_lp_vec3(mut b: std.bytes.Bytes, vx: f64, vy: f64, vz: f64) {
+    let x = osd_lp_sanitize(vx)
+    let y = osd_lp_sanitize(vy)
+    let z = osd_lp_sanitize(vz)
+    let ax = x.abs()
+    let ay = y.abs()
+    let az = z.abs()
+    let m1 = if ax > ay { ax } else { ay }
+    let chess = if m1 > az { m1 } else { az }
+    if chess < OSD_LP_ABS_MIN {
+        b.push_byte(0u8)
+        return
+    }
+    let scale = std.f64.ceil(chess).to_u64()
+    let partial = (scale & 3u64) != scale
+    let markers = if partial { (scale & 3u64) | 4u64 } else { scale }
+    let sf = scale.to_f64()
+    let packed: u64 = markers
+        | (osd_lp_pack(x / sf) << 3u64)
+        | (osd_lp_pack(y / sf) << 18u64)
+        | (osd_lp_pack(z / sf) << 33u64)
+    b.push_byte((packed & 255u64).to_u8())
+    b.push_byte(((packed >> 8u64) & 255u64).to_u8())
+    b.push_u32_be(((packed >> 16u64) & 4294967295u64).to_u32())
+    if partial {
+        osd_put_varint(mut b, (scale >> 2u64).to_i32())
+    }
+}
+
+priv fn osd_pkt_add(mut pkts: Vec<OsdPacket>, id: i32, body: std.bytes.Bytes) {
+    let hex = osd_hex_bytes(body.view_of())
+    pkts.push(OsdPacket { id, hex: move hex })
+}
+
+priv fn osd_emit_motion(mut pkts: Vec<OsdPacket>, eid: i32, dx: f64, dy: f64, dz: f64) {
+    let body = std.bytes.Bytes.with_capacity(32u64)
+    osd_put_varint(mut body, eid)
+    osd_write_lp_vec3(mut body, dx, dy, dz)
+    osd_pkt_add(mut pkts, 104i32, body)
+}
+
+priv fn osd_send_changes(mut tr: OsdTracker, st: OsdState, mut pkts: Vec<OsdPacket>) {
+    let eid = tr.eid
+    let y_rot_b = osd_pack_degrees(st.y_rot)
+    let x_rot_b = osd_pack_degrees(st.x_rot)
+    if tr.has_stepped {
+        osd_stepped_update(mut tr, st.x, st.y, st.z)
+    }
+    if tr.sync_position {
+        tr.tick_count = osd_snap_tick_for_sync(tr.tick_count, tr.update_interval)
+        tr.sync_position = false
+    }
+    let update_due = tr.update_interval != OSD_NEVER_INTERVAL && (tr.tick_count % tr.update_interval) == 0
+    if update_due || tr.needs_sync {
+        let dy_rot = osd_rot_delta(y_rot_b, tr.last_sent_y_rot)
+        let dx_rot = osd_rot_delta(x_rot_b, tr.last_sent_x_rot)
+        let should_send_rotation = dy_rot > 0 || dx_rot > 0
+        if !st.ride {
+            tr.teleport_delay += 1
+        }
+        let should_send_position = false
+        let should_send_rot = should_send_rotation
+        if tr.is_arrow {
+            should_send_position = true
+            should_send_rot = true
+        } else {
+            let ddx = st.x - tr.base_x
+            let ddy = st.y - tr.base_y
+            let ddz = st.z - tr.base_z
+            let dlen = ddx * ddx + ddy * ddy + ddz * ddz
+            should_send_position = dlen >= 7.62939453125e-6 || (tr.tick_count % 60) == 0
+        }
+        let needs_sync_now = tr.needs_sync
+        let use_path: OsdPath = if tr.has_stepped {
+            if !st.ride {
+                let p = osd_stepped_position_path(mut tr, st.x, st.y, st.z, needs_sync_now)
+                osd_stepped_clear(mut tr)
+                p
+            } else {
+                osd_stepped_clear(mut tr)
+                osd_path_linear(st.x, st.y, st.z)
+            }
+        } else {
+            osd_path_linear(st.x, st.y, st.z)
+        }
+        let choice: OsdMoveChoice = if !st.ride {
+            osd_choose_move_packet(mut tr, use_path, st.on_ground, should_send_position, should_send_rot)
+        } else if should_send_rotation {
+            OsdMoveChoice { kind: 4i32, delta: OsdDelta { ok: false, stepped: false, xa: 0i16, ya: 0i16, za: 0i16, start_immediately: false, steps: [] } }
+        } else {
+            OsdMoveChoice { kind: 0i32, delta: OsdDelta { ok: false, stepped: false, xa: 0i16, ya: 0i16, za: 0i16, start_immediately: false, steps: [] } }
+        }
+        let sent_position = false
+        let sent_rotation = false
+        let sent_head = false
+        let pkt_id = -1i32
+        let pkt_body = std.bytes.Bytes.new()
+        if choice.kind == 1i32 {
+            let body = std.bytes.Bytes.with_capacity(64u64)
+            osd_put_varint(mut body, eid)
+            osd_encode_pos_path(mut body, use_path)
+            osd_put_f32(mut body, st.y_rot)
+            osd_put_f32(mut body, st.x_rot)
+            osd_put_f32(mut body, st.y_head)
+            osd_put_bool(mut body, st.on_ground)
+            pkt_id = 36i32
+            pkt_body = move body
+            sent_position = true
+            sent_rotation = true
+            sent_head = true
+        } else if choice.kind == 3i32 {
+            let body = std.bytes.Bytes.with_capacity(48u64)
+            osd_put_varint(mut body, eid)
+            osd_put_varint(mut body, (if st.on_ground { 1i32 } else { 0i32 }) | (osd_delta_step_count(choice.delta) << 1))
+            osd_encode_delta(mut body, choice.delta)
+            osd_put_u8(mut body, y_rot_b)
+            osd_put_u8(mut body, x_rot_b)
+            pkt_id = 56i32
+            pkt_body = move body
+            sent_position = true
+            sent_rotation = true
+        } else if choice.kind == 2i32 {
+            let body = std.bytes.Bytes.with_capacity(48u64)
+            osd_put_varint(mut body, eid)
+            osd_put_varint(mut body, (if st.on_ground { 1i32 } else { 0i32 }) | (osd_delta_step_count(choice.delta) << 1))
+            osd_encode_delta(mut body, choice.delta)
+            pkt_id = 55i32
+            pkt_body = move body
+            sent_position = true
+        } else if choice.kind == 4i32 {
+            let body = std.bytes.Bytes.with_capacity(16u64)
+            osd_put_varint(mut body, eid)
+            osd_put_bool(mut body, st.on_ground)
+            osd_put_u8(mut body, y_rot_b)
+            osd_put_u8(mut body, x_rot_b)
+            pkt_id = 58i32
+            pkt_body = move body
+            sent_rotation = true
+        }
+        if (tr.track_delta || tr.needs_sync || tr.fall_flying) && !st.ride {
+            let dfx = st.dx - tr.last_mov_x
+            let dfy = st.dy - tr.last_mov_y
+            let dfz = st.dz - tr.last_mov_z
+            let diff = dfx * dfx + dfy * dfy + dfz * dfz
+            let moving = st.dx * st.dx + st.dy * st.dy + st.dz * st.dz
+            if diff > 1.0e-7 || (diff > 0.0 && moving == 0.0) {
+                tr.last_mov_x = st.dx
+                tr.last_mov_y = st.dy
+                tr.last_mov_z = st.dz
+                osd_emit_motion(mut pkts, eid, st.dx, st.dy, st.dz)
+            }
+        }
+        if pkt_id >= 0i32 {
+            osd_pkt_add(mut pkts, pkt_id, pkt_body)
+        }
+        if sent_position || st.ride {
+            tr.base_x = st.x
+            tr.base_y = st.y
+            tr.base_z = st.z
+        }
+        if sent_rotation {
+            tr.last_sent_y_rot = y_rot_b
+            tr.last_sent_x_rot = x_rot_b
+        }
+        if sent_head {
+            tr.last_sent_y_head_rot = osd_pack_degrees(st.y_head)
+        }
+        tr.was_riding = st.ride
+        let y_head_b = osd_pack_degrees(st.y_head)
+        let d_head = osd_rot_delta(y_head_b, tr.last_sent_y_head_rot)
+        if d_head > 0 {
+            let body = std.bytes.Bytes.with_capacity(16u64)
+            osd_put_varint(mut body, eid)
+            osd_put_u8(mut body, y_head_b)
+            osd_pkt_add(mut pkts, 86i32, body)
+            tr.last_sent_y_head_rot = y_head_b
+        }
+        tr.needs_sync = false
+    }
+    tr.tick_count += 1
+    if tr.sync_velocity {
+        tr.sync_velocity = false
+        osd_emit_motion(mut pkts, eid, st.dx, st.dy, st.dz)
+    }
+}
+
+priv fn osd_packet_name(id: i32) -> str {
+    if id == 55i32 {
+        return "Pos"
+    }
+    if id == 56i32 {
+        return "PosRot"
+    }
+    if id == 58i32 {
+        return "Rot"
+    }
+    if id == 36i32 {
+        return "Sync"
+    }
+    if id == 104i32 {
+        return "Motion"
+    }
+    if id == 86i32 {
+        return "Head"
+    }
+    "id${id}"
+}
+
+priv fn osd_entity_run_case(c: std.json.Cursor, mut out: std.bytes.Bytes) -> Result<(), str> {
+    let ty = match osd_opt_str(c, "type") {
+        .Some(t) => t,
+        .None => return .Err("no type"),
+    }
+    let init_c = match osd_field(c, "init") {
+        .Some(x) => x,
+        .None => return .Err("no init"),
+    }
+    let init = osd_parse_state(init_c)?
+    let interval = osd_update_interval(ty)
+    let td = osd_track_deltas(ty)
+    let ui = if interval == OSD_NEVER_INTERVAL { "never" } else { "${interval}" }
+    let td_s = if td { "true" } else { "false" }
+    out.push_str("consts ui=${ui} td=${td_s}\n")
+    let tr = osd_tracker_new(1000i32, ty, init.x, init.y, init.z)
+    tr.fall_flying = init.fly_set && init.fly
+    osd_tracker_init(mut tr, init, td)
+    let ticks_c = match osd_field(c, "ticks") {
+        .Some(tc) => tc,
+        .None => return .Err("no ticks"),
+    }
+    let tkind = try { ticks_c.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+    if tkind != std.json.Kind.Array {
+        return .Err("no ticks")
+    }
+    let idx: u64 = 0
+    loop {
+        let tick_opt = osd_idx(ticks_c, idx)
+        let .Some(tc) = tick_opt else { break }
+        let st = osd_parse_state(tc)?
+        tr.sync_position = st.sync
+        tr.needs_sync = st.needs_sync
+        tr.sync_velocity = st.sv
+        if st.fly_set {
+            tr.fall_flying = st.fly
+        }
+        tr.horizontal_collision = st.hc
+        tr.vertical_collision = st.vc
+        if st.mv_set {
+            osd_stepped_apply(mut tr, st.mv_x, st.mv_y, st.mv_z)
+        }
+        let pkts: Vec<OsdPacket> = []
+        osd_send_changes(mut tr, st, mut pkts)
+        if pkts.len() == 0u64 {
+            out.push_str("t${idx} none\n")
+        } else {
+            let k: u64 = 0
+            while k < pkts.len() {
+                out.push_str("t${idx} ${osd_packet_name(pkts[k].id)} ${pkts[k].hex}\n")
+                k += 1u64
+            }
+        }
+        idx += 1u64
+    }
+    .Ok(())
+}
+
+
+/// Execute all JSONL `entity_sync` cases and return the formatted report text (pure, zero IO).
+pub fn run_entity_sync_jsonl(text: str) -> str {
+    let lines = text.lines()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128u64)
+    let li: u64 = 0
+    while li < lines.len() {
+        let line = lines[li]
+        if line.trim().is_empty() {
+            li += 1u64
+            continue
+        }
+        out.push_str("case ${li}\n")
+        let line_bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(line_bytes.view_of())
+        match osd_cursor_kind(c) {
+            .Err(e) => out.push_str("error json ${e}\n"),
+            .Ok(_) => match osd_entity_run_case(c, mut out) {
+                .Ok(_) => {},
+                .Err(e) => out.push_str("error ${e}\n"),
+            },
+        }
+        li += 1u64
+    }
+    out.to_str() ?? ""
+}

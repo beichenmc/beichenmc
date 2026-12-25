@@ -1,0 +1,563 @@
+/// Unit, zero-alloc, persistence, and deterministic VM-fuzz tests for `xb_graves`.
+namespace xb_graves
+
+priv fn dispatch_load(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    actor_uuid: str,
+    op_level: u8,
+    cmd: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_uuid = xb_api.own_str(actor_uuid)
+    ctx.actor_op_level = op_level
+    ctx.text_arg = xb_api.own_str(cmd)
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_death(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    actor_uuid: str,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    inv_snap: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DEATH, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_uuid = xb_api.own_str(actor_uuid)
+    ctx.world_name = xb_api.own_str(world)
+    ctx.pos_x = x
+    ctx.pos_y = y
+    ctx.pos_z = z
+    ctx.actor_inventory_snap = xb_api.own_str(inv_snap)
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_interact(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    actor_uuid: str,
+    op_level: u8,
+    world: str,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_INTERACT, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_uuid = xb_api.own_str(actor_uuid)
+    ctx.actor_op_level = op_level
+    ctx.world_name = xb_api.own_str(world)
+    ctx.block_x = bx
+    ctx.block_y = by
+    ctx.block_z = bz
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_click(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    actor_uuid: str,
+    op_level: u8,
+    menu_id: str,
+    slot: i64,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLICK, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_uuid = xb_api.own_str(actor_uuid)
+    ctx.actor_op_level = op_level
+    ctx.menu_id = xb_api.own_str(menu_id)
+    ctx.int_arg = slot
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_break(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    actor_uuid: str,
+    op_level: u8,
+    world: str,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_BLOCK_BREAK, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_uuid = xb_api.own_str(actor_uuid)
+    ctx.actor_op_level = op_level
+    ctx.world_name = xb_api.own_str(world)
+    ctx.block_x = bx
+    ctx.block_y = by
+    ctx.block_z = bz
+    handle_event(mut ctx)
+}
+
+priv fn copy_persisted_into(src: xb_api.HotPluginContext, mut dst: xb_api.HotPluginContext) {
+    let keys = xb_api.own_str_vec(src.persisted_data.keys_view())
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let v = src.persisted_data.lookup(k) ?? ""
+        dst.persisted_data.insert(xb_api.own_str(k), xb_api.own_str(v))
+    }
+}
+
+priv fn has_set_block_action(ctx: xb_api.HotPluginContext, tx: i32, ty: i32, tz: i32, tstate: u32) -> bool {
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SetBlock { x, y, z, state_id } {
+            if x == tx && y == ty && z == tz && state_id == tstate {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_give_item_action(ctx: xb_api.HotPluginContext, ttarget: u64, titem_name: str, tcount: u8) -> bool {
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .GiveItem { target, item_name, count } {
+            if target == ttarget && item_name == titem_name && count == tcount {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_clear_inventory_action(ctx: xb_api.HotPluginContext, ttarget: u64) -> bool {
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .ClearInventory { target } && target == ttarget {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_close_menu_action(ctx: xb_api.HotPluginContext, ttarget: u64) -> bool {
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .CloseMenu { target } && target == ttarget {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_open_menu_action(ctx: xb_api.HotPluginContext, ttarget: u64, tmenu_id: str, trows: u8) -> bool {
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .OpenChestMenu { target, menu_id, rows, .. } {
+            if target == ttarget && menu_id == tmenu_id && rows == trows {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_teleport_world_action(ctx: xb_api.HotPluginContext, ttarget: u64, tworld: str) -> bool {
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .TeleportWorld { target, world, .. } {
+            if target == ttarget && world == tworld {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// ABI & parsing tests
+// ---------------------------------------------------------------------------
+
+test "abi_version and sentinel on_event handle match HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+    assert on_event(0u64) == xb_api.HOT_ABI_VERSION.cast_signed()
+}
+
+test "parse_inventory_snap and grave encode/decode round-trip preserve case" {
+    let snap = "sel=0;0:minecraft:diamond_sword:1:12:1561;5:minecraft:Golden_Apple:8:0:0"
+    let items = parse_inventory_snap(snap)
+    assert items.len() == 2u64
+    assert items[0u64].slot == 0u8
+    assert items[0u64].item_name == "minecraft:diamond_sword"
+    assert items[0u64].count == 1u8
+    assert items[0u64].damage == 12u32
+    assert items[0u64].max_damage == 1561u32
+    assert items[1u64].slot == 5u8
+    assert items[1u64].item_name == "minecraft:Golden_Apple"
+    assert items[1u64].count == 8u8
+
+    let rec = GraveRecord {
+        id: 7u64,
+        owner_id: 42u64,
+        owner_name: xb_api.own_str("Alice"),
+        owner_uuid: xb_api.own_str("uuid-alice-1"),
+        world: xb_api.own_str("minecraft:overworld"),
+        x: 12,
+        y: 64,
+        z: -9,
+        created_tick: 100u64,
+        unlock_tick: 6100u64,
+        expiry_tick: 12100u64,
+        items,
+    }
+    let encoded = encode_grave(rec)
+    let .Some(decoded) = decode_grave(encoded) else {
+        assert false
+        return
+    }
+    assert decoded.id == 7u64
+    assert decoded.owner_name == "Alice"
+    assert decoded.world == "minecraft:overworld"
+    assert decoded.x == 12 && decoded.y == 64 && decoded.z == -9
+    assert decoded.items.len() == 2u64
+    assert decoded.items[1u64].item_name == "minecraft:Golden_Apple"
+}
+
+// ---------------------------------------------------------------------------
+// Death capture, void clamp, collision avoidance & eviction
+// ---------------------------------------------------------------------------
+
+test "death captures inventory clamps void Y clears inventory and persists" {
+    let ctx = xb_api.HotPluginContext.new("xb_graves")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    let snap = "sel=0;0:minecraft:diamond:3:0:0;2:minecraft:bread:5:0:0"
+    assert dispatch_death(mut ctx, 100u64, 1u64, "Alice", "u-alice", "world", 10.7, -95.2, -4.3, snap) == xb_api.HOT_RET_ALLOW
+    assert active_grave_count(ctx) == 1i64
+    assert has_set_block_action(ctx, 10, -60, -5, DEFAULT_GRAVE_BLOCK_STATE_ID)
+    assert has_clear_inventory_action(ctx, 1u64)
+    assert ctx.get_persisted_data("grave:1").is_some()
+
+    let .Some(g) = load_grave(ctx, 1u64) else {
+        assert false
+        return
+    }
+    assert g.y == -60
+    assert g.items.len() == 2u64
+    assert g.unlock_tick == 100u64 + DEFAULT_PUBLIC_UNLOCK_TICKS
+    assert g.expiry_tick == 100u64 + DEFAULT_LIFETIME_TICKS
+
+    // Second death at exact same position shifts Y upward without overwriting grave #1.
+    assert dispatch_death(mut ctx, 110u64, 1u64, "Alice", "u-alice", "world", 10.2, -95.0, -4.8, "") == xb_api.HOT_RET_ALLOW
+    assert active_grave_count(ctx) == 2i64
+    assert has_set_block_action(ctx, 10, -59, -5, DEFAULT_GRAVE_BLOCK_STATE_ID)
+}
+
+test "max graves per player evicts oldest grave cleanly" {
+    let ctx = xb_api.HotPluginContext.new("xb_graves")
+    ctx.persisted_data.insert(xb_api.own_str(PERSIST_CFG_MAX_PER_PLAYER), xb_api.own_str("2"))
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert dispatch_death(mut ctx, 10u64, 1u64, "Alice", "u-1", "world", 1.0, 64.0, 1.0, "sel=0;0:minecraft:stone:1:0:0") == xb_api.HOT_RET_ALLOW
+    assert dispatch_death(mut ctx, 20u64, 1u64, "Alice", "u-1", "world", 2.0, 64.0, 2.0, "sel=0;0:minecraft:stone:2:0:0") == xb_api.HOT_RET_ALLOW
+    assert dispatch_death(mut ctx, 30u64, 1u64, "Alice", "u-1", "world", 3.0, 64.0, 3.0, "sel=0;0:minecraft:stone:3:0:0") == xb_api.HOT_RET_ALLOW
+    assert active_grave_count(ctx) == 2i64
+    assert load_grave(ctx, 1u64).is_none()
+    assert load_grave(ctx, 2u64).is_some()
+    assert load_grave(ctx, 3u64).is_some()
+    assert has_set_block_action(ctx, 1, 64, 1, 0u32)
+    assert ctx.get_persisted_data("grave:1").is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Interact lock, public unlock, single-item & loot-all GUI
+// ---------------------------------------------------------------------------
+
+test "grave interact enforces owner lock allows op and opens after public unlock" {
+    let ctx = xb_api.HotPluginContext.new("xb_graves")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+    let snap = "sel=0;0:minecraft:iron_ingot:4:0:0;1:minecraft:gold_ingot:2:0:0"
+    assert dispatch_death(mut ctx, 100u64, 1u64, "Alice", "u-alice", "world", 5.0, 64.0, 5.0, snap) == xb_api.HOT_RET_ALLOW
+
+    // Non-owner blocked before public unlock.
+    assert dispatch_interact(mut ctx, 200u64, 2u64, "Bob", "u-bob", 0u8, "world", 5, 64, 5) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert ctx.cancel_reason == "grave_locked"
+    assert !has_open_menu_action(ctx, 2u64, "grave:1", 6u8)
+
+    // Op level 2 bypasses lock.
+    assert dispatch_interact(mut ctx, 201u64, 3u64, "Admin", "u-admin", 2u8, "world", 5, 64, 5) == xb_api.HOT_RET_CANCEL
+    assert has_open_menu_action(ctx, 3u64, "grave:1", 6u8)
+
+    // Non-owner allowed once public unlock tick reached.
+    assert dispatch_interact(mut ctx, 6100u64, 2u64, "Bob", "u-bob", 0u8, "world", 5, 64, 5) == xb_api.HOT_RET_CANCEL
+    assert has_open_menu_action(ctx, 2u64, "grave:1", 6u8)
+}
+
+test "single item loot removes grave on last item and loot all clears everything" {
+    let ctx = xb_api.HotPluginContext.new("xb_graves")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+    let snap = "sel=0;0:minecraft:diamond:2:0:0;3:minecraft:emerald:4:0:0"
+    assert dispatch_death(mut ctx, 10u64, 1u64, "Alice", "u-alice", "world", 8.0, 64.0, 8.0, snap) == xb_api.HOT_RET_ALLOW
+
+    // Open grave #1 and loot single slot 0.
+    assert dispatch_interact(mut ctx, 15u64, 1u64, "Alice", "u-alice", 0u8, "world", 8, 64, 8) == xb_api.HOT_RET_CANCEL
+    assert has_open_menu_action(ctx, 1u64, "grave:1", 6u8)
+    assert dispatch_click(mut ctx, 16u64, 1u64, "Alice", "u-alice", 0u8, "grave:1", 0i64) == xb_api.HOT_RET_CANCEL
+    assert has_give_item_action(ctx, 1u64, "minecraft:diamond", 2u8)
+    assert active_grave_count(ctx) == 1i64
+    assert !has_close_menu_action(ctx, 1u64)
+
+    // Loot last remaining item at slot 3 -> grave removed and menu closed.
+    assert dispatch_click(mut ctx, 17u64, 1u64, "Alice", "u-alice", 0u8, "grave:1", 3i64) == xb_api.HOT_RET_CANCEL
+    assert has_give_item_action(ctx, 1u64, "minecraft:emerald", 4u8)
+    assert active_grave_count(ctx) == 0i64
+    assert has_set_block_action(ctx, 8, 64, 8, 0u32)
+    assert has_close_menu_action(ctx, 1u64)
+    assert ctx.get_persisted_data("grave:1").is_none()
+
+    // Create grave #2 and test slot 53 Loot All.
+    assert dispatch_death(mut ctx, 20u64, 1u64, "Alice", "u-alice", "world", 9.0, 64.0, 9.0, snap) == xb_api.HOT_RET_ALLOW
+    assert dispatch_interact(mut ctx, 21u64, 1u64, "Alice", "u-alice", 0u8, "world", 9, 64, 9) == xb_api.HOT_RET_CANCEL
+    assert dispatch_click(mut ctx, 22u64, 1u64, "Alice", "u-alice", 0u8, "grave:2", 53i64) == xb_api.HOT_RET_CANCEL
+    assert has_give_item_action(ctx, 1u64, "minecraft:diamond", 2u8)
+    assert has_give_item_action(ctx, 1u64, "minecraft:emerald", 4u8)
+    assert active_grave_count(ctx) == 0i64
+    assert has_set_block_action(ctx, 9, 64, 9, 0u32)
+    assert has_close_menu_action(ctx, 1u64)
+}
+
+test "container close and player quit clear viewer tracking" {
+    let ctx = xb_api.HotPluginContext.new("xb_graves")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert dispatch_death(mut ctx, 1u64, 1u64, "Alice", "u-alice", "world", 1.0, 64.0, 1.0, "") == xb_api.HOT_RET_ALLOW
+    assert dispatch_interact(mut ctx, 2u64, 1u64, "Alice", "u-alice", 0u8, "world", 1, 64, 1) == xb_api.HOT_RET_CANCEL
+    assert get_viewer_menu(ctx, 1u64) == "grave:1"
+
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLOSE, 3u64, 1u64)
+    ctx.actor_id = 1u64
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert get_viewer_menu(ctx, 1u64).is_empty()
+
+    assert dispatch_interact(mut ctx, 4u64, 1u64, "Alice", "u-alice", 0u8, "world", 1, 64, 1) == xb_api.HOT_RET_CANCEL
+    assert get_viewer_menu(ctx, 1u64) == "grave:1"
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, 5u64, 0u64)
+    ctx.actor_id = 1u64
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert get_viewer_menu(ctx, 1u64).is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Block break protection & expiry sweep
+// ---------------------------------------------------------------------------
+
+test "block break protects grave from others and quick-loots for owner or op" {
+    let ctx = xb_api.HotPluginContext.new("xb_graves")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert dispatch_death(mut ctx, 10u64, 1u64, "Alice", "u-alice", "world", 4.0, 64.0, 4.0, "sel=0;0:minecraft:coal:6:0:0") == xb_api.HOT_RET_ALLOW
+
+    // Non-owner blocked.
+    assert dispatch_break(mut ctx, 11u64, 2u64, "Bob", "u-bob", 0u8, "world", 4, 64, 4) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_reason == "grave_protected"
+    assert active_grave_count(ctx) == 1i64
+
+    // Owner quick-loots and removes grave.
+    assert dispatch_break(mut ctx, 12u64, 1u64, "Alice", "u-alice", 0u8, "world", 4, 64, 4) == xb_api.HOT_RET_CANCEL
+    assert has_give_item_action(ctx, 1u64, "minecraft:coal", 6u8)
+    assert has_set_block_action(ctx, 4, 64, 4, 0u32)
+    assert active_grave_count(ctx) == 0i64
+}
+
+test "expiry sweep removes expired graves and notifies online owners" {
+    let ctx = xb_api.HotPluginContext.new("xb_graves")
+    ctx.persisted_data.insert(xb_api.own_str(PERSIST_CFG_LIFETIME), xb_api.own_str("100"))
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert dispatch_death(mut ctx, 20u64, 1u64, "Alice", "u-alice", "world", 2.0, 64.0, 2.0, "sel=0;0:minecraft:apple:1:0:0") == xb_api.HOT_RET_ALLOW
+
+    // Before expiry: grave remains.
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 100u64, 1u64)
+    ctx.online_players.push(xb_api.own_str("Alice"))
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert active_grave_count(ctx) == 1i64
+
+    // At tick 120 (divisible by 20, >= 20 + 100): swept and owner notified.
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 120u64, 1u64)
+    ctx.online_players.push(xb_api.own_str("Alice"))
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert active_grave_count(ctx) == 0i64
+    assert has_set_block_action(ctx, 2, 64, 2, 0u32)
+    assert ctx.get_persisted_data("grave:1").is_none()
+    assert ctx.actions.len() >= 2u64
+}
+
+// ---------------------------------------------------------------------------
+// Commands: /graves GUI, list, tp, compass, remove, admin
+// ---------------------------------------------------------------------------
+
+test "graves commands gui list tp compass remove and admin" {
+    let ctx = xb_api.HotPluginContext.new("xb_graves")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert dispatch_death(mut ctx, 50u64, 1u64, "Alice", "u-alice", "minecraft:overworld", 15.0, 70.0, -20.0, "sel=0;0:minecraft:torch:16:0:0") == xb_api.HOT_RET_ALLOW
+
+    // /graves opens list GUI and clicking slot 0 replies with coords (non-op) or teleports (op).
+    assert dispatch_cmd(mut ctx, 60u64, 1u64, "Alice", "u-alice", 0u8, "/graves") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command
+    assert has_open_menu_action(ctx, 1u64, GUI_LIST_MENU_ID, GUI_LIST_ROWS)
+    assert dispatch_click(mut ctx, 61u64, 1u64, "Alice", "u-alice", 0u8, GUI_LIST_MENU_ID, 0i64) == xb_api.HOT_RET_CANCEL
+    assert !has_teleport_world_action(ctx, 1u64, "minecraft:overworld")
+    assert dispatch_click(mut ctx, 62u64, 1u64, "Alice", "u-alice", 2u8, "graves:list", 0i64) == xb_api.HOT_RET_CANCEL
+    assert has_teleport_world_action(ctx, 1u64, "minecraft:overworld")
+
+    // /graves list and /graves list <player> (op check).
+    assert dispatch_cmd(mut ctx, 63u64, 1u64, "Alice", "u-alice", 0u8, "/grave list") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("#1") && ctx.reply_text.contains("minecraft:overworld")
+    assert dispatch_cmd(mut ctx, 64u64, 2u64, "Bob", "u-bob", 0u8, "/graves list Alice") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+    assert dispatch_cmd(mut ctx, 65u64, 3u64, "Admin", "u-admin", 2u8, "/graves list Alice") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("#1")
+
+    // /graves compass
+    assert dispatch_cmd(mut ctx, 66u64, 1u64, "Alice", "u-alice", 0u8, "/graves compass") == xb_api.HOT_RET_CANCEL
+    assert has_give_item_action(ctx, 1u64, "minecraft:compass", 1u8)
+    assert ctx.reply_text.contains("15, 70, -20")
+
+    // /graves tp (op gated)
+    assert dispatch_cmd(mut ctx, 67u64, 1u64, "Alice", "u-alice", 0u8, "/graves tp 1") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+    assert dispatch_cmd(mut ctx, 68u64, 3u64, "Admin", "u-admin", 2u8, "/graves tp 1") == xb_api.HOT_RET_CANCEL
+    assert has_teleport_world_action(ctx, 3u64, "minecraft:overworld")
+
+    // /graves admin list | status | clear
+    assert dispatch_cmd(mut ctx, 69u64, 3u64, "Admin", "u-admin", 2u8, "/graves admin list") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Alice")
+    assert dispatch_cmd(mut ctx, 70u64, 3u64, "Admin", "u-admin", 2u8, "/graves admin status") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("active=1")
+    assert dispatch_cmd(mut ctx, 71u64, 3u64, "Admin", "u-admin", 2u8, "/graves admin clear") == xb_api.HOT_RET_CANCEL
+    assert active_grave_count(ctx) == 0i64
+    assert has_set_block_action(ctx, 15, 70, -20, 0u32)
+
+    // /graves remove
+    assert dispatch_death(mut ctx, 80u64, 1u64, "Alice", "u-alice", "world", 1.0, 64.0, 1.0, "") == xb_api.HOT_RET_ALLOW
+    assert dispatch_cmd(mut ctx, 81u64, 3u64, "Admin", "u-admin", 2u8, "/graves remove 2") == xb_api.HOT_RET_CANCEL
+    assert active_grave_count(ctx) == 0i64
+    assert has_set_block_action(ctx, 1, 64, 1, 0u32)
+}
+
+// ---------------------------------------------------------------------------
+// Persistence across restart & live hot-reload
+// ---------------------------------------------------------------------------
+
+test "graves survive hot-reload and restore from persisted_data on fresh load" {
+    let ctx = xb_api.HotPluginContext.new("xb_graves")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert dispatch_death(mut ctx, 10u64, 1u64, "Alice", "u-alice", "world", 6.0, 65.0, 7.0, "sel=0;0:minecraft:oak_log:10:0:0") == xb_api.HOT_RET_ALLOW
+
+    // Live HOT_EVENT_RELOAD keeps state untouched.
+    ctx.reload_count += 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 15u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert active_grave_count(ctx) == 1i64
+    assert grave_id_at(ctx, "world", 6, 65, 7) is .Some(id) && id == 1u64
+
+    // Simulate full restart into fresh HotPluginContext carrying only persisted_data.
+    let fresh = xb_api.HotPluginContext.new("xb_graves")
+    copy_persisted_into(ctx, mut fresh)
+    assert dispatch_load(mut fresh) == xb_api.HOT_RET_ALLOW
+    assert active_grave_count(fresh) == 1i64
+    assert next_grave_id_peek(fresh) == 2u64
+    let .Some(g) = load_grave(fresh, 1u64) else {
+        assert false
+        return
+    }
+    assert g.owner_name == "Alice"
+    assert g.x == 6 && g.y == 65 && g.z == 7
+    assert g.items.len() == 1u64
+    assert g.items[0u64].item_name == "minecraft:oak_log"
+    assert g.items[0u64].count == 10u8
+
+    // /graves admin reload refreshes cleanly.
+    assert dispatch_cmd(mut fresh, 20u64, 9u64, "Admin", "u-admin", 2u8, "/graves admin reload") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.is_empty()
+    assert fresh.reply_text.contains("Reloaded") && fresh.reply_text.contains("reloads=1")
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation idle tick budget test
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn run_tick_zero_alloc(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+test "idle tick allocates zero bytes when no graves exist or between sweeps" {
+    let ctx = xb_api.HotPluginContext.new("xb_graves")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 20u64, 2u64)
+    assert run_tick_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Even with an active grave, off-interval ticks allocate zero bytes.
+    assert dispatch_death(mut ctx, 21u64, 1u64, "Alice", "u-alice", "world", 0.0, 64.0, 0.0, "") == xb_api.HOT_RET_ALLOW
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 22u64, 2u64)
+    assert run_tick_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic VM fuzz test
+// ---------------------------------------------------------------------------
+
+priv fn run_graves_fuzz_ops(ops: [u8]) -> (i64, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_graves")
+    assert dispatch_load(mut ctx) == xb_api.HOT_RET_ALLOW
+    for idx in 0u64..ops.len() {
+        let step = (idx + 1u64) * 20u64
+        let b = ops[idx].to_u64()
+        let op = b % 6u64
+        let pid = ((b / 6u64) % 3u64) + 1u64
+        let pname = if pid == 1u64 { "Alice" } else if pid == 2u64 { "Bob" } else { "Carol" }
+        let x = ((b / 18u64) % 4u64).to_i32()
+        if op == 0u64 {
+            let _ = dispatch_death(mut ctx, step, pid, pname, "", "world", x.to_f64(), -70.0, 0.0, "sel=0;0:minecraft:stick:1:0:0")
+        } else if op == 1u64 {
+            let _ = dispatch_interact(mut ctx, step, pid, pname, "", 0u8, "world", x, -60, 0)
+        } else if op == 2u64 {
+            let _ = dispatch_click(mut ctx, step, pid, pname, "", 0u8, "grave:1", 53i64)
+        } else if op == 3u64 {
+            let _ = dispatch_break(mut ctx, step, pid, pname, "", 0u8, "world", x, -60, 0)
+        } else if op == 4u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_TICK, step, 3u64)
+            let _ = handle_event(mut ctx)
+        } else {
+            let before = active_grave_count(ctx)
+            ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, step, 3u64)
+            let _ = handle_event(mut ctx)
+            assert active_grave_count(ctx) == before
+        }
+        // Invariant: active counter always equals list length.
+        assert active_grave_count(ctx) == list_grave_ids(ctx).len().cast_signed()
+    }
+    (active_grave_count(ctx), ctx.events_handled)
+}
+
+test "fuzz xb_graves lifecycle lock loot expiry and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(64u64)
+    let r1 = run_graves_fuzz_ops(ops.view_of())
+    let r2 = run_graves_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}

@@ -1,0 +1,1649 @@
+/// Deterministic cave/ravine carvers including full Vanilla 26.4.1 `WorldCarver`
+/// (`LegacyRandom` cave, extra-underground cave, nether cave, and canyon carvers),
+/// `CarvingMask`, indexed radius-8 spatial acceleration,
+/// and aquifer/water/blending-aware mask application. Pure parsing & carving (`caps: []`);
+/// disk loader requires `std.sys.Fs`.
+namespace xb_worldgen
+
+// ---------------------------------------------------------------------------
+// Value & height providers for Vanilla 26.4.1 carver configs
+// ---------------------------------------------------------------------------
+
+/// Vertical anchor used by carver `y` height providers.
+@derive(Copy, Eq, Show)
+pub enum CarverAnchor {
+    Absolute(i32)
+    AboveBottom(i32)
+    BelowTop(i32)
+    RelativeToSeaLevel(i32)
+}
+
+pub fn CarverAnchor.resolve(a: CarverAnchor, min_gen_y: i32, gen_depth: i32, sea_level: i32) -> i32 {
+    match a {
+        .Absolute(y) => y,
+        .AboveBottom(off) => min_gen_y + off,
+        .BelowTop(off) => gen_depth - 1 + min_gen_y - off,
+        .RelativeToSeaLevel(off) => sea_level + off,
+    }
+}
+
+/// Float value provider matching Vanilla `carver/*.json`.
+@derive(Copy, Show)
+pub enum CarverFloatProvider {
+    Constant(f32)
+    Uniform { min: f32, max: f32 }
+    ClampedNormal { mean: f32, deviation: f32, min: f32, max: f32 }
+    Trapezoid { min: f32, max: f32, plateau: f32 }
+}
+
+pub fn CarverFloatProvider.sample(p: CarverFloatProvider, mut rng: xb_rng.WorldgenRandom) -> f32 {
+    match p {
+        .Constant(v) => v,
+        .Uniform { min, max } => rng.next_float() * (max - min) + min,
+        .ClampedNormal { mean, deviation, min, max } => {
+            let v = mean + (rng.next_float() * 2.0f32 - 1.0f32) * deviation
+            xb_math.clamp_f32(v, min, max)
+        },
+        .Trapezoid { min, max, plateau } => {
+            let range = max - min
+            let plateau_start = (range - plateau) / 2.0f32
+            let plateau_end = range - plateau_start
+            min + rng.next_float() * plateau_end + rng.next_float() * plateau_start
+        },
+    }
+}
+
+/// Integer value provider matching Vanilla `carver/*.json`.
+@derive(Copy, Show)
+pub enum CarverIntProvider {
+    Constant(i32)
+    Uniform { min: i32, max: i32 }
+    VeryBiasedToBottom { min: i32, max: i32 }
+}
+
+pub fn CarverIntProvider.sample(p: CarverIntProvider, mut rng: xb_rng.WorldgenRandom) -> i32 {
+    match p {
+        .Constant(v) => v,
+        .Uniform { min, max } => rng.next_int_bounded(max - min + 1) + min,
+        .VeryBiasedToBottom { min, max } => {
+            let a = rng.next_int_bounded(max - min + 1)
+            let b = rng.next_int_bounded(a + 1)
+            min + rng.next_int_bounded(b + 1)
+        },
+    }
+}
+
+/// Height provider matching Vanilla `carver/*.json`.
+@derive(Copy, Show)
+pub enum CarverHeightProvider {
+    Constant(CarverAnchor)
+    Uniform { min: CarverAnchor, max: CarverAnchor }
+    BiasedToBottom { min: CarverAnchor, max: CarverAnchor, inner: i32 }
+    VeryBiasedToBottom { min: CarverAnchor, max: CarverAnchor, inner: i32 }
+    Trapezoid { min: CarverAnchor, max: CarverAnchor, plateau: i32 }
+}
+
+priv fn carver_rand_between_incl(mut rng: xb_rng.WorldgenRandom, lo: i32, hi: i32) -> i32 {
+    if lo >= hi { lo } else { rng.next_int_bounded(hi - lo + 1) + lo }
+}
+
+pub fn CarverHeightProvider.sample(
+    p: CarverHeightProvider,
+    mut rng: xb_rng.WorldgenRandom,
+    min_gen_y: i32,
+    gen_depth: i32,
+    sea_level: i32,
+) -> i32 {
+    match p {
+        .Constant(a) => a.resolve(min_gen_y, gen_depth, sea_level),
+        .Uniform { min, max } => {
+            let lo = min.resolve(min_gen_y, gen_depth, sea_level)
+            let hi = max.resolve(min_gen_y, gen_depth, sea_level)
+            carver_rand_between_incl(mut rng, lo, hi)
+        },
+        .BiasedToBottom { min, max, inner } => {
+            let lo = min.resolve(min_gen_y, gen_depth, sea_level)
+            let hi = max.resolve(min_gen_y, gen_depth, sea_level)
+            if hi - lo - inner + 1 <= 0 {
+                lo
+            } else {
+                let lim = rng.next_int_bounded(hi - lo - inner + 1)
+                rng.next_int_bounded(lim + inner) + lo
+            }
+        },
+        .VeryBiasedToBottom { min, max, inner } => {
+            let lo = min.resolve(min_gen_y, gen_depth, sea_level)
+            let hi = max.resolve(min_gen_y, gen_depth, sea_level)
+            if hi - lo - inner + 1 <= 0 {
+                lo
+            } else {
+                let upper = carver_rand_between_incl(mut rng, lo + inner, hi)
+                let biased = carver_rand_between_incl(mut rng, lo, upper - 1)
+                carver_rand_between_incl(mut rng, lo, biased - 1 + inner)
+            }
+        },
+        .Trapezoid { min, max, plateau } => {
+            let lo = min.resolve(min_gen_y, gen_depth, sea_level)
+            let hi = max.resolve(min_gen_y, gen_depth, sea_level)
+            if lo > hi {
+                return lo
+            }
+            let range = hi - lo
+            if plateau >= range {
+                return rng.next_int_bounded(range + 1) + lo
+            }
+            let ps = (range - plateau) / 2
+            let pe = range - ps
+            lo + rng.next_int_bounded(pe + 1) + rng.next_int_bounded(ps + 1)
+        },
+    }
+}
+
+/// Dimension generation context passed to carvers.
+@derive(Copy, Eq, Show)
+pub struct CarverContext {
+    pub min_gen_y: i32,
+    pub gen_depth: i32,
+    pub sea_level: i32,
+}
+
+/// `CaveWorldCarver` parameters.
+@derive(Show)
+pub struct CaveCarverConfig {
+    pub count: CarverIntProvider,
+    pub thickness: CarverFloatProvider,
+    pub weird_thickness_bias: bool,
+    pub room_vertical_radius_multiplier: CarverFloatProvider,
+    pub horizontal_radius_multiplier: CarverFloatProvider,
+    pub vertical_radius_multiplier: CarverFloatProvider,
+    pub start_vertical_radius_multiplier: CarverFloatProvider,
+    pub floor_level: CarverFloatProvider,
+}
+
+/// `CanyonWorldCarver.Shape` parameters.
+@derive(Show)
+pub struct CanyonShapeConfig {
+    pub distance_factor: CarverFloatProvider,
+    pub thickness: CarverFloatProvider,
+    pub width_smoothness: i32,
+    pub horizontal_radius_factor: CarverFloatProvider,
+    pub vertical_radius_default_factor: f32,
+    pub vertical_radius_center_factor: f32,
+    pub y_scale: CarverFloatProvider,
+}
+
+/// `CanyonWorldCarver` parameters.
+@derive(Show)
+pub struct CanyonCarverConfig {
+    pub vertical_rotation: CarverFloatProvider,
+    pub shape: CanyonShapeConfig,
+}
+
+/// Discriminated carver algorithm kind.
+@derive(Show)
+pub enum CarverKind264 {
+    Cave(CaveCarverConfig)
+    Canyon(CanyonCarverConfig)
+}
+
+/// Fully configured Vanilla 26.4.1 carver.
+pub struct ConfiguredCarver264 {
+    pub id: str,
+    pub probability: f32,
+    pub y: CarverHeightProvider,
+    pub kind: CarverKind264,
+}
+
+/// Pack containing all four Vanilla 26.4.1 carver definitions.
+pub struct CarverConfigPack {
+    pub cave: ConfiguredCarver264,
+    pub cave_extra_underground: ConfiguredCarver264,
+    pub canyon: ConfiguredCarver264,
+    pub nether_cave: ConfiguredCarver264,
+}
+
+/// Built-in Vanilla 26.4.1 carver configs matching `carver/*.json` exactly.
+pub fn CarverConfigPack.defaults() -> CarverConfigPack {
+    CarverConfigPack {
+        cave: ConfiguredCarver264 {
+            id: "minecraft:cave",
+            probability: 0.15f32,
+            y: CarverHeightProvider.Uniform {
+                min: CarverAnchor.AboveBottom(8),
+                max: CarverAnchor.Absolute(180),
+            },
+            kind: CarverKind264.Cave(CaveCarverConfig {
+                count: CarverIntProvider.VeryBiasedToBottom { min: 0, max: 14 },
+                thickness: CarverFloatProvider.Trapezoid { min: 0.0f32, max: 3.0f32, plateau: 1.0f32 },
+                weird_thickness_bias: true,
+                room_vertical_radius_multiplier: CarverFloatProvider.Uniform { min: 0.1f32, max: 0.9f32 },
+                horizontal_radius_multiplier: CarverFloatProvider.Uniform { min: 0.7f32, max: 1.4f32 },
+                vertical_radius_multiplier: CarverFloatProvider.Uniform { min: 0.8f32, max: 1.3f32 },
+                start_vertical_radius_multiplier: CarverFloatProvider.Constant(1.0f32),
+                floor_level: CarverFloatProvider.Uniform { min: -1.0f32, max: -0.4f32 },
+            }),
+        },
+        cave_extra_underground: ConfiguredCarver264 {
+            id: "minecraft:cave_extra_underground",
+            probability: 0.07f32,
+            y: CarverHeightProvider.Uniform {
+                min: CarverAnchor.AboveBottom(8),
+                max: CarverAnchor.Absolute(47),
+            },
+            kind: CarverKind264.Cave(CaveCarverConfig {
+                count: CarverIntProvider.VeryBiasedToBottom { min: 0, max: 14 },
+                thickness: CarverFloatProvider.Trapezoid { min: 0.0f32, max: 3.0f32, plateau: 1.0f32 },
+                weird_thickness_bias: true,
+                room_vertical_radius_multiplier: CarverFloatProvider.Uniform { min: 0.1f32, max: 0.9f32 },
+                horizontal_radius_multiplier: CarverFloatProvider.Uniform { min: 0.7f32, max: 1.4f32 },
+                vertical_radius_multiplier: CarverFloatProvider.Uniform { min: 0.8f32, max: 1.3f32 },
+                start_vertical_radius_multiplier: CarverFloatProvider.Constant(1.0f32),
+                floor_level: CarverFloatProvider.Uniform { min: -1.0f32, max: -0.4f32 },
+            }),
+        },
+        canyon: ConfiguredCarver264 {
+            id: "minecraft:canyon",
+            probability: 0.01f32,
+            y: CarverHeightProvider.Uniform {
+                min: CarverAnchor.Absolute(10),
+                max: CarverAnchor.Absolute(67),
+            },
+            kind: CarverKind264.Canyon(CanyonCarverConfig {
+                vertical_rotation: CarverFloatProvider.Uniform { min: -0.125f32, max: 0.125f32 },
+                shape: CanyonShapeConfig {
+                    distance_factor: CarverFloatProvider.Uniform { min: 0.75f32, max: 1.0f32 },
+                    thickness: CarverFloatProvider.Trapezoid { min: 0.0f32, max: 6.0f32, plateau: 2.0f32 },
+                    width_smoothness: 3,
+                    horizontal_radius_factor: CarverFloatProvider.Uniform { min: 0.75f32, max: 1.0f32 },
+                    vertical_radius_default_factor: 1.0f32,
+                    vertical_radius_center_factor: 0.0f32,
+                    y_scale: CarverFloatProvider.Constant(3.0f32),
+                },
+            }),
+        },
+        nether_cave: ConfiguredCarver264 {
+            id: "minecraft:nether_cave",
+            probability: 0.2f32,
+            y: CarverHeightProvider.Uniform {
+                min: CarverAnchor.Absolute(0),
+                max: CarverAnchor.BelowTop(1),
+            },
+            kind: CarverKind264.Cave(CaveCarverConfig {
+                count: CarverIntProvider.VeryBiasedToBottom { min: 0, max: 9 },
+                thickness: CarverFloatProvider.Trapezoid { min: 0.0f32, max: 6.0f32, plateau: 2.0f32 },
+                weird_thickness_bias: false,
+                room_vertical_radius_multiplier: CarverFloatProvider.Constant(0.5f32),
+                horizontal_radius_multiplier: CarverFloatProvider.Constant(1.0f32),
+                vertical_radius_multiplier: CarverFloatProvider.Constant(1.0f32),
+                start_vertical_radius_multiplier: CarverFloatProvider.Constant(5.0f32),
+                floor_level: CarverFloatProvider.Constant(-0.7f32),
+            }),
+        },
+    }
+}
+
+priv fn cv_bad(msg: str) -> xb_worldgen_noise.WorldgenDataError {
+    xb_worldgen_noise.WorldgenDataError.Parse(msg.clone())
+}
+
+priv fn sc_parse_carver_anchor(c: std.json.Cursor, ctx: str) -> CarverAnchor fails { xb_worldgen_noise.WorldgenDataError } {
+    let o_abs = try { c.opt_i64("absolute")? } catch { std.json.Bad { .. } => { fail cv_bad("bad absolute in $ctx") } }
+    if o_abs is .Some(v) { return CarverAnchor.Absolute(v.to_i32()) }
+    let o_ab = try { c.opt_i64("above_bottom")? } catch { std.json.Bad { .. } => { fail cv_bad("bad above_bottom in $ctx") } }
+    if o_ab is .Some(v) { return CarverAnchor.AboveBottom(v.to_i32()) }
+    let o_bt = try { c.opt_i64("below_top")? } catch { std.json.Bad { .. } => { fail cv_bad("bad below_top in $ctx") } }
+    if o_bt is .Some(v) { return CarverAnchor.BelowTop(v.to_i32()) }
+    let o_rel = try { c.opt_i64("relative_to_sea_level")? } catch { std.json.Bad { .. } => { fail cv_bad("bad relative_to_sea_level in $ctx") } }
+    if o_rel is .Some(v) { return CarverAnchor.RelativeToSeaLevel(v.to_i32()) }
+    fail cv_bad("bad vertical anchor in $ctx")
+}
+
+priv fn sc_parse_float_provider(c: std.json.Cursor, ctx: str) -> CarverFloatProvider fails { xb_worldgen_noise.WorldgenDataError } {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => { fail cv_bad("bad float_provider in $ctx") } }
+    if k is .Number {
+        let v = try { c.as_f64()? } catch { std.json.Bad { .. } => { fail cv_bad("bad float constant in $ctx") } }
+        return CarverFloatProvider.Constant(v.to_f32())
+    }
+    if k is .Null {
+        return CarverFloatProvider.Constant(0.0f32)
+    }
+    let ty = try { c.str_or("type", "minecraft:constant")? } catch { std.json.Bad { .. } => { fail cv_bad("bad float_provider type in $ctx") } }
+    match ty {
+        "minecraft:constant" | "constant" => {
+            let v = try { c.f64_or("value", 0.0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad constant value in $ctx") } }
+            CarverFloatProvider.Constant(v.to_f32())
+        },
+        "minecraft:uniform" | "uniform" => {
+            let lo = try { c.f64_or("min_inclusive", 0.0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad uniform min in $ctx") } }
+            let hi = try { c.f64_or("max_exclusive", 1.0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad uniform max in $ctx") } }
+            CarverFloatProvider.Uniform { min: lo.to_f32(), max: hi.to_f32() }
+        },
+        "minecraft:clamped_normal" | "clamped_normal" => {
+            let mean = try { c.f64_or("mean", 0.0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad mean in $ctx") } }
+            let dev = try { c.f64_or("deviation", 1.0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad deviation in $ctx") } }
+            let lo = try { c.f64_or("min", 0.0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad min in $ctx") } }
+            let hi = try { c.f64_or("max", 1.0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad max in $ctx") } }
+            CarverFloatProvider.ClampedNormal {
+                mean: mean.to_f32(),
+                deviation: dev.to_f32(),
+                min: lo.to_f32(),
+                max: hi.to_f32(),
+            }
+        },
+        "minecraft:trapezoid" | "trapezoid" => {
+            let lo = try { c.f64_or("min", 0.0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad trapezoid min in $ctx") } }
+            let hi = try { c.f64_or("max", 1.0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad trapezoid max in $ctx") } }
+            let pl = try { c.f64_or("plateau", 0.0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad trapezoid plateau in $ctx") } }
+            CarverFloatProvider.Trapezoid { min: lo.to_f32(), max: hi.to_f32(), plateau: pl.to_f32() }
+        },
+        other => { fail cv_bad("unknown float_provider $other in $ctx") },
+    }
+}
+
+priv fn sc_parse_int_provider(c: std.json.Cursor, ctx: str) -> CarverIntProvider fails { xb_worldgen_noise.WorldgenDataError } {
+    let k = try { c.kind()? } catch { std.json.Bad { .. } => { fail cv_bad("bad int_provider in $ctx") } }
+    if k is .Number {
+        let v = try { c.as_i64()? } catch { std.json.Bad { .. } => { fail cv_bad("bad int constant in $ctx") } }
+        return CarverIntProvider.Constant(v.to_i32())
+    }
+    let ty = try { c.str_or("type", "minecraft:constant")? } catch { std.json.Bad { .. } => { fail cv_bad("bad int_provider type in $ctx") } }
+    match ty {
+        "minecraft:constant" | "constant" => {
+            let v = try { c.i64_or("value", 0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad int value in $ctx") } }
+            CarverIntProvider.Constant(v.to_i32())
+        },
+        "minecraft:uniform" | "uniform" => {
+            let lo = try { c.i64_or("min_inclusive", 0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad int uniform min in $ctx") } }
+            let hi = try { c.i64_or("max_inclusive", 0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad int uniform max in $ctx") } }
+            CarverIntProvider.Uniform { min: lo.to_i32(), max: hi.to_i32() }
+        },
+        "minecraft:very_biased_to_bottom" | "very_biased_to_bottom" => {
+            let lo = try { c.i64_or("min_inclusive", 0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad vbtb min in $ctx") } }
+            let hi = try { c.i64_or("max_inclusive", 0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad vbtb max in $ctx") } }
+            CarverIntProvider.VeryBiasedToBottom { min: lo.to_i32(), max: hi.to_i32() }
+        },
+        other => { fail cv_bad("unknown int_provider $other in $ctx") },
+    }
+}
+
+priv fn sc_parse_height_provider(c: std.json.Cursor, ctx: str) -> CarverHeightProvider fails { xb_worldgen_noise.WorldgenDataError } {
+    let opt_ty = try { c.opt_str("type")? } catch { std.json.Bad { .. } => .None }
+    if opt_ty is .Some(ty) {
+        match ty {
+            "minecraft:uniform" | "uniform" => {
+                let lo_c = try { c.field("min_inclusive")? } catch { std.json.Bad { .. } => { fail cv_bad("missing min_inclusive in $ctx") } }
+                let hi_c = try { c.field("max_inclusive")? } catch { std.json.Bad { .. } => { fail cv_bad("missing max_inclusive in $ctx") } }
+                CarverHeightProvider.Uniform {
+                    min: sc_parse_carver_anchor(lo_c, ctx)?,
+                    max: sc_parse_carver_anchor(hi_c, ctx)?,
+                }
+            },
+            "minecraft:constant" | "constant" => {
+                let vc = try { c.field("value")? } catch { std.json.Bad { .. } => { fail cv_bad("missing value in $ctx") } }
+                CarverHeightProvider.Constant(sc_parse_carver_anchor(vc, ctx)?)
+            },
+            "minecraft:biased_to_bottom" | "biased_to_bottom" => {
+                let lo_c = try { c.field("min_inclusive")? } catch { std.json.Bad { .. } => { fail cv_bad("missing min_inclusive in $ctx") } }
+                let hi_c = try { c.field("max_inclusive")? } catch { std.json.Bad { .. } => { fail cv_bad("missing max_inclusive in $ctx") } }
+                let inner = try { c.i64_or("inner", 1)? } catch { std.json.Bad { .. } => { fail cv_bad("bad inner in $ctx") } }
+                CarverHeightProvider.BiasedToBottom {
+                    min: sc_parse_carver_anchor(lo_c, ctx)?,
+                    max: sc_parse_carver_anchor(hi_c, ctx)?,
+                    inner: inner.to_i32(),
+                }
+            },
+            "minecraft:very_biased_to_bottom" | "very_biased_to_bottom" => {
+                let lo_c = try { c.field("min_inclusive")? } catch { std.json.Bad { .. } => { fail cv_bad("missing min_inclusive in $ctx") } }
+                let hi_c = try { c.field("max_inclusive")? } catch { std.json.Bad { .. } => { fail cv_bad("missing max_inclusive in $ctx") } }
+                let inner = try { c.i64_or("inner", 1)? } catch { std.json.Bad { .. } => { fail cv_bad("bad inner in $ctx") } }
+                CarverHeightProvider.VeryBiasedToBottom {
+                    min: sc_parse_carver_anchor(lo_c, ctx)?,
+                    max: sc_parse_carver_anchor(hi_c, ctx)?,
+                    inner: inner.to_i32(),
+                }
+            },
+            "minecraft:trapezoid" | "trapezoid" => {
+                let lo_c = try { c.field("min_inclusive")? } catch { std.json.Bad { .. } => { fail cv_bad("missing min_inclusive in $ctx") } }
+                let hi_c = try { c.field("max_inclusive")? } catch { std.json.Bad { .. } => { fail cv_bad("missing max_inclusive in $ctx") } }
+                let plateau = try { c.i64_or("plateau", 0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad plateau in $ctx") } }
+                CarverHeightProvider.Trapezoid {
+                    min: sc_parse_carver_anchor(lo_c, ctx)?,
+                    max: sc_parse_carver_anchor(hi_c, ctx)?,
+                    plateau: plateau.to_i32(),
+                }
+            },
+            other => { fail cv_bad("unknown height_provider $other in $ctx") },
+        }
+    } else {
+        CarverHeightProvider.Constant(sc_parse_carver_anchor(c, ctx)?)
+    }
+}
+
+priv fn parse_opt_fp_field(
+    c: std.json.Cursor,
+    key: str,
+    fallback: f32,
+    ctx: str,
+) -> CarverFloatProvider fails { xb_worldgen_noise.WorldgenDataError } {
+    let opt = try { c.opt_field(key)? } catch { std.json.Bad { .. } => .None }
+    match opt {
+        .Some(fc) => sc_parse_float_provider(fc, ctx)?,
+        .None => CarverFloatProvider.Constant(fallback),
+    }
+}
+
+/// Parses a single Vanilla 26.4.1 `worldgen/carver/*.json` document.
+pub fn CarverConfigPack.parse_carver_json(
+    id: str,
+    json_bytes: [u8],
+) -> ConfiguredCarver264 fails { xb_worldgen_noise.WorldgenDataError } {
+    let c = std.json.Cursor.new(json_bytes)
+    let ty = try { c.str_or("type", "")? } catch { std.json.Bad { .. } => { fail cv_bad("bad carver type in $id") } }
+    let prob = try { c.f64_or("probability", 0.0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad probability in $id") } }
+    let yc = try { c.field("y")? } catch { std.json.Bad { .. } => { fail cv_bad("missing y in $id") } }
+    let y = sc_parse_height_provider(yc, id)?
+
+    let kind: CarverKind264 = match ty {
+        "minecraft:cave" | "cave" => {
+            let cnt_c = try { c.field("count")? } catch { std.json.Bad { .. } => { fail cv_bad("missing count in $id") } }
+            let th_c = try { c.field("thickness")? } catch { std.json.Bad { .. } => { fail cv_bad("missing thickness in $id") } }
+            let weird = try { c.bool_or("weird_thickness_bias", false)? } catch { std.json.Bad { .. } => { fail cv_bad("bad weird_thickness_bias in $id") } }
+            let rvrm = parse_opt_fp_field(c, "room_vertical_radius_multiplier", 0.5f32, id)?
+            let hrm = parse_opt_fp_field(c, "horizontal_radius_multiplier", 1.0f32, id)?
+            let vrm = parse_opt_fp_field(c, "vertical_radius_multiplier", 1.0f32, id)?
+            let svrm = parse_opt_fp_field(c, "start_vertical_radius_multiplier", 1.0f32, id)?
+            let fl = parse_opt_fp_field(c, "floor_level", -0.7f32, id)?
+            CarverKind264.Cave(CaveCarverConfig {
+                count: sc_parse_int_provider(cnt_c, id)?,
+                thickness: sc_parse_float_provider(th_c, id)?,
+                weird_thickness_bias: weird,
+                room_vertical_radius_multiplier: rvrm,
+                horizontal_radius_multiplier: hrm,
+                vertical_radius_multiplier: vrm,
+                start_vertical_radius_multiplier: svrm,
+                floor_level: fl,
+            })
+        },
+        "minecraft:canyon" | "canyon" => {
+            let vr = parse_opt_fp_field(c, "vertical_rotation", 0.0f32, id)?
+            let sh = try { c.field("shape")? } catch { std.json.Bad { .. } => { fail cv_bad("missing shape in $id") } }
+            let dist_f = parse_opt_fp_field(sh, "distance_factor", 1.0f32, id)?
+            let thick = parse_opt_fp_field(sh, "thickness", 1.0f32, id)?
+            let ws = try { sh.i64_or("width_smoothness", 3)? } catch { std.json.Bad { .. } => { fail cv_bad("bad width_smoothness in $id") } }
+            let hrf = parse_opt_fp_field(sh, "horizontal_radius_factor", 1.0f32, id)?
+            let vrdf = try { sh.f64_or("vertical_radius_default_factor", 1.0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad vertical_radius_default_factor in $id") } }
+            let vrcf = try { sh.f64_or("vertical_radius_center_factor", 0.0)? } catch { std.json.Bad { .. } => { fail cv_bad("bad vertical_radius_center_factor in $id") } }
+            let ys = parse_opt_fp_field(sh, "y_scale", 3.0f32, id)?
+            CarverKind264.Canyon(CanyonCarverConfig {
+                vertical_rotation: vr,
+                shape: CanyonShapeConfig {
+                    distance_factor: dist_f,
+                    thickness: thick,
+                    width_smoothness: ws.to_i32(),
+                    horizontal_radius_factor: hrf,
+                    vertical_radius_default_factor: vrdf.to_f32(),
+                    vertical_radius_center_factor: vrcf.to_f32(),
+                    y_scale: ys,
+                },
+            })
+        },
+        other => { fail cv_bad("unknown carver type $other in $id") },
+    }
+    ConfiguredCarver264 { id: id.clone(), probability: prob.to_f32(), y, kind }
+}
+
+priv fn cv_path_exists(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn cv_resolve_carver_dir(vanilla_root: str) -> str needs { std.sys.Fs } {
+    let direct = std.path.join(vanilla_root, "carver")
+    if cv_path_exists(direct) { return direct }
+    let w1 = std.path.join(std.path.join(vanilla_root, "worldgen"), "carver")
+    if cv_path_exists(w1) { return w1 }
+    let w2 = std.path.join(std.path.join(std.path.join(vanilla_root, "worldgen"), "worldgen"), "carver")
+    if cv_path_exists(w2) { w2 } else { direct }
+}
+
+priv fn load_one_carver(
+    dir: str,
+    stem: str,
+) -> ConfiguredCarver264 needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    let path = std.path.join(dir, "$stem.json")
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => { fail xb_worldgen_noise.WorldgenDataError.Io("failed to read $path") },
+    }
+    CarverConfigPack.parse_carver_json("minecraft:$stem", bytes.view_of())?
+}
+
+/// Loads `carver/{cave,cave_extra_underground,canyon,nether_cave}.json` from `vanilla_root`.
+pub fn CarverConfigPack.load_from_vanilla_data(
+    vanilla_root: str,
+) -> CarverConfigPack needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    let dir = cv_resolve_carver_dir(vanilla_root)
+    CarverConfigPack {
+        cave: load_one_carver(dir, "cave")?,
+        cave_extra_underground: load_one_carver(dir, "cave_extra_underground")?,
+        canyon: load_one_carver(dir, "canyon")?,
+        nether_cave: load_one_carver(dir, "nether_cave")?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CarvingMask (packed bitset matching column-major Vanilla layout)
+// ---------------------------------------------------------------------------
+
+/// Packed per-chunk bitset recording carved `(local_x, world_y, local_z)` coordinates.
+/// Layout: `index = (y - min_y) + (z + (x << 4)) * height`.
+pub struct CarvingMask {
+    pub min_y: i32,
+    pub max_y: i32,
+    pub height: i32,
+    pub bits: Vec<u64>,
+}
+
+pub fn CarvingMask.new(min_y: i32, max_y: i32) -> CarvingMask {
+    let height = max_y - min_y + 1
+    let words = if height <= 0 { 0 } else { (256 * height.to_u64() + 63) / 64 }
+    let bits: Vec<u64> = Vec.with_capacity(words)
+    for _ in 0..words {
+        bits.push(0u64)
+    }
+    CarvingMask { min_y, max_y, height, bits }
+}
+
+/// Zero-alloc clear allowing a single `CarvingMask` buffer to be reused across chunks.
+pub fn CarvingMask.clear(mut m: CarvingMask) {
+    for elem in mut m.bits {
+        elem = 0u64
+    }
+}
+
+@inline(always)
+priv fn mask_index(m: CarvingMask, x: i32, y: i32, z: i32) -> u64 {
+    ((y - m.min_y) + (z + (x << 4)) * m.height).to_u64()
+}
+
+@inline(always)
+pub fn CarvingMask.carve(mut m: CarvingMask, lx: i32, wy: i32, lz: i32) {
+    if lx < 0 || lx > 15 || lz < 0 || lz > 15 || wy < m.min_y || wy > m.max_y {
+        return
+    }
+    let idx = mask_index(m, lx, wy, lz)
+    let w = idx >> 6
+    if w < m.bits.len() {
+        m.bits[w] = m.bits[w] | (1u64 << (idx & 63))
+    }
+}
+
+@inline(always)
+pub fn CarvingMask.is_carved(m: CarvingMask, lx: i32, wy: i32, lz: i32) -> bool {
+    if lx < 0 || lx > 15 || lz < 0 || lz > 15 || wy < m.min_y || wy > m.max_y {
+        return false
+    }
+    let idx = mask_index(m, lx, wy, lz)
+    let w = idx >> 6
+    if w < m.bits.len() {
+        (m.bits[w] & (1u64 << (idx & 63))) != 0u64
+    } else {
+        false
+    }
+}
+
+pub fn CarvingMask.is_empty(m: CarvingMask) -> bool {
+    for i in 0..m.bits.len() {
+        if m.bits[i] != 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn CarvingMask.count_carved(m: CarvingMask) -> u64 {
+    let total: u64 = 0
+    for i in 0..m.bits.len() {
+        let w = m.bits[i]
+        while w != 0u64 {
+            w = w & (w - 1u64)
+            total += 1
+        }
+    }
+    total
+}
+
+pub fn CarvingMask.words(m: CarvingMask) -> [u64] {
+    m.bits.view_of()
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla 26.4.1 Cave & Canyon algorithms + radius-8 indexed acceleration
+// ---------------------------------------------------------------------------
+
+const CARVER_RANGE_CHUNKS: i32 = 4
+const CARVER_SCAN_RADIUS: i32 = 8
+
+@derive(Copy, Eq, Show)
+pub struct CarverChunkAabb {
+    pub min_cx: i32,
+    pub max_cx: i32,
+    pub min_cz: i32,
+    pub max_cz: i32,
+}
+
+pub fn CarverChunkAabb.empty() -> CarverChunkAabb {
+    CarverChunkAabb {
+        min_cx: std.i32.MAX,
+        max_cx: std.i32.MIN,
+        min_cz: std.i32.MAX,
+        max_cz: std.i32.MIN,
+    }
+}
+
+@inline(always)
+pub fn CarverChunkAabb.from_ellipsoid(x: f64, z: f64, h_rad: f64) -> CarverChunkAabb {
+    let min_cx = (xb_math.floor_f64(x - h_rad) - 1) >> 4
+    let max_cx = xb_math.floor_f64(x + h_rad) >> 4
+    let min_cz = (xb_math.floor_f64(z - h_rad) - 1) >> 4
+    let max_cz = xb_math.floor_f64(z + h_rad) >> 4
+    if min_cx > max_cx || min_cz > max_cz {
+        CarverChunkAabb.empty()
+    } else {
+        CarverChunkAabb { min_cx, max_cx, min_cz, max_cz }
+    }
+}
+
+@inline(always)
+pub fn CarverChunkAabb.union(mut a: CarverChunkAabb, b: CarverChunkAabb) {
+    if b.min_cx <= b.max_cx {
+        if b.min_cx < a.min_cx { a.min_cx = b.min_cx }
+        if b.max_cx > a.max_cx { a.max_cx = b.max_cx }
+        if b.min_cz < a.min_cz { a.min_cz = b.min_cz }
+        if b.max_cz > a.max_cz { a.max_cz = b.max_cz }
+    }
+}
+
+@inline(always)
+pub fn CarverChunkAabb.contains(a: CarverChunkAabb, cx: i32, cz: i32) -> bool {
+    cx >= a.min_cx && cx <= a.max_cx && cz >= a.min_cz && cz <= a.max_cz
+}
+
+@inline(always)
+priv fn chunk_mid_x(cx: i32) -> f64 {
+    (cx * 16 + 8).to_f64()
+}
+
+@inline(always)
+priv fn chunk_mid_z(cz: i32) -> f64 {
+    (cz * 16 + 8).to_f64()
+}
+
+@inline(always)
+priv fn can_reach_chunk(
+    cx: i32,
+    cz: i32,
+    x: f64,
+    z: f64,
+    current_step: i32,
+    total_steps: i32,
+    thickness: f32,
+) -> bool {
+    let xd = x - chunk_mid_x(cx)
+    let zd = z - chunk_mid_z(cz)
+    let remaining = (total_steps - current_step).to_f64()
+    let rr = thickness.to_f64() + 2.0 + 16.0
+    xd * xd + zd * zd - remaining * remaining <= rr * rr
+}
+
+priv fn carve_ellipsoid_cave(
+    mut mask: CarvingMask,
+    cx: i32,
+    cz: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    h_rad: f64,
+    v_rad: f64,
+    floor_level: f64,
+) {
+    let max_delta = 16.0 + h_rad * 2.0
+    if (x - chunk_mid_x(cx)).abs() > max_delta || (z - chunk_mid_z(cz)).abs() > max_delta {
+        return
+    }
+    if h_rad <= 0.0 || v_rad <= 0.0 {
+        return
+    }
+    let min_bx = cx * 16
+    let min_bz = cz * 16
+    let x0 = xb_math.clamp_i32(xb_math.floor_f64(x - h_rad) - min_bx - 1, 0, 15)
+    let x1 = xb_math.clamp_i32(xb_math.floor_f64(x + h_rad) - min_bx, 0, 15)
+    let z0 = xb_math.clamp_i32(xb_math.floor_f64(z - h_rad) - min_bz - 1, 0, 15)
+    let z1 = xb_math.clamp_i32(xb_math.floor_f64(z + h_rad) - min_bz, 0, 15)
+    let y0_raw = xb_math.floor_f64(y - v_rad) - 1
+    let y1_raw = xb_math.floor_f64(y + v_rad) + 1
+    let y0 = if y0_raw > mask.min_y { y0_raw } else { mask.min_y }
+    let y1 = if y1_raw < mask.max_y { y1_raw } else { mask.max_y }
+    if x0 > x1 || z0 > z1 || y1 <= y0 {
+        return
+    }
+    let xi = x0
+    while xi <= x1 {
+        let xd = ((min_bx + xi).to_f64() + 0.5 - x) / h_rad
+        let xd2 = xd * xd
+        if xd2 < 1.0 {
+            let zi = z0
+            while zi <= z1 {
+                let zd = ((min_bz + zi).to_f64() + 0.5 - z) / h_rad
+                let xzd2 = xd2 + zd * zd
+                if xzd2 < 1.0 {
+                    let wy = y1
+                    while wy > y0 {
+                        let yd = (wy.to_f64() - 0.5 - y) / v_rad
+                        if yd > floor_level && xzd2 + yd * yd < 1.0 {
+                            mask.carve(xi, wy, zi)
+                        }
+                        wy -= 1
+                    }
+                }
+                zi += 1
+            }
+        }
+        xi += 1
+    }
+}
+
+priv fn carve_ellipsoid_canyon(
+    mut mask: CarvingMask,
+    cx: i32,
+    cz: i32,
+    min_gen_y: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    h_rad: f64,
+    v_rad: f64,
+    width_factors: [f32],
+) {
+    let max_delta = 16.0 + h_rad * 2.0
+    if (x - chunk_mid_x(cx)).abs() > max_delta || (z - chunk_mid_z(cz)).abs() > max_delta {
+        return
+    }
+    if h_rad <= 0.0 || v_rad <= 0.0 {
+        return
+    }
+    let min_bx = cx * 16
+    let min_bz = cz * 16
+    let x0 = xb_math.clamp_i32(xb_math.floor_f64(x - h_rad) - min_bx - 1, 0, 15)
+    let x1 = xb_math.clamp_i32(xb_math.floor_f64(x + h_rad) - min_bx, 0, 15)
+    let z0 = xb_math.clamp_i32(xb_math.floor_f64(z - h_rad) - min_bz - 1, 0, 15)
+    let z1 = xb_math.clamp_i32(xb_math.floor_f64(z + h_rad) - min_bz, 0, 15)
+    let y0_raw = xb_math.floor_f64(y - v_rad) - 1
+    let y1_raw = xb_math.floor_f64(y + v_rad) + 1
+    let y0 = if y0_raw > mask.min_y { y0_raw } else { mask.min_y }
+    let y1 = if y1_raw < mask.max_y { y1_raw } else { mask.max_y }
+    if x0 > x1 || z0 > z1 || y1 <= y0 {
+        return
+    }
+    let wf_len = width_factors.len()
+    let xi = x0
+    while xi <= x1 {
+        let xd = ((min_bx + xi).to_f64() + 0.5 - x) / h_rad
+        let xd2 = xd * xd
+        if xd2 < 1.0 {
+            let zi = z0
+            while zi <= z1 {
+                let zd = ((min_bz + zi).to_f64() + 0.5 - z) / h_rad
+                let xzd2 = xd2 + zd * zd
+                if xzd2 < 1.0 {
+                    let wy = y1
+                    while wy > y0 {
+                        let widx_i = wy - min_gen_y - 1
+                        if widx_i >= 0 && widx_i.to_u64() < wf_len {
+                            let yd = (wy.to_f64() - 0.5 - y) / v_rad
+                            let width = width_factors[widx_i.to_u64()].to_f64()
+                            if xzd2 * width + yd * yd / 6.0 < 1.0 {
+                                mask.carve(xi, wy, zi)
+                            }
+                        }
+                        wy -= 1
+                    }
+                }
+                zi += 1
+            }
+        }
+        xi += 1
+    }
+}
+
+priv fn carve_cave_tunnel(
+    mut mask: CarvingMask,
+    cx: i32,
+    cz: i32,
+    tunnel_seed: i64,
+    start_x: f64,
+    start_y: f64,
+    start_z: f64,
+    h_mult: f64,
+    v_mult: f64,
+    thickness: f32,
+    start_hrot: f32,
+    start_vrot: f32,
+    step: i32,
+    dist: i32,
+    y_scale: f64,
+    floor_level: f64,
+) {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(tunnel_seed))
+    let split_point = rng.next_int_bounded(dist / 2) + dist / 4
+    let steep = rng.next_int_bounded(6) == 0
+    let x = start_x
+    let y = start_y
+    let z = start_z
+    let hrot = start_hrot
+    let vrot = start_vrot
+    let y_rota: f32 = 0.0f32
+    let x_rota: f32 = 0.0f32
+    let cur_step = step
+
+    while cur_step < dist {
+        let s_arg = (3.1415927f32 * cur_step.to_f32() / dist.to_f32()).to_f64()
+        let h_rad = 1.5 + (xb_math.sin(s_arg) * thickness).to_f64()
+        let v_rad = h_rad * y_scale
+        let cos_x = xb_math.cos(vrot.to_f64())
+        x += (xb_math.cos(hrot.to_f64()) * cos_x).to_f64()
+        y += xb_math.sin(vrot.to_f64()).to_f64()
+        z += (xb_math.sin(hrot.to_f64()) * cos_x).to_f64()
+        vrot = vrot * (if steep { 0.92f32 } else { 0.7f32 })
+        vrot += x_rota * 0.1f32
+        hrot += y_rota * 0.1f32
+        x_rota = x_rota * 0.9f32
+        y_rota = y_rota * 0.75f32
+        x_rota += (rng.next_float() - rng.next_float()) * rng.next_float() * 2.0f32
+        y_rota += (rng.next_float() - rng.next_float()) * rng.next_float() * 4.0f32
+
+        if cur_step == split_point && thickness > 1.0f32 {
+            let seed1 = rng.next_long()
+            let t1 = rng.next_float() * 0.5f32 + 0.5f32
+            let seed2 = rng.next_long()
+            let t2 = rng.next_float() * 0.5f32 + 0.5f32
+            carve_cave_tunnel(
+                mut mask, cx, cz, seed1, x, y, z, h_mult, v_mult,
+                t1, hrot - 1.5707964f32, vrot / 3.0f32, cur_step, dist, 1.0, floor_level,
+            )
+            carve_cave_tunnel(
+                mut mask, cx, cz, seed2, x, y, z, h_mult, v_mult,
+                t2, hrot + 1.5707964f32, vrot / 3.0f32, cur_step, dist, 1.0, floor_level,
+            )
+            return
+        }
+        if rng.next_int_bounded(4) != 0 {
+            if !can_reach_chunk(cx, cz, x, z, cur_step, dist, thickness) {
+                return
+            }
+            carve_ellipsoid_cave(mut mask, cx, cz, x, y, z, h_rad * h_mult, v_rad * v_mult, floor_level)
+        }
+        cur_step += 1
+    }
+}
+
+priv fn init_canyon_width_factors(
+    width_smoothness: i32,
+    gen_depth: i32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> Vec<f32> {
+    let n = if gen_depth <= 0 { 0 } else { gen_depth.to_u64() }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let wf: f32 = 1.0f32
+    for i in 0..n {
+        if i == 0 || rng.next_int_bounded(width_smoothness) == 0 {
+            wf = 1.0f32 + rng.next_float() * rng.next_float()
+        }
+        out.push(wf * wf)
+    }
+    out
+}
+
+priv fn carve_single_source_cave(
+    cfg: ConfiguredCarver264,
+    cave: CaveCarverConfig,
+    ctx: CarverContext,
+    mut rng: xb_rng.WorldgenRandom,
+    cx: i32,
+    cz: i32,
+    ox: i32,
+    oz: i32,
+    mut mask: CarvingMask,
+) {
+    let max_dist = (CARVER_RANGE_CHUNKS * 2 - 1) * 16
+    let cave_count = cave.count.sample(mut rng)
+    for _ in 0..cave_count.to_u64() {
+        let sx = (ox * 16 + rng.next_int_bounded(16)).to_f64()
+        let sy = cfg.y.sample(mut rng, ctx.min_gen_y, ctx.gen_depth, ctx.sea_level).to_f64()
+        let sz = (oz * 16 + rng.next_int_bounded(16)).to_f64()
+        let h_mult = cave.horizontal_radius_multiplier.sample(mut rng).to_f64()
+        let v_mult = cave.vertical_radius_multiplier.sample(mut rng).to_f64()
+        let start_v_mult = cave.start_vertical_radius_multiplier.sample(mut rng).to_f64()
+        let floor_level = cave.floor_level.sample(mut rng).to_f64()
+        let tunnels: i32 = 1
+        if rng.next_int_bounded(4) == 0 {
+            let room_ys = cave.room_vertical_radius_multiplier.sample(mut rng).to_f64()
+            let room_thick = 1.0f32 + rng.next_float() * 6.0f32
+            let h_rad = 1.5 + (xb_math.sin(1.5707963705062866) * room_thick).to_f64()
+            let v_rad = h_rad * room_ys
+            carve_ellipsoid_cave(mut mask, cx, cz, sx + 1.0, sy, sz, h_rad, v_rad, floor_level)
+            tunnels += rng.next_int_bounded(4)
+        }
+        for _ in 0..tunnels.to_u64() {
+            let hrot = rng.next_float() * 6.2831855f32
+            let vrot = (rng.next_float() - 0.5f32) / 4.0f32
+            let thick = cave.thickness.sample(mut rng)
+            if cave.weird_thickness_bias && rng.next_int_bounded(10) == 0 {
+                thick = thick * (rng.next_float() * rng.next_float() * 3.0f32 + 1.0f32)
+            }
+            let dist = max_dist - rng.next_int_bounded(max_dist / 4)
+            let tseed = rng.next_long()
+            carve_cave_tunnel(
+                mut mask, cx, cz, tseed, sx, sy, sz, h_mult, v_mult,
+                thick, hrot, vrot, 0, dist, start_v_mult, floor_level,
+            )
+        }
+    }
+}
+
+priv fn carve_single_source_canyon(
+    cfg: ConfiguredCarver264,
+    canyon: CanyonCarverConfig,
+    ctx: CarverContext,
+    mut rng: xb_rng.WorldgenRandom,
+    cx: i32,
+    cz: i32,
+    ox: i32,
+    oz: i32,
+    mut mask: CarvingMask,
+) {
+    let max_dist = (CARVER_RANGE_CHUNKS * 2 - 1) * 16
+    let x = (ox * 16 + rng.next_int_bounded(16)).to_f64()
+    let y = cfg.y.sample(mut rng, ctx.min_gen_y, ctx.gen_depth, ctx.sea_level).to_f64()
+    let z = (oz * 16 + rng.next_int_bounded(16)).to_f64()
+    let hrot = rng.next_float() * 6.2831855f32
+    let vrot = canyon.vertical_rotation.sample(mut rng)
+    let y_scale = canyon.shape.y_scale.sample(mut rng).to_f64()
+    let thickness = canyon.shape.thickness.sample(mut rng)
+    let dist = (max_dist.to_f32() * canyon.shape.distance_factor.sample(mut rng)).to_i32()
+    let tseed = rng.next_long()
+
+    let trng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(tseed))
+    let wfactors = init_canyon_width_factors(canyon.shape.width_smoothness, ctx.gen_depth, mut trng)
+    let y_rota: f32 = 0.0f32
+    let x_rota: f32 = 0.0f32
+    let cur_step: i32 = 0
+
+    while cur_step < dist {
+        let s_arg = (cur_step.to_f32() * 3.1415927f32 / dist.to_f32()).to_f64()
+        let h_rad = 1.5 + (xb_math.sin(s_arg) * thickness).to_f64()
+        let v_rad = h_rad * y_scale
+        h_rad = h_rad * canyon.shape.horizontal_radius_factor.sample(mut trng).to_f64()
+        let v_mult = 1.0f32 - (0.5f32 - cur_step.to_f32() / dist.to_f32()).abs() * 2.0f32
+        let factor = canyon.shape.vertical_radius_default_factor
+            + canyon.shape.vertical_radius_center_factor * v_mult
+        v_rad = factor.to_f64() * v_rad * (0.75f32 + trng.next_float() * 0.25f32).to_f64()
+
+        let cos_x = xb_math.cos(vrot.to_f64())
+        let sin_x = xb_math.sin(vrot.to_f64())
+        x += (xb_math.cos(hrot.to_f64()) * cos_x).to_f64()
+        y += sin_x.to_f64()
+        z += (xb_math.sin(hrot.to_f64()) * cos_x).to_f64()
+        vrot = vrot * 0.7f32 + x_rota * 0.05f32
+        hrot += y_rota * 0.05f32
+        x_rota = x_rota * 0.8f32
+        y_rota = y_rota * 0.5f32
+        x_rota += (trng.next_float() - trng.next_float()) * trng.next_float() * 2.0f32
+        y_rota += (trng.next_float() - trng.next_float()) * trng.next_float() * 4.0f32
+
+        if trng.next_int_bounded(4) != 0 {
+            if !can_reach_chunk(cx, cz, x, z, cur_step, dist, thickness) {
+                return
+            }
+            carve_ellipsoid_canyon(
+                mut mask, cx, cz, ctx.min_gen_y, x, y, z, h_rad, v_rad, wfactors.view_of(),
+            )
+        }
+        cur_step += 1
+    }
+}
+
+/// Evaluates a single Vanilla `ConfiguredCarver264` across all source chunks in radius 8,
+/// recording carved positions into `mask`. Uses exact `set_large_feature_seed(seed + idx, ox, oz)`.
+@overflow(wrap)
+pub fn run_configured_carver_radius8(
+    config: ConfiguredCarver264,
+    carver_idx: i64,
+    seed: i64,
+    ctx: CarverContext,
+    cx: i32,
+    cz: i32,
+    mut mask: CarvingMask,
+) {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    let cseed = seed + carver_idx
+    let ox = cx - CARVER_SCAN_RADIUS
+    while ox <= cx + CARVER_SCAN_RADIUS {
+        let oz = cz - CARVER_SCAN_RADIUS
+        while oz <= cz + CARVER_SCAN_RADIUS {
+            rng.set_large_feature_seed(cseed, ox, oz)
+            if rng.next_float() <= config.probability {
+                match config.kind {
+                    .Cave(cave) => {
+                        carve_single_source_cave(config, cave, ctx, mut rng, cx, cz, ox, oz, mut mask)
+                    },
+                    .Canyon(canyon) => {
+                        carve_single_source_canyon(config, canyon, ctx, mut rng, cx, cz, ox, oz, mut mask)
+                    },
+                }
+            }
+            oz += 1
+        }
+        ox += 1
+    }
+}
+
+/// Precomputed spatial index over a rectangular region of chunks so each carver's
+/// start-check and bounding envelope are computed once rather than 289× per chunk.
+@derive(Copy, Eq, Show)
+pub struct CarverIndexEntry {
+    pub carver_idx: i64,
+    pub source_x: i32,
+    pub source_z: i32,
+    pub aabb: CarverChunkAabb,
+}
+
+/// Spatial index of active carver source chunks covering `[min_cx..=max_cx, min_cz..=max_cz]`.
+pub struct CarverRegionIndex {
+    pub min_cx: i32,
+    pub max_cx: i32,
+    pub min_cz: i32,
+    pub max_cz: i32,
+    pub entries: Vec<CarverIndexEntry>,
+}
+
+/// Builds a radius-8 indexed candidate list for a region of chunks.
+/// Only source chunks passing `is_start_chunk` are stored, accelerating batch pregen.
+@overflow(wrap)
+pub fn CarverRegionIndex.build(
+    seed: i64,
+    dim: DimensionKind,
+    pack: CarverConfigPack,
+    min_cx: i32,
+    max_cx: i32,
+    min_cz: i32,
+    max_cz: i32,
+) -> CarverRegionIndex {
+    let entries: Vec<CarverIndexEntry> = []
+    if dim is .TheEnd {
+        return CarverRegionIndex { min_cx, max_cx, min_cz, max_cz, entries }
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    let scan_x0 = min_cx - CARVER_SCAN_RADIUS
+    let scan_x1 = max_cx + CARVER_SCAN_RADIUS
+    let scan_z0 = min_cz - CARVER_SCAN_RADIUS
+    let scan_z1 = max_cz + CARVER_SCAN_RADIUS
+    let ox = scan_x0
+    while ox <= scan_x1 {
+        let oz = scan_z0
+        while oz <= scan_z1 {
+            match dim {
+                .Overworld => {
+                    rng.set_large_feature_seed(seed, ox, oz)
+                    if rng.next_float() <= pack.cave.probability {
+                        entries.push(CarverIndexEntry {
+                            carver_idx: 0,
+                            source_x: ox,
+                            source_z: oz,
+                            aabb: CarverChunkAabb {
+                                min_cx: ox - CARVER_SCAN_RADIUS,
+                                max_cx: ox + CARVER_SCAN_RADIUS,
+                                min_cz: oz - CARVER_SCAN_RADIUS,
+                                max_cz: oz + CARVER_SCAN_RADIUS,
+                            },
+                        })
+                    }
+                    rng.set_large_feature_seed(seed + 1, ox, oz)
+                    if rng.next_float() <= pack.cave_extra_underground.probability {
+                        entries.push(CarverIndexEntry {
+                            carver_idx: 1,
+                            source_x: ox,
+                            source_z: oz,
+                            aabb: CarverChunkAabb {
+                                min_cx: ox - CARVER_SCAN_RADIUS,
+                                max_cx: ox + CARVER_SCAN_RADIUS,
+                                min_cz: oz - CARVER_SCAN_RADIUS,
+                                max_cz: oz + CARVER_SCAN_RADIUS,
+                            },
+                        })
+                    }
+                    rng.set_large_feature_seed(seed + 2, ox, oz)
+                    if rng.next_float() <= pack.canyon.probability {
+                        entries.push(CarverIndexEntry {
+                            carver_idx: 2,
+                            source_x: ox,
+                            source_z: oz,
+                            aabb: CarverChunkAabb {
+                                min_cx: ox - CARVER_SCAN_RADIUS,
+                                max_cx: ox + CARVER_SCAN_RADIUS,
+                                min_cz: oz - CARVER_SCAN_RADIUS,
+                                max_cz: oz + CARVER_SCAN_RADIUS,
+                            },
+                        })
+                    }
+                },
+                .Nether => {
+                    rng.set_large_feature_seed(seed, ox, oz)
+                    if rng.next_float() <= pack.nether_cave.probability {
+                        entries.push(CarverIndexEntry {
+                            carver_idx: 0,
+                            source_x: ox,
+                            source_z: oz,
+                            aabb: CarverChunkAabb {
+                                min_cx: ox - CARVER_SCAN_RADIUS,
+                                max_cx: ox + CARVER_SCAN_RADIUS,
+                                min_cz: oz - CARVER_SCAN_RADIUS,
+                                max_cz: oz + CARVER_SCAN_RADIUS,
+                            },
+                        })
+                    }
+                },
+                .TheEnd => {},
+            }
+            oz += 1
+        }
+        ox += 1
+    }
+    CarverRegionIndex { min_cx, max_cx, min_cz, max_cz, entries }
+}
+
+/// Generates a chunk's `CarvingMask` using a precomputed `CarverRegionIndex`.
+@overflow(wrap)
+pub fn CarverRegionIndex.fill_mask(
+    idx: CarverRegionIndex,
+    seed: i64,
+    dim: DimensionKind,
+    pack: CarverConfigPack,
+    ctx: CarverContext,
+    cx: i32,
+    cz: i32,
+    mut mask: CarvingMask,
+) {
+    if dim is .TheEnd {
+        return
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    for i in 0..idx.entries.len() {
+        let e = idx.entries[i]
+        if !e.aabb.contains(cx, cz) {
+            continue
+        }
+        rng.set_large_feature_seed(seed + e.carver_idx, e.source_x, e.source_z)
+        let _ = rng.next_float()
+        match dim {
+            .Overworld => {
+                if e.carver_idx == 0 {
+                    if pack.cave.kind is .Cave(cave) {
+                        carve_single_source_cave(pack.cave, cave, ctx, mut rng, cx, cz, e.source_x, e.source_z, mut mask)
+                    }
+                } else if e.carver_idx == 1 {
+                    if pack.cave_extra_underground.kind is .Cave(cave) {
+                        carve_single_source_cave(pack.cave_extra_underground, cave, ctx, mut rng, cx, cz, e.source_x, e.source_z, mut mask)
+                    }
+                } else if pack.canyon.kind is .Canyon(canyon) {
+                    carve_single_source_canyon(pack.canyon, canyon, ctx, mut rng, cx, cz, e.source_x, e.source_z, mut mask)
+                }
+            },
+            .Nether => {
+                if pack.nether_cave.kind is .Cave(cave) {
+                    carve_single_source_cave(pack.nether_cave, cave, ctx, mut rng, cx, cz, e.source_x, e.source_z, mut mask)
+                }
+            },
+            .TheEnd => {},
+        }
+    }
+}
+
+/// Generates the full Vanilla 26.4.1 `CarvingMask` for chunk `(cx, cz)`.
+pub fn generate_carving_mask(
+    seed: i64,
+    dim: DimensionKind,
+    cx: i32,
+    cz: i32,
+    ctx: CarverContext,
+    pack: CarverConfigPack,
+    mut mask: CarvingMask,
+) {
+    match dim {
+        .Overworld => {
+            run_configured_carver_radius8(pack.cave, 0, seed, ctx, cx, cz, mut mask)
+            run_configured_carver_radius8(pack.cave_extra_underground, 1, seed, ctx, cx, cz, mut mask)
+            run_configured_carver_radius8(pack.canyon, 2, seed, ctx, cx, cz, mut mask)
+        },
+        .Nether => {
+            run_configured_carver_radius8(pack.nether_cave, 0, seed, ctx, cx, cz, mut mask)
+        },
+        .TheEnd => {},
+    }
+}
+
+/// Applies `mask` to `chunk` with bedrock protection, aquifer water protection,
+/// lava filling below `lava_level`, and optional old-chunk `Blender` carving filter.
+pub fn apply_carving_mask_with_blender(
+    dim: DimensionKind,
+    mut chunk: xb_world_core.ChunkColumn,
+    mask: CarvingMask,
+    blocks: WorldgenBlocks,
+    lava_level: i32,
+    protect_water: bool,
+    blender: Option<Blender>,
+) {
+    if dim is .TheEnd || mask.is_empty() {
+        return
+    }
+    let min_y = chunk.min_y
+    let max_y = chunk.max_y() - 1
+    let y0 = if mask.min_y > min_y { mask.min_y } else { min_y }
+    let y1 = if mask.max_y < max_y { mask.max_y } else { max_y }
+    let is_ow = dim is .Overworld
+    let air = blocks.air
+    let lava = blocks.lava
+    let water = blocks.water
+    let bedrock = blocks.bedrock
+
+    let m_min_y = mask.min_y
+    let m_h = mask.height
+    let bits_view = mask.bits.view_of()
+    let bits_len = bits_view.len()
+    let has_blender = blender.is_some()
+    for lx in 0..16 {
+        let lxi = lx.to_i32()
+        for lz in 0..16 {
+            let lzi = lz.to_i32()
+            let col_base = (lzi + (lxi << 4)) * m_h
+            let wy = y1
+            while wy >= y0 {
+                let idx = (wy - m_min_y + col_base).to_u64()
+                let w = idx >> 6
+                let bit = idx & 63
+                if w >= bits_len {
+                    wy -= 1
+                    continue
+                }
+                let word = bits_view[w]
+                if word == 0u64 {
+                    wy -= (bit + 1u64).to_i32()
+                    continue
+                }
+                if (word & (1u64 << bit)) != 0u64 {
+                    let blocked = if has_blender {
+                        match blender {
+                            .Some(b) => b.is_carving_blocked(lxi, wy, lzi),
+                            .None => false,
+                        }
+                    } else {
+                        false
+                    }
+                    if !blocked {
+                        let rel = (wy - min_y).to_u64()
+                        let si = rel >> 4
+                        let ly = rel & 15
+                        let cur = chunk.sections[si].get_block(lx, ly, lz)
+                        if cur != bedrock && cur != air && !blocks.is_fluid(cur) {
+                            let water_above = if protect_water && is_ow && wy + 1 <= max_y {
+                                let arel = (wy + 1 - min_y).to_u64()
+                                chunk.sections[arel >> 4].get_block(lx, arel & 15, lz) == water
+                            } else {
+                                false
+                            }
+                            if !water_above {
+                                let repl = if wy <= lava_level { lava } else { air }
+                                let _ = chunk.sections[si].set_block(lx, ly, lz, repl)
+                            }
+                        }
+                    }
+                }
+                wy -= 1
+            }
+        }
+    }
+}
+
+/// Applies `mask` to `chunk` using dimension-default lava level (`-54` Overworld, `10` Nether).
+pub fn apply_carving_mask(
+    dim: DimensionKind,
+    mut chunk: xb_world_core.ChunkColumn,
+    mask: CarvingMask,
+    blocks: WorldgenBlocks,
+) {
+    let lava_level = match dim {
+        .Overworld => -54,
+        .Nether => 10,
+        .TheEnd => chunk.min_y - 1,
+    }
+    apply_carving_mask_with_blender(dim, mut chunk, mask, blocks, lava_level, true, .None)
+}
+
+/// Runs full Vanilla 26.4.1 carving on `chunk` using a precomputed `CarverRegionIndex`
+/// and a caller-owned reusable `CarvingMask` buffer (zero per-chunk mask allocation and
+/// zero per-chunk radius-8 RNG scan).
+pub fn apply_vanilla_carvers_indexed_scratch(
+    idx: CarverRegionIndex,
+    seed: i64,
+    dim: DimensionKind,
+    mut chunk: xb_world_core.ChunkColumn,
+    blocks: WorldgenBlocks,
+    pack: CarverConfigPack,
+    mut mask: CarvingMask,
+) {
+    let ctx = CarverContext {
+        min_gen_y: chunk.min_y,
+        gen_depth: match dim {
+            .Overworld => 384,
+            .Nether => 128,
+            .TheEnd => 256,
+        },
+        sea_level: dim.sea_level(),
+    }
+    mask.clear()
+    idx.fill_mask(seed, dim, pack, ctx, chunk.pos.x, chunk.pos.z, mut mask)
+    if !mask.is_empty() {
+        apply_carving_mask(dim, mut chunk, mask, blocks)
+    }
+}
+
+/// Runs full Vanilla 26.4.1 carving on `chunk` and returns the populated `CarvingMask`.
+pub fn apply_vanilla_carvers(
+    seed: i64,
+    dim: DimensionKind,
+    mut chunk: xb_world_core.ChunkColumn,
+    blocks: WorldgenBlocks,
+    pack: CarverConfigPack,
+) -> CarvingMask {
+    let ctx = CarverContext {
+        min_gen_y: chunk.min_y,
+        gen_depth: match dim {
+            .Overworld => 384,
+            .Nether => 128,
+            .TheEnd => 256,
+        },
+        sea_level: dim.sea_level(),
+    }
+    let mask_max = ctx.min_gen_y + ctx.gen_depth - 8
+    let mask = CarvingMask.new(ctx.min_gen_y + 1, mask_max)
+    generate_carving_mask(seed, dim, chunk.pos.x, chunk.pos.z, ctx, pack, mut mask)
+    apply_carving_mask(dim, mut chunk, mask, blocks)
+    mask
+}
+
+// ---------------------------------------------------------------------------
+// Legacy / backward-compatible fast carver API (`apply_carvers`)
+// ---------------------------------------------------------------------------
+
+priv fn is_carvable_block(dim: DimensionKind, state: u32, blocks: WorldgenBlocks) -> bool {
+    if state == blocks.air || state == blocks.bedrock || blocks.is_fluid(state) {
+        return false
+    }
+    match dim {
+        .Overworld => state == blocks.stone || state == blocks.deepslate || state == blocks.dirt
+            || state == blocks.gravel || state == blocks.sand || state == blocks.sandstone,
+        .Nether => state == blocks.netherrack || state == blocks.soul_sand || state == blocks.soul_soil
+            || state == blocks.basalt || state == blocks.blackstone,
+        .TheEnd => false,
+    }
+}
+
+priv fn carve_sphere(
+    mut chunk: xb_world_core.ChunkColumn,
+    dim: DimensionKind,
+    blocks: WorldgenBlocks,
+    min_bx: i32,
+    min_bz: i32,
+    cx_f: f64,
+    cy_f: f64,
+    cz_f: f64,
+    rx: f64,
+    ry: f64,
+    rz: f64,
+) {
+    let min_y = chunk.min_y
+    let max_y = chunk.max_y() - 1
+    let x0 = xb_math.clamp_i32(xb_math.floor_f64(cx_f - rx) - min_bx, 0, 15)
+    let x1 = xb_math.clamp_i32(xb_math.ceil_f64(cx_f + rx) - min_bx, 0, 15)
+    let z0 = xb_math.clamp_i32(xb_math.floor_f64(cz_f - rz) - min_bz, 0, 15)
+    let z1 = xb_math.clamp_i32(xb_math.ceil_f64(cz_f + rz) - min_bz, 0, 15)
+    let floor_y = match dim {
+        .Overworld => -59,
+        .Nether => 5,
+        .TheEnd => min_y,
+    }
+    let ceil_y = match dim {
+        .Overworld => OVERWORLD_SEA_LEVEL - 4,
+        .Nether => 122,
+        .TheEnd => max_y,
+    }
+    let y0 = xb_math.clamp_i32(xb_math.floor_f64(cy_f - ry), floor_y, ceil_y)
+    let y1 = xb_math.clamp_i32(xb_math.ceil_f64(cy_f + ry), floor_y, ceil_y)
+    if x0 > x1 || y0 > y1 || z0 > z1 {
+        return
+    }
+    let inv_rx = if rx > 0.1 { 1.0 / rx } else { 10.0 }
+    let inv_ry = if ry > 0.1 { 1.0 / ry } else { 10.0 }
+    let inv_rz = if rz > 0.1 { 1.0 / rz } else { 10.0 }
+
+    let fill_lava_below = match dim {
+        .Overworld => OVERWORLD_LAVA_LEVEL,
+        .Nether => NETHER_LAVA_LEVEL - 1,
+        .TheEnd => min_y - 1,
+    }
+    let is_overworld = dim is .Overworld
+    let water_block = blocks.water
+    let lava_block = blocks.lava
+    let air_block = blocks.air
+
+    loop (wy: i32 = y0) {
+        if wy > y1 { break }
+        let dy = (wy.to_f64() - cy_f) * inv_ry
+        let dy2 = dy * dy
+        if dy2 >= 1.0 {
+            continue(wy + 1)
+        }
+        let si = ((wy - min_y) >> 4).to_u64()
+        let ly = ((wy - min_y) & 15).to_u64()
+        let check_water = is_overworld && wy + 1 <= max_y
+        let above_rel = if check_water { (wy + 1 - min_y).to_u64() } else { 0u64 }
+        let above_si = above_rel >> 4
+        let above_ly = above_rel & 15
+        let repl = if wy <= fill_lava_below { lava_block } else { air_block }
+        loop (lx_i: i32 = x0) {
+            if lx_i > x1 { break }
+            let wx = min_bx + lx_i
+            let dx = (wx.to_f64() - cx_f) * inv_rx
+            let dxy2 = dx * dx + dy2
+            if dxy2 >= 1.0 {
+                continue(lx_i + 1)
+            }
+            let lx = lx_i.to_u64()
+            loop (lz_i: i32 = z0) {
+                if lz_i > z1 { break }
+                let wz = min_bz + lz_i
+                let dz = (wz.to_f64() - cz_f) * inv_rz
+                if dxy2 + dz * dz < 1.0 {
+                    let lz = lz_i.to_u64()
+                    let cur = chunk.sections[si].get_block(lx, ly, lz)
+                    if is_carvable_block(dim, cur, blocks) {
+                        let water_above = if check_water {
+                            chunk.sections[above_si].get_block(lx, above_ly, lz) == water_block
+                        } else {
+                            false
+                        }
+                        if !water_above {
+                            let _ = chunk.sections[si].set_block(lx, ly, lz, repl)
+                        }
+                    }
+                }
+                continue(lz_i + 1)
+            }
+            continue(lx_i + 1)
+        }
+        continue(wy + 1)
+    }
+}
+
+priv fn carve_tunnel(
+    mut chunk: xb_world_core.ChunkColumn,
+    dim: DimensionKind,
+    blocks: WorldgenBlocks,
+    min_bx: i32,
+    min_bz: i32,
+    mut rng: xb_rng.XoroshiroRandom,
+    start_x: f64,
+    start_y: f64,
+    start_z: f64,
+    base_radius: f64,
+    steps: i32,
+    vertical_scale: f64,
+) {
+    let px = start_x
+    let py = start_y
+    let pz = start_z
+    let yaw = rng.next_double() * 6.283185307179586
+    let pitch = (rng.next_double() - 0.5) * 0.45
+    let dyaw = 0.0
+    let dpitch = 0.0
+    let steps_f = steps.to_f64()
+    let max_offset = 24.0
+
+    for s in 0..steps.to_u64() {
+        if (px - start_x).abs() > max_offset || (pz - start_z).abs() > max_offset {
+            break
+        }
+        let t = s.to_f64() / steps_f
+        let rad = 1.5 + std.f64.sin(t * 3.141592653589793) * base_radius
+        if px >= (min_bx - 8).to_f64() && px <= (min_bx + 24).to_f64()
+            && pz >= (min_bz - 8).to_f64() && pz <= (min_bz + 24).to_f64() {
+            carve_sphere(mut chunk, dim, blocks, min_bx, min_bz, px, py, pz, rad, rad * vertical_scale, rad)
+        }
+        let cos_p = std.f64.cos(pitch)
+        px += std.f64.cos(yaw) * cos_p * 1.5
+        py += std.f64.sin(pitch) * 1.2
+        pz += std.f64.sin(yaw) * cos_p * 1.5
+        pitch = (pitch + dpitch * 0.1) * 0.75
+        yaw = yaw + dyaw * 0.1
+        dpitch = dpitch * 0.9 + (rng.next_double() - rng.next_double()) * rng.next_double() * 2.0
+        dyaw = dyaw * 0.75 + (rng.next_double() - rng.next_double()) * rng.next_double() * 4.0
+    }
+}
+
+priv fn carve_ravine(
+    mut chunk: xb_world_core.ChunkColumn,
+    dim: DimensionKind,
+    blocks: WorldgenBlocks,
+    min_bx: i32,
+    min_bz: i32,
+    mut rng: xb_rng.XoroshiroRandom,
+    start_x: f64,
+    start_y: f64,
+    start_z: f64,
+) {
+    let px = start_x
+    let py = start_y
+    let pz = start_z
+    let yaw = rng.next_double() * 6.283185307179586
+    let pitch = (rng.next_double() - 0.5) * 0.15
+    let steps: i32 = 42
+    let steps_f = steps.to_f64()
+    let max_offset = 26.0
+
+    for s in 0..steps.to_u64() {
+        if (px - start_x).abs() > max_offset || (pz - start_z).abs() > max_offset {
+            break
+        }
+        let t = s.to_f64() / steps_f
+        let width = 1.4 + std.f64.sin(t * 3.141592653589793) * (2.2 + rng.next_double() * 1.4)
+        let depth = width * 3.4
+        if px >= (min_bx - 8).to_f64() && px <= (min_bx + 24).to_f64()
+            && pz >= (min_bz - 8).to_f64() && pz <= (min_bz + 24).to_f64() {
+            carve_sphere(mut chunk, dim, blocks, min_bx, min_bz, px, py, pz, width, depth, width)
+        }
+        px += std.f64.cos(yaw) * 1.8
+        py += std.f64.sin(pitch) * 0.8
+        pz += std.f64.sin(yaw) * 1.8
+        yaw += (rng.next_double() - 0.5) * 0.18
+    }
+}
+
+/// Applies deterministic cheese/spaghetti/noodle caves and ravines from neighboring origin chunks.
+/// Preserved for full backward compatibility with `generator.blood` and existing tests.
+pub fn apply_carvers(
+    seed: i64,
+    dim: DimensionKind,
+    mut chunk: xb_world_core.ChunkColumn,
+    blocks: WorldgenBlocks,
+) {
+    if dim is .TheEnd {
+        return
+    }
+    let cx = chunk.pos.x
+    let cz = chunk.pos.z
+    let min_bx = cx << 4
+    let min_bz = cz << 4
+    let salt: i64 = match dim {
+        .Overworld => 0x5c3e19a7,
+        .Nether => 0x2f8d41b3,
+        .TheEnd => 0,
+    }
+
+    let is_overworld = dim is .Overworld
+    let cave_prob = match dim {
+        .Overworld => 4,
+        .Nether => 3,
+        .TheEnd => 1,
+    }
+    for dcz in 0..5 {
+        let ocz = cz + dcz.to_i32() - 2
+        for dcx in 0..5 {
+            let ocx = cx + dcx.to_i32() - 2
+            let ch = hash_pos_u64(seed ^ salt, ocx, 0, ocz)
+            let rng = xb_rng.XoroshiroRandom.new(ch.cast_signed())
+
+            if rng.next_int_bounded(cave_prob) == 0 {
+                let sx = (ocx << 4).to_f64() + rng.next_double() * 16.0
+                let sz = (ocz << 4).to_f64() + rng.next_double() * 16.0
+                let sy = match dim {
+                    .Overworld => -48.0 + rng.next_double() * 96.0,
+                    .Nether => 24.0 + rng.next_double() * 76.0,
+                    .TheEnd => 32.0,
+                }
+                let radius = match dim {
+                    .Overworld => 1.8 + rng.next_double() * 2.8,
+                    .Nether => 2.8 + rng.next_double() * 3.5,
+                    .TheEnd => 1.0,
+                }
+                let vscale = match dim {
+                    .Overworld => 0.85,
+                    .Nether => 1.15,
+                    .TheEnd => 1.0,
+                }
+                carve_tunnel(mut chunk, dim, blocks, min_bx, min_bz, mut rng, sx, sy, sz, radius, 28, vscale)
+            }
+
+            if is_overworld && rng.next_int_bounded(5) == 0 {
+                let nx = (ocx << 4).to_f64() + rng.next_double() * 16.0
+                let nz = (ocz << 4).to_f64() + rng.next_double() * 16.0
+                let ny = -40.0 + rng.next_double() * 88.0
+                carve_tunnel(mut chunk, dim, blocks, min_bx, min_bz, mut rng, nx, ny, nz, 1.1, 24, 1.0)
+            }
+
+            if is_overworld && rng.next_int_bounded(18) == 0 {
+                let rx = (ocx << 4).to_f64() + rng.next_double() * 16.0
+                let rz = (ocz << 4).to_f64() + rng.next_double() * 16.0
+                let ry = 10.0 + rng.next_double() * 44.0
+                carve_ravine(mut chunk, dim, blocks, min_bx, min_bz, mut rng, rx, ry, rz)
+            }
+        }
+    }
+}

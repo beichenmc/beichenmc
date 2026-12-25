@@ -1,0 +1,295 @@
+/// Vanilla MC 26.4 melee attack resolver: attack cooldown curve, critical hits,
+/// Sharpness, sprint/enchant knockback, sweep attacks, Fire Aspect, shields, and totems.
+namespace xb_combat
+
+pub const FIRE_ASPECT_TICKS_PER_LEVEL: u32 = 80u32
+/// Vanilla default `MOVEMENT_SPEED` (0.1) * 2.5.
+pub const SWEEP_MAX_HORIZ_SPEED: f64 = 0.25
+pub const FULL_CHARGE_THRESHOLD: f32 = 0.9f32
+pub const BASE_KNOCKBACK_STRENGTH: f64 = 0.4
+pub const ENCHANT_KNOCKBACK_PER_LEVEL: f64 = 0.5
+
+/// Attacker snapshot for a single melee swing.
+@derive(Show)
+pub struct AttackerState {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub vx: f64,
+    pub vz: f64,
+    pub on_ground: bool,
+    pub fall_distance: f64,
+    pub sprinting: bool,
+    pub in_water: bool,
+    pub on_ladder: bool,
+    pub blind: bool,
+    pub ticks_since_last_attack: u32,
+    pub weapon: WeaponStats,
+    pub sharpness_level: u8,
+    pub knockback_level: u8,
+    pub fire_aspect_level: u8,
+    pub sweeping_level: u8,
+    pub strength_bonus: f32,
+    pub weakness_penalty: f32,
+    /// Extra enchantment `minecraft:damage` bonus (pre-attack-strength scale).
+    pub enchant_bonus: f32,
+    /// Mace smash bonus (added post-scale, before crit).
+    pub fall_bonus: f32,
+}
+
+/// Target snapshot for a single melee hit.
+@derive(Show)
+pub struct TargetState {
+    pub entity_id: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub hurt: HurtState,
+    pub armor: ArmorProfile,
+    pub blocks: BlocksAttacks,
+}
+
+/// Complete outcome of a resolved vanilla melee attack.
+@derive(Show)
+pub struct MeleeResult {
+    pub damage_scale: f32,
+    pub is_crit: bool,
+    pub is_sweep: bool,
+    pub raw_damage: f32,
+    pub sweep_damage: f32,
+    pub fire_ticks: u32,
+    pub kb_vx: f64,
+    pub kb_vy: f64,
+    pub kb_vz: f64,
+    pub sprint_cleared: bool,
+    pub resolution: DamageResolution,
+    pub target_hurt: HurtState,
+}
+
+/// Vanilla attack cooldown charge scale `clamp((ticks + 0.5) / (20.0 / speed), 0.0, 1.0)`.
+pub fn attack_strength_scale(ticks_since_last_attack: u32, attack_speed: f32) -> f32 {
+    if !std.f32.is_finite(attack_speed) || attack_speed <= 0.0f32 {
+        return 1.0f32
+    }
+    let period = 20.0f32 / attack_speed
+    xb_math.clamp_finite_f32(
+        (ticks_since_last_attack.to_f32() + 0.5f32) / period,
+        0.0f32,
+        1.0f32,
+    )
+}
+
+/// Vanilla `Player.canCriticalAttack` including the Slow Falling exemption
+/// (Slow Falling zeroes effective fall distance) and the full-charge gate.
+pub fn can_critical_attack_full(
+    fall_distance: f32,
+    on_ground: bool,
+    on_ladder: bool,
+    in_water: bool,
+    blind: bool,
+    sprinting: bool,
+    slow_falling: bool,
+    scale: f32,
+) -> bool {
+    scale > FULL_CHARGE_THRESHOLD
+        && !slow_falling
+        && fall_distance > 0.0f32
+        && !on_ground
+        && !on_ladder
+        && !in_water
+        && !blind
+        && !sprinting
+}
+
+/// Vanilla sweeping edge secondary damage: `1.0 + base_after_cooldown * (lvl / (lvl + 1.0))`.
+/// Callers multiply the result by `attack_strength_scale` (vanilla `doSweepAttack`).
+pub fn sweep_attack_damage(base_after_cooldown: f32, sweeping_level: u8) -> f32 {
+    if sweeping_level == 0u8 {
+        return 1.0f32
+    }
+    let lvl = sweeping_level.to_f32()
+    1.0f32 + base_after_cooldown * (lvl / (lvl + 1.0f32))
+}
+
+/// Resolves a full vanilla MC 26.4 melee attack with zero heap allocations.
+pub fn resolve_melee_attack(attacker: AttackerState, target: TargetState) -> MeleeResult {
+    let scale = attack_strength_scale(attacker.ticks_since_last_attack, attacker.weapon.attack_speed)
+
+    // Base damage + Strength - Weakness, scaled by cooldown curve `0.2 + scale^2 * 0.8`.
+    let base_pre_scale = std.f32.max(
+        0.0f32,
+        attacker.weapon.base_damage + attacker.strength_bonus - attacker.weakness_penalty,
+    )
+    let base_after_cooldown = base_pre_scale * (0.2f32 + scale * scale * 0.8f32)
+
+    // Critical hit applies 1.5x BEFORE Sharpness (exact vanilla order).
+    let is_crit = can_critical_attack_full(
+        attacker.fall_distance.to_f32(),
+        attacker.on_ground,
+        attacker.on_ladder,
+        attacker.in_water,
+        attacker.blind,
+        attacker.sprinting,
+        false,
+        scale,
+    )
+
+    let pre_crit = base_after_cooldown + attacker.fall_bonus
+    let base_after_crit = if is_crit {
+        pre_crit * 1.5f32
+    } else {
+        pre_crit
+    }
+
+    // Sharpness bonus: `(0.5 * level + 0.5) * scale`; other `minecraft:damage`
+    // effects arrive pre-summed in `enchant_bonus` (same scale factor).
+    let sharp_level_bonus = if attacker.sharpness_level > 0u8 {
+        0.5f32 * attacker.sharpness_level.to_f32() + 0.5f32
+    } else {
+        0.0f32
+    }
+    let sharp_bonus = (sharp_level_bonus + attacker.enchant_bonus) * scale
+    let raw_damage = if std.f32.is_finite(base_after_crit + sharp_bonus) {
+        base_after_crit + sharp_bonus
+    } else {
+        0.0f32
+    }
+
+    // Sweep attack eligibility (Sword, fully charged, non-crit, non-sprint-knockback,
+    // grounded, low horiz speed).
+    let horiz_speed_sq = attacker.vx * attacker.vx + attacker.vz * attacker.vz
+    let is_sweep = attacker.weapon.class == WeaponClass.Sword
+        && scale > FULL_CHARGE_THRESHOLD
+        && !is_crit
+        && !attacker.sprinting
+        && attacker.on_ground
+        && std.f64.is_finite(horiz_speed_sq)
+        && horiz_speed_sq.sqrt() <= SWEEP_MAX_HORIZ_SPEED
+    let sweep_damage = if is_sweep {
+        (sweep_attack_damage(pre_crit, attacker.sweeping_level) + sharp_level_bonus + attacker.enchant_bonus) * scale
+    } else {
+        0.0f32
+    }
+
+    // Frontal shield block check and hurt resolution.
+    let shield_blocks = is_shield_blocking_with(
+        target.blocks,
+        target.hurt.shield_blocking,
+        target.hurt.shield_cooldown_ticks,
+        DamageKind.PlayerAttack,
+        target.yaw,
+        target.x,
+        target.z,
+        attacker.x,
+        attacker.z,
+    )
+    let shield_ctx = if shield_blocks {
+        if attacker.weapon.disables_shield {
+            ShieldContext.FrontalBlockDisable
+        } else {
+            ShieldContext.FrontalBlock
+        }
+    } else {
+        ShieldContext.None
+    }
+    let resolution = apply_hurt_with_iframes_blocks(
+        target.hurt,
+        raw_damage,
+        DamageKind.PlayerAttack,
+        target.armor,
+        target.blocks,
+        shield_ctx,
+    )
+
+    // Sprint bonus knockback (+1 level) clears sprint on a successful knockback hit.
+    let sprint_attack = attacker.sprinting && scale > FULL_CHARGE_THRESHOLD
+    let kb_level = attacker.knockback_level.to_f64() + (if sprint_attack { 1.0 } else { 0.0 })
+    let kb_resist = xb_math.clamp_finite_f32(target.armor.knockback_resistance, 0.0f32, 1.0f32)
+    let kb_scale = (1.0f32 - kb_resist).to_f64()
+
+    let kb_vx = 0.0
+    let kb_vy = 0.0
+    let kb_vz = 0.0
+    let sprint_cleared = false
+
+    if resolution.knockback_allowed && kb_scale > 0.0 {
+        let yaw_rad = attacker.yaw * xb_math.DEG_TO_RAD
+        let fwd_x = -xb_math.sin_f32(yaw_rad).to_f64()
+        let fwd_z = xb_math.cos_f32(yaw_rad).to_f64()
+
+        let dx = target.x - attacker.x
+        let dz = target.z - attacker.z
+        let dist_sq = dx * dx + dz * dz
+        let dir_x = fwd_x
+        let dir_z = fwd_z
+        if std.f64.is_finite(dist_sq) && dist_sq > 1.0e-8 {
+            let inv_dist = 1.0 / dist_sq.sqrt()
+            dir_x = dx * inv_dist
+            dir_z = dz * inv_dist
+        }
+
+        kb_vx = dir_x * BASE_KNOCKBACK_STRENGTH * kb_scale
+        kb_vy = BASE_KNOCKBACK_STRENGTH * kb_scale
+        kb_vz = dir_z * BASE_KNOCKBACK_STRENGTH * kb_scale
+
+        if kb_level > 0.0 {
+            let extra = kb_level * ENCHANT_KNOCKBACK_PER_LEVEL * kb_scale
+            kb_vx += fwd_x * extra
+            kb_vz += fwd_z * extra
+        }
+
+        if sprint_attack {
+            sprint_cleared = true
+        }
+    }
+
+    let fire_ticks: u32 = if resolution.applied && !resolution.blocked_by_shield {
+        attacker.fire_aspect_level.to_u32() * FIRE_ASPECT_TICKS_PER_LEVEL
+    } else {
+        0u32
+    }
+
+    let next_shield_cd = if resolution.shield_disabled {
+        SHIELD_DISABLE_TICKS
+    } else {
+        target.hurt.shield_cooldown_ticks
+    }
+    let next_has_totem = if resolution.totem_triggered {
+        false
+    } else {
+        target.hurt.has_totem
+    }
+    let next_blocking = if resolution.shield_disabled {
+        false
+    } else {
+        target.hurt.shield_blocking
+    }
+    let target_hurt = HurtState {
+        health: resolution.new_health,
+        max_health: target.hurt.max_health,
+        absorption: resolution.new_absorption,
+        invuln_ticks: resolution.new_invuln_ticks,
+        last_hurt_raw: resolution.new_last_hurt_raw,
+        has_totem: next_has_totem,
+        shield_blocking: next_blocking,
+        shield_cooldown_ticks: next_shield_cd,
+        is_creative_or_spectator: target.hurt.is_creative_or_spectator,
+    }
+
+    MeleeResult {
+        damage_scale: scale,
+        is_crit,
+        is_sweep,
+        raw_damage,
+        sweep_damage,
+        fire_ticks,
+        kb_vx,
+        kb_vy,
+        kb_vz,
+        sprint_cleared,
+        resolution,
+        target_hurt,
+    }
+}

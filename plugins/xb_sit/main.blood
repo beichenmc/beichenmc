@@ -1,0 +1,214 @@
+/// Tier-B live-reloadable sitting, laying, bellyflop, crawling, and block-click-sit
+/// plugin for XBeichen (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// Handles `/sit`, `/lay`, `/bellyflop`, `/crawl`, `/gsit [toggle|playertoggle|reload|status]`,
+/// right-click sitting on stairs/slabs/carpets when empty-handed, command blacklisting while
+/// posed (`/skin`, `/nick`), and automatic dismount on seat block break, damage, death, or quit.
+namespace xb_sit
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn split_command(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("/") {
+        trimmed[1..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    if body.is_empty() {
+        return ("", "")
+    }
+    try {
+        let idx = body.find(" ")?
+        (to_ascii_lower(body[0..idx]), body[idx..body.len()].trim())
+    } catch {
+        NotFound { .. } => (to_ascii_lower(body), ""),
+    }
+}
+
+priv fn handle_pose_command(mut ctx: xb_api.HotPluginContext, pose: u8) -> i32 {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    if !is_enabled(ctx) {
+        ctx.emit_message(ctx.actor_id, "[sit] Sitting and poses are currently disabled.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if active_pose(ctx, ctx.actor_id) == pose {
+        let _ = dismount_player(mut ctx, ctx.actor_id)
+        ctx.emit_message(ctx.actor_id, "[sit] You stood up.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let bx = floor_to_i32(ctx.pos_x)
+    let by = floor_to_i32(ctx.pos_y)
+    let bz = floor_to_i32(ctx.pos_z)
+    let (sx, sy, sz) = compute_seat_pos(bx, by, bz, DEFAULT_SEAT_OFFSET)
+    mount_player(mut ctx, ctx.actor_id, bx, by, bz, sx, sy, sz, pose, true)
+    ctx.emit_message(ctx.actor_id, "[sit] Pose set to ${pose_name(pose)}.")
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_gsit_command(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    let sub = to_ascii_lower(args.trim())
+    if sub == "toggle" {
+        if ctx.actor_op_level < 2u8 {
+            ctx.emit_message(ctx.actor_id, "[sit] Permission denied (requires op level 2+).")
+            return xb_api.HOT_RET_CANCEL
+        }
+        let next = !is_enabled(ctx)
+        set_enabled(mut ctx, next)
+        ctx.emit_message(ctx.actor_id, "[sit] Global sitting enabled=$next.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if sub == "playertoggle" {
+        let next = !is_player_click_sit_enabled(ctx, ctx.actor_id)
+        set_player_click_sit_enabled(mut ctx, ctx.actor_id, next)
+        ctx.emit_message(ctx.actor_id, "[sit] Block-click sitting enabled=$next.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if sub == "reload" {
+        if ctx.actor_op_level < 2u8 {
+            ctx.emit_message(ctx.actor_id, "[sit] Permission denied (requires op level 2+).")
+            return xb_api.HOT_RET_CANCEL
+        }
+        let reloads = (ctx.counters.lookup(KEY_CFG_RELOADS) ?? 0i64) + 1i64
+        ctx.counters.insert(xb_api.own_str(KEY_CFG_RELOADS), reloads)
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        ctx.emit_message(
+            ctx.actor_id,
+            "[sit] Reloaded v$PLUGIN_VERSION (enabled=${is_enabled(ctx)}, active=${active_count(ctx)}, reloads=$reloads).",
+        )
+        return xb_api.HOT_RET_CANCEL
+    }
+    if sub.is_empty() || sub == "status" {
+        let reloads = ctx.counters.lookup(KEY_CFG_RELOADS) ?? 0i64
+        let pt = is_player_click_sit_enabled(ctx, ctx.actor_id)
+        ctx.emit_message(
+            ctx.actor_id,
+            "[sit] v$PLUGIN_VERSION enabled=${is_enabled(ctx)} click_sit=$pt active=${active_count(ctx)} reloads=$reloads",
+        )
+        return xb_api.HOT_RET_CANCEL
+    }
+    ctx.emit_message(ctx.actor_id, "[sit] Usage: /gsit [toggle|playertoggle|reload|status]")
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let (cmd, args) = split_command(ctx.text_arg)
+    if cmd.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if is_blocked_while_posed(cmd) && is_player_posed(ctx, ctx.actor_id) {
+        ctx.handled_command = true
+        ctx.cancel_event = true
+        ctx.cancel_reason = xb_api.own_str("blocked_while_posed")
+        ctx.emit_message(ctx.actor_id, "[sit] You cannot use /$cmd while seated or posed.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if cmd == "sit" {
+        return handle_pose_command(mut ctx, POSE_SIT)
+    }
+    if cmd == "lay" {
+        return handle_pose_command(mut ctx, POSE_LAY)
+    }
+    if cmd == "bellyflop" {
+        return handle_pose_command(mut ctx, POSE_BELLYFLOP)
+    }
+    if cmd == "crawl" {
+        return handle_pose_command(mut ctx, POSE_CRAWL)
+    }
+    if cmd == "gsit" {
+        return handle_gsit_command(mut ctx, args)
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn handle_interact(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if !is_enabled(ctx) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if !is_player_click_sit_enabled(ctx, ctx.actor_id) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if !is_empty_hand(ctx.actor_inventory_snap, ctx.int_arg) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let block_name = resolve_interact_block_name(ctx.text_arg, ctx.block_state_id)
+    if !is_sittable_block(block_name) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let offset = seat_offset_for_block(block_name)
+    let (sx, sy, sz) = compute_seat_pos(ctx.block_x, ctx.block_y, ctx.block_z, offset)
+    mount_player(mut ctx, ctx.actor_id, ctx.block_x, ctx.block_y, ctx.block_z, sx, sy, sz, POSE_SIT, true)
+    ctx.cancel_event = true
+    xb_api.HOT_RET_CANCEL
+}
+
+/// Pure, deterministic event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        if !ctx.flags.contains(KEY_ENABLED) {
+            set_enabled(mut ctx, true)
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_INTERACT {
+        return handle_interact(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_BLOCK_BREAK {
+        let _ = dismount_block(mut ctx, ctx.block_x, ctx.block_y, ctx.block_z)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE
+        || ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DEATH
+        || ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        if is_player_posed(ctx, ctx.actor_id) {
+            let _ = dismount_player(mut ctx, ctx.actor_id)
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

@@ -1,0 +1,234 @@
+/// Unit tests for `xb_extract` consent, URL allowlisting, manifest parsing, SHA-1, path safety, and staging.
+namespace xb_extract
+
+test "eula consent gate fails without explicit true" {
+    assert require_eula_consent(false).is_err()
+    assert require_eula_consent(true).is_ok()
+}
+
+test "sha1_hex matches RFC 3174 vectors and rejects bad digests" {
+    let empty: Vec<u8> = []
+    match sha1_hex(empty.view_of()) {
+        .Ok(empty_hex) => assert empty_hex == "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+        .Err(_) => assert false,
+    }
+    let abc = std.bytes.of_str("abc")
+    match sha1_hex(abc.view_of()) {
+        .Ok(abc_hex) => assert abc_hex == "a9993e364706816aba3e25717850c26c9cd0d89d",
+        .Err(_) => assert false,
+    }
+
+    assert is_valid_sha1_hex(SERVER_JAR_SHA1)
+    assert !is_valid_sha1_hex("20079A472E74225DC17F924AE69EB7710B372F58")
+    assert !is_valid_sha1_hex("20079a472e74225dc17f924ae69eb7710b372f5")
+    assert !is_valid_sha1_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+}
+
+test "is_valid_mojang_https_url enforces scheme, host allowlist, and clean syntax" {
+    assert is_valid_mojang_https_url(VERSION_MANIFEST_V2_URL, true)
+    assert is_valid_mojang_https_url("https://launchermeta.mojang.com/v1/packages/abc/26.4.1.json", true)
+    assert !is_valid_mojang_https_url(SERVER_JAR_URL, true)
+
+    assert is_valid_mojang_https_url(SERVER_JAR_URL, false)
+    assert is_valid_mojang_https_url("https://launcher.mojang.com/v1/objects/abc/server.jar", false)
+    assert !is_valid_mojang_https_url(VERSION_MANIFEST_V2_URL, false)
+
+    assert !is_valid_mojang_https_url("http://piston-meta.mojang.com/mc/game/version_manifest_v2.json", true)
+    assert !is_valid_mojang_https_url("https://evil.example/server.jar", false)
+    assert !is_valid_mojang_https_url("https://piston-data.mojang.com@evil.example/server.jar", false)
+    assert !is_valid_mojang_https_url("https://piston-data.mojang.com:8443/server.jar", false)
+    assert !is_valid_mojang_https_url("https://piston-data.mojang.com/a\\b", false)
+    assert !is_valid_mojang_https_url("https://piston-data.mojang.com/a#frag", false)
+    assert !is_valid_mojang_https_url("https://piston-data.mojang.com/a b", false)
+}
+
+test "parse_manifest_v2_entry selects exact version and validates fields" {
+    let ok_json = """
+    {"latest":{"release":"26.4.1"},"versions":[{"id":"26.4","url":"https://piston-meta.mojang.com/v1/packages/old/26.4.json","sha1":"0000000000000000000000000000000000000000"},{"id":"26.4.1","url":"https://piston-meta.mojang.com/v1/packages/abc/26.4.1.json","sha1":"1111111111111111111111111111111111111111"}]}
+    """
+    let ok_bytes = std.bytes.of_str(ok_json)
+    match parse_manifest_v2_entry(ok_bytes.view_of(), MC_VERSION) {
+        .Ok(entry) => {
+            assert entry.id == MC_VERSION
+            assert entry.url == "https://piston-meta.mojang.com/v1/packages/abc/26.4.1.json"
+            assert entry.sha1 == "1111111111111111111111111111111111111111"
+        },
+        .Err(_) => assert false,
+    }
+
+    let bad_host = """
+    {"versions":[{"id":"26.4.1","url":"https://attacker.example/26.4.1.json","sha1":"1111111111111111111111111111111111111111"}]}
+    """
+    let bad_host_bytes = std.bytes.of_str(bad_host)
+    assert parse_manifest_v2_entry(bad_host_bytes.view_of(), MC_VERSION).is_err()
+
+    let dup_json = """
+    {"versions":[{"id":"26.4.1","url":"https://piston-meta.mojang.com/a.json","sha1":"1111111111111111111111111111111111111111"},{"id":"26.4.1","url":"https://piston-meta.mojang.com/b.json","sha1":"2222222222222222222222222222222222222222"}]}
+    """
+    let dup_bytes = std.bytes.of_str(dup_json)
+    assert parse_manifest_v2_entry(dup_bytes.view_of(), MC_VERSION).is_err()
+}
+
+test "parse_version_server_download enforces version id, pinned sha1, host, and size bounds" {
+    let ok_json = """
+    {"id":"26.4.1","downloads":{"server":{"sha1":"20079a472e74225dc17f924ae69eb7710b372f58","size":52000000,"url":"https://piston-data.mojang.com/v1/objects/20079a472e74225dc17f924ae69eb7710b372f58/server.jar"}}}
+    """
+    let ok_bytes = std.bytes.of_str(ok_json)
+    match parse_version_server_download(ok_bytes.view_of(), MC_VERSION) {
+        .Ok(dl) => {
+            assert dl.sha1 == SERVER_JAR_SHA1
+            assert dl.size == 52000000u64
+        },
+        .Err(_) => assert false,
+    }
+
+    let wrong_sha = """
+    {"id":"26.4.1","downloads":{"server":{"sha1":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":52000000,"url":"https://piston-data.mojang.com/v1/objects/a/server.jar"}}}
+    """
+    let wrong_sha_bytes = std.bytes.of_str(wrong_sha)
+    assert parse_version_server_download(wrong_sha_bytes.view_of(), MC_VERSION).is_err()
+
+    let wrong_ver = """
+    {"id":"26.4","downloads":{"server":{"sha1":"20079a472e74225dc17f924ae69eb7710b372f58","size":52000000,"url":"https://piston-data.mojang.com/v1/objects/20079a472e74225dc17f924ae69eb7710b372f58/server.jar"}}}
+    """
+    let wrong_ver_bytes = std.bytes.of_str(wrong_ver)
+    assert parse_version_server_download(wrong_ver_bytes.view_of(), MC_VERSION).is_err()
+
+    let zero_size = """
+    {"id":"26.4.1","downloads":{"server":{"sha1":"20079a472e74225dc17f924ae69eb7710b372f58","size":0,"url":"https://piston-data.mojang.com/v1/objects/20079a472e74225dc17f924ae69eb7710b372f58/server.jar"}}}
+    """
+    let zero_size_bytes = std.bytes.of_str(zero_size)
+    assert parse_version_server_download(zero_size_bytes.view_of(), MC_VERSION).is_err()
+}
+
+test "verify_server_jar_bytes rejects empty, mismatched size, and wrong sha1" {
+    let empty: Vec<u8> = []
+    assert verify_server_jar_bytes("empty", empty.view_of(), .None).is_err()
+    let fake = std.bytes.of_str("not the pinned 26.4.1 jar")
+    assert verify_server_jar_bytes("fake", fake.view_of(), .None).is_err()
+    assert verify_server_jar_bytes("fake", fake.view_of(), .Some(100u64)).is_err()
+}
+
+test "parse_java_major parses JDK version strings" {
+    assert parse_java_major("openjdk version \"25.0.4.1\" 2026-08-18 LTS\n") is .Some(25u64)
+    assert parse_java_major("java version \"26-ea\" 2026-03-01\n") is .Some(26u64)
+    assert parse_java_major("java version \"1.8.0_401\"\n") is .Some(1u64)
+    assert parse_java_major("not a java banner") is .None
+}
+
+test "format_stamp_json matches Rust ExtractStamp pretty format" {
+    let got = format_stamp_json()
+    let want = "{\n  \"version\": \"26.4.1\",\n  \"server_jar_sha1\": \"20079a472e74225dc17f924ae69eb7710b372f58\",\n  \"format\": 2\n}\n"
+    assert got == want
+}
+
+test "validate_safe_out_path rejects unsafe and nonempty targets and accepts absent or empty directories" {
+    provide { std.sys.MemFs } {
+        assert validate_safe_out_path("", .Posix).is_err()
+        assert validate_safe_out_path("/", .Posix).is_err()
+        assert validate_safe_out_path(".", .Posix).is_err()
+        assert validate_safe_out_path("../escape", .Posix).is_err()
+        assert validate_safe_out_path("/tmp/a/../../escape", .Posix).is_err()
+        assert validate_safe_out_path("/tmp/bad\nname", .Posix).is_err()
+
+        std.sys.Fs.make_dir_all("/work/existing")?
+        std.sys.write_text("/work/file.txt", "keep")?
+        std.sys.write_text("/work/existing/user.txt", "preserve me")?
+        assert validate_safe_out_path("/work/file.txt", .Posix).is_err()
+
+        match validate_safe_out_path("/work/existing", .Posix) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg.contains("fresh"),
+        }
+        assert std.sys.Fs.read_text("/work/existing/user.txt")? == "preserve me"
+
+        std.sys.Fs.make_dir_all("/work/empty_out")?
+        match validate_safe_out_path("/work/empty_out", .Posix) {
+            .Ok(target) => {
+                assert target.abs_out == "/work/empty_out"
+                assert target.parent == "/work"
+                assert target.leaf == "empty_out"
+            },
+            .Err(_) => assert false,
+        }
+
+        match validate_safe_out_path("/work/vanilla-data", .Posix) {
+            .Ok(target) => {
+                assert target.abs_out == "/work/vanilla-data"
+                assert target.parent == "/work"
+                assert target.leaf == "vanilla-data"
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "read_verified_local_jar rejects missing and wrong-sha1 files without touching output" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/jars")?
+        assert read_verified_local_jar("/jars/missing.jar").is_err()
+        std.sys.write_text("/jars/wrong.jar", "bad jar bytes")?
+        assert read_verified_local_jar("/jars/wrong.jar").is_err()
+    }
+}
+
+test "write_stamp_files writes both stamp filenames identically" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/stage")?
+        assert write_stamp_files("/stage", .Posix).is_ok()
+        let dot = std.sys.Fs.read_text("/stage/.vanilla-assets-stamp.json")?
+        let plain = std.sys.Fs.read_text("/stage/vanilla-assets-stamp.json")?
+        let expected = format_stamp_json()
+        assert dot == expected
+        assert plain == expected
+    }
+}
+
+test "commit_staging_dir installs into absent and empty directories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out_parent/stage_absent")?
+        std.sys.write_text("/out_parent/stage_absent/marker.txt", "v1")?
+        match validate_safe_out_path("/out_parent/absent_data", .Posix) {
+            .Ok(target) => {
+                assert commit_staging_dir("/out_parent/stage_absent", target).is_ok()
+                assert std.sys.Fs.read_text("/out_parent/absent_data/marker.txt")? == "v1"
+                assert !std.sys.Fs.exists("/out_parent/stage_absent")?
+            },
+            .Err(_) => assert false,
+        }
+
+        std.sys.Fs.make_dir_all("/out_parent/empty_data")?
+        std.sys.Fs.make_dir_all("/out_parent/stage_empty")?
+        std.sys.write_text("/out_parent/stage_empty/marker.txt", "v2")?
+        match validate_safe_out_path("/out_parent/empty_data", .Posix) {
+            .Ok(target) => {
+                assert commit_staging_dir("/out_parent/stage_empty", target).is_ok()
+                assert std.sys.Fs.read_text("/out_parent/empty_data/marker.txt")? == "v2"
+                assert !std.sys.Fs.exists("/out_parent/stage_empty")?
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "commit_staging_dir refuses nonempty directory and preserves user files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out_parent/user_data")?
+        std.sys.write_text("/out_parent/user_data/keep.txt", "user data")?
+        std.sys.Fs.make_dir_all("/out_parent/stage_new")?
+        std.sys.write_text("/out_parent/stage_new/marker.txt", "new")?
+
+        let target = ValidatedOut {
+            abs_out: "/out_parent/user_data",
+            parent: "/out_parent",
+            leaf: "user_data",
+        }
+        match commit_staging_dir("/out_parent/stage_new", target) {
+            .Ok(_) => assert false,
+            .Err(msg) => assert msg.contains("fresh"),
+        }
+        assert std.sys.Fs.read_text("/out_parent/user_data/keep.txt")? == "user data"
+        assert !std.sys.Fs.exists("/out_parent/user_data/marker.txt")?
+        assert std.sys.Fs.exists("/out_parent/stage_new/marker.txt")?
+    }
+}

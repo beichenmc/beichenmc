@@ -1,0 +1,855 @@
+/// Combat tag tracking, config persistence, diffed HUD updates, command blocking,
+/// and logout punishment helpers for `xb_combattag`.
+///
+/// All runtime state lives inside `HotPluginContext` (`counters`, `flags`, `kv`,
+/// `lists`, `persisted_data`) so active combat tags and configuration survive live
+/// `/xreload` swaps. Every string stored into `ctx` is wrapped with `xb_api.own_str(...)`
+/// so unloading an old `.so` via `dlclose` never leaves dangling pointers.
+namespace xb_combattag
+
+pub const PLUGIN_VERSION: str = "0.1.0"
+pub const TICKS_PER_SECOND: u64 = 20u64
+pub const BOSSBAR_ID: str = "combattag"
+
+// Config bounds and defaults.
+pub const DEFAULT_DURATION_SECS: u64 = 15u64
+pub const MIN_DURATION_SECS: u64 = 1u64
+pub const MAX_DURATION_SECS: u64 = 3600u64
+pub const DEFAULT_LOGOUT_ACTION: str = "kill"
+pub const DEFAULT_LOGOUT_CMDS: str = "say {player} logged out during combat!"
+pub const DEFAULT_DISABLED_WORLDS: str = ""
+pub const DEFAULT_BLOCKED_CMDS: str = "spawn,home,sethome,tpa,tpahere,tpaccept,warp,back,rtp,mv,worlds,suicide"
+pub const DEFAULT_OP_BYPASS: str = "true"
+
+// Persisted config keys in `ctx.persisted_data`.
+pub const CFG_DURATION_SECS: str = "duration_secs"
+pub const CFG_LOGOUT_ACTION: str = "logout_action"
+pub const CFG_LOGOUT_CMDS: str = "logout_commands"
+pub const CFG_DISABLED_WORLDS: str = "disabled_worlds"
+pub const CFG_BLOCKED_CMDS: str = "blocked_commands"
+pub const CFG_OP_BYPASS: str = "op_bypass"
+
+// Runtime state keys in `HotPluginContext` (short <=23B keys stay inline in `str`).
+pub const KEY_VERSION: str = "ct:version"
+pub const KEY_RELOADS: str = "ct:reloads"
+pub const KEY_TAGGED_COUNT: str = "ct:tagged_count"
+pub const KEY_TAGGED_LIST: str = "ct:tagged"
+pub const KEY_LOGOUT_PENALTIES: str = "ct:logout_penalties"
+pub const KEY_CFG_DURATION: str = "ct:cfg_dur"
+pub const KEY_CFG_LOGOUT: str = "ct:cfg_logout"
+pub const KEY_CFG_LOGOUT_CMDS: str = "ct:cfg_logout_cmds"
+pub const KEY_CFG_WORLDS: str = "ct:cfg_worlds"
+pub const KEY_CFG_BLOCKED: str = "ct:cfg_blocked"
+pub const KEY_CFG_OP_BYPASS: str = "ct:cfg_op_bypass"
+
+/// Active combat tag entry for a single player.
+@derive(Show)
+pub struct TagEntry {
+    pub key: str,
+    pub player_id: u64,
+    pub name: str,
+    pub opponent: str,
+    pub expiry_tick: u64,
+    pub duration_ticks: u64,
+    pub last_secs: i64,
+}
+
+/// Stashed remaining combat tag saved across logout when `logout_action == "keep-tag"`.
+@derive(Show)
+pub struct KeptTag {
+    pub key: str,
+    pub name: str,
+    pub opponent: str,
+    pub remaining_ticks: u64,
+}
+
+/// ASCII-lowercases `s` while leaving non-ASCII UTF-8 bytes unchanged.
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Parses an unsigned decimal integer safely without propagating exceptions.
+pub fn parse_u64_safe(s: str) -> Option<u64> {
+    let opt: Option<u64> = try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    opt
+}
+
+/// Parses a signed decimal integer safely without propagating exceptions.
+pub fn parse_i64_safe(s: str) -> Option<i64> {
+    let opt: Option<i64> = try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    opt
+}
+
+/// Splits `raw` (with optional leading `/`) into `(first_word_raw, rest_trimmed)`.
+/// Preserves the original case of both returned strings.
+pub fn split_first_word_raw(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("/") {
+        let tail = xb_api.own_str(trimmed[1u64..trimmed.len()])
+        tail.trim()
+    } else {
+        trimmed
+    }
+    if body.is_empty() {
+        return ("", "")
+    }
+    let n = body.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ch = body.byte(i)
+        if ch == 32u8 || ch == 9u8 {
+            let head = xb_api.own_str(body[0u64..i])
+            let rest = xb_api.own_str(body[i..n])
+            return (head, rest.trim())
+        }
+        i += 1u64
+    }
+    (xb_api.own_str(body), "")
+}
+
+/// Splits `raw` into `(first_word_lower, rest_trimmed)`.
+pub fn split_first_word_lower(raw: str) -> (str, str) {
+    let (head, rest) = split_first_word_raw(raw)
+    (to_ascii_lower(head), rest)
+}
+
+/// Strips leading `/`, optional `namespace:` prefix, and ASCII-lowercases a command name.
+pub fn normalize_command_name(raw: str) -> str {
+    let trimmed = raw.trim()
+    let start: u64 = 0u64
+    let n = trimmed.len()
+    while start < n && trimmed.byte(start) == 47u8 {
+        start += 1u64
+    }
+    if start >= n {
+        return ""
+    }
+    let no_slash = xb_api.own_str(trimmed[start..n])
+    let (first_word, _rest) = split_first_word_raw(no_slash)
+    if first_word.is_empty() {
+        return ""
+    }
+    let lowered = to_ascii_lower(first_word)
+    let colon_opt: Option<u64> = try {
+        .Some(lowered.find(":")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let .Some(colon_idx) = colon_opt else {
+        return lowered
+    }
+    if colon_idx + 1u64 >= lowered.len() {
+        return ""
+    }
+    xb_api.own_str(lowered[(colon_idx + 1u64)..lowered.len()])
+}
+
+/// Normalizes a world identifier (trims, lowercases, strips optional `"minecraft:"`).
+pub fn normalize_world_name(raw: str) -> str {
+    let lowered = to_ascii_lower(raw.trim())
+    if lowered.starts_with("minecraft:") {
+        return xb_api.own_str(lowered[10u64..lowered.len()])
+    }
+    lowered
+}
+
+/// Normalizes the configured logout penalty mode string.
+pub fn normalize_logout_action(raw: str) -> str {
+    let m = to_ascii_lower(raw.trim())
+    if m == "kill" {
+        return xb_api.own_str("kill")
+    }
+    if m == "commands" || m == "command" {
+        return xb_api.own_str("commands")
+    }
+    if m == "keep-tag" || m == "keep_tag" || m == "keeptag" {
+        return xb_api.own_str("keep-tag")
+    }
+    if m == "none" {
+        return xb_api.own_str("none")
+    }
+    xb_api.own_str(DEFAULT_LOGOUT_ACTION)
+}
+
+/// Parses a boolean config value (`false`/`0`/`off`/`no` -> `false`, everything else -> `true`).
+pub fn parse_bool_config(raw: str, fallback: bool) -> bool {
+    let m = to_ascii_lower(raw.trim())
+    if m.is_empty() {
+        return fallback
+    }
+    if m == "false" || m == "0" || m == "off" || m == "no" {
+        return false
+    }
+    if m == "true" || m == "1" || m == "on" || m == "yes" {
+        return true
+    }
+    fallback
+}
+
+/// Clamps combat duration seconds to `[MIN_DURATION_SECS, MAX_DURATION_SECS]`.
+pub fn clamp_duration_secs(secs: u64) -> u64 {
+    if secs < MIN_DURATION_SECS {
+        MIN_DURATION_SECS
+    } else if secs > MAX_DURATION_SECS {
+        MAX_DURATION_SECS
+    } else {
+        secs
+    }
+}
+
+/// Computes ceiling remaining seconds from `expiry_tick` and `now_tick` at 20 TPS.
+pub fn remaining_secs_for(expiry_tick: u64, now_tick: u64) -> u64 {
+    if expiry_tick <= now_tick {
+        return 0u64
+    }
+    let rem_ticks = expiry_tick - now_tick
+    (rem_ticks + (TICKS_PER_SECOND - 1u64)) / TICKS_PER_SECOND
+}
+
+/// Computes clamped `[0.0, 1.0]` bossbar progress fraction.
+pub fn progress_for(expiry_tick: u64, now_tick: u64, duration_ticks: u64) -> f32 {
+    if duration_ticks == 0u64 || expiry_tick <= now_tick {
+        return 0.0f32
+    }
+    let rem = expiry_tick - now_tick
+    let ratio = rem.to_f64() / duration_ticks.to_f64()
+    if ratio <= 0.0 {
+        0.0f32
+    } else if ratio >= 1.0 {
+        1.0f32
+    } else {
+        ratio.to_f32()
+    }
+}
+
+/// Formats the actionbar countdown message.
+pub fn format_actionbar(secs: u64, opponent: str) -> str {
+    if opponent.is_empty() {
+        "IN COMBAT - ${secs}s remaining"
+    } else {
+        "IN COMBAT - ${secs}s remaining (vs $opponent)"
+    }
+}
+
+/// Formats the bossbar countdown title.
+pub fn format_bossbar_title(secs: u64) -> str {
+    "Combat Tag: ${secs}s"
+}
+
+/// Expands `{player}` and `{attacker}` tokens inside a configured logout command.
+pub fn expand_logout_command(template: str, player_name: str, attacker_name: str) -> str {
+    let with_player = template.replace("{player}", player_name)
+    with_player.replace("{attacker}", attacker_name)
+}
+
+// ---------------------------------------------------------------------------
+// State key helpers
+// ---------------------------------------------------------------------------
+
+priv fn key_tag_meta(player_key: str) -> str {
+    "ct:t:$player_key"
+}
+
+priv fn key_tag_name(player_key: str) -> str {
+    "ct:n:$player_key"
+}
+
+priv fn key_tag_opp(player_key: str) -> str {
+    "ct:o:$player_key"
+}
+
+priv fn key_kept_ticks(player_key: str) -> str {
+    "ct:k:$player_key"
+}
+
+priv fn key_kept_name(player_key: str) -> str {
+    "ct:kn:$player_key"
+}
+
+priv fn key_kept_opp(player_key: str) -> str {
+    "ct:ko:$player_key"
+}
+
+priv fn key_pid(player_key: str) -> str {
+    "ct:pid:$player_key"
+}
+
+// ---------------------------------------------------------------------------
+// Fast read-only accessors
+// ---------------------------------------------------------------------------
+
+/// Returns the active combat tag count from `ctx.counters`.
+/// Uses a short constant inline key so idle `HOT_EVENT_TICK` allocates zero bytes.
+pub fn tagged_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_TAGGED_COUNT) ?? 0i64
+}
+
+/// Returns total recorded combat logout penalties.
+pub fn logout_penalty_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_LOGOUT_PENALTIES) ?? 0i64
+}
+
+/// Returns total `/ct reload` count.
+pub fn reload_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_RELOADS) ?? 0i64
+}
+
+/// Returns configured combat tag duration in seconds.
+pub fn get_duration_secs(ctx: xb_api.HotPluginContext) -> u64 {
+    let raw = ctx.counters.lookup(KEY_CFG_DURATION) ?? DEFAULT_DURATION_SECS.cast_signed()
+    if raw <= 0i64 {
+        DEFAULT_DURATION_SECS
+    } else {
+        clamp_duration_secs(raw.cast_unsigned())
+    }
+}
+
+/// Returns configured logout penalty action (`"kill"`, `"commands"`, `"keep-tag"`, `"none"`).
+pub fn get_logout_action(ctx: xb_api.HotPluginContext) -> str {
+    match ctx.kv.lookup(KEY_CFG_LOGOUT) {
+        .Some(v) => {
+            if v.is_empty() {
+                xb_api.own_str(DEFAULT_LOGOUT_ACTION)
+            } else {
+                v
+            }
+        }
+        .None => xb_api.own_str(DEFAULT_LOGOUT_ACTION),
+    }
+}
+
+/// Returns whether op level 2+ bypasses auto-tagging and command blocking.
+pub fn is_op_bypass_enabled(ctx: xb_api.HotPluginContext) -> bool {
+    ctx.flags.lookup(KEY_CFG_OP_BYPASS) ?? true
+}
+
+/// Returns whether `world_name` is in the configured disabled-worlds list.
+pub fn is_world_disabled(ctx: xb_api.HotPluginContext, world_name: str) -> bool {
+    let target = normalize_world_name(world_name)
+    if target.is_empty() {
+        return false
+    }
+    match ctx.lists.get_view(KEY_CFG_WORLDS) {
+        .Some(items) => {
+            let owned = xb_api.own_str_vec(items.view_of())
+            owned.contains(target)
+        }
+        .None => false,
+    }
+}
+
+/// Returns whether `raw_cmd` is blocked while combat-tagged.
+/// `/combattag` and `/ct` are always permitted.
+pub fn is_command_blocked(ctx: xb_api.HotPluginContext, raw_cmd: str) -> bool {
+    let cmd = normalize_command_name(raw_cmd)
+    if cmd.is_empty() || cmd == "combattag" || cmd == "ct" {
+        return false
+    }
+    match ctx.lists.get_view(KEY_CFG_BLOCKED) {
+        .Some(items) => {
+            let owned = xb_api.own_str_vec(items.view_of())
+            owned.contains(cmd)
+        }
+        .None => {
+            let defaults = parse_blocked_commands(DEFAULT_BLOCKED_CMDS)
+            defaults.contains(cmd)
+        }
+    }
+}
+
+/// Returns configured logout console command templates.
+pub fn get_logout_commands(ctx: xb_api.HotPluginContext) -> Vec<str> {
+    match ctx.lists.get_view(KEY_CFG_LOGOUT_CMDS) {
+        .Some(items) => xb_api.own_str_vec(items.view_of()),
+        .None => parse_logout_commands(DEFAULT_LOGOUT_CMDS),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Config parsing and persistence
+// ---------------------------------------------------------------------------
+
+priv fn parse_disabled_worlds(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    let parts = raw.split(",")
+    for i in 0u64..parts.len() {
+        let w = normalize_world_name(parts[i])
+        if !w.is_empty() && !out.contains(w) {
+            out.push(xb_api.own_str(w))
+        }
+    }
+    out
+}
+
+priv fn parse_blocked_commands(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    let parts = raw.split(",")
+    for i in 0u64..parts.len() {
+        let c = normalize_command_name(parts[i])
+        if !c.is_empty() && c != "combattag" && c != "ct" && !out.contains(c) {
+            out.push(xb_api.own_str(c))
+        }
+    }
+    out
+}
+
+priv fn parse_logout_commands(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    let normalized = raw.replace("\r\n", "\n")
+    let with_sep = normalized.replace("\n", "||")
+    let parts = with_sep.split("||")
+    for i in 0u64..parts.len() {
+        let line = parts[i].trim()
+        if !line.is_empty() {
+            out.push(xb_api.own_str(line))
+        }
+    }
+    out
+}
+
+/// Persists default configuration keys on first `HOT_EVENT_LOAD` without overwriting
+/// values already supplied by the host's persisted store.
+pub fn ensure_default_config(mut ctx: xb_api.HotPluginContext) {
+    if ctx.get_persisted_data(CFG_DURATION_SECS).is_none() {
+        ctx.emit_save_plugin_data(CFG_DURATION_SECS, "$DEFAULT_DURATION_SECS")
+    }
+    if ctx.get_persisted_data(CFG_LOGOUT_ACTION).is_none() {
+        ctx.emit_save_plugin_data(CFG_LOGOUT_ACTION, DEFAULT_LOGOUT_ACTION)
+    }
+    if ctx.get_persisted_data(CFG_LOGOUT_CMDS).is_none() {
+        ctx.emit_save_plugin_data(CFG_LOGOUT_CMDS, DEFAULT_LOGOUT_CMDS)
+    }
+    if ctx.get_persisted_data(CFG_DISABLED_WORLDS).is_none() {
+        ctx.emit_save_plugin_data(CFG_DISABLED_WORLDS, DEFAULT_DISABLED_WORLDS)
+    }
+    if ctx.get_persisted_data(CFG_BLOCKED_CMDS).is_none() {
+        ctx.emit_save_plugin_data(CFG_BLOCKED_CMDS, DEFAULT_BLOCKED_CMDS)
+    }
+    if ctx.get_persisted_data(CFG_OP_BYPASS).is_none() {
+        ctx.emit_save_plugin_data(CFG_OP_BYPASS, DEFAULT_OP_BYPASS)
+    }
+}
+
+/// Reloads configuration from `ctx.persisted_data` into fast runtime maps.
+/// Never clears or modifies live combat tags.
+pub fn reload_config(mut ctx: xb_api.HotPluginContext) {
+    ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+
+    let dur_secs = match ctx.get_persisted_data(CFG_DURATION_SECS) {
+        .Some(raw) => {
+            match parse_u64_safe(raw.trim()) {
+                .Some(n) => clamp_duration_secs(n),
+                .None => DEFAULT_DURATION_SECS,
+            }
+        }
+        .None => DEFAULT_DURATION_SECS,
+    }
+    ctx.counters.insert(xb_api.own_str(KEY_CFG_DURATION), dur_secs.cast_signed())
+
+    let logout_action = match ctx.get_persisted_data(CFG_LOGOUT_ACTION) {
+        .Some(raw) => normalize_logout_action(raw),
+        .None => xb_api.own_str(DEFAULT_LOGOUT_ACTION),
+    }
+    ctx.kv.insert(xb_api.own_str(KEY_CFG_LOGOUT), xb_api.own_str(logout_action))
+
+    let logout_cmds_raw = match ctx.get_persisted_data(CFG_LOGOUT_CMDS) {
+        .Some(raw) => raw,
+        .None => xb_api.own_str(DEFAULT_LOGOUT_CMDS),
+    }
+    let logout_cmds = parse_logout_commands(logout_cmds_raw)
+    ctx.lists.insert(xb_api.own_str(KEY_CFG_LOGOUT_CMDS), move logout_cmds)
+
+    let worlds_raw = match ctx.get_persisted_data(CFG_DISABLED_WORLDS) {
+        .Some(raw) => raw,
+        .None => xb_api.own_str(DEFAULT_DISABLED_WORLDS),
+    }
+    let worlds = parse_disabled_worlds(worlds_raw)
+    ctx.lists.insert(xb_api.own_str(KEY_CFG_WORLDS), move worlds)
+
+    let blocked_raw = match ctx.get_persisted_data(CFG_BLOCKED_CMDS) {
+        .Some(raw) => raw,
+        .None => xb_api.own_str(DEFAULT_BLOCKED_CMDS),
+    }
+    let blocked = parse_blocked_commands(blocked_raw)
+    ctx.lists.insert(xb_api.own_str(KEY_CFG_BLOCKED), move blocked)
+
+    let op_bypass = match ctx.get_persisted_data(CFG_OP_BYPASS) {
+        .Some(raw) => parse_bool_config(raw, true),
+        .None => true,
+    }
+    ctx.flags.insert(xb_api.own_str(KEY_CFG_OP_BYPASS), op_bypass)
+
+    if !ctx.counters.contains(KEY_TAGGED_COUNT) {
+        ctx.counters.insert(xb_api.own_str(KEY_TAGGED_COUNT), 0i64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Player ID cache
+// ---------------------------------------------------------------------------
+
+/// Records an observed online player's `actor_id` under their lowercased name key.
+pub fn record_player_id(mut ctx: xb_api.HotPluginContext, name: str, player_id: u64) {
+    let trimmed = name.trim()
+    if trimmed.is_empty() || player_id == 0u64 {
+        return
+    }
+    let key = to_ascii_lower(trimmed)
+    ctx.counters.insert(xb_api.own_str(key_pid(key)), player_id.cast_signed())
+}
+
+/// Removes a quitting player's cached `actor_id`.
+pub fn remove_player_id(mut ctx: xb_api.HotPluginContext, name: str) {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let key = to_ascii_lower(trimmed)
+    let _ = ctx.counters.remove(key_pid(key))
+}
+
+/// Looks up a cached `player_id` for `name`, returning `0u64` if unknown.
+pub fn lookup_player_id(ctx: xb_api.HotPluginContext, name: str) -> u64 {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return 0u64
+    }
+    let key = to_ascii_lower(trimmed)
+    let raw = ctx.counters.lookup(key_pid(key)) ?? 0i64
+    if raw <= 0i64 {
+        0u64
+    } else {
+        raw.cast_unsigned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tag storage & lifecycle
+// ---------------------------------------------------------------------------
+
+priv fn encode_tag_meta(player_id: u64, expiry_tick: u64, duration_ticks: u64, last_secs: i64) -> str {
+    "$player_id|$expiry_tick|$duration_ticks|$last_secs"
+}
+
+priv fn save_tag_entry(mut ctx: xb_api.HotPluginContext, entry: TagEntry) {
+    let meta = encode_tag_meta(entry.player_id, entry.expiry_tick, entry.duration_ticks, entry.last_secs)
+    ctx.kv.insert(xb_api.own_str(key_tag_meta(entry.key)), xb_api.own_str(meta))
+    ctx.kv.insert(xb_api.own_str(key_tag_name(entry.key)), xb_api.own_str(entry.name))
+    ctx.kv.insert(xb_api.own_str(key_tag_opp(entry.key)), xb_api.own_str(entry.opponent))
+}
+
+priv fn delete_tag_fields(mut ctx: xb_api.HotPluginContext, player_key: str) {
+    let _ = ctx.kv.remove(key_tag_meta(player_key))
+    let _ = ctx.kv.remove(key_tag_name(player_key))
+    let _ = ctx.kv.remove(key_tag_opp(player_key))
+}
+
+/// Loads the stored `TagEntry` for `player_name` (case-insensitive), if present.
+pub fn get_tag_by_name(ctx: xb_api.HotPluginContext, player_name: str) -> Option<TagEntry> {
+    let trimmed = player_name.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    get_tag_by_key(ctx, to_ascii_lower(trimmed))
+}
+
+/// Loads the stored `TagEntry` for an already-lowercased `player_key`.
+pub fn get_tag_by_key(ctx: xb_api.HotPluginContext, player_key: str) -> Option<TagEntry> {
+    let raw = ctx.kv.lookup(key_tag_meta(player_key)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    let parts = raw.split("|")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let .Some(pid) = parse_u64_safe(parts[0]) else { return .None }
+    let .Some(expiry_tick) = parse_u64_safe(parts[1]) else { return .None }
+    let .Some(duration_ticks) = parse_u64_safe(parts[2]) else { return .None }
+    let .Some(last_secs) = parse_i64_safe(parts[3]) else { return .None }
+    let name = ctx.kv.lookup(key_tag_name(player_key)) ?? xb_api.own_str(player_key)
+    let opp = ctx.kv.lookup(key_tag_opp(player_key)) ?? ""
+    .Some(TagEntry {
+        key: xb_api.own_str(player_key),
+        player_id: pid,
+        name: xb_api.own_str(name),
+        opponent: xb_api.own_str(opp),
+        expiry_tick,
+        duration_ticks,
+        last_secs,
+    })
+}
+
+/// Returns `true` when `player_name` has an active (non-expired) combat tag at `now_tick`.
+pub fn is_tagged_active(ctx: xb_api.HotPluginContext, player_name: str, now_tick: u64) -> bool {
+    match get_tag_by_name(ctx, player_name) {
+        .Some(entry) => entry.expiry_tick > now_tick,
+        .None => false,
+    }
+}
+
+priv fn add_to_tagged_list(mut ctx: xb_api.HotPluginContext, player_key: str) {
+    let list: Vec<str> = match ctx.lists.remove(KEY_TAGGED_LIST) {
+        .Some(existing) => existing,
+        .None => Vec.with_capacity(8u64),
+    }
+    if !list.contains(player_key) {
+        list.push(xb_api.own_str(player_key))
+    }
+    let count = list.len().cast_signed()
+    ctx.lists.insert(xb_api.own_str(KEY_TAGGED_LIST), move list)
+    ctx.counters.insert(xb_api.own_str(KEY_TAGGED_COUNT), count)
+}
+
+priv fn remove_from_tagged_list(mut ctx: xb_api.HotPluginContext, player_key: str) -> bool {
+    let .Some(existing) = ctx.lists.remove(KEY_TAGGED_LIST) else {
+        ctx.counters.insert(xb_api.own_str(KEY_TAGGED_COUNT), 0i64)
+        return false
+    }
+    let kept: Vec<str> = Vec.with_capacity(existing.len())
+    let removed = false
+    for i in 0u64..existing.len() {
+        if existing[i] == player_key {
+            removed = true
+        } else {
+            kept.push(xb_api.own_str(existing[i]))
+        }
+    }
+    let count = kept.len().cast_signed()
+    if !kept.is_empty() {
+        ctx.lists.insert(xb_api.own_str(KEY_TAGGED_LIST), move kept)
+    }
+    ctx.counters.insert(xb_api.own_str(KEY_TAGGED_COUNT), count)
+    removed
+}
+
+/// Emits immediate actionbar + bossbar countdown HUD for `entry`.
+pub fn emit_tag_hud(mut ctx: xb_api.HotPluginContext, entry: TagEntry, now_tick: u64) {
+    let rem_secs = remaining_secs_for(entry.expiry_tick, now_tick)
+    let progress = progress_for(entry.expiry_tick, now_tick, entry.duration_ticks)
+    ctx.emit_send_action_bar(entry.player_id, format_actionbar(rem_secs, entry.opponent))
+    ctx.emit_set_boss_bar(
+        entry.player_id,
+        BOSSBAR_ID,
+        format_bossbar_title(rem_secs),
+        progress,
+        xb_api.BOSSBAR_COLOR_RED,
+        xb_api.BOSSBAR_STYLE_PROGRESS,
+    )
+}
+
+/// Tags or refreshes `player_name` for `duration_ticks` starting at `ctx.tick`.
+/// Immediately emits `SendActionBar` and `SetBossBar`. Returns `true` if newly tagged.
+pub fn apply_tag(
+    mut ctx: xb_api.HotPluginContext,
+    player_id: u64,
+    player_name: str,
+    opponent_name: str,
+    duration_ticks: u64,
+    notify_new: bool,
+) -> bool {
+    let trimmed = player_name.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let key = to_ascii_lower(trimmed)
+    let opp_trimmed = opponent_name.trim()
+    let was_active = false
+    let prev_pid: u64 = 0u64
+    let prev_opp = ""
+    if get_tag_by_key(ctx, key) is .Some(prev) {
+        was_active = prev.expiry_tick > ctx.tick
+        prev_pid = prev.player_id
+        prev_opp = xb_api.own_str(prev.opponent)
+    }
+    let resolved_pid = if player_id != 0u64 {
+        player_id
+    } else if prev_pid != 0u64 {
+        prev_pid
+    } else {
+        lookup_player_id(ctx, trimmed)
+    }
+    let resolved_opp = if !opp_trimmed.is_empty() {
+        xb_api.own_str(opp_trimmed)
+    } else {
+        prev_opp
+    }
+    let dur = if duration_ticks == 0u64 { TICKS_PER_SECOND } else { duration_ticks }
+    let expiry = ctx.tick + dur
+    let rem_secs = remaining_secs_for(expiry, ctx.tick)
+    let entry = TagEntry {
+        key: xb_api.own_str(key),
+        player_id: resolved_pid,
+        name: xb_api.own_str(trimmed),
+        opponent: resolved_opp,
+        expiry_tick: expiry,
+        duration_ticks: dur,
+        last_secs: rem_secs.cast_signed(),
+    }
+    if resolved_pid != 0u64 {
+        record_player_id(mut ctx, trimmed, resolved_pid)
+    }
+    save_tag_entry(mut ctx, entry)
+    add_to_tagged_list(mut ctx, key)
+    emit_tag_hud(mut ctx, entry, ctx.tick)
+    if !was_active && notify_new && resolved_pid != 0u64 {
+        ctx.emit_message(resolved_pid, "[Combat] You are now in combat for ${rem_secs}s. Do not log out!")
+    }
+    !was_active
+}
+
+/// Removes an active combat tag for `player_name` and emits `RemoveBossBar` when requested.
+/// Returns the removed `TagEntry` if one existed.
+pub fn untag_player(
+    mut ctx: xb_api.HotPluginContext,
+    player_name: str,
+    emit_remove_bar: bool,
+) -> Option<TagEntry> {
+    let trimmed = player_name.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let key = to_ascii_lower(trimmed)
+    untag_by_key(mut ctx, key, emit_remove_bar)
+}
+
+/// Removes an active combat tag for an already-lowercased `player_key`.
+pub fn untag_by_key(
+    mut ctx: xb_api.HotPluginContext,
+    player_key: str,
+    emit_remove_bar: bool,
+) -> Option<TagEntry> {
+    let prev_opt = get_tag_by_key(ctx, player_key)
+    let removed_from_list = remove_from_tagged_list(mut ctx, player_key)
+    delete_tag_fields(mut ctx, player_key)
+    match prev_opt {
+        .Some(prev) => {
+            if emit_remove_bar {
+                ctx.emit_remove_boss_bar(prev.player_id, BOSSBAR_ID)
+            }
+            .Some(prev)
+        }
+        .None => {
+            if removed_from_list && emit_remove_bar {
+                ctx.emit_remove_boss_bar(0u64, BOSSBAR_ID)
+            }
+            .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stashed `keep-tag` storage across logout / rejoin
+// ---------------------------------------------------------------------------
+
+/// Saves a player's remaining combat tag ticks for restoration on rejoin.
+pub fn stash_kept_tag(mut ctx: xb_api.HotPluginContext, entry: TagEntry, remaining_ticks: u64) {
+    if remaining_ticks == 0u64 {
+        return
+    }
+    ctx.kv.insert(xb_api.own_str(key_kept_ticks(entry.key)), xb_api.own_str("$remaining_ticks"))
+    ctx.kv.insert(xb_api.own_str(key_kept_name(entry.key)), xb_api.own_str(entry.name))
+    ctx.kv.insert(xb_api.own_str(key_kept_opp(entry.key)), xb_api.own_str(entry.opponent))
+}
+
+/// Pops a stashed `keep-tag` entry for `player_name`, if one exists.
+pub fn take_kept_tag(mut ctx: xb_api.HotPluginContext, player_name: str) -> Option<KeptTag> {
+    let trimmed = player_name.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let key = to_ascii_lower(trimmed)
+    let raw_ticks = ctx.kv.remove(key_kept_ticks(key)) ?? ""
+    let saved_name = ctx.kv.remove(key_kept_name(key)) ?? xb_api.own_str(trimmed)
+    let saved_opp = ctx.kv.remove(key_kept_opp(key)) ?? ""
+    if raw_ticks.is_empty() {
+        return .None
+    }
+    let .Some(rem_ticks) = parse_u64_safe(raw_ticks) else { return .None }
+    if rem_ticks == 0u64 {
+        return .None
+    }
+    .Some(KeptTag {
+        key: xb_api.own_str(key),
+        name: xb_api.own_str(saved_name),
+        opponent: xb_api.own_str(saved_opp),
+        remaining_ticks: rem_ticks,
+    })
+}
+
+/// Clears any stashed `keep-tag` entry for `player_name`.
+pub fn clear_kept_tag(mut ctx: xb_api.HotPluginContext, player_name: str) {
+    let _ = take_kept_tag(mut ctx, player_name)
+}
+
+// ---------------------------------------------------------------------------
+// 1 Hz diffed countdown HUD tick processor
+// ---------------------------------------------------------------------------
+
+/// Advances active combat tags once per second (every 20 ticks).
+/// Emits `SendActionBar` + `SetBossBar` strictly when remaining seconds change.
+/// Expires finished tags and emits `RemoveBossBar` + `"You are no longer in combat."`.
+pub fn process_countdown_tick(mut ctx: xb_api.HotPluginContext) {
+    let keys: Vec<str> = match ctx.lists.get_view(KEY_TAGGED_LIST) {
+        .Some(items) => xb_api.own_str_vec(items.view_of()),
+        .None => {
+            ctx.counters.insert(xb_api.own_str(KEY_TAGGED_COUNT), 0i64)
+            return
+        }
+    }
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        let .Some(entry) = get_tag_by_key(ctx, key) else {
+            let _ = remove_from_tagged_list(mut ctx, key)
+            delete_tag_fields(mut ctx, key)
+            continue
+        }
+        if ctx.tick >= entry.expiry_tick {
+            let target_id = entry.player_id
+            let _ = untag_by_key(mut ctx, key, true)
+            ctx.emit_message(target_id, "You are no longer in combat.")
+            continue
+        }
+        let rem_secs = remaining_secs_for(entry.expiry_tick, ctx.tick)
+        if rem_secs.cast_signed() != entry.last_secs {
+            let updated = TagEntry {
+                key: xb_api.own_str(entry.key),
+                player_id: entry.player_id,
+                name: xb_api.own_str(entry.name),
+                opponent: xb_api.own_str(entry.opponent),
+                expiry_tick: entry.expiry_tick,
+                duration_ticks: entry.duration_ticks,
+                last_secs: rem_secs.cast_signed(),
+            }
+            save_tag_entry(mut ctx, updated)
+            emit_tag_hud(mut ctx, updated, ctx.tick)
+        }
+    }
+}

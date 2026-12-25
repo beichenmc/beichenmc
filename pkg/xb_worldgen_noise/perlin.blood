@@ -1,0 +1,1223 @@
+/// Vanilla MC 26.4 `PerlinNoise`, `NormalNoise` (double-octave), and `BlendedNoise`
+/// (`old_blended_noise`). Pure package (`caps: []`); sampling performs zero heap allocations.
+namespace xb_worldgen_noise
+
+pub const NORMAL_INPUT_FACTOR: f64 = 1.0181268882175227
+pub const NORMAL_TARGET_DEVIATION: f64 = 0.3333333333333333
+pub const BLENDED_BASE_SCALE: f64 = 684.412
+const WRAP_PERIOD: f64 = 33554432.0
+const WRAP_INV_PERIOD: f64 = 2.98023223876953125e-8
+
+/// Exact vanilla `PerlinNoise.wrap(double)` coordinate folding modulo `2^25`.
+/// Scaling by the exact reciprocal `2^-25` is bit-identical to division and avoids fdiv.
+@inline(always)
+pub fn wrap_noise_coord(v: f64) -> f64 {
+    if v >= -16777216.0 && v < 16777216.0 {
+        return v
+    }
+    v - floor_to_f64_exact(v * WRAP_INV_PERIOD + 0.5) * WRAP_PERIOD
+}
+
+priv fn pow2_i32(exp: i32) -> f64 {
+    let v = 1.0
+    if exp >= 0 {
+        for _ in 0..exp {
+            v = v * 2.0
+        }
+    } else {
+        let pos = -exp
+        for _ in 0..pos {
+            v = v * 0.5
+        }
+    }
+    v
+}
+
+priv fn compute_max_value(amplitudes: [f64], lowest_freq_value_factor: f64, scale_by: f64) -> f64 {
+    let total = 0.0
+    let vf = lowest_freq_value_factor
+    for i in 0..amplitudes.len() {
+        total += amplitudes[i].abs() * scale_by * vf
+        vf = vf * 0.5
+    }
+    total
+}
+
+/// Vanilla multi-octave `PerlinNoise` stored with flat non-Option octave indexing for zero-alloc eval.
+pub struct PerlinNoise {
+    pub noises: Vec<ImprovedNoise>,
+    pub noise_idx: Vec<i32>,
+    pub amplitudes: Vec<f64>,
+    pub first_octave: i32,
+    pub lowest_freq_input_factor: f64,
+    pub lowest_freq_value_factor: f64,
+    pub max_value: f64,
+}
+
+/// Modern Xoroshiro/positional octave seeding (`factory.from_hash_of("octave_<n>")`).
+pub fn PerlinNoise.create(
+    mut rng: xb_rng.RandomSource,
+    first_octave: i32,
+    move amplitudes: Vec<f64>,
+) -> PerlinNoise {
+    let count = amplitudes.len()
+    let noises = Vec.with_capacity<ImprovedNoise>(count)
+    let noise_idx = Vec.with_capacity<i32>(count)
+    let factory = rng.fork_positional()
+    for i in 0..count {
+        let amp = amplitudes[i]
+        if amp != 0.0 {
+            let octave = first_octave + i.to_i32()
+            let key = "octave_$octave"
+            let child = factory.from_hash_of(key)
+            let idx = noises.len().to_i32()
+            noises.push(ImprovedNoise.from_random(mut child))
+            noise_idx.push(idx)
+        } else {
+            noise_idx.push(-1)
+        }
+    }
+    let lf_in = pow2_i32(first_octave)
+    let lf_val = if count == 0 {
+        0.0
+    } else {
+        pow2_i32(count.to_i32() - 1) / (pow2_i32(count.to_i32()) - 1.0)
+    }
+    let max_val = compute_max_value(amplitudes.view_of(), lf_val, 2.0)
+    PerlinNoise {
+        noises,
+        noise_idx,
+        amplitudes,
+        first_octave,
+        lowest_freq_input_factor: lf_in,
+        lowest_freq_value_factor: lf_val,
+        max_value: max_val,
+    }
+}
+
+/// Legacy `PerlinNoise` seeding matching vanilla `createLegacyForLegacyNetherBiome` / `BlendedNoise`.
+pub fn PerlinNoise.create_legacy(
+    mut rng: xb_rng.RandomSource,
+    first_octave: i32,
+    move amplitudes: Vec<f64>,
+) -> PerlinNoise {
+    let count = amplitudes.len()
+    let noises = Vec.with_capacity<ImprovedNoise>(count)
+    let noise_idx = Vec.with_capacity<i32>(count)
+    for _ in 0..count {
+        noise_idx.push(-1)
+    }
+    if count > 0 {
+        let high_idx = count - 1
+        let start_amp = amplitudes[high_idx]
+        if start_amp != 0.0 {
+            let idx = noises.len().to_i32()
+            noises.push(ImprovedNoise.from_random(mut rng))
+            noise_idx[high_idx] = idx
+        } else {
+            for _ in 0..262 {
+                let _ = rng.next_double()
+            }
+        }
+        // Seed remaining octaves from high down to low
+        let k = high_idx
+        while k > 0 {
+            k -= 1
+            if amplitudes[k] != 0.0 {
+                let idx = noises.len().to_i32()
+                noises.push(ImprovedNoise.from_random(mut rng))
+                noise_idx[k] = idx
+            } else {
+                for _ in 0..262 {
+                    let _ = rng.next_double()
+                }
+            }
+        }
+    }
+    let lf_in = pow2_i32(first_octave)
+    let lf_val = if count == 0 {
+        0.0
+    } else {
+        pow2_i32(count.to_i32() - 1) / (pow2_i32(count.to_i32()) - 1.0)
+    }
+    let max_val = compute_max_value(amplitudes.view_of(), lf_val, 2.0)
+    PerlinNoise {
+        noises,
+        noise_idx,
+        amplitudes,
+        first_octave,
+        lowest_freq_input_factor: lf_in,
+        lowest_freq_value_factor: lf_val,
+        max_value: max_val,
+    }
+}
+
+/// Builds a `PerlinNoise` with unit amplitudes over an inclusive `[first_octave, last_octave]` span.
+pub fn PerlinNoise.create_legacy_span(
+    mut rng: xb_rng.RandomSource,
+    first_octave: i32,
+    last_octave: i32,
+) -> PerlinNoise {
+    let count = (last_octave - first_octave + 1).to_u64()
+    let amps = Vec.with_capacity<f64>(count)
+    for _ in 0..count {
+        amps.push(1.0)
+    }
+    PerlinNoise.create_legacy(mut rng, first_octave, move amps)
+}
+
+/// Evaluates a single octave from the highest frequency downward (`0` = highest octave).
+/// Returns `0.0` if that octave is inactive or out of range. Zero heap allocations.
+pub fn PerlinNoise.sample_octave(
+    n: PerlinNoise,
+    from_top_idx: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    y_scale: f64,
+    y_max: f64,
+) -> f64 {
+    let count = n.noise_idx.len()
+    if from_top_idx >= count {
+        return 0.0
+    }
+    let slot = count - 1 - from_top_idx
+    let idx = n.noise_idx[slot]
+    if idx < 0 {
+        return 0.0
+    }
+    n.noises[idx.to_u64()].sample_with_y_scale(x, y, z, y_scale, y_max)
+}
+
+/// Evaluates vanilla `PerlinNoise.getValue(x, y, z, y_scale, y_max, use_origin)`.
+/// Zero heap allocations.
+pub fn PerlinNoise.sample_with_y_scale(
+    n: PerlinNoise,
+    x: f64,
+    y: f64,
+    z: f64,
+    y_scale: f64,
+    y_max: f64,
+    use_origin: bool,
+) -> f64 {
+    let total = 0.0
+    let in_factor = n.lowest_freq_input_factor
+    let val_factor = n.lowest_freq_value_factor
+    for i in 0..n.noise_idx.len() {
+        let idx = n.noise_idx[i]
+        if idx >= 0 {
+            let noise = n.noises[idx.to_u64()]
+            let wx = wrap_noise_coord(x * in_factor)
+            let wy = if use_origin { -noise.yo } else { wrap_noise_coord(y * in_factor) }
+            let wz = wrap_noise_coord(z * in_factor)
+            let s = noise.sample_with_y_scale(wx, wy, wz, y_scale * in_factor, y_max * in_factor)
+            total += n.amplitudes[i] * s * val_factor
+        }
+        in_factor = in_factor * 2.0
+        val_factor = val_factor * 0.5
+    }
+    total
+}
+
+/// Evaluates vanilla `PerlinNoise.getValue(x, y, z)`. Zero heap allocations.
+pub fn PerlinNoise.sample(n: PerlinNoise, x: f64, y: f64, z: f64) -> f64 {
+    let total = 0.0
+    let in_factor = n.lowest_freq_input_factor
+    let val_factor = n.lowest_freq_value_factor
+    let count = n.noise_idx.len()
+    for i in 0..count {
+        let idx = n.noise_idx[i]
+        if idx >= 0 {
+            let noise = n.noises[idx.to_u64()]
+            let wx = wrap_noise_coord(x * in_factor)
+            let wy = wrap_noise_coord(y * in_factor)
+            let wz = wrap_noise_coord(z * in_factor)
+            let s = noise.sample(wx, wy, wz)
+            total += n.amplitudes[i] * s * val_factor
+        }
+        in_factor = in_factor * 2.0
+        val_factor = val_factor * 0.5
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// NormalNoise (double-octave scaled Perlin noise)
+// ---------------------------------------------------------------------------
+
+priv fn compute_normal_value_factor(amplitudes: [f64]) -> f64 {
+    let found = false
+    let min_i: u64 = 0
+    let max_i: u64 = 0
+    for i in 0..amplitudes.len() {
+        if amplitudes[i] != 0.0 {
+            if !found {
+                min_i = i
+                max_i = i
+                found = true
+            } else {
+                max_i = i
+            }
+        }
+    }
+    if !found {
+        return 0.0
+    }
+    let span = (max_i - min_i + 1).to_f64()
+    let expected_deviation = 0.1 * (1.0 + 1.0 / span)
+    (1.0 / 6.0) / expected_deviation
+}
+
+/// Vanilla MC 26.4 `NormalNoise`: sum of two `PerlinNoise` instances, second scaled by
+/// `1.0181268882175227`, multiplied by `0.16666666666666666 / (0.1 * (1 + 1/n))`.
+pub struct NormalNoise {
+    pub first: PerlinNoise,
+    pub second: PerlinNoise,
+    pub value_factor: f64,
+    pub max_value: f64,
+}
+
+pub fn NormalNoise.create(
+    mut rng: xb_rng.RandomSource,
+    first_octave: i32,
+    move amplitudes: Vec<f64>,
+) -> NormalNoise {
+    let value_factor = compute_normal_value_factor(amplitudes.view_of())
+    let amps2 = amplitudes.slice(0, amplitudes.len())
+    let first = PerlinNoise.create(mut rng, first_octave, move amplitudes)
+    let second = PerlinNoise.create(mut rng, first_octave, move amps2)
+    let max_value = (first.max_value + second.max_value) * value_factor
+    NormalNoise { first, second, value_factor, max_value }
+}
+
+pub fn NormalNoise.create_legacy(
+    mut rng: xb_rng.RandomSource,
+    first_octave: i32,
+    move amplitudes: Vec<f64>,
+) -> NormalNoise {
+    let value_factor = compute_normal_value_factor(amplitudes.view_of())
+    let amps2 = amplitudes.slice(0, amplitudes.len())
+    let first = PerlinNoise.create_legacy(mut rng, first_octave, move amplitudes)
+    let second = PerlinNoise.create_legacy(mut rng, first_octave, move amps2)
+    let max_value = (first.max_value + second.max_value) * value_factor
+    NormalNoise { first, second, value_factor, max_value }
+}
+
+/// Constructs a `NormalNoise` with an explicit MC 26.4 `base_amplitude` scale factor.
+pub fn NormalNoise.create_with_factor(
+    mut rng: xb_rng.RandomSource,
+    first_octave: i32,
+    move amplitudes: Vec<f64>,
+    value_factor: f64,
+) -> NormalNoise {
+    let amps2 = amplitudes.slice(0, amplitudes.len())
+    let first = PerlinNoise.create(mut rng, first_octave, move amplitudes)
+    let second = PerlinNoise.create(mut rng, first_octave, move amps2)
+    let max_value = (first.max_value + second.max_value) * value_factor
+    NormalNoise { first, second, value_factor, max_value }
+}
+
+/// Evaluates vanilla `NormalNoise.getValue(x, y, z)`. Zero heap allocations.
+pub fn NormalNoise.sample(n: NormalNoise, x: f64, y: f64, z: f64) -> f64 {
+    let sx = x * NORMAL_INPUT_FACTOR
+    let sy = y * NORMAL_INPUT_FACTOR
+    let sz = z * NORMAL_INPUT_FACTOR
+    (n.first.sample(x, y, z) + n.second.sample(sx, sy, sz)) * n.value_factor
+}
+
+priv fn perlin_single_box_bounds(
+    n: PerlinNoise,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    z0: f64,
+    z1: f64,
+) -> Option<(f64, f64)> {
+    if n.noise_idx.len() != 1 {
+        return .None
+    }
+    let idx = n.noise_idx[0]
+    if idx < 0 {
+        return .Some((0.0, 0.0))
+    }
+    let inf = n.lowest_freq_input_factor
+    let ax0 = x0 * inf
+    let ax1 = x1 * inf
+    let ay0 = y0 * inf
+    let ay1 = y1 * inf
+    let az0 = z0 * inf
+    let az1 = z1 * inf
+    if floor_to_f64_exact(ax0 * WRAP_INV_PERIOD + 0.5) != floor_to_f64_exact(ax1 * WRAP_INV_PERIOD + 0.5)
+        || floor_to_f64_exact(ay0 * WRAP_INV_PERIOD + 0.5) != floor_to_f64_exact(ay1 * WRAP_INV_PERIOD + 0.5)
+        || floor_to_f64_exact(az0 * WRAP_INV_PERIOD + 0.5) != floor_to_f64_exact(az1 * WRAP_INV_PERIOD + 0.5) {
+        return .None
+    }
+    let wx0 = wrap_noise_coord(ax0)
+    let wx1 = wrap_noise_coord(ax1)
+    let wy0 = wrap_noise_coord(ay0)
+    let wy1 = wrap_noise_coord(ay1)
+    let wz0 = wrap_noise_coord(az0)
+    let wz1 = wrap_noise_coord(az1)
+    let .Some((lo, hi)) = n.noises[idx.to_u64()].sample_box_bounds(wx0, wx1, wy0, wy1, wz0, wz1) else {
+        return .None
+    }
+    let scale = n.amplitudes[0] * n.lowest_freq_value_factor
+    if scale >= 0.0 {
+        .Some((lo * scale, hi * scale))
+    } else {
+        .Some((hi * scale, lo * scale))
+    }
+}
+
+/// Computes a mathematically sound `[lo, hi]` bound for a single-octave `NormalNoise` over
+/// `[x0, x1] x [y0, y1] x [z0, z1]`, or `None` if multi-octave or crossing a lattice boundary.
+pub fn NormalNoise.single_octave_box_bounds(
+    n: NormalNoise,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    z0: f64,
+    z1: f64,
+) -> Option<(f64, f64)> {
+    let .Some((f_lo, f_hi)) = perlin_single_box_bounds(n.first, x0, x1, y0, y1, z0, z1) else {
+        return .None
+    }
+    let .Some((s_lo, s_hi)) = perlin_single_box_bounds(
+        n.second,
+        x0 * NORMAL_INPUT_FACTOR,
+        x1 * NORMAL_INPUT_FACTOR,
+        y0 * NORMAL_INPUT_FACTOR,
+        y1 * NORMAL_INPUT_FACTOR,
+        z0 * NORMAL_INPUT_FACTOR,
+        z1 * NORMAL_INPUT_FACTOR,
+    ) else {
+        return .None
+    }
+    let vf = n.value_factor
+    let lo = (f_lo + s_lo) * vf
+    let hi = (f_hi + s_hi) * vf
+    if vf >= 0.0 {
+        .Some((lo - 1e-9, hi + 1e-9))
+    } else {
+        .Some((hi - 1e-9, lo + 1e-9))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BlendedNoise (vanilla `old_blended_noise` 3D terrain interpolator)
+// ---------------------------------------------------------------------------
+
+/// Vanilla `BlendedNoise` interpolating between 16-octave min/max limit noises via an 8-octave main noise.
+pub struct BlendedNoise {
+    pub min_limit_noise: PerlinNoise,
+    pub max_limit_noise: PerlinNoise,
+    pub main_noise: PerlinNoise,
+    pub xz_scale: f64,
+    pub y_scale: f64,
+    pub xz_factor: f64,
+    pub y_factor: f64,
+    pub smear_scale_multiplier: f64,
+    pub xz_multiplier: f64,
+    pub y_multiplier: f64,
+}
+
+pub fn BlendedNoise.create(
+    mut rng: xb_rng.RandomSource,
+    xz_scale: f64,
+    y_scale: f64,
+    xz_factor: f64,
+    y_factor: f64,
+    smear_scale_multiplier: f64,
+) -> BlendedNoise {
+    let min_limit_noise = PerlinNoise.create_legacy_span(mut rng, -15, 0)
+    let max_limit_noise = PerlinNoise.create_legacy_span(mut rng, -15, 0)
+    let main_noise = PerlinNoise.create_legacy_span(mut rng, -7, 0)
+    BlendedNoise {
+        min_limit_noise,
+        max_limit_noise,
+        main_noise,
+        xz_scale,
+        y_scale,
+        xz_factor,
+        y_factor,
+        smear_scale_multiplier,
+        xz_multiplier: BLENDED_BASE_SCALE * xz_scale,
+        y_multiplier: BLENDED_BASE_SCALE * y_scale,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn grad_dot_x4(h: [i32; 4], x: simd<f64, 4>, y: simd<f64, 4>, z: simd<f64, 4>) -> simd<f64, 4> {
+    let h0 = h[0] & 15
+    let h1 = h[1] & 15
+    let h2 = h[2] & 15
+    let h3 = h[3] & 15
+    let m1 = std.simd.boolx4.from_array([
+        ((0xaf00 >> h0) & 1) != 0,
+        ((0xaf00 >> h1) & 1) != 0,
+        ((0xaf00 >> h2) & 1) != 0,
+        ((0xaf00 >> h3) & 1) != 0,
+    ])
+    let m2 = std.simd.boolx4.from_array([
+        ((0x500f >> h0) & 1) != 0,
+        ((0x500f >> h1) & 1) != 0,
+        ((0x500f >> h2) & 1) != 0,
+        ((0x500f >> h3) & 1) != 0,
+    ])
+    let n1 = std.simd.boolx4.from_array([
+        ((0xeaaa >> h0) & 1) != 0,
+        ((0xeaaa >> h1) & 1) != 0,
+        ((0xeaaa >> h2) & 1) != 0,
+        ((0xeaaa >> h3) & 1) != 0,
+    ])
+    let n2 = std.simd.boolx4.from_array([
+        ((0x8ccc >> h0) & 1) != 0,
+        ((0x8ccc >> h1) & 1) != 0,
+        ((0x8ccc >> h2) & 1) != 0,
+        ((0x8ccc >> h3) & 1) != 0,
+    ])
+    let a = std.simd.f64x4.select(m1, y, x)
+    let b = std.simd.f64x4.select(m2, y, z)
+    let sa = std.simd.f64x4.select(n1, std.simd.f64x4.neg(a), a)
+    let sb = std.simd.f64x4.select(n2, std.simd.f64x4.neg(b), b)
+    std.simd.f64x4.add(sa, sb)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pget4(p: [u8; 256], base: i32, iz0: i32, iz1: i32, iz2: i32, iz3: i32) -> [i32; 4] {
+    [
+        p[((base + iz0) & 255).to_u64()].to_i32(),
+        p[((base + iz1) & 255).to_u64()].to_i32(),
+        p[((base + iz2) & 255).to_u64()].to_i32(),
+        p[((base + iz3) & 255).to_u64()].to_i32(),
+    ]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn eval_lattice_4z(
+    p: [u8; 256],
+    aa_base: i32,
+    ab_base: i32,
+    ba_base: i32,
+    bb_base: i32,
+    iz0: i32,
+    iz1: i32,
+    iz2: i32,
+    iz3: i32,
+    fxv: simd<f64, 4>,
+    fx1v: simd<f64, 4>,
+    uv: simd<f64, 4>,
+    gyv: simd<f64, 4>,
+    gy1v: simd<f64, 4>,
+    vv: simd<f64, 4>,
+    fzv: simd<f64, 4>,
+    fz1v: simd<f64, 4>,
+    wv: simd<f64, 4>,
+) -> simd<f64, 4> {
+    let c000 = grad_dot_x4(pget4(p, aa_base, iz0, iz1, iz2, iz3), fxv, gyv, fzv)
+    let c100 = grad_dot_x4(pget4(p, ba_base, iz0, iz1, iz2, iz3), fx1v, gyv, fzv)
+    let c010 = grad_dot_x4(pget4(p, ab_base, iz0, iz1, iz2, iz3), fxv, gy1v, fzv)
+    let c110 = grad_dot_x4(pget4(p, bb_base, iz0, iz1, iz2, iz3), fx1v, gy1v, fzv)
+    let c001 = grad_dot_x4(pget4(p, aa_base + 1, iz0, iz1, iz2, iz3), fxv, gyv, fz1v)
+    let c101 = grad_dot_x4(pget4(p, ba_base + 1, iz0, iz1, iz2, iz3), fx1v, gyv, fz1v)
+    let c011 = grad_dot_x4(pget4(p, ab_base + 1, iz0, iz1, iz2, iz3), fxv, gy1v, fz1v)
+    let c111 = grad_dot_x4(pget4(p, bb_base + 1, iz0, iz1, iz2, iz3), fx1v, gy1v, fz1v)
+    let x00 = std.simd.f64x4.add(c000, std.simd.f64x4.mul(uv, std.simd.f64x4.sub(c100, c000)))
+    let x10 = std.simd.f64x4.add(c010, std.simd.f64x4.mul(uv, std.simd.f64x4.sub(c110, c010)))
+    let x01 = std.simd.f64x4.add(c001, std.simd.f64x4.mul(uv, std.simd.f64x4.sub(c101, c001)))
+    let x11 = std.simd.f64x4.add(c011, std.simd.f64x4.mul(uv, std.simd.f64x4.sub(c111, c011)))
+    let y0 = std.simd.f64x4.add(x00, std.simd.f64x4.mul(vv, std.simd.f64x4.sub(x10, x00)))
+    let y1 = std.simd.f64x4.add(x01, std.simd.f64x4.mul(vv, std.simd.f64x4.sub(x11, x01)))
+    std.simd.f64x4.add(y0, std.simd.f64x4.mul(wv, std.simd.f64x4.sub(y1, y0)))
+}
+
+/// Accumulates one octave of `BlendedNoise` across the 5x5x`ny` grid with X/Z/Y
+/// floor, fade, wrap, and `y_scale` division hoisted out of the inner loops.
+/// Uses unit-stride `cy * 25 + cx * 5 + cz` arrays plus 25-bit active row masks,
+/// and evaluates `cz = 0..3` in `f64x4` SIMD when all 4 lanes are active.
+/// Bit-for-bit identical to summing `noise.sample_with_y_scale(...) * inv_scale`.
+@overflow(wrap)
+priv fn accum_blended_octave_grid(
+    noise: ImprovedNoise,
+    inv_scale: f64,
+    scale: f64,
+    y_scale: f64,
+    bx_arr: [f64; 5],
+    bz_arr: [f64; 5],
+    by_arr: [f64; 49],
+    ny: u64,
+    row_masks: [u32; 49],
+    mut acc: [f64; 1225],
+) {
+    let xo = noise.xo
+    let yo = noise.yo
+    let zo = noise.zo
+    let fx_arr: [f64; 5] = [0.0; 5]
+    let fx1_arr: [f64; 5] = [0.0; 5]
+    let u_arr: [f64; 5] = [0.0; 5]
+    let px0_arr: [i32; 5] = [0; 5]
+    let px1_arr: [i32; 5] = [0; 5]
+    for cx in 0..5u64 {
+        let dx = wrap_noise_coord(bx_arr[cx] * scale) + xo
+        let ix = std.f64.floor(dx).to_i32_sat()
+        let fx = dx - ix.to_f64()
+        fx_arr[cx] = fx
+        fx1_arr[cx] = fx - 1.0
+        u_arr[cx] = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+        px0_arr[cx] = noise.p[(ix & 255).to_u64()].to_i32()
+        px1_arr[cx] = noise.p[((ix + 1) & 255).to_u64()].to_i32()
+    }
+    let fz_arr: [f64; 5] = [0.0; 5]
+    let fz1_arr: [f64; 5] = [0.0; 5]
+    let w_arr: [f64; 5] = [0.0; 5]
+    let iz_arr: [i32; 5] = [0; 5]
+    for cz in 0..5u64 {
+        let dz = wrap_noise_coord(bz_arr[cz] * scale) + zo
+        let iz = std.f64.floor(dz).to_i32_sat()
+        let fz = dz - iz.to_f64()
+        iz_arr[cz] = iz
+        fz_arr[cz] = fz
+        fz1_arr[cz] = fz - 1.0
+        w_arr[cz] = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0)
+    }
+    let fzv = std.simd.f64x4.from_array([fz_arr[0], fz_arr[1], fz_arr[2], fz_arr[3]])
+    let fz1v = std.simd.f64x4.from_array([fz1_arr[0], fz1_arr[1], fz1_arr[2], fz1_arr[3]])
+    let wv = std.simd.f64x4.from_array([w_arr[0], w_arr[1], w_arr[2], w_arr[3]])
+    let inv_v = std.simd.f64x4.splat(inv_scale)
+    let iz0 = iz_arr[0]
+    let iz1 = iz_arr[1]
+    let iz2 = iz_arr[2]
+    let iz3 = iz_arr[3]
+    let oct_y_scale = y_scale * scale
+    let check_y_scale = oct_y_scale != 0.0
+    for cy in 0..ny {
+        let rmask = row_masks[cy]
+        if rmask == 0u32 {
+            continue
+        }
+        let y_max = by_arr[cy] * scale
+        let dy = wrap_noise_coord(y_max) + yo
+        let iy = std.f64.floor(dy).to_i32_sat()
+        let fy = dy - iy.to_f64()
+        let y_adj = if check_y_scale {
+            let clamp_y = if y_max >= 0.0 && y_max < fy { y_max } else { fy }
+            floor_to_f64_exact(clamp_y / oct_y_scale + 1.0000000116860974e-7) * oct_y_scale
+        } else {
+            0.0
+        }
+        let gy = fy - y_adj
+        let gy1 = gy - 1.0
+        let v = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
+        let gyv = std.simd.f64x4.splat(gy)
+        let gy1v = std.simd.f64x4.splat(gy1)
+        let vv = std.simd.f64x4.splat(v)
+        let cy_base = cy * 25u64
+        for cx in 0..5u64 {
+            let xmask = (rmask >> (cx * 5u64).to_u32()) & 31u32
+            if xmask == 0u32 {
+                continue
+            }
+            let px0 = px0_arr[cx]
+            let px1 = px1_arr[cx]
+            let a = px0 + iy
+            let b_idx = px1 + iy
+            let aa_base = noise.p[(a & 255).to_u64()].to_i32()
+            let ab_base = noise.p[((a + 1) & 255).to_u64()].to_i32()
+            let ba_base = noise.p[(b_idx & 255).to_u64()].to_i32()
+            let bb_base = noise.p[((b_idx + 1) & 255).to_u64()].to_i32()
+            let fx = fx_arr[cx]
+            let fx1 = fx1_arr[cx]
+            let u = u_arr[cx]
+            let row_base = cy_base + cx * 5u64
+            let lo4 = xmask & 15u32
+            if lo4 == 15u32 {
+                let sv = eval_lattice_4z(
+                    noise.p, aa_base, ab_base, ba_base, bb_base,
+                    iz0, iz1, iz2, iz3,
+                    std.simd.f64x4.splat(fx), std.simd.f64x4.splat(fx1), std.simd.f64x4.splat(u),
+                    gyv, gy1v, vv, fzv, fz1v, wv,
+                )
+                let scaled = std.simd.f64x4.to_array(std.simd.f64x4.mul(sv, inv_v))
+                acc[row_base] += scaled[0]
+                acc[row_base + 1u64] += scaled[1]
+                acc[row_base + 2u64] += scaled[2]
+                acc[row_base + 3u64] += scaled[3]
+                if (xmask & 16u32) != 0u32 {
+                    let s4 = noise.eval_lattice(
+                        aa_base, ab_base, ba_base, bb_base,
+                        iz_arr[4], fx, fx1, u, gy, gy1, v,
+                        fz_arr[4], fz1_arr[4], w_arr[4],
+                    )
+                    acc[row_base + 4u64] += s4 * inv_scale
+                }
+            } else if lo4 == 14u32 || lo4 == 13u32 || lo4 == 11u32 || lo4 == 7u32 {
+                let sv = eval_lattice_4z(
+                    noise.p, aa_base, ab_base, ba_base, bb_base,
+                    iz0, iz1, iz2, iz3,
+                    std.simd.f64x4.splat(fx), std.simd.f64x4.splat(fx1), std.simd.f64x4.splat(u),
+                    gyv, gy1v, vv, fzv, fz1v, wv,
+                )
+                let scaled = std.simd.f64x4.to_array(std.simd.f64x4.mul(sv, inv_v))
+                if (lo4 & 1u32) != 0u32 { acc[row_base] += scaled[0] }
+                if (lo4 & 2u32) != 0u32 { acc[row_base + 1u64] += scaled[1] }
+                if (lo4 & 4u32) != 0u32 { acc[row_base + 2u64] += scaled[2] }
+                if (lo4 & 8u32) != 0u32 { acc[row_base + 3u64] += scaled[3] }
+                if (xmask & 16u32) != 0u32 {
+                    let s4 = noise.eval_lattice(
+                        aa_base, ab_base, ba_base, bb_base,
+                        iz_arr[4], fx, fx1, u, gy, gy1, v,
+                        fz_arr[4], fz1_arr[4], w_arr[4],
+                    )
+                    acc[row_base + 4u64] += s4 * inv_scale
+                }
+            } else {
+                for cz in 0..5u64 {
+                    if ((xmask >> cz.to_u32()) & 1u32) == 0u32 {
+                        continue
+                    }
+                    let s = noise.eval_lattice(
+                        aa_base, ab_base, ba_base, bb_base,
+                        iz_arr[cz], fx, fx1, u, gy, gy1, v,
+                        fz_arr[cz], fz1_arr[cz], w_arr[cz],
+                    )
+                    acc[row_base + cz] += s * inv_scale
+                }
+            }
+        }
+    }
+}
+
+/// Accumulates one octave of `PerlinNoise` (no `y_scale` stair-stepping) across
+/// the active `5 x 5 x ny` corner grid, hoisting X/Z/Y floor, fade, wrap, and perm
+/// lookups. Bit-for-bit identical to `ImprovedNoise.sample` * `amp` * `val_factor`.
+@overflow(wrap)
+priv fn accum_normal_octave_grid(
+    noise: ImprovedNoise,
+    amp: f64,
+    in_factor: f64,
+    val_factor: f64,
+    bx_arr: [f64; 5],
+    bz_arr: [f64; 5],
+    by_arr: [f64; 49],
+    ny: u64,
+    row_masks: [u32; 49],
+    mut acc: [f64; 1225],
+) {
+    let xo = noise.xo
+    let yo = noise.yo
+    let zo = noise.zo
+    let fx_arr: [f64; 5] = [0.0; 5]
+    let fx1_arr: [f64; 5] = [0.0; 5]
+    let u_arr: [f64; 5] = [0.0; 5]
+    let px0_arr: [i32; 5] = [0; 5]
+    let px1_arr: [i32; 5] = [0; 5]
+    for cx in 0..5u64 {
+        let dx = wrap_noise_coord(bx_arr[cx] * in_factor) + xo
+        let ix = std.f64.floor(dx).to_i32_sat()
+        let fx = dx - ix.to_f64()
+        fx_arr[cx] = fx
+        fx1_arr[cx] = fx - 1.0
+        u_arr[cx] = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+        px0_arr[cx] = noise.p[(ix & 255).to_u64()].to_i32()
+        px1_arr[cx] = noise.p[((ix + 1) & 255).to_u64()].to_i32()
+    }
+    let fz_arr: [f64; 5] = [0.0; 5]
+    let fz1_arr: [f64; 5] = [0.0; 5]
+    let w_arr: [f64; 5] = [0.0; 5]
+    let iz_arr: [i32; 5] = [0; 5]
+    for cz in 0..5u64 {
+        let dz = wrap_noise_coord(bz_arr[cz] * in_factor) + zo
+        let iz = std.f64.floor(dz).to_i32_sat()
+        let fz = dz - iz.to_f64()
+        iz_arr[cz] = iz
+        fz_arr[cz] = fz
+        fz1_arr[cz] = fz - 1.0
+        w_arr[cz] = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0)
+    }
+    let fzv = std.simd.f64x4.from_array([fz_arr[0], fz_arr[1], fz_arr[2], fz_arr[3]])
+    let fz1v = std.simd.f64x4.from_array([fz1_arr[0], fz1_arr[1], fz1_arr[2], fz1_arr[3]])
+    let wv = std.simd.f64x4.from_array([w_arr[0], w_arr[1], w_arr[2], w_arr[3]])
+    let iz0 = iz_arr[0]
+    let iz1 = iz_arr[1]
+    let iz2 = iz_arr[2]
+    let iz3 = iz_arr[3]
+    for cy in 0..ny {
+        let rmask = row_masks[cy]
+        if rmask == 0u32 {
+            continue
+        }
+        let dy = wrap_noise_coord(by_arr[cy] * in_factor) + yo
+        let iy = std.f64.floor(dy).to_i32_sat()
+        let fy = dy - iy.to_f64()
+        let fy1 = fy - 1.0
+        let v = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
+        let fyv = std.simd.f64x4.splat(fy)
+        let fy1v = std.simd.f64x4.splat(fy1)
+        let vv = std.simd.f64x4.splat(v)
+        let cy_base = cy * 25u64
+        for cx in 0..5u64 {
+            let xmask = (rmask >> (cx * 5u64).to_u32()) & 31u32
+            if xmask == 0u32 {
+                continue
+            }
+            let a = px0_arr[cx] + iy
+            let b_idx = px1_arr[cx] + iy
+            let aa_base = noise.p[(a & 255).to_u64()].to_i32()
+            let ab_base = noise.p[((a + 1) & 255).to_u64()].to_i32()
+            let ba_base = noise.p[(b_idx & 255).to_u64()].to_i32()
+            let bb_base = noise.p[((b_idx + 1) & 255).to_u64()].to_i32()
+            let fx = fx_arr[cx]
+            let fx1 = fx1_arr[cx]
+            let u = u_arr[cx]
+            let row_base = cy_base + cx * 5u64
+            let lo4 = xmask & 15u32
+            if lo4 == 15u32 {
+                let sv = std.simd.f64x4.to_array(eval_lattice_4z(
+                    noise.p, aa_base, ab_base, ba_base, bb_base,
+                    iz0, iz1, iz2, iz3,
+                    std.simd.f64x4.splat(fx), std.simd.f64x4.splat(fx1), std.simd.f64x4.splat(u),
+                    fyv, fy1v, vv, fzv, fz1v, wv,
+                ))
+                acc[row_base] += (amp * sv[0]) * val_factor
+                acc[row_base + 1u64] += (amp * sv[1]) * val_factor
+                acc[row_base + 2u64] += (amp * sv[2]) * val_factor
+                acc[row_base + 3u64] += (amp * sv[3]) * val_factor
+                if (xmask & 16u32) != 0u32 {
+                    let s4 = noise.eval_lattice(
+                        aa_base, ab_base, ba_base, bb_base,
+                        iz_arr[4], fx, fx1, u, fy, fy1, v,
+                        fz_arr[4], fz1_arr[4], w_arr[4],
+                    )
+                    acc[row_base + 4u64] += (amp * s4) * val_factor
+                }
+            } else if lo4 == 14u32 || lo4 == 13u32 || lo4 == 11u32 || lo4 == 7u32 {
+                let sv = std.simd.f64x4.to_array(eval_lattice_4z(
+                    noise.p, aa_base, ab_base, ba_base, bb_base,
+                    iz0, iz1, iz2, iz3,
+                    std.simd.f64x4.splat(fx), std.simd.f64x4.splat(fx1), std.simd.f64x4.splat(u),
+                    fyv, fy1v, vv, fzv, fz1v, wv,
+                ))
+                if (lo4 & 1u32) != 0u32 { acc[row_base] += (amp * sv[0]) * val_factor }
+                if (lo4 & 2u32) != 0u32 { acc[row_base + 1u64] += (amp * sv[1]) * val_factor }
+                if (lo4 & 4u32) != 0u32 { acc[row_base + 2u64] += (amp * sv[2]) * val_factor }
+                if (lo4 & 8u32) != 0u32 { acc[row_base + 3u64] += (amp * sv[3]) * val_factor }
+                if (xmask & 16u32) != 0u32 {
+                    let s4 = noise.eval_lattice(
+                        aa_base, ab_base, ba_base, bb_base,
+                        iz_arr[4], fx, fx1, u, fy, fy1, v,
+                        fz_arr[4], fz1_arr[4], w_arr[4],
+                    )
+                    acc[row_base + 4u64] += (amp * s4) * val_factor
+                }
+            } else {
+                for cz in 0..5u64 {
+                    if ((xmask >> cz.to_u32()) & 1u32) == 0u32 {
+                        continue
+                    }
+                    let s = noise.eval_lattice(
+                        aa_base, ab_base, ba_base, bb_base,
+                        iz_arr[cz], fx, fx1, u, fy, fy1, v,
+                        fz_arr[cz], fz1_arr[cz], w_arr[cz],
+                    )
+                    acc[row_base + cz] += (amp * s) * val_factor
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates `NormalNoise` across active corners of a `5 x 5 x ny` grid (`ny <= 49`)
+/// in octave-outer order. Bit-for-bit identical to calling `n.sample(...)` per active corner.
+pub fn NormalNoise.eval_overworld_grid(
+    n: NormalNoise,
+    min_bx: i32,
+    min_bz: i32,
+    min_y: i32,
+    ny: u64,
+    xz_scale: f64,
+    y_scale: f64,
+    active: [bool; 1225],
+    mut out: [f64; 1225],
+) {
+    let bx1: [f64; 5] = [0.0; 5]
+    let bz1: [f64; 5] = [0.0; 5]
+    let bx2: [f64; 5] = [0.0; 5]
+    let bz2: [f64; 5] = [0.0; 5]
+    let by1: [f64; 49] = [0.0; 49]
+    let by2: [f64; 49] = [0.0; 49]
+    let act_masks: [u32; 49] = [0u32; 49]
+    for c in 0..5u64 {
+        let wx_s = (min_bx + c.to_i32() * 4).to_f64() * xz_scale
+        let wz_s = (min_bz + c.to_i32() * 4).to_f64() * xz_scale
+        bx1[c] = wx_s
+        bz1[c] = wz_s
+        bx2[c] = wx_s * NORMAL_INPUT_FACTOR
+        bz2[c] = wz_s * NORMAL_INPUT_FACTOR
+    }
+    let any_active = false
+    for cy in 0..ny {
+        let wy_s = (min_y + cy.to_i32() * 8).to_f64() * y_scale
+        by1[cy] = wy_s
+        by2[cy] = wy_s * NORMAL_INPUT_FACTOR
+        let rmask: u32 = 0u32
+        for cx in 0..5u64 {
+            let base = cx * 5u64 * ny + cy
+            let bit_base = (cx * 5u64).to_u32()
+            for cz in 0..5u64 {
+                if active[base + cz * ny] {
+                    rmask = rmask | (1u32 << (bit_base + cz.to_u32()))
+                }
+            }
+        }
+        act_masks[cy] = rmask
+        if rmask != 0u32 { any_active = true }
+    }
+    if !any_active {
+        return
+    }
+    let sum1: [f64; 1225] = [0.0; 1225]
+    let sum2: [f64; 1225] = [0.0; 1225]
+    let in1 = n.first.lowest_freq_input_factor
+    let val1 = n.first.lowest_freq_value_factor
+    for i in 0..n.first.noise_idx.len() {
+        let idx = n.first.noise_idx[i]
+        if idx >= 0 {
+            accum_normal_octave_grid(
+                n.first.noises[idx.to_u64()],
+                n.first.amplitudes[i],
+                in1,
+                val1,
+                bx1, bz1, by1, ny, act_masks,
+                mut sum1,
+            )
+        }
+        in1 = in1 * 2.0
+        val1 = val1 * 0.5
+    }
+    let in2 = n.second.lowest_freq_input_factor
+    let val2 = n.second.lowest_freq_value_factor
+    for i in 0..n.second.noise_idx.len() {
+        let idx = n.second.noise_idx[i]
+        if idx >= 0 {
+            accum_normal_octave_grid(
+                n.second.noises[idx.to_u64()],
+                n.second.amplitudes[i],
+                in2,
+                val2,
+                bx2, bz2, by2, ny, act_masks,
+                mut sum2,
+            )
+        }
+        in2 = in2 * 2.0
+        val2 = val2 * 0.5
+    }
+    let vf = n.value_factor
+    for cy in 0..ny {
+        let rmask = act_masks[cy]
+        if rmask == 0u32 { continue }
+        let cy_base = cy * 25u64
+        for cx in 0..5u64 {
+            let xmask = (rmask >> (cx * 5u64).to_u32()) & 31u32
+            if xmask == 0u32 { continue }
+            let row_base = cy_base + cx * 5u64
+            let cx_out = cx * 5u64 * ny + cy
+            for cz in 0..5u64 {
+                if ((xmask >> cz.to_u32()) & 1u32) != 0u32 {
+                    let k = row_base + cz
+                    out[cx_out + cz * ny] = (sum1[k] + sum2[k]) * vf
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates `BlendedNoise` across an Overworld `5 x 5 x ny` corner grid (`ny <= 49`)
+/// in octave-outer order. Bit-for-bit identical to calling `b.sample(wx, wy, wz)` per
+/// active corner, while keeping each octave's 256-byte permutation table hot in L1.
+pub fn BlendedNoise.eval_overworld_grid(
+    b: BlendedNoise,
+    min_bx: i32,
+    min_bz: i32,
+    min_y: i32,
+    ny: u64,
+    active: [bool; 1225],
+    mut out: [f64; 1225],
+) {
+    let lx_arr: [f64; 5] = [0.0; 5]
+    let lz_arr: [f64; 5] = [0.0; 5]
+    let mx_arr: [f64; 5] = [0.0; 5]
+    let mz_arr: [f64; 5] = [0.0; 5]
+    let ly_arr: [f64; 49] = [0.0; 49]
+    let my_arr: [f64; 49] = [0.0; 49]
+    let act_masks: [u32; 49] = [0u32; 49]
+    for c in 0..5u64 {
+        let wx = min_bx + c.to_i32() * 4
+        let wz = min_bz + c.to_i32() * 4
+        let lx = wx.to_f64() * b.xz_multiplier
+        let lz = wz.to_f64() * b.xz_multiplier
+        lx_arr[c] = lx
+        lz_arr[c] = lz
+        mx_arr[c] = lx / b.xz_factor
+        mz_arr[c] = lz / b.xz_factor
+    }
+    let any_active = false
+    for cy in 0..ny {
+        let wy = min_y + cy.to_i32() * 8
+        let ly = wy.to_f64() * b.y_multiplier
+        ly_arr[cy] = ly
+        my_arr[cy] = ly / b.y_factor
+        let rmask: u32 = 0u32
+        for cx in 0..5u64 {
+            let base = cx * 5u64 * ny + cy
+            let bit_base = (cx * 5u64).to_u32()
+            for cz in 0..5u64 {
+                if active[base + cz * ny] {
+                    rmask = rmask | (1u32 << (bit_base + cz.to_u32()))
+                }
+            }
+        }
+        act_masks[cy] = rmask
+        if rmask != 0u32 { any_active = true }
+    }
+    if !any_active {
+        return
+    }
+    let y_main = (b.y_multiplier * b.smear_scale_multiplier) / b.y_factor
+    let main_sum: [f64; 1225] = [0.0; 1225]
+    let blend_arr: [f64; 1225] = [0.0; 1225]
+    let main_count = b.main_noise.noise_idx.len()
+    let scale = 1.0
+    let inv_scale = 1.0
+    for i in 0..8u64 {
+        if i < main_count {
+            let idx = b.main_noise.noise_idx[main_count - 1u64 - i]
+            if idx >= 0 {
+                accum_blended_octave_grid(
+                    b.main_noise.noises[idx.to_u64()],
+                    inv_scale, scale, y_main,
+                    mx_arr, mz_arr, my_arr, ny, act_masks,
+                    mut main_sum,
+                )
+            }
+        }
+        scale = scale * 0.5
+        inv_scale = inv_scale * 2.0
+    }
+    let min_masks: [u32; 49] = [0u32; 49]
+    let max_masks: [u32; 49] = [0u32; 49]
+    let any_min = false
+    let any_max = false
+    for cy in 0..ny {
+        let rmask = act_masks[cy]
+        if rmask == 0u32 { continue }
+        let cy_base = cy * 25u64
+        let mn_mask: u32 = 0u32
+        let mx_mask: u32 = 0u32
+        for k in 0..25u64 {
+            let bit = 1u32 << k.to_u32()
+            if (rmask & bit) != 0u32 {
+                let bl = (main_sum[cy_base + k] / 10.0 + 1.0) / 2.0
+                blend_arr[cy_base + k] = bl
+                if bl < 1.0 {
+                    mn_mask = mn_mask | bit
+                }
+                if bl > 0.0 {
+                    mx_mask = mx_mask | bit
+                }
+            }
+        }
+        min_masks[cy] = mn_mask
+        max_masks[cy] = mx_mask
+        if mn_mask != 0u32 { any_min = true }
+        if mx_mask != 0u32 { any_max = true }
+    }
+    let min_sum: [f64; 1225] = [0.0; 1225]
+    if any_min {
+        let min_count = b.min_limit_noise.noise_idx.len()
+        let s_min = 1.0
+        let inv_min = 1.0
+        for i in 0..16u64 {
+            if i < min_count {
+                let idx = b.min_limit_noise.noise_idx[min_count - 1u64 - i]
+                if idx >= 0 {
+                    accum_blended_octave_grid(
+                        b.min_limit_noise.noises[idx.to_u64()],
+                        inv_min, s_min, b.y_multiplier,
+                        lx_arr, lz_arr, ly_arr, ny, min_masks,
+                        mut min_sum,
+                    )
+                }
+            }
+            s_min = s_min * 0.5
+            inv_min = inv_min * 2.0
+        }
+    }
+    let max_sum: [f64; 1225] = [0.0; 1225]
+    if any_max {
+        let max_count = b.max_limit_noise.noise_idx.len()
+        let s_max = 1.0
+        let inv_max = 1.0
+        for i in 0..16u64 {
+            if i < max_count {
+                let idx = b.max_limit_noise.noise_idx[max_count - 1u64 - i]
+                if idx >= 0 {
+                    accum_blended_octave_grid(
+                        b.max_limit_noise.noises[idx.to_u64()],
+                        inv_max, s_max, b.y_multiplier,
+                        lx_arr, lz_arr, ly_arr, ny, max_masks,
+                        mut max_sum,
+                    )
+                }
+            }
+            s_max = s_max * 0.5
+            inv_max = inv_max * 2.0
+        }
+    }
+    for cy in 0..ny {
+        let rmask = act_masks[cy]
+        if rmask == 0u32 { continue }
+        let cy_base = cy * 25u64
+        for cx in 0..5u64 {
+            let xmask = (rmask >> (cx * 5u64).to_u32()) & 31u32
+            if xmask == 0u32 { continue }
+            let row_base = cy_base + cx * 5u64
+            let cx_out = cx * 5u64 * ny + cy
+            for cz in 0..5u64 {
+                if ((xmask >> cz.to_u32()) & 1u32) != 0u32 {
+                    let k = row_base + cz
+                    out[cx_out + cz * ny] = xb_math.clamped_lerp(min_sum[k] / 512.0, max_sum[k] / 512.0, blend_arr[k]) / 128.0
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates vanilla `BlendedNoise.compute(block_x, block_y, block_z)`. Zero heap allocations.
+pub fn BlendedNoise.sample(b: BlendedNoise, block_x: i32, block_y: i32, block_z: i32) -> f64 {
+    let lx = block_x.to_f64() * b.xz_multiplier
+    let ly = block_y.to_f64() * b.y_multiplier
+    let lz = block_z.to_f64() * b.xz_multiplier
+    let mx = lx / b.xz_factor
+    let my = ly / b.y_factor
+    let mz = lz / b.xz_factor
+    let y_smear = b.y_multiplier * b.smear_scale_multiplier
+    let y_main = y_smear / b.y_factor
+
+    let main_count = b.main_noise.noise_idx.len()
+    let main_sum = 0.0
+    let scale = 1.0
+    let inv_scale = 1.0
+    for i in 0..8 {
+        if i < main_count {
+            let idx = b.main_noise.noise_idx[main_count - 1 - i]
+            if idx >= 0 {
+                let s = b.main_noise.noises[idx.to_u64()].sample_with_y_scale(
+                    wrap_noise_coord(mx * scale),
+                    wrap_noise_coord(my * scale),
+                    wrap_noise_coord(mz * scale),
+                    y_main * scale,
+                    my * scale,
+                )
+                main_sum += s * inv_scale
+            }
+        }
+        scale = scale * 0.5
+        inv_scale = inv_scale * 2.0
+    }
+    let blend = (main_sum / 10.0 + 1.0) / 2.0
+
+    let min_sum = 0.0
+    if blend < 1.0 {
+        let min_count = b.min_limit_noise.noise_idx.len()
+        let s_min = 1.0
+        let inv_min = 1.0
+        for i in 0..16 {
+            if i < min_count {
+                let idx = b.min_limit_noise.noise_idx[min_count - 1 - i]
+                if idx >= 0 {
+                    let s = b.min_limit_noise.noises[idx.to_u64()].sample_with_y_scale(
+                        wrap_noise_coord(lx * s_min),
+                        wrap_noise_coord(ly * s_min),
+                        wrap_noise_coord(lz * s_min),
+                        b.y_multiplier * s_min,
+                        ly * s_min,
+                    )
+                    min_sum += s * inv_min
+                }
+            }
+            s_min = s_min * 0.5
+            inv_min = inv_min * 2.0
+        }
+    }
+
+    let max_sum = 0.0
+    if blend > 0.0 {
+        let max_count = b.max_limit_noise.noise_idx.len()
+        let s_max = 1.0
+        let inv_max = 1.0
+        for i in 0..16 {
+            if i < max_count {
+                let idx = b.max_limit_noise.noise_idx[max_count - 1 - i]
+                if idx >= 0 {
+                    let s = b.max_limit_noise.noises[idx.to_u64()].sample_with_y_scale(
+                        wrap_noise_coord(lx * s_max),
+                        wrap_noise_coord(ly * s_max),
+                        wrap_noise_coord(lz * s_max),
+                        b.y_multiplier * s_max,
+                        ly * s_max,
+                    )
+                    max_sum += s * inv_max
+                }
+            }
+            s_max = s_max * 0.5
+            inv_max = inv_max * 2.0
+        }
+    }
+
+    xb_math.clamped_lerp(min_sum / 512.0, max_sum / 512.0, blend) / 128.0
+}
+
+/// Realistic steady-state `NormalNoise` sample benchmark.
+@overflow(wrap)
+pub fn bench_normal_noise_sample(mut b: std.perf.Bencher) -> u64 {
+    let rng = xb_rng.RandomSource.xoroshiro(99)
+    let n = NormalNoise.create(mut rng, -6, [1.0, 1.0, 1.0])
+    let acc: u64 = 0
+    let step: u64 = 0
+    while b.step() {
+        for i in 0u64..64u64 {
+            let x = ((i * 29 + step) & 1023).to_f64() * 0.5 - 256.0
+            let y = ((i * 17 + step) & 127).to_f64() * 0.5
+            let z = ((i * 41 + step) & 1023).to_f64() * 0.5 - 256.0
+            let v = n.sample(x, y, z)
+            acc = acc.wrapping_add(std.f64.to_bits(v))
+        }
+        step = step.wrapping_add(1)
+    }
+    acc
+}
+
+/// Realistic steady-state `BlendedNoise` terrain sample benchmark.
+@overflow(wrap)
+pub fn bench_blended_noise_sample(mut b: std.perf.Bencher) -> u64 {
+    let rng = xb_rng.RandomSource.legacy(777)
+    let n = BlendedNoise.create(mut rng, 0.25, 0.125, 80.0, 160.0, 8.0)
+    let acc: u64 = 0
+    let step: u64 = 0
+    while b.step() {
+        for i in 0u64..16u64 {
+            let bx = ((i * 13 + step) & 255).to_i32() - 128
+            let by = ((i * 7 + step) & 255).to_i32() - 64
+            let bz = ((i * 23 + step) & 255).to_i32() - 128
+            let v = n.sample(bx, by, bz)
+            acc = acc.wrapping_add(std.f64.to_bits(v))
+        }
+        step = step.wrapping_add(1)
+    }
+    acc
+}

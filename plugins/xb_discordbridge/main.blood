@@ -1,0 +1,338 @@
+/// Tier-B hot-reloadable Minecraft-to-Discord webhook bridge and account-linking
+/// plugin (`xb_discordbridge`, `caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// Commands: `/discord [status|link|verify|confirm|linked|unlink|webhook|broadcast|reload]`.
+/// Event relays: chat, player join, player quit, player death, server start.
+/// Idle ticks allocate zero bytes and return `HOT_RET_ALLOW` immediately.
+namespace xb_discordbridge
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn reply_handled(mut ctx: xb_api.HotPluginContext, msg: str) -> i32 {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    ctx.reply_text = xb_api.own_str(msg)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn usage_text() -> str {
+    "[discord] Usage: /discord [status|link|verify <code> <discord_id>|confirm <player> <discord_id>|linked [player]|unlink|webhook <url|clear>|broadcast <message...>|reload]"
+}
+
+priv fn handle_cmd_status(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let self_status = match get_link(ctx, ctx.actor_name) {
+        .Some(rec) => "Linked: ${rec.discord_id}",
+        .None => "Not linked",
+    }
+    let summary = format_status_summary(ctx)
+    reply_handled(mut ctx, "[discord] $self_status | $summary")
+}
+
+priv fn handle_cmd_link(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.actor_name.trim().is_empty() {
+        return reply_handled(mut ctx, "[discord] Only players can generate a link code.")
+    }
+    let (code, expires_tick) = create_pending_code(mut ctx, ctx.actor_name, ctx.actor_uuid, ctx.tick)
+    reply_handled(
+        mut ctx,
+        "[discord] Link code: $code (expires in 5 min / $LINK_CODE_EXPIRY_TICKS ticks, at tick $expires_tick). Run /discord verify $code <discord_id>.",
+    )
+}
+
+priv fn handle_cmd_verify(mut ctx: xb_api.HotPluginContext, rest: str) -> i32 {
+    let (code, after_code) = split_first_word_raw(rest)
+    let (discord_id, extra) = split_first_word_raw(after_code)
+    if code.is_empty() || discord_id.is_empty() || !extra.is_empty() {
+        return reply_handled(mut ctx, "[discord] Usage: /discord verify <code> <discord_id>")
+    }
+    if !is_valid_link_code(code) {
+        return reply_handled(mut ctx, "[discord] Invalid link code (expected 6 digits).")
+    }
+    if !is_valid_discord_id(discord_id) {
+        return reply_handled(mut ctx, "[discord] Invalid Discord user ID (expected digits).")
+    }
+    let actor_key = norm_player_key(ctx.actor_name)
+    let allow_any = ctx.actor_op_level >= 2u8
+    let .Some(pending) = find_pending_for_code(ctx, actor_key, code, allow_any) else {
+        return reply_handled(mut ctx, "[discord] Invalid or already used link code.")
+    }
+    if ctx.tick >= pending.expires_tick {
+        let _ = remove_pending_code(mut ctx, pending.player_key)
+        return reply_handled(mut ctx, "[discord] Link code expired. Run /discord link for a new code.")
+    }
+    // Single-use: remove pending code before recording confirmed link.
+    let _ = remove_pending_code(mut ctx, pending.player_key)
+    let display_name = if !pending.player_name.is_empty() {
+        xb_api.own_str(pending.player_name)
+    } else {
+        xb_api.own_str(ctx.actor_name)
+    }
+    save_link(mut ctx, pending.player_key, display_name, discord_id, ctx.tick)
+    reply_handled(mut ctx, "[discord] Linked $display_name <-> Discord ID $discord_id.")
+}
+
+priv fn handle_cmd_confirm(mut ctx: xb_api.HotPluginContext, rest: str) -> i32 {
+    if ctx.actor_op_level < 2u8 {
+        return reply_handled(mut ctx, "[discord] Permission denied (requires op level 2+).")
+    }
+    let (target_name, after_name) = split_first_word_raw(rest)
+    let (discord_id, extra) = split_first_word_raw(after_name)
+    if target_name.is_empty() || discord_id.is_empty() || !extra.is_empty() {
+        return reply_handled(mut ctx, "[discord] Usage: /discord confirm <player> <discord_id>")
+    }
+    if !is_valid_discord_id(discord_id) {
+        return reply_handled(mut ctx, "[discord] Invalid Discord user ID (expected digits).")
+    }
+    let target_key = norm_player_key(target_name)
+    if target_key.is_empty() {
+        return reply_handled(mut ctx, "[discord] Invalid player name.")
+    }
+    let _ = remove_pending_code(mut ctx, target_key)
+    save_link(mut ctx, target_key, target_name, discord_id, ctx.tick)
+    reply_handled(mut ctx, "[discord] Confirmed link: $target_name <-> Discord ID $discord_id.")
+}
+
+priv fn handle_cmd_linked(mut ctx: xb_api.HotPluginContext, rest: str) -> i32 {
+    let (target_arg, _) = split_first_word_raw(rest)
+    let actor_key = norm_player_key(ctx.actor_name)
+    let checking_other = !target_arg.is_empty() && norm_player_key(target_arg) != actor_key
+    if checking_other && ctx.actor_op_level < 2u8 {
+        return reply_handled(mut ctx, "[discord] Permission denied (requires op level 2+).")
+    }
+    let lookup_name = if target_arg.is_empty() {
+        xb_api.own_str(ctx.actor_name)
+    } else {
+        xb_api.own_str(target_arg)
+    }
+    match get_link(ctx, lookup_name) {
+        .Some(rec) => {
+            reply_handled(mut ctx, "[discord] Linked: ${rec.player_name} <-> Discord ID ${rec.discord_id}")
+        }
+        .None => {
+            if checking_other {
+                reply_handled(mut ctx, "[discord] Not linked ($lookup_name).")
+            } else {
+                reply_handled(mut ctx, "[discord] Not linked.")
+            }
+        }
+    }
+}
+
+priv fn handle_cmd_unlink(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let actor_key = norm_player_key(ctx.actor_name)
+    if actor_key.is_empty() {
+        return reply_handled(mut ctx, "[discord] Only players can unlink their account.")
+    }
+    let removed_link = remove_link(mut ctx, actor_key)
+    let removed_pending = remove_pending_code(mut ctx, actor_key)
+    if removed_link {
+        return reply_handled(mut ctx, "[discord] Unlinked your Discord account.")
+    }
+    if removed_pending {
+        return reply_handled(mut ctx, "[discord] Cleared your pending link code.")
+    }
+    reply_handled(mut ctx, "[discord] Not linked.")
+}
+
+priv fn handle_cmd_webhook(mut ctx: xb_api.HotPluginContext, rest: str) -> i32 {
+    if ctx.actor_op_level < 2u8 {
+        return reply_handled(mut ctx, "[discord] Permission denied (requires op level 2+).")
+    }
+    let (arg, extra) = split_first_word_raw(rest)
+    if arg.is_empty() || !extra.is_empty() {
+        return reply_handled(mut ctx, "[discord] Usage: /discord webhook <url|clear>")
+    }
+    if to_ascii_lower(arg) == "clear" {
+        clear_webhook_url(mut ctx)
+        return reply_handled(mut ctx, "[discord] Webhook URL cleared.")
+    }
+    if !is_valid_webhook_url(arg) {
+        // Never echo invalid URL input because it may contain a secret webhook token.
+        return reply_handled(
+            mut ctx,
+            "[discord] Invalid webhook URL (expected https://discord.com/api/webhooks/<id>/<token> or discordapp.com).",
+        )
+    }
+    set_webhook_url(mut ctx, arg)
+    let redacted = redact_webhook_url(arg)
+    reply_handled(mut ctx, "[discord] Webhook configured: $redacted")
+}
+
+priv fn handle_cmd_broadcast(mut ctx: xb_api.HotPluginContext, rest: str) -> i32 {
+    if ctx.actor_op_level < 2u8 {
+        return reply_handled(mut ctx, "[discord] Permission denied (requires op level 2+).")
+    }
+    let message = rest.trim()
+    if message.is_empty() {
+        return reply_handled(mut ctx, "[discord] Usage: /discord broadcast <message...>")
+    }
+    if !has_webhook(ctx) {
+        return reply_handled(mut ctx, "[discord] No webhook configured. Use /discord webhook <url> first.")
+    }
+    let payload = build_embed_payload("Server", message, COLOR_BROADCAST)
+    let _ = emit_webhook_post(mut ctx, "broadcast", payload)
+    reply_handled(mut ctx, "[discord] Broadcast queued.")
+}
+
+priv fn handle_cmd_reload(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.actor_op_level < 2u8 {
+        return reply_handled(mut ctx, "[discord] Permission denied (requires op level 2+).")
+    }
+    let _ = load_from_persisted(mut ctx)
+    let next_reloads = config_reloads(ctx) + 1i64
+    ctx.counters.insert(xb_api.own_str(KEY_CONFIG_RELOADS), next_reloads)
+    let summary = format_status_summary(ctx)
+    reply_handled(mut ctx, "[discord] Reloaded $summary")
+}
+
+priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let (cmd, args) = split_first_word(ctx.text_arg)
+    if cmd != "discord" {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let (sub, rest) = split_first_word(args)
+    if sub.is_empty() || sub == "status" {
+        return handle_cmd_status(mut ctx)
+    }
+    if sub == "link" {
+        return handle_cmd_link(mut ctx)
+    }
+    if sub == "verify" {
+        return handle_cmd_verify(mut ctx, rest)
+    }
+    if sub == "confirm" {
+        return handle_cmd_confirm(mut ctx, rest)
+    }
+    if sub == "linked" {
+        return handle_cmd_linked(mut ctx, rest)
+    }
+    if sub == "unlink" {
+        return handle_cmd_unlink(mut ctx)
+    }
+    if sub == "webhook" {
+        return handle_cmd_webhook(mut ctx, rest)
+    }
+    if sub == "broadcast" {
+        return handle_cmd_broadcast(mut ctx, rest)
+    }
+    if sub == "reload" {
+        return handle_cmd_reload(mut ctx)
+    }
+    reply_handled(mut ctx, usage_text())
+}
+
+/// Pure, deterministic event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+        ctx.events_handled += 1u64
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    ctx.events_handled += 1u64
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        let _ = load_from_persisted(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        // Preserve all live state across hot code swaps.
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_CHAT {
+        if !has_webhook(ctx) || !is_relay_enabled(ctx, KEY_RELAY_CHAT) {
+            return xb_api.HOT_RET_ALLOW
+        }
+        let msg = ctx.text_arg.trim()
+        if msg.is_empty() || ctx.actor_name.trim().is_empty() {
+            return xb_api.HOT_RET_ALLOW
+        }
+        let payload = build_chat_payload(ctx.actor_name, msg)
+        let _ = emit_webhook_post(mut ctx, "chat", payload)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+        if !has_webhook(ctx) || !is_relay_enabled(ctx, KEY_RELAY_JOIN) {
+            return xb_api.HOT_RET_ALLOW
+        }
+        if ctx.actor_name.trim().is_empty() {
+            return xb_api.HOT_RET_ALLOW
+        }
+        let payload = build_embed_payload("Server", "**${ctx.actor_name}** joined the server.", COLOR_JOIN)
+        let _ = emit_webhook_post(mut ctx, "join", payload)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        if !has_webhook(ctx) || !is_relay_enabled(ctx, KEY_RELAY_QUIT) {
+            return xb_api.HOT_RET_ALLOW
+        }
+        if ctx.actor_name.trim().is_empty() {
+            return xb_api.HOT_RET_ALLOW
+        }
+        let payload = build_embed_payload("Server", "**${ctx.actor_name}** left the server.", COLOR_QUIT)
+        let _ = emit_webhook_post(mut ctx, "quit", payload)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DEATH {
+        if !has_webhook(ctx) || !is_relay_enabled(ctx, KEY_RELAY_DEATH) {
+            return xb_api.HOT_RET_ALLOW
+        }
+        let detail = ctx.text_arg.trim()
+        let desc = if !detail.is_empty() {
+            xb_api.own_str(detail)
+        } else if !ctx.actor_name.trim().is_empty() {
+            "**${ctx.actor_name}** died."
+        } else {
+            return xb_api.HOT_RET_ALLOW
+        }
+        let payload = build_embed_payload("Server", desc, COLOR_DEATH)
+        let _ = emit_webhook_post(mut ctx, "death", payload)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_SERVER_START {
+        if !has_webhook(ctx) || !is_relay_enabled(ctx, KEY_RELAY_START) {
+            return xb_api.HOT_RET_ALLOW
+        }
+        let payload = build_embed_payload("Server", "Server is now online.", COLOR_SERVER_START)
+        let _ = emit_webhook_post(mut ctx, "server_start", payload)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

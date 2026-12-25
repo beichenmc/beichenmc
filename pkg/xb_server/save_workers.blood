@@ -1,0 +1,687 @@
+/// Async chunk save pipeline: pure encode+compress on worker tasks, ordered
+/// coalesced disk commit on the main thread with the existing Anvil logic.
+namespace xb_server
+
+/// Maximum number of dirty positions captured by auto-flush while jobs wait.
+pub const MAX_PENDING_SAVES: u64 = 32u64
+
+/// Main-thread async save bookkeeping embedded in `ServerState`.
+pub struct SaveWork {
+    priv async_enabled: bool,
+    priv pending: Vec<xb_math.ChunkPos>,
+    priv next_seq: u64,
+    priv outstanding_seq: Option<u64>,
+    priv active_seq: u64,
+    priv inflight_positions: Vec<xb_math.ChunkPos>,
+}
+
+pub fn SaveWork.new() -> SaveWork {
+    SaveWork {
+        async_enabled: false,
+        pending: Vec.with_capacity(MAX_PENDING_SAVES),
+        next_seq: 0u64,
+        outstanding_seq: .None,
+        active_seq: 0u64,
+        inflight_positions: Vec.with_capacity(MAX_PENDING_SAVES),
+    }
+}
+
+priv struct SaveJobItem {
+    pos: xb_math.ChunkPos,
+    input: xb_anvil.SaveChunkInput,
+}
+
+priv struct SaveJob {
+    seq: u64,
+    items: Vec<SaveJobItem>,
+}
+
+priv struct SaveJobResultItem {
+    pos: xb_math.ChunkPos,
+    result: Result<xb_anvil.PrecompressedRegionEntry, str>,
+}
+
+priv struct SaveJobResult {
+    seq: u64,
+    items: Vec<SaveJobResultItem>,
+}
+
+/// Linear worker pool owning the job/result channels plus immutable encode config.
+pub struct SavePool {
+    priv input: std.sync.Channel<SaveJob>,
+    priv output: std.sync.Channel<SaveJobResult>,
+    priv blocks: Option<xb_data.BlockRegistry>,
+    priv biomes: Vec<str>,
+    priv options: xb_anvil.RegionOptions,
+    priv scratch_pool: std.sync.Mutex<Vec<std.compress.deflate.CompressScratch>>,
+}
+
+pub fn SavePool.new(srv: ServerState) -> SavePool {
+    let blocks: Option<xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(reg) => .Some(clone_block_registry(reg)),
+        .None => .None,
+    }
+    let biomes = clone_str_vec(srv.biome_names.view_of())
+    let options = if srv.anvil is .Some(store) {
+        store.options
+    } else {
+        xb_anvil.RegionOptions.default()
+    }
+    let input: std.sync.Channel<SaveJob> = std.sync.Channel.new(1u64)
+    let output: std.sync.Channel<SaveJobResult> = std.sync.Channel.new(1u64)
+    let scratch_pool: std.sync.Mutex<Vec<std.compress.deflate.CompressScratch>> = std.sync.Mutex.new(Vec.new())
+    SavePool {
+        input: move input,
+        output: move output,
+        blocks: move blocks,
+        biomes: move biomes,
+        options,
+        scratch_pool: move scratch_pool,
+    }
+}
+
+pub fn SavePool.close(pool: SavePool) {
+    std.sync.Channel.close(pool.input)
+    std.sync.Channel.close(pool.output)
+}
+
+pub fn SavePool.release(move pool: SavePool) {
+    match move pool {
+        SavePool { input, output, blocks: _, biomes: _, options: _, scratch_pool } => {
+            std.sync.Channel.release(move input)
+            std.sync.Channel.release(move output)
+            let _ = std.sync.Mutex.into_inner(move scratch_pool)
+        },
+    }
+}
+
+/// Worker loop: encode+compress each owned job snapshot with `par_map_dynamic`
+/// and send back the ordered precompressed batch. Ends when input is closed.
+pub fn SavePool.run(pool: SavePool) -> () needs { std.tasks.Tasks } {
+    run_save_jobs(pool.input, pool.output, pool.blocks, pool.biomes, pool.options, pool.scratch_pool)
+}
+
+priv fn prepare_save_entry_with_scratch(
+    entry: xb_anvil.SaveChunkInput,
+    blocks: Option<view xb_data.BlockRegistry>,
+    biomes_view: [str],
+    options: xb_anvil.RegionOptions,
+    mut scratch: std.compress.deflate.CompressScratch,
+) -> xb_anvil.PrecompressedRegionEntry fails { xb_anvil.AnvilError } {
+    let raw = xb_anvil.encode_save_chunk_bytes(entry, blocks, biomes_view)?
+    let resolved = if entry.codec == 0u8 { options.default_codec } else { entry.codec }
+    if resolved == xb_anvil.CODEC_ZLIB {
+        let payload = xb_anvil.compress_payload_with_scratch(raw.view_of(), resolved, options.zlib_level, mut scratch)?
+        xb_anvil.PrecompressedRegionEntry {
+            pos: entry.chunk.pos,
+            payload: move payload,
+            timestamp: entry.timestamp,
+            codec: resolved,
+        }
+    } else {
+        xb_anvil.prepare_region_write_entry(entry.chunk.pos, raw.view_of(), entry.timestamp, resolved, options)?
+    }
+}
+
+/// Borrows the immutable save config for the worker loop; matching `blocks`
+/// inside each arm keeps the registry view within the call that consumes it.
+priv fn run_save_jobs(
+    input: std.sync.Channel<SaveJob>,
+    output: std.sync.Channel<SaveJobResult>,
+    blocks: Option<xb_data.BlockRegistry>,
+    biomes: Vec<str>,
+    options: xb_anvil.RegionOptions,
+    scratch_pool: std.sync.Mutex<Vec<std.compress.deflate.CompressScratch>>,
+) -> () needs { std.tasks.Tasks } {
+    let biomes_view = biomes.view_of()
+    loop {
+        let job = input.recv() ?? { break }
+        let seq = job.seq
+        let n = job.items.len()
+        let items_view = job.items.view_of()
+        let results: Vec<SaveJobResultItem> = Vec.with_capacity(n)
+        let w = std.tasks.Tasks.width()
+        let num_workers: u64 = if w <= 1u64 || n < 8u64 {
+            1u64
+        } else if w > 2u64 {
+            2u64
+        } else {
+            w
+        }
+        if num_workers <= 1u64 {
+            let scratch_opt = scratch_pool.with { mut v => (try v.pop()).ok() }
+            let scratch = scratch_opt ?? std.compress.deflate.CompressScratch.new()
+            for i in 0..n {
+                let item = items_view[i]
+                let prepared: Result<xb_anvil.PrecompressedRegionEntry, str> = match blocks {
+                    .Some(reg) => try {
+                        .Ok(prepare_save_entry_with_scratch(item.input, .Some(reg), biomes_view, options, mut scratch)?)
+                    } catch {
+                        err => .Err(std.text.show(err)),
+                    },
+                    .None => try {
+                        .Ok(prepare_save_entry_with_scratch(item.input, .None, biomes_view, options, mut scratch)?)
+                    } catch {
+                        err => .Err(std.text.show(err)),
+                    },
+                }
+                results.push(SaveJobResultItem { pos: item.pos, result: move prepared })
+            }
+            let scratch_holder: Option<std.compress.deflate.CompressScratch> = .Some(move scratch)
+            scratch_pool.with { mut v =>
+                let held = std.mem.replace(mut scratch_holder, .None)
+                match held {
+                    .Some(s) => v.push(move s),
+                    .None => (),
+                }
+            }
+        } else {
+            let base = n / num_workers
+            let rem = n % num_workers
+            let slices: Vec<Vec<SaveJobResultItem>> = std.tasks.for_n_bounded(num_workers, num_workers) { wi =>
+                let start = wi * base + std.num.min(wi, rem)
+                let extra: u64 = if wi < rem { 1u64 } else { 0u64 }
+                let end = start + base + extra
+                let slice_out: Vec<SaveJobResultItem> = Vec.with_capacity(end - start)
+                let scratch_opt = scratch_pool.with { mut v => (try v.pop()).ok() }
+                let scratch = scratch_opt ?? std.compress.deflate.CompressScratch.new()
+                for i in start..end {
+                    let item = items_view[i]
+                    let prepared: Result<xb_anvil.PrecompressedRegionEntry, str> = match blocks {
+                        .Some(reg) => try {
+                            .Ok(prepare_save_entry_with_scratch(item.input, .Some(reg), biomes_view, options, mut scratch)?)
+                        } catch {
+                            err => .Err(std.text.show(err)),
+                        },
+                        .None => try {
+                            .Ok(prepare_save_entry_with_scratch(item.input, .None, biomes_view, options, mut scratch)?)
+                        } catch {
+                            err => .Err(std.text.show(err)),
+                        },
+                    }
+                    slice_out.push(SaveJobResultItem { pos: item.pos, result: move prepared })
+                }
+                let scratch_holder: Option<std.compress.deflate.CompressScratch> = .Some(move scratch)
+                scratch_pool.with { mut v =>
+                    let held = std.mem.replace(mut scratch_holder, .None)
+                    match held {
+                        .Some(s) => v.push(move s),
+                        .None => (),
+                    }
+                }
+                slice_out
+            }
+            for svec in move slices {
+                for ritem in move svec {
+                    results.push(move ritem)
+                }
+            }
+        }
+        let result = SaveJobResult { seq, items: move results }
+        let sent = match output.try_send(move result) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if !sent {
+            break
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main-thread pump, auto-flush capture, cancellation
+// ---------------------------------------------------------------------------
+
+/// Enables async saves on the first pump and drains/commits ready batches.
+pub fn pump_saves(
+    mut srv: ServerState,
+    save_pool: SavePool,
+) -> () needs { std.sys.Fs } {
+    srv.save_work.async_enabled = true
+    loop {
+        let recv_opt: Option<SaveJobResult> = match save_pool.output.try_recv() {
+            .Ok(result) => .Some(move result),
+            .Err(_) => .None,
+        }
+        let .Some(result) = recv_opt else { break }
+        handle_save_result(mut srv, move result)
+    }
+    if srv.save_work.outstanding_seq.is_none() && !srv.save_work.pending.is_empty() && srv.anvil.is_some() {
+        dispatch_save_job(mut srv, save_pool)
+    }
+}
+
+/// Auto-flush entry point: sync before async is enabled or without persistence;
+/// otherwise captures capped pending positions and tickets them for async save.
+priv fn flush_chunk_list(
+    mut srv: ServerState,
+    positions: [xb_math.ChunkPos],
+) -> Result<u64, str> needs { std.sys.Fs } {
+    if positions.is_empty() {
+        return .Ok(0u64)
+    }
+    if srv.anvil.is_none() || !srv.save_work.async_enabled {
+        return flush_chunk_list_sync(mut srv, positions)
+    }
+    let captured: u64 = 0u64
+    for i in 0..positions.len() {
+        if srv.save_work.pending.len() >= MAX_PENDING_SAVES {
+            break
+        }
+        let pos = positions[i]
+        if srv.tickets.begin_flush(pos) {
+            srv.save_work.pending.push(pos)
+            captured += 1u64
+        }
+    }
+    .Ok(captured)
+}
+
+/// Reverts pending/in-flight tickets to dirty and invalidates late worker results.
+/// Workers never write disk; manual save re-encodes and persists synchronously.
+priv fn cancel_save_work(mut srv: ServerState) {
+    let pending = std.mem.replace(mut srv.save_work.pending, [])
+    for i in 0..pending.len() {
+        let pos = pending[i]
+        srv.tickets.finish_flush(pos, false)
+        set_world_chunk_dirty(mut srv.world, pos, true)
+    }
+    pending.clear()
+    srv.save_work.pending = move pending
+
+    let inflight = std.mem.replace(mut srv.save_work.inflight_positions, [])
+    for i in 0..inflight.len() {
+        let pos = inflight[i]
+        srv.tickets.finish_flush(pos, false)
+        set_world_chunk_dirty(mut srv.world, pos, true)
+    }
+    inflight.clear()
+    srv.save_work.inflight_positions = move inflight
+
+    srv.save_work.active_seq = 0u64
+}
+
+priv fn dispatch_save_job(mut srv: ServerState, save_pool: SavePool) {
+    let seq = srv.save_work.next_seq + 1u64
+    let job_opt = build_save_job(mut srv, seq)
+    let .Some(job) = job_opt else { return }
+    let positions: Vec<xb_math.ChunkPos> = Vec.with_capacity(job.items.len())
+    for i in 0..job.items.len() {
+        positions.push(job.items[i].pos)
+    }
+    let sent = match save_pool.input.try_send(move job) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if sent {
+        srv.save_work.next_seq = seq
+        srv.save_work.outstanding_seq = .Some(seq)
+        srv.save_work.active_seq = seq
+        srv.save_work.inflight_positions = move positions
+    } else {
+        // Channel full/closed: keep tickets flushing and retry the same batch next pump.
+        for i in 0..positions.len() {
+            srv.save_work.pending.push(positions[i])
+        }
+    }
+}
+
+priv fn build_save_job(mut srv: ServerState, seq: u64) -> Option<SaveJob> {
+    let pending = std.mem.replace(mut srv.save_work.pending, [])
+    let items: Vec<SaveJobItem> = Vec.with_capacity(pending.len())
+    for i in 0..pending.len() {
+        let pos = pending[i]
+        let phase = srv.tickets.phase_of(pos)
+        if phase != .FlushingClean && phase != .FlushingRedirtied {
+            continue
+        }
+        let input_opt = snapshot_save_chunk_input(srv, pos)
+        let .Some(input) = input_opt else {
+            srv.tickets.finish_flush(pos, true)
+            continue
+        }
+        items.push(SaveJobItem { pos, input: move input })
+    }
+    pending.clear()
+    srv.save_work.pending = move pending
+    if items.is_empty() {
+        return .None
+    }
+    .Some(SaveJob { seq, items: move items })
+}
+
+priv fn handle_save_result(mut srv: ServerState, move result: SaveJobResult) -> () needs { std.sys.Fs } {
+    if srv.save_work.outstanding_seq == .Some(result.seq) {
+        srv.save_work.outstanding_seq = .None
+    }
+    if result.seq == 0u64 || result.seq != srv.save_work.active_seq {
+        // Stale/cancelled completion: never touch tickets, world state, or disk.
+        return
+    }
+    srv.save_work.active_seq = 0u64
+
+    let item_count = result.items.len()
+    let entries: Vec<xb_anvil.PrecompressedRegionEntry> = Vec.with_capacity(item_count)
+    let positions: Vec<xb_math.ChunkPos> = Vec.with_capacity(item_count)
+    let first_error: Option<str> = .None
+    let items = move result.items
+    for item in move items {
+        let pos = item.pos
+        let result_val = move item.result
+        positions.push(pos)
+        match result_val {
+            .Ok(entry) => entries.push(move entry),
+            .Err(msg) => {
+                if first_error.is_none() {
+                    first_error = .Some(msg)
+                }
+            },
+        }
+    }
+
+    match first_error {
+        .Some(msg) => {
+            for i in 0..positions.len() {
+                finish_saved_chunk(mut srv, positions[i], false)
+            }
+            srv.save_work.inflight_positions.clear()
+            srv.log_line("chunk async save error: failed to save chunks: $msg")
+            return
+        },
+        .None => {},
+    }
+
+    let anvil_held = std.mem.replace(mut srv.anvil, .None)
+    let .Some(store) = anvil_held else {
+        for i in 0..positions.len() {
+            finish_saved_chunk(mut srv, positions[i], false)
+        }
+        srv.save_work.inflight_positions.clear()
+        srv.log_line("chunk async save error: world persistence disabled")
+        return
+    }
+    let ts_now: u32 = if srv.tick > 0 { srv.tick.to_u32() } else { 1u32 }
+    let save_res: Result<u64, str> = try {
+        let n = store.commit_precompressed_batch(move entries, ts_now)?
+        .Ok(n)
+    } catch {
+        err => .Err("failed to save chunks: ${std.text.show(err)}"),
+    }
+    srv.anvil = .Some(move store)
+    match save_res {
+        .Ok(_) => {
+            for i in 0..positions.len() {
+                finish_saved_chunk(mut srv, positions[i], true)
+            }
+        },
+        .Err(msg) => {
+            for i in 0..positions.len() {
+                finish_saved_chunk(mut srv, positions[i], false)
+            }
+            srv.log_line("chunk async save error: $msg")
+        },
+    }
+    srv.save_work.inflight_positions.clear()
+}
+
+/// Finishes one save position; `FlushingRedirtied` stays dirty on success and I/O
+/// errors roll both flushing phases back to `LoadedDirty`.
+priv fn finish_saved_chunk(mut srv: ServerState, pos: xb_math.ChunkPos, ok: bool) {
+    let phase = srv.tickets.phase_of(pos)
+    if phase != .FlushingClean && phase != .FlushingRedirtied {
+        return
+    }
+    if ok {
+        let redirtied = phase == .FlushingRedirtied
+        srv.tickets.finish_flush(pos, true)
+        set_world_chunk_dirty(mut srv.world, pos, redirtied)
+    } else {
+        srv.tickets.finish_flush(pos, false)
+        set_world_chunk_dirty(mut srv.world, pos, true)
+    }
+}
+
+/// Captures an immutable owned snapshot of a loaded chunk for pure worker encode.
+/// Returns `.None` when the chunk is no longer loaded (never reads stale/unloaded data).
+priv fn snapshot_save_chunk_input(
+    srv: ServerState,
+    pos: xb_math.ChunkPos,
+) -> Option<xb_anvil.SaveChunkInput> {
+    let key = pos.pack_long()
+    let .Some(col) = srv.world.chunks.get_view(key) else { return .None }
+    let chunk = clone_chunk_column(col)
+    let light_opt: Option<xb_world_core.ChunkLightData> = match srv.light.get_chunk_light(pos) {
+        .Some(ld) => .Some(clone_chunk_light_data(ld)),
+        .None => .None,
+    }
+    let (inhabited, unknown_be, extra_root) = match srv.chunk_meta.get_view(key) {
+        .Some(m) => (
+            m.inhabited_time,
+            clone_block_entities(m.block_entities.view_of()),
+            xb_nbt.clone_compound(m.extra_root),
+        ),
+        .None => (0i64, Vec.new<xb_nbt.NbtCompound>(), xb_nbt.NbtCompound.new()),
+    }
+    let block_entities = stage6_export_chunk_block_entities(srv, pos, unknown_be.view_of())
+    let ts_u32: u32 = if srv.tick > 0 { srv.tick.to_u32() } else { 1u32 }
+    .Some(xb_anvil.SaveChunkInput {
+        chunk: move chunk,
+        light: move light_opt,
+        inhabited_time: inhabited,
+        last_update: srv.initial_world_time + srv.tick.cast_signed(),
+        status: xb_anvil.DEFAULT_CHUNK_STATUS,
+        block_entities: move block_entities,
+        extra_root: move extra_root,
+        codec: 0u8,
+        timestamp: ts_u32,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Immutable owned snapshot helpers (no tasks/Fs effects)
+// ---------------------------------------------------------------------------
+
+priv fn clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i].clone())
+    }
+    out
+}
+
+priv fn clone_block_record(r: xb_data.BlockRecord) -> xb_data.BlockRecord {
+    let keys = clone_str_vec(r.property_keys.view_of())
+    let vals: Vec<Vec<str>> = Vec.with_capacity(r.property_values.len())
+    for i in 0..r.property_values.len() {
+        vals.push(clone_str_vec(r.property_values[i].view_of()))
+    }
+    let item: Option<str> = match r.item {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    xb_data.BlockRecord {
+        id: r.id,
+        name: r.name.clone(),
+        item: move item,
+        default_state_id: r.default_state_id,
+        min_state_id: r.min_state_id,
+        max_state_id: r.max_state_id,
+        friction: r.friction,
+        speed_factor: r.speed_factor,
+        jump_factor: r.jump_factor,
+        explosion_resistance: r.explosion_resistance,
+        bounce_restitution: r.bounce_restitution,
+        has_block_entity: r.has_block_entity,
+        property_keys: move keys,
+        property_values: move vals,
+    }
+}
+
+priv fn clone_block_registry(reg: xb_data.BlockRegistry) -> xb_data.BlockRegistry {
+    let blocks: Vec<xb_data.BlockRecord> = Vec.with_capacity(reg.blocks.len())
+    for i in 0..reg.blocks.len() {
+        blocks.push(clone_block_record(reg.blocks[i]))
+    }
+    let states: Vec<xb_data.BlockStateRecord> = Vec.with_capacity(reg.states.len())
+    for i in 0..reg.states.len() {
+        states.push(reg.states[i])
+    }
+    let by_name: Map<str, u32> = Map.new()
+    let keys = reg.by_name.keys_view()
+    for i in 0..keys.len() {
+        if reg.by_name.lookup(keys[i]) is .Some(v) {
+            by_name.insert(keys[i].clone(), v)
+        }
+    }
+    xb_data.BlockRegistry {
+        blocks: move blocks,
+        states: move states,
+        by_name: move by_name,
+        shapes: xb_data.CollisionShapes.default(),
+    }
+}
+
+priv fn clone_block_palette(p: xb_world_core.BlockPalette) -> xb_world_core.BlockPalette {
+    match p {
+        .SingleValue { state } => .SingleValue { state },
+        .Indirect { bits, palette, data } => {
+            .Indirect { bits, palette: palette.slice(0, palette.len()), data: data.slice(0, data.len()) }
+        },
+        .Direct { bits, data } => {
+            .Direct { bits, data: data.slice(0, data.len()) }
+        },
+    }
+}
+
+priv fn clone_biome_palette(p: xb_world_core.BiomePalette) -> xb_world_core.BiomePalette {
+    match p {
+        .SingleValue { biome } => .SingleValue { biome },
+        .Indirect { bits, palette, data } => {
+            .Indirect { bits, palette: palette.slice(0, palette.len()), data: data.slice(0, data.len()) }
+        },
+        .Direct { bits, data } => {
+            .Direct { bits, data: data.slice(0, data.len()) }
+        },
+    }
+}
+
+priv fn clone_chunk_section(s: xb_world_core.ChunkSection) -> xb_world_core.ChunkSection {
+    let blocks = clone_block_palette(s.blocks)
+    let biomes = clone_biome_palette(s.biomes)
+    xb_world_core.ChunkSection {
+        non_empty_block_count: s.non_empty_block_count,
+        fluid_count: s.fluid_count,
+        blocks: move blocks,
+        biomes: move biomes,
+    }
+}
+
+priv fn clone_heightmap(h: xb_world_core.Heightmap) -> xb_world_core.Heightmap {
+    xb_world_core.Heightmap {
+        kind: h.kind,
+        bits: h.bits,
+        min_y: h.min_y,
+        data: h.data.slice(0, h.data.len()),
+    }
+}
+
+priv fn clone_chunk_column(col: xb_world_core.ChunkColumn) -> xb_world_core.ChunkColumn {
+    let sections: Vec<xb_world_core.ChunkSection> = Vec.with_capacity(col.sections.len())
+    for i in 0..col.sections.len() {
+        sections.push(clone_chunk_section(col.sections[i]))
+    }
+    let world_surface = clone_heightmap(col.world_surface)
+    let motion_blocking = clone_heightmap(col.motion_blocking)
+    let motion_blocking_no_leaves = clone_heightmap(col.motion_blocking_no_leaves)
+    xb_world_core.ChunkColumn {
+        pos: col.pos,
+        min_y: col.min_y,
+        sections: move sections,
+        world_surface: move world_surface,
+        motion_blocking: move motion_blocking,
+        motion_blocking_no_leaves: move motion_blocking_no_leaves,
+        dirty: col.dirty,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Focused state-machine tests
+// ---------------------------------------------------------------------------
+
+test "save workers redirty stays dirty after completion" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let pos = xb_math.ChunkPos.new(0, 0)
+    srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(
+        pos,
+        xb_world_core.OVERWORLD_MIN_Y,
+        xb_world_core.OVERWORLD_SECTIONS,
+        0u32,
+    ))
+    set_world_chunk_dirty(mut srv.world, pos, true)
+    srv.tickets.mark_loaded(pos, true)
+    assert srv.tickets.begin_flush(pos)
+    srv.tickets.mark_dirty(pos)
+    finish_saved_chunk(mut srv, pos, true)
+    assert srv.tickets.phase_of(pos) == .LoadedDirty
+    if srv.world.chunks.get_view(pos.pack_long()) is .Some(col) {
+        assert col.dirty
+    } else {
+        assert false
+    }
+    assert srv.tickets.begin_flush(pos)
+    finish_saved_chunk(mut srv, pos, true)
+    assert srv.tickets.phase_of(pos) == .LoadedClean
+    if srv.world.chunks.get_view(pos.pack_long()) is .Some(col) {
+        assert !col.dirty
+    } else {
+        assert false
+    }
+}
+
+test "save workers cancel invalidates stale completion" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let store = xb_anvil.AnvilWorldStore.open("/save_workers_test") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        srv.anvil = .Some(move store)
+        let p_pending = xb_math.ChunkPos.new(1, 1)
+        let p_inflight = xb_math.ChunkPos.new(2, 2)
+        srv.tickets.mark_loaded(p_pending, true)
+        srv.tickets.mark_loaded(p_inflight, true)
+        assert srv.tickets.begin_flush(p_pending)
+        assert srv.tickets.begin_flush(p_inflight)
+        srv.save_work.pending.push(p_pending)
+        srv.save_work.inflight_positions.push(p_inflight)
+        srv.save_work.next_seq = 7u64
+        srv.save_work.outstanding_seq = .Some(7u64)
+        srv.save_work.active_seq = 7u64
+
+        cancel_save_work(mut srv)
+        assert srv.tickets.phase_of(p_pending) == .LoadedDirty
+        assert srv.tickets.phase_of(p_inflight) == .LoadedDirty
+        assert srv.save_work.pending.is_empty()
+        assert srv.save_work.inflight_positions.is_empty()
+        assert srv.save_work.active_seq == 0u64
+
+        // A new manual sync flush starts while the old result is still in flight.
+        assert srv.tickets.begin_flush(p_inflight)
+        let late_items: Vec<SaveJobResultItem> = Vec.with_capacity(1)
+        late_items.push(SaveJobResultItem {
+            pos: p_inflight,
+            result: .Ok(xb_anvil.PrecompressedRegionEntry {
+                pos: p_inflight,
+                payload: Vec.new(),
+                timestamp: 1u32,
+                codec: xb_anvil.CODEC_ZLIB,
+            }),
+        })
+        let late = SaveJobResult { seq: 7u64, items: move late_items }
+        handle_save_result(mut srv, move late)
+        assert srv.tickets.phase_of(p_inflight) == .FlushingClean
+        assert srv.save_work.outstanding_seq.is_none()
+    }
+}

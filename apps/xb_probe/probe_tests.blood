@@ -1,0 +1,149 @@
+namespace xb_probe
+
+test "cli version and usage dispatch" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let rc = run_cli(["version"])
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "xbeichen-probe 0.1.0 mc=26.4 protocol=778\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli([]) == 2u8
+        assert run_cli(["nonexistent"]) == 2u8
+    }
+}
+
+test "cli math subcommand emits deterministic digests" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let rc = run_cli(["math", "42"])
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("math_seed=42\n")
+        assert out.contains("sin_table len=65536 fnv1a=")
+        assert out.contains("palette bits=1 count=128 words=2 ok=true")
+        assert out.contains("palette bits=15 count=128 words=32 ok=true")
+        assert out.contains("aabb ")
+        assert run_cli(["math", "not_a_num"]) == 2u8
+    }
+}
+
+test "cli rng-trace writes v2 trace into MemFs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let rc = run_cli(["rng-trace", "42", "9", "/trace.txt"])
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("rng_trace seed=42 draws=9 records=108")
+        let trace = std.sys.Fs.read_text("/trace.txt")?
+        assert trace.starts_with("case 0\n")
+        assert trace.contains("draw case=0 tick=0 dim=minecraft:overworld sub=random subj=legacy stream=legacy idx=0 kind=int val=-1170105035 ")
+        assert trace.contains("subj=xoroshiro stream=xoroshiro idx=0 kind=int val=1774573855 ")
+        assert trace.contains("subj=wg_deco stream=worldgen idx=0 kind=bits32 ")
+    }
+}
+
+test "cli nbt roundtrip validate and snbt over MemFs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.write_text("/in.snbt", "{z: 1b, a: 'hello', nested: {b: 2s, a: 3i}}")?
+        let rc = run_cli(["nbt", "snbt-canonical", "/in.snbt"])
+        assert rc == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out == "{a:\"hello\",nested:{a:3,b:2s},z:1b}\n"
+
+        // Binary named + network round-trip + validate
+        let root = xb_nbt.NbtCompound.new()
+        root.put_str("name", "probe")
+        root.put_int("n", 778)
+        let named_buf = std.bytes.Bytes.new()
+        xb_nbt.encode_named("root", root, mut named_buf)?
+        let named_bytes = std.bytes.Bytes.into_vec(move named_buf)
+        std.sys.Fs.write("/named.bin", named_bytes)?
+
+        let net_buf = std.bytes.Bytes.new()
+        xb_nbt.encode_network(root, mut net_buf)?
+        let net_bytes = std.bytes.Bytes.into_vec(move net_buf)
+        std.sys.Fs.write("/net.bin", net_bytes)?
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["nbt", "validate-network", "/net.bin"]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text()?).starts_with("ok ")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["nbt", "validate-named", "/named.bin"]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text()?).starts_with("ok ")
+
+        assert run_cli(["nbt", "roundtrip-named", "/named.bin", "/named_out.bin"]) == 0u8
+        assert std.sys.Fs.read("/named_out.bin")? == named_bytes
+
+        assert run_cli(["nbt", "roundtrip-network", "/net.bin", "/net_out.bin"]) == 0u8
+        assert std.sys.Fs.read("/net_out.bin")? == net_bytes
+
+        assert run_cli(["nbt", "roundtrip-zlib", "/named.bin", "/named.zlib"]) == 0u8
+        assert run_cli(["nbt", "roundtrip-gzip", "/named.bin", "/named.gz"]) == 0u8
+
+        // Corrupt input must exit non-zero without trapping
+        std.sys.Fs.write("/bad.bin", [10u8, 8u8, 0u8, 100u8])?
+        assert run_cli(["nbt", "validate-network", "/bad.bin"]) == 1u8
+    }
+}
+
+test "cli data summary and lookups over MemFs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/v/data")?
+        std.sys.write_text(
+            "/v/meta.json",
+            r#"{"name":"26.4","id":"26.4","world_version":5136,"protocol_version":778,"stable":true,"pack_version":{"resource":"104.0","data":"129.0"}}"#,
+        )?
+        std.sys.write_text(
+            "/v/data/blocks.json",
+            r#"{"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid"],"blocks":[{"id":0,"name":"minecraft:air","default_state":0,"state_min":0,"state_max":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"has_block_entity":false,"property_keys":[],"property_values":[]}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false]]}"#,
+        )?
+        std.sys.write_text(
+            "/v/data/items.json",
+            r#"{"items":[{"id":0,"name":"minecraft:air","max_stack_size":64,"components":"{}"}]}"#,
+        )?
+        std.sys.write_text(
+            "/v/data/entities.json",
+            r#"{"entities":[{"id":0,"name":"minecraft:pig","width":0.9,"height":0.9,"eye_height":0.765,"category":"creature","client_tracking_range":10,"update_interval":3,"fire_immune":false,"can_summon":true,"can_serialize":true}]}"#,
+        )?
+        std.sys.write_text(
+            "/v/data/packets.json",
+            r#"{"handshake":{"serverbound":{"minecraft:intention":{"protocol_id":0}}}}"#,
+        )?
+        std.sys.write_text(
+            "/v/data/registries.json",
+            r#"{"minecraft:block":{"protocol_id":0,"default":"minecraft:air","entries":{"minecraft:air":{"protocol_id":0}}}}"#,
+        )?
+        std.sys.write_text(
+            "/v/data/tags.json",
+            r#"{"minecraft:block":{"minecraft:air":[0]}}"#,
+        )?
+
+        assert run_cli(["data", "/v", "summary"]) == 0u8
+        let sum = std.sys.Stdio.Capture.stdout_text()?
+        assert sum.contains("\"version\":\"26.4\"")
+        assert sum.contains("\"protocol_version\":778")
+        assert sum.contains("\"registry_entry_count\":1")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["data", "/v", "lookup-state", "0"]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text()?).contains("name=minecraft:air")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["data", "/v", "lookup-block", "air"]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text()?).contains("id=0 name=minecraft:air")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["data", "/v", "lookup-packet", "handshake", "serverbound", "minecraft:intention"]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text()?) == "0\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["data", "/v", "lookup-tag", "block", "air", "0"]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text()?) == "true\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["data", "/v", "verify-dump", "7", "4"]) == 0u8
+        let dump = std.sys.Stdio.Capture.stdout_text()?
+        assert dump.contains("counts blocks=1 states=1 items=1 entities=1 packets=1 registries=1 registry_entries=1 tag_registries=1 tags=1\n")
+    }
+}

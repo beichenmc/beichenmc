@@ -1,0 +1,2586 @@
+/// Stage 7 SNBT `/data` get/merge/modify/remove, text components, item/block/entity
+/// compound serialization, and item/block predicate helpers.
+namespace xb_server
+
+priv fn items_reg_view(srv: ServerState) -> Option<view xb_data.ItemRegistry> {
+    match srv.item_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+}
+
+priv fn s7_data_block_compound(
+    srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    bpos: xb_math.BlockPos,
+) -> xb_nbt.NbtCompound {
+    let comp = xb_nbt.NbtCompound.new()
+    let state_id = cmd_world_get_block(srv, dim, bpos)
+    let bname = s6_block_name_for_state(srv, state_id)
+    let is_comparator = bname == "minecraft:comparator"
+    let is_sculk_shrieker = bname == "minecraft:sculk_shrieker"
+    let is_sculk_sensor = bname == "minecraft:sculk_sensor" || bname == "minecraft:calibrated_sculk_sensor"
+    comp.put_str("id", move bname)
+    if is_comparator {
+        comp.put_int("OutputSignal", srv.stage6.redstone.comparator_output_at(bpos).to_i32())
+        comp.put_int("x", bpos.x)
+        comp.put_int("y", bpos.y)
+        comp.put_int("z", bpos.z)
+        comp.put_compound("components", xb_nbt.NbtCompound.new())
+    }
+    if is_sculk_shrieker {
+        let warn: i32 = 0i32
+        if srv.stage8.shriekers.lookup(bpos.pack_long()) is .Some(pair) {
+            warn = pair.1.to_i32()
+        }
+        comp.put_int("warning_level", warn)
+        comp.put_int("x", bpos.x)
+        comp.put_int("y", bpos.y)
+        comp.put_int("z", bpos.z)
+        comp.put_compound("components", xb_nbt.NbtCompound.new())
+    }
+    if is_sculk_sensor {
+        comp.put_int("last_vibration_frequency", 0)
+        comp.put_int("x", bpos.x)
+        comp.put_int("y", bpos.y)
+        comp.put_int("z", bpos.z)
+        comp.put_compound("components", xb_nbt.NbtCompound.new())
+    }
+    if s10_block_entity_nbt(srv, bpos) is .Some(own) {
+        return own
+    }
+    if srv.stage6.block_entities.get_view(bpos) is .Some(be) {
+        let be_comp = xb_block_entities.encode_block_entity_nbt(bpos, be, items_reg_view(srv))
+        let keys = be_comp.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if be_comp.get_cloned(k) is .Some(tag) {
+                comp.insert(k.clone(), move tag)
+            }
+        }
+    }
+    comp
+}
+
+priv fn s7_data_storage_compound(srv: ServerState, id: str) -> xb_nbt.NbtCompound {
+    match srv.stage7.scoreboard.get_storage(id) {
+        .Some(c) => c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+}
+
+priv fn s7_data_entity_compound(srv: ServerState, eid: i32) -> xb_nbt.NbtCompound {
+    if pb_live_entity_nbt(srv, eid) is .Some(comp) {
+        // What would be saved, plus the few keys only commands read here.
+        let vehicle = srv.stage8.mobs.kind_of(eid.cast_unsigned()) is .Some(vk) && (vk == .Boat || vk == .Minecart)
+        let shown = s7_build_entity_compound(srv, eid)
+        let keys = shown.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if comp.contains(k) || k == "FallDistance" || k == "NoAI" || k == "Age" {
+                continue
+            }
+            if vehicle && (k == "AbsorptionAmount" || k == "Health" || k == "HurtTime" || k == "PersistenceRequired") {
+                continue
+            }
+            if shown.get_cloned(k) is .Some(tag) {
+                comp.insert(k.clone(), move tag)
+            }
+        }
+        let _ = comp.remove("id")
+        return comp
+    }
+    let comp = s7_build_entity_compound(srv, eid)
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(ps) {
+            pb_build_player_root(srv, ps, mut comp)
+            let _ = comp.remove("FallDistance")
+            let _ = comp.remove("NoAI")
+        }
+    }
+    let _ = comp.remove("id")
+    comp
+}
+
+/// Parses an ItemStack-shaped NBT compound (`id`, `count`, `components`).
+priv fn s7_nbt_item_stack(srv: ServerState, comp: xb_nbt.NbtCompound) -> xb_menu.ItemStack {
+    let .Some(id_name) = comp.get_str("id") else {
+        return xb_menu.ItemStack.empty()
+    }
+    let cnt: i32 = comp.get_int("count") ?? 1i32
+    if cnt <= 0 {
+        return xb_menu.ItemStack.empty()
+    }
+    let c8: u8 = if cnt > 255 { 255u8 } else { cnt.to_u8() }
+    let st_opt = new_item_stack_by_name(srv, id_name, c8)
+    let .Some(st) = st_opt else {
+        return xb_menu.ItemStack.empty()
+    }
+    if comp.get_compound("components") is .Some(comps) {
+        st.components = xb_nbt.clone_compound(comps)
+    }
+    xb_menu.extract_enchants_from_components(mut st)
+    st
+}
+
+/// Returns a vanilla error text for an item spec, or `""` when it is valid.
+pub fn s7_item_spec_error(srv: ServerState, spec: str) -> str {
+    let s = spec.trim()
+    let open = s7_find_opt(s, "[") ?? s.len()
+    let id = s[0..open].trim()
+    if resolve_item_id(srv, id).is_none() {
+        return "Unknown item '$id'"
+    }
+    let .Some(st) = s7_parse_item_spec(srv, spec, 1u32) else {
+        return "Malformed item"
+    }
+    if st.components.get_int("minecraft:max_stack_size") is .Some(v) {
+        if v < 1 || v > 99 {
+            return "Malformed 'minecraft:max_stack_size' component: 'Value must be within range [1;99]: $v'"
+        }
+    }
+    let mss = xb_menu.max_stack_size(st).to_i32()
+    let md = if st.components.get_int("minecraft:max_damage") is .Some(v) {
+        v
+    } else {
+        menu_item_max_damage(srv, st.item_id).to_i32()
+    }
+    if md > 0 && mss > 1 {
+        return "Malformed item: 'Item cannot be both damageable and stackable'"
+    }
+    ""
+}
+
+/// Parses a raw item spec `id[component=value,...]` into a stack.
+priv fn s7_parse_item_spec(
+    srv: ServerState,
+    spec: str,
+    count: u32,
+) -> Option<xb_menu.ItemStack> {
+    let s = spec.trim()
+    let id_end = if s.contains("[") {
+        let open = s.find("[") catch { NotFound => s.len() }
+        open
+    } else {
+        s.len()
+    }
+    let id = s[0..id_end].trim()
+    let is_air = id == "air" || id == "minecraft:air"
+    if is_air {
+        return .Some(xb_menu.ItemStack.empty())
+    }
+    let qty = if count == 0u32 { 1u32 } else if count > 255u32 { 255u32 } else { count }
+    let st_opt = new_item_stack_by_name(srv, id, qty.to_u8())
+    let .Some(st) = st_opt else {
+        return .None
+    }
+    if id_end < s.len() && s.ends_with("]") {
+        let inner = s[(id_end + 1u64)..(s.len() - 1u64)].trim()
+        if !inner.is_empty() {
+            let comps_opt = s7_parse_component_patch(inner)
+            let comps = match comps_opt {
+                .Some(c) => c,
+                .None => xb_nbt.NbtCompound.new(),
+            }
+            let ck = comps.keys_view()
+            for i in 0..ck.len() {
+                let k = ck[i]
+                if comps.get_cloned(k) is .Some(tag) {
+                    st.components.insert(k.clone(), move tag)
+                }
+            }
+        }
+    }
+    if st.components.get_int("minecraft:max_stack_size") is .Some(v) {
+        if v >= 1 && v <= 99 {
+            st.max_stack = v.to_u8()
+        }
+    }
+    if st.components.get_int("minecraft:max_damage") is .Some(v) {
+        if v > 0 {
+            st.max_damage = if v > 65535 { 65535u16 } else { v.to_u16() }
+        }
+    }
+    xb_menu.extract_typed_item_components(mut st)
+    .Some(st)
+}
+
+/// Parses `key=value,key=value` item component patch entries.
+priv fn s7_parse_component_patch(inner: str) -> Option<xb_nbt.NbtCompound> {
+    let out = xb_nbt.NbtCompound.new()
+    let n = inner.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let depth: u64 = 0u64
+    let in_str: u8 = 0u8
+    let esc = false
+    while i <= n {
+        let at_end = i >= n
+        if !at_end {
+            let b = inner.byte(i)
+            if in_str != 0u8 {
+                if esc {
+                    esc = false
+                } else if b == 92u8 {
+                    esc = true
+                } else if b == in_str {
+                    in_str = 0u8
+                }
+                i += 1u64
+                continue
+            }
+            if b == 34u8 || b == 39u8 {
+                in_str = b
+                i += 1u64
+                continue
+            }
+            if b == 123u8 || b == 91u8 {
+                depth += 1u64
+                i += 1u64
+                continue
+            }
+            if b == 125u8 || b == 93u8 {
+                if depth > 0u64 {
+                    depth -= 1u64
+                }
+                i += 1u64
+                continue
+            }
+            if b != 44u8 || depth != 0u64 {
+                i += 1u64
+                continue
+            }
+        }
+        let part = inner[start..i].trim()
+        if !part.is_empty() {
+            let eq_opt: Option<u64> = try {
+                .Some(part.find("=")?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            let tilde_opt: Option<u64> = try {
+                .Some(part.find("~")?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            let sep_opt: Option<u64> = match (eq_opt, tilde_opt) {
+                (.Some(a), .Some(b)) => .Some(if a < b { a } else { b }),
+                (.Some(a), .None) => .Some(a),
+                (.None, .Some(b)) => .Some(b),
+                (.None, .None) => .None,
+            }
+            let .Some(eq) = sep_opt else { return .None }
+            let raw_key = part[0..eq].trim()
+            let raw_val = part[(eq + 1u64)..part.len()].trim()
+            if raw_key.is_empty() || raw_val.is_empty() {
+                return .None
+            }
+            let key = if raw_key.contains(":") {
+                raw_key.clone()
+            } else {
+                "minecraft:$raw_key"
+            }
+            let tag_opt: Option<xb_nbt.NbtTag> = try {
+                .Some(xb_nbt.parse_snbt(raw_val)?)
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                },
+            }
+            let .Some(tag) = tag_opt else { return .None }
+            out.insert(move key, move tag)
+        }
+        i += 1u64
+        start = i
+    }
+    .Some(out)
+}
+
+priv fn s7_item_predicate_matches(
+    srv: ServerState,
+    st: xb_menu.ItemStack,
+    predicate: str,
+) -> bool {
+    if xb_menu.is_empty(st) {
+        return false
+    }
+    let p = predicate.trim()
+    let id_end = if p.contains("[") {
+        p.find("[") catch { NotFound => p.len() }
+    } else {
+        p.len()
+    }
+    let pid = p[0..id_end].trim()
+    if pid != "*" {
+        let want_id = resolve_item_id(srv, pid)
+        let .Some(wid) = want_id else { return false }
+        if st.item_id != wid {
+            return false
+        }
+    }
+    if id_end < p.len() && p.ends_with("]") {
+        let inner = p[(id_end + 1u64)..(p.len() - 1u64)].trim()
+        if !inner.is_empty() {
+            let comps_opt = s7_parse_component_patch(inner)
+            let .Some(comps) = comps_opt else { return false }
+            let keys = comps.keys_view()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if comps.get_cloned(k) is .Some(tag) {
+                    if !xb_nbt.compare_nbt(tag, st.components.get_view(k)) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn s7_block_slot_stack(
+    srv: ServerState,
+    bpos: xb_math.BlockPos,
+    slot: str,
+) -> Option<xb_menu.ItemStack> {
+    let idx_opt = s7_container_slot_index(slot, 256u64)
+    let .Some(idx) = idx_opt else { return .None }
+    let .Some(be) = srv.stage6.block_entities.get_view(bpos) else { return .None }
+    match be {
+        .Chest(c) | .Barrel(c) | .ShulkerBox(c) => {
+            if idx < c.slots.len() {
+                if c.slots.get_cloned(idx) is .Some(st) {
+                    if !xb_menu.is_empty(st) {
+                        return .Some(st)
+                    }
+                }
+            }
+            .None
+        },
+        .Hopper(h) => {
+            if idx < h.slots.len() {
+                if h.slots.get_cloned(idx) is .Some(st) {
+                    if !xb_menu.is_empty(st) {
+                        return .Some(st)
+                    }
+                }
+            }
+            .None
+        },
+        .Furnace(f) => {
+            if idx == 0u64 && !xb_menu.is_empty(f.input) {
+                return .Some(xb_menu.clone_stack(f.input))
+            }
+            if idx == 1u64 && !xb_menu.is_empty(f.fuel) {
+                return .Some(xb_menu.clone_stack(f.fuel))
+            }
+            if idx == 2u64 && !xb_menu.is_empty(f.output) {
+                return .Some(xb_menu.clone_stack(f.output))
+            }
+            .None
+        },
+        .Dispenser(d) | .Dropper(d) => {
+            if idx < d.slots.len() {
+                if d.slots.get_cloned(idx) is .Some(st) {
+                    if !xb_menu.is_empty(st) {
+                        return .Some(st)
+                    }
+                }
+            }
+            .None
+        },
+        .Crafter(c) => {
+            if idx < c.slots.len() {
+                if c.slots.get_cloned(idx) is .Some(st) {
+                    if !xb_menu.is_empty(st) {
+                        return .Some(st)
+                    }
+                }
+            }
+            .None
+        },
+        .BrewingStand(bs) => {
+            if idx < 3u64 {
+                if idx < bs.bottles.len() {
+                    if bs.bottles.get_cloned(idx) is .Some(st) {
+                        if !xb_menu.is_empty(st) {
+                            return .Some(st)
+                        }
+                    }
+                }
+                return .None
+            }
+            if idx == 3u64 && !xb_menu.is_empty(bs.ingredient) {
+                return .Some(xb_menu.clone_stack(bs.ingredient))
+            }
+            if idx == 4u64 && !xb_menu.is_empty(bs.blaze_powder) {
+                return .Some(xb_menu.clone_stack(bs.blaze_powder))
+            }
+            .None
+        },
+        .Lectern(l) => {
+            if idx == 0u64 && !xb_menu.is_empty(l.book) {
+                return .Some(xb_menu.clone_stack(l.book))
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn s7_entity_slot_stack(srv: ServerState, eid: i32, slot: str) -> Option<xb_menu.ItemStack> {
+    let low = xb_commands.ascii_lower_str(slot.trim())
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if s7_parse_enderchest_slot(low) is .Some(ec_idx) {
+            if s7_get_enderchest_slot(srv, cid, ec_idx) is .Some(st) {
+                if !xb_menu.is_empty(st) {
+                    return .Some(st)
+                }
+            }
+            return .None
+        }
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if s7_parse_item_slot(low, s.inventory) is .Some(idx) {
+                if idx < s.inventory.slots.len() {
+                    if s.inventory.slots.get_cloned(idx) is .Some(st) {
+                        if !xb_menu.is_empty(st) {
+                            return .Some(st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if low.starts_with("container.") {
+        if s7_container_slot_index(low, 256u64) is .Some(idx) {
+            if srv.stage6.cart_items.get_view(eid) is .Some(slots) {
+                if idx < slots.len() {
+                    if slots.get_cloned(idx) is .Some(st) {
+                        if !xb_menu.is_empty(st) {
+                            return .Some(st)
+                        }
+                    }
+                }
+            }
+            let ueid = eid.cast_unsigned()
+            if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(extra) {
+                if extra.get_list("Inventory") is .Some(inv) {
+                    for i in 0..inv.len() {
+                        if inv.get_compound(i) is .Some(ic) {
+                            let islot: i32 = match ic.get_byte("Slot") {
+                                .Some(b) => b.to_i32(),
+                                .None => ic.get_int("Slot") ?? 0i32,
+                            }
+                            if islot.to_u64() == idx {
+                                let st = s7_nbt_item_stack(srv, ic)
+                                if !xb_menu.is_empty(st) {
+                                    return .Some(st)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let ueid = eid.cast_unsigned()
+    if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(extra) {
+        if extra.get_compound("equipment") is .Some(eq) {
+            let eq_key = match low {
+                "weapon.mainhand" | "mainhand" => "mainhand",
+                "weapon.offhand" | "offhand" => "offhand",
+                "armor.head" | "head" => "head",
+                "armor.chest" | "chest" => "chest",
+                "armor.legs" | "legs" => "legs",
+                "armor.feet" | "feet" => "feet",
+                "saddle" => "saddle",
+                "body" => "body",
+                _ => "",
+            }
+            if !eq_key.is_empty() {
+                if eq.get_compound(eq_key) is .Some(ic) {
+                    let st = s7_nbt_item_stack(srv, ic)
+                    if !xb_menu.is_empty(st) {
+                        return .Some(st)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn s7_if_items_entity_count(
+    mut srv: ServerState,
+    target: xb_commands.EntitySelector,
+    slot: str,
+    predicate: str,
+    ctx: CmdExecCtx,
+) -> u64 {
+    let total: u64 = 0u64
+    let slots = s7_expand_item_slots(slot, false)
+    let eids = resolve_selector_entities(mut srv, target, ctx)
+    for i in 0..eids.len() {
+        for si in 0..slots.len() {
+            if s7_entity_slot_stack(srv, eids[i], slots[si]) is .Some(st) {
+                if s7_item_predicate_matches(srv, st, predicate) {
+                    total += st.count.to_u64()
+                }
+            }
+        }
+    }
+    total
+}
+
+priv fn s7_if_items_block_count(
+    srv: ServerState,
+    pos: xb_commands.Coord3,
+    slot: str,
+    predicate: str,
+    ctx: CmdExecCtx,
+) -> u64 {
+    let total: u64 = 0u64
+    let bpos = s7_resolve_block_pos(pos, ctx)
+    let slots = s7_expand_item_slots(slot, true)
+    for si in 0..slots.len() {
+        if s7_block_slot_stack(srv, bpos, slots[si]) is .Some(st) {
+            if s7_item_predicate_matches(srv, st, predicate) {
+                total += st.count.to_u64()
+            }
+        }
+    }
+    total
+}
+
+priv fn s7_atan2(y: f64, x: f64) -> f64 {
+    if x == 0.0 && y == 0.0 {
+        return 0.0
+    }
+    let len = (x * x + y * y).sqrt()
+    let c = std.f64.clamp(x / len, -1.0, 1.0)
+    let a = std.f64.acos(c)
+    if y < 0.0 {
+        -a
+    } else {
+        a
+    }
+}
+
+priv fn s7_look_angles(ox: f64, oy: f64, oz: f64, tx: f64, ty: f64, tz: f64) -> (f32, f32) {
+    let dx = tx - ox
+    let dy = ty - (oy + 1.62)
+    let dz = tz - oz
+    let horiz = (dx * dx + dz * dz).sqrt()
+    let yaw_deg = s7_atan2(-dx, dz) * 180.0 / 3.141592653589793
+    let pitch_deg = -s7_atan2(dy, horiz) * 180.0 / 3.141592653589793
+    (yaw_deg.to_f32(), pitch_deg.to_f32())
+}
+
+priv fn s7_nbt_path_parse(raw: str) -> Option<xb_commands.NbtPath> {
+    let parsed: Option<xb_commands.NbtPath> = try {
+        .Some(xb_commands.parse_nbt_path(raw)?)
+    } catch {
+        xb_commands.ParseError { .. } => .None,
+    }
+    parsed
+}
+
+priv fn s7_dim_name_id(raw: str) -> Option<xb_survival.SurvivalDim> {
+    let n = if raw.starts_with("minecraft:") {
+        raw[10..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    match n {
+        "overworld" => .Some(.Overworld),
+        "the_nether" | "nether" => .Some(.Nether),
+        "the_end" | "end" => .Some(.TheEnd),
+        _ => .None,
+    }
+}
+
+priv fn s7_biome_at(srv: ServerState, dim: xb_survival.SurvivalDim, bpos: xb_math.BlockPos) -> str {
+    let name = ns_biome_name(srv, s8_dim_to_u8(dim), bpos)
+    if name.is_empty() { "minecraft:plains" } else { name }
+}
+
+
+// ---------------------------------------------------------------------------
+// SNBT data get, item/XP/attribute/enchant/damage/difficulty helpers
+// ---------------------------------------------------------------------------
+
+priv fn s7_find_from_opt(s: str, needle: str, from: u64) -> Option<u64> {
+    try {
+        .Some(s.find_from(needle, from)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+priv fn s7_nbt_path_step(move tag: xb_nbt.NbtTag, path: str, pos: u64) -> Option<xb_nbt.NbtTag> {
+    let n = path.len()
+    let i = pos
+    while i < n && path.byte(i) == 46u8 {
+        i += 1u64
+    }
+    if i >= n {
+        return .Some(tag)
+    }
+    if path.byte(i) == 91u8 { // '['
+        let .Some(close) = s7_find_from_opt(path, "]", i + 1u64) else {
+            return .None
+        }
+        let inner = path[(i + 1u64)..close].trim()
+        let idx_opt: Option<u64> = try {
+            .Some(std.num.parse_u64(inner)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None,
+        }
+        let .Some(idx) = idx_opt else { return .None }
+        return match tag {
+            .List(l) => match l.get_cloned(idx) {
+                .Some(item) => s7_nbt_path_step(move item, path, close + 1u64),
+                .None => .None,
+            },
+            _ => .None,
+        }
+    }
+    let start = i
+    let j = i
+    while j < n && path.byte(j) != 46u8 && path.byte(j) != 91u8 {
+        j += 1u64
+    }
+    let key = path[start..j].clone()
+    let next_opt: Option<xb_nbt.NbtTag> = match tag {
+        .Compound(c) => c.get_cloned(key),
+        _ => .None,
+    }
+    let .Some(next) = next_opt else { return .None }
+    s7_nbt_path_step(move next, path, j)
+}
+
+priv fn s7_nbt_path_get(move root: xb_nbt.NbtCompound, path: str) -> Option<xb_nbt.NbtTag> {
+    s7_nbt_path_step(.Compound(root), path, 0u64)
+}
+
+priv fn s7_put_vec3(mut comp: xb_nbt.NbtCompound, move key: str, x: f64, y: f64, z: f64) {
+    let l = xb_nbt.NbtList.new()
+    l.push(.Double(x))
+    l.push(.Double(y))
+    l.push(.Double(z))
+    comp.put_list(move key, move l)
+}
+
+priv fn s7_put_tags(mut comp: xb_nbt.NbtCompound, srv: ServerState, eid: i32) {
+    let tags = xb_nbt.NbtList.new()
+    if srv.stage7.entity_tags.get_view(eid) is .Some(tset) {
+        let tv = tset.items_view()
+        for i in 0..tv.len() {
+            tags.push(.String(tv[i].clone()))
+        }
+    }
+    if tags.is_empty() {
+        let _ = comp.remove("Tags")
+    } else {
+        comp.put_list("Tags", move tags)
+    }
+}
+
+priv fn s7_effect_name(kind: xb_player.EffectKind) -> str {
+    "minecraft:${kind.registry_name()}"
+}
+
+/// Title-cases a registry path (`zombie_villager` -> `Zombie Villager`).
+priv fn s7_title_case(raw: str) -> str {
+    let n = if raw.starts_with("minecraft:") {
+        raw[10..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let cap_next = true
+    for i in 0..n.len() {
+        let b = n.byte(i)
+        if b == 95u8 {
+            out.push_byte(32u8)
+            cap_next = true
+        } else if cap_next {
+            if b >= 97u8 && b <= 122u8 {
+                out.push_byte(b - 32u8)
+            } else {
+                out.push_byte(b)
+            }
+            cap_next = false
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Vanilla command-syntax error: message plus the last 10 characters of the input
+/// before the failure cursor, marked with `<--[HERE]` (`CommandSyntaxException`).
+pub fn s7_error_reply(raw: str, message: str, cursor: u64) -> str {
+    let n = raw.len()
+    let c = if cursor > n { n } else { cursor }
+    let incomplete = c >= n
+        && (message == "Expected whitespace to end one argument, but found trailing data"
+            || message.starts_with("Expected ")
+            || message == "Unexpected trailing arguments")
+    let msg = if incomplete {
+        "Unknown or incomplete command. See below for error"
+    } else {
+        message.clone()
+    }
+    xb_commands.ocm_format_parse_error_text(raw, msg, c.to_i64())
+}
+
+/// The last word of a command line.
+priv fn s7_first_token_from_end(line: str) -> str {
+    let n = line.len()
+    while n > 0u64 {
+        if line.byte(n - 1u64) == 32u8 {
+            break
+        }
+        n -= 1u64
+    }
+    line[n..line.len()].clone()
+}
+
+/// Vanilla-style context for handler errors that vanilla raises while parsing an
+/// argument (registry lookups, enum values, item specs). Other handler errors
+/// (malformed items, particle options, non-summonable entities) carry no context.
+pub fn s7_handler_error_reply(raw: str, reply: str) -> str {
+    if reply.contains("<--[HERE]") || reply.contains("\n") {
+        return reply.clone()
+    }
+    let n = raw.len()
+    let quote_from: u64 = if reply.starts_with("Can't ") { 5u64 } else { 0u64 }
+    let token: Option<str> = match s7_find_opt(reply[quote_from..reply.len()], "'") {
+        .Some(rel0) => {
+            let a = rel0 + quote_from
+            match s7_find_opt(reply[(a + 1u64)..reply.len()], "'") {
+                .Some(rel) => {
+                    let b = rel + a + 1u64
+                    .Some(reply[(a + 1u64)..b].clone())
+                },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+    let cursor: Option<u64> = if reply.starts_with("Can't find element '") {
+        match token {
+            .Some(t) => match s7_find_opt(raw, t) {
+                .Some(p) => .Some(p + t.len()),
+                .None => {
+                    if t.starts_with("minecraft:") {
+                        let bare = t[10..t.len()].clone()
+                        match s7_find_opt(raw, bare) {
+                            .Some(p) => .Some(p + bare.len()),
+                            .None => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                },
+            },
+            .None => .None,
+        }
+    } else if reply.starts_with("Unknown game mode '")
+        || reply.starts_with("Unknown color '")
+        || reply.starts_with("Unknown display slot '")
+    {
+        match token {
+            .Some(t) => match s7_find_opt(raw, t) {
+                .Some(p) => .Some(p + t.len()),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else if reply.starts_with("Unknown item '") || reply.starts_with("Unknown block type '") {
+        match token {
+            .Some(t) => s7_find_opt(raw, t),
+            .None => .None,
+        }
+    } else if reply.starts_with("Unknown particle '") {
+        match token {
+            .Some(t) => match s7_find_opt(raw, t) {
+                .Some(p) => .Some(p + t.len()),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else if reply == "Incorrect argument for command" {
+        let trimmed = raw.trim()
+        match s7_find_opt(trimmed, " ") {
+            .Some(_) => {
+                let tok = s7_first_token_from_end(trimmed)
+                match s7_find_opt(raw, tok) {
+                    .Some(p) => .Some(p),
+                    .None => .None,
+                }
+            },
+            .None => .Some(0u64),
+        }
+    } else if reply.starts_with("Malformed 'minecraft:max_stack_size'") {
+        match s7_find_opt(raw, "max_stack_size=") {
+            .Some(p) => .Some(p + 15u64),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let .Some(c0) = cursor else { return reply.clone() }
+    let c = if c0 > n { n } else { c0 }
+    let start = if c > 10u64 { c - 10u64 } else { 0u64 }
+    let tail = raw[start..n].clone()
+    if start > 0u64 {
+        "$reply\n...$tail<--[HERE]"
+    } else {
+        "$reply\n$tail<--[HERE]"
+    }
+}
+
+/// Loads the vanilla English translation table from parsed `en_us.json` text.
+priv fn s7_load_lang_from_text(mut s7: Stage7State, text: str) {
+    let lang_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    if lang_opt is .Some(v) {
+        match v {
+            .Object { keys, .. } => {
+                s7.lang.clear()
+                for i in 0..keys.len() {
+                    let k = keys[i].clone()
+                    if v.get_view(k) is .Some(fv) {
+                        if fv.as_str() is .Some(s) {
+                            s7.lang.insert(keys[i].clone(), s.clone())
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Vanilla translation for `key`, or `""` when neither the language file nor
+/// the built-in English templates have an entry.
+pub fn s7_lang(srv: ServerState, key: str) -> str {
+    match srv.stage7.lang.get_cloned(key) {
+        .Some(v) => v,
+        .None => match s7_lang_builtin(key) {
+            .Some(v) => v,
+            .None => "",
+        },
+    }
+}
+
+/// Decimal text for a `u64` command argument.
+pub fn s7_num(v: u64) -> str {
+    let b = std.text.Builder.with_capacity(24u64)
+    b.push_u64(v)
+    b.finish()
+}
+
+/// Decimal text for an `i32` command argument.
+pub fn s7_num_i32(v: i32) -> str {
+    let b = std.text.Builder.with_capacity(24u64)
+    b.push_i64(v.to_i64())
+    b.finish()
+}
+
+/// Formats a translation template with `%s` / `%N$s` positional arguments.
+pub fn s7_lang_format(template: str, args: [str]) -> str {
+    if !template.contains("%") {
+        return template.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(template.len() + 16u64)
+    let n = template.len()
+    let i = 0u64
+    let next_arg = 0u64
+    while i < n {
+        let b = template.byte(i)
+        if b != 37u8 {
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if i + 1u64 < n && template.byte(i + 1u64) == 37u8 {
+            out.push_byte(37u8)
+            i += 2u64
+            continue
+        }
+        let j = i + 1u64
+        let idx = 0u64
+        let has_idx = false
+        while j < n {
+            let d = template.byte(j)
+            if d >= 48u8 && d <= 57u8 {
+                idx = idx * 10u64 + (d - 48u8).to_u64()
+                has_idx = true
+                j += 1u64
+            } else {
+                break
+            }
+        }
+        if has_idx && j < n && template.byte(j) == 36u8 {
+            j += 1u64
+        }
+        if j < n && template.byte(j) == 115u8 {
+            let ai = if has_idx {
+                if idx > 0u64 { idx - 1u64 } else { 0u64 }
+            } else {
+                next_arg
+            }
+            if ai < args.len() {
+                out.push_str(args[ai])
+            }
+            if !has_idx {
+                next_arg += 1u64
+            }
+            i = j + 1u64
+        } else {
+            out.push_byte(37u8)
+            i += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Translation for `key` formatted with `args`, falling back to the key itself.
+pub fn s7_tr(srv: ServerState, key: str, args: [str]) -> str {
+    let tpl = s7_lang(srv, key)
+    if tpl.is_empty() {
+        return key.clone()
+    }
+    s7_lang_format(tpl, args)
+}
+
+priv fn s7_component_extra(srv: ServerState, c: xb_nbt.NbtCompound, base: str) -> str {
+    if c.get_list("extra") is .Some(l) {
+        let out = std.bytes.Bytes.new()
+        out.push_str(base)
+        for i in 0..l.len() {
+            if l.get_cloned(i) is .Some(child) {
+                out.push_str(s7_component_plain_lang(srv, child))
+            }
+        }
+        return out.into_str_lossy()
+    }
+    base.clone()
+}
+
+/// Resolves a text-component NBT tag to plain text, translating `translate` keys.
+pub fn s7_component_plain_lang(srv: ServerState, tag: xb_nbt.NbtTag) -> str {
+    match tag {
+        .String(s) => s.clone(),
+        .Compound(c) => {
+            if c.get_str("text") is .Some(t) {
+                return s7_component_extra(srv, c, t)
+            }
+            if c.get_str("translate") is .Some(t) {
+                let base = if srv.stage7.lang.get_cloned(t) is .Some(tpl) {
+                    let args: Vec<str> = []
+                    if c.get_list("with") is .Some(l) {
+                        for i in 0..l.len() {
+                            if l.get_cloned(i) is .Some(child) {
+                                args.push(s7_component_plain_lang(srv, child))
+                            }
+                        }
+                    }
+                    let filled = s7_lang_format(tpl, args.view_of())
+                    filled
+                } else {
+                    t.clone()
+                }
+                return s7_component_extra(srv, c, base)
+            }
+            let empty = ""
+            s7_component_extra(srv, c, empty)
+        },
+        .List(l) => {
+            let b = std.bytes.Bytes.new()
+            for i in 0..l.len() {
+                if l.get_cloned(i) is .Some(child) {
+                    b.push_str(s7_component_plain_lang(srv, child))
+                }
+            }
+            b.into_str_lossy()
+        },
+        _ => "",
+    }
+}
+
+/// Parses a component argument (SNBT/JSON string or compound) and renders plain text.
+pub fn s7_component_from_raw(srv: ServerState, raw: str) -> str {
+    let s = raw.trim()
+    let tag_opt: Option<xb_nbt.NbtTag> = try {
+        .Some(xb_nbt.parse_snbt(s)?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    match tag_opt {
+        .Some(tag) => s7_component_plain_lang(srv, tag),
+        .None => s.clone(),
+    }
+}
+
+/// Vanilla translated display name for an entity registry id.
+pub fn s7_entity_type_display_name(srv: ServerState, raw: str) -> str {
+    let norm = if raw.contains(":") { raw.clone() } else { "minecraft:$raw" }
+    let n = if norm.starts_with("minecraft:") {
+        norm[10..norm.len()].clone()
+    } else {
+        norm.clone()
+    }
+    let key = "entity.minecraft.$n"
+    if srv.stage7.lang.get_cloned(key) is .Some(v) {
+        return v
+    }
+    match n {
+        "tnt" => "TNT",
+        "item" => "Item",
+        _ => s7_title_case(raw),
+    }
+}
+
+/// Extracts plain text from a text-component NBT tag.
+pub fn s7_text_component_plain(tag: xb_nbt.NbtTag) -> str {
+    match tag {
+        .String(s) => {
+            // Accept plain strings as-is; strip a simple {"text":"..."} JSON wrapper.
+            if s.starts_with("{\"text\":\"") && s.ends_with("\"}") {
+                s[9..(s.len() - 2u64)].clone()
+            } else {
+                s.clone()
+            }
+        },
+        .Compound(c) => {
+            if c.get_str("text") is .Some(t) {
+                return t.clone()
+            }
+            if c.get_str("translate") is .Some(t) {
+                return t.clone()
+            }
+            if c.get_list("extra") is .Some(l) {
+                let out = std.bytes.Bytes.new()
+                for i in 0..l.len() {
+                    if l.get_cloned(i) is .Some(child) {
+                        out.push_str(s7_text_component_plain(child))
+                    }
+                }
+                return out.into_str_lossy()
+            }
+            ""
+        },
+        .List(l) => {
+            let out = std.bytes.Bytes.new()
+            for i in 0..l.len() {
+                if l.get_cloned(i) is .Some(child) {
+                    out.push_str(s7_text_component_plain(child))
+                }
+            }
+            out.into_str_lossy()
+        },
+        _ => "",
+    }
+}
+
+/// Vanilla `ItemStack.getHoverName()` for a live stack (custom name wins).
+pub fn s7_item_display_name(srv: ServerState, st: xb_menu.ItemStack) -> str {
+    if item_component_tag(srv, st, "minecraft:custom_name") is .Some(cn) {
+        let plain = s7_component_plain_lang(srv, cn)
+        if !plain.is_empty() {
+            return plain
+        }
+    }
+    if st.item_id == 0u32 {
+        return "Air"
+    }
+    let id = item_name_by_id(srv, st.item_id)
+    let n = if id.starts_with("minecraft:") {
+        id[10..id.len()].clone()
+    } else {
+        id.clone()
+    }
+    if n == "written_book" {
+        if item_component_tag(srv, st, "minecraft:written_book_content") is .Some(bc) {
+            match bc {
+                .Compound(c) => {
+                    if c.get_cloned("title") is .Some(tt) {
+                        let t = s7_component_plain_lang(srv, tt)
+                        if !t.is_empty() {
+                            return t
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    if n == "potion" || n == "splash_potion" || n == "lingering_potion" || n == "tipped_arrow" {
+        let eff = if item_component_tag(srv, st, "minecraft:potion_contents") is .Some(pc) {
+            match pc {
+                .Compound(c) => match c.get_str("potion") {
+                    .Some(p) => {
+                        if p.starts_with("minecraft:") { p[10..p.len()].clone() } else { p.clone() }
+                    },
+                    .None => "empty",
+                },
+                _ => "empty",
+            }
+        } else {
+            "empty"
+        };
+        let key = "item.minecraft.$n.effect.$eff"
+        if srv.stage7.lang.get_cloned(key) is .Some(v) {
+            return v
+        }
+        let empty_key = "item.minecraft.$n.effect.empty"
+        if srv.stage7.lang.get_cloned(empty_key) is .Some(v) {
+            return v
+        }
+    }
+    if item_component_tag(srv, st, "minecraft:item_name") is .Some(iname) {
+        let plain = s7_component_plain_lang(srv, iname)
+        if !plain.is_empty() {
+            return plain
+        }
+    }
+    let item_key = "item.minecraft.$n"
+    if srv.stage7.lang.get_cloned(item_key) is .Some(v) {
+        return v
+    }
+    let block_key = "block.minecraft.$n"
+    if srv.stage7.lang.get_cloned(block_key) is .Some(v) {
+        return v
+    }
+    match n {
+        "turtle_helmet" => "Turtle Shell",
+        "tnt" => "TNT",
+        _ => s7_title_case(id),
+    }
+}
+
+/// Vanilla translated display name for live entity `eid`.
+pub fn s7_entity_display_name(srv: ServerState, eid: i32) -> str {
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            return s.name.clone()
+        }
+    }
+    let ueid = eid.cast_unsigned()
+    if srv.stage8.mobs.kind_of(ueid) is .Some(k) {
+        if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(extra) {
+            if extra.get_cloned("CustomName") is .Some(cn) {
+                let plain = s7_component_plain_lang(srv, cn)
+                if !plain.is_empty() {
+                    return plain
+                }
+            }
+        }
+        if srv.stage8.vehicle_kinds.lookup(ueid) is .Some(vk) {
+            return s7_entity_type_display_name(srv, vk)
+        }
+        return s7_entity_type_display_name(srv, xb_mobs.mob_spec(k).registry_name)
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.entity_id == eid && e.alive {
+            return s7_entity_type_display_name(srv, s8_extra_registry_name(e.kind))
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let o = srv.stage8.xp_orbs[i]
+        if o.entity_id == eid && o.alive {
+            return "Experience Orb"
+        }
+    }
+    if srv.ground_stacks.get_view(eid) is .Some(stack) {
+        if !xb_menu.is_empty(stack) {
+            return s7_item_display_name(srv, stack)
+        }
+        return "Item"
+    }
+    let fb_n = srv.stage7.falling_blocks.len()
+    for i in 0..fb_n {
+        if srv.stage7.falling_blocks[i].entity_id == eid && srv.stage7.falling_blocks[i].alive {
+            return "Falling Block"
+        }
+    }
+    "Entity"
+}
+
+priv fn s7_enchant_roman(level: i32) -> str {
+    xb_commands.ocm_roman(level)
+}
+
+/// `Enchantment.getFullname`: description name plus roman level unless the
+/// enchantment is level 1 of a max-1 enchantment.
+priv fn s7_enchant_full_name(name: str, level: i32, max_level: i32) -> str {
+    let display = s7_title_case(name)
+    if level == 1i32 && max_level == 1i32 {
+        return display
+    }
+    "$display ${s7_enchant_roman(level)}"
+}
+
+priv fn s7_enchant_is_compatible(
+    reg: xb_menu.EnchantmentRegistry,
+    stack: xb_menu.ItemStack,
+    name: str,
+) -> bool {
+    let target = reg.id_of(name) ?? -1
+    if target < 0 {
+        return false
+    }
+    let needle = xb_menu.enchant_norm_ref(name)
+    for i in 0..stack.enchants.len() {
+        if stack.enchants.get_view(i) is .Some(e) {
+            let oid = reg.id_of(e.name) ?? -1
+            if oid >= 0 {
+                if !reg.compatible(target, oid) {
+                    return false
+                }
+            } else if e.name == needle {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// One `{id, count, components?}` item stack compound in 26.4 saved NBT form.
+/// Shared by entity NBT, block-entity `Items` and `/data get` (CONTAINERS reuses it).
+pub fn s7_item_stack_compound(srv: ServerState, st: xb_menu.ItemStack) -> xb_nbt.NbtCompound {
+    let c = xb_nbt.NbtCompound.new()
+    let iname = item_name_by_id(srv, st.item_id)
+    c.put_str("id", iname.clone())
+    c.put_int("count", st.count.to_i32())
+    let comps = xb_nbt.clone_compound(st.components)
+    if st.damage > 0u16 && !comps.contains("minecraft:damage") {
+        comps.put_int("minecraft:damage", st.damage.to_i32())
+    }
+    xb_menu.encode_enchant_component(mut comps, st, iname)
+    if st.potion_id > 0u8 && !comps.contains("minecraft:potion_contents") {
+        let pc = xb_nbt.NbtCompound.new()
+        pc.put_str("potion", s7_potion_name(st.potion_id))
+        comps.put_compound("minecraft:potion_contents", move pc)
+    }
+    if !comps.is_empty() {
+        c.put_compound("components", move comps)
+    }
+    c
+}
+
+/// Vanilla potion id (as stored in `ItemStack.potion_id`) → `minecraft:<name>`.
+pub fn s7_potion_name(id: u8) -> str {
+    match id {
+        1u8 => "minecraft:water",
+        2u8 => "minecraft:awkward",
+        3u8 => "minecraft:swiftness",
+        4u8 => "minecraft:strength",
+        5u8 => "minecraft:healing",
+        6u8 => "minecraft:regeneration",
+        7u8 => "minecraft:fire_resistance",
+        8u8 => "minecraft:long_swiftness",
+        9u8 => "minecraft:strong_swiftness",
+        10u8 => "minecraft:long_strength",
+        11u8 => "minecraft:strong_strength",
+        12u8 => "minecraft:strong_healing",
+        13u8 => "minecraft:long_regeneration",
+        14u8 => "minecraft:strong_regeneration",
+        15u8 => "minecraft:long_fire_resistance",
+        _ => "minecraft:water",
+    }
+}
+
+/// `minecraft:<name>` potion → vanilla potion id, or 0 when not a known vanilla potion.
+pub fn s7_potion_id_from_name(raw: str) -> u8 {
+    let n = if raw.starts_with("minecraft:") { raw[10..raw.len()] } else { raw }
+    match n {
+        "water" => 1u8,
+        "awkward" => 2u8,
+        "swiftness" => 3u8,
+        "strength" => 4u8,
+        "healing" => 5u8,
+        "regeneration" => 6u8,
+        "fire_resistance" => 7u8,
+        "long_swiftness" => 8u8,
+        "strong_swiftness" => 9u8,
+        "long_strength" => 10u8,
+        "strong_strength" => 11u8,
+        "strong_healing" => 12u8,
+        "long_regeneration" => 13u8,
+        "strong_regeneration" => 14u8,
+        "long_fire_resistance" => 15u8,
+        _ => 0u8,
+    }
+}
+
+priv fn s7_fill_player_compound(srv: ServerState, s: Session, mut comp: xb_nbt.NbtCompound) {
+    comp.put_str("id", "minecraft:player")
+    let ua: Vec<i32> = []
+    ua.push(((s.uuid.hi >> 32) & 0xFFFFFFFFu64).cast_signed().to_i32())
+    ua.push((s.uuid.hi & 0xFFFFFFFFu64).cast_signed().to_i32())
+    ua.push(((s.uuid.lo >> 32) & 0xFFFFFFFFu64).cast_signed().to_i32())
+    ua.push((s.uuid.lo & 0xFFFFFFFFu64).cast_signed().to_i32())
+    comp.put_int_array("UUID", move ua)
+    comp.put_str("Dimension", s10_dim_name(stage10_player_dim(srv.stage10, s.conn_id.raw)))
+    comp.put_float("Health", s.vitals.health)
+    comp.put_float("AbsorptionAmount", s.vitals.absorption)
+    comp.put_short("Air", s.vitals.air_supply.to_i16())
+    comp.put_short("Fire", s.vitals.fire_ticks.to_i16())
+    comp.put_float("FallDistance", s.fall_distance.to_f32())
+    comp.put_byte("OnGround", if s.on_ground { 1i8 } else { 0i8 })
+    s7_put_vec3(mut comp, "Pos", s.x, s.y, s.z)
+    s7_put_vec3(mut comp, "Motion", 0.0, 0.0, 0.0)
+    let rot = xb_nbt.NbtList.new()
+    rot.push(.Float(s.yaw))
+    rot.push(.Float(s.pitch))
+    comp.put_list("Rotation", move rot)
+    comp.put_int("foodLevel", s.vitals.food.food)
+    comp.put_float("foodSaturationLevel", s.vitals.food.saturation)
+    comp.put_float("foodExhaustionLevel", s.vitals.food.exhaustion)
+    comp.put_int("Score", s.score)
+    comp.put_int("XpLevel", s.xp_level)
+    comp.put_float("XpP", s.xp_progress)
+    comp.put_int("XpSeed", s.xp_seed)
+    comp.put_int("XpTotal", s.xp_total)
+    comp.put_short("HurtTime", s.hurt_invuln_ticks.to_i32().to_i16())
+    comp.put_int("PortalCooldown", 0)
+    comp.put_byte("Invulnerable", if srv.stage7.entity_invulnerable.contains(s.entity_id) { 1i8 } else { 0i8 })
+    comp.put_byte("NoAI", if srv.stage7.entity_no_ai.contains(s.entity_id) { 1i8 } else { 0i8 })
+    if s.inventory.sleeping {
+        comp.put_int("SleepingX", s.inventory.sleep_x)
+        comp.put_int("SleepingY", s.inventory.sleep_y)
+        comp.put_int("SleepingZ", s.inventory.sleep_z)
+    }
+
+    let kinds: Vec<xb_player.EffectKind> = []
+    xb_player.active_kinds(s.vitals.effects, mut kinds)
+    let eff_list = xb_nbt.NbtList.new()
+    for i in 0..kinds.len() {
+        let k = kinds[i]
+        if xb_player.get_effect(s.vitals.effects, k) is .Some(inst) {
+            let ec = s7_effect_compound(k, inst)
+            eff_list.push(.Compound(ec))
+        }
+    }
+    if eff_list.len() > 0u64 {
+        comp.put_list("active_effects", move eff_list)
+    }
+
+    let inv_list = xb_nbt.NbtList.new()
+    for sl in 0..xb_menu.INV_SLOT_COUNT {
+        if xb_menu.is_empty(s.inventory.slots[sl]) {
+            continue
+        }
+        let is_hotbar = sl >= xb_menu.SLOT_HOTBAR_START && sl <= xb_menu.SLOT_HOTBAR_END
+        let is_main = sl >= xb_menu.SLOT_MAIN_START && sl <= xb_menu.SLOT_MAIN_END
+        let is_armor = sl >= xb_menu.SLOT_ARMOR_START && sl <= xb_menu.SLOT_ARMOR_END
+        let is_offhand = sl == xb_menu.SLOT_OFFHAND
+        if !is_hotbar && !is_main && !is_armor && !is_offhand {
+            continue
+        }
+        let v_slot: i32 = if is_hotbar {
+            (sl - xb_menu.SLOT_HOTBAR_START).to_i32()
+        } else if is_main {
+            sl.to_i32()
+        } else if is_armor {
+            100 + (sl - xb_menu.SLOT_ARMOR_START).to_i32()
+        } else {
+            -106
+        }
+        let ic = s7_item_stack_compound(srv, s.inventory.slots[sl])
+        ic.put_byte("Slot", v_slot.to_i8())
+        inv_list.push(.Compound(ic))
+    }
+    comp.put_list("Inventory", move inv_list)
+
+    let sel_idx = xb_menu.selected_slot_index(s.inventory)
+    if sel_idx < s.inventory.slots.len() {
+        if !xb_menu.is_empty(s.inventory.slots[sel_idx]) {
+            let sic = s7_item_stack_compound(srv, s.inventory.slots[sel_idx])
+            comp.put_compound("SelectedItem", move sic)
+        }
+    }
+    s7_put_tags(mut comp, srv, s.entity_id)
+}
+
+/// Vanilla `MobEffectInstance.save()` compound: `amplifier` only when non-zero,
+/// `ambient` only when true, plus `duration`, `show_icon`, `show_particles`.
+priv fn s7_effect_compound(kind: xb_player.EffectKind, inst: xb_player.EffectInstance) -> xb_nbt.NbtCompound {
+    let ec = xb_nbt.NbtCompound.new()
+    ec.put_str("id", s7_effect_name(kind))
+    if inst.amplifier != 0u8 {
+        ec.put_byte("amplifier", inst.amplifier.to_i8())
+    }
+    ec.put_int("duration", inst.duration_ticks)
+    if inst.ambient {
+        ec.put_byte("ambient", 1i8)
+    }
+    ec.put_byte("show_icon", if inst.show_icon { 1i8 } else { 0i8 })
+    if !inst.show_particles {
+        ec.put_byte("show_particles", 0i8)
+    }
+    ec
+}
+
+priv fn s7_fill_mob_compound(srv: ServerState, eid: i32, ueid: u32, row: u64, mut comp: xb_nbt.NbtCompound) {
+    let kind_opt = srv.stage8.mobs.kind_of(ueid)
+    let kind_name = match kind_opt {
+        .Some(k) => match srv.stage8.vehicle_kinds.lookup(ueid) {
+            .Some(vk) => vk,
+            .None => if k == .Boat { "minecraft:oak_boat" } else { xb_mobs.mob_spec(k).registry_name.clone() },
+        },
+        .None => "minecraft:mob",
+    }
+    let hp: f32 = 0.0f32
+    let on_ground = false
+    let hurt_time: u8 = 0u8
+    let age_ticks: i32 = 0
+    let persistent = false
+    let mx: f64 = 0.0
+    let my: f64 = 0.0
+    let mz: f64 = 0.0
+    let mvx: f64 = 0.0
+    let mvy: f64 = 0.0
+    let mvz: f64 = 0.0
+    let myaw: f32 = 0.0f32
+    let mpitch: f32 = 0.0f32
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        hp = v.hp[row]
+        on_ground = v.on_ground[row]
+        hurt_time = v.hurt_time[row]
+        age_ticks = v.age_ticks[row]
+        persistent = v.persistent[row]
+        mx = v.x[row]
+        my = v.y[row]
+        mz = v.z[row]
+        mvx = v.vx[row]
+        mvy = v.vy[row]
+        mvz = v.vz[row]
+        myaw = v.yaw[row]
+        mpitch = v.pitch[row]
+    }
+    comp.put_str("id", move kind_name)
+    comp.put_float("Health", hp)
+    comp.put_float("AbsorptionAmount", 0.0f32)
+    comp.put_short("Air", 300i16)
+    comp.put_short("Fire", srv.stage8.mobs.fire_ticks_of(ueid).to_i16())
+    comp.put_float("FallDistance", 0.0f32)
+    comp.put_byte("OnGround", if on_ground { 1i8 } else { 0i8 })
+    s7_put_vec3(mut comp, "Pos", mx, my, mz)
+    s7_put_vec3(mut comp, "Motion", mvx, mvy, mvz)
+    let rot = xb_nbt.NbtList.new()
+    rot.push(.Float(myaw))
+    rot.push(.Float(mpitch))
+    comp.put_list("Rotation", move rot)
+    comp.put_short("HurtTime", hurt_time.to_i32().to_i16())
+    comp.put_int("Age", age_ticks)
+    comp.put_byte("PersistenceRequired", if persistent { 1i8 } else { 0i8 })
+    comp.put_byte("NoAI", if srv.stage7.entity_no_ai.contains(eid) { 1i8 } else { 0i8 })
+    comp.put_byte("Invulnerable", if srv.stage7.entity_invulnerable.contains(eid) { 1i8 } else { 0i8 })
+    if kind_opt is .Some(.Skeleton) {
+        let has_stray = match srv.stage8.mob_nbt_extra.get_view(ueid) {
+            .Some(extra) => extra.contains("StrayConversionTime"),
+            .None => false,
+        }
+        if !has_stray {
+            comp.put_int("StrayConversionTime", -1)
+        }
+    }
+    if kind_opt is .Some(.Creeper) {
+        let cs = srv.stage8.mobs.creeper_state_of(ueid)
+        comp.put_bool("powered", cs.powered)
+        comp.put_short("Fuse", cs.fuse_length.to_i32().to_i16())
+        let rad = if cs.explosion_radius > 127 { 127i8 } else if cs.explosion_radius < -128 { -128i8 } else { cs.explosion_radius.to_i8() }
+        comp.put_byte("ExplosionRadius", rad)
+        comp.put_bool("ignited", cs.ignited)
+    }
+    if srv.stage8.mob_effects.get_view(ueid) is .Some(es) {
+        let kinds: Vec<xb_player.EffectKind> = []
+        xb_player.active_kinds(es, mut kinds)
+        let eff_list = xb_nbt.NbtList.new()
+        for i in 0..kinds.len() {
+            if xb_player.get_effect(es, kinds[i]) is .Some(inst) {
+                eff_list.push(.Compound(s7_effect_compound(kinds[i], inst)))
+            }
+        }
+        if eff_list.len() > 0u64 {
+            comp.put_list("active_effects", move eff_list)
+        }
+    }
+    if kind_opt is .Some(.Villager) || kind_opt is .Some(.WanderingTrader) {
+        if srv.stage8.mobs.villagers.get_view(ueid) is .Some(vd) {
+            let vc = xb_nbt.NbtCompound.new()
+            let vtype = "minecraft:plains"
+            if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(extra) {
+                if extra.get_compound("VillagerData") is .Some(evc) {
+                    if evc.get_str("type") is .Some(t) {
+                        vtype = t
+                    }
+                }
+            }
+            vc.put_str("type", vtype)
+            vc.put_str("profession", s7_villager_profession_name(vd.profession))
+            vc.put_int("level", vd.level.to_i32())
+            comp.put_compound("VillagerData", move vc)
+            let recipes = xb_nbt.NbtList.new()
+            for i in 0..vd.offers.len() {
+                let o = vd.offers[i]
+                let oc = xb_nbt.NbtCompound.new()
+                let buy = xb_nbt.NbtCompound.new()
+                buy.put_str("id", o.buy_a_item.clone())
+                buy.put_int("count", o.buy_a_count)
+                oc.put_compound("buy", move buy)
+                if o.buy_b_count > 0 && !o.buy_b_item.is_empty() {
+                    let buyb = xb_nbt.NbtCompound.new()
+                    buyb.put_str("id", o.buy_b_item.clone())
+                    buyb.put_int("count", o.buy_b_count)
+                    oc.put_compound("buyB", move buyb)
+                }
+                if !xb_menu.is_empty(o.sell_stack) {
+                    let sell_full = s7_item_stack_compound(srv, o.sell_stack)
+                    oc.put_compound("sell", move sell_full)
+                } else {
+                    let sell = xb_nbt.NbtCompound.new()
+                    sell.put_str("id", o.sell_item.clone())
+                    sell.put_int("count", o.sell_count)
+                    oc.put_compound("sell", move sell)
+                }
+                if o.uses != 0u32 {
+                    oc.put_int("uses", o.uses.to_i32())
+                }
+                oc.put_int("maxUses", o.max_uses.to_i32())
+                if !o.reward_exp {
+                    oc.put_bool("rewardExp", false)
+                }
+                if o.special_price_diff != 0i32 {
+                    oc.put_int("specialPrice", o.special_price_diff)
+                }
+                if o.demand != 0i32 {
+                    oc.put_int("demand", o.demand)
+                }
+                if o.price_multiplier != 0.0f32 {
+                    oc.put_float("priceMultiplier", o.price_multiplier)
+                }
+                oc.put_int("xp", o.xp.to_i32())
+                recipes.push(.Compound(oc))
+            }
+            let offers = xb_nbt.NbtCompound.new()
+            offers.put_list("Recipes", move recipes)
+            comp.put_compound("Offers", move offers)
+            let gossips = xb_nbt.NbtList.new()
+            let gkeys = vd.gossip_major_positive.keys_view()
+            for i in 0..gkeys.len() {
+                if s7_gossip_key_uuid(gkeys[i]) is .Some(gu) {
+                    let gc = xb_nbt.NbtCompound.new()
+                    gc.put_str("Type", "major_positive")
+                    gc.put_int("Value", vd.gossip_major_positive.lookup(gkeys[i]) ?? 0)
+                    gc.put_int_array("Target", move s7_gossip_uuid_ints(gu))
+                    gossips.push(.Compound(gc))
+                }
+            }
+            let mkeys = vd.gossip_minor_positive.keys_view()
+            for i in 0..mkeys.len() {
+                if s7_gossip_key_uuid(mkeys[i]) is .Some(gu) {
+                    let gc = xb_nbt.NbtCompound.new()
+                    gc.put_str("Type", "minor_positive")
+                    gc.put_int("Value", vd.gossip_minor_positive.lookup(mkeys[i]) ?? 0)
+                    gc.put_int_array("Target", move s7_gossip_uuid_ints(gu))
+                    gossips.push(.Compound(gc))
+                }
+            }
+            let tkeys = vd.gossip_trading.keys_view()
+            for i in 0..tkeys.len() {
+                if s7_gossip_key_uuid(tkeys[i]) is .Some(gu) {
+                    let gc = xb_nbt.NbtCompound.new()
+                    gc.put_str("Type", "trading")
+                    gc.put_int("Value", vd.gossip_trading.lookup(tkeys[i]) ?? 0)
+                    gc.put_int_array("Target", move s7_gossip_uuid_ints(gu))
+                    gossips.push(.Compound(gc))
+                }
+            }
+            comp.put_list("Gossips", move gossips)
+            comp.put_int("Xp", vd.xp.to_i32())
+            comp.put_long("LastRestock", vd.last_restock_tick.cast_signed())
+            comp.put_int("RestocksToday", vd.restocks_today.to_i32())
+        }
+    }
+    if srv.stage8.mobs.leashed_to.lookup(ueid) is .Some(holder) {
+        let arr: Vec<i32> = Vec.new()
+        let found = for i in 0..srv.stage8.extras.len() {
+            let ex = srv.stage8.extras[i]
+            if ex.alive && ex.kind == S8_EXTRA_LEASH_KNOT && ex.entity_id == holder.cast_signed() {
+                arr.push(xb_math.floor_f64(ex.x))
+                arr.push(xb_math.floor_f64(ex.y))
+                arr.push(xb_math.floor_f64(ex.z))
+                break true
+            }
+        } else {
+            false
+        }
+        if found {
+            comp.put_int_array("leash", move arr)
+        }
+    }
+    if srv.stage8.vehicle_kinds.lookup(ueid) is .Some(vk) {
+        if vk == "minecraft:hopper_minecart" || vk == "minecraft:chest_minecart" {
+            let items_list = xb_nbt.NbtList.new()
+            if srv.stage6.cart_items.get_view(eid) is .Some(slots) {
+                for i in 0..slots.len() {
+                    if xb_menu.is_empty(slots[i]) {
+                        continue
+                    }
+                    let ic = s7_item_stack_compound(srv, slots[i])
+                    ic.put_byte("Slot", i.to_i8())
+                    items_list.push(.Compound(ic))
+                }
+            }
+            comp.put_list("Items", move items_list)
+        }
+    }
+    if srv.stage8.vehicle_passengers.get_view(ueid) is .Some(plist) {
+        let riders = xb_nbt.NbtList.new()
+        for i in 0..plist.len() {
+            let pid = plist[i]
+            if pid <= 0 || find_conn_by_entity_id(srv, pid).is_some() {
+                continue
+            }
+            let child = s7_build_entity_compound(srv, pid)
+            if !child.is_empty() {
+                riders.push(.Compound(child))
+            }
+        }
+        if !riders.is_empty() {
+            comp.put_list("Passengers", move riders)
+        }
+    }
+    s7_put_tags(mut comp, srv, eid)
+}
+
+/// `VillagerProfession` → vanilla `minecraft:<name>`.
+priv fn s7_gossip_uuid_ints(u: xb_proto.Uuid) -> Vec<i32> {
+    let ua: Vec<i32> = []
+    ua.push(((u.hi >> 32) & 0xFFFFFFFFu64).cast_signed().to_i32())
+    ua.push((u.hi & 0xFFFFFFFFu64).cast_signed().to_i32())
+    ua.push(((u.lo >> 32) & 0xFFFFFFFFu64).cast_signed().to_i32())
+    ua.push((u.lo & 0xFFFFFFFFu64).cast_signed().to_i32())
+    ua
+}
+
+priv fn s7_gossip_ints_uuid(mut ua: Vec<i32>) -> Option<xb_proto.Uuid> {
+    if ua.len() != 4u64 { return .None }
+    let hi = (ua[0].cast_unsigned().to_u64() << 32) | ua[1].cast_unsigned().to_u64()
+    let lo = (ua[2].cast_unsigned().to_u64() << 32) | ua[3].cast_unsigned().to_u64()
+    .Some(xb_proto.Uuid { hi, lo })
+}
+
+priv fn s7_gossip_key_uuid(s: str) -> Option<xb_proto.Uuid> {
+    if s.len() != 36u64 {
+        return .None
+    }
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    let n: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 45u8 {
+            continue
+        }
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            return .None
+        }
+        if n < 16u64 {
+            hi = (hi << 4u64) | d
+        } else {
+            lo = (lo << 4u64) | d
+        }
+        n += 1u64
+    }
+    if n != 32u64 {
+        return .None
+    }
+    .Some(xb_proto.Uuid { hi, lo })
+}
+
+pub fn s7_villager_profession_name(p: xb_mobs.VillagerProfession) -> str {
+    match p {
+        .None => "minecraft:none",
+        .Farmer => "minecraft:farmer",
+        .Librarian => "minecraft:librarian",
+        .Armorer => "minecraft:armorer",
+        .Weaponsmith => "minecraft:weaponsmith",
+        .Toolsmith => "minecraft:toolsmith",
+        .Cleric => "minecraft:cleric",
+        .Fletcher => "minecraft:fletcher",
+        .Butcher => "minecraft:butcher",
+        .Cartographer => "minecraft:cartographer",
+        .Fisherman => "minecraft:fisherman",
+        .Leatherworker => "minecraft:leatherworker",
+        .Mason => "minecraft:mason",
+        .Shepherd => "minecraft:shepherd",
+        .Nitwit => "minecraft:nitwit",
+    }
+}
+
+priv fn s7_fill_item_compound(srv: ServerState, eid: i32, mut comp: xb_nbt.NbtCompound) {
+    comp.put_str("id", "minecraft:item")
+    let ix: f64 = 0.0
+    let iy: f64 = 0.0
+    let iz: f64 = 0.0
+    let ivx: f64 = 0.0
+    let ivy: f64 = 0.0
+    let ivz: f64 = 0.0
+    let ion_ground = false
+    if srv.entities.slot_by_entity_id(eid) is .Some(slot) {
+        if srv.entities.handle_of_slot(slot) is .Some(h) {
+            if srv.entities.get_row(h) is .Some(row) {
+                ix = row.x
+                iy = row.y
+                iz = row.z
+                ivx = row.vx
+                ivy = row.vy
+                ivz = row.vz
+                ion_ground = row.on_ground
+            }
+        }
+    }
+    s7_put_vec3(mut comp, "Pos", ix, iy, iz)
+    s7_put_vec3(mut comp, "Motion", ivx, ivy, ivz)
+    comp.put_byte("OnGround", if ion_ground { 1i8 } else { 0i8 })
+    comp.put_short("Air", 300i16)
+    comp.put_short("Fire", 0i16)
+    comp.put_float("FallDistance", 0.0f32)
+    if srv.ground_stacks.get_cloned(eid) is .Some(stack) {
+        let ic = s7_item_stack_compound(srv, stack)
+        comp.put_compound("Item", move ic)
+    }
+    s7_put_tags(mut comp, srv, eid)
+}
+
+priv fn s7_fill_falling_block_compound(
+    srv: ServerState,
+    fb: S7FallingBlock,
+    mut comp: xb_nbt.NbtCompound,
+) {
+    comp.put_str("id", "minecraft:falling_block")
+    s7_put_vec3(mut comp, "Pos", fb.pos_x, fb.pos_y, fb.pos_z)
+    s7_put_vec3(mut comp, "Motion", fb.vel_x, fb.vel_y, fb.vel_z)
+    let bs = xb_nbt.NbtCompound.new()
+    let bname = s6_block_name_for_state(srv, fb.state_id)
+    bs.put_str("Name", move bname)
+    comp.put_compound("BlockState", move bs)
+    comp.put_int("Time", fb.fall_ticks.to_i32())
+    comp.put_byte("DropItem", 1i8)
+    comp.put_byte("HurtEntities", if fb.hurt_entities { 1i8 } else { 0i8 })
+    comp.put_float("FallDistance", (fb.start_y - fb.pos_y).to_f32())
+    comp.put_byte("OnGround", 0i8)
+    s7_put_tags(mut comp, srv, fb.entity_id)
+}
+
+/// Live entity NBT compound for `/data get entity` and selector `nbt=` matching.
+/// Numeric key read matching the reference's `get_num` (any numeric tag).
+priv fn s7_nbt_num(comp: xb_nbt.NbtCompound, key: str, fallback: f64) -> f64 {
+    if comp.get_cloned(key) is .Some(tag) {
+        if tag.as_f64() is .Some(v) {
+            return v
+        }
+    }
+    fallback
+}
+
+/// Reference `entity_to_nbt` keys for a non-mob extra entity (arrows,
+/// tridents, throwables, fireball, TNT, slime), with the summon NBT values
+/// preserved (`pickup`, `damage`, `Owner`, `Item`, `acceleration_power`, ...).
+priv fn s7_append_extra_save_nbt(
+    srv: ServerState,
+    e: S8ExtraEntity,
+    mut comp: xb_nbt.NbtCompound,
+) {
+    let stored_opt = srv.stage7.extra_summon_nbt.get_cloned(e.entity_id.cast_unsigned())
+    let src = xb_nbt.NbtCompound.new()
+    if stored_opt is .Some(s) {
+        src = xb_nbt.clone_compound(s)
+    }
+    if e.kind == S8_EXTRA_ARROW {
+        comp.put_short("life", s7_nbt_num(src, "life", 0.0).to_i32().to_i16())
+        comp.put_byte("shake", s7_nbt_num(src, "shake", 0.0).to_i32().to_i8())
+        let arrow_ground = src.get_bool("inGround") ?? e.in_ground
+        comp.put_bool("inGround", arrow_ground)
+        comp.put_byte("pickup", s7_nbt_num(src, "pickup", 0.0).to_i32().to_i8())
+        comp.put_double("damage", s7_nbt_num(src, "damage", 2.0))
+        comp.put_bool("crit", src.get_bool("crit") ?? false)
+        comp.put_byte("PierceLevel", s7_nbt_num(src, "PierceLevel", 0.0).to_i32().to_i8())
+        comp.put_bool("HasBeenShot", arrow_ground || (src.get_bool("HasBeenShot") ?? false))
+        comp.put_bool("LeftOwner", src.get_bool("LeftOwner") ?? true)
+        if arrow_ground {
+            comp.put_str("SoundEvent", src.get_str("SoundEvent") ?? "minecraft:entity.arrow.hit")
+            let bname = s8_decor_block_name(srv, xb_math.floor_f64(e.x), xb_math.floor_f64(e.y - 0.125), xb_math.floor_f64(e.z))
+            if bname != "minecraft:air" && bname != "minecraft:cave_air" && bname != "minecraft:void_air" {
+                comp.put_str("inBlockState", move bname)
+            }
+        }
+        if src.get_cloned("item") is .Some(t) {
+            comp.insert("item", t)
+        } else {
+            let item = xb_nbt.NbtCompound.new()
+            item.put_str("id", "minecraft:arrow")
+            item.put_int("count", 1)
+            comp.put_compound("item", move item)
+        }
+        if src.get_cloned("weapon") is .Some(t) {
+            comp.insert("weapon", t)
+        }
+    } else if e.kind == S8_EXTRA_TRIDENT {
+        comp.put_short("life", s7_nbt_num(src, "life", 0.0).to_i32().to_i16())
+        comp.put_byte("pickup", s7_nbt_num(src, "pickup", 0.0).to_i32().to_i8())
+        comp.put_double("damage", s7_nbt_num(src, "damage", 2.0))
+        comp.put_bool("crit", false)
+        comp.put_byte("PierceLevel", 0i8)
+        comp.put_byte("shake", s7_nbt_num(src, "shake", 0.0).to_i32().to_i8())
+        comp.put_bool("HasBeenShot", true)
+        comp.put_bool("LeftOwner", true)
+        let tri_ground = src.get_bool("inGround") ?? e.in_ground
+        comp.put_bool("inGround", tri_ground)
+        if tri_ground {
+            comp.put_str("SoundEvent", src.get_str("SoundEvent") ?? "minecraft:entity.arrow.hit")
+            let tbname = s8_decor_block_name(srv, xb_math.floor_f64(e.x), xb_math.floor_f64(e.y - 0.125), xb_math.floor_f64(e.z))
+            if tbname != "minecraft:air" && tbname != "minecraft:cave_air" && tbname != "minecraft:void_air" {
+                comp.put_str("inBlockState", move tbname)
+            }
+        }
+        comp.put_bool("DealtDamage", src.get_bool("DealtDamage") ?? (srv.stage8.trident_dealt.lookup(e.entity_id) ?? false))
+        if src.get_cloned("Owner") is .Some(t) {
+            comp.insert("Owner", t)
+        }
+        if src.get_cloned("item") is .Some(t) {
+            comp.insert("item", t)
+        } else {
+            let item = xb_nbt.NbtCompound.new()
+            item.put_str("id", "minecraft:trident")
+            item.put_int("count", 1)
+            comp.insert("item", .Compound(move item))
+        }
+    } else if e.kind == S8_EXTRA_ENDER_PEARL || e.kind == S8_EXTRA_SNOWBALL
+        || e.kind == S8_EXTRA_WIND_CHARGE
+    {
+        if src.get_cloned("Item") is .Some(t) {
+            comp.insert("Item", t)
+        } else {
+            let item = xb_nbt.NbtCompound.new()
+            item.put_str("id", s8_extra_registry_name(e.kind))
+            item.put_int("count", 1)
+            comp.insert("Item", .Compound(move item))
+        }
+        if src.get_cloned("Owner") is .Some(t) {
+            comp.insert("Owner", t)
+        }
+        if e.kind == S8_EXTRA_WIND_CHARGE {
+            comp.put_double("acceleration_power", s7_nbt_num(src, "acceleration_power", 0.1))
+        }
+    } else if e.kind == S8_EXTRA_FIREBALL {
+        comp.put_byte("ExplosionPower", s7_nbt_num(src, "ExplosionPower", 1.0).to_i32().to_i8())
+        comp.put_double("acceleration_power", s7_nbt_num(src, "acceleration_power", 0.1))
+    } else if e.kind == S8_EXTRA_TNT {
+        comp.put_short("fuse", e.fuse.to_i16())
+        comp.put_str("block_state", "minecraft:tnt")
+    } else if e.kind == S8_EXTRA_SLIME || e.kind == S8_EXTRA_MAGMA_CUBE {
+        comp.put_int("Size", e.size - 1)
+    } else if decor_is_kind(e.kind) {
+        decor_append_nbt_fields(srv, e.entity_id, e.kind, mut comp)
+    } else if et_is_new_kind(e.kind) {
+        et_append_save_nbt(srv, e, mut comp)
+    }
+}
+
+pub fn s7_build_entity_compound(srv: ServerState, eid: i32) -> xb_nbt.NbtCompound {
+    let comp = xb_nbt.NbtCompound.new()
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            s7_fill_player_compound(srv, s, mut comp)
+            return comp
+        }
+    }
+    let ueid = eid.cast_unsigned()
+    if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            s7_fill_mob_compound(srv, eid, ueid, row, mut comp)
+            if srv.stage8.mob_nbt_extra.get_cloned(ueid) is .Some(extra) {
+                let ek = extra.keys_view()
+                for i in 0..ek.len() {
+                    let k = ek[i]
+                    if comp.contains(k) {
+                        continue
+                    }
+                    if k == "Tags" || k == "Motion" || k == "NoAI" || k == "Invulnerable" || k == "VillagerData" || k == "Offers" || k == "Gossips" || k == "Passengers" {
+                        continue
+                    }
+                    if extra.get_cloned(k) is .Some(tag) {
+                        comp.insert(k.clone(), move tag)
+                    }
+                }
+            }
+            return comp
+        }
+    }
+    if srv.ground_stacks.contains(eid) {
+        s7_fill_item_compound(srv, eid, mut comp)
+        return comp
+    }
+    let fb_n = srv.stage7.falling_blocks.len()
+    for i in 0..fb_n {
+        let fb = srv.stage7.falling_blocks[i].clone()
+        if fb.entity_id == eid && fb.alive {
+            s7_fill_falling_block_compound(srv, fb, mut comp)
+            return comp
+        }
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.entity_id == eid && e.alive {
+            comp.put_str("id", s8_extra_registry_name(e.kind))
+            s7_put_vec3(mut comp, "Pos", e.x, e.y, e.z)
+            s7_put_vec3(mut comp, "Motion", e.vx, e.vy, e.vz)
+            comp.put_byte("OnGround", if e.on_ground { 1i8 } else { 0i8 })
+            comp.put_float("FallDistance", 0.0f32)
+            if e.kind == S8_EXTRA_TNT {
+                comp.put_short("fuse", e.fuse.to_i16())
+            }
+            if e.kind == S8_EXTRA_SLIME || e.kind == S8_EXTRA_MAGMA_CUBE {
+                comp.put_int("Size", e.size - 1)
+            }
+            s7_append_extra_save_nbt(srv, e, mut comp)
+            s7_put_tags(mut comp, srv, eid)
+            return comp
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let o = srv.stage8.xp_orbs[i]
+        if o.entity_id == eid && o.alive {
+            comp.put_str("id", "minecraft:experience_orb")
+            s7_put_vec3(mut comp, "Pos", o.x, o.y, o.z)
+            s7_put_vec3(mut comp, "Motion", o.vx, o.vy, o.vz)
+            comp.put_short("Value", o.value.to_i16())
+            comp.put_int("Count", o.count)
+            comp.put_short("Age", o.age.to_i16())
+            comp.put_byte("OnGround", if o.on_ground { 1i8 } else { 0i8 })
+            s7_put_tags(mut comp, srv, eid)
+            return comp
+        }
+    }
+    comp
+}
+
+priv fn s7_build_block_data_compound(srv: ServerState, bpos: xb_math.BlockPos) -> xb_nbt.NbtCompound {
+    s7_data_block_compound(srv, .Overworld, bpos)
+}
+
+priv fn s7_fmt2(v: f64) -> str {
+    xb_commands.ocm_fmt2(v)
+}
+
+priv fn s7_fmt6(v: f64) -> str {
+    xb_commands.ocm_fmt6(v)
+}
+
+/// Looks up one NBT tag (or the whole compound) for `/data get`.
+/// Returns `(tag, error_reply)`; `error_reply` is empty on success.
+priv fn s7_data_lookup(
+    move comp: xb_nbt.NbtCompound,
+    move path: Option<str>,
+) -> (Option<xb_nbt.NbtTag>, str) {
+    match path {
+        .None => (.Some(.Compound(comp)), ""),
+        .Some(praw) => {
+            let p_opt = s7_nbt_path_parse(praw)
+            let .Some(p) = p_opt else {
+                return (.None, "Invalid NBT path element")
+            }
+            let tags = p.get(comp)
+            if tags.len() > 1u64 {
+                return (.None, "This argument accepts a single NBT value")
+            }
+            if tags.is_empty() {
+                return (.None, "Found no elements matching $praw")
+            }
+            let .Some(tag) = tags.get_cloned(0u64) else {
+                return (.None, "Found no elements matching $praw")
+            }
+            (.Some(tag), "")
+        },
+    }
+}
+
+priv fn s7_data_lookup_tag(
+    move comp: xb_nbt.NbtCompound,
+    path_raw: Option<str>,
+) -> Option<xb_nbt.NbtTag> {
+    match path_raw {
+        .None => .Some(.Compound(comp)),
+        .Some(praw) => {
+            let p_opt = s7_nbt_path_parse(praw)
+            let .Some(p) = p_opt else {
+                return .None
+            }
+            let tags = p.get(comp)
+            if tags.len() == 1u64 {
+                tags.get_cloned(0u64)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn exec_s7_data_get_entity(
+    mut srv: ServerState,
+    target: xb_commands.EntitySelector,
+    path: Option<str>,
+    scale: Option<f64>,
+    ctx: CmdExecCtx,
+) -> str {
+    let eids = resolve_selector_entities(mut srv, target, ctx)
+    if eids.is_empty() {
+        return "No entity was found"
+    }
+    let eid = eids[0]
+    let name = s7_entity_display_name(srv, eid)
+    let comp = s7_data_entity_compound(srv, eid)
+    let praw = match path {
+        .Some(pp) => pp.clone(),
+        .None => "",
+    }
+    let path2: Option<str> = match path {
+        .Some(pp) => .Some(pp.clone()),
+        .None => .None,
+    }
+    let (tag_opt, err) = s7_data_lookup(move comp, move path2)
+    if !err.is_empty() {
+        return err
+    }
+    let .Some(tag) = tag_opt else {
+        return "Found no elements matching $praw"
+    }
+    if scale is .Some(sc) {
+        let .Some(v) = tag.as_f64() else {
+            return "Can't get $praw; only numeric tags are allowed"
+        }
+        let val = xb_math.floor_f64(v * sc)
+        return "$praw on $name after scale factor of ${s7_fmt2(sc)} is $val"
+    }
+    "$name has the following entity data: ${xb_nbt.to_snbt_display(tag)}"
+}
+
+priv fn exec_s7_data_get_block(
+    mut srv: ServerState,
+    pos: xb_commands.Coord3,
+    path: Option<str>,
+    scale: Option<f64>,
+    ctx: CmdExecCtx,
+) -> str {
+    let entered = dim_enter(mut srv, ctx.dim)
+    let reply = exec_s7_data_get_block_here(mut srv, pos, path, scale, ctx)
+    if entered {
+        dim_leave(mut srv)
+    }
+    reply
+}
+
+/// Runs in the active dimension, which is `ctx.dim`.
+priv fn exec_s7_data_get_block_here(
+    mut srv: ServerState,
+    pos: xb_commands.Coord3,
+    path: Option<str>,
+    scale: Option<f64>,
+    ctx: CmdExecCtx,
+) -> str {
+    let bpos = s7_resolve_block_pos(pos, ctx)
+    if !s7_valid_block_xz(bpos.x, bpos.z) || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
+        return "That position is out of this world!"
+    }
+    if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) {
+        return "That position is not loaded"
+    }
+    let state_id = cmd_world_get_block(srv, ctx.dim, bpos)
+    let bname = s6_block_name_for_state(srv, state_id)
+    let is_comparator = bname == "minecraft:comparator"
+    let is_sculk_be = bname == "minecraft:sculk_shrieker" || bname == "minecraft:sculk_sensor" || bname == "minecraft:calibrated_sculk_sensor"
+    if !is_comparator && !is_sculk_be && srv.stage6.block_entities.get_view(bpos).is_none() && s10_block_entity_nbt(srv, bpos).is_none() {
+        return "The target block is not a block entity"
+    }
+    let comp = s7_data_block_compound(srv, ctx.dim, bpos)
+    let praw = match path {
+        .Some(pp) => pp.clone(),
+        .None => "",
+    }
+    let path2: Option<str> = match path {
+        .Some(pp) => .Some(pp.clone()),
+        .None => .None,
+    }
+    let (tag_opt, err) = s7_data_lookup(move comp, move path2)
+    if !err.is_empty() {
+        return err
+    }
+    let .Some(tag) = tag_opt else {
+        return "Found no elements matching $praw"
+    }
+    let label = "${bpos.x}, ${bpos.y}, ${bpos.z}"
+    if scale is .Some(sc) {
+        let .Some(v) = tag.as_f64() else {
+            return "Can't get $praw; only numeric tags are allowed"
+        }
+        let val = xb_math.floor_f64(v * sc)
+        return "$praw on block $label after scale factor of ${s7_fmt2(sc)} is $val"
+    }
+    "$label has the following block data: ${xb_nbt.to_snbt_display(tag)}"
+}
+
+priv fn exec_s7_data_get_storage(
+    srv: ServerState,
+    id: str,
+    path: Option<str>,
+    scale: Option<f64>,
+) -> str {
+    let comp = s7_data_storage_compound(srv, id)
+    let praw = match path {
+        .Some(pp) => pp.clone(),
+        .None => "",
+    }
+    let path2: Option<str> = match path {
+        .Some(pp) => .Some(pp.clone()),
+        .None => .None,
+    }
+    let (tag_opt, err) = s7_data_lookup(move comp, move path2)
+    if !err.is_empty() {
+        return err
+    }
+    let .Some(tag) = tag_opt else {
+        return "Found no elements matching $praw"
+    }
+    if scale is .Some(sc) {
+        let .Some(v) = tag.as_f64() else {
+            return "Can't get $praw; only numeric tags are allowed"
+        }
+        let val = xb_math.floor_f64(v * sc)
+        return "$praw in storage $id after scale factor of ${s7_fmt2(sc)} is $val"
+    }
+    "Storage $id has the following contents: ${xb_nbt.to_snbt_display(tag)}"
+}
+
+/// Writes a full entity compound back into live state (mobs only; players refuse).
+priv fn s7_set_data_entity(mut srv: ServerState, eid: i32, comp: xb_nbt.NbtCompound) -> bool needs { xb_net.NetTransport } {
+    if find_conn_by_entity_id(srv, eid) is .Some(_) {
+        return false
+    }
+    let ueid = eid.cast_unsigned()
+    if et_find_extra(srv, eid) is .Some(_) {
+        return et_apply_merged_nbt(mut srv, eid, comp)
+    }
+    if srv.stage8.mobs.row_of(ueid) is .None {
+        return false
+    }
+    let _ = srv.stage8.mob_nbt_extra.remove(ueid)
+    if comp.get_list("Tags") is .None {
+        let _ = srv.stage7.entity_tags.remove(eid)
+    }
+    if comp.get_bool("NoAI") is .None {
+        let _ = srv.stage7.entity_no_ai.remove(eid)
+    }
+    if comp.get_bool("Invulnerable") is .None {
+        let _ = srv.stage7.entity_invulnerable.remove(eid)
+    }
+    s7_apply_summon_nbt(mut srv, ueid, comp)
+    if srv.stage8.mobs.kind_of(ueid) is .Some(.Creeper) {
+        s8_sync_mob_metadata(mut srv, ueid)
+    }
+    true
+}
+
+priv fn s7_modify_op_from_spec(spec: xb_commands.DataModifySpec) -> xb_commands.NbtModifyOp {
+    if spec.op == "append" {
+        return xb_commands.NbtModifyOp.Append
+    }
+    if spec.op == "prepend" {
+        return xb_commands.NbtModifyOp.Prepend
+    }
+    if spec.op == "merge" {
+        return xb_commands.NbtModifyOp.Merge
+    }
+    if spec.op == "insert" {
+        let idx = spec.index ?? 0i32
+        let u = if idx < 0 { 0u64 } else { idx.to_u64() }
+        return xb_commands.NbtModifyOp.Insert(u)
+    }
+    xb_commands.NbtModifyOp.Set
+}
+
+priv fn s7_resolve_modify_value(
+    mut srv: ServerState,
+    spec: xb_commands.DataModifySpec,
+    ctx: CmdExecCtx,
+) -> Option<xb_nbt.NbtTag> {
+    match spec.source {
+        .Value(tag) => .Some(xb_nbt.clone_tag(tag)),
+        .FromEntity { target, path } => {
+            let eids = resolve_selector_entities(mut srv, target, ctx)
+            if eids.is_empty() {
+                return .None
+            }
+            let comp = s7_data_entity_compound(srv, eids[0])
+            let p2: Option<str> = match path {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            }
+            s7_data_lookup_tag(move comp, p2)
+        },
+        .FromBlock { pos, path } => {
+            let bpos = s7_resolve_block_pos(pos, ctx)
+            let comp = s7_data_block_compound(srv, ctx.dim, bpos)
+            let p2: Option<str> = match path {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            }
+            s7_data_lookup_tag(move comp, p2)
+        },
+        .FromStorage { id, path } => {
+            let comp = s7_data_storage_compound(srv, id)
+            let p2: Option<str> = match path {
+                .Some(s) => .Some(s.clone()),
+                .None => .None,
+            }
+            s7_data_lookup_tag(move comp, p2)
+        },
+    }
+}
+
+priv fn exec_s7_data_merge_entity(
+    mut srv: ServerState,
+    target: xb_commands.EntitySelector,
+    nbt: xb_nbt.NbtCompound,
+    ctx: CmdExecCtx,
+) -> str needs { xb_net.NetTransport } {
+    let eids = resolve_selector_entities(mut srv, target, ctx)
+    if eids.is_empty() {
+        return "No entity was found"
+    }
+    let eid = eids[0]
+    if find_conn_by_entity_id(srv, eid) is .Some(_) {
+        return "Unable to modify player data"
+    }
+    let comp = s7_data_entity_compound(srv, eid)
+    let changed = xb_commands.merge_compound(mut comp, nbt)
+    if !changed {
+        return "Nothing changed. The specified properties already have these values"
+    }
+    if !s7_set_data_entity(mut srv, eid, comp) {
+        return "Unable to modify player data"
+    }
+    "Modified entity data of ${s7_entity_display_name(srv, eid)}"
+}
+
+priv fn exec_s7_data_merge_block(
+    mut srv: ServerState,
+    pos: xb_commands.Coord3,
+    nbt: xb_nbt.NbtCompound,
+    ctx: CmdExecCtx,
+) -> str needs { xb_net.NetTransport } {
+    let entered = dim_enter(mut srv, ctx.dim)
+    let reply = exec_s7_data_merge_block_here(mut srv, pos, nbt, ctx)
+    if entered {
+        dim_leave(mut srv)
+    }
+    reply
+}
+
+/// Runs in the active dimension, which is `ctx.dim`.
+priv fn s7_sync_be_block(mut srv: ServerState, bpos: xb_math.BlockPos) needs { xb_net.NetTransport } {
+    let st = srv.world.get_block(bpos)
+    s6_send_block_update(mut srv, bpos, st)
+    stage6_broadcast_be_at(mut srv, bpos)
+}
+
+priv fn exec_s7_data_merge_block_here(
+    mut srv: ServerState,
+    pos: xb_commands.Coord3,
+    nbt: xb_nbt.NbtCompound,
+    ctx: CmdExecCtx,
+) -> str needs { xb_net.NetTransport } {
+    let bpos = s7_resolve_block_pos(pos, ctx)
+    if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) {
+        return "That position is not loaded"
+    }
+    if s6_block_name_for_state(srv, cmd_world_get_block(srv, ctx.dim, bpos)) == "minecraft:vault" {
+        if s10_vault_apply_nbt(mut srv, bpos, nbt, true) {
+            stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos())
+            s7_sync_be_block(mut srv, bpos)
+            return "Modified block data of ${bpos.x}, ${bpos.y}, ${bpos.z}"
+        }
+        return "Nothing changed. The specified properties already have these values"
+    }
+    if s6_block_name_for_state(srv, cmd_world_get_block(srv, ctx.dim, bpos)) == "minecraft:trial_spawner" {
+        if s10_trial_apply_nbt_ex(mut srv, bpos, nbt, true) {
+            stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos())
+            s7_sync_be_block(mut srv, bpos)
+            return "Modified block data of ${bpos.x}, ${bpos.y}, ${bpos.z}"
+        }
+        return "Nothing changed. The specified properties already have these values"
+    }
+    if srv.stage6.block_entities.get_view(bpos).is_none() {
+        return "The target block is not a block entity"
+    }
+    let comp = s7_data_block_compound(srv, ctx.dim, bpos)
+    let changed = xb_commands.merge_compound(mut comp, nbt)
+    if !changed {
+        return "Nothing changed. The specified properties already have these values"
+    }
+    let dec_opt = xb_block_entities.decode_block_entity_nbt(comp, items_reg_view(srv))
+    let .Some((dpos, be)) = dec_opt else {
+        return "The target block is not a block entity"
+    }
+    srv.stage6.block_entities.insert(dpos, move be)
+    stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos())
+    s7_sync_be_block(mut srv, bpos)
+    "Modified block data of ${bpos.x}, ${bpos.y}, ${bpos.z}"
+}
+
+priv fn exec_s7_data_merge_storage(mut srv: ServerState, id: str, nbt: xb_nbt.NbtCompound) -> str {
+    let comp = s7_data_storage_compound(srv, id)
+    let changed = xb_commands.merge_compound(mut comp, nbt)
+    if !changed {
+        return "Nothing changed. The specified properties already have these values"
+    }
+    srv.stage7.scoreboard.set_storage(id, move comp)
+    "Modified storage $id"
+}
+
+priv fn exec_s7_data_modify_entity(
+    mut srv: ServerState,
+    target: xb_commands.EntitySelector,
+    path: str,
+    spec: xb_commands.DataModifySpec,
+    ctx: CmdExecCtx,
+) -> str needs { xb_net.NetTransport } {
+    let eids = resolve_selector_entities(mut srv, target, ctx)
+    if eids.is_empty() {
+        return "No entity was found"
+    }
+    let eid = eids[0]
+    if find_conn_by_entity_id(srv, eid) is .Some(_) {
+        return "Unable to modify player data"
+    }
+    let p_opt = s7_nbt_path_parse(path)
+    let .Some(p) = p_opt else {
+        return "Invalid NBT path element"
+    }
+    let op = s7_modify_op_from_spec(spec)
+    let src_path = match spec.source {
+        .Value(_) => "",
+        .FromEntity { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
+        .FromBlock { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
+        .FromStorage { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
+    }
+    let val_opt = s7_resolve_modify_value(mut srv, spec, ctx)
+    let .Some(val) = val_opt else {
+        return "Found no elements matching $src_path"
+    }
+    let comp = s7_data_entity_compound(srv, eid)
+    let cnt = p.modify(mut comp, op, move val)
+    if cnt == 0u64 {
+        return "Found no elements matching $path"
+    }
+    let _ = s7_set_data_entity(mut srv, eid, comp)
+    "Modified entity data of ${s7_entity_display_name(srv, eid)}"
+}
+
+priv fn exec_s7_data_modify_block(
+    mut srv: ServerState,
+    pos: xb_commands.Coord3,
+    path: str,
+    spec: xb_commands.DataModifySpec,
+    ctx: CmdExecCtx,
+) -> str needs { xb_net.NetTransport } {
+    let entered = dim_enter(mut srv, ctx.dim)
+    let reply = exec_s7_data_modify_block_here(mut srv, pos, path, spec, ctx)
+    if entered {
+        dim_leave(mut srv)
+    }
+    reply
+}
+
+/// Runs in the active dimension, which is `ctx.dim`.
+priv fn exec_s7_data_modify_block_here(
+    mut srv: ServerState,
+    pos: xb_commands.Coord3,
+    path: str,
+    spec: xb_commands.DataModifySpec,
+    ctx: CmdExecCtx,
+) -> str needs { xb_net.NetTransport } {
+    let bpos = s7_resolve_block_pos(pos, ctx)
+    if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) {
+        return "That position is not loaded"
+    }
+    if srv.stage6.block_entities.get_view(bpos).is_none() {
+        return "The target block is not a block entity"
+    }
+    let p_opt = s7_nbt_path_parse(path)
+    let .Some(p) = p_opt else {
+        return "Invalid NBT path element"
+    }
+    let op = s7_modify_op_from_spec(spec)
+    let src_path = match spec.source {
+        .Value(_) => "",
+        .FromEntity { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
+        .FromBlock { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
+        .FromStorage { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
+    }
+    let val_opt = s7_resolve_modify_value(mut srv, spec, ctx)
+    let .Some(val) = val_opt else {
+        return "Found no elements matching $src_path"
+    }
+    let comp = s7_data_block_compound(srv, ctx.dim, bpos)
+    let cnt = p.modify(mut comp, op, move val)
+    if cnt == 0u64 {
+        return "Found no elements matching $path"
+    }
+    let dec_opt = xb_block_entities.decode_block_entity_nbt(comp, items_reg_view(srv))
+    let .Some((dpos, be)) = dec_opt else {
+        return "The target block is not a block entity"
+    }
+    srv.stage6.block_entities.insert(dpos, move be)
+    stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos())
+    s7_sync_be_block(mut srv, bpos)
+    "Modified block data of ${bpos.x}, ${bpos.y}, ${bpos.z}"
+}
+
+priv fn exec_s7_data_modify_storage(
+    mut srv: ServerState,
+    id: str,
+    path: str,
+    spec: xb_commands.DataModifySpec,
+    ctx: CmdExecCtx,
+) -> str {
+    let p_opt = s7_nbt_path_parse(path)
+    let .Some(p) = p_opt else {
+        return "Invalid NBT path element"
+    }
+    let op = s7_modify_op_from_spec(spec)
+    let src_path = match spec.source {
+        .Value(_) => "",
+        .FromEntity { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
+        .FromBlock { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
+        .FromStorage { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
+    }
+    let val_opt = s7_resolve_modify_value(mut srv, spec, ctx)
+    let .Some(val) = val_opt else {
+        return "Found no elements matching $src_path"
+    }
+    let comp = s7_data_storage_compound(srv, id)
+    let cnt = p.modify(mut comp, op, move val)
+    if cnt == 0u64 {
+        return "Found no elements matching $path"
+    }
+    srv.stage7.scoreboard.set_storage(id, move comp)
+    "Modified storage $id"
+}
+
+priv fn exec_s7_data_remove_entity(
+    mut srv: ServerState,
+    target: xb_commands.EntitySelector,
+    path: str,
+    ctx: CmdExecCtx,
+) -> str needs { xb_net.NetTransport } {
+    let eids = resolve_selector_entities(mut srv, target, ctx)
+    if eids.is_empty() {
+        return "No entity was found"
+    }
+    let eid = eids[0]
+    if find_conn_by_entity_id(srv, eid) is .Some(_) {
+        return "Unable to modify player data"
+    }
+    let p_opt = s7_nbt_path_parse(path)
+    let .Some(p) = p_opt else {
+        return "Invalid NBT path element"
+    }
+    let comp = s7_data_entity_compound(srv, eid)
+    let cnt = p.remove(mut comp)
+    if cnt == 0u64 {
+        return "Found no elements matching $path"
+    }
+    let _ = s7_set_data_entity(mut srv, eid, comp)
+    "Modified entity data of ${s7_entity_display_name(srv, eid)}"
+}
+
+priv fn exec_s7_data_remove_block(
+    mut srv: ServerState,
+    pos: xb_commands.Coord3,
+    path: str,
+    ctx: CmdExecCtx,
+) -> str {
+    let entered = dim_enter(mut srv, ctx.dim)
+    let reply = exec_s7_data_remove_block_here(mut srv, pos, path, ctx)
+    if entered {
+        dim_leave(mut srv)
+    }
+    reply
+}
+
+/// Runs in the active dimension, which is `ctx.dim`.
+priv fn exec_s7_data_remove_block_here(
+    mut srv: ServerState,
+    pos: xb_commands.Coord3,
+    path: str,
+    ctx: CmdExecCtx,
+) -> str {
+    let bpos = s7_resolve_block_pos(pos, ctx)
+    if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) {
+        return "That position is not loaded"
+    }
+    if srv.stage6.block_entities.get_view(bpos).is_none() {
+        return "The target block is not a block entity"
+    }
+    let p_opt = s7_nbt_path_parse(path)
+    let .Some(p) = p_opt else {
+        return "Invalid NBT path element"
+    }
+    let comp = s7_data_block_compound(srv, ctx.dim, bpos)
+    let cnt = p.remove(mut comp)
+    if cnt == 0u64 {
+        return "Found no elements matching $path"
+    }
+    let dec_opt = xb_block_entities.decode_block_entity_nbt(comp, items_reg_view(srv))
+    let .Some((dpos, be)) = dec_opt else {
+        return "The target block is not a block entity"
+    }
+    srv.stage6.block_entities.insert(dpos, move be)
+    stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos())
+    "Modified block data of ${bpos.x}, ${bpos.y}, ${bpos.z}"
+}
+
+priv fn exec_s7_data_remove_storage(mut srv: ServerState, id: str, path: str) -> str {
+    let p_opt = s7_nbt_path_parse(path)
+    let .Some(p) = p_opt else {
+        return "Invalid NBT path element"
+    }
+    let comp = s7_data_storage_compound(srv, id)
+    let cnt = p.remove(mut comp)
+    if cnt == 0u64 {
+        return "Found no elements matching $path"
+    }
+    srv.stage7.scoreboard.set_storage(id, move comp)
+    "Modified storage $id"
+}
+

@@ -1,0 +1,1434 @@
+/// Canonical vehicle physics, push, dismount, and move-vehicle engine (`caps: []`).
+namespace xb_entity
+
+// --- vehicle helpers ---
+
+priv fn omv_is_water_state(st: OmvState) -> bool {
+    st.waterlogged
+}
+
+priv fn omv_vehicle_is_water(srv: OmvServer, kind: i32, x: f64, y: f64, z: f64) -> bool {
+    let aabb = omv_veh_aabb(kind, x, y, z)
+    let shrunk = xb_math.Aabb.new(aabb.min_x + 0.001, aabb.min_y + 0.001, aabb.min_z + 0.001, aabb.max_x - 0.001, aabb.max_y - 0.001, aabb.max_z - 0.001)
+    let x0 = xb_math.floor_f64(shrunk.min_x)
+    let y0 = xb_math.floor_f64(shrunk.min_y)
+    let z0 = xb_math.floor_f64(shrunk.min_z)
+    let x1 = xb_math.ceil_f64(shrunk.max_x) - 1
+    let y1 = xb_math.ceil_f64(shrunk.max_y) - 1
+    let z1 = xb_math.ceil_f64(shrunk.max_z) - 1
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                let st = omv_state_at(srv.world, srv.table, bx, by, bz)
+                if st.fluid_type == 1u8 {
+                    let h = omv_fluid_height_at(srv.world, srv.table, bx, by, bz)
+                    if by.to_f64() + h >= shrunk.min_y {
+                        return true
+                    }
+                }
+                bz += 1
+            }
+            by += 1
+        }
+        bx += 1
+    }
+    false
+}
+
+priv fn omv_boat_is_underwater(srv: OmvServer, aabb: xb_math.Aabb) -> i32 {
+    let max_y = aabb.max_y + 0.001
+    let x0 = xb_math.floor_f64(aabb.min_x)
+    let x1 = xb_math.ceil_f64(aabb.max_x)
+    let y0 = xb_math.floor_f64(aabb.max_y)
+    let y1 = xb_math.ceil_f64(max_y)
+    let z0 = xb_math.floor_f64(aabb.min_z)
+    let z1 = xb_math.ceil_f64(aabb.max_z)
+    let under_water = false
+    let bx = x0
+    while bx < x1 {
+        let by = y0
+        while by < y1 {
+            let bz = z0
+            while bz < z1 {
+                let st = omv_state_at(srv.world, srv.table, bx, by, bz)
+                if omv_is_water_state(st) {
+                    let fh = omv_fluid_height_at(srv.world, srv.table, bx, by, bz)
+                    let height = (by.to_f32() + fh.to_f32()).to_f64()
+                    if max_y < height {
+                        if !st.fluid_source {
+                            return 4
+                        }
+                        under_water = true
+                    }
+                }
+                bz += 1
+            }
+            by += 1
+        }
+        bx += 1
+    }
+    if under_water { 3 } else { -1 }
+}
+
+
+priv fn omv_boat_check_water(srv: OmvServer, aabb: xb_math.Aabb) -> (bool, f64) {
+    let x0 = xb_math.floor_f64(aabb.min_x)
+    let x1 = xb_math.ceil_f64(aabb.max_x)
+    let y0 = xb_math.floor_f64(aabb.min_y)
+    let y1 = xb_math.ceil_f64(aabb.min_y + 0.001)
+    let z0 = xb_math.floor_f64(aabb.min_z)
+    let z1 = xb_math.ceil_f64(aabb.max_z)
+    let in_water = false
+    let water_level = -std.f64.MAX
+    let bx = x0
+    while bx < x1 {
+        let by = y0
+        while by < y1 {
+            let bz = z0
+            while bz < z1 {
+                let st = omv_state_at(srv.world, srv.table, bx, by, bz)
+                if omv_is_water_state(st) {
+                    let fh = omv_fluid_height_at(srv.world, srv.table, bx, by, bz)
+                    let height = (by.to_f32() + fh.to_f32()).to_f64()
+                    if height > water_level {
+                        water_level = height
+                    }
+                    if aabb.min_y < height {
+                        in_water = true
+                    }
+                }
+                bz += 1
+            }
+            by += 1
+        }
+        bx += 1
+    }
+    (in_water, water_level)
+}
+
+priv fn omv_boat_water_level_above(srv: OmvServer, aabb: xb_math.Aabb, last_yd: f64) -> f64 {
+    let min_x = xb_math.floor_f64(aabb.min_x)
+    let max_x = xb_math.ceil_f64(aabb.max_x)
+    let min_y = xb_math.floor_f64(aabb.max_y)
+    let max_y = xb_math.ceil_f64(aabb.max_y - last_yd)
+    let min_z = xb_math.floor_f64(aabb.min_z)
+    let max_z = xb_math.ceil_f64(aabb.max_z)
+    let by = min_y
+    while by < max_y {
+        let block_height = 0.0f32
+        let skip = false
+        let bx = min_x
+        while bx < max_x {
+            let bz = min_z
+            while bz < max_z {
+                let st = omv_state_at(srv.world, srv.table, bx, by, bz)
+                if omv_is_water_state(st) {
+                    let fh = omv_fluid_height_at(srv.world, srv.table, bx, by, bz).to_f32()
+                    if fh > block_height {
+                        block_height = fh
+                    }
+                }
+                if block_height >= 1.0f32 {
+                    skip = true
+                    break
+                }
+                bz += 1
+            }
+            if skip {
+                break
+            }
+            bx += 1
+        }
+        if !skip && block_height < 1.0f32 {
+            return (by.to_f32() + block_height).to_f64()
+        }
+        by += 1
+    }
+    (max_y + 1).to_f32().to_f64()
+}
+
+priv fn omv_boat_ground_friction(srv: OmvServer, aabb: xb_math.Aabb) -> f32 {
+    let slab = xb_math.Aabb.new(aabb.min_x, aabb.min_y - 0.001, aabb.min_z, aabb.max_x, aabb.min_y, aabb.max_z)
+    let x0 = xb_math.floor_f64(slab.min_x) - 1
+    let x1 = xb_math.ceil_f64(slab.max_x) + 1
+    let y0 = xb_math.floor_f64(slab.min_y) - 1
+    let y1 = xb_math.ceil_f64(slab.max_y) + 1
+    let z0 = xb_math.floor_f64(slab.min_z) - 1
+    let z1 = xb_math.ceil_f64(slab.max_z) + 1
+    let friction = 0.0f32
+    let count = 0i32
+    let bx = x0
+    while bx < x1 {
+        let bz = z0
+        while bz < z1 {
+            let edges: i32 = (if bx == x0 || bx == x1 - 1 { 1 } else { 0 }) + (if bz == z0 || bz == z1 - 1 { 1 } else { 0 })
+            if edges != 2 {
+                let by = y0
+                while by < y1 {
+                    if edges <= 0 || (by != y0 && by != y1 - 1) {
+                        let st = omv_state_at(srv.world, srv.table, bx, by, bz)
+                        let shape = omv_shape_of(srv.table, st)
+                        let hit = false
+                        for pi in 0..shape.len() {
+                            let s0 = shape[pi]
+                            let wb = xb_math.Aabb.new(s0.min_x + bx.to_f64(), s0.min_y + by.to_f64(), s0.min_z + bz.to_f64(), s0.max_x + bx.to_f64(), s0.max_y + by.to_f64(), s0.max_z + bz.to_f64())
+                            if omv_intersects(wb, slab) {
+                                hit = true
+                            }
+                        }
+                        if hit {
+                            friction += st.friction
+                            count += 1
+                        }
+                    }
+                    by += 1
+                }
+            }
+            bz += 1
+        }
+        bx += 1
+    }
+    if count == 0 {
+        0.0f32
+    } else {
+        friction / count.to_f32()
+    }
+}
+
+priv fn omv_restitute_vehicle_move(
+    srv: OmvServer,
+    feet: xb_math.Vec3,
+    vel: xb_math.Vec3,
+    delta: xb_math.Vec3,
+    clipped: xb_math.Vec3,
+    gravity: f64,
+    air_drag: f64,
+) -> xb_math.Vec3 {
+    let x_coll = !omv_mth_equal(clipped.x, delta.x)
+    let z_coll = !omv_mth_equal(clipped.z, delta.z)
+    let v_coll = clipped.y != delta.y
+    let vcb = v_coll && delta.y < 0.0
+    if !((std.f64.abs(delta.y) > 0.0 && v_coll) || x_coll || z_coll) {
+        return vel
+    }
+    let ep = xb_math.BlockPos.new(xb_math.floor_f64(feet.x), xb_math.floor_f64(feet.y - 0.2), xb_math.floor_f64(feet.z))
+    let est = omv_state_at(srv.world, srv.table, ep.x, ep.y, ep.z)
+    let (after, _b) = omv_restitute(false, 0.0, gravity, air_drag, est.bounce, false, false, vel, clipped, x_coll, z_coll, v_coll, vcb)
+    after
+}
+
+priv fn omv_vehicle_tick_boat(mut srv: OmvServer, v_in: OmvVehicle) -> OmvVehicle {
+    let v = v_in.clone()
+    let height = omv_vehicle_dims(v.kind).1.to_f64()
+    // status transition
+    let aabb = omv_veh_aabb(v.kind, v.x, v.y, v.z)
+    v.boat_old_status = v.boat_status
+    let under = omv_boat_is_underwater(srv, aabb)
+    if under >= 0 {
+        v.boat_status = under
+        v.water_level = aabb.max_y
+    } else {
+        let (in_water, level) = omv_boat_check_water(srv, aabb)
+        v.water_level = level
+        if in_water {
+            v.boat_status = 2
+        } else {
+            let friction = omv_boat_ground_friction(srv, aabb)
+            if friction > 0.0f32 {
+                v.land_friction = friction
+                v.boat_status = 1
+            } else {
+                v.boat_status = 0
+            }
+        }
+    }
+    if v.boat_status == 3 || v.boat_status == 4 {
+        v.out_of_control_ticks += 1.0
+    } else {
+        v.out_of_control_ticks = 0.0
+    }
+    // floatBoat + move (no controlling passenger)
+    let feet = v.y - height / 2.0
+    let vspeed = -0.04f64
+    let buoyancy = 0.0
+    let inv_friction = 0.9f32
+    if v.boat_old_status == 0 && v.boat_status != 0 && v.boat_status != 1 {
+        v.water_level = feet + 1.0
+        let wla = omv_boat_water_level_above(srv, aabb, v.last_yd)
+        let target_y = (wla.to_f32() - height.to_f32()).to_f64() + 0.101
+        let moved = omv_moved(aabb, 0.0, target_y - feet, 0.0)
+        if !omv_box_collides(moved, srv.world, srv.table, []) {
+            v.y = target_y + height / 2.0
+            v.vy = 0.0
+            v.last_yd = 0.0
+        }
+        v.boat_status = 2
+    } else {
+        if v.boat_status == 2 {
+            buoyancy = (v.water_level - feet) / height
+            inv_friction = 0.9f32
+        } else if v.boat_status == 4 {
+            vspeed = -7.0e-4
+            inv_friction = 0.9f32
+        } else if v.boat_status == 3 {
+            buoyancy = 0.009999999776482582
+            inv_friction = 0.45f32
+        } else if v.boat_status == 0 {
+            inv_friction = 0.9f32
+        } else {
+            inv_friction = v.land_friction
+        }
+        let m = xb_math.Vec3.new(v.vx, v.vy, v.vz)
+        let f = inv_friction.to_f64()
+        v.vx = m.x * f
+        v.vy = m.y + vspeed
+        v.vz = m.z * f
+        v.delta_rotation *= f
+        if buoyancy > 0.0 {
+            let dm_x = v.vx
+            let dm_y = v.vy
+            let dm_z = v.vz
+            v.vy = (dm_y + buoyancy * 0.06153846153846154) * 0.75
+            let _ = dm_x
+            let _ = dm_z
+        }
+    }
+    let aabb2 = omv_veh_aabb(v.kind, v.x, v.y, v.z)
+    let delta = xb_math.Vec3.new(v.vx, v.vy, v.vz)
+    let (movement, flags) = omv_collide(aabb2, delta, 0.0f32, v.on_ground, srv.world, srv.table, [])
+    if omv_should_apply_movement(delta, movement) {
+        v.x += movement.x
+        v.y += movement.y
+        v.z += movement.z
+    }
+    v.on_ground = flags.on_ground
+    let applied = movement
+    // checkFallDamage
+    v.last_yd = v.vy
+    let bx = xb_math.floor_f64(v.x)
+    let by = xb_math.floor_f64(v.y) - 1
+    let bz = xb_math.floor_f64(v.z)
+    let below_water = omv_is_water_state(omv_state_at(srv.world, srv.table, bx, by, bz))
+    if v.on_ground {
+        v.fall_distance = 0.0
+    } else if below_water {
+        v.fall_distance = 0.0
+    } else if applied.y < 0.0 {
+        v.fall_distance = omv_accumulate_fall(v.fall_distance, applied.y)
+    }
+    // restitute
+    let feet2 = xb_math.Vec3.new(v.x, v.y - height / 2.0, v.z)
+    let vel2 = xb_math.Vec3.new(v.vx, v.vy, v.vz)
+    let after = omv_restitute_vehicle_move(srv, feet2, vel2, vel2, applied, 0.04, 1.0)
+    v.vx = after.x
+    v.vy = after.y
+    v.vz = after.z
+    // entity_base_tick: water touch resets fall
+    if omv_vehicle_is_water(srv, v.kind, v.x, v.y, v.z) {
+        v.fall_distance = 0.0
+    }
+    // push_and_board
+    let boat_box = omv_veh_aabb(v.kind, v.x, v.y, v.z)
+    let box_ = xb_math.Aabb.new(boat_box.min_x - 0.20000000298023224, boat_box.min_y + 0.009999999776482582, boat_box.min_z - 0.20000000298023224, boat_box.max_x + 0.20000000298023224, boat_box.max_y - 0.009999999776482582, boat_box.max_z + 0.20000000298023224)
+    let pbox = omv_player_box(srv.player.pose, srv.player.x, srv.player.y, srv.player.z)
+    if omv_intersects(pbox, box_) {
+        if omv_player_pushable(srv) {
+            let may_push = pbox.min_y <= boat_box.min_y
+            if may_push {
+                srv.vehicle = .Some(v.clone())
+                omv_push_pair_player_vehicle(mut srv, false)
+                if srv.vehicle is .Some(nv) {
+                    v = nv.clone()
+                }
+            }
+        }
+    }
+    v
+}
+
+priv fn omv_player_pushable(srv: OmvServer) -> bool {
+    if srv.player.disconnected {
+        return false
+    }
+    if srv.player.gamemode == 3 {
+        return false
+    }
+    let fx = xb_math.floor_f64(srv.player.x)
+    let fy = xb_math.floor_f64(srv.player.y)
+    let fz = xb_math.floor_f64(srv.player.z)
+    !omv_living_on_climbable(srv, fx, fy, fz)
+}
+
+/// `Entity.push(Entity)` between the player and the (single) vehicle.
+/// `player_is_this` = true: this=player, other=vehicle; false: this=vehicle, other=player.
+priv fn omv_push_pair_player_vehicle(mut srv: OmvServer, player_is_this: bool) {
+    let .Some(v0) = srv.vehicle else { return }
+    let this_x = if player_is_this { srv.player.x } else { v0.x }
+    let this_z = if player_is_this { srv.player.z } else { v0.z }
+    let other_x = if player_is_this { v0.x } else { srv.player.x }
+    let other_z = if player_is_this { v0.z } else { srv.player.z }
+    let xa0 = other_x - this_x
+    let za0 = other_z - this_z
+    let dd = std.f64.max(std.f64.abs(xa0), std.f64.abs(za0))
+    if dd < 0.009999999776482582 {
+        return
+    }
+    dd = std.f64.sqrt(dd)
+    let xa = xa0 / dd
+    let za = za0 / dd
+    let pow = 1.0 / dd
+    if pow > 1.0 {
+        pow = 1.0
+    }
+    let ix = xa * pow * 0.05000000074505806
+    let iz = za * pow * 0.05000000074505806
+    let v_is_vehicle = v0.passengers.len() > 0u64
+    let p_is_pushable = omv_player_pushable(srv)
+    if player_is_this {
+        // this = player
+        if p_is_pushable {
+            srv.player.delta_x -= ix
+            srv.player.delta_y = srv.player.delta_y + 0.0
+            srv.player.delta_z -= iz
+        }
+        if !v_is_vehicle {
+            if srv.vehicle is .Some(v0) {
+                let v = v0.clone()
+                v.vx += ix
+                v.vy = v.vy + 0.0
+                v.vz += iz
+                srv.vehicle = .Some(v)
+            }
+        }
+    } else {
+        // this = vehicle, other = player
+        if !v_is_vehicle {
+            if srv.vehicle is .Some(v0) {
+                let v = v0.clone()
+                v.vx -= ix
+                v.vy = v.vy + 0.0
+                v.vz -= iz
+                srv.vehicle = .Some(v)
+            }
+        }
+        if p_is_pushable {
+            srv.player.delta_x += ix
+            srv.player.delta_y = srv.player.delta_y + 0.0
+            srv.player.delta_z += iz
+        }
+    }
+}
+
+priv fn omv_minecart_is_in_water(srv: OmvServer, v: OmvVehicle) -> bool {
+    omv_vehicle_is_water(srv, v.kind, v.x, v.y, v.z)
+}
+
+priv fn omv_minecart_get_pos(srv: OmvServer, at: xb_math.Vec3) -> Option<xb_math.Vec3> {
+    let xt = xb_math.floor_f64(at.x)
+    let yt = xb_math.floor_f64(at.y)
+    let zt = xb_math.floor_f64(at.z)
+    if omv_state_at(srv.world, srv.table, xt, yt - 1, zt).rail {
+        yt -= 1
+    }
+    let state = omv_state_at(srv.world, srv.table, xt, yt, zt)
+    if !state.rail {
+        return .None
+    }
+    let shape = omv_rail_shape(srv, xt, yt, zt)
+    let ex = omv_rail_exits(shape)
+    let x0 = xt.to_f64() + 0.5 + ex[0].to_f64() * 0.5
+    let y0 = yt.to_f64() + 0.0625 + ex[1].to_f64() * 0.5
+    let z0 = zt.to_f64() + 0.5 + ex[2].to_f64() * 0.5
+    let x1 = xt.to_f64() + 0.5 + ex[3].to_f64() * 0.5
+    let y1 = yt.to_f64() + 0.0625 + ex[4].to_f64() * 0.5
+    let z1 = zt.to_f64() + 0.5 + ex[5].to_f64() * 0.5
+    let xd = x1 - x0
+    let yd = (y1 - y0) * 2.0
+    let zd = z1 - z0
+    let progress = if xd == 0.0 {
+        at.z - zt.to_f64()
+    } else if zd == 0.0 {
+        at.x - xt.to_f64()
+    } else {
+        let xx = at.x - x0
+        let zz = at.z - z0
+        (xx * xd + zz * zd) * 2.0
+    }
+    let x = x0 + xd * progress
+    let y = y0 + yd * progress
+    let z = z0 + zd * progress
+    if yd < 0.0 {
+        y += 1.0
+    } else if yd > 0.0 {
+        y += 0.5
+    }
+    .Some(xb_math.Vec3.new(x, y, z))
+}
+
+priv fn omv_rail_shape(srv: OmvServer, x: i32, y: i32, z: i32) -> str {
+    // The vehicle driver's rails are all `shape=east_west`.
+    let _ = srv
+    let _ = x
+    let _ = y
+    let _ = z
+    "east_west"
+}
+
+priv fn omv_rail_exits(shape: str) -> Vec<i32> {
+    if shape == "north_south" {
+        return [0, 0, -1, 0, 0, 1]
+    }
+    if shape == "east_west" {
+        return [-1, 0, 0, 1, 0, 0]
+    }
+    if shape == "ascending_east" {
+        return [-1, -1, 0, 1, 0, 0]
+    }
+    if shape == "ascending_west" {
+        return [-1, 0, 0, 1, -1, 0]
+    }
+    if shape == "ascending_north" {
+        return [0, 0, -1, 0, -1, 1]
+    }
+    if shape == "ascending_south" {
+        return [0, -1, -1, 0, 0, 1]
+    }
+    if shape == "south_east" {
+        return [0, 0, 1, 1, 0, 0]
+    }
+    if shape == "south_west" {
+        return [0, 0, 1, -1, 0, 0]
+    }
+    if shape == "north_west" {
+        return [0, 0, -1, -1, 0, 0]
+    }
+    if shape == "north_east" {
+        return [0, 0, -1, 1, 0, 0]
+    }
+    [0, 0, 0, 0, 0, 0]
+}
+
+priv fn omv_cart_move(mut srv: OmvServer, v_in: OmvVehicle, delta: xb_math.Vec3) -> (OmvVehicle, xb_math.Vec3, bool) {
+    let v = v_in.clone()
+    let half = omv_vehicle_half_y(v)
+    let in_water = omv_minecart_is_in_water(srv, v)
+    let aabb = omv_veh_aabb(v.kind, v.x, v.y, v.z)
+    let on_ground = v.on_ground
+    let old_feet_y = omv_vehicle_feet_y(v)
+    let extra: Vec<xb_math.Aabb> = []
+    if !(delta.x == 0.0 && delta.y == 0.0 && delta.z == 0.0) {
+        let area = omv_expand_towards(aabb, delta.x, delta.y, delta.z)
+        let area_i = xb_math.Aabb.new(area.min_x - 1.0e-7, area.min_y - 1.0e-7, area.min_z - 1.0e-7, area.max_x + 1.0e-7, area.max_y + 1.0e-7, area.max_z + 1.0e-7)
+        let pbox = omv_player_box(srv.player.pose, srv.player.x, srv.player.y, srv.player.z)
+        if omv_intersects(pbox, area_i) && srv.player.vehicle != 2 {
+            // player is not riding this cart (probe id 1, cart id 2)
+            extra.push(pbox)
+        }
+    }
+    let (movement, flags) = omv_collide(aabb, delta, 0.0f32, on_ground, srv.world, srv.table, extra)
+    let applied_y = movement.y
+    if omv_should_apply_movement(delta, movement) {
+        let new_feet_y = old_feet_y + movement.y
+        v.x = v.x + movement.x
+        v.y = new_feet_y + half
+        v.z = v.z + movement.z
+        v.feet_y = .Some(new_feet_y)
+        applied_y = new_feet_y - old_feet_y
+    }
+    v.on_ground = flags.on_ground
+    let gravity = if in_water { 0.005 } else { 0.04 }
+    let feet = xb_math.Vec3.new(v.x, omv_vehicle_feet_y(v), v.z)
+    let vel = xb_math.Vec3.new(v.vx, v.vy, v.vz)
+    let after = omv_restitute_vehicle_move(srv, feet, vel, delta, movement, gravity, 0.949999988079071)
+    v.vx = after.x
+    v.vy = after.y
+    v.vz = after.z
+    let _ = srv
+    (v, xb_math.Vec3.new(movement.x, applied_y, movement.z), flags.horizontal)
+}
+
+priv fn omv_minecart_cart_push(mut srv: OmvServer, v_in: OmvVehicle, other_is_player: bool) -> OmvVehicle {
+    let v = v_in.clone()
+    let this_x = v.x
+    let this_z = v.z
+    let other_x = srv.player.x
+    let other_z = srv.player.z
+    let xa0 = other_x - this_x
+    let za0 = other_z - this_z
+    let dd = xa0 * xa0 + za0 * za0
+    if dd < 9.999999747378752e-5 {
+        return v
+    }
+    dd = std.f64.sqrt(dd)
+    let xa = xa0 / dd
+    let za = za0 / dd
+    let pow = 1.0 / dd
+    if pow > 1.0 {
+        pow = 1.0
+    }
+    xa *= pow
+    za *= pow
+    xa *= 0.10000000149011612
+    za *= 0.10000000149011612
+    xa *= 0.5
+    za *= 0.5
+    // other is the player (not a cart): push_pair(other=player, this=cart)
+    srv.vehicle = .Some(v.clone())
+    omv_push_pair_player_vehicle(mut srv, true)
+    if srv.vehicle is .Some(nv) {
+        v = nv.clone()
+    }
+    let _ = other_is_player
+    v
+}
+
+priv fn omv_minecart_tick(mut srv: OmvServer, v_in: OmvVehicle) -> OmvVehicle {
+    let v = v_in.clone()
+    let in_water = omv_minecart_is_in_water(srv, v)
+    let gravity = if in_water { 0.005 } else { 0.04 }
+    v.vy -= gravity
+    let start_feet = omv_vehicle_feet_tmp(v)
+    // rail below
+    let f0 = omv_vehicle_feet(v)
+    let fx = xb_math.floor_f64(f0.x)
+    let fy = xb_math.floor_f64(f0.y)
+    let fz = xb_math.floor_f64(f0.z)
+    let rail_x = fx
+    let rail_y = fy
+    let rail_z = fz
+    if omv_state_at(srv.world, srv.table, fx, fy - 1, fz).rail {
+        rail_y = fy - 1
+    }
+    let st = omv_state_at(srv.world, srv.table, rail_x, rail_y, rail_z)
+    let on_rails = st.rail
+    let shape = if on_rails { "east_west" } else { "north_south" }
+    let is_powered = st.powered_rail
+    let powered = false
+    v.cart_on_rails = on_rails
+    let moved_y = 0.0
+    let horiz_coll = false
+    if on_rails {
+        // move_along_track (east_west flat)
+        v.fall_distance = 0.0
+        let feet = omv_vehicle_feet(v)
+        let old_pos = omv_minecart_get_pos(srv, feet)
+        let y_pos = rail_y.to_f64()
+        let power_track = is_powered && powered
+        let slide = 0.0078125f64
+        if in_water {
+            slide *= 0.2
+        }
+        let mvx = v.vx
+        let mvy = v.vy
+        let mvz = v.vz
+        let ex = omv_rail_exits(shape)
+        let xd = (ex[3] - ex[0]).to_f64()
+        let zd = (ex[5] - ex[2]).to_f64()
+        let length = std.f64.sqrt(xd * xd + zd * zd)
+        let flip = mvx * xd + mvz * zd
+        if flip < 0.0 {
+            xd = -xd
+            zd = -zd
+        }
+        let hl = std.f64.sqrt(mvx * mvx + mvz * mvz)
+        let pow_v = std.num.min(hl, 2.0)
+        mvx = pow_v * xd / length
+        mvz = pow_v * zd / length
+        v.vx = mvx
+        v.vy = mvy
+        v.vz = mvz
+        // project onto rail axis
+        let x0 = rail_x.to_f64() + 0.5 + ex[0].to_f64() * 0.5
+        let z0 = rail_z.to_f64() + 0.5 + ex[2].to_f64() * 0.5
+        let x1 = rail_x.to_f64() + 0.5 + ex[3].to_f64() * 0.5
+        let z1 = rail_z.to_f64() + 0.5 + ex[5].to_f64() * 0.5
+        let xd2 = x1 - x0
+        let zd2 = z1 - z0
+        let progress = if xd2 == 0.0 {
+            feet.z - rail_z.to_f64()
+        } else if zd2 == 0.0 {
+            feet.x - rail_x.to_f64()
+        } else {
+            let xx = feet.x - x0
+            let zz = feet.z - z0
+            (xx * xd2 + zz * zd2) * 2.0
+        }
+        feet.x = x0 + xd2 * progress
+        feet.z = z0 + zd2 * progress
+        feet.y = y_pos
+        v.x = feet.x
+        v.y = feet.y + omv_vehicle_half_y(v)
+        v.z = feet.z
+        v.feet_y = .Some(feet.y)
+        let scale = 1.0
+        let max_speed = if in_water { 0.2 } else { 0.4 }
+        let d_x = std.num.clamp(scale * v.vx, -max_speed, max_speed)
+        let d_z = std.num.clamp(scale * v.vz, -max_speed, max_speed)
+        let (nv, _applied, hcol) = omv_cart_move(mut srv, v, xb_math.Vec3.new(d_x, 0.0, d_z))
+        v = nv
+        horiz_coll = hcol
+        // slope exit adjustments skipped (flat east_west)
+        // natural slowdown
+        let factor = if v.passengers.len() > 0u64 { 0.997 } else { 0.96 }
+        let sx = v.vx * factor
+        let sy = v.vy * 0.0
+        let sz = v.vz * factor
+        if in_water {
+            v.vx = sx * 0.949999988079071
+            v.vy = sy * 0.949999988079071
+            v.vz = sz * 0.949999988079071
+        } else {
+            v.vx = sx
+            v.vy = sy
+            v.vz = sz
+        }
+        let cur = omv_vehicle_feet(v)
+        let new_pos = omv_minecart_get_pos(srv, cur)
+        if old_pos is .Some(oldp) {
+            if new_pos is .Some(newp) {
+                let speed = (oldp.y - newp.y) * 0.05
+                let other_pow = std.f64.sqrt(v.vx * v.vx + v.vz * v.vz)
+                if other_pow > 0.0 {
+                    let k = (other_pow + speed) / other_pow
+                    v.vx *= k
+                    v.vz *= k
+                }
+                v.x = cur.x
+                v.y = newp.y + omv_vehicle_half_y(v)
+                v.z = cur.z
+                v.feet_y = .Some(newp.y)
+            }
+        }
+        let cur2 = omv_vehicle_feet(v)
+        let xn = xb_math.floor_f64(cur2.x)
+        let zn = xb_math.floor_f64(cur2.z)
+        if xn != rail_x || zn != rail_z {
+            let other_pow = std.f64.sqrt(v.vx * v.vx + v.vz * v.vz)
+            v.vx = other_pow * (xn - rail_x).to_f64()
+            v.vz = other_pow * (zn - rail_z).to_f64()
+        }
+        if power_track {
+            // none in drift rails
+        }
+    } else {
+        // come_off_track
+        let max_speed = if in_water { 0.2 } else { 0.4 }
+        v.vx = std.num.clamp(v.vx, -max_speed, max_speed)
+        v.vz = std.num.clamp(v.vz, -max_speed, max_speed)
+        if v.on_ground {
+            v.vx *= 0.5
+            v.vy *= 0.5
+            v.vz *= 0.5
+        }
+        let delta = xb_math.Vec3.new(v.vx, v.vy, v.vz)
+        let (nv, applied, hcol) = omv_cart_move(mut srv, v, delta)
+        v = nv
+        horiz_coll = hcol
+        moved_y = applied.y
+        if !v.on_ground {
+            v.vx *= 0.949999988079071
+            v.vy *= 0.949999988079071
+            v.vz *= 0.949999988079071
+        }
+    }
+    // entity_base_tick
+    let on_ground_now = v.on_ground
+    if omv_vehicle_is_water(srv, v.kind, v.x, v.y, v.z) {
+        v.fall_distance = 0.0
+    } else {
+        v.fall_distance = omv_accumulate_fall(v.fall_distance, moved_y)
+    }
+    if on_ground_now {
+        v.fall_distance = 0.0
+    }
+    let _ = start_feet
+    let _ = horiz_coll
+    // push_and_pickup_entities
+    let box_ = {
+        let a = omv_veh_aabb(v.kind, v.x, v.y, v.z)
+        xb_math.Aabb.new(a.min_x - 0.20000000298023224, a.min_y, a.min_z - 0.20000000298023224, a.max_x + 0.20000000298023224, a.max_y, a.max_z + 0.20000000298023224)
+    }
+    let speed_sqr = v.vx * v.vx + v.vz * v.vz
+    let pbox = omv_player_box(srv.player.pose, srv.player.x, srv.player.y, srv.player.z)
+    if omv_intersects(pbox, box_) {
+        if speed_sqr >= 0.01 {
+            if omv_player_pushable(srv) {
+                v = omv_minecart_cart_push(mut srv, v, true)
+            }
+        }
+    }
+    v
+}
+
+priv fn omv_vehicle_feet_tmp(v: OmvVehicle) -> xb_math.Vec3 {
+    omv_vehicle_feet(v)
+}
+
+priv fn omv_vehicle_tick(mut srv: OmvServer) {
+    let vopt = std.mem.replace(mut srv.vehicle, .None)
+    if vopt is .Some(v) {
+        let nv = if v.kind == 0 {
+            omv_vehicle_tick_boat(mut srv, v)
+        } else if v.kind == 1 {
+            omv_minecart_tick(mut srv, v)
+        } else {
+            v
+        }
+        srv.vehicle = .Some(nv)
+    }
+}
+
+priv fn omv_seat_pos(srv: OmvServer, v: OmvVehicle, passenger: i32) -> xb_math.Vec3 {
+    let feet = omv_vehicle_feet(v)
+    let (_, height) = omv_vehicle_dims(v.kind)
+    if v.kind == 0 {
+        let offset = 0.0f64
+        if v.passengers.len() > 1u64 {
+            let index = 0u64
+            for i in 0..v.passengers.len() {
+                if v.passengers[i] == passenger {
+                    index = i
+                }
+            }
+            offset = if index == 0u64 { 0.2 } else { -0.6 }
+        }
+        let angle = -v.yaw * 0.017453292f32
+        let f = xb_math.cos_f32(angle).to_f64()
+        let g = xb_math.sin_f32(angle).to_f64()
+        let ride = height.to_f64() / 3.0
+        return xb_math.Vec3.new(feet.x + offset * g, feet.y + ride, feet.z + offset * f)
+    }
+    if v.kind == 1 {
+        return xb_math.Vec3.new(feet.x, feet.y + 0.1875, feet.z)
+    }
+    // mobs
+    if v.kind == 2 {
+        // horse
+        let py = 1.44375f32.to_f64()
+        return xb_math.Vec3.new(feet.x, feet.y + py, feet.z)
+    }
+    if v.kind == 3 {
+        let angle = -v.yaw * 0.017453292f32
+        let f = xb_math.cos_f32(angle).to_f64()
+        let g = xb_math.sin_f32(angle).to_f64()
+        let pz = -0.3
+        return xb_math.Vec3.new(feet.x + pz * g, feet.y + 1.37, feet.z + pz * f)
+    }
+    if v.kind == 4 {
+        // strider: no ported seat point -> feet + height
+        return xb_math.Vec3.new(feet.x, feet.y + height.to_f64(), feet.z)
+    }
+    if v.kind == 5 {
+        // camel: standing, not in transition, driver seat
+        let angle = -v.yaw * 0.017453292f32
+        let f = xb_math.cos_f32(angle).to_f64()
+        let g = xb_math.sin_f32(angle).to_f64()
+        let forward = 0.5
+        let h = height.to_f64() - 0.375
+        return xb_math.Vec3.new(feet.x + forward * g, feet.y + h, feet.z + forward * f)
+    }
+    // happy_ghast first point (0,4,1.7)
+    let angle = -v.yaw * 0.017453292f32
+    let f = xb_math.cos_f32(angle).to_f64()
+    let g = xb_math.sin_f32(angle).to_f64()
+    let pz = 1.7
+    xb_math.Vec3.new(feet.x + pz * g, feet.y + 4.0, feet.z + pz * f)
+}
+
+// --- dismount location ---
+
+priv fn omv_non_climbable_max_y(srv: OmvServer, x: i32, y: i32, z: i32) -> f64 {
+    let st = omv_state_at(srv.world, srv.table, x, y, z)
+    if st.climbable {
+        return 0.0
+    }
+    let shape = omv_shape_of(srv.table, st)
+    let m = 0.0
+    for i in 0..shape.len() {
+        if shape[i].max_y > m {
+            m = shape[i].max_y
+        }
+    }
+    m
+}
+
+priv fn omv_block_floor_height(srv: OmvServer, x: i32, y: i32, z: i32) -> f64 {
+    let here = omv_non_climbable_max_y(srv, x, y, z)
+    if here > 0.0 {
+        return here
+    }
+    let below = omv_non_climbable_max_y(srv, x, y - 1, z)
+    if below >= 1.0 {
+        return below - 1.0
+    }
+    -std.f64.INFINITY
+}
+
+priv fn omv_is_block_floor_valid(h: f64) -> bool {
+    std.f64.is_finite(h) && h < 1.0
+}
+
+priv fn omv_can_dismount_to(srv: OmvServer, box_: xb_math.Aabb) -> bool {
+    if omv_box_collides(box_, srv.world, srv.table, []) || omv_box_hits_border(box_, srv.world.border) {
+        return false
+    }
+    if srv.world.border is .Some(b) {
+        let cx = (box_.min_x + box_.max_x) * 0.5
+        let cz = (box_.min_z + box_.max_z) * 0.5
+        if !(cx >= b.min_x && cx < b.max_x && cz >= b.min_z && cz < b.max_z) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn omv_clockwise(d: (i32, i32)) -> (i32, i32) {
+    if d.0 == 0 && d.1 == 1 {
+        return (-1, 0)
+    }
+    if d.0 == -1 && d.1 == 0 {
+        return (0, -1)
+    }
+    if d.0 == 0 && d.1 == -1 {
+        return (1, 0)
+    }
+    (0, 1)
+}
+
+priv fn omv_offsets_for_direction(forward: (i32, i32)) -> Vec<(i32, i32)> {
+    let right = omv_clockwise(forward)
+    let left = (-right.0, -right.1)
+    let back = (-forward.0, -forward.1)
+    let out: Vec<(i32, i32)> = []
+    out.push(right)
+    out.push(left)
+    out.push((back.0 + right.0, back.1 + right.1))
+    out.push((back.0 + left.0, back.1 + left.1))
+    out.push((forward.0 + right.0, forward.1 + right.1))
+    out.push((forward.0 + left.0, forward.1 + left.1))
+    out.push(back)
+    out.push(forward)
+    out
+}
+
+priv fn omv_from_y_rot(yaw: f32) -> (i32, i32) {
+    let i = (std.f64.floor(yaw.to_f64() / 90.0 + 0.5).to_i32() & 3i32).to_u64()
+    if i == 0u64 {
+        return (0, 1)
+    }
+    if i == 1u64 {
+        return (-1, 0)
+    }
+    if i == 2u64 {
+        return (0, -1)
+    }
+    (1, 0)
+}
+
+priv fn omv_escape_vector(collider_w: f32, colliding_w: f32, yaw: f32) -> xb_math.Vec3 {
+    let distance = (collider_w.to_f64() + colliding_w.to_f64() + 1.0e-5f32.to_f64()) / 2.0
+    let rad = yaw * 0.017453292f32
+    let dx_f = -xb_math.sin_f32(rad)
+    let dz_f = xb_math.cos_f32(rad)
+    let dx = dx_f.to_f64()
+    let dz = dz_f.to_f64()
+    let scale = std.f64.max(std.f64.abs(dx_f.to_f64()), std.f64.abs(dz_f.to_f64()))
+    xb_math.Vec3.new(dx * distance / scale, 0.0, dz * distance / scale)
+}
+
+priv fn omv_base_location(v: OmvVehicle) -> xb_math.Vec3 {
+    let a = omv_veh_aabb(v.kind, v.x, v.y, v.z)
+    let f = omv_vehicle_feet(v)
+    xb_math.Vec3.new(f.x, a.max_y, f.z)
+}
+
+priv fn omv_dismount_box(pw: f64, ph: f64, x: f64, y: f64, z: f64) -> xb_math.Aabb {
+    xb_math.Aabb.new(x - pw / 2.0, y, z - pw / 2.0, x + pw / 2.0, y + ph, z + pw / 2.0)
+}
+
+priv fn omv_boat_dismount(srv: OmvServer, v: OmvVehicle) -> Option<xb_math.Vec3> {
+    let aabb = omv_veh_aabb(v.kind, v.x, v.y, v.z)
+    let width = omv_vehicle_dims(v.kind).0
+    let sq2 = 1.4142135381698608f32
+    let escape = omv_escape_vector(width * sq2, 0.6f32, srv.player.yaw)
+    let feet = omv_vehicle_feet(v)
+    let target_x = feet.x + escape.x
+    let target_z = feet.z + escape.z
+    let target_bx = xb_math.floor_f64(target_x)
+    let target_by = xb_math.floor_f64(aabb.max_y)
+    let target_bz = xb_math.floor_f64(target_z)
+    let below_y = target_by - 1
+    if omv_is_water_state(omv_state_at(srv.world, srv.table, target_bx, below_y, target_bz)) {
+        return .None
+    }
+    let targets: Vec<xb_math.Vec3> = []
+    let here_floor = omv_block_floor_height(srv, target_bx, target_by, target_bz)
+    if omv_is_block_floor_valid(here_floor) {
+        targets.push(xb_math.Vec3.new(target_x, target_by.to_f64() + here_floor, target_z))
+    }
+    let below_floor = omv_block_floor_height(srv, target_bx, below_y, target_bz)
+    if omv_is_block_floor_valid(below_floor) {
+        targets.push(xb_math.Vec3.new(target_x, below_y.to_f64() + below_floor, target_z))
+    }
+    for pose in 0..3u64 {
+        let ph = if pose == 0u64 { 1.8 } else if pose == 1u64 { 1.5 } else { 0.6 }
+        for ti in 0..targets.len() {
+            let t = targets[ti]
+            let b = omv_dismount_box(0.6, ph, t.x, t.y, t.z)
+            if omv_can_dismount_to(srv, b) {
+                return .Some(t)
+            }
+        }
+    }
+    .None
+}
+
+priv fn omv_minecart_dismount(srv: OmvServer, v: OmvVehicle) -> Option<xb_math.Vec3> {
+    let d = omv_from_y_rot(v.yaw)
+    let forward = if v.cart_flipped {
+        omv_clockwise((-d.0, -d.1))
+    } else {
+        omv_clockwise(d)
+    }
+    let feet = omv_vehicle_feet(v)
+    let bp_x = xb_math.floor_f64(feet.x)
+    let bp_y = xb_math.floor_f64(feet.y)
+    let bp_z = xb_math.floor_f64(feet.z)
+    let offsets = omv_offsets_for_direction(forward)
+    let heights_s: Vec<i32> = [0, 1, -1]
+    let heights_w: Vec<i32> = [0, 1]
+    for pose in 0..3u64 {
+        let ph = if pose == 0u64 { 1.8 } else if pose == 1u64 { 1.5 } else { 0.6 }
+        let reach = 0.3
+        let heights = if pose == 2u64 { heights_w } else { heights_s }
+        for hi in 0..heights.len() {
+            let oy = heights[hi]
+            for oi in 0..offsets.len() {
+                let (ox, oz) = offsets[oi]
+                let tx = bp_x + ox
+                let ty = bp_y + oy
+                let tz = bp_z + oz
+                let floor = omv_block_floor_height(srv, tx, ty, tz)
+                if !omv_is_block_floor_valid(floor) {
+                    continue
+                }
+                let lx = tx.to_f64() + 0.5
+                let ly = ty.to_f64() + floor
+                let lz = tz.to_f64() + 0.5
+                let b = xb_math.Aabb.new(-reach, 0.0, -reach, reach, ph, reach)
+                let mb = omv_moved(b, lx, ly, lz)
+                if omv_can_dismount_to(srv, mb) {
+                    return .Some(xb_math.Vec3.new(lx, ly, lz))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn omv_horse_dismount_in_dir(srv: OmvServer, v: OmvVehicle, dir: xb_math.Vec3) -> Option<xb_math.Vec3> {
+    let aabb = omv_veh_aabb(v.kind, v.x, v.y, v.z)
+    let feet = omv_vehicle_feet(v)
+    let target_x = feet.x + dir.x
+    let target_z = feet.z + dir.z
+    let bx = xb_math.floor_f64(target_x)
+    let bz = xb_math.floor_f64(target_z)
+    let limit = aabb.max_y + 0.75
+    for pose in 0..3u64 {
+        let ph = if pose == 0u64 { 1.8 } else if pose == 1u64 { 1.5 } else { 0.6 }
+        let by = xb_math.floor_f64(aabb.min_y)
+        loop {
+            let floor = omv_block_floor_height(srv, bx, by, bz)
+            if by.to_f64() + floor > limit {
+                break
+            }
+            if omv_is_block_floor_valid(floor) {
+                let lx = target_x
+                let ly = by.to_f64() + floor
+                let lz = target_z
+                let b = omv_dismount_box(0.6, ph, lx, ly, lz)
+                if omv_can_dismount_to(srv, b) {
+                    return .Some(xb_math.Vec3.new(lx, ly, lz))
+                }
+            }
+            by += 1
+            if by.to_f64() >= limit {
+                break
+            }
+        }
+    }
+    .None
+}
+
+priv fn omv_horse_dismount(srv: OmvServer, v: OmvVehicle) -> xb_math.Vec3 {
+    let width = omv_vehicle_dims(v.kind).0
+    let sides: Vec<f32> = [90.0f32, -90.0f32]
+    for i in 0..sides.len() {
+        let dir = omv_escape_vector(width, 0.6f32, v.yaw + sides[i])
+        if omv_horse_dismount_in_dir(srv, v, dir) is .Some(t) {
+            return t
+        }
+    }
+    // AbstractHorse.getDismountLocationForPassenger falls back to this.position() (feet).
+    omv_vehicle_feet(v)
+}
+
+priv fn omv_strider_dismount(srv: OmvServer, v: OmvVehicle) -> xb_math.Vec3 {
+    let aabb = omv_veh_aabb(v.kind, v.x, v.y, v.z)
+    let width = omv_vehicle_dims(v.kind).0
+    let yaw = srv.player.yaw
+    let feet = omv_vehicle_feet(v)
+    let top = aabb.max_y
+    let bottom = aabb.min_y - 0.5
+    let rows = 0i32
+    let yv = top
+    while yv > bottom {
+        rows += 1
+        yv -= 1.0
+    }
+    let cands: Vec<xb_math.BlockPos> = []
+    let offs: Vec<f32> = [0.0f32, -22.5f32, 22.5f32, -45.0f32, 45.0f32]
+    for oi in 0..offs.len() {
+        let dir = omv_escape_vector(width, 0.6f32, yaw + offs[oi])
+        let bx = xb_math.floor_f64(feet.x + dir.x)
+        let bz = xb_math.floor_f64(feet.z + dir.z)
+        let top_block = xb_math.floor_f64(top)
+        for row in 0..rows {
+            let pos = xb_math.BlockPos.new(bx, top_block - row, bz)
+            if !omv_pos_contains(cands, pos) {
+                cands.push(pos)
+            }
+        }
+    }
+    for ci in 0..cands.len() {
+        let pos = cands[ci]
+        if omv_state_at(srv.world, srv.table, pos.x, pos.y, pos.z).lava_like {
+            continue
+        }
+        let floor = omv_block_floor_height(srv, pos.x, pos.y, pos.z)
+        if !omv_is_block_floor_valid(floor) {
+            continue
+        }
+        let lx = pos.x.to_f64() + 0.5
+        let ly = pos.y.to_f64() + floor
+        let lz = pos.z.to_f64() + 0.5
+        for pose in 0..3u64 {
+            let ph = if pose == 0u64 { 1.8 } else if pose == 1u64 { 1.5 } else { 0.6 }
+            let b = omv_dismount_box(0.6, ph, lx, ly, lz)
+            if omv_can_dismount_to(srv, b) {
+                return xb_math.Vec3.new(lx, ly, lz)
+            }
+        }
+    }
+    omv_base_location(v)
+}
+
+priv fn omv_dismount_location(srv: OmvServer, v: OmvVehicle) -> xb_math.Vec3 {
+    if v.kind == 0 {
+        if omv_boat_dismount(srv, v) is .Some(t) {
+            return t
+        }
+        return omv_base_location(v)
+    }
+    if v.kind == 1 {
+        if omv_minecart_dismount(srv, v) is .Some(t) {
+            return t
+        }
+        return omv_base_location(v)
+    }
+    if v.kind == 2 || v.kind == 3 || v.kind == 5 {
+        return omv_horse_dismount(srv, v)
+    }
+    if v.kind == 4 {
+        return omv_strider_dismount(srv, v)
+    }
+    omv_base_location(v)
+}
+
+priv fn omv_vec_remove_i32(v: Vec<i32>, x: i32) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for i in 0..v.len() {
+        if v[i] != x {
+            out.push(v[i])
+        }
+    }
+    out
+}
+
+priv fn omv_dismount(mut srv: OmvServer) {
+    if srv.player.vehicle < 0 {
+        return
+    }
+    if srv.vehicle is .Some(v0) {
+        let v = v0.clone()
+        let target = omv_dismount_location(srv, v)
+        let np = omv_vec_remove_i32(v.passengers, 1)
+        v.passengers = np
+        srv.vehicle = .Some(v)
+        srv.player.vehicle = -1
+        srv.player.boarding_cooldown = 0
+        srv.player.fall_distance = 0.0
+        srv.player.last_fall_distance = 0.0
+        srv.player.delta_x = 0.0
+        srv.player.delta_y = 0.0
+        srv.player.delta_z = 0.0
+        omv_send_teleport(mut srv, target.x, target.y, target.z, 0.0f32, 0.0f32, 504)
+    }
+}
+
+priv fn omv_remount(mut srv: OmvServer) -> bool {
+    if srv.vehicle.is_none() {
+        return false
+    }
+    if srv.player.vehicle == 2 {
+        return false
+    }
+    if srv.player.vehicle >= 0 {
+        omv_dismount(mut srv)
+    }
+    srv.player.vehicle = 2
+    srv.player.pose = 0
+    if srv.vehicle is .Some(v0) {
+        let v = v0.clone()
+        v.passengers.push(1)
+        let seat = omv_seat_pos(srv, v, 1)
+        if v.kind == 0 {
+            let delta = omv_wrap_deg_f32(srv.player.yaw - v.yaw)
+            let target = if delta < -105.0f32 { -105.0f32 } else if delta > 105.0f32 { 105.0f32 } else { delta }
+            srv.player.yaw = srv.player.yaw + target - delta
+        }
+        srv.vehicle = .Some(v)
+        srv.player.fall_distance = 0.0
+        srv.player.last_fall_distance = 0.0
+        omv_send_teleport(mut srv, seat.x, seat.y, seat.z, 0.0f32, 0.0f32, 24)
+    }
+    true
+}
+
+priv fn omv_root_vehicle(srv: OmvServer) -> i32 {
+    if srv.player.vehicle >= 0 {
+        return srv.player.vehicle
+    }
+    1
+}
+
+priv fn omv_controlling_player(srv: OmvServer, eid: i32) -> i32 {
+    if srv.vehicle is .Some(v) {
+        if v.kind == 0 {
+            if v.passengers.len() > 0u64 && v.passengers[0] == 1 {
+                return 1
+            }
+        }
+    }
+    let _ = eid
+    -1
+}
+
+priv fn omv_send_move_vehicle(mut srv: OmvServer) {
+    if srv.vehicle is .Some(v) {
+        let feet = omv_vehicle_feet(v)
+        srv.ev_has_vtp = true
+        srv.ev_vtp_x = feet.x
+        srv.ev_vtp_y = feet.y
+        srv.ev_vtp_z = feet.z
+        srv.ev_vtp_yaw = v.yaw
+        srv.ev_vtp_xrot = v.pitch
+    }
+}
+
+priv fn omv_vehicle_no_blocks_around(srv: OmvServer, v: OmvVehicle) -> bool {
+    let a = omv_veh_aabb(v.kind, v.x, v.y, v.z)
+    let x0 = xb_math.floor_f64(a.min_x - 0.0625)
+    let x1 = xb_math.floor_f64(a.max_x + 0.0625 - 1.0e-7)
+    let y0 = xb_math.floor_f64(a.min_y - 0.0625 - 0.55)
+    let y1 = xb_math.floor_f64(a.max_y + 0.0625 - 0.55 - 1.0e-7)
+    let z0 = xb_math.floor_f64(a.min_z - 0.0625)
+    let z1 = xb_math.floor_f64(a.max_z + 0.0625 - 1.0e-7)
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                if !omv_state_at(srv.world, srv.table, bx, by, bz).air {
+                    return false
+                }
+                bz += 1
+            }
+            by += 1
+        }
+        bx += 1
+    }
+    true
+}
+
+priv fn omv_handle_move_vehicle(
+    mut srv: OmvServer,
+    px: f64,
+    py: f64,
+    pz: f64,
+    pyaw: f32,
+    ppitch: f32,
+    pon: bool,
+) {
+    if omv_contains_invalid(px, py, pz, pyaw, ppitch) {
+        omv_disconnect(mut srv, "multiplayer.disconnect.invalid_vehicle_movement")
+        return
+    }
+    if srv.player.awaiting {
+        if srv.tick_count - srv.player.awaiting_time > 20i64 {
+            let ax = srv.player.awaiting_x
+            let ay = srv.player.awaiting_y
+            let az = srv.player.awaiting_z
+            let yr = srv.player.yaw
+            let xr = srv.player.pitch
+            omv_send_teleport(mut srv, ax, ay, az, yr, xr, 0)
+        }
+        return
+    }
+    let root = omv_root_vehicle(srv)
+    let root_first = 0i32
+    if srv.vehicle is .Some(v) {
+        if v.passengers.len() > 0u64 {
+            root_first = v.passengers[0]
+        }
+    }
+    let controlled = root != 1 && omv_controlling_player(srv, root) == 1
+    if !(controlled && srv.player.last_vehicle == root) {
+        if root == 1 || root_first == 1 {
+            return
+        }
+        let tick = 0i64
+        let far = false
+        if srv.vehicle is .Some(v) {
+            let feet = omv_vehicle_feet(v)
+            let dx = feet.x - px
+            let dy = feet.y - py
+            let dz = feet.z - pz
+            if dx * dx + dy * dy + dz * dz > 1.0 {
+                far = true
+            }
+        }
+        if tick - srv.player.vehicle_last_reset_at > 20i64 || far {
+            omv_send_move_vehicle(mut srv)
+            srv.player.vehicle_last_reset_at = tick
+        }
+        return
+    }
+    let target_x = omv_clamp_horiz(px)
+    let target_y = std.num.clamp(py, -2.0e7, 2.0e7)
+    let target_z = omv_clamp_horiz(pz)
+    let target_yaw = omv_wrap_deg_f32(pyaw)
+    let target_xrot = omv_snap_x_rot(omv_wrap_deg_f32(ppitch))
+    if srv.vehicle.is_none() {
+        return
+    }
+    let .Some(v0) = srv.vehicle else { return }
+    let half_y = omv_vehicle_half_y(v0)
+    let feet0 = omv_vehicle_feet(v0)
+    let vel0 = xb_math.Vec3.new(v0.vx, v0.vy, v0.vz)
+    let on_ground0 = v0.on_ground
+    let x_dist = target_x - srv.player.vehicle_first_x
+    let y_dist = target_y - srv.player.vehicle_first_y
+    let z_dist = target_z - srv.player.vehicle_first_z
+    let expected_dist = vel0.x * vel0.x + vel0.y * vel0.y + vel0.z * vel0.z
+    let moved_dist = x_dist * x_dist + y_dist * y_dist + z_dist * z_dist
+    if moved_dist - expected_dist > 100.0 {
+        omv_send_move_vehicle(mut srv)
+        return
+    }
+    let old_box = omv_veh_aabb(v0.kind, feet0.x, feet0.y + half_y, feet0.z)
+    let delta = xb_math.Vec3.new(target_x - srv.player.vehicle_last_x, target_y - srv.player.vehicle_last_y, target_z - srv.player.vehicle_last_z)
+    let step = if v0.kind >= 2 {
+        if v0.kind == 4 { 1.0f32 } else { 0.6f32 }
+    } else {
+        0.0f32
+    }
+    let aabb = omv_veh_aabb(v0.kind, v0.x, v0.y, v0.z)
+    let (movement, flags) = omv_collide(aabb, delta, step, v0.on_ground, srv.world, srv.table, [])
+    let v = v0.clone()
+    v.x = v0.x + movement.x
+    v.y = v0.y + movement.y
+    v.z = v0.z + movement.z
+    v.on_ground = flags.on_ground
+    let new_feet = omv_vehicle_feet(v)
+    let x_dist2 = target_x - new_feet.x
+    let y_dist2_raw = target_y - new_feet.y
+    let y_dist2 = if y_dist2_raw > -0.5 || y_dist2_raw < 0.5 { 0.0 } else { y_dist2_raw }
+    let z_dist2 = target_z - new_feet.z
+    let moved_dist2 = x_dist2 * x_dist2 + y_dist2 * y_dist2 + z_dist2 * z_dist2
+    let fail = moved_dist2 > 0.0625
+    let target_box = omv_veh_aabb(v.kind, target_x, target_y + half_y, target_z)
+    let snap_back = (fail && !omv_box_collides(old_box, srv.world, srv.table, []))
+        || omv_collides_with_anything_new(old_box, target_box, srv.world, srv.table, [])
+    if snap_back {
+        v.x = old_box.min_x + (old_box.max_x - old_box.min_x) / 2.0
+        v.y = feet0.y + half_y
+        v.z = old_box.min_z + (old_box.max_z - old_box.min_z) / 2.0
+        v.vx = vel0.x
+        v.vy = vel0.y
+        v.vz = vel0.z
+        v.yaw = target_yaw
+        v.pitch = target_xrot
+        srv.vehicle = .Some(v.clone())
+        omv_send_move_vehicle(mut srv)
+        return
+    }
+    v.x = target_x
+    v.y = target_y + half_y
+    v.z = target_z
+    v.yaw = target_yaw
+    v.pitch = target_xrot
+    let seat = omv_seat_pos(srv, v, 1)
+    srv.player.x = seat.x
+    srv.player.y = seat.y
+    srv.player.z = seat.z
+    srv.player.delta_x = 0.0
+    srv.player.delta_y = 0.0
+    srv.player.delta_z = 0.0
+    // setOnGroundWithMovement
+    v.on_ground = pon
+    let client_dy = target_y - feet0.y
+    let feet_block_x = xb_math.floor_f64(target_x)
+    let feet_block_y = xb_math.floor_f64(target_y)
+    let feet_block_z = xb_math.floor_f64(target_z)
+    let feet_st = omv_state_at(srv.world, srv.table, feet_block_x, feet_block_y, feet_block_z)
+    let in_water = omv_is_water_state(feet_st)
+    let below_st = omv_state_at(srv.world, srv.table, feet_block_x, feet_block_y - 1, feet_block_z)
+    let below_water = omv_is_water_state(below_st)
+    if v.kind == 0 {
+        v.last_yd = client_dy
+        if pon || in_water {
+            v.fall_distance = 0.0
+        } else if below_water {
+            v.fall_distance = 0.0
+        } else if client_dy < 0.0 {
+            v.fall_distance = omv_accumulate_fall(v.fall_distance, client_dy)
+        }
+    } else if v.kind >= 2 {
+        if v.kind == 6 || in_water {
+            v.fall_distance = 0.0
+        } else {
+            v.fall_distance = omv_accumulate_fall(v.fall_distance, client_dy)
+        }
+        if pon && v.kind != 6 {
+            v.fall_distance = 0.0
+        }
+    } else if pon {
+        v.fall_distance = 0.0
+    }
+    let oy_dist = delta.y
+    let floating = oy_dist >= -0.03125
+        && !on_ground0
+        && !srv.player.allow_flight
+        && omv_vehicle_no_blocks_around(srv, v)
+    srv.player.client_vehicle_is_floating = floating
+    srv.player.vehicle_last_x = target_x
+    srv.player.vehicle_last_y = target_y
+    srv.player.vehicle_last_z = target_z
+    srv.vehicle = .Some(v)
+}
+

@@ -1,0 +1,1187 @@
+/// Pure brew, enchant, and item-entity differential-oracle cores over `xb_menu`.
+namespace xb_player
+
+// ---------------------------------------------------------------------------
+// Shared CLI / formatting helpers
+// ---------------------------------------------------------------------------
+
+pub fn obe_hex16(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let n = ((v >> shift) & 15u64).to_u32()
+        if n < 10u32 {
+            out.push_byte((48u32 + n).to_u8())
+        } else {
+            out.push_byte((87u32 + n).to_u8())
+        }
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+pub fn obe_b01(v: bool) -> str {
+    if v { "1" } else { "0" }
+}
+
+pub fn obe_bits_f32(v: f32) -> i32 {
+    std.f32.to_bits(v).cast_signed()
+}
+
+pub fn obe_byte_cmp(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    let i = 0u64
+    while i < n {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return Ordering.Less }
+        if ab > bb { return Ordering.Greater }
+        i += 1u64
+    }
+    if al < bl { Ordering.Less } else if al > bl { Ordering.Greater } else { Ordering.Equal }
+}
+
+pub fn obe_strip_ns(s: str) -> str {
+    if s.starts_with("minecraft:") {
+        s[10u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// std.json.Cursor helpers
+// ---------------------------------------------------------------------------
+
+priv fn obe_jget(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn obe_jkind(c: std.json.Cursor) -> std.json.Kind {
+    try { c.kind()? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn obe_jstr_val(c: std.json.Cursor) -> Option<str> {
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn obe_ji64_val(c: std.json.Cursor) -> Option<i64> {
+    try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn obe_jf64_val(c: std.json.Cursor) -> Option<f64> {
+    let f = try { Option.Some(c.as_f64()?) } catch { std.json.Bad { .. } => .None }
+    match f {
+        .Some(v) => .Some(v),
+        .None => {
+            let iv = try { Option.Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+            match iv {
+                .Some(v) => .Some(v.to_f64()),
+                .None => .None,
+            }
+        },
+    }
+}
+
+priv fn obe_jbool_val(c: std.json.Cursor) -> Option<bool> {
+    try { .Some(c.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn obe_jstr(c: std.json.Cursor, key: str) -> Option<str> {
+    match obe_jget(c, key) {
+        .Some(v) => obe_jstr_val(v),
+        .None => .None,
+    }
+}
+
+priv fn obe_ji64(c: std.json.Cursor, key: str) -> Option<i64> {
+    match obe_jget(c, key) {
+        .Some(v) => obe_ji64_val(v),
+        .None => .None,
+    }
+}
+
+priv fn obe_jf64(c: std.json.Cursor, key: str) -> Option<f64> {
+    match obe_jget(c, key) {
+        .Some(v) => obe_jf64_val(v),
+        .None => .None,
+    }
+}
+
+priv fn obe_jbool(c: std.json.Cursor, key: str) -> Option<bool> {
+    match obe_jget(c, key) {
+        .Some(v) => obe_jbool_val(v),
+        .None => .None,
+    }
+}
+
+priv fn obe_arr_at(c: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    try { .Some(c.index(i)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn obe_arr_i64(c: std.json.Cursor, i: u64) -> Option<i64> {
+    match obe_arr_at(c, i) {
+        .Some(v) => obe_ji64_val(v),
+        .None => .None,
+    }
+}
+
+priv fn obe_arr_f64(c: std.json.Cursor, i: u64) -> Option<f64> {
+    match obe_arr_at(c, i) {
+        .Some(v) => obe_jf64_val(v),
+        .None => .None,
+    }
+}
+
+priv fn obe_arr_str(c: std.json.Cursor, i: u64) -> Option<str> {
+    match obe_arr_at(c, i) {
+        .Some(v) => obe_jstr_val(v),
+        .None => .None,
+    }
+}
+
+priv fn obe_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    try { c.next_elem()? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn obe_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
+    try { c.next_field()? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn obe_field_key(f: std.json.Field) -> Option<str> {
+    try { .Some(f.key_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn obe_cursor_kind(c: std.json.Cursor) -> Result<std.json.Kind, str> {
+    try { Result.Ok(c.kind()?) } catch { e => .Err(e.format()) }
+}
+
+
+pub fn obe_load_reg_from_bytes(
+    bytes: [u8],
+    path: str,
+    items: xb_data.ItemRegistry,
+    tags: xb_data.TagRegistry,
+) -> Result<xb_menu.EnchantmentRegistry, str> {
+    try {
+        .Ok(xb_menu.EnchantmentRegistry.load_from_synced_json(bytes, path, .Some(items), .Some(tags))?)
+    } catch {
+        e => .Err(std.text.show(e)),
+    }
+}
+
+pub fn obe_load_brewing_book_from_bytes(
+    bytes: [u8],
+    items: xb_data.ItemRegistry,
+    tags: xb_data.TagRegistry,
+) -> Result<xb_menu.RecipeBook, str> {
+    let book = xb_menu.RecipeBook.empty()
+    try {
+        xb_menu.parse_brewing_json(bytes, items, .Some(tags), mut book)?
+    } catch {
+        e => return .Err(e.format()),
+    }
+    xb_menu.brewing_register_remainders(mut book, items)
+    .Ok(move book)
+}
+
+pub fn obe_load_lang_from_json(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let cur = root
+    loop {
+        let f_opt = obe_next_field(mut cur)
+        let .Some(f) = f_opt else { break }
+        let .Some(k) = obe_field_key(f) else { continue }
+        if !(k.starts_with("item.") || k.starts_with("block.")) { continue }
+        if obe_jstr_val(f.value) is .Some(v) {
+            out.insert(k, v)
+        }
+    }
+    out
+}
+
+priv fn obe_dot_path(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let done = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 58u8 && !done {
+            out.push_byte(46u8)
+            done = true
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? name.clone()
+}
+
+priv fn obe_hover_name(
+    s: xb_menu.MenuItemStack,
+    blocks: xb_data.BlockRegistry,
+    lang: Map<str, str>,
+) -> str {
+    if s.has_custom_name && !s.custom_name.is_empty() {
+        return s.custom_name.clone()
+    }
+    let path = obe_dot_path(s.item)
+    let is_block = blocks.block_id_by_name(s.item).is_some()
+    let key = if is_block { "block.$path" } else { "item.$path" }
+    lang.lookup(key) ?? key
+}
+
+// ---------------------------------------------------------------------------
+// Brew probe (thin driver over `xb_menu.brewing_*` and `xb_menu.potion_*`)
+// ---------------------------------------------------------------------------
+
+
+priv fn obe_brew_stack_from(
+    spec: std.json.Cursor,
+    items: xb_data.ItemRegistry,
+    regs: xb_data.ProtocolRegistries,
+) -> Result<(u32, xb_menu.ItemStack), str> {
+    let .Some(name) = obe_jstr(spec, "item") else { return .Err("no item") }
+    let .Some(item_id) = items.id_by_name(name) else { return .Err("item $name") }
+    let max_s: u8 = match items.by_id(item_id) {
+        .Some(rec) => if rec.max_stack_size == 0u8 { 1u8 } else { rec.max_stack_size },
+        .None => 64u8,
+    }
+    let cnt_i = match obe_ji64(spec, "count") { .Some(v) => v.to_i32(), .None => 1 }
+    let cnt: u8 = if cnt_i <= 0 { 0u8 } else if cnt_i > 255 { 255u8 } else { cnt_i.to_u8() }
+    let st = xb_menu.ItemStack.new(item_id, cnt, max_s)
+    if obe_jstr(spec, "potion") is .Some(p) {
+        let .Some(pid) = regs.id("minecraft:potion", p) else { return .Err("potion $p") }
+        let sym = xb_menu.potion_symbolic_from_protocol(pid)
+        if !xb_menu.is_empty(st) {
+            st.potion_id = sym
+        }
+    }
+    .Ok((item_id, move st))
+}
+
+priv fn obe_brew_canon(s: xb_menu.ItemStack, items: xb_data.ItemRegistry) -> str {
+    if xb_menu.is_empty(s) {
+        return "-"
+    }
+    let name = match items.by_id(s.item_id) {
+        .Some(rec) => rec.name.clone(),
+        .None => "?",
+    }
+    let potion = if s.potion_id != 0u8 {
+        let pn = xb_menu.potion_name_of(s.potion_id)
+        if pn.is_empty() { "-" } else { pn }
+    } else {
+        "-"
+    }
+    "${name} x${s.count} p${potion}"
+}
+
+priv fn obe_brew_set_slot(mut stand: xb_menu.BrewingSession, slot: u64, move st: xb_menu.ItemStack) {
+    if slot < 3u64 {
+        stand.bottles[slot] = move st
+    } else if slot == 3u64 {
+        stand.ingredient = move st
+    } else if slot == 4u64 {
+        stand.blaze_powder = move st
+    }
+}
+
+pub fn obe_brew_case(
+    case: std.json.Cursor,
+    items: xb_data.ItemRegistry,
+    regs: xb_data.ProtocolRegistries,
+    book: xb_menu.RecipeBook,
+) -> Result<str, str> {
+    let stand = xb_menu.BrewingSession.new()
+    stand.blaze_powder_id = items.id_by_name("minecraft:blaze_powder") ?? 0u32
+    let .Some(slots_c) = obe_jget(case, "slots") else { return .Err("no slots") }
+    if obe_jkind(slots_c) != std.json.Kind.Object { return .Err("no slots") }
+    let cur = slots_c
+    loop {
+        let f_opt = obe_next_field(mut cur)
+        let .Some(f) = f_opt else { break }
+        let .Some(slot_s) = obe_field_key(f) else { continue }
+        let index: u64 = try { std.num.parse_u64(slot_s)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Err("slot $slot_s") }
+        if index >= 5u64 { return .Err("slot $slot_s") }
+        let (_raw_id, st) = obe_brew_stack_from(f.value, items, regs)?
+        obe_brew_set_slot(mut stand, index, move st)
+    }
+    let ev_at: Vec<i64> = []
+    let ev_slot: Vec<u64> = []
+    let ev_stack: Vec<xb_menu.ItemStack> = []
+    if obe_jget(case, "set") is .Some(set_c) {
+        if obe_jkind(set_c) == std.json.Kind.Array {
+            let scur = set_c
+            loop {
+                let e_opt = obe_next_elem(mut scur)
+                let .Some(ev) = e_opt else { break }
+                let .Some(at) = obe_ji64(ev, "at") else { return .Err("set at") }
+                let .Some(slot_i) = obe_ji64(ev, "slot") else { return .Err("set slot") }
+                let slot = slot_i.to_u64()
+                let st = match obe_jget(ev, "stack") {
+                    .Some(sc) => {
+                        let (_rid, s) = obe_brew_stack_from(sc, items, regs)?
+                        s
+                    },
+                    .None => xb_menu.ItemStack.empty(),
+                }
+                ev_at.push(at)
+                ev_slot.push(slot)
+                ev_stack.push(move st)
+            }
+        }
+    }
+    let .Some(ticks_c) = obe_jget(case, "ticks") else { return .Err("no ticks") }
+    if obe_jkind(ticks_c) != std.json.Kind.Array { return .Err("no ticks") }
+    let ticks: Vec<i64> = []
+    let tcur = ticks_c
+    loop {
+        let el_opt = obe_next_elem(mut tcur)
+        let .Some(el) = el_opt else { break }
+        let .Some(v) = obe_ji64_val(el) else { return .Err("tick count") }
+        ticks.push(v)
+    }
+    let last = 0i64
+    for i in 0..ticks.len() {
+        if ticks[i] > last { last = ticks[i] }
+    }
+    let snaps: Vec<str> = []
+    let k = 0i64
+    while k <= last {
+        if k > 0 {
+            let _ = xb_menu.brewing_step_stand(mut stand, book)
+        }
+        for i in 0..ev_at.len() {
+            if ev_at[i] == k && ev_slot[i] < 5u64 {
+                obe_brew_set_slot(mut stand, ev_slot[i], xb_menu.clone_stack(ev_stack[i]))
+            }
+        }
+        let wanted = false
+        for i in 0..ticks.len() {
+            if ticks[i] == k { wanted = true }
+        }
+        if wanted {
+            let items_text: Vec<str> = []
+            items_text.push(obe_brew_canon(stand.bottles[0], items))
+            items_text.push(obe_brew_canon(stand.bottles[1], items))
+            items_text.push(obe_brew_canon(stand.bottles[2], items))
+            items_text.push(obe_brew_canon(stand.ingredient, items))
+            items_text.push(obe_brew_canon(stand.blaze_powder, items))
+            snaps.push("t=${k} brew=${xb_menu.brewing_remaining_ticks(stand)} fuel=${stand.fuel_charges} total=${stand.brew_total} total_fuel=${stand.fuel_total} speed=${std.f32.to_bits(stand.speed_multiplier)} items=${std.text.join(items_text, "|")}")
+        }
+        k += 1i64
+    }
+    .Ok("value ${std.text.join(snaps, " ; ")}")
+}
+
+pub fn obe_brew_place(
+    case: std.json.Cursor,
+    items: xb_data.ItemRegistry,
+    regs: xb_data.ProtocolRegistries,
+    book: xb_menu.RecipeBook,
+) -> Result<str, str> {
+    let .Some(slot) = obe_ji64(case, "slot") else { return .Err("no slot") }
+    let .Some(stack_c) = obe_jget(case, "stack") else { return .Err("no stack") }
+    let (raw_id, stack) = obe_brew_stack_from(stack_c, items, regs)?
+    let blaze_id = items.id_by_name("minecraft:blaze_powder") ?? 0u32
+    let allow = if xb_menu.is_empty(stack) {
+        if slot == 3 {
+            xb_menu.brewing_is_reagent(book, raw_id)
+        } else if slot >= 0 && slot <= 4 {
+            false
+        } else {
+            true
+        }
+    } else if slot < 0 {
+        true
+    } else {
+        xb_menu.brewing_can_place_in_slot(book, slot.to_u64(), stack, blaze_id, false)
+    }
+    .Ok("value ${obe_b01(allow)}")
+}
+
+pub fn obe_potion_effects(case: std.json.Cursor) -> Result<str, str> {
+    let .Some(name) = obe_jstr(case, "potion") else { return .Err("no potion") }
+    let .Some(effects) = xb_menu.potion_effects_by_name(name) else { return .Err("potion $name") }
+    if effects.is_empty() {
+        return .Ok("value -")
+    }
+    let parts: Vec<str> = []
+    for i in 0..effects.len() {
+        parts.push("${effects[i].effect}:${effects[i].duration}:${effects[i].amplifier}")
+    }
+    .Ok("value ${std.text.join(parts, ",")}")
+}
+
+
+pub fn obe_brew_run_case_json(
+    line: str,
+    items: xb_data.ItemRegistry,
+    regs: xb_data.ProtocolRegistries,
+    book: xb_menu.RecipeBook,
+) -> Result<str, str> {
+    let line_bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(line_bytes.view_of())
+    match obe_cursor_kind(c) {
+        .Err(e) => .Err("json ${e}"),
+        .Ok(_) => {
+            let op = obe_jstr(c, "op") ?? ""
+            if op.is_empty() {
+                .Err("no op")
+            } else if op == "brew" {
+                obe_brew_case(c, items, regs, book)
+            } else if op == "place" {
+                obe_brew_place(c, items, regs, book)
+            } else if op == "potion_effects" {
+                obe_potion_effects(c)
+            } else {
+                .Err("op $op")
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enchant probe (thin driver over `xb_menu` enchanting & item_engine)
+// ---------------------------------------------------------------------------
+
+priv fn obe_parse_enchants(c: std.json.Cursor) -> Vec<(str, i32)> {
+    let out: Vec<(str, i32)> = []
+    let cur = c
+    loop {
+        let f_opt = obe_next_field(mut cur)
+        let .Some(f) = f_opt else { break }
+        let .Some(name) = obe_field_key(f) else { continue }
+        let level = match obe_ji64_val(f.value) { .Some(v) => v.to_i32(), .None => 0 }
+        out.push((name, level))
+    }
+    out.sort_by { a, b => obe_byte_cmp(a.0, b.0) }
+    out
+}
+
+priv fn obe_components_opt(c: Option<std.json.Cursor>) -> Vec<(str, i32)> {
+    match c {
+        .Some(v) => if obe_jkind(v) == std.json.Kind.Object { obe_parse_enchants(v) } else { [] },
+        .None => [],
+    }
+}
+
+priv fn obe_slot_valid(name: str) -> bool {
+    name == "mainhand" || name == "offhand" || name == "feet" || name == "legs" || name == "chest" || name == "head"
+}
+
+priv fn obe_pieces(case: std.json.Cursor) -> Result<Vec<(str, Vec<(str, i32)>)>, str> {
+    let out: Vec<(str, Vec<(str, i32)>)> = []
+    let .Some(slots_c) = obe_jget(case, "slots") else { return .Ok(out) }
+    if obe_jkind(slots_c) != std.json.Kind.Object { return .Ok(out) }
+    let cur = slots_c
+    loop {
+        let f_opt = obe_next_field(mut cur)
+        let .Some(f) = f_opt else { break }
+        let .Some(name) = obe_field_key(f) else { continue }
+        if !obe_slot_valid(name) {
+            return .Err("slot $name")
+        }
+        out.push((name, obe_components_opt(.Some(f.value))))
+    }
+    out.sort_by { a, b => obe_byte_cmp(a.0, b.0) }
+    .Ok(out)
+}
+
+priv fn obe_option_ids(
+    case: std.json.Cursor,
+    reg: xb_menu.EnchantmentRegistry,
+    tags: xb_data.TagRegistry,
+) -> Result<Vec<i32>, str> {
+    let empty: Vec<str> = []
+    let .Some(options) = obe_jget(case, "options") else {
+        return .Ok(reg.option_candidates(.None, empty.view_of()))
+    }
+    match obe_jstr_val(options) {
+        .Some(reference) => {
+            if !reference.starts_with("#") {
+                return .Err("options $reference")
+            }
+            let tag = reference[1u64..reference.len()].clone()
+            let short = obe_strip_ns(tag)
+            let .Some(ids) = tags.tag_ids("minecraft:enchantment", short) else {
+                return .Err("tag $reference")
+            }
+            let out: Vec<i32> = Vec.with_capacity(ids.len())
+            for i in 0..ids.len() {
+                out.push(ids[i].to_i32())
+            }
+            .Ok(move out)
+        },
+        .None => {
+            if obe_jkind(options) == std.json.Kind.Null {
+                return .Ok(reg.option_candidates(.None, empty.view_of()))
+            }
+            if obe_jkind(options) != std.json.Kind.Array {
+                return .Err("options array")
+            }
+            let names: Vec<str> = []
+            let cur = options
+            loop {
+                let el_opt = obe_next_elem(mut cur)
+                let .Some(el) = el_opt else { break }
+                if obe_jstr_val(el) is .Some(s) {
+                    names.push(s)
+                }
+            }
+            .Ok(reg.option_candidates(.None, names.view_of()))
+        },
+    }
+}
+
+priv fn obe_instances_picks(reg: xb_menu.EnchantmentRegistry, list: [xb_menu.EnchantPick]) -> str {
+    if list.is_empty() {
+        return "-"
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..list.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let name = match reg.name_of(list[i].id) {
+            .Some(n) => xb_menu.enchant_norm_ref(n),
+            .None => "?",
+        }
+        out.push_str(name)
+        out.push_byte(58u8)
+        out.push_str("${list[i].level}")
+    }
+    out.to_str() ?? "-"
+}
+
+priv fn obe_stack_from_menu(
+    spec: std.json.Cursor,
+    items: xb_data.ItemRegistry,
+    reg: xb_menu.EnchantmentRegistry,
+) -> Result<xb_menu.MenuItemStack, str> {
+    let .Some(name) = obe_jstr(spec, "item") else { return .Err("no item") }
+    let .Some(item_id) = items.id_by_name(name) else { return .Err("item $name") }
+    let .Some(info) = xb_menu.item_defaults_by_name(items, name) else { return .Err("item $name") }
+    let s = xb_menu.menu_stack_empty()
+    s.item = name.clone()
+    s.item_id = item_id
+    s.count = match obe_ji64(spec, "count") { .Some(v) => v.to_i32(), .None => 1 }
+    let max_d = if info.has_max_damage { info.max_damage } else { 0 }
+    if obe_ji64(spec, "damage") is .Some(v) {
+        let d = v.to_i32()
+        let clamped = if d < 0 { 0 } else if d > max_d { max_d } else { d }
+        s.has_damage = true
+        s.damage = clamped
+    }
+    if obe_ji64(spec, "repair_cost") is .Some(v) {
+        s.has_repair_cost = true
+        s.repair_cost = v.to_i32()
+    }
+    if obe_jstr(spec, "name") is .Some(v) {
+        s.has_custom_name = true
+        s.custom_name = v
+    }
+    if obe_jget(spec, "enchants") is .Some(ec) {
+        if obe_jkind(ec) == std.json.Kind.Object {
+            let entries = obe_parse_enchants(ec)
+            let list: Vec<xb_menu.EnchantPick> = []
+            for i in 0..entries.len() {
+                let .Some(id) = reg.id_of(entries[i].0) else { return .Err("enchantment ${entries[i].0}") }
+                list.push(xb_menu.EnchantPick { id, level: entries[i].1 })
+            }
+            if name == "minecraft:enchanted_book" {
+                s.has_stored = true
+            } else {
+                s.has_enchants = true
+            }
+            s.enchants = move list
+        }
+    }
+    .Ok(s)
+}
+
+priv fn obe_canon_stack(
+    s: xb_menu.MenuItemStack,
+    reg: xb_menu.EnchantmentRegistry,
+    items: xb_data.ItemRegistry,
+) -> str {
+    if xb_menu.menu_stack_is_empty(s) {
+        return "-"
+    }
+    let info = xb_menu.item_defaults_by_name(items, s.item) ?? xb_menu.item_defaults_air()
+    let ech = xb_menu.menu_stack_ench_for_crafting(s)
+    let names: Vec<str> = []
+    for i in 0..ech.len() {
+        match reg.name_of(ech[i].id) {
+            .Some(n) => names.push("${xb_menu.enchant_norm_ref(n)}:${ech[i].level}"),
+            .None => names.push("?:${ech[i].level}"),
+        }
+    }
+    names.sort()
+    let etext = if names.is_empty() { "-" } else { std.text.join(names, ",") }
+    let ntext = if s.has_custom_name { s.custom_name.clone() } else { "-" }
+    "${s.item} x${s.count} d${xb_menu.menu_stack_damage(s)} r${xb_menu.menu_stack_repair_cost(s, info)} e${etext} n${ntext}"
+}
+
+priv fn obe_table_case(
+    case: std.json.Cursor,
+    items: xb_data.ItemRegistry,
+    blocks: xb_data.BlockRegistry,
+    tags: xb_data.TagRegistry,
+    reg: xb_menu.EnchantmentRegistry,
+) -> Result<str, str> {
+    let cells: Map<i64, u32> = Map.new()
+    let .Some(blocks_c) = obe_jget(case, "blocks") else { return .Err("no blocks") }
+    if obe_jkind(blocks_c) != std.json.Kind.Array { return .Err("no blocks") }
+    let bcur = blocks_c
+    loop {
+        let cell_opt = obe_next_elem(mut bcur)
+        let .Some(cell) = cell_opt else { break }
+        if obe_jkind(cell) != std.json.Kind.Array { return .Err("block cell") }
+        let dx = match obe_arr_i64(cell, 0u64) { .Some(v) => v.to_i32(), .None => 0 }
+        let dy = match obe_arr_i64(cell, 1u64) { .Some(v) => v.to_i32(), .None => 0 }
+        let dz = match obe_arr_i64(cell, 2u64) { .Some(v) => v.to_i32(), .None => 0 }
+        let .Some(name) = obe_arr_str(cell, 3u64) else { return .Err("block name") }
+        let .Some(state_id) = blocks.default_state_id(name) else { return .Err("block $name") }
+        let .Some(strec) = blocks.state_by_id(state_id) else { return .Err("block $name") }
+        let x = dx
+        let y = 64 + dy
+        let z = dz
+        if x < -16 || x > 31 || z < -16 || z > 31 {
+            return .Err("set_block refused at $x $y $z")
+        }
+        cells.insert(xb_menu.item_cell_key(x, y, z), strec.block_id)
+    }
+    let item = obe_stack_from_menu(case, items, reg)?
+    let seed = match obe_ji64(case, "seed") { .Some(v) => v.to_i32(), .None => 0 }
+    let air_id = blocks.block_id_by_name("minecraft:air") ?? 0u32
+    let shelves = xb_menu.count_enchant_bookshelves(cells, tags, air_id, 0, 64, 0)
+    let shelves_u8: u8 = if shelves < 0 { 0u8 } else if shelves > 255 { 255u8 } else { shelves.to_u8() }
+    let has_ench = xb_menu.menu_stack_has_any_enchantments(item)
+    let costs: Vec<i32> = [0, 0, 0]
+    let clue_id: Vec<i32> = [-1, -1, -1]
+    let clue_lv: Vec<i32> = [-1, -1, -1]
+    let lists: Vec<str> = []
+    if !xb_menu.menu_stack_is_empty(item) {
+        let offers = xb_menu.compute_enchant_offers(reg, item.item_id, has_ench, shelves_u8, seed.to_i64())
+        for i in 0..3u64 {
+            let c = offers[i].level_cost.to_i32()
+            costs[i] = c
+            if c > 0 && offers[i].clue_id >= 0 {
+                clue_id[i] = offers[i].clue_id
+                clue_lv[i] = offers[i].clue_level.to_i32()
+            }
+            if c > 0 {
+                let picks = xb_menu.selected_enchantments(reg, item.item_id, has_ench, c, seed.to_i64(), i.to_i32())
+                lists.push(obe_instances_picks(reg, picks.view_of()))
+            } else {
+                lists.push("-")
+            }
+        }
+    } else {
+        for _ in 0..3u64 {
+            lists.push("-")
+        }
+    }
+    .Ok("value shelves=${shelves} costs=${costs[0u64]},${costs[1u64]},${costs[2u64]} clues=${clue_id[0u64]}:${clue_lv[0u64]},${clue_id[1u64]}:${clue_lv[1u64]},${clue_id[2u64]}:${clue_lv[2u64]} lists=${std.text.join(lists, "|")}")
+}
+
+priv fn obe_anvil_case(
+    case: std.json.Cursor,
+    items: xb_data.ItemRegistry,
+    blocks: xb_data.BlockRegistry,
+    tags: xb_data.TagRegistry,
+    reg: xb_menu.EnchantmentRegistry,
+    lang: Map<str, str>,
+) -> Result<str, str> {
+    let .Some(left_c) = obe_jget(case, "left") else { return .Err("no left") }
+    let left = obe_stack_from_menu(left_c, items, reg)?
+    let right = match obe_jget(case, "right") {
+        .Some(rc) => obe_stack_from_menu(rc, items, reg)?,
+        .None => xb_menu.menu_stack_empty(),
+    }
+    let item_name = obe_jstr(case, "name") ?? ""
+    let creative = obe_jbool(case, "creative") ?? false
+    let hover = obe_hover_name(left, blocks, lang)
+    match xb_menu.engine_anvil_compute(reg, tags, items, left, right, item_name, hover, creative) {
+        .None => .Ok("value cost=0 rcc=0 only=0 result=-"),
+        .Some(res) => {
+            let canon = obe_canon_stack(res.stack, reg, items)
+            .Ok("value cost=${res.cost} rcc=${res.repair_item_count_cost} only=${obe_b01(res.only_renaming)} result=${canon}")
+        },
+    }
+}
+
+priv fn obe_grindstone_case(
+    case: std.json.Cursor,
+    items: xb_data.ItemRegistry,
+    tags: xb_data.TagRegistry,
+    reg: xb_menu.EnchantmentRegistry,
+) -> Result<str, str> {
+    let top = match obe_jget(case, "top") {
+        .Some(tc) => obe_stack_from_menu(tc, items, reg)?,
+        .None => xb_menu.menu_stack_empty(),
+    }
+    let bottom = match obe_jget(case, "bottom") {
+        .Some(bc) => obe_stack_from_menu(bc, items, reg)?,
+        .None => xb_menu.menu_stack_empty(),
+    }
+    let result_text = match xb_menu.engine_grindstone_compute(reg, tags, items, top, bottom) {
+        .Some(s) => obe_canon_stack(s, reg, items),
+        .None => "-",
+    }
+    let xt = xb_menu.engine_grindstone_xp(reg, tags, top)
+    let xb = xb_menu.engine_grindstone_xp(reg, tags, bottom)
+    .Ok("value result=${result_text} xp=${xt},${xb}")
+}
+
+pub fn obe_enchant_case(
+    case: std.json.Cursor,
+    items: xb_data.ItemRegistry,
+    blocks: xb_data.BlockRegistry,
+    tags: xb_data.TagRegistry,
+    reg: xb_menu.EnchantmentRegistry,
+    lang: Map<str, str>,
+) -> Result<str, str> {
+    let .Some(op) = obe_jstr(case, "op") else { return .Err("no op") }
+    if op == "fishing_luck" {
+        let rod = obe_components_opt(obe_jget(case, "rod"))
+        return .Ok("value ${xb_menu.enchant_fishing_luck(reg, tags, rod.view_of(), 74u32, "minecraft:item")}")
+    }
+    if op == "fishing_time" {
+        let rod = obe_components_opt(obe_jget(case, "rod"))
+        let v = xb_menu.enchant_fishing_time(reg, tags, rod.view_of(), 74u32, "minecraft:item")
+        return .Ok("value ${obe_bits_f32(v)}")
+    }
+    if op == "trident_return" {
+        let weapon = obe_components_opt(obe_jget(case, "weapon"))
+        return .Ok("value ${xb_menu.enchant_trident_return(reg, tags, weapon.view_of(), 74u32, "minecraft:item")}")
+    }
+    if op == "mending" {
+        let weapon = obe_components_opt(obe_jget(case, "weapon"))
+        let durability = match obe_ji64(case, "durability") { .Some(v) => v.to_i32(), .None => 0 }
+        return .Ok("value ${xb_menu.enchant_mending_repair(reg, tags, weapon.view_of(), durability)}")
+    }
+    if op == "compatible" {
+        let existing: Vec<str> = []
+        if obe_jget(case, "existing") is .Some(ec) {
+            if obe_jkind(ec) == std.json.Kind.Array {
+                let cur = ec
+                loop {
+                    let el_opt = obe_next_elem(mut cur)
+                    let .Some(el) = el_opt else { break }
+                    if obe_jstr_val(el) is .Some(s) {
+                        existing.push(s)
+                    }
+                }
+            }
+        }
+        let .Some(target) = obe_jstr(case, "target") else { return .Err("no target") }
+        let ok = true
+        for i in 0..existing.len() {
+            if !reg.compatible_names(existing[i], target) { ok = false }
+        }
+        return .Ok("value ${if ok { "true" } else { "false" }}")
+    }
+    if op == "level" {
+        let pieces = obe_pieces(case)?
+        let .Some(name) = obe_jstr(case, "enchantment") else { return .Err("no enchantment") }
+        return .Ok("value ${xb_menu.enchant_level_in_slots(reg, pieces.view_of(), name)}")
+    }
+    if op == "damage_protection" {
+        let pieces = obe_pieces(case)?
+        let v = xb_menu.enchant_damage_protection_for(reg, tags, pieces.view_of(), 156u32, "minecraft:zombie", 18u32, true)
+        return .Ok("value ${obe_bits_f32(v)}")
+    }
+    if op == "modify_damage" {
+        let weapon = obe_components_opt(obe_jget(case, "weapon"))
+        let base = match obe_jf64(case, "base") { .Some(v) => v.to_f32(), .None => 0.0f32 }
+        let v = xb_menu.enchant_modify_damage_for(reg, tags, weapon.view_of(), base, 156u32, "minecraft:zombie", 18u32, true)
+        return .Ok("value ${obe_bits_f32(v)}")
+    }
+    if op == "applicable" {
+        let .Some(name) = obe_jstr(case, "item") else { return .Err("no item") }
+        let .Some(item_id) = items.id_by_name(name) else { return .Err("item") }
+        let .Some(ename) = obe_jstr(case, "enchantment") else { return .Err("no enchantment") }
+        if reg.id_of(ename).is_none() { return .Err("enchantment $ename") }
+        let sup = reg.is_supported_item(ename, item_id)
+        let pri = reg.is_primary_item(ename, item_id)
+        return .Ok("value ${obe_b01(sup)} ${obe_b01(pri)}")
+    }
+    if op == "available" || op == "select" || op == "randomly" {
+        let .Some(name) = obe_jstr(case, "item") else { return .Err("no item") }
+        let .Some(info) = xb_menu.item_defaults_by_name(items, name) else { return .Err("item $name") }
+        let item_id = info.id
+        let is_book = name == "minecraft:book"
+        let cands = obe_option_ids(case, reg, tags)?
+        if op == "available" {
+            let cost = match obe_ji64(case, "cost") { .Some(v) => v.to_i32(), .None => 0 }
+            let list = xb_menu.available_enchantment_results(reg, cost, item_id, is_book, cands.view_of())
+            return .Ok("value ${obe_instances_picks(reg, list.view_of())}")
+        }
+        let seed = match obe_ji64(case, "seed") { .Some(v) => v, .None => 0i64 }
+        let rng = xb_rng.RandomSource.legacy(seed)
+        if op == "select" {
+            let cost = match obe_ji64(case, "cost") { .Some(v) => v.to_i32(), .None => 0 }
+            let ench = if info.has_enchantable { info.enchantable } else { -1 }
+            let list = xb_menu.select_enchantment(reg, mut rng, ench, item_id, is_book, cost, cands.view_of())
+            return .Ok("value ${obe_instances_picks(reg, list.view_of())}")
+        }
+        let only = obe_jbool(case, "only_compatible") ?? true
+        let list: Vec<xb_menu.EnchantPick> = []
+        if xb_menu.enchant_randomly(reg, mut rng, item_id, is_book, cands.view_of(), only) is .Some(p) {
+            list.push(p)
+        }
+        return .Ok("value ${obe_instances_picks(reg, list.view_of())}")
+    }
+    if op == "table" {
+        return obe_table_case(case, items, blocks, tags, reg)
+    }
+    if op == "anvil" {
+        return obe_anvil_case(case, items, blocks, tags, reg, lang)
+    }
+    if op == "grindstone" {
+        return obe_grindstone_case(case, items, tags, reg)
+    }
+    .Err("op $op")
+}
+
+
+pub fn obe_enchant_run_case_json(
+    line: str,
+    items: xb_data.ItemRegistry,
+    blocks: xb_data.BlockRegistry,
+    tags: xb_data.TagRegistry,
+    reg: xb_menu.EnchantmentRegistry,
+    lang: Map<str, str>,
+) -> Result<str, str> {
+    let line_bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(line_bytes.view_of())
+    match obe_cursor_kind(c) {
+        .Err(e) => .Err("json ${e}"),
+        .Ok(_) => obe_enchant_case(c, items, blocks, tags, reg, lang),
+    }
+}
+
+pub struct ObeFacts {
+    pub states: Map<i32, xb_menu.ItemBlockState>,
+    pub state_count: i32,
+}
+
+priv fn obe_fact_state(facts: ObeFacts, sid: i32) -> Result<xb_menu.ItemBlockState, str> {
+    if sid < 0 || sid >= facts.state_count { return .Err("no such state id") }
+    match facts.states.lookup(sid) {
+        .Some(s) => .Ok(s),
+        .None => .Ok(xb_menu.ItemBlockState { kind: 0, level: 0 }),
+    }
+}
+
+
+pub fn obe_load_facts_from_json(text: str) -> Result<ObeFacts, str> {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let states: Map<i32, xb_menu.ItemBlockState> = Map.new()
+    let stone_id = -1i32
+    let state_count = 0i32
+    if obe_jget(root, "defaults") is .Some(d) {
+        if obe_jget(d, "minecraft:stone") is .Some(v) {
+            if obe_ji64_val(v) is .Some(x) {
+                stone_id = x.to_i32()
+            }
+        }
+    }
+    let .Some(states_c) = obe_jget(root, "states") else { return .Err("states missing") }
+    if obe_jkind(states_c) != std.json.Kind.Array { return .Err("states missing") }
+    let cur = states_c
+    let idx = 0i32
+    loop {
+        let el_opt = obe_next_elem(mut cur)
+        let .Some(el) = el_opt else { break }
+        let block = obe_arr_str(el, 0u64) ?? ""
+        if block == "minecraft:water" || block == "minecraft:lava" {
+            let level = 0
+            if obe_arr_at(el, 4u64) is .Some(codec) {
+                if obe_jget(codec, "properties") is .Some(props) {
+                    if obe_jstr(props, "level") is .Some(ls) {
+                        let pv = try { std.num.parse_i64(ls)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
+                        level = pv.to_i32()
+                    }
+                }
+            }
+            let kind = if block == "minecraft:water" { 1 } else { 2 }
+            states.insert(idx, xb_menu.ItemBlockState { kind, level })
+        } else if idx == stone_id {
+            states.insert(idx, xb_menu.ItemBlockState { kind: 3, level: 0 })
+        } else if idx == 0 {
+            states.insert(idx, xb_menu.ItemBlockState { kind: 0, level: 0 })
+        }
+        idx += 1
+        state_count = idx
+    }
+    .Ok(ObeFacts { states, state_count })
+}
+
+
+pub fn obe_load_damage_type_names_from_json(text: str) -> Result<Vec<str>, str> {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let out: Vec<str> = []
+    let .Some(regs_c) = obe_jget(root, "registries") else { return .Err("synced registries missing") }
+    let cur = regs_c
+    loop {
+        let el_opt = obe_next_elem(mut cur)
+        let .Some(el) = el_opt else { break }
+        if (obe_jstr(el, "name") ?? "") != "minecraft:damage_type" { continue }
+        let .Some(ents_c) = obe_jget(el, "entries") else { continue }
+        let ecur = ents_c
+        loop {
+            let ee_opt = obe_next_elem(mut ecur)
+            let .Some(ee) = ee_opt else { break }
+            let ename = obe_jstr(ee, "name") ?? ""
+            if !ename.is_empty() {
+                out.push(ename)
+            }
+        }
+    }
+    .Ok(out)
+}
+
+
+priv fn obe_merging(c: std.json.Cursor) -> Result<xb_menu.ItemMergeView, str> {
+    let .Some(item_raw) = obe_jstr(c, "item") else { return .Err("no item") }
+    let item = if item_raw == "egg" { 1 } else { 0 }
+    let max_stack = if item == 1 { 16 } else { 64 }
+    let .Some(count_i) = obe_ji64(c, "count") else { return .Err("no int count") }
+    let .Some(pickup_i) = obe_ji64(c, "pickup") else { return .Err("no int pickup") }
+    let .Some(age_i) = obe_ji64(c, "age") else { return .Err("no int age") }
+    let .Some(target_i) = obe_ji64(c, "target") else { return .Err("no int target") }
+    .Ok(xb_menu.ItemMergeView {
+        item,
+        count: count_i.to_i32(),
+        max_stack,
+        pickup: pickup_i.to_i32(),
+        age: age_i.to_i32(),
+        target: target_i.to_i32() != 0,
+    })
+}
+
+priv fn obe_item_box(v: std.json.Cursor) -> Result<xb_menu.ItemAabb, str> {
+    let .Some(pos_arr) = obe_jget(v, "pos") else { return .Err("no array pos") }
+    if obe_jkind(pos_arr) != std.json.Kind.Array { return .Err("no array pos") }
+    let .Some(x) = obe_arr_f64(pos_arr, 0u64) else { return .Err("pos not a number") }
+    let .Some(y) = obe_arr_f64(pos_arr, 1u64) else { return .Err("pos not a number") }
+    let .Some(z) = obe_arr_f64(pos_arr, 2u64) else { return .Err("pos not a number") }
+    .Ok(xb_menu.ItemAabb { min_x: x - 0.125, min_y: y, min_z: z - 0.125, max_x: x + 0.125, max_y: y + 0.25, max_z: z + 0.125 })
+}
+
+priv fn obe_item_tick_case(case: std.json.Cursor, facts: ObeFacts) -> Result<str, str> {
+    let .Some(id_i) = obe_ji64(case, "id") else { return .Err("no int id") }
+    let .Some(tick0_i) = obe_ji64(case, "tick0") else { return .Err("no int tick0") }
+    let .Some(pos_arr) = obe_jget(case, "pos") else { return .Err("no array pos") }
+    if obe_jkind(pos_arr) != std.json.Kind.Array { return .Err("no array pos") }
+    let .Some(fx) = obe_arr_f64(pos_arr, 0u64) else { return .Err("pos not a number") }
+    let .Some(fy) = obe_arr_f64(pos_arr, 1u64) else { return .Err("pos not a number") }
+    let .Some(fz) = obe_arr_f64(pos_arr, 2u64) else { return .Err("pos not a number") }
+    let .Some(vel_arr) = obe_jget(case, "vel") else { return .Err("no array vel") }
+    if obe_jkind(vel_arr) != std.json.Kind.Array { return .Err("no array vel") }
+    let .Some(vx) = obe_arr_f64(vel_arr, 0u64) else { return .Err("vel not a number") }
+    let .Some(vy) = obe_arr_f64(vel_arr, 1u64) else { return .Err("vel not a number") }
+    let .Some(vz) = obe_arr_f64(vel_arr, 2u64) else { return .Err("vel not a number") }
+    let .Some(on_ground) = obe_jbool(case, "on_ground") else { return .Err("no on_ground") }
+    let .Some(ticks_i) = obe_ji64(case, "ticks") else { return .Err("no int ticks") }
+    let .Some(age_i) = obe_ji64(case, "age") else { return .Err("no int age") }
+    let .Some(cells_c) = obe_jget(case, "cells") else { return .Err("no cells") }
+    if obe_jkind(cells_c) != std.json.Kind.Array { return .Err("no cells") }
+    let cells: Map<i64, xb_menu.ItemBlockState> = Map.new()
+    let ccur = cells_c
+    loop {
+        let cell_opt = obe_next_elem(mut ccur)
+        let .Some(cell) = cell_opt else { break }
+        if obe_jkind(cell) != std.json.Kind.Array { return .Err("cell") }
+        let cx = match obe_arr_i64(cell, 0u64) { .Some(v) => v.to_i32(), .None => 0 }
+        let cy = match obe_arr_i64(cell, 1u64) { .Some(v) => v.to_i32(), .None => 0 }
+        let cz = match obe_arr_i64(cell, 2u64) { .Some(v) => v.to_i32(), .None => 0 }
+        let .Some(sid_i) = obe_arr_i64(cell, 3u64) else { return .Err("no such state id") }
+        let info = obe_fact_state(facts, sid_i.to_i32())?
+        cells.insert(xb_menu.item_cell_key(cx, cy, cz), info)
+    }
+    let id = id_i.to_i32()
+    let tick0 = tick0_i.to_i32()
+    let ticks = ticks_i.to_i32()
+    let age = age_i.to_i32()
+    let fire_immune = match obe_jstr(case, "item") {
+        .Some(s) => s == "netherite",
+        .None => false,
+    }
+    let health: i32 = 5
+    let fire: i32 = 0
+    let first_tick = true
+    let k = xb_menu.ItemKinematics {
+        pos: xb_menu.ItemVec3 { x: fx, y: fy + 0.125, z: fz },
+        vel: xb_menu.ItemVec3 { x: vx, y: vy, z: vz },
+        on_ground,
+        tick_count: 0,
+    }
+    let has_last = false
+    let lm_from = xb_menu.ItemVec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let lm_to = xb_menu.ItemVec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let lm_has_req = false
+    let lm_req = xb_menu.ItemVec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let lines: Vec<str> = []
+    for i in 0..ticks {
+        let lane = tick0 + i + 1 + id
+        let aabb = xb_menu.item_kin_aabb(k)
+        k.vel = xb_menu.item_fluid_push(cells, k.vel, aabb)
+        if fire > 0 {
+            if fire_immune {
+                fire = 0
+            } else {
+                let a2 = xb_menu.item_kin_aabb(k)
+                let in_lava_now = !first_tick && xb_menu.item_touches_fluid(cells, a2, 2)
+                if fire % 20 == 0 && !in_lava_now {
+                    health -= 1
+                }
+                fire -= 1
+            }
+        }
+        first_tick = false
+        let from = k.pos
+        let (rest_skip, has_req, req) = xb_menu.item_step_lane(mut k, cells, lane)
+        if !rest_skip {
+            has_last = true
+            lm_from = from
+            lm_to = k.pos
+            lm_has_req = has_req
+            lm_req = req
+        }
+        let a3 = xb_menu.item_kin_aabb(k)
+        k.vel = xb_menu.item_fluid_push(cells, k.vel, a3)
+        let lava = if lm_has_req {
+            xb_menu.item_lava_contact(cells, a3, k.pos, lm_from, lm_to, lm_req.x, lm_req.z)
+        } else if has_last {
+            let at_seg_to = xb_menu.item_aabb_shifted(a3, lm_to.x - k.pos.x, lm_to.y - k.pos.y, lm_to.z - k.pos.z)
+            xb_menu.item_lava_contact_moving(cells, at_seg_to, lm_from, lm_to)
+        } else {
+            false
+        }
+        if !fire_immune && lava {
+            if fire < 300 { fire = 300 }
+            health -= 4
+        }
+        if age != -32768 { age += 1 }
+        let removed = health <= 0 || (age != -32768 && age >= 6000)
+        lines.push("tick ${i} ${obe_hex16(std.f64.to_bits(k.pos.x))} ${obe_hex16(std.f64.to_bits(k.pos.y - 0.125))} ${obe_hex16(std.f64.to_bits(k.pos.z))} ${obe_hex16(std.f64.to_bits(k.vel.x))} ${obe_hex16(std.f64.to_bits(k.vel.y))} ${obe_hex16(std.f64.to_bits(k.vel.z))} ${obe_b01(k.on_ground)} ${age} ${obe_b01(removed)}")
+        if removed {
+            break
+        }
+    }
+    .Ok(std.text.join(lines, "\n"))
+}
+
+pub fn obe_item_merge_case(case: std.json.Cursor) -> Result<str, str> {
+    let .Some(a_c) = obe_jget(case, "a") else { return .Err("no item") }
+    let .Some(b_c) = obe_jget(case, "b") else { return .Err("no item") }
+    let a = obe_merging(a_c)?
+    let b = obe_merging(b_c)?
+    let same_target = a.target == b.target
+    let same_item = a.item == b.item
+    let _ = xb_menu.item_try_merge(mut a, mut b, same_target, same_item)
+    .Ok("merge ${a.count} ${b.count} ${a.pickup} ${b.pickup} ${a.age} ${b.age} ${obe_b01(a.count <= 0)} ${obe_b01(b.count <= 0)}")
+}
+
+pub fn obe_item_scan_case(case: std.json.Cursor) -> Result<str, str> {
+    let .Some(tick_i) = obe_ji64(case, "tick") else { return .Err("no int tick") }
+    let .Some(moved) = obe_jbool(case, "moved") else { return .Err("no moved") }
+    let .Some(sub_c) = obe_jget(case, "subject") else { return .Err("no item") }
+    let items: Vec<xb_menu.ItemMergeView> = []
+    let boxes: Vec<xb_menu.ItemAabb> = []
+    items.push(obe_merging(sub_c)?)
+    boxes.push(obe_item_box(sub_c)?)
+    let .Some(others_c) = obe_jget(case, "others") else { return .Err("no others") }
+    if obe_jkind(others_c) != std.json.Kind.Array { return .Err("no others") }
+    let ocur = others_c
+    loop {
+        let el_opt = obe_next_elem(mut ocur)
+        let .Some(el) = el_opt else { break }
+        items.push(obe_merging(el)?)
+        boxes.push(obe_item_box(el)?)
+    }
+    let gate = xb_menu.item_scan_merge(mut items, boxes.view_of(), tick_i.to_i32(), moved)
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("scan ${obe_b01(gate)}")
+    for i in 0..items.len() {
+        out.push_str(" ${items[i].count} ${items[i].pickup} ${items[i].age} ${obe_b01(items[i].count <= 0)}")
+    }
+    .Ok(out.to_str() ?? "")
+}
+
+priv fn obe_item_hurt_case(
+    case: std.json.Cursor,
+    items: xb_data.ItemRegistry,
+    tags: xb_data.TagRegistry,
+    dt_names: Vec<str>,
+) -> Result<str, str> {
+    let .Some(item_raw) = obe_jstr(case, "item") else { return .Err("no item") }
+    let item_name = if item_raw == "egg" {
+        "minecraft:egg"
+    } else if item_raw == "netherite" {
+        "minecraft:netherite_ingot"
+    } else if item_raw == "nether_star" {
+        "minecraft:nether_star"
+    } else {
+        "minecraft:stone"
+    }
+    let .Some(rec) = items.by_name(item_name) else { return .Err("no such item") }
+    let .Some(source_raw) = obe_jstr(case, "source") else { return .Err("no source") }
+    let source_name = if source_raw == "cactus" {
+        "minecraft:cactus"
+    } else if source_raw == "explosion" {
+        "minecraft:explosion"
+    } else if source_raw == "in_fire" {
+        "minecraft:in_fire"
+    } else if source_raw == "lava" {
+        "minecraft:lava"
+    } else if source_raw == "on_fire" {
+        "minecraft:on_fire"
+    } else if source_raw == "generic" {
+        "minecraft:generic"
+    } else {
+        return .Err("source $source_raw")
+    }
+    let dt_id = -1i32
+    for i in 0..dt_names.len() {
+        if dt_names[i] == source_name { dt_id = i.to_i32() }
+    }
+    if dt_id < 0 { return .Err("no damage type") }
+    let .Some(health_i) = obe_ji64(case, "health") else { return .Err("no int health") }
+    let .Some(damage_f) = obe_jf64(case, "damage") else { return .Err("no damage") }
+    let .Some(invulnerable) = obe_jbool(case, "invulnerable") else { return .Err("no invulnerable") }
+    let res = xb_menu.item_apply_hurt(rec, tags, dt_id.to_u32(), health_i.to_i32(), damage_f.to_f32(), invulnerable)
+    .Ok("hurt ${obe_b01(res.accepted)} ${res.health} ${obe_b01(res.destroyed)}")
+}
+
+
+pub fn obe_item_run_case_json(
+    line: str,
+    facts: ObeFacts,
+    items: xb_data.ItemRegistry,
+    tags: xb_data.TagRegistry,
+    dt_names: Vec<str>,
+) -> Result<str, str> {
+    let line_bytes = std.bytes.of_str(line)
+    let c = std.json.Cursor.new(line_bytes.view_of())
+    match obe_cursor_kind(c) {
+        .Err(e) => .Err("json ${e}"),
+        .Ok(_) => match obe_jstr(c, "op") {
+            .Some(op) => {
+                if op == "tick" { obe_item_tick_case(c, facts) }
+                else if op == "merge" { obe_item_merge_case(c) }
+                else if op == "scan" { obe_item_scan_case(c) }
+                else if op == "hurt" { obe_item_hurt_case(c, items, tags, dt_names) }
+                else { .Err("op Some(\"$op\")") }
+            },
+            .None => .Err("op None"),
+        },
+    }
+}

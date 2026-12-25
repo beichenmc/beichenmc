@@ -1,0 +1,865 @@
+/// Vanilla MC 26.4 player movement, world AABB collision, step-up, fluid, cobweb,
+/// ladder, elytra, and fall damage physics.
+namespace xb_player
+
+pub const PLAYER_HALF_WIDTH: f64 = 0.3
+pub const PLAYER_HEIGHT: f64 = 1.8
+pub const PLAYER_SNEAK_HEIGHT: f64 = 1.5
+pub const PLAYER_STEP_HEIGHT: f64 = 0.6
+
+pub const BASE_WALK_SPEED: f64 = 0.1
+pub const SPRINT_SPEED_MULT: f64 = 1.3
+pub const SNEAK_SPEED_MULT: f64 = 0.3
+pub const JUMP_VELOCITY: f64 = 0.42
+pub const SPRINT_JUMP_BOOST: f64 = 0.2
+
+pub const GRAVITY: f64 = 0.08
+pub const SLOW_FALLING_GRAVITY: f64 = 0.01
+pub const AIR_VERTICAL_DRAG: f64 = 0.98
+pub const AIR_HORIZONTAL_DRAG: f64 = 0.91
+pub const AIR_ACCEL: f64 = 0.02
+pub const DEFAULT_FRICTION: f32 = 0.6
+pub const ICE_FRICTION: f32 = 0.98
+pub const BLUE_ICE_FRICTION: f32 = 0.989
+pub const SOUL_SAND_SPEED_FACTOR: f64 = 0.4
+
+pub const WATER_DRAG: f64 = 0.8
+pub const WATER_GRAVITY: f64 = 0.02
+pub const WATER_SWIM_UP: f64 = 0.04
+pub const LADDER_CLIMB_UP: f64 = 0.2
+pub const LADDER_CLIMB_MAX: f64 = 0.15
+pub const COBWEB_HORIZ_MULT: f64 = 0.25
+pub const COBWEB_VERT_MULT: f64 = 0.05
+pub const HAY_BALE_FALL_MULT: f32 = 0.2
+
+pub const EXHAUSTION_SPRINT_PER_METER: f32 = 0.1
+pub const EXHAUSTION_SWIM_PER_METER: f32 = 0.01
+pub const EXHAUSTION_JUMP: f32 = 0.05
+pub const EXHAUSTION_SPRINT_JUMP: f32 = 0.2
+
+/// Per-block-state physics flags used during player movement and collision.
+@derive(Copy, Show)
+pub struct BlockPhysicsFlags {
+    pub blocks_motion: bool,
+    pub is_water: bool,
+    pub is_ladder: bool,
+    pub is_cobweb: bool,
+    pub is_ice: bool,
+    pub is_blue_ice: bool,
+    pub is_soulsand: bool,
+    pub is_hay_bale: bool,
+    pub friction: f32,
+    pub block_height: f64,
+}
+
+pub fn BlockPhysicsFlags.air() -> BlockPhysicsFlags {
+    BlockPhysicsFlags {
+        blocks_motion: false,
+        is_water: false,
+        is_ladder: false,
+        is_cobweb: false,
+        is_ice: false,
+        is_blue_ice: false,
+        is_soulsand: false,
+        is_hay_bale: false,
+        friction: DEFAULT_FRICTION,
+        block_height: 0.0,
+    }
+}
+
+pub fn BlockPhysicsFlags.solid() -> BlockPhysicsFlags {
+    BlockPhysicsFlags {
+        blocks_motion: true,
+        is_water: false,
+        is_ladder: false,
+        is_cobweb: false,
+        is_ice: false,
+        is_blue_ice: false,
+        is_soulsand: false,
+        is_hay_bale: false,
+        friction: DEFAULT_FRICTION,
+        block_height: 1.0,
+    }
+}
+
+pub fn BlockPhysicsFlags.slab() -> BlockPhysicsFlags {
+    BlockPhysicsFlags {
+        blocks_motion: true,
+        is_water: false,
+        is_ladder: false,
+        is_cobweb: false,
+        is_ice: false,
+        is_blue_ice: false,
+        is_soulsand: false,
+        is_hay_bale: false,
+        friction: DEFAULT_FRICTION,
+        block_height: 0.5,
+    }
+}
+
+/// Dense per-block-state table of physics flags built from `xb_data.BlockRegistry`
+/// or populated directly for unit tests.
+pub struct BlockPhysicsTable {
+    pub flags: Vec<BlockPhysicsFlags>,
+}
+
+pub fn BlockPhysicsTable.empty(capacity: u64) -> BlockPhysicsTable {
+    let flags: Vec<BlockPhysicsFlags> = Vec.with_capacity(capacity)
+    for _ in 0..capacity {
+        flags.push(BlockPhysicsFlags.air())
+    }
+    BlockPhysicsTable { flags }
+}
+
+/// Builds a dense physics flag table from a loaded MC 26.4 `xb_data.BlockRegistry`.
+pub fn BlockPhysicsTable.from_registry(reg: xb_data.BlockRegistry) -> BlockPhysicsTable {
+    let count = reg.states.len()
+    let flags: Vec<BlockPhysicsFlags> = Vec.with_capacity(count)
+    for i in 0..count {
+        let st = reg.states[i]
+        let blk_name = ""
+        let friction = DEFAULT_FRICTION
+        if reg.blocks.get_view(st.block_id.to_u64()) is .Some(b) {
+            blk_name = b.name
+            friction = b.friction
+        }
+        let is_water = blk_name == "minecraft:water"
+        let is_ladder = blk_name == "minecraft:ladder"
+        let is_cobweb = blk_name == "minecraft:cobweb"
+        let is_blue_ice = blk_name == "minecraft:blue_ice"
+        let is_ice = blk_name == "minecraft:ice" || blk_name == "minecraft:packed_ice" || is_blue_ice
+        let is_soulsand = blk_name == "minecraft:soul_sand"
+        let is_hay_bale = blk_name == "minecraft:hay_block"
+        flags.push(BlockPhysicsFlags {
+            blocks_motion: st.blocks_motion,
+            is_water,
+            is_ladder,
+            is_cobweb,
+            is_ice,
+            is_blue_ice,
+            is_soulsand,
+            is_hay_bale,
+            friction,
+            block_height: if st.blocks_motion { 1.0 } else { 0.0 },
+        })
+    }
+    BlockPhysicsTable { flags }
+}
+
+pub fn BlockPhysicsTable.set_state(mut t: BlockPhysicsTable, state_id: u32, flags: BlockPhysicsFlags) {
+    let idx = state_id.to_u64()
+    while t.flags.len() <= idx {
+        t.flags.push(BlockPhysicsFlags.air())
+    }
+    t.flags[idx] = flags
+}
+
+pub fn BlockPhysicsTable.get(t: BlockPhysicsTable, state_id: u32) -> BlockPhysicsFlags {
+    if state_id == 0u32 {
+        return BlockPhysicsFlags.air()
+    }
+    let idx = state_id.to_u64()
+    if idx < t.flags.len() {
+        t.flags[idx]
+    } else {
+        BlockPhysicsFlags.air()
+    }
+}
+
+/// Per-tick player movement input snapshot.
+@derive(Copy, Show)
+pub struct MoveInput {
+    pub forward: f32,
+    pub strafe: f32,
+    pub jump: bool,
+    pub sneak: bool,
+    pub sprint: bool,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub elytra_active: bool,
+}
+
+pub fn MoveInput.idle() -> MoveInput {
+    MoveInput {
+        forward: 0.0f32,
+        strafe: 0.0f32,
+        jump: false,
+        sneak: false,
+        sprint: false,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        elytra_active: false,
+    }
+}
+
+/// Dynamic physical state of a player body.
+@derive(Show)
+pub struct PlayerBody {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+    pub horizontal_collision: bool,
+    pub vertical_collision: bool,
+    pub fall_distance: f64,
+    pub in_water: bool,
+    pub on_ladder: bool,
+    pub in_cobweb: bool,
+    pub elytra_flying: bool,
+    pub sprinting: bool,
+    pub sneaking: bool,
+}
+
+pub fn PlayerBody.new(x: f64, y: f64, z: f64) -> PlayerBody {
+    PlayerBody {
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        on_ground: false,
+        horizontal_collision: false,
+        vertical_collision: false,
+        fall_distance: 0.0,
+        in_water: false,
+        on_ladder: false,
+        in_cobweb: false,
+        elytra_flying: false,
+        sprinting: false,
+        sneaking: false,
+    }
+}
+
+pub fn PlayerBody.bounding_box(b: PlayerBody) -> xb_math.Aabb {
+    let h = if b.sneaking { PLAYER_SNEAK_HEIGHT } else { PLAYER_HEIGHT }
+    xb_math.Aabb.new(
+        b.x - PLAYER_HALF_WIDTH,
+        b.y,
+        b.z - PLAYER_HALF_WIDTH,
+        b.x + PLAYER_HALF_WIDTH,
+        b.y + h,
+        b.z + PLAYER_HALF_WIDTH,
+    )
+}
+
+/// Outcome metrics emitted by one physics simulation step.
+@derive(Copy, Show)
+pub struct PhysicsStepResult {
+    pub fall_damage: f32,
+    pub kinetic_damage: f32,
+    pub exhaustion_added: f32,
+    pub landed: bool,
+}
+
+priv fn world_block_flags(
+    world: xb_world_core.WorldMap,
+    blocks: BlockPhysicsTable,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> BlockPhysicsFlags {
+    let st = world.get_block(xb_math.BlockPos.new(bx, by, bz))
+    blocks.get(st)
+}
+
+priv fn block_aabb(bx: i32, by: i32, bz: i32, fl: BlockPhysicsFlags) -> xb_math.Aabb {
+    let fx = bx.to_f64()
+    let fy = by.to_f64()
+    let fz = bz.to_f64()
+    xb_math.Aabb.new(fx, fy, fz, fx + 1.0, fy + fl.block_height, fz + 1.0)
+}
+
+priv fn clip_box_y(
+    moving: xb_math.Aabb,
+    dy: f64,
+    world: xb_world_core.WorldMap,
+    blocks: BlockPhysicsTable,
+) -> f64 {
+    if dy.abs() < xb_math.COLLIDE_EPS {
+        return 0.0
+    }
+    let swept = if dy > 0.0 {
+        xb_math.Aabb.new(moving.min_x, moving.min_y, moving.min_z, moving.max_x, moving.max_y + dy, moving.max_z)
+    } else {
+        xb_math.Aabb.new(moving.min_x, moving.min_y + dy, moving.min_z, moving.max_x, moving.max_y, moving.max_z)
+    }
+    let min_x = xb_math.floor_f64(swept.min_x - xb_math.COLLIDE_EPS)
+    let max_x = xb_math.floor_f64(swept.max_x + xb_math.COLLIDE_EPS)
+    let min_y = xb_math.floor_f64(swept.min_y - xb_math.COLLIDE_EPS)
+    let max_y = xb_math.floor_f64(swept.max_y + xb_math.COLLIDE_EPS)
+    let min_z = xb_math.floor_f64(swept.min_z - xb_math.COLLIDE_EPS)
+    let max_z = xb_math.floor_f64(swept.max_z + xb_math.COLLIDE_EPS)
+
+    let clipped = dy
+    for by in min_y..=max_y {
+        for bz in min_z..=max_z {
+            for bx in min_x..=max_x {
+                let fl = world_block_flags(world, blocks, bx, by, bz)
+                if fl.blocks_motion && fl.block_height > 0.0 {
+                    let obs = block_aabb(bx, by, bz, fl)
+                    clipped = obs.clip_y(moving, clipped)
+                }
+            }
+        }
+    }
+    clipped
+}
+
+priv fn clip_box_x(
+    moving: xb_math.Aabb,
+    dx: f64,
+    world: xb_world_core.WorldMap,
+    blocks: BlockPhysicsTable,
+) -> f64 {
+    if dx.abs() < xb_math.COLLIDE_EPS {
+        return 0.0
+    }
+    let swept = if dx > 0.0 {
+        xb_math.Aabb.new(moving.min_x, moving.min_y, moving.min_z, moving.max_x + dx, moving.max_y, moving.max_z)
+    } else {
+        xb_math.Aabb.new(moving.min_x + dx, moving.min_y, moving.min_z, moving.max_x, moving.max_y, moving.max_z)
+    }
+    let min_x = xb_math.floor_f64(swept.min_x - xb_math.COLLIDE_EPS)
+    let max_x = xb_math.floor_f64(swept.max_x + xb_math.COLLIDE_EPS)
+    let min_y = xb_math.floor_f64(swept.min_y - xb_math.COLLIDE_EPS)
+    let max_y = xb_math.floor_f64(swept.max_y + xb_math.COLLIDE_EPS)
+    let min_z = xb_math.floor_f64(swept.min_z - xb_math.COLLIDE_EPS)
+    let max_z = xb_math.floor_f64(swept.max_z + xb_math.COLLIDE_EPS)
+
+    let clipped = dx
+    for by in min_y..=max_y {
+        for bz in min_z..=max_z {
+            for bx in min_x..=max_x {
+                let fl = world_block_flags(world, blocks, bx, by, bz)
+                if fl.blocks_motion && fl.block_height > 0.0 {
+                    let obs = block_aabb(bx, by, bz, fl)
+                    clipped = obs.clip_x(moving, clipped)
+                }
+            }
+        }
+    }
+    clipped
+}
+
+priv fn clip_box_z(
+    moving: xb_math.Aabb,
+    dz: f64,
+    world: xb_world_core.WorldMap,
+    blocks: BlockPhysicsTable,
+) -> f64 {
+    if dz.abs() < xb_math.COLLIDE_EPS {
+        return 0.0
+    }
+    let swept = if dz > 0.0 {
+        xb_math.Aabb.new(moving.min_x, moving.min_y, moving.min_z, moving.max_x, moving.max_y, moving.max_z + dz)
+    } else {
+        xb_math.Aabb.new(moving.min_x, moving.min_y, moving.min_z + dz, moving.max_x, moving.max_y, moving.max_z)
+    }
+    let min_x = xb_math.floor_f64(swept.min_x - xb_math.COLLIDE_EPS)
+    let max_x = xb_math.floor_f64(swept.max_x + xb_math.COLLIDE_EPS)
+    let min_y = xb_math.floor_f64(swept.min_y - xb_math.COLLIDE_EPS)
+    let max_y = xb_math.floor_f64(swept.max_y + xb_math.COLLIDE_EPS)
+    let min_z = xb_math.floor_f64(swept.min_z - xb_math.COLLIDE_EPS)
+    let max_z = xb_math.floor_f64(swept.max_z + xb_math.COLLIDE_EPS)
+
+    let clipped = dz
+    for by in min_y..=max_y {
+        for bz in min_z..=max_z {
+            for bx in min_x..=max_x {
+                let fl = world_block_flags(world, blocks, bx, by, bz)
+                if fl.blocks_motion && fl.block_height > 0.0 {
+                    let obs = block_aabb(bx, by, bz, fl)
+                    clipped = obs.clip_z(moving, clipped)
+                }
+            }
+        }
+    }
+    clipped
+}
+
+priv fn has_solid_below(
+    box: xb_math.Aabb,
+    dx: f64,
+    dz: f64,
+    world: xb_world_core.WorldMap,
+    blocks: BlockPhysicsTable,
+) -> bool {
+    let cy = clip_box_y(box.move_by(dx, 0.0, dz), -PLAYER_STEP_HEIGHT, world, blocks)
+    cy > -PLAYER_STEP_HEIGHT + xb_math.COLLIDE_EPS
+}
+
+priv fn backoff_sneak_axis(
+    box: xb_math.Aabb,
+    dx: f64,
+    dz: f64,
+    world: xb_world_core.WorldMap,
+    blocks: BlockPhysicsTable,
+) -> (f64, f64) {
+    let step = 0.05
+    let out_x = dx
+    let out_z = dz
+    while out_x != 0.0 && !has_solid_below(box, out_x, 0.0, world, blocks) {
+        if out_x < step && out_x >= -step {
+            out_x = 0.0
+        } else if out_x > 0.0 {
+            out_x -= step
+        } else {
+            out_x += step
+        }
+    }
+    while out_z != 0.0 && !has_solid_below(box, 0.0, out_z, world, blocks) {
+        if out_z < step && out_z >= -step {
+            out_z = 0.0
+        } else if out_z > 0.0 {
+            out_z -= step
+        } else {
+            out_z += step
+        }
+    }
+    while out_x != 0.0 && out_z != 0.0 && !has_solid_below(box, out_x, out_z, world, blocks) {
+        if out_x < step && out_x >= -step {
+            out_x = 0.0
+        } else if out_x > 0.0 {
+            out_x -= step
+        } else {
+            out_x += step
+        }
+        if out_z < step && out_z >= -step {
+            out_z = 0.0
+        } else if out_z > 0.0 {
+            out_z -= step
+        } else {
+            out_z += step
+        }
+    }
+    (out_x, out_z)
+}
+
+@derive(Copy)
+priv struct EnvFlags {
+    in_water: bool,
+    on_ladder: bool,
+    in_cobweb: bool,
+}
+
+priv fn sample_environment(
+    box: xb_math.Aabb,
+    world: xb_world_core.WorldMap,
+    blocks: BlockPhysicsTable,
+) -> EnvFlags {
+    let min_x = xb_math.floor_f64(box.min_x + 0.001)
+    let max_x = xb_math.floor_f64(box.max_x - 0.001)
+    let min_y = xb_math.floor_f64(box.min_y + 0.001)
+    let max_y = xb_math.floor_f64(box.max_y - 0.001)
+    let min_z = xb_math.floor_f64(box.min_z + 0.001)
+    let max_z = xb_math.floor_f64(box.max_z - 0.001)
+
+    let in_water = false
+    let on_ladder = false
+    let in_cobweb = false
+    for by in min_y..=max_y {
+        for bz in min_z..=max_z {
+            for bx in min_x..=max_x {
+                let fl = world_block_flags(world, blocks, bx, by, bz)
+                if fl.is_water { in_water = true }
+                if fl.is_ladder { on_ladder = true }
+                if fl.is_cobweb { in_cobweb = true }
+            }
+        }
+    }
+    EnvFlags { in_water, on_ladder, in_cobweb }
+}
+
+priv fn ground_flags_below(
+    body: PlayerBody,
+    world: xb_world_core.WorldMap,
+    blocks: BlockPhysicsTable,
+) -> BlockPhysicsFlags {
+    let bx = xb_math.floor_f64(body.x)
+    let by = xb_math.floor_f64(body.y - 0.2)
+    let bz = xb_math.floor_f64(body.z)
+    world_block_flags(world, blocks, bx, by, bz)
+}
+
+priv fn apply_move_relative(
+    vx: f64,
+    vz: f64,
+    strafe: f64,
+    forward: f64,
+    speed: f64,
+    yaw_deg: f32,
+) -> (f64, f64) {
+    let len_sq = strafe * strafe + forward * forward
+    if len_sq < 1.0e-7 {
+        return (vx, vz)
+    }
+    let sx = strafe
+    let fz = forward
+    if len_sq > 1.0 {
+        let inv = 1.0 / len_sq.sqrt()
+        sx = sx * inv
+        fz = fz * inv
+    }
+    let scaled_s = sx * speed
+    let scaled_f = fz * speed
+    let yaw_rad = yaw_deg.to_f64() * xb_math.DEG_TO_RAD.to_f64()
+    let s = std.f64.sin(yaw_rad)
+    let c = std.f64.cos(yaw_rad)
+    (vx + scaled_s * c - scaled_f * s, vz + scaled_f * c + scaled_s * s)
+}
+
+priv fn sanitize_vel(v: f64) -> f64 {
+    if std.f64.is_nan(v) || !std.f64.is_finite(v) {
+        0.0
+    } else {
+        xb_math.clamp_f64(v, -10.0, 10.0)
+    }
+}
+
+/// Advances `body` by one 50ms vanilla MC 26.4 physics tick with axis-separated
+/// Y -> X -> Z AABB collision, step-up, sneak ledge guard, fluids, cobwebs, ladders,
+/// elytra glide, kinetic wall damage, and exact fall damage calculation.
+/// Steady-state execution performs zero heap allocations.
+pub fn step_player_physics(
+    mut body: PlayerBody,
+    input: MoveInput,
+    effects: EffectSet,
+    food: FoodStats,
+    gamemode: GameMode,
+    world: xb_world_core.WorldMap,
+    blocks: BlockPhysicsTable,
+) -> PhysicsStepResult {
+    let fall_damage: f32 = 0.0f32
+    let kinetic_damage: f32 = 0.0f32
+    let exhaustion_added: f32 = 0.0f32
+    let was_on_ground = body.on_ground
+
+    let yaw = if std.f32.is_finite(input.yaw) { xb_math.wrap_degrees_f32(input.yaw) } else { body.yaw }
+    let pitch = xb_math.clamp_finite_f32(input.pitch, -90.0f32, 90.0f32)
+    body.yaw = yaw
+    body.pitch = pitch
+
+    let fwd = xb_math.clamp_finite_f32(input.forward, -1.0f32, 1.0f32).to_f64()
+    let str = xb_math.clamp_finite_f32(input.strafe, -1.0f32, 1.0f32).to_f64()
+
+    // Spectator mode: free no-clip flight, zero fall/kinetic damage, zero exhaustion.
+    if gamemode == GameMode.Spectator {
+        body.in_water = false
+        body.on_ladder = false
+        body.in_cobweb = false
+        body.elytra_flying = false
+        body.sneaking = input.sneak
+        body.sprinting = input.sprint
+        body.on_ground = false
+        body.horizontal_collision = false
+        body.vertical_collision = false
+        body.fall_distance = 0.0
+        let fly_speed = if input.sprint { 0.2 } else { 0.1 }
+        let (nvx, nvz) = apply_move_relative(body.vx, body.vz, str, fwd, fly_speed, yaw)
+        body.vx = nvx
+        body.vz = nvz
+        if input.jump { body.vy += fly_speed }
+        if input.sneak { body.vy -= fly_speed }
+        body.x += sanitize_vel(body.vx)
+        body.y += sanitize_vel(body.vy)
+        body.z += sanitize_vel(body.vz)
+        body.vx = sanitize_vel(body.vx * 0.91)
+        body.vy = sanitize_vel(body.vy * 0.91)
+        body.vz = sanitize_vel(body.vz * 0.91)
+        return PhysicsStepResult { fall_damage: 0.0f32, kinetic_damage: 0.0f32, exhaustion_added: 0.0f32, landed: false }
+    }
+
+    let prev_box = body.bounding_box()
+    let env = sample_environment(prev_box, world, blocks)
+    body.in_water = env.in_water
+    body.on_ladder = env.on_ladder
+    body.in_cobweb = env.in_cobweb
+
+    body.sneaking = input.sneak
+    let want_sprint = input.sprint && !input.sneak && fwd > 0.0 && (gamemode.allows_flying() || can_sprint(food))
+    body.sprinting = want_sprint
+
+    let eff_speed_mult = speed_multiplier(effects)
+    let j_bonus = jump_bonus(effects)
+
+    // Elytra activation & update
+    let can_elytra = input.elytra_active && !body.on_ground && !body.in_water && !body.on_ladder
+    if can_elytra {
+        body.elytra_flying = true
+    } else {
+        body.elytra_flying = false
+    }
+
+    let pre_vx = body.vx
+    let pre_vz = body.vz
+
+    if body.elytra_flying {
+        let yaw_rad = yaw.to_f64() * xb_math.DEG_TO_RAD.to_f64()
+        let pitch_rad = pitch.to_f64() * xb_math.DEG_TO_RAD.to_f64()
+        let look_x = -std.f64.sin(yaw_rad) * std.f64.cos(pitch_rad)
+        let look_z = std.f64.cos(yaw_rad) * std.f64.cos(pitch_rad)
+        let horiz_look = (look_x * look_x + look_z * look_z).sqrt()
+        let horiz_speed = (body.vx * body.vx + body.vz * body.vz).sqrt()
+        let cos_pitch = std.f64.cos(pitch_rad)
+        let cos_sq = cos_pitch * cos_pitch
+
+        body.vy += -GRAVITY * (1.0 - cos_sq * 0.75)
+        if body.vy < 0.0 && horiz_look > 0.0 {
+            let dive = body.vy * -0.1 * cos_sq
+            body.vy += dive
+            body.vx += look_x * dive / horiz_look
+            body.vz += look_z * dive / horiz_look
+        }
+        if pitch_rad < 0.0 && horiz_look > 0.0 {
+            let lift = horiz_speed * -std.f64.sin(pitch_rad) * 0.04
+            body.vy += lift * 3.2
+            body.vx -= look_x * lift / horiz_look
+            body.vz -= look_z * lift / horiz_look
+        }
+        if horiz_look > 0.0 {
+            body.vx += (look_x / horiz_look * horiz_speed - body.vx) * 0.1
+            body.vz += (look_z / horiz_look * horiz_speed - body.vz) * 0.1
+        }
+        body.vx *= 0.99
+        body.vy *= 0.98
+        body.vz *= 0.99
+        pre_vx = body.vx
+        pre_vz = body.vz
+    } else if body.in_water {
+        let (nvx, nvz) = apply_move_relative(body.vx, body.vz, str, fwd, 0.02 * eff_speed_mult, yaw)
+        body.vx = nvx
+        body.vz = nvz
+        if input.jump {
+            body.vy += WATER_SWIM_UP
+        } else {
+            body.vy -= WATER_GRAVITY
+        }
+    } else {
+        // Jump trigger before horizontal motion so sprint-jump boost applies on the jump tick.
+        if input.jump && body.on_ground {
+            body.vy = JUMP_VELOCITY + j_bonus
+            if body.sprinting {
+                let yaw_rad = yaw.to_f64() * xb_math.DEG_TO_RAD.to_f64()
+                body.vx -= std.f64.sin(yaw_rad) * SPRINT_JUMP_BOOST
+                body.vz += std.f64.cos(yaw_rad) * SPRINT_JUMP_BOOST
+                exhaustion_added += EXHAUSTION_SPRINT_JUMP
+            } else {
+                exhaustion_added += EXHAUSTION_JUMP
+            }
+            body.on_ground = false
+        }
+
+        let ground_fl = ground_flags_below(body, world, blocks)
+        let block_friction = if was_on_ground { ground_fl.friction.to_f64() } else { 1.0 }
+        let block_speed_factor = if was_on_ground && ground_fl.is_soulsand { SOUL_SAND_SPEED_FACTOR } else { 1.0 }
+        let base_speed = BASE_WALK_SPEED * eff_speed_mult * block_speed_factor
+        if body.sprinting {
+            base_speed = base_speed * SPRINT_SPEED_MULT
+        }
+        if body.sneaking {
+            base_speed = base_speed * SNEAK_SPEED_MULT
+        }
+        let accel = if was_on_ground {
+            let f_cube = block_friction * block_friction * block_friction
+            base_speed * (0.21600002 / f_cube)
+        } else {
+            let air = AIR_ACCEL * eff_speed_mult
+            if body.sprinting { air * SPRINT_SPEED_MULT } else { air }
+        }
+        let (nvx, nvz) = apply_move_relative(body.vx, body.vz, str, fwd, accel, yaw)
+        body.vx = nvx
+        body.vz = nvz
+
+        if body.on_ladder {
+            body.vx = xb_math.clamp_f64(body.vx, -LADDER_CLIMB_MAX, LADDER_CLIMB_MAX)
+            body.vz = xb_math.clamp_f64(body.vz, -LADDER_CLIMB_MAX, LADDER_CLIMB_MAX)
+            if input.jump {
+                body.vy = LADDER_CLIMB_UP
+            } else if input.sneak {
+                body.vy = 0.0
+            } else if body.vy < -LADDER_CLIMB_MAX {
+                body.vy = -LADDER_CLIMB_MAX
+            }
+        }
+    }
+
+    // Cobweb severely slows motion and resets fall distance.
+    if body.in_cobweb {
+        body.vx *= COBWEB_HORIZ_MULT
+        body.vy *= COBWEB_VERT_MULT
+        body.vz *= COBWEB_HORIZ_MULT
+        body.fall_distance = 0.0
+    }
+
+    let orig_dx = sanitize_vel(body.vx)
+    let orig_dy = sanitize_vel(body.vy)
+    let orig_dz = sanitize_vel(body.vz)
+
+    let cur_box = body.bounding_box()
+
+    // Sneak ledge edge-clamp when grounded.
+    let eff_dx = orig_dx
+    let eff_dz = orig_dz
+    if was_on_ground && input.sneak && !body.in_water && !gamemode.allows_flying() {
+        let (bx, bz) = backoff_sneak_axis(cur_box, eff_dx, eff_dz, world, blocks)
+        eff_dx = bx
+        eff_dz = bz
+    }
+
+    // Axis-separated Y -> X -> Z collision resolution.
+    let dy = clip_box_y(cur_box, orig_dy, world, blocks)
+    let box_y = cur_box.move_by(0.0, dy, 0.0)
+    let dx = clip_box_x(box_y, eff_dx, world, blocks)
+    let box_yx = box_y.move_by(dx, 0.0, 0.0)
+    let dz = clip_box_z(box_yx, eff_dz, world, blocks)
+
+    let h_coll = (dx - eff_dx).abs() > xb_math.COLLIDE_EPS || (dz - eff_dz).abs() > xb_math.COLLIDE_EPS
+    let v_coll = (dy - orig_dy).abs() > xb_math.COLLIDE_EPS
+
+    // Step-up (0.6 blocks) when grounded or landing and horizontally blocked.
+    if h_coll && (was_on_ground || (v_coll && orig_dy < 0.0)) {
+        let step_up = clip_box_y(cur_box, PLAYER_STEP_HEIGHT, world, blocks)
+        let sbox_up = cur_box.move_by(0.0, step_up, 0.0)
+        let sdx = clip_box_x(sbox_up, eff_dx, world, blocks)
+        let sbox_x = sbox_up.move_by(sdx, 0.0, 0.0)
+        let sdz = clip_box_z(sbox_x, eff_dz, world, blocks)
+        let sbox_z = sbox_x.move_by(0.0, 0.0, sdz)
+        let sdy_down = clip_box_y(sbox_z, -step_up, world, blocks)
+        let stepped_dist_sq = sdx * sdx + sdz * sdz
+        let flat_dist_sq = dx * dx + dz * dz
+        if stepped_dist_sq > flat_dist_sq + xb_math.COLLIDE_EPS {
+            dx = sdx
+            dz = sdz
+            dy = step_up + sdy_down
+            h_coll = (dx - eff_dx).abs() > xb_math.COLLIDE_EPS || (dz - eff_dz).abs() > xb_math.COLLIDE_EPS
+            v_coll = true
+            orig_dy = -1.0 // mark downward landing on top of step
+        }
+    }
+
+    body.x += dx
+    body.y += dy
+    body.z += dz
+    body.horizontal_collision = h_coll
+    body.vertical_collision = v_coll
+    body.on_ground = v_coll && orig_dy < 0.0
+
+    // Elytra wall kinetic damage on horizontal impact.
+    if body.elytra_flying && h_coll {
+        let pre_h = (pre_vx * pre_vx + pre_vz * pre_vz).sqrt()
+        let post_h = (dx * dx + dz * dz).sqrt()
+        let delta_h = pre_h - post_h
+        let kd = (delta_h * 10.0 - 3.0).to_f32()
+        if kd > 0.0f32 && !gamemode.is_invulnerable() {
+            kinetic_damage = kd
+        }
+    }
+
+    if body.on_ground {
+        body.elytra_flying = false
+    }
+
+    // Re-check fluid/cobweb/ladder at destination for fall damage negation.
+    let end_env = sample_environment(body.bounding_box(), world, blocks)
+    if end_env.in_water { body.in_water = true }
+    if end_env.on_ladder { body.on_ladder = true }
+    if end_env.in_cobweb { body.in_cobweb = true }
+
+    // Exhaustion from horizontal travel.
+    let horiz_dist = (dx * dx + dz * dz).sqrt().to_f32()
+    if body.in_water && horiz_dist > 0.0f32 {
+        exhaustion_added += horiz_dist * EXHAUSTION_SWIM_PER_METER
+    } else if body.sprinting && horiz_dist > 0.0f32 {
+        exhaustion_added += horiz_dist * EXHAUSTION_SPRINT_PER_METER
+    }
+
+    // Fall distance accumulation & exact landing fall damage.
+    let landed = !was_on_ground && body.on_ground
+    let negates_fall = body.in_water
+        || body.on_ladder
+        || body.in_cobweb
+        || has(effects, EffectKind.SlowFalling)
+        || gamemode.is_invulnerable()
+
+    if body.in_water || body.on_ladder || body.in_cobweb {
+        body.fall_distance = 0.0
+    } else if landed {
+        if !negates_fall && body.fall_distance > 0.0 {
+            let jump_levels = match amplifier_of(effects, EffectKind.JumpBoost) {
+                .Some(amp) => amp.to_f64() + 1.0,
+                .None => 0.0,
+            }
+            let raw = xb_math.ceil_f64(body.fall_distance - 3.0 - jump_levels)
+            if raw > 0 {
+                let land_fl = ground_flags_below(body, world, blocks)
+                let dmg = raw.to_f32()
+                if land_fl.is_hay_bale {
+                    dmg = dmg * HAY_BALE_FALL_MULT
+                }
+                fall_damage = dmg
+            }
+        }
+        body.fall_distance = 0.0
+    } else if !body.on_ground && dy < 0.0 && !body.elytra_flying {
+        if has(effects, EffectKind.SlowFalling) {
+            body.fall_distance = 0.0
+        } else {
+            body.fall_distance += -dy
+        }
+    }
+
+    // Post-collision velocity zeroing and drag/gravity.
+    if h_coll {
+        if (dx - eff_dx).abs() > xb_math.COLLIDE_EPS { body.vx = 0.0 }
+        if (dz - eff_dz).abs() > xb_math.COLLIDE_EPS { body.vz = 0.0 }
+    }
+    if v_coll {
+        body.vy = 0.0
+    }
+
+    if body.in_water {
+        body.vx *= WATER_DRAG
+        body.vy *= WATER_DRAG
+        body.vz *= WATER_DRAG
+    } else if !body.elytra_flying {
+        let g = if has(effects, EffectKind.SlowFalling) && body.vy <= 0.0 {
+            SLOW_FALLING_GRAVITY
+        } else {
+            GRAVITY
+        }
+        if !body.on_ladder {
+            body.vy = (body.vy - g) * AIR_VERTICAL_DRAG
+        }
+        let end_ground = ground_flags_below(body, world, blocks)
+        let drag = if body.on_ground {
+            end_ground.friction.to_f64() * AIR_HORIZONTAL_DRAG
+        } else {
+            AIR_HORIZONTAL_DRAG
+        }
+        body.vx *= drag
+        body.vz *= drag
+    }
+
+    body.vx = sanitize_vel(body.vx)
+    body.vy = sanitize_vel(body.vy)
+    body.vz = sanitize_vel(body.vz)
+
+    if !std.f64.is_finite(body.x) { body.x = 0.0 }
+    if !std.f64.is_finite(body.y) { body.y = 0.0 }
+    if !std.f64.is_finite(body.z) { body.z = 0.0 }
+
+    PhysicsStepResult {
+        fall_damage,
+        kinetic_damage,
+        exhaustion_added,
+        landed,
+    }
+}

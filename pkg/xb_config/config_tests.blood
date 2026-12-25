@@ -1,0 +1,506 @@
+/// Unit, roundtrip, precedence, security, and regression tests for `xb_config`.
+namespace xb_config
+
+test "toml parser handles comments, escapes, unicode, dotted keys, inline tables, and arrays" {
+    let text = r#"
+        # Top-level comment
+        bind = "127.0.0.1" # inline comment
+        port = 25_565
+        motd = "\u00a76Hello\nWorld # not comment"
+        raw_path = 'C:\\keep\\literal'
+        hex_num = 0x10
+        oct_num = 0o10
+        bin_num = 0b1010
+        neg_min = -9223372036854775808
+        enabled = true
+        forwarding = { velocity_secret_file = "secrets/fwd.secret", trusted_proxies = ["127.0.0.1", "::1"] }
+        extra.nested.flag = false
+
+        [native_plugins]
+        enabled = true
+        addons = ["a.so", 'b.so',]
+
+        [[ops]]
+        name = "Alice"
+        level = 4
+        [[ops]]
+        name = "Bob"
+        level = 2
+    "#
+    let doc = match parse_toml(text) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let root = doc.root
+    assert toml_get_str(doc, toml_get_child(doc, root, "bind") ?? 0u64) == .Some("127.0.0.1")
+    assert toml_get_i64(doc, toml_get_child(doc, root, "port") ?? 0u64) == .Some(25_565i64)
+    assert toml_get_str(doc, toml_get_child(doc, root, "motd") ?? 0u64) == .Some("§6Hello\nWorld # not comment")
+    assert toml_get_str(doc, toml_get_child(doc, root, "raw_path") ?? 0u64) == .Some("C:\\\\keep\\\\literal")
+    assert toml_get_i64(doc, toml_get_child(doc, root, "hex_num") ?? 0u64) == .Some(16i64)
+    assert toml_get_i64(doc, toml_get_child(doc, root, "oct_num") ?? 0u64) == .Some(8i64)
+    assert toml_get_i64(doc, toml_get_child(doc, root, "bin_num") ?? 0u64) == .Some(10i64)
+    assert toml_get_i64(doc, toml_get_child(doc, root, "neg_min") ?? 0u64) == .Some(-9_223_372_036_854_775_807i64 - 1i64)
+    assert toml_get_bool(doc, toml_get_child(doc, root, "enabled") ?? 0u64) == .Some(true)
+
+    let .Some(fwd_id) = toml_get_child(doc, root, "forwarding") else {
+        assert false
+        return
+    }
+    assert toml_is_table(doc, fwd_id)
+    assert toml_get_str(doc, toml_get_child(doc, fwd_id, "velocity_secret_file") ?? 0u64) == .Some("secrets/fwd.secret")
+
+    let .Some(extra_id) = toml_get_child(doc, root, "extra") else {
+        assert false
+        return
+    }
+    let .Some(nested_id) = toml_get_child(doc, extra_id, "nested") else {
+        assert false
+        return
+    }
+    assert toml_get_bool(doc, toml_get_child(doc, nested_id, "flag") ?? 0u64) == .Some(false)
+
+    let .Some(np_id) = toml_get_child(doc, root, "native_plugins") else {
+        assert false
+        return
+    }
+    let .Some(addons_id) = toml_get_child(doc, np_id, "addons") else {
+        assert false
+        return
+    }
+    let addons = match toml_get_str_array(doc, addons_id) {
+        .Ok(xs) => xs,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert addons.len() == 2u64
+    assert addons[0] == "a.so"
+    assert addons[1] == "b.so"
+}
+
+test "toml errors reject duplicates, inline extension, and never leak secret values" {
+    let secret_marker = "TOP_SECRET_DO_NOT_LEAK_999"
+    let bad_toml = "rcon.password = \"$secret_marker\n"
+    let err1 = match parse_toml(bad_toml) {
+        .Ok(_) => "",
+        .Err(e) => e,
+    }
+    assert !err1.is_empty()
+    assert !err1.contains(secret_marker)
+
+    assert parse_toml("a = 1\na = 2\n").is_err()
+    assert parse_toml("t = { a = 1 }\n[t]\nb = 2\n").is_err()
+    assert parse_toml("a.b = 1\n[a]\nc = 2\n").is_err()
+    assert parse_toml("t = { a = 1, }\n").is_err()
+}
+
+test "properties parser handles comments, continuations, separators, escapes, and seed hashing" {
+    let text = "# comment\n! alt comment\nserver-ip:\nserver-port = 25570\nmotd=\\u00a7fHi\\nLine2\\\n  Continued\nrcon.password   secret\\:pw\\=1\nwhite-list=true\n"
+    let doc = match parse_properties(text) {
+        .Ok(d) => d,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert props_lookup(doc, "server-ip") == .Some("")
+    assert props_lookup(doc, "server-port") == .Some("25570")
+    assert props_lookup(doc, "motd") == .Some("§fHi\nLine2Continued")
+    assert props_lookup(doc, "rcon.password") == .Some("secret:pw=1")
+    assert props_lookup(doc, "white-list") == .Some("true")
+
+    // Level seed: integer vs text hash (Java String.hashCode).
+    assert parse_level_seed("") == .None
+    assert parse_level_seed("424242") == .Some(424242i64)
+    assert parse_level_seed("-123") == .Some(-123i64)
+    assert parse_level_seed("hello") == .Some(xb_rng.java_string_hash("hello").to_i64())
+    assert parse_level_seed("999999999999999999999999") == .Some(xb_rng.java_string_hash("999999999999999999999999").to_i64())
+
+    // Surrogate pair unescape in properties (U+1F600 grinning face).
+    let emoji = match props_unescape("\\uD83D\\uDE00", 1u64) {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert emoji.len() == 4u64
+}
+
+test "yaml parser handles Paper global and world defaults including same-indent lists and quotes" {
+    let pg = """
+        _version: 29
+        proxies:
+          velocity:
+            enabled: true
+            online-mode: true
+            secret: 'my-paper-secret-value-16+' # comment
+        packet-limiter:
+          overrides:
+            minecraft:place_recipe:
+              action: DROP
+        unsupported-settings:
+          oversized-item-component-sanitizer:
+            dont-sanitize: []
+    """
+    let dg = match parse_yaml(pg, PAPER_GLOBAL_FILE) {
+        .Ok(d) => d,
+        .Err(e) => {
+            // `parse_yaml` errors report only label, line number, and syntax reason.
+            std.r#test.fail_msg(e)
+            return
+        },
+    }
+    assert yaml_get_i64_strict(dg, yaml_get_path(dg, ["_version"]) ?? 0u64).ok() == .Some(29i64)
+    let .Some(en_id) = yaml_get_path(dg, ["proxies", "velocity", "enabled"]) else {
+        assert false
+        return
+    }
+    assert yaml_get_bool_strict(dg, en_id).ok() == .Some(true)
+    let .Some(sec_id) = yaml_get_path(dg, ["proxies", "velocity", "secret"]) else {
+        assert false
+        return
+    }
+    assert yaml_get_str_strict(dg, sec_id).ok() == .Some("my-paper-secret-value-16+")
+    let .Some(act_id) = yaml_get_path(dg, ["packet-limiter", "overrides", "minecraft:place_recipe", "action"]) else {
+        assert false
+        return
+    }
+    assert yaml_get_str_strict(dg, act_id).ok() == .Some("DROP")
+    let .Some(ds_id) = yaml_get_path(dg, ["unsupported-settings", "oversized-item-component-sanitizer", "dont-sanitize"]) else {
+        assert false
+        return
+    }
+    let ds_empty: bool = match dg.nodes[ds_id] {
+        .Seq(items) => items.is_empty(),
+        _ => false,
+    }
+    assert ds_empty
+
+    let pw = """
+        collisions:
+          allow-player-cramming-damage: false
+        entities:
+          spawning:
+            filtered-entity-tag-nbt-paths:
+            - Pos
+            - Motion
+            per-player-mob-spawns: true
+        misc: { shield-blocking-delay: 3 }
+    """
+    let dw = match parse_yaml(pw, PAPER_WORLD_DEFAULTS_FILE) {
+        .Ok(d) => d,
+        .Err(e) => {
+            std.r#test.fail_msg(e)
+            return
+        },
+    }
+    assert yaml_get_bool_strict(dw, yaml_get_path(dw, ["collisions", "allow-player-cramming-damage"]) ?? 0u64).ok() == .Some(false)
+    let .Some(paths_id) = yaml_get_path(dw, ["entities", "spawning", "filtered-entity-tag-nbt-paths"]) else {
+        assert false
+        return
+    }
+    let paths_ok: bool = match dw.nodes[paths_id] {
+        .Seq(items) => {
+            if items.len() != 2u64 {
+                false
+            } else {
+                yaml_get_str_strict(dw, items[0]).ok() == .Some("Pos") && yaml_get_str_strict(dw, items[1]).ok() == .Some("Motion")
+            }
+        },
+        _ => false,
+    }
+    assert paths_ok
+    assert yaml_get_bool_strict(dw, yaml_get_path(dw, ["entities", "spawning", "per-player-mob-spawns"]) ?? 0u64).ok() == .Some(true)
+    assert yaml_get_i64_strict(dw, yaml_get_path(dw, ["misc", "shield-blocking-delay"]) ?? 0u64).ok() == .Some(3i64)
+
+    // Common base indent, literal '#' in secret text, quoted/trailing comments, same-indent
+    // list with colon/hash items, empty [] next to sibling keys, and flow colon key.
+    let edge_yaml = "  proxies:\n    velocity:\n      secret: raw#text # trailing\n      quoted-s: 'sec#text' # s-comment\n      quoted-d: \"dbl#text\" # d-comment\n  packet-limiter:\n    overrides: { minecraft:place_recipe: { action: DROP } }\n  lists:\n    empty: []\n    same:\n    - 'minecraft:place_recipe'\n    - 'item#hash' # list comment\n    sibling: true\n  quoted-seq:\n  - 'minecraft:place_recipe':\n      action: DROP\n"
+    let de = match parse_yaml(edge_yaml, "edge.yml") {
+        .Ok(d) => d,
+        .Err(e) => {
+            std.r#test.fail_msg(e)
+            return
+        },
+    }
+    assert yaml_get_str_strict(de, yaml_get_path(de, ["proxies", "velocity", "secret"]) ?? 0u64).ok() == .Some("raw#text")
+    assert yaml_get_str_strict(de, yaml_get_path(de, ["proxies", "velocity", "quoted-s"]) ?? 0u64).ok() == .Some("sec#text")
+    assert yaml_get_str_strict(de, yaml_get_path(de, ["proxies", "velocity", "quoted-d"]) ?? 0u64).ok() == .Some("dbl#text")
+    assert yaml_get_str_strict(de, yaml_get_path(de, ["packet-limiter", "overrides", "minecraft:place_recipe", "action"]) ?? 0u64).ok() == .Some("DROP")
+    assert yaml_get_bool_strict(de, yaml_get_path(de, ["lists", "sibling"]) ?? 0u64).ok() == .Some(true)
+    let .Some(emp_id) = yaml_get_path(de, ["lists", "empty"]) else {
+        assert false
+        return
+    }
+    let emp_ok: bool = match de.nodes[emp_id] {
+        .Seq(items) => items.is_empty(),
+        _ => false,
+    }
+    assert emp_ok
+    let .Some(same_id) = yaml_get_path(de, ["lists", "same"]) else {
+        assert false
+        return
+    }
+    let same_ok: bool = match de.nodes[same_id] {
+        .Seq(items) => {
+            if items.len() != 2u64 {
+                false
+            } else {
+                yaml_get_str_strict(de, items[0]).ok() == .Some("minecraft:place_recipe") && yaml_get_str_strict(de, items[1]).ok() == .Some("item#hash")
+            }
+        },
+        _ => false,
+    }
+    assert same_ok
+    let .Some(qseq_id) = yaml_get_path(de, ["quoted-seq"]) else {
+        assert false
+        return
+    }
+    let qseq_item: Option<u64> = match de.nodes[qseq_id] {
+        .Seq(items) => {
+            if items.len() == 1u64 { .Some(items[0]) } else { .None }
+        },
+        _ => .None,
+    }
+    let .Some(qmap_id) = qseq_item else {
+        assert false
+        return
+    }
+    let qrec_id: Option<u64> = match de.nodes[qmap_id] {
+        .Mapping(entries) => {
+            if entries.len() == 1u64 && entries[0].key == "minecraft:place_recipe" { .Some(entries[0].node) } else { .None }
+        },
+        _ => .None,
+    }
+    let .Some(qr_id) = qrec_id else {
+        assert false
+        return
+    }
+    let qact_id: Option<u64> = match de.nodes[qr_id] {
+        .Mapping(entries) => {
+            if entries.len() == 1u64 && entries[0].key == "action" { .Some(entries[0].node) } else { .None }
+        },
+        _ => .None,
+    }
+    assert yaml_get_str_strict(de, qact_id ?? 0u64).ok() == .Some("DROP")
+
+    // Tab indentation, inconsistent dedents, and trailing unparsed material rejected without leaking values.
+    assert parse_yaml("a:\n\tb: 1\n", "test.yml").is_err()
+    let dedent_secret = "DEDENT_SECRET_999"
+    let dedent_err = match parse_yaml("  a: 1\nb: $dedent_secret\n", "test.yml") {
+        .Ok(_) => "",
+        .Err(e) => e,
+    }
+    assert !dedent_err.is_empty()
+    assert !dedent_err.contains(dedent_secret)
+    let tail_seq_err = match parse_yaml("  a: 1\n  - stray\n", "test.yml") {
+        .Ok(_) => "",
+        .Err(e) => e,
+    }
+    assert !tail_seq_err.is_empty()
+    assert !tail_seq_err.contains("stray")
+    assert parse_yaml("  a:\n    b: 1\n   c: 2\n", "test.yml").is_err()
+    assert parse_yaml("  - top_list\n", "test.yml").is_err()
+
+    let secret = "YAML_SECRET_NEVER_ECHO_12345"
+    let yerr = match parse_yaml("proxies:\n  velocity:\n    secret: '$secret\n", "test.yml") {
+        .Ok(_) => "",
+        .Err(e) => e,
+    }
+    assert !yerr.is_empty()
+    assert !yerr.contains(secret)
+    // Quoted boolean is rejected as strict bool.
+    let qb_doc = match parse_yaml("flag: \"true\"\n", "test.yml") {
+        .Ok(d) => d,
+        .Err(e) => {
+            std.r#test.fail_msg(e)
+            return
+        },
+    }
+    assert yaml_get_bool_strict(qb_doc, yaml_get_path(qb_doc, ["flag"]) ?? 0u64).is_err()
+}
+
+test "precedence is TOML > properties > Paper > defaults and runtime-only http flags ignored" {
+    let pg = "proxies:\n  velocity:\n    enabled: true\n    online-mode: true\n    secret: 'paper-secret-0123456789'\n"
+    let pw = "entities:\n  spawning:\n    per-player-mob-spawns: false\ncollisions:\n  allow-player-cramming-damage: true\nmisc:\n  shield-blocking-delay: 8\n"
+    let props = "server-ip=0.0.0.0\nserver-port=25570\nmotd=FromProps\nmax-players=50\nview-distance=6\nsimulation-distance=5\nlevel-seed=myseed\nlevel-name=propworld\ndifficulty=easy\ngamemode=creative\npvp=false\nonline-mode=false\nenable-rcon=true\nrcon.port=25580\nrcon.password=prop-rcon-pw\nwhite-list=true\nspawn-protection=16\nnetwork-compression-threshold=512\n"
+    let toml = "port = 25599\nmotd = \"FromToml\"\ndifficulty = \"hard\"\nwhite_list = false\nforwarding = \"none\"\nhttp_test_loopback = 19999\nhttp_live = true\n[rcon]\npassword = \"toml-rcon-pw\"\n"
+
+    let cfg = match merge_config_texts("/srv", "/srv", .Some(toml), .Some(props), .Some(pg), .Some(pw)) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    // TOML wins over properties
+    assert cfg.port == .Some(25599u16)
+    assert cfg.motd == .Some("FromToml")
+    assert cfg.difficulty == .Some(3u8)
+    assert cfg.toml_white_list == .Some(false)
+    assert cfg.rcon_password == .Some("toml-rcon-pw")
+    // TOML forwarding = "none" overrides Paper Velocity and clears secret
+    assert cfg.forwarding == .Some(.None)
+    assert cfg.velocity_secret == .Some("")
+    // Properties win where TOML omits
+    assert cfg.bind_ip == .Some(0u32)
+    assert cfg.max_players == .Some(50u32)
+    assert cfg.view_distance == .Some(6u8)
+    assert cfg.simulation_distance == .Some(5u8)
+    assert cfg.world_dir == .Some("/srv/propworld")
+    assert cfg.level_name == .Some("propworld")
+    assert cfg.world_seed == .Some(xb_rng.java_string_hash("myseed").to_i64())
+    assert cfg.gamemode == .Some(1u8)
+    assert cfg.pvp == .Some(false)
+    assert cfg.online_mode == .Some(false)
+    assert cfg.rcon_enabled == .Some(true)
+    assert cfg.rcon_bind_ip == .None
+    assert cfg.rcon_port == .Some(25580u16)
+    assert cfg.spawn_protection == .Some(16u32)
+    assert cfg.compression_threshold == .Some(512)
+    // Paper world toggles preserved
+    assert cfg.paper_per_player_mob_spawns == .Some(false)
+    assert cfg.paper_allow_player_cramming_damage == .Some(true)
+    assert cfg.paper_shield_blocking_delay == .Some(8u32)
+    assert cfg.paper_velocity_online_mode == .Some(true)
+
+    // Properties-only white-list must NOT set toml_white_list, including Java ':', whitespace, escape, and continuation forms.
+    let wl_forms = [
+        "white-list=true\n",
+        "white-list: true\n",
+        "white-list true\n",
+        "white\\u002dlist=\\u0074rue\n",
+        "white-list=\\\n  true\n",
+    ]
+    for i in 0u64..wl_forms.len() {
+        let props_only = match merge_config_texts("/srv", "/srv", .None, .Some(wl_forms[i].clone()), .None, .None) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert props_only.toml_white_list == .None
+    }
+    // Invalid white-list value under ':' separator still fails validation.
+    assert merge_config_texts("/srv", "/srv", .None, .Some("white-list: maybe\n"), .None, .None).is_err()
+
+    // [rcon].bind parses independently from game bind without changing rcon.enabled default.
+    let rcon_indep = match merge_config_texts("/srv", "/srv", .Some("bind = \"0.0.0.0\"\n[rcon]\nbind = \"10.0.0.2\"\n"), .None, .None, .None) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert rcon_indep.bind_ip == .Some(0u32)
+    assert rcon_indep.rcon_bind_ip == .Some(167_772_162u32)
+    assert rcon_indep.rcon_enabled == .None
+    assert merge_config_texts("/srv", "/srv", .Some("[rcon]\nbind = \"bad-ip\"\n"), .None, .None, .None).is_err()
+}
+
+test "load_file_config handles explicit paths, velocity_secret_file, validation, and generate roundtrip" {
+    provide { std.sys.MemFs } {
+        // Missing explicit config_path MUST error.
+        assert load_file_config("/work", .Some("/work/missing.toml"), true).is_err()
+
+        // generate_config_file writes valid server.toml and refuses overwrite.
+        assert generate_config_file("/gen", .None).is_ok()
+        let first_text = std.sys.Fs.read_text("/gen/server.toml")?
+        assert first_text.contains("forwarding = \"none\"")
+        assert generate_config_file("/gen", .None).is_err()
+        assert load_file_config("/gen", .None, true).is_ok()
+
+        // Explicit config_path resolves velocity_secret_file relative to config dir.
+        std.sys.Fs.make_dir_all("/etc/xb/secrets")?
+        std.sys.Fs.make_dir_all("/var/xb/config")?
+        let good_secret = "0123456789abcdef-secret-key"
+        std.sys.write_text("/etc/xb/secrets/fwd.secret", "$good_secret\r\n")?
+        std.sys.write_text("/etc/xb/custom.toml", "forwarding = { velocity_secret_file = \"secrets/fwd.secret\", trusted_proxies = [\"127.0.0.1\", \"::1\"] }\nworld_dir = \"worlds/main\"\n")?
+        std.sys.write_text("/var/xb/server.properties", "online-mode=false\nview-distance=8\n")?
+        std.sys.write_text("/var/xb/config/paper-global.yml", "proxies:\n  velocity:\n    enabled: true\n    online-mode: true\n    secret: 'short'\n")?
+
+        let loaded = match load_file_config("/var/xb", .Some("/etc/xb/custom.toml"), true) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert loaded.forwarding == .Some(.Modern)
+        assert loaded.velocity_secret == .Some(good_secret.clone())
+        assert loaded.world_dir == .Some("/var/xb/worlds/main")
+        assert loaded.view_distance == .Some(8u8)
+        assert loaded.config_dir == "/etc/xb"
+        let .Some(tps) = loaded.trusted_proxies else {
+            assert false
+            return
+        }
+        assert tps.len() == 2u64
+        assert tps[0] == "127.0.0.1"
+        assert tps[1] == "::1"
+
+        // Short secret rejected without leaking secret value.
+        std.sys.write_text("/etc/xb/secrets/fwd.secret", "tinysec\n")?
+        let s_err = match load_file_config("/var/xb", .Some("/etc/xb/custom.toml"), true) {
+            .Ok(_) => "",
+            .Err(e) => e,
+        }
+        assert !s_err.is_empty()
+        assert !s_err.contains("tinysec")
+
+        // Placeholder secret rejected without leaking extra secret material.
+        std.sys.write_text("/etc/xb/secrets/fwd.secret", "__SET_ON_DEPLOY__xyz123456789")?
+        let p_err = match load_file_config("/var/xb", .Some("/etc/xb/custom.toml"), true) {
+            .Ok(_) => "",
+            .Err(e) => e,
+        }
+        assert !p_err.is_empty()
+        assert !p_err.contains("xyz123456789")
+
+        // Cross-field online-mode=true + Velocity forwarding loads cleanly so CLI overrides
+        // win before `main` enforces the final conflict policy.
+        std.sys.write_text("/etc/xb/secrets/fwd.secret", "$good_secret\n")?
+        std.sys.write_text("/var/xb/server.properties", "online-mode=true\n")?
+        let conflict_cfg = match load_file_config("/var/xb", .Some("/etc/xb/custom.toml"), true) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert conflict_cfg.online_mode == .Some(true)
+        assert conflict_cfg.forwarding == .Some(.Modern)
+
+        // forwarding = "none" clears trusted_proxies.
+        std.sys.write_text("/etc/xb/none.toml", "forwarding = \"none\"\n")?
+        let none_cfg = match load_file_config("/var/xb", .Some("/etc/xb/none.toml"), true) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert none_cfg.forwarding == .Some(.None)
+        assert none_cfg.trusted_proxies == .None
+
+        // Safe range validation errors.
+        assert merge_config_texts(".", ".", .Some("port = 70000\n"), .None, .None, .None).is_err()
+        assert merge_config_texts(".", ".", .Some("view_distance = 0\n"), .None, .None, .None).is_err()
+        assert merge_config_texts(".", ".", .Some("view_distance = 17\n"), .None, .None, .None).is_err()
+        assert merge_config_texts(".", ".", .Some("simulation_distance = 33\n"), .None, .None, .None).is_err()
+        assert merge_config_texts(".", ".", .Some("max_players = 0\n"), .None, .None, .None).is_err()
+        assert merge_config_texts(".", ".", .Some("compression_threshold = -2\n"), .None, .None, .None).is_err()
+        assert merge_config_texts(".", ".", .Some("spawn_protection = -1\n"), .None, .None, .None).is_err()
+        assert merge_config_texts(".", ".", .Some("difficulty = \"impossible\"\n"), .None, .None, .None).is_err()
+        assert merge_config_texts(".", ".", .Some("gamemode = \"god\"\n"), .None, .None, .None).is_err()
+        assert merge_config_texts(".", ".", .Some("bind = \"not-an-ip\"\n"), .None, .None, .None).is_err()
+        assert merge_config_texts(".", ".", .Some("forwarding = { velocity_secret_file = \"s\", trusted_proxies = [] }\n"), .None, .None, .None).is_err()
+        assert merge_config_texts(".", ".", .None, .None, .None, .Some("misc:\n  shield-blocking-delay: -1\n")).is_err()
+    }
+}

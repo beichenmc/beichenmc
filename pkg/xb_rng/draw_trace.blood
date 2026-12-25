@@ -1,0 +1,422 @@
+/// Per-stream RNG draw tracing compatible byte-for-byte with `draw_trace_harness.py` v2 format:
+/// `draw case=<c> tick=<t> dim=<d> sub=<s> subj=<j> stream=<st> idx=<i> kind=<k> val=<v> at=<at>`
+namespace xb_rng
+
+priv fn is_unicode_space(cp: u32) -> bool {
+    (cp >= 0x09u32 && cp <= 0x0Du32)
+        || (cp >= 0x1Cu32 && cp <= 0x20u32)
+        || cp == 0x85u32
+        || cp == 0xA0u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202Fu32
+        || cp == 0x205Fu32
+        || cp == 0x3000u32
+}
+
+/// Replaces ASCII/Unicode whitespace and `|`/`=` with `_`; empty becomes `-`.
+pub fn sanitize_trace_field(value: str) -> str {
+    if value.is_empty() {
+        return "-"
+    }
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let raw: [u8] = value
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b < 128u8 {
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8 || (b >= 28u8 && b <= 31u8) || b == 124u8 || b == 61u8 {
+                out.push_byte(95u8)
+            } else {
+                out.push_byte(b)
+            }
+            i += 1u64
+        } else {
+            let dec = std.text.decode_char(value, i)
+            let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+            if is_unicode_space(dec.c) {
+                out.push_byte(95u8)
+            } else {
+                out.push_bytes(raw[i..(i + step)])
+            }
+            i += step
+        }
+    }
+    out.to_str() ?? "-"
+}
+
+/// One recorded draw event.
+@derive(Eq, Show)
+pub struct DrawRecord {
+    pub case_id: i64,
+    pub tick: i64,
+    pub dim: str,
+    pub sub: str,
+    pub subj: str,
+    pub stream: str,
+    pub idx: u64,
+    pub kind: str,
+    pub val: str,
+    pub at: str,
+}
+
+/// Per-stream key `(case, dim, sub, subj, stream)` matching `draw_trace_harness.py`.
+pub fn DrawRecord.key(r: DrawRecord) -> str {
+    "${r.case_id}|${r.dim}|${r.sub}|${r.subj}|${r.stream}"
+}
+
+/// Formats this record as a byte-exact v2 draw-trace line.
+pub fn DrawRecord.to_line(r: DrawRecord) -> str {
+    let dim = sanitize_trace_field(r.dim)
+    let sub = sanitize_trace_field(r.sub)
+    let subj = sanitize_trace_field(r.subj)
+    let stream = sanitize_trace_field(r.stream)
+    let kind = sanitize_trace_field(r.kind)
+    let val = sanitize_trace_field(r.val)
+    let at = sanitize_trace_field(r.at)
+    "draw case=${r.case_id} tick=${r.tick} dim=$dim sub=$sub subj=$subj stream=$stream idx=${r.idx} kind=$kind val=$val at=$at"
+}
+
+/// Mutable recording state backing `DrawTracer.Buffer`.
+pub struct DrawTraceState {
+    pub case_id: i64,
+    pub tick: i64,
+    pub dim: str,
+    pub sub: str,
+    pub subj: str,
+    pub stream: str,
+    pub suppress_depth: u32,
+    pub stream_overrides: Vec<str>,
+    pub counters: Map<str, u64>,
+    pub records: Vec<DrawRecord>,
+}
+
+pub fn DrawTraceState.new() -> DrawTraceState {
+    DrawTraceState {
+        case_id: -1,
+        tick: -1,
+        dim: "-",
+        sub: "-",
+        subj: "-",
+        stream: "",
+        suppress_depth: 0u32,
+        stream_overrides: [],
+        counters: Map.new(),
+        records: [],
+    }
+}
+
+/// Raw draw event fields passed into `DrawTraceState.record_entry`.
+pub struct DrawEntry {
+    pub source_kind: str,
+    pub kind: str,
+    pub val: str,
+    pub at: str,
+}
+
+pub fn DrawTraceState.record_entry(mut s: DrawTraceState, entry: DrawEntry) {
+    if s.suppress_depth > 0u32 {
+        return
+    }
+    let resolved_stream = if !s.stream.is_empty() {
+        s.stream.clone()
+    } else if !s.stream_overrides.is_empty() {
+        s.stream_overrides[s.stream_overrides.len() - 1].clone()
+    } else {
+        entry.source_kind.clone()
+    }
+    let dim = if s.dim.is_empty() { "-" } else { s.dim.clone() }
+    let sub = if s.sub.is_empty() { "-" } else { s.sub.clone() }
+    let subj = if s.subj.is_empty() { "-" } else { s.subj.clone() }
+    let key = "${s.case_id}|$dim|$sub|$subj|$resolved_stream"
+    let idx = s.counters.lookup(key.clone()) ?? 0
+    s.counters.insert(move key, idx + 1)
+    s.records.push(DrawRecord {
+        case_id: s.case_id,
+        tick: s.tick,
+        dim,
+        sub,
+        subj,
+        stream: resolved_stream,
+        idx,
+        kind: entry.kind.clone(),
+        val: entry.val.clone(),
+        at: if entry.at.is_empty() { "-" } else { entry.at.clone() },
+    })
+}
+
+/// Capability service for opt-in RNG draw tracing.
+/// Default layer is `DrawTracer.Noop` (zero-overhead fast path).
+pub service DrawTracer default DrawTracer.Noop {
+    fn is_active() -> bool;
+    fn record(source_kind: str, kind: str, val: str, at: str);
+    fn record_int(source_kind: str, kind: str, val: i64, at: str);
+    fn record_int_bound(source_kind: str, bound: i32, val: i32, at: str);
+    fn record_bool(source_kind: str, val: bool, at: str);
+    fn set_case(index: i64);
+    fn set_tick(tick: i64);
+    fn set_dim(dim: str);
+    fn set_sub(sub: str);
+    fn set_subj(subj: str);
+    fn set_stream(stream: str);
+    fn push_suppress();
+    fn pop_suppress();
+    fn push_stream_override(source_kind: str);
+    fn pop_stream_override();
+}
+
+/// Zero-overhead default layer: drops all draw-trace calls without allocating.
+pub layer DrawTracer.Noop: DrawTracer {
+    fn is_active() -> bool { false }
+    fn record(_source_kind: str, _kind: str, _val: str, _at: str) {}
+    fn record_int(_source_kind: str, _kind: str, _val: i64, _at: str) {}
+    fn record_int_bound(_source_kind: str, _bound: i32, _val: i32, _at: str) {}
+    fn record_bool(_source_kind: str, _val: bool, _at: str) {}
+    fn set_case(_index: i64) {}
+    fn set_tick(_tick: i64) {}
+    fn set_dim(_dim: str) {}
+    fn set_sub(_sub: str) {}
+    fn set_subj(_subj: str) {}
+    fn set_stream(_stream: str) {}
+    fn push_suppress() {}
+    fn pop_suppress() {}
+    fn push_stream_override(_source_kind: str) {}
+    fn pop_stream_override() {}
+}
+
+/// In-memory recording layer backed by shared `DrawTraceState`.
+pub layer DrawTracer.Buffer(state: std.sync.Shared<std.sync.Mutex<DrawTraceState>>): DrawTracer {
+    fn is_active() -> bool { true }
+    fn record(source_kind: str, kind: str, val: str, at: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.record_entry(DrawEntry {
+                source_kind: source_kind.clone(),
+                kind: kind.clone(),
+                val: val.clone(),
+                at: at.clone(),
+            })
+        }
+    }
+    fn record_int(source_kind: str, kind: str, val: i64, at: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.record_entry(DrawEntry {
+                source_kind: source_kind.clone(),
+                kind: kind.clone(),
+                val: "$val",
+                at: at.clone(),
+            })
+        }
+    }
+    fn record_int_bound(source_kind: str, bound: i32, val: i32, at: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.record_entry(DrawEntry {
+                source_kind: source_kind.clone(),
+                kind: "intb",
+                val: "$bound:$val",
+                at: at.clone(),
+            })
+        }
+    }
+    fn record_bool(source_kind: str, val: bool, at: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let v = if val { "true" } else { "false" }
+            s.record_entry(DrawEntry {
+                source_kind: source_kind.clone(),
+                kind: "bool",
+                val: v,
+                at: at.clone(),
+            })
+        }
+    }
+    fn set_case(index: i64) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.case_id = index
+            s.counters = Map.new()
+        }
+    }
+    fn set_tick(tick: i64) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.tick = tick
+        }
+    }
+    fn set_dim(dim: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.dim = dim.clone()
+        }
+    }
+    fn set_sub(sub: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.sub = sub.clone()
+        }
+    }
+    fn set_subj(subj: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.subj = subj.clone()
+        }
+    }
+    fn set_stream(stream: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.stream = stream.clone()
+        }
+    }
+    fn push_suppress() {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.suppress_depth += 1u32
+        }
+    }
+    fn pop_suppress() {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if s.suppress_depth > 0u32 {
+                s.suppress_depth -= 1u32
+            }
+        }
+    }
+    fn push_stream_override(source_kind: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.stream_overrides.push(source_kind.clone())
+        }
+    }
+    fn pop_stream_override() {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let n = s.stream_overrides.len()
+            if n > 0 {
+                s.stream_overrides.truncate(n - 1)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Traced draw helpers (zero-alloc when DrawTracer.Noop is active)
+// ---------------------------------------------------------------------------
+
+pub fn traced_legacy_next_int(mut r: LegacyRandom, at: str) -> i32 needs { DrawTracer } {
+    let v = r.next_int()
+    if DrawTracer.is_active() {
+        DrawTracer.record_int("legacy", "int", v.to_i64(), at)
+    }
+    v
+}
+
+pub fn traced_legacy_next_int_bounded(
+    mut r: LegacyRandom,
+    bound: i32,
+    at: str,
+) -> i32 needs { DrawTracer } {
+    let v = r.next_int_bounded(bound)
+    if DrawTracer.is_active() {
+        DrawTracer.record_int_bound("legacy", bound, v, at)
+    }
+    v
+}
+
+pub fn traced_legacy_next_long(mut r: LegacyRandom, at: str) -> i64 needs { DrawTracer } {
+    let v = r.next_long()
+    if DrawTracer.is_active() {
+        DrawTracer.record_int("legacy", "long", v, at)
+    }
+    v
+}
+
+pub fn traced_legacy_next_bool(mut r: LegacyRandom, at: str) -> bool needs { DrawTracer } {
+    let v = r.next_bool()
+    if DrawTracer.is_active() {
+        DrawTracer.record_bool("legacy", v, at)
+    }
+    v
+}
+
+pub fn traced_legacy_next_float(mut r: LegacyRandom, at: str) -> f32 needs { DrawTracer } {
+    let v = r.next_float()
+    if DrawTracer.is_active() {
+        DrawTracer.record_int("legacy", "float", std.f32.to_bits(v).cast_signed().to_i64(), at)
+    }
+    v
+}
+
+pub fn traced_legacy_next_double(mut r: LegacyRandom, at: str) -> f64 needs { DrawTracer } {
+    let v = r.next_double()
+    if DrawTracer.is_active() {
+        DrawTracer.record_int("legacy", "double", std.f64.to_bits(v).cast_signed(), at)
+    }
+    v
+}
+
+pub fn traced_legacy_next_gaussian(mut r: LegacyRandom, at: str) -> f64 needs { DrawTracer } {
+    let v = r.next_gaussian()
+    if DrawTracer.is_active() {
+        DrawTracer.record_int("legacy", "gauss", std.f64.to_bits(v).cast_signed(), at)
+    }
+    v
+}
+
+pub fn traced_xoro_next_int(mut r: XoroshiroRandom, at: str) -> i32 needs { DrawTracer } {
+    let v = r.next_int()
+    if DrawTracer.is_active() {
+        DrawTracer.record_int("xoroshiro", "int", v.to_i64(), at)
+    }
+    v
+}
+
+pub fn traced_xoro_next_int_bounded(
+    mut r: XoroshiroRandom,
+    bound: i32,
+    at: str,
+) -> i32 needs { DrawTracer } {
+    let v = r.next_int_bounded(bound)
+    if DrawTracer.is_active() {
+        DrawTracer.record_int_bound("xoroshiro", bound, v, at)
+    }
+    v
+}
+
+pub fn traced_xoro_next_long(mut r: XoroshiroRandom, at: str) -> i64 needs { DrawTracer } {
+    let v = r.next_long()
+    if DrawTracer.is_active() {
+        DrawTracer.record_int("xoroshiro", "long", v, at)
+    }
+    v
+}
+
+pub fn traced_xoro_next_bool(mut r: XoroshiroRandom, at: str) -> bool needs { DrawTracer } {
+    let v = r.next_bool()
+    if DrawTracer.is_active() {
+        DrawTracer.record_bool("xoroshiro", v, at)
+    }
+    v
+}
+
+pub fn traced_xoro_next_float(mut r: XoroshiroRandom, at: str) -> f32 needs { DrawTracer } {
+    let v = r.next_float()
+    if DrawTracer.is_active() {
+        DrawTracer.record_int("xoroshiro", "float", std.f32.to_bits(v).cast_signed().to_i64(), at)
+    }
+    v
+}
+
+pub fn traced_xoro_next_double(mut r: XoroshiroRandom, at: str) -> f64 needs { DrawTracer } {
+    let v = r.next_double()
+    if DrawTracer.is_active() {
+        DrawTracer.record_int("xoroshiro", "double", std.f64.to_bits(v).cast_signed(), at)
+    }
+    v
+}
+
+pub fn traced_xoro_next_gaussian(mut r: XoroshiroRandom, at: str) -> f64 needs { DrawTracer } {
+    let v = r.next_gaussian()
+    if DrawTracer.is_active() {
+        DrawTracer.record_int("xoroshiro", "gauss", std.f64.to_bits(v).cast_signed(), at)
+    }
+    v
+}
+
+pub fn traced_worldgen_next(mut w: WorldgenRandom, bits: u32, at: str) -> i32 needs { DrawTracer } {
+    let v = w.next(bits)
+    if DrawTracer.is_active() {
+        DrawTracer.record_int("worldgen", "bits$bits", v.to_i64(), at)
+    }
+    v
+}

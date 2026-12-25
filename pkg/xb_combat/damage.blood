@@ -1,0 +1,535 @@
+/// Vanilla MC 26.4 damage mitigation, invulnerability ticks (i-frames),
+/// shield frontal arc blocking, and Totem of Undying resolution.
+namespace xb_combat
+
+pub const INVULN_TICKS_ON_HURT: u8 = 20u8
+pub const INVULN_THRESHOLD_TICKS: u8 = 10u8
+pub const SHIELD_DISABLE_TICKS: u16 = 100u16
+pub const SHIELD_BLOCK_DELAY_TICKS: i32 = 5
+pub const TOTEM_HEALTH: f32 = 1.0f32
+pub const TOTEM_ABSORPTION: f32 = 8.0f32
+
+/// Vanilla damage source classification governing armor, magic, and shield rules.
+@derive(Copy, Eq, Show)
+pub enum DamageKind {
+    PlayerAttack
+    Spear
+    Arrow
+    Trident
+    Magic
+    Fall
+    /// Standing in fire.
+    Fire
+    /// Still burning; armor does not help.
+    OnFire
+    Lava
+    Void
+    Starve
+    Wither
+    Poison
+    Kinetic
+    Explosion
+    EnderPearl
+    Generic
+    Freeze
+}
+
+/// True for damage kinds that skip armor and toughness mitigation.
+pub fn DamageKind.bypasses_armor(kind: DamageKind) -> bool {
+    match kind {
+        .OnFire | .Magic | .Fall | .Freeze | .Void | .Starve | .Wither | .Poison | .EnderPearl | .Generic => true,
+        _ => false,
+    }
+}
+
+/// True for damage kinds that skip Resistance and Protection EPF mitigation.
+pub fn DamageKind.bypasses_magic(kind: DamageKind) -> bool {
+    match kind {
+        .Void | .Starve => true,
+        _ => false,
+    }
+}
+
+/// True for damage kinds that can be blocked by a raised shield in the frontal arc.
+pub fn DamageKind.is_shield_blockable(kind: DamageKind) -> bool {
+    match kind {
+        .PlayerAttack | .Spear | .Arrow | .Trident | .Explosion => true,
+        _ => false,
+    }
+}
+
+/// Aggregated armor, Resistance potion level (1 = Resistance I), and Protection EPF.
+@derive(Copy, Show)
+pub struct ArmorProfile {
+    pub armor: f32,
+    pub toughness: f32,
+    pub knockback_resistance: f32,
+    pub resistance_level: u8,
+    pub protection_epf: u8,
+    /// Breach-style delta applied to the post-armor fraction (`-0.15/level`).
+    pub armor_effectiveness_bonus: f32,
+}
+
+pub fn ArmorProfile.new(
+    armor: f32,
+    toughness: f32,
+    knockback_resistance: f32,
+    resistance_level: u8,
+    protection_epf: u8,
+) -> ArmorProfile {
+    ArmorProfile {
+        armor,
+        toughness,
+        knockback_resistance,
+        resistance_level,
+        protection_epf,
+        armor_effectiveness_bonus: 0.0f32,
+    }
+}
+
+pub fn ArmorProfile.empty() -> ArmorProfile {
+    ArmorProfile {
+        armor: 0.0f32,
+        toughness: 0.0f32,
+        knockback_resistance: 0.0f32,
+        resistance_level: 0u8,
+        protection_epf: 0u8,
+        armor_effectiveness_bonus: 0.0f32,
+    }
+}
+
+/// Mutable-style combat vitals and defensive flags carried per living entity.
+@derive(Copy, Show)
+pub struct HurtState {
+    pub health: f32,
+    pub max_health: f32,
+    pub absorption: f32,
+    pub invuln_ticks: u8,
+    pub last_hurt_raw: f32,
+    pub has_totem: bool,
+    pub shield_blocking: bool,
+    pub shield_cooldown_ticks: u16,
+    pub is_creative_or_spectator: bool,
+}
+
+/// Advances i-frame and shield cooldown timers by one server tick.
+pub fn HurtState.tick(state: HurtState) -> HurtState {
+    let next_invuln = if state.invuln_ticks > 0u8 { state.invuln_ticks - 1u8 } else { 0u8 }
+    let next_cd = if state.shield_cooldown_ticks > 0u16 {
+        state.shield_cooldown_ticks - 1u16
+    } else {
+        0u16
+    }
+    let next_last = if next_invuln == 0u8 { 0.0f32 } else { state.last_hurt_raw }
+    HurtState {
+        health: state.health,
+        max_health: state.max_health,
+        absorption: state.absorption,
+        invuln_ticks: next_invuln,
+        last_hurt_raw: next_last,
+        has_totem: state.has_totem,
+        shield_blocking: state.shield_blocking,
+        shield_cooldown_ticks: next_cd,
+        is_creative_or_spectator: state.is_creative_or_spectator,
+    }
+}
+
+/// Outcome of resolving a single damage event against a `HurtState`.
+@derive(Copy, Show)
+pub struct DamageResolution {
+    pub applied: bool,
+    pub blocked_by_shield: bool,
+    pub shield_disabled: bool,
+    pub shield_durability_cost: u16,
+    pub totem_triggered: bool,
+    pub died: bool,
+    pub final_damage: f32,
+    pub knockback_allowed: bool,
+    pub new_health: f32,
+    pub new_absorption: f32,
+    pub new_invuln_ticks: u8,
+    pub new_last_hurt_raw: f32,
+}
+
+priv fn ignored_resolution(state: HurtState) -> DamageResolution {
+    DamageResolution {
+        applied: false,
+        blocked_by_shield: false,
+        shield_disabled: false,
+        shield_durability_cost: 0u16,
+        totem_triggered: false,
+        died: false,
+        final_damage: 0.0f32,
+        knockback_allowed: false,
+        new_health: state.health,
+        new_absorption: state.absorption,
+        new_invuln_ticks: state.invuln_ticks,
+        new_last_hurt_raw: state.last_hurt_raw,
+    }
+}
+
+/// Exact vanilla MC 26.4 armor + toughness + Resistance + Protection EPF mitigation.
+/// Zero heap allocations.
+pub fn mitigate_damage(raw_damage: f32, kind: DamageKind, armor: ArmorProfile) -> f32 {
+    if !std.f32.is_finite(raw_damage) || raw_damage <= 0.0f32 {
+        return 0.0f32
+    }
+    let dmg = raw_damage
+
+    if !kind.bypasses_armor() && armor.armor > 0.0f32 {
+        let a = xb_math.clamp_finite_f32(armor.armor, 0.0f32, 30.0f32)
+        let t = xb_math.clamp_finite_f32(armor.toughness, 0.0f32, 20.0f32)
+        let reduced = a - (4.0f32 * dmg) / (t + 8.0f32)
+        let eff_armor = xb_math.clamp_f32(std.f32.max(a / 5.0f32, reduced), 0.0f32, 20.0f32)
+        let frac = xb_math.clamp_f32(eff_armor / 25.0f32 + armor.armor_effectiveness_bonus, 0.0f32, 1.0f32)
+        dmg = dmg * (1.0f32 - frac)
+    }
+
+    if !kind.bypasses_magic() && armor.resistance_level > 0u8 {
+        let res_mult = std.f32.max(0.0f32, 1.0f32 - 0.2f32 * armor.resistance_level.to_f32())
+        dmg = dmg * res_mult
+    }
+
+    if !kind.bypasses_magic() && armor.protection_epf > 0u8 {
+        let epf = std.num.min(20u8, armor.protection_epf).to_f32()
+        dmg = dmg * (1.0f32 - epf / 25.0f32)
+    }
+
+    if !std.f32.is_finite(dmg) || dmg <= 0.0f32 { 0.0f32 } else { dmg }
+}
+
+/// Parsed `minecraft:blocks_attacks` values for one damage kind (or the
+/// vanilla shield defaults when the item has no component).
+@derive(Copy, Show)
+pub struct BlocksAttacks {
+    pub active: bool,
+    pub block_delay_ticks: i32,
+    /// Half-angle in degrees; the default 90 gives the vanilla 180-degree arc.
+    pub horizontal_blocking_angle: f32,
+    pub damage_reduction_base: f32,
+    pub damage_reduction_factor: f32,
+    pub item_damage_threshold: f32,
+    pub item_damage_base: f32,
+    pub item_damage_factor: f32,
+}
+
+pub fn BlocksAttacks.default() -> BlocksAttacks {
+    BlocksAttacks {
+        active: true,
+        block_delay_ticks: SHIELD_BLOCK_DELAY_TICKS,
+        horizontal_blocking_angle: 90.0f32,
+        damage_reduction_base: 0.0f32,
+        damage_reduction_factor: 1.0f32,
+        item_damage_threshold: 3.0f32,
+        item_damage_base: 1.0f32,
+        item_damage_factor: 1.0f32,
+    }
+}
+
+pub fn BlocksAttacks.none() -> BlocksAttacks {
+    BlocksAttacks {
+        active: false,
+        block_delay_ticks: SHIELD_BLOCK_DELAY_TICKS,
+        horizontal_blocking_angle: 90.0f32,
+        damage_reduction_base: 0.0f32,
+        damage_reduction_factor: 0.0f32,
+        item_damage_threshold: 3.0f32,
+        item_damage_base: 0.0f32,
+        item_damage_factor: 0.0f32,
+    }
+}
+
+/// `BlocksAttacks.DamageReduction.getDamageBlocked`: clamped `base + factor*damage`.
+pub fn BlocksAttacks.damage_blocked(b: BlocksAttacks, raw_damage: f32) -> f32 {
+    if !std.f32.is_finite(raw_damage) || raw_damage <= 0.0f32 || !b.active {
+        return 0.0f32
+    }
+    let raw = b.damage_reduction_base + b.damage_reduction_factor * raw_damage
+    if !std.f32.is_finite(raw) || raw <= 0.0f32 {
+        return 0.0f32
+    }
+    std.f32.min(raw, raw_damage)
+}
+
+/// `BlocksAttacks.ItemDamageFunction.apply`: below threshold 0, else floor(base + factor*damage).
+pub fn BlocksAttacks.item_damage_cost(b: BlocksAttacks, raw_damage: f32) -> u16 {
+    if !std.f32.is_finite(raw_damage) || raw_damage < b.item_damage_threshold {
+        return 0u16
+    }
+    let v = b.item_damage_base + b.item_damage_factor * raw_damage
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        return 0u16
+    }
+    let floored = xb_math.floor_f32(v)
+    xb_math.clamp_i32(floored, 0, 65534).to_u16()
+}
+
+/// Component-aware frontal arc check using `horizontal_blocking_angle`.
+pub fn is_shield_blocking_with(
+    b: BlocksAttacks,
+    shield_blocking: bool,
+    shield_cooldown_ticks: u16,
+    kind: DamageKind,
+    target_yaw: f32,
+    target_x: f64,
+    target_z: f64,
+    attacker_x: f64,
+    attacker_z: f64,
+) -> bool {
+    if !b.active || !shield_blocking || shield_cooldown_ticks > 0u16 || !kind.is_shield_blockable() {
+        return false
+    }
+    let rad = target_yaw * xb_math.DEG_TO_RAD
+    let fwd_x = -xb_math.sin_f32(rad).to_f64()
+    let fwd_z = xb_math.cos_f32(rad).to_f64()
+    let to_attacker_x = attacker_x - target_x
+    let to_attacker_z = attacker_z - target_z
+    let dist_sq = to_attacker_x * to_attacker_x + to_attacker_z * to_attacker_z
+    if dist_sq <= 1.0e-12 {
+        return true
+    }
+    let dot = fwd_x * to_attacker_x + fwd_z * to_attacker_z
+    let inv = 1.0 / dist_sq.sqrt()
+    let cos_val = xb_math.cos_f32(b.horizontal_blocking_angle * xb_math.DEG_TO_RAD).to_f64()
+    std.f64.is_finite(dot) && dot * inv > cos_val
+}
+
+/// Delay + component-aware frontal arc check.
+pub fn is_shield_blocked_with(
+    b: BlocksAttacks,
+    elapsed_use_ticks: i32,
+    shield_blocking: bool,
+    shield_cooldown_ticks: u16,
+    kind: DamageKind,
+    target_yaw: f32,
+    target_x: f64,
+    target_z: f64,
+    attacker_x: f64,
+    attacker_z: f64,
+) -> bool {
+    if elapsed_use_ticks < b.block_delay_ticks {
+        return false
+    }
+    is_shield_blocking_with(
+        b,
+        shield_blocking,
+        shield_cooldown_ticks,
+        kind,
+        target_yaw,
+        target_x,
+        target_z,
+        attacker_x,
+        attacker_z,
+    )
+}
+
+/// Exact vanilla 180-degree frontal arc shield check:
+/// blocking & off cooldown & blockable damage & `dot(target_forward_xz, to_attacker_xz) > 0.0`.
+pub fn is_shield_blocking(
+    shield_blocking: bool,
+    shield_cooldown_ticks: u16,
+    kind: DamageKind,
+    target_yaw: f32,
+    target_x: f64,
+    target_z: f64,
+    attacker_x: f64,
+    attacker_z: f64,
+) -> bool {
+    is_shield_blocking_with(
+        BlocksAttacks.default(),
+        shield_blocking,
+        shield_cooldown_ticks,
+        kind,
+        target_yaw,
+        target_x,
+        target_z,
+        attacker_x,
+        attacker_z,
+    )
+}
+
+/// Vanilla shield `item_damage` (`threshold=3, base=1, factor=1`):
+/// `0` below 3.0 raw damage, otherwise `1 + floor(raw)`.
+priv fn shield_durability_cost(raw_damage: f32) -> u16 {
+    BlocksAttacks.default().item_damage_cost(raw_damage)
+}
+
+/// Vanilla `BlocksAttacks.blockDelayTicks` check (`shield.block_delay_seconds = 0.25` →
+/// 5 ticks) combined with the 180-degree frontal arc shield check.
+pub fn is_shield_blocked_with_delay(
+    elapsed_use_ticks: i32,
+    shield_blocking: bool,
+    shield_cooldown_ticks: u16,
+    kind: DamageKind,
+    target_yaw: f32,
+    target_x: f64,
+    target_z: f64,
+    attacker_x: f64,
+    attacker_z: f64,
+) -> bool {
+    is_shield_blocked_with(
+        BlocksAttacks.default(),
+        elapsed_use_ticks,
+        shield_blocking,
+        shield_cooldown_ticks,
+        kind,
+        target_yaw,
+        target_x,
+        target_z,
+        attacker_x,
+        attacker_z,
+    )
+}
+
+/// Unit horizontal knockback direction for a partially blocked shield hit,
+/// pointing AWAY from the attacker (vanilla `blockedByItem` push).
+pub fn shield_kb_vector(
+    attacker_x: f64,
+    attacker_z: f64,
+    victim_x: f64,
+    victim_z: f64,
+) -> (f64, f64) {
+    let dx = victim_x - attacker_x
+    let dz = victim_z - attacker_z
+    let dist_sq = dx * dx + dz * dz
+    if !std.f64.is_finite(dist_sq) || dist_sq <= 1.0e-12 {
+        return (0.0, 0.0)
+    }
+    let inv = 1.0 / dist_sq.sqrt()
+    (dx * inv, dz * inv)
+}
+
+/// Shield interaction for an incoming hit (prevents invalid flag combinations).
+@derive(Copy, Eq, Show)
+pub enum ShieldContext {
+    None
+    FrontalBlock
+    FrontalBlockDisable
+}
+
+/// Resolves damage application including creative/spectator immunity, shield blocking
+/// and axe disable, invulnerability tick rejection / higher-damage delta override,
+/// armor/resistance/EPF mitigation, absorption-first deduction, and Totem of Undying.
+pub fn apply_hurt_with_iframes(
+    state: HurtState,
+    raw_damage: f32,
+    kind: DamageKind,
+    armor: ArmorProfile,
+    shield: ShieldContext,
+) -> DamageResolution {
+    apply_hurt_with_iframes_blocks(state, raw_damage, kind, armor, BlocksAttacks.default(), shield)
+}
+
+/// Resolves damage with an explicit `blocks_attacks` component (delay/arc/item damage
+/// are checked by the caller; this applies the component's damage reduction and
+/// item damage cost).
+pub fn apply_hurt_with_iframes_blocks(
+    state: HurtState,
+    raw_damage: f32,
+    kind: DamageKind,
+    armor: ArmorProfile,
+    blocks: BlocksAttacks,
+    shield: ShieldContext,
+) -> DamageResolution {
+    if !std.f32.is_finite(raw_damage) || raw_damage <= 0.0f32 {
+        return ignored_resolution(state)
+    }
+    if state.health <= 0.0f32 {
+        return ignored_resolution(state)
+    }
+    // Vanilla creative/spectator abilities are invulnerable to everything except
+    // sources in `#minecraft:bypasses_invulnerability` (void / generic_kill).
+    if state.is_creative_or_spectator && kind != DamageKind.Void {
+        return ignored_resolution(state)
+    }
+
+    // Shield block check (frontal arc/delay determined by the caller through
+    // `is_shield_blocked_with` on the same `blocks` value).
+    let shield_cost: u16 = 0u16
+    let partial_blocked: f32 = 0.0f32
+    if state.shield_blocking
+        && state.shield_cooldown_ticks == 0u16
+        && shield != ShieldContext.None
+        && kind.is_shield_blockable()
+        && blocks.active
+    {
+        let blocked = blocks.damage_blocked(raw_damage)
+        if blocked > 0.0f32 {
+            shield_cost = blocks.item_damage_cost(raw_damage)
+            if blocked >= raw_damage {
+                return DamageResolution {
+                    applied: false,
+                    blocked_by_shield: true,
+                    shield_disabled: shield == ShieldContext.FrontalBlockDisable,
+                    shield_durability_cost: shield_cost,
+                    totem_triggered: false,
+                    died: false,
+                    final_damage: 0.0f32,
+                    knockback_allowed: false,
+                    new_health: state.health,
+                    new_absorption: state.absorption,
+                    new_invuln_ticks: state.invuln_ticks,
+                    new_last_hurt_raw: state.last_hurt_raw,
+                }
+            }
+            partial_blocked = blocked
+        }
+    }
+
+    // Invulnerability ticks (i-frames) and vanilla higher-damage delta override.
+    let effective_raw: f32 = raw_damage - partial_blocked
+    let new_invuln_ticks: u8 = INVULN_TICKS_ON_HURT
+    let new_last_hurt_raw: f32 = raw_damage
+    let knockback_allowed: bool = true
+
+    if state.invuln_ticks > INVULN_THRESHOLD_TICKS {
+        if raw_damage <= state.last_hurt_raw {
+            return ignored_resolution(state)
+        }
+        effective_raw = raw_damage - state.last_hurt_raw
+        new_invuln_ticks = state.invuln_ticks
+        new_last_hurt_raw = raw_damage
+        knockback_allowed = false
+    }
+
+    let final_damage = mitigate_damage(effective_raw, kind, armor)
+
+    // Consume absorption hearts before regular health.
+    let remaining = final_damage
+    let new_absorption = if state.absorption > 0.0f32 && std.f32.is_finite(state.absorption) {
+        state.absorption
+    } else {
+        0.0f32
+    }
+    if new_absorption > 0.0f32 {
+        let absorbed = std.f32.min(new_absorption, remaining)
+        new_absorption = new_absorption - absorbed
+        remaining = remaining - absorbed
+    }
+
+    let new_health = std.f32.max(0.0f32, state.health - remaining)
+    let totem_triggered = false
+    let died = new_health <= 0.0f32
+
+    if died && state.has_totem && kind != DamageKind.Void {
+        totem_triggered = true
+        died = false
+        new_health = TOTEM_HEALTH
+        new_absorption = TOTEM_ABSORPTION
+    }
+
+    DamageResolution {
+        applied: true,
+        blocked_by_shield: false,
+        shield_disabled: false,
+        shield_durability_cost: shield_cost,
+        totem_triggered,
+        died,
+        final_damage,
+        knockback_allowed,
+        new_health,
+        new_absorption,
+        new_invuln_ticks,
+        new_last_hurt_raw,
+    }
+}

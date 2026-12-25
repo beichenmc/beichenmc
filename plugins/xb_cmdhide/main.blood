@@ -1,0 +1,278 @@
+/// XBeichen pure-Blood MIT command-hiding, tab-completion filter, and OP-protection plugin (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// All strings persisted into `HotPluginContext` or emitted as `PluginAction`s are copied onto
+/// the host heap via `xb_api.own_str(...)` so live `/xreload` swaps never retain `.rodata` pointers.
+namespace xb_cmdhide
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes the ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn reply_cancel(mut ctx: xb_api.HotPluginContext, text: str) -> i32 {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    ctx.reply_text = xb_api.own_str(text)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_cmdhide_admin(mut ctx: xb_api.HotPluginContext, args: [str]) -> i32 {
+    if args.is_empty() {
+        return reply_cancel(mut ctx, format_status(ctx))
+    }
+    let sub = ascii_lower(args[0])
+    if sub == "status" {
+        return reply_cancel(mut ctx, format_status(ctx))
+    }
+    if sub == "reload" {
+        ensure_defaults(mut ctx)
+        let msg = format_status(ctx)
+        return reply_cancel(mut ctx, "[cmdhide] reloaded $msg")
+    }
+    if sub == "allow" {
+        if args.len() < 3u64 {
+            return reply_cancel(mut ctx, "Usage: /cmdhide allow <group> <command>")
+        }
+        let g = ascii_lower(args[1])
+        let cmd = allow_group_command(mut ctx, g, args[2])
+        return reply_cancel(mut ctx, "[cmdhide] allowed '$cmd' for group '$g'")
+    }
+    if sub == "deny" {
+        if args.len() < 3u64 {
+            return reply_cancel(mut ctx, "Usage: /cmdhide deny <group> <command>")
+        }
+        let g = ascii_lower(args[1])
+        let cmd = deny_group_command(mut ctx, g, args[2])
+        return reply_cancel(mut ctx, "[cmdhide] denied '$cmd' for group '$g'")
+    }
+    if sub == "group" {
+        if args.len() == 1u64 {
+            return reply_cancel(mut ctx, format_all_groups(ctx))
+        }
+        let action = ascii_lower(args[1])
+        if action == "list" {
+            return reply_cancel(mut ctx, format_all_groups(ctx))
+        }
+        if action == "info" {
+            if args.len() < 3u64 {
+                return reply_cancel(mut ctx, "Usage: /cmdhide group info <group>")
+            }
+            return reply_cancel(mut ctx, format_group_info(ctx, args[2]))
+        }
+        if action == "add" {
+            if args.len() < 3u64 {
+                return reply_cancel(mut ctx, "Usage: /cmdhide group add <group> [inherit...]")
+            }
+            let g = create_group(mut ctx, args[2])
+            if args.len() > 3u64 {
+                let parents: Vec<str> = []
+                for i in 3u64..args.len() {
+                    parents.push(xb_api.own_str(args[i]))
+                }
+                let _ = set_group_inherits(mut ctx, g, parents.view_of())
+            }
+            return reply_cancel(mut ctx, format_group_info(ctx, g))
+        }
+        if action == "inherit" {
+            if args.len() < 4u64 {
+                return reply_cancel(mut ctx, "Usage: /cmdhide group inherit <group> <parent...|none>")
+            }
+            let parents: Vec<str> = []
+            if ascii_lower(args[3]) != "none" {
+                for i in 3u64..args.len() {
+                    parents.push(xb_api.own_str(args[i]))
+                }
+            }
+            let g = set_group_inherits(mut ctx, args[2], parents.view_of())
+            return reply_cancel(mut ctx, format_group_info(ctx, g))
+        }
+        if action == "set" {
+            if args.len() < 4u64 {
+                return reply_cancel(mut ctx, "Usage: /cmdhide group set <player> <group>")
+            }
+            let g = set_player_group(mut ctx, args[2], args[3])
+            return reply_cancel(mut ctx, "[cmdhide] player '${args[2]}' -> group '$g'")
+        }
+        // Single extra token queries a group if it exists, else shows a player's effective group.
+        let candidate = ascii_lower(args[1])
+        if ctx.lists.contains(key_for_group_allow_pub(candidate)) {
+            return reply_cancel(mut ctx, format_group_info(ctx, candidate))
+        }
+        let effective = resolve_player_group(ctx, args[1])
+        return reply_cancel(mut ctx, "[cmdhide] player '${args[1]}' group='$effective'")
+    }
+    if sub == "opprotect" {
+        if args.len() == 1u64 || ascii_lower(args[1]) == "status" {
+            let prot = if is_op_protection_enabled(ctx) { "on" } else { "off" }
+            let kick = if is_op_kick_enabled(ctx) { "on" } else { "off" }
+            let ops_str = match ctx.lists.get_view(KEY_ALLOWED_OPS) {
+                .Some(ops) => {
+                    if ops.is_empty() {
+                        xb_api.own_str("(none)")
+                    } else {
+                        let copied: Vec<str> = []
+                        for i in 0..ops.len() {
+                            copied.push(xb_api.own_str(ops[i]))
+                        }
+                        std.text.join(copied, ",")
+                    }
+                },
+                .None => xb_api.own_str("(none)"),
+            }
+            return reply_cancel(mut ctx, "[cmdhide] op_protect=$prot op_kick=$kick allowed_ops=[$ops_str]")
+        }
+        let op_sub = ascii_lower(args[1])
+        if op_sub == "on" || op_sub == "true" {
+            set_op_protection(mut ctx, true)
+            return reply_cancel(mut ctx, "[cmdhide] op_protect=on")
+        }
+        if op_sub == "off" || op_sub == "false" {
+            set_op_protection(mut ctx, false)
+            return reply_cancel(mut ctx, "[cmdhide] op_protect=off")
+        }
+        if op_sub == "kick" {
+            if args.len() < 3u64 {
+                return reply_cancel(mut ctx, "Usage: /cmdhide opprotect kick <on|off>")
+            }
+            let mode = ascii_lower(args[2])
+            if mode == "on" || mode == "true" {
+                set_op_kick(mut ctx, true)
+                return reply_cancel(mut ctx, "[cmdhide] op_kick=on")
+            }
+            if mode == "off" || mode == "false" {
+                set_op_kick(mut ctx, false)
+                return reply_cancel(mut ctx, "[cmdhide] op_kick=off")
+            }
+            return reply_cancel(mut ctx, "Usage: /cmdhide opprotect kick <on|off>")
+        }
+        if op_sub == "allow" {
+            if args.len() < 3u64 {
+                return reply_cancel(mut ctx, "Usage: /cmdhide opprotect allow <player>")
+            }
+            let added = add_allowed_operator(mut ctx, args[2])
+            if added {
+                return reply_cancel(mut ctx, "[cmdhide] allowed operator '${args[2]}'")
+            }
+            return reply_cancel(mut ctx, "[cmdhide] operator '${args[2]}' already allowed or invalid")
+        }
+        if op_sub == "remove" {
+            if args.len() < 3u64 {
+                return reply_cancel(mut ctx, "Usage: /cmdhide opprotect remove <player>")
+            }
+            let removed = remove_allowed_operator(mut ctx, args[2])
+            if removed {
+                return reply_cancel(mut ctx, "[cmdhide] removed operator '${args[2]}'")
+            }
+            return reply_cancel(mut ctx, "[cmdhide] operator '${args[2]}' not in allowlist")
+        }
+        return reply_cancel(mut ctx, "Usage: /cmdhide opprotect <on|off|status|kick|allow|remove>")
+    }
+    if sub == "plmessage" {
+        if args.len() < 2u64 {
+            return reply_cancel(mut ctx, "[cmdhide] pl_msg=\"${get_pl_message(ctx)}\"")
+        }
+        let parts: Vec<str> = []
+        for i in 1u64..args.len() {
+            parts.push(xb_api.own_str(args[i]))
+        }
+        let msg = std.text.join(parts, " ")
+        set_pl_message(mut ctx, msg)
+        return reply_cancel(mut ctx, "[cmdhide] pl_msg=\"$msg\"")
+    }
+    reply_cancel(mut ctx, "Usage: /cmdhide <status|group|allow|deny|opprotect|plmessage|reload>")
+}
+
+priv fn key_for_group_allow_pub(group_name: str) -> str {
+    xb_api.own_str("${PREFIX_GROUP_ALLOW}${ascii_lower(group_name)}")
+}
+
+/// Pure, deterministic event handler shared by `@export("xb_plugin_on_event")` and unit/fuzz tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1
+
+    if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ensure_defaults(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+        ensure_defaults(mut ctx)
+        let _ = check_op_protection(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_TAB_COMPLETE {
+        ensure_defaults(mut ctx)
+        let _ = filter_suggestions(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        ensure_defaults(mut ctx)
+        // Enforce OP protection before evaluating any command.
+        if check_op_protection(mut ctx) {
+            return reply_cancel(mut ctx, get_unknown_message(ctx))
+        }
+        let cmd_root = extract_cmd_root(ctx.text_arg)
+        if cmd_root.is_empty() {
+            return xb_api.HOT_RET_ALLOW
+        }
+        // Intercept /pl, /plugins, /bukkit:pl, /bukkit:plugins for non-bypass actors.
+        if is_plugins_command(cmd_root) && !actor_bypasses(ctx) {
+            let pl_msg = get_pl_message(ctx)
+            return reply_cancel(mut ctx, pl_msg)
+        }
+        // Admin management command (/cmdhide or /plhide) requires op_level >= 2.
+        if cmd_root == "cmdhide" || cmd_root == "plhide" {
+            if ctx.actor_op_level < 2u8 {
+                return reply_cancel(mut ctx, get_unknown_message(ctx))
+            }
+            let trimmed = ctx.text_arg.trim()
+            let body = if trimmed.starts_with("/") {
+                trimmed[1..trimmed.len()].trim()
+            } else {
+                trimmed
+            }
+            let words = split_words(body)
+            let args: Vec<str> = []
+            for i in 1u64..words.len() {
+                args.push(xb_api.own_str(words[i]))
+            }
+            return handle_cmdhide_admin(mut ctx, args.view_of())
+        }
+        // Ops (without explicit non-wildcard restriction) and wildcard groups bypass command blocking.
+        if actor_bypasses(ctx) {
+            return xb_api.HOT_RET_ALLOW
+        }
+        let group = resolve_player_group(ctx, ctx.actor_name)
+        if !is_command_allowed(ctx, group, cmd_root) {
+            return reply_cancel(mut ctx, get_unknown_message(ctx))
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

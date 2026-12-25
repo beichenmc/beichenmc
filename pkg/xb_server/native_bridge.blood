@@ -1,0 +1,1124 @@
+/// MIT native C-ABI addon integration helpers inside `xb_server`.
+///
+/// Zero-overhead invariant: when `srv.native_host_box == 0u64` or the event's bit
+/// is clear in `srv.native_events_mask`, every hook returns immediately with a
+/// single integer test and zero allocations.
+namespace xb_server
+
+// ---------------------------------------------------------------------------
+// World resolution & block state helpers
+// ---------------------------------------------------------------------------
+
+priv fn native_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn native_world_kind(world: str) -> u8 {
+    let lower = native_ascii_lower(world.trim())
+    if lower == "world_nether" || lower == "the_nether" || lower == "nether" || lower == "minecraft:the_nether" {
+        1u8
+    } else if lower == "world_the_end" || lower == "the_end" || lower == "end" || lower == "minecraft:the_end" {
+        2u8
+    } else {
+        0u8
+    }
+}
+
+pub fn native_world_name_for_dim(dim: xb_survival.SurvivalDim) -> str {
+    match dim {
+        .Overworld => "world",
+        .Nether => "world_nether",
+        .TheEnd => "world_the_end",
+    }
+}
+
+pub fn native_find_conn_by_eid(srv: ServerState, eid: i32) -> Option<u64> {
+    if srv.entity_to_conn.lookup(eid) is .Some(cid) {
+        if srv.play_conns.contains(cid) {
+            return .Some(cid)
+        }
+    }
+    .None
+}
+
+pub fn native_find_conn_by_uuid(srv: ServerState, uuid_str: str) -> Option<u64> {
+    let want = native_ascii_lower(uuid_str.trim())
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if native_ascii_lower(s.uuid.to_dashed_str()) == want {
+                return .Some(cid)
+            }
+        }
+    }
+    .None
+}
+
+pub fn native_find_conn_by_name(srv: ServerState, name: str) -> Option<u64> {
+    let want = native_ascii_lower(name.trim())
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if native_ascii_lower(s.name) == want {
+                return .Some(cid)
+            }
+        }
+    }
+    .None
+}
+
+pub fn native_send_raw_packet_to_eid(
+    mut srv: ServerState,
+    eid: i32,
+    packet_id: i32,
+    body: [u8],
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(cid) = native_find_conn_by_eid(srv, eid) else { return false }
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    buf.clear()
+    xb_compat.encode_varint(packet_id.cast_unsigned(), mut buf)
+    if !body.is_empty() {
+        buf.push_bytes(body)
+    }
+    let ok = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, buf.view_of())
+    srv.tx_buf = move buf
+    ok
+}
+
+pub fn native_broadcast_raw_packet(
+    mut srv: ServerState,
+    world: str,
+    packet_id: i32,
+    body: [u8],
+) -> bool needs { xb_net.NetTransport } {
+    let filter_world = !world.is_empty()
+    let want_kind = if filter_world { native_world_kind(world) } else { 0u8 }
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    buf.clear()
+    xb_compat.encode_varint(packet_id.cast_unsigned(), mut buf)
+    if !body.is_empty() {
+        buf.push_bytes(body)
+    }
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        let matches = if !filter_world {
+            true
+        } else {
+            let pdim = stage10_player_dim(srv.stage10, cid)
+            let pkind: u8 = match pdim {
+                .Overworld => 0u8,
+                .Nether => 1u8,
+                .TheEnd => 2u8,
+            }
+            pkind == want_kind
+        }
+        if matches {
+            let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, buf.view_of())
+        }
+    }
+    srv.tx_buf = move buf
+    true
+}
+
+pub fn native_get_block_state_if_loaded(
+    srv: ServerState,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<u32> {
+    let pos = xb_math.BlockPos { x, y, z }
+    let cp = pos.chunk_pos()
+    let wk = native_world_kind(world)
+    if wk == 1u8 {
+        if !srv.stage10.nether_world.contains_chunk(cp) { return .None }
+        .Some(srv.stage10.nether_world.get_block(pos))
+    } else if wk == 2u8 {
+        if !srv.stage10.end_world.contains_chunk(cp) { return .None }
+        .Some(srv.stage10.end_world.get_block(pos))
+    } else {
+        if !srv.world.contains_chunk(cp) { return .None }
+        .Some(srv.world.get_block(pos))
+    }
+}
+
+pub fn native_set_block_state(
+    mut srv: ServerState,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+    flags: u8,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
+    let pos = xb_math.BlockPos { x, y, z }
+    let cp = pos.chunk_pos()
+    let wk = native_world_kind(world)
+    if wk == 1u8 {
+        if !srv.stage10.nether_world.contains_chunk(cp) { return false }
+        srv.stage10.nether_world.set_block_checked(pos, state_id)
+    } else if wk == 2u8 {
+        if !srv.stage10.end_world.contains_chunk(cp) { return false }
+        srv.stage10.end_world.set_block_checked(pos, state_id)
+    } else {
+        ensure_chunk_loaded(mut srv, cp)
+        let old = srv.world.get_block(pos)
+        let changed = set_block_and_propagate(mut srv, pos, state_id)
+        if changed && (flags & 1u8) != 0u8 {
+            stage6_on_block_mutated(mut srv, pos, old, state_id)
+        }
+        changed || old == state_id
+    }
+}
+
+pub fn native_is_chunk_loaded(srv: ServerState, world: str, cx: i32, cz: i32) -> bool {
+    let cp = xb_math.ChunkPos { x: cx, z: cz }
+    let wk = native_world_kind(world)
+    if wk == 1u8 {
+        srv.stage10.nether_world.contains_chunk(cp)
+    } else if wk == 2u8 {
+        srv.stage10.end_world.contains_chunk(cp)
+    } else {
+        srv.world.contains_chunk(cp)
+    }
+}
+
+pub fn native_request_chunk(mut srv: ServerState, world: str, cx: i32, cz: i32) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
+    let cp = xb_math.ChunkPos { x: cx, z: cz }
+    let wk = native_world_kind(world)
+    if wk == 0u8 {
+        ensure_chunk_loaded(mut srv, cp)
+        true
+    } else {
+        native_is_chunk_loaded(srv, world, cx, cz)
+    }
+}
+
+pub fn native_highest_block_y(srv: ServerState, world: str, x: i32, z: i32) -> i32 {
+    let cp = xb_math.BlockPos { x, y: 0, z }.chunk_pos()
+    let wk = native_world_kind(world)
+    let loaded = if wk == 1u8 {
+        srv.stage10.nether_world.contains_chunk(cp)
+    } else if wk == 2u8 {
+        srv.stage10.end_world.contains_chunk(cp)
+    } else {
+        srv.world.contains_chunk(cp)
+    }
+    if !loaded {
+        return -64
+    }
+    loop (y: i32 = 319) {
+        if y < -64 {
+            return -64
+        }
+        let pos = xb_math.BlockPos { x, y, z }
+        let st = if wk == 1u8 {
+            srv.stage10.nether_world.get_block(pos)
+        } else if wk == 2u8 {
+            srv.stage10.end_world.get_block(pos)
+        } else {
+            srv.world.get_block(pos)
+        }
+        if st != 0u32 {
+            return y
+        }
+        continue(y - 1)
+    }
+}
+
+pub fn native_format_block_state(srv: ServerState, state_id: u32) -> str {
+    if srv.block_registry is .Some(reg) {
+        if reg.format_state(state_id) is .Some(fmt) {
+            return fmt
+        }
+    }
+    s6_block_name_for_state(srv, state_id)
+}
+
+pub fn native_parse_block_state(srv: ServerState, state_str: str) -> Option<u32> {
+    let trimmed = state_str.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let lb_opt: Option<u64> = try {
+        .Some(trimmed.find("[")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if lb_opt is .Some(lb) {
+        let base_raw = trimmed[0..lb].trim()
+        let base = if base_raw.contains(":") { base_raw } else { "minecraft:$base_raw" }
+        let props: Map<str, str> = Map.new()
+        let end = if trimmed.ends_with("]") { trimmed.len() - 1u64 } else { trimmed.len() }
+        if lb + 1u64 < end {
+            let inner = trimmed[lb + 1u64..end].clone()
+            let pairs = inner.split(",")
+            for i in 0..pairs.len() {
+                let kv = pairs[i].trim()
+                let eq_opt: Option<u64> = try {
+                    .Some(kv.find("=")?)
+                } catch {
+                    NotFound { .. } => .None,
+                }
+                if eq_opt is .Some(eq) {
+                    let k = kv[0..eq].trim()
+                    let v = kv[eq + 1u64..kv.len()].trim()
+                    if !k.is_empty() {
+                        props.insert(k, v)
+                    }
+                }
+            }
+        }
+        if srv.block_registry is .Some(reg) {
+            if reg.state_from_name_and_props(base, props) is .Some(id) {
+                return .Some(id)
+            }
+        }
+        if s6_resolve_block_state(srv, base) is .Some((_, id)) {
+            return .Some(id)
+        }
+        return .None
+    }
+    if resolve_block_state_arg(srv, trimmed) is .Some(id) {
+        return .Some(id)
+    }
+    if s6_resolve_block_state(srv, trimmed) is .Some((_, id)) {
+        return .Some(id)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Player / messaging / gameplay helpers
+// ---------------------------------------------------------------------------
+
+pub fn native_send_chat(
+    mut srv: ServerState,
+    target_eid: Option<i32>,
+    text: str,
+    overlay: bool,
+) -> bool needs { xb_net.NetTransport } {
+    match target_eid {
+        .Some(eid) => {
+            let .Some(cid) = native_find_conn_by_eid(srv, eid) else { return false }
+            send_system_chat(mut srv, xb_net.ConnId { raw: cid }, text, .None, overlay)
+        },
+        .None => {
+            broadcast_system_chat(mut srv, text, .None, overlay)
+            srv.log_line(text)
+            true
+        },
+    }
+}
+
+pub fn native_send_title(
+    mut srv: ServerState,
+    eid: i32,
+    title: Option<str>,
+    subtitle: Option<str>,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(cid) = native_find_conn_by_eid(srv, eid) else { return false }
+    if title is .Some(t) {
+        if !t.is_empty() {
+            send_text_packet_to_target(mut srv, cid, PLAY_CB_SET_TITLE_TEXT_ID, t)
+        }
+    }
+    if subtitle is .Some(st) {
+        if !st.is_empty() {
+            send_text_packet_to_target(mut srv, cid, PLAY_CB_SET_SUBTITLE_TEXT_ID, st)
+        }
+    }
+    true
+}
+
+pub fn native_send_plugin_message(
+    mut srv: ServerState,
+    eid: i32,
+    channel: str,
+    data: [u8],
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(cid) = native_find_conn_by_eid(srv, eid) else { return false }
+    send_custom_payload_to_target(mut srv, cid, channel, data)
+    true
+}
+
+pub fn native_teleport_player(
+    mut srv: ServerState,
+    eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(cid) = native_find_conn_by_eid(srv, eid) else { return false }
+    teleport_player_raw(mut srv, cid, x, y, z, yaw, pitch)
+    true
+}
+
+pub fn native_set_gamemode(
+    mut srv: ServerState,
+    eid: i32,
+    mode: i32,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(cid) = native_find_conn_by_eid(srv, eid) else { return false }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    let gm = xb_player.GameMode.from_wire_u8(mode.to_u8()) ?? xb_player.GameMode.Survival
+    s.vitals.gamemode = gm
+    let conn_id = s.conn_id
+    srv.sessions.insert(cid, move s)
+    let _ = send_player_abilities_for_mode(mut srv, conn_id, gm)
+    srv.writer.clear()
+    xb_proto.GameEvent { event: 3u8, param: gm.to_wire_u8().to_f32() }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_GAME_EVENT)
+    true
+}
+
+pub fn native_set_health(
+    mut srv: ServerState,
+    eid: i32,
+    health: f32,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(cid) = native_find_conn_by_eid(srv, eid) else { return false }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    let clamped = if health < 0.0f32 {
+        0.0f32
+    } else if health > s.vitals.max_health {
+        s.vitals.max_health
+    } else {
+        health
+    }
+    s.vitals.health = clamped
+    let conn_id = s.conn_id
+    let vitals_copy = xb_player.PlayerVitals {
+        health: s.vitals.health,
+        max_health: s.vitals.max_health,
+        absorption: s.vitals.absorption,
+        fire_ticks: s.vitals.fire_ticks,
+        air_supply: s.vitals.air_supply,
+        drown_timer: s.vitals.drown_timer,
+        gamemode: s.vitals.gamemode,
+        food: s.vitals.food,
+        effects: xb_player.EffectSet.new(),
+        dead: s.vitals.dead,
+        fall_distance: s.vitals.fall_distance,
+    }
+    srv.sessions.insert(cid, move s)
+    let _ = send_set_health(mut srv, conn_id, vitals_copy)
+    true
+}
+
+pub fn native_set_food(
+    mut srv: ServerState,
+    eid: i32,
+    food: i32,
+    saturation: f32,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(cid) = native_find_conn_by_eid(srv, eid) else { return false }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    s.vitals.food.food = if food < 0 { 0 } else if food > 20 { 20 } else { food }
+    s.vitals.food.saturation = if saturation < 0.0f32 { 0.0f32 } else { saturation }
+    let conn_id = s.conn_id
+    let vitals_copy = xb_player.PlayerVitals {
+        health: s.vitals.health,
+        max_health: s.vitals.max_health,
+        absorption: s.vitals.absorption,
+        fire_ticks: s.vitals.fire_ticks,
+        air_supply: s.vitals.air_supply,
+        drown_timer: s.vitals.drown_timer,
+        gamemode: s.vitals.gamemode,
+        food: s.vitals.food,
+        effects: xb_player.EffectSet.new(),
+        dead: s.vitals.dead,
+        fall_distance: s.vitals.fall_distance,
+    }
+    srv.sessions.insert(cid, move s)
+    let _ = send_set_health(mut srv, conn_id, vitals_copy)
+    true
+}
+
+pub fn native_set_xp(
+    mut srv: ServerState,
+    eid: i32,
+    level: i32,
+    progress: Option<f32>,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(cid) = native_find_conn_by_eid(srv, eid) else { return false }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    s.xp_level = if level < 0 { 0 } else { level }
+    if progress is .Some(p) {
+        s.xp_progress = if p < 0.0f32 { 0.0f32 } else if p > 1.0f32 { 1.0f32 } else { p }
+    }
+    let conn_id = s.conn_id
+    let bar = s.xp_progress
+    let lvl = s.xp_level
+    let tot = s.xp_total
+    srv.sessions.insert(cid, move s)
+    let _ = send_set_experience(mut srv, conn_id, bar, lvl, tot)
+    true
+}
+
+pub fn native_kick_player(
+    mut srv: ServerState,
+    eid: i32,
+    reason: str,
+) -> bool needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(cid) = native_find_conn_by_eid(srv, eid) else { return false }
+    xb_net.NetTransport.disconnect(xb_net.ConnId { raw: cid }, reason)
+    remove_session(mut srv, cid)
+    true
+}
+
+pub fn native_set_held_slot(
+    mut srv: ServerState,
+    eid: i32,
+    slot: i32,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(cid) = native_find_conn_by_eid(srv, eid) else { return false }
+    let clamped = if slot < 0 { 0 } else if slot > 8 { 8 } else { slot }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    s.inventory.selected = clamped.to_u8()
+    let conn_id = s.conn_id
+    srv.sessions.insert(cid, move s)
+    send_set_held_slot(mut srv, conn_id, clamped.to_i8())
+}
+
+pub fn native_sync_inventory(
+    mut srv: ServerState,
+    eid: i32,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(cid) = native_find_conn_by_eid(srv, eid) else { return false }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    let conn_id = s.conn_id
+    let ok = send_rich_container_content(mut srv, conn_id, s.inventory)
+    srv.sessions.insert(cid, move s)
+    ok
+}
+
+pub fn native_play_sound(
+    mut srv: ServerState,
+    target_eid: Option<i32>,
+    sound: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    volume: f32,
+    pitch: f32,
+) -> bool needs { xb_net.NetTransport } {
+    match target_eid {
+        .Some(eid) => {
+            let .Some(cid) = native_find_conn_by_eid(srv, eid) else { return false }
+            send_sound_to(mut srv, xb_net.ConnId { raw: cid }, sound, 0, x, y, z, volume, pitch)
+        },
+        .None => {
+            broadcast_sound(mut srv, sound, 0, x, y, z, volume, pitch, .None)
+            true
+        },
+    }
+}
+
+pub fn native_send_block_change(
+    mut srv: ServerState,
+    eid: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(cid) = native_find_conn_by_eid(srv, eid) else { return false }
+    srv.writer.clear()
+    xb_proto.BlockUpdate { pos: xb_math.BlockPos { x, y, z }, state_id }.encode(mut srv.writer)
+    send_packet_from_writer(mut srv, xb_net.ConnId { raw: cid }, xb_proto.PLAY_CB_BLOCK_UPDATE)
+}
+
+pub fn native_broadcast_level_event(
+    mut srv: ServerState,
+    event_id: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    data: i32,
+) needs { xb_net.NetTransport } {
+    broadcast_level_event(mut srv, event_id, xb_math.BlockPos { x, y, z }, data, false, .None)
+}
+
+pub fn native_run_command(
+    mut srv: ServerState,
+    sender_eid: Option<i32>,
+    line: str,
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let trimmed = line.trim()
+    let clean = if trimmed.starts_with("/") { trimmed[1..trimmed.len()].trim() } else { trimmed }
+    if clean.is_empty() {
+        return ""
+    }
+    let _ = sender_eid
+    let (reply, _stop) = handle_rcon_command(mut srv, clean)
+    reply
+}
+
+pub fn native_register_command(mut srv: ServerState, name: str, aliases: [str]) {
+    let low = native_ascii_lower(name.trim())
+    if !low.is_empty() {
+        let _ = srv.native_registered_commands.insert(low)
+    }
+    for i in 0..aliases.len() {
+        let al = native_ascii_lower(aliases[i].trim())
+        if !al.is_empty() {
+            let _ = srv.native_registered_commands.insert(al)
+        }
+    }
+}
+
+pub fn native_world_time(srv: ServerState) -> i64 {
+    srv.stage7.world_time.day_time
+}
+
+pub fn native_set_world_time(mut srv: ServerState, time: i64) needs { xb_net.NetTransport } {
+    srv.stage7.world_time.day_time = time
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let _ = send_set_time(
+            mut srv,
+            xb_net.ConnId { raw: conns[i] },
+            srv.stage7.world_time.world_age,
+            srv.stage7.world_time.day_time,
+            srv.stage7.gamerules.do_daylight_cycle,
+        )
+    }
+}
+
+pub fn native_item_stack_to_wire_bytes(srv: ServerState, st: xb_menu.ItemStack) -> Vec<u8> {
+    if xb_menu.is_empty(st) {
+        return []
+    }
+    let wire = to_wire_item_stack(srv, st)
+    let w = xb_proto.PacketWriter.new()
+    wire.encode(mut w)
+    let out: Vec<u8> = Vec.with_capacity(w.view_of().len())
+    out.push_bytes(w.view_of())
+    out
+}
+
+pub fn native_item_stack_from_wire_bytes(srv: ServerState, bytes: [u8]) -> xb_menu.ItemStack {
+    if bytes.is_empty() {
+        return xb_menu.ItemStack.empty()
+    }
+    let r = xb_proto.PacketReader.new(bytes)
+    let parsed: Option<(i32, i32)> = try {
+        let count = r.read_varint()?
+        if count <= 0 {
+            .None
+        } else {
+            let item_id = r.read_varint()?
+            .Some((count, item_id))
+        }
+    } catch {
+        xb_proto.ProtoError.UnexpectedEof
+        | xb_proto.ProtoError.VarIntTooLong
+        | xb_proto.ProtoError.StringTooLong
+        | xb_proto.ProtoError.InvalidUtf8
+        | xb_proto.ProtoError.InvalidPacketId(_)
+        | xb_proto.ProtoError.PacketTooLarge
+        | xb_proto.ProtoError.DecompressError
+        | xb_proto.ProtoError.InvalidForwarding
+        | xb_proto.ProtoError.Nbt(_)
+        | xb_proto.ProtoError.InvalidData(_) => .None,
+    }
+    let .Some((count, item_id)) = parsed else { return xb_menu.ItemStack.empty() }
+    if item_id <= 0 {
+        return xb_menu.ItemStack.empty()
+    }
+    let uid = item_id.cast_unsigned()
+    let iname = item_name_by_id(srv, uid)
+    let max_st = item_max_stack(srv, uid, iname)
+    let c_u8 = if count > 99 { 99u8 } else { count.to_u8() }
+    xb_menu.ItemStack.new(uid, c_u8, max_st)
+}
+
+pub fn native_build_player_dto(srv: ServerState, s: Session) -> xb_native_abi.PlayerDto {
+    let dim = stage10_player_dim(srv.stage10, s.conn_id.raw)
+    let world_name = native_world_name_for_dim(dim)
+    let props: Vec<xb_native_abi.ProfilePropertyDto> = Vec.with_capacity(s.properties.len())
+    for i in 0..s.properties.len() {
+        let p = s.properties[i]
+        props.push(xb_native_abi.ProfilePropertyDto {
+            name: p.name.clone(),
+            value: p.value.clone(),
+            signature: match p.signature {
+                .Some(sig) => .Some(sig.clone()),
+                .None => .None,
+            },
+        })
+    }
+    let gm_wire = s.vitals.gamemode.to_wire_u8().to_i32()
+    let allow_fly = s.vitals.gamemode.allows_flying()
+    let invuln = s.vitals.gamemode.is_invulnerable()
+    xb_native_abi.PlayerDto {
+        eid: s.entity_id,
+        uuid: s.uuid.to_dashed_str(),
+        name: s.name.clone(),
+        world: world_name,
+        x: s.x,
+        y: s.y,
+        z: s.z,
+        yaw: s.yaw,
+        pitch: s.pitch,
+        vx: s.vel_x,
+        vy: s.vel_y,
+        vz: s.vel_z,
+        on_ground: s.on_ground,
+        gamemode: gm_wire,
+        health: s.vitals.health,
+        max_health: s.vitals.max_health.to_f64(),
+        absorption: s.vitals.absorption,
+        food: s.vitals.food.food,
+        saturation: s.vitals.food.saturation,
+        xp_level: s.xp_level,
+        xp_progress: s.xp_progress,
+        fire_ticks: s.vitals.fire_ticks,
+        fall_distance: s.fall_distance,
+        sneaking: s.sneaking,
+        sprinting: s.sprinting,
+        allow_flight: allow_fly,
+        flying: false,
+        fly_speed: 0.05f32,
+        invulnerable: invuln,
+        dead: s.vitals.dead,
+        held_slot: s.inventory.selected.to_i32(),
+        op_level: s.op_level,
+        ping_ms: 0,
+        brand: .Some("vanilla"),
+        locale: .Some("en_us"),
+        protocol_version: s.protocol_version,
+        remote_ip: if s.peer.is_empty() { .None } else { .Some(s.peer.clone()) },
+        remote_port: 0u16,
+        hostname: if s.server_addr.is_empty() { .None } else { .Some(s.server_addr.clone()) },
+        properties: move props,
+    }
+}
+
+pub fn native_build_player_tick_dto(srv: ServerState, s: Session) -> xb_native_abi.PlayerTickDto {
+    let dim = stage10_player_dim(srv.stage10, s.conn_id.raw)
+    let world_name = native_world_name_for_dim(dim)
+    let gm_wire = s.vitals.gamemode.to_wire_u8().to_i32()
+    xb_native_abi.PlayerTickDto {
+        eid: s.entity_id,
+        world: world_name,
+        x: s.x,
+        y: s.y,
+        z: s.z,
+        yaw: s.yaw,
+        pitch: s.pitch,
+        vx: s.vel_x,
+        vy: s.vel_y,
+        vz: s.vel_z,
+        on_ground: s.on_ground,
+        gamemode: gm_wire,
+        health: s.vitals.health,
+        max_health: s.vitals.max_health.to_f64(),
+        absorption: s.vitals.absorption,
+        food: s.vitals.food.food,
+        saturation: s.vitals.food.saturation,
+        xp_level: s.xp_level,
+        xp_progress: s.xp_progress,
+        fire_ticks: s.vitals.fire_ticks,
+        fall_distance: s.fall_distance,
+        sneaking: s.sneaking,
+        sprinting: s.sprinting,
+        allow_flight: s.vitals.gamemode.allows_flying(),
+        flying: false,
+        fly_speed: 0.05f32,
+        invulnerable: s.vitals.gamemode.is_invulnerable(),
+        dead: s.vitals.dead,
+        held_slot: s.inventory.selected.to_i32(),
+        op_level: s.op_level,
+        ping_ms: 0,
+    }
+}
+
+pub fn native_has_permission(
+    mut srv: ServerState,
+    uuid_str: str,
+    node: str,
+) -> bool needs { xb_plugins.HotLoader } {
+    if native_find_conn_by_uuid(srv, uuid_str) is .Some(cid) {
+        let pname = match srv.sessions.get_view(cid) {
+            .Some(s) => s.name.clone(),
+            .None => "",
+        }
+        let (allowed, _src) = check_plugin_permission(mut srv, cid, pname, uuid_str, node)
+        return allowed
+    }
+    let key = perm_node_key(uuid_str, node)
+    if srv.plugin_perm_nodes.lookup(key) is .Some(v) {
+        return v
+    }
+    false
+}
+
+pub fn native_explicit_permission(srv: ServerState, uuid_str: str, node: str) -> Option<bool> {
+    let key = perm_node_key(uuid_str, node)
+    if srv.plugin_perm_nodes.lookup(key) is .Some(v) {
+        return .Some(v)
+    }
+    if native_find_conn_by_uuid(srv, uuid_str) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            let nkey = perm_node_key(s.name, node)
+            if srv.plugin_perm_nodes.lookup(nkey) is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+pub fn native_set_perm_node(mut srv: ServerState, subject: str, node: str, val: bool) {
+    let key = perm_node_key(subject, node)
+    srv.plugin_perm_nodes.insert(key, val)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-overhead hook dispatchers invoked from server.blood & world_interact.blood
+// ---------------------------------------------------------------------------
+
+priv fn native_placeholder_server() -> ServerState {
+    ServerState.minimal(ServerConfig.default())
+}
+
+priv fn native_invoke_envelope(
+    dispatch_fn: u64,
+    move env: xb_native_abi.NativeDispatchEnvelope,
+) -> xb_native_abi.NativeDispatchEnvelope needs { xb_plugins.HotLoader } {
+    let env_box = std.hot.box_new<xb_native_abi.NativeDispatchEnvelope>(move env)
+    let _rc = xb_plugins.HotLoader.invoke_unguarded(dispatch_fn, env_box)
+    std.hot.box_into_inner<xb_native_abi.NativeDispatchEnvelope>(env_box)
+}
+
+priv fn native_owns_command_check(
+    dispatch_fn: u64,
+    host_box: u64,
+    label: str,
+) -> bool needs { xb_plugins.HotLoader } {
+    if dispatch_fn == 0u64 || host_box == 0u64 {
+        return false
+    }
+    let env = xb_native_abi.NativeDispatchEnvelope.new(xb_native_abi.NATIVE_DISPATCH_OP_OWNS_COMMAND, host_box, 0u64)
+    env.text_in = label.clone()
+    let out = native_invoke_envelope(dispatch_fn, move env)
+    out.out_bool
+}
+
+priv fn native_dispatch_event_boxed(
+    mut srv: ServerState,
+    bit: u64,
+    payload_json: str,
+) -> Option<xb_native_abi.NativeEventOutcome> needs { xb_plugins.HotLoader } {
+    let host_box = srv.native_host_box
+    let dispatch_fn = srv.native_dispatch_fn
+    if host_box == 0u64 || dispatch_fn == 0u64 || (srv.native_events_mask & bit) == 0u64 {
+        return .None
+    }
+    let held = std.mem.replace(mut srv, native_placeholder_server())
+    let srv_box = std.hot.box_new<ServerState>(move held)
+    let env = xb_native_abi.NativeDispatchEnvelope.new(xb_native_abi.NATIVE_DISPATCH_OP_EVENT, host_box, srv_box)
+    env.bit = bit
+    env.text_in = payload_json.clone()
+    let env_out = native_invoke_envelope(dispatch_fn, move env)
+    let back = std.hot.box_into_inner<ServerState>(srv_box)
+    srv = move back
+    match env_out.out_text {
+        .Some(txt) => match xb_native_abi.decode_event_outcome(txt) {
+            .Ok(out) => .Some(move out),
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn dispatch_native_tick(mut srv: ServerState) needs { xb_plugins.HotLoader } {
+    let host_box = srv.native_host_box
+    let dispatch_fn = srv.native_dispatch_fn
+    if host_box == 0u64 || dispatch_fn == 0u64 {
+        return
+    }
+    if srv.native_events_mask == 0u64 && srv.native_registered_commands.is_empty() {
+        return
+    }
+    let cur_tick = srv.tick
+    let held = std.mem.replace(mut srv, native_placeholder_server())
+    let srv_box = std.hot.box_new<ServerState>(move held)
+    let env = xb_native_abi.NativeDispatchEnvelope.new(xb_native_abi.NATIVE_DISPATCH_OP_TICK, host_box, srv_box)
+    env.tick = cur_tick
+    let env_out = native_invoke_envelope(dispatch_fn, move env)
+    let back = std.hot.box_into_inner<ServerState>(srv_box)
+    srv = move back
+    srv.native_events_mask = env_out.out_u64
+}
+
+priv fn dispatch_native_player_join(mut srv: ServerState, conn_raw: u64) needs { xb_plugins.HotLoader } {
+    if srv.native_host_box == 0u64 || srv.native_dispatch_fn == 0u64 || (srv.native_events_mask & xb_native_abi.EVENT_MASK_JOIN) == 0u64 {
+        return
+    }
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return }
+    let dto = native_build_player_dto(srv, s)
+    let payload = xb_native_abi.encode_native_event(xb_native_abi.NativeEvent.Join { player: move dto })
+    let _ = native_dispatch_event_boxed(mut srv, xb_native_abi.EVENT_MASK_JOIN, payload)
+}
+
+priv fn dispatch_native_player_quit(mut srv: ServerState, eid: i32, uuid_str: str, name: str) needs { xb_plugins.HotLoader } {
+    if srv.native_host_box == 0u64 || srv.native_dispatch_fn == 0u64 || (srv.native_events_mask & xb_native_abi.EVENT_MASK_QUIT) == 0u64 {
+        return
+    }
+    let payload = xb_native_abi.encode_native_event(xb_native_abi.NativeEvent.Quit {
+        eid,
+        uuid: uuid_str.clone(),
+        name: name.clone(),
+    })
+    let _ = native_dispatch_event_boxed(mut srv, xb_native_abi.EVENT_MASK_QUIT, payload)
+}
+
+priv fn dispatch_native_player_chat(
+    mut srv: ServerState,
+    conn_raw: u64,
+    message: str,
+) -> (bool, str) needs { xb_plugins.HotLoader } {
+    if srv.native_host_box == 0u64 || srv.native_dispatch_fn == 0u64 || (srv.native_events_mask & xb_native_abi.EVENT_MASK_CHAT) == 0u64 {
+        return (false, message.clone())
+    }
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return (false, message.clone()) }
+    let payload = xb_native_abi.encode_native_event(xb_native_abi.NativeEvent.Chat {
+        eid: s.entity_id,
+        uuid: s.uuid.to_dashed_str(),
+        message: message.clone(),
+    })
+    if native_dispatch_event_boxed(mut srv, xb_native_abi.EVENT_MASK_CHAT, payload) is .Some(out) {
+        let final_msg = match out.message {
+            .Some(m) => m,
+            .None => message.clone(),
+        }
+        return (out.cancelled, final_msg)
+    }
+    (false, message.clone())
+}
+
+priv fn dispatch_native_block_break(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+) -> bool needs { xb_plugins.HotLoader } {
+    if srv.native_host_box == 0u64 || srv.native_dispatch_fn == 0u64 || (srv.native_events_mask & xb_native_abi.EVENT_MASK_BLOCK_BREAK) == 0u64 {
+        return false
+    }
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return false }
+    let dim = stage10_player_dim(srv.stage10, conn_raw)
+    let world_name = native_world_name_for_dim(dim)
+    let state_str = native_format_block_state(srv, old_state)
+    let payload = xb_native_abi.encode_native_event(xb_native_abi.NativeEvent.BlockBreak {
+        eid: s.entity_id,
+        world: world_name,
+        pos: xb_native_abi.BlockPosDto { x: pos.x, y: pos.y, z: pos.z },
+        state: state_str,
+        state_id: old_state,
+    })
+    if native_dispatch_event_boxed(mut srv, xb_native_abi.EVENT_MASK_BLOCK_BREAK, payload) is .Some(out) {
+        return out.cancelled
+    }
+    false
+}
+
+priv fn dispatch_native_block_place(
+    mut srv: ServerState,
+    conn_raw: u64,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+) -> bool needs { xb_plugins.HotLoader } {
+    if srv.native_host_box == 0u64 || srv.native_dispatch_fn == 0u64 || (srv.native_events_mask & xb_native_abi.EVENT_MASK_BLOCK_PLACE) == 0u64 {
+        return false
+    }
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return false }
+    let dim = stage10_player_dim(srv.stage10, conn_raw)
+    let world_name = native_world_name_for_dim(dim)
+    let state_str = native_format_block_state(srv, state_id)
+    let payload = xb_native_abi.encode_native_event(xb_native_abi.NativeEvent.BlockPlace {
+        eid: s.entity_id,
+        world: world_name,
+        pos: xb_native_abi.BlockPosDto { x, y, z },
+        state: state_str,
+        state_id,
+    })
+    if native_dispatch_event_boxed(mut srv, xb_native_abi.EVENT_MASK_BLOCK_PLACE, payload) is .Some(out) {
+        return out.cancelled
+    }
+    false
+}
+
+priv fn dispatch_native_block_interact(
+    mut srv: ServerState,
+    conn_raw: u64,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    hand: u8,
+) -> bool needs { xb_plugins.HotLoader } {
+    if srv.native_host_box == 0u64 || srv.native_dispatch_fn == 0u64 || (srv.native_events_mask & xb_native_abi.EVENT_MASK_BLOCK_INTERACT) == 0u64 {
+        return false
+    }
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return false }
+    let dim = stage10_player_dim(srv.stage10, conn_raw)
+    let world_name = native_world_name_for_dim(dim)
+    let payload = xb_native_abi.encode_native_event(xb_native_abi.NativeEvent.BlockInteract {
+        eid: s.entity_id,
+        world: world_name,
+        pos: xb_native_abi.BlockPosDto { x, y, z },
+        face,
+        hand,
+    })
+    if native_dispatch_event_boxed(mut srv, xb_native_abi.EVENT_MASK_BLOCK_INTERACT, payload) is .Some(out) {
+        return out.cancelled
+    }
+    false
+}
+
+priv fn split_command_label_and_args(raw_line: str) -> (str, Vec<str>) {
+    let trimmed = raw_line.trim()
+    let clean = if trimmed.starts_with("/") { trimmed[1..trimmed.len()].trim() } else { trimmed }
+    if clean.is_empty() {
+        return ("", [])
+    }
+    let parts = clean.split(" ")
+    let label = ""
+    let args: Vec<str> = []
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            if label.is_empty() {
+                label = native_ascii_lower(p)
+            } else {
+                args.push(p)
+            }
+        }
+    }
+    (label, move args)
+}
+
+priv fn dispatch_native_command(
+    mut srv: ServerState,
+    sender_conn_raw: Option<u64>,
+    raw_line: str,
+) -> (bool, str) needs { xb_plugins.HotLoader } {
+    let host_box = srv.native_host_box
+    let dispatch_fn = srv.native_dispatch_fn
+    if host_box == 0u64 || dispatch_fn == 0u64 {
+        return (false, "")
+    }
+    let (label, args) = split_command_label_and_args(raw_line)
+    if label.is_empty() {
+        return (false, "")
+    }
+    let owns = srv.native_registered_commands.contains(label)
+        || native_owns_command_check(dispatch_fn, host_box, label)
+    if !owns {
+        return (false, "")
+    }
+    let p_eid: Option<i32> = .None
+    let p_uuid: Option<str> = .None
+    let p_name: Option<str> = .None
+    let op_lvl: u8 = 4u8
+    if sender_conn_raw is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            p_eid = .Some(s.entity_id)
+            p_uuid = .Some(s.uuid.to_dashed_str())
+            p_name = .Some(s.name.clone())
+            op_lvl = s.op_level
+        }
+    }
+    let req = xb_native_abi.CommandRequest {
+        player_eid: p_eid,
+        player_uuid: p_uuid,
+        player_name: p_name,
+        op_level: op_lvl,
+        label: label.clone(),
+        args: move args,
+        raw_line: raw_line.trim(),
+    }
+    let req_json = xb_native_abi.encode_command_request(req)
+    let held = std.mem.replace(mut srv, native_placeholder_server())
+    let srv_box = std.hot.box_new<ServerState>(move held)
+    let env = xb_native_abi.NativeDispatchEnvelope.new(xb_native_abi.NATIVE_DISPATCH_OP_COMMAND, host_box, srv_box)
+    env.text_in = req_json
+    let env_out = native_invoke_envelope(dispatch_fn, move env)
+    let back = std.hot.box_into_inner<ServerState>(srv_box)
+    srv = move back
+    if env_out.out_text is .Some(txt) {
+        if xb_native_abi.decode_command_response(txt) is .Ok(cr) {
+            return (cr.handled, cr.output)
+        }
+    }
+    (false, "")
+}
+
+priv fn dispatch_native_tab_complete(
+    mut srv: ServerState,
+    conn_raw: u64,
+    command_line: str,
+) -> Option<Vec<str>> needs { xb_plugins.HotLoader } {
+    let host_box = srv.native_host_box
+    let dispatch_fn = srv.native_dispatch_fn
+    if host_box == 0u64 || dispatch_fn == 0u64 {
+        return .None
+    }
+    let (label, _args) = split_command_label_and_args(command_line)
+    if label.is_empty() {
+        return .None
+    }
+    let owns = srv.native_registered_commands.contains(label)
+        || native_owns_command_check(dispatch_fn, host_box, label)
+    if !owns {
+        return .None
+    }
+    let p_eid: Option<i32> = .None
+    let p_uuid: Option<str> = .None
+    if srv.sessions.get_view(conn_raw) is .Some(s) {
+        p_eid = .Some(s.entity_id)
+        p_uuid = .Some(s.uuid.to_dashed_str())
+    }
+    let req = xb_native_abi.TabCompleteRequest {
+        player_eid: p_eid,
+        player_uuid: p_uuid,
+        command_line: command_line.clone(),
+    }
+    let req_json = xb_native_abi.encode_tab_complete_request(req)
+    let held = std.mem.replace(mut srv, native_placeholder_server())
+    let srv_box = std.hot.box_new<ServerState>(move held)
+    let env = xb_native_abi.NativeDispatchEnvelope.new(xb_native_abi.NATIVE_DISPATCH_OP_TAB_COMPLETE, host_box, srv_box)
+    env.text_in = req_json
+    let env_out = native_invoke_envelope(dispatch_fn, move env)
+    let back = std.hot.box_into_inner<ServerState>(srv_box)
+    srv = move back
+    if env_out.out_text is .Some(txt) {
+        if xb_native_abi.decode_tab_complete_response(txt) is .Ok(tr) {
+            return tr.suggestions
+        }
+    }
+    .None
+}

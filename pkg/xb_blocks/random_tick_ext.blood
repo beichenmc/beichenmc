@@ -1,0 +1,1988 @@
+/// Data-driven MC 26.4 random block ticks (`randomTickSpeed` per section per tick).
+///
+/// Every state's `random_ticking` flag comes from the block registry (`Blocks.json`),
+/// and block properties/names/tags are read from `BlockSemanticsTable` without
+/// allocation. The caller supplies weather/dimension/gamerule context and drains
+/// side-effect events (loot drops, mob spawns, scheduled ticks) after applying edits.
+namespace xb_blocks
+
+/// Per-tick world context needed by random-tick behaviour.
+@derive(Copy)
+pub struct RandomTickContext {
+    pub raining: bool,
+    pub thundering: bool,
+    /// 0 = overworld, 1 = nether, 2 = end.
+    pub dimension: u8,
+    pub difficulty: u8,
+    pub do_mob_spawning: bool,
+    pub spawn_monsters: bool,
+    pub do_fire_tick: bool,
+    pub do_tile_drops: bool,
+    pub min_y: i32,
+    pub max_y: i32,
+    pub sea_level: i32,
+    pub snow_accumulation_max: i32,
+    pub game_time: i64,
+    pub time_of_day: i64,
+}
+
+/// Side effects emitted by random ticks that the server bridge executes.
+@derive(Copy, Eq, Show)
+pub enum RandomTickEffect {
+    None
+    /// Leaf decay or snow removal: roll the block's loot table at `pos`.
+    BlockDrop { pos: xb_math.BlockPos, block_id: u32 }
+    /// Turtle egg hatched: spawn a baby turtle at index `index` of `eggs`.
+    TurtleHatch { pos: xb_math.BlockPos, index: u32 }
+    /// Nether portal random tick: roll passed, request zombified piglin at `pos`.
+    NetherPiglin { pos: xb_math.BlockPos }
+    /// Dried ghast random tick: schedule its 5000-tick hydration tick.
+    DriedGhastTick { pos: xb_math.BlockPos }
+    /// Dripstone stalactite: fill the cauldron at `pos` after `delay_ticks`.
+    CauldronDrip { pos: xb_math.BlockPos, delay_ticks: u32 }
+}
+
+priv fn rt_emit(
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    new_state: u32,
+    mut edits: Vec<BlockEditEvent>,
+) -> bool {
+    let old_state = world.get_block(pos)
+    if old_state == new_state {
+        return false
+    }
+    if world.set_block_checked(pos, new_state) {
+        edits.push(BlockEditEvent { pos, old_state, new_state })
+        true
+    } else {
+        false
+    }
+}
+
+priv fn rt_default(table: BlockSemanticsTable, name: str) -> u32 {
+    match table.default_state_of(name) {
+        .Some(st) => st,
+        .None => 0u32,
+    }
+}
+
+priv fn rt_raw_brightness(
+    world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    min_y: i32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+) -> u8 {
+    let (sky, blk) = light_levels_at(world, table, pos, min_y, light_opt)
+    if sky > blk { sky } else { blk }
+}
+
+priv fn rt_block_light(
+    world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    min_y: i32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+) -> u8 {
+    let (_, blk) = light_levels_at(world, table, pos, min_y, light_opt)
+    blk
+}
+
+priv fn rt_can_see_sky(world: xb_world_core.WorldMap, pos: xb_math.BlockPos) -> bool {
+    if world.get_chunk_view(pos.chunk_pos()) is .Some(col) {
+        let lx = (pos.x & 15).to_u64()
+        let lz = (pos.z & 15).to_u64()
+        return col.motion_blocking.first_available(lx, lz) <= pos.y
+    }
+    false
+}
+
+priv fn rt_is_water(table: BlockSemanticsTable, state: u32) -> bool {
+    table.state_name_is(state, "minecraft:water") || table.state_prop_true(state, "waterlogged")
+}
+
+priv fn rt_is_water_source(table: BlockSemanticsTable, state: u32) -> bool {
+    if table.state_name_is(state, "minecraft:water") {
+        let lvl = table.state_prop_num(state, "level")
+        return lvl is .None || lvl == .Some(0)
+    }
+    false
+}
+
+priv fn rt_full_fluid_above(table: BlockSemanticsTable, state: u32) -> bool {
+    if table.state_name_is(state, "minecraft:water") {
+        let lvl = table.state_prop_num(state, "level")
+        return lvl is .Some(0)
+    }
+    if table.state_name_is(state, "minecraft:lava") {
+        let lvl = table.state_prop_num(state, "level")
+        return lvl is .Some(0)
+    }
+    false
+}
+
+priv fn rt_sturdy(table: BlockSemanticsTable, state: u32) -> bool {
+    table.meta(state).solid_support
+}
+
+priv fn rt_name_is(table: BlockSemanticsTable, state: u32, name: str) -> bool {
+    table.state_name_is(state, name)
+}
+
+// ---------------------------------------------------------------------------
+// Soil: farmland moisture / grass, mycelium, podzol spread
+// ---------------------------------------------------------------------------
+
+priv fn rt_farmland_near_water(world: xb_world_core.WorldMap, table: BlockSemanticsTable, pos: xb_math.BlockPos) -> bool {
+    for dy in 0i32..=1i32 {
+        for dz in -4i32..=4i32 {
+            for dx in -4i32..=4i32 {
+                let st = world.get_block(xb_math.BlockPos.new(pos.x + dx, pos.y + dy, pos.z + dz))
+                if rt_is_water(table, st) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn rt_raining_at(
+    world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    min_y: i32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    ctx: RandomTickContext,
+) -> bool {
+    if !ctx.raining || ctx.dimension != 0u8 {
+        return false
+    }
+    let _ = min_y
+    let _ = light_opt
+    if rt_can_see_sky(world, pos) {
+        return true
+    }
+    false
+}
+
+priv fn rt_farmland_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    min_y: i32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    ctx: RandomTickContext,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    let moisture = match table.state_prop_num(old_state, "moisture") {
+        .Some(m) => m,
+        .None => 0i32,
+    }
+    let above_pos = pos.offset(0, 1, 0)
+    let wet = rt_farmland_near_water(world, table, pos)
+        || rt_raining_at(world, table, above_pos, min_y, light_opt, ctx)
+    if !wet {
+        if moisture > 0i32 {
+            if table.with_prop_num(old_state, "moisture", moisture - 1i32) is .Some(ns) {
+                let _ = rt_emit(mut world, pos, ns, mut out_edits)
+            }
+        } else {
+            let above = world.get_block(above_pos)
+            if !table.state_has_tag(above, BTAG_MAINTAINS_FARMLAND) {
+                let dirt = rt_default(table, "minecraft:dirt")
+                if dirt != 0u32 {
+                    let _ = rt_emit(mut world, pos, dirt, mut out_edits)
+                }
+            }
+        }
+    } else if moisture < 7i32 {
+        if table.with_prop_num(old_state, "moisture", 7) is .Some(ns) {
+            let _ = rt_emit(mut world, pos, ns, mut out_edits)
+        }
+    }
+}
+
+priv fn rt_spreading_stays_alive(
+    world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    state: u32,
+    pos: xb_math.BlockPos,
+) -> bool {
+    let _ = state
+    let above_pos = pos.offset(0, 1, 0)
+    let above = world.get_block(above_pos)
+    if table.state_name_is(above, "minecraft:snow") {
+        if table.state_prop_num(above, "layers") is .Some(1) {
+            return true
+        }
+    }
+    if rt_full_fluid_above(table, above) {
+        return false
+    }
+    !table.meta(above).occludes
+}
+
+priv fn rt_soil_spread_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    min_y: i32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    if !rt_spreading_stays_alive(world, table, old_state, pos) {
+        let dirt = rt_default(table, "minecraft:dirt")
+        if dirt != 0u32 {
+            let _ = rt_emit(mut world, pos, dirt, mut out_edits)
+        }
+        return
+    }
+    let above_pos = pos.offset(0, 1, 0)
+    if rt_raw_brightness(world, table, above_pos, min_y, light_opt) < 9u8 {
+        return
+    }
+    let block_id = table.block_id_of_state(old_state)
+    let default_state = old_state
+    let dirt_id = table.block_id_of_state(rt_default(table, "minecraft:dirt"))
+    for _ in 0..4 {
+        let dx = rng.next_int_bounded(3) - 1i32
+        let dy = rng.next_int_bounded(5) - 3i32
+        let dz = rng.next_int_bounded(3) - 1i32
+        let spot = pos.offset(dx, dy, dz)
+        let target_state = world.get_block(spot)
+        if table.block_id_of_state(target_state) != dirt_id || dirt_id == block_id {
+            continue
+        }
+        let test_above = spot.offset(0, 1, 0)
+        let above_st = world.get_block(test_above)
+        let above_fluid = rt_full_fluid_above(table, above_st)
+        if !table.meta(above_st).occludes && !above_fluid && !rt_is_water(table, above_st) {
+            if rt_raw_brightness(world, table, test_above, min_y, light_opt) >= 4u8 {
+                let snowy = table.state_has_tag(above_st, BTAG_SNOW)
+                let ns = table.with_prop(default_state, "snowy", if snowy { "true" } else { "false" }) ?? default_state
+                let _ = rt_emit(mut world, spot, ns, mut out_edits)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Crops / stems / wart / pitcher / berries / cane / bamboo / cactus
+// ---------------------------------------------------------------------------
+
+priv fn rt_same_block_at(
+    world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    me_bid: u32,
+    p: xb_math.BlockPos,
+) -> bool {
+    table.block_id_of_state(world.get_block(p)) == me_bid
+}
+
+priv fn rt_crop_growth_speed(
+    world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    me_state: u32,
+    pos: xb_math.BlockPos,
+) -> f32 {
+    let speed: f32 = 1.0f32
+    let me_bid = table.block_id_of_state(me_state)
+    let below_y = pos.y - 1i32
+    for xx in -1i32..=1i32 {
+        for zz in -1i32..=1i32 {
+            let block_speed: f32 = 0.0f32
+            let st = world.get_block(xb_math.BlockPos.new(pos.x + xx, below_y, pos.z + zz))
+            if table.state_has_tag(st, BTAG_GROWS_CROPS) {
+                block_speed = 1.0f32
+                let moisture = match table.state_prop_num(st, "moisture") {
+                    .Some(m) => m,
+                    .None => 0i32,
+                }
+                if moisture > 0i32 {
+                    block_speed = 3.0f32
+                }
+            }
+            if xx != 0i32 || zz != 0i32 {
+                block_speed = block_speed / 4.0f32
+            }
+            speed = speed + block_speed
+        }
+    }
+    let west = xb_math.BlockPos.new(pos.x - 1i32, pos.y, pos.z)
+    let east = xb_math.BlockPos.new(pos.x + 1i32, pos.y, pos.z)
+    let north = xb_math.BlockPos.new(pos.x, pos.y, pos.z - 1i32)
+    let south = xb_math.BlockPos.new(pos.x, pos.y, pos.z + 1i32)
+    let horizontal = rt_same_block_at(world, table, me_bid, west) || rt_same_block_at(world, table, me_bid, east)
+    let vertical = rt_same_block_at(world, table, me_bid, north) || rt_same_block_at(world, table, me_bid, south)
+    if horizontal && vertical {
+        speed = speed / 2.0f32
+    } else {
+        let diagonal = rt_same_block_at(world, table, me_bid, xb_math.BlockPos.new(pos.x - 1i32, pos.y, pos.z - 1i32))
+            || rt_same_block_at(world, table, me_bid, xb_math.BlockPos.new(pos.x + 1i32, pos.y, pos.z - 1i32))
+            || rt_same_block_at(world, table, me_bid, xb_math.BlockPos.new(pos.x + 1i32, pos.y, pos.z + 1i32))
+            || rt_same_block_at(world, table, me_bid, xb_math.BlockPos.new(pos.x - 1i32, pos.y, pos.z + 1i32))
+        if diagonal {
+            speed = speed / 2.0f32
+        }
+    }
+    speed
+}
+
+priv fn rt_crop_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    min_y: i32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    let is_beetroot = table.state_name_is(old_state, "minecraft:beetroots")
+    let is_torchflower = table.state_name_is(old_state, "minecraft:torchflower_crop")
+    let max_age: i32 = if is_beetroot || is_torchflower { 3i32 } else { 7i32 }
+    if is_beetroot || is_torchflower {
+        if rng.next_int_bounded(3) == 0 {
+            // BeetrootBlock / TorchflowerCropBlock slow-third gate skips the body on 0.
+            return
+        }
+    }
+    if rt_raw_brightness(world, table, pos, min_y, light_opt) < 9u8 {
+        return
+    }
+    let age = match table.state_prop_num(old_state, "age") {
+        .Some(a) => a,
+        .None => 0i32,
+    }
+    if age >= max_age {
+        return
+    }
+    let speed = rt_crop_growth_speed(world, table, old_state, pos)
+    let denom = (25.0f32 / speed).to_i32() + 1i32
+    let bound = if denom < 1i32 { 1i32 } else { denom }
+    if rng.next_int_bounded(bound) != 0 {
+        return
+    }
+    if is_torchflower && age + 1i32 >= max_age {
+        let flower = rt_default(table, "minecraft:torchflower")
+        if flower != 0u32 {
+            let _ = rt_emit(mut world, pos, flower, mut out_edits)
+            return
+        }
+    }
+    if table.with_prop_num(old_state, "age", age + 1i32) is .Some(ns) {
+        let _ = rt_emit(mut world, pos, ns, mut out_edits)
+    }
+}
+
+priv fn rt_stem_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    min_y: i32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    if rt_raw_brightness(world, table, pos, min_y, light_opt) < 9u8 {
+        return
+    }
+    let speed = rt_crop_growth_speed(world, table, old_state, pos)
+    let denom = (25.0f32 / speed).to_i32() + 1i32
+    let bound = if denom < 1i32 { 1i32 } else { denom }
+    if rng.next_int_bounded(bound) != 0 {
+        return
+    }
+    let age = match table.state_prop_num(old_state, "age") {
+        .Some(a) => a,
+        .None => 0i32,
+    }
+    if age < 7i32 {
+        if table.with_prop_num(old_state, "age", age + 1i32) is .Some(ns) {
+            let _ = rt_emit(mut world, pos, ns, mut out_edits)
+        }
+        return
+    }
+    let is_pumpkin = table.state_name_is(old_state, "minecraft:pumpkin_stem")
+    let fruit_name = if is_pumpkin { "minecraft:pumpkin" } else { "minecraft:melon" }
+    let attached_name = if is_pumpkin { "minecraft:attached_pumpkin_stem" } else { "minecraft:attached_melon_stem" }
+    let support_tag = if is_pumpkin { BTAG_SUPPORTS_PUMPKIN_STEM_FRUIT } else { BTAG_SUPPORTS_MELON_STEM_FRUIT }
+    let facing_idx = rng.next_int_bounded(4)
+    let dx: i32 = if facing_idx == 1i32 { 1i32 } else if facing_idx == 3i32 { -1i32 } else { 0i32 }
+    let dz: i32 = if facing_idx == 0i32 { -1i32 } else if facing_idx == 2i32 { 1i32 } else { 0i32 }
+    let facing_name = if facing_idx == 0i32 { "north" } else if facing_idx == 1i32 { "east" } else if facing_idx == 2i32 { "south" } else { "west" }
+    let target = xb_math.BlockPos.new(pos.x + dx, pos.y, pos.z + dz)
+    let target_state = world.get_block(target)
+    if !table.meta(target_state).is_air {
+        return
+    }
+    let below_target = xb_math.BlockPos.new(target.x, target.y - 1i32, target.z)
+    if !table.state_has_tag(world.get_block(below_target), support_tag) {
+        return
+    }
+    let fruit = rt_default(table, fruit_name)
+    let attached = table.with_prop(rt_default(table, attached_name), "facing", facing_name)
+    if fruit != 0u32 && attached is .Some(ast) {
+        let _ = rt_emit(mut world, target, fruit, mut out_edits)
+        let _ = rt_emit(mut world, pos, ast, mut out_edits)
+    }
+}
+
+priv fn rt_sugar_cane_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    let above = pos.offset(0, 1, 0)
+    if !table.meta(world.get_block(above)).is_air {
+        return
+    }
+    let height: i32 = 1i32
+    loop (i: i32 = 1i32) {
+        let below = xb_math.BlockPos.new(pos.x, pos.y - i, pos.z)
+        if !table.state_name_is(world.get_block(below), "minecraft:sugar_cane") {
+            break
+        }
+        height += 1i32
+        if height >= 3i32 {
+            return
+        }
+        continue(i + 1i32)
+    }
+    let age = match table.state_prop_num(old_state, "age") {
+        .Some(a) => a,
+        .None => 0i32,
+    }
+    if age == 15i32 {
+        let cane = rt_default(table, "minecraft:sugar_cane")
+        if cane != 0u32 {
+            let _ = rt_emit(mut world, above, cane, mut out_edits)
+        }
+        if table.with_prop_num(old_state, "age", 0) is .Some(ns) {
+            let _ = rt_emit(mut world, pos, ns, mut out_edits)
+        }
+    } else if table.with_prop_num(old_state, "age", age + 1i32) is .Some(ns) {
+        let _ = rt_emit(mut world, pos, ns, mut out_edits)
+    }
+}
+
+priv fn rt_sweet_berry_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    min_y: i32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    let age = match table.state_prop_num(old_state, "age") {
+        .Some(a) => a,
+        .None => 0i32,
+    }
+    if age >= 3i32 {
+        return
+    }
+    if rng.next_int_bounded(5) != 0 {
+        return
+    }
+    let above = pos.offset(0, 1, 0)
+    if rt_raw_brightness(world, table, above, min_y, light_opt) < 9u8 {
+        return
+    }
+    if table.with_prop_num(old_state, "age", age + 1i32) is .Some(ns) {
+        let _ = rt_emit(mut world, pos, ns, mut out_edits)
+    }
+}
+
+priv fn rt_nether_wart_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    let age = match table.state_prop_num(old_state, "age") {
+        .Some(a) => a,
+        .None => 0i32,
+    }
+    if age < 3i32 && rng.next_int_bounded(10) == 0 {
+        if table.with_prop_num(old_state, "age", age + 1i32) is .Some(ns) {
+            let _ = rt_emit(mut world, pos, ns, mut out_edits)
+        }
+    }
+}
+
+priv fn rt_pitcher_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    min_y: i32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    let age = match table.state_prop_num(old_state, "age") {
+        .Some(a) => a,
+        .None => 0i32,
+    }
+    if age >= 4i32 || rt_raw_brightness(world, table, pos, min_y, light_opt) < 8u8 {
+        return
+    }
+    let speed = rt_crop_growth_speed(world, table, old_state, pos)
+    let denom = (25.0f32 / speed).to_i32() + 1i32
+    let bound = if denom < 1i32 { 1i32 } else { denom }
+    if rng.next_int_bounded(bound) != 0 {
+        return
+    }
+    let lower_opt: Option<(xb_math.BlockPos, u32)> = if table.state_prop_is(old_state, "half", "upper") {
+        let below = pos.offset(0, -1, 0)
+        let below_state = world.get_block(below)
+        if table.state_name_is(below_state, "minecraft:pitcher_crop") && table.state_prop_is(below_state, "half", "lower") {
+            .Some((below, below_state))
+        } else {
+            .None
+        }
+    } else {
+        .Some((pos, old_state))
+    }
+    if lower_opt is .Some(found) {
+        let lpos = found.0
+        let lstate = found.1
+        let lage = match table.state_prop_num(lstate, "age") {
+            .Some(a) => a,
+            .None => 0i32,
+        }
+        if lage >= 4i32 {
+            return
+        }
+        let target_age = if lage + 1i32 > 4i32 { 4i32 } else { lage + 1i32 }
+        if target_age >= 3i32 {
+            let above_check_pos = lpos.offset(0, 1, 0)
+            let above_check = world.get_block(above_check_pos)
+            if !(table.meta(above_check).is_air || table.state_name_is(above_check, "minecraft:pitcher_crop")) {
+                return
+            }
+        }
+        let lower_new = table.with_prop_num(lstate, "age", target_age) ?? lstate
+        let _ = rt_emit(mut world, lpos, lower_new, mut out_edits)
+        if target_age >= 3i32 {
+            let upper = lpos.offset(0, 1, 0)
+            let upper_old = world.get_block(upper)
+            if !table.state_name_is(upper_old, "minecraft:pitcher_crop") || table.state_prop_is(upper_old, "half", "upper") {
+                let upper_new = table.with_prop(lower_new, "half", "upper") ?? lower_new
+                let _ = rt_emit(mut world, upper, upper_new, mut out_edits)
+            }
+        }
+    }
+}
+
+priv fn rt_bamboo_sapling_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    min_y: i32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    let above = pos.offset(0, 1, 0)
+    let rolled = rng.next_int_bounded(3) == 0
+    if rolled && table.meta(world.get_block(above)).is_air
+        && rt_raw_brightness(world, table, above, min_y, light_opt) >= 9u8
+    {
+        let bamboo = table.with_prop(rt_default(table, "minecraft:bamboo"), "leaves", "small") ?? rt_default(table, "minecraft:bamboo")
+        if bamboo != 0u32 {
+            let _ = rt_emit(mut world, above, bamboo, mut out_edits)
+        }
+    }
+}
+
+priv fn rt_bamboo_stalk_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    min_y: i32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    if !table.state_prop_is(old_state, "stage", "0") {
+        return
+    }
+    let above = pos.offset(0, 1, 0)
+    if rng.next_int_bounded(3) != 0 || !table.meta(world.get_block(above)).is_air
+        || rt_raw_brightness(world, table, above, min_y, light_opt) < 9u8
+    {
+        return
+    }
+    let height_below: i32 = 0i32
+    loop (i: i32 = 1i32) {
+        if height_below >= 16i32 {
+            break
+        }
+        let below = xb_math.BlockPos.new(pos.x, pos.y - i, pos.z)
+        if !table.state_name_is(world.get_block(below), "minecraft:bamboo") {
+            break
+        }
+        height_below += 1i32
+        continue(i + 1i32)
+    }
+    let height = height_below + 1i32
+    if height >= 16i32 {
+        return
+    }
+    let below_pos = pos.offset(0, -1, 0)
+    let two_below_pos = pos.offset(0, -2, 0)
+    let below_state = world.get_block(below_pos)
+    let two_below_state = world.get_block(two_below_pos)
+    let leaves = "none"
+    if height >= 1i32 {
+        let below_is_bamboo = table.state_name_is(below_state, "minecraft:bamboo")
+        if !below_is_bamboo || table.state_prop_is(below_state, "leaves", "none") {
+            leaves = "small"
+        } else if below_is_bamboo && !table.state_prop_is(below_state, "leaves", "none") {
+            leaves = "large"
+            if table.state_name_is(two_below_state, "minecraft:bamboo") {
+                if table.with_prop(below_state, "leaves", "small") is .Some(bs) {
+                    let _ = rt_emit(mut world, below_pos, bs, mut out_edits)
+                }
+                if table.with_prop(two_below_state, "leaves", "none") is .Some(ts) {
+                    let _ = rt_emit(mut world, two_below_pos, ts, mut out_edits)
+                }
+            }
+        }
+    }
+    let age = if !table.state_prop_is(old_state, "age", "1") && !table.state_name_is(two_below_state, "minecraft:bamboo") {
+        "0"
+    } else {
+        "1"
+    }
+    let stage = if (height < 11i32 || rng.next_float() >= 0.25f32) && height != 15i32 { "0" } else { "1" }
+    let base = rt_default(table, "minecraft:bamboo")
+    if base != 0u32 {
+        let seg = table.with_prop(base, "age", age) ?? base
+        seg = table.with_prop(seg, "leaves", leaves) ?? seg
+        seg = table.with_prop(seg, "stage", stage) ?? seg
+        let _ = rt_emit(mut world, above, seg, mut out_edits)
+        if age == "1" {
+            // BambooStalkBlock.updateShape cascades AGE=1 down from an AGE=1 segment.
+            let cur_p = pos
+            let steps: i32 = 0
+            while steps < 16i32 {
+                let cur = world.get_block(cur_p)
+                if !table.state_name_is(cur, "minecraft:bamboo") { break }
+                if table.state_prop_is(cur, "age", "1") { break }
+                if table.with_prop(cur, "age", "1") is .Some(ns) {
+                    let _ = rt_emit(mut world, cur_p, ns, mut out_edits)
+                }
+                cur_p = xb_math.BlockPos.new(cur_p.x, cur_p.y - 1, cur_p.z)
+                steps += 1i32
+            }
+        }
+    }
+}
+
+priv fn rt_cactus_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    let above = pos.offset(0, 1, 0)
+    if !table.meta(world.get_block(above)).is_air {
+        return
+    }
+    let age = match table.state_prop_num(old_state, "age") {
+        .Some(a) => a,
+        .None => 0i32,
+    }
+    let height: i32 = 1i32
+    loop (i: i32 = 1i32) {
+        if !table.state_name_is(world.get_block(xb_math.BlockPos.new(pos.x, pos.y - i, pos.z)), "minecraft:cactus") {
+            break
+        }
+        height += 1i32
+        if height == 3i32 && age == 15i32 {
+            return
+        }
+        continue(i + 1i32)
+    }
+    if age == 8i32 && rt_sturdy(table, world.get_block(pos.offset(0, -1, 0))) {
+        let chance = if height >= 3i32 { 0.25f64 } else { 0.1f64 }
+        if rng.next_double() <= chance {
+            let flower = rt_default(table, "minecraft:cactus_flower")
+            if flower != 0u32 {
+                let _ = rt_emit(mut world, above, flower, mut out_edits)
+            }
+        }
+    } else if age == 15i32 && height < 3i32 {
+        let cactus = rt_default(table, "minecraft:cactus")
+        if cactus != 0u32 {
+            let _ = rt_emit(mut world, above, cactus, mut out_edits)
+        }
+        if table.with_prop_num(old_state, "age", 0) is .Some(ns) {
+            let _ = rt_emit(mut world, pos, ns, mut out_edits)
+        }
+    }
+    if age < 15i32 {
+        if table.with_prop_num(old_state, "age", age + 1i32) is .Some(ns) {
+            let _ = rt_emit(mut world, pos, ns, mut out_edits)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Saplings, propagule, mushrooms, nylium
+// ---------------------------------------------------------------------------
+
+priv fn rt_is_sapling_name(name: str) -> bool {
+    name == "minecraft:oak_sapling"
+        || name == "minecraft:spruce_sapling"
+        || name == "minecraft:birch_sapling"
+        || name == "minecraft:jungle_sapling"
+        || name == "minecraft:acacia_sapling"
+        || name == "minecraft:cherry_sapling"
+        || name == "minecraft:dark_oak_sapling"
+        || name == "minecraft:pale_oak_sapling"
+        || name == "minecraft:poplar_sapling"
+}
+
+priv fn rt_place_log_branch(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    log_name: str,
+    leaves_name: str,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    let log = rt_default(table, log_name)
+    let leaves = rt_default(table, leaves_name)
+    if log == 0u32 || leaves == 0u32 {
+        return
+    }
+    // Basic deterministic canopy shared by the small tree growers.
+    let y: i32 = 0i32
+    while y <= 4i32 {
+        let p = xb_math.BlockPos.new(pos.x, pos.y + y, pos.z)
+        if y < 4i32 || table.meta(world.get_block(p)).is_air || table.meta(world.get_block(p)).replaceable {
+            let _ = rt_emit(mut world, p, log, mut out_edits)
+        }
+        y += 1i32
+    }
+    let oy: i32 = 3i32
+    while oy <= 5i32 {
+        let r: i32 = if oy == 5i32 { 1i32 } else { 2i32 }
+        for dx in -r..=r {
+            for dz in -r..=r {
+                if dx.abs() == r && dz.abs() == r && (oy == 5i32 || (dx + dz) % 2 != 0) {
+                    continue
+                }
+                let lp = xb_math.BlockPos.new(pos.x + dx, pos.y + oy, pos.z + dz)
+                let cur = world.get_block(lp)
+                if table.meta(cur).is_air || table.meta(cur).replaceable {
+                    let _ = rt_emit(mut world, lp, leaves, mut out_edits)
+                }
+            }
+        }
+        oy += 1i32
+    }
+}
+
+priv fn rt_grow_sapling(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    features: TreeFeatureRegistry,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    if table.state_prop_is(old_state, "stage", "0") {
+        if table.with_prop(old_state, "stage", "1") is .Some(ns) {
+            let _ = rt_emit(mut world, pos, ns, mut out_edits)
+        }
+        return
+    }
+    let _ = grow_tree_at(mut world, table, features, pos, old_state, mut rng, mut out_edits)
+}
+
+/// Bone-meal hook: runs the same `SaplingBlock.advanceTree` path as random ticks.
+pub fn bonemeal_grow_sapling(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    features: TreeFeatureRegistry,
+    pos: xb_math.BlockPos,
+    state: u32,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    rt_grow_sapling(mut world, table, features, pos, state, mut rng, mut out_edits)
+}
+
+priv fn rt_sapling_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    features: TreeFeatureRegistry,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    min_y: i32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    let above = pos.offset(0, 1, 0)
+    if rt_raw_brightness(world, table, above, min_y, light_opt) >= 9u8
+        && rng.next_int_bounded(7) == 0
+    {
+        rt_grow_sapling(mut world, table, features, pos, old_state, mut rng, mut out_edits)
+    }
+}
+
+priv fn rt_propagule_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    features: TreeFeatureRegistry,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    if table.state_prop_is(old_state, "hanging", "true") {
+        if !table.state_prop_is(old_state, "age", "4") {
+            let age = match table.state_prop_num(old_state, "age") {
+                .Some(a) => a,
+                .None => 0i32,
+            };
+            if table.with_prop_num(old_state, "age", age + 1i32) is .Some(ns) {
+                let _ = rt_emit(mut world, pos, ns, mut out_edits)
+            }
+        }
+        return
+    }
+    if rng.next_int_bounded(7) == 0 {
+        rt_grow_sapling(mut world, table, features, pos, old_state, mut rng, mut out_edits)
+    }
+}
+
+priv fn rt_mushroom_survives(world: xb_world_core.WorldMap, table: BlockSemanticsTable, pos: xb_math.BlockPos) -> bool {
+    let below = world.get_block(pos.offset(0, -1, 0))
+    rt_sturdy(table, below)
+        || table.state_name_is(below, "minecraft:mycelium")
+        || table.state_name_is(below, "minecraft:podzol")
+        || table.state_name_is(below, "minecraft:warped_nylium")
+        || table.state_name_is(below, "minecraft:crimson_nylium")
+        || table.state_name_is(below, "minecraft:soul_sand")
+}
+
+priv fn rt_mushroom_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    if rng.next_int_bounded(25) != 0 {
+        return
+    }
+    let same_bid = table.block_id_of_state(old_state)
+    let max: i32 = 5i32
+    for y in -1i32..=1i32 {
+        for z in -4i32..=4i32 {
+            for x in -4i32..=4i32 {
+                let cell = xb_math.BlockPos.new(pos.x + x, pos.y + y, pos.z + z)
+                if table.block_id_of_state(world.get_block(cell)) == same_bid {
+                    max -= 1i32
+                    if max <= 0i32 {
+                        return
+                    }
+                }
+            }
+        }
+    }
+    let cur = pos
+    let offset = xb_math.BlockPos.new(
+        cur.x + rng.next_int_bounded(3) - 1i32,
+        cur.y + rng.next_int_bounded(2) - rng.next_int_bounded(2),
+        cur.z + rng.next_int_bounded(3) - 1i32,
+    )
+    for _ in 0..4 {
+        if table.meta(world.get_block(offset)).is_air && rt_mushroom_survives(world, table, offset) {
+            cur = offset
+        }
+        offset = xb_math.BlockPos.new(
+            cur.x + rng.next_int_bounded(3) - 1i32,
+            cur.y + rng.next_int_bounded(2) - rng.next_int_bounded(2),
+            cur.z + rng.next_int_bounded(3) - 1i32,
+        )
+    }
+    if table.meta(world.get_block(offset)).is_air && rt_mushroom_survives(world, table, offset) {
+        let _ = rt_emit(mut world, offset, old_state, mut out_edits)
+    }
+}
+
+priv fn rt_nylium_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    let above = world.get_block(pos.offset(0, 1, 0))
+    if table.meta(above).occludes {
+        let netherrack = rt_default(table, "minecraft:netherrack")
+        if netherrack != 0u32 {
+            let _ = rt_emit(mut world, pos, netherrack, mut out_edits)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Leaves, chorus, vines, cave vines, kelp, cocoa, bamboo, copper, amethyst
+// ---------------------------------------------------------------------------
+
+priv fn rt_leaves_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    ctx: RandomTickContext,
+    mut out_edits: Vec<BlockEditEvent>,
+    mut out_effects: Vec<RandomTickEffect>,
+) {
+    if table.state_prop_true(old_state, "persistent") {
+        return
+    }
+    let dist = match table.state_prop_num(old_state, "distance") {
+        .Some(d) => d,
+        .None => 7i32,
+    }
+    if dist != 7i32 {
+        return
+    }
+    let air = table.ids.air
+    let _ = rt_emit(mut world, pos, air, mut out_edits)
+    if ctx.do_tile_drops {
+        out_effects.push(RandomTickEffect.BlockDrop { pos, block_id: table.block_id_of_state(old_state) })
+    }
+}
+
+priv fn rt_chorus_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut rng: xb_rng.LegacyRandom,
+    ctx: RandomTickContext,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    let age = match table.state_prop_num(old_state, "age") {
+        .Some(a) => a,
+        .None => 0i32,
+    }
+    if age >= 5i32 {
+        return
+    }
+    let above_pos = pos.offset(0, 1, 0)
+    if !table.meta(world.get_block(above_pos)).is_air || above_pos.y >= ctx.max_y {
+        return
+    }
+    let below = world.get_block(pos.offset(0, -1, 0))
+    let grow_upwards = false
+    let pillar_on_support = false
+    if table.state_has_tag(below, BTAG_SUPPORTS_CHORUS_FLOWER) {
+        grow_upwards = true
+    } else if table.state_name_is(below, "minecraft:chorus_plant") {
+        let height: i32 = 1i32
+        for _ in 0..4 {
+            let spot = world.get_block(xb_math.BlockPos.new(pos.x, pos.y - (height + 1i32), pos.z))
+            if !table.state_name_is(spot, "minecraft:chorus_plant") {
+                if table.state_has_tag(spot, BTAG_SUPPORTS_CHORUS_FLOWER) {
+                    pillar_on_support = true
+                }
+                break
+            }
+            height += 1i32
+        }
+        let bound = if pillar_on_support { 5i32 } else { 4i32 }
+        if height < 2i32 || height <= rng.next_int_bounded(bound) {
+            grow_upwards = true
+        }
+    } else if table.meta(below).is_air {
+        grow_upwards = true
+    }
+    let flower_name = "minecraft:chorus_flower"
+    let plant_name = "minecraft:chorus_plant"
+    if grow_upwards
+        && table.meta(world.get_block(xb_math.BlockPos.new(pos.x, pos.y + 2i32, pos.z))).is_air
+    {
+        let plant = rt_default(table, plant_name)
+        if plant != 0u32 {
+            let _ = rt_emit(mut world, pos, plant, mut out_edits)
+        }
+        let new_flower = table.with_prop_num(rt_default(table, flower_name), "age", age) ?? rt_default(table, flower_name)
+        if new_flower != 0u32 {
+            let _ = rt_emit(mut world, above_pos, new_flower, mut out_edits)
+        }
+        return
+    }
+    if age < 4i32 {
+        let attempts = rng.next_int_bounded(4)
+        if pillar_on_support {
+            attempts += 1i32
+        }
+        let created = false
+        for _ in 0..attempts {
+            let d = rng.next_int_bounded(4)
+            let (dx, dz): (i32, i32) = if d == 0i32 { (0i32, -1i32) } else if d == 1i32 { (1i32, 0i32) } else if d == 2i32 { (0i32, 1i32) } else { (-1i32, 0i32) }
+            let target = xb_math.BlockPos.new(pos.x + dx, pos.y, pos.z + dz)
+            if table.meta(world.get_block(target)).is_air
+                && table.meta(world.get_block(target.offset(0, -1, 0))).is_air
+            {
+                let branch = table.with_prop_num(rt_default(table, flower_name), "age", age + 1i32) ?? rt_default(table, flower_name)
+                if branch != 0u32 {
+                    let _ = rt_emit(mut world, target, branch, mut out_edits)
+                    created = true
+                }
+            }
+        }
+        let plant = rt_default(table, plant_name)
+        if created {
+            if plant != 0u32 {
+                let _ = rt_emit(mut world, pos, plant, mut out_edits)
+            }
+        } else {
+            let dead = table.with_prop_num(rt_default(table, flower_name), "age", 5) ?? rt_default(table, flower_name)
+            if dead != 0u32 {
+                let _ = rt_emit(mut world, pos, dead, mut out_edits)
+            }
+        }
+    } else {
+        let dead = table.with_prop_num(rt_default(table, flower_name), "age", 5) ?? rt_default(table, flower_name)
+        if dead != 0u32 {
+            let _ = rt_emit(mut world, pos, dead, mut out_edits)
+        }
+    }
+}
+
+priv fn rt_cave_vines_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    let age = match table.state_prop_num(old_state, "age") {
+        .Some(a) => a,
+        .None => 0i32,
+    }
+    if age >= 25i32 {
+        return
+    }
+    if rng.next_double() >= 0.1f64 {
+        return
+    }
+    let below = pos.offset(0, -1, 0)
+    if !table.meta(world.get_block(below)).is_air {
+        return
+    }
+    let berries = if rng.next_float() < 0.11f32 { "true" } else { "false" }
+    let grown = table.with_prop_num(old_state, "age", age + 1i32) ?? old_state
+    grown = table.with_prop(grown, "berries", berries) ?? grown
+    let _ = rt_emit(mut world, below, grown, mut out_edits)
+    // The head above converts to the body plant.
+    let above_pos = pos.offset(0, 1, 0)
+    let above_state = world.get_block(above_pos)
+    if table.state_name_is(above_state, "minecraft:cave_vines") {
+        let body = table.with_prop(rt_default(table, "minecraft:cave_vines_plant"), "berries", if table.state_prop_true(above_state, "berries") { "true" } else { "false" })
+        if body is .Some(bs) {
+            let _ = rt_emit(mut world, above_pos, bs, mut out_edits)
+        }
+    }
+}
+
+priv fn rt_kelp_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    let age = match table.state_prop_num(old_state, "age") {
+        .Some(a) => a,
+        .None => 0i32,
+    }
+    if age >= 25i32 || rng.next_double() >= 0.14f64 {
+        return
+    }
+    let above = pos.offset(0, 1, 0)
+    if !table.state_name_is(world.get_block(above), "minecraft:water") {
+        return
+    }
+    if table.with_prop_num(old_state, "age", age + 1i32) is .Some(ns) {
+        let _ = rt_emit(mut world, above, ns, mut out_edits)
+    }
+    let body = rt_default(table, "minecraft:kelp_plant")
+    if body != 0u32 {
+        let _ = rt_emit(mut world, pos, body, mut out_edits)
+    }
+}
+
+priv fn rt_nether_vines_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    let age = match table.state_prop_num(old_state, "age") {
+        .Some(a) => a,
+        .None => 0i32,
+    }
+    if age >= 25i32 || rng.next_double() >= 0.1f64 {
+        return
+    }
+    let is_weeping = table.state_name_is(old_state, "minecraft:weeping_vines")
+    let growth_pos = if is_weeping { pos.offset(0, -1, 0) } else { pos.offset(0, 1, 0) }
+    if !table.meta(world.get_block(growth_pos)).is_air {
+        return
+    }
+    if table.with_prop_num(old_state, "age", age + 1i32) is .Some(ns) {
+        let _ = rt_emit(mut world, growth_pos, ns, mut out_edits)
+        let body = rt_default(table, if is_weeping { "minecraft:weeping_vines_plant" } else { "minecraft:twisting_vines_plant" })
+        if body != 0u32 {
+            let _ = rt_emit(mut world, pos, body, mut out_edits)
+        }
+    }
+}
+
+priv fn rt_vine_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut rng: xb_rng.LegacyRandom,
+    ctx: RandomTickContext,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    if rng.next_int_bounded(4) != 0 {
+        return
+    }
+    let _ = rng.next_int_bounded(6)
+    // Simplified vertical spread: copy random horizontal faces to a vine below.
+    let below = pos.offset(0, -1, 0)
+    if below.y < ctx.min_y {
+        return
+    }
+    let below_state = world.get_block(below)
+    if table.meta(below_state).is_air || table.state_name_is(below_state, "minecraft:vine") {
+        let base = if table.state_name_is(below_state, "minecraft:vine") { below_state } else { rt_default(table, "minecraft:vine") }
+        let out = base
+        for face in ["north", "east", "south", "west"] {
+            if rng.next_bool() && table.state_prop_is(old_state, face, "true") {
+                out = table.with_prop(out, face, "true") ?? out
+            }
+        }
+        if out != below_state {
+            let _ = rt_emit(mut world, below, out, mut out_edits)
+        }
+    }
+    let _ = old_state
+}
+
+priv fn rt_cocoa_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    if rng.next_int_bounded(5) != 0 {
+        return
+    }
+    let age = match table.state_prop_num(old_state, "age") {
+        .Some(a) => a,
+        .None => 0i32,
+    }
+    if age < 2i32 {
+        if table.with_prop_num(old_state, "age", age + 1i32) is .Some(ns) {
+            let _ = rt_emit(mut world, pos, ns, mut out_edits)
+        }
+    }
+}
+
+priv fn rt_budding_amethyst_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    if rng.next_int_bounded(5) != 0 {
+        return
+    }
+    let dir_idx = rng.next_int_bounded(6)
+    let (dx, dy, dz): (i32, i32, i32) = if dir_idx == 0i32 { (0i32, -1i32, 0i32) } else if dir_idx == 1i32 { (0i32, 1i32, 0i32) } else if dir_idx == 2i32 { (0i32, 0i32, -1i32) } else if dir_idx == 3i32 { (0i32, 0i32, 1i32) } else if dir_idx == 4i32 { (-1i32, 0i32, 0i32) } else { (1i32, 0i32, 0i32) }
+    let dir_name = if dir_idx == 0i32 { "down" } else if dir_idx == 1i32 { "up" } else if dir_idx == 2i32 { "north" } else if dir_idx == 3i32 { "south" } else if dir_idx == 4i32 { "west" } else { "east" }
+    let grow_pos = xb_math.BlockPos.new(pos.x + dx, pos.y + dy, pos.z + dz)
+    let rel = world.get_block(grow_pos)
+    let facing_ok = table.state_prop_is(rel, "facing", dir_name)
+    let next_name = ""
+    if table.meta(rel).is_air || rt_is_water_source(table, rel) {
+        next_name = "minecraft:small_amethyst_bud"
+    } else if facing_ok {
+        if table.state_name_is(rel, "minecraft:small_amethyst_bud") {
+            next_name = "minecraft:medium_amethyst_bud"
+        } else if table.state_name_is(rel, "minecraft:medium_amethyst_bud") {
+            next_name = "minecraft:large_amethyst_bud"
+        } else if table.state_name_is(rel, "minecraft:large_amethyst_bud") {
+            next_name = "minecraft:amethyst_cluster"
+        }
+    }
+    if next_name == "" {
+        return
+    }
+    let waterlogged = table.state_prop_true(rel, "waterlogged") || table.state_name_is(rel, "minecraft:water")
+    let st = table.with_prop(rt_default(table, next_name), "facing", dir_name) ?? rt_default(table, next_name)
+    st = table.with_prop(st, "waterlogged", if waterlogged { "true" } else { "false" }) ?? st
+    if st != 0u32 {
+        let _ = rt_emit(mut world, grow_pos, st, mut out_edits)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Copper weathering
+// ---------------------------------------------------------------------------
+
+priv fn rt_copper_stage(name: str) -> i32 {
+    let bare = if name.starts_with("minecraft:") { name[10..name.len()].clone() } else { name.clone() }
+    if bare.starts_with("oxidized_") || bare == "oxidized_copper" {
+        3i32
+    } else if bare.starts_with("weathered_") || bare == "weathered_copper" {
+        2i32
+    } else if bare.starts_with("exposed_") || bare == "exposed_copper" {
+        1i32
+    } else if bare.contains("copper") && !bare.starts_with("waxed_") {
+        0i32
+    } else {
+        -1i32
+    }
+}
+
+priv fn rt_copper_next_name(name: str) -> str {
+    let bare = if name.starts_with("minecraft:") { name[10..name.len()].clone() } else { name.clone() }
+    let pref = if name.starts_with("minecraft:") { "minecraft:" } else { "" }
+    if bare.starts_with("exposed_") {
+        let rest = bare[8..bare.len()].clone()
+        "${pref}weathered_${rest}"
+    } else if bare.starts_with("weathered_") {
+        let rest = bare[10..bare.len()].clone()
+        "${pref}oxidized_${rest}"
+    } else if bare.starts_with("oxidized_") {
+        ""
+    } else if bare == "copper_block" {
+        "${pref}exposed_copper"
+    } else if bare == "copper_chest" {
+        "${pref}exposed_copper_chest"
+    } else if bare == "copper_lantern" {
+        "${pref}exposed_copper_lantern"
+    } else if bare.ends_with("_door") || bare.ends_with("_trapdoor") || bare.ends_with("_bars") || bare.ends_with("_grate") || bare.ends_with("_bulb") || bare.ends_with("_chain") || bare.ends_with("_lightning_rod") || bare.ends_with("_statue") {
+        "${pref}exposed_${bare}"
+    } else if bare.starts_with("cut_copper") || bare.starts_with("chiseled_copper") {
+        "${pref}exposed_${bare}"
+    } else {
+        ""
+    }
+}
+
+priv fn rt_copper_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    if table.state_prop_is(old_state, "half", "upper") {
+        return
+    }
+    if rng.next_float() >= COPPER_OXIDATION_CHANCE {
+        return
+    }
+    let ns = table.copper_next_state(old_state)
+    if ns != 0u32 && ns != old_state {
+        let _ = rt_emit(mut world, pos, ns, mut out_edits)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ice, snow, frosted ice, fire, dripstone, eggs, ghast, redstone ore, portal
+// ---------------------------------------------------------------------------
+
+priv fn rt_ice_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    min_y: i32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    if rt_block_light(world, table, pos, min_y, light_opt) > 10u8 {
+        let water = rt_default(table, "minecraft:water")
+        if water != 0u32 {
+            let _ = rt_emit(mut world, pos, water, mut out_edits)
+        } else {
+            let _ = rt_emit(mut world, pos, table.ids.water, mut out_edits)
+        }
+    }
+    let _ = old_state
+}
+
+priv fn rt_snow_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    min_y: i32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    ctx: RandomTickContext,
+    mut out_edits: Vec<BlockEditEvent>,
+    mut out_effects: Vec<RandomTickEffect>,
+) {
+    if rt_block_light(world, table, pos, min_y, light_opt) > 10u8 {
+        let _ = rt_emit(mut world, pos, table.ids.air, mut out_edits)
+        if ctx.do_tile_drops {
+            out_effects.push(RandomTickEffect.BlockDrop { pos, block_id: table.block_id_of_state(old_state) })
+        }
+    }
+}
+
+priv fn rt_slightly_melt(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    p: xb_math.BlockPos,
+    st: u32,
+    ctx: RandomTickContext,
+    mut out_edits: Vec<BlockEditEvent>,
+) -> bool {
+    let age = match table.state_prop_num(st, "age") {
+        .Some(a) => a,
+        .None => 0i32,
+    }
+    if age < 3i32 {
+        if table.with_prop_num(st, "age", age + 1i32) is .Some(ns) {
+            let _ = rt_emit(mut world, p, ns, mut out_edits)
+        }
+        return false
+    }
+    let water = if ctx.dimension == 1u8 || ctx.dimension == 2u8 { 0u32 } else { rt_default(table, "minecraft:water") }
+    if water != 0u32 {
+        let _ = rt_emit(mut world, p, water, mut out_edits)
+    } else {
+        let _ = rt_emit(mut world, p, table.ids.air, mut out_edits)
+    }
+    true
+}
+
+priv fn rt_frosted_ice_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    min_y: i32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    mut rng: xb_rng.LegacyRandom,
+    ctx: RandomTickContext,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    let me_bid = table.block_id_of_state(old_state)
+    let roll = rng.next_int_bounded(3) == 0
+    let neighbours = 0i32
+    for i in 0..6 {
+        let d = update_shape_order_at(i)
+        let nb = world.get_block(pos.offset_dir(d, 1))
+        if table.block_id_of_state(nb) == me_bid {
+            neighbours += 1
+        }
+    }
+    if roll || neighbours < 4i32 {
+        let age = match table.state_prop_num(old_state, "age") {
+            .Some(a) => a,
+            .None => 0i32,
+        }
+        let brightness = if ctx.dimension == 2u8 {
+            rt_block_light(world, table, pos, min_y, light_opt).to_i32()
+        } else {
+            rt_raw_brightness(world, table, pos, min_y, light_opt).to_i32()
+        }
+        if brightness > 11i32 - age {
+            if rt_slightly_melt(mut world, table, pos, old_state, ctx, mut out_edits) {
+                for i in 0..6 {
+                    let d = update_shape_order_at(i)
+                    let np = pos.offset_dir(d, 1)
+                    let nb = world.get_block(np)
+                    if table.block_id_of_state(nb) == me_bid {
+                        let melted = rt_slightly_melt(mut world, table, np, nb, ctx, mut out_edits)
+                        let _ = melted
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn rt_fire_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut rng: xb_rng.LegacyRandom,
+    ctx: RandomTickContext,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    if !ctx.do_fire_tick {
+        return
+    }
+    let age = match table.state_prop_num(old_state, "age") {
+        .Some(a) => a,
+        .None => 0i32,
+    }
+    if age >= 15i32 {
+        let _ = rt_emit(mut world, pos, table.ids.air, mut out_edits)
+        return
+    }
+    let has_flammable = false
+    let fire_state = table.ids.fire
+    for i in 0..6 {
+        let dir = update_shape_order_at(i)
+        let nb_pos = pos.offset_dir(dir, 1)
+        let nb_state = world.get_block(nb_pos)
+        let nb_meta = table.meta(nb_state)
+        if (nb_meta.flammable_burn_odds > 0u8 || nb_meta.flammable_encourage_odds > 0u8)
+            && !table.state_prop_true(nb_state, "waterlogged")
+        {
+            has_flammable = true
+            let burn_odds = nb_meta.flammable_burn_odds.to_i32()
+            if burn_odds > 0 && rng.next_int_bounded(100) < burn_odds {
+                let _ = rt_emit(mut world, nb_pos, fire_state, mut out_edits)
+            } else if nb_meta.replaceable && rng.next_int_bounded(100) < nb_meta.flammable_encourage_odds.to_i32() {
+                let _ = rt_emit(mut world, nb_pos, fire_state, mut out_edits)
+            }
+        }
+    }
+    if !has_flammable && rng.next_int_bounded(4) == 0 {
+        let _ = rt_emit(mut world, pos, table.ids.air, mut out_edits)
+    }
+}
+
+priv fn rt_redstone_ore_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut out_edits: Vec<BlockEditEvent>,
+) {
+    if table.state_prop_is(old_state, "lit", "true") {
+        if table.with_prop(old_state, "lit", "false") is .Some(ns) {
+            let _ = rt_emit(mut world, pos, ns, mut out_edits)
+        }
+    }
+}
+
+priv fn rt_turtle_egg_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut rng: xb_rng.LegacyRandom,
+    ctx: RandomTickContext,
+    mut out_edits: Vec<BlockEditEvent>,
+    mut out_effects: Vec<RandomTickEffect>,
+) {
+    let below = world.get_block(pos.offset(0, -1, 0))
+    if !table.state_has_tag(below, BTAG_SAND) {
+        return
+    }
+    // `turtle_egg_hatch_chance` day timeline: 1.0 in [21062, 21905), 0.002 otherwise.
+    let chance: f32 = if ctx.time_of_day >= 21062i64 && ctx.time_of_day < 21905i64 { 1.0f32 } else { 0.002f32 }
+    if rng.next_float() >= chance {
+        return
+    }
+    let hatch = match table.state_prop_num(old_state, "hatch") {
+        .Some(h) => h,
+        .None => 0i32,
+    }
+    if hatch < 2i32 {
+        if table.with_prop_num(old_state, "hatch", hatch + 1i32) is .Some(ns) {
+            let _ = rt_emit(mut world, pos, ns, mut out_edits)
+        }
+        return
+    }
+    let eggs = match table.state_prop_num(old_state, "eggs") {
+        .Some(e) => e,
+        .None => 1i32,
+    }
+    let _ = rt_emit(mut world, pos, table.ids.air, mut out_edits)
+    for i in 0..eggs {
+        out_effects.push(RandomTickEffect.TurtleHatch { pos, index: i.to_u32() })
+    }
+}
+
+priv fn rt_dried_ghast_tick(
+    world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut out_effects: Vec<RandomTickEffect>,
+) {
+    let hydration = match table.state_prop_num(old_state, "hydration") {
+        .Some(h) => h,
+        .None => 0i32,
+    }
+    if table.state_prop_true(old_state, "waterlogged") || hydration > 0i32 {
+        let _ = world
+        out_effects.push(RandomTickEffect.DriedGhastTick { pos })
+    }
+}
+
+priv fn rt_nether_portal_tick(
+    world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    ctx: RandomTickContext,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_effects: Vec<RandomTickEffect>,
+) {
+    if !ctx.do_mob_spawning || ctx.difficulty == 0u8 || ctx.dimension != 0u8 {
+        return
+    }
+    if rng.next_int_bounded(2000) >= ctx.difficulty.to_i32() {
+        return
+    }
+    let support = pos
+    loop (i: u32 = 0u32) {
+        if i > 128u32 {
+            return
+        }
+        if !table.state_name_is(world.get_block(support), "minecraft:nether_portal") {
+            break
+        }
+        support = xb_math.BlockPos.new(support.x, support.y - 1i32, support.z)
+        continue(i + 1u32)
+    }
+    let support_state = world.get_block(support)
+    let support_name = table.state_block_name(support_state)
+    let bare = if support_name.starts_with("minecraft:") { support_name[10..support_name.len()].clone() } else { support_name.clone() }
+    let force_never = bare == "bedrock" || bare == "glass" || bare == "tinted_glass" || bare == "moving_piston"
+        || bare == "repeater" || bare == "barrier" || bare == "chorus_flower" || bare == "scaffolding"
+        || bare.ends_with("_trapdoor") || bare.ends_with("copper_grate")
+    let force_always = bare == "soul_sand" || bare == "carved_pumpkin" || bare == "jack_o_lantern"
+        || bare == "redstone_lamp" || bare == "mud"
+    let only_other = bare == "cherry_leaves" || bare == "pale_oak_leaves" || bare == "firefly_bush"
+        || bare == "ice" || bare == "frosted_ice" || bare == "magma_block"
+    let valid = if force_never || only_other {
+        false
+    } else if force_always {
+        true
+    } else {
+        rt_sturdy(table, support_state) && table.light_emission(support_state) < 14u8
+    }
+    if !valid {
+        return
+    }
+    out_effects.push(RandomTickEffect.NetherPiglin { pos: xb_math.BlockPos.new(support.x, support.y + 1i32, support.z) })
+}
+
+priv fn rt_dripstone_tick(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_edits: Vec<BlockEditEvent>,
+    mut out_effects: Vec<RandomTickEffect>,
+) {
+    // Pointed dripstone: drip fluid roll then growth roll.
+    let rv1 = rng.next_float()
+    if rv1 <= 0.17578125f32 {
+        let top = pos
+        loop (i: i32 = 0i32) {
+            if i > 64i32 {
+                return
+            }
+            let up = top.offset(0, 1, 0)
+            if !table.state_name_is(world.get_block(up), "minecraft:pointed_dripstone") {
+                break
+            }
+            top = up
+            continue(i + 1i32)
+        }
+        let fluid_pos = top.offset(0, 1, 0)
+        if table.state_name_is(world.get_block(fluid_pos), "minecraft:dripstone_block") {
+            fluid_pos = fluid_pos.offset(0, 1, 0)
+        }
+        let fluid_state = world.get_block(fluid_pos)
+        let water = rt_is_water_source(table, fluid_state)
+        let lava = table.state_name_is(fluid_state, "minecraft:lava") && table.state_prop_num(fluid_state, "level") is .Some(0)
+        if water || lava {
+            let tip = pos
+            loop (i: i32 = 0i32) {
+                if i > 64i32 {
+                    return
+                }
+                let down = tip.offset(0, -1, 0)
+                if !table.state_name_is(world.get_block(down), "minecraft:pointed_dripstone") {
+                    break
+                }
+                tip = down
+                continue(i + 1i32)
+            }
+            let under = tip.offset(0, -1, 0)
+            let under_state = world.get_block(under)
+            let fillable = if water {
+                table.state_name_is(under_state, "minecraft:cauldron")
+                    || (table.state_name_is(under_state, "minecraft:water_cauldron")
+                        && (table.state_prop_num(under_state, "level") ?? 1i32) < 3i32)
+            } else {
+                table.state_name_is(under_state, "minecraft:cauldron")
+            }
+            if fillable {
+                let dist = tip.y - under.y
+                let delay = if dist < 0i32 { 50u32 } else { 50u32 + dist.to_u32() }
+                out_effects.push(RandomTickEffect.CauldronDrip { pos: under, delay_ticks: delay })
+            }
+        }
+    }
+    let rv = rng.next_float()
+    if rv >= 0.011377778f32 {
+        return
+    }
+    if !table.state_prop_is(old_state, "thickness", "tip") || !table.state_prop_is(old_state, "vertical_direction", "down") {
+        return
+    }
+    let above_pos = pos.offset(0, 1, 0)
+    if !table.state_name_is(world.get_block(above_pos), "minecraft:dripstone_block") {
+        return
+    }
+    if !rt_is_water_source(table, world.get_block(pos.offset(0, 2, 0))) {
+        return
+    }
+    let grow_pos = pos.offset(0, -1, 0)
+    if table.meta(world.get_block(grow_pos)).is_air {
+        let new_tip = table.with_prop(rt_default(table, "minecraft:pointed_dripstone"), "thickness", "tip") ?? old_state
+        let new_tip2 = table.with_prop(new_tip, "vertical_direction", "down") ?? new_tip
+        let _ = rt_emit(mut world, grow_pos, new_tip2, mut out_edits)
+        if table.with_prop(old_state, "thickness", "frustum") is .Some(ns) {
+            let _ = rt_emit(mut world, pos, ns, mut out_edits)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+/// Registry block ids resolved once at startup for the zero-allocation dispatch path.
+@derive(Copy, Eq, Show)
+pub struct RandomTickIds {
+    pub grass_block: u32,
+    pub mycelium: u32,
+    pub podzol: u32,
+    pub farmland: u32,
+    pub ice: u32,
+    pub snow: u32,
+    pub frosted_ice: u32,
+    pub fire: u32,
+    pub soul_fire: u32,
+    pub pointed_dripstone: u32,
+    pub turtle_egg: u32,
+    pub dried_ghast: u32,
+    pub redstone_ore: u32,
+    pub deepslate_redstone_ore: u32,
+    pub nether_portal: u32,
+    pub bamboo_sapling: u32,
+    pub bamboo: u32,
+    pub vine: u32,
+    pub mangrove_propagule: u32,
+    pub brown_mushroom: u32,
+    pub red_mushroom: u32,
+    pub warped_nylium: u32,
+    pub crimson_nylium: u32,
+    pub wheat: u32,
+    pub carrots: u32,
+    pub potatoes: u32,
+    pub beetroots: u32,
+    pub torchflower_crop: u32,
+    pub pumpkin_stem: u32,
+    pub melon_stem: u32,
+    pub nether_wart: u32,
+    pub pitcher_crop: u32,
+    pub sweet_berry_bush: u32,
+    pub sugar_cane: u32,
+    pub cactus: u32,
+    pub chorus_flower: u32,
+    pub cave_vines: u32,
+    pub kelp: u32,
+    pub weeping_vines: u32,
+    pub twisting_vines: u32,
+    pub cocoa: u32,
+    pub budding_amethyst: u32,
+    pub open_eyeblossom: u32,
+    pub closed_eyeblossom: u32,
+    pub potted_open_eyeblossom: u32,
+    pub potted_closed_eyeblossom: u32,
+    pub oak_sapling: u32,
+    pub spruce_sapling: u32,
+    pub birch_sapling: u32,
+    pub jungle_sapling: u32,
+    pub acacia_sapling: u32,
+    pub cherry_sapling: u32,
+    pub dark_oak_sapling: u32,
+    pub pale_oak_sapling: u32,
+    pub poplar_sapling: u32,
+}
+
+pub fn RandomTickIds.from_table(tbl: BlockSemanticsTable) -> RandomTickIds {
+    RandomTickIds {
+        grass_block: tbl.block_id_of_name("minecraft:grass_block"),
+        mycelium: tbl.block_id_of_name("minecraft:mycelium"),
+        podzol: tbl.block_id_of_name("minecraft:podzol"),
+        farmland: tbl.block_id_of_name("minecraft:farmland"),
+        ice: tbl.block_id_of_name("minecraft:ice"),
+        snow: tbl.block_id_of_name("minecraft:snow"),
+        frosted_ice: tbl.block_id_of_name("minecraft:frosted_ice"),
+        fire: tbl.block_id_of_name("minecraft:fire"),
+        soul_fire: tbl.block_id_of_name("minecraft:soul_fire"),
+        pointed_dripstone: tbl.block_id_of_name("minecraft:pointed_dripstone"),
+        turtle_egg: tbl.block_id_of_name("minecraft:turtle_egg"),
+        dried_ghast: tbl.block_id_of_name("minecraft:dried_ghast"),
+        redstone_ore: tbl.block_id_of_name("minecraft:redstone_ore"),
+        deepslate_redstone_ore: tbl.block_id_of_name("minecraft:deepslate_redstone_ore"),
+        nether_portal: tbl.block_id_of_name("minecraft:nether_portal"),
+        bamboo_sapling: tbl.block_id_of_name("minecraft:bamboo_sapling"),
+        bamboo: tbl.block_id_of_name("minecraft:bamboo"),
+        vine: tbl.block_id_of_name("minecraft:vine"),
+        mangrove_propagule: tbl.block_id_of_name("minecraft:mangrove_propagule"),
+        brown_mushroom: tbl.block_id_of_name("minecraft:brown_mushroom"),
+        red_mushroom: tbl.block_id_of_name("minecraft:red_mushroom"),
+        warped_nylium: tbl.block_id_of_name("minecraft:warped_nylium"),
+        crimson_nylium: tbl.block_id_of_name("minecraft:crimson_nylium"),
+        wheat: tbl.block_id_of_name("minecraft:wheat"),
+        carrots: tbl.block_id_of_name("minecraft:carrots"),
+        potatoes: tbl.block_id_of_name("minecraft:potatoes"),
+        beetroots: tbl.block_id_of_name("minecraft:beetroots"),
+        torchflower_crop: tbl.block_id_of_name("minecraft:torchflower_crop"),
+        pumpkin_stem: tbl.block_id_of_name("minecraft:pumpkin_stem"),
+        melon_stem: tbl.block_id_of_name("minecraft:melon_stem"),
+        nether_wart: tbl.block_id_of_name("minecraft:nether_wart"),
+        pitcher_crop: tbl.block_id_of_name("minecraft:pitcher_crop"),
+        sweet_berry_bush: tbl.block_id_of_name("minecraft:sweet_berry_bush"),
+        sugar_cane: tbl.block_id_of_name("minecraft:sugar_cane"),
+        cactus: tbl.block_id_of_name("minecraft:cactus"),
+        chorus_flower: tbl.block_id_of_name("minecraft:chorus_flower"),
+        cave_vines: tbl.block_id_of_name("minecraft:cave_vines"),
+        kelp: tbl.block_id_of_name("minecraft:kelp"),
+        weeping_vines: tbl.block_id_of_name("minecraft:weeping_vines"),
+        twisting_vines: tbl.block_id_of_name("minecraft:twisting_vines"),
+        cocoa: tbl.block_id_of_name("minecraft:cocoa"),
+        budding_amethyst: tbl.block_id_of_name("minecraft:budding_amethyst"),
+        open_eyeblossom: tbl.block_id_of_name("minecraft:open_eyeblossom"),
+        closed_eyeblossom: tbl.block_id_of_name("minecraft:closed_eyeblossom"),
+        potted_open_eyeblossom: tbl.block_id_of_name("minecraft:potted_open_eyeblossom"),
+        potted_closed_eyeblossom: tbl.block_id_of_name("minecraft:potted_closed_eyeblossom"),
+        oak_sapling: tbl.block_id_of_name("minecraft:oak_sapling"),
+        spruce_sapling: tbl.block_id_of_name("minecraft:spruce_sapling"),
+        birch_sapling: tbl.block_id_of_name("minecraft:birch_sapling"),
+        jungle_sapling: tbl.block_id_of_name("minecraft:jungle_sapling"),
+        acacia_sapling: tbl.block_id_of_name("minecraft:acacia_sapling"),
+        cherry_sapling: tbl.block_id_of_name("minecraft:cherry_sapling"),
+        dark_oak_sapling: tbl.block_id_of_name("minecraft:dark_oak_sapling"),
+        pale_oak_sapling: tbl.block_id_of_name("minecraft:pale_oak_sapling"),
+        poplar_sapling: tbl.block_id_of_name("minecraft:poplar_sapling"),
+    }
+}
+
+priv fn rt_is_sapling_bid(ids: RandomTickIds, bid: u32) -> bool {
+    bid == ids.oak_sapling || bid == ids.spruce_sapling || bid == ids.birch_sapling
+        || bid == ids.jungle_sapling || bid == ids.acacia_sapling || bid == ids.cherry_sapling
+        || bid == ids.dark_oak_sapling || bid == ids.pale_oak_sapling || bid == ids.poplar_sapling
+}
+
+priv fn rt_tick_single(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    features: TreeFeatureRegistry,
+    ids: RandomTickIds,
+    pos: xb_math.BlockPos,
+    min_y: i32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    mut rng: xb_rng.LegacyRandom,
+    ctx: RandomTickContext,
+    mut out_edits: Vec<BlockEditEvent>,
+    mut out_effects: Vec<RandomTickEffect>,
+) {
+    let state_id = world.get_block(pos)
+    let bid = table.block_id_of_state(state_id)
+    let meta = table.meta(state_id)
+    if !meta.random_ticking {
+        return
+    }
+    if bid == ids.grass_block || bid == ids.mycelium || bid == ids.podzol {
+        rt_soil_spread_tick(mut world, table, pos, state_id, min_y, light_opt, mut rng, mut out_edits)
+    } else if bid == ids.farmland {
+        rt_farmland_tick(mut world, table, pos, state_id, min_y, light_opt, ctx, mut out_edits)
+    } else if table.state_has_tag(state_id, BTAG_LEAVES) {
+        rt_leaves_tick(mut world, table, pos, state_id, ctx, mut out_edits, mut out_effects)
+    } else if bid == ids.ice {
+        rt_ice_tick(mut world, table, pos, state_id, min_y, light_opt, mut out_edits)
+    } else if bid == ids.snow {
+        rt_snow_tick(mut world, table, pos, state_id, min_y, light_opt, ctx, mut out_edits, mut out_effects)
+    } else if bid == ids.pointed_dripstone {
+        rt_dripstone_tick(mut world, table, pos, state_id, mut rng, mut out_edits, mut out_effects)
+    } else if bid == ids.turtle_egg {
+        rt_turtle_egg_tick(mut world, table, pos, state_id, mut rng, ctx, mut out_edits, mut out_effects)
+    } else if bid == ids.dried_ghast {
+        rt_dried_ghast_tick(world, table, pos, state_id, mut out_effects)
+    } else if bid == ids.redstone_ore || bid == ids.deepslate_redstone_ore {
+        rt_redstone_ore_tick(mut world, table, pos, state_id, mut out_edits)
+    } else if bid == ids.nether_portal {
+        rt_nether_portal_tick(world, table, pos, ctx, mut rng, mut out_effects)
+    } else if bid == ids.bamboo_sapling {
+        rt_bamboo_sapling_tick(mut world, table, pos, min_y, light_opt, mut rng, mut out_edits)
+    } else if bid == ids.bamboo {
+        rt_bamboo_stalk_tick(mut world, table, pos, state_id, min_y, light_opt, mut rng, mut out_edits)
+    } else if bid == ids.vine {
+        rt_vine_tick(mut world, table, pos, state_id, mut rng, ctx, mut out_edits)
+    } else if rt_is_sapling_bid(ids, bid) {
+        rt_sapling_tick(mut world, table, features, pos, state_id, min_y, light_opt, mut rng, mut out_edits)
+    } else if bid == ids.mangrove_propagule {
+        rt_propagule_tick(mut world, table, features, pos, state_id, mut rng, mut out_edits)
+    } else if bid == ids.brown_mushroom || bid == ids.red_mushroom {
+        rt_mushroom_tick(mut world, table, pos, state_id, mut rng, mut out_edits)
+    } else if bid == ids.warped_nylium || bid == ids.crimson_nylium {
+        rt_nylium_tick(mut world, table, pos, mut out_edits)
+    } else if bid == ids.wheat || bid == ids.carrots || bid == ids.potatoes
+        || bid == ids.beetroots || bid == ids.torchflower_crop
+    {
+        rt_crop_tick(mut world, table, pos, state_id, min_y, light_opt, mut rng, mut out_edits)
+    } else if bid == ids.pumpkin_stem || bid == ids.melon_stem {
+        rt_stem_tick(mut world, table, pos, state_id, min_y, light_opt, mut rng, mut out_edits)
+    } else if bid == ids.nether_wart {
+        rt_nether_wart_tick(mut world, table, pos, state_id, mut rng, mut out_edits)
+    } else if bid == ids.pitcher_crop {
+        rt_pitcher_tick(mut world, table, pos, state_id, min_y, light_opt, mut rng, mut out_edits)
+    } else if bid == ids.sweet_berry_bush {
+        rt_sweet_berry_tick(mut world, table, pos, state_id, min_y, light_opt, mut rng, mut out_edits)
+    } else if bid == ids.sugar_cane {
+        rt_sugar_cane_tick(mut world, table, pos, state_id, mut out_edits)
+    } else if bid == ids.cactus {
+        rt_cactus_tick(mut world, table, pos, state_id, mut rng, mut out_edits)
+    } else if bid == ids.chorus_flower {
+        rt_chorus_tick(mut world, table, pos, state_id, mut rng, ctx, mut out_edits)
+    } else if bid == ids.cave_vines {
+        rt_cave_vines_tick(mut world, table, pos, state_id, mut rng, mut out_edits)
+    } else if bid == ids.kelp {
+        rt_kelp_tick(mut world, table, pos, state_id, mut rng, mut out_edits)
+    } else if bid == ids.weeping_vines || bid == ids.twisting_vines {
+        rt_nether_vines_tick(mut world, table, pos, state_id, mut rng, mut out_edits)
+    } else if bid == ids.cocoa {
+        rt_cocoa_tick(mut world, table, pos, state_id, mut rng, mut out_edits)
+    } else if bid == ids.budding_amethyst {
+        rt_budding_amethyst_tick(mut world, table, pos, mut rng, mut out_edits)
+    } else if table.state_has_tag(state_id, BTAG_COPPER) {
+        rt_copper_tick(mut world, table, pos, state_id, mut rng, mut out_edits)
+    } else if bid == ids.open_eyeblossom || bid == ids.closed_eyeblossom {
+        let should_open = ctx.time_of_day >= 23000i64 || ctx.time_of_day < 13000i64
+        let is_open = bid == ids.open_eyeblossom
+        if should_open != is_open {
+            let twin = if is_open { ids.closed_eyeblossom } else { ids.open_eyeblossom }
+            let ts = rt_default(table, if is_open { "minecraft:closed_eyeblossom" } else { "minecraft:open_eyeblossom" })
+            if ts != 0u32 && table.block_id_of_state(ts) == twin {
+                let _ = rt_emit(mut world, pos, ts, mut out_edits)
+            }
+        }
+    } else if bid == ids.potted_open_eyeblossom || bid == ids.potted_closed_eyeblossom {
+        let should_open = ctx.time_of_day >= 23000i64 || ctx.time_of_day < 13000i64
+        let is_open = bid == ids.potted_open_eyeblossom
+        if should_open != is_open {
+            let ts = rt_default(table, if is_open { "minecraft:potted_closed_eyeblossom" } else { "minecraft:potted_open_eyeblossom" })
+            if ts != 0u32 {
+                let _ = rt_emit(mut world, pos, ts, mut out_edits)
+            }
+        }
+    }
+}
+
+/// Runs `random_tick_speed` data-driven random ticks inside `(cpos, section_idx)`.
+pub fn run_section_random_ticks_ctx(
+    mut world: xb_world_core.WorldMap,
+    table: BlockSemanticsTable,
+    features: TreeFeatureRegistry,
+    ids: RandomTickIds,
+    cpos: xb_math.ChunkPos,
+    section_idx: u64,
+    random_tick_speed: u32,
+    light_opt: Option<view xb_world_core.ChunkLightData>,
+    mut rng: xb_rng.LegacyRandom,
+    ctx: RandomTickContext,
+    mut out_edits: Vec<BlockEditEvent>,
+    mut out_effects: Vec<RandomTickEffect>,
+) {
+    if random_tick_speed == 0u32 {
+        return
+    }
+    let min_y: i32 = 0i32
+    let sec_base_y: i32 = 0i32
+    if world.get_chunk_view(cpos) is .Some(chunk) {
+        if section_idx >= chunk.sections.len() {
+            return
+        }
+        if chunk.sections[section_idx].has_only_air() {
+            return
+        }
+        min_y = chunk.min_y
+        sec_base_y = chunk.min_y + (section_idx * 16u64).to_i32()
+    } else {
+        return
+    }
+    let base_x = cpos.min_block_x()
+    let base_z = cpos.min_block_z()
+    for _ in 0u32..random_tick_speed {
+        let r = rng.next_int()
+        let lx = r & 15i32
+        let lz = (r >> 8i32) & 15i32
+        let ly = (r >> 16i32) & 15i32
+        let pos = xb_math.BlockPos.new(base_x + lx, sec_base_y + ly, base_z + lz)
+        rt_tick_single(
+            mut world,
+            table,
+            features,
+            ids,
+            pos,
+            min_y,
+            light_opt,
+            mut rng,
+            ctx,
+            mut out_edits,
+            mut out_effects,
+        )
+    }
+}

@@ -1,0 +1,325 @@
+/// Unit and VM fuzz tests for `xb_chatcolor`.
+namespace xb_chatcolor
+
+priv fn run_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    actor_name: str,
+    op_level: u8,
+    text: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 10u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.text_arg = xb_api.own_str(text)
+    handle_event(mut ctx)
+}
+
+test "abi_version matches HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+}
+
+test "all 16 named colors and single-char codes parse correctly" {
+    let names: Vec<str> = [
+        "black", "dark_blue", "dark_green", "dark_aqua",
+        "dark_red", "dark_purple", "gold", "gray",
+        "dark_gray", "blue", "green", "aqua",
+        "red", "light_purple", "yellow", "white",
+    ]
+    let chars: Vec<str> = [
+        "0", "1", "2", "3", "4", "5", "6", "7",
+        "8", "9", "a", "b", "c", "d", "e", "f",
+    ]
+    let expected: Vec<str> = [
+        "§0", "§1", "§2", "§3", "§4", "§5", "§6", "§7",
+        "§8", "§9", "§a", "§b", "§c", "§d", "§e", "§f",
+    ]
+    for i in 0u64..16u64 {
+        let by_name = parse_base_color(names[i])
+        assert by_name is .Some(c1) && c1 == expected[i]
+        let by_upper = parse_base_color(to_upper_ascii(names[i]))
+        assert by_upper is .Some(c2) && c2 == expected[i]
+        let by_char = parse_base_color(chars[i])
+        assert by_char is .Some(c3) && c3 == expected[i]
+        let by_char_up = parse_base_color(to_upper_ascii(chars[i]))
+        assert by_char_up is .Some(c4) && c4 == expected[i]
+    }
+    assert parse_base_color("not_a_color").is_none()
+    assert parse_base_color("g").is_none()
+    assert parse_base_color("").is_none()
+}
+
+test "all 5 modifiers combine and deduplicate" {
+    assert parse_modifier("bold") is .Some(m1) && m1 == "§l"
+    assert parse_modifier("l") is .Some(m2) && m2 == "§l"
+    assert parse_modifier("italic") is .Some(m3) && m3 == "§o"
+    assert parse_modifier("o") is .Some(m4) && m4 == "§o"
+    assert parse_modifier("underlined") is .Some(m5) && m5 == "§n"
+    assert parse_modifier("n") is .Some(m6) && m6 == "§n"
+    assert parse_modifier("strikethrough") is .Some(m7) && m7 == "§m"
+    assert parse_modifier("m") is .Some(m8) && m8 == "§m"
+    assert parse_modifier("obfuscated") is .Some(m9) && m9 == "§k"
+    assert parse_modifier("k") is .Some(m10) && m10 == "§k"
+    assert parse_modifier("sparkle").is_none()
+
+    let args: Vec<str> = ["aqua", "bold", "L", "italic", "n", "m", "obfuscated"]
+    let spec = parse_color_spec(args.view_of())
+    assert spec is .Ok(parsed) && parsed is .Style { code, display_name }
+        && code == "§b§l§o§n§m§k"
+        && display_name == "aqua+bold+italic+underlined+strikethrough+obfuscated"
+
+    let bad_args: Vec<str> = ["aqua", "sparkle"]
+    assert parse_color_spec(bad_args.view_of()).is_err()
+}
+
+test "strict hex color validation and normalization" {
+    assert parse_hex_color("#ff55aa") is .Some(c1) && c1 == "&#FF55AA"
+    assert parse_hex_color("#000000") is .Some(c2) && c2 == "&#000000"
+    assert parse_hex_color("#AbCdEf") is .Some(c3) && c3 == "&#ABCDEF"
+    assert parse_hex_color("#123456") is .Some(c4) && c4 == "&#123456"
+
+    assert parse_hex_color("#fff").is_none()
+    assert parse_hex_color("#12345").is_none()
+    assert parse_hex_color("#1234567").is_none()
+    assert parse_hex_color("#GGGGGG").is_none()
+    assert parse_hex_color("#12345z").is_none()
+    assert parse_hex_color("FF55AA").is_none()
+    assert parse_hex_color("#").is_none()
+    assert parse_hex_color("").is_none()
+
+    let hex_args: Vec<str> = ["#ff55aa", "o"]
+    let spec = parse_color_spec(hex_args.view_of())
+    assert spec is .Ok(parsed) && parsed is .Style { code, display_name }
+        && code == "&#FF55AA§o"
+        && display_name == "#FF55AA+italic"
+}
+
+test "rainbow preset cycles per codepoint and skips whitespace" {
+    assert apply_rainbow("a b", "") == "§ca §6b"
+    assert apply_rainbow("ABCDEFGH", "") == "§cA§6B§eC§aD§bE§9F§dG§cH"
+    assert apply_rainbow("Hi!", "§l") == "§c§lH§6§li§e§l!"
+    assert apply_chat_color("rainbow", "ab") == "§ca§6b"
+    assert apply_chat_color("rainbow§o", "ab") == "§c§oa§6§ob"
+    assert apply_chat_color("§b§l", "hi") == "§b§lhi"
+    assert apply_chat_color("", "hi") == "hi"
+}
+
+test "cc and chatcolor commands persist emit rejoin clear available reload" {
+    let ctx = xb_api.HotPluginContext.new("xb_chatcolor")
+
+    // Unrelated command is ignored
+    assert run_cmd(mut ctx, "Alice", 0u8, "/help") == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+    assert ctx.reply_text.is_empty()
+    assert ctx.actions.is_empty()
+
+    // Self set via /chatcolor with color + modifier
+    assert run_cmd(mut ctx, "Alice", 0u8, "/chatcolor aqua bold") == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("aqua+bold")
+    assert ctx.reply_text.contains("§b§lHello world!")
+    assert ctx.kv.get_view("cc:alice") is .Some(v1) && v1 == "§b§l"
+    assert ctx.actions.len() == 1
+    assert ctx.actions[0] is .SetChatColor { target_name, color_code }
+        && target_name == "Alice" && color_code == "§b§l"
+
+    // Query current color with bare /cc
+    assert run_cmd(mut ctx, "Alice", 0u8, "/cc") == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("§b§l")
+
+    // Hot-reload preserves kv state
+    ctx.reload_count = 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 11u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.kv.get_view("cc:alice") is .Some(v2) && v2 == "§b§l"
+
+    // Rejoin replays saved color case-insensitively
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 12u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("ALICE")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 1
+    assert ctx.actions[0] is .SetChatColor { target_name, color_code }
+        && target_name == "ALICE" && color_code == "§b§l"
+
+    // Non-op cannot change another player's color
+    assert run_cmd(mut ctx, "Alice", 0u8, "/cc Bob gold") == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("Permission denied")
+    assert ctx.kv.get_view("cc:bob").is_none()
+    assert ctx.actions.is_empty()
+
+    // Non-op cannot reload
+    assert run_cmd(mut ctx, "Alice", 1u8, "/cc reload") == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("Permission denied")
+
+    // Op (>= 2) sets another player's hex color + modifier
+    assert run_cmd(mut ctx, "Admin", 2u8, "/cc Bob #ff55aa italic") == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.kv.get_view("cc:bob") is .Some(v3) && v3 == "&#FF55AA§o"
+    assert ctx.actions.len() == 1
+    assert ctx.actions[0] is .SetChatColor { target_name, color_code }
+        && target_name == "Bob" && color_code == "&#FF55AA§o"
+
+    // Player whose name matches a color word (e.g. "red") can be targeted by op
+    assert run_cmd(mut ctx, "Admin", 2u8, "/cc red gold") == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.kv.get_view("cc:red") is .Some(vr) && vr == "§6"
+    assert ctx.actions.len() == 1
+    assert ctx.actions[0] is .SetChatColor { target_name, color_code }
+        && target_name == "red" && color_code == "§6"
+
+    // Invalid hex rejected without overwriting saved color
+    assert run_cmd(mut ctx, "Alice", 0u8, "/cc #12345Z") == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("Invalid hex")
+    assert ctx.kv.get_view("cc:alice") is .Some(v4) && v4 == "§b§l"
+    assert ctx.actions.is_empty()
+
+    // /cc available lists colors and modifiers
+    assert run_cmd(mut ctx, "Alice", 0u8, "/cc available") == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("aqua(b)")
+    assert ctx.reply_text.contains("rainbow")
+    assert ctx.reply_text.contains("#RRGGBB")
+    assert ctx.reply_text.contains("bold(l)")
+
+    // Op /cc reload reports saved count and reload_count
+    assert run_cmd(mut ctx, "Admin", 2u8, "/cc reload") == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.reply_text.contains("3 saved")
+    assert ctx.reply_text.contains("reloads=1")
+
+    // Rainbow preset + HOT_EVENT_CHAT_FORMAT
+    assert run_cmd(mut ctx, "Alice", 0u8, "/cc rainbow") == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.kv.get_view("cc:alice") is .Some(v5) && v5 == "rainbow"
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 15u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.meta_prefix = xb_api.own_str("[VIP] ")
+    ctx.text_arg = xb_api.own_str("hi")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text == "[VIP] Alice: §ch§6i"
+
+    // /cc clear removes key and emits empty color code
+    assert run_cmd(mut ctx, "Alice", 0u8, "/cc clear") == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.kv.get_view("cc:alice").is_none()
+    assert ctx.actions.len() == 1
+    assert ctx.actions[0] is .SetChatColor { target_name, color_code }
+        && target_name == "Alice" && color_code == ""
+
+    // /cc default on another player via op
+    assert run_cmd(mut ctx, "Admin", 2u8, "/cc Bob default") == xb_api.HOT_RET_ALLOW
+    assert ctx.handled_command
+    assert ctx.kv.get_view("cc:bob").is_none()
+    assert ctx.actions.len() == 1
+    assert ctx.actions[0] is .SetChatColor { target_name, color_code }
+        && target_name == "Bob" && color_code == ""
+
+    // Rejoin after clear emits no SetChatColor
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 20u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+}
+
+priv fn fuzz_player(idx: u64) -> str {
+    match idx % 4u64 {
+        0u64 => "Alice",
+        1u64 => "Bob",
+        2u64 => "Charlie",
+        _ => "Dana",
+    }
+}
+
+priv fn fuzz_color_cmd(op: u64) -> str {
+    match op % 10u64 {
+        0u64 => "/cc aqua",
+        1u64 => "/cc gold bold",
+        2u64 => "/cc #ff55aa italic",
+        3u64 => "/cc rainbow",
+        4u64 => "/cc clear",
+        5u64 => "/cc default",
+        6u64 => "/cc #12345z",
+        7u64 => "/cc bogus",
+        8u64 => "/cc available",
+        _ => "/chatcolor e n",
+    }
+}
+
+priv fn run_chatcolor_fuzz(ops: [u8]) -> (u64, u64, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_chatcolor")
+    let expected_set: Vec<bool> = [false, false, false, false]
+    let valid_changes: u64 = 0u64
+
+    for idx in 0u64..ops.len() {
+        let b = ops[idx].to_u64()
+        let p_idx = b % 4u64
+        let pname = fuzz_player(p_idx)
+        let action = (b / 4u64) % 12u64
+
+        if action < 10u64 {
+            let cmd = fuzz_color_cmd(action)
+            assert run_cmd(mut ctx, pname, 0u8, cmd) == xb_api.HOT_RET_ALLOW
+            assert ctx.handled_command
+            if action <= 3u64 || action == 9u64 {
+                expected_set[p_idx] = true
+                valid_changes += 1u64
+                assert ctx.actions.len() == 1
+            } else if action == 4u64 || action == 5u64 {
+                expected_set[p_idx] = false
+                valid_changes += 1u64
+                assert ctx.actions.len() == 1
+            } else {
+                assert ctx.actions.is_empty()
+            }
+        } else if action == 10u64 {
+            ctx.reload_count += 1u64
+            ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, idx, 1u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+        } else {
+            ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, idx, 1u64)
+            ctx.actor_id = p_idx + 1u64
+            ctx.actor_name = xb_api.own_str(pname)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            if expected_set[p_idx] {
+                assert ctx.actions.len() == 1
+            } else {
+                assert ctx.actions.is_empty()
+            }
+        }
+    }
+
+    (valid_changes, count_saved_colors(ctx), ctx.events_handled)
+}
+
+/// Pure-Blood VM-fuzzable determinism and reload-persistence invariant test.
+test "fuzz chatcolor persistence and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(48u64)
+    let r1 = run_chatcolor_fuzz(ops.view_of())
+    let r2 = run_chatcolor_fuzz(ops.view_of())
+    assert r1 == r2
+}
+
+test "apply_rainbow skips section codes and avoids double-wrapping formatted lines" {
+    assert apply_rainbow("§a§lhi", "") == "§a§l§ch§6i"
+    assert apply_rainbow("§eA §bB", "") == "§e§cA §b§6B"
+
+    let ctx = xb_api.HotPluginContext.new("xb_chatcolor")
+    assert run_cmd(mut ctx, "Alice", 0u8, "/cc rainbow") == xb_api.HOT_RET_ALLOW
+
+    // Already formatted by xb_chat -> leave reply_text empty so no double wrap!
+    ctx.prepare_event(xb_api.HOT_EVENT_CHAT_FORMAT, 20u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.meta_prefix = xb_api.own_str("&c[Admin] ")
+    ctx.text_arg = xb_api.own_str("§c[Admin] Alice: §ch§6i")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.reply_text.is_empty()
+}

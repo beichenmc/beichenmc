@@ -1,0 +1,620 @@
+/// Block logic for the Nether and the End.
+///
+/// `srv.world`, `srv.stage6` (block entities, redstone, fluids, scheduled ticks) and `srv.light`
+/// belong to the active dimension, normally the Overworld. `dim_enter` swaps another dimension's world and block
+/// state in, so placing, digging, containers and block ticks run there unchanged; `dim_leave` swaps
+/// them back. Code that names a dimension itself uses `dim_get_block` and friends, which know where
+/// each world currently is, or `dim_suspend` when it changes other dimensions.
+namespace xb_server
+
+/// Makes `dim` the active dimension. Returns false when it already is, or when another one is
+/// active; the caller leaves only after a true result.
+pub fn dim_enter(mut srv: ServerState, dim: xb_survival.SurvivalDim) -> bool {
+    let code = s8_dim_to_u8(dim)
+    if srv.active_dim != 0u8 || code == 0u8 {
+        return false
+    }
+    dim_swap(mut srv, code)
+    srv.active_dim = code
+    // Entities spawned by block logic belong to this dimension, until `dim_leave`.
+    srv.stage8.outer_dim = srv.stage8.pending_dim
+    srv.stage8.pending_dim = code
+    true
+}
+
+/// Dimension with code `code` (1 = Nether, 2 = End, else Overworld).
+priv fn dim_of_code(code: u8) -> xb_survival.SurvivalDim {
+    if code == 1u8 {
+        .Nether
+    } else if code == 2u8 {
+        .TheEnd
+    } else {
+        .Overworld
+    }
+}
+
+/// Makes the Overworld active and returns what was active, for `dim_resume`.
+pub fn dim_suspend(mut srv: ServerState) -> u8 {
+    let code = srv.active_dim
+    dim_leave(mut srv)
+    code
+}
+
+pub fn dim_resume(mut srv: ServerState, code: u8) {
+    let _ = dim_enter(mut srv, dim_of_code(code))
+}
+
+/// Makes the Overworld active again.
+pub fn dim_leave(mut srv: ServerState) {
+    let code = srv.active_dim
+    if code == 0u8 {
+        return
+    }
+    dim_swap(mut srv, code)
+    srv.active_dim = 0u8
+    srv.stage8.pending_dim = srv.stage8.outer_dim
+}
+
+priv fn dim_new_blocks(srv: ServerState, code: u8) -> Stage6State {
+    let reg: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let s = Stage6State.new_seeded(reg, srv.level_dat.seed + code.to_i64())
+    if code == 1u8 {
+        s.fluids.rules = xb_fluids.FluidDimensionRules.nether()
+    }
+    s
+}
+
+/// Exchanges the active world and block state with those stored for dimension `code`.
+priv fn dim_swap(mut srv: ServerState, code: u8) {
+    if code == 1u8 {
+        let other = std.mem.replace(mut srv.stage10.nether_world, xb_world_core.WorldMap.new())
+        srv.stage10.nether_world = std.mem.replace(mut srv.world, move other)
+    } else {
+        let other = std.mem.replace(mut srv.stage10.end_world, xb_world_core.WorldMap.new())
+        srv.stage10.end_world = std.mem.replace(mut srv.world, move other)
+    }
+    let stored = if code == 1u8 {
+        std.mem.replace(mut srv.stage10.nether_blocks, .None)
+    } else {
+        std.mem.replace(mut srv.stage10.end_blocks, .None)
+    }
+    let incoming = match move stored {
+        .Some(s) => move s,
+        .None => dim_new_blocks(srv, code),
+    }
+    // Minecart contents follow the cart's entity id, not a dimension.
+    incoming.cart_items = std.mem.replace(mut srv.stage6.cart_items, Map.new())
+    let outgoing = std.mem.replace(mut srv.stage6, move incoming)
+    let stored_light = if code == 1u8 {
+        std.mem.replace(mut srv.stage10.nether_light, .None)
+    } else {
+        std.mem.replace(mut srv.stage10.end_light, .None)
+    }
+    let incoming_light = match move stored_light {
+        .Some(l) => move l,
+        .None => dim_new_light(srv, code),
+    }
+    let outgoing_light = std.mem.replace(mut srv.light, move incoming_light)
+    if code == 1u8 {
+        srv.stage10.nether_blocks = .Some(move outgoing)
+        srv.stage10.nether_light = .Some(move outgoing_light)
+    } else {
+        srv.stage10.end_blocks = .Some(move outgoing)
+        srv.stage10.end_light = .Some(move outgoing_light)
+    }
+}
+
+priv fn dim_new_light(srv: ServerState, code: u8) -> xb_light.LightEngine {
+    let reg: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let opacity = build_light_opacity(reg, srv.stage10.bedrock_state_id, 0u32, 0u32)
+    if code == 1u8 {
+        xb_light.LightEngine.new(S10_NETHER_MIN_Y, S10_NETHER_SECTIONS, false, move opacity)
+    } else {
+        xb_light.LightEngine.new(S10_END_MIN_Y, S10_END_SECTIONS, true, move opacity)
+    }
+}
+
+@inline(always)
+pub fn dim_get_block(srv: ServerState, code: u8, pos: xb_math.BlockPos) -> u32 {
+    if code == srv.active_dim {
+        return srv.world.get_block(pos)
+    }
+    let slot = if code == 0u8 { srv.active_dim } else { code }
+    if slot == 1u8 {
+        srv.stage10.nether_world.get_block(pos)
+    } else {
+        srv.stage10.end_world.get_block(pos)
+    }
+}
+
+@inline(always)
+pub fn dim_has_chunk(srv: ServerState, code: u8, pos: xb_math.ChunkPos) -> bool {
+    if code == srv.active_dim {
+        return srv.world.contains_chunk(pos)
+    }
+    let slot = if code == 0u8 { srv.active_dim } else { code }
+    if slot == 1u8 {
+        srv.stage10.nether_world.contains_chunk(pos)
+    } else {
+        srv.stage10.end_world.contains_chunk(pos)
+    }
+}
+
+/// Whether mob, item or projectile `eid` is in the active dimension.
+priv fn in_active_dim(srv: ServerState, eid: i32) -> bool {
+    (srv.stage8.entity_dims.lookup(eid) ?? 0u8) == srv.active_dim
+}
+
+priv fn player_in_active_dim(srv: ServerState, conn_raw: u64) -> bool {
+    s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw)) == srv.active_dim
+}
+
+/// Connections that hold chunk `cpos` of the active dimension.
+priv fn active_block_viewers(srv: ServerState, cpos: xb_math.ChunkPos, mut out: Vec<u64>) {
+    if srv.active_dim == 0u8 {
+        srv.streamer.collect_viewers_of_chunk(cpos, mut out)
+        return
+    }
+    srv.stage10.dim_streamer.collect_viewers_of_chunk(cpos, mut out)
+    // The Nether and the End share that streamer.
+    loop (i: u64 = out.len()) {
+        if i == 0u64 { break }
+        if !player_in_active_dim(srv, out[i - 1u64]) {
+            let last = out.len() - 1u64
+            out[i - 1u64] = out[last]
+            let _ = out.pop() catch { NotFound => 0u64 }
+        }
+        continue(i - 1u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nether and End chunks: loading, generation, streaming, unloading
+// ---------------------------------------------------------------------------
+
+/// The terrain generator numbers biomes its own way. Maps each of its numbers to the registry id
+/// that clients, saves and commands use; empty when the registry is not loaded.
+priv fn generated_biome_ids(registry_names: [str]) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    if registry_names.is_empty() {
+        return ids
+    }
+    for number in 0u32..80u32 {
+        let name = xb_worldgen.biome_name_from_id(number)
+        let id = 0u32
+        for i in 0..registry_names.len() {
+            if registry_names[i] == name {
+                id = i.to_u32()
+            }
+        }
+        ids.push(id)
+    }
+    ids
+}
+
+/// Rewrites a generated chunk's biome numbers as registry ids.
+priv fn use_registry_biomes(mut col: xb_world_core.ChunkColumn, ids: [u32]) {
+    if ids.is_empty() {
+        return
+    }
+    for si in 0..col.sections.len() {
+        if col.sections[si].biomes.single_value() is .Some(number) {
+            let id = if number.to_u64() < ids.len() { ids[number.to_u64()] } else { 0u32 }
+            col.sections[si].biomes = xb_world_core.BiomePalette.single(id)
+            continue
+        }
+        for qy in 0..4u64 {
+            for qz in 0..4u64 {
+                for qx in 0..4u64 {
+                    let number = col.sections[si].get_biome(qx, qy, qz)
+                    let id = if number.to_u64() < ids.len() { ids[number.to_u64()] } else { 0u32 }
+                    let _ = col.sections[si].set_biome(qx, qy, qz, id)
+                }
+            }
+        }
+    }
+}
+
+/// Generates chunk `pos` of the active dimension `code` with the vanilla generator.
+priv fn dim_generate_chunk(mut srv: ServerState, code: u8, pos: xb_math.ChunkPos) {
+    let seed = srv.level_dat.seed
+    let stored = if code == 1u8 {
+        std.mem.replace(mut srv.stage10.nether_gen, .None)
+    } else {
+        std.mem.replace(mut srv.stage10.end_gen, .None)
+    }
+    let gen = match move stored {
+        .Some(g) => move g,
+        .None => {
+            let blocks = match srv.block_registry {
+                .Some(reg) => xb_worldgen.WorldgenBlocks.from_registry(reg),
+                .None => xb_worldgen.WorldgenBlocks.default_fallback(),
+            }
+            let kind: xb_worldgen.DimensionKind = if code == 1u8 { .Nether } else { .TheEnd }
+            xb_worldgen.WorldGenerator.new(seed, kind, move blocks)
+        },
+    }
+    let gc = xb_worldgen.generate_chunk(gen, pos.x, pos.z)
+    let items: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(ir) => .Some(ir),
+        .None => .None,
+    }
+    s9_populate_chest_markers(mut srv.stage6, srv.stage7.loot_reg, items, seed, gc.chest_markers.view_of())
+    let col = gc.chunk
+    use_registry_biomes(mut col, srv.gen_biome_ids.view_of())
+    srv.world.insert_chunk(move col)
+    if code == 1u8 {
+        srv.stage10.nether_gen = .Some(move gen)
+    } else {
+        srv.stage10.end_gen = .Some(move gen)
+    }
+}
+
+/// Loads chunk `pos` of the Nether (1) or End (2): from disk, from memory, or newly generated.
+pub fn dim_ensure_chunk(
+    mut srv: ServerState,
+    code: u8,
+    pos: xb_math.ChunkPos,
+) needs { std.sys.Fs } {
+    if code == 0u8 || dim_has_chunk(srv, code, pos) {
+        return
+    }
+    let dim = dim_of_code(code)
+    let resume = dim_suspend(mut srv)
+    if !persistence_load_dim_chunk(mut srv, dim, pos) {
+        if srv.block_registry.is_none() {
+            // Without block data there is no terrain to generate from.
+            if code == 1u8 {
+                s10_ensure_nether_chunk(mut srv.stage10, pos)
+            } else {
+                s10_ensure_end_chunk(mut srv.stage10, pos)
+            }
+        } else if dim_enter(mut srv, dim) {
+            dim_generate_chunk(mut srv, code, pos)
+            dim_leave(mut srv)
+        }
+        // Entities are stored apart from blocks, so a chunk without saved blocks can have some.
+        persistence_on_chunk_loaded(mut srv, dim, pos)
+    }
+    if dim_enter(mut srv, dim) {
+        game_event_index_chunk(mut srv, pos)
+        dim_leave(mut srv)
+    }
+    dim_resume(mut srv, resume)
+}
+
+/// Computes the light of a chunk of the active dimension when it has none yet.
+priv fn dim_ensure_light(mut srv: ServerState, pos: xb_math.ChunkPos) needs { xb_net.NetTransport } {
+    if srv.light.get_chunk_light(pos).is_some() {
+        return
+    }
+    srv.light.init_chunk(srv.world, pos)
+    let changed = srv.light.take_dirty_chunks()
+    for i in 0..changed.len() {
+        if changed[i].pos != pos {
+            send_light_update_to_viewers(mut srv, changed[i])
+        }
+    }
+}
+
+/// Starts streaming `dim` around a player whose client just dropped all its chunks.
+pub fn s10_send_dim_chunks(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    dim: xb_survival.SurvivalDim,
+    center_x: f64,
+    center_z: f64,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let resume = dim_suspend(mut srv)
+    let center = xb_math.ChunkPos.new(floor_to_i32(center_x) >> 4, floor_to_i32(center_z) >> 4)
+    srv.writer.clear()
+    xb_proto.SetChunkCacheCenter { x: center.x, z: center.z }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_CHUNK_CACHE_CENTER)
+
+    dim_stop_streams(mut srv, conn_id.raw)
+    let entered = std.mem.replace(mut srv.stream_entered_buf, [])
+    entered.clear()
+    let vd = match srv.sessions.get_view(conn_id.raw) {
+        .Some(ps) => player_view_distance(srv, ps),
+        .None => srv.config.clamped_view_distance(),
+    }
+    if dim == .Overworld {
+        srv.streamer.add_player(conn_id.raw, center, vd, mut entered)
+        for i in 0..entered.len() {
+            let _ = srv.tickets.add_ticket(entered[i], .PlayerView, .None)
+        }
+        let batch = std.mem.replace(mut srv.stream_send_buf, [])
+        batch.clear()
+        srv.streamer.pop_send_batch(conn_id.raw, 9u64, mut batch)
+        for i in 0..batch.len() {
+            ensure_chunk_loaded(mut srv, batch[i])
+        }
+        let _ = send_chunk_batch_to_player(mut srv, conn_id, batch.view_of())
+        batch.clear()
+        srv.stream_send_buf = move batch
+    } else {
+        srv.stage10.dim_streamer.add_player(conn_id.raw, center, vd, mut entered)
+        // The chunk under the player first; the rest follows tick by tick.
+        dim_stream_player(mut srv, conn_id.raw, s8_dim_to_u8(dim), 1u64)
+    }
+    entered.clear()
+    srv.stream_entered_buf = move entered
+    dim_resume(mut srv, resume)
+}
+
+/// Forgets which chunks a client holds, in every dimension.
+pub fn dim_stop_streams(mut srv: ServerState, conn_raw: u64) {
+    let left = std.mem.replace(mut srv.stream_left_buf, [])
+    left.clear()
+    srv.streamer.remove_player(conn_raw, mut left)
+    for i in 0..left.len() {
+        let _ = srv.tickets.remove_ticket(left[i], .PlayerView)
+    }
+    left.clear()
+    srv.stage10.dim_streamer.remove_player(conn_raw, mut left)
+    left.clear()
+    srv.stream_left_buf = move left
+}
+
+/// Unloads secondary-dimension chunks: saves dirty chunks, suspends entities, and removes blocks/light.
+pub fn dim_unload_chunks(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    keys: [i64],
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    if keys.is_empty() || dim == .Overworld {
+        return
+    }
+    let code_u8 = s8_dim_to_u8(dim)
+    let resume_dim = dim_suspend(mut srv)
+    let any_dirty = false
+    for i in 0..keys.len() {
+        let key = keys[i]
+        match dim {
+            .Nether => {
+                if srv.stage10.nether_world.chunks.get_view(key) is .Some(c) && c.dirty {
+                    any_dirty = true
+                }
+            },
+            .TheEnd => {
+                if srv.stage10.end_world.chunks.get_view(key) is .Some(c) && c.dirty {
+                    any_dirty = true
+                }
+            },
+            .Overworld => {},
+        }
+    }
+    if any_dirty && srv.anvil.is_some() {
+        if persistence_save_dimension_chunks(mut srv) is .Err(e) {
+            srv.log_line("dimension save error before unload: $e")
+        }
+    }
+    let unload_keys: Vec<i64> = Vec.new()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let still_dirty = match dim {
+            .Nether => srv.stage10.nether_world.chunks.get_view(key) is .Some(c) && c.dirty,
+            .TheEnd => srv.stage10.end_world.chunks.get_view(key) is .Some(c) && c.dirty,
+            .Overworld => false,
+        }
+        if srv.anvil.is_some() && still_dirty {
+            continue
+        }
+        unload_keys.push(key)
+    }
+    if !unload_keys.is_empty() {
+        persistence_suspend_chunk_entities(mut srv, code_u8, unload_keys.view_of())
+        for i in 0..unload_keys.len() {
+            let cpos = xb_math.ChunkPos.unpack_long(unload_keys[i])
+            persistence_stash_chunk_memory(mut srv, dim, cpos)
+        }
+        for i in 0..unload_keys.len() {
+            let cpos = xb_math.ChunkPos.unpack_long(unload_keys[i])
+            match dim {
+                .Nether => { let _ = srv.stage10.nether_world.unload_chunk(cpos) },
+                .TheEnd => { let _ = srv.stage10.end_world.unload_chunk(cpos) },
+                .Overworld => {},
+            }
+        }
+        if dim_enter(mut srv, dim) {
+            for i in 0..unload_keys.len() {
+                let cpos = xb_math.ChunkPos.unpack_long(unload_keys[i])
+                srv.light.unload_chunk(cpos)
+                stage6_unload_chunk(mut srv, cpos)
+            }
+            dim_leave(mut srv)
+        }
+    }
+    dim_resume(mut srv, resume_dim)
+}
+
+/// Moves a player's window in the Nether or End to the chunk they walked into.
+priv fn dim_move_center(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    dim: xb_survival.SurvivalDim,
+    center: xb_math.ChunkPos,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let entered = std.mem.replace(mut srv.stream_entered_buf, [])
+    let left_loaded = std.mem.replace(mut srv.stream_left_buf, [])
+    let left_pending = std.mem.replace(mut srv.stream_left_pending_buf, [])
+    entered.clear()
+    left_loaded.clear()
+    left_pending.clear()
+    if srv.stage10.dim_streamer.update_player_center_split(
+        conn_id.raw,
+        center,
+        mut entered,
+        mut left_loaded,
+        mut left_pending,
+    ) {
+        srv.writer.clear()
+        xb_proto.SetChunkCacheCenter { x: center.x, z: center.z }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_CHUNK_CACHE_CENTER)
+        for i in 0..left_loaded.len() {
+            srv.writer.clear()
+            xb_proto.ForgetLevelChunk { pos: left_loaded[i] }.encode(mut srv.writer)
+            let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_FORGET_LEVEL_CHUNK)
+        }
+        let code_u8 = s8_dim_to_u8(dim)
+        let cand_keys: Vec<i64> = Vec.new()
+        for i in 0..left_loaded.len() {
+            let cpos = left_loaded[i]
+            let key = cpos.pack_long()
+            let is_forced = match srv.stage7.forced_chunks.get_view(code_u8.to_i64()) {
+                .Some(fs) => fs.contains(key),
+                .None => false,
+            }
+            if is_forced || s10_dim_chunk_ticketed(srv, dim, key) {
+                continue
+            }
+            let viewers: Vec<u64> = Vec.new()
+            srv.stage10.dim_streamer.collect_viewers_of_chunk(cpos, mut viewers)
+            let used = false
+            for vi in 0..viewers.len() {
+                let vc = viewers[vi]
+                if vc != conn_id.raw && stage10_player_dim(srv.stage10, vc) == dim {
+                    used = true
+                    break
+                }
+            }
+            if !used {
+                cand_keys.push(key)
+            }
+        }
+        if !cand_keys.is_empty() {
+            dim_unload_chunks(mut srv, dim, cand_keys.view_of())
+        }
+        s10_enforce_dim_chunk_bound(mut srv, dim)
+    }
+    entered.clear()
+    left_loaded.clear()
+    left_pending.clear()
+    srv.stream_entered_buf = move entered
+    srv.stream_left_buf = move left_loaded
+    srv.stream_left_pending_buf = move left_pending
+}
+
+/// Sends a player the next chunks of dimension `code`. At most `max_new` chunks that are not in
+/// memory are loaded or generated. Returns how many were.
+priv fn dim_stream_player(
+    mut srv: ServerState,
+    conn_raw: u64,
+    code: u8,
+    max_new: u64,
+) -> u64 needs { std.sys.Fs, xb_net.NetTransport } {
+    let waiting = match srv.stage10.dim_streamer.get_player_view(conn_raw) {
+        .Some(p) => !p.pending_send.is_empty(),
+        .None => false,
+    }
+    if !waiting {
+        return 0u64
+    }
+    let conn_id = xb_net.ConnId { raw: conn_raw }
+    let resume = dim_suspend(mut srv)
+    let batch = std.mem.replace(mut srv.stream_send_buf, [])
+    batch.clear()
+    let loaded = 0u64
+    let limit = match srv.stage10.dim_streamer.get_player_view(conn_raw) {
+        .Some(p) => p.desired_chunks_per_tick.to_u64(),
+        .None => 0u64,
+    }
+    while batch.len() < limit {
+        let next: Option<xb_math.ChunkPos> = match srv.stage10.dim_streamer.get_player_view(conn_raw) {
+            .Some(p) => if p.pending_send.is_empty() { .None } else { .Some(p.pending_send[0]) },
+            .None => .None,
+        }
+        let .Some(pos) = next else { break }
+        if !dim_has_chunk(srv, code, pos) {
+            if loaded >= max_new {
+                break
+            }
+            loaded += 1u64
+            dim_ensure_chunk(mut srv, code, pos)
+        }
+        srv.stage10.dim_streamer.pop_send_batch(conn_raw, 1u64, mut batch)
+    }
+    if !batch.is_empty() && dim_enter(mut srv, dim_of_code(code)) {
+        srv.writer.clear()
+        xb_proto.ChunkBatchStart {}.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_START)
+        for i in 0..batch.len() {
+            dim_ensure_light(mut srv, batch[i])
+            let pkt = std.bytes.Bytes.with_capacity(8192)
+            xb_compat.encode_varint(xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT.cast_unsigned(), mut pkt)
+            let bes = s6_chunk_block_entity_wires(srv, batch[i])
+            if srv.world.get_chunk_view(batch[i]) is .Some(col) {
+                match srv.light.get_chunk_light(batch[i]) {
+                    .Some(ld) => xb_world_core.encode_level_chunk_with_light_body_with_light_bes(col, ld, bes.view_of(), mut pkt),
+                    .None => xb_world_core.encode_level_chunk_with_light_body_bes(col, bes.view_of(), mut pkt),
+                }
+            }
+            let _ = send_raw_packet(mut srv, conn_id, pkt.view_of())
+        }
+        srv.writer.clear()
+        xb_proto.ChunkBatchFinished { batch_size: batch.len().to_i32() }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED)
+        dim_leave(mut srv)
+    }
+    batch.clear()
+    srv.stream_send_buf = move batch
+    dim_resume(mut srv, resume)
+    loaded
+}
+
+/// Continues every chunk stream in the Nether and the End; generation is limited per tick.
+priv fn dim_flush_streams(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    if srv.stage10.dim_streamer.player_count() == 0u64 {
+        return
+    }
+    let budget = S9_DEFAULT_MAX_CHUNKS_PER_TICK
+    let n = srv.play_conns.len()
+    for i in 0..n {
+        let cid = srv.play_conns.items_view()[i]
+        let code = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+        if code == 0u8 {
+            continue
+        }
+        let used = dim_stream_player(mut srv, cid, code, budget)
+        budget = if used >= budget { 0u64 } else { budget - used }
+    }
+}
+
+/// Drops the block state and light of chunks removed from dimension `code`.
+priv fn dim_forget_chunks(mut srv: ServerState, code: u8, keys: [i64]) needs { xb_net.NetTransport } {
+    persistence_suspend_chunk_entities(mut srv, code, keys)
+    if keys.is_empty() || !dim_enter(mut srv, dim_of_code(code)) {
+        return
+    }
+    for i in 0..keys.len() {
+        let pos = xb_math.ChunkPos.unpack_long(keys[i])
+        srv.light.unload_chunk(pos)
+        stage6_unload_chunk(mut srv, pos)
+    }
+    dim_leave(mut srv)
+}
+
+/// Runs one block tick in each of the Nether and End that has loaded block state.
+priv fn step_other_dimensions(mut srv: ServerState) needs { xb_net.NetTransport } {
+    for code in 1u8..3u8 {
+        let used = if code == 1u8 {
+            srv.stage10.nether_blocks.is_some() && !srv.stage10.nether_world.chunks.is_empty()
+        } else {
+            srv.stage10.end_blocks.is_some() && !srv.stage10.end_world.chunks.is_empty()
+        }
+        if !used {
+            continue
+        }
+        let dim: xb_survival.SurvivalDim = if code == 1u8 { .Nether } else { .TheEnd }
+        if dim_enter(mut srv, dim) {
+            step_stage6_tick(mut srv)
+            dim_leave(mut srv)
+        }
+    }
+}

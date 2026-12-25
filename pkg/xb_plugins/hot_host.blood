@@ -1,0 +1,1731 @@
+/// Tier-B hot-reload dynamic plugin host manager backed by `dl_host.c` and `std.hot`.
+///
+/// Function pointers for `xb_plugin_on_event` are resolved once on load/reload
+/// and cached per plugin so hot-path event dispatch performs zero `dlsym` calls.
+namespace xb_plugins
+
+pub extern service HotDl {
+    fn open(path: std.ffi.CStr) -> u64 = "xb_hot_open";
+    fn abi_version(lib: u64) -> u32 = "xb_hot_abi_version";
+    fn resolve_on_event(lib: u64) -> u64 = "xb_hot_resolve_on_event";
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 = "xb_hot_invoke_on_event";
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 = "xb_hot_invoke_unguarded";
+    fn close(lib: u64) -> i32 = "xb_hot_close";
+    fn last_error(mut buf: [u8]) -> u64 = "xb_hot_last_error";
+    fn pack_http_start(pack_dir: std.ffi.CStr, sha1_hex: std.ffi.CStr, port: u16) -> u64 = "xb_hot_pack_http_start";
+    fn pack_http_stop(handle: u64) -> i32 = "xb_hot_pack_http_stop";
+}
+
+/// Tag bit (`1 << 62`) distinguishing loopback pack HTTP server handles from `dlopen` handles.
+pub const PACK_HTTP_HANDLE_TAG: u64 = 0x4000_0000_0000_0000u64
+priv const PACK_HTTP_START_PREFIX: str = "xb-internal://pack-http/start?"
+
+/// Maximum faults within `QUARANTINE_WINDOW_TICKS` before a plugin/mod slot is quarantined.
+pub const QUARANTINE_FAULT_THRESHOLD: u64 = 3u64
+/// Rolling fault window length (1200 ticks = 60s at 20 TPS).
+pub const QUARANTINE_WINDOW_TICKS: u64 = 1200u64
+/// Maximum previous revisions retained in each slot's auto-rollback ring.
+pub const RELOAD_RING_CAP: u64 = 8u64
+/// Bounded ring capacity for operator safety notices (`[QUARANTINE]`, `[ROLLBACK]`, `[BUDGET]`).
+pub const MAX_SAFETY_NOTICES: u64 = 128u64
+/// Default post-reload verification window in ticks (5s at 20 TPS).
+pub const DEFAULT_VERIFY_WINDOW_TICKS: u64 = 100u64
+/// Default threshold for warning about live/total `dlopen` churn.
+pub const DEFAULT_DLOPEN_BUDGET_WARN_AT: u64 = 64u64
+
+priv fn hex_nibble_lower(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn hex_nibble_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(10u8 + (b - 'a')) }
+    else if b >= 'A' && b <= 'F' { .Some(10u8 + (b - 'A')) }
+    else { .None }
+}
+
+priv fn uri_encode_component(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '/' || b == ':'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_nibble_lower((b >> 4u8) & 0x0Fu8))
+            out.push_byte(hex_nibble_lower(b & 0x0Fu8))
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn uri_decode_component(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' && i + 2u64 < s.len() {
+            if hex_nibble_val(s.byte(i + 1u64)) is .Some(hi) {
+                if hex_nibble_val(s.byte(i + 2u64)) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Formats the internal `HotLoader.open(...)` URI that starts the loopback resource pack HTTP server.
+pub fn pack_http_start_uri(pack_dir: str, sha1_hex: str, port: u16) -> str {
+    let enc_dir = uri_encode_component(pack_dir)
+    let enc_sha1 = uri_encode_component(sha1_hex)
+    "${PACK_HTTP_START_PREFIX}dir=$enc_dir&sha1=$enc_sha1&port=$port"
+}
+
+/// Returns `true` when `handle` is a tagged loopback resource pack HTTP server handle.
+pub fn is_pack_http_handle(handle: u64) -> bool {
+    (handle & PACK_HTTP_HANDLE_TAG) != 0u64
+}
+
+/// Extracts the bound TCP port from a tagged pack HTTP handle, or `0` if untagged.
+pub fn pack_http_handle_port(handle: u64) -> u16 {
+    if !is_pack_http_handle(handle) {
+        return 0u16
+    }
+    ((handle >> 32u64) & 0xFFFFu64).to_u16()
+}
+
+priv fn parse_pack_http_start_uri(uri: str) -> Option<(str, str, u16)> {
+    if !uri.starts_with(PACK_HTTP_START_PREFIX) {
+        return .None
+    }
+    let query = uri[PACK_HTTP_START_PREFIX.len()..uri.len()].clone()
+    let dir = ""
+    let sha1 = ""
+    let port: u16 = 0u16
+    let parts = query.split("&")
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.starts_with("dir=") {
+            dir = uri_decode_component(seg[4u64..seg.len()])
+        } else if seg.starts_with("sha1=") {
+            sha1 = uri_decode_component(seg[5u64..seg.len()])
+        } else if seg.starts_with("port=") {
+            let p_str = seg[5u64..seg.len()]
+            let parsed = std.num.parse_u64(p_str) catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow { .. } => return .None,
+            }
+            if parsed > 65535u64 {
+                return .None
+            }
+            port = parsed.to_u16()
+        }
+    }
+    if dir.is_empty() {
+        return .None
+    }
+    .Some((dir, sha1, port))
+}
+
+/// Internal Blood service seam wrapping `HotDl` so unit tests can substitute
+/// a mock loader (Blood `layer`s cannot target an `extern service` directly).
+pub service HotLoader {
+    fn open(path: str) -> u64;
+    fn abi_version(lib: u64) -> u32;
+    fn resolve_on_event(lib: u64) -> u64;
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32;
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32;
+    fn close(lib: u64) -> i32;
+    fn last_error() -> str;
+}
+
+pub layer HotLoader.Native: HotLoader needs { HotDl } {
+    fn open(path: str) -> u64 {
+        provide { std.mem.Arena } {
+            if path.starts_with(PACK_HTTP_START_PREFIX) {
+                let .Some((dir, sha1, port)) = parse_pack_http_start_uri(path) else {
+                    return 0u64
+                }
+                let cdir = try {
+                    std.ffi.CStr.from_str(dir)?
+                } catch {
+                    std.Malformed { .. } => return 0u64,
+                }
+                let csha1 = try {
+                    std.ffi.CStr.from_str(sha1)?
+                } catch {
+                    std.Malformed { .. } => return 0u64,
+                }
+                return HotDl.pack_http_start(cdir, csha1, port)
+            }
+            let cpath = try {
+                std.ffi.CStr.from_str(path)?
+            } catch {
+                std.Malformed { .. } => {
+                    return 0u64
+                }
+            }
+            HotDl.open(cpath)
+        }
+    }
+    fn abi_version(lib: u64) -> u32 { HotDl.abi_version(lib) }
+    fn resolve_on_event(lib: u64) -> u64 { HotDl.resolve_on_event(lib) }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        HotDl.invoke_on_event(fn_ptr, ctx_handle)
+    }
+    fn invoke_unguarded(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        HotDl.invoke_unguarded(fn_ptr, ctx_handle)
+    }
+    fn close(lib: u64) -> i32 {
+        if is_pack_http_handle(lib) {
+            HotDl.pack_http_stop(lib)
+        } else {
+            HotDl.close(lib)
+        }
+    }
+    fn last_error() -> str { read_last_error() }
+}
+
+/// Pure-Blood no-op loader for deterministic tests without C FFI.
+pub layer HotLoader.Noop: HotLoader {
+    fn open(_path: str) -> u64 { 0u64 }
+    fn abi_version(_lib: u64) -> u32 { 0u32 }
+    fn resolve_on_event(_lib: u64) -> u64 { 0u64 }
+    fn invoke_on_event(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "noop loader" }
+}
+
+@derive(Show)
+pub struct HotPluginSummary {
+    pub name: str,
+    pub path: str,
+    pub reload_count: u64,
+    pub events_handled: u64,
+    pub revision: u64,
+    pub quarantined: bool,
+    pub fault_count: u64,
+    pub ring_depth: u64,
+    pub schema_verified: bool,
+    pub is_mod: bool,
+}
+
+/// Rich player & metadata snapshot copied into `HotPluginContext` for v2 events.
+pub struct HotActorMeta {
+    pub actor_id: u64,
+    pub actor_name: str,
+    pub actor_uuid: str,
+    pub actor_op_level: u8,
+    pub actor_gamemode: u8,
+    pub actor_health: f32,
+    pub pos_x: f64,
+    pub pos_y: f64,
+    pub pos_z: f64,
+    pub meta_prefix: str,
+    pub meta_suffix: str,
+    pub meta_chat_color: str,
+    pub actor_inventory_snap: str,
+    pub online_players: Vec<str>,
+}
+
+pub fn HotActorMeta.empty() -> HotActorMeta {
+    HotActorMeta {
+        actor_id: 0u64,
+        actor_name: "",
+        actor_uuid: "",
+        actor_op_level: 0u8,
+        actor_gamemode: 0u8,
+        actor_health: 20.0f32,
+        pos_x: 0.0,
+        pos_y: 0.0,
+        pos_z: 0.0,
+        meta_prefix: "",
+        meta_suffix: "",
+        meta_chat_color: "",
+        actor_inventory_snap: "",
+        online_players: [],
+    }
+}
+
+pub fn HotActorMeta.basic(actor_id: u64, actor_name: str) -> HotActorMeta {
+    HotActorMeta {
+        actor_id,
+        actor_name: xb_api.own_str(actor_name),
+        actor_uuid: "",
+        actor_op_level: 0u8,
+        actor_gamemode: 0u8,
+        actor_health: 20.0f32,
+        pos_x: 0.0,
+        pos_y: 0.0,
+        pos_z: 0.0,
+        meta_prefix: "",
+        meta_suffix: "",
+        meta_chat_color: "",
+        actor_inventory_snap: "",
+        online_players: [],
+    }
+}
+
+/// Result returned from `dispatch_command_with_meta`.
+@derive(Show)
+pub struct CommandDispatchResult {
+    pub handled: bool,
+    pub decision: xb_api.EventDecision,
+    pub reply_text: str,
+}
+
+/// Deep snapshot of persistent `HotPluginContext` state captured before a live reload.
+pub struct ContextStateSnapshot {
+    pub counters: Map<str, i64>,
+    pub flags: Map<str, bool>,
+    pub kv: Map<str, str>,
+    pub persisted_data: Map<str, str>,
+    pub scores: Map<str, i64>,
+    pub lists: Map<str, Vec<str>>,
+    pub blobs: Map<str, Vec<u8>>,
+    pub arena_round: u64,
+    pub arena_ticks_left: u64,
+    pub arena_tagger_id: u64,
+    pub arena_players: Vec<u64>,
+}
+
+priv fn clone_str_i64_map(src: Map<str, i64>) -> Map<str, i64> {
+    let out: Map<str, i64> = Map.new()
+    let keys = src.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if src.lookup(k) is .Some(v) {
+            out.insert(xb_api.own_str(k), v)
+        }
+    }
+    out
+}
+
+priv fn clone_str_bool_map(src: Map<str, bool>) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    let keys = src.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if src.lookup(k) is .Some(v) {
+            out.insert(xb_api.own_str(k), v)
+        }
+    }
+    out
+}
+
+priv fn clone_str_str_map(src: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let keys = src.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if src.lookup(k) is .Some(v) {
+            out.insert(xb_api.own_str(k), xb_api.own_str(v))
+        }
+    }
+    out
+}
+
+priv fn clone_str_vec_map(src: Map<str, Vec<str>>) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    let keys = src.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if src.get_view(k) is .Some(vs) {
+            out.insert(xb_api.own_str(k), xb_api.own_str_vec(vs.view_of()))
+        }
+    }
+    out
+}
+
+priv fn clone_str_bytes_map(src: Map<str, Vec<u8>>) -> Map<str, Vec<u8>> {
+    let out: Map<str, Vec<u8>> = Map.new()
+    let keys = src.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if src.get_view(k) is .Some(bs) {
+            out.insert(xb_api.own_str(k), xb_api.own_bytes(bs.view_of()))
+        }
+    }
+    out
+}
+
+priv fn clone_u64_vec(src: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+pub fn snapshot_context_state(ctx: xb_api.HotPluginContext) -> ContextStateSnapshot {
+    ContextStateSnapshot {
+        counters: clone_str_i64_map(ctx.counters),
+        flags: clone_str_bool_map(ctx.flags),
+        kv: clone_str_str_map(ctx.kv),
+        persisted_data: clone_str_str_map(ctx.persisted_data),
+        scores: clone_str_i64_map(ctx.scores),
+        lists: clone_str_vec_map(ctx.lists),
+        blobs: clone_str_bytes_map(ctx.blobs),
+        arena_round: ctx.arena_round,
+        arena_ticks_left: ctx.arena_ticks_left,
+        arena_tagger_id: ctx.arena_tagger_id,
+        arena_players: clone_u64_vec(ctx.arena_players.view_of()),
+    }
+}
+
+pub fn restore_context_state(mut ctx: xb_api.HotPluginContext, snap: ContextStateSnapshot) {
+    ctx.counters = clone_str_i64_map(snap.counters)
+    ctx.flags = clone_str_bool_map(snap.flags)
+    ctx.kv = clone_str_str_map(snap.kv)
+    ctx.persisted_data = clone_str_str_map(snap.persisted_data)
+    ctx.scores = clone_str_i64_map(snap.scores)
+    ctx.lists = clone_str_vec_map(snap.lists)
+    ctx.blobs = clone_str_bytes_map(snap.blobs)
+    ctx.arena_round = snap.arena_round
+    ctx.arena_ticks_left = snap.arena_ticks_left
+    ctx.arena_tagger_id = snap.arena_tagger_id
+    ctx.arena_players = clone_u64_vec(snap.arena_players.view_of())
+}
+
+/// Previous loaded plugin revision held in the bounded auto-rollback ring.
+pub struct PluginRevision {
+    pub lib_handle: u64,
+    pub on_event_fn: u64,
+    pub path: str,
+    pub revision: u64,
+    pub schema_verified: bool,
+    pub state_snapshot: ContextStateSnapshot,
+}
+
+struct HotPluginEntry {
+    name: str,
+    path: str,
+    lib_handle: u64,
+    on_event_fn: u64,
+    ctx_handle: u64,
+    revision: u64,
+    revision_ring: Vec<PluginRevision>,
+    fault_ticks: Vec<u64>,
+    total_faults: u64,
+    quarantined: bool,
+    quarantine_reason: str,
+    quarantined_at_tick: u64,
+    verify_pending: bool,
+    verify_until_tick: u64,
+    schema_verified: bool,
+    is_mod: bool,
+}
+
+/// Host-tracked item entry in a plugin-opened chest GUI menu.
+@derive(Show)
+pub struct HostMenuSlot {
+    pub item_name: str,
+    pub count: u8,
+    pub display_name: str,
+    pub lore: str,
+}
+
+/// Host-tracked open chest GUI menu for an online player.
+pub struct HostOpenMenu {
+    pub container_id: i32,
+    pub menu_id: str,
+    pub title: str,
+    pub rows: u8,
+    pub slots: Map<u8, HostMenuSlot>,
+}
+
+/// Host-tracked bossbar state emitted by plugins.
+@derive(Show)
+pub struct HostBossBar {
+    pub bar_id: str,
+    pub target: u64,
+    pub title: str,
+    pub progress: f32,
+    pub color: u8,
+    pub style: u8,
+}
+
+/// Host-tracked scoreboard team metadata emitted by plugins.
+@derive(Show)
+pub struct HostTeamMeta {
+    pub team_name: str,
+    pub display_name: str,
+    pub prefix: str,
+    pub suffix: str,
+    pub color: u8,
+    pub nametag_vis: u8,
+    pub members: Vec<str>,
+}
+
+/// Host-tracked display or NPC entity spawned by plugins.
+@derive(Show)
+pub struct HostDisplayEntity {
+    pub entity_id: i32,
+    pub entity_key: str,
+    pub entity_kind: str,
+    pub world: str,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub text: str,
+    pub scale: f32,
+    pub billboard: u8,
+    pub glowing: bool,
+}
+
+/// Host-tracked managed world metadata (default world + plugin-created worlds).
+pub struct HostWorldMeta {
+    pub name: str,
+    pub env: str,
+    pub generator: str,
+    pub seed: i64,
+    pub gamerules: Map<str, str>,
+    pub day_time: i64,
+    pub weather: str,
+    pub duration_ticks: i32,
+}
+
+/// Queued allowlisted outbound JSON POST request emitted by a `caps: []` plugin.
+@derive(Show)
+pub struct HostHttpRequest {
+    pub tag: str,
+    pub host: str,
+    pub url: str,
+    pub redacted_url: str,
+    pub json_body: str,
+    pub auth_header: str,
+    pub has_auth: bool,
+}
+
+/// Bounded redacted audit record for allowlisted and rejected HTTP egress attempts.
+@derive(Show)
+pub struct HostHttpAudit {
+    pub tag: str,
+    pub host: str,
+    pub redacted_url: str,
+    pub allowed: bool,
+    pub reason: str,
+    pub body_len: u64,
+}
+
+/// Per-viewer PlayerInfo/profile mask override (does not mutate global session state).
+@derive(Show)
+pub struct HostViewerProfileMask {
+    pub viewer: u64,
+    pub target_uuid: str,
+    pub display_name: str,
+    pub skin_value: str,
+    pub skin_signature: str,
+}
+
+/// Deferred plugin-requested structure placement drained in the Fs-capable flush phase.
+@derive(Show)
+pub struct PendingStructurePlace {
+    pub world: str,
+    pub structure_id: str,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub rotation: str,
+}
+
+pub struct HotPluginManager {
+    entries: Vec<HotPluginEntry>,
+    pub persisted_store: Map<str, Map<str, str>>,
+    pub dirty_persisted_plugins: Set<str>,
+    pub open_menus: Map<u64, HostOpenMenu>,
+    pub tab_headers: Map<u64, (str, str)>,
+    pub bossbars: Map<str, HostBossBar>,
+    pub sidebars: Map<u64, (str, Vec<str>)>,
+    pub sidebar_has_obj: Set<u64>,
+    pub team_metas: Map<str, HostTeamMeta>,
+    pub team_sent: Set<str>,
+    pub display_entities: Map<str, HostDisplayEntity>,
+    pub display_id_to_key: Map<i32, str>,
+    pub managed_worlds: Map<str, HostWorldMeta>,
+    pub player_worlds: Map<u64, str>,
+    pub http_allowlist: Vec<str>,
+    pub pending_http_posts: Vec<HostHttpRequest>,
+    pub http_egress_log: Vec<HostHttpAudit>,
+    pub suppressed_death_drops: Set<u64>,
+    pub death_loot_transfers: Map<u64, (i32, i32, i32)>,
+    pub viewer_profile_masks: Map<u64, Map<str, HostViewerProfileMask>>,
+    pub pending_structures: Vec<PendingStructurePlace>,
+    pub mod_runtime: xb_mod.ModRuntime,
+    pub safety_notices: Vec<str>,
+    pub verify_window_ticks: u64,
+    pub total_dlopen_count: u64,
+    pub live_dlopen_handles: u64,
+    pub dlopen_budget_warn_at: u64,
+    pub dlopen_budget_warned: bool,
+    pub require_schema_hash: bool,
+}
+
+/// Validates that `name` is a safe single-segment plugin identifier for on-disk KV files.
+pub fn is_safe_plugin_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    for i in 0..n {
+        let b = name.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_lower_host(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_ipv4_literal(host: str) -> bool {
+    if host.is_empty() { return false }
+    let has_dot = false
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b == 46u8 {
+            has_dot = true
+        } else if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    has_dot
+}
+
+/// Validates an outbound plugin HTTP egress URL strictly against HTTPS + configured host allowlist.
+/// Returns `.Ok(normalized_host)` on success, or `.Err(reason)` if blocked.
+pub fn validate_http_egress_url(url: str, allowlist: [str]) -> Result<str, str> {
+    if url.is_empty() || url.len() > 2048u64 {
+        return .Err("invalid_url_length")
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b >= 127u8 {
+            return .Err("invalid_url_chars")
+        }
+    }
+    if !url.starts_with("https://") {
+        return .Err("https_required")
+    }
+    let after = url[8..url.len()]
+    let end_auth = after.len()
+    for i in 0..after.len() {
+        let b = after.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            end_auth = i
+            break
+        }
+    }
+    let auth = after[0..end_auth]
+    if auth.is_empty() {
+        return .Err("missing_host")
+    }
+    if auth.contains("@") || auth.contains("[") || auth.contains("]") {
+        return .Err("disallowed_authority")
+    }
+    let host_raw = auth
+    let colon_opt: Option<u64> = try {
+        .Some(auth.find(":")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if colon_opt is .Some(ci) {
+        let port_str = auth[(ci + 1u64)..auth.len()]
+        if port_str != "443" {
+            return .Err("non_443_port_denied")
+        }
+        host_raw = auth[0..ci]
+    }
+    let host = ascii_lower_host(host_raw)
+    if host.is_empty() || host.starts_with(".") || host.ends_with(".") || host.contains("..") {
+        return .Err("invalid_host")
+    }
+    if host == "localhost" || is_ipv4_literal(host) {
+        return .Err("ip_or_localhost_denied")
+    }
+    for i in 0..allowlist.len() {
+        let allowed = ascii_lower_host(allowlist[i].trim())
+        if allowed.is_empty() { continue }
+        if host == allowed || host.ends_with(".$allowed") {
+            return .Ok(host)
+        }
+    }
+    .Err("host_not_allowlisted")
+}
+
+/// Redacts query strings and webhook tokens from URLs before logging or auditing.
+pub fn redact_http_url(url: str) -> str {
+    let base = url
+    let q_opt: Option<u64> = try {
+        .Some(base.find("?")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if q_opt is .Some(qi) {
+        base = base[0..qi]
+    }
+    let h_opt: Option<u64> = try {
+        .Some(base.find("#")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if h_opt is .Some(hi) {
+        base = base[0..hi]
+    }
+    let wh_opt: Option<u64> = try {
+        .Some(base.find("/webhooks/")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if wh_opt is .Some(wi) {
+        let after_wh = wi + 10u64
+        if after_wh < base.len() {
+            let tail = base[after_wh..base.len()]
+            let sl_opt: Option<u64> = try {
+                .Some(tail.find("/")?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            if sl_opt is .Some(si) {
+                let prefix = base[0..(after_wh + si + 1u64)]
+                return xb_api.own_str("${prefix}<redacted>")
+            }
+        }
+    }
+    xb_api.own_str(base)
+}
+
+@derive(Copy)
+struct OpenValidated {
+    lib_handle: u64,
+    on_event_fn: u64,
+    schema_verified: bool,
+}
+
+priv fn read_last_error() -> str needs { HotDl } {
+    let buf: Vec<u8> = Vec.with_capacity(512)
+    for _ in 0..512 {
+        buf.push(0u8)
+    }
+    let n = HotDl.last_error(mut buf.slice_mut(0, 512))
+    if n == 0u64 {
+        return "unknown dynamic loader error"
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(buf[i])
+    }
+    out.into_str_lossy()
+}
+
+priv fn open_cstr(path: str) -> Result<u64, str> needs { HotLoader } {
+    if path.is_empty() {
+        return .Err("plugin path cannot be empty")
+    }
+    if path.contains("\0") {
+        return .Err("plugin path contains interior NUL byte")
+    }
+    let lib = HotLoader.open(path)
+    if lib == 0u64 {
+        return .Err("dlopen '$path' failed: ${HotLoader.last_error()}")
+    }
+    .Ok(lib)
+}
+
+priv fn open_and_validate_opts(
+    path: str,
+    require_schema: bool,
+    expected_hash: Option<u64>,
+) -> Result<OpenValidated, str> needs { HotLoader } {
+    let lib = match open_cstr(path) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let abi = HotLoader.abi_version(lib)
+    if abi == xb_api.HOT_ABI_VERSION_SCHEMA {
+        let on_event_fn = HotLoader.resolve_on_event(lib)
+        if on_event_fn == 0u64 {
+            let detail = HotLoader.last_error()
+            let _ = HotLoader.close(lib)
+            return .Err("plugin '$path' missing xb_plugin_on_event: $detail")
+        }
+        let lo = HotLoader.invoke_on_event(on_event_fn, xb_api.HOT_PROBE_SCHEMA_LO)
+        if lo < 0i32 {
+            let detail = HotLoader.last_error()
+            let _ = HotLoader.close(lib)
+            return .Err("plugin '$path' ABI_SCHEMA_HASH LO probe failed (ret=$lo): $detail")
+        }
+        let mid = HotLoader.invoke_on_event(on_event_fn, xb_api.HOT_PROBE_SCHEMA_MID)
+        if mid < 0i32 {
+            let detail = HotLoader.last_error()
+            let _ = HotLoader.close(lib)
+            return .Err("plugin '$path' ABI_SCHEMA_HASH MID probe failed (ret=$mid): $detail")
+        }
+        let hi = HotLoader.invoke_on_event(on_event_fn, xb_api.HOT_PROBE_SCHEMA_HI)
+        if hi < 0i32 {
+            let detail = HotLoader.last_error()
+            let _ = HotLoader.close(lib)
+            return .Err("plugin '$path' ABI_SCHEMA_HASH HI probe failed (ret=$hi): $detail")
+        }
+        let .Some(got_hash) = xb_api.reconstruct_schema_hash(lo, mid, hi) else {
+            let _ = HotLoader.close(lib)
+            return .Err("plugin '$path' returned invalid ABI_SCHEMA_HASH probe components ($lo, $mid, $hi)")
+        }
+        let target_hash = match expected_hash {
+            .Some(exp) => exp,
+            .None => xb_api.ABI_SCHEMA_HASH,
+        }
+        if got_hash != xb_api.ABI_SCHEMA_HASH || got_hash != target_hash {
+            let exp_show = if got_hash != target_hash { target_hash } else { xb_api.ABI_SCHEMA_HASH }
+            let exp_hex = xb_api.format_schema_hash_hex(exp_show)
+            let got_hex = xb_api.format_schema_hash_hex(got_hash)
+            let _ = HotLoader.close(lib)
+            return .Err("plugin '$path' ABI_SCHEMA_HASH mismatch: expected 0x$exp_hex, got 0x$got_hex (rebuild against current xb_api)")
+        }
+        return .Ok(OpenValidated { lib_handle: lib, on_event_fn, schema_verified: true })
+    }
+    if abi == xb_api.HOT_ABI_VERSION {
+        if require_schema {
+            let _ = HotLoader.close(lib)
+            return .Err("plugin '$path' uses legacy ABI v2 (0x58420002) without ABI_SCHEMA_HASH probe; rebuild with HOT_ABI_VERSION_SCHEMA (0x58420102)")
+        }
+        let on_event_fn = HotLoader.resolve_on_event(lib)
+        if on_event_fn == 0u64 {
+            let detail = HotLoader.last_error()
+            let _ = HotLoader.close(lib)
+            return .Err("plugin '$path' missing xb_plugin_on_event: $detail")
+        }
+        return .Ok(OpenValidated { lib_handle: lib, on_event_fn, schema_verified: false })
+    }
+    let detail = HotLoader.last_error()
+    let _ = HotLoader.close(lib)
+    if abi == 0u32 && detail != "unknown dynamic loader error" {
+        return .Err("plugin '$path' ABI check failed: $detail")
+    }
+    .Err("plugin '$path' ABI mismatch: expected ${xb_api.HOT_ABI_VERSION}, got $abi")
+}
+
+priv fn push_safety_notice(mut mgr: HotPluginManager, notice: str) {
+    if mgr.safety_notices.len() >= MAX_SAFETY_NOTICES {
+        let keep: Vec<str> = Vec.with_capacity(MAX_SAFETY_NOTICES)
+        let start = (mgr.safety_notices.len() + 1u64) - MAX_SAFETY_NOTICES
+        for i in start..mgr.safety_notices.len() {
+            keep.push(xb_api.own_str(mgr.safety_notices[i]))
+        }
+        mgr.safety_notices = move keep
+    }
+    mgr.safety_notices.push(xb_api.own_str(notice))
+}
+
+priv fn check_dlopen_budget(mut mgr: HotPluginManager) {
+    if mgr.dlopen_budget_warned || mgr.dlopen_budget_warn_at == 0u64 {
+        return
+    }
+    let warn_total = mgr.dlopen_budget_warn_at * 2u64
+    if mgr.live_dlopen_handles >= mgr.dlopen_budget_warn_at || mgr.total_dlopen_count >= warn_total {
+        mgr.dlopen_budget_warned = true
+        push_safety_notice(
+            mut mgr,
+            "[BUDGET] dlopen churn reached live=${mgr.live_dlopen_handles} total=${mgr.total_dlopen_count} (threshold=${mgr.dlopen_budget_warn_at}); consider zero-drop hotrestart",
+        )
+    }
+}
+
+priv fn handle_in_ring(ring: [PluginRevision], handle: u64) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    for i in 0..ring.len() {
+        if ring[i].lib_handle == handle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn handle_in_entry(entry: HotPluginEntry, handle: u64) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    entry.lib_handle == handle || handle_in_ring(entry.revision_ring.view_of(), handle)
+}
+
+priv fn dec_live_dlopen(mut mgr: HotPluginManager) {
+    if mgr.live_dlopen_handles > 0u64 {
+        mgr.live_dlopen_handles -= 1u64
+    }
+}
+
+priv fn close_handle_if_unused(
+    mut mgr: HotPluginManager,
+    idx: u64,
+    handle: u64,
+) needs { HotLoader } {
+    if handle == 0u64 {
+        return
+    }
+    if !handle_in_entry(mgr.entries[idx], handle) {
+        let _ = HotLoader.close(handle)
+        dec_live_dlopen(mut mgr)
+    }
+}
+
+priv fn pop_last_revision(mut entry: HotPluginEntry) -> Option<PluginRevision> {
+    if entry.revision_ring.is_empty() {
+        return .None
+    }
+    try {
+        .Some(entry.revision_ring.pop()?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+priv fn push_revision_with_eviction(
+    mut mgr: HotPluginManager,
+    idx: u64,
+    move rev: PluginRevision,
+) needs { HotLoader } {
+    mgr.entries[idx].revision_ring.push(move rev)
+    while mgr.entries[idx].revision_ring.len() > RELOAD_RING_CAP {
+        let old = std.mem.replace(mut mgr.entries[idx].revision_ring, [])
+        let keep: Vec<PluginRevision> = Vec.with_capacity(RELOAD_RING_CAP)
+        let evicted_handle: u64 = 0u64
+        let pos: u64 = 0u64
+        for item in move old {
+            if pos == 0u64 {
+                evicted_handle = item.lib_handle
+            } else {
+                keep.push(move item)
+            }
+            pos += 1u64
+        }
+        mgr.entries[idx].revision_ring = move keep
+        close_handle_if_unused(mut mgr, idx, evicted_handle)
+    }
+}
+
+priv fn perform_rollback_entry(
+    mut mgr: HotPluginManager,
+    idx: u64,
+    reason: str,
+) -> Result<u64, str> needs { HotLoader } {
+    let .Some(prev) = pop_last_revision(mut mgr.entries[idx]) else {
+        return .Err("plugin '${mgr.entries[idx].name}' has no previous revision in rollback ring")
+    }
+    let bad_handle = mgr.entries[idx].lib_handle
+    let ctx_handle = mgr.entries[idx].ctx_handle
+    let name = xb_api.own_str(mgr.entries[idx].name)
+    let failed_rev = mgr.entries[idx].revision
+
+    mgr.entries[idx].lib_handle = prev.lib_handle
+    mgr.entries[idx].on_event_fn = prev.on_event_fn
+    mgr.entries[idx].path = xb_api.own_str(prev.path)
+    mgr.entries[idx].revision = prev.revision
+    mgr.entries[idx].schema_verified = prev.schema_verified
+    mgr.entries[idx].verify_pending = false
+    mgr.entries[idx].verify_until_tick = 0u64
+    mgr.entries[idx].quarantined = false
+    mgr.entries[idx].quarantine_reason = ""
+    mgr.entries[idx].quarantined_at_tick = 0u64
+    mgr.entries[idx].fault_ticks.clear()
+
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        restore_context_state(mut ctx, prev.state_snapshot)
+        clear_transient_fields(mut ctx)
+    }
+
+    if bad_handle != 0u64 && bad_handle != prev.lib_handle {
+        close_handle_if_unused(mut mgr, idx, bad_handle)
+    }
+    push_safety_notice(
+        mut mgr,
+        "[ROLLBACK] Plugin/mod '$name' rolled back from rev #$failed_rev to rev #${prev.revision}: $reason",
+    )
+    .Ok(prev.revision)
+}
+
+/// Processes a `HotLoader.invoke_on_event` return code for slot `idx`.
+/// Returns `true` when a delayed post-reload fault triggered an automatic rollback
+/// (so callers must skip draining actions from the aborted call).
+priv fn record_invoke_outcome(
+    mut mgr: HotPluginManager,
+    idx: u64,
+    tick: u64,
+    ret: i32,
+) -> bool needs { HotLoader } {
+    if ret >= 0i32 {
+        if mgr.entries[idx].verify_pending && tick > mgr.entries[idx].verify_until_tick {
+            mgr.entries[idx].verify_pending = false
+        }
+        return false
+    }
+    if mgr.entries[idx].verify_pending
+        && tick <= mgr.entries[idx].verify_until_tick
+        && !mgr.entries[idx].revision_ring.is_empty()
+    {
+        let detail = HotLoader.last_error()
+        let _ = perform_rollback_entry(
+            mut mgr,
+            idx,
+            "delayed fault during verify window (ret=$ret): $detail",
+        )
+        return true
+    }
+
+    mgr.entries[idx].total_faults += 1u64
+    let pruned: Vec<u64> = []
+    for i in 0..mgr.entries[idx].fault_ticks.len() {
+        let t = mgr.entries[idx].fault_ticks[i]
+        if tick <= t + QUARANTINE_WINDOW_TICKS {
+            pruned.push(t)
+        }
+    }
+    pruned.push(tick)
+    let window_count = pruned.len()
+    mgr.entries[idx].fault_ticks = move pruned
+
+    if window_count >= QUARANTINE_FAULT_THRESHOLD && !mgr.entries[idx].quarantined {
+        let name = xb_api.own_str(mgr.entries[idx].name)
+        let detail = HotLoader.last_error()
+        let reason = xb_api.own_str("faulted $window_count times within 60s (last ret=$ret: $detail)")
+        mgr.entries[idx].quarantined = true
+        mgr.entries[idx].quarantine_reason = xb_api.own_str(reason)
+        mgr.entries[idx].quarantined_at_tick = tick
+        push_safety_notice(
+            mut mgr,
+            "[QUARANTINE] Plugin/mod '$name' $reason; isolating slot until /xunquarantine $name",
+        )
+    }
+    false
+}
+
+priv fn find_plugin_index(mgr: HotPluginManager, name: str) -> Option<u64> {
+    for i in 0..mgr.entries.len() {
+        if mgr.entries[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn own_plugin_action(action: xb_api.PluginAction) -> xb_api.PluginAction {
+    match action {
+        .Broadcast { text } => .Broadcast { text: xb_api.own_str(text) },
+        .SendMessage { target, text } => .SendMessage { target, text: xb_api.own_str(text) },
+        .SetBlock { x, y, z, state_id } => .SetBlock { x, y, z, state_id },
+        .SetScore { objective, player, value } => .SetScore {
+            objective: xb_api.own_str(objective),
+            player: xb_api.own_str(player),
+            value,
+        },
+        .AddScore { objective, player, delta } => .AddScore {
+            objective: xb_api.own_str(objective),
+            player: xb_api.own_str(player),
+            delta,
+        },
+        .Kick { target, reason } => .Kick { target, reason: xb_api.own_str(reason) },
+        .ScheduleAfter { delay_ticks, tag } => .ScheduleAfter {
+            delay_ticks,
+            tag: xb_api.own_str(tag),
+        },
+        .Teleport { target, x, y, z, yaw, pitch } => .Teleport { target, x, y, z, yaw, pitch },
+        .SetGamemode { target, gamemode } => .SetGamemode { target, gamemode },
+        .SetHealth { target, health, food } => .SetHealth { target, health, food },
+        .GiveItem { target, item_name, count } => .GiveItem {
+            target,
+            item_name: xb_api.own_str(item_name),
+            count,
+        },
+        .ClearInventory { target } => .ClearInventory { target },
+        .RestoreInventory { target, serialized } => .RestoreInventory {
+            target,
+            serialized: xb_api.own_str(serialized),
+        },
+        .SetWorldBorder { size, center_x, center_z, lerp_ticks } => .SetWorldBorder {
+            size,
+            center_x,
+            center_z,
+            lerp_ticks,
+        },
+        .SendActionBar { target, text } => .SendActionBar { target, text: xb_api.own_str(text) },
+        .SendTitle { target, title, subtitle } => .SendTitle {
+            target,
+            title: xb_api.own_str(title),
+            subtitle: xb_api.own_str(subtitle),
+        },
+        .SendPluginMessage { target, channel, payload } => .SendPluginMessage {
+            target,
+            channel: xb_api.own_str(channel),
+            payload: xb_api.own_bytes(payload.view_of()),
+        },
+        .SetVanished { target, vanished, see_level } => .SetVanished { target, vanished, see_level },
+        .RunConsoleCommand { command } => .RunConsoleCommand { command: xb_api.own_str(command) },
+        .SetPermissionNode { subject, node, allowed } => .SetPermissionNode {
+            subject: xb_api.own_str(subject),
+            node: xb_api.own_str(node),
+            allowed,
+        },
+        .SetPlayerMeta { target_name, prefix, suffix } => .SetPlayerMeta {
+            target_name: xb_api.own_str(target_name),
+            prefix: xb_api.own_str(prefix),
+            suffix: xb_api.own_str(suffix),
+        },
+        .SetChatColor { target_name, color_code } => .SetChatColor {
+            target_name: xb_api.own_str(target_name),
+            color_code: xb_api.own_str(color_code),
+        },
+        .MountSeat { target, x, y, z, pose } => .MountSeat { target, x, y, z, pose },
+        .DismountSeat { target } => .DismountSeat { target },
+        .LogTelemetry { stream, json_line } => .LogTelemetry {
+            stream: xb_api.own_str(stream),
+            json_line: xb_api.own_str(json_line),
+        },
+        .SavePluginData { plugin_name, key, value } => .SavePluginData {
+            plugin_name: xb_api.own_str(plugin_name),
+            key: xb_api.own_str(key),
+            value: xb_api.own_str(value),
+        },
+        .DeletePluginData { plugin_name, key } => .DeletePluginData {
+            plugin_name: xb_api.own_str(plugin_name),
+            key: xb_api.own_str(key),
+        },
+        .OpenChestMenu { target, menu_id, title, rows } => .OpenChestMenu {
+            target,
+            menu_id: xb_api.own_str(menu_id),
+            title: xb_api.own_str(title),
+            rows,
+        },
+        .SetMenuSlot { target, menu_id, slot, item_name, count, display_name, lore } => .SetMenuSlot {
+            target,
+            menu_id: xb_api.own_str(menu_id),
+            slot,
+            item_name: xb_api.own_str(item_name),
+            count,
+            display_name: xb_api.own_str(display_name),
+            lore: xb_api.own_str(lore),
+        },
+        .CloseMenu { target } => .CloseMenu { target },
+        .SetTabHeaderFooter { target, header, footer } => .SetTabHeaderFooter {
+            target,
+            header: xb_api.own_str(header),
+            footer: xb_api.own_str(footer),
+        },
+        .SetBossBar { target, bar_id, title, progress, color, style } => .SetBossBar {
+            target,
+            bar_id: xb_api.own_str(bar_id),
+            title: xb_api.own_str(title),
+            progress,
+            color,
+            style,
+        },
+        .RemoveBossBar { target, bar_id } => .RemoveBossBar {
+            target,
+            bar_id: xb_api.own_str(bar_id),
+        },
+        .SetSidebarLines { target, title, lines } => .SetSidebarLines {
+            target,
+            title: xb_api.own_str(title),
+            lines: xb_api.own_str_vec(lines.view_of()),
+        },
+        .SetTeamMeta { team_name, display_name, prefix, suffix, color, nametag_vis, members } => .SetTeamMeta {
+            team_name: xb_api.own_str(team_name),
+            display_name: xb_api.own_str(display_name),
+            prefix: xb_api.own_str(prefix),
+            suffix: xb_api.own_str(suffix),
+            color,
+            nametag_vis,
+            members: xb_api.own_str_vec(members.view_of()),
+        },
+        .SpawnDisplayEntity { entity_key, entity_kind, world, x, y, z, yaw, pitch, text, scale, billboard, glowing } => .SpawnDisplayEntity {
+            entity_key: xb_api.own_str(entity_key),
+            entity_kind: xb_api.own_str(entity_kind),
+            world: xb_api.own_str(world),
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+            text: xb_api.own_str(text),
+            scale,
+            billboard,
+            glowing,
+        },
+        .UpdateDisplayEntity { entity_key, x, y, z, yaw, pitch, text, scale, billboard, glowing } => .UpdateDisplayEntity {
+            entity_key: xb_api.own_str(entity_key),
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+            text: xb_api.own_str(text),
+            scale,
+            billboard,
+            glowing,
+        },
+        .RemoveDisplayEntity { entity_key } => .RemoveDisplayEntity {
+            entity_key: xb_api.own_str(entity_key),
+        },
+        .CreateWorld { name, env, generator, seed } => .CreateWorld {
+            name: xb_api.own_str(name),
+            env: xb_api.own_str(env),
+            generator: xb_api.own_str(generator),
+            seed,
+        },
+        .UnloadWorld { name } => .UnloadWorld {
+            name: xb_api.own_str(name),
+        },
+        .SetWorldGamerule { world, rule, value } => .SetWorldGamerule {
+            world: xb_api.own_str(world),
+            rule: xb_api.own_str(rule),
+            value: xb_api.own_str(value),
+        },
+        .SetWorldTimeWeather { world, day_time, weather, duration_ticks } => .SetWorldTimeWeather {
+            world: xb_api.own_str(world),
+            day_time,
+            weather: xb_api.own_str(weather),
+            duration_ticks,
+        },
+        .TeleportWorld { target, world, x, y, z, yaw, pitch } => .TeleportWorld {
+            target,
+            world: xb_api.own_str(world),
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+        },
+        .HttpPostJson { tag, url, json_body, auth_header } => .HttpPostJson {
+            tag: xb_api.own_str(tag),
+            url: xb_api.own_str(url),
+            json_body: xb_api.own_str(json_body),
+            auth_header: xb_api.own_str(auth_header),
+        },
+        .SuppressDeathDrops { target } => .SuppressDeathDrops { target },
+        .PlaceContainerLoot { world, x, y, z, items_spec } => .PlaceContainerLoot {
+            world: xb_api.own_str(world),
+            x,
+            y,
+            z,
+            items_spec: xb_api.own_str(items_spec),
+        },
+        .TransferPlayerDeathLoot { target, x, y, z } => .TransferPlayerDeathLoot {
+            target,
+            x,
+            y,
+            z,
+        },
+        .SetViewerProfileMask { viewer, target_uuid, display_name, skin_value, skin_signature } => .SetViewerProfileMask {
+            viewer,
+            target_uuid: xb_api.own_str(target_uuid),
+            display_name: xb_api.own_str(display_name),
+            skin_value: xb_api.own_str(skin_value),
+            skin_signature: xb_api.own_str(skin_signature),
+        },
+        .ClearViewerProfileMask { viewer, target_uuid } => .ClearViewerProfileMask {
+            viewer,
+            target_uuid: xb_api.own_str(target_uuid),
+        },
+        .PlaceStructure { world, structure_id, x, y, z, rotation } => .PlaceStructure {
+            world: xb_api.own_str(world),
+            structure_id: xb_api.own_str(structure_id),
+            x,
+            y,
+            z,
+            rotation: xb_api.own_str(rotation),
+        },
+        .RegenRegion { world, x1, y1, z1, x2, y2, z2, seed_or_fill } => .RegenRegion {
+            world: xb_api.own_str(world),
+            x1,
+            y1,
+            z1,
+            x2,
+            y2,
+            z2,
+            seed_or_fill: xb_api.own_str(seed_or_fill),
+        },
+        .ModRegisterItem { def } => .ModRegisterItem {
+            def: xb_api.CustomItemDef.own(def),
+        },
+        .ModRegisterRecipe { def } => .ModRegisterRecipe {
+            def: xb_api.CustomRecipeDef.own(def),
+        },
+        .ModRegisterBlock { def } => .ModRegisterBlock {
+            def: xb_api.CustomBlockDef.own(def),
+        },
+        .ModRegisterEntity { def } => .ModRegisterEntity {
+            def: xb_api.CustomEntityDef.own(def),
+        },
+        .ModRegisterSyncedEntry { def } => .ModRegisterSyncedEntry {
+            def: xb_api.SyncedRegEntryDef.own(def),
+        },
+        .ModRegisterChannel { channel } => .ModRegisterChannel {
+            channel: xb_api.own_str(channel),
+        },
+        .GiveCustomItem { target, custom_item_id, count } => .GiveCustomItem {
+            target,
+            custom_item_id: xb_api.own_str(custom_item_id),
+            count,
+        },
+        .PlaceCustomBlock { world, x, y, z, custom_block_id } => .PlaceCustomBlock {
+            world: xb_api.own_str(world),
+            x,
+            y,
+            z,
+            custom_block_id: xb_api.own_str(custom_block_id),
+        },
+        .RemoveCustomBlock { world, x, y, z } => .RemoveCustomBlock {
+            world: xb_api.own_str(world),
+            x,
+            y,
+            z,
+        },
+        .SpawnCustomEntity { entity_key, custom_entity_id, world, x, y, z, yaw, pitch } => .SpawnCustomEntity {
+            entity_key: xb_api.own_str(entity_key),
+            custom_entity_id: xb_api.own_str(custom_entity_id),
+            world: xb_api.own_str(world),
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+        },
+        .SendModPayload { target, mod_id, msg_type, format, body } => .SendModPayload {
+            target,
+            mod_id: xb_api.own_str(mod_id),
+            msg_type: xb_api.own_str(msg_type),
+            format,
+            body: xb_api.own_bytes(body.view_of()),
+        },
+        .PushResourcePack { target, url, sha1_hex, forced, prompt } => .PushResourcePack {
+            target,
+            url: xb_api.own_str(url),
+            sha1_hex: xb_api.own_str(sha1_hex),
+            forced,
+            prompt: xb_api.own_str(prompt),
+        },
+    }
+}
+
+priv fn drain_actions(
+    mut ctx: xb_api.HotPluginContext,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) {
+    if ctx.actions.is_empty() { return }
+    let drained = std.mem.replace(mut ctx.actions, [])
+    for action in move drained {
+        // Defense-in-depth: deep-own every string and byte slice at the host boundary so
+        // no `.rodata` slice from a Tier-B `.so` can ever survive `dlclose`.
+        out_actions.push(own_plugin_action(action))
+    }
+}
+
+priv fn apply_actor_meta(mut ctx: xb_api.HotPluginContext, actor: HotActorMeta) {
+    ctx.actor_id = actor.actor_id
+    ctx.actor_name = xb_api.own_str(actor.actor_name)
+    ctx.actor_uuid = xb_api.own_str(actor.actor_uuid)
+    ctx.actor_op_level = actor.actor_op_level
+    ctx.actor_gamemode = actor.actor_gamemode
+    ctx.actor_health = actor.actor_health
+    ctx.pos_x = actor.pos_x
+    ctx.pos_y = actor.pos_y
+    ctx.pos_z = actor.pos_z
+    ctx.meta_prefix = xb_api.own_str(actor.meta_prefix)
+    ctx.meta_suffix = xb_api.own_str(actor.meta_suffix)
+    ctx.meta_chat_color = xb_api.own_str(actor.meta_chat_color)
+    ctx.actor_inventory_snap = xb_api.own_str(actor.actor_inventory_snap)
+    ctx.online_players.clear()
+    for i in 0..actor.online_players.len() {
+        ctx.online_players.push(xb_api.own_str(actor.online_players[i]))
+    }
+}
+
+priv fn clear_transient_fields(mut ctx: xb_api.HotPluginContext) {
+    ctx.actor_id = 0u64
+    ctx.actor_name = ""
+    ctx.actor_uuid = ""
+    ctx.target_id = 0u64
+    ctx.target_name = ""
+    ctx.text_arg = ""
+    ctx.pos_x = 0.0
+    ctx.pos_y = 0.0
+    ctx.pos_z = 0.0
+    ctx.block_x = 0
+    ctx.block_y = 0
+    ctx.block_z = 0
+    ctx.block_state_id = 0u32
+    ctx.int_arg = 0i64
+    ctx.float_arg = 0.0
+    ctx.channel = ""
+    ctx.payload.clear()
+    ctx.meta_prefix = ""
+    ctx.meta_suffix = ""
+    ctx.meta_chat_color = ""
+    ctx.actor_op_level = 0u8
+    ctx.actor_gamemode = 0u8
+    ctx.actor_health = 20.0f32
+    ctx.actor_inventory_snap = ""
+    ctx.online_players.clear()
+    ctx.menu_id = ""
+    ctx.click_button = 0
+    ctx.click_mode = 0
+    ctx.entity_id = 0
+    ctx.entity_kind = ""
+    ctx.world_name = "world"
+    ctx.cancel_event = false
+    ctx.cancel_reason = ""
+    ctx.perm_result = xb_api.PERM_UNSET
+    ctx.reply_text = ""
+    ctx.suggestions.clear()
+    ctx.handled_command = false
+    ctx.actions.clear()
+    ctx.post_hit_hp = 0.0f32
+}
+
+priv fn invoke_entry_lifecycle_ret(
+    on_event_fn: u64,
+    ctx_handle: u64,
+    event_kind: u32,
+    tick: u64,
+    players_online: u64,
+    bump_reload: bool,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) -> i32 needs { HotLoader } {
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        if bump_reload {
+            ctx.reload_count += 1u64
+        }
+        ctx.prepare_event(event_kind, tick, players_online)
+    }
+    let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        if ret >= 0i32 {
+            drain_actions(mut ctx, mut out_actions)
+        }
+        clear_transient_fields(mut ctx)
+    }
+    ret
+}
+
+priv fn invoke_entry_lifecycle(
+    on_event_fn: u64,
+    ctx_handle: u64,
+    event_kind: u32,
+    tick: u64,
+    players_online: u64,
+    bump_reload: bool,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) needs { HotLoader } {
+    let _ = invoke_entry_lifecycle_ret(
+        on_event_fn,
+        ctx_handle,
+        event_kind,
+        tick,
+        players_online,
+        bump_reload,
+        mut out_actions,
+    )
+}
+
+priv fn invoke_entry_simple_ret(
+    on_event_fn: u64,
+    ctx_handle: u64,
+    event_kind: u32,
+    tick: u64,
+    players_online: u64,
+    actor_id: u64,
+    actor_name: str,
+    text_arg: str,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) -> i32 needs { HotLoader } {
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        ctx.prepare_event(event_kind, tick, players_online)
+        ctx.actor_id = actor_id
+        ctx.actor_name = actor_name.clone()
+        ctx.text_arg = text_arg.clone()
+    }
+    let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        if ret >= 0i32 {
+            drain_actions(mut ctx, mut out_actions)
+        }
+        clear_transient_fields(mut ctx)
+    }
+    ret
+}
+
+priv fn invoke_entry_cancellable_ret(
+    on_event_fn: u64,
+    ctx_handle: u64,
+    event_kind: u32,
+    tick: u64,
+    players_online: u64,
+    actor_id: u64,
+    actor_name: str,
+    text_arg: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) -> (i32, xb_api.EventDecision) needs { HotLoader } {
+    std.hot.with_box_mut<xb_api.HotPluginContext, ()>(ctx_handle) { mut ctx =>
+        ctx.prepare_event(event_kind, tick, players_online)
+        ctx.actor_id = actor_id
+        ctx.actor_name = actor_name.clone()
+        ctx.text_arg = text_arg.clone()
+        ctx.pos_x = x
+        ctx.pos_y = y
+        ctx.pos_z = z
+    }
+    let ret = HotLoader.invoke_on_event(on_event_fn, ctx_handle)
+    let decision = std.hot.with_box_mut<xb_api.HotPluginContext, xb_api.EventDecision>(ctx_handle) { mut ctx =>
+        if ret >= 0i32 {
+            drain_actions(mut ctx, mut out_actions)
+        }
+        let d: xb_api.EventDecision = if ret == xb_api.HOT_RET_CANCEL || (ret >= 0i32 && ctx.cancel_event) {
+            let reason: Option<str> = if ctx.cancel_reason.is_empty() {
+                .None
+            } else {
+                .Some(xb_api.own_str(ctx.cancel_reason))
+            }
+            .Cancel { reason }
+        } else {
+            .Allow
+        }
+        clear_transient_fields(mut ctx)
+        d
+    }
+    (ret, decision)
+}
+
+pub fn HotPluginManager.new() -> HotPluginManager {
+    let default_worlds: Map<str, HostWorldMeta> = Map.new()
+    default_worlds.insert(
+        xb_api.own_str("world"),
+        HostWorldMeta {
+            name: xb_api.own_str("world"),
+            env: xb_api.own_str("normal"),
+            generator: xb_api.own_str("flat"),
+            seed: 0i64,
+            gamerules: Map.new(),
+            day_time: 6000i64,
+            weather: xb_api.own_str("clear"),
+            duration_ticks: 0,
+        },
+    )
+    let default_allowlist: Vec<str> = [
+        xb_api.own_str("discord.com"),
+        xb_api.own_str("discordapp.com"),
+    ]
+    HotPluginManager {
+        entries: [],
+        persisted_store: Map.new(),
+        dirty_persisted_plugins: Set.new(),
+        open_menus: Map.new(),
+        tab_headers: Map.new(),
+        bossbars: Map.new(),
+        sidebars: Map.new(),
+        sidebar_has_obj: Set.new(),
+        team_metas: Map.new(),
+        team_sent: Set.new(),
+        display_entities: Map.new(),
+        display_id_to_key: Map.new(),
+        managed_worlds: move default_worlds,
+        player_worlds: Map.new(),
+        http_allowlist: move default_allowlist,
+        pending_http_posts: [],
+        http_egress_log: [],
+        suppressed_death_drops: Set.new(),
+        death_loot_transfers: Map.new(),
+        viewer_profile_masks: Map.new(),
+        pending_structures: [],
+        mod_runtime: xb_mod.ModRuntime.new(),
+        safety_notices: [],
+        verify_window_ticks: DEFAULT_VERIFY_WINDOW_TICKS,
+        total_dlopen_count: 0u64,
+        live_dlopen_handles: 0u64,
+        dlopen_budget_warn_at: DEFAULT_DLOPEN_BUDGET_WARN_AT,
+        dlopen_budget_warned: false,
+        require_schema_hash: false,
+    }
+}
+
+priv fn gamerule_alias(rule: str) -> str {
+    match rule {
+        "naturalRegeneration" => "natural_health_regeneration",
+        "natural_health_regeneration" => "naturalRegeneration",
+        "doDaylightCycle" => "advance_time",
+        "advance_time" => "doDaylightCycle",
+        "doWeatherCycle" => "advance_weather",
+        "advance_weather" => "doWeatherCycle",
+        "doMobSpawning" => "spawn_mobs",
+        "spawn_mobs" => "doMobSpawning",
+        "keepInventory" => "keep_inventory",
+        "keep_inventory" => "keepInventory",
+        "fallDamage" => "fall_damage",
+        "fall_damage" => "fallDamage",
+        "fireDamage" => "fire_damage",
+        "fire_damage" => "fireDamage",
+        "drowningDamage" => "drowning_damage",
+        "drowning_damage" => "drowningDamage",
+        "freezeDamage" => "freeze_damage",
+        "freeze_damage" => "freezeDamage",
+        "showDeathMessages" => "show_death_messages",
+        "show_death_messages" => "showDeathMessages",
+        "doTileDrops" => "block_drops",
+        "block_drops" => "doTileDrops",
+        "doEntityDrops" => "entity_drops",
+        "entity_drops" => "doEntityDrops",
+        "mobGriefing" => "mob_griefing",
+        "mob_griefing" => "mobGriefing",
+        _ => "",
+    }
+}
+
+/// Returns the per-world gamerule override string for `world_name`, checking
+/// both canonical camelCase and MC 26.4 snake_case rule names.
+pub fn HotPluginManager.world_gamerule_override(
+    mgr: HotPluginManager,
+    world_name: str,
+    rule_name: str,
+) -> Option<str> {
+    if mgr.managed_worlds.is_empty() {
+        return .None
+    }
+    let wkey = if world_name.is_empty() { "world" } else { world_name }
+    let .Some(wm) = mgr.managed_worlds.get_view(wkey) else {
+        return .None
+    }
+    if wm.gamerules.is_empty() {
+        return .None
+    }
+    if wm.gamerules.lookup(rule_name) is .Some(v) {
+        return .Some(v)
+    }
+    let alt = gamerule_alias(rule_name)
+    if !alt.is_empty() {
+        if wm.gamerules.lookup(alt) is .Some(v2) {
+            return .Some(v2)
+        }
+    }
+    if rule_name.starts_with("minecraft:") {
+        let bare = rule_name[10..rule_name.len()]
+        if wm.gamerules.lookup(bare) is .Some(v3) {
+            return .Some(v3)
+        }
+        let alt2 = gamerule_alias(bare)
+        if !alt2.is_empty() {
+            if wm.gamerules.lookup(alt2) is .Some(v4) {
+                return .Some(v4)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the effective boolean gamerule for `world_name`, falling back to `fallback`.
+pub fn HotPluginManager.world_gamerule_bool(
+    mgr: HotPluginManager,
+    world_name: str,
+    rule_name: str,
+    fallback: bool,
+) -> bool {
+    let .Some(raw) = mgr.world_gamerule_override(world_name, rule_name) else {
+        return fallback
+    }
+    let low = ascii_lower_host(raw.trim())
+    if low == "true" || low == "1" {
+        true
+    } else if low == "false" || low == "0" {
+        false
+    } else {
+        fallback
+    }
+}
+
+pub fn HotPluginManager.player_world_of(mgr: HotPluginManager, actor_id: u64) -> str {
+    if actor_id == 0u64 {
+        return xb_api.own_str("world")
+    }
+    match mgr.player_worlds.lookup(actor_id) {
+        .Some(w) => xb_api.own_str(w),
+        .None => xb_api.own_str("world"),
+    }
+}
+
+pub fn HotPluginManager.player_world_name(mgr: HotPluginManager, actor_id: u64) -> str {
+    mgr.player_world_of(actor_id)
+}
+
+pub fn HotPluginManager.preload_plugin_data(
+    mut mgr: HotPluginManager,
+    plugin_name: str,
+    move entries: Map<str, str>,
+) {
+    if !is_safe_plugin_name(plugin_name) {
+        return
+    }
+    mgr.persisted_store.insert(xb_api.own_str(plugin_name), move entries)
+}
+
+pub fn HotPluginManager.record_persisted_kv(
+    mut mgr: HotPluginManager,
+    plugin_name: str,
+    key: str,
+    value: str,
+) {
+    if !is_safe_plugin_name(plugin_name) || key.is_empty() {
+        return
+    }
+    let bucket: Map<str, str> = match mgr.persisted_store.remove(plugin_name) {
+        .Some(m) => move m,
+        .None => Map.new(),
+    }
+    bucket.insert(xb_api.own_str(key), xb_api.own_str(value))
+    mgr.persisted_store.insert(xb_api.own_str(plugin_name), move bucket)
+    let _ = mgr.dirty_persisted_plugins.insert(xb_api.own_str(plugin_name))
+}
+
+pub fn HotPluginManager.delete_persisted_kv(
+    mut mgr: HotPluginManager,
+    plugin_name: str,
+    key: str,
+) {
+    if !is_safe_plugin_name(plugin_name) || key.is_empty() {
+        return
+    }
+    if mgr.persisted_store.remove(plugin_name) is .Some(bucket) {
+        let _ = bucket.remove(key)
+        mgr.persisted_store.insert(xb_api.own_str(plugin_name), move bucket)
+        let _ = mgr.dirty_persisted_plugins.insert(xb_api.own_str(plugin_name))
+    }
+}
+

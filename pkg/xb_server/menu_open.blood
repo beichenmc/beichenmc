@@ -1,0 +1,394 @@
+/// Entry points and dispatch for the extra menus: `menu_open_for_block`, the
+/// content/click/button/close hooks called from `world_interact.blood`, and
+/// block-disappearance handling.
+namespace xb_server
+
+pub fn menu_begin_open(
+    mut srv: ServerState,
+    mut s: Session,
+    kind: u8,
+    pos: xb_math.BlockPos,
+) -> i32 needs { xb_net.NetTransport } {
+    if s.open_container_id != 0 {
+        wi_close_open_container(mut srv, mut s, true)
+    }
+    let cid = menu_next_container_id(mut s)
+    s.open_container_id = cid
+    s.open_container_content_hash = 0u64
+    s.open_container_content_state_id = 0
+    s.open_container_content_revision = 0u64
+    s.open_container_kind = kind
+    s.open_container_pos = pos.pack_long()
+    if pos != xb_math.BlockPos.ZERO && kind != OPEN_CONT_VEHICLE && kind != OPEN_CONT_MOUNT {
+        let mdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+        game_event_dispatch(mut srv, mdim, GE_CONTAINER_OPEN, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, s.entity_id)
+    }
+    s.inventory.open_aux_pos = 0i64
+    // A previous menu's local bundle selections cannot name slots in this one.
+    let keys: Vec<u64> = Vec.with_capacity(s.inventory.bundle_selected.len())
+    let bk = s.inventory.bundle_selected.keys_view()
+    for i in 0..bk.len() {
+        if bk[i] >= xb_menu.BUNDLE_SELECTED_KEY_LOCAL_BASE {
+            keys.push(bk[i])
+        }
+    }
+    for i in 0..keys.len() {
+        let _ = s.inventory.bundle_selected.remove(keys[i])
+    }
+    cid
+}
+
+pub fn menu_is_extra_kind(kind: u8) -> bool {
+    kind == OPEN_CONT_CHEST
+        || kind == OPEN_CONT_SHULKER
+        || kind == OPEN_CONT_HOPPER
+        || kind == OPEN_CONT_DISPENSER
+        || kind == OPEN_CONT_SMITHING
+        || kind == OPEN_CONT_LOOM
+        || kind == OPEN_CONT_CARTOGRAPHY
+        || kind == OPEN_CONT_BEACON
+        || kind == OPEN_CONT_LECTERN
+        || kind == OPEN_CONT_CRAFTER
+        || kind == OPEN_CONT_VEHICLE
+        || kind == OPEN_CONT_MOUNT
+}
+
+pub fn menu_send_open_content(mut srv: ServerState, s: Session) -> bool needs { xb_net.NetTransport } {
+    let kind = s.open_container_kind
+    if kind == OPEN_CONT_CHEST || kind == OPEN_CONT_SHULKER || kind == OPEN_CONT_HOPPER || kind == OPEN_CONT_DISPENSER {
+        return menu_containers_send_content(mut srv, s)
+    }
+    if kind == OPEN_CONT_SMITHING {
+        return menu_smithing_send_content(mut srv, s)
+    }
+    if kind == OPEN_CONT_LOOM {
+        return menu_loom_send_content(mut srv, s)
+    }
+    if kind == OPEN_CONT_CARTOGRAPHY {
+        return menu_cartography_send_content(mut srv, s)
+    }
+    if kind == OPEN_CONT_BEACON {
+        return menu_beacon_send_content(mut srv, s)
+    }
+    if kind == OPEN_CONT_LECTERN {
+        return menu_lectern_send_content(mut srv, s)
+    }
+    if kind == OPEN_CONT_CRAFTER {
+        return menu_crafter_send_content(mut srv, s)
+    }
+    if kind == OPEN_CONT_VEHICLE {
+        return menu_vehicle_send_content(mut srv, s)
+    }
+    if kind == OPEN_CONT_MOUNT {
+        return menu_mount_send_content(mut srv, s)
+    }
+    false
+}
+
+pub fn menu_click_extra(
+    mut srv: ServerState,
+    mut s: Session,
+    cc: xb_proto.ContainerClick,
+    mode: xb_menu.ClickMode,
+    is_creative: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let kind = s.open_container_kind
+    if kind == OPEN_CONT_CHEST || kind == OPEN_CONT_SHULKER || kind == OPEN_CONT_HOPPER || kind == OPEN_CONT_DISPENSER {
+        return menu_containers_click(mut srv, mut s, cc, mode, is_creative)
+    }
+    if kind == OPEN_CONT_SMITHING {
+        return menu_smithing_click(mut srv, mut s, cc, mode, is_creative)
+    }
+    if kind == OPEN_CONT_LOOM {
+        return menu_loom_click(mut srv, mut s, cc, mode, is_creative)
+    }
+    if kind == OPEN_CONT_CARTOGRAPHY {
+        return menu_cartography_click(mut srv, mut s, cc, mode, is_creative)
+    }
+    if kind == OPEN_CONT_BEACON {
+        return menu_beacon_click(mut srv, mut s, cc, mode, is_creative)
+    }
+    if kind == OPEN_CONT_LECTERN {
+        return menu_lectern_click(mut srv, mut s, cc, mode, is_creative)
+    }
+    if kind == OPEN_CONT_CRAFTER {
+        return menu_crafter_click(mut srv, mut s, cc, mode, is_creative)
+    }
+    if kind == OPEN_CONT_VEHICLE {
+        return menu_vehicle_click(mut srv, mut s, cc, mode, is_creative)
+    }
+    if kind == OPEN_CONT_MOUNT {
+        return menu_mount_click(mut srv, mut s, cc, mode, is_creative)
+    }
+    false
+}
+
+pub fn menu_button_extra(
+    mut srv: ServerState,
+    mut s: Session,
+    button_id: i32,
+) -> bool needs { xb_net.NetTransport } {
+    let kind = s.open_container_kind
+    if kind == OPEN_CONT_LOOM {
+        return menu_loom_button(mut srv, mut s, button_id)
+    }
+    if kind == OPEN_CONT_LECTERN {
+        return menu_lectern_button(mut srv, mut s, button_id)
+    }
+    false
+}
+
+fn menu_return_item(mut srv: ServerState, mut s: Session, move stack: xb_menu.ItemStack) needs { xb_net.NetTransport } {
+    if xb_menu.is_empty(stack) {
+        return
+    }
+    let rem = xb_menu.give_item(mut s.inventory, move stack)
+    if !xb_menu.is_empty(rem) {
+        wi_spawn_drop_from_player(mut srv, s, move rem)
+    }
+}
+
+/// Returns session-held inputs to the player inventory (or drops overflow)
+/// when a workstation menu closes, the block disappears, or the player leaves.
+pub fn menu_close_extra(mut srv: ServerState, mut s: Session) needs { xb_net.NetTransport } {
+    let conn_raw = s.conn_id.raw
+    let kind = s.open_container_kind
+    if kind == OPEN_CONT_SMITHING {
+        if s.inventory.smithing_sessions.remove(conn_raw) is .Some(sess) {
+            let t = std.mem.replace(mut sess.template, xb_menu.ItemStack.empty())
+            menu_return_item(mut srv, mut s, move t)
+            let b = std.mem.replace(mut sess.base, xb_menu.ItemStack.empty())
+            menu_return_item(mut srv, mut s, move b)
+            let a = std.mem.replace(mut sess.addition, xb_menu.ItemStack.empty())
+            menu_return_item(mut srv, mut s, move a)
+        }
+    } else if kind == OPEN_CONT_LOOM {
+        if s.inventory.loom_sessions.remove(conn_raw) is .Some(sess) {
+            let b = std.mem.replace(mut sess.banner, xb_menu.ItemStack.empty())
+            menu_return_item(mut srv, mut s, move b)
+            let d = std.mem.replace(mut sess.dye, xb_menu.ItemStack.empty())
+            menu_return_item(mut srv, mut s, move d)
+            let p = std.mem.replace(mut sess.pattern, xb_menu.ItemStack.empty())
+            menu_return_item(mut srv, mut s, move p)
+        }
+    } else if kind == OPEN_CONT_CARTOGRAPHY {
+        if s.inventory.cartography_sessions.remove(conn_raw) is .Some(sess) {
+            let m = std.mem.replace(mut sess.map, xb_menu.ItemStack.empty())
+            menu_return_item(mut srv, mut s, move m)
+            let a = std.mem.replace(mut sess.additional, xb_menu.ItemStack.empty())
+            menu_return_item(mut srv, mut s, move a)
+        }
+    } else if kind == OPEN_CONT_BEACON {
+        if s.inventory.beacon_sessions.remove(conn_raw) is .Some(sess) {
+            let p = std.mem.replace(mut sess.payment, xb_menu.ItemStack.empty())
+            menu_return_item(mut srv, mut s, move p)
+        }
+    }
+    // Session maps are keyed by connection; drop any stale entry too.
+    let _ = s.inventory.smithing_sessions.remove(conn_raw)
+    let _ = s.inventory.loom_sessions.remove(conn_raw)
+    let _ = s.inventory.cartography_sessions.remove(conn_raw)
+    let _ = s.inventory.beacon_sessions.remove(conn_raw)
+    s.inventory.open_aux_pos = 0i64
+    // Local bundle selections belong to the closed menu.
+    let keys: Vec<u64> = Vec.with_capacity(s.inventory.bundle_selected.len())
+    let bk = s.inventory.bundle_selected.keys_view()
+    for i in 0..bk.len() {
+        if bk[i] >= xb_menu.BUNDLE_SELECTED_KEY_LOCAL_BASE {
+            keys.push(bk[i])
+        }
+    }
+    for i in 0..keys.len() {
+        let _ = s.inventory.bundle_selected.remove(keys[i])
+    }
+    s.inventory.bundle_sounds.clear()
+}
+
+pub fn menu_cleanup_disconnect(mut srv: ServerState, mut s: Session) needs { xb_net.NetTransport } {
+    menu_close_extra(mut srv, mut s)
+}
+
+pub fn menu_tick_extra(mut srv: ServerState, s: Session) needs { xb_net.NetTransport } {
+    let kind = s.open_container_kind
+    if kind == OPEN_CONT_LECTERN {
+        let pos = xb_math.BlockPos.unpack_long(s.open_container_pos)
+        if srv.stage6.block_entities.get_view(pos) is .Some(.Lectern(_)) {
+            // Page count is a pure function of the book component; refresh when stale.
+            menu_lectern_refresh_pages(mut srv, pos)
+        }
+    }
+}
+
+fn menu_lectern_refresh_pages(mut srv: ServerState, pos: xb_math.BlockPos) {
+    let be_opt = srv.stage6.block_entities.remove(pos)
+    let .Some(be) = be_opt else { return }
+    match move be {
+        .Lectern(l) => {
+            let pc = menu_lectern_page_count(l.book)
+            if l.page_count != pc {
+                l.page_count = pc
+                let max_page = if pc > 1 { pc - 1 } else { 0 }
+                if l.page > max_page {
+                    l.page = max_page
+                }
+            }
+            srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Lectern(move l))
+        },
+        other => {
+            srv.stage6.block_entities.insert(pos, move other)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Block open dispatch
+// ---------------------------------------------------------------------------
+
+/// Called from `UseItemOn` while the player's session is in `srv.sessions`.
+/// Handles every workstation/container block (existing and new).
+pub fn menu_open_for_block(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pos: xb_math.BlockPos,
+    state: u32,
+) -> bool needs { xb_net.NetTransport } {
+    let block_name = s6_block_name_for_state(srv, state)
+    if block_name.is_empty() || block_name == "minecraft:air" {
+        return false
+    }
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return false }
+    if s.vitals.dead || s.vitals.gamemode == .Spectator {
+        srv.sessions.insert(conn_raw, move s)
+        return false
+    }
+    let opened = menu_open_dispatch(mut srv, mut s, block_name, pos, state)
+    if opened {
+        let stat = menu_open_stat_id(block_name)
+        if !stat.is_empty() {
+            award_custom_holder(mut srv, s.name.clone(), stat)
+        }
+        if block_name == "minecraft:trapped_chest" {
+            award_custom_holder(mut srv, s.name.clone(), "minecraft:trigger_trapped_chest")
+        }
+    }
+    srv.sessions.insert(conn_raw, move s)
+    opened
+}
+
+priv fn menu_open_stat_id(block_name: str) -> str {
+    if block_name == "minecraft:chest" || block_name == "minecraft:trapped_chest" {
+        return "minecraft:open_chest"
+    }
+    if block_name == "minecraft:barrel" { return "minecraft:open_barrel" }
+    if block_name == "minecraft:ender_chest" { return "minecraft:open_enderchest" }
+    if block_name == "minecraft:hopper" { return "minecraft:inspect_hopper" }
+    if block_name == "minecraft:dispenser" { return "minecraft:inspect_dispenser" }
+    if block_name == "minecraft:dropper" { return "minecraft:inspect_dropper" }
+    if block_name == "minecraft:crafting_table" { return "minecraft:interact_with_crafting_table" }
+    if block_name == "minecraft:furnace" { return "minecraft:interact_with_furnace" }
+    if block_name == "minecraft:blast_furnace" { return "minecraft:interact_with_blast_furnace" }
+    if block_name == "minecraft:smoker" { return "minecraft:interact_with_smoker" }
+    if block_name == "minecraft:brewing_stand" { return "minecraft:interact_with_brewingstand" }
+    if block_name == "minecraft:anvil" || block_name == "minecraft:chipped_anvil" || block_name == "minecraft:damaged_anvil" {
+        return "minecraft:interact_with_anvil"
+    }
+    if block_name == "minecraft:grindstone" { return "minecraft:interact_with_grindstone" }
+    if block_name == "minecraft:loom" { return "minecraft:interact_with_loom" }
+    if block_name == "minecraft:smithing_table" { return "minecraft:interact_with_smithing_table" }
+    if block_name == "minecraft:cartography_table" { return "minecraft:interact_with_cartography_table" }
+    if block_name == "minecraft:stonecutter" { return "minecraft:interact_with_stonecutter" }
+    if block_name == "minecraft:beacon" { return "minecraft:interact_with_beacon" }
+    if block_name == "minecraft:lectern" { return "minecraft:interact_with_lectern" }
+    let bare = strip_mc_prefix(block_name)
+    if bare == "shulker_box" || bare.ends_with("_shulker_box") {
+        return "minecraft:open_shulker_box"
+    }
+    ""
+}
+
+fn menu_open_dispatch(
+    mut srv: ServerState,
+    mut s: Session,
+    block_name: str,
+    pos: xb_math.BlockPos,
+    state: u32,
+) -> bool needs { xb_net.NetTransport } {
+    if block_name == "minecraft:smithing_table" {
+        return menu_smithing_open(mut srv, mut s, pos)
+    }
+    if block_name == "minecraft:loom" {
+        return menu_loom_open(mut srv, mut s, pos)
+    }
+    if block_name == "minecraft:cartography_table" {
+        return menu_cartography_open(mut srv, mut s, pos)
+    }
+    if block_name == "minecraft:beacon" {
+        return menu_beacon_open(mut srv, mut s, pos)
+    }
+    if block_name == "minecraft:lectern" {
+        return menu_lectern_open_or_place(mut srv, mut s, pos, state)
+    }
+    if block_name == "minecraft:crafter" {
+        return menu_crafter_open(mut srv, mut s, pos)
+    }
+    if block_name == "minecraft:hopper" {
+        return menu_open_hopper(mut srv, mut s, pos)
+    }
+    if block_name == "minecraft:dispenser" || block_name == "minecraft:dropper" {
+        return menu_open_dispenser(mut srv, mut s, block_name, pos)
+    }
+    if block_name == "minecraft:chest" || block_name == "minecraft:trapped_chest" || block_name == "minecraft:barrel" {
+        return menu_open_chest_block(mut srv, mut s, block_name, pos, state)
+    }
+    if block_name == "minecraft:ender_chest" {
+        return menu_open_ender(mut srv, mut s, pos)
+    }
+    let bare = strip_mc_prefix(block_name)
+    if bare == "shulker_box" || bare.ends_with("_shulker_box") {
+        return menu_open_shulker(mut srv, mut s, pos)
+    }
+    // Existing workstations (crafting, furnace family, anvil, brewing,
+    // enchanting, stonecutter, grindstone).
+    wi_open_workstation(mut srv, mut s, block_name, pos)
+}
+
+pub fn menu_block_disappeared(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    block_name: str,
+) needs { xb_net.NetTransport } {
+    let _ = block_name
+    let pkey = pos.pack_long()
+    let ids = snapshot_play_conns(srv)
+    for i in 0..ids.len() {
+        let conn_raw = ids[i]
+        let should_close = false
+        if srv.sessions.get_view(conn_raw) is .Some(sv) {
+            if sv.open_container_id != 0 {
+                let kind = sv.open_container_kind
+                let is_block = menu_is_extra_kind(kind) || kind == OPEN_CONT_CRAFTING
+                    || kind == OPEN_CONT_ENDER || kind == OPEN_CONT_FURNACE || kind == OPEN_CONT_ANVIL
+                    || kind == OPEN_CONT_BREWING || kind == OPEN_CONT_ENCHANT || kind == OPEN_CONT_STONECUTTER
+                    || kind == OPEN_CONT_GRINDSTONE
+                if is_block && (sv.open_container_pos == pkey
+                    || (kind == OPEN_CONT_CHEST && sv.inventory.open_aux_pos == pkey))
+                {
+                    should_close = true
+                }
+            }
+        }
+        if !should_close {
+            continue
+        }
+        let _ = srv.stage6.lid_counts.remove(pkey)
+        if srv.sessions.get_view(conn_raw) is .Some(svx) {
+            if svx.inventory.open_aux_pos != 0i64 {
+                let _ = srv.stage6.lid_counts.remove(svx.inventory.open_aux_pos)
+            }
+        }
+        let _ = srv.stage6.lid_recheck.remove(pkey)
+        let .Some(sv) = srv.sessions.remove(conn_raw) else { continue }
+        wi_close_open_container(mut srv, mut sv, false)
+        srv.sessions.insert(conn_raw, move sv)
+    }
+}

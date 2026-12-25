@@ -1,0 +1,359 @@
+/// `@derive(std.SoA)` entity storage with generational handles and zero-alloc hot-path accessors.
+namespace xb_entity
+
+/// Vanilla entity metadata status flag bits (Entity data byte 0, widened to `u16`).
+pub const FLAG_ON_FIRE: u16 = 1u16
+pub const FLAG_SNEAKING: u16 = 2u16
+pub const FLAG_SPRINTING: u16 = 4u16
+pub const FLAG_SWIMMING: u16 = 8u16
+pub const FLAG_INVISIBLE: u16 = 16u16
+pub const FLAG_GLOWING: u16 = 32u16
+pub const FLAG_ELYTRA: u16 = 64u16
+pub const FLAG_BLOCKING: u16 = 128u16
+
+/// Coarse entity classification for physics, tracking, and gameplay dispatch.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum EntityKind {
+    Player
+    DroppedItem
+    Arrow
+    CrossbowBolt
+    Trident
+    EnderPearl
+    SplashPotion
+    Snowball
+    Generic
+}
+
+/// Generational slot handle preventing stale references across slot reuse.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct EntityHandle {
+    pub slot: u32,
+    pub gen: u32,
+}
+
+/// Structure-of-Arrays entity row stored contiguously by column inside `EntityRow.SoA`.
+@derive(Eq, Show, std.SoA)
+pub struct EntityRow {
+    pub entity_id: i32,
+    pub gen: u32,
+    pub kind: EntityKind,
+    pub alive: bool,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub half_w: f64,
+    pub height: f64,
+    pub health: f32,
+    pub max_health: f32,
+    pub absorption: f32,
+    pub flags: u16,
+    pub hurt_time: u8,
+    pub invuln_ticks: u8,
+    pub on_ground: bool,
+    pub age_ticks: u32,
+    pub owner_entity_id: i32,
+    pub item_id: u32,
+    pub item_count: u8,
+    pub pickup_delay: u16,
+}
+
+/// Generational entity table backed by `EntityRow.SoA`, a slot freelist, and an ID index.
+pub struct EntityTable {
+    pub rows: EntityRow.SoA,
+    pub free_slots: Vec<u32>,
+    pub id_to_slot: Map<i32, u32>,
+    pub alive_count: u64,
+}
+
+@overflow(wrap)
+priv fn next_gen(g: u32) -> u32 {
+    let n = g + 1u32
+    if n == 0u32 { 1u32 } else { n }
+}
+
+pub fn EntityTable.new() -> EntityTable {
+    EntityTable {
+        rows: EntityRow.SoA.new(),
+        free_slots: [],
+        id_to_slot: Map.new(),
+        alive_count: 0,
+    }
+}
+
+pub fn EntityTable.with_capacity(cap: u64) -> EntityTable {
+    EntityTable {
+        rows: EntityRow.SoA.with_capacity(cap),
+        free_slots: [],
+        id_to_slot: Map.with_capacity(cap),
+        alive_count: 0,
+    }
+}
+
+pub fn EntityTable.slot_count(tbl: EntityTable) -> u64 {
+    tbl.rows.len()
+}
+
+pub fn EntityTable.live_count(tbl: EntityTable) -> u64 {
+    tbl.alive_count
+}
+
+/// Inserts a live entity, reusing a freed slot (with its incremented generation) when available.
+pub fn EntityTable.spawn(mut tbl: EntityTable, row: EntityRow) -> EntityHandle {
+    if tbl.free_slots.len() > 0 {
+        let last = tbl.free_slots.len() - 1
+        let slot = tbl.free_slots[last]
+        tbl.free_slots.truncate(last)
+        let idx = slot.to_u64()
+        let v = tbl.rows.view_of_mut()
+        let g = v.gen[idx]
+        let assigned_gen = if g == 0u32 { 1u32 } else { g }
+        v.entity_id[idx] = row.entity_id
+        v.gen[idx] = assigned_gen
+        v.kind[idx] = row.kind
+        v.alive[idx] = true
+        v.x[idx] = row.x
+        v.y[idx] = row.y
+        v.z[idx] = row.z
+        v.vx[idx] = row.vx
+        v.vy[idx] = row.vy
+        v.vz[idx] = row.vz
+        v.yaw[idx] = row.yaw
+        v.pitch[idx] = row.pitch
+        v.half_w[idx] = row.half_w
+        v.height[idx] = row.height
+        v.health[idx] = row.health
+        v.max_health[idx] = row.max_health
+        v.absorption[idx] = row.absorption
+        v.flags[idx] = row.flags
+        v.hurt_time[idx] = row.hurt_time
+        v.invuln_ticks[idx] = row.invuln_ticks
+        v.on_ground[idx] = row.on_ground
+        v.age_ticks[idx] = row.age_ticks
+        v.owner_entity_id[idx] = row.owner_entity_id
+        v.item_id[idx] = row.item_id
+        v.item_count[idx] = row.item_count
+        v.pickup_delay[idx] = row.pickup_delay
+        tbl.id_to_slot.insert(row.entity_id, slot)
+        tbl.alive_count += 1
+        EntityHandle { slot, gen: assigned_gen }
+    } else {
+        let slot = tbl.rows.len().to_u32()
+        let assigned_gen = if row.gen == 0u32 { 1u32 } else { row.gen }
+        tbl.rows.push(EntityRow {
+            entity_id: row.entity_id,
+            gen: assigned_gen,
+            kind: row.kind,
+            alive: true,
+            x: row.x,
+            y: row.y,
+            z: row.z,
+            vx: row.vx,
+            vy: row.vy,
+            vz: row.vz,
+            yaw: row.yaw,
+            pitch: row.pitch,
+            half_w: row.half_w,
+            height: row.height,
+            health: row.health,
+            max_health: row.max_health,
+            absorption: row.absorption,
+            flags: row.flags,
+            hurt_time: row.hurt_time,
+            invuln_ticks: row.invuln_ticks,
+            on_ground: row.on_ground,
+            age_ticks: row.age_ticks,
+            owner_entity_id: row.owner_entity_id,
+            item_id: row.item_id,
+            item_count: row.item_count,
+            pickup_delay: row.pickup_delay,
+        })
+        tbl.id_to_slot.insert(row.entity_id, slot)
+        tbl.alive_count += 1
+        EntityHandle { slot, gen: assigned_gen }
+    }
+}
+
+/// Marks a live entity dead, advances its slot generation, removes its ID mapping, and recycles the slot.
+pub fn EntityTable.despawn(mut tbl: EntityTable, handle: EntityHandle) -> bool {
+    let idx = handle.slot.to_u64()
+    if idx >= tbl.rows.len() {
+        return false
+    }
+    let v = tbl.rows.view_of_mut()
+    if !v.alive[idx] || v.gen[idx] != handle.gen {
+        return false
+    }
+    let eid = v.entity_id[idx]
+    v.alive[idx] = false
+    v.gen[idx] = next_gen(v.gen[idx])
+    let _ = tbl.id_to_slot.remove(eid)
+    tbl.free_slots.push(handle.slot)
+    tbl.alive_count -= 1
+    true
+}
+
+pub fn EntityTable.is_alive(tbl: EntityTable, handle: EntityHandle) -> bool {
+    let idx = handle.slot.to_u64()
+    if idx >= tbl.rows.len() {
+        return false
+    }
+    let v = tbl.rows.view_of()
+    v.alive[idx] && v.gen[idx] == handle.gen
+}
+
+pub fn EntityTable.slot_by_entity_id(tbl: EntityTable, entity_id: i32) -> Option<u32> {
+    tbl.id_to_slot.lookup(entity_id)
+}
+
+pub fn EntityTable.handle_of_slot(tbl: EntityTable, slot: u32) -> Option<EntityHandle> {
+    let idx = slot.to_u64()
+    if idx >= tbl.rows.len() {
+        return .None
+    }
+    let v = tbl.rows.view_of()
+    if !v.alive[idx] {
+        return .None
+    }
+    .Some(EntityHandle { slot, gen: v.gen[idx] })
+}
+
+pub fn EntityTable.get_row(tbl: EntityTable, handle: EntityHandle) -> Option<EntityRow> {
+    let idx = handle.slot.to_u64()
+    if idx >= tbl.rows.len() {
+        return .None
+    }
+    let v = tbl.rows.view_of()
+    if !v.alive[idx] || v.gen[idx] != handle.gen {
+        return .None
+    }
+    .Some(EntityRow {
+        entity_id: v.entity_id[idx],
+        gen: v.gen[idx],
+        kind: v.kind[idx],
+        alive: v.alive[idx],
+        x: v.x[idx],
+        y: v.y[idx],
+        z: v.z[idx],
+        vx: v.vx[idx],
+        vy: v.vy[idx],
+        vz: v.vz[idx],
+        yaw: v.yaw[idx],
+        pitch: v.pitch[idx],
+        half_w: v.half_w[idx],
+        height: v.height[idx],
+        health: v.health[idx],
+        max_health: v.max_health[idx],
+        absorption: v.absorption[idx],
+        flags: v.flags[idx],
+        hurt_time: v.hurt_time[idx],
+        invuln_ticks: v.invuln_ticks[idx],
+        on_ground: v.on_ground[idx],
+        age_ticks: v.age_ticks[idx],
+        owner_entity_id: v.owner_entity_id[idx],
+        item_id: v.item_id[idx],
+        item_count: v.item_count[idx],
+        pickup_delay: v.pickup_delay[idx],
+    })
+}
+
+pub fn EntityTable.set_pose(
+    mut tbl: EntityTable,
+    handle: EntityHandle,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    on_ground: bool,
+) -> bool {
+    let idx = handle.slot.to_u64()
+    if idx >= tbl.rows.len() {
+        return false
+    }
+    let v = tbl.rows.view_of_mut()
+    if !v.alive[idx] || v.gen[idx] != handle.gen {
+        return false
+    }
+    v.x[idx] = x
+    v.y[idx] = y
+    v.z[idx] = z
+    v.yaw[idx] = yaw
+    v.pitch[idx] = pitch
+    v.on_ground[idx] = on_ground
+    true
+}
+
+pub fn EntityTable.set_velocity(
+    mut tbl: EntityTable,
+    handle: EntityHandle,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+) -> bool {
+    let idx = handle.slot.to_u64()
+    if idx >= tbl.rows.len() {
+        return false
+    }
+    let v = tbl.rows.view_of_mut()
+    if !v.alive[idx] || v.gen[idx] != handle.gen {
+        return false
+    }
+    v.vx[idx] = vx
+    v.vy[idx] = vy
+    v.vz[idx] = vz
+    true
+}
+
+pub fn EntityTable.set_health(
+    mut tbl: EntityTable,
+    handle: EntityHandle,
+    health: f32,
+    absorption: f32,
+) -> bool {
+    let idx = handle.slot.to_u64()
+    if idx >= tbl.rows.len() {
+        return false
+    }
+    let v = tbl.rows.view_of_mut()
+    if !v.alive[idx] || v.gen[idx] != handle.gen {
+        return false
+    }
+    v.health[idx] = health
+    v.absorption[idx] = absorption
+    true
+}
+
+pub fn EntityTable.set_flags(
+    mut tbl: EntityTable,
+    handle: EntityHandle,
+    flags: u16,
+) -> bool {
+    let idx = handle.slot.to_u64()
+    if idx >= tbl.rows.len() {
+        return false
+    }
+    let v = tbl.rows.view_of_mut()
+    if !v.alive[idx] || v.gen[idx] != handle.gen {
+        return false
+    }
+    v.flags[idx] = flags
+    true
+}
+
+/// Computes the world-space axis-aligned bounding box for slot `slot`.
+pub fn EntityTable.aabb_of_slot(tbl: EntityTable, slot: u32) -> xb_math.Aabb {
+    let idx = slot.to_u64()
+    let v = tbl.rows.view_of()
+    let x = v.x[idx]
+    let y = v.y[idx]
+    let z = v.z[idx]
+    let hw = v.half_w[idx]
+    let h = v.height[idx]
+    xb_math.Aabb.new(x - hw, y, z - hw, x + hw, y + h, z + hw)
+}

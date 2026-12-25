@@ -1,0 +1,1150 @@
+/// Core NPC data model, persistence codec, look-at math, click-action parsing,
+/// and display-entity state helpers for `xb_npcs`.
+///
+/// All persistent plugin state is stored in `HotPluginContext` maps/lists so live
+/// `/xreload` swaps keep NPC definitions, cooldowns, and spawned keys intact.
+/// Every string stored into `ctx` is wrapped with `xb_api.own_str(...)` to avoid
+/// dangling references into an unloaded image's `.rodata` segment.
+namespace xb_npcs
+
+pub const PLUGIN_VERSION: str = "0.1.0"
+
+// Defaults and bounds.
+pub const DEFAULT_ENTITY_TYPE: str = "minecraft:villager"
+pub const DEFAULT_LOOK_RADIUS: f64 = 8.0
+pub const DEFAULT_SCALE: f64 = 1.0
+pub const MIN_SCALE: f64 = 0.1
+pub const MAX_SCALE: f64 = 10.0
+pub const DEFAULT_COOLDOWN_MS: u64 = 500u64
+pub const LOOK_INTERVAL_TICKS: u64 = 5u64
+pub const LOOK_MIN_DELTA_DEG: f64 = 2.0
+pub const NAMEPLATE_BASE_HEIGHT: f64 = 2.15
+pub const PLAYER_EYE_HEIGHT: f64 = 1.62
+pub const NPC_EYE_HEIGHT: f64 = 1.62
+pub const MAX_NPC_NAME_LEN: u64 = 48u64
+
+// Click action discriminants.
+pub const ACTION_MESSAGE: u8 = 1u8
+pub const ACTION_CONSOLE: u8 = 2u8
+pub const ACTION_PLAYER: u8 = 3u8
+pub const ACTION_TELEPORT: u8 = 4u8
+
+// Persistent state keys in `HotPluginContext`.
+pub const KEY_VERSION: str = "npc:version"
+pub const KEY_INDEX: str = "npc:index"
+pub const KEY_SPAWNED: str = "npc:spawned"
+pub const KEY_ANY_LOOKAT: str = "npc:any_lookat"
+pub const KEY_CFG_RELOADS: str = "npc:cfg_reloads"
+pub const KEY_PPOS_IDS: str = "npc:ppos_ids"
+pub const DEF_KEY_PREFIX: str = "npc:def:"
+pub const PPOS_KEY_PREFIX: str = "npc:ppos:"
+pub const CD_KEY_PREFIX: str = "npc:cd:"
+pub const ENTITY_KEY_PREFIX: str = "npc:"
+pub const LABEL_SUFFIX: str = ":label"
+
+// Math constants for pure-Blood `atan2`.
+priv const PI: f64 = 3.141592653589793
+priv const HALF_PI: f64 = 1.5707963267948966
+priv const FRAC_PI_6: f64 = 0.5235987755982989
+priv const SQRT3: f64 = 1.7320508075688772
+priv const TAN_PI_12: f64 = 0.2679491924311227
+priv const RAD_TO_DEG: f64 = 57.29577951308232
+
+/// Configured click action executed when a player interacts with an NPC.
+pub struct ClickAction {
+    pub kind: u8,
+    pub target: str,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f64,
+    pub pitch: f64,
+}
+
+/// Complete configuration and runtime orientation of a managed NPC.
+pub struct Npc {
+    pub name: str,
+    pub display_name: str,
+    pub entity_type: str,
+    pub world: str,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub look_at: bool,
+    pub look_radius: f64,
+    pub scale: f64,
+    pub glowing: bool,
+    pub cooldown_ms: u64,
+    pub permission: str,
+    pub actions: Vec<ClickAction>,
+}
+
+/// Cached last-known player position for amortized look-at tracking.
+pub struct PlayerPos {
+    pub world: str,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Math helpers (pure Blood, no external dependencies)
+// ---------------------------------------------------------------------------
+
+pub fn f64_abs(v: f64) -> f64 {
+    if v < 0.0 { -v } else { v }
+}
+
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn atan_unit(z_in: f64) -> f64 {
+    let neg = z_in < 0.0
+    let z = if neg { -z_in } else { z_in }
+    let shifted = z > TAN_PI_12
+    let u = if shifted {
+        (SQRT3 * z - 1.0) / (SQRT3 + z)
+    } else {
+        z
+    }
+    let u2 = u * u
+    let u3 = u2 * u
+    let u5 = u3 * u2
+    let u7 = u5 * u2
+    let poly = u - u3 / 3.0 + u5 / 5.0 - u7 / 7.0
+    let mag = if shifted { FRAC_PI_6 + poly } else { poly }
+    if neg { -mag } else { mag }
+}
+
+priv fn atan_approx(z: f64) -> f64 {
+    if z > 1.0 {
+        HALF_PI - atan_unit(1.0 / z)
+    } else if z < -1.0 {
+        -HALF_PI - atan_unit(1.0 / z)
+    } else {
+        atan_unit(z)
+    }
+}
+
+pub fn atan2_approx(y: f64, x: f64) -> f64 {
+    if x > 0.0 {
+        atan_approx(y / x)
+    } else if x < 0.0 {
+        if y >= 0.0 {
+            atan_approx(y / x) + PI
+        } else {
+            atan_approx(y / x) - PI
+        }
+    } else if y > 0.0 {
+        HALF_PI
+    } else if y < 0.0 {
+        -HALF_PI
+    } else {
+        0.0
+    }
+}
+
+/// Computes Minecraft `(yaw, pitch)` in degrees looking from `(nx, ny, nz)` toward `(tx, ty, tz)`.
+pub fn look_angles(nx: f64, ny: f64, nz: f64, tx: f64, ty: f64, tz: f64) -> (f64, f64) {
+    let dx = tx - nx
+    let dy = ty - ny
+    let dz = tz - nz
+    let horiz_raw = (dx * dx + dz * dz).sqrt()
+    let horiz = if horiz_raw < 1.0e-6 { 1.0e-6 } else { horiz_raw }
+    let yaw = -atan2_approx(dx, dz) * RAD_TO_DEG
+    let pitch = clamp_f64(-atan2_approx(dy, horiz) * RAD_TO_DEG, -89.0, 89.0)
+    (yaw, pitch)
+}
+
+/// Shortest angular difference in degrees between two angles.
+pub fn angle_diff_deg(a: f64, b: f64) -> f64 {
+    let d0 = a - b
+    if !(d0 == d0) {
+        return 0.0
+    }
+    if d0 > 360000.0 || d0 < -360000.0 {
+        return 180.0
+    }
+    let turns = (d0 / 360.0).to_i64()
+    let d = d0 - turns.to_f64() * 360.0
+    if d > 180.0 {
+        d -= 360.0
+    } else if d < -180.0 {
+        d += 360.0
+    }
+    f64_abs(d)
+}
+
+/// Computes nameplate Y anchor above an NPC's feet, scaled by `npc.scale`.
+pub fn nameplate_y(npc: Npc) -> f64 {
+    npc.y + NAMEPLATE_BASE_HEIGHT * clamp_f64(npc.scale, MIN_SCALE, MAX_SCALE)
+}
+
+// ---------------------------------------------------------------------------
+// String, parsing, and formatting helpers
+// ---------------------------------------------------------------------------
+
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn sanitize_line(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let ch = s.byte(i)
+        if ch == 10u8 || ch == 13u8 {
+            b.push_byte(32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn split_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let start: u64 = 0u64
+    let in_tok = false
+    for i in 0..n {
+        let ch = raw.byte(i)
+        let is_ws = ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8
+        if is_ws {
+            if in_tok {
+                let tok: view str = raw[start..i]
+                out.push(xb_api.own_str(tok))
+                in_tok = false
+            }
+        } else {
+            if !in_tok {
+                start = i
+                in_tok = true
+            }
+        }
+    }
+    if in_tok {
+        let tok: view str = raw[start..n]
+        out.push(xb_api.own_str(tok))
+    }
+    out
+}
+
+pub fn join_range(parts: [str], start: u64, sep: str) -> str {
+    if start >= parts.len() {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    for i in start..parts.len() {
+        if i > start {
+            out.push_str(sep)
+        }
+        out.push_str(parts[i])
+    }
+    out.into_str_lossy()
+}
+
+pub fn fmt_f64_2(raw: f64) -> str {
+    if !(raw == raw) {
+        return "0.00"
+    }
+    let neg = raw < 0.0
+    let mag = if neg { -raw } else { raw }
+    let capped = if mag > 1.0e12 { 1.0e12 } else { mag }
+    let scaled = (capped * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let b = std.bytes.Bytes.new()
+    if neg && scaled > 0u64 {
+        b.push_byte(45u8)
+    }
+    b.push_u64(whole)
+    b.push_byte(46u8)
+    if frac < 10u64 {
+        b.push_byte(48u8)
+    }
+    b.push_u64(frac)
+    b.into_str_lossy()
+}
+
+pub fn parse_u64_safe(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+pub fn parse_f64_safe(s: str) -> Option<f64> {
+    let opt: Option<f64> = try {
+        .Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(v) = opt else { return .None }
+    if !(v == v) || v > 1.0e12 || v < -1.0e12 {
+        return .None
+    }
+    .Some(v)
+}
+
+pub fn parse_bool_arg(raw: str) -> Option<bool> {
+    let low = to_ascii_lower(raw.trim())
+    if low == "true" || low == "on" || low == "yes" || low == "1" {
+        .Some(true)
+    } else if low == "false" || low == "off" || low == "no" || low == "0" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Parses cooldown duration strings: `<n>t` (ticks -> ms), `<n>ms` (ms), or `<n>` (ms).
+pub fn parse_cooldown_ms(raw: str) -> Option<u64> {
+    let low = to_ascii_lower(raw.trim())
+    if low.is_empty() {
+        return .None
+    }
+    if low.ends_with("ms") {
+        let num_part: view str = low[0..(low.len() - 2u64)]
+        return parse_u64_safe(num_part)
+    }
+    if low.ends_with("t") {
+        let num_part: view str = low[0..(low.len() - 1u64)]
+        let .Some(ticks) = parse_u64_safe(num_part) else { return .None }
+        if ticks > 100000000u64 {
+            return .None
+        }
+        return .Some(ticks * 50u64)
+    }
+    parse_u64_safe(low)
+}
+
+/// Converts milliseconds to whole server ticks (ceiling at 20 TPS).
+pub fn cooldown_ms_to_ticks(ms: u64) -> u64 {
+    if ms == 0u64 {
+        0u64
+    } else {
+        (ms + 49u64) / 50u64
+    }
+}
+
+pub fn normalize_npc_name(raw: str) -> Result<str, str> {
+    let trimmed = to_ascii_lower(raw.trim())
+    if trimmed.is_empty() || trimmed.len() > MAX_NPC_NAME_LEN {
+        return .Err("NPC name must be 1..=48 characters.")
+    }
+    for i in 0..trimmed.len() {
+        let ch = trimmed.byte(i)
+        let is_alpha = ch >= 97u8 && ch <= 122u8
+        let is_digit = ch >= 48u8 && ch <= 57u8
+        let is_sep = ch == 95u8 || ch == 45u8
+        if !is_alpha && !is_digit && !is_sep {
+            return .Err("NPC name may only contain letters, digits, '_' and '-'.")
+        }
+    }
+    .Ok(trimmed)
+}
+
+pub fn normalize_entity_type(raw: str) -> Result<str, str> {
+    let trimmed = to_ascii_lower(raw.trim())
+    if trimmed.is_empty() {
+        return .Err("Entity type cannot be empty.")
+    }
+    for i in 0..trimmed.len() {
+        let ch = trimmed.byte(i)
+        let is_alpha = ch >= 97u8 && ch <= 122u8
+        let is_digit = ch >= 48u8 && ch <= 57u8
+        let is_sep = ch == 95u8 || ch == 45u8 || ch == 58u8
+        if !is_alpha && !is_digit && !is_sep {
+            return .Err("Entity type may only contain letters, digits, '_', '-', and ':'.")
+        }
+    }
+    if trimmed.contains(":") {
+        .Ok(trimmed)
+    } else {
+        .Ok("minecraft:$trimmed")
+    }
+}
+
+/// Substitutes `{player}` and `{uuid}` placeholders inside click-action payloads.
+pub fn expand_placeholders(raw: str, player_name: str, player_uuid: str) -> str {
+    let s1 = raw.replace("{player}", player_name)
+    s1.replace("{uuid}", player_uuid)
+}
+
+priv fn strip_leading_slash(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("/") {
+        let rest: view str = t[1..t.len()]
+        rest.trim()
+    } else {
+        t
+    }
+}
+
+priv fn strip_tag_ci(raw: str, tag: str) -> Option<str> {
+    let t = raw.trim()
+    if t.len() < tag.len() {
+        return .None
+    }
+    let head: view str = t[0..tag.len()]
+    if to_ascii_lower(head) == tag {
+        let tail: view str = t[tag.len()..t.len()]
+        .Some(xb_api.own_str(tail))
+    } else {
+        .None
+    }
+}
+
+/// Parses `[message] <text>`, `[console] <cmd>`, `[player] <cmd>`, or
+/// `[teleport] <world> <x> <y> <z> [yaw] [pitch]`.
+pub fn parse_action(raw: str) -> Result<ClickAction, str> {
+    let clean = sanitize_line(raw.trim())
+    if strip_tag_ci(clean, "[message]") is .Some(rest) {
+        let text = rest.trim()
+        if text.is_empty() {
+            return .Err("Expected message text after [message].")
+        }
+        return .Ok(ClickAction {
+            kind: ACTION_MESSAGE,
+            target: text,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+        })
+    }
+    if strip_tag_ci(clean, "[console]") is .Some(rest) {
+        let cmd = strip_leading_slash(rest)
+        if cmd.is_empty() {
+            return .Err("Expected command after [console].")
+        }
+        return .Ok(ClickAction {
+            kind: ACTION_CONSOLE,
+            target: cmd,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+        })
+    }
+    if strip_tag_ci(clean, "[player]") is .Some(rest) {
+        let cmd = strip_leading_slash(rest)
+        if cmd.is_empty() {
+            return .Err("Expected command after [player].")
+        }
+        return .Ok(ClickAction {
+            kind: ACTION_PLAYER,
+            target: cmd,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            yaw: 0.0,
+            pitch: 0.0,
+        })
+    }
+    if strip_tag_ci(clean, "[teleport]") is .Some(rest) {
+        let parts = split_tokens(rest)
+        if parts.len() != 4u64 && parts.len() != 6u64 {
+            return .Err("Format: [teleport] <world> <x> <y> <z> [yaw] [pitch]")
+        }
+        let .Some(x) = parse_f64_safe(parts[1]) else {
+            return .Err("Invalid x coordinate in [teleport].")
+        }
+        let .Some(y) = parse_f64_safe(parts[2]) else {
+            return .Err("Invalid y coordinate in [teleport].")
+        }
+        let .Some(z) = parse_f64_safe(parts[3]) else {
+            return .Err("Invalid z coordinate in [teleport].")
+        }
+        let yaw = 0.0
+        let pitch = 0.0
+        if parts.len() == 6u64 {
+            let .Some(yw) = parse_f64_safe(parts[4]) else {
+                return .Err("Invalid yaw in [teleport].")
+            }
+            let .Some(pt) = parse_f64_safe(parts[5]) else {
+                return .Err("Invalid pitch in [teleport].")
+            }
+            yaw = yw
+            pitch = clamp_f64(pt, -90.0, 90.0)
+        }
+        return .Ok(ClickAction {
+            kind: ACTION_TELEPORT,
+            target: parts[0].clone(),
+            x,
+            y,
+            z,
+            yaw,
+            pitch,
+        })
+    }
+    .Err("Action must start with [message], [console], [player], or [teleport].")
+}
+
+pub fn describe_action(a: ClickAction) -> str {
+    if a.kind == ACTION_MESSAGE {
+        "[message] ${a.target}"
+    } else if a.kind == ACTION_CONSOLE {
+        "[console] ${a.target}"
+    } else if a.kind == ACTION_PLAYER {
+        "[player] ${a.target}"
+    } else if a.kind == ACTION_TELEPORT {
+        "[teleport] ${a.target} ${a.x} ${a.y} ${a.z} ${a.yaw} ${a.pitch}"
+    } else {
+        "[unknown]"
+    }
+}
+
+pub fn make_default_npc(name: str, entity_type: str, world: str, x: f64, y: f64, z: f64) -> Npc {
+    let eff_world = if world.trim().is_empty() { "world" } else { sanitize_line(world.trim()) }
+    Npc {
+        name: name.clone(),
+        display_name: "<gold>$name</gold>",
+        entity_type: entity_type.clone(),
+        world: eff_world,
+        x,
+        y,
+        z,
+        yaw: 0.0,
+        pitch: 0.0,
+        look_at: true,
+        look_radius: DEFAULT_LOOK_RADIUS,
+        scale: DEFAULT_SCALE,
+        glowing: false,
+        cooldown_ms: DEFAULT_COOLDOWN_MS,
+        permission: "",
+        actions: [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Key builders & entity key matching
+// ---------------------------------------------------------------------------
+
+pub fn entity_key_body(name: str) -> str {
+    "$ENTITY_KEY_PREFIX$name"
+}
+
+pub fn entity_key_label(name: str) -> str {
+    "$ENTITY_KEY_PREFIX$name$LABEL_SUFFIX"
+}
+
+pub fn def_key(name: str) -> str {
+    "$DEF_KEY_PREFIX$name"
+}
+
+priv fn ppos_key(actor_id: u64) -> str {
+    "$PPOS_KEY_PREFIX$actor_id"
+}
+
+priv fn cd_key(name: str, actor_id: u64) -> str {
+    "$CD_KEY_PREFIX$name:$actor_id"
+}
+
+/// Extracts the normalized NPC name from `"npc:<name>"` or `"npc:<name>:label"`.
+pub fn extract_npc_key_name(entity_key: str) -> Option<str> {
+    if !entity_key.starts_with(ENTITY_KEY_PREFIX) {
+        return .None
+    }
+    let rest: view str = entity_key[ENTITY_KEY_PREFIX.len()..entity_key.len()]
+    let name_part: view str = if rest.ends_with(LABEL_SUFFIX) {
+        rest[0..(rest.len() - LABEL_SUFFIX.len())]
+    } else {
+        rest
+    }
+    match normalize_npc_name(name_part) {
+        .Ok(norm) => .Some(norm),
+        .Err(_) => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Line-based lossless serialization (for `ctx.kv` and `ctx.persisted_data`)
+// ---------------------------------------------------------------------------
+
+priv fn split_first_eq(line: str) -> Option<(str, str)> {
+    try {
+        let idx = line.find("=")?
+        let k: view str = line[0..idx]
+        let v: view str = line[(idx + 1u64)..line.len()]
+        .Some((xb_api.own_str(k), xb_api.own_str(v)))
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+pub fn serialize_npc(npc: Npc) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("name=${sanitize_line(npc.name)}\n")
+    b.push_str("display=${sanitize_line(npc.display_name)}\n")
+    b.push_str("type=${sanitize_line(npc.entity_type)}\n")
+    b.push_str("world=${sanitize_line(npc.world)}\n")
+    b.push_str("x=${npc.x}\n")
+    b.push_str("y=${npc.y}\n")
+    b.push_str("z=${npc.z}\n")
+    b.push_str("yaw=${npc.yaw}\n")
+    b.push_str("pitch=${npc.pitch}\n")
+    b.push_str("lookat=${npc.look_at}\n")
+    b.push_str("radius=${npc.look_radius}\n")
+    b.push_str("scale=${npc.scale}\n")
+    b.push_str("glowing=${npc.glowing}\n")
+    b.push_str("cooldown=${npc.cooldown_ms}\n")
+    b.push_str("perm=${sanitize_line(npc.permission)}\n")
+    for i in 0..npc.actions.len() {
+        b.push_str("action=${sanitize_line(describe_action(npc.actions[i]))}\n")
+    }
+    b.into_str_lossy()
+}
+
+pub fn deserialize_npc(raw: str) -> Option<Npc> {
+    if raw.trim().is_empty() {
+        return .None
+    }
+    let name = ""
+    let display_name = ""
+    let has_display = false
+    let entity_type = DEFAULT_ENTITY_TYPE
+    let world = "world"
+    let x = 0.0
+    let y = 0.0
+    let z = 0.0
+    let yaw = 0.0
+    let pitch = 0.0
+    let look_at = true
+    let look_radius = DEFAULT_LOOK_RADIUS
+    let scale = DEFAULT_SCALE
+    let glowing = false
+    let cooldown_ms = DEFAULT_COOLDOWN_MS
+    let permission = ""
+    let actions: Vec<ClickAction> = []
+
+    let lines = raw.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let .Some((k, v)) = split_first_eq(line) else { continue }
+        if k == "name" {
+            match normalize_npc_name(v) {
+                .Ok(norm) => name = norm,
+                .Err(_) => return .None,
+            }
+        } else if k == "display" {
+            display_name = v.clone()
+            has_display = true
+        } else if k == "type" {
+            match normalize_entity_type(v) {
+                .Ok(norm) => entity_type = norm,
+                .Err(_) => {},
+            }
+        } else if k == "world" {
+            if !v.is_empty() {
+                world = v.clone()
+            }
+        } else if k == "x" {
+            if parse_f64_safe(v) is .Some(num) { x = num }
+        } else if k == "y" {
+            if parse_f64_safe(v) is .Some(num) { y = num }
+        } else if k == "z" {
+            if parse_f64_safe(v) is .Some(num) { z = num }
+        } else if k == "yaw" {
+            if parse_f64_safe(v) is .Some(num) { yaw = num }
+        } else if k == "pitch" {
+            if parse_f64_safe(v) is .Some(num) { pitch = clamp_f64(num, -90.0, 90.0) }
+        } else if k == "lookat" {
+            if parse_bool_arg(v) is .Some(b) { look_at = b }
+        } else if k == "radius" {
+            if parse_f64_safe(v) is .Some(num) { look_radius = clamp_f64(num, 1.0, 64.0) }
+        } else if k == "scale" {
+            if parse_f64_safe(v) is .Some(num) { scale = clamp_f64(num, MIN_SCALE, MAX_SCALE) }
+        } else if k == "glowing" {
+            if parse_bool_arg(v) is .Some(b) { glowing = b }
+        } else if k == "cooldown" {
+            if parse_u64_safe(v) is .Some(num) { cooldown_ms = num }
+        } else if k == "perm" {
+            permission = v.clone()
+        } else if k == "action" {
+            if parse_action(v) is .Ok(act) {
+                actions.push(move act)
+            }
+        }
+    }
+
+    if name.is_empty() {
+        return .None
+    }
+    if !has_display {
+        display_name = "<gold>$name</gold>"
+    }
+    .Some(Npc {
+        name,
+        display_name,
+        entity_type,
+        world,
+        x,
+        y,
+        z,
+        yaw,
+        pitch,
+        look_at,
+        look_radius,
+        scale,
+        glowing,
+        cooldown_ms,
+        permission,
+        actions: move actions,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// HotPluginContext state helpers
+// ---------------------------------------------------------------------------
+
+priv fn list_add_unique(mut ctx: xb_api.HotPluginContext, list_key: str, item: str) {
+    let list: Vec<str> = match ctx.lists.remove(list_key) {
+        .Some(existing) => existing,
+        .None => Vec.with_capacity(8),
+    }
+    if !list.contains(item) {
+        list.push(xb_api.own_str(item))
+    }
+    ctx.lists.insert(xb_api.own_str(list_key), move list)
+}
+
+priv fn list_remove_item(mut ctx: xb_api.HotPluginContext, list_key: str, item: str) {
+    let .Some(list) = ctx.lists.remove(list_key) else { return }
+    let kept: Vec<str> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        if list[i] != item {
+            kept.push(xb_api.own_str(list[i]))
+        }
+    }
+    if !kept.is_empty() {
+        ctx.lists.insert(xb_api.own_str(list_key), move kept)
+    }
+}
+
+priv fn list_snapshot(ctx: xb_api.HotPluginContext, list_key: str) -> Vec<str> {
+    match ctx.lists.get_view(list_key) {
+        .Some(v) => {
+            let out: Vec<str> = Vec.with_capacity(v.len())
+            for i in 0..v.len() {
+                out.push(v[i].clone())
+            }
+            out
+        },
+        .None => [],
+    }
+}
+
+pub fn npc_names(ctx: xb_api.HotPluginContext) -> Vec<str> {
+    list_snapshot(ctx, KEY_INDEX)
+}
+
+pub fn npc_count(ctx: xb_api.HotPluginContext) -> u64 {
+    match ctx.lists.get_view(KEY_INDEX) {
+        .Some(v) => v.len(),
+        .None => 0u64,
+    }
+}
+
+pub fn get_npc(ctx: xb_api.HotPluginContext, raw_name: str) -> Option<Npc> {
+    let norm = match normalize_npc_name(raw_name) {
+        .Ok(n) => n,
+        .Err(_) => return .None,
+    }
+    let raw = ctx.kv.lookup(def_key(norm)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    deserialize_npc(raw)
+}
+
+pub fn has_any_lookat(ctx: xb_api.HotPluginContext) -> bool {
+    ctx.flags.lookup(KEY_ANY_LOOKAT) ?? false
+}
+
+pub fn refresh_any_lookat(mut ctx: xb_api.HotPluginContext) {
+    let names = npc_names(ctx)
+    let any = false
+    for i in 0..names.len() {
+        if get_npc(ctx, names[i]) is .Some(npc) {
+            if npc.look_at {
+                any = true
+                break
+            }
+        }
+    }
+    ctx.flags.insert(xb_api.own_str(KEY_ANY_LOOKAT), any)
+}
+
+pub fn store_npc(mut ctx: xb_api.HotPluginContext, npc: Npc, persist: bool) {
+    let encoded = serialize_npc(npc)
+    let k = def_key(npc.name)
+    ctx.kv.insert(xb_api.own_str(k), xb_api.own_str(encoded))
+    list_add_unique(mut ctx, KEY_INDEX, npc.name)
+    if persist {
+        ctx.emit_save_plugin_data(k, encoded)
+    }
+    refresh_any_lookat(mut ctx)
+}
+
+pub fn delete_npc_state(mut ctx: xb_api.HotPluginContext, name: str) {
+    let k = def_key(name)
+    let _ = ctx.kv.remove(k)
+    list_remove_item(mut ctx, KEY_INDEX, name)
+    ctx.emit_delete_plugin_data(k)
+    refresh_any_lookat(mut ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Display entity lifecycle helpers
+// ---------------------------------------------------------------------------
+
+pub fn spawn_npc_body(mut ctx: xb_api.HotPluginContext, npc: Npc) {
+    ctx.emit_spawn_display_entity(
+        entity_key_body(npc.name),
+        npc.entity_type,
+        npc.world,
+        npc.x,
+        npc.y,
+        npc.z,
+        npc.yaw.to_f32(),
+        npc.pitch.to_f32(),
+        "",
+        npc.scale.to_f32(),
+        xb_api.BILLBOARD_FIXED,
+        npc.glowing,
+    )
+}
+
+pub fn spawn_npc_label(mut ctx: xb_api.HotPluginContext, npc: Npc) {
+    if npc.display_name.is_empty() {
+        return
+    }
+    ctx.emit_spawn_display_entity(
+        entity_key_label(npc.name),
+        "text_display",
+        npc.world,
+        npc.x,
+        nameplate_y(npc),
+        npc.z,
+        0.0f32,
+        0.0f32,
+        npc.display_name,
+        npc.scale.to_f32(),
+        xb_api.BILLBOARD_CENTER,
+        npc.glowing,
+    )
+}
+
+pub fn spawn_npc_entities(mut ctx: xb_api.HotPluginContext, npc: Npc) {
+    spawn_npc_body(mut ctx, npc)
+    spawn_npc_label(mut ctx, npc)
+    list_add_unique(mut ctx, KEY_SPAWNED, npc.name)
+}
+
+pub fn update_npc_body(mut ctx: xb_api.HotPluginContext, npc: Npc) {
+    ctx.emit_update_display_entity(
+        entity_key_body(npc.name),
+        npc.x,
+        npc.y,
+        npc.z,
+        npc.yaw.to_f32(),
+        npc.pitch.to_f32(),
+        "",
+        npc.scale.to_f32(),
+        xb_api.BILLBOARD_FIXED,
+        npc.glowing,
+    )
+}
+
+pub fn update_npc_label(mut ctx: xb_api.HotPluginContext, npc: Npc) {
+    if npc.display_name.is_empty() {
+        return
+    }
+    ctx.emit_update_display_entity(
+        entity_key_label(npc.name),
+        npc.x,
+        nameplate_y(npc),
+        npc.z,
+        0.0f32,
+        0.0f32,
+        npc.display_name,
+        npc.scale.to_f32(),
+        xb_api.BILLBOARD_CENTER,
+        npc.glowing,
+    )
+}
+
+pub fn remove_npc_entities(mut ctx: xb_api.HotPluginContext, name: str) {
+    ctx.emit_remove_display_entity(entity_key_body(name))
+    ctx.emit_remove_display_entity(entity_key_label(name))
+    list_remove_item(mut ctx, KEY_SPAWNED, name)
+}
+
+/// Despawns every currently tracked NPC display entity (zero orphans on unload/reload).
+pub fn despawn_all_npcs(mut ctx: xb_api.HotPluginContext) -> u64 {
+    let spawned = list_snapshot(ctx, KEY_SPAWNED)
+    let count: u64 = 0u64
+    for i in 0..spawned.len() {
+        ctx.emit_remove_display_entity(entity_key_body(spawned[i]))
+        ctx.emit_remove_display_entity(entity_key_label(spawned[i]))
+        count += 1u64
+    }
+    let _ = ctx.lists.remove(KEY_SPAWNED)
+    count
+}
+
+priv fn clear_npc_runtime_cache(mut ctx: xb_api.HotPluginContext) {
+    let kv_keys: Vec<str> = []
+    let existing = ctx.kv.keys_view()
+    for i in 0..existing.len() {
+        if existing[i].starts_with(DEF_KEY_PREFIX) {
+            kv_keys.push(existing[i].clone())
+        }
+    }
+    for i in 0..kv_keys.len() {
+        let _ = ctx.kv.remove(kv_keys[i])
+    }
+    let _ = ctx.lists.remove(KEY_INDEX)
+    ctx.flags.insert(xb_api.own_str(KEY_ANY_LOOKAT), false)
+}
+
+/// Reloads all `npc:def:*` entries from `ctx.persisted_data`, rebuilds the index,
+/// and spawns display entities for every restored NPC.
+pub fn load_npcs_from_persisted(mut ctx: xb_api.HotPluginContext, respawn: bool) -> u64 {
+    if respawn {
+        let _ = despawn_all_npcs(mut ctx)
+        clear_npc_runtime_cache(mut ctx)
+    }
+    let pkeys: Vec<str> = []
+    let all_pkeys = ctx.persisted_data.keys_view()
+    for i in 0..all_pkeys.len() {
+        if all_pkeys[i].starts_with(DEF_KEY_PREFIX) {
+            pkeys.push(all_pkeys[i].clone())
+        }
+    }
+    let loaded: u64 = 0u64
+    for i in 0..pkeys.len() {
+        let raw = ctx.persisted_data.lookup(pkeys[i]) ?? ""
+        if deserialize_npc(raw) is .Some(npc) {
+            let encoded = serialize_npc(npc)
+            ctx.kv.insert(xb_api.own_str(def_key(npc.name)), xb_api.own_str(encoded))
+            list_add_unique(mut ctx, KEY_INDEX, npc.name)
+            spawn_npc_entities(mut ctx, npc)
+            loaded += 1u64
+        }
+    }
+    refresh_any_lookat(mut ctx)
+    loaded
+}
+
+// ---------------------------------------------------------------------------
+// Per-player cooldown & cached position tracking for look-at
+// ---------------------------------------------------------------------------
+
+pub fn check_and_mark_cooldown(
+    mut ctx: xb_api.HotPluginContext,
+    npc_name: str,
+    actor_id: u64,
+    cooldown_ms: u64,
+    now_tick: u64,
+) -> Option<u64> {
+    let cd_ticks = cooldown_ms_to_ticks(cooldown_ms)
+    if cd_ticks == 0u64 {
+        return .None
+    }
+    let key = cd_key(npc_name, actor_id)
+    if ctx.counters.lookup(key) is .Some(last_signed) {
+        if last_signed >= 0i64 {
+            let last_tick = last_signed.to_u64()
+            if now_tick >= last_tick {
+                let elapsed = now_tick - last_tick
+                if elapsed < cd_ticks {
+                    return .Some((cd_ticks - elapsed) * 50u64)
+                }
+            }
+        }
+    }
+    ctx.counters.insert(xb_api.own_str(key), now_tick.cast_signed())
+    .None
+}
+
+priv fn encode_player_pos(world: str, x: f64, y: f64, z: f64) -> str {
+    "${sanitize_line(world)}\n$x\n$y\n$z"
+}
+
+priv fn decode_player_pos(raw: str) -> Option<PlayerPos> {
+    let lines = raw.split("\n")
+    if lines.len() != 4u64 {
+        return .None
+    }
+    let .Some(x) = parse_f64_safe(lines[1]) else { return .None }
+    let .Some(y) = parse_f64_safe(lines[2]) else { return .None }
+    let .Some(z) = parse_f64_safe(lines[3]) else { return .None }
+    .Some(PlayerPos {
+        world: lines[0].clone(),
+        x,
+        y,
+        z,
+    })
+}
+
+pub fn record_player_pos(
+    mut ctx: xb_api.HotPluginContext,
+    actor_id: u64,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+) {
+    if actor_id == 0u64 {
+        return
+    }
+    let eff_world = if world.is_empty() { "world" } else { world }
+    ctx.kv.insert(xb_api.own_str(ppos_key(actor_id)), xb_api.own_str(encode_player_pos(eff_world, x, y, z)))
+    list_add_unique(mut ctx, KEY_PPOS_IDS, "$actor_id")
+}
+
+pub fn clear_player_pos(mut ctx: xb_api.HotPluginContext, actor_id: u64) {
+    if actor_id == 0u64 {
+        return
+    }
+    let _ = ctx.kv.remove(ppos_key(actor_id))
+    list_remove_item(mut ctx, KEY_PPOS_IDS, "$actor_id")
+}
+
+/// Runs the amortized look-at update pass across NPCs with `look_at == true`.
+/// Emits `UpdateDisplayEntity` only when the nearest same-world player is within
+/// `look_radius` and the angle changed by at least `LOOK_MIN_DELTA_DEG`.
+pub fn run_look_at_tick(mut ctx: xb_api.HotPluginContext) -> u64 {
+    let p_ids = list_snapshot(ctx, KEY_PPOS_IDS)
+    if p_ids.is_empty() {
+        return 0u64
+    }
+    let players: Vec<PlayerPos> = Vec.with_capacity(p_ids.len())
+    for i in 0..p_ids.len() {
+        if parse_u64_safe(p_ids[i]) is .Some(pid) {
+            let raw = ctx.kv.lookup(ppos_key(pid)) ?? ""
+            if decode_player_pos(raw) is .Some(pos) {
+                players.push(move pos)
+            }
+        }
+    }
+    if players.is_empty() {
+        return 0u64
+    }
+
+    let names = npc_names(ctx)
+    let updated: u64 = 0u64
+    for i in 0..names.len() {
+        let .Some(npc) = get_npc(ctx, names[i]) else { continue }
+        if !npc.look_at {
+            continue
+        }
+        let best_dist_sq = npc.look_radius * npc.look_radius
+        let found = false
+        let best_x = 0.0
+        let best_y = 0.0
+        let best_z = 0.0
+        for j in 0..players.len() {
+            if players[j].world != npc.world {
+                continue
+            }
+            let dx = players[j].x - npc.x
+            let dy = players[j].y - npc.y
+            let dz = players[j].z - npc.z
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 <= best_dist_sq {
+                best_dist_sq = d2
+                best_x = players[j].x
+                best_y = players[j].y
+                best_z = players[j].z
+                found = true
+            }
+        }
+        if !found {
+            continue
+        }
+        let npc_eye_y = npc.y + NPC_EYE_HEIGHT * clamp_f64(npc.scale, MIN_SCALE, MAX_SCALE)
+        let target_eye_y = best_y + PLAYER_EYE_HEIGHT
+        let (new_yaw, new_pitch) = look_angles(npc.x, npc_eye_y, npc.z, best_x, target_eye_y, best_z)
+        if angle_diff_deg(new_yaw, npc.yaw) >= LOOK_MIN_DELTA_DEG
+            || angle_diff_deg(new_pitch, npc.pitch) >= LOOK_MIN_DELTA_DEG {
+            npc.yaw = new_yaw
+            npc.pitch = new_pitch
+            ctx.kv.insert(xb_api.own_str(def_key(npc.name)), xb_api.own_str(serialize_npc(npc)))
+            update_npc_body(mut ctx, npc)
+            updated += 1u64
+        }
+    }
+    updated
+}
+
+// ---------------------------------------------------------------------------
+// Reply formatting helpers
+// ---------------------------------------------------------------------------
+
+pub fn format_npc_info(npc: Npc) -> str {
+    let perm_str = if npc.permission.is_empty() { "none" } else { npc.permission.clone() }
+    let disp_str = if npc.display_name.is_empty() { "(none)" } else { npc.display_name.clone() }
+    let b = std.bytes.Bytes.new()
+    b.push_str("[npc] ${npc.name} (${npc.entity_type})\n")
+    b.push_str("display: $disp_str\n")
+    b.push_str("pos: ${npc.world} (${fmt_f64_2(npc.x)}, ${fmt_f64_2(npc.y)}, ${fmt_f64_2(npc.z)})\n")
+    b.push_str("lookat: ${npc.look_at}, scale: ${fmt_f64_2(npc.scale)}, glowing: ${npc.glowing}\n")
+    b.push_str("cooldown: ${npc.cooldown_ms}ms, permission: $perm_str\n")
+    if npc.actions.is_empty() {
+        b.push_str("actions: (none)")
+    } else {
+        b.push_str("actions (${npc.actions.len()}):")
+        for i in 0..npc.actions.len() {
+            b.push_str("\n  ${i + 1u64}. ${describe_action(npc.actions[i])}")
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn format_npc_list(ctx: xb_api.HotPluginContext) -> str {
+    let names = npc_names(ctx)
+    if names.is_empty() {
+        return "[npc] No NPCs defined."
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("[npc] NPCs (${names.len()}):")
+    for i in 0..names.len() {
+        if get_npc(ctx, names[i]) is .Some(npc) {
+            b.push_str("\n  - ${npc.name} [${npc.entity_type}] @ ${npc.world} (${fmt_f64_2(npc.x)}, ${fmt_f64_2(npc.y)}, ${fmt_f64_2(npc.z)})")
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn format_help() -> str {
+    "[npc] Commands: create <name> [type] | remove <name> | list | info <name> | movehere <name> | tp <name> | displayname <name> <text...> | type <name> <entity_type> | lookat <name> <true|false> | scale <name> <0.1-10.0> | glowing <name> <true|false> | action <add|remove|list|clear> <name> [...] | cooldown <name> <ms|Nt> | permission <name> <node|none> | reload"
+}

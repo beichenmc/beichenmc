@@ -1,0 +1,791 @@
+/// Block placement state derivation, survival checks, placement sounds,
+/// diff-based live mutation application, and neighbor shape update dispatch.
+/// Delegates placement rules, support/shape checks, and neighbor propagation
+/// to StageLive's persistent `srv.stage6.obu_facts` / `srv.stage6.obu_level`
+/// and the shared `xb_blocks` (`oplp_*` / `obu_*`) engine via `live_placement.blood`.
+namespace xb_server
+
+priv fn pr_strip(raw: str) -> str {
+    if raw.starts_with("minecraft:") {
+        raw[10..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn pr_dim_name(active_dim: u8) -> str {
+    s6_live_dim_name(active_dim)
+}
+
+priv fn pr_fluid_names(srv: ServerState) -> Vec<str> {
+    let out: Vec<str> = []
+    if srv.synced_registries.find_registry("minecraft:fluid") is .Some(idx) {
+        let entries = srv.synced_registries.registries[idx].entries.view_of()
+        for i in 0..entries.len() {
+            out.push(entries[i].id.clone())
+        }
+    }
+    out
+}
+
+/// Fallback builder for read-only callers when StageLive has not initialized
+/// `srv.stage6.obu_facts` yet (no JSON / no synthetic fixtures).
+priv fn pr_live_facts(srv: ServerState) -> Option<xb_blocks.ObuFacts> {
+    let .Some(reg) = srv.block_registry else { return .None }
+    let tags_view: Option<view xb_data.TagRegistry> = match srv.tags {
+        .Some(t) => .Some(t),
+        .None => .None,
+    }
+    let items_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(ir) => .Some(ir),
+        .None => .None,
+    }
+    let loot_view: Option<view xb_loot.LootTableRegistry> = .Some(srv.stage7.loot_reg)
+    let fluid_names = pr_fluid_names(srv)
+    .Some(xb_blocks.live_build_obu_facts(reg, tags_view, items_view, loot_view, fluid_names.view_of()))
+}
+
+priv fn pr_query_seed(srv: ServerState) -> i64 {
+    srv.level_dat.seed ^ srv.tick.cast_signed()
+}
+
+priv fn pr_weather_raining(srv: ServerState) -> bool {
+    srv.active_dim == 0u8 && srv.stage7.weather.raining
+}
+
+priv fn pr_weather_thundering(srv: ServerState) -> bool {
+    srv.active_dim == 0u8 && srv.stage7.weather.thundering
+}
+
+priv fn pr_dried_ghast_place_sound_at(
+    events: [xb_blocks.ObuLiveEvent],
+    target: xb_math.BlockPos,
+) -> Option<str> {
+    for i in 0..events.len() {
+        if events[i] is .Sound { pos, name } {
+            if pos == target
+                && (name == "minecraft:block.dried_ghast.place"
+                    || name == "minecraft:block.dried_ghast.place_in_water")
+            {
+                return .Some(name.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn pr_is_suppressed_direct_place_event(
+    ev: xb_blocks.ObuLiveEvent,
+    target: xb_math.BlockPos,
+    place_sound: str,
+    is_dried_ghast: bool,
+) -> bool {
+    if ev is .GameEvent { pos, name } {
+        return pos == target && name == "minecraft:block_place"
+    }
+    if ev is .Sound { pos, name } {
+        if pos != target {
+            return false
+        }
+        if place_sound != "" && name == place_sound {
+            return true
+        }
+        return is_dried_ghast
+            && (name == "minecraft:block.dried_ghast.place"
+                || name == "minecraft:block.dried_ghast.place_in_water")
+    }
+    false
+}
+
+/// Strips direct placement `minecraft:block_place` and equivalent placement sound
+/// events at `target` so `pr_place_block_live` dispatches `GE_BLOCK_PLACE` once with
+/// `s.entity_id` and observer-only sound (`.Some(s.conn_id.raw)`), keeping all other
+/// queued game/level/sound events intact for `s6_live_flush_deltas_full`.
+priv fn pr_strip_direct_place_events(
+    move events: Vec<xb_blocks.ObuLiveEvent>,
+    target: xb_math.BlockPos,
+    place_sound: str,
+    is_dried_ghast: bool,
+) -> Vec<xb_blocks.ObuLiveEvent> {
+    if events.is_empty() {
+        return events
+    }
+    let has_match = false
+    for i in 0..events.len() {
+        if pr_is_suppressed_direct_place_event(events[i], target, place_sound, is_dried_ghast) {
+            has_match = true
+            break
+        }
+    }
+    if !has_match {
+        return events
+    }
+    let rev: Vec<xb_blocks.ObuLiveEvent> = Vec.with_capacity(events.len())
+    while !events.is_empty() {
+        let ev = events.pop() catch { NotFound { .. } => break }
+        if !pr_is_suppressed_direct_place_event(ev, target, place_sound, is_dried_ghast) {
+            rev.push(move ev)
+        }
+    }
+    let out: Vec<xb_blocks.ObuLiveEvent> = Vec.with_capacity(rev.len())
+    while !rev.is_empty() {
+        let ev = rev.pop() catch { NotFound { .. } => break }
+        out.push(move ev)
+    }
+    out
+}
+
+/// Diff-based single-block mutation through StageLive's persistent `ObuFacts`/`ObuLevel`
+/// (`oplp_set_block` + `s6_live_flush_deltas_full`), avoiding duplicate mutation/shape passes.
+pub fn pr_set_block_diff(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    new_state: u32,
+    actor_conn: Option<u64>,
+    actor_eid: i32,
+) -> bool needs { xb_net.NetTransport } {
+    let _ = actor_conn
+    let _ = actor_eid
+    let old_state = srv.world.get_block(pos)
+    if old_state == new_state {
+        return false
+    }
+    if s6_live_ensure(mut srv) {
+        s6_live_sync_container(mut srv, pos)
+        let env = s6_live_env(srv)
+        let .Some(facts) = std.mem.replace(mut srv.stage6.obu_facts, .None) else { return false }
+        let .Some(lvl) = std.mem.replace(mut srv.stage6.obu_level, .None) else {
+            srv.stage6.obu_facts = .Some(move facts)
+            return false
+        }
+        let world_in = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
+        xb_blocks.obu_live_swap_in_world(mut lvl, move world_in)
+        xb_blocks.obu_live_sync_env(
+            mut lvl,
+            pr_dim_name(srv.active_dim),
+            srv.tick.cast_signed(),
+            pr_weather_raining(srv),
+            pr_weather_thundering(srv),
+        )
+        xb_blocks.obu_live_set_fire_env(mut lvl, env, false, true)
+        let changed = xb_blocks.live_set_block_on_level(
+            mut lvl,
+            facts,
+            pos,
+            new_state,
+            xb_blocks.lp_default_update_flags(),
+        )
+        let world_out = xb_blocks.obu_live_swap_out_world(mut lvl)
+        srv.world = move world_out
+        let changes = xb_blocks.obu_live_take_changes(mut lvl)
+        let events = xb_blocks.obu_live_take_events(mut lvl)
+        let fire_events = xb_blocks.obu_live_take_fire_events(mut lvl)
+        let drop_events = xb_blocks.obu_live_take_drop_events(mut lvl)
+        srv.stage6.obu_facts = .Some(move facts)
+        srv.stage6.obu_level = .Some(move lvl)
+        s6_live_flush_deltas_full(
+            mut srv,
+            move changes,
+            move events,
+            move fire_events,
+            move drop_events,
+            [],
+            [],
+        )
+        return changed
+    }
+    if set_block_and_propagate(mut srv, pos, new_state) {
+        stage6_on_block_mutated(mut srv, pos, old_state, new_state)
+        wi_apply_neighbor_shape_updates(mut srv, pos)
+        return true
+    }
+    false
+}
+
+/// Applies a batch of block edits in a single zero-copy move swap against StageLive's
+/// persistent `ObuFacts`/`ObuLevel`, flushing strictly diffs via `s6_live_flush_deltas_full`.
+pub fn pr_apply_edits_diff(
+    mut srv: ServerState,
+    edits: [xb_blocks.BlockEditEvent],
+    actor_conn: Option<u64>,
+    actor_eid: i32,
+) needs { xb_net.NetTransport } {
+    let _ = actor_conn
+    let _ = actor_eid
+    if edits.len() == 0u64 {
+        return
+    }
+    if s6_live_ensure(mut srv) {
+        let env = s6_live_env(srv)
+        let .Some(facts) = std.mem.replace(mut srv.stage6.obu_facts, .None) else { return }
+        let .Some(lvl) = std.mem.replace(mut srv.stage6.obu_level, .None) else {
+            srv.stage6.obu_facts = .Some(move facts)
+            return
+        }
+        let world_in = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
+        xb_blocks.obu_live_swap_in_world(mut lvl, move world_in)
+        xb_blocks.obu_live_sync_env(
+            mut lvl,
+            pr_dim_name(srv.active_dim),
+            srv.tick.cast_signed(),
+            pr_weather_raining(srv),
+            pr_weather_thundering(srv),
+        )
+        xb_blocks.obu_live_set_fire_env(mut lvl, env, false, true)
+        let flags = xb_blocks.lp_default_update_flags()
+        for i in 0..edits.len() {
+            let ev = edits[i]
+            let _ = xb_blocks.live_set_block_on_level(mut lvl, facts, ev.pos, ev.new_state, flags)
+        }
+        let world_out = xb_blocks.obu_live_swap_out_world(mut lvl)
+        srv.world = move world_out
+        let changes = xb_blocks.obu_live_take_changes(mut lvl)
+        let events = xb_blocks.obu_live_take_events(mut lvl)
+        let fire_events = xb_blocks.obu_live_take_fire_events(mut lvl)
+        let drop_events = xb_blocks.obu_live_take_drop_events(mut lvl)
+        srv.stage6.obu_facts = .Some(move facts)
+        srv.stage6.obu_level = .Some(move lvl)
+        s6_live_flush_deltas_full(
+            mut srv,
+            move changes,
+            move events,
+            move fire_events,
+            move drop_events,
+            [],
+            [],
+        )
+        return
+    }
+    for i in 0..edits.len() {
+        let ev = edits[i]
+        let old_state = srv.world.get_block(ev.pos)
+        if old_state != ev.new_state && set_block_and_propagate(mut srv, ev.pos, ev.new_state) {
+            stage6_on_block_mutated(mut srv, ev.pos, old_state, ev.new_state)
+            wi_apply_neighbor_shape_updates(mut srv, ev.pos)
+        }
+    }
+}
+
+/// Validates survival using the shared `oplp_can_survive_state` rules (borrowing
+/// StageLive's cached `srv.stage6.obu_facts` when initialized).
+pub fn pr_can_survive_live(
+    srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+) -> bool {
+    if srv.stage6.obu_facts is .Some(facts) {
+        return xb_blocks.live_can_survive_state(
+            srv.world,
+            facts,
+            pos,
+            state,
+            pr_dim_name(srv.active_dim),
+            srv.tick.cast_signed(),
+            pr_query_seed(srv),
+            pr_weather_raining(srv),
+            pr_weather_thundering(srv),
+        )
+    }
+    if pr_live_facts(srv) is .Some(facts) {
+        return xb_blocks.live_can_survive_state(
+            srv.world,
+            facts,
+            pos,
+            state,
+            pr_dim_name(srv.active_dim),
+            srv.tick.cast_signed(),
+            pr_query_seed(srv),
+            pr_weather_raining(srv),
+            pr_weather_thundering(srv),
+        )
+    }
+    xb_blocks.can_survive(srv.world, srv.stage6.blocks, pos, state)
+}
+
+/// Full client-request block placement path via StageLive's persistent `ObuFacts`/`ObuLevel`
+/// and `xb_blocks.live_plan_and_place_on_level`.
+/// Uses real registry, clicked face/cursor, inside flag, player pose/yaw/pitch,
+/// secondary action, waterlogging, replaceability, and diff-based acks/sounds.
+/// MenuCore should route `wi_place_block_item` here (with `emit_item_used_adv: true`).
+pub fn pr_place_block_live(
+    mut srv: ServerState,
+    mut s: Session,
+    uio: xb_proto.UseItemOn,
+    slot_idx: u64,
+    item_name: str,
+    emit_item_used_adv: bool,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
+    if item_name == "" || item_name == "minecraft:air" || slot_idx >= s.inventory.slots.len() {
+        return false
+    }
+    if !s6_live_ensure(mut srv) {
+        return false
+    }
+    let clicked_pos = uio.block_hit.pos
+    let face_dir = wi_face_direction(uio.block_hit.direction)
+    let adj_pos = clicked_pos.offset_dir(face_dir, 1)
+    ensure_chunk_loaded(mut srv, clicked_pos.chunk_pos())
+    ensure_chunk_loaded(mut srv, adj_pos.chunk_pos())
+    ensure_chunk_loaded(mut srv, adj_pos.offset(0, 1, 0).chunk_pos())
+    if item_name.ends_with("_bed") {
+        let bed_dir = wi_yaw_direction(s.yaw)
+        ensure_chunk_loaded(mut srv, clicked_pos.offset_dir(bed_dir, 1).chunk_pos())
+        ensure_chunk_loaded(mut srv, adj_pos.offset_dir(bed_dir, 1).chunk_pos())
+    }
+
+    let adv_held = xb_menu.clone_stack(s.inventory.slots[slot_idx])
+    let input = xb_blocks.LivePlacementInput {
+        clicked_pos,
+        face: face_dir.index().to_i32(),
+        cursor_x: uio.block_hit.cursor_x,
+        cursor_y: uio.block_hit.cursor_y,
+        cursor_z: uio.block_hit.cursor_z,
+        inside: uio.block_hit.inside,
+        player_x: s.x,
+        player_y: s.y,
+        player_z: s.z,
+        yaw: s.yaw,
+        pitch: s.pitch,
+        pose: compute_session_pose(s),
+        sneaking: s.sneaking,
+        creative: s.vitals.gamemode == .Creative,
+        op: s.op_level >= 2u8,
+        item_name: item_name.clone(),
+        block_name: "",
+    }
+    let env = s6_live_env(srv)
+    let .Some(facts) = std.mem.replace(mut srv.stage6.obu_facts, .None) else { return false }
+    let .Some(lvl) = std.mem.replace(mut srv.stage6.obu_level, .None) else {
+        srv.stage6.obu_facts = .Some(move facts)
+        return false
+    }
+    let world_in = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
+    xb_blocks.obu_live_swap_in_world(mut lvl, move world_in)
+    xb_blocks.obu_live_sync_env(
+        mut lvl,
+        pr_dim_name(srv.active_dim),
+        srv.tick.cast_signed(),
+        pr_weather_raining(srv),
+        pr_weather_thundering(srv),
+    )
+    xb_blocks.obu_live_set_fire_env(mut lvl, env, false, true)
+    let (accepted, target, placed_state, merged_existing, _) =
+        xb_blocks.live_plan_and_place_on_level(mut lvl, facts, input)
+    let world_out = xb_blocks.obu_live_swap_out_world(mut lvl)
+    srv.world = move world_out
+    let changes = xb_blocks.obu_live_take_changes(mut lvl)
+    let events = xb_blocks.obu_live_take_events(mut lvl)
+    let fire_events = xb_blocks.obu_live_take_fire_events(mut lvl)
+    let drop_events = xb_blocks.obu_live_take_drop_events(mut lvl)
+    srv.stage6.obu_facts = .Some(move facts)
+    srv.stage6.obu_level = .Some(move lvl)
+
+    if !accepted {
+        // Announce real states to the predicting sender only so peers avoid duplicate unchanged updates.
+        if srv.world.get_chunk_view(clicked_pos.chunk_pos()).is_some() {
+            stage6_broadcast_block_update_for_sender(mut srv, s.conn_id.raw, clicked_pos, srv.world.get_block(clicked_pos))
+        }
+        if srv.world.get_chunk_view(adj_pos.chunk_pos()).is_some() {
+            stage6_broadcast_block_update_for_sender(mut srv, s.conn_id.raw, adj_pos, srv.world.get_block(adj_pos))
+        }
+        return false
+    }
+
+    let placed_name = s6_block_name_for_state(srv, placed_state)
+    let is_dried_ghast = placed_name == "minecraft:dried_ghast"
+    let place_sound = if placed_state == 0u32 {
+        ""
+    } else if is_dried_ghast {
+        match pr_dried_ghast_place_sound_at(events.view_of(), target) {
+            .Some(snd) => snd,
+            .None => if s6_prop_bool(srv, placed_state, "waterlogged") {
+                "minecraft:block.dried_ghast.place_in_water"
+            } else {
+                "minecraft:block.dried_ghast.place"
+            },
+        }
+    } else {
+        wi_place_sound_for_name(placed_name)
+    }
+    let flush_events = pr_strip_direct_place_events(move events, target, place_sound, is_dried_ghast)
+    s6_live_flush_deltas_full(
+        mut srv,
+        move changes,
+        move flush_events,
+        move fire_events,
+        move drop_events,
+        [],
+        [],
+    )
+
+    if item_name == "minecraft:carved_pumpkin" || item_name == "minecraft:jack_o_lantern" {
+        let golem_eid = cf_try_spawn_golem(mut srv, target)
+        if golem_eid > 0 {
+            adv_on_summoned_entity_session(mut srv, s, golem_eid)
+        }
+    }
+    let dcode = srv.active_dim
+    let had_wither = wither_check_spawn(mut srv, dcode, target)
+    if had_wither {
+        let weid = srv.stage8.last_summon_eid
+        if weid > 0 {
+            adv_on_summoned_entity_session(mut srv, s, weid)
+            let wpx = target.x.to_f64() + 0.5
+            let wpy = target.y.to_f64()
+            let wpz = target.z.to_f64() + 0.5
+            let wconns = snapshot_play_conns(srv)
+            for wi in 0..wconns.len() {
+                let wc = wconns[wi]
+                if wc == s.conn_id.raw {
+                    continue
+                }
+                let wnear = false
+                if srv.sessions.get_view(wc) is .Some(ps) {
+                    let wdx = ps.x - wpx
+                    let wdy = ps.y - wpy
+                    let wdz = ps.z - wpz
+                    if wdx * wdx + wdy * wdy + wdz * wdz <= 2500.0 {
+                        wnear = true
+                    }
+                }
+                if wnear {
+                    adv_on_summoned_entity(mut srv, wc, weid)
+                }
+            }
+        }
+    }
+    if !merged_existing {
+        menu_apply_item_block_entity_data(mut srv, target, adv_held, item_name)
+    }
+    award_item_used_holder(mut srv, s.name, item_name)
+    if s.vitals.gamemode != .Creative {
+        let _ = xb_menu.consume_from_slot(mut s.inventory, slot_idx, 1u8)
+        let _ = xb_menu.bump_state(mut s.inventory)
+        let rem = xb_menu.clone_stack(s.inventory.slots[slot_idx])
+        let _ = send_container_slot(
+            mut srv,
+            s.conn_id,
+            s.inventory.state_id,
+            slot_idx.to_i16(),
+            rem,
+        )
+        if s.open_container_id != 0 {
+            let _ = wi_send_open_content(mut srv, mut s)
+        }
+        broadcast_player_equipment(mut srv, s, false)
+    }
+    if placed_name.ends_with("_sign") {
+        if srv.stage6.block_entities.get_view(target) is .None {
+            srv.stage6.block_entities.insert(target, xb_block_entities.BlockEntity.Sign(xb_block_entities.SignBe.new()))
+        }
+        uo_open_sign_editor(mut srv, mut s, target, true)
+    }
+    if place_sound != "" {
+        // Client predicts block placement sound locally: broadcast to observers only.
+        let _ = broadcast_sound(
+            mut srv,
+            place_sound,
+            xb_proto.SOUND_SRC_BLOCKS,
+            target.x.to_f64() + 0.5,
+            target.y.to_f64() + 0.5,
+            target.z.to_f64() + 0.5,
+            1.0f32,
+            1.0f32,
+            .Some(s.conn_id.raw),
+        )
+    }
+    game_event_dispatch(
+        mut srv,
+        srv.active_dim,
+        GE_BLOCK_PLACE,
+        target.x.to_f64() + 0.5,
+        target.y.to_f64() + 0.5,
+        target.z.to_f64() + 0.5,
+        s.entity_id,
+    )
+    adv_on_placed_block_session(mut srv, s, target, adv_held)
+    if emit_item_used_adv {
+        adv_on_item_used_on_block_session(mut srv, s, target, adv_held)
+    }
+    if s.vitals.gamemode != .Creative {
+        adv_on_inventory_changed_session(mut srv, s, slot_idx.to_i64())
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Preserved public API delegating directly to `xb_blocks.live_*` (`oplp_*`/`obu_*`)
+// ---------------------------------------------------------------------------
+
+/// Slab double-merge and count-property merge (`candles`, `pickles`, `eggs`, `layers`,
+/// `segment_amount`, `flower_amount`, `wildflowers`). Returns `(merged, clicked_new_state)`.
+/// Preserves the legacy caller API; prefer `xb_blocks.live_try_merge_clicked` or
+/// `pr_place_block_live` when clicked face and cursor coordinates are available.
+pub fn wi_try_merge_clicked(
+    srv: ServerState,
+    clicked_state: u32,
+    place_state: u32,
+    sneaking: bool,
+) -> (bool, u32) {
+    if clicked_state == 0u32 || place_state == 0u32 {
+        return (false, 0u32)
+    }
+    if srv.stage6.obu_facts is .Some(facts) {
+        return xb_blocks.live_try_merge_clicked(
+            srv.world,
+            facts,
+            xb_math.BlockPos.new(0i32, 0i32, 0i32),
+            clicked_state,
+            place_state,
+            xb_math.Direction.Up.index().to_i32(),
+            0.5f32,
+            0.0f32,
+            0.0f32,
+            sneaking,
+            pr_dim_name(srv.active_dim),
+            srv.tick.cast_signed(),
+            pr_query_seed(srv),
+            pr_weather_raining(srv),
+            pr_weather_thundering(srv),
+        )
+    }
+    let .Some(facts) = pr_live_facts(srv) else { return (false, 0u32) }
+    xb_blocks.live_try_merge_clicked(
+        srv.world,
+        facts,
+        xb_math.BlockPos.new(0i32, 0i32, 0i32),
+        clicked_state,
+        place_state,
+        xb_math.Direction.Up.index().to_i32(),
+        0.5f32,
+        0.0f32,
+        0.0f32,
+        sneaking,
+        pr_dim_name(srv.active_dim),
+        srv.tick.cast_signed(),
+        pr_query_seed(srv),
+        pr_weather_raining(srv),
+        pr_weather_thundering(srv),
+    )
+}
+
+/// Builds placement state using the shared `oplp_get_placement_state` engine with
+/// full block-local cursor coordinates. Returns `(state, extra_pos, extra_state)`.
+pub fn wi_build_placed_state_full(
+    srv: ServerState,
+    base_state: u32,
+    target: xb_math.BlockPos,
+    old_target_state: u32,
+    face: xb_math.Direction,
+    cursor_x: f32,
+    cursor_y: f32,
+    cursor_z: f32,
+    yaw: f32,
+    pitch: f32,
+    sneaking: bool,
+    replacing: bool,
+) -> (u32, xb_math.BlockPos, u32) {
+    if base_state == 0u32 {
+        return (0u32, target, 0u32)
+    }
+    if srv.stage6.obu_facts is .Some(facts) {
+        return xb_blocks.live_build_placed_state(
+            srv.world,
+            facts,
+            base_state,
+            target,
+            old_target_state,
+            face.index().to_i32(),
+            cursor_x,
+            cursor_y,
+            cursor_z,
+            yaw,
+            pitch,
+            sneaking,
+            replacing,
+            pr_dim_name(srv.active_dim),
+            srv.tick.cast_signed(),
+            pr_query_seed(srv),
+            pr_weather_raining(srv),
+            pr_weather_thundering(srv),
+        )
+    }
+    let .Some(facts) = pr_live_facts(srv) else { return (0u32, target, 0u32) }
+    xb_blocks.live_build_placed_state(
+        srv.world,
+        facts,
+        base_state,
+        target,
+        old_target_state,
+        face.index().to_i32(),
+        cursor_x,
+        cursor_y,
+        cursor_z,
+        yaw,
+        pitch,
+        sneaking,
+        replacing,
+        pr_dim_name(srv.active_dim),
+        srv.tick.cast_signed(),
+        pr_query_seed(srv),
+        pr_weather_raining(srv),
+        pr_weather_thundering(srv),
+    )
+}
+
+/// Builds placement state, look direction, half/axis/attach face, waterlogging,
+/// and two-part placement via the shared `oplp_*` engine.
+/// Returns `(state, extra_pos, extra_state)`.
+pub fn wi_build_placed_state(
+    srv: ServerState,
+    base_state: u32,
+    target: xb_math.BlockPos,
+    old_target_state: u32,
+    face: xb_math.Direction,
+    cursor_y: f32,
+    yaw: f32,
+    pitch: f32,
+    sneaking: bool,
+    replacing: bool,
+) -> (u32, xb_math.BlockPos, u32) {
+    wi_build_placed_state_full(
+        srv,
+        base_state,
+        target,
+        old_target_state,
+        face,
+        0.5f32,
+        cursor_y,
+        0.5f32,
+        yaw,
+        pitch,
+        sneaking,
+        replacing,
+    )
+}
+
+pub fn wi_place_sound_for_name(full_name: str) -> str {
+    let bare = pr_strip(full_name)
+    if bare == "dried_ghast" {
+        return "minecraft:block.dried_ghast.place"
+    }
+    if bare == "scaffolding" {
+        return "minecraft:block.scaffolding.place"
+    }
+    if bare.contains("wood") || bare.ends_with("_planks") || bare.ends_with("_log") || bare.ends_with("_stairs")
+        || bare.ends_with("_slab") || bare.ends_with("_door") || bare.ends_with("_trapdoor")
+        || bare.ends_with("_fence") || bare.ends_with("_fence_gate") || bare.ends_with("_sign")
+        || bare == "chest" || bare == "barrel" || bare == "lectern" || bare == "composter" || bare == "bookshelf"
+        || bare == "crafting_table"
+    {
+        return "minecraft:block.wood.place"
+    }
+    if bare == "grass_block" || bare == "dirt" || bare == "farmland" || bare == "path" || bare == "dirt_path"
+        || bare == "coarse_dirt" || bare == "rooted_dirt" || bare == "mud" || bare == "podzol" || bare == "mycelium"
+    {
+        return "minecraft:block.grass.place"
+    }
+    if bare == "sand" || bare == "red_sand" || bare == "suspicious_sand" || bare == "soul_sand" {
+        return "minecraft:block.sand.place"
+    }
+    if bare == "gravel" || bare == "suspicious_gravel" {
+        return "minecraft:block.gravel.place"
+    }
+    if bare.ends_with("_wool") || bare.ends_with("_carpet") || bare == "wool" {
+        return "minecraft:block.wool.place"
+    }
+    if bare == "glass" || bare.ends_with("_glass") || bare.ends_with("_pane") {
+        return "minecraft:block.glass.place"
+    }
+    if bare == "snow" || bare == "snow_block" || bare == "powder_snow" {
+        return "minecraft:block.snow.place"
+    }
+    if bare.contains("copper") || bare == "iron_block" || bare == "gold_block" || bare == "diamond_block"
+        || bare == "emerald_block" || bare == "netherite_block" || bare == "anvil" || bare == "iron_bars"
+    {
+        return "minecraft:block.copper.place"
+    }
+    "minecraft:block.stone.place"
+}
+
+/// Applies neighbor shape and indirect shape updates after a placement/mutation
+/// through StageLive's persistent `ObuFacts`/`ObuLevel` (`oplp_*`/`obu_*` queue),
+/// flushing strictly diffs and drops via `s6_live_flush_deltas_full`.
+pub fn wi_apply_neighbor_shape_updates(
+    mut srv: ServerState,
+    origin: xb_math.BlockPos,
+) needs { xb_net.NetTransport } {
+    if s6_live_ensure(mut srv) {
+        let env = s6_live_env(srv)
+        let .Some(facts) = std.mem.replace(mut srv.stage6.obu_facts, .None) else { return }
+        let .Some(lvl) = std.mem.replace(mut srv.stage6.obu_level, .None) else {
+            srv.stage6.obu_facts = .Some(move facts)
+            return
+        }
+        let world_in = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
+        xb_blocks.obu_live_swap_in_world(mut lvl, move world_in)
+        xb_blocks.obu_live_sync_env(
+            mut lvl,
+            pr_dim_name(srv.active_dim),
+            srv.tick.cast_signed(),
+            pr_weather_raining(srv),
+            pr_weather_thundering(srv),
+        )
+        xb_blocks.obu_live_set_fire_env(mut lvl, env, false, true)
+        xb_blocks.live_propagate_on_level(
+            mut lvl,
+            facts,
+            origin,
+            xb_blocks.lp_default_update_flags(),
+        )
+        let world_out = xb_blocks.obu_live_swap_out_world(mut lvl)
+        srv.world = move world_out
+        let changes = xb_blocks.obu_live_take_changes(mut lvl)
+        let events = xb_blocks.obu_live_take_events(mut lvl)
+        let fire_events = xb_blocks.obu_live_take_fire_events(mut lvl)
+        let drop_events = xb_blocks.obu_live_take_drop_events(mut lvl)
+        srv.stage6.obu_facts = .Some(move facts)
+        srv.stage6.obu_level = .Some(move lvl)
+        s6_live_flush_deltas_full(
+            mut srv,
+            move changes,
+            move events,
+            move fire_events,
+            move drop_events,
+            [],
+            [],
+        )
+        return
+    }
+    let edits: Vec<xb_blocks.BlockEditEvent> = []
+    let drops: Vec<xb_blocks.BlockDropSpec> = []
+    xb_blocks.propagate_neighbor_updates(
+        mut srv.world,
+        srv.stage6.blocks,
+        origin,
+        512u32,
+        mut edits,
+        mut drops,
+    )
+    for i in 0..edits.len() {
+        let ev = edits[i]
+        stage6_update_light_for_change(mut srv, ev.pos, ev.old_state, ev.new_state)
+        srv.stage6.block_updates_pending = true
+        stage6_on_block_mutated(mut srv, ev.pos, ev.old_state, ev.new_state)
+    }
+    for i in 0..drops.len() {
+        let d = drops[i]
+        if d.item_name == "" || d.item_name == "minecraft:air" {
+            continue
+        }
+        if new_item_stack_by_name(srv, d.item_name, d.count) is .Some(st) {
+            wi_spawn_drop_at(
+                mut srv,
+                origin.x.to_f64() + 0.5,
+                origin.y.to_f64() + 0.5,
+                origin.z.to_f64() + 0.5,
+                move st,
+            )
+        }
+    }
+}

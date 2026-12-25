@@ -1,0 +1,133 @@
+/// Deterministic Stage 9 DST/integration tests for `xb_server`:
+/// 1. Vanilla worldgen mode (`GeneratorMode.Vanilla`, seed 424242) produces deterministic
+///    `s9_chunk_info 0 0` with `non_flat=true` and safe spawn Y >= sea level.
+/// 2. `setblock` + `save-all` persists edits to Anvil (`MemFs`) and overrides freshly
+///    generated terrain on cold restart.
+/// 3. `s9_block` and `s9_chunk_info` validate coordinates and return exact expected formats.
+/// 4. Flat mode keeps `stage9.enabled == false` with `@budget(max_heap_allocs: 0)` on idle tick.
+namespace xb_server
+
+@budget(max_heap_allocs: 0)
+priv fn bench_idle_stage9_flat_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    if srv.stage9.enabled {
+        s9_flush_pending_chunk_streams(mut srv)
+    }
+    let _ = s9_resolve_spawn_y(srv.stage9)
+}
+
+priv fn make_s9_vanilla_config(seed: i64, world_dir: Option<str>) -> ServerConfig {
+    let cfg = ServerConfig.default()
+    cfg.generator_mode = .Vanilla
+    cfg.world_seed = seed
+    cfg.dimension = .Overworld
+    cfg.view_distance = 1u8
+    cfg.world_dir = match world_dir {
+        .Some(d) => .Some(d.clone()),
+        .None => .None,
+    }
+    cfg
+}
+
+test "stage9_vanilla_startup_chunk_info_determinism_and_safe_spawn" {
+    let hub1 = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub1_lay = hub1.share()
+    let info1 = ""
+    let spawn1 = 0.0
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub1_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(make_s9_vanilla_config(424242i64, .None))
+        assert(srv.stage9.enabled)
+        assert(srv.spawn_y >= xb_worldgen.OVERWORLD_SEA_LEVEL.to_f64())
+        spawn1 = srv.spawn_y
+        let (r, _) = handle_rcon_command(mut srv, "s9_chunk_info 0 0")
+        info1 = r
+        assert(r.starts_with("s9_chunk_info cx=0 cz=0 "))
+        assert(r.contains("non_flat=true"))
+        assert(r.contains("biome=minecraft:"))
+        assert(r.contains("fingerprint="))
+
+        // Out-of-bounds checks
+        let (oob_c, _) = handle_rcon_command(mut srv, "s9_chunk_info 2000000 0")
+        assert(oob_c.starts_with("Error:"))
+        let (oob_b, _) = handle_rcon_command(mut srv, "s9_block 0 500 0")
+        assert(oob_b.starts_with("Error:"))
+    }
+    std.sync.Shared.release_mutex(move hub1_lay)
+    std.sync.Shared.release_mutex(move hub1)
+
+    let hub2 = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub2_lay = hub2.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub2_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(make_s9_vanilla_config(424242i64, .None))
+        assert(srv.spawn_y == spawn1)
+        let (info2, _) = handle_rcon_command(mut srv, "s9_chunk_info 0 0")
+        assert(info2 == info1)
+    }
+    std.sync.Shared.release_mutex(move hub2_lay)
+    std.sync.Shared.release_mutex(move hub2)
+}
+
+test "stage9_anvil_persistence_overrides_generated_terrain" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let world_dir = "/s9_dst_world"
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv1 = ServerState.minimal(make_s9_vanilla_config(424242i64, .Some(world_dir.clone())))
+        let open1 = open_world_persistence(mut srv1)
+        assert(open1.is_ok())
+
+        let (sb, _) = handle_rcon_command(mut srv1, "setblock 0 250 0 minecraft:stone")
+        assert(sb.starts_with("Changed the block at 0, 250, 0"))
+        let (sv, _) = handle_rcon_command(mut srv1, "save-all")
+        assert(sv.contains("Saved the game"))
+        let (blk1, _) = handle_rcon_command(mut srv1, "s9_block 0 250 0")
+        assert(blk1 == "Block (0,250,0) = state=1 minecraft:stone")
+
+        // Cold restart against the same MemFs world directory
+        let srv2 = ServerState.minimal(make_s9_vanilla_config(424242i64, .Some(world_dir)))
+        let open2 = open_world_persistence(mut srv2)
+        assert(open2.is_ok())
+        let (blk2, _) = handle_rcon_command(mut srv2, "s9_block 0 250 0")
+        assert(blk2 == "Block (0,250,0) = state=1 minecraft:stone")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage9_flat_mode_zero_alloc_idle_tick" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(!srv.stage9.enabled)
+        assert(srv.stage9.gen.is_none())
+        bench_idle_stage9_flat_tick(mut srv)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage9_dimension_login_keys_and_fluid_surface_y" {
+    let sr = xb_synced_reg.SyncedRegistries.minimal_overworld_fallback()
+    let cfg_n = make_s9_vanilla_config(424242i64, .None)
+    cfg_n.dimension = .Nether
+    let s9_n = Stage9State.new(cfg_n, .None, sr)
+    let (nk, nid) = s9_login_dim_info(s9_n)
+    assert(nk == "minecraft:the_nether")
+    assert(nid == s9_n.nether_dim_type_id)
+
+    let cfg_e = make_s9_vanilla_config(424242i64, .None)
+    cfg_e.dimension = .TheEnd
+    let s9_e = Stage9State.new(cfg_e, .None, sr)
+    let (ek, eid) = s9_login_dim_info(s9_e)
+    assert(ek == "minecraft:the_end")
+    assert(eid == s9_e.end_dim_type_id)
+
+    // s9_column_surface_y_at must skip water/lava fluids.
+    let blocks = xb_worldgen.WorldgenBlocks.default_fallback()
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, 0u32)
+    col.set_block(8, 58, 8, blocks.stone)
+    col.set_block(8, 62, 8, blocks.water)
+    col.set_block(8, 63, 8, blocks.lava)
+    let sy = s9_column_surface_y_at(col, 8, 8, .Some(blocks))
+    assert(sy == 58)
+}

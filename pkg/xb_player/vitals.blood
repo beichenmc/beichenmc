@@ -1,0 +1,363 @@
+/// Unified player vitals: health, absorption, fire, drowning, food, status effects,
+/// death handling, and respawn reset.
+namespace xb_player
+
+pub const DEFAULT_MAX_HEALTH: f32 = 20.0
+pub const MAX_AIR_SUPPLY: i32 = 300
+pub const DROWNING_DAMAGE: f32 = 2.0
+pub const DROWNING_INTERVAL_TICKS: u32 = 20
+
+/// Complete player survival/vitals state.
+@derive(Show)
+pub struct PlayerVitals {
+    pub health: f32,
+    pub max_health: f32,
+    pub absorption: f32,
+    pub fire_ticks: i32,
+    pub air_supply: i32,
+    pub drown_timer: u32,
+    pub gamemode: GameMode,
+    pub food: FoodStats,
+    pub effects: EffectSet,
+    pub dead: bool,
+    pub fall_distance: f64,
+}
+
+/// Per-tick environment flags passed to `tick_vitals`.
+@derive(Copy, Show)
+pub struct VitalsTickInput {
+    pub in_water_eyes: bool,
+    pub difficulty: u8,
+    pub natural_regen: bool,
+}
+
+/// Summary returned by `tick_vitals` and `tick_vitals_deferred`.
+@derive(Copy, Show)
+pub struct VitalsTickOutcome {
+    pub died: bool,
+    pub damage_taken: f32,
+    pub healed: f32,
+    pub expired_count: u64,
+    pub pending_poison: f32,
+    pub pending_wither: f32,
+    pub pending_starve: f32,
+    pub pending_fire: f32,
+    pub pending_drown: f32,
+    pub poison_hit: bool,
+}
+
+/// Creates fresh spawn vitals for `gamemode`.
+pub fn PlayerVitals.new(gamemode: GameMode) -> PlayerVitals {
+    PlayerVitals {
+        health: DEFAULT_MAX_HEALTH,
+        max_health: DEFAULT_MAX_HEALTH,
+        absorption: 0.0f32,
+        fire_ticks: 0,
+        air_supply: MAX_AIR_SUPPLY,
+        drown_timer: 0u32,
+        gamemode,
+        food: FoodStats.new(),
+        effects: EffectSet.new(),
+        dead: false,
+        fall_distance: 0.0,
+    }
+}
+
+/// Applies direct damage, consuming `absorption` before `health`.
+/// Sets `dead = true` when `health <= 0.0`. Returns damage actually applied.
+pub fn apply_direct_damage(mut v: PlayerVitals, amount: f32, bypass_invuln: bool) -> f32 {
+    if v.dead || amount <= 0.0f32 || std.f32.is_nan(amount) {
+        return 0.0f32
+    }
+    if !bypass_invuln && v.gamemode.is_invulnerable() {
+        return 0.0f32
+    }
+    let dmg = amount
+    if v.absorption > 0.0f32 {
+        let absorbed = std.f32.min(v.absorption, dmg)
+        v.absorption = std.f32.max(0.0f32, v.absorption - absorbed)
+        let rem = dmg - absorbed
+        v.health = xb_math.clamp_finite_f32(v.health - rem, 0.0f32, v.max_health)
+    } else {
+        v.health = xb_math.clamp_finite_f32(v.health - dmg, 0.0f32, v.max_health)
+    }
+    if v.health <= 0.0f32 {
+        v.health = 0.0f32
+        v.dead = true
+    }
+    dmg
+}
+
+/// Poison tick damage that respects vanilla's non-lethal 1.0 HP floor.
+/// Returns `true` when poison actually reduced health (callers emit hurt
+/// animation/damage event/sound instead of applying silent health loss).
+pub fn apply_poison_tick_damage(mut v: PlayerVitals, amount: f32) -> bool {
+    if v.dead || amount <= 0.0f32 || std.f32.is_nan(amount) {
+        return false
+    }
+    if v.gamemode.is_invulnerable() {
+        return false
+    }
+    if v.health <= 1.0f32 {
+        return false
+    }
+    let capped = std.f32.min(amount, v.health - 1.0f32)
+    if capped <= 0.0f32 {
+        return false
+    }
+    v.health = std.f32.max(1.0f32, v.health - capped)
+    true
+}
+
+/// Clears all active effects and immediately zeroes absorption hearts
+/// (Absorption is the only source of absorption once the effect is gone).
+pub fn clear_effects(mut v: PlayerVitals) {
+    clear(mut v.effects)
+    v.absorption = 0.0f32
+}
+
+/// Removes a single effect, zeroing absorption when `Absorption` is removed.
+pub fn remove_effect(mut v: PlayerVitals, kind: EffectKind) -> bool {
+    let removed = remove(mut v.effects, kind)
+    if removed && kind == EffectKind.Absorption {
+        v.absorption = 0.0f32
+    }
+    removed
+}
+
+/// Vanilla fall-distance exemption reset: creative/spectator flight, water,
+/// and Slow Falling all clear banked fall distance.
+pub fn reset_fall_distance_if_exempt(
+    mut v: PlayerVitals,
+    gamemode_creative_or_spec: bool,
+    in_water: bool,
+    has_slow_falling: bool,
+) {
+    if gamemode_creative_or_spec
+        || v.gamemode.is_invulnerable()
+        || in_water
+        || has_slow_falling
+        || has(v.effects, EffectKind.SlowFalling)
+    {
+        v.fall_distance = 0.0
+    }
+}
+
+/// Applies damage scaled by active `Resistance` effect unless `bypass_invuln` is true.
+pub fn apply_damage_with_effects(mut v: PlayerVitals, amount: f32, bypass_invuln: bool) -> f32 {
+    if amount <= 0.0f32 || std.f32.is_nan(amount) {
+        return 0.0f32
+    }
+    let scaled = if bypass_invuln { amount } else { amount * resistance_factor(v.effects) }
+    apply_direct_damage(mut v, scaled, bypass_invuln)
+}
+
+priv fn heal_clamped(mut v: PlayerVitals, amount: f32) -> f32 {
+    if v.dead || amount <= 0.0f32 || std.f32.is_nan(amount) {
+        return 0.0f32
+    }
+    let before = v.health
+    v.health = xb_math.clamp_finite_f32(v.health + amount, 0.0f32, v.max_health)
+    v.health - before
+}
+
+/// Advances status effects, food timers/regen, fire countdown, and drowning air supply
+/// by one server tick, returning pending damage amounts without mutating `health`/`absorption`/`dead`.
+/// Server callers route `pending_*` through combat hurt resolution for uniform Resistance,
+/// Totem of Undying, i-frames, and damage packets.
+pub fn tick_vitals_deferred(
+    mut v: PlayerVitals,
+    input: VitalsTickInput,
+    mut expired_effects: Vec<EffectKind>,
+) -> VitalsTickOutcome {
+    if v.dead {
+        expired_effects.clear()
+        return VitalsTickOutcome {
+            died: true,
+            damage_taken: 0.0f32,
+            healed: 0.0f32,
+            expired_count: 0u64,
+            pending_poison: 0.0f32,
+            pending_wither: 0.0f32,
+            pending_starve: 0.0f32,
+            pending_fire: 0.0f32,
+            pending_drown: 0.0f32,
+            poison_hit: false,
+        }
+    }
+
+    let healed: f32 = 0.0f32
+    let pending_poison: f32 = 0.0f32
+    let pending_wither: f32 = 0.0f32
+    let pending_starve: f32 = 0.0f32
+    let pending_fire: f32 = 0.0f32
+    let pending_drown: f32 = 0.0f32
+
+    // 1. Status effects
+    let eff = tick_effects(mut v.effects, mut expired_effects)
+    if eff.food_add > 0 {
+        v.food.food = xb_math.clamp_i32(v.food.food + eff.food_add, 0, MAX_FOOD_LEVEL)
+    }
+    if eff.sat_add > 0.0f32 {
+        v.food.saturation = xb_math.clamp_finite_f32(
+            v.food.saturation + eff.sat_add,
+            0.0f32,
+            v.food.food.to_f32(),
+        )
+    }
+    if eff.exhaustion_add > 0.0f32 {
+        add_exhaustion(mut v.food, eff.exhaustion_add)
+    }
+    if eff.heal_hp > 0.0f32 {
+        healed += heal_clamped(mut v, eff.heal_hp)
+    }
+    if eff.poison_dmg > 0.0f32 && !v.gamemode.is_invulnerable() {
+        pending_poison = eff.poison_dmg
+    }
+    if eff.wither_dmg > 0.0f32 && !v.gamemode.is_invulnerable() {
+        pending_wither = eff.wither_dmg
+    }
+    // Absorption hearts exist only while the Absorption effect is active
+    // (covers expiry, hidden-downgrade exhaustion, and external clears).
+    if !has(v.effects, EffectKind.Absorption) {
+        v.absorption = 0.0f32
+    }
+
+    // 2. Hunger, saturation, natural regen & starvation
+    let food_out = tick_food(mut v.food, v.health, v.max_health, input.difficulty, input.natural_regen)
+    if food_out.heal_amount > 0.0f32 {
+        healed += heal_clamped(mut v, food_out.heal_amount)
+    }
+    if food_out.starve_damage > 0.0f32 && !v.gamemode.is_invulnerable() {
+        pending_starve = food_out.starve_damage
+    }
+
+    // 3. Fire ticks
+    if v.fire_ticks > 0 {
+        v.fire_ticks -= 1
+        if !has(v.effects, EffectKind.FireResistance) && (v.fire_ticks % 20 == 0) && !v.gamemode.is_invulnerable() {
+            pending_fire = 1.0f32
+        }
+    }
+
+    // 4. Drowning / air supply
+    if input.in_water_eyes && !v.gamemode.is_invulnerable() {
+        if v.air_supply > 0 {
+            v.air_supply -= 1
+            v.drown_timer = 0u32
+        } else {
+            v.drown_timer += 1u32
+            if v.drown_timer >= DROWNING_INTERVAL_TICKS {
+                v.drown_timer = 0u32
+                pending_drown = DROWNING_DAMAGE
+            }
+        }
+    } else {
+        v.air_supply = xb_math.clamp_i32(v.air_supply + 4, 0, MAX_AIR_SUPPLY)
+        v.drown_timer = 0u32
+    }
+
+    // Enforce strict invariant bounds.
+    v.health = xb_math.clamp_finite_f32(v.health, 0.0f32, v.max_health)
+    v.absorption = std.f32.max(0.0f32, if std.f32.is_nan(v.absorption) { 0.0f32 } else { v.absorption })
+    v.food.food = xb_math.clamp_i32(v.food.food, 0, MAX_FOOD_LEVEL)
+
+    VitalsTickOutcome {
+        died: v.dead,
+        damage_taken: 0.0f32,
+        healed,
+        expired_count: eff.expired_count,
+        pending_poison,
+        pending_wither,
+        pending_starve,
+        pending_fire,
+        pending_drown,
+        poison_hit: false,
+    }
+}
+
+/// Advances status effects, food regeneration/starvation, fire ticks, drowning air supply,
+/// and death state by one server tick.
+/// Caller-reused `expired_effects` with capacity >= 16 allocates zero bytes.
+pub fn tick_vitals(
+    mut v: PlayerVitals,
+    input: VitalsTickInput,
+    mut expired_effects: Vec<EffectKind>,
+) -> VitalsTickOutcome {
+    let out = tick_vitals_deferred(mut v, input, mut expired_effects)
+    if v.dead {
+        return out
+    }
+    let damage_taken: f32 = 0.0f32
+    let poison_hit = false
+    if out.pending_poison > 0.0f32 && !v.gamemode.is_invulnerable() {
+        // Poison is strictly non-lethal: floors health at 1.0 HP.
+        let before_hp = v.health
+        if apply_poison_tick_damage(mut v, out.pending_poison) {
+            damage_taken += before_hp - v.health
+            poison_hit = true
+        }
+    }
+    if out.pending_wither > 0.0f32 {
+        damage_taken += apply_direct_damage(mut v, out.pending_wither, false)
+    }
+    if !v.dead && out.pending_starve > 0.0f32 {
+        damage_taken += apply_direct_damage(mut v, out.pending_starve, false)
+    }
+    if !v.dead && out.pending_fire > 0.0f32 {
+        damage_taken += apply_direct_damage(mut v, out.pending_fire, false)
+    }
+    if !v.dead && out.pending_drown > 0.0f32 {
+        damage_taken += apply_direct_damage(mut v, out.pending_drown, false)
+    }
+    v.health = xb_math.clamp_finite_f32(v.health, 0.0f32, v.max_health)
+    VitalsTickOutcome {
+        died: v.dead,
+        damage_taken,
+        healed: out.healed,
+        expired_count: out.expired_count,
+        pending_poison: 0.0f32,
+        pending_wither: 0.0f32,
+        pending_starve: 0.0f32,
+        pending_fire: 0.0f32,
+        pending_drown: 0.0f32,
+        poison_hit,
+    }
+}
+
+/// Resets vitals and body state for respawn at `(spawn_x, spawn_y, spawn_z)`.
+pub fn respawn(
+    mut v: PlayerVitals,
+    mut body: PlayerBody,
+    spawn_x: f64,
+    spawn_y: f64,
+    spawn_z: f64,
+) {
+    v.health = DEFAULT_MAX_HEALTH
+    v.max_health = DEFAULT_MAX_HEALTH
+    v.absorption = 0.0f32
+    v.fire_ticks = 0
+    v.air_supply = MAX_AIR_SUPPLY
+    v.drown_timer = 0u32
+    v.food = FoodStats.new()
+    clear_effects(mut v)
+    v.dead = false
+    v.fall_distance = 0.0
+
+    body.x = spawn_x
+    body.y = spawn_y
+    body.z = spawn_z
+    body.vx = 0.0
+    body.vy = 0.0
+    body.vz = 0.0
+    body.on_ground = false
+    body.horizontal_collision = false
+    body.vertical_collision = false
+    body.fall_distance = 0.0
+    body.in_water = false
+    body.on_ladder = false
+    body.in_cobweb = false
+    body.elytra_flying = false
+    body.sprinting = false
+    body.sneaking = false
+}

@@ -1,0 +1,2286 @@
+/// Stage 9 worldgen bridge wiring `xb_worldgen_noise` and `xb_worldgen` cleanly
+/// into `xb_server.ServerState` with Anvil disk-first precedence, bounded per-tick
+/// chunk generation budgets, safe spawn height lookup, and `s9_chunk_info` / `s9_block` RCON.
+namespace xb_server
+
+pub const S9_DEFAULT_MAX_CHUNKS_PER_TICK: u64 = 1u64
+pub const MAX_S9_CHUNK_COORD: i32 = 1875000
+pub const MAX_S9_BLOCK_COORD: i32 = 29999984
+priv const S9_DIM_TYPE_OVERWORLD_FALLBACK: u32 = 0u32
+priv const S9_DIM_TYPE_END_FALLBACK: u32 = 2u32
+priv const S9_DIM_TYPE_NETHER_FALLBACK: u32 = 3u32
+// Keep persistent workers continuously fed with bounded per-chunk pipeline lead
+// while spending generation budget on distinct columns, not duplicate viewers.
+priv const S9_GEN_COMMIT_MAX: u64 = 9u64
+priv const S9_GEN_CHAN_CAP: u64 = 64u64
+priv const S9_PIPELINE_MAX_CHUNKS: u64 = 36u64
+priv const S9_GEN_LOOKAHEAD: u64 = 64u64
+priv const S9_GEN_SHARED_PROBE: u64 = 32u64
+priv const S9_MAX_SHARED_BYPASSES: u8 = 3u8
+priv const S9_MAX_SEND_BATCH: u64 = 64u64
+priv const S9_SEND_LOOKAHEAD: u64 = 64u64
+
+/// Per-chunk deterministic worldgen metadata cached for `s9_chunk_info`.
+@derive(Copy, Eq, Show)
+pub struct ChunkGenMeta {
+    pub surface_y: i32,
+    pub primary_biome: u32,
+    pub fingerprint: u64,
+    pub non_flat: bool,
+}
+
+/// Pure worker result for one chunk: the generated column, cached metadata, and
+/// the pure per-column light seed computed with the same immutable light config.
+pub struct S9PreparedChunk {
+    pub pos: xb_math.ChunkPos,
+    pub gc: xb_worldgen.GeneratedChunk,
+    pub meta: ChunkGenMeta,
+    pub light_seed: xb_light.ChunkLightSeed,
+    pub biomes_remapped: bool,
+}
+
+/// Per-server Stage 9 procedural worldgen state.
+/// When `enabled == false` (`--generator flat`), `gen` is `.None` and zero allocations
+/// occur during initialization or steady-state ticks.
+pub struct Stage9State {
+    pub enabled: bool,
+    pub seed: i64,
+    pub dim: xb_worldgen.DimensionKind,
+    pub gen: Option<xb_worldgen.WorldGenerator>,
+    pub vanilla_gen: Option<xb_worldgen.VanillaWorldGenerator>,
+    pub scheduler: xb_worldgen.ChunkGenScheduler,
+    pub chunk_meta: Map<i64, ChunkGenMeta>,
+    pub overworld_dim_type_id: u32,
+    pub nether_dim_type_id: u32,
+    pub end_dim_type_id: u32,
+    pub stream_cursor: u64,
+    pub boot_results: Map<i64, S9PreparedChunk>,
+    pub prepared_light: Map<i64, xb_light.ChunkLightSeed>,
+    pub async_gen_active: bool,
+    pub gen_in_flight: bool,
+    pub gen_cursor: u64,
+    priv ready_gen_queue: std.VecDeque<i64>,
+    priv in_flight_gen_set: Set<i64>,
+    priv scan_cids_buf: Vec<u64>,
+    priv scan_orig_buf: Vec<u64>,
+    priv scan_pos_buf: Vec<u64>,
+    priv scan_limit_buf: Vec<u64>,
+    priv scan_skip_keys_buf: Vec<i64>,
+}
+
+/// Canonical MC 26.4 dimension registry key for `dim`.
+pub fn s9_dim_key(dim: xb_worldgen.DimensionKind) -> str {
+    match dim {
+        .Overworld => "minecraft:overworld",
+        .Nether => "minecraft:the_nether",
+        .TheEnd => "minecraft:the_end",
+    }
+}
+
+/// Resolves `(dimension_key, dimension_type_id)` for `Login` / `Respawn` packets.
+pub fn s9_login_dim_info(s9: Stage9State) -> (str, u32) {
+    match s9.dim {
+        .Overworld => ("minecraft:overworld", s9.overworld_dim_type_id),
+        .Nether => ("minecraft:the_nether", s9.nether_dim_type_id),
+        .TheEnd => ("minecraft:the_end", s9.end_dim_type_id),
+    }
+}
+
+pub fn Stage9State.new(
+    config: ServerConfig,
+    block_reg: Option<view xb_data.BlockRegistry>,
+    synced_reg: xb_synced_reg.SyncedRegistries,
+) -> Stage9State {
+    let overworld_dim_type_id = synced_reg.entry_index("minecraft:dimension_type", "minecraft:overworld") ?? S9_DIM_TYPE_OVERWORLD_FALLBACK
+    let end_dim_type_id = synced_reg.entry_index("minecraft:dimension_type", "minecraft:the_end") ?? S9_DIM_TYPE_END_FALLBACK
+    let nether_dim_type_id = synced_reg.entry_index("minecraft:dimension_type", "minecraft:the_nether") ?? S9_DIM_TYPE_NETHER_FALLBACK
+    let enabled = config.generator_mode == .Vanilla
+    let gen: Option<xb_worldgen.WorldGenerator> = if enabled {
+        let blocks = match block_reg {
+            .Some(reg) => xb_worldgen.WorldgenBlocks.from_registry(reg),
+            .None => xb_worldgen.WorldgenBlocks.default_fallback(),
+        }
+        .Some(xb_worldgen.WorldGenerator.new(config.world_seed, config.dimension, move blocks))
+    } else {
+        .None
+    }
+    let ready_cap = if enabled { S9_PIPELINE_MAX_CHUNKS } else { 0u64 }
+    Stage9State {
+        enabled,
+        seed: config.world_seed,
+        dim: config.dimension,
+        gen: move gen,
+        vanilla_gen: .None,
+        scheduler: xb_worldgen.ChunkGenScheduler.new(S9_DEFAULT_MAX_CHUNKS_PER_TICK),
+        chunk_meta: Map.new(),
+        overworld_dim_type_id,
+        nether_dim_type_id,
+        end_dim_type_id,
+        stream_cursor: 0u64,
+        boot_results: Map.new(),
+        prepared_light: Map.new(),
+        async_gen_active: false,
+        gen_in_flight: false,
+        gen_cursor: 0u64,
+        ready_gen_queue: std.VecDeque.with_capacity(ready_cap),
+        in_flight_gen_set: Set.new(),
+        scan_cids_buf: Vec.new(),
+        scan_orig_buf: Vec.new(),
+        scan_pos_buf: Vec.new(),
+        scan_limit_buf: Vec.new(),
+        scan_skip_keys_buf: Vec.new(),
+    }
+}
+
+priv fn s9_hex_nibble(n: u64) -> u8 {
+    let d = (n & 15u64).to_u8()
+    if d < 10u8 { 48u8 + d } else { 87u8 + d }
+}
+
+priv fn s9_fmt_hex_u64(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        out.push_byte(s9_hex_nibble(v >> shift))
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+priv fn s9_bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn s9_has_non_flat_layers(col: xb_world_core.ChunkColumn) -> bool {
+    let non_air_sections: u64 = 0u64
+    for si in 0..col.sections.len() {
+        let sec = col.sections[si]
+        if !sec.has_only_air() {
+            non_air_sections += 1u64
+            if non_air_sections > 1u64 || !sec.blocks.is_single() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn s9_compute_meta_from_generated(gc: xb_worldgen.GeneratedChunk) -> ChunkGenMeta {
+    let center_y = gc.surface_y[8 * 16 + 8].to_i32()
+    let min_sy = gc.surface_y[0].to_i32()
+    let max_sy = min_sy
+    for i in 1..256u64 {
+        let y = gc.surface_y[i].to_i32()
+        if y < min_sy { min_sy = y }
+        if y > max_sy { max_sy = y }
+    }
+    let primary_biome = gc.primary_biome
+    if gc.chunk.section_index(center_y) is .Some(si) {
+        let ly = (center_y - (gc.chunk.min_y + si.to_i32() * 16)) >> 2
+        let qy = if ly < 0 { 0u64 } else if ly > 3 { 3u64 } else { ly.to_u64() }
+        primary_biome = gc.chunk.sections[si].get_biome(2, qy, 2)
+    }
+    let non_flat = (max_sy > min_sy) || s9_has_non_flat_layers(gc.chunk)
+    ChunkGenMeta {
+        surface_y: center_y,
+        primary_biome,
+        fingerprint: gc.fingerprint,
+        non_flat,
+    }
+}
+
+priv fn s9_is_solid_surface_block(
+    st: u32,
+    blocks_opt: Option<view xb_worldgen.WorldgenBlocks>,
+) -> bool {
+    if st == 0u32 {
+        return false
+    }
+    match blocks_opt {
+        .Some(b) => st != b.air && !b.is_fluid(st),
+        .None => true,
+    }
+}
+
+priv fn s9_column_surface_y_at(
+    col: xb_world_core.ChunkColumn,
+    lx: u64,
+    lz: u64,
+    blocks_opt: Option<view xb_worldgen.WorldgenBlocks>,
+) -> i32 {
+    let sections_len = col.sections.len()
+    loop (si_plus_1: u64 = sections_len) {
+        if si_plus_1 == 0 {
+            break
+        }
+        let si = si_plus_1 - 1
+        if !col.sections[si].has_only_air() {
+            loop (ly_plus_1: u64 = 16) {
+                if ly_plus_1 == 0 {
+                    break
+                }
+                let ly = ly_plus_1 - 1
+                let st = col.sections[si].get_block(lx, ly, lz)
+                if s9_is_solid_surface_block(st, blocks_opt) {
+                    return col.min_y + (si * 16 + ly).to_i32()
+                }
+                continue(ly)
+            }
+        }
+        continue(si)
+    }
+    col.min_y
+}
+
+priv fn s9_compute_meta_from_column(
+    col: xb_world_core.ChunkColumn,
+    dim: xb_worldgen.DimensionKind,
+    blocks_opt: Option<view xb_worldgen.WorldgenBlocks>,
+) -> ChunkGenMeta {
+    let center_y = s9_column_surface_y_at(col, 8, 8, blocks_opt)
+    let min_sy = s9_column_surface_y_at(col, 0, 0, blocks_opt)
+    let max_sy = min_sy
+    for lz in 0..16u64 {
+        for lx in 0..16u64 {
+            let y = s9_column_surface_y_at(col, lx, lz, blocks_opt)
+            if y < min_sy { min_sy = y }
+            if y > max_sy { max_sy = y }
+        }
+    }
+    let primary_biome = dim.default_biome_id()
+    if col.section_index(center_y) is .Some(si) {
+        let ly = (center_y - (col.min_y + si.to_i32() * 16)) >> 2
+        let qy = if ly < 0 { 0u64 } else if ly > 3 { 3u64 } else { ly.to_u64() }
+        primary_biome = col.sections[si].get_biome(2, qy, 2)
+    }
+    let fp = xb_worldgen.fingerprint_chunk(col)
+    let non_flat = (max_sy > min_sy) || s9_has_non_flat_layers(col)
+    ChunkGenMeta {
+        surface_y: center_y,
+        primary_biome,
+        fingerprint: fp,
+        non_flat,
+    }
+}
+
+/// Populates generated structure loot-chest markers into `stage6.block_entities`
+/// as real `ContainerBe` chests filled via `xb_loot.roll_loot_table`.
+pub fn s9_populate_chest_markers(
+    mut stage6: Stage6State,
+    loot_reg: xb_loot.LootTableRegistry,
+    item_reg: Option<view xb_data.ItemRegistry>,
+    seed: i64,
+    markers: [xb_worldgen.StructureChestMarker],
+) {
+    if markers.is_empty() {
+        return
+    }
+    let ctx = xb_loot.LootContext.default()
+    let rolled: Vec<xb_menu.ItemStack> = []
+    for i in 0..markers.len() {
+        let m = markers[i]
+        if stage6.block_entities.get_view(m.pos).is_some() {
+            continue
+        }
+        let pos_hash = xb_worldgen.hash_pos_u64(seed ^ 0x4348455354i64, m.pos.x, m.pos.y, m.pos.z)
+        let rng = xb_rng.LegacyRandom.new(pos_hash.cast_signed())
+        rolled.clear()
+        xb_loot.roll_loot_table(loot_reg, m.loot_table, ctx, item_reg, mut rng, mut rolled)
+        let chest = xb_block_entities.ContainerBe.new()
+        let limit = if rolled.len() < chest.slots.len() { rolled.len() } else { chest.slots.len() }
+        for si in 0..limit {
+            chest.slots[si] = xb_menu.clone_stack(rolled[si])
+        }
+        stage6.block_entities.insert(m.pos, xb_block_entities.BlockEntity.Chest(move chest))
+    }
+}
+
+// Payload word count for a 4-bit Indirect `BlockPalette` (4,096 nibbles / 16 per u64).
+// Generated sections may carry 4 optional open-addressing lookup tail words (260 words,
+// runtime class 3080 vs 2056 at 256 words). Write paths rebuild the tail lazily via
+// `ensure_palette_lookup`; reads, hashing, and wire encoding only touch `[0..256)`.
+priv const S9_BLOCK_4BIT_WORDS: u64 = 256u64
+
+/// Trims 4-bit `Indirect` block palettes with excess tail words to an exact
+/// 256-word buffer once generation/metadata are complete. Leaves `SingleValue`,
+/// `Direct`, non-4-bit `Indirect`, and already-tight 4-bit `Indirect` untouched
+/// and never collapses uniform palettes into `SingleValue`.
+priv fn s9_trim_generated_block_palettes(mut col: xb_world_core.ChunkColumn) {
+    let nsec = col.sections.len()
+    for si in 0u64..nsec {
+        let needs_trim = match col.sections[si].blocks {
+            .Indirect { bits, data, .. } => bits == 4u8 && data.len() > S9_BLOCK_4BIT_WORDS,
+            _ => false,
+        }
+        if !needs_trim {
+            continue
+        }
+        let cur = std.mem.replace(
+            mut col.sections[si].blocks,
+            xb_world_core.BlockPalette.air(),
+        )
+        match cur {
+            .SingleValue { state } => {
+                col.sections[si].blocks = xb_world_core.BlockPalette.single(state)
+            },
+            .Indirect { bits, palette, data } => {
+                if bits == 4u8 && data.len() > S9_BLOCK_4BIT_WORDS {
+                    data.truncate(S9_BLOCK_4BIT_WORDS)
+                    col.sections[si].blocks = xb_world_core.BlockPalette.Indirect {
+                        bits,
+                        palette,
+                        data,
+                    }
+                } else {
+                    col.sections[si].blocks = xb_world_core.BlockPalette.Indirect {
+                        bits,
+                        palette,
+                        data,
+                    }
+                }
+            },
+            .Direct { bits, data } => {
+                col.sections[si].blocks = xb_world_core.BlockPalette.Direct { bits, data }
+            },
+        }
+    }
+}
+
+/// Pure worker helper turning a generated chunk into an `S9PreparedChunk`.
+/// When `remap_biomes` is true and `biome_ids` is non-empty, remaps biomes on the
+/// worker thread after metadata and light seed computation (preserving exact order).
+priv fn s9_prepare_generated_item_ex(
+    move gc: xb_worldgen.GeneratedChunk,
+    light: xb_light.LightEngine,
+    pos: xb_math.ChunkPos,
+    biome_ids: [u32],
+    remap_biomes: bool,
+) -> S9PreparedChunk {
+    let meta = s9_compute_meta_from_generated(gc)
+    s9_trim_generated_block_palettes(mut gc.chunk)
+    let seed = xb_light.LightEngine.seed_chunk(light, gc.chunk)
+    let biomes_remapped = false
+    if remap_biomes {
+        s9_remap_chunk_biomes(mut gc.chunk, biome_ids)
+        biomes_remapped = true
+    }
+    S9PreparedChunk {
+        pos,
+        gc: move gc,
+        meta,
+        light_seed: move seed,
+        biomes_remapped,
+    }
+}
+
+priv fn s9_prepare_generated_item(
+    move gc: xb_worldgen.GeneratedChunk,
+    light: xb_light.LightEngine,
+    pos: xb_math.ChunkPos,
+) -> S9PreparedChunk {
+    let empty_ids: [u32; 0] = []
+    s9_prepare_generated_item_ex(move gc, light, pos, empty_ids[0..0], false)
+}
+
+/// Pure worker item: generate the column via fallback `WorldGenerator`, derive cached
+/// metadata, trim excess 4-bit block-palette lookup tails, and compute the light seed.
+priv fn s9_generate_item(
+    gen: xb_worldgen.WorldGenerator,
+    light: xb_light.LightEngine,
+    pos: xb_math.ChunkPos,
+) -> S9PreparedChunk {
+    let gc = xb_worldgen.generate_chunk(gen, pos.x, pos.z)
+    s9_prepare_generated_item(move gc, light, pos)
+}
+
+/// Generates a contiguous slice of chunks via `VanillaWorldGenerator`, reusing one
+/// `VanillaChunkScratch` across the entire slice for minimal allocation churn.
+priv fn s9_generate_slice_vanilla(
+    vgen: xb_worldgen.VanillaWorldGenerator,
+    light: xb_light.LightEngine,
+    biome_ids: [u32],
+    positions: [xb_math.ChunkPos],
+    start: u64,
+    end: u64,
+) -> Vec<S9PreparedChunk> {
+    let out: Vec<S9PreparedChunk> = Vec.with_capacity(end - start)
+    let scratch = xb_worldgen.VanillaChunkScratch.new(vgen.data)
+    for i in start..end {
+        let pos = positions[i]
+        let gc = vgen.generate_chunk_with_scratch(mut scratch, pos.x, pos.z)
+        out.push(s9_prepare_generated_item_ex(move gc, light, pos, biome_ids, true))
+    }
+    out
+}
+
+priv fn s9_boot_worker_count() -> u64 needs { std.tasks.Tasks } {
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 {
+        1u64
+    } else if w > 8u64 {
+        8u64
+    } else {
+        w
+    }
+}
+
+priv fn s9_live_worker_count() -> u64 needs { std.tasks.Tasks } {
+    let w = std.tasks.Tasks.width()
+    if w <= 1u64 {
+        1u64
+    } else if w - 1u64 > 7u64 {
+        7u64
+    } else {
+        w - 1u64
+    }
+}
+
+/// Ordered parallel batch generation for exact Vanilla 26.4.1 `VanillaWorldGenerator`.
+/// Sizes workers to `Tasks.width()` (no oversubscription) and reuses one
+/// `VanillaChunkScratch` per worker across its entire slice.
+priv fn s9_generate_parallel_vanilla(
+    vgen_arc: view std.sync.Shared<xb_worldgen.VanillaWorldGenerator>,
+    light: xb_light.LightEngine,
+    biome_ids: [u32],
+    positions: [xb_math.ChunkPos],
+) -> Vec<S9PreparedChunk> needs { std.tasks.Tasks } {
+    let n = positions.len()
+    if n == 0u64 {
+        return Vec.new()
+    }
+    let max_workers = s9_boot_worker_count()
+    if n <= 2u64 || max_workers <= 1u64 {
+        return std.sync.Shared.with(vgen_arc) { vgen =>
+            s9_generate_slice_vanilla(vgen, light, biome_ids, positions, 0u64, n)
+        }
+    }
+    let num_workers = if n < max_workers { n } else { max_workers }
+    let base = n / num_workers
+    let rem = n % num_workers
+    let slices: Vec<Vec<S9PreparedChunk>> = std.tasks.for_n_bounded(num_workers, num_workers) { wi =>
+        let start = wi * base + std.num.min(wi, rem)
+        let extra: u64 = if wi < rem { 1u64 } else { 0u64 }
+        let end = start + base + extra
+        std.sync.Shared.with(vgen_arc) { vgen =>
+            s9_generate_slice_vanilla(vgen, light, biome_ids, positions, start, end)
+        }
+    }
+    let out: Vec<S9PreparedChunk> = Vec.with_capacity(n)
+    for chunk_vec in move slices {
+        for item in move chunk_vec {
+            out.push(move item)
+        }
+    }
+    out
+}
+
+/// Ordered parallel batch generation; `par_map_dynamic` keeps the input order.
+priv fn s9_generate_parallel(
+    gen: xb_worldgen.WorldGenerator,
+    light: xb_light.LightEngine,
+    positions: [xb_math.ChunkPos],
+) -> Vec<S9PreparedChunk> needs { std.tasks.Tasks } {
+    let out: Vec<S9PreparedChunk> = std.tasks.par_map_dynamic(positions, 1u64) { pos =>
+        s9_generate_item(gen, light, pos)
+    }
+    out
+}
+
+/// Borrows the live server's immutable generator/light for one parallel batch.
+priv fn s9_generate_batch(
+    srv: ServerState,
+    positions: [xb_math.ChunkPos],
+) -> Vec<S9PreparedChunk> needs { std.tasks.Tasks } {
+    if srv.stage9.vanilla_gen is .Some(vgen) {
+        let vgen_arc = std.sync.Shared.new(vgen.clone())
+        let out = s9_generate_parallel_vanilla(vgen_arc, srv.light, srv.gen_biome_ids.view_of(), positions)
+        std.sync.Shared.release(move vgen_arc)
+        return out
+    }
+    let out: Vec<S9PreparedChunk> = match srv.stage9.gen {
+        .Some(gen) => s9_generate_parallel(gen, srv.light, positions),
+        .None => Vec.new(),
+    }
+    out
+}
+
+/// Reconstructs the immutable generator once for worker threads from registry state.
+priv fn s9_build_worker_generator(srv: ServerState) -> Option<xb_worldgen.WorldGenerator> {
+    if !srv.stage9.enabled {
+        return .None
+    }
+    let blocks = match srv.block_registry {
+        .Some(reg) => xb_worldgen.WorldgenBlocks.from_registry(reg),
+        .None => xb_worldgen.WorldgenBlocks.default_fallback(),
+    }
+    .Some(xb_worldgen.WorldGenerator.new(srv.stage9.seed, srv.stage9.dim, move blocks))
+}
+
+/// Reconstructs the immutable light configuration/opacity once for worker seeding.
+priv fn s9_seed_light_engine(srv: ServerState) -> xb_light.LightEngine {
+    let block_reg_view: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let layers_len = srv.flat_spec.layers.len()
+    let bedrock_id = if layers_len > 0u64 { srv.flat_spec.layers[0].state_id } else { DEFAULT_BEDROCK_STATE_ID }
+    let dirt_id = if layers_len > 1u64 { srv.flat_spec.layers[1].state_id } else { DEFAULT_DIRT_STATE_ID }
+    let grass_id = if layers_len > 2u64 { srv.flat_spec.layers[2].state_id } else { DEFAULT_GRASS_STATE_ID }
+    let opacity = build_light_opacity(block_reg_view, bedrock_id, dirt_id, grass_id)
+    xb_light.LightEngine.new(
+        srv.light.min_y(),
+        srv.light.section_count(),
+        srv.light.has_skylight(),
+        move opacity,
+    )
+}
+
+/// Linear persistent work-stealing worker pool owning bounded per-chunk job/result
+/// channels plus immutable worker state. Each worker allocates ONE `VanillaChunkScratch`
+/// for its entire lifetime (zero per-batch scratch cloning and zero batch barriers).
+pub struct GenPool {
+    priv jobs: std.sync.Channel<xb_math.ChunkPos>,
+    priv results: std.sync.Channel<S9PreparedChunk>,
+    priv gen: Option<xb_worldgen.WorldGenerator>,
+    priv vanilla_gen: Option<std.sync.Shared<xb_worldgen.VanillaWorldGenerator>>,
+    priv seed_light: Option<xb_light.LightEngine>,
+    priv gen_biome_ids: Vec<u32>,
+}
+
+pub fn GenPool.new(srv: ServerState) -> GenPool {
+    let vanilla_gen: Option<std.sync.Shared<xb_worldgen.VanillaWorldGenerator>> = if srv.stage9.enabled {
+        match srv.stage9.vanilla_gen {
+            .Some(vg) => .Some(std.sync.Shared.new(vg.clone())),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let gen: Option<xb_worldgen.WorldGenerator> = if vanilla_gen.is_some() {
+        .None
+    } else {
+        s9_build_worker_generator(srv)
+    }
+    let seed_light: Option<xb_light.LightEngine> = if srv.stage9.enabled {
+        .Some(s9_seed_light_engine(srv))
+    } else {
+        .None
+    }
+    let gen_biome_ids: Vec<u32> = Vec.with_capacity(srv.gen_biome_ids.len())
+    for i in 0..srv.gen_biome_ids.len() {
+        gen_biome_ids.push(srv.gen_biome_ids[i])
+    }
+    let jobs: std.sync.Channel<xb_math.ChunkPos> = std.sync.Channel.new(S9_GEN_CHAN_CAP)
+    let results: std.sync.Channel<S9PreparedChunk> = std.sync.Channel.new(S9_GEN_CHAN_CAP)
+    GenPool {
+        jobs: move jobs,
+        results: move results,
+        gen: move gen,
+        vanilla_gen: move vanilla_gen,
+        seed_light: move seed_light,
+        gen_biome_ids: move gen_biome_ids,
+    }
+}
+
+/// Stops accepting new generation jobs and wakes any blocked senders on `results`.
+pub fn GenPool.close(pool: GenPool) {
+    std.sync.Channel.close(pool.jobs)
+    std.sync.Channel.close(pool.results)
+}
+
+pub fn GenPool.release(move pool: GenPool) {
+    match move pool {
+        GenPool { jobs, results, gen: _, vanilla_gen, seed_light: _, gen_biome_ids: _ } => {
+            match move vanilla_gen {
+                .Some(vg_arc) => std.sync.Shared.release(move vg_arc),
+                .None => (),
+            }
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move results)
+        },
+    }
+}
+
+priv fn s9_run_vanilla_worker(
+    jobs: std.sync.Channel<xb_math.ChunkPos>,
+    results: std.sync.Channel<S9PreparedChunk>,
+    vg_arc: view std.sync.Shared<xb_worldgen.VanillaWorldGenerator>,
+    light: xb_light.LightEngine,
+    biome_ids: [u32],
+) {
+    std.sync.Shared.with(vg_arc) { vgen =>
+        let scratch = xb_worldgen.VanillaChunkScratch.new(vgen.data)
+        loop {
+            let pos = jobs.recv() ?? { break }
+            let gc = vgen.generate_chunk_with_scratch(mut scratch, pos.x, pos.z)
+            let prep = s9_prepare_generated_item_ex(move gc, light, pos, biome_ids, true)
+            let sent = match results.send(move prep) {
+                .Ok(()) => true,
+                .Err(_) => false,
+            }
+            if !sent {
+                break
+            }
+        }
+    }
+}
+
+priv fn s9_run_fallback_worker(
+    jobs: std.sync.Channel<xb_math.ChunkPos>,
+    results: std.sync.Channel<S9PreparedChunk>,
+    gen: xb_worldgen.WorldGenerator,
+    light: xb_light.LightEngine,
+    biome_ids: [u32],
+) {
+    loop {
+        let pos = jobs.recv() ?? { break }
+        let gc = xb_worldgen.generate_chunk(gen, pos.x, pos.z)
+        let prep = s9_prepare_generated_item_ex(move gc, light, pos, biome_ids, true)
+        let sent = match results.send(move prep) {
+            .Ok(()) => true,
+            .Err(_) => false,
+        }
+        if !sent {
+            break
+        }
+    }
+}
+
+/// Persistent worker loop sized to `Tasks.width()`. Spawns `num_workers` long-lived
+/// fibers sharing the job/result channels so each worker reuses one scratch buffer
+/// across all chunks with zero batch barriers. Ends when either channel closes.
+pub fn GenPool.run(pool: GenPool) -> () needs { std.tasks.Tasks } {
+    let .Some(light) = pool.seed_light else {
+        std.sync.Channel.close(pool.results)
+        return
+    }
+    let num_workers = s9_live_worker_count()
+    let biome_ids = pool.gen_biome_ids.view_of()
+    if pool.vanilla_gen is .Some(vg_arc) {
+        if num_workers <= 1u64 {
+            s9_run_vanilla_worker(pool.jobs, pool.results, vg_arc, light, biome_ids)
+        } else {
+            let _ = std.tasks.for_n_bounded(num_workers, num_workers) { _wi =>
+                s9_run_vanilla_worker(pool.jobs, pool.results, vg_arc, light, biome_ids)
+            }
+        }
+    } else if pool.gen is .Some(gen) {
+        if num_workers <= 1u64 {
+            s9_run_fallback_worker(pool.jobs, pool.results, gen, light, biome_ids)
+        } else {
+            let _ = std.tasks.for_n_bounded(num_workers, num_workers) { _wi =>
+                s9_run_fallback_worker(pool.jobs, pool.results, gen, light, biome_ids)
+            }
+        }
+    }
+    std.sync.Channel.close(pool.results)
+}
+
+/// Palette-level pre-index for `s6_scan_chunk_tracking` and `s10_scan_chunk_blocks`.
+/// Replaces ~49,000 per-block string matches per generated chunk with ~64 palette entry checks.
+/// Falls back cleanly to the full scanners whenever a section is `Direct` or holds a tracked block.
+priv fn s9_preindex_chunk_tracking(mut srv: ServerState, pos: xb_math.ChunkPos) {
+    let key = pos.pack_long()
+    let s6_done = srv.stage6.scanned_chunks.contains(key)
+    let s10_done = srv.stage10.scanned_chunks.contains(key)
+    if s6_done && s10_done {
+        return
+    }
+    let trial_bid = srv.stage10.trial_spawner_block_id
+    let vault_bid = srv.stage10.vault_block_id
+    let s10_check = !s10_done && (trial_bid.is_some() || vault_bid.is_some())
+    if !s10_done && !s10_check {
+        let _ = srv.stage10.scanned_chunks.insert(key)
+        s10_done = true
+    }
+    if s6_done && s10_done {
+        return
+    }
+    let .Some(col) = srv.world.get_chunk_view(pos) else {
+        return
+    }
+    let s6_needs_full = false
+    let s10_needs_full = false
+    let rt_mask: u64 = 0u64
+    let rt_live_mask: u64 = 0u64
+    let nsec = col.sections.len()
+    for si in 0..nsec {
+        let sec = col.sections[si]
+        if sec.has_only_air() {
+            continue
+        }
+        let plen = sec.blocks.palette_len()
+        if plen == 0u64 {
+            // Direct palette: let full scanners handle it verbatim.
+            if !s6_done { s6_needs_full = true }
+            if s10_check { s10_needs_full = true }
+            break
+        }
+        for pi in 0..plen {
+            let .Some(st) = sec.blocks.palette_entry(pi) else {
+                continue
+            }
+            if st == 0u32 {
+                continue
+            }
+            if !s6_done && !s6_needs_full {
+                let tf = s6_track_flags_of(srv, st)
+                if si < 64u64 {
+                    if (tf & S6_TF_RT_FALLBACK) != 0u8 {
+                        rt_mask = rt_mask | (1u64 << si)
+                    }
+                    if (tf & S6_TF_RT_LIVE) != 0u8 {
+                        rt_live_mask = rt_live_mask | (1u64 << si)
+                    }
+                }
+                if (tf & (S6_TF_ANALOG | S6_TF_RAIL)) != 0u8 {
+                    s6_needs_full = true
+                }
+            }
+            if s10_check && !s10_needs_full {
+                if s10_state_block_id(srv, st) is .Some(bid) {
+                    let is_trial = match trial_bid {
+                        .Some(t) => t == bid,
+                        .None => false,
+                    }
+                    let is_vault = match vault_bid {
+                        .Some(v) => v == bid,
+                        .None => false,
+                    }
+                    if is_trial || is_vault {
+                        s10_needs_full = true
+                    }
+                }
+            }
+        }
+        if (s6_done || s6_needs_full) && (!s10_check || s10_needs_full) {
+            break
+        }
+    }
+    if !s6_done && !s6_needs_full {
+        let _ = srv.stage6.scanned_chunks.insert(key)
+        srv.stage6.rt_section_masks.insert(key, rt_mask)
+        srv.stage6.rt_live_masks.insert(key, rt_live_mask)
+    }
+    if s10_check && !s10_needs_full {
+        let _ = srv.stage10.scanned_chunks.insert(key)
+    }
+}
+
+priv fn s9_map_biome_id(number: u32, ids: [u32]) -> u32 {
+    let idx = number.to_u64()
+    if idx < ids.len() { ids[idx] } else { 0u32 }
+}
+
+// Quart packed-word count and tail lookup-word count matching `xb_world_core.BiomePalette`
+// (`BIOME_QUART_PACK_WORDS` and `lookup_words(bits)` for indirect widths `1..=3`).
+priv fn s9_biome_indirect_quart_words(bits: u8) -> (u64, u64) {
+    if bits == 1u8 {
+        (1u64, 1u64)
+    } else if bits == 2u8 {
+        (2u64, 1u64)
+    } else if bits == 3u8 {
+        (4u64, 2u64)
+    } else {
+        (0u64, 0u64)
+    }
+}
+
+priv fn s9_can_remap_biomes_direct(col: xb_world_core.ChunkColumn, ids: [u32]) -> bool {
+    let nsec = col.sections.len()
+    for si in 0u64..nsec {
+        match col.sections[si].biomes {
+            .SingleValue { .. } => {},
+            .Indirect { bits, palette, data } => {
+                let (base, lw) = s9_biome_indirect_quart_words(bits)
+                if base == 0u64 {
+                    return false
+                }
+                let dlen = data.len()
+                if dlen != base && dlen != base + lw {
+                    return false
+                }
+                let plen = palette.len()
+                let max_entries: u64 = 1u64 << bits.to_u64()
+                if plen == 0u64 || plen > max_entries {
+                    return false
+                }
+                let mapped: [u32; 8] = [0u32; 8]
+                for pi in 0u64..plen {
+                    let nb = s9_map_biome_id(palette[pi], ids)
+                    for prev in 0u64..pi {
+                        if mapped[prev] == nb {
+                            return false
+                        }
+                    }
+                    mapped[pi] = nb
+                }
+            },
+            .Direct { .. } => {
+                return false
+            },
+        }
+    }
+    true
+}
+
+/// Remaps generated biome numbers to registry IDs on an owned column before insert.
+/// Rewrites canonical distinct quart `Indirect` palettes in place and truncates any
+/// tail lookup words (rebuilt lazily by `BiomePalette.set`), avoiding per-cell
+/// `get_cell`/`set_biome` churn and palette bit-width promotion. Falls back to
+/// `use_registry_biomes` before mutating any section when collisions, `Direct`,
+/// non-quart, or unexpected layouts are present.
+priv fn s9_remap_chunk_biomes(mut col: xb_world_core.ChunkColumn, ids: [u32]) {
+    if ids.is_empty() {
+        return
+    }
+    if !s9_can_remap_biomes_direct(col, ids) {
+        use_registry_biomes(mut col, ids)
+        return
+    }
+    let nsec = col.sections.len()
+    for si in 0u64..nsec {
+        let cur = std.mem.replace(
+            mut col.sections[si].biomes,
+            xb_world_core.BiomePalette.single(0u32),
+        )
+        match cur {
+            .SingleValue { biome } => {
+                col.sections[si].biomes = xb_world_core.BiomePalette.single(s9_map_biome_id(biome, ids))
+            },
+            .Indirect { bits, palette, data } => {
+                let (base, _) = s9_biome_indirect_quart_words(bits)
+                let changed = false
+                let plen = palette.len()
+                for pi in 0u64..plen {
+                    let old_b = palette[pi]
+                    let new_b = s9_map_biome_id(old_b, ids)
+                    if new_b != old_b {
+                        palette[pi] = new_b
+                        changed = true
+                    }
+                }
+                if changed && data.len() > base {
+                    data.truncate(base)
+                }
+                col.sections[si].biomes = xb_world_core.BiomePalette.Indirect { bits, palette, data }
+            },
+            .Direct { bits, data } => {
+                col.sections[si].biomes = xb_world_core.BiomePalette.Direct { bits, data }
+            },
+        }
+    }
+}
+
+/// Applies one prepared chunk on the host: chest markers, cached metadata, light seed
+/// handoff, biome registry remapping, and the world column insert. Disk/edits are never touched here.
+priv fn s9_apply_prepared_chunk(
+    mut srv: ServerState,
+    pos: xb_math.ChunkPos,
+    move prep: S9PreparedChunk,
+) -> bool {
+    let key = pos.pack_long()
+    let meta = prep.meta
+    let biomes_remapped = prep.biomes_remapped
+    let gc = move prep.gc
+    let seed = move prep.light_seed
+    let item_reg_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(ir) => .Some(ir),
+        .None => .None,
+    }
+    s9_populate_chest_markers(
+        mut srv.stage6,
+        srv.stage7.loot_reg,
+        item_reg_view,
+        srv.stage9.seed,
+        gc.chest_markers.view_of(),
+    )
+    srv.stage9.chunk_meta.insert(key, meta)
+    srv.stage9.prepared_light.insert(key, move seed)
+    let col = move gc.chunk
+    if !biomes_remapped {
+        s9_remap_chunk_biomes(mut col, srv.gen_biome_ids.view_of())
+    }
+    srv.world.insert_chunk(move col)
+    s9_preindex_chunk_tracking(mut srv, pos)
+    true
+}
+
+priv fn s9_generate_and_insert_chunk_sync(mut srv: ServerState, pos: xb_math.ChunkPos) -> bool {
+    let gc = if srv.stage9.vanilla_gen is .Some(vgen) {
+        let scratch = xb_worldgen.VanillaChunkScratch.new(vgen.data)
+        vgen.generate_chunk_with_scratch(mut scratch, pos.x, pos.z)
+    } else if srv.stage9.gen is .Some(gen) {
+        xb_worldgen.generate_chunk(gen, pos.x, pos.z)
+    } else {
+        return false
+    }
+    let meta = s9_compute_meta_from_generated(gc)
+    s9_trim_generated_block_palettes(mut gc.chunk)
+    let item_reg_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(ir) => .Some(ir),
+        .None => .None,
+    }
+    s9_populate_chest_markers(
+        mut srv.stage6,
+        srv.stage7.loot_reg,
+        item_reg_view,
+        srv.stage9.seed,
+        gc.chest_markers.view_of(),
+    )
+    srv.stage9.chunk_meta.insert(pos.pack_long(), meta)
+    let col = move gc.chunk
+    s9_remap_chunk_biomes(mut col, srv.gen_biome_ids.view_of())
+    srv.world.insert_chunk(move col)
+    s9_preindex_chunk_tracking(mut srv, pos)
+    true
+}
+
+/// Generates one chunk via `srv.stage9.gen`, caches its `ChunkGenMeta`, populates
+/// any structure chest markers into `srv.stage6.block_entities`, remaps biome
+/// numbers to registry IDs, and inserts the column into `srv.world`. Consumes a
+/// prepared boot/live result when present. Returns `true` iff a chunk was generated.
+pub fn s9_generate_and_insert_chunk(mut srv: ServerState, pos: xb_math.ChunkPos) -> bool {
+    if srv.stage9.boot_results.is_empty() {
+        return s9_generate_and_insert_chunk_sync(mut srv, pos)
+    }
+    let key = pos.pack_long()
+    let prep_opt = srv.stage9.boot_results.remove(key)
+    let .Some(prep) = prep_opt else {
+        return s9_generate_and_insert_chunk_sync(mut srv, pos)
+    }
+    s9_apply_prepared_chunk(mut srv, pos, move prep)
+}
+
+/// Applies light for a freshly generated chunk: consumes the prepared pure seed when
+/// available, otherwise drops any stale prepared entry and runs synchronous init.
+priv fn s9_init_light(mut srv: ServerState, pos: xb_math.ChunkPos) {
+    let key = pos.pack_long()
+    if !srv.stage9.prepared_light.is_empty() {
+        let seed_opt = srv.stage9.prepared_light.remove(key)
+        let .Some(seed) = seed_opt else {
+            if !srv.stage9.boot_results.is_empty() {
+                let _ = srv.stage9.boot_results.remove(key)
+            }
+            srv.light.init_chunk(srv.world, pos)
+            return
+        }
+        // `s9_apply_prepared_chunk` already removed `key` from `boot_results`.
+        srv.light.commit_seed(srv.world, pos, move seed)
+        return
+    }
+    if !srv.stage9.boot_results.is_empty() {
+        let _ = srv.stage9.boot_results.remove(key)
+    }
+    srv.light.init_chunk(srv.world, pos)
+}
+
+/// Ordered, bounded, parallel boot generation+seeding for the spawn ring. Disk-present
+/// chunks are skipped per region via `list_present_slots`; regions whose slot listing
+/// fails are left to the existing disk-first on-demand fallback.
+/// Loads exact Vanilla 26.4.1 `VanillaWorldGenerator` once when `--vanilla-data` is configured.
+priv fn s9_load_vanilla_generator(mut srv: ServerState) needs { std.sys.Fs } {
+    if srv.stage9.vanilla_gen.is_some() {
+        return
+    }
+    let .Some(vdir) = srv.config.vanilla_data_dir else {
+        return
+    }
+    let reg_res: Result<xb_data.BlockRegistry, str> = try {
+        .Ok(xb_data.BlockRegistry.load(vdir)?)
+    } catch {
+        err => .Err("failed to load BlockRegistry from $vdir: ${std.text.show(err)}"),
+    }
+    let reg = match reg_res {
+        .Ok(r) => move r,
+        .Err(msg) => {
+            srv.log_line("Warning: $msg (falling back to pure-math router)")
+            return
+        },
+    }
+    let resolver = xb_worldgen.BlockStateResolver.from_registry(move reg)
+    let seed = srv.stage9.seed
+    let dim = srv.stage9.dim
+    let wg_res: Result<xb_worldgen.VanillaWorldGenerator, str> = try {
+        .Ok(xb_worldgen.VanillaWorldGenerator.load(
+            vdir,
+            seed,
+            dim,
+            xb_worldgen.WorldgenConfig.vanilla(),
+            move resolver,
+        )?)
+    } catch {
+        err => .Err("failed to load Vanilla 26.4.1 worldgen from $vdir: ${std.text.show(err)}"),
+    }
+    match wg_res {
+        .Ok(vgen) => {
+            srv.stage9.vanilla_gen = .Some(move vgen)
+            srv.log_line("Vanilla 26.4.1 worldgen loaded (dim=${s9_dim_key(dim)}, seed=$seed)")
+        },
+        .Err(msg) => {
+            srv.log_line("Warning: $msg (falling back to pure-math router)")
+        },
+    }
+}
+
+pub fn s9_prepare_boot(mut srv: ServerState) needs { std.tasks.Tasks, std.sys.Fs } {
+    if !srv.stage9.enabled {
+        return
+    }
+    s9_load_vanilla_generator(mut srv)
+    if srv.stage9.vanilla_gen.is_none() && srv.stage9.gen.is_none() {
+        return
+    }
+    let vd = srv.config.clamped_view_distance().to_i32()
+    let has_disk = srv.anvil.is_some()
+    let disk_present: Set<i64> = Set.new()
+    let blocked_regions: Set<i64> = Set.new()
+    if srv.anvil is .Some(store) {
+        let min_rx = xb_anvil.region_coord(-vd)
+        let max_rx = xb_anvil.region_coord(vd)
+        let min_rz = xb_anvil.region_coord(-vd)
+        let max_rz = xb_anvil.region_coord(vd)
+        for rz in min_rz..=max_rz {
+            for rx in min_rx..=max_rx {
+                let rkey = xb_math.ChunkPos.new(rx, rz).pack_long()
+                let slots = xb_anvil.list_present_slots(store.region_dir, rx, rz) ?? {
+                    let _ = blocked_regions.insert(rkey)
+                    continue
+                }
+                for i in 0..slots.len() {
+                    let (lx, lz) = slots[i]
+                    let cx = rx * 32 + lx.to_i32()
+                    let cz = rz * 32 + lz.to_i32()
+                    let _ = disk_present.insert(xb_math.ChunkPos.new(cx, cz).pack_long())
+                }
+            }
+        }
+    }
+
+    let to_generate: Vec<xb_math.ChunkPos> = Vec.new()
+    for cz in (-vd)..=vd {
+        for cx in (-vd)..=vd {
+            let pos = xb_math.ChunkPos.new(cx, cz)
+            if srv.world.contains_chunk(pos) {
+                continue
+            }
+            if has_disk {
+                let (rx, rz) = xb_anvil.region_coords(pos)
+                let rkey = xb_math.ChunkPos.new(rx, rz).pack_long()
+                if blocked_regions.contains(rkey) {
+                    continue
+                }
+                if disk_present.contains(pos.pack_long()) {
+                    continue
+                }
+            }
+            to_generate.push(pos)
+        }
+    }
+
+    if !to_generate.is_empty() {
+        let results = s9_generate_batch(srv, to_generate.view_of())
+        for item in move results {
+            let key = item.pos.pack_long()
+            srv.stage9.boot_results.insert(key, move item)
+        }
+    }
+}
+
+/// Returns true iff any Overworld player has pending chunks and a non-zero send budget.
+priv fn s9_any_pending_send(srv: ServerState) -> bool {
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        let .Some(pv) = srv.streamer.get_player_view(cid) else {
+            continue
+        }
+        if pv.pending_send.is_empty() {
+            continue
+        }
+        if stage10_player_dim(srv.stage10, cid) != .Overworld {
+            continue
+        }
+        if chunk_send_budget(srv, cid) > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s9_gen_scan_limit(plen: u64, send_budget: u64) -> u64 {
+    std.num.min(plen, std.num.min(S9_GEN_LOOKAHEAD, std.num.max(send_budget * 2u64, S9_GEN_SHARED_PROBE)))
+}
+
+priv fn s9_send_scan_limit(plen: u64, max_batch: u64) -> u64 {
+    std.num.min(plen, std.num.min(S9_SEND_LOOKAHEAD, std.num.max(max_batch * 2u64, 32u64)))
+}
+
+/// Drains completed worker batches in FIFO order on the host tick boundary, releasing
+/// in-flight dedup keys unconditionally, discarding stale results (chunk already
+/// loaded/edited or no pending ticket), and keeping disk-first loading through
+/// `ensure_chunk_loaded` without unnecessary `boot_results` remove/reinsert churn.
+priv fn s9_drain_gen_results(
+    mut srv: ServerState,
+    gen_pool: GenPool,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    if !srv.stage9.in_flight_gen_set.is_empty() {
+        loop {
+            let .Ok(item) = gen_pool.results.try_recv() else {
+                break
+            }
+            let pos = item.pos
+            let key = pos.pack_long()
+            let _ = srv.stage9.in_flight_gen_set.remove(key)
+            if srv.world.contains_chunk(pos) {
+                continue
+            }
+            if srv.tickets.ticket_count(pos) == 0u64 {
+                continue
+            }
+            if !srv.stage9.boot_results.is_empty() && srv.stage9.boot_results.contains(key) {
+                continue
+            }
+            srv.stage9.boot_results.insert(key, move item)
+            srv.stage9.ready_gen_queue.push_back(key)
+        }
+        srv.stage9.gen_in_flight = !srv.stage9.in_flight_gen_set.is_empty()
+    }
+    if srv.stage9.ready_gen_queue.len() == 0u64 {
+        return
+    }
+    let committed: u64 = 0u64
+    while committed < S9_GEN_COMMIT_MAX {
+        let .Some(key) = srv.stage9.ready_gen_queue.pop_front() else {
+            break
+        }
+        if srv.stage9.boot_results.is_empty() || !srv.stage9.boot_results.contains(key) {
+            continue
+        }
+        let pos = xb_math.ChunkPos.unpack_long(key)
+        if srv.world.contains_chunk(pos) || srv.tickets.ticket_count(pos) == 0u64 {
+            let _ = srv.stage9.boot_results.remove(key)
+            continue
+        }
+        ensure_chunk_loaded(mut srv, pos)
+        // Disk-first load may have won; drop any unused prepared data.
+        if !srv.stage9.boot_results.is_empty() {
+            let _ = srv.stage9.boot_results.remove(key)
+        }
+        if !srv.stage9.prepared_light.is_empty() {
+            let _ = srv.stage9.prepared_light.remove(key)
+        }
+        committed += 1u64
+    }
+}
+
+/// Select a missing column in the window the client can actually drain. Under
+/// contention prefer one generation that will serve several viewers. Count
+/// bypasses per player: alternating *global* turns can strand the same player
+/// on every shared turn when the batch size divides the active viewer count.
+priv fn s9_pick_gen_candidate(
+    mut srv: ServerState,
+    cid: u64,
+    start: u64,
+    limit: u64,
+    competing: bool,
+) -> Option<(xb_math.ChunkPos, u64)> {
+    let .Some(pv) = srv.streamer.get_player_view(cid) else { return .None }
+    let bypasses = match srv.chunk_batch_pacing.get_view(cid) {
+        .Some(p) => p.shared_bypasses,
+        .None => 0u8,
+    }
+    let prefer_shared = competing && bypasses < S9_MAX_SHARED_BYPASSES
+    let plen = pv.pending_send.len()
+    let nearest: Option<(xb_math.ChunkPos, u64)> = .None
+    let first = start
+    let selected: Option<(xb_math.ChunkPos, u64)> = .None
+    for off in start..std.num.min(limit, plen) {
+        let pos = pv.pending_send[plen - 1u64 - off]
+        let key = pos.pack_long()
+        if srv.stage9.in_flight_gen_set.contains(key) || srv.world.contains_chunk(pos)
+            || srv.stage9.boot_results.contains(key) {
+            continue
+        }
+        let count = srv.tickets.ticket_count(pos)
+        if count == 0u64 { continue }
+        if nearest.is_none() {
+            first = off
+            nearest = .Some((pos, off + 1u64))
+            // Do not defer the column underfoot or its immediate neighbours.
+            let dx = pos.x - pv.center.x
+            let dz = pos.z - pv.center.z
+            if !prefer_shared || count > 1u64 || (dx >= -1 && dx <= 1 && dz >= -1 && dz <= 1) {
+                break
+            }
+        } else if count > 1u64 {
+            // Resume at the skipped head even within this batch. The caller
+            // puts the chosen shared column in the in-flight set immediately.
+            selected = .Some((pos, first))
+            break
+        }
+        if off - first + 1u64 >= S9_GEN_SHARED_PROBE { break }
+    }
+    if nearest.is_none() { return .None }
+    if selected.is_some() || bypasses != 0u8 {
+        if srv.chunk_batch_pacing.remove(cid) is .Some(previous) {
+            let p = previous
+            p.shared_bypasses = if selected.is_some() { bypasses + 1u8 } else { 0u8 }
+            srv.chunk_batch_pacing.insert(cid, p)
+        }
+    }
+    if selected.is_some() { selected } else { nearest }
+}
+
+/// Round-robin across players with non-zero ACK credit, deduping already
+/// resident, queued and in-flight columns before submitting any work.
+priv fn s9_schedule_gen_batch(mut srv: ServerState, gen_pool: GenPool) {
+    let cur_used = srv.stage9.ready_gen_queue.len() + srv.stage9.in_flight_gen_set.len()
+    if cur_used >= S9_PIPELINE_MAX_CHUNKS {
+        return
+    }
+    let n = srv.play_conns.len()
+    if n == 0u64 {
+        return
+    }
+
+    let start = srv.stage9.gen_cursor % n
+    let next_cursor = (start + 1u64) % n
+    let cids = std.mem.replace(mut srv.stage9.scan_cids_buf, [])
+    let orig_idxs = std.mem.replace(mut srv.stage9.scan_orig_buf, [])
+    let scan_pos = std.mem.replace(mut srv.stage9.scan_pos_buf, [])
+    let scan_limits = std.mem.replace(mut srv.stage9.scan_limit_buf, [])
+    cids.clear()
+    orig_idxs.clear()
+    scan_pos.clear()
+    scan_limits.clear()
+
+    {
+        let ids_view = srv.play_conns.items_view()
+        for offset in 0..n {
+            let idx = (start + offset) % n
+            let cid = ids_view[idx]
+            let .Some(pv) = srv.streamer.get_player_view(cid) else {
+                continue
+            }
+            let plen = pv.pending_send.len()
+            if plen == 0u64 {
+                continue
+            }
+            if stage10_player_dim(srv.stage10, cid) != .Overworld {
+                continue
+            }
+            let send_budget = chunk_send_budget(srv, cid)
+            if send_budget == 0u64 {
+                continue
+            }
+            cids.push(cid)
+            orig_idxs.push(idx)
+            scan_pos.push(0u64)
+            scan_limits.push(s9_gen_scan_limit(plen, send_budget))
+        }
+    }
+
+    let m = cids.len()
+    if m == 0u64 {
+        srv.stage9.gen_cursor = next_cursor
+        srv.stage9.scan_cids_buf = move cids
+        srv.stage9.scan_orig_buf = move orig_idxs
+        srv.stage9.scan_pos_buf = move scan_pos
+        srv.stage9.scan_limit_buf = move scan_limits
+        return
+    }
+
+    let remaining_active = m
+    let rot_start: u64 = 0u64
+    let chan_full = false
+    while cur_used < S9_PIPELINE_MAX_CHUNKS && remaining_active > 0u64 && !chan_full {
+        let round_added = false
+        for offset in 0..m {
+            if cur_used >= S9_PIPELINE_MAX_CHUNKS {
+                break
+            }
+            let ci = (rot_start + offset) % m
+            let next_cur = scan_pos[ci]
+            let limit = scan_limits[ci]
+            if next_cur >= limit {
+                continue
+            }
+            let cid = cids[ci]
+            if s9_pick_gen_candidate(mut srv, cid, next_cur, limit, m > 1u64) is .Some((pos, resume)) {
+                scan_pos[ci] = resume
+                let sent = match gen_pool.jobs.try_send(pos) {
+                    .Ok(()) => true,
+                    .Err(_) => false,
+                }
+                if !sent {
+                    chan_full = true
+                    break
+                }
+                let picked_key = pos.pack_long()
+                let _ = srv.stage9.in_flight_gen_set.insert(picked_key)
+                srv.stage9.gen_in_flight = true
+                cur_used += 1u64
+                round_added = true
+                rot_start = (ci + 1u64) % m
+                next_cursor = (orig_idxs[ci] + 1u64) % n
+            } else {
+                scan_pos[ci] = limit
+                remaining_active -= 1u64
+            }
+        }
+        if !round_added {
+            break
+        }
+    }
+
+    srv.stage9.gen_cursor = next_cursor
+    cids.clear()
+    orig_idxs.clear()
+    scan_pos.clear()
+    scan_limits.clear()
+    srv.stage9.scan_cids_buf = move cids
+    srv.stage9.scan_orig_buf = move orig_idxs
+    srv.stage9.scan_pos_buf = move scan_pos
+    srv.stage9.scan_limit_buf = move scan_limits
+}
+
+/// Tick-boundary pump: activates async generation on first call, integrates completed
+/// batches deterministically, then schedules the next bounded lookahead batch.
+pub fn pump_gen(
+    mut srv: ServerState,
+    gen_pool: GenPool,
+) -> () needs { std.sys.Fs, xb_net.NetTransport } {
+    if !srv.stage9.enabled {
+        return
+    }
+    if !srv.stage9.async_gen_active {
+        srv.stage9.async_gen_active = true
+    }
+    s9_drain_gen_results(mut srv, gen_pool)
+    s9_schedule_gen_batch(mut srv, gen_pool)
+}
+
+/// Computes a safe standing `(x, y, z)` block position for vanilla worldgen spawn near `(0, 0)`.
+/// Reuses cached `(0, 0)` chunk metadata when dry above sea level to avoid regenerating
+/// the origin chunk twice during startup.
+pub fn s9_resolve_spawn(s9: Stage9State) -> Option<xb_math.BlockPos> {
+    if !s9.enabled {
+        return .None
+    }
+    if s9.vanilla_gen is .Some(vgen) {
+        if s9.chunk_meta.get_view(xb_math.ChunkPos.new(0, 0).pack_long()) is .Some(m) {
+            if vgen.dim is .Overworld && m.surface_y >= vgen.data.rs.sea_level {
+                return .Some(xb_math.BlockPos.new(0, m.surface_y + 1, 0))
+            }
+        }
+        return .Some(xb_worldgen.find_safe_spawn_vanilla(vgen, 0, 0))
+    }
+    let .Some(gen) = s9.gen else {
+        return .None
+    }
+    if s9.chunk_meta.get_view(xb_math.ChunkPos.new(0, 0).pack_long()) is .Some(m) {
+        if gen.dim is .Overworld && m.surface_y >= gen.dim.sea_level() {
+            return .Some(xb_math.BlockPos.new(0, m.surface_y + 1, 0))
+        }
+    }
+    .Some(xb_worldgen.find_safe_spawn(gen, 0, 0))
+}
+
+/// Computes a safe standing Y coordinate for vanilla worldgen spawn at `(0, 0)`.
+pub fn s9_resolve_spawn_y(s9: Stage9State) -> Option<i32> {
+    match s9_resolve_spawn(s9) {
+        .Some(pos) => .Some(pos.y),
+        .None => .None,
+    }
+}
+
+/// Bounded per-tick chunk streaming for vanilla worldgen mode.
+/// Streams already-loaded chunks immediately while capping newly generated chunks
+/// across all players to `srv.stage9.scheduler.max_chunks_per_tick` per tick using
+/// a round-robin player cursor so no single player starves others.
+pub fn s9_flush_pending_chunk_streams(
+    mut srv: ServerState,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    if srv.stage9.async_gen_active {
+        s9_flush_pending_chunk_streams_async(mut srv)
+        return
+    }
+    if srv.play_conns.len() == 0u64 || !s9_any_pending_send(srv) {
+        return
+    }
+    let gen_budget = srv.stage9.scheduler.max_chunks_per_tick
+    if gen_budget == 0 {
+        gen_budget = 1
+    }
+    let generated_now: u64 = 0u64
+    let ids = snapshot_play_conns(srv)
+    let n = ids.len()
+    if n == 0 {
+        return
+    }
+    let start = srv.stage9.stream_cursor % n
+    let single_buf = std.mem.replace(mut srv.stream_send_buf, [])
+    let batch: Vec<xb_math.ChunkPos> = Vec.with_capacity(8)
+    let next_cursor = (start + 1u64) % n
+
+    for offset in 0..n {
+        let idx = (start + offset) % n
+        let cid = ids[idx]
+        if stage10_player_dim(srv.stage10, cid) != .Overworld {
+            continue
+        }
+        let send_budget = chunk_send_budget(srv, cid)
+        if send_budget == 0u64 {
+            continue
+        }
+        let max_batch = std.num.min(send_budget, S9_MAX_SEND_BATCH)
+        batch.clear()
+        let consumed_gen = false
+        loop {
+            if batch.len() >= max_batch {
+                break
+            }
+            single_buf.clear()
+            // Inspect next pending chunk without consuming it if we've hit the generation budget.
+            let next_opt = srv.streamer.peek_pending_send(cid)
+            let .Some(next_pos) = next_opt else {
+                break
+            }
+            let already_loaded = srv.world.contains_chunk(next_pos)
+            if !already_loaded && generated_now >= gen_budget {
+                break
+            }
+            srv.streamer.pop_send_batch(cid, 1, mut single_buf)
+            if single_buf.is_empty() {
+                break
+            }
+            let cpos = single_buf[0]
+            if !already_loaded {
+                generated_now += 1u64
+                consumed_gen = true
+            }
+            ensure_chunk_loaded(mut srv, cpos)
+            batch.push(cpos)
+        }
+        if consumed_gen {
+            next_cursor = (idx + 1u64) % n
+        }
+        if !batch.is_empty() {
+            let _ = send_chunk_batch_to_player(mut srv, xb_net.ConnId { raw: cid }, batch.view_of())
+        }
+    }
+
+    srv.stage9.stream_cursor = next_cursor
+    single_buf.clear()
+    srv.stream_send_buf = move single_buf
+}
+
+/// Scans one player's bounded pending-send window for already-loaded chunks.
+/// Returns `(prefix_ready, extra_found)`. When `extra_found == false`, neither
+/// `batch` nor `skip_keys` is written so callers can pop directly via `pop_send_batch`.
+/// When `extra_found == true`, both hold the selected chunks/keys in closest-first order.
+priv fn s9_collect_sendable(
+    pv: view xb_world_sim.PlayerChunkState,
+    world: xb_world_core.WorldMap,
+    max_batch: u64,
+    mut batch: Vec<xb_math.ChunkPos>,
+    mut skip_keys: Vec<i64>,
+) -> (u64, bool) {
+    let plen = pv.pending_send.len()
+    let limit = std.num.min(max_batch, plen)
+    let prefix_ready: u64 = 0u64
+    while prefix_ready < limit {
+        if !world.contains_chunk(pv.pending_send[plen - 1u64 - prefix_ready]) {
+            break
+        }
+        prefix_ready += 1u64
+    }
+    let extra_found = false
+    if prefix_ready < max_batch && prefix_ready + 1u64 < plen {
+        let scan_limit = s9_send_scan_limit(plen, max_batch)
+        let selected = prefix_ready
+        let off = prefix_ready + 1u64
+        while off < scan_limit && selected < max_batch {
+            let cand = pv.pending_send[plen - 1u64 - off]
+            if world.contains_chunk(cand) {
+                if !extra_found {
+                    extra_found = true
+                    batch.clear()
+                    skip_keys.clear()
+                    for pi in 0..prefix_ready {
+                        let p = pv.pending_send[plen - 1u64 - pi]
+                        batch.push(p)
+                        skip_keys.push(p.pack_long())
+                    }
+                }
+                batch.push(cand)
+                skip_keys.push(cand.pack_long())
+                selected += 1u64
+            }
+            off += 1u64
+        }
+    }
+    (prefix_ready, extra_found)
+}
+
+/// Async streaming path: never generates missing chunks synchronously. Performs a
+/// single pass over `play_conns` in `stream_cursor` order, skipping idle players
+/// in O(1) and treating `chunk_send_budget == 0` as no demand. Sends the first
+/// ready player directly without copying it into `ids`, uses `pop_send_batch`
+/// without redundant pushes/clears on contiguous prefixes, and only touches
+/// `skip_keys` + `restore_loaded_keys` when skipping a missing head chunk.
+priv fn s9_flush_pending_chunk_streams_async(
+    mut srv: ServerState,
+) needs { xb_net.NetTransport } {
+    let n = srv.play_conns.len()
+    if n == 0u64 {
+        return
+    }
+    let start = srv.stage9.stream_cursor % n
+    // Fast idle scan: avoid swapping/clearing scratch buffers when no player has
+    // pending chunks in the Overworld with non-zero send credit.
+    let first_offset = n
+    {
+        let view_ids = srv.play_conns.items_view()
+        for offset in 0..n {
+            let idx = (start + offset) % n
+            let cid = view_ids[idx]
+            let .Some(pv) = srv.streamer.get_player_view(cid) else {
+                continue
+            }
+            if pv.pending_send.is_empty() {
+                continue
+            }
+            if stage10_player_dim(srv.stage10, cid) != .Overworld {
+                continue
+            }
+            if chunk_send_budget(srv, cid) == 0u64 {
+                continue
+            }
+            first_offset = offset
+            break
+        }
+    }
+    if first_offset == n {
+        srv.stage9.stream_cursor = (start + 1u64) % n
+        return
+    }
+    let batch = std.mem.replace(mut srv.stream_send_buf, [])
+    let skip_keys = std.mem.replace(mut srv.stage9.scan_skip_keys_buf, [])
+    let ids = std.mem.replace(mut srv.stage9.scan_cids_buf, [])
+    let max_batches = std.mem.replace(mut srv.stage9.scan_limit_buf, [])
+    ids.clear()
+    max_batches.clear()
+    let first_cid: u64 = 0u64
+    let first_prefix: u64 = 0u64
+    let first_extra = false
+    let found_first = false
+    {
+        let view_ids = srv.play_conns.items_view()
+        for offset in first_offset..n {
+            let idx = (start + offset) % n
+            let cid = view_ids[idx]
+            let .Some(pv) = srv.streamer.get_player_view(cid) else {
+                continue
+            }
+            if pv.pending_send.is_empty() {
+                continue
+            }
+            if stage10_player_dim(srv.stage10, cid) != .Overworld {
+                continue
+            }
+            let send_budget = chunk_send_budget(srv, cid)
+            if send_budget == 0u64 {
+                continue
+            }
+            let max_batch = std.num.min(send_budget, S9_MAX_SEND_BATCH)
+            if found_first {
+                ids.push(cid)
+                max_batches.push(max_batch)
+                continue
+            }
+            let (pr, ex) = s9_collect_sendable(pv, srv.world, max_batch, mut batch, mut skip_keys)
+            if pr > 0u64 || ex {
+                first_cid = cid
+                first_prefix = pr
+                first_extra = ex
+                found_first = true
+            }
+        }
+    }
+    if !found_first {
+        srv.stage9.stream_cursor = (start + 1u64) % n
+        batch.clear()
+        skip_keys.clear()
+        ids.clear()
+        max_batches.clear()
+        srv.stream_send_buf = move batch
+        srv.stage9.scan_skip_keys_buf = move skip_keys
+        srv.stage9.scan_cids_buf = move ids
+        srv.stage9.scan_limit_buf = move max_batches
+        return
+    }
+    if first_extra {
+        srv.streamer.restore_loaded_keys(first_cid, skip_keys.view_of())
+    } else {
+        batch.clear()
+        srv.streamer.pop_send_batch(first_cid, first_prefix, mut batch)
+    }
+    if !batch.is_empty() {
+        let _ = send_chunk_batch_to_player(mut srv, xb_net.ConnId { raw: first_cid }, batch.view_of())
+    }
+    for ri in 0..ids.len() {
+        let cid = ids[ri]
+        let max_batch = max_batches[ri]
+        let prefix_ready: u64 = 0u64
+        let extra_found = false
+        if srv.streamer.get_player_view(cid) is .Some(pv) {
+            if !pv.pending_send.is_empty() {
+                let (pr, ex) = s9_collect_sendable(pv, srv.world, max_batch, mut batch, mut skip_keys)
+                prefix_ready = pr
+                extra_found = ex
+            }
+        }
+        if prefix_ready == 0u64 && !extra_found {
+            continue
+        }
+        if extra_found {
+            srv.streamer.restore_loaded_keys(cid, skip_keys.view_of())
+        } else {
+            batch.clear()
+            srv.streamer.pop_send_batch(cid, prefix_ready, mut batch)
+        }
+        if !batch.is_empty() {
+            let _ = send_chunk_batch_to_player(mut srv, xb_net.ConnId { raw: cid }, batch.view_of())
+        }
+    }
+    srv.stage9.stream_cursor = (start + 1u64) % n
+    batch.clear()
+    skip_keys.clear()
+    ids.clear()
+    max_batches.clear()
+    srv.stream_send_buf = move batch
+    srv.stage9.scan_skip_keys_buf = move skip_keys
+    srv.stage9.scan_cids_buf = move ids
+    srv.stage9.scan_limit_buf = move max_batches
+}
+
+priv fn s9_block_name(srv: ServerState, state_id: u32) -> str {
+    s6_block_name_for_state(srv, state_id)
+}
+
+/// Handles Stage 9 RCON commands (`s9_chunk_info`, `s9_block`).
+/// Returns `.None` when `cmd` does not match a Stage 9 command.
+pub fn handle_stage9_rcon_command(
+    mut srv: ServerState,
+    cmd: str,
+) -> Option<str> needs { std.sys.Fs, xb_net.NetTransport } {
+    if cmd == "s9_chunk_info" || cmd.starts_with("s9_chunk_info ") {
+        let toks = split_ws_tokens(cmd)
+        if toks.len() != 3 {
+            return .Some("Usage: s9_chunk_info <cx> <cz>")
+        }
+        let .Some(cx) = parse_i32_arg(toks[1]) else {
+            return .Some("Invalid cx: ${toks[1]}")
+        }
+        let .Some(cz) = parse_i32_arg(toks[2]) else {
+            return .Some("Invalid cz: ${toks[2]}")
+        }
+        if cx < -MAX_S9_CHUNK_COORD || cx > MAX_S9_CHUNK_COORD {
+            return .Some("Error: cx=$cx out of bounds")
+        }
+        if cz < -MAX_S9_CHUNK_COORD || cz > MAX_S9_CHUNK_COORD {
+            return .Some("Error: cz=$cz out of bounds")
+        }
+        let cpos = xb_math.ChunkPos.new(cx, cz)
+        ensure_chunk_loaded(mut srv, cpos)
+        let key = cpos.pack_long()
+        let meta_opt: Option<ChunkGenMeta> = match srv.stage9.chunk_meta.get_view(key) {
+            .Some(m) => .Some(ChunkGenMeta {
+                surface_y: m.surface_y,
+                primary_biome: m.primary_biome,
+                fingerprint: m.fingerprint,
+                non_flat: m.non_flat,
+            }),
+            .None => .None,
+        }
+        let meta = match meta_opt {
+            .Some(m) => m,
+            .None => {
+                let .Some(col) = srv.world.get_chunk_view(cpos) else {
+                    return .Some("Error: chunk ($cx,$cz) failed to load")
+                }
+                let computed = match srv.stage9.vanilla_gen {
+                    .Some(vg) => s9_compute_meta_from_column(col, srv.stage9.dim, .Some(vg.data.blocks)),
+                    .None => match srv.stage9.gen {
+                        .Some(g) => s9_compute_meta_from_column(col, srv.stage9.dim, .Some(g.blocks)),
+                        .None => s9_compute_meta_from_column(col, srv.stage9.dim, .None),
+                    },
+                }
+                if srv.stage9.enabled {
+                    srv.stage9.chunk_meta.insert(key, computed)
+                }
+                computed
+            },
+        }
+        let biome_name = xb_worldgen.biome_name_from_id(meta.primary_biome)
+        let fp_hex = s9_fmt_hex_u64(meta.fingerprint)
+        let nf = s9_bool_str(meta.non_flat)
+        return .Some("s9_chunk_info cx=$cx cz=$cz surface_y=${meta.surface_y} biome=$biome_name fingerprint=$fp_hex non_flat=$nf")
+    }
+
+    if cmd == "s9_block" || cmd.starts_with("s9_block ") {
+        let toks = split_ws_tokens(cmd)
+        if toks.len() != 4 {
+            return .Some("Usage: s9_block <x> <y> <z>")
+        }
+        let .Some(bx) = parse_i32_arg(toks[1]) else {
+            return .Some("Invalid x: ${toks[1]}")
+        }
+        let .Some(by) = parse_i32_arg(toks[2]) else {
+            return .Some("Invalid y: ${toks[2]}")
+        }
+        let .Some(bz) = parse_i32_arg(toks[3]) else {
+            return .Some("Invalid z: ${toks[3]}")
+        }
+        if bx < -MAX_S9_BLOCK_COORD || bx > MAX_S9_BLOCK_COORD {
+            return .Some("Error: x=$bx out of world bounds")
+        }
+        if bz < -MAX_S9_BLOCK_COORD || bz > MAX_S9_BLOCK_COORD {
+            return .Some("Error: z=$bz out of world bounds")
+        }
+        if by < srv.light.min_y() || by >= srv.light.max_y() {
+            return .Some("Error: y=$by out of world bounds [${srv.light.min_y()}..${srv.light.max_y()})")
+        }
+        let pos = xb_math.BlockPos.new(bx, by, bz)
+        ensure_chunk_loaded(mut srv, pos.chunk_pos())
+        let state_id = srv.world.get_block(pos)
+        let bname = s9_block_name(srv, state_id)
+        return .Some("Block ($bx,$by,$bz) = state=$state_id $bname")
+    }
+
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Focused `s9_remap_chunk_biomes` edge-case tests
+// ---------------------------------------------------------------------------
+
+priv fn s9_test_assert_section_biomes_eq(
+    a: xb_world_core.ChunkColumn,
+    b: xb_world_core.ChunkColumn,
+    si: u64,
+) {
+    for qy in 0u64..4u64 {
+        for qz in 0u64..4u64 {
+            for qx in 0u64..4u64 {
+                assert(a.sections[si].get_biome(qx, qy, qz) == b.sections[si].get_biome(qx, qy, qz))
+            }
+        }
+    }
+}
+
+priv fn s9_test_biome_indirect_info(col: xb_world_core.ChunkColumn, si: u64) -> (bool, u8, u64) {
+    match col.sections[si].biomes {
+        .Indirect { bits, data, .. } => (true, bits, data.len()),
+        _ => (false, 0u8, 0u64),
+    }
+}
+
+test "shared gen prioritizes overlapping views without starving the nearest single-viewer column" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let entered: Vec<xb_math.ChunkPos> = []
+    let cid = 19u64
+    let center = xb_math.ChunkPos.new(100, 100)
+    srv.streamer.add_player(cid, center, 4u8, mut entered)
+    srv.chunk_batch_pacing.insert(cid, new_chunk_batch_pacing(0u8, false, 0u64))
+    let solo = xb_math.ChunkPos.new(100, 98)
+    let _ = srv.tickets.add_ticket(solo, .PlayerView, .None)
+    for i in 0..entered.len() {
+        let pos = entered[i]
+        if pos.x >= 102 {
+            let _ = srv.tickets.add_ticket(pos, .PlayerView, .None)
+            let _ = srv.tickets.add_ticket(pos, .PlayerView, .None)
+        }
+    }
+    let _ = srv.tickets.add_ticket(center, .PlayerView, .None)
+    let .Some((underfoot, _)) = s9_pick_gen_candidate(mut srv, cid, 0u64, entered.len(), true) else {
+        assert false
+        return
+    }
+    assert underfoot == center
+    let _ = srv.stage9.in_flight_gen_set.insert(center.pack_long())
+    let cursor = 0u64
+    for _ in 0..3 {
+        let .Some((overlap, next)) = s9_pick_gen_candidate(mut srv, cid, cursor, entered.len(), true) else {
+            assert false
+            return
+        }
+        assert overlap.x >= 102
+        assert !srv.stage9.in_flight_gen_set.contains(overlap.pack_long())
+        let _ = srv.stage9.in_flight_gen_set.insert(overlap.pack_long())
+        cursor = next
+        chunk_batch_on_sent(mut srv, cid, 1u64)
+        chunk_batch_on_received(mut srv, cid)
+    }
+    let .Some((fair, _)) = s9_pick_gen_candidate(mut srv, cid, cursor, entered.len(), true) else {
+        assert false
+        return
+    }
+    assert fair == solo
+}
+
+test "stage9_remap_chunk_biomes_indirect_fast_path_and_post_remap_set" {
+    let pos = xb_math.ChunkPos.new(0, 0)
+    let fast = xb_world_core.ChunkColumn.empty(pos, -64, 4u64, 1u32)
+    let ref_col = xb_world_core.ChunkColumn.empty(pos, -64, 4u64, 1u32)
+
+    // Section 0: SingleValue(1). Section 1: Indirect(1) with lookup tail.
+    let _ = fast.sections[1u64].set_biome(1u64, 0u64, 0u64, 2u32)
+    let _ = ref_col.sections[1u64].set_biome(1u64, 0u64, 0u64, 2u32)
+    // Section 2: Indirect(2) with lookup tail.
+    let _ = fast.sections[2u64].set_biome(1u64, 0u64, 0u64, 2u32)
+    let _ = fast.sections[2u64].set_biome(2u64, 0u64, 0u64, 3u32)
+    let _ = fast.sections[2u64].set_biome(3u64, 0u64, 0u64, 4u32)
+    let _ = ref_col.sections[2u64].set_biome(1u64, 0u64, 0u64, 2u32)
+    let _ = ref_col.sections[2u64].set_biome(2u64, 0u64, 0u64, 3u32)
+    let _ = ref_col.sections[2u64].set_biome(3u64, 0u64, 0u64, 4u32)
+    // Section 3: Indirect(3) with lookup tail.
+    let _ = fast.sections[3u64].set_biome(1u64, 0u64, 0u64, 2u32)
+    let _ = fast.sections[3u64].set_biome(2u64, 0u64, 0u64, 3u32)
+    let _ = fast.sections[3u64].set_biome(3u64, 0u64, 0u64, 4u32)
+    let _ = fast.sections[3u64].set_biome(0u64, 1u64, 0u64, 5u32)
+    let _ = fast.sections[3u64].set_biome(1u64, 1u64, 0u64, 6u32)
+    let _ = fast.sections[3u64].set_biome(2u64, 1u64, 0u64, 7u32)
+    let _ = fast.sections[3u64].set_biome(3u64, 1u64, 0u64, 8u32)
+    let _ = ref_col.sections[3u64].set_biome(1u64, 0u64, 0u64, 2u32)
+    let _ = ref_col.sections[3u64].set_biome(2u64, 0u64, 0u64, 3u32)
+    let _ = ref_col.sections[3u64].set_biome(3u64, 0u64, 0u64, 4u32)
+    let _ = ref_col.sections[3u64].set_biome(0u64, 1u64, 0u64, 5u32)
+    let _ = ref_col.sections[3u64].set_biome(1u64, 1u64, 0u64, 6u32)
+    let _ = ref_col.sections[3u64].set_biome(2u64, 1u64, 0u64, 7u32)
+    let _ = ref_col.sections[3u64].set_biome(3u64, 1u64, 0u64, 8u32)
+
+    let (pre_ok1, pre_b1, pre_l1) = s9_test_biome_indirect_info(fast, 1u64)
+    let (pre_ok2, pre_b2, pre_l2) = s9_test_biome_indirect_info(fast, 2u64)
+    let (pre_ok3, pre_b3, pre_l3) = s9_test_biome_indirect_info(fast, 3u64)
+    assert(pre_ok1 && pre_b1 == 1u8 && pre_l1 == 2u64)
+    assert(pre_ok2 && pre_b2 == 2u8 && pre_l2 == 3u64)
+    assert(pre_ok3 && pre_b3 == 3u8 && pre_l3 == 6u64)
+
+    // Bijective mapping where raw id 8 becomes 1 (reusing an old raw id in a different slot).
+    let ids: Vec<u32> = []
+    ids.push(0u32)
+    ids.push(20u32)
+    ids.push(30u32)
+    ids.push(40u32)
+    ids.push(50u32)
+    ids.push(60u32)
+    ids.push(70u32)
+    ids.push(80u32)
+    ids.push(1u32)
+
+    assert(s9_can_remap_biomes_direct(fast, ids.view_of()))
+    s9_remap_chunk_biomes(mut fast, ids.view_of())
+    use_registry_biomes(mut ref_col, ids.view_of())
+
+    assert(fast.sections[0u64].biomes.single_value() == .Some(20u32))
+    let (ok1, b1, l1) = s9_test_biome_indirect_info(fast, 1u64)
+    let (ok2, b2, l2) = s9_test_biome_indirect_info(fast, 2u64)
+    let (ok3, b3, l3) = s9_test_biome_indirect_info(fast, 3u64)
+    assert(ok1 && b1 == 1u8 && l1 == 1u64)
+    assert(ok2 && b2 == 2u8 && l2 == 2u64)
+    assert(ok3 && b3 == 3u8 && l3 == 4u64)
+    for si in 0u64..4u64 {
+        s9_test_assert_section_biomes_eq(fast, ref_col, si)
+    }
+
+    // Post-remap sets: hit remapped entries, reject stale pre-remap ids, then promote.
+    assert(fast.sections[1u64].set_biome(0u64, 0u64, 0u64, 30u32) == ref_col.sections[1u64].set_biome(0u64, 0u64, 0u64, 30u32))
+    let (s1_ok_a, s1_b_a, _) = s9_test_biome_indirect_info(fast, 1u64)
+    assert(s1_ok_a && s1_b_a == 1u8)
+    assert(fast.sections[1u64].set_biome(2u64, 0u64, 0u64, 2u32) == ref_col.sections[1u64].set_biome(2u64, 0u64, 0u64, 2u32))
+    let (s1_ok_b, s1_b_b, s1_l_b) = s9_test_biome_indirect_info(fast, 1u64)
+    assert(s1_ok_b && s1_b_b == 2u8 && s1_l_b == 3u64)
+
+    assert(fast.sections[2u64].set_biome(0u64, 0u64, 0u64, 50u32) == ref_col.sections[2u64].set_biome(0u64, 0u64, 0u64, 50u32))
+    let (s2_ok_a, s2_b_a, _) = s9_test_biome_indirect_info(fast, 2u64)
+    assert(s2_ok_a && s2_b_a == 2u8)
+    assert(fast.sections[2u64].set_biome(0u64, 2u64, 0u64, 3u32) == ref_col.sections[2u64].set_biome(0u64, 2u64, 0u64, 3u32))
+    let (s2_ok_b, s2_b_b, s2_l_b) = s9_test_biome_indirect_info(fast, 2u64)
+    assert(s2_ok_b && s2_b_b == 3u8 && s2_l_b == 6u64)
+
+    assert(fast.sections[3u64].set_biome(0u64, 0u64, 0u64, 1u32) == ref_col.sections[3u64].set_biome(0u64, 0u64, 0u64, 1u32))
+    let (s3_ok_a, s3_b_a, s3_l_a) = s9_test_biome_indirect_info(fast, 3u64)
+    assert(s3_ok_a && s3_b_a == 3u8 && s3_l_a == 6u64)
+    assert(fast.sections[3u64].set_biome(0u64, 3u64, 0u64, 8u32) == ref_col.sections[3u64].set_biome(0u64, 3u64, 0u64, 8u32))
+    let (s3_ok_b, _, _) = s9_test_biome_indirect_info(fast, 3u64)
+    assert(!s3_ok_b)
+
+    for si in 1u64..4u64 {
+        s9_test_assert_section_biomes_eq(fast, ref_col, si)
+    }
+}
+
+test "stage9_remap_chunk_biomes_collision_and_fallback_match_reference" {
+    let pos = xb_math.ChunkPos.new(0, 0)
+    let fast = xb_world_core.ChunkColumn.empty(pos, -64, 2u64, 1u32)
+    let ref_col = xb_world_core.ChunkColumn.empty(pos, -64, 2u64, 1u32)
+
+    // Section 0 is clean; section 1 collides (raw 3 and 4 both map to 33).
+    let _ = fast.sections[0u64].set_biome(1u64, 0u64, 0u64, 2u32)
+    let _ = ref_col.sections[0u64].set_biome(1u64, 0u64, 0u64, 2u32)
+    let _ = fast.sections[1u64].set_biome(1u64, 0u64, 0u64, 2u32)
+    let _ = fast.sections[1u64].set_biome(2u64, 0u64, 0u64, 3u32)
+    let _ = fast.sections[1u64].set_biome(3u64, 0u64, 0u64, 4u32)
+    let _ = ref_col.sections[1u64].set_biome(1u64, 0u64, 0u64, 2u32)
+    let _ = ref_col.sections[1u64].set_biome(2u64, 0u64, 0u64, 3u32)
+    let _ = ref_col.sections[1u64].set_biome(3u64, 0u64, 0u64, 4u32)
+
+    let ids: Vec<u32> = []
+    ids.push(0u32)
+    ids.push(11u32)
+    ids.push(22u32)
+    ids.push(33u32)
+    ids.push(33u32)
+
+    assert(!s9_can_remap_biomes_direct(fast, ids.view_of()))
+    s9_remap_chunk_biomes(mut fast, ids.view_of())
+    use_registry_biomes(mut ref_col, ids.view_of())
+
+    // Section 0 must not be double-remapped before falling back on section 1.
+    assert(fast.sections[0u64].get_biome(0u64, 0u64, 0u64) == 11u32)
+    assert(fast.sections[0u64].get_biome(1u64, 0u64, 0u64) == 22u32)
+    assert(fast.sections[1u64].get_biome(2u64, 0u64, 0u64) == 33u32)
+    assert(fast.sections[1u64].get_biome(3u64, 0u64, 0u64) == 33u32)
+    s9_test_assert_section_biomes_eq(fast, ref_col, 0u64)
+    s9_test_assert_section_biomes_eq(fast, ref_col, 1u64)
+
+    assert(fast.sections[1u64].set_biome(0u64, 0u64, 0u64, 33u32) == ref_col.sections[1u64].set_biome(0u64, 0u64, 0u64, 33u32))
+    assert(fast.sections[1u64].set_biome(1u64, 0u64, 0u64, 3u32) == ref_col.sections[1u64].set_biome(1u64, 0u64, 0u64, 3u32))
+    assert(fast.sections[1u64].set_biome(2u64, 0u64, 0u64, 44u32) == ref_col.sections[1u64].set_biome(2u64, 0u64, 0u64, 44u32))
+    s9_test_assert_section_biomes_eq(fast, ref_col, 1u64)
+
+    // Out-of-range raw entries both map to 0 and must also trigger collision fallback.
+    let oob_fast = xb_world_core.ChunkColumn.empty(pos, -64, 1u64, 5u32)
+    let oob_ref = xb_world_core.ChunkColumn.empty(pos, -64, 1u64, 5u32)
+    let _ = oob_fast.sections[0u64].set_biome(1u64, 0u64, 0u64, 6u32)
+    let _ = oob_ref.sections[0u64].set_biome(1u64, 0u64, 0u64, 6u32)
+    let oob_ids: Vec<u32> = []
+    oob_ids.push(10u32)
+    oob_ids.push(20u32)
+    assert(!s9_can_remap_biomes_direct(oob_fast, oob_ids.view_of()))
+    s9_remap_chunk_biomes(mut oob_fast, oob_ids.view_of())
+    use_registry_biomes(mut oob_ref, oob_ids.view_of())
+    s9_test_assert_section_biomes_eq(oob_fast, oob_ref, 0u64)
+    assert(oob_fast.sections[0u64].get_biome(0u64, 0u64, 0u64) == 0u32)
+}
+
+test "stage9_remap_chunk_biomes_unchanged_empty_direct_and_non_quart" {
+    let pos = xb_math.ChunkPos.new(0, 0)
+    let same_col = xb_world_core.ChunkColumn.empty(pos, -64, 1u64, 1u32)
+    let _ = same_col.sections[0u64].set_biome(1u64, 0u64, 0u64, 2u32)
+
+    let same_ids: Vec<u32> = []
+    same_ids.push(0u32)
+    same_ids.push(1u32)
+    same_ids.push(2u32)
+    assert(s9_can_remap_biomes_direct(same_col, same_ids.view_of()))
+    s9_remap_chunk_biomes(mut same_col, same_ids.view_of())
+    let (same_ok, same_bits, same_len) = s9_test_biome_indirect_info(same_col, 0u64)
+    assert(same_ok && same_bits == 1u8 && same_len == 2u64)
+
+    let empty_ids: Vec<u32> = []
+    s9_remap_chunk_biomes(mut same_col, empty_ids.view_of())
+    assert(same_col.sections[0u64].get_biome(0u64, 0u64, 0u64) == 1u32)
+    assert(same_col.sections[0u64].get_biome(1u64, 0u64, 0u64) == 2u32)
+    let (emp_ok, emp_bits, emp_len) = s9_test_biome_indirect_info(same_col, 0u64)
+    assert(emp_ok && emp_bits == 1u8 && emp_len == 2u64)
+
+    // Direct palette falls back to use_registry_biomes.
+    let dir_fast = xb_world_core.ChunkColumn.empty(pos, -64, 1u64, 0u32)
+    let dir_ref = xb_world_core.ChunkColumn.empty(pos, -64, 1u64, 0u32)
+    let _ = dir_fast.sections[0u64].set_biome(1u64, 0u64, 0u64, 1u32)
+    let _ = dir_fast.sections[0u64].set_biome(2u64, 0u64, 0u64, 2u32)
+    let _ = dir_fast.sections[0u64].set_biome(3u64, 0u64, 0u64, 3u32)
+    let _ = dir_fast.sections[0u64].set_biome(0u64, 1u64, 0u64, 4u32)
+    let _ = dir_fast.sections[0u64].set_biome(1u64, 1u64, 0u64, 5u32)
+    let _ = dir_fast.sections[0u64].set_biome(2u64, 1u64, 0u64, 6u32)
+    let _ = dir_fast.sections[0u64].set_biome(3u64, 1u64, 0u64, 7u32)
+    let _ = dir_fast.sections[0u64].set_biome(0u64, 2u64, 0u64, 8u32)
+    let _ = dir_ref.sections[0u64].set_biome(1u64, 0u64, 0u64, 1u32)
+    let _ = dir_ref.sections[0u64].set_biome(2u64, 0u64, 0u64, 2u32)
+    let _ = dir_ref.sections[0u64].set_biome(3u64, 0u64, 0u64, 3u32)
+    let _ = dir_ref.sections[0u64].set_biome(0u64, 1u64, 0u64, 4u32)
+    let _ = dir_ref.sections[0u64].set_biome(1u64, 1u64, 0u64, 5u32)
+    let _ = dir_ref.sections[0u64].set_biome(2u64, 1u64, 0u64, 6u32)
+    let _ = dir_ref.sections[0u64].set_biome(3u64, 1u64, 0u64, 7u32)
+    let _ = dir_ref.sections[0u64].set_biome(0u64, 2u64, 0u64, 8u32)
+    let dir_ids: Vec<u32> = []
+    for i in 0u32..9u32 {
+        dir_ids.push(10u32 + i)
+    }
+    assert(!s9_can_remap_biomes_direct(dir_fast, dir_ids.view_of()))
+    s9_remap_chunk_biomes(mut dir_fast, dir_ids.view_of())
+    use_registry_biomes(mut dir_ref, dir_ids.view_of())
+    s9_test_assert_section_biomes_eq(dir_fast, dir_ref, 0u64)
+
+    // Non-quart Indirect palette falls back to use_registry_biomes.
+    let cells: Vec<u32> = Vec.with_capacity(4096u64)
+    for i in 0u64..4096u64 {
+        cells.push(if i == 0u64 { 2u32 } else { 1u32 })
+    }
+    let nq_fast = xb_world_core.ChunkColumn.empty(pos, -64, 1u64, 0u32)
+    let nq_ref = xb_world_core.ChunkColumn.empty(pos, -64, 1u64, 0u32)
+    nq_fast.sections[0u64].biomes = xb_world_core.BiomePalette.from_cells(cells.view_of())
+    nq_ref.sections[0u64].biomes = xb_world_core.BiomePalette.from_cells(cells.view_of())
+    assert(!nq_fast.sections[0u64].biomes.is_quart())
+    let nq_ids: Vec<u32> = []
+    nq_ids.push(0u32)
+    nq_ids.push(10u32)
+    nq_ids.push(20u32)
+    assert(!s9_can_remap_biomes_direct(nq_fast, nq_ids.view_of()))
+    s9_remap_chunk_biomes(mut nq_fast, nq_ids.view_of())
+    use_registry_biomes(mut nq_ref, nq_ids.view_of())
+    s9_test_assert_section_biomes_eq(nq_fast, nq_ref, 0u64)
+    assert(nq_fast.sections[0u64].biomes.get_cell(0u64) == nq_ref.sections[0u64].biomes.get_cell(0u64))
+    assert(nq_fast.sections[0u64].biomes.get_cell(1u64) == nq_ref.sections[0u64].biomes.get_cell(1u64))
+}
+
+// ---------------------------------------------------------------------------
+// Focused `s9_trim_generated_block_palettes` parity & boundary tests
+// ---------------------------------------------------------------------------
+
+test "stage9_trim_generated_block_palettes_parity_boundary_and_edits" {
+    let pos = xb_math.ChunkPos.new(0, 0)
+    // Sections:
+    // 0: SingleValue(0) (untouched)
+    // 1: uniform 4-bit Indirect [1, 2] all pid 0 (trimmed, NOT collapsed to SingleValue)
+    // 2: 4-bit Indirect, 15 states (0..=14), boundary set + lookup_find + promote via set
+    // 3: 4-bit Indirect, 16 states (0..=15), boundary set_x4 + lookup_find + promote via set_x4
+    // 4: 5-bit Indirect (17 states, untouched)
+    // 5: Direct (257 states, untouched)
+    let fast = xb_world_core.ChunkColumn.empty(pos, -64, 6u64, 1u32)
+    let ref_col = xb_world_core.ChunkColumn.empty(pos, -64, 6u64, 1u32)
+
+    // Section 1: promote SingleValue(1) -> Indirect(4), then revert to all 1s.
+    fast.sections[1u64] = xb_world_core.ChunkSection.uniform(1u32, 1u32)
+    ref_col.sections[1u64] = xb_world_core.ChunkSection.uniform(1u32, 1u32)
+    let _ = fast.sections[1u64].set_block(15u64, 15u64, 15u64, 2u32)
+    let _ = fast.sections[1u64].set_block(15u64, 15u64, 15u64, 1u32)
+    let _ = ref_col.sections[1u64].set_block(15u64, 15u64, 15u64, 2u32)
+    let _ = ref_col.sections[1u64].set_block(15u64, 15u64, 15u64, 1u32)
+
+    // Section 2: 15 distinct states (0 + 1..=14), placing state 14 at boundary (15, 15, 15).
+    for st in 1u32..=14u32 {
+        let su = st.to_u64()
+        let x = if st == 14u32 { 15u64 } else { su }
+        let y = if st == 14u32 { 15u64 } else { 0u64 }
+        let z = if st == 14u32 { 15u64 } else { 0u64 }
+        let _ = fast.sections[2u64].set_block(x, y, z, st)
+        let _ = ref_col.sections[2u64].set_block(x, y, z, st)
+    }
+
+    // Section 3: 16 distinct states (0 + 1..=15), filling word 255 nibbles 12..15.
+    for st in 1u32..=15u32 {
+        let su = st.to_u64()
+        let _ = fast.sections[3u64].set_block(su, 0u64, 0u64, st)
+        let _ = ref_col.sections[3u64].set_block(su, 0u64, 0u64, st)
+    }
+    fast.sections[3u64].set_x4(12u64, 15u64, 15u64, 11u32)
+    ref_col.sections[3u64].set_x4(12u64, 15u64, 15u64, 11u32)
+
+    // Section 4: 5-bit Indirect (0 + 1..=16 = 17 states).
+    for st in 1u32..=16u32 {
+        let su = st.to_u64()
+        let _ = fast.sections[4u64].set_block(su & 15u64, 0u64, su >> 4u64, st)
+        let _ = ref_col.sections[4u64].set_block(su & 15u64, 0u64, su >> 4u64, st)
+    }
+
+    // Section 5: Direct (0 + 1..=256 = 257 states).
+    for st in 1u32..=256u32 {
+        let su = st.to_u64()
+        let _ = fast.sections[5u64].set_block(su & 15u64, (su >> 8u64) & 15u64, (su >> 4u64) & 15u64, st)
+        let _ = ref_col.sections[5u64].set_block(su & 15u64, (su >> 8u64) & 15u64, (su >> 4u64) & 15u64, st)
+    }
+
+    // Pre-trim shapes: sections 1..=3 are 4-bit Indirect with 260 words.
+    let s4_pre_len: u64 = match fast.sections[4u64].blocks {
+        .Indirect { bits, data, .. } => {
+            assert(bits == 5u8)
+            data.len()
+        },
+        _ => {
+            assert(false)
+            0u64
+        },
+    }
+    let s5_pre_len: u64 = match fast.sections[5u64].blocks {
+        .Direct { data, .. } => data.len(),
+        _ => {
+            assert(false)
+            0u64
+        },
+    }
+    for si in 1u64..=3u64 {
+        match fast.sections[si].blocks {
+            .Indirect { bits, data, .. } => assert(bits == 4u8 && data.len() == 260u64),
+            _ => assert(false),
+        }
+    }
+
+    s9_trim_generated_block_palettes(mut fast)
+
+    // Post-trim shapes: only 4-bit Indirect trimmed to 256 words; uniform NOT collapsed.
+    assert(fast.sections[0u64].blocks.single_value() == .Some(0u32))
+    match fast.sections[1u64].blocks {
+        .Indirect { bits, palette, data } => {
+            assert(bits == 4u8 && palette.len() == 2u64 && data.len() == 256u64)
+        },
+        _ => assert(false),
+    }
+    match fast.sections[2u64].blocks {
+        .Indirect { bits, palette, data } => {
+            assert(bits == 4u8 && palette.len() == 15u64 && data.len() == 256u64)
+        },
+        _ => assert(false),
+    }
+    match fast.sections[3u64].blocks {
+        .Indirect { bits, palette, data } => {
+            assert(bits == 4u8 && palette.len() == 16u64 && data.len() == 256u64)
+        },
+        _ => assert(false),
+    }
+    match fast.sections[4u64].blocks {
+        .Indirect { bits, data, .. } => assert(bits == 5u8 && data.len() == s4_pre_len),
+        _ => assert(false),
+    }
+    match fast.sections[5u64].blocks {
+        .Direct { data, .. } => assert(data.len() == s5_pre_len),
+        _ => assert(false),
+    }
+
+    // Second pass leaves already-tight 4-bit Indirect sections at 256 words.
+    s9_trim_generated_block_palettes(mut fast)
+    for si in 1u64..=3u64 {
+        match fast.sections[si].blocks {
+            .Indirect { bits, data, .. } => assert(bits == 4u8 && data.len() == 256u64),
+            _ => assert(false),
+        }
+    }
+
+    // Pre-edit parity: fingerprint, full encoded bytes, and all 4,096 reads per section.
+    assert(xb_worldgen.fingerprint_chunk(fast) == xb_worldgen.fingerprint_chunk(ref_col))
+    let fbuf = std.bytes.Bytes.with_capacity(4096)
+    let rbuf = std.bytes.Bytes.with_capacity(4096)
+    xb_world_core.encode_level_chunk_with_light_body(fast, mut fbuf)
+    xb_world_core.encode_level_chunk_with_light_body(ref_col, mut rbuf)
+    assert(fbuf.len() == rbuf.len())
+    {
+        let fv = fbuf.view_of()
+        let rv = rbuf.view_of()
+        for i in 0u64..fv.len() {
+            assert(fv[i] == rv[i])
+        }
+    }
+    for si in 0u64..6u64 {
+        fbuf.clear()
+        rbuf.clear()
+        fast.sections[si].encode_wire(mut fbuf)
+        ref_col.sections[si].encode_wire(mut rbuf)
+        assert(fbuf.len() == rbuf.len())
+        assert(fast.sections[si].serialized_size() == ref_col.sections[si].serialized_size())
+        let fv = fbuf.view_of()
+        let rv = rbuf.view_of()
+        for i in 0u64..fv.len() {
+            assert(fv[i] == rv[i])
+        }
+        for y in 0u64..16u64 {
+            for z in 0u64..16u64 {
+                for x in 0u64..16u64 {
+                    assert(fast.sections[si].get_block(x, y, z) == ref_col.sections[si].get_block(x, y, z))
+                }
+            }
+        }
+    }
+
+    // Post-trim no-op edit keeps trimmed length; real edit rebuilds lookup tail.
+    assert(fast.sections[1u64].set_block(0u64, 0u64, 0u64, 1u32) == ref_col.sections[1u64].set_block(0u64, 0u64, 0u64, 1u32))
+    match fast.sections[1u64].blocks {
+        .Indirect { bits, data, .. } => assert(bits == 4u8 && data.len() == 256u64),
+        _ => assert(false),
+    }
+    assert(fast.sections[1u64].set_block(15u64, 15u64, 15u64, 2u32) == ref_col.sections[1u64].set_block(15u64, 15u64, 15u64, 2u32))
+    match fast.sections[1u64].blocks {
+        .Indirect { bits, data, .. } => assert(bits == 4u8 && data.len() == 260u64),
+        _ => assert(false),
+    }
+
+    // Post-trim edits via set on section 2: hit existing state via lookup_find, fill 16th slot, promote 4 -> 5 at boundary.
+    assert(fast.sections[2u64].set_block(15u64, 15u64, 15u64, 7u32) == ref_col.sections[2u64].set_block(15u64, 15u64, 15u64, 7u32))
+    match fast.sections[2u64].blocks {
+        .Indirect { bits, palette, data } => {
+            assert(bits == 4u8 && palette.len() == 15u64 && data.len() == 260u64)
+        },
+        _ => assert(false),
+    }
+    assert(fast.sections[2u64].set_block(14u64, 15u64, 15u64, 15u32) == ref_col.sections[2u64].set_block(14u64, 15u64, 15u64, 15u32))
+    assert(fast.sections[2u64].set_block(15u64, 15u64, 15u64, 16u32) == ref_col.sections[2u64].set_block(15u64, 15u64, 15u64, 16u32))
+    match fast.sections[2u64].blocks {
+        .Indirect { bits, palette, .. } => assert(bits == 5u8 && palette.len() == 17u64),
+        _ => assert(false),
+    }
+
+    // Post-trim edits via set_x4 on section 3: hit existing state via lookup_find at word 255, then promote 4 -> 5 via set_x4.
+    fast.sections[3u64].set_x4(12u64, 15u64, 15u64, 9u32)
+    ref_col.sections[3u64].set_x4(12u64, 15u64, 15u64, 9u32)
+    assert(fast.sections[3u64].non_empty_block_count == ref_col.sections[3u64].non_empty_block_count)
+    match fast.sections[3u64].blocks {
+        .Indirect { bits, palette, data } => {
+            assert(bits == 4u8 && palette.len() == 16u64 && data.len() == 260u64)
+        },
+        _ => assert(false),
+    }
+    fast.sections[3u64].set_x4(12u64, 15u64, 15u64, 16u32)
+    ref_col.sections[3u64].set_x4(12u64, 15u64, 15u64, 16u32)
+    assert(fast.sections[3u64].non_empty_block_count == ref_col.sections[3u64].non_empty_block_count)
+    match fast.sections[3u64].blocks {
+        .Indirect { bits, palette, .. } => assert(bits == 5u8 && palette.len() == 17u64),
+        _ => assert(false),
+    }
+
+    // Post-edit parity: fingerprint, full encoded bytes, section wire bytes, and reads.
+    assert(xb_worldgen.fingerprint_chunk(fast) == xb_worldgen.fingerprint_chunk(ref_col))
+    fbuf.clear()
+    rbuf.clear()
+    xb_world_core.encode_level_chunk_with_light_body(fast, mut fbuf)
+    xb_world_core.encode_level_chunk_with_light_body(ref_col, mut rbuf)
+    assert(fbuf.len() == rbuf.len())
+    {
+        let fv = fbuf.view_of()
+        let rv = rbuf.view_of()
+        for i in 0u64..fv.len() {
+            assert(fv[i] == rv[i])
+        }
+    }
+    for si in 1u64..=3u64 {
+        assert(fast.sections[si].non_empty_block_count == ref_col.sections[si].non_empty_block_count)
+        fbuf.clear()
+        rbuf.clear()
+        fast.sections[si].encode_wire(mut fbuf)
+        ref_col.sections[si].encode_wire(mut rbuf)
+        assert(fbuf.len() == rbuf.len())
+        let fv = fbuf.view_of()
+        let rv = rbuf.view_of()
+        for i in 0u64..fv.len() {
+            assert(fv[i] == rv[i])
+        }
+        for y in 0u64..16u64 {
+            for z in 0u64..16u64 {
+                for x in 0u64..16u64 {
+                    assert(fast.sections[si].get_block(x, y, z) == ref_col.sections[si].get_block(x, y, z))
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,781 @@
+/// Core NBT data model, error types, accounter, and comparison helpers for MC 26.4.
+namespace xb_nbt
+
+// Vanilla NBT tag IDs (`TagTypes.TYPES`).
+pub const TAG_END: u8 = 0u8
+pub const TAG_BYTE: u8 = 1u8
+pub const TAG_SHORT: u8 = 2u8
+pub const TAG_INT: u8 = 3u8
+pub const TAG_LONG: u8 = 4u8
+pub const TAG_FLOAT: u8 = 5u8
+pub const TAG_DOUBLE: u8 = 6u8
+pub const TAG_BYTE_ARRAY: u8 = 7u8
+pub const TAG_STRING: u8 = 8u8
+pub const TAG_LIST: u8 = 9u8
+pub const TAG_COMPOUND: u8 = 10u8
+pub const TAG_INT_ARRAY: u8 = 11u8
+pub const TAG_LONG_ARRAY: u8 = 12u8
+
+/// Vanilla `NbtAccounter.MAX_STACK_DEPTH`.
+pub const MAX_DEPTH: u32 = 512u32
+/// Vanilla `NbtAccounter.DEFAULT_NBT_QUOTA` (2 MiB, used on the network).
+pub const DEFAULT_QUOTA: u64 = 2097152u64
+/// Vanilla `NbtAccounter.UNCOMPRESSED_NBT_QUOTA` (100 MiB, used for compressed files).
+pub const UNCOMPRESSED_QUOTA: u64 = 104857600u64
+/// Maximum byte length of a Java `DataOutput.writeUTF` payload (`u16` max).
+pub const MAX_UTF_BYTES: u64 = 65535u64
+
+/// Typed error returned by binary NBT, MUTF-8, compression, and SNBT operations.
+@derive(Eq, Show)
+pub enum NbtError {
+    UnexpectedEof,
+    InvalidTagId(u8),
+    InvalidMutf8(u64),
+    StringTooLong(u64),
+    RootNotCompound,
+    ListMissingType,
+    NegativeListLength(i32),
+    NegativeArrayLength(i32),
+    QuotaExceeded { attempted: u64, used: u64, max: u64 },
+    DepthExceeded(u32),
+    InflateError(str),
+    SnbtError { pos: u64, message: str },
+}
+
+/// Port of vanilla `net.minecraft.nbt.NbtAccounter`: tracks estimated heap usage
+/// against a quota and enforces a recursion depth cap (default 512).
+@derive(Copy, Eq, Show)
+pub struct Accounter {
+    pub quota: u64,
+    pub usage: u64,
+    pub max_depth: u32,
+    pub depth: u32,
+}
+
+pub fn Accounter.new(quota: u64) -> Accounter {
+    Accounter.with_depth(quota, MAX_DEPTH)
+}
+
+pub fn Accounter.with_depth(quota: u64, max_depth: u32) -> Accounter {
+    Accounter { quota: quota, usage: 0u64, max_depth: max_depth, depth: 0u32 }
+}
+
+pub fn Accounter.default_quota() -> Accounter {
+    Accounter.new(DEFAULT_QUOTA)
+}
+
+pub fn Accounter.uncompressed_quota() -> Accounter {
+    Accounter.new(UNCOMPRESSED_QUOTA)
+}
+
+pub fn Accounter.unlimited() -> Accounter {
+    Accounter.new(std.u64.MAX)
+}
+
+pub fn Accounter.account(mut a: Accounter, size: u64) fails { NbtError } {
+    let next = a.usage.saturating_add(size)
+    if next > a.quota {
+        fail .QuotaExceeded { attempted: size, used: a.usage, max: a.quota }
+    }
+    a.usage = next
+}
+
+pub fn Accounter.account_each(mut a: Accounter, bytes_per_entry: u64, count: u64) fails { NbtError } {
+    a.account(bytes_per_entry.saturating_mul(count))?
+}
+
+pub fn Accounter.push_depth(mut a: Accounter) fails { NbtError } {
+    if a.depth >= a.max_depth {
+        fail .DepthExceeded(a.max_depth)
+    }
+    a.depth += 1u32
+}
+
+pub fn Accounter.pop_depth(mut a: Accounter) {
+    if a.depth > 0u32 {
+        a.depth -= 1u32
+    }
+}
+
+/// A `TAG_List` payload. Elements may be heterogeneous (MC 1.21.5+ / 26.4 wraps
+/// mixed non-compound elements in `{"": <value>}` on the wire).
+pub struct NbtList {
+    pub items: Vec<NbtTag>,
+}
+
+/// A `TAG_Compound` payload preserving insertion order via `std.Map`.
+///
+/// Uses `std.Map` (unseeded deterministic hash) because `xb_nbt` is a pure
+/// `caps: []` codec; untrusted network inputs are bounded by `Accounter`.
+pub struct NbtCompound {
+    pub entries: Map<str, NbtTag>,
+}
+
+/// A named root compound (Anvil / disk format).
+pub struct NamedNbt {
+    pub name: str,
+    pub root: NbtCompound,
+}
+
+/// All 13 Minecraft NBT tag payloads (`TagTypes` ids 0..=12).
+pub enum NbtTag {
+    End,
+    Byte(i8),
+    Short(i16),
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    ByteArray(Vec<i8>),
+    String(str),
+    List(NbtList),
+    Compound(NbtCompound),
+    IntArray(Vec<i32>),
+    LongArray(Vec<i64>),
+}
+
+pub fn NbtList.new() -> NbtList {
+    NbtList { items: Vec.new<NbtTag>() }
+}
+
+pub fn NbtList.with_capacity(cap: u64) -> NbtList {
+    NbtList { items: Vec.with_capacity<NbtTag>(cap) }
+}
+
+pub fn NbtList.from_vec(move items: Vec<NbtTag>) -> NbtList {
+    NbtList { items: move items }
+}
+
+pub fn NbtList.push(mut l: NbtList, move tag: NbtTag) {
+    l.items.push(move tag)
+}
+
+pub fn NbtList.len(l: NbtList) -> u64 {
+    l.items.len()
+}
+
+pub fn NbtList.is_empty(l: NbtList) -> bool {
+    l.items.is_empty()
+}
+
+pub fn NbtList.get_view(l: NbtList, index: u64) -> Option<view NbtTag> {
+    l.items.get_view(index)
+}
+
+pub fn NbtList.get_cloned(l: NbtList, index: u64) -> Option<NbtTag> {
+    match l.items.get_view(index) {
+        .Some(v) => .Some(clone_tag(v)),
+        .None => .None,
+    }
+}
+
+pub fn NbtList.get_compound(l: NbtList, index: u64) -> Option<NbtCompound> {
+    match l.items.get_view(index) {
+        .Some(NbtTag.Compound(c)) => .Some(clone_compound(c)),
+        _ => .None,
+    }
+}
+
+pub fn NbtList.get_str(l: NbtList, index: u64) -> Option<str> {
+    match l.items.get_view(index) {
+        .Some(NbtTag.String(s)) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn NbtCompound.new() -> NbtCompound {
+    NbtCompound { entries: Map.new<str, NbtTag>() }
+}
+
+pub fn NbtCompound.with_capacity(cap: u64) -> NbtCompound {
+    NbtCompound { entries: Map.with_capacity<str, NbtTag>(cap) }
+}
+
+pub fn NbtCompound.len(c: NbtCompound) -> u64 {
+    c.entries.len()
+}
+
+pub fn NbtCompound.is_empty(c: NbtCompound) -> bool {
+    c.entries.is_empty()
+}
+
+pub fn NbtCompound.contains(c: NbtCompound, key: str) -> bool {
+    c.entries.contains_str(key)
+}
+
+pub fn NbtCompound.insert(mut c: NbtCompound, move key: str, move value: NbtTag) {
+    c.entries.insert(move key, move value)
+}
+
+pub fn NbtCompound.replace(mut c: NbtCompound, move key: str, move value: NbtTag) -> Option<NbtTag> {
+    c.entries.replace(move key, move value)
+}
+
+/// Removes `key` while preserving the insertion order of remaining entries.
+pub fn NbtCompound.remove(mut c: NbtCompound, key: str) -> Option<NbtTag> {
+    c.entries.shift_remove(key)
+}
+
+/// O(1) removal that does not preserve entry order.
+pub fn NbtCompound.swap_remove(mut c: NbtCompound, key: str) -> Option<NbtTag> {
+    c.entries.remove(key)
+}
+
+pub fn NbtCompound.get_view(c: NbtCompound, key: str) -> Option<view NbtTag> {
+    c.entries.get_view_str(key)
+}
+
+pub fn NbtCompound.get_cloned(c: NbtCompound, key: str) -> Option<NbtTag> {
+    match c.entries.get_view_str(key) {
+        .Some(v) => .Some(clone_tag(v)),
+        .None => .None,
+    }
+}
+
+pub fn NbtCompound.keys_view(c: NbtCompound) -> [str] {
+    c.entries.keys_view()
+}
+
+pub fn NbtCompound.values_view(c: NbtCompound) -> [NbtTag] {
+    c.entries.values_view()
+}
+
+// ---- typed getters ----
+
+pub fn NbtCompound.get_byte(c: NbtCompound, key: str) -> Option<i8> {
+    match c.get_view(key) {
+        .Some(NbtTag.Byte(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn NbtCompound.get_short(c: NbtCompound, key: str) -> Option<i16> {
+    match c.get_view(key) {
+        .Some(NbtTag.Short(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn NbtCompound.get_int(c: NbtCompound, key: str) -> Option<i32> {
+    match c.get_view(key) {
+        .Some(NbtTag.Int(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn NbtCompound.get_long(c: NbtCompound, key: str) -> Option<i64> {
+    match c.get_view(key) {
+        .Some(NbtTag.Long(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn NbtCompound.get_float(c: NbtCompound, key: str) -> Option<f32> {
+    match c.get_view(key) {
+        .Some(NbtTag.Float(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn NbtCompound.get_double(c: NbtCompound, key: str) -> Option<f64> {
+    match c.get_view(key) {
+        .Some(NbtTag.Double(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn NbtCompound.get_bool(c: NbtCompound, key: str) -> Option<bool> {
+    match c.get_byte(key) {
+        .Some(v) => .Some(v != 0i8),
+        .None => .None,
+    }
+}
+
+pub fn NbtCompound.get_str(c: NbtCompound, key: str) -> Option<str> {
+    match c.get_view(key) {
+        .Some(NbtTag.String(s)) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn NbtCompound.get_byte_array(c: NbtCompound, key: str) -> Option<Vec<i8>> {
+    match c.get_view(key) {
+        .Some(NbtTag.ByteArray(v)) => {
+            let out = Vec.with_capacity<i8>(v.len())
+            for i in 0..v.len() { out.push(v[i]) }
+            .Some(move out)
+        },
+        _ => .None,
+    }
+}
+
+pub fn NbtCompound.get_int_array(c: NbtCompound, key: str) -> Option<Vec<i32>> {
+    match c.get_view(key) {
+        .Some(NbtTag.IntArray(v)) => {
+            let out = Vec.with_capacity<i32>(v.len())
+            for i in 0..v.len() { out.push(v[i]) }
+            .Some(move out)
+        },
+        _ => .None,
+    }
+}
+
+pub fn NbtCompound.get_long_array(c: NbtCompound, key: str) -> Option<Vec<i64>> {
+    match c.get_view(key) {
+        .Some(NbtTag.LongArray(v)) => {
+            let out = Vec.with_capacity<i64>(v.len())
+            for i in 0..v.len() { out.push(v[i]) }
+            .Some(move out)
+        },
+        _ => .None,
+    }
+}
+
+pub fn NbtCompound.get_list(c: NbtCompound, key: str) -> Option<NbtList> {
+    match c.get_view(key) {
+        .Some(NbtTag.List(l)) => .Some(clone_list(l)),
+        _ => .None,
+    }
+}
+
+pub fn NbtCompound.get_compound(c: NbtCompound, key: str) -> Option<NbtCompound> {
+    match c.get_view(key) {
+        .Some(NbtTag.Compound(inner)) => .Some(clone_compound(inner)),
+        _ => .None,
+    }
+}
+
+// ---- typed putters ----
+
+pub fn NbtCompound.put_byte(mut c: NbtCompound, move key: str, value: i8) {
+    c.insert(move key, NbtTag.Byte(value))
+}
+
+pub fn NbtCompound.put_short(mut c: NbtCompound, move key: str, value: i16) {
+    c.insert(move key, NbtTag.Short(value))
+}
+
+pub fn NbtCompound.put_int(mut c: NbtCompound, move key: str, value: i32) {
+    c.insert(move key, NbtTag.Int(value))
+}
+
+pub fn NbtCompound.put_long(mut c: NbtCompound, move key: str, value: i64) {
+    c.insert(move key, NbtTag.Long(value))
+}
+
+pub fn NbtCompound.put_float(mut c: NbtCompound, move key: str, value: f32) {
+    c.insert(move key, NbtTag.Float(value))
+}
+
+pub fn NbtCompound.put_double(mut c: NbtCompound, move key: str, value: f64) {
+    c.insert(move key, NbtTag.Double(value))
+}
+
+pub fn NbtCompound.put_bool(mut c: NbtCompound, move key: str, value: bool) {
+    let b: i8 = if value { 1i8 } else { 0i8 }
+    c.insert(move key, NbtTag.Byte(b))
+}
+
+pub fn NbtCompound.put_str(mut c: NbtCompound, move key: str, move value: str) {
+    c.insert(move key, NbtTag.String(move value))
+}
+
+pub fn NbtCompound.put_byte_array(mut c: NbtCompound, move key: str, move value: Vec<i8>) {
+    c.insert(move key, NbtTag.ByteArray(move value))
+}
+
+pub fn NbtCompound.put_int_array(mut c: NbtCompound, move key: str, move value: Vec<i32>) {
+    c.insert(move key, NbtTag.IntArray(move value))
+}
+
+pub fn NbtCompound.put_long_array(mut c: NbtCompound, move key: str, move value: Vec<i64>) {
+    c.insert(move key, NbtTag.LongArray(move value))
+}
+
+pub fn NbtCompound.put_list(mut c: NbtCompound, move key: str, move value: NbtList) {
+    c.insert(move key, NbtTag.List(move value))
+}
+
+pub fn NbtCompound.put_compound(mut c: NbtCompound, move key: str, move value: NbtCompound) {
+    c.insert(move key, NbtTag.Compound(move value))
+}
+
+pub fn NbtTag.id(t: NbtTag) -> u8 {
+    match t {
+        .End => TAG_END,
+        .Byte(_) => TAG_BYTE,
+        .Short(_) => TAG_SHORT,
+        .Int(_) => TAG_INT,
+        .Long(_) => TAG_LONG,
+        .Float(_) => TAG_FLOAT,
+        .Double(_) => TAG_DOUBLE,
+        .ByteArray(_) => TAG_BYTE_ARRAY,
+        .String(_) => TAG_STRING,
+        .List(_) => TAG_LIST,
+        .Compound(_) => TAG_COMPOUND,
+        .IntArray(_) => TAG_INT_ARRAY,
+        .LongArray(_) => TAG_LONG_ARRAY,
+    }
+}
+
+pub fn NbtTag.type_name(t: NbtTag) -> str {
+    match t {
+        .End => "TAG_End",
+        .Byte(_) => "TAG_Byte",
+        .Short(_) => "TAG_Short",
+        .Int(_) => "TAG_Int",
+        .Long(_) => "TAG_Long",
+        .Float(_) => "TAG_Float",
+        .Double(_) => "TAG_Double",
+        .ByteArray(_) => "TAG_Byte_Array",
+        .String(_) => "TAG_String",
+        .List(_) => "TAG_List",
+        .Compound(_) => "TAG_Compound",
+        .IntArray(_) => "TAG_Int_Array",
+        .LongArray(_) => "TAG_Long_Array",
+    }
+}
+
+pub fn NbtTag.as_f64(t: NbtTag) -> Option<f64> {
+    match t {
+        .Byte(v) => .Some(v.to_f64()),
+        .Short(v) => .Some(v.to_f64()),
+        .Int(v) => .Some(v.to_f64()),
+        .Long(v) => .Some(v.to_f64()),
+        .Float(v) => .Some(v.to_f64()),
+        .Double(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn NbtTag.is_numeric(t: NbtTag) -> bool {
+    match t {
+        .Byte(_) => true,
+        .Short(_) => true,
+        .Int(_) => true,
+        .Long(_) => true,
+        .Float(_) => true,
+        .Double(_) => true,
+        _ => false,
+    }
+}
+
+pub fn NbtTag.as_str_view(t: NbtTag) -> Option<view str> {
+    match t {
+        .String(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+pub fn NbtTag.as_compound_view(t: NbtTag) -> Option<view NbtCompound> {
+    match t {
+        .Compound(c) => .Some(c),
+        _ => .None,
+    }
+}
+
+pub fn NbtTag.as_list_view(t: NbtTag) -> Option<view NbtList> {
+    match t {
+        .List(l) => .Some(l),
+        _ => .None,
+    }
+}
+
+/// Deep clone of an `NbtList`.
+pub fn clone_list(l: NbtList) -> NbtList {
+    let out = Vec.with_capacity<NbtTag>(l.items.len())
+    for i in 0..l.items.len() {
+        out.push(clone_tag(l.items[i]))
+    }
+    NbtList { items: move out }
+}
+
+/// Deep clone of an `NbtCompound` preserving entry order.
+pub fn clone_compound(c: NbtCompound) -> NbtCompound {
+    let keys = c.entries.keys_view()
+    let vals = c.entries.values_view()
+    let out = Map.with_capacity<str, NbtTag>(keys.len())
+    for i in 0..keys.len() {
+        out.insert(keys[i].clone(), clone_tag(vals[i]))
+    }
+    NbtCompound { entries: move out }
+}
+
+/// Deep clone of an `NbtTag`.
+pub fn clone_tag(t: NbtTag) -> NbtTag {
+    match t {
+        .End => .End,
+        .Byte(v) => .Byte(v),
+        .Short(v) => .Short(v),
+        .Int(v) => .Int(v),
+        .Long(v) => .Long(v),
+        .Float(v) => .Float(v),
+        .Double(v) => .Double(v),
+        .ByteArray(v) => {
+            let out = Vec.with_capacity<i8>(v.len())
+            for i in 0..v.len() { out.push(v[i]) }
+            .ByteArray(move out)
+        },
+        .String(s) => .String(s.clone()),
+        .List(l) => .List(clone_list(l)),
+        .Compound(c) => .Compound(clone_compound(c)),
+        .IntArray(v) => {
+            let out = Vec.with_capacity<i32>(v.len())
+            for i in 0..v.len() { out.push(v[i]) }
+            .IntArray(move out)
+        },
+        .LongArray(v) => {
+            let out = Vec.with_capacity<i64>(v.len())
+            for i in 0..v.len() { out.push(v[i]) }
+            .LongArray(move out)
+        },
+    }
+}
+
+/// Java `String.compareTo` order: lexicographic over UTF-16 code units.
+pub fn utf16_cmp(a: str, b: str) -> Ordering {
+    let alen = a.len()
+    let blen = b.len()
+    loop (ai: u64 = 0u64, bi: u64 = 0u64, a_low: u32 = 0u32, b_low: u32 = 0u32) {
+        let have_a = a_low != 0u32 || ai < alen
+        let have_b = b_low != 0u32 || bi < blen
+        if (!have_a && !have_b) {
+            break .Equal
+        }
+        if (!have_a) {
+            break .Less
+        }
+        if (!have_b) {
+            break .Greater
+        }
+        let au: u32 = if a_low != 0u32 { a_low } else {
+            let d = std.text.decode_char(a, ai)
+            if d.c > 65535u32 {
+                55296u32 + ((d.c - 65536u32) >> 10u32)
+            } else {
+                d.c
+            }
+        }
+        let bu: u32 = if b_low != 0u32 { b_low } else {
+            let d = std.text.decode_char(b, bi)
+            if d.c > 65535u32 {
+                55296u32 + ((d.c - 65536u32) >> 10u32)
+            } else {
+                d.c
+            }
+        }
+        if au < bu {
+            break .Less
+        }
+        if au > bu {
+            break .Greater
+        }
+        let next_ai = if a_low != 0u32 { ai } else {
+            let d = std.text.decode_char(a, ai)
+            ai + d.len
+        }
+        let next_alow = if a_low != 0u32 { 0u32 } else {
+            let d = std.text.decode_char(a, ai)
+            if d.c > 65535u32 {
+                56320u32 + ((d.c - 65536u32) & 1023u32)
+            } else {
+                0u32
+            }
+        }
+        let next_bi = if b_low != 0u32 { bi } else {
+            let d = std.text.decode_char(b, bi)
+            bi + d.len
+        }
+        let next_blow = if b_low != 0u32 { 0u32 } else {
+            let d = std.text.decode_char(b, bi)
+            if d.c > 65535u32 {
+                56320u32 + ((d.c - 65536u32) & 1023u32)
+            } else {
+                0u32
+            }
+        }
+        continue(next_ai, next_bi, next_alow, next_blow)
+    }
+}
+
+/// Returns compound keys sorted in Java UTF-16 code-unit order (matching `StringTagVisitor`).
+pub fn sorted_keys(c: NbtCompound) -> Vec<str> {
+    let kv = c.entries.keys_view()
+    let out = Vec.with_capacity<str>(kv.len())
+    for i in 0..kv.len() {
+        out.push(kv[i].clone())
+    }
+    out.sort_by { a, b => utf16_cmp(a, b) }
+    out
+}
+
+/// Equality check for two `NbtTag`s.
+/// When `exact_bits` is true, floats/doubles compare IEEE-754 bit patterns (so
+/// `NaN == NaN` and `-0.0 != 0.0`) and compound key order must match; when false,
+/// standard numeric equality applies and compound keys match regardless of order.
+pub fn eq_tag_mode(a: NbtTag, b: NbtTag, exact_bits: bool) -> bool {
+    match (a, b) {
+        (.End, .End) => true,
+        (.Byte(x), .Byte(y)) => x == y,
+        (.Short(x), .Short(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Long(x), .Long(y)) => x == y,
+        (.Float(x), .Float(y)) => {
+            if exact_bits {
+                std.f32.to_bits(x) == std.f32.to_bits(y)
+            } else {
+                x == y
+            }
+        },
+        (.Double(x), .Double(y)) => {
+            if exact_bits {
+                std.f64.to_bits(x) == std.f64.to_bits(y)
+            } else {
+                x == y
+            }
+        },
+        (.ByteArray(xs), .ByteArray(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if xs[i] != ys[i] { return false }
+            }
+            true
+        },
+        (.String(xs), .String(ys)) => xs == ys,
+        (.List(xs), .List(ys)) => {
+            if xs.items.len() != ys.items.len() { return false }
+            for i in 0..xs.items.len() {
+                if (!eq_tag_mode(xs.items[i], ys.items[i], exact_bits)) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Compound(xs), .Compound(ys)) => {
+            if exact_bits {
+                eq_compound_ordered(xs, ys, true)
+            } else {
+                compounds_equal_unordered(xs, ys)
+            }
+        },
+        (.IntArray(xs), .IntArray(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if xs[i] != ys[i] { return false }
+            }
+            true
+        },
+        (.LongArray(xs), .LongArray(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if xs[i] != ys[i] { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+pub fn eq_tag(a: NbtTag, b: NbtTag) -> bool {
+    eq_tag_mode(a, b, false)
+}
+
+pub fn eq_tag_exact(a: NbtTag, b: NbtTag) -> bool {
+    eq_tag_mode(a, b, true)
+}
+
+pub fn eq_compound_ordered(a: NbtCompound, b: NbtCompound, exact_bits: bool) -> bool {
+    let ak = a.entries.keys_view()
+    let bk = b.entries.keys_view()
+    if ak.len() != bk.len() { return false }
+    let av = a.entries.values_view()
+    let bv = b.entries.values_view()
+    for i in 0..ak.len() {
+        if ak[i] != bk[i] { return false }
+        if (!eq_tag_mode(av[i], bv[i], exact_bits)) { return false }
+    }
+    true
+}
+
+/// Canonical order-independent compound equality (for parity comparison across implementations).
+pub fn compounds_equal_unordered(a: NbtCompound, b: NbtCompound) -> bool {
+    let ak = a.entries.keys_view()
+    if ak.len() != b.entries.len() { return false }
+    let av = a.entries.values_view()
+    for i in 0..ak.len() {
+        match b.entries.get_view_str(ak[i]) {
+            .Some(bv) => {
+                if (!eq_tag_mode(av[i], bv, false)) { return false }
+            },
+            .None => { return false },
+        }
+    }
+    true
+}
+
+pub fn compounds_equal_exact(a: NbtCompound, b: NbtCompound) -> bool {
+    eq_compound_ordered(a, b, true)
+}
+
+impl std.Eq for NbtList {
+    fn eq(a: NbtList, b: NbtList) -> bool {
+        if a.items.len() != b.items.len() { return false }
+        for i in 0..a.items.len() {
+            if (!eq_tag(a.items[i], b.items[i])) { return false }
+        }
+        true
+    }
+}
+
+impl std.Eq for NbtCompound {
+    fn eq(a: NbtCompound, b: NbtCompound) -> bool {
+        compounds_equal_unordered(a, b)
+    }
+}
+
+impl std.Eq for NbtTag {
+    fn eq(a: NbtTag, b: NbtTag) -> bool {
+        eq_tag(a, b)
+    }
+}
+
+/// Port of vanilla `NbtUtils.compareNbt(expected, actual, partialListMatches = true)`:
+/// compounds match on a subset of keys; lists match when every expected element
+/// matches some actual element.
+pub fn compare_nbt(expected: NbtTag, actual: Option<view NbtTag>) -> bool {
+    let .Some(act) = actual else { return false }
+    if expected.id() != act.id() {
+        return false
+    }
+    match (expected, act) {
+        (.Compound(e), .Compound(a)) => {
+            if a.len() < e.len() { return false }
+            let ek = e.entries.keys_view()
+            let ev = e.entries.values_view()
+            for i in 0..ek.len() {
+                if (!compare_nbt(ev[i], a.entries.get_view_str(ek[i]))) {
+                    return false
+                }
+            }
+            true
+        },
+        (.List(e), .List(a)) => {
+            if e.items.is_empty() {
+                return a.items.is_empty()
+            }
+            if a.items.len() < e.items.len() { return false }
+            for i in 0..e.items.len() {
+                let matched = for j in 0..a.items.len() {
+                    if compare_nbt(e.items[i], .Some(a.items[j])) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if (!matched) { return false }
+            }
+            true
+        },
+        _ => eq_tag(expected, act),
+    }
+}

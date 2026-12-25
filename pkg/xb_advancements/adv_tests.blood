@@ -1,0 +1,409 @@
+/// Predicate and trigger-condition matcher tests for `xb_advancements`.
+namespace xb_advancements
+
+priv fn must_json(text: str) -> std.json.Value {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => must_json("{}")
+    }
+}
+
+priv fn make_tags() -> xb_data.TagRegistry {
+    let by_registry: Map<str, Map<str, xb_data.TagEntry>> = Map.new()
+    let item_tags: Map<str, xb_data.TagEntry> = Map.new()
+    let item_ids: Vec<u32> = []
+    item_ids.push(5u32)
+    item_ids.push(6u32)
+    let item_sorted: Vec<u32> = []
+    item_sorted.push(5u32)
+    item_sorted.push(6u32)
+    item_tags.insert(
+        "minecraft:logs",
+        xb_data.TagEntry {
+            name: "minecraft:logs",
+            ids: move item_ids,
+            sorted_ids: move item_sorted,
+        },
+    )
+    by_registry.insert("minecraft:item", move item_tags)
+    let damage_tags: Map<str, xb_data.TagEntry> = Map.new()
+    let dmg_ids: Vec<u32> = []
+    dmg_ids.push(7u32)
+    let dmg_sorted: Vec<u32> = []
+    dmg_sorted.push(7u32)
+    damage_tags.insert(
+        "minecraft:is_projectile",
+        xb_data.TagEntry {
+            name: "minecraft:is_projectile",
+            ids: move dmg_ids,
+            sorted_ids: move dmg_sorted,
+        },
+    )
+    by_registry.insert("minecraft:damage_type", move damage_tags)
+    xb_data.TagRegistry { by_registry, total_tags: 2u64, total_members: 3u64 }
+}
+
+priv fn make_items() -> xb_data.ItemRegistry {
+    let items: Vec<xb_data.ItemRecord> = []
+    let by_name: Map<str, u32> = Map.new()
+    // The registry is indexed by id.
+    for id in 0u32..5u32 {
+        items.push(xb_data.ItemRecord {
+            id,
+            name: "minecraft:unused_$id",
+            max_stack_size: 64u8,
+            block_id: .None,
+            components: "",
+        })
+    }
+    items.push(xb_data.ItemRecord {
+        id: 5u32,
+        name: "minecraft:iron_ingot",
+        max_stack_size: 64u8,
+        block_id: .None,
+        components: "",
+    })
+    by_name.insert("minecraft:iron_ingot", 5u32)
+    items.push(xb_data.ItemRecord {
+        id: 6u32,
+        name: "minecraft:oak_log",
+        max_stack_size: 64u8,
+        block_id: .None,
+        components: "",
+    })
+    by_name.insert("minecraft:oak_log", 6u32)
+    xb_data.ItemRegistry { items, by_name }
+}
+
+test "bounds and holder set tag matching" {
+    let any = IntBounds.any()
+    assert any.matches(0)
+    let exact = IntBounds { min: .Some(2), max: .Some(4) }
+    assert exact.matches(2)
+    assert exact.matches(4)
+    assert !exact.matches(5)
+
+    let fb = FloatBounds { min: .Some(2.0), max: .Some(4.0) }
+    assert fb.matches(3.0)
+    assert fb.matches_sqr(4.0)
+    assert fb.matches_sqr(16.0)
+    assert !fb.matches_sqr(17.0)
+
+    let src: Option<xb_data.TagRegistry> = .Some(make_tags())
+    let tags: Option<view xb_data.TagRegistry> = match src {
+        .Some(t) => .Some(t),
+        .None => .None,
+    }
+    let hs = HolderSet { entries: ["#minecraft:logs"] }
+    assert hs.matches("minecraft:oak_log", .Some(5u32), "minecraft:item", tags)
+    assert !hs.matches("minecraft:stone", .Some(1u32), "minecraft:item", tags)
+    let direct = HolderSet { entries: ["minecraft:iron_ingot"] }
+    assert direct.matches("minecraft:iron_ingot", .Some(5u32), "minecraft:item", tags)
+    assert !direct.matches("minecraft:oak_log", .Some(6u32), "minecraft:item", tags)
+}
+
+test "item predicate items count components and enchantments" {
+    let json_src: Option<std.json.Value> = .Some(must_json(
+        "{\"items\":\"minecraft:iron_ingot\",\"count\":{\"min\":2},\"components\":{\"minecraft:damage\":0}}",
+    ))
+    let json_view: Option<view std.json.Value> = match json_src {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    let .Some(jv) = json_view else {
+        assert false
+        return
+    }
+    let pred = parse_item_predicate(jv)
+
+    let items_src: Option<xb_data.ItemRegistry> = .Some(make_items())
+    let items: Option<view xb_data.ItemRegistry> = match items_src {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let st = xb_menu.ItemStack.new(5u32, 3u8, 64u8)
+    assert item_predicate_matches(pred, st, "minecraft:iron_ingot", items, .None)
+    let one = xb_menu.ItemStack.new(5u32, 1u8, 64u8)
+    assert !item_predicate_matches(pred, one, "minecraft:iron_ingot", items, .None)
+    let damaged = xb_menu.clone_stack(st)
+    damaged.damage = 2u16
+    assert !item_predicate_matches(pred, damaged, "minecraft:iron_ingot", items, .None)
+    let wrong = xb_menu.ItemStack.new(6u32, 3u8, 64u8)
+    assert !item_predicate_matches(pred, wrong, "minecraft:oak_log", items, .None)
+
+    let silk_src: Option<std.json.Value> = .Some(must_json(
+        "{\"predicates\":{\"minecraft:enchantments\":[{\"enchantments\":\"minecraft:silk_touch\",\"levels\":{\"min\":1}}]}}",
+    ))
+    let silk_view: Option<view std.json.Value> = match silk_src {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    let .Some(sjv) = silk_view else {
+        assert false
+        return
+    }
+    let silk = parse_item_predicate(sjv)
+    let plain = xb_menu.ItemStack.new(5u32, 1u8, 64u8)
+    assert !item_predicate_matches(silk, plain, "minecraft:iron_ingot", items, .None)
+    xb_menu.set_enchant(mut plain, .SilkTouch, 1u8)
+    assert item_predicate_matches(silk, plain, "minecraft:iron_ingot", items, .None)
+}
+
+test "block and location predicates including bounds and fluid light" {
+    let json_src: Option<std.json.Value> = .Some(must_json(
+        "{\"position\":{\"y\":{\"min\":319.0}},\"biomes\":\"minecraft:meadow\",\"block\":{\"blocks\":\"minecraft:jukebox\",\"state\":{\"axis\":\"x\"}},\"light\":{\"min\":3},\"fluid\":\"minecraft:water\",\"can_see_sky\":true}",
+    ))
+    let json_view: Option<view std.json.Value> = match json_src {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    let .Some(jv) = json_view else {
+        assert false
+        return
+    }
+    let pred = parse_location_predicate(jv)
+
+    let loc = LocationData.empty()
+    loc.has_pos = true
+    loc.x = 1.0
+    loc.y = 320.0
+    loc.z = 2.0
+    loc.dimension = "minecraft:overworld"
+    loc.biome = "minecraft:meadow"
+    loc.biome_id = 3u32
+    loc.block_name = "minecraft:jukebox"
+    loc.block_id = 9u32
+    loc.block_props.push(("axis", "x"))
+    loc.light = 5
+    loc.fluid_name = "minecraft:water"
+    loc.fluid_id = 2u32
+    loc.can_see_sky = true
+    assert location_predicate_matches(pred, loc, .None)
+
+    let low = LocationData.empty()
+    low.has_pos = true
+    low.x = 1.0
+    low.y = 100.0
+    low.z = 2.0
+    low.biome = "minecraft:meadow"
+    low.block_name = "minecraft:jukebox"
+    low.block_props.push(("axis", "x"))
+    low.fluid_name = "minecraft:water"
+    low.can_see_sky = true
+    assert !location_predicate_matches(pred, low, .None)
+
+    loc.block_props.clear()
+    loc.block_props.push(("axis", "y"))
+    assert !location_predicate_matches(pred, loc, .None)
+}
+
+test "distance and damage predicates" {
+    let dist_src: Option<std.json.Value> = .Some(must_json("{\"absolute\":{\"max\":30.0},\"horizontal\":{\"min\":3.0}}"))
+    let dist_view: Option<view std.json.Value> = match dist_src {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    let .Some(djv) = dist_view else {
+        assert false
+        return
+    }
+    let dist = parse_distance_predicate(djv)
+    assert distance_predicate_matches(dist, 0.0, 0.0, 0.0, 3.0, 10.0, 0.0)
+    assert !distance_predicate_matches(dist, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0)
+    assert !distance_predicate_matches(dist, 0.0, 0.0, 0.0, 30.0, 30.0, 30.0)
+
+    let src: Option<xb_data.TagRegistry> = .Some(make_tags())
+    let tags: Option<view xb_data.TagRegistry> = match src {
+        .Some(t) => .Some(t),
+        .None => .None,
+    }
+    let dmg_src: Option<std.json.Value> = .Some(must_json(
+        "{\"dealt\":{\"min\":5.0},\"blocked\":true,\"type\":{\"is_direct\":true,\"tags\":[{\"id\":\"#minecraft:is_projectile\",\"expected\":true}]}}",
+    ))
+    let dmg_view: Option<view std.json.Value> = match dmg_src {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    let .Some(mjv) = dmg_view else {
+        assert false
+        return
+    }
+    let dp = parse_damage_predicate(mjv)
+    let ds = DamageSourceSnap.empty()
+    ds.damage_type = "minecraft:arrow"
+    ds.damage_type_id = 7i64
+    ds.is_direct = true
+    assert damage_predicate_matches(dp, ds, 10.0, 4.0, true, 0.0, 0.0, 0.0, .None, tags)
+    assert !damage_predicate_matches(dp, ds, 2.0, 4.0, true, 0.0, 0.0, 0.0, .None, tags)
+    assert !damage_predicate_matches(dp, ds, 10.0, 4.0, false, 0.0, 0.0, 0.0, .None, tags)
+    ds.damage_type_id = 8i64
+    assert !damage_predicate_matches(dp, ds, 10.0, 4.0, true, 0.0, 0.0, 0.0, .None, tags)
+}
+
+test "entity predicate type flags equipment effects and nested vehicle" {
+    let json_src: Option<std.json.Value> = .Some(must_json(
+        "{\"minecraft:entity_type\":\"minecraft:zombie\",\"minecraft:flags\":{\"is_baby\":true},\"minecraft:equipment\":{\"feet\":{\"items\":\"minecraft:iron_ingot\"}},\"minecraft:effects\":{\"minecraft:speed\":{\"amplifier\":{\"min\":1}}},\"minecraft:vehicle\":{\"minecraft:entity_type\":\"minecraft:strider\"}}",
+    ))
+    let json_view: Option<view std.json.Value> = match json_src {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    let .Some(jv) = json_view else {
+        assert false
+        return
+    }
+    let pred = parse_entity_predicate(jv)
+
+    let items_src: Option<xb_data.ItemRegistry> = .Some(make_items())
+    let items: Option<view xb_data.ItemRegistry> = match items_src {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let snap = EntitySnap.empty()
+    snap.exists = true
+    snap.entity_type = "minecraft:zombie"
+    snap.entity_type_id = 1i64
+    snap.x = 1.0
+    snap.y = 2.0
+    snap.z = 3.0
+    snap.has_pos = true
+    snap.flags.push(("is_baby", true))
+    let boots = xb_menu.ItemStack.new(5u32, 1u8, 64u8)
+    snap.equipment.push(EquipSnap { slot: "feet", stack: boots, name: "minecraft:iron_ingot" })
+    snap.effects.push(("minecraft:speed", 1, 100, false, true))
+    let car = EntitySnap.empty()
+    car.exists = true
+    car.entity_type = "minecraft:strider"
+    car.entity_type_id = 2i64
+    snap.vehicle.push(move car)
+    assert entity_predicate_matches(pred, snap, 0.0, 0.0, 0.0, items, .None)
+    snap.flags.clear()
+    snap.flags.push(("is_baby", false))
+    assert !entity_predicate_matches(pred, snap, 0.0, 0.0, 0.0, items, .None)
+    snap.flags.clear()
+    snap.flags.push(("is_baby", true))
+    snap.effects.clear()
+    snap.effects.push(("minecraft:speed", 0, 100, false, true))
+    assert !entity_predicate_matches(pred, snap, 0.0, 0.0, 0.0, items, .None)
+    snap.effects.clear()
+    snap.effects.push(("minecraft:speed", 1, 100, false, true))
+    snap.vehicle.clear()
+    assert !entity_predicate_matches(pred, snap, 0.0, 0.0, 0.0, items, .None)
+}
+
+test "loot condition lists with location_check offsets and match_tool" {
+    let cond_src: Option<std.json.Value> = .Some(must_json(
+        "{\"type\":\"all_of\",\"terms\":[{\"type\":\"location_check\",\"offsetY\":-1,\"predicate\":{\"block\":{\"blocks\":\"minecraft:comparator\",\"state\":{\"facing\":\"north\"}}}},{\"type\":\"match_tool\",\"predicate\":{\"predicates\":{\"minecraft:enchantments\":[{\"enchantments\":\"minecraft:silk_touch\",\"levels\":{\"min\":1}}]}}}]}",
+    ))
+    let cond_view: Option<view std.json.Value> = match cond_src {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    let .Some(cjv) = cond_view else {
+        assert false
+        return
+    }
+    let conds = parse_condition_list(cjv)
+    assert conds.len() == 1u64
+
+    let base = LocationData.empty()
+    base.has_pos = true
+    base.x = 4.0
+    base.y = 64.0
+    base.z = 4.0
+    base.block_name = "minecraft:stone"
+    let below = LocationData.empty()
+    below.has_pos = true
+    below.x = 4.0
+    below.y = 63.0
+    below.z = 4.0
+    below.block_name = "minecraft:comparator"
+    below.block_id = 30u32
+    below.block_props.push(("facing", "north"))
+    let offsets = LocOffsets.empty()
+    offsets.entries.push((0, -1, 0, move below))
+    let tool = xb_menu.ItemStack.new(5u32, 1u8, 64u8)
+    xb_menu.set_enchant(mut tool, .SilkTouch, 1u8)
+    assert conditions_match(
+        conds.view_of(),
+        EntitySnap.empty(),
+        4.0,
+        64.0,
+        4.0,
+        base,
+        offsets,
+        true,
+        tool,
+        "minecraft:iron_ingot",
+        .None,
+        .None,
+    )
+}
+
+test "trigger condition parse and inventory matching" {
+    let inv_src: Option<std.json.Value> = .Some(must_json(
+        "{\"items\":[{\"items\":\"minecraft:iron_ingot\"}],\"slots\":{\"occupied\":{\"min\":1}}}",
+    ))
+    let inv_view: Option<view std.json.Value> = match inv_src {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    let .Some(iv) = inv_view else {
+        assert false
+        return
+    }
+    let cond = parse_trigger_conditions("minecraft:inventory_changed", .Some(iv))
+    assert cond.kind == TriggerKind.InventoryChanged
+    assert !cond.unmodelled
+
+    let items_src: Option<xb_data.ItemRegistry> = .Some(make_items())
+    let items: Option<view xb_data.ItemRegistry> = match items_src {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let stacks: Vec<xb_menu.ItemStack> = Vec.with_capacity(3)
+    stacks.push(xb_menu.ItemStack.new(5u32, 1u8, 64u8))
+    stacks.push(xb_menu.ItemStack.empty())
+    stacks.push(xb_menu.ItemStack.empty())
+    let player = EntitySnap.empty()
+    player.exists = true
+    assert trigger_inventory_changed_matches(cond, player, stacks.view_of(), 0, 0, 0.0, 0.0, 0.0, items, .None)
+    assert !trigger_inventory_changed_matches(cond, player, stacks.view_of(), 0, 1, 0.0, 0.0, 0.0, items, .None)
+    let empty_stacks: Vec<xb_menu.ItemStack> = Vec.with_capacity(3)
+    empty_stacks.push(xb_menu.ItemStack.empty())
+    empty_stacks.push(xb_menu.ItemStack.empty())
+    empty_stacks.push(xb_menu.ItemStack.empty())
+    assert !trigger_inventory_changed_matches(cond, player, empty_stacks.view_of(), 0, 0, 0.0, 0.0, 0.0, items, .None)
+}
+
+test "trigger recipe and changed dimension matching" {
+    let rec_src: Option<std.json.Value> = .Some(must_json("{\"recipes\":\"minecraft:crafting_table\"}"))
+    let rec_view: Option<view std.json.Value> = match rec_src {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    let .Some(rv) = rec_view else {
+        assert false
+        return
+    }
+    let recipe_cond = parse_trigger_conditions("minecraft:recipe_unlocked", .Some(rv))
+    assert recipe_cond.has_recipes
+    let player = EntitySnap.empty()
+    player.exists = true
+    assert trigger_recipe_matches(recipe_cond, player, "minecraft:crafting_table", 0.0, 0.0, 0.0, .None, .None)
+    assert !trigger_recipe_matches(recipe_cond, player, "minecraft:stick", 0.0, 0.0, 0.0, .None, .None)
+
+    let dim_src: Option<std.json.Value> = .Some(must_json("{\"to\":\"minecraft:the_nether\"}"))
+    let dim_view: Option<view std.json.Value> = match dim_src {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    let .Some(dv) = dim_view else {
+        assert false
+        return
+    }
+    let dim_cond = parse_trigger_conditions("minecraft:changed_dimension", .Some(dv))
+    assert trigger_changed_dimension_matches(dim_cond, player, "minecraft:overworld", "minecraft:the_nether", 0.0, 0.0, 0.0, .None, .None)
+    assert !trigger_changed_dimension_matches(dim_cond, player, "minecraft:overworld", "minecraft:the_end", 0.0, 0.0, 0.0, .None, .None)
+}

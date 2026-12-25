@@ -1,0 +1,574 @@
+/// Pure-Blood deterministic MC 26.4.1 resource pack builder, ZIP reader/writer,
+/// SHA-1 digest/UUID generator, Bedrock manifest emitter, and wire packet encoder.
+///
+/// Contains ZERO host OS capabilities (`Fs`/`Net`/`Process`/`Env`/`Unsafe`).
+namespace xb_mod
+
+pub const MC_26_4_1_PACK_FORMAT: u32 = 55u32
+pub const MC_26_4_1_MAX_PACK_FORMAT: u32 = 75u32
+pub const CONFIG_CB_RESOURCE_PACK_PUSH: i32 = 9
+pub const PLAY_CB_RESOURCE_PACK_PUSH: i32 = 83
+
+priv const SIG_LFH: u32 = 0x04034b50u32
+priv const SIG_CDH: u32 = 0x02014b50u32
+priv const SIG_EOCD: u32 = 0x06054b50u32
+
+priv const METHOD_STORED: u16 = 0u16
+priv const METHOD_DEFLATE: u16 = 8u16
+
+priv const LFH_FIXED_LEN: u64 = 30u64
+priv const CDH_FIXED_LEN: u64 = 46u64
+priv const EOCD_FIXED_LEN: u64 = 22u64
+priv const MAX_COMMENT_LEN: u64 = 65535u64
+priv const FIXED_DOS_TIME: u16 = 0u16
+priv const FIXED_DOS_DATE: u16 = 0x0021u16
+
+priv const MAX_ZIP_ENTRIES: u64 = 16384u64
+priv const MAX_ZIP_ENTRY_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+priv const MAX_ZIP_TOTAL_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+
+pub struct PackAssetFile {
+    pub path: str,
+    pub data: Vec<u8>,
+}
+
+pub struct BuiltResourcePack {
+    pub zip_bytes: Vec<u8>,
+    pub sha1_bytes: [u8; 20],
+    pub sha1_hex: str,
+    pub pack_uuid: [u8; 16],
+    pub pack_uuid_str: str,
+    pub file_count: u64,
+    pub bedrock_manifest_json: str,
+}
+
+pub struct ResourcePackBuilder {
+    priv assets: Map<str, Vec<u8>>,
+}
+
+pub fn ResourcePackBuilder.new() -> ResourcePackBuilder {
+    ResourcePackBuilder { assets: Map.new() }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+/// Validates and normalizes a ZIP/resource-pack relative forward-slash path.
+/// Rejects empty paths, NUL bytes, leading `/`, Windows drive prefixes, and `..` traversal.
+pub fn validate_pack_path(raw: str) -> str fails { ModError } {
+    if raw.is_empty() {
+        fail .ZipError { message: "empty asset path" }
+    }
+    let norm = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 0u8 {
+            fail .ZipError { message: "asset path contains NUL byte" }
+        }
+        if b == '\\' {
+            norm.push_byte('/')
+        } else {
+            norm.push_byte(b)
+        }
+    }
+    let norm_str = norm.into_str_lossy()
+    if norm_str.starts_with("/") {
+        fail .ZipError { message: "asset path must not be absolute: $norm_str" }
+    }
+    if norm_str.len() >= 2u64 && is_ascii_alpha(norm_str.byte(0u64)) && norm_str.byte(1u64) == ':' {
+        fail .ZipError { message: "asset path must not have drive prefix: $norm_str" }
+    }
+    let parts = norm_str.split("/")
+    let clean: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            fail .ZipError { message: "asset path traversal rejected: $norm_str" }
+        }
+        clean.push(seg.clone())
+    }
+    if clean.is_empty() {
+        if norm_str.ends_with("/") {
+            return ""
+        }
+        fail .ZipError { message: "asset path resolves empty: $norm_str" }
+    }
+    let joined = std.text.join(clean, "/")
+    if norm_str.ends_with("/") {
+        joined.push("/")
+    }
+    joined
+}
+
+priv fn escape_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_digit_lower(nibble: u8) -> u8 {
+    if nibble < 10u8 {
+        '0' + nibble
+    } else {
+        'a' + (nibble - 10u8)
+    }
+}
+
+pub fn bytes_to_hex_lower(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2u64)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(hex_digit_lower((b >> 4u8) & 0x0Fu8))
+        out.push_byte(hex_digit_lower(b & 0x0Fu8))
+    }
+    out.into_str_lossy()
+}
+
+priv fn sha1_to_hex_lower(digest: [u8; 20]) -> str {
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    for i in 0..20u64 {
+        let b = digest[i]
+        out.push_byte(hex_digit_lower((b >> 4u8) & 0x0Fu8))
+        out.push_byte(hex_digit_lower(b & 0x0Fu8))
+    }
+    out.into_str_lossy()
+}
+
+/// Derives a deterministic RFC 4122 v5-style UUID from the first 16 bytes of a SHA-1 digest.
+pub fn uuid_from_sha1(digest: [u8; 20], salt: u8) -> [u8; 16] {
+    let u: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 {
+        u[i] = digest[i] ^ salt
+    }
+    u[6u64] = (u[6u64] & 0x0Fu8) | 0x50u8
+    u[8u64] = (u[8u64] & 0x3Fu8) | 0x80u8
+    u
+}
+
+pub fn format_uuid_dashed(u: [u8; 16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte('-')
+        }
+        let b = u[i]
+        out.push_byte(hex_digit_lower((b >> 4u8) & 0x0Fu8))
+        out.push_byte(hex_digit_lower(b & 0x0Fu8))
+    }
+    out.into_str_lossy()
+}
+
+priv fn split_namespaced(id: str) -> (str, str) {
+    let colon_opt: Option<u64> = try {
+        .Some(id.find(":")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    match colon_opt {
+        .Some(pos) => (xb_api.own_str(id[0u64..pos]), xb_api.own_str(id[(pos + 1u64)..id.len()])),
+        .None => (xb_api.own_str("minecraft"), xb_api.own_str(id)),
+    }
+}
+
+priv struct ZipCdRecord {
+    name_bytes: Vec<u8>,
+    method: u16,
+    crc: u32,
+    comp_size: u32,
+    uncomp_size: u32,
+    lfh_offset: u32,
+}
+
+/// Builds a 100% byte-deterministic ZIP archive with sorted entries, fixed DOS timestamps
+/// (`dos_time = 0`, `dos_date = 0x0021`), IEEE CRC32, and Deflate-or-Stored selection.
+pub fn build_deterministic_zip(entries: [PackAssetFile]) -> Vec<u8> fails { ModError } {
+    let order: Vec<u64> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        std.text.cmp(entries[a].path, entries[b].path)
+    }
+
+    let out = std.bytes.Bytes.new()
+    let recs: Vec<ZipCdRecord> = Vec.with_capacity(order.len())
+
+    for k in 0..order.len() {
+        let item = entries[order[k]]
+        let safe_path = validate_pack_path(item.path)?
+        if safe_path.is_empty() || safe_path.ends_with("/") {
+            fail .ZipError { message: "directory entry not allowed in pack builder: ${item.path}" }
+        }
+        let lfh_offset = out.len().to_u32()
+        let raw_view = item.data.view_of()
+        let crc = std.hash.crc32(raw_view)
+        let uncomp_size = raw_view.len().to_u32()
+
+        let deflated = std.compress.deflate.deflate(raw_view)
+        let use_deflate = deflated.len() < raw_view.len()
+        let comp_bytes: Vec<u8> = if use_deflate {
+            deflated
+        } else {
+            xb_api.own_bytes(raw_view)
+        }
+        let method: u16 = if use_deflate { METHOD_DEFLATE } else { METHOD_STORED }
+        let comp_size = comp_bytes.len().to_u32()
+        let name_bytes = std.bytes.of_str(safe_path)
+        let name_len = name_bytes.len().to_u16()
+
+        out.push_u32_le(SIG_LFH)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(method)
+        out.push_u16_le(FIXED_DOS_TIME)
+        out.push_u16_le(FIXED_DOS_DATE)
+        out.push_u32_le(crc)
+        out.push_u32_le(comp_size)
+        out.push_u32_le(uncomp_size)
+        out.push_u16_le(name_len)
+        out.push_u16_le(0u16)
+        out.push_bytes(name_bytes.view_of())
+        out.push_bytes(comp_bytes.view_of())
+
+        recs.push(ZipCdRecord {
+            name_bytes,
+            method,
+            crc,
+            comp_size,
+            uncomp_size,
+            lfh_offset,
+        })
+    }
+
+    let cd_offset = out.len().to_u32()
+    for i in 0..recs.len() {
+        let r = recs[i]
+        let name_len = r.name_bytes.len().to_u16()
+        out.push_u32_le(SIG_CDH)
+        out.push_u16_le(20u16)
+        out.push_u16_le(20u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(r.method)
+        out.push_u16_le(FIXED_DOS_TIME)
+        out.push_u16_le(FIXED_DOS_DATE)
+        out.push_u32_le(r.crc)
+        out.push_u32_le(r.comp_size)
+        out.push_u32_le(r.uncomp_size)
+        out.push_u16_le(name_len)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(0u32)
+        out.push_u32_le(r.lfh_offset)
+        out.push_bytes(r.name_bytes.view_of())
+    }
+    let cd_end = out.len().to_u32()
+    let cd_size = cd_end - cd_offset
+    let count = recs.len().to_u16()
+
+    out.push_u32_le(SIG_EOCD)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count)
+    out.push_u16_le(count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_offset)
+    out.push_u16_le(0u16)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn ResourcePackBuilder.add_asset(
+    mut b: ResourcePackBuilder,
+    path: str,
+    data: [u8],
+) fails { ModError } {
+    let safe = validate_pack_path(path)?
+    if safe.is_empty() || safe.ends_with("/") {
+        fail .ZipError { message: "asset path must name a file: $path" }
+    }
+    b.assets.insert(safe, xb_api.own_bytes(data))
+}
+
+pub fn ResourcePackBuilder.has_asset(b: ResourcePackBuilder, path: str) -> bool {
+    b.assets.contains(path)
+}
+
+pub fn ResourcePackBuilder.asset_count(b: ResourcePackBuilder) -> u64 {
+    b.assets.len()
+}
+
+pub fn ResourcePackBuilder.build(
+    b: ResourcePackBuilder,
+    reg: ModRegistry,
+    description: str,
+) -> BuiltResourcePack fails { ModError } {
+    let files: Map<str, Vec<u8>> = Map.new()
+    let keys = b.assets.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let .Some(v) = b.assets.lookup(k) else { continue }
+        files.insert(k.clone(), xb_api.own_bytes(v.view_of()))
+    }
+
+    if !files.contains("pack.mcmeta") {
+        let esc_desc = escape_json_str(description)
+        let mcmeta = "{\"pack\":{\"pack_format\":$MC_26_4_1_PACK_FORMAT,\"min_format\":$MC_26_4_1_PACK_FORMAT,\"max_format\":$MC_26_4_1_MAX_PACK_FORMAT,\"description\":\"$esc_desc\"}}"
+        files.insert("pack.mcmeta", std.bytes.of_str(mcmeta))
+    }
+
+    // Auto-generate MC 26.4.1 item definition JSON for custom items with `item_model`.
+    for i in 0..reg.items.len() {
+        let def = reg.items[i].def
+        if def.item_model.is_empty() {
+            continue
+        }
+        let (ns, item_path) = split_namespaced(def.id)
+        let rel = "assets/$ns/items/$item_path.json"
+        if !files.contains(rel) {
+            let esc_model = escape_json_str(def.item_model)
+            let json = "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"$esc_model\"}}"
+            files.insert(rel, std.bytes.of_str(json))
+        }
+    }
+
+    let entries: Vec<PackAssetFile> = Vec.with_capacity(files.len())
+    let fkeys = files.keys_view()
+    for i in 0..fkeys.len() {
+        let k = fkeys[i]
+        let .Some(v) = files.lookup(k) else { continue }
+        entries.push(PackAssetFile {
+            path: k.clone(),
+            data: xb_api.own_bytes(v.view_of()),
+        })
+    }
+
+    let zip_bytes = build_deterministic_zip(entries.view_of())?
+    let sha1_bytes = std.crypto.sha1(zip_bytes.view_of())
+    let sha1_hex = sha1_to_hex_lower(sha1_bytes)
+    let pack_uuid = uuid_from_sha1(sha1_bytes, 0x00u8)
+    let pack_uuid_str = format_uuid_dashed(pack_uuid)
+    let mod_uuid = uuid_from_sha1(sha1_bytes, 0x5Au8)
+    let mod_uuid_str = format_uuid_dashed(mod_uuid)
+    let esc_desc = escape_json_str(description)
+    let bedrock_manifest_json = "{\"format_version\":2,\"header\":{\"name\":\"BeichenMC Mod Pack\",\"description\":\"$esc_desc\",\"uuid\":\"$pack_uuid_str\",\"version\":[1,0,0],\"min_engine_version\":[1,26,70]},\"modules\":[{\"type\":\"resources\",\"uuid\":\"$mod_uuid_str\",\"version\":[1,0,0]}],\"xbeichen_java_sha1\":\"$sha1_hex\"}"
+
+    BuiltResourcePack {
+        zip_bytes,
+        sha1_bytes,
+        sha1_hex,
+        pack_uuid,
+        pack_uuid_str,
+        file_count: entries.len(),
+        bedrock_manifest_json,
+    }
+}
+
+/// Encodes MC 26.4.1 `ClientboundResourcePackPushPacket` body bytes:
+/// `UUID(16) || VarInt-str(url) || VarInt-str(sha1) || bool(forced) || bool(has_prompt) || [TAG_STRING(0x08) + u16_be(len) + utf8]`.
+pub fn encode_resource_pack_push_body(
+    pack_uuid: [u8; 16],
+    url: str,
+    sha1_hex: str,
+    forced: bool,
+    prompt: Option<str>,
+    mut out: std.bytes.Bytes,
+) {
+    for i in 0..16u64 {
+        out.push_byte(pack_uuid[i])
+    }
+    xb_compat.encode_varint(url.len().to_u32(), mut out)
+    out.push_str(url)
+    xb_compat.encode_varint(sha1_hex.len().to_u32(), mut out)
+    out.push_str(sha1_hex)
+    out.push_byte(if forced { 1u8 } else { 0u8 })
+    match prompt {
+        .Some(text) => {
+            out.push_byte(1u8)
+            out.push_byte(0x08u8)
+            out.push_u16_be(text.len().to_u16())
+            out.push_str(text)
+        },
+        .None => {
+            out.push_byte(0u8)
+        },
+    }
+}
+
+priv fn find_eocd(bytes: [u8]) -> u64 fails { ModError } {
+    let n = bytes.len()
+    if n < EOCD_FIXED_LEN {
+        fail .ZipError { message: "zip too small for EOCD" }
+    }
+    let max_back = EOCD_FIXED_LEN + MAX_COMMENT_LEN
+    let min_pos = if n > max_back { n - max_back } else { 0u64 }
+    let start = n - EOCD_FIXED_LEN
+    loop (pos: u64 = start) {
+        if std.bytes.load_u32_le(bytes, pos) == SIG_EOCD {
+            let comment_len = std.bytes.load_u16_le(bytes, pos + 20u64).to_u64()
+            if pos + EOCD_FIXED_LEN + comment_len == n {
+                return pos
+            }
+        }
+        if pos <= min_pos {
+            fail .ZipError { message: "zip EOCD record not found" }
+        }
+        continue(pos - 1u64)
+    }
+}
+
+/// Pure-Blood ZIP archive reader supporting Stored (`0`) and Deflate (`8`),
+/// IEEE CRC32 verification, path traversal rejection, and zip-bomb size caps.
+pub fn read_zip_entries(bytes: [u8]) -> Vec<PackAssetFile> fails { ModError } {
+    let n = bytes.len()
+    let eocd_off = find_eocd(bytes)?
+
+    let disk_no = std.bytes.load_u16_le(bytes, eocd_off + 4u64)
+    let cd_disk = std.bytes.load_u16_le(bytes, eocd_off + 6u64)
+    if disk_no != 0u16 || cd_disk != 0u16 {
+        fail .ZipError { message: "multi-disk zip archives are not supported" }
+    }
+    let total_entries_u16 = std.bytes.load_u16_le(bytes, eocd_off + 10u64)
+    if total_entries_u16 == 0xFFFFu16 {
+        fail .ZipError { message: "zip64 archives are not supported" }
+    }
+    let total_entries = total_entries_u16.to_u64()
+    if total_entries > MAX_ZIP_ENTRIES {
+        fail .ZipError { message: "zip entry count $total_entries exceeds limit $MAX_ZIP_ENTRIES" }
+    }
+    let cd_size_u32 = std.bytes.load_u32_le(bytes, eocd_off + 12u64)
+    let cd_offset_u32 = std.bytes.load_u32_le(bytes, eocd_off + 16u64)
+    if cd_size_u32 == 0xFFFFFFFFu32 || cd_offset_u32 == 0xFFFFFFFFu32 {
+        fail .ZipError { message: "zip64 central directory is not supported" }
+    }
+    let cd_size = cd_size_u32.to_u64()
+    let cd_offset = cd_offset_u32.to_u64()
+    if cd_offset > eocd_off || cd_size > eocd_off - cd_offset {
+        fail .ZipError { message: "central directory out of bounds" }
+    }
+    let cd_end = cd_offset + cd_size
+
+    let out: Vec<PackAssetFile> = []
+    let pos: u64 = cd_offset
+    let total_uncomp: u64 = 0u64
+
+    for _ in 0..total_entries {
+        if pos > cd_end || cd_end - pos < CDH_FIXED_LEN {
+            fail .ZipError { message: "truncated central directory entry" }
+        }
+        if std.bytes.load_u32_le(bytes, pos) != SIG_CDH {
+            fail .ZipError { message: "bad central directory header signature" }
+        }
+        let method = std.bytes.load_u16_le(bytes, pos + 10u64)
+        let crc = std.bytes.load_u32_le(bytes, pos + 16u64)
+        let comp_u32 = std.bytes.load_u32_le(bytes, pos + 20u64)
+        let uncomp_u32 = std.bytes.load_u32_le(bytes, pos + 24u64)
+        let name_len = std.bytes.load_u16_le(bytes, pos + 28u64).to_u64()
+        let extra_len = std.bytes.load_u16_le(bytes, pos + 30u64).to_u64()
+        let comment_len = std.bytes.load_u16_le(bytes, pos + 32u64).to_u64()
+        let lfh_off_u32 = std.bytes.load_u32_le(bytes, pos + 42u64)
+        if comp_u32 == 0xFFFFFFFFu32 || uncomp_u32 == 0xFFFFFFFFu32 || lfh_off_u32 == 0xFFFFFFFFu32 {
+            fail .ZipError { message: "zip64 entry fields are not supported" }
+        }
+        let meta_end = pos + CDH_FIXED_LEN
+        if meta_end > cd_end || name_len > cd_end - meta_end {
+            fail .ZipError { message: "truncated zip entry name" }
+        }
+        let after_name = meta_end + name_len
+        if extra_len > cd_end - after_name {
+            fail .ZipError { message: "truncated zip entry extra" }
+        }
+        let after_extra = after_name + extra_len
+        if comment_len > cd_end - after_extra {
+            fail .ZipError { message: "truncated zip entry comment" }
+        }
+        let raw_name = try {
+            std.text.from_utf8_slice(bytes[meta_end..after_name])?
+        } catch {
+            std.Malformed { .. } => fail .ZipError { message: "zip entry name is not valid UTF-8" },
+        }
+        let safe_name = validate_pack_path(raw_name)?
+        pos = after_extra + comment_len
+        if safe_name.is_empty() || safe_name.ends_with("/") {
+            continue
+        }
+        let comp_size = comp_u32.to_u64()
+        let uncomp_size = uncomp_u32.to_u64()
+        if uncomp_size > MAX_ZIP_ENTRY_BYTES {
+            fail .ZipError { message: "zip entry $safe_name exceeds per-entry size cap" }
+        }
+        if total_uncomp > MAX_ZIP_TOTAL_BYTES || uncomp_size > MAX_ZIP_TOTAL_BYTES - total_uncomp {
+            fail .ZipError { message: "zip archive exceeds total uncompressed size cap" }
+        }
+        let lfh = lfh_off_u32.to_u64()
+        if lfh > n || n - lfh < LFH_FIXED_LEN {
+            fail .ZipError { message: "truncated local file header for $safe_name" }
+        }
+        if std.bytes.load_u32_le(bytes, lfh) != SIG_LFH {
+            fail .ZipError { message: "bad local file header signature for $safe_name" }
+        }
+        let lfh_name_len = std.bytes.load_u16_le(bytes, lfh + 26u64).to_u64()
+        let lfh_extra_len = std.bytes.load_u16_le(bytes, lfh + 28u64).to_u64()
+        let hdr_end = lfh + LFH_FIXED_LEN
+        if lfh_name_len > n - hdr_end {
+            fail .ZipError { message: "truncated local header name for $safe_name" }
+        }
+        let lfh_after_name = hdr_end + lfh_name_len
+        if lfh_extra_len > n - lfh_after_name {
+            fail .ZipError { message: "truncated local header extra for $safe_name" }
+        }
+        let data_start = lfh_after_name + lfh_extra_len
+        if comp_size > n - data_start {
+            fail .ZipError { message: "truncated compressed data for $safe_name" }
+        }
+        let comp_slice = bytes[data_start..(data_start + comp_size)]
+
+        let data: Vec<u8> = if method == METHOD_STORED {
+            if comp_size != uncomp_size {
+                fail .ZipError { message: "stored size mismatch for $safe_name" }
+            }
+            xb_api.own_bytes(comp_slice)
+        } else if method == METHOD_DEFLATE {
+            try {
+                std.compress.deflate.inflate_raw(comp_slice, MAX_ZIP_ENTRY_BYTES)?
+            } catch {
+                err => {
+                    let _ = err
+                    fail .ZipError { message: "deflate inflation failed for $safe_name" }
+                },
+            }
+        } else {
+            fail .ZipError { message: "unsupported compression method $method for $safe_name" }
+        }
+        if data.len() != uncomp_size {
+            fail .ZipError { message: "uncompressed size mismatch for $safe_name" }
+        }
+        let actual_crc = std.hash.crc32(data.view_of())
+        if actual_crc != crc {
+            fail .ZipError { message: "CRC32 mismatch for $safe_name" }
+        }
+        total_uncomp += data.len()
+        out.push(PackAssetFile { path: safe_name, data })
+    }
+    out
+}

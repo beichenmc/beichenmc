@@ -1,0 +1,481 @@
+namespace xb_demo_static
+
+priv struct MockWorldState {
+    tick: u64,
+    chunks: u64,
+    blocks: Map<str, u32>,
+    get_block_calls: u64,
+}
+
+priv struct MockPlayersState {
+    count: u64,
+    names: Vec<str>,
+    sent: Vec<str>,
+    broadcasts: Vec<str>,
+    kicks: Vec<str>,
+}
+
+priv struct MockScoreboardState {
+    scores: Map<str, i64>,
+}
+
+priv struct MockStorageState {
+    entries: Map<str, str>,
+}
+
+priv struct ScheduledEntry {
+    task_id: u64,
+    delay_ticks: u64,
+    tag: str,
+}
+
+priv struct MockSchedulerState {
+    next_id: u64,
+    entries: Vec<ScheduledEntry>,
+}
+
+priv layer MockWorld(state: std.sync.Shared<std.sync.Mutex<MockWorldState>>): xb_api.WorldView {
+    fn current_tick() -> u64 {
+        std.sync.Shared.with_mutex(state) { s => s.tick }
+    }
+    fn chunk_count() -> u64 {
+        std.sync.Shared.with_mutex(state) { s => s.chunks }
+    }
+    fn get_block(x: i32, y: i32, z: i32) -> u32 {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.get_block_calls += 1
+            s.blocks.lookup("$x,$y,$z") ?? 0u32
+        }
+    }
+}
+
+priv layer MockPlayers(state: std.sync.Shared<std.sync.Mutex<MockPlayersState>>): xb_api.PlayersApi {
+    fn player_count() -> u64 {
+        std.sync.Shared.with_mutex(state) { s => s.count }
+    }
+    fn player_names() -> Vec<str> {
+        std.sync.Shared.with_mutex(state) { s =>
+            let out = Vec.new<str>()
+            for name in s.names {
+                out.push(name.clone())
+            }
+            out
+        }
+    }
+    fn find_player(_name: str) -> Option<xb_api.PlayerSnapshot> {
+        .None
+    }
+    fn send_message(player_id: u64, msg: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.sent.push("$player_id:$msg")
+        }
+    }
+    fn broadcast(msg: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.broadcasts.push(msg.clone())
+        }
+    }
+    fn kick_player(player_id: u64, reason: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.kicks.push("$player_id:$reason")
+        }
+    }
+}
+
+priv layer MockScoreboard(state: std.sync.Shared<std.sync.Mutex<MockScoreboardState>>): xb_api.ScoreboardApi {
+    fn set_score(objective: str, player: str, value: i64) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.scores.insert("$objective:$player", value)
+        }
+    }
+    fn get_score(objective: str, player: str) -> Option<i64> {
+        std.sync.Shared.with_mutex(state) { s =>
+            s.scores.lookup("$objective:$player")
+        }
+    }
+    fn add_score(objective: str, player: str, delta: i64) -> i64 {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let key = "$objective:$player"
+            let next = (s.scores.lookup(key) ?? 0i64) + delta
+            s.scores.insert(key, next)
+            next
+        }
+    }
+    fn clear_objective(objective: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let prefix = "$objective:"
+            let drop_keys = Vec.new<str>()
+            for k in s.scores.keys_view() {
+                if (k.starts_with(prefix)) {
+                    drop_keys.push(k.clone())
+                }
+            }
+            for k in drop_keys {
+                let _removed = s.scores.remove(k)
+            }
+        }
+    }
+}
+
+priv layer MockStorage(state: std.sync.Shared<std.sync.Mutex<MockStorageState>>): xb_api.PluginStorage {
+    fn get(key: str) -> Option<str> {
+        std.sync.Shared.with_mutex(state) { s =>
+            s.entries.lookup(key)
+        }
+    }
+    fn set(key: str, value: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.entries.insert(key.clone(), value.clone())
+        }
+    }
+    fn delete(key: str) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.entries.remove(key).is_some()
+        }
+    }
+}
+
+priv layer MockScheduler(state: std.sync.Shared<std.sync.Mutex<MockSchedulerState>>): xb_api.SchedulerApi {
+    fn schedule_after(delay_ticks: u64, tag: str) -> u64 {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let id = s.next_id
+            s.next_id += 1
+            s.entries.push(ScheduledEntry {
+                task_id: id,
+                delay_ticks: delay_ticks,
+                tag: tag.clone(),
+            })
+            id
+        }
+    }
+    fn cancel_task(_task_id: u64) -> bool {
+        false
+    }
+}
+
+priv fn make_player(id: u64, name: str) -> xb_api.PlayerSnapshot {
+    xb_api.PlayerSnapshot {
+        id: xb_api.PlayerId { raw: id },
+        entity_id: id.to_i32(),
+        name: name.clone(),
+        x: 0.0,
+        y: 64.0,
+        z: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        on_ground: true,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tick_non_boundary_zero_alloc(tick: u64) needs { xb_api.WorldView, xb_api.PlayersApi } {
+    on_server_tick(tick)
+}
+
+test "tier-a static plugin runs with caps: [] via provided WorldApi" {
+    let log = std.sync.Shared.new_mutex(Vec.new<str>())
+    provide { xb_api.WorldApi.Recording(log, 4) } {
+        on_tick(0)
+        on_tick(19)
+        on_tick(20)
+        on_tick(40)
+    }
+    let count = std.sync.Shared.with_mutex(log) { v =>
+        assert v.len() == 2
+        assert v[0] == "xbeichen tick=20 players=4"
+        assert v[1] == "xbeichen tick=40 players=4"
+        v.len()
+    }
+    std.sync.Shared.release_mutex(move log)
+    assert count == 2
+}
+
+test "on_server_tick performs zero heap allocations on non-boundary tick" {
+    let world = std.sync.Shared.new_mutex(MockWorldState {
+        tick: 1,
+        chunks: 16,
+        blocks: Map.new(),
+        get_block_calls: 0,
+    })
+    let players = std.sync.Shared.new_mutex(MockPlayersState {
+        count: 3,
+        names: Vec.new(),
+        sent: Vec.new(),
+        broadcasts: Vec.new(),
+        kicks: Vec.new(),
+    })
+    provide { MockWorld(world), MockPlayers(players) } {
+        tick_non_boundary_zero_alloc(0)
+        tick_non_boundary_zero_alloc(1)
+        tick_non_boundary_zero_alloc(599)
+    }
+    let broadcast_count = std.sync.Shared.with_mutex(players) { p => p.broadcasts.len() }
+    std.sync.Shared.release_mutex(move players)
+    std.sync.Shared.release_mutex(move world)
+    assert broadcast_count == 0
+}
+
+test "on_server_tick broadcasts only on 600-tick boundary when players are online" {
+    let world = std.sync.Shared.new_mutex(MockWorldState {
+        tick: 600,
+        chunks: 9,
+        blocks: Map.new(),
+        get_block_calls: 0,
+    })
+    let players = std.sync.Shared.new_mutex(MockPlayersState {
+        count: 0,
+        names: Vec.new(),
+        sent: Vec.new(),
+        broadcasts: Vec.new(),
+        kicks: Vec.new(),
+    })
+    provide { MockWorld(world), MockPlayers(players) } {
+        on_server_tick(0)
+        on_server_tick(599)
+        on_server_tick(600)
+    }
+    let before_count = std.sync.Shared.with_mutex(players) { mut p =>
+        let n = p.broadcasts.len()
+        p.count = 2
+        n
+    }
+    assert before_count == 0
+    provide { MockWorld(world), MockPlayers(players) } {
+        on_server_tick(600)
+    }
+    let after_len = std.sync.Shared.with_mutex(players) { p => p.broadcasts.len() }
+    let after_msg = std.sync.Shared.with_mutex(players) { p =>
+        if (p.broadcasts.len() == 1) { p.broadcasts[0].clone() } else { "" }
+    }
+    std.sync.Shared.release_mutex(move players)
+    std.sync.Shared.release_mutex(move world)
+    assert after_len == 1
+    assert after_msg == "xbeichen tick=600 players=2 chunks=9"
+}
+
+test "on_player_join increments join counter, persists last_joined, greets, and schedules tip" {
+    let players = std.sync.Shared.new_mutex(MockPlayersState {
+        count: 2,
+        names: Vec.new(),
+        sent: Vec.new(),
+        broadcasts: Vec.new(),
+        kicks: Vec.new(),
+    })
+    let scoreboard = std.sync.Shared.new_mutex(MockScoreboardState { scores: Map.new() })
+    let storage = std.sync.Shared.new_mutex(MockStorageState { entries: Map.new() })
+    let scheduler = std.sync.Shared.new_mutex(MockSchedulerState {
+        next_id: 10,
+        entries: Vec.new(),
+    })
+
+    let alex = make_player(7, "Alex")
+    let steve = make_player(8, "Steve")
+
+    provide { MockPlayers(players), MockScoreboard(scoreboard), MockStorage(storage), MockScheduler(scheduler) } {
+        on_player_join(alex)
+        on_player_join(alex)
+        on_player_join(steve)
+    }
+
+    let sent_len = std.sync.Shared.with_mutex(players) { p => p.sent.len() }
+    let sent0 = std.sync.Shared.with_mutex(players) { p => p.sent[0].clone() }
+    let sent1 = std.sync.Shared.with_mutex(players) { p => p.sent[1].clone() }
+    let sent2 = std.sync.Shared.with_mutex(players) { p => p.sent[2].clone() }
+    let alex_joins = std.sync.Shared.with_mutex(scoreboard) { sb => sb.scores.lookup("joins:Alex") ?? 0i64 }
+    let steve_joins = std.sync.Shared.with_mutex(scoreboard) { sb => sb.scores.lookup("joins:Steve") ?? 0i64 }
+    let last_joined = std.sync.Shared.with_mutex(storage) { st => st.entries.lookup("last_joined") ?? "" }
+    let sched_len = std.sync.Shared.with_mutex(scheduler) { sc => sc.entries.len() }
+    let sched0_delay = std.sync.Shared.with_mutex(scheduler) { sc => sc.entries[0].delay_ticks }
+    let sched0_tag = std.sync.Shared.with_mutex(scheduler) { sc => sc.entries[0].tag.clone() }
+    let sched2_delay = std.sync.Shared.with_mutex(scheduler) { sc => sc.entries[2].delay_ticks }
+    let sched2_tag = std.sync.Shared.with_mutex(scheduler) { sc => sc.entries[2].tag.clone() }
+
+    std.sync.Shared.release_mutex(move scheduler)
+    std.sync.Shared.release_mutex(move storage)
+    std.sync.Shared.release_mutex(move scoreboard)
+    std.sync.Shared.release_mutex(move players)
+
+    assert sent_len == 3
+    assert sent0 == "7:Welcome Alex! Join #1 on XBeichen."
+    assert sent1 == "7:Welcome Alex! Join #2 on XBeichen."
+    assert sent2 == "8:Welcome Steve! Join #1 on XBeichen."
+    assert alex_joins == 2i64
+    assert steve_joins == 1i64
+    assert last_joined == "Steve"
+    assert sched_len == 3
+    assert sched0_delay == 40
+    assert sched0_tag == "${TIP_TASK_TAG}:7"
+    assert sched2_delay == 40
+    assert sched2_tag == "${TIP_TASK_TAG}:8"
+}
+
+test "on_player_quit broadcasts only when players remain online" {
+    let players = std.sync.Shared.new_mutex(MockPlayersState {
+        count: 0,
+        names: Vec.new(),
+        sent: Vec.new(),
+        broadcasts: Vec.new(),
+        kicks: Vec.new(),
+    })
+    let alex = make_player(7, "Alex")
+
+    provide { MockPlayers(players) } {
+        on_player_quit(alex)
+    }
+    let before_count = std.sync.Shared.with_mutex(players) { mut p =>
+        let n = p.broadcasts.len()
+        p.count = 1
+        n
+    }
+    assert before_count == 0
+    provide { MockPlayers(players) } {
+        on_player_quit(alex)
+    }
+    let after_len = std.sync.Shared.with_mutex(players) { p => p.broadcasts.len() }
+    let after_msg = std.sync.Shared.with_mutex(players) { p =>
+        if (p.broadcasts.len() == 1) { p.broadcasts[0].clone() } else { "" }
+    }
+    std.sync.Shared.release_mutex(move players)
+    assert after_len == 1
+    assert after_msg == "Alex left XBeichen."
+}
+
+test "on_player_chat allows normal messages and cancels blocked token" {
+    let players = std.sync.Shared.new_mutex(MockPlayersState {
+        count: 1,
+        names: Vec.new(),
+        sent: Vec.new(),
+        broadcasts: Vec.new(),
+        kicks: Vec.new(),
+    })
+    let alex = make_player(7, "Alex")
+
+    let d_allow = provide { MockPlayers(players) } {
+        on_player_chat(alex, "hello world")
+    }
+    assert d_allow == .Allow
+
+    let d_cancel = provide { MockPlayers(players) } {
+        on_player_chat(alex, "test __blocked__ msg")
+    }
+    assert d_cancel == .Cancel { reason: .Some("Blocked word") }
+
+    std.sync.Shared.with_mutex(players) { p =>
+        assert p.sent.len() == 1
+        assert p.sent[0] == "7:Message blocked by xb_demo_static chat filter."
+    }
+    std.sync.Shared.release_mutex(move players)
+}
+
+test "on_block_place guards spawn radius and allows outside or below min y" {
+    let world = std.sync.Shared.new_mutex(MockWorldState {
+        tick: 10,
+        chunks: 4,
+        blocks: Map.new(),
+        get_block_calls: 0,
+    })
+    let players = std.sync.Shared.new_mutex(MockPlayersState {
+        count: 1,
+        names: Vec.new(),
+        sent: Vec.new(),
+        broadcasts: Vec.new(),
+        kicks: Vec.new(),
+    })
+    let alex = make_player(7, "Alex")
+
+    provide { MockWorld(world), MockPlayers(players) } {
+        assert on_block_place(alex, 0, 64, 0, 1u32) == .Cancel { reason: .Some("Spawn protected") }
+        assert on_block_place(alex, SPAWN_GUARD_RADIUS, -64, -SPAWN_GUARD_RADIUS, 1u32) == .Cancel { reason: .Some("Spawn protected") }
+        assert on_block_place(alex, SPAWN_GUARD_RADIUS + 1, 64, 0, 1u32) == .Allow
+        assert on_block_place(alex, 0, 64, -SPAWN_GUARD_RADIUS - 1, 1u32) == .Allow
+        assert on_block_place(alex, 0, -65, 0, 1u32) == .Allow
+    }
+
+    std.sync.Shared.with_mutex(players) { p =>
+        assert p.sent.len() == 2
+        assert p.sent[0] == "7:Spawn area is protected (radius 8)."
+        assert p.sent[1] == "7:Spawn area is protected (radius 8)."
+    }
+    std.sync.Shared.with_mutex(world) { w =>
+        assert w.get_block_calls == 3
+    }
+    std.sync.Shared.release_mutex(move players)
+    std.sync.Shared.release_mutex(move world)
+}
+
+test "on_command handles welcome, stats, and rejects unknown commands" {
+    let world = std.sync.Shared.new_mutex(MockWorldState {
+        tick: 120,
+        chunks: 4,
+        blocks: Map.new(),
+        get_block_calls: 0,
+    })
+    let players = std.sync.Shared.new_mutex(MockPlayersState {
+        count: 3,
+        names: Vec.new(),
+        sent: Vec.new(),
+        broadcasts: Vec.new(),
+        kicks: Vec.new(),
+    })
+    let scoreboard = std.sync.Shared.new_mutex(MockScoreboardState { scores: Map.new() })
+    let storage = std.sync.Shared.new_mutex(MockStorageState { entries: Map.new() })
+    let alex = make_player(7, "Alex")
+
+    provide { MockPlayers(players), MockScoreboard(scoreboard), MockStorage(storage), MockWorld(world) } {
+        assert on_command(alex, "welcome")
+        assert on_command(alex, "stats")
+        assert !on_command(alex, "unknown")
+        assert !on_command(alex, "help")
+    }
+
+    std.sync.Shared.with_mutex(scoreboard) { mut sb =>
+        sb.scores.insert("joins:Alex", 4i64)
+        sb.scores.insert("arena:Alex", 12i64)
+    }
+    std.sync.Shared.with_mutex(storage) { mut st =>
+        st.entries.insert("last_joined", "Steve")
+    }
+
+    provide { MockPlayers(players), MockScoreboard(scoreboard), MockStorage(storage), MockWorld(world) } {
+        assert on_command(alex, "stats")
+    }
+
+    std.sync.Shared.with_mutex(players) { p =>
+        assert p.sent.len() == 3
+        assert p.sent[0] == "7:Welcome Alex! Online=3, tick=120."
+        assert p.sent[1] == "7:Stats for Alex: joins=0 arena=0 last_joined=none"
+        assert p.sent[2] == "7:Stats for Alex: joins=4 arena=12 last_joined=Steve"
+    }
+
+    std.sync.Shared.release_mutex(move storage)
+    std.sync.Shared.release_mutex(move scoreboard)
+    std.sync.Shared.release_mutex(move players)
+    std.sync.Shared.release_mutex(move world)
+}
+
+test "on_scheduled_task delivers welcome tip for valid tags and ignores invalid tags" {
+    let players = std.sync.Shared.new_mutex(MockPlayersState {
+        count: 1,
+        names: Vec.new(),
+        sent: Vec.new(),
+        broadcasts: Vec.new(),
+        kicks: Vec.new(),
+    })
+
+    provide { MockPlayers(players) } {
+        on_scheduled_task(xb_api.ScheduledTask { task_id: 1, due_tick: 40, tag: "${TIP_TASK_TAG}:42" })
+        on_scheduled_task(xb_api.ScheduledTask { task_id: 2, due_tick: 40, tag: "other:42" })
+        on_scheduled_task(xb_api.ScheduledTask { task_id: 3, due_tick: 40, tag: "${TIP_TASK_TAG}:abc" })
+        on_scheduled_task(xb_api.ScheduledTask { task_id: 4, due_tick: 40, tag: "${TIP_TASK_TAG}:" })
+        on_scheduled_task(xb_api.ScheduledTask { task_id: 5, due_tick: 40, tag: "${TIP_TASK_TAG}_extra:42" })
+        on_scheduled_task(xb_api.ScheduledTask { task_id: 6, due_tick: 40, tag: "${TIP_TASK_TAG}:99999999999999999999999999" })
+    }
+
+    let sent_len = std.sync.Shared.with_mutex(players) { p => p.sent.len() }
+    let sent0 = std.sync.Shared.with_mutex(players) { p =>
+        if (p.sent.len() == 1) { p.sent[0].clone() } else { "" }
+    }
+    std.sync.Shared.release_mutex(move players)
+    assert sent_len == 1
+    assert sent0 == "42:Tip: try /welcome, /stats, or /tag!"
+}

@@ -1,0 +1,277 @@
+/// Spawner, Beacon, Conduit, Sign, and Jukebox block entity logic.
+/// Zero host capabilities (`caps: []`).
+namespace xb_block_entities
+
+pub const BEACON_PULSE_INTERVAL: u64 = 80u64
+pub const BEACON_MAX_LEVELS: i32 = 4
+pub const CONDUIT_MIN_FRAME_BLOCKS: u8 = 16u8
+pub const CONDUIT_FULL_FRAME_BLOCKS: u8 = 42u8
+
+/// Request emitted when a spawner reaches delay 0 with a nearby player and room below `max_nearby`.
+pub struct SpawnerSpawnRequest {
+    pub pos: xb_math.BlockPos,
+    pub entity_type: str,
+    pub count: i16,
+    pub spawn_range: i16,
+    /// `SpawnData.entity` as saved; empty when only the type is known.
+    pub entity_nbt: xb_nbt.NbtCompound,
+}
+
+/// Effect pulse emitted by an active beacon every 80 ticks.
+@derive(Copy, Eq, Show)
+pub struct BeaconEffectPulse {
+    pub pos: xb_math.BlockPos,
+    pub levels: u8,
+    pub primary: Option<u8>,
+    pub secondary: Option<u8>,
+    pub range_blocks: u32,
+}
+
+priv fn contains_state(states: [u32], target: u32) -> bool {
+    for i in 0..states.len() {
+        if states[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Ticks a monster spawner by 1 game tick.
+/// Only counts down when `has_nearby_player` is `true`.
+/// When `delay` reaches `<= 0`, resets delay uniformly in `[min_delay, max_delay)` and emits a
+/// spawn request if `nearby_matching < max_nearby`.
+pub fn tick_spawner_be(
+    mut sp: SpawnerBe,
+    has_nearby_player: bool,
+    nearby_matching: u32,
+    mut rng: xb_rng.LegacyRandom,
+) -> Option<SpawnerSpawnRequest> {
+    if !has_nearby_player {
+        return .None
+    }
+    if sp.delay > 0i16 {
+        sp.delay -= 1i16
+        if sp.delay > 0i16 {
+            return .None
+        }
+    }
+    let min_d = if sp.min_delay < 0i16 { 0 } else { sp.min_delay.to_i32() }
+    let max_d = if sp.max_delay < sp.min_delay { min_d } else { sp.max_delay.to_i32() }
+    if max_d <= min_d {
+        sp.delay = min_d.to_i16()
+    } else {
+        sp.delay = (min_d + rng.next_int_bounded(max_d - min_d)).to_i16()
+    }
+    if sp.max_nearby >= 0i16 && nearby_matching >= sp.max_nearby.to_u32() {
+        return .None
+    }
+    .Some(SpawnerSpawnRequest {
+        pos: xb_math.BlockPos.ZERO,
+        entity_type: sp.entity_type.clone(),
+        count: sp.spawn_count,
+        spawn_range: sp.spawn_range,
+        entity_nbt: sp.spawn_data.get_compound("entity") ?? xb_nbt.NbtCompound.new(),
+    })
+}
+
+/// Computes beacon pyramid level `0..=4` by checking 3x3, 5x5, 7x7, and 9x9 layers below `pos`.
+pub fn recompute_beacon_pyramid(
+    mut b: BeaconBe,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    valid_base_states: [u32],
+) -> u8 {
+    let levels: u8 = 0u8
+    if valid_base_states.is_empty() {
+        b.levels = 0u8
+        return 0u8
+    }
+    let layer: i32 = 1
+    while layer <= BEACON_MAX_LEVELS {
+        let y = pos.y - layer
+        let ok = true
+        let dx: i32 = -layer
+        while dx <= layer && ok {
+            let dz: i32 = -layer
+            while dz <= layer && ok {
+                let st = world.get_block(xb_math.BlockPos.new(pos.x + dx, y, pos.z + dz))
+                if !contains_state(valid_base_states, st) {
+                    ok = false
+                }
+                dz += 1
+            }
+            dx += 1
+        }
+        if !ok {
+            break
+        }
+        levels = layer.to_u8()
+        layer += 1
+    }
+    b.levels = levels
+    levels
+}
+
+/// Vanilla beacon effect range in blocks (`levels * 10 + 10` for levels 1..=4).
+pub fn beacon_range_blocks(levels: u8) -> u32 {
+    if levels == 0u8 { 0u32 } else { levels.to_u32() * 10u32 + 10u32 }
+}
+
+/// Emits a `BeaconEffectPulse` every 80 ticks when the beacon has `levels > 0` and a primary effect.
+pub fn tick_beacon_be(
+    b: BeaconBe,
+    pos: xb_math.BlockPos,
+    current_tick: u64,
+) -> Option<BeaconEffectPulse> {
+    if current_tick % BEACON_PULSE_INTERVAL != 0u64 {
+        return .None
+    }
+    if b.levels == 0u8 || b.primary_effect.is_none() {
+        return .None
+    }
+    .Some(BeaconEffectPulse {
+        pos,
+        levels: b.levels,
+        primary: b.primary_effect,
+        secondary: b.secondary_effect,
+        range_blocks: beacon_range_blocks(b.levels),
+    })
+}
+
+/// Recomputes conduit frame block count (max 42) and activation state from the world.
+/// If `water_states` is non-empty, all 26 surrounding blocks in the 3x3x3 box must be water.
+pub fn recompute_conduit_frame(
+    mut c: ConduitBe,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    frame_states: [u32],
+    water_states: [u32],
+) -> bool {
+    let has_water = true
+    if !water_states.is_empty() {
+        let dx: i32 = -1
+        while dx <= 1 {
+            let dy: i32 = -1
+            while dy <= 1 {
+                let dz: i32 = -1
+                while dz <= 1 {
+                    if dx != 0 || dy != 0 || dz != 0 {
+                        let st = world.get_block(xb_math.BlockPos.new(pos.x + dx, pos.y + dy, pos.z + dz))
+                        if !contains_state(water_states, st) {
+                            has_water = false
+                        }
+                    }
+                    dz += 1
+                }
+                dy += 1
+            }
+            dx += 1
+        }
+    }
+
+    let count: u8 = 0u8
+    if !frame_states.is_empty() {
+        let dx: i32 = -2
+        while dx <= 2 {
+            let dy: i32 = -2
+            while dy <= 2 {
+                let dz: i32 = -2
+                while dz <= 2 {
+                    let ax = if dx < 0 { -dx } else { dx }
+                    let ay = if dy < 0 { -dy } else { dy }
+                    let az = if dz < 0 { -dz } else { dz }
+                    let on_ring = (ax == 2 || ay == 2 || az == 2) && (dx == 0 || dy == 0 || dz == 0)
+                    if on_ring {
+                        let st = world.get_block(xb_math.BlockPos.new(pos.x + dx, pos.y + dy, pos.z + dz))
+                        if contains_state(frame_states, st) {
+                            count += 1u8
+                        }
+                    }
+                    dz += 1
+                }
+                dy += 1
+            }
+            dx += 1
+        }
+    }
+
+    c.frame_blocks = count
+    c.active = has_water && count >= CONDUIT_MIN_FRAME_BLOCKS
+    c.hunting_range = if c.active && count >= CONDUIT_FULL_FRAME_BLOCKS { 8u8 } else { 0u8 }
+    c.active
+}
+
+/// Vanilla conduit power effect radius in blocks (`(frame_blocks / 7) * 16` when active).
+pub fn conduit_power_range(c: ConduitBe) -> u32 {
+    if !c.active { 0u32 } else { (c.frame_blocks.to_u32() / 7u32) * 16u32 }
+}
+
+/// Returns jukebox comparator signal (`0` when empty, `1..=15` when holding a disc).
+pub fn jukebox_comparator_signal(j: JukeboxBe) -> u8 {
+    if xb_menu.is_empty(j.record_item) {
+        return 0u8
+    }
+    if j.comparator_signal == 0u8 {
+        1u8
+    } else if j.comparator_signal > 15u8 {
+        15u8
+    } else {
+        j.comparator_signal
+    }
+}
+
+/// Inserts a record into a jukebox, resetting song elapsed ticks and starting playback.
+pub fn jukebox_insert_record(mut j: JukeboxBe, move record: xb_menu.ItemStack, signal: u8) {
+    j.record_item = move record
+    j.ticks_since_song_started = 0u64
+    j.playing = !xb_menu.is_empty(j.record_item)
+    j.comparator_signal = if !j.playing {
+        0u8
+    } else if signal == 0u8 {
+        1u8
+    } else if signal > 15u8 {
+        15u8
+    } else {
+        signal
+    }
+}
+
+/// Ejects the currently held record from a jukebox and stops playback.
+pub fn jukebox_eject_record(mut j: JukeboxBe) -> xb_menu.ItemStack {
+    j.playing = false
+    j.ticks_since_song_started = 0u64
+    j.comparator_signal = 0u8
+    std.mem.replace(mut j.record_item, xb_menu.ItemStack.empty())
+}
+
+/// Advances a playing jukebox by 1 tick. Returns `true` if a song tick elapsed.
+pub fn tick_jukebox_be(mut j: JukeboxBe) -> bool {
+    if !xb_menu.is_empty(j.record_item) && j.playing {
+        j.ticks_since_song_started += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+/// Updates one line (`0..4`) on either side of a sign. Returns `false` if waxed or out of range.
+pub fn sign_set_line(mut s: SignBe, back: bool, idx: u64, move text: str) -> bool {
+    if s.waxed || idx >= SIGN_LINES {
+        return false
+    }
+    if back {
+        s.back_lines[idx] = move text
+    } else {
+        s.front_lines[idx] = move text
+    }
+    true
+}
+
+/// Applies honeycomb wax to a sign. Returns `true` if the sign transitioned from unwaxed to waxed.
+pub fn sign_wax(mut s: SignBe) -> bool {
+    if s.waxed {
+        return false
+    }
+    s.waxed = true
+    true
+}

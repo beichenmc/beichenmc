@@ -1,0 +1,327 @@
+/// Vanilla MC 26.4.1 aquatic mob behaviors:
+/// Dolphin, Axolotl, Squid/Glow Squid, and Turtle.
+/// Pure capability-free (`caps: []`) simulation module.
+namespace xb_mobs
+
+priv fn amb_aq_strip_ns(name: str) -> str {
+    if name.starts_with("minecraft:") {
+        let out = ""
+        out.push(name[10..name.len()])
+        return out
+    }
+    name.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Dolphin
+// ---------------------------------------------------------------------------
+
+pub const DOLPHIN_MAX_MOISTURE: i32 = 2400
+pub const DOLPHIN_GRACE_RANGE: f64 = 9.0
+pub const DOLPHIN_GRACE_DURATION: u16 = 100u16
+pub const DOLPHIN_GRACE_COOLDOWN: u8 = 20u8
+
+@derive(Copy, Eq, Show)
+pub struct DolphinState {
+    pub treasure_pos: Option<xb_math.BlockPos>,
+    pub moisture: i32,
+    pub got_fish: bool,
+    pub grace_cooldown: u8,
+}
+
+pub fn DolphinState.new() -> DolphinState {
+    DolphinState {
+        treasure_pos: .None,
+        moisture: DOLPHIN_MAX_MOISTURE,
+        got_fish: false,
+        grace_cooldown: 0u8,
+    }
+}
+
+/// Feeding raw cod or salmon motivates the dolphin to lead toward the nearest treasure.
+pub fn dolphin_feed_fish(
+    mut d: DolphinState,
+    item_name: str,
+    nearest_treasure: Option<xb_math.BlockPos>,
+) -> bool {
+    let bare = amb_aq_strip_ns(item_name)
+    if bare != "cod" && bare != "salmon" {
+        return false
+    }
+    d.got_fish = true
+    d.treasure_pos = nearest_treasure
+    true
+}
+
+/// Returns whether a swimming player within 9 blocks should receive Dolphin's Grace (100 ticks).
+pub fn dolphin_should_grant_grace(swimming_player: bool, dist_sq: f64, cooldown: u8) -> bool {
+    swimming_player && cooldown == 0u8 && dist_sq <= DOLPHIN_GRACE_RANGE * DOLPHIN_GRACE_RANGE
+}
+
+/// Advances dolphin moisture and grace cooldown. Returns `true` when taking dry-out damage (1.0 HP).
+pub fn dolphin_tick(mut d: DolphinState, in_water_or_rain: bool) -> bool {
+    if d.grace_cooldown > 0u8 {
+        d.grace_cooldown -= 1u8
+    }
+    if in_water_or_rain {
+        d.moisture = DOLPHIN_MAX_MOISTURE
+        return false
+    }
+    d.moisture -= 1
+    d.moisture <= 0
+}
+
+// ---------------------------------------------------------------------------
+// Axolotl
+// ---------------------------------------------------------------------------
+
+pub const AXOLOTL_PLAY_DEAD_MAX_TICKS: u16 = 200u16
+pub const AXOLOTL_MAX_AIR_TICKS: i32 = 6000
+pub const AXOLOTL_RARE_BLUE_CHANCE: i32 = 1200
+pub const AXOLOTL_REGEN_BASE_TICKS: i32 = 100
+pub const AXOLOTL_REGEN_MAX_TICKS: i32 = 2400
+
+@derive(Copy, Eq, Hash, Show)
+pub enum AxolotlVariant {
+    Lucy
+    Wild
+    Gold
+    Cyan
+    Blue
+}
+
+@derive(Copy, Eq, Show)
+pub struct AxolotlState {
+    pub variant: AxolotlVariant,
+    pub air_ticks: i32,
+    pub play_dead_ticks: u16,
+    pub bucketable: bool,
+}
+
+pub fn AxolotlState.new(variant: AxolotlVariant) -> AxolotlState {
+    AxolotlState {
+        variant,
+        air_ticks: AXOLOTL_MAX_AIR_TICKS,
+        play_dead_ticks: 0u16,
+        bucketable: true,
+    }
+}
+
+/// Picks a spawn variant: 1/1200 rare Blue, otherwise uniform common variant.
+pub fn axolotl_pick_spawn_variant(mut rng: xb_rng.LegacyRandom) -> AxolotlVariant {
+    if rng.next_int_bounded(AXOLOTL_RARE_BLUE_CHANCE) == 0 {
+        return .Blue
+    }
+    match rng.next_int_bounded(4) {
+        0 => .Lucy,
+        1 => .Wild,
+        2 => .Gold,
+        _ => .Cyan,
+    }
+}
+
+/// Whether the axolotl is currently untargetable while playing dead.
+pub fn axolotl_is_playing_dead(a: AxolotlState) -> bool {
+    a.play_dead_ticks > 0u16
+}
+
+/// Triggers play-dead on damage when in water, hit by an entity, and <50% HP or random 1/3 roll.
+pub fn axolotl_on_damage(
+    mut a: AxolotlState,
+    hp: f32,
+    max_hp: f32,
+    damage: f32,
+    in_water: bool,
+    from_entity: bool,
+    mut rng: xb_rng.LegacyRandom,
+) -> bool {
+    if !in_water || !from_entity || a.play_dead_ticks > 0u16 || max_hp <= 0.0f32 {
+        return false
+    }
+    let ratio = hp / max_hp
+    let r1 = rng.next_int_bounded(3)
+    let r2 = rng.next_int_bounded(3).to_f32()
+    if ratio < 0.5f32 || (r1 == 0 && r2 < damage) {
+        a.play_dead_ticks = AXOLOTL_PLAY_DEAD_MAX_TICKS
+        return true
+    }
+    false
+}
+
+/// Supporting effect granted when an axolotl assists a player kill:
+/// returns `(new_regen_duration_ticks, remove_mining_fatigue)`.
+pub fn axolotl_on_assisted_kill(existing_regen_ticks: i32) -> (i32, bool) {
+    let base = if existing_regen_ticks < 0 { 0 } else { existing_regen_ticks }
+    let next = base + AXOLOTL_REGEN_BASE_TICKS
+    let capped = if next > AXOLOTL_REGEN_MAX_TICKS { AXOLOTL_REGEN_MAX_TICKS } else { next }
+    (capped, true)
+}
+
+/// Advances axolotl play-dead and air supply timers. Returns `true` when taking dry-out damage (2.0 HP).
+pub fn axolotl_tick(mut a: AxolotlState, in_water_or_rain: bool) -> bool {
+    if a.play_dead_ticks > 0u16 {
+        a.play_dead_ticks -= 1u16
+    }
+    if in_water_or_rain {
+        a.air_ticks = AXOLOTL_MAX_AIR_TICKS
+        return false
+    }
+    a.air_ticks -= 1
+    if a.air_ticks <= -20 {
+        a.air_ticks = 0
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Squid & Glow Squid
+// ---------------------------------------------------------------------------
+
+pub const SQUID_FLEE_TICKS: u8 = 40u8
+pub const GLOW_SQUID_DARK_TICKS: u16 = 100u16
+
+@derive(Copy, Eq, Show)
+pub struct SquidState {
+    pub flee_vx: f64,
+    pub flee_vy: f64,
+    pub flee_vz: f64,
+    pub dark_ticks_remaining: u16,
+    pub flee_ticks: u8,
+    pub is_glow: bool,
+}
+
+pub fn SquidState.new(is_glow: bool) -> SquidState {
+    SquidState {
+        flee_vx: 0.0,
+        flee_vy: 0.0,
+        flee_vz: 0.0,
+        dark_ticks_remaining: 0u16,
+        flee_ticks: 0u8,
+        is_glow,
+    }
+}
+
+/// Triggers flee burst away from attacker and returns the ink particle id.
+/// Glow squids additionally turn dark for 100 ticks.
+pub fn squid_on_hurt(
+    mut s: SquidState,
+    squid_x: f64,
+    squid_y: f64,
+    squid_z: f64,
+    attacker_x: f64,
+    attacker_y: f64,
+    attacker_z: f64,
+) -> str {
+    let dx = squid_x - attacker_x
+    let dy = squid_y - attacker_y
+    let dz = squid_z - attacker_z
+    let len_sq = dx * dx + dy * dy + dz * dz
+    if len_sq > 1.0e-9 {
+        let inv = 0.25 / len_sq.sqrt()
+        s.flee_vx = dx * inv
+        s.flee_vy = dy * inv
+        s.flee_vz = dz * inv
+    } else {
+        s.flee_vx = 0.0
+        s.flee_vy = 0.25
+        s.flee_vz = 0.0
+    }
+    s.flee_ticks = SQUID_FLEE_TICKS
+    if s.is_glow {
+        s.dark_ticks_remaining = GLOW_SQUID_DARK_TICKS
+        return "minecraft:glow_squid_ink"
+    }
+    "minecraft:squid_ink"
+}
+
+/// Advances squid flee and glow-squid dark timers.
+pub fn squid_tick(mut s: SquidState) {
+    if s.flee_ticks > 0u8 {
+        s.flee_ticks -= 1u8
+        if s.flee_ticks == 0u8 {
+            s.flee_vx = 0.0
+            s.flee_vy = 0.0
+            s.flee_vz = 0.0
+        }
+    }
+    if s.dark_ticks_remaining > 0u16 {
+        s.dark_ticks_remaining -= 1u16
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Turtle
+// ---------------------------------------------------------------------------
+
+pub const TURTLE_LAY_EGG_TICKS: u16 = 200u16
+
+@derive(Copy, Eq, Show)
+pub struct TurtleState {
+    pub home_pos: xb_math.BlockPos,
+    pub travel_pos: Option<xb_math.BlockPos>,
+    pub lay_egg_counter: u16,
+    pub has_egg: bool,
+    pub laying_egg: bool,
+    pub going_home: bool,
+}
+
+pub fn TurtleState.new(home_pos: xb_math.BlockPos) -> TurtleState {
+    TurtleState {
+        home_pos,
+        travel_pos: .None,
+        lay_egg_counter: 0u16,
+        has_egg: false,
+        laying_egg: false,
+        going_home: false,
+    }
+}
+
+/// Item dropped when a baby turtle matures into an adult.
+pub fn turtle_on_grow_up() -> str {
+    "minecraft:turtle_scute"
+}
+
+/// Begins digging to lay eggs when on sand at the home beach.
+pub fn turtle_start_laying(mut t: TurtleState, on_sand: bool) -> bool {
+    if !t.has_egg || !on_sand || t.laying_egg {
+        return false
+    }
+    t.laying_egg = true
+    t.lay_egg_counter = 0u16
+    true
+}
+
+/// Advances egg-laying timer. Returns `1..=4` eggs placed when the 200-tick dig completes, else `0`.
+pub fn turtle_tick(
+    mut t: TurtleState,
+    on_sand: bool,
+    mut rng: xb_rng.LegacyRandom,
+) -> u8 {
+    if !t.has_egg {
+        t.laying_egg = false
+        t.lay_egg_counter = 0u16
+        return 0u8
+    }
+    if !t.laying_egg {
+        if on_sand && t.going_home {
+            t.laying_egg = true
+            t.lay_egg_counter = 0u16
+        }
+        return 0u8
+    }
+    if !on_sand {
+        t.laying_egg = false
+        t.lay_egg_counter = 0u16
+        return 0u8
+    }
+    t.lay_egg_counter += 1u16
+    if t.lay_egg_counter >= TURTLE_LAY_EGG_TICKS {
+        t.has_egg = false
+        t.laying_egg = false
+        t.lay_egg_counter = 0u16
+        t.going_home = false
+        return (1 + rng.next_int_bounded(4)).to_u8()
+    }
+    0u8
+}

@@ -1,0 +1,4183 @@
+/// Vanilla MC 26.4.1 sparse block and sky lighting engine.
+/// Zero host capabilities (`caps: []`).
+namespace xb_light
+
+priv const LAYER_SKY: u8 = 0u8
+priv const LAYER_BLOCK: u8 = 1u8
+priv const NEG_INF: i32 = -2147483648i32
+priv const I32_MAX: i32 = 2147483647i32
+priv const PULL_LIGHT_IN: i64 = 1009i64
+priv const REMOVE_TOP_SKY_SOURCE: i64 = 1023i64
+priv const REMOVE_SKY_SOURCE: i64 = 991i64
+priv const ADD_SKY_SOURCE: i64 = 991i64
+priv const LONG_PHI: u64 = 0x9E3779B97F4A7C15u64
+priv const SECTION_ENTRIES: u64 = 4096u64
+
+/// Dirty light section bitmasks produced since the last `take_dirty_chunks` call.
+/// Bit `i` corresponds to light section `i` (`0` = below world, `1..=sections` = block sections,
+/// `sections + 1` = above world).
+@derive(Copy, Eq, Show)
+pub struct DirtyLightChunk {
+    pub pos: xb_math.ChunkPos,
+    pub sky_mask: u64,
+    pub block_mask: u64,
+}
+
+/// Raw affected section emitted by the sparse engine before wire-mask filtering.
+@derive(Copy, Eq, Show)
+pub struct AffectedSection {
+    pub section_x: i32,
+    pub section_y: i32,
+    pub section_z: i32,
+    pub is_sky: bool,
+}
+
+/// Optional preloaded 2048-byte `DataLayer` pair for one light section during `init_chunk_with_data`.
+pub struct SectionLightInput {
+    pub section_y: i32,
+    pub sky: Option<Vec<u8>>,
+    pub block: Option<Vec<u8>>,
+}
+
+// ---------------------------------------------------------------------------
+// Packed coordinates (vanilla BlockPos / SectionPos bit layout)
+// ---------------------------------------------------------------------------
+
+priv fn sign_extend(v: u64, bits: u64) -> i64 {
+    let m = (1u64 << bits) - 1u64
+    let x = v & m
+    let sign = 1u64 << (bits - 1u64)
+    if (x & sign) != 0u64 {
+        x.to_i64() - (1u64 << bits).to_i64()
+    } else {
+        x.to_i64()
+    }
+}
+
+priv fn block_node(x: i32, y: i32, z: i32) -> i64 {
+    let xu = x.cast_unsigned().to_u64() & 0x3FFFFFFu64
+    let zu = z.cast_unsigned().to_u64() & 0x3FFFFFFu64
+    let yu = y.cast_unsigned().to_u64() & 0xFFFu64
+    ((xu << 38u64) | (zu << 12u64) | yu).cast_signed()
+}
+
+priv fn node_x(n: i64) -> i32 {
+    sign_extend(n.cast_unsigned() >> 38u64, 26u64).to_i32()
+}
+
+priv fn node_y(n: i64) -> i32 {
+    sign_extend(n.cast_unsigned(), 12u64).to_i32()
+}
+
+priv fn node_z(n: i64) -> i32 {
+    sign_extend(n.cast_unsigned() >> 12u64, 26u64).to_i32()
+}
+
+priv fn sec_node(x: i32, y: i32, z: i32) -> i64 {
+    let xu = x.cast_unsigned().to_u64() & 0x3FFFFFu64
+    let zu = z.cast_unsigned().to_u64() & 0x3FFFFFu64
+    let yu = y.cast_unsigned().to_u64() & 0xFFFFFu64
+    ((xu << 42u64) | (zu << 20u64) | yu).cast_signed()
+}
+
+priv fn sec_x(n: i64) -> i32 {
+    sign_extend(n.cast_unsigned() >> 42u64, 22u64).to_i32()
+}
+
+priv fn sec_y(n: i64) -> i32 {
+    sign_extend(n.cast_unsigned(), 20u64).to_i32()
+}
+
+priv fn sec_z(n: i64) -> i32 {
+    sign_extend(n.cast_unsigned() >> 20u64, 22u64).to_i32()
+}
+
+priv fn sec_of_block(n: i64) -> i64 {
+    sec_node(node_x(n) >> 4i32, node_y(n) >> 4i32, node_z(n) >> 4i32)
+}
+
+priv fn zero_node(n: i64) -> i64 {
+    sec_node(sec_x(n), 0i32, sec_z(n))
+}
+
+priv fn zero_node_of(x: i32, z: i32) -> i64 {
+    sec_node(x, 0i32, z)
+}
+
+priv fn sec_offset(n: i64, dx: i32, dy: i32, dz: i32) -> i64 {
+    sec_node(sec_x(n) + dx, sec_y(n) + dy, sec_z(n) + dz)
+}
+
+@overflow(wrap)
+priv fn chunk_pack(x: i32, z: i32) -> i64 {
+    (x.cast_unsigned().to_u64() | (z.cast_unsigned().to_u64() << 32u64)).cast_signed()
+}
+
+@overflow(wrap)
+priv fn chunk_unpack_x(p: i64) -> i32 {
+    (p.cast_unsigned() & 0xFFFFFFFFu64).to_u32().cast_signed()
+}
+
+@overflow(wrap)
+priv fn chunk_unpack_z(p: i64) -> i32 {
+    (p.cast_unsigned() >> 32u64).to_u32().cast_signed()
+}
+
+@overflow(wrap)
+priv fn light_sec_bit(light_sec: u64) -> u64 {
+    if light_sec < 64u64 {
+        1u64 << light_sec
+    } else {
+        0u64
+    }
+}
+
+priv fn node_offset(n: i64, d: u8) -> i64 {
+    let x = node_x(n)
+    let y = node_y(n)
+    let z = node_z(n)
+    if d == 0u8 {
+        block_node(x, y - 1i32, z)
+    } else if d == 1u8 {
+        block_node(x, y + 1i32, z)
+    } else if d == 2u8 {
+        block_node(x, y, z - 1i32)
+    } else if d == 3u8 {
+        block_node(x, y, z + 1i32)
+    } else if d == 4u8 {
+        block_node(x - 1i32, y, z)
+    } else {
+        block_node(x + 1i32, y, z)
+    }
+}
+
+priv fn local_index(node: i64) -> u64 {
+    (((node_y(node) & 15i32).to_u64()) << 8u64)
+        | (((node_z(node) & 15i32).to_u64()) << 4u64)
+        | ((node_x(node) & 15i32).to_u64())
+}
+
+// ---------------------------------------------------------------------------
+// QueueEntry bit packing
+// ---------------------------------------------------------------------------
+
+priv fn with_level(entry: i64, level: i32) -> i64 {
+    (entry & -16i64) | (level & 15i32).to_i64()
+}
+
+priv fn decrease_all(level: i32) -> i64 {
+    with_level(1008i64, level)
+}
+
+priv fn decrease_skip(level: i32, d: u8) -> i64 {
+    let base = 1008i64 & (-1i64 ^ (1i64 << (d.to_i64() + 4i64)))
+    with_level(base, level)
+}
+
+priv fn increase_skip(level: i32, from_empty: bool, d: u8) -> i64 {
+    let base0 = 1008i64 & (-1i64 ^ (1i64 << (d.to_i64() + 4i64)))
+    let base = if from_empty { base0 | 1024i64 } else { base0 }
+    with_level(base, level)
+}
+
+priv fn increase_only(level: i32, from_empty: bool, d: u8) -> i64 {
+    let base0 = if from_empty { 1024i64 } else { 0i64 }
+    let base = base0 | (1i64 << (d.to_i64() + 4i64))
+    with_level(base, level)
+}
+
+priv fn increase_emission(level: i32, from_empty: bool) -> i64 {
+    let base0 = 1008i64 | 2048i64
+    let base = if from_empty { base0 | 1024i64 } else { base0 }
+    with_level(base, level)
+}
+
+priv fn sky_source(down: bool, north: bool, south: bool, west: bool, east: bool) -> i64 {
+    let e = with_level(0i64, 15i32)
+    let e1 = if down { e | (1i64 << 4i64) } else { e }
+    let e2 = if north { e1 | (1i64 << 6i64) } else { e1 }
+    let e3 = if south { e2 | (1i64 << 7i64) } else { e2 }
+    let e4 = if west { e3 | (1i64 << 8i64) } else { e3 }
+    if east { e4 | (1i64 << 9i64) } else { e4 }
+}
+
+priv fn from_level(entry: i64) -> i32 {
+    (entry & 15i64).to_i32()
+}
+
+priv fn is_from_empty_shape(entry: i64) -> bool {
+    (entry & 1024i64) != 0i64
+}
+
+priv fn is_increase_from_emission(entry: i64) -> bool {
+    (entry & 2048i64) != 0i64
+}
+
+priv fn should_propagate(entry: i64, d: u8) -> bool {
+    (entry & (1i64 << (d.to_i64() + 4i64))) != 0i64
+}
+
+// ---------------------------------------------------------------------------
+// Sparse DataLayer storage
+//   kind = 0: absent
+//   kind = 1: empty (logical all-0, unallocated)
+//   kind = 2: filled (uniform non-zero nibble in `fill`, unallocated)
+//   kind = 3: cleared-empty (logical all-0 written with 0 while empty)
+//   kind = 4: materialized (2048-byte `data`)
+// ---------------------------------------------------------------------------
+
+priv struct SparseLayer {
+    kind: u8,
+    fill: u8,
+    data: Vec<u8>,
+}
+
+priv fn layer_absent() -> SparseLayer {
+    SparseLayer { kind: 0u8, fill: 0u8, data: Vec.new() }
+}
+
+priv fn layer_empty() -> SparseLayer {
+    SparseLayer { kind: 1u8, fill: 0u8, data: Vec.new() }
+}
+
+priv fn layer_filled(v: u8) -> SparseLayer {
+    SparseLayer { kind: 2u8, fill: v & 15u8, data: Vec.new() }
+}
+
+priv fn layer_exists(l: view SparseLayer) -> bool {
+    l.kind != 0u8
+}
+
+priv fn layer_is_empty(l: view SparseLayer) -> bool {
+    l.kind == 1u8
+}
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn layer_copy(l: view SparseLayer) -> SparseLayer {
+    SparseLayer { kind: l.kind, fill: l.fill, data: clone_bytes(l.data.view_of()) }
+}
+
+priv fn layer_get(l: view SparseLayer, idx: u64) -> u8 {
+    let k = l.kind
+    if k == 0u8 || k == 1u8 || k == 3u8 {
+        return 0u8
+    }
+    if k == 2u8 {
+        return l.fill
+    }
+    let b = l.data[idx >> 1u64]
+    if (idx & 1u64) == 0u64 {
+        b & 0x0Fu8
+    } else {
+        (b >> 4u8) & 0x0Fu8
+    }
+}
+
+priv fn layer_materialize(mut l: SparseLayer) {
+    if l.kind != 4u8 {
+        let fv = if l.kind == 2u8 { l.fill } else { 0u8 }
+        let p = fv | (fv << 4u8)
+        l.data = xb_world_core.new_light_layer(p)
+        l.kind = 4u8
+    }
+}
+
+priv fn layer_set(mut l: SparseLayer, idx: u64, val: u8) {
+    let v = val & 15u8
+    if v == 0u8 && (l.kind == 1u8 || l.kind == 3u8) {
+        l.kind = 3u8
+        l.fill = 0u8
+        l.data = Vec.new()
+        return
+    }
+    layer_materialize(mut l)
+    let pos = idx >> 1u64
+    let sh = ((idx & 1u64) * 4u64).to_u8()
+    let b = l.data[pos]
+    let mask = (0x0Fu8 << sh) ^ 0xFFu8
+    l.data[pos] = (b & mask) | (v << sh)
+}
+
+priv fn layer_fill(mut l: SparseLayer, v: u8) {
+    let vv = v & 15u8
+    if vv == 0u8 {
+        l.kind = 1u8
+        l.fill = 0u8
+        l.data = Vec.new()
+    } else {
+        l.kind = 2u8
+        l.fill = vv
+        l.data = Vec.new()
+    }
+}
+
+priv fn repeat_first_layer(l: view SparseLayer) -> SparseLayer {
+    if l.kind != 4u8 {
+        return layer_copy(l)
+    }
+    let out: Vec<u8> = Vec.with_capacity(xb_world_core.LIGHT_LAYER_BYTES)
+    for _ in 0..16u64 {
+        for j in 0..128u64 {
+            out.push(l.data[j])
+        }
+    }
+    SparseLayer { kind: 4u8, fill: 0u8, data: out }
+}
+
+priv fn all_ff(l: view SparseLayer) -> bool {
+    if l.kind != 4u8 {
+        return false
+    }
+    l.data.len() == xb_world_core.LIGHT_LAYER_BYTES && xb_world_core.is_all_full_light(l.data.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Open-addressing i64 NodeSet preserving fastutil drain order
+// ---------------------------------------------------------------------------
+
+priv struct NodeSet {
+    key: Vec<i64>,
+    has_null: bool,
+    size: u64,
+}
+
+priv fn zeros_i64(n: u64) -> Vec<i64> {
+    let v: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        v.push(0i64)
+    }
+    v
+}
+
+priv fn nodeset_new() -> NodeSet {
+    NodeSet { key: zeros_i64(1024u64), has_null: false, size: 0u64 }
+}
+
+@overflow(wrap)
+priv fn mix_node(x: i64) -> u64 {
+    let h = x.cast_unsigned() * LONG_PHI
+    let h1 = h ^ (h >> 32u64)
+    h1 ^ (h1 >> 16u64)
+}
+
+priv fn nodeset_array_size(expected: u64) -> u64 {
+    let need = expected * 2u64
+    if need < 2u64 {
+        need = 2u64
+    }
+    let n = 1u64
+    while n < need {
+        n = n << 1u64
+    }
+    n
+}
+
+priv fn nodeset_rehash(mut ns: NodeSet, new_n: u64) {
+    let old = std.mem.replace(mut ns.key, zeros_i64(new_n))
+    let mask = new_n - 1u64
+    let i = old.len()
+    while i > 0u64 {
+        i -= 1u64
+        let k = old[i]
+        if k != 0i64 {
+            let pos = mix_node(k) & mask
+            while ns.key[pos] != 0i64 {
+                pos = (pos + 1u64) & mask
+            }
+            ns.key[pos] = k
+        }
+    }
+}
+
+priv fn nodeset_add(mut ns: NodeSet, k: i64) {
+    if k == 0i64 {
+        if ns.has_null {
+            return
+        }
+        ns.has_null = true
+    } else {
+        let mask = ns.key.len() - 1u64
+        let pos = mix_node(k) & mask
+        while ns.key[pos] != 0i64 {
+            if ns.key[pos] == k {
+                return
+            }
+            pos = (pos + 1u64) & mask
+        }
+        ns.key[pos] = k
+    }
+    if ns.size >= ns.key.len() / 2u64 {
+        ns.size += 1u64
+        let new_n = nodeset_array_size(ns.size + 1u64)
+        nodeset_rehash(mut ns, new_n)
+    } else {
+        ns.size += 1u64
+    }
+}
+
+priv fn nodeset_clear_trim(mut ns: NodeSet) {
+    let need = 1024u64
+    if ns.key.len() > need {
+        ns.key = zeros_i64(need)
+    } else {
+        for i in 0..ns.key.len() {
+            ns.key[i] = 0i64
+        }
+    }
+    ns.has_null = false
+    ns.size = 0u64
+}
+
+priv fn nodeset_drain(mut ns: NodeSet) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(ns.size)
+    let i = ns.key.len()
+    while i > 0u64 {
+        i -= 1u64
+        let k = ns.key[i]
+        if k != 0i64 {
+            out.push(k)
+        }
+    }
+    if ns.has_null {
+        out.push(0i64)
+    }
+    nodeset_clear_trim(mut ns)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Per-chunk sky-source height cache (no block arrays duplicated from WorldMap)
+// ---------------------------------------------------------------------------
+
+priv struct SkyChunkData {
+    sky_raw: Vec<i32>,
+    sky_populated: bool,
+}
+
+priv fn empty_sky_chunk(min_y_src: i32, has_skylight: bool) -> SkyChunkData {
+    if !has_skylight {
+        return SkyChunkData { sky_raw: Vec.new(), sky_populated: false }
+    }
+    let sky_raw: Vec<i32> = Vec.with_capacity(256u64)
+    for _ in 0..256u64 {
+        sky_raw.push(min_y_src)
+    }
+    SkyChunkData { sky_raw, sky_populated: false }
+}
+
+priv fn sky_raw_lowest(sc: view SkyChunkData, min_y_src: i32, x: u64, z: u64) -> i32 {
+    if sc.sky_raw.len() < 256u64 {
+        return NEG_INF
+    }
+    let v = sc.sky_raw[z * 16u64 + x]
+    if v == min_y_src { NEG_INF } else { v }
+}
+
+priv fn fill_sky_from_column(
+    col: xb_world_core.ChunkColumn,
+    min_section: i32,
+    section_count: i32,
+    min_y_src: i32,
+    opacity: LightOpacityTable,
+) -> SkyChunkData {
+    let col_secs = col.sections.len()
+    let top_idx: i32 = -1i32
+    let i: i32 = section_count - 1i32
+    while i >= 0i32 {
+        let iu = i.to_u64()
+        if iu < col_secs && !col.sections[iu].has_only_air() {
+            top_idx = i
+            break
+        }
+        i -= 1i32
+    }
+    let sky_raw: Vec<i32> = Vec.with_capacity(256u64)
+    for _ in 0..256u64 {
+        sky_raw.push(min_y_src)
+    }
+    if top_idx < 0i32 {
+        return SkyChunkData { sky_raw, sky_populated: false }
+    }
+    let air_raw = opacity.raw(0u32)
+    for col_i in 0..256u64 {
+        let x = col_i & 15u64
+        let z = col_i >> 4u64
+        let top_y = (min_section + top_idx + 1i32) * 16i32
+        let top_raw = air_raw
+        let found = min_y_src
+        let hit = false
+        let si = top_idx
+        while si >= 0i32 {
+            let siu = si.to_u64()
+            if siu < col_secs && !col.sections[siu].has_only_air() {
+                let sec = col.sections[siu]
+                let yy: i32 = 15i32
+                while yy >= 0i32 {
+                    let bs = sec.get_block(x, yy.to_u64(), z)
+                    let bs_raw = opacity.raw(bs)
+                    if opacity_edge_occludes(top_raw, bs_raw) {
+                        found = top_y
+                        hit = true
+                        break
+                    }
+                    top_raw = bs_raw
+                    top_y -= 1i32
+                    yy -= 1i32
+                }
+                if hit {
+                    break
+                }
+            } else {
+                top_raw = air_raw
+                top_y = (min_section + si) * 16i32
+            }
+            si -= 1i32
+        }
+        sky_raw[col_i] = found
+    }
+    SkyChunkData { sky_raw, sky_populated: true }
+}
+
+priv fn sky_set_raw(mut sc: SkyChunkData, min_y_src: i32, x: i32, z: i32, v: i32) {
+    if !sc.sky_populated && v == min_y_src {
+        return
+    }
+    sc.sky_populated = true
+    sc.sky_raw[(z * 16i32 + x).to_u64()] = v
+}
+
+priv fn find_lowest_below(
+    col: xb_world_core.ChunkColumn,
+    min_y_src: i32,
+    x: i32,
+    z: i32,
+    start_y: i32,
+    start_raw: u16,
+    opacity: LightOpacityTable,
+) -> i32 {
+    let lx = (x & 15i32).to_u64()
+    let lz = (z & 15i32).to_u64()
+    let top_y = start_y
+    let top_raw = start_raw
+    let bottom_y = start_y - 1i32
+    while bottom_y >= min_y_src {
+        let bottom_raw = opacity.raw(col.get_block(lx, bottom_y, lz))
+        if opacity_edge_occludes(top_raw, bottom_raw) {
+            return top_y
+        }
+        top_raw = bottom_raw
+        top_y = bottom_y
+        bottom_y -= 1i32
+    }
+    min_y_src
+}
+
+priv fn sky_update_col(
+    mut sc: SkyChunkData,
+    col: xb_world_core.ChunkColumn,
+    min_y_src: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    opacity: LightOpacityTable,
+) {
+    let upper = y + 1i32
+    let current = sc.sky_raw[(z * 16i32 + x).to_u64()]
+    if upper < current {
+        return
+    }
+    let lx = x.to_u64()
+    let lz = z.to_u64()
+    let top_raw = opacity.raw(col.get_block(lx, y + 1i32, lz))
+    let middle_raw = opacity.raw(col.get_block(lx, y, lz))
+    let handled = false
+    if opacity_edge_occludes(top_raw, middle_raw) {
+        if y + 1i32 > current {
+            sky_set_raw(mut sc, min_y_src, x, z, y + 1i32)
+            handled = true
+        }
+    } else if y + 1i32 == current {
+        let v = find_lowest_below(col, min_y_src, x, z, y, middle_raw, opacity)
+        sky_set_raw(mut sc, min_y_src, x, z, v)
+        handled = true
+    }
+    if handled {
+        return
+    }
+    let bottom_raw = opacity.raw(col.get_block(lx, y - 1i32, lz))
+    if opacity_edge_occludes(middle_raw, bottom_raw) {
+        if y > current {
+            sky_set_raw(mut sc, min_y_src, x, z, y)
+        }
+    } else if y == current {
+        let v = find_lowest_below(col, min_y_src, x, z, y - 1i32, bottom_raw, opacity)
+        sky_set_raw(mut sc, min_y_src, x, z, v)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LightEngine & ChunkLightSeed
+// ---------------------------------------------------------------------------
+
+/// Single-source sparse block & sky lighting engine for Overworld, Nether, End, and parity probes.
+pub struct LightEngine {
+    min_y: i32,
+    max_y: i32,
+    section_count: u64,
+    section_count_i32: i32,
+    min_section: i32,
+    min_light_section: i32,
+    light_sections: i32,
+    min_y_src: i32,
+    has_skylight: bool,
+    probe_mode: bool,
+    opacity: LightOpacityTable,
+    loaded: Set<i64>,
+    lit: Set<i64>,
+    needs_source_sync: Set<i64>,
+    sky_chunks: Map<i64, SkyChunkData>,
+    chunk_views: Map<i64, xb_world_core.ChunkLightData>,
+    dirty_sky: Map<i64, u64>,
+    dirty_block: Map<i64, u64>,
+    sky_top_dirty: Set<i64>,
+    slot_sky: Map<i64, SparseLayer>,
+    slot_block: Map<i64, SparseLayer>,
+    s_nodes: NodeSet,
+    s_dec: Vec<i64>,
+    s_dec_head: u64,
+    s_inc: Vec<i64>,
+    s_inc_head: u64,
+    s_columns: Set<i64>,
+    s_queued: Map<i64, SparseLayer>,
+    s_deferred: Map<i64, SparseLayer>,
+    s_retained: Set<i64>,
+    s_to_remove: Set<i64>,
+    s_affected: Set<i64>,
+    s_current_lowest_y: i32,
+    s_top_sections: Map<i64, i32>,
+    s_pending_unretain: Set<i64>,
+    b_nodes: NodeSet,
+    b_dec: Vec<i64>,
+    b_dec_head: u64,
+    b_inc: Vec<i64>,
+    b_inc_head: u64,
+    b_columns: Set<i64>,
+    b_queued: Map<i64, SparseLayer>,
+    b_deferred: Map<i64, SparseLayer>,
+    b_retained: Set<i64>,
+    b_to_remove: Set<i64>,
+    b_affected: Set<i64>,
+    b_pending_unretain: Set<i64>,
+    section_states: Map<i64, i32>,
+}
+
+/// Pure per-column seed produced off-thread by `LightEngine.seed_chunk` and
+/// committed on the world thread via `LightEngine.commit_seed`.
+pub struct ChunkLightSeed {
+    sky_raw: Vec<i32>,
+    sky_populated: bool,
+    non_empty_secs: Vec<bool>,
+}
+
+priv fn new_engine_inner(
+    min_y: i32,
+    section_count: u64,
+    has_skylight: bool,
+    probe_mode: bool,
+    move opacity: LightOpacityTable,
+) -> LightEngine {
+    let sc_i32 = section_count.to_i32()
+    let max_y = min_y + (section_count * 16u64).to_i32()
+    let min_section = min_y >> 4i32
+    LightEngine {
+        min_y,
+        max_y,
+        section_count,
+        section_count_i32: sc_i32,
+        min_section,
+        min_light_section: min_section - 1i32,
+        light_sections: sc_i32 + 2i32,
+        min_y_src: min_y - 1i32,
+        has_skylight,
+        probe_mode,
+        opacity,
+        loaded: Set.new(),
+        lit: Set.new(),
+        needs_source_sync: Set.new(),
+        sky_chunks: Map.new(),
+        chunk_views: Map.new(),
+        dirty_sky: Map.new(),
+        dirty_block: Map.new(),
+        sky_top_dirty: Set.new(),
+        slot_sky: Map.new(),
+        slot_block: Map.new(),
+        s_nodes: nodeset_new(),
+        s_dec: Vec.new(),
+        s_dec_head: 0u64,
+        s_inc: Vec.new(),
+        s_inc_head: 0u64,
+        s_columns: Set.new(),
+        s_queued: Map.new(),
+        s_deferred: Map.new(),
+        s_retained: Set.new(),
+        s_to_remove: Set.new(),
+        s_affected: Set.new(),
+        s_current_lowest_y: I32_MAX,
+        s_top_sections: Map.new(),
+        s_pending_unretain: Set.new(),
+        b_nodes: nodeset_new(),
+        b_dec: Vec.new(),
+        b_dec_head: 0u64,
+        b_inc: Vec.new(),
+        b_inc_head: 0u64,
+        b_columns: Set.new(),
+        b_queued: Map.new(),
+        b_deferred: Map.new(),
+        b_retained: Set.new(),
+        b_to_remove: Set.new(),
+        b_affected: Set.new(),
+        b_pending_unretain: Set.new(),
+        section_states: Map.new(),
+    }
+}
+
+pub fn LightEngine.new(
+    min_y: i32,
+    section_count: u64,
+    has_skylight: bool,
+    move opacity: LightOpacityTable,
+) -> LightEngine {
+    new_engine_inner(min_y, section_count, has_skylight, false, move opacity)
+}
+
+/// Constructs a `LightEngine` using the exact same sparse update engine, but leaving
+/// raw affected sections for the caller to drain via `take_affected_sections` without
+/// maintaining wire-format `ChunkLightData` mirrors.
+pub fn LightEngine.new_deferred_sync(
+    min_y: i32,
+    section_count: u64,
+    has_skylight: bool,
+    move opacity: LightOpacityTable,
+) -> LightEngine {
+    new_engine_inner(min_y, section_count, has_skylight, true, move opacity)
+}
+
+pub fn LightEngine.overworld(move opacity: LightOpacityTable) -> LightEngine {
+    LightEngine.new(
+        xb_world_core.OVERWORLD_MIN_Y,
+        xb_world_core.OVERWORLD_SECTIONS,
+        true,
+        move opacity,
+    )
+}
+
+pub fn LightEngine.min_y(eng: LightEngine) -> i32 {
+    eng.min_y
+}
+
+pub fn LightEngine.max_y(eng: LightEngine) -> i32 {
+    eng.max_y
+}
+
+pub fn LightEngine.section_count(eng: LightEngine) -> u64 {
+    eng.section_count
+}
+
+pub fn LightEngine.has_skylight(eng: LightEngine) -> bool {
+    eng.has_skylight
+}
+
+pub fn LightEngine.loaded_chunk_count(eng: LightEngine) -> u64 {
+    eng.loaded.len()
+}
+
+pub fn LightEngine.is_chunk_loaded(eng: LightEngine, pos: xb_math.ChunkPos) -> bool {
+    eng.loaded.contains(pos.pack_long())
+}
+
+pub fn LightEngine.is_chunk_lit(eng: LightEngine, pos: xb_math.ChunkPos) -> bool {
+    eng.lit.contains(pos.pack_long())
+}
+
+// ---------------------------------------------------------------------------
+// Sparse layer accessors and section/column bookkeeping
+// ---------------------------------------------------------------------------
+
+priv fn light_idx(eng: LightEngine, sy: i32) -> Option<u64> {
+    let idx = sy - eng.min_light_section
+    if idx < 0i32 || idx >= eng.light_sections {
+        return .None
+    }
+    .Some(idx.to_u64())
+}
+
+priv fn layer_view_at(eng: LightEngine, layer: u8, node: i64) -> Option<view SparseLayer> {
+    if layer == LAYER_SKY {
+        match eng.slot_sky.get_view(node) {
+            .Some(l) => .Some(l),
+            .None => eng.s_deferred.get_view(node),
+        }
+    } else {
+        match eng.slot_block.get_view(node) {
+            .Some(l) => .Some(l),
+            .None => eng.b_deferred.get_view(node),
+        }
+    }
+}
+
+priv fn storing(eng: LightEngine, layer: u8, node: i64) -> bool {
+    if layer == LAYER_SKY {
+        eng.slot_sky.contains(node) || eng.s_deferred.contains(node)
+    } else {
+        eng.slot_block.contains(node) || eng.b_deferred.contains(node)
+    }
+}
+
+priv fn slot_read(eng: LightEngine, layer: u8, node: i64, idx: u64) -> Option<u8> {
+    if layer == LAYER_SKY {
+        match eng.slot_sky.get_view(node) {
+            .Some(l) => .Some(layer_get(l, idx)),
+            .None => match eng.s_deferred.get_view(node) {
+                .Some(l) => .Some(layer_get(l, idx)),
+                .None => .None,
+            },
+        }
+    } else {
+        match eng.slot_block.get_view(node) {
+            .Some(l) => .Some(layer_get(l, idx)),
+            .None => match eng.b_deferred.get_view(node) {
+                .Some(l) => .Some(layer_get(l, idx)),
+                .None => .None,
+            },
+        }
+    }
+}
+
+priv fn level_in(eng: LightEngine, layer: u8, node: i64) -> Option<i32> {
+    match slot_read(eng, layer, sec_of_block(node), local_index(node)) {
+        .Some(v) => .Some(v.to_i32()),
+        .None => .None,
+    }
+}
+
+priv fn slot_write(mut eng: LightEngine, layer: u8, key: i64, idx: u64, val: u8) -> bool {
+    if layer == LAYER_SKY {
+        if eng.slot_sky.contains(key) {
+            let old = eng.slot_sky.remove(key)
+            match old {
+                .Some(l) => {
+                    layer_set(mut l, idx, val)
+                    eng.slot_sky.insert(key, move l)
+                    true
+                },
+                .None => false,
+            }
+        } else if eng.s_deferred.contains(key) {
+            let old = eng.s_deferred.remove(key)
+            match old {
+                .Some(l) => {
+                    layer_set(mut l, idx, val)
+                    eng.s_deferred.insert(key, move l)
+                    true
+                },
+                .None => false,
+            }
+        } else {
+            false
+        }
+    } else {
+        if eng.slot_block.contains(key) {
+            let old = eng.slot_block.remove(key)
+            match old {
+                .Some(l) => {
+                    layer_set(mut l, idx, val)
+                    eng.slot_block.insert(key, move l)
+                    true
+                },
+                .None => false,
+            }
+        } else if eng.b_deferred.contains(key) {
+            let old = eng.b_deferred.remove(key)
+            match old {
+                .Some(l) => {
+                    layer_set(mut l, idx, val)
+                    eng.b_deferred.insert(key, move l)
+                    true
+                },
+                .None => false,
+            }
+        } else {
+            false
+        }
+    }
+}
+
+priv fn affected_insert(mut eng: LightEngine, layer: u8, node: i64) {
+    if layer == LAYER_SKY {
+        let _ = eng.s_affected.insert(node)
+    } else {
+        let _ = eng.b_affected.insert(node)
+    }
+}
+
+priv fn affected_add_around(mut eng: LightEngine, layer: u8, n: i64) {
+    let x = node_x(n)
+    let y = node_y(n)
+    let z = node_z(n)
+    let minx = (x - 1i32) >> 4i32
+    let maxx = (x + 1i32) >> 4i32
+    let miny = (y - 1i32) >> 4i32
+    let maxy = (y + 1i32) >> 4i32
+    let minz = (z - 1i32) >> 4i32
+    let maxz = (z + 1i32) >> 4i32
+    let sx = minx
+    while sx <= maxx {
+        let sy = miny
+        while sy <= maxy {
+            let sz = minz
+            while sz <= maxz {
+                affected_insert(mut eng, layer, sec_node(sx, sy, sz))
+                sz += 1i32
+            }
+            sy += 1i32
+        }
+        sx += 1i32
+    }
+}
+
+priv fn set_stored_level(mut eng: LightEngine, layer: u8, node: i64, level: i32) -> bool {
+    let sec = sec_of_block(node)
+    let idx = local_index(node)
+    let ok = slot_write(mut eng, layer, sec, idx, level.to_u8())
+    if ok {
+        affected_add_around(mut eng, layer, node)
+    }
+    ok
+}
+
+priv fn get_stored_level(eng: LightEngine, layer: u8, node: i64) -> i32 {
+    let sec = sec_of_block(node)
+    let idx = local_index(node)
+    match slot_read(eng, layer, sec, idx) {
+        .Some(v) => v.to_i32(),
+        .None => 0i32,
+    }
+}
+
+priv fn set_layer(mut eng: LightEngine, layer: u8, node: i64, move data: SparseLayer) {
+    if layer == LAYER_SKY {
+        let _ = eng.s_deferred.remove(node)
+    } else {
+        let _ = eng.b_deferred.remove(node)
+    }
+    let loaded = eng.loaded.contains(chunk_pack(sec_x(node), sec_z(node)))
+    let has_idx = light_idx(eng, sec_y(node)).is_some()
+    let ex = layer_exists(data)
+    if loaded && has_idx {
+        if layer == LAYER_SKY {
+            eng.slot_sky.insert(node, move data)
+        } else {
+            eng.slot_block.insert(node, move data)
+        }
+    } else if ex {
+        if layer == LAYER_SKY {
+            eng.s_deferred.insert(node, move data)
+        } else {
+            eng.b_deferred.insert(node, move data)
+        }
+    }
+}
+
+priv fn remove_layer(mut eng: LightEngine, layer: u8, node: i64) {
+    let queued: Option<SparseLayer> = if layer == LAYER_SKY {
+        eng.s_queued.remove(node)
+    } else {
+        eng.b_queued.remove(node)
+    }
+    let stored = layer_absent()
+    let loaded = eng.loaded.contains(chunk_pack(sec_x(node), sec_z(node)))
+    let has_idx = light_idx(eng, sec_y(node)).is_some()
+    if loaded && has_idx {
+        if layer == LAYER_SKY {
+            if eng.slot_sky.contains(node) {
+                let old = eng.slot_sky.remove(node)
+                match old {
+                    .Some(l) => { stored = l },
+                    .None => {},
+                }
+            }
+        } else {
+            if eng.slot_block.contains(node) {
+                let old = eng.slot_block.remove(node)
+                match old {
+                    .Some(l) => { stored = l },
+                    .None => {},
+                }
+            }
+        }
+    }
+    let def_opt: Option<SparseLayer> = if layer == LAYER_SKY {
+        eng.s_deferred.remove(node)
+    } else {
+        eng.b_deferred.remove(node)
+    }
+    if !layer_exists(stored) {
+        match def_opt {
+            .Some(d) => { stored = d },
+            .None => {},
+        }
+    }
+    let zero = zero_node(node)
+    let retained = if layer == LAYER_SKY {
+        eng.s_retained.contains(zero)
+    } else {
+        eng.b_retained.contains(zero)
+    }
+    if retained {
+        match queued {
+            .Some(q) => {
+                if layer == LAYER_SKY {
+                    eng.s_queued.insert(node, move q)
+                } else {
+                    eng.b_queued.insert(node, move q)
+                }
+            },
+            .None => {
+                if layer_exists(stored) {
+                    if layer == LAYER_SKY {
+                        eng.s_queued.insert(node, move stored)
+                    } else {
+                        eng.b_queued.insert(node, move stored)
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn light_on_in_section(eng: LightEngine, layer: u8, node: i64) -> bool {
+    let zero = zero_node(node)
+    if layer == LAYER_SKY {
+        eng.s_columns.contains(zero)
+    } else {
+        eng.b_columns.contains(zero)
+    }
+}
+
+priv fn current_lowest(eng: LightEngine, layer: u8) -> i32 {
+    if layer == LAYER_SKY { eng.s_current_lowest_y } else { 0i32 }
+}
+
+priv fn top_section_of(eng: LightEngine, layer: u8, node: i64) -> i32 {
+    if layer != LAYER_SKY {
+        return 0i32
+    }
+    let zero = zero_node(node)
+    match eng.s_top_sections.lookup(zero) {
+        .Some(v) => v,
+        .None => eng.s_current_lowest_y,
+    }
+}
+
+priv fn has_data_at_or_below(eng: LightEngine, layer: u8, sy: i32) -> bool {
+    if layer == LAYER_SKY {
+        sy >= eng.s_current_lowest_y
+    } else {
+        true
+    }
+}
+
+priv fn is_above_data(eng: LightEngine, layer: u8, node: i64) -> bool {
+    let top = top_section_of(eng, layer, node)
+    top == current_lowest(eng, layer) || sec_y(node) >= top
+}
+
+priv fn create_data_layer(mut eng: LightEngine, layer: u8, node: i64) -> SparseLayer {
+    let queued_opt: Option<SparseLayer> = if layer == LAYER_SKY {
+        eng.s_queued.remove(node)
+    } else {
+        eng.b_queued.remove(node)
+    }
+    match queued_opt {
+        .Some(q) => return q,
+        .None => {},
+    }
+    if layer != LAYER_SKY {
+        return layer_empty()
+    }
+    let top = top_section_of(eng, layer, node)
+    if top != eng.s_current_lowest_y && sec_y(node) < top {
+        let above = sec_offset(node, 0i32, 1i32, 0i32)
+        while sec_y(above) < top {
+            match layer_view_at(eng, layer, above) {
+                .Some(l) => return repeat_first_layer(l),
+                .None => {},
+            }
+            above = sec_offset(above, 0i32, 1i32, 0i32)
+        }
+        return layer_filled(15u8)
+    }
+    if light_on_in_section(eng, layer, node) {
+        return layer_filled(15u8)
+    }
+    layer_empty()
+}
+
+priv fn mark_sky_top_dirty(mut eng: LightEngine, zero: i64) {
+    if !eng.probe_mode {
+        let _ = eng.sky_top_dirty.insert(chunk_pack(sec_x(zero), sec_z(zero)))
+    }
+}
+
+priv fn on_node_added_inner(mut eng: LightEngine, layer: u8, node: i64, notify_dirty: bool) {
+    if layer != LAYER_SKY {
+        return
+    }
+    let y = sec_y(node)
+    if eng.s_current_lowest_y > y {
+        eng.s_current_lowest_y = y
+    }
+    let znode = zero_node(node)
+    let old_top = match eng.s_top_sections.lookup(znode) {
+        .Some(v) => v,
+        .None => eng.s_current_lowest_y,
+    }
+    if old_top < y + 1i32 {
+        eng.s_top_sections.insert(znode, y + 1i32)
+        if notify_dirty {
+            mark_sky_top_dirty(mut eng, znode)
+        }
+    }
+}
+
+priv fn on_node_added(mut eng: LightEngine, layer: u8, node: i64) {
+    on_node_added_inner(mut eng, layer, node, true)
+}
+
+priv fn on_node_removed(mut eng: LightEngine, layer: u8, node: i64) {
+    if layer != LAYER_SKY {
+        return
+    }
+    let znode = zero_node(node)
+    let y = sec_y(node)
+    let top = match eng.s_top_sections.lookup(znode) {
+        .Some(v) => v,
+        .None => eng.s_current_lowest_y,
+    }
+    if top != y + 1i32 {
+        return
+    }
+    let n = node
+    let yy = y
+    while !storing(eng, layer, n) && has_data_at_or_below(eng, layer, yy) {
+        n = sec_offset(n, 0i32, -1i32, 0i32)
+        yy -= 1i32
+    }
+    if storing(eng, layer, n) {
+        eng.s_top_sections.insert(znode, yy + 1i32)
+    } else {
+        let _ = eng.s_top_sections.remove(znode)
+    }
+    mark_sky_top_dirty(mut eng, znode)
+}
+
+priv fn initialize_section_inner(mut eng: LightEngine, layer: u8, node: i64, silent: bool) {
+    if layer == LAYER_SKY {
+        if eng.s_to_remove.contains(node) {
+            let _ = eng.s_to_remove.remove(node)
+            return
+        }
+    } else {
+        if eng.b_to_remove.contains(node) {
+            let _ = eng.b_to_remove.remove(node)
+            return
+        }
+    }
+    if !storing(eng, layer, node) {
+        let data = create_data_layer(mut eng, layer, node)
+        set_layer(mut eng, layer, node, move data)
+    }
+    on_node_added_inner(mut eng, layer, node, !silent)
+    if silent {
+        return
+    }
+    let x = sec_x(node)
+    let y = sec_y(node)
+    let z = sec_z(node)
+    for dx in -1i32..=1i32 {
+        for dy in -1i32..=1i32 {
+            for dz in -1i32..=1i32 {
+                affected_insert(mut eng, layer, sec_node(x + dx, y + dy, z + dz))
+            }
+        }
+    }
+}
+
+priv fn initialize_section(mut eng: LightEngine, layer: u8, node: i64) {
+    initialize_section_inner(mut eng, layer, node, false)
+}
+
+priv fn remove_section(mut eng: LightEngine, layer: u8, node: i64) {
+    if layer == LAYER_SKY {
+        let _ = eng.s_to_remove.insert(node)
+    } else {
+        let _ = eng.b_to_remove.insert(node)
+    }
+}
+
+priv fn put_section_state(mut eng: LightEngine, node: i64, state: i32) {
+    let old = match eng.section_states.lookup(node) {
+        .Some(v) => v,
+        .None => 0i32,
+    }
+    if state != 0i32 {
+        eng.section_states.insert(node, state)
+    } else {
+        let _ = eng.section_states.remove(node)
+    }
+    if state != 0i32 {
+        if old == 0i32 {
+            initialize_section(mut eng, LAYER_BLOCK, node)
+            if eng.has_skylight {
+                initialize_section(mut eng, LAYER_SKY, node)
+            }
+        }
+    } else if old != 0i32 {
+        remove_section(mut eng, LAYER_BLOCK, node)
+        if eng.has_skylight {
+            remove_section(mut eng, LAYER_SKY, node)
+        }
+    }
+}
+
+priv fn put_section_state_silent(mut eng: LightEngine, node: i64, state: i32) {
+    let old = match eng.section_states.lookup(node) {
+        .Some(v) => v,
+        .None => 0i32,
+    }
+    if state != 0i32 {
+        eng.section_states.insert(node, state)
+        if old == 0i32 || !storing(eng, LAYER_BLOCK, node) {
+            initialize_section_inner(mut eng, LAYER_BLOCK, node, true)
+        }
+        if eng.has_skylight && (old == 0i32 || !storing(eng, LAYER_SKY, node)) {
+            initialize_section_inner(mut eng, LAYER_SKY, node, true)
+        }
+    } else {
+        let _ = eng.section_states.remove(node)
+    }
+}
+
+priv fn update_section_status_node(mut eng: LightEngine, node: i64, empty: bool) {
+    let state = match eng.section_states.lookup(node) {
+        .Some(v) => v,
+        .None => 0i32,
+    }
+    let new_state = if empty { state & (-33i32) } else { state | 32i32 }
+    if state == new_state {
+        return
+    }
+    put_section_state(mut eng, node, new_state)
+    let inc = if empty { -1i32 } else { 1i32 }
+    for dx in -1i32..=1i32 {
+        for dy in -1i32..=1i32 {
+            for dz in -1i32..=1i32 {
+                if dx != 0i32 || dy != 0i32 || dz != 0i32 {
+                    let n = sec_offset(node, dx, dy, dz)
+                    let ns = match eng.section_states.lookup(n) {
+                        .Some(v) => v,
+                        .None => 0i32,
+                    }
+                    let count0 = (ns & 31i32) + inc
+                    let count = if count0 < 0i32 {
+                        0i32
+                    } else if count0 > 26i32 {
+                        26i32
+                    } else {
+                        count0
+                    }
+                    let new_ns = (ns & (-32i32)) | count
+                    if new_ns != ns {
+                        put_section_state(mut eng, n, new_ns)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn silent_update_section_status(mut eng: LightEngine, node: i64, empty: bool) {
+    let state = match eng.section_states.lookup(node) {
+        .Some(v) => v,
+        .None => 0i32,
+    }
+    let new_state = if empty { state & (-33i32) } else { state | 32i32 }
+    if state == new_state {
+        return
+    }
+    put_section_state_silent(mut eng, node, new_state)
+    let inc = if empty { -1i32 } else { 1i32 }
+    for dx in -1i32..=1i32 {
+        for dy in -1i32..=1i32 {
+            for dz in -1i32..=1i32 {
+                if dx != 0i32 || dy != 0i32 || dz != 0i32 {
+                    let n = sec_offset(node, dx, dy, dz)
+                    let ns = match eng.section_states.lookup(n) {
+                        .Some(v) => v,
+                        .None => 0i32,
+                    }
+                    let count0 = (ns & 31i32) + inc
+                    let count = if count0 < 0i32 {
+                        0i32
+                    } else if count0 > 26i32 {
+                        26i32
+                    } else {
+                        count0
+                    }
+                    let new_ns = (ns & (-32i32)) | count
+                    if new_ns != ns {
+                        put_section_state_silent(mut eng, n, new_ns)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ensure_source_synced(
+    mut eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    pack: i64,
+    changed_sec_opt: Option<(i32, bool)>,
+) {
+    if !eng.needs_source_sync.contains(pack) {
+        return
+    }
+    let .Some(col) = world.chunks.get_view(pack) else { return }
+    let _ = eng.needs_source_sync.remove(pack)
+    let cx = chunk_unpack_x(pack)
+    let cz = chunk_unpack_z(pack)
+    if eng.has_skylight {
+        let sc = fill_sky_from_column(col, eng.min_section, eng.section_count_i32, eng.min_y_src, eng.opacity)
+        eng.sky_chunks.insert(pack, move sc)
+    }
+    for si in 0i32..eng.section_count_i32 {
+        let sy = eng.min_section + si
+        let is_empty = match changed_sec_opt {
+            .Some(pair) => {
+                if pair.0 == sy {
+                    pair.1
+                } else {
+                    let siu = si.to_u64()
+                    if siu < col.sections.len() { col.sections[siu].has_only_air() } else { true }
+                }
+            },
+            .None => {
+                let siu = si.to_u64()
+                if siu < col.sections.len() { col.sections[siu].has_only_air() } else { true }
+            },
+        }
+        silent_update_section_status(mut eng, sec_node(cx, sy, cz), is_empty)
+    }
+}
+
+priv fn ensure_sky_neighbor_synced(
+    mut eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    cx: i32,
+    cz: i32,
+) {
+    if eng.needs_source_sync.is_empty() {
+        return
+    }
+    let pack = chunk_pack(cx, cz)
+    if eng.needs_source_sync.contains(pack) {
+        ensure_source_synced(mut eng, world, pack, .None)
+    }
+}
+
+priv fn check_block_internal(mut eng: LightEngine, x: i32, y: i32, z: i32) {
+    let node = block_node(x, y, z)
+    nodeset_add(mut eng.b_nodes, node)
+    if eng.has_skylight {
+        nodeset_add(mut eng.s_nodes, node)
+    }
+}
+
+priv fn on_block_change_core(
+    mut eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    x: i32,
+    y: i32,
+    z: i32,
+    old_state: u32,
+    new_state: u32,
+) {
+    if old_state == new_state {
+        return
+    }
+    let old_raw = eng.opacity.raw(old_state)
+    let new_raw = eng.opacity.raw(new_state)
+    if !opacity_has_diff_props(old_raw, new_raw) {
+        return
+    }
+    if eng.has_skylight {
+        let pack = chunk_pack(x >> 4i32, z >> 4i32)
+        if world.chunks.get_view(pack) is .Some(col) {
+            match eng.sky_chunks.remove(pack) {
+                .Some(sc) => {
+                    if !sc.sky_populated {
+                        sc = fill_sky_from_column(
+                            col,
+                            eng.min_section,
+                            eng.section_count_i32,
+                            eng.min_y_src,
+                            eng.opacity,
+                        )
+                    }
+                    sky_update_col(
+                        mut sc,
+                        col,
+                        eng.min_y_src,
+                        x & 15i32,
+                        y,
+                        z & 15i32,
+                        eng.opacity,
+                    )
+                    eng.sky_chunks.insert(pack, move sc)
+                },
+                .None => {},
+            }
+        }
+    }
+    check_block_internal(mut eng, x, y, z)
+}
+
+// ---------------------------------------------------------------------------
+// Queue accessors
+// ---------------------------------------------------------------------------
+
+priv fn enq_dec(mut eng: LightEngine, layer: u8, node: i64, data: i64) {
+    if layer == LAYER_SKY {
+        eng.s_dec.push(node)
+        eng.s_dec.push(data)
+    } else {
+        eng.b_dec.push(node)
+        eng.b_dec.push(data)
+    }
+}
+
+priv fn enq_inc(mut eng: LightEngine, layer: u8, node: i64, data: i64) {
+    if layer == LAYER_SKY {
+        eng.s_inc.push(node)
+        eng.s_inc.push(data)
+    } else {
+        eng.b_inc.push(node)
+        eng.b_inc.push(data)
+    }
+}
+
+priv fn q_len(eng: LightEngine, layer: u8, is_inc: bool) -> u64 {
+    if is_inc {
+        if layer == LAYER_SKY { eng.s_inc.len() } else { eng.b_inc.len() }
+    } else {
+        if layer == LAYER_SKY { eng.s_dec.len() } else { eng.b_dec.len() }
+    }
+}
+
+priv fn q_head(eng: LightEngine, layer: u8, is_inc: bool) -> u64 {
+    if is_inc {
+        if layer == LAYER_SKY { eng.s_inc_head } else { eng.b_inc_head }
+    } else {
+        if layer == LAYER_SKY { eng.s_dec_head } else { eng.b_dec_head }
+    }
+}
+
+priv fn q_get(eng: LightEngine, layer: u8, is_inc: bool, i: u64) -> i64 {
+    if is_inc {
+        if layer == LAYER_SKY { eng.s_inc[i] } else { eng.b_inc[i] }
+    } else {
+        if layer == LAYER_SKY { eng.s_dec[i] } else { eng.b_dec[i] }
+    }
+}
+
+priv fn q_set_head(mut eng: LightEngine, layer: u8, is_inc: bool, v: u64) {
+    if is_inc {
+        if layer == LAYER_SKY { eng.s_inc_head = v } else { eng.b_inc_head = v }
+    } else {
+        if layer == LAYER_SKY { eng.s_dec_head = v } else { eng.b_dec_head = v }
+    }
+}
+
+priv fn q_clear(mut eng: LightEngine, layer: u8, is_inc: bool) {
+    if is_inc {
+        if layer == LAYER_SKY {
+            eng.s_inc.clear()
+            eng.s_inc_head = 0u64
+        } else {
+            eng.b_inc.clear()
+            eng.b_inc_head = 0u64
+        }
+    } else {
+        if layer == LAYER_SKY {
+            eng.s_dec.clear()
+            eng.s_dec_head = 0u64
+        } else {
+            eng.b_dec.clear()
+            eng.b_dec_head = 0u64
+        }
+    }
+}
+
+priv fn nodes_size(eng: LightEngine, layer: u8) -> u64 {
+    if layer == LAYER_SKY { eng.s_nodes.size } else { eng.b_nodes.size }
+}
+
+priv fn has_layer_work(eng: LightEngine, layer: u8) -> bool {
+    let has_nodes = nodes_size(eng, layer) != 0u64
+    let dec_more = q_head(eng, layer, false) < q_len(eng, layer, false)
+    let inc_more = q_head(eng, layer, true) < q_len(eng, layer, true)
+    let to_rm = if layer == LAYER_SKY {
+        !eng.s_to_remove.is_empty()
+    } else {
+        !eng.b_to_remove.is_empty()
+    }
+    let q = if layer == LAYER_SKY {
+        !eng.s_queued.is_empty()
+    } else {
+        !eng.b_queued.is_empty()
+    }
+    has_nodes || dec_more || inc_more || to_rm || q
+}
+
+// ---------------------------------------------------------------------------
+// World & sky-source reads
+// ---------------------------------------------------------------------------
+
+priv fn lowest_source_y(eng: LightEngine, x: i32, z: i32, default: i32) -> i32 {
+    let pack = chunk_pack(x >> 4i32, z >> 4i32)
+    match eng.sky_chunks.get_view(pack) {
+        .None => default,
+        .Some(sc) => sky_raw_lowest(sc, eng.min_y_src, (x & 15i32).to_u64(), (z & 15i32).to_u64()),
+    }
+}
+
+priv fn raw_at_node(eng: LightEngine, world: xb_world_core.WorldMap, node: i64) -> u16 {
+    let x = node_x(node)
+    let y = node_y(node)
+    let z = node_z(node)
+    let pack = chunk_pack(x >> 4i32, z >> 4i32)
+    if !eng.loaded.contains(pack) {
+        return eng.opacity.unknown_raw()
+    }
+    match world.chunks.get_view(pack) {
+        .Some(col) => eng.opacity.raw(col.get_block((x & 15i32).to_u64(), y, (z & 15i32).to_u64())),
+        .None => eng.opacity.unknown_raw(),
+    }
+}
+
+priv fn get_emission(eng: LightEngine, layer: u8, node: i64, raw: u16) -> i32 {
+    let em = opacity_emission(raw).to_i32()
+    if em > 0i32 && light_on_in_section(eng, layer, sec_of_block(node)) {
+        em
+    } else {
+        0i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Node checks and column sky-source updates
+// ---------------------------------------------------------------------------
+
+priv fn check_node_block(mut eng: LightEngine, world: xb_world_core.WorldMap, node: i64) {
+    let sec = sec_of_block(node)
+    if !storing(eng, LAYER_BLOCK, sec) {
+        return
+    }
+    let raw = raw_at_node(eng, world, node)
+    let em = get_emission(eng, LAYER_BLOCK, node, raw)
+    let old = get_stored_level(eng, LAYER_BLOCK, node)
+    if em < old {
+        let _ = set_stored_level(mut eng, LAYER_BLOCK, node, 0i32)
+        enq_dec(mut eng, LAYER_BLOCK, node, decrease_all(old))
+    } else {
+        enq_dec(mut eng, LAYER_BLOCK, node, PULL_LIGHT_IN)
+    }
+    if em > 0i32 {
+        enq_inc(
+            mut eng,
+            LAYER_BLOCK,
+            node,
+            increase_emission(em, opacity_is_empty_shape(raw)),
+        )
+    }
+}
+
+priv fn remove_sources_below(mut eng: LightEngine, x: i32, z: i32, lowest: i32, world_bottom: i32) {
+    if lowest <= world_bottom {
+        return
+    }
+    let sx = x >> 4i32
+    let sz = z >> 4i32
+    let start_y = lowest - 1i32
+    let sy = start_y >> 4i32
+    while has_data_at_or_below(eng, LAYER_SKY, sy) {
+        if storing(eng, LAYER_SKY, sec_node(sx, sy, sz)) {
+            let bottom = sy << 4i32
+            let top = bottom + 15i32
+            let y = if top < start_y { top } else { start_y }
+            while y >= bottom {
+                let node = block_node(x, y, z)
+                if get_stored_level(eng, LAYER_SKY, node) != 15i32 {
+                    return
+                }
+                let _ = set_stored_level(mut eng, LAYER_SKY, node, 0i32)
+                let q = if y == lowest - 1i32 {
+                    REMOVE_TOP_SKY_SOURCE
+                } else {
+                    REMOVE_SKY_SOURCE
+                }
+                enq_dec(mut eng, LAYER_SKY, node, q)
+                y -= 1i32
+            }
+        }
+        sy -= 1i32
+    }
+}
+
+priv fn add_sources_above(
+    mut eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    x: i32,
+    z: i32,
+    lowest: i32,
+    world_bottom: i32,
+) {
+    if !eng.needs_source_sync.is_empty() {
+        ensure_sky_neighbor_synced(mut eng, world, (x - 1i32) >> 4i32, z >> 4i32)
+        ensure_sky_neighbor_synced(mut eng, world, (x + 1i32) >> 4i32, z >> 4i32)
+        ensure_sky_neighbor_synced(mut eng, world, x >> 4i32, (z - 1i32) >> 4i32)
+        ensure_sky_neighbor_synced(mut eng, world, x >> 4i32, (z + 1i32) >> 4i32)
+    }
+    let sx = x >> 4i32
+    let sz = z >> 4i32
+    let nl = lowest_source_y(eng, x - 1i32, z, NEG_INF)
+    let v1 = lowest_source_y(eng, x + 1i32, z, NEG_INF)
+    let nl1 = if v1 > nl { v1 } else { nl }
+    let v2 = lowest_source_y(eng, x, z - 1i32, NEG_INF)
+    let nl2 = if v2 > nl1 { v2 } else { nl1 }
+    let v3 = lowest_source_y(eng, x, z + 1i32, NEG_INF)
+    let neighbor_lowest = if v3 > nl2 { v3 } else { nl2 }
+    let start_y = if lowest > world_bottom { lowest } else { world_bottom }
+    let sec = sec_node(sx, start_y >> 4i32, sz)
+    while !is_above_data(eng, LAYER_SKY, sec) {
+        if storing(eng, LAYER_SKY, sec) {
+            let bottom = sec_y(sec) << 4i32
+            let top = bottom + 15i32
+            let y = if bottom > start_y { bottom } else { start_y }
+            while y <= top {
+                let node = block_node(x, y, z)
+                if get_stored_level(eng, LAYER_SKY, node) == 15i32 {
+                    return
+                }
+                let _ = set_stored_level(mut eng, LAYER_SKY, node, 15i32)
+                if y < neighbor_lowest || y == lowest {
+                    enq_inc(mut eng, LAYER_SKY, node, ADD_SKY_SOURCE)
+                }
+                y += 1i32
+            }
+        }
+        sec = sec_offset(sec, 0i32, 1i32, 0i32)
+    }
+}
+
+priv fn update_sources_in_column(
+    mut eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    x: i32,
+    z: i32,
+    lowest: i32,
+) {
+    let world_bottom = eng.s_current_lowest_y << 4i32
+    remove_sources_below(mut eng, x, z, lowest, world_bottom)
+    add_sources_above(mut eng, world, x, z, lowest, world_bottom)
+}
+
+priv fn check_node_sky(mut eng: LightEngine, world: xb_world_core.WorldMap, node: i64) {
+    let x = node_x(node)
+    let y = node_y(node)
+    let z = node_z(node)
+    let sec = sec_of_block(node)
+    let lowest = if light_on_in_section(eng, LAYER_SKY, sec) {
+        ensure_sky_neighbor_synced(mut eng, world, x >> 4i32, z >> 4i32)
+        lowest_source_y(eng, x, z, I32_MAX)
+    } else {
+        I32_MAX
+    }
+    if lowest != I32_MAX {
+        update_sources_in_column(mut eng, world, x, z, lowest)
+    }
+    if !storing(eng, LAYER_SKY, sec) {
+        return
+    }
+    if y >= lowest {
+        enq_dec(mut eng, LAYER_SKY, node, REMOVE_SKY_SOURCE)
+        enq_inc(mut eng, LAYER_SKY, node, ADD_SKY_SOURCE)
+    } else {
+        let old = get_stored_level(eng, LAYER_SKY, node)
+        if old > 0i32 {
+            let _ = set_stored_level(mut eng, LAYER_SKY, node, 0i32)
+            enq_dec(mut eng, LAYER_SKY, node, decrease_all(old))
+        } else {
+            enq_dec(mut eng, LAYER_SKY, node, PULL_LIGHT_IN)
+        }
+    }
+}
+
+priv fn count_empty_sections_below_if_at_border(eng: LightEngine, layer: u8, node: i64) -> i32 {
+    let y = node_y(node)
+    if (y & 15i32) != 0i32 {
+        return 0i32
+    }
+    let x = node_x(node)
+    let z = node_z(node)
+    let lx = x & 15i32
+    let lz = z & 15i32
+    if lx != 0i32 && lx != 15i32 && lz != 0i32 && lz != 15i32 {
+        return 0i32
+    }
+    let sx = x >> 4i32
+    let sy = y >> 4i32
+    let sz = z >> 4i32
+    let count = 0i32
+    while !storing(eng, layer, sec_node(sx, sy - count - 1i32, sz))
+        && has_data_at_or_below(eng, layer, sy - count - 1i32)
+    {
+        count += 1i32
+    }
+    count
+}
+
+priv fn crossed_section_edge(d: u8, lx: i32, lz: i32) -> bool {
+    if d == 2u8 {
+        lz == 15i32
+    } else if d == 3u8 {
+        lz == 0i32
+    } else if d == 4u8 {
+        lx == 15i32
+    } else if d == 5u8 {
+        lx == 0i32
+    } else {
+        false
+    }
+}
+
+priv fn propagate_from_empty_sections(
+    mut eng: LightEngine,
+    layer: u8,
+    to: i64,
+    d: u8,
+    to_level: i32,
+    increase: bool,
+    empty_below: i32,
+) {
+    if empty_below == 0i32 {
+        return
+    }
+    let x = node_x(to)
+    let z = node_z(to)
+    if !crossed_section_edge(d, x & 15i32, z & 15i32) {
+        return
+    }
+    let y = node_y(to)
+    let sx = x >> 4i32
+    let sz = z >> 4i32
+    let sy = (y >> 4i32) - 1i32
+    let bottom_sy = sy - empty_below + 1i32
+    while sy >= bottom_sy {
+        let node = sec_node(sx, sy, sz)
+        if storing(eng, layer, node) {
+            let min_y = sy << 4i32
+            let ly = 15i32
+            while ly >= 0i32 {
+                let bn = block_node(x, min_y + ly, z)
+                if increase {
+                    let _ = set_stored_level(mut eng, layer, bn, to_level)
+                    if to_level > 1i32 {
+                        enq_inc(
+                            mut eng,
+                            layer,
+                            bn,
+                            increase_skip(to_level, true, light_dir_opposite(d)),
+                        )
+                    }
+                } else {
+                    let _ = set_stored_level(mut eng, layer, bn, 0i32)
+                    enq_dec(mut eng, layer, bn, decrease_skip(to_level, light_dir_opposite(d)))
+                }
+                ly -= 1i32
+            }
+        }
+        sy -= 1i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decrease / Increase BFS propagation
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct IncHit {
+    dir: u8,
+    to: i64,
+    new_level: i32,
+    to_empty: bool,
+}
+
+@derive(Copy)
+priv struct DecHit {
+    dir: u8,
+    to: i64,
+    to_level: i32,
+    zero: bool,
+    to_emission: i32,
+    to_empty: bool,
+}
+
+priv fn gather_increase(
+    eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    layer: u8,
+    from_node: i64,
+    data: i64,
+    from_level: i32,
+) -> Vec<IncHit> {
+    let hits: Vec<IncHit> = Vec.with_capacity(6u64)
+    let from_empty = is_from_empty_shape(data)
+    let from_raw = 0u16
+    let from_raw_valid = false
+    let max_new = from_level - 1i32
+    let d = 0u8
+    while d < 6u8 {
+        if should_propagate(data, d) {
+            let to = node_offset(from_node, d)
+            let lvl_opt = level_in(eng, layer, to)
+            match lvl_opt {
+                .Some(to_level) => {
+                    if max_new > to_level {
+                        let to_raw = raw_at_node(eng, world, to)
+                        let att = light_attenuation(opacity_damp(to_raw)).to_i32()
+                        let nl = from_level - att
+                        if nl > to_level {
+                            let ok = true
+                            if from_empty {
+                                if opacity_shape_occludes_from_empty(to_raw, d) {
+                                    ok = false
+                                }
+                            } else {
+                                if !from_raw_valid {
+                                    from_raw = raw_at_node(eng, world, from_node)
+                                    from_raw_valid = true
+                                }
+                                if opacity_shape_occludes(from_raw, to_raw, d) {
+                                    ok = false
+                                }
+                            }
+                            if ok {
+                                hits.push(IncHit {
+                                    dir: d,
+                                    to,
+                                    new_level: nl,
+                                    to_empty: opacity_is_empty_shape(to_raw),
+                                })
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+        d += 1u8
+    }
+    hits
+}
+
+priv fn gather_decrease(
+    eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    layer: u8,
+    from_node: i64,
+    data: i64,
+    with_emission: bool,
+) -> Vec<DecHit> {
+    let hits: Vec<DecHit> = Vec.with_capacity(6u64)
+    let old_from_level = from_level(data)
+    let d = 0u8
+    while d < 6u8 {
+        if should_propagate(data, d) {
+            let to = node_offset(from_node, d)
+            let lvl_opt = level_in(eng, layer, to)
+            match lvl_opt {
+                .Some(to_level) => {
+                    if to_level != 0i32 {
+                        let zero = to_level <= old_from_level - 1i32
+                        let to_em = 0i32
+                        let to_empty = false
+                        if zero && with_emission {
+                            let to_raw = raw_at_node(eng, world, to)
+                            let em = opacity_emission(to_raw).to_i32()
+                            if em > 0i32 && light_on_in_section(eng, layer, sec_of_block(to)) {
+                                to_em = em
+                            }
+                            to_empty = opacity_is_empty_shape(to_raw)
+                        }
+                        hits.push(DecHit {
+                            dir: d,
+                            to,
+                            to_level,
+                            zero,
+                            to_emission: to_em,
+                            to_empty,
+                        })
+                    }
+                },
+                .None => {},
+            }
+        }
+        d += 1u8
+    }
+    hits
+}
+
+priv fn propagate_increase(
+    mut eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    layer: u8,
+    from_node: i64,
+    data: i64,
+    from_level: i32,
+) {
+    let empty_below = if layer == LAYER_SKY {
+        count_empty_sections_below_if_at_border(eng, layer, from_node)
+    } else {
+        0i32
+    }
+    let hits = gather_increase(eng, world, layer, from_node, data, from_level)
+    for i in 0..hits.len() {
+        let h = hits[i]
+        let _ = set_stored_level(mut eng, layer, h.to, h.new_level)
+        if h.new_level > 1i32 {
+            enq_inc(
+                mut eng,
+                layer,
+                h.to,
+                increase_skip(h.new_level, h.to_empty, light_dir_opposite(h.dir)),
+            )
+        }
+        if empty_below != 0i32 {
+            propagate_from_empty_sections(mut eng, layer, h.to, h.dir, h.new_level, true, empty_below)
+        }
+    }
+}
+
+priv fn propagate_decrease(
+    mut eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    layer: u8,
+    from_node: i64,
+    data: i64,
+) {
+    let with_emission = layer == LAYER_BLOCK
+    let empty_below = if layer == LAYER_SKY {
+        count_empty_sections_below_if_at_border(eng, layer, from_node)
+    } else {
+        0i32
+    }
+    let hits = gather_decrease(eng, world, layer, from_node, data, with_emission)
+    for i in 0..hits.len() {
+        let h = hits[i]
+        if h.zero {
+            let _ = set_stored_level(mut eng, layer, h.to, 0i32)
+            if with_emission {
+                if h.to_emission < h.to_level {
+                    enq_dec(mut eng, layer, h.to, decrease_skip(h.to_level, light_dir_opposite(h.dir)))
+                }
+                if h.to_emission > 0i32 {
+                    enq_inc(
+                        mut eng,
+                        layer,
+                        h.to,
+                        increase_emission(h.to_emission, h.to_empty),
+                    )
+                }
+            } else {
+                enq_dec(mut eng, layer, h.to, decrease_skip(h.to_level, light_dir_opposite(h.dir)))
+                if empty_below != 0i32 {
+                    propagate_from_empty_sections(
+                        mut eng,
+                        layer,
+                        h.to,
+                        h.dir,
+                        h.to_level,
+                        false,
+                        empty_below,
+                    )
+                }
+            }
+        } else {
+            enq_inc(
+                mut eng,
+                layer,
+                h.to,
+                increase_only(h.to_level, false, light_dir_opposite(h.dir)),
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Light source seeding for newly lit chunks
+// ---------------------------------------------------------------------------
+
+priv fn set_light_enabled_raw(mut eng: LightEngine, layer: u8, zero: i64, enable: bool) {
+    if layer == LAYER_SKY {
+        if enable {
+            let _ = eng.s_columns.insert(zero)
+        } else {
+            let _ = eng.s_columns.remove(zero)
+        }
+    } else {
+        if enable {
+            let _ = eng.b_columns.insert(zero)
+        } else {
+            let _ = eng.b_columns.remove(zero)
+        }
+    }
+}
+
+priv fn propagate_sources_block(
+    mut eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    layer: u8,
+    cx: i32,
+    cz: i32,
+) {
+    set_light_enabled_raw(mut eng, layer, zero_node_of(cx, cz), true)
+    let pack = chunk_pack(cx, cz)
+    let .Some(col) = world.chunks.get_view(pack) else { return }
+    let ms = eng.min_section
+    let bx = cx << 4i32
+    let bz = cz << 4i32
+    let sc = eng.section_count
+    let air_raw = eng.opacity.raw(0u32)
+    let air_emit = opacity_emission(air_raw)
+    let col_secs = col.sections.len()
+    for si in 0..sc {
+        if si >= col_secs {
+            break
+        }
+        let sec = col.sections[si]
+        if sec.has_only_air() && air_emit == 0u8 {
+            continue
+        }
+        let single = sec.blocks.single_value()
+        if single is .Some(st) {
+            let raw = if st == 0u32 { air_raw } else { eng.opacity.raw(st) }
+            let em = opacity_emission(raw).to_i32()
+            if em > 0i32 {
+                let empty_shape = opacity_is_empty_shape(raw)
+                let base_y = (ms + si.to_i32()) * 16i32
+                for ly in 0..16u64 {
+                    let wy = base_y + ly.to_i32()
+                    for lz in 0..16u64 {
+                        let wz = bz + lz.to_i32()
+                        for lx in 0..16u64 {
+                            let node = block_node(bx + lx.to_i32(), wy, wz)
+                            enq_inc(mut eng, layer, node, increase_emission(em, empty_shape))
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        let has_emitter = match sec.blocks {
+            .SingleValue { .. } => false,
+            .Indirect { palette, .. } => {
+                for pi in 0..palette.len() {
+                    let pst = palette[pi]
+                    let pemit = if pst == 0u32 { air_emit } else { opacity_emission(eng.opacity.raw(pst)) }
+                    if pemit > 0u8 {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            },
+            .Direct { .. } => true,
+        }
+        if !has_emitter {
+            continue
+        }
+        let base_y = (ms + si.to_i32()) * 16i32
+        for ly in 0..16u64 {
+            let wy = base_y + ly.to_i32()
+            for lz in 0..16u64 {
+                let wz = bz + lz.to_i32()
+                for lx in 0..16u64 {
+                    let st = sec.get_block(lx, ly, lz)
+                    let raw = if st == 0u32 { air_raw } else { eng.opacity.raw(st) }
+                    let em = opacity_emission(raw).to_i32()
+                    if em > 0i32 {
+                        let node = block_node(bx + lx.to_i32(), wy, wz)
+                        enq_inc(
+                            mut eng,
+                            layer,
+                            node,
+                            increase_emission(em, opacity_is_empty_shape(raw)),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sky_border(eng: LightEngine, cx: i32, cz: i32, which: u8) -> (Vec<i32>, i32) {
+    let arr: Vec<i32> = Vec.with_capacity(16u64)
+    let pack = chunk_pack(cx, cz)
+    match eng.sky_chunks.get_view(pack) {
+        .None => {
+            for _ in 0..16u64 {
+                arr.push(NEG_INF)
+            }
+            (arr, NEG_INF)
+        },
+        .Some(sc) => {
+            if sc.sky_raw.len() < 256u64 {
+                for _ in 0..16u64 {
+                    arr.push(NEG_INF)
+                }
+                return (arr, NEG_INF)
+            }
+            for i in 0..16u64 {
+                let x = if which == 0u8 || which == 1u8 {
+                    i
+                } else if which == 2u8 {
+                    15u64
+                } else {
+                    0u64
+                }
+                let z = if which == 0u8 {
+                    15u64
+                } else if which == 1u8 {
+                    0u64
+                } else {
+                    i
+                }
+                let v = sc.sky_raw[z * 16u64 + x]
+                arr.push(if v == eng.min_y_src { NEG_INF } else { v })
+            }
+            let mx = eng.min_y_src
+            for i in 0..256u64 {
+                let v = sc.sky_raw[i]
+                if v > mx {
+                    mx = v
+                }
+            }
+            let h = if mx == eng.min_y_src { NEG_INF } else { mx }
+            (arr, h)
+        },
+    }
+}
+
+priv fn sky_take_slot(mut eng: LightEngine, sec: i64) -> (u8, SparseLayer) {
+    let loaded = eng.loaded.contains(chunk_pack(sec_x(sec), sec_z(sec)))
+    let has_idx = light_idx(eng, sec_y(sec)).is_some()
+    if loaded && has_idx && eng.slot_sky.contains(sec) {
+        let old = eng.slot_sky.remove(sec)
+        match old {
+            .Some(l) => return (1u8, l),
+            .None => {},
+        }
+    }
+    if eng.s_deferred.contains(sec) {
+        let old = eng.s_deferred.remove(sec)
+        match old {
+            .Some(l) => return (2u8, l),
+            .None => {},
+        }
+    }
+    (0u8, layer_absent())
+}
+
+priv fn sky_put_slot(mut eng: LightEngine, sec: i64, kind: u8, move slot: SparseLayer) {
+    if kind == 1u8 {
+        eng.slot_sky.insert(sec, move slot)
+    } else if kind == 2u8 {
+        eng.s_deferred.insert(sec, move slot)
+    }
+}
+
+priv fn propagate_sources_sky(
+    mut eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    layer: u8,
+    cx: i32,
+    cz: i32,
+) {
+    if !eng.needs_source_sync.is_empty() {
+        ensure_sky_neighbor_synced(mut eng, world, cx, cz)
+        ensure_sky_neighbor_synced(mut eng, world, cx, cz - 1i32)
+        ensure_sky_neighbor_synced(mut eng, world, cx, cz + 1i32)
+        ensure_sky_neighbor_synced(mut eng, world, cx - 1i32, cz)
+        ensure_sky_neighbor_synced(mut eng, world, cx + 1i32, cz)
+    }
+    set_light_enabled_raw(mut eng, layer, zero_node_of(cx, cz), true)
+    let zero = zero_node_of(cx, cz)
+    let top = match eng.s_top_sections.lookup(zero) {
+        .Some(v) => v,
+        .None => eng.s_current_lowest_y,
+    }
+    let bottom = eng.s_current_lowest_y
+    let section_min_x = cx << 4i32
+    let section_min_z = cz << 4i32
+    let own_arr: Vec<i32> = Vec.with_capacity(256u64)
+    let pack = chunk_pack(cx, cz)
+    match eng.sky_chunks.get_view(pack) {
+        .Some(sc) => {
+            if sc.sky_raw.len() >= 256u64 {
+                for i in 0..256u64 {
+                    let v = sc.sky_raw[i]
+                    own_arr.push(if v == eng.min_y_src { NEG_INF } else { v })
+                }
+            } else {
+                for _ in 0..256u64 {
+                    own_arr.push(NEG_INF)
+                }
+            }
+        },
+        .None => {
+            for _ in 0..256u64 {
+                own_arr.push(NEG_INF)
+            }
+        },
+    }
+    let (north_arr, north_highest) = sky_border(eng, cx, cz - 1i32, 0u8)
+    let (south_arr, south_highest) = sky_border(eng, cx, cz + 1i32, 1u8)
+    let (west_arr, west_highest) = sky_border(eng, cx - 1i32, cz, 2u8)
+    let (east_arr, east_highest) = sky_border(eng, cx + 1i32, cz, 3u8)
+    let own_highest = NEG_INF
+    for i in 0..256u64 {
+        if own_arr[i] > own_highest {
+            own_highest = own_arr[i]
+        }
+    }
+    let nh = if north_highest > south_highest { north_highest } else { south_highest }
+    let wh = if west_highest > east_highest { west_highest } else { east_highest }
+    let any_neighbor_highest = if nh > wh { nh } else { wh }
+    let sy = top - 1i32
+    while sy >= bottom {
+        let sec = sec_node(cx, sy, cz)
+        if !storing(eng, layer, sec) {
+            sy -= 1i32
+            continue
+        }
+        let section_min_y = sy << 4i32
+        let section_max_y = section_min_y + 15i32
+        let sources_below = false
+        let (slot_kind, slot) = sky_take_slot(mut eng, sec)
+        if own_highest <= section_min_y {
+            if slot_kind != 0u8 {
+                let already = slot.kind == 4u8 && all_ff(slot)
+                if !already {
+                    slot.kind = 4u8
+                    slot.fill = 0u8
+                    slot.data = xb_world_core.new_light_layer(0xFFu8)
+                }
+            }
+            if own_highest < section_min_y && any_neighbor_highest <= section_min_y {
+                sources_below = true
+            } else {
+                for z in 0..16u64 {
+                    let z_border = z == 0u64 || z == 15u64
+                    for x in 0..16u64 {
+                        let lowest = own_arr[z * 16u64 + x]
+                        if lowest < section_min_y {
+                            sources_below = true
+                        }
+                        if !z_border && x != 0u64 && x != 15u64 {
+                            if lowest == section_min_y {
+                                let node = block_node(
+                                    section_min_x + x.to_i32(),
+                                    section_min_y,
+                                    section_min_z + z.to_i32(),
+                                )
+                                enq_inc(
+                                    mut eng,
+                                    layer,
+                                    node,
+                                    sky_source(true, false, false, false, false),
+                                )
+                            }
+                            continue
+                        }
+                        let n_low = if z == 0u64 {
+                            north_arr[x]
+                        } else {
+                            own_arr[(z - 1u64) * 16u64 + x]
+                        }
+                        let s_low = if z == 15u64 {
+                            south_arr[x]
+                        } else {
+                            own_arr[(z + 1u64) * 16u64 + x]
+                        }
+                        let w_low = if x == 0u64 {
+                            west_arr[z]
+                        } else {
+                            own_arr[z * 16u64 + x - 1u64]
+                        }
+                        let e_low = if x == 15u64 {
+                            east_arr[z]
+                        } else {
+                            own_arr[z * 16u64 + x + 1u64]
+                        }
+                        let nl0 = if n_low > s_low { n_low } else { s_low }
+                        let nl1 = if w_low > e_low { w_low } else { e_low }
+                        let neighbor_lowest = if nl0 > nl1 { nl0 } else { nl1 }
+                        if neighbor_lowest <= section_min_y && lowest < section_min_y {
+                            continue
+                        }
+                        let ny = if neighbor_lowest == NEG_INF {
+                            NEG_INF
+                        } else {
+                            neighbor_lowest - 1i32
+                        }
+                        let y0 = if section_max_y < ny { section_max_y } else { ny }
+                        let y = if y0 < section_min_y { section_min_y } else { y0 }
+                        let yy = y
+                        while yy >= section_min_y {
+                            if yy == lowest || yy < neighbor_lowest {
+                                let node = block_node(
+                                    section_min_x + x.to_i32(),
+                                    yy,
+                                    section_min_z + z.to_i32(),
+                                )
+                                enq_inc(
+                                    mut eng,
+                                    layer,
+                                    node,
+                                    sky_source(
+                                        yy == lowest,
+                                        yy < n_low,
+                                        yy < s_low,
+                                        yy < w_low,
+                                        yy < e_low,
+                                    ),
+                                )
+                            }
+                            yy -= 1i32
+                        }
+                    }
+                }
+            }
+        } else {
+            for z in 0..16u64 {
+                for x in 0..16u64 {
+                    let lowest = own_arr[z * 16u64 + x]
+                    if lowest <= section_max_y {
+                        let n_low = if z == 0u64 {
+                            north_arr[x]
+                        } else {
+                            own_arr[(z - 1u64) * 16u64 + x]
+                        }
+                        let s_low = if z == 15u64 {
+                            south_arr[x]
+                        } else {
+                            own_arr[(z + 1u64) * 16u64 + x]
+                        }
+                        let w_low = if x == 0u64 {
+                            west_arr[z]
+                        } else {
+                            own_arr[z * 16u64 + x - 1u64]
+                        }
+                        let e_low = if x == 15u64 {
+                            east_arr[z]
+                        } else {
+                            own_arr[z * 16u64 + x + 1u64]
+                        }
+                        let nl0 = if n_low > s_low { n_low } else { s_low }
+                        let nl1 = if w_low > e_low { w_low } else { e_low }
+                        let neighbor_lowest = if nl0 > nl1 { nl0 } else { nl1 }
+                        let lo = if section_min_y > lowest { section_min_y } else { lowest }
+                        let yy = section_max_y
+                        while yy >= lo {
+                            if slot_kind != 0u8 {
+                                let idx = ((yy & 15i32).to_u64() << 8u64)
+                                    | (z << 4u64)
+                                    | x
+                                layer_set(mut slot, idx, 15u8)
+                            }
+                            if yy == lowest || yy < neighbor_lowest {
+                                let node = block_node(
+                                    section_min_x + x.to_i32(),
+                                    yy,
+                                    section_min_z + z.to_i32(),
+                                )
+                                enq_inc(
+                                    mut eng,
+                                    layer,
+                                    node,
+                                    sky_source(
+                                        yy == lowest,
+                                        yy < n_low,
+                                        yy < s_low,
+                                        yy < w_low,
+                                        yy < e_low,
+                                    ),
+                                )
+                            }
+                            yy -= 1i32
+                        }
+                        if lowest < section_min_y {
+                            sources_below = true
+                        }
+                    }
+                }
+            }
+        }
+        if slot_kind != 0u8 {
+            sky_put_slot(mut eng, sec, slot_kind, move slot)
+            affected_insert(mut eng, layer, sec)
+        }
+        if !sources_below {
+            break
+        }
+        sy -= 1i32
+    }
+}
+
+priv fn propagate_light_sources(
+    mut eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    cx: i32,
+    cz: i32,
+) {
+    let pack = chunk_pack(cx, cz)
+    if eng.has_skylight && world.chunks.get_view(pack) is .Some(col) {
+        let need_fill = match eng.sky_chunks.get_view(pack) {
+            .Some(sc) => !sc.sky_populated,
+            .None => true,
+        }
+        if need_fill {
+            let sc = fill_sky_from_column(
+                col,
+                eng.min_section,
+                eng.section_count_i32,
+                eng.min_y_src,
+                eng.opacity,
+            )
+            eng.sky_chunks.insert(pack, move sc)
+        }
+    }
+    propagate_sources_block(mut eng, world, LAYER_BLOCK, cx, cz)
+    if eng.has_skylight {
+        propagate_sources_sky(mut eng, world, LAYER_SKY, cx, cz)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sweep, retention, enablement, and run_updates
+// ---------------------------------------------------------------------------
+
+priv fn sweep_removed(mut eng: LightEngine, layer: u8) {
+    let tr_len = if layer == LAYER_SKY { eng.s_to_remove.len() } else { eng.b_to_remove.len() }
+    let q_len = if layer == LAYER_SKY { eng.s_queued.len() } else { eng.b_queued.len() }
+    if tr_len == 0u64 && q_len == 0u64 {
+        return
+    }
+    let pending: Vec<i64> = if layer == LAYER_SKY {
+        let v = eng.s_to_remove.items()
+        eng.s_to_remove.clear()
+        v
+    } else {
+        let v = eng.b_to_remove.items()
+        eng.b_to_remove.clear()
+        v
+    }
+    for i in 0..pending.len() {
+        remove_layer(mut eng, layer, pending[i])
+    }
+    for i in 0..pending.len() {
+        on_node_removed(mut eng, layer, pending[i])
+    }
+    let qkeys: Vec<i64> = if layer == LAYER_SKY {
+        eng.s_queued.keys()
+    } else {
+        eng.b_queued.keys()
+    }
+    for i in 0..qkeys.len() {
+        let node = qkeys[i]
+        if storing(eng, layer, node) {
+            let data_opt: Option<SparseLayer> = if layer == LAYER_SKY {
+                eng.s_queued.remove(node)
+            } else {
+                eng.b_queued.remove(node)
+            }
+            match data_opt {
+                .Some(d) => set_layer(mut eng, layer, node, move d),
+                .None => {},
+            }
+        }
+    }
+}
+
+priv fn drain_pending_unretain(mut eng: LightEngine, layer: u8) {
+    if layer == LAYER_SKY {
+        if eng.s_pending_unretain.is_empty() {
+            return
+        }
+        let zeros = eng.s_pending_unretain.items()
+        for i in 0..zeros.len() {
+            let _ = eng.s_retained.remove(zeros[i])
+        }
+        eng.s_pending_unretain.clear()
+    } else {
+        if eng.b_pending_unretain.is_empty() {
+            return
+        }
+        let zeros = eng.b_pending_unretain.items()
+        for i in 0..zeros.len() {
+            let _ = eng.b_retained.remove(zeros[i])
+        }
+        eng.b_pending_unretain.clear()
+    }
+}
+
+priv fn run_layer(mut eng: LightEngine, world: xb_world_core.WorldMap, layer: u8) -> u64 {
+    if !has_layer_work(eng, layer) {
+        drain_pending_unretain(mut eng, layer)
+        return 0u64
+    }
+    if nodes_size(eng, layer) != 0u64 {
+        let nodes: Vec<i64> = if layer == LAYER_SKY {
+            nodeset_drain(mut eng.s_nodes)
+        } else {
+            nodeset_drain(mut eng.b_nodes)
+        }
+        for i in 0..nodes.len() {
+            if layer == LAYER_SKY {
+                check_node_sky(mut eng, world, nodes[i])
+            } else {
+                check_node_block(mut eng, world, nodes[i])
+            }
+        }
+    }
+    let count = 0u64
+    while q_head(eng, layer, false) < q_len(eng, layer, false) {
+        let head = q_head(eng, layer, false)
+        let fr = q_get(eng, layer, false, head)
+        let data = q_get(eng, layer, false, head + 1u64)
+        q_set_head(mut eng, layer, false, head + 2u64)
+        count += 1u64
+        propagate_decrease(mut eng, world, layer, fr, data)
+    }
+    q_clear(mut eng, layer, false)
+    while q_head(eng, layer, true) < q_len(eng, layer, true) {
+        let head = q_head(eng, layer, true)
+        let fr = q_get(eng, layer, true, head)
+        let data = q_get(eng, layer, true, head + 1u64)
+        q_set_head(mut eng, layer, true, head + 2u64)
+        count += 1u64
+        let target = from_level(data)
+        let fl = match level_in(eng, layer, fr) {
+            .Some(v) => v,
+            .None => 0i32,
+        }
+        if is_increase_from_emission(data) && fl < target {
+            let _ = set_stored_level(mut eng, layer, fr, target)
+            propagate_increase(mut eng, world, layer, fr, data, target)
+        } else if fl == target {
+            propagate_increase(mut eng, world, layer, fr, data, fl)
+        }
+    }
+    q_clear(mut eng, layer, true)
+    sweep_removed(mut eng, layer)
+    drain_pending_unretain(mut eng, layer)
+    count
+}
+
+priv fn fill_empty_layer(mut eng: LightEngine, layer: u8, node: i64) {
+    if layer == LAYER_SKY {
+        if eng.slot_sky.contains(node) {
+            affected_insert(mut eng, layer, node)
+            let old = eng.slot_sky.remove(node)
+            match old {
+                .Some(l) => {
+                    if layer_is_empty(l) {
+                        layer_fill(mut l, 15u8)
+                    }
+                    eng.slot_sky.insert(node, move l)
+                },
+                .None => {},
+            }
+            return
+        }
+        if eng.s_deferred.contains(node) {
+            affected_insert(mut eng, layer, node)
+            let old = eng.s_deferred.remove(node)
+            match old {
+                .Some(l) => {
+                    if layer_is_empty(l) {
+                        layer_fill(mut l, 15u8)
+                    }
+                    eng.s_deferred.insert(node, move l)
+                },
+                .None => {},
+            }
+        }
+    } else {
+        if eng.slot_block.contains(node) {
+            affected_insert(mut eng, layer, node)
+            let old = eng.slot_block.remove(node)
+            match old {
+                .Some(l) => {
+                    if layer_is_empty(l) {
+                        layer_fill(mut l, 15u8)
+                    }
+                    eng.slot_block.insert(node, move l)
+                },
+                .None => {},
+            }
+            return
+        }
+        if eng.b_deferred.contains(node) {
+            affected_insert(mut eng, layer, node)
+            let old = eng.b_deferred.remove(node)
+            match old {
+                .Some(l) => {
+                    if layer_is_empty(l) {
+                        layer_fill(mut l, 15u8)
+                    }
+                    eng.b_deferred.insert(node, move l)
+                },
+                .None => {},
+            }
+        }
+    }
+}
+
+priv fn set_light_enabled_sky(mut eng: LightEngine, cx: i32, cz: i32, enable: bool) {
+    let zero = zero_node_of(cx, cz)
+    set_light_enabled_raw(mut eng, LAYER_SKY, zero, enable)
+    if !enable {
+        return
+    }
+    let highest = match eng.sky_chunks.get_view(chunk_pack(cx, cz)) {
+        .Some(sc) => {
+            if sc.sky_raw.len() < 256u64 {
+                NEG_INF
+            } else {
+                let mx = eng.min_y_src
+                for i in 0..sc.sky_raw.len() {
+                    let v = sc.sky_raw[i]
+                    if v > mx {
+                        mx = v
+                    }
+                }
+                if mx == eng.min_y_src { NEG_INF } else { mx }
+            }
+        },
+        .None => NEG_INF,
+    }
+    if highest == NEG_INF {
+        return
+    }
+    let lowest_full_sec = ((highest - 1i32) >> 4i32) + 1i32
+    let top = match eng.s_top_sections.lookup(zero) {
+        .Some(v) => v,
+        .None => eng.s_current_lowest_y,
+    }
+    let bottom = if eng.s_current_lowest_y > lowest_full_sec {
+        eng.s_current_lowest_y
+    } else {
+        lowest_full_sec
+    }
+    let sy = top - 1i32
+    while sy >= bottom {
+        fill_empty_layer(mut eng, LAYER_SKY, sec_node(cx, sy, cz))
+        sy -= 1i32
+    }
+}
+
+priv fn set_light_enabled(mut eng: LightEngine, cx: i32, cz: i32, enable: bool) {
+    let zero = zero_node_of(cx, cz)
+    set_light_enabled_raw(mut eng, LAYER_BLOCK, zero, enable)
+    if eng.has_skylight {
+        set_light_enabled_sky(mut eng, cx, cz, enable)
+    }
+}
+
+priv fn retain_data(mut eng: LightEngine, cx: i32, cz: i32, retain: bool) {
+    let zero = zero_node_of(cx, cz)
+    if retain {
+        let _ = eng.b_retained.insert(zero)
+        if eng.has_skylight {
+            let _ = eng.s_retained.insert(zero)
+        }
+    } else {
+        let _ = eng.b_pending_unretain.insert(zero)
+        if eng.has_skylight {
+            let _ = eng.s_pending_unretain.insert(zero)
+        }
+    }
+}
+
+priv fn queue_section_data(mut eng: LightEngine, layer: u8, node: i64, move data: Option<SparseLayer>) {
+    if layer == LAYER_SKY && !eng.has_skylight {
+        return
+    }
+    if layer == LAYER_SKY {
+        match data {
+            .Some(d) => { eng.s_queued.insert(node, move d) },
+            .None => { let _ = eng.s_queued.remove(node) },
+        }
+    } else {
+        match data {
+            .Some(d) => { eng.b_queued.insert(node, move d) },
+            .None => { let _ = eng.b_queued.remove(node) },
+        }
+    }
+}
+
+priv fn unload_chunk_core(mut eng: LightEngine, cx: i32, cz: i32) {
+    let zero = zero_node_of(cx, cz)
+    let ls = eng.light_sections
+    let min_ls = eng.min_light_section
+    let _ = eng.b_retained.remove(zero)
+    set_light_enabled_raw(mut eng, LAYER_BLOCK, zero, false)
+    let _ = eng.b_pending_unretain.remove(zero)
+    for i in 0i32..ls {
+        let _ = eng.b_queued.remove(sec_node(cx, min_ls + i, cz))
+    }
+    if eng.has_skylight {
+        let _ = eng.s_retained.remove(zero)
+        set_light_enabled_raw(mut eng, LAYER_SKY, zero, false)
+        let _ = eng.s_pending_unretain.remove(zero)
+        for i in 0i32..ls {
+            let _ = eng.s_queued.remove(sec_node(cx, min_ls + i, cz))
+        }
+    }
+    for i in 0i32..eng.section_count_i32 {
+        update_section_status_node(mut eng, sec_node(cx, eng.min_section + i, cz), true)
+    }
+    if eng.loaded.contains(chunk_pack(cx, cz)) {
+        for i in 0i32..ls {
+            let node = sec_node(cx, min_ls + i, cz)
+            if eng.slot_block.contains(node) {
+                let old = eng.slot_block.remove(node)
+                match old {
+                    .Some(l) => { eng.b_deferred.insert(node, move l) },
+                    .None => {},
+                }
+            }
+            if eng.has_skylight && eng.slot_sky.contains(node) {
+                let old = eng.slot_sky.remove(node)
+                match old {
+                    .Some(l) => { eng.s_deferred.insert(node, move l) },
+                    .None => {},
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire-format ChunkLightData sync & diff-before-send filtering
+// ---------------------------------------------------------------------------
+
+priv fn bytes_equal_uniform(arr: [u8], fill_byte: u8) -> bool {
+    if arr.len() != xb_world_core.LIGHT_LAYER_BYTES {
+        return false
+    }
+    if fill_byte == 0u8 {
+        return xb_world_core.is_all_zero_light(arr)
+    }
+    if fill_byte == 0xFFu8 {
+        return xb_world_core.is_all_full_light(arr)
+    }
+    for i in 0..arr.len() {
+        if arr[i] != fill_byte {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_equal_slice(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_equal_repeat_first(a: [u8], src: [u8]) -> bool {
+    if a.len() != xb_world_core.LIGHT_LAYER_BYTES || src.len() < 128u64 {
+        return false
+    }
+    for i in 0..xb_world_core.LIGHT_LAYER_BYTES {
+        if a[i] != src[i & 127u64] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn first_slice_all_byte(src: [u8], fill_byte: u8) -> bool {
+    if src.len() < 128u64 {
+        return false
+    }
+    for i in 0..128u64 {
+        if src[i] != fill_byte {
+            return false
+        }
+    }
+    true
+}
+
+priv fn set_view_layer_empty(mut layers: Vec<Option<Vec<u8>>>, idx: u64) -> bool {
+    let slot_slice = layers.items.slice_mut(idx, idx + 1u64)
+    let prev_opt = std.mem.replace(mut slot_slice[0], .None)
+    match prev_opt {
+        .None => false,
+        .Some(arr) => {
+            if arr.len() == xb_world_core.LIGHT_LAYER_BYTES && xb_world_core.is_all_zero_light(arr.view_of()) {
+                false
+            } else {
+                true
+            }
+        },
+    }
+}
+
+priv fn set_view_layer_uniform(mut layers: Vec<Option<Vec<u8>>>, idx: u64, fill_byte: u8) -> bool {
+    if fill_byte == 0u8 {
+        return set_view_layer_empty(mut layers, idx)
+    }
+    let slot_slice = layers.items.slice_mut(idx, idx + 1u64)
+    let prev_opt = std.mem.replace(mut slot_slice[0], .None)
+    match prev_opt {
+        .Some(arr) => {
+            if bytes_equal_uniform(arr.view_of(), fill_byte) {
+                slot_slice[0] = .Some(move arr)
+                false
+            } else if arr.len() == xb_world_core.LIGHT_LAYER_BYTES {
+                for i in 0..xb_world_core.LIGHT_LAYER_BYTES {
+                    arr[i] = fill_byte
+                }
+                slot_slice[0] = .Some(move arr)
+                true
+            } else {
+                slot_slice[0] = .Some(xb_world_core.new_light_layer(fill_byte))
+                true
+            }
+        },
+        .None => {
+            slot_slice[0] = .Some(xb_world_core.new_light_layer(fill_byte))
+            true
+        },
+    }
+}
+
+priv fn set_view_layer_bytes(mut layers: Vec<Option<Vec<u8>>>, idx: u64, src: [u8]) -> bool {
+    let slot_slice = layers.items.slice_mut(idx, idx + 1u64)
+    let prev_opt = std.mem.replace(mut slot_slice[0], .None)
+    match prev_opt {
+        .Some(arr) => {
+            if bytes_equal_slice(arr.view_of(), src) {
+                slot_slice[0] = .Some(move arr)
+                false
+            } else if arr.len() == xb_world_core.LIGHT_LAYER_BYTES && src.len() == xb_world_core.LIGHT_LAYER_BYTES {
+                for i in 0..xb_world_core.LIGHT_LAYER_BYTES {
+                    arr[i] = src[i]
+                }
+                slot_slice[0] = .Some(move arr)
+                true
+            } else {
+                slot_slice[0] = .Some(clone_bytes(src))
+                true
+            }
+        },
+        .None => {
+            slot_slice[0] = .Some(clone_bytes(src))
+            true
+        },
+    }
+}
+
+priv fn set_view_layer_repeat_first(mut layers: Vec<Option<Vec<u8>>>, idx: u64, src: [u8]) -> bool {
+    let slot_slice = layers.items.slice_mut(idx, idx + 1u64)
+    let prev_opt = std.mem.replace(mut slot_slice[0], .None)
+    match prev_opt {
+        .Some(arr) => {
+            if bytes_equal_repeat_first(arr.view_of(), src) {
+                slot_slice[0] = .Some(move arr)
+                false
+            } else if arr.len() == xb_world_core.LIGHT_LAYER_BYTES && src.len() >= 128u64 {
+                for i in 0..xb_world_core.LIGHT_LAYER_BYTES {
+                    arr[i] = src[i & 127u64]
+                }
+                slot_slice[0] = .Some(move arr)
+                true
+            } else {
+                let out: Vec<u8> = Vec.with_capacity(xb_world_core.LIGHT_LAYER_BYTES)
+                for i in 0..xb_world_core.LIGHT_LAYER_BYTES {
+                    out.push(src[i & 127u64])
+                }
+                slot_slice[0] = .Some(move out)
+                true
+            }
+        },
+        .None => {
+            let out: Vec<u8> = Vec.with_capacity(xb_world_core.LIGHT_LAYER_BYTES)
+            for i in 0..xb_world_core.LIGHT_LAYER_BYTES {
+                out.push(src[i & 127u64])
+            }
+            slot_slice[0] = .Some(move out)
+            true
+        },
+    }
+}
+
+priv fn update_view_section(
+    eng: LightEngine,
+    is_sky: bool,
+    cx: i32,
+    sy: i32,
+    cz: i32,
+    mut target_layers: Vec<Option<Vec<u8>>>,
+    idx: u64,
+) -> bool {
+    if idx >= target_layers.len() {
+        return false
+    }
+    let node = sec_node(cx, sy, cz)
+    if !is_sky {
+        return match layer_view_at(eng, LAYER_BLOCK, node) {
+            .None => set_view_layer_empty(mut target_layers, idx),
+            .Some(l) => {
+                if l.kind == 4u8 {
+                    let src = l.data.view_of()
+                    if src.len() == xb_world_core.LIGHT_LAYER_BYTES && xb_world_core.is_all_zero_light(src) {
+                        set_view_layer_empty(mut target_layers, idx)
+                    } else {
+                        set_view_layer_bytes(mut target_layers, idx, src)
+                    }
+                } else if l.kind == 2u8 {
+                    let p = l.fill | (l.fill << 4u8)
+                    set_view_layer_uniform(mut target_layers, idx, p)
+                } else {
+                    set_view_layer_empty(mut target_layers, idx)
+                }
+            },
+        }
+    }
+    if !eng.has_skylight {
+        return set_view_layer_empty(mut target_layers, idx)
+    }
+    let top = top_section_of(eng, LAYER_SKY, node)
+    if top == eng.s_current_lowest_y || sy >= top {
+        return set_view_layer_uniform(mut target_layers, idx, 0xFFu8)
+    }
+    match layer_view_at(eng, LAYER_SKY, node) {
+        .Some(l) => {
+            if l.kind == 4u8 {
+                let src = l.data.view_of()
+                if src.len() == xb_world_core.LIGHT_LAYER_BYTES && xb_world_core.is_all_zero_light(src) {
+                    set_view_layer_empty(mut target_layers, idx)
+                } else if src.len() == xb_world_core.LIGHT_LAYER_BYTES && xb_world_core.is_all_full_light(src) {
+                    set_view_layer_uniform(mut target_layers, idx, 0xFFu8)
+                } else {
+                    set_view_layer_bytes(mut target_layers, idx, src)
+                }
+            } else if l.kind == 2u8 {
+                let p = l.fill | (l.fill << 4u8)
+                set_view_layer_uniform(mut target_layers, idx, p)
+            } else {
+                set_view_layer_empty(mut target_layers, idx)
+            }
+        },
+        .None => {
+            let sec2 = node
+            let sy2 = sy
+            let changed = loop {
+                sy2 += 1i32
+                if sy2 >= top {
+                    break set_view_layer_uniform(mut target_layers, idx, 0xFFu8)
+                }
+                sec2 = sec_offset(sec2, 0i32, 1i32, 0i32)
+                match layer_view_at(eng, LAYER_SKY, sec2) {
+                    .Some(l) => {
+                        if l.kind == 4u8 {
+                            let src = l.data.view_of()
+                            if first_slice_all_byte(src, 0u8) {
+                                break set_view_layer_empty(mut target_layers, idx)
+                            } else if first_slice_all_byte(src, 0xFFu8) {
+                                break set_view_layer_uniform(mut target_layers, idx, 0xFFu8)
+                            } else {
+                                break set_view_layer_repeat_first(mut target_layers, idx, src)
+                            }
+                        } else if l.kind == 2u8 {
+                            let p = l.fill | (l.fill << 4u8)
+                            break set_view_layer_uniform(mut target_layers, idx, p)
+                        } else {
+                            break set_view_layer_empty(mut target_layers, idx)
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            changed
+        },
+    }
+}
+
+priv fn or_dirty_mask(mut map: Map<i64, u64>, key: i64, bits: u64) {
+    if bits == 0u64 {
+        return
+    }
+    let prev = map.lookup(key) ?? 0u64
+    map.insert(key, prev | bits)
+}
+
+priv fn sync_affected_to_views(mut eng: LightEngine) {
+    if eng.s_affected.is_empty() && eng.b_affected.is_empty() && eng.sky_top_dirty.is_empty() {
+        return
+    }
+    let min_ls = eng.min_light_section
+    let count = eng.light_sections
+    let count_u = count.to_u64()
+    let sky_bits: Map<i64, u64> = Map.new()
+    let blk_bits: Map<i64, u64> = Map.new()
+    let touched: Set<i64> = Set.new()
+
+    if !eng.s_affected.is_empty() {
+        let sky_nodes = eng.s_affected.items()
+        eng.s_affected.clear()
+        for i in 0..sky_nodes.len() {
+            let node = sky_nodes[i]
+            let sy = sec_y(node)
+            if sy < min_ls || sy >= min_ls + count {
+                continue
+            }
+            let pack = chunk_pack(sec_x(node), sec_z(node))
+            if !eng.lit.contains(pack) || !eng.chunk_views.contains(pack) {
+                continue
+            }
+            let idx = (sy - min_ls).to_u64()
+            or_dirty_mask(mut sky_bits, pack, light_sec_bit(idx))
+            let _ = touched.insert(pack)
+        }
+    }
+    if !eng.b_affected.is_empty() {
+        let blk_nodes = eng.b_affected.items()
+        eng.b_affected.clear()
+        for i in 0..blk_nodes.len() {
+            let node = blk_nodes[i]
+            let sy = sec_y(node)
+            if sy < min_ls || sy >= min_ls + count {
+                continue
+            }
+            let pack = chunk_pack(sec_x(node), sec_z(node))
+            if !eng.lit.contains(pack) || !eng.chunk_views.contains(pack) {
+                continue
+            }
+            let idx = (sy - min_ls).to_u64()
+            or_dirty_mask(mut blk_bits, pack, light_sec_bit(idx))
+            let _ = touched.insert(pack)
+        }
+    }
+    if !eng.sky_top_dirty.is_empty() {
+        let all_sky = if count_u >= 64u64 { std.u64.MAX } else { (1u64 << count_u) - 1u64 }
+        let top_keys = eng.sky_top_dirty.items()
+        eng.sky_top_dirty.clear()
+        for i in 0..top_keys.len() {
+            let pack = top_keys[i]
+            if !eng.lit.contains(pack) || !eng.chunk_views.contains(pack) {
+                continue
+            }
+            or_dirty_mask(mut sky_bits, pack, all_sky)
+            let _ = touched.insert(pack)
+        }
+    }
+    if touched.is_empty() {
+        return
+    }
+    let tkeys = touched.items()
+    for ti in 0..tkeys.len() {
+        let pack = tkeys[ti]
+        let .Some(ld) = eng.chunk_views.remove(pack) else { continue }
+        let cx = chunk_unpack_x(pack)
+        let cz = chunk_unpack_z(pack)
+        let sm = sky_bits.lookup(pack) ?? 0u64
+        let bm = blk_bits.lookup(pack) ?? 0u64
+        let changed_sky = 0u64
+        let changed_blk = 0u64
+        if bm != 0u64 {
+            for idx in 0..count_u {
+                let bit = light_sec_bit(idx)
+                if (bm & bit) == 0u64 {
+                    continue
+                }
+                let sy = min_ls + idx.to_i32()
+                if update_view_section(eng, false, cx, sy, cz, mut ld.block, idx) {
+                    changed_blk = changed_blk | bit
+                }
+            }
+        }
+        if sm != 0u64 && eng.has_skylight {
+            for idx in 0..count_u {
+                let bit = light_sec_bit(idx)
+                if (sm & bit) == 0u64 {
+                    continue
+                }
+                let sy = min_ls + idx.to_i32()
+                if update_view_section(eng, true, cx, sy, cz, mut ld.sky, idx) {
+                    changed_sky = changed_sky | bit
+                    if storing(eng, LAYER_SKY, sec_node(cx, sy, cz)) {
+                        let idx_below = idx
+                        while idx_below > 0u64 {
+                            idx_below -= 1u64
+                            let sy_below = min_ls + idx_below.to_i32()
+                            if storing(eng, LAYER_SKY, sec_node(cx, sy_below, cz)) {
+                                break
+                            }
+                            let b_bit = light_sec_bit(idx_below)
+                            if (sm & b_bit) != 0u64 {
+                                continue
+                            }
+                            if update_view_section(eng, true, cx, sy_below, cz, mut ld.sky, idx_below) {
+                                changed_sky = changed_sky | b_bit
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eng.chunk_views.insert(pack, move ld)
+        or_dirty_mask(mut eng.dirty_sky, pack, changed_sky)
+        or_dirty_mask(mut eng.dirty_block, pack, changed_blk)
+    }
+}
+
+priv fn sync_new_chunk_view(mut eng: LightEngine, pack: i64) {
+    let cx = chunk_unpack_x(pack)
+    let cz = chunk_unpack_z(pack)
+    let count_u = eng.light_sections.to_u64()
+    let min_ls = eng.min_light_section
+    let ld = xb_world_core.ChunkLightData.empty(count_u)
+    let sky_dirty = 0u64
+    let blk_dirty = 0u64
+    for idx in 0..count_u {
+        let sy = min_ls + idx.to_i32()
+        if update_view_section(eng, false, cx, sy, cz, mut ld.block, idx) {
+            blk_dirty = blk_dirty | light_sec_bit(idx)
+        }
+        if eng.has_skylight {
+            let _ = update_view_section(eng, true, cx, sy, cz, mut ld.sky, idx)
+            let is_default_sky = match ld.sky[idx] {
+                .Some(arr) => {
+                    arr.len() == xb_world_core.LIGHT_LAYER_BYTES
+                        && xb_world_core.is_all_full_light(arr.view_of())
+                },
+                .None => false,
+            }
+            if !is_default_sky {
+                sky_dirty = sky_dirty | light_sec_bit(idx)
+            }
+        }
+    }
+    eng.chunk_views.insert(pack, move ld)
+    or_dirty_mask(mut eng.dirty_sky, pack, sky_dirty)
+    or_dirty_mask(mut eng.dirty_block, pack, blk_dirty)
+}
+
+// ---------------------------------------------------------------------------
+// Shared chunk initialization core
+// ---------------------------------------------------------------------------
+
+priv fn clear_chunk_slots(mut eng: LightEngine, cx: i32, cz: i32) {
+    for i in 0i32..eng.light_sections {
+        let node = sec_node(cx, eng.min_light_section + i, cz)
+        let _ = eng.slot_sky.remove(node)
+        let _ = eng.slot_block.remove(node)
+    }
+}
+
+@derive(Copy)
+priv struct BorderPull {
+    n_node: i64,
+    n_level: i32,
+    dir: u8,
+}
+
+@derive(Copy)
+priv struct DirectBorderPull {
+    i_node: i64,
+    n_node: i64,
+    n_level: i32,
+    dir: u8,
+    n_air_above_top: bool,
+}
+
+priv fn gather_border_pulls_section(
+    eng: LightEngine,
+    layer: u8,
+    ncx: i32,
+    ncz: i32,
+    cx: i32,
+    cz: i32,
+    sy: i32,
+    side: u8,
+    d_into: u8,
+    mut pulls: Vec<BorderPull>,
+    mut direct_pulls: Vec<DirectBorderPull>,
+) {
+    let i_sec = sec_node(cx, sy, cz)
+    let .Some(il) = layer_view_at(eng, layer, i_sec) else { return }
+    let n_sec = sec_node(ncx, sy, ncz)
+    let x_axis = side < 2u8
+    let fixed_n: u64 = if side == 0u8 || side == 2u8 { 15u64 } else { 0u64 }
+    let fixed_i: u64 = if side == 0u8 || side == 2u8 { 0u64 } else { 15u64 }
+    let n_base_x = ncx << 4i32
+    let n_base_z = ncz << 4i32
+    let i_base_x = cx << 4i32
+    let i_base_z = cz << 4i32
+    let base_y = sy << 4i32
+    match layer_view_at(eng, layer, n_sec) {
+        .Some(nl) => {
+            if nl.kind == 0u8 || nl.kind == 1u8 || nl.kind == 3u8 {
+                return
+            }
+            if nl.kind == 2u8 && il.kind == 2u8 && nl.fill <= il.fill + 1u8 {
+                return
+            }
+            for along in 0u64..16u64 {
+                let n_lx = if x_axis { fixed_n } else { along }
+                let i_lx = if x_axis { fixed_i } else { along }
+                let n_lz = if x_axis { along } else { fixed_n }
+                let i_lz = if x_axis { along } else { fixed_i }
+                let n_wx = n_base_x + n_lx.to_i32()
+                let n_wz = n_base_z + n_lz.to_i32()
+                for ly in 0u64..16u64 {
+                    let yshift = ly << 8u64
+                    let n_idx = yshift | (n_lz << 4u64) | n_lx
+                    let i_idx = yshift | (i_lz << 4u64) | i_lx
+                    let nv = layer_get(nl, n_idx)
+                    if nv > 1u8 {
+                        let iv = layer_get(il, i_idx)
+                        if nv > iv + 1u8 {
+                            pulls.push(BorderPull {
+                                n_node: block_node(n_wx, base_y + ly.to_i32(), n_wz),
+                                n_level: nv.to_i32(),
+                                dir: d_into,
+                            })
+                        }
+                    }
+                }
+            }
+        },
+        .None => {
+            if layer != LAYER_SKY || !light_on_in_section(eng, LAYER_SKY, n_sec) {
+                return
+            }
+            let top = top_section_of(eng, LAYER_SKY, n_sec)
+            let found_above: Option<i64> = .None
+            if top != eng.s_current_lowest_y && sy < top {
+                let sy2 = sy + 1i32
+                while sy2 < top {
+                    let cand = sec_node(ncx, sy2, ncz)
+                    if storing(eng, LAYER_SKY, cand) {
+                        found_above = .Some(cand)
+                        break
+                    }
+                    sy2 += 1i32
+                }
+            }
+            match found_above {
+                .None => {
+                    if il.kind == 2u8 && il.fill >= 14u8 {
+                        return
+                    }
+                    for along in 0u64..16u64 {
+                        let n_lx = if x_axis { fixed_n } else { along }
+                        let i_lx = if x_axis { fixed_i } else { along }
+                        let n_lz = if x_axis { along } else { fixed_n }
+                        let i_lz = if x_axis { along } else { fixed_i }
+                        let n_wx = n_base_x + n_lx.to_i32()
+                        let n_wz = n_base_z + n_lz.to_i32()
+                        let i_wx = i_base_x + i_lx.to_i32()
+                        let i_wz = i_base_z + i_lz.to_i32()
+                        for ly in 0u64..16u64 {
+                            let i_idx = (ly << 8u64) | (i_lz << 4u64) | i_lx
+                            if layer_get(il, i_idx) < 14u8 {
+                                let wy = base_y + ly.to_i32()
+                                direct_pulls.push(DirectBorderPull {
+                                    i_node: block_node(i_wx, wy, i_wz),
+                                    n_node: block_node(n_wx, wy, n_wz),
+                                    n_level: 15i32,
+                                    dir: d_into,
+                                    n_air_above_top: true,
+                                })
+                            }
+                        }
+                    }
+                },
+                .Some(above_sec) => {
+                    let .Some(al) = layer_view_at(eng, LAYER_SKY, above_sec) else { return }
+                    if al.kind == 0u8 || al.kind == 1u8 || al.kind == 3u8 {
+                        return
+                    }
+                    if al.kind == 2u8 && il.kind == 2u8 && al.fill <= il.fill + 1u8 {
+                        return
+                    }
+                    for along in 0u64..16u64 {
+                        let n_lx = if x_axis { fixed_n } else { along }
+                        let i_lx = if x_axis { fixed_i } else { along }
+                        let n_lz = if x_axis { along } else { fixed_n }
+                        let i_lz = if x_axis { along } else { fixed_i }
+                        let nv = layer_get(al, (n_lz << 4u64) | n_lx)
+                        if nv > 1u8 {
+                            let n_wx = n_base_x + n_lx.to_i32()
+                            let n_wz = n_base_z + n_lz.to_i32()
+                            let i_wx = i_base_x + i_lx.to_i32()
+                            let i_wz = i_base_z + i_lz.to_i32()
+                            for ly in 0u64..16u64 {
+                                let i_idx = (ly << 8u64) | (i_lz << 4u64) | i_lx
+                                if nv > layer_get(il, i_idx) + 1u8 {
+                                    let wy = base_y + ly.to_i32()
+                                    direct_pulls.push(DirectBorderPull {
+                                        i_node: block_node(i_wx, wy, i_wz),
+                                        n_node: block_node(n_wx, wy, n_wz),
+                                        n_level: nv.to_i32(),
+                                        dir: d_into,
+                                        n_air_above_top: false,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn pull_from_loaded_neighbors(
+    mut eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    cx: i32,
+    cz: i32,
+) {
+    if eng.loaded.len() <= 1u64 {
+        return
+    }
+    let pulls: Vec<BorderPull> = Vec.new()
+    let direct_pulls: Vec<DirectBorderPull> = Vec.new()
+    let min_ls = eng.min_light_section
+    let ls = eng.light_sections
+    for side in 0u8..4u8 {
+        let ncx = if side == 0u8 { cx - 1i32 } else if side == 1u8 { cx + 1i32 } else { cx }
+        let ncz = if side == 2u8 { cz - 1i32 } else if side == 3u8 { cz + 1i32 } else { cz }
+        let n_pack = chunk_pack(ncx, ncz)
+        if !eng.loaded.contains(n_pack) || !eng.lit.contains(n_pack) {
+            continue
+        }
+        let d_into = if side == 0u8 { 5u8 } else if side == 1u8 { 4u8 } else if side == 2u8 { 3u8 } else { 2u8 }
+        for si in 0i32..ls {
+            let sy = min_ls + si
+            gather_border_pulls_section(
+                eng,
+                LAYER_BLOCK,
+                ncx,
+                ncz,
+                cx,
+                cz,
+                sy,
+                side,
+                d_into,
+                mut pulls,
+                mut direct_pulls,
+            )
+        }
+        for i in 0..pulls.len() {
+            let p = pulls[i]
+            let n_raw = raw_at_node(eng, world, p.n_node)
+            enq_inc(
+                mut eng,
+                LAYER_BLOCK,
+                p.n_node,
+                increase_only(p.n_level, opacity_is_empty_shape(n_raw), p.dir),
+            )
+        }
+        pulls.clear()
+        if eng.has_skylight {
+            for si in 0i32..ls {
+                let sy = min_ls + si
+                gather_border_pulls_section(
+                    eng,
+                    LAYER_SKY,
+                    ncx,
+                    ncz,
+                    cx,
+                    cz,
+                    sy,
+                    side,
+                    d_into,
+                    mut pulls,
+                    mut direct_pulls,
+                )
+            }
+            for i in 0..pulls.len() {
+                let p = pulls[i]
+                let n_raw = raw_at_node(eng, world, p.n_node)
+                enq_inc(
+                    mut eng,
+                    LAYER_SKY,
+                    p.n_node,
+                    increase_only(p.n_level, opacity_is_empty_shape(n_raw), p.dir),
+                )
+            }
+            pulls.clear()
+            for i in 0..direct_pulls.len() {
+                let dp = direct_pulls[i]
+                let i_raw = raw_at_node(eng, world, dp.i_node)
+                let nl = dp.n_level - light_attenuation(opacity_damp(i_raw)).to_i32()
+                if nl > get_stored_level(eng, LAYER_SKY, dp.i_node) {
+                    let ok = if dp.n_air_above_top {
+                        !opacity_shape_occludes_from_empty(i_raw, dp.dir)
+                    } else {
+                        let n_raw = raw_at_node(eng, world, dp.n_node)
+                        !opacity_shape_occludes(n_raw, i_raw, dp.dir)
+                    }
+                    if ok {
+                        let _ = set_stored_level(mut eng, LAYER_SKY, dp.i_node, nl)
+                        if nl > 1i32 {
+                            enq_inc(
+                                mut eng,
+                                LAYER_SKY,
+                                dp.i_node,
+                                increase_skip(nl, opacity_is_empty_shape(i_raw), light_dir_opposite(dp.dir)),
+                            )
+                        }
+                    }
+                }
+            }
+            direct_pulls.clear()
+        }
+    }
+}
+
+priv fn init_chunk_core(
+    mut eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.ChunkPos,
+    lighted: bool,
+    non_empty_secs: [bool],
+    move preloaded: Option<Vec<SectionLightInput>>,
+    pull_neighbors: bool,
+) {
+    let cx = pos.x
+    let cz = pos.z
+    let pack = pos.pack_long()
+    match move preloaded {
+        .Some(rows) => {
+            retain_data(mut eng, cx, cz, true)
+            for row in move rows {
+                let node = sec_node(cx, row.section_y, cz)
+                let block_opt = move row.block
+                let sky_opt = move row.sky
+                match move block_opt {
+                    .Some(bytes) => {
+                        let bl = SparseLayer { kind: 4u8, fill: 0u8, data: move bytes }
+                        queue_section_data(mut eng, LAYER_BLOCK, node, .Some(move bl))
+                    },
+                    .None => {},
+                }
+                match move sky_opt {
+                    .Some(bytes) => {
+                        let sl = SparseLayer { kind: 4u8, fill: 0u8, data: move bytes }
+                        queue_section_data(mut eng, LAYER_SKY, node, .Some(move sl))
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    for i in 0i32..eng.section_count_i32 {
+        let iu = i.to_u64()
+        if iu < non_empty_secs.len() && non_empty_secs[iu] {
+            update_section_status_node(mut eng, sec_node(cx, eng.min_section + i, cz), false)
+        }
+    }
+    let _ = eng.run_updates(world)
+    set_light_enabled(mut eng, cx, cz, lighted)
+    retain_data(mut eng, cx, cz, false)
+    if !lighted {
+        propagate_light_sources(mut eng, world, cx, cz)
+        if pull_neighbors {
+            pull_from_loaded_neighbors(mut eng, world, cx, cz)
+        }
+    }
+    let _ = eng.run_updates(world)
+    let _ = eng.lit.insert(pack)
+    if !eng.probe_mode {
+        sync_new_chunk_view(mut eng, pack)
+    }
+}
+
+priv fn collect_non_empty_secs(col: xb_world_core.ChunkColumn, section_count: i32) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity(section_count.to_u64())
+    let col_secs = col.sections.len()
+    for i in 0i32..section_count {
+        let iu = i.to_u64()
+        let ne = iu < col_secs && !col.sections[iu].has_only_air()
+        out.push(ne)
+    }
+    out
+}
+
+priv fn sparse_block_light_at(eng: LightEngine, x: i32, y: i32, z: i32) -> i32 {
+    let node = block_node(x, y, z)
+    let sec = sec_of_block(node)
+    let idx = local_index(node)
+    match slot_read(eng, LAYER_BLOCK, sec, idx) {
+        .Some(v) => v.to_i32(),
+        .None => 0i32,
+    }
+}
+
+priv fn sparse_sky_light_at(eng: LightEngine, x: i32, y: i32, z: i32) -> i32 {
+    if !eng.has_skylight {
+        return 0i32
+    }
+    let node = block_node(x, y, z)
+    let sec = sec_of_block(node)
+    let sy0 = sec_y(sec)
+    let top = top_section_of(eng, LAYER_SKY, sec)
+    if top == eng.s_current_lowest_y || sy0 >= top {
+        return 15i32
+    }
+    match slot_read(eng, LAYER_SKY, sec, local_index(node)) {
+        .Some(v) => return v.to_i32(),
+        .None => {},
+    }
+    let flat = block_node(x, y & (-16i32), z)
+    let fidx = local_index(flat)
+    let sy = sy0
+    let sec2 = sec
+    let result = 0i32
+    loop {
+        sy += 1i32
+        if sy >= top {
+            result = 15i32
+            break
+        }
+        sec2 = sec_offset(sec2, 0i32, 1i32, 0i32)
+        match slot_read(eng, LAYER_SKY, sec2, fidx) {
+            .Some(v) => {
+                result = v.to_i32()
+                break
+            },
+            .None => {},
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Public LightEngine API
+// ---------------------------------------------------------------------------
+
+/// Registers a chunk column before calling `init_chunk_with_data` (clearing prior
+/// loaded slots for `pos` while preserving deferred neighbor-written layers).
+pub fn LightEngine.register_empty_chunk(mut eng: LightEngine, pos: xb_math.ChunkPos) {
+    let pack = pos.pack_long()
+    clear_chunk_slots(mut eng, pos.x, pos.z)
+    let _ = eng.loaded.insert(pack)
+    let _ = eng.lit.remove(pack)
+    let _ = eng.needs_source_sync.remove(pack)
+    let _ = eng.chunk_views.remove(pack)
+    let _ = eng.dirty_sky.remove(pack)
+    let _ = eng.dirty_block.remove(pack)
+    if eng.has_skylight {
+        eng.sky_chunks.insert(pack, empty_sky_chunk(eng.min_y_src, true))
+    } else {
+        let _ = eng.sky_chunks.remove(pack)
+    }
+}
+
+/// Inserts precomputed light data (e.g. loaded from Anvil `.mca` with `isLightOn == 1`).
+pub fn LightEngine.insert_stored_light(
+    mut eng: LightEngine,
+    pos: xb_math.ChunkPos,
+    move light: xb_world_core.ChunkLightData,
+) {
+    let cx = pos.x
+    let cz = pos.z
+    let pack = pos.pack_long()
+    let zero = zero_node_of(cx, cz)
+    for i in 0i32..eng.light_sections {
+        let node = sec_node(cx, eng.min_light_section + i, cz)
+        let _ = eng.slot_sky.remove(node)
+        let _ = eng.slot_block.remove(node)
+        let _ = eng.s_deferred.remove(node)
+        let _ = eng.b_deferred.remove(node)
+        let _ = eng.s_queued.remove(node)
+        let _ = eng.b_queued.remove(node)
+    }
+    let _ = eng.s_top_sections.remove(zero)
+    let _ = eng.sky_chunks.remove(pack)
+    let _ = eng.dirty_sky.remove(pack)
+    let _ = eng.dirty_block.remove(pack)
+    let _ = eng.sky_top_dirty.remove(pack)
+    let _ = eng.loaded.insert(pack)
+    let _ = eng.lit.insert(pack)
+    let _ = eng.needs_source_sync.insert(pack)
+    set_light_enabled_raw(mut eng, LAYER_BLOCK, zero, true)
+    if eng.has_skylight {
+        set_light_enabled_raw(mut eng, LAYER_SKY, zero, true)
+    }
+    let count_u = eng.light_sections.to_u64()
+    for idx in 0..count_u {
+        let sy = eng.min_light_section + idx.to_i32()
+        let node = sec_node(cx, sy, cz)
+        if idx < light.block.len() {
+            if light.block[idx] is .Some(arr) {
+                if arr.len() == xb_world_core.LIGHT_LAYER_BYTES {
+                    let sl = if xb_world_core.is_all_zero_light(arr.view_of()) {
+                        layer_empty()
+                    } else {
+                        SparseLayer { kind: 4u8, fill: 0u8, data: clone_bytes(arr.view_of()) }
+                    }
+                    eng.slot_block.insert(node, move sl)
+                    on_node_added(mut eng, LAYER_BLOCK, node)
+                }
+            }
+        }
+        if eng.has_skylight && idx < light.sky.len() {
+            if light.sky[idx] is .Some(arr) {
+                if arr.len() == xb_world_core.LIGHT_LAYER_BYTES {
+                    let sl = if xb_world_core.is_all_full_light(arr.view_of()) {
+                        layer_filled(15u8)
+                    } else if xb_world_core.is_all_zero_light(arr.view_of()) {
+                        layer_empty()
+                    } else {
+                        SparseLayer { kind: 4u8, fill: 0u8, data: clone_bytes(arr.view_of()) }
+                    }
+                    eng.slot_sky.insert(node, move sl)
+                    on_node_added(mut eng, LAYER_SKY, node)
+                }
+            }
+        }
+    }
+    let _ = eng.sky_top_dirty.remove(pack)
+    eng.chunk_views.insert(pack, move light)
+}
+
+/// Phase 1 of deferred chunk unload: executes vanilla section status updates and moves
+/// active slots to deferred storage while keeping chunk metadata until `finish_unload_chunk`.
+pub fn LightEngine.begin_unload_chunk(mut eng: LightEngine, pos: xb_math.ChunkPos) {
+    unload_chunk_core(mut eng, pos.x, pos.z)
+}
+
+/// Phase 2 of deferred chunk unload: drops chunk membership/view state while leaving
+/// deferred sparse layers intact for callers that inspect or reload them later.
+pub fn LightEngine.finish_unload_chunk(mut eng: LightEngine, pos: xb_math.ChunkPos) {
+    let pack = pos.pack_long()
+    let _ = eng.loaded.remove(pack)
+    let _ = eng.lit.remove(pack)
+    let _ = eng.needs_source_sync.remove(pack)
+    let _ = eng.sky_chunks.remove(pack)
+    let _ = eng.chunk_views.remove(pack)
+    let _ = eng.dirty_sky.remove(pack)
+    let _ = eng.dirty_block.remove(pack)
+    let _ = eng.sky_top_dirty.remove(pack)
+}
+
+/// Drops stored light data and dirty masks for an unloaded chunk immediately.
+pub fn LightEngine.unload_chunk(mut eng: LightEngine, pos: xb_math.ChunkPos) {
+    let cx = pos.x
+    let cz = pos.z
+    let pack = pos.pack_long()
+    let zero = zero_node_of(cx, cz)
+    unload_chunk_core(mut eng, cx, cz)
+    let _ = eng.lit.remove(pack)
+    let _ = eng.chunk_views.remove(pack)
+    sweep_removed(mut eng, LAYER_BLOCK)
+    if eng.has_skylight {
+        sweep_removed(mut eng, LAYER_SKY)
+    }
+    for i in 0i32..eng.light_sections {
+        let node = sec_node(cx, eng.min_light_section + i, cz)
+        let _ = eng.slot_sky.remove(node)
+        let _ = eng.slot_block.remove(node)
+        let _ = eng.s_deferred.remove(node)
+        let _ = eng.b_deferred.remove(node)
+        let _ = eng.s_to_remove.remove(node)
+        let _ = eng.b_to_remove.remove(node)
+        let _ = eng.s_affected.remove(node)
+        let _ = eng.b_affected.remove(node)
+    }
+    let _ = eng.s_top_sections.remove(zero)
+    finish_unload_chunk(mut eng, pos)
+    if !eng.probe_mode && !eng.sky_top_dirty.is_empty() {
+        sync_affected_to_views(mut eng)
+    }
+}
+
+/// Returns `true` iff any sparse queue, node set, removal set, or retention update is pending.
+pub fn LightEngine.has_pending_work(eng: LightEngine) -> bool {
+    has_layer_work(eng, LAYER_BLOCK)
+        || (eng.has_skylight && has_layer_work(eng, LAYER_SKY))
+        || !eng.b_pending_unretain.is_empty()
+        || !eng.s_pending_unretain.is_empty()
+}
+
+/// Queues a vanilla light check for `pos` on block (and sky when enabled).
+pub fn LightEngine.check_block(mut eng: LightEngine, pos: xb_math.BlockPos) {
+    check_block_internal(mut eng, pos.x, pos.y, pos.z)
+}
+
+/// Reads sky light (`0..=15`) at `pos`. Zero heap allocations.
+pub fn LightEngine.sky_light_at(eng: LightEngine, pos: xb_math.BlockPos) -> u8 {
+    let max_y = eng.max_y()
+    if pos.y >= max_y {
+        return if eng.has_skylight { 15u8 } else { 0u8 }
+    }
+    if pos.y < eng.min_y - 16i32 {
+        return 0u8
+    }
+    if !eng.loaded.contains(pos.chunk_pos().pack_long()) {
+        return 0u8
+    }
+    sparse_sky_light_at(eng, pos.x, pos.y, pos.z).to_u8()
+}
+
+/// Reads block light (`0..=15`) at `pos`. Zero heap allocations.
+pub fn LightEngine.block_light_at(eng: LightEngine, pos: xb_math.BlockPos) -> u8 {
+    let max_y = eng.max_y()
+    if pos.y >= max_y || pos.y < eng.min_y - 16i32 {
+        return 0u8
+    }
+    if !eng.loaded.contains(pos.chunk_pos().pack_long()) {
+        return 0u8
+    }
+    sparse_block_light_at(eng, pos.x, pos.y, pos.z).to_u8()
+}
+
+/// Borrows stored `ChunkLightData` for `pos` if initialized.
+pub fn LightEngine.get_chunk_light(
+    eng: LightEngine,
+    pos: xb_math.ChunkPos,
+) -> Option<view xb_world_core.ChunkLightData> {
+    eng.chunk_views.get_view(pos.pack_long())
+}
+
+/// Drains all raw affected sections recorded since the previous call.
+pub fn LightEngine.take_affected_sections(mut eng: LightEngine) -> Vec<AffectedSection> {
+    let out: Vec<AffectedSection> = Vec.new()
+    if !eng.s_affected.is_empty() {
+        let sky_nodes = eng.s_affected.items()
+        eng.s_affected.clear()
+        for i in 0..sky_nodes.len() {
+            let n = sky_nodes[i]
+            out.push(AffectedSection {
+                section_x: sec_x(n),
+                section_y: sec_y(n),
+                section_z: sec_z(n),
+                is_sky: true,
+            })
+        }
+    }
+    if !eng.b_affected.is_empty() {
+        let blk_nodes = eng.b_affected.items()
+        eng.b_affected.clear()
+        for i in 0..blk_nodes.len() {
+            let n = blk_nodes[i]
+            out.push(AffectedSection {
+                section_x: sec_x(n),
+                section_y: sec_y(n),
+                section_z: sec_z(n),
+                is_sky: false,
+            })
+        }
+    }
+    out
+}
+
+/// Copies the sparse layer state for `(sx, sy, sz)` (checking queued, active slot, then deferred).
+/// Returns `(kind, fill)`. When `kind == 4`, writes the 2048 raw bytes into `out`.
+pub fn LightEngine.copy_section_layer(
+    eng: LightEngine,
+    is_sky: bool,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    mut out: Vec<u8>,
+) -> (u8, u8) {
+    out.clear()
+    let node = sec_node(sx, sy, sz)
+    if is_sky {
+        if !eng.has_skylight {
+            return (0u8, 0u8)
+        }
+        if eng.s_queued.get_view(node) is .Some(l) {
+            if l.kind == 4u8 {
+                for i in 0..l.data.len() {
+                    out.push(l.data[i])
+                }
+            }
+            return (l.kind, l.fill)
+        }
+        if eng.slot_sky.get_view(node) is .Some(l) {
+            if l.kind == 4u8 {
+                for i in 0..l.data.len() {
+                    out.push(l.data[i])
+                }
+            }
+            return (l.kind, l.fill)
+        }
+        if eng.s_deferred.get_view(node) is .Some(l) {
+            if l.kind == 4u8 {
+                for i in 0..l.data.len() {
+                    out.push(l.data[i])
+                }
+            }
+            return (l.kind, l.fill)
+        }
+        (0u8, 0u8)
+    } else {
+        if eng.b_queued.get_view(node) is .Some(l) {
+            if l.kind == 4u8 {
+                for i in 0..l.data.len() {
+                    out.push(l.data[i])
+                }
+            }
+            return (l.kind, l.fill)
+        }
+        if eng.slot_block.get_view(node) is .Some(l) {
+            if l.kind == 4u8 {
+                for i in 0..l.data.len() {
+                    out.push(l.data[i])
+                }
+            }
+            return (l.kind, l.fill)
+        }
+        if eng.b_deferred.get_view(node) is .Some(l) {
+            if l.kind == 4u8 {
+                for i in 0..l.data.len() {
+                    out.push(l.data[i])
+                }
+            }
+            return (l.kind, l.fill)
+        }
+        (0u8, 0u8)
+    }
+}
+
+/// Fills `block_out` and `sky_out` with all 4096 resolved nibble values for light section `(cx, sy, cz)`.
+/// Both buffers are reused by the caller (allocated/extended to 4096 bytes if shorter).
+pub fn LightEngine.fill_section_cells(
+    eng: LightEngine,
+    cx: i32,
+    sy: i32,
+    cz: i32,
+    mut block_out: Vec<u8>,
+    mut sky_out: Vec<u8>,
+) {
+    if block_out.len() < SECTION_ENTRIES {
+        let missing = SECTION_ENTRIES - block_out.len()
+        block_out.reserve(missing)
+        for _ in 0..missing {
+            block_out.push(0u8)
+        }
+    }
+    if sky_out.len() < SECTION_ENTRIES {
+        let missing = SECTION_ENTRIES - sky_out.len()
+        sky_out.reserve(missing)
+        for _ in 0..missing {
+            sky_out.push(0u8)
+        }
+    }
+    let node = sec_node(cx, sy, cz)
+    match layer_view_at(eng, LAYER_BLOCK, node) {
+        .Some(l) => {
+            if l.kind != 0u8 {
+                for i in 0..SECTION_ENTRIES {
+                    block_out[i] = layer_get(l, i)
+                }
+            } else {
+                for i in 0..SECTION_ENTRIES {
+                    block_out[i] = 0u8
+                }
+            }
+        },
+        .None => {
+            for i in 0..SECTION_ENTRIES {
+                block_out[i] = 0u8
+            }
+        },
+    }
+    if !eng.has_skylight {
+        for i in 0..SECTION_ENTRIES {
+            sky_out[i] = 0u8
+        }
+        return
+    }
+    let top = top_section_of(eng, LAYER_SKY, node)
+    if top == eng.s_current_lowest_y || sy >= top {
+        for i in 0..SECTION_ENTRIES {
+            sky_out[i] = 15u8
+        }
+        return
+    }
+    match layer_view_at(eng, LAYER_SKY, node) {
+        .Some(l) => {
+            for i in 0..SECTION_ENTRIES {
+                sky_out[i] = layer_get(l, i)
+            }
+        },
+        .None => {
+            let sec2 = node
+            let sy2 = sy
+            loop {
+                sy2 += 1i32
+                if sy2 >= top {
+                    for i in 0..SECTION_ENTRIES {
+                        sky_out[i] = 15u8
+                    }
+                    return
+                }
+                sec2 = sec_offset(sec2, 0i32, 1i32, 0i32)
+                match layer_view_at(eng, LAYER_SKY, sec2) {
+                    .Some(l) => {
+                        for i in 0..SECTION_ENTRIES {
+                            sky_out[i] = layer_get(l, i & 0xFFu64)
+                        }
+                        return
+                    },
+                    .None => {},
+                }
+            }
+        },
+    }
+}
+
+/// Drains all chunks whose stored light bytes actually changed since the previous call.
+pub fn LightEngine.take_dirty_chunks(mut eng: LightEngine) -> Vec<DirtyLightChunk> {
+    let out: Vec<DirtyLightChunk> = []
+    if eng.dirty_sky.len() == 0u64 && eng.dirty_block.len() == 0u64 {
+        return out
+    }
+    let old_sky = std.mem.replace(mut eng.dirty_sky, Map.new())
+    let old_blk = std.mem.replace(mut eng.dirty_block, Map.new())
+    let sky_keys = old_sky.keys_view()
+    for i in 0..sky_keys.len() {
+        let key = sky_keys[i]
+        let sm = old_sky.lookup(key) ?? 0u64
+        let bm = old_blk.lookup(key) ?? 0u64
+        if sm != 0u64 || bm != 0u64 {
+            out.push(DirtyLightChunk {
+                pos: xb_math.ChunkPos.unpack_long(key),
+                sky_mask: sm,
+                block_mask: bm,
+            })
+        }
+    }
+    let blk_keys = old_blk.keys_view()
+    for i in 0..blk_keys.len() {
+        let key = blk_keys[i]
+        if old_sky.contains(key) {
+            continue
+        }
+        let bm = old_blk.lookup(key) ?? 0u64
+        if bm != 0u64 {
+            out.push(DirtyLightChunk {
+                pos: xb_math.ChunkPos.unpack_long(key),
+                sky_mask: 0u64,
+                block_mask: bm,
+            })
+        }
+    }
+    out
+}
+
+/// Records a block state change at `pos` (after `world` already holds `new_state`).
+/// Updates section emptiness status, sky-source column heights, and queues checks.
+/// Call `run_updates` to propagate queued changes.
+pub fn LightEngine.on_block_changed(
+    mut eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    new_state: u32,
+) {
+    if old_state == new_state {
+        return
+    }
+    if pos.y < eng.min_y || pos.y >= eng.max_y() {
+        return
+    }
+    let pack = pos.chunk_pos().pack_long()
+    if !eng.loaded.contains(pack) || !eng.lit.contains(pack) {
+        return
+    }
+    if world.chunks.get_view(pack) is .Some(col) {
+        if col.section_index(pos.y) is .Some(si) {
+            let is_empty = col.sections[si].has_only_air()
+            let was_empty_hint = if old_state != 0u32 && is_empty {
+                false
+            } else if old_state == 0u32 && new_state != 0u32 && col.sections[si].non_empty_block_count == 1u16 {
+                true
+            } else {
+                is_empty
+            }
+            if eng.needs_source_sync.contains(pack) {
+                ensure_source_synced(mut eng, world, pack, .Some((pos.y >> 4i32, was_empty_hint)))
+            }
+            update_section_status_node(mut eng, sec_of_block(block_node(pos.x, pos.y, pos.z)), is_empty)
+        }
+    }
+    on_block_change_core(mut eng, world, pos.x, pos.y, pos.z, old_state, new_state)
+}
+
+/// Processes all pending node checks, decrease/increase BFS queues, section sweeps,
+/// and retention updates. Allocates 0 heap bytes when idle.
+pub fn LightEngine.run_updates(mut eng: LightEngine, world: xb_world_core.WorldMap) -> u64 {
+    if !eng.has_pending_work() {
+        if !eng.probe_mode && !eng.sky_top_dirty.is_empty() {
+            sync_affected_to_views(mut eng)
+        }
+        return 0u64
+    }
+    let count = 0u64
+    count += run_layer(mut eng, world, LAYER_BLOCK)
+    if eng.has_skylight {
+        count += run_layer(mut eng, world, LAYER_SKY)
+    } else {
+        drain_pending_unretain(mut eng, LAYER_SKY)
+    }
+    if !eng.probe_mode {
+        sync_affected_to_views(mut eng)
+    }
+    count
+}
+
+/// Pure per-column seeding for `col`: computes sky-source column heights and section
+/// emptiness flags without touching `eng` or reading neighbor chunks.
+pub fn LightEngine.seed_chunk(
+    eng: LightEngine,
+    col: xb_world_core.ChunkColumn,
+) -> ChunkLightSeed {
+    let non_empty_secs = collect_non_empty_secs(col, eng.section_count_i32)
+    if eng.has_skylight {
+        let sc = fill_sky_from_column(
+            col,
+            eng.min_section,
+            eng.section_count_i32,
+            eng.min_y_src,
+            eng.opacity,
+        )
+        ChunkLightSeed {
+            sky_raw: move sc.sky_raw,
+            sky_populated: sc.sky_populated,
+            non_empty_secs,
+        }
+    } else {
+        ChunkLightSeed {
+            sky_raw: Vec.new(),
+            sky_populated: false,
+            non_empty_secs,
+        }
+    }
+}
+
+/// Commits a pure `ChunkLightSeed` for chunk `pos` through the shared sparse initializer.
+pub fn LightEngine.commit_seed(
+    mut eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.ChunkPos,
+    move seed: ChunkLightSeed,
+) {
+    if world.get_chunk_view(pos).is_none() {
+        return
+    }
+    let pack = pos.pack_long()
+    clear_chunk_slots(mut eng, pos.x, pos.z)
+    let _ = eng.loaded.insert(pack)
+    let _ = eng.lit.remove(pack)
+    let _ = eng.needs_source_sync.remove(pack)
+    let _ = eng.chunk_views.remove(pack)
+    let _ = eng.dirty_sky.remove(pack)
+    let _ = eng.dirty_block.remove(pack)
+    if eng.has_skylight {
+        eng.sky_chunks.insert(pack, SkyChunkData {
+            sky_raw: move seed.sky_raw,
+            sky_populated: seed.sky_populated,
+        })
+    } else {
+        let _ = eng.sky_chunks.remove(pack)
+    }
+    init_chunk_core(mut eng, world, pos, false, seed.non_empty_secs.view_of(), .None, true)
+}
+
+/// Initializes a registered chunk with optional preloaded section layers and lighted flag.
+pub fn LightEngine.init_chunk_with_data(
+    mut eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.ChunkPos,
+    lighted: bool,
+    move preloaded: Option<Vec<SectionLightInput>>,
+) {
+    let pack = pos.pack_long()
+    let .Some(col) = world.get_chunk_view(pos) else { return }
+    if !eng.loaded.contains(pack) {
+        eng.register_empty_chunk(pos)
+    }
+    let non_empty_secs = collect_non_empty_secs(col, eng.section_count_i32)
+    if eng.has_skylight {
+        let sc = fill_sky_from_column(
+            col,
+            eng.min_section,
+            eng.section_count_i32,
+            eng.min_y_src,
+            eng.opacity,
+        )
+        eng.sky_chunks.insert(pack, move sc)
+    }
+    init_chunk_core(mut eng, world, pos, lighted, non_empty_secs.view_of(), move preloaded, false)
+}
+
+/// Initializes and propagates full sky and block light for chunk `pos` via the shared sparse engine.
+pub fn LightEngine.init_chunk(
+    mut eng: LightEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.ChunkPos,
+) {
+    let .Some(col) = world.get_chunk_view(pos) else { return }
+    let seed = eng.seed_chunk(col)
+    eng.commit_seed(world, pos, move seed)
+}

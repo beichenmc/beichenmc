@@ -1,0 +1,1170 @@
+/// Vanilla special mob spawners: phantoms, pillager patrols, cats, village
+/// sieges, wandering trader, storm skeleton traps, and their persistent state.
+namespace xb_server
+
+/// Per-server custom spawner state (`PhantomSpawner`, `PatrolSpawner`,
+/// `CatSpawner`, `VillageSiege`, `WanderingTraderSpawner`).
+@derive(Copy)
+pub struct SpecialSpawnerState {
+    pub phantom_next_tick: i32,
+    pub patrol_next_tick: i32,
+    pub cat_next_tick: i32,
+    pub siege_state: u8,
+    pub siege_has_setup: bool,
+    pub siege_next_spawn: i32,
+    pub siege_zombies: i32,
+    pub siege_x: i32,
+    pub siege_y: i32,
+    pub siege_z: i32,
+    pub trader_delay: i32,
+    pub trader_chance: i32,
+    pub trader_dirty: bool,
+}
+
+pub fn SpecialSpawnerState.new() -> SpecialSpawnerState {
+    SpecialSpawnerState {
+        phantom_next_tick: 0i32,
+        patrol_next_tick: 0i32,
+        cat_next_tick: 0i32,
+        // 2 = SIEGE_DONE until the 18000 roll succeeds.
+        siege_state: 2u8,
+        siege_has_setup: false,
+        siege_next_spawn: 0i32,
+        siege_zombies: 0i32,
+        siege_x: 0i32,
+        siege_y: 0i32,
+        siege_z: 0i32,
+        trader_delay: 24000i32,
+        trader_chance: 25i32,
+        trader_dirty: false,
+    }
+}
+
+/// Loads `data/minecraft/wandering_trader.dat`'s compound.
+pub fn special_load_trader_state(mut srv: ServerState, data: xb_nbt.NbtCompound) {
+    let delay = data.get_int("spawn_delay") ?? 24000i32
+    let chance = data.get_int("spawn_chance") ?? 25i32
+    srv.stage7.spawners.trader_delay = if delay < 0i32 { 0i32 } else { delay }
+    srv.stage7.spawners.trader_chance = chance
+    srv.stage7.spawners.trader_dirty = false
+}
+
+/// Once-per-tick entry point called from the natural spawn tick.
+pub fn special_spawners_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.active_dim != 0u8 {
+        return
+    }
+    s8_sync_next_id_in(mut srv)
+    sp_tick_traps(mut srv)
+    sp_tick_phantoms(mut srv)
+    sp_tick_patrols(mut srv)
+    sp_tick_cats(mut srv)
+    sp_tick_siege(mut srv)
+    sp_tick_trader(mut srv)
+    sp_tick_patrol_movement(mut srv)
+    s8_sync_next_id_out(mut srv)
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+priv fn sp_extra_put_bool(mut srv: ServerState, ueid: u32, key: str, v: bool) {
+    let c = match srv.stage8.mob_nbt_extra.remove(ueid) {
+        .Some(old) => old,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    c.put_bool(key.clone(), v)
+    srv.stage8.mob_nbt_extra.insert(ueid, move c)
+}
+
+priv fn sp_announce(
+    mut srv: ServerState,
+    eid: u32,
+    kind: xb_mobs.MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+) needs { xb_net.NetTransport } {
+    srv.stage8.last_sent_pos.insert(eid, (x, y, z))
+    s8_broadcast_mob_add(mut srv, eid, kind, x, y, z, 0.0f32, 0.0f32)
+}
+
+priv fn sp_set_mob_invuln(mut srv: ServerState, eid: u32, ticks: u8) {
+    if srv.entities.slot_by_entity_id(eid.cast_signed()) is .Some(slot) {
+        let idx = slot.to_u64()
+        if idx < srv.entities.rows.len() {
+            let v = srv.entities.rows.view_of_mut()
+            v.invuln_ticks[idx] = ticks
+        }
+    }
+}
+
+priv fn sp_set_persistent(mut srv: ServerState, eid: u32) {
+    if srv.stage8.mobs.row_of(eid) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.persistent[row] = true
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phantoms (`PhantomSpawner`)
+// ---------------------------------------------------------------------------
+
+priv fn sp_tick_phantoms(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if !srv.stage7.gamerules.spawn_phantoms || !srv.stage7.gamerules.do_mob_spawning
+        || !srv.stage7.gamerules.spawn_monsters
+    {
+        return
+    }
+    let next = srv.stage7.spawners.phantom_next_tick - 1i32
+    if next > 0i32 {
+        srv.stage7.spawners.phantom_next_tick = next
+        return
+    }
+    let r = srv.stage8.rng
+    let add = (60i32 + r.next_int_bounded(60)) * 20i32
+    srv.stage8.rng = r
+    srv.stage7.spawners.phantom_next_tick = next + add
+    if ns_sky_darken(srv) < 5i32 {
+        return
+    }
+    // Overworld players as the spawner reads them.
+    let ids = snapshot_play_conns(srv)
+    let plist: Vec<(i32, xb_math.BlockPos, bool, i32)> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != 0u8 {
+            continue
+        }
+        if srv.sessions.get_view(cid) is .Some(s) {
+            let bp = xb_math.BlockPos.new(floor_to_i32(s.x), floor_to_i32(s.y), floor_to_i32(s.z))
+            plist.push((s.entity_id, bp, s.vitals.gamemode == .Spectator, s.time_since_rest))
+        }
+    }
+    for i in 0..plist.len() {
+        let p = plist[i]
+        let bx = p.1.x
+        let by = p.1.y
+        let bz = p.1.z
+        if p.2 {
+            continue
+        }
+        if by < 63i32 {
+            continue
+        }
+        let can_see = match srv.world.get_chunk_view(p.1.chunk_pos()) {
+            .Some(col) => col.motion_blocking.first_available((bx & 15).to_u64(), (bz & 15).to_u64()) <= by,
+            .None => false,
+        }
+        if !can_see {
+            continue
+        }
+        let diff = s8_difficulty_instance(srv, 0u8, p.1)
+        let r1 = srv.stage8.rng
+        let roll = r1.next_float() * 3.0f32
+        let harder = diff.effective > roll
+        let value = if p.3 < 1i32 { 1i32 } else { p.3 }
+        let hit = r1.next_int_bounded(value)
+        if !harder || hit < 72000 {
+            srv.stage8.rng = r1
+            continue
+        }
+        let dy = 20i32 + r1.next_int_bounded(15)
+        let dx = -10i32 + r1.next_int_bounded(21)
+        let dz = -10i32 + r1.next_int_bounded(21)
+        let spawn_pos = xb_math.BlockPos.new(bx + dx, by + dy, bz + dz)
+        let group_size = 1i32 + r1.next_int_bounded(diff.base_id.to_i32() + 1i32)
+        srv.stage8.rng = r1
+        let st = ns_block(srv, 0u8, spawn_pos)
+        if !ns_valid_empty_spawn_state(srv, .Phantom, st) {
+            continue
+        }
+        let sx = spawn_pos.x.to_f64() + 0.5
+        let sy = spawn_pos.y.to_f64()
+        let sz = spawn_pos.z.to_f64() + 0.5
+        for _ in 0..group_size.to_u64() {
+            let eid = srv.stage8.mobs.spawn_mob(.Phantom, sx, sy, sz)
+            s8_finalize_spawn(mut srv, eid, .Phantom, 0u8, sx, sy, sz, .Natural)
+            sp_announce(mut srv, eid, .Phantom, sx, sy, sz)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pillager patrols (`PatrolSpawner`)
+// ---------------------------------------------------------------------------
+
+priv fn sp_can_patrol_spawn(srv: ServerState, biome: str) -> bool {
+    if srv.stage7.world_time.world_age < 120000i64 {
+        return false
+    }
+    if biome == "minecraft:mushroom_fields" {
+        return false
+    }
+    true
+}
+
+priv fn sp_ominous_banner(mut srv: ServerState) -> Option<xb_menu.ItemStack> {
+    let .Some(st) = new_item_stack_by_name(srv, "minecraft:white_banner", 1u8) else {
+        return .None
+    }
+    let pats: [str; 8] = [
+        "minecraft:rhombus",
+        "minecraft:stripe_bottom",
+        "minecraft:stripe_center",
+        "minecraft:border",
+        "minecraft:stripe_middle",
+        "minecraft:half_horizontal",
+        "minecraft:circle",
+        "minecraft:border",
+    ]
+    let cols: [str; 8] = [
+        "cyan",
+        "light_gray",
+        "gray",
+        "light_gray",
+        "black",
+        "light_gray",
+        "light_gray",
+        "black",
+    ]
+    let list = xb_nbt.NbtList.with_capacity(8u64)
+    for i in 0..8u64 {
+        let c = xb_nbt.NbtCompound.new()
+        c.put_str("pattern", pats[i].clone())
+        c.put_str("color", cols[i].clone())
+        list.push(.Compound(move c))
+    }
+    st.components.insert("minecraft:banner_patterns", .List(move list))
+    let tt = xb_nbt.NbtCompound.new()
+    let hidden = xb_nbt.NbtList.with_capacity(1u64)
+    hidden.push(.String("minecraft:banner_patterns"))
+    tt.put_list("hidden_components", move hidden)
+    tt.put_bool("hide_tooltip", false)
+    tt.put_bool("split_lines", true)
+    st.components.insert("minecraft:tooltip_display", .Compound(move tt))
+    let nm = xb_nbt.NbtCompound.new()
+    nm.put_str("translate", "block.minecraft.ominous_banner")
+    st.components.insert("minecraft:item_name", .Compound(move nm))
+    st.components.insert("minecraft:rarity", .String("uncommon"))
+    .Some(move st)
+}
+
+priv fn sp_tick_patrols(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if !srv.stage7.gamerules.spawn_patrols || !srv.stage7.gamerules.do_mob_spawning
+        || !srv.stage7.gamerules.spawn_monsters
+    {
+        return
+    }
+    let next = srv.stage7.spawners.patrol_next_tick - 1i32
+    if next > 0i32 {
+        srv.stage7.spawners.patrol_next_tick = next
+        return
+    }
+    let r = srv.stage8.rng
+    let add = 12000i32 + r.next_int_bounded(1200)
+    let roll5 = r.next_int_bounded(5)
+    srv.stage8.rng = r
+    srv.stage7.spawners.patrol_next_tick = next + add
+    if ns_sky_darken(srv) >= 4i32 {
+        return
+    }
+    if roll5 != 0i32 {
+        return
+    }
+    let ids = snapshot_play_conns(srv)
+    let pids: Vec<u64> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != 0u8 {
+            continue
+        }
+        if srv.sessions.get_view(cid) is .Some(_) {
+            pids.push(cid)
+        }
+    }
+    if pids.is_empty() {
+        return
+    }
+    let r2 = srv.stage8.rng
+    let pick = r2.next_int_bounded(pids.len().to_i32()).to_u64()
+    srv.stage8.rng = r2
+    let cid = pids[pick % pids.len()]
+    let .Some(ps) = srv.sessions.get_view(cid) else { return }
+    if ps.vitals.gamemode == .Spectator {
+        return
+    }
+    let px = floor_to_i32(ps.x)
+    let py = floor_to_i32(ps.y)
+    let pz = floor_to_i32(ps.z)
+    if sp_is_close_to_village(srv, xb_math.BlockPos.new(px, py, pz), 2i32) {
+        return
+    }
+    let r3 = srv.stage8.rng
+    let ox = 24i32 + r3.next_int_bounded(24)
+    let sx_sign = r3.next_bool()
+    let oz = 24i32 + r3.next_int_bounded(24)
+    let sz_sign = r3.next_bool()
+    srv.stage8.rng = r3
+    let x = if sx_sign { -ox } else { ox }
+    let z = if sz_sign { -oz } else { oz }
+    let spawn_pos = xb_math.BlockPos.new(px + x, py, pz + z)
+    // hasChunksAt(x - 10, z - 10, x + 10, z + 10)
+    let cx0 = (spawn_pos.x - 10i32) >> 4
+    let cx1 = (spawn_pos.x + 10i32) >> 4
+    let cz0 = (spawn_pos.z - 10i32) >> 4
+    let cz1 = (spawn_pos.z + 10i32) >> 4
+    for cx in cx0..=cx1 {
+        for cz in cz0..=cz1 {
+            if srv.world.get_chunk_view(xb_math.ChunkPos.new(cx, cz)) is .None {
+                return
+            }
+        }
+    }
+    let biome = ns_biome_name(srv, 0u8, spawn_pos)
+    if !sp_can_patrol_spawn(srv, biome) {
+        return
+    }
+    let eff = s8_difficulty_instance(srv, 0u8, spawn_pos).effective
+    let ceil_eff = eff.ceil().to_i32()
+    let group_size = ceil_eff + 1i32
+    let cur_x = spawn_pos.x
+    let cur_y = spawn_pos.y
+    let cur_z = spawn_pos.z
+    for gi in 0..group_size.to_u64() {
+        let is_leader = gi == 0u64
+        let .Some(top) = sp_motion_no_leaves_y(srv, cur_x, cur_z) else { break }
+        let pos = xb_math.BlockPos.new(cur_x, top, cur_z)
+        let placed = sp_spawn_patrol_member(mut srv, pos, is_leader)
+        if is_leader && !placed {
+            break
+        }
+        let rj = srv.stage8.rng
+        let jx = rj.next_int_bounded(5) - rj.next_int_bounded(5)
+        let jz = rj.next_int_bounded(5) - rj.next_int_bounded(5)
+        srv.stage8.rng = rj
+        cur_x = pos.x + jx
+        cur_z = pos.z + jz
+        let _ = cur_y
+    }
+}
+
+priv fn sp_spawn_patrol_member(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    is_leader: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let st = ns_block(srv, 0u8, pos)
+    if !ns_valid_empty_spawn_state(srv, .Pillager, st) {
+        return false
+    }
+    if ns_block_light(srv, 0u8, pos) > 8i32 {
+        return false
+    }
+    let below = xb_math.BlockPos.new(pos.x, pos.y - 1i32, pos.z)
+    if !ns_valid_spawn_block(srv, .Pillager, ns_block(srv, 0u8, below)) {
+        return false
+    }
+    let x = pos.x.to_f64()
+    let y = pos.y.to_f64()
+    let z = pos.z.to_f64()
+    let eid = srv.stage8.mobs.spawn_mob(.Pillager, x, y, z)
+    // Pre-finalize patrol state / leader banner.
+    let extra = xb_nbt.NbtCompound.new()
+    extra.put_bool("PatrolLeader", is_leader)
+    extra.put_bool("CanJoinRaid", true)
+    extra.put_bool("Patrolling", true)
+    let eq = xb_nbt.NbtCompound.new()
+    let dc = xb_nbt.NbtCompound.new()
+    if is_leader {
+        if sp_ominous_banner(mut srv) is .Some(bst) {
+            eq.put_compound("head", s7_item_stack_compound(srv, bst))
+            dc.put_float("head", 2.0f32)
+        }
+    }
+    extra.put_compound("equipment", move eq)
+    extra.put_compound("drop_chances", move dc)
+    srv.stage8.mob_nbt_extra.insert(eid, move extra)
+    s8_finalize_spawn(mut srv, eid, .Pillager, 0u8, x, y, z, .Patrol)
+    sp_announce(mut srv, eid, .Pillager, x, y, z)
+    if is_leader {
+        let r = srv.stage8.rng
+        let tdx = r.next_int_bounded(1000) - 500i32
+        let tdz = r.next_int_bounded(1000) - 500i32
+        srv.stage8.rng = r
+        let cur_extra = match srv.stage8.mob_nbt_extra.remove(eid) {
+            .Some(c) => c,
+            .None => xb_nbt.NbtCompound.new(),
+        }
+        cur_extra.put_int("PatrolTargetX", pos.x + tdx)
+        cur_extra.put_int("PatrolTargetY", pos.y)
+        cur_extra.put_int("PatrolTargetZ", pos.z + tdz)
+        srv.stage8.mob_nbt_extra.insert(eid, move cur_extra)
+    }
+    true
+}
+
+priv fn sp_tick_patrol_movement(mut srv: ServerState) {
+    if srv.stage8.mobs.is_empty() {
+        return
+    }
+    let ids: Vec<u32> = Vec.with_capacity(8u64)
+    {
+        let n = srv.stage8.mobs.hot.len()
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..n {
+            if v.alive[i] && v.kind_id[i] == xb_mobs.MobKind.Pillager.to_id() && v.target_entity_id[i] == 0u32 {
+                ids.push(v.entity_id[i])
+            }
+        }
+    }
+    for i in 0..ids.len() {
+        let eid = ids[i]
+        if !smp_extra_get_bool(srv, eid, "Patrolling") && !smp_extra_get_bool(srv, eid, "PatrolLeader") {
+            continue
+        }
+        let .Some((px, py, pz)) = srv.stage8.mobs.pos_of(eid) else { continue }
+        let tx = smp_extra_get_i32(srv, eid, "PatrolTargetX") ?? 0i32
+        let ty = smp_extra_get_i32(srv, eid, "PatrolTargetY") ?? 0i32
+        let tz = smp_extra_get_i32(srv, eid, "PatrolTargetZ") ?? 0i32
+        let dx = tx.to_f64() + 0.5 - px
+        let dz = tz.to_f64() + 0.5 - pz
+        if (dx * dx + dz * dz) < 9.0 || tx == 0i32 && ty == 0i32 && tz == 0i32 {
+            let r = srv.stage8.rng
+            let ndx = r.next_int_bounded(1000) - 500i32
+            let ndz = r.next_int_bounded(1000) - 500i32
+            srv.stage8.rng = r
+            tx = floor_to_i32(px) + ndx
+            ty = floor_to_i32(py)
+            tz = floor_to_i32(pz) + ndz
+            let c = match srv.stage8.mob_nbt_extra.remove(eid) {
+                .Some(old) => old,
+                .None => xb_nbt.NbtCompound.new(),
+            }
+            c.put_int("PatrolTargetX", tx)
+            c.put_int("PatrolTargetY", ty)
+            c.put_int("PatrolTargetZ", tz)
+            srv.stage8.mob_nbt_extra.insert(eid, move c)
+        }
+        let speed = xb_mobs.mob_spec(.Pillager).movement_speed
+        xb_mobs.mob_walk_to(mut srv.stage8.mobs, eid, tx.to_f64() + 0.5, ty.to_f64(), tz.to_f64() + 0.5, speed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Village POI approximation: beds/bells/workstations and generated villages
+// ---------------------------------------------------------------------------
+
+priv fn sp_poi_name_match(name: str, kind: u8) -> bool {
+    if kind == 0u8 {
+        return name.ends_with("_bed")
+    }
+    if kind == 1u8 {
+        return name.ends_with("_bell")
+    }
+    if name.ends_with("_bed") || name.ends_with("_bell") {
+        return true
+    }
+    name == "minecraft:composter" || name == "minecraft:lectern"
+        || name == "minecraft:stonecutter" || name == "minecraft:loom"
+        || name == "minecraft:grindstone" || name == "minecraft:blast_furnace"
+        || name == "minecraft:smoker" || name == "minecraft:cartography_table"
+        || name == "minecraft:fletching_table" || name == "minecraft:barrel"
+        || name == "minecraft:brewing_stand"
+}
+
+priv fn sp_section_palette_matches(srv: ServerState, col: view xb_world_core.ChunkColumn, si: u64, kind: u8) -> bool {
+    if si >= col.sections.len() {
+        return false
+    }
+    let sec = col.sections[si]
+    let n = sec.blocks.palette_len()
+    if n <= 1u64 {
+        if sec.blocks.single_value() is .Some(st) {
+            return sp_poi_name_match(smp_state_block_name(srv, st), kind)
+        }
+        return false
+    }
+    if n > 0u64 && n < 300u64 {
+        for i in 0..n {
+            if sec.blocks.palette_entry(i) is .Some(st) {
+                if sp_poi_name_match(smp_state_block_name(srv, st), kind) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    for idx in 0..4096u64 {
+        let st = sec.blocks.get_at(idx)
+        if st != 0u32 && sp_poi_name_match(smp_state_block_name(srv, st), kind) {
+            return true
+        }
+    }
+    false
+}
+priv fn sp_claim_section_close(p: xb_math.BlockPos, pos: xb_math.BlockPos, sections: i32) -> bool {
+    let dx = (p.x >> 4) - (pos.x >> 4)
+    let dy = (p.y >> 4) - (pos.y >> 4)
+    let dz = (p.z >> 4) - (pos.z >> 4)
+    let ax = if dx < 0i32 { -dx } else { dx }
+    let ay = if dy < 0i32 { -dy } else { dy }
+    let az = if dz < 0i32 { -dz } else { dz }
+    ax <= sections && ay <= sections && az <= sections
+}
+
+/// True when an occupied village POI (claimed bed or workstation) of an
+/// overworld villager lies within `sections` sections of `pos`.
+priv fn sp_is_close_to_village(srv: ServerState, pos: xb_math.BlockPos, sections: i32) -> bool {
+    let keys = srv.stage8.mobs.villagers.keys_view()
+    for i in 0..keys.len() {
+        let ueid = keys[i]
+        if (srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8) != 0u8 {
+            continue
+        }
+        if srv.stage8.mobs.villagers.get_view(ueid) is .Some(vd) {
+            if vd.bed_pos is .Some(bp) {
+                if sp_claim_section_close(bp, pos, sections) {
+                    return true
+                }
+            }
+            if vd.job_site is .Some(jp) {
+                if sp_claim_section_close(jp, pos, sections) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn sp_count_beds_near(srv: ServerState, center: xb_math.BlockPos, radius: i32) -> i32 {
+    let r2 = radius.to_i64() * radius.to_i64()
+    let count = 0i32
+    let keys = srv.stage8.mobs.villagers.keys_view()
+    for i in 0..keys.len() {
+        let ueid = keys[i]
+        if (srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8) != 0u8 {
+            continue
+        }
+        if srv.stage8.mobs.villagers.get_view(ueid) is .Some(vd) {
+            if vd.bed_pos is .Some(bp) {
+                let dx = (bp.x - center.x).to_i64()
+                let dy = (bp.y - center.y).to_i64()
+                let dz = (bp.z - center.z).to_i64()
+                if dx * dx + dy * dy + dz * dz <= r2 {
+                    count += 1i32
+                }
+            }
+        }
+    }
+    count
+}
+
+priv fn sp_find_nearest_bell(srv: ServerState, center: xb_math.BlockPos, radius: i32) -> Option<xb_math.BlockPos> {
+    let cx0 = (center.x - radius) >> 4
+    let cx1 = (center.x + radius) >> 4
+    let cz0 = (center.z - radius) >> 4
+    let cz1 = (center.z + radius) >> 4
+    let r2 = radius.to_i64() * radius.to_i64()
+    let found = false
+    let best = xb_math.BlockPos.new(0, 0, 0)
+    let best_d2 = r2 + 1i64
+    for cx in cx0..=cx1 {
+        for cz in cz0..=cz1 {
+            let cp = xb_math.ChunkPos.new(cx, cz)
+            let .Some(col) = srv.world.get_chunk_view(cp) else { continue }
+            let nsec = col.sections.len()
+            for si in 0..nsec {
+                let base_y = col.min_y + si.to_i32() * 16i32
+                if base_y > center.y + radius || base_y + 16i32 <= center.y - radius {
+                    continue
+                }
+                if !sp_section_palette_matches(srv, col, si, 1u8) {
+                    continue
+                }
+                let sec = col.sections[si]
+                for ly in 0..16u64 {
+                    let wy = base_y + ly.to_i32()
+                    if wy < center.y - radius || wy > center.y + radius {
+                        continue
+                    }
+                    for lz in 0..16u64 {
+                        let wz = (cz << 4) + lz.to_i32()
+                        let dz = (wz - center.z).to_i64()
+                        for lx in 0..16u64 {
+                            let wx = (cx << 4) + lx.to_i32()
+                            let dx = (wx - center.x).to_i64()
+                            let dy = (wy - center.y).to_i64()
+                            let d2 = dx * dx + dy * dy + dz * dz
+                            if d2 > r2 {
+                                continue
+                            }
+                            let st = sec.get_block(lx, ly, lz)
+                            if st != 0u32 && smp_state_block_name(srv, st).ends_with("_bell") && d2 < best_d2 {
+                                found = true
+                                best = xb_math.BlockPos.new(wx, wy, wz)
+                                best_d2 = d2
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Village cats (`CatSpawner`)
+// ---------------------------------------------------------------------------
+
+priv fn sp_cats_near(srv: ServerState, pos: xb_math.BlockPos, horizontal: i32, vertical: i32) -> i32 {
+    let n = srv.stage8.mobs.hot.len()
+    let v = srv.stage8.mobs.hot.view_of()
+    let count = 0i32
+    let cx = pos.x.to_f64() + 0.5
+    let cy = pos.y.to_f64() + 0.5
+    let cz = pos.z.to_f64() + 0.5
+    for i in 0..n {
+        if !v.alive[i] || v.kind_id[i] != xb_mobs.MobKind.Cat.to_id() {
+            continue
+        }
+        if (v.x[i] - cx).abs() <= horizontal.to_f64() + 0.5
+            && (v.z[i] - cz).abs() <= horizontal.to_f64() + 0.5
+            && (v.y[i] - cy).abs() <= vertical.to_f64() + 1.5
+        {
+            count += 1i32
+        }
+    }
+    count
+}
+
+priv fn sp_tick_cats(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let next = srv.stage7.spawners.cat_next_tick - 1i32
+    if next > 0i32 {
+        srv.stage7.spawners.cat_next_tick = next
+        return
+    }
+    srv.stage7.spawners.cat_next_tick = 1200i32
+    let ids = snapshot_play_conns(srv)
+    let plist: Vec<(i32, i32, i32, i32, u64)> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != 0u8 {
+            continue
+        }
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if s.vitals.gamemode == .Spectator {
+                continue
+            }
+            plist.push((s.entity_id, floor_to_i32(s.x), floor_to_i32(s.y), floor_to_i32(s.z), cid))
+        }
+    }
+    if plist.is_empty() {
+        return
+    }
+    let r = srv.stage8.rng
+    let pick = r.next_int_bounded(plist.len().to_i32()).to_u64()
+    srv.stage8.rng = r
+    let p = plist[pick % plist.len()]
+    let ox = 8i32 + r.next_int_bounded(24)
+    let sign_x = r.next_bool()
+    let oz = 8i32 + r.next_int_bounded(24)
+    let sign_z = r.next_bool()
+    srv.stage8.rng = r
+    let x = if sign_x { -ox } else { ox }
+    let z = if sign_z { -oz } else { oz }
+    let spawn_pos = xb_math.BlockPos.new(p.1 + x, p.2, p.3 + z)
+    // hasChunksAt(spawnPos.x - 10, spawnPos.z - 10, +10, +10)
+    let cx0 = (spawn_pos.x - 10i32) >> 4
+    let cx1 = (spawn_pos.x + 10i32) >> 4
+    let cz0 = (spawn_pos.z - 10i32) >> 4
+    let cz1 = (spawn_pos.z + 10i32) >> 4
+    for cx in cx0..=cx1 {
+        for cz in cz0..=cz1 {
+            if srv.world.get_chunk_view(xb_math.ChunkPos.new(cx, cz)) is .None {
+                return
+            }
+        }
+    }
+    if !ns_spawn_position_ok(srv, 0u8, .Cat, spawn_pos) {
+        return
+    }
+    if sp_is_close_to_village(srv, spawn_pos, 2i32) {
+        // spawnInVillage
+        let homes = sp_count_beds_near(srv, spawn_pos, 48i32)
+        if homes <= 4i32 {
+            return
+        }
+        if sp_cats_near(srv, spawn_pos, 48i32, 8i32) >= 5i32 {
+            return
+        }
+        sp_spawn_cat(mut srv, spawn_pos, false)
+    } else if ns_in_swamp_hut(srv, spawn_pos) {
+        if sp_cats_near(srv, spawn_pos, 16i32, 8i32) == 0i32 {
+            sp_spawn_cat(mut srv, spawn_pos, true)
+        }
+    }
+}
+
+priv fn sp_spawn_cat(mut srv: ServerState, pos: xb_math.BlockPos, persistent: bool) needs { xb_net.NetTransport } {
+    let x = pos.x.to_f64()
+    let y = pos.y.to_f64()
+    let z = pos.z.to_f64()
+    let eid = if persistent {
+        srv.stage8.mobs.spawn_mob_persistent(.Cat, x, y, z)
+    } else {
+        srv.stage8.mobs.spawn_mob(.Cat, x, y, z)
+    }
+    s8_finalize_spawn(mut srv, eid, .Cat, 0u8, x, y, z, .Natural)
+    sp_announce(mut srv, eid, .Cat, x, y, z)
+}
+
+// ---------------------------------------------------------------------------
+// Village siege (`VillageSiege`)
+// ---------------------------------------------------------------------------
+
+priv fn sp_tick_siege(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let spawn_enemies = srv.stage7.gamerules.do_mob_spawning && srv.stage7.gamerules.spawn_monsters
+    if ns_sky_darken(srv) < 4i32 || !spawn_enemies {
+        srv.stage7.spawners.siege_state = 2u8
+        srv.stage7.spawners.siege_has_setup = false
+        return
+    }
+    let tod = xb_rules.normalize_day_time(srv.stage7.world_time.day_time)
+    if tod == 18000i64 {
+        let r = srv.stage8.rng
+        let roll = r.next_int_bounded(10)
+        srv.stage8.rng = r
+        srv.stage7.spawners.siege_state = if roll == 0i32 { 1u8 } else { 2u8 }
+    }
+    if srv.stage7.spawners.siege_state != 1u8 {
+        return
+    }
+    if !srv.stage7.spawners.siege_has_setup {
+        if !sp_try_setup_siege(mut srv) {
+            return
+        }
+        srv.stage7.spawners.siege_has_setup = true
+    }
+    if srv.stage7.spawners.siege_next_spawn > 0i32 {
+        srv.stage7.spawners.siege_next_spawn -= 1i32
+        return
+    }
+    srv.stage7.spawners.siege_next_spawn = 2i32
+    if srv.stage7.spawners.siege_zombies > 0i32 {
+        sp_siege_try_spawn(mut srv)
+        srv.stage7.spawners.siege_zombies -= 1i32
+    } else {
+        srv.stage7.spawners.siege_state = 2u8
+    }
+}
+
+priv fn sp_try_setup_siege(mut srv: ServerState) -> bool {
+    let ids = snapshot_play_conns(srv)
+    let players: Vec<(i32, xb_math.BlockPos)> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != 0u8 {
+            continue
+        }
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if s.vitals.gamemode == .Spectator || s.vitals.dead {
+                continue
+            }
+            players.push((s.entity_id, xb_math.BlockPos.new(floor_to_i32(s.x), floor_to_i32(s.y), floor_to_i32(s.z))))
+        }
+    }
+    for i in 0..players.len() {
+        let center = players[i].1
+        if !sp_is_close_to_village(srv, center, 1i32) {
+            continue
+        }
+        let biome = ns_biome_name(srv, 0u8, center)
+        if sf_biome_has_tag(srv, biome, "minecraft:without_zombie_sieges") {
+            continue
+        }
+        for _ in 0..10u64 {
+            let r = srv.stage8.rng
+            let angle = r.next_float() * 6.2831855f32
+            srv.stage8.rng = r
+            let sy = center.y
+            let sxp = center.x + (angle.to_f64().cos() * 32.0f64).floor().to_i32()
+            let szp = center.z + (angle.to_f64().sin() * 32.0f64).floor().to_i32()
+            srv.stage7.spawners.siege_x = sxp
+            srv.stage7.spawners.siege_y = sy
+            srv.stage7.spawners.siege_z = szp
+            if sp_siege_find_spawn_pos(mut srv, xb_math.BlockPos.new(sxp, sy, szp)) is .Some(_) {
+                srv.stage7.spawners.siege_next_spawn = 0i32
+                srv.stage7.spawners.siege_zombies = 20i32
+                break
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn sp_siege_find_spawn_pos(mut srv: ServerState, pos: xb_math.BlockPos) -> Option<xb_math.BlockPos> {
+    for _ in 0..10u64 {
+        let r = srv.stage8.rng
+        let x = pos.x + r.next_int_bounded(16) - 8i32
+        let z = pos.z + r.next_int_bounded(16) - 8i32
+        srv.stage8.rng = r
+        let cp = xb_math.ChunkPos.new(x >> 4, z >> 4)
+        let .Some(col) = srv.world.get_chunk_view(cp) else { continue }
+        let top = col.world_surface.first_available((x & 15).to_u64(), (z & 15).to_u64())
+        let offset = xb_math.BlockPos.new(x, top, z)
+        if !sp_is_close_to_village(srv, offset, 1i32) {
+            continue
+        }
+        let seed = srv.stage8.rng.next_long()
+        let rr = xb_rng.LegacyRandom.new(seed)
+        let ok = ns_check_spawn_rules(mut rr, srv, 0u8, .Zombie, offset, false)
+        if ok {
+            return .Some(offset)
+        }
+    }
+    .None
+}
+
+priv fn sp_siege_try_spawn(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let probe = xb_math.BlockPos.new(
+        srv.stage7.spawners.siege_x,
+        srv.stage7.spawners.siege_y,
+        srv.stage7.spawners.siege_z,
+    )
+    let .Some(pos) = sp_siege_find_spawn_pos(mut srv, probe) else { return }
+    let r = srv.stage8.rng
+    let yaw = r.next_float() * 360.0f32
+    srv.stage8.rng = r
+    let x = pos.x.to_f64() + 0.5
+    let y = pos.y.to_f64()
+    let z = pos.z.to_f64() + 0.5
+    let eid = srv.stage8.mobs.spawn_mob(.Zombie, x, y, z)
+    ns_face_mob(mut srv, eid, yaw)
+    s8_finalize_spawn(mut srv, eid, .Zombie, 0u8, x, y, z, .Event)
+    sp_announce(mut srv, eid, .Zombie, x, y, z)
+}
+
+// ---------------------------------------------------------------------------
+// Wandering trader (`WanderingTraderSpawner`)
+// ---------------------------------------------------------------------------
+
+priv fn sp_trader_allowed_biome(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    let biome = ns_biome_name(srv, 0u8, pos)
+    !sf_biome_has_tag(srv, biome, "minecraft:without_wandering_trader_spawns")
+}
+
+priv fn sp_motion_no_leaves_y(srv: ServerState, x: i32, z: i32) -> Option<i32> {
+    let cp = xb_math.ChunkPos.new(x >> 4, z >> 4)
+    if srv.world.get_chunk_view(cp) is .Some(col) {
+        return .Some(col.motion_blocking_no_leaves.first_available((x & 15).to_u64(), (z & 15).to_u64()))
+    }
+    .None
+}
+
+priv fn sp_find_trader_spawn_near(
+    mut srv: ServerState,
+    center: xb_math.BlockPos,
+    radius: i32,
+    kind: xb_mobs.MobKind,
+) -> Option<xb_math.BlockPos> {
+    for _ in 0..10u64 {
+        let r = srv.stage8.rng
+        let x = center.x + r.next_int_bounded(radius * 2i32) - radius
+        let z = center.z + r.next_int_bounded(radius * 2i32) - radius
+        srv.stage8.rng = r
+        let y = sp_motion_no_leaves_y(srv, x, z) ?? -64i32
+        let pos = xb_math.BlockPos.new(x, y, z)
+        if ns_spawn_position_ok(srv, 0u8, kind, pos) {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+priv fn sp_has_enough_space(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    let box = NsAabb {
+        min_x: pos.x.to_f64(),
+        min_y: pos.y.to_f64(),
+        min_z: pos.z.to_f64(),
+        max_x: pos.x.to_f64() + 2.0f64,
+        max_y: pos.y.to_f64() + 3.0f64,
+        max_z: pos.z.to_f64() + 2.0f64,
+    }
+    !ns_box_collides(srv, 0u8, box)
+}
+
+priv fn sp_tick_trader(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if !srv.stage7.gamerules.spawn_wandering_traders {
+        return
+    }
+    let delay = srv.stage7.spawners.trader_delay - 1i32
+    if delay > 0i32 {
+        srv.stage7.spawners.trader_delay = delay
+        return
+    }
+    let chance_to_spawn = srv.stage7.spawners.trader_chance
+    let raw_raised = chance_to_spawn + 25i32
+    let raised = if raw_raised < 25i32 { 25i32 } else if raw_raised > 75i32 { 75i32 } else { raw_raised }
+    srv.stage7.spawners.trader_delay = 24000i32
+    srv.stage7.spawners.trader_chance = raised
+    srv.stage7.spawners.trader_dirty = true
+    let r = srv.stage8.rng
+    let roll = r.next_int_bounded(100)
+    srv.stage8.rng = r
+    if roll > chance_to_spawn {
+        return
+    }
+    if sp_trader_spawn(mut srv) {
+        srv.stage7.spawners.trader_chance = 25i32
+        srv.stage7.spawners.trader_dirty = true
+    }
+}
+
+priv fn sp_trader_spawn(mut srv: ServerState) -> bool needs { xb_net.NetTransport } {
+    let ids = snapshot_play_conns(srv)
+    let cands: Vec<u64> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != 0u8 {
+            continue
+        }
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if !s.vitals.dead && s.vitals.health > 0.0f32 {
+                cands.push(cid)
+            }
+        }
+    }
+    if cands.is_empty() {
+        return true
+    }
+    let r0 = srv.stage8.rng
+    let pick = r0.next_int_bounded(cands.len().to_i32()).to_u64()
+    let roll10 = r0.next_int_bounded(10)
+    srv.stage8.rng = r0
+    if roll10 != 0i32 {
+        return false
+    }
+    let cid = cands[pick % cands.len()]
+    let .Some(ps) = srv.sessions.get_view(cid) else { return false }
+    let player_block = xb_math.BlockPos.new(floor_to_i32(ps.x), floor_to_i32(ps.y), floor_to_i32(ps.z))
+    let reference = match sp_find_nearest_bell(srv, player_block, 48i32) {
+        .Some(bell) => bell,
+        .None => player_block,
+    }
+    let .Some(pos) = sp_find_trader_spawn_near(mut srv, reference, 48i32, .WanderingTrader) else {
+        return false
+    }
+    if !sp_has_enough_space(srv, pos) {
+        return false
+    }
+    if !sp_trader_allowed_biome(srv, pos) {
+        return false
+    }
+    let x = pos.x.to_f64() + 0.5
+    let y = pos.y.to_f64()
+    let z = pos.z.to_f64() + 0.5
+    let teid = srv.stage8.mobs.spawn_mob(.WanderingTrader, x, y, z)
+    s8_finalize_spawn(mut srv, teid, .WanderingTrader, 0u8, x, y, z, .Natural)
+    sp_announce(mut srv, teid, .WanderingTrader, x, y, z)
+    smp_extra_set_i32(mut srv, teid, "DespawnDelay", 48000)
+    let _ = trading_ensure_offers(mut srv, teid)
+    srv.stage8.mobs.stroll_targets.insert(teid, (reference.x.to_f64() + 0.5, reference.y.to_f64(), reference.z.to_f64() + 0.5, srv.tick + 48000u64))
+    // Two leashed trader llamas.
+    for _ in 0..2u64 {
+        let anchor = xb_math.BlockPos.new(floor_to_i32(x), floor_to_i32(y), floor_to_i32(z))
+        let .Some(lpos) = sp_find_trader_spawn_near(mut srv, anchor, 4i32, .TraderLlama) else { continue }
+        let lx = lpos.x.to_f64() + 0.5
+        let ly = lpos.y.to_f64()
+        let lz = lpos.z.to_f64() + 0.5
+        let leid = srv.stage8.mobs.spawn_mob(.TraderLlama, lx, ly, lz)
+        s8_finalize_spawn(mut srv, leid, .TraderLlama, 0u8, lx, ly, lz, .Natural)
+        sp_announce(mut srv, leid, .TraderLlama, lx, ly, lz)
+        smp_extra_set_i32(mut srv, leid, "DespawnDelay", 48000)
+        srv.stage8.mobs.leashed_to.insert(leid, teid)
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Skeleton trap horses (`ServerLevel.tickThunder` trap + `SkeletonTrapGoal`)
+// ---------------------------------------------------------------------------
+
+pub fn special_spawn_storm_trap_horse(
+    mut srv: ServerState,
+    x: f64,
+    y: f64,
+    z: f64,
+) needs { xb_net.NetTransport } {
+    let eid = srv.stage8.mobs.spawn_mob(.SkeletonHorse, x, y, z)
+    let c = xb_nbt.NbtCompound.new()
+    c.put_bool("Trap", true)
+    srv.stage8.mob_nbt_extra.insert(eid, move c)
+    sp_announce(mut srv, eid, .SkeletonHorse, x, y, z)
+    srv.stage6.trap_horses.insert(eid, srv.tick)
+}
+
+priv fn sp_has_nearby_player(srv: ServerState, x: f64, y: f64, z: f64, distance: f64) -> bool {
+    let ids = snapshot_play_conns(srv)
+    let d2 = distance * distance
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != 0u8 {
+            continue
+        }
+        if srv.sessions.get_view(cid) is .Some(ps) {
+            if ps.vitals.dead || ps.vitals.gamemode == .Spectator {
+                continue
+            }
+            let dx = ps.x - x
+            let dy = ps.y - y
+            let dz = ps.z - z
+            if dx * dx + dy * dy + dz * dz < d2 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sp_remove_mob(mut srv: ServerState, eid: u32) needs { xb_net.NetTransport } {
+    if srv.stage8.mobs.pos_of(eid) is .Some((mx, _, mz)) {
+        s8_broadcast_mob_remove_at(mut srv, eid, mx, mz)
+    }
+    if srv.stage8.mobs.despawn_mob(eid) {
+        let _ = srv.stage8.last_sent_pos.remove(eid)
+        let _ = srv.stage8.last_sent_on_fire.remove(eid)
+        s8_cleanup_entity_state(mut srv, eid.cast_signed())
+    }
+}
+
+priv fn sp_tick_traps(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage6.trap_horses.is_empty() {
+        return
+    }
+    let keys: Vec<u32> = Vec.with_capacity(4u64)
+    {
+        let kv = srv.stage6.trap_horses.keys_view()
+        for i in 0..kv.len() {
+            keys.push(kv[i])
+        }
+    }
+    for i in 0..keys.len() {
+        let ueid = keys[i]
+        let spawn_tick = srv.stage6.trap_horses.lookup(ueid) ?? srv.tick
+        if !srv.stage8.mobs.contains(ueid) {
+            let _ = srv.stage6.trap_horses.remove(ueid)
+            continue
+        }
+        if !smp_extra_get_bool(srv, ueid, "Trap") {
+            let _ = srv.stage6.trap_horses.remove(ueid)
+            continue
+        }
+        let .Some((x, y, z)) = srv.stage8.mobs.pos_of(ueid) else {
+            let _ = srv.stage6.trap_horses.remove(ueid)
+            continue
+        }
+        if sp_has_nearby_player(srv, x, y, z, 10.0f64) {
+            let _ = srv.stage6.trap_horses.remove(ueid)
+            sp_spring_trap(mut srv, ueid, x, y, z)
+        } else if srv.tick >= spawn_tick && (srv.tick - spawn_tick) >= 18000u64 {
+            let _ = srv.stage6.trap_horses.remove(ueid)
+            sp_remove_mob(mut srv, ueid)
+        }
+    }
+}
+
+priv fn sp_spawn_trap_skeleton(
+    mut srv: ServerState,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> u32 needs { xb_net.NetTransport } {
+    let eid = srv.stage8.mobs.spawn_mob(.Skeleton, x, y, z)
+    s8_finalize_spawn_group(mut srv, eid, .Skeleton, 0u8, x, y, z, .Trap, SfGroup.new())
+    sp_announce(mut srv, eid, .Skeleton, x, y, z)
+    sp_set_persistent(mut srv, eid)
+    sp_set_mob_invuln(mut srv, eid, 60u8)
+    let has_head = {
+        let found = false
+        if srv.stage8.mob_nbt_extra.get_view(eid) is .Some(c) {
+            if c.get_compound("equipment") is .Some(eq) {
+                if eq.get_compound("head") is .Some(_) {
+                    found = true
+                }
+            }
+        }
+        found
+    }
+    if !has_head {
+        s8_set_mob_equipment_slot(mut srv, eid, "head", "minecraft:iron_helmet", 0.085f32)
+    }
+    eid
+}
+
+priv fn sp_spawn_trap_horse_rider(
+    mut srv: ServerState,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> u32 needs { xb_net.NetTransport } {
+    let heid = srv.stage8.mobs.spawn_mob(.SkeletonHorse, x, y, z)
+    let c = xb_nbt.NbtCompound.new()
+    c.put_bool("Tame", true)
+    srv.stage8.mob_nbt_extra.insert(heid, move c)
+    s8_finalize_spawn(mut srv, heid, .SkeletonHorse, 0u8, x, y, z, .Trap)
+    sp_announce(mut srv, heid, .SkeletonHorse, x, y, z)
+    sp_extra_put_bool(mut srv, heid, "Tame", true)
+    sp_set_persistent(mut srv, heid)
+    sp_set_mob_invuln(mut srv, heid, 60u8)
+    if srv.stage8.mobs.row_of(heid) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.age_ticks[row] = 0i32
+        }
+    }
+    heid
+}
+
+priv fn sp_spring_trap(mut srv: ServerState, horse_eid: u32, x: f64, y: f64, z: f64) needs { xb_net.NetTransport } {
+    sp_extra_put_bool(mut srv, horse_eid, "Trap", false)
+    sp_extra_put_bool(mut srv, horse_eid, "Tame", true)
+    if srv.stage8.mobs.row_of(horse_eid) is .Some(row) {
+        if row < srv.stage8.mobs.hot.len() {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.age_ticks[row] = 0i32
+        }
+    }
+    srv.stage7.lightning_bolts.push(S7LightningBolt {
+        dim: .Overworld,
+        x: x,
+        y: y,
+        z: z,
+        cause: -1i32,
+        visual_only: true,
+    })
+    let rider = sp_spawn_trap_skeleton(mut srv, x, y, z)
+    let _ = s8_mount_entity(mut srv, rider.cast_signed(), horse_eid.cast_signed())
+    for _ in 0..3u64 {
+        let heid = sp_spawn_trap_horse_rider(mut srv, x, y, z)
+        let r2 = sp_spawn_trap_skeleton(mut srv, x, y, z)
+        let _ = s8_mount_entity(mut srv, r2.cast_signed(), heid.cast_signed())
+        let rng = srv.stage8.rng
+        let dx = rng.next_double() - rng.next_double()
+        let dz = rng.next_double() - rng.next_double()
+        srv.stage8.rng = rng
+        if srv.stage8.mobs.row_of(heid) is .Some(row) {
+            if row < srv.stage8.mobs.hot.len() {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.vx[row] += dx * 1.1485f64
+                v.vz[row] += dz * 1.1485f64
+            }
+        }
+    }
+}

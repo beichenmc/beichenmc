@@ -1,0 +1,546 @@
+/// Chunk-indexed cuboid portal management, wand selection, and move-trigger hooks for `xb_worlds`.
+///
+/// When zero portals exist, `has_portals(ctx)` performs a single counter lookup with zero heap
+/// allocations so `HOT_EVENT_PLAYER_MOVE` has zero idle overhead. Every string stored in
+/// `HotPluginContext` is wrapped with `xb_api.own_str(...)` for `.rodata` safety.
+namespace xb_worlds
+
+pub const DEFAULT_PORTAL_COOLDOWN_TICKS: i64 = 60i64
+
+// Runtime state keys in `HotPluginContext`.
+pub const KEY_PORTAL_LIST: str = "p:list"
+pub const KEY_PORTAL_COUNT: str = "p:cnt"
+pub const KEY_CHUNK_KEYS: str = "p:ckeys"
+
+// Host-persisted KV keys in `ctx.persisted_data`.
+pub const PERSIST_PORTALS_LIST: str = "portals:list"
+
+/// Cuboid selection corner stored for an actor.
+pub struct SelectionPos {
+    pub world: str,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+/// Portal definition stored in `ctx.kv["pmeta:<name>"]`.
+pub struct PortalRecord {
+    pub name: str,
+    pub world: str,
+    pub min_x: i32,
+    pub min_y: i32,
+    pub min_z: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+    pub max_z: i32,
+    pub dest_world: str,
+    pub has_exact: bool,
+    pub dest_x: f64,
+    pub dest_y: f64,
+    pub dest_z: f64,
+    pub cooldown_ticks: i64,
+}
+
+/// Overflow-safe floor division by 16 for chunk coordinates.
+pub fn floor_div_16(v: i32) -> i32 {
+    if v >= 0 {
+        v / 16
+    } else {
+        ((v + 1) / 16) - 1
+    }
+}
+
+priv fn is_portal_name_char(ch: u8) -> bool {
+    (ch >= 48u8 && ch <= 57u8)
+        || (ch >= 65u8 && ch <= 90u8)
+        || (ch >= 97u8 && ch <= 122u8)
+        || ch == 95u8
+        || ch == 45u8
+}
+
+/// Validates and normalizes a portal name (`1..=48` ASCII `[a-z0-9_-]`).
+pub fn validate_portal_name(raw: str) -> Option<str> {
+    let low = to_ascii_lower(raw.trim())
+    let n = low.len()
+    if n == 0u64 || n > 48u64 {
+        return .None
+    }
+    for i in 0..n {
+        if !is_portal_name_char(low.byte(i)) {
+            return .None
+        }
+    }
+    .Some(low)
+}
+
+priv fn key_portal_meta(name: str) -> str {
+    "pmeta:$name"
+}
+
+priv fn key_portal_perm(name: str) -> str {
+    "pperm:$name"
+}
+
+priv fn key_portal_chunk(world: str, cx: i32, cz: i32) -> str {
+    "pc:$world:$cx:$cz"
+}
+
+priv fn key_portal_cooldown(actor_id: u64, name: str) -> str {
+    "pcd:$actor_id:$name"
+}
+
+priv fn key_wand(actor_id: u64) -> str {
+    "pwand:$actor_id"
+}
+
+priv fn key_pos1(actor_id: u64) -> str {
+    "ppos1:$actor_id"
+}
+
+priv fn key_pos2(actor_id: u64) -> str {
+    "ppos2:$actor_id"
+}
+
+priv fn persist_portal_key(name: str) -> str {
+    "portal:$name"
+}
+
+priv fn persist_portal_perm_key(name: str) -> str {
+    "portal_perm:$name"
+}
+
+priv fn find_last_byte(s: str, target: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) == target {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// Parses a destination specification into `(world, has_exact, x, y, z)`.
+/// Accepts `w:<world>`, `spawn:<world>`, `e:<world>:<x>,<y>,<z>[,yaw,pitch]`, or `<world>`.
+pub fn parse_portal_dest(raw: str) -> Option<(str, bool, f64, f64, f64)> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let low = to_ascii_lower(trimmed)
+    if low.starts_with("w:") {
+        let .Some(wn) = validate_world_name(trimmed[2..trimmed.len()]) else { return .None }
+        return .Some((wn, false, 0.0, 0.0, 0.0))
+    }
+    if low.starts_with("spawn:") {
+        let .Some(wn) = validate_world_name(trimmed[6..trimmed.len()]) else { return .None }
+        return .Some((wn, false, 0.0, 0.0, 0.0))
+    }
+    if low.starts_with("e:") {
+        let rest: view str = trimmed[2..trimmed.len()]
+        let .Some(sep) = find_last_byte(rest, 58u8) else { return .None }
+        let wpart: view str = rest[0..sep]
+        let cpart = xb_api.own_str(rest[(sep + 1u64)..rest.len()])
+        let .Some(wn) = validate_world_name(wpart) else { return .None }
+        let coords = cpart.split(",")
+        if coords.len() != 3u64 && coords.len() != 5u64 {
+            return .None
+        }
+        let .Some(x) = parse_f64_safe(coords[0]) else { return .None }
+        let .Some(y) = parse_f64_safe(coords[1]) else { return .None }
+        let .Some(z) = parse_f64_safe(coords[2]) else { return .None }
+        return .Some((wn, true, x, y, z))
+    }
+    let .Some(wn) = validate_world_name(trimmed) else { return .None }
+    .Some((wn, false, 0.0, 0.0, 0.0))
+}
+
+pub fn encode_portal(p: PortalRecord) -> str {
+    let exact_s = if p.has_exact { "1" } else { "0" }
+    xb_api.own_str(
+        "${p.world}|${p.min_x}|${p.min_y}|${p.min_z}|${p.max_x}|${p.max_y}|${p.max_z}|${p.dest_world}|$exact_s|${p.dest_x}|${p.dest_y}|${p.dest_z}|${p.cooldown_ticks}",
+    )
+}
+
+pub fn decode_portal(name: str, raw: str) -> Option<PortalRecord> {
+    let parts = raw.split("|")
+    if parts.len() != 13u64 {
+        return .None
+    }
+    let .Some(world) = validate_world_name(parts[0]) else { return .None }
+    let .Some(min_x) = parse_i32_safe(parts[1]) else { return .None }
+    let .Some(min_y) = parse_i32_safe(parts[2]) else { return .None }
+    let .Some(min_z) = parse_i32_safe(parts[3]) else { return .None }
+    let .Some(max_x) = parse_i32_safe(parts[4]) else { return .None }
+    let .Some(max_y) = parse_i32_safe(parts[5]) else { return .None }
+    let .Some(max_z) = parse_i32_safe(parts[6]) else { return .None }
+    let .Some(dest_world) = validate_world_name(parts[7]) else { return .None }
+    let has_exact = parts[8] == "1" || parts[8] == "true"
+    let .Some(dest_x) = parse_f64_safe(parts[9]) else { return .None }
+    let .Some(dest_y) = parse_f64_safe(parts[10]) else { return .None }
+    let .Some(dest_z) = parse_f64_safe(parts[11]) else { return .None }
+    let cooldown_ticks = parse_i64_safe(parts[12]) ?? DEFAULT_PORTAL_COOLDOWN_TICKS
+    .Some(PortalRecord {
+        name: xb_api.own_str(name),
+        world: xb_api.own_str(world),
+        min_x,
+        min_y,
+        min_z,
+        max_x,
+        max_y,
+        max_z,
+        dest_world: xb_api.own_str(dest_world),
+        has_exact,
+        dest_x,
+        dest_y,
+        dest_z,
+        cooldown_ticks,
+    })
+}
+
+pub fn portal_contains(p: PortalRecord, bx: i32, by: i32, bz: i32) -> bool {
+    bx >= p.min_x && bx <= p.max_x
+        && by >= p.min_y && by <= p.max_y
+        && bz >= p.min_z && bz <= p.max_z
+}
+
+pub fn portal_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_PORTAL_COUNT) ?? 0i64
+}
+
+pub fn has_portals(ctx: xb_api.HotPluginContext) -> bool {
+    portal_count(ctx) > 0i64
+}
+
+pub fn is_wand_enabled(ctx: xb_api.HotPluginContext, actor_id: u64) -> bool {
+    ctx.flags.lookup(key_wand(actor_id)) ?? false
+}
+
+pub fn set_wand_enabled(mut ctx: xb_api.HotPluginContext, actor_id: u64, enabled: bool) {
+    ctx.flags.insert(xb_api.own_str(key_wand(actor_id)), enabled)
+}
+
+/// Checks whether the selected hotbar slot in `actor_inventory_snap` holds a wooden axe.
+pub fn is_holding_wooden_axe(actor_inventory_snap: str) -> bool {
+    let snap = actor_inventory_snap.trim()
+    if snap.is_empty() {
+        return false
+    }
+    let parts = snap.split(";")
+    let selected: u64 = 0u64
+    for i in 0..parts.len() {
+        let part = parts[i].trim()
+        if part.starts_with("sel=") {
+            if parse_u64_safe(part[4..part.len()]) is .Some(s) {
+                selected = s
+            }
+        }
+    }
+    for i in 0..parts.len() {
+        let part = parts[i].trim()
+        if part.is_empty() || part.starts_with("sel=") {
+            continue
+        }
+        let fields = part.split(":")
+        if fields.len() < 4u64 {
+            continue
+        }
+        if parse_u64_safe(fields[0]) is .Some(slot) {
+            if slot == selected && to_ascii_lower(part).contains("wooden_axe") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn encode_pos(world: str, x: i32, y: i32, z: i32) -> str {
+    xb_api.own_str("$world|$x|$y|$z")
+}
+
+priv fn decode_pos(raw: str) -> Option<SelectionPos> {
+    let parts = raw.split("|")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let world = normalize_world_lookup(parts[0])
+    let .Some(x) = parse_i32_safe(parts[1]) else { return .None }
+    let .Some(y) = parse_i32_safe(parts[2]) else { return .None }
+    let .Some(z) = parse_i32_safe(parts[3]) else { return .None }
+    .Some(SelectionPos { world: xb_api.own_str(world), x, y, z })
+}
+
+pub fn set_pos1(mut ctx: xb_api.HotPluginContext, actor_id: u64, world: str, x: i32, y: i32, z: i32) {
+    let wn = normalize_world_lookup(world)
+    ctx.kv.insert(xb_api.own_str(key_pos1(actor_id)), encode_pos(wn, x, y, z))
+}
+
+pub fn set_pos2(mut ctx: xb_api.HotPluginContext, actor_id: u64, world: str, x: i32, y: i32, z: i32) {
+    let wn = normalize_world_lookup(world)
+    ctx.kv.insert(xb_api.own_str(key_pos2(actor_id)), encode_pos(wn, x, y, z))
+}
+
+pub fn get_pos1(ctx: xb_api.HotPluginContext, actor_id: u64) -> Option<SelectionPos> {
+    let raw = ctx.kv.lookup(key_pos1(actor_id)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    decode_pos(raw)
+}
+
+pub fn get_pos2(ctx: xb_api.HotPluginContext, actor_id: u64) -> Option<SelectionPos> {
+    let raw = ctx.kv.lookup(key_pos2(actor_id)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    decode_pos(raw)
+}
+
+pub fn list_portal_names(ctx: xb_api.HotPluginContext) -> Vec<str> {
+    match ctx.lists.get_cloned(KEY_PORTAL_LIST) {
+        .Some(items) => items,
+        .None => [],
+    }
+}
+
+pub fn get_portal(ctx: xb_api.HotPluginContext, name: str) -> Option<PortalRecord> {
+    let .Some(norm) = validate_portal_name(name) else { return .None }
+    let raw = ctx.kv.lookup(key_portal_meta(norm)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    decode_portal(norm, raw)
+}
+
+pub fn get_portal_perm(ctx: xb_api.HotPluginContext, name: str) -> str {
+    let .Some(norm) = validate_portal_name(name) else { return "" }
+    ctx.kv.lookup(key_portal_perm(norm)) ?? ""
+}
+
+pub fn set_portal_perm(mut ctx: xb_api.HotPluginContext, name: str, perm: str, persist: bool) {
+    let .Some(norm) = validate_portal_name(name) else { return }
+    let trimmed = perm.trim()
+    if trimmed.is_empty() {
+        let _ = ctx.kv.remove(key_portal_perm(norm))
+        if persist {
+            ctx.emit_delete_plugin_data(persist_portal_perm_key(norm))
+        }
+    } else {
+        ctx.kv.insert(xb_api.own_str(key_portal_perm(norm)), xb_api.own_str(trimmed))
+        if persist {
+            ctx.emit_save_plugin_data(persist_portal_perm_key(norm), trimmed)
+        }
+    }
+}
+
+priv fn clear_portal_chunk_index(mut ctx: xb_api.HotPluginContext) {
+    let .Some(keys) = ctx.lists.remove(KEY_CHUNK_KEYS) else { return }
+    for i in 0..keys.len() {
+        let _ = ctx.lists.remove(keys[i])
+    }
+}
+
+pub fn rebuild_portal_chunk_index(mut ctx: xb_api.HotPluginContext) {
+    clear_portal_chunk_index(mut ctx)
+    let names = list_portal_names(ctx)
+    let chunk_keys: Vec<str> = []
+    for i in 0..names.len() {
+        let pname = names[i]
+        if get_portal(ctx, pname) is .Some(p) {
+            let min_cx = floor_div_16(p.min_x)
+            let max_cx = floor_div_16(p.max_x)
+            let min_cz = floor_div_16(p.min_z)
+            let max_cz = floor_div_16(p.max_z)
+            let cx: i32 = min_cx
+            while cx <= max_cx {
+                let cz: i32 = min_cz
+                while cz <= max_cz {
+                    let ck = key_portal_chunk(p.world, cx, cz)
+                    let bucket: Vec<str> = match ctx.lists.remove(ck) {
+                        .Some(existing) => existing,
+                        .None => [],
+                    }
+                    if !bucket.contains(pname) {
+                        bucket.push(xb_api.own_str(pname))
+                    }
+                    ctx.lists.insert(xb_api.own_str(ck), move bucket)
+                    if !chunk_keys.contains(ck) {
+                        chunk_keys.push(xb_api.own_str(ck))
+                    }
+                    cz += 1
+                }
+                cx += 1
+            }
+        }
+    }
+    if !chunk_keys.is_empty() {
+        ctx.lists.insert(xb_api.own_str(KEY_CHUNK_KEYS), move chunk_keys)
+    }
+    ctx.counters.insert(xb_api.own_str(KEY_PORTAL_COUNT), names.len().cast_signed())
+}
+
+priv fn persist_portal_list(mut ctx: xb_api.HotPluginContext) {
+    let names = list_portal_names(ctx)
+    ctx.emit_save_plugin_data(PERSIST_PORTALS_LIST, join_str_vec(names.view_of(), ","))
+}
+
+pub fn save_portal(mut ctx: xb_api.HotPluginContext, p: PortalRecord, persist: bool) {
+    let .Some(norm) = validate_portal_name(p.name) else { return }
+    let encoded = encode_portal(p)
+    let names = list_portal_names(ctx)
+    if !names.contains(norm) {
+        names.push(xb_api.own_str(norm))
+        ctx.lists.insert(xb_api.own_str(KEY_PORTAL_LIST), move names)
+    }
+    ctx.kv.insert(xb_api.own_str(key_portal_meta(norm)), xb_api.own_str(encoded))
+    rebuild_portal_chunk_index(mut ctx)
+    if persist {
+        persist_portal_list(mut ctx)
+        ctx.emit_save_plugin_data(persist_portal_key(norm), encoded)
+    }
+}
+
+pub fn remove_portal(mut ctx: xb_api.HotPluginContext, name: str) -> bool {
+    let .Some(norm) = validate_portal_name(name) else { return false }
+    if !ctx.kv.contains(key_portal_meta(norm)) {
+        return false
+    }
+    let names = list_portal_names(ctx)
+    let kept: Vec<str> = Vec.with_capacity(names.len())
+    for i in 0..names.len() {
+        if names[i] != norm {
+            kept.push(xb_api.own_str(names[i]))
+        }
+    }
+    ctx.lists.insert(xb_api.own_str(KEY_PORTAL_LIST), move kept)
+    let _ = ctx.kv.remove(key_portal_meta(norm))
+    let _ = ctx.kv.remove(key_portal_perm(norm))
+    rebuild_portal_chunk_index(mut ctx)
+    ctx.emit_delete_plugin_data(persist_portal_key(norm))
+    ctx.emit_delete_plugin_data(persist_portal_perm_key(norm))
+    persist_portal_list(mut ctx)
+    true
+}
+
+/// Clears runtime portal entries and reloads them from `ctx.persisted_data`.
+pub fn load_persisted_portals(mut ctx: xb_api.HotPluginContext) -> u64 {
+    clear_portal_chunk_index(mut ctx)
+    let old_names = list_portal_names(ctx)
+    for i in 0..old_names.len() {
+        let _ = ctx.kv.remove(key_portal_meta(old_names[i]))
+        let _ = ctx.kv.remove(key_portal_perm(old_names[i]))
+    }
+    ctx.lists.insert(xb_api.own_str(KEY_PORTAL_LIST), [])
+
+    let raw_list = ctx.get_persisted_data(PERSIST_PORTALS_LIST) ?? ""
+    if !raw_list.is_empty() {
+        let entries = raw_list.split(",")
+        for i in 0..entries.len() {
+            if validate_portal_name(entries[i]) is .Some(pname) {
+                let raw_meta = ctx.get_persisted_data(persist_portal_key(pname)) ?? ""
+                if !raw_meta.is_empty() {
+                    if decode_portal(pname, raw_meta) is .Some(p) {
+                        let names = list_portal_names(ctx)
+                        if !names.contains(pname) {
+                            names.push(xb_api.own_str(pname))
+                            ctx.lists.insert(xb_api.own_str(KEY_PORTAL_LIST), move names)
+                        }
+                        ctx.kv.insert(xb_api.own_str(key_portal_meta(pname)), encode_portal(p))
+                        let raw_perm = ctx.get_persisted_data(persist_portal_perm_key(pname)) ?? ""
+                        if !raw_perm.is_empty() {
+                            set_portal_perm(mut ctx, pname, raw_perm, false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    rebuild_portal_chunk_index(mut ctx)
+    list_portal_names(ctx).len()
+}
+
+/// Checks cuboid portals in the actor's current chunk and emits teleport if triggered.
+pub fn check_portal_move(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let bx = floor_to_i32(ctx.pos_x)
+    let by = floor_to_i32(ctx.pos_y)
+    let bz = floor_to_i32(ctx.pos_z)
+    let cx = floor_div_16(bx)
+    let cz = floor_div_16(bz)
+    let wn = normalize_world_lookup(ctx.world_name)
+    let ck = key_portal_chunk(wn, cx, cz)
+    let .Some(bucket) = ctx.lists.get_cloned(ck) else { return xb_api.HOT_RET_ALLOW }
+
+    let now_tick = ctx.tick.cast_signed()
+    for i in 0..bucket.len() {
+        let pname = bucket[i]
+        if get_portal(ctx, pname) is .Some(p) {
+            if !portal_contains(p, bx, by, bz) {
+                continue
+            }
+            let perm = get_portal_perm(ctx, pname)
+            if !perm.is_empty() && ctx.actor_op_level < 2u8 {
+                continue
+            }
+            let cd_key = key_portal_cooldown(ctx.actor_id, pname)
+            if ctx.counters.lookup(cd_key) is .Some(last_tick) {
+                if p.cooldown_ticks > 0i64 && now_tick >= last_tick && (now_tick - last_tick) < p.cooldown_ticks {
+                    continue
+                }
+            }
+            ctx.counters.insert(xb_api.own_str(cd_key), now_tick)
+            let dx = if p.has_exact { p.dest_x } else { 0.5 }
+            let dy = if p.has_exact { p.dest_y } else { 64.0 }
+            let dz = if p.has_exact { p.dest_z } else { 0.5 }
+            let target_gm: u8 = GM_NONE
+            if get_world(ctx, p.dest_world) is .Some(tw) {
+                if !p.has_exact {
+                    dx = tw.spawn_x
+                    dy = tw.spawn_y
+                    dz = tw.spawn_z
+                }
+                target_gm = tw.gamemode
+            }
+            ctx.emit_teleport_world(ctx.actor_id, p.dest_world, dx, dy, dz, 0.0f32, 0.0f32)
+            if target_gm != GM_NONE {
+                ctx.emit_set_gamemode(ctx.actor_id, target_gm)
+            }
+            return xb_api.HOT_RET_ALLOW
+        }
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+pub fn format_portal_list(ctx: xb_api.HotPluginContext) -> str {
+    let names = list_portal_names(ctx)
+    if names.is_empty() {
+        return "[Portals] No portals defined."
+    }
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("[Portals] Portals (${names.len()}): ")
+    for i in 0..names.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        let pn = names[i]
+        b.push_str(pn)
+        if get_portal(ctx, pn) is .Some(p) {
+            if p.has_exact {
+                b.push_str(" -> e:${p.dest_world}:${p.dest_x},${p.dest_y},${p.dest_z}")
+            } else {
+                b.push_str(" -> w:${p.dest_world}")
+            }
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn format_portal_info(ctx: xb_api.HotPluginContext, p: PortalRecord) -> str {
+    let dest = if p.has_exact {
+        "e:${p.dest_world}:${p.dest_x},${p.dest_y},${p.dest_z}"
+    } else {
+        "w:${p.dest_world}"
+    }
+    let perm = get_portal_perm(ctx, p.name)
+    let perm_s = if perm.is_empty() { "(none)" } else { perm }
+    "[Portals] ${p.name} bounds=${p.world}(${p.min_x},${p.min_y},${p.min_z})->(${p.max_x},${p.max_y},${p.max_z}) dest=$dest cooldown=${p.cooldown_ticks}t perm=$perm_s"
+}

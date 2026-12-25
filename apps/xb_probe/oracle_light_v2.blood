@@ -1,0 +1,844 @@
+/// Differential parity probe subcommand `light` (v2): thin JSON/IO harness
+/// driving the shared `xb_light.LightEngine` sparse sky/block engine directly.
+namespace xb_probe
+
+priv const OLV_FNV_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const OLV_FNV_PRIME: u64 = 0x100000001b3u64
+
+// ---------------------------------------------------------------------------
+// Basic IO and formatting helpers
+// ---------------------------------------------------------------------------
+
+priv fn olv_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn olv_read_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let res: Result<str, str> = try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("read error"),
+        std.Malformed { .. } => .Err("invalid utf-8"),
+    }
+    res
+}
+
+priv fn olv_write_text(path: str, text: str) -> Result<(), str> needs { std.sys.Fs } {
+    let res: Result<(), str> = try {
+        std.sys.write_text(path, text)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("write error"),
+    }
+    res
+}
+
+priv fn olv_data_dir() -> str needs { std.sys.Fs } {
+    if olv_exists("vanilla-data/data/blocks.json") {
+        return "vanilla-data"
+    }
+    if olv_exists("../vanilla-data/data/blocks.json") {
+        return "../vanilla-data"
+    }
+    if olv_exists("beichenmc/vanilla-data/data/blocks.json") {
+        return "beichenmc/vanilla-data"
+    }
+    "vanilla-data"
+}
+
+priv fn olv_hex_nibble(n: u32) -> u8 {
+    if n < 10u32 { (48u32 + n).to_u8() } else { (87u32 + n).to_u8() }
+}
+
+priv fn olv_hex_u64(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        out.push_byte(olv_hex_nibble(((v >> shift) & 15u64).to_u32()))
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+@overflow(wrap)
+priv fn olv_fnv_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * OLV_FNV_PRIME
+}
+
+@overflow(wrap)
+priv fn olv_hash_cell(h: u64, v: i32) -> u64 {
+    (h ^ (v & 0xFFi32).to_u64()) * OLV_FNV_PRIME
+}
+
+priv fn olv_hex_val(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_i32()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 87u8).to_i32()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_i32()
+    } else {
+        -1i32
+    }
+}
+
+priv fn olv_bytes_from_hex(hex: str) -> Result<Vec<u8>, str> {
+    let n = hex.len()
+    if n != 4096u64 {
+        return .Err("light row: ${n} chars, want 4096")
+    }
+    let hb = std.bytes.of_str(hex)
+    let out: Vec<u8> = Vec.with_capacity(2048u64)
+    for i in 0..2048u64 {
+        let hi = olv_hex_val(hb[i * 2u64])
+        let lo = olv_hex_val(hb[i * 2u64 + 1u64])
+        if hi < 0i32 || lo < 0i32 {
+            return .Err("light row: bad hex")
+        }
+        out.push((hi * 16i32 + lo).to_u8())
+    }
+    .Ok(out)
+}
+
+priv fn olv_print_layer_kind(kind: u8, fill: u8, data: [u8]) -> str {
+    if kind == 0u8 {
+        return "-"
+    }
+    if kind == 1u8 {
+        return "e"
+    }
+    let h = OLV_FNV_OFFSET
+    if kind == 4u8 {
+        for i in 0..data.len() {
+            h = olv_fnv_byte(h, data[i])
+        }
+    } else if kind == 2u8 {
+        let p = fill | (fill << 4u8)
+        for _ in 0..2048u64 {
+            h = olv_fnv_byte(h, p)
+        }
+    } else {
+        for _ in 0..2048u64 {
+            h = olv_fnv_byte(h, 0u8)
+        }
+    }
+    olv_hex_u64(h)
+}
+
+priv fn olv_layer_print_at(
+    eng: xb_light.LightEngine,
+    is_sky: bool,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    mut buf: Vec<u8>,
+) -> str {
+    let (kind, fill) = eng.copy_section_layer(is_sky, sx, sy, sz, mut buf)
+    olv_print_layer_kind(kind, fill, buf.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// std.json.Cursor helpers
+// ---------------------------------------------------------------------------
+
+priv fn olv_jget(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn olv_jkind(c: std.json.Cursor) -> std.json.Kind {
+    try { c.kind()? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn olv_jstr_val(c: std.json.Cursor) -> Option<str> {
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn olv_ji64_val(c: std.json.Cursor) -> Option<i64> {
+    try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn olv_jbool_val(c: std.json.Cursor) -> Option<bool> {
+    try { .Some(c.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn olv_jstr(c: std.json.Cursor, key: str) -> Option<str> {
+    match olv_jget(c, key) {
+        .Some(v) => olv_jstr_val(v),
+        .None => .None,
+    }
+}
+
+priv fn olv_ji64(c: std.json.Cursor, key: str) -> Option<i64> {
+    match olv_jget(c, key) {
+        .Some(v) => olv_ji64_val(v),
+        .None => .None,
+    }
+}
+
+priv fn olv_jbool(c: std.json.Cursor, key: str) -> Option<bool> {
+    match olv_jget(c, key) {
+        .Some(v) => olv_jbool_val(v),
+        .None => .None,
+    }
+}
+
+priv fn olv_flag(c: std.json.Cursor, key: str) -> bool {
+    match olv_jbool(c, key) {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+priv fn olv_arr_i64(c: std.json.Cursor, i: u64) -> i64 {
+    match olv_arr_at(c, i) {
+        .Some(x) => olv_ji64_val(x) ?? 0i64,
+        .None => 0i64,
+    }
+}
+
+priv fn olv_arr_at(c: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    try { .Some(c.index(i)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn olv_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    try { c.next_elem()? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn olv_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> {
+    try { c.next_field()? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn olv_key(f: std.json.Field) -> Result<str, str> {
+    let res: Result<str, str> = try {
+        .Ok(f.key_str()?)
+    } catch {
+        e => .Err(e.format()),
+    }
+    res
+}
+
+priv fn olv_json_ok(c: std.json.Cursor) -> bool {
+    try {
+        let _ = c.kind()?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn olv_json_error(c: std.json.Cursor) -> str {
+    try {
+        let _ = c.kind()?
+        ""
+    } catch {
+        e => e.format()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Release state mapping (facts.json + blocks.json)
+// ---------------------------------------------------------------------------
+
+priv struct OlvFacts {
+    from_release: Vec<i32>,
+    reg: xb_data.BlockRegistry,
+}
+
+priv fn olv_load_facts(resources_dir: str) -> Result<OlvFacts, str> needs { std.sys.Fs } {
+    let dir = olv_data_dir()
+    let reg = try {
+        xb_data.BlockRegistry.load(dir)?
+    } catch {
+        e => return .Err("cannot load block registry: ${std.text.show(e)}"),
+    }
+    let path = "${resources_dir}/facts.json"
+    let text = match olv_read_text(path) {
+        .Ok(t) => t,
+        .Err(_) => return .Err("cannot read ${path}"),
+    }
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if !olv_json_ok(root) {
+        return .Err("facts.json parse error")
+    }
+    let states_opt = olv_jget(root, "states")
+    let .Some(states) = states_opt else { return .Err("facts.json: no states") }
+    let to_release: Vec<i32> = []
+    for _ in 0..reg.states.len() {
+        to_release.push(-1i32)
+    }
+    let from_release: Vec<i32> = []
+    let it = states
+    loop {
+        let el_opt = olv_next_elem(mut it)
+        let .Some(row) = el_opt else { break }
+        let row_id = from_release.len().to_i32()
+        let our_state = -1i32
+        match olv_arr_at(row, 4u64) {
+            .Some(codec) => {
+                match olv_jstr(codec, "id") {
+                    .Some(cname) => {
+                        let props: Map<str, str> = Map.new()
+                        match olv_jget(codec, "properties") {
+                            .Some(pobj) => {
+                                if olv_jkind(pobj) is .Object {
+                                    let pit = pobj
+                                    loop {
+                                        let pf_opt = olv_next_field(mut pit)
+                                        let .Some(pf) = pf_opt else { break }
+                                        let pk = match olv_key(pf) {
+                                            .Ok(k) => k,
+                                            .Err(e) => return .Err("facts.json: bad key: ${e}"),
+                                        }
+                                        match olv_jstr_val(pf.value) {
+                                            .Some(pv) => props.insert(pk, pv),
+                                            .None => props.insert(pk, ""),
+                                        }
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                        match reg.state_from_name_and_props(cname, props) {
+                            .Some(our) => {
+                                if to_release[our.to_u64()] < 0i32 {
+                                    to_release[our.to_u64()] = row_id
+                                    our_state = our.to_i32()
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        from_release.push(our_state)
+    }
+    .Ok(OlvFacts { from_release, reg })
+}
+
+priv fn OlvFacts.our_state(facts: OlvFacts, release: u32) -> Option<u32> {
+    let idx = release.to_u64()
+    if idx >= facts.from_release.len() {
+        return .None
+    }
+    let v = facts.from_release[idx]
+    if v >= 0i32 {
+        .Some(v.to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn OlvFacts.is_air(facts: OlvFacts, state: u32) -> bool {
+    let idx = state.to_u64()
+    if idx < facts.reg.states.len() {
+        facts.reg.states[idx].is_air
+    } else {
+        state == 0u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dirty section filter tracking and oracle output ops
+// ---------------------------------------------------------------------------
+
+priv struct OlvFilter {
+    sky: Vec<u8>,
+    block: Vec<u8>,
+}
+
+priv fn olv_filter_new(n: u64) -> OlvFilter {
+    let sky: Vec<u8> = Vec.with_capacity(n)
+    let block: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        sky.push(0u8)
+        block.push(0u8)
+    }
+    OlvFilter { sky, block }
+}
+
+priv fn olv_drain_affected(
+    mut eng: xb_light.LightEngine,
+    mut filters: Map<i64, OlvFilter>,
+    min_ls: i32,
+    count: i32,
+    skip_chunk: Option<xb_math.ChunkPos>,
+) {
+    let dirty = eng.take_affected_sections()
+    for i in 0..dirty.len() {
+        let a = dirty[i]
+        let y = a.section_y
+        if y < min_ls || y >= min_ls + count {
+            continue
+        }
+        let cp = xb_math.ChunkPos.new(a.section_x, a.section_z)
+        if skip_chunk is .Some(sc) && cp == sc {
+            continue
+        }
+        if !eng.is_chunk_lit(cp) || !eng.is_chunk_loaded(cp) {
+            continue
+        }
+        let pack = cp.pack_long()
+        let idx = (y - min_ls).to_u64()
+        let old = filters.remove(pack)
+        match old {
+            .Some(f) => {
+                if a.is_sky {
+                    f.sky[idx] = 1u8
+                } else {
+                    f.block[idx] = 1u8
+                }
+                filters.insert(pack, move f)
+            },
+            .None => {
+                let f = olv_filter_new(count.to_u64())
+                if a.is_sky {
+                    f.sky[idx] = 1u8
+                } else {
+                    f.block[idx] = 1u8
+                }
+                filters.insert(pack, move f)
+            },
+        }
+    }
+}
+
+priv fn olv_run_and_drain(
+    mut eng: xb_light.LightEngine,
+    world: xb_world_core.WorldMap,
+    mut filters: Map<i64, OlvFilter>,
+    min_ls: i32,
+    count: i32,
+) {
+    let _ = eng.run_updates(world)
+    olv_drain_affected(mut eng, mut filters, min_ls, count, .None)
+}
+
+priv fn olv_apply_chunk(
+    mut eng: xb_light.LightEngine,
+    mut world: xb_world_core.WorldMap,
+    op: std.json.Cursor,
+    facts: OlvFacts,
+    min_y: i32,
+    section_count: u64,
+) -> Result<(), str> {
+    let cx = (olv_ji64(op, "x") ?? 0i64).to_i32()
+    let cz = (olv_ji64(op, "z") ?? 0i64).to_i32()
+    let cp = xb_math.ChunkPos.new(cx, cz)
+    let col = xb_world_core.ChunkColumn.empty(cp, min_y, section_count, 0u32)
+    match olv_jget(op, "fill") {
+        .Some(fills) => {
+            if olv_jkind(fills) is .Array {
+                let it = fills
+                loop {
+                    let el_opt = olv_next_elem(mut it)
+                    let .Some(f) = el_opt else { break }
+                    if olv_jkind(f) is .Array {
+                        let v0 = olv_arr_i64(f, 0u64).to_i32()
+                        let v1 = olv_arr_i64(f, 1u64).to_i32()
+                        let v2 = olv_arr_i64(f, 2u64).to_i32()
+                        let v3 = olv_arr_i64(f, 3u64).to_i32()
+                        let v4 = olv_arr_i64(f, 4u64).to_i32()
+                        let v5 = olv_arr_i64(f, 5u64).to_i32()
+                        let release = olv_arr_i64(f, 6u64).to_u32()
+                        let .Some(state) = facts.our_state(release) else {
+                            return .Err("missing ${release}")
+                        }
+                        let is_air = facts.is_air(state)
+                        let y = v1
+                        while y <= v4 {
+                            match col.section_index(y) {
+                                .Some(si) => {
+                                    let x0 = v0
+                                    while x0 <= v3 {
+                                        let z0 = v2
+                                        while z0 <= v5 {
+                                            if !(is_air && col.sections[si].has_only_air()) {
+                                                let _ = col.set_block(
+                                                    (x0 & 15i32).to_u64(),
+                                                    y,
+                                                    (z0 & 15i32).to_u64(),
+                                                    state,
+                                                )
+                                            }
+                                            z0 += 1i32
+                                        }
+                                        x0 += 1i32
+                                    }
+                                },
+                                .None => {},
+                            }
+                            y += 1i32
+                        }
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    world.insert_chunk(move col)
+    eng.register_empty_chunk(cp)
+    .Ok(())
+}
+
+priv fn olv_apply_init(
+    mut eng: xb_light.LightEngine,
+    world: xb_world_core.WorldMap,
+    mut filters: Map<i64, OlvFilter>,
+    op: std.json.Cursor,
+    min_ls: i32,
+    count: i32,
+) -> Result<(), str> {
+    let cx = (olv_ji64(op, "x") ?? 0i64).to_i32()
+    let cz = (olv_ji64(op, "z") ?? 0i64).to_i32()
+    let cp = xb_math.ChunkPos.new(cx, cz)
+    if !eng.is_chunk_loaded(cp) || !world.contains_chunk(cp) {
+        return .Err("init: no chunk")
+    }
+    let lighted = olv_flag(op, "lighted")
+    let preloaded: Option<Vec<xb_light.SectionLightInput>> = match olv_jget(op, "light") {
+        .Some(light_obj) => {
+            if olv_jkind(light_obj) is .Object {
+                let rows: Vec<xb_light.SectionLightInput> = Vec.new()
+                let it = light_obj
+                loop {
+                    let f_opt = olv_next_field(mut it)
+                    let .Some(f) = f_opt else { break }
+                    let key = match olv_key(f) {
+                        .Ok(k) => k,
+                        .Err(_) => return .Err("init: bad light row"),
+                    }
+                    let sy_opt: Option<i64> = try {
+                        .Some(std.num.parse_i64(key)?)
+                    } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => .None,
+                    }
+                    let .Some(sy64) = sy_opt else { return .Err("init: bad light row") }
+                    let sy = sy64.to_i32()
+                    let pair = f.value
+                    if olv_jkind(pair) is .Array {
+                        let sky_str = match olv_arr_at(pair, 0u64) {
+                            .Some(x) => match olv_jstr_val(x) { .Some(s) => s, .None => "-" },
+                            .None => "-",
+                        }
+                        let block_str = match olv_arr_at(pair, 1u64) {
+                            .Some(x) => match olv_jstr_val(x) { .Some(s) => s, .None => "-" },
+                            .None => "-",
+                        }
+                        let sky_bytes: Option<Vec<u8>> = if sky_str != "-" {
+                            .Some(olv_bytes_from_hex(sky_str)?)
+                        } else {
+                            .None
+                        }
+                        let block_bytes: Option<Vec<u8>> = if block_str != "-" {
+                            .Some(olv_bytes_from_hex(block_str)?)
+                        } else {
+                            .None
+                        }
+                        rows.push(xb_light.SectionLightInput {
+                            section_y: sy,
+                            sky: move sky_bytes,
+                            block: move block_bytes,
+                        })
+                    }
+                }
+                .Some(move rows)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    let was_lit = eng.is_chunk_lit(cp)
+    eng.init_chunk_with_data(world, cp, lighted, move preloaded)
+    let skip_opt: Option<xb_math.ChunkPos> = if was_lit { .None } else { .Some(cp) }
+    olv_drain_affected(mut eng, mut filters, min_ls, count, skip_opt)
+    .Ok(())
+}
+
+priv fn olv_apply_set(
+    mut eng: xb_light.LightEngine,
+    mut world: xb_world_core.WorldMap,
+    op: std.json.Cursor,
+    facts: OlvFacts,
+    mut out: std.bytes.Bytes,
+) -> Result<(), str> {
+    let x = (olv_ji64(op, "x") ?? 0i64).to_i32()
+    let y = (olv_ji64(op, "y") ?? 0i64).to_i32()
+    let z = (olv_ji64(op, "z") ?? 0i64).to_i32()
+    let release = (olv_ji64(op, "state") ?? 0i64).to_u32()
+    let .Some(state) = facts.our_state(release) else {
+        return .Err("missing ${release}")
+    }
+    let cp = xb_math.ChunkPos.new(x >> 4i32, z >> 4i32)
+    let pack = cp.pack_long()
+    if !eng.is_chunk_loaded(cp) {
+        out.push_str("set-skip\n")
+        return .Ok(())
+    }
+    let .Some(col) = world.chunks.remove(pack) else {
+        out.push_str("set-skip\n")
+        return .Ok(())
+    }
+    let .Some(si) = col.section_index(y) else {
+        world.chunks.insert(pack, move col)
+        out.push_str("set-skip\n")
+        return .Ok(())
+    }
+    let was_empty = col.sections[si].has_only_air()
+    if was_empty && facts.is_air(state) {
+        world.chunks.insert(pack, move col)
+        out.push_str("set-skip\n")
+        return .Ok(())
+    }
+    let old = col.set_block((x & 15i32).to_u64(), y, (z & 15i32).to_u64(), state)
+    if old == state {
+        world.chunks.insert(pack, move col)
+        out.push_str("set-skip\n")
+        return .Ok(())
+    }
+    world.chunks.insert(pack, move col)
+    if eng.is_chunk_lit(cp) {
+        eng.on_block_changed(world, xb_math.BlockPos.new(x, y, z), old, state)
+    }
+    .Ok(())
+}
+
+priv fn olv_apply_unload(
+    mut eng: xb_light.LightEngine,
+    mut world: xb_world_core.WorldMap,
+    mut filters: Map<i64, OlvFilter>,
+    op: std.json.Cursor,
+    min_ls: i32,
+    count: i32,
+) {
+    let cx = (olv_ji64(op, "x") ?? 0i64).to_i32()
+    let cz = (olv_ji64(op, "z") ?? 0i64).to_i32()
+    let cp = xb_math.ChunkPos.new(cx, cz)
+    eng.begin_unload_chunk(cp)
+    olv_run_and_drain(mut eng, world, mut filters, min_ls, count)
+    eng.finish_unload_chunk(cp)
+    let _ = world.unload_chunk(cp)
+    let _ = filters.remove(cp.pack_long())
+}
+
+priv fn olv_dump_after_op(
+    eng: xb_light.LightEngine,
+    mut filters: Map<i64, OlvFilter>,
+    op: std.json.Cursor,
+    min_ls: i32,
+    count: i32,
+    mut layer_buf: Vec<u8>,
+    mut block_buf: Vec<u8>,
+    mut sky_buf: Vec<u8>,
+    mut out: std.bytes.Bytes,
+) {
+    let keys = filters.keys()
+    keys.sort()
+    for k in 0..keys.len() {
+        let pack = keys[k]
+        match filters.remove(pack) {
+            .Some(f) => {
+                let cp = xb_math.ChunkPos.unpack_long(pack)
+                let skyb = std.bytes.Bytes.with_capacity(64u64)
+                let first = true
+                let i = 0u64
+                while i < f.sky.len() {
+                    if f.sky[i] != 0u8 {
+                        if !first {
+                            skyb.push_byte(59u8)
+                        }
+                        skyb.push_str("${i}:")
+                        skyb.push_str(olv_layer_print_at(eng, true, cp.x, min_ls + i.to_i32(), cp.z, mut layer_buf))
+                        first = false
+                    }
+                    i += 1u64
+                }
+                let blockb = std.bytes.Bytes.with_capacity(64u64)
+                let first2 = true
+                let j = 0u64
+                while j < f.block.len() {
+                    if f.block[j] != 0u8 {
+                        if !first2 {
+                            blockb.push_byte(59u8)
+                        }
+                        blockb.push_str("${j}:")
+                        blockb.push_str(olv_layer_print_at(eng, false, cp.x, min_ls + j.to_i32(), cp.z, mut layer_buf))
+                        first2 = false
+                    }
+                    j += 1u64
+                }
+                let sky_str = skyb.to_str() ?? ""
+                let block_str = blockb.to_str() ?? ""
+                out.push_str("upd ${cp.x},${cp.z} s=${sky_str} b=${block_str}\n")
+            },
+            .None => {},
+        }
+    }
+    match olv_jget(op, "cells") {
+        .Some(cells) => {
+            if olv_jkind(cells) is .Array {
+                let h = OLV_FNV_OFFSET
+                let it = cells
+                loop {
+                    let el_opt = olv_next_elem(mut it)
+                    let .Some(el) = el_opt else { break }
+                    let cx = olv_arr_i64(el, 0u64).to_i32()
+                    let cz = olv_arr_i64(el, 1u64).to_i32()
+                    let sy = min_ls
+                    while sy < min_ls + count {
+                        eng.fill_section_cells(cx, sy, cz, mut block_buf, mut sky_buf)
+                        for i in 0..4096u64 {
+                            h = olv_hash_cell(h, block_buf[i].to_i32())
+                            h = olv_hash_cell(h, sky_buf[i].to_i32())
+                        }
+                        sy += 1i32
+                    }
+                }
+                out.push_str("cells ${olv_hex_u64(h)}\n")
+            }
+        },
+        .None => {},
+    }
+    match olv_jget(op, "dump") {
+        .Some(dump_arr) => {
+            if olv_jkind(dump_arr) is .Array {
+                let it = dump_arr
+                loop {
+                    let el_opt = olv_next_elem(mut it)
+                    let .Some(el) = el_opt else { break }
+                    let sx = olv_arr_i64(el, 0u64).to_i32()
+                    let sy = olv_arr_i64(el, 1u64).to_i32()
+                    let sz = olv_arr_i64(el, 2u64).to_i32()
+                    let sp = olv_layer_print_at(eng, true, sx, sy, sz, mut layer_buf)
+                    let bp = olv_layer_print_at(eng, false, sx, sy, sz, mut layer_buf)
+                    out.push_str("dump s ${sx},${sy},${sz} ${sp}\n")
+                    out.push_str("dump b ${sx},${sy},${sz} ${bp}\n")
+                }
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn olv_run_case(
+    mut eng: xb_light.LightEngine,
+    min_y: i32,
+    section_count: i32,
+    case: std.json.Cursor,
+    facts: OlvFacts,
+    mut out: std.bytes.Bytes,
+) -> Result<(), str> {
+    let ops_opt = olv_jget(case, "ops")
+    let .Some(ops) = ops_opt else { return .Ok(()) }
+    if !(olv_jkind(ops) is .Array) {
+        return .Ok(())
+    }
+    let world = xb_world_core.WorldMap.new()
+    let filters: Map<i64, OlvFilter> = Map.new()
+    let min_ls = (min_y >> 4i32) - 1i32
+    let count = section_count + 2i32
+    let layer_buf: Vec<u8> = Vec.with_capacity(2048u64)
+    let block_buf: Vec<u8> = Vec.with_capacity(4096u64)
+    let sky_buf: Vec<u8> = Vec.with_capacity(4096u64)
+    let it = ops
+    loop {
+        let el_opt = olv_next_elem(mut it)
+        let .Some(op) = el_opt else { break }
+        let name = olv_jstr(op, "op") ?? ""
+        if name == "chunk" {
+            olv_apply_chunk(mut eng, mut world, op, facts, min_y, section_count.to_u64())?
+        } else if name == "init" {
+            olv_apply_init(mut eng, world, mut filters, op, min_ls, count)?
+        } else if name == "set" {
+            olv_apply_set(mut eng, mut world, op, facts, mut out)?
+            olv_run_and_drain(mut eng, world, mut filters, min_ls, count)
+        } else if name == "batch" {
+            match olv_jget(op, "sets") {
+                .Some(sets) => {
+                    if olv_jkind(sets) is .Array {
+                        let sit = sets
+                        loop {
+                            let se_opt = olv_next_elem(mut sit)
+                            let .Some(se) = se_opt else { break }
+                            olv_apply_set(mut eng, mut world, se, facts, mut out)?
+                        }
+                    }
+                },
+                .None => {},
+            }
+            olv_run_and_drain(mut eng, world, mut filters, min_ls, count)
+        } else if name == "unload" {
+            olv_apply_unload(mut eng, mut world, mut filters, op, min_ls, count)
+        } else if name == "run" {
+            olv_run_and_drain(mut eng, world, mut filters, min_ls, count)
+        } else if name == "check" {
+            let x = (olv_ji64(op, "x") ?? 0i64).to_i32()
+            let y = (olv_ji64(op, "y") ?? 0i64).to_i32()
+            let z = (olv_ji64(op, "z") ?? 0i64).to_i32()
+            eng.check_block(xb_math.BlockPos.new(x, y, z))
+            olv_run_and_drain(mut eng, world, mut filters, min_ls, count)
+        } else if name == "dump" {
+        } else {
+            return .Err("op ${name}")
+        }
+        olv_dump_after_op(eng, mut filters, op, min_ls, count, mut layer_buf, mut block_buf, mut sky_buf, mut out)
+    }
+    .Ok(())
+}
+
+pub fn run_oracle_light_v2(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3u64 {
+        std.sys.Stdio.eprintln("usage: parity-probe light <resources dir> <cases.jsonl> <out.txt>")
+        return 2u8
+    }
+    let facts = match olv_load_facts(args[0]) {
+        .Ok(f) => f,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("parity-probe: ${e}")
+            return 2u8
+        },
+    }
+    let text = match olv_read_text(args[1]) {
+        .Ok(t) => t,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("parity-probe: ${args[1]}: ${e}")
+            return 2u8
+        },
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 256u64)
+    let lines = text.lines()
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.trim().len() == 0u64 {
+            continue
+        }
+        out.push_str("case ${li}\n")
+        let lb = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(lb.view_of())
+        if !olv_json_ok(c) {
+            out.push_str("error json ${olv_json_error(c)}\n")
+            continue
+        }
+        let min_y = (olv_ji64(c, "min_y") ?? 0i64).to_i32()
+        let height = (olv_ji64(c, "height") ?? 0i64).to_i32()
+        let sky = olv_flag(c, "sky")
+        let section_count = height / 16i32
+        let opacity = xb_light.LightOpacityTable.from_registry(facts.reg)
+        let eng = xb_light.LightEngine.new_deferred_sync(min_y, section_count.to_u64(), sky, move opacity)
+        match olv_run_case(mut eng, min_y, section_count, c, facts, mut out) {
+            .Ok(()) => {},
+            .Err(e) => out.push_str("error ${e}\n"),
+        }
+    }
+    let out_text = out.to_str() ?? ""
+    match olv_write_text(args[2], out_text) {
+        .Ok(()) => 0u8,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("parity-probe: ${args[2]}: ${e}")
+            2u8
+        },
+    }
+}

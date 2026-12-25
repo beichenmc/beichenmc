@@ -1,0 +1,182 @@
+# BeichenMC Plugin Guide
+
+BeichenMC (`xbeichen`, `v1.0.0-alpha.1`, Pure Blood **`0.0.23`**) compiles native plugins directly against `pkg/xb_api` with **zero WebAssembly marshalling**, **zero JVM overhead**, and **compile-time capability isolation** (`caps: []`).
+
+> **Looking for custom items, blocks, entities, synced registries, or automatic SHA-1 resource packs?** See the dedicated [Pure-Blood Native Modding Guide (`docs/MODDING_GUIDE.md`)](MODDING_GUIDE.md) for `.xbmod` bundles.
+
+| Tier | Build Artifact | Hot Reload? | `caps` | State Model |
+|---|---|---|---|---|
+| **Tier A (Static)** | Compiled into `xbeichen` | No (restart required) | `caps: []` | Scoped `xb_api` services |
+| **Tier B (Hot-reload `.so`)** | Shared library (`--emit dylib --state-type xb_api.HotPluginContext`) | **Yes** (live `xreload`) | `caps: []` | Host-owned `HotPluginContext` box via `std.hot` |
+
+---
+
+## 1. Capability Isolation (`caps: []`)
+
+Every package under `plugins/` must declare `caps: []` (enforced by both the Blood compiler and `./tools/check-arch.sh` Gate `[b]`):
+
+```blood
+Package {
+    name: "my_plugin"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "xb_api", caps: [] }
+    ]
+}
+```
+
+With `caps: []`, the Blood compiler statically forbids access to `std.sys.Fs`, `std.sys.Net`, `std.sys.Process`, `std.sys.Env`, and `std.Unsafe`.
+
+In `pkg/xb_plugins/dispatch.blood`, Tier-A hooks are invoked through narrow-effect dispatcher functions that request no OS capabilities. Both tiers emit buffered `xb_api.PluginAction` values applied in a single deferred write phase after releasing read snapshots.
+
+---
+
+## 2. ABI Version & 64-bit `ABI_SCHEMA_HASH` (`pkg/xb_api/hot_abi.blood`)
+
+Before the host ever dereferences `HotPluginContext` inside a Tier-B `.so`, it probes the plugin using sentinel `ctx_handle` values:
+
+| Constant | Value | Purpose |
+|---|---|---|
+| `HOT_ABI_VERSION` | `0x5842_0002` | Base v2 ABI constant |
+| `HOT_ABI_VERSION_V1` | `0x5842_0001` | Legacy v1 constant (superseded) |
+| `HOT_ABI_VERSION_SCHEMA` | `0x5842_0102` | Required ABI constant for schema-verified plugins/mods |
+| `ABI_SCHEMA_HASH` | `0x93C4A7457C255BC0` | Canonical 64-bit layout hash covering `HotPluginContext` and `Custom*Def` types |
+
+| Sentinel Probe | `ctx_handle` | Return Value |
+|---|---|---|
+| `HOT_PROBE_ABI_VERSION` | `0u64` | `HOT_ABI_VERSION_SCHEMA.cast_signed()` (`0x5842_0102`) |
+| `HOT_PROBE_SCHEMA_LO` | `1u64` | Bits `0..31` of `ABI_SCHEMA_HASH` |
+| `HOT_PROBE_SCHEMA_MID` | `2u64` | Bits `31..62` of `ABI_SCHEMA_HASH` |
+| `HOT_PROBE_SCHEMA_HI` | `3u64` | Bits `62..64` of `ABI_SCHEMA_HASH` (`0..=3`) |
+
+Always call `xb_api.handle_abi_probes(ctx_handle)` **before** `std.hot.with_box_mut`:
+
+```blood
+namespace my_hot
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION_SCHEMA
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    if xb_api.handle_abi_probes(ctx_handle) is .Some(probe_ret) {
+        return probe_ret
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+```
+
+### Mandatory `.rodata` Ownership Rule
+Whenever storing strings, byte slices, or string lists into `HotPluginContext` (`kv`, `scores`, `lists`, `blobs`, `reply_text`, `actions`, etc.), copy them through `xb_api.own_str(...)`, `xb_api.own_bytes(...)`, or `xb_api.own_str_vec(...)` (the `ctx.emit_*` helpers do this automatically). Otherwise `dlclose()` on an older `.so` could leave dangling pointers into unloaded `.rodata`.
+
+---
+
+## 3. Event & Return Codes
+
+- **Return codes:** `HOT_RET_ALLOW` (`0`), `HOT_RET_CANCEL` (`1`), `HOT_RET_ERROR` (`-2`), `HOT_RET_TRAP_BASE` (`-100`; signal trap returns `-100 - sig`).
+- **Lifecycle events:** `HOT_EVENT_LOAD` (`0`), `HOT_EVENT_RELOAD` (`1`), `HOT_EVENT_UNLOAD` (`2`), `HOT_EVENT_HEALTH_CHECK` (`40`).
+- **Server/world events:** `HOT_EVENT_TICK` (`3`), `HOT_EVENT_TASK` (`9`), `HOT_EVENT_SERVER_START` (`23`).
+- **Player/gameplay events (`4..=30`):** join, quit, chat, move, command, block break/place, player interact/damage/death/respawn, anvil rename, tab complete, plugin message, container open/click/close, perm check, chat format, entity kill/interact, mob damage, item craft/consume, villager trade.
+- **Mod SDK events (`31..=39`):** mod register, mod frozen, item use/attack, block place/break/interact, entity interact, typed payload. See [MODDING_GUIDE.md](MODDING_GUIDE.md).
+
+---
+
+## 4. Building & Hot-Reload Lifecycle (Blood `0.0.23`)
+
+Build the host with `--export-rt` so loaded `.so` plugins share the host Blood runtime heap:
+
+```bash
+blood build --release --export-rt xbeichen.main -o ./dist/xbeichen
+```
+
+Build a Tier-B plugin `.so`:
+
+```bash
+blood build --release --emit dylib \
+  --state-type xb_api.HotPluginContext \
+  xb_demo_hot.on_event \
+  -o ./dist/plugins/xb_demo_hot_v1.so
+```
+
+Load at startup with `--plugin <name=path.so>` or `--plugin-dir <dir>`, or manage live via RCON:
+
+| RCON Command | Action |
+|---|---|
+| `xplugins` | List active Tier-A and Tier-B plugins, reload counts, and `.so` paths |
+| `xload <name> <path.so>` | Open, verify ABI + `ABI_SCHEMA_HASH`, allocate context, fire `HOT_EVENT_LOAD` |
+| `xreload <name> [path.so]` | Validate candidate `.so` before swapping, bump `reload_count`, fire `HOT_EVENT_RELOAD` + `HOT_EVENT_HEALTH_CHECK` |
+| `xunload <name>` | Fire `HOT_EVENT_UNLOAD`, `dlclose()`, release state box |
+| `xmods` | List loaded `.xbmod` mods, registered items/blocks/entities, and freeze state |
+| `xmod_safety` | Inspect `[QUARANTINE]`, `[ROLLBACK]`, and `[BUDGET]` safety notices |
+| `xrollback <name>` | Manually roll back to the previous revision in the reload ring |
+| `xunquarantine <name>` | Clear quarantine on a slot after fixing or rolling back the plugin |
+
+> **Tip:** Always write updated builds to a **new versioned filename** (e.g., `my_plugin_v2.so`) before calling `xreload` so glibc does not return a cached handle for an overwritten inode.
+
+---
+
+## 5. Runtime Safety: `sigsetjmp`, Quarantine & 8-Rev Auto-Rollback
+
+In `pkg/xb_plugins/dl_host.c` and `pkg/xb_plugins/hot_host.blood`, every Tier-B `.so` plugin runs inside:
+
+- **Signal-safe `sigsetjmp` guard (`xb_hot_call_guarded`):** Catches `SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`, `SIGABRT`, and `SIGTRAP`, returning `-100 - sig` without crashing the server. *(Only trusted native bridges such as `beichen-paper-bridge` use `HotLoader.invoke_unguarded` — see [ARCHITECTURE.md](ARCHITECTURE.md#5-capability-isolated-plugins--guarded-vs-unguarded-native-dispatch).)*
+- **3-fault / 60s quarantine:** `QUARANTINE_FAULT_THRESHOLD = 3`, `QUARANTINE_WINDOW_TICKS = 1200` (60s at 20 TPS). Quarantined slots are skipped on dispatch until cleared via `xunquarantine <name>`.
+- **8-revision auto-rollback reload ring:** `RELOAD_RING_CAP = 8`. Retains previous handles and `ContextStateSnapshot` state. If `HOT_EVENT_RELOAD` or `HOT_EVENT_HEALTH_CHECK` fails, or if any fault happens inside the `DEFAULT_VERIFY_WINDOW_TICKS = 100` (5s) post-reload verify window, the host automatically rolls back to the previous healthy revision.
+- **`dlopen` budget & notices:** Warns at `DEFAULT_DLOPEN_BUDGET_WARN_AT = 64` live handles (`128` total opens) and keeps the latest `MAX_SAFETY_NOTICES = 128` safety log lines.
+
+---
+
+## 6. Headless Testing with `SimHost`
+
+`pkg/xb_plugins/sim_host.blood` provides a pure-Blood, zero-FFI `SimHost` test harness that runs deterministically under both native and VM test engines (`blood test <pkg>` and `--engine vm --fuzz 3s`), covering tick events, reload state persistence, quarantine transitions, and mod registration without opening TCP sockets or compiling `.so` files.
+
+---
+
+## 7. Built-In MIT Plugins (`27`) & Reference Packages (`3`)
+
+All 30 packages under `plugins/` declare `caps: []` and are MIT-licensed.
+
+### 27 Built-In MIT Server Plugins
+
+| Plugin | Description |
+|---|---|
+| `xb_anvilcolors` | Color/formatting codes in anvil item renames |
+| `xb_basics` | Core server utilities and essentials commands |
+| `xb_blocklog` | Block, container, and entity audit logger, lookup, and rollback |
+| `xb_builder` | Region editor, clipboard, brushes, patterns/masks, and undo/redo |
+| `xb_chat` | Chat formatting and team-chat routing |
+| `xb_chatcolor` | Persistent per-player chat color and style selection |
+| `xb_claims` | Land claiming and chunk-based protection |
+| `xb_cmdhide` | Command hiding, tab-completion filtering, and OP protection |
+| `xb_combattag` | PvP combat tagging and logout protection |
+| `xb_customcmd` | Custom command aliases and chest icon menus |
+| `xb_discordbridge` | Discord webhook bridge and account linking |
+| `xb_feather` | Feather Client server integration bridge |
+| `xb_graves` | Death graves item protection and retrieval |
+| `xb_holograms` | Display-entity holograms |
+| `xb_invrollback` | Automatic inventory backup and rollback |
+| `xb_invwatch` | Live inventory and enderchest viewer/editor |
+| `xb_menus` | Configurable chest-GUI menus |
+| `xb_npcs` | Click-command NPCs |
+| `xb_perms` | Role-based access control (RBAC) permissions |
+| `xb_regions` | Cuboid region protection |
+| `xb_sit` | Sitting, laying, bellyflop, crawling, and click-to-sit |
+| `xb_startcommands` | Startup and player-join delayed command runner |
+| `xb_tab` | Tablist, nametag team sorting, sidebar scoreboard, and bossbar HUD |
+| `xb_teams` | Teams and clans management |
+| `xb_vanish` | Staff vanish visibility control |
+| `xb_voice` | Simple Voice Chat (compat v20) session and routing plugin |
+| `xb_worlds` | Multi-world and cuboid portal management |
+
+### 3 Reference / Demo Packages
+
+| Package | Role |
+|---|---|
+| `xb_demo_static` | Reference Tier-A static plugin (`caps: []`) |
+| `xb_demo_hot` | Reference Tier-B hot-reloadable Arena/Tag plugin (`caps: []`, `@budget(max_heap_allocs: 0)`) |
+| `xb_mod_example` | Reference `.xbmod` Pure-Blood native mod (see [MODDING_GUIDE.md](MODDING_GUIDE.md)) |

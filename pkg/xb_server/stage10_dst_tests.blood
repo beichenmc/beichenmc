@@ -1,0 +1,385 @@
+/// Deterministic Stage 10 DST/integration tests for `xb_server`:
+/// 1. `s10_explode` destroys flat-world grass/dirt blocks, broadcasts `PLAY_CB_BLOCK_UPDATE` (id 9),
+///    and applies explosion knockback (`PLAY_CB_SET_ENTITY_MOTION` id 104) & damage (`PLAY_CB_SET_HEALTH` id 107).
+/// 2. `s10_portal` links Overworld (80, -60, 0) -> Nether (~10, _, 0) with `PLAY_CB_RESPAWN` (id 85)
+///    and 16-section chunks, returns to Overworld, and builds the End obsidian platform at (100, 49, 0).
+/// 3. `s10_fish` rolls real fishing loot and inserts caught item(s) into player inventory.
+/// 4. `s10_raid_start` & `s10_status` track active raid waves and trial vault state.
+/// 5. Input validation rejects out-of-bounds coords, invalid power/dimension, and unknown players.
+/// 6. Idle `step_stage10_tick` and `stage10_player_dim` perform zero heap allocations.
+namespace xb_server
+
+@budget(max_heap_allocs: 0)
+priv fn bench_idle_stage10_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    step_stage10_tick(mut srv)
+    let _ = stage10_player_dim(srv.stage10, 999u64)
+}
+
+test "stage10_explode_destroys_blocks_and_hurts_player" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice survival")
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 4.5
+            s.y = -60.0
+            s.z = 5.5
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = drain_s2c(hub, alice)
+
+        let (resp, _) = handle_rcon_command(mut srv, "s10_explode 4 -59.5 0 4.0")
+        assert(resp.starts_with("Explode x=4.0 y=-59.5 z=0.0 power=4.0 destroyed="))
+        assert(!resp.contains("destroyed=0 "))
+        assert(resp.contains("affected=1"))
+
+        stage6_flush_block_updates(mut srv)
+        let frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_BLOCK_UPDATE) >= 1u64)
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_SET_ENTITY_MOTION) >= 1u64)
+        assert(s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_SET_HEALTH) >= 1u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage10_portal_nether_overworld_and_end_platform" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 80.5
+            s.y = -60.0
+            s.z = 0.5
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = drain_s2c(hub, alice)
+
+        // Overworld (80.5, -60, 0.5) -> Nether (10.5, 64, 0.5)
+        let (rn, _) = handle_rcon_command(mut srv, "s10_portal Alice nether")
+        assert(rn.starts_with("Portal player=Alice from=minecraft:overworld to=minecraft:the_nether "))
+        assert(rn.contains("x=10.5 "))
+        assert(rn.contains("z=0.5 "))
+        assert(rn.contains("platform=false"))
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .Nether)
+
+        let n_frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(n_frames.view_of(), xb_proto.PLAY_CB_RESPAWN) == 1u64)
+        assert(s5_count_pkt(n_frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) >= 1u64)
+
+        // Nether -> Overworld return
+        let (ro, _) = handle_rcon_command(mut srv, "s10_portal Alice overworld")
+        assert(ro.starts_with("Portal player=Alice from=minecraft:the_nether to=minecraft:overworld "))
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .Overworld)
+        let o_frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(o_frames.view_of(), xb_proto.PLAY_CB_RESPAWN) == 1u64)
+
+        // Overworld -> The End (100, 49, 0) obsidian platform
+        let (re, _) = handle_rcon_command(mut srv, "s10_portal Alice the_end")
+        assert(re.starts_with("Portal player=Alice from=minecraft:overworld to=minecraft:the_end "))
+        assert(re.contains("x=100.5 y=49.0 z=0.5 platform=true"))
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .TheEnd)
+        assert(srv.stage10.end_world.get_block(xb_math.BlockPos.new(100, 48, 0)) == srv.stage10.obsidian_state_id)
+        let e_frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(e_frames.view_of(), xb_proto.PLAY_CB_RESPAWN) == 1u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage10_fish_raid_status_and_validation" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+
+        let (st0, _) = handle_rcon_command(mut srv, "s10_status")
+        assert(st0.starts_with("S10Status raids=0 raid_wave=0 trial_vaults=0 vault_state=none"))
+
+        let (rf, _) = handle_rcon_command(mut srv, "s10_fish Alice")
+        assert(rf.starts_with("Fish player=Alice item=minecraft:"))
+        assert(rf.contains("xp="))
+        assert(rf.contains("open_water=false"))
+
+        let (rr, _) = handle_rcon_command(mut srv, "s10_raid_start 0 -60 0")
+        assert(rr.starts_with("RaidStarted id=1 x=0 y=-60 z=0 wave=1 "))
+        assert(!rr.contains("raiders=0"))
+
+        let (st1, _) = handle_rcon_command(mut srv, "s10_status")
+        assert(st1.starts_with("S10Status raids=1 raid_wave=1 trial_vaults=0 vault_state=none"))
+
+        // Validation guards
+        let (bad_pow, _) = handle_rcon_command(mut srv, "s10_explode 0 -60 0 99.0")
+        assert(bad_pow.starts_with("Error:"))
+        let (bad_oob, _) = handle_rcon_command(mut srv, "s10_explode 30000000 -60 0 4.0")
+        assert(bad_oob.starts_with("Error:"))
+        let (bad_dim, _) = handle_rcon_command(mut srv, "s10_portal Alice mars")
+        assert(bad_dim.starts_with("Error:"))
+        let (bad_ply, _) = handle_rcon_command(mut srv, "s10_fish Nobody")
+        assert(bad_ply.starts_with("Error:"))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage10_idle_tick_zero_alloc" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        // The first tick scans newly loaded chunks once; only later ticks are idle.
+        step_stage10_tick(mut srv)
+        bench_idle_stage10_tick(mut srv)
+        assert(srv.stage10.raids.is_empty() && srv.stage10.trial_spawners.is_empty())
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+/// Whether a velocity packet for entity `eid` is among `frames`.
+priv fn s10_has_motion_of(frames: [Vec<u8>], eid: i32) -> bool {
+    for i in 0..frames.len() {
+        let hit = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            r.read_varint()? == xb_proto.PLAY_CB_SET_ENTITY_MOTION && r.read_varint()? == eid
+        } catch {
+            err => { let _ = err; false }
+        }
+        if hit {
+            return true
+        }
+    }
+    false
+}
+
+test "stage10_explode_removes_be_and_skips_creative_knockback" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let carol = join_offline_player(mut srv, hub, "Carol")
+
+        let _ = handle_rcon_command(mut srv, "xgamemode Alice creative")
+        let _ = handle_rcon_command(mut srv, "xgamemode Bob spectator")
+        let _ = handle_rcon_command(mut srv, "xgamemode Carol survival")
+
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 4.5
+            s.y = -60.0
+            s.z = 2.5
+            srv.sessions.insert(alice.raw, move s)
+        }
+        if srv.sessions.remove(bob.raw) is .Some(s) {
+            s.x = 4.5
+            s.y = -60.0
+            s.z = 2.5
+            srv.sessions.insert(bob.raw, move s)
+        }
+        if srv.sessions.remove(carol.raw) is .Some(s) {
+            s.x = 4.5
+            s.y = -60.0
+            s.z = 2.5
+            srv.sessions.insert(carol.raw, move s)
+        }
+
+        let chest_pos = xb_math.BlockPos.new(4, -60, 0)
+        let _ = srv.world.set_block(chest_pos, srv.stage6.blocks.ids.dirt)
+        srv.stage6.block_entities.insert(chest_pos, xb_block_entities.BlockEntity.Chest(xb_block_entities.ContainerBe.new()))
+        assert(srv.stage6.block_entities.get_view(chest_pos).is_some())
+
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+        let _ = drain_s2c(hub, carol)
+
+        let (resp, _) = handle_rcon_command(mut srv, "s10_explode 4 -58.5 0 4.0")
+        assert(resp.starts_with("Explode x=4.0 y=-58.5 z=0.0 power=4.0 destroyed="))
+        assert(!resp.contains("destroyed=0 "))
+        assert(resp.contains("affected=3"))
+        assert(srv.stage6.block_entities.get_view(chest_pos).is_none())
+
+        let .Some(alice_sess) = srv.sessions.get_view(alice.raw) else {
+            assert(false)
+            return
+        }
+        let alice_eid = alice_sess.entity_id
+        let .Some(bob_sess) = srv.sessions.get_view(bob.raw) else {
+            assert(false)
+            return
+        }
+        let bob_eid = bob_sess.entity_id
+        let a_frames = drain_s2c(hub, alice)
+        let b_frames = drain_s2c(hub, bob)
+        let c_frames = drain_s2c(hub, carol)
+
+        assert(!s10_has_motion_of(a_frames.view_of(), alice_eid))
+        assert(s5_count_pkt(a_frames.view_of(), xb_proto.PLAY_CB_SET_HEALTH) == 0u64)
+        assert(!s10_has_motion_of(b_frames.view_of(), bob_eid))
+        assert(s5_count_pkt(b_frames.view_of(), xb_proto.PLAY_CB_SET_HEALTH) == 0u64)
+        assert(s5_count_pkt(c_frames.view_of(), xb_proto.PLAY_CB_SET_ENTITY_MOTION) >= 1u64)
+        assert(s5_count_pkt(c_frames.view_of(), xb_proto.PLAY_CB_SET_HEALTH) >= 1u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage10_nether_death_respawn_resets_dim_and_streams_overworld" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.x = 80.5
+            s.y = -60.0
+            s.z = 0.5
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = drain_s2c(hub, alice)
+
+        let (rn, _) = handle_rcon_command(mut srv, "s10_portal Alice nether")
+        assert(rn.contains("to=minecraft:the_nether"))
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .Nether)
+
+        // Mark Alice dead in the Nether and trigger PerformRespawn.
+        if srv.sessions.remove(alice.raw) is .Some(s) {
+            s.vitals.health = 0.0f32
+            s.vitals.dead = true
+            srv.sessions.insert(alice.raw, move s)
+        }
+        let _ = drain_s2c(hub, alice)
+
+        handle_client_command_pkt(mut srv, alice.raw, xb_proto.CLIENT_CMD_PERFORM_RESPAWN)
+        assert(stage10_player_dim(srv.stage10, alice.raw) == .Overworld)
+        assert(srv.stage10.player_dims.is_empty())
+
+        let r_frames = drain_s2c(hub, alice)
+        assert(s5_count_pkt(r_frames.view_of(), xb_proto.PLAY_CB_RESPAWN) == 1u64)
+        assert(s5_count_pkt(r_frames.view_of(), xb_proto.PLAY_CB_PLAYER_POSITION) == 1u64)
+        assert(s5_count_pkt(r_frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) >= 1u64)
+
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert(!s.vitals.dead)
+            assert(s.x == srv.spawn_x && s.y == srv.spawn_y && s.z == srv.spawn_z)
+        } else {
+            assert(false)
+        }
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage10_raid_cap_and_finished_pruning" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        for i in 0..MAX_S10_ACTIVE_RAIDS {
+            let (rr, _) = handle_rcon_command(mut srv, "s10_raid_start $i -60 0")
+            assert(rr.starts_with("RaidStarted id="))
+        }
+        assert(srv.stage10.raids.len() == MAX_S10_ACTIVE_RAIDS)
+
+        let (overflow, _) = handle_rcon_command(mut srv, "s10_raid_start 99 -60 0")
+        assert(overflow.starts_with("Error:"))
+        assert(srv.stage10.raids.len() == MAX_S10_ACTIVE_RAIDS)
+
+        // Finish 3 raids with each terminal status and verify pruning on tick.
+        srv.stage10.raids[0].status = .Victory
+        srv.stage10.raids[1].status = .Loss
+        srv.stage10.raids[2].status = .Stopped
+        step_stage10_tick(mut srv)
+        assert(srv.stage10.raids.len() == MAX_S10_ACTIVE_RAIDS - 3u64)
+
+        let (after, _) = handle_rcon_command(mut srv, "s10_raid_start 100 -60 0")
+        assert(after.starts_with("RaidStarted id="))
+        assert(srv.stage10.raids.len() == MAX_S10_ACTIVE_RAIDS - 2u64)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage10_dim_chunk_eviction_and_disconnect_cleanup" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let alice_eid: i32 = match srv.sessions.remove(alice.raw) {
+            .Some(s) => {
+                let eid = s.entity_id
+                s.x = 0.5
+                s.y = 64.0
+                s.z = 0.5
+                srv.sessions.insert(alice.raw, move s)
+                eid
+            },
+            .None => 0,
+        }
+        // Put Alice in Nether at chunk (0, 0).
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        let near_cp = xb_math.ChunkPos.new(0, 0)
+        srv.stage10.nether_world.insert_chunk(xb_world_core.ChunkColumn.empty(near_cp, S10_NETHER_MIN_Y, S10_NETHER_SECTIONS, srv.stage10.nether_wastes_biome_id))
+        for i in 1..270 {
+            let far_cp = xb_math.ChunkPos.new(50 + i.to_i32(), 0)
+            srv.stage10.nether_world.insert_chunk(xb_world_core.ChunkColumn.empty(far_cp, S10_NETHER_MIN_Y, S10_NETHER_SECTIONS, srv.stage10.nether_wastes_biome_id))
+        }
+        assert(srv.stage10.nether_world.chunks.len() == 270u64)
+
+        s10_enforce_dim_chunk_bound(mut srv, .Nether)
+        assert(srv.stage10.nether_world.contains_chunk(near_cp))
+        assert(srv.stage10.nether_world.chunks.len() <= MAX_S10_DIM_CHUNKS)
+
+        // Last player leaves Nether -> secondary cache cleared.
+        stage10_on_player_disconnect(mut srv.stage10, alice.raw, alice_eid)
+        let edited = srv.stage10.nether_world.set_block(xb_math.BlockPos.new(1, 40, 1), 1u32)
+        assert(edited != 1u32)
+        // Without a world directory the edited chunk cannot be saved, so it must stay.
+        if srv.stage10.nether_world.chunks.remove(near_cp.pack_long()) is .Some(col) {
+            col.dirty = true
+            srv.stage10.nether_world.insert_chunk(move col)
+        }
+        s10_clear_empty_dim_worlds(mut srv)
+        assert(srv.stage10.nether_world.chunks.len() == 1u64)
+        assert(srv.stage10.nether_world.contains_chunk(near_cp))
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "stage10_fallback_ids_and_incrementing_teleport_id" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert(srv.stage10.obsidian_state_id == srv.stage6.blocks.ids.obsidian)
+        assert(srv.stage10.bedrock_state_id == srv.stage6.blocks.ids.bedrock)
+        assert(srv.stage10.fire_state_id == srv.stage6.blocks.ids.fire)
+        assert(srv.stage6.blocks.drop_item_name(srv.stage10.nether_portal_state_id) == "minecraft:nether_portal")
+        assert(srv.stage10.overworld_dim_type_id == 0u32)
+        assert(srv.stage10.nether_dim_type_id == 1u32)
+        assert(srv.stage10.end_dim_type_id == 2u32)
+        assert(srv.stage10.nether_wastes_biome_id == 1u32)
+        assert(srv.stage10.the_end_biome_id == 2u32)
+
+        let _ = join_offline_player(mut srv, hub, "Alice")
+        let tid_before = srv.next_teleport_id
+        let _ = handle_rcon_command(mut srv, "s10_portal Alice nether")
+        let tid_after_1 = srv.next_teleport_id
+        let _ = handle_rcon_command(mut srv, "s10_portal Alice overworld")
+        let tid_after_2 = srv.next_teleport_id
+        assert(tid_after_1 == tid_before + 1)
+        assert(tid_after_2 == tid_before + 2)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

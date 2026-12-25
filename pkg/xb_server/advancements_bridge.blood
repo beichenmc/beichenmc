@@ -1,0 +1,443 @@
+/// Stage 7 advancements metadata loading, icon components, and player join sync.
+namespace xb_server
+
+// ---------------------------------------------------------------------------
+// Advancements: JSON metadata, criteria triggers, rewards, packets, join data
+// ---------------------------------------------------------------------------
+
+pub const S7_PLAY_CB_UPDATE_ADVANCEMENTS: i32 = 134
+
+priv fn s7_norm_id(raw: str) -> str {
+    let s = raw.trim()
+    if s.contains(":") {
+        s.clone()
+    } else {
+        "minecraft:$s"
+    }
+}
+
+priv fn s7_adv_text_field(d: view std.json.Value, key: str, move fallback: str) -> str {
+    let .Some(v) = d.get_view(key) else { return fallback }
+    if v.as_str() is .Some(s) {
+        return s
+    }
+    if v.get_view("translate") is .Some(t) {
+        if t.as_str() is .Some(s) {
+            return s
+        }
+    }
+    if v.get_view("text") is .Some(t) {
+        if t.as_str() is .Some(s) {
+            return s
+        }
+    }
+    fallback
+}
+
+priv fn s7_adv_items_subject(v: view std.json.Value) -> str {
+    if v.as_str() is .Some(s) {
+        return s
+    }
+    match v {
+        .List { items } => {
+            if items.len() > 0u64 {
+                let first = items[0]
+                if first.as_str() is .Some(s) {
+                    return s
+                }
+                if first.get_view("items") is .Some(iv) {
+                    return s7_adv_items_subject(iv)
+                }
+            }
+        },
+        .Object { .. } => {
+            if v.get_view("items") is .Some(iv) {
+                return s7_adv_items_subject(iv)
+            }
+        },
+        _ => {},
+    }
+    ""
+}
+
+priv fn s7_adv_entity_subject(v: view std.json.Value) -> str {
+    if v.as_str() is .Some(s) {
+        return s
+    }
+    if v.get_view("type") is .Some(tv) {
+        if tv.as_str() is .Some(s) {
+            return s
+        }
+        match tv {
+            .List { items } => {
+                if items.len() > 0u64 {
+                    if items[0].as_str() is .Some(s) {
+                        return s
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if v.get_view("types") is .Some(tv) {
+        if tv.as_str() is .Some(s) {
+            return s
+        }
+        match tv {
+            .List { items } => {
+                if items.len() > 0u64 {
+                    if items[0].as_str() is .Some(s) {
+                        return s
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    ""
+}
+
+priv fn s7_adv_block_subject(v: view std.json.Value) -> str {
+    if v.get_view("block") is .Some(bv) {
+        if bv.as_str() is .Some(s) {
+            return s
+        }
+    }
+    if v.get_view("block_state") is .Some(bs) {
+        if bs.get_view("Name") is .Some(nv) {
+            if nv.as_str() is .Some(s) {
+                return s
+            }
+        }
+    }
+    ""
+}
+
+priv fn s7_adv_extract_subject(trigger: str, cond: view std.json.Value) -> str {
+    if trigger == "minecraft:inventory_changed" {
+        if cond.get_view("items") is .Some(iv) {
+            return s7_adv_items_subject(iv)
+        }
+        return ""
+    }
+    if trigger == "minecraft:consume_item" || trigger == "minecraft:using_item" || trigger == "minecraft:enchanted_item" {
+        if cond.get_view("item") is .Some(iv) {
+            return s7_adv_items_subject(iv)
+        }
+        return ""
+    }
+    if trigger == "minecraft:player_killed_entity" || trigger == "minecraft:entity_killed_player"
+        || trigger == "minecraft:player_hurt_entity" || trigger == "minecraft:player_interacted_with_entity"
+        || trigger == "minecraft:target_hit" || trigger == "minecraft:killed_by_crossbow" {
+        if cond.get_view("entity") is .Some(ev) {
+            return s7_adv_entity_subject(ev)
+        }
+        return ""
+    }
+    if trigger == "minecraft:placed_block" || trigger == "minecraft:item_used_on_block" || trigger == "minecraft:allay_drop_item_on_block" {
+        if cond.get_view("location") is .Some(lv) {
+            return s7_adv_block_subject(lv)
+        }
+        return ""
+    }
+    if trigger == "minecraft:changed_dimension" {
+        if cond.get_view("to") is .Some(dv) {
+            if dv.as_str() is .Some(s) {
+                return s
+            }
+        }
+        return ""
+    }
+    if trigger == "minecraft:recipe_unlocked" {
+        if cond.get_view("recipe") is .Some(rv) {
+            if rv.as_str() is .Some(s) {
+                return s
+            }
+        }
+        return ""
+    }
+    if trigger == "minecraft:brewed_potion" {
+        if cond.get_view("potion") is .Some(pv) {
+            if pv.as_str() is .Some(s) {
+                return s
+            }
+        }
+        return ""
+    }
+    ""
+}
+
+/// The item components of an advancement icon. JSON is valid SNBT, so the NBT parser reads it.
+priv fn s7_adv_icon_components(text: str) -> xb_nbt.NbtCompound {
+    let root: Option<xb_nbt.NbtCompound> = try { .Some(xb_nbt.parse_snbt_compound(text)?) } catch { err => { let _ = err; .None } }
+    if root is .Some(r) && r.get_compound("display") is .Some(d) && d.get_compound("icon") is .Some(ic) {
+        if ic.get_compound("components") is .Some(c) {
+            return c
+        }
+    }
+    xb_nbt.NbtCompound.new()
+}
+
+priv fn s7_parse_adv_meta(id: str, text: str) -> Option<S7AdvMeta> {
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let criteria: Vec<S7AdvCriterion> = []
+    if val.get_view("criteria") is .Some(cv) {
+        match cv {
+            .Object { keys, .. } => {
+                for i in 0..keys.len() {
+                    let cname = keys[i].clone()
+                    let trigger = ""
+                    let subject = ""
+                    if cv.get_view(cname) is .Some(cobj) {
+                        if cobj.get_view("trigger") is .Some(tv) {
+                            if tv.as_str() is .Some(ts) {
+                                trigger = s7_norm_id(ts)
+                            }
+                        }
+                        if cobj.get_view("conditions") is .Some(cond) {
+                            subject = s7_adv_extract_subject(trigger, cond)
+                        }
+                    }
+                    criteria.push(S7AdvCriterion {
+                        name: cname,
+                        trigger,
+                        subject,
+                    })
+                }
+            },
+            _ => {},
+        }
+    }
+    let rewards_xp: i32 = 0
+    let rewards_recipes: Vec<str> = []
+    let rewards_loot: Vec<str> = []
+    if val.get_view("rewards") is .Some(rw) {
+        if rw.get_view("experience") is .Some(xv) {
+            if xv.as_i64() is .Some(n) {
+                rewards_xp = n.to_i32()
+            } else if xv.as_f64() is .Some(f) {
+                rewards_xp = f.to_i32()
+            }
+        }
+        if rw.get_view("recipes") is .Some(rv) {
+            match rv {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        if items[i].as_str() is .Some(s) {
+                            rewards_recipes.push(s)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        if rw.get_view("loot") is .Some(lv) {
+            match lv {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        if items[i].as_str() is .Some(s) {
+                            rewards_loot.push(s)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    let title = id.clone()
+    let description = ""
+    let icon_item = "minecraft:stone"
+    let frame: i32 = 0
+    let background: Option<str> = .None
+    let show_toast = true
+    let announce_to_chat = true
+    let hidden = false
+    let has_display = false
+    let icon_components = xb_nbt.NbtCompound.new()
+    let telemetry = val.get_view("sends_telemetry_event") is .Some(tv) && (tv.as_bool() ?? false)
+    if val.get_view("display") is .Some(d) {
+        has_display = true
+        title = s7_adv_text_field(d, "title", move title)
+        description = s7_adv_text_field(d, "description", move description)
+        if d.get_view("icon") is .Some(ic) {
+            if ic.get_view("id") is .Some(iv) {
+                if iv.as_str() is .Some(s) {
+                    icon_item = s
+                }
+            }
+        }
+        if d.get_view("icon") is .Some(ic) && ic.get_view("components").is_some() {
+            icon_components = s7_adv_icon_components(text)
+        }
+        if d.get_view("frame") is .Some(fv) {
+            if fv.as_str() is .Some(fs) {
+                if fs == "challenge" {
+                    frame = 1
+                } else if fs == "goal" {
+                    frame = 2
+                }
+            }
+        }
+        if d.get_view("background") is .Some(bg) {
+            if bg.as_str() is .Some(s) {
+                background = .Some(s)
+            }
+        }
+        if d.get_view("show_toast") is .Some(tv) {
+            if tv.as_bool() is .Some(b) {
+                show_toast = b
+            }
+        }
+        if d.get_view("announce_to_chat") is .Some(tv) {
+            if tv.as_bool() is .Some(b) {
+                announce_to_chat = b
+            }
+        }
+        if d.get_view("hidden") is .Some(tv) {
+            if tv.as_bool() is .Some(b) {
+                hidden = b
+            }
+        }
+    }
+    .Some(S7AdvMeta {
+        criteria: move criteria,
+        rewards_recipes: move rewards_recipes,
+        rewards_loot: move rewards_loot,
+        rewards_xp,
+        frame,
+        background: move background,
+        title: move title,
+        description: move description,
+        title_text: .None,
+        has_display,
+        icon_item: move icon_item,
+        icon_components: move icon_components,
+        show_toast,
+        announce_to_chat,
+        hidden,
+        telemetry,
+    })
+}
+
+priv fn s7_load_adv_meta_dir(
+    mut s7: Stage7State,
+    dir_path: str,
+    rel_prefix: str,
+) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir_path) catch {
+        std.sys.IoError { .. } => return,
+    }
+    for entry in entries.view_of() {
+        let full = std.path.join(dir_path, entry.name)
+        let rel = if rel_prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            "$rel_prefix/${entry.name}"
+        }
+        match entry.kind {
+            .Dir => s7_load_adv_meta_dir(mut s7, full, rel),
+            .File => {
+                if entry.name.ends_with(".json") {
+                    let stem_len = rel.len() - 5u64
+                    let stem = rel[0..stem_len].clone()
+                    let adv_id = "minecraft:$stem"
+                    let text_opt: Option<str> = try {
+                        .Some(std.sys.Fs.read_text(full)?)
+                    } catch {
+                        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+                    }
+                    if text_opt is .Some(text) {
+                        if s7_parse_adv_meta(adv_id, text) is .Some(meta) {
+                            s7.adv_meta.insert(adv_id, move meta)
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn s7_load_adv_meta(mut s7: Stage7State, vd_dir: str) needs { std.sys.Fs } {
+    let base = std.path.join(vd_dir, "advancements/advancement")
+    let exists = try { std.sys.Fs.exists(base)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return
+    }
+    s7_load_adv_meta_dir(mut s7, base, "")
+    // Command replies on the console name advancements by their English title.
+    let lang: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(std.sys.Fs.read_text(std.path.join(vd_dir, "data/en_us.json"))?)?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    if lang is .Some(names) {
+        let ids = s7.adv_meta.keys_view()
+        let shown: Vec<str> = []
+        for i in 0..ids.len() {
+            shown.push(ids[i].clone())
+        }
+        for i in 0..shown.len() {
+            if s7.adv_meta.remove(shown[i]) is .Some(m) {
+                if m.has_display && names.get_view(m.title) is .Some(v) {
+                    m.title_text = v.as_str()
+                }
+                s7.adv_meta.insert(shown[i].clone(), move m)
+            }
+        }
+    }
+}
+
+priv fn s7_write_plain_text(mut w: xb_proto.PacketWriter, text: str) -> bool {
+    let c = xb_proto.TextComponent.plain(text)
+    try {
+        w.write_text_component(c)?
+        true
+    } catch {
+        xb_proto.ProtoError.UnexpectedEof
+        | xb_proto.ProtoError.VarIntTooLong
+        | xb_proto.ProtoError.StringTooLong
+        | xb_proto.ProtoError.InvalidUtf8
+        | xb_proto.ProtoError.InvalidPacketId(_)
+        | xb_proto.ProtoError.PacketTooLarge
+        | xb_proto.ProtoError.DecompressError
+        | xb_proto.ProtoError.InvalidForwarding
+        | xb_proto.ProtoError.Nbt(_)
+        | xb_proto.ProtoError.InvalidData(_) => false,
+    }
+}
+
+priv fn s7_adv_item_id(srv: ServerState, name: str) -> i32 {
+    let norm = s7_norm_id(name)
+    if srv.item_registry is .Some(reg) {
+        if reg.id_by_name(norm) is .Some(id) {
+            return id.cast_signed()
+        }
+    }
+    1
+}
+
+/// Join hook: sends the part of the advancement tree the player may see, with its progress.
+pub fn s7_on_player_joined(
+    mut srv: ServerState,
+    conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.get_view(conn_raw) else { return }
+    let key = s.uuid.to_dashed_str()
+    if !srv.stage7.adv_progress.contains(key) {
+        srv.stage7.adv_progress.insert(key.clone(), xb_rules.PlayerProgress.new())
+    }
+    let _ = srv.stage7.adv_index.remove(key)
+    adv_ensure_index(mut srv, key)
+    if srv.stage7.adv_tree.nodes.is_empty() {
+        adv_build_tree(mut srv)
+    }
+    // The first packet goes out at the end of this tick, with whatever the tick unlocks.
+    srv.stage7.adv_sync.insert(key, AdvSync.new())
+    srv.stage7.adv_sync_dirty = true
+    sb_send_join_state(mut srv, conn_raw)
+    s7_bb_on_join(mut srv, conn_raw)
+}
+

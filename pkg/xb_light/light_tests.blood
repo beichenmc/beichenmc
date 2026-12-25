@@ -1,0 +1,875 @@
+namespace xb_light
+
+// Synthetic block state IDs for tests
+priv const BLK_AIR: u32 = 0u32
+priv const BLK_STONE: u32 = 1u32
+priv const BLK_DIRT: u32 = 2u32
+priv const BLK_GRASS: u32 = 3u32
+priv const BLK_BEDROCK: u32 = 4u32
+priv const BLK_TORCH: u32 = 5u32
+priv const BLK_GLOWSTONE: u32 = 6u32
+priv const BLK_LAVA: u32 = 7u32
+priv const BLK_MAGMA: u32 = 8u32
+priv const BLK_GLASS: u32 = 9u32
+priv const BLK_TINTED_GLASS: u32 = 10u32
+priv const BLK_WATER: u32 = 11u32
+priv const BLK_LEAVES: u32 = 12u32
+
+priv fn test_opacity() -> LightOpacityTable {
+    let tbl = LightOpacityTable.default_flat()
+    tbl.set_state_props(BLK_STONE, 0u8, 15u8, false)
+    tbl.set_state_props(BLK_DIRT, 0u8, 15u8, false)
+    tbl.set_state_props(BLK_GRASS, 0u8, 15u8, false)
+    tbl.set_state_props(BLK_BEDROCK, 0u8, 15u8, false)
+    tbl.set_state_props(BLK_TORCH, 14u8, 0u8, true)
+    tbl.set_state_props(BLK_GLOWSTONE, 15u8, 0u8, true)
+    tbl.set_state_props(BLK_LAVA, 15u8, 15u8, false)
+    tbl.set_state_props(BLK_MAGMA, 3u8, 15u8, false)
+    tbl.set_state_props(BLK_GLASS, 0u8, 0u8, true)
+    tbl.set_state_props(BLK_TINTED_GLASS, 0u8, 15u8, false)
+    tbl.set_state_props(BLK_WATER, 0u8, 1u8, false)
+    tbl.set_state_props(BLK_LEAVES, 0u8, 1u8, false)
+    tbl
+}
+
+priv fn set_and_update(
+    mut world: xb_world_core.WorldMap,
+    mut eng: LightEngine,
+    pos: xb_math.BlockPos,
+    new_state: u32,
+) {
+    let old = world.set_block(pos, new_state)
+    eng.on_block_changed(world, pos, old, new_state)
+    let _ = eng.run_updates(world)
+}
+
+priv fn decode_vi(bytes: [u8], at: u64) -> (u32, u64) {
+    let d = xb_compat.decode_varint(bytes, at) catch {
+        xb_compat.VarIntError.Incomplete => {
+            assert false
+            return (0u32, at)
+        }
+        xb_compat.VarIntError.TooLong => {
+            assert false
+            return (0u32, at)
+        }
+    }
+    (d.value, d.next)
+}
+
+priv fn read_bitset_u64(bytes: [u8], at: u64) -> (u64, u64) {
+    let (nbytes, start) = decode_vi(bytes, at)
+    let mask: u64 = 0u64
+    for i in 0..nbytes.to_u64() {
+        mask = mask | (bytes[start + i].to_u64() << (i * 8))
+    }
+    (mask, start + nbytes.to_u64())
+}
+
+test "opacity table default_flat and custom properties" {
+    let tbl = test_opacity()
+    assert tbl.emission(BLK_AIR) == 0u8
+    assert tbl.damp(BLK_AIR) == 0u8
+    assert tbl.sky_down(BLK_AIR)
+    assert !tbl.occludes(BLK_AIR)
+
+    // Unknown non-zero state defaults to opaque
+    assert tbl.emission(9999u32) == 0u8
+    assert tbl.damp(9999u32) == 15u8
+    assert !tbl.sky_down(9999u32)
+    assert tbl.occludes(9999u32)
+
+    assert tbl.emission(BLK_TORCH) == 14u8
+    assert tbl.sky_down(BLK_GLASS)
+    assert tbl.damp(BLK_GLASS) == 0u8
+    assert !tbl.sky_down(BLK_TINTED_GLASS)
+    assert tbl.damp(BLK_TINTED_GLASS) == 15u8
+    assert !tbl.sky_down(BLK_WATER)
+    assert tbl.damp(BLK_WATER) == 1u8
+    assert tbl.emission(BLK_LAVA) == 15u8
+    assert tbl.damp(BLK_LAVA) == 15u8
+    assert tbl.emission(BLK_MAGMA) == 3u8
+    assert tbl.damp(BLK_MAGMA) == 15u8
+}
+
+test "flat overworld sky light is 15 above grass and 0 inside/under terrain" {
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(BLK_BEDROCK, BLK_DIRT, BLK_GRASS, 1u32)
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_flat(cp, spec)
+
+    let eng = LightEngine.overworld(test_opacity())
+    eng.init_chunk(world, cp)
+    assert !eng.has_pending_work()
+
+    for z in 0i32..16i32 {
+        for x in 0i32..16i32 {
+            assert eng.sky_light_at(xb_math.BlockPos.new(x, -60, z)) == 15u8
+            assert eng.sky_light_at(xb_math.BlockPos.new(x, 64, z)) == 15u8
+            assert eng.sky_light_at(xb_math.BlockPos.new(x, 319, z)) == 15u8
+            assert eng.sky_light_at(xb_math.BlockPos.new(x, 320, z)) == 15u8
+            assert eng.sky_light_at(xb_math.BlockPos.new(x, -61, z)) == 0u8
+            assert eng.sky_light_at(xb_math.BlockPos.new(x, -62, z)) == 0u8
+            assert eng.sky_light_at(xb_math.BlockPos.new(x, -63, z)) == 0u8
+            assert eng.sky_light_at(xb_math.BlockPos.new(x, -64, z)) == 0u8
+            assert eng.block_light_at(xb_math.BlockPos.new(x, -60, z)) == 0u8
+        }
+    }
+    // Block light section never dirtied on a flat world with no emitters
+    let dirty = eng.take_dirty_chunks()
+    assert dirty.len() == 1
+    assert dirty[0].pos == cp
+    assert dirty[0].block_mask == 0u64
+    assert dirty[0].sky_mask != 0u64
+    // Below-world section (index 0, empty) and terrain section (index 1, mixed) are dirtied;
+    // above-world section (index 25) stays at client-default full sky 15 and is omitted.
+    assert (dirty[0].sky_mask & 1u64) != 0u64
+    assert (dirty[0].sky_mask & (1u64 << 1)) != 0u64
+    assert (dirty[0].sky_mask & (1u64 << 25)) == 0u64
+    // Second drain is empty (diff-before-send)
+    assert eng.take_dirty_chunks().len() == 0
+}
+
+test "overhang roof casts exact lateral sky light gradient" {
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(BLK_BEDROCK, BLK_DIRT, BLK_GRASS, 1u32)
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_flat(cp, spec)
+
+    // Wide stone roof at Y = -55 covering x in 0..=10, z in 0..=15
+    // Side walls at z = 0 and z = 15? Leave open on +X (x >= 11) and verify along center z = 8
+    // Actually make roof extend to x=0..=10, z=0..=15 and add north/south/west walls so
+    // the ONLY light enters from x=11!
+    for z in 0i32..16i32 {
+        for x in 0i32..=10i32 {
+            let _ = world.set_block(xb_math.BlockPos.new(x, -55, z), BLK_STONE)
+        }
+    }
+    for y in -60i32..=-56i32 {
+        for x in 0i32..=10i32 {
+            let _ = world.set_block(xb_math.BlockPos.new(x, y, 0), BLK_STONE)
+            let _ = world.set_block(xb_math.BlockPos.new(x, y, 15), BLK_STONE)
+        }
+        for z in 0i32..16i32 {
+            let _ = world.set_block(xb_math.BlockPos.new(0, y, z), BLK_STONE)
+        }
+    }
+
+    let eng = LightEngine.overworld(test_opacity())
+    eng.init_chunk(world, cp)
+
+    // Above roof: still 15
+    assert eng.sky_light_at(xb_math.BlockPos.new(5, -54, 8)) == 15u8
+    // Inside roof stone: 0
+    assert eng.sky_light_at(xb_math.BlockPos.new(5, -55, 8)) == 0u8
+    // Open sky just outside overhang at x = 11: 15
+    assert eng.sky_light_at(xb_math.BlockPos.new(11, -56, 8)) == 15u8
+    // Under overhang at y = -56, stepping inward from x = 10 down to x = 1:
+    // exact gradient 14, 13, 12, ..., 5
+    for step in 1i32..=10i32 {
+        let x = 11 - step
+        let expected = (15 - step).to_u8()
+        assert eng.sky_light_at(xb_math.BlockPos.new(x, -56, 8)) == expected
+    }
+    // Lower down at y = -57: x=10 borders open sky (11,-57)=15 -> 14; x=9 -> 13
+    assert eng.sky_light_at(xb_math.BlockPos.new(10, -57, 8)) == 14u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(9, -57, 8)) == 13u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(11, -57, 8)) == 15u8
+}
+
+test "water, leaves, glass, and tinted glass sky attenuation" {
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(BLK_BEDROCK, BLK_DIRT, BLK_GRASS, 1u32)
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_flat(cp, spec)
+
+    // Build 4 isolated vertical shafts at (2,z,2), (6,z,2), (10,z,2), (14,z,2) with stone walls
+    // around y = -60..-50 so no lateral skylight leaks in.
+    let xs: Vec<i32> = [2, 6, 10, 14]
+    for i in 0..xs.len() {
+        let cx = xs[i]
+        for y in -60i32..=-50i32 {
+            let _ = world.set_block(xb_math.BlockPos.new(cx - 1, y, 2), BLK_STONE)
+            let _ = world.set_block(xb_math.BlockPos.new(cx + 1, y, 2), BLK_STONE)
+            let _ = world.set_block(xb_math.BlockPos.new(cx, y, 1), BLK_STONE)
+            let _ = world.set_block(xb_math.BlockPos.new(cx, y, 3), BLK_STONE)
+        }
+    }
+    // Cap each shaft at y = -50:
+    // shaft 0 (x=2): glass (sky_down=true, damp=0) -> passes 15 all the way down!
+    let _ = world.set_block(xb_math.BlockPos.new(2, -50, 2), BLK_GLASS)
+    // shaft 1 (x=6): tinted glass (sky_down=false, damp=15) -> blocks sky to 0!
+    let _ = world.set_block(xb_math.BlockPos.new(6, -50, 2), BLK_TINTED_GLASS)
+    // shaft 2 (x=10): water (sky_down=false, damp=1) -> 14 at y=-50, 13 at -51, 12 at -52...
+    let _ = world.set_block(xb_math.BlockPos.new(10, -50, 2), BLK_WATER)
+    // shaft 3 (x=14): leaves (sky_down=false, damp=1) -> 14 at y=-50, 13 at -51, 12 at -52...
+    let _ = world.set_block(xb_math.BlockPos.new(14, -50, 2), BLK_LEAVES)
+
+    let eng = LightEngine.overworld(test_opacity())
+    eng.init_chunk(world, cp)
+
+    // Glass shaft
+    assert eng.sky_light_at(xb_math.BlockPos.new(2, -49, 2)) == 15u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(2, -50, 2)) == 15u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(2, -55, 2)) == 15u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(2, -60, 2)) == 15u8
+
+    // Tinted glass shaft
+    assert eng.sky_light_at(xb_math.BlockPos.new(6, -49, 2)) == 15u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(6, -50, 2)) == 0u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(6, -51, 2)) == 0u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(6, -60, 2)) == 0u8
+
+    // Water shaft
+    assert eng.sky_light_at(xb_math.BlockPos.new(10, -49, 2)) == 15u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(10, -50, 2)) == 14u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(10, -51, 2)) == 13u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(10, -52, 2)) == 12u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(10, -60, 2)) == 4u8
+
+    // Leaves shaft
+    assert eng.sky_light_at(xb_math.BlockPos.new(14, -49, 2)) == 15u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(14, -50, 2)) == 14u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(14, -51, 2)) == 13u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(14, -60, 2)) == 4u8
+}
+
+test "enclosed cave torch Manhattan diamond decay and clean removal" {
+    let world = xb_world_core.WorldMap.new()
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_void(cp, 0, 4, 1u32)
+
+    // Solid stone block volume x in 0..16, y in 0..16, z in 0..16, hollowed inside 1..=14
+    for y in 0i32..16i32 {
+        for z in 0i32..16i32 {
+            for x in 0i32..16i32 {
+                let is_wall = x == 0 || x == 15 || y == 0 || y == 15 || z == 0 || z == 15
+                if is_wall {
+                    let _ = world.set_block(xb_math.BlockPos.new(x, y, z), BLK_STONE)
+                }
+            }
+        }
+    }
+
+    let eng = LightEngine.new(0, 4, true, test_opacity())
+    eng.init_chunk(world, cp)
+    let _ = eng.take_dirty_chunks()
+
+    // Enclosed cave: sky=0, block=0 everywhere inside
+    for y in 1i32..=14i32 {
+        assert eng.sky_light_at(xb_math.BlockPos.new(7, y, 7)) == 0u8
+        assert eng.block_light_at(xb_math.BlockPos.new(7, y, 7)) == 0u8
+    }
+
+    // Place torch at center (7, 7, 7)
+    let tpos = xb_math.BlockPos.new(7, 7, 7)
+    set_and_update(mut world, mut eng, tpos, BLK_TORCH)
+
+    for y in 1i32..=14i32 {
+        for z in 1i32..=14i32 {
+            for x in 1i32..=14i32 {
+                let p = xb_math.BlockPos.new(x, y, z)
+                let dist = p.manhattan_dist(tpos)
+                let expected: u8 = if dist < 14 { (14 - dist).to_u8() } else { 0u8 }
+                assert eng.block_light_at(p) == expected
+                assert eng.sky_light_at(p) == 0u8
+            }
+        }
+    }
+
+    // Placing stone in a dark corner (or unchanged light) should not disturb the diamond;
+    // breaking the torch returns every cell to exact 0!
+    set_and_update(mut world, mut eng, tpos, BLK_AIR)
+    for y in 1i32..=14i32 {
+        for z in 1i32..=14i32 {
+            for x in 1i32..=14i32 {
+                assert eng.block_light_at(xb_math.BlockPos.new(x, y, z)) == 0u8
+            }
+        }
+    }
+}
+
+test "overlapping torches and adjacent glowstone+torch preserve surviving light field" {
+    let world = xb_world_core.WorldMap.new()
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_void(cp, 0, 2, 1u32)
+
+    let eng = LightEngine.new(0, 2, false, test_opacity())
+    eng.init_chunk(world, cp)
+
+    // Case 1: two torches at (4, 10, 8) and (8, 10, 8)
+    let t1 = xb_math.BlockPos.new(4, 10, 8)
+    let t2 = xb_math.BlockPos.new(8, 10, 8)
+    set_and_update(mut world, mut eng, t1, BLK_TORCH)
+    set_and_update(mut world, mut eng, t2, BLK_TORCH)
+    set_and_update(mut world, mut eng, t1, BLK_AIR)
+
+    for x in 0i32..16i32 {
+        let p = xb_math.BlockPos.new(x, 10, 8)
+        let d = p.manhattan_dist(t2)
+        let expected: u8 = if d < 14 { (14 - d).to_u8() } else { 0u8 }
+        assert eng.block_light_at(p) == expected
+    }
+    set_and_update(mut world, mut eng, t2, BLK_AIR)
+    assert eng.block_light_at(t2) == 0u8
+
+    // Case 2: adjacent glowstone (15) right next to torch (14) — breaking glowstone must NOT erase torch!
+    let gs = xb_math.BlockPos.new(7, 10, 8)
+    let tb = xb_math.BlockPos.new(8, 10, 8)
+    set_and_update(mut world, mut eng, gs, BLK_GLOWSTONE)
+    set_and_update(mut world, mut eng, tb, BLK_TORCH)
+    assert eng.block_light_at(gs) == 15u8
+    assert eng.block_light_at(tb) == 14u8
+
+    set_and_update(mut world, mut eng, gs, BLK_AIR)
+    assert eng.block_light_at(tb) == 14u8
+    assert eng.block_light_at(gs) == 13u8
+    assert eng.block_light_at(xb_math.BlockPos.new(9, 10, 8)) == 13u8
+}
+
+test "opaque emissive blocks (lava and magma) emit outward without accepting external light" {
+    let world = xb_world_core.WorldMap.new()
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_void(cp, 0, 2, 1u32)
+
+    let eng = LightEngine.new(0, 2, false, test_opacity())
+    eng.init_chunk(world, cp)
+
+    let lava = xb_math.BlockPos.new(5, 10, 5)
+    let magma = xb_math.BlockPos.new(10, 10, 5)
+    set_and_update(mut world, mut eng, lava, BLK_LAVA)
+    set_and_update(mut world, mut eng, magma, BLK_MAGMA)
+
+    assert eng.block_light_at(lava) == 15u8
+    assert eng.block_light_at(xb_math.BlockPos.new(6, 10, 5)) == 14u8
+    assert eng.block_light_at(xb_math.BlockPos.new(7, 10, 5)) == 13u8
+    assert eng.block_light_at(magma) == 3u8
+    // Lava (15) reaches distance 5 at (10,10,5), but magma is damp=15 so keeps its own emission 3
+    assert eng.block_light_at(xb_math.BlockPos.new(9, 10, 5)) == 11u8
+    // Because magma blocks transmission through itself, (11,10,5) is actually lit by lava going around:
+    // dist from (5,10,5) to (11,10,5) around magma = 6 + 2 = 8 -> 15 - 8 = 7!
+    assert eng.block_light_at(xb_math.BlockPos.new(11, 10, 5)) == 7u8
+}
+
+test "cross-chunk border propagation for torches and dirty chunk tracking" {
+    let world = xb_world_core.WorldMap.new()
+    let c0 = xb_math.ChunkPos.new(0, 0)
+    let c1 = xb_math.ChunkPos.new(1, 0)
+    let _ = world.get_or_generate_void(c0, 0, 4, 1u32)
+    let _ = world.get_or_generate_void(c1, 0, 4, 1u32)
+
+    let eng = LightEngine.new(0, 4, false, test_opacity())
+    eng.init_chunk(world, c0)
+    eng.init_chunk(world, c1)
+    let _ = eng.take_dirty_chunks()
+
+    // Place torch at x = 15 (eastern edge of chunk 0), y = 20 (light_sec = 2, bit 2)
+    let tpos = xb_math.BlockPos.new(15, 20, 8)
+    set_and_update(mut world, mut eng, tpos, BLK_TORCH)
+
+    for dx in 0i32..=15i32 {
+        let x = 15 + dx
+        let expected: u8 = if dx < 14 { (14 - dx).to_u8() } else { 0u8 }
+        assert eng.block_light_at(xb_math.BlockPos.new(x, 20, 8)) == expected
+    }
+
+    let dirty = eng.take_dirty_chunks()
+    assert dirty.len() == 2
+    let saw_c0 = false
+    let saw_c1 = false
+    for i in 0..dirty.len() {
+        if dirty[i].pos == c0 {
+            saw_c0 = true
+            assert (dirty[i].block_mask & (1u64 << 2)) != 0u64
+        } else if dirty[i].pos == c1 {
+            saw_c1 = true
+            assert (dirty[i].block_mask & (1u64 << 2)) != 0u64
+        }
+    }
+    assert saw_c0 && saw_c1
+
+    // Break torch: both chunks clear cleanly and are dirtied again
+    set_and_update(mut world, mut eng, tpos, BLK_AIR)
+    for dx in 0i32..=15i32 {
+        assert eng.block_light_at(xb_math.BlockPos.new(15 + dx, 20, 8)) == 0u8
+    }
+    let dirty2 = eng.take_dirty_chunks()
+    assert dirty2.len() == 2
+}
+
+test "cross-chunk init_chunk order independence for block and sky light" {
+    let world = xb_world_core.WorldMap.new()
+    let c0 = xb_math.ChunkPos.new(0, 0)
+    let c1 = xb_math.ChunkPos.new(1, 0)
+    let _ = world.get_or_generate_void(c0, 0, 2, 1u32)
+    let _ = world.get_or_generate_void(c1, 0, 2, 1u32)
+
+    // Torch on edge of c0, overhang spanning border
+    let _ = world.set_block(xb_math.BlockPos.new(15, 5, 8), BLK_TORCH)
+    for x in 12i32..=19i32 {
+        for z in 4i32..=12i32 {
+            let _ = world.set_block(xb_math.BlockPos.new(x, 12, z), BLK_STONE)
+        }
+    }
+
+    let eng_a = LightEngine.new(0, 2, true, test_opacity())
+    eng_a.init_chunk(world, c0)
+    eng_a.init_chunk(world, c1)
+
+    let eng_b = LightEngine.new(0, 2, true, test_opacity())
+    eng_b.init_chunk(world, c1)
+    eng_b.init_chunk(world, c0)
+
+    for y in 0i32..32i32 {
+        for z in 0i32..16i32 {
+            for x in 0i32..32i32 {
+                let p = xb_math.BlockPos.new(x, y, z)
+                assert eng_a.sky_light_at(p) == eng_b.sky_light_at(p)
+                assert eng_a.block_light_at(p) == eng_b.block_light_at(p)
+            }
+        }
+    }
+}
+
+test "placing and breaking opaque roof over chunk border casts and clears shadow" {
+    let world = xb_world_core.WorldMap.new()
+    let c0 = xb_math.ChunkPos.new(0, 0)
+    let c1 = xb_math.ChunkPos.new(1, 0)
+    let _ = world.get_or_generate_void(c0, 0, 2, 1u32)
+    let _ = world.get_or_generate_void(c1, 0, 2, 1u32)
+
+    let eng = LightEngine.new(0, 2, true, test_opacity())
+    eng.init_chunk(world, c0)
+    eng.init_chunk(world, c1)
+    let _ = eng.take_dirty_chunks()
+
+    // Place a 5x5 stone roof centered on border (x=15..19, z=6..10) at y=20
+    for x in 14i32..=18i32 {
+        for z in 6i32..=10i32 {
+            set_and_update(mut world, mut eng, xb_math.BlockPos.new(x, 20, z), BLK_STONE)
+        }
+    }
+    // Center directly under roof at (16, 19, 8) is shadowed below 15 (distance 3 to edge -> 12)
+    assert eng.sky_light_at(xb_math.BlockPos.new(16, 19, 8)) == 12u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(15, 19, 8)) == 13u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(16, 21, 8)) == 15u8
+
+    // Both chunks reported dirty
+    let dirty = eng.take_dirty_chunks()
+    assert dirty.len() == 2
+
+    // Break the roof -> sky returns to 15 everywhere!
+    for x in 14i32..=18i32 {
+        for z in 6i32..=10i32 {
+            set_and_update(mut world, mut eng, xb_math.BlockPos.new(x, 20, z), BLK_AIR)
+        }
+    }
+    for x in 14i32..=18i32 {
+        for z in 6i32..=10i32 {
+            assert eng.sky_light_at(xb_math.BlockPos.new(x, 19, z)) == 15u8
+            assert eng.sky_light_at(xb_math.BlockPos.new(x, 0, z)) == 15u8
+        }
+    }
+}
+
+test "nether has no skylight while end has skylight" {
+    let world = xb_world_core.WorldMap.new()
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_void(cp, 0, 16, 1u32)
+
+    let nether = LightEngine.new(0, 16, false, test_opacity())
+    nether.init_chunk(world, cp)
+    assert nether.sky_light_at(xb_math.BlockPos.new(8, 100, 8)) == 0u8
+    assert nether.sky_light_at(xb_math.BlockPos.new(8, 300, 8)) == 0u8
+    set_and_update(mut world, mut nether, xb_math.BlockPos.new(8, 64, 8), BLK_TORCH)
+    assert nether.block_light_at(xb_math.BlockPos.new(8, 64, 8)) == 14u8
+    assert nether.block_light_at(xb_math.BlockPos.new(9, 64, 8)) == 13u8
+    assert nether.sky_light_at(xb_math.BlockPos.new(8, 64, 8)) == 0u8
+
+    let end_eng = LightEngine.new(0, 16, true, test_opacity())
+    end_eng.init_chunk(world, cp)
+    assert end_eng.sky_light_at(xb_math.BlockPos.new(8, 100, 8)) == 15u8
+    assert end_eng.block_light_at(xb_math.BlockPos.new(8, 64, 8)) == 14u8
+}
+
+test "wire codec round-trip with level_chunk_with_light and light_update" {
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(BLK_BEDROCK, BLK_DIRT, BLK_GRASS, 1u32)
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_flat(cp, spec)
+    let _ = world.set_block(xb_math.BlockPos.new(8, -60, 8), BLK_TORCH)
+
+    let eng = LightEngine.overworld(test_opacity())
+    eng.init_chunk(world, cp)
+    let dirty = eng.take_dirty_chunks()
+    assert dirty.len() == 1
+
+    let .Some(light) = eng.get_chunk_light(cp) else {
+        assert false
+        return
+    }
+    let .Some(chunk) = world.get_chunk_view(cp) else {
+        assert false
+        return
+    }
+
+    // Verify packet 50 (light_update) encodes non-empty sky & block masks and valid 2048-byte arrays
+    let pkt50 = std.bytes.Bytes.new()
+    xb_world_core.encode_light_update_packet_body(cp, light, dirty[0].sky_mask, dirty[0].block_mask, mut pkt50)
+    let b50 = pkt50.view_of()
+    let (cx, o1) = decode_vi(b50, 0)
+    let (cz, o2) = decode_vi(b50, o1)
+    assert cx == 0u32
+    assert cz == 0u32
+    let (sky_m, o3) = read_bitset_u64(b50, o2)
+    let (blk_m, o4) = read_bitset_u64(b50, o3)
+    let (esky_m, o5) = read_bitset_u64(b50, o4)
+    let (eblk_m, o6) = read_bitset_u64(b50, o5)
+    assert sky_m != 0u64
+    assert (blk_m & (1u64 << 1)) != 0u64
+    assert esky_m == 1u64
+    let _ = eblk_m
+    let (sky_cnt, o7) = decode_vi(b50, o6)
+    let at = o7
+    for _ in 0..sky_cnt {
+        let (alen, na) = decode_vi(b50, at)
+        assert alen == xb_world_core.LIGHT_LAYER_BYTES.to_u32()
+        at = na + alen.to_u64()
+    }
+    // Torch at y=-60 reaches upward to y=-47, lighting light_sec 1 (-64..-49) AND light_sec 2 (-48..-33)
+    let (blk_cnt, o8) = decode_vi(b50, at)
+    assert blk_cnt == 2u32
+    at = o8
+    let (blen, bdata) = decode_vi(b50, at)
+    assert blen == xb_world_core.LIGHT_LAYER_BYTES.to_u32()
+    // Verify torch nibble at (8, 4, 8) in section 0 (-60 - (-64) = 4) is 14
+    let torch_nib = xb_world_core.light_nibble_get(b50[bdata..(bdata + 2048)], 8, 4, 8)
+    assert torch_nib == 14u8
+    let sec1_end = bdata + 2048
+    let (blen2, bdata2) = decode_vi(b50, sec1_end)
+    assert blen2 == xb_world_core.LIGHT_LAYER_BYTES.to_u32()
+    // Verify upward tail at (8, 0, 8) in section 1 (y=-48, dist=12 from -60) is 2
+    assert xb_world_core.light_nibble_get(b50[bdata2..(bdata2 + 2048)], 8, 0, 8) == 2u8
+    assert bdata2 + 2048 == b50.len()
+
+    // Verify packet 47 (level_chunk_with_light) encodes cleanly
+    let pkt47 = std.bytes.Bytes.new()
+    xb_world_core.encode_level_chunk_with_light_body_with_light(chunk, light, mut pkt47)
+    assert pkt47.len() > 2048
+}
+
+test "insert_stored_light and unload_chunk manage lifecycle cleanly" {
+    let eng = LightEngine.overworld(test_opacity())
+    let cp = xb_math.ChunkPos.new(3, -4)
+    let stored = xb_world_core.ChunkLightData.full_bright_sky(xb_world_core.OVERWORLD_LIGHT_SECTIONS)
+    eng.insert_stored_light(cp, move stored)
+    assert eng.loaded_chunk_count() == 1
+    assert eng.sky_light_at(xb_math.BlockPos.new(50, 10, -60)) == 15u8
+    assert eng.take_dirty_chunks().len() == 0
+    eng.unload_chunk(cp)
+    assert eng.loaded_chunk_count() == 0
+    assert eng.sky_light_at(xb_math.BlockPos.new(50, 10, -60)) == 0u8
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_reads_and_idle(mut eng: LightEngine, world: xb_world_core.WorldMap, pos: xb_math.BlockPos) -> u64 {
+    let s = eng.sky_light_at(pos).to_u64()
+    let b = eng.block_light_at(pos).to_u64()
+    let n = eng.run_updates(world)
+    s + b + n
+}
+
+test "zero-alloc budget on sky_light_at, block_light_at, and idle run_updates" {
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(BLK_BEDROCK, BLK_DIRT, BLK_GRASS, 1u32)
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_flat(cp, spec)
+    let eng = LightEngine.overworld(test_opacity())
+    eng.init_chunk(world, cp)
+    let _ = eng.take_dirty_chunks()
+
+    let r = guarded_reads_and_idle(mut eng, world, xb_math.BlockPos.new(4, -60, 7))
+    assert r == 15
+}
+
+priv fn vm_fuzz_opacity() -> LightOpacityTable {
+    let tbl = test_opacity()
+    // Compact emitters exercising identical BFS/reseed/border logic within the VM byte cap.
+    tbl.set_state_props(20u32, 6u8, 0u8, true)   // transparent emitter (like torch/glowstone)
+    tbl.set_state_props(21u32, 5u8, 15u8, false) // opaque emitter (like lava/magma)
+    tbl
+}
+
+priv fn pick_vm_fuzz_block(mut t: std.Tape) -> u32 {
+    let k = t.pick(7u64)
+    if k == 0u64 { BLK_AIR }
+    else if k == 1u64 { BLK_STONE }
+    else if k == 2u64 { BLK_GLASS }
+    else if k == 3u64 { BLK_WATER }
+    else if k == 4u64 { BLK_TINTED_GLASS }
+    else if k == 5u64 { 20u32 }
+    else { 21u32 }
+}
+
+test "fuzz incremental light matches full recomputation across chunk border" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    // Two adjacent 1-section chunks: x in 0..32, y in 0..16, z in 0..16.
+    // Exercise a compact volume spanning chunk border x=15|16, including y=0 (min_y) and y=15 (max_y - 1).
+    let world = xb_world_core.WorldMap.new()
+    let c0 = xb_math.ChunkPos.new(0, 0)
+    let c1 = xb_math.ChunkPos.new(1, 0)
+    let _ = world.get_or_generate_void(c0, 0, 1, 1u32)
+    let _ = world.get_or_generate_void(c1, 0, 1, 1u32)
+
+    let inc = LightEngine.new(0, 1, true, vm_fuzz_opacity())
+    inc.init_chunk(world, c0)
+    inc.init_chunk(world, c1)
+
+    let edits = random.uint_span(1u64, 8u64)
+    for _ in 0..edits {
+        let x = random.int_span(13i64, 18i64).to_i32()
+        let y = random.int_span(0i64, 15i64).to_i32()
+        let z = random.int_span(5i64, 10i64).to_i32()
+        let st = pick_vm_fuzz_block(mut random)
+        let pos = xb_math.BlockPos.new(x, y, z)
+        let old = world.set_block(pos, st)
+        inc.on_block_changed(world, pos, old, st)
+        if random.pick(3u64) != 0u64 {
+            let _ = inc.run_updates(world)
+        }
+    }
+    let _ = inc.run_updates(world)
+
+    // Build ground-truth from scratch on the exact same final world state.
+    let fresh = LightEngine.new(0, 1, true, vm_fuzz_opacity())
+    fresh.init_chunk(world, c0)
+    fresh.init_chunk(world, c1)
+
+    for y in 0i32..16i32 {
+        for z in 5i32..11i32 {
+            for x in 13i32..19i32 {
+                let p = xb_math.BlockPos.new(x, y, z)
+                assert inc.sky_light_at(p) == fresh.sky_light_at(p)
+                assert inc.block_light_at(p) == fresh.block_light_at(p)
+            }
+        }
+    }
+    // Spot-check below-world light section (light_sec = 0) along border columns.
+    for x in 14i32..18i32 {
+        for z in 6i32..10i32 {
+            assert inc.sky_light_at(xb_math.BlockPos.new(x, -1, z)) == fresh.sky_light_at(xb_math.BlockPos.new(x, -1, z))
+            assert inc.block_light_at(xb_math.BlockPos.new(x, -1, z)) == fresh.block_light_at(xb_math.BlockPos.new(x, -1, z))
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn splitmix_next(mut state: u64) -> u64 {
+    state = state + 0x9E3779B97F4A7C15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+test "stress 60 deterministic seeds verify full 2-chunk volume and below-world" {
+    let rng: u64 = 0xB31C_4E4E_2604_0001
+    for _ in 0..60 {
+        let world = xb_world_core.WorldMap.new()
+        let c0 = xb_math.ChunkPos.new(0, 0)
+        let c1 = xb_math.ChunkPos.new(1, 0)
+        let _ = world.get_or_generate_void(c0, 0, 1, 1u32)
+        let _ = world.get_or_generate_void(c1, 0, 1, 1u32)
+
+        let inc = LightEngine.new(0, 1, true, test_opacity())
+        inc.init_chunk(world, c0)
+        inc.init_chunk(world, c1)
+
+        let edits = (splitmix_next(mut rng) % 30) + 1
+        for _ in 0..edits {
+            let rx = splitmix_next(mut rng)
+            let ry = splitmix_next(mut rng)
+            let rz = splitmix_next(mut rng)
+            let rb = splitmix_next(mut rng)
+            let x = (12 + (rx % 8)).to_i32()
+            let y = (ry % 16).to_i32()
+            let z = (4 + (rz % 8)).to_i32()
+            let bk = rb % 9
+            let st: u32 = if bk == 0 { BLK_AIR }
+                else if bk == 1 { BLK_STONE }
+                else if bk == 2 { BLK_GLASS }
+                else if bk == 3 { BLK_WATER }
+                else if bk == 4 { BLK_TINTED_GLASS }
+                else if bk == 5 { BLK_TORCH }
+                else if bk == 6 { BLK_GLOWSTONE }
+                else if bk == 7 { BLK_MAGMA }
+                else { BLK_LAVA }
+            let pos = xb_math.BlockPos.new(x, y, z)
+            let old = world.set_block(pos, st)
+            inc.on_block_changed(world, pos, old, st)
+            if (splitmix_next(mut rng) % 4) != 0 {
+                let _ = inc.run_updates(world)
+            }
+        }
+        let _ = inc.run_updates(world)
+
+        let fresh = LightEngine.new(0, 1, true, test_opacity())
+        fresh.init_chunk(world, c0)
+        fresh.init_chunk(world, c1)
+
+        for y in -16i32..16i32 {
+            for z in 0i32..16i32 {
+                for x in 0i32..32i32 {
+                    let p = xb_math.BlockPos.new(x, y, z)
+                    assert inc.sky_light_at(p) == fresh.sky_light_at(p)
+                    assert inc.block_light_at(p) == fresh.block_light_at(p)
+                }
+            }
+        }
+    }
+}
+
+test "diff-before-send suppresses optically identical swaps and unchanged sections" {
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(BLK_BEDROCK, BLK_DIRT, BLK_GRASS, 1u32)
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_flat(cp, spec)
+    let eng = LightEngine.overworld(test_opacity())
+    eng.init_chunk(world, cp)
+    let _ = eng.take_dirty_chunks()
+
+    // Swapping grass to stone (same emission/damp/shape) produces zero dirty chunks.
+    set_and_update(mut world, mut eng, xb_math.BlockPos.new(8, -61, 8), BLK_STONE)
+    assert eng.take_dirty_chunks().len() == 0
+
+    // Replacing air with glass in open sky produces zero dirty chunks.
+    set_and_update(mut world, mut eng, xb_math.BlockPos.new(8, -60, 8), BLK_GLASS)
+    assert eng.take_dirty_chunks().len() == 0
+
+    // Torch at (8, -60, 8) only dirties block light sections 1 and 2, never sky light.
+    set_and_update(mut world, mut eng, xb_math.BlockPos.new(8, -60, 8), BLK_TORCH)
+    let dirty = eng.take_dirty_chunks()
+    assert dirty.len() == 1
+    assert dirty[0].pos == cp
+    assert dirty[0].sky_mask == 0u64
+    assert dirty[0].block_mask == ((1u64 << 1) | (1u64 << 2))
+}
+
+test "directional shape occlusion matches snow layer skylight rules" {
+    let tbl = test_opacity()
+    let snow_1: u32 = 30u32
+    let snow_8: u32 = 31u32
+    set_state_full(mut tbl, snow_1, 0u8, 0u8, true, false, false, true, false)
+    set_state_full(mut tbl, snow_8, 0u8, 0u8, false, true, false, true, true)
+
+    let world = xb_world_core.WorldMap.new()
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_void(cp, 0, 2, 1u32)
+    // Enclose a grounded 1x1 vertical shaft around (8, 8) at y=0..=10 so sky light
+    // cannot sneak upward through the void beneath the walls.
+    let _ = world.set_block(xb_math.BlockPos.new(8, 0, 8), BLK_STONE)
+    for y in 0i32..=10i32 {
+        let _ = world.set_block(xb_math.BlockPos.new(7, y, 8), BLK_STONE)
+        let _ = world.set_block(xb_math.BlockPos.new(9, y, 8), BLK_STONE)
+        let _ = world.set_block(xb_math.BlockPos.new(8, y, 7), BLK_STONE)
+        let _ = world.set_block(xb_math.BlockPos.new(8, y, 9), BLK_STONE)
+    }
+
+    let eng = LightEngine.new(0, 2, true, move tbl)
+    eng.init_chunk(world, cp)
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 10, 8)) == 15u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 9, 8)) == 15u8
+
+    // 1-layer snow blocks downward direct sky beam underneath while keeping 15 inside itself.
+    set_and_update(mut world, mut eng, xb_math.BlockPos.new(8, 10, 8), snow_1)
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 10, 8)) == 15u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 9, 8)) == 0u8
+
+    // 8-layer snow occludes as a full cube.
+    set_and_update(mut world, mut eng, xb_math.BlockPos.new(8, 10, 8), snow_8)
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 10, 8)) == 0u8
+    assert eng.sky_light_at(xb_math.BlockPos.new(8, 9, 8)) == 0u8
+}
+
+test "insert_stored_light lazily syncs sources on first live edit" {
+    let world = xb_world_core.WorldMap.new()
+    let spec = xb_world_core.FlatSpec.classic_overworld(BLK_BEDROCK, BLK_DIRT, BLK_GRASS, 1u32)
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_flat(cp, spec)
+
+    let pre = LightEngine.overworld(test_opacity())
+    pre.init_chunk(world, cp)
+    let .Some(ld_view) = pre.get_chunk_light(cp) else {
+        assert false
+        return
+    }
+    let sky_copy: Vec<Option<Vec<u8>>> = Vec.with_capacity(ld_view.sky.len())
+    for i in 0..ld_view.sky.len() {
+        sky_copy.push(match ld_view.sky[i] {
+            .Some(arr) => .Some(clone_bytes(arr.view_of())),
+            .None => .None,
+        })
+    }
+    let blk_copy: Vec<Option<Vec<u8>>> = Vec.with_capacity(ld_view.block.len())
+    for i in 0..ld_view.block.len() {
+        blk_copy.push(match ld_view.block[i] {
+            .Some(arr) => .Some(clone_bytes(arr.view_of())),
+            .None => .None,
+        })
+    }
+
+    let eng = LightEngine.overworld(test_opacity())
+    eng.insert_stored_light(cp, xb_world_core.ChunkLightData { sky: sky_copy, block: blk_copy })
+    assert eng.take_dirty_chunks().len() == 0
+
+    // Placing a torch and stone roof on the stored-light chunk triggers lazy source sync + exact BFS.
+    set_and_update(mut world, mut eng, xb_math.BlockPos.new(8, -60, 8), BLK_TORCH)
+    assert eng.block_light_at(xb_math.BlockPos.new(8, -60, 8)) == 14u8
+    assert eng.block_light_at(xb_math.BlockPos.new(10, -60, 8)) == 12u8
+    set_and_update(mut world, mut eng, xb_math.BlockPos.new(4, -58, 4), BLK_STONE)
+    assert eng.sky_light_at(xb_math.BlockPos.new(4, -59, 4)) == 14u8
+}
+
+test "deferred sync mode shares identical propagation with live mode" {
+    let world = xb_world_core.WorldMap.new()
+    let cp = xb_math.ChunkPos.new(0, 0)
+    let _ = world.get_or_generate_void(cp, 0, 2, 1u32)
+    let _ = world.set_block(xb_math.BlockPos.new(8, 10, 8), BLK_STONE)
+
+    let live = LightEngine.new(0, 2, true, test_opacity())
+    live.init_chunk(world, cp)
+
+    let raw = LightEngine.new_deferred_sync(0, 2, true, test_opacity())
+    raw.register_empty_chunk(cp)
+    raw.init_chunk_with_data(world, cp, false, .None)
+    let affected = raw.take_affected_sections()
+    assert !affected.is_empty()
+
+    set_and_update(mut world, mut live, xb_math.BlockPos.new(8, 8, 8), BLK_TORCH)
+    raw.on_block_changed(world, xb_math.BlockPos.new(8, 8, 8), BLK_AIR, BLK_TORCH)
+    let _ = raw.run_updates(world)
+    let affected2 = raw.take_affected_sections()
+    assert !affected2.is_empty()
+
+    for y in 0i32..32i32 {
+        let p = xb_math.BlockPos.new(8, y, 8)
+        assert live.sky_light_at(p) == raw.sky_light_at(p)
+        assert live.block_light_at(p) == raw.block_light_at(p)
+    }
+
+    let bbuf: Vec<u8> = Vec.with_capacity(4096u64)
+    let sbuf: Vec<u8> = Vec.with_capacity(4096u64)
+    raw.fill_section_cells(0, 0, 0, mut bbuf, mut sbuf)
+    assert bbuf[(8 << 8) | (8 << 4) | 8] == 14u8
+
+    let lbuf: Vec<u8> = Vec.with_capacity(2048u64)
+    let (kind, _) = raw.copy_section_layer(false, 0, 0, 0, mut lbuf)
+    assert kind == 4u8
+    assert lbuf.len() == 2048u64
+
+    raw.begin_unload_chunk(cp)
+    let _ = raw.run_updates(world)
+    let _ = raw.take_affected_sections()
+    raw.finish_unload_chunk(cp)
+    assert !raw.is_chunk_loaded(cp)
+}

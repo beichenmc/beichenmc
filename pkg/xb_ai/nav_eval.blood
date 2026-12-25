@@ -1,0 +1,615 @@
+/// Navigation modes, specialized node evaluators (climb/door/swim/amphibious/fly),
+/// and zero-alloc steady-state `NavController` with stuck detection and path replanning.
+namespace xb_ai
+
+/// Movement domain governing how a mob evaluates nodes and follows waypoints.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum NavMode {
+    Walk
+    Swim
+    Amphibious
+    Fly
+    WallClimb
+}
+
+/// Door-interaction intent emitted by `NavController.eval_door_action`.
+@derive(Copy, Eq, Show)
+pub enum DoorAction {
+    None
+    Open(xb_math.BlockPos)
+    Close(xb_math.BlockPos)
+    Break(xb_math.BlockPos)
+}
+
+/// Capability flags for `DoorNodeEvaluator`.
+@derive(Copy, Eq, Show)
+pub struct DoorCaps {
+    pub can_pass_doors: bool,
+    pub can_open_doors: bool,
+    pub can_break_doors: bool,
+    pub close_door_after: bool,
+}
+
+pub fn DoorCaps.none() -> DoorCaps {
+    DoorCaps {
+        can_pass_doors: false,
+        can_open_doors: false,
+        can_break_doors: false,
+        close_door_after: false,
+    }
+}
+
+pub fn DoorCaps.villager() -> DoorCaps {
+    DoorCaps {
+        can_pass_doors: true,
+        can_open_doors: true,
+        can_break_doors: false,
+        close_door_after: true,
+    }
+}
+
+pub fn DoorCaps.door_breaker() -> DoorCaps {
+    DoorCaps {
+        can_pass_doors: true,
+        can_open_doors: false,
+        can_break_doors: true,
+        close_door_after: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Specialized Node Evaluators
+// ---------------------------------------------------------------------------
+
+/// Evaluates ladders, vines, scaffolding, and spider wall-climbing adjacency.
+pub struct ClimbNodeEvaluator {
+    pub can_wall_climb: bool,
+    pub climb_malus: f32,
+}
+
+pub fn ClimbNodeEvaluator.ladder_only() -> ClimbNodeEvaluator {
+    ClimbNodeEvaluator { can_wall_climb: false, climb_malus: 0.5f32 }
+}
+
+pub fn ClimbNodeEvaluator.spider() -> ClimbNodeEvaluator {
+    ClimbNodeEvaluator { can_wall_climb: true, climb_malus: 0.25f32 }
+}
+
+pub fn ClimbNodeEvaluator.is_climbable_block(
+    _ev: ClimbNodeEvaluator,
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    pos: xb_math.BlockPos,
+) -> bool {
+    if !world.contains_chunk(pos.chunk_pos()) {
+        return false
+    }
+    table.is_climbable(world.get_block(pos))
+}
+
+pub fn ClimbNodeEvaluator.is_scaffolding_block(
+    _ev: ClimbNodeEvaluator,
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    pos: xb_math.BlockPos,
+) -> bool {
+    if !world.contains_chunk(pos.chunk_pos()) {
+        return false
+    }
+    table.is_scaffolding(world.get_block(pos))
+}
+
+/// Returns true when `pos` has at least one solid horizontal neighbor suitable for wall climbing.
+pub fn ClimbNodeEvaluator.has_adjacent_wall(
+    _ev: ClimbNodeEvaluator,
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    pos: xb_math.BlockPos,
+) -> bool {
+    let n = pos.offset(0, 0, -1)
+    if world.contains_chunk(n.chunk_pos()) && table.is_solid_for_wall_climb(world.get_block(n)) {
+        return true
+    }
+    let s = pos.offset(0, 0, 1)
+    if world.contains_chunk(s.chunk_pos()) && table.is_solid_for_wall_climb(world.get_block(s)) {
+        return true
+    }
+    let w = pos.offset(-1, 0, 0)
+    if world.contains_chunk(w.chunk_pos()) && table.is_solid_for_wall_climb(world.get_block(w)) {
+        return true
+    }
+    let e = pos.offset(1, 0, 0)
+    if world.contains_chunk(e.chunk_pos()) && table.is_solid_for_wall_climb(world.get_block(e)) {
+        return true
+    }
+    false
+}
+
+/// Returns movement malus (`>= 0`) for climbing into `pos`, or `-1.0` if non-climbable.
+pub fn ClimbNodeEvaluator.eval_step_malus(
+    ev: ClimbNodeEvaluator,
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    pos: xb_math.BlockPos,
+) -> f32 {
+    if !world.contains_chunk(pos.chunk_pos()) {
+        return -1.0f32
+    }
+    let st = world.get_block(pos)
+    if table.is_climbable(st) {
+        return ev.climb_malus
+    }
+    if ev.can_wall_climb && table.get(st) == .Open && ev.has_adjacent_wall(world, table, pos) {
+        return ev.climb_malus
+    }
+    -1.0f32
+}
+
+/// Evaluates wooden doors, iron doors, trapdoors, and fence gates under `DoorCaps`.
+pub struct DoorNodeEvaluator {
+    pub caps: DoorCaps,
+}
+
+pub fn DoorNodeEvaluator.new(caps: DoorCaps) -> DoorNodeEvaluator {
+    DoorNodeEvaluator { caps }
+}
+
+/// Returns movement malus for passing through `pos` (`-1.0` = blocked).
+pub fn DoorNodeEvaluator.eval_malus(
+    ev: DoorNodeEvaluator,
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    pos: xb_math.BlockPos,
+) -> f32 {
+    if !world.contains_chunk(pos.chunk_pos()) {
+        return -1.0f32
+    }
+    let st = world.get_block(pos)
+    if table.is_iron_door(st) {
+        return if table.is_door_open(st) { 0.0f32 } else { -1.0f32 }
+    }
+    if table.is_wooden_door(st) {
+        if table.is_door_open(st) {
+            return 0.0f32
+        }
+        if ev.caps.can_open_doors && ev.caps.can_pass_doors {
+            return 0.0f32
+        }
+        if ev.caps.can_break_doors {
+            return 8.0f32
+        }
+        return -1.0f32
+    }
+    if table.is_fence_gate(st) {
+        if table.is_door_open(st) {
+            return 0.0f32
+        }
+        if ev.caps.can_open_doors && ev.caps.can_pass_doors {
+            return 0.0f32
+        }
+        return -1.0f32
+    }
+    if table.is_trapdoor(st) {
+        return if table.is_door_open(st) { 0.0f32 } else { 0.0f32 }
+    }
+    let raw = table.get(st)
+    if raw == .DoorOpen {
+        0.0f32
+    } else if raw == .DoorClosed {
+        if ev.caps.can_open_doors && ev.caps.can_pass_doors {
+            0.0f32
+        } else if ev.caps.can_break_doors {
+            8.0f32
+        } else {
+            -1.0f32
+        }
+    } else {
+        0.0f32
+    }
+}
+
+/// Evaluates the immediate door action (open / break / none) for a closed door at `pos`.
+pub fn DoorNodeEvaluator.action_for_pos(
+    ev: DoorNodeEvaluator,
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    pos: xb_math.BlockPos,
+) -> DoorAction {
+    if !world.contains_chunk(pos.chunk_pos()) {
+        return .None
+    }
+    let st = world.get_block(pos)
+    if table.is_iron_door(st) || table.is_door_open(st) {
+        return .None
+    }
+    if table.is_wooden_door(st) || table.get(st) == .DoorClosed {
+        if ev.caps.can_open_doors && ev.caps.can_pass_doors {
+            return .Open(pos)
+        }
+        if ev.caps.can_break_doors {
+            return .Break(pos)
+        }
+    } else if table.is_fence_gate(st) && ev.caps.can_open_doors && ev.caps.can_pass_doors {
+        return .Open(pos)
+    }
+    .None
+}
+
+/// Evaluates water-only vs amphibious movement transitions and water depth clearance.
+pub struct SwimNodeEvaluator {
+    pub amphibious: bool,
+    pub allow_breaching: bool,
+    pub prefers_shallow: bool,
+    pub min_water_depth: i32,
+}
+
+pub fn SwimNodeEvaluator.water_only(allow_breaching: bool) -> SwimNodeEvaluator {
+    SwimNodeEvaluator {
+        amphibious: false,
+        allow_breaching,
+        prefers_shallow: false,
+        min_water_depth: 1,
+    }
+}
+
+pub fn SwimNodeEvaluator.amphibious(prefers_shallow: bool) -> SwimNodeEvaluator {
+    SwimNodeEvaluator {
+        amphibious: true,
+        allow_breaching: true,
+        prefers_shallow,
+        min_water_depth: 1,
+    }
+}
+
+priv fn is_water_or_waterlogged(
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    pos: xb_math.BlockPos,
+) -> bool {
+    if !world.contains_chunk(pos.chunk_pos()) {
+        return false
+    }
+    let st = world.get_block(pos)
+    table.get(st) == .Water || table.is_waterlogged(st)
+}
+
+/// Counts contiguous water blocks downward starting at `pos` up to `max_depth`.
+pub fn SwimNodeEvaluator.water_depth(
+    _ev: SwimNodeEvaluator,
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    pos: xb_math.BlockPos,
+    max_depth: i32,
+) -> i32 {
+    let depth: i32 = 0
+    loop (dy: i32 = 0) {
+        if dy >= max_depth { break }
+        if !is_water_or_waterlogged(world, table, pos.offset(0, -dy, 0)) {
+            break
+        }
+        depth += 1
+        continue(dy + 1)
+    }
+    depth
+}
+
+/// True when `pos` is air directly above water (dolphins/turtles breaching surface).
+pub fn SwimNodeEvaluator.is_breach_node(
+    _ev: SwimNodeEvaluator,
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    pos: xb_math.BlockPos,
+) -> bool {
+    if !world.contains_chunk(pos.chunk_pos()) {
+        return false
+    }
+    let cur = table.get(world.get_block(pos))
+    cur == .Open && is_water_or_waterlogged(world, table, pos.offset(0, -1, 0))
+}
+
+/// Evaluates step malus for water-only or amphibious mobs (`-1.0` = impassable).
+pub fn SwimNodeEvaluator.eval_malus(
+    ev: SwimNodeEvaluator,
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    pos: xb_math.BlockPos,
+    mob_height: i32,
+) -> f32 {
+    if !world.contains_chunk(pos.chunk_pos()) {
+        return -1.0f32
+    }
+    let h = if mob_height < 1 { 1 } else { mob_height }
+    let all_water = true
+    loop (dy: i32 = 0) {
+        if dy >= h { break }
+        if !is_water_or_waterlogged(world, table, pos.offset(0, dy, 0)) {
+            all_water = false
+            break
+        }
+        continue(dy + 1)
+    }
+    if all_water {
+        if ev.water_depth(world, table, pos, ev.min_water_depth) < ev.min_water_depth {
+            return -1.0f32
+        }
+        return 0.0f32
+    }
+    if ev.allow_breaching && ev.is_breach_node(world, table, pos) {
+        return 8.0f32
+    }
+    if ev.amphibious {
+        let nt = classify_block_pos(world, table, pos, h)
+        if nt == .Walkable || nt == .DoorOpen || nt == .Trapdoor {
+            // Mirror BeichenMC AmphibiousNodeEvaluator: water=0, water_border=4, walkable=6.
+            let near_water = is_water_or_waterlogged(world, table, pos.offset(1, 0, 0))
+                || is_water_or_waterlogged(world, table, pos.offset(-1, 0, 0))
+                || is_water_or_waterlogged(world, table, pos.offset(0, 0, 1))
+                || is_water_or_waterlogged(world, table, pos.offset(0, 0, -1))
+            return if near_water { 4.0f32 } else { 6.0f32 }
+        }
+    }
+    -1.0f32
+}
+
+// ---------------------------------------------------------------------------
+// NavController (zero-alloc waypoint follow + throttled path replanning)
+// ---------------------------------------------------------------------------
+
+/// Stateful per-mob navigation controller wrapping `Path` with stuck detection,
+/// throttled replanning, door-interaction intent, and mode-aware capabilities.
+pub struct NavController {
+    pub path: Path,
+    pub target_pos: Option<xb_math.BlockPos>,
+    pub recompute_tick: u64,
+    pub recompute_interval: u64,
+    pub last_progress_tick: u64,
+    pub last_progress_pos: xb_math.Vec3,
+    pub stuck_ticks: u32,
+    pub stuck_threshold_ticks: u32,
+    pub is_stuck: bool,
+    pub speed_modifier: f64,
+    pub reach_dist: f64,
+    pub can_open_doors: bool,
+    pub can_pass_doors: bool,
+    pub can_break_doors: bool,
+    pub close_door_after: bool,
+    pub can_float: bool,
+    pub allow_breaching: bool,
+    pub fire_immune: bool,
+    pub max_fall: i32,
+    pub mode: NavMode,
+    pub min_progress_dist_sq: f64,
+    pub active_door_pos: Option<xb_math.BlockPos>,
+    pub door_forget_ticks: u32,
+    pub door_open_dir_x: f32,
+    pub door_open_dir_z: f32,
+}
+
+pub fn NavController.new(mode: NavMode) -> NavController {
+    let nodes: Vec<xb_math.BlockPos> = Vec.with_capacity(32)
+    NavController {
+        path: Path { nodes, next_index: 0, reached_target: false },
+        target_pos: .None,
+        recompute_tick: 0u64,
+        recompute_interval: 20u64,
+        last_progress_tick: 0u64,
+        last_progress_pos: xb_math.Vec3.new(0.0, 0.0, 0.0),
+        stuck_ticks: 0u32,
+        stuck_threshold_ticks: 100u32,
+        is_stuck: false,
+        speed_modifier: 1.0,
+        reach_dist: 0.5,
+        can_open_doors: false,
+        can_pass_doors: false,
+        can_break_doors: false,
+        close_door_after: false,
+        can_float: true,
+        allow_breaching: mode == .Swim || mode == .Amphibious,
+        fire_immune: false,
+        max_fall: DEFAULT_MAX_FALL,
+        mode,
+        min_progress_dist_sq: 0.0625,
+        active_door_pos: .None,
+        door_forget_ticks: 0u32,
+        door_open_dir_x: 0.0f32,
+        door_open_dir_z: 0.0f32,
+    }
+}
+
+pub fn NavController.door_caps(nc: NavController) -> DoorCaps {
+    DoorCaps {
+        can_pass_doors: nc.can_pass_doors,
+        can_open_doors: nc.can_open_doors,
+        can_break_doors: nc.can_break_doors,
+        close_door_after: nc.close_door_after,
+    }
+}
+
+pub fn NavController.to_path_caps(nc: NavController) -> MobPathCaps {
+    let can_swim = nc.mode == .Swim || nc.mode == .Amphibious || nc.can_float
+    MobPathCaps {
+        can_swim,
+        fire_immune: nc.fire_immune,
+    }
+}
+
+pub fn NavController.stop(mut nc: NavController) {
+    nc.path.nodes.clear()
+    nc.path.next_index = 0
+    nc.path.reached_target = false
+    nc.target_pos = .None
+    nc.stuck_ticks = 0u32
+    nc.is_stuck = false
+}
+
+pub fn NavController.is_done(nc: NavController) -> bool {
+    nc.path.is_done()
+}
+
+pub fn NavController.current_waypoint(nc: NavController) -> Option<xb_math.BlockPos> {
+    nc.path.current_node()
+}
+
+/// Returns true when the controller should recompute its path to `goal` at `tick`.
+pub fn NavController.should_replan(nc: NavController, tick: u64, goal: xb_math.BlockPos) -> bool {
+    if nc.is_stuck {
+        return true
+    }
+    if nc.target_pos != .Some(goal) {
+        return true
+    }
+    if nc.path.is_done() {
+        return true
+    }
+    if tick >= nc.recompute_tick && (tick - nc.recompute_tick) >= nc.recompute_interval {
+        return true
+    }
+    false
+}
+
+/// Replans the controller's path into its existing `Path.nodes` buffer using `pf` scratch memory.
+/// Returns true if a non-empty path was produced.
+pub fn NavController.step_replan(
+    mut nc: NavController,
+    mut pf: Pathfinder,
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    start: xb_math.BlockPos,
+    goal: xb_math.BlockPos,
+    tick: u64,
+) -> bool {
+    if !nc.should_replan(tick, goal) {
+        return !nc.path.is_done()
+    }
+    let caps = nc.to_path_caps()
+    find_path_into(mut pf, world, table, start, goal, caps, nc.max_fall, mut nc.path)
+    nc.target_pos = .Some(goal)
+    nc.recompute_tick = tick
+    nc.stuck_ticks = 0u32
+    nc.is_stuck = false
+    nc.last_progress_tick = tick
+    nc.last_progress_pos = xb_math.Vec3.new(start.x.to_f64() + 0.5, start.y.to_f64(), start.z.to_f64() + 0.5)
+    nc.path.len() > 0
+}
+
+/// Advances the active waypoint when within reach and updates stuck-detection counters.
+/// Strictly zero heap allocations. Returns true if the waypoint advanced.
+pub fn NavController.advance_waypoint(
+    mut nc: NavController,
+    mx: f64,
+    my: f64,
+    mz: f64,
+    bb_width: f64,
+    tick: u64,
+) -> bool {
+    if nc.path.is_done() {
+        return false
+    }
+    let pdx = mx - nc.last_progress_pos.x
+    let pdy = my - nc.last_progress_pos.y
+    let pdz = mz - nc.last_progress_pos.z
+    if pdx * pdx + pdy * pdy + pdz * pdz >= nc.min_progress_dist_sq {
+        nc.last_progress_pos = xb_math.Vec3.new(mx, my, mz)
+        nc.last_progress_tick = tick
+        nc.stuck_ticks = 0u32
+        nc.is_stuck = false
+    } else {
+        nc.stuck_ticks += 1u32
+        if nc.stuck_ticks >= nc.stuck_threshold_ticks {
+            nc.is_stuck = true
+        }
+    }
+
+    let eff_reach = if bb_width > 0.75 {
+        bb_width * 0.5
+    } else {
+        0.75 - bb_width * 0.5
+    }
+    let wp_reach = if nc.reach_dist > eff_reach { nc.reach_dist } else { eff_reach }
+    let max_vy = if nc.mode == .Swim { 0.5 } else { 1.0 }
+
+    let .Some(wp) = nc.path.current_node() else { return false }
+    let x_dist = (mx - (wp.x.to_f64() + 0.5)).abs()
+    let y_dist = (my - wp.y.to_f64()).abs()
+    let z_dist = (mz - (wp.z.to_f64() + 0.5)).abs()
+    if x_dist < wp_reach && z_dist < wp_reach && y_dist < max_vy {
+        nc.path.advance()
+        nc.last_progress_pos = xb_math.Vec3.new(mx, my, mz)
+        nc.last_progress_tick = tick
+        nc.stuck_ticks = 0u32
+        nc.is_stuck = false
+        return true
+    }
+    false
+}
+
+/// Evaluates whether the mob should open, close, or break a wooden door along its path.
+pub fn NavController.eval_door_action(
+    mut nc: NavController,
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    mx: f64,
+    my: f64,
+    mz: f64,
+    horizontal_collision: bool,
+) -> DoorAction {
+    // Handle closing a previously opened door after timeout or passing through.
+    if nc.active_door_pos is .Some(dpos) {
+        if nc.door_forget_ticks > 0u32 {
+            nc.door_forget_ticks -= 1u32
+        }
+        let ndx = (dpos.x.to_f64() + 0.5 - mx).to_f32()
+        let ndz = (dpos.z.to_f64() + 0.5 - mz).to_f32()
+        let dot = nc.door_open_dir_x * ndx + nc.door_open_dir_z * ndz
+        if nc.door_forget_ticks == 0u32 || dot < 0.0f32 {
+            nc.active_door_pos = .None
+            nc.door_forget_ticks = 0u32
+            if nc.close_door_after {
+                return .Close(dpos)
+            }
+        }
+        return .None
+    }
+
+    if nc.mode != .Walk || !horizontal_collision || nc.path.is_done() {
+        return .None
+    }
+    let eval = DoorNodeEvaluator.new(nc.door_caps())
+    let limit = nc.path.next_index + 2
+    let len = nc.path.len()
+    let max_i = if limit < len { limit } else { len }
+    loop (i: u64 = nc.path.next_index) {
+        if i >= max_i { break }
+        let node = nc.path.nodes[i]
+        let door_pos = xb_math.BlockPos.new(node.x, node.y + 1, node.z)
+        let dx = door_pos.x.to_f64() + 0.5 - mx
+        let dz = door_pos.z.to_f64() + 0.5 - mz
+        if dx * dx + dz * dz <= 2.25 {
+            let act = eval.action_for_pos(world, table, door_pos)
+            if act is .Open(pos) {
+                nc.active_door_pos = .Some(pos)
+                nc.door_forget_ticks = 20u32
+                nc.door_open_dir_x = dx.to_f32()
+                nc.door_open_dir_z = dz.to_f32()
+                return act
+            }
+            if act is .Break(_) {
+                return act
+            }
+        }
+        continue(i + 1)
+    }
+    let self_door = xb_math.BlockPos.new(
+        xb_math.floor_f64(mx),
+        xb_math.floor_f64(my) + 1,
+        xb_math.floor_f64(mz),
+    )
+    let act = eval.action_for_pos(world, table, self_door)
+    if act is .Open(pos) {
+        nc.active_door_pos = .Some(pos)
+        nc.door_forget_ticks = 20u32
+        nc.door_open_dir_x = (pos.x.to_f64() + 0.5 - mx).to_f32()
+        nc.door_open_dir_z = (pos.z.to_f64() + 0.5 - mz).to_f32()
+    }
+    act
+}

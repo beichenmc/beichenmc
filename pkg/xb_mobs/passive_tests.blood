@@ -1,0 +1,533 @@
+/// Unit, `@budget`, and deterministic VM-fuzz tests for passive mob mechanics.
+namespace xb_mobs
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn pe_guarded_empty_tick(
+    mut store: PassiveMobStore,
+    game_time: u64,
+    time_of_day: u64,
+    is_thundering: bool,
+    mut rng: xb_rng.LegacyRandom,
+    mut events: Vec<PassiveMobEvent>,
+) {
+    store.tick_all(game_time, time_of_day, is_thundering, mut rng, mut events)
+}
+
+test "equine horse/donkey/mule/camel stats, breeding, and temper progression" {
+    let rng = xb_rng.LegacyRandom.new(12345)
+
+    for _ in 0..40 {
+        let h = EquineGenetics.random_horse(mut rng)
+        assert h.max_hp >= EQUINE_MIN_HP && h.max_hp <= EQUINE_MAX_HP
+        assert h.jump_strength >= EQUINE_MIN_JUMP && h.jump_strength <= EQUINE_MAX_JUMP
+        assert h.movement_speed >= EQUINE_MIN_SPEED && h.movement_speed <= EQUINE_MAX_SPEED
+        assert h.variant_color < 7u8
+        assert h.variant_marking < 5u8
+    }
+
+    let d = EquineGenetics.random_donkey(mut rng)
+    assert d.max_hp >= EQUINE_MIN_HP && d.max_hp <= EQUINE_MAX_HP
+    assert d.movement_speed == EQUINE_DONKEY_SPEED
+    assert d.jump_strength == EQUINE_DONKEY_JUMP
+
+    let ha = EquineGenetics {
+        max_hp: 26.0f32,
+        movement_speed: 0.25,
+        jump_strength: 0.85,
+        variant_color: 2u8,
+        variant_marking: 3u8,
+        temper: 0,
+        saddled: true,
+        chested: false,
+        armor_item_id: 42u32,
+        armor_points: 11.0f32,
+    }
+    let hb = EquineGenetics {
+        max_hp: 18.0f32,
+        movement_speed: 0.19,
+        jump_strength: 0.65,
+        variant_color: 5u8,
+        variant_marking: 1u8,
+        temper: 50,
+        saddled: true,
+        chested: false,
+        armor_item_id: 0u32,
+        armor_points: 0.0f32,
+    }
+
+    // Horse + Horse -> Horse with bounded attributes and cleared gear.
+    let .Some((ck, child)) = equine_breed_offspring(.Horse, ha, .Horse, hb, mut rng) else {
+        assert false
+        return
+    }
+    assert ck == .Horse
+    assert child.max_hp >= EQUINE_MIN_HP && child.max_hp <= EQUINE_MAX_HP
+    assert child.jump_strength >= EQUINE_MIN_JUMP && child.jump_strength <= EQUINE_MAX_JUMP
+    assert child.movement_speed >= EQUINE_MIN_SPEED && child.movement_speed <= EQUINE_MAX_SPEED
+    assert !child.saddled && child.armor_item_id == 0u32
+
+    // Horse + Donkey -> Mule in both orders.
+    let .Some((mk1, mule1)) = equine_breed_offspring(.Horse, ha, .Donkey, d, mut rng) else {
+        assert false
+        return
+    }
+    assert mk1 == .Mule
+    assert mule1.max_hp >= EQUINE_MIN_HP && mule1.max_hp <= EQUINE_MAX_HP
+    let .Some((mk2, _)) = equine_breed_offspring(.Donkey, d, .Horse, ha, mut rng) else {
+        assert false
+        return
+    }
+    assert mk2 == .Mule
+
+    // Mules and skeleton horses cannot breed; camels produce camels.
+    assert equine_breed_offspring(.Mule, mule1, .Mule, mule1, mut rng).is_none()
+    assert equine_breed_offspring(.SkeletonHorse, ha, .SkeletonHorse, hb, mut rng).is_none()
+    let camel = EquineGenetics.default_camel()
+    let .Some((cam_k, _)) = equine_breed_offspring(.Camel, camel, .Camel, camel, mut rng) else {
+        assert false
+        return
+    }
+    assert cam_k == .Camel
+
+    // Classic 3-roll blend clamps cleanly.
+    let blended = equine_blend_stat_three_roll(20.0, 22.0, 24.0, 15.0, 30.0)
+    assert blended == 22.0
+
+    // Taming temper progresses by +5 on failure and eventually tames.
+    let t_state = EquineGenetics.random_horse(mut rng)
+    let tamed = false
+    for _ in 0..30 {
+        let prev_temper = t_state.temper
+        let (next, ok) = equine_try_tame_step(t_state, mut rng)
+        t_state = next
+        if ok {
+            tamed = true
+            break
+        }
+        assert t_state.temper >= prev_temper && t_state.temper <= EQUINE_MAX_TEMPER
+        assert t_state.temper == xb_math.clamp_i32(prev_temper + 5, 0, EQUINE_MAX_TEMPER)
+    }
+    assert tamed
+
+    // Food and armor tables.
+    assert equine_horse_food_stats("golden_apple").0 == 10.0f32
+    assert equine_horse_food_stats("minecraft:golden_carrot").3
+    assert equine_armor_points_for("diamond_horse_armor") == 11.0f32
+}
+
+test "camel sit, pose transition, dash impulse, cooldown, and water stand-up" {
+    let c = CamelState.new()
+    assert !c.sitting && c.dash_cooldown == 0u16
+
+    // Sitting blocks dashing.
+    assert camel_toggle_sit(mut c, 100)
+    assert camel_refuse_to_move(c, 110)
+    assert camel_try_dash(mut c, 1.0f32, 0.0f32, false).is_none()
+
+    // Entering water stands the camel up instantly.
+    let (ready0, stood_up) = camel_tick(mut c, 115, true, true)
+    assert !ready0 && stood_up && !c.sitting
+    assert !camel_in_pose_transition(c, 115)
+
+    // Dash blocked in water, succeeds on dry ground.
+    assert camel_try_dash(mut c, 1.0f32, 0.0f32, true).is_none()
+    let .Some((vx, vy, vz)) = camel_try_dash(mut c, 1.0f32, 0.0f32, false) else {
+        assert false
+        return
+    }
+    assert vz > 1.5 && vy > 0.5 && vx > -0.01 && vx < 0.01
+    assert c.dashing && c.dash_cooldown == CAMEL_DASH_COOLDOWN_TICKS
+
+    // Dash cannot repeat while on cooldown.
+    assert camel_try_dash(mut c, 1.0f32, 0.0f32, false).is_none()
+
+    // Tick down cooldown; dashing clears below 50 ticks, ready fires at tick 55.
+    let saw_ready = false
+    for i in 1..=55 {
+        let (became_ready, _) = camel_tick(mut c, 115 + i, true, false)
+        if i == 6 {
+            assert c.dashing
+        }
+        if i == 7 {
+            assert !c.dashing
+        }
+        if became_ready {
+            assert i == 55
+            saw_ready = true
+        }
+    }
+    assert saw_ready && c.dash_cooldown == 0u16
+
+    // Regeneration heals +1 HP every 40 ticks up to max.
+    assert camel_regen_heal(20.0f32, 32.0f32, 39) == 20.0f32
+    assert camel_regen_heal(20.0f32, 32.0f32, 40) == 21.0f32
+    assert camel_regen_heal(32.0f32, 32.0f32, 80) == 32.0f32
+}
+
+test "parrot shoulder perch, dismount triggers, party range, and vanilla 26.4 mimicry" {
+    let p = ParrotState.new(2u8)
+    assert p.variant == 2u8
+    // Untamed or cooldown <= 100 cannot perch.
+    assert parrot_try_perch(mut p, 10u32, false, false) == 0u8
+    p.tamed = true
+    p.ride_cooldown = 100u16
+    assert parrot_try_perch(mut p, 10u32, false, false) == 0u8
+
+    // Ready -> left shoulder first, then right when left occupied.
+    p.ride_cooldown = 101u16
+    assert parrot_try_perch(mut p, 10u32, false, false) == 1u8
+    assert p.perched_owner_id == 10u32 && p.perched_shoulder == 1u8
+    assert parrot_dismount(mut p)
+    p.ride_cooldown = 101u16
+    assert parrot_try_perch(mut p, 10u32, true, false) == 2u8
+    assert parrot_dismount(mut p)
+    p.ride_cooldown = 101u16
+    assert parrot_try_perch(mut p, 10u32, true, true) == 0u8
+
+    // Dismount predicates.
+    assert !parrot_should_dismount(0.5f32, false, false, false, false)
+    assert parrot_should_dismount(0.51f32, false, false, false, false)
+    assert parrot_should_dismount(0.0f32, true, false, false, false)
+    assert parrot_should_dismount(0.0f32, false, true, false, false)
+    assert parrot_should_dismount(0.0f32, false, false, true, false)
+    assert parrot_should_dismount(0.0f32, false, false, false, true)
+
+    // Mimicry table coverage.
+    assert parrot_mimic_sound_for_hostile(.Zombie) == .Some("minecraft:entity.parrot.imitate.zombie")
+    assert parrot_mimic_sound_for_hostile(.Skeleton) == .Some("minecraft:entity.parrot.imitate.skeleton")
+    assert parrot_mimic_sound_for_hostile(.Creeper) == .Some("minecraft:entity.parrot.imitate.creeper")
+    assert parrot_mimic_sound_for_hostile(.CaveSpider) == .Some("minecraft:entity.parrot.imitate.spider")
+    assert parrot_mimic_sound_for_hostile(.Creaking) == .Some("minecraft:entity.parrot.imitate.creaking")
+    assert parrot_mimic_sound_for_hostile(.Bogged) == .Some("minecraft:entity.parrot.imitate.bogged")
+    assert parrot_mimic_sound_for_hostile(.Breeze) == .Some("minecraft:entity.parrot.imitate.breeze")
+    assert parrot_mimic_sound_for_hostile(.Chicken).is_none()
+
+    // Jukebox party distance cutoff.
+    p.party_jukebox = .Some(xb_math.BlockPos.new(0, 64, 0))
+    parrot_check_party(mut p, 2.0, 64.5, 0.5, true)
+    assert p.party_jukebox.is_some()
+    parrot_check_party(mut p, 5.0, 64.5, 0.5, true)
+    assert p.party_jukebox.is_none()
+}
+
+test "cat morning gift table and creeper/phantom deterrence" {
+    let rng = xb_rng.LegacyRandom.new(77)
+    let c = CatState.new(5u8)
+    c.tamed = true
+    c.lying_on_owner = true
+
+    // Less than 100 sleep ticks gives no gift.
+    assert cat_on_owner_wake(mut c, 99u32, mut rng).is_none()
+    assert !c.lying_on_owner
+
+    let gifts: i32 = 0
+    let membranes: i32 = 0
+    for _ in 0..500 {
+        c.lying_on_owner = true
+        if cat_on_owner_wake(mut c, 120u32, mut rng) is .Some(item) {
+            gifts += 1
+            if item == "phantom_membrane" {
+                membranes += 1
+            }
+            let valid = item == "rabbit_hide"
+                || item == "rabbit_foot"
+                || item == "chicken"
+                || item == "feather"
+                || item == "rotten_flesh"
+                || item == "string"
+                || item == "phantom_membrane"
+            assert valid
+        }
+    }
+    assert gifts > 250 && gifts < 450
+    assert membranes >= 0
+
+    assert cat_deters_creeper(0.0, 0.0, 6.0, 0.0)
+    assert !cat_deters_creeper(0.0, 0.0, 6.1, 0.0)
+    assert cat_deters_phantom(256.0)
+    assert !cat_deters_phantom(256.1)
+}
+
+test "wolf variants, armor durability/cracks/break/scute repair, and pack alert" {
+    assert wolf_variant_for_biome("minecraft:forest") == 6u8
+    assert wolf_variant_for_biome("grove") == 2u8
+    assert wolf_variant_for_biome("wooded_badlands") == 8u8
+    assert wolf_variant_for_biome("taiga") == 0u8
+
+    let w = WolfState.new(6u8)
+    assert !wolf_equip_armor(mut w)
+    w.tamed = true
+    assert wolf_equip_armor(mut w)
+    assert w.has_armor && w.armor_durability == 64 && w.armor_crack_stage == 0u8
+
+    // Bypass damage leaves armor untouched.
+    let (rem_b, broke_b, _) = wolf_absorb_damage_with_armor(mut w, 5.0f32, true)
+    assert rem_b == 5.0f32 && !broke_b && w.armor_durability == 64
+
+    // Crack thresholds: <=48 -> 1, <=32 -> 2, <=16 -> 3.
+    let (rem1, broke1, c1) = wolf_absorb_damage_with_armor(mut w, 16.0f32, false)
+    assert rem1 == 0.0f32 && !broke1 && w.armor_durability == 48 && c1 == 1u8
+    let (_, _, c2) = wolf_absorb_damage_with_armor(mut w, 16.0f32, false)
+    assert w.armor_durability == 32 && c2 == 2u8
+    let (_, _, c3) = wolf_absorb_damage_with_armor(mut w, 16.0f32, false)
+    assert w.armor_durability == 16 && c3 == 3u8
+
+    // Scute repair restores +8 durability and updates crack stage (24 <= 32 -> stage 2).
+    assert wolf_repair_armor_with_scute(mut w)
+    assert w.armor_durability == 24 && w.armor_crack_stage == 2u8
+    assert wolf_repair_armor_with_scute(mut w)
+    assert w.armor_durability == 32 && w.armor_crack_stage == 2u8
+
+    // Shear returns current durability.
+    assert wolf_shear_armor(mut w) == .Some(32)
+    assert !w.has_armor && w.armor_durability == 0
+
+    // Fatal armor hit breaks it cleanly with 0 leftover damage.
+    assert wolf_equip_armor(mut w)
+    let (rem_f, broke_f, cf) = wolf_absorb_damage_with_armor(mut w, 80.0f32, false)
+    assert rem_f == 0.0f32 && broke_f && cf == 0u8 && !w.has_armor
+
+    // Pack alert notifies only untamed wolves within 16 blocks.
+    let ids: Vec<u32> = [1u32, 2u32, 3u32]
+    let xs: Vec<f64> = [5.0, 5.0, 20.0]
+    let zs: Vec<f64> = [0.0, 0.0, 0.0]
+    let tameds: Vec<bool> = [false, true, false]
+    let alerted = wolf_alert_pack(ids.view_of(), xs.view_of(), zs.view_of(), tameds.view_of(), 0.0, 0.0, 99u32)
+    assert alerted.len() == 1 && alerted[0] == 1u32
+}
+
+test "fox biome variants, trust list, sleep, pounce, and sweet berry harvest" {
+    assert fox_variant_for_biome("minecraft:snowy_taiga") == FOX_VARIANT_SNOW
+    assert fox_variant_for_biome("taiga") == FOX_VARIANT_RED
+
+    let f = FoxState.new(FOX_VARIANT_RED)
+    assert fox_add_trusted(mut f, 10u32)
+    assert fox_add_trusted(mut f, 20u32)
+    assert fox_is_trusted(f, 10u32) && fox_is_trusted(f, 20u32)
+    assert !fox_add_trusted(mut f, 10u32)
+    assert fox_add_trusted(mut f, 30u32)
+    assert fox_is_trusted(f, 30u32) && fox_is_trusted(f, 10u32)
+
+    assert fox_should_sleep(true, false, false)
+    assert !fox_should_sleep(true, true, false)
+    assert !fox_should_sleep(false, false, false)
+    assert !fox_should_sleep(true, false, true)
+
+    assert fox_can_pounce(f, true, false)
+    let launched = false
+    for _ in 0..FOX_POUNCE_CHARGE_TICKS {
+        if fox_step_pounce(mut f, 4.0, 0.0, 3.0) is .Some((_, vy, _)) {
+            assert vy >= 0.55 && vy <= 0.95
+            launched = true
+        }
+    }
+    assert launched && f.pouncing
+
+    let rng = xb_rng.LegacyRandom.new(999)
+    let (b1, a1) = fox_harvest_sweet_berries(1u8, mut rng)
+    assert b1 == 0u8 && a1 == 1u8
+    for _ in 0..20 {
+        let (b2, a2) = fox_harvest_sweet_berries(2u8, mut rng)
+        assert b2 >= 1u8 && b2 <= 2u8 && a2 == 1u8
+        let (b3, a3) = fox_harvest_sweet_berries(3u8, mut rng)
+        assert b3 >= 2u8 && b3 <= 3u8 && a3 == 1u8
+    }
+
+    // Thunder wakes sleeping fox; eating finishes past 600 ticks.
+    f.sleeping = true
+    assert !fox_tick(mut f, true, false, false)
+    assert !f.sleeping
+    f.holding_item_id = 77u32
+    let ate = false
+    for _ in 0..605 {
+        if fox_tick(mut f, false, false, false) {
+            ate = true
+        }
+    }
+    assert ate && f.holding_item_id == 0u32
+}
+
+test "panda recessive genetics, breeding mutation, sneeze, sheep dyes, rabbit, goat, and trader" {
+    // Panda dominance: Brown/Weak only display when homozygous.
+    assert panda_displayed_gene(.Brown, .Normal) == .Normal
+    assert panda_displayed_gene(.Brown, .Brown) == .Brown
+    assert panda_displayed_gene(.Weak, .Lazy) == .Normal
+    assert panda_displayed_gene(.Weak, .Weak) == .Weak
+    assert panda_displayed_gene(.Aggressive, .Weak) == .Aggressive
+
+    let rng = xb_rng.LegacyRandom.new(2026)
+    let pa = PandaState.new(.Brown, .Brown, false)
+    let pb = PandaState.new(.Playful, .Weak, false)
+    let saw_mutation_candidate = false
+    for _ in 0..200 {
+        let (gm, gh) = panda_breed_genes(pa, pb, mut rng)
+        if gm != .Brown || (gh != .Playful && gh != .Weak) {
+            saw_mutation_candidate = true
+        }
+    }
+    assert saw_mutation_candidate
+
+    // Worried panda sits during thunder; sneezing baby triggers jump on finish.
+    let baby = PandaState.new(.Weak, .Weak, true)
+    baby.sneeze_ticks = 20u16
+    let (_, jumped, _) = panda_tick(mut baby, true, false, mut rng)
+    assert baby.sitting && jumped && baby.sneeze_cooldown == PANDA_SNEEZE_COOLDOWN_TICKS
+
+    // Sheep dye mixing table.
+    assert sheep_breed_color(0u8, 14u8, mut rng) == 6u8   // white + red -> pink
+    assert sheep_breed_color(14u8, 4u8, mut rng) == 1u8   // red + yellow -> orange
+    assert sheep_breed_color(11u8, 0u8, mut rng) == 3u8   // blue + white -> light_blue
+    assert sheep_breed_color(11u8, 14u8, mut rng) == 10u8 // blue + red -> purple
+    assert sheep_breed_color(13u8, 0u8, mut rng) == 5u8   // green + white -> lime
+    assert sheep_breed_color(11u8, 13u8, mut rng) == 9u8  // blue + green -> cyan
+    assert sheep_breed_color(15u8, 0u8, mut rng) == 7u8   // black + white -> gray
+    assert sheep_breed_color(7u8, 0u8, mut rng) == 8u8    // gray + white -> light_gray
+    assert sheep_breed_color(10u8, 6u8, mut rng) == 2u8   // purple + pink -> magenta
+
+    // Sheep grass regrow after 40 ticks.
+    let sh = SheepState.new(6u8)
+    sh.sheared = true
+    assert sheep_start_eat_grass(mut sh)
+    let regrew = false
+    for _ in 0..40 {
+        if sheep_tick(mut sh) {
+            regrew = true
+        }
+    }
+    assert regrew && !sh.sheared
+
+    // Rabbit biome variants and carrot raiding.
+    assert rabbit_variant_for_biome("desert", mut rng) == RABBIT_VARIANT_GOLD
+    let snow_v = rabbit_variant_for_biome("snowy_plains", mut rng)
+    assert snow_v == RABBIT_VARIANT_WHITE || snow_v == RABBIT_VARIANT_WHITE_SPLOTCHED
+    let rb = RabbitState.new(0u8)
+    let (age_after, broke1) = rabbit_raid_carrot(mut rb, 7u8)
+    assert age_after == 6u8 && !broke1 && rb.more_carrot_ticks == RABBIT_CARROT_COOLDOWN_TICKS
+    let (_, broke2) = rabbit_raid_carrot(mut rb, 0u8)
+    assert broke2
+
+    // Goat horns, screaming odds, ram cooldown, and knockback.
+    assert goat_is_horn_break_block("minecraft:stone")
+    assert goat_is_horn_break_block("packed_ice")
+    assert goat_is_horn_break_block("oak_log")
+    assert !goat_is_horn_break_block("dirt")
+    assert goat_breed_screaming(true, true, mut rng)
+    let g = GoatState.new(true)
+    let .Some(h1) = goat_on_ram_block_hit(mut g, "stone", mut rng) else {
+        assert false
+        return
+    }
+    assert h1 >= 4u8 && h1 <= 7u8 && !g.has_left_horn && g.has_right_horn
+    let .Some(h2) = goat_on_ram_block_hit(mut g, "emerald_ore", mut rng) else {
+        assert false
+        return
+    }
+    assert h2 >= 4u8 && h2 <= 7u8 && !g.has_left_horn && !g.has_right_horn
+    assert goat_on_ram_block_hit(mut g, "stone", mut rng).is_none()
+    assert goat_ram_knockback_strength(false) == 2.5
+    assert goat_ram_knockback_strength(true) == 1.0
+
+    // Wandering trader dusk/dawn potion and trading pause; trader llama leash.
+    let tr = WanderingTraderState.new()
+    tr.despawn_delay = 2
+    tr.is_trading = true
+    let (p_dusk, d1) = wandering_trader_tick(mut tr, 13500)
+    assert p_dusk == .Some("invisibility") && !d1 && tr.despawn_delay == 2
+    tr.is_trading = false
+    let (p_dawn, d2) = wandering_trader_tick(mut tr, 23500)
+    assert p_dawn == .Some("milk") && !d2 && tr.despawn_delay == 1
+    let (_, d3) = wandering_trader_tick(mut tr, 100)
+    assert d3
+
+    let ll = TraderLlamaState.new(55u32, 4u8)
+    ll.despawn_delay = 1
+    assert !trader_llama_tick(mut ll, true)
+    assert trader_llama_tick(mut ll, false)
+    assert trader_llama_can_spit(ll)
+    trader_llama_record_spit(mut ll)
+    assert !trader_llama_can_spit(ll)
+}
+
+test "PassiveMobStore empty tick allocates zero heap bytes (@budget)" {
+    let store = PassiveMobStore.new()
+    assert store.is_empty()
+    let rng = xb_rng.LegacyRandom.new(1)
+    let events: Vec<PassiveMobEvent> = []
+    pe_guarded_empty_tick(mut store, 100, 6000, false, mut rng, mut events)
+    assert events.is_empty()
+}
+
+test "deterministic fuzz over PassiveMobStore invariants and remove_mob cleanup" {
+    let store = PassiveMobStore.new()
+    let rng = xb_rng.LegacyRandom.new(987654321)
+    let events: Vec<PassiveMobEvent> = []
+
+    // Seed 30 entities across all species tables.
+    for i in 1u32..=30u32 {
+        store.equines.insert(i, EquineGenetics.random_horse(mut rng))
+        store.camels.insert(i, CamelState.new())
+        store.parrots.insert(i, ParrotState.new((i % 5u32).to_u8()))
+        store.cats.insert(i, CatState.new((i % 11u32).to_u8()))
+        let wf = WolfState.new((i % 9u32).to_u8())
+        wf.tamed = true
+        let _ = wolf_equip_armor(mut wf)
+        store.wolves.insert(i, wf)
+        store.foxes.insert(i, FoxState.new((i % 2u32).to_u8()))
+        store.pandas.insert(i, PandaState.new(.Playful, .Weak, true))
+        let sh = SheepState.new((i % 16u32).to_u8())
+        sh.sheared = (i % 2u32) == 0u32
+        let _ = sheep_start_eat_grass(mut sh)
+        store.sheep.insert(i, sh)
+        store.rabbits.insert(i, RabbitState.new((i % 6u32).to_u8()))
+        store.goats.insert(i, goat_spawn(mut rng, false))
+        store.trader_llamas.insert(i, TraderLlamaState.new(i, 3u8))
+        store.wandering_traders.insert(i, WanderingTraderState.new())
+    }
+
+    assert !store.is_empty()
+    assert store.total_entries() == 360
+
+    for tick in 0..120 {
+        let day_t = tick * 250
+        let thunder = (tick % 30) == 0
+        store.tick_all(tick, day_t, thunder, mut rng, mut events)
+
+        let id = (rng.next_int_bounded(30) + 1).to_u32()
+        if store.wolves.lookup(id) is .Some(w) {
+            let wf = w
+            let dmg = (rng.next_int_bounded(12) + 1).to_f32()
+            let _ = wolf_absorb_damage_with_armor(mut wf, dmg, false)
+            assert wf.armor_durability >= 0 && wf.armor_durability <= WOLF_ARMOR_MAX_DURABILITY
+            store.wolves.insert(id, wf)
+        }
+        if store.sheep.lookup(id) is .Some(sh) {
+            let sheep = sh
+            let col = sheep_breed_color(sheep.color, rng.next_int_bounded(16).to_u8(), mut rng)
+            assert col < SHEEP_COLOR_COUNT
+            sheep.color = col
+            store.sheep.insert(id, sheep)
+        }
+        if store.goats.lookup(id) is .Some(g) {
+            let goat = g
+            if goat_on_ram_block_hit(mut goat, "stone", mut rng) is .Some(hv) {
+                assert hv <= 7u8
+            }
+            store.goats.insert(id, goat)
+        }
+        if store.equines.lookup(id) is .Some(eq) {
+            let _ = equine_try_tame_step(eq, mut rng)
+            assert eq.max_hp >= EQUINE_MIN_HP && eq.max_hp <= EQUINE_MAX_HP
+            assert eq.jump_strength >= EQUINE_MIN_JUMP && eq.jump_strength <= EQUINE_MAX_JUMP
+            assert eq.movement_speed >= EQUINE_MIN_SPEED && eq.movement_speed <= EQUINE_MAX_SPEED
+        }
+    }
+
+    assert !events.is_empty()
+
+    // Remove every entity and verify zero orphaned entries remain.
+    for i in 1u32..=30u32 {
+        store.remove_mob(i)
+    }
+    assert store.is_empty()
+    assert store.total_entries() == 0
+}

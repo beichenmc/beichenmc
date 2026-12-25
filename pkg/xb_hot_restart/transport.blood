@@ -1,0 +1,258 @@
+/// Unix `SCM_RIGHTS` batched file-descriptor passing and `memfd_create`
+/// snapshot blob transport. Raw OS calls stay behind this small API.
+namespace xb_hot_restart
+
+pub extern service HotRestartSys {
+    fn socketpair(mut sv: [i32]) -> i32 = "xb_hr_socketpair";
+    fn send_fds(sock: i32, data: [u8], fds: [i32]) -> i64 = "xb_hr_send_fds";
+    fn recv_fds(sock: i32, mut buf: [u8], mut fds: [i32]) -> i64 = "xb_hr_recv_fds";
+    fn write_all(fd: i32, data: [u8]) -> i64 = "xb_hr_write_all";
+    fn read_exact(fd: i32, mut buf: [u8]) -> i64 = "xb_hr_read_exact";
+    fn memfd(name: std.ffi.CStr) -> i32 = "xb_hr_memfd_create";
+    fn seek(fd: i32, off: i64, whence: i32) -> i64 = "xb_hr_lseek";
+    fn close(fd: i32) -> i32 = "xb_hr_close";
+    fn set_cloexec(fd: i32, on: i32) -> i32 = "xb_hr_set_cloexec";
+    fn dup(fd: i32) -> i32 = "xb_hr_dup";
+}
+
+@derive(Copy, Eq, Show)
+pub struct SocketPair {
+    pub a: i32,
+    pub b: i32,
+}
+
+/// One received length-prefixed frame and any FDs attached to it. The caller
+/// owns `fds` and must close them (via `close_fds`) on every path.
+@derive(Eq, Show)
+pub struct ReceivedFrame {
+    pub body: Vec<u8>,
+    pub fds: Vec<i32>,
+}
+
+/// One decoded control message and its attached FDs.
+pub struct ReceivedMsg {
+    pub msg: HandoffMsg,
+    pub fds: Vec<i32>,
+}
+
+/// Create an anonymous, kernel-private Unix stream socketpair (`FD_CLOEXEC`).
+pub fn create_socketpair() -> SocketPair needs { HotRestartSys } fails { HotRestartError } {
+    let sv: Vec<i32> = Vec.with_capacity(2)
+    sv.push(0)
+    sv.push(0)
+    let rc = HotRestartSys.socketpair(mut sv.items.slice_mut(0, 2u64))
+    if rc < 0 {
+        fail .Syscall(-rc)
+    }
+    SocketPair { a: sv[0], b: sv[1] }
+}
+
+pub fn close_fd(fd: i32) needs { HotRestartSys } {
+    if fd >= 0 {
+        let _ = HotRestartSys.close(fd)
+    }
+}
+
+pub fn close_fds(fds: [i32]) needs { HotRestartSys } {
+    for i in 0..fds.len() {
+        if fds[i] >= 0 {
+            let _ = HotRestartSys.close(fds[i])
+        }
+    }
+}
+
+pub fn dup_fd(fd: i32) -> i32 needs { HotRestartSys } fails { HotRestartError } {
+    let r = HotRestartSys.dup(fd)
+    if r < 0 {
+        fail .Syscall(-r)
+    }
+    r
+}
+
+pub fn set_cloexec(fd: i32, on: bool) -> () needs { HotRestartSys } fails { HotRestartError } {
+    let r = HotRestartSys.set_cloexec(fd, if on { 1 } else { 0 })
+    if r < 0 {
+        fail .Syscall(-r)
+    }
+}
+
+/// Writes raw bytes to a socket/fd without framing (tests and diagnostics).
+pub fn send_raw(sock: i32, bytes: [u8]) -> () needs { HotRestartSys } fails { HotRestartError } {
+    let w = HotRestartSys.write_all(sock, bytes)
+    if w < 0 {
+        fail .Syscall((-w).to_i32())
+    }
+    if w.to_u64() != bytes.len() {
+        fail .Truncated
+    }
+}
+
+/// Sends a length-prefixed frame (`[u32 LE len][body]`) with up to
+/// `MAX_FDS_PER_BATCH` descriptors attached via `SCM_RIGHTS` on byte 0.
+pub fn send_frame(sock: i32, body: [u8], fds: [i32]) -> () needs { HotRestartSys } fails { HotRestartError } {
+    if body.len() > MAX_CONTROL_FRAME_BYTES {
+        fail .FrameTooLarge
+    }
+    if fds.len() > MAX_FDS_PER_BATCH {
+        fail .TooManyFds
+    }
+    let framed = std.bytes.Bytes.with_capacity(4u64 + body.len())
+    framed.push_u32_le(body.len().to_u32())
+    framed.push_bytes(body)
+    let view = framed.view_of()
+    let sent = HotRestartSys.send_fds(sock, view, fds)
+    if sent < 0 {
+        fail .Syscall((-sent).to_i32())
+    }
+    let sent_n = sent.to_u64()
+    if sent_n == 0u64 {
+        fail .Closed
+    }
+    if sent_n < view.len() {
+        let rest = HotRestartSys.write_all(sock, view[sent_n..view.len()])
+        if rest < 0 {
+            fail .Syscall((-rest).to_i32())
+        }
+        if rest.to_u64() != view.len() - sent_n {
+            fail .Truncated
+        }
+    }
+}
+
+/// Sends a control message with optional FDs.
+pub fn send_msg(sock: i32, msg: HandoffMsg, fds: [i32]) -> () needs { HotRestartSys } fails { HotRestartError } {
+    let body = encode_control(msg)?
+    send_frame(sock, body.view_of(), fds)?
+}
+
+/// Receives one length-prefixed frame and any attached FDs. Returns `.None`
+/// on a clean EOF at a frame boundary. Every error path closes received FDs.
+pub fn recv_frame(sock: i32, max_fds: u64) -> Option<ReceivedFrame> needs { HotRestartSys } fails { HotRestartError } {
+    let cap = if max_fds > MAX_FDS_PER_BATCH { MAX_FDS_PER_BATCH } else { max_fds }
+    let hdr = std.bytes.Bytes.with_capacity(4)
+    for _ in 0..4 {
+        hdr.push_byte(0u8)
+    }
+    let fds: Vec<i32> = Vec.with_capacity(cap)
+    for _ in 0..cap {
+        fds.push(0)
+    }
+    let got: u64 = 0
+    let fd_count: u64 = 0
+    while got < 4u64 {
+        let ask = if fd_count < cap { cap - fd_count } else { 0u64 }
+        let packed = HotRestartSys.recv_fds(
+            sock,
+            mut hdr.slice_mut(got, 4u64),
+            mut fds.items.slice_mut(fd_count, fd_count + ask),
+        )
+        if packed < 0 {
+            close_fds(fds.view_of()[0..fd_count])
+            fail .Syscall((-packed).to_i32())
+        }
+        let n = (packed >> 16).to_u64()
+        let got_fds = (packed & 0xFFFF).to_u64()
+        fd_count += got_fds
+        if n == 0u64 {
+            if got == 0u64 {
+                close_fds(fds.view_of()[0..fd_count])
+                return .None
+            }
+            close_fds(fds.view_of()[0..fd_count])
+            fail .Truncated
+        }
+        got += n
+    }
+    let hv = hdr.view_of()
+    let body_len = hv[0].to_u64()
+        | (hv[1].to_u64() << 8)
+        | (hv[2].to_u64() << 16)
+        | (hv[3].to_u64() << 24)
+    if body_len > MAX_CONTROL_FRAME_BYTES {
+        close_fds(fds.view_of()[0..fd_count])
+        fail .FrameTooLarge
+    }
+    let body = std.bytes.Bytes.with_capacity(body_len)
+    for _ in 0..body_len {
+        body.push_byte(0u8)
+    }
+    if body_len > 0u64 {
+        let got_body = HotRestartSys.read_exact(sock, mut body.slice_mut(0, body_len))
+        if got_body < 0 {
+            close_fds(fds.view_of()[0..fd_count])
+            fail .Syscall((-got_body).to_i32())
+        }
+        if got_body.to_u64() != body_len {
+            close_fds(fds.view_of()[0..fd_count])
+            fail .Truncated
+        }
+    }
+    let out_fds: Vec<i32> = Vec.with_capacity(fd_count)
+    for i in 0..fd_count {
+        out_fds.push(fds[i])
+    }
+    .Some(ReceivedFrame { body: std.bytes.Bytes.into_vec(move body), fds: out_fds })
+}
+
+/// Receives and decodes one control message. Closes attached FDs if decoding
+/// fails.
+pub fn recv_msg(sock: i32, max_fds: u64) -> Option<ReceivedMsg> needs { HotRestartSys } fails { HotRestartError } {
+    let frame = recv_frame(sock, max_fds)?
+    let .Some(f) = frame else { return .None }
+    let decoded = decode_control(f.body.view_of()) catch {
+        err => {
+            close_fds(f.fds.view_of())
+            fail err
+        },
+    }
+    .Some(ReceivedMsg { msg: decoded, fds: f.fds })
+}
+
+/// Creates an anonymous memfd, writes `bytes`, rewinds it to offset 0 and
+/// returns the owned descriptor (`FD_CLOEXEC`).
+pub fn write_snapshot_fd(bytes: [u8]) -> i32 needs { HotRestartSys } fails { HotRestartError } {
+    if bytes.len() > MAX_SNAPSHOT_BYTES {
+        fail .BufferTooLarge
+    }
+    let fd = HotRestartSys.memfd(c"xbeichen-handoff")
+    if fd < 0 {
+        fail .Syscall(-fd)
+    }
+    let w = HotRestartSys.write_all(fd, bytes)
+    if w < 0 {
+        close_fd(fd)
+        fail .Syscall((-w).to_i32())
+    }
+    if w.to_u64() != bytes.len() {
+        close_fd(fd)
+        fail .Truncated
+    }
+    let seek = HotRestartSys.seek(fd, 0i64, 0)
+    if seek < 0 {
+        close_fd(fd)
+        fail .Syscall((-seek).to_i32())
+    }
+    fd
+}
+
+/// Reads exactly `expected_len` bytes from a received snapshot memfd and
+/// closes it (on every path).
+pub fn read_snapshot_fd(fd: i32, expected_len: u64) -> Vec<u8> needs { HotRestartSys } fails { HotRestartError } {
+    if expected_len > MAX_SNAPSHOT_BYTES {
+        close_fd(fd)
+        fail .BufferTooLarge
+    }
+    let out = std.bytes.Bytes.with_capacity(expected_len)
+    for _ in 0..expected_len {
+        out.push_byte(0u8)
+    }
+    let n = HotRestartSys.read_exact(fd, mut out.slice_mut(0, expected_len))
+    close_fd(fd)
+    if n < 0 {
+        fail .Syscall((-n).to_i32())
+    }
+    if n.to_u64() != expected_len {
+        fail .Truncated
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

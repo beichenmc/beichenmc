@@ -1,0 +1,640 @@
+namespace xb_world_core
+
+priv fn read_u16_be(bytes: [u8], at: u64) -> u16 {
+    ((bytes[at].to_u16()) << 8u16) | bytes[at + 1].to_u16()
+}
+
+priv fn read_u32_be(bytes: [u8], at: u64) -> u32 {
+    ((bytes[at].to_u32()) << 24u32)
+        | ((bytes[at + 1].to_u32()) << 16u32)
+        | ((bytes[at + 2].to_u32()) << 8u32)
+        | bytes[at + 3].to_u32()
+}
+
+priv fn read_u64_be(bytes: [u8], at: u64) -> u64 {
+    ((bytes[at].to_u64()) << 56)
+        | ((bytes[at + 1].to_u64()) << 48)
+        | ((bytes[at + 2].to_u64()) << 40)
+        | ((bytes[at + 3].to_u64()) << 32)
+        | ((bytes[at + 4].to_u64()) << 24)
+        | ((bytes[at + 5].to_u64()) << 16)
+        | ((bytes[at + 6].to_u64()) << 8)
+        | bytes[at + 7].to_u64()
+}
+
+priv fn decode_vi(bytes: [u8], at: u64) -> (u32, u64) {
+    let d = xb_compat.decode_varint(bytes, at) catch {
+        xb_compat.VarIntError.Incomplete => {
+            assert false
+            return (0u32, at)
+        }
+        xb_compat.VarIntError.TooLong => {
+            assert false
+            return (0u32, at)
+        }
+    }
+    (d.value, d.next)
+}
+
+priv fn decode_vl(bytes: [u8], at: u64) -> (u64, u64) {
+    loop (i: u64 = 0, shift: u64 = 0, acc: u64 = 0) {
+        let b = bytes[at + i]
+        let next_acc = acc | ((b & 127u8).to_u64() << shift)
+        if (b & 128u8) == 0u8 {
+            break (next_acc, at + i + 1)
+        }
+        continue(i + 1, shift + 7, next_acc)
+    }
+}
+
+test "ceil_log2 and block/biome direct bit recommendations" {
+    assert ceil_log2(0) == 0u8
+    assert ceil_log2(1) == 0u8
+    assert ceil_log2(2) == 1u8
+    assert ceil_log2(16) == 4u8
+    assert ceil_log2(17) == 5u8
+    assert ceil_log2(256) == 8u8
+    assert ceil_log2(257) == 9u8
+    assert ceil_log2(385) == 9u8
+    assert ceil_log2(65) == 7u8
+    assert block_direct_bits(32768) == 15u8
+    assert block_direct_bits(32769) == 16u8
+    assert biome_direct_bits(65) == 9u8
+}
+
+test "BlockPalette SingleValue -> Indirect(4..8) -> Direct full promotion" {
+    let p = BlockPalette.air()
+    assert p.is_single()
+    assert p.bits() == 0u8
+    assert p.get(3, 4, 5) == 0u32
+    // Setting identical value stays SingleValue
+    assert p.set(3, 4, 5, 0u32) == 0u32
+    assert p.is_single()
+
+    // Insert 300 distinct states (forces 0 -> 4 -> 5 -> 6 -> 7 -> 8 -> Direct(16))
+    let saw_4 = false
+    let saw_5 = false
+    let saw_6 = false
+    let saw_7 = false
+    let saw_8 = false
+    for i in 1u32..=300u32 {
+        let x = (i & 15u32).to_u64()
+        let z = ((i >> 4u32) & 15u32).to_u64()
+        let y = ((i >> 8u32) & 15u32).to_u64()
+        let old = p.set(x, y, z, i * 100u32)
+        assert old == 0u32
+        let b = p.bits()
+        if b == 4u8 { saw_4 = true }
+        if b == 5u8 { saw_5 = true }
+        if b == 6u8 { saw_6 = true }
+        if b == 7u8 { saw_7 = true }
+        if b == 8u8 { saw_8 = true }
+    }
+    assert saw_4 && saw_5 && saw_6 && saw_7 && saw_8
+    assert p.bits() == DEFAULT_BLOCK_DIRECT_BITS
+
+    // Verify every single written block and an untouched air block
+    for i in 1u32..=300u32 {
+        let x = (i & 15u32).to_u64()
+        let z = ((i >> 4u32) & 15u32).to_u64()
+        let y = ((i >> 8u32) & 15u32).to_u64()
+        assert p.get(x, y, z) == i * 100u32
+    }
+    assert p.get(0, 0, 0) == 0u32
+    assert p.count_non_zero() == 300u16
+}
+
+test "BiomePalette SingleValue -> Indirect(1..3) -> Direct and MC 26.4 wire expansion" {
+    let bp = BiomePalette.single(1u32)
+    assert bp.bits() == 0u8
+    assert bp.get(0, 0, 0) == 1u32
+
+    // Encode SingleValue: u8(0) + VarInt(1)
+    let out0 = std.bytes.Bytes.new()
+    bp.encode_wire(mut out0)
+    assert out0.len() == bp.serialized_size()
+    assert out0.view_of()[0] == 0u8
+    assert out0.view_of()[1] == 1u8
+
+    // Insert 10 distinct biomes across quarts -> promotes 0 -> 1 -> 2 -> 3 -> Direct(7)
+    let saw_1 = false
+    let saw_2 = false
+    let saw_3 = false
+    for i in 1u32..=10u32 {
+        let qx = (i & 3u32).to_u64()
+        let qz = ((i >> 2u32) & 3u32).to_u64()
+        let qy = ((i >> 4u32) & 3u32).to_u64()
+        assert bp.set(qx, qy, qz, i + 10u32) == 1u32
+        if bp.bits() == 1u8 { saw_1 = true }
+        if bp.bits() == 2u8 { saw_2 = true }
+        if bp.bits() == 3u8 { saw_3 = true }
+    }
+    assert saw_1 && saw_2 && saw_3
+    assert bp.bits() == DEFAULT_BIOME_DIRECT_BITS
+
+    // Check indirect 1-bit wire expansion emits exactly 64 BE u64 longs (4096 entries)
+    let bp1 = BiomePalette.single(5u32)
+    let _ = bp1.set(3, 0, 0, 9u32)
+    assert bp1.bits() == 1u8
+    let out1 = std.bytes.Bytes.new()
+    bp1.encode_wire(mut out1)
+    assert out1.len() == bp1.serialized_size()
+    // 1 (bits) + 1 (pal len=2) + 1 (5) + 1 (9) + 64*8 (512 bytes) = 516
+    assert out1.len() == 516
+    let bytes1 = out1.view_of()
+    assert bytes1[0] == 1u8
+    assert bytes1[1] == 2u8
+    assert bytes1[2] == 5u8
+    assert bytes1[3] == 9u8
+    // Quart (3,0,0) covers x in 12..15 for y in 0..3 and z in 0..3:
+    // Each z-row is 16 entries (16 bits), with bits 12..15 set -> 0xF000 per row.
+    // Four rows (z=0..3) pack into one u64 word -> 0xF000_F000_F000_F000.
+    // Word 0 (y=0, z=0..3), word 4 (y=1, z=0..3), word 8 (y=2, z=0..3), word 12 (y=3, z=0..3).
+    assert read_u64_be(bytes1, 4) == 0xF000_F000_F000_F000
+    assert read_u64_be(bytes1, 4 + 8) == 0
+    assert read_u64_be(bytes1, 4 + 4 * 8) == 0xF000_F000_F000_F000
+    assert read_u64_be(bytes1, 4 + 8 * 8) == 0xF000_F000_F000_F000
+    assert read_u64_be(bytes1, 4 + 12 * 8) == 0xF000_F000_F000_F000
+    assert read_u64_be(bytes1, 4 + 16 * 8) == 0
+}
+
+test "generate_flat_chunk exact block states at every Y and heightmaps" {
+    let bedrock: u32 = 85u32
+    let dirt: u32 = 10u32
+    let grass: u32 = 9u32
+    let plains: u32 = 41u32
+    let spec = FlatSpec.classic_overworld(bedrock, dirt, grass, plains)
+    assert spec.surface_y() == -60
+
+    let chunk = generate_flat_chunk(xb_math.ChunkPos.new(2, -3), spec)
+    assert chunk.sections.len() == OVERWORLD_SECTIONS
+    assert chunk.min_y == OVERWORLD_MIN_Y
+    // Only section 0 (-64..-49) has non-air blocks; sections 1..24 stay SingleValue air
+    assert chunk.sections[0].non_empty_block_count == 1024u16
+    for s in 1..OVERWORLD_SECTIONS {
+        assert chunk.sections[s].has_only_air()
+        assert chunk.sections[s].blocks.is_single()
+    }
+    // Check every Y from -64 to 319 at sample corners
+    for off in 0..384 {
+        let y: i32 = off.to_i32() - 64
+        let expected: u32 = if y == -64 {
+            bedrock
+        } else if y == -63 || y == -62 {
+            dirt
+        } else if y == -61 {
+            grass
+        } else {
+            0u32
+        }
+        assert chunk.get_block(0, y, 0) == expected
+        assert chunk.get_block(15, y, 15) == expected
+    }
+    assert chunk.world_surface.first_available(0, 0) == -60
+    assert chunk.motion_blocking.first_available(15, 15) == -60
+    assert chunk.world_surface.bits == 9u8
+    assert chunk.world_surface.data.len() == 37
+}
+
+test "ChunkColumn set_block updates heightmap and recompute_heightmaps matches" {
+    let chunk = generate_void_chunk(xb_math.ChunkPos.new(0, 0), OVERWORLD_MIN_Y, OVERWORLD_SECTIONS, 1u32)
+    assert chunk.world_surface.first_available(4, 7) == -64
+
+    assert chunk.set_block(4, 10, 7, 1u32) == 0u32
+    assert chunk.dirty
+    assert chunk.world_surface.first_available(4, 7) == 11
+    assert chunk.motion_blocking.first_available(4, 7) == 11
+
+    assert chunk.set_block(4, 50, 7, 2u32) == 0u32
+    assert chunk.world_surface.first_available(4, 7) == 51
+
+    // Removing the top block scans down to Y=10 -> first_available 11
+    assert chunk.set_block(4, 50, 7, 0u32) == 2u32
+    assert chunk.world_surface.first_available(4, 7) == 11
+    assert chunk.motion_blocking.first_available(4, 7) == 11
+
+    // Recompute from scratch agrees
+    chunk.world_surface.set_offset(4, 7, 99u32)
+    chunk.recompute_heightmaps()
+    assert chunk.world_surface.first_available(4, 7) == 11
+    assert chunk.motion_blocking.first_available(4, 7) == 11
+
+    // Removing remaining block drops back to min_y (-64)
+    assert chunk.set_block(4, 10, 7, 0u32) == 1u32
+    assert chunk.world_surface.first_available(4, 7) == -64
+}
+
+test "encode_level_chunk_with_light_body byte-exact MC 26.4 wire framing" {
+    let spec = FlatSpec.classic_overworld(85u32, 10u32, 9u32, 41u32)
+    let chunk = generate_flat_chunk(xb_math.ChunkPos.new(3, -2), spec)
+    let out = std.bytes.Bytes.new()
+    encode_level_chunk_with_light_body(chunk, mut out)
+    let b = out.view_of()
+    let at: u64 = 0
+
+    // Chunk coords: i32 BE x=3, z=-2
+    assert read_u32_be(b, at) == 3u32
+    at += 4
+    assert read_u32_be(b, at) == (-2i32).cast_unsigned()
+    at += 4
+
+    // Heightmaps: WORLD_SURFACE(1), MOTION_BLOCKING(4) and MOTION_BLOCKING_NO_LEAVES(5), 37 longs each
+    let (hm_count, at1) = decode_vi(b, at)
+    assert hm_count == 3u32
+    at = at1
+    let (hm1_id, at2) = decode_vi(b, at)
+    assert hm1_id == HEIGHTMAP_TYPE_WORLD_SURFACE
+    let (hm1_len, at3) = decode_vi(b, at2)
+    assert hm1_len == 37u32
+    at = at3 + hm1_len.to_u64() * 8
+
+    let (hm2_id, at4) = decode_vi(b, at)
+    assert hm2_id == HEIGHTMAP_TYPE_MOTION_BLOCKING
+    let (hm2_len, at5) = decode_vi(b, at4)
+    assert hm2_len == 37u32
+    at = at5 + hm2_len.to_u64() * 8
+    let (hm3_id, hm3_at) = decode_vi(b, at)
+    assert hm3_id == HEIGHTMAP_TYPE_MOTION_BLOCKING_NO_LEAVES
+    let (hm3_len, hm3_data) = decode_vi(b, hm3_at)
+    assert hm3_len == 37u32
+    at = hm3_data + hm3_len.to_u64() * 8
+
+    // Section buffer: VarInt(len) + 24 LevelChunkSections
+    let (sec_len, at6) = decode_vi(b, at)
+    at = at6
+    let sec_end = at + sec_len.to_u64()
+    assert read_u16_be(b, at) == 1024u16 // section 0 non_empty_block_count
+    assert read_u16_be(b, at + 2) == 0u16 // section 0 fluid_count
+    assert b[at + 4] == 4u8               // section 0 indirect 4-bit block palette
+    at = sec_end
+
+    // Block entities: VarInt(0)
+    let (be_count, at7) = decode_vi(b, at)
+    assert be_count == 0u32
+    at = at7
+
+    // Light: sky masks and arrays leave out layers at full brightness, which clients assume.
+    let (sky_mask_len, at8) = decode_vi(b, at)
+    assert sky_mask_len == 0u32
+    let (blk_mask_len, at9) = decode_vi(b, at8)
+    assert blk_mask_len == 0u32
+    let (empty_sky_len, at10) = decode_vi(b, at9)
+    assert empty_sky_len == 0u32
+    // All 26 block light layers are dark: bits 0..25 of a trimmed little-endian mask.
+    let (empty_blk_len, at11) = decode_vi(b, at10)
+    assert empty_blk_len == 4u32
+    assert b[at11] == 0xFFu8
+    assert b[at11 + 3] == 0x03u8
+    at = at11 + 4
+    let (sky_arr_count, at12) = decode_vi(b, at)
+    assert sky_arr_count == 0u32
+    at = at12
+
+    // Block light arrays: 0
+    let (blk_arr_count, at13) = decode_vi(b, at)
+    assert blk_arr_count == 0u32
+    assert at13 == b.len()
+}
+
+test "WorldMap and DirtySectionTracker diff-before-send deduplication" {
+    let w = WorldMap.new()
+    let spec = FlatSpec.classic_overworld(85u32, 10u32, 9u32, 41u32)
+    let cp = xb_math.ChunkPos.new(0, 0)
+    assert w.get_or_generate_flat(cp, spec)
+    assert !w.get_or_generate_flat(cp, spec)
+    assert w.chunk_count() == 1
+
+    // Setting same block twice emits 0 changes
+    let p_grass = xb_math.BlockPos.new(5, -61, 7)
+    assert w.set_block(p_grass, 9u32) == 9u32
+    assert w.dirty_tracker.pending_change_count() == 0
+
+    // Setting block -> A -> B emits 1 change (B)
+    let p_air = xb_math.BlockPos.new(2, 64, 3)
+    assert w.set_block(p_air, 1u32) == 0u32
+    assert w.set_block(p_air, 1u32) == 1u32
+    assert w.set_block(p_air, 2u32) == 1u32
+    assert w.dirty_tracker.pending_change_count() == 1
+
+    // Setting block -> A -> original emits 0 changes (full cancellation!)
+    let p_cancel = xb_math.BlockPos.new(4, 64, 5)
+    assert w.set_block(p_cancel, 50u32) == 0u32
+    assert w.dirty_tracker.pending_change_count() == 2
+    assert w.set_block(p_cancel, 0u32) == 50u32
+    assert w.dirty_tracker.pending_change_count() == 1
+
+    let batches = w.drain_dirty_batches()
+    assert batches.len() == 1
+    assert batches[0].section_pos == xb_math.SectionPos.new(0, 4, 0)
+    assert batches[0].changes.len() == 1
+    let ch = batches[0].changes[0]
+    assert ch.local_x() == 2
+    assert ch.local_y() == 0
+    assert ch.local_z() == 3
+    assert ch.state_id == 2u32
+
+    // Verify packet 87 wire framing
+    let pkt = std.bytes.Bytes.new()
+    batches[0].encode_wire(mut pkt)
+    let pb = pkt.view_of()
+    assert read_u64_be(pb, 0).cast_signed() == xb_math.SectionPos.new(0, 4, 0).pack_long()
+    let (cnt, off) = decode_vi(pb, 8)
+    assert cnt == 1u32
+    let (vl, end_off) = decode_vl(pb, off)
+    let expected_packed = (2u64 << 12) | ((2 << 8) | (3 << 4) | 0)
+    assert vl == expected_packed
+    assert end_off == pb.len()
+
+    assert w.drain_dirty_batches().len() == 0
+    assert w.unload_chunk(cp).is_some()
+    assert w.chunk_count() == 0
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_section_get_and_set(mut sec: ChunkSection, new_state: u32) -> u32 {
+    let a = sec.get_block(1, 2, 3)
+    let prev = sec.set_block(1, 2, 3, new_state)
+    let b = sec.get_block(1, 2, 3)
+    a ^ prev ^ b
+}
+
+test "zero-alloc budget on hot ChunkSection.get_block and steady-state set_block" {
+    let sec = ChunkSection.empty(1u32)
+    // Pre-populate Indirect(4) with states 0, 1, 2
+    let _ = sec.set_block(0, 0, 0, 1u32)
+    let _ = sec.set_block(1, 0, 0, 2u32)
+    let _ = sec.set_block(1, 2, 3, 1u32)
+    assert sec.blocks.bits() == 4u8
+
+    // Steady-state get + set with existing palette entry allocates 0 bytes
+    let _ = guarded_section_get_and_set(mut sec, 2u32)
+    assert sec.get_block(1, 2, 3) == 2u32
+    assert sec.non_empty_block_count == 3u16
+    let _ = guarded_section_get_and_set(mut sec, 1u32)
+    assert sec.get_block(1, 2, 3) == 1u32
+    assert sec.non_empty_block_count == 3u16
+}
+
+test "externally loaded exact-size Indirect palette edits ignore private lookup tail" {
+    let words = xb_math.packed_u64_len(4u32, BLOCK_SECTION_ENTRIES)
+    let data: Vec<u64> = Vec.with_capacity(words)
+    for _ in 0..words {
+        data.push(0u64)
+    }
+    let dmut = data.items.slice_mut(0, words)
+    for i in 0..8u64 {
+        xb_math.set_packed_u64(4u32, mut dmut, i, 1u32)
+    }
+    let palette: Vec<u32> = Vec.with_capacity(16)
+    palette.push(0u32)
+    palette.push(7u32)
+    let p = BlockPalette.Indirect { bits: 4u8, palette, data }
+    assert p.count_non_zero() == 8u16
+
+    // Editing an exact-size externally loaded container must append/rebuild the private tail.
+    assert p.set_at_with_direct_bits(100u64, 9u32, DEFAULT_BLOCK_DIRECT_BITS) == 0u32
+    assert p.palette_len() == 3u64
+    assert p.set_at_with_direct_bits(101u64, 7u32, DEFAULT_BLOCK_DIRECT_BITS) == 0u32
+    assert p.palette_len() == 3u64
+    assert p.get_at(100u64) == 9u32
+    assert p.get_at(101u64) == 7u32
+    assert p.count_non_zero() == 10u16
+
+    // Independent exact-size reference without any private lookup tail.
+    let ref_data: Vec<u64> = Vec.with_capacity(words)
+    for _ in 0..words {
+        ref_data.push(0u64)
+    }
+    let rdmut = ref_data.items.slice_mut(0, words)
+    for i in 0..8u64 {
+        xb_math.set_packed_u64(4u32, mut rdmut, i, 1u32)
+    }
+    xb_math.set_packed_u64(4u32, mut rdmut, 100u64, 2u32)
+    xb_math.set_packed_u64(4u32, mut rdmut, 101u64, 1u32)
+    let ref_palette: Vec<u32> = Vec.with_capacity(16)
+    ref_palette.push(0u32)
+    ref_palette.push(7u32)
+    ref_palette.push(9u32)
+    let ref_p = BlockPalette.Indirect { bits: 4u8, palette: ref_palette, data: ref_data }
+
+    let out = std.bytes.Bytes.new()
+    p.encode_wire(mut out)
+    let ref_out = std.bytes.Bytes.new()
+    ref_p.encode_wire(mut ref_out)
+    assert out.len() == p.serialized_size()
+    assert out.len() == ref_out.len()
+    let out_bytes = out.view_of()
+    let ref_bytes = ref_out.view_of()
+    for i in 0..out.len() {
+        assert out_bytes[i] == ref_bytes[i]
+    }
+}
+
+test "externally loaded exact-size Indirect palette resizes through Direct" {
+    let words4 = xb_math.packed_u64_len(4u32, BLOCK_SECTION_ENTRIES)
+    let data: Vec<u64> = Vec.with_capacity(words4)
+    for _ in 0..words4 {
+        data.push(0u64)
+    }
+    let dmut = data.items.slice_mut(0, words4)
+    let palette: Vec<u32> = Vec.with_capacity(256)
+    for i in 0u32..16u32 {
+        palette.push(i * 100u32)
+    }
+    let expected: Vec<u32> = Vec.with_capacity(BLOCK_SECTION_ENTRIES)
+    for i in 0u64..BLOCK_SECTION_ENTRIES {
+        let pid = (i & 15u64).to_u32()
+        xb_math.set_packed_u64(4u32, mut dmut, i, pid)
+        expected.push(pid * 100u32)
+    }
+    let p = BlockPalette.Indirect { bits: 4u8, palette, data }
+
+    // Filling the 4-bit palette forces a 4 -> 5 resize on externally loaded exact-size data.
+    assert p.set_at_with_direct_bits(0u64, 10000u32, DEFAULT_BLOCK_DIRECT_BITS) == 0u32
+    assert p.bits() == 5u8
+    let emut0 = expected.items.slice_mut(0, BLOCK_SECTION_ENTRIES)
+    emut0[0] = 10000u32
+    assert p.count_non_zero() == 3841u16
+
+    let words5 = xb_math.packed_u64_len(5u32, BLOCK_SECTION_ENTRIES)
+    let ref_data: Vec<u64> = Vec.with_capacity(words5)
+    for _ in 0..words5 {
+        ref_data.push(0u64)
+    }
+    let rdmut = ref_data.items.slice_mut(0, words5)
+    for i in 0u64..BLOCK_SECTION_ENTRIES {
+        let pid = if i == 0u64 { 16u32 } else { (i & 15u64).to_u32() }
+        xb_math.set_packed_u64(5u32, mut rdmut, i, pid)
+    }
+    let ref_palette: Vec<u32> = Vec.with_capacity(32)
+    for i in 0u32..16u32 {
+        ref_palette.push(i * 100u32)
+    }
+    ref_palette.push(10000u32)
+    let ref_p = BlockPalette.Indirect { bits: 5u8, palette: ref_palette, data: ref_data }
+
+    let out = std.bytes.Bytes.new()
+    p.encode_wire(mut out)
+    let ref_out = std.bytes.Bytes.new()
+    ref_p.encode_wire(mut ref_out)
+    assert out.len() == p.serialized_size()
+    assert out.len() == ref_out.len()
+    let out_bytes = out.view_of()
+    let ref_bytes = ref_out.view_of()
+    for i in 0..out.len() {
+        assert out_bytes[i] == ref_bytes[i]
+    }
+
+    // Continue until bits 8 is full and the container promotes to Direct.
+    let saw_6 = false
+    let saw_7 = false
+    let saw_8 = false
+    for k in 1u64..241u64 {
+        let idx = (k * 17u64) & 4095u64
+        let state = 10000u32 + k.to_u32()
+        let exp_old = expected[idx]
+        let old = p.set_at_with_direct_bits(idx, state, DEFAULT_BLOCK_DIRECT_BITS)
+        assert old == exp_old
+        let emut = expected.items.slice_mut(0, BLOCK_SECTION_ENTRIES)
+        emut[idx] = state
+        let b = p.bits()
+        if b == 6u8 { saw_6 = true }
+        if b == 7u8 { saw_7 = true }
+        if b == 8u8 { saw_8 = true }
+    }
+    assert saw_6 && saw_7 && saw_8
+    assert p.bits() == DEFAULT_BLOCK_DIRECT_BITS
+    assert p.palette_len() == 0u64
+
+    let ref_count: u32 = 0u32
+    for i in 0..BLOCK_SECTION_ENTRIES {
+        assert p.get_at(i) == expected[i]
+        if expected[i] != 0u32 {
+            ref_count += 1u32
+        }
+    }
+    assert p.count_non_zero() == ref_count.to_u16()
+
+    let direct_words = xb_math.packed_u64_len(DEFAULT_BLOCK_DIRECT_BITS.to_u32(), BLOCK_SECTION_ENTRIES)
+    let direct_data: Vec<u64> = Vec.with_capacity(direct_words)
+    for _ in 0..direct_words {
+        direct_data.push(0u64)
+    }
+    let ddmut = direct_data.items.slice_mut(0, direct_words)
+    for i in 0u64..BLOCK_SECTION_ENTRIES {
+        xb_math.set_packed_u64(DEFAULT_BLOCK_DIRECT_BITS.to_u32(), mut ddmut, i, expected[i])
+    }
+    let ref_direct = BlockPalette.Direct { bits: DEFAULT_BLOCK_DIRECT_BITS, data: direct_data }
+
+    let direct_out = std.bytes.Bytes.new()
+    p.encode_wire(mut direct_out)
+    let ref_direct_out = std.bytes.Bytes.new()
+    ref_direct.encode_wire(mut ref_direct_out)
+    assert direct_out.len() == p.serialized_size()
+    assert direct_out.len() == ref_direct_out.len()
+    let direct_bytes = direct_out.view_of()
+    let ref_direct_bytes = ref_direct_out.view_of()
+    for i in 0..direct_out.len() {
+        assert direct_bytes[i] == ref_direct_bytes[i]
+    }
+}
+
+@overflow(wrap)
+priv fn naive_fnv1a_section(s: ChunkSection) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let prime: u64 = 0x100000001b3u64
+    for ly in 0u64..16u64 {
+        for lz in 0u64..16u64 {
+            for lx in 0u64..16u64 {
+                h = (h ^ s.get_block(lx, ly, lz).to_u64()) * prime
+            }
+        }
+    }
+    h
+}
+
+test "SIMD light checks, set_x4, hash_fnv1a, and quart biome expansion parity" {
+    let full = new_light_layer(0xFFu8)
+    assert is_all_full_light(full.view_of())
+    assert !is_all_zero_light(full.view_of())
+    full[0] = 0xFEu8
+    assert !is_all_full_light(full.view_of())
+    full[0] = 0xFFu8
+    full[2047] = 0xEFu8
+    assert !is_all_full_light(full.view_of())
+
+    let zero = new_light_layer(0x00u8)
+    assert is_all_zero_light(zero.view_of())
+    assert !is_all_full_light(zero.view_of())
+    zero[1024] = 0x01u8
+    assert !is_all_zero_light(zero.view_of())
+
+    // set_x4 updates block counts and matches scalar set_block
+    let s1 = ChunkSection.empty(1u32)
+    let s2 = ChunkSection.empty(1u32)
+    let _ = s1.set_block(0, 0, 0, 1u32)
+    let _ = s2.set_block(0, 0, 0, 1u32)
+    s1.set_x4(4, 2, 3, 7u32)
+    for dx in 0u64..4u64 {
+        let _ = s2.set_block(4 + dx, 2, 3, 7u32)
+    }
+    assert s1.non_empty_block_count == s2.non_empty_block_count
+    assert s1.blocks.hash_fnv1a(0xcbf29ce484222325u64, 0x100000001b3u64) == s2.blocks.hash_fnv1a(0xcbf29ce484222325u64, 0x100000001b3u64)
+    // Verify hash_fnv1a matches naive (y, z, x) loop
+    let h = naive_fnv1a_section(s1)
+    assert s1.blocks.hash_fnv1a(0xcbf29ce484222325u64, 0x100000001b3u64) == h
+
+    // Quart biome expansion exact word check for Indirect bits = 1, 2, 3 and Direct bits = 9
+    let counts: [u32; 4] = [2u32, 4u32, 8u32, 16u32]
+    for ci in 0..4 {
+        let n = counts[ci]
+        let bp = BiomePalette.single(100u32)
+        for q in 0..64u64 {
+            let b = 100u32 + (q.to_u32() % n)
+            let _ = bp.set(q & 3u64, (q >> 4u64) & 3u64, (q >> 2u64) & 3u64, b)
+        }
+        let encoded = std.bytes.Bytes.new()
+        bp.encode_wire(mut encoded)
+        let bbits = bp.bits()
+        if ci < 3 {
+            assert bbits == (ci + 1).to_u8()
+        } else {
+            assert bbits == 9u8
+        }
+        let raw = encoded.view_of()
+        let pos: u64 = 1u64
+        let is_direct = ci == 3
+        let pal: Vec<u32> = Vec.with_capacity(n.to_u64())
+        if !is_direct {
+            let _plen = raw[pos] // varint len < 128
+            pos += 1u64
+            for _ in 0..n {
+                pal.push(raw[pos].to_u32())
+                pos += 1u64
+            }
+        }
+        let vpl = 64u64 / bbits.to_u64()
+        let mask = (1u64 << bbits.to_u64()) - 1u64
+        let words = xb_math.packed_u64_len(bbits.to_u32(), 4096u64)
+        assert encoded.len() == pos + words * 8u64
+        let idx: u64 = 0u64
+        for w in 0..words {
+            let off = pos + w * 8u64
+            let word: u64 = 0u64
+            for bi in 0..8u64 {
+                word = (word << 8u64) | raw[off + bi].to_u64()
+            }
+            for slot in 0..vpl {
+                if idx >= 4096u64 { break }
+                let pid = (word >> (slot * bbits.to_u64())) & mask
+                let got = if is_direct { pid.to_u32() } else { pal[pid] }
+                let lx = idx & 15u64
+                let lz = (idx >> 4u64) & 15u64
+                let ly = (idx >> 8u64) & 15u64
+                let exp = bp.get(lx >> 2u64, ly >> 2u64, lz >> 2u64)
+                assert got == exp
+                idx += 1u64
+            }
+        }
+    }
+}

@@ -1,0 +1,774 @@
+/// Data-oriented `@derive(std.SoA)` mob table with O(1) swap-remove and cold side-maps.
+namespace xb_mobs
+
+/// Hot per-mob simulation row stored contiguously by column inside `MobHot.SoA`.
+@derive(Show, std.SoA)
+pub struct MobHot {
+    pub entity_id: u32,
+    pub kind_id: u8,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    /// Position delta of the previous movement tick.
+    pub last_dx: f64,
+    pub last_dy: f64,
+    pub last_dz: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub hp: f32,
+    pub max_hp: f32,
+    pub hurt_time: u8,
+    pub attack_cooldown: u8,
+    pub fuse_ticks: u8,
+    pub fuse_active: bool,
+    pub target_entity_id: u32,
+    pub no_action_ticks: u32,
+    pub age_ticks: i32,
+    pub love_ticks: u16,
+    pub breed_cooldown: u16,
+    pub anger_ticks: u16,
+    pub persistent: bool,
+    pub on_ground: bool,
+    pub alive: bool,
+}
+
+/// Mutable WitherBoss AI state kept outside the hot SoA row.
+@derive(Copy, Show)
+pub struct WitherMemory {
+    pub target_a: i32,
+    pub target_b: i32,
+    pub target_c: i32,
+    pub next_b: i32,
+    pub next_c: i32,
+    pub idle_b: i32,
+    pub idle_c: i32,
+    pub main_next: i32,
+    pub destroy_blocks: i32,
+    pub invul: i32,
+    pub last_hurt_by: i32,
+    pub nav_has: bool,
+    pub nav_x: f64,
+    pub nav_y: f64,
+    pub nav_z: f64,
+    pub yya: f64,
+    pub zza: f64,
+    pub bar_sent: bool,
+    pub bar_progress: f32,
+    pub look_until: u64,
+    pub look_yaw: f32,
+    pub look_pitch: f32,
+    pub meta_a: i32,
+    pub meta_b: i32,
+    pub meta_c: i32,
+    pub meta_inv: i32,
+    pub meta_ready: bool,
+    pub rng: xb_rng.LegacyRandom,
+}
+
+pub fn WitherMemory.new(seed: i64) -> WitherMemory {
+    WitherMemory {
+        target_a: 0,
+        target_b: 0,
+        target_c: 0,
+        next_b: 0,
+        next_c: 0,
+        idle_b: 0,
+        idle_c: 0,
+        main_next: 0,
+        destroy_blocks: 0,
+        invul: 0,
+        last_hurt_by: 0,
+        nav_has: false,
+        nav_x: 0.0,
+        nav_y: 0.0,
+        nav_z: 0.0,
+        yya: 0.0,
+        zza: 0.0,
+        bar_sent: false,
+        bar_progress: -1.0f32,
+        look_until: 0u64,
+        look_yaw: 0.0f32,
+        look_pitch: 0.0f32,
+        meta_a: 0,
+        meta_b: 0,
+        meta_c: 0,
+        meta_inv: 0,
+        meta_ready: false,
+        rng: xb_rng.LegacyRandom.new(seed),
+    }
+}
+
+/// Per-mob spear charge state (`SpearUseGoal` / `SpearAttack`).
+@derive(Copy, Show)
+pub struct SpearMobState {
+    pub using: bool,
+    pub ticks_used: i32,
+    pub engage_left: i32,
+    pub flee_left: i32,
+    pub away_x: f64,
+    pub away_y: f64,
+    pub away_z: f64,
+    pub aim_yaw: f32,
+    pub aim_pitch: f32,
+    pub has_aim: bool,
+}
+
+pub fn SpearMobState.new() -> SpearMobState {
+    SpearMobState {
+        using: false,
+        ticks_used: 0i32,
+        engage_left: 0i32,
+        flee_left: 0i32,
+        away_x: 0.0,
+        away_y: 0.0,
+        away_z: 0.0,
+        aim_yaw: 0.0f32,
+        aim_pitch: 0.0f32,
+        has_aim: false,
+    }
+}
+
+/// Saved creeper state that differs from the vanilla defaults (`powered=false`,
+/// `ignited=false`, `Fuse=30`, `ExplosionRadius=3`), keyed by entity id.
+@derive(Copy, Show)
+pub struct CreeperState {
+    pub powered: bool,
+    pub ignited: bool,
+    /// `Fuse` (max swell) in ticks; 30 when default.
+    pub fuse_length: u8,
+    /// `ExplosionRadius` before the powered doubling; 3 when default.
+    pub explosion_radius: i32,
+}
+
+pub fn CreeperState.new() -> CreeperState {
+    CreeperState {
+        powered: false,
+        ignited: false,
+        fuse_length: 30u8,
+        explosion_radius: 3i32,
+    }
+}
+
+/// Complete mob world container pairing the contiguous `MobHot.SoA` table with
+/// cold per-mob AI, villager, taming, leash, vehicle, and boss side-maps.
+pub struct MobWorld {
+    pub hot: MobHot.SoA,
+    pub id_to_row: Map<u32, u64>,
+    pub paths: Map<u32, xb_ai.Path>,
+    pub brains: Map<u32, xb_ai.Brain>,
+    pub selectors: Map<u32, xb_ai.GoalSelector>,
+    pub villagers: Map<u32, VillagerData>,
+    /// Sparse creeper-only fields; absent entries use `CreeperState.new()`.
+    pub creeper_states: Map<u32, CreeperState>,
+    pub tame_owners: Map<u32, u32>,
+    /// Tick at which a wild cat or ocelot was first seen; they stay for two minutes.
+    pub first_seen: Map<u32, u64>,
+    pub leashed_to: Map<u32, u32>,
+    pub rider_of: Map<u32, u32>,
+    pub dragon_phase: Map<u32, u8>,
+    /// Active evoker cast spell id (`1` fangs, `2` vexes, `3` wololo), keyed by mob id.
+    pub evoker_cast: Map<u32, u8>,
+    /// Remaining evoker wololo cooldown ticks.
+    pub evoker_wololo_cd: Map<u32, u16>,
+    /// Blue sheep entity ids (`Color == 11`) synced by the server before AI tick.
+    pub blue_sheep: Map<u32, u8>,
+    /// Shulker attack goal countdown ticks.
+    pub shulker_attack_time: Map<u32, u8>,
+    /// Shulker target peek amount synced to server state/metadata.
+    pub shulker_peek: Map<u32, u8>,
+    pub warden_anger: Map<u32, u16>,
+    /// Remaining fire ticks (`Entity.remainingFireTicks`), cleared on despawn.
+    pub fire_ticks: Map<u32, i32>,
+    /// Derived fire-resistance flag synced from the mob's live effects.
+    pub fire_resist: Map<u32, bool>,
+    /// Derived helmet protection flag for daylight burning.
+    pub sun_protected: Map<u32, bool>,
+    /// Remaining air supply for turtle, dolphin and axolotl.
+    pub air_supply: Map<u32, i32>,
+    /// Bee sting state: has stung flag and ticks since stinging.
+    pub bee_has_stung: Map<u32, bool>,
+    pub bee_sting_ticks: Map<u32, u16>,
+    /// Pufferfish `(puff_state, inflate_counter, deflate_timer)`.
+    pub puffer_state: Map<u32, (i32, i32, i32)>,
+    /// Bat ceiling-resting state.
+    pub bat_resting: Map<u32, bool>,
+    /// Conversion tracker state for zombie/husk drowning conversions.
+    pub convert_afflict: Map<u32, i32>,
+    pub convert_time: Map<u32, i32>,
+    /// Per-mob invulnerability window: `(remaining_ticks, last_hurt_raw_damage)`.
+    pub hurt_window: Map<u32, (u8, f32)>,
+    pub hurt_keys_buf: Vec<u32>,
+    /// Equipment-derived armor `(armor_points, toughness)` per mob.
+    pub equipment_armor: Map<u32, (f32, f32)>,
+    /// Equipment-derived main-hand attack damage bonus.
+    pub equipment_attack: Map<u32, f32>,
+    /// Whether the mob currently has a usable ranged weapon.
+    pub equipment_ranged: Map<u32, bool>,
+    /// Full `computeDamageUseDuration` of a kinetic main-hand spear (0 when none).
+    pub equipment_spear_ticks: Map<u32, i32>,
+    /// Spear charge state per mob.
+    pub spear_state: Map<u32, SpearMobState>,
+    /// Last kinetic contact tick keyed by `(attacker << 32) | target`.
+    pub spear_contacts: Map<i64, u64>,
+    /// Attacker a piglin was hurt by, awaiting the next sensor scan.
+    pub provoked_pending: Map<u32, u32>,
+    /// Follow-range override from the spawn bonus.
+    pub follow_range_override: Map<u32, f64>,
+    /// Movement-speed override from horse rolls or baby speed modifiers.
+    pub movement_speed_override: Map<u32, f64>,
+    /// Per-mob status-effect modifiers synced from the live `EffectSet`:
+    /// movement speed multiplier, additive melee damage bonus, damage taken multiplier.
+    pub effect_speed: Map<u32, f64>,
+    pub effect_damage: Map<u32, f32>,
+    pub effect_resist: Map<u32, f32>,
+    /// Per-mob 48-bit Java LCG stream (seeded lazily per entity id).
+    pub entity_rng: Map<u32, xb_rng.LegacyRandom>,
+    pub pathfinder: xb_ai.Pathfinder,
+    /// Walk targets for the next movement step; consumed by it.
+    pub move_intents: Map<u32, MoveIntent>,
+    /// `(last start check tick, chasing)` per melee mob.
+    pub melee_gate: Map<u32, (u64, bool)>,
+    /// Active idle stroll target `(x, y, z, expire_tick)` per mob.
+    pub stroll_targets: Map<u32, (f64, f64, f64, u64)>,
+    /// Tick until which a mob keeps its current random-look heading.
+    pub look_until: Map<u32, u64>,
+    /// Blocks fallen since the mob last stood; absent while standing.
+    pub fall_distance: Map<u32, f64>,
+    /// Per-mob age in ticks since spawn (tracked for the wither's regeneration).
+    pub tick_counts: Map<u32, u32>,
+    /// Withers currently inside their invulnerable spawn shield (`Invul` > 0).
+    pub wither_invul: Map<u32, u32>,
+    /// Per-wither AI state.
+    pub wither_state: Map<u32, WitherMemory>,
+    /// Wither death positions awaiting the nether-star spawn.
+    pub wither_deaths: Vec<(u32, f64, f64, f64)>,
+    /// Wither-dropped stars with the reference's extended age lifetime.
+    pub wither_stars: Map<i32, u32>,
+    priv box_buf: Vec<MobBox>,
+    priv push_buf: Vec<i64>,
+    pub next_entity_id: u32,
+}
+
+pub fn MobWorld.new() -> MobWorld {
+    MobWorld {
+        hot: MobHot.SoA.new(),
+        id_to_row: Map.new(),
+        paths: Map.new(),
+        brains: Map.new(),
+        selectors: Map.new(),
+        villagers: Map.new(),
+        creeper_states: Map.new(),
+        tame_owners: Map.new(),
+        first_seen: Map.new(),
+        leashed_to: Map.new(),
+        rider_of: Map.new(),
+        dragon_phase: Map.new(),
+        evoker_cast: Map.new(),
+        evoker_wololo_cd: Map.new(),
+        blue_sheep: Map.new(),
+        shulker_attack_time: Map.new(),
+        shulker_peek: Map.new(),
+        warden_anger: Map.new(),
+        fire_ticks: Map.new(),
+        fire_resist: Map.new(),
+        sun_protected: Map.new(),
+        air_supply: Map.new(),
+        bee_has_stung: Map.new(),
+        bee_sting_ticks: Map.new(),
+        puffer_state: Map.new(),
+        bat_resting: Map.new(),
+        convert_afflict: Map.new(),
+        convert_time: Map.new(),
+        hurt_window: Map.new(),
+        hurt_keys_buf: Vec.with_capacity(16),
+        equipment_armor: Map.new(),
+        equipment_attack: Map.new(),
+        equipment_ranged: Map.new(),
+        equipment_spear_ticks: Map.new(),
+        spear_state: Map.new(),
+        spear_contacts: Map.new(),
+        provoked_pending: Map.new(),
+        follow_range_override: Map.new(),
+        movement_speed_override: Map.new(),
+        effect_speed: Map.new(),
+        effect_damage: Map.new(),
+        effect_resist: Map.new(),
+        entity_rng: Map.new(),
+        pathfinder: xb_ai.Pathfinder.new(64u32),
+        move_intents: Map.new(),
+        melee_gate: Map.new(),
+        stroll_targets: Map.new(),
+        look_until: Map.new(),
+        fall_distance: Map.new(),
+        tick_counts: Map.new(),
+        wither_invul: Map.new(),
+        wither_state: Map.new(),
+        wither_deaths: [],
+        wither_stars: Map.new(),
+        box_buf: [],
+        push_buf: [],
+        next_entity_id: 1u32,
+    }
+}
+
+pub fn MobWorld.with_capacity(cap: u64) -> MobWorld {
+    MobWorld {
+        hot: MobHot.SoA.with_capacity(cap),
+        id_to_row: Map.with_capacity(cap),
+        paths: Map.new(),
+        brains: Map.new(),
+        selectors: Map.new(),
+        villagers: Map.new(),
+        creeper_states: Map.new(),
+        tame_owners: Map.new(),
+        first_seen: Map.new(),
+        leashed_to: Map.new(),
+        rider_of: Map.new(),
+        dragon_phase: Map.new(),
+        evoker_cast: Map.new(),
+        evoker_wololo_cd: Map.new(),
+        blue_sheep: Map.new(),
+        shulker_attack_time: Map.new(),
+        shulker_peek: Map.new(),
+        warden_anger: Map.new(),
+        fire_ticks: Map.new(),
+        fire_resist: Map.new(),
+        sun_protected: Map.new(),
+        air_supply: Map.new(),
+        bee_has_stung: Map.new(),
+        bee_sting_ticks: Map.new(),
+        puffer_state: Map.new(),
+        bat_resting: Map.new(),
+        convert_afflict: Map.new(),
+        convert_time: Map.new(),
+        hurt_window: Map.new(),
+        hurt_keys_buf: Vec.with_capacity(16),
+        equipment_armor: Map.new(),
+        equipment_attack: Map.new(),
+        equipment_ranged: Map.new(),
+        equipment_spear_ticks: Map.new(),
+        spear_state: Map.new(),
+        spear_contacts: Map.new(),
+        provoked_pending: Map.new(),
+        follow_range_override: Map.new(),
+        movement_speed_override: Map.new(),
+        effect_speed: Map.new(),
+        effect_damage: Map.new(),
+        effect_resist: Map.new(),
+        entity_rng: Map.new(),
+        pathfinder: xb_ai.Pathfinder.new(64u32),
+        move_intents: Map.new(),
+        melee_gate: Map.new(),
+        stroll_targets: Map.new(),
+        look_until: Map.new(),
+        fall_distance: Map.new(),
+        tick_counts: Map.new(),
+        wither_invul: Map.new(),
+        wither_state: Map.new(),
+        wither_deaths: [],
+        wither_stars: Map.new(),
+        box_buf: [],
+        push_buf: [],
+        next_entity_id: 1u32,
+    }
+}
+
+/// Remaining fire ticks on `entity_id` (0 when absent or not burning).
+pub fn MobWorld.fire_ticks_of(m: MobWorld, entity_id: u32) -> i32 {
+    m.fire_ticks.lookup(entity_id) ?? 0i32
+}
+
+/// Sets the remaining fire ticks on `entity_id`; non-positive clears them.
+pub fn MobWorld.set_fire_ticks(mut m: MobWorld, entity_id: u32, ticks: i32) -> bool {
+    if !m.id_to_row.contains(entity_id) {
+        return false
+    }
+    if ticks > 0 {
+        m.fire_ticks.insert(entity_id, ticks)
+    } else {
+        let _ = m.fire_ticks.remove(entity_id)
+    }
+    true
+}
+
+/// Ignites `entity_id` for `ticks` keeping the longer of the existing and new time.
+pub fn MobWorld.ignite_fire_ticks(mut m: MobWorld, entity_id: u32, ticks: i32) -> bool {
+    if !m.id_to_row.contains(entity_id) {
+        return false
+    }
+    if ticks > 0 {
+        let cur = m.fire_ticks.lookup(entity_id) ?? 0i32
+        if ticks > cur {
+            m.fire_ticks.insert(entity_id, ticks)
+        }
+    }
+    true
+}
+
+pub fn MobWorld.len(m: MobWorld) -> u64 {
+    m.hot.len()
+}
+
+pub fn MobWorld.is_empty(m: MobWorld) -> bool {
+    m.hot.len() == 0
+}
+
+pub fn MobWorld.row_of(m: MobWorld, entity_id: u32) -> Option<u64> {
+    m.id_to_row.lookup(entity_id)
+}
+
+pub fn MobWorld.contains(m: MobWorld, entity_id: u32) -> bool {
+    m.id_to_row.contains(entity_id)
+}
+
+pub fn MobWorld.kind_of(m: MobWorld, entity_id: u32) -> Option<MobKind> {
+    let .Some(row) = m.id_to_row.lookup(entity_id) else { return .None }
+    let v = m.hot.view_of()
+    if row >= m.hot.len() {
+        return .None
+    }
+    MobKind.from_id(v.kind_id[row])
+}
+
+pub fn MobWorld.pos_of(m: MobWorld, entity_id: u32) -> Option<(f64, f64, f64)> {
+    let .Some(row) = m.id_to_row.lookup(entity_id) else { return .None }
+    let v = m.hot.view_of()
+    if row >= m.hot.len() {
+        return .None
+    }
+    .Some((v.x[row], v.y[row], v.z[row]))
+}
+
+pub fn MobWorld.hp_of(m: MobWorld, entity_id: u32) -> Option<f32> {
+    let .Some(row) = m.id_to_row.lookup(entity_id) else { return .None }
+    let v = m.hot.view_of()
+    if row >= m.hot.len() {
+        return .None
+    }
+    .Some(v.hp[row])
+}
+
+pub fn MobWorld.set_pos(
+    mut m: MobWorld,
+    entity_id: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> bool {
+    let .Some(row) = m.id_to_row.lookup(entity_id) else { return false }
+    if row >= m.hot.len() {
+        return false
+    }
+    let v = m.hot.view_of_mut()
+    v.x[row] = x
+    v.y[row] = y
+    v.z[row] = z
+    true
+}
+
+pub fn MobWorld.set_love(mut m: MobWorld, entity_id: u32, love_ticks: u16) -> bool {
+    let .Some(row) = m.id_to_row.lookup(entity_id) else { return false }
+    if row >= m.hot.len() {
+        return false
+    }
+    let v = m.hot.view_of_mut()
+    v.love_ticks[row] = love_ticks
+    true
+}
+
+pub fn MobWorld.set_idle_ticks(mut m: MobWorld, entity_id: u32, ticks: u32) {
+    if m.id_to_row.lookup(entity_id) is .Some(row) {
+        let v = m.hot.view_of_mut()
+        v.no_action_ticks[row] = ticks
+    }
+}
+
+pub fn MobWorld.set_persistent(mut m: MobWorld, entity_id: u32, persistent: bool) -> bool {
+    let .Some(row) = m.id_to_row.lookup(entity_id) else { return false }
+    if row >= m.hot.len() {
+        return false
+    }
+    let v = m.hot.view_of_mut()
+    v.persistent[row] = persistent
+    true
+}
+
+/// Creeper fields of `entity_id`; defaults when it has no sparse entry.
+pub fn MobWorld.creeper_state_of(m: MobWorld, entity_id: u32) -> CreeperState {
+    match m.creeper_states.lookup(entity_id) {
+        .Some(cs) => cs,
+        .None => CreeperState.new(),
+    }
+}
+
+/// Replaces the sparse creeper state, dropping the entry when every field is default.
+pub fn MobWorld.set_creeper_state(mut m: MobWorld, entity_id: u32, cs: CreeperState) {
+    if cs.powered || cs.ignited || cs.fuse_length != 30u8 || cs.explosion_radius != 3i32 {
+        m.creeper_states.insert(entity_id, cs)
+    } else {
+        let _ = m.creeper_states.remove(entity_id)
+    }
+}
+
+/// Synced `DATA_SWELL_DIR` value for a creeper (`-1` idle, `1` swelling).
+pub fn MobWorld.creeper_swell_dir(m: MobWorld, entity_id: u32) -> i32 {
+    let .Some(row) = m.id_to_row.lookup(entity_id) else { return -1i32 }
+    if row >= m.hot.len() {
+        return -1i32
+    }
+    let v = m.hot.view_of()
+    if v.fuse_active[row] { 1i32 } else { -1i32 }
+}
+
+/// Builds a default priority-ordered `xb_ai.GoalSelector` suited to `kind`.
+pub fn default_selector_for_kind(kind: MobKind) -> xb_ai.GoalSelector {
+    let gs = xb_ai.GoalSelector.with_capacity(6)
+    let spec = mob_spec(kind)
+    if spec.is_vehicle {
+        return gs
+    }
+    gs.add_goal(0, .Float, xb_ai.GOAL_FLAG_JUMP)
+    if spec.category == .Monster && !MobKind.is_neutral(kind) {
+        if MobKind.is_ranged(kind) {
+            gs.add_goal(2, .RangedBowAttack, xb_ai.GOAL_FLAG_MOVE | xb_ai.GOAL_FLAG_LOOK)
+        } else {
+            gs.add_goal(2, .MeleeAttack, xb_ai.GOAL_FLAG_MOVE | xb_ai.GOAL_FLAG_LOOK)
+        }
+        gs.add_goal(3, .NearestAttackableTarget, xb_ai.GOAL_FLAG_TARGET)
+        gs.add_goal(6, .RandomStroll, xb_ai.GOAL_FLAG_MOVE)
+        gs.add_goal(7, .LookAtPlayer, xb_ai.GOAL_FLAG_LOOK)
+    } else if MobKind.is_neutral(kind) {
+        gs.add_goal(1, .HurtByTarget, xb_ai.GOAL_FLAG_TARGET)
+        gs.add_goal(2, .MeleeAttack, xb_ai.GOAL_FLAG_MOVE | xb_ai.GOAL_FLAG_LOOK)
+        gs.add_goal(5, .RandomStroll, xb_ai.GOAL_FLAG_MOVE)
+        gs.add_goal(6, .LookAtPlayer, xb_ai.GOAL_FLAG_LOOK)
+    } else {
+        gs.add_goal(1, .Panic, xb_ai.GOAL_FLAG_MOVE)
+        if spec.can_breed {
+            gs.add_goal(2, .Breed, xb_ai.GOAL_FLAG_MOVE)
+        }
+        gs.add_goal(5, .RandomStroll, xb_ai.GOAL_FLAG_MOVE)
+        gs.add_goal(6, .LookAtPlayer, xb_ai.GOAL_FLAG_LOOK)
+    }
+    gs
+}
+
+priv fn insert_mob_internal(
+    mut m: MobWorld,
+    kind: MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+    persistent: bool,
+    age_ticks: i32,
+) -> u32 {
+    let spec = mob_spec(kind)
+    let id = m.next_entity_id
+    m.next_entity_id += 1u32
+    let row = m.hot.len()
+    m.hot.push(MobHot {
+        entity_id: id,
+        kind_id: kind.to_id(),
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vy: 0.0,
+        vz: 0.0,
+        last_dx: 0.0,
+        last_dy: 0.0,
+        last_dz: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        hp: spec.max_hp,
+        max_hp: spec.max_hp,
+        hurt_time: 0u8,
+        attack_cooldown: 0u8,
+        fuse_ticks: 0u8,
+        fuse_active: false,
+        target_entity_id: 0u32,
+        no_action_ticks: 0u32,
+        age_ticks,
+        love_ticks: 0u16,
+        breed_cooldown: 0u16,
+        anger_ticks: 0u16,
+        persistent: persistent || spec.is_boss || spec.is_vehicle,
+        on_ground: false,
+        alive: true,
+    })
+    m.id_to_row.insert(id, row)
+    if !spec.is_vehicle {
+        m.selectors.insert(id, default_selector_for_kind(kind))
+    }
+    if kind == .Villager {
+        m.brains.insert(id, xb_ai.Brain.new())
+        m.villagers.insert(id, VillagerData.new(.None))
+    } else if kind == .EnderDragon {
+        m.dragon_phase.insert(id, 0u8)
+    } else if kind == .Warden {
+        m.warden_anger.insert(id, 0u16)
+    }
+    id
+}
+
+/// Deterministic per-entity SplitMix64 seed for a mob's 48-bit `LegacyRandom` stream.
+@overflow(wrap)
+pub fn mob_rng_seed(entity_id: u32) -> i64 {
+    let h = (entity_id.to_u64() ^ 0x9E3779B97F4A7C15u64).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let mixed = (h ^ (h >> 30)).wrapping_mul(0x94D049BB133111EBu64)
+    (mixed ^ (mixed >> 31)).cast_signed()
+}
+
+/// Spawns an adult mob of `kind` at `(x, y, z)` and returns its entity ID.
+pub fn MobWorld.spawn_mob(
+    mut m: MobWorld,
+    kind: MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> u32 {
+    insert_mob_internal(mut m, kind, x, y, z, false, 0)
+}
+
+/// Spawns a persistent (despawn-immune) adult mob of `kind` at `(x, y, z)`.
+pub fn MobWorld.spawn_mob_persistent(
+    mut m: MobWorld,
+    kind: MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> u32 {
+    insert_mob_internal(mut m, kind, x, y, z, true, 0)
+}
+
+/// Spawns a baby mob (`age_ticks = -24000`) of `kind` at `(x, y, z)`.
+pub fn MobWorld.spawn_baby(
+    mut m: MobWorld,
+    kind: MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> u32 {
+    insert_mob_internal(mut m, kind, x, y, z, false, -24000)
+}
+
+/// Spawns a villager with the specified `profession` at `(x, y, z)`.
+pub fn MobWorld.spawn_villager(
+    mut m: MobWorld,
+    profession: VillagerProfession,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> u32 {
+    let id = insert_mob_internal(mut m, .Villager, x, y, z, true, 0)
+    m.villagers.insert(id, VillagerData.new(profession))
+    id
+}
+
+/// O(1) swap-remove of `entity_id`, keeping `id_to_row` and all side-maps strictly consistent.
+pub fn MobWorld.despawn_mob(mut m: MobWorld, entity_id: u32) -> bool {
+    let .Some(row) = m.id_to_row.remove(entity_id) else { return false }
+    let len = m.hot.len()
+    if row >= len {
+        return false
+    }
+    let last_idx = len - 1
+    let moved_id: Option<u32> = if row != last_idx {
+        let v = m.hot.view_of()
+        .Some(v.entity_id[last_idx])
+    } else {
+        .None
+    }
+    let _ = m.hot.swap_remove(row) catch {
+        std.NotFound => {
+            m.id_to_row.insert(entity_id, row)
+            return false
+        },
+    }
+    if moved_id is .Some(mid) {
+        m.id_to_row.insert(mid, row)
+    }
+    let _ = m.paths.remove(entity_id)
+    let _ = m.brains.remove(entity_id)
+    let _ = m.selectors.remove(entity_id)
+    let _ = m.villagers.remove(entity_id)
+    let _ = m.creeper_states.remove(entity_id)
+    let _ = m.stroll_targets.remove(entity_id)
+    let _ = m.look_until.remove(entity_id)
+    let _ = m.tame_owners.remove(entity_id)
+    let _ = m.first_seen.remove(entity_id)
+    let _ = m.leashed_to.remove(entity_id)
+    let _ = m.rider_of.remove(entity_id)
+    let _ = m.dragon_phase.remove(entity_id)
+    let _ = m.warden_anger.remove(entity_id)
+    let _ = m.fire_ticks.remove(entity_id)
+    let _ = m.fire_resist.remove(entity_id)
+    let _ = m.sun_protected.remove(entity_id)
+    let _ = m.air_supply.remove(entity_id)
+    let _ = m.bee_has_stung.remove(entity_id)
+    let _ = m.bee_sting_ticks.remove(entity_id)
+    let _ = m.puffer_state.remove(entity_id)
+    let _ = m.bat_resting.remove(entity_id)
+    let _ = m.convert_afflict.remove(entity_id)
+    let _ = m.convert_time.remove(entity_id)
+    let _ = m.hurt_window.remove(entity_id)
+    let _ = m.equipment_armor.remove(entity_id)
+    let _ = m.equipment_attack.remove(entity_id)
+    let _ = m.equipment_ranged.remove(entity_id)
+    let _ = m.equipment_spear_ticks.remove(entity_id)
+    let _ = m.spear_state.remove(entity_id)
+    let _ = m.provoked_pending.remove(entity_id)
+    let _ = m.follow_range_override.remove(entity_id)
+    let _ = m.movement_speed_override.remove(entity_id)
+    let _ = m.effect_speed.remove(entity_id)
+    let _ = m.effect_damage.remove(entity_id)
+    let _ = m.effect_resist.remove(entity_id)
+    let _ = m.entity_rng.remove(entity_id)
+    let _ = m.move_intents.remove(entity_id)
+    let _ = m.melee_gate.remove(entity_id)
+    let _ = m.fall_distance.remove(entity_id)
+    let _ = m.tick_counts.remove(entity_id)
+    let _ = m.wither_invul.remove(entity_id)
+    let _ = m.wither_state.remove(entity_id)
+    true
+}
+
+/// Counts active mobs per `MobCategory` into a 7-element `Vec<u32>`.
+pub fn MobWorld.count_by_category(m: MobWorld) -> Vec<u32> {
+    let counts: Vec<u32> = Vec.with_capacity(MOB_CATEGORY_COUNT)
+    for _ in 0..MOB_CATEGORY_COUNT {
+        counts.push(0u32)
+    }
+    let v = m.hot.view_of()
+    let n = m.hot.len()
+    for i in 0..n {
+        if v.alive[i] {
+            if MobKind.from_id(v.kind_id[i]) is .Some(kind) {
+                let idx = mob_spec(kind).category.index()
+                counts[idx] += 1u32
+            }
+        }
+    }
+    counts
+}
+
+/// Counts active mobs belonging to `category`.
+pub fn MobWorld.count_in_category(m: MobWorld, category: MobCategory) -> u32 {
+    let target_cat = category
+    let count: u32 = 0u32
+    let v = m.hot.view_of()
+    let n = m.hot.len()
+    for i in 0..n {
+        if v.alive[i] {
+            if MobKind.from_id(v.kind_id[i]) is .Some(kind) {
+                if mob_spec(kind).category == target_cat {
+                    count += 1u32
+                }
+            }
+        }
+    }
+    count
+}

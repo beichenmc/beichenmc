@@ -1,0 +1,1057 @@
+/// Unified configuration loader for XBeichen:
+/// precedence `CLI > server.toml > server.properties > Paper YAML > defaults`.
+/// CLI overrides are applied by the server binary after `load_file_config`.
+/// `http_test_loopback` and `http_live` are CLI/runtime only and never read from files.
+namespace xb_config
+
+pub const SERVER_TOML_FILE: str = "server.toml"
+pub const SERVER_PROPERTIES_FILE: str = "server.properties"
+pub const PAPER_GLOBAL_FILE: str = "config/paper-global.yml"
+pub const PAPER_WORLD_DEFAULTS_FILE: str = "config/paper-world-defaults.yml"
+
+pub const DEFAULT_RCON_PORT: u16 = 25575u16
+pub const MIN_VIEW_DISTANCE: i64 = 1i64
+pub const MAX_VIEW_DISTANCE: i64 = 16i64
+pub const MIN_SIMULATION_DISTANCE: i64 = 1i64
+pub const MAX_SIMULATION_DISTANCE: i64 = 32i64
+pub const MIN_COMPRESSION_THRESHOLD: i64 = -1i64
+pub const MAX_COMPRESSION_THRESHOLD: i64 = 2_097_151i64
+pub const MIN_MAX_PLAYERS: i64 = 1i64
+pub const MAX_MAX_PLAYERS: i64 = 2_147_483_647i64
+pub const MAX_SPAWN_PROTECTION: i64 = 30_000_000i64
+pub const MAX_SHIELD_BLOCKING_DELAY: i64 = 72_000i64
+pub const MIN_VELOCITY_SECRET_BYTES: u64 = 16u64
+pub const MAX_SECRET_FILE_BYTES: u64 = 65_536u64
+pub const MAX_CONFIG_FILE_BYTES: u64 = 1_048_576u64
+pub const SECRET_PLACEHOLDER: str = "__SET_ON_DEPLOY__"
+
+pub const DEFAULT_SERVER_TOML: str = "# XBeichen server configuration (server.toml)\n# Precedence: CLI > server.toml > server.properties > config/paper-*.yml > defaults\n\nbind = \"127.0.0.1\"\nport = 25565\nmotd = \"XBeichen (血染北辰) MC 26.4\"\nmax_players = 100\nview_distance = 4\n# simulation_distance = 4\ncompression_threshold = 256\ndifficulty = \"normal\"\ngamemode = \"survival\"\npvp = true\nonline_mode = false\nspawn_protection = 0\n# white_list = false\n\n# Proxy forwarding: \"none\" or { velocity_secret_file = \"forwarding.secret\" }\nforwarding = \"none\"\n# forwarding = { velocity_secret_file = \"forwarding.secret\", trusted_proxies = [\"127.0.0.1\"] }\n\n[rcon]\nenabled = false\nport = 25575\npassword = \"\"\n\n[native_plugins]\nenabled = false\naddons = []\n"
+
+@derive(Copy, Eq, Show)
+pub enum ForwardingMode {
+    None
+    Modern
+}
+
+priv enum SecretSource {
+    None
+    Inline(str)
+    File(str)
+}
+
+pub struct LoadedFileConfig {
+    pub work_dir: str
+    pub config_dir: str
+    pub config_path: Option<str>
+    pub bind_ip: Option<u32>
+    pub port: Option<u16>
+    pub motd: Option<str>
+    pub brand: Option<str>
+    pub max_players: Option<u32>
+    pub max_connections: Option<u64>
+    pub view_distance: Option<u8>
+    pub simulation_distance: Option<u8>
+    pub compression_threshold: Option<i32>
+    pub world_dir: Option<str>
+    pub level_name: Option<str>
+    pub world_seed: Option<i64>
+    pub flat_world: Option<bool>
+    pub hardcore: Option<bool>
+    pub difficulty: Option<u8>
+    pub gamemode: Option<u8>
+    pub pvp: Option<bool>
+    pub online_mode: Option<bool>
+    pub spawn_protection: Option<u32>
+    pub toml_white_list: Option<bool>
+    pub toml_enforce_whitelist: Option<bool>
+    pub forwarding: Option<ForwardingMode>
+    pub velocity_secret: Option<str>
+    pub trusted_proxies: Option<Vec<str>>
+    pub paper_velocity_online_mode: Option<bool>
+    pub paper_per_player_mob_spawns: Option<bool>
+    pub paper_allow_player_cramming_damage: Option<bool>
+    pub paper_shield_blocking_delay: Option<u32>
+    pub prevent_unloaded_moves: bool
+    pub max_auto_save_chunks_per_tick: Option<u64>
+    pub rcon_enabled: Option<bool>
+    pub rcon_bind_ip: Option<u32>
+    pub rcon_port: Option<u16>
+    pub rcon_password: Option<str>
+    pub plugin_dir: Option<str>
+    pub native_plugins_enabled: Option<bool>
+    pub native_plugin_dir: Option<str>
+    pub native_plugins: Option<Vec<str>>
+}
+
+priv struct MergeState {
+    out: LoadedFileConfig
+    secret_src: SecretSource
+    paper_velocity_enabled: Option<bool>
+    paper_velocity_secret: Option<str>
+}
+
+priv fn cfg_new_state(move work_dir: str, move config_dir: str, move config_path: Option<str>) -> MergeState {
+    MergeState {
+        out: LoadedFileConfig {
+            work_dir: move work_dir,
+            config_dir: move config_dir,
+            config_path: move config_path,
+            bind_ip: .None,
+            port: .None,
+            motd: .None,
+            brand: .None,
+            max_players: .None,
+            max_connections: .None,
+            view_distance: .None,
+            simulation_distance: .None,
+            compression_threshold: .None,
+            world_dir: .None,
+            level_name: .None,
+            world_seed: .None,
+            flat_world: .None,
+            hardcore: .None,
+            difficulty: .None,
+            gamemode: .None,
+            pvp: .None,
+            online_mode: .None,
+            spawn_protection: .None,
+            toml_white_list: .None,
+            toml_enforce_whitelist: .None,
+            forwarding: .None,
+            velocity_secret: .None,
+            trusted_proxies: .None,
+            paper_velocity_online_mode: .None,
+            paper_per_player_mob_spawns: .None,
+            paper_allow_player_cramming_damage: .None,
+            paper_shield_blocking_delay: .None,
+            prevent_unloaded_moves: false,
+            max_auto_save_chunks_per_tick: .None,
+            rcon_enabled: .None,
+            rcon_bind_ip: .None,
+            rcon_port: .None,
+            rcon_password: .None,
+            plugin_dir: .None,
+            native_plugins_enabled: .None,
+            native_plugin_dir: .None,
+            native_plugins: .None,
+        },
+        secret_src: .None,
+        paper_velocity_enabled: .None,
+        paper_velocity_secret: .None,
+    }
+}
+
+priv fn cfg_ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    let res: Result<str, str> = try {
+        .Ok(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Ok(s.clone()),
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => s.clone(),
+    }
+}
+
+priv fn cfg_is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn cfg_is_valid_ipv6(s: str) -> bool {
+    if s.is_empty() || s.len() > 45u64 || !s.contains(":") {
+        return false
+    }
+    if s.starts_with(":") && !s.starts_with("::") {
+        return false
+    }
+    if s.ends_with(":") && !s.ends_with("::") {
+        return false
+    }
+    let double_count: u64 = 0u64
+    let i: u64 = 0u64
+    let groups: u64 = 0u64
+    let cur_len: u64 = 0u64
+    let n = s.len()
+    let has_ipv4_tail = false
+    while i < n {
+        let b = s.byte(i)
+        if b == ':' {
+            if i + 1u64 < n && s.byte(i + 1u64) == ':' {
+                double_count += 1u64
+                if double_count > 1u64 {
+                    return false
+                }
+                if cur_len > 0u64 {
+                    groups += 1u64
+                    cur_len = 0u64
+                }
+                i += 2u64
+                continue
+            }
+            if cur_len == 0u64 {
+                return false
+            }
+            groups += 1u64
+            cur_len = 0u64
+            i += 1u64
+            continue
+        }
+        if b == '.' {
+            let tail_start = if i >= cur_len { i - cur_len } else { 0u64 }
+            let tail: view str = s[tail_start..n]
+            let v4_ok: bool = try {
+                let _ = std.sys.Ipv4Addr.parse(tail.to_owned())?
+                true
+            } catch {
+                std.Malformed { .. } => false,
+            }
+            if !v4_ok {
+                return false
+            }
+            has_ipv4_tail = true
+            groups += 2u64
+            cur_len = 0u64
+            break
+        }
+        if !cfg_is_hex(b) {
+            return false
+        }
+        cur_len += 1u64
+        if cur_len > 4u64 {
+            return false
+        }
+        i += 1u64
+    }
+    if !has_ipv4_tail && cur_len > 0u64 {
+        groups += 1u64
+    }
+    if double_count == 1u64 {
+        groups < 8u64
+    } else {
+        groups == 8u64
+    }
+}
+
+priv fn cfg_parse_ipv4_bits(raw: str, source: str, key: str) -> Result<u32, str> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .Ok(0u32)
+    }
+    if cfg_ascii_lower(t) == "localhost" {
+        return .Ok(2_130_706_433u32)
+    }
+    let res: Result<u32, str> = try {
+        .Ok(std.sys.Ipv4Addr.parse(t)?.bits())
+    } catch {
+        _ => .Err("$source: invalid IPv4 address for $key"),
+    }
+    res
+}
+
+priv fn cfg_validate_ip_literal(raw: str, source: str, key: str) -> Result<(), str> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .Err("$source: empty IP address in $key")
+    }
+    let v4_ok: bool = try {
+        let _ = std.sys.Ipv4Addr.parse(t)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if v4_ok || cfg_is_valid_ipv6(t) {
+        .Ok(())
+    } else {
+        .Err("$source: invalid IP address in $key")
+    }
+}
+
+priv fn cfg_effective_work_dir(work_dir: str) -> str {
+    let t = work_dir.trim()
+    if t.is_empty() { "." } else { work_dir.clone() }
+}
+
+pub fn cfg_parent_dir(path: str) -> str {
+    let len = path.len()
+    while len > 1u64 && path.byte(len - 1u64) == '/' {
+        len -= 1u64
+    }
+    let trimmed: view str = path[0u64..len]
+    let cut = trimmed.len()
+    for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) == '/' {
+            cut = i
+        }
+    }
+    if cut == trimmed.len() {
+        "."
+    } else if cut == 0u64 {
+        "/"
+    } else {
+        let parent: view str = path[0u64..cut]
+        parent.to_owned()
+    }
+}
+
+pub fn cfg_join_path(base: str, child: str) -> str {
+    if child.starts_with("/") {
+        return child.clone()
+    }
+    if base.is_empty() || base == "." {
+        return child.clone()
+    }
+    if base.ends_with("/") {
+        "$base$child"
+    } else {
+        "$base/$child"
+    }
+}
+
+priv fn cfg_validate_range(v: i64, lo: i64, hi: i64, source: str, key: str) -> Result<i64, str> {
+    if v < lo || v > hi {
+        .Err("$source: $key must be in $lo..=$hi")
+    } else {
+        .Ok(v)
+    }
+}
+
+priv fn cfg_parse_strict_i64(raw: str, source: str, key: str) -> Result<i64, str> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .Err("$source: empty integer for $key")
+    }
+    let s = if t.len() > 1u64 && t.byte(0u64) == '+' && t.byte(1u64) >= '0' && t.byte(1u64) <= '9' {
+        t[1u64..t.len()].clone()
+    } else {
+        t.clone()
+    }
+    let res: Result<i64, str> = try {
+        .Ok(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .Err("$source: invalid integer for $key"),
+        std.Overflow { .. } => .Err("$source: integer out of range for $key"),
+    }
+    res
+}
+
+priv fn cfg_parse_strict_bool(raw: str, source: str, key: str) -> Result<bool, str> {
+    let low = cfg_ascii_lower(raw.trim())
+    if low == "true" {
+        .Ok(true)
+    } else if low == "false" {
+        .Ok(false)
+    } else {
+        .Err("$source: invalid boolean for $key (expected true or false)")
+    }
+}
+
+/// Parses Minecraft `level-seed`: valid signed 64-bit decimal parses directly;
+/// any other non-empty text hashes with Java `String.hashCode()` widened to `i64`.
+pub fn parse_level_seed(raw: str) -> Option<i64> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let s = if t.len() > 1u64 && t.byte(0u64) == '+' && t.byte(1u64) >= '0' && t.byte(1u64) <= '9' {
+        t[1u64..t.len()].clone()
+    } else {
+        t.clone()
+    }
+    let num_opt: Option<i64> = try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match num_opt {
+        .Some(v) => .Some(v),
+        .None => .Some(xb_rng.java_string_hash(t).to_i64()),
+    }
+}
+
+/// Parses Minecraft difficulty (`peaceful|easy|normal|hard` or `0..=3`).
+pub fn parse_difficulty_str(raw: str, source: str, key: str) -> Result<u8, str> {
+    let low = cfg_ascii_lower(raw.trim())
+    if low == "peaceful" || low == "0" {
+        .Ok(0u8)
+    } else if low == "easy" || low == "1" {
+        .Ok(1u8)
+    } else if low == "normal" || low == "2" {
+        .Ok(2u8)
+    } else if low == "hard" || low == "3" {
+        .Ok(3u8)
+    } else {
+        .Err("$source: invalid $key (expected peaceful, easy, normal, hard, or 0..=3)")
+    }
+}
+
+/// Parses Minecraft gamemode (`survival|creative|adventure|spectator` or `0..=3`).
+pub fn parse_gamemode_str(raw: str, source: str, key: str) -> Result<u8, str> {
+    let low = cfg_ascii_lower(raw.trim())
+    if low == "survival" || low == "0" {
+        .Ok(0u8)
+    } else if low == "creative" || low == "1" {
+        .Ok(1u8)
+    } else if low == "adventure" || low == "2" {
+        .Ok(2u8)
+    } else if low == "spectator" || low == "3" {
+        .Ok(3u8)
+    } else {
+        .Err("$source: invalid $key (expected survival, creative, adventure, spectator, or 0..=3)")
+    }
+}
+
+priv fn cfg_validate_path_value(raw: str, source: str, key: str) -> Result<str, str> {
+    if raw.trim().is_empty() {
+        return .Err("$source: $key must not be empty")
+    }
+    for i in 0u64..raw.len() {
+        if raw.byte(i) == 0u8 {
+            return .Err("$source: $key contains a NUL byte")
+        }
+    }
+    .Ok(raw.clone())
+}
+
+priv fn cfg_trim_trailing_newlines(s: str) -> view str from s {
+    let end = s.len()
+    while end > 0u64 {
+        let b = s.byte(end - 1u64)
+        if b == '\n' || b == '\r' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end]
+}
+
+priv fn cfg_validate_velocity_secret(secret: str, origin: str) -> Result<str, str> {
+    let trimmed = cfg_trim_trailing_newlines(secret)
+    if trimmed.len() < MIN_VELOCITY_SECRET_BYTES {
+        return .Err("$origin: velocity secret is empty or too short (minimum ${MIN_VELOCITY_SECRET_BYTES} bytes)")
+    }
+    if trimmed.contains(SECRET_PLACEHOLDER) {
+        return .Err("$origin: velocity secret still contains the $SECRET_PLACEHOLDER placeholder")
+    }
+    .Ok(trimmed.to_owned())
+}
+
+priv fn cfg_read_required_bounded(path: str, max_bytes: u64, label: str) -> Result<str, str> needs { std.sys.Fs } {
+    // Stat and read through a single descriptor. Follow deployment symlinks,
+    // but never block on a FIFO or allocate an unbounded replacement file.
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, max_bytes)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("$label: cannot read regular file (maximum $max_bytes bytes): $path"),
+    }
+    try {
+        .Ok(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .Err("$label is not valid UTF-8: $path"),
+    }
+}
+
+priv fn cfg_read_optional_bounded(path: str, max_bytes: u64, label: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let ex_res: Result<bool, str> = try {
+        .Ok(std.sys.Fs.exists(path)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("$label: cannot access file: $path"),
+    }
+    if !ex_res? {
+        return .Ok(.None)
+    }
+    let text = cfg_read_required_bounded(path, max_bytes, label)?
+    .Ok(.Some(move text))
+}
+
+/// CLI and TOML secret files use the same bounded, nonblocking reader.
+pub fn read_velocity_secret_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    cfg_read_required_bounded(path, MAX_SECRET_FILE_BYTES, "velocity secret file")
+}
+
+priv fn cfg_apply_paper_global(mut st: MergeState, text: str) -> Result<(), str> {
+    let doc = parse_yaml(text, PAPER_GLOBAL_FILE)?
+    if yaml_get_path(doc, ["proxies", "velocity", "enabled"]) is .Some(nid) {
+        let b = match yaml_get_bool_strict(doc, nid) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("$PAPER_GLOBAL_FILE: proxies.velocity.enabled: $e"),
+        }
+        st.paper_velocity_enabled = .Some(b)
+    }
+    if yaml_get_path(doc, ["proxies", "velocity", "secret"]) is .Some(nid) {
+        let s = match yaml_get_str_strict(doc, nid) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("$PAPER_GLOBAL_FILE: proxies.velocity.secret: $e"),
+        }
+        st.paper_velocity_secret = .Some(move s)
+    }
+    if yaml_get_path(doc, ["proxies", "velocity", "online-mode"]) is .Some(nid) {
+        let b = match yaml_get_bool_strict(doc, nid) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("$PAPER_GLOBAL_FILE: proxies.velocity.online-mode: $e"),
+        }
+        st.out.paper_velocity_online_mode = .Some(b)
+    }
+    if st.paper_velocity_enabled is .Some(true) {
+        st.out.forwarding = .Some(.Modern)
+        match st.paper_velocity_secret {
+            .Some(sec) => { st.secret_src = .Inline(sec.clone()) },
+            .None => { st.secret_src = .Inline("") },
+        }
+    } else if st.paper_velocity_enabled is .Some(false) {
+        st.out.forwarding = .Some(.None)
+        st.secret_src = .None
+    }
+    .Ok(())
+}
+
+priv fn cfg_apply_paper_world(mut st: MergeState, text: str) -> Result<(), str> {
+    let doc = parse_yaml(text, PAPER_WORLD_DEFAULTS_FILE)?
+    if yaml_get_path(doc, ["chunks", "prevent-moving-into-unloaded-chunks"]) is .Some(nid) {
+        st.out.prevent_unloaded_moves = match yaml_get_bool_strict(doc, nid) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("$PAPER_WORLD_DEFAULTS_FILE: chunks.prevent-moving-into-unloaded-chunks: $e"),
+        }
+    }
+    if yaml_get_path(doc, ["chunks", "max-auto-save-chunks-per-tick"]) is .Some(nid) {
+        let n = match yaml_get_i64_strict(doc, nid) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("$PAPER_WORLD_DEFAULTS_FILE: chunks.max-auto-save-chunks-per-tick: $e"),
+        }
+        let limit = cfg_validate_range(n, -2_147_483_648i64, 2_147_483_647i64, PAPER_WORLD_DEFAULTS_FILE, "chunks.max-auto-save-chunks-per-tick")?
+        st.out.max_auto_save_chunks_per_tick = .Some(if limit < 1 { 1u64 } else { limit.to_u64() })
+    }
+    if yaml_get_path(doc, ["entities", "spawning", "per-player-mob-spawns"]) is .Some(nid) {
+        let b = match yaml_get_bool_strict(doc, nid) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("$PAPER_WORLD_DEFAULTS_FILE: entities.spawning.per-player-mob-spawns: $e"),
+        }
+        st.out.paper_per_player_mob_spawns = .Some(b)
+    }
+    if yaml_get_path(doc, ["collisions", "allow-player-cramming-damage"]) is .Some(nid) {
+        let b = match yaml_get_bool_strict(doc, nid) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("$PAPER_WORLD_DEFAULTS_FILE: collisions.allow-player-cramming-damage: $e"),
+        }
+        st.out.paper_allow_player_cramming_damage = .Some(b)
+    }
+    if yaml_get_path(doc, ["misc", "shield-blocking-delay"]) is .Some(nid) {
+        let v = match yaml_get_i64_strict(doc, nid) {
+            .Ok(n) => n,
+            .Err(e) => return .Err("$PAPER_WORLD_DEFAULTS_FILE: misc.shield-blocking-delay: $e"),
+        }
+        let ok_v = cfg_validate_range(v, 0i64, MAX_SHIELD_BLOCKING_DELAY, PAPER_WORLD_DEFAULTS_FILE, "misc.shield-blocking-delay")?
+        st.out.paper_shield_blocking_delay = .Some(ok_v.to_u32())
+    }
+    .Ok(())
+}
+
+priv fn cfg_flat_world(raw: str, source: str) -> Result<bool, str> {
+    match cfg_ascii_lower(raw.trim()) {
+        "minecraft:flat" | "flat" => .Ok(true),
+        "" | "minecraft:normal" | "normal" | "default" | "minecraft:default" => .Ok(false),
+        _ => .Err("$source: unsupported level type (expected minecraft:normal or minecraft:flat)"),
+    }
+}
+
+priv fn cfg_apply_properties(mut st: MergeState, text: str) -> Result<(), str> {
+    let doc = parse_properties(text)?
+    for i in 0u64..doc.entries.len() {
+        let key = doc.entries[i].key
+        let val = doc.entries[i].value
+        if key == "server-ip" {
+            let ip = cfg_parse_ipv4_bits(val, SERVER_PROPERTIES_FILE, "server-ip")?
+            st.out.bind_ip = .Some(ip)
+        } else if key == "server-port" {
+            let n = cfg_parse_strict_i64(val, SERVER_PROPERTIES_FILE, "server-port")?
+            let ok_n = cfg_validate_range(n, 0i64, 65_535i64, SERVER_PROPERTIES_FILE, "server-port")?
+            st.out.port = .Some(ok_n.to_u16())
+        } else if key == "motd" {
+            st.out.motd = .Some(val.clone())
+        } else if key == "max-players" {
+            let n = cfg_parse_strict_i64(val, SERVER_PROPERTIES_FILE, "max-players")?
+            let ok_n = cfg_validate_range(n, MIN_MAX_PLAYERS, MAX_MAX_PLAYERS, SERVER_PROPERTIES_FILE, "max-players")?
+            st.out.max_players = .Some(ok_n.to_u32())
+        } else if key == "view-distance" {
+            let n = cfg_parse_strict_i64(val, SERVER_PROPERTIES_FILE, "view-distance")?
+            let ok_n = cfg_validate_range(n, MIN_VIEW_DISTANCE, MAX_VIEW_DISTANCE, SERVER_PROPERTIES_FILE, "view-distance")?
+            st.out.view_distance = .Some(ok_n.to_u8())
+        } else if key == "simulation-distance" {
+            let n = cfg_parse_strict_i64(val, SERVER_PROPERTIES_FILE, "simulation-distance")?
+            let ok_n = cfg_validate_range(n, MIN_SIMULATION_DISTANCE, MAX_SIMULATION_DISTANCE, SERVER_PROPERTIES_FILE, "simulation-distance")?
+            st.out.simulation_distance = .Some(ok_n.to_u8())
+        } else if key == "level-seed" {
+            if parse_level_seed(val) is .Some(seed) {
+                st.out.world_seed = .Some(seed)
+            }
+        } else if key == "level-type" {
+            st.out.flat_world = .Some(cfg_flat_world(val, SERVER_PROPERTIES_FILE)?)
+        } else if key == "level-name" {
+            let cleaned = cfg_validate_path_value(val.trim(), SERVER_PROPERTIES_FILE, "level-name")?
+            st.out.world_dir = .Some(cfg_join_path(st.out.work_dir, cleaned))
+            st.out.level_name = .Some(move cleaned)
+        } else if key == "difficulty" {
+            st.out.difficulty = .Some(parse_difficulty_str(val, SERVER_PROPERTIES_FILE, "difficulty")?)
+        } else if key == "gamemode" {
+            st.out.gamemode = .Some(parse_gamemode_str(val, SERVER_PROPERTIES_FILE, "gamemode")?)
+        } else if key == "pvp" {
+            st.out.pvp = .Some(cfg_parse_strict_bool(val, SERVER_PROPERTIES_FILE, "pvp")?)
+        } else if key == "online-mode" {
+            st.out.online_mode = .Some(cfg_parse_strict_bool(val, SERVER_PROPERTIES_FILE, "online-mode")?)
+        } else if key == "enable-rcon" {
+            st.out.rcon_enabled = .Some(cfg_parse_strict_bool(val, SERVER_PROPERTIES_FILE, "enable-rcon")?)
+        } else if key == "rcon.port" {
+            let n = cfg_parse_strict_i64(val, SERVER_PROPERTIES_FILE, "rcon.port")?
+            let ok_n = cfg_validate_range(n, 0i64, 65_535i64, SERVER_PROPERTIES_FILE, "rcon.port")?
+            st.out.rcon_port = .Some(ok_n.to_u16())
+        } else if key == "rcon.password" {
+            st.out.rcon_password = .Some(val.clone())
+        } else if key == "white-list" {
+            // Validate strictly; intentionally NOT applied to ServerConfig.white_list
+            // because `access_control.blood` already loads `white-list` from server.properties.
+            let _ = cfg_parse_strict_bool(val, SERVER_PROPERTIES_FILE, "white-list")?
+        } else if key == "spawn-protection" {
+            let n = cfg_parse_strict_i64(val, SERVER_PROPERTIES_FILE, "spawn-protection")?
+            let ok_n = cfg_validate_range(n, 0i64, MAX_SPAWN_PROTECTION, SERVER_PROPERTIES_FILE, "spawn-protection")?
+            st.out.spawn_protection = .Some(ok_n.to_u32())
+        } else if key == "network-compression-threshold" {
+            let n = cfg_parse_strict_i64(val, SERVER_PROPERTIES_FILE, "network-compression-threshold")?
+            let ok_n = cfg_validate_range(n, MIN_COMPRESSION_THRESHOLD, MAX_COMPRESSION_THRESHOLD, SERVER_PROPERTIES_FILE, "network-compression-threshold")?
+            st.out.compression_threshold = .Some(ok_n.to_i32())
+        } else if key == "hardcore" {
+            st.out.hardcore = .Some(cfg_parse_strict_bool(val, SERVER_PROPERTIES_FILE, "hardcore")?)
+        }
+    }
+    .Ok(())
+}
+
+priv fn cfg_toml_require_str(doc: TomlDoc, node_id: u64, key: str) -> Result<str, str> {
+    let .Some(s) = toml_get_str(doc, node_id) else {
+        return .Err("$SERVER_TOML_FILE: $key must be a string")
+    }
+    .Ok(move s)
+}
+
+priv fn cfg_toml_require_bool(doc: TomlDoc, node_id: u64, key: str) -> Result<bool, str> {
+    let .Some(b) = toml_get_bool(doc, node_id) else {
+        return .Err("$SERVER_TOML_FILE: $key must be a boolean")
+    }
+    .Ok(b)
+}
+
+priv fn cfg_toml_require_i64(doc: TomlDoc, node_id: u64, key: str) -> Result<i64, str> {
+    let .Some(v) = toml_get_i64(doc, node_id) else {
+        return .Err("$SERVER_TOML_FILE: $key must be an integer")
+    }
+    .Ok(v)
+}
+
+priv fn cfg_apply_toml_forwarding(mut st: MergeState, doc: TomlDoc, node_id: u64) -> Result<(), str> {
+    if toml_get_str(doc, node_id) is .Some(mode) {
+        if mode == "none" {
+            st.out.forwarding = .Some(.None)
+            st.out.trusted_proxies = .None
+            st.secret_src = .None
+            return .Ok(())
+        }
+        return .Err("$SERVER_TOML_FILE: unknown forwarding mode (expected \"none\" or { velocity_secret_file = \"...\" })")
+    }
+    if !toml_is_table(doc, node_id) {
+        return .Err("$SERVER_TOML_FILE: forwarding must be \"none\" or a table with velocity_secret_file")
+    }
+    let .Some(sf_id) = toml_get_child(doc, node_id, "velocity_secret_file") else {
+        return .Err("$SERVER_TOML_FILE: forwarding table requires velocity_secret_file")
+    }
+    let sf_raw = cfg_toml_require_str(doc, sf_id, "forwarding.velocity_secret_file")?
+    let sf_clean = cfg_validate_path_value(sf_raw, SERVER_TOML_FILE, "forwarding.velocity_secret_file")?
+    let trusted: Option<Vec<str>> = .None
+    if toml_get_child(doc, node_id, "trusted_proxies") is .Some(tp_id) {
+        let addrs = match toml_get_str_array(doc, tp_id) {
+            .Ok(xs) => xs,
+            .Err(_) => return .Err("$SERVER_TOML_FILE: forwarding.trusted_proxies must be an array of IP strings"),
+        }
+        if addrs.is_empty() {
+            return .Err("$SERVER_TOML_FILE: forwarding.trusted_proxies must not be empty; omit it to accept any source")
+        }
+        let clean_addrs: Vec<str> = Vec.with_capacity(addrs.len())
+        for i in 0u64..addrs.len() {
+            cfg_validate_ip_literal(addrs[i], SERVER_TOML_FILE, "forwarding.trusted_proxies")?
+            clean_addrs.push(addrs[i].trim())
+        }
+        trusted = .Some(move clean_addrs)
+    }
+    let resolved = cfg_join_path(st.out.config_dir, sf_clean)
+    st.out.forwarding = .Some(.Modern)
+    st.out.trusted_proxies = move trusted
+    st.secret_src = .File(move resolved)
+    .Ok(())
+}
+
+priv fn cfg_apply_toml_rcon(mut st: MergeState, doc: TomlDoc, tbl_id: u64) -> Result<(), str> {
+    if !toml_is_table(doc, tbl_id) {
+        return .Err("$SERVER_TOML_FILE: [rcon] must be a table")
+    }
+    if toml_get_child(doc, tbl_id, "enabled") is .Some(nid) {
+        st.out.rcon_enabled = .Some(cfg_toml_require_bool(doc, nid, "rcon.enabled")?)
+    }
+    if toml_get_child(doc, tbl_id, "port") is .Some(nid) {
+        let n = cfg_toml_require_i64(doc, nid, "rcon.port")?
+        let ok_n = cfg_validate_range(n, 0i64, 65_535i64, SERVER_TOML_FILE, "rcon.port")?
+        st.out.rcon_port = .Some(ok_n.to_u16())
+    }
+    if toml_get_child(doc, tbl_id, "password") is .Some(nid) {
+        st.out.rcon_password = .Some(cfg_toml_require_str(doc, nid, "rcon.password")?)
+    }
+    if toml_get_child(doc, tbl_id, "bind") is .Some(nid) {
+        let b_str = cfg_toml_require_str(doc, nid, "rcon.bind")?
+        st.out.rcon_bind_ip = .Some(cfg_parse_ipv4_bits(b_str, SERVER_TOML_FILE, "rcon.bind")?)
+    }
+    .Ok(())
+}
+
+priv fn cfg_apply_toml_native_plugins(mut st: MergeState, doc: TomlDoc, tbl_id: u64) -> Result<(), str> {
+    if !toml_is_table(doc, tbl_id) {
+        return .Err("$SERVER_TOML_FILE: [native_plugins] must be a table")
+    }
+    if toml_get_child(doc, tbl_id, "enabled") is .Some(nid) {
+        st.out.native_plugins_enabled = .Some(cfg_toml_require_bool(doc, nid, "native_plugins.enabled")?)
+    }
+    if toml_get_child(doc, tbl_id, "dir") is .Some(nid) {
+        let d_raw = cfg_toml_require_str(doc, nid, "native_plugins.dir")?
+        let d_clean = cfg_validate_path_value(d_raw, SERVER_TOML_FILE, "native_plugins.dir")?
+        st.out.native_plugin_dir = .Some(cfg_join_path(st.out.work_dir, d_clean))
+    }
+    if toml_get_child(doc, tbl_id, "addons") is .Some(nid) {
+        let addons = match toml_get_str_array(doc, nid) {
+            .Ok(xs) => xs,
+            .Err(_) => return .Err("$SERVER_TOML_FILE: native_plugins.addons must be an array of strings"),
+        }
+        st.out.native_plugins = .Some(move addons)
+    }
+    .Ok(())
+}
+
+priv fn cfg_apply_toml(mut st: MergeState, text: str) -> Result<(), str> {
+    let doc = parse_toml(text)?
+    let root = doc.root
+
+    if toml_get_child(doc, root, "bind") is .Some(nid) {
+        let b_str = cfg_toml_require_str(doc, nid, "bind")?
+        st.out.bind_ip = .Some(cfg_parse_ipv4_bits(b_str, SERVER_TOML_FILE, "bind")?)
+    }
+    if toml_get_child(doc, root, "port") is .Some(nid) {
+        let n = cfg_toml_require_i64(doc, nid, "port")?
+        let ok_n = cfg_validate_range(n, 0i64, 65_535i64, SERVER_TOML_FILE, "port")?
+        st.out.port = .Some(ok_n.to_u16())
+    }
+    if toml_get_child(doc, root, "motd") is .Some(nid) {
+        st.out.motd = .Some(cfg_toml_require_str(doc, nid, "motd")?)
+    }
+    if toml_get_child(doc, root, "brand") is .Some(nid) {
+        let brand = cfg_toml_require_str(doc, nid, "brand")?
+        if brand.len() > 32767u64 {
+            return .Err("$SERVER_TOML_FILE: brand is too long")
+        }
+        st.out.brand = .Some(move brand)
+    }
+    if toml_get_child(doc, root, "max_connections") is .Some(nid) {
+        let n = cfg_toml_require_i64(doc, nid, "max_connections")?
+        if n < 0i64 {
+            return .Err("$SERVER_TOML_FILE: max_connections must not be negative")
+        }
+        st.out.max_connections = .Some(n.to_u64())
+    }
+    if toml_get_child(doc, root, "max_players") is .Some(nid) {
+        let n = cfg_toml_require_i64(doc, nid, "max_players")?
+        let ok_n = cfg_validate_range(n, MIN_MAX_PLAYERS, MAX_MAX_PLAYERS, SERVER_TOML_FILE, "max_players")?
+        st.out.max_players = .Some(ok_n.to_u32())
+    }
+    if toml_get_child(doc, root, "view_distance") is .Some(nid) {
+        let n = cfg_toml_require_i64(doc, nid, "view_distance")?
+        let ok_n = cfg_validate_range(n, MIN_VIEW_DISTANCE, MAX_VIEW_DISTANCE, SERVER_TOML_FILE, "view_distance")?
+        st.out.view_distance = .Some(ok_n.to_u8())
+    }
+    if toml_get_child(doc, root, "simulation_distance") is .Some(nid) {
+        let n = cfg_toml_require_i64(doc, nid, "simulation_distance")?
+        let ok_n = cfg_validate_range(n, MIN_SIMULATION_DISTANCE, MAX_SIMULATION_DISTANCE, SERVER_TOML_FILE, "simulation_distance")?
+        st.out.simulation_distance = .Some(ok_n.to_u8())
+    }
+    if toml_get_child(doc, root, "compression_threshold") is .Some(nid) {
+        let n = cfg_toml_require_i64(doc, nid, "compression_threshold")?
+        let ok_n = cfg_validate_range(n, MIN_COMPRESSION_THRESHOLD, MAX_COMPRESSION_THRESHOLD, SERVER_TOML_FILE, "compression_threshold")?
+        st.out.compression_threshold = .Some(ok_n.to_i32())
+    }
+    if toml_get_child(doc, root, "world_dir") is .Some(nid) {
+        let w_raw = cfg_toml_require_str(doc, nid, "world_dir")?
+        let w_clean = cfg_validate_path_value(w_raw, SERVER_TOML_FILE, "world_dir")?
+        st.out.world_dir = .Some(cfg_join_path(st.out.work_dir, w_clean))
+    }
+    if toml_get_child(doc, root, "level_type") is .Some(nid) {
+        let raw = cfg_toml_require_str(doc, nid, "level_type")?
+        st.out.flat_world = .Some(cfg_flat_world(raw, SERVER_TOML_FILE)?)
+    }
+    if toml_get_child(doc, root, "level_seed") is .Some(nid) {
+        if toml_get_i64(doc, nid) is .Some(v) {
+            st.out.world_seed = .Some(v)
+        } else if toml_get_str(doc, nid) is .Some(s) {
+            if parse_level_seed(s) is .Some(seed) {
+                st.out.world_seed = .Some(seed)
+            }
+        } else {
+            return .Err("$SERVER_TOML_FILE: level_seed must be an integer or string")
+        }
+    }
+    if toml_get_child(doc, root, "difficulty") is .Some(nid) {
+        let d: u8 = if toml_get_str(doc, nid) is .Some(s) {
+            parse_difficulty_str(s, SERVER_TOML_FILE, "difficulty")?
+        } else if toml_get_i64(doc, nid) is .Some(v) {
+            let ok_v = cfg_validate_range(v, 0i64, 3i64, SERVER_TOML_FILE, "difficulty")?
+            ok_v.to_u8()
+        } else {
+            return .Err("$SERVER_TOML_FILE: difficulty must be a string or integer 0..=3")
+        }
+        st.out.difficulty = .Some(d)
+    }
+    if toml_get_child(doc, root, "gamemode") is .Some(nid) {
+        let gm: u8 = if toml_get_str(doc, nid) is .Some(s) {
+            parse_gamemode_str(s, SERVER_TOML_FILE, "gamemode")?
+        } else if toml_get_i64(doc, nid) is .Some(v) {
+            let ok_v = cfg_validate_range(v, 0i64, 3i64, SERVER_TOML_FILE, "gamemode")?
+            ok_v.to_u8()
+        } else {
+            return .Err("$SERVER_TOML_FILE: gamemode must be a string or integer 0..=3")
+        }
+        st.out.gamemode = .Some(gm)
+    }
+    if toml_get_child(doc, root, "hardcore") is .Some(nid) {
+        st.out.hardcore = .Some(cfg_toml_require_bool(doc, nid, "hardcore")?)
+    }
+    if toml_get_child(doc, root, "pvp") is .Some(nid) {
+        st.out.pvp = .Some(cfg_toml_require_bool(doc, nid, "pvp")?)
+    }
+    if toml_get_child(doc, root, "online_mode") is .Some(nid) {
+        st.out.online_mode = .Some(cfg_toml_require_bool(doc, nid, "online_mode")?)
+    }
+    if toml_get_child(doc, root, "white_list") is .Some(nid) {
+        st.out.toml_white_list = .Some(cfg_toml_require_bool(doc, nid, "white_list")?)
+    }
+    if toml_get_child(doc, root, "enforce_whitelist") is .Some(nid) {
+        st.out.toml_enforce_whitelist = .Some(cfg_toml_require_bool(doc, nid, "enforce_whitelist")?)
+    }
+    if toml_get_child(doc, root, "spawn_protection") is .Some(nid) {
+        let n = cfg_toml_require_i64(doc, nid, "spawn_protection")?
+        let ok_n = cfg_validate_range(n, 0i64, MAX_SPAWN_PROTECTION, SERVER_TOML_FILE, "spawn_protection")?
+        st.out.spawn_protection = .Some(ok_n.to_u32())
+    }
+    if toml_get_child(doc, root, "forwarding") is .Some(nid) {
+        cfg_apply_toml_forwarding(mut st, doc, nid)?
+    }
+    if toml_get_child(doc, root, "plugins_dir") is .Some(nid) {
+        let p_raw = cfg_toml_require_str(doc, nid, "plugins_dir")?
+        let p_clean = cfg_validate_path_value(p_raw, SERVER_TOML_FILE, "plugins_dir")?
+        st.out.plugin_dir = .Some(cfg_join_path(st.out.work_dir, p_clean))
+    }
+    if toml_get_child(doc, root, "rcon") is .Some(nid) {
+        cfg_apply_toml_rcon(mut st, doc, nid)?
+    }
+    if toml_get_child(doc, root, "native_plugins") is .Some(nid) {
+        cfg_apply_toml_native_plugins(mut st, doc, nid)?
+    }
+    if toml_get_child(doc, root, "session_server_url") is .Some(nid) {
+        let url = cfg_toml_require_str(doc, nid, "session_server_url")?
+        if !url.is_empty() && !url.starts_with("https://") && !url.starts_with("http://") {
+            return .Err("$SERVER_TOML_FILE: session_server_url must start with https:// or http://")
+        }
+    }
+    // `http_test_loopback` and `http_live` are intentionally ignored (CLI/runtime only).
+    .Ok(())
+}
+
+priv fn cfg_finalize(move st: MergeState, resolve_velocity_secret: bool) -> Result<LoadedFileConfig, str> {
+    if st.out.hardcore is .Some(true) {
+        st.out.difficulty = .Some(3u8)
+    }
+
+    let is_modern = match st.out.forwarding {
+        .Some(.Modern) => true,
+        _ => false,
+    }
+    if is_modern && resolve_velocity_secret {
+        let secret_val = match st.secret_src {
+            .Inline(sec) => cfg_validate_velocity_secret(sec, "Velocity forwarding")?,
+            .File(_) => return .Err("velocity secret file must be loaded via load_file_config"),
+            .None => return .Err("Velocity forwarding requires a secret"),
+        }
+        st.out.velocity_secret = .Some(move secret_val)
+    } else {
+        st.out.velocity_secret = .Some("")
+    }
+    .Ok(move st.out)
+}
+
+/// Pure in-memory merge for unit tests (precedence: TOML > properties > Paper > defaults).
+/// Rejects `forwarding = { velocity_secret_file = ... }` because no `Fs` is provided.
+pub fn merge_config_texts(
+    work_dir: str,
+    config_dir: str,
+    toml_text: Option<str>,
+    props_text: Option<str>,
+    paper_global_text: Option<str>,
+    paper_world_text: Option<str>,
+) -> Result<LoadedFileConfig, str> {
+    let eff_work = cfg_effective_work_dir(work_dir)
+    let eff_cfg = if config_dir.trim().is_empty() { eff_work.clone() } else { config_dir.clone() }
+    let st = cfg_new_state(move eff_work, move eff_cfg, .None)
+    if paper_global_text is .Some(pg) {
+        cfg_apply_paper_global(mut st, pg)?
+    }
+    if paper_world_text is .Some(pw) {
+        cfg_apply_paper_world(mut st, pw)?
+    }
+    if props_text is .Some(pt) {
+        cfg_apply_properties(mut st, pt)?
+    }
+    if toml_text is .Some(tt) {
+        cfg_apply_toml(mut st, tt)?
+    }
+    cfg_finalize(move st, true)
+}
+
+/// Loads `config/paper-global.yml`, `config/paper-world-defaults.yml`,
+/// `server.properties`, and `server.toml` (explicit `config_path` as supplied,
+/// missing explicit returns `.Err`; default `<work_dir>/server.toml` is optional).
+/// Precedence: `TOML > properties > Paper > defaults`.
+/// Leave credentials to the caller if the CLI has supplied a different secret or
+/// explicitly turned off forwarding; do not even open an overridden secret file.
+pub fn load_file_config(work_dir: str, config_path: Option<str>, resolve_velocity_secret: bool) -> Result<LoadedFileConfig, str> needs { std.sys.Fs } {
+    let eff_work = cfg_effective_work_dir(work_dir)
+    let toml_text: Option<str> = .None
+    let config_dir = eff_work.clone()
+    let used_config_path: Option<str> = .None
+
+    match config_path {
+        .Some(explicit) => {
+            if explicit.trim().is_empty() {
+                return .Err("config path must not be empty")
+            }
+            let ex_res: Result<bool, str> = try {
+                .Ok(std.sys.Fs.exists(explicit)?)
+            } catch {
+                std.sys.IoError { .. } => .Err("config file cannot be accessed: $explicit"),
+            }
+            if !ex_res? {
+                return .Err("config file not found: $explicit")
+            }
+            let txt = cfg_read_required_bounded(explicit, MAX_CONFIG_FILE_BYTES, SERVER_TOML_FILE)?
+            toml_text = .Some(move txt)
+            config_dir = cfg_parent_dir(explicit)
+            used_config_path = .Some(explicit.clone())
+        },
+        .None => {
+            let def_path = cfg_join_path(eff_work, SERVER_TOML_FILE)
+            toml_text = cfg_read_optional_bounded(def_path, MAX_CONFIG_FILE_BYTES, SERVER_TOML_FILE)?
+            if toml_text.is_some() {
+                used_config_path = .Some(move def_path)
+            }
+        },
+    }
+
+    let pg_path = cfg_join_path(eff_work, PAPER_GLOBAL_FILE)
+    let pw_path = cfg_join_path(eff_work, PAPER_WORLD_DEFAULTS_FILE)
+    let props_path = cfg_join_path(eff_work, SERVER_PROPERTIES_FILE)
+
+    let paper_global_text = cfg_read_optional_bounded(pg_path, MAX_CONFIG_FILE_BYTES, PAPER_GLOBAL_FILE)?
+    let paper_world_text = cfg_read_optional_bounded(pw_path, MAX_CONFIG_FILE_BYTES, PAPER_WORLD_DEFAULTS_FILE)?
+    let props_text = cfg_read_optional_bounded(props_path, MAX_CONFIG_FILE_BYTES, SERVER_PROPERTIES_FILE)?
+
+    let st = cfg_new_state(move eff_work, move config_dir, move used_config_path)
+    if paper_global_text is .Some(pg) {
+        cfg_apply_paper_global(mut st, pg)?
+    }
+    if paper_world_text is .Some(pw) {
+        cfg_apply_paper_world(mut st, pw)?
+    }
+    if props_text is .Some(pt) {
+        cfg_apply_properties(mut st, pt)?
+    }
+    if toml_text is .Some(tt) {
+        cfg_apply_toml(mut st, tt)?
+    }
+
+    if resolve_velocity_secret && st.out.forwarding is .Some(.Modern) {
+        if st.secret_src is .File(path) {
+            let raw = read_velocity_secret_file(path)?
+            st.secret_src = .Inline(move raw)
+        }
+    }
+    cfg_finalize(move st, resolve_velocity_secret)
+}
+
+/// Use an exclusive open rather than an existence check followed by replacement:
+/// even a dangling symlink or a concurrent writer must not be overwritten.
+priv fn cfg_create_new(path: str, text: str, keep_existing: bool) -> Result<(), str> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, .CreateNew)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Exists {
+                if keep_existing { return .Ok(()) }
+                return .Err("refusing to overwrite existing config file: $path")
+            }
+            return .Err("cannot create config file: $path")
+        },
+    }
+    let bytes = std.bytes.Bytes.with_capacity(text.len())
+    bytes.push_str(text)
+    let written: Result<(), str> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("cannot write config file: $path"),
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("cannot close config file: $path"),
+    }
+    written
+}
+
+/// Writes a usable default `server.toml` without overwriting any existing file or secret.
+pub fn generate_config_file(work_dir: str, config_path: Option<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let eff_work = cfg_effective_work_dir(work_dir)
+    let target = match config_path {
+        .Some(explicit) => {
+            if explicit.trim().is_empty() {
+                return .Err("config path must not be empty")
+            }
+            explicit.clone()
+        },
+        .None => cfg_join_path(eff_work, SERVER_TOML_FILE),
+    }
+    let parent = cfg_parent_dir(target)
+    try {
+        if parent != "." && parent != "/" {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+        if eff_work != "." && eff_work != "/" && eff_work != parent {
+            std.sys.Fs.make_dir_all(eff_work)?
+        }
+    } catch {
+        std.sys.IoError { .. } => return .Err("cannot create config directory"),
+    }
+    cfg_create_new(target, DEFAULT_SERVER_TOML, false)?
+    // Keep properties owned by another server intact, including its RCON credentials.
+    let props = cfg_join_path(eff_work, SERVER_PROPERTIES_FILE)
+    cfg_create_new(props, "# XBeichen: matching server.toml keys take precedence.\nwhite-list=false\nlevel-seed=\nlevel-name=world\nlevel-type=minecraft:normal\n", true)
+}

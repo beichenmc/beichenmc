@@ -1,0 +1,250 @@
+/// Loaders for `vanilla-data/data/registries.json` and `vanilla-data/data/tags.json`.
+namespace xb_data
+
+pub struct NamedRegistry {
+    pub name: str,
+    pub protocol_id: u32,
+    pub default_entry: Option<str>,
+    pub by_name: Map<str, u32>,
+    pub by_id: Vec<Option<str>>,
+    pub count: u64,
+}
+
+pub struct ProtocolRegistries {
+    pub registries: Vec<NamedRegistry>,
+    pub reg_index: Map<str, u64>,
+}
+
+pub fn ProtocolRegistries.load(root: str) -> ProtocolRegistries needs { std.sys.Fs } fails { DataError } {
+    let path = join_path(join_path(root, "data"), "registries.json")
+    let bytes = read_file_bytes(path)?
+    ProtocolRegistries.parse(bytes.view_of(), path)?
+}
+
+pub fn ProtocolRegistries.parse(bytes: [u8], path: str) -> ProtocolRegistries fails { DataError } {
+    let p = std.json.Pull.new(bytes)
+    try { p.enter_object()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "expected top-level object" } }
+
+    let registries: Vec<NamedRegistry> = Vec.with_capacity(128)
+    let reg_index: Map<str, u64> = Map.new()
+
+    loop {
+        let rk_opt = try { p.next_field_key()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid registry key" } }
+        let .Some(rk) = rk_opt else { break }
+        let rname = decode_key_str(rk, path)?
+        let reg = parse_named_registry(mut p, move rname, path)?
+        let idx = registries.len()
+        reg_index.insert(reg.name.clone(), idx)
+        registries.push(move reg)
+    }
+
+    ProtocolRegistries { registries, reg_index }
+}
+
+priv fn parse_named_registry(mut p: std.json.Pull, move name: str, path: str) -> NamedRegistry fails { DataError } {
+    try { p.enter_object()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "registry value must be object" } }
+    let protocol_id: Option<u32> = .None
+    let default_entry: Option<str> = .None
+    let by_name: Map<str, u32> = Map.new()
+    let by_id: Vec<Option<str>> = []
+    let count: u64 = 0
+
+    loop {
+        let key_opt = try { p.next_field_key()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid registry field key" } }
+        let .Some(key) = key_opt else { break }
+        if key_eq(key, "protocol_id") {
+            let v = try { p.read_u64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid registry protocol_id" } }
+            protocol_id = .Some(expect_u32(v, path, "protocol_id")?)
+        } else if key_eq(key, "default") {
+            let k = try { p.peek_kind()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid registry default" } }
+            if k is .Null {
+                try { p.read_null()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid registry default null" } }
+                default_entry = .None
+            } else {
+                let v = try { p.read_str()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid registry default" } }
+                default_entry = .Some(v)
+            }
+        } else if key_eq(key, "entries") {
+            try { p.enter_object()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "registry entries must be object" } }
+            loop {
+                let ek_opt = try { p.next_field_key()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid entry key" } }
+                let .Some(ek) = ek_opt else { break }
+                let ename = decode_key_str(ek, path)?
+                let eid = parse_protocol_id_obj(mut p, path)?
+                let idx = eid.to_u64()
+                if idx >= by_id.len() {
+                    let missing = idx + 1 - by_id.len()
+                    by_id.reserve(missing)
+                    for _ in 0..missing {
+                        by_id.push(.None)
+                    }
+                }
+                by_id[idx] = .Some(ename.clone())
+                by_name.insert(ename, eid)
+                count += 1
+            }
+        } else {
+            try { p.skip_value()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid registry field value" } }
+        }
+    }
+
+    let .Some(pid) = protocol_id else { fail .MissingField { path: path.clone(), field: "protocol_id" } }
+    NamedRegistry { name, protocol_id: pid, default_entry, by_name, by_id, count }
+}
+
+pub fn ProtocolRegistries.registry_count(r: ProtocolRegistries) -> u64 {
+    r.registries.len()
+}
+
+pub fn ProtocolRegistries.total_entry_count(r: ProtocolRegistries) -> u64 {
+    let sum: u64 = 0
+    for i in 0..r.registries.len() {
+        sum += r.registries[i].count
+    }
+    sum
+}
+
+pub fn ProtocolRegistries.registry_by_name(r: ProtocolRegistries, name: str) -> Option<view NamedRegistry> {
+    if r.reg_index.lookup(name) is .Some(idx) {
+        return r.registries.get_view(idx)
+    }
+    if name.contains(":") {
+        return .None
+    }
+    let .Some(idx) = r.reg_index.lookup("minecraft:$name") else { return .None }
+    r.registries.get_view(idx)
+}
+
+pub fn ProtocolRegistries.entry_count(r: ProtocolRegistries, registry: str) -> u64 {
+    let .Some(reg) = r.registry_by_name(registry) else { return 0 }
+    reg.count
+}
+
+pub fn ProtocolRegistries.id(r: ProtocolRegistries, registry: str, entry: str) -> Option<u32> {
+    let .Some(reg) = r.registry_by_name(registry) else { return .None }
+    if reg.by_name.lookup(entry) is .Some(v) {
+        return .Some(v)
+    }
+    if entry.contains(":") {
+        return .None
+    }
+    reg.by_name.lookup("minecraft:$entry")
+}
+
+pub fn ProtocolRegistries.name(r: ProtocolRegistries, registry: str, id: u32) -> Option<str> {
+    let .Some(reg) = r.registry_by_name(registry) else { return .None }
+    let .Some(opt) = reg.by_id.get_cloned(id.to_u64()) else { return .None }
+    opt
+}
+
+// ---- Tags ----
+
+pub struct TagEntry {
+    pub name: str,
+    pub ids: Vec<u32>,
+    pub sorted_ids: Vec<u32>,
+}
+
+pub struct TagRegistry {
+    pub by_registry: Map<str, Map<str, TagEntry>>,
+    pub total_tags: u64,
+    pub total_members: u64,
+}
+
+pub fn TagRegistry.load(root: str) -> TagRegistry needs { std.sys.Fs } fails { DataError } {
+    let path = join_path(join_path(root, "data"), "tags.json")
+    let bytes = read_file_bytes(path)?
+    TagRegistry.parse(bytes.view_of(), path)?
+}
+
+pub fn TagRegistry.parse(bytes: [u8], path: str) -> TagRegistry fails { DataError } {
+    let p = std.json.Pull.new(bytes)
+    try { p.enter_object()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "expected top-level object" } }
+
+    let by_registry: Map<str, Map<str, TagEntry>> = Map.new()
+    let total_tags: u64 = 0
+    let total_members: u64 = 0
+
+    loop {
+        let rk_opt = try { p.next_field_key()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid tag registry key" } }
+        let .Some(rk) = rk_opt else { break }
+        let rname = decode_key_str(rk, path)?
+        try { p.enter_object()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "tag registry value must be object" } }
+        let tags: Map<str, TagEntry> = Map.new()
+        loop {
+            let tk_opt = try { p.next_field_key()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid tag key" } }
+            let .Some(tk) = tk_opt else { break }
+            let tname = decode_key_str(tk, path)?
+            try { p.enter_array()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "tag value must be array of ids" } }
+            let ids: Vec<u32> = []
+            let sorted_ids: Vec<u32> = []
+            loop {
+                let kind_opt = try { p.next_elem_kind()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "invalid tag id element" } }
+                if kind_opt.is_none() {
+                    break
+                }
+                let v = try { p.read_u64()? } catch { std.json.Bad { .. } => fail .Malformed { path: path.clone(), message: "tag id must be integer" } }
+                let id = expect_u32(v, path, "tag_id")?
+                ids.push(id)
+                sorted_ids.push(id)
+            }
+            sorted_ids.sort_unstable()
+            total_members += ids.len()
+            total_tags += 1
+            tags.insert(tname.clone(), TagEntry { name: tname, ids, sorted_ids })
+        }
+        by_registry.insert(rname, move tags)
+    }
+
+    TagRegistry { by_registry, total_tags, total_members }
+}
+
+pub fn TagRegistry.registry_count(r: TagRegistry) -> u64 {
+    r.by_registry.len()
+}
+
+pub fn TagRegistry.tag_count(r: TagRegistry) -> u64 {
+    r.total_tags
+}
+
+pub fn TagRegistry.registry_tag_count(r: TagRegistry, registry: str) -> u64 {
+    let .Some(reg) = r.lookup_registry(registry) else { return 0 }
+    reg.len()
+}
+
+priv fn TagRegistry.lookup_registry(r: TagRegistry, registry: str) -> Option<view Map<str, TagEntry>> {
+    if r.by_registry.get_view(registry) is .Some(v) {
+        return .Some(v)
+    }
+    if registry.contains(":") {
+        return .None
+    }
+    r.by_registry.get_view("minecraft:$registry")
+}
+
+priv fn TagRegistry.lookup_entry(r: TagRegistry, registry: str, tag: str) -> Option<view TagEntry> {
+    let .Some(reg) = r.lookup_registry(registry) else { return .None }
+    if reg.get_view(tag) is .Some(e) {
+        return .Some(e)
+    }
+    if tag.contains(":") {
+        return .None
+    }
+    reg.get_view("minecraft:$tag")
+}
+
+pub fn TagRegistry.tag_ids(r: TagRegistry, registry: str, tag: str) -> Option<view Vec<u32>> {
+    let .Some(e) = r.lookup_entry(registry, tag) else { return .None }
+    .Some(e.ids)
+}
+
+pub fn TagRegistry.tag_contains(r: TagRegistry, registry: str, tag: str, id: u32) -> bool {
+    let .Some(e) = r.lookup_entry(registry, tag) else { return false }
+    let res = try {
+        let _ = e.sorted_ids.binary_search(id)?
+        true
+    } catch {
+        NotFound { .. } => false,
+    }
+    res
+}

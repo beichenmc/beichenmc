@@ -1,0 +1,2610 @@
+/// Vanilla MC 26.4 Redstone signal propagation & component simulation engine.
+/// Zero host capabilities (`caps: []`).
+namespace xb_redstone
+
+// ---------------------------------------------------------------------------
+// Component constants & vanilla delays (game ticks = 2 * redstone ticks)
+// ---------------------------------------------------------------------------
+
+pub const TORCH_DELAY_TICKS: u64 = 2u64
+pub const TORCH_BURNOUT_WINDOW_TICKS: u64 = 60u64
+pub const TORCH_BURNOUT_THRESHOLD: u64 = 8u64
+pub const STONE_BUTTON_PULSE_TICKS: u64 = 20u64
+pub const OAK_BUTTON_PULSE_TICKS: u64 = 30u64
+pub const COMPARATOR_DELAY_TICKS: u64 = 2u64
+pub const OBSERVER_DELAY_TICKS: u64 = 2u64
+pub const OBSERVER_PULSE_TICKS: u64 = 2u64
+pub const LAMP_TURN_OFF_DELAY_TICKS: u64 = 4u64
+pub const DISPENSER_DELAY_TICKS: u64 = 4u64
+pub const PRESSURE_PLATE_DELAY_TICKS: u64 = 20u64
+
+pub const ATTACH_FLOOR: u8 = 0u8
+pub const ATTACH_WALL: u8 = 1u8
+pub const ATTACH_CEILING: u8 = 2u8
+
+// ---------------------------------------------------------------------------
+// Symbolic standalone block state IDs (used when `vanilla-data/` is absent)
+// ---------------------------------------------------------------------------
+
+pub const SYM_AIR: u32 = 0u32
+pub const SYM_STONE: u32 = 1u32
+pub const SYM_GLASS: u32 = 2u32
+pub const SYM_OBSIDIAN: u32 = 3u32
+pub const SYM_BEDROCK: u32 = 4u32
+pub const SYM_CRYING_OBSIDIAN: u32 = 5u32
+pub const SYM_SLIME: u32 = 6u32
+pub const SYM_HONEY: u32 = 7u32
+pub const SYM_REDSTONE_BLOCK: u32 = 8u32
+pub const SYM_CHEST: u32 = 9u32
+pub const SYM_TORCH_DECO: u32 = 10u32
+pub const SYM_WHEAT: u32 = 11u32
+pub const SYM_DIRT: u32 = 12u32
+pub const SYM_FURNACE: u32 = 13u32
+
+priv const SYM_WIRE_BASE: u32 = 100u32
+priv const SYM_TORCH_BASE: u32 = 120u32
+priv const SYM_WALL_TORCH_BASE: u32 = 130u32
+priv const SYM_LEVER_BASE: u32 = 150u32
+priv const SYM_STONE_BUTTON_BASE: u32 = 200u32
+priv const SYM_OAK_BUTTON_BASE: u32 = 250u32
+priv const SYM_STONE_PLATE_BASE: u32 = 300u32
+priv const SYM_LIGHT_PLATE_BASE: u32 = 310u32
+priv const SYM_HEAVY_PLATE_BASE: u32 = 330u32
+priv const SYM_REPEATER_BASE: u32 = 360u32
+priv const SYM_COMPARATOR_BASE: u32 = 440u32
+priv const SYM_OBSERVER_BASE: u32 = 470u32
+priv const SYM_LAMP_BASE: u32 = 490u32
+priv const SYM_DISPENSER_BASE: u32 = 500u32
+priv const SYM_DROPPER_BASE: u32 = 520u32
+priv const SYM_PISTON_BASE: u32 = 540u32
+priv const SYM_STICKY_PISTON_BASE: u32 = 560u32
+priv const SYM_PISTON_HEAD_BASE: u32 = 580u32
+priv const SYM_MOVING_PISTON_BASE: u32 = 600u32
+priv const SYM_MOVING_PISTON_STICKY_BASE: u32 = 606u32
+priv const SYM_MAX_STATES: u64 = 612u64
+
+// Transition tag keys stored in `RedstoneTable.transitions`
+priv const TR_LIT_OFF: u64 = 1u64
+priv const TR_LIT_ON: u64 = 2u64
+priv const TR_POWERED_OFF: u64 = 3u64
+priv const TR_POWERED_ON: u64 = 4u64
+priv const TR_LOCKED_OFF: u64 = 5u64
+priv const TR_LOCKED_ON: u64 = 6u64
+priv const TR_EXTENDED_OFF: u64 = 7u64
+priv const TR_EXTENDED_ON: u64 = 8u64
+priv const TR_TRIGGERED_OFF: u64 = 9u64
+priv const TR_TRIGGERED_ON: u64 = 10u64
+priv const TR_POWER_BASE: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// Direction helpers
+// ---------------------------------------------------------------------------
+
+pub fn horiz_index(d: xb_math.Direction) -> u8 {
+    match d {
+        .North => 0u8,
+        .East => 1u8,
+        .South => 2u8,
+        .West => 3u8,
+        _ => 0u8,
+    }
+}
+
+pub fn horiz_from_index(idx: u8) -> xb_math.Direction {
+    match idx & 3u8 {
+        0u8 => xb_math.Direction.North,
+        1u8 => xb_math.Direction.East,
+        2u8 => xb_math.Direction.South,
+        _ => xb_math.Direction.West,
+    }
+}
+
+pub fn dir_is_horizontal(d: xb_math.Direction) -> bool {
+    d != xb_math.Direction.Up && d != xb_math.Direction.Down
+}
+
+pub fn dir_clock_wise(d: xb_math.Direction) -> xb_math.Direction {
+    match d {
+        .North => xb_math.Direction.East,
+        .East => xb_math.Direction.South,
+        .South => xb_math.Direction.West,
+        .West => xb_math.Direction.North,
+        other => other,
+    }
+}
+
+pub fn dir_counter_clock_wise(d: xb_math.Direction) -> xb_math.Direction {
+    match d {
+        .North => xb_math.Direction.West,
+        .West => xb_math.Direction.South,
+        .South => xb_math.Direction.East,
+        .East => xb_math.Direction.North,
+        other => other,
+    }
+}
+
+priv fn redstone_dir_at(idx: u64) -> xb_math.Direction {
+    match idx {
+        0 => xb_math.Direction.Down,
+        1 => xb_math.Direction.Up,
+        2 => xb_math.Direction.North,
+        3 => xb_math.Direction.South,
+        4 => xb_math.Direction.West,
+        _ => xb_math.Direction.East,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Symbolic state ID constructors
+// ---------------------------------------------------------------------------
+
+pub fn sym_wire_id(power: u8) -> u32 {
+    let p = if power > 15u8 { 15u8 } else { power }
+    SYM_WIRE_BASE + p.to_u32()
+}
+
+pub fn sym_torch_id(lit: bool) -> u32 {
+    SYM_TORCH_BASE + (if lit { 1u32 } else { 0u32 })
+}
+
+pub fn sym_wall_torch_id(facing: xb_math.Direction, lit: bool) -> u32 {
+    let f = facing.index().to_u32()
+    SYM_WALL_TORCH_BASE + f * 2u32 + (if lit { 1u32 } else { 0u32 })
+}
+
+priv fn attach_face_id(base: u32, attach: u8, facing: xb_math.Direction, powered: bool) -> u32 {
+    let a = if attach > 2u8 { 0u8 } else { attach }
+    let f = facing.index().to_u32()
+    base + a.to_u32() * 12u32 + f * 2u32 + (if powered { 1u32 } else { 0u32 })
+}
+
+pub fn sym_lever_id(attach: u8, facing: xb_math.Direction, powered: bool) -> u32 {
+    attach_face_id(SYM_LEVER_BASE, attach, facing, powered)
+}
+
+pub fn sym_stone_button_id(attach: u8, facing: xb_math.Direction, powered: bool) -> u32 {
+    attach_face_id(SYM_STONE_BUTTON_BASE, attach, facing, powered)
+}
+
+pub fn sym_oak_button_id(attach: u8, facing: xb_math.Direction, powered: bool) -> u32 {
+    attach_face_id(SYM_OAK_BUTTON_BASE, attach, facing, powered)
+}
+
+pub fn sym_stone_plate_id(powered: bool) -> u32 {
+    SYM_STONE_PLATE_BASE + (if powered { 1u32 } else { 0u32 })
+}
+
+pub fn sym_light_plate_id(power: u8) -> u32 {
+    let p = if power > 15u8 { 15u8 } else { power }
+    SYM_LIGHT_PLATE_BASE + p.to_u32()
+}
+
+pub fn sym_heavy_plate_id(power: u8) -> u32 {
+    let p = if power > 15u8 { 15u8 } else { power }
+    SYM_HEAVY_PLATE_BASE + p.to_u32()
+}
+
+@derive(Copy, Eq, Show)
+pub enum ComparatorMode {
+    Compare
+    Subtract
+}
+
+@derive(Copy, Eq, Show)
+pub enum RepeaterLock {
+    Unlocked
+    Locked
+}
+
+pub fn sym_repeater_id(facing: xb_math.Direction, delay: u8, powered: bool, lock: RepeaterLock) -> u32 {
+    let h = horiz_index(facing).to_u32()
+    let d = (if delay < 1u8 { 1u8 } else if delay > 4u8 { 4u8 } else { delay } - 1u8).to_u32()
+    let p = if powered { 1u32 } else { 0u32 }
+    let l = match lock {
+        .Unlocked => 0u32,
+        .Locked => 1u32,
+    }
+    SYM_REPEATER_BASE + ((h * 4u32 + d) * 2u32 + p) * 2u32 + l
+}
+
+pub fn sym_comparator_id(facing: xb_math.Direction, mode: ComparatorMode, powered: bool) -> u32 {
+    let h = horiz_index(facing).to_u32()
+    let s = match mode {
+        .Compare => 0u32,
+        .Subtract => 1u32,
+    }
+    let p = if powered { 1u32 } else { 0u32 }
+    SYM_COMPARATOR_BASE + (h * 2u32 + s) * 2u32 + p
+}
+
+pub fn sym_observer_id(facing: xb_math.Direction, powered: bool) -> u32 {
+    SYM_OBSERVER_BASE + facing.index().to_u32() * 2u32 + (if powered { 1u32 } else { 0u32 })
+}
+
+pub fn sym_lamp_id(lit: bool) -> u32 {
+    SYM_LAMP_BASE + (if lit { 1u32 } else { 0u32 })
+}
+
+pub fn sym_dispenser_id(facing: xb_math.Direction, triggered: bool) -> u32 {
+    SYM_DISPENSER_BASE + facing.index().to_u32() * 2u32 + (if triggered { 1u32 } else { 0u32 })
+}
+
+pub fn sym_dropper_id(facing: xb_math.Direction, triggered: bool) -> u32 {
+    SYM_DROPPER_BASE + facing.index().to_u32() * 2u32 + (if triggered { 1u32 } else { 0u32 })
+}
+
+pub fn sym_piston_id(facing: xb_math.Direction, extended: bool) -> u32 {
+    SYM_PISTON_BASE + facing.index().to_u32() * 2u32 + (if extended { 1u32 } else { 0u32 })
+}
+
+pub fn sym_sticky_piston_id(facing: xb_math.Direction, extended: bool) -> u32 {
+    SYM_STICKY_PISTON_BASE + facing.index().to_u32() * 2u32 + (if extended { 1u32 } else { 0u32 })
+}
+
+pub fn sym_piston_head_id(facing: xb_math.Direction, sticky: bool) -> u32 {
+    SYM_PISTON_HEAD_BASE + facing.index().to_u32() * 2u32 + (if sticky { 1u32 } else { 0u32 })
+}
+
+pub fn sym_moving_piston_id(facing: xb_math.Direction) -> u32 {
+    SYM_MOVING_PISTON_BASE + facing.index().to_u32()
+}
+
+pub fn sym_moving_piston_sticky_id(facing: xb_math.Direction) -> u32 {
+    SYM_MOVING_PISTON_STICKY_BASE + facing.index().to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Component classification & state metadata table
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RedstoneKind {
+    None
+    Opaque
+    Transparent
+    RedstoneWire
+    RedstoneTorch
+    RedstoneWallTorch
+    RedstoneBlock
+    Lever
+    StoneButton
+    OakButton
+    StonePressurePlate
+    WeightedPressurePlateLight
+    WeightedPressurePlateHeavy
+    TripwireHook
+    SculkSensor
+    TargetBlock
+    Repeater
+    Comparator
+    Observer
+    RedstoneLamp
+    Piston
+    StickyPiston
+    PistonHead
+    MovingPiston
+    SlimeBlock
+    HoneyBlock
+    Immovable
+    Destroyable
+    Dispenser
+    Dropper
+    Bell
+    Container
+    DetectorRail
+    Crafter
+}
+
+@derive(Copy, Eq, Show)
+pub struct RedstoneStateInfo {
+    pub kind: RedstoneKind,
+    pub block_id: u32,
+    pub facing: xb_math.Direction,
+    pub power: u8,
+    pub lit: bool,
+    pub extended: bool,
+    pub locked: bool,
+    pub delay: u8,
+    pub subtract: bool,
+    pub wall_attach: u8,
+    pub is_sticky: bool,
+    pub conducts_redstone: bool,
+    pub blocks_wire_cut: bool,
+    pub has_block_entity: bool,
+    pub push_only: bool,
+}
+
+priv fn default_state_info(kind: RedstoneKind, conducts: bool, blocks_cut: bool) -> RedstoneStateInfo {
+    RedstoneStateInfo {
+        kind,
+        block_id: 0u32,
+        facing: xb_math.Direction.North,
+        power: 0u8,
+        lit: false,
+        extended: false,
+        locked: false,
+        delay: 1u8,
+        subtract: false,
+        wall_attach: ATTACH_FLOOR,
+        is_sticky: false,
+        conducts_redstone: conducts,
+        blocks_wire_cut: blocks_cut,
+        has_block_entity: false,
+        push_only: false,
+    }
+}
+
+/// Maps block state IDs to redstone semantics and variant transitions.
+/// Works identically for symbolic IDs (`RedstoneTable.symbolic()`) and real
+/// MC 26.4 `vanilla-data/` registries (`RedstoneTable.from_registry(blocks)`).
+pub struct RedstoneTable {
+    states: Vec<RedstoneStateInfo>,
+    transitions: Map<u64, u32>,
+    piston_heads: Vec<u32>,
+    head_short_states: Vec<u32>,
+    moving_states: Vec<u32>,
+    base_states: Vec<u32>,
+    unknown_default: RedstoneStateInfo,
+}
+
+priv fn tr_key(state_id: u32, tag: u64) -> u64 {
+    (state_id.to_u64() << 8u64) | (tag & 0xFFu64)
+}
+
+priv fn register_transition(mut tbl: RedstoneTable, state_id: u32, tag: u64, target_id: u32) {
+    tbl.transitions.insert(tr_key(state_id, tag), target_id)
+}
+
+priv fn info_with_block(
+    kind: RedstoneKind,
+    block_id: u32,
+    facing: xb_math.Direction,
+    power: u8,
+    lit: bool,
+    extended: bool,
+    locked: bool,
+    delay: u8,
+    subtract: bool,
+    wall_attach: u8,
+    is_sticky: bool,
+    conducts: bool,
+    blocks_cut: bool,
+    has_be: bool,
+) -> RedstoneStateInfo {
+    RedstoneStateInfo {
+        kind,
+        block_id,
+        facing,
+        power,
+        lit,
+        extended,
+        locked,
+        delay,
+        subtract,
+        wall_attach,
+        is_sticky,
+        conducts_redstone: conducts,
+        blocks_wire_cut: blocks_cut,
+        has_block_entity: has_be,
+        push_only: false,
+    }
+}
+
+/// Builds a self-contained symbolic `RedstoneTable` for standalone tests & simulation.
+pub fn RedstoneTable.symbolic() -> RedstoneTable {
+    let states: Vec<RedstoneStateInfo> = Vec.with_capacity(SYM_MAX_STATES)
+    for _ in 0..SYM_MAX_STATES {
+        states.push(default_state_info(RedstoneKind.None, false, false))
+    }
+    let piston_heads: Vec<u32> = Vec.with_capacity(12)
+    let head_short_states: Vec<u32> = Vec.with_capacity(12)
+    let moving_states: Vec<u32> = Vec.with_capacity(12)
+    let base_states: Vec<u32> = Vec.with_capacity(12)
+    for fi in 0..6 {
+        let f = redstone_dir_at(fi)
+        piston_heads.push(sym_piston_head_id(f, false))
+        head_short_states.push(sym_piston_head_id(f, false))
+        piston_heads.push(sym_piston_head_id(f, true))
+        head_short_states.push(sym_piston_head_id(f, true))
+        moving_states.push(sym_moving_piston_id(f))
+        moving_states.push(sym_moving_piston_sticky_id(f))
+        base_states.push(sym_piston_id(f, false))
+        base_states.push(sym_sticky_piston_id(f, false))
+    }
+    let tbl = RedstoneTable {
+        states,
+        transitions: Map.new(),
+        piston_heads,
+        head_short_states,
+        moving_states,
+        base_states,
+        unknown_default: default_state_info(RedstoneKind.Opaque, true, true),
+    }
+
+    // Core solid / structural blocks
+    tbl.states[SYM_AIR.to_u64()] = default_state_info(RedstoneKind.None, false, false)
+    tbl.states[SYM_STONE.to_u64()] = info_with_block(RedstoneKind.Opaque, 1u32, xb_math.Direction.North, 0u8, false, false, false, 1u8, false, ATTACH_FLOOR, false, true, true, false)
+    tbl.states[SYM_GLASS.to_u64()] = info_with_block(RedstoneKind.Transparent, 2u32, xb_math.Direction.North, 0u8, false, false, false, 1u8, false, ATTACH_FLOOR, false, false, false, false)
+    tbl.states[SYM_OBSIDIAN.to_u64()] = info_with_block(RedstoneKind.Immovable, 3u32, xb_math.Direction.North, 0u8, false, false, false, 1u8, false, ATTACH_FLOOR, false, true, true, false)
+    tbl.states[SYM_BEDROCK.to_u64()] = info_with_block(RedstoneKind.Immovable, 4u32, xb_math.Direction.North, 0u8, false, false, false, 1u8, false, ATTACH_FLOOR, false, true, true, false)
+    tbl.states[SYM_CRYING_OBSIDIAN.to_u64()] = info_with_block(RedstoneKind.Immovable, 5u32, xb_math.Direction.North, 0u8, false, false, false, 1u8, false, ATTACH_FLOOR, false, true, true, false)
+    tbl.states[SYM_SLIME.to_u64()] = info_with_block(RedstoneKind.SlimeBlock, 6u32, xb_math.Direction.North, 0u8, false, false, false, 1u8, false, ATTACH_FLOOR, true, true, true, false)
+    tbl.states[SYM_HONEY.to_u64()] = info_with_block(RedstoneKind.HoneyBlock, 7u32, xb_math.Direction.North, 0u8, false, false, false, 1u8, false, ATTACH_FLOOR, true, false, false, false)
+    tbl.states[SYM_REDSTONE_BLOCK.to_u64()] = info_with_block(RedstoneKind.RedstoneBlock, 8u32, xb_math.Direction.North, 15u8, true, false, false, 1u8, false, ATTACH_FLOOR, false, false, false, false)
+    tbl.states[SYM_CHEST.to_u64()] = info_with_block(RedstoneKind.Container, 9u32, xb_math.Direction.North, 0u8, false, false, false, 1u8, false, ATTACH_FLOOR, false, false, false, true)
+    tbl.states[SYM_TORCH_DECO.to_u64()] = info_with_block(RedstoneKind.Destroyable, 10u32, xb_math.Direction.Up, 0u8, true, false, false, 1u8, false, ATTACH_FLOOR, false, false, false, false)
+    tbl.states[SYM_WHEAT.to_u64()] = info_with_block(RedstoneKind.Destroyable, 11u32, xb_math.Direction.Up, 0u8, false, false, false, 1u8, false, ATTACH_FLOOR, false, false, false, false)
+    tbl.states[SYM_DIRT.to_u64()] = info_with_block(RedstoneKind.Opaque, 12u32, xb_math.Direction.North, 0u8, false, false, false, 1u8, false, ATTACH_FLOOR, false, true, true, false)
+    tbl.states[SYM_FURNACE.to_u64()] = info_with_block(RedstoneKind.Container, 13u32, xb_math.Direction.North, 0u8, false, false, false, 1u8, false, ATTACH_FLOOR, false, true, true, true)
+
+    // Redstone wire (0..=15)
+    for p in 0u8..=15u8 {
+        let sid = sym_wire_id(p)
+        tbl.states[sid.to_u64()] = info_with_block(RedstoneKind.RedstoneWire, 100u32, xb_math.Direction.Up, p, p > 0u8, false, false, 1u8, false, ATTACH_FLOOR, false, false, false, false)
+        for np in 0u8..=15u8 {
+            register_transition(mut tbl, sid, TR_POWER_BASE + np.to_u64(), sym_wire_id(np))
+        }
+    }
+
+    // Floor redstone torch
+    for lit_i in 0..2 {
+        let lit = lit_i == 1
+        let sid = sym_torch_id(lit)
+        tbl.states[sid.to_u64()] = info_with_block(RedstoneKind.RedstoneTorch, 101u32, xb_math.Direction.Up, 0u8, lit, false, false, 1u8, false, ATTACH_FLOOR, false, false, false, false)
+        register_transition(mut tbl, sid, TR_LIT_OFF, sym_torch_id(false))
+        register_transition(mut tbl, sid, TR_LIT_ON, sym_torch_id(true))
+    }
+
+    // Wall redstone torch
+    for fi in 0..6 {
+        let f = redstone_dir_at(fi)
+        for lit_i in 0..2 {
+            let lit = lit_i == 1
+            let sid = sym_wall_torch_id(f, lit)
+            tbl.states[sid.to_u64()] = info_with_block(RedstoneKind.RedstoneWallTorch, 102u32, f, 0u8, lit, false, false, 1u8, false, ATTACH_WALL, false, false, false, false)
+            register_transition(mut tbl, sid, TR_LIT_OFF, sym_wall_torch_id(f, false))
+            register_transition(mut tbl, sid, TR_LIT_ON, sym_wall_torch_id(f, true))
+        }
+    }
+
+    // Lever, stone button, oak button
+    for att in 0u8..=2u8 {
+        for fi in 0..6 {
+            let f = redstone_dir_at(fi)
+            for p_i in 0..2 {
+                let p = p_i == 1
+                let l_id = sym_lever_id(att, f, p)
+                tbl.states[l_id.to_u64()] = info_with_block(RedstoneKind.Lever, 103u32, f, if p { 15u8 } else { 0u8 }, p, false, false, 1u8, false, att, false, false, false, false)
+                register_transition(mut tbl, l_id, TR_POWERED_OFF, sym_lever_id(att, f, false))
+                register_transition(mut tbl, l_id, TR_POWERED_ON, sym_lever_id(att, f, true))
+
+                let sb_id = sym_stone_button_id(att, f, p)
+                tbl.states[sb_id.to_u64()] = info_with_block(RedstoneKind.StoneButton, 104u32, f, if p { 15u8 } else { 0u8 }, p, false, false, 1u8, false, att, false, false, false, false)
+                register_transition(mut tbl, sb_id, TR_POWERED_OFF, sym_stone_button_id(att, f, false))
+                register_transition(mut tbl, sb_id, TR_POWERED_ON, sym_stone_button_id(att, f, true))
+
+                let ob_id = sym_oak_button_id(att, f, p)
+                tbl.states[ob_id.to_u64()] = info_with_block(RedstoneKind.OakButton, 105u32, f, if p { 15u8 } else { 0u8 }, p, false, false, 1u8, false, att, false, false, false, false)
+                register_transition(mut tbl, ob_id, TR_POWERED_OFF, sym_oak_button_id(att, f, false))
+                register_transition(mut tbl, ob_id, TR_POWERED_ON, sym_oak_button_id(att, f, true))
+            }
+        }
+    }
+
+    // Pressure plates
+    for p_i in 0..2 {
+        let p = p_i == 1
+        let sp = sym_stone_plate_id(p)
+        tbl.states[sp.to_u64()] = info_with_block(RedstoneKind.StonePressurePlate, 106u32, xb_math.Direction.Up, if p { 15u8 } else { 0u8 }, p, false, false, 1u8, false, ATTACH_FLOOR, false, false, false, false)
+        register_transition(mut tbl, sp, TR_POWERED_OFF, sym_stone_plate_id(false))
+        register_transition(mut tbl, sp, TR_POWERED_ON, sym_stone_plate_id(true))
+    }
+    for pw in 0u8..=15u8 {
+        let lp = sym_light_plate_id(pw)
+        tbl.states[lp.to_u64()] = info_with_block(RedstoneKind.WeightedPressurePlateLight, 107u32, xb_math.Direction.Up, pw, pw > 0u8, false, false, 1u8, false, ATTACH_FLOOR, false, false, false, false)
+        let hp = sym_heavy_plate_id(pw)
+        tbl.states[hp.to_u64()] = info_with_block(RedstoneKind.WeightedPressurePlateHeavy, 108u32, xb_math.Direction.Up, pw, pw > 0u8, false, false, 1u8, false, ATTACH_FLOOR, false, false, false, false)
+        for np in 0u8..=15u8 {
+            register_transition(mut tbl, lp, TR_POWER_BASE + np.to_u64(), sym_light_plate_id(np))
+            register_transition(mut tbl, hp, TR_POWER_BASE + np.to_u64(), sym_heavy_plate_id(np))
+        }
+    }
+
+    // Repeaters
+    for hi in 0u8..4u8 {
+        let f = horiz_from_index(hi)
+        for d in 1u8..=4u8 {
+            for p_i in 0..2 {
+                let p = p_i == 1
+                for l_i in 0..2 {
+                    let l = l_i == 1
+                    let lock = if l { RepeaterLock.Locked } else { RepeaterLock.Unlocked }
+                    let sid = sym_repeater_id(f, d, p, lock)
+                    tbl.states[sid.to_u64()] = info_with_block(RedstoneKind.Repeater, 109u32, f, if p { 15u8 } else { 0u8 }, p, false, l, d, false, ATTACH_FLOOR, false, false, false, false)
+                    register_transition(mut tbl, sid, TR_POWERED_OFF, sym_repeater_id(f, d, false, lock))
+                    register_transition(mut tbl, sid, TR_POWERED_ON, sym_repeater_id(f, d, true, lock))
+                    register_transition(mut tbl, sid, TR_LOCKED_OFF, sym_repeater_id(f, d, p, RepeaterLock.Unlocked))
+                    register_transition(mut tbl, sid, TR_LOCKED_ON, sym_repeater_id(f, d, p, RepeaterLock.Locked))
+                }
+            }
+        }
+    }
+
+    // Comparators
+    for hi in 0u8..4u8 {
+        let f = horiz_from_index(hi)
+        for s_i in 0..2 {
+            let sub = s_i == 1
+            let mode = if sub { ComparatorMode.Subtract } else { ComparatorMode.Compare }
+            for p_i in 0..2 {
+                let p = p_i == 1
+                let sid = sym_comparator_id(f, mode, p)
+                tbl.states[sid.to_u64()] = info_with_block(RedstoneKind.Comparator, 110u32, f, 0u8, p, false, false, 1u8, sub, ATTACH_FLOOR, false, false, false, true)
+                register_transition(mut tbl, sid, TR_POWERED_OFF, sym_comparator_id(f, mode, false))
+                register_transition(mut tbl, sid, TR_POWERED_ON, sym_comparator_id(f, mode, true))
+            }
+        }
+    }
+
+    // Observers
+    for fi in 0..6 {
+        let f = redstone_dir_at(fi)
+        for p_i in 0..2 {
+            let p = p_i == 1
+            let sid = sym_observer_id(f, p)
+            tbl.states[sid.to_u64()] = info_with_block(RedstoneKind.Observer, 111u32, f, if p { 15u8 } else { 0u8 }, p, false, false, 1u8, false, ATTACH_FLOOR, false, false, false, false)
+            register_transition(mut tbl, sid, TR_POWERED_OFF, sym_observer_id(f, false))
+            register_transition(mut tbl, sid, TR_POWERED_ON, sym_observer_id(f, true))
+        }
+    }
+
+    // Redstone lamp
+    for lit_i in 0..2 {
+        let lit = lit_i == 1
+        let sid = sym_lamp_id(lit)
+        tbl.states[sid.to_u64()] = info_with_block(RedstoneKind.RedstoneLamp, 112u32, xb_math.Direction.North, 0u8, lit, false, false, 1u8, false, ATTACH_FLOOR, false, true, true, false)
+        register_transition(mut tbl, sid, TR_LIT_OFF, sym_lamp_id(false))
+        register_transition(mut tbl, sid, TR_LIT_ON, sym_lamp_id(true))
+    }
+
+    // Dispenser / dropper / pistons / heads / moving_piston
+    for fi in 0..6 {
+        let f = redstone_dir_at(fi)
+        for t_i in 0..2 {
+            let t = t_i == 1
+            let d_id = sym_dispenser_id(f, t)
+            tbl.states[d_id.to_u64()] = info_with_block(RedstoneKind.Dispenser, 113u32, f, 0u8, t, false, false, 1u8, false, ATTACH_FLOOR, false, true, true, true)
+            register_transition(mut tbl, d_id, TR_TRIGGERED_OFF, sym_dispenser_id(f, false))
+            register_transition(mut tbl, d_id, TR_TRIGGERED_ON, sym_dispenser_id(f, true))
+
+            let dr_id = sym_dropper_id(f, t)
+            tbl.states[dr_id.to_u64()] = info_with_block(RedstoneKind.Dropper, 114u32, f, 0u8, t, false, false, 1u8, false, ATTACH_FLOOR, false, true, true, true)
+            register_transition(mut tbl, dr_id, TR_TRIGGERED_OFF, sym_dropper_id(f, false))
+            register_transition(mut tbl, dr_id, TR_TRIGGERED_ON, sym_dropper_id(f, true))
+
+            let pi_id = sym_piston_id(f, t)
+            tbl.states[pi_id.to_u64()] = info_with_block(RedstoneKind.Piston, 115u32, f, 0u8, false, t, false, 1u8, false, ATTACH_FLOOR, false, false, false, false)
+            register_transition(mut tbl, pi_id, TR_EXTENDED_OFF, sym_piston_id(f, false))
+            register_transition(mut tbl, pi_id, TR_EXTENDED_ON, sym_piston_id(f, true))
+
+            let sp_id = sym_sticky_piston_id(f, t)
+            tbl.states[sp_id.to_u64()] = info_with_block(RedstoneKind.StickyPiston, 116u32, f, 0u8, false, t, false, 1u8, false, ATTACH_FLOOR, true, false, false, false)
+            register_transition(mut tbl, sp_id, TR_EXTENDED_OFF, sym_sticky_piston_id(f, false))
+            register_transition(mut tbl, sp_id, TR_EXTENDED_ON, sym_sticky_piston_id(f, true))
+
+            let ph_id = sym_piston_head_id(f, t)
+            tbl.states[ph_id.to_u64()] = info_with_block(RedstoneKind.PistonHead, 117u32, f, 0u8, false, false, false, 1u8, false, ATTACH_FLOOR, t, false, false, false)
+        }
+        let mp_id = sym_moving_piston_id(f)
+        tbl.states[mp_id.to_u64()] = info_with_block(RedstoneKind.MovingPiston, 118u32, f, 0u8, false, false, false, 1u8, false, ATTACH_FLOOR, false, false, false, true)
+        let mps_id = sym_moving_piston_sticky_id(f)
+        tbl.states[mps_id.to_u64()] = info_with_block(RedstoneKind.MovingPiston, 118u32, f, 0u8, false, false, false, 1u8, false, ATTACH_FLOOR, true, false, false, true)
+    }
+
+    tbl
+}
+
+priv fn parse_dir_name(s: str) -> xb_math.Direction {
+    if s == "down" {
+        xb_math.Direction.Down
+    } else if s == "up" {
+        xb_math.Direction.Up
+    } else if s == "north" {
+        xb_math.Direction.North
+    } else if s == "south" {
+        xb_math.Direction.South
+    } else if s == "west" {
+        xb_math.Direction.West
+    } else {
+        xb_math.Direction.East
+    }
+}
+
+priv fn parse_attach_name(s: str) -> u8 {
+    if s == "wall" {
+        ATTACH_WALL
+    } else if s == "ceiling" {
+        ATTACH_CEILING
+    } else {
+        ATTACH_FLOOR
+    }
+}
+
+priv fn classify_block_name(name: str, has_be: bool) -> RedstoneKind {
+    if name == "minecraft:redstone_wire" { return RedstoneKind.RedstoneWire }
+    if name == "minecraft:redstone_torch" { return RedstoneKind.RedstoneTorch }
+    if name == "minecraft:redstone_wall_torch" { return RedstoneKind.RedstoneWallTorch }
+    if name == "minecraft:redstone_block" { return RedstoneKind.RedstoneBlock }
+    if name == "minecraft:lever" { return RedstoneKind.Lever }
+    if name == "minecraft:stone_button" { return RedstoneKind.StoneButton }
+    if name == "minecraft:oak_button" { return RedstoneKind.OakButton }
+    if name == "minecraft:light_weighted_pressure_plate" { return RedstoneKind.WeightedPressurePlateLight }
+    if name == "minecraft:heavy_weighted_pressure_plate" { return RedstoneKind.WeightedPressurePlateHeavy }
+    if name == "minecraft:stone_pressure_plate" || name == "minecraft:polished_blackstone_pressure_plate" { return RedstoneKind.StonePressurePlate }
+    if name.ends_with("_pressure_plate") { return RedstoneKind.StonePressurePlate }
+    if name == "minecraft:tripwire_hook" { return RedstoneKind.TripwireHook }
+    if name == "minecraft:sculk_sensor" || name == "minecraft:calibrated_sculk_sensor" { return RedstoneKind.SculkSensor }
+    if name == "minecraft:target" { return RedstoneKind.TargetBlock }
+    if name == "minecraft:repeater" { return RedstoneKind.Repeater }
+    if name == "minecraft:comparator" { return RedstoneKind.Comparator }
+    if name == "minecraft:observer" { return RedstoneKind.Observer }
+    if name == "minecraft:redstone_lamp" { return RedstoneKind.RedstoneLamp }
+    if name == "minecraft:dispenser" { return RedstoneKind.Dispenser }
+    if name == "minecraft:dropper" { return RedstoneKind.Dropper }
+    if name == "minecraft:bell" { return RedstoneKind.Bell }
+    if name == "minecraft:detector_rail" { return RedstoneKind.DetectorRail }
+    if name == "minecraft:crafter" { return RedstoneKind.Crafter }
+    if name == "minecraft:piston" { return RedstoneKind.Piston }
+    if name == "minecraft:sticky_piston" { return RedstoneKind.StickyPiston }
+    if name == "minecraft:piston_head" { return RedstoneKind.PistonHead }
+    if name == "minecraft:moving_piston" { return RedstoneKind.MovingPiston }
+    if name == "minecraft:slime_block" { return RedstoneKind.SlimeBlock }
+    if name == "minecraft:honey_block" { return RedstoneKind.HoneyBlock }
+    if name == "minecraft:obsidian" || name == "minecraft:bedrock" || name == "minecraft:crying_obsidian" || name == "minecraft:barrier"
+        || name == "minecraft:reinforced_deepslate" || name == "minecraft:nether_portal"
+        || name == "minecraft:end_portal" || name == "minecraft:end_portal_frame"
+        || name == "minecraft:anvil" || name == "minecraft:chipped_anvil" || name == "minecraft:damaged_anvil" {
+        return RedstoneKind.Immovable
+    }
+    if name == "minecraft:torch" || name == "minecraft:wall_torch" || name == "minecraft:wheat" {
+        return RedstoneKind.Destroyable
+    }
+    if name == "minecraft:chest" || name == "minecraft:trapped_chest" || name == "minecraft:barrel"
+        || name == "minecraft:furnace" || name == "minecraft:blast_furnace" || name == "minecraft:smoker"
+        || name == "minecraft:hopper" {
+        return RedstoneKind.Container
+    }
+    if has_be {
+        return RedstoneKind.Immovable
+    }
+    RedstoneKind.None
+}
+
+priv fn props_vec_to_map(props: [(str, str)]) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for i in 0..props.len() {
+        m.insert(props[i].0.clone(), props[i].1.clone())
+    }
+    m
+}
+
+priv fn register_registry_bool_prop(
+    mut tbl: RedstoneTable,
+    blocks: xb_data.BlockRegistry,
+    bname: str,
+    sid: u32,
+    props_view: [(str, str)],
+    prop_key: str,
+    off_tag: u64,
+    on_tag: u64,
+) {
+    let off_map = props_vec_to_map(props_view)
+    off_map.insert(prop_key.clone(), "false")
+    if blocks.state_from_name_and_props(bname, off_map) is .Some(off_id) {
+        register_transition(mut tbl, sid, off_tag, off_id)
+    }
+    let on_map = props_vec_to_map(props_view)
+    on_map.insert(prop_key.clone(), "true")
+    if blocks.state_from_name_and_props(bname, on_map) is .Some(on_id) {
+        register_transition(mut tbl, sid, on_tag, on_id)
+    }
+}
+
+/// Builds a `RedstoneTable` directly from a loaded MC 26.4 `xb_data.BlockRegistry`.
+pub fn RedstoneTable.from_registry(blocks: xb_data.BlockRegistry) -> RedstoneTable {
+    let n = blocks.states.len()
+    let states: Vec<RedstoneStateInfo> = Vec.with_capacity(n)
+    for i in 0..n {
+        let st = blocks.states[i]
+        let kind = if st.is_air {
+            RedstoneKind.None
+        } else if st.occludes && st.blocks_motion {
+            RedstoneKind.Opaque
+        } else {
+            RedstoneKind.Transparent
+        }
+        states.push(info_with_block(
+            kind,
+            st.block_id,
+            xb_math.Direction.North,
+            0u8,
+            false,
+            false,
+            false,
+            1u8,
+            false,
+            ATTACH_FLOOR,
+            false,
+            st.occludes && st.blocks_motion,
+            st.occludes && st.blocks_motion,
+            false,
+        ))
+    }
+
+    let piston_heads: Vec<u32> = Vec.with_capacity(12)
+    let head_short_states: Vec<u32> = Vec.with_capacity(12)
+    let moving_states: Vec<u32> = Vec.with_capacity(12)
+    let base_states: Vec<u32> = Vec.with_capacity(12)
+    for _ in 0..12 {
+        piston_heads.push(0u32)
+        head_short_states.push(0u32)
+        moving_states.push(0u32)
+        base_states.push(0u32)
+    }
+    let tbl = RedstoneTable {
+        states,
+        transitions: Map.new(),
+        piston_heads,
+        head_short_states,
+        moving_states,
+        base_states,
+        unknown_default: default_state_info(RedstoneKind.Opaque, true, true),
+    }
+
+    for bi in 0..blocks.blocks.len() {
+        let b = blocks.blocks[bi]
+        let classified = classify_block_name(b.name, b.has_block_entity)
+        let is_glazed = b.name.ends_with("glazed_terracotta")
+        for sid in b.min_state_id..=b.max_state_id {
+            let st = blocks.states[sid.to_u64()]
+            let base_kind = if classified != RedstoneKind.None {
+                classified
+            } else if st.is_air {
+                RedstoneKind.None
+            } else if st.occludes && st.blocks_motion {
+                RedstoneKind.Opaque
+            } else {
+                RedstoneKind.Transparent
+            }
+            let info = info_with_block(
+                base_kind,
+                b.id,
+                xb_math.Direction.North,
+                if classified == RedstoneKind.RedstoneBlock { 15u8 } else { 0u8 },
+                false,
+                false,
+                false,
+                1u8,
+                false,
+                ATTACH_FLOOR,
+                classified == RedstoneKind.StickyPiston || classified == RedstoneKind.SlimeBlock || classified == RedstoneKind.HoneyBlock,
+                st.redstone_conductor,
+                st.redstone_conductor,
+                b.has_block_entity,
+            )
+
+            if classified != RedstoneKind.None && classified != RedstoneKind.Opaque && classified != RedstoneKind.Transparent && classified != RedstoneKind.Immovable && classified != RedstoneKind.Destroyable {
+                if blocks.state_props(sid) is .Some(props) {
+                    let pv = props.view_of()
+                    let head_short: bool = false
+                    for pi in 0..pv.len() {
+                        let k = pv[pi].0
+                        let v = pv[pi].1
+                        if k == "facing" {
+                            info.facing = parse_dir_name(v)
+                        } else if k == "face" {
+                            info.wall_attach = parse_attach_name(v)
+                        } else if k == "power" {
+                            let parsed = std.num.parse_u64(v) catch {
+                                Malformed => 0u64,
+                                std.Overflow => 0u64,
+                            }
+                            info.power = (if parsed > 15u64 { 15u64 } else { parsed }).to_u8()
+                        } else if k == "powered" {
+                            info.lit = v == "true"
+                        } else if k == "lit" {
+                            info.lit = v == "true"
+                        } else if k == "extended" {
+                            info.extended = v == "true"
+                        } else if k == "locked" {
+                            info.locked = v == "true"
+                        } else if k == "delay" {
+                            let parsed = std.num.parse_u64(v) catch {
+                                Malformed => 1u64,
+                                std.Overflow => 1u64,
+                            }
+                            info.delay = (if parsed < 1u64 { 1u64 } else if parsed > 4u64 { 4u64 } else { parsed }).to_u8()
+                        } else if k == "mode" {
+                            info.subtract = v == "subtract"
+                        } else if k == "triggered" {
+                            info.lit = v == "true"
+                        } else if k == "type" && (classified == RedstoneKind.PistonHead || classified == RedstoneKind.MovingPiston) {
+                            info.is_sticky = v == "sticky"
+                        } else if k == "short" && classified == RedstoneKind.PistonHead {
+                            head_short = v == "true"
+                        }
+                    }
+
+                    // Populate variant transition lookup keys
+                    match classified {
+                        .RedstoneWire => {
+                            for np in 0u8..=15u8 {
+                                let m = props_vec_to_map(pv)
+                                m.insert("power", std.text.show(np))
+                                if blocks.state_from_name_and_props(b.name, m) is .Some(nid) {
+                                    register_transition(mut tbl, sid, TR_POWER_BASE + np.to_u64(), nid)
+                                }
+                            }
+                        },
+                        .WeightedPressurePlateLight => {
+                            for np in 0u8..=15u8 {
+                                let m = props_vec_to_map(pv)
+                                m.insert("power", std.text.show(np))
+                                if blocks.state_from_name_and_props(b.name, m) is .Some(nid) {
+                                    register_transition(mut tbl, sid, TR_POWER_BASE + np.to_u64(), nid)
+                                }
+                            }
+                        },
+                        .WeightedPressurePlateHeavy => {
+                            for np in 0u8..=15u8 {
+                                let m = props_vec_to_map(pv)
+                                m.insert("power", std.text.show(np))
+                                if blocks.state_from_name_and_props(b.name, m) is .Some(nid) {
+                                    register_transition(mut tbl, sid, TR_POWER_BASE + np.to_u64(), nid)
+                                }
+                            }
+                        },
+                        .RedstoneTorch => register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "lit", TR_LIT_OFF, TR_LIT_ON),
+                        .RedstoneWallTorch => register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "lit", TR_LIT_OFF, TR_LIT_ON),
+                        .RedstoneLamp => register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "lit", TR_LIT_OFF, TR_LIT_ON),
+                        .Lever => register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "powered", TR_POWERED_OFF, TR_POWERED_ON),
+                        .StoneButton => register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "powered", TR_POWERED_OFF, TR_POWERED_ON),
+                        .OakButton => register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "powered", TR_POWERED_OFF, TR_POWERED_ON),
+                        .StonePressurePlate => register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "powered", TR_POWERED_OFF, TR_POWERED_ON),
+                        .TripwireHook => register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "powered", TR_POWERED_OFF, TR_POWERED_ON),
+                        .SculkSensor => {
+                            for np in 0u8..=15u8 {
+                                let m = props_vec_to_map(pv)
+                                m.insert("power", std.text.show(np))
+                                if blocks.state_from_name_and_props(b.name, m) is .Some(nid) {
+                                    register_transition(mut tbl, sid, TR_POWER_BASE + np.to_u64(), nid)
+                                }
+                            }
+                        },
+                        .TargetBlock => {
+                            for np in 0u8..=15u8 {
+                                let m = props_vec_to_map(pv)
+                                m.insert("power", std.text.show(np))
+                                if blocks.state_from_name_and_props(b.name, m) is .Some(nid) {
+                                    register_transition(mut tbl, sid, TR_POWER_BASE + np.to_u64(), nid)
+                                }
+                            }
+                        },
+                        .Repeater => {
+                            register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "powered", TR_POWERED_OFF, TR_POWERED_ON)
+                            register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "locked", TR_LOCKED_OFF, TR_LOCKED_ON)
+                        },
+                        .Comparator => register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "powered", TR_POWERED_OFF, TR_POWERED_ON),
+                        .Observer => register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "powered", TR_POWERED_OFF, TR_POWERED_ON),
+                        .Dispenser => register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "triggered", TR_TRIGGERED_OFF, TR_TRIGGERED_ON),
+                        .Dropper => register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "triggered", TR_TRIGGERED_OFF, TR_TRIGGERED_ON),
+                        .Bell => register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "powered", TR_POWERED_OFF, TR_POWERED_ON),
+                        .Crafter => register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "triggered", TR_TRIGGERED_OFF, TR_TRIGGERED_ON),
+                        .PistonHead => {
+                            let idx = info.facing.index().to_u64() * 2 + (if info.is_sticky { 1 } else { 0 })
+                            if head_short {
+                                tbl.head_short_states[idx] = sid
+                            } else {
+                                tbl.piston_heads[idx] = sid
+                            }
+                        },
+                        .MovingPiston => {
+                            let idx = info.facing.index().to_u64() * 2 + (if info.is_sticky { 1 } else { 0 })
+                            tbl.moving_states[idx] = sid
+                        },
+                        .Piston => {
+                            register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "extended", TR_EXTENDED_OFF, TR_EXTENDED_ON)
+                            if !info.extended {
+                                let idx = info.facing.index().to_u64() * 2
+                                tbl.base_states[idx] = sid
+                            }
+                        },
+                        .StickyPiston => {
+                            register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "extended", TR_EXTENDED_OFF, TR_EXTENDED_ON)
+                            if !info.extended {
+                                let idx = info.facing.index().to_u64() * 2 + 1u64
+                                tbl.base_states[idx] = sid
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            if is_glazed {
+                info.push_only = true
+            }
+            tbl.states[sid.to_u64()] = info
+        }
+    }
+    tbl
+}
+
+pub fn RedstoneTable.info(tbl: RedstoneTable, state_id: u32) -> RedstoneStateInfo {
+    let idx = state_id.to_u64()
+    if idx < tbl.states.len() {
+        tbl.states[idx]
+    } else {
+        tbl.unknown_default
+    }
+}
+
+priv fn apply_tr(tbl: RedstoneTable, state_id: u32, tag: u64) -> u32 {
+    tbl.transitions.lookup(tr_key(state_id, tag)) ?? state_id
+}
+
+pub fn RedstoneTable.with_power(tbl: RedstoneTable, state_id: u32, power: u8) -> u32 {
+    let p = if power > 15u8 { 15u8 } else { power }
+    apply_tr(tbl, state_id, TR_POWER_BASE + p.to_u64())
+}
+
+pub fn RedstoneTable.with_lit(tbl: RedstoneTable, state_id: u32, lit: bool) -> u32 {
+    apply_tr(tbl, state_id, if lit { TR_LIT_ON } else { TR_LIT_OFF })
+}
+
+pub fn RedstoneTable.with_powered(tbl: RedstoneTable, state_id: u32, powered: bool) -> u32 {
+    apply_tr(tbl, state_id, if powered { TR_POWERED_ON } else { TR_POWERED_OFF })
+}
+
+pub fn RedstoneTable.with_locked(tbl: RedstoneTable, state_id: u32, locked: bool) -> u32 {
+    apply_tr(tbl, state_id, if locked { TR_LOCKED_ON } else { TR_LOCKED_OFF })
+}
+
+pub fn RedstoneTable.with_extended(tbl: RedstoneTable, state_id: u32, extended: bool) -> u32 {
+    apply_tr(tbl, state_id, if extended { TR_EXTENDED_ON } else { TR_EXTENDED_OFF })
+}
+
+pub fn RedstoneTable.with_triggered(tbl: RedstoneTable, state_id: u32, triggered: bool) -> u32 {
+    apply_tr(tbl, state_id, if triggered { TR_TRIGGERED_ON } else { TR_TRIGGERED_OFF })
+}
+
+pub fn RedstoneTable.piston_head_state(tbl: RedstoneTable, facing: xb_math.Direction, sticky: bool) -> u32 {
+    let idx = facing.index().to_u64() * 2 + (if sticky { 1 } else { 0 })
+    if idx < tbl.piston_heads.len() && tbl.piston_heads[idx] != 0u32 {
+        tbl.piston_heads[idx]
+    } else {
+        sym_piston_head_id(facing, sticky)
+    }
+}
+
+pub fn RedstoneTable.piston_head_state_short(tbl: RedstoneTable, facing: xb_math.Direction, sticky: bool, short: bool) -> u32 {
+    if !short {
+        return tbl.piston_head_state(facing, sticky)
+    }
+    let idx = facing.index().to_u64() * 2 + (if sticky { 1 } else { 0 })
+    if idx < tbl.head_short_states.len() && tbl.head_short_states[idx] != 0u32 {
+        tbl.head_short_states[idx]
+    } else {
+        sym_piston_head_id(facing, sticky)
+    }
+}
+
+pub fn RedstoneTable.moving_piston_state(tbl: RedstoneTable, facing: xb_math.Direction, sticky: bool) -> u32 {
+    let idx = facing.index().to_u64() * 2 + (if sticky { 1 } else { 0 })
+    if idx < tbl.moving_states.len() && tbl.moving_states[idx] != 0u32 {
+        tbl.moving_states[idx]
+    } else if sticky {
+        sym_moving_piston_sticky_id(facing)
+    } else {
+        sym_moving_piston_id(facing)
+    }
+}
+
+pub fn RedstoneTable.retracted_base_state(tbl: RedstoneTable, facing: xb_math.Direction, sticky: bool) -> u32 {
+    let idx = facing.index().to_u64() * 2 + (if sticky { 1 } else { 0 })
+    if idx < tbl.base_states.len() && tbl.base_states[idx] != 0u32 {
+        tbl.base_states[idx]
+    } else if sticky {
+        sym_sticky_piston_id(facing, false)
+    } else {
+        sym_piston_id(facing, false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Events & RedstoneEngine
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum RedstoneEvent {
+    DispenserTrigger { pos: xb_math.BlockPos, is_dropper: bool, facing: xb_math.Direction }
+    CrafterTrigger { pos: xb_math.BlockPos }
+    TorchBurnout { pos: xb_math.BlockPos }
+    PistonExtend { pos: xb_math.BlockPos, facing: xb_math.Direction, pushed: u32, destroyed: u32 }
+    PistonRetract { pos: xb_math.BlockPos, facing: xb_math.Direction, pulled: u32, spat_block: bool }
+    PistonBlocked { pos: xb_math.BlockPos, facing: xb_math.Direction }
+    PistonBlockDestroyed { pos: xb_math.BlockPos, state: u32 }
+}
+
+/// Maximum nested piston execution depth to prevent mutual ping-pong stack overflow.
+pub const MAX_PISTON_RECURSION_DEPTH: u32 = 16u32
+
+/// Redstone simulation engine owning the vanilla tick scheduler, comparator overrides,
+/// torch burnout history, piston pulse timestamps, and reusable tick scratch buffers.
+pub struct RedstoneEngine {
+    pub table: RedstoneTable,
+    pub scheduler: TickScheduler,
+    pub comparator_overrides: Map<i64, u8>,
+    pub comparator_outputs: Map<i64, u8>,
+    pub piston_extended_tick: Map<i64, u64>,
+    pub block_events: Vec<BlockEvent>,
+    pub handling_tick: bool,
+    pub moving_pistons: Vec<MovingPiston>,
+    torch_toggles: Map<i64, Vec<u64>>,
+    pending_dispenser_fire: Set<i64>,
+    pending_crafter_fire: Set<i64>,
+    pending_bell_ring: Map<i64, u64>,
+    due_scratch: Vec<ScheduledBlockTick>,
+    wire_should_signal: bool,
+    active_pistons: Set<i64>,
+    piston_depth: u32,
+}
+
+pub fn RedstoneEngine.new(move table: RedstoneTable) -> RedstoneEngine {
+    RedstoneEngine {
+        table,
+        scheduler: TickScheduler.with_capacity(64),
+        comparator_overrides: Map.new(),
+        comparator_outputs: Map.new(),
+        piston_extended_tick: Map.new(),
+        block_events: Vec.new(),
+        handling_tick: false,
+        moving_pistons: Vec.new(),
+        torch_toggles: Map.new(),
+        pending_dispenser_fire: Set.new(),
+        pending_crafter_fire: Set.new(),
+        pending_bell_ring: Map.new(),
+        due_scratch: Vec.with_capacity(64),
+        wire_should_signal: true,
+        active_pistons: Set.new(),
+        piston_depth: 0u32,
+    }
+}
+
+priv fn purge_u8_map_chunk(mut m: Map<i64, u8>, cpos: xb_math.ChunkPos) -> u64 {
+    if m.is_empty() {
+        return 0u64
+    }
+    let rm: Vec<i64> = []
+    let kv = m.keys_view()
+    for i in 0..kv.len() {
+        if xb_math.BlockPos.unpack_long(kv[i]).chunk_pos() == cpos {
+            rm.push(kv[i])
+        }
+    }
+    for i in 0..rm.len() {
+        let _ = m.remove(rm[i])
+    }
+    rm.len()
+}
+
+priv fn purge_u64_map_chunk(mut m: Map<i64, u64>, cpos: xb_math.ChunkPos) -> u64 {
+    if m.is_empty() {
+        return 0u64
+    }
+    let rm: Vec<i64> = []
+    let kv = m.keys_view()
+    for i in 0..kv.len() {
+        if xb_math.BlockPos.unpack_long(kv[i]).chunk_pos() == cpos {
+            rm.push(kv[i])
+        }
+    }
+    for i in 0..rm.len() {
+        let _ = m.remove(rm[i])
+    }
+    rm.len()
+}
+
+priv fn purge_set_chunk(mut s: Set<i64>, cpos: xb_math.ChunkPos) -> u64 {
+    if s.is_empty() {
+        return 0u64
+    }
+    let rm: Vec<i64> = []
+    let iv = s.items_view()
+    for i in 0..iv.len() {
+        if xb_math.BlockPos.unpack_long(iv[i]).chunk_pos() == cpos {
+            rm.push(iv[i])
+        }
+    }
+    for i in 0..rm.len() {
+        let _ = s.remove(rm[i])
+    }
+    rm.len()
+}
+
+/// Purges all scheduled ticks, overrides, torch toggle history, piston timestamps,
+/// and pending dispenser triggers inside chunk `cpos`. Returns total entries purged.
+pub fn RedstoneEngine.purge_chunk(mut eng: RedstoneEngine, cpos: xb_math.ChunkPos) -> u64 {
+    let total = eng.scheduler.purge_chunk(cpos)
+    total += purge_u8_map_chunk(mut eng.comparator_overrides, cpos)
+    total += purge_u8_map_chunk(mut eng.comparator_outputs, cpos)
+    total += purge_u64_map_chunk(mut eng.piston_extended_tick, cpos)
+    if !eng.torch_toggles.is_empty() {
+        let rm: Vec<i64> = []
+        let kv = eng.torch_toggles.keys_view()
+        for i in 0..kv.len() {
+            if xb_math.BlockPos.unpack_long(kv[i]).chunk_pos() == cpos {
+                rm.push(kv[i])
+            }
+        }
+        for i in 0..rm.len() {
+            let _ = eng.torch_toggles.remove(rm[i])
+        }
+        total += rm.len()
+    }
+    total += purge_set_chunk(mut eng.pending_dispenser_fire, cpos)
+    total += purge_set_chunk(mut eng.pending_crafter_fire, cpos)
+    total += purge_set_chunk(mut eng.active_pistons, cpos)
+    if !eng.block_events.is_empty() {
+        let kept: Vec<BlockEvent> = Vec.with_capacity(eng.block_events.len())
+        for i in 0..eng.block_events.len() {
+            let ev = eng.block_events[i]
+            if ev.pos.chunk_pos() == cpos {
+                total += 1u64
+            } else {
+                kept.push(ev)
+            }
+        }
+        eng.block_events = kept
+    }
+    if !eng.moving_pistons.is_empty() {
+        let kept: Vec<MovingPiston> = Vec.with_capacity(eng.moving_pistons.len())
+        for i in 0..eng.moving_pistons.len() {
+            let m = eng.moving_pistons[i]
+            if m.pos.chunk_pos() == cpos {
+                total += 1u64
+            } else {
+                kept.push(m)
+            }
+        }
+        eng.moving_pistons = kept
+    }
+    total
+}
+
+pub fn RedstoneEngine.symbolic() -> RedstoneEngine {
+    RedstoneEngine.new(RedstoneTable.symbolic())
+}
+
+/// Copies the private pending-trigger and torch-burnout state for snapshot encoding.
+pub fn RedstoneEngine.torch_toggles_snapshot(eng: RedstoneEngine) -> Map<i64, Vec<u64>> {
+    let out: Map<i64, Vec<u64>> = Map.new()
+    let keys = eng.torch_toggles.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if eng.torch_toggles.get_view(k) is .Some(v) {
+            let copy: Vec<u64> = Vec.with_capacity(v.len())
+            for j in 0..v.len() {
+                copy.push(v[j])
+            }
+            out.insert(k, move copy)
+        }
+    }
+    out
+}
+
+pub fn RedstoneEngine.restore_torch_toggles(mut eng: RedstoneEngine, m: Map<i64, Vec<u64>>) {
+    eng.torch_toggles = m.clone()
+}
+
+pub fn RedstoneEngine.pending_dispenser_fire_snapshot(eng: RedstoneEngine) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    let items = eng.pending_dispenser_fire.items_view()
+    for i in 0..items.len() {
+        let _ = out.insert(items[i])
+    }
+    out
+}
+
+pub fn RedstoneEngine.restore_pending_dispenser_fire(mut eng: RedstoneEngine, s: Set<i64>) {
+    eng.pending_dispenser_fire = s.clone()
+}
+
+pub fn RedstoneEngine.pending_crafter_fire_snapshot(eng: RedstoneEngine) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    let items = eng.pending_crafter_fire.items_view()
+    for i in 0..items.len() {
+        let _ = out.insert(items[i])
+    }
+    out
+}
+
+pub fn RedstoneEngine.restore_pending_crafter_fire(mut eng: RedstoneEngine, s: Set<i64>) {
+    eng.pending_crafter_fire = s.clone()
+}
+
+pub fn RedstoneEngine.pending_bell_ring_snapshot(eng: RedstoneEngine) -> Map<i64, u64> {
+    let out: Map<i64, u64> = Map.new()
+    let keys = eng.pending_bell_ring.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        out.insert(k, eng.pending_bell_ring.lookup(k) ?? 0u64)
+    }
+    out
+}
+
+pub fn RedstoneEngine.restore_pending_bell_ring(mut eng: RedstoneEngine, m: Map<i64, u64>) {
+    eng.pending_bell_ring = m.clone()
+}
+
+pub fn RedstoneEngine.active_pistons_snapshot(eng: RedstoneEngine) -> Set<i64> {
+    let out: Set<i64> = Set.new()
+    let items = eng.active_pistons.items_view()
+    for i in 0..items.len() {
+        let _ = out.insert(items[i])
+    }
+    out
+}
+
+pub fn RedstoneEngine.restore_active_pistons(mut eng: RedstoneEngine, s: Set<i64>) {
+    eng.active_pistons = s.clone()
+}
+
+/// Sets a container fullness / analog override signal (`0..=15`) readable by comparators.
+pub fn RedstoneEngine.set_comparator_override(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    signal: u8,
+    current_tick: u64,
+) {
+    let clamped = if signal > 15u8 { 15u8 } else { signal }
+    let key = pos.pack_long()
+    if clamped == 0u8 {
+        let _ = eng.comparator_overrides.remove(key)
+    } else {
+        eng.comparator_overrides.insert(key, clamped)
+    }
+    eng.notify_block_changed(mut world, pos, current_tick)
+    // A comparator also reads a container through one solid block, so it is told as well.
+    let sides: [xb_math.Direction; 4] = [.North, .East, .South, .West]
+    for i in 0..4 {
+        let near = pos.offset_dir(sides[i], 1)
+        let info = eng.table.info(world.get_block(near))
+        if info.kind != RedstoneKind.Comparator && info.conducts_redstone {
+            let far = near.offset_dir(sides[i], 1)
+            if eng.table.info(world.get_block(far)).kind == RedstoneKind.Comparator {
+                eng.notify_block_changed(mut world, far, current_tick)
+            }
+        }
+    }
+}
+
+/// Reads the stored analog output power (`0..=15`) of a comparator at `pos`.
+pub fn RedstoneEngine.comparator_output_at(eng: RedstoneEngine, pos: xb_math.BlockPos) -> u8 {
+    eng.comparator_outputs.lookup(pos.pack_long()) ?? 0u8
+}
+
+// ---------------------------------------------------------------------------
+// Signal evaluation (exact strong vs weak power & wire connection semantics)
+// ---------------------------------------------------------------------------
+
+priv fn attach_support_dir(attach: u8, facing: xb_math.Direction) -> xb_math.Direction {
+    if attach == ATTACH_FLOOR {
+        xb_math.Direction.Down
+    } else if attach == ATTACH_CEILING {
+        xb_math.Direction.Up
+    } else {
+        facing.opposite()
+    }
+}
+
+priv fn is_diode_kind(k: RedstoneKind) -> bool {
+    k == RedstoneKind.Repeater || k == RedstoneKind.Comparator
+}
+
+priv fn wire_can_connect_to(tbl: RedstoneTable, world: xb_world_core.WorldMap, pos: xb_math.BlockPos, dir: xb_math.Direction) -> bool {
+    let n_pos = pos.offset_dir(dir, 1)
+    let info = tbl.info(world.get_block(n_pos))
+    match info.kind {
+        .RedstoneWire => true,
+        .RedstoneBlock => true,
+        .DetectorRail => true,
+        .RedstoneTorch => true,
+        .RedstoneWallTorch => true,
+        .Lever => true,
+        .StoneButton => true,
+        .OakButton => true,
+        .StonePressurePlate => true,
+        .WeightedPressurePlateLight => true,
+        .WeightedPressurePlateHeavy => true,
+        .TripwireHook => true,
+        .SculkSensor => true,
+        .TargetBlock => true,
+        .Repeater => dir == info.facing || dir == info.facing.opposite(),
+        .Comparator => true,
+        .Observer => dir == info.facing,
+        _ => {
+            // Step up / step down dust connections
+            let above_info = tbl.info(world.get_block(pos.offset_dir(xb_math.Direction.Up, 1)))
+            if !above_info.blocks_wire_cut && tbl.info(world.get_block(n_pos.offset_dir(xb_math.Direction.Up, 1))).kind == RedstoneKind.RedstoneWire {
+                return true
+            }
+            if !info.blocks_wire_cut && tbl.info(world.get_block(n_pos.offset_dir(xb_math.Direction.Down, 1))).kind == RedstoneKind.RedstoneWire {
+                return true
+            }
+            false
+        },
+    }
+}
+
+/// Returns `true` if a redstone dust block at `wire_pos` visually/electrically aims toward `toward_dir`.
+/// Straight lines do NOT side-power perpendicular solid blocks; dead-ends and isolated dots DO.
+priv fn wire_aims_toward(
+    tbl: RedstoneTable,
+    world: xb_world_core.WorldMap,
+    wire_pos: xb_math.BlockPos,
+    toward_dir: xb_math.Direction,
+) -> bool {
+    if toward_dir == xb_math.Direction.Down {
+        return true
+    }
+    if toward_dir == xb_math.Direction.Up {
+        return false
+    }
+    if wire_can_connect_to(tbl, world, wire_pos, toward_dir) {
+        return true
+    }
+    let left = dir_counter_clock_wise(toward_dir)
+    let right = dir_clock_wise(toward_dir)
+    let back = toward_dir.opposite()
+    let has_left = wire_can_connect_to(tbl, world, wire_pos, left)
+    let has_right = wire_can_connect_to(tbl, world, wire_pos, right)
+    let has_back = wire_can_connect_to(tbl, world, wire_pos, back)
+    // Dot (no connections) or straight line continuing from `back` both aim toward `toward_dir`.
+    if !has_left && !has_right {
+        return true
+    }
+    if has_back && !has_left && !has_right {
+        return true
+    }
+    false
+}
+
+/// Direct (strong) power emitted by `src_pos` INTO the neighbor at `src_pos + toward_dir`.
+priv fn direct_signal_toward(
+    eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    src_pos: xb_math.BlockPos,
+    toward_dir: xb_math.Direction,
+) -> u8 {
+    let info = eng.table.info(world.get_block(src_pos))
+    match info.kind {
+        .RedstoneWire => {
+            if !eng.wire_should_signal || info.power == 0u8 {
+                return 0u8
+            }
+            if wire_aims_toward(eng.table, world, src_pos, toward_dir) {
+                info.power
+            } else {
+                0u8
+            }
+        },
+        .RedstoneTorch => {
+            if info.lit && toward_dir == xb_math.Direction.Up { 15u8 } else { 0u8 }
+        },
+        .RedstoneWallTorch => {
+            if info.lit && toward_dir == xb_math.Direction.Up { 15u8 } else { 0u8 }
+        },
+        .Lever => {
+            if info.lit && toward_dir == attach_support_dir(info.wall_attach, info.facing) { 15u8 } else { 0u8 }
+        },
+        .StoneButton => {
+            if info.lit && toward_dir == attach_support_dir(info.wall_attach, info.facing) { 15u8 } else { 0u8 }
+        },
+        .OakButton => {
+            if info.lit && toward_dir == attach_support_dir(info.wall_attach, info.facing) { 15u8 } else { 0u8 }
+        },
+        .StonePressurePlate => {
+            if info.lit && toward_dir == xb_math.Direction.Down { 15u8 } else { 0u8 }
+        },
+        .WeightedPressurePlateLight => {
+            if toward_dir == xb_math.Direction.Down { info.power } else { 0u8 }
+        },
+        .WeightedPressurePlateHeavy => {
+            if toward_dir == xb_math.Direction.Down { info.power } else { 0u8 }
+        },
+        .Repeater => {
+            if info.lit && toward_dir == info.facing.opposite() { 15u8 } else { 0u8 }
+        },
+        .Comparator => {
+            if toward_dir == info.facing.opposite() {
+                eng.comparator_output_at(src_pos)
+            } else {
+                0u8
+            }
+        },
+        .Observer => {
+            if info.lit && toward_dir == info.facing.opposite() { 15u8 } else { 0u8 }
+        },
+        _ => 0u8,
+    }
+}
+
+/// Strong power entering `block_pos` from any direct-powering neighbor (never calls into conductive blocks).
+pub fn best_direct_signal_at(
+    eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+) -> u8 {
+    let best: u8 = 0u8
+    for di in 0..6 {
+        let d = redstone_dir_at(di)
+        let n_pos = pos.offset_dir(d, 1)
+        let sig = direct_signal_toward(eng, world, n_pos, d.opposite())
+        if sig > best {
+            best = sig
+        }
+        if best == 15u8 {
+            return 15u8
+        }
+    }
+    best
+}
+
+/// Weak-or-strong signal emitted by `src_pos` INTO the neighbor at `src_pos + toward_dir`.
+pub fn signal_toward(
+    eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    src_pos: xb_math.BlockPos,
+    toward_dir: xb_math.Direction,
+) -> u8 {
+    let info = eng.table.info(world.get_block(src_pos))
+    let own: u8 = match info.kind {
+        .RedstoneBlock => 15u8,
+        .RedstoneWire => {
+            if !eng.wire_should_signal || info.power == 0u8 {
+                return 0u8
+            }
+            if wire_aims_toward(eng.table, world, src_pos, toward_dir) {
+                info.power
+            } else {
+                0u8
+            }
+        },
+        .RedstoneTorch => {
+            if info.lit && toward_dir != xb_math.Direction.Down { 15u8 } else { 0u8 }
+        },
+        .RedstoneWallTorch => {
+            if info.lit && toward_dir != info.facing.opposite() { 15u8 } else { 0u8 }
+        },
+        .Lever => {
+            if info.lit { 15u8 } else { 0u8 }
+        },
+        .StoneButton => {
+            if info.lit { 15u8 } else { 0u8 }
+        },
+        .OakButton => {
+            if info.lit { 15u8 } else { 0u8 }
+        },
+        .StonePressurePlate => {
+            if info.lit { 15u8 } else { 0u8 }
+        },
+        .WeightedPressurePlateLight => info.power,
+        .WeightedPressurePlateHeavy => info.power,
+        .TripwireHook => {
+            if info.lit { 15u8 } else { 0u8 }
+        },
+        .SculkSensor => info.power,
+        .TargetBlock => info.power,
+        .Repeater => {
+            if info.lit && toward_dir == info.facing.opposite() { 15u8 } else { 0u8 }
+        },
+        .Comparator => {
+            if toward_dir == info.facing.opposite() {
+                eng.comparator_output_at(src_pos)
+            } else {
+                0u8
+            }
+        },
+        .Observer => {
+            if info.lit && toward_dir == info.facing.opposite() { 15u8 } else { 0u8 }
+        },
+        .DetectorRail => if info.lit { 15u8 } else { 0u8 },
+        _ => 0u8,
+    };
+    if info.conducts_redstone {
+        let direct = best_direct_signal_at(eng, world, src_pos)
+        if direct > own {
+            return direct
+        }
+    }
+    own
+}
+
+/// Strongest signal received at `pos` from any of its 6 neighbors.
+pub fn best_neighbor_signal(
+    eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+) -> u8 {
+    let best: u8 = 0u8
+    for di in 0..6 {
+        let d = redstone_dir_at(di)
+        let n_pos = pos.offset_dir(d, 1)
+        let sig = signal_toward(eng, world, n_pos, d.opposite())
+        if sig > best {
+            best = sig
+        }
+        if best == 15u8 {
+            return 15u8
+        }
+    }
+    best
+}
+
+/// Returns `true` iff `pos` receives a non-zero signal from any neighbor (excluding `skip_dir`).
+priv fn has_neighbor_signal_except(
+    eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    skip_dir: xb_math.Direction,
+    use_skip: bool,
+) -> bool {
+    for di in 0..6 {
+        let d = redstone_dir_at(di)
+        if use_skip && d == skip_dir {
+            continue
+        }
+        let n_pos = pos.offset_dir(d, 1)
+        if signal_toward(eng, world, n_pos, d.opposite()) > 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn has_neighbor_signal(
+    eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+) -> bool {
+    has_neighbor_signal_except(eng, world, pos, xb_math.Direction.North, false)
+}
+
+/// Exact vanilla `RedstoneWireBlock.calculateTargetStrength`:
+/// 1. Suppresses `wire_should_signal` so weakly-powered opaque blocks DO NOT re-power dust.
+/// 2. Reads strong power from solid conductive blocks and direct signals from components.
+/// 3. Decays adjacent wire power by 1 across flat, step-up, and step-down paths
+///    (respecting solid wire-cutting blocks above).
+pub fn calculate_wire_strength(
+    mut eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+) -> u8 {
+    let prev_flag = eng.wire_should_signal
+    eng.wire_should_signal = false
+    let non_wire = best_neighbor_signal(eng, world, pos)
+    eng.wire_should_signal = prev_flag
+    if non_wire == 15u8 {
+        return 15u8
+    }
+
+    let wire_best: u8 = 0u8
+    let above_pos = pos.offset_dir(xb_math.Direction.Up, 1)
+    let above_blocks_cut = eng.table.info(world.get_block(above_pos)).blocks_wire_cut
+
+    for hi in 0u8..4u8 {
+        let d = horiz_from_index(hi)
+        let n_pos = pos.offset_dir(d, 1)
+        let n_info = eng.table.info(world.get_block(n_pos))
+        if n_info.kind == RedstoneKind.RedstoneWire && n_info.power > wire_best {
+            wire_best = n_info.power
+        }
+        if n_info.blocks_wire_cut {
+            // Step UP: only if block above this wire does NOT cut the diagonal connection.
+            if !above_blocks_cut {
+                let up_info = eng.table.info(world.get_block(n_pos.offset_dir(xb_math.Direction.Up, 1)))
+                if up_info.kind == RedstoneKind.RedstoneWire && up_info.power > wire_best {
+                    wire_best = up_info.power
+                }
+            }
+        } else {
+            // Step DOWN: allowed when neighbor does not cut the downward diagonal.
+            let down_info = eng.table.info(world.get_block(n_pos.offset_dir(xb_math.Direction.Down, 1)))
+            if down_info.kind == RedstoneKind.RedstoneWire && down_info.power > wire_best {
+                wire_best = down_info.power
+            }
+        }
+    }
+
+    wire_decay_strength(non_wire, wire_best)
+}
+
+// ---------------------------------------------------------------------------
+// Diode (Repeater / Comparator) helpers
+// ---------------------------------------------------------------------------
+
+priv fn side_alternate_signal(
+    eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    side_dir: xb_math.Direction,
+    only_diodes: bool,
+) -> u8 {
+    let s_pos = pos.offset_dir(side_dir, 1)
+    let s_info = eng.table.info(world.get_block(s_pos))
+    if only_diodes {
+        if is_diode_kind(s_info.kind) && s_info.facing == side_dir {
+            return direct_signal_toward(eng, world, s_pos, side_dir.opposite())
+        }
+        return 0u8
+    }
+    match s_info.kind {
+        .RedstoneBlock => 15u8,
+        .RedstoneWire => s_info.power,
+        .Repeater => {
+            if s_info.lit && s_info.facing == side_dir { 15u8 } else { 0u8 }
+        },
+        .Comparator => {
+            if s_info.facing == side_dir { eng.comparator_output_at(s_pos) } else { 0u8 }
+        },
+        _ => 0u8,
+    }
+}
+
+/// Returns `true` iff a repeater at `pos` facing `facing` is locked by a powered side diode.
+pub fn is_repeater_locked(
+    eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    facing: xb_math.Direction,
+) -> bool {
+    let left = dir_counter_clock_wise(facing)
+    let right = dir_clock_wise(facing)
+    side_alternate_signal(eng, world, pos, left, true) > 0u8
+        || side_alternate_signal(eng, world, pos, right, true) > 0u8
+}
+
+priv fn diode_input_signal(
+    eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    facing: xb_math.Direction,
+    check_containers: bool,
+) -> u8 {
+    let rear_pos = pos.offset_dir(facing, 1)
+    let sig = signal_toward(eng, world, rear_pos, facing.opposite())
+    if check_containers {
+        // A block with an analog output (container, detector rail) replaces the
+        // plain signal reading rather than competing with it.
+        let rear_info = eng.table.info(world.get_block(rear_pos))
+        let rear_has_analog = rear_info.kind == RedstoneKind.DetectorRail || rear_info.kind == RedstoneKind.Container
+        if eng.comparator_overrides.lookup(rear_pos.pack_long()) is .Some(ov) {
+            sig = ov
+            rear_has_analog = true
+        } else if rear_has_analog {
+            sig = 0u8
+        }
+        // Vanilla comparators also read containers through one solid conductive block.
+        if analog_should_check_behind(sig.to_i32(), rear_has_analog, rear_info.conducts_redstone) {
+            let far_pos = rear_pos.offset_dir(facing, 1)
+            if eng.comparator_overrides.lookup(far_pos.pack_long()) is .Some(ov) {
+                sig = ov
+            }
+        }
+    }
+    sig
+}
+
+priv fn comparator_target_output(
+    eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    facing: xb_math.Direction,
+    subtract: bool,
+) -> u8 {
+    let rear = diode_input_signal(eng, world, pos, facing, true)
+    let left = side_alternate_signal(eng, world, pos, dir_counter_clock_wise(facing), false)
+    let right = side_alternate_signal(eng, world, pos, dir_clock_wise(facing), false)
+    let side = if left > right { left } else { right }
+    comparator_compute_output(rear, side, subtract)
+}
+
+priv fn diode_priority(
+    eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    facing: xb_math.Direction,
+    turning_on: bool,
+) -> TickPriority {
+    let front_info = eng.table.info(world.get_block(pos.offset_dir(facing.opposite(), 1)))
+    diode_tick_priority(is_diode_kind(front_info.kind) && front_info.facing == facing, turning_on)
+}
+
+// ---------------------------------------------------------------------------
+// Immediate evaluation & neighbor propagation
+// ---------------------------------------------------------------------------
+
+priv fn enqueue_unique_pos(mut queue: Vec<xb_math.BlockPos>, mut seen: Set<i64>, pos: xb_math.BlockPos) {
+    let key = pos.pack_long()
+    if !seen.contains(key) {
+        let _ = seen.insert(key)
+        queue.push(pos)
+    }
+}
+
+priv fn enqueue_neighbors_and_self(
+    tbl: RedstoneTable,
+    world: xb_world_core.WorldMap,
+    mut queue: Vec<xb_math.BlockPos>,
+    mut seen: Set<i64>,
+    pos: xb_math.BlockPos,
+) {
+    enqueue_unique_pos(mut queue, mut seen, pos)
+    for di in 0..6 {
+        let d = redstone_dir_at(di)
+        let np = pos.offset_dir(d, 1)
+        enqueue_unique_pos(mut queue, mut seen, np)
+        // Only redstone wire steps up/down diagonally; other blocks receive
+        // neighbour updates solely on their six direct faces.
+        if dir_is_horizontal(d) {
+            let up_pos = np.offset_dir(xb_math.Direction.Up, 1)
+            if tbl.info(world.get_block(up_pos)).kind == RedstoneKind.RedstoneWire {
+                enqueue_unique_pos(mut queue, mut seen, up_pos)
+            }
+            let down_pos = np.offset_dir(xb_math.Direction.Down, 1)
+            if tbl.info(world.get_block(down_pos)).kind == RedstoneKind.RedstoneWire {
+                enqueue_unique_pos(mut queue, mut seen, down_pos)
+            }
+        }
+    }
+}
+
+/// `NeighborUpdater.updateNeighborsAt(pos)` — queues the six direct neighbours of `pos`.
+priv fn enqueue_update_neighbors_at(
+    tbl: RedstoneTable,
+    world: xb_world_core.WorldMap,
+    mut queue: Vec<xb_math.BlockPos>,
+    mut seen: Set<i64>,
+    pos: xb_math.BlockPos,
+) {
+    for di in 0..6 {
+        let np = pos.offset_dir(redstone_dir_at(di), 1)
+        enqueue_unique_pos(mut queue, mut seen, np)
+    }
+}
+
+/// `updateNeighborsAtExceptFromFacing(behind, block, facing)` — queues the six direct
+/// neighbours of `behind` minus the face back toward the diode.
+priv fn enqueue_update_neighbors_at_except(
+    tbl: RedstoneTable,
+    world: xb_world_core.WorldMap,
+    mut queue: Vec<xb_math.BlockPos>,
+    mut seen: Set<i64>,
+    pos: xb_math.BlockPos,
+    skip_dir: xb_math.Direction,
+) {
+    for di in 0..6 {
+        let d = redstone_dir_at(di)
+        if d == skip_dir {
+            continue
+        }
+        let np = pos.offset_dir(d, 1)
+        enqueue_unique_pos(mut queue, mut seen, np)
+    }
+}
+
+priv fn enqueue_with_conductors(
+    tbl: RedstoneTable,
+    world: xb_world_core.WorldMap,
+    mut queue: Vec<xb_math.BlockPos>,
+    mut seen: Set<i64>,
+    pos: xb_math.BlockPos,
+) {
+    enqueue_neighbors_and_self(tbl, world, mut queue, mut seen, pos)
+}
+
+/// `RedstoneWireBlock.updatePowerStrength` pulse: `javaHashOrder(pos)` (the wire and
+/// its six faces), each cell running `updateNeighborsAt`.
+priv fn enqueue_wire_power_pulse(
+    tbl: RedstoneTable,
+    world: xb_world_core.WorldMap,
+    mut queue: Vec<xb_math.BlockPos>,
+    mut seen: Set<i64>,
+    wp: xb_math.BlockPos,
+) {
+    enqueue_neighbors_and_self(tbl, world, mut queue, mut seen, wp)
+    enqueue_update_neighbors_at(tbl, world, mut queue, mut seen, wp)
+    for di in 0..6 {
+        let adj = wp.offset_dir(redstone_dir_at(di), 1)
+        enqueue_update_neighbors_at(tbl, world, mut queue, mut seen, adj)
+    }
+}
+
+/// Exact vanilla-equivalent connected redstone dust network solver.
+/// Prevents decayed ghost power loops on turn-off by computing external non-wire
+/// inputs across the entire connected dust component first, then relaxing `power - 1`
+/// monotonically inside the component before writing only changed dust states.
+priv fn recompute_wire_component(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    start_pos: xb_math.BlockPos,
+    current_tick: u64,
+    mut queue: Vec<xb_math.BlockPos>,
+    mut seen: Set<i64>,
+    mut solved_wires: Set<i64>,
+) {
+    if solved_wires.contains(start_pos.pack_long()) {
+        return
+    }
+    let comp: Vec<xb_math.BlockPos> = Vec.with_capacity(32)
+    let comp_idx: Map<i64, u64> = Map.new()
+    let comp_head: u64 = 0u64
+
+    comp_idx.insert(start_pos.pack_long(), 0u64)
+    comp.push(start_pos)
+
+    // 1. BFS connected dust component (horizontal + step-up/step-down with wire-cut rule).
+    let max_comp: u64 = 16384u64
+    loop {
+        if comp_head >= comp.len() || comp.len() >= max_comp {
+            break
+        }
+        let cp = comp[comp_head]
+        comp_head += 1u64
+        let above_cut = eng.table.info(world.get_block(cp.offset_dir(xb_math.Direction.Up, 1))).blocks_wire_cut
+        for hi in 0u8..4u8 {
+            let d = horiz_from_index(hi)
+            let np = cp.offset_dir(d, 1)
+            let n_info = eng.table.info(world.get_block(np))
+            if n_info.kind == RedstoneKind.RedstoneWire {
+                let nkey = np.pack_long()
+                if !comp_idx.contains(nkey) {
+                    comp_idx.insert(nkey, comp.len())
+                    comp.push(np)
+                }
+            }
+            if n_info.blocks_wire_cut {
+                if !above_cut {
+                    let up_p = np.offset_dir(xb_math.Direction.Up, 1)
+                    if eng.table.info(world.get_block(up_p)).kind == RedstoneKind.RedstoneWire {
+                        let ukey = up_p.pack_long()
+                        if !comp_idx.contains(ukey) {
+                            comp_idx.insert(ukey, comp.len())
+                            comp.push(up_p)
+                        }
+                    }
+                }
+            } else {
+                let down_p = np.offset_dir(xb_math.Direction.Down, 1)
+                if eng.table.info(world.get_block(down_p)).kind == RedstoneKind.RedstoneWire {
+                    let dkey = down_p.pack_long()
+                    if !comp_idx.contains(dkey) {
+                        comp_idx.insert(dkey, comp.len())
+                        comp.push(down_p)
+                    }
+                }
+            }
+        }
+    }
+
+    let n = comp.len()
+    let target_pow: Vec<u8> = Vec.with_capacity(n)
+    let relax_q: Vec<u64> = Vec.with_capacity(n)
+
+    // 2. Sample external (non-wire) power for every dust node with `wire_should_signal = false`.
+    let prev_flag = eng.wire_should_signal
+    eng.wire_should_signal = false
+    for i in 0..n {
+        let ext = best_neighbor_signal(eng, world, comp[i])
+        target_pow.push(ext)
+        if ext > 1u8 {
+            relax_q.push(i)
+        }
+    }
+    eng.wire_should_signal = prev_flag
+
+    // 3. Relax decreasing dust strength (`p - 1`) along bidirectional connected edges.
+    let rhead: u64 = 0u64
+    loop {
+        if rhead >= relax_q.len() {
+            break
+        }
+        let ui = relax_q[rhead]
+        rhead += 1u64
+        let up = target_pow[ui]
+        if up <= 1u8 {
+            continue
+        }
+        let next_p = up - 1u8
+        let cp = comp[ui]
+        let above_cut = eng.table.info(world.get_block(cp.offset_dir(xb_math.Direction.Up, 1))).blocks_wire_cut
+        for hi in 0u8..4u8 {
+            let d = horiz_from_index(hi)
+            let np = cp.offset_dir(d, 1)
+            let n_info = eng.table.info(world.get_block(np))
+            if n_info.kind == RedstoneKind.RedstoneWire {
+                if comp_idx.lookup(np.pack_long()) is .Some(vi) {
+                    if next_p > target_pow[vi] {
+                        target_pow[vi] = next_p
+                        if next_p > 1u8 {
+                            relax_q.push(vi)
+                        }
+                    }
+                }
+            }
+            if n_info.blocks_wire_cut {
+                if !above_cut {
+                    let up_p = np.offset_dir(xb_math.Direction.Up, 1)
+                    if comp_idx.lookup(up_p.pack_long()) is .Some(vi) {
+                        if next_p > target_pow[vi] {
+                            target_pow[vi] = next_p
+                            if next_p > 1u8 {
+                                relax_q.push(vi)
+                            }
+                        }
+                    }
+                }
+            } else {
+                let down_p = np.offset_dir(xb_math.Direction.Down, 1)
+                if comp_idx.lookup(down_p.pack_long()) is .Some(vi) {
+                    if next_p > target_pow[vi] {
+                        target_pow[vi] = next_p
+                        if next_p > 1u8 {
+                            relax_q.push(vi)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Write only changed wire states, mark component solved, notify observers, and enqueue neighbors.
+    for i in 0..n {
+        let wp = comp[i]
+        let _ = solved_wires.insert(wp.pack_long())
+        let old_st = world.get_block(wp)
+        let old_p = eng.table.info(old_st).power
+        let new_p = target_pow[i]
+        if new_p != old_p {
+            let next_st = eng.table.with_power(old_st, new_p)
+            if next_st != old_st {
+                let _ = world.set_block(wp, next_st)
+                notify_observers_of(mut eng, world, wp, current_tick)
+                enqueue_wire_power_pulse(eng.table, world, mut queue, mut seen, wp)
+            }
+        }
+    }
+}
+
+priv fn torch_support_is_powered(
+    eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    info: RedstoneStateInfo,
+) -> bool {
+    let sup_dir = if info.kind == RedstoneKind.RedstoneTorch {
+        xb_math.Direction.Down
+    } else {
+        info.facing.opposite()
+    }
+    let sup_pos = pos.offset_dir(sup_dir, 1)
+    signal_toward(eng, world, sup_pos, sup_dir.opposite()) > 0u8
+}
+
+priv fn piston_has_signal(
+    eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    facing: xb_math.Direction,
+) -> bool {
+    // The five faces other than the push face.
+    for di in 0..6 {
+        let d = redstone_dir_at(di)
+        if d == facing {
+            continue
+        }
+        if signal_toward(eng, world, pos.offset_dir(d, 1), d.opposite()) > 0u8 {
+            return true
+        }
+    }
+    // The block itself from below (a conductor takes the strongest direct source).
+    let self_info = eng.table.info(world.get_block(pos))
+    if self_info.conducts_redstone && best_direct_signal_at(eng, world, pos) > 0u8 {
+        return true
+    }
+    // Quasi-connectivity: the layer above, excluding its down face.
+    let above = pos.offset_dir(xb_math.Direction.Up, 1)
+    for di in 0..6 {
+        let d = redstone_dir_at(di)
+        if d == xb_math.Direction.Down {
+            continue
+        }
+        if signal_toward(eng, world, above.offset_dir(d, 1), d.opposite()) > 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates immediate redstone effects at `pos` and schedules delayed component ticks.
+priv fn evaluate_position(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    current_tick: u64,
+    mut queue: Vec<xb_math.BlockPos>,
+    mut seen: Set<i64>,
+    mut solved_wires: Set<i64>,
+    mut out_events: Vec<RedstoneEvent>,
+) {
+    let state = world.get_block(pos)
+    let info = eng.table.info(state)
+    match info.kind {
+        .RedstoneWire => {
+            recompute_wire_component(mut eng, mut world, pos, current_tick, mut queue, mut seen, mut solved_wires)
+        },
+        .RedstoneTorch => {
+            let want_off = torch_support_is_powered(eng, world, pos, info)
+            if redstone_torch_should_toggle(info.lit, want_off) {
+                let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, TORCH_DELAY_TICKS, TickPriority.High)
+            }
+        },
+        .RedstoneWallTorch => {
+            let want_off = torch_support_is_powered(eng, world, pos, info)
+            if redstone_torch_should_toggle(info.lit, want_off) {
+                let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, TORCH_DELAY_TICKS, TickPriority.High)
+            }
+        },
+        .Repeater => {
+            let locked = is_repeater_locked(eng, world, pos, info.facing)
+            if locked != info.locked {
+                let next_st = eng.table.with_locked(state, locked)
+                if next_st != state {
+                    let _ = world.set_block(pos, next_st)
+                    notify_observers_of(mut eng, world, pos, current_tick)
+                    state = next_st
+                    info = eng.table.info(state)
+                }
+            }
+            if !locked {
+                let should_power = redstone_diode_should_power(diode_input_signal(eng, world, pos, info.facing, false))
+                if should_power != info.lit {
+                    let prio = diode_priority(eng, world, pos, info.facing, should_power)
+                    let delay = info.delay.to_u64() * 2u64
+                    let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, delay, prio)
+                }
+            }
+        },
+        .Comparator => {
+            let target = comparator_target_output(eng, world, pos, info.facing, info.subtract)
+            let cur = eng.comparator_output_at(pos)
+            if target != cur {
+                let prio = diode_priority(eng, world, pos, info.facing, target > 0u8)
+                let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, COMPARATOR_DELAY_TICKS, prio)
+            }
+        },
+        .RedstoneLamp => {
+            let powered = has_neighbor_signal(eng, world, pos)
+            if powered && !info.lit {
+                let next_st = eng.table.with_lit(state, true)
+                if next_st != state {
+                    let _ = world.set_block(pos, next_st)
+                    notify_observers_of(mut eng, world, pos, current_tick)
+                }
+            } else if !powered && info.lit {
+                let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, LAMP_TURN_OFF_DELAY_TICKS, TickPriority.Normal)
+            }
+        },
+        .Dispenser => {
+            let powered = has_neighbor_signal(eng, world, pos) || has_neighbor_signal(eng, world, pos.offset_dir(xb_math.Direction.Up, 1))
+            if powered && !info.lit {
+                let next_st = eng.table.with_triggered(state, true)
+                if next_st != state {
+                    let _ = world.set_block(pos, next_st)
+                    notify_observers_of(mut eng, world, pos, current_tick)
+                }
+                let _ = eng.pending_dispenser_fire.insert(pos.pack_long())
+                let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, DISPENSER_DELAY_TICKS, TickPriority.Normal)
+            } else if !powered && info.lit {
+                let next_st = eng.table.with_triggered(state, false)
+                if next_st != state {
+                    let _ = world.set_block(pos, next_st)
+                    notify_observers_of(mut eng, world, pos, current_tick)
+                }
+            }
+        },
+        .Bell => {
+            // `BellBlock.neighborChanged`: a signal toggles POWERED and rings on the rising edge.
+            let powered = has_neighbor_signal(eng, world, pos)
+            if powered != info.lit {
+                let next_st = eng.table.with_powered(state, powered)
+                if next_st != state {
+                    let _ = world.set_block(pos, next_st)
+                    notify_observers_of(mut eng, world, pos, current_tick)
+                }
+                if powered {
+                    let _ = eng.pending_bell_ring.insert(pos.pack_long(), current_tick)
+                }
+            }
+        },
+        .Dropper => {
+            let powered = has_neighbor_signal(eng, world, pos) || has_neighbor_signal(eng, world, pos.offset_dir(xb_math.Direction.Up, 1))
+            if powered && !info.lit {
+                let next_st = eng.table.with_triggered(state, true)
+                if next_st != state {
+                    let _ = world.set_block(pos, next_st)
+                    notify_observers_of(mut eng, world, pos, current_tick)
+                }
+                let _ = eng.pending_dispenser_fire.insert(pos.pack_long())
+                let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, DISPENSER_DELAY_TICKS, TickPriority.Normal)
+            } else if !powered && info.lit {
+                let next_st = eng.table.with_triggered(state, false)
+                if next_st != state {
+                    let _ = world.set_block(pos, next_st)
+                    notify_observers_of(mut eng, world, pos, current_tick)
+                }
+            }
+        },
+        .Crafter => {
+            let powered = has_neighbor_signal(eng, world, pos)
+            if powered && !info.lit {
+                let next_st = eng.table.with_triggered(state, true)
+                if next_st != state {
+                    let _ = world.set_block(pos, next_st)
+                    notify_observers_of(mut eng, world, pos, current_tick)
+                }
+                let _ = eng.pending_crafter_fire.insert(pos.pack_long())
+                let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, DISPENSER_DELAY_TICKS, TickPriority.Normal)
+            } else if !powered && info.lit {
+                let next_st = eng.table.with_triggered(state, false)
+                if next_st != state {
+                    let _ = world.set_block(pos, next_st)
+                    notify_observers_of(mut eng, world, pos, current_tick)
+                }
+            }
+        },
+        .Piston | .StickyPiston => {
+            check_if_extend(mut eng, world, pos, current_tick)
+        },
+        .Opaque => {
+            // Solid conductive block changes can affect adjacent dust/lamps/torches;
+            // callers enqueue its neighbors when the source itself changed.
+        },
+        _ => {},
+    }
+}
+
+/// Checks observers facing `changed_pos` and schedules their 2-tick pulse trigger.
+priv fn notify_observers_of(
+    mut eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    changed_pos: xb_math.BlockPos,
+    current_tick: u64,
+) {
+    for di in 0..6 {
+        let d = redstone_dir_at(di)
+        let obs_pos = changed_pos.offset_dir(d, 1)
+        let info = eng.table.info(world.get_block(obs_pos))
+        if info.kind == RedstoneKind.Observer && info.facing == d.opposite() && !info.lit {
+            let _ = eng.scheduler.schedule(obs_pos, info.block_id, current_tick, OBSERVER_DELAY_TICKS, TickPriority.Normal)
+        }
+    }
+}
+
+priv fn propagate_from(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    origin: xb_math.BlockPos,
+    current_tick: u64,
+    mut out_events: Vec<RedstoneEvent>,
+) {
+    let queue: Vec<xb_math.BlockPos> = Vec.with_capacity(32)
+    let seen: Set<i64> = Set.new()
+    let solved_wires: Set<i64> = Set.new()
+    enqueue_with_conductors(eng.table, world, mut queue, mut seen, origin)
+    let origin_info = eng.table.info(world.get_block(origin))
+    match origin_info.kind {
+        .RedstoneTorch | .RedstoneWallTorch => {
+            // `RedstoneTorchBlock.notifyNeighbors`: the six cells around the torch each
+            // pulse their own neighbours.
+            for di in 0..6 {
+                let adj = origin.offset_dir(redstone_dir_at(di), 1)
+                enqueue_update_neighbors_at(eng.table, world, mut queue, mut seen, adj)
+            }
+        },
+        .RedstoneWire => {
+            enqueue_wire_power_pulse(eng.table, world, mut queue, mut seen, origin)
+        },
+        .Repeater | .Comparator | .Observer => {
+            // `DiodeBlock.updateNeighborsInFront` / `ObserverBlock`: the block behind the
+            // diode hears the change, then its other neighbours except the face toward it.
+            let d = origin_info.facing
+            let behind = origin.offset_dir(d.opposite(), 1)
+            enqueue_update_neighbors_at_except(eng.table, world, mut queue, mut seen, behind, d)
+        },
+        .Lever | .StoneButton | .OakButton => {
+            // `LeverBlock.updateNeighbours` / `ButtonBlock`: pulse the support cell's
+            // neighbours as well as the component's own.
+            let sup = origin.offset_dir(attach_support_dir(origin_info.wall_attach, origin_info.facing), 1)
+            enqueue_update_neighbors_at(eng.table, world, mut queue, mut seen, sup)
+        },
+        _ => {},
+    }
+
+    let head: u64 = 0u64
+    let max_iters: u64 = 4096u64
+    loop {
+        if head >= queue.len() || head >= max_iters {
+            break
+        }
+        let pos = queue[head]
+        head += 1u64
+        evaluate_position(mut eng, mut world, pos, current_tick, mut queue, mut seen, mut solved_wires, mut out_events)
+    }
+}
+
+/// Notifies the redstone engine that the block at `pos` changed at `current_tick`.
+/// Triggers observers facing `pos`, updates connected dust networks, and schedules components.
+/// Moves every bell position whose rising edge rang since the last drain into `out`
+/// and clears the pending set. Zero allocations beyond `out`'s own capacity.
+pub fn RedstoneEngine.take_bell_rings(mut eng: RedstoneEngine, mut out: Vec<i64>) {
+    if eng.pending_bell_ring.is_empty() {
+        return
+    }
+    let keys = eng.pending_bell_ring.keys_view()
+    for i in 0..keys.len() {
+        out.push(keys[i])
+    }
+    eng.pending_bell_ring.clear()
+}
+
+/// Same as [`take_bell_rings`], also returning the tick each rising edge was
+/// queued on (the redstone neighbour update may run outside the tick loop).
+pub fn RedstoneEngine.take_bell_rings_with_ticks(
+    mut eng: RedstoneEngine,
+    mut out_pos: Vec<i64>,
+    mut out_tick: Vec<u64>,
+) {
+    if eng.pending_bell_ring.is_empty() {
+        return
+    }
+    let keys = eng.pending_bell_ring.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        out_pos.push(k)
+        out_tick.push(eng.pending_bell_ring.lookup(k) ?? 0u64)
+    }
+    eng.pending_bell_ring.clear()
+}
+
+/// Arms the 2-tick pulse of an observer that was just placed (`ObserverBlock.updateShape`
+/// runs on every face in `Block.updateFromNeighbourShapes`, so placement arms it).
+pub fn RedstoneEngine.notify_observer_placed(
+    mut eng: RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    current_tick: u64,
+) {
+    let info = eng.table.info(world.get_block(pos))
+    if info.kind == RedstoneKind.Observer && !info.lit {
+        let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, OBSERVER_DELAY_TICKS, TickPriority.Normal)
+    }
+}
+
+pub fn RedstoneEngine.notify_block_changed(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    current_tick: u64,
+) {
+    let events: Vec<RedstoneEvent> = []
+    eng.notify_block_changed_with_events(mut world, pos, current_tick, mut events)
+}
+
+pub fn RedstoneEngine.notify_block_changed_with_events(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    current_tick: u64,
+    mut out_events: Vec<RedstoneEvent>,
+) {
+    notify_observers_of(mut eng, world, pos, current_tick)
+    propagate_from(mut eng, mut world, pos, current_tick, mut out_events)
+}
+
+/// Toggles a lever at `pos` and immediately propagates signal changes.
+pub fn RedstoneEngine.toggle_lever(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    current_tick: u64,
+    mut out_events: Vec<RedstoneEvent>,
+) -> bool {
+    let st = world.get_block(pos)
+    let info = eng.table.info(st)
+    if info.kind != RedstoneKind.Lever {
+        return false
+    }
+    let next = eng.table.with_powered(st, !info.lit)
+    let _ = world.set_block(pos, next)
+    eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
+    true
+}
+
+/// Presses a stone (20t) or oak (30t) button at `pos`.
+pub fn RedstoneEngine.press_button(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    current_tick: u64,
+    mut out_events: Vec<RedstoneEvent>,
+) -> bool {
+    let st = world.get_block(pos)
+    let info = eng.table.info(st)
+    let pulse = match info.kind {
+        .StoneButton => STONE_BUTTON_PULSE_TICKS,
+        .OakButton => OAK_BUTTON_PULSE_TICKS,
+        _ => return false,
+    }
+    if info.lit {
+        return false
+    }
+    let next = eng.table.with_powered(st, true)
+    let _ = world.set_block(pos, next)
+    let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, pulse, TickPriority.Normal)
+    eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
+    true
+}
+
+/// Sets a stone or weighted pressure plate's state at `pos`.
+pub fn RedstoneEngine.set_pressure_plate(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    pos: xb_math.BlockPos,
+    power: u8,
+    current_tick: u64,
+    mut out_events: Vec<RedstoneEvent>,
+) -> bool {
+    let st = world.get_block(pos)
+    let info = eng.table.info(st)
+    let next = match info.kind {
+        .StonePressurePlate => eng.table.with_powered(st, power > 0u8),
+        .WeightedPressurePlateLight => eng.table.with_power(st, power),
+        .WeightedPressurePlateHeavy => eng.table.with_power(st, power),
+        _ => return false,
+    }
+    if next == st {
+        return false
+    }
+    let _ = world.set_block(pos, next)
+    eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled tick execution
+// ---------------------------------------------------------------------------
+
+priv fn record_torch_toggle_and_check_burnout(
+    mut eng: RedstoneEngine,
+    pos: xb_math.BlockPos,
+    current_tick: u64,
+) -> bool {
+    let key = pos.pack_long()
+    let hist = eng.torch_toggles.remove(key) ?? Vec.with_capacity(TORCH_BURNOUT_THRESHOLD + 2)
+    let kept: Vec<u64> = Vec.with_capacity(hist.len() + 1)
+    for i in 0..hist.len() {
+        let ts = hist[i]
+        if current_tick >= ts && (current_tick - ts) <= TORCH_BURNOUT_WINDOW_TICKS {
+            kept.push(ts)
+        }
+    }
+    kept.push(current_tick)
+    let burned_out = kept.len() >= TORCH_BURNOUT_THRESHOLD
+    eng.torch_toggles.insert(key, move kept)
+    burned_out
+}
+
+priv fn execute_scheduled_tick(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    tick_item: ScheduledBlockTick,
+    current_tick: u64,
+    mut out_events: Vec<RedstoneEvent>,
+) {
+    let pos = tick_item.pos
+    let st = world.get_block(pos)
+    let info = eng.table.info(st)
+
+    match info.kind {
+        .RedstoneTorch => {
+            let powered = torch_support_is_powered(eng, world, pos, info)
+            if info.lit && powered {
+                let next = eng.table.with_lit(st, false)
+                let _ = world.set_block(pos, next)
+                if record_torch_toggle_and_check_burnout(mut eng, pos, current_tick) {
+                    out_events.push(RedstoneEvent.TorchBurnout { pos })
+                    let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, TORCH_BURNOUT_WINDOW_TICKS + 1u64, TickPriority.High)
+                }
+                eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
+            } else if !info.lit && !powered {
+                let key = pos.pack_long()
+                let is_burned = if eng.torch_toggles.get_view(key) is .Some(hist) {
+                    let recent: u64 = 0u64
+                    for i in 0..hist.len() {
+                        let ts = hist[i]
+                        if current_tick >= ts && (current_tick - ts) <= TORCH_BURNOUT_WINDOW_TICKS {
+                            recent += 1u64
+                        }
+                    }
+                    recent >= TORCH_BURNOUT_THRESHOLD
+                } else {
+                    false
+                }
+                if !is_burned {
+                    let next = eng.table.with_lit(st, true)
+                    let _ = world.set_block(pos, next)
+                    eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
+                }
+            }
+        },
+        .RedstoneWallTorch => {
+            let powered = torch_support_is_powered(eng, world, pos, info)
+            if info.lit && powered {
+                let next = eng.table.with_lit(st, false)
+                let _ = world.set_block(pos, next)
+                if record_torch_toggle_and_check_burnout(mut eng, pos, current_tick) {
+                    out_events.push(RedstoneEvent.TorchBurnout { pos })
+                    let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, TORCH_BURNOUT_WINDOW_TICKS + 1u64, TickPriority.High)
+                }
+                eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
+            } else if !info.lit && !powered {
+                let key = pos.pack_long()
+                let is_burned = if eng.torch_toggles.get_view(key) is .Some(hist) {
+                    let recent: u64 = 0u64
+                    for i in 0..hist.len() {
+                        let ts = hist[i]
+                        if current_tick >= ts && (current_tick - ts) <= TORCH_BURNOUT_WINDOW_TICKS {
+                            recent += 1u64
+                        }
+                    }
+                    recent >= TORCH_BURNOUT_THRESHOLD
+                } else {
+                    false
+                }
+                if !is_burned {
+                    let next = eng.table.with_lit(st, true)
+                    let _ = world.set_block(pos, next)
+                    eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
+                }
+            }
+        },
+        .Repeater => {
+            let locked = is_repeater_locked(eng, world, pos, info.facing)
+            if locked != info.locked {
+                let next_st = eng.table.with_locked(st, locked)
+                if next_st != st {
+                    st = next_st
+                    let _ = world.set_block(pos, st)
+                    notify_observers_of(mut eng, world, pos, current_tick)
+                    info = eng.table.info(st)
+                }
+            }
+            if !locked {
+                let should_power = redstone_diode_should_power(diode_input_signal(eng, world, pos, info.facing, false))
+                if info.lit && !should_power {
+                    let _ = world.set_block(pos, eng.table.with_powered(st, false))
+                    eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
+                } else if !info.lit {
+                    let _ = world.set_block(pos, eng.table.with_powered(st, true))
+                    eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
+                    // Vanilla 1-tick pulse extension: if input already dropped, schedule turn-off!
+                    if !should_power {
+                        let delay = info.delay.to_u64() * 2u64
+                        let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, delay, TickPriority.VeryHigh)
+                    }
+                }
+            }
+        },
+        .Comparator => {
+            let target = comparator_target_output(eng, world, pos, info.facing, info.subtract)
+            let cur = eng.comparator_output_at(pos)
+            if target != cur {
+                let key = pos.pack_long()
+                if target == 0u8 {
+                    let _ = eng.comparator_outputs.remove(key)
+                } else {
+                    eng.comparator_outputs.insert(key, target)
+                }
+                let next_powered = target > 0u8
+                if next_powered != info.lit {
+                    let _ = world.set_block(pos, eng.table.with_powered(st, next_powered))
+                }
+                eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
+            }
+        },
+        .Observer => {
+            if !info.lit {
+                let _ = world.set_block(pos, eng.table.with_powered(st, true))
+                let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, OBSERVER_PULSE_TICKS, TickPriority.Normal)
+                eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
+            } else {
+                let _ = world.set_block(pos, eng.table.with_powered(st, false))
+                eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
+            }
+        },
+        .RedstoneLamp => {
+            if info.lit && !has_neighbor_signal(eng, world, pos) {
+                let next_st = eng.table.with_lit(st, false)
+                if next_st != st {
+                    let _ = world.set_block(pos, next_st)
+                    notify_observers_of(mut eng, world, pos, current_tick)
+                }
+            }
+        },
+        .StoneButton => {
+            if info.lit {
+                let _ = world.set_block(pos, eng.table.with_powered(st, false))
+                eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
+            }
+        },
+        .OakButton => {
+            if info.lit {
+                let _ = world.set_block(pos, eng.table.with_powered(st, false))
+                eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
+            }
+        },
+        .Dispenser => {
+            let key = pos.pack_long()
+            if eng.pending_dispenser_fire.remove(key) {
+                out_events.push(RedstoneEvent.DispenserTrigger { pos, is_dropper: false, facing: info.facing })
+            }
+        },
+        .Dropper => {
+            let key = pos.pack_long()
+            if eng.pending_dispenser_fire.remove(key) {
+                out_events.push(RedstoneEvent.DispenserTrigger { pos, is_dropper: true, facing: info.facing })
+            }
+        },
+        .Crafter => {
+            let key = pos.pack_long()
+            if eng.pending_crafter_fire.remove(key) {
+                out_events.push(RedstoneEvent.CrafterTrigger { pos })
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Advances redstone simulation by executing all ticks due at `current_tick`.
+/// Returns the number of scheduled ticks executed. Zero heap allocations when idle.
+pub fn step_redstone_tick(
+    mut eng: RedstoneEngine,
+    mut world: xb_world_core.WorldMap,
+    current_tick: u64,
+    mut out_events: Vec<RedstoneEvent>,
+) -> u64 {
+    if !eng.scheduler.has_due_at(current_tick) {
+        return 0u64
+    }
+    eng.due_scratch.clear()
+    let due = std.mem.replace(mut eng.due_scratch, [])
+    let count = eng.scheduler.drain_due_at(current_tick, mut due)
+    for i in 0..due.len() {
+        execute_scheduled_tick(mut eng, mut world, due[i], current_tick, mut out_events)
+    }
+    due.clear()
+    eng.due_scratch = due
+    count
+}

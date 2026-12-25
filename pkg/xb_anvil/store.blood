@@ -1,0 +1,267 @@
+/// High-level `AnvilWorldStore` managing `level.dat`, `region/`, `entities/`, and `poi/`
+/// with per-region write coalescing and atomic crash-safe commits.
+namespace xb_anvil
+
+/// Persistent Anvil world directory store backed by `std.sys.Fs` (real disk or `MemFs`).
+pub struct AnvilWorldStore {
+    pub root_dir: str,
+    pub region_dir: str,
+    pub entities_dir: str,
+    pub poi_dir: str,
+    pub options: RegionOptions,
+}
+
+/// Opens (and creates if missing) an Anvil world directory with default options.
+pub fn AnvilWorldStore.open(root_dir: str) -> AnvilWorldStore needs { std.sys.Fs } fails { AnvilError } {
+    AnvilWorldStore.open_with_options(root_dir, RegionOptions.default())?
+}
+
+/// Opens (and creates if missing) an Anvil world directory with custom `RegionOptions`.
+pub fn AnvilWorldStore.open_with_options(
+    root_dir: str,
+    options: RegionOptions,
+) -> AnvilWorldStore needs { std.sys.Fs } fails { AnvilError } {
+    let layout = WorldLayout.resolve(root_dir)?
+    layout.ensure_dirs()?
+    AnvilWorldStore {
+        root_dir: root_dir.clone(),
+        region_dir: layout.overworld.region_dir.clone(),
+        entities_dir: layout.overworld.entities_dir.clone(),
+        poi_dir: layout.overworld.poi_dir.clone(),
+        options: options,
+    }
+}
+
+pub fn AnvilWorldStore.load_level_dat(store: AnvilWorldStore) -> Option<LevelDat> needs { std.sys.Fs } fails { AnvilError } {
+    read_level_dat(store.root_dir)?
+}
+
+pub fn AnvilWorldStore.save_level_dat(store: AnvilWorldStore, ld: LevelDat) needs { std.sys.Fs } fails { AnvilError } {
+    write_level_dat(store.root_dir, ld)?
+}
+
+/// Loads and decodes a chunk from `region/r.<rx>.<rz>.mca`.
+pub fn AnvilWorldStore.load_chunk(
+    store: AnvilWorldStore,
+    pos: xb_math.ChunkPos,
+    blocks: Option<view xb_data.BlockRegistry>,
+    biome_names: [str],
+) -> Option<LoadedChunkRecord> needs { std.sys.Fs } fails { AnvilError } {
+    let .Some(named) = read_region_chunk_nbt(store.region_dir, pos)? else { return .None }
+    let rec = decode_chunk_nbt(named.root, blocks, biome_names)?
+    .Some(move rec)
+}
+
+/// Pure save-input -> encoded + compressed region entry (no disk I/O, no double compression).
+pub fn prepare_save_chunk_entry(
+    entry: SaveChunkInput,
+    blocks: Option<view xb_data.BlockRegistry>,
+    biome_names: [str],
+    options: RegionOptions,
+) -> PrecompressedRegionEntry fails { AnvilError } {
+    let raw = encode_save_chunk_bytes(entry, blocks, biome_names)?
+    prepare_region_write_entry(entry.chunk.pos, raw.view_of(), entry.timestamp, entry.codec, options)?
+}
+
+/// Commits already prepared entries, coalescing all entries targeting the same
+/// `(rx, rz)` region into ONE atomic read-modify-write pass.
+pub fn AnvilWorldStore.commit_precompressed_batch(
+    mut store: AnvilWorldStore,
+    move entries: Vec<PrecompressedRegionEntry>,
+    now_unix_sec: u32,
+) -> u64 needs { std.sys.Fs } fails { AnvilError } {
+    if entries.is_empty() {
+        return 0
+    }
+    let groups: Map<i64, Vec<PrecompressedRegionEntry>> = Map.new()
+    for entry in move entries {
+        let pos = entry.pos
+        let ts = if entry.timestamp == 0u32 { now_unix_sec } else { entry.timestamp }
+        let codec = entry.codec
+        let payload = move entry.payload
+        let e = PrecompressedRegionEntry { pos, payload: move payload, timestamp: ts, codec }
+        let (rx, rz) = region_coords(pos)
+        let rkey = xb_math.ChunkPos.new(rx, rz).pack_long()
+        match groups.remove(rkey) {
+            .Some(vec) => {
+                vec.push(move e)
+                groups.insert(rkey, move vec)
+            },
+            .None => {
+                let vec: Vec<PrecompressedRegionEntry> = Vec.with_capacity(4)
+                vec.push(move e)
+                groups.insert(rkey, move vec)
+            },
+        }
+    }
+
+    let key_view = groups.keys_view()
+    let keys: Vec<i64> = Vec.with_capacity(key_view.len())
+    for i in 0..key_view.len() {
+        keys.push(key_view[i])
+    }
+    let saved: u64 = 0
+    for i in 0..keys.len() {
+        let rkey = keys[i]
+        let rpos = xb_math.ChunkPos.unpack_long(rkey)
+        if groups.remove(rkey) is .Some(vec) {
+            saved += write_region_batch_precompressed(store.region_dir, rpos.x, rpos.z, move vec, store.options)?
+        }
+    }
+    saved
+}
+
+/// Saves a batch of dirty chunks, coalescing all entries targeting the same `(rx, rz)`
+/// region into ONE atomic read-modify-write pass. Returns the number of chunks saved.
+pub fn AnvilWorldStore.save_chunks_batch(
+    mut store: AnvilWorldStore,
+    entries: [SaveChunkInput],
+    blocks: Option<view xb_data.BlockRegistry>,
+    biome_names: [str],
+    now_unix_sec: u32,
+) -> u64 needs { std.sys.Fs } fails { AnvilError } {
+    if entries.len() == 0 {
+        return 0
+    }
+    let groups: Map<i64, Vec<PrecompressedRegionEntry>> = Map.new()
+    for i in 0..entries.len() {
+        let prepared = prepare_save_chunk_entry(entries[i], blocks, biome_names, store.options)?
+        if prepared.timestamp == 0u32 {
+            prepared.timestamp = now_unix_sec
+        }
+        let pos = prepared.pos
+        let (rx, rz) = region_coords(pos)
+        let rkey = xb_math.ChunkPos.new(rx, rz).pack_long()
+        match groups.remove(rkey) {
+            .Some(vec) => {
+                vec.push(move prepared)
+                groups.insert(rkey, move vec)
+            },
+            .None => {
+                let vec: Vec<PrecompressedRegionEntry> = Vec.with_capacity(4)
+                vec.push(move prepared)
+                groups.insert(rkey, move vec)
+            },
+        }
+    }
+
+    let key_view = groups.keys_view()
+    let keys: Vec<i64> = Vec.with_capacity(key_view.len())
+    for i in 0..key_view.len() {
+        keys.push(key_view[i])
+    }
+    let saved: u64 = 0
+    for i in 0..keys.len() {
+        let rkey = keys[i]
+        let rpos = xb_math.ChunkPos.unpack_long(rkey)
+        if groups.remove(rkey) is .Some(vec) {
+            saved += write_region_batch_precompressed(store.region_dir, rpos.x, rpos.z, move vec, store.options)?
+        }
+    }
+    saved
+}
+
+/// Convenience helper for saving a single chunk through the region writer.
+pub fn AnvilWorldStore.save_chunk(
+    mut store: AnvilWorldStore,
+    move entry: SaveChunkInput,
+    blocks: Option<view xb_data.BlockRegistry>,
+    biome_names: [str],
+    now_unix_sec: u32,
+) -> u64 needs { std.sys.Fs } fails { AnvilError } {
+    let list: Vec<SaveChunkInput> = Vec.with_capacity(1)
+    list.push(move entry)
+    store.save_chunks_batch(list.view_of(), blocks, biome_names, now_unix_sec)?
+}
+
+priv fn save_nbt_chunks_batch(
+    dir: str,
+    entries: [(xb_math.ChunkPos, xb_nbt.NbtCompound)],
+    options: RegionOptions,
+    now_unix_sec: u32,
+) -> u64 needs { std.sys.Fs } fails { AnvilError } {
+    if entries.len() == 0 {
+        return 0
+    }
+    let groups: Map<i64, Vec<RegionWriteEntry>> = Map.new()
+    for i in 0..entries.len() {
+        let (pos, root) = entries[i]
+        let raw = std.bytes.Bytes.new()
+        xb_nbt.encode_named("", root, mut raw) catch {
+            err => { fail .Nbt(err) }
+        }
+        let (rx, rz) = region_coords(pos)
+        let rkey = xb_math.ChunkPos.new(rx, rz).pack_long()
+        let write_entry = RegionWriteEntry.new(pos, std.bytes.Bytes.into_vec(move raw), now_unix_sec, options.default_codec)
+        match groups.remove(rkey) {
+            .Some(vec) => {
+                vec.push(move write_entry)
+                groups.insert(rkey, move vec)
+            },
+            .None => {
+                let vec: Vec<RegionWriteEntry> = Vec.with_capacity(4)
+                vec.push(move write_entry)
+                groups.insert(rkey, move vec)
+            },
+        }
+    }
+    let saved: u64 = 0
+    let keys = groups.keys_view()
+    for i in 0..keys.len() {
+        let rpos = xb_math.ChunkPos.unpack_long(keys[i])
+        if groups.get_view(keys[i]) is .Some(vec) {
+            saved += write_region_batch(dir, rpos.x, rpos.z, vec.view_of(), options)?
+        }
+    }
+    saved
+}
+
+pub fn AnvilWorldStore.load_entity_chunk(
+    store: AnvilWorldStore,
+    pos: xb_math.ChunkPos,
+) -> Option<xb_nbt.NbtCompound> needs { std.sys.Fs } fails { AnvilError } {
+    let .Some(named) = read_region_chunk_nbt(store.entities_dir, pos)? else { return .None }
+    .Some(move named.root)
+}
+
+pub fn AnvilWorldStore.save_entity_chunk(
+    mut store: AnvilWorldStore,
+    pos: xb_math.ChunkPos,
+    root: xb_nbt.NbtCompound,
+    now_unix_sec: u32,
+) needs { std.sys.Fs } fails { AnvilError } {
+    write_region_chunk_nbt(store.entities_dir, pos, "", root, now_unix_sec, store.options.default_codec)?
+}
+
+pub fn AnvilWorldStore.save_entity_chunks_batch(
+    mut store: AnvilWorldStore,
+    entries: [(xb_math.ChunkPos, xb_nbt.NbtCompound)],
+    now_unix_sec: u32,
+) -> u64 needs { std.sys.Fs } fails { AnvilError } {
+    save_nbt_chunks_batch(store.entities_dir, entries, store.options, now_unix_sec)?
+}
+
+pub fn AnvilWorldStore.load_poi_chunk(
+    store: AnvilWorldStore,
+    pos: xb_math.ChunkPos,
+) -> Option<xb_nbt.NbtCompound> needs { std.sys.Fs } fails { AnvilError } {
+    let .Some(named) = read_region_chunk_nbt(store.poi_dir, pos)? else { return .None }
+    .Some(move named.root)
+}
+
+pub fn AnvilWorldStore.save_poi_chunk(
+    mut store: AnvilWorldStore,
+    pos: xb_math.ChunkPos,
+    root: xb_nbt.NbtCompound,
+    now_unix_sec: u32,
+) needs { std.sys.Fs } fails { AnvilError } {
+    write_region_chunk_nbt(store.poi_dir, pos, "", root, now_unix_sec, store.options.default_codec)?
+}
+
+pub fn AnvilWorldStore.save_poi_chunks_batch(
+    mut store: AnvilWorldStore,
+    entries: [(xb_math.ChunkPos, xb_nbt.NbtCompound)],
+    now_unix_sec: u32,
+) -> u64 needs { std.sys.Fs } fails { AnvilError } {
+    save_nbt_chunks_batch(store.poi_dir, entries, store.options, now_unix_sec)?
+}

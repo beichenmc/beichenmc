@@ -1,0 +1,215 @@
+/// Thin CLI driver for the `combat`, `durability`, and `deathmsg` differential parity oracles.
+/// Delegates all simulation, registry parsing, durability wear, combat tracking,
+/// and canonical death-message JSON formatting to `xb_combat`.
+namespace xb_probe
+
+priv fn oc_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn oc_data_dir(resources_dir: str) -> str needs { std.sys.Fs } {
+    let c1 = "${resources_dir}/../../../vanilla-data"
+    if oc_exists("${c1}/data/items.json") && oc_exists("${c1}/data/synced_registries.json") {
+        return c1
+    }
+    if oc_exists("vanilla-data/data/items.json") && oc_exists("vanilla-data/data/synced_registries.json") {
+        return "vanilla-data"
+    }
+    if oc_exists("../vanilla-data/data/items.json") && oc_exists("../vanilla-data/data/synced_registries.json") {
+        return "../vanilla-data"
+    }
+    if oc_exists("beichenmc/vanilla-data/data/items.json") && oc_exists("beichenmc/vanilla-data/data/synced_registries.json") {
+        return "beichenmc/vanilla-data"
+    }
+    "vanilla-data"
+}
+
+priv fn oc_load_data(resources_dir: str) -> Result<xb_combat.OcData, str> needs { std.sys.Fs } {
+    let dir = oc_data_dir(resources_dir)
+    let items = try {
+        xb_data.ItemRegistry.load(dir)?
+    } catch {
+        e => return .Err("items: ${std.text.show(e)}"),
+    }
+    let blocks = try {
+        xb_data.BlockRegistry.load(dir)?
+    } catch {
+        e => return .Err("blocks: ${std.text.show(e)}"),
+    }
+    let tags = try {
+        xb_data.TagRegistry.load(dir)?
+    } catch {
+        e => return .Err("tags: ${std.text.show(e)}"),
+    }
+    let path = "${dir}/data/synced_registries.json"
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("cannot read $path"),
+        std.Malformed { .. } => return .Err("cannot read $path"),
+    }
+    let synced = xb_combat.oc_load_synced_from_json(text)?
+    .Ok(xb_combat.OcData {
+        items,
+        blocks,
+        tags,
+        damage_types: synced.damage_types,
+        enchant_names: synced.enchant_names,
+    })
+}
+
+pub fn run_oracle_combat(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3u64 {
+        write_stderr_line("usage: parity-probe combat <resources dir> <cases.jsonl> <out.txt>")
+        return 2u8
+    }
+    let cases_path = args[1]
+    let out_path = args[2]
+    let text = try {
+        std.sys.Fs.read_text(cases_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            write_stderr_line("parity-probe: ${cases_path}: read error")
+            return 2u8
+        },
+        std.Malformed { .. } => {
+            write_stderr_line("parity-probe: ${cases_path}: stream did not contain valid UTF-8")
+            return 2u8
+        },
+    }
+    let data = match oc_load_data(args[0]) {
+        .Ok(d) => d,
+        .Err(e) => {
+            write_stderr_line("parity-probe: ${cases_path}: $e")
+            return 2u8
+        },
+    }
+    let lines = text.lines()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128u64)
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.trim().is_empty() {
+            continue
+        }
+        out.push_str("case ${li}\n")
+        match xb_combat.oc_combat_run_case_json(line, data) {
+            .Ok(value) => {
+                out.push_str(value)
+                out.push_byte(10u8)
+            },
+            .Err(e) => out.push_str("error ${e}\n"),
+        }
+    }
+    let out_text = out.to_str() ?? ""
+    try {
+        std.sys.write_text(out_path, out_text)?
+    } catch {
+        std.sys.IoError { .. } => {
+            write_stderr_line("parity-probe: ${out_path}: write error")
+            return 2u8
+        },
+    }
+    0u8
+}
+
+pub fn run_oracle_durability(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3u64 {
+        write_stderr_line("usage: parity-probe durability <resources dir> <cases.jsonl> <out.txt>")
+        return 2u8
+    }
+    let cases_path = args[1]
+    let out_path = args[2]
+    let text = try {
+        std.sys.Fs.read_text(cases_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            write_stderr_line("parity-probe: ${cases_path}: read error")
+            return 2u8
+        },
+        std.Malformed { .. } => {
+            write_stderr_line("parity-probe: ${cases_path}: stream did not contain valid UTF-8")
+            return 2u8
+        },
+    }
+    let data = match oc_load_data(args[0]) {
+        .Ok(d) => d,
+        .Err(e) => {
+            write_stderr_line("parity-probe: ${cases_path}: $e")
+            return 2u8
+        },
+    }
+    let lines = text.lines()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128u64)
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.trim().is_empty() {
+            continue
+        }
+        out.push_str("case ${li}\n")
+        match xb_combat.oc_durability_run_case_json(line, data) {
+            .Ok(value) => {
+                out.push_str(value)
+                out.push_byte(10u8)
+            },
+            .Err(e) => out.push_str("error ${e}\n"),
+        }
+    }
+    let out_text = out.to_str() ?? ""
+    try {
+        std.sys.write_text(out_path, out_text)?
+    } catch {
+        std.sys.IoError { .. } => {
+            write_stderr_line("parity-probe: ${out_path}: write error")
+            return 2u8
+        },
+    }
+    0u8
+}
+
+pub fn run_oracle_deathmsg(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 3u64 {
+        write_stderr_line("usage: parity-probe deathmsg <resources dir> <cases.jsonl> <out.txt>")
+        return 2u8
+    }
+    let cases_path = args[1]
+    let out_path = args[2]
+    let text = try {
+        std.sys.Fs.read_text(cases_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            write_stderr_line("cannot read ${cases_path}: read error")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            write_stderr_line("cannot read ${cases_path}: stream did not contain valid UTF-8")
+            return 1u8
+        },
+    }
+    let data = match oc_load_data(args[0]) {
+        .Ok(d) => d,
+        .Err(e) => {
+            write_stderr_line("cannot read ${cases_path}: $e")
+            return 1u8
+        },
+    }
+    let lines = text.lines()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 128u64)
+    for li in 0..lines.len() {
+        let line = lines[li]
+        out.push_str("case ${li}\n")
+        match xb_combat.oc_deathmsg_run_case_json(line, data) {
+            .Ok(s) => out.push_str(s),
+            .Err(e) => out.push_str("error ${e}\n"),
+        }
+    }
+    let out_text = out.to_str() ?? ""
+    try {
+        std.sys.write_text(out_path, out_text)?
+    } catch {
+        std.sys.IoError { .. } => {
+            write_stderr_line("cannot write ${out_path}: write error")
+            return 1u8
+        },
+    }
+    0u8
+}

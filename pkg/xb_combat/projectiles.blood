@@ -1,0 +1,820 @@
+/// Vanilla MC 26.4 projectile physics, bow charge curve, swept ray-vs-AABB
+/// entity hit detection, 3D DDA block collision, and projectile damage formulas.
+namespace xb_combat
+
+pub const PROJECTILE_AIR_DRAG: f64 = 0.99
+pub const HEAVY_PROJECTILE_GRAVITY: f64 = 0.05
+pub const LIGHT_PROJECTILE_GRAVITY: f64 = 0.03
+pub const ENDER_PEARL_FALL_DAMAGE: f32 = 5.0f32
+pub const SPLASH_POTION_RADIUS: f64 = 4.0
+pub const PUNCH_KNOCKBACK_PER_LEVEL: f64 = 0.6
+
+/// Projectile entity category determining gravity, default damage, and impact behavior.
+@derive(Copy, Eq, Show)
+pub enum ProjectileKind {
+    Arrow
+    CrossbowBolt
+    Trident
+    EnderPearl
+    SplashPotion
+    Snowball
+}
+
+/// Gravity subtracted from `vy` per tick after air drag.
+pub fn ProjectileKind.gravity(kind: ProjectileKind) -> f64 {
+    match kind {
+        .EnderPearl | .Snowball => LIGHT_PROJECTILE_GRAVITY,
+        .Arrow | .CrossbowBolt | .Trident | .SplashPotion => HEAVY_PROJECTILE_GRAVITY,
+    }
+}
+
+/// Default base damage assigned at projectile spawn.
+pub fn ProjectileKind.default_base_damage(kind: ProjectileKind) -> f32 {
+    match kind {
+        .Arrow | .CrossbowBolt => 2.0f32,
+        .Trident => 8.0f32,
+        .EnderPearl | .SplashPotion | .Snowball => 0.0f32,
+    }
+}
+
+/// Simulated projectile state.
+@derive(Show)
+pub struct Projectile {
+    pub kind: ProjectileKind,
+    pub owner_id: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub base_damage: f32,
+    pub power_level: u8,
+    pub punch_level: u8,
+    pub is_crit: bool,
+    pub potion_effect_id: u8,
+    pub age_ticks: u32,
+    pub in_ground: bool,
+    pub alive: bool,
+    pub pierce_level: u8,
+    pub pierce_skip_entity: i32,
+    pub pierce_skip_ticks: u8,
+}
+
+/// Candidate entity axis-aligned hitbox tested during a swept projectile step.
+@derive(Copy, Show)
+pub struct TargetHitbox {
+    pub entity_id: i32,
+    pub box: xb_math.Aabb,
+}
+
+pub fn TargetHitbox.new(entity_id: i32, box: xb_math.Aabb) -> TargetHitbox {
+    TargetHitbox { entity_id, box }
+}
+
+/// Result category of a single `step_projectile` tick.
+@derive(Copy, Eq, Show)
+pub enum HitKind {
+    None
+    Entity
+    Block
+}
+
+/// Hit report returned by `step_projectile`.
+@derive(Show)
+pub struct ProjectileHit {
+    pub kind: HitKind,
+    pub entity_id: i32,
+    pub block_pos: xb_math.BlockPos,
+    pub hit_x: f64,
+    pub hit_y: f64,
+    pub hit_z: f64,
+    pub t: f64,
+    pub damage: f32,
+    pub knockback_x: f64,
+    pub knockback_z: f64,
+    pub ender_pearl_damage: f32,
+    pub splash_scale: f32,
+}
+
+/// Exact vanilla bow power ratio `power = (f*f + 2*f) / 3` where `f = min(1.0, charge/20)`.
+pub fn bow_charge_power(charge_ticks: u32) -> f64 {
+    let f = std.f64.min(1.0, charge_ticks.to_f64() / 20.0)
+    (f * f + 2.0 * f) / 3.0
+}
+
+/// Exact vanilla bow launch velocity: `bow_charge_power(charge_ticks) * 3.0`.
+pub fn bow_charge_velocity(charge_ticks: u32) -> f64 {
+    bow_charge_power(charge_ticks) * 3.0
+}
+
+/// True when a bow draw reaches full charge (`power >= 1.0`, arrow becomes critical).
+pub fn bow_is_crit(charge_ticks: u32) -> bool {
+    bow_charge_power(charge_ticks) >= 1.0
+}
+
+/// Spawns a projectile aimed along vanilla `(yaw, pitch)` degrees at `speed` blocks/tick.
+pub fn spawn_projectile(
+    kind: ProjectileKind,
+    owner_id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    speed: f64,
+    power_level: u8,
+    punch_level: u8,
+    is_crit: bool,
+    potion_effect_id: u8,
+) -> Projectile {
+    let yaw_rad = yaw * xb_math.DEG_TO_RAD
+    let pitch_rad = pitch * xb_math.DEG_TO_RAD
+    let cos_pitch = xb_math.cos_f32(pitch_rad).to_f64()
+    let vx = -xb_math.sin_f32(yaw_rad).to_f64() * cos_pitch * speed
+    let vy = -xb_math.sin_f32(pitch_rad).to_f64() * speed
+    let vz = xb_math.cos_f32(yaw_rad).to_f64() * cos_pitch * speed
+    Projectile {
+        kind,
+        owner_id,
+        x,
+        y,
+        z,
+        vx,
+        vy,
+        vz,
+        base_damage: kind.default_base_damage(),
+        power_level,
+        punch_level,
+        is_crit,
+        potion_effect_id,
+        age_ticks: 0u32,
+        in_ground: false,
+        alive: true,
+        pierce_level: 0u8,
+        pierce_skip_entity: -1i32,
+        pierce_skip_ticks: 0u8,
+    }
+}
+
+/// Computes vanilla arrow/crossbow damage given speed, base damage, Power level,
+/// crit flag, and an explicit crit bonus.
+pub fn arrow_damage(
+    speed: f64,
+    base_damage: f32,
+    power_level: u8,
+    is_crit: bool,
+    crit_bonus: i32,
+) -> f32 {
+    let clamped = xb_math.clamp_finite_f64(speed * base_damage.to_f64(), 0.0, 2147483647.0)
+    let base = xb_math.ceil_f64(clamped)
+    let power_bonus = if power_level > 0u8 {
+        0.5f32 * power_level.to_f32() + 0.5f32
+    } else {
+        0.0f32
+    }
+    let crit = if is_crit && crit_bonus > 0 { crit_bonus.to_f32() } else { 0.0f32 }
+    base.to_f32() + power_bonus + crit
+}
+
+/// Computes vanilla arrow damage using an `xb_rng.LegacyRandom` for the crit roll
+/// (`nextInt(base / 2 + 2)`).
+pub fn arrow_damage_with_rng(
+    speed: f64,
+    base_damage: f32,
+    power_level: u8,
+    is_crit: bool,
+    mut rng: xb_rng.LegacyRandom,
+) -> f32 {
+    let clamped = xb_math.clamp_finite_f64(speed * base_damage.to_f64(), 0.0, 2147483647.0)
+    let base = xb_math.ceil_f64(clamped)
+    let crit_bonus = if is_crit {
+        let safe_half = if base > 2147483640 { 1073741820 } else { base / 2 }
+        rng.next_int_bounded(std.num.max(1, safe_half + 2))
+    } else {
+        0
+    }
+    arrow_damage(speed, base_damage, power_level, is_crit, crit_bonus)
+}
+
+/// Vanilla splash potion distance attenuation: `1.0 - dist / 4.0` within 4.0 blocks.
+pub fn splash_potion_attenuation(dist: f64) -> f32 {
+    if !std.f64.is_finite(dist) || dist >= SPLASH_POTION_RADIUS {
+        return 0.0f32
+    }
+    if dist <= 0.0 {
+        return 1.0f32
+    }
+    (1.0 - dist / SPLASH_POTION_RADIUS).to_f32()
+}
+
+/// Slab-method segment `[0, 1]` vs AABB intersection. Returns earliest `t` in `[0, 1]`.
+priv fn ray_aabb_t(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    b: xb_math.Aabb,
+) -> Option<f64> {
+    let tmin = 0.0
+    let tmax = 1.0
+
+    // X slab
+    if dx.abs() < 1.0e-12 {
+        if ox < b.min_x || ox > b.max_x { return .None }
+    } else {
+        let inv = 1.0 / dx
+        let t1 = (b.min_x - ox) * inv
+        let t2 = (b.max_x - ox) * inv
+        let lo = std.f64.min(t1, t2)
+        let hi = std.f64.max(t1, t2)
+        tmin = std.f64.max(tmin, lo)
+        tmax = std.f64.min(tmax, hi)
+        if tmin > tmax { return .None }
+    }
+
+    // Y slab
+    if dy.abs() < 1.0e-12 {
+        if oy < b.min_y || oy > b.max_y { return .None }
+    } else {
+        let inv = 1.0 / dy
+        let t1 = (b.min_y - oy) * inv
+        let t2 = (b.max_y - oy) * inv
+        let lo = std.f64.min(t1, t2)
+        let hi = std.f64.max(t1, t2)
+        tmin = std.f64.max(tmin, lo)
+        tmax = std.f64.min(tmax, hi)
+        if tmin > tmax { return .None }
+    }
+
+    // Z slab
+    if dz.abs() < 1.0e-12 {
+        if oz < b.min_z || oz > b.max_z { return .None }
+    } else {
+        let inv = 1.0 / dz
+        let t1 = (b.min_z - oz) * inv
+        let t2 = (b.max_z - oz) * inv
+        let lo = std.f64.min(t1, t2)
+        let hi = std.f64.max(t1, t2)
+        tmin = std.f64.max(tmin, lo)
+        tmax = std.f64.min(tmax, hi)
+        if tmin > tmax { return .None }
+    }
+
+    if tmin >= 0.0 && tmin <= 1.0 { .Some(tmin) } else { .None }
+}
+
+/// 3D DDA voxel traversal finding the first non-air block along `(ox,oy,oz) + t*(dx,dy,dz)`, `t in [0, 1]`.
+priv fn ray_world_block(
+    world: xb_world_core.WorldMap,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> Option<(xb_math.BlockPos, f64)> {
+    let bx = xb_math.floor_f64(ox)
+    let by = xb_math.floor_f64(oy)
+    let bz = xb_math.floor_f64(oz)
+
+    if world.get_block(xb_math.BlockPos.new(bx, by, bz)) != 0u32 {
+        return .Some((xb_math.BlockPos.new(bx, by, bz), 0.0))
+    }
+
+    let step_x = if dx > 0.0 { 1 } else if dx < 0.0 { -1 } else { 0 }
+    let step_y = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else { 0 }
+    let step_z = if dz > 0.0 { 1 } else if dz < 0.0 { -1 } else { 0 }
+
+    let inf = 1.0e30
+    let t_delta_x = if step_x != 0 { (1.0 / dx).abs() } else { inf }
+    let t_delta_y = if step_y != 0 { (1.0 / dy).abs() } else { inf }
+    let t_delta_z = if step_z != 0 { (1.0 / dz).abs() } else { inf }
+
+    let t_max_x = if step_x > 0 {
+        ((bx + 1).to_f64() - ox) / dx
+    } else if step_x < 0 {
+        (bx.to_f64() - ox) / dx
+    } else {
+        inf
+    }
+    let t_max_y = if step_y > 0 {
+        ((by + 1).to_f64() - oy) / dy
+    } else if step_y < 0 {
+        (by.to_f64() - oy) / dy
+    } else {
+        inf
+    }
+    let t_max_z = if step_z > 0 {
+        ((bz + 1).to_f64() - oz) / dz
+    } else if step_z < 0 {
+        (bz.to_f64() - oz) / dz
+    } else {
+        inf
+    }
+
+    // Up to 64 grid crossings per tick (covers velocities up to ~20+ blocks/tick).
+    for _ in 0..64 {
+        let t_next = 0.0
+        if t_max_x <= t_max_y && t_max_x <= t_max_z {
+            t_next = t_max_x
+            if t_next > 1.0 { return .None }
+            bx += step_x
+            t_max_x += t_delta_x
+        } else if t_max_y <= t_max_z {
+            t_next = t_max_y
+            if t_next > 1.0 { return .None }
+            by += step_y
+            t_max_y += t_delta_y
+        } else {
+            t_next = t_max_z
+            if t_next > 1.0 { return .None }
+            bz += step_z
+            t_max_z += t_delta_z
+        }
+
+        let pos = xb_math.BlockPos.new(bx, by, bz)
+        if world.get_block(pos) != 0u32 {
+            return .Some((pos, xb_math.clamp_f64(t_next, 0.0, 1.0)))
+        }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct ProjBlockHit {
+    pub pos: xb_math.BlockPos,
+    pub t: f64,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// `AABB.clipPoints`: per-face parametric entry point with the `1e-7` face tolerance.
+priv fn proj_aabb_clip(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    b: xb_math.Aabb,
+) -> Option<(f64, f64, f64, f64)> {
+    let eps = 1.0e-7
+    let best_s = 1.0
+    let has_face = false
+    if dx > eps {
+        let s = (b.min_x - ox) / dx
+        let py = oy + s * dy
+        let pz = oz + s * dz
+        if s > 0.0 && s < best_s && b.min_y - eps < py && py < b.max_y + eps && b.min_z - eps < pz && pz < b.max_z + eps {
+            best_s = s
+            has_face = true
+        }
+    } else if dx < -eps {
+        let s = (b.max_x - ox) / dx
+        let py = oy + s * dy
+        let pz = oz + s * dz
+        if s > 0.0 && s < best_s && b.min_y - eps < py && py < b.max_y + eps && b.min_z - eps < pz && pz < b.max_z + eps {
+            best_s = s
+            has_face = true
+        }
+    }
+    if dy > eps {
+        let s = (b.min_y - oy) / dy
+        let px = ox + s * dx
+        let pz = oz + s * dz
+        if s > 0.0 && s < best_s && b.min_x - eps < px && px < b.max_x + eps && b.min_z - eps < pz && pz < b.max_z + eps {
+            best_s = s
+            has_face = true
+        }
+    } else if dy < -eps {
+        let s = (b.max_y - oy) / dy
+        let px = ox + s * dx
+        let pz = oz + s * dz
+        if s > 0.0 && s < best_s && b.min_x - eps < px && px < b.max_x + eps && b.min_z - eps < pz && pz < b.max_z + eps {
+            best_s = s
+            has_face = true
+        }
+    }
+    if dz > eps {
+        let s = (b.min_z - oz) / dz
+        let px = ox + s * dx
+        let py = oy + s * dy
+        if s > 0.0 && s < best_s && b.min_x - eps < px && px < b.max_x + eps && b.min_y - eps < py && py < b.max_y + eps {
+            best_s = s
+            has_face = true
+        }
+    } else if dz < -eps {
+        let s = (b.max_z - oz) / dz
+        let px = ox + s * dx
+        let py = oy + s * dy
+        if s > 0.0 && s < best_s && b.min_x - eps < px && px < b.max_x + eps && b.min_y - eps < py && py < b.max_y + eps {
+            best_s = s
+            has_face = true
+        }
+    }
+    if !has_face {
+        return .None
+    }
+    .Some((best_s, ox + best_s * dx, oy + best_s * dy, oz + best_s * dz))
+}
+
+/// `VoxelShape.clip` over a block's collision shape at `pos`.
+priv fn proj_shape_clip(
+    shapes: xb_data.CollisionShapes,
+    state: u32,
+    pos: xb_math.BlockPos,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    tox: f64,
+    toy: f64,
+    toz: f64,
+) -> Option<ProjBlockHit> {
+    let boxes = shapes.boxes(state)
+    if boxes.len() == 0u64 {
+        return .None
+    }
+    let diffx = tox - ox
+    let diffy = toy - oy
+    let diffz = toz - oz
+    if diffx * diffx + diffy * diffy + diffz * diffz < 1.0e-7 {
+        return .None
+    }
+    let probe_x = ox + diffx * 0.001
+    let probe_y = oy + diffy * 0.001
+    let probe_z = oz + diffz * 0.001
+    let bx_f = pos.x.to_f64()
+    let by_f = pos.y.to_f64()
+    let bz_f = pos.z.to_f64()
+    let (odx, odz) = shapes.offset_delta(state, pos.x, pos.z)
+    let lx = probe_x - bx_f
+    let ly = probe_y - by_f
+    let lz = probe_z - bz_f
+    for i in 0..boxes.len() {
+        let p = boxes[i]
+        let min_x = p.min_x + odx
+        let min_z = p.min_z + odz
+        let max_x = p.max_x + odx
+        let max_z = p.max_z + odz
+        if lx >= min_x && lx < max_x && ly >= p.min_y && ly < p.max_y && lz >= min_z && lz < max_z {
+            return .Some(ProjBlockHit { pos, t: 0.001, x: probe_x, y: probe_y, z: probe_z })
+        }
+    }
+    let best_d = std.f64.INFINITY
+    let best_s = 2.0
+    let best_x = 0.0
+    let best_y = 0.0
+    let best_z = 0.0
+    let found = false
+    for i in 0..boxes.len() {
+        let p = boxes[i]
+        let world = xb_math.Aabb.new(
+            bx_f + odx + p.min_x, by_f + p.min_y, bz_f + odz + p.min_z,
+            bx_f + odx + p.max_x, by_f + p.max_y, bz_f + odz + p.max_z,
+        )
+        if proj_aabb_clip(ox, oy, oz, diffx, diffy, diffz, world) is .Some((s, hx, hy, hz)) {
+            let ddx = hx - ox
+            let ddy = hy - oy
+            let ddz = hz - oz
+            let d = ddx * ddx + ddy * ddy + ddz * ddz
+            if d < best_d {
+                best_d = d
+                best_s = s
+                best_x = hx
+                best_y = hy
+                best_z = hz
+                found = true
+            }
+        }
+    }
+    if !found {
+        return .None
+    }
+    .Some(ProjBlockHit { pos, t: best_s, x: best_x, y: best_y, z: best_z })
+}
+
+priv fn prod_frac(n: f64) -> f64 {
+    n - n.floor()
+}
+
+/// Per-voxel block clip against collision shapes (`BlockGetter.clip`, Collider mode).
+priv fn proj_voxel_hit(
+    world: xb_world_core.WorldMap,
+    shapes: xb_data.CollisionShapes,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    tox: f64,
+    toy: f64,
+    toz: f64,
+) -> Option<ProjBlockHit> {
+    let pos = xb_math.BlockPos.new(cx, cy, cz)
+    let state = world.get_block(pos)
+    if state == 0u32 {
+        return .None
+    }
+    proj_shape_clip(shapes, state, pos, ox, oy, oz, tox, toy, toz)
+}
+
+/// Shape-aware 3D DDA block clip over `from -> from + delta`.
+priv fn ray_world_block_shapes(
+    world: xb_world_core.WorldMap,
+    shapes: xb_data.CollisionShapes,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> Option<ProjBlockHit> {
+    if dx == 0.0 && dy == 0.0 && dz == 0.0 {
+        return .None
+    }
+    if !(std.f64.is_finite(ox) && std.f64.is_finite(oy) && std.f64.is_finite(oz)
+        && std.f64.is_finite(dx) && std.f64.is_finite(dy) && std.f64.is_finite(dz))
+    {
+        return .None
+    }
+    let tox = ox + dx
+    let toy = oy + dy
+    let toz = oz + dz
+    let shrink = 1.0e-7
+    let fx = ox + shrink * (tox - ox)
+    let fy = oy + shrink * (toy - oy)
+    let fz = oz + shrink * (toz - oz)
+    let tx = tox + shrink * (ox - tox)
+    let ty = toy + shrink * (oy - toy)
+    let tz = toz + shrink * (oz - toz)
+    let cx = xb_math.floor_f64(fx)
+    let cy = xb_math.floor_f64(fy)
+    let cz = xb_math.floor_f64(fz)
+    if proj_voxel_hit(world, shapes, cx, cy, cz, ox, oy, oz, tox, toy, toz) is .Some(h) {
+        return .Some(h)
+    }
+    let rdx = tx - fx
+    let rdy = ty - fy
+    let rdz = tz - fz
+    let sx = if rdx == 0.0 { 0i32 } else if rdx > 0.0 { 1i32 } else { -1i32 }
+    let sy = if rdy == 0.0 { 0i32 } else if rdy > 0.0 { 1i32 } else { -1i32 }
+    let sz = if rdz == 0.0 { 0i32 } else if rdz > 0.0 { 1i32 } else { -1i32 }
+    let fmax = 1.7976931348623157e308
+    let tdx = if sx == 0i32 { fmax } else { sx.to_f64() / rdx }
+    let tdy = if sy == 0i32 { fmax } else { sy.to_f64() / rdy }
+    let tdz = if sz == 0i32 { fmax } else { sz.to_f64() / rdz }
+    let tmx = tdx * if sx > 0i32 { 1.0 - prod_frac(fx) } else { prod_frac(fx) }
+    let tmy = tdy * if sy > 0i32 { 1.0 - prod_frac(fy) } else { prod_frac(fy) }
+    let tmz = tdz * if sz > 0i32 { 1.0 - prod_frac(fz) } else { prod_frac(fz) }
+    let bx = cx
+    let by = cy
+    let bz = cz
+    let steps = 0u32
+    while (tmx <= 1.0 || tmy <= 1.0 || tmz <= 1.0) && steps < 1024u32 {
+        steps += 1u32
+        if tmx < tmy {
+            if tmx < tmz {
+                bx += sx
+                tmx += tdx
+            } else {
+                bz += sz
+                tmz += tdz
+            }
+        } else if tmy < tmz {
+            by += sy
+            tmy += tdy
+        } else {
+            bz += sz
+            tmz += tdz
+        }
+        if proj_voxel_hit(world, shapes, bx, by, bz, ox, oy, oz, tox, toy, toz) is .Some(h) {
+            return .Some(h)
+        }
+    }
+    .None
+}
+
+priv fn compute_impact_damage(proj: Projectile, hit_entity_id: i32) -> f32 {
+    let speed = (proj.vx * proj.vx + proj.vy * proj.vy + proj.vz * proj.vz).sqrt()
+    match proj.kind {
+        .Arrow | .CrossbowBolt => {
+            let seed = proj.owner_id.to_i64()
+                ^ (proj.age_ticks.to_i64() * 31)
+                ^ (hit_entity_id.to_i64() * 131)
+            let rng = xb_rng.LegacyRandom.new(seed)
+            arrow_damage_with_rng(speed, proj.base_damage, proj.power_level, proj.is_crit, mut rng)
+        }
+        .Trident => proj.base_damage,
+        .EnderPearl | .SplashPotion | .Snowball => 0.0f32,
+    }
+}
+
+/// Steps `proj` by one server tick with swept segment-vs-AABB entity collision,
+/// 3D DDA block collision against `world` (real collision shapes when provided),
+/// air drag (0.99), and gravity (0.05 or 0.03).
+pub fn step_projectile(
+    mut proj: Projectile,
+    world: xb_world_core.WorldMap,
+    candidates: [TargetHitbox],
+    shapes: Option<view xb_data.CollisionShapes>,
+) -> ProjectileHit {
+    if !proj.alive || proj.in_ground {
+        return ProjectileHit {
+            kind: HitKind.None,
+            entity_id: -1,
+            block_pos: xb_math.BlockPos.ZERO,
+            hit_x: proj.x,
+            hit_y: proj.y,
+            hit_z: proj.z,
+            t: 1.0,
+            damage: 0.0f32,
+            knockback_x: 0.0,
+            knockback_z: 0.0,
+            ender_pearl_damage: 0.0f32,
+            splash_scale: 0.0f32,
+        }
+    }
+
+    let ox = proj.x
+    let oy = proj.y
+    let oz = proj.z
+    let dx = proj.vx
+    let dy = proj.vy
+    let dz = proj.vz
+
+    // Nearest candidate entity hit along `[0, 1]` (skip owner during first 5 ticks).
+    let best_entity_t = 2.0
+    let best_entity_id = -1
+    if proj.pierce_skip_ticks > 0u8 {
+        proj.pierce_skip_ticks -= 1u8
+    }
+    for i in 0..candidates.len() {
+        let cand = candidates[i]
+        if cand.entity_id == proj.owner_id && proj.age_ticks < 5u32 {
+            continue
+        }
+        if cand.entity_id == proj.pierce_skip_entity && proj.pierce_skip_ticks > 0u8 {
+            continue
+        }
+        if ray_aabb_t(ox, oy, oz, dx, dy, dz, cand.box) is .Some(t) {
+            if t < best_entity_t {
+                best_entity_t = t
+                best_entity_id = cand.entity_id
+            }
+        }
+    }
+
+    // Nearest block hit along `[0, 1]`: real collision shapes when available.
+    let best_block_t = 2.0
+    let best_block_pos = xb_math.BlockPos.ZERO
+    let best_block_x = 0.0
+    let best_block_y = 0.0
+    let best_block_z = 0.0
+    if shapes is .Some(sh) {
+        if ray_world_block_shapes(world, sh, ox, oy, oz, dx, dy, dz) is .Some(bh) {
+            best_block_t = bh.t
+            best_block_pos = bh.pos
+            best_block_x = bh.x
+            best_block_y = bh.y
+            best_block_z = bh.z
+        }
+    } else if ray_world_block(world, ox, oy, oz, dx, dy, dz) is .Some((bpos, bt)) {
+        best_block_t = bt
+        best_block_pos = bpos
+        best_block_x = ox + dx * bt
+        best_block_y = oy + dy * bt
+        best_block_z = oz + dz * bt
+    }
+
+    proj.age_ticks += 1u32
+
+    if best_entity_id >= 0 && best_entity_t <= best_block_t {
+        let hx = ox + dx * best_entity_t
+        let hy = oy + dy * best_entity_t
+        let hz = oz + dz * best_entity_t
+        let damage = compute_impact_damage(proj, best_entity_id)
+
+        let kb_x = 0.0
+        let kb_z = 0.0
+        if proj.punch_level > 0u8 {
+            let hlen = (dx * dx + dz * dz).sqrt()
+            if hlen > 1.0e-6 {
+                let strength = proj.punch_level.to_f64() * PUNCH_KNOCKBACK_PER_LEVEL
+                kb_x = (dx / hlen) * strength
+                kb_z = (dz / hlen) * strength
+            }
+        }
+
+        let pearl_dmg = if proj.kind == ProjectileKind.EnderPearl {
+            ENDER_PEARL_FALL_DAMAGE
+        } else {
+            0.0f32
+        }
+        let splash = if proj.kind == ProjectileKind.SplashPotion {
+            1.0f32
+        } else {
+            0.0f32
+        }
+
+        proj.x = hx
+        proj.y = hy
+        proj.z = hz
+        if proj.pierce_level > 0u8 {
+            proj.pierce_level -= 1u8
+            proj.pierce_skip_entity = best_entity_id
+            proj.pierce_skip_ticks = 4u8
+            proj.alive = true
+        } else {
+            proj.alive = false
+        }
+
+        return ProjectileHit {
+            kind: HitKind.Entity,
+            entity_id: best_entity_id,
+            block_pos: xb_math.BlockPos.ZERO,
+            hit_x: hx,
+            hit_y: hy,
+            hit_z: hz,
+            t: best_entity_t,
+            damage,
+            knockback_x: kb_x,
+            knockback_z: kb_z,
+            ender_pearl_damage: pearl_dmg,
+            splash_scale: splash,
+        }
+    }
+
+    if best_block_t <= 1.0 {
+        let hx = best_block_x
+        let hy = best_block_y
+        let hz = best_block_z
+
+        let pearl_dmg = if proj.kind == ProjectileKind.EnderPearl {
+            ENDER_PEARL_FALL_DAMAGE
+        } else {
+            0.0f32
+        }
+        let splash = if proj.kind == ProjectileKind.SplashPotion {
+            1.0f32
+        } else {
+            0.0f32
+        }
+
+        proj.x = hx
+        proj.y = hy
+        proj.z = hz
+        proj.vx = 0.0
+        proj.vy = 0.0
+        proj.vz = 0.0
+        proj.alive = false
+        match proj.kind {
+            .Arrow | .CrossbowBolt | .Trident => {
+                proj.in_ground = true
+            }
+            _ => {}
+        }
+
+        return ProjectileHit {
+            kind: HitKind.Block,
+            entity_id: -1,
+            block_pos: best_block_pos,
+            hit_x: hx,
+            hit_y: hy,
+            hit_z: hz,
+            t: best_block_t,
+            damage: 0.0f32,
+            knockback_x: 0.0,
+            knockback_z: 0.0,
+            ender_pearl_damage: pearl_dmg,
+            splash_scale: splash,
+        }
+    }
+
+    // No hit: advance position, then apply air drag and gravity.
+    proj.x = ox + dx
+    proj.y = oy + dy
+    proj.z = oz + dz
+    proj.vx = dx * PROJECTILE_AIR_DRAG
+    proj.vy = dy * PROJECTILE_AIR_DRAG - proj.kind.gravity()
+    proj.vz = dz * PROJECTILE_AIR_DRAG
+
+    ProjectileHit {
+        kind: HitKind.None,
+        entity_id: -1,
+        block_pos: xb_math.BlockPos.ZERO,
+        hit_x: proj.x,
+        hit_y: proj.y,
+        hit_z: proj.z,
+        t: 1.0,
+        damage: 0.0f32,
+        knockback_x: 0.0,
+        knockback_z: 0.0,
+        ender_pearl_damage: 0.0f32,
+        splash_scale: 0.0f32,
+    }
+}

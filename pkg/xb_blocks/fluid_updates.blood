@@ -1,0 +1,917 @@
+/// Vanilla 26.4.1 fluid block-update entrypoints (`block_update` / `fluid`).
+/// Lifted from `apps/xb_probe/oracle_bu_fluid.blood`; shared pure fluid flow,
+/// slope, source, reaction, bubble-column, and wall-occlusion algorithms live in `xb_fluids`.
+namespace xb_blocks
+
+priv fn obu_cell_to_fluid_state(cell: ObuFluidCell) -> xb_fluids.FluidState {
+    if cell.waterlogged {
+        return xb_fluids.FluidState.waterlogged_source()
+    }
+    let kind = xb_fluids.fluid_kind_from_code(cell.kind)
+    xb_fluids.fluid_state_from_logical(kind, cell.amount, cell.falling, cell.source)
+}
+
+priv fn obu_fluid_state_to_cell(fs: xb_fluids.FluidState) -> ObuFluidCell {
+    ObuFluidCell {
+        kind: xb_fluids.fluid_kind_code(fs.kind),
+        amount: fs.amount().to_i32(),
+        falling: fs.falling,
+        source: fs.is_source(),
+        waterlogged: fs.waterlogged,
+    }
+}
+
+priv fn obu_should_spread_liquid(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+) -> bool {
+    let name = obu_state_name(facts, state)
+    if xb_fluids.fluid_kind_from_name(name) != xb_fluids.FluidKind.Lava {
+        return true
+    }
+    let below = l.get_block(x, y - 1i32, z)
+    let over_soul = obu_state_name(facts, below) == "minecraft:soul_soil"
+    let self_is_source = obu_is_source_state(facts, state)
+    for di in 1..6i32 {
+        let (dx, dy, dz) = xb_fluids.fluid_dir_step(di)
+        let nx = x + dx
+        let ny = y + dy
+        let nz = z + dz
+        let nb = l.get_block(nx, ny, nz)
+        let nb_fs = match obu_fluid_cell(facts, nb) {
+            .Some(c) => obu_cell_to_fluid_state(c),
+            .None => xb_fluids.FluidState.EMPTY,
+        }
+        let nb_blue_ice = over_soul && obu_state_name(facts, nb) == "minecraft:blue_ice"
+        let repl = match xb_fluids.lava_neighbor_reaction(self_is_source, over_soul, nb_fs, nb_blue_ice) {
+            .None => continue,
+            .Obsidian => "minecraft:obsidian",
+            .Cobblestone => "minecraft:cobblestone",
+            .Basalt => "minecraft:basalt",
+        }
+        let ns = obu_default_state(facts, repl)
+        let _ = obu_set_block_depth(mut l, facts, x, y, z, ns, 3u32, 1u32)
+        l.level_event(1501, x, y, z, 0i32)
+        return false
+    }
+    true
+}
+
+priv fn obu_liquid_on_place(mut l: ObuLevel, facts: ObuFacts, x: i32, y: i32, z: i32, state: u32) {
+    let name = obu_state_name(facts, state)
+    let kind = xb_fluids.fluid_kind_from_name(name)
+    if kind == xb_fluids.FluidKind.Empty { return }
+    if xb_fluids.liquid_on_place_brittle_ice(kind, obu_has_blue_ice_side(facts, l, x, y, z)) {
+        if obu_bubble_can_occupy_state(facts, state) {
+            obu_try_schedule_bubble(mut l, facts, x, y, z, state)
+        }
+        let ns = obu_default_state(facts, "minecraft:brittle_ice")
+        let _ = obu_set_block_depth(mut l, facts, x, y, z, ns, 3u32, 1u32)
+        return
+    }
+    if obu_should_spread_liquid(mut l, facts, x, y, z, state) {
+        let delay = xb_fluids.fluid_dimension_rules(l.dimension).tick_delay(kind).to_i64()
+        l.schedule_fluid_tick(x, y, z, name.clone(), delay)
+    }
+    if obu_is_source_state(facts, state)
+        && obu_bubble_can_occupy_state(facts, l.get_block(x, y, z)) {
+        obu_try_schedule_bubble(mut l, facts, x, y, z, state)
+    }
+}
+
+priv fn obu_is_source_state(facts: ObuFacts, state: u32) -> bool {
+    xb_fluids.fluid_level_prop_is_source(obu_prop(facts, state, "level"))
+}
+
+priv fn obu_bubble_can_occupy_state(facts: ObuFacts, state: u32) -> bool {
+    let name = obu_state_name(facts, state)
+    let is_source = obu_is_source_state(facts, state)
+    let has_tag = if name == "minecraft:water" && is_source {
+        let fname = obu_fluid_name(facts, state)
+        obu_tag_has(facts.fluid_tags, "minecraft:bubble_column_can_occupy", fname, 0u32)
+    } else {
+        false
+    }
+    xb_fluids.bubble_can_occupy_water(name, is_source, has_tag)
+}
+
+priv fn obu_bubble_can_occupy(facts: ObuFacts, state: u32) -> bool {
+    if obu_state_name(facts, state) == "minecraft:bubble_column" { return true }
+    obu_bubble_can_occupy_state(facts, state)
+}
+
+priv fn obu_water_source_state(facts: ObuFacts) -> u32 {
+    let base = obu_default_state(facts, "minecraft:water")
+    obu_with_prop(facts, base, "level", "0")
+}
+
+priv fn obu_bubble_column_state(facts: ObuFacts, drag_down: bool) -> u32 {
+    let base = obu_default_state(facts, "minecraft:bubble_column")
+    if obu_state_name(facts, base) != "minecraft:bubble_column" {
+        return obu_water_source_state(facts)
+    }
+    let drag = if drag_down { "true" } else { "false" }
+    obu_with_prop(facts, base, "drag", drag)
+}
+
+priv fn obu_bubble_column_state_for(facts: ObuFacts, below_state: u32, occupy_state: u32) -> u32 {
+    let below_name = obu_state_name(facts, below_state)
+    let below_is_bubble = below_name == "minecraft:bubble_column"
+    let pushes_up = if below_is_bubble {
+        false
+    } else {
+        obu_tag_has(facts.block_tags, "minecraft:enables_bubble_column_push_up", below_name, 0u32)
+    }
+    let drags_down = if below_is_bubble || pushes_up {
+        false
+    } else {
+        obu_tag_has(facts.block_tags, "minecraft:enables_bubble_column_drag_down", below_name, 0u32)
+    }
+    let occupy_is_bubble = obu_state_name(facts, occupy_state) == "minecraft:bubble_column"
+    match xb_fluids.bubble_column_decision(below_is_bubble, pushes_up, drags_down, occupy_is_bubble) {
+        .KeepBelow => below_state,
+        .PushUp => obu_bubble_column_state(facts, false),
+        .DragDown => obu_bubble_column_state(facts, true),
+        .RevertToWater => obu_water_source_state(facts),
+        .Unchanged => occupy_state,
+    }
+}
+
+priv fn obu_try_schedule_bubble(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+) {
+    let below = l.get_block(x, y - 1i32, z)
+    let below_name = obu_state_name(facts, below)
+    let drags = obu_tag_has(facts.block_tags, "minecraft:enables_bubble_column_drag_down", below_name, 0u32)
+    let pushes = if drags {
+        false
+    } else {
+        obu_tag_has(facts.block_tags, "minecraft:enables_bubble_column_push_up", below_name, 0u32)
+    }
+    if xb_fluids.should_schedule_bubble_tick(drags, pushes) {
+        let name = obu_state_name(facts, state)
+        l.schedule_block_tick(x, y, z, name.clone(), xb_fluids.FLUID_BUBBLE_TICK_DELAY, 0i32)
+    }
+}
+
+priv fn obu_bubble_update_column(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    x: i32,
+    y: i32,
+    z: i32,
+    below_state: u32,
+) {
+    let occupy_state = l.get_block(x, y, z)
+    if !obu_bubble_can_occupy(facts, occupy_state) { return }
+    let column = obu_bubble_column_state_for(facts, below_state, occupy_state)
+    let _ = obu_set_block(mut l, facts, x, y, z, column, OBU_FLAG_CLIENTS)
+    let yy = y + 1i32
+    loop {
+        if yy < -64i32 || yy >= 320i32 { break }
+        let st = l.get_block(x, yy, z)
+        if !obu_bubble_can_occupy(facts, st) { break }
+        if st == column { break }
+        let _ = obu_set_block(mut l, facts, x, yy, z, column, OBU_FLAG_CLIENTS)
+        yy += 1i32
+    }
+}
+
+priv fn obu_liquid_block_tick(mut l: ObuLevel, facts: ObuFacts, x: i32, y: i32, z: i32) {
+    let state = l.get_block(x, y, z)
+    let name = obu_state_name(facts, state)
+    if xb_fluids.fluid_kind_from_name(name) == xb_fluids.FluidKind.Empty { return }
+    if !obu_bubble_can_occupy(facts, state) { return }
+    let below_state = l.get_block(x, y - 1i32, z)
+    obu_bubble_update_column(mut l, facts, x, y, z, below_state)
+}
+
+priv fn obu_fluid_kind_of_name(name: str) -> i32 {
+    xb_fluids.fluid_kind_code(xb_fluids.fluid_kind_from_name(name))
+}
+
+priv fn obu_fluid_name_of_kind(kind: i32) -> str {
+    xb_fluids.fluid_name_of_code(kind)
+}
+
+priv fn obu_fluid_cell(facts: ObuFacts, state: u32) -> Option<ObuFluidCell> {
+    let idx = state.to_u64()
+    if idx >= facts.rows.len() { return .None }
+    if !facts.rows[idx].has_fluid { return .None }
+    let name = obu_state_name(facts, state)
+    let fk = xb_fluids.fluid_kind_from_name(name)
+    if fk != xb_fluids.FluidKind.Empty {
+        let lvl = obu_prop_int(facts, state, "level", 0i32)
+        if lvl < 0i32 {
+            return .Some(ObuFluidCell {
+                kind: xb_fluids.fluid_kind_code(fk),
+                amount: 8i32 - lvl,
+                falling: false,
+                source: false,
+                waterlogged: false,
+            })
+        }
+        return .Some(obu_fluid_state_to_cell(xb_fluids.fluid_state_from_block_level(fk, lvl)))
+    }
+    .Some(obu_fluid_state_to_cell(xb_fluids.FluidState.waterlogged_source()))
+}
+
+priv fn obu_is_rejecting_container(name: str) -> bool {
+    xb_fluids.is_rejecting_liquid_container(name)
+}
+
+priv fn obu_is_liquid_container(facts: ObuFacts, state: u32) -> bool {
+    xb_fluids.is_liquid_container_state(
+        obu_prop(facts, state, "waterlogged") is .Some(_),
+        obu_state_name(facts, state),
+    )
+}
+
+priv fn obu_can_hold_any_fluid(facts: ObuFacts, state: u32) -> bool {
+    if obu_is_liquid_container(facts, state) {
+        return xb_fluids.can_hold_any_fluid(true, false)
+    }
+    let name = obu_state_name(facts, state)
+    let has_tag = obu_tag_has(facts.block_tags, "minecraft:washed_away_by_fluids", name, 0u32)
+    xb_fluids.can_hold_any_fluid(false, has_tag)
+}
+
+priv fn obu_can_hold_specific_fluid(
+    facts: ObuFacts,
+    state: u32,
+    kind: i32,
+    is_source: bool,
+) -> bool {
+    let is_container = obu_is_liquid_container(facts, state)
+    if !is_container {
+        return xb_fluids.can_hold_specific_fluid(false, "", xb_fluids.fluid_kind_from_code(kind), is_source)
+    }
+    let name = obu_state_name(facts, state)
+    let fk = xb_fluids.fluid_kind_from_code(kind)
+    xb_fluids.can_hold_specific_fluid(true, name, fk, is_source)
+}
+
+priv fn obu_fluid_height(
+    facts: ObuFacts,
+    l: ObuLevel,
+    x: i32,
+    y: i32,
+    z: i32,
+    cell: ObuFluidCell,
+) -> f32 {
+    let above = l.get_block(x, y + 1i32, z)
+    let above_same = match obu_fluid_cell(facts, above) {
+        .Some(ac) => ac.kind == cell.kind,
+        .None => false,
+    }
+    xb_fluids.fluid_height_with_above(obu_cell_to_fluid_state(cell), above_same)
+}
+
+priv fn obu_can_be_replaced_with(
+    facts: ObuFacts,
+    l: ObuLevel,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    cell_opt: Option<ObuFluidCell>,
+    other_kind: i32,
+    dir_idx: i32,
+) -> bool {
+    let cell = match cell_opt {
+        .Some(c) => c,
+        .None => return true,
+    }
+    let existing = obu_cell_to_fluid_state(cell)
+    let name = obu_state_name(facts, state)
+    let is_rejecting = xb_fluids.is_rejecting_liquid_container(name)
+    let height = if !(cell.waterlogged && is_rejecting) && cell.kind != 1i32 {
+        obu_fluid_height(facts, l, x, y, z, cell)
+    } else {
+        0.0f32
+    }
+    xb_fluids.can_fluid_be_replaced_with(
+        .Some(existing),
+        is_rejecting,
+        height,
+        xb_fluids.fluid_kind_from_code(other_kind),
+        dir_idx,
+    )
+}
+
+priv fn obu_shape_boxes(facts: ObuFacts, state: u32) -> Vec<ObuAabb> {
+    let idx = obu_collision_idx(facts, state).to_u64()
+    if idx < facts.shapes.len() {
+        return facts.shapes[idx].clone()
+    }
+    Vec.with_capacity(0u64)
+}
+
+priv fn obu_to_fluid_aabbs(boxes: Vec<ObuAabb>) -> Vec<xb_fluids.FluidAabb> {
+    let out: Vec<xb_fluids.FluidAabb> = Vec.with_capacity(boxes.len())
+    for i in 0..boxes.len() {
+        let a = boxes[i]
+        out.push(xb_fluids.FluidAabb {
+            min_x: a.min_x,
+            min_y: a.min_y,
+            min_z: a.min_z,
+            max_x: a.max_x,
+            max_y: a.max_y,
+            max_z: a.max_z,
+        })
+    }
+    out
+}
+
+priv fn obu_push_face(
+    shape: Vec<ObuAabb>,
+    axis: i32,
+    max_side: bool,
+    mut rects: Vec<(f64, f64, f64, f64)>,
+) {
+    let boxes = obu_to_fluid_aabbs(shape)
+    xb_fluids.push_face_rects(boxes, axis, max_side, mut rects)
+}
+
+priv fn obu_rects_cover(rects: Vec<(f64, f64, f64, f64)>) -> bool {
+    xb_fluids.rects_cover_unit_square(rects)
+}
+
+priv fn obu_merged_face_occludes(
+    source: Vec<ObuAabb>,
+    target: Vec<ObuAabb>,
+    dir_idx: i32,
+) -> bool {
+    xb_fluids.merged_face_occludes(
+        obu_to_fluid_aabbs(source),
+        obu_to_fluid_aabbs(target),
+        dir_idx,
+    )
+}
+
+priv fn obu_can_pass_through_wall(
+    facts: ObuFacts,
+    source_state: u32,
+    target_state: u32,
+    dir_idx: i32,
+) -> bool {
+    let source_full = obu_full_collision(facts, source_state)
+    let target_full = obu_full_collision(facts, target_state)
+    if source_full || target_full {
+        return false
+    }
+    let se = obu_collision_idx(facts, source_state) == 0u16
+    let te = obu_collision_idx(facts, target_state) == 0u16
+    if se && te {
+        return true
+    }
+    xb_fluids.can_pass_through_wall_boxes(
+        source_full,
+        target_full,
+        se,
+        te,
+        obu_to_fluid_aabbs(obu_shape_boxes(facts, source_state)),
+        obu_to_fluid_aabbs(obu_shape_boxes(facts, target_state)),
+        dir_idx,
+    )
+}
+
+priv fn obu_can_maybe_pass_through(
+    facts: ObuFacts,
+    l: ObuLevel,
+    kind: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    source_state: u32,
+    dir_idx: i32,
+    target_state: u32,
+) -> bool {
+    let _ = l
+    let _ = x
+    let _ = y
+    let _ = z
+    let target_fs = match obu_fluid_cell(facts, target_state) {
+        .Some(c) => obu_cell_to_fluid_state(c),
+        .None => xb_fluids.FluidState.EMPTY,
+    }
+    let fk = xb_fluids.fluid_kind_from_code(kind)
+    if target_fs.is_source() && target_fs.kind == fk {
+        return false
+    }
+    let can_hold_any = obu_can_hold_any_fluid(facts, target_state)
+    if !can_hold_any {
+        return false
+    }
+    let pass_wall = obu_can_pass_through_wall(facts, source_state, target_state, dir_idx)
+    xb_fluids.can_maybe_pass_through_decision(fk, target_fs, can_hold_any, pass_wall)
+}
+
+priv fn obu_can_pass_through(
+    facts: ObuFacts,
+    l: ObuLevel,
+    kind: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    source_state: u32,
+    dir_idx: i32,
+    target_state: u32,
+) -> bool {
+    let maybe = obu_can_maybe_pass_through(facts, l, kind, x, y, z, source_state, dir_idx, target_state)
+    if !maybe {
+        return false
+    }
+    xb_fluids.can_pass_through_decision(maybe, obu_is_liquid_container(facts, target_state))
+}
+
+priv fn obu_fluid_drop_off(l: ObuLevel, kind: i32) -> i32 {
+    xb_fluids.fluid_dimension_rules(l.dimension)
+        .drop_off(xb_fluids.fluid_kind_from_code(kind))
+        .to_i32()
+}
+
+priv fn obu_fluid_slope_find(l: ObuLevel, kind: i32) -> i32 {
+    xb_fluids.fluid_dimension_rules(l.dimension)
+        .slope_find_distance(xb_fluids.fluid_kind_from_code(kind))
+}
+
+priv fn obu_fluid_tick_delay(l: ObuLevel, kind: i32) -> i64 {
+    xb_fluids.fluid_dimension_rules(l.dimension)
+        .tick_delay(xb_fluids.fluid_kind_from_code(kind))
+        .to_i64()
+}
+
+priv fn obu_can_convert_to_source(kind: i32) -> bool {
+    // Block_update cases carry no gamerule overrides; vanilla defaults are
+    // water_source_conversion=true, lava_source_conversion=false.
+    xb_fluids.FluidDimensionRules.overworld()
+        .can_convert_to_source(xb_fluids.fluid_kind_from_code(kind))
+}
+
+priv fn obu_fluid_legacy_state(
+    facts: ObuFacts,
+    kind: i32,
+    amount: i32,
+    falling: bool,
+    source: bool,
+) -> u32 {
+    let fs = xb_fluids.fluid_state_from_logical(
+        xb_fluids.fluid_kind_from_code(kind),
+        amount,
+        falling,
+        source,
+    )
+    let lv = xb_fluids.FluidState.to_mc_level(fs)
+    let name = obu_fluid_name_of_kind(kind)
+    let base = obu_default_state(facts, name)
+    obu_with_prop(facts, base, "level", "$lv")
+}
+
+priv fn obu_read_horiz_neighbor(
+    facts: ObuFacts,
+    l: ObuLevel,
+    state: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+    kind: i32,
+    dir_idx: i32,
+) -> (xb_fluids.FluidState, bool) {
+    let (dx, _, dz) = xb_fluids.fluid_dir_step(dir_idx)
+    let nstate = l.get_block(x + dx, y, z + dz)
+    match obu_fluid_cell(facts, nstate) {
+        .Some(c) => {
+            if c.kind == kind && obu_can_pass_through_wall(facts, state, nstate, dir_idx) {
+                (obu_cell_to_fluid_state(c), true)
+            } else {
+                (xb_fluids.FluidState.EMPTY, false)
+            }
+        },
+        .None => (xb_fluids.FluidState.EMPTY, false),
+    }
+}
+
+priv fn obu_fluid_get_new_liquid(
+    facts: ObuFacts,
+    l: ObuLevel,
+    kind: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<(i32, bool, bool)> {
+    let state = l.get_block(x, y, z)
+    let fk = xb_fluids.fluid_kind_from_code(kind)
+    let rules = xb_fluids.fluid_dimension_rules(l.dimension)
+
+    let (h0, p0) = obu_read_horiz_neighbor(facts, l, state, x, y, z, kind, 2i32)
+    let (h1, p1) = obu_read_horiz_neighbor(facts, l, state, x, y, z, kind, 3i32)
+    let (h2, p2) = obu_read_horiz_neighbor(facts, l, state, x, y, z, kind, 4i32)
+    let (h3, p3) = obu_read_horiz_neighbor(facts, l, state, x, y, z, kind, 5i32)
+
+    let sources: i32 = 0i32
+    if p0 && h0.is_source() { sources += 1i32 }
+    if p1 && h1.is_source() { sources += 1i32 }
+    if p2 && h2.is_source() { sources += 1i32 }
+    if p3 && h3.is_source() { sources += 1i32 }
+
+    let below_solid_or_source = if sources >= 2i32 && rules.can_convert_to_source(fk) {
+        let below = l.get_block(x, y - 1i32, z)
+        let below_src = match obu_fluid_cell(facts, below) {
+            .Some(c) => c.source && c.kind == kind,
+            .None => false,
+        }
+        obu_solid(facts, below) || below_src
+    } else {
+        false
+    }
+
+    let above_same_and_passable = if below_solid_or_source {
+        false
+    } else {
+        let above = l.get_block(x, y + 1i32, z)
+        match obu_fluid_cell(facts, above) {
+            .Some(ac) => ac.kind == kind && obu_can_pass_through_wall(facts, state, above, 1i32),
+            .None => false,
+        }
+    }
+
+    match xb_fluids.compute_new_liquid(xb_fluids.NewLiquidInput {
+        kind: fk,
+        rules,
+        h0,
+        p0,
+        h1,
+        p1,
+        h2,
+        p2,
+        h3,
+        p3,
+        below_solid_or_source,
+        above_same_and_passable,
+    }) {
+        .Some(fs) => .Some((fs.amount().to_i32(), fs.falling, fs.is_source())),
+        .None => .None,
+    }
+}
+
+priv fn obu_fluid_is_hole(
+    facts: ObuFacts,
+    l: ObuLevel,
+    kind: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool {
+    let state = l.get_block(x, y, z)
+    let below = l.get_block(x, y - 1i32, z)
+    if !obu_can_pass_through_wall(facts, state, below, 0i32) {
+        return false
+    }
+    let below_fs = match obu_fluid_cell(facts, below) {
+        .Some(c) => obu_cell_to_fluid_state(c),
+        .None => xb_fluids.FluidState.EMPTY,
+    }
+    let fk = xb_fluids.fluid_kind_from_code(kind)
+    if below_fs.kind == fk {
+        return true
+    }
+    let hold_any = obu_can_hold_any_fluid(facts, below)
+    let hold_spec = if hold_any {
+        obu_can_hold_specific_fluid(facts, below, kind, false)
+    } else {
+        false
+    }
+    xb_fluids.is_fluid_hole_below(fk, true, below_fs, hold_any, hold_spec)
+}
+
+priv fn obu_fluid_slope_distance(
+    facts: ObuFacts,
+    l: ObuLevel,
+    kind: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    pass: i32,
+    from_face: i32,
+    state: u32,
+) -> i32 {
+    let lowest = xb_fluids.FLUID_SLOPE_INF
+    let slope_max = obu_fluid_slope_find(l, kind)
+    for i in 2..6i32 {
+        if i == from_face { continue }
+        let (dx, _, dz) = xb_fluids.fluid_dir_step(i)
+        let tx = x + dx
+        let tz = z + dz
+        let tstate = l.get_block(tx, y, tz)
+        if obu_can_pass_through(facts, l, kind, x, y, z, state, i, tstate) {
+            if obu_fluid_is_hole(facts, l, kind, tx, y, tz) {
+                return pass
+            }
+            if pass < slope_max {
+                let v = obu_fluid_slope_distance(
+                    facts, l, kind, tx, y, tz, pass + 1i32, xb_fluids.opposite_dir_idx(i), tstate,
+                )
+                if v < lowest { lowest = v }
+            }
+        }
+    }
+    lowest
+}
+
+priv fn obu_fluid_spread_to(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    kind: i32,
+    fx: i32,
+    fy: i32,
+    fz: i32,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+    dir_idx: i32,
+    amount: i32,
+    falling: bool,
+    source: bool,
+) {
+    let _ = fx
+    let _ = fy
+    let _ = fz
+    let state = l.get_block(tx, ty, tz)
+    if dir_idx == 0i32 && kind == 2i32 {
+        let target_fs = match obu_fluid_cell(facts, state) {
+            .Some(c) => obu_cell_to_fluid_state(c),
+            .None => xb_fluids.FluidState.EMPTY,
+        }
+        match xb_fluids.lava_spread_into_water_reaction(target_fs, dir_idx) {
+            .Stone => {
+                let stone = obu_default_state(facts, "minecraft:stone")
+                let _ = obu_set_block(mut l, facts, tx, ty, tz, stone, 3u32)
+                l.level_event(1501, tx, ty, tz, 0i32)
+                return
+            },
+            .FizzOnly => {
+                l.level_event(1501, tx, ty, tz, 0i32)
+                return
+            },
+            .None | .Obsidian | .Cobblestone => {},
+        }
+    }
+    if obu_is_liquid_container(facts, state) {
+        let has_wl = obu_prop(facts, state, "waterlogged") is .Some(_)
+        let is_wl = if has_wl { obu_prop_bool(facts, state, "waterlogged", false) } else { false }
+        if xb_fluids.should_waterlog_on_spread(has_wl, is_wl, xb_fluids.fluid_kind_from_code(kind), source) {
+            let ns = obu_with_prop(facts, state, "waterlogged", "true")
+            let nm = obu_state_name(facts, state)
+            let ns2 = ns
+            if xb_fluids.should_extinguish_campfire_on_waterlog(nm, obu_prop_bool(facts, state, "lit", false)) {
+                ns2 = obu_with_prop(facts, ns, "lit", "false")
+                l.level_event(1009, tx, ty, tz, 0i32)
+            }
+            let _ = obu_set_block(mut l, facts, tx, ty, tz, ns2, 3u32)
+            l.schedule_fluid_tick(tx, ty, tz, "minecraft:water", obu_fluid_tick_delay(l, kind))
+        }
+        return
+    }
+    if !obu_is_air(facts, state) {
+        if kind == 2i32 {
+            l.level_event(1501, tx, ty, tz, 0i32)
+        }
+        let _ = obu_destroy_block(mut l, facts, tx, ty, tz, true, 0u32)
+    }
+    let legacy = obu_fluid_legacy_state(facts, kind, amount, falling, source)
+    let _ = obu_set_block(mut l, facts, tx, ty, tz, legacy, 3u32)
+}
+
+priv fn obu_fluid_source_neighbor_count(
+    facts: ObuFacts,
+    l: ObuLevel,
+    kind: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> i32 {
+    let count = 0i32
+    for i in 2..6i32 {
+        let (dx, dy, dz) = xb_fluids.fluid_dir_step(i)
+        let nb = l.get_block(x + dx, y + dy, z + dz)
+        match obu_fluid_cell(facts, nb) {
+            .Some(c) => {
+                if c.source && c.kind == kind { count += 1i32 }
+            },
+            .None => {},
+        }
+    }
+    count
+}
+
+priv fn obu_fluid_spread_to_sides(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    kind: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    cell: ObuFluidCell,
+) {
+    let rules = xb_fluids.fluid_dimension_rules(l.dimension)
+    if xb_fluids.spread_sides_level(obu_cell_to_fluid_state(cell), rules) is .None {
+        return
+    }
+    let fk = xb_fluids.fluid_kind_from_code(kind)
+    let plan = xb_fluids.SpreadPlan.new()
+    for d in 0..4 {
+        let i = d.to_i32() + 2i32
+        let (dx, _, dz) = xb_fluids.fluid_dir_step(i)
+        let tx = x + dx
+        let tz = z + dz
+        let tstate = l.get_block(tx, y, tz)
+        if !obu_can_maybe_pass_through(facts, l, kind, x, y, z, state, i, tstate) {
+            continue
+        }
+        let new_liq = match obu_fluid_get_new_liquid(facts, l, kind, tx, y, tz) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let amount = new_liq.0
+        let falling = new_liq.1
+        let source = new_liq.2
+        if !obu_can_hold_specific_fluid(facts, tstate, kind, source) { continue }
+        let distance = if obu_fluid_is_hole(facts, l, kind, tx, y, tz) {
+            0i32
+        } else {
+            obu_fluid_slope_distance(facts, l, kind, tx, y, tz, 1i32, xb_fluids.opposite_dir_idx(i), tstate)
+        }
+        let replaceable = if distance <= plan.lowest {
+            let tcell = obu_fluid_cell(facts, tstate)
+            obu_can_be_replaced_with(facts, l, tx, y, tz, tstate, tcell, kind, i)
+        } else {
+            false
+        }
+        let fs = xb_fluids.fluid_state_from_logical(fk, amount, falling, source)
+        xb_fluids.SpreadPlan.consider(mut plan, d, distance, fs, replaceable)
+    }
+    for d in 0..4 {
+        if xb_fluids.SpreadPlan.has_slot(plan, d) {
+            let i = d.to_i32() + 2i32
+            let sp = xb_fluids.SpreadPlan.state_slot(plan, d)
+            let (dx, dy, dz) = xb_fluids.fluid_dir_step(i)
+            obu_fluid_spread_to(
+                mut l, facts, kind, x, y, z, x + dx, y + dy, z + dz, i,
+                sp.amount().to_i32(), sp.falling, sp.is_source(),
+            )
+        }
+    }
+}
+
+priv fn obu_fluid_spread(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    kind: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state: u32,
+    cell: ObuFluidCell,
+) {
+    let bx = x
+    let by = y - 1i32
+    let bz = z
+    let below_state = l.get_block(bx, by, bz)
+    let below_cell = obu_fluid_cell(facts, below_state)
+    if obu_can_maybe_pass_through(facts, l, kind, x, y, z, state, 0i32, below_state) {
+        match obu_fluid_get_new_liquid(facts, l, kind, bx, by, bz) {
+            .Some(v) => {
+                let amount = v.0
+                let falling = v.1
+                let source = v.2
+                if obu_can_be_replaced_with(facts, l, bx, by, bz, below_state, below_cell, kind, 0i32)
+                    && obu_can_hold_specific_fluid(facts, below_state, kind, source) {
+                    obu_fluid_spread_to(
+                        mut l, facts, kind, x, y, z, bx, by, bz, 0i32, amount, falling, source,
+                    )
+                    if xb_fluids.should_spread_sides_while_falling(obu_fluid_source_neighbor_count(facts, l, kind, x, y, z)) {
+                        obu_fluid_spread_to_sides(mut l, facts, kind, x, y, z, state, cell)
+                    }
+                    return
+                }
+            },
+            .None => {},
+        }
+    }
+    let is_hole = if cell.source { false } else { obu_fluid_is_hole(facts, l, kind, x, y, z) }
+    if xb_fluids.should_spread_to_sides(obu_cell_to_fluid_state(cell), is_hole) {
+        obu_fluid_spread_to_sides(mut l, facts, kind, x, y, z, state, cell)
+    }
+}
+
+priv fn obu_fluid_dry_up(mut l: ObuLevel, facts: ObuFacts, x: i32, y: i32, z: i32, state: u32) {
+    if obu_prop_bool(facts, state, "waterlogged", false) {
+        let ns = obu_with_prop(facts, state, "waterlogged", "false")
+        let _ = obu_set_block(mut l, facts, x, y, z, ns, 3u32)
+        return
+    }
+    let _ = obu_set_block(mut l, facts, x, y, z, 0u32, 3u32)
+}
+
+priv fn obu_fluid_spread_delay(
+    facts: ObuFacts,
+    mut l: ObuLevel,
+    kind: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    old: ObuFluidCell,
+    new_amount: i32,
+    new_falling: bool,
+) -> i64 {
+    let fk = xb_fluids.fluid_kind_from_code(kind)
+    let rules = xb_fluids.fluid_dimension_rules(l.dimension)
+    if fk == xb_fluids.FluidKind.Lava && !old.source {
+        let above = l.get_block(x, y + 1i32, z)
+        let above_same = match obu_fluid_cell(facts, above) {
+            .Some(ac) => ac.kind == kind,
+            .None => false,
+        }
+        let new_height = xb_fluids.fluid_height_with_above(
+            xb_fluids.fluid_state_from_logical(fk, new_amount, new_falling, false),
+            above_same,
+        )
+        let old_height = obu_fluid_height(facts, l, x, y, z, old)
+        let needs_roll = xb_fluids.needs_lava_delay_roll(
+            fk,
+            obu_cell_to_fluid_state(old),
+            new_falling,
+            new_height,
+            old_height,
+        )
+        let roll_opt: Option<i32> = if needs_roll {
+            .Some(l.rng.next_int_bounded(4i32))
+        } else {
+            .None
+        }
+        return xb_fluids.compute_spread_delay(rules, fk, needs_roll, roll_opt)
+    }
+    xb_fluids.compute_spread_delay(rules, fk, false, .None)
+}
+
+priv fn obu_fluid_tick(mut l: ObuLevel, facts: ObuFacts, x: i32, y: i32, z: i32, fluid_name: str) {
+    let kind = obu_fluid_kind_of_name(fluid_name)
+    if kind == 0i32 { return }
+    let state = l.get_block(x, y, z)
+    let cell_opt = obu_fluid_cell(facts, state)
+    let cell = match cell_opt {
+        .Some(c) => c,
+        .None => return,
+    }
+    if cell.kind != kind { return }
+    if !cell.source {
+        let current = l.get_block(x, y, z)
+        let new_liq = match obu_fluid_get_new_liquid(facts, l, kind, x, y, z) {
+            .Some(v) => v,
+            .None => {
+                obu_fluid_dry_up(mut l, facts, x, y, z, current)
+                return
+            },
+        }
+        let w_amount = new_liq.0
+        let w_falling = new_liq.1
+        let w_source = new_liq.2
+        let same = w_amount == cell.amount && w_falling == cell.falling && w_source == cell.source
+        if !same {
+            let delay = obu_fluid_spread_delay(facts, mut l, kind, x, y, z, cell, w_amount, w_falling)
+            let legacy = obu_fluid_legacy_state(facts, kind, w_amount, w_falling, w_source)
+            if cell.waterlogged {
+                obu_fluid_dry_up(mut l, facts, x, y, z, current)
+                return
+            }
+            let _ = obu_set_block(mut l, facts, x, y, z, legacy, 3u32)
+            l.schedule_fluid_tick(x, y, z, obu_fluid_name_of_kind(kind), delay)
+            let next = ObuFluidCell {
+                kind,
+                amount: w_amount,
+                falling: w_falling,
+                source: w_source,
+                waterlogged: false,
+            }
+            // Vanilla `FlowingFluid.tick` spreads with `level.getBlockState(pos)`
+            // read AFTER the legacy write: a synchronous `onPlace` reaction
+            // (lava->cobblestone hardening, water->brittle ice) changes the
+            // block shape used for `canPassThroughWall` this same tick.
+            let spread_state = l.get_block(x, y, z)
+            obu_fluid_spread(mut l, facts, kind, x, y, z, spread_state, next)
+            return
+        }
+    }
+    obu_fluid_spread(mut l, facts, kind, x, y, z, state, cell)
+}

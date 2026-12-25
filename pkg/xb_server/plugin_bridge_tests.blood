@@ -1,0 +1,307 @@
+/// Unit tests split from `plugin_bridge.blood`.
+namespace xb_server
+
+test "plugin_bridge Phase A KV roundtrip, HUD, display, world, menu, and HTTP allowlist" {
+    let m: Map<str, str> = Map.new()
+    m.insert("a=b", "line1\nline2\\end")
+    m.insert("simple", "ok")
+    let enc = serialize_kv_map(m)
+    let dec = parse_kv_map(enc)
+    assert dec.lookup("a=b") is .Some(v) && v == "line1\nline2\\end"
+    assert dec.lookup("simple") is .Some(v) && v == "ok"
+
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    srv.hot_plugins.http_allowlist.push("example.com")
+
+    // Verified MC 26.4.1 entity type IDs
+    assert resolve_display_entity_type_id(srv, "text_display") == 137
+    assert resolve_display_entity_type_id(srv, "minecraft:text_display") == 137
+    assert resolve_display_entity_type_id(srv, "villager") == 145
+    assert resolve_display_entity_type_id(srv, "MINECRAFT:ARMOR_STAND") == 5
+    assert resolve_display_entity_type_id(srv, "player") == srv.player_entity_type_id
+    assert resolve_display_entity_type_id(srv, "unknown_kind") == 137
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let p1 = xb_net.client_connect(hub, "127.0.0.1:40001")
+        let p2 = xb_net.client_connect(hub, "127.0.0.1:40002")
+        let _ = srv.play_conns.insert(p1.raw)
+        let _ = srv.play_conns.insert(p2.raw)
+
+        // SetMenuSlot emits PLAY_CB_CONTAINER_SET_SLOT (21) with custom_name (6) & lore (11)
+        let menu_acts: Vec<xb_api.PluginAction> = [
+            .OpenChestMenu { target: p1.raw, menu_id: "shop", title: "Shop", rows: 3u8 },
+            .SetMenuSlot {
+                target: p1.raw,
+                menu_id: "shop",
+                slot: 13u8,
+                item_name: "minecraft:stone",
+                count: 2u8,
+                display_name: "Magic Rock",
+                lore: "Line 1\nLine 2",
+            },
+        ]
+        apply_plugin_actions(mut srv, menu_acts.view_of())
+        let m1 = test_drain_packets(hub, p1)
+        let m2 = test_drain_packets(hub, p2)
+        assert test_count_pkt(m1.view_of(), xb_proto.PLAY_CB_OPEN_SCREEN) == 1u64
+        assert test_count_pkt(m1.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT) == 1u64
+        assert m2.is_empty()
+        let saw_slot_comp = false
+        for i in 0..m1.len() {
+            let (pid, payload) = m1[i]
+            if pid == xb_proto.PLAY_CB_CONTAINER_SET_SLOT {
+                let decoded: bool = try {
+                    let r = xb_proto.PacketReader.new(payload.view_of())
+                    let _cid = r.read_varint()?
+                    let _sid = r.read_varint()?
+                    let slot_i16 = r.read_i16_be()?
+                    let cnt = r.read_varint()?
+                    let item_id = r.read_varint()?
+                    let added = r.read_varint()?
+                    let removed = r.read_varint()?
+                    let first_comp = r.read_varint()?
+                    slot_i16 == 13i16 && cnt == 2 && item_id > 0 && added == 2 && removed == 0 && first_comp == 6
+                } catch {
+                    xb_proto.ProtoError.UnexpectedEof | xb_proto.ProtoError.VarIntTooLong
+                        | xb_proto.ProtoError.StringTooLong | xb_proto.ProtoError.InvalidUtf8
+                        | xb_proto.ProtoError.InvalidPacketId(_) | xb_proto.ProtoError.PacketTooLarge
+                        | xb_proto.ProtoError.DecompressError | xb_proto.ProtoError.InvalidForwarding
+                        | xb_proto.ProtoError.Nbt(_) | xb_proto.ProtoError.InvalidData(_) => false,
+                }
+                if decoded { saw_slot_comp = true }
+            }
+        }
+        assert saw_slot_comp
+
+        // SpawnDisplayEntity & UpdateDisplayEntity emit AddEntity (1), TeleportEntity (129), SetEntityData (102)
+        let disp_acts: Vec<xb_api.PluginAction> = [
+            .SpawnDisplayEntity {
+                entity_key: "holo1",
+                entity_kind: "text_display",
+                world: "world",
+                x: 1.0,
+                y: 64.0,
+                z: 2.0,
+                yaw: 0.0f32,
+                pitch: 0.0f32,
+                text: "Hello",
+                scale: 1.5f32,
+                billboard: 3u8,
+                glowing: true,
+            },
+            .UpdateDisplayEntity {
+                entity_key: "holo1",
+                x: 3.0,
+                y: 65.0,
+                z: 4.0,
+                yaw: 90.0f32,
+                pitch: 0.0f32,
+                text: "Updated",
+                scale: 2.0f32,
+                billboard: 1u8,
+                glowing: false,
+            },
+        ]
+        apply_plugin_actions(mut srv, disp_acts.view_of())
+        let d1 = test_drain_packets(hub, p1)
+        let d2 = test_drain_packets(hub, p2)
+        assert test_count_pkt(d1.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) == 1u64
+        assert test_count_pkt(d1.view_of(), xb_proto.PLAY_CB_TELEPORT_ENTITY) == 1u64
+        assert test_count_pkt(d1.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA) == 2u64
+        assert test_count_pkt(d2.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) == 1u64
+
+        // SetBossBar & RemoveBossBar are strictly per-target
+        let bb_acts: Vec<xb_api.PluginAction> = [
+            .SetBossBar { target: p1.raw, bar_id: "quest", title: "P1 Bar", progress: 0.5f32, color: 2u8, style: 0u8 },
+            .SetBossBar { target: p1.raw, bar_id: "quest", title: "P1 Bar 2", progress: 0.8f32, color: 3u8, style: 1u8 },
+            .SetBossBar { target: p2.raw, bar_id: "quest", title: "P2 Bar", progress: 0.25f32, color: 1u8, style: 0u8 },
+            .RemoveBossBar { target: p1.raw, bar_id: "quest" },
+        ]
+        apply_plugin_actions(mut srv, bb_acts.view_of())
+        let b1 = test_drain_packets(hub, p1)
+        let b2 = test_drain_packets(hub, p2)
+        assert test_count_pkt(b1.view_of(), PLAY_CB_BOSS_EVENT_ID) == 5u64
+        assert test_count_pkt(b2.view_of(), PLAY_CB_BOSS_EVENT_ID) == 1u64
+        assert !srv.hot_plugins.bossbars.contains("${p1.raw}:quest")
+        assert srv.hot_plugins.bossbars.contains("${p2.raw}:quest")
+
+        // SetSidebarLines is strictly per-player and diffs removed lines
+        let sb_acts: Vec<xb_api.PluginAction> = [
+            .SetSidebarLines { target: p1.raw, title: "Title1", lines: ["a", "b"] },
+            .SetSidebarLines { target: p1.raw, title: "Title1b", lines: ["b", "c"] },
+            .SetSidebarLines { target: p1.raw, title: "Title1b", lines: [] },
+        ]
+        apply_plugin_actions(mut srv, sb_acts.view_of())
+        let s1 = test_drain_packets(hub, p1)
+        let s2 = test_drain_packets(hub, p2)
+        assert test_count_pkt(s1.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 3u64
+        assert test_count_pkt(s1.view_of(), PLAY_CB_SET_DISPLAY_OBJECTIVE_ID) == 2u64
+        assert test_count_pkt(s1.view_of(), PLAY_CB_RESET_SCORE_ID) == 1u64
+        assert test_count_pkt(s1.view_of(), PLAY_CB_SET_SCORE_ID) == 4u64
+        assert s2.is_empty()
+        assert !srv.hot_plugins.sidebar_has_obj.contains(p1.raw)
+
+        // SetTeamMeta sends Add then Remove+Add on update
+        let tm_acts: Vec<xb_api.PluginAction> = [
+            .SetTeamMeta { team_name: "vip", display_name: "VIP", prefix: "[VIP] ", suffix: "", color: 6u8, nametag_vis: 0u8, members: ["Alice"] },
+            .SetTeamMeta { team_name: "vip", display_name: "VIP+", prefix: "[VIP+] ", suffix: "", color: 14u8, nametag_vis: 0u8, members: ["Alice", "Bob"] },
+        ]
+        apply_plugin_actions(mut srv, tm_acts.view_of())
+        let t1 = test_drain_packets(hub, p1)
+        assert test_count_pkt(t1.view_of(), PLAY_CB_SET_PLAYER_TEAM_ID) == 3u64
+        assert srv.hot_plugins.team_sent.contains("vip")
+
+        // Join replay sends existing display entities and team metas only to the joining player
+        let p3 = xb_net.client_connect(hub, "127.0.0.1:40003")
+        let _ = srv.play_conns.insert(p3.raw)
+        let _ = test_drain_packets(hub, p1)
+        dispatch_plugin_player_join(
+            mut srv,
+            xb_api.PlayerSnapshot {
+                id: xb_api.PlayerId { raw: p3.raw },
+                entity_id: 99,
+                name: "Charlie",
+                x: 0.0,
+                y: 64.0,
+                z: 0.0,
+                yaw: 0.0f32,
+                pitch: 0.0f32,
+                on_ground: true,
+            },
+        )
+        let j3 = test_drain_packets(hub, p3)
+        let j1 = test_drain_packets(hub, p1)
+        assert test_count_pkt(j3.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) == 1u64
+        assert test_count_pkt(j3.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA) == 1u64
+        assert test_count_pkt(j3.view_of(), PLAY_CB_SET_PLAYER_TEAM_ID) == 1u64
+        assert j1.is_empty()
+
+        // HttpPostJson keeps raw url + auth_header in queue while redacting audit log
+        let http_acts: Vec<xb_api.PluginAction> = [
+            .HttpPostJson {
+                tag: "hook",
+                url: "https://example.com/hook?token=SECRET123",
+                json_body: "{\"ok\":true}",
+                auth_header: "Bearer TOPSECRET",
+            },
+        ]
+        apply_plugin_actions(mut srv, http_acts.view_of())
+        assert srv.hot_plugins.pending_http_posts.len() == 1u64
+        let req = srv.hot_plugins.pending_http_posts[0]
+        assert req.url == "https://example.com/hook?token=SECRET123"
+        assert req.auth_header == "Bearer TOPSECRET"
+        assert req.has_auth
+        assert !req.redacted_url.contains("SECRET123")
+        assert srv.hot_plugins.http_egress_log.len() == 1u64
+        let aud = srv.hot_plugins.http_egress_log[0]
+        assert aud.allowed
+        assert !aud.redacted_url.contains("SECRET123")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "plugin_bridge live HTTP validation, decoupled FIFO tracking, and safe diagnostics" {
+    assert validate_live_discord_url("https://discord.com/api/webhooks/123456/Tok") is .Ok(h) && h == "discord.com"
+    assert validate_live_discord_url("https://discordapp.com:443/api/webhooks/99/Tok") is .Ok(h) && h == "discordapp.com"
+    assert validate_live_discord_url("https://canary.discord.com/api/webhooks/1/Tok") is .Err(_)
+    assert validate_live_discord_url("https://ptb.discord.com/api/webhooks/1/Tok") is .Err(_)
+    assert validate_live_discord_url("https://example.com/hook") is .Err(_)
+    assert validate_live_discord_url("http://discord.com/api/webhooks/1/Tok") is .Err(_)
+    assert validate_live_discord_url("HTTPS://discord.com/api/webhooks/1/Tok") is .Err(_)
+    assert validate_live_discord_url("https://discord.com:8443/api/webhooks/1/Tok") is .Err(_)
+    assert validate_live_discord_url("https://user:PASS@discord.com/api/webhooks/1/Tok") is .Err(_)
+    assert validate_live_discord_url("https://127.0.0.1/api/webhooks/1/Tok") is .Err(_)
+    assert validate_live_discord_url("https://localhost/api/webhooks/1/Tok") is .Err(_)
+    assert validate_live_discord_url("https://discord.com./api/webhooks/1/Tok") is .Err(_)
+    assert validate_live_discord_url("https://discord.com\\@evil.com/api/webhooks/1/Tok") is .Err(_)
+    assert validate_live_discord_url("https://discord.com/a\r\nX-Inject: 1") is .Err(_)
+
+    assert validate_live_auth_header("") is .Ok(())
+    assert validate_live_auth_header("Bearer ok-token") is .Ok(())
+    assert validate_live_auth_header("Bearer bad\r\nX-Inject: 1") is .Err(_)
+    assert validate_live_auth_header("Bearer bad\0tok") is .Err(_)
+
+    assert is_safe_http_tag("hook")
+    assert is_safe_http_tag("discord:relay")
+    assert !is_safe_http_tag("")
+    assert !is_safe_http_tag("bad\r\nstatus=204")
+    assert !is_safe_http_tag("status=204")
+    assert !is_safe_http_tag("a/b")
+    assert !is_safe_http_tag("this_tag_is_definitely_longer_than_32_bytes")
+
+    let cfg = ServerConfig.default()
+    cfg.http_live = true
+    let srv = ServerState.minimal(move cfg)
+    srv.hot_plugins.http_allowlist.push("example.com")
+
+    // Decoupled FIFO inflight tracking survives >256 rejected audit entries without loss
+    srv.http_egress.inflight.push_back(InflightHttpPost {
+        seq: 1u64,
+        host: xb_api.own_str("discord.com"),
+        body_len: 12u64,
+    })
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let bad_acts: Vec<xb_api.PluginAction> = [
+            .HttpPostJson { tag: "ExTag", url: "https://example.com/api/webhooks/1/ExTok", json_body: "{}", auth_header: "Bearer AuthA" },
+            .HttpPostJson { tag: "SubTag", url: "https://canary.discord.com/api/webhooks/1/SubTok", json_body: "{}", auth_header: "" },
+            .HttpPostJson { tag: "UiTag", url: "https://user:UiPass@discord.com/api/webhooks/1/UiTok?k=QSec12", json_body: "{}", auth_header: "" },
+            .HttpPostJson { tag: "MixTag", url: "HTTPS://Discord.COM/API/WebHooks/1/MixTok", json_body: "{}", auth_header: "" },
+            .HttpPostJson { tag: "ctrl\r\nInject", url: "https://discord.com/api/webhooks/1/CtrlTok\r\nX:1", json_body: "{}", auth_header: "Bearer CtrlAuth" },
+            .HttpPostJson { tag: "HdrTag", url: "https://discord.com/api/webhooks/1/HdrTok", json_body: "{}", auth_header: "Bearer Bad\r\nHdrAuth" },
+        ]
+        apply_plugin_actions(mut srv, bad_acts.view_of())
+        // Burst 260 rejections to completely roll over the 256-entry audit ring
+        for _ in 0..260 {
+            let flood: Vec<xb_api.PluginAction> = [
+                .HttpPostJson { tag: "FloodSec", url: "https://evil.example/api/webhooks/1/FloodTok", json_body: "{}", auth_header: "" },
+            ]
+            apply_plugin_actions(mut srv, flood.view_of())
+        }
+        assert srv.hot_plugins.pending_http_posts.is_empty()
+        assert srv.http_egress.inflight.len() == 1u64
+        record_http_status(mut srv, 204)
+        assert srv.http_egress.inflight.is_empty()
+
+        let out_opt = handle_plugin_rcon_command(mut srv, "xhttp_outbox")
+        assert out_opt is .Some(out)
+            && out.contains("host=discord.com allowed=true status=204")
+            && out.contains("https://discord.com/<redacted>")
+            && out.contains("tag=<redacted> host= allowed=false")
+            && !out.contains("FloodSec")
+            && !out.contains("FloodTok")
+            && !out.contains("evil.example")
+            && !out.contains("ExTok")
+            && !out.contains("SubTok")
+            && !out.contains("UiPass")
+            && !out.contains("UiTok")
+            && !out.contains("QSec12")
+            && !out.contains("MixTok")
+            && !out.contains("CtrlTok")
+            && !out.contains("CtrlAuth")
+            && !out.contains("Inject")
+            && !out.contains("HdrTok")
+            && !out.contains("HdrAuth")
+            && !out.contains("AuthA")
+        // Verify allowed request keeps exact host + <redacted>
+        let ok_act: Vec<xb_api.PluginAction> = [
+            .HttpPostJson { tag: "hook", url: "https://discord.com/api/webhooks/123456/LiveTok?wait=true", json_body: "{}", auth_header: "Bearer LiveAuth" },
+        ]
+        apply_plugin_actions(mut srv, ok_act.view_of())
+        assert srv.hot_plugins.pending_http_posts.len() == 1u64
+        let out_ok = handle_plugin_rcon_command(mut srv, "xhttp_outbox")
+        assert out_ok is .Some(o)
+            && o.contains("host=discord.com allowed=true reason=queued")
+            && o.contains("https://discord.com/<redacted>")
+            && !o.contains("LiveTok")
+            && !o.contains("LiveAuth")
+            && !o.contains("wait=true")
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

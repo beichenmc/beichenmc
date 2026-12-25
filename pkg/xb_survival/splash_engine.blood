@@ -1,0 +1,660 @@
+/// Pure vanilla 26.4.1 splash potion parity engine.
+/// Zero host capabilities (`caps: []`).
+namespace xb_survival
+
+// ---------------------------------------------------------------------------
+// Splash probe
+// ---------------------------------------------------------------------------
+
+priv struct OlpFx {
+    effect: str,
+    duration: i32,
+    amp: i32,
+    ambient: bool,
+    visible: bool,
+    icon: bool,
+    hidden: Vec<OlpFx>,
+}
+
+priv fn olp_fx_new(effect: str, duration: i32, amp: i32, ambient: bool, visible: bool, icon: bool) -> OlpFx {
+    let a = if amp < 0 { 0 } else if amp > 255 { 255 } else { amp }
+    OlpFx { effect: effect.clone(), duration, amp: a, ambient, visible, icon, hidden: [] }
+}
+
+priv fn olp_fx_scaled(inst: OlpFx, scale: f32) -> OlpFx {
+    let d = if inst.duration == -1 || inst.duration == 0 { inst.duration } else {
+        let v = xb_math.floor_f32(inst.duration.to_f32() * scale)
+        if v < 1 { 1 } else { v }
+    }
+    OlpFx { effect: inst.effect.clone(), duration: d, amp: inst.amp, ambient: inst.ambient, visible: inst.visible, icon: inst.icon, hidden: [] }
+}
+
+priv fn olp_fx_ends_within(inst: OlpFx, ticks: i32) -> bool {
+    inst.duration != -1 && inst.duration <= ticks
+}
+
+priv fn olp_fx_update(mut existing: OlpFx, incoming: OlpFx) -> bool {
+    let changed = false
+    let inc_shorter = !(incoming.duration == -1) && (incoming.duration < existing.duration || existing.duration == -1)
+    if incoming.amp > existing.amp {
+        if inc_shorter {
+            let head = OlpFx { effect: existing.effect.clone(), duration: existing.duration, amp: existing.amp, ambient: existing.ambient, visible: existing.visible, icon: existing.icon, hidden: existing.hidden }
+            existing.hidden = []
+            existing.hidden.push(head)
+        }
+        existing.amp = incoming.amp
+        existing.duration = incoming.duration
+        changed = true
+    } else if !(existing.duration == -1) && (existing.duration < incoming.duration || incoming.duration == -1) {
+        if incoming.amp == existing.amp {
+            existing.duration = incoming.duration
+            changed = true
+        } else {
+            existing.hidden.push(OlpFx { effect: incoming.effect.clone(), duration: incoming.duration, amp: incoming.amp, ambient: incoming.ambient, visible: incoming.visible, icon: incoming.icon, hidden: [] })
+        }
+    }
+    if (!incoming.ambient && existing.ambient) || changed { existing.ambient = incoming.ambient; changed = true }
+    if incoming.visible != existing.visible { existing.visible = incoming.visible; changed = true }
+    if incoming.icon != existing.icon { existing.icon = incoming.icon; changed = true }
+    changed
+}
+
+priv struct OlpTarget {
+    kind: str,
+    type_name: str,
+    feet: xb_math.Vec3,
+    fire: i32,
+    health: f32,
+    absorption: f32,
+    effects: Vec<OlpFx>,
+    damage_cooldown: i32,
+    last_hurt: f32,
+}
+
+priv fn olp_target_undead(t: OlpTarget) -> bool {
+    t.kind == "zombie" || t.kind == "skeleton"
+}
+
+priv fn olp_target_max_hp(t: OlpTarget) -> f32 {
+    if t.type_name == "minecraft:enderman" { return 40.0f32 }
+    let sum = 20.0f64
+    for i in 0..t.effects.len() {
+        if t.effects[i].effect == "minecraft:health_boost" {
+            sum += 4.0 * (t.effects[i].amp + 1i32).to_f64()
+        }
+    }
+    sum.to_f32()
+}
+
+priv fn olp_target_max_abs(t: OlpTarget) -> f32 {
+    let sum = 0.0f64
+    for i in 0..t.effects.len() {
+        if t.effects[i].effect == "minecraft:absorption" {
+            sum += 4.0 * (t.effects[i].amp + 1i32).to_f64()
+        }
+    }
+    sum.to_f32()
+}
+
+priv fn olp_target_clamp(mut t: OlpTarget) {
+    let mh = olp_target_max_hp(t)
+    if t.health > mh { t.health = mh }
+    let ma = olp_target_max_abs(t)
+    if t.absorption > ma { t.absorption = ma }
+}
+
+priv fn olp_fx_id(name: str) -> i32 {
+    if name == "minecraft:speed" { 0 }
+    else if name == "minecraft:slowness" { 1 }
+    else if name == "minecraft:haste" { 2 }
+    else if name == "minecraft:mining_fatigue" { 3 }
+    else if name == "minecraft:strength" { 4 }
+    else if name == "minecraft:instant_health" { 5 }
+    else if name == "minecraft:instant_damage" { 6 }
+    else if name == "minecraft:jump_boost" { 7 }
+    else if name == "minecraft:nausea" { 8 }
+    else if name == "minecraft:regeneration" { 9 }
+    else if name == "minecraft:resistance" { 10 }
+    else if name == "minecraft:fire_resistance" { 11 }
+    else if name == "minecraft:water_breathing" { 12 }
+    else if name == "minecraft:invisibility" { 13 }
+    else if name == "minecraft:blindness" { 14 }
+    else if name == "minecraft:night_vision" { 15 }
+    else if name == "minecraft:hunger" { 16 }
+    else if name == "minecraft:weakness" { 17 }
+    else if name == "minecraft:poison" { 18 }
+    else if name == "minecraft:wither" { 19 }
+    else if name == "minecraft:health_boost" { 20 }
+    else if name == "minecraft:absorption" { 21 }
+    else if name == "minecraft:saturation" { 22 }
+    else if name == "minecraft:glowing" { 23 }
+    else if name == "minecraft:levitation" { 24 }
+    else if name == "minecraft:luck" { 25 }
+    else if name == "minecraft:unluck" { 26 }
+    else if name == "minecraft:slow_falling" { 27 }
+    else if name == "minecraft:conduit_power" { 28 }
+    else if name == "minecraft:dolphins_grace" { 29 }
+    else if name == "minecraft:bad_omen" { 30 }
+    else if name == "minecraft:hero_of_the_village" { 31 }
+    else if name == "minecraft:darkness" { 32 }
+    else if name == "minecraft:trial_omen" { 33 }
+    else if name == "minecraft:raid_omen" { 34 }
+    else if name == "minecraft:wind_charged" { 35 }
+    else if name == "minecraft:weaving" { 36 }
+    else if name == "minecraft:oozing" { 37 }
+    else if name == "minecraft:infested" { 38 }
+    else if name == "minecraft:breath_of_the_nautilus" { 39 }
+    else { 100 }
+}
+
+priv fn olp_target_find_fx(t: OlpTarget, name: str) -> i64 {
+    for i in 0..t.effects.len() {
+        if t.effects[i].effect == name { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn olp_target_add(mut t: OlpTarget, inst: OlpFx) -> bool {
+    let undead = olp_target_undead(t)
+    if (inst.effect == "minecraft:poison" || inst.effect == "minecraft:regeneration") && undead {
+        olp_target_clamp(mut t)
+        return false
+    }
+    let idx = olp_target_find_fx(t, inst.effect)
+    let started_amp = inst.amp
+    if idx < 0i64 {
+        let pos = 0u64
+        let iid = olp_fx_id(inst.effect)
+        while pos < t.effects.len() && olp_fx_id(t.effects[pos].effect) < iid { pos += 1u64 }
+        let carry = inst.clone()
+        let j = pos
+        while j < t.effects.len() {
+            let next = std.mem.replace(mut t.effects[j], move carry)
+            carry = move next
+            j += 1u64
+        }
+        t.effects.push(move carry)
+        if started_amp >= 0 && t.effects.len() > 0u64 {
+            if t.effects[pos].effect == "minecraft:absorption" {
+                let grant = 4.0f32 * (started_amp + 1i32).to_f32()
+                if grant > t.absorption { t.absorption = grant }
+            }
+        }
+        olp_target_clamp(mut t)
+        return true
+    }
+    let old = std.mem.replace(mut t.effects[idx.to_u64()], OlpFx { effect: "", duration: 0, amp: 0, ambient: false, visible: false, icon: false, hidden: [] })
+    let changed = olp_fx_update(mut old, inst)
+    t.effects[idx.to_u64()] = move old
+    if started_amp >= 0 {
+        let id2 = t.effects[idx.to_u64()].effect.clone()
+        if id2 == "minecraft:absorption" {
+            let grant = 4.0f32 * (started_amp + 1i32).to_f32()
+            if grant > t.absorption { t.absorption = grant }
+        }
+    }
+    olp_target_clamp(mut t)
+    changed
+}
+
+priv fn olp_target_heal(mut t: OlpTarget, amount: f32) {
+    if t.health > 0.0f32 {
+        let mh = olp_target_max_hp(t)
+        t.health = xb_math.clamp_finite_f32(t.health + amount, 0.0f32, mh)
+    }
+}
+
+priv fn olp_target_hurt(mut t: OlpTarget, amount: f32, indirect: bool) {
+    if t.health <= 0.0f32 { return }
+    if amount <= 0.0f32 {
+        if t.damage_cooldown > 10 { return }
+        t.last_hurt = 0.0f32
+        t.damage_cooldown = 20
+        return
+    }
+    let res_lvl = 0u8
+    let ri = olp_target_find_fx(t, "minecraft:resistance")
+    if ri >= 0i64 {
+        let a = t.effects[ri.to_u64()].amp + 1i32
+        res_lvl = if a < 0 { 0u8 } else if a > 255 { 255u8 } else { a.to_u8() }
+    }
+    let inv = if t.damage_cooldown < 0 { 0u8 } else if t.damage_cooldown > 255 { 255u8 } else { t.damage_cooldown.to_u8() }
+    let state = xb_combat.HurtState {
+        health: t.health,
+        max_health: olp_target_max_hp(t),
+        absorption: t.absorption,
+        invuln_ticks: inv,
+        last_hurt_raw: t.last_hurt,
+        has_totem: false,
+        shield_blocking: false,
+        shield_cooldown_ticks: 0u16,
+        is_creative_or_spectator: false,
+    }
+    let armor = xb_combat.ArmorProfile.new(0.0f32, 0.0f32, 0.0f32, res_lvl, 0u8)
+    let res = xb_combat.apply_hurt_with_iframes(state, amount, xb_combat.DamageKind.Magic, armor, xb_combat.ShieldContext.None)
+    t.absorption = res.new_absorption
+    t.damage_cooldown = res.new_invuln_ticks.to_i32()
+    t.last_hurt = res.new_last_hurt_raw
+    let mh = olp_target_max_hp(t)
+    t.health = xb_math.clamp_finite_f32(res.new_health, 0.0f32, mh)
+    olp_target_clamp(mut t)
+}
+
+priv fn olp_target_instant(mut t: OlpTarget, code: i32, amount: i32, indirect: bool) {
+    if code == 1i32 {
+        olp_target_heal(mut t, amount.to_f32())
+    } else if code == 2i32 || code == 3i32 {
+        olp_target_hurt(mut t, amount.to_f32(), indirect)
+    }
+}
+
+priv fn olp_potion_effects(name: Option<str>, custom: Vec<OlpFx>) -> Vec<OlpFx> {
+    let out: Vec<OlpFx> = []
+    if name is .Some(pn) {
+        let n = xb_loot.olp_bare(pn)
+        if n == "night_vision" { out.push(olp_fx_new("minecraft:night_vision", 3600, 0, false, true, true)) }
+        else if n == "long_night_vision" { out.push(olp_fx_new("minecraft:night_vision", 9600, 0, false, true, true)) }
+        else if n == "invisibility" { out.push(olp_fx_new("minecraft:invisibility", 3600, 0, false, true, true)) }
+        else if n == "long_invisibility" { out.push(olp_fx_new("minecraft:invisibility", 9600, 0, false, true, true)) }
+        else if n == "leaping" { out.push(olp_fx_new("minecraft:jump_boost", 3600, 0, false, true, true)) }
+        else if n == "long_leaping" { out.push(olp_fx_new("minecraft:jump_boost", 9600, 0, false, true, true)) }
+        else if n == "strong_leaping" { out.push(olp_fx_new("minecraft:jump_boost", 1800, 1, false, true, true)) }
+        else if n == "fire_resistance" { out.push(olp_fx_new("minecraft:fire_resistance", 3600, 0, false, true, true)) }
+        else if n == "long_fire_resistance" { out.push(olp_fx_new("minecraft:fire_resistance", 9600, 0, false, true, true)) }
+        else if n == "swiftness" { out.push(olp_fx_new("minecraft:speed", 3600, 0, false, true, true)) }
+        else if n == "long_swiftness" { out.push(olp_fx_new("minecraft:speed", 9600, 0, false, true, true)) }
+        else if n == "strong_swiftness" { out.push(olp_fx_new("minecraft:speed", 1800, 1, false, true, true)) }
+        else if n == "slowness" { out.push(olp_fx_new("minecraft:slowness", 1800, 0, false, true, true)) }
+        else if n == "long_slowness" { out.push(olp_fx_new("minecraft:slowness", 4800, 0, false, true, true)) }
+        else if n == "strong_slowness" { out.push(olp_fx_new("minecraft:slowness", 400, 3, false, true, true)) }
+        else if n == "healing" { out.push(olp_fx_new("minecraft:instant_health", 1, 0, false, true, true)) }
+        else if n == "strong_healing" { out.push(olp_fx_new("minecraft:instant_health", 1, 1, false, true, true)) }
+        else if n == "harming" { out.push(olp_fx_new("minecraft:instant_damage", 1, 0, false, true, true)) }
+        else if n == "strong_harming" { out.push(olp_fx_new("minecraft:instant_damage", 1, 1, false, true, true)) }
+        else if n == "poison" { out.push(olp_fx_new("minecraft:poison", 900, 0, false, true, true)) }
+        else if n == "long_poison" { out.push(olp_fx_new("minecraft:poison", 1800, 0, false, true, true)) }
+        else if n == "regeneration" { out.push(olp_fx_new("minecraft:regeneration", 900, 0, false, true, true)) }
+        else if n == "long_regeneration" { out.push(olp_fx_new("minecraft:regeneration", 1800, 0, false, true, true)) }
+        else if n == "weakness" { out.push(olp_fx_new("minecraft:weakness", 1800, 0, false, true, true)) }
+        else if n == "long_weakness" { out.push(olp_fx_new("minecraft:weakness", 4800, 0, false, true, true)) }
+        else if n == "slow_falling" { out.push(olp_fx_new("minecraft:slow_falling", 1800, 0, false, true, true)) }
+        else if n == "slow_falling" { out.push(olp_fx_new("minecraft:slow_falling", 1800, 0, false, true, true)) }
+    }
+    for i in 0..custom.len() { out.push(custom[i].clone()) }
+    out
+}
+
+priv fn olp_box_text(b: xb_math.Aabb) -> str {
+    "${xb_loot.olp_hex64(b.min_x)} ${xb_loot.olp_hex64(b.min_y)} ${xb_loot.olp_hex64(b.min_z)} ${xb_loot.olp_hex64(b.max_x)} ${xb_loot.olp_hex64(b.max_y)} ${xb_loot.olp_hex64(b.max_z)}"
+}
+
+priv fn olp_inflate(b: xb_math.Aabb, dx: f64, dy: f64, dz: f64) -> xb_math.Aabb {
+    xb_math.Aabb.new(b.min_x - dx, b.min_y - dy, b.min_z - dz, b.max_x + dx, b.max_y + dy, b.max_z + dz)
+}
+
+priv fn olp_distance_to_sqr(a: xb_math.Aabb, b: xb_math.Aabb) -> f64 {
+    let dx = (a.min_x - b.max_x).max(0.0) + (b.min_x - a.max_x).max(0.0)
+    let dy = (a.min_y - b.max_y).max(0.0) + (b.min_y - a.max_y).max(0.0)
+    let dz = (a.min_z - b.max_z).max(0.0) + (b.min_z - a.max_z).max(0.0)
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn olp_projectile_margin(age: i32) -> f32 {
+    let v = (age - 2i32).to_f32() / 20.0f32
+    if v < 0.0f32 { 0.0f32 } else if v > 0.3f32 { 0.3f32 } else { v }
+}
+
+priv fn olp_target_bounds(data: xb_loot.OlpData, t: OlpTarget) -> xb_math.Aabb {
+    let (w, h, _) = xb_loot.olp_entity_dims(data, t.type_name)
+    let half = (w / 2.0f32).to_f64()
+    xb_math.Aabb.new(t.feet.x - half, t.feet.y, t.feet.z - half, t.feet.x + half, t.feet.y + h.to_f64(), t.feet.z + half)
+}
+
+priv fn olp_potion_in_tag(tags: xb_data.TagRegistry, potion: Option<str>, custom: Vec<OlpFx>, tag: str) -> bool {
+    if custom.len() > 0u64 { return false }
+    match potion {
+        .Some(p) => {
+            let n = xb_loot.olp_bare(p)
+            if n == "water" || n == "awkward" || n == "mundane" || n == "thick" {
+                // protocol id lookup by name in tags: approximate via known ids
+                let pid = if n == "water" { 0u32 } else { 0u32 }
+                tags.tag_contains("minecraft:potion", tag, pid)
+            } else { false }
+        },
+        .None => false,
+    }
+}
+
+priv fn olp_splash_state_lines(mut out: std.bytes.Bytes, targets: Vec<OlpTarget>) {
+    for i in 0..targets.len() {
+        let t = targets[i]
+        out.push_str("st ${i} h=${xb_loot.olp_hex32(t.health)} abs=${xb_loot.olp_hex32(t.absorption)} fire=${t.fire} fx=[")
+        for k in 0..t.effects.len() {
+            let f = t.effects[k]
+            let nm = xb_loot.olp_bare(f.effect)
+            out.push_str("${nm}:${f.amp}:${f.duration}:${xb_loot.olp_b01(f.ambient)}:${xb_loot.olp_b01(f.visible)}:${xb_loot.olp_b01(f.icon)}")
+            let h = f.hidden.len()
+            let hi = h
+            while hi > 0u64 {
+                hi -= 1u64
+                let hd = f.hidden[hi]
+                out.push_str("^${hd.amp}:${hd.duration}:${xb_loot.olp_b01(hd.ambient)}:${xb_loot.olp_b01(hd.visible)}:${xb_loot.olp_b01(hd.icon)}")
+            }
+            out.push_byte(59u8)
+        }
+        out.push_byte(93u8)
+        out.push_byte(10u8)
+    }
+}
+
+priv fn olp_splash_apply_instant(mut t: OlpTarget, code: i32, amount: i32, indirect: bool, from_thrown: bool, has_source: bool) {
+    if t.kind == "enderman" { return }
+    if t.kind == "enderman" && indirect && !from_thrown && has_source {
+        // Enderman suppression when thrown potion does not hurt water-sensitive entities
+        return
+    }
+    olp_target_instant(mut t, code, amount, indirect)
+}
+
+priv fn olp_splash_case(case: std.json.Cursor, data: xb_loot.OlpData, tags: xb_data.TagRegistry) -> Result<str, str> {
+    let lingering = (xb_loot.olp_opt_str(case, "potion") ?? "") == "lingering"
+    let potion = xb_loot.olp_opt_str(case, "potion_name")
+    let .Some(effarr) = xb_loot.olp_field(case, "effects") else { return .Err("no effects") }
+    let custom: Vec<OlpFx> = []
+    let ecur = effarr
+    loop {
+        let .Some(e) = xb_loot.olp_next_elem(mut ecur) else { break }
+        let .Some(ec) = xb_loot.olp_field(e, "effect") else { return .Err("no effect") }
+        let .Some(ename) = xb_loot.olp_str(ec) else { return .Err("no effect") }
+        let .Some(dc) = xb_loot.olp_field(e, "duration") else { return .Err("no duration") }
+        let .Some(dur) = xb_loot.olp_i64(dc) else { return .Err("no duration") }
+        let .Some(ac) = xb_loot.olp_field(e, "amp") else { return .Err("no amp") }
+        let .Some(amp) = xb_loot.olp_i64(ac) else { return .Err("no amp") }
+        let .Some(bc) = xb_loot.olp_field(e, "ambient") else { return .Err("no ambient") }
+        let .Some(amb) = xb_loot.olp_bool_val(bc) else { return .Err("no ambient") }
+        let .Some(vc) = xb_loot.olp_field(e, "visible") else { return .Err("no visible") }
+        let .Some(vis) = xb_loot.olp_bool_val(vc) else { return .Err("no visible") }
+        let .Some(ic) = xb_loot.olp_field(e, "icon") else { return .Err("no icon") }
+        let .Some(ico) = xb_loot.olp_bool_val(ic) else { return .Err("no icon") }
+        custom.push(olp_fx_new(ename, dur.to_i32(), amp.to_i32(), amb, vis, ico))
+    }
+    let scale = match xb_loot.olp_field(case, "scale") { .Some(c) => (xb_loot.olp_f64(c) ?? 0.0).to_f32(), .None => return .Err("no scale") }
+    let age = match xb_loot.olp_field(case, "age") { .Some(c) => (xb_loot.olp_i64(c) ?? 0i64).to_i32(), .None => return .Err("no age") }
+    let impact = match xb_loot.olp_field(case, "impact") {
+        .Some(c) => xb_math.Vec3.new(
+            match xb_loot.olp_idx(c, 0u64) { .Some(v) => xb_loot.olp_f64(v) ?? 0.0, .None => 0.0 },
+            match xb_loot.olp_idx(c, 1u64) { .Some(v) => xb_loot.olp_f64(v) ?? 0.0, .None => 0.0 },
+            match xb_loot.olp_idx(c, 2u64) { .Some(v) => xb_loot.olp_f64(v) ?? 0.0, .None => 0.0 },
+        ),
+        .None => return .Err("no impact"),
+    }
+    let hit = match xb_loot.olp_field(case, "hit") { .Some(c) => xb_loot.olp_i64(c) ?? -1i64, .None => return .Err("no hit") }
+    let .Some(ents) = xb_loot.olp_field(case, "entities") else { return .Err("no entities") }
+    let targets: Vec<OlpTarget> = []
+    let ecur2 = ents
+    loop {
+        let .Some(e) = xb_loot.olp_next_elem(mut ecur2) else { break }
+        let .Some(kc) = xb_loot.olp_field(e, "kind") else { return .Err("no kind") }
+        let .Some(kind) = xb_loot.olp_str(kc) else { return .Err("no kind") }
+        let tname = match kind {
+            "player" => "minecraft:player", "zombie" => "minecraft:zombie", "skeleton" => "minecraft:skeleton",
+            "blaze" => "minecraft:blaze", "enderman" => "minecraft:enderman", "strider" => "minecraft:strider",
+            "armor_stand" => "minecraft:armor_stand", other => return .Err("kind ${other}"),
+        }
+        let feet = match xb_loot.olp_field(e, "feet") {
+            .Some(fc) => xb_math.Vec3.new(
+                match xb_loot.olp_idx(fc, 0u64) { .Some(v) => xb_loot.olp_f64(v) ?? 0.0, .None => 0.0 },
+                match xb_loot.olp_idx(fc, 1u64) { .Some(v) => xb_loot.olp_f64(v) ?? 0.0, .None => 0.0 },
+                match xb_loot.olp_idx(fc, 2u64) { .Some(v) => xb_loot.olp_f64(v) ?? 0.0, .None => 0.0 },
+            ),
+            .None => return .Err("no feet"),
+        }
+        let hp = match xb_loot.olp_field(e, "hp") { .Some(c) => (xb_loot.olp_f64(c) ?? 0.0).to_f32(), .None => return .Err("no hp") }
+        let fire = match xb_loot.olp_field(e, "fire") { .Some(c) => (xb_loot.olp_i64(c) ?? 0i64).to_i32(), .None => return .Err("no fire") }
+        let t = OlpTarget { kind, type_name: tname, feet, fire, health: 0.0f32, absorption: 0.0f32, effects: [], damage_cooldown: 0i32, last_hurt: 0.0f32 }
+        let mh = olp_target_max_hp(t)
+        t.health = xb_math.clamp_finite_f32(hp, 0.0f32, mh)
+        targets.push(t)
+    }
+    let effects = olp_potion_effects(potion, custom)
+    let potion_box = xb_math.Aabb.new(impact.x - 0.125, impact.y, impact.z - 0.125, impact.x + 0.125, impact.y + 0.25, impact.z + 0.125)
+    let effect_box = olp_inflate(potion_box, 4.0, 2.0, 4.0)
+    let margin = olp_projectile_margin(age).to_f64()
+    let out = std.bytes.Bytes.new()
+    out.push_str("potion ${olp_box_text(potion_box)}")
+    out.push_byte(10u8)
+    out.push_str("effect ${olp_box_text(effect_box)}")
+    out.push_byte(10u8)
+    for i in 0..targets.len() {
+        let t = targets[i]
+        let bb = olp_target_bounds(data, t)
+        let in_box = effect_box.intersects(bb)
+        let aff = t.kind != "armor_stand" && t.health > 0.0f32
+        let inv = t.kind == "zombie" || t.kind == "skeleton"
+        let sens = t.kind == "blaze" || t.kind == "strider" || t.kind == "enderman"
+        let dist_text = if in_box && aff { xb_loot.olp_hex64(olp_distance_to_sqr(potion_box, olp_inflate(bb, margin, margin, margin))) } else { "-" }
+        out.push_str("ent ${i} list=${xb_loot.olp_b01(in_box)} aff=${xb_loot.olp_b01(aff)} inv=${xb_loot.olp_b01(inv)} sens=${xb_loot.olp_b01(sens)} dist=${dist_text} bb=${olp_box_text(bb)}")
+        out.push_byte(10u8)
+    }
+    let hurts = olp_potion_in_tag(tags, potion, custom, "hurts_water_sensitive_entities")
+    let ext = olp_potion_in_tag(tags, potion, custom, "extinguishes_entities")
+    if hurts || ext {
+        for i in 0..targets.len() {
+            let t = targets[i]
+            let bb = olp_target_bounds(data, t)
+            if !effect_box.intersects(bb) { continue }
+            let dx = t.feet.x - impact.x
+            let dy = t.feet.y - impact.y
+            let dz = t.feet.z - impact.z
+            let d2 = dx * dx + dy * dy + dz * dz
+            let sens = t.kind == "blaze" || t.kind == "strider" || t.kind == "enderman"
+            let on_fire = t.fire > 0i32 && t.kind != "blaze" && t.kind != "strider"
+            if (hurts || ext) && (sens || on_fire) && d2 < 16.0 {
+                if hurts && sens {
+                    olp_target_hurt(mut targets[i], 1.0f32, false)
+                }
+                if ext && on_fire && targets[i].health > 0.0f32 {
+                    targets[i].fire = 0i32
+                }
+            }
+        }
+    }
+    // cloud / splash application
+    let has_cloud = false
+    let cloud_feet = impact
+    if effects.len() > 0u64 {
+        if lingering {
+            has_cloud = true
+            let hi = hit.to_i32()
+            if hi >= 0 && hi.to_u64() < targets.len() { cloud_feet = targets[hi.to_u64()].feet }
+        } else {
+            for i in 0..targets.len() {
+                let t = targets[i]
+                if t.kind == "armor_stand" || t.health <= 0.0f32 { continue }
+                let bb = olp_target_bounds(data, t)
+                if !effect_box.intersects(bb) { continue }
+                let expanded = olp_inflate(bb, margin, margin, margin)
+                let dist = olp_distance_to_sqr(potion_box, expanded)
+                if dist >= 16.0 { continue }
+                let scale2 = 1.0 - dist.sqrt() / 4.0
+                let undead = t.kind == "zombie" || t.kind == "skeleton"
+                for k in 0..effects.len() {
+                    let inst = effects[k]
+                    if inst.effect == "minecraft:saturation" {
+                        // instantaneous (SaturationMobEffect): Eat only on players; not stored
+                    } else if inst.effect == "minecraft:instant_health" || inst.effect == "minecraft:instant_damage" {
+                        let harm = inst.effect == "minecraft:instant_damage"
+                        if harm == undead {
+                            let base = 4i32 << (inst.amp & 31)
+                            let amt = (scale2 * base.to_f64() + 0.5).to_i32()
+                            olp_splash_apply_instant(mut targets[i], 1i32, amt, false, true, hurts)
+                        } else {
+                            let base = 6i32 << (inst.amp & 31)
+                            let amt = (scale2 * base.to_f64() + 0.5).to_i32()
+                            olp_splash_apply_instant(mut targets[i], 3i32, amt, true, true, hurts)
+                        }
+                    } else {
+                        let dur = if inst.duration == -1 || inst.duration == 0 { inst.duration } else {
+                            (scale2 * inst.duration.to_f64() * scale.to_f64() + 0.5).to_i32()
+                        }
+                        let ni = olp_fx_new(inst.effect, dur, inst.amp, inst.ambient, inst.visible, inst.visible)
+                        if !olp_fx_ends_within(ni, 20) {
+                            let _ = olp_target_add(mut targets[i], ni)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    olp_splash_state_lines(mut out, targets)
+    if has_cloud {
+        let store = xb_math.Vec3.new(cloud_feet.x, cloud_feet.y + 0.25, cloud_feet.z)
+        let radius = 3.0f32
+        let duration = 600i32
+        let wait_time = 10i32
+        let radius_per_tick = -3.0f32 / 600.0f32
+        let radius_on_use = -0.5f32
+        let scaled_effects: Vec<OlpFx> = []
+        for k in 0..effects.len() { scaled_effects.push(olp_fx_scaled(effects[k], scale)) }
+        out.push_str("cloud pos=${xb_loot.olp_hex64(cloud_feet.x)} ${xb_loot.olp_hex64(cloud_feet.y)} ${xb_loot.olp_hex64(cloud_feet.z)} r=${xb_loot.olp_hex32(radius)} dur=${duration} wait=${wait_time} rpt=${xb_loot.olp_hex32(radius_per_tick)} ruse=${xb_loot.olp_hex32(radius_on_use)}")
+        out.push_byte(10u8)
+        let ticks = match xb_loot.olp_field(case, "ticks") { .Some(c) => (xb_loot.olp_i64(c) ?? 0i64).to_i32(), .None => return .Err("no ticks") }
+        let victims: Vec<(u64, i32)> = []
+        let gone = false
+        let waiting = false
+        let t = 1i32
+        while t <= ticks {
+            if !gone {
+                if duration != -1i32 && t - wait_time >= duration { gone = true }
+                else {
+                    waiting = t < wait_time
+                    let r = radius
+                    let dead = false
+                    if t >= wait_time {
+                        if radius_per_tick != 0.0f32 {
+                            r += radius_per_tick
+                            if r < 0.5f32 { dead = true }
+                        }
+                        if dead { gone = true }
+                        else {
+                            radius = r
+                        }
+                        if !dead && t % 5i32 == 0i32 {
+                            let rr = r.to_f64()
+                            let radius_now = r
+                            let ended = false
+                            let hits: Vec<(u64, bool)> = []
+                            for i in 0..targets.len() {
+                                let tg = targets[i]
+                                if tg.kind == "armor_stand" || tg.health <= 0.0f32 { continue }
+                                let immune = false
+                                for v in 0..victims.len() {
+                                    if victims[v].0 == i && t < victims[v].1 { immune = true; break }
+                                }
+                                if immune { continue }
+                                let bb = olp_target_bounds(data, tg)
+                                let cbox = xb_math.Aabb.new(store.x - rr, cloud_feet.y, store.z - rr, store.x + rr, cloud_feet.y + 0.5, store.z + rr)
+                                if !cbox.intersects(bb) { continue }
+                                let can = false
+                                for k in 0..scaled_effects.len() {
+                                    let ef = scaled_effects[k].effect
+                                    if (ef == "minecraft:poison" || ef == "minecraft:regeneration") && (tg.kind == "zombie" || tg.kind == "skeleton") { continue }
+                                    can = true
+                                }
+                                if !can { continue }
+                                let x = if tg.kind == "player" { tg.feet.x } else { (bb.min_x + bb.max_x) / 2.0 }
+                                let z = if tg.kind == "player" { tg.feet.z } else { (bb.min_z + bb.max_z) / 2.0 }
+                                let dx = x - store.x
+                                let dz = z - store.z
+                                if dx * dx + dz * dz > (radius_now.to_f64() * radius_now.to_f64()) { continue }
+                                hits.push((i, tg.kind == "zombie" || tg.kind == "skeleton"))
+                                if radius_on_use == 0.0f32 {
+                                    radius_now = radius_now
+                                } else {
+                                    let nr = radius_now + radius_on_use
+                                    if nr < 0.5f32 { ended = true; break }
+                                    radius_now = nr
+                                }
+                            }
+                            radius = radius_now
+                            for h in 0..hits.len() { victims.push((hits[h].0, t + 20i32)) }
+                            if ended { gone = true }
+                            for h in 0..hits.len() {
+                                let ti = hits[h].0
+                                let undead = hits[h].1
+                                for k in 0..scaled_effects.len() {
+                                    let inst = scaled_effects[k]
+                                    if inst.effect == "minecraft:saturation" {
+                                        // instantaneous: Eat on players only, not stored
+                                    } else if inst.effect == "minecraft:instant_health" || inst.effect == "minecraft:instant_damage" {
+                                        let harm = inst.effect == "minecraft:instant_damage"
+                                        if harm == undead {
+                                            let amt = (0.5 * (4i32 << (inst.amp & 31)).to_f64() + 0.5).to_i32()
+                                            olp_target_instant(mut targets[ti], 1i32, amt, false)
+                                        } else {
+                                            let amt = (0.5 * (6i32 << (inst.amp & 31)).to_f64() + 0.5).to_i32()
+                                            olp_target_instant(mut targets[ti], 3i32, amt, true)
+                                        }
+                                    } else {
+                                        let _ = olp_target_add(mut targets[ti], inst)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let vlist: Vec<(u64, i32)> = []
+            for v in 0..victims.len() {
+                if victims[v].1 > t { vlist.push(victims[v]) }
+            }
+            // sort by formatted "i:until" string
+            vlist.sort_by { a, b =>
+                let sa = "${a.0}:${a.1}"
+                let sb = "${b.0}:${b.1}"
+                if sa < sb { Ordering.Less } else if sa > sb { Ordering.Greater } else { Ordering.Equal }
+            }
+            out.push_str("tick ${t} gone=${xb_loot.olp_b01(gone)} r=${xb_loot.olp_hex32(radius)} dur=${duration} waiting=${xb_loot.olp_b01(waiting)} victims=[")
+            for v in 0..vlist.len() {
+                if v > 0u64 { out.push_byte(44u8) }
+                out.push_str("${vlist[v].0}:${vlist[v].1}")
+            }
+            out.push_byte(93u8)
+            out.push_byte(10u8)
+            olp_splash_state_lines(mut out, targets)
+            if gone { break }
+            t += 1i32
+        }
+    } else if lingering {
+        out.push_str("cloud none")
+        out.push_byte(10u8)
+    }
+    .Ok(out.into_str_lossy())
+}
+
+pub fn olp_run_splash_jsonl(
+    cases_text: str,
+    data: xb_loot.OlpData,
+) -> str {
+    let tags = data.tags
+    let out = std.bytes.Bytes.new()
+    let lines = cases_text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() { continue }
+        out.push_str("case ${i}")
+        out.push_byte(10u8)
+        let bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(bytes.view_of())
+        if !xb_loot.olp_json_ok(c) {
+            out.push_str("error json")
+            out.push_byte(10u8)
+            continue
+        }
+        match olp_splash_case(c, data, tags) {
+            .Ok(s) => { out.push_str(s) },
+            .Err(e) => { out.push_str("error ${e}"); out.push_byte(10u8) },
+        }
+    }
+    out.into_str_lossy()
+}

@@ -1,0 +1,463 @@
+namespace xb_profiler
+
+priv fn abs_diff_f64(a: f64, b: f64) -> f64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn approx_rel(got: f64, want: f64, tol: f64) -> bool {
+    if want == 0.0 {
+        return abs_diff_f64(got, 0.0) <= tol
+    }
+    abs_diff_f64(got, want) / want <= tol
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_hot_ticks(mut p: TickProfiler, child_span: u16, count: u64) {
+    loop (i: u64 = 0u64) {
+        if i >= count {
+            break
+        }
+        let t0 = i * 20000000u64
+        begin_tick(mut p, i, t0)
+        let s_net = begin_span(mut p, SPAN_NET, t0 + 100000u64)
+        end_span(mut p, s_net, t0 + 2100000u64)
+
+        let s_world = begin_span(mut p, SPAN_WORLD, t0 + 2100000u64)
+        let s_chunks = begin_span(mut p, SPAN_CHUNKS, t0 + 2500000u64)
+        end_span(mut p, s_chunks, t0 + 5500000u64)
+        let s_child = begin_span(mut p, child_span, t0 + 5600000u64)
+        end_span(mut p, s_child, t0 + 8600000u64)
+        end_span(mut p, s_world, t0 + 10100000u64)
+
+        // Repeated sibling call merges into existing node instead of allocating.
+        let s_mob1 = begin_span(mut p, SPAN_MOBS, t0 + 10200000u64)
+        end_span(mut p, s_mob1, t0 + 11200000u64)
+        let s_mob2 = begin_span(mut p, SPAN_MOBS, t0 + 11300000u64)
+        end_span(mut p, s_mob2, t0 + 12300000u64)
+
+        end_tick(mut p, t0 + 15000000u64, 12u32, 64u32, 180u32)
+        continue(i + 1u64)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_record_samples(mut p: TickProfiler, count: u64) {
+    loop (i: u64 = 0u64) {
+        if i >= count {
+            break
+        }
+        record_tick_sample(mut p, i, 12000000u64 + (i % 7u64) * 5000000u64, 10000000u64, 4u32, 32u32, 50u32)
+        continue(i + 1u64)
+    }
+}
+
+test "hot path tick and nested span recording allocates zero heap across wrap-around" {
+    // Small ring capacity (8) guarantees multiple wrap-arounds inside the 0-alloc budget.
+    let p = TickProfiler.with_capacity(8u64, DEFAULT_TICK_BUDGET_NS)
+    let ai_span = register_span(mut p, "ai_path", .Mobs)
+    assert ai_span == FIRST_USER_SPAN_ID
+    // Idempotent re-registration returns same ID.
+    assert register_span(mut p, "ai_path", .Mobs) == ai_span
+
+    // Warm-up check followed by zero-alloc loop spanning 6x ring capacity.
+    run_zero_alloc_hot_ticks(mut p, ai_span, 48u64)
+    run_zero_alloc_record_samples(mut p, 32u64)
+
+    assert total_ticks(p) == 80u64
+    assert retained_tick_count(p) == 8u64
+    let first = retained_tick_at(p, 0u64)
+    let .Some(s0) = first else {
+        assert false
+        return
+    }
+    assert s0.tick_no == 24u64
+}
+
+test "hdr histogram bucket mapping and percentile accuracy" {
+    let prev: u64 = 0u64
+    let vals = [0u64, 1u64, 15u64, 16u64, 17u64, 31u64, 32u64, 100u64, 1000u64, 50000u64, 1000000u64, 50000000u64, 10000000000u64]
+    for i in 0..vals.len() {
+        let v = vals[i]
+        let idx = bucket_index(v)
+        assert idx >= prev
+        assert idx < BUCKET_COUNT
+        let (lo, hi) = bucket_bounds(idx)
+        if idx < BUCKET_COUNT - 1u64 {
+            assert v >= lo && v <= hi
+        }
+        prev = idx
+    }
+    let (oob_lo, oob_hi) = bucket_bounds(BUCKET_COUNT + 5u64)
+    assert oob_lo == std.u64.MAX && oob_hi == std.u64.MAX
+
+    let h = HdrHistogram.new()
+    for i in 1..=2000u64 {
+        record(mut h, i * 10000u64) // 0.01ms .. 20.00ms
+    }
+    let s = snapshot(h)
+    assert s.count == 2000u64
+    assert s.min == 10000u64
+    assert s.max == 20000000u64
+    assert approx_rel(s.p50, 10000000.0, 0.07)
+    assert approx_rel(s.p95, 19000000.0, 0.07)
+    assert approx_rel(s.p99, 19800000.0, 0.07)
+    let drained = snapshot_and_reset(mut h)
+    assert drained.count == 2000u64
+    assert count(h) == 0u64
+}
+
+test "mspt summary computes quantiles, tps cap, over-budget count, and rolling windows" {
+    let p = TickProfiler.with_capacity(120u64, DEFAULT_TICK_BUDGET_NS)
+    // First 100 fast ticks at 10ms -> capped at 20.0 TPS, 0 over budget.
+    for i in 0..100u64 {
+        record_tick_sample(mut p, i, 10000000u64, 9000000u64, 10u32, 100u32, 200u32)
+    }
+    let fast = mspt_summary(p)
+    assert fast.count == 100u64
+    assert fast.over_budget_ticks == 0u64
+    assert approx_rel(fast.tps_1s, 20.0, 0.001)
+    assert approx_rel(fast.tps_5s, 20.0, 0.001)
+    assert approx_rel(fast.estimated_tps, 20.0, 0.001)
+    assert approx_rel(fast.mean_ms, 10.0, 0.001)
+
+    // Next 20 slow ticks at 100ms -> 20 over budget, tps_1s == 10.0!
+    for i in 100..120u64 {
+        record_tick_sample(mut p, i, 100000000u64, 95000000u64, 15u32, 120u32, 300u32)
+    }
+    let mixed = mspt_summary(p)
+    assert mixed.count == 120u64
+    assert mixed.over_budget_ticks == 20u64
+    assert approx_rel(mixed.tps_1s, 10.0, 0.001)
+    assert approx_rel(mixed.max_ms, 100.0, 0.001)
+    assert approx_rel(mixed.min_ms, 10.0, 0.001)
+    assert mixed.p95_ms >= 90.0
+    assert mixed.p99_ms >= 90.0
+}
+
+test "subsystem breakdown attributes exclusive self time and captures worst-32 spikes" {
+    let p = TickProfiler.with_capacity(64u64, DEFAULT_TICK_BUDGET_NS)
+    // Nested tick: world total = 10ms, chunks child = 6ms -> world self = 4ms, chunks self = 6ms.
+    for t in 0..40u64 {
+        let base = t * 100000000u64
+        let extra = t * 1000000u64
+        begin_tick(mut p, t, base)
+        let w = begin_span(mut p, SPAN_WORLD, base)
+        let c = begin_span(mut p, SPAN_CHUNKS, base + 1000000u64)
+        end_span(mut p, c, base + 7000000u64)
+        end_span(mut p, w, base + 10000000u64)
+        end_tick(mut p, base + 10000000u64 + extra, 5u32, 50u32, 80u32)
+    }
+    let subs = subsystem_breakdown(p)
+    let world_b = subs[Subsystem.World.index()]
+    let chunks_b = subs[Subsystem.Chunks.index()]
+    assert world_b.name == "world"
+    assert chunks_b.name == "chunks"
+    assert world_b.calls == 40u64
+    assert chunks_b.calls == 40u64
+    // Exclusive self time: 4ms world (40%), 6ms chunks (60%).
+    assert approx_rel(world_b.avg_ms, 4.0, 0.01)
+    assert approx_rel(chunks_b.avg_ms, 6.0, 0.01)
+    assert approx_rel(world_b.pct_of_tick, 40.0, 0.01)
+    assert approx_rel(chunks_b.pct_of_tick, 60.0, 0.01)
+
+    let spikes = worst_spikes(p)
+    assert spikes.len() == MAX_SPIKES
+    assert spikes[0].tick_no == 39u64
+    assert spikes[MAX_SPIKES - 1u64].tick_no == 8u64
+    assert spikes[0].dominant_phase == "chunks"
+    for i in 1..spikes.len() {
+        assert spikes[i - 1u64].wall_ms >= spikes[i].wall_ms
+    }
+}
+
+test "folded stacks, json, and self-contained html flamegraph exports" {
+    let p = TickProfiler.with_capacity(16u64, DEFAULT_TICK_BUDGET_NS)
+    let tricky = register_span(mut p, "mod\"a\\b</script>", .Plugins)
+    begin_tick(mut p, 1u64, 0u64)
+    let s1 = begin_span(mut p, SPAN_WORLD, 0u64)
+    let s2 = begin_span(mut p, SPAN_CHUNKS, 1000000u64)
+    end_span(mut p, s2, 4000000u64)
+    end_span(mut p, s1, 6000000u64)
+    let s3 = begin_span(mut p, tricky, 6000000u64)
+    end_span(mut p, s3, 8000000u64)
+    end_tick(mut p, 10000000u64, 7u32, 42u32, 99u32)
+    set_rss_bytes(mut p, 64u64 * 1024u64 * 1024u64)
+
+    let folded = render_folded_stacks(p)
+    assert folded.contains("tick_total;world;chunks 3000\n")
+    assert folded.contains("tick_total;world 3000\n")
+    assert folded.contains("tick_total;mod\"a\\b</script> 2000\n")
+    assert folded.contains("tick_total 2000\n")
+    // Verify deterministic sorted line order.
+    let flines = folded.lines()
+    assert flines.len() == 4u64
+    assert flines[0].starts_with("tick_total ")
+    assert flines[1].starts_with("tick_total;mod")
+    assert flines[2].starts_with("tick_total;world ")
+    assert flines[3].starts_with("tick_total;world;chunks ")
+
+    let json = render_profile_json(p)
+    assert json.contains("\"format\":\"beichen-profile/1\"")
+    assert json.contains("\"subsystems\":[")
+    assert json.contains("\"spikes\":[")
+    assert json.contains("\"tree\":[")
+    assert json.contains("\"folded\":[")
+    assert json.contains("mod\\\"a\\\\b<\\/script>")
+
+    let html = render_flamegraph_html(p, "Test <Profile> & \"Stats\"")
+    assert html.starts_with("<!DOCTYPE html>")
+    assert html.contains("Test &lt;Profile&gt; &amp; &quot;Stats&quot;")
+    assert html.contains("Reset zoom")
+    assert html.contains("Subsystem Breakdown")
+    assert html.contains("Worst Ticks")
+    let no_svg_ns = html.replace("http://www.w3.org/2000/svg", "")
+    assert !no_svg_ns.contains("http://")
+    assert !no_svg_ns.contains("https://")
+    // Raw unescaped closing script tag inside embedded span name must never appear.
+    assert !html.contains("mod\"a\\b</script>")
+
+    // MemFs export test (zero real filesystem side effects).
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/out")?
+        write_flamegraph_html(p, "MemFs Profile", "/out/fg.html")?
+        write_folded_stacks(p, "/out/stacks.folded")?
+        write_profile_json(p, "/out/profile.json")?
+        assert std.sys.Fs.read_text("/out/fg.html")?.contains("MemFs Profile")
+        assert std.sys.Fs.read_text("/out/stacks.folded")? == folded
+        assert std.sys.Fs.read_text("/out/profile.json")? == json
+    }
+
+    // TempDir real filesystem export test.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("xb-profiler-test-")?
+        let disk_ok = try {
+            let fg_path = td.join("flamegraph.html")?
+            let st_path = td.join("stacks.folded")?
+            write_flamegraph_html(p, "Disk Profile", fg_path)?
+            write_folded_stacks(p, st_path)?
+            let fg_txt = std.sys.Fs.read_text(fg_path)?
+            let st_txt = std.sys.Fs.read_text(st_path)?
+            fg_txt.contains("Disk Profile") && st_txt == folded
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => false,
+        }
+        std.r#test.TempDir.close(move td)?
+        assert disk_ok
+    }
+}
+
+test "prometheus exposition format and proc VmRSS parser" {
+    let p = TickProfiler.with_capacity(16u64, DEFAULT_TICK_BUDGET_NS)
+    begin_tick(mut p, 1u64, 0u64)
+    let sm = begin_span(mut p, SPAN_MOBS, 0u64)
+    end_span(mut p, sm, 5000000u64)
+    end_tick(mut p, 12000000u64, 9u32, 128u32, 412u32)
+    set_rss_bytes(mut p, 104857600u64)
+
+    let prom = render_prometheus(p)
+    assert prom.contains("# TYPE beichen_mspt_ms summary")
+    assert prom.contains("beichen_mspt_ms{quantile=\"0.5\"}")
+    assert prom.contains("beichen_mspt_ms{quantile=\"0.95\"}")
+    assert prom.contains("beichen_mspt_ms{quantile=\"0.99\"}")
+    assert prom.contains("beichen_mspt_ms_max ")
+    assert prom.contains("beichen_mspt_ms_mean ")
+    assert prom.contains("beichen_mspt_ms_count 1")
+    assert prom.contains("beichen_mspt_ms_sum ")
+    assert prom.contains("# TYPE beichen_tps gauge")
+    assert prom.contains("beichen_tps 20.000")
+    assert prom.contains("beichen_players_online 9")
+    assert prom.contains("beichen_chunks_loaded 128")
+    assert prom.contains("beichen_entities_total 412")
+    assert prom.contains("beichen_rss_bytes 104857600")
+    assert prom.contains("beichen_tick_total 1")
+    assert prom.contains("beichen_tick_over_budget_total 0")
+    assert prom.contains("beichen_subsystem_mspt_ms{subsystem=\"mobs\"} 5.000")
+
+    let sample_status = "Name:\txbeichen\nVmPeak:\t  200000 kB\nVmRSS:\t   49152 kB\nThreads:\t4\n"
+    assert parse_vm_rss_bytes(sample_status) == 49152u64 * 1024u64
+    assert parse_vm_rss_bytes("Name:\tempty\n") == 0u64
+    assert parse_vm_rss_bytes("VmRSS:\tnotanumber kB\n") == 0u64
+
+    // Live /proc/self/status smoke test under MemFs (returns 0 safely) and SystemFs.
+    provide { std.sys.MemFs } {
+        assert sample_rss_bytes_proc() == 0u64
+    }
+    provide { std.sys.SystemFs } {
+        let _ = sample_rss_bytes_proc()
+    }
+}
+
+priv fn http_roundtrip(
+    mut srv: MetricsHttpServer,
+    p: TickProfiler,
+    port: u16,
+    req: str,
+) -> str needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(DEFAULT_LOOPBACK_IP), port)
+    let cli = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move cli)
+    std.sys.Net.set_nonblocking(cli, true)?
+    let req_bytes = std.bytes.of_str(req)
+    std.sys.Net.send(cli, req_bytes.view_of())?
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    loop (iters: u64 = 0u64) {
+        if iters >= 5000u64 {
+            break
+        }
+        poll_once(mut srv, p)
+        let step: i64 = try {
+            let n = std.sys.Net.recv_upto(cli, mut rx, 4096u64)?
+            n.to_i64()
+        } catch {
+            err => match err.kind {
+                .WouldBlock => -1,
+                _ => -2,
+            },
+        }
+        if step == 0 || step == -2 {
+            break
+        }
+        continue(iters + 1u64)
+    }
+    rx.to_str()?
+}
+
+test "MetricsHttpServer serves /metrics, /flamegraph.html, /profile.json, /healthz, 404, 405, and 431" {
+    let p = TickProfiler.with_capacity(16u64, DEFAULT_TICK_BUDGET_NS)
+    begin_tick(mut p, 7u64, 0u64)
+    let s = begin_span(mut p, SPAN_NET, 0u64)
+    end_span(mut p, s, 3000000u64)
+    end_tick(mut p, 8000000u64, 3u32, 24u32, 61u32)
+    set_rss_bytes(mut p, 33554432u64)
+
+    provide { std.sys.Poll.Live, std.sys.Net.Live } {
+        let srv = MetricsHttpServer.bind_loopback(0u16)?
+        defer close(mut srv)
+        let port = local_port(srv)
+        assert port > 0u16
+        set_title(mut srv, "Loopback Profile")
+
+        let r_metrics = http_roundtrip(mut srv, p, port, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        assert r_metrics.contains("200 OK")
+        assert r_metrics.contains("text/plain; version=0.0.4")
+        assert r_metrics.contains("beichen_players_online 3")
+        assert r_metrics.contains("beichen_chunks_loaded 24")
+
+        let r_fg = http_roundtrip(mut srv, p, port, "GET /flamegraph.html?v=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        assert r_fg.contains("200 OK")
+        assert r_fg.contains("text/html")
+        assert r_fg.contains("Loopback Profile")
+
+        let r_json = http_roundtrip(mut srv, p, port, "GET /profile.json HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        assert r_json.contains("200 OK")
+        assert r_json.contains("application/json")
+        assert r_json.contains("beichen-profile/1")
+
+        let r_hz = http_roundtrip(mut srv, p, port, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        assert r_hz.contains("200 OK")
+        assert r_hz.ends_with("ok\n")
+
+        let r_404 = http_roundtrip(mut srv, p, port, "GET /missing HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        assert r_404.contains("404 Not Found")
+
+        let r_405 = http_roundtrip(mut srv, p, port, "POST /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?
+        assert r_405.contains("405 Method Not Allowed")
+
+        let pad = std.text.repeat("A", MAX_HTTP_HEADER_BYTES + 128u64)
+        let r_431 = http_roundtrip(mut srv, p, port, "GET /healthz HTTP/1.1\r\nX-Pad: ${pad}\r\n\r\n")?
+        assert r_431.contains("431 Request Header Fields Too Large")
+
+        close(mut srv)
+        close(mut srv) // idempotent
+    }
+}
+
+test "ProfilerHook wrapper and Clock helpers" {
+    let disabled = ProfilerHook.disabled()
+    hook_begin_tick(mut disabled, 1u64, 0u64)
+    let dt = hook_begin_span(mut disabled, SPAN_NET, 1000u64)
+    hook_end_span(mut disabled, dt, 2000u64)
+    hook_end_tick(mut disabled, 5000u64, 1u32, 1u32, 1u32)
+    assert total_ticks(disabled.profiler) == 0u64
+
+    let h = ProfilerHook.new()
+    hook_begin_tick(mut h, 1u64, 0u64)
+    let tok = hook_begin_span(mut h, SPAN_SAVE, 100000u64)
+    hook_end_span(mut h, tok, 2100000u64)
+    hook_end_tick(mut h, 5000000u64, 2u32, 16u32, 30u32)
+    assert total_ticks(h.profiler) == 1u64
+
+    provide { std.sys.Clock.Test } {
+        let p = TickProfiler.with_capacity(8u64, DEFAULT_TICK_BUDGET_NS)
+        begin_tick_now(mut p, 1u64)
+        std.sys.Clock.Test.advance(std.time.millis(2i64))
+        let ct = begin_span_now(mut p, SPAN_LIGHT)
+        std.sys.Clock.Test.advance(std.time.millis(3i64))
+        end_span_now(mut p, ct)
+        std.sys.Clock.Test.advance(std.time.millis(1i64))
+        end_tick_now(mut p, 1u32, 8u32, 12u32)
+        assert total_ticks(p) == 1u64
+        let sm = mspt_summary(p)
+        assert approx_rel(sm.mean_ms, 6.0, 0.05)
+    }
+}
+
+@overflow(wrap)
+priv fn splitmix64(mut state: u64) -> u64 {
+    state = state + 11400714819323198485u64
+    let z = state
+    z = (z ^ (z >> 30u64)) * 13787848793156543929u64
+    z = (z ^ (z >> 27u64)) * 10723151780598845931u64
+    z ^ (z >> 31u64)
+}
+
+test "seeded fuzz over randomized nested spans and ring wrap-around" (seed: u64) {
+    let rng = seed ^ 2654435761u64
+    let ring_cap = 4u64 + (splitmix64(mut rng) % 12u64)
+    let p = TickProfiler.with_capacity(ring_cap, DEFAULT_TICK_BUDGET_NS)
+    let custom_a = register_span(mut p, "fuzz_a", .World)
+    let custom_b = register_span(mut p, "fuzz_b", .Plugins)
+    let ids = [SPAN_NET, SPAN_WORLD, SPAN_MOBS, SPAN_CHUNKS, SPAN_PLUGINS, SPAN_SAVE, SPAN_ENTITIES, SPAN_LIGHT, SPAN_COMMANDS, SPAN_OTHER, custom_a, custom_b]
+
+    let ticks_to_run = 24u64 + (splitmix64(mut rng) % 40u64)
+    let now: u64 = 0u64
+    for t in 0..ticks_to_run {
+        let open_tokens: Vec<SpanToken> = Vec.with_capacity(24u64)
+        begin_tick(mut p, t, now)
+        let ops = 1u64 + (splitmix64(mut rng) % 40u64)
+        for _ in 0..ops {
+            now += (splitmix64(mut rng) % 2000000u64) + 1000u64
+            let act = splitmix64(mut rng) % 3u64
+            if act == 0u64 || open_tokens.is_empty() {
+                let sid = ids[splitmix64(mut rng) % ids.len()]
+                let tok = begin_span(mut p, sid, now)
+                open_tokens.push(tok)
+            } else if act == 1u64 {
+                let tok_opt: Option<SpanToken> = try {
+                    .Some(open_tokens.pop()?)
+                } catch {
+                    NotFound { .. } => .None,
+                }
+                if tok_opt is .Some(tok) {
+                    end_span(mut p, tok, now)
+                }
+            } else {
+                // Deliberately close a random (possibly outer/stale) token to exercise unwinding.
+                let idx = splitmix64(mut rng) % open_tokens.len()
+                let tok = open_tokens[idx]
+                end_span(mut p, tok, now)
+            }
+        }
+        now += 500000u64
+        end_tick(mut p, now, (t % 20u64).to_u32(), (t % 64u64).to_u32(), (t % 200u64).to_u32())
+    }
+    assert total_ticks(p) == ticks_to_run
+    let want_retained = if ticks_to_run < ring_cap { ticks_to_run } else { ring_cap }
+    assert retained_tick_count(p) == want_retained
+    let _ = render_folded_stacks(p)
+    let j = render_profile_json(p)
+    assert j.contains("\"format\":\"beichen-profile/1\"")
+    let pr = render_prometheus(p)
+    assert pr.contains("beichen_tick_total")
+}

@@ -1,0 +1,362 @@
+/// Vanilla MC 26.4 6D `MultiNoise` biome parameter space (`Climate.Parameter`, `TargetPoint`,
+/// hyper-box squared-distance `fitness`), plus Overworld, Nether, and End biome samplers.
+namespace xb_worldgen_noise
+
+pub const CLIMATE_SCALE: f64 = 10000.0
+const MAX_DELTA_ABS: i64 = 1000000000
+const SAT_SQ_MAX: i64 = 100000000000000000
+
+/// Exact vanilla `Climate.quantizeCoord(double)`: scales by `10000` and rounds to `i64`.
+@inline(always)
+pub fn quantize_coord(v: f64) -> i64 {
+    let safe = xb_math.clamp_finite_f64(v, -1000.0, 1000.0)
+    let scaled = safe * CLIMATE_SCALE
+    if scaled >= 0.0 {
+        (scaled + 0.5).to_i64()
+    } else {
+        (scaled - 0.5).to_i64()
+    }
+}
+
+/// Closed quantized interval `[min, max]` matching vanilla `Climate.Parameter`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ParamRange {
+    pub min: i64,
+    pub max: i64,
+}
+
+pub fn ParamRange.new(min: i64, max: i64) -> ParamRange {
+    if min <= max { ParamRange { min, max } } else { ParamRange { min: max, max: min } }
+}
+
+pub fn ParamRange.point(val: i64) -> ParamRange {
+    ParamRange { min: val, max: val }
+}
+
+pub fn ParamRange.from_f64(min: f64, max: f64) -> ParamRange {
+    ParamRange.new(quantize_coord(min), quantize_coord(max))
+}
+
+pub fn ParamRange.any() -> ParamRange {
+    ParamRange { min: -10000, max: 10000 }
+}
+
+/// Exact vanilla `Climate.Parameter.distance(long)`: `0` when inside `[min, max]`.
+@inline(always)
+@overflow(wrap)
+pub fn ParamRange.distance(r: ParamRange, val: i64) -> i64 {
+    let above = val - r.max
+    let below = r.min - val
+    if above > 0 {
+        above
+    } else if below > 0 {
+        below
+    } else {
+        0
+    }
+}
+
+/// Full 7-field quantized climate point (6 noise dims + `offset`).
+@derive(Copy, Eq, Hash, Show)
+pub struct ClimatePoint {
+    pub temperature: i64,
+    pub humidity: i64,
+    pub continentalness: i64,
+    pub erosion: i64,
+    pub depth: i64,
+    pub weirdness: i64,
+    pub offset: i64,
+}
+
+/// 6D quantized climate hyper-box matching vanilla `Climate.ParameterPoint`.
+@derive(Eq, Hash, Show)
+pub struct ClimateParamBox {
+    pub temperature: ParamRange,
+    pub humidity: ParamRange,
+    pub continentalness: ParamRange,
+    pub erosion: ParamRange,
+    pub depth: ParamRange,
+    pub weirdness: ParamRange,
+    pub offset: i64,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sat_sq(d: i64) -> i64 {
+    if d >= -MAX_DELTA_ABS && d <= MAX_DELTA_ABS {
+        let sq = d * d
+        if sq > SAT_SQ_MAX { SAT_SQ_MAX } else { sq }
+    } else {
+        SAT_SQ_MAX
+    }
+}
+
+/// Exact vanilla `Climate.ParameterPoint.fitness(TargetPoint)`:
+/// sum of squared distances across all 6 climate axes plus `offset^2`.
+@overflow(wrap)
+pub fn fitness(point: ClimatePoint, target: ClimateParamBox) -> i64 {
+    let dt = target.temperature.distance(point.temperature)
+    let dh = target.humidity.distance(point.humidity)
+    let dc = target.continentalness.distance(point.continentalness)
+    let de = target.erosion.distance(point.erosion)
+    let dd = target.depth.distance(point.depth)
+    let dw = target.weirdness.distance(point.weirdness)
+    let dof = point.offset - target.offset
+    sat_sq(dt) + sat_sq(dh) + sat_sq(dc) + sat_sq(de) + sat_sq(dd) + sat_sq(dw) + sat_sq(dof)
+}
+
+/// Single biome entry in a `MultiNoiseSampler`.
+pub struct BiomeEntry {
+    pub name: str,
+    pub params: ClimateParamBox,
+}
+
+/// Multi-noise 6D biome sampler supporting Overworld, Nether, and End layouts.
+pub struct MultiNoiseSampler {
+    pub entries: Vec<BiomeEntry>,
+    pub is_end: bool,
+}
+
+pub fn MultiNoiseSampler.new(move entries: Vec<BiomeEntry>, is_end: bool) -> MultiNoiseSampler {
+    MultiNoiseSampler { entries, is_end }
+}
+
+/// Fitness capped at `cap`: returns the exact score when it is below `cap`, otherwise
+/// returns a value `>= cap` as soon as a partial sum already cannot beat `cap`.
+/// All terms are non-negative and bounded, so the comparison is identical to full fitness.
+@overflow(wrap)
+priv fn fitness_capped(point: ClimatePoint, target: ClimateParamBox, cap: i64) -> i64 {
+    let sum = sat_sq(target.temperature.distance(point.temperature))
+    if sum >= cap { return cap }
+    sum += sat_sq(target.humidity.distance(point.humidity))
+    if sum >= cap { return cap }
+    sum += sat_sq(target.continentalness.distance(point.continentalness))
+    if sum >= cap { return cap }
+    sum += sat_sq(target.erosion.distance(point.erosion))
+    if sum >= cap { return cap }
+    sum += sat_sq(target.depth.distance(point.depth))
+    if sum >= cap { return cap }
+    sum += sat_sq(target.weirdness.distance(point.weirdness))
+    if sum >= cap { return cap }
+    sum += sat_sq(point.offset - target.offset)
+    sum
+}
+
+/// Returns the entry index with the lowest 6D hyper-box `fitness` score without cloning its name.
+pub fn MultiNoiseSampler.find_biome_index(s: MultiNoiseSampler, point: ClimatePoint) -> Option<u64> {
+    let count = s.entries.len()
+    if count == 0 {
+        return .None
+    }
+    let best_idx: u64 = 0
+    let best_fit = fitness(point, s.entries[0].params)
+    for i in 1..count {
+        let f = fitness_capped(point, s.entries[i].params, best_fit)
+        if f < best_fit {
+            best_fit = f
+            best_idx = i
+        }
+    }
+    .Some(best_idx)
+}
+
+/// Returns the entry index with the lowest 6D fitness among surface biomes (`depth.min <= 0`).
+pub fn MultiNoiseSampler.find_surface_biome_index(s: MultiNoiseSampler, point: ClimatePoint) -> Option<u64> {
+    let count = s.entries.len()
+    if count == 0 {
+        return .None
+    }
+    let found = false
+    let best_idx: u64 = 0
+    let best_fit: i64 = 0
+    for i in 0..count {
+        if s.entries[i].params.depth.min <= 0 {
+            if !found {
+                best_fit = fitness(point, s.entries[i].params)
+                best_idx = i
+                found = true
+            } else {
+                let f = fitness_capped(point, s.entries[i].params, best_fit)
+                if f < best_fit {
+                    best_fit = f
+                    best_idx = i
+                }
+            }
+        }
+    }
+    if found {
+        .Some(best_idx)
+    } else {
+        s.find_biome_index(point)
+    }
+}
+
+/// Picks the biome with the lowest 6D hyper-box `fitness` score.
+pub fn MultiNoiseSampler.find_biome(s: MultiNoiseSampler, point: ClimatePoint) -> str {
+    match s.find_biome_index(point) {
+        .Some(idx) => s.entries[idx].name.clone(),
+        .None => "minecraft:plains",
+    }
+}
+
+/// Picks the biome with the lowest 6D hyper-box `fitness` score among surface biomes
+/// (`depth.min <= 0`), preventing cave biomes (`depth >= 0.2`) from leaking onto surface
+/// gaps in the simplified Overworld climate table. Falls back to `find_biome` if none qualify.
+pub fn MultiNoiseSampler.find_surface_biome(s: MultiNoiseSampler, point: ClimatePoint) -> str {
+    match s.find_surface_biome_index(point) {
+        .Some(idx) => s.entries[idx].name.clone(),
+        .None => "minecraft:plains",
+    }
+}
+
+/// Samples a biome at quart coordinates `(qx, qy, qz)` from `router`.
+/// On surface layers (`qy >= 10`, i.e. `wy >= 40`) for non-End samplers, forces
+/// `depth = 0` and excludes underground cave biomes (`depth.min > 0`).
+pub fn sample_biome(
+    sampler: MultiNoiseSampler,
+    router: NoiseRouter,
+    qx: i32,
+    qy: i32,
+    qz: i32,
+) -> str {
+    if sampler.is_end {
+        let qx64 = qx.to_i64()
+        let qz64 = qz.to_i64()
+        if qx64 * qx64 + qz64 * qz64 <= 4096 {
+            return "minecraft:the_end"
+        }
+        let erosion = router.eval_erosion(qx * 4, qy * 4, qz * 4)
+        if erosion > 0.25 {
+            return "minecraft:end_highlands"
+        }
+        if erosion >= -0.0625 {
+            return "minecraft:end_midlands"
+        }
+        if erosion < -0.21875 {
+            return "minecraft:small_end_islands"
+        }
+        return "minecraft:end_barrens"
+    }
+
+    let bx = qx * 4
+    let by = qy * 4
+    let bz = qz * 4
+    let is_surface = qy >= 10
+    // Shared-shift climate column matches individual eval_* calls bit-for-bit while
+    // evaluating the three shift noise terms once instead of five times.
+    let (t, h, c, e, d, w) = router.sample_climate_column(bx, by, bz)
+    let depth_q = if is_surface { 0 } else { quantize_coord(d) }
+    let pt = ClimatePoint {
+        temperature: quantize_coord(t),
+        humidity: quantize_coord(h),
+        continentalness: quantize_coord(c),
+        erosion: quantize_coord(e),
+        depth: depth_q,
+        weirdness: quantize_coord(w),
+        offset: 0,
+    }
+    if is_surface {
+        sampler.find_surface_biome(pt)
+    } else {
+        sampler.find_biome(pt)
+    }
+}
+
+priv fn entry(
+    name: str,
+    t0: f64,
+    t1: f64,
+    h0: f64,
+    h1: f64,
+    c0: f64,
+    c1: f64,
+    e0: f64,
+    e1: f64,
+    d0: f64,
+    d1: f64,
+    w0: f64,
+    w1: f64,
+    offset: f64,
+) -> BiomeEntry {
+    BiomeEntry {
+        name: name.clone(),
+        params: ClimateParamBox {
+            temperature: ParamRange.from_f64(t0, t1),
+            humidity: ParamRange.from_f64(h0, h1),
+            continentalness: ParamRange.from_f64(c0, c1),
+            erosion: ParamRange.from_f64(e0, e1),
+            depth: ParamRange.from_f64(d0, d1),
+            weirdness: ParamRange.from_f64(w0, w1),
+            offset: quantize_coord(offset),
+        },
+    }
+}
+
+/// Overworld preset covering 16 core surface, ocean, peak, and cave biomes.
+pub fn MultiNoiseSampler.overworld() -> MultiNoiseSampler {
+    let entries: Vec<BiomeEntry> = [
+        entry("minecraft:deep_ocean", -0.45, 0.55, -1.0, 1.0, -1.05, -0.455, -1.0, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0),
+        entry("minecraft:ocean", -0.45, 0.55, -1.0, 1.0, -0.455, -0.19, -1.0, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0),
+        entry("minecraft:river", -0.45, 0.55, -1.0, 1.0, -0.11, 0.55, 0.05, 0.45, 0.0, 0.0, -0.05, 0.05, 0.0),
+        entry("minecraft:swamp", 0.2, 0.55, 0.1, 0.6, -0.11, 1.0, 0.55, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0),
+        entry("minecraft:snowy_plains", -1.0, -0.45, -1.0, 0.3, -0.11, 1.0, -0.375, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0),
+        entry("minecraft:taiga", -0.45, -0.15, -0.1, 0.6, -0.11, 1.0, -0.2225, 0.55, 0.0, 0.0, -1.0, 1.0, 0.0),
+        entry("minecraft:plains", -0.15, 0.2, -0.35, 0.1, -0.11, 0.55, -0.2225, 0.55, 0.0, 0.0, -1.0, 1.0, 0.0),
+        entry("minecraft:forest", -0.15, 0.2, 0.1, 0.6, -0.11, 1.0, -0.2225, 0.55, 0.0, 0.0, -1.0, 1.0, 0.0),
+        entry("minecraft:desert", 0.55, 1.0, -1.0, 0.1, -0.11, 1.0, -0.375, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0),
+        entry("minecraft:savanna", 0.2, 0.55, -1.0, -0.1, -0.11, 1.0, -0.375, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0),
+        entry("minecraft:jungle", 0.55, 1.0, 0.3, 1.0, -0.11, 1.0, -0.2225, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0),
+        entry("minecraft:badlands", 0.55, 1.0, -1.0, -0.35, 0.03, 1.0, -0.78, -0.2225, 0.0, 0.0, -1.0, 1.0, 0.0),
+        entry("minecraft:windswept_hills", -0.45, 0.2, -0.35, 0.3, 0.03, 1.0, -0.78, -0.375, 0.0, 0.0, -1.0, 1.0, 0.0),
+        entry("minecraft:stony_peaks", 0.2, 0.55, -0.35, 0.3, 0.03, 1.0, -1.0, -0.78, 0.0, 0.0, 0.2666, 1.0, 0.0),
+        entry("minecraft:dripstone_caves", -1.0, 1.0, -1.0, 1.0, 0.7, 1.0, -1.0, 1.0, 0.2, 0.9, -1.0, 1.0, 0.0),
+        entry("minecraft:lush_caves", -1.0, 1.0, 0.7, 1.0, -1.0, 1.0, -1.0, 1.0, 0.2, 0.9, -1.0, 1.0, 0.0),
+    ]
+    MultiNoiseSampler { entries, is_end: false }
+}
+
+/// Exact vanilla Nether 5-biome multi-noise preset.
+pub fn MultiNoiseSampler.nether() -> MultiNoiseSampler {
+    let entries: Vec<BiomeEntry> = [
+        entry("minecraft:nether_wastes", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        entry("minecraft:soul_sand_valley", 0.0, 0.0, -0.5, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        entry("minecraft:crimson_forest", 0.4, 0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        entry("minecraft:warped_forest", 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.375),
+        entry("minecraft:basalt_deltas", -0.5, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.175),
+    ]
+    MultiNoiseSampler { entries, is_end: false }
+}
+
+/// Exact vanilla End 5-biome preset (central island + erosion-ring outer biomes).
+pub fn MultiNoiseSampler.the_end() -> MultiNoiseSampler {
+    let entries: Vec<BiomeEntry> = [
+        entry("minecraft:the_end", -1.0, 1.0, -1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        entry("minecraft:end_highlands", -1.0, 1.0, -1.0, 1.0, 0.0, 0.0, 0.25, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        entry("minecraft:end_midlands", -1.0, 1.0, -1.0, 1.0, 0.0, 0.0, -0.0625, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0),
+        entry("minecraft:end_barrens", -1.0, 1.0, -1.0, 1.0, 0.0, 0.0, -0.21875, -0.0625, 0.0, 0.0, 0.0, 0.0, 0.0),
+        entry("minecraft:small_end_islands", -1.0, 1.0, -1.0, 1.0, 0.0, 0.0, -1.0, -0.21875, 0.0, 0.0, 0.0, 0.0, 0.0),
+    ]
+    MultiNoiseSampler { entries, is_end: true }
+}
+
+/// Realistic steady-state Overworld biome sampling benchmark (climate column + fitness).
+@overflow(wrap)
+pub fn bench_biome_sampler(mut b: std.perf.Bencher) -> u64 {
+    let sampler = MultiNoiseSampler.overworld()
+    let router = NoiseRouter.overworld(42)
+    let acc: u64 = 0
+    let step: u64 = 0
+    while b.step() {
+        for i in 0u64..16u64 {
+            let qx = (((i * 3 + step) & 31).to_i32() - 16) * 4
+            let qz = (((i * 5 + step) & 31).to_i32() - 16) * 4
+            let name = sample_biome(sampler, router, qx, 16, qz)
+            acc = acc.wrapping_add(name.len())
+            if name.len() > 0 {
+                acc = acc.wrapping_add(name.byte(0).to_u64())
+            }
+        }
+        step = step.wrapping_add(1)
+    }
+    acc
+}

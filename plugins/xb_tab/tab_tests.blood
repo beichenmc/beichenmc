@@ -1,0 +1,415 @@
+/// Unit, zero-alloc idle tick, persistence, diffing, and deterministic fuzz tests for `xb_tab`.
+namespace xb_tab
+
+priv fn dispatch_join(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    online: u64,
+    id: u64,
+    name: str,
+    world: str,
+    op_level: u8,
+    prefix: str,
+    suffix: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    health: f32,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, tick, online)
+    ctx.actor_id = id
+    ctx.actor_name = xb_api.own_str(name)
+    ctx.world_name = xb_api.own_str(world)
+    ctx.actor_op_level = op_level
+    ctx.meta_prefix = xb_api.own_str(prefix)
+    ctx.meta_suffix = xb_api.own_str(suffix)
+    ctx.pos_x = x
+    ctx.pos_y = y
+    ctx.pos_z = z
+    ctx.actor_health = health
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    online: u64,
+    id: u64,
+    name: str,
+    op_level: u8,
+    cmd: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, online)
+    ctx.actor_id = id
+    ctx.actor_name = xb_api.own_str(name)
+    ctx.actor_op_level = op_level
+    ctx.text_arg = xb_api.own_str(cmd)
+    ctx.world_name = xb_api.own_str("world")
+    handle_event(mut ctx)
+}
+
+priv fn count_tab_hf(ctx: xb_api.HotPluginContext) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SetTabHeaderFooter { .. } {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn count_sidebar(ctx: xb_api.HotPluginContext) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SetSidebarLines { .. } {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn count_bossbar_set(ctx: xb_api.HotPluginContext) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SetBossBar { .. } {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn count_bossbar_remove(ctx: xb_api.HotPluginContext) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .RemoveBossBar { .. } {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn count_team_meta(ctx: xb_api.HotPluginContext) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SetTeamMeta { .. } {
+            n += 1u64
+        }
+    }
+    n
+}
+
+test "abi_version and sentinel on_event handle match HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+    assert on_event(0u64) == xb_api.HOT_ABI_VERSION.cast_signed()
+}
+
+test "placeholder substitution expands all fields and preserves unknown tokens" {
+    let snap = ViewerSnapshot {
+        id: 1u64,
+        name: "Alice",
+        world: "minecraft:overworld",
+        x: -12,
+        y: 64,
+        z: 300,
+        health_tenths: 195u64,
+        op_level: 0u8,
+        raw_prefix: "[VIP] ",
+        raw_suffix: " [EU]",
+    }
+    let tpl = "%prefix%%player%%suffix% @ %world% (%x%,%y%,%z%) online=%online% hp=%health% %unknown% %tail"
+    let rendered = expand_placeholders(tpl, snap, 7u64, "[VIP] ", " [EU]")
+    assert rendered == "[VIP] Alice [EU] @ overworld (-12,64,300) online=7 hp=19.5 %unknown% %tail"
+    assert expand_placeholders("static text", snap, 7u64, "", "") == "static text"
+}
+
+test "team resolution sorts admin before default and respects hidden worlds" {
+    let admin = resolve_team(2u8, "", "", "world", "duels,arena")
+    assert admin.group == "admin"
+    assert admin.team_name == "00_admin"
+    assert admin.nametag_vis == xb_api.NAMETAG_ALWAYS
+
+    let owner = resolve_team(0u8, "[Owner] ", "", "minecraft:duels", "duels,arena")
+    assert owner.group == "admin"
+    assert owner.team_name == "00_admin"
+    assert owner.prefix == "[Owner] "
+    assert owner.nametag_vis == xb_api.NAMETAG_NEVER
+
+    let def = resolve_team(0u8, "", "", "world", "duels,arena")
+    assert def.group == "default"
+    assert def.team_name == "50_default"
+    assert def.nametag_vis == xb_api.NAMETAG_ALWAYS
+    assert admin.team_name < def.team_name
+}
+
+test "join initializes full HUD and unchanged tick emits zero duplicate actions" {
+    let ctx = xb_api.HotPluginContext.new("xb_tab")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert dispatch_join(mut ctx, 0u64, 1u64, 1u64, "Alice", "minecraft:overworld", 2u8, "", "", 10.2, 64.0, -5.8, 20.0f32) == xb_api.HOT_RET_ALLOW
+    assert count_tab_hf(ctx) == 1u64
+    assert count_team_meta(ctx) == 1u64
+    assert count_sidebar(ctx) == 1u64
+    assert count_bossbar_set(ctx) == 1u64
+
+    // Same frame (tick 20 < 60), same player state -> ZERO duplicate actions!
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 20u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.world_name = xb_api.own_str("minecraft:overworld")
+    ctx.actor_op_level = 2u8
+    ctx.pos_x = 10.2
+    ctx.pos_y = 64.0
+    ctx.pos_z = -5.8
+    ctx.actor_health = 20.0f32
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Global tick (actor_id=0) on tick 20 with unchanged online count -> ZERO duplicate actions!
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 40u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Tick 60 rotates header/footer animation frame -> emits ONLY SetTabHeaderFooter!
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 60u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert count_tab_hf(ctx) == 1u64
+    assert count_team_meta(ctx) == 0u64
+    assert count_sidebar(ctx) == 0u64
+    assert count_bossbar_set(ctx) == 0u64
+}
+
+test "vanilla scoreboard and bossbar subcommands pass through untouched" {
+    let ctx = xb_api.HotPluginContext.new("xb_tab")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+    let _ = dispatch_join(mut ctx, 0u64, 1u64, 1u64, "Bob", "world", 2u8, "", "", 0.0, 64.0, 0.0, 20.0f32)
+
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, 1u64, "Bob", 2u8, "/scoreboard objectives add kills dummy") == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+    assert !ctx.cancel_event
+    assert ctx.reply_text.is_empty()
+
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, 1u64, "Bob", 2u8, "/scoreboard players set Bob kills 5") == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, 1u64, "Bob", 2u8, "/scoreboard") == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, 1u64, "Bob", 2u8, "/bossbar add custom \"Event\"") == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, 1u64, "Bob", 2u8, "/bossbar set custom value 50") == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, 1u64, "Bob", 2u8, "/bossbar") == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+
+    // Only toggle|on|off are intercepted
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, 1u64, "Bob", 0u8, "/scoreboard off") == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command
+    assert ctx.cancel_event
+    assert !ctx.reply_text.is_empty()
+    assert !is_player_scoreboard_enabled(ctx, 1u64)
+    assert count_sidebar(ctx) == 1u64
+    assert count_tab_hf(ctx) == 0u64
+    assert count_team_meta(ctx) == 0u64
+    let saw_cleared_sb = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SetSidebarLines { target, lines, .. } && target == 1u64 && lines.is_empty() {
+            saw_cleared_sb = true
+        }
+    }
+    assert saw_cleared_sb
+
+    assert dispatch_cmd(mut ctx, 8u64, 1u64, 1u64, "Bob", 0u8, "/scoreboard on") == xb_api.HOT_RET_CANCEL
+    assert is_player_scoreboard_enabled(ctx, 1u64)
+
+    assert dispatch_cmd(mut ctx, 9u64, 1u64, 1u64, "Bob", 0u8, "/bossbar off") == xb_api.HOT_RET_CANCEL
+    assert !is_player_bossbar_enabled(ctx, 1u64)
+    assert count_bossbar_remove(ctx) == 1u64
+
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, 1u64, "Bob", 0u8, "/bossbar toggle") == xb_api.HOT_RET_CANCEL
+    assert is_player_bossbar_enabled(ctx, 1u64)
+    assert count_bossbar_set(ctx) == 1u64
+}
+
+test "sb and tab scoreboard/bossbar commands persist toggles across quit and reload" {
+    let ctx = xb_api.HotPluginContext.new("xb_tab")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+    let _ = dispatch_join(mut ctx, 0u64, 1u64, 7u64, "Cara", "world", 0u8, "[VIP] ", "", 1.0, 65.0, 2.0, 18.0f32)
+
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, 7u64, "Cara", 0u8, "/sb off") == xb_api.HOT_RET_CANCEL
+    assert ctx.get_persisted_data("toggle:sb:7") is .Some(v) && v == "false"
+
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, 7u64, "Cara", 0u8, "/tab bossbar off") == xb_api.HOT_RET_CANCEL
+    assert ctx.get_persisted_data("toggle:bb:7") is .Some(v) && v == "false"
+
+    // Quit cleans viewer snapshot and diff cache, keeps persisted toggles
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, 3u64, 0u64)
+    ctx.actor_id = 7u64
+    ctx.actor_name = xb_api.own_str("Cara")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert tracked_viewer_count(ctx) == 0u64
+    assert load_viewer_snapshot(ctx, 7u64).is_none()
+    assert !is_player_scoreboard_enabled(ctx, 7u64)
+    assert !is_player_bossbar_enabled(ctx, 7u64)
+
+    // Re-load preserves toggles and rejoins with sidebar empty & no bossbar shown
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 4u64, 0u64)
+    let _ = handle_event(mut ctx)
+    let _ = dispatch_join(mut ctx, 4u64, 1u64, 7u64, "Cara", "world", 0u8, "[VIP] ", "", 1.0, 65.0, 2.0, 18.0f32)
+    assert count_bossbar_set(ctx) == 0u64
+    assert count_sidebar(ctx) == 1u64
+    let saw_empty_sb = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SetSidebarLines { lines, .. } && lines.is_empty() {
+            saw_empty_sb = true
+        }
+    }
+    assert saw_empty_sb
+
+    // Re-enable via /tab scoreboard toggle
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, 7u64, "Cara", 0u8, "/tab scoreboard toggle") == xb_api.HOT_RET_CANCEL
+    assert is_player_scoreboard_enabled(ctx, 7u64)
+}
+
+test "tab reload and tab debug require op level 2 and reload picks up persisted config" {
+    let ctx = xb_api.HotPluginContext.new("xb_tab")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+    let _ = dispatch_join(mut ctx, 0u64, 1u64, 1u64, "Alice", "world", 2u8, "", "", 0.0, 64.0, 0.0, 20.0f32)
+
+    // Non-op denied
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, 2u64, "Guest", 0u8, "/tab reload") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, 2u64, "Guest", 0u8, "/tab debug Alice") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+
+    // Update persisted config and run /tab reload as op
+    ctx.persisted_data.insert(xb_api.own_str(CFG_HIDE_WORLDS), xb_api.own_str("world"))
+    ctx.persisted_data.insert(xb_api.own_str(CFG_BB_COLOR), xb_api.own_str("red"))
+    ctx.persisted_data.insert(xb_api.own_str(CFG_BB_STYLE), xb_api.own_str("notched_10"))
+    ctx.persisted_data.insert(xb_api.own_str(CFG_BB_PROGRESS), xb_api.own_str("health"))
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, 1u64, "Alice", 2u8, "/tab reload") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Reloaded")
+    assert count_tab_hf(ctx) == 1u64
+    assert count_team_meta(ctx) == 1u64
+    assert count_bossbar_set(ctx) == 1u64
+    let saw_red_notched = false
+    let saw_hidden_tag = false
+    for i in 0u64..ctx.actions.len() {
+        if ctx.actions[i] is .SetBossBar { color, style, .. } {
+            if color == xb_api.BOSSBAR_COLOR_RED && style == xb_api.BOSSBAR_STYLE_NOTCHED_10 {
+                saw_red_notched = true
+            }
+        }
+        if ctx.actions[i] is .SetTeamMeta { team_name, nametag_vis, .. } {
+            if team_name == "00_admin" && nametag_vis == xb_api.NAMETAG_NEVER {
+                saw_hidden_tag = true
+            }
+        }
+    }
+    assert saw_red_notched
+    assert saw_hidden_tag
+
+    // /tab debug shows resolved state
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, 1u64, "Alice", 2u8, "/tab debug Alice") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("group=admin")
+    assert ctx.reply_text.contains("team=00_admin")
+    assert ctx.reply_text.contains("nametag=never")
+    assert ctx.reply_text.contains("sidebar=true")
+    assert ctx.reply_text.contains("bossbar=true")
+    assert ctx.reply_text.contains("hf_frame=0")
+}
+
+test "bossbar progress evaluates online health and static modes safely" {
+    assert eval_bossbar_progress_milli("online", 5u64, 20u64, 200u64) == 250u64
+    assert eval_bossbar_progress_milli("online", 25u64, 20u64, 200u64) == 1000u64
+    assert eval_bossbar_progress_milli("online", 5u64, 0u64, 200u64) == 1000u64
+    assert eval_bossbar_progress_milli("health", 1u64, 20u64, 100u64) == 500u64
+    assert eval_bossbar_progress_milli("health", 1u64, 20u64, 0u64) == 0u64
+    assert eval_bossbar_progress_milli("0.42", 1u64, 20u64, 200u64) == 420u64
+    assert eval_bossbar_progress_milli("1.5", 1u64, 20u64, 200u64) == 1000u64
+    assert eval_bossbar_progress_milli("-0.2", 1u64, 20u64, 200u64) == 0u64
+    assert eval_bossbar_progress_milli("bad", 1u64, 20u64, 200u64) == 1000u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_idle_tick_zero_alloc(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+test "idle tick with zero players or off-interval allocates zero bytes" {
+    let ctx = xb_api.HotPluginContext.new("xb_tab")
+    // Zero players even on interval tick 20
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 20u64, 0u64)
+    assert run_idle_tick_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Players online, but off-interval tick 19
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 19u64, 5u64)
+    assert run_idle_tick_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+}
+
+priv fn run_tab_fuzz_ops(ops: [u8]) -> (u64, u64, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_tab")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+    let total_actions: u64 = 0u64
+
+    for idx in 0u64..ops.len() {
+        let step = idx + 1u64
+        let b = ops[idx].to_u64()
+        let op = b % 9u64
+        let pid = (b % 3u64) + 1u64
+        let name = if pid == 1u64 { "Alpha" } else if pid == 2u64 { "Beta" } else { "Gamma" }
+        let op_lvl: u8 = if pid == 1u64 { 2u8 } else { 0u8 }
+
+        if op == 0u64 {
+            let _ = dispatch_join(mut ctx, step * 20u64, 3u64, pid, name, "world", op_lvl, "", "", idx.to_f64(), 64.0, 0.0, 20.0f32)
+        } else if op == 1u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, step * 20u64, 2u64)
+            ctx.actor_id = pid
+            ctx.actor_name = xb_api.own_str(name)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+        } else if op == 2u64 {
+            let ret = dispatch_cmd(mut ctx, step * 20u64, 3u64, pid, name, op_lvl, "/sb toggle")
+            assert ret == xb_api.HOT_RET_CANCEL
+        } else if op == 3u64 {
+            let ret = dispatch_cmd(mut ctx, step * 20u64, 3u64, pid, name, op_lvl, "/bossbar toggle")
+            assert ret == xb_api.HOT_RET_CANCEL
+        } else if op == 4u64 {
+            let ret = dispatch_cmd(mut ctx, step * 20u64, 3u64, pid, name, op_lvl, "/scoreboard objectives list")
+            assert ret == xb_api.HOT_RET_ALLOW
+            assert !ctx.handled_command
+        } else if op == 5u64 {
+            let ret = dispatch_cmd(mut ctx, step * 20u64, 3u64, pid, name, op_lvl, "/bossbar list")
+            assert ret == xb_api.HOT_RET_ALLOW
+            assert !ctx.handled_command
+        } else if op == 6u64 {
+            ctx.prepare_event(xb_api.HOT_EVENT_TICK, step * 20u64, 3u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+        } else if op == 7u64 {
+            let ret = dispatch_cmd(mut ctx, step * 20u64, 3u64, pid, name, op_lvl, "/tab debug")
+            assert ret == xb_api.HOT_RET_CANCEL
+        } else {
+            ctx.prepare_event(xb_api.HOT_EVENT_TICK, step * 20u64 + 7u64, 0u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            assert ctx.actions.is_empty()
+        }
+        total_actions += ctx.actions.len()
+    }
+
+    (tracked_viewer_count(ctx), total_actions, ctx.events_handled)
+}
+
+test "fuzz xb_tab command HUD diff and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(64u64)
+    let r1 = run_tab_fuzz_ops(ops.view_of())
+    let r2 = run_tab_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}

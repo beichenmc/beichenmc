@@ -1,0 +1,800 @@
+/// Server-side enchantment effects evaluated from the shared enchantment
+/// registry (`minecraft:enchantment` effect components).
+namespace xb_server
+
+@derive(Copy, Show)
+pub struct AttrMods {
+    pub add: f64,
+    pub mult_base: f64,
+    pub mult_total: f64,
+}
+
+pub fn amount_at(amounts: [f32], level: i32) -> f32 {
+    if amounts.len() == 0u64 || level < 1i32 {
+        return 0.0f32
+    }
+    let idx = if level.to_u64() > amounts.len() { amounts.len() - 1u64 } else { (level - 1i32).to_u64() }
+    amounts[idx]
+}
+
+fn is_armor_slot_name(n: str) -> bool {
+    n == "head" || n == "chest" || n == "legs" || n == "feet"
+}
+
+pub fn is_armor_item_name(name: str) -> bool {
+    let n = if name.starts_with("minecraft:") { name[10..name.len()] } else { name }
+    n.ends_with("_helmet") || n.ends_with("_chestplate") || n.ends_with("_leggings")
+        || n.ends_with("_boots") || n == "turtle_helmet" || n == "elytra"
+        || n.ends_with("_head") || n == "shield"
+}
+
+fn slot_group_matches(slots: [str], sname: str) -> bool {
+    if sname.is_empty() {
+        return false
+    }
+    for i in 0..slots.len() {
+        let g = slots[i]
+        if g == "any" || g == sname {
+            return true
+        }
+        if g == "hand" && (sname == "mainhand" || sname == "offhand") {
+            return true
+        }
+        if g == "armor" && is_armor_slot_name(sname) {
+            return true
+        }
+    }
+    false
+}
+
+fn sname_for_slot(s: Session, slot_idx: u64) -> str {
+    let main = xb_menu.selected_slot_index(s.inventory)
+    if slot_idx == main {
+        return "mainhand"
+    }
+    if slot_idx == xb_menu.SLOT_OFFHAND {
+        return "offhand"
+    }
+    if slot_idx == xb_menu.SLOT_ARMOR_START {
+        return "head"
+    }
+    if slot_idx == xb_menu.SLOT_ARMOR_START + 1u64 {
+        return "chest"
+    }
+    if slot_idx == xb_menu.SLOT_ARMOR_START + 2u64 {
+        return "legs"
+    }
+    if slot_idx == xb_menu.SLOT_ARMOR_START + 3u64 {
+        return "feet"
+    }
+    ""
+}
+
+fn is_soul_block_name(name: str) -> bool {
+    name.contains("soul_sand") || name.contains("soul_soil")
+}
+
+fn on_soul_speed_block(srv: ServerState, s: Session) -> bool {
+    if s.vitals.gamemode.allows_flying() {
+        return false
+    }
+    let below = block_name_at(srv, s.x, s.y - 0.5, s.z)
+    is_soul_block_name(below)
+}
+
+/// Freezing slowness modifier: `-0.1` per `floor(ticks_frozen / 40)`, capped at 3 steps.
+pub fn freeze_speed_amount(ticks_frozen: u16) -> f64 {
+    let steps = (ticks_frozen / 40u16).to_i32()
+    let capped = if steps > 3i32 { 3i32 } else { steps }
+    -0.1 * capped.to_f64()
+}
+
+/// Accumulates enchantment attribute modifiers for the player's equipment.
+pub fn attr_mods(srv: ServerState, s: Session, attr_name: str) -> AttrMods {
+    let out = AttrMods { add: 0.0, mult_base: 0.0, mult_total: 0.0 }
+    let sel = xb_menu.selected_slot_index(s.inventory)
+    let slots: [u64; 6] = [
+        sel,
+        xb_menu.SLOT_OFFHAND,
+        xb_menu.SLOT_ARMOR_START,
+        xb_menu.SLOT_ARMOR_START + 1u64,
+        xb_menu.SLOT_ARMOR_START + 2u64,
+        xb_menu.SLOT_ARMOR_START + 3u64,
+    ]
+    for si in 0..6u64 {
+        let slot_idx = slots[si]
+        if slot_idx >= s.inventory.slots.len() {
+            continue
+        }
+        let stack = s.inventory.slots[slot_idx]
+        if xb_menu.is_empty(stack) {
+            continue
+        }
+        let sname = sname_for_slot(s, slot_idx)
+        for j in 0..stack.enchants.len() {
+            if stack.enchants.get_view(j) is .Some(e) {
+                let level = e.level.to_i32()
+                if srv.stage7.loot_reg.enchantments.get_def(e.name) is .Some(d) {
+                    if slot_group_matches(d.slots.view_of(), sname) {
+                        for k in 0..d.attr_effects.len() {
+                            if d.attr_effects.get_view(k) is .Some(ae) {
+                                if ae.attribute == attr_name {
+                                    let amt = amount_at(ae.amounts.view_of(), level).to_f64()
+                                    if ae.operation == 0u8 {
+                                        out.add += amt
+                                    } else if ae.operation == 1u8 {
+                                        out.mult_base += amt
+                                    } else {
+                                        out.mult_total += amt
+                                    }
+                                }
+                            }
+                        }
+                        if sname == "feet" && d.soul_speed_move.len() > 0u64 && on_soul_speed_block(srv, s) {
+                            if attr_name == "minecraft:movement_speed" {
+                                out.add += amount_at(d.soul_speed_move.view_of(), level).to_f64()
+                            } else if attr_name == "minecraft:movement_efficiency" {
+                                out.add += 1.0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if attr_name == "minecraft:movement_speed" {
+        out.add += freeze_speed_amount(s.ticks_frozen)
+    }
+    out
+}
+
+pub fn attr_value_with_base(srv: ServerState, s: Session, attr_name: str, base: f64) -> f64 {
+    let m = attr_mods(srv, s, attr_name)
+    let b = base + m.add
+    let r = b + b * m.mult_base
+    r * (1.0 + m.mult_total)
+}
+
+pub fn attr_modifier_list(srv: ServerState, s: Session, attr_name: str) -> Vec<xb_proto.AttributeModifierWire> {
+    let out: Vec<xb_proto.AttributeModifierWire> = []
+    let sel = xb_menu.selected_slot_index(s.inventory)
+    let slots: [u64; 6] = [
+        sel,
+        xb_menu.SLOT_OFFHAND,
+        xb_menu.SLOT_ARMOR_START,
+        xb_menu.SLOT_ARMOR_START + 1u64,
+        xb_menu.SLOT_ARMOR_START + 2u64,
+        xb_menu.SLOT_ARMOR_START + 3u64,
+    ]
+    for si in 0..6u64 {
+        let slot_idx = slots[si]
+        if slot_idx >= s.inventory.slots.len() {
+            continue
+        }
+        let stack = s.inventory.slots[slot_idx]
+        if xb_menu.is_empty(stack) {
+            continue
+        }
+        let sname = sname_for_slot(s, slot_idx)
+        for j in 0..stack.enchants.len() {
+            if stack.enchants.get_view(j) is .Some(e) {
+                let level = e.level.to_i32()
+                if srv.stage7.loot_reg.enchantments.get_def(e.name) is .Some(d) {
+                    if slot_group_matches(d.slots.view_of(), sname) {
+                        for k in 0..d.attr_effects.len() {
+                            if d.attr_effects.get_view(k) is .Some(ae) {
+                                if ae.attribute == attr_name {
+                                    let amt = amount_at(ae.amounts.view_of(), level).to_f64()
+                                    out.push(xb_proto.AttributeModifierWire {
+                                        id: "${ae.id}/$sname",
+                                        amount: amt,
+                                        op: ae.operation.to_i32(),
+                                    })
+                                }
+                            }
+                        }
+                        if sname == "feet" && d.soul_speed_move.len() > 0u64 && on_soul_speed_block(srv, s) {
+                            if attr_name == "minecraft:movement_speed" {
+                                out.push(xb_proto.AttributeModifierWire {
+                                    id: "minecraft:enchantment.soul_speed/feet",
+                                    amount: amount_at(d.soul_speed_move.view_of(), level).to_f64(),
+                                    op: 0,
+                                })
+                            } else if attr_name == "minecraft:movement_efficiency" {
+                                out.push(xb_proto.AttributeModifierWire {
+                                    id: "minecraft:enchantment.soul_speed/feet",
+                                    amount: 1.0,
+                                    op: 0,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if attr_name == "minecraft:movement_speed" {
+        let amt = freeze_speed_amount(s.ticks_frozen)
+        if amt != 0.0 {
+            out.push(xb_proto.AttributeModifierWire {
+                id: "minecraft:freeze_slow",
+                amount: amt,
+                op: 0,
+            })
+        }
+    }
+    move out
+}
+
+pub fn attr_snapshot(
+    srv: ServerState,
+    s: Session,
+    name: str,
+    attr_id: i32,
+    base: f64,
+) -> xb_proto.AttributeSnapshot {
+    xb_proto.AttributeSnapshot {
+        attr_id,
+        base,
+        modifiers: attr_modifier_list(srv, s, name),
+    }
+}
+
+pub fn attr_id_or(srv: ServerState, name: str, fallback: i32) -> i32 {
+    match srv.synced_registries.entry_index("minecraft:attribute", name) {
+        .Some(id) => id.to_i32(),
+        .None => fallback,
+    }
+}
+
+fn hash_mix(h: u64, bits: u64) -> u64 {
+    let x = h ^ bits
+    x.wrapping_mul(1099511628211u64)
+}
+
+pub fn attr_hash(srv: ServerState, s: Session) -> u64 {
+    let h: u64 = 1469598103934665603u64
+    h = hash_mix(h, attr_value_with_base(srv, s, "minecraft:movement_speed", 0.1).to_bits())
+    h = hash_mix(h, attr_value_with_base(srv, s, "minecraft:mining_efficiency", 0.0).to_bits())
+    h = hash_mix(h, attr_value_with_base(srv, s, "minecraft:submerged_mining_speed", 0.2).to_bits())
+    h = hash_mix(h, attr_value_with_base(srv, s, "minecraft:oxygen_bonus", 0.0).to_bits())
+    h = hash_mix(h, attr_value_with_base(srv, s, "minecraft:sneaking_speed", 0.3).to_bits())
+    h = hash_mix(h, attr_value_with_base(srv, s, "minecraft:water_movement_efficiency", 0.0).to_bits())
+    h = hash_mix(h, attr_value_with_base(srv, s, "minecraft:sweeping_damage_ratio", 0.0).to_bits())
+    h = hash_mix(h, attr_value_with_base(srv, s, "minecraft:burning_time", 1.0).to_bits())
+    h = hash_mix(h, attr_value_with_base(srv, s, "minecraft:explosion_knockback_resistance", 0.0).to_bits())
+    h = hash_mix(h, attr_value_with_base(srv, s, "minecraft:movement_efficiency", 0.0).to_bits())
+    h
+}
+
+/// `EnchantmentHelper.getDamageProtection`: real protection EPF from data.
+pub fn damage_protection_epf(srv: ServerState, s: Session, kind: xb_combat.DamageKind) -> u8 {
+    let total: f32 = 0.0f32
+    let sel = xb_menu.selected_slot_index(s.inventory)
+    let slots: [u64; 6] = [
+        sel,
+        xb_menu.SLOT_OFFHAND,
+        xb_menu.SLOT_ARMOR_START,
+        xb_menu.SLOT_ARMOR_START + 1u64,
+        xb_menu.SLOT_ARMOR_START + 2u64,
+        xb_menu.SLOT_ARMOR_START + 3u64,
+    ]
+    for si in 0..6u64 {
+        let slot_idx = slots[si]
+        if slot_idx >= s.inventory.slots.len() {
+            continue
+        }
+        let stack = s.inventory.slots[slot_idx]
+        if xb_menu.is_empty(stack) {
+            continue
+        }
+        let sname = sname_for_slot(s, slot_idx)
+        for j in 0..stack.enchants.len() {
+            if stack.enchants.get_view(j) is .Some(e) {
+                let level = e.level.to_i32()
+                if srv.stage7.loot_reg.enchantments.get_def(e.name) is .Some(d) {
+                    if slot_group_matches(d.slots.view_of(), sname) {
+                        for k in 0..d.protection.len() {
+                            if d.protection.get_view(k) is .Some(p) {
+                                let ok = if p.kind == 0u8 {
+                                    true
+                                } else if p.kind == 1u8 {
+                                    kind == .Explosion
+                                } else if p.kind == 2u8 {
+                                    kind == .Fire || kind == .OnFire || kind == .Lava
+                                } else if p.kind == 3u8 {
+                                    kind == .Arrow || kind == .Trident
+                                } else if p.kind == 4u8 {
+                                    kind == .Fall
+                                } else {
+                                    false
+                                }
+                                if ok {
+                                    total += amount_at(p.amounts.view_of(), level)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if total <= 0.0f32 {
+        return 0u8
+    }
+    if total >= 20.0f32 {
+        return 20u8
+    }
+    total.floor().to_u8()
+}
+
+pub fn breath_oxygen_bonus(srv: ServerState, s: Session) -> f32 {
+    let bonus = attr_value_with_base(srv, s, "minecraft:oxygen_bonus", 0.0)
+    if bonus <= 0.0 {
+        return 0.0f32
+    }
+    bonus.to_f32()
+}
+
+/// True when respiration's oxygen bonus skips this tick's air drain.
+pub fn respiration_skips_air_loss(mut srv: ServerState, s: Session) -> bool {
+    let bonus = breath_oxygen_bonus(srv, s)
+    if bonus <= 0.0f32 {
+        return false
+    }
+    let roll = srv.stage8.rng.next_float()
+    roll >= 1.0f32 / (bonus + 1.0f32)
+}
+
+pub fn has_aqua_affinity(srv: ServerState, s: Session) -> bool {
+    if xb_menu.SLOT_ARMOR_START >= s.inventory.slots.len() {
+        return false
+    }
+    let helm = s.inventory.slots[xb_menu.SLOT_ARMOR_START]
+    if xb_menu.is_empty(helm) {
+        return false
+    }
+    xb_menu.level_of(helm, "minecraft:aqua_affinity") > 0
+}
+
+/// Weapon damage bonus from `minecraft:damage` effects.
+/// `target_class`: 0 generic/player, 1 undead, 2 arthropod, 3 aquatic.
+pub fn weapon_damage_bonus(
+    reg: xb_menu.EnchantmentRegistry,
+    weapon_stack: xb_menu.ItemStack,
+    target_class: u8,
+) -> f32 {
+    let total: f32 = 0.0f32
+    for i in 0..weapon_stack.enchants.len() {
+        if weapon_stack.enchants.get_view(i) is .Some(e) {
+            let level = e.level.to_i32()
+            if reg.get_def(e.name) is .Some(d) {
+                for k in 0..d.damage_bonus.len() {
+                    if d.damage_bonus.get_view(k) is .Some(db) {
+                        let ok = db.kind == 0u8
+                            || (db.kind == 1u8 && (target_class & 1u8) != 0u8)
+                            || (db.kind == 2u8 && (target_class & 2u8) != 0u8)
+                            || (db.kind == 3u8 && (target_class & 4u8) != 0u8)
+                        if ok {
+                            total += amount_at(db.amounts.view_of(), level)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Breach armor-effectiveness delta (negative) for the weapon.
+pub fn weapon_armor_effectiveness(
+    reg: xb_menu.EnchantmentRegistry,
+    weapon_stack: xb_menu.ItemStack,
+) -> f32 {
+    let total: f32 = 0.0f32
+    for i in 0..weapon_stack.enchants.len() {
+        if weapon_stack.enchants.get_view(i) is .Some(e) {
+            let level = e.level.to_i32()
+            if reg.get_def(e.name) is .Some(d) {
+                total += amount_at(d.armor_effectiveness_amounts.view_of(), level)
+            }
+        }
+    }
+    total
+}
+
+/// Density smash damage per fallen block for a mace stack.
+pub fn mace_density_bonus(
+    reg: xb_menu.EnchantmentRegistry,
+    weapon_stack: xb_menu.ItemStack,
+) -> f32 {
+    let total: f32 = 0.0f32
+    for i in 0..weapon_stack.enchants.len() {
+        if weapon_stack.enchants.get_view(i) is .Some(e) {
+            let level = e.level.to_i32()
+            if reg.get_def(e.name) is .Some(d) {
+                total += amount_at(d.smash_amounts.view_of(), level)
+            }
+        }
+    }
+    total
+}
+
+pub fn mace_attack_bonus(
+    reg: xb_menu.EnchantmentRegistry,
+    weapon_name: str,
+    weapon_stack: xb_menu.ItemStack,
+    fall_distance: f64,
+    is_fall_flying: bool,
+) -> f32 {
+    if weapon_name != "minecraft:mace" || is_fall_flying || fall_distance <= 1.5 {
+        return 0.0f32
+    }
+    let curve = if fall_distance <= 3.0 {
+        4.0 * fall_distance
+    } else if fall_distance <= 8.0 {
+        12.0 + 2.0 * (fall_distance - 3.0)
+    } else {
+        22.0 + (fall_distance - 8.0)
+    }
+    let smash = mace_density_bonus(reg, weapon_stack)
+    (curve + smash.to_f64() * fall_distance).to_f32()
+}
+
+pub fn bane_slowness_ticks(
+    reg: xb_menu.EnchantmentRegistry,
+    weapon_stack: xb_menu.ItemStack,
+    target_class: u8,
+) -> i32 {
+    if (target_class & 2u8) == 0u8 {
+        return 0
+    }
+    let ticks: i32 = 0
+    for i in 0..weapon_stack.enchants.len() {
+        if weapon_stack.enchants.get_view(i) is .Some(e) {
+            let level = e.level.to_i32()
+            if reg.get_def(e.name) is .Some(d) {
+                let sec = amount_at(d.bane_slowness_sec.view_of(), level)
+                let t = (sec * 20.0f32).floor().to_i32()
+                if t > ticks {
+                    ticks = t
+                }
+            }
+        }
+    }
+    ticks
+}
+
+pub fn fire_aspect_ticks(
+    reg: xb_menu.EnchantmentRegistry,
+    weapon_stack: xb_menu.ItemStack,
+) -> i32 {
+    let ticks: i32 = 0
+    for i in 0..weapon_stack.enchants.len() {
+        if weapon_stack.enchants.get_view(i) is .Some(e) {
+            let level = e.level.to_i32()
+            if reg.get_def(e.name) is .Some(d) {
+                let sec = amount_at(d.fire_aspect_sec.view_of(), level)
+                let t = (sec * 20.0f32).floor().to_i32()
+                if t > ticks {
+                    ticks = t
+                }
+            }
+        }
+    }
+    ticks
+}
+
+pub fn wind_burst_multiplier(
+    reg: xb_menu.EnchantmentRegistry,
+    weapon_stack: xb_menu.ItemStack,
+) -> f32 {
+    let out: f32 = 0.0f32
+    for i in 0..weapon_stack.enchants.len() {
+        if weapon_stack.enchants.get_view(i) is .Some(e) {
+            let level = e.level.to_i32()
+            if reg.get_def(e.name) is .Some(d) {
+                let v = amount_at(d.wind_burst_knockback.view_of(), level)
+                if v > out {
+                    out = v
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn lunge_impulse_for(
+    reg: xb_menu.EnchantmentRegistry,
+    weapon_stack: xb_menu.ItemStack,
+) -> f32 {
+    let out: f32 = 0.0f32
+    for i in 0..weapon_stack.enchants.len() {
+        if weapon_stack.enchants.get_view(i) is .Some(e) {
+            let level = e.level.to_i32()
+            if reg.get_def(e.name) is .Some(d) {
+                let v = amount_at(d.lunge_impulse.view_of(), level)
+                if v > out {
+                    out = v
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn sword_sweeping_ratio(srv: ServerState, s: Session) -> f32 {
+    attr_value_with_base(srv, s, "minecraft:sweeping_damage_ratio", 0.0).to_f32()
+}
+
+/// Damage class of a mob registry name for smite / bane / impaling.
+pub fn mob_damage_class(reg_name: str) -> u8 {
+    let n = if reg_name.starts_with("minecraft:") { reg_name[10..reg_name.len()] } else { reg_name }
+    let out: u8 = 0u8
+    if n == "zombie" || n == "zombie_villager" || n == "zombie_horse" || n == "husk"
+        || n == "drowned" || n == "skeleton" || n == "stray" || n == "wither_skeleton"
+        || n == "bogged" || n == "phantom" || n == "wither" || n == "skeleton_horse"
+        || n == "zombie_nautilus" || n == "parched" || n == "camel_husk"
+    {
+        out = out | 1u8
+    }
+    if n == "spider" || n == "cave_spider" || n == "bee" || n == "silverfish" || n == "endermite" {
+        out = out | 2u8
+    }
+    if n == "cod" || n == "salmon" || n == "pufferfish" || n == "tropical_fish" || n == "squid"
+        || n == "glow_squid" || n == "dolphin" || n == "turtle" || n == "guardian"
+        || n == "elder_guardian" || n == "axolotl" || n == "nautilus" || n == "tadpole"
+        || n == "drowned"
+    {
+        out = out | 4u8
+    }
+    out
+}
+
+pub fn looting_level_of_stack(stack: xb_menu.ItemStack) -> u8 {
+    let v = xb_menu.level_of(stack, "minecraft:looting")
+    if v <= 0 { 0u8 } else if v > 255 { 255u8 } else { v.to_u8() }
+}
+
+/// Applies the unbreaking `item_damage` roll, then hurts the stack by the
+/// remaining amount. Returns true when the item broke.
+pub fn apply_item_damage(
+    mut srv: ServerState,
+    mut stack: xb_menu.ItemStack,
+    amount: u16,
+) -> bool {
+    if xb_menu.is_empty(stack) || amount == 0u16 || stack.max_damage == 0u16 {
+        return false
+    }
+    let item_name = item_name_by_id(srv, stack.item_id)
+    let armor = is_armor_item_name(item_name)
+    let remaining = amount.to_i32()
+    for i in 0..stack.enchants.len() {
+        if stack.enchants.get_view(i) is .Some(e) {
+            let level = e.level.to_i32()
+            let p = 0.0f32
+            if srv.stage7.loot_reg.enchantments.get_def(e.name) is .Some(d) {
+                if armor && d.unbreaking_armor_chance.len() > 0u64 {
+                    p = amount_at(d.unbreaking_armor_chance.view_of(), level)
+                } else if d.unbreaking_chance.len() > 0u64 {
+                    p = amount_at(d.unbreaking_chance.view_of(), level)
+                }
+            }
+            if p > 0.0f32 && remaining > 0i32 {
+                let removed = 0i32
+                for _ in 0..remaining {
+                    if srv.stage8.rng.next_float() < p {
+                        removed += 1
+                    }
+                }
+                remaining -= removed
+            }
+        }
+    }
+    if remaining <= 0i32 {
+        return false
+    }
+    let hurt = if remaining > 65535i32 { 65535u16 } else { remaining.to_u16() }
+    xb_menu.apply_damage(mut stack, hurt)
+}
+
+/// Rolls thorns on the victim's armour after a hit: returns damage dealt to
+/// the attacker as a float and writes the triggering armour slot into `out_slot`
+/// (the caller passes a Vec<u64> of length 1 to receive the slot).
+pub fn roll_thorns(
+    mut srv: ServerState,
+    mut victim_s: Session,
+    mut out_slot: Vec<u64>,
+) -> f32 needs { xb_net.NetTransport } {
+    if out_slot.len() > 0u64 {
+        out_slot[0] = 0u64
+    }
+    let armor_slots: [u64; 4] = [
+        xb_menu.SLOT_ARMOR_START + 3u64,
+        xb_menu.SLOT_ARMOR_START + 2u64,
+        xb_menu.SLOT_ARMOR_START + 1u64,
+        xb_menu.SLOT_ARMOR_START,
+    ]
+    let total: f32 = 0.0f32
+    for ai in 0..4u64 {
+        let slot = armor_slots[ai]
+        if slot >= victim_s.inventory.slots.len() {
+            continue
+        }
+        let st = xb_menu.clone_stack(victim_s.inventory.slots[slot])
+        if xb_menu.is_empty(st) {
+            continue
+        }
+        for i in 0..st.enchants.len() {
+            if st.enchants.get_view(i) is .Some(e) {
+                let level = e.level.to_i32()
+                let chance = 0.0f32
+                if srv.stage7.loot_reg.enchantments.get_def(e.name) is .Some(d) {
+                    chance = amount_at(d.thorns_chance.view_of(), level)
+                }
+                if chance > 0.0f32 {
+                    let roll = srv.stage8.rng.next_float()
+                    if roll < chance {
+                        let dmg = 1.0f32 + srv.stage8.rng.next_float() * 4.0f32
+                        total += dmg
+                        if out_slot.len() > 0u64 {
+                            out_slot[0] = slot
+                        }
+                        if victim_s.vitals.gamemode == .Survival || victim_s.vitals.gamemode == .Adventure {
+                            let broke = cf_damage_item_slot_session(mut srv, mut victim_s, slot, 2u16)
+                            let _ = broke
+                        }
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Frost walker: replaces water source blocks under the player with frosted ice
+/// when wearing boots with frost walker and standing on the ground.
+pub fn apply_frost_walker(mut srv: ServerState, s: Session) needs { xb_net.NetTransport } {
+    if !s.on_ground || s.vitals.gamemode.allows_flying() || s.sneaking {
+        return
+    }
+    if xb_menu.SLOT_ARMOR_START + 3u64 >= s.inventory.slots.len() {
+        return
+    }
+    let boots = s.inventory.slots[xb_menu.SLOT_ARMOR_START + 3u64]
+    if xb_menu.is_empty(boots) {
+        return
+    }
+    let radius: f32 = 0.0f32
+    for i in 0..boots.enchants.len() {
+        if boots.enchants.get_view(i) is .Some(e) {
+            let level = e.level.to_i32()
+            if srv.stage7.loot_reg.enchantments.get_def(e.name) is .Some(d) {
+                if d.frost_radius.len() > 0u64 {
+                    let r = amount_at(d.frost_radius.view_of(), level)
+                    if r > radius {
+                        radius = r
+                    }
+                }
+            }
+        }
+    }
+    if radius <= 0.0f32 {
+        return
+    }
+    let ice_state: u32 = match srv.block_registry {
+        .Some(reg) => reg.default_state_id("minecraft:frosted_ice") ?? 0u32,
+        .None => 0u32,
+    }
+    if ice_state == 0u32 {
+        return
+    }
+    let r_i = radius.ceil().to_i32()
+    let cx = xb_math.floor_f64(s.x)
+    let cy = xb_math.floor_f64(s.y) - 1i32
+    let cz = xb_math.floor_f64(s.z)
+    let r_sq = radius * radius
+    for dx in (-r_i)..=r_i {
+        for dz in (-r_i)..=r_i {
+            let fx = dx.to_f32()
+            let fz = dz.to_f32()
+            if fx * fx + fz * fz > r_sq {
+                continue
+            }
+            let pos = xb_math.BlockPos.new(cx + dx, cy, cz + dz)
+            let above = xb_math.BlockPos.new(cx + dx, cy + 1i32, cz + dz)
+            let below_state = srv.world.get_block(pos)
+            let below_name = s6_block_name_for_state(srv, below_state)
+            if below_name != "minecraft:water" {
+                continue
+            }
+            let below_fluid = srv.stage6.fluids.table.fluid_of(below_state)
+            if below_fluid.is_empty() || !below_fluid.is_source() {
+                continue
+            }
+            let above_state = srv.world.get_block(above)
+            let above_name = s6_block_name_for_state(srv, above_state)
+            if above_name != "minecraft:air" && above_name != "minecraft:cave_air" {
+                continue
+            }
+            if srv.world.set_block_checked(pos, ice_state) {
+                stage6_on_block_mutated(mut srv, pos, below_state, ice_state)
+            }
+        }
+    }
+}
+
+/// Soul speed durability wear while moving on soul blocks.
+pub fn soul_speed_move_wear(mut srv: ServerState, mut s: Session) needs { xb_net.NetTransport } {
+    if xb_menu.SLOT_ARMOR_START + 3u64 >= s.inventory.slots.len() {
+        return
+    }
+    let boots = s.inventory.slots[xb_menu.SLOT_ARMOR_START + 3u64]
+    if xb_menu.is_empty(boots) || !on_soul_speed_block(srv, s) {
+        return
+    }
+    let chance = 0.0f32
+    for i in 0..boots.enchants.len() {
+        if boots.enchants.get_view(i) is .Some(e) {
+            let level = e.level.to_i32()
+            if srv.stage7.loot_reg.enchantments.get_def(e.name) is .Some(d) {
+                if d.soul_speed_durability_chance.len() > 0u64 {
+                    let c = amount_at(d.soul_speed_durability_chance.view_of(), level)
+                    if c > chance {
+                        chance = c
+                    }
+                }
+            }
+        }
+    }
+    if chance <= 0.0f32 {
+        return
+    }
+    if srv.stage8.rng.next_float() < chance {
+        let broke = cf_damage_item_slot_session(mut srv, mut s, xb_menu.SLOT_ARMOR_START + 3u64, 1u16)
+        let _ = broke
+    }
+}
+
+/// True if `stack` has a curse that prevents dropping on death / armor removal.
+pub fn has_curse(srv: ServerState, stack: xb_menu.ItemStack, name: str) -> bool {
+    xb_menu.level_of(stack, name) > 0
+}
+
+/// Binds the player's armour pieces with curse of binding so container moves
+/// cannot take them off (called by inventory click handlers).
+pub fn binding_curse_blocks_slot(
+    srv: ServerState,
+    inv: xb_menu.PlayerInventory,
+    slot: u64,
+    is_creative: bool,
+) -> bool {
+    if is_creative {
+        return false
+    }
+    if slot < xb_menu.SLOT_ARMOR_START || slot > xb_menu.SLOT_ARMOR_END {
+        return false
+    }
+    let _ = srv
+    let st = inv.slots[slot]
+    if xb_menu.is_empty(st) {
+        return false
+    }
+    xb_menu.level_of(st, "minecraft:binding_curse") > 0
+}
+
+/// Wind burst explosion knockback around the attacker.
+pub fn wind_burst_explosion(
+    mut srv: ServerState,
+    center_eid: i32,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    mult: f32,
+) needs { xb_net.NetTransport } {
+    let dim = match find_conn_by_entity_id(srv, center_eid) {
+        .Some(cid) => s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)),
+        .None => srv.active_dim,
+    }
+    wind_burst(mut srv, dim, cx, cy, cz, 3.5f32, center_eid, mult.to_f64(), .WindSmall)
+}

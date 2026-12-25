@@ -1,0 +1,1033 @@
+/// Vanilla chunk-border `BlendingData` and `Blender` (density alpha/offset
+/// interpolation, biome blending, old-chunk height/density border sampling,
+/// and carving filter). Pure package (`caps: []`).
+namespace xb_worldgen
+
+/// Sentinel value indicating no recorded height or density (`f32::MAX` bits).
+pub const BLEND_NO_VALUE: f32 = 3.4028235e38f32
+
+/// Total blending cell columns per chunk (7 inside + 9 outside).
+pub const BLEND_CELL_COLUMN_COUNT: u64 = 16
+
+const QUARTS_PER_SECTION: i32 = 4
+const CELL_HORIZ_MAX_INSIDE: i32 = 3
+const CELL_HORIZ_MAX_OUTSIDE: i32 = 4
+const CELL_COLUMN_INSIDE_COUNT: i32 = 7
+
+pub const HEIGHT_BLENDING_RANGE_CELLS: i32 = 27
+pub const HEIGHT_BLENDING_RANGE_CHUNKS: i32 = 7
+pub const DENSITY_BLENDING_RANGE_CELLS: i32 = 2
+pub const DENSITY_BLENDING_RANGE_CHUNKS: i32 = 1
+
+/// Bitmask flags for `Direction8` sides in `BlendingData.calculate_from_chunk`.
+pub const BLEND_SIDE_NORTH: u8 = 1u8
+pub const BLEND_SIDE_SOUTH: u8 = 2u8
+pub const BLEND_SIDE_EAST: u8 = 4u8
+pub const BLEND_SIDE_WEST: u8 = 8u8
+pub const BLEND_SIDE_NORTH_EAST: u8 = 16u8
+pub const BLEND_SIDE_NORTH_WEST: u8 = 32u8
+pub const BLEND_SIDE_SOUTH_EAST: u8 = 64u8
+pub const BLEND_SIDE_SOUTH_WEST: u8 = 128u8
+pub const BLEND_SIDE_ALL: u8 = 255u8
+
+/// Inside column index `0..7` for quart coordinates `(x, z)` where `x == 0 || z == 0`.
+pub fn blend_inside_index(x: i32, z: i32) -> u64 {
+    (CELL_HORIZ_MAX_INSIDE - x + z).to_u64()
+}
+
+/// Outside column index `7..16` for border coordinates where `x == 4 || z == 4`.
+pub fn blend_outside_index(x: i32, z: i32) -> u64 {
+    (CELL_COLUMN_INSIDE_COUNT + x + CELL_HORIZ_MAX_OUTSIDE - z).to_u64()
+}
+
+priv fn zero_if_negative(v: i32) -> i32 {
+    if v < 0 { 0 } else { v }
+}
+
+/// Quart X offset (`0..=4`) of blending column `index` (`0..16`).
+pub fn blend_column_x(index: u64) -> i32 {
+    let idx = index.to_i32()
+    if idx < CELL_COLUMN_INSIDE_COUNT {
+        return zero_if_negative(CELL_HORIZ_MAX_INSIDE - idx)
+    }
+    let off = idx - CELL_COLUMN_INSIDE_COUNT
+    CELL_HORIZ_MAX_OUTSIDE - zero_if_negative(CELL_HORIZ_MAX_OUTSIDE - off)
+}
+
+/// Quart Z offset (`0..=4`) of blending column `index` (`0..16`).
+pub fn blend_column_z(index: u64) -> i32 {
+    let idx = index.to_i32()
+    if idx < CELL_COLUMN_INSIDE_COUNT {
+        return zero_if_negative(idx - CELL_HORIZ_MAX_INSIDE)
+    }
+    let off = idx - CELL_COLUMN_INSIDE_COUNT
+    CELL_HORIZ_MAX_OUTSIDE - zero_if_negative(off - CELL_HORIZ_MAX_OUTSIDE)
+}
+
+/// Converts a blended surface height into its corresponding density offset.
+/// Matches exact IEEE-754 double rounding and positive modulo semantics.
+pub fn height_to_offset(height: f64) -> f64 {
+    let target_y = height + 0.5
+    let target_y_mod = (target_y % 8.0 + 8.0) % 8.0
+    let num = 32.0 * (target_y - 128.0)
+        - 3.0 * (target_y - 120.0) * target_y_mod
+        + 3.0 * target_y_mod * target_y_mod
+    let den = 128.0 * (32.0 - 3.0 * target_y_mod)
+    num / den
+}
+
+priv fn blend_no_value_bits() -> u32 {
+    0x7f7fffffu32
+}
+
+@inline(always)
+priv fn is_no_value(v: f32) -> bool {
+    v.to_bits() == blend_no_value_bits()
+}
+
+priv fn floor_div_8(v: i32) -> i32 {
+    let q = v / 8
+    let r = v % 8
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn floor_div_16(v: i32) -> i32 {
+    v >> 4
+}
+
+priv fn length2_f32(x: i32, y: i32) -> f32 {
+    let fx = x.to_f32()
+    let fy = y.to_f32()
+    (fx * fx + fy * fy).sqrt()
+}
+
+priv fn length3_f32(x: i32, y: i32, z: i32) -> f32 {
+    let fx = x.to_f32()
+    let fy = y.to_f32()
+    let fz = z.to_f32()
+    (fx * fx + fy * fy + fz * fz).sqrt()
+}
+
+priv fn make_blend_shift_noise() -> xb_worldgen_noise.NormalNoise {
+    let rng = xb_rng.RandomSource.xoroshiro(42)
+    let amps: Vec<f64> = [1.0, 1.0, 1.0, 0.0]
+    xb_worldgen_noise.NormalNoise.create(mut rng, -3, move amps)
+}
+
+// ---------------------------------------------------------------------------
+// BlendingData
+// ---------------------------------------------------------------------------
+
+/// Per-chunk old-generation blending data stored across 16 border cell columns.
+pub struct BlendingData {
+    pub min_section: i32,
+    pub max_section: i32,
+    pub heights: [f32; 16],
+    pub densities: Vec<Option<Vec<f32>>>,
+    pub biomes: Vec<Option<Vec<u32>>>,
+    pub has_calculated: bool,
+}
+
+priv fn empty_densities() -> Vec<Option<Vec<f32>>> {
+    let out: Vec<Option<Vec<f32>>> = Vec.with_capacity(BLEND_CELL_COLUMN_COUNT)
+    for _ in 0..BLEND_CELL_COLUMN_COUNT {
+        out.push(.None)
+    }
+    out
+}
+
+priv fn empty_biomes() -> Vec<Option<Vec<u32>>> {
+    let out: Vec<Option<Vec<u32>>> = Vec.with_capacity(BLEND_CELL_COLUMN_COUNT)
+    for _ in 0..BLEND_CELL_COLUMN_COUNT {
+        out.push(.None)
+    }
+    out
+}
+
+/// Constructs `BlendingData` from section bounds and optional 16-entry column heights.
+pub fn BlendingData.from_packed(
+    min_section: i32,
+    max_section: i32,
+    heights: Option<[f32]>,
+) -> BlendingData {
+    let hs: [f32; 16] = [std.f32.from_bits(blend_no_value_bits()); 16]
+    if heights is .Some(slice) {
+        let count = if slice.len() < BLEND_CELL_COLUMN_COUNT {
+            slice.len()
+        } else {
+            BLEND_CELL_COLUMN_COUNT
+        }
+        for i in 0..count {
+            hs[i] = slice[i]
+        }
+    }
+    BlendingData {
+        min_section,
+        max_section,
+        heights: hs,
+        densities: empty_densities(),
+        biomes: empty_biomes(),
+        has_calculated: false,
+    }
+}
+
+/// Returns the 16 packed heights if any column has a recorded value, otherwise `.None`.
+pub fn BlendingData.packed_heights(d: BlendingData) -> Option<Vec<f32>> {
+    let any = false
+    for i in 0..BLEND_CELL_COLUMN_COUNT {
+        if !is_no_value(d.heights[i]) {
+            any = true
+        }
+    }
+    if !any {
+        return .None
+    }
+    let out: Vec<f32> = Vec.with_capacity(BLEND_CELL_COLUMN_COUNT)
+    for i in 0..BLEND_CELL_COLUMN_COUNT {
+        out.push(d.heights[i])
+    }
+    .Some(out)
+}
+
+pub fn BlendingData.area_min_y(d: BlendingData) -> i32 {
+    d.min_section * 16
+}
+
+pub fn BlendingData.area_max_y(d: BlendingData) -> i32 {
+    d.max_section * 16 - 1
+}
+
+pub fn BlendingData.min_cell_y(d: BlendingData) -> i32 {
+    d.min_section * 2
+}
+
+pub fn BlendingData.column_min_cell_y(d: BlendingData) -> i32 {
+    d.min_cell_y() + 1
+}
+
+pub fn BlendingData.cells_per_column(d: BlendingData) -> u64 {
+    let span = d.max_section - d.min_section
+    if span <= 0 { 0 } else { (span * 2).to_u64() }
+}
+
+pub fn BlendingData.quarts_per_column(d: BlendingData) -> u64 {
+    let span = d.max_section - d.min_section
+    if span <= 0 { 0 } else { (span * 4).to_u64() }
+}
+
+/// Returns the stored surface height for cell `(cell_x, cell_z)` or `BLEND_NO_VALUE`.
+pub fn BlendingData.get_height(d: BlendingData, cell_x: i32, cell_z: i32) -> f32 {
+    if cell_x == CELL_HORIZ_MAX_OUTSIDE || cell_z == CELL_HORIZ_MAX_OUTSIDE {
+        let idx = blend_outside_index(cell_x, cell_z)
+        if idx < BLEND_CELL_COLUMN_COUNT { d.heights[idx] } else { BLEND_NO_VALUE }
+    } else if cell_x != 0 && cell_z != 0 {
+        BLEND_NO_VALUE
+    } else {
+        let idx = blend_inside_index(cell_x, cell_z)
+        if idx < BLEND_CELL_COLUMN_COUNT { d.heights[idx] } else { BLEND_NO_VALUE }
+    }
+}
+
+priv fn column_density_at(d: BlendingData, index: u64, cell_y: i32) -> f32 {
+    if index >= d.densities.len() {
+        return BLEND_NO_VALUE
+    }
+    let y_idx = cell_y - d.column_min_cell_y()
+    if y_idx < 0 {
+        return BLEND_NO_VALUE
+    }
+    if d.densities[index] is .Some(col) {
+        let yu = y_idx.to_u64()
+        if yu < col.len() {
+            col[yu] * 0.1f32
+        } else {
+            BLEND_NO_VALUE
+        }
+    } else {
+        BLEND_NO_VALUE
+    }
+}
+
+/// Returns the density at cell `(cell_x, cell_y, cell_z)`, scaled by `0.1`, or `BLEND_NO_VALUE`.
+pub fn BlendingData.get_density(d: BlendingData, cell_x: i32, cell_y: i32, cell_z: i32) -> f32 {
+    if cell_y == d.min_cell_y() {
+        0.1f32
+    } else if cell_x == CELL_HORIZ_MAX_OUTSIDE || cell_z == CELL_HORIZ_MAX_OUTSIDE {
+        column_density_at(d, blend_outside_index(cell_x, cell_z), cell_y)
+    } else if cell_x != 0 && cell_z != 0 {
+        BLEND_NO_VALUE
+    } else {
+        column_density_at(d, blend_inside_index(cell_x, cell_z), cell_y)
+    }
+}
+
+/// Copies a column's raw unscaled density vector if computed.
+pub fn BlendingData.column_densities(d: BlendingData, index: u64) -> Option<Vec<f32>> {
+    if index >= d.densities.len() {
+        return .None
+    }
+    if d.densities[index] is .Some(col) {
+        let out: Vec<f32> = Vec.with_capacity(col.len())
+        for i in 0..col.len() {
+            out.push(col[i])
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+/// Copies a column's biome ID vector if computed.
+pub fn BlendingData.column_biomes(d: BlendingData, index: u64) -> Option<Vec<u32>> {
+    if index >= d.biomes.len() {
+        return .None
+    }
+    if d.biomes[index] is .Some(col) {
+        let out: Vec<u32> = Vec.with_capacity(col.len())
+        for i in 0..col.len() {
+            out.push(col[i])
+        }
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+/// Returns all populated `(cell_x, cell_z, height)` entries in canonical column order.
+pub fn BlendingData.collect_heights(
+    d: BlendingData,
+    min_cell_x: i32,
+    min_cell_z: i32,
+) -> Vec<(i32, i32, f32)> {
+    let out: Vec<(i32, i32, f32)> = []
+    for i in 0..BLEND_CELL_COLUMN_COUNT {
+        let h = d.heights[i]
+        if !is_no_value(h) {
+            out.push((min_cell_x + blend_column_x(i), min_cell_z + blend_column_z(i), h))
+        }
+    }
+    out
+}
+
+priv fn is_blend_surface_block(state: u32, blocks: WorldgenBlocks) -> bool {
+    state == blocks.gravel
+        || state == blocks.grass_block
+        || state == blocks.stone
+        || state == blocks.sand
+        || state == blocks.red_sand
+        || state == blocks.snow_block
+        || state == blocks.dirt
+}
+
+priv fn is_blend_ground(state: u32, blocks: WorldgenBlocks) -> bool {
+    if state == blocks.air || blocks.is_fluid(state) || blocks.is_leaves(state) {
+        return false
+    }
+    if state == blocks.oak_log || state == blocks.birch_log || state == blocks.spruce_log {
+        return false
+    }
+    true
+}
+
+priv fn chunk_block_or_air(chunk: xb_world_core.ChunkColumn, lx: i32, wy: i32, lz: i32, air: u32) -> u32 {
+    if wy < chunk.min_y || wy >= chunk.max_y() {
+        air
+    } else {
+        chunk.get_block(lx.to_u64(), wy, lz.to_u64())
+    }
+}
+
+priv fn chunk_biome_at_quart(chunk: xb_world_core.ChunkColumn, lx: i32, wy: i32, lz: i32) -> u32 {
+    let rel = wy - chunk.min_y
+    if rel < 0 {
+        return BIOME_PLAINS
+    }
+    let si = (rel >> 4).to_u64()
+    if si >= chunk.sections.len() {
+        return BIOME_PLAINS
+    }
+    let lqy = ((rel >> 2) & 3).to_u64()
+    let qx = ((lx >> 2) & 3).to_u64()
+    let qz = ((lz >> 2) & 3).to_u64()
+    chunk.sections[si].get_biome(qx, lqy, qz)
+}
+
+priv fn read_ground_sample(
+    chunk: xb_world_core.ChunkColumn,
+    lx: i32,
+    mut y: i32,
+    lz: i32,
+    blocks: WorldgenBlocks,
+) -> f32 {
+    y -= 1
+    let st = chunk_block_or_air(chunk, lx, y, lz, blocks.air)
+    if is_blend_ground(st, blocks) { 1.0f32 } else { -1.0f32 }
+}
+
+priv fn compute_column_height(
+    d: BlendingData,
+    chunk: xb_world_core.ChunkColumn,
+    lx: i32,
+    lz: i32,
+    blocks: WorldgenBlocks,
+) -> i32 {
+    let min_y = d.area_min_y()
+    let y = d.area_max_y()
+    while y > min_y {
+        let st = chunk_block_or_air(chunk, lx, y, lz, blocks.air)
+        if is_blend_surface_block(st, blocks) {
+            return y
+        }
+        y -= 1
+    }
+    min_y
+}
+
+priv fn compute_column_densities(
+    d: BlendingData,
+    chunk: xb_world_core.ChunkColumn,
+    lx: i32,
+    lz: i32,
+    height: i32,
+    blocks: WorldgenBlocks,
+) -> Vec<f32> {
+    let len = d.cells_per_column()
+    let out: Vec<f32> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(-1.0f32)
+    }
+    if len == 0 {
+        return out
+    }
+    let y = d.area_max_y() + 1
+    let last7: f32 = 0.0f32
+    for _ in 0..7 {
+        last7 += read_ground_sample(chunk, lx, mut y, lz, blocks)
+    }
+    let cell_p1 = len - 1
+    loop (cp: u64 = cell_p1) {
+        if cp == 0 { break }
+        let cell = cp - 1
+        let one = read_ground_sample(chunk, lx, mut y, lz, blocks)
+        let cur7: f32 = 0.0f32
+        for _ in 0..7 {
+            cur7 += read_ground_sample(chunk, lx, mut y, lz, blocks)
+        }
+        out[cell] = (last7 + one + cur7) / 15.0f32
+        last7 = cur7
+        continue(cell)
+    }
+    let highest = floor_div_8(height) - d.column_min_cell_y()
+    if highest >= 0 && highest.to_u64() < len - 1 {
+        let h = highest.to_u64()
+        let raw_mod = (height.to_f32() + 0.5f32) % 8.0f32
+        let in_cell = (if raw_mod < 0.0f32 { raw_mod + 8.0f32 } else { raw_mod }) / 8.0f32
+        let safe_in = if in_cell < 1.0e-6f32 { 1.0e-6f32 } else { in_cell }
+        let amplitude = (1.0f32 - safe_in) / safe_in
+        let mx = (if amplitude > 1.0f32 { amplitude } else { 1.0f32 }) * 0.25f32
+        out[h + 1] = -amplitude / mx
+        out[h] = 1.0f32 / mx
+    }
+    out
+}
+
+priv fn compute_column_biomes(
+    d: BlendingData,
+    chunk: xb_world_core.ChunkColumn,
+    lx: i32,
+    lz: i32,
+) -> Vec<u32> {
+    let qlen = d.quarts_per_column()
+    let out: Vec<u32> = Vec.with_capacity(qlen)
+    let base_y = d.area_min_y()
+    for q in 0..qlen {
+        let wy = base_y + q.to_i32() * 4
+        out.push(chunk_biome_at_quart(chunk, lx, wy, lz))
+    }
+    out
+}
+
+priv fn fill_blend_column(
+    mut d: BlendingData,
+    index: u64,
+    chunk: xb_world_core.ChunkColumn,
+    lx: i32,
+    lz: i32,
+    blocks: WorldgenBlocks,
+) {
+    if is_no_value(d.heights[index]) {
+        d.heights[index] = compute_column_height(d, chunk, lx, lz, blocks).to_f32()
+    }
+    let h = xb_math.floor_f32(d.heights[index])
+    d.densities[index] = .Some(compute_column_densities(d, chunk, lx, lz, h, blocks))
+    d.biomes[index] = .Some(compute_column_biomes(d, chunk, lx, lz))
+}
+
+/// Computes border heights, densities, and biome columns from an old `ChunkColumn`.
+pub fn BlendingData.calculate_from_chunk(
+    mut d: BlendingData,
+    chunk: xb_world_core.ChunkColumn,
+    sides_mask: u8,
+    blocks: WorldgenBlocks,
+) {
+    if d.has_calculated {
+        return
+    }
+    let has_n = (sides_mask & BLEND_SIDE_NORTH) != 0u8
+    let has_s = (sides_mask & BLEND_SIDE_SOUTH) != 0u8
+    let has_e = (sides_mask & BLEND_SIDE_EAST) != 0u8
+    let has_w = (sides_mask & BLEND_SIDE_WEST) != 0u8
+    let has_ne = (sides_mask & BLEND_SIDE_NORTH_EAST) != 0u8
+    let has_nw = (sides_mask & BLEND_SIDE_NORTH_WEST) != 0u8
+    let has_se = (sides_mask & BLEND_SIDE_SOUTH_EAST) != 0u8
+
+    if has_n || has_w || has_nw {
+        fill_blend_column(mut d, blend_inside_index(0, 0), chunk, 0, 0, blocks)
+    }
+    if has_n {
+        for i in 1..QUARTS_PER_SECTION.to_u64() {
+            let ii = i.to_i32()
+            fill_blend_column(mut d, blend_inside_index(ii, 0), chunk, ii * 4, 0, blocks)
+        }
+    }
+    if has_w {
+        for i in 1..QUARTS_PER_SECTION.to_u64() {
+            let ii = i.to_i32()
+            fill_blend_column(mut d, blend_inside_index(0, ii), chunk, 0, ii * 4, blocks)
+        }
+    }
+    if has_e {
+        for i in 1..QUARTS_PER_SECTION.to_u64() {
+            let ii = i.to_i32()
+            fill_blend_column(
+                mut d,
+                blend_outside_index(CELL_HORIZ_MAX_OUTSIDE, ii),
+                chunk,
+                15,
+                ii * 4,
+                blocks,
+            )
+        }
+    }
+    if has_s {
+        for i in 0..QUARTS_PER_SECTION.to_u64() {
+            let ii = i.to_i32()
+            fill_blend_column(
+                mut d,
+                blend_outside_index(ii, CELL_HORIZ_MAX_OUTSIDE),
+                chunk,
+                ii * 4,
+                15,
+                blocks,
+            )
+        }
+    }
+    if has_e && has_ne {
+        fill_blend_column(
+            mut d,
+            blend_outside_index(CELL_HORIZ_MAX_OUTSIDE, 0),
+            chunk,
+            15,
+            0,
+            blocks,
+        )
+    }
+    if has_e && has_s && has_se {
+        fill_blend_column(
+            mut d,
+            blend_outside_index(CELL_HORIZ_MAX_OUTSIDE, CELL_HORIZ_MAX_OUTSIDE),
+            chunk,
+            15,
+            15,
+            blocks,
+        )
+    }
+    d.has_calculated = true
+}
+
+/// Duplicates a `BlendingData` value.
+pub fn BlendingData.clone_data(d: BlendingData) -> BlendingData {
+    let ds: Vec<Option<Vec<f32>>> = Vec.with_capacity(d.densities.len())
+    for i in 0..d.densities.len() {
+        ds.push(d.column_densities(i))
+    }
+    let bs: Vec<Option<Vec<u32>>> = Vec.with_capacity(d.biomes.len())
+    for i in 0..d.biomes.len() {
+        bs.push(d.column_biomes(i))
+    }
+    BlendingData {
+        min_section: d.min_section,
+        max_section: d.max_section,
+        heights: d.heights,
+        densities: ds,
+        biomes: bs,
+        has_calculated: d.has_calculated,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CarvingFilter & Blender
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Show)
+pub struct OldCube {
+    pub offset_x: f64,
+    pub offset_z: f64,
+    pub center_y: f64,
+    pub radius_y: f64,
+}
+
+pub fn OldCube.new(step_x: i32, step_z: i32, min_section: i32, max_section: i32) -> OldCube {
+    let min_y = (min_section * 16).to_f64()
+    let radius_y = ((max_section - min_section) * 16).to_f64() / 2.0
+    OldCube {
+        offset_x: (step_x * 16).to_f64(),
+        offset_z: (step_z * 16).to_f64(),
+        center_y: min_y + radius_y,
+        radius_y,
+    }
+}
+
+pub fn OldCube.distance(c: OldCube, x: f64, y: f64, z: f64) -> f64 {
+    let dx = (x - 8.0 - c.offset_x).abs() - 8.0
+    let dy = (y - c.center_y).abs() - c.radius_y
+    let dz = (z - 8.0 - c.offset_z).abs() - 8.0
+    let cdx = if dx > 0.0 { dx } else { 0.0 }
+    let cdy = if dy > 0.0 { dy } else { 0.0 }
+    let cdz = if dz > 0.0 { dz } else { 0.0 }
+    (cdx * cdx + cdy * cdy + cdz * cdz).sqrt()
+}
+
+/// Filter suppressing carver writes within 4 blocks of old-generation chunks.
+pub struct CarvingFilter {
+    pub cubes: Vec<OldCube>,
+    pub shift_noise: xb_worldgen_noise.NormalNoise,
+}
+
+pub fn CarvingFilter.test(f: CarvingFilter, x: i32, y: i32, z: i32) -> bool {
+    let fx = x.to_f64()
+    let fy = y.to_f64()
+    let fz = z.to_f64()
+    let sx = fx + 0.5 + f.shift_noise.sample(fx, fy, fz) * 4.0
+    let sy = fy + 0.5 + f.shift_noise.sample(fy, fz, fx) * 4.0
+    let sz = fz + 0.5 + f.shift_noise.sample(fz, fx, fy) * 4.0
+    let closest = std.f64.INFINITY
+    for i in 0..f.cubes.len() {
+        let dist = f.cubes[i].distance(sx, sy, sz)
+        if dist < closest {
+            closest = dist
+        }
+    }
+    closest < 4.0
+}
+
+/// One neighbor entry stored in `Blender` in deterministic insertion order.
+pub struct BlenderEntry {
+    pub chunk_x: i32,
+    pub chunk_z: i32,
+    pub data: BlendingData,
+}
+
+/// Buffered alpha/offset quart grid computed once per chunk volume.
+pub struct BlendOutput {
+    pub min_cell_x: i32,
+    pub min_cell_z: i32,
+    pub cell_count_x: i32,
+    pub cell_count_z: i32,
+    pub alphas: Vec<f32>,
+    pub offsets: Vec<f32>,
+}
+
+pub fn BlendOutput.cell_counts(o: BlendOutput) -> (i32, i32) {
+    (o.cell_count_x, o.cell_count_z)
+}
+
+pub fn BlendOutput.min_cells(o: BlendOutput) -> (i32, i32) {
+    (o.min_cell_x, o.min_cell_z)
+}
+
+/// Vanilla chunk-border blender holding nearby old-generation height, density, and biome data.
+pub struct Blender {
+    pub entries: Vec<BlenderEntry>,
+    pub density_indices: Vec<u64>,
+    pub index_by_pos: Map<i64, u64>,
+    pub cubes: Vec<OldCube>,
+    pub shift_noise: xb_worldgen_noise.NormalNoise,
+}
+
+pub fn Blender.empty() -> Blender {
+    Blender {
+        entries: [],
+        density_indices: [],
+        index_by_pos: Map.new(),
+        cubes: [],
+        shift_noise: make_blend_shift_noise(),
+    }
+}
+
+pub fn Blender.is_empty(b: Blender) -> bool {
+    b.entries.len() == 0 && b.cubes.len() == 0
+}
+
+/// Builds a `Blender` around `(center_x, center_z)` from caller-supplied `(chunk_x, chunk_z, data)` records.
+pub fn Blender.from_neighbors(
+    center_x: i32,
+    center_z: i32,
+    move neighbors: Vec<(i32, i32, BlendingData)>,
+) -> Blender {
+    let entries: Vec<BlenderEntry> = []
+    let density_indices: Vec<u64> = []
+    let index_by_pos: Map<i64, u64> = Map.new()
+    let cubes: Vec<OldCube> = []
+    let max_dist_sq = (HEIGHT_BLENDING_RANGE_CHUNKS + 1) * (HEIGHT_BLENDING_RANGE_CHUNKS + 1)
+
+    for i in 0..neighbors.len() {
+        let cx = neighbors[i].0
+        let cz = neighbors[i].1
+        let min_sec = neighbors[i].2.min_section
+        let max_sec = neighbors[i].2.max_section
+        let dx = cx - center_x
+        let dz = cz - center_z
+        if dx * dx + dz * dz > max_dist_sq {
+            continue
+        }
+        if dx.abs() > HEIGHT_BLENDING_RANGE_CHUNKS || dz.abs() > HEIGHT_BLENDING_RANGE_CHUNKS {
+            continue
+        }
+        let key = xb_math.ChunkPos.new(cx, cz).pack_long()
+        if index_by_pos.contains(key) {
+            continue
+        }
+        let slot = entries.len()
+        if dx.abs() <= 1 && dz.abs() <= 1 {
+            cubes.push(OldCube.new(dx, dz, min_sec, max_sec))
+        }
+        if dx.abs() <= DENSITY_BLENDING_RANGE_CHUNKS && dz.abs() <= DENSITY_BLENDING_RANGE_CHUNKS {
+            density_indices.push(slot)
+        }
+        index_by_pos.insert(key, slot)
+        entries.push(BlenderEntry {
+            chunk_x: cx,
+            chunk_z: cz,
+            data: neighbors[i].2.clone_data(),
+        })
+    }
+
+    Blender {
+        entries,
+        density_indices,
+        index_by_pos,
+        cubes,
+        shift_noise: make_blend_shift_noise(),
+    }
+}
+
+pub fn Blender.has_carving_filter(b: Blender) -> bool {
+    b.cubes.len() > 0
+}
+
+/// Tests whether `(local_x, world_y, local_z)` is protected from carving near old chunks.
+pub fn Blender.is_carving_blocked(b: Blender, local_x: i32, world_y: i32, local_z: i32) -> bool {
+    if b.cubes.len() == 0 {
+        return false
+    }
+    let fx = local_x.to_f64()
+    let fy = world_y.to_f64()
+    let fz = local_z.to_f64()
+    let sx = fx + 0.5 + b.shift_noise.sample(fx, fy, fz) * 4.0
+    let sy = fy + 0.5 + b.shift_noise.sample(fy, fz, fx) * 4.0
+    let sz = fz + 0.5 + b.shift_noise.sample(fz, fx, fy) * 4.0
+    let closest = std.f64.INFINITY
+    for i in 0..b.cubes.len() {
+        let dist = b.cubes[i].distance(sx, sy, sz)
+        if dist < closest {
+            closest = dist
+        }
+    }
+    closest < 4.0
+}
+
+priv fn lookup_height_entry(b: Blender, cx: i32, cz: i32, cell_x: i32, cell_z: i32) -> f32 {
+    let key = xb_math.ChunkPos.new(cx, cz).pack_long()
+    match b.index_by_pos.lookup(key) {
+        .Some(slot) => b.entries[slot].data.get_height(cell_x - (cx << 2), cell_z - (cz << 2)),
+        .None => BLEND_NO_VALUE,
+    }
+}
+
+priv fn lookup_density_entry(
+    b: Blender,
+    cx: i32,
+    cz: i32,
+    cell_x: i32,
+    cell_y: i32,
+    cell_z: i32,
+) -> f32 {
+    let key = xb_math.ChunkPos.new(cx, cz).pack_long()
+    match b.index_by_pos.lookup(key) {
+        .Some(slot) => b.entries[slot].data.get_density(cell_x - (cx << 2), cell_y, cell_z - (cz << 2)),
+        .None => BLEND_NO_VALUE,
+    }
+}
+
+priv fn resolve_height_value(b: Blender, cell_x: i32, cell_z: i32) -> f32 {
+    let chunk_x = cell_x >> 2
+    let chunk_z = cell_z >> 2
+    let min_x = (cell_x & 3) == 0
+    let min_z = (cell_z & 3) == 0
+    let val = lookup_height_entry(b, chunk_x, chunk_z, cell_x, cell_z)
+    if is_no_value(val) {
+        if min_x && min_z {
+            val = lookup_height_entry(b, chunk_x - 1, chunk_z - 1, cell_x, cell_z)
+        }
+        if is_no_value(val) {
+            if min_x {
+                val = lookup_height_entry(b, chunk_x - 1, chunk_z, cell_x, cell_z)
+            }
+            if is_no_value(val) && min_z {
+                val = lookup_height_entry(b, chunk_x, chunk_z - 1, cell_x, cell_z)
+            }
+        }
+    }
+    val
+}
+
+priv fn resolve_density_value(b: Blender, cell_x: i32, cell_y: i32, cell_z: i32) -> f32 {
+    let chunk_x = cell_x >> 2
+    let chunk_z = cell_z >> 2
+    let min_x = (cell_x & 3) == 0
+    let min_z = (cell_z & 3) == 0
+    let val = lookup_density_entry(b, chunk_x, chunk_z, cell_x, cell_y, cell_z)
+    if is_no_value(val) {
+        if min_x && min_z {
+            val = lookup_density_entry(b, chunk_x - 1, chunk_z - 1, cell_x, cell_y, cell_z)
+        }
+        if is_no_value(val) {
+            if min_x {
+                val = lookup_density_entry(b, chunk_x - 1, chunk_z, cell_x, cell_y, cell_z)
+            }
+            if is_no_value(val) && min_z {
+                val = lookup_density_entry(b, chunk_x, chunk_z - 1, cell_x, cell_y, cell_z)
+            }
+        }
+    }
+    val
+}
+
+/// Computes `(alpha, height_offset)` at `(block_x, block_z)` for terrain blending.
+pub fn Blender.blend_offset_and_factor(b: Blender, block_x: i32, block_z: i32) -> (f32, f32) {
+    if b.entries.len() == 0 {
+        return (1.0f32, 0.0f32)
+    }
+    let cell_x = block_x >> 2
+    let cell_z = block_z >> 2
+    let fixed = resolve_height_value(b, cell_x, cell_z)
+    if !is_no_value(fixed) {
+        return (0.0f32, height_to_offset(fixed.to_f64()).to_f32())
+    }
+
+    let total_weight = 0.0
+    let weighted_heights = 0.0
+    let closest_dist = std.f64.INFINITY
+    let max_range = HEIGHT_BLENDING_RANGE_CELLS.to_f64()
+
+    for ei in 0..b.entries.len() {
+        let min_cx = b.entries[ei].chunk_x << 2
+        let min_cz = b.entries[ei].chunk_z << 2
+        for ci in 0..BLEND_CELL_COLUMN_COUNT {
+            let h = b.entries[ei].data.heights[ci]
+            if is_no_value(h) {
+                continue
+            }
+            let tx = min_cx + blend_column_x(ci)
+            let tz = min_cz + blend_column_z(ci)
+            let dist = length2_f32(cell_x - tx, cell_z - tz).to_f64()
+            if dist <= max_range {
+                if dist < closest_dist {
+                    closest_dist = dist
+                }
+                let w = 1.0 / (dist * dist * dist * dist)
+                weighted_heights += h.to_f64() * w
+                total_weight += w
+            }
+        }
+    }
+
+    if closest_dist == std.f64.INFINITY {
+        return (1.0f32, 0.0f32)
+    }
+    let avg_height = weighted_heights / total_weight
+    let alpha = xb_math.clamp_f64(closest_dist / (HEIGHT_BLENDING_RANGE_CELLS + 1).to_f64(), 0.0, 1.0)
+    let smooth = 3.0 * alpha * alpha - 2.0 * alpha * alpha * alpha
+    (smooth.to_f32(), height_to_offset(avg_height).to_f32())
+}
+
+/// Computes `(alpha, offset)` across a volume of quart columns.
+pub fn Blender.blend_offset_and_factor_volume(
+    b: Blender,
+    min_block_x: i32,
+    max_block_x: i32,
+    min_block_z: i32,
+    max_block_z: i32,
+) -> BlendOutput {
+    let min_cell_x = min_block_x >> 2
+    let min_cell_z = min_block_z >> 2
+    let max_cell_x = (max_block_x >> 2) + 1
+    let max_cell_z = (max_block_z >> 2) + 1
+    let count_x = max_cell_x - min_cell_x + 1
+    let count_z = max_cell_z - min_cell_z + 1
+    let total = (count_x * count_z).to_u64()
+    let alphas: Vec<f32> = Vec.with_capacity(total)
+    let offsets: Vec<f32> = Vec.with_capacity(total)
+    for cz in 0..count_z.to_u64() {
+        for cx in 0..count_x.to_u64() {
+            let (a, o) = b.blend_offset_and_factor(
+                (min_cell_x + cx.to_i32()) << 2,
+                (min_cell_z + cz.to_i32()) << 2,
+            )
+            alphas.push(a)
+            offsets.push(o)
+        }
+    }
+    BlendOutput {
+        min_cell_x,
+        min_cell_z,
+        cell_count_x: count_x,
+        cell_count_z: count_z,
+        alphas,
+        offsets,
+    }
+}
+
+/// Blends density value `noise_value` at `(block_x, block_y, block_z)` against nearby old chunks.
+pub fn Blender.blend_density(
+    b: Blender,
+    block_x: i32,
+    block_y: i32,
+    block_z: i32,
+    noise_value: f32,
+) -> f32 {
+    if b.density_indices.len() == 0 {
+        return noise_value
+    }
+    let cell_x = block_x >> 2
+    let cell_y = block_y / 8
+    let cell_z = block_z >> 2
+    let fixed = resolve_density_value(b, cell_x, cell_y, cell_z)
+    if !is_no_value(fixed) {
+        return fixed
+    }
+
+    let total_weight = 0.0
+    let weighted_densities = 0.0
+    let closest_dist = std.f64.INFINITY
+    let max_range = DENSITY_BLENDING_RANGE_CELLS.to_f64()
+
+    for di in 0..b.density_indices.len() {
+        let slot = b.density_indices[di]
+        let min_cx = b.entries[slot].chunk_x << 2
+        let min_cz = b.entries[slot].chunk_z << 2
+        let min_cy = b.entries[slot].data.column_min_cell_y()
+        let cols_len = b.entries[slot].data.cells_per_column().to_i32()
+        let y_lo = cell_y - 1 - min_cy
+        if y_lo < 0 { y_lo = 0 }
+        let y_hi = cell_y + 1 - min_cy
+        if y_hi > cols_len { y_hi = cols_len }
+        for ci in 0..BLEND_CELL_COLUMN_COUNT {
+            if b.entries[slot].data.densities[ci] is .Some(col) {
+                let tx = min_cx + blend_column_x(ci)
+                let tz = min_cz + blend_column_z(ci)
+                let yi = y_lo
+                while yi < y_hi {
+                    let yu = yi.to_u64()
+                    if yu < col.len() {
+                        let ty = yi + min_cy
+                        let dens = (col[yu] * 0.1f32).to_f64()
+                        let dist = length3_f32(cell_x - tx, (cell_y - ty) * 2, cell_z - tz).to_f64()
+                        if dist <= max_range {
+                            if dist < closest_dist {
+                                closest_dist = dist
+                            }
+                            let w = 1.0 / (dist * dist * dist * dist)
+                            weighted_densities += dens * w
+                            total_weight += w
+                        }
+                    }
+                    yi += 1
+                }
+            }
+        }
+    }
+
+    if closest_dist == std.f64.INFINITY {
+        return noise_value
+    }
+    let avg_density = weighted_densities / total_weight
+    let alpha = xb_math.clamp_f64(closest_dist / 3.0, 0.0, 1.0)
+    (avg_density + alpha * (noise_value.to_f64() - avg_density)).to_f32()
+}
+
+/// Returns the blended biome ID at quart `(quart_x, quart_y, quart_z)`, or `.None` to keep new biome.
+pub fn Blender.blend_biome(b: Blender, quart_x: i32, quart_y: i32, quart_z: i32) -> Option<u32> {
+    if b.entries.len() == 0 {
+        return .None
+    }
+    let closest_dist = std.f32.INFINITY
+    let closest_biome: Option<u32> = .None
+    let max_range = HEIGHT_BLENDING_RANGE_CELLS.to_f32()
+
+    for ei in 0..b.entries.len() {
+        let min_cx = b.entries[ei].chunk_x << 2
+        let min_cz = b.entries[ei].chunk_z << 2
+        let area_min_q = b.entries[ei].data.area_min_y() >> 2
+        let area_max_q = b.entries[ei].data.area_max_y() >> 2
+        if quart_y < area_min_q || quart_y > area_max_q {
+            continue
+        }
+        let qi = (quart_y - area_min_q).to_u64()
+        for ci in 0..BLEND_CELL_COLUMN_COUNT {
+            if b.entries[ei].data.biomes[ci] is .Some(col) {
+                if qi < col.len() {
+                    let tx = min_cx + blend_column_x(ci)
+                    let tz = min_cz + blend_column_z(ci)
+                    let dist = length2_f32(quart_x - tx, quart_z - tz)
+                    if dist <= max_range && dist < closest_dist {
+                        closest_dist = dist
+                        closest_biome = .Some(col[qi])
+                    }
+                }
+            }
+        }
+    }
+
+    if closest_dist == std.f32.INFINITY {
+        return .None
+    }
+    let shift = (b.shift_noise.sample(quart_x.to_f64(), 0.0, quart_z.to_f64()) * 12.0).to_f32()
+    let alpha = xb_math.clamp_f32(
+        (closest_dist + shift) / (HEIGHT_BLENDING_RANGE_CELLS + 1).to_f32(),
+        0.0f32,
+        1.0f32,
+    )
+    if alpha > 0.5f32 { .None } else { closest_biome }
+}
+
+pub fn BlendOutput.alpha(o: BlendOutput, b: Blender, block_x: i32, block_z: i32) -> f32 {
+    let rx = (block_x >> 2) - o.min_cell_x
+    let rz = (block_z >> 2) - o.min_cell_z
+    if rx >= 0 && rz >= 0 && rx < o.cell_count_x && rz < o.cell_count_z {
+        o.alphas[(rx + rz * o.cell_count_x).to_u64()]
+    } else {
+        b.blend_offset_and_factor(block_x, block_z).0
+    }
+}
+
+pub fn BlendOutput.offset(o: BlendOutput, b: Blender, block_x: i32, block_z: i32) -> f32 {
+    let rx = (block_x >> 2) - o.min_cell_x
+    let rz = (block_z >> 2) - o.min_cell_z
+    if rx >= 0 && rz >= 0 && rx < o.cell_count_x && rz < o.cell_count_z {
+        o.offsets[(rx + rz * o.cell_count_x).to_u64()]
+    } else {
+        b.blend_offset_and_factor(block_x, block_z).1
+    }
+}

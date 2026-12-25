@@ -1,0 +1,2544 @@
+/// Vanilla MC 26.4 mob AI ticking, combat damage, boss phases, breeding, taming,
+/// leashing, vehicle mounting, and zero-alloc SoA physics/timer hot loop.
+namespace xb_mobs
+
+pub const CREEPER_IGNITE_DIST: f64 = 3.0
+pub const CREEPER_CANCEL_DIST: f64 = 7.0
+pub const CREEPER_FUSE_TICKS: u8 = 30u8
+pub const CREEPER_EXPLOSION_RADIUS: f32 = 3.0f32
+
+pub const MOB_ATTACK_COOLDOWN_TICKS: u8 = 20u8
+pub const MOB_RANGED_COOLDOWN_TICKS: u8 = 40u8
+pub const MOB_RANGED_RANGE: f64 = 15.0
+
+pub const WARDEN_ANGRY_THRESHOLD: u16 = 80u16
+pub const WARDEN_MAX_ANGER: u16 = 150u16
+pub const WARDEN_SONIC_RANGE: f64 = 15.0
+pub const WARDEN_SONIC_DAMAGE: f32 = 10.0f32
+pub const WARDEN_SONIC_COOLDOWN: u8 = 40u8
+
+pub const WITHER_REGEN_INTERVAL: u64 = 20
+pub const WITHER_REGEN_AMOUNT: f32 = 1.0f32
+pub const DRAGON_PHASE_INTERVAL: u64 = 200
+pub const DRAGON_CIRCLE_RADIUS: f64 = 24.0
+
+pub const LEASH_PULL_DIST: f64 = 6.0
+pub const LEASH_BREAK_DIST: f64 = 10.0
+pub const BREED_DIST: f64 = 3.0
+pub const BREED_COOLDOWN_TICKS: u16 = 6000u16
+pub const BABY_AGE_TICKS: i32 = -24000
+pub const PATH_RECOMPUTE_INTERVAL: u64 = 10
+pub const NEUTRAL_ANGER_TICKS: u16 = 400u16
+
+/// Minimal player spatial snapshot passed into mob AI and natural spawning.
+@derive(Copy, Show)
+pub struct PlayerSnapshot {
+    pub entity_id: u32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub alive: bool,
+    pub wears_gold: bool,
+}
+
+pub fn PlayerSnapshot.new(entity_id: u32, x: f64, y: f64, z: f64) -> PlayerSnapshot {
+    PlayerSnapshot { entity_id, x, y, z, alive: true, wears_gold: false }
+}
+
+/// Gameplay event emitted during `step_mobs_tick`.
+pub enum MobTickEvent {
+    MeleeHit {
+        attacker_id: u32,
+        target_id: u32,
+        damage: f32,
+    }
+    RangedShot {
+        attacker_id: u32,
+        target_id: u32,
+        kind: MobKind,
+        origin: (f64, f64, f64),
+        target_pos: (f64, f64, f64),
+    }
+    CreeperExplode {
+        entity_id: u32,
+        pos: (f64, f64, f64),
+        radius: f32,
+        powered: bool,
+    }
+    CreeperSwell {
+        entity_id: u32,
+        pos: (f64, f64, f64),
+        primed: bool,
+    }
+    WardenSonicBoom {
+        warden_id: u32,
+        target_id: u32,
+        origin: (f64, f64, f64),
+        target_pos: (f64, f64, f64),
+        damage: f32,
+    }
+    EvokerSpell {
+        attacker_id: u32,
+        target_id: u32,
+        origin: (f64, f64, f64),
+        target_pos: (f64, f64, f64),
+        spell: u8,
+    }
+    DragonFireball {
+        attacker_id: u32,
+        target_id: u32,
+        origin: (f64, f64, f64),
+        target_pos: (f64, f64, f64),
+    }
+    MobDied {
+        entity_id: u32,
+        kind: MobKind,
+        pos: (f64, f64, f64),
+        killer_id: u32,
+        xp: u32,
+        drops: Vec<xb_menu.ItemStack>,
+    }
+    MobBred {
+        baby_id: u32,
+        kind: MobKind,
+        pos: (f64, f64, f64),
+        parent_a: u32,
+        parent_b: u32,
+    }
+    MobDespawned {
+        entity_id: u32,
+    }
+    LeashBroken {
+        entity_id: u32,
+        holder_id: u32,
+    }
+}
+
+/// Collected events produced by one mob simulation tick.
+pub struct MobTickEvents {
+    pub events: Vec<MobTickEvent>,
+}
+
+pub fn MobTickEvents.new() -> MobTickEvents {
+    MobTickEvents { events: [] }
+}
+
+pub fn MobTickEvents.len(e: MobTickEvents) -> u64 {
+    e.events.len()
+}
+
+pub fn MobTickEvents.melee_hit_count(e: MobTickEvents) -> u64 {
+    let n: u64 = 0
+    for i in 0..e.events.len() {
+        if e.events[i] is .MeleeHit { .. } {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn MobTickEvents.ranged_shot_count(e: MobTickEvents) -> u64 {
+    let n: u64 = 0
+    for i in 0..e.events.len() {
+        if e.events[i] is .RangedShot { .. } {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn MobTickEvents.creeper_explode_count(e: MobTickEvents) -> u64 {
+    let n: u64 = 0
+    for i in 0..e.events.len() {
+        if e.events[i] is .CreeperExplode { .. } {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn MobTickEvents.sonic_boom_count(e: MobTickEvents) -> u64 {
+    let n: u64 = 0
+    for i in 0..e.events.len() {
+        if e.events[i] is .WardenSonicBoom { .. } {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn MobTickEvents.death_count(e: MobTickEvents) -> u64 {
+    let n: u64 = 0
+    for i in 0..e.events.len() {
+        if e.events[i] is .MobDied { .. } {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn MobTickEvents.birth_count(e: MobTickEvents) -> u64 {
+    let n: u64 = 0
+    for i in 0..e.events.len() {
+        if e.events[i] is .MobBred { .. } {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn MobTickEvents.despawn_count(e: MobTickEvents) -> u64 {
+    let n: u64 = 0
+    for i in 0..e.events.len() {
+        if e.events[i] is .MobDespawned { .. } {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Outcome returned by `damage_mob`.
+pub struct DamageMobOutcome {
+    pub applied: bool,
+    /// False when the hit only topped up the previous one inside the invulnerability window.
+    pub fresh: bool,
+    pub died: bool,
+    pub final_damage: f32,
+    pub remaining_hp: f32,
+    pub xp: u32,
+    pub drops: Vec<xb_menu.ItemStack>,
+    pub provoked: bool,
+}
+
+priv fn ignored_damage(hp: f32) -> DamageMobOutcome {
+    DamageMobOutcome {
+        applied: false,
+        fresh: false,
+        died: false,
+        final_damage: 0.0f32,
+        remaining_hp: hp,
+        xp: 0u32,
+        drops: [],
+        provoked: false,
+    }
+}
+
+@derive(Copy)
+priv struct EnvHurtResult {
+    applied: bool,
+    died: bool,
+    hp: f32,
+}
+
+/// Applies one environmental damage hit to a mob row, updating its hurt window,
+/// health, hurt timer and alive flag without structural mutation.
+priv fn mob_follow_range(mobs: MobWorld, eid: u32, kind: MobKind) -> f64 {
+    mobs.follow_range_override.lookup(eid) ?? mob_spec(kind).follow_range
+}
+
+priv fn mob_move_speed(mobs: MobWorld, eid: u32, kind: MobKind) -> f64 {
+    mobs.movement_speed_override.lookup(eid) ?? mob_spec(kind).movement_speed
+}
+
+pub fn mob_armor_profile(mobs: MobWorld, eid: u32, spec: MobSpec) -> xb_combat.ArmorProfile {
+    let extra = mobs.equipment_armor.lookup(eid) ?? (0.0f32, 0.0f32)
+    xb_combat.ArmorProfile.new(spec.armor + extra.0, extra.1, 0.0f32, 0u8, 0u8)
+}
+
+priv fn mob_env_hurt(
+    mut mobs: MobWorld,
+    entity_id: u32,
+    row: u64,
+    raw_damage: f32,
+    hurt_kind: xb_combat.DamageKind,
+) -> EnvHurtResult {
+    let .Some(mob_kind) = mobs.kind_of(entity_id) else {
+        return EnvHurtResult { applied: false, died: false, hp: 0.0f32 }
+    }
+    let hp: f32 = 0.0f32
+    let max_hp: f32 = 0.0f32
+    {
+        let v = mobs.hot.view_of()
+        if row >= mobs.hot.len() || !v.alive[row] {
+            return EnvHurtResult { applied: false, died: false, hp: 0.0f32 }
+        }
+        hp = v.hp[row]
+        max_hp = v.max_hp[row]
+    }
+    let spec = mob_spec(mob_kind)
+    let win_inv: u8 = match mobs.hurt_window.lookup(entity_id) {
+        .Some(w) => w.0,
+        .None => 0u8,
+    }
+    let win_last: f32 = match mobs.hurt_window.lookup(entity_id) {
+        .Some(w) => w.1,
+        .None => 0.0f32,
+    }
+    let hs = xb_combat.HurtState {
+        health: hp,
+        max_health: max_hp,
+        absorption: 0.0f32,
+        invuln_ticks: win_inv,
+        last_hurt_raw: win_last,
+        has_totem: false,
+        shield_blocking: false,
+        shield_cooldown_ticks: 0u16,
+        is_creative_or_spectator: false,
+    }
+    let armor = mob_armor_profile(mobs, entity_id, spec)
+    let res = xb_combat.apply_hurt_with_iframes(hs, raw_damage, hurt_kind, armor, .None)
+    if !res.applied {
+        return EnvHurtResult { applied: false, died: false, hp }
+    }
+    mobs.hurt_window.insert(entity_id, (res.new_invuln_ticks, res.new_last_hurt_raw))
+    let v = mobs.hot.view_of_mut()
+    v.hp[row] = res.new_health
+    v.hurt_time[row] = 10u8
+    if res.died {
+        v.alive[row] = false
+    }
+    EnvHurtResult { applied: true, died: res.died, hp: res.new_health }
+}
+
+priv fn roll_mob_drops(
+    kind: MobKind,
+    killed_by_player: bool,
+    on_fire: bool,
+    loot_reg: xb_loot.LootTableRegistry,
+    mut rng: xb_loot.LootRandom,
+) -> Vec<xb_menu.ItemStack> {
+    let spec = mob_spec(kind)
+    let drops: Vec<xb_menu.ItemStack> = []
+    if spec.loot_table_id.is_empty() {
+        return drops
+    }
+    if loot_reg.get_view(spec.loot_table_id).is_none() {
+        return drops
+    }
+    let ctx = xb_loot.LootContext.default()
+    ctx.killed_by_player = killed_by_player
+    ctx.on_fire = on_fire
+    xb_loot.roll_loot(loot_reg, spec.loot_table_id, ctx, .None, mut rng, mut drops)
+    drops
+}
+
+/// Adds anger to a Warden (`0..=150`). Activates aggro against `target_id` when anger >= 80.
+pub fn add_warden_anger(
+    mut mobs: MobWorld,
+    warden_id: u32,
+    amount: u16,
+    target_id: u32,
+) -> u16 {
+    let .Some(row) = mobs.id_to_row.lookup(warden_id) else { return 0u16 }
+    let prev = mobs.warden_anger.lookup(warden_id) ?? 0u16
+    let sum = prev.to_u32() + amount.to_u32()
+    let next = if sum > WARDEN_MAX_ANGER.to_u32() { WARDEN_MAX_ANGER } else { sum.to_u16() }
+    mobs.warden_anger.insert(warden_id, next)
+    if next >= WARDEN_ANGRY_THRESHOLD && target_id != 0u32 {
+        let v = mobs.hot.view_of_mut()
+        v.target_entity_id[row] = target_id
+        v.anger_ticks[row] = NEUTRAL_ANGER_TICKS
+    }
+    next
+}
+
+/// Pushes a mob along `(dir_x, dir_z)`: half of its present speed is kept, and a mob on the ground
+/// is lifted. Knockback resistance weakens the push.
+pub fn MobWorld.knockback(mut mobs: MobWorld, entity_id: u32, strength: f64, dir_x: f64, dir_z: f64) {
+    let .Some(row) = mobs.id_to_row.lookup(entity_id) else { return }
+    let .Some(kind) = mobs.kind_of(entity_id) else { return }
+    let power = strength * (1.0 - knockback_resistance(kind))
+    if power <= 0.0 {
+        return
+    }
+    let len = (dir_x * dir_x + dir_z * dir_z).sqrt()
+    let ux = if len > 1.0e-5 { dir_x / len } else { 0.0 }
+    let uz = if len > 1.0e-5 { dir_z / len } else { 0.0 }
+    let v = mobs.hot.view_of_mut()
+    v.vx[row] = v.vx[row] / 2.0 + ux * power
+    v.vz[row] = v.vz[row] / 2.0 + uz * power
+    if v.on_ground[row] {
+        let up = v.vy[row] / 2.0 + power
+        v.vy[row] = if up > 0.4 { 0.4 } else { up }
+        v.on_ground[row] = false
+    }
+}
+
+/// The `knockback_resistance` attribute each kind has by default.
+priv fn knockback_resistance(kind: MobKind) -> f64 {
+    match kind {
+        .IronGolem | .Warden => 1.0,
+        .Ravager => 0.75,
+        .Hoglin | .Zoglin => 0.6,
+        _ => 0.0,
+    }
+}
+
+/// Applies damage to `entity_id` with armor mitigation, hurt i-frames, knockback,
+/// neutral provocation, Warden anger, and `xb_loot` death drops + XP.
+pub fn damage_mob(
+    mut mobs: MobWorld,
+    entity_id: u32,
+    raw_damage: f32,
+    kind: xb_combat.DamageKind,
+    attacker_id: u32,
+    attacker_x: f64,
+    attacker_z: f64,
+    loot_reg: xb_loot.LootTableRegistry,
+    mut rng: xb_loot.LootRandom,
+) -> DamageMobOutcome {
+    let .Some(row) = mobs.id_to_row.lookup(entity_id) else { return ignored_damage(0.0f32) }
+    if row >= mobs.hot.len() {
+        return ignored_damage(0.0f32)
+    }
+
+    let mob_kind: MobKind = .Cow
+    let hp: f32 = 0.0f32
+    let max_hp: f32 = 0.0f32
+    let mx: f64 = 0.0
+    let mz: f64 = 0.0
+    {
+        let v = mobs.hot.view_of()
+        if !v.alive[row] {
+            return ignored_damage(0.0f32)
+        }
+        let .Some(mk) = MobKind.from_id(v.kind_id[row]) else { return ignored_damage(v.hp[row]) }
+        mob_kind = mk
+        hp = v.hp[row]
+        max_hp = v.max_hp[row]
+        mx = v.x[row]
+        mz = v.z[row]
+    }
+
+    let spec = mob_spec(mob_kind)
+    if mob_kind == .Wither {
+        let st0: WitherMemory = match mobs.wither_state.lookup(entity_id) {
+            .Some(s) => s,
+            .None => WitherMemory.new(entity_id.cast_signed().to_i64()),
+        }
+        let immune = false
+        if kind == .Fire || kind == .OnFire || kind == .Lava {
+            immune = true
+        }
+        if st0.invul > 0 && kind != .Void {
+            immune = true
+        }
+        if hp <= max_hp / 2.0f32 && (kind == .Arrow || kind == .Trident) {
+            immune = true
+        }
+        if attacker_id != 0u32 {
+            if mobs.kind_of(attacker_id) is .Some(ak) {
+                if ak == .Wither || ak == .Zombie || ak == .Drowned || ak == .ZombifiedPiglin
+                    || ak == .ZombieVillager || ak == .Skeleton || ak == .Stray
+                    || ak == .WitherSkeleton || ak == .Phantom {
+                    immune = true
+                }
+            }
+        }
+        if immune {
+            return ignored_damage(hp)
+        }
+        let st1 = st0
+        if st1.destroy_blocks <= 0 {
+            st1.destroy_blocks = 20
+        }
+        st1.idle_b += 3
+        st1.idle_c += 3
+        if attacker_id != 0u32 {
+            st1.last_hurt_by = attacker_id.cast_signed()
+        }
+        mobs.wither_state.insert(entity_id, st1)
+    }
+    let invuln_ticks: u8 = match mobs.hurt_window.lookup(entity_id) {
+        .Some(win) => win.0,
+        .None => 0u8,
+    }
+    let last_hurt_raw: f32 = match mobs.hurt_window.lookup(entity_id) {
+        .Some(win) => win.1,
+        .None => 0.0f32,
+    }
+    let hurt_state = xb_combat.HurtState {
+        health: hp,
+        max_health: max_hp,
+        absorption: 0.0f32,
+        invuln_ticks,
+        last_hurt_raw,
+        has_totem: false,
+        shield_blocking: false,
+        shield_cooldown_ticks: 0u16,
+        is_creative_or_spectator: false,
+    }
+    let armor = mob_armor_profile(mobs, entity_id, spec)
+    let eff_resist = mobs.effect_resist.lookup(entity_id) ?? 1.0f32
+    let freeze_mul: f32 = if kind == .Freeze && (mob_kind == .Strider || mob_kind == .Blaze || mob_kind == .MagmaCube) {
+        5.0f32
+    } else {
+        1.0f32
+    }
+    let adj_raw = std.f32.max(0.0f32, raw_damage * freeze_mul * eff_resist)
+    let res = xb_combat.apply_hurt_with_iframes(hurt_state, adj_raw, kind, armor, .None)
+    if !res.applied {
+        return ignored_damage(hp)
+    }
+    mobs.hurt_window.insert(entity_id, (res.new_invuln_ticks, res.new_last_hurt_raw))
+
+    let provoked = false
+    let pending_attacker = 0u32
+    if res.knockback_allowed && attacker_id != 0u32 && !spec.is_boss && !spec.is_vehicle {
+        mobs.knockback(entity_id, 0.4, mx - attacker_x, mz - attacker_z)
+    }
+    {
+        let v = mobs.hot.view_of_mut()
+        v.hp[row] = res.new_health
+        v.hurt_time[row] = 10u8
+        v.no_action_ticks[row] = 0u32
+        if attacker_id != 0u32 && MobKind.is_neutral(mob_kind) {
+            if mob_kind == .Piglin {
+                pending_attacker = attacker_id
+            } else {
+                v.target_entity_id[row] = attacker_id
+                v.anger_ticks[row] = NEUTRAL_ANGER_TICKS
+            }
+            provoked = true
+        }
+        if res.died {
+            v.alive[row] = false
+        }
+    }
+    if pending_attacker != 0u32 {
+        mobs.provoked_pending.insert(entity_id, pending_attacker)
+    }
+
+    if mob_kind == .Warden && attacker_id != 0u32 && !res.died {
+        let _ = add_warden_anger(mut mobs, entity_id, 35u16, attacker_id)
+        provoked = true
+    }
+
+    if res.died {
+        if mob_kind == .Wither {
+            if mobs.pos_of(entity_id) is .Some((dx, dy, dz)) {
+                mobs.wither_deaths.push((entity_id, dx, dy, dz))
+            } else {
+                mobs.wither_deaths.push((entity_id, mx, 0.0, mz))
+            }
+        }
+        let on_fire = (mobs.fire_ticks.lookup(entity_id) ?? 0i32) > 0 && !spec.fire_immune
+        let drops = roll_mob_drops(mob_kind, attacker_id != 0u32, on_fire, loot_reg, mut rng)
+        let _ = mobs.despawn_mob(entity_id)
+        return DamageMobOutcome {
+            applied: true,
+            fresh: res.knockback_allowed,
+            died: true,
+            final_damage: res.final_damage,
+            remaining_hp: 0.0f32,
+            xp: spec.xp_reward,
+            drops,
+            provoked,
+        }
+    }
+
+    DamageMobOutcome {
+        applied: true,
+        fresh: res.knockback_allowed,
+        died: false,
+        final_damage: res.final_damage,
+        remaining_hp: res.new_health,
+        xp: 0u32,
+        drops: [],
+        provoked,
+    }
+}
+
+/// Attempts to tame a `Wolf`, `Cat`, or `Horse` for `owner_id`.
+/// Marks the mob `persistent = true` on success.
+pub fn try_tame_mob(
+    mut mobs: MobWorld,
+    entity_id: u32,
+    owner_id: u32,
+    mut rng: xb_loot.LootRandom,
+) -> bool {
+    if mobs.tame_owners.contains(entity_id) {
+        return false
+    }
+    let .Some(row) = mobs.id_to_row.lookup(entity_id) else { return false }
+    let kind: MobKind = .Cow
+    {
+        let v = mobs.hot.view_of()
+        let .Some(k) = MobKind.from_id(v.kind_id[row]) else { return false }
+        kind = k
+    }
+    if !MobKind.is_tameable(kind) {
+        return false
+    }
+    let chance = if kind == .Horse { 2 } else { 3 }
+    if rng.next_int_bounded(chance) == 0 {
+        mobs.tame_owners.insert(entity_id, owner_id)
+        let v = mobs.hot.view_of_mut()
+        v.persistent[row] = true
+        v.target_entity_id[row] = 0u32
+        v.anger_ticks[row] = 0u16
+        true
+    } else {
+        false
+    }
+}
+
+pub fn is_tamed_by(mobs: MobWorld, entity_id: u32, owner_id: u32) -> bool {
+    if mobs.tame_owners.lookup(entity_id) is .Some(o) {
+        o == owner_id
+    } else {
+        false
+    }
+}
+
+/// Attaches a lead from `holder_id` to `entity_id`. Rejects bosses and vehicles.
+pub fn attach_leash(mut mobs: MobWorld, entity_id: u32, holder_id: u32) -> bool {
+    let .Some(kind) = mobs.kind_of(entity_id) else { return false }
+    let spec = mob_spec(kind)
+    if spec.is_boss || spec.is_vehicle {
+        return false
+    }
+    mobs.leashed_to.insert(entity_id, holder_id)
+    true
+}
+
+pub fn detach_leash(mut mobs: MobWorld, entity_id: u32) -> bool {
+    mobs.leashed_to.remove(entity_id).is_some()
+}
+
+/// Mounts `rider_id` onto `vehicle_id` (any existing mob, including boats and minecarts).
+pub fn mount_vehicle(mut mobs: MobWorld, rider_id: u32, vehicle_id: u32) -> bool {
+    if rider_id == vehicle_id {
+        return false
+    }
+    if !mobs.contains(vehicle_id) {
+        return false
+    }
+    mobs.rider_of.insert(rider_id, vehicle_id)
+    true
+}
+
+/// True for the `Animal` subclasses that alter the second seat offset of a full boat
+/// (`AbstractBoat.calculatePassengerBodyYRot` / `isAnimal`).
+pub fn kind_is_animal(kind: MobKind) -> bool {
+    match kind {
+        .Armadillo | .Axolotl | .Bee | .Camel | .CamelHusk | .Cat | .Chicken | .Cow | .Donkey
+        | .Fox | .Frog | .Goat | .HappyGhast | .Hoglin | .Horse | .Llama | .Mooshroom | .Mule
+        | .Nautilus | .Ocelot | .Panda | .Parrot | .Pig | .PolarBear | .Rabbit | .Sheep | .Sniffer
+        | .SkeletonHorse | .Strider | .TraderLlama | .Turtle | .Wolf | .ZombieHorse
+        | .ZombieNautilus => true,
+        _ => false,
+    }
+}
+
+/// Passenger seat offset from the vehicle's feet (`Entity.positionRider` /
+/// `getPassengerAttachmentPoint` for boats, minecarts and the mob attachments).
+pub fn passenger_seat_offset(
+    kind: MobKind,
+    vehicle_name: str,
+    height: f64,
+    yaw: f32,
+    passenger_index: u64,
+    passenger_count: u64,
+    passenger_is_animal: bool,
+) -> (f64, f64, f64) {
+    let height_f = height.to_f32()
+    let h = height_f.to_f64()
+    if kind == .Boat {
+        let chest = vehicle_name.contains("chest_boat") || vehicle_name.contains("chest_raft")
+        let raft = vehicle_name.ends_with("_raft")
+        let offset0: f64 = if chest { 0.15 } else { 0.0 }
+        let offset = offset0
+        if passenger_count > 1u64 {
+            offset = if passenger_index == 0u64 { 0.2 } else { -0.6 }
+            if passenger_is_animal {
+                offset += 0.2
+            }
+        }
+        let ride = if raft {
+            (height_f * 0.8888889f32).to_f64()
+        } else {
+            (height_f / 3.0f32).to_f64()
+        }
+        let angle = -yaw * 0.017453292f32
+        let f = xb_math.cos_f32(angle).to_f64()
+        let g = xb_math.sin_f32(angle).to_f64()
+        return (offset * g, ride, offset * f)
+    }
+    if kind == .Minecart {
+        return (0.0, 0.1875, 0.0)
+    }
+    let point: (f64, f64, f64) = match kind {
+        .Horse => (0.0, 1.44375f32.to_f64(), 0.0),
+        .Donkey | .Mule => (0.0, (height_f + 0.03125f32).to_f64(), -0.3125),
+        .SkeletonHorse | .ZombieHorse => (0.0, (height_f - 0.25f32).to_f64(), 0.0),
+        .Llama | .TraderLlama => (0.0, 1.37, -0.3),
+        .HappyGhast => {
+            let idx = if passenger_index < 4u64 { passenger_index } else { 3u64 }
+            if idx == 0u64 {
+                (0.0, 4.0, 1.7)
+            } else if idx == 1u64 {
+                (-1.7, 4.0, 0.0)
+            } else if idx == 2u64 {
+                (0.0, 4.0, -1.7)
+            } else {
+                (1.7, 4.0, 0.0)
+            }
+        },
+        .Camel | .CamelHusk => {
+            let forward: f64 = if passenger_count > 1u64 && passenger_index > 0u64 { -0.7 } else { 0.5 }
+            (0.0, (height_f - 0.375f32).to_f64(), forward)
+        },
+        _ => (0.0, h, 0.0),
+    }
+    let angle = -yaw * 0.017453292f32
+    let f = xb_math.cos_f32(angle).to_f64()
+    let g = xb_math.sin_f32(angle).to_f64()
+    (point.0 * f + point.2 * g, point.1, point.2 * f - point.0 * g)
+}
+
+pub fn dismount_vehicle(mut mobs: MobWorld, rider_id: u32) -> bool {
+    mobs.rider_of.remove(rider_id).is_some()
+}
+
+pub fn rider_vehicle(mobs: MobWorld, rider_id: u32) -> Option<u32> {
+    mobs.rider_of.lookup(rider_id)
+}
+
+/// True when `eid` is listed in the signed `NoAI` entity-ID set slice.
+priv fn mob_no_ai(no_ai_ids: [i32], eid: u32) -> bool {
+    let signed = eid.cast_signed()
+    for i in 0..no_ai_ids.len() {
+        if no_ai_ids[i] == signed {
+            return true
+        }
+    }
+    false
+}
+
+/// Zero-allocation hot SoA pass advancing cooldowns, hurt timers, love/breed timers, anger timers,
+/// age ticks, and `no_action_ticks`.
+pub fn step_mob_timers(mut mobs: MobWorld) {
+    let empty_dims: Map<i32, u8> = Map.new()
+    step_mob_timers_dim(mut mobs, -1, empty_dims)
+}
+
+priv fn step_mob_timers_dim(
+    mut mobs: MobWorld,
+    dim_filter: i32,
+    dims: Map<i32, u8>,
+) {
+    let n = mobs.hot.len()
+    let has_dims = !dims.is_empty()
+    let v = mobs.hot.view_of_mut()
+    for i in 0..n {
+        if !v.alive[i] {
+            continue
+        }
+        if dim_filter >= 0 && has_dims {
+            let ed = dims.lookup(v.entity_id[i].cast_signed()) ?? 0u8
+            if ed.to_i32() != dim_filter {
+                continue
+            }
+        }
+        if v.hurt_time[i] > 0u8 {
+            v.hurt_time[i] -= 1u8
+        }
+        if v.attack_cooldown[i] > 0u8 {
+            v.attack_cooldown[i] -= 1u8
+        }
+        if v.love_ticks[i] > 0u16 {
+            v.love_ticks[i] -= 1u16
+        }
+        if v.breed_cooldown[i] > 0u16 {
+            v.breed_cooldown[i] -= 1u16
+        }
+        if v.anger_ticks[i] > 0u16 {
+            v.anger_ticks[i] -= 1u16
+            if v.anger_ticks[i] == 0u16 {
+                v.target_entity_id[i] = 0u32
+            }
+        }
+        if v.age_ticks[i] < 0 {
+            v.age_ticks[i] += 1
+        }
+        v.no_action_ticks[i] += 1u32
+    }
+    if !mobs.hurt_window.is_empty() {
+        {
+            let keys = mobs.hurt_window.keys_view()
+            let buf = std.mem.replace(mut mobs.hurt_keys_buf, [])
+            buf.clear()
+            for i in 0..keys.len() {
+                buf.push(keys[i])
+            }
+            mobs.hurt_keys_buf = move buf
+        }
+        let buf = std.mem.replace(mut mobs.hurt_keys_buf, [])
+        for i in 0..buf.len() {
+            let k = buf[i]
+            if mobs.hurt_window.lookup(k) is .Some(win) {
+                if win.0 > 0u8 {
+                    let next = win.0 - 1u8
+                    if next == 0u8 {
+                        let _ = mobs.hurt_window.remove(k)
+                    } else {
+                        mobs.hurt_window.insert(k, (next, win.1))
+                    }
+                }
+            }
+        }
+        buf.clear()
+        mobs.hurt_keys_buf = move buf
+    }
+}
+
+priv fn nearest_blue_sheep(mobs: MobWorld, x: f64, y: f64, z: f64) -> Option<(u32, f64, f64, f64)> {
+    let v = mobs.hot.view_of()
+    let best: Option<(u32, f64, f64, f64)> = .None
+    let best_d2 = 1.0e18f64
+    for i in 0..mobs.hot.len() {
+        if !v.alive[i] { continue }
+        let id = v.entity_id[i]
+        if mobs.blue_sheep.lookup(id) is .None { continue }
+        let dx = v.x[i] - x
+        let dy = v.y[i] - y
+        let dz = v.z[i] - z
+        if dx < -16.0 || dx > 16.0 || dy < -4.0 || dy > 4.0 || dz < -16.0 || dz > 16.0 {
+            continue
+        }
+        let d2 = dx * dx + dy * dy + dz * dz
+        if best is .None || d2 < best_d2 {
+            best_d2 = d2
+            best = .Some((id, v.x[i], v.y[i], v.z[i]))
+        }
+    }
+    best
+}
+
+priv fn count_mob_kind_near(mobs: MobWorld, kind: MobKind, x: f64, y: f64, z: f64, r: f64) -> u64 {
+    let r2 = r * r
+    let n: u64 = 0u64
+    let v = mobs.hot.view_of()
+    for i in 0..mobs.hot.len() {
+        if !v.alive[i] { continue }
+        if v.kind_id[i] != kind.to_id() { continue }
+        let dx = v.x[i] - x
+        let dy = v.y[i] - y
+        let dz = v.z[i] - z
+        if dx * dx + dy * dy + dz * dz <= r2 {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn find_nearest_player(
+    players: [PlayerSnapshot],
+    x: f64,
+    y: f64,
+    z: f64,
+    max_dist: f64,
+) -> Option<(u32, f64, f64, f64, f64)> {
+    let best_d2 = max_dist * max_dist
+    let best: Option<(u32, f64, f64, f64, f64)> = .None
+    for i in 0..players.len() {
+        let p = players[i]
+        if !p.alive {
+            continue
+        }
+        let dx = p.x - x
+        let dy = p.y - y
+        let dz = p.z - z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 <= best_d2 {
+            best_d2 = d2
+            best = .Some((p.entity_id, p.x, p.y, p.z, d2))
+        }
+    }
+    best
+}
+
+/// Nearest living player not wearing gold armor (Piglin target selection).
+priv fn find_nearest_non_gold_player(
+    players: [PlayerSnapshot],
+    x: f64,
+    y: f64,
+    z: f64,
+    max_dist: f64,
+) -> Option<(u32, f64, f64, f64, f64)> {
+    let best_d2 = max_dist * max_dist
+    let best: Option<(u32, f64, f64, f64, f64)> = .None
+    for i in 0..players.len() {
+        let p = players[i]
+        if !p.alive || p.wears_gold {
+            continue
+        }
+        let dx = p.x - x
+        let dy = p.y - y
+        let dz = p.z - z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 <= best_d2 {
+            best_d2 = d2
+            best = .Some((p.entity_id, p.x, p.y, p.z, d2))
+        }
+    }
+    best
+}
+
+/// Nearest living mob of a type a hostile mob hunts (villagers, iron golems).
+priv fn find_nearest_target_mob(
+    mobs: MobWorld,
+    self_eid: u32,
+    self_kind: MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+    max_dist: f64,
+) -> Option<(u32, f64, f64, f64, f64)> {
+    let hunts_villager = self_kind == .Zombie || self_kind == .Drowned || self_kind == .ZombifiedPiglin
+    let hunts_endermite = self_kind == .Enderman
+    if !hunts_villager && !hunts_endermite {
+        return .None
+    }
+    let best_d2 = max_dist * max_dist
+    let best: Option<(u32, f64, f64, f64, f64)> = .None
+    let v = mobs.hot.view_of()
+    let n = mobs.hot.len()
+    for i in 0..n {
+        if !v.alive[i] {
+            continue
+        }
+        let eid = v.entity_id[i]
+        if eid == self_eid {
+            continue
+        }
+        let .Some(ok) = MobKind.from_id(v.kind_id[i]) else { continue }
+        if hunts_endermite {
+            if ok != .Endermite {
+                continue
+            }
+        } else if ok != .Villager && ok != .IronGolem {
+            continue
+        }
+        let dx = v.x[i] - x
+        let dy = v.y[i] - y
+        let dz = v.z[i] - z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 <= best_d2 {
+            best_d2 = d2
+            best = .Some((eid, v.x[i], v.y[i], v.z[i], d2))
+        }
+    }
+    best
+}
+
+/// Target of an always-hostile mob: the one it already hunts while that stays in range, else a new
+/// one. A mob without a target looks for one every second tick and then one time in five.
+/// True when the mob's box, widened sideways by its arm length, touches the target's box.
+priv fn melee_in_reach(
+    mobs: MobWorld,
+    spec: MobSpec,
+    x: f64,
+    y: f64,
+    z: f64,
+    target: u32,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+) -> bool {
+    let tw = 0.6
+    let th = 1.8
+    if mobs.kind_of(target) is .Some(tk) {
+        let ts = mob_spec(tk)
+        tw = ts.width
+        th = ts.height
+    }
+    let side = (spec.width + tw) * 0.5 + 0.8284271247461903
+    let dx = x - tx
+    let dz = z - tz
+    dx < side && dx > -side && dz < side && dz > -side
+        && y < ty + th && ty < y + spec.height
+}
+
+priv fn hunted_target_gated(
+    mut mobs: MobWorld,
+    world: xb_world_core.WorldMap,
+    node_table: xb_ai.PathNodeTable,
+    players: [PlayerSnapshot],
+    eid: u32,
+    kind: MobKind,
+    target_id: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    has_villager_or_golem: bool,
+    has_endermite: bool,
+) -> Option<(u32, f64, f64, f64, f64)> {
+    let range = mob_spec(kind).follow_range
+    if target_id != 0u32 {
+        if lookup_player(players, target_id) is .Some(p) {
+            let dx = p.x - x
+            let dy = p.y - y
+            let dz = p.z - z
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 <= range * range {
+                return .Some((p.entity_id, p.x, p.y, p.z, d2))
+            }
+        } else if lookup_mob_target(mobs, target_id, x, y, z) is .Some(t) {
+            if t.4 <= range * range {
+                return .Some(t)
+            }
+        }
+    }
+    // Match Vanilla's `NearestAttackableTargetGoal` per-entity `LegacyRandom` 1/10 roll per tick.
+    let mob_rng = mobs.entity_rng.lookup(eid) ?? xb_rng.LegacyRandom.new(mob_rng_seed(eid))
+    let roll = mob_rng.next_int_bounded(10)
+    mobs.entity_rng.insert(eid, mob_rng)
+    if roll != 0 {
+        return .None
+    }
+    if !players.is_empty() {
+        if find_nearest_player(players, x, y, z, range) is .Some(p) {
+            if xb_ai.has_line_of_sight(world, node_table, x, y + 1.5, z, p.1, p.2 + 1.5, p.3) {
+                return .Some(p)
+            }
+        }
+    }
+    if kind == .Enderman {
+        if !has_endermite { return .None }
+    } else if !has_villager_or_golem {
+        return .None
+    }
+    find_nearest_target_mob(mobs, eid, kind, x, y, z, range)
+}
+
+priv fn hunted_target(
+    mobs: MobWorld,
+    world: xb_world_core.WorldMap,
+    node_table: xb_ai.PathNodeTable,
+    players: [PlayerSnapshot],
+    eid: u32,
+    kind: MobKind,
+    target_id: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    current_tick: u64,
+) -> Option<(u32, f64, f64, f64, f64)> {
+    let range = mob_spec(kind).follow_range
+    if target_id != 0u32 {
+        if lookup_player(players, target_id) is .Some(p) {
+            let dx = p.x - x
+            let dy = p.y - y
+            let dz = p.z - z
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 <= range * range {
+                return .Some((p.entity_id, p.x, p.y, p.z, d2))
+            }
+        } else if lookup_mob_target(mobs, target_id, x, y, z) is .Some(t) {
+            if t.4 <= range * range {
+                return .Some(t)
+            }
+        }
+    }
+    if (current_tick + eid.to_u64()) % 2 != 0 || mob_roll(eid, current_tick, 5) != 0 {
+        return .None
+    }
+    if find_nearest_player(players, x, y, z, range) is .Some(p) {
+        if xb_ai.has_line_of_sight(world, node_table, x, y + 1.5, z, p.1, p.2 + 1.5, p.3) {
+            return .Some(p)
+        }
+    }
+    find_nearest_target_mob(mobs, eid, kind, x, y, z, range)
+}
+
+/// Looks up a live mob by entity id for mob-vs-mob targeting (returns the same
+/// `(eid, x, y, z, dist_sq)` tuple shape as player targets).
+priv fn lookup_mob_target(
+    mobs: MobWorld,
+    target_id: u32,
+    sx: f64,
+    sy: f64,
+    sz: f64,
+) -> Option<(u32, f64, f64, f64, f64)> {
+    let .Some(row) = mobs.id_to_row.lookup(target_id) else { return .None }
+    let v = mobs.hot.view_of()
+    if row >= mobs.hot.len() || !v.alive[row] {
+        return .None
+    }
+    let dx = v.x[row] - sx
+    let dy = v.y[row] - sy
+    let dz = v.z[row] - sz
+    .Some((target_id, v.x[row], v.y[row], v.z[row], dx * dx + dy * dy + dz * dz))
+}
+
+/// Nearest live hostile monster (excluding creepers) for iron golem retaliation.
+priv fn find_nearest_hostile_mob(
+    mobs: MobWorld,
+    self_eid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+    max_dist: f64,
+) -> Option<(u32, f64, f64, f64, f64)> {
+    let best_d2 = max_dist * max_dist
+    let best: Option<(u32, f64, f64, f64, f64)> = .None
+    let v = mobs.hot.view_of()
+    let n = mobs.hot.len()
+    for i in 0..n {
+        if !v.alive[i] {
+            continue
+        }
+        let eid = v.entity_id[i]
+        if eid == self_eid {
+            continue
+        }
+        let .Some(ok) = MobKind.from_id(v.kind_id[i]) else { continue }
+        let okspec = mob_spec(ok)
+        if okspec.category != .Monster || ok == .Creeper {
+            continue
+        }
+        let dx = v.x[i] - x
+        let dy = v.y[i] - y
+        let dz = v.z[i] - z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 <= best_d2 {
+            best_d2 = d2
+            best = .Some((eid, v.x[i], v.y[i], v.z[i], d2))
+        }
+    }
+    best
+}
+
+priv fn lookup_player(players: [PlayerSnapshot], player_id: u32) -> Option<PlayerSnapshot> {
+    for i in 0..players.len() {
+        let p = players[i]
+        if p.entity_id == player_id && p.alive {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+priv fn is_sky_exposed(
+    world: xb_world_core.WorldMap,
+    node_table: xb_ai.PathNodeTable,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> bool {
+    let base = xb_math.BlockPos.new(bx, by, bz)
+    let .Some(col) = world.get_chunk_view(base.chunk_pos()) else { return false }
+    // Everything that blocks the sky also blocks motion, so nothing above this height matters.
+    let top = col.motion_blocking.first_available((bx & 15).to_u64(), (bz & 15).to_u64())
+    let y = by + 1
+    while y < top {
+        if node_table.is_occluding(world.get_block(xb_math.BlockPos.new(bx, y, bz))) {
+            return false
+        }
+        y += 1
+    }
+    true
+}
+
+priv fn default_nav_table() -> xb_ai.PathNodeTable {
+    let t = xb_ai.PathNodeTable.empty(64)
+    for id in 1u32..64u32 {
+        t.set_node(id, .Blocked)
+    }
+    t
+}
+
+@derive(Copy)
+priv struct PendingBirth {
+    kind: MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+    parent_a: u32,
+    parent_b: u32,
+}
+
+@derive(Copy)
+priv struct PendingBurnDeath {
+    entity_id: u32,
+    kind: MobKind,
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+/// Single-pass hazard check returning `(in_lava, in_fire, in_water)` using a chunk cursor.
+priv fn mob_aabb_hazards(
+    world: xb_world_core.WorldMap,
+    table: xb_ai.PathNodeTable,
+    x: f64,
+    y: f64,
+    z: f64,
+    width: f64,
+    height: f64,
+) -> (bool, bool, bool) {
+    let half = width * 0.5
+    let x0 = xb_math.floor_f64(x - half)
+    let x1 = xb_math.floor_f64(x + half - 1.0e-7)
+    let y0 = xb_math.floor_f64(y)
+    let y1 = xb_math.floor_f64(y + height - 1.0e-7)
+    let z0 = xb_math.floor_f64(z - half)
+    let z1 = xb_math.floor_f64(z + half - 1.0e-7)
+    let in_lava = false
+    let in_fire = false
+    let in_water = false
+    if (x0 >> 4) == (x1 >> 4) && (z0 >> 4) == (z1 >> 4) {
+        let ckey = xb_math.ChunkPos.new(x0 >> 4, z0 >> 4).pack_long()
+        let .Some(col) = world.chunks.get_view(ckey) else { return (false, false, false) }
+        let min_y = col.min_y
+        let nsec = col.sections.len()
+        for by in y0..(y1 + 1) {
+            let rel = by.to_i64() - min_y.to_i64()
+            if rel < 0 { continue }
+            let rel_u = rel.to_u64()
+            let si = rel_u >> 4
+            if si >= nsec { continue }
+            let sec = col.sections[si]
+            if sec.has_only_air() { continue }
+            let ly = rel_u & 15
+            for bz in z0..(z1 + 1) {
+                let lz = (bz & 15).to_u64()
+                for bx in x0..(x1 + 1) {
+                    let st = sec.get_block((bx & 15).to_u64(), ly, lz)
+                    if st == 0u32 { continue }
+                    let nt = table.get(st)
+                    if nt == .Lava { in_lava = true }
+                    else if nt == .DamageFire { in_fire = true }
+                    else if nt == .Water { in_water = true }
+                    if in_lava && in_fire && in_water { return (true, true, true) }
+                }
+            }
+        }
+        return (in_lava, in_fire, in_water)
+    }
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                let nt = xb_ai.classify_raw(world, table, xb_math.BlockPos.new(bx, by, bz))
+                if nt == .Lava { in_lava = true }
+                else if nt == .DamageFire { in_fire = true }
+                else if nt == .Water { in_water = true }
+                if in_lava && in_fire && in_water { return (true, true, true) }
+                bz += 1
+            }
+            by += 1
+        }
+        bx += 1
+    }
+    (in_lava, in_fire, in_water)
+}
+
+/// True when any block cell overlapped by the mob's AABB classifies as `target`.
+priv fn mob_aabb_has_node(
+    world: xb_world_core.WorldMap,
+    table: xb_ai.PathNodeTable,
+    x: f64,
+    y: f64,
+    z: f64,
+    width: f64,
+    height: f64,
+    target: xb_ai.PathNodeType,
+) -> bool {
+    let half = width * 0.5
+    let x0 = xb_math.floor_f64(x - half)
+    let x1 = xb_math.floor_f64(x + half - 1.0e-7)
+    let y0 = xb_math.floor_f64(y)
+    let y1 = xb_math.floor_f64(y + height - 1.0e-7)
+    let z0 = xb_math.floor_f64(z - half)
+    let z1 = xb_math.floor_f64(z + half - 1.0e-7)
+    let bx = x0
+    while bx <= x1 {
+        let by = y0
+        while by <= y1 {
+            let bz = z0
+            while bz <= z1 {
+                if xb_ai.classify_raw(world, table, xb_math.BlockPos.new(bx, by, bz)) == target {
+                    return true
+                }
+                bz += 1
+            }
+            by += 1
+        }
+        bx += 1
+    }
+    false
+}
+
+priv fn is_solid_node(nt: xb_ai.PathNodeType) -> bool {
+    nt == .Blocked || nt == .Fence || nt == .DoorClosed
+}
+
+/// True when the mob AABB at `(x, y, z)` (feet) intersects a world collision box.
+pub fn mob_box_collides(
+    world: xb_world_core.WorldMap,
+    table: xb_ai.PathNodeTable,
+    x: f64,
+    y: f64,
+    z: f64,
+    width: f64,
+    height: f64,
+) -> bool {
+    let half = width * 0.5
+    let body = MobBox {
+        min_x: x - half,
+        min_y: y,
+        min_z: z - half,
+        max_x: x + half,
+        max_y: y + height,
+        max_z: z + half,
+    }
+    let obs: Vec<MobBox> = Vec.with_capacity(8)
+    gather_obstacles(world, table, body, 0.0, 0.0, 0.0, body.min_y, false, -1, mut obs)
+    let hit = false
+    for i in 0..obs.len() {
+        let o = obs[i]
+        if body.max_x > o.min_x && body.min_x < o.max_x
+            && body.max_y > o.min_y && body.min_y < o.max_y
+            && body.max_z > o.min_z && body.min_z < o.max_z
+        {
+            hit = true
+        }
+    }
+    hit
+}
+
+/// True when any cell of the mob AABB is water.
+pub fn mob_box_in_water(
+    world: xb_world_core.WorldMap,
+    table: xb_ai.PathNodeTable,
+    x: f64,
+    y: f64,
+    z: f64,
+    width: f64,
+    height: f64,
+) -> bool {
+    mob_aabb_has_node(world, table, x, y, z, width, height, .Water)
+}
+
+/// True when any cell of the mob AABB is water or lava.
+pub fn mob_box_in_liquid(
+    world: xb_world_core.WorldMap,
+    table: xb_ai.PathNodeTable,
+    x: f64,
+    y: f64,
+    z: f64,
+    width: f64,
+    height: f64,
+) -> bool {
+    mob_aabb_has_node(world, table, x, y, z, width, height, .Water)
+        || mob_aabb_has_node(world, table, x, y, z, width, height, .Lava)
+}
+
+priv fn spear_away_point(
+    world: xb_world_core.WorldMap,
+    table: xb_ai.PathNodeTable,
+    eid: u32,
+    tick: u64,
+    my: f64,
+    mx: f64,
+    mz: f64,
+    px: f64,
+    pz: f64,
+    dmin: f64,
+    dmax: f64,
+) -> Option<(f64, f64)> {
+    let dx = mx - px
+    let dz = mz - pz
+    let len = (dx * dx + dz * dz).sqrt()
+    let ux = if len > 1.0e-4 { dx / len } else { 1.0 }
+    let uz = if len > 1.0e-4 { dz / len } else { 0.0 }
+    let center = xb_ai.atan2(uz, ux) - 1.5707963705062866
+    for attempt in 0..10u64 {
+        let base = tick.wrapping_add(attempt * 17u64)
+        let r1 = mob_roll(eid, base, 1_000_000u64).to_f64() / 1_000_000.0
+        let r2 = mob_roll(eid, base + 1u64, 1_000_000u64).to_f64() / 1_000_000.0
+        let yrad = center + (2.0 * r1 - 1.0) * 1.5707963705062866
+        let dist = (dmin + (dmax - dmin) * r2.sqrt()) * 1.4142135623730951
+        let xt = -dist * yrad.sin()
+        let zt = dist * yrad.cos()
+        if xt.abs() > dmax || zt.abs() > dmax {
+            continue
+        }
+        let bx = xb_math.floor_f64(xt + mx)
+        let bz = xb_math.floor_f64(zt + mz)
+        let by = xb_math.floor_f64(my)
+        let .Some(col) = world.chunks.get_view(xb_math.ChunkPos.new(bx >> 4, bz >> 4).pack_long()) else {
+            continue
+        }
+        let lx = (bx & 15).to_u64()
+        let lz = (bz & 15).to_u64()
+        if table.top(col.get_block(lx, by - 1, lz)) <= 0.0 {
+            continue
+        }
+        if table.top(col.get_block(lx, by, lz)) > 0.0
+            || table.top(col.get_block(lx, by + 1, lz)) > 0.0
+        {
+            continue
+        }
+        return .Some((bx.to_f64() + 0.5, bz.to_f64() + 0.5))
+    }
+    .None
+}
+
+priv fn spear_update_aim(
+    move st: SpearMobState,
+    cur_yaw: f32,
+    cur_pitch: f32,
+    ex: f64,
+    ey: f64,
+    ez: f64,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+) -> SpearMobState {
+    if !st.has_aim {
+        st.aim_yaw = cur_yaw
+        st.aim_pitch = cur_pitch
+        st.has_aim = true
+    }
+    let dx = tx - ex
+    let dy = ty - ey
+    let dz = tz - ez
+    let sd = (dx * dx + dz * dz).sqrt()
+    let desired_yaw = (xb_ai.atan2(dz, dx) * xb_ai.RAD_TO_DEG_F64).to_f32() - 90.0f32
+    let desired_pitch = -(xb_ai.atan2(dy, sd) * xb_ai.RAD_TO_DEG_F64).to_f32()
+    st.aim_yaw = xb_ai.rotlerp(st.aim_yaw, desired_yaw, 30.0f32)
+    let dp = desired_pitch - st.aim_pitch
+    let step = if dp > 30.0f32 { 30.0f32 } else if dp < -30.0f32 { -30.0f32 } else { dp }
+    st.aim_pitch += step
+    st
+}
+
+priv fn compute_and_store_path(
+    mut mobs: MobWorld,
+    world: xb_world_core.WorldMap,
+    node_table: xb_ai.PathNodeTable,
+    eid: u32,
+    mx: f64,
+    my: f64,
+    mz: f64,
+    px: f64,
+    py: f64,
+    pz: f64,
+    kind: MobKind,
+) {
+    // Standing on a bed or slab counts as standing in the cell above it.
+    let start = xb_math.BlockPos.new(xb_math.floor_f64(mx), xb_math.floor_f64(my + 0.5), xb_math.floor_f64(mz))
+    let goal = xb_math.BlockPos.new(xb_math.floor_f64(px), xb_math.floor_f64(py), xb_math.floor_f64(pz))
+    if is_solid_node(xb_ai.classify_raw(world, node_table, goal)) {
+        goal = goal.offset(0, 1, 0)
+    }
+    if world.contains_chunk(start.chunk_pos()) && world.contains_chunk(goal.chunk_pos()) {
+        let path = xb_ai.find_path(mut mobs.pathfinder, world, node_table, start, goal, mob_path_caps(kind), 3)
+        if path.len() > 1 {
+            path.advance()
+        }
+        mobs.paths.insert(eid, move path)
+    }
+}
+
+/// Point the mob's path leads to now, after passing the node it has reached. `.None` when it has
+/// no path or has arrived.
+priv fn follow_path(
+    mut mobs: MobWorld,
+    world: xb_world_core.WorldMap,
+    node_table: xb_ai.PathNodeTable,
+    eid: u32,
+    mx: f64,
+    my: f64,
+    mz: f64,
+    width: f64,
+) -> Option<(f64, f64, f64)> {
+    let .Some(path) = mobs.paths.remove(eid) else { return .None }
+    let near = if width > 0.75 { width * 0.5 } else { 0.75 - width * 0.5 }
+    if path.current_node() is .Some(node) {
+        if (mx - (node.x.to_f64() + 0.5)).abs() < near
+            && (mz - (node.z.to_f64() + 0.5)).abs() < near
+            && (my - node.y.to_f64()).abs() < 1.0 {
+            path.advance()
+        }
+    }
+    let next: Option<(f64, f64, f64)> = match path.current_node() {
+        .Some(node) => {
+            // The floor of the cell: the top of a slab or bed below it, not the cell's own bottom.
+            let floor = node_table.top(world.get_block(node.offset(0, -1, 0)))
+            let y = if floor > 0.0f32 { (node.y - 1).to_f64() + floor.to_f64() } else { node.y.to_f64() }
+            .Some((node.x.to_f64() + 0.5, y, node.z.to_f64() + 0.5))
+        },
+        .None => .None,
+    }
+    mobs.paths.insert(eid, move path)
+    next
+}
+
+priv fn is_hostile_aggressor(kind: MobKind, target_entity_id: u32, anger_ticks: u16) -> bool {
+    if MobKind.is_neutral(kind) {
+        if kind == .Enderman {
+            return target_entity_id != 0u32
+        }
+        return target_entity_id != 0u32 && anger_ticks > 0u16
+    }
+    let spec = mob_spec(kind)
+    spec.category == .Monster
+}
+
+/// `WaterAvoidingRandomStrollGoal` speed modifier for `kind` (`0.6` golem, `0.8` spider/creeper).
+priv fn stroll_speed_modifier(kind: MobKind) -> f64 {
+    match kind {
+        .IronGolem => 0.6,
+        .Ravager => 0.4,
+        .Spider | .Creeper => 0.8,
+        _ => 1.0,
+    }
+}
+
+priv fn mob_look(mobs: MobWorld, row: u64) -> (f32, f32) {
+    let v = mobs.hot.view_of()
+    (v.yaw[row], v.pitch[row])
+}
+
+/// Mobs that were left alone for 5 seconds with no player near stop wandering. Mobs driven by
+/// memories and schedules instead of plain goals keep moving.
+priv fn may_start_stroll(mobs: MobWorld, eid: u32) -> bool {
+    let .Some(row) = mobs.id_to_row.lookup(eid) else { return false }
+    let v = mobs.hot.view_of()
+    if v.no_action_ticks[row] < 100u32 {
+        return true
+    }
+    match MobKind.from_id(v.kind_id[row]) {
+        .Some(k) => match k {
+            .Villager | .IronGolem | .Piglin | .PiglinBrute | .Hoglin | .Zoglin | .Goat | .Frog | .Axolotl
+            | .Allay | .Camel | .Sniffer | .Warden | .Armadillo | .Breeze | .HappyGhast | .CopperGolem
+            | .Creaking | .Tadpole | .Nautilus | .ZombieNautilus | .Silverfish => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Idle wander (`WaterAvoidingRandomStrollGoal`, interval 120 checked every tick via per-entity
+/// `LegacyRandom`, 10 blocks horizontally, 7 vertically) and `RandomLookAroundGoal` (2% per tick, 20-40 tick hold).
+pub fn idle_mob_wander(
+    mut mobs: MobWorld,
+    world: xb_world_core.WorldMap,
+    table: xb_ai.PathNodeTable,
+    eid: u32,
+    tick: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    stroll_speed: f64,
+) {
+    let mob_rng = mobs.entity_rng.lookup(eid) ?? xb_rng.LegacyRandom.new(mob_rng_seed(eid))
+    let seed0 = mob_rng.seed
+    let target_opt = mobs.stroll_targets.lookup(eid)
+    if target_opt is .Some((tx, ty, tz, until)) {
+        let dx = tx - x
+        let dz = tz - z
+        if tick >= until || dx * dx + dz * dz <= 0.36 {
+            let _ = mobs.stroll_targets.remove(eid)
+        } else {
+            mob_walk_to(mut mobs, eid, tx, ty, tz, stroll_speed)
+        }
+    } else if may_start_stroll(mobs, eid) && mob_rng.next_int_bounded(120) == 0 {
+        let bx = xb_math.floor_f64(x)
+        let by = xb_math.floor_f64(y)
+        let bz = xb_math.floor_f64(z)
+        let ox = mob_rng.next_int_bounded(21) - 10
+        let oz = mob_rng.next_int_bounded(21) - 10
+        let oy = mob_rng.next_int_bounded(15) - 7
+        let tx = bx + ox
+        let tz = bz + oz
+        let ty = by + oy
+        let found = false
+        let fy: i32 = 0
+        if world.chunks.get_view(xb_math.ChunkPos.new(tx >> 4, tz >> 4).pack_long()) is .Some(col) {
+            let lx = (tx & 15).to_u64()
+            let lz = (tz & 15).to_u64()
+            for dy in 0i32..=14i32 {
+                if found {
+                    break
+                }
+                let cy = ty - dy
+                let here = col.get_block(lx, cy, lz)
+                let above = col.get_block(lx, cy + 1, lz)
+                let below = col.get_block(lx, cy - 1, lz)
+                if here == 0u32 && above == 0u32 && below != 0u32 {
+                    let bnode = table.get(below)
+                    let btop = table.top(below)
+                    if btop >= 0.9f32 && bnode != .Water && bnode != .Lava {
+                        fy = cy
+                        found = true
+                    }
+                }
+            }
+        }
+        if found {
+            let gx = tx.to_f64() + 0.5
+            let gy = fy.to_f64()
+            let gz = tz.to_f64() + 0.5
+            mobs.stroll_targets.insert(eid, (gx, gy, gz, tick + 120u64))
+            mob_walk_to(mut mobs, eid, gx, gy, gz, stroll_speed)
+        }
+    }
+    let look_until = mobs.look_until.lookup(eid) ?? 0u64
+    if tick >= look_until && mob_rng.next_int_bounded(50) == 0 {
+        let turn = mob_rng.next_int_bounded(360).to_f32()
+        let pitch = mob_rng.next_int_bounded(61).to_f32() - 30.0f32
+        let hold = 20u64 + mob_rng.next_int_bounded(20).to_u64()
+        mobs.look_until.insert(eid, tick + hold)
+        if mobs.id_to_row.lookup(eid) is .Some(row) {
+            let hot_len = mobs.hot.len()
+            if row < hot_len {
+                let v = mobs.hot.view_of_mut()
+                v.yaw[row] = turn
+                v.pitch[row] = pitch
+            }
+        }
+    }
+    if mob_rng.seed != seed0 {
+        mobs.entity_rng.insert(eid, mob_rng)
+    }
+}
+
+/// Steps all mobs by one server tick using an explicit `xb_ai.PathNodeTable` and reusable A* arena.
+pub fn step_mobs_tick_with_nav(
+    mut mobs: MobWorld,
+    world: xb_world_core.WorldMap,
+    node_table: xb_ai.PathNodeTable,
+    players: [PlayerSnapshot],
+    is_day: bool,
+    difficulty: u8,
+    rules: xb_rules.GameRules,
+    loot_reg: xb_loot.LootTableRegistry,
+    mut rng: xb_loot.LootRandom,
+    current_tick: u64,
+) -> MobTickEvents {
+    step_mobs_tick_with_nav_no_ai(
+        mut mobs,
+        world,
+        node_table,
+        players,
+        is_day,
+        difficulty,
+        rules,
+        loot_reg,
+        mut rng,
+        current_tick,
+        [],
+    )
+}
+
+/// Same as `step_mobs_tick_with_nav`, additionally skipping `travel` and AI
+/// steering for the `NoAI` entity IDs in `no_ai_ids` (`Mob.isNoAi()`).
+pub fn step_mobs_tick_with_nav_no_ai(
+    mut mobs: MobWorld,
+    world: xb_world_core.WorldMap,
+    node_table: xb_ai.PathNodeTable,
+    players: [PlayerSnapshot],
+    is_day: bool,
+    difficulty: u8,
+    rules: xb_rules.GameRules,
+    loot_reg: xb_loot.LootTableRegistry,
+    mut rng: xb_loot.LootRandom,
+    current_tick: u64,
+    no_ai_ids: [i32],
+) -> MobTickEvents {
+    let out = MobTickEvents.new()
+    let empty_dims: Map<i32, u8> = Map.new()
+    step_mobs_tick_with_nav_no_ai_dim(
+        mut mobs,
+        world,
+        node_table,
+        players,
+        is_day,
+        difficulty,
+        rules,
+        loot_reg,
+        mut rng,
+        current_tick,
+        no_ai_ids,
+        [],
+        -1,
+        empty_dims,
+        mut out,
+    )
+    out
+}
+
+priv fn mob_follow_or_direct(
+    mut mobs: MobWorld, world: xb_world_core.WorldMap, node_table: xb_ai.PathNodeTable,
+    eid: u32, kind: MobKind, width: f64, mx: f64, my: f64, mz: f64,
+    px: f64, py: f64, pz: f64, has_los: bool, allow_direct: bool, speed: f64,
+) {
+    let step: Option<(f64, f64, f64)> = if is_flying(kind) && has_los {
+        .Some((px, py + 1.0, pz))
+    } else {
+        follow_path(mut mobs, world, node_table, eid, mx, my, mz, width)
+    }
+    if step is .None && allow_direct && has_los {
+        step = .Some((px, my, pz))
+    }
+    if step is .Some((wx, wy, wz)) {
+        mob_walk_to(mut mobs, eid, wx, wy, wz, speed)
+    }
+}
+
+priv fn mob_tick_evoker(
+    mut mobs: MobWorld, world: xb_world_core.WorldMap, node_table: xb_ai.PathNodeTable,
+    players: [PlayerSnapshot], row: u64, eid: u32, mx: f64, my: f64, mz: f64,
+    fuse_ticks: u8, fuse_active: bool, target_id: u32, love_ticks: u16, breed_cd: u16,
+    mut out: MobTickEvents,
+) -> bool {
+    let wcd0 = mobs.evoker_wololo_cd.lookup(eid) ?? 0u16
+    if wcd0 > 0u16 {
+        mobs.evoker_wololo_cd.insert(eid, wcd0 - 1u16)
+    }
+    if fuse_ticks > 0u8 {
+        let spell = mobs.evoker_cast.lookup(eid) ?? 0u8
+        let cast_total: u8 = if spell == 2u8 { 100u8 } else if spell == 3u8 { 60u8 } else { 40u8 }
+        let warmup: u8 = if spell == 3u8 { 40u8 } else { 20u8 }
+        let next = fuse_ticks - 1u8
+        let elapsed = cast_total - next
+        {
+            let v = mobs.hot.view_of_mut()
+            v.fuse_ticks[row] = next
+        }
+        if !fuse_active && elapsed >= warmup {
+            {
+                let v = mobs.hot.view_of_mut()
+                v.fuse_active[row] = true
+            }
+            let tx: f64 = mx
+            let ty: f64 = my
+            let tz: f64 = mz
+            if target_id != 0u32 {
+                if lookup_player(players, target_id) is .Some(tp) {
+                    tx = tp.x; ty = tp.y; tz = tp.z
+                } else if mobs.pos_of(target_id) is .Some(mp) {
+                    tx = mp.0; ty = mp.1; tz = mp.2
+                }
+            }
+            out.events.push(.EvokerSpell {
+                attacker_id: eid, target_id, origin: (mx, my, mz), target_pos: (tx, ty, tz), spell,
+            })
+        }
+        if next == 0u8 {
+            let _ = mobs.evoker_cast.remove(eid)
+            let v = mobs.hot.view_of_mut()
+            v.fuse_active[row] = false
+            if spell == 3u8 { v.target_entity_id[row] = 0u32 }
+        }
+        return true
+    }
+    let near_t: Option<(u32, f64, f64, f64)> = if target_id != 0u32 {
+        if lookup_player(players, target_id) is .Some(tp) {
+            .Some((tp.entity_id, tp.x, tp.y, tp.z))
+        } else if mobs.pos_of(target_id) is .Some(mp) {
+            .Some((target_id, mp.0, mp.1, mp.2))
+        } else { .None }
+    } else if find_nearest_player(players, mx, my, mz, 16.0) is .Some(p) {
+        .Some((p.0, p.1, p.2, p.3))
+    } else { .None }
+    if near_t is .Some((pid, px, py, pz)) {
+        if xb_ai.has_line_of_sight(world, node_table, mx, my + 1.2, mz, px, py + 1.2, pz) {
+            if love_ticks == 0u16 && count_mob_kind_near(mobs, .Vex, mx, my, mz, 16.0) < 8u64 {
+                {
+                    let v = mobs.hot.view_of_mut()
+                    v.fuse_ticks[row] = 100u8
+                    v.fuse_active[row] = false
+                    v.love_ticks[row] = 340u16
+                    v.target_entity_id[row] = pid
+                }
+                mobs.evoker_cast.insert(eid, 2u8)
+                return true
+            }
+            if breed_cd == 0u16 {
+                {
+                    let v = mobs.hot.view_of_mut()
+                    v.fuse_ticks[row] = 40u8
+                    v.fuse_active[row] = false
+                    v.breed_cooldown[row] = 100u16
+                    v.target_entity_id[row] = pid
+                }
+                mobs.evoker_cast.insert(eid, 1u8)
+                return true
+            }
+        }
+    }
+    if (mobs.evoker_wololo_cd.lookup(eid) ?? 0u16) == 0u16 {
+        if nearest_blue_sheep(mobs, mx, my, mz) is .Some((sid, sx, sy, sz)) {
+            {
+                let v = mobs.hot.view_of_mut()
+                v.fuse_ticks[row] = 60u8
+                v.fuse_active[row] = false
+                v.target_entity_id[row] = sid
+            }
+            mobs.evoker_wololo_cd.insert(eid, 140u16)
+            mobs.evoker_cast.insert(eid, 3u8)
+            let _ = (sx, sy, sz)
+            return true
+        }
+    }
+    false
+}
+
+priv fn mob_tick_hazards(
+    mut mobs: MobWorld, world: xb_world_core.WorldMap, node_table: xb_ai.PathNodeTable,
+    row: u64, eid: u32, kind: MobKind, spec: MobSpec, mx: f64, my: f64, mz: f64,
+    is_day: bool, current_tick: u64, has_fire_res_map: bool, has_fire_ticks_map: bool,
+    has_sun_prot: bool, mut to_burn_die: Vec<PendingBurnDeath>,
+) -> (bool, bool) {
+    let fire_immune = spec.fire_immune
+    let (in_lava, in_fire, in_water) = mob_aabb_hazards(
+        world, node_table, mx, my, mz, spec.width, spec.height,
+    )
+    let fire_res = if has_fire_res_map { mobs.fire_resist.lookup(eid) ?? false } else { false }
+    let fire_ticks = if has_fire_ticks_map { mobs.fire_ticks.lookup(eid) ?? 0i32 } else { 0i32 }
+    if is_day && spec.burns_in_daylight && !fire_immune
+        && mob_roll(eid, current_tick.wrapping_add(53u64), 25u64) == 0u64
+    {
+        let bx = xb_math.floor_f64(mx)
+        let by = xb_math.floor_f64(my)
+        let bz = xb_math.floor_f64(mz)
+        let helmeted = if has_sun_prot { mobs.sun_protected.lookup(eid) ?? false } else { false }
+        if !helmeted && !in_water && is_sky_exposed(world, node_table, bx, by, bz) && fire_ticks < 160 {
+            fire_ticks = 160
+        }
+    }
+    if fire_ticks > 0 {
+        if fire_immune || in_water {
+            fire_ticks = 0
+        } else {
+            if (fire_ticks % 20) == 0 && !in_lava && !fire_res {
+                let r = mob_env_hurt(mut mobs, eid, row, 1.0f32, .OnFire)
+                if r.died {
+                    let _ = mobs.fire_ticks.remove(eid)
+                    to_burn_die.push(PendingBurnDeath { entity_id: eid, kind, x: mx, y: my, z: mz })
+                    return (true, has_fire_ticks_map)
+                }
+            }
+            if fire_ticks > 0 { fire_ticks -= 1 }
+        }
+    }
+    if !fire_immune {
+        if in_lava {
+            if fire_ticks < 300 { fire_ticks = 300 }
+            if !fire_res {
+                let r = mob_env_hurt(mut mobs, eid, row, 4.0f32, .Lava)
+                if r.died {
+                    let _ = mobs.fire_ticks.remove(eid)
+                    to_burn_die.push(PendingBurnDeath { entity_id: eid, kind, x: mx, y: my, z: mz })
+                    return (true, has_fire_ticks_map)
+                }
+            }
+        } else if in_fire {
+            if fire_ticks < 160 { fire_ticks = 160 }
+            if !fire_res {
+                let r = mob_env_hurt(mut mobs, eid, row, 1.0f32, .Fire)
+                if r.died {
+                    let _ = mobs.fire_ticks.remove(eid)
+                    to_burn_die.push(PendingBurnDeath { entity_id: eid, kind, x: mx, y: my, z: mz })
+                    return (true, has_fire_ticks_map)
+                }
+            }
+        }
+        if in_water && fire_ticks > 0 { fire_ticks = 0 }
+    } else {
+        fire_ticks = 0
+    }
+    let next_has = has_fire_ticks_map
+    if fire_ticks > 0 {
+        mobs.fire_ticks.insert(eid, fire_ticks)
+        next_has = true
+    } else if has_fire_ticks_map {
+        let _ = mobs.fire_ticks.remove(eid)
+    }
+    (false, next_has)
+}
+
+priv fn mob_tick_warden(
+    mut mobs: MobWorld, world: xb_world_core.WorldMap, node_table: xb_ai.PathNodeTable,
+    players: [PlayerSnapshot], row: u64, eid: u32, kind: MobKind, spec: MobSpec,
+    mx: f64, my: f64, mz: f64, attack_cd: u8, target_id: u32,
+    eff_speed: f64, eff_dmg: f32, has_eq_attack: bool, current_tick: u64, mut out: MobTickEvents,
+) {
+    let cur_target = target_id
+    let anger = mobs.warden_anger.lookup(eid) ?? 0u16
+    if anger > 0u16 && current_tick > 0u64 && (current_tick % 20u64) == 0u64 {
+        anger -= 1u16
+        mobs.warden_anger.insert(eid, anger)
+        if anger < WARDEN_ANGRY_THRESHOLD {
+            let v = mobs.hot.view_of_mut()
+            v.target_entity_id[row] = 0u32
+            v.anger_ticks[row] = 0u16
+            cur_target = 0u32
+        }
+    }
+    if anger >= WARDEN_ANGRY_THRESHOLD && cur_target != 0u32 {
+        if lookup_player(players, cur_target) is .Some(tp) {
+            let dx = tp.x - mx
+            let dy = tp.y - my
+            let dz = tp.z - mz
+            let d2 = dx * dx + dy * dy + dz * dz
+            let in_reach = melee_in_reach(mobs, spec, mx, my, mz, tp.entity_id, tp.x, tp.y, tp.z)
+            if !in_reach {
+                let has_los = xb_ai.has_line_of_sight(world, node_table, mx, my + 1.5, mz, tp.x, tp.y + 1.5, tp.z)
+                if ((current_tick + eid.to_u64()) % PATH_RECOMPUTE_INTERVAL) == 0 || !mobs.paths.contains(eid) {
+                    compute_and_store_path(mut mobs, world, node_table, eid, mx, my, mz, tp.x, tp.y, tp.z, kind)
+                }
+                let step = follow_path(mut mobs, world, node_table, eid, mx, my, mz, spec.width)
+                if step is .None && has_los { step = .Some((tp.x, my, tp.z)) }
+                if step is .Some((wx, wy, wz)) {
+                    mob_walk_to(mut mobs, eid, wx, wy, wz, mob_move_speed(mobs, eid, kind) * eff_speed)
+                }
+            }
+            if in_reach && attack_cd == 0u8 {
+                let v = mobs.hot.view_of_mut()
+                v.attack_cooldown[row] = MOB_ATTACK_COOLDOWN_TICKS
+                let eq_atk = if has_eq_attack { mobs.equipment_attack.lookup(eid) ?? 0.0f32 } else { 0.0f32 }
+                out.events.push(.MeleeHit { attacker_id: eid, target_id: tp.entity_id, damage: spec.attack_damage + eff_dmg + eq_atk })
+            } else if d2 <= WARDEN_SONIC_RANGE * WARDEN_SONIC_RANGE && attack_cd == 0u8 {
+                let v = mobs.hot.view_of_mut()
+                v.attack_cooldown[row] = WARDEN_SONIC_COOLDOWN
+                out.events.push(.WardenSonicBoom {
+                    warden_id: eid, target_id: tp.entity_id, origin: (mx, my + 1.5, mz),
+                    target_pos: (tp.x, tp.y + 1.0, tp.z), damage: WARDEN_SONIC_DAMAGE,
+                })
+            }
+        }
+    }
+}
+
+priv fn mob_tick_creeper(
+    mut mobs: MobWorld, world: xb_world_core.WorldMap, node_table: xb_ai.PathNodeTable,
+    players: [PlayerSnapshot], row: u64, eid: u32, kind: MobKind, spec: MobSpec,
+    mx: f64, my: f64, mz: f64, fuse_ticks: u8, fuse_active: bool, eff_speed: f64,
+    current_tick: u64, mut to_explode: Vec<(u32, f64, f64, f64, f32, bool)>, mut out: MobTickEvents,
+) {
+    let cs = mobs.creeper_state_of(eid)
+    let power = cs.explosion_radius.to_f32() * (if cs.powered { 2.0f32 } else { 1.0f32 })
+    let target_opt = find_nearest_player(players, mx, my, mz, mob_follow_range(mobs, eid, kind))
+    if target_opt is .Some((pid, px, py, pz, d2)) {
+        let dist = d2.sqrt()
+        let has_los = xb_ai.has_line_of_sight(world, node_table, mx, my + 1.2, mz, px, py + 1.2, pz)
+        if dist <= CREEPER_IGNITE_DIST && has_los {
+            if !fuse_active {
+                out.events.push(.CreeperSwell { entity_id: eid, pos: (mx, my, mz), primed: fuse_ticks == 0u8 })
+            }
+            let next_fuse = if fuse_ticks < 255u8 { fuse_ticks + 1u8 } else { 255u8 }
+            let v = mobs.hot.view_of_mut()
+            v.fuse_active[row] = true
+            if next_fuse >= cs.fuse_length {
+                v.fuse_ticks[row] = cs.fuse_length
+                v.alive[row] = false
+                to_explode.push((eid, mx, my, mz, power, cs.powered))
+            } else {
+                v.fuse_ticks[row] = next_fuse
+                v.target_entity_id[row] = pid
+            }
+        } else if dist > CREEPER_CANCEL_DIST || !has_los {
+            if fuse_active {
+                out.events.push(.CreeperSwell { entity_id: eid, pos: (mx, my, mz), primed: false })
+            }
+            let v = mobs.hot.view_of_mut()
+            v.fuse_active[row] = false
+            v.fuse_ticks[row] = if fuse_ticks > 0u8 { fuse_ticks - 1u8 } else { 0u8 }
+        } else if fuse_active {
+            let next_fuse = if fuse_ticks < 255u8 { fuse_ticks + 1u8 } else { 255u8 }
+            let v = mobs.hot.view_of_mut()
+            if next_fuse >= cs.fuse_length {
+                v.fuse_ticks[row] = cs.fuse_length
+                v.alive[row] = false
+                to_explode.push((eid, mx, my, mz, power, cs.powered))
+            } else {
+                v.fuse_ticks[row] = next_fuse
+            }
+        } else if has_los {
+            {
+                let v = mobs.hot.view_of_mut()
+                v.target_entity_id[row] = pid
+            }
+            if ((current_tick + eid.to_u64()) % PATH_RECOMPUTE_INTERVAL) == 0 || !mobs.paths.contains(eid) {
+                compute_and_store_path(mut mobs, world, node_table, eid, mx, my, mz, px, py, pz, kind)
+            }
+            let (wx, wy, wz) = follow_path(mut mobs, world, node_table, eid, mx, my, mz, spec.width) ?? (px, my, pz)
+            mob_walk_to(mut mobs, eid, wx, wy, wz, mob_move_speed(mobs, eid, kind) * eff_speed)
+        }
+    } else if fuse_active || fuse_ticks > 0u8 {
+        if fuse_active {
+            out.events.push(.CreeperSwell { entity_id: eid, pos: (mx, my, mz), primed: false })
+        }
+        let v = mobs.hot.view_of_mut()
+        v.fuse_active[row] = false
+        v.fuse_ticks[row] = if fuse_ticks > 0u8 { fuse_ticks - 1u8 } else { 0u8 }
+    }
+}
+
+priv fn mob_tick_spear(
+    mut mobs: MobWorld, world: xb_world_core.WorldMap, node_table: xb_ai.PathNodeTable,
+    row: u64, eid: u32, kind: MobKind, spec: MobSpec, mx: f64, my: f64, mz: f64,
+    px: f64, py: f64, pz: f64, dist: f64, has_los: bool, spear_ticks: i32,
+    eff_speed: f64, current_tick: u64,
+) {
+    let st = mobs.spear_state.lookup(eid) ?? SpearMobState.new()
+    let speed = mob_move_speed(mobs, eid, kind) * eff_speed
+    let (yaw, pitch) = mob_look(mobs, row)
+    if st.flee_left > 0 {
+        st.flee_left -= 1
+        let fdx = st.away_x - mx
+        let fdz = st.away_z - mz
+        if st.flee_left <= 0 || (fdx.abs() < 0.45 && fdz.abs() < 0.45) {
+            st = SpearMobState.new()
+        } else {
+            mob_walk_to(mut mobs, eid, st.away_x, st.away_y, st.away_z, speed)
+        }
+    } else if !st.using {
+        if dist <= 10.0 {
+            st.using = true
+            st.ticks_used = 1
+            st.engage_left = if kind == .Piglin { spear_ticks } else { (spear_ticks + 1) / 2 }
+            st = spear_update_aim(st, yaw, pitch, mx, my + spec.height * 0.85, mz, px, py + 1.62, pz)
+            let step: Option<(f64, f64, f64)> = if is_flying(kind) && has_los {
+                .Some((px, py + 1.0, pz))
+            } else {
+                follow_path(mut mobs, world, node_table, eid, mx, my, mz, spec.width)
+            }
+            if step is .Some((wx, wy, wz)) {
+                mob_walk_to(mut mobs, eid, wx, wy, wz, speed)
+            } else {
+                mob_walk_to(mut mobs, eid, px, my, pz, speed)
+            }
+        } else {
+            mob_follow_or_direct(mut mobs, world, node_table, eid, kind, spec.width, mx, my, mz, px, py, pz, has_los, true, speed)
+        }
+    } else {
+        st.ticks_used += 1
+        if st.engage_left > 0 { st.engage_left -= 1 }
+        if st.engage_left > 0 {
+            st = spear_update_aim(st, yaw, pitch, mx, my + spec.height * 0.85, mz, px, py + 1.62, pz)
+        }
+        if st.engage_left <= 0 {
+            st.using = false
+            st.has_aim = false
+            st.flee_left = if kind == .Piglin { 100i32 } else { 50i32 }
+            if spear_away_point(world, node_table, eid, current_tick, my, mx, mz, px, pz, 9.0, 11.0) is .Some(ap) {
+                st.away_x = ap.0; st.away_y = py; st.away_z = ap.1
+                mob_walk_to(mut mobs, eid, st.away_x, st.away_y, st.away_z, speed)
+            }
+        } else if st.away_x != 0.0 || st.away_z != 0.0 {
+            let dax = st.away_x - mx
+            let daz = st.away_z - mz
+            if dax.abs() < 0.45 && daz.abs() < 0.45 {
+                st.away_x = 0.0; st.away_y = 0.0; st.away_z = 0.0
+                mob_follow_or_direct(mut mobs, world, node_table, eid, kind, spec.width, mx, my, mz, px, py, pz, has_los, true, speed)
+            } else {
+                mob_walk_to(mut mobs, eid, st.away_x, st.away_y, st.away_z, speed)
+            }
+        } else {
+            if dist <= 1.0 + spec.width * 0.5 {
+                if spear_away_point(world, node_table, eid, current_tick, my, mx, mz, px, pz, std.f64.max(6.0 - dist, 0.0), std.f64.max(7.0 - dist, 1.0)) is .Some(ap) {
+                    st.away_x = ap.0; st.away_y = my; st.away_z = ap.1
+                }
+            }
+            mob_follow_or_direct(mut mobs, world, node_table, eid, kind, spec.width, mx, my, mz, px, py, pz, has_los, true, speed)
+        }
+    }
+    mobs.spear_state.insert(eid, st)
+}
+
+priv fn mob_tick_hostile(
+    mut mobs: MobWorld, world: xb_world_core.WorldMap, node_table: xb_ai.PathNodeTable,
+    players: [PlayerSnapshot], row: u64, eid: u32, kind: MobKind, spec: MobSpec, mob_dim_u8: u8,
+    mx: f64, my: f64, mz: f64, attack_cd: u8, target_id: u32, eff_speed: f64, eff_dmg: f32,
+    difficulty: u8, current_tick: u64, sensor_tick: bool, has_villager_or_golem: bool,
+    has_endermite: bool, has_selectors: bool, has_spear_map: bool, has_spear_state: bool,
+    has_eq_ranged: bool, has_eq_attack: bool, mut rng: xb_loot.LootRandom, mut out: MobTickEvents,
+) -> u32 {
+    let target_info: Option<(u32, f64, f64, f64, f64)> = if kind == .Piglin && mob_dim_u8 == 1u8 {
+        let cur_ok = false
+        if lookup_player(players, target_id) is .Some(tp) {
+            if !tp.wears_gold { cur_ok = true }
+        }
+        if cur_ok && lookup_player(players, target_id) is .Some(tp) {
+            let dx = tp.x - mx; let dy = tp.y - my; let dz = tp.z - mz
+            .Some((tp.entity_id, tp.x, tp.y, tp.z, dx * dx + dy * dy + dz * dz))
+        } else if sensor_tick {
+            find_nearest_non_gold_player(players, mx, my, mz, mob_follow_range(mobs, eid, kind))
+        } else { .None }
+    } else if MobKind.is_neutral(kind) {
+        if kind == .Enderman && target_id == 0u32 {
+            find_nearest_target_mob(mobs, eid, kind, mx, my, mz, mob_follow_range(mobs, eid, kind))
+        } else if lookup_player(players, target_id) is .Some(tp) {
+            let dx = tp.x - mx; let dy = tp.y - my; let dz = tp.z - mz
+            .Some((tp.entity_id, tp.x, tp.y, tp.z, dx * dx + dy * dy + dz * dz))
+        } else if lookup_mob_target(mobs, target_id, mx, my, mz) is .Some(t) {
+            .Some(t)
+        } else { .None }
+    } else if has_spear_map && (mobs.equipment_spear_ticks.lookup(eid) ?? 0i32) > 0i32 && target_id == 0u32 {
+        let found: Option<(u32, f64, f64, f64, f64)> = .None
+        let fr = mob_follow_range(mobs, eid, kind)
+        if find_nearest_player(players, mx, my, mz, fr) is .Some(p) {
+            if xb_ai.has_line_of_sight(world, node_table, mx, my + 1.5, mz, p.1, p.2 + 1.5, p.3) {
+                found = .Some(p)
+            }
+        }
+        if found is .None { found = find_nearest_target_mob(mobs, eid, kind, mx, my, mz, fr) }
+        found
+    } else {
+        hunted_target_gated(mut mobs, world, node_table, players, eid, kind, target_id, mx, my, mz, has_villager_or_golem, has_endermite)
+    }
+    let cur_target = target_id
+    if target_info is .Some((pid, px, py, pz, d2)) {
+        let dist = d2.sqrt()
+        let in_reach = melee_in_reach(mobs, spec, mx, my, mz, pid, px, py, pz)
+        let has_los = xb_ai.has_line_of_sight(world, node_table, mx, my + 1.5, mz, px, py + 1.5, pz)
+        {
+            let v = mobs.hot.view_of_mut()
+            v.target_entity_id[row] = pid
+        }
+        cur_target = pid
+        if ((current_tick + eid.to_u64()) % PATH_RECOMPUTE_INTERVAL) == 0 || (!in_reach && !mobs.paths.contains(eid)) {
+            compute_and_store_path(mut mobs, world, node_table, eid, mx, my, mz, px, py, pz, kind)
+        }
+        if has_selectors && mobs.selectors.remove(eid) is .Some(gs) {
+            let gctx = xb_ai.GoalContext.empty()
+            gctx.nearest_target_entity_id = if has_los { .Some(pid.to_i32()) } else { .None }
+            gctx.target_pos = .Some(xb_math.BlockPos.new(xb_math.floor_f64(px), xb_math.floor_f64(py), xb_math.floor_f64(pz)))
+            gctx.target_dist_sq = d2
+            let _ = gs.tick(gctx)
+            mobs.selectors.insert(eid, move gs)
+        }
+        let spear_ticks = if has_spear_map { mobs.equipment_spear_ticks.lookup(eid) ?? 0i32 } else { 0i32 }
+        if spear_ticks > 0i32 {
+            mob_tick_spear(mut mobs, world, node_table, row, eid, kind, spec, mx, my, mz, px, py, pz, dist, has_los, spear_ticks, eff_speed, current_tick)
+        } else if kind == .Shulker {
+            if difficulty == 0u8 || dist > 20.0 {
+                let v = mobs.hot.view_of_mut()
+                v.target_entity_id[row] = 0u32
+                let _ = mobs.shulker_attack_time.remove(eid)
+                mobs.shulker_peek.insert(eid, 0u8)
+            } else {
+                let active = mobs.shulker_attack_time.lookup(eid)
+                let atk = match active { .Some(t) => t, .None => 20u8 }
+                if active is .None { mobs.shulker_peek.insert(eid, 100u8) }
+                let next_t = if atk > 0u8 { atk - 1u8 } else { 0u8 }
+                if next_t == 0u8 {
+                    let next_time = (20i32 + rng.next_int_bounded(10) * 10i32).to_u8()
+                    mobs.shulker_attack_time.insert(eid, next_time)
+                    out.events.push(.RangedShot {
+                        attacker_id: eid, target_id: pid, kind,
+                        origin: (mx, my + spec.height * 0.5, mz), target_pos: (px, py + 1.0, pz),
+                    })
+                } else {
+                    mobs.shulker_attack_time.insert(eid, next_t)
+                }
+            }
+        } else {
+            let is_ranged = if has_eq_ranged {
+                match mobs.equipment_ranged.lookup(eid) { .Some(v) => v, .None => MobKind.is_ranged(kind) }
+            } else { MobKind.is_ranged(kind) }
+            let chasing = is_ranged || melee_may_chase(mut mobs, eid, current_tick)
+            if chasing && !is_ranged {
+                mob_follow_or_direct(mut mobs, world, node_table, eid, kind, spec.width, mx, my, mz, px, py, pz, has_los, !in_reach, mob_move_speed(mobs, eid, kind) * eff_speed)
+            }
+            if is_ranged {
+                if has_los && dist <= MOB_RANGED_RANGE && attack_cd == 0u8 {
+                    let v = mobs.hot.view_of_mut()
+                    v.attack_cooldown[row] = MOB_RANGED_COOLDOWN_TICKS
+                    out.events.push(.RangedShot {
+                        attacker_id: eid, target_id: pid, kind,
+                        origin: (mx, my + spec.height * 0.85, mz), target_pos: (px, py + 1.0, pz),
+                    })
+                }
+            } else if chasing && has_los && in_reach && attack_cd == 0u8 {
+                let v = mobs.hot.view_of_mut()
+                v.attack_cooldown[row] = MOB_ATTACK_COOLDOWN_TICKS
+                let eq_atk = if has_eq_attack { mobs.equipment_attack.lookup(eid) ?? 0.0f32 } else { 0.0f32 }
+                out.events.push(.MeleeHit { attacker_id: eid, target_id: pid, damage: spec.attack_damage + eff_dmg + eq_atk })
+            }
+        }
+    } else {
+        melee_stop(mut mobs, eid)
+        if has_spear_state { let _ = mobs.spear_state.remove(eid) }
+        if kind == .Shulker {
+            let _ = mobs.shulker_attack_time.remove(eid)
+            mobs.shulker_peek.insert(eid, 0u8)
+        }
+        let v = mobs.hot.view_of_mut()
+        v.target_entity_id[row] = 0u32
+    }
+    cur_target
+}
+
+priv fn mob_tick_breeding(
+    mut mobs: MobWorld, love_rows: [u64], mut pending_births: Vec<PendingBirth>,
+) {
+    let love_n = love_rows.len()
+    if love_n < 2u64 { return }
+    let paired: Vec<bool> = Vec.with_capacity(love_n)
+    for _ in 0..love_n { paired.push(false) }
+    for a in 0..love_n {
+        if paired[a] { continue }
+        let ra = love_rows[a]
+        let ea: u32 = 0u32; let ka: u8 = 0u8
+        let ax: f64 = 0.0; let ay: f64 = 0.0; let az: f64 = 0.0
+        {
+            let v = mobs.hot.view_of()
+            if !v.alive[ra] { continue }
+            ea = v.entity_id[ra]; ka = v.kind_id[ra]
+            ax = v.x[ra]; ay = v.y[ra]; az = v.z[ra]
+        }
+        for b in (a + 1)..love_n {
+            if paired[b] { continue }
+            let rb = love_rows[b]
+            let eb: u32 = 0u32; let kb: u8 = 0u8
+            let bx: f64 = 0.0; let by: f64 = 0.0; let bz: f64 = 0.0
+            {
+                let v = mobs.hot.view_of()
+                if !v.alive[rb] { continue }
+                eb = v.entity_id[rb]; kb = v.kind_id[rb]
+                bx = v.x[rb]; by = v.y[rb]; bz = v.z[rb]
+            }
+            if kb != ka { continue }
+            let dx = bx - ax; let dy = by - ay; let dz = bz - az
+            if (dx * dx + dy * dy + dz * dz) <= BREED_DIST * BREED_DIST {
+                if MobKind.from_id(ka) is .Some(kind) {
+                    let v = mobs.hot.view_of_mut()
+                    v.love_ticks[ra] = 0u16; v.breed_cooldown[ra] = BREED_COOLDOWN_TICKS
+                    v.love_ticks[rb] = 0u16; v.breed_cooldown[rb] = BREED_COOLDOWN_TICKS
+                    paired[a] = true; paired[b] = true
+                    pending_births.push(PendingBirth {
+                        kind, x: (ax + bx) * 0.5, y: (ay + by) * 0.5, z: (az + bz) * 0.5,
+                        parent_a: ea, parent_b: eb,
+                    })
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Steps only mobs whose entity id maps to `dim_filter` in `dims` (0 = Overworld,
+/// 1 = Nether, 2 = TheEnd; absent = Overworld). `dim_filter < 0` steps every mob.
+/// Events are appended to `out` so several dimension passes share one buffer.
+pub fn step_mobs_tick_with_nav_no_ai_dim(
+    mut mobs: MobWorld, world: xb_world_core.WorldMap, node_table: xb_ai.PathNodeTable,
+    players: [PlayerSnapshot], is_day: bool, difficulty: u8, rules: xb_rules.GameRules,
+    loot_reg: xb_loot.LootTableRegistry, mut rng: xb_loot.LootRandom, current_tick: u64,
+    no_ai_ids: [i32], frozen_ids: [i32], dim_filter: i32, dims: Map<i32, u8>, mut out: MobTickEvents,
+) {
+    let _ = rules
+    if difficulty == 0u8 {
+        let to_remove: Vec<u32> = []
+        {
+            let v = mobs.hot.view_of()
+            let n = mobs.hot.len()
+            for i in 0..n {
+                if v.alive[i] {
+                    if dim_filter >= 0 {
+                        let ed = dims.lookup(v.entity_id[i].cast_signed()) ?? 0u8
+                        if ed.to_i32() != dim_filter { continue }
+                    }
+                    if MobKind.from_id(v.kind_id[i]) is .Some(kind) {
+                        if mob_spec(kind).category == .Monster && kind != .EnderDragon {
+                            to_remove.push(v.entity_id[i])
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..to_remove.len() {
+            let eid = to_remove[i]
+            if mobs.despawn_mob(eid) { out.events.push(.MobDespawned { entity_id: eid }) }
+        }
+    }
+    step_mob_timers_dim(mut mobs, dim_filter, dims)
+    let to_explode: Vec<(u32, f64, f64, f64, f32, bool)> = []
+    let to_burn_die: Vec<PendingBurnDeath> = []
+    let to_leash_break: Vec<(u32, u32)> = []
+    let pending_births: Vec<PendingBirth> = []
+    let love_rows: Vec<u64> = []
+    let day_time = (current_tick % VILLAGER_DAY_TICKS).to_i64()
+    let n = mobs.hot.len()
+    let has_dims = !dims.is_empty()
+    let has_no_ai = !no_ai_ids.is_empty()
+    let has_frozen = !frozen_ids.is_empty()
+    let has_eff_speed = !mobs.effect_speed.is_empty()
+    let has_eff_dmg = !mobs.effect_damage.is_empty()
+    let has_rider_map = !mobs.rider_of.is_empty()
+    let has_leash_map = !mobs.leashed_to.is_empty()
+    let has_fire_res_map = !mobs.fire_resist.is_empty()
+    let has_fire_ticks_map = !mobs.fire_ticks.is_empty()
+    let has_sun_prot = !mobs.sun_protected.is_empty()
+    let has_bat_resting = !mobs.bat_resting.is_empty()
+    let has_provoked = !mobs.provoked_pending.is_empty()
+    let has_selectors = !mobs.selectors.is_empty()
+    let has_spear_map = !mobs.equipment_spear_ticks.is_empty()
+    let has_spear_state = !mobs.spear_state.is_empty()
+    let has_eq_ranged = !mobs.equipment_ranged.is_empty()
+    let has_eq_attack = !mobs.equipment_attack.is_empty()
+    let has_villager_or_golem = false
+    let has_endermite = false
+    {
+        let v = mobs.hot.view_of()
+        let v_id = MobKind.Villager.to_id()
+        let g_id = MobKind.IronGolem.to_id()
+        let e_id = MobKind.Endermite.to_id()
+        for j in 0..n {
+            if v.alive[j] {
+                let k = v.kind_id[j]
+                if k == v_id || k == g_id { has_villager_or_golem = true }
+                else if k == e_id { has_endermite = true }
+            }
+        }
+    }
+    for i in 0..n {
+        let eid: u32 = 0u32; let kind: MobKind = .Cow; let mob_dim_u8: u8 = 0u8
+        let mx: f64 = 0.0; let my: f64 = 0.0; let mz: f64 = 0.0
+        let hurt_time: u8 = 0u8; let attack_cd: u8 = 0u8
+        let fuse_ticks: u8 = 0u8; let fuse_active: bool = false
+        let target_id: u32 = 0u32; let age_ticks: i32 = 0
+        let love_ticks: u16 = 0u16; let breed_cd: u16 = 0u16; let anger_ticks: u16 = 0u16
+        {
+            let v = mobs.hot.view_of()
+            if !v.alive[i] { continue }
+            eid = v.entity_id[i]
+            mob_dim_u8 = if has_dims { dims.lookup(eid.cast_signed()) ?? 0u8 } else { 0u8 }
+            if dim_filter >= 0 && mob_dim_u8.to_i32() != dim_filter { continue }
+            let .Some(k) = MobKind.from_id(v.kind_id[i]) else { continue }
+            kind = k
+            mx = v.x[i]; my = v.y[i]; mz = v.z[i]
+            hurt_time = v.hurt_time[i]; attack_cd = v.attack_cooldown[i]
+            fuse_ticks = v.fuse_ticks[i]; fuse_active = v.fuse_active[i]
+            target_id = v.target_entity_id[i]; age_ticks = v.age_ticks[i]
+            love_ticks = v.love_ticks[i]; breed_cd = v.breed_cooldown[i]
+            anger_ticks = v.anger_ticks[i]
+        }
+        let spec = mob_spec(kind)
+        let eff_speed = if has_eff_speed { mobs.effect_speed.lookup(eid) ?? 1.0 } else { 1.0 }
+        let eff_dmg = if has_eff_dmg { mobs.effect_damage.lookup(eid) ?? 0.0f32 } else { 0.0f32 }
+        if kind == .Evoker {
+            if mob_tick_evoker(mut mobs, world, node_table, players, i, eid, mx, my, mz, fuse_ticks, fuse_active, target_id, love_ticks, breed_cd, mut out) {
+                continue
+            }
+        }
+        if has_rider_map && mobs.rider_of.lookup(eid) is .Some(vid) {
+            if mobs.pos_of(vid) is .Some((vx_p, vy_p, vz_p)) {
+                let vyaw: f32 = 0.0f32
+                if mobs.row_of(vid) is .Some(vrow) {
+                    let vv = mobs.hot.view_of()
+                    if vrow < mobs.hot.len() { vyaw = vv.yaw[vrow] }
+                }
+                let vkind = mobs.kind_of(vid) ?? MobKind.Cow
+                let vspec = mob_spec(vkind)
+                let off = passenger_seat_offset(vkind, vspec.registry_name, vspec.height, vyaw, 0u64, 1u64, kind_is_animal(kind))
+                mx = vx_p + off.0; my = vy_p + off.1; mz = vz_p + off.2
+                let v = mobs.hot.view_of_mut()
+                v.x[i] = mx; v.y[i] = my; v.z[i] = mz
+                v.vx[i] = 0.0; v.vy[i] = 0.0; v.vz[i] = 0.0
+            } else { let _ = mobs.rider_of.remove(eid) }
+        }
+        if has_leash_map && mobs.leashed_to.lookup(eid) is .Some(holder_id) {
+            if lookup_player(players, holder_id) is .Some(holder) {
+                let dx = holder.x - mx; let dy = holder.y - my; let dz = holder.z - mz
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+                if dist > LEASH_BREAK_DIST { to_leash_break.push((eid, holder_id)) }
+                else if dist > LEASH_PULL_DIST {
+                    let pull = 0.08 * (dist - LEASH_PULL_DIST)
+                    let inv = if dist > 1.0e-6 { 1.0 / dist } else { 0.0 }
+                    let v = mobs.hot.view_of_mut()
+                    v.vx[i] += dx * inv * pull; v.vz[i] += dz * inv * pull
+                }
+            }
+        }
+        let (burned, next_has_ft) = mob_tick_hazards(mut mobs, world, node_table, i, eid, kind, spec, mx, my, mz, is_day, current_tick, has_fire_res_map, has_fire_ticks_map, has_sun_prot, mut to_burn_die)
+        has_fire_ticks_map = next_has_ft
+        if burned { continue }
+        if kind == .Bat && has_bat_resting && (mobs.bat_resting.lookup(eid) ?? false) {
+            let v = mobs.hot.view_of_mut()
+            v.vx[i] = 0.0; v.vy[i] = 0.0; v.vz[i] = 0.0
+            continue
+        }
+        if kind == .Creeper {
+            let cs = mobs.creeper_state_of(eid)
+            if cs.ignited {
+                let next_fuse = if fuse_ticks < 255u8 { fuse_ticks + 1u8 } else { 255u8 }
+                let power = cs.explosion_radius.to_f32() * (if cs.powered { 2.0f32 } else { 1.0f32 })
+                if !fuse_active {
+                    out.events.push(.CreeperSwell { entity_id: eid, pos: (mx, my, mz), primed: fuse_ticks == 0u8 })
+                }
+                let v = mobs.hot.view_of_mut()
+                v.fuse_active[i] = true
+                if next_fuse >= cs.fuse_length {
+                    v.fuse_ticks[i] = cs.fuse_length; v.alive[i] = false
+                    to_explode.push((eid, mx, my, mz, power, cs.powered))
+                } else { v.fuse_ticks[i] = next_fuse }
+                continue
+            }
+        }
+        if has_no_ai && mob_no_ai(no_ai_ids, eid) { continue }
+        if has_frozen && mob_no_ai(frozen_ids, eid) { continue }
+        if spec.can_breed && age_ticks >= 0 && love_ticks > 0u16 && breed_cd == 0u16 {
+            love_rows.push(i)
+        }
+        if kind == .Villager {
+            if mobs.brains.remove(eid) is .Some(brain) {
+                brain.tick_memories(); brain.update_schedule(day_time)
+                mobs.brains.insert(eid, move brain)
+            }
+            let idle_villager = match mobs.villagers.get_view(eid) {
+                .Some(vd) => vd.profession == .None && vd.job_site.is_none() && vd.potential_job_site.is_none(),
+                .None => false,
+            }
+            if idle_villager && love_ticks == 0u16 && breed_cd == 0u16 {
+                idle_mob_wander(mut mobs, world, node_table, eid, current_tick, mx, my, mz, mob_move_speed(mobs, eid, kind) * eff_speed * 0.5)
+            }
+            continue
+        }
+        if kind == .Wither || spec.is_vehicle { continue }
+        if kind == .EnderDragon {
+            let phase = mobs.dragon_phase.lookup(eid) ?? 0u8
+            if (current_tick % DRAGON_PHASE_INTERVAL) == 0 && current_tick > 0 {
+                phase = if phase == 0u8 { 1u8 } else { 0u8 }
+                mobs.dragon_phase.insert(eid, phase)
+            }
+            if phase == 0u8 {
+                let angle = (current_tick % 200).to_f64() * 0.03141592653589793
+                let tx = angle.cos() * DRAGON_CIRCLE_RADIUS
+                let tz = angle.sin() * DRAGON_CIRCLE_RADIUS
+                let v = mobs.hot.view_of_mut()
+                v.x[i] = mx + (tx - mx) * 0.1; v.z[i] = mz + (tz - mz) * 0.1
+                if (current_tick % 40u64) == 0u64 {
+                    if find_nearest_player(players, mx, my, mz, 64.0) is .Some((pid, px, py, pz, _)) {
+                        out.events.push(.DragonFireball {
+                            attacker_id: eid, target_id: pid, origin: (mx, my + 4.0, mz), target_pos: (px, py, pz),
+                        })
+                    }
+                }
+            } else {
+                let v = mobs.hot.view_of_mut()
+                v.x[i] = mx * 0.9; v.z[i] = mz * 0.9
+            }
+            continue
+        }
+        if spec.category != .Monster && !is_hostile_aggressor(kind, target_id, anger_ticks) && hurt_time > 0u8 {
+            if find_nearest_player(players, mx, my, mz, 16.0) is .Some((_, px, _, pz, d2)) {
+                let d = d2.sqrt()
+                if d > 1.0e-6 {
+                    let away = 4.0 / d
+                    mob_walk_to(mut mobs, eid, mx + (mx - px) * away, my, mz + (mz - pz) * away, mob_move_speed(mobs, eid, kind) * eff_speed * 1.25)
+                }
+            }
+            continue
+        }
+        if kind == .Warden {
+            mob_tick_warden(mut mobs, world, node_table, players, i, eid, kind, spec, mx, my, mz, attack_cd, target_id, eff_speed, eff_dmg, has_eq_attack, current_tick, mut out)
+            continue
+        }
+        if kind == .Creeper {
+            mob_tick_creeper(mut mobs, world, node_table, players, i, eid, kind, spec, mx, my, mz, fuse_ticks, fuse_active, eff_speed, current_tick, mut to_explode, mut out)
+            continue
+        }
+        if kind == .IronGolem && !(target_id != 0u32 && anger_ticks > 0u16) {
+            if find_nearest_hostile_mob(mobs, eid, mx, my, mz, mob_follow_range(mobs, eid, kind)) is .Some((tid, hx, hy, hz, _)) {
+                if xb_ai.has_line_of_sight(world, node_table, mx, my + spec.height * 0.85, mz, hx, hy + 1.5, hz) {
+                    let v = mobs.hot.view_of_mut()
+                    v.target_entity_id[i] = tid; v.anger_ticks[i] = NEUTRAL_ANGER_TICKS
+                    target_id = tid; anger_ticks = NEUTRAL_ANGER_TICKS
+                }
+            }
+        }
+        let sensor_off = ((eid.to_u64().wrapping_mul(0x9E3779B97F4A7C15u64)) >> 32u64) % 20u64
+        let sensor_tick = ((current_tick + sensor_off) % 20u64) == 0u64
+        if kind == .Piglin && has_provoked && mobs.provoked_pending.lookup(eid) is .Some(att) {
+            if sensor_tick {
+                let _ = mobs.provoked_pending.remove(eid)
+                let v = mobs.hot.view_of_mut()
+                v.target_entity_id[i] = att; v.anger_ticks[i] = NEUTRAL_ANGER_TICKS
+                target_id = att; anger_ticks = NEUTRAL_ANGER_TICKS
+            }
+        }
+        if is_hostile_aggressor(kind, target_id, anger_ticks) || kind == .Enderman || kind == .Piglin {
+            target_id = mob_tick_hostile(
+                mut mobs, world, node_table, players, i, eid, kind, spec, mob_dim_u8,
+                mx, my, mz, attack_cd, target_id, eff_speed, eff_dmg, difficulty, current_tick,
+                sensor_tick, has_villager_or_golem, has_endermite, has_selectors, has_spear_map,
+                has_spear_state, has_eq_ranged, has_eq_attack, mut rng, mut out,
+            )
+        }
+        if target_id == 0u32 && !is_hostile_aggressor(kind, target_id, anger_ticks) {
+            idle_mob_wander(mut mobs, world, node_table, eid, current_tick, mx, my, mz, mob_move_speed(mobs, eid, kind) * eff_speed * stroll_speed_modifier(kind))
+        }
+    }
+    travel_mobs(mut mobs, world, node_table, no_ai_ids, dim_filter, dims, current_tick, loot_reg, mut rng, mut out)
+    push_mobs_apart(mut mobs, dim_filter, dims)
+    if love_rows.len() >= 2u64 {
+        mob_tick_breeding(mut mobs, love_rows.view_of(), mut pending_births)
+    }
+    for i in 0..to_leash_break.len() {
+        let (eid, hid) = to_leash_break[i]
+        let _ = mobs.leashed_to.remove(eid)
+        out.events.push(.LeashBroken { entity_id: eid, holder_id: hid })
+    }
+    for i in 0..to_explode.len() {
+        let (eid, ex, ey, ez, radius, powered) = to_explode[i]
+        if mobs.despawn_mob(eid) {
+            out.events.push(.CreeperExplode { entity_id: eid, pos: (ex, ey, ez), radius, powered })
+        }
+    }
+    for i in 0..to_burn_die.len() {
+        let bd = to_burn_die[i]
+        let drops = roll_mob_drops(bd.kind, false, true, loot_reg, mut rng)
+        if mobs.despawn_mob(bd.entity_id) {
+            out.events.push(.MobDied {
+                entity_id: bd.entity_id, kind: bd.kind, pos: (bd.x, bd.y, bd.z),
+                killer_id: 0u32, xp: 0u32, drops,
+            })
+        }
+    }
+    for i in 0..pending_births.len() {
+        let pb = pending_births[i]
+        let baby_id = mobs.spawn_baby(pb.kind, pb.x, pb.y, pb.z)
+        out.events.push(.MobBred {
+            baby_id, kind: pb.kind, pos: (pb.x, pb.y, pb.z), parent_a: pb.parent_a, parent_b: pb.parent_b,
+        })
+    }
+}
+
+/// Convenience entry point using the default path-node table (0 = Open, 1..63 = Blocked).
+pub fn step_mobs_tick(
+    mut mobs: MobWorld,
+    world: xb_world_core.WorldMap,
+    players: [PlayerSnapshot],
+    is_day: bool,
+    difficulty: u8,
+    rules: xb_rules.GameRules,
+    loot_reg: xb_loot.LootTableRegistry,
+    mut rng: xb_loot.LootRandom,
+    current_tick: u64,
+) -> MobTickEvents {
+    let nav = default_nav_table()
+    step_mobs_tick_with_nav(
+        mut mobs,
+        world,
+        nav,
+        players,
+        is_day,
+        difficulty,
+        rules,
+        loot_reg,
+        mut rng,
+        current_tick,
+    )
+}

@@ -1,0 +1,941 @@
+/// Brigadier-compatible command StringReader, coordinate/range primitives, and ParseError.
+/// Zero host capabilities (`caps: []`).
+namespace xb_commands
+
+/// Structured command parse error with byte offset into the input string.
+@derive(Eq, Show)
+pub struct ParseError {
+    pub message: str,
+    pub cursor: u64,
+}
+
+pub fn ParseError.new(move message: str, cursor: u64) -> ParseError {
+    ParseError { message: move message, cursor: cursor }
+}
+
+/// Coordinate addressing mode (`Absolute`, `Relative` `~`, `Local` `^`).
+@derive(Copy, Eq, Show)
+pub enum CoordMode {
+    Absolute
+    Relative
+    Local
+}
+
+/// Single coordinate axis component with mode and finite offset/value.
+@derive(Copy, Eq, Show)
+pub struct Coord1 {
+    pub mode: CoordMode,
+    pub value: f64,
+    /// Absolute token written without a decimal point (`4` vs `4.0`): vanilla
+    /// Vec3 arguments add `0.5` to such coordinates.
+    pub centred: bool,
+}
+
+pub fn Coord1.abs(value: f64) -> Coord1 {
+    Coord1 { mode: CoordMode.Absolute, value: value, centred: false }
+}
+
+pub fn Coord1.rel(value: f64) -> Coord1 {
+    Coord1 { mode: CoordMode.Relative, value: value, centred: false }
+}
+
+pub fn Coord1.loc(value: f64) -> Coord1 {
+    Coord1 { mode: CoordMode.Local, value: value, centred: false }
+}
+
+pub fn Coord1.resolve(c: Coord1, origin: f64) -> f64 {
+    match c.mode {
+        .Absolute => c.value,
+        .Relative => origin + c.value,
+        .Local => origin + c.value,
+    }
+}
+
+/// 3D coordinate tuple supporting absolute, relative (`~`), and local (`^`) notation.
+@derive(Copy, Eq, Show)
+pub struct Coord3 {
+    pub x: Coord1,
+    pub y: Coord1,
+    pub z: Coord1,
+}
+
+pub fn Coord3.new(x: Coord1, y: Coord1, z: Coord1) -> Coord3 {
+    Coord3 { x: x, y: y, z: z }
+}
+
+pub fn Coord3.is_local(c: Coord3) -> bool {
+    c.x.mode == CoordMode.Local
+}
+
+/// Resolves a `Coord3` relative to `(ox, oy, oz)` with facing `(yaw_deg, pitch_deg)`.
+/// Local coordinates (`^left ^up ^forward`) use vanilla Minecraft rotation basis vectors.
+pub fn Coord3.resolve_with_rot(
+    c: Coord3,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    yaw_deg: f32,
+    pitch_deg: f32,
+) -> xb_math.Vec3 {
+    if !c.is_local() {
+        return xb_math.Vec3.new(
+            c.x.resolve(ox),
+            c.y.resolve(oy),
+            c.z.resolve(oz),
+        )
+    }
+    let rad = xb_math.DEG_TO_RAD.to_f64()
+    let yaw_rad = (yaw_deg + 90.0f32).to_f64() * rad
+    let pitch_rad = (-pitch_deg).to_f64() * rad
+    let up_pitch_rad = (-pitch_deg + 90.0f32).to_f64() * rad
+
+    let cy = xb_math.cos(yaw_rad).to_f64()
+    let sy = xb_math.sin(yaw_rad).to_f64()
+    let cp = xb_math.cos(pitch_rad).to_f64()
+    let sp = xb_math.sin(pitch_rad).to_f64()
+    let cup = xb_math.cos(up_pitch_rad).to_f64()
+    let sup = xb_math.sin(up_pitch_rad).to_f64()
+
+    let fwd = xb_math.Vec3.new(cy * cp, sp, sy * cp)
+    let up = xb_math.Vec3.new(cy * cup, sup, sy * cup)
+    let left = fwd.cross(up).scale(-1.0)
+
+    let dx = fwd.x * c.z.value + up.x * c.y.value + left.x * c.x.value
+    let dy = fwd.y * c.z.value + up.y * c.y.value + left.y * c.x.value
+    let dz = fwd.z * c.z.value + up.z * c.y.value + left.z * c.x.value
+    xb_math.Vec3.new(ox + dx, oy + dy, oz + dz)
+}
+
+/// Resolves an absolute or relative `Coord3` (local coords use default yaw=0, pitch=0).
+pub fn Coord3.resolve(c: Coord3, ox: f64, oy: f64, oz: f64) -> xb_math.Vec3 {
+    c.resolve_with_rot(ox, oy, oz, 0.0f32, 0.0f32)
+}
+
+/// `Vec3Argument.vec3()` resolution: absolute coordinates written without a decimal
+/// point centre on the block (`+0.5` on x/z); y and relative/local coordinates do not.
+pub fn Coord3.resolve_vec3(
+    c: Coord3,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    yaw_deg: f32,
+    pitch_deg: f32,
+) -> xb_math.Vec3 {
+    let v = c.resolve_with_rot(ox, oy, oz, yaw_deg, pitch_deg)
+    let vx = if c.x.mode == CoordMode.Absolute && c.x.centred { v.x + 0.5 } else { v.x }
+    let vz = if c.z.mode == CoordMode.Absolute && c.z.centred { v.z + 0.5 } else { v.z }
+    xb_math.Vec3.new(vx, v.y, vz)
+}
+
+/// Inclusive integer range (`5`, `..10`, `3..`, `3..10`).
+@derive(Copy, Eq, Show)
+pub struct IntRange {
+    pub min: Option<i32>,
+    pub max: Option<i32>,
+}
+
+pub fn IntRange.exact(v: i32) -> IntRange {
+    IntRange { min: .Some(v), max: .Some(v) }
+}
+
+pub fn IntRange.matches(r: IntRange, v: i32) -> bool {
+    if r.min is .Some(lo) {
+        if v < lo {
+            return false
+        }
+    }
+    if r.max is .Some(hi) {
+        if v > hi {
+            return false
+        }
+    }
+    true
+}
+
+/// Inclusive floating-point range (`5.0`, `..10.5`, `3.2..`, `3.2..10.5`).
+@derive(Copy, Eq, Show)
+pub struct FloatRange {
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+pub fn FloatRange.exact(v: f64) -> FloatRange {
+    FloatRange { min: .Some(v), max: .Some(v) }
+}
+
+pub fn FloatRange.matches(r: FloatRange, v: f64) -> bool {
+    if !std.f64.is_finite(v) {
+        return false
+    }
+    if r.min is .Some(lo) {
+        if v < lo {
+            return false
+        }
+    }
+    if r.max is .Some(hi) {
+        if v > hi {
+            return false
+        }
+    }
+    true
+}
+
+/// Brigadier-style cursor-based command reader over UTF-8 input.
+pub struct CmdReader {
+    pub input: str,
+    pub cursor: u64,
+}
+
+// ---- ASCII character classifiers ----
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn is_unquoted_string_char(b: u8) -> bool {
+    is_ascii_digit(b)
+        || is_ascii_alpha(b)
+        || b == 95u8 // _
+        || b == 45u8 // -
+        || b == 46u8 // .
+        || b == 43u8 // +
+}
+
+pub fn is_number_char(b: u8) -> bool {
+    is_ascii_digit(b) || b == 45u8 || b == 46u8 // 0-9 - .
+}
+
+pub fn is_ns_char(b: u8) -> bool {
+    is_ascii_digit(b)
+        || (b >= 97u8 && b <= 122u8) // a-z
+        || b == 95u8                 // _
+        || b == 45u8                 // -
+        || b == 46u8                 // .
+}
+
+pub fn is_path_char(b: u8) -> bool {
+    is_ns_char(b) || b == 47u8 // /
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn eq_ascii_ic(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+/// Normalizes a resource location so bare `stone` becomes `minecraft:stone`.
+pub fn normalize_resource_location(raw: str) -> str {
+    if raw.contains(":") {
+        raw.clone()
+    } else {
+        "minecraft:$raw"
+    }
+}
+
+priv fn safe_slice(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let a = if start > n { n } else { s.floor_char_boundary(start) }
+    let b = if end > n { n } else { s.floor_char_boundary(end) }
+    if b <= a {
+        ""
+    } else {
+        s[a..b].clone()
+    }
+}
+
+priv fn parse_err(cursor: u64, move msg: str) -> ParseError {
+    ParseError { message: move msg, cursor: cursor }
+}
+
+// ---- CmdReader methods ----
+
+pub fn CmdReader.new(move input: str) -> CmdReader {
+    CmdReader { input: move input, cursor: 0u64 }
+}
+
+pub fn CmdReader.len(r: CmdReader) -> u64 {
+    r.input.len()
+}
+
+pub fn CmdReader.remaining(r: CmdReader) -> u64 {
+    let n = r.input.len()
+    if r.cursor >= n { 0u64 } else { n - r.cursor }
+}
+
+pub fn CmdReader.can_read(r: CmdReader) -> bool {
+    r.cursor < r.input.len()
+}
+
+pub fn CmdReader.can_read_n(r: CmdReader, n: u64) -> bool {
+    r.remaining() >= n
+}
+
+pub fn CmdReader.peek(r: CmdReader) -> u8 {
+    if r.cursor < r.input.len() {
+        r.input.byte(r.cursor)
+    } else {
+        0u8
+    }
+}
+
+pub fn CmdReader.peek_at(r: CmdReader, offset: u64) -> u8 {
+    let n = r.input.len()
+    if offset >= n || r.cursor >= n - offset {
+        0u8
+    } else {
+        r.input.byte(r.cursor + offset)
+    }
+}
+
+/// Advances cursor by one Unicode scalar if at a valid boundary, else by 1 byte safely clamped.
+pub fn CmdReader.skip(mut r: CmdReader) {
+    let n = r.input.len()
+    if r.cursor >= n {
+        return
+    }
+    let b = r.input.byte(r.cursor)
+    if b < 128u8 {
+        r.cursor += 1u64
+        return
+    }
+    let base = r.input.floor_char_boundary(r.cursor)
+    let dec = std.text.decode_char(r.input, base)
+    let next = base + dec.len
+    r.cursor = if next > n { n } else { next }
+}
+
+pub fn CmdReader.skip_whitespace(mut r: CmdReader) {
+    let n = r.input.len()
+    while r.cursor < n && is_ascii_ws(r.input.byte(r.cursor)) {
+        r.cursor += 1u64
+    }
+}
+
+pub fn CmdReader.expect_whitespace(mut r: CmdReader) fails { ParseError } {
+    if !r.can_read() || !is_ascii_ws(r.peek()) {
+        fail parse_err(r.cursor, "Expected whitespace to end one argument, but found trailing data")
+    }
+    r.skip_whitespace()
+}
+
+pub fn CmdReader.expect(mut r: CmdReader, ch: u8) fails { ParseError } {
+    if !r.can_read() || r.peek() != ch {
+        fail parse_err(r.cursor, "Unexpected character")
+    }
+    r.cursor += 1u64
+}
+
+pub fn CmdReader.remaining_str(r: CmdReader) -> str {
+    safe_slice(r.input, r.cursor, r.input.len())
+}
+
+pub fn CmdReader.read_unquoted_string(mut r: CmdReader) -> str {
+    let start = r.cursor
+    let n = r.input.len()
+    while r.cursor < n && is_unquoted_string_char(r.input.byte(r.cursor)) {
+        r.cursor += 1u64
+    }
+    safe_slice(r.input, start, r.cursor)
+}
+
+pub fn CmdReader.read_quoted_string(mut r: CmdReader) -> str fails { ParseError } {
+    if !r.can_read() {
+        fail parse_err(r.cursor, "Expected quoted string")
+    }
+    let quote = r.peek()
+    if quote != 34u8 && quote != 39u8 {
+        fail parse_err(r.cursor, "Expected opening quote")
+    }
+    let start = r.cursor
+    r.cursor += 1u64
+    let n = r.input.len()
+    let out = std.bytes.Bytes.new()
+    let escaped = false
+    while r.cursor < n {
+        let b = r.input.byte(r.cursor)
+        if b < 128u8 {
+            r.cursor += 1u64
+            if escaped {
+                if b == quote || b == 92u8 {
+                    out.push_byte(b)
+                    escaped = false
+                } else {
+                    fail parse_err(r.cursor - 1u64, "Invalid escape sequence in quoted string")
+                }
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == quote {
+                let s = out.to_str() catch {
+                    std.Malformed { .. } => { fail parse_err(start, "Invalid UTF-8 in quoted string") },
+                }
+                return s
+            } else {
+                out.push_byte(b)
+            }
+        } else {
+            if escaped {
+                fail parse_err(r.cursor, "Invalid escape sequence in quoted string")
+            }
+            let base = r.input.floor_char_boundary(r.cursor)
+            let dec = std.text.decode_char(r.input, base)
+            let end = if base + dec.len > n { n } else { base + dec.len }
+            for k in base..end {
+                out.push_byte(r.input.byte(k))
+            }
+            r.cursor = end
+        }
+    }
+    fail parse_err(start, "Unclosed quoted string")
+}
+
+pub fn CmdReader.read_string(mut r: CmdReader) -> str fails { ParseError } {
+    if !r.can_read() {
+        return ""
+    }
+    let b = r.peek()
+    if b == 34u8 || b == 39u8 {
+        r.read_quoted_string()?
+    } else {
+        r.read_unquoted_string()
+    }
+}
+
+/// Reads bytes until ASCII whitespace or EOF (safe for UTF-8 and arbitrary bytes).
+pub fn CmdReader.read_word(mut r: CmdReader) -> str {
+    let start = r.cursor
+    let n = r.input.len()
+    while r.cursor < n && !is_ascii_ws(r.input.byte(r.cursor)) {
+        r.cursor += 1u64
+    }
+    safe_slice(r.input, start, r.cursor)
+}
+
+/// Reads the rest of the input trimmed of trailing whitespace.
+pub fn CmdReader.read_greedy(mut r: CmdReader) -> str {
+    let start = r.cursor
+    r.cursor = r.input.len()
+    safe_slice(r.input, start, r.cursor)
+}
+
+priv fn read_signed_int_token(mut r: CmdReader) -> (str, u64) fails { ParseError } {
+    let start = r.cursor
+    let n = r.input.len()
+    if r.cursor < n && r.input.byte(r.cursor) == 45u8 {
+        r.cursor += 1u64
+    }
+    let digits_start = r.cursor
+    while r.cursor < n && is_ascii_digit(r.input.byte(r.cursor)) {
+        r.cursor += 1u64
+    }
+    if r.cursor == digits_start {
+        r.cursor = start
+        fail parse_err(start, "Expected integer")
+    }
+    (safe_slice(r.input, start, r.cursor), start)
+}
+
+pub fn CmdReader.read_long(mut r: CmdReader) -> i64 fails { ParseError } {
+    let (tok, start) = read_signed_int_token(mut r)?
+    let v = std.num.parse_i64(tok) catch {
+        std.Malformed { .. } => {
+            r.cursor = start
+            fail parse_err(start, "Invalid integer")
+        },
+        std.Overflow { .. } => {
+            r.cursor = start
+            fail parse_err(start, "Integer out of range")
+        },
+    }
+    v
+}
+
+pub fn CmdReader.read_int(mut r: CmdReader) -> i32 fails { ParseError } {
+    let start = r.cursor
+    let v = r.read_long()?
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+        r.cursor = start
+        fail parse_err(start, "Integer out of 32-bit range")
+    }
+    v.to_i32()
+}
+
+priv fn read_float_token(mut r: CmdReader, stop_at_dotdot: bool) -> (str, u64) fails { ParseError } {
+    let start = r.cursor
+    let n = r.input.len()
+    if r.cursor < n && r.input.byte(r.cursor) == 45u8 {
+        r.cursor += 1u64
+    }
+    let has_digit = false
+    let has_dot = false
+    while r.cursor < n {
+        let b = r.input.byte(r.cursor)
+        if is_ascii_digit(b) {
+            has_digit = true
+            r.cursor += 1u64
+        } else if b == 46u8 {
+            if stop_at_dotdot && r.cursor + 1u64 < n && r.input.byte(r.cursor + 1u64) == 46u8 {
+                break
+            }
+            if has_dot {
+                break
+            }
+            has_dot = true
+            r.cursor += 1u64
+        } else {
+            break
+        }
+    }
+    if !has_digit {
+        r.cursor = start
+        fail parse_err(start, "Expected number")
+    }
+    (safe_slice(r.input, start, r.cursor), start)
+}
+
+pub fn CmdReader.read_double(mut r: CmdReader) -> f64 fails { ParseError } {
+    let (tok, start) = read_float_token(mut r, false)?
+    let v = std.num.parse_f64(tok) catch {
+        std.Malformed { .. } => {
+            r.cursor = start
+            fail parse_err(start, "Invalid floating-point number")
+        },
+    }
+    if !std.f64.is_finite(v) {
+        r.cursor = start
+        fail parse_err(start, "Number must be finite")
+    }
+    v
+}
+
+pub fn CmdReader.read_float(mut r: CmdReader) -> f32 fails { ParseError } {
+    let start = r.cursor
+    let v = r.read_double()?
+    let f = v.to_f32()
+    if !std.f32.is_finite(f) {
+        r.cursor = start
+        fail parse_err(start, "Float must be finite")
+    }
+    f
+}
+
+pub fn CmdReader.read_bool(mut r: CmdReader) -> bool fails { ParseError } {
+    let start = r.cursor
+    let s = r.read_string()?
+    if s == "true" {
+        true
+    } else if s == "false" {
+        false
+    } else {
+        r.cursor = start
+        fail parse_err(start, "Expected boolean 'true' or 'false'")
+    }
+}
+
+/// Reads a Minecraft resource location (`namespace:path` or `path`, normalized to `minecraft:path`).
+pub fn CmdReader.read_resource_location(mut r: CmdReader) -> str fails { ParseError } {
+    let start = r.cursor
+    let n = r.input.len()
+    let colon_pos: Option<u64> = .None
+    while r.cursor < n {
+        let b = r.input.byte(r.cursor)
+        if b == 58u8 {
+            if colon_pos is .Some(_) {
+                fail parse_err(r.cursor, "Multiple colons in resource location")
+            }
+            if r.cursor == start {
+                fail parse_err(start, "Empty namespace in resource location")
+            }
+            colon_pos = .Some(r.cursor)
+            r.cursor += 1u64
+        } else if colon_pos is .None {
+            if is_ns_char(b) || b == 47u8 {
+                r.cursor += 1u64
+            } else {
+                break
+            }
+        } else if is_path_char(b) {
+            r.cursor += 1u64
+        } else {
+            break
+        }
+    }
+    if r.cursor == start {
+        fail parse_err(start, "Expected resource location")
+    }
+    let raw = safe_slice(r.input, start, r.cursor)
+    if colon_pos is .Some(cp) {
+        let ns_len = cp - start
+        if ns_len == 0u64 || cp + 1u64 >= r.cursor {
+            r.cursor = start
+            fail parse_err(start, "Empty namespace or path in resource location")
+        }
+        // Validate namespace has no '/'.
+        for i in start..cp {
+            if !is_ns_char(r.input.byte(i)) {
+                r.cursor = i
+                fail parse_err(i, "Invalid character in resource location namespace")
+            }
+        }
+        raw
+    } else {
+        "minecraft:$raw"
+    }
+}
+
+/// Reads a single coordinate (`12.5`, `~`, `~-3.5`, `^`, `^1.0`).
+pub fn CmdReader.read_coord(mut r: CmdReader) -> Coord1 fails { ParseError } {
+    if !r.can_read() {
+        fail parse_err(r.cursor, "Expected coordinate")
+    }
+    let b = r.peek()
+    if b == 126u8 { // ~
+        r.cursor += 1u64
+        if !r.can_read() || is_ascii_ws(r.peek()) {
+            return Coord1.rel(0.0)
+        }
+        let v = r.read_double()?
+        return Coord1.rel(v)
+    }
+    if b == 94u8 { // ^
+        r.cursor += 1u64
+        if !r.can_read() || is_ascii_ws(r.peek()) {
+            return Coord1.loc(0.0)
+        }
+        let v = r.read_double()?
+        return Coord1.loc(v)
+    }
+    let tok_start = r.cursor
+    let v = r.read_double()?
+    let raw_tok = safe_slice(r.input, tok_start, r.cursor)
+    Coord1 { mode: CoordMode.Absolute, value: v, centred: !raw_tok.contains(".") }
+}
+
+/// Reads three space-separated coordinates, rejecting mixed local (`^`) and world coords.
+pub fn CmdReader.read_coord3(mut r: CmdReader) -> Coord3 fails { ParseError } {
+    let start = r.cursor
+    let cx = r.read_coord()?
+    r.expect_whitespace()?
+    let cy = r.read_coord()?
+    r.expect_whitespace()?
+    let cz = r.read_coord()?
+    let any_local = cx.mode == CoordMode.Local || cy.mode == CoordMode.Local || cz.mode == CoordMode.Local
+    let all_local = cx.mode == CoordMode.Local && cy.mode == CoordMode.Local && cz.mode == CoordMode.Local
+    if any_local && !all_local {
+        r.cursor = start
+        fail parse_err(start, "Cannot mix local (^) and absolute/relative (~) coordinates")
+    }
+    Coord3.new(cx, cy, cz)
+}
+
+priv fn read_int_for_range(mut r: CmdReader) -> i32 fails { ParseError } {
+    let start = r.cursor
+    let n = r.input.len()
+    if r.cursor < n && r.input.byte(r.cursor) == 45u8 {
+        r.cursor += 1u64
+    }
+    let ds = r.cursor
+    while r.cursor < n && is_ascii_digit(r.input.byte(r.cursor)) {
+        r.cursor += 1u64
+    }
+    if r.cursor == ds {
+        r.cursor = start
+        fail parse_err(start, "Expected integer in range")
+    }
+    let tok = safe_slice(r.input, start, r.cursor)
+    let v = std.num.parse_i64(tok) catch {
+        std.Malformed { .. } => { fail parse_err(start, "Invalid integer in range") },
+        std.Overflow { .. } => { fail parse_err(start, "Integer out of range") },
+    }
+    if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
+        fail parse_err(start, "Integer out of 32-bit range")
+    }
+    v.to_i32()
+}
+
+/// Reads an integer range (`5`, `..10`, `3..`, `3..10`).
+pub fn CmdReader.read_int_range(mut r: CmdReader) -> IntRange fails { ParseError } {
+    let start = r.cursor
+    if !r.can_read() {
+        fail parse_err(start, "Expected integer range")
+    }
+    if r.peek() == 46u8 && r.peek_at(1u64) == 46u8 {
+        r.cursor += 2u64
+        if !r.can_read() || (!is_ascii_digit(r.peek()) && r.peek() != 45u8) {
+            r.cursor = start
+            fail parse_err(start, "Empty range '..'")
+        }
+        let hi = read_int_for_range(mut r)?
+        return IntRange { min: .None, max: .Some(hi) }
+    }
+    let lo = read_int_for_range(mut r)?
+    if r.peek() == 46u8 && r.peek_at(1u64) == 46u8 {
+        r.cursor += 2u64
+        if r.can_read() && (is_ascii_digit(r.peek()) || r.peek() == 45u8) {
+            let hi = read_int_for_range(mut r)?
+            if lo > hi {
+                r.cursor = start
+                fail parse_err(start, "Range minimum exceeds maximum")
+            }
+            return IntRange { min: .Some(lo), max: .Some(hi) }
+        }
+        return IntRange { min: .Some(lo), max: .None }
+    }
+    IntRange { min: .Some(lo), max: .Some(lo) }
+}
+
+/// Reads a floating-point range (`5.0`, `..10.5`, `3.2..`, `3.2..10.5`).
+pub fn CmdReader.read_float_range(mut r: CmdReader) -> FloatRange fails { ParseError } {
+    let start = r.cursor
+    if !r.can_read() {
+        fail parse_err(start, "Expected float range")
+    }
+    if r.peek() == 46u8 && r.peek_at(1u64) == 46u8 {
+        r.cursor += 2u64
+        if !r.can_read() || !is_number_char(r.peek()) {
+            r.cursor = start
+            fail parse_err(start, "Empty range '..'")
+        }
+        let (tok, ts) = read_float_token(mut r, true)?
+        let hi = std.num.parse_f64(tok) catch {
+            std.Malformed { .. } => { fail parse_err(ts, "Invalid number in range") },
+        }
+        if !std.f64.is_finite(hi) {
+            fail parse_err(ts, "Range bound must be finite")
+        }
+        return FloatRange { min: .None, max: .Some(hi) }
+    }
+    let (lo_tok, ls) = read_float_token(mut r, true)?
+    let lo = std.num.parse_f64(lo_tok) catch {
+        std.Malformed { .. } => { fail parse_err(ls, "Invalid number in range") },
+    }
+    if !std.f64.is_finite(lo) {
+        fail parse_err(ls, "Range bound must be finite")
+    }
+    if r.peek() == 46u8 && r.peek_at(1u64) == 46u8 {
+        r.cursor += 2u64
+        if r.can_read() && is_number_char(r.peek()) {
+            let (hi_tok, hs) = read_float_token(mut r, true)?
+            let hi = std.num.parse_f64(hi_tok) catch {
+                std.Malformed { .. } => { fail parse_err(hs, "Invalid number in range") },
+            }
+            if !std.f64.is_finite(hi) {
+                fail parse_err(hs, "Range bound must be finite")
+            }
+            if lo > hi {
+                r.cursor = start
+                fail parse_err(start, "Range minimum exceeds maximum")
+            }
+            return FloatRange { min: .Some(lo), max: .Some(hi) }
+        }
+        return FloatRange { min: .Some(lo), max: .None }
+    }
+    FloatRange { min: .Some(lo), max: .Some(lo) }
+}
+
+/// Reads a Minecraft time duration (`20`, `20t`, `2s`, `1d`) converted to non-negative ticks (`u32`).
+pub fn CmdReader.read_time_ticks(mut r: CmdReader) -> u32 fails { ParseError } {
+    let start = r.cursor
+    let value = r.read_double()?
+    if value < 0.0 || !std.f64.is_finite(value) {
+        r.cursor = start
+        fail parse_err(start, "Time duration must be non-negative")
+    }
+    let mult: f64 = 1.0
+    if r.can_read() {
+        let ch = r.peek()
+        if ch == 116u8 { // t
+            r.cursor += 1u64
+            mult = 1.0
+        } else if ch == 115u8 { // s
+            r.cursor += 1u64
+            mult = 20.0
+        } else if ch == 100u8 { // d
+            r.cursor += 1u64
+            mult = 24000.0
+        } else if !is_ascii_ws(ch) {
+            r.cursor = start
+            fail parse_err(start, "Unknown time unit (expected t, s, or d)")
+        }
+    }
+    let ticks_f = value * mult
+    if !std.f64.is_finite(ticks_f) || ticks_f > std.u32.MAX.to_f64() {
+        r.cursor = start
+        fail parse_err(start, "Time duration overflows u32 ticks")
+    }
+    ticks_f.to_u64().to_u32()
+}
+
+/// Reads any SNBT tag starting at the current cursor using `xb_nbt.parse_snbt_prefix`.
+pub fn CmdReader.read_snbt_tag(mut r: CmdReader) -> xb_nbt.NbtTag fails { ParseError } {
+    if !r.can_read() {
+        fail parse_err(r.cursor, "Expected SNBT value")
+    }
+    let start = r.cursor
+    let rest = safe_slice(r.input, start, r.input.len())
+    let (tag, used) = xb_nbt.parse_snbt_prefix(rest) catch {
+        err => {
+            match err {
+                .SnbtError { pos, message } => {
+                    fail parse_err(start + pos, "Invalid SNBT: $message")
+                },
+                _ => {
+                    fail parse_err(start, "Invalid SNBT payload")
+                },
+            }
+        },
+    }
+    r.cursor = start + used
+    tag
+}
+
+/// Reads one NBT-path token, keeping bracketed/braced/quoted sections intact.
+pub fn CmdReader.read_nbt_path_token(mut r: CmdReader) -> str {
+    let start = r.cursor
+    let n = r.input.len()
+    let depth: u64 = 0u64
+    let in_str: u8 = 0u8
+    let esc = false
+    let end = loop (i: u64 = start) {
+        if i >= n {
+            break i
+        }
+        let b = r.input.byte(i)
+        if in_str != 0u8 {
+            if esc {
+                esc = false
+            } else if b == 92u8 {
+                esc = true
+            } else if b == in_str {
+                in_str = 0u8
+            }
+            continue(i + 1u64)
+        }
+        if b == 34u8 || b == 39u8 {
+            in_str = b
+            continue(i + 1u64)
+        }
+        if b == 123u8 || b == 91u8 {
+            depth += 1u64
+            continue(i + 1u64)
+        }
+        if b == 125u8 || b == 93u8 {
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+            continue(i + 1u64)
+        }
+        if depth == 0u64 && is_ascii_ws(b) {
+            break i
+        }
+        continue(i + 1u64)
+    }
+    r.cursor = end
+    safe_slice(r.input, start, end)
+}
+
+/// Reads a balanced `[...]` block (item component patches) and returns it verbatim.
+pub fn CmdReader.read_bracket_block(mut r: CmdReader) -> str fails { ParseError } {
+    if !r.can_read() || r.peek() != 91u8 {
+        fail parse_err(r.cursor, "Expected '['")
+    }
+    let start = r.cursor
+    let n = r.input.len()
+    let depth: u64 = 0u64
+    let in_str: u8 = 0u8
+    let esc = false
+    let end = loop (i: u64 = start) {
+        if i >= n {
+            fail parse_err(start, "Unclosed '['")
+        }
+        let b = r.input.byte(i)
+        if in_str != 0u8 {
+            if esc {
+                esc = false
+            } else if b == 92u8 {
+                esc = true
+            } else if b == in_str {
+                in_str = 0u8
+            }
+            continue(i + 1u64)
+        }
+        if b == 34u8 || b == 39u8 {
+            in_str = b
+            continue(i + 1u64)
+        }
+        if b == 91u8 {
+            depth += 1u64
+            continue(i + 1u64)
+        }
+        if b == 93u8 {
+            depth -= 1u64
+            if depth == 0u64 {
+                break i + 1u64
+            }
+            continue(i + 1u64)
+        }
+        continue(i + 1u64)
+    }
+    r.cursor = end
+    safe_slice(r.input, start, end)
+}
+
+/// Reads an SNBT compound tag starting at the current cursor using `xb_nbt.parse_snbt_prefix`.
+pub fn CmdReader.read_snbt_compound(mut r: CmdReader) -> xb_nbt.NbtCompound fails { ParseError } {
+    if !r.can_read() || r.peek() != 123u8 { // '{'
+        fail parse_err(r.cursor, "Expected SNBT compound '{...}'")
+    }
+    let start = r.cursor
+    let rest = safe_slice(r.input, start, r.input.len())
+    let (tag, used) = xb_nbt.parse_snbt_prefix(rest) catch {
+        err => {
+            match err {
+                .SnbtError { pos, message } => {
+                    fail parse_err(start + pos, "Invalid SNBT: $message")
+                },
+                _ => {
+                    fail parse_err(start, "Invalid SNBT payload")
+                },
+            }
+        },
+    }
+    match tag {
+        .Compound(c) => {
+            r.cursor = start + used
+            c
+        },
+        other => {
+            fail parse_err(start, "Expected SNBT compound, got ${other.type_name()}")
+        },
+    }
+}

@@ -1,0 +1,789 @@
+/// Vanilla 26.4.1 block loot drops (`block_update` / `fire` / `fluid`), shared by both
+/// `xb_probe` and live world gameplay.
+///
+/// `Block.dropResources(state, level, pos)` evaluates the block's `minecraft:blocks/<path>`
+/// loot table with the table's named `random_sequence` (`ServerLevel.getRandomSequence(key)`
+/// seeded from `l.world_seed`, persisted per level), then each produced stack performs the
+/// 3 `level.random.nextDouble()` `Block.popResource` scatter draws and emits an item entity
+/// when `count > 0`. A count-0 stack from the `keep_empty` splitter still draws the 3 scatter
+/// doubles but emits no item entity.
+namespace xb_blocks
+
+// ---------------------------------------------------------------------------
+// Drop tables (loaded from caller-supplied vanilla-data or built from registries;
+// pure evaluation afterwards with zero host capabilities).
+// ---------------------------------------------------------------------------
+
+pub struct ObuDropTables {
+    pub tables: Map<str, xb_loot.LootTable>,
+    pub requires_correct_tool: Set<str>,
+    pub max_stack: Map<str, i32>,
+}
+
+/// Pure empty drop-table container (zero `Fs`, suitable for defaults and tests).
+pub fn ObuDropTables.empty() -> ObuDropTables {
+    ObuDropTables {
+        tables: Map.new(),
+        requires_correct_tool: Set.new(),
+        max_stack: Map.new(),
+    }
+}
+
+pub fn obu_drop_tables_empty() -> ObuDropTables {
+    ObuDropTables.empty()
+}
+
+/// Pure constructor from already-loaded server registries (avoids re-reading JSON files).
+pub fn obu_drop_tables_from_registries(
+    loot: xb_loot.LootTableRegistry,
+    items: Option<view xb_data.ItemRegistry>,
+    requires_correct_tool: Set<str>,
+) -> ObuDropTables {
+    let tables: Map<str, xb_loot.LootTable> = Map.new()
+    let keys = loot.tables.keys_view()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key.starts_with("minecraft:blocks/") {
+            if loot.tables.lookup(key) is .Some(t) {
+                tables.insert(key.clone(), move t)
+            }
+        }
+    }
+    let req: Set<str> = Set.new()
+    let rview = requires_correct_tool.items_view()
+    for i in 0..rview.len() {
+        let _ = req.insert(rview[i].clone())
+    }
+    let max_stack: Map<str, i32> = Map.new()
+    if items is .Some(reg) {
+        for i in 0..reg.items.len() {
+            if reg.items.get_view(i) is .Some(rec) {
+                let cap = if rec.max_stack_size == 0u8 { 64i32 } else { rec.max_stack_size.to_i32() }
+                max_stack.insert(rec.name.clone(), cap)
+            }
+        }
+    }
+    ObuDropTables { tables, requires_correct_tool: req, max_stack }
+}
+
+@derive(Show)
+pub struct ObuDropStack {
+    pub name: str,
+    pub count: i32,
+}
+
+/// Typed live drop event carrying the resolved item, stack count, position, and exact
+/// `Block.popResource` scatter draws (`next_double()` x 3) without string log parsing.
+@derive(Show)
+pub struct ObuDropEvent {
+    pub table_id: str,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub item_name: str,
+    pub count: i32,
+    pub scatter_x: f64,
+    pub scatter_y: f64,
+    pub scatter_z: f64,
+}
+
+/// Typed live outcome queued into `ObuLevel.drop_events` when `l.live` is `true`
+/// instead of appending strings to `ObuLevel.log`.
+@derive(Show)
+pub enum ObuDropOutcome {
+    LootRoll { table_id: str, x: i32, y: i32, z: i32 }
+    ItemEntity(ObuDropEvent)
+}
+
+priv enum ObuLeaf {
+    Item { name: str, weight: i32, quality: i32, funcs: Vec<xb_loot.LootFunction> }
+    Empty { weight: i32, quality: i32 }
+}
+
+priv fn obu_drop_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn obu_drop_read_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("read error"),
+        std.Malformed { .. } => return .Err("invalid utf-8"),
+    }
+    .Ok(text)
+}
+
+priv fn obu_drop_loot_dir(data_dir: str) -> str needs { std.sys.Fs } {
+    if data_dir.len() > 0u64 && obu_drop_exists("${data_dir}/loot/blocks") {
+        return "${data_dir}/loot"
+    }
+    ""
+}
+
+pub fn obu_load_drop_tables(data_dir: str) -> ObuDropTables needs { std.sys.Fs } {
+    let loot_dir = obu_drop_loot_dir(data_dir)
+    let tables: Map<str, xb_loot.LootTable> = Map.new()
+    let requires_correct_tool: Set<str> = Set.new()
+    let max_stack: Map<str, i32> = Map.new()
+    if loot_dir.len() > 0u64 {
+        match obu_drop_read_text("${loot_dir}/requires_correct_tool.txt") {
+            .Ok(text) => {
+                let lines = text.lines()
+                for i in 0..lines.len() {
+                    let line = lines[i].trim()
+                    if line.len() > 0u64 {
+                        let _ = requires_correct_tool.insert(line.clone())
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+        let blocks_dir = "${loot_dir}/blocks"
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(blocks_dir)?) } catch { std.sys.IoError { .. } => .None }
+        if entries_opt is .Some(entries) {
+            for i in 0..entries.len() {
+                let fname = entries[i].name.clone()
+                let kind = entries[i].kind
+                if kind is .File && fname.ends_with(".json") {
+                    let stem = fname[0..(fname.len() - 5u64)].clone()
+                    let full = "${blocks_dir}/$fname"
+                    let bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => continue }
+                    let id = "minecraft:blocks/$stem"
+                    match xb_loot.parse_loot_table_json(id, bytes.view_of()) {
+                        .Some(t) => tables.insert(id, move t),
+                        .None => {},
+                    }
+                }
+            }
+        }
+    }
+    if data_dir.len() > 0u64 {
+        let items_opt: Option<xb_data.ItemRegistry> = try {
+            .Some(xb_data.ItemRegistry.load(data_dir)?)
+        } catch {
+            xb_data.DataError.Io { .. }
+            | xb_data.DataError.Malformed { .. }
+            | xb_data.DataError.MissingField { .. }
+            | xb_data.DataError.InvalidSchema { .. }
+            | xb_data.DataError.NotFound { .. } => .None,
+        }
+        match items_opt {
+            .Some(reg) => {
+                for i in 0..reg.items.len() {
+                    match reg.items.get_view(i) {
+                        .Some(rec) => {
+                            let cap = if rec.max_stack_size == 0u8 { 64i32 } else { rec.max_stack_size.to_i32() }
+                            max_stack.insert(rec.name.clone(), cap)
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    ObuDropTables { tables, requires_correct_tool, max_stack }
+}
+
+// ---------------------------------------------------------------------------
+// Named random sequence (`RandomSequences.get(key, world_seed)` — Xoroshiro128++)
+// ---------------------------------------------------------------------------
+
+pub fn obu_drop_named_sequence(key: str, world_seed: i64) -> xb_rng.XoroshiroRandom {
+    let seed = world_seed ^ 0i64
+    let s128 = xb_rng.upgrade_seed_to_128bit_unmixed(seed)
+    let ks = xb_rng.seed_from_hash_of(key)
+    let mixed = s128.xor(ks.lo, ks.hi)
+    let fin = mixed.mixed()
+    xb_rng.XoroshiroRandom.from_seed128(fin)
+}
+
+// ---------------------------------------------------------------------------
+// Condition evaluation
+// ---------------------------------------------------------------------------
+
+priv fn obu_drop_has_prop(ctx: xb_loot.LootContext, prop: str, value: str) -> bool {
+    if prop.is_empty() {
+        return true
+    }
+    for i in 0..ctx.block_props.len() {
+        let (k, v) = ctx.block_props[i]
+        if k == prop {
+            return v == value
+        }
+    }
+    false
+}
+
+priv fn obu_drop_match_tool_tag(tag: str, tool: str) -> bool {
+    let norm_tag = xb_loot.normalize_id(if tag.starts_with("#") { tag[1..tag.len()].clone() } else { tag.clone() })
+    let norm_tool = xb_loot.normalize_id(tool)
+    if norm_tag == "minecraft:cluster_max_harvestables" || norm_tag == "minecraft:pickaxes" {
+        return norm_tool.ends_with("_pickaxe")
+    }
+    if norm_tag == "minecraft:axes" {
+        return norm_tool.ends_with("_axe")
+    }
+    if norm_tag == "minecraft:shovels" {
+        return norm_tool.ends_with("_shovel")
+    }
+    if norm_tag == "minecraft:hoes" {
+        return norm_tool.ends_with("_hoe")
+    }
+    if norm_tag == "minecraft:swords" {
+        return norm_tool.ends_with("_sword")
+    }
+    false
+}
+
+priv fn obu_drop_cond_all(
+    conds: Vec<xb_loot.LootCondition>,
+    ctx: xb_loot.LootContext,
+    loc_ok: bool,
+    mut rng: xb_rng.XoroshiroRandom,
+) -> bool {
+    for i in 0..conds.len() {
+        if !obu_drop_cond(conds[i], ctx, loc_ok, mut rng) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn obu_drop_cond(
+    c: xb_loot.LootCondition,
+    ctx: xb_loot.LootContext,
+    loc_ok: bool,
+    mut rng: xb_rng.XoroshiroRandom,
+) -> bool {
+    match c {
+        .AlwaysTrue => true,
+        .SurvivesExplosion => if ctx.explosion_radius > 0.0f32 {
+            rng.next_float() <= (1.0f32 / ctx.explosion_radius)
+        } else {
+            true
+        },
+        .KilledByPlayer => ctx.killed_by_player,
+        .RandomChance(ch) => rng.next_float() < ch,
+        .RandomChanceWithEnchantedBonus { unenchanted, per_level } => {
+            let lvl = ctx.looting_level
+            let chance = if lvl == 0u8 { unenchanted } else { unenchanted + lvl.to_f32() * per_level }
+            rng.next_float() < chance
+        },
+        .MatchTool { item_name, silk_touch } => {
+            if silk_touch && !ctx.silk_touch {
+                return false
+            }
+            if item_name is .Some(want) {
+                if !want.is_empty() {
+                    if ctx.tool_name.is_empty() {
+                        return false
+                    }
+                    if want.starts_with("#") {
+                        return obu_drop_match_tool_tag(want, ctx.tool_name)
+                    }
+                    return xb_loot.normalize_id(ctx.tool_name) == xb_loot.normalize_id(want)
+                }
+            }
+            true
+        },
+        .BlockStateProperty { block: _, prop, value } => obu_drop_has_prop(ctx, prop, value),
+        .Inverted(terms) => !obu_drop_cond_all(terms, ctx, loc_ok, mut rng),
+        .AnyOf(terms) => {
+            for i in 0..terms.len() {
+                if obu_drop_cond(terms[i], ctx, loc_ok, mut rng) {
+                    return true
+                }
+            }
+            false
+        },
+        .AllOf(terms) => obu_drop_cond_all(terms, ctx, loc_ok, mut rng),
+        .TableBonus { chances } => {
+            if chances.len() == 0u64 {
+                return false
+            }
+            let idx = ctx.fortune_level.to_u64()
+            let max_idx = chances.len() - 1u64
+            let pick = if idx > max_idx { max_idx } else { idx }
+            rng.next_float() < chances[pick]
+        },
+        .OnFire => ctx.on_fire,
+        .ShearTool => {
+            if ctx.tool_name.is_empty() {
+                return false
+            }
+            xb_loot.normalize_id(ctx.tool_name) == "minecraft:shears"
+        },
+        .Unsupported => loc_ok,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Number providers
+// ---------------------------------------------------------------------------
+
+priv fn obu_drop_num_int(p: xb_loot.NumberProvider, mut rng: xb_rng.XoroshiroRandom) -> i32 {
+    match p {
+        .Constant(v) => xb_loot.round_i32(v),
+        .Uniform { min, max } => {
+            let lo = xb_loot.round_i32(min)
+            let hi = xb_loot.round_i32(max)
+            if hi <= lo {
+                return lo
+            }
+            let span = hi.to_i64() - lo.to_i64() + 1i64
+            if span >= 2147483647i64 {
+                return lo + rng.next_int_bounded(2147483647i32)
+            }
+            lo + rng.next_int_bounded(span.to_i32())
+        },
+        .Binomial { n, p: prob } => {
+            if n <= 0i32 {
+                return 0i32
+            }
+            let steps = if n > xb_loot.MAX_BINOMIAL_N { xb_loot.MAX_BINOMIAL_N } else { n }
+            let acc = 0i32
+            for _ in 0..steps {
+                if rng.next_float() < prob {
+                    acc += 1i32
+                }
+            }
+            acc
+        },
+    }
+}
+
+priv fn obu_drop_num_float(p: xb_loot.NumberProvider, mut rng: xb_rng.XoroshiroRandom) -> f32 {
+    match p {
+        .Constant(v) => v,
+        .Uniform { min, max } => if max <= min { min } else { rng.next_float() * (max - min) + min },
+        .Binomial { n, p: prob } => {
+            if n <= 0i32 {
+                return 0.0f32
+            }
+            let steps = if n > xb_loot.MAX_BINOMIAL_N { xb_loot.MAX_BINOMIAL_N } else { n }
+            let acc = 0i32
+            for _ in 0..steps {
+                if rng.next_float() < prob {
+                    acc += 1i32
+                }
+            }
+            acc.to_f32()
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loot functions
+// ---------------------------------------------------------------------------
+
+priv fn obu_drop_apply_func(
+    f: xb_loot.LootFunction,
+    count: i32,
+    ctx: xb_loot.LootContext,
+    loc_ok: bool,
+    mut rng: xb_rng.XoroshiroRandom,
+) -> i32 {
+    match f {
+        .SetCount { count: np, add } => {
+            let delta = obu_drop_num_int(np, mut rng)
+            if add {
+                let base = if count <= 0i32 { 0i32 } else { count }
+                base + delta
+            } else {
+                delta
+            }
+        },
+        .ApplyBonusOreDrops => {
+            let lvl = ctx.fortune_level.to_i32()
+            if lvl > 0i32 && count > 0i32 {
+                let raw = rng.next_int_bounded(lvl + 2i32) - 1i32
+                let bonus = if raw < 0i32 { 0i32 } else { raw }
+                let next = count.to_i64() * (bonus.to_i64() + 1i64)
+                if next > xb_loot.MAX_FUNCTION_COUNT.to_i64() { xb_loot.MAX_FUNCTION_COUNT } else { next.to_i32() }
+            } else {
+                count
+            }
+        },
+        .ApplyBonusUniform { bonus_multiplier } => {
+            // `UniformBonusCount.calculateNewCount`: `nextInt(bonusMultiplier * level + 1)`
+            // draws one Xoroshiro long even at level 0 (bare hand), adding 0.
+            let lvl = ctx.fortune_level.to_i32()
+            let bound = bonus_multiplier.to_i64() * lvl.to_i64() + 1i64
+            let safe_bound = if bound <= 0i64 { 1i32 } else if bound > 2147483647i64 { 2147483647i32 } else { bound.to_i32() }
+            let bonus = rng.next_int_bounded(safe_bound)
+            count + bonus
+        },
+        .ApplyBonusBinomial { extra, p } => {
+            // `BinomialWithBonusCount.calculateNewCount`: `level + extra` trials.
+            let add = 0i32
+            let trials = ctx.fortune_level.to_i32() + extra
+            if trials > 0i32 {
+                let capped = if trials > xb_loot.MAX_BINOMIAL_N { xb_loot.MAX_BINOMIAL_N } else { trials }
+                for _ in 0..capped {
+                    if rng.next_float() < p {
+                        add += 1i32
+                    }
+                }
+            }
+            count + add
+        },
+        .EnchantedCountIncrease { .. } => count,
+        .FurnaceSmelt => count,
+        .ExplosionDecay => {
+            if ctx.explosion_radius > 0.0f32 && count > 0i32 {
+                let prob = 1.0f32 / ctx.explosion_radius
+                let kept = 0i32
+                let n = if count > xb_loot.MAX_FUNCTION_COUNT { xb_loot.MAX_FUNCTION_COUNT } else { count }
+                for _ in 0..n {
+                    if rng.next_float() <= prob {
+                        kept += 1i32
+                    }
+                }
+                kept
+            } else {
+                count
+            }
+        },
+        .SetDamage { .. } => count,
+        .EnchantWithLevels { .. } | .EnchantRandomly { .. } | .CopyComponents { .. } => count,
+        .SetPotion { .. } => count,
+        .LimitCount { min, max } => {
+            let after_min = if count < min { min } else { count }
+            if max >= 0i32 && after_min > max { max } else { after_min }
+        },
+        .Conditional { conditions, inner } => {
+            if obu_drop_cond_all(conditions, ctx, loc_ok, mut rng) {
+                let cur = count
+                for i in 0..inner.len() {
+                    cur = obu_drop_apply_func(inner[i], cur, ctx, loc_ok, mut rng)
+                }
+                cur
+            } else {
+                count
+            }
+        },
+    }
+}
+
+priv fn obu_drop_apply_funcs(
+    funcs: Vec<xb_loot.LootFunction>,
+    count: i32,
+    ctx: xb_loot.LootContext,
+    loc_ok: bool,
+    mut rng: xb_rng.XoroshiroRandom,
+) -> i32 {
+    let cur = count
+    for i in 0..funcs.len() {
+        cur = obu_drop_apply_func(funcs[i], cur, ctx, loc_ok, mut rng)
+    }
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// Entry expansion / weighted selection / stack splitting
+// ---------------------------------------------------------------------------
+
+priv fn obu_drop_expand(
+    e: xb_loot.LootEntry,
+    ctx: xb_loot.LootContext,
+    loc_ok: bool,
+    mut rng: xb_rng.XoroshiroRandom,
+    mut out: Vec<ObuLeaf>,
+) -> bool {
+    match e {
+        .Item { name, weight, quality, conditions, functions } => {
+            if !obu_drop_cond_all(conditions, ctx, loc_ok, mut rng) {
+                return false
+            }
+            out.push(.Item { name: name.clone(), weight, quality, funcs: functions.clone() })
+            true
+        },
+        .Empty { weight, quality, conditions } => {
+            if !obu_drop_cond_all(conditions, ctx, loc_ok, mut rng) {
+                return false
+            }
+            out.push(.Empty { weight, quality })
+            true
+        },
+        .Alternatives { children, conditions } => {
+            if !obu_drop_cond_all(conditions, ctx, loc_ok, mut rng) {
+                return false
+            }
+            for i in 0..children.len() {
+                if obu_drop_expand(children[i], ctx, loc_ok, mut rng, mut out) {
+                    return true
+                }
+            }
+            false
+        },
+        .Group { children, conditions } => {
+            if !obu_drop_cond_all(conditions, ctx, loc_ok, mut rng) {
+                return false
+            }
+            for i in 0..children.len() {
+                let _ = obu_drop_expand(children[i], ctx, loc_ok, mut rng, mut out)
+            }
+            true
+        },
+        .Sequence { children, conditions } => {
+            if !obu_drop_cond_all(conditions, ctx, loc_ok, mut rng) {
+                return false
+            }
+            for i in 0..children.len() {
+                if !obu_drop_expand(children[i], ctx, loc_ok, mut rng, mut out) {
+                    return false
+                }
+            }
+            true
+        },
+        .LootTableRef { .. } => false,
+    }
+}
+
+priv fn obu_drop_leaf_weight(l: ObuLeaf, luck: f32) -> i32 {
+    let wq = match l {
+        .Item { weight, quality, .. } => (weight, quality),
+        .Empty { weight, quality } => (weight, quality),
+    }
+    let raw = xb_loot.floor_i32(wq.0.to_f32() + wq.1.to_f32() * luck)
+    if raw < 0i32 { 0i32 } else { raw }
+}
+
+priv fn obu_drop_push_stack(max_stack: Map<str, i32>, d: ObuDropStack, mut out: Vec<ObuDropStack>) {
+    if d.name == "minecraft:air" {
+        return
+    }
+    let cap_opt = max_stack.lookup(d.name)
+    let cap = match cap_opt {
+        .Some(v) => v,
+        .None => 64i32,
+    }
+    let max = if cap <= 0i32 { 1i32 } else { cap }
+    if d.count < max {
+        out.push(ObuDropStack { name: d.name.clone(), count: d.count })
+        return
+    }
+    let remaining = d.count
+    while remaining > 0i32 {
+        let take = if remaining > max { max } else { remaining }
+        out.push(ObuDropStack { name: d.name.clone(), count: take })
+        remaining -= take
+    }
+}
+
+pub fn obu_drop_eval_table(
+    tables: Map<str, xb_loot.LootTable>,
+    table_id: str,
+    ctx: xb_loot.LootContext,
+    loc_ok: bool,
+    mut rng: xb_rng.XoroshiroRandom,
+    mut out: Vec<ObuDropStack>,
+    depth: u32,
+    max_stack: Map<str, i32>,
+) {
+    if depth > 8u32 {
+        return
+    }
+    let .Some(table) = tables.lookup(table_id) else { return }
+    for pi in 0..table.pools.len() {
+        let pool = table.pools[pi]
+        if !obu_drop_cond_all(pool.conditions, ctx, loc_ok, mut rng) {
+            continue
+        }
+        let base = obu_drop_num_int(pool.rolls, mut rng)
+        let bonus = xb_loot.floor_i32(obu_drop_num_float(pool.bonus_rolls, mut rng) * ctx.luck)
+        let total = base + bonus
+        let n = if total < 0i32 { 0i32 } else { total }
+        for _ in 0..n {
+            let leaves: Vec<ObuLeaf> = []
+            for ei in 0..pool.entries.len() {
+                let _ = obu_drop_expand(pool.entries[ei], ctx, loc_ok, mut rng, mut leaves)
+            }
+            let totalw = 0i32
+            for li in 0..leaves.len() {
+                totalw += obu_drop_leaf_weight(leaves[li], ctx.luck)
+            }
+            if leaves.len() == 0u64 || totalw <= 0i32 {
+                continue
+            }
+            let chosen = 0u64
+            if leaves.len() > 1u64 {
+                let idx = rng.next_int_bounded(totalw)
+                for li in 0..leaves.len() {
+                    idx -= obu_drop_leaf_weight(leaves[li], ctx.luck)
+                    if idx < 0i32 {
+                        chosen = li
+                        break
+                    }
+                }
+            }
+            match leaves[chosen] {
+                .Empty { .. } => {},
+                .Item { name, funcs, .. } => {
+                    let c1 = obu_drop_apply_funcs(funcs, 1i32, ctx, loc_ok, mut rng)
+                    let c2 = obu_drop_apply_funcs(pool.functions, c1, ctx, loc_ok, mut rng)
+                    let c3 = obu_drop_apply_funcs(table.functions, c2, ctx, loc_ok, mut rng)
+                    obu_drop_push_stack(max_stack, ObuDropStack { name: name.clone(), count: c3 }, mut out)
+                },
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Block path / world helpers / public drop entries
+// ---------------------------------------------------------------------------
+
+pub fn obu_drop_table_path(name: str) -> str {
+    let raw = if name.starts_with("minecraft:") { name[10u64..name.len()].clone() } else { name.clone() }
+    if raw.ends_with("_wall_banner") {
+        let stem = raw[0..(raw.len() - 12u64)].clone()
+        return "${stem}_banner"
+    }
+    if raw.ends_with("_wall_sign") {
+        let stem = raw[0..(raw.len() - 10u64)].clone()
+        return "${stem}_sign"
+    }
+    if raw.ends_with("_wall_hanging_sign") {
+        let stem = raw[0..(raw.len() - 18u64)].clone()
+        return "${stem}_hanging_sign"
+    }
+    if raw.ends_with("_wall_fan") {
+        let stem = raw[0..(raw.len() - 9u64)].clone()
+        return "${stem}_fan"
+    }
+    if raw.ends_with("_wall_torch") {
+        let stem = raw[0..(raw.len() - 11u64)].clone()
+        return "${stem}_torch"
+    }
+    if raw == "wall_torch" {
+        return "torch"
+    }
+    raw
+}
+
+pub fn obu_drop_loc_ok(facts: ObuFacts, l: ObuLevel, state: u32, name: str, x: i32, y: i32, z: i32) -> bool {
+    if name != "minecraft:tall_grass" && name != "minecraft:large_fern" {
+        return false
+    }
+    let half_opt = obu_prop(facts, state, "half")
+    let .Some(half) = half_opt else { return false }
+    let is_lower = half == "lower"
+    if !is_lower && half != "upper" {
+        return false
+    }
+    let other_y = if is_lower { y + 1i32 } else { y - 1i32 }
+    let want = if is_lower { "upper" } else { "lower" }
+    let other = l.get_block(x, other_y, z)
+    if obu_state_name(facts, other) != name {
+        return false
+    }
+    let other_half_opt = obu_prop(facts, other, "half")
+    let .Some(other_half) = other_half_opt else { return false }
+    other_half == want
+}
+
+priv fn obu_drop_block_resources_eval(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    state: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+    move ctx_opt: Option<xb_loot.LootContext>,
+    null_entity: bool,
+) {
+    let name = obu_state_name(facts, state)
+    let path = obu_drop_table_path(name)
+    let table_id = "minecraft:blocks/$path"
+    if facts.drops.tables.get_view(table_id) is .None {
+        return
+    }
+    if l.live {
+        l.drop_events.push(.LootRoll { table_id: table_id.clone(), x, y, z })
+    } else {
+        l.loot_drop(table_id)
+    }
+    // `chorus_flower.json` / `snow.json` gate on `entity_properties` `this`: a null
+    // `THIS_ENTITY` (`Block.dropResources` with no entity) fails, so zero drops, zero draws.
+    if null_entity && (path == "chorus_flower" || path == "snow") {
+        return
+    }
+    // `decorated_pot.json`'s `dynamic` `minecraft:sherds` entry wins the alternatives when
+    // `cracked=true`; with no block entity / dynamic sherd resolver it produces no stack.
+    if path == "decorated_pot" {
+        let cracked = obu_prop(facts, state, "cracked") ?? ""
+        if cracked == "true" {
+            return
+        }
+    }
+    let ctx = match ctx_opt {
+        .Some(c) => c,
+        .None => xb_loot.LootContext.default(),
+    }
+    if ctx.block_props.is_empty() {
+        match facts.reg.state_props(state) {
+            .Some(p) => { ctx.block_props = p },
+            .None => {},
+        }
+    }
+    let loc_ok = obu_drop_loc_ok(facts, l, state, name, x, y, z)
+    let seq_key = "minecraft:blocks/$path"
+    let seq = match l.loot_sequences.lookup(seq_key) {
+        .Some(r) => r,
+        .None => obu_drop_named_sequence(seq_key, l.world_seed),
+    }
+    let drops: Vec<ObuDropStack> = []
+    obu_drop_eval_table(
+        facts.drops.tables,
+        table_id,
+        ctx,
+        loc_ok,
+        mut seq,
+        mut drops,
+        0u32,
+        facts.drops.max_stack,
+    )
+    l.loot_sequences.insert(seq_key, seq)
+    for i in 0..drops.len() {
+        if l.live {
+            let rx = l.rng.next_double()
+            let ry = l.rng.next_double()
+            let rz = l.rng.next_double()
+            if drops[i].count > 0i32 {
+                l.drop_events.push(.ItemEntity(ObuDropEvent {
+                    table_id: table_id.clone(),
+                    x,
+                    y,
+                    z,
+                    item_name: drops[i].name.clone(),
+                    count: drops[i].count,
+                    scatter_x: rx,
+                    scatter_y: ry,
+                    scatter_z: rz,
+                }))
+            }
+        } else {
+            l.spawn_item_entity(drops[i].count)
+        }
+    }
+}
+
+pub fn obu_drop_block_resources(mut l: ObuLevel, facts: ObuFacts, state: u32, x: i32, y: i32, z: i32) {
+    obu_drop_block_resources_eval(mut l, facts, state, x, y, z, .None, true)
+}
+
+pub fn obu_drop_block_resources_with_ctx(
+    mut l: ObuLevel,
+    facts: ObuFacts,
+    state: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+    move ctx_opt: Option<xb_loot.LootContext>,
+    null_entity: bool,
+) {
+    obu_drop_block_resources_eval(mut l, facts, state, x, y, z, move ctx_opt, null_entity)
+}

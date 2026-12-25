@@ -1,0 +1,272 @@
+/// Server-side player movement validation, environment flags, and fall-damage
+/// multipliers bridging `xb_player` physics with live `xb_server` sessions.
+namespace xb_server
+
+priv const PB_EYE_HEIGHT: f64 = 1.62
+priv const PB_BODY_HEIGHT: f64 = 0.5
+priv const PB_SUPPORT_OFFSET: f64 = 0.2
+priv const PB_VEL_GRACE: f64 = 0.5
+// 100 blocks/tick: rejects teleport hacks while allowing DST chunk-crossing
+// moves, elytra/riptide/piston bursts, and single-packet long moves.
+priv const PB_MAX_HORIZ_DIST_SQ: f64 = 10000.0
+priv const PB_MAX_UPWARD_DY: f64 = 10.0
+
+priv const PB_LANDING_HAY: u8 = 1u8
+priv const PB_LANDING_BED: u8 = 2u8
+priv const PB_LANDING_SLIME: u8 = 3u8
+priv const PB_LANDING_HONEY: u8 = 4u8
+priv const PB_LANDING_WATER: u8 = 5u8
+
+/// Per-packet player environment snapshot derived from the world blocks
+/// surrounding the player's feet, body, eyes, and support position.
+@derive(Copy, Eq, Show)
+pub struct PlayerEnvFlags {
+    pub in_water_body: bool,
+    pub in_water_eyes: bool,
+    pub in_lava: bool,
+    pub on_climbable: bool,
+    pub in_cobweb: bool,
+    pub in_fire: bool,
+    /// `0` normal, `1` hay bale, `2` bed, `3` slime, `4` honey,
+    /// `5` water/powder snow.
+    pub landing_block_kind: u8,
+}
+
+/// True when `v` is neither `NaN` nor `±Inf`.
+pub fn is_valid_finite_f64(v: f64) -> bool {
+    !std.f64.is_nan(v) && std.f64.is_finite(v)
+}
+
+priv fn pb_block_name_at(srv: ServerState, bx: i32, by: i32, bz: i32) -> str {
+    let pos = xb_math.BlockPos.new(bx, by, bz)
+    let state_id = srv.world.get_block(pos)
+    s6_block_name_for_state(srv, state_id)
+}
+
+priv fn pb_is_water_name(name: str) -> bool {
+    name.contains("minecraft:water")
+}
+
+priv fn pb_is_lava_name(name: str) -> bool {
+    name.contains("minecraft:lava")
+}
+
+priv fn pb_is_climbable_name(name: str) -> bool {
+    name.contains("ladder") || name.contains("vine") || name.contains("scaffolding")
+}
+
+priv fn pb_is_fire_name(name: str) -> bool {
+    name.contains("minecraft:fire") || name.contains("minecraft:soul_fire")
+}
+
+priv fn pb_landing_kind_for_name(name: str) -> u8 {
+    if name.contains("hay_block") || name.contains("hay_bale") {
+        PB_LANDING_HAY
+    } else if name.contains("_bed") || name.ends_with(":bed") {
+        PB_LANDING_BED
+    } else if name.contains("slime_block") {
+        PB_LANDING_SLIME
+    } else if name.contains("honey_block") {
+        PB_LANDING_HONEY
+    } else if pb_is_water_name(name) || name.contains("powder_snow") {
+        PB_LANDING_WATER
+    } else {
+        0u8
+    }
+}
+
+/// Samples the blocks at feet (`y`), body (`y + 0.5`), eyes (`y + 1.62`),
+/// and support (`y - 0.2`) without allocating collections.
+pub fn player_env_flags(srv: ServerState, x: f64, y: f64, z: f64) -> PlayerEnvFlags {
+    let bx = floor_to_i32(x)
+    let bz = floor_to_i32(z)
+    let feet = pb_block_name_at(srv, bx, floor_to_i32(y), bz)
+    let body = pb_block_name_at(srv, bx, floor_to_i32(y + PB_BODY_HEIGHT), bz)
+    let eyes = pb_block_name_at(srv, bx, floor_to_i32(y + PB_EYE_HEIGHT), bz)
+    let support = pb_block_name_at(srv, bx, floor_to_i32(y - PB_SUPPORT_OFFSET), bz)
+    PlayerEnvFlags {
+        in_water_body: pb_is_water_name(feet) || pb_is_water_name(body),
+        in_water_eyes: pb_is_water_name(eyes),
+        in_lava: pb_is_lava_name(feet) || pb_is_lava_name(body),
+        on_climbable: pb_is_climbable_name(feet) || pb_is_climbable_name(body),
+        in_cobweb: feet.contains("cobweb") || body.contains("cobweb"),
+        in_fire: pb_is_fire_name(feet) || pb_is_fire_name(body),
+        landing_block_kind: pb_landing_kind_for_name(support),
+    }
+}
+
+/// Multiplier applied to raw fall damage for the landing environment.
+/// Sneaking only suppresses block bounce; it does not alter fall damage.
+pub fn fall_damage_multiplier_for_env(env: PlayerEnvFlags, sneaking: bool) -> f32 {
+    let _ = sneaking
+    if env.landing_block_kind == PB_LANDING_SLIME || env.landing_block_kind == PB_LANDING_WATER {
+        0.0f32
+    } else if env.landing_block_kind == PB_LANDING_HAY || env.landing_block_kind == PB_LANDING_HONEY {
+        0.2f32
+    } else if env.landing_block_kind == PB_LANDING_BED {
+        0.5f32
+    } else {
+        1.0f32
+    }
+}
+
+priv fn pb_send_corrective_position(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) needs { xb_net.NetTransport } {
+    let tid = srv.next_teleport_id
+    srv.next_teleport_id += 1
+    if srv.next_teleport_id <= 0 {
+        srv.next_teleport_id = 1
+    }
+    let sx = if is_valid_finite_f64(srv.spawn_x) { srv.spawn_x } else { 0.0 }
+    let sy = if is_valid_finite_f64(srv.spawn_y) { srv.spawn_y } else { 0.0 }
+    let sz = if is_valid_finite_f64(srv.spawn_z) { srv.spawn_z } else { 0.0 }
+    let tx = if is_valid_finite_f64(x) { x } else { sx }
+    let ty = if is_valid_finite_f64(y) { y } else { sy }
+    let tz = if is_valid_finite_f64(z) { z } else { sz }
+    let tyaw = if std.f32.is_finite(yaw) { yaw } else { 0.0f32 }
+    let tpitch = if std.f32.is_finite(pitch) { pitch } else { 0.0f32 }
+    srv.writer.clear()
+    xb_proto.PlayerPosition {
+        teleport_id: tid,
+        change: xb_proto.PositionMoveRotation {
+            x: tx,
+            y: ty,
+            z: tz,
+            dx: 0.0,
+            dy: 0.0,
+            dz: 0.0,
+            y_rot: tyaw,
+            x_rot: tpitch,
+        },
+        relatives: 0,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
+}
+
+priv fn pb_velocity_grace(s: Session) -> bool {
+    if s.hurt_invuln_ticks > 0u8 {
+        return true
+    }
+    if !is_valid_finite_f64(s.vel_x) || !is_valid_finite_f64(s.vel_y) || !is_valid_finite_f64(s.vel_z) {
+        return false
+    }
+    let speed_sq = s.vel_x * s.vel_x + s.vel_y * s.vel_y + s.vel_z * s.vel_z
+    speed_sq > PB_VEL_GRACE * PB_VEL_GRACE
+}
+
+priv fn pb_decay_velocity(v: f64, factor: f64) -> f64 {
+    if !is_valid_finite_f64(v) {
+        return 0.0
+    }
+    let decayed = v * factor
+    if decayed.abs() < 0.0001 {
+        0.0
+    } else {
+        decayed
+    }
+}
+
+/// Validates a client movement packet and applies it to the session when legal.
+/// Non-finite coordinates and absurd survival teleports are rejected with a
+/// corrective `PlayerPosition` packet (incrementing `next_teleport_id`).
+/// Accepted moves apply vanilla survival exhaustion, environment fall-distance
+/// resets, and smooth velocity decay. Returns `true` when the move is accepted.
+pub fn validate_and_apply_player_move(
+    mut srv: ServerState,
+    mut s: Session,
+    new_x: f64,
+    new_y: f64,
+    new_z: f64,
+    new_on_ground: bool,
+) -> bool needs { xb_net.NetTransport } {
+    if !is_valid_finite_f64(new_x) || !is_valid_finite_f64(new_y) || !is_valid_finite_f64(new_z) {
+        pb_send_corrective_position(mut srv, s.conn_id, s.x, s.y, s.z, s.yaw, s.pitch)
+        return false
+    }
+
+    let old_x = if is_valid_finite_f64(s.x) { s.x } else { new_x }
+    let old_y = if is_valid_finite_f64(s.y) { s.y } else { new_y }
+    let old_z = if is_valid_finite_f64(s.z) { s.z } else { new_z }
+    let dx = new_x - old_x
+    let dy = new_y - old_y
+    let dz = new_z - old_z
+    let horiz_dist_sq = dx * dx + dz * dz
+
+    let invulnerable = s.vitals.gamemode.is_invulnerable()
+    if !invulnerable && !pb_velocity_grace(s) {
+        if horiz_dist_sq > PB_MAX_HORIZ_DIST_SQ || dy > PB_MAX_UPWARD_DY {
+            pb_send_corrective_position(mut srv, s.conn_id, s.x, s.y, s.z, s.yaw, s.pitch)
+            return false
+        }
+    }
+
+    let env = player_env_flags(srv, new_x, new_y, new_z)
+    let in_water = env.in_water_body || env.in_water_eyes
+    let horiz_dist = horiz_dist_sq.sqrt()
+    let sprinting = s.sprinting && !s.sneaking
+    let flying = s.vitals.gamemode.allows_flying()
+
+    if !flying {
+        if in_water && horiz_dist > 0.0 {
+            xb_player.add_exhaustion(
+                mut s.vitals.food,
+                horiz_dist.to_f32() * xb_player.EXHAUSTION_SWIM_PER_METER,
+            )
+        } else if sprinting && new_on_ground && horiz_dist > 0.0 {
+            xb_player.add_exhaustion(
+                mut s.vitals.food,
+                horiz_dist.to_f32() * xb_player.EXHAUSTION_SPRINT_PER_METER,
+            )
+        }
+        if s.on_ground && !new_on_ground && dy > 0.1 {
+            award_custom_holder(mut srv, s.name.clone(), "minecraft:jump")
+            if sprinting {
+                xb_player.add_exhaustion(mut s.vitals.food, xb_player.EXHAUSTION_SPRINT_JUMP)
+            } else {
+                xb_player.add_exhaustion(mut s.vitals.food, xb_player.EXHAUSTION_JUMP)
+            }
+        }
+    }
+
+    let slow_falling = xb_player.has(s.vitals.effects, .SlowFalling)
+    let fall_exempt = in_water
+        || env.on_climbable
+        || env.in_cobweb
+        || env.landing_block_kind == PB_LANDING_WATER
+        || invulnerable
+        || slow_falling
+    if fall_exempt {
+        s.fall_distance = 0.0
+    } else if !new_on_ground && new_y < old_y {
+        s.fall_distance += old_y - new_y
+    }
+
+    s.vel_x = pb_decay_velocity(s.vel_x, 0.91)
+    s.vel_y = pb_decay_velocity(s.vel_y, 0.98)
+    s.vel_z = pb_decay_velocity(s.vel_z, 0.91)
+
+    let pb_old_on_ground = s.on_ground
+    s.x = new_x
+    s.y = new_y
+    s.z = new_z
+    s.on_ground = new_on_ground
+    let pdim = stage10_player_dim(srv.stage10, s.conn_id.raw)
+    let _ = pdim
+    if s.on_ground && horiz_dist > 0.05 {
+        let step_snd = s8_block_step_sound(srv, new_x, new_y, new_z)
+        broadcast_sound(mut srv, step_snd, xb_proto.SOUND_SRC_NEUTRAL, new_x, new_y, new_z, 0.15f32, 1.0f32, .None)
+    }
+    es_player_move(mut srv, mut s, pb_old_on_ground)
+    if horiz_dist > 0.0 && s.on_ground {
+        apply_frost_walker(mut srv, s)
+        soul_speed_move_wear(mut srv, mut s)
+    }
+    true
+}

@@ -1,0 +1,1278 @@
+/// Unit tests for `xb_plugins`: in-memory capability service layers,
+/// zero-allocation Tier-A tick dispatch proof, and `HotPluginManager` error/transactional paths.
+namespace xb_plugins
+
+// Minimal mock layers used only for unit tests in this file.
+layer MockWorldView(tick: u64): xb_api.WorldView {
+    fn current_tick() -> u64 { tick }
+    fn chunk_count() -> u64 { 16u64 }
+    fn get_block(_x: i32, _y: i32, _z: i32) -> u32 { 0u32 }
+}
+
+layer MockPlayersApi(count: u64): xb_api.PlayersApi {
+    fn player_count() -> u64 { count }
+    fn player_names() -> Vec<str> { [] }
+    fn find_player(_name: str) -> Option<xb_api.PlayerSnapshot> { .None }
+    fn send_message(_player_id: u64, _msg: str) {}
+    fn broadcast(_msg: str) {}
+    fn kick_player(_player_id: u64, _reason: str) {}
+}
+
+@budget(max_heap_allocs: 0)
+fn run_zero_alloc_tick_sample(tick: u64, listeners: u64) -> u64 needs {
+    xb_api.WorldView,
+    xb_api.PlayersApi,
+} {
+    dispatch_tick_zero_alloc(tick, listeners) { t =>
+        let _cur = xb_api.WorldView.current_tick()
+        let _n = xb_api.PlayersApi.player_count()
+        let _unused = t
+    }
+}
+
+struct MockHotDlState {
+    next_lib: u64,
+    abi_to_return: u32,
+    resolve_to_return: u64,
+    invoke_ret: i32,
+    invoke_calls: u64,
+    close_calls: u64,
+    closed_libs: Vec<u64>,
+    last_err: str,
+    last_event_kind: u32,
+    last_reload_count: u64,
+    emit_action_on_event: bool,
+    force_same_lib: u64,
+}
+
+fn MockHotDlState.new() -> MockHotDlState {
+    MockHotDlState {
+        next_lib: 100u64,
+        abi_to_return: xb_api.HOT_ABI_VERSION,
+        resolve_to_return: 9001u64,
+        invoke_ret: xb_api.HOT_RET_ALLOW,
+        invoke_calls: 0u64,
+        close_calls: 0u64,
+        closed_libs: [],
+        last_err: "",
+        last_event_kind: 99u32,
+        last_reload_count: 0u64,
+        emit_action_on_event: false,
+        force_same_lib: 0u64,
+    }
+}
+
+layer HotLoader.Mock(st: std.sync.Shared<std.sync.Mutex<MockHotDlState>>): HotLoader {
+    fn open(_path: str) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if s.force_same_lib != 0u64 {
+                return s.force_same_lib
+            }
+            let h = s.next_lib
+            s.next_lib += 1u64
+            h
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if s.abi_to_return != xb_api.HOT_ABI_VERSION {
+                s.last_err = "mock abi mismatch"
+            }
+            s.abi_to_return
+        }
+    }
+    fn resolve_on_event(_lib: u64) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if s.resolve_to_return == 0u64 {
+                s.last_err = "mock missing symbol"
+            }
+            s.resolve_to_return
+        }
+    }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let (ret, should_emit) = std.sync.Shared.with_mutex(st) { mut s =>
+            s.invoke_calls += 1u64
+            (s.invoke_ret, s.emit_action_on_event)
+        }
+        let (ev, rc) = std.hot.with_box_mut<xb_api.HotPluginContext, (u32, u64)>(ctx_handle) { mut ctx =>
+            ctx.events_handled += 1u64
+            if should_emit {
+                ctx.emit_broadcast("mock-event")
+            }
+            if ret == xb_api.HOT_RET_CANCEL {
+                ctx.cancel_event = true
+                ctx.cancel_reason = xb_api.own_str("cancelled-by-mock")
+            }
+            (ctx.event_kind, ctx.reload_count)
+        }
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.last_event_kind = ev
+            s.last_reload_count = rc
+        }
+        ret
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(lib: u64) -> i32 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.close_calls += 1u64
+            s.closed_libs.push(lib)
+            0i32
+        }
+    }
+    fn last_error() -> str {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.last_err.clone()
+        }
+    }
+}
+
+test "ScoreboardApi.InMemory isolates objectives with length-prefixed keys and saturates" {
+    let store = std.sync.Shared.new_mutex(ScoreboardStore.new())
+    provide { ScoreboardApi.InMemory(store) } {
+        assert xb_api.ScoreboardApi.get_score("joins", "Alice") is .None
+        assert xb_api.ScoreboardApi.add_score("joins", "Alice", 1i64) == 1i64
+        assert xb_api.ScoreboardApi.add_score("joins", "Alice", 4i64) == 5i64
+        xb_api.ScoreboardApi.set_score("arena", "Alice", 100i64)
+        xb_api.ScoreboardApi.set_score("ab", "c", 10i64)
+        xb_api.ScoreboardApi.set_score("a", "bc", 20i64)
+        xb_api.ScoreboardApi.set_score("a", "b:c", 30i64)
+        xb_api.ScoreboardApi.set_score("a:b", "c", 40i64)
+        xb_api.ScoreboardApi.set_score("a", "b\0c", 50i64)
+        xb_api.ScoreboardApi.set_score("a\0b", "c", 60i64)
+        assert xb_api.ScoreboardApi.get_score("joins", "Alice") is .Some(v) && v == 5i64
+        assert xb_api.ScoreboardApi.get_score("arena", "Alice") is .Some(v) && v == 100i64
+        assert xb_api.ScoreboardApi.get_score("ab", "c") is .Some(v) && v == 10i64
+        assert xb_api.ScoreboardApi.get_score("a", "bc") is .Some(v) && v == 20i64
+        assert xb_api.ScoreboardApi.get_score("a", "b:c") is .Some(v) && v == 30i64
+        assert xb_api.ScoreboardApi.get_score("a:b", "c") is .Some(v) && v == 40i64
+        assert xb_api.ScoreboardApi.get_score("a", "b\0c") is .Some(v) && v == 50i64
+        assert xb_api.ScoreboardApi.get_score("a\0b", "c") is .Some(v) && v == 60i64
+        xb_api.ScoreboardApi.clear_objective("a")
+        assert xb_api.ScoreboardApi.get_score("a", "bc") is .None
+        assert xb_api.ScoreboardApi.get_score("a", "b:c") is .None
+        assert xb_api.ScoreboardApi.get_score("a", "b\0c") is .None
+        assert xb_api.ScoreboardApi.get_score("a:b", "c") is .Some(v) && v == 40i64
+        assert xb_api.ScoreboardApi.get_score("a\0b", "c") is .Some(v) && v == 60i64
+        xb_api.ScoreboardApi.clear_objective("ab")
+        assert xb_api.ScoreboardApi.get_score("ab", "c") is .None
+        xb_api.ScoreboardApi.clear_objective("joins")
+        assert xb_api.ScoreboardApi.get_score("joins", "Alice") is .None
+        assert xb_api.ScoreboardApi.get_score("arena", "Alice") is .Some(v) && v == 100i64
+        // Saturating addition never traps on i64 overflow/underflow
+        xb_api.ScoreboardApi.set_score("sat", "max", 9223372036854775807i64)
+        assert xb_api.ScoreboardApi.add_score("sat", "max", 10i64) == 9223372036854775807i64
+        xb_api.ScoreboardApi.set_score("sat", "min", -9223372036854775807i64 - 1i64)
+        assert xb_api.ScoreboardApi.add_score("sat", "min", -10i64) == -9223372036854775807i64 - 1i64
+    }
+    std.sync.Shared.release_mutex(move store)
+}
+
+test "PluginStorage.InMemory get set delete" {
+    let store = std.sync.Shared.new_mutex(PluginStorageStore.new())
+    provide { PluginStorage.InMemory(store) } {
+        assert xb_api.PluginStorage.get("last_joined") is .None
+        xb_api.PluginStorage.set("last_joined", "Alice")
+        assert xb_api.PluginStorage.get("last_joined") is .Some(v) && v == "Alice"
+        xb_api.PluginStorage.set("last_joined", "Bob")
+        assert xb_api.PluginStorage.get("last_joined") is .Some(v) && v == "Bob"
+        assert xb_api.PluginStorage.delete("last_joined")
+        assert !xb_api.PluginStorage.delete("last_joined")
+        assert xb_api.PluginStorage.get("last_joined") is .None
+    }
+    std.sync.Shared.release_mutex(move store)
+}
+
+test "SchedulerApi.InMemory schedules cancels and pops due tasks in order" {
+    let store = std.sync.Shared.new_mutex(SchedulerStore.new())
+    provide { SchedulerApi.InMemory(store, 100u64) } {
+        let id1 = xb_api.SchedulerApi.schedule_after(10u64, "t10")
+        let id2 = xb_api.SchedulerApi.schedule_after(5u64, "t5")
+        let id3 = xb_api.SchedulerApi.schedule_after(20u64, "t20")
+        let id4 = xb_api.SchedulerApi.schedule_after(2u64, "t2")
+        let id5 = xb_api.SchedulerApi.schedule_after(5u64, "t5b")
+        let id_sat = xb_api.SchedulerApi.schedule_after(18446744073709551615u64, "sat")
+        assert id1 == 1u64
+        assert id2 == 2u64
+        assert id3 == 3u64
+        assert id4 == 4u64
+        assert id5 == 5u64
+        assert id_sat == 6u64
+        assert xb_api.SchedulerApi.cancel_task(id1)
+        assert !xb_api.SchedulerApi.cancel_task(id1)
+    }
+    let due: Vec<xb_api.ScheduledTask> = []
+    std.sync.Shared.with_mutex(store) { mut s =>
+        s.pop_due_tasks(101u64, mut due)
+        assert due.is_empty()
+        // Popping tick 110 must emit [t2 (102), t5 (105, id=2), t5b (105, id=5)] in (due_tick, task_id) order!
+        s.pop_due_tasks(110u64, mut due)
+        assert due.len() == 3
+        assert due[0].task_id == 4u64 && due[0].due_tick == 102u64 && due[0].tag == "t2"
+        assert due[1].task_id == 2u64 && due[1].due_tick == 105u64 && due[1].tag == "t5"
+        assert due[2].task_id == 5u64 && due[2].due_tick == 105u64 && due[2].tag == "t5b"
+        assert s.tasks.len() == 2
+        s.pop_due_tasks(120u64, mut due)
+        assert due.len() == 4
+        assert due[3].task_id == 3u64 && due[3].tag == "t20"
+        assert s.tasks.len() == 1
+        assert s.tasks[0].due_tick == 18446744073709551615u64
+    }
+    std.sync.Shared.release_mutex(move store)
+}
+
+test "Tier-A dispatch_tick_zero_alloc performs 0 heap allocations" {
+    let snap = xb_api.PlayerSnapshot {
+        id: xb_api.PlayerId { raw: 7u64 },
+        entity_id: 1i32,
+        name: "Alice",
+        x: 0.0,
+        y: 64.0,
+        z: 0.0,
+        yaw: 0.0f32,
+        pitch: 0.0f32,
+        on_ground: true,
+    }
+    let sb = std.sync.Shared.new_mutex(ScoreboardStore.new())
+    let kv = std.sync.Shared.new_mutex(PluginStorageStore.new())
+    let sched = std.sync.Shared.new_mutex(SchedulerStore.new())
+    provide {
+        MockWorldView(42u64),
+        MockPlayersApi(3u64),
+        ScoreboardApi.InMemory(sb),
+        PluginStorage.InMemory(kv),
+        SchedulerApi.InMemory(sched, 42u64),
+    } {
+        assert run_zero_alloc_tick_sample(42u64, 0u64) == 0u64
+        assert run_zero_alloc_tick_sample(42u64, 5u64) == 5u64
+        dispatch_tier_a_tick(42u64) { t =>
+            assert t == xb_api.WorldView.current_tick()
+        }
+        dispatch_tier_a_player_join(snap) { p =>
+            let _ = xb_api.ScoreboardApi.add_score("joins", p.name, 1i64)
+            xb_api.PluginStorage.set("last", p.name)
+            let _ = xb_api.SchedulerApi.schedule_after(10u64, "tip")
+        }
+        dispatch_tier_a_player_quit(snap) { p =>
+            assert p.name == "Alice"
+        }
+        let chat_dec = dispatch_tier_a_player_chat(snap, "hi") { _p, msg =>
+            if msg == "bad" { .Cancel { reason: .Some("nope") } } else { .Allow }
+        }
+        assert chat_dec is .Allow
+        let block_dec = dispatch_tier_a_block_place(snap, 0i32, 64i32, 0i32, 1u32) { _p, x, _y, z, _s =>
+            if x == 0i32 && z == 0i32 { .Cancel { reason: .Some("spawn") } } else { .Allow }
+        }
+        assert block_dec is .Cancel { reason: .Some(r) } && r == "spawn"
+        let handled = dispatch_tier_a_command(snap, "stats") { p, cmd =>
+            cmd == "stats" && xb_api.ScoreboardApi.get_score("joins", p.name) is .Some(v) && v == 1i64
+        }
+        assert handled
+        let task = xb_api.ScheduledTask { task_id: 1u64, due_tick: 52u64, tag: "tip" }
+        dispatch_tier_a_task(task) { t =>
+            assert t.tag == "tip"
+        }
+    }
+    std.sync.Shared.release_mutex(move sb)
+    std.sync.Shared.release_mutex(move kv)
+    std.sync.Shared.release_mutex(move sched)
+}
+
+test "HotPluginManager real HotDl rejects nonexistent so and missing names" {
+    let mgr = HotPluginManager.new()
+    assert mgr.is_empty()
+    assert mgr.plugin_count() == 0u64
+    provide { HotDl } {
+        provide { HotLoader.Native } {
+            let r1 = mgr.load_plugin("bad", "/nonexistent/path/xb_missing_plugin.so", 0u64, 0u64)
+            assert r1.is_err()
+            assert mgr.is_empty()
+
+            let r2 = mgr.load_plugin("", "/nonexistent/path/xb_missing_plugin.so", 0u64, 0u64)
+            assert r2.is_err()
+
+            let r3 = mgr.reload_plugin("missing", .None, 0u64, 0u64)
+            assert r3.is_err()
+
+            let r4 = mgr.unload_plugin("missing", 0u64, 0u64)
+            assert r4.is_err()
+
+            // Empty dispatchers are no-ops
+            let actions: Vec<xb_api.PluginAction> = []
+            mgr.dispatch_tick(1u64, 0u64, mut actions)
+            assert actions.is_empty()
+            let d = mgr.dispatch_command(1u64, 0u64, 1u64, "Alice", "tag", mut actions)
+            assert d is .Allow
+            mgr.close_all()
+        }
+    }
+}
+
+test "HotPluginManager transactional reload, ABI check, same-handle refcount, and cancel" {
+    let st = std.sync.Shared.new_mutex(MockHotDlState.new())
+    let mgr = HotPluginManager.new()
+    provide { HotLoader.Mock(st) } {
+        // Initial load succeeds (lib=100)
+        std.sync.Shared.with_mutex(st) { mut s => s.emit_action_on_event = true }
+        let load_res = mgr.load_plugin("arena", "/tmp/arena_v1.so", 10u64, 2u64)
+        assert load_res.is_ok()
+        assert mgr.plugin_count() == 1u64
+        assert mgr.has_plugin("arena")
+
+        // Duplicate name rejected without opening a second handle
+        let dup_res = mgr.load_plugin("arena", "/tmp/arena_v1.so", 11u64, 2u64)
+        assert dup_res.is_err()
+
+        // Failed reload (ABI mismatch) closes partial handle (101) and leaves old plugin alive!
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.abi_to_return = 99u32
+        }
+        let bad_reload = mgr.reload_plugin("arena", .Some("/tmp/arena_bad.so"), 12u64, 2u64)
+        assert bad_reload.is_err()
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.close_calls == 1u64
+            assert s.closed_libs[0] == 101u64
+            s.abi_to_return = xb_api.HOT_ABI_VERSION
+            s.resolve_to_return = 0u64
+        }
+
+        // Failed reload (missing symbol) closes partial handle (102) and leaves old plugin alive!
+        let bad_sym = mgr.reload_plugin("arena", .Some("/tmp/arena_nosym.so"), 13u64, 2u64)
+        assert bad_sym.is_err()
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.close_calls == 2u64
+            assert s.closed_libs[1] == 102u64
+            s.resolve_to_return = 9002u64
+        }
+
+        // Same-handle reload (glibc refcount case): closes extra ref, preserves lib=100 & increments reload_count
+        std.sync.Shared.with_mutex(st) { mut s => s.force_same_lib = 100u64 }
+        let same_reload = mgr.reload_plugin("arena", .None, 14u64, 2u64)
+        assert same_reload.is_ok()
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.close_calls == 3u64
+            assert s.closed_libs[2] == 100u64
+            assert s.last_event_kind == xb_api.HOT_EVENT_HEALTH_CHECK
+            assert s.last_reload_count == 1u64
+            s.force_same_lib = 0u64
+        }
+
+        // New-handle reload swaps to lib=103 and retains old lib=100 in the rollback ring
+        let new_reload = mgr.reload_plugin("arena", .Some("/tmp/arena_v2.so"), 15u64, 2u64)
+        assert new_reload.is_ok()
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.close_calls == 3u64
+            assert s.last_event_kind == xb_api.HOT_EVENT_HEALTH_CHECK
+            assert s.last_reload_count == 2u64
+        }
+
+        // Dispatch command with cancel returns owned Cancel reason and drains actions
+        let actions: Vec<xb_api.PluginAction> = []
+        std.sync.Shared.with_mutex(st) { mut s => s.invoke_ret = xb_api.HOT_RET_CANCEL }
+        let dec = mgr.dispatch_command(16u64, 2u64, 7u64, "Alice", "tag", mut actions)
+        assert dec is .Cancel { reason: .Some(r) } && r == "cancelled-by-mock"
+        assert actions.len() == 1
+
+        // Summaries reflect reload_count, events_handled (1 LOAD + 2*(RELOAD+HEALTH_CHECK) + 1 CMD), and ring_depth
+        let summaries = mgr.list_summaries()
+        assert summaries.len() == 1
+        assert summaries[0].name == "arena"
+        assert summaries[0].path == "/tmp/arena_v2.so"
+        assert summaries[0].reload_count == 2u64
+        assert summaries[0].events_handled == 6u64
+        assert summaries[0].revision == 3u64
+        assert summaries[0].ring_depth == 2u64
+
+        // Unload fires HOT_EVENT_UNLOAD, closes active lib=103 AND ring lib=100, and removes entry
+        let unload_res = mgr.unload_plugin("arena", 20u64, 2u64)
+        assert unload_res.is_ok()
+        assert mgr.is_empty()
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.last_event_kind == xb_api.HOT_EVENT_UNLOAD
+            assert s.close_calls == 5u64
+            assert s.closed_libs[3] == 103u64
+            assert s.closed_libs[4] == 100u64
+        }
+
+        // Load two plugins and confirm close_all fires HOT_EVENT_UNLOAD and closes both handles cleanly
+        let l1 = mgr.load_plugin("p1", "/tmp/p1.so", 21u64, 0u64)
+        let l2 = mgr.load_plugin("p2", "/tmp/p2.so", 22u64, 0u64)
+        assert l1.is_ok() && l2.is_ok()
+        assert mgr.plugin_count() == 2u64
+        mgr.close_all()
+        assert mgr.is_empty()
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.last_event_kind == xb_api.HOT_EVENT_UNLOAD
+            assert s.close_calls == 7u64
+        }
+    }
+    std.sync.Shared.release_mutex(move st)
+}
+
+layer HotLoader.V2Mock: HotLoader {
+    fn open(_path: str) -> u64 { 200u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 200u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            ctx.events_handled += 1u64
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+                ctx.lists.insert(xb_api.own_str("roles"), [xb_api.own_str("admin")])
+                ctx.blobs.insert(xb_api.own_str("cfg"), xb_api.own_bytes([0xAAu8, 0xBBu8]))
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_SERVER_START {
+                ctx.emit_run_console_command("say started")
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_PERM_CHECK {
+                if ctx.text_arg == "xb.allow" {
+                    ctx.perm_result = xb_api.PERM_ALLOW
+                } else if ctx.text_arg == "xb.deny" {
+                    ctx.perm_result = xb_api.PERM_DENY
+                }
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+                if ctx.text_arg == "handled_no_cancel" {
+                    ctx.handled_command = true
+                    ctx.reply_text = xb_api.own_str("ok-reply")
+                    return xb_api.HOT_RET_ALLOW
+                }
+                if ctx.text_arg == "emit_only" {
+                    ctx.emit_send_action_bar(ctx.actor_id, "bar-text")
+                    return xb_api.HOT_RET_ALLOW
+                }
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_CHAT_FORMAT {
+                ctx.reply_text = xb_api.own_str("${ctx.meta_prefix}${ctx.actor_name}${ctx.meta_suffix}: ${ctx.meta_chat_color}${ctx.text_arg}")
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_ANVIL_RENAME {
+                if ctx.text_arg == "bad" {
+                    ctx.cancel_event = true
+                    ctx.cancel_reason = xb_api.own_str("forbidden")
+                    return xb_api.HOT_RET_CANCEL
+                }
+                ctx.reply_text = xb_api.own_str("Renamed:${ctx.text_arg}")
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_TAB_COMPLETE {
+                ctx.suggestions.push(xb_api.own_str("alpha"))
+                ctx.suggestions.push(xb_api.own_str("beta"))
+                ctx.suggestions.push(xb_api.own_str("alpha"))
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_PLUGIN_MESSAGE {
+                if ctx.channel == "xb:echo" {
+                    ctx.emit_send_plugin_message(ctx.actor_id, ctx.channel, ctx.payload.view_of())
+                }
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_BLOCK_BREAK && ctx.block_x == 0 && ctx.block_z == 0 {
+                ctx.cancel_event = true
+                ctx.cancel_reason = xb_api.own_str("protected")
+                return xb_api.HOT_RET_CANCEL
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE && ctx.float_arg > 100.0 {
+                ctx.cancel_event = true
+                return xb_api.HOT_RET_CANCEL
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLICK && ctx.int_arg == 5i64 {
+                ctx.cancel_event = true
+                return xb_api.HOT_RET_CANCEL
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+                let roles_ok = ctx.lists.get_view("roles") is .Some(rs) && rs.len() == 1 && rs[0] == "admin"
+                let blobs_ok = ctx.blobs.get_view("cfg") is .Some(bs) && bs.len() == 2 && bs[0] == 0xAAu8
+                if roles_ok && blobs_ok {
+                    ctx.emit_broadcast("reload-ok")
+                }
+                return xb_api.HOT_RET_ALLOW
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "HotPluginManager v2 dispatches all new events and preserves lists/blobs across reload" {
+    let mgr = HotPluginManager.new()
+    provide { HotLoader.V2Mock } {
+        let lr = mgr.load_plugin("v2", "/tmp/v2.so", 1u64, 1u64)
+        assert lr.is_ok()
+
+        let actions: Vec<xb_api.PluginAction> = []
+        mgr.dispatch_server_start(1u64, 1u64, mut actions)
+        assert actions.len() == 1
+        assert actions[0] is .RunConsoleCommand { command } && command == "say started"
+
+        assert mgr.dispatch_perm_check(10u64, 1u64, "Alice", "uuid-1", "xb.allow") is .Some(true)
+        assert mgr.dispatch_perm_check(10u64, 1u64, "Alice", "uuid-1", "xb.deny") is .Some(false)
+        assert mgr.dispatch_perm_check(10u64, 1u64, "Alice", "uuid-1", "xb.unknown") is .None
+
+        let actor = HotActorMeta {
+            actor_id: 7u64,
+            actor_name: "Alice",
+            actor_uuid: "uuid-alice",
+            actor_op_level: 2u8,
+            actor_gamemode: 0u8,
+            actor_health: 20.0f32,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            pos_z: 0.0,
+            meta_prefix: "[VIP] ",
+            meta_suffix: " *",
+            meta_chat_color: "&a",
+            actor_inventory_snap: "sel=0",
+            online_players: ["Alice", "Bob"],
+        }
+
+        actions.clear()
+        let cmd_res = mgr.dispatch_command_with_meta(2u64, 2u64, actor, "handled_no_cancel", mut actions)
+        assert cmd_res.handled && cmd_res.reply_text == "ok-reply"
+
+        actions.clear()
+        let dec_emit = mgr.dispatch_command(3u64, 2u64, 7u64, "Alice", "emit_only", mut actions)
+        assert dec_emit is .Cancel { .. }
+        assert actions.len() == 1 && actions[0] is .SendActionBar { target, text } && target == 7u64 && text == "bar-text"
+
+        actions.clear()
+        let chat_fmt = mgr.dispatch_chat_format(4u64, 2u64, actor, "hello", mut actions)
+        assert chat_fmt is .ModifyChat { message } && message == "[VIP] Alice *: &ahello"
+
+        actions.clear()
+        assert mgr.dispatch_anvil_rename(5u64, 2u64, actor, "bad", mut actions) is .Cancel { reason: .Some(r) } && r == "forbidden"
+        assert mgr.dispatch_anvil_rename(6u64, 2u64, actor, "Sword", mut actions) is .ModifyChat { message } && message == "Renamed:Sword"
+
+        actions.clear()
+        let empty_seed: Vec<str> = []
+        let suggs = mgr.dispatch_tab_complete(7u64, 2u64, actor, "ta", empty_seed.view_of(), mut actions)
+        assert suggs.len() == 2 && suggs[0] == "alpha" && suggs[1] == "beta"
+
+        actions.clear()
+        let _ = mgr.dispatch_plugin_message(8u64, 2u64, actor, "xb:echo", [1u8, 2u8, 3u8], mut actions)
+        assert actions.len() == 1 && actions[0] is .SendPluginMessage { target: _, channel, payload } && channel == "xb:echo" && payload.len() == 3
+
+        actions.clear()
+        assert mgr.dispatch_block_event(xb_api.HOT_EVENT_BLOCK_BREAK, 9u64, 2u64, actor, 0, 64, 0, 1u32, mut actions) is .Cancel { reason: .Some(r) } && r == "protected"
+        assert mgr.dispatch_block_event(xb_api.HOT_EVENT_BLOCK_PLACE, 10u64, 2u64, actor, 5, 64, 5, 2u32, mut actions) is .Allow
+
+        actions.clear()
+        assert mgr.dispatch_combat_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, 11u64, 2u64, actor, 9u64, "Bob", 150.0, "fall", mut actions) is .Cancel { .. }
+        assert mgr.dispatch_combat_event(xb_api.HOT_EVENT_PLAYER_DEATH, 12u64, 2u64, actor, 9u64, "Bob", 0.0, "slain", mut actions) is .Allow
+
+        actions.clear()
+        assert mgr.dispatch_container_event(xb_api.HOT_EVENT_CONTAINER_CLICK, 13u64, 2u64, actor, 1i64, 5i64, "Menu", mut actions) is .Cancel { .. }
+        assert mgr.dispatch_container_event(xb_api.HOT_EVENT_CONTAINER_OPEN, 14u64, 2u64, actor, 1i64, 0i64, "Menu", mut actions) is .Allow
+
+        // Reload preserves lists and blobs
+        let rel = mgr.reload_plugin("v2", .None, 15u64, 2u64)
+        assert rel is .Ok(rel_actions) && rel_actions.len() == 1
+            && rel_actions[0] is .Broadcast { text } && text == "reload-ok"
+        mgr.close_all()
+    }
+}
+
+test "HTTP egress allowlist validation and token redaction" {
+    let allow: Vec<str> = ["discord.com", "discordapp.com"]
+    assert validate_http_egress_url("https://discord.com/api/webhooks/123/secret_tok", allow.view_of()) is .Ok(h) && h == "discord.com"
+    assert validate_http_egress_url("https://canary.discord.com:443/api/webhooks/1/tok", allow.view_of()) is .Ok(h) && h == "canary.discord.com"
+    assert validate_http_egress_url("https://discordapp.com/api/webhooks/99/abc", allow.view_of()) is .Ok(h) && h == "discordapp.com"
+
+    // Reject insecure, non-allowlisted, userinfo, non-443, IP literal, and control chars
+    assert validate_http_egress_url("http://discord.com/api/webhooks/1/tok", allow.view_of()) is .Err(_)
+    assert validate_http_egress_url("https://evil.example.com/hook", allow.view_of()) is .Err(_)
+    assert validate_http_egress_url("https://notdiscord.com/hook", allow.view_of()) is .Err(_)
+    assert validate_http_egress_url("https://discord.com:8443/hook", allow.view_of()) is .Err(_)
+    assert validate_http_egress_url("https://user:pass@discord.com/hook", allow.view_of()) is .Err(_)
+    assert validate_http_egress_url("https://127.0.0.1/hook", allow.view_of()) is .Err(_)
+    assert validate_http_egress_url("https://localhost/hook", allow.view_of()) is .Err(_)
+    assert validate_http_egress_url("https://discord.com/a\r\nX-Inject: 1", allow.view_of()) is .Err(_)
+
+    // Token redaction never exposes webhook secret or query parameters
+    let r1 = redact_http_url("https://discord.com/api/webhooks/123456/SuperSecretToken?wait=true")
+    assert r1 == "https://discord.com/api/webhooks/123456/<redacted>"
+    assert !r1.contains("SuperSecretToken")
+    assert !r1.contains("wait=true")
+
+    assert is_safe_plugin_name("xb_discordbridge")
+    assert !is_safe_plugin_name("../escape")
+    assert !is_safe_plugin_name("a/b")
+    assert !is_safe_plugin_name("")
+}
+
+layer HotLoader.PhaseAExt: HotLoader {
+    fn open(_path: str) -> u64 { 901u64 }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 { 902u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            ctx.events_handled += 1u64
+            if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+                if ctx.get_persisted_data("cfg:greeting") is .Some(g) {
+                    ctx.emit_broadcast("preloaded:$g")
+                }
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLOSE {
+                ctx.emit_message(ctx.actor_id, "closed:${ctx.menu_id}:${ctx.world_name}")
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLICK {
+                ctx.emit_message(ctx.actor_id, "click:${ctx.menu_id}:${ctx.int_arg}:${ctx.click_button}:${ctx.click_mode}")
+                ctx.cancel_event = true
+                return xb_api.HOT_RET_CANCEL
+            }
+            if ctx.event_kind == xb_api.HOT_EVENT_ENTITY_INTERACT {
+                ctx.emit_message(ctx.actor_id, "npc:${ctx.entity_id}:${ctx.entity_kind}:${ctx.text_arg}")
+                ctx.cancel_event = true
+                return xb_api.HOT_RET_CANCEL
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 { 0i32 }
+    fn last_error() -> str { "" }
+}
+
+test "HotPluginManager preloads persisted_data and dispatches Phase A container & entity events" {
+    provide { HotLoader.PhaseAExt } {
+        let mgr = HotPluginManager.new()
+        let preload: Map<str, str> = Map.new()
+        preload.insert("cfg:greeting", "welcome-kv")
+        mgr.preload_plugin_data("ext_test", move preload)
+
+        let load_res = mgr.load_plugin("ext_test", "/plugins/ext_test.so", 1u64, 1u64)
+        assert load_res is .Ok(init_acts) && init_acts.len() == 1
+            && init_acts[0] is .Broadcast { text } && text == "preloaded:welcome-kv"
+
+        mgr.player_worlds.insert(7u64, xb_api.own_str("lobby"))
+        let actor = HotActorMeta.basic(7u64, "Alice")
+        let actions: Vec<xb_api.PluginAction> = []
+
+        let dec_click = mgr.dispatch_container_event_detailed(
+            xb_api.HOT_EVENT_CONTAINER_CLICK,
+            2u64,
+            1u64,
+            actor,
+            3i64,
+            11i64,
+            1,
+            2,
+            "shop_main",
+            "Shop",
+            mut actions,
+        )
+        assert dec_click is .Cancel { .. }
+        assert actions.len() == 1 && actions[0] is .SendMessage { target: _, text } && text == "click:shop_main:11:1:2"
+
+        actions.clear()
+        let dec_close = mgr.dispatch_container_event_detailed(
+            xb_api.HOT_EVENT_CONTAINER_CLOSE,
+            3u64,
+            1u64,
+            actor,
+            3i64,
+            0i64,
+            0,
+            0,
+            "shop_main",
+            "Shop",
+            mut actions,
+        )
+        assert dec_close is .Allow
+        assert actions.len() == 1 && actions[0] is .SendMessage { target: _, text } && text == "closed:shop_main:lobby"
+
+        actions.clear()
+        let dec_npc = mgr.dispatch_entity_interact(
+            4u64,
+            1u64,
+            actor,
+            55,
+            "npc:guide",
+            "villager",
+            0i64,
+            10.0,
+            64.0,
+            -5.0,
+            mut actions,
+        )
+        assert dec_npc is .Cancel { .. }
+        assert actions.len() == 1 && actions[0] is .SendMessage { target: _, text } && text == "npc:55:villager:npc:guide"
+
+        mgr.close_all()
+    }
+}
+
+test "HotPluginManager rejects legacy v1 0x58420001 plugin ABI and closes handle" {
+    assert xb_api.HOT_ABI_VERSION == 0x5842_0002u32
+    assert xb_api.HOT_ABI_VERSION_V1 == 0x5842_0001u32
+    let st = std.sync.Shared.new_mutex(MockHotDlState.new())
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.abi_to_return = xb_api.HOT_ABI_VERSION_V1
+    }
+    let mgr = HotPluginManager.new()
+    provide { HotLoader.Mock(st) } {
+        let res = mgr.load_plugin("legacy_v1", "/tmp/legacy_v1.so", 1u64, 0u64)
+        assert res is .Err(msg) && msg.contains("ABI mismatch")
+    }
+    assert mgr.plugin_count() == 0u64
+    std.sync.Shared.with_mutex(st) { mut s =>
+        assert s.close_calls == 1u64
+        assert s.closed_libs.len() == 1u64 && s.closed_libs[0] == 100u64
+    }
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "HostHttpRequest preserves raw url and auth_header while HostHttpAudit stays redacted" {
+    let raw_url = "https://discord.com/api/webhooks/123456/SuperSecretToken?wait=true"
+    let raw_auth = "Bearer secret-bot-token"
+    let redacted = redact_http_url(raw_url)
+    let body = "{\"content\":\"hello\"}"
+    let req = HostHttpRequest {
+        tag: xb_api.own_str("chat"),
+        host: xb_api.own_str("discord.com"),
+        url: xb_api.own_str(raw_url),
+        redacted_url: xb_api.own_str(redacted),
+        json_body: xb_api.own_str(body),
+        auth_header: xb_api.own_str(raw_auth),
+        has_auth: true,
+    }
+    let audit = HostHttpAudit {
+        tag: xb_api.own_str("chat"),
+        host: xb_api.own_str("discord.com"),
+        redacted_url: xb_api.own_str(redacted),
+        allowed: true,
+        reason: xb_api.own_str("queued"),
+        body_len: body.len(),
+    }
+    assert req.url == raw_url
+    assert req.auth_header == raw_auth
+    assert req.redacted_url == "https://discord.com/api/webhooks/123456/<redacted>"
+    assert req.has_auth
+    assert !req.redacted_url.contains("SuperSecretToken")
+    assert !req.redacted_url.contains("wait=true")
+    let audit_shown = std.text.show(audit)
+    assert !audit_shown.contains("SuperSecretToken")
+    assert !audit_shown.contains("secret-bot-token")
+    assert !audit_shown.contains("wait=true")
+
+    let mgr = HotPluginManager.new()
+    assert mgr.sidebar_has_obj.len() == 0u64
+    assert mgr.team_sent.len() == 0u64
+}
+
+test "HotPluginManager per-world gamerules resolve camelCase and snake_case aliases" {
+    let mgr = HotPluginManager.new()
+    let gr_a: Map<str, str> = Map.new()
+    gr_a.insert("naturalRegeneration", "false")
+    gr_a.insert("pvp", "false")
+    mgr.managed_worlds.insert("arena_a", HostWorldMeta {
+        name: "arena_a",
+        env: "normal",
+        generator: "flat",
+        seed: 1i64,
+        gamerules: move gr_a,
+        day_time: 6000i64,
+        weather: "clear",
+        duration_ticks: 0,
+    })
+    let gr_b: Map<str, str> = Map.new()
+    gr_b.insert("natural_health_regeneration", "true")
+    mgr.managed_worlds.insert("arena_b", HostWorldMeta {
+        name: "arena_b",
+        env: "normal",
+        generator: "flat",
+        seed: 2i64,
+        gamerules: move gr_b,
+        day_time: 6000i64,
+        weather: "clear",
+        duration_ticks: 0,
+    })
+    mgr.player_worlds.insert(10u64, "arena_a")
+    mgr.player_worlds.insert(20u64, "arena_b")
+    assert !mgr.world_gamerule_bool(mgr.player_world_of(10u64), "naturalRegeneration", true)
+    assert !mgr.world_gamerule_bool("arena_a", "natural_health_regeneration", true)
+    assert !mgr.world_gamerule_bool("arena_a", "pvp", true)
+    assert mgr.world_gamerule_bool(mgr.player_world_of(20u64), "naturalRegeneration", false)
+    assert mgr.world_gamerule_bool("arena_b", "natural_health_regeneration", false)
+    assert mgr.world_gamerule_bool("unconfigured_world", "naturalRegeneration", true)
+    assert !mgr.world_gamerule_bool("unconfigured_world", "naturalRegeneration", false)
+}
+
+test "HotPluginManager v3 additive event hooks fast-path when empty and own new actions" {
+    let st = std.sync.Shared.new_mutex(MockHotDlState.new())
+    let mgr = HotPluginManager.new()
+    let actor = HotActorMeta.basic(1u64, "Alice")
+    let actions: Vec<xb_api.PluginAction> = []
+    provide { HotLoader.Mock(st) } {
+        assert mgr.dispatch_mob_damage(1u64, 1u64, actor, 55, "minecraft:cow", "tags=target", 4.0, 6.0f32, mut actions) is .Allow
+        let (cd, rep) = mgr.dispatch_item_craft(1u64, 1u64, actor, 10u32, "minecraft:stick", 4i64, "crafting_3x3", mut actions)
+        assert cd is .Allow && rep.is_empty()
+        assert mgr.dispatch_item_consume(1u64, 1u64, actor, 11u32, "minecraft:apple", 1i64, mut actions) is .Allow
+        assert mgr.dispatch_villager_trade(1u64, 1u64, actor, 77, "minecraft:villager", 12u32, "minecraft:emerald", 1i64, mut actions) is .Allow
+    }
+    assert actions.is_empty()
+    assert mgr.suppressed_death_drops.is_empty()
+    assert mgr.death_loot_transfers.is_empty()
+    assert mgr.viewer_profile_masks.is_empty()
+    assert mgr.pending_structures.is_empty()
+
+    let a1 = own_plugin_action(.SuppressDeathDrops { target: 9u64 })
+    let a2 = own_plugin_action(.PlaceContainerLoot { world: "world", x: 1, y: 64, z: 2, items_spec: "minecraft:diamond:2" })
+    let a3 = own_plugin_action(.TransferPlayerDeathLoot { target: 9u64, x: 1, y: 64, z: 2 })
+    let a4 = own_plugin_action(.SetViewerProfileMask { viewer: 1u64, target_uuid: "u", display_name: "d", skin_value: "v", skin_signature: "s" })
+    let a5 = own_plugin_action(.ClearViewerProfileMask { viewer: 1u64, target_uuid: "u" })
+    let a6 = own_plugin_action(.PlaceStructure { world: "world", structure_id: "minecraft:igloo", x: 0, y: 64, z: 0, rotation: "none" })
+    let a7 = own_plugin_action(.RegenRegion { world: "world", x1: 0, y1: 60, z1: 0, x2: 1, y2: 61, z2: 1, seed_or_fill: "air" })
+    assert a1 is .SuppressDeathDrops { .. }
+    assert a2 is .PlaceContainerLoot { .. }
+    assert a3 is .TransferPlayerDeathLoot { .. }
+    assert a4 is .SetViewerProfileMask { .. }
+    assert a5 is .ClearViewerProfileMask { .. }
+    assert a6 is .PlaceStructure { .. }
+    assert a7 is .RegenRegion { .. }
+    std.sync.Shared.release_mutex(move st)
+}
+
+// ---------------------------------------------------------------------------
+// Marrow-inspired runtime safety, ABI schema hash, reload ring, and SimHost tests
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct SchemaMockState {
+    next_lib: u64,
+    abi_to_return: u32,
+    hash_to_return: u64,
+    ctx_calls: u64,
+    close_calls: u64,
+    mod_register_seen: bool,
+}
+
+fn SchemaMockState.new() -> SchemaMockState {
+    SchemaMockState {
+        next_lib: 500u64,
+        abi_to_return: xb_api.HOT_ABI_VERSION_SCHEMA,
+        hash_to_return: xb_api.ABI_SCHEMA_HASH,
+        ctx_calls: 0u64,
+        close_calls: 0u64,
+        mod_register_seen: false,
+    }
+}
+
+layer HotLoader.SchemaMock(st: std.sync.Shared<std.sync.Mutex<SchemaMockState>>): HotLoader {
+    fn open(_path: str) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let h = s.next_lib
+            s.next_lib += 1u64
+            h
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 {
+        std.sync.Shared.with_mutex(st) { mut s => s.abi_to_return }
+    }
+    fn resolve_on_event(_lib: u64) -> u64 { 7777u64 }
+    fn invoke_on_event(_fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let hash = std.sync.Shared.with_mutex(st) { mut s => s.hash_to_return }
+        if xb_api.handle_abi_probes_with_hash(ctx_handle, hash) is .Some(probe) {
+            return probe
+        }
+        std.sync.Shared.with_mutex(st) { mut s => s.ctx_calls += 1u64 }
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            if ctx.event_kind == xb_api.HOT_EVENT_MOD_REGISTER {
+                std.sync.Shared.with_mutex(st) { mut s => s.mod_register_seen = true }
+                ctx.register_mod_channel(xb_api.mod_channel_name("probe_mod"))
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(_lib: u64) -> i32 {
+        std.sync.Shared.with_mutex(st) { mut s => s.close_calls += 1u64 }
+        0i32
+    }
+    fn last_error() -> str { "schema mock err" }
+}
+
+test "HotPluginManager verifies ABI_SCHEMA_HASH before dereferencing context" {
+    let st = std.sync.Shared.new_mutex(SchemaMockState.new())
+    let mgr = HotPluginManager.new()
+    provide { HotLoader.SchemaMock(st) } {
+        // Matching schema hash succeeds and marks schema_verified = true
+        let ok_res = mgr.load_mod_plugin("probe_mod", "/tmp/probe.so", xb_api.ABI_SCHEMA_HASH, 1u64, 0u64)
+        assert ok_res is .Ok(acts) && acts.len() == 1u64
+        let sums = mgr.list_summaries()
+        assert sums.len() == 1u64 && sums[0].schema_verified && sums[0].is_mod
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.mod_register_seen
+            s.ctx_calls = 0u64
+            s.hash_to_return = xb_api.ABI_SCHEMA_HASH ^ 0x1234u64
+        }
+
+        // Drifted schema hash rejected BEFORE any HotPluginContext deref and handle closed
+        let bad_hash = mgr.load_mod_plugin("drifted", "/tmp/drifted.so", xb_api.ABI_SCHEMA_HASH, 2u64, 0u64)
+        assert bad_hash is .Err(msg) && msg.contains("ABI_SCHEMA_HASH mismatch")
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.ctx_calls == 0u64
+            assert s.close_calls == 1u64
+            s.abi_to_return = xb_api.HOT_ABI_VERSION
+            s.hash_to_return = xb_api.ABI_SCHEMA_HASH
+        }
+
+        // Legacy v2 allowed in default mode (schema_verified = false)
+        let legacy_ok = mgr.load_plugin("legacy_v2", "/tmp/v2.so", 3u64, 0u64)
+        assert legacy_ok.is_ok()
+        let sums2 = mgr.list_summaries()
+        assert sums2.len() == 2u64 && !sums2[1].schema_verified && !sums2[1].is_mod
+
+        // Legacy v2 rejected in strict mod mode
+        let legacy_strict = mgr.load_mod_plugin("legacy_strict", "/tmp/v2.so", xb_api.ABI_SCHEMA_HASH, 4u64, 0u64)
+        assert legacy_strict is .Err(msg2) && msg2.contains("legacy ABI v2")
+        mgr.close_all()
+    }
+    std.sync.Shared.release_mutex(move st)
+}
+
+struct SafetyMockState {
+    next_lib: u64,
+    next_fn: u64,
+    closed_libs: Vec<u64>,
+    fault_fn_ptr: u64,
+    fault_on_event_kind: u32,
+    fault_ret: i32,
+    mutate_state_on_fault: bool,
+    sibling_ticks: u64,
+    bad_ticks: u64,
+}
+
+fn SafetyMockState.new() -> SafetyMockState {
+    SafetyMockState {
+        next_lib: 1000u64,
+        next_fn: 2000u64,
+        closed_libs: [],
+        fault_fn_ptr: 0u64,
+        fault_on_event_kind: 999u32,
+        fault_ret: xb_api.HOT_RET_TRAP_BASE - 11i32,
+        mutate_state_on_fault: false,
+        sibling_ticks: 0u64,
+        bad_ticks: 0u64,
+    }
+}
+
+layer HotLoader.SafetyMock(st: std.sync.Shared<std.sync.Mutex<SafetyMockState>>): HotLoader {
+    fn open(_path: str) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let h = s.next_lib
+            s.next_lib += 1u64
+            h
+        }
+    }
+    fn abi_version(_lib: u64) -> u32 { xb_api.HOT_ABI_VERSION }
+    fn resolve_on_event(_lib: u64) -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let f = s.next_fn
+            s.next_fn += 1u64
+            f
+        }
+    }
+    fn invoke_on_event(fn_ptr: u64, ctx_handle: u64) -> i32 {
+        let (fault_fn, fault_ev, fault_ret, mutate_on_fault) = std.sync.Shared.with_mutex(st) { mut s =>
+            (s.fault_fn_ptr, s.fault_on_event_kind, s.fault_ret, s.mutate_state_on_fault)
+        }
+        std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+            ctx.events_handled += 1u64
+            if ctx.plugin_name == "good" && ctx.event_kind == xb_api.HOT_EVENT_TICK {
+                std.sync.Shared.with_mutex(st) { mut s => s.sibling_ticks += 1u64 }
+                ctx.emit_broadcast("good-alive")
+                return xb_api.HOT_RET_ALLOW
+            }
+            if ctx.plugin_name == "flaky" {
+                if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+                    ctx.counters.insert(xb_api.own_str("hp"), 100i64)
+                    ctx.kv.insert(xb_api.own_str("ver"), xb_api.own_str("v1"))
+                    ctx.arena_round = 7u64
+                    return xb_api.HOT_RET_ALLOW
+                }
+                let matches_fault = fault_ev != 999u32
+                    && fault_ev == ctx.event_kind
+                    && (fault_fn == 0u64 || fault_fn == fn_ptr)
+                if matches_fault {
+                    if mutate_on_fault {
+                        ctx.counters.insert(xb_api.own_str("hp"), -999i64)
+                        ctx.kv.insert(xb_api.own_str("ver"), xb_api.own_str("corrupt"))
+                        ctx.arena_round = 999u64
+                        ctx.emit_broadcast("must-not-drain")
+                    }
+                    return fault_ret
+                }
+                if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+                    std.sync.Shared.with_mutex(st) { mut s => s.bad_ticks += 1u64 }
+                }
+            }
+            xb_api.HOT_RET_ALLOW
+        }
+    }
+    fn invoke_unguarded(_fn_ptr: u64, _ctx_handle: u64) -> i32 { xb_api.HOT_RET_ALLOW }
+    fn close(lib: u64) -> i32 {
+        std.sync.Shared.with_mutex(st) { mut s => s.closed_libs.push(lib) }
+        0i32
+    }
+    fn last_error() -> str { "plugin trapped with signal SIGSEGV (sig=11)" }
+}
+
+test "HotPluginManager 3-fault/60s quarantine isolates only faulting slot and expires window" {
+    let st = std.sync.Shared.new_mutex(SafetyMockState.new())
+    let mgr = HotPluginManager.new()
+    mgr.verify_window_ticks = 0u64
+    provide { HotLoader.SafetyMock(st) } {
+        assert mgr.load_plugin("good", "/tmp/good.so", 1u64, 1u64).is_ok()
+        assert mgr.load_plugin("flaky", "/tmp/flaky.so", 1u64, 1u64).is_ok()
+
+        // Enable faults on TICK
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.fault_on_event_kind = xb_api.HOT_EVENT_TICK
+            s.fault_fn_ptr = 0u64
+        }
+        let actions: Vec<xb_api.PluginAction> = []
+        // Fault 1 at tick 10
+        mgr.dispatch_tick(10u64, 1u64, mut actions)
+        assert !mgr.is_quarantined("flaky")
+        // Fault 2 at tick 20
+        mgr.dispatch_tick(20u64, 1u64, mut actions)
+        assert !mgr.is_quarantined("flaky")
+        // Advance past 60s (1200 ticks): fault 1 and 2 expire, so tick 1300 is fault 1 again
+        mgr.dispatch_tick(1300u64, 1u64, mut actions)
+        assert !mgr.is_quarantined("flaky")
+        // Two more within 60s trigger quarantine on the 3rd
+        mgr.dispatch_tick(1310u64, 1u64, mut actions)
+        assert !mgr.is_quarantined("flaky")
+        mgr.dispatch_tick(1320u64, 1u64, mut actions)
+        assert mgr.is_quarantined("flaky")
+        assert !mgr.is_quarantined("good")
+        assert mgr.quarantined_count() == 1u64
+
+        let notices = mgr.drain_safety_notices()
+        assert notices.len() == 1u64 && notices[0].contains("[QUARANTINE]")
+
+        // Sibling keeps ticking while flaky is isolated
+        actions.clear()
+        mgr.dispatch_tick(1330u64, 1u64, mut actions)
+        assert actions.len() == 1u64 && actions[0] is .Broadcast { text } && text == "good-alive"
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.sibling_ticks == 6u64
+            s.fault_on_event_kind = 999u32
+        }
+
+        // Unquarantine restores flaky
+        assert mgr.unquarantine_plugin("flaky").is_ok()
+        assert mgr.quarantined_count() == 0u64
+        mgr.dispatch_tick(1340u64, 1u64, mut actions)
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.bad_ticks == 1u64
+        }
+        mgr.close_all()
+    }
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "HotPluginManager 8-revision auto-rollback ring, state restore, and dlopen budget warning" {
+    let st = std.sync.Shared.new_mutex(SafetyMockState.new())
+    let mgr = HotPluginManager.new()
+    mgr.verify_window_ticks = 100u64
+    mgr.dlopen_budget_warn_at = 5u64
+    provide { HotLoader.SafetyMock(st) } {
+        assert mgr.load_plugin("flaky", "/tmp/flaky_r1.so", 1u64, 1u64).is_ok()
+
+        // Reload 9 times: ring caps at 8 and evicts+closes oldest handle (1000)
+        for r in 2..=10u64 {
+            assert mgr.reload_plugin("flaky", .Some("/tmp/flaky_r$r.so"), r * 200u64, 1u64).is_ok()
+        }
+        let s1 = mgr.list_summaries()
+        assert s1[0].revision == 10u64 && s1[0].ring_depth == RELOAD_RING_CAP
+        std.sync.Shared.with_mutex(st) { mut s =>
+            assert s.closed_libs.len() == 1u64 && s.closed_libs[0] == 1000u64
+        }
+        let (total_d, live_d, thresh) = mgr.dlopen_stats()
+        assert total_d == 10u64 && live_d == 9u64 && thresh == 5u64
+        let bnotices = mgr.drain_safety_notices()
+        assert bnotices.len() == 1u64 && bnotices[0].contains("[BUDGET]")
+
+        // Immediate reload health-check fault rolls back to rev #10 and restores context snapshot
+        let bad_fn: u64 = 0u64
+        std.sync.Shared.with_mutex(st) { mut s =>
+            bad_fn = s.next_fn
+            s.fault_fn_ptr = bad_fn
+            s.fault_on_event_kind = xb_api.HOT_EVENT_HEALTH_CHECK
+            s.mutate_state_on_fault = true
+        }
+        let bad_rel = mgr.reload_plugin("flaky", .Some("/tmp/flaky_bad.so"), 3000u64, 1u64)
+        assert bad_rel is .Err(msg) && msg.contains("auto-rolled back to rev #10")
+        let s2 = mgr.list_summaries()
+        assert s2[0].revision == 10u64 && s2[0].path == "/tmp/flaky_r10.so"
+        let rnotices = mgr.drain_safety_notices()
+        assert rnotices.len() == 1u64 && rnotices[0].contains("[ROLLBACK]")
+
+        // Verify ContextStateSnapshot restored clean state (counters["hp"] == 100, kv["ver"] == "v1", arena_round == 7)
+        let ctx_h = mgr.entries[0].ctx_handle
+        std.hot.with_box<xb_api.HotPluginContext, ()>(ctx_h) { ctx =>
+            assert ctx.counters.lookup("hp") is .Some(hp) && hp == 100i64
+            assert ctx.kv.lookup("ver") is .Some(v) && v == "v1"
+            assert ctx.arena_round == 7u64
+        }
+
+        // Delayed fault within verify_window_ticks auto-rolls back and drops corrupt actions
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.fault_fn_ptr = 0u64
+            s.fault_on_event_kind = 999u32
+            s.mutate_state_on_fault = false
+        }
+        assert mgr.reload_plugin("flaky", .Some("/tmp/flaky_r11.so"), 4000u64, 1u64).is_ok()
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.fault_on_event_kind = xb_api.HOT_EVENT_TICK
+            s.mutate_state_on_fault = true
+        }
+        let actions: Vec<xb_api.PluginAction> = []
+        mgr.dispatch_tick(4050u64, 1u64, mut actions)
+        assert actions.is_empty()
+        let s3 = mgr.list_summaries()
+        assert s3[0].revision == 10u64
+        std.hot.with_box<xb_api.HotPluginContext, ()>(ctx_h) { ctx =>
+            assert ctx.counters.lookup("hp") is .Some(hp2) && hp2 == 100i64
+            assert ctx.kv.lookup("ver") is .Some(v2) && v2 == "v1"
+            assert ctx.arena_round == 7u64
+        }
+
+        // Manual rollback_plugin reverts rev #10 -> rev #9
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.fault_on_event_kind = 999u32
+        }
+        let man_rb = mgr.rollback_plugin("flaky", 5000u64, 1u64)
+        assert man_rb is .Ok(rmsg) && rmsg.contains("rev #9")
+        assert mgr.list_summaries()[0].revision == 9u64
+
+        mgr.close_all()
+        let (_, live_after, _) = mgr.dlopen_stats()
+        assert live_after == 0u64
+    }
+    std.sync.Shared.release_mutex(move st)
+}
+
+test "pack_http URI helpers encode decode and extract handle port" {
+    let sha = "0123456789abcdef0123456789abcdef01234567"
+    let uri = pack_http_start_uri("/tmp/my pack/a&b", sha, 0u16)
+    assert uri.starts_with("xb-internal://pack-http/start?")
+    assert parse_pack_http_start_uri(uri) is .Some((d, s, p))
+        && d == "/tmp/my pack/a&b"
+        && s == sha
+        && p == 0u16
+    let handle = PACK_HTTP_HANDLE_TAG | (18080u64 << 32u64) | 3u64
+    assert is_pack_http_handle(handle)
+    assert pack_http_handle_port(handle) == 18080u16
+    assert !is_pack_http_handle(12345u64)
+    assert pack_http_handle_port(12345u64) == 0u16
+}
+
+fn sim_example_mod_handler(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        ctx.emit_save_plugin_data("boot_tag", "ok")
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_MOD_REGISTER {
+        let item = xb_api.CustomItemDef.new("simtest:ruby_blade", "minecraft:diamond_sword", "Ruby Blade")
+        item.item_model = xb_api.own_str("simtest:ruby_blade")
+        ctx.register_custom_item(item)
+        let block = xb_api.CustomBlockDef.new("simtest:ruby_altar", "Ruby Altar")
+        ctx.register_custom_block(block)
+        let entity = xb_api.CustomEntityDef.new("simtest:ruby_golem", "Ruby Golem", "minecraft:iron_golem")
+        entity.max_health = 80.0f32
+        ctx.register_custom_entity(entity)
+        ctx.register_custom_biome("simtest:ruby_hills", "{has_precipitation:1b,temperature:0.8f,downfall:0.4f,effects:{fog_color:12638463,sky_color:7907327,water_color:4159204,water_fog_color:329011}}")
+        ctx.register_mod_channel(xb_api.mod_channel_name("simtest"))
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_MOD_FROZEN {
+        ctx.kv.insert(xb_api.own_str("frozen"), xb_api.own_str("yes"))
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        if ctx.text_arg == "simfault" {
+            return xb_api.HOT_RET_ERROR
+        }
+        if ctx.text_arg == "place" {
+            ctx.emit_place_custom_block("world", 1, 64, 2, "simtest:ruby_altar")
+            ctx.emit_spawn_custom_entity("golem:1", "simtest:ruby_golem", "world", 1.5, 64.0, 3.5, 0.0f32, 0.0f32)
+            ctx.handled_command = true
+            ctx.reply_text = xb_api.own_str("placed")
+            return xb_api.HOT_RET_ALLOW
+        }
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_MOD_ITEM_USE {
+        ctx.emit_message(ctx.actor_id, "used:${ctx.channel}")
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_MOD_BLOCK_INTERACT {
+        ctx.emit_message(ctx.actor_id, "block:${ctx.channel}")
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_MOD_ENTITY_INTERACT {
+        ctx.emit_message(ctx.actor_id, "entity:${ctx.channel}")
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_MOD_PAYLOAD {
+        if xb_api.decode_mod_payload(ctx.payload.view_of()) is .Some(msg) {
+            ctx.emit_send_mod_json(ctx.actor_id, "simtest", "pong", "{\"re\":\"${msg.msg_type}\"}")
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+test "SimHost full mod lifecycle, freeze, synced registry merge, callbacks, KV, and quarantine" {
+    let host = SimHost.new()
+    let reg_res = host.register_mod("simtest", sim_example_mod_handler)
+    assert reg_res.is_ok()
+    assert host.get_persisted_kv("simtest", "boot_tag") is .Some(bt) && bt == "ok"
+
+    let freeze_res = host.freeze_and_build("SimHost Pack")
+    assert freeze_res is .Ok((fp, pack)) && fp != 0u64 && pack.file_count >= 2u64
+    assert host.frozen
+    assert host.synced_registries.has_entry(xb_synced_reg.REG_BIOME, "simtest:ruby_hills")
+    assert host.mod_runtime.registry.get_item("simtest:ruby_blade").is_some()
+    assert host.mod_runtime.registry.get_block("simtest:ruby_altar").is_some()
+    assert host.mod_runtime.registry.get_entity("simtest:ruby_golem").is_some()
+
+    let _tick_acts = host.step_ticks(3u64)
+    assert host.tick == 3u64
+
+    let actor = HotActorMeta.basic(42u64, "Tester")
+    let (cmd_res, cmd_acts) = host.dispatch_command(actor, "place")
+    assert cmd_res.handled && cmd_res.reply_text == "placed" && cmd_acts.len() == 2u64
+    assert host.mod_runtime.placed_blocks.len() == 1u64
+    assert host.mod_runtime.custom_entities.len() == 1u64
+
+    let (_d1, item_acts) = host.dispatch_mod_item_event(xb_api.HOT_EVENT_MOD_ITEM_USE, actor, "simtest:ruby_blade", 0u64, "")
+    assert item_acts.len() == 1u64 && item_acts[0] is .SendMessage { target: _, text } && text == "used:simtest:ruby_blade"
+
+    let (_d2, blk_acts) = host.dispatch_mod_block_event(xb_api.HOT_EVENT_MOD_BLOCK_INTERACT, actor, "simtest:ruby_altar", 1, 64, 2, 0u32)
+    assert blk_acts.len() == 1u64 && blk_acts[0] is .SendMessage { target: _, text } && text == "block:simtest:ruby_altar"
+
+    let (_d3, ent_acts) = host.dispatch_mod_entity_event(actor, "simtest:ruby_golem", "golem:1", 1, 1.5, 64.0, 3.5)
+    assert ent_acts.len() == 1u64 && ent_acts[0] is .SendMessage { target: _, text } && text == "entity:simtest:ruby_golem"
+
+    let ping = xb_api.encode_mod_json_payload("ping", "{}")
+    let (_d4, pay_acts) = host.dispatch_mod_payload(actor, "beichen:mod/simtest", ping.view_of())
+    assert pay_acts.len() == 1u64 && pay_acts[0] is .SendModPayload { target: _, mod_id, msg_type, .. }
+        && mod_id == "simtest" && msg_type == "pong"
+
+    // 3 simulated faults quarantine the mod inside SimHost
+    let _ = host.dispatch_command(actor, "simfault")
+    let _ = host.dispatch_command(actor, "simfault")
+    assert !host.is_quarantined("simtest")
+    let _ = host.dispatch_command(actor, "simfault")
+    assert host.is_quarantined("simtest")
+    assert host.safety_notices.len() == 1u64
+}

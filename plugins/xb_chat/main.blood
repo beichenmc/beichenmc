@@ -1,0 +1,289 @@
+/// XBeichen pure-Blood MIT chat formatting & team-chat plugin (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// All strings stored into `HotPluginContext` or emitted as `PluginAction`s are
+/// wrapped with `xb_api.own_str(...)` so live `/xreload` unloads never leave
+/// dangling pointers into an unloaded `.so`'s `.rodata` segment.
+namespace xb_chat
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes the ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+/// Initializes default config entries only if absent so live reloads preserve overrides.
+priv fn ensure_defaults(mut ctx: xb_api.HotPluginContext) {
+    if !ctx.kv.contains(KEY_FORMAT) {
+        ctx.kv.insert(xb_api.own_str(KEY_FORMAT), xb_api.own_str(DEFAULT_FORMAT))
+    }
+    if !ctx.kv.contains(KEY_TEAM_PREFIX) {
+        ctx.kv.insert(xb_api.own_str(KEY_TEAM_PREFIX), xb_api.own_str(DEFAULT_TEAM_PREFIX))
+    }
+    if !ctx.kv.contains(KEY_MENTION_COLOR) {
+        ctx.kv.insert(xb_api.own_str(KEY_MENTION_COLOR), xb_api.own_str(DEFAULT_MENTION_COLOR))
+    }
+    if !ctx.kv.contains(KEY_COOLDOWN_TICKS) {
+        ctx.kv.insert(xb_api.own_str(KEY_COOLDOWN_TICKS), xb_api.own_str(DEFAULT_COOLDOWN_TICKS))
+    }
+    if !ctx.flags.contains(FLAG_ENABLED) {
+        ctx.flags.insert(xb_api.own_str(FLAG_ENABLED), true)
+    }
+    if !ctx.flags.contains(FLAG_COLOR_IN_CHAT) {
+        ctx.flags.insert(xb_api.own_str(FLAG_COLOR_IN_CHAT), false)
+    }
+}
+
+priv fn is_plugin_enabled(ctx: xb_api.HotPluginContext) -> bool {
+    ctx.flags.lookup(FLAG_ENABLED) ?? true
+}
+
+priv fn set_team_chat(mut ctx: xb_api.HotPluginContext, player_name: str, on: bool) {
+    let key = prefixed_lower_key(KEY_TEAMCHAT_FLAG_PREFIX, player_name)
+    ctx.flags.insert(xb_api.own_str(key), on)
+}
+
+priv fn reply_cmd(mut ctx: xb_api.HotPluginContext, msg: str) -> i32 {
+    ctx.handled_command = true
+    ctx.reply_text = xb_api.own_str(msg)
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn cancel_chat(mut ctx: xb_api.HotPluginContext, reason: str) -> i32 {
+    ctx.cancel_event = true
+    ctx.cancel_reason = xb_api.own_str(reason)
+    if ctx.actor_id != 0u64 {
+        ctx.emit_message(ctx.actor_id, reason)
+    }
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_chat_format(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if !is_plugin_enabled(ctx) {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    let cooldown_ticks = resolve_cooldown_ticks(ctx)
+    let now_tick = ctx.tick.to_i64()
+    let cd_key = prefixed_lower_key(KEY_COOLDOWN_COUNTER_PREFIX, ctx.actor_name)
+    if cooldown_ticks > 0i64 && ctx.actor_op_level < 2u8 {
+        if ctx.counters.lookup(cd_key) is .Some(until_tick) {
+            if now_tick < until_tick {
+                return cancel_chat(mut ctx, "§cPlease wait before sending another message.")
+            }
+        }
+    }
+
+    match format_chat_message(ctx, ctx.text_arg) {
+        .EmptyTeamMessage => {
+            cancel_chat(mut ctx, "§cUsage: @<message>")
+        },
+        .Formatted { text, team_mode: _ } => {
+            if cooldown_ticks > 0i64 && ctx.actor_op_level < 2u8 {
+                ctx.counters.insert(xb_api.own_str(cd_key), now_tick + cooldown_ticks)
+            }
+            ctx.reply_text = xb_api.own_str(text)
+            xb_api.HOT_RET_ALLOW
+        },
+    }
+}
+
+/// Splits a trimmed command string into `(first_word, rest)` at the first ASCII space.
+priv fn split_first_word(s: str) -> (str, str) {
+    let trimmed = s.trim()
+    let n = trimmed.len()
+    let i: u64 = 0
+    while i < n {
+        let b = trimmed.byte(i)
+        if b == 32u8 || b == 9u8 {
+            return (trimmed[0..i].clone(), trimmed[i..n].trim())
+        }
+        i += 1
+    }
+    (trimmed.clone(), "")
+}
+
+priv fn handle_chat_command(mut ctx: xb_api.HotPluginContext, rest: str) -> i32 {
+    let (sub_raw, arg) = split_first_word(rest)
+    let sub = ascii_lower(sub_raw)
+
+    // No arg toggles the sender's team/global chat mode.
+    if sub.is_empty() {
+        let next = !is_team_chat_enabled(ctx, ctx.actor_name)
+        set_team_chat(mut ctx, ctx.actor_name, next)
+        let msg = if next {
+            "§7You are now in §aTEAM§7 chat."
+        } else {
+            "§7You are now in §bGLOBAL§7 chat."
+        }
+        return reply_cmd(mut ctx, msg)
+    }
+
+    if sub == "team" || sub == "t" {
+        if is_team_chat_enabled(ctx, ctx.actor_name) {
+            return reply_cmd(mut ctx, "§eYou are already in §aTEAM§e chat!")
+        }
+        set_team_chat(mut ctx, ctx.actor_name, true)
+        return reply_cmd(mut ctx, "§7You are now in §aTEAM§7 chat.")
+    }
+
+    if sub == "global" || sub == "all" || sub == "g" || sub == "a" {
+        if !is_team_chat_enabled(ctx, ctx.actor_name) {
+            return reply_cmd(mut ctx, "§eYou are already in §bGLOBAL§e chat!")
+        }
+        set_team_chat(mut ctx, ctx.actor_name, false)
+        return reply_cmd(mut ctx, "§7You are now in §bGLOBAL§7 chat.")
+    }
+
+    if sub == "format" || sub == "fmt" {
+        if ctx.actor_op_level < 2u8 {
+            return reply_cmd(mut ctx, "§cYou do not have permission to change chat format.")
+        }
+        if arg.is_empty() {
+            let cur = resolve_template(ctx)
+            return reply_cmd(mut ctx, "§eUsage: /chat format <template> §7(current: $cur)")
+        }
+        ctx.kv.insert(xb_api.own_str(KEY_FORMAT), xb_api.own_str(arg))
+        return reply_cmd(mut ctx, "§aChat format updated: §f$arg")
+    }
+
+    if sub == "groupformat" || sub == "groupfmt" {
+        if ctx.actor_op_level < 2u8 {
+            return reply_cmd(mut ctx, "§cYou do not have permission to change group formats.")
+        }
+        let (grp_raw, grp_tpl) = split_first_word(arg)
+        if grp_raw.is_empty() || grp_tpl.is_empty() {
+            return reply_cmd(mut ctx, "§eUsage: /chat groupformat <group> <template>")
+        }
+        let gkey = prefixed_lower_key(KEY_GROUP_FMT_PREFIX, grp_raw)
+        ctx.kv.insert(xb_api.own_str(gkey), xb_api.own_str(grp_tpl))
+        let grp_lc = ascii_lower(grp_raw)
+        return reply_cmd(mut ctx, "§aGroup '$grp_lc' format updated: §f$grp_tpl")
+    }
+
+    if sub == "prefix" {
+        if ctx.actor_op_level < 2u8 {
+            return reply_cmd(mut ctx, "§cYou do not have permission to change team prefix.")
+        }
+        if arg.is_empty() {
+            let cur = resolve_team_prefix(ctx)
+            return reply_cmd(mut ctx, "§eUsage: /chat prefix <symbol|none> §7(current: $cur)")
+        }
+        let next_prefix = if ascii_lower(arg) == "none" { "" } else { arg }
+        ctx.kv.insert(xb_api.own_str(KEY_TEAM_PREFIX), xb_api.own_str(next_prefix))
+        return reply_cmd(mut ctx, "§aTeam chat prefix updated.")
+    }
+
+    if sub == "cooldown" {
+        if ctx.actor_op_level < 2u8 {
+            return reply_cmd(mut ctx, "§cYou do not have permission to change chat cooldown.")
+        }
+        let parsed = std.num.parse_i64(arg.trim()) catch {
+            Malformed { .. } => -1i64,
+            std.Overflow { .. } => -1i64,
+        }
+        if parsed < 0i64 {
+            return reply_cmd(mut ctx, "§eUsage: /chat cooldown <ticks>=0")
+        }
+        ctx.kv.insert(xb_api.own_str(KEY_COOLDOWN_TICKS), xb_api.own_str(arg.trim()))
+        return reply_cmd(mut ctx, "§aChat cooldown set to $parsed ticks.")
+    }
+
+    if sub == "color" || sub == "colors" {
+        if ctx.actor_op_level < 2u8 {
+            return reply_cmd(mut ctx, "§cYou do not have permission to toggle chat colors.")
+        }
+        let mode = ascii_lower(arg)
+        if mode == "on" || mode == "true" || mode == "enable" {
+            ctx.flags.insert(xb_api.own_str(FLAG_COLOR_IN_CHAT), true)
+            return reply_cmd(mut ctx, "§aChat color codes enabled for all players.")
+        }
+        if mode == "off" || mode == "false" || mode == "disable" {
+            ctx.flags.insert(xb_api.own_str(FLAG_COLOR_IN_CHAT), false)
+            return reply_cmd(mut ctx, "§eChat color codes restricted to permitted players.")
+        }
+        let cur = ctx.flags.lookup(FLAG_COLOR_IN_CHAT) ?? false
+        return reply_cmd(mut ctx, "§eUsage: /chat colors <on|off> §7(current: $cur)")
+    }
+
+    if sub == "enable" {
+        if ctx.actor_op_level < 2u8 {
+            return reply_cmd(mut ctx, "§cYou do not have permission to enable chat formatting.")
+        }
+        ctx.flags.insert(xb_api.own_str(FLAG_ENABLED), true)
+        return reply_cmd(mut ctx, "§aChat formatting enabled.")
+    }
+
+    if sub == "disable" {
+        if ctx.actor_op_level < 2u8 {
+            return reply_cmd(mut ctx, "§cYou do not have permission to disable chat formatting.")
+        }
+        ctx.flags.insert(xb_api.own_str(FLAG_ENABLED), false)
+        return reply_cmd(mut ctx, "§eChat formatting disabled.")
+    }
+
+    if sub == "reload" {
+        if ctx.actor_op_level < 2u8 {
+            return reply_cmd(mut ctx, "§cYou do not have permission to reload chat config.")
+        }
+        ensure_defaults(mut ctx)
+        return reply_cmd(mut ctx, "§aChat config reloaded (overrides preserved).")
+    }
+
+    reply_cmd(mut ctx, "§cUsage: §b/chat <team|global|format|enable|disable|reload>")
+}
+
+/// Pure, deterministic event dispatcher shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ensure_defaults(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_CHAT_FORMAT {
+        return handle_chat_format(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        let flag_key = prefixed_lower_key(KEY_TEAMCHAT_FLAG_PREFIX, ctx.actor_name)
+        let _ = ctx.flags.remove(flag_key)
+        let cd_key = prefixed_lower_key(KEY_COOLDOWN_COUNTER_PREFIX, ctx.actor_name)
+        let _ = ctx.counters.remove(cd_key)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        let trimmed = ctx.text_arg.trim()
+        let raw = if trimmed.starts_with("/") {
+            trimmed[1..trimmed.len()].clone()
+        } else {
+            trimmed
+        }
+        let (cmd_raw, rest) = split_first_word(raw)
+        let cmd = ascii_lower(cmd_raw)
+        if cmd == "chat" || cmd == "autoteamchat:chat" {
+            return handle_chat_command(mut ctx, rest)
+        }
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

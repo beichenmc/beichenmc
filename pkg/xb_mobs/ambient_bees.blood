@@ -1,0 +1,391 @@
+/// Vanilla MC 26.4.1 Bee and Beehive/Bee Nest behavioral model.
+/// Pure capability-free (`caps: []`) simulation module.
+namespace xb_mobs
+
+pub const BEE_MAX_OCCUPANTS: u8 = 3u8
+pub const BEE_MAX_HONEY_LEVEL: u8 = 5u8
+pub const BEE_POLLINATION_TICKS: u16 = 400u16
+pub const BEE_MAX_CROPS_GROWN: u8 = 10u8
+pub const BEE_MIN_OCCUPATION_NECTAR: u16 = 2400u16
+pub const BEE_MIN_OCCUPATION_NECTARLESS: u16 = 600u16
+pub const BEE_STAY_OUT_AFTER_EXIT: u16 = 400u16
+pub const BEE_TIRED_TICKS: u32 = 3600u32
+pub const BEE_ANGER_MIN_TICKS: u16 = 400u16
+pub const BEE_ANGER_MAX_TICKS: u16 = 780u16
+pub const BEE_STING_DEATH_MIN_TICKS: u16 = 200u16
+pub const BEE_STING_DEATH_MAX_TICKS: u16 = 1200u16
+pub const BEE_HARVEST_ANGER_RADIUS: i32 = 16
+pub const BEE_CAMPFIRE_CALM_RANGE: i32 = 5
+
+/// Per-bee runtime AI and lifecycle state.
+@derive(Copy, Eq, Show)
+pub struct BeeState {
+    pub hive_pos: Option<xb_math.BlockPos>,
+    pub flower_pos: Option<xb_math.BlockPos>,
+    pub ticks_since_pollination: u32,
+    pub angry_target_id: u32,
+    pub pollinating_ticks: u16,
+    pub stay_out_of_hive_countdown: u16,
+    pub anger_ticks: u16,
+    pub ticks_since_sting: u16,
+    pub crops_grown_since_pollination: u8,
+    pub has_nectar: bool,
+    pub has_stung: bool,
+}
+
+pub fn BeeState.new() -> BeeState {
+    BeeState {
+        hive_pos: .None,
+        flower_pos: .None,
+        ticks_since_pollination: 0u32,
+        angry_target_id: 0u32,
+        pollinating_ticks: 0u16,
+        stay_out_of_hive_countdown: 0u16,
+        anger_ticks: 0u16,
+        ticks_since_sting: 0u16,
+        crops_grown_since_pollination: 0u8,
+        has_nectar: false,
+        has_stung: false,
+    }
+}
+
+/// Beehive or bee nest block entity model holding up to 3 occupants.
+@derive(Copy, Eq, Show)
+pub struct BeehiveModel {
+    pub pos: xb_math.BlockPos,
+    pub occupant_ticks: [u16; 3],
+    pub occupant_min_ticks: [u16; 3],
+    pub occupant_has_nectar: [bool; 3],
+    pub honey_level: u8,
+    pub occupant_count: u8,
+    pub smoked_by_campfire: bool,
+}
+
+pub fn BeehiveModel.new(pos: xb_math.BlockPos) -> BeehiveModel {
+    BeehiveModel {
+        pos,
+        occupant_ticks: [0u16, 0u16, 0u16],
+        occupant_min_ticks: [0u16, 0u16, 0u16],
+        occupant_has_nectar: [false, false, false],
+        honey_level: 0u8,
+        occupant_count: 0u8,
+        smoked_by_campfire: false,
+    }
+}
+
+/// Metadata produced when a single occupant leaves a hive.
+@derive(Copy, Eq, Show)
+pub struct BeeHiveRelease {
+    pub had_nectar: bool,
+    pub honey_gained: u8,
+    pub stay_out_cd: u16,
+    pub emergency: bool,
+}
+
+/// Outcome flags returned from a single tick of `BeeState`.
+@derive(Copy, Eq, Show)
+pub struct BeeTickOutcome {
+    pub pollinated: bool,
+    pub fertilized_crop: bool,
+    pub sting_died: bool,
+    pub wants_hive: bool,
+}
+
+priv fn amb_bee_strip_ns(name: str) -> str {
+    if name.starts_with("minecraft:") {
+        let out = ""
+        out.push(name[10..name.len()])
+        return out
+    }
+    name.clone()
+}
+
+/// Returns true for blocks that attract bees for pollination (`#bee_attractive`).
+pub fn bee_is_flower_block(name: str) -> bool {
+    let bare = amb_bee_strip_ns(name)
+    match bare {
+        "dandelion"
+        | "poppy"
+        | "blue_orchid"
+        | "allium"
+        | "azure_bluet"
+        | "red_tulip"
+        | "orange_tulip"
+        | "white_tulip"
+        | "pink_tulip"
+        | "oxeye_daisy"
+        | "cornflower"
+        | "lily_of_the_valley"
+        | "wither_rose"
+        | "torchflower"
+        | "sunflower"
+        | "lilac"
+        | "rose_bush"
+        | "peony"
+        | "pitcher_plant"
+        | "spore_blossom"
+        | "flowering_azalea"
+        | "flowering_azalea_leaves"
+        | "cherry_leaves"
+        | "pink_petals"
+        | "wildflowers"
+        | "cactus_flower"
+        | "open_eyeblossom"
+        | "closed_eyeblossom"
+        | "mangrove_propagule"
+        | "chorus_flower" => true,
+        _ => false,
+    }
+}
+
+/// Returns true for crop blocks that a nectar-carrying bee can advance.
+pub fn bee_is_fertilizable_crop(name: str) -> bool {
+    let bare = amb_bee_strip_ns(name)
+    match bare {
+        "wheat"
+        | "carrots"
+        | "potatoes"
+        | "beetroots"
+        | "melon_stem"
+        | "pumpkin_stem"
+        | "sweet_berry_bush"
+        | "cave_vines"
+        | "cave_vines_plant"
+        | "torchflower_crop"
+        | "pitcher_crop" => true,
+        _ => false,
+    }
+}
+
+/// Vanilla campfire smoke calm check: campfire within 5 blocks below with no obstruction.
+pub fn bee_hive_is_campfire_calm(campfire_below_within_5: bool, obstructed: bool) -> bool {
+    campfire_below_within_5 && !obstructed
+}
+
+/// Whether a bee currently wants to return and enter its hive.
+pub fn bee_should_return_to_hive(
+    has_nectar: bool,
+    is_night: bool,
+    is_raining: bool,
+    stay_out_cd: u16,
+) -> bool {
+    stay_out_cd == 0u16 && (has_nectar || is_night || is_raining)
+}
+
+/// Full return-to-hive check including anger, sting, and tiredness.
+pub fn bee_wants_to_enter_hive(
+    b: BeeState,
+    is_night: bool,
+    is_raining: bool,
+    near_fire: bool,
+) -> bool {
+    if b.has_stung || b.angry_target_id != 0u32 || near_fire {
+        return false
+    }
+    if b.stay_out_of_hive_countdown > 0u16 {
+        return false
+    }
+    b.has_nectar || b.ticks_since_pollination > BEE_TIRED_TICKS || is_night || is_raining
+}
+
+/// Distance check for hive-harvest anger (within 16 blocks on each axis or Euclidean <= 16).
+pub fn bee_is_within_harvest_anger_range(bee_pos: xb_math.BlockPos, hive_pos: xb_math.BlockPos) -> bool {
+    let dist_sq = xb_math.BlockPos.dist_sq(bee_pos, hive_pos)
+    let r = BEE_HARVEST_ANGER_RADIUS.to_i64()
+    dist_sq <= r * r
+}
+
+/// Stores a bee into the hive if capacity (3) permits.
+pub fn bee_enter_hive(mut hive: BeehiveModel, has_nectar: bool) -> bool {
+    if hive.occupant_count >= BEE_MAX_OCCUPANTS {
+        return false
+    }
+    let idx = hive.occupant_count.to_u64()
+    let min_t = if has_nectar {
+        BEE_MIN_OCCUPATION_NECTAR
+    } else {
+        BEE_MIN_OCCUPATION_NECTARLESS
+    }
+    hive.occupant_ticks[idx] = 0u16
+    hive.occupant_min_ticks[idx] = min_t
+    hive.occupant_has_nectar[idx] = has_nectar
+    hive.occupant_count += 1u8
+    true
+}
+
+priv fn amb_bee_remove_occupant(mut hive: BeehiveModel, idx: u64) -> BeeHiveRelease {
+    let had_nectar = hive.occupant_has_nectar[idx]
+    let honey_gained: u8 = if had_nectar && hive.honey_level < BEE_MAX_HONEY_LEVEL {
+        hive.honey_level += 1u8
+        1u8
+    } else {
+        0u8
+    }
+    let last = (hive.occupant_count - 1u8).to_u64()
+    if idx < last {
+        hive.occupant_ticks[idx] = hive.occupant_ticks[last]
+        hive.occupant_min_ticks[idx] = hive.occupant_min_ticks[last]
+        hive.occupant_has_nectar[idx] = hive.occupant_has_nectar[last]
+    }
+    hive.occupant_ticks[last] = 0u16
+    hive.occupant_min_ticks[last] = 0u16
+    hive.occupant_has_nectar[last] = false
+    hive.occupant_count -= 1u8
+    BeeHiveRelease {
+        had_nectar,
+        honey_gained,
+        stay_out_cd: BEE_STAY_OUT_AFTER_EXIT,
+        emergency: false,
+    }
+}
+
+/// Advances all hive occupants by one tick and releases due bees during daytime dry weather.
+/// Increments `honey_level` up to 5 when a nectar-carrying bee exits.
+pub fn bee_tick_hive(
+    mut hive: BeehiveModel,
+    is_night: bool,
+    is_raining: bool,
+    mut out_releases: Vec<BeeHiveRelease>,
+) -> u8 {
+    let released: u8 = 0u8
+    let i: u64 = 0u64
+    while i < hive.occupant_count.to_u64() {
+        let cur = hive.occupant_ticks[i]
+        if cur < 65535u16 {
+            hive.occupant_ticks[i] = cur + 1u16
+        }
+        let due = cur >= hive.occupant_min_ticks[i]
+        if due && !is_night && !is_raining {
+            let rel = amb_bee_remove_occupant(mut hive, i)
+            out_releases.push(rel)
+            released += 1u8
+        } else {
+            i += 1u64
+        }
+    }
+    released
+}
+
+/// Handles harvesting a hive (shears or glass bottle).
+/// Resets `honey_level` to 0. If NOT smoked, releases all occupants as emergency and
+/// returns `true` so callers anger all bees within 16 blocks.
+pub fn bee_on_hive_harvest(
+    mut hive: BeehiveModel,
+    smoked: bool,
+    mut out_releases: Vec<BeeHiveRelease>,
+) -> bool {
+    hive.honey_level = 0u8
+    hive.smoked_by_campfire = smoked
+    if smoked {
+        return false
+    }
+    while hive.occupant_count > 0u8 {
+        let last = (hive.occupant_count - 1u8).to_u64()
+        let had_nectar = hive.occupant_has_nectar[last]
+        hive.occupant_ticks[last] = 0u16
+        hive.occupant_min_ticks[last] = 0u16
+        hive.occupant_has_nectar[last] = false
+        hive.occupant_count -= 1u8
+        out_releases.push(BeeHiveRelease {
+            had_nectar,
+            honey_gained: 0u8,
+            stay_out_cd: BEE_STAY_OUT_AFTER_EXIT,
+            emergency: true,
+        })
+    }
+    true
+}
+
+/// Angers a bee at `target_id` with a vanilla 400..=780 tick timer.
+pub fn bee_anger_at(mut b: BeeState, target_id: u32, mut rng: xb_rng.LegacyRandom) {
+    let span = (BEE_ANGER_MAX_TICKS - BEE_ANGER_MIN_TICKS + 1u16).to_i32()
+    let roll = rng.next_int_bounded(span).to_u16()
+    b.angry_target_id = target_id
+    b.anger_ticks = BEE_ANGER_MIN_TICKS + roll
+}
+
+/// Marks a bee as having stung a target, clearing anger and starting the death timer.
+pub fn bee_on_sting(mut b: BeeState) {
+    b.has_stung = true
+    b.angry_target_id = 0u32
+    b.anger_ticks = 0u16
+    b.ticks_since_sting = 0u16
+}
+
+/// Drops off nectar upon entering a hive and resets per-trip crop growth count.
+pub fn bee_drop_off_nectar(mut b: BeeState) {
+    b.has_nectar = false
+    b.pollinating_ticks = 0u16
+    b.crops_grown_since_pollination = 0u8
+    b.ticks_since_pollination = 0u32
+}
+
+/// Advances one bee simulation tick (pollination, crop fertilization, anger, sting death).
+pub fn bee_tick_state(
+    mut b: BeeState,
+    hovering_flower: bool,
+    near_crop: bool,
+    crop_name: str,
+    is_night: bool,
+    is_raining: bool,
+    mut rng: xb_rng.LegacyRandom,
+) -> BeeTickOutcome {
+    let pollinated = false
+    let fertilized_crop = false
+    let sting_died = false
+
+    if b.stay_out_of_hive_countdown > 0u16 {
+        b.stay_out_of_hive_countdown -= 1u16
+    }
+
+    if b.anger_ticks > 0u16 {
+        b.anger_ticks -= 1u16
+        if b.anger_ticks == 0u16 {
+            b.angry_target_id = 0u32
+        }
+    }
+
+    if b.has_stung {
+        if b.ticks_since_sting < 65535u16 {
+            b.ticks_since_sting += 1u16
+        }
+        if b.ticks_since_sting >= BEE_STING_DEATH_MAX_TICKS {
+            sting_died = true
+        } else if b.ticks_since_sting >= BEE_STING_DEATH_MIN_TICKS {
+            let roll = rng.next_int_bounded(100)
+            if roll == 0 {
+                sting_died = true
+            }
+        }
+    }
+
+    if !b.has_nectar {
+        b.ticks_since_pollination += 1u32
+        if hovering_flower && !is_raining && !b.has_stung && b.angry_target_id == 0u32 {
+            b.pollinating_ticks += 1u16
+            if b.pollinating_ticks >= BEE_POLLINATION_TICKS {
+                b.has_nectar = true
+                b.pollinating_ticks = 0u16
+                b.ticks_since_pollination = 0u32
+                pollinated = true
+            }
+        } else {
+            b.pollinating_ticks = 0u16
+        }
+    } else if near_crop && b.crops_grown_since_pollination < BEE_MAX_CROPS_GROWN {
+        if bee_is_fertilizable_crop(crop_name) {
+            if rng.next_int_bounded(30) == 0 {
+                b.crops_grown_since_pollination += 1u8
+                fertilized_crop = true
+            }
+        }
+    }
+
+    let wants_hive = bee_wants_to_enter_hive(b, is_night, is_raining, false)
+    BeeTickOutcome {
+        pollinated,
+        fertilized_crop,
+        sting_died,
+        wants_hive,
+    }
+}

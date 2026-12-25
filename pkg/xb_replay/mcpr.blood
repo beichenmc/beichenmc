@@ -1,0 +1,664 @@
+/// Pure-Blood ZIP writer/reader and ReplayMod-compatible `.mcpr` exporter & reader.
+namespace xb_replay
+
+pub const ZIP_SIG_LOCAL: u32 = 0x04034b50
+pub const ZIP_SIG_CENTRAL: u32 = 0x02014b50
+pub const ZIP_SIG_EOCD: u32 = 0x06054b50
+pub const ZIP_METHOD_STORE: u16 = 0
+pub const ZIP_METHOD_DEFLATE: u16 = 8
+pub const ZIP_VERSION: u16 = 20
+
+pub struct ZipEntry {
+    pub name: str,
+    pub data: Vec<u8>,
+}
+
+priv struct ZipRecordMeta {
+    pub name: str,
+    pub method: u16,
+    pub crc32: u32,
+    pub comp_size: u32,
+    pub uncomp_size: u32,
+    pub local_offset: u32,
+}
+
+/// Builds a standard PKZIP archive (compatible with Python `zipfile` and ReplayMod).
+/// When `compress` is true, each entry uses raw DEFLATE (method 8) whenever it
+/// shrinks the entry, falling back to STORE (method 0) otherwise.
+pub fn write_zip(entries: [ZipEntry], compress: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let metas: Vec<ZipRecordMeta> = Vec.with_capacity(entries.len())
+
+    let i: u64 = 0
+    while i < entries.len() {
+        let name = entries[i].name
+        let raw = entries[i].data.view_of()
+        let crc = std.hash.crc32(raw)
+        let uncomp_len = raw.len().to_u32()
+        let local_offset = out.len().to_u32()
+
+        let method: u16 = ZIP_METHOD_STORE
+        let comp_owned: Vec<u8> = []
+        if compress && raw.len() > 0 {
+            let deflated = std.compress.deflate.deflate(raw)
+            if deflated.len() < raw.len() {
+                method = ZIP_METHOD_DEFLATE
+                comp_owned = move deflated
+            }
+        }
+        let comp_view = if method == ZIP_METHOD_DEFLATE { comp_owned.view_of() } else { raw }
+        let comp_len = comp_view.len().to_u32()
+
+        // Local File Header
+        out.push_u32_le(ZIP_SIG_LOCAL)
+        out.push_u16_le(ZIP_VERSION)
+        out.push_u16_le(0) // flags
+        out.push_u16_le(method)
+        out.push_u16_le(0) // mod time
+        out.push_u16_le(0) // mod date
+        out.push_u32_le(crc)
+        out.push_u32_le(comp_len)
+        out.push_u32_le(uncomp_len)
+        out.push_u16_le(name.len().to_u16())
+        out.push_u16_le(0) // extra len
+        out.push_str(name)
+        out.push_bytes(comp_view)
+
+        metas.push(ZipRecordMeta {
+            name: name.clone(),
+            method,
+            crc32: crc,
+            comp_size: comp_len,
+            uncomp_size: uncomp_len,
+            local_offset,
+        })
+        i += 1
+    }
+
+    let cd_offset = out.len().to_u32()
+    let j: u64 = 0
+    while j < metas.len() {
+        let m = metas[j]
+        // Central Directory Header
+        out.push_u32_le(ZIP_SIG_CENTRAL)
+        out.push_u16_le(ZIP_VERSION) // version made by
+        out.push_u16_le(ZIP_VERSION) // version needed
+        out.push_u16_le(0) // flags
+        out.push_u16_le(m.method)
+        out.push_u16_le(0) // mod time
+        out.push_u16_le(0) // mod date
+        out.push_u32_le(m.crc32)
+        out.push_u32_le(m.comp_size)
+        out.push_u32_le(m.uncomp_size)
+        out.push_u16_le(m.name.len().to_u16())
+        out.push_u16_le(0) // extra len
+        out.push_u16_le(0) // comment len
+        out.push_u16_le(0) // disk start
+        out.push_u16_le(0) // internal attrs
+        out.push_u32_le(0) // external attrs
+        out.push_u32_le(m.local_offset)
+        out.push_str(m.name)
+        j += 1
+    }
+    let cd_size = out.len().to_u32() - cd_offset
+    let entry_count = metas.len().to_u16()
+
+    // End of Central Directory Record
+    out.push_u32_le(ZIP_SIG_EOCD)
+    out.push_u16_le(0) // disk num
+    out.push_u16_le(0) // cd start disk
+    out.push_u16_le(entry_count)
+    out.push_u16_le(entry_count)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_offset)
+    out.push_u16_le(0) // comment len
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn find_eocd(data: [u8]) -> u64 fails { ReplayError } {
+    if data.len() < 22 {
+        fail .InvalidZip("archive too short for EOCD")
+    }
+    let min_pos: u64 = if data.len() > 65557 { data.len() - 65557 } else { 0 }
+    let pos: u64 = data.len() - 22
+    loop {
+        let p = pos
+        let sig = read_u32_le(data, mut p)?
+        if sig == ZIP_SIG_EOCD {
+            let comment_len = read_u16_le(data, mut (pos + 20))?.to_u64()
+            if pos + 22 + comment_len == data.len() {
+                return pos
+            }
+        }
+        if pos == min_pos {
+            fail .InvalidZip("EOCD signature not found")
+        }
+        pos -= 1
+    }
+}
+
+/// Parses and validates a PKZIP archive supporting STORE (0) and DEFLATE (8)
+/// entries with CRC32 verification and a hard `max_inflate_bytes` cap.
+pub fn read_zip(data: [u8], max_inflate_bytes: u64) -> Vec<ZipEntry> fails { ReplayError } {
+    let eocd_pos = find_eocd(data)?
+    let ep: u64 = eocd_pos + 4
+    let disk_num = read_u16_le(data, mut ep)?
+    let cd_disk = read_u16_le(data, mut ep)?
+    let entries_disk = read_u16_le(data, mut ep)?
+    let entries_total = read_u16_le(data, mut ep)?
+    let cd_size = read_u32_le(data, mut ep)?.to_u64()
+    let cd_offset = read_u32_le(data, mut ep)?.to_u64()
+    if disk_num != 0 || cd_disk != 0 || entries_disk != entries_total {
+        fail .InvalidZip("multi-disk ZIP not supported")
+    }
+    if entries_total > DEFAULT_MAX_ZIP_ENTRIES {
+        fail .InvalidZip("too many ZIP entries")
+    }
+    if cd_offset > data.len() || cd_size > data.len() - cd_offset {
+        fail .InvalidZip("central directory out of bounds")
+    }
+
+    let entries: Vec<ZipEntry> = Vec.with_capacity(entries_total.to_u64())
+    let cpos: u64 = cd_offset
+    let cd_end = cd_offset + cd_size
+    let total_inflated: u64 = 0
+
+    let i: u16 = 0
+    while i < entries_total {
+        let sig = read_u32_le(data, mut cpos)?
+        if sig != ZIP_SIG_CENTRAL {
+            fail .InvalidZip("bad central directory signature")
+        }
+        let _ver_made = read_u16_le(data, mut cpos)?
+        let _ver_need = read_u16_le(data, mut cpos)?
+        let flags = read_u16_le(data, mut cpos)?
+        if (flags & 1) != 0 {
+            fail .InvalidZip("encrypted ZIP entry not supported")
+        }
+        let method = read_u16_le(data, mut cpos)?
+        let _mtime = read_u16_le(data, mut cpos)?
+        let _mdate = read_u16_le(data, mut cpos)?
+        let crc = read_u32_le(data, mut cpos)?
+        let comp_size = read_u32_le(data, mut cpos)?.to_u64()
+        let uncomp_size = read_u32_le(data, mut cpos)?.to_u64()
+        let name_len = read_u16_le(data, mut cpos)?.to_u64()
+        let extra_len = read_u16_le(data, mut cpos)?.to_u64()
+        let comment_len = read_u16_le(data, mut cpos)?.to_u64()
+        let _disk_start = read_u16_le(data, mut cpos)?
+        let _int_attr = read_u16_le(data, mut cpos)?
+        let _ext_attr = read_u32_le(data, mut cpos)?
+        let local_offset = read_u32_le(data, mut cpos)?.to_u64()
+
+        let name_slice = read_bytes_slice(data, mut cpos, name_len)?
+        let name = std.text.from_utf8_slice(name_slice) catch {
+            std.Malformed { .. } => { fail .InvalidUtf8 },
+        }
+        let _skip_extra = read_bytes_slice(data, mut cpos, extra_len)?
+        let _skip_comment = read_bytes_slice(data, mut cpos, comment_len)?
+
+        // Verify matching Local File Header
+        let lpos = local_offset
+        let lsig = read_u32_le(data, mut lpos)?
+        if lsig != ZIP_SIG_LOCAL {
+            fail .InvalidZip("bad local file header signature")
+        }
+        let _lver = read_u16_le(data, mut lpos)?
+        let _lflags = read_u16_le(data, mut lpos)?
+        let lmethod = read_u16_le(data, mut lpos)?
+        let _lmtime = read_u16_le(data, mut lpos)?
+        let _lmdate = read_u16_le(data, mut lpos)?
+        let _lcrc = read_u32_le(data, mut lpos)?
+        let _lcomp = read_u32_le(data, mut lpos)?
+        let _luncomp = read_u32_le(data, mut lpos)?
+        let lname_len = read_u16_le(data, mut lpos)?.to_u64()
+        let lextra_len = read_u16_le(data, mut lpos)?.to_u64()
+        if lmethod != method {
+            fail .InvalidZip("local/central method mismatch")
+        }
+        let _lname = read_bytes_slice(data, mut lpos, lname_len)?
+        let _lextra = read_bytes_slice(data, mut lpos, lextra_len)?
+
+        let comp_slice = read_bytes_slice(data, mut lpos, comp_size)?
+        if uncomp_size > max_inflate_bytes - total_inflated {
+            fail .OutputTooLarge
+        }
+
+        let payload: Vec<u8> = match method {
+            ZIP_METHOD_STORE => {
+                if comp_size != uncomp_size {
+                    fail .InvalidZip("STORE entry size mismatch")
+                }
+                clone_slice(comp_slice)
+            }
+            ZIP_METHOD_DEFLATE => {
+                std.compress.deflate.inflate_raw(comp_slice, uncomp_size) catch {
+                    err => {
+                        match err {
+                            .OutputTooLarge => { fail .OutputTooLarge },
+                            _ => { fail .InflateFailed(std.text.show(err)) },
+                        }
+                    },
+                }
+            }
+            _ => { fail .InvalidZip("unsupported ZIP compression method") },
+        }
+        if payload.len() != uncomp_size {
+            fail .InvalidZip("uncompressed size mismatch")
+        }
+        if std.hash.crc32(payload.view_of()) != crc {
+            fail .CrcMismatch
+        }
+        total_inflated += payload.len()
+        entries.push(ZipEntry { name, data: move payload })
+        i += 1
+    }
+    if cpos != cd_end {
+        fail .InvalidZip("central directory length mismatch")
+    }
+    entries
+}
+
+// ---- ReplayMod .mcpr types ----
+
+@derive(Eq, Show)
+pub struct McprPacket {
+    pub timestamp_ms: i32,
+    pub packet_id: i32,
+    pub payload: Vec<u8>,
+}
+
+@derive(Eq, Show)
+pub struct McprMarker {
+    pub timestamp_ms: u32,
+    pub name: str,
+    pub detail: str,
+}
+
+@derive(Eq, Show)
+pub struct McprMeta {
+    pub singleplayer: bool,
+    pub server_name: str,
+    pub duration: u64,
+    pub date: u64,
+    pub mcversion: str,
+    pub file_format: str,
+    pub file_format_version: i32,
+    pub protocol: i32,
+    pub generator: str,
+    pub self_id: i32,
+    pub players: Vec<str>,
+}
+
+@derive(Eq, Show)
+pub struct McprArchive {
+    pub meta: McprMeta,
+    pub packets: Vec<McprPacket>,
+    pub crc32: u32,
+    pub markers: Vec<McprMarker>,
+    pub has_markers: bool,
+}
+
+priv fn push_json_str(s: str, mut out: std.bytes.Bytes) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+priv fn build_metadata_json(
+    server_name: str,
+    duration_ms: u64,
+    date_epoch_ms: u64,
+    protocol: i32,
+    roster: [RosterEntry],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256 + server_name.len() + roster.len() * 40)
+    out.push_str("{\"singleplayer\":false,\"serverName\":")
+    push_json_str(server_name, mut out)
+    out.push_str(",\"duration\":")
+    out.push_u64(duration_ms)
+    out.push_str(",\"date\":")
+    out.push_u64(date_epoch_ms)
+    out.push_str(",\"mcversion\":")
+    push_json_str(MCPR_MC_VERSION, mut out)
+    out.push_str(",\"fileFormat\":")
+    push_json_str(MCPR_FORMAT_NAME, mut out)
+    out.push_str(",\"fileFormatVersion\":")
+    out.push_i64(MCPR_FORMAT_VERSION.to_i64())
+    out.push_str(",\"protocol\":")
+    out.push_i64(protocol.to_i64())
+    out.push_str(",\"generator\":")
+    push_json_str(MCPR_GENERATOR, mut out)
+    out.push_str(",\"selfId\":-1,\"players\":[")
+    let i: u64 = 0
+    while i < roster.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        push_json_str(uuid_to_dashed_str(roster[i].uuid), mut out)
+        i += 1
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_markers_json(markers: [McprMarker]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64 + markers.len() * 96)
+    out.push_byte('[')
+    let i: u64 = 0
+    while i < markers.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let m = markers[i]
+        out.push_str("{\"realTimestamp\":")
+        out.push_u64(m.timestamp_ms.to_u64())
+        out.push_str(",\"value\":{\"name\":")
+        push_json_str(m.name, mut out)
+        if !m.detail.is_empty() {
+            out.push_str(",\"detail\":")
+            push_json_str(m.detail, mut out)
+        }
+        out.push_str(",\"position\":{\"x\":0.0,\"y\":0.0,\"z\":0.0,\"yaw\":0.0,\"pitch\":0.0}}}")
+        i += 1
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn collect_all_records(r: ReplayRecorder) -> Vec<ReplayRecord> fails { ReplayError } {
+    let out: Vec<ReplayRecord> = []
+    let total_inflated: u64 = 0
+    let ci: u64 = 0
+    while ci < r.chunks.len() {
+        let c = r.chunks[ci]
+        if c.raw_len.to_u64() > r.config.max_inflate_bytes - total_inflated {
+            fail .OutputTooLarge
+        }
+        let raw = decompress_chunk_payload(
+            c.payload.view_of(),
+            c.codec,
+            c.raw_len.to_u64(),
+            c.crc32,
+            r.config.max_inflate_bytes - total_inflated,
+        )?
+        total_inflated += raw.len()
+        let pos: u64 = 0
+        let view = raw.view_of()
+        let k: u32 = 0
+        while k < c.record_count {
+            out.push(decode_record(view, mut pos)?)
+            k += 1
+        }
+        if pos != raw.len() {
+            fail .TrailingData
+        }
+        ci += 1
+    }
+    let pi: u64 = 0
+    while pi < r.pending.len() {
+        out.push(clone_record(r.pending[pi]))
+        pi += 1
+    }
+    out
+}
+
+/// Encodes a `ReplayRecorder` into a ReplayMod-compatible `.mcpr` ZIP archive
+/// (pure; zero effects).
+///
+/// Timestamps inside `recording.tmcpr` and `markers.json` are rebased so the
+/// earliest exported S2C packet or marker starts at `0 ms`, keeping
+/// rolling-window dumps immediately playable in ReplayMod.
+pub fn encode_mcpr(r: ReplayRecorder) -> Vec<u8> fails { ReplayError } {
+    let records = collect_all_records(r)?
+    let has_export = false
+    let base_ts: u32 = 0
+    let max_ts: u32 = 0
+    let i: u64 = 0
+    while i < records.len() {
+        let exportable = match records[i].event {
+            .Packet { dir, packet_id: _, payload: _ } => dir is .S2C,
+            .Marker { name: _, detail: _ } => true,
+            _ => false,
+        }
+        if exportable {
+            let t = records[i].timestamp_ms
+            if !has_export {
+                has_export = true
+                base_ts = t
+                max_ts = t
+            } else {
+                if t < base_ts {
+                    base_ts = t
+                }
+                if t > max_ts {
+                    max_ts = t
+                }
+            }
+        }
+        i += 1
+    }
+
+    let tmcpr = std.bytes.Bytes.new()
+    let markers: Vec<McprMarker> = []
+
+    let ri: u64 = 0
+    while ri < records.len() {
+        let rec = records[ri]
+        let rel_ts = rec.timestamp_ms.saturating_sub(base_ts)
+        match rec.event {
+            .Packet { dir, packet_id, payload } => {
+                if dir is .S2C {
+                    let frame_len = mc_varint_size(packet_id) + payload.len()
+                    push_i32_be(mut tmcpr, rel_ts.to_i32())
+                    push_i32_be(mut tmcpr, frame_len.to_i32())
+                    push_mc_varint(mut tmcpr, packet_id)
+                    tmcpr.push_bytes(payload.view_of())
+                }
+            }
+            .Marker { name, detail } => {
+                markers.push(McprMarker {
+                    timestamp_ms: rel_ts,
+                    name: name.clone(),
+                    detail: detail.clone(),
+                })
+            }
+            _ => {},
+        }
+        ri += 1
+    }
+
+    let tmcpr_bytes = std.bytes.Bytes.into_vec(move tmcpr)
+    let tmcpr_crc = std.hash.crc32(tmcpr_bytes.view_of())
+    let crc_buf = std.bytes.Bytes.with_capacity(12)
+    crc_buf.push_u64(tmcpr_crc.to_u64())
+    let crc_bytes = std.bytes.Bytes.into_vec(move crc_buf)
+
+    let duration_ms: u64 = if !has_export {
+        r.duration_ms().to_u64()
+    } else {
+        (max_ts.saturating_sub(base_ts)).to_u64()
+    }
+    let roster = r.roster()
+    let meta_bytes = build_metadata_json(
+        r.config.server_name,
+        duration_ms,
+        r.config.start_epoch_ms,
+        r.config.protocol,
+        roster.view_of(),
+    )
+
+    let entries: Vec<ZipEntry> = []
+    entries.push(ZipEntry { name: "metaData.json", data: move meta_bytes })
+    entries.push(ZipEntry { name: "recording.tmcpr", data: move tmcpr_bytes })
+    entries.push(ZipEntry { name: "recording.tmcpr.crc32", data: move crc_bytes })
+    if !markers.is_empty() {
+        let markers_bytes = build_markers_json(markers.view_of())
+        entries.push(ZipEntry { name: "markers.json", data: move markers_bytes })
+    }
+
+    write_zip(entries.view_of(), true)
+}
+
+/// Writes a ReplayMod-compatible `.mcpr` archive to `path`.
+pub fn write_mcpr(r: ReplayRecorder, path: str) needs { std.sys.Fs } fails { ReplayError } {
+    let bytes = encode_mcpr(r)?
+    std.sys.Fs.write(path, bytes) catch {
+        err => { fail .Io(std.text.show(err)) },
+    }
+}
+
+/// Flushes fixed rings and pending records, then writes a self-contained `.mcpr`
+/// archive to `path`.
+pub fn dump_mcpr(mut r: ReplayRecorder, path: str) needs { std.sys.Fs } fails { ReplayError } {
+    r.flush_fixed_rings()
+    r.flush_chunk()
+    write_mcpr(r, path)?
+}
+
+// ---- .mcpr Reader & Validator ----
+
+priv fn parse_mcpr_meta(bytes: [u8]) -> McprMeta fails { ReplayError } {
+    try {
+        let cur = std.json.Cursor.new(bytes)
+        let singleplayer = cur.field("singleplayer")?.as_bool()?
+        let server_name = cur.field("serverName")?.as_str()?
+        let duration = cur.field("duration")?.as_u64()?
+        let date = cur.field("date")?.as_u64()?
+        let mcversion = cur.field("mcversion")?.as_str()?
+        let file_format = cur.field("fileFormat")?.as_str()?
+        let file_format_version = cur.field("fileFormatVersion")?.as_i64()?.to_i32()
+        let protocol = cur.field("protocol")?.as_i64()?.to_i32()
+        let generator = cur.field("generator")?.as_str()?
+        let self_id = cur.field("selfId")?.as_i64()?.to_i32()
+        let players_cur = cur.field("players")?
+        let players: Vec<str> = []
+        loop {
+            let .Some(elem) = players_cur.next_elem()? else { break }
+            players.push(elem.as_str()?)
+        }
+        McprMeta {
+            singleplayer,
+            server_name,
+            duration,
+            date,
+            mcversion,
+            file_format,
+            file_format_version,
+            protocol,
+            generator,
+            self_id,
+            players,
+        }
+    } catch {
+        err => { fail .InvalidJson(std.text.show(err)) },
+    }
+}
+
+priv fn parse_mcpr_markers(bytes: [u8]) -> Vec<McprMarker> fails { ReplayError } {
+    try {
+        let cur = std.json.Cursor.new(bytes)
+        let out: Vec<McprMarker> = []
+        loop {
+            let .Some(item) = cur.next_elem()? else { break }
+            let ts = item.field("realTimestamp")?.as_u64()?.to_u32()
+            let val = item.field("value")?
+            let name = val.str_or("name", "")?
+            let detail = val.str_or("detail", "")?
+            out.push(McprMarker { timestamp_ms: ts, name, detail })
+        }
+        out
+    } catch {
+        err => { fail .InvalidJson(std.text.show(err)) },
+    }
+}
+
+priv fn parse_tmcpr_packets(bytes: [u8]) -> Vec<McprPacket> fails { ReplayError } {
+    let packets: Vec<McprPacket> = []
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let ts = read_i32_be(bytes, mut pos)?
+        let frame_len_i32 = read_i32_be(bytes, mut pos)?
+        if frame_len_i32 <= 0 {
+            fail .InvalidLength
+        }
+        let frame_len = frame_len_i32.to_u64()
+        let frame = read_bytes_slice(bytes, mut pos, frame_len)?
+        let fpos: u64 = 0
+        let packet_id = read_mc_varint(frame, mut fpos)?
+        let payload = clone_slice(frame[fpos..frame.len()])
+        packets.push(McprPacket { timestamp_ms: ts, packet_id, payload })
+    }
+    packets
+}
+
+priv fn find_zip_entry(entries: [ZipEntry], target: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].name == target {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Decodes and validates a ReplayMod `.mcpr` archive from bytes using the
+/// default 64 MiB inflate cap.
+pub fn read_mcpr_bytes(bytes: [u8]) -> McprArchive fails { ReplayError } {
+    read_mcpr_bytes_with_limit(bytes, DEFAULT_MAX_INFLATE_BYTES)?
+}
+
+/// Decodes and validates a ReplayMod `.mcpr` archive enforcing `max_inflate_bytes`.
+pub fn read_mcpr_bytes_with_limit(bytes: [u8], max_inflate_bytes: u64) -> McprArchive fails { ReplayError } {
+    let entries = read_zip(bytes, max_inflate_bytes)?
+    let .Some(meta_idx) = find_zip_entry(entries.view_of(), "metaData.json") else {
+        fail .MissingEntry("metaData.json")
+    }
+    let .Some(tmcpr_idx) = find_zip_entry(entries.view_of(), "recording.tmcpr") else {
+        fail .MissingEntry("recording.tmcpr")
+    }
+    let .Some(crc_idx) = find_zip_entry(entries.view_of(), "recording.tmcpr.crc32") else {
+        fail .MissingEntry("recording.tmcpr.crc32")
+    }
+
+    let meta = parse_mcpr_meta(entries[meta_idx].data.view_of())?
+    let tmcpr_view = entries[tmcpr_idx].data.view_of()
+    let crc_str = std.text.from_utf8_slice(entries[crc_idx].data.view_of()) catch {
+        std.Malformed { .. } => { fail .InvalidUtf8 },
+    }
+    let expected_crc_u64 = std.num.parse_u64(crc_str.trim()) catch {
+        _ => { fail .InvalidLength },
+    }
+    if expected_crc_u64 > std.u32.MAX.to_u64() {
+        fail .CrcMismatch
+    }
+    let expected_crc = expected_crc_u64.to_u32()
+    let actual_crc = std.hash.crc32(tmcpr_view)
+    if actual_crc != expected_crc {
+        fail .CrcMismatch
+    }
+
+    let packets = parse_tmcpr_packets(tmcpr_view)?
+    let markers: Vec<McprMarker> = []
+    let has_markers = false
+    if find_zip_entry(entries.view_of(), "markers.json") is .Some(m_idx) {
+        has_markers = true
+        markers = parse_mcpr_markers(entries[m_idx].data.view_of())?
+    }
+
+    McprArchive {
+        meta,
+        packets,
+        crc32: actual_crc,
+        markers,
+        has_markers,
+    }
+}
+
+/// Reads and validates a `.mcpr` archive from disk.
+pub fn read_mcpr_file(path: str) -> McprArchive needs { std.sys.Fs } fails { ReplayError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        err => { fail .Io(std.text.show(err)) },
+    }
+    read_mcpr_bytes(bytes.view_of())?
+}

@@ -1,0 +1,1958 @@
+/// Stage 6 precipitation, thunderstorms, weather random ticks, fire ticks, and `step_stage6_tick`.
+namespace xb_server
+
+// ---------------------------------------------------------------------------
+// Per-column precipitation and thunderstorms
+// ---------------------------------------------------------------------------
+
+priv fn s6_lookup_biome_climate(srv: ServerState, biome_id: u32) -> (bool, f32) {
+    let bi = biome_id.to_u64()
+    for i in 0..srv.synced_registries.registries.len() {
+        let reg = srv.synced_registries.registries[i]
+        if reg.registry_id == "minecraft:worldgen/biome" {
+            if bi < reg.entries.len() {
+                let ent = reg.entries[bi]
+                if ent.nbt_bytes is .Some(bytes) {
+                    let parsed = try {
+                        xb_nbt.decode_network(bytes.view_of())?
+                    } catch {
+                        xb_nbt.NbtError.UnexpectedEof
+                        | xb_nbt.NbtError.InvalidTagId(_)
+                        | xb_nbt.NbtError.InvalidMutf8(_)
+                        | xb_nbt.NbtError.StringTooLong(_)
+                        | xb_nbt.NbtError.RootNotCompound
+                        | xb_nbt.NbtError.ListMissingType
+                        | xb_nbt.NbtError.NegativeListLength(_)
+                        | xb_nbt.NbtError.NegativeArrayLength(_)
+                        | xb_nbt.NbtError.QuotaExceeded { .. }
+                        | xb_nbt.NbtError.DepthExceeded(_)
+                        | xb_nbt.NbtError.InflateError(_)
+                        | xb_nbt.NbtError.SnbtError { .. } => return (false, 0.8f32),
+                    }
+                    let hp = parsed.get_bool("has_precipitation") ?? false
+                    let temp = parsed.get_float("temperature") ?? 0.8f32
+                    return (hp, temp)
+                }
+            }
+            return (false, 0.8f32)
+        }
+    }
+    (false, 0.8f32)
+}
+
+priv fn s6_biome_climate(mut srv: ServerState, biome_id: u32) -> (bool, f32) {
+    if srv.stage6.biome_climate.lookup(biome_id) is .Some(cl) {
+        return cl
+    }
+    let cl = s6_lookup_biome_climate(srv, biome_id)
+    let _ = srv.stage6.biome_climate.insert(biome_id, cl)
+    cl
+}
+
+priv fn s6_biome_at(srv: ServerState, pos: xb_math.BlockPos) -> u32 {
+    if srv.world.get_chunk_view(pos.chunk_pos()) is .Some(col) {
+        let si_i = (pos.y - col.min_y) >> 4
+        if si_i >= 0 {
+            let si = si_i.to_u64()
+            if si < col.sections.len() {
+                let qx = (pos.x & 15).to_u64() >> 2
+                let qy = (pos.y & 15).to_u64() >> 2
+                let qz = (pos.z & 15).to_u64() >> 2
+                return col.sections[si].get_biome(qx, qy, qz)
+            }
+        }
+    }
+    0u32
+}
+
+/// 0 none, 1 rain, 2 snow.
+priv fn s6_precip_kind(mut srv: ServerState, biome_id: u32, x: i32, y: i32, z: i32, sea_level: i32) -> u8 {
+    let cl = s6_biome_climate(mut srv, biome_id)
+    if !cl.0 {
+        return 0u8
+    }
+    let temp = cl.1
+    let snow_level = sea_level + 17i32
+    if y > snow_level {
+        temp = temp - (y - snow_level).to_f32() * 0.00125f32
+    }
+    if temp < 0.15f32 { 2u8 } else { 1u8 }
+}
+
+priv fn s6_cold_enough(mut srv: ServerState, biome_id: u32, x: i32, y: i32, z: i32, sea_level: i32) -> bool {
+    let cl = s6_biome_climate(mut srv, biome_id)
+    let temp = cl.1
+    let snow_level = sea_level + 17i32
+    if y > snow_level {
+        temp = temp - (y - snow_level).to_f32() * 0.00125f32
+    }
+    temp < 0.15f32
+}
+
+priv fn s6_is_water_fluid(st: u32, name: str) -> bool {
+    name == "minecraft:water"
+}
+
+priv fn s6_tick_precipitation(
+    mut srv: ServerState,
+    wx: i32,
+    wz: i32,
+    mut rng: xb_rng.LegacyRandom,
+) needs { xb_net.NetTransport } {
+    if srv.active_dim != 0u8 {
+        srv.stage6.random_tick_rng = rng
+        return
+    }
+    let cpos = xb_math.ChunkPos.new(wx >> 4, wz >> 4)
+    let lx = (wx & 15).to_u64()
+    let lz = (wz & 15).to_u64()
+    let top_y: i32 = 0i32
+    let min_y: i32 = -64i32
+    let sea_level: i32 = 63i32
+    if srv.active_dim == 0u8 {
+        min_y = -64i32
+        sea_level = 63i32
+    } else if srv.active_dim == 1u8 {
+        min_y = 0i32
+        sea_level = 32i32
+    } else {
+        min_y = 0i32
+        sea_level = 63i32
+    }
+    let biome_id: u32 = 0u32
+    if srv.world.get_chunk_view(cpos) is .Some(col) {
+        top_y = col.motion_blocking.first_available(lx, lz)
+        let si_i = (top_y - col.min_y) >> 4
+        if si_i >= 0 {
+            let si = si_i.to_u64()
+            if si < col.sections.len() {
+                biome_id = col.sections[si].get_biome(lx >> 2, (top_y & 15).to_u64() >> 2, lz >> 2)
+            }
+        }
+    } else {
+        srv.stage6.random_tick_rng = rng
+        return
+    }
+    let cold = s6_cold_enough(mut srv, biome_id, wx, top_y, wz, sea_level)
+    let raining = srv.stage7.weather.raining
+    if !cold && !raining {
+        srv.stage6.random_tick_rng = rng
+        return
+    }
+    let top = xb_math.BlockPos.new(wx, top_y, wz)
+    let below = xb_math.BlockPos.new(wx, top_y - 1i32, wz)
+    // Freeze arm runs in every weather.
+    let below_state = srv.world.get_block(below)
+    let below_name = s6_block_name_for_state(srv, below_state)
+    if cold && below.y >= min_y && below.y < min_y + 384i32 {
+        if srv.light.block_light_at(below) < 10u8
+            && below_name == "minecraft:water"
+            && s6_prop_i32(srv, below_state, "level") == 0
+        {
+            let west = srv.world.get_block(xb_math.BlockPos.new(wx - 1i32, below.y, wz))
+            let east = srv.world.get_block(xb_math.BlockPos.new(wx + 1i32, below.y, wz))
+            let north = srv.world.get_block(xb_math.BlockPos.new(wx, below.y, wz - 1i32))
+            let south = srv.world.get_block(xb_math.BlockPos.new(wx, below.y, wz + 1i32))
+            let surrounded = s6_state_name_is(srv, west, "minecraft:water")
+                && s6_state_name_is(srv, east, "minecraft:water")
+                && s6_state_name_is(srv, north, "minecraft:water")
+                && s6_state_name_is(srv, south, "minecraft:water")
+            if !surrounded {
+                if s6_resolve_block_state(srv, "minecraft:ice") is .Some(pair) {
+                    wi_set_block_state(mut srv, below, pair.1)
+                }
+            }
+        }
+    }
+    if !raining {
+        srv.stage6.random_tick_rng = rng
+        return
+    }
+    let precip = s6_precip_kind(mut srv, biome_id, wx, top_y, wz, sea_level)
+    // Snow accumulation.
+    let top_state = srv.world.get_block(top)
+    let top_name = s6_block_name_for_state(srv, top_state)
+    let max_snow: i32 = srv.stage7.gamerules.max_snow_accumulation_height
+    if max_snow > 0i32 && precip == 2u8 && top.y >= min_y && top.y < min_y + 384i32
+        && srv.light.block_light_at(top) < 10u8
+        && (top_name == "minecraft:air" || top_name == "minecraft:snow")
+    {
+        let below_ok = !srv.stage6.blocks.state_has_tag(below_state, xb_blocks.BTAG_CANNOT_SUPPORT_SNOW_LAYER)
+            && (srv.stage6.blocks.state_has_tag(below_state, xb_blocks.BTAG_SUPPORT_OVERRIDE_SNOW_LAYER)
+                || srv.stage6.blocks.meta(below_state).solid_support
+                || (below_name == "minecraft:snow" && s6_prop_i32(srv, below_state, "layers") == 8))
+        if below_ok {
+            if top_name == "minecraft:snow" {
+                let cur = s6_prop_i32(srv, top_state, "layers")
+                let cap = if max_snow < 8i32 { max_snow } else { 8i32 }
+                if cur < cap {
+                    let nv = cur + 1i32
+                    if s6_state_with_prop(srv, top_state, "layers", "$nv") is .Some(ns) {
+                        wi_set_block_state(mut srv, top, ns)
+                    }
+                }
+            } else if s6_resolve_block_state(srv, "minecraft:snow") is .Some(pair) {
+                wi_set_block_state(mut srv, top, pair.1)
+            }
+        }
+    }
+    // Cauldron precipitation fill (only a cauldron draws the roll).
+    let is_cauldron = below_name == "minecraft:cauldron"
+        || below_name == "minecraft:water_cauldron"
+        || below_name == "minecraft:powder_snow_cauldron"
+    if precip != 0u8 && is_cauldron {
+        let is_snow = precip == 2u8
+        let roll = rng.next_float()
+        srv.stage6.random_tick_rng = rng
+        let threshold = if is_snow { 0.1f32 } else { 0.05f32 }
+        if roll < threshold {
+            if below_name == "minecraft:cauldron" {
+                let target = if is_snow { "minecraft:powder_snow_cauldron" } else { "minecraft:water_cauldron" }
+                if s6_resolve_block_state(srv, target) is .Some(pair) {
+                    wi_set_block_state(mut srv, below, pair.1)
+                }
+            } else if below_name == "minecraft:water_cauldron" && !is_snow {
+                let lvl = s6_prop_i32(srv, below_state, "level")
+                if lvl < 3i32 {
+                    let nv = lvl + 1i32
+                    if s6_state_with_prop(srv, below_state, "level", "$nv") is .Some(ns) {
+                        wi_set_block_state(mut srv, below, ns)
+                    }
+                }
+            } else if below_name == "minecraft:powder_snow_cauldron" && is_snow {
+                let lvl = s6_prop_i32(srv, below_state, "level")
+                if lvl < 3i32 {
+                    let nv = lvl + 1i32
+                    if s6_state_with_prop(srv, below_state, "level", "$nv") is .Some(ns) {
+                        wi_set_block_state(mut srv, below, ns)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn s6_find_lightning_rod(srv: ServerState, center: xb_math.BlockPos) -> Option<xb_math.BlockPos> {
+    let ccx = center.x >> 4
+    let ccz = center.z >> 4
+    let best_x: i32 = 0i32
+    let best_y: i32 = 0i32
+    let best_z: i32 = 0i32
+    let best_d2: i64 = 128i64 * 128i64 + 1i64
+    let found = false
+    for cz in (ccz - 8i32)..=(ccz + 8i32) {
+        for cx in (ccx - 8i32)..=(ccx + 8i32) {
+            let cp = xb_math.ChunkPos.new(cx, cz)
+            if srv.world.get_chunk_view(cp) is .Some(col) {
+                for lz in 0..16u64 {
+                    for lx in 0..16u64 {
+                        let wx = (cx << 4) + lx.to_i32()
+                        let wz = (cz << 4) + lz.to_i32()
+                        let ws_y = col.world_surface.first_available(lx, lz)
+                        let rod_pos = xb_math.BlockPos.new(wx, ws_y - 1i32, wz)
+                        let st = srv.world.get_block(rod_pos)
+                        let nm = s6_block_name_for_state(srv, st)
+                        if nm.ends_with("lightning_rod") {
+                            let dx = (wx - center.x).to_i64()
+                            let dz = (wz - center.z).to_i64()
+                            let d2 = dx * dx + dz * dz
+                            if d2 <= 128i64 * 128i64 && d2 < best_d2 {
+                                best_x = wx
+                                best_y = ws_y
+                                best_z = wz
+                                best_d2 = d2
+                                found = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if found {
+        return .Some(xb_math.BlockPos.new(best_x, best_y, best_z))
+    }
+    .None
+}
+
+priv fn s6_lightning_target(mut srv: ServerState, start: xb_math.BlockPos) -> xb_math.BlockPos {
+    let center = start
+    let lx = (start.x & 15).to_u64()
+    let lz = (start.z & 15).to_u64()
+    if srv.world.get_chunk_view(start.chunk_pos()) is .Some(col) {
+        let top_y = col.motion_blocking.first_available(lx, lz)
+        center = xb_math.BlockPos.new(start.x, top_y, start.z)
+    }
+    if s6_find_lightning_rod(srv, center) is .Some(rod_above) {
+        return rod_above
+    }
+    // Highest open-sky entity in the column box: players in the active dimension.
+    let min_x = center.x - 3i32
+    let max_x = center.x + 4i32
+    let min_z = center.z - 3i32
+    let max_z = center.z + 4i32
+    let min_y = center.y - 3i32
+    let candidates: Vec<xb_math.BlockPos> = Vec.with_capacity(4)
+    let ids = snapshot_play_conns(srv)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if srv.sessions.get_view(cid) is .Some(se) {
+            if !player_in_active_dim(srv, cid) || se.vitals.dead { continue }
+            if se.x >= min_x.to_f64() && se.x < max_x.to_f64()
+                && se.z >= min_z.to_f64() && se.z < max_z.to_f64()
+                && se.y >= min_y.to_f64()
+            {
+                let fx = floor_to_i32(se.x)
+                let fy = floor_to_i32(se.y)
+                let fz = floor_to_i32(se.z)
+                if srv.light.sky_light_at(xb_math.BlockPos.new(fx, fy, fz)) >= 15u8 {
+                    candidates.push(xb_math.BlockPos.new(fx, fy, fz))
+                }
+            }
+        }
+    }
+    {
+        let n = srv.stage8.mobs.hot.len()
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..n {
+            if !v.alive[i] {
+                continue
+            }
+            let eid = v.entity_id[i]
+            if (srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8) != 0u8 {
+                continue
+            }
+            let ex = v.x[i]
+            let ey = v.y[i]
+            let ez = v.z[i]
+            if ex >= min_x.to_f64() && ex < max_x.to_f64()
+                && ez >= min_z.to_f64() && ez < max_z.to_f64()
+                && ey >= min_y.to_f64()
+            {
+                let fx = floor_to_i32(ex)
+                let fy = floor_to_i32(ey)
+                let fz = floor_to_i32(ez)
+                let feet = xb_math.BlockPos.new(fx, fy, fz)
+                let sky = if srv.world.get_chunk_view(feet.chunk_pos()) is .Some(col) {
+                    col.motion_blocking.first_available((fx & 15).to_u64(), (fz & 15).to_u64()) <= fy
+                } else {
+                    false
+                }
+                if sky {
+                    candidates.push(feet)
+                }
+            }
+        }
+    }
+    if !candidates.is_empty() {
+        let rng = srv.stage6.random_tick_rng
+        let idx = rng.next_int_bounded(candidates.len().to_i32()).to_u64()
+        srv.stage6.random_tick_rng = rng
+        return candidates[idx % candidates.len()]
+    }
+    center
+}
+
+priv fn s6_tick_thunder(
+    mut srv: ServerState,
+    cpos: xb_math.ChunkPos,
+    mut rng: xb_rng.LegacyRandom,
+) needs { xb_net.NetTransport } {
+    if srv.active_dim != 0u8 || !srv.stage7.weather.raining || !srv.stage7.weather.thundering {
+        srv.stage6.random_tick_rng = rng
+        return
+    }
+    let roll = rng.next_int_bounded(100000)
+    if roll != 0 {
+        srv.stage6.random_tick_rng = rng
+        return
+    }
+    let lx = rng.next_int_bounded(16)
+    let lz = rng.next_int_bounded(16)
+    let start = xb_math.BlockPos.new((cpos.x << 4) + lx, 0i32, (cpos.z << 4) + lz)
+    srv.stage6.random_tick_rng = rng
+    let target = s6_lightning_target(mut srv, start)
+    let biome_id = s6_biome_at(srv, target)
+    let sea = if srv.active_dim == 0u8 { 63i32 } else if srv.active_dim == 1u8 { 32i32 } else { 63i32 }
+    let precip = s6_precip_kind(mut srv, biome_id, target.x, target.y, target.z, sea)
+    let top_ok = match srv.world.get_chunk_view(target.chunk_pos()) {
+        .Some(col) => col.motion_blocking.first_available(
+            (target.x & 15).to_u64(),
+            (target.z & 15).to_u64(),
+        ) <= target.y,
+        .None => false,
+    }
+    let raining_at = precip == 1u8 && srv.light.sky_light_at(target) >= 15u8 && top_ok
+    if !raining_at {
+        return
+    }
+    let eff: f32 = s8_effective_difficulty_at(srv, 0u8, target)
+    let below = xb_math.BlockPos.new(target.x, target.y - 1i32, target.z)
+    let below_name = s6_block_name_for_state(srv, srv.world.get_block(below))
+    let below_is_rod = below_name.ends_with("lightning_rod")
+    let rng2 = srv.stage6.random_tick_rng
+    let trap_roll = rng2.next_double()
+    srv.stage6.random_tick_rng = rng2
+    let trap = srv.stage7.gamerules.do_mob_spawning && srv.stage7.gamerules.spawn_monsters
+        && trap_roll < eff.to_f64() * 0.01 && !below_is_rod
+    if trap {
+        let sx = target.x.to_f64() + 0.5
+        let sy = target.y.to_f64()
+        let sz = target.z.to_f64() + 0.5
+        special_spawn_storm_trap_horse(mut srv, sx, sy, sz)
+    }
+    let dim: xb_survival.SurvivalDim = if srv.active_dim == 1u8 {
+        .Nether
+    } else if srv.active_dim == 2u8 {
+        .TheEnd
+    } else {
+        .Overworld
+    }
+    srv.stage7.lightning_bolts.push(S7LightningBolt {
+        dim,
+        x: target.x.to_f64() + 0.5,
+        y: target.y.to_f64(),
+        z: target.z.to_f64() + 0.5,
+        cause: -1i32,
+        visual_only: trap,
+    })
+    game_event_dispatch(mut srv, srv.active_dim, GE_LIGHTNING_STRIKE, target.x.to_f64() + 0.5, target.y.to_f64(), target.z.to_f64() + 0.5, -1i32)
+}
+
+priv fn s6_rt_tick_cauldron_drip(mut srv: ServerState, cur_tick: u64) needs { xb_net.NetTransport } {
+    if srv.stage6.cauldron_drip_due.is_empty() {
+        return
+    }
+    let due: Vec<i64> = Vec.with_capacity(4)
+    {
+        let kv = srv.stage6.cauldron_drip_due.keys_view()
+        for i in 0..kv.len() {
+            let k = kv[i]
+            let t = srv.stage6.cauldron_drip_due.lookup(k) ?? cur_tick
+            if t <= cur_tick {
+                due.push(k)
+            }
+        }
+    }
+    for i in 0..due.len() {
+        let pkey = due[i]
+        let _ = srv.stage6.cauldron_drip_due.remove(pkey)
+        let pos = xb_math.BlockPos.unpack_long(pkey)
+        let st = srv.world.get_block(pos)
+        if s6_state_name_is(srv, st, "minecraft:cauldron") {
+            if s6_resolve_block_state(srv, "minecraft:water_cauldron") is .Some(pair) {
+                let ns = s6_state_with_prop(srv, pair.1, "level", "1") ?? pair.1
+                wi_set_block_state(mut srv, pos, ns)
+                broadcast_level_event(mut srv, 1047, pos, 0, false, .None)
+            }
+        } else if s6_state_name_is(srv, st, "minecraft:water_cauldron") {
+            let lvl = s6_prop_i32(srv, st, "level")
+            if lvl < 3i32 {
+                let nv = lvl + 1i32
+                if s6_state_with_prop(srv, st, "level", "$nv") is .Some(ns) {
+                    wi_set_block_state(mut srv, pos, ns)
+                    broadcast_level_event(mut srv, 1047, pos, 0, false, .None)
+                }
+            }
+        }
+    }
+}
+
+priv fn s6_frosted_is_bright(srv: ServerState, pos: xb_math.BlockPos, age: i32) -> bool {
+    let brightness: i32 = if srv.active_dim == 2u8 {
+        srv.light.block_light_at(pos).to_i32()
+    } else {
+        let sky = srv.light.sky_light_at(pos).to_i32()
+        let blk = srv.light.block_light_at(pos).to_i32()
+        if sky > blk { sky } else { blk }
+    }
+    brightness > 11i32 - age
+}
+
+priv fn s6_frosted_melt(mut srv: ServerState, pos: xb_math.BlockPos, st: u32, age: i32) -> bool needs { xb_net.NetTransport } {
+    if age < 3i32 {
+        let nv = age + 1i32
+        if s6_state_with_prop(srv, st, "age", "$nv") is .Some(ns) {
+            wi_set_block_state(mut srv, pos, ns)
+        }
+        return false
+    }
+    if srv.active_dim == 1u8 {
+        wi_set_block_state(mut srv, pos, 0u32)
+    } else if s6_resolve_block_state(srv, "minecraft:water") is .Some(pair) {
+        wi_set_block_state(mut srv, pos, pair.1)
+    } else {
+        wi_set_block_state(mut srv, pos, 0u32)
+    }
+    true
+}
+
+/// The dead variant of every living coral, by block id.
+priv fn s6_dead_corals(blocks: xb_blocks.BlockSemanticsTable) -> Map<u32, u32> {
+    let out: Map<u32, u32> = Map.new()
+    for b in 0..blocks.block_count() {
+        let name = blocks.block_name_at(b.to_u32())
+        if name.contains("_coral") && !name.contains("dead_") {
+            let dead = blocks.block_id_of_name("minecraft:dead_${strip_mc_prefix(name)}")
+            if dead != 0u32 {
+                let _ = out.insert(b.to_u32(), dead)
+            }
+        }
+    }
+    out
+}
+
+priv fn s6_coral_is_wet(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    if s6_prop_bool(srv, srv.world.get_block(pos), "waterlogged") {
+        return true
+    }
+    for i in 0..6u64 {
+        let nb = srv.world.get_block(pos.offset_dir(xb_blocks.update_shape_order_at(i), 1))
+        if srv.stage6.fluids.table.fluid_of(nb).kind == xb_fluids.FluidKind.Water {
+            return true
+        }
+    }
+    false
+}
+
+/// A living coral left without water dies 60 to 99 ticks later.
+priv fn s6_arm_coral(mut srv: ServerState, pos: xb_math.BlockPos) {
+    let bid = srv.stage6.blocks.block_id_of_state(srv.world.get_block(pos))
+    if srv.stage6.dead_corals.lookup(bid) is .None {
+        return
+    }
+    let key = pos.pack_long()
+    if srv.stage6.coral_due.lookup(key) is .Some(_) || s6_coral_is_wet(srv, pos) {
+        return
+    }
+    let rng = srv.stage6.random_tick_rng
+    let delay = 60u64 + rng.next_int_bounded(40).to_u64()
+    srv.stage6.random_tick_rng = rng
+    let _ = srv.stage6.coral_due.insert(key, srv.tick + delay)
+}
+
+priv fn s6_tick_corals(mut srv: ServerState, cur_tick: u64) needs { xb_net.NetTransport } {
+    let due: Vec<i64> = Vec.new()
+    {
+        let keys = srv.stage6.coral_due.keys_view()
+        for i in 0..keys.len() {
+            if (srv.stage6.coral_due.lookup(keys[i]) ?? 0u64) <= cur_tick {
+                due.push(keys[i])
+            }
+        }
+    }
+    for i in 0..due.len() {
+        let _ = srv.stage6.coral_due.remove(due[i])
+        let pos = xb_math.BlockPos.unpack_long(due[i])
+        let st = srv.world.get_block(pos)
+        let .Some(dead) = srv.stage6.dead_corals.lookup(srv.stage6.blocks.block_id_of_state(st)) else { continue }
+        if s6_coral_is_wet(srv, pos) {
+            continue
+        }
+        let .Some(plain) = srv.stage6.blocks.default_state_of(srv.stage6.blocks.block_name_at(dead)) else { continue }
+        let next = srv.stage6.blocks.with_prop(plain, "waterlogged", "false") ?? plain
+        if s6_prop_value(srv, st, "facing") is .Some(f) {
+            next = srv.stage6.blocks.with_prop(next, "facing", f) ?? next
+        }
+        wi_set_block_state(mut srv, pos, next)
+    }
+}
+
+priv fn s6_rt_tick_frosted_ice(mut srv: ServerState, cur_tick: u64) needs { xb_net.NetTransport } {
+    if srv.stage6.frosted_ice_due.is_empty() {
+        return
+    }
+    let keys: Vec<i64> = Vec.with_capacity(4)
+    {
+        let kv = srv.stage6.frosted_ice_due.keys_view()
+        for i in 0..kv.len() {
+            keys.push(kv[i])
+        }
+    }
+    for i in 0..keys.len() {
+        let pkey = keys[i]
+        let due = srv.stage6.frosted_ice_due.lookup(pkey) ?? cur_tick
+        if due > cur_tick {
+            continue
+        }
+        let pos = xb_math.BlockPos.unpack_long(pkey)
+        let st = srv.world.get_block(pos)
+        if !s6_state_name_is(srv, st, "minecraft:frosted_ice") {
+            let _ = srv.stage6.frosted_ice_due.remove(pkey)
+            continue
+        }
+        let bid = srv.stage6.blocks.block_id_of_state(st)
+        let neighbours = 0i32
+        for d in 0..6u64 {
+            let nb = srv.world.get_block(pos.offset_dir(xb_blocks.update_shape_order_at(d), 1))
+            if srv.stage6.blocks.block_id_of_state(nb) == bid {
+                neighbours += 1
+            }
+        }
+        let rng = srv.stage6.random_tick_rng
+        let roll = rng.next_int_bounded(3) == 0
+        let age = s6_prop_i32(srv, st, "age")
+        let next_due = cur_tick + 20u64 + rng.next_int_bounded(21).to_u64()
+        srv.stage6.random_tick_rng = rng
+        if (roll || neighbours < 4i32) && s6_frosted_is_bright(srv, pos, age) {
+            let melted = s6_frosted_melt(mut srv, pos, st, age)
+            for d in 0..6u64 {
+                let np = pos.offset_dir(xb_blocks.update_shape_order_at(d), 1)
+                let nst = srv.world.get_block(np)
+                if srv.stage6.blocks.block_id_of_state(nst) == bid {
+                    let nage = s6_prop_i32(srv, nst, "age")
+                    let nmelted = s6_frosted_melt(mut srv, np, nst, nage)
+                    if !nmelted {
+                        let r2 = srv.stage6.random_tick_rng
+                        let nd = cur_tick + 20u64 + r2.next_int_bounded(21).to_u64()
+                        srv.stage6.random_tick_rng = r2
+                        let k2 = np.pack_long()
+                        if srv.stage6.frosted_ice_due.lookup(k2) is .None {
+                            let _ = srv.stage6.frosted_ice_due.insert(k2, nd)
+                        }
+                    }
+                }
+            }
+            if melted {
+                let _ = srv.stage6.frosted_ice_due.remove(pkey)
+                continue
+            }
+        }
+        if next_due < cur_tick + 20u64 {
+            next_due = cur_tick + 20u64
+        }
+        let _ = srv.stage6.frosted_ice_due.insert(pkey, next_due)
+    }
+}
+
+priv fn s6_rt_drain_effects(mut srv: ServerState, move effects: Vec<xb_blocks.RandomTickEffect>) needs { xb_net.NetTransport } {
+    for i in 0..effects.len() {
+        let ef = effects[i]
+        match ef {
+            .None => {},
+            .BlockDrop { pos, block_id } => {
+                if srv.stage7.gamerules.do_tile_drops {
+                    s6_rt_drop_block_loot(mut srv, pos, block_id)
+                }
+            },
+            .TurtleHatch { pos, index } => {
+                let sx = pos.x.to_f64() + 0.3 + index.to_f64() * 0.2
+                let sy = pos.y.to_f64()
+                let sz = pos.z.to_f64() + 0.3
+                s6_rt_spawn_mob_at(mut srv, "minecraft:turtle", sx, sy, sz, .Breeding)
+            },
+            .NetherPiglin { pos } => {
+                if srv.stage7.gamerules.do_mob_spawning && srv.stage7.gamerules.spawn_monsters
+                    && srv.stage8.difficulty > 0u8 && srv.active_dim == 0u8
+                {
+                    let sx = pos.x.to_f64() + 0.5
+                    let sy = pos.y.to_f64()
+                    let sz = pos.z.to_f64() + 0.5
+                    s6_rt_spawn_mob_at(mut srv, "minecraft:zombified_piglin", sx, sy, sz, .Natural)
+                }
+            },
+            .DriedGhastTick { pos } => {
+                let pkey = pos.pack_long()
+                if srv.stage6.dried_ghast_due.lookup(pkey) is .None {
+                    let _ = srv.stage6.dried_ghast_due.insert(pkey, srv.tick + 5000u64)
+                }
+            },
+            .CauldronDrip { pos, delay_ticks } => {
+                let pkey = pos.pack_long()
+                let _ = srv.stage6.cauldron_drip_due.insert(pkey, srv.tick + delay_ticks.to_u64())
+            },
+        }
+    }
+    effects.clear()
+    srv.stage6.rt_effects_buf = move effects
+}
+
+priv fn s6_rt_tick_rod_power(mut srv: ServerState, cur_tick: u64) needs { xb_net.NetTransport } {
+    if srv.stage6.rod_power_due.is_empty() {
+        return
+    }
+    let due: Vec<i64> = Vec.with_capacity(2)
+    {
+        let kv = srv.stage6.rod_power_due.keys_view()
+        for i in 0..kv.len() {
+            let k = kv[i]
+            let t = srv.stage6.rod_power_due.lookup(k) ?? cur_tick
+            if t <= cur_tick {
+                due.push(k)
+            }
+        }
+    }
+    for i in 0..due.len() {
+        let pkey = due[i]
+        let _ = srv.stage6.rod_power_due.remove(pkey)
+        let pos = xb_math.BlockPos.unpack_long(pkey)
+        let st = srv.world.get_block(pos)
+        let bname = s6_block_name_for_state(srv, st)
+        if bname.ends_with("lightning_rod") && s6_prop_bool(srv, st, "powered") {
+            if s6_state_with_prop(srv, st, "powered", "false") is .Some(ns) {
+                wi_set_block_state(mut srv, pos, ns)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-tick Stage 6 simulation (zero heap allocations when idle)
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Fire block scheduled tick (`FireBlock.tick` / `checkBurnOut` / `onPlace`).
+// ---------------------------------------------------------------------------
+
+priv fn s6_fire_is_rain_biome(name: str) -> bool {
+    if name.starts_with("minecraft:desert") || name.starts_with("minecraft:badlands")
+        || name.contains("eroded_badlands") || name.contains("wooded_badlands")
+        || name.contains("nether_wastes") || name.contains("soul_sand_valley")
+        || name.contains("crimson_forest") || name.contains("warped_forest")
+        || name.contains("basalt_deltas") || name.contains("the_end")
+        || name.contains("end_highlands") || name.contains("end_midlands")
+        || name.contains("end_barrens") || name.contains("small_end_islands")
+    {
+        return false
+    }
+    true
+}
+
+priv fn s6_fire_raining_at(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    if !srv.stage7.weather.raining || srv.active_dim != 0u8 {
+        return false
+    }
+    let biome = s7_biome_at(srv, s8_u8_to_dim(srv.active_dim), pos)
+    s6_fire_is_rain_biome(biome)
+}
+
+priv fn s6_fire_near_rain(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    if s6_fire_raining_at(srv, pos) { return true }
+    if s6_fire_raining_at(srv, pos.offset(-1, 0, 0)) { return true }
+    if s6_fire_raining_at(srv, pos.offset(1, 0, 0)) { return true }
+    if s6_fire_raining_at(srv, pos.offset(0, 0, -1)) { return true }
+    s6_fire_raining_at(srv, pos.offset(0, 0, 1))
+}
+
+priv fn s6_fire_spread_around(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    let radius = srv.stage7.gamerules.fire_spread_radius_around_player
+    if radius < 0 {
+        return true
+    }
+    let r = radius.to_f64()
+    let r2 = r * r
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        if srv.sessions.get_view(cid) is .Some(p) {
+            if p.vitals.gamemode == .Spectator {
+                continue
+            }
+            let dx = p.x - pos.x.to_f64()
+            let dy = p.y - pos.y.to_f64()
+            let dz = p.z - pos.z.to_f64()
+            if dx * dx + dy * dy + dz * dz < r2 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn s6_fire_can_burn(srv: ServerState, st: u32) -> bool {
+    if s6_prop_bool(srv, st, "waterlogged") {
+        return false
+    }
+    let m = srv.stage6.blocks.meta(st)
+    m.flammable_encourage_odds > 0u8
+}
+
+priv fn s6_fire_burn_odds(srv: ServerState, st: u32) -> i32 {
+    if s6_prop_bool(srv, st, "waterlogged") {
+        return 0i32
+    }
+    srv.stage6.blocks.meta(st).flammable_burn_odds.to_i32()
+}
+
+priv fn s6_fire_ignite_odds(srv: ServerState, st: u32) -> i32 {
+    if s6_prop_bool(srv, st, "waterlogged") {
+        return 0i32
+    }
+    srv.stage6.blocks.meta(st).flammable_encourage_odds.to_i32()
+}
+
+priv fn s6_fire_ignite_odds_at(srv: ServerState, pos: xb_math.BlockPos) -> i32 {
+    if !srv.stage6.blocks.meta(srv.world.get_block(pos)).is_air {
+        return 0i32
+    }
+    let mut_odds = 0i32
+    let o0 = s6_fire_ignite_odds(srv, srv.world.get_block(pos.offset(0, -1, 0)))
+    if o0 > mut_odds { mut_odds = o0 }
+    let o1 = s6_fire_ignite_odds(srv, srv.world.get_block(pos.offset(0, 1, 0)))
+    if o1 > mut_odds { mut_odds = o1 }
+    let o2 = s6_fire_ignite_odds(srv, srv.world.get_block(pos.offset(0, 0, -1)))
+    if o2 > mut_odds { mut_odds = o2 }
+    let o3 = s6_fire_ignite_odds(srv, srv.world.get_block(pos.offset(0, 0, 1)))
+    if o3 > mut_odds { mut_odds = o3 }
+    let o4 = s6_fire_ignite_odds(srv, srv.world.get_block(pos.offset(-1, 0, 0)))
+    if o4 > mut_odds { mut_odds = o4 }
+    let o5 = s6_fire_ignite_odds(srv, srv.world.get_block(pos.offset(1, 0, 0)))
+    if o5 > mut_odds { mut_odds = o5 }
+    mut_odds
+}
+
+priv fn s6_fire_increased_burnout(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    if srv.active_dim != 0u8 {
+        return false
+    }
+    let biome = s7_biome_at(srv, s8_u8_to_dim(srv.active_dim), pos)
+    biome.contains("jungle") || biome.contains("swamp")
+}
+
+priv fn s6_fire_state_with_age(srv: ServerState, pos: xb_math.BlockPos, age: i32) -> u32 {
+    let below = srv.world.get_block(pos.offset(0, -1, 0))
+    let bname = s6_block_name_for_state(srv, below)
+    if bname == "minecraft:soul_sand" || bname == "minecraft:soul_soil" {
+        return match s6_resolve_block_state(srv, "minecraft:soul_fire") {
+            .Some(pair) => pair.1,
+            .None => 0u32,
+        }
+    }
+    let .Some(fpair) = s6_resolve_block_state(srv, "minecraft:fire") else { return 0u32 }
+    let st = fpair.1
+    if s6_state_with_prop(srv, st, "age", "$age") is .Some(ns) {
+        st = ns
+    }
+    let below_sturdy = srv.stage6.blocks.face_sturdy_full(below, xb_math.Direction.Up.index())
+    if !below_sturdy && !s6_fire_can_burn(srv, below) {
+        if s6_fire_can_burn(srv, srv.world.get_block(pos.offset(0, 0, -1))) {
+            if s6_state_with_prop(srv, st, "north", "true") is .Some(ns2) { st = ns2 }
+        }
+        if s6_fire_can_burn(srv, srv.world.get_block(pos.offset(0, 0, 1))) {
+            if s6_state_with_prop(srv, st, "south", "true") is .Some(ns2) { st = ns2 }
+        }
+        if s6_fire_can_burn(srv, srv.world.get_block(pos.offset(1, 0, 0))) {
+            if s6_state_with_prop(srv, st, "east", "true") is .Some(ns2) { st = ns2 }
+        }
+        if s6_fire_can_burn(srv, srv.world.get_block(pos.offset(-1, 0, 0))) {
+            if s6_state_with_prop(srv, st, "west", "true") is .Some(ns2) { st = ns2 }
+        }
+        if s6_fire_can_burn(srv, srv.world.get_block(pos.offset(0, 1, 0))) {
+            if s6_state_with_prop(srv, st, "up", "true") is .Some(ns2) { st = ns2 }
+        }
+    }
+    st
+}
+
+priv fn s6_fire_set(mut srv: ServerState, pos: xb_math.BlockPos, new_state: u32) needs { xb_net.NetTransport } {
+    let old = srv.world.get_block(pos)
+    if old == new_state {
+        return
+    }
+    if set_block_and_propagate(mut srv, pos, new_state) {
+        stage6_on_block_mutated(mut srv, pos, old, new_state)
+        wi_apply_neighbor_shape_updates(mut srv, pos)
+    }
+}
+
+priv fn s6_fire_prime_tnt(mut srv: ServerState, pos: xb_math.BlockPos) needs { xb_net.NetTransport } {
+    let nbt = xb_nbt.NbtCompound.new()
+    nbt.put_int("fuse", 80)
+    let _ = s8_summon_extra(
+        mut srv,
+        "minecraft:tnt",
+        pos.x.to_f64() + 0.5,
+        pos.y.to_f64(),
+        pos.z.to_f64() + 0.5,
+        .Some(move nbt),
+    )
+    s6_fire_set(mut srv, pos, srv.stage6.blocks.ids.air)
+}
+
+priv fn s6_fire_valid_location(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    if s6_fire_can_burn(srv, srv.world.get_block(pos.offset(0, -1, 0))) { return true }
+    if s6_fire_can_burn(srv, srv.world.get_block(pos.offset(0, 1, 0))) { return true }
+    if s6_fire_can_burn(srv, srv.world.get_block(pos.offset(0, 0, -1))) { return true }
+    if s6_fire_can_burn(srv, srv.world.get_block(pos.offset(0, 0, 1))) { return true }
+    if s6_fire_can_burn(srv, srv.world.get_block(pos.offset(-1, 0, 0))) { return true }
+    s6_fire_can_burn(srv, srv.world.get_block(pos.offset(1, 0, 0)))
+}
+
+priv fn s6_fire_check_burn_out(
+    mut srv: ServerState,
+    source: xb_math.BlockPos,
+    nb_pos: xb_math.BlockPos,
+    chance: i32,
+    age: i32,
+) needs { xb_net.NetTransport } {
+    let old = srv.world.get_block(nb_pos)
+    if old == 0u32 {
+        return
+    }
+    let odds = s6_fire_burn_odds(srv, old)
+    let rng = srv.stage6.random_tick_rng
+    let roll = rng.next_int_bounded(chance)
+    srv.stage6.random_tick_rng = rng
+    if roll >= odds {
+        return
+    }
+    if !s6_fire_spread_around(srv, source) {
+        return
+    }
+    let rng2 = srv.stage6.random_tick_rng
+    let young = rng2.next_int_bounded(age + 10i32)
+    if young < 5i32 && !s6_fire_raining_at(srv, nb_pos) {
+        let bump = rng2.next_int_bounded(5i32) / 4i32
+        srv.stage6.random_tick_rng = rng2
+        let nage = if age + bump > 15i32 { 15i32 } else { age + bump }
+        let nst = s6_fire_state_with_age(srv, nb_pos, nage)
+        s6_fire_set(mut srv, nb_pos, nst)
+    } else {
+        srv.stage6.random_tick_rng = rng2
+        s6_fire_set(mut srv, nb_pos, srv.stage6.blocks.ids.air)
+    }
+    if s6_block_name_for_state(srv, old) == "minecraft:tnt" {
+        s6_fire_prime_tnt(mut srv, nb_pos)
+    }
+}
+
+priv fn s6_fire_tick(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+    cur_tick: u64,
+) needs { xb_net.NetTransport } {
+    // Reschedule before any early return.
+    let rngf = srv.stage6.random_tick_rng
+    let delay = 30i32 + rngf.next_int_bounded(10i32)
+    srv.stage6.random_tick_rng = rngf
+    let _ = srv.stage6.fire_tick_due.insert(pos.pack_long(), cur_tick + delay.to_u64())
+    if !srv.stage7.gamerules.do_fire_tick {
+        return
+    }
+    if !s6_fire_spread_around(srv, pos) {
+        return
+    }
+    if !xb_blocks.can_survive(srv.world, srv.stage6.blocks, pos, state) {
+        s6_fire_set(mut srv, pos, srv.stage6.blocks.ids.air)
+    }
+    let below_pos = pos.offset(0, -1, 0)
+    let below = srv.world.get_block(below_pos)
+    let bname = s6_block_name_for_state(srv, below)
+    let infini = (srv.active_dim == 1u8 && (bname == "minecraft:netherrack" || bname == "minecraft:magma_block"))
+        || (srv.active_dim == 2u8 && bname == "minecraft:bedrock")
+    let age = s6_prop_i32(srv, state, "age")
+    let raining_now = srv.stage7.weather.raining
+    if !infini && raining_now && s6_fire_near_rain(srv, pos) {
+        let rng = srv.stage6.random_tick_rng
+        let roll = rng.next_float()
+        srv.stage6.random_tick_rng = rng
+        if roll < 0.2f32 + age.to_f32() * 0.03f32 {
+            s6_fire_set(mut srv, pos, srv.stage6.blocks.ids.air)
+            return
+        }
+    }
+    let rnga = srv.stage6.random_tick_rng
+    let bump = rnga.next_int_bounded(3i32) / 2i32
+    srv.stage6.random_tick_rng = rnga
+    let new_age = if age + bump > 15i32 { 15i32 } else { age + bump }
+    let age_state = state
+    if age != new_age {
+        age_state = s6_fire_state_with_age(srv, pos, new_age)
+        let _ = srv.world.set_block(pos, age_state)
+    }
+    if !infini {
+        if !s6_fire_valid_location(srv, pos) {
+            let sturdy_below = srv.stage6.blocks.face_sturdy_full(below, xb_math.Direction.Up.index())
+            if !sturdy_below || age > 3i32 {
+                s6_fire_set(mut srv, pos, srv.stage6.blocks.ids.air)
+            }
+            return
+        }
+        if age == 15i32 {
+            let rngb = srv.stage6.random_tick_rng
+            let roll = rngb.next_int_bounded(4i32)
+            srv.stage6.random_tick_rng = rngb
+            if roll == 0i32 && !s6_fire_can_burn(srv, below) {
+                s6_fire_set(mut srv, pos, srv.stage6.blocks.ids.air)
+                return
+            }
+        }
+    }
+    let increased = s6_fire_increased_burnout(srv, pos)
+    let extra = if increased { -50i32 } else { 0i32 }
+    s6_fire_check_burn_out(mut srv, pos, pos.offset(1, 0, 0), 300i32 + extra, age)
+    s6_fire_check_burn_out(mut srv, pos, pos.offset(-1, 0, 0), 300i32 + extra, age)
+    s6_fire_check_burn_out(mut srv, pos, pos.offset(0, -1, 0), 250i32 + extra, age)
+    s6_fire_check_burn_out(mut srv, pos, pos.offset(0, 1, 0), 250i32 + extra, age)
+    s6_fire_check_burn_out(mut srv, pos, pos.offset(0, 0, -1), 300i32 + extra, age)
+    s6_fire_check_burn_out(mut srv, pos, pos.offset(0, 0, 1), 300i32 + extra, age)
+
+    let difficulty = srv.stage8.difficulty.to_i32()
+    for ix in 0..3u64 {
+        let dx = ix.to_i32() - 1i32
+        for iz in 0..3u64 {
+            let dz = iz.to_i32() - 1i32
+            for iy in 0..6u64 {
+                let dy = iy.to_i32() - 1i32
+                if dx == 0i32 && dy == 0i32 && dz == 0i32 {
+                    continue
+                }
+                let rate = 100i32
+                if dy > 1i32 {
+                    rate = rate + (dy - 1i32) * 100i32
+                }
+                let tp = pos.offset(dx, dy, dz)
+                let odds_here = s6_fire_ignite_odds_at(srv, tp)
+                if odds_here <= 0i32 {
+                    continue
+                }
+                let odds = (odds_here + 40i32 + difficulty * 7i32) / (age + 30i32)
+                if increased {
+                    odds = odds / 2i32
+                }
+                if odds <= 0i32 {
+                    continue
+                }
+                let rng = srv.stage6.random_tick_rng
+                let roll = rng.next_int_bounded(rate)
+                srv.stage6.random_tick_rng = rng
+                if roll <= odds && (!raining_now || !s6_fire_near_rain(srv, tp)) {
+                    let rngb = srv.stage6.random_tick_rng
+                    let sbump = rngb.next_int_bounded(5i32) / 4i32
+                    srv.stage6.random_tick_rng = rngb
+                    let spread_age = if age + sbump > 15i32 { 15i32 } else { age + sbump }
+                    if s6_fire_spread_around(srv, pos) {
+                        let nst = s6_fire_state_with_age(srv, tp, spread_age)
+                        if nst != 0u32 {
+                            s6_fire_set(mut srv, tp, nst)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn s6_tick_fire_due(mut srv: ServerState, cur_tick: u64) needs { xb_net.NetTransport } {
+    if srv.stage6.fire_tick_due.is_empty() {
+        return
+    }
+    let due: Vec<i64> = Vec.new()
+    {
+        let kv = srv.stage6.fire_tick_due.keys_view()
+        for i in 0..kv.len() {
+            let pk = kv[i]
+            if (srv.stage6.fire_tick_due.lookup(pk) ?? u64.MAX) <= cur_tick {
+                due.push(pk)
+            }
+        }
+    }
+    for i in 0..due.len() {
+        let pk = due[i]
+        let _ = srv.stage6.fire_tick_due.remove(pk)
+        let pos = xb_math.BlockPos.unpack_long(pk)
+        let st = srv.world.get_block(pos)
+        if s6_block_name_for_state(srv, st) == "minecraft:fire" {
+            s6_fire_tick(mut srv, pos, st, cur_tick)
+        }
+    }
+}
+
+/// Steps falling blocks, fluids, redstone, and block entities for the current `srv.tick`.
+/// Strictly zero heap allocations when no Stage 6 mechanics are active.
+pub fn step_stage6_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+    // `server.blood` advances `srv.tick` before this phase (`ServerLevel.tickTime`),
+    // so `cur_tick` is this tick's game time for scheduling and draining alike.
+    let cur_tick = srv.tick
+    let live_on = s6_live_ensure(mut srv)
+
+    // Container openers recount every 5 ticks while a chest/ender chest is
+    // open; vanilla broadcasts the current count even when unchanged.
+    if !srv.stage6.lid_recheck.is_empty() {
+        let rkeys: Vec<i64> = Vec.with_capacity(srv.stage6.lid_recheck.len())
+        let rk = srv.stage6.lid_recheck.keys_view()
+        for i in 0..rk.len() {
+            rkeys.push(rk[i])
+        }
+        for i in 0..rkeys.len() {
+            let due = srv.stage6.lid_recheck.lookup(rkeys[i]) ?? 0u64
+            if cur_tick < due {
+                continue
+            }
+            let count = srv.stage6.lid_counts.lookup(rkeys[i]) ?? 0u32
+            if count == 0u32 {
+                let _ = srv.stage6.lid_recheck.remove(rkeys[i])
+                continue
+            }
+            let lpos = xb_math.BlockPos.unpack_long(rkeys[i])
+            let state = srv.world.get_block(lpos)
+            let lname = s6_block_name_for_state(srv, state)
+            if lname == "minecraft:chest" || lname == "minecraft:trapped_chest" || lname == "minecraft:ender_chest" {
+                let bid = srv.stage6.blocks.block_id_of_state(state)
+                let ev = xb_redstone.BlockEvent {
+                    pos: lpos,
+                    block_id: bid,
+                    b0: 1u8,
+                    b1: (count & 0xFFu32).to_u8(),
+                }
+                s6_broadcast_block_event(mut srv, ev)
+                srv.stage6.lid_recheck.insert(rkeys[i], cur_tick + 5u64)
+            } else {
+                let _ = srv.stage6.lid_recheck.remove(rkeys[i])
+            }
+        }
+    }
+
+    // 1. Falling blocks
+    if !srv.stage6.falling_blocks.is_empty() {
+        let write_idx: u64 = 0u64
+        let n = srv.stage6.falling_blocks.len()
+        for i in 0..n {
+            let fb = srv.stage6.falling_blocks[i]
+            let (res, old_state) = xb_blocks.step_falling_block_with_old(mut fb, mut srv.world, srv.stage6.blocks)
+            match res {
+                .Airborne => {
+                    srv.stage6.falling_blocks[write_idx] = fb
+                    write_idx += 1u64
+                },
+                .Landed { pos, state_id, anvil_damage } => {
+                    stage6_update_light_for_change(mut srv, pos, old_state, state_id)
+                    if live_on {
+                        s6_live_on_block_mutated(mut srv, pos, old_state, state_id)
+                    } else {
+                        if srv.stage6.use_real_registry_ids {
+                            srv.stage6.fluids.notify_neighbors(srv.world, pos, cur_tick)
+                        }
+                        srv.stage6.redstone.notify_block_changed(mut srv.world, pos, cur_tick)
+                    }
+                    if anvil_damage > 0u32
+                        && xb_blocks.falling_block_hurts_entities(srv.stage6.blocks.meta(state_id).kind)
+                    {
+                        stage6_anvil_crush_damage(mut srv, pos, anvil_damage)
+                    }
+                },
+                .BrokenToDrop { pos, state_id } => {
+                    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                    stage6_spawn_falling_drop(mut srv, pos, state_id)
+                },
+            }
+        }
+        while srv.stage6.falling_blocks.len() > write_idx {
+            let _ = srv.stage6.falling_blocks.pop() catch { NotFound { .. } => break }
+        }
+        stage6_emit_dirty_batches_as_block_updates(mut srv)
+    }
+
+    // 2. Fluid engine (suppressed when verified `ObuLevel` core is active)
+    if !live_on && srv.stage6.fluids.pending_ticks() > 0u64 {
+        let changes = std.mem.replace(mut srv.stage6.fluid_changes_buf, [])
+        changes.clear()
+        let _ = srv.stage6.fluids.step_tick(mut srv.world, cur_tick, mut changes)
+        for i in 0..changes.len() {
+            let ch = changes[i]
+            stage6_update_light_for_change(mut srv, ch.pos, ch.old_state, ch.new_state)
+            if srv.stage6.use_real_registry_ids {
+                srv.stage6.redstone.notify_block_changed(mut srv.world, ch.pos, cur_tick)
+            }
+        }
+        changes.clear()
+        srv.stage6.fluid_changes_buf = move changes
+        stage6_emit_dirty_batches_as_block_updates(mut srv)
+    }
+
+    // 3. Verified block-update core ticks (or fallback symbolic redstone engine)
+    if live_on {
+        s6_live_step_tick(mut srv, cur_tick)
+    } else {
+        srv.stage6.redstone.handling_tick = true
+        if srv.stage6.redstone.scheduler.has_due_at(cur_tick) {
+            let rs_events = std.mem.replace(mut srv.stage6.redstone_events_buf, [])
+            rs_events.clear()
+            let _ = xb_redstone.step_redstone_tick(mut srv.stage6.redstone, mut srv.world, cur_tick, mut rs_events)
+            s6_handle_redstone_events(mut srv, rs_events.view_of())
+            rs_events.clear()
+            srv.stage6.redstone_events_buf = move rs_events
+            stage6_emit_dirty_batches_as_block_updates(mut srv)
+        }
+    }
+
+    // `DetectorRailBlock.tick`: a powered detector re-checks its minecart on its
+    // scheduled tick (20 ticks after it was pressed).
+    if !srv.stage6.detector_tick_due.is_empty() {
+        let due_keys: Vec<i64> = []
+        {
+            let dv = srv.stage6.detector_tick_due.keys_view()
+            for i in 0..dv.len() {
+                if (srv.stage6.detector_tick_due.lookup(dv[i]) ?? u64.MAX) <= cur_tick {
+                    due_keys.push(dv[i])
+                }
+            }
+        }
+        for i in 0..due_keys.len() {
+            let pkey = due_keys[i]
+            let _ = srv.stage6.detector_tick_due.remove(pkey)
+            let pos = xb_math.BlockPos.unpack_long(pkey)
+            let st = srv.world.get_block(pos)
+            if s6_rail_kind(srv, st) == 3u8 && s6_prop_bool(srv, st, "powered") {
+                s6_detector_check_pressed(mut srv, pos, st)
+            }
+        }
+    }
+
+    // 3a. Bell rings and the 45-tick resonation timeline.
+    {
+        let rings = std.mem.replace(mut srv.stage6.bell_ring_buf, [])
+        let ring_ticks = std.mem.replace(mut srv.stage6.bell_ring_tick_buf, [])
+        rings.clear()
+        ring_ticks.clear()
+        srv.stage6.redstone.take_bell_rings_with_ticks(mut rings, mut ring_ticks)
+        for i in 0..rings.len() {
+            let rt = if i < ring_ticks.len() { ring_ticks[i] } else { cur_tick }
+            s6_bell_ring(mut srv, xb_math.BlockPos.unpack_long(rings[i]), rt)
+        }
+        rings.clear()
+        ring_ticks.clear()
+        srv.stage6.bell_ring_buf = move rings
+        srv.stage6.bell_ring_tick_buf = move ring_ticks
+        if !srv.stage6.bell_resonations.is_empty() {
+            s6_bell_tick(mut srv, cur_tick)
+        }
+    }
+
+    s6_rt_ensure_tags(mut srv)
+    // 3a-dried. Dried ghast scheduled hydration ticks.
+    if !srv.stage6.dried_ghast_due.is_empty() {
+        s6_rt_tick_dried_ghast(mut srv, cur_tick)
+    }
+    if !srv.stage6.cauldron_drip_due.is_empty() {
+        s6_rt_tick_cauldron_drip(mut srv, cur_tick)
+    }
+    if !srv.stage6.rod_power_due.is_empty() {
+        s6_rt_tick_rod_power(mut srv, cur_tick)
+    }
+    if !srv.stage6.frosted_ice_due.is_empty() {
+        s6_rt_tick_frosted_ice(mut srv, cur_tick)
+    }
+    if !srv.stage6.coral_due.is_empty() {
+        s6_tick_corals(mut srv, cur_tick)
+    }
+
+    // 3b. Chunk tracking scan, random ticks, detector rails, and rail propagation
+    if !srv.world.chunks.is_empty() {
+        // O(1) fast path when every loaded chunk is already scanned.
+        let n_chunks = srv.world.chunks.len()
+        if srv.stage6.scanned_chunks.len() != n_chunks {
+            let unscanned = std.mem.replace(mut srv.stage6.be_keys_buf, [])
+            unscanned.clear()
+            {
+                let wkeys = srv.world.chunks.keys_view()
+                for i in 0..n_chunks {
+                    let key = wkeys[i]
+                    if !srv.stage6.scanned_chunks.contains(key) {
+                        unscanned.push(key)
+                    }
+                }
+            }
+            for i in 0..unscanned.len() {
+                s6_scan_chunk_tracking(mut srv, xb_math.ChunkPos.unpack_long(unscanned[i]))
+            }
+            unscanned.clear()
+            srv.stage6.be_keys_buf = move unscanned
+        }
+
+        let raw_speed = srv.stage7.gamerules.random_tick_speed
+        let speed: u32 = if raw_speed <= 0 { 0u32 } else { raw_speed.to_u32() }
+        if speed > 0u32 && (!srv.play_conns.is_empty() || !srv.stage7.forced_chunks.is_empty()) {
+            let players = std.mem.replace(mut srv.stage6.random_tick_players_buf, [])
+            players.clear()
+            {
+                let ids = srv.play_conns.items_view()
+                for i in 0..ids.len() {
+                    if srv.sessions.get_view(ids[i]) is .Some(s) {
+                        if player_in_active_dim(srv, ids[i]) {
+                            players.push((floor_to_i32(s.x) >> 4, floor_to_i32(s.z) >> 4))
+                        }
+                    }
+                }
+            }
+            if !players.is_empty() || !srv.stage7.forced_chunks.is_empty() {
+                let vd = srv.config.clamped_view_distance().to_i32()
+                let sim_d: i32 = match srv.config.simulation_distance {
+                    .Some(sd) => {
+                        let c = if sd < MIN_VIEW_DISTANCE {
+                            MIN_VIEW_DISTANCE
+                        } else if sd > 32u8 {
+                            32u8
+                        } else {
+                            sd
+                        }
+                        c.to_i32()
+                    },
+                    .None => vd,
+                }
+                let dim_code = cb_dim_code(dim_of_code(srv.active_dim))
+                let forced_len: u64 = if srv.stage7.forced_chunks.is_empty() {
+                    0u64
+                } else {
+                    match srv.stage7.forced_chunks.get_view(dim_code) {
+                        .Some(fset) => fset.len(),
+                        .None => 0u64,
+                    }
+                }
+                let players_same = players.len() == srv.stage6.last_rt_players.len()
+                if players_same {
+                    for pi in 0..players.len() {
+                        let a = players[pi]
+                        let b = srv.stage6.last_rt_players[pi]
+                        if a.0 != b.0 || a.1 != b.1 {
+                            players_same = false
+                            break
+                        }
+                    }
+                }
+                let cache_ok = !srv.stage6.rt_cache_dirty
+                    && srv.stage6.last_rt_dim == srv.active_dim
+                    && srv.stage6.last_rt_sim_d == sim_d
+                    && srv.stage6.last_rt_world_chunks_len == n_chunks
+                    && srv.stage6.last_rt_forced_len == forced_len
+                    && srv.stage6.last_rt_live_on == live_on
+                    && players_same
+                if !cache_ok {
+                    let rt_chunks = std.mem.replace(mut srv.stage6.rt_chunks_buf, [])
+                    rt_chunks.clear()
+                    let visited = std.mem.replace(mut srv.stage6.rt_visited_chunks_buf, Set.new())
+                    visited.clear()
+                    let side = (sim_d * 2 + 1).to_u64()
+                    let grid_cost = players.len() * side * side
+                    if !players.is_empty() && grid_cost <= n_chunks * 4u64 {
+                        for pi in 0..players.len() {
+                            let pc = players[pi]
+                            for dz in (-sim_d)..=sim_d {
+                                for dx in (-sim_d)..=sim_d {
+                                    let ckey = xb_math.ChunkPos.new(pc.0 + dx, pc.1 + dz).pack_long()
+                                    if visited.contains(ckey) || !srv.world.chunks.contains(ckey) {
+                                        continue
+                                    }
+                                    let _ = visited.insert(ckey)
+                                    rt_chunks.push(ckey)
+                                }
+                            }
+                        }
+                        if forced_len > 0u64 {
+                            if srv.stage7.forced_chunks.get_view(dim_code) is .Some(fset) {
+                                let fv = fset.items_view()
+                                for fi in 0..fv.len() {
+                                    let ckey = fv[fi]
+                                    if !visited.contains(ckey) && srv.world.chunks.contains(ckey) {
+                                        let _ = visited.insert(ckey)
+                                        rt_chunks.push(ckey)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let dim_val = dim_of_code(srv.active_dim)
+                        let wkeys = srv.world.chunks.keys_view()
+                        for ci in 0..n_chunks {
+                            let ckey = wkeys[ci]
+                            let cpos = xb_math.ChunkPos.unpack_long(ckey)
+                            let near = for pi in 0..players.len() {
+                                let pc = players[pi]
+                                let dx = if cpos.x >= pc.0 { cpos.x - pc.0 } else { pc.0 - cpos.x }
+                                let dz = if cpos.z >= pc.1 { cpos.z - pc.1 } else { pc.1 - cpos.z }
+                                if dx <= sim_d && dz <= sim_d {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if near || cmd_is_chunk_forced(srv, dim_val, cpos) {
+                                rt_chunks.push(ckey)
+                            }
+                        }
+                    }
+                    visited.clear()
+                    srv.stage6.rt_visited_chunks_buf = move visited
+                    s6_rt_cache_reset(mut srv.stage6, rt_chunks.len())
+                    for ri in 0..rt_chunks.len() {
+                        let ckey = rt_chunks[ri]
+                        let cpos = xb_math.ChunkPos.unpack_long(ckey)
+                        let mask: u64 = if live_on {
+                            match srv.stage6.rt_live_masks.lookup(ckey) {
+                                .Some(m) => m,
+                                .None => {
+                                    let m = s6_compute_rt_live_mask(srv, cpos)
+                                    srv.stage6.rt_live_masks.insert(ckey, m)
+                                    m
+                                },
+                            }
+                        } else {
+                            srv.stage6.rt_section_masks.lookup(ckey) ?? 0u64
+                        }
+                        let cold: bool = if srv.active_dim != 0u8 {
+                            false
+                        } else {
+                            match srv.stage6.rt_cold_chunks.lookup(ckey) {
+                                .Some(c) => c,
+                                .None => {
+                                    let c = s6_chunk_can_freeze(mut srv, cpos)
+                                    srv.stage6.rt_cold_chunks.insert(ckey, c)
+                                    c
+                                },
+                            }
+                        }
+                        s6_rt_cache_push(mut srv.stage6, ckey, cpos.x, cpos.z, mask, cold)
+                    }
+                    rt_chunks.clear()
+                    srv.stage6.rt_chunks_buf = move rt_chunks
+                    srv.stage6.last_rt_players.clear()
+                    for pi in 0..players.len() {
+                        srv.stage6.last_rt_players.push(players[pi])
+                    }
+                    srv.stage6.last_rt_dim = srv.active_dim
+                    srv.stage6.last_rt_sim_d = sim_d
+                    srv.stage6.last_rt_world_chunks_len = n_chunks
+                    srv.stage6.last_rt_forced_len = forced_len
+                    srv.stage6.last_rt_live_on = live_on
+                    srv.stage6.rt_cache_dirty = false
+                }
+                let edits = std.mem.replace(mut srv.stage6.random_tick_edits_buf, [])
+                edits.clear()
+                let effects = std.mem.replace(mut srv.stage6.rt_effects_buf, [])
+                effects.clear()
+                let rt_work = std.mem.replace(mut srv.stage6.rt_work_buf, [])
+                rt_work.clear()
+                let ctx = s6_rt_context(srv)
+                let rt_ids = srv.stage6.rt_ids
+                let rng = srv.stage6.random_tick_rng
+                let is_raining = srv.active_dim == 0u8 && srv.stage7.weather.raining
+                let is_thundering = is_raining && srv.stage7.weather.thundering
+                let rt_n = s6_rt_cache_len(srv.stage6)
+                for ri in 0..rt_n {
+                    let (rcx, rcz, mask, cold) = s6_rt_cache_get(srv.stage6, ri)
+                    let cpos = xb_math.ChunkPos.new(rcx, rcz)
+                    if is_raining || cold {
+                        srv.stage6.random_tick_rng = rng
+                        for _ in 0..speed {
+                            if rng.next_int_bounded(48) == 0 {
+                                let px = (cpos.x << 4) + rng.next_int_bounded(16)
+                                let pz = (cpos.z << 4) + rng.next_int_bounded(16)
+                                let _py = rng.next_int_bounded(16)
+                                srv.stage6.random_tick_rng = rng
+                                s6_tick_precipitation(mut srv, px, pz, mut rng)
+                                rng = srv.stage6.random_tick_rng
+                            }
+                        }
+                        if is_thundering {
+                            srv.stage6.random_tick_rng = rng
+                            s6_tick_thunder(mut srv, cpos, mut rng)
+                        }
+                    } else {
+                        for _ in 0..speed {
+                            if rng.next_int_bounded(48) == 0 {
+                                let _px = rng.next_int_bounded(16)
+                                let _pz = rng.next_int_bounded(16)
+                                let _py = rng.next_int_bounded(16)
+                            }
+                        }
+                    }
+                    if live_on {
+                        if mask != 0u64 {
+                            rt_work.push((cpos, mask))
+                        }
+                        continue
+                    }
+                    if mask == 0u64 {
+                        continue
+                    }
+                    let light_view: Option<view xb_world_core.ChunkLightData> = srv.light.get_chunk_light(cpos)
+                    let rem = mask
+                    while rem != 0u64 {
+                        let lsb = rem & ((rem ^ std.u64.MAX) + 1u64)
+                        let si = 63u64 - std.u64.leading_zeros(lsb)
+                        rem = rem & (rem - 1u64)
+                        xb_blocks.run_section_random_ticks_ctx(
+                            mut srv.world,
+                            srv.stage6.blocks,
+                            srv.tree_features,
+                            rt_ids,
+                            cpos,
+                            si,
+                            speed,
+                            light_view,
+                            mut rng,
+                            ctx,
+                            mut edits,
+                            mut effects,
+                        )
+                    }
+                }
+                srv.stage6.random_tick_rng = rng
+                if live_on {
+                    if !rt_work.is_empty() {
+                        s6_live_run_random_ticks(mut srv, rt_work.view_of(), speed)
+                    }
+                } else {
+                    for i in 0..edits.len() {
+                        let ev = edits[i]
+                        stage6_update_light_for_change(mut srv, ev.pos, ev.old_state, ev.new_state)
+                        stage6_mark_chunk_dirty(mut srv, ev.pos.chunk_pos())
+                        srv.stage6.block_updates_pending = true
+                        stage6_on_block_mutated(mut srv, ev.pos, ev.old_state, ev.new_state)
+                    }
+                    if !edits.is_empty() {
+                        stage6_emit_dirty_batches_as_block_updates(mut srv)
+                    }
+                }
+                rt_work.clear()
+                srv.stage6.rt_work_buf = move rt_work
+                edits.clear()
+                srv.stage6.random_tick_edits_buf = move edits
+                s6_rt_drain_effects(mut srv, move effects)
+            }
+            players.clear()
+            srv.stage6.random_tick_players_buf = move players
+        }
+    }
+
+    if !srv.stage6.detector_rails.is_empty() {
+        let rails: Vec<i64> = []
+        {
+            let rv = srv.stage6.detector_rails.keys_view()
+            for i in 0..rv.len() {
+                rails.push(rv[i])
+            }
+        }
+        for i in 0..rails.len() {
+            let pkey = rails[i]
+            let pos = xb_math.BlockPos.unpack_long(pkey)
+            let st = srv.world.get_block(pos)
+            if s6_rail_kind(srv, st) == 3u8 {
+                if !s6_prop_bool(srv, st, "powered") {
+                    s6_detector_check_pressed(mut srv, pos, st)
+                }
+            } else {
+                let _ = srv.stage6.detector_rails.remove(pkey)
+            }
+        }
+    }
+    if !live_on {
+        s6_process_rail_queue(mut srv)
+    }
+
+    // Composter READY hop: level 7 -> 8 twenty ticks after the last layer.
+    if !srv.stage6.composter_ready.is_empty() {
+        let ckeys: Vec<i64> = []
+        {
+            let cv = srv.stage6.composter_ready.keys_view()
+            for i in 0..cv.len() {
+                ckeys.push(cv[i])
+            }
+        }
+        let done: Vec<i64> = []
+        for i in 0..ckeys.len() {
+            let pk = ckeys[i]
+            if (srv.stage6.composter_ready.lookup(pk) ?? u64.MAX) <= cur_tick {
+                done.push(pk)
+            }
+        }
+        for i in 0..done.len() {
+            let pk = done[i]
+            let _ = srv.stage6.composter_ready.remove(pk)
+            let pos = xb_math.BlockPos.unpack_long(pk)
+            let st = srv.world.get_block(pos)
+            if s6_block_name_for_state(srv, st) == "minecraft:composter" && s6_prop_i32(srv, st, "level") == 7 {
+                if s6_state_with_prop(srv, st, "level", "8") is .Some(nst) {
+                    if set_block_and_propagate(mut srv, pos, nst) {
+                        stage6_on_block_mutated(mut srv, pos, st, nst)
+                    }
+                    broadcast_sound(mut srv, "minecraft:block.composter.ready", xb_proto.SOUND_SRC_BLOCKS, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, 1.0f32, 1.0f32, .None)
+                }
+            }
+        }
+    }
+
+    // TargetBlock.tick: the hit's scheduled tick clears `power` back to 0.
+    if !srv.stage6.target_reset.is_empty() {
+        let tkeys: Vec<i64> = []
+        {
+            let tv = srv.stage6.target_reset.keys_view()
+            for i in 0..tv.len() {
+                tkeys.push(tv[i])
+            }
+        }
+        for i in 0..tkeys.len() {
+            let pk = tkeys[i]
+            if (srv.stage6.target_reset.lookup(pk) ?? u64.MAX) <= cur_tick {
+                let _ = srv.stage6.target_reset.remove(pk)
+                let pos = xb_math.BlockPos.unpack_long(pk)
+                let st = srv.world.get_block(pos)
+                if s6_block_name_for_state(srv, st) == "minecraft:target" && s6_prop_i32(srv, st, "power") != 0 {
+                    if s6_state_with_prop(srv, st, "power", "0") is .Some(nst) {
+                        if set_block_and_propagate(mut srv, pos, nst) {
+                            stage6_on_block_mutated(mut srv, pos, st, nst)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ButtonBlock.tick: a wooden button held by an arrow stays pressed while
+    // the arrow overlaps it and releases on its scheduled tick once it leaves.
+    if !srv.stage6.arrow_buttons.is_empty() {
+        let bkeys: Vec<i64> = []
+        {
+            let bv = srv.stage6.arrow_buttons.keys_view()
+            for i in 0..bv.len() {
+                bkeys.push(bv[i])
+            }
+        }
+        for i in 0..bkeys.len() {
+            let pk = bkeys[i]
+            let pos = xb_math.BlockPos.unpack_long(pk)
+            let st = srv.world.get_block(pos)
+            let name = s6_block_name_for_state(srv, st)
+            if !name.ends_with("_button") {
+                let _ = srv.stage6.arrow_buttons.remove(pk)
+                continue
+            }
+            let due = srv.stage6.arrow_buttons.lookup(pk) ?? 0u64
+            if s6_arrow_overlaps_button(srv, pos) {
+                if cur_tick >= due {
+                    srv.stage6.arrow_buttons.insert(pk, cur_tick + 30u64)
+                }
+            } else if cur_tick >= due {
+                let _ = srv.stage6.arrow_buttons.remove(pk)
+                if s6_prop_bool(srv, st, "powered") {
+                    if s6_state_with_prop(srv, st, "powered", "false") is .Some(nst) {
+                        if set_block_and_propagate(mut srv, pos, nst) {
+                            stage6_on_block_mutated(mut srv, pos, st, nst)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Scheduled fire ticks (suppressed when verified `ObuLevel` core is active).
+    if !live_on {
+        s6_tick_fire_due(mut srv, cur_tick)
+    }
+
+    // Entity sensors: scheduled rechecks (plates, tripwire, dripleaf, sculk
+    // sensors, frogspawn) and standing player contact.
+    es_tick(mut srv, cur_tick)
+
+    // 3c. Block events & 4a. Moving pistons (suppressed when verified `ObuLevel` core is active).
+    if !live_on {
+        if !srv.stage6.redstone.block_events.is_empty() {
+            let handled = std.mem.replace(mut srv.stage6.block_event_buf, [])
+            handled.clear()
+            let rs_events = std.mem.replace(mut srv.stage6.redstone_events_buf, [])
+            rs_events.clear()
+            xb_redstone.run_block_events(
+                mut srv.stage6.redstone,
+                mut srv.world,
+                cur_tick,
+                mut rs_events,
+                mut handled,
+            )
+            s6_handle_redstone_events(mut srv, rs_events.view_of())
+            for i in 0..handled.len() {
+                s6_broadcast_block_event(mut srv, handled[i])
+            }
+            rs_events.clear()
+            srv.stage6.redstone_events_buf = move rs_events
+            handled.clear()
+            srv.stage6.block_event_buf = move handled
+            stage6_emit_dirty_batches_as_block_updates(mut srv)
+        }
+        srv.stage6.redstone.handling_tick = false
+
+        // 4a. Moving pistons (BLOCK_ENTITIES phase, before hopper/furnace ticks)
+        if !srv.stage6.redstone.moving_pistons.is_empty() {
+            let positions = std.mem.replace(mut srv.stage6.moving_pos_buf, [])
+            positions.clear()
+            {
+                let pv = srv.stage6.redstone.moving_pistons
+                for i in 0..pv.len() {
+                    positions.push(pv[i].pos)
+                }
+            }
+            for i in 0..positions.len() {
+                let rs_events = std.mem.replace(mut srv.stage6.redstone_events_buf, [])
+                rs_events.clear()
+                let push_opt = xb_redstone.tick_moving_piston(
+                    mut srv.stage6.redstone,
+                    mut srv.world,
+                    positions[i],
+                    cur_tick,
+                    mut rs_events,
+                )
+                s6_handle_redstone_events(mut srv, rs_events.view_of())
+                rs_events.clear()
+                srv.stage6.redstone_events_buf = move rs_events
+                if push_opt is .Some(push) {
+                    stage6_mark_chunk_dirty(mut srv, positions[i].chunk_pos())
+                    s6_push_moving_piston_entities(mut srv, push)
+                }
+            }
+            positions.clear()
+            srv.stage6.moving_pos_buf = move positions
+            stage6_emit_dirty_batches_as_block_updates(mut srv)
+        }
+    }
+
+    // 4. Block entities (hoppers with redstone lock, furnaces, beacons, jukeboxes)
+    if !srv.stage6.block_entities.is_empty() {
+        if !srv.stage6.bucket_ids_synced {
+            srv.stage6.bucket_ids_synced = true
+            if srv.item_registry is .Some(ireg) {
+                srv.stage6.block_entities.lava_bucket_id = ireg.id_by_name("minecraft:lava_bucket") ?? 0u32
+                srv.stage6.block_entities.empty_bucket_id = ireg.id_by_name("minecraft:bucket") ?? 0u32
+                srv.stage6.block_entities.blaze_powder_id = ireg.id_by_name("minecraft:blaze_powder") ?? xb_menu.FALLBACK_BLAZE_POWDER
+                srv.stage6.block_entities.glass_bottle_id = ireg.id_by_name("minecraft:glass_bottle") ?? xb_menu.FALLBACK_GLASS_BOTTLE
+            }
+        }
+        // Sync hopper redstone lock state only when it actually changes.
+        let keys = std.mem.replace(mut srv.stage6.be_keys_buf, [])
+        keys.clear()
+        let kv = srv.stage6.block_entities.entries.keys_view()
+        for i in 0..kv.len() {
+            keys.push(kv[i])
+        }
+        let has_hopper = false
+        for i in 0..keys.len() {
+            if srv.stage6.block_entities.entries.get_view(keys[i]) is .Some(.Hopper(_)) {
+                has_hopper = true
+                break
+            }
+        }
+        let hopper_locked_map: Map<i64, bool> = Map.new()
+        if live_on && has_hopper {
+            let hopper_keys: Vec<i64> = []
+            for i in 0..keys.len() {
+                let pkey = keys[i]
+                if srv.stage6.block_entities.entries.get_view(pkey) is .Some(.Hopper(_)) {
+                    hopper_keys.push(pkey)
+                }
+            }
+            if !hopper_keys.is_empty() {
+                s6_live_eval_hopper_locks(mut srv, hopper_keys.view_of(), cur_tick, mut hopper_locked_map)
+            }
+        }
+        if has_hopper {
+        for i in 0..keys.len() {
+            let pkey = keys[i]
+            let toggle_to: Option<bool> = match srv.stage6.block_entities.entries.get_view(pkey) {
+                .Some(.Hopper(h)) => {
+                    let locked = if live_on {
+                        hopper_locked_map.lookup(pkey) ?? h.redstone_locked
+                    } else {
+                        let pos = xb_math.BlockPos.unpack_long(pkey)
+                        xb_redstone.has_neighbor_signal(srv.stage6.redstone, srv.world, pos)
+                    }
+                    if h.redstone_locked != locked { .Some(locked) } else { .None }
+                },
+                _ => .None,
+            }
+            if toggle_to is .Some(locked) {
+                if srv.stage6.block_entities.entries.remove(pkey) is .Some(removed) {
+                    match move removed {
+                        .Hopper(h) => {
+                            h.redstone_locked = locked
+                            srv.stage6.block_entities.entries.insert(pkey, xb_block_entities.BlockEntity.Hopper(move h))
+                        },
+                        other => {
+                            srv.stage6.block_entities.entries.insert(pkey, move other)
+                        },
+                    }
+                }
+                let pos = xb_math.BlockPos.unpack_long(pkey)
+                let cur_state = srv.world.get_block(pos)
+                let enabled_str = if locked { "false" } else { "true" }
+                if s6_state_with_prop(srv, cur_state, "enabled", enabled_str) is .Some(next_state) {
+                    s6_apply_block_state(mut srv, pos, next_state)
+                }
+            }
+        }
+        }
+
+        let be_events = std.mem.replace(mut srv.stage6.be_events_buf, [])
+        be_events.clear()
+        menu_beacon_pre_tick(mut srv, cur_tick)
+        srv.stage6.block_entities.tick_all(srv.world, srv.recipes, cur_tick, mut be_events)
+        // Monster spawners need player proximity and nearby matching counts.
+        {
+            let srng = srv.stage6.spawner_rng
+            for i in 0..keys.len() {
+                let pkey = keys[i]
+                let pos = xb_math.BlockPos.unpack_long(pkey)
+                let info: Option<(bool, u32)> = match srv.stage6.block_entities.entries.get_view(pkey) {
+                    .Some(.Spawner(sp)) => {
+                        if s6_spawner_has_nearby_player(srv, pos, sp.required_player_range.to_i32()) {
+                            let nearby: u32 = match xb_mobs.mob_kind_from_name(sp.entity_type) {
+                                .Some(kind) => s6_spawner_nearby_matching(srv, pos, sp.spawn_range.to_i32(), kind),
+                                .None => 0u32,
+                            }
+                            .Some((true, nearby))
+                        } else {
+                            .None
+                        }
+                    },
+                    _ => .None,
+                }
+                if info is .Some(info_pair) {
+                    let (has_player, nearby) = info_pair
+                    if has_player {
+                        let _ = srv.stage6.block_entities.tick_spawner_at(
+                            pos,
+                            true,
+                            nearby,
+                            mut srng,
+                            mut be_events,
+                        )
+                    }
+                }
+            }
+            srv.stage6.spawner_rng = srng
+        }
+        // Campfires: lit cooks, unlit cools; finished food drops at the block.
+        for i in 0..keys.len() {
+            let pkey = keys[i]
+            let is_campfire_be = match srv.stage6.block_entities.entries.get_view(pkey) {
+                .Some(.Campfire(_)) => true,
+                _ => false,
+            }
+            if !is_campfire_be {
+                continue
+            }
+            let pos = xb_math.BlockPos.unpack_long(pkey)
+            let state = srv.world.get_block(pos)
+            let bname = s6_block_name_for_state(srv, state)
+            if bname != "minecraft:campfire" && bname != "minecraft:soul_campfire" {
+                let _ = srv.stage6.block_entities.remove(pos)
+                continue
+            }
+            let lit = s6_prop_bool(srv, state, "lit")
+            let .Some(be) = srv.stage6.block_entities.remove(pos) else { continue }
+            match move be {
+                .Campfire(c) => {
+                    let drops = std.mem.replace(mut srv.stage6.campfire_drops_buf, [])
+                    drops.clear()
+                    let tag_opt: Option<xb_nbt.NbtCompound> = .None
+                    {
+                        let items_reg: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+                            .Some(reg) => .Some(reg),
+                            .None => .None,
+                        }
+                        let _ = xb_block_entities.tick_campfire_be(
+                            mut c,
+                            lit,
+                            srv.recipes,
+                            items_reg,
+                            mut drops,
+                        )
+                        if !drops.is_empty() {
+                            tag_opt = .Some(xb_block_entities.encode_campfire_update_tag(c, items_reg))
+                        }
+                    }
+                    srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Campfire(move c))
+                    let had_drops = !drops.is_empty()
+                    for elem in mut drops {
+                        let st = std.mem.replace(mut elem, xb_menu.ItemStack.empty())
+                        s6_drop_stack(mut srv, pos, move st)
+                    }
+                    drops.clear()
+                    srv.stage6.campfire_drops_buf = move drops
+                    if had_drops {
+                        if tag_opt is .Some(tag) {
+                            stage6_broadcast_block_entity_data(mut srv, pos, CAMPFIRE_BE_TYPE_ID, tag)
+                        }
+                    }
+                },
+                other => {
+                    srv.stage6.block_entities.insert(pos, move other)
+                },
+            }
+        }
+        for i in 0..be_events.len() {
+            match be_events[i] {
+                .HopperTransferred { pos, target_pos, pushed, pulled } => {
+                    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                    if pushed {
+                        stage6_mark_chunk_dirty(mut srv, target_pos.chunk_pos())
+                    }
+                    if pulled {
+                        stage6_mark_chunk_dirty(mut srv, pos.offset(0, 1, 0).chunk_pos())
+                    }
+                },
+                .FurnaceLitChanged { pos, lit } => {
+                    if lit {
+                        let pkey = pos.pack_long()
+                        let fix_ignition = match srv.stage6.block_entities.entries.get_view(pkey) {
+                            .Some(.Furnace(f)) => f.burn_time == f.burn_duration && f.cook_time == 1u32,
+                            _ => false,
+                        }
+                        if fix_ignition {
+                            if srv.stage6.block_entities.remove(pos) is .Some(be) {
+                                match move be {
+                                    .Furnace(f) => {
+                                        f.cook_time = 0u32
+                                        srv.stage6.block_entities.insert(pos, xb_block_entities.BlockEntity.Furnace(move f))
+                                    },
+                                    other => {
+                                        srv.stage6.block_entities.insert(pos, move other)
+                                    },
+                                }
+                            }
+                        }
+                    }
+                    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                    set_furnace_block_lit(mut srv, pos, lit)
+                },
+                .FurnaceSmelted { pos } => {
+                    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                },
+                .HopperPullGround { pos } => {
+                    s6_hopper_pull_ground(mut srv, pos)
+                },
+                .BrewingChanged { pos, brewed, drop } => {
+                    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                    if brewed {
+                        broadcast_level_event(mut srv, 1035, pos, 0, false, .None)
+                    }
+                    if !xb_menu.is_empty(drop) {
+                        s6_drop_stack(mut srv, pos, xb_menu.clone_stack(drop))
+                    }
+                },
+                .BeaconPulse(pulse) => {
+                    menu_beacon_pulse(mut srv, pulse)
+                },
+                .SpawnerSpawn(req) => {
+                    s6_spawn_from_spawner(
+                        mut srv,
+                        req.pos,
+                        req.entity_type,
+                        req.count.to_i32(),
+                        req.spawn_range.to_i32(),
+                        req.entity_nbt,
+                    )
+                },
+                _ => {},
+            }
+        }
+        be_events.clear()
+        srv.stage6.be_events_buf = move be_events
+        keys.clear()
+        srv.stage6.be_keys_buf = move keys
+    }
+
+    s6_sync_comparator_overrides(mut srv)
+    if srv.active_dim != 0u8 {
+        stage6_flush_block_updates(mut srv)
+    }
+}
+

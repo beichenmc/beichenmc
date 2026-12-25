@@ -1,0 +1,626 @@
+/// Server-side streaming replay recorder with chunked zlib flushing,
+/// rolling-window eviction, active roster tracking, and optional zero-alloc
+/// fixed-slot rings.
+namespace xb_replay
+
+pub struct ReplayRecorder {
+    pub config: ReplayConfig,
+    pub current_tick: u64,
+    pub base_tick: u64,
+    pub chunks: Vec<ReplayChunk>,
+    pub pending: Vec<ReplayRecord>,
+    pub pending_bytes: u64,
+    pub roster_tracked: Vec<TrackedRosterEntry>,
+    pub total_recorded: u64,
+    pub evicted_chunks: u64,
+    pub evicted_records: u64,
+    pub pose_ring: FixedPoseRing,
+    pub block_ring: FixedBlockRing,
+}
+
+priv fn normalize_config(config: ReplayConfig) -> ReplayConfig {
+    let codec = if config.codec == CODEC_RAW { CODEC_RAW } else { CODEC_ZLIB }
+    let flush_recs = if config.chunk_flush_records == 0 {
+        DEFAULT_CHUNK_FLUSH_RECORDS
+    } else {
+        config.chunk_flush_records
+    }
+    let flush_bytes = if config.chunk_flush_bytes == 0 {
+        DEFAULT_CHUNK_FLUSH_BYTES
+    } else {
+        config.chunk_flush_bytes
+    }
+    let max_inflate = if config.max_inflate_bytes == 0 {
+        DEFAULT_MAX_INFLATE_BYTES
+    } else {
+        config.max_inflate_bytes
+    }
+    ReplayConfig {
+        server_name: config.server_name.clone(),
+        protocol: config.protocol,
+        start_epoch_ms: config.start_epoch_ms,
+        codec,
+        chunk_flush_records: flush_recs,
+        chunk_flush_bytes: flush_bytes,
+        max_inflate_bytes: max_inflate,
+        window_ticks: config.window_ticks,
+    }
+}
+
+/// Creates a new streaming replay recorder (pure; zero effects).
+pub fn ReplayRecorder.new(config: ReplayConfig) -> ReplayRecorder {
+    let cfg = normalize_config(config)
+    ReplayRecorder {
+        config: cfg,
+        current_tick: 0,
+        base_tick: 0,
+        chunks: [],
+        pending: [],
+        pending_bytes: 0,
+        roster_tracked: [],
+        total_recorded: 0,
+        evicted_chunks: 0,
+        evicted_records: 0,
+        pose_ring: FixedPoseRing.new(0),
+        block_ring: FixedBlockRing.new(0),
+    }
+}
+
+/// Creates a rolling-window replay recorder that retains only the last
+/// `window_ticks` ticks while keeping the active player roster intact.
+pub fn ReplayRecorder.rolling(config: ReplayConfig, window_ticks: u64) -> ReplayRecorder {
+    let cfg = normalize_config(config)
+    let rolling_cfg = ReplayConfig {
+        server_name: cfg.server_name.clone(),
+        protocol: cfg.protocol,
+        start_epoch_ms: cfg.start_epoch_ms,
+        codec: cfg.codec,
+        chunk_flush_records: cfg.chunk_flush_records,
+        chunk_flush_bytes: cfg.chunk_flush_bytes,
+        max_inflate_bytes: cfg.max_inflate_bytes,
+        window_ticks,
+    }
+    ReplayRecorder.new(rolling_cfg)
+}
+
+/// Creates a replay recorder with preallocated zero-allocation pose and block
+/// ring buffers for tick-thread hot paths.
+pub fn ReplayRecorder.new_with_fixed_rings(
+    config: ReplayConfig,
+    pose_cap: u64,
+    block_cap: u64,
+) -> ReplayRecorder {
+    let cfg = normalize_config(config)
+    ReplayRecorder {
+        config: cfg,
+        current_tick: 0,
+        base_tick: 0,
+        chunks: [],
+        pending: [],
+        pending_bytes: 0,
+        roster_tracked: [],
+        total_recorded: 0,
+        evicted_chunks: 0,
+        evicted_records: 0,
+        pose_ring: FixedPoseRing.new(pose_cap),
+        block_ring: FixedBlockRing.new(block_cap),
+    }
+}
+
+/// Creates a replay recorder stamped with the current UTC epoch milliseconds
+/// from `std.sys.Clock`.
+pub fn ReplayRecorder.start_with_clock(config: ReplayConfig) -> ReplayRecorder needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    let ms: u64 = if ns <= 0 { 0 } else { (ns / 1_000_000).to_u64() }
+    let cfg = ReplayConfig {
+        server_name: config.server_name.clone(),
+        protocol: config.protocol,
+        start_epoch_ms: ms,
+        codec: config.codec,
+        chunk_flush_records: config.chunk_flush_records,
+        chunk_flush_bytes: config.chunk_flush_bytes,
+        max_inflate_bytes: config.max_inflate_bytes,
+        window_ticks: config.window_ticks,
+    }
+    ReplayRecorder.new(cfg)
+}
+
+pub fn ReplayRecorder.tick_timestamp_ms(r: ReplayRecorder, tick: u64) -> u32 {
+    let ms = tick.saturating_mul(MS_PER_TICK.to_u64())
+    if ms > std.u32.MAX.to_u64() { std.u32.MAX } else { ms.to_u32() }
+}
+
+pub fn ReplayRecorder.current_timestamp_ms(r: ReplayRecorder) -> u32 {
+    r.tick_timestamp_ms(r.current_tick)
+}
+
+pub fn ReplayRecorder.duration_ms(r: ReplayRecorder) -> u32 {
+    let span_ticks = r.current_tick.saturating_sub(r.base_tick)
+    let ms = span_ticks.saturating_mul(MS_PER_TICK.to_u64())
+    if ms > std.u32.MAX.to_u64() { std.u32.MAX } else { ms.to_u32() }
+}
+
+pub fn ReplayRecorder.chunk_count(r: ReplayRecorder) -> u64 {
+    r.chunks.len()
+}
+
+pub fn ReplayRecorder.pending_count(r: ReplayRecorder) -> u64 {
+    r.pending.len()
+}
+
+pub fn ReplayRecorder.retained_record_count(r: ReplayRecorder) -> u64 {
+    let total: u64 = r.pending.len()
+    let i: u64 = 0
+    while i < r.chunks.len() {
+        total += r.chunks[i].record_count.to_u64()
+        i += 1
+    }
+    total
+}
+
+pub fn ReplayRecorder.active_player_count(r: ReplayRecorder) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < r.roster_tracked.len() {
+        if r.roster_tracked[i].online {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+pub fn ReplayRecorder.roster(r: ReplayRecorder) -> Vec<RosterEntry> {
+    let out: Vec<RosterEntry> = Vec.with_capacity(r.roster_tracked.len())
+    let i: u64 = 0
+    while i < r.roster_tracked.len() {
+        out.push(r.roster_tracked[i].entry.clone_entry())
+        i += 1
+    }
+    out
+}
+
+priv fn uuid_eq(a: [u8; 16], b: [u8; 16]) -> bool {
+    let i: u64 = 0
+    while i < 16 {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn ReplayRecorder.mark_player_join(mut r: ReplayRecorder, entity_id: i32, uuid: [u8; 16], name: str, tick: u64) {
+    let i: u64 = 0
+    while i < r.roster_tracked.len() {
+        if uuid_eq(r.roster_tracked[i].entry.uuid, uuid) {
+            r.roster_tracked[i].entry.entity_id = entity_id
+            r.roster_tracked[i].entry.name = name.clone()
+            r.roster_tracked[i].online = true
+            r.roster_tracked[i].last_seen_tick = tick
+            return
+        }
+        i += 1
+    }
+    r.roster_tracked.push(TrackedRosterEntry {
+        entry: RosterEntry {
+            entity_id,
+            uuid,
+            name: name.clone(),
+        },
+        online: true,
+        last_seen_tick: tick,
+    })
+}
+
+priv fn ReplayRecorder.mark_player_quit(mut r: ReplayRecorder, entity_id: i32, uuid: [u8; 16], tick: u64) {
+    let i: u64 = 0
+    while i < r.roster_tracked.len() {
+        if uuid_eq(r.roster_tracked[i].entry.uuid, uuid) || r.roster_tracked[i].entry.entity_id == entity_id {
+            r.roster_tracked[i].online = false
+            r.roster_tracked[i].last_seen_tick = tick
+            return
+        }
+        i += 1
+    }
+}
+
+priv fn ReplayRecorder.touch_player_entity(mut r: ReplayRecorder, entity_id: i32, tick: u64) {
+    let i: u64 = 0
+    while i < r.roster_tracked.len() {
+        if r.roster_tracked[i].entry.entity_id == entity_id {
+            r.roster_tracked[i].last_seen_tick = tick
+            return
+        }
+        i += 1
+    }
+}
+
+/// Flushes buffered pending records into one compressed (or raw) `ReplayChunk`.
+pub fn ReplayRecorder.flush_chunk(mut r: ReplayRecorder) {
+    if r.pending.is_empty() {
+        return
+    }
+    let first_tick = r.pending[0].tick
+    let last_tick = first_tick
+    let raw = std.bytes.Bytes.with_capacity(r.pending_bytes)
+    let i: u64 = 0
+    while i < r.pending.len() {
+        let t = r.pending[i].tick
+        if t < first_tick {
+            first_tick = t
+        }
+        if t > last_tick {
+            last_tick = t
+        }
+        encode_record(r.pending[i], mut raw)
+        i += 1
+    }
+    let count = r.pending.len().to_u32()
+    let chunk = pack_chunk(first_tick, last_tick, count, raw.view_of(), r.config.codec)
+    r.chunks.push(move chunk)
+    r.pending.clear()
+    r.pending_bytes = 0
+    r.evict_expired()
+}
+
+/// Evicts chunks, pending records, and offline-stale roster entries older than
+/// `current_tick - window_ticks` when rolling-window mode is enabled.
+pub fn ReplayRecorder.evict_expired(mut r: ReplayRecorder) {
+    if r.config.window_ticks == 0 || r.current_tick <= r.config.window_ticks {
+        return
+    }
+    let cutoff = r.current_tick - r.config.window_ticks
+
+    // Evict expired compressed chunks
+    if !r.chunks.is_empty() && r.chunks[0].last_tick < cutoff {
+        let kept_chunks: Vec<ReplayChunk> = []
+        let old_chunks = std.mem.take(mut r.chunks)
+        let i: u64 = 0
+        while i < old_chunks.len() {
+            let c = old_chunks[i]
+            if c.last_tick < cutoff {
+                r.evicted_chunks += 1
+                r.evicted_records += c.record_count.to_u64()
+            } else {
+                kept_chunks.push(ReplayChunk {
+                    first_tick: c.first_tick,
+                    last_tick: c.last_tick,
+                    record_count: c.record_count,
+                    raw_len: c.raw_len,
+                    crc32: c.crc32,
+                    codec: c.codec,
+                    payload: clone_slice(c.payload.view_of()),
+                })
+            }
+            i += 1
+        }
+        r.chunks = move kept_chunks
+    }
+
+    // Evict expired pending records
+    if !r.pending.is_empty() && r.pending[0].tick < cutoff {
+        let kept_pending: Vec<ReplayRecord> = []
+        let old = std.mem.take(mut r.pending)
+        let new_bytes: u64 = 0
+        let i: u64 = 0
+        while i < old.len() {
+            if old[i].tick < cutoff {
+                r.evicted_records += 1
+            } else {
+                let sz = estimate_record_bytes(old[i])
+                new_bytes += sz
+                kept_pending.push(clone_record(old[i]))
+            }
+            i += 1
+        }
+        r.pending = move kept_pending
+        r.pending_bytes = new_bytes
+    }
+
+    // Recompute base_tick from earliest retained chunk or pending record
+    if !r.chunks.is_empty() {
+        r.base_tick = r.chunks[0].first_tick
+    } else if !r.pending.is_empty() {
+        r.base_tick = r.pending[0].tick
+    } else {
+        r.base_tick = cutoff
+    }
+
+    // Prune offline players last seen strictly before cutoff while keeping all active players
+    let kept_roster: Vec<TrackedRosterEntry> = []
+    let i: u64 = 0
+    while i < r.roster_tracked.len() {
+        let tr = r.roster_tracked[i]
+        if tr.online || tr.last_seen_tick >= cutoff {
+            kept_roster.push(TrackedRosterEntry {
+                entry: tr.entry.clone_entry(),
+                online: tr.online,
+                last_seen_tick: tr.last_seen_tick,
+            })
+        }
+        i += 1
+    }
+    r.roster_tracked = move kept_roster
+}
+
+priv fn estimate_record_bytes(rec: ReplayRecord) -> u64 {
+    let base: u64 = 13 // tick(8) + timestamp_ms(4) + tag(1)
+    match rec.event {
+        .Packet { dir: _, packet_id: _, payload } => base + 9 + payload.len(),
+        .PlayerJoin { entity_id: _, uuid: _, name, x: _, y: _, z: _, yaw: _, pitch: _ } => base + 56 + name.len(),
+        .PlayerQuit { entity_id: _, uuid: _, reason } => base + 24 + reason.len(),
+        .PlayerPose { entity_id: _, x: _, y: _, z: _, yaw: _, pitch: _, flags: _, health: _ } => base + 42,
+        .Combat { attacker_id: _, victim_id: _, damage: _, critical: _, new_health: _ } => base + 17,
+        .BlockChange { dim: _, x: _, y: _, z: _, old_state: _, new_state: _ } => base + 19,
+        .Marker { name, detail } => base + 8 + name.len() + detail.len(),
+    }
+}
+
+priv fn clone_event(ev: ReplayEvent) -> ReplayEvent {
+    match ev {
+        .Packet { dir, packet_id, payload } => {
+            .Packet { dir, packet_id, payload: clone_slice(payload.view_of()) }
+        }
+        .PlayerJoin { entity_id, uuid, name, x, y, z, yaw, pitch } => {
+            .PlayerJoin { entity_id, uuid, name: name.clone(), x, y, z, yaw, pitch }
+        }
+        .PlayerQuit { entity_id, uuid, reason } => {
+            .PlayerQuit { entity_id, uuid, reason: reason.clone() }
+        }
+        .PlayerPose { entity_id, x, y, z, yaw, pitch, flags, health } => {
+            .PlayerPose { entity_id, x, y, z, yaw, pitch, flags, health }
+        }
+        .Combat { attacker_id, victim_id, damage, critical, new_health } => {
+            .Combat { attacker_id, victim_id, damage, critical, new_health }
+        }
+        .BlockChange { dim, x, y, z, old_state, new_state } => {
+            .BlockChange { dim, x, y, z, old_state, new_state }
+        }
+        .Marker { name, detail } => {
+            .Marker { name: name.clone(), detail: detail.clone() }
+        }
+    }
+}
+
+priv fn clone_record(rec: ReplayRecord) -> ReplayRecord {
+    ReplayRecord {
+        tick: rec.tick,
+        timestamp_ms: rec.timestamp_ms,
+        event: clone_event(rec.event),
+    }
+}
+
+priv fn ReplayRecorder.push_record(mut r: ReplayRecorder, move ev: ReplayEvent) {
+    let rec = ReplayRecord {
+        tick: r.current_tick,
+        timestamp_ms: r.current_timestamp_ms(),
+        event: move ev,
+    }
+    r.push_full_record(move rec)
+}
+
+priv fn ReplayRecorder.push_full_record(mut r: ReplayRecorder, move rec: ReplayRecord) {
+    let est = estimate_record_bytes(rec)
+    r.pending_bytes += est
+    r.total_recorded += 1
+    r.pending.push(move rec)
+    if r.pending.len().to_u32() >= r.config.chunk_flush_records
+        || r.pending_bytes >= r.config.chunk_flush_bytes
+    {
+        r.flush_chunk()
+    }
+}
+
+// ---- Tick control ----
+
+/// Advances the recorder by one server tick (50 ms) and evicts expired rolling
+/// window data if configured.
+pub fn ReplayRecorder.advance_tick(mut r: ReplayRecorder) {
+    r.current_tick += 1
+    r.evict_expired()
+}
+
+/// Monotonically advances the recorder to `tick`.
+pub fn ReplayRecorder.advance_to_tick(mut r: ReplayRecorder, tick: u64) {
+    if tick > r.current_tick {
+        r.current_tick = tick
+        r.evict_expired()
+    }
+}
+
+// ---- 1-line xb_server integration hooks ----
+
+pub fn ReplayRecorder.record_s2c(mut r: ReplayRecorder, packet_id: i32, payload: [u8]) {
+    r.push_record(move ReplayEvent.Packet { dir: .S2C, packet_id, payload: clone_slice(payload) })
+}
+
+pub fn ReplayRecorder.record_c2s(mut r: ReplayRecorder, packet_id: i32, payload: [u8]) {
+    r.push_record(move ReplayEvent.Packet { dir: .C2S, packet_id, payload: clone_slice(payload) })
+}
+
+pub fn ReplayRecorder.record_player_join(
+    mut r: ReplayRecorder,
+    entity_id: i32,
+    uuid: [u8; 16],
+    name: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) {
+    let tick = r.current_tick
+    r.mark_player_join(entity_id, uuid, name, tick)
+    r.push_record(move ReplayEvent.PlayerJoin {
+        entity_id,
+        uuid,
+        name: name.clone(),
+        x,
+        y,
+        z,
+        yaw,
+        pitch,
+    })
+}
+
+pub fn ReplayRecorder.record_player_quit(
+    mut r: ReplayRecorder,
+    entity_id: i32,
+    uuid: [u8; 16],
+    reason: str,
+) {
+    let tick = r.current_tick
+    r.mark_player_quit(entity_id, uuid, tick)
+    r.push_record(move ReplayEvent.PlayerQuit {
+        entity_id,
+        uuid,
+        reason: reason.clone(),
+    })
+}
+
+pub fn ReplayRecorder.record_player_pose(
+    mut r: ReplayRecorder,
+    entity_id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    flags: u16,
+    health: f32,
+) {
+    let tick = r.current_tick
+    r.touch_player_entity(entity_id, tick)
+    r.push_record(move ReplayEvent.PlayerPose { entity_id, x, y, z, yaw, pitch, flags, health })
+}
+
+pub fn ReplayRecorder.record_combat(
+    mut r: ReplayRecorder,
+    attacker_id: i32,
+    victim_id: i32,
+    damage: f32,
+    critical: bool,
+    new_health: f32,
+) {
+    r.push_record(move ReplayEvent.Combat { attacker_id, victim_id, damage, critical, new_health })
+}
+
+pub fn ReplayRecorder.record_block_change(
+    mut r: ReplayRecorder,
+    dim: u8,
+    x: i32,
+    y: i16,
+    z: i32,
+    old_state: u32,
+    new_state: u32,
+) {
+    r.push_record(move ReplayEvent.BlockChange { dim, x, y, z, old_state, new_state })
+}
+
+pub fn ReplayRecorder.record_marker(mut r: ReplayRecorder, name: str, detail: str) {
+    r.push_record(move ReplayEvent.Marker { name: name.clone(), detail: detail.clone() })
+}
+
+// ---- Zero-alloc fixed-ring hot-path hooks ----
+
+/// Records one player pose into the preallocated fixed ring with zero heap
+/// allocations. Call `flush_fixed_rings` before exporting.
+pub fn ReplayRecorder.record_pose_fixed(
+    mut r: ReplayRecorder,
+    entity_id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    flags: u16,
+    health: f32,
+) {
+    let ts = r.current_timestamp_ms()
+    let tick = r.current_tick
+    r.pose_ring.record(FixedPoseSlot {
+        tick,
+        timestamp_ms: ts,
+        entity_id,
+        x,
+        y,
+        z,
+        yaw,
+        pitch,
+        flags,
+        health,
+    })
+}
+
+/// Records one block change into the preallocated fixed ring with zero heap
+/// allocations. Call `flush_fixed_rings` before exporting.
+pub fn ReplayRecorder.record_block_change_fixed(
+    mut r: ReplayRecorder,
+    dim: u8,
+    x: i32,
+    y: i16,
+    z: i32,
+    old_state: u32,
+    new_state: u32,
+) {
+    let ts = r.current_timestamp_ms()
+    let tick = r.current_tick
+    r.block_ring.record(FixedBlockSlot {
+        tick,
+        timestamp_ms: ts,
+        dim,
+        x,
+        y,
+        z,
+        old_state,
+        new_state,
+    })
+}
+
+/// Drains preallocated pose and block rings into the streaming record buffer.
+pub fn ReplayRecorder.flush_fixed_rings(mut r: ReplayRecorder) {
+    let i: u64 = 0
+    let pcount = r.pose_ring.len()
+    while i < pcount {
+        if r.pose_ring.get_ordered(i) is .Some(s) {
+            r.touch_player_entity(s.entity_id, s.tick)
+            r.push_full_record(move ReplayRecord {
+                tick: s.tick,
+                timestamp_ms: s.timestamp_ms,
+                event: .PlayerPose {
+                    entity_id: s.entity_id,
+                    x: s.x,
+                    y: s.y,
+                    z: s.z,
+                    yaw: s.yaw,
+                    pitch: s.pitch,
+                    flags: s.flags,
+                    health: s.health,
+                },
+            })
+        }
+        i += 1
+    }
+    r.pose_ring.clear()
+
+    let j: u64 = 0
+    let bcount = r.block_ring.len()
+    while j < bcount {
+        if r.block_ring.get_ordered(j) is .Some(b) {
+            r.push_full_record(move ReplayRecord {
+                tick: b.tick,
+                timestamp_ms: b.timestamp_ms,
+                event: .BlockChange {
+                    dim: b.dim,
+                    x: b.x,
+                    y: b.y,
+                    z: b.z,
+                    old_state: b.old_state,
+                    new_state: b.new_state,
+                },
+            })
+        }
+        j += 1
+    }
+    r.block_ring.clear()
+}

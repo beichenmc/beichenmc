@@ -1,0 +1,857 @@
+/// Vanilla Minecraft 26.4 entity selector parser (`@p`, `@a`, `@r`, `@s`, `@e`, name, UUID)
+/// and deterministic selector resolver.
+namespace xb_commands
+
+/// Entity selector target kind.
+@derive(Copy, Eq, Show)
+pub enum SelectorKind {
+    NearestPlayer
+    AllPlayers
+    RandomPlayer
+    SelfEntity
+    AllEntities
+    PlayerName
+    EntityUuid
+}
+
+/// Entity selector sort order.
+@derive(Copy, Eq, Show)
+pub enum SelectorSort {
+    Nearest
+    Furthest
+    Random
+    Arbitrary
+}
+
+/// String match filter with optional negation (`!`).
+@derive(Eq, Show)
+pub struct StringFilter {
+    pub value: str,
+    pub negated: bool,
+}
+
+/// Score objective range filter (`scores={kills=1..}`).
+@derive(Eq, Show)
+pub struct ScoreFilter {
+    pub objective: str,
+    pub range: IntRange,
+}
+
+/// Parsed Minecraft entity selector with all bracket filter options.
+pub struct EntitySelector {
+    pub kind: SelectorKind,
+    pub target_name: str,
+    pub entity_types: Vec<StringFilter>,
+    pub distance: Option<FloatRange>,
+    pub limit: Option<u32>,
+    pub sort: Option<SelectorSort>,
+    pub tags: Vec<StringFilter>,
+    pub teams: Vec<StringFilter>,
+    pub gamemodes: Vec<StringFilter>,
+    pub names: Vec<StringFilter>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub z: Option<f64>,
+    pub dx: Option<f64>,
+    pub dy: Option<f64>,
+    pub dz: Option<f64>,
+    pub scores: Vec<ScoreFilter>,
+    pub nbt: Option<xb_nbt.NbtCompound>,
+}
+
+/// Entity snapshot fed to `resolve_selector`.
+pub struct SelectorCandidate {
+    pub entity_id: i32,
+    pub name: str,
+    pub entity_type: str,
+    pub is_player: bool,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    /// Bounding box size; the box options select whatever box they touch.
+    pub width: f64,
+    pub height: f64,
+    pub gamemode: str,
+    pub team: str,
+    pub tags: Vec<str>,
+    pub scores: Map<str, i32>,
+}
+
+pub fn EntitySelector.empty(kind: SelectorKind, move target_name: str) -> EntitySelector {
+    EntitySelector {
+        kind: kind,
+        target_name: move target_name,
+        entity_types: [],
+        distance: .None,
+        limit: .None,
+        sort: .None,
+        tags: [],
+        teams: [],
+        gamemodes: [],
+        names: [],
+        x: .None,
+        y: .None,
+        z: .None,
+        dx: .None,
+        dy: .None,
+        dz: .None,
+        scores: [],
+        nbt: .None,
+    }
+}
+
+pub fn EntitySelector.single_only(sel: EntitySelector) -> bool {
+    if sel.limit is .Some(lim) {
+        return lim <= 1u32
+    }
+    match sel.kind {
+        .NearestPlayer => true,
+        .RandomPlayer => true,
+        .SelfEntity => true,
+        .PlayerName => true,
+        .EntityUuid => true,
+        _ => false,
+    }
+}
+
+priv fn sel_err(cursor: u64, move msg: str) -> ParseError {
+    ParseError { message: move msg, cursor: cursor }
+}
+
+priv fn is_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 70u8)
+        || (b >= 97u8 && b <= 102u8)
+}
+
+/// Returns true for canonical dashed UUID strings (`8-4-4-4-12` hex digits).
+pub fn is_uuid_str(s: str) -> bool {
+    if s.len() != 36u64 {
+        return false
+    }
+    for i in 0..36u64 {
+        let b = s.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != 45u8 {
+                return false
+            }
+        } else if !is_hex(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_option_key(mut r: CmdReader) -> str fails { ParseError } {
+    let start = r.cursor
+    let n = r.input.len()
+    while r.cursor < n {
+        let b = r.input.byte(r.cursor)
+        if is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8 {
+            r.cursor += 1u64
+        } else {
+            break
+        }
+    }
+    if r.cursor == start {
+        fail sel_err(start, "Expected selector option name")
+    }
+    let len = r.cursor - start
+    let s = r.input[r.input.floor_char_boundary(start)..r.input.floor_char_boundary(start + len)].clone()
+    s
+}
+
+priv fn read_negatable_prefix(mut r: CmdReader) -> bool {
+    if r.can_read() && r.peek() == 33u8 { // '!'
+        r.cursor += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn has_positive_filter(filters: [StringFilter]) -> bool {
+    for i in 0..filters.len() {
+        if !filters[i].negated {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_valid_gamemode(mode: str) -> bool {
+    mode == "survival" || mode == "creative" || mode == "adventure" || mode == "spectator"
+}
+
+priv fn read_selector_scores(mut r: CmdReader, mut out: Vec<ScoreFilter>) fails { ParseError } {
+    r.expect(123u8)? // '{'
+    r.skip_whitespace()
+    if r.can_read() && r.peek() == 125u8 {
+        r.cursor += 1u64
+        return
+    }
+    loop {
+        r.skip_whitespace()
+        let obj = r.read_unquoted_string()
+        if obj.is_empty() {
+            fail sel_err(r.cursor, "Expected score objective name")
+        }
+        r.skip_whitespace()
+        r.expect(61u8)? // '='
+        r.skip_whitespace()
+        let range = r.read_int_range()?
+        out.push(ScoreFilter { objective: move obj, range: range })
+        r.skip_whitespace()
+        if !r.can_read() {
+            fail sel_err(r.cursor, "Unclosed scores={...} in entity selector")
+        }
+        let ch = r.peek()
+        if ch == 44u8 { // ','
+            r.cursor += 1u64
+            r.skip_whitespace()
+            if r.can_read() && r.peek() == 125u8 {
+                r.cursor += 1u64
+                return
+            }
+            continue
+        }
+        if ch == 125u8 { // '}'
+            r.cursor += 1u64
+            return
+        }
+        fail sel_err(r.cursor, "Expected ',' or '}' in scores={...}")
+    }
+}
+
+priv fn parse_selector_options(mut r: CmdReader, mut sel: EntitySelector) fails { ParseError } {
+    r.expect(91u8)? // '['
+    r.skip_whitespace()
+    if r.can_read() && r.peek() == 93u8 {
+        r.cursor += 1u64
+        return
+    }
+    let has_scores = false
+    loop {
+        r.skip_whitespace()
+        let key_pos = r.cursor
+        let key = read_option_key(mut r)?
+        r.skip_whitespace()
+        r.expect(61u8)? // '='
+        r.skip_whitespace()
+
+        if key == "type" {
+            let neg = read_negatable_prefix(mut r)
+            if !neg && has_positive_filter(sel.entity_types.view_of()) {
+                fail sel_err(key_pos, "Option 'type' cannot have duplicate positive values")
+            }
+            let raw_ty = r.read_resource_location()?
+            sel.entity_types.push(StringFilter { value: move raw_ty, negated: neg })
+        } else if key == "distance" {
+            if sel.distance is .Some(_) {
+                fail sel_err(key_pos, "Duplicate option 'distance'")
+            }
+            let rng = r.read_float_range()?
+            if rng.min is .Some(lo) {
+                if lo < 0.0 {
+                    fail sel_err(key_pos, "Distance cannot be negative")
+                }
+            }
+            sel.distance = .Some(rng)
+        } else if key == "limit" {
+            if sel.limit is .Some(_) {
+                fail sel_err(key_pos, "Duplicate option 'limit'")
+            }
+            let lim = r.read_int()?
+            if lim < 1 {
+                fail sel_err(key_pos, "Limit must be at least 1")
+            }
+            sel.limit = .Some(lim.to_u32())
+        } else if key == "sort" {
+            if sel.sort is .Some(_) {
+                fail sel_err(key_pos, "Duplicate option 'sort'")
+            }
+            let s = r.read_unquoted_string()
+            let sort = if s == "nearest" {
+                SelectorSort.Nearest
+            } else if s == "furthest" {
+                SelectorSort.Furthest
+            } else if s == "random" {
+                SelectorSort.Random
+            } else if s == "arbitrary" {
+                SelectorSort.Arbitrary
+            } else {
+                fail sel_err(key_pos, "Invalid sort mode '$s'")
+            }
+            sel.sort = .Some(sort)
+        } else if key == "tag" {
+            let neg = read_negatable_prefix(mut r)
+            let tag = r.read_unquoted_string()
+            sel.tags.push(StringFilter { value: move tag, negated: neg })
+        } else if key == "team" {
+            let neg = read_negatable_prefix(mut r)
+            if !neg && has_positive_filter(sel.teams.view_of()) {
+                fail sel_err(key_pos, "Option 'team' cannot have duplicate positive values")
+            }
+            let team = r.read_unquoted_string()
+            sel.teams.push(StringFilter { value: move team, negated: neg })
+        } else if key == "gamemode" {
+            let neg = read_negatable_prefix(mut r)
+            if !neg && has_positive_filter(sel.gamemodes.view_of()) {
+                fail sel_err(key_pos, "Option 'gamemode' cannot have duplicate positive values")
+            }
+            let gm = r.read_unquoted_string()
+            if !is_valid_gamemode(gm) {
+                fail sel_err(key_pos, "Invalid gamemode '$gm'")
+            }
+            sel.gamemodes.push(StringFilter { value: move gm, negated: neg })
+        } else if key == "name" {
+            let neg = read_negatable_prefix(mut r)
+            if !neg && has_positive_filter(sel.names.view_of()) {
+                fail sel_err(key_pos, "Option 'name' cannot have duplicate positive values")
+            }
+            let nm = r.read_string()?
+            sel.names.push(StringFilter { value: move nm, negated: neg })
+        } else if key == "x" {
+            if sel.x is .Some(_) { fail sel_err(key_pos, "Duplicate option 'x'") }
+            sel.x = .Some(r.read_double()?)
+        } else if key == "y" {
+            if sel.y is .Some(_) { fail sel_err(key_pos, "Duplicate option 'y'") }
+            sel.y = .Some(r.read_double()?)
+        } else if key == "z" {
+            if sel.z is .Some(_) { fail sel_err(key_pos, "Duplicate option 'z'") }
+            sel.z = .Some(r.read_double()?)
+        } else if key == "dx" {
+            if sel.dx is .Some(_) { fail sel_err(key_pos, "Duplicate option 'dx'") }
+            sel.dx = .Some(r.read_double()?)
+        } else if key == "dy" {
+            if sel.dy is .Some(_) { fail sel_err(key_pos, "Duplicate option 'dy'") }
+            sel.dy = .Some(r.read_double()?)
+        } else if key == "dz" {
+            if sel.dz is .Some(_) { fail sel_err(key_pos, "Duplicate option 'dz'") }
+            sel.dz = .Some(r.read_double()?)
+        } else if key == "scores" {
+            if has_scores {
+                fail sel_err(key_pos, "Duplicate option 'scores'")
+            }
+            has_scores = true
+            read_selector_scores(mut r, mut sel.scores)?
+        } else if key == "nbt" {
+            let neg = read_negatable_prefix(mut r)
+            if neg {
+                fail sel_err(key_pos, "Negated 'nbt' selector option is not supported")
+            }
+            if sel.nbt is .Some(_) {
+                fail sel_err(key_pos, "Duplicate option 'nbt'")
+            }
+            let compound = r.read_snbt_compound()?
+            sel.nbt = .Some(move compound)
+        } else {
+            fail sel_err(key_pos, "Unknown selector option '$key'")
+        }
+
+        r.skip_whitespace()
+        if !r.can_read() {
+            fail sel_err(r.cursor, "Unclosed '[' in entity selector")
+        }
+        let next = r.peek()
+        if next == 44u8 { // ','
+            r.cursor += 1u64
+            r.skip_whitespace()
+            if r.can_read() && r.peek() == 93u8 {
+                r.cursor += 1u64
+                return
+            }
+            continue
+        }
+        if next == 93u8 { // ']'
+            r.cursor += 1u64
+            return
+        }
+        fail sel_err(r.cursor, "Expected ',' or ']' in entity selector")
+    }
+}
+
+/// Parses an entity selector (`@p`, `@a`, `@r`, `@s`, `@e`, player name, or UUID) from `r`.
+pub fn parse_selector(mut r: CmdReader) -> EntitySelector fails { ParseError } {
+    if !r.can_read() {
+        fail sel_err(r.cursor, "Expected entity selector")
+    }
+    if r.peek() == 64u8 { // '@'
+        let start = r.cursor
+        r.cursor += 1u64
+        if !r.can_read() {
+            fail sel_err(start, "Missing selector variable after '@'")
+        }
+        let ch = r.peek()
+        r.cursor += 1u64
+        let kind = if ch == 112u8 { // p
+            SelectorKind.NearestPlayer
+        } else if ch == 97u8 { // a
+            SelectorKind.AllPlayers
+        } else if ch == 114u8 { // r
+            SelectorKind.RandomPlayer
+        } else if ch == 115u8 { // s
+            SelectorKind.SelfEntity
+        } else if ch == 101u8 { // e
+            SelectorKind.AllEntities
+        } else {
+            fail sel_err(start, "Unknown selector variable")
+        }
+        let sel = EntitySelector.empty(kind, "")
+        if r.can_read() && r.peek() == 91u8 { // '['
+            parse_selector_options(mut r, mut sel)?
+        }
+        if r.can_read() && !is_ascii_ws(r.peek()) {
+            fail sel_err(r.cursor, "Expected whitespace to end one argument, but found trailing data")
+        }
+        return sel
+    }
+    let start = r.cursor
+    let name = r.read_unquoted_string()
+    if name.is_empty() {
+        fail sel_err(start, "Expected player name, UUID, or @selector")
+    }
+    let out = if is_uuid_str(name) {
+        EntitySelector.empty(SelectorKind.EntityUuid, move name)
+    } else {
+        if name.len() > 16u64 {
+            fail sel_err(start, "Player name exceeds 16 characters")
+        }
+        EntitySelector.empty(SelectorKind.PlayerName, move name)
+    }
+    if r.can_read() && !is_ascii_ws(r.peek()) {
+        fail sel_err(r.cursor, "Expected whitespace to end one argument, but found trailing data")
+    }
+    out
+}
+
+priv fn is_fake_score_holder_char(b: u8) -> bool {
+    is_unquoted_string_char(b) || b == 35u8 || b == 36u8 // '#', '$'
+}
+
+/// Parses a scoreboard player/holder target: `@selector`, player name, UUID, or `#fake_holder`.
+pub fn parse_score_holder(mut r: CmdReader) -> EntitySelector fails { ParseError } {
+    if !r.can_read() {
+        fail sel_err(r.cursor, "Expected score holder")
+    }
+    if r.peek() == 35u8 { // '#'
+        let start = r.cursor
+        let n = r.input.len()
+        while r.cursor < n && is_fake_score_holder_char(r.input.byte(r.cursor)) {
+            r.cursor += 1u64
+        }
+        let len = r.cursor - start
+        if len <= 1u64 {
+            fail sel_err(start, "Expected fake score holder name after '#'")
+        }
+        if len > 40u64 {
+            fail sel_err(start, "Fake score holder name exceeds 40 characters")
+        }
+        let holder = r.input[r.input.floor_char_boundary(start)..r.input.floor_char_boundary(r.cursor)].clone()
+        return EntitySelector.empty(SelectorKind.PlayerName, move holder)
+    }
+    parse_selector(mut r)?
+}
+
+/// Copies a selector without its `nbt` predicate and explicit `limit`, keeping
+/// every other filter and the sort order (used for post-filtering `nbt=`).
+pub fn EntitySelector.copy_without_nbt_and_limit(sel: EntitySelector) -> EntitySelector {
+    let types_out: Vec<StringFilter> = []
+    for i in 0..sel.entity_types.len() {
+        types_out.push(StringFilter { value: sel.entity_types[i].value.clone(), negated: sel.entity_types[i].negated })
+    }
+    let tags_out: Vec<StringFilter> = []
+    for i in 0..sel.tags.len() {
+        tags_out.push(StringFilter { value: sel.tags[i].value.clone(), negated: sel.tags[i].negated })
+    }
+    let teams_out: Vec<StringFilter> = []
+    for i in 0..sel.teams.len() {
+        teams_out.push(StringFilter { value: sel.teams[i].value.clone(), negated: sel.teams[i].negated })
+    }
+    let gms_out: Vec<StringFilter> = []
+    for i in 0..sel.gamemodes.len() {
+        gms_out.push(StringFilter { value: sel.gamemodes[i].value.clone(), negated: sel.gamemodes[i].negated })
+    }
+    let names_out: Vec<StringFilter> = []
+    for i in 0..sel.names.len() {
+        names_out.push(StringFilter { value: sel.names[i].value.clone(), negated: sel.names[i].negated })
+    }
+    let scores_out: Vec<ScoreFilter> = []
+    for i in 0..sel.scores.len() {
+        scores_out.push(ScoreFilter { objective: sel.scores[i].objective.clone(), range: sel.scores[i].range })
+    }
+    EntitySelector {
+        kind: sel.kind,
+        target_name: sel.target_name.clone(),
+        entity_types: move types_out,
+        distance: sel.distance,
+        limit: .None,
+        sort: sel.sort,
+        tags: move tags_out,
+        teams: move teams_out,
+        gamemodes: move gms_out,
+        names: move names_out,
+        x: sel.x,
+        y: sel.y,
+        z: sel.z,
+        dx: sel.dx,
+        dy: sel.dy,
+        dz: sel.dz,
+        scores: move scores_out,
+        nbt: .None,
+    }
+}
+
+/// Explicit `limit=` or the selector kind's default limit.
+pub fn EntitySelector.effective_limit(sel: EntitySelector) -> Option<u32> {
+    if sel.limit is .Some(lim) {
+        .Some(lim)
+    } else {
+        default_limit(sel.kind)
+    }
+}
+
+/// Parses a complete entity selector string (rejecting trailing non-whitespace bytes).
+pub fn parse_selector_str(input: str) -> EntitySelector fails { ParseError } {
+    let r = CmdReader.new(input.clone())
+    r.skip_whitespace()
+    let sel = parse_selector(mut r)?
+    r.skip_whitespace()
+    if r.can_read() {
+        fail sel_err(r.cursor, "Unexpected trailing characters after selector")
+    }
+    sel
+}
+
+// ---- Selector Resolution ----
+
+priv fn candidate_matches(
+    sel: EntitySelector,
+    origin_id: i32,
+    rx: f64,
+    ry: f64,
+    rz: f64,
+    has_box: bool,
+    box_min_x: f64,
+    box_min_y: f64,
+    box_min_z: f64,
+    box_max_x: f64,
+    box_max_y: f64,
+    box_max_z: f64,
+    c: SelectorCandidate,
+    uuid: str,
+) -> bool {
+    // Kind filter
+    match sel.kind {
+        .SelfEntity => {
+            if c.entity_id != origin_id {
+                return false
+            }
+        },
+        .NearestPlayer => {
+            if !c.is_player {
+                return false
+            }
+        },
+        .AllPlayers => {
+            if !c.is_player {
+                return false
+            }
+        },
+        .RandomPlayer => {
+            if !c.is_player {
+                return false
+            }
+        },
+        .AllEntities => {},
+        .PlayerName => {
+            if !c.is_player || !eq_ascii_ic(c.name, sel.target_name) {
+                return false
+            }
+        },
+        .EntityUuid => {
+            if uuid.is_empty() || !eq_ascii_ic(uuid, sel.target_name) {
+                return false
+            }
+        },
+    }
+
+    // Distance filter
+    if sel.distance is .Some(dr) {
+        let ddx = c.x - rx
+        let ddy = c.y - ry
+        let ddz = c.z - rz
+        let dsq = ddx * ddx + ddy * ddy + ddz * ddz
+        if !std.f64.is_finite(dsq) {
+            return false
+        }
+        let d = dsq.sqrt()
+        if !dr.matches(d) {
+            return false
+        }
+    }
+
+    // Volume box (dx/dy/dz) filter
+    if has_box {
+        let half = c.width / 2.0
+        if c.x + half <= box_min_x || c.x - half >= box_max_x
+            || c.y + c.height <= box_min_y || c.y >= box_max_y
+            || c.z + half <= box_min_z || c.z - half >= box_max_z {
+            return false
+        }
+    }
+
+    // Entity type filters (normalize bare type names to minecraft:<type>)
+    let c_type = normalize_resource_location(c.entity_type)
+    for i in 0..sel.entity_types.len() {
+        let f = sel.entity_types[i]
+        let eq = c_type == f.value
+        if f.negated {
+            if eq { return false }
+        } else if !eq {
+            return false
+        }
+    }
+
+    // Gamemode filters
+    for i in 0..sel.gamemodes.len() {
+        let f = sel.gamemodes[i]
+        let eq = c.gamemode == f.value
+        if f.negated {
+            if eq { return false }
+        } else if !eq {
+            return false
+        }
+    }
+
+    // Team filters (empty team= matches no team; empty !team= matches any team)
+    for i in 0..sel.teams.len() {
+        let f = sel.teams[i]
+        let eq = c.team == f.value
+        if f.negated {
+            if eq { return false }
+        } else if !eq {
+            return false
+        }
+    }
+
+    // Name filters
+    for i in 0..sel.names.len() {
+        let f = sel.names[i]
+        let eq = c.name == f.value
+        if f.negated {
+            if eq { return false }
+        } else if !eq {
+            return false
+        }
+    }
+
+    // Tag filters (empty tag= matches no tags; empty !tag= matches at least one tag)
+    for i in 0..sel.tags.len() {
+        let f = sel.tags[i]
+        if f.value.is_empty() {
+            if f.negated {
+                if c.tags.is_empty() { return false }
+            } else if !c.tags.is_empty() {
+                return false
+            }
+        } else {
+            let has = c.tags.contains(f.value)
+            if f.negated {
+                if has { return false }
+            } else if !has {
+                return false
+            }
+        }
+    }
+
+    // Score filters (missing score never matches in vanilla)
+    for i in 0..sel.scores.len() {
+        let sf = sel.scores[i]
+        let val = c.scores.lookup(sf.objective)
+        let .Some(sc) = val else {
+            return false
+        }
+        if !sf.range.matches(sc) {
+            return false
+        }
+    }
+
+    true
+}
+
+@derive(Copy)
+priv struct RankedCandidate {
+    entity_id: i32,
+    dist_sq: f64,
+}
+
+@overflow(wrap)
+priv fn splitmix64(mut state: u64) -> u64 {
+    state = state + 11400714819323198485u64
+    let z = state
+    z = (z ^ (z >> 30u64)) * 13787848793156543929u64
+    z = (z ^ (z >> 27u64)) * 10723151780598845931u64
+    z ^ (z >> 31u64)
+}
+
+priv fn default_sort(kind: SelectorKind) -> SelectorSort {
+    match kind {
+        .NearestPlayer => SelectorSort.Nearest,
+        .RandomPlayer => SelectorSort.Random,
+        _ => SelectorSort.Arbitrary,
+    }
+}
+
+priv fn default_limit(kind: SelectorKind) -> Option<u32> {
+    match kind {
+        .NearestPlayer => .Some(1u32),
+        .RandomPlayer => .Some(1u32),
+        .SelfEntity => .Some(1u32),
+        .PlayerName => .Some(1u32),
+        .EntityUuid => .Some(1u32),
+        _ => .None,
+    }
+}
+
+/// Resolves an `EntitySelector` against `candidates` relative to `(origin_id, ox, oy, oz)`.
+/// Sorting and random shuffling are fully deterministic for a given `rng_seed`.
+pub fn resolve_selector(
+    sel: EntitySelector,
+    origin_id: i32,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    candidates: [SelectorCandidate],
+    rng_seed: u64,
+) -> Vec<i32> {
+    resolve_selector_with_uuids(sel, origin_id, ox, oy, oz, candidates, [], rng_seed)
+}
+
+/// Like `resolve_selector`, additionally matching `EntityUuid` selectors against parallel `uuids`.
+pub fn resolve_selector_with_uuids(
+    sel: EntitySelector,
+    origin_id: i32,
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    candidates: [SelectorCandidate],
+    uuids: [str],
+    rng_seed: u64,
+) -> Vec<i32> {
+    let rx = sel.x ?? ox
+    let ry = sel.y ?? oy
+    let rz = sel.z ?? oz
+
+    let has_box = sel.dx is .Some(_) || sel.dy is .Some(_) || sel.dz is .Some(_)
+    let dx = sel.dx ?? 0.0
+    let dy = sel.dy ?? 0.0
+    let dz = sel.dz ?? 0.0
+    let bx1 = rx + dx
+    let by1 = ry + dy
+    let bz1 = rz + dz
+    // Vanilla inflates the upper corner by 1.0 so dx=0 covers the 1-block origin span.
+    let box_min_x = if rx < bx1 { rx } else { bx1 }
+    let box_max_x = (if rx < bx1 { bx1 } else { rx }) + 1.0
+    let box_min_y = if ry < by1 { ry } else { by1 }
+    let box_max_y = (if ry < by1 { by1 } else { ry }) + 1.0
+    let box_min_z = if rz < bz1 { rz } else { bz1 }
+    let box_max_z = (if rz < bz1 { bz1 } else { rz }) + 1.0
+
+    let matched: Vec<RankedCandidate> = []
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        let uuid = if i < uuids.len() { uuids[i] } else { "" }
+        if candidate_matches(
+            sel,
+            origin_id,
+            rx,
+            ry,
+            rz,
+            has_box,
+            box_min_x,
+            box_min_y,
+            box_min_z,
+            box_max_x,
+            box_max_y,
+            box_max_z,
+            c,
+            uuid,
+        ) {
+            let ddx = c.x - rx
+            let ddy = c.y - ry
+            let ddz = c.z - rz
+            let dsq = ddx * ddx + ddy * ddy + ddz * ddz
+            matched.push(RankedCandidate { entity_id: c.entity_id, dist_sq: dsq })
+        }
+    }
+
+    let sort = sel.sort ?? default_sort(sel.kind)
+    match sort {
+        .Nearest => {
+            matched.sort_by { a, b =>
+                if a.dist_sq < b.dist_sq {
+                    Ordering.Less
+                } else if a.dist_sq > b.dist_sq {
+                    Ordering.Greater
+                } else if a.entity_id < b.entity_id {
+                    Ordering.Less
+                } else if a.entity_id > b.entity_id {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+        },
+        .Furthest => {
+            matched.sort_by { a, b =>
+                if a.dist_sq > b.dist_sq {
+                    Ordering.Less
+                } else if a.dist_sq < b.dist_sq {
+                    Ordering.Greater
+                } else if a.entity_id < b.entity_id {
+                    Ordering.Less
+                } else if a.entity_id > b.entity_id {
+                    Ordering.Greater
+                } else {
+                    Ordering.Equal
+                }
+            }
+        },
+        .Random => {
+            let st = rng_seed
+            let n = matched.len()
+            if n > 1u64 {
+                for i in 0..n {
+                    let rem = n - i
+                    let j = i + (splitmix64(mut st) % rem)
+                    if j != i {
+                        let tmp = matched[i]
+                        matched[i] = matched[j]
+                        matched[j] = tmp
+                    }
+                }
+            }
+        },
+        .Arbitrary => {},
+    }
+
+    let limit_opt: Option<u32> = if sel.limit is .Some(lim) {
+        .Some(lim)
+    } else {
+        default_limit(sel.kind)
+    }
+    let out_len = match limit_opt {
+        .Some(lim) => {
+            let lu = lim.to_u64()
+            if lu < matched.len() { lu } else { matched.len() }
+        },
+        .None => matched.len(),
+    }
+
+    let ids: Vec<i32> = Vec.with_capacity<i32>(out_len)
+    for i in 0..out_len {
+        ids.push(matched[i].entity_id)
+    }
+    ids
+}

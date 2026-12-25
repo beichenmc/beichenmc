@@ -1,0 +1,1196 @@
+/// Pure-Blood chest-GUI menu definitions, persistence codec, placeholder expansion,
+/// requirement evaluator, pagination resolver, and click-action engine for `xb_menus`.
+///
+/// All persistent state lives in `HotPluginContext` (`kv`, `counters`, `persisted_data`)
+/// so custom menus, dynamic command aliases, and open viewer sessions survive live
+/// `/xreload` swaps. Every string stored into `ctx.*` is wrapped with `xb_api.own_str(...)`
+/// to prevent dangling pointers into an unloaded `.so`'s `.rodata` segment.
+namespace xb_menus
+
+pub const PLUGIN_VERSION: str = "0.1.0"
+pub const REQUIRED_OP_LEVEL: u8 = 2u8
+
+pub const DEFAULT_MAIN_MENU_ID: str = "main"
+pub const DEFAULT_INFO_MENU_ID: str = "info"
+pub const DEFAULT_MAIN_ALIAS: str = "servermenu"
+
+pub const BORDER_MATERIAL: str = "minecraft:gray_stained_glass_pane"
+
+// Persistent state key prefixes in `HotPluginContext`.
+pub const KEY_VERSION: str = "menus:version"
+pub const KEY_OPEN_COUNT: str = "menus:open_count"
+pub const KEY_ALIAS_COUNT: str = "menus:alias_count"
+pub const KEY_RELOADS: str = "menus:reloads"
+pub const KEY_INDEX: str = "menus:index"
+
+pub const PREFIX_DEF: str = "menus:def:"
+pub const PREFIX_SLOT: str = "menus:slot:"
+pub const PREFIX_SLOTS: str = "menus:slots:"
+pub const PREFIX_ALIAS: str = "menus:alias:"
+pub const PREFIX_OPEN: str = "menus:open:"
+pub const PREFIX_PNAME: str = "menus:pname:"
+pub const PREFIX_IDNAME: str = "menus:idname:"
+
+// Click button constants matching `HotPluginContext.click_button`.
+pub const CLICK_LEFT: i32 = 0
+pub const CLICK_RIGHT: i32 = 1
+
+/// Metadata for a menu definition.
+pub struct MenuMeta {
+    pub id: str,
+    pub rows: u8,
+    pub title: str,
+    pub open_commands: str,
+    pub has_border: bool,
+}
+
+/// Definition of a single populated menu slot.
+pub struct SlotDef {
+    pub page: u64,
+    pub item: str,
+    pub count: u8,
+    pub display_name: str,
+    pub lore: str,
+    pub reqs: str,
+    pub left_actions: str,
+    pub right_actions: str,
+    pub click_actions: str,
+    pub deny_actions: str,
+}
+
+/// Active open-menu session for a connected player.
+pub struct OpenMenuState {
+    pub menu_id: str,
+    pub page: u64,
+}
+
+/// Viewer snapshot used for placeholder expansion and requirement checks.
+pub struct ViewerInfo {
+    pub player: str,
+    pub world: str,
+    pub gamemode: u8,
+    pub op_level: u8,
+    pub online: u64,
+    pub page: u64,
+    pub pages: u64,
+}
+
+/// ASCII-lowercases `s` while leaving non-ASCII bytes unchanged.
+priv fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+priv fn parse_u64_safe(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+priv fn from_hex_digit(ch: u8) -> Option<u8> {
+    if ch >= 48u8 && ch <= 57u8 {
+        .Some(ch - 48u8)
+    } else if ch >= 65u8 && ch <= 70u8 {
+        .Some(ch - 55u8)
+    } else if ch >= 97u8 && ch <= 102u8 {
+        .Some(ch - 87u8)
+    } else {
+        .None
+    }
+}
+
+/// Percent-escapes delimiter characters (`%`, `|`, `\n`, `\r`) for lossless single-line storage.
+priv fn escape_field(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch == 37u8 || ch == 124u8 || ch == 10u8 || ch == 13u8 {
+            b.push_byte(37u8)
+            b.push_byte(hex_digit(ch / 16u8))
+            b.push_byte(hex_digit(ch % 16u8))
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Reverses `escape_field`.
+priv fn unescape_field(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let ch = s.byte(i)
+        if ch == 37u8 && i + 2u64 < n {
+            if from_hex_digit(s.byte(i + 1u64)) is .Some(hi) {
+                if from_hex_digit(s.byte(i + 2u64)) is .Some(lo) {
+                    b.push_byte(hi * 16u8 + lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        b.push_byte(ch)
+        i += 1u64
+    }
+    b.into_str_lossy()
+}
+
+/// Normalizes a menu identifier to lowercase ASCII (`a-z`, `0-9`, `_`, `-`).
+priv fn normalize_menu_id(raw: str) -> str {
+    let lower = to_ascii_lower(raw.trim())
+    if lower.is_empty() {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(lower.len())
+    for i in 0u64..lower.len() {
+        let ch = lower.byte(i)
+        let ok = (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 48u8 && ch <= 57u8)
+            || ch == 95u8
+            || ch == 45u8
+        if !ok {
+            return ""
+        }
+        b.push_byte(ch)
+    }
+    b.into_str_lossy()
+}
+
+/// Normalizes a command alias name (strips optional leading `/`, requires safe ASCII token).
+priv fn normalize_command_alias(raw: str) -> str {
+    let t = raw.trim()
+    let stripped = if t.starts_with("/") {
+        t[1..t.len()].trim()
+    } else {
+        t
+    }
+    let lower = to_ascii_lower(stripped)
+    if lower.is_empty() {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(lower.len())
+    for i in 0u64..lower.len() {
+        let ch = lower.byte(i)
+        let ok = (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 48u8 && ch <= 57u8)
+            || ch == 95u8
+            || ch == 45u8
+        if !ok {
+            return ""
+        }
+        b.push_byte(ch)
+    }
+    b.into_str_lossy()
+}
+
+/// Returns `true` if `alias` is reserved by `xb_menus` built-in commands.
+priv fn is_reserved_command(alias: str) -> bool {
+    alias == "gui" || alias == "dm" || alias == "menus"
+}
+
+/// Normalizes a material identifier (`diamond` -> `minecraft:diamond`).
+priv fn normalize_item_name(raw: str) -> str {
+    let lower = to_ascii_lower(raw.trim())
+    if lower.is_empty() {
+        return "minecraft:stone"
+    }
+    let norm = lower.replace(" ", "_")
+    if norm.contains(":") {
+        norm
+    } else {
+        "minecraft:$norm"
+    }
+}
+
+/// Strips optional leading `"minecraft:"` namespace prefix from world names.
+priv fn short_world_name(world: str) -> str {
+    let w = world.trim()
+    if w.starts_with("minecraft:") {
+        w[10..w.len()].clone()
+    } else if w.is_empty() {
+        "world"
+    } else {
+        w.clone()
+    }
+}
+
+/// Maps numeric gamemode ordinals (`0`..`3`) to lowercase names.
+priv fn gamemode_name(gm: u8) -> str {
+    if gm == 0u8 { "survival" }
+    else if gm == 1u8 { "creative" }
+    else if gm == 2u8 { "adventure" }
+    else if gm == 3u8 { "spectator" }
+    else { "unknown" }
+}
+
+/// Expands `{player}`, `{world}`, `{online}`, `{page}`, `{pages}` (and `%...%` aliases).
+priv fn expand_placeholders(input: str, viewer: ViewerInfo) -> str {
+    if !input.contains("{") && !input.contains("%") {
+        return input.clone()
+    }
+    let w = short_world_name(viewer.world)
+    let online_s = "${viewer.online}"
+    let page_s = "${viewer.page}"
+    let pages_s = "${viewer.pages}"
+    input
+        .replace("{player}", viewer.player)
+        .replace("%player%", viewer.player)
+        .replace("{world}", w)
+        .replace("%world%", w)
+        .replace("{online}", online_s)
+        .replace("%online%", online_s)
+        .replace("{page}", page_s)
+        .replace("%page%", page_s)
+        .replace("{pages}", pages_s)
+        .replace("%pages%", pages_s)
+}
+
+priv fn key_def(id: str) -> str {
+    "${PREFIX_DEF}${id}"
+}
+
+priv fn key_slots_list(id: str) -> str {
+    "${PREFIX_SLOTS}${id}"
+}
+
+priv fn key_slot(id: str, slot: u8) -> str {
+    "${PREFIX_SLOT}${id}:${slot.to_u64()}"
+}
+
+priv fn key_alias(alias: str) -> str {
+    "${PREFIX_ALIAS}${alias}"
+}
+
+priv fn key_open(actor_id: u64) -> str {
+    "${PREFIX_OPEN}${actor_id}"
+}
+
+priv fn key_pname(lower_name: str) -> str {
+    "${PREFIX_PNAME}${lower_name}"
+}
+
+priv fn key_idname(actor_id: u64) -> str {
+    "${PREFIX_IDNAME}${actor_id}"
+}
+
+priv fn encode_menu_meta(meta: MenuMeta) -> str {
+    let border = if meta.has_border { "1" } else { "0" }
+    "${meta.rows.to_u64()}|${escape_field(meta.title)}|${escape_field(meta.open_commands)}|$border"
+}
+
+priv fn decode_menu_meta(id: str, raw: str) -> Option<MenuMeta> {
+    let parts = raw.split("|")
+    if parts.len() < 4u64 {
+        return .None
+    }
+    let .Some(rows_u64) = parse_u64_safe(parts[0]) else { return .None }
+    let rows = if rows_u64 < 1u64 {
+        1u8
+    } else if rows_u64 > 6u64 {
+        6u8
+    } else {
+        rows_u64.to_u8()
+    }
+    let has_border = parts[3] == "1"
+    .Some(MenuMeta {
+        id: id.clone(),
+        rows,
+        title: unescape_field(parts[1]),
+        open_commands: unescape_field(parts[2]),
+        has_border,
+    })
+}
+
+priv fn encode_slot_def(s: SlotDef) -> str {
+    let page = if s.page < 1u64 { 1u64 } else { s.page }
+    let count = if s.count < 1u8 { 1u8 } else if s.count > 64u8 { 64u8 } else { s.count }
+    "$page|${escape_field(s.item)}|${count.to_u64()}|${escape_field(s.display_name)}|${escape_field(s.lore)}|${escape_field(s.reqs)}|${escape_field(s.left_actions)}|${escape_field(s.right_actions)}|${escape_field(s.click_actions)}|${escape_field(s.deny_actions)}"
+}
+
+priv fn decode_slot_def(raw: str) -> Option<SlotDef> {
+    let parts = raw.split("|")
+    if parts.len() < 10u64 {
+        return .None
+    }
+    let page = parse_u64_safe(parts[0]) ?? 1u64
+    let count_u64 = parse_u64_safe(parts[2]) ?? 1u64
+    let count = if count_u64 < 1u64 {
+        1u8
+    } else if count_u64 > 64u64 {
+        64u8
+    } else {
+        count_u64.to_u8()
+    }
+    .Some(SlotDef {
+        page: if page < 1u64 { 1u64 } else { page },
+        item: unescape_field(parts[1]),
+        count,
+        display_name: unescape_field(parts[3]),
+        lore: unescape_field(parts[4]),
+        reqs: unescape_field(parts[5]),
+        left_actions: unescape_field(parts[6]),
+        right_actions: unescape_field(parts[7]),
+        click_actions: unescape_field(parts[8]),
+        deny_actions: unescape_field(parts[9]),
+    })
+}
+
+priv fn parse_csv_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    let parts = raw.split(",")
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() && !out.contains(p) {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn open_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_OPEN_COUNT) ?? 0i64
+}
+
+priv fn alias_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_ALIAS_COUNT) ?? 0i64
+}
+
+priv fn get_open_state(ctx: xb_api.HotPluginContext, actor_id: u64) -> Option<OpenMenuState> {
+    let raw = ctx.kv.lookup(key_open(actor_id)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    try {
+        let idx = raw.find("|")?
+        let mid = raw[0..idx].clone()
+        let page = parse_u64_safe(raw[idx + 1u64..raw.len()]) ?? 1u64
+        if mid.is_empty() {
+            return .None
+        }
+        .Some(OpenMenuState {
+            menu_id: mid,
+            page: if page < 1u64 { 1u64 } else { page },
+        })
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+priv fn set_open_state(mut ctx: xb_api.HotPluginContext, actor_id: u64, menu_id: str, page: u64) {
+    let already_open = get_open_state(ctx, actor_id).is_some()
+    let clamped_page = if page < 1u64 { 1u64 } else { page }
+    ctx.kv.insert(xb_api.own_str(key_open(actor_id)), xb_api.own_str("$menu_id|$clamped_page"))
+    if !already_open {
+        let next = open_count(ctx) + 1i64
+        ctx.counters.insert(xb_api.own_str(KEY_OPEN_COUNT), next)
+    }
+}
+
+priv fn clear_open_state(mut ctx: xb_api.HotPluginContext, actor_id: u64) -> bool {
+    let k = key_open(actor_id)
+    if ctx.kv.remove(k).is_none() {
+        return false
+    }
+    let cur = open_count(ctx)
+    let next = if cur > 0i64 { cur - 1i64 } else { 0i64 }
+    ctx.counters.insert(xb_api.own_str(KEY_OPEN_COUNT), next)
+    true
+}
+
+priv fn track_player_join(mut ctx: xb_api.HotPluginContext) {
+    if ctx.actor_id == 0u64 || ctx.actor_name.trim().is_empty() {
+        return
+    }
+    let lower = to_ascii_lower(ctx.actor_name.trim())
+    ctx.kv.insert(xb_api.own_str(key_pname(lower)), xb_api.own_str("${ctx.actor_id}"))
+    ctx.kv.insert(xb_api.own_str(key_idname(ctx.actor_id)), xb_api.own_str(ctx.actor_name.trim()))
+}
+
+priv fn track_player_quit(mut ctx: xb_api.HotPluginContext) {
+    if ctx.actor_id != 0u64 {
+        if ctx.kv.remove(key_idname(ctx.actor_id)) is .Some(prev_name) {
+            let _ = ctx.kv.remove(key_pname(to_ascii_lower(prev_name)))
+        }
+    }
+    if !ctx.actor_name.trim().is_empty() {
+        let _ = ctx.kv.remove(key_pname(to_ascii_lower(ctx.actor_name.trim())))
+    }
+    if open_count(ctx) > 0i64 {
+        let _ = clear_open_state(mut ctx, ctx.actor_id)
+    }
+}
+
+priv fn resolve_target_id(ctx: xb_api.HotPluginContext, raw_name: str) -> u64 {
+    let lower = to_ascii_lower(raw_name.trim())
+    if lower.is_empty() {
+        return 0u64
+    }
+    if !ctx.actor_name.is_empty() && to_ascii_lower(ctx.actor_name.trim()) == lower {
+        return ctx.actor_id
+    }
+    if ctx.target_id != 0u64 && !ctx.target_name.is_empty() {
+        if to_ascii_lower(ctx.target_name.trim()) == lower {
+            return ctx.target_id
+        }
+    }
+    if ctx.kv.lookup(key_pname(lower)) is .Some(id_str) {
+        if parse_u64_safe(id_str) is .Some(pid) {
+            return pid
+        }
+    }
+    0u64
+}
+
+priv fn resolve_target_display(ctx: xb_api.HotPluginContext, target_id: u64, fallback_name: str) -> str {
+    if target_id == ctx.actor_id && !ctx.actor_name.trim().is_empty() {
+        return ctx.actor_name.trim().clone()
+    }
+    if target_id == ctx.target_id && !ctx.target_name.trim().is_empty() {
+        return ctx.target_name.trim().clone()
+    }
+    if ctx.kv.lookup(key_idname(target_id)) is .Some(n) {
+        if !n.is_empty() {
+            return n
+        }
+    }
+    fallback_name.trim().clone()
+}
+
+priv fn is_builtin_menu(id: str) -> bool {
+    id == DEFAULT_MAIN_MENU_ID || id == DEFAULT_INFO_MENU_ID
+}
+
+priv fn builtin_menu_meta(id: str) -> Option<MenuMeta> {
+    if id == DEFAULT_MAIN_MENU_ID {
+        return .Some(MenuMeta {
+            id: DEFAULT_MAIN_MENU_ID.clone(),
+            rows: 3u8,
+            title: "Server Menu ({online} online)",
+            open_commands: DEFAULT_MAIN_ALIAS.clone(),
+            has_border: true,
+        })
+    }
+    if id == DEFAULT_INFO_MENU_ID {
+        return .Some(MenuMeta {
+            id: DEFAULT_INFO_MENU_ID.clone(),
+            rows: 3u8,
+            title: "Server Info ({page}/{pages})",
+            open_commands: "",
+            has_border: true,
+        })
+    }
+    .None
+}
+
+priv fn builtin_slot_def(id: str, slot: u8) -> Option<SlotDef> {
+    if id == DEFAULT_MAIN_MENU_ID {
+        if slot == 11u8 {
+            return .Some(SlotDef {
+                page: 1u64,
+                item: "minecraft:compass",
+                count: 1u8,
+                display_name: "Welcome",
+                lore: "Player: {player}\nWorld: {world}\nOnline: {online}",
+                reqs: "",
+                left_actions: "[message] Welcome {player}!;;[close]",
+                right_actions: "[message] Welcome {player}!;;[close]",
+                click_actions: "[message] Welcome {player}!;;[close]",
+                deny_actions: "",
+            })
+        }
+        if slot == 13u8 {
+            return .Some(SlotDef {
+                page: 1u64,
+                item: "minecraft:diamond",
+                count: 1u8,
+                display_name: "Info",
+                lore: "View server info\nClick to open info menu",
+                reqs: "",
+                left_actions: "",
+                right_actions: "",
+                click_actions: "[open] info",
+                deny_actions: "",
+            })
+        }
+        if slot == 15u8 {
+            return .Some(SlotDef {
+                page: 1u64,
+                item: "minecraft:barrier",
+                count: 1u8,
+                display_name: "Close",
+                lore: "Close this menu",
+                reqs: "",
+                left_actions: "",
+                right_actions: "",
+                click_actions: "[close]",
+                deny_actions: "",
+            })
+        }
+        return .None
+    }
+    if id == DEFAULT_INFO_MENU_ID {
+        if slot == 13u8 {
+            return .Some(SlotDef {
+                page: 1u64,
+                item: "minecraft:book",
+                count: 1u8,
+                display_name: "Overview",
+                lore: "Player: {player}\nWorld: {world}\nOnline: {online}",
+                reqs: "",
+                left_actions: "",
+                right_actions: "",
+                click_actions: "[message] Player {player} in {world} ({online} online)",
+                deny_actions: "",
+            })
+        }
+        if slot == 22u8 {
+            return .Some(SlotDef {
+                page: 1u64,
+                item: "minecraft:oak_door",
+                count: 1u8,
+                display_name: "Back to Main",
+                lore: "Return to the main menu",
+                reqs: "",
+                left_actions: "",
+                right_actions: "",
+                click_actions: "[open] main",
+                deny_actions: "",
+            })
+        }
+        if slot == 26u8 {
+            return .Some(SlotDef {
+                page: 1u64,
+                item: "minecraft:arrow",
+                count: 1u8,
+                display_name: "Next Page",
+                lore: "Go to page 2",
+                reqs: "",
+                left_actions: "",
+                right_actions: "",
+                click_actions: "[next_page]",
+                deny_actions: "",
+            })
+        }
+        if slot == 18u8 {
+            return .Some(SlotDef {
+                page: 2u64,
+                item: "minecraft:arrow",
+                count: 1u8,
+                display_name: "Previous Page",
+                lore: "Return to page 1",
+                reqs: "",
+                left_actions: "",
+                right_actions: "",
+                click_actions: "[prev_page]",
+                deny_actions: "",
+            })
+        }
+        if slot == 14u8 {
+            return .Some(SlotDef {
+                page: 2u64,
+                item: "minecraft:paper",
+                count: 1u8,
+                display_name: "Menu Help",
+                lore: "Use /gui to open main menu\nUse /dm list to list menus",
+                reqs: "",
+                left_actions: "",
+                right_actions: "",
+                click_actions: "[message] Use /gui or /dm list.",
+                deny_actions: "",
+            })
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn has_custom_menu(ctx: xb_api.HotPluginContext, id: str) -> bool {
+    ctx.kv.contains(key_def(id))
+}
+
+priv fn get_menu_meta(ctx: xb_api.HotPluginContext, id: str) -> Option<MenuMeta> {
+    if ctx.kv.lookup(key_def(id)) is .Some(raw) {
+        if decode_menu_meta(id, raw) is .Some(meta) {
+            return .Some(meta)
+        }
+    }
+    builtin_menu_meta(id)
+}
+
+priv fn get_custom_slot_indices(ctx: xb_api.HotPluginContext, id: str) -> Vec<u8> {
+    let raw = ctx.kv.lookup(key_slots_list(id)) ?? ""
+    let tokens = parse_csv_tokens(raw)
+    let out: Vec<u8> = []
+    for i in 0u64..tokens.len() {
+        if parse_u64_safe(tokens[i]) is .Some(n) {
+            if n < 54u64 {
+                out.push(n.to_u8())
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn get_slot_for_page(ctx: xb_api.HotPluginContext, id: str, slot: u8, page: u64) -> Option<SlotDef> {
+    if has_custom_menu(ctx, id) {
+        if ctx.kv.lookup(key_slot(id, slot)) is .Some(raw) {
+            if decode_slot_def(raw) is .Some(sd) {
+                if sd.page == page || sd.page == 0u64 {
+                    return .Some(sd)
+                }
+            }
+        }
+        return .None
+    }
+    if id == DEFAULT_INFO_MENU_ID {
+        if slot == 22u8 {
+            return .Some(SlotDef {
+                page,
+                item: "minecraft:oak_door",
+                count: 1u8,
+                display_name: "Back to Main",
+                lore: "Return to the main menu",
+                reqs: "",
+                left_actions: "",
+                right_actions: "",
+                click_actions: "[open] main",
+                deny_actions: "",
+            })
+        }
+    }
+    if builtin_slot_def(id, slot) is .Some(sd) {
+        if sd.page == page {
+            return .Some(sd)
+        }
+    }
+    .None
+}
+
+priv fn menu_total_pages(ctx: xb_api.HotPluginContext, id: str) -> u64 {
+    if has_custom_menu(ctx, id) {
+        let slots = get_custom_slot_indices(ctx, id)
+        let max_page: u64 = 1u64
+        for i in 0u64..slots.len() {
+            if ctx.kv.lookup(key_slot(id, slots[i])) is .Some(raw) {
+                if decode_slot_def(raw) is .Some(sd) {
+                    if sd.page > max_page {
+                        max_page = sd.page
+                    }
+                }
+            }
+        }
+        return max_page
+    }
+    if id == DEFAULT_INFO_MENU_ID {
+        2u64
+    } else {
+        1u64
+    }
+}
+
+priv fn list_all_menu_ids(ctx: xb_api.HotPluginContext) -> Vec<str> {
+    let out: Vec<str> = [DEFAULT_MAIN_MENU_ID.clone(), DEFAULT_INFO_MENU_ID.clone()]
+    let custom_raw = ctx.kv.lookup(KEY_INDEX) ?? ""
+    let custom = parse_csv_tokens(custom_raw)
+    for i in 0u64..custom.len() {
+        let cid = custom[i].clone()
+        if !out.contains(cid) {
+            out.push(cid)
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn rebuild_alias_index(mut ctx: xb_api.HotPluginContext) {
+    // Clear existing alias entries from `ctx.kv` without aliasing `ctx.kv` during iteration.
+    let raw_keys = ctx.kv.keys_view()
+    let to_remove: Vec<str> = []
+    for i in 0u64..raw_keys.len() {
+        if raw_keys[i].starts_with(PREFIX_ALIAS) {
+            to_remove.push(xb_api.own_str(raw_keys[i]))
+        }
+    }
+    for i in 0u64..to_remove.len() {
+        let _ = ctx.kv.remove(to_remove[i])
+    }
+
+    let ids = list_all_menu_ids(ctx)
+    let count: i64 = 0i64
+    for i in 0u64..ids.len() {
+        if get_menu_meta(ctx, ids[i]) is .Some(meta) {
+            let aliases = parse_csv_tokens(meta.open_commands)
+            for j in 0u64..aliases.len() {
+                let norm = normalize_command_alias(aliases[j])
+                if !norm.is_empty() && !is_reserved_command(norm) {
+                    let ak = key_alias(norm)
+                    if !ctx.kv.contains(ak) {
+                        ctx.kv.insert(xb_api.own_str(ak), xb_api.own_str(meta.id))
+                        count += 1i64
+                    }
+                }
+            }
+        }
+    }
+    ctx.counters.insert(xb_api.own_str(KEY_ALIAS_COUNT), count)
+}
+
+priv fn lookup_alias_menu(ctx: xb_api.HotPluginContext, cmd_lower: str) -> Option<str> {
+    if alias_count(ctx) <= 0i64 {
+        return .None
+    }
+    ctx.kv.lookup(key_alias(cmd_lower))
+}
+
+/// Restores custom menu entries from host-persisted `ctx.persisted_data` into `ctx.kv`
+/// and rebuilds the dynamic command alias index.
+priv fn restore_from_persisted(mut ctx: xb_api.HotPluginContext) -> u64 {
+    // Clear existing custom menu entries in `ctx.kv` so deleted entries don't linger on reload.
+    let kv_raw = ctx.kv.keys_view()
+    let clear_keys: Vec<str> = []
+    for i in 0u64..kv_raw.len() {
+        let k = kv_raw[i]
+        if k == KEY_INDEX
+            || k.starts_with(PREFIX_DEF)
+            || k.starts_with(PREFIX_SLOT)
+            || k.starts_with(PREFIX_SLOTS) {
+            clear_keys.push(xb_api.own_str(k))
+        }
+    }
+    for i in 0u64..clear_keys.len() {
+        let _ = ctx.kv.remove(clear_keys[i])
+    }
+
+    // Copy persisted keys first to avoid borrowing `ctx.persisted_data` while mutating `ctx.kv`.
+    let p_raw = ctx.persisted_data.keys_view()
+    let copy_keys: Vec<str> = []
+    for i in 0u64..p_raw.len() {
+        let k = p_raw[i]
+        if k == KEY_INDEX
+            || k.starts_with(PREFIX_DEF)
+            || k.starts_with(PREFIX_SLOT)
+            || k.starts_with(PREFIX_SLOTS) {
+            copy_keys.push(xb_api.own_str(k))
+        }
+    }
+    for i in 0u64..copy_keys.len() {
+        let k = copy_keys[i].clone()
+        if ctx.persisted_data.lookup(k) is .Some(v) {
+            ctx.kv.insert(xb_api.own_str(k), xb_api.own_str(v))
+        }
+    }
+
+    rebuild_alias_index(mut ctx)
+    list_all_menu_ids(ctx).len()
+}
+
+priv fn save_kv_persisted(mut ctx: xb_api.HotPluginContext, key: str, value: str) {
+    ctx.kv.insert(xb_api.own_str(key), xb_api.own_str(value))
+    ctx.emit_save_plugin_data(key, value)
+}
+
+priv fn delete_kv_persisted(mut ctx: xb_api.HotPluginContext, key: str) {
+    let _ = ctx.kv.remove(key)
+    ctx.emit_delete_plugin_data(key)
+}
+
+priv fn create_custom_menu(
+    mut ctx: xb_api.HotPluginContext,
+    raw_id: str,
+    rows: u8,
+    title: str,
+    open_commands: str,
+    has_border: bool,
+) -> Option<str> {
+    let id = normalize_menu_id(raw_id)
+    if id.is_empty() {
+        return .None
+    }
+    let meta = MenuMeta {
+        id: id.clone(),
+        rows,
+        title: title.clone(),
+        open_commands: open_commands.clone(),
+        has_border,
+    }
+    save_kv_persisted(mut ctx, key_def(id), encode_menu_meta(meta))
+
+    let custom = parse_csv_tokens(ctx.kv.lookup(KEY_INDEX) ?? "")
+    if !custom.contains(id) {
+        custom.push(id.clone())
+        custom.sort()
+        save_kv_persisted(mut ctx, KEY_INDEX, std.text.join(custom, ","))
+    }
+    if !ctx.kv.contains(key_slots_list(id)) {
+        save_kv_persisted(mut ctx, key_slots_list(id), "")
+    }
+    rebuild_alias_index(mut ctx)
+    .Some(id)
+}
+
+priv fn set_custom_menu_slot(
+    mut ctx: xb_api.HotPluginContext,
+    id: str,
+    slot: u8,
+    sd: SlotDef,
+) -> bool {
+    if !has_custom_menu(ctx, id) {
+        return false
+    }
+    save_kv_persisted(mut ctx, key_slot(id, slot), encode_slot_def(sd))
+
+    let slot_s = "${slot.to_u64()}"
+    let slots = parse_csv_tokens(ctx.kv.lookup(key_slots_list(id)) ?? "")
+    if !slots.contains(slot_s) {
+        slots.push(slot_s)
+        save_kv_persisted(mut ctx, key_slots_list(id), std.text.join(slots, ","))
+    }
+    true
+}
+
+priv fn delete_custom_menu(mut ctx: xb_api.HotPluginContext, id: str) -> bool {
+    if !has_custom_menu(ctx, id) {
+        return false
+    }
+    let slots = get_custom_slot_indices(ctx, id)
+    for i in 0u64..slots.len() {
+        delete_kv_persisted(mut ctx, key_slot(id, slots[i]))
+    }
+    delete_kv_persisted(mut ctx, key_slots_list(id))
+    delete_kv_persisted(mut ctx, key_def(id))
+
+    let prev = parse_csv_tokens(ctx.kv.lookup(KEY_INDEX) ?? "")
+    let kept: Vec<str> = []
+    for i in 0u64..prev.len() {
+        if prev[i] != id {
+            kept.push(prev[i].clone())
+        }
+    }
+    if kept.is_empty() {
+        delete_kv_persisted(mut ctx, KEY_INDEX)
+    } else {
+        save_kv_persisted(mut ctx, KEY_INDEX, std.text.join(kept, ","))
+    }
+    rebuild_alias_index(mut ctx)
+    true
+}
+
+priv fn add_menu_alias(mut ctx: xb_api.HotPluginContext, id: str, raw_alias: str) -> Option<str> {
+    if !has_custom_menu(ctx, id) {
+        return .None
+    }
+    let alias = normalize_command_alias(raw_alias)
+    if alias.is_empty() || is_reserved_command(alias) {
+        return .None
+    }
+    let .Some(meta) = get_menu_meta(ctx, id) else { return .None }
+    let aliases = parse_csv_tokens(meta.open_commands)
+    if !aliases.contains(alias) {
+        aliases.push(alias.clone())
+    }
+    let updated = MenuMeta {
+        id: meta.id,
+        rows: meta.rows,
+        title: meta.title,
+        open_commands: std.text.join(aliases, ","),
+        has_border: meta.has_border,
+    }
+    save_kv_persisted(mut ctx, key_def(id), encode_menu_meta(updated))
+    rebuild_alias_index(mut ctx)
+    .Some(alias)
+}
+
+priv fn is_border_slot(rows: u8, slot: u8) -> bool {
+    let r = slot / 9u8
+    let c = slot % 9u8
+    r == 0u8 || r + 1u8 == rows || c == 0u8 || c == 8u8
+}
+
+/// Evaluates `;`-separated slot requirements (`world=...`, `gamemode=...`, `op[=N]`, with `!` negation).
+priv fn eval_requirements(reqs: str, viewer: ViewerInfo) -> bool {
+    let trimmed = reqs.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    let parts = trimmed.split(";")
+    for i in 0u64..parts.len() {
+        let token = parts[i].trim()
+        if token.is_empty() {
+            continue
+        }
+        let inverted = token.starts_with("!")
+        let body = if inverted {
+            token[1..token.len()].trim()
+        } else {
+            token
+        }
+        let lower = to_ascii_lower(body)
+        let matched = if lower.starts_with("world=") {
+            let expected = short_world_name(lower[6..lower.len()])
+            to_ascii_lower(short_world_name(viewer.world)) == expected
+        } else if lower.starts_with("gamemode=") {
+            let expected = lower[9..lower.len()].trim()
+            let cur_name = gamemode_name(viewer.gamemode)
+            let cur_num = "${viewer.gamemode.to_u64()}"
+            expected == cur_name || expected == cur_num
+        } else if lower == "op" {
+            viewer.op_level >= REQUIRED_OP_LEVEL
+        } else if lower.starts_with("op=") {
+            let min_op = parse_u64_safe(lower[3..lower.len()]) ?? REQUIRED_OP_LEVEL.to_u64()
+            viewer.op_level.to_u64() >= min_op
+        } else {
+            true
+        }
+        let pass = if inverted { !matched } else { matched }
+        if !pass {
+            return false
+        }
+    }
+    true
+}
+
+/// Opens menu `menu_id` at `requested_page` for `target_id`.
+/// Returns `true` if the menu exists and was emitted.
+priv fn open_menu(
+    mut ctx: xb_api.HotPluginContext,
+    target_id: u64,
+    menu_id: str,
+    requested_page: u64,
+    viewer_base: ViewerInfo,
+) -> bool {
+    let id = normalize_menu_id(menu_id)
+    if id.is_empty() {
+        return false
+    }
+    let .Some(meta) = get_menu_meta(ctx, id) else { return false }
+    let pages = menu_total_pages(ctx, id)
+    let page = if requested_page < 1u64 {
+        1u64
+    } else if requested_page > pages {
+        pages
+    } else {
+        requested_page
+    }
+    let viewer = ViewerInfo {
+        player: viewer_base.player.clone(),
+        world: viewer_base.world.clone(),
+        gamemode: viewer_base.gamemode,
+        op_level: viewer_base.op_level,
+        online: viewer_base.online,
+        page,
+        pages,
+    }
+    let title = expand_placeholders(meta.title, viewer)
+    set_open_state(mut ctx, target_id, id, page)
+    ctx.emit_open_chest_menu(target_id, id, title, meta.rows)
+
+    let total_slots = meta.rows * 9u8
+    for s in 0u8..total_slots {
+        if get_slot_for_page(ctx, id, s, page) is .Some(sd) {
+            let item = expand_placeholders(sd.item, viewer)
+            let display = expand_placeholders(sd.display_name, viewer)
+            let lore = expand_placeholders(sd.lore, viewer)
+            ctx.emit_set_menu_slot(target_id, id, s, item, sd.count, display, lore)
+        } else if meta.has_border && is_border_slot(meta.rows, s) {
+            ctx.emit_set_menu_slot(target_id, id, s, BORDER_MATERIAL, 1u8, " ", "")
+        }
+    }
+    true
+}
+
+priv fn select_actions_for_button(sd: SlotDef, click_button: i32) -> str {
+    if click_button == CLICK_LEFT && !sd.left_actions.trim().is_empty() {
+        return sd.left_actions.clone()
+    }
+    if click_button == CLICK_RIGHT && !sd.right_actions.trim().is_empty() {
+        return sd.right_actions.clone()
+    }
+    sd.click_actions.clone()
+}
+
+/// Runs a `;;`-separated sequence of menu click actions.
+priv fn run_action_list(
+    mut ctx: xb_api.HotPluginContext,
+    actor_id: u64,
+    menu_id: str,
+    page: u64,
+    pages: u64,
+    actions_raw: str,
+    viewer: ViewerInfo,
+) {
+    let trimmed = actions_raw.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    let parts = trimmed.split(";;")
+    for i in 0u64..parts.len() {
+        let raw = parts[i].trim()
+        if raw.is_empty() {
+            continue
+        }
+        let expanded = expand_placeholders(raw, viewer)
+        let action = expanded.trim()
+        let lower = to_ascii_lower(action)
+
+        if lower == "[close]" {
+            let _ = clear_open_state(mut ctx, actor_id)
+            ctx.emit_close_menu(actor_id)
+            continue
+        }
+        if lower == "[refresh]" {
+            let _ = open_menu(mut ctx, actor_id, menu_id, page, viewer)
+            continue
+        }
+        if lower == "[next_page]" || lower == "[nextpage]" {
+            let next_p = if page < pages { page + 1u64 } else { pages }
+            let _ = open_menu(mut ctx, actor_id, menu_id, next_p, viewer)
+            continue
+        }
+        if lower == "[prev_page]" || lower == "[prevpage]" || lower == "[previous_page]" {
+            let prev_p = if page > 1u64 { page - 1u64 } else { 1u64 }
+            let _ = open_menu(mut ctx, actor_id, menu_id, prev_p, viewer)
+            continue
+        }
+
+        if lower.starts_with("[message] ") {
+            let msg = action[10..action.len()].trim()
+            ctx.emit_message(actor_id, msg)
+            continue
+        }
+        if lower.starts_with("[msg] ") {
+            let msg = action[6..action.len()].trim()
+            ctx.emit_message(actor_id, msg)
+            continue
+        }
+        if lower.starts_with("[console] ") {
+            let raw_cmd = action[10..action.len()].trim()
+            let cmd = if raw_cmd.starts_with("/") {
+                raw_cmd[1..raw_cmd.len()].trim()
+            } else {
+                raw_cmd
+            }
+            if !cmd.is_empty() {
+                ctx.emit_run_console_command(cmd)
+            }
+            continue
+        }
+        if lower.starts_with("[open] ") {
+            let arg = action[7..action.len()].trim()
+            let (target_menu, page_raw) = split_first_token(arg)
+            let target_page = if page_raw.is_empty() {
+                1u64
+            } else {
+                parse_u64_safe(page_raw) ?? 1u64
+            }
+            if !open_menu(mut ctx, actor_id, target_menu, target_page, viewer) {
+                ctx.emit_message(actor_id, "[menus] Unknown menu: $target_menu")
+            }
+            continue
+        }
+    }
+}
+
+priv fn split_first_token(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ("", "")
+    }
+    try {
+        let idx = trimmed.find(" ")?
+        (trimmed[0..idx].clone(), trimmed[idx..trimmed.len()].trim())
+    } catch {
+        NotFound { .. } => (trimmed.clone(), ""),
+    }
+}
+
+/// Handles a click inside a tracked `xb_menus` chest GUI.
+priv fn handle_container_click(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let .Some(open_state) = get_open_state(ctx, ctx.actor_id) else {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if !ctx.menu_id.is_empty() && ctx.menu_id != open_state.menu_id {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    // Every click inside an active xb_menus GUI is cancelled to prevent item theft.
+    ctx.cancel_event = true
+
+    let .Some(meta) = get_menu_meta(ctx, open_state.menu_id) else {
+        let _ = clear_open_state(mut ctx, ctx.actor_id)
+        return xb_api.HOT_RET_CANCEL
+    }
+    let total_slots = (meta.rows * 9u8).to_i64()
+    if ctx.int_arg < 0i64 || ctx.int_arg >= total_slots {
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    let pages = menu_total_pages(ctx, open_state.menu_id)
+    let page = if open_state.page > pages { pages } else { open_state.page }
+    let slot = ctx.int_arg.to_u8()
+    let .Some(sd) = get_slot_for_page(ctx, open_state.menu_id, slot, page) else {
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    let viewer = ViewerInfo {
+        player: if ctx.actor_name.is_empty() { "Player" } else { ctx.actor_name.clone() },
+        world: ctx.world_name.clone(),
+        gamemode: ctx.actor_gamemode,
+        op_level: ctx.actor_op_level,
+        online: ctx.players_online,
+        page,
+        pages,
+    }
+
+    if !eval_requirements(sd.reqs, viewer) {
+        if !sd.deny_actions.trim().is_empty() {
+            run_action_list(mut ctx, ctx.actor_id, open_state.menu_id, page, pages, sd.deny_actions, viewer)
+        } else {
+            ctx.emit_message(ctx.actor_id, "[menus] You do not meet the requirements for this option.")
+        }
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    let actions = select_actions_for_button(sd, ctx.click_button)
+    run_action_list(mut ctx, ctx.actor_id, open_state.menu_id, page, pages, actions, viewer)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_container_close(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if get_open_state(ctx, ctx.actor_id) is .Some(open_state) {
+        if ctx.menu_id.is_empty() || ctx.menu_id == open_state.menu_id {
+            let _ = clear_open_state(mut ctx, ctx.actor_id)
+        }
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+/// Formats a compact human-readable label for a slot item ID (e.g. `minecraft:diamond` -> `diamond`).
+priv fn short_item_label(item_name: str) -> str {
+    if item_name.starts_with("minecraft:") {
+        item_name[10..item_name.len()].clone()
+    } else {
+        item_name.clone()
+    }
+}

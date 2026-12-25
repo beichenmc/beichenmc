@@ -1,0 +1,2234 @@
+/// Stage 6 rail networks, comparator analog output, chunk tracking, and pistons.
+namespace xb_server
+
+// ---------------------------------------------------------------------------
+// Rail, comparator analog, random-tick tracking, and spawner helpers
+// ---------------------------------------------------------------------------
+
+priv fn s6_state_name_is(srv: ServerState, state_id: u32, name: str) -> bool {
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(state_id) is .Some(srec) {
+            if reg.block_by_id(srec.block_id) is .Some(brec) {
+                return brec.name == name
+            }
+        }
+        return false
+    }
+    s6_block_name_for_state(srv, state_id) == name
+}
+
+priv fn s6_state_name_ends_with(srv: ServerState, state_id: u32, suffix: str) -> bool {
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(state_id) is .Some(srec) {
+            if reg.block_by_id(srec.block_id) is .Some(brec) {
+                return brec.name.ends_with(suffix)
+            }
+        }
+        return false
+    }
+    s6_block_name_for_state(srv, state_id).ends_with(suffix)
+}
+
+/// Reads the block state's `facing` property as a `Direction` index (the
+/// semantics table only caches facing for a few block kinds, so hoppers and
+/// other directional block entities must read the property itself).
+priv fn s6_facing_index_of_state(srv: ServerState, state_id: u32) -> u8 {
+    if s6_prop_value(srv, state_id, "facing") is .Some(raw) {
+        if raw == "down" { return 0u8 }
+        if raw == "up" { return 1u8 }
+        if raw == "north" { return 2u8 }
+        if raw == "south" { return 3u8 }
+        if raw == "west" { return 4u8 }
+        if raw == "east" { return 5u8 }
+    }
+    0u8
+}
+
+priv fn s6_prop_value(srv: ServerState, state_id: u32, key: str) -> Option<str> {
+    if srv.block_registry is .Some(reg) {
+        if reg.state_props(state_id) is .Some(props) {
+            let pv = props.view_of()
+            for i in 0..pv.len() {
+                if pv[i].0 == key {
+                    return .Some(pv[i].1.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn s6_prop_i32(srv: ServerState, state_id: u32, key: str) -> i32 {
+    if s6_prop_value(srv, state_id, key) is .Some(raw) {
+        let parsed = std.num.parse_u64(raw) catch {
+            Malformed => 0u64,
+            std.Overflow => 0u64,
+        }
+        return parsed.to_i32()
+    }
+    0i32
+}
+
+priv fn s6_prop_bool(srv: ServerState, state_id: u32, key: str) -> bool {
+    if s6_prop_value(srv, state_id, key) is .Some(raw) {
+        return raw == "true"
+    }
+    false
+}
+
+priv fn s6_state_with_prop(
+    srv: ServerState,
+    state_id: u32,
+    key: str,
+    val: str,
+) -> Option<u32> {
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(state_id) is .Some(srec) {
+            if reg.block_by_id(srec.block_id) is .Some(brec) {
+                if reg.state_props(state_id) is .Some(props) {
+                    let map: Map<str, str> = Map.new()
+                    let pv = props.view_of()
+                    for i in 0..pv.len() {
+                        map.insert(pv[i].0.clone(), pv[i].1.clone())
+                    }
+                    map.insert(key.clone(), val.clone())
+                    return reg.state_from_name_and_props(brec.name, map)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn s6_apply_block_state(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    new_state: u32,
+) needs { xb_net.NetTransport } {
+    let old_state = srv.world.get_block(pos)
+    if old_state == new_state {
+        return
+    }
+    let _ = srv.world.set_block_checked(pos, new_state)
+    stage6_update_light_for_change(mut srv, pos, old_state, new_state)
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    srv.stage6.block_updates_pending = true
+}
+
+// --- Rails ---------------------------------------------------------------
+
+priv fn s6_name_rail_kind(name: str) -> u8 {
+    if name == "minecraft:rail" { return 1u8 }
+    if name == "minecraft:powered_rail" { return 2u8 }
+    if name == "minecraft:detector_rail" { return 3u8 }
+    if name == "minecraft:activator_rail" { return 4u8 }
+    0u8
+}
+
+// 0 = not a rail, 1 = rail, 2 = powered_rail, 3 = detector_rail, 4 = activator_rail
+priv fn s6_rail_kind(srv: ServerState, state_id: u32) -> u8 {
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(state_id) is .Some(srec) {
+            if reg.block_by_id(srec.block_id) is .Some(brec) {
+                return s6_name_rail_kind(brec.name)
+            }
+        }
+        return 0u8
+    }
+    s6_name_rail_kind(s6_block_name_for_state(srv, state_id))
+}
+
+priv fn s6_rail_is_rail(srv: ServerState, state_id: u32) -> bool {
+    s6_rail_kind(srv, state_id) != 0u8
+}
+
+priv fn s6_rail_shape(srv: ServerState, state_id: u32) -> str {
+    if s6_prop_value(srv, state_id, "shape") is .Some(v) {
+        return v
+    }
+    "north_south"
+}
+
+priv fn s6_rail_conn_offsets(shape: str) -> ((i32, i32, i32), (i32, i32, i32)) {
+    if shape == "east_west" {
+        ((-1, 0, 0), (1, 0, 0))
+    } else if shape == "ascending_east" {
+        ((-1, 0, 0), (1, 1, 0))
+    } else if shape == "ascending_west" {
+        ((-1, 1, 0), (1, 0, 0))
+    } else if shape == "ascending_north" {
+        ((0, 1, -1), (0, 0, 1))
+    } else if shape == "ascending_south" {
+        ((0, 0, -1), (0, 1, 1))
+    } else if shape == "south_east" {
+        ((1, 0, 0), (0, 0, 1))
+    } else if shape == "south_west" {
+        ((-1, 0, 0), (0, 0, 1))
+    } else if shape == "north_west" {
+        ((-1, 0, 0), (0, 0, -1))
+    } else if shape == "north_east" {
+        ((1, 0, 0), (0, 0, -1))
+    } else {
+        ((0, 0, -1), (0, 0, 1))
+    }
+}
+
+priv fn s6_rail_conns(_srv: ServerState, x: i32, y: i32, z: i32, shape: str) -> Vec<(i32, i32, i32)> {
+    let conns: Vec<(i32, i32, i32)> = Vec.with_capacity(2u64)
+    let (a, b) = s6_rail_conn_offsets(shape)
+    conns.push((x + a.0, y + a.1, z + a.2))
+    conns.push((x + b.0, y + b.1, z + b.2))
+    conns
+}
+
+priv fn s6_rail_conns_connect_to_xz(conns: Vec<(i32, i32, i32)>, tx: i32, tz: i32) -> bool {
+    for i in 0..conns.len() {
+        let c = conns[i]
+        if c.0 == tx && c.2 == tz {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s6_rail_get_rail(
+    srv: ServerState,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<(i32, i32, i32, u32)> {
+    let st0 = srv.world.get_block(xb_math.BlockPos.new(x, y, z))
+    if s6_rail_is_rail(srv, st0) {
+        return .Some((x, y, z, st0))
+    }
+    let st1 = srv.world.get_block(xb_math.BlockPos.new(x, y + 1, z))
+    if s6_rail_is_rail(srv, st1) {
+        return .Some((x, y + 1, z, st1))
+    }
+    let st2 = srv.world.get_block(xb_math.BlockPos.new(x, y - 1, z))
+    if s6_rail_is_rail(srv, st2) {
+        return .Some((x, y - 1, z, st2))
+    }
+    .None
+}
+
+priv fn s6_rail_remove_soft_connections(
+    srv: ServerState,
+    sx: i32,
+    sz: i32,
+    mut conns: Vec<(i32, i32, i32)>,
+) {
+    let i: u64 = 0u64
+    while i < conns.len() {
+        let cp = conns[i]
+        if s6_rail_get_rail(srv, cp.0, cp.1, cp.2) is .Some(rail) {
+            let rx = rail.0
+            let ry = rail.1
+            let rz = rail.2
+            let rstate = rail.3
+            let rshape = s6_rail_shape(srv, rstate)
+            let rconns = s6_rail_conns(srv, rx, ry, rz, rshape)
+            if s6_rail_conns_connect_to_xz(rconns, sx, sz) {
+                conns[i] = (rx, ry, rz)
+                i += 1u64
+            } else {
+                let _ = try { conns.remove(i)? } catch { NotFound { .. } => (0i32, 0i32, 0i32) }
+            }
+        } else {
+            let _ = try { conns.remove(i)? } catch { NotFound { .. } => (0i32, 0i32, 0i32) }
+        }
+    }
+}
+
+priv fn s6_rail_has_neighbor_rail(
+    srv: ServerState,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+    sx: i32,
+    sz: i32,
+) -> bool {
+    if s6_rail_get_rail(srv, tx, ty, tz) is .Some(rail) {
+        let rx = rail.0
+        let ry = rail.1
+        let rz = rail.2
+        let rstate = rail.3
+        let rshape = s6_rail_shape(srv, rstate)
+        let rconns = s6_rail_conns(srv, rx, ry, rz, rshape)
+        s6_rail_remove_soft_connections(srv, rx, rz, mut rconns)
+        if s6_rail_conns_connect_to_xz(rconns, sx, sz) {
+            return true
+        }
+        return rconns.len() != 2u64
+    }
+    false
+}
+
+priv fn s6_rail_set_shape(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state_id: u32,
+    shape: str,
+) -> bool needs { xb_net.NetTransport } {
+    if s6_state_with_prop(srv, state_id, "shape", shape) is .Some(next_state) {
+        if next_state != state_id {
+            s6_apply_block_state(mut srv, pos, next_state)
+            return true
+        }
+    }
+    false
+}
+
+priv fn s6_rail_connect_to(
+    mut srv: ServerState,
+    rx: i32,
+    ry: i32,
+    rz: i32,
+    rstate: u32,
+    straight: bool,
+    mut conns: Vec<(i32, i32, i32)>,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+    depth: u32,
+) needs { xb_net.NetTransport } {
+    if depth > 64u32 {
+        return
+    }
+    conns.push((tx, ty, tz))
+    let n = s6_rail_conns_connect_to_xz(conns, rx, rz - 1)
+    let s = s6_rail_conns_connect_to_xz(conns, rx, rz + 1)
+    let w = s6_rail_conns_connect_to_xz(conns, rx - 1, rz)
+    let e = s6_rail_conns_connect_to_xz(conns, rx + 1, rz)
+    let shape: str = ""
+    if n || s { shape = "north_south" }
+    if w || e { shape = "east_west" }
+    if !straight {
+        if s && e && !n && !w { shape = "south_east" }
+        if s && w && !n && !e { shape = "south_west" }
+        if n && w && !s && !e { shape = "north_west" }
+        if n && e && !s && !w { shape = "north_east" }
+    }
+    if shape == "north_south" {
+        if s6_rail_is_rail(srv, srv.world.get_block(xb_math.BlockPos.new(rx, ry + 1, rz - 1))) { shape = "ascending_north" }
+        if s6_rail_is_rail(srv, srv.world.get_block(xb_math.BlockPos.new(rx, ry + 1, rz + 1))) { shape = "ascending_south" }
+    }
+    if shape == "east_west" {
+        if s6_rail_is_rail(srv, srv.world.get_block(xb_math.BlockPos.new(rx + 1, ry + 1, rz))) { shape = "ascending_east" }
+        if s6_rail_is_rail(srv, srv.world.get_block(xb_math.BlockPos.new(rx - 1, ry + 1, rz))) { shape = "ascending_west" }
+    }
+    let final_shape = if shape == "" { "north_south" } else { shape }
+    let _ = s6_rail_set_shape(mut srv, xb_math.BlockPos.new(rx, ry, rz), rstate, final_shape)
+    s6_rail_enqueue_near(mut srv, xb_math.BlockPos.new(rx, ry, rz))
+}
+
+priv fn s6_rail_enqueue(mut srv: ServerState, pos: xb_math.BlockPos) {
+    if srv.stage6.rail_dirty_buf.len() < 512u64 {
+        srv.stage6.rail_dirty_buf.push(pos)
+    }
+}
+
+priv fn s6_rail_enqueue_near(mut srv: ServerState, pos: xb_math.BlockPos) {
+    s6_rail_enqueue(mut srv, pos)
+    s6_rail_enqueue(mut srv, pos.offset(1, 0, 0))
+    s6_rail_enqueue(mut srv, pos.offset(-1, 0, 0))
+    s6_rail_enqueue(mut srv, pos.offset(0, 0, 1))
+    s6_rail_enqueue(mut srv, pos.offset(0, 0, -1))
+    s6_rail_enqueue(mut srv, pos.offset(0, 1, 0))
+    s6_rail_enqueue(mut srv, pos.offset(0, -1, 0))
+}
+
+priv fn s6_rail_place(
+    mut srv: ServerState,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+    first: bool,
+    default_shape: str,
+    depth: u32,
+) needs { xb_net.NetTransport } {
+    if depth > 64u32 {
+        return
+    }
+    let kind = s6_rail_kind(srv, state_id)
+    let straight = kind != 1u8
+    let n = s6_rail_has_neighbor_rail(srv, x, y, z - 1, x, z)
+    let s = s6_rail_has_neighbor_rail(srv, x, y, z + 1, x, z)
+    let w = s6_rail_has_neighbor_rail(srv, x - 1, y, z, x, z)
+    let e = s6_rail_has_neighbor_rail(srv, x + 1, y, z, x, z)
+    let shape: str = ""
+    let ns = n || s
+    let we = w || e
+    if ns && !we { shape = "north_south" }
+    if we && !ns { shape = "east_west" }
+    let se = s && e
+    let sw = s && w
+    let ne = n && e
+    let nw = n && w
+    if !straight {
+        if se && !n && !w { shape = "south_east" }
+        if sw && !n && !e { shape = "south_west" }
+        if nw && !s && !e { shape = "north_west" }
+        if ne && !s && !w { shape = "north_east" }
+    }
+    if shape == "" {
+        if ns && we { shape = default_shape.clone() }
+        else if ns { shape = "north_south" }
+        else if we { shape = "east_west" }
+        if !straight {
+            if s6_has_neighbor_signal_with_rails(srv, xb_math.BlockPos.new(x, y, z)) {
+                if se { shape = "south_east" }
+                if sw { shape = "south_west" }
+                if ne { shape = "north_east" }
+                if nw { shape = "north_west" }
+            } else {
+                if nw { shape = "north_west" }
+                if ne { shape = "north_east" }
+                if sw { shape = "south_west" }
+                if se { shape = "south_east" }
+            }
+        }
+    }
+    if shape == "north_south" {
+        if s6_rail_is_rail(srv, srv.world.get_block(xb_math.BlockPos.new(x, y + 1, z - 1))) { shape = "ascending_north" }
+        if s6_rail_is_rail(srv, srv.world.get_block(xb_math.BlockPos.new(x, y + 1, z + 1))) { shape = "ascending_south" }
+    }
+    if shape == "east_west" {
+        if s6_rail_is_rail(srv, srv.world.get_block(xb_math.BlockPos.new(x + 1, y + 1, z))) { shape = "ascending_east" }
+        if s6_rail_is_rail(srv, srv.world.get_block(xb_math.BlockPos.new(x - 1, y + 1, z))) { shape = "ascending_west" }
+    }
+    let final_shape = if shape == "" { default_shape.clone() } else { shape }
+    let conns = s6_rail_conns(srv, x, y, z, final_shape)
+    let next_state_opt = s6_state_with_prop(srv, state_id, "shape", final_shape)
+    let stored = srv.world.get_block(xb_math.BlockPos.new(x, y, z))
+    let changed = if next_state_opt is .Some(ns_state) {
+        if first || stored != ns_state {
+            s6_apply_block_state(mut srv, xb_math.BlockPos.new(x, y, z), ns_state)
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if changed {
+        for i in 0..conns.len() {
+            let cp = conns[i]
+            if s6_rail_get_rail(srv, cp.0, cp.1, cp.2) is .Some(rail) {
+                let rx = rail.0
+                let ry = rail.1
+                let rz = rail.2
+                let rstate = rail.3
+                let rkind = s6_rail_kind(srv, rstate)
+                let rstraight = rkind != 1u8
+                let rshape = s6_rail_shape(srv, rstate)
+                let rconns = s6_rail_conns(srv, rx, ry, rz, rshape)
+                s6_rail_remove_soft_connections(srv, rx, rz, mut rconns)
+                if s6_rail_conns_connect_to_xz(rconns, x, z) || rconns.len() != 2u64 {
+                    s6_rail_connect_to(mut srv, rx, ry, rz, rstate, rstraight, mut rconns, x, y, z, depth + 1u32)
+                }
+            }
+        }
+    }
+}
+
+priv fn s6_rail_should_be_removed(srv: ServerState, pos: xb_math.BlockPos, shape: str) -> bool {
+    let below = srv.world.get_block(pos.offset(0, -1, 0))
+    if !srv.stage6.blocks.meta(below).solid_support {
+        return true
+    }
+    if shape == "ascending_east" {
+        let st = srv.world.get_block(pos.offset(1, 0, 0))
+        return !srv.stage6.blocks.meta(st).solid_support
+    }
+    if shape == "ascending_west" {
+        let st = srv.world.get_block(pos.offset(-1, 0, 0))
+        return !srv.stage6.blocks.meta(st).solid_support
+    }
+    if shape == "ascending_north" {
+        let st = srv.world.get_block(pos.offset(0, 0, -1))
+        return !srv.stage6.blocks.meta(st).solid_support
+    }
+    if shape == "ascending_south" {
+        let st = srv.world.get_block(pos.offset(0, 0, 1))
+        return !srv.stage6.blocks.meta(st).solid_support
+    }
+    false
+}
+
+priv fn s6_has_neighbor_signal_with_rails(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    if xb_redstone.has_neighbor_signal(srv.stage6.redstone, srv.world, pos) {
+        return true
+    }
+    for di in 0..6 {
+        let d = match di {
+            0 => xb_math.Direction.Down,
+            1 => xb_math.Direction.Up,
+            2 => xb_math.Direction.North,
+            3 => xb_math.Direction.South,
+            4 => xb_math.Direction.West,
+            _ => xb_math.Direction.East,
+        }
+        let npos = pos.offset_dir(d, 1)
+        let nst = srv.world.get_block(npos)
+        if s6_rail_kind(srv, nst) == 3u8 && s6_prop_bool(srv, nst, "powered") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s6_rail_find_powered_rail_signal(
+    srv: ServerState,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+    own_kind: u8,
+    forward: bool,
+    depth: i32,
+) -> bool {
+    if depth >= 8 {
+        return false
+    }
+    let nx: i32 = x
+    let ny: i32 = y
+    let nz: i32 = z
+    let check_below = true
+    let shape = s6_rail_shape(srv, state_id)
+    let dir_shape = shape.clone()
+    if shape == "north_south" {
+        if forward { nz = z + 1 } else { nz = z - 1 }
+    } else if shape == "east_west" {
+        if forward { nx = x - 1 } else { nx = x + 1 }
+    } else if shape == "ascending_east" {
+        if forward {
+            nx = x - 1
+        } else {
+            nx = x + 1
+            ny = y + 1
+            check_below = false
+        }
+        dir_shape = "east_west"
+    } else if shape == "ascending_west" {
+        if forward {
+            nx = x - 1
+            ny = y + 1
+            check_below = false
+        } else {
+            nx = x + 1
+        }
+        dir_shape = "east_west"
+    } else if shape == "ascending_north" {
+        if forward {
+            nz = z + 1
+        } else {
+            nz = z - 1
+            ny = y + 1
+            check_below = false
+        }
+        dir_shape = "north_south"
+    } else if shape == "ascending_south" {
+        if forward {
+            nz = z + 1
+            ny = y + 1
+            check_below = false
+        } else {
+            nz = z - 1
+        }
+        dir_shape = "north_south"
+    }
+    if s6_rail_same_with_power(srv, nx, ny, nz, own_kind, forward, depth, dir_shape) {
+        return true
+    }
+    check_below && s6_rail_same_with_power(srv, nx, ny - 1, nz, own_kind, forward, depth, dir_shape)
+}
+
+priv fn s6_rail_same_with_power(
+    srv: ServerState,
+    x: i32,
+    y: i32,
+    z: i32,
+    own_kind: u8,
+    forward: bool,
+    depth: i32,
+    dir_shape: str,
+) -> bool {
+    let state = srv.world.get_block(xb_math.BlockPos.new(x, y, z))
+    if s6_rail_kind(srv, state) != own_kind {
+        return false
+    }
+    let mine = s6_rail_shape(srv, state)
+    let perpendicular = (dir_shape == "east_west"
+            && (mine == "north_south" || mine == "ascending_north" || mine == "ascending_south"))
+        || (dir_shape == "north_south"
+            && (mine == "east_west" || mine == "ascending_east" || mine == "ascending_west"))
+    if perpendicular || !s6_prop_bool(srv, state, "powered") {
+        return false
+    }
+    if s6_has_neighbor_signal_with_rails(srv, xb_math.BlockPos.new(x, y, z)) {
+        return true
+    }
+    s6_rail_find_powered_rail_signal(srv, x, y, z, state, own_kind, forward, depth + 1)
+}
+
+priv fn s6_rail_powered_update_state(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state_id: u32,
+    depth: u32,
+) needs { xb_net.NetTransport } {
+    if depth > 64u32 {
+        return
+    }
+    let kind = s6_rail_kind(srv, state_id)
+    if kind != 2u8 && kind != 4u8 {
+        return
+    }
+    let is_powered = s6_prop_bool(srv, state_id, "powered")
+    let should = s6_has_neighbor_signal_with_rails(srv, pos)
+        || s6_rail_find_powered_rail_signal(srv, pos.x, pos.y, pos.z, state_id, kind, true, 0)
+        || s6_rail_find_powered_rail_signal(srv, pos.x, pos.y, pos.z, state_id, kind, false, 0)
+    if should != is_powered {
+        let val = if should { "true" } else { "false" }
+        if s6_state_with_prop(srv, state_id, "powered", val) is .Some(next_state) {
+            s6_apply_block_state(mut srv, pos, next_state)
+            s6_rail_enqueue_near(mut srv, pos)
+            let shape = s6_rail_shape(srv, next_state)
+            if shape.starts_with("ascending_") {
+                s6_rail_enqueue_near(mut srv, pos.offset(0, 1, 0))
+            }
+            // Powered/activator rail changes do not emit a redstone signal, but
+            // adjacent rails must re-evaluate their powered state.
+            let conns = s6_rail_conns(srv, pos.x, pos.y, pos.z, shape)
+            for i in 0..conns.len() {
+                let c = conns[i]
+                s6_rail_enqueue(mut srv, xb_math.BlockPos.new(c.0, c.1, c.2))
+            }
+        }
+    }
+}
+
+priv fn s6_detector_should_press(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    let min_x = pos.x.to_f64()
+    let max_x = min_x + 1.0
+    let min_y = pos.y.to_f64()
+    let max_y = min_y + 1.0
+    let min_z = pos.z.to_f64()
+    let max_z = min_z + 1.0
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        if !player_in_active_dim(srv, ids[i]) { continue }
+        if srv.sessions.get_view(ids[i]) is .Some(s) {
+            if s.vitals.dead {
+                continue
+            }
+            if s.x + 0.3 >= min_x && s.x - 0.3 <= max_x
+                && s.z + 0.3 >= min_z && s.z - 0.3 <= max_z
+                && s.y + 1.8 >= min_y && s.y <= max_y + 1.0 {
+                return true
+            }
+        }
+    }
+    let v = srv.stage8.mobs.hot.view_of()
+    let n = srv.stage8.mobs.hot.len()
+    for i in 0..n {
+        if !v.alive[i] || !in_active_dim(srv, v.entity_id[i].cast_signed()) {
+            continue
+        }
+        if xb_mobs.MobKind.from_id(v.kind_id[i]) is .Some(kind) {
+            let spec = xb_mobs.mob_spec(kind)
+            let hw = spec.width * 0.5
+            let mx = v.x[i]
+            let my = v.y[i]
+            let mz = v.z[i]
+            if mx + hw >= min_x && mx - hw <= max_x
+                && mz + hw >= min_z && mz - hw <= max_z
+                && my + spec.height >= min_y && my <= max_y + 1.0 {
+                return true
+            }
+        }
+    }
+    let ev = srv.entities.rows.view_of()
+    let en = srv.entities.rows.len()
+    for i in 0..en {
+        if !ev.alive[i] {
+            continue
+        }
+        let hw = ev.half_w[i]
+        let mx = ev.x[i]
+        let my = ev.y[i]
+        let mz = ev.z[i]
+        if mx + hw >= min_x && mx - hw <= max_x
+            && mz + hw >= min_z && mz - hw <= max_z
+            && my + ev.height[i] >= min_y && my <= max_y + 1.0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s6_detector_check_pressed(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    state_id: u32,
+) needs { xb_net.NetTransport } {
+    let below = srv.world.get_block(pos.offset(0, -1, 0))
+    if !srv.stage6.blocks.meta(below).solid_support {
+        return
+    }
+    let now_state = srv.world.get_block(pos)
+    if s6_rail_kind(srv, now_state) != 3u8 {
+        return
+    }
+    let was = s6_prop_bool(srv, state_id, "powered")
+    let should = s6_detector_should_press(srv, pos)
+    let pkey = pos.pack_long()
+    let _ = srv.stage6.detector_checked.insert(pkey)
+    if should != was {
+        let val = if should { "true" } else { "false" }
+        if s6_state_with_prop(srv, now_state, "powered", val) is .Some(next_state) {
+            s6_apply_block_state(mut srv, pos, next_state)
+            srv.stage6.detector_rails.insert(pkey, should)
+            if s6_live_ensure(mut srv) {
+                s6_live_on_block_mutated(mut srv, pos, now_state, next_state)
+            } else {
+                srv.stage6.redstone.notify_block_changed(mut srv.world, pos, srv.tick)
+                srv.stage6.redstone.notify_block_changed(mut srv.world, pos.offset(0, -1, 0), srv.tick)
+                s6_rail_enqueue_near(mut srv, pos)
+            }
+        }
+    } else {
+        srv.stage6.detector_rails.insert(pkey, should)
+    }
+    // `DetectorRailBlock.checkPressed`: a pressed rail re-schedules itself in 20 ticks;
+    // `LevelTicks` deduplicates on `(pos, block)`.
+    if should && !srv.stage6.detector_tick_due.contains(pkey) {
+        srv.stage6.detector_tick_due.insert(pkey, srv.tick + 20u64)
+    }
+}
+
+priv fn s6_rails_on_block_changed(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    old_state: u32,
+    new_state: u32,
+) needs { xb_net.NetTransport } {
+    let old_kind = s6_rail_kind(srv, old_state)
+    let new_kind = s6_rail_kind(srv, new_state)
+    if new_kind != 0u8 && old_kind != new_kind {
+        let default_shape = if s6_state_name_is(srv, new_state, "minecraft:rail") {
+            "north_south"
+        } else {
+            s6_rail_shape(srv, new_state)
+        }
+        s6_rail_place(mut srv, pos.x, pos.y, pos.z, new_state, true, default_shape, 1u32)
+        let placed_state = srv.world.get_block(pos)
+        if s6_rail_is_rail(srv, placed_state) {
+            let shape = s6_rail_shape(srv, placed_state)
+            if s6_rail_should_be_removed(srv, pos, shape) {
+                let drop_state = placed_state
+                let air_id = srv.stage6.blocks.ids.air
+                let _ = srv.world.set_block_checked(pos, air_id)
+                stage6_update_light_for_change(mut srv, pos, drop_state, air_id)
+                stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+                srv.stage6.block_updates_pending = true
+                stage6_spawn_falling_drop(mut srv, pos, drop_state)
+                let _ = srv.stage6.detector_rails.remove(pos.pack_long())
+                let _ = srv.stage6.analog_blocks.remove(pos.pack_long())
+                srv.stage6.redstone.notify_block_changed(mut srv.world, pos, srv.tick)
+            } else if new_kind == 2u8 || new_kind == 4u8 {
+                s6_rail_powered_update_state(mut srv, pos, placed_state, 1u32)
+            } else if new_kind == 3u8 {
+                s6_detector_check_pressed(mut srv, pos, placed_state)
+            }
+        }
+        if new_kind == 1u8 {
+            s6_rail_enqueue_near(mut srv, pos)
+        }
+    } else if old_kind != 0u8 && new_kind == 0u8 {
+        // Removal: refresh rails that connected to this position.
+        if old_kind == 3u8 {
+            let _ = srv.stage6.detector_rails.remove(pos.pack_long())
+            srv.stage6.redstone.notify_block_changed(mut srv.world, pos, srv.tick)
+        }
+        if old_kind != 1u8 {
+            s6_rail_enqueue_near(mut srv, pos)
+        } else {
+            s6_rail_enqueue(mut srv, pos.offset(0, 1, 0))
+            s6_rail_enqueue(mut srv, pos.offset(0, -1, 0))
+            s6_rail_enqueue(mut srv, pos.offset(1, 0, 0))
+            s6_rail_enqueue(mut srv, pos.offset(-1, 0, 0))
+            s6_rail_enqueue(mut srv, pos.offset(0, 0, 1))
+            s6_rail_enqueue(mut srv, pos.offset(0, 0, -1))
+        }
+    } else {
+        s6_rail_enqueue_near(mut srv, pos)
+    }
+}
+
+priv fn s6_process_rail_queue(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage6.rail_dirty_buf.is_empty() {
+        return
+    }
+    let queue = std.mem.replace(mut srv.stage6.rail_dirty_buf, [])
+    let idx: u64 = 0u64
+    let processed: u64 = 0u64
+    while idx < queue.len() && processed < 512u64 {
+        let p = queue[idx]
+        idx += 1u64
+        processed += 1u64
+        let st = srv.world.get_block(p)
+        let kind = s6_rail_kind(srv, st)
+        if kind == 0u8 {
+            continue
+        }
+        if kind == 1u8 {
+            let cur_shape = s6_rail_shape(srv, st)
+            s6_rail_place(mut srv, p.x, p.y, p.z, st, false, cur_shape, 1u32)
+        } else if kind == 2u8 || kind == 4u8 {
+            s6_rail_powered_update_state(mut srv, p, st, 1u32)
+        }
+        // Detector rails only react to carts and to their own scheduled tick.
+        if !srv.stage6.rail_dirty_buf.is_empty() && queue.len() < 1024u64 {
+            let more = std.mem.replace(mut srv.stage6.rail_dirty_buf, [])
+            for i in 0..more.len() {
+                queue.push(more[i])
+            }
+            more.clear()
+            srv.stage6.rail_dirty_buf = move more
+        }
+    }
+    queue.clear()
+    srv.stage6.rail_dirty_buf = move queue
+}
+
+// --- Comparator analog output --------------------------------------------
+
+priv fn s6_name_is_analog(name: str) -> bool {
+    if name == "minecraft:cake" || name == "minecraft:end_portal_frame" || name == "minecraft:composter"
+        || name == "minecraft:cauldron" || name == "minecraft:water_cauldron"
+        || name == "minecraft:lava_cauldron" || name == "minecraft:powder_snow_cauldron"
+        || name == "minecraft:jukebox" || name == "minecraft:chiseled_bookshelf"
+        || name == "minecraft:beehive" || name == "minecraft:bee_nest"
+        || name == "minecraft:respawn_anchor" || name == "minecraft:decorated_pot"
+        || name == "minecraft:lectern" || name == "minecraft:crafter"
+        || name == "minecraft:command_block" || name == "minecraft:chain_command_block"
+        || name == "minecraft:repeating_command_block" || name == "minecraft:sculk_sensor"
+        || name == "minecraft:calibrated_sculk_sensor" || name == "minecraft:creaking_heart"
+        || name == "minecraft:detector_rail" || name == "minecraft:chest"
+        || name == "minecraft:trapped_chest" || name == "minecraft:barrel"
+        || name == "minecraft:hopper" || name == "minecraft:brewing_stand"
+        || name == "minecraft:dispenser" || name == "minecraft:dropper"
+        || name == "minecraft:furnace" || name == "minecraft:blast_furnace"
+        || name == "minecraft:smoker" || name == "minecraft:shulker_box" {
+        return true
+    }
+    if name.ends_with("candle_cake") || name.ends_with("copper_bulb")
+        || name.ends_with("copper_golem_statue") || name.ends_with("_shelf")
+        || name.ends_with("copper_chest") || name.ends_with("_shulker_box") {
+        return true
+    }
+    false
+}
+
+priv fn s6_state_is_analog(srv: ServerState, state_id: u32) -> bool {
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(state_id) is .Some(srec) {
+            if reg.block_by_id(srec.block_id) is .Some(brec) {
+                return s6_name_is_analog(brec.name)
+            }
+        }
+        return false
+    }
+    s6_name_is_analog(s6_block_name_for_state(srv, state_id))
+}
+
+priv fn s6_container_fill_sum(c: xb_block_entities.ContainerBe) -> (f32, bool) {
+    let slots = c.slots.view_of()
+    let sum: f32 = 0.0f32
+    let non_empty = false
+    for i in 0..slots.len() {
+        let s = slots[i]
+        if !xb_menu.is_empty(s) {
+            let cap = if s.max_stack == 0u8 { 1u8 } else { s.max_stack }
+            sum += s.count.to_f32() / cap.to_f32()
+            non_empty = true
+        }
+    }
+    (sum, non_empty)
+}
+
+priv fn s6_signal_from_fill(sum: f32, slots: u64) -> u8 {
+    if slots == 0u64 {
+        return 0u8
+    }
+    let avg = sum / slots.to_f32()
+    let raw = xb_math.floor_f32(avg * 14.0f32) + 1
+    if raw < 0 { 0u8 } else if raw > 15 { 15u8 } else { raw.to_u8() }
+}
+
+priv fn s6_chest_connected_dir(srv: ServerState, state_id: u32) -> (i32, i32, i32) {
+    let ty = match s6_prop_value(srv, state_id, "type") {
+        .Some(v) => v,
+        .None => "single",
+    }
+    if ty != "left" && ty != "right" {
+        return (0, 0, 0)
+    }
+    let facing = match s6_prop_value(srv, state_id, "facing") {
+        .Some(v) => v,
+        .None => "north",
+    }
+    // Facing direction -> clockwise for left, counter-clockwise for right.
+    let dir: (i32, i32, i32) = if facing == "north" {
+        (1, 0, 0)
+    } else if facing == "east" {
+        (0, 0, 1)
+    } else if facing == "south" {
+        (-1, 0, 0)
+    } else {
+        (0, 0, -1)
+    }
+    // Clockwise: north->east (1,0,0), east->south (0,0,1), south->west (-1,0,0), west->north (0,0,-1).
+    // Counter-clockwise is the negative.
+    if ty == "left" {
+        dir
+    } else {
+        (-dir.0, 0, -dir.2)
+    }
+}
+
+/// Number of slots for a minecart container item name (`hopper_minecart` = 5,
+/// chest = 27).
+pub fn s6_cart_slot_count_for_name(name: str) -> u64 {
+    if name == "minecraft:hopper_minecart" { 5u64 } else { 27u64 }
+}
+
+/// Ensures a cart container inventory exists for entity `eid`.
+pub fn s6_cart_ensure(mut srv: ServerState, eid: i32, slots: u64) {
+    if !srv.stage6.cart_items.contains(eid) {
+        let v: Vec<xb_menu.ItemStack> = Vec.with_capacity(slots)
+        for _ in 0..slots {
+            v.push(xb_menu.ItemStack.empty())
+        }
+        srv.stage6.cart_items.insert(eid, move v)
+    }
+}
+
+/// Replaces one slot of a cart container, creating the inventory on first use.
+pub fn s6_cart_replace_slot(
+    mut srv: ServerState,
+    eid: i32,
+    slot: u64,
+    move stack: xb_menu.ItemStack,
+) -> bool {
+    if !srv.stage6.cart_items.contains(eid) {
+        s6_cart_ensure(mut srv, eid, 27u64)
+    }
+    let .Some(items) = srv.stage6.cart_items.remove(eid) else { return false }
+    let ok = slot < items.len()
+    if ok {
+        items[slot] = move stack
+    }
+    srv.stage6.cart_items.insert(eid, move items)
+    ok
+}
+
+/// Drops a cart's inventory when its entity disappears.
+pub fn s6_cart_forget(mut srv: ServerState, eid: i32) {
+    let _ = srv.stage6.cart_items.remove(eid)
+}
+
+priv fn s6_minecart_eid_at_cell(srv: ServerState, cell: xb_math.BlockPos) -> Option<i32> {
+    let min_x = cell.x.to_f64()
+    let max_x = min_x + 1.0
+    let min_y = cell.y.to_f64()
+    let max_y = min_y + 1.0
+    let min_z = cell.z.to_f64()
+    let max_z = min_z + 1.0
+    let v = srv.stage8.mobs.hot.view_of()
+    let n = srv.stage8.mobs.hot.len()
+    for i in 0..n {
+        if !v.alive[i] || v.kind_id[i] != 37u8 || !in_active_dim(srv, v.entity_id[i].cast_signed()) {
+            continue
+        }
+        let hw = 0.49f64
+        let mx = v.x[i]
+        let my = v.y[i]
+        let mz = v.z[i]
+        if mx + hw >= min_x && mx - hw <= max_x
+            && mz + hw >= min_z && mz - hw <= max_z
+            && my + 0.7 >= min_y && my <= max_y
+        {
+            return .Some(v.entity_id[i].cast_signed())
+        }
+    }
+    .None
+}
+
+/// Vanilla `DetectorRailBlock.getAnalogOutputSignal`: the container minecart on
+/// a powered detector rail.
+priv fn s6_cart_container_signal_at(srv: ServerState, pos: xb_math.BlockPos) -> u8 {
+    let .Some(eid) = s6_minecart_eid_at_cell(srv, pos) else { return 0u8 }
+    let .Some(slots) = srv.stage6.cart_items.get_view(eid) else { return 0u8 }
+    let sum: f32 = 0.0f32
+    let non_empty = false
+    for i in 0..slots.len() {
+        let s = slots[i]
+        if !xb_menu.is_empty(s) {
+            let cap = if s.max_stack == 0u8 { 1u8 } else { s.max_stack }
+            sum += s.count.to_f32() / cap.to_f32()
+            non_empty = true
+        }
+    }
+    if !non_empty {
+        return 0u8
+    }
+    s6_signal_from_fill(sum, slots.len())
+}
+
+priv fn s6_analog_signal_at(srv: ServerState, pos: xb_math.BlockPos) -> u8 {
+    let st = srv.world.get_block(pos)
+    // Block entities first (containers / jukebox / double chests).
+    if srv.stage6.block_entities.get_view(pos) is .Some(be) {
+        match be {
+            .Chest(c) => {
+                // Double chest combines both halves.
+                let above = srv.world.get_block(pos.offset(0, 1, 0))
+                if srv.stage6.blocks.meta(above).occludes {
+                    return 0u8
+                }
+                let ty = match s6_prop_value(srv, st, "type") {
+                    .Some(v) => v,
+                    .None => "single",
+                }
+                if ty == "left" || ty == "right" {
+                    let (dx, dy, dz) = s6_chest_connected_dir(srv, st)
+                    let npos = pos.offset(dx, dy, dz)
+                    if srv.stage6.blocks.meta(srv.world.get_block(npos.offset(0, 1, 0))).occludes {
+                        return 0u8
+                    }
+                    if srv.stage6.block_entities.get_view(npos) is .Some(other) {
+                        match other {
+                            .Chest(c2) => {
+                                let (s1, ne1) = s6_container_fill_sum(c)
+                                let (s2, ne2) = s6_container_fill_sum(c2)
+                                if !ne1 && !ne2 {
+                                    return 0u8
+                                }
+                                return s6_signal_from_fill(s1 + s2, 54u64)
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+                return c.comparator_signal()
+            },
+            .Barrel(c) => return c.comparator_signal(),
+            .ShulkerBox(c) => return c.comparator_signal(),
+            .Hopper(h) => return h.comparator_signal(),
+            .Furnace(f) => return f.comparator_signal(),
+            .Jukebox(_) => return be.comparator_signal(),
+            .BrewingStand(_) | .Dispenser(_) | .Dropper(_) | .Crafter(_)
+            | .DecoratedPot(_) | .Lectern(_) | .ChiseledBookshelf(_) => return be.comparator_signal(),
+            _ => {},
+        }
+    }
+    // State-driven analog outputs.
+    if s6_state_name_is(srv, st, "minecraft:cake") {
+        let bites = s6_prop_i32(srv, st, "bites")
+        let sig = 2 * (7 - bites)
+        if sig < 0 { return 0u8 }
+        if sig > 15 { return 15u8 }
+        return sig.to_u8()
+    }
+    if s6_state_name_ends_with(srv, st, "candle_cake") {
+        return 14u8
+    }
+    if s6_state_name_is(srv, st, "minecraft:end_portal_frame") {
+        return if s6_prop_bool(srv, st, "eye") { 15u8 } else { 0u8 }
+    }
+    if s6_state_name_is(srv, st, "minecraft:composter") {
+        return s6_prop_i32(srv, st, "level").to_u8()
+    }
+    if s6_state_name_is(srv, st, "minecraft:water_cauldron")
+        || s6_state_name_is(srv, st, "minecraft:powder_snow_cauldron") {
+        return s6_prop_i32(srv, st, "level").to_u8()
+    }
+    if s6_state_name_is(srv, st, "minecraft:lava_cauldron") {
+        return 3u8
+    }
+    if s6_state_name_is(srv, st, "minecraft:detector_rail") {
+        if !s6_prop_bool(srv, st, "powered") {
+            return 0u8
+        }
+        return s6_cart_container_signal_at(srv, pos)
+    }
+    if s6_state_name_is(srv, st, "minecraft:lectern") {
+        if !s6_prop_bool(srv, st, "has_book") {
+            return 0u8
+        }
+        if srv.stage6.block_entities.get_view(pos) is .Some(.Lectern(l)) {
+            let sig = l.comparator_signal()
+            if sig <= 0 {
+                return 0u8
+            }
+            return sig
+        }
+        return 14u8
+    }
+    if s6_state_name_ends_with(srv, st, "copper_bulb") {
+        return if s6_prop_bool(srv, st, "lit") { 15u8 } else { 0u8 }
+    }
+    if s6_state_name_is(srv, st, "minecraft:beehive") || s6_state_name_is(srv, st, "minecraft:bee_nest") {
+        return s6_prop_i32(srv, st, "honey_level").to_u8()
+    }
+    if s6_state_name_is(srv, st, "minecraft:respawn_anchor") {
+        let charges = s6_prop_i32(srv, st, "charges")
+        if charges < 0 { return 0u8 }
+        return ((charges * 15) / 4).to_u8()
+    }
+    if s6_state_name_ends_with(srv, st, "copper_golem_statue") {
+        if s6_prop_value(srv, st, "copper_golem_pose") is .Some(pose) {
+            if pose == "sitting" { return 2u8 }
+            if pose == "running" { return 3u8 }
+            if pose == "star" { return 4u8 }
+            return 1u8
+        }
+        return 1u8
+    }
+    if s6_state_name_ends_with(srv, st, "_shelf") {
+        // No shelf block entity storage; empty shelves emit 0.
+        return 0u8
+    }
+    0u8
+}
+
+priv fn s6_build_state_track_flags(
+    reg: xb_data.BlockRegistry,
+    blocks_tbl: xb_blocks.BlockSemanticsTable,
+) -> Vec<u8> {
+    let n_blocks = reg.blocks.len()
+    let n_states = reg.states.len()
+    let block_flags: Vec<u8> = Vec.with_capacity(n_blocks)
+    for bi in 0..n_blocks {
+        let bname = reg.blocks[bi].name
+        let bf: u8 = 0u8
+        if s6_name_is_analog(bname) {
+            bf = bf | S6_TF_ANALOG
+        }
+        let rk = s6_name_rail_kind(bname)
+        if rk != 0u8 {
+            bf = bf | S6_TF_RAIL
+            if rk == 3u8 {
+                bf = bf | S6_TF_DETECTOR
+            }
+        }
+        block_flags.push(bf)
+    }
+    let flags: Vec<u8> = Vec.with_capacity(n_states)
+    for sid in 0..n_states {
+        let sr = reg.states[sid]
+        let bid = sr.block_id.to_u64()
+        let f: u8 = if bid < n_blocks { block_flags[bid] } else { 0u8 }
+        let sid_u32 = sid.to_u32()
+        if blocks_tbl.meta(sid_u32).random_ticking {
+            f = f | S6_TF_RT_FALLBACK
+        }
+        let rt_live = if bid < n_blocks {
+            xb_blocks.obu_classify_rt_kind(reg, sid_u32, reg.blocks[bid].name) != xb_blocks.OBU_RT_NONE
+        } else {
+            false
+        }
+        if rt_live {
+            f = f | S6_TF_RT_LIVE
+        }
+        flags.push(f)
+    }
+    flags
+}
+
+@inline(always)
+priv fn s6_track_flags_of(srv: ServerState, state_id: u32) -> u8 {
+    let idx = state_id.to_u64()
+    if idx < srv.stage6.state_track_flags.len() {
+        return srv.stage6.state_track_flags[idx]
+    }
+    let f: u8 = 0u8
+    if srv.stage6.blocks.meta(state_id).random_ticking {
+        f = f | S6_TF_RT_FALLBACK
+        f = f | S6_TF_RT_LIVE
+    }
+    if s6_state_is_analog(srv, state_id) {
+        f = f | S6_TF_ANALOG
+    }
+    let rk = s6_rail_kind(srv, state_id)
+    if rk != 0u8 {
+        f = f | S6_TF_RAIL
+        if rk == 3u8 {
+            f = f | S6_TF_DETECTOR
+        }
+    }
+    f
+}
+
+priv fn s6_compute_rt_live_mask(srv: ServerState, cpos: xb_math.ChunkPos) -> u64 {
+    let live_mask: u64 = 0u64
+    if srv.world.get_chunk_view(cpos) is .Some(col) {
+        let nsec = col.sections.len()
+        for si in 0..nsec {
+            if si >= 64u64 {
+                break
+            }
+            let sec = col.sections[si]
+            if sec.has_only_air() {
+                continue
+            }
+            if sec.blocks.single_value() is .Some(st) {
+                if (s6_track_flags_of(srv, st) & S6_TF_RT_LIVE) != 0u8 {
+                    live_mask = live_mask | (1u64 << si)
+                }
+                continue
+            }
+            let plen = sec.blocks.palette_len()
+            if plen > 0u64 {
+                for pi in 0..plen {
+                    let .Some(st) = sec.blocks.palette_entry(pi) else {
+                        continue
+                    }
+                    if st != 0u32 && (s6_track_flags_of(srv, st) & S6_TF_RT_LIVE) != 0u8 {
+                        live_mask = live_mask | (1u64 << si)
+                        break
+                    }
+                }
+                continue
+            }
+            for idx in 0..4096u64 {
+                let st = sec.blocks.get_at(idx)
+                if st != 0u32 && (s6_track_flags_of(srv, st) & S6_TF_RT_LIVE) != 0u8 {
+                    live_mask = live_mask | (1u64 << si)
+                    break
+                }
+            }
+        }
+    }
+    live_mask
+}
+
+priv fn s6_track_analog_position(mut srv: ServerState, pos: xb_math.BlockPos) {
+    let pkey = pos.pack_long()
+    if (s6_track_flags_of(srv, srv.world.get_block(pos)) & S6_TF_ANALOG) != 0u8 {
+        let _ = srv.stage6.analog_blocks.insert(pkey)
+    } else {
+        if !srv.stage6.analog_blocks.is_empty() {
+            let _ = srv.stage6.analog_blocks.remove(pkey)
+        }
+        if !srv.stage6.last_comp_signals.is_empty() && srv.stage6.last_comp_signals.lookup(pkey) is .Some(_) {
+            let _ = srv.stage6.last_comp_signals.remove(pkey)
+            let _ = srv.stage6.redstone.comparator_overrides.remove(pkey)
+        }
+    }
+}
+
+// --- Chunk tracking scan --------------------------------------------------
+
+priv fn s6_state_is_detector_rail(srv: ServerState, state_id: u32) -> bool {
+    s6_state_name_is(srv, state_id, "minecraft:detector_rail")
+}
+
+priv fn s6_chunk_can_freeze(mut srv: ServerState, cpos: xb_math.ChunkPos) -> bool {
+    if srv.active_dim != 0u8 {
+        return false
+    }
+    let snow_level: i32 = 80i32
+    let sec_ids: Vec<u32> = Vec.with_capacity(8)
+    let sec_tops: Vec<i32> = Vec.with_capacity(8)
+    if srv.world.get_chunk_view(cpos) is .Some(col) {
+        let nsec = col.sections.len()
+        for si in 0..nsec {
+            let sec = col.sections[si]
+            let sec_top_y = col.min_y + (si.to_i32() * 16i32) + 16i32
+            if sec.biomes.single_value() is .Some(bid) {
+                sec_ids.push(bid)
+                sec_tops.push(sec_top_y)
+            } else {
+                for ci in 0..64u64 {
+                    sec_ids.push(sec.biomes.get_cell(ci))
+                    sec_tops.push(sec_top_y)
+                }
+            }
+        }
+    }
+    for i in 0..sec_ids.len() {
+        let cl = s6_biome_climate(mut srv, sec_ids[i])
+        let temp = cl.1
+        let ty = sec_tops[i]
+        if ty > snow_level {
+            temp = temp - (ty - snow_level).to_f32() * 0.00125f32
+        }
+        if temp < 0.15f32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn s6_scan_chunk_tracking(mut srv: ServerState, cpos: xb_math.ChunkPos) {
+    let ckey = cpos.pack_long()
+    if srv.stage6.scanned_chunks.contains(ckey) {
+        return
+    }
+    let _ = srv.stage6.scanned_chunks.insert(ckey)
+    let mask: u64 = 0u64
+    let live_mask: u64 = 0u64
+    let base_x = cpos.min_block_x()
+    let base_z = cpos.min_block_z()
+    let analog_keys: Vec<i64> = []
+    let det_keys: Vec<(i64, bool)> = []
+    let rail_positions: Vec<xb_math.BlockPos> = []
+    if srv.world.get_chunk_view(cpos) is .Some(col) {
+        let nsec = col.sections.len()
+        for si in 0..nsec {
+            let sec = col.sections[si]
+            if sec.has_only_air() {
+                continue
+            }
+            let base_y = col.min_y + (si.to_i32() * 16)
+            let single = sec.blocks.single_value()
+            if single is .Some(st) {
+                let f = s6_track_flags_of(srv, st)
+                if si < 64u64 {
+                    if (f & S6_TF_RT_FALLBACK) != 0u8 {
+                        mask = mask | (1u64 << si)
+                    }
+                    if (f & S6_TF_RT_LIVE) != 0u8 {
+                        live_mask = live_mask | (1u64 << si)
+                    }
+                }
+                let is_analog = (f & S6_TF_ANALOG) != 0u8
+                let is_det = (f & S6_TF_DETECTOR) != 0u8
+                let is_rail = (f & S6_TF_RAIL) != 0u8
+                if is_analog || is_det || is_rail {
+                    let powered = if is_det { s6_prop_bool(srv, st, "powered") } else { false }
+                    for ly in 0..16i32 {
+                        for lz in 0..16i32 {
+                            for lx in 0..16i32 {
+                                let p = xb_math.BlockPos.new(base_x + lx, base_y + ly, base_z + lz)
+                                let pkey = p.pack_long()
+                                if is_analog {
+                                    analog_keys.push(pkey)
+                                }
+                                if is_det {
+                                    det_keys.push((pkey, powered))
+                                }
+                                if is_rail {
+                                    rail_positions.push(p)
+                                }
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+            let plen = sec.blocks.palette_len()
+            if plen > 0u64 {
+                let any_flags: u8 = 0u8
+                for pi in 0..plen {
+                    let .Some(st) = sec.blocks.palette_entry(pi) else {
+                        continue
+                    }
+                    if st == 0u32 {
+                        continue
+                    }
+                    any_flags = any_flags | s6_track_flags_of(srv, st)
+                }
+                if si < 64u64 {
+                    if (any_flags & S6_TF_RT_FALLBACK) != 0u8 {
+                        mask = mask | (1u64 << si)
+                    }
+                    if (any_flags & S6_TF_RT_LIVE) != 0u8 {
+                        live_mask = live_mask | (1u64 << si)
+                    }
+                }
+                if (any_flags & (S6_TF_ANALOG | S6_TF_RAIL | S6_TF_DETECTOR)) == 0u8 {
+                    continue
+                }
+            }
+            for idx in 0..4096u64 {
+                let st = sec.blocks.get_at(idx)
+                if st == 0u32 {
+                    continue
+                }
+                let f = s6_track_flags_of(srv, st)
+                if plen == 0u64 && si < 64u64 {
+                    if (f & S6_TF_RT_FALLBACK) != 0u8 {
+                        mask = mask | (1u64 << si)
+                    }
+                    if (f & S6_TF_RT_LIVE) != 0u8 {
+                        live_mask = live_mask | (1u64 << si)
+                    }
+                }
+                let is_analog = (f & S6_TF_ANALOG) != 0u8
+                let is_det = (f & S6_TF_DETECTOR) != 0u8
+                let is_rail = (f & S6_TF_RAIL) != 0u8
+                if is_analog || is_det || is_rail {
+                    let lx = (idx & 15).to_i32()
+                    let lz = ((idx >> 4) & 15).to_i32()
+                    let ly = ((idx >> 8) & 15).to_i32()
+                    let p = xb_math.BlockPos.new(base_x + lx, base_y + ly, base_z + lz)
+                    let pkey = p.pack_long()
+                    if is_analog {
+                        analog_keys.push(pkey)
+                    }
+                    if is_det {
+                        det_keys.push((pkey, s6_prop_bool(srv, st, "powered")))
+                    }
+                    if is_rail {
+                        rail_positions.push(p)
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..analog_keys.len() {
+        let _ = srv.stage6.analog_blocks.insert(analog_keys[i])
+    }
+    for i in 0..det_keys.len() {
+        srv.stage6.detector_rails.insert(det_keys[i].0, det_keys[i].1)
+    }
+    for i in 0..rail_positions.len() {
+        s6_rail_enqueue(mut srv, rail_positions[i])
+    }
+    srv.stage6.rt_section_masks.insert(ckey, mask)
+    srv.stage6.rt_live_masks.insert(ckey, live_mask)
+    if srv.active_dim == 0u8 {
+        let is_cold = s6_chunk_can_freeze(mut srv, cpos)
+        srv.stage6.rt_cold_chunks.insert(ckey, is_cold)
+    }
+    srv.stage6.rt_cache_dirty = true
+}
+
+priv fn s6_purge_chunk_tracking(mut srv: ServerState, cpos: xb_math.ChunkPos) {
+    let ckey = cpos.pack_long()
+    let _ = srv.stage6.scanned_chunks.remove(ckey)
+    let _ = srv.stage6.rt_section_masks.remove(ckey)
+    let _ = srv.stage6.rt_live_masks.remove(ckey)
+    let _ = srv.stage6.rt_cold_chunks.remove(ckey)
+    srv.stage6.rt_cache_dirty = true
+    if !srv.stage6.analog_blocks.is_empty() {
+        let keys: Vec<i64> = []
+        let kv = srv.stage6.analog_blocks.items_view()
+        for i in 0..kv.len() {
+            if xb_math.BlockPos.unpack_long(kv[i]).chunk_pos() == cpos {
+                keys.push(kv[i])
+            }
+        }
+        for i in 0..keys.len() {
+            let _ = srv.stage6.analog_blocks.remove(keys[i])
+        }
+    }
+    if !srv.stage6.detector_rails.is_empty() {
+        let keys: Vec<i64> = []
+        let kv = srv.stage6.detector_rails.keys_view()
+        for i in 0..kv.len() {
+            if xb_math.BlockPos.unpack_long(kv[i]).chunk_pos() == cpos {
+                keys.push(kv[i])
+            }
+        }
+        for i in 0..keys.len() {
+            let _ = srv.stage6.detector_rails.remove(keys[i])
+        }
+    }
+    if !srv.stage6.detector_tick_due.is_empty() {
+        let keys: Vec<i64> = []
+        let kv = srv.stage6.detector_tick_due.keys_view()
+        for i in 0..kv.len() {
+            if xb_math.BlockPos.unpack_long(kv[i]).chunk_pos() == cpos {
+                keys.push(kv[i])
+            }
+        }
+        for i in 0..keys.len() {
+            let _ = srv.stage6.detector_tick_due.remove(keys[i])
+        }
+    }
+}
+
+priv fn s6_sync_comparator_overrides(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let has_frame = for fi in 0..srv.stage8.extras.len() {
+        let fe = srv.stage8.extras[fi]
+        if fe.alive && (fe.kind == S8_EXTRA_ITEM_FRAME || fe.kind == S8_EXTRA_GLOW_ITEM_FRAME) {
+            break true
+        }
+    } else {
+        false
+    }
+    if srv.stage6.block_entities.is_empty() && srv.stage6.analog_blocks.is_empty() && !has_frame {
+        return
+    }
+    let comps = std.mem.replace(mut srv.stage6.be_comp_buf, [])
+    comps.clear()
+    let overrides: Vec<(xb_math.BlockPos, u8)> = []
+    let keys = std.mem.replace(mut srv.stage6.be_keys_buf, [])
+    keys.clear()
+    {
+        let kv = srv.stage6.block_entities.entries.keys_view()
+        for i in 0..kv.len() {
+            keys.push(kv[i])
+        }
+    }
+    for i in 0..keys.len() {
+        let pkey = keys[i]
+        let pos = xb_math.BlockPos.unpack_long(pkey)
+        let sig = s6_analog_signal_at(srv, pos)
+        let prev = srv.stage6.last_comp_signals.lookup(pkey) ?? 0u8
+        if sig != prev {
+            comps.push((pos, sig))
+            if sig == 0u8 {
+                let _ = srv.stage6.last_comp_signals.remove(pkey)
+            } else {
+                srv.stage6.last_comp_signals.insert(pkey, sig)
+            }
+        }
+    }
+    if !srv.stage6.analog_blocks.is_empty() {
+        keys.clear()
+        {
+            let av = srv.stage6.analog_blocks.items_view()
+            for i in 0..av.len() {
+                let pkey = av[i]
+                if !srv.stage6.block_entities.entries.contains(pkey) {
+                    keys.push(pkey)
+                }
+            }
+        }
+        for i in 0..keys.len() {
+            let pkey = keys[i]
+            let pos = xb_math.BlockPos.unpack_long(pkey)
+            let st = srv.world.get_block(pos)
+            if !s6_state_is_analog(srv, st) {
+                let _ = srv.stage6.analog_blocks.remove(pkey)
+                let prev = srv.stage6.last_comp_signals.lookup(pkey) ?? 0u8
+                if prev != 0u8 {
+                    if srv.stage6.redstone.comparator_overrides.remove(pkey) is .Some(_) {
+                        overrides.push((pos, 0u8))
+                    } else {
+                        comps.push((pos, 0u8))
+                    }
+                    let _ = srv.stage6.last_comp_signals.remove(pkey)
+                }
+                continue
+            }
+            let is_det = s6_state_is_detector_rail(srv, st)
+            if is_det && s6_prop_bool(srv, st, "powered")
+                && !srv.stage6.detector_checked.contains(pkey) {
+                // A pressed rail reports its cart's fill level only when it checks its carts.
+                continue
+            }
+            let sig = s6_analog_signal_at(srv, pos)
+            let prev = srv.stage6.last_comp_signals.lookup(pkey) ?? 0u8
+            if sig != prev {
+                if is_det {
+                    if sig == 0u8 {
+                        let _ = srv.stage6.redstone.comparator_overrides.remove(pkey)
+                    } else {
+                        srv.stage6.redstone.comparator_overrides.insert(pkey, sig)
+                    }
+                    overrides.push((pos, sig))
+                } else {
+                    comps.push((pos, sig))
+                }
+                if sig == 0u8 {
+                    let _ = srv.stage6.last_comp_signals.remove(pkey)
+                } else {
+                    srv.stage6.last_comp_signals.insert(pkey, sig)
+                }
+            }
+        }
+    }
+    // Item frames on a cell behind a conductor supply that cell's analog output.
+    let frame_n = srv.stage8.extras.len()
+    for fi in 0..frame_n {
+        let fe = srv.stage8.extras[fi]
+        if !fe.alive || (fe.kind != S8_EXTRA_ITEM_FRAME && fe.kind != S8_EXTRA_GLOW_ITEM_FRAME) {
+            continue
+        }
+        if decor_frame_cell_signal(srv, fe.entity_id) is .Some(cs) {
+            let fpos = xb_math.BlockPos.new(cs.0, cs.1, cs.2)
+            let pkey = fpos.pack_long()
+            let sig = if cs.3 > 0 { if cs.3 > 15 { 15u8 } else { cs.3.to_u8() } } else { 0u8 }
+            let prev = srv.stage6.last_comp_signals.lookup(pkey) ?? 0u8
+            if sig != prev {
+                if sig == 0u8 {
+                    let _ = srv.stage6.redstone.comparator_overrides.remove(pkey)
+                } else {
+                    srv.stage6.redstone.comparator_overrides.insert(pkey, sig)
+                }
+                overrides.push((fpos, sig))
+                if sig == 0u8 {
+                    let _ = srv.stage6.last_comp_signals.remove(pkey)
+                } else {
+                    srv.stage6.last_comp_signals.insert(pkey, sig)
+                }
+            }
+        }
+    }
+    srv.stage6.detector_checked.clear()
+    let cur_tick = srv.tick
+    if !comps.is_empty() || !overrides.is_empty() {
+        if s6_live_ensure(mut srv) {
+            let slot_lists: Vec<Vec<(u32, str, i32)>> = Vec.with_capacity(comps.len())
+            for i in 0..comps.len() {
+                slot_lists.push(s6_collect_be_slots(srv, comps[i].0))
+            }
+            if std.mem.replace(mut srv.stage6.obu_facts, .None) is .Some(facts) {
+                if std.mem.replace(mut srv.stage6.obu_level, .None) is .Some(lvl) {
+                    let env = s6_live_env(srv)
+                    let world_in = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
+                    xb_blocks.obu_live_swap_in_world(mut lvl, move world_in)
+                    xb_blocks.obu_live_sync_env(
+                        mut lvl,
+                        s6_live_dim_name(srv.active_dim),
+                        cur_tick.to_i64(),
+                        srv.stage7.weather.raining,
+                        srv.stage7.weather.thundering,
+                    )
+                    xb_blocks.obu_live_set_fire_env(mut lvl, env, false, true)
+                    for i in 0..comps.len() {
+                        let (cpos, _) = comps[i]
+                        xb_blocks.obu_live_set_container(mut lvl, cpos, slot_lists[i].view_of())
+                        xb_blocks.obu_live_update_output_signal(mut lvl, facts, cpos)
+                    }
+                    for i in 0..overrides.len() {
+                        let (opos, osig) = overrides[i]
+                        xb_blocks.obu_live_apply_override_signal(mut lvl, facts, opos, osig.to_i32())
+                    }
+                    xb_blocks.obu_live_sync_comparator_outputs(
+                        lvl,
+                        mut srv.stage6.redstone.comparator_outputs,
+                    )
+                    let world_out = xb_blocks.obu_live_swap_out_world(mut lvl)
+                    srv.world = move world_out
+                    let changes = xb_blocks.obu_live_take_changes(mut lvl)
+                    let events = xb_blocks.obu_live_take_events(mut lvl)
+                    let fire_events = xb_blocks.obu_live_take_fire_events(mut lvl)
+                    let drop_events = xb_blocks.obu_live_take_drop_events(mut lvl)
+                    srv.stage6.obu_facts = .Some(move facts)
+                    srv.stage6.obu_level = .Some(move lvl)
+                    s6_live_flush_deltas_full(
+                        mut srv,
+                        move changes,
+                        move events,
+                        move fire_events,
+                        move drop_events,
+                        [],
+                        [],
+                    )
+                } else {
+                    srv.stage6.obu_facts = .Some(move facts)
+                }
+            }
+        } else {
+            for i in 0..comps.len() {
+                let (cpos, sig) = comps[i]
+                srv.stage6.redstone.set_comparator_override(mut srv.world, cpos, sig, cur_tick)
+            }
+            for i in 0..overrides.len() {
+                let (opos, osig) = overrides[i]
+                srv.stage6.redstone.set_comparator_override(mut srv.world, opos, osig, cur_tick)
+            }
+            stage6_emit_dirty_batches_as_block_updates(mut srv)
+        }
+    }
+    comps.clear()
+    keys.clear()
+    srv.stage6.be_comp_buf = move comps
+    srv.stage6.be_keys_buf = move keys
+}
+
+priv fn s6_arrow_overlaps_button(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    let bx = pos.x.to_f64()
+    let by = pos.y.to_f64()
+    let bz = pos.z.to_f64()
+    let n = srv.stage8.extras.len()
+    for i in 0..n {
+        let e = srv.stage8.extras[i]
+        if !e.alive || e.dim != srv.active_dim {
+            continue
+        }
+        if e.kind != S8_EXTRA_ARROW && e.kind != S8_EXTRA_TRIDENT {
+            continue
+        }
+        if e.x + 0.35 >= bx && e.x - 0.35 <= bx + 1.0
+            && e.y + 0.35 >= by && e.y - 0.35 <= by + 1.0
+            && e.z + 0.35 >= bz && e.z - 0.35 <= bz + 1.0
+        {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Piston / redstone event fan-out and moving-piston entity pushing
+// ---------------------------------------------------------------------------
+
+priv fn s6_handle_redstone_events(
+    mut srv: ServerState,
+    events: [xb_redstone.RedstoneEvent],
+) needs { xb_net.NetTransport } {
+    for i in 0..events.len() {
+        match events[i] {
+            .DispenserTrigger { pos, is_dropper, facing } => {
+                s6_dispense_from(mut srv, pos, is_dropper, facing)
+            },
+            .CrafterTrigger { pos } => {
+                s6_crafter_dispense_from(mut srv, pos)
+            },
+            .PistonBlockDestroyed { pos, state } => {
+                stage6_spawn_falling_drop(mut srv, pos, state)
+            },
+            .PistonExtend { pos, .. } => {
+                broadcast_sound(
+                    mut srv,
+                    "minecraft:block.piston.extend",
+                    xb_proto.SOUND_SRC_BLOCKS,
+                    pos.x.to_f64() + 0.5,
+                    pos.y.to_f64() + 0.5,
+                    pos.z.to_f64() + 0.5,
+                    0.5f32,
+                    0.6f32,
+                    .None,
+                )
+            },
+            .PistonRetract { pos, .. } => {
+                broadcast_sound(
+                    mut srv,
+                    "minecraft:block.piston.contract",
+                    xb_proto.SOUND_SRC_BLOCKS,
+                    pos.x.to_f64() + 0.5,
+                    pos.y.to_f64() + 0.5,
+                    pos.z.to_f64() + 0.5,
+                    0.5f32,
+                    0.6f32,
+                    .None,
+                )
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn s6_dir_step_f64(d: xb_math.Direction) -> (f64, f64, f64) {
+    (d.step_x().to_f64(), d.step_y().to_f64(), d.step_z().to_f64())
+}
+
+priv fn s6_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn s6_player_box(x: f64, y: f64, z: f64) -> xb_math.Aabb {
+    xb_math.Aabb.new(x - 0.3, y, z - 0.3, x + 0.3, y + 1.8, z + 0.3)
+}
+
+/// `Entity.limitPistonMovement`: caps each entity's piston push on one axis to 0.51 per tick.
+priv fn s6_piston_limit(
+    mut srv: ServerState,
+    eid: i32,
+    now: u64,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+) -> (f64, f64, f64) {
+    let len = vx * vx + vy * vy + vz * vz
+    if len <= 1.0e-7 {
+        return (vx, vy, vz)
+    }
+    let mut_g: u64 = 0u64
+    let mut_ax: f64 = 0.0
+    let mut_ay: f64 = 0.0
+    let mut_az: f64 = 0.0
+    if srv.stage6.piston_deltas.lookup(eid) is .Some((pg, pax, pay, paz)) {
+        mut_g = pg
+        mut_ax = pax
+        mut_ay = pay
+        mut_az = paz
+    }
+    if mut_g != now {
+        mut_g = now
+        mut_ax = 0.0
+        mut_ay = 0.0
+        mut_az = 0.0
+    }
+    let eps = 9.999999747378752e-6
+    let ox: f64 = 0.0
+    let oy: f64 = 0.0
+    let oz: f64 = 0.0
+    if vx != 0.0 {
+        let m = s6_clamp_f64(vx + mut_ax, -0.51, 0.51)
+        let allowed = m - mut_ax
+        mut_ax = m
+        if allowed.abs() > eps {
+            ox = allowed
+        }
+    } else if vy != 0.0 {
+        let m = s6_clamp_f64(vy + mut_ay, -0.51, 0.51)
+        let allowed = m - mut_ay
+        mut_ay = m
+        if allowed.abs() > eps {
+            oy = allowed
+        }
+    } else if vz != 0.0 {
+        let m = s6_clamp_f64(vz + mut_az, -0.51, 0.51)
+        let allowed = m - mut_az
+        mut_az = m
+        if allowed.abs() > eps {
+            oz = allowed
+        }
+    }
+    srv.stage6.piston_deltas.insert(eid, (mut_g, mut_ax, mut_ay, mut_az))
+    (ox, oy, oz)
+}
+
+/// `Entity.move(MoverType.PISTON, ...)`: limit, then collide against solid blocks.
+priv fn s6_piston_move_target(
+    mut srv: ServerState,
+    eid: i32,
+    box: xb_math.Aabb,
+    delta: f64,
+    move_dir: xb_math.Direction,
+    now: u64,
+) -> (f64, f64, f64, bool) {
+    let (sx, sy, sz) = s6_dir_step_f64(move_dir)
+    let vx = delta * sx
+    let vy = delta * sy
+    let vz = delta * sz
+    let (lx, ly, lz) = s6_piston_limit(mut srv, eid, now, vx, vy, vz)
+    if lx == 0.0 && ly == 0.0 && lz == 0.0 {
+        return (0.0, 0.0, 0.0, false)
+    }
+    let mv = s8_sweep_aabb(srv, box, lx, ly, lz)
+    if s8_should_apply_move(lx, ly, lz, mv.x, mv.y, mv.z) {
+        (mv.x, mv.y, mv.z, mv.on_ground)
+    } else {
+        (0.0, 0.0, 0.0, false)
+    }
+}
+
+priv fn s6_push_players(
+    mut srv: ServerState,
+    push: xb_redstone.MovingPush,
+    area: xb_math.Aabb,
+    delta: f64,
+    movement: xb_math.Direction,
+    bounce: bool,
+    now: u64,
+    stuck: bool,
+) {
+    let ids = snapshot_play_conns(srv)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if !player_in_active_dim(srv, cid) {
+            continue
+        }
+        let .Some(s) = srv.sessions.remove(cid) else { continue }
+        let eid = s.entity_id
+        let box = s6_player_box(s.x, s.y, s.z)
+        let moved = false
+        if stuck {
+            let inside = s.x >= area.min_x && s.x <= area.max_x && s.z >= area.min_z && s.z <= area.max_z
+            if s.on_ground && (inside || xb_redstone.moving_supported_by(push, box)) {
+                let (dx, dy, dz, og) = s6_piston_move_target(mut srv, eid, box, delta, movement, now)
+                if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+                    s.x += dx
+                    s.y += dy
+                    s.z += dz
+                    s.on_ground = og
+                    if og {
+                        s.fall_distance = 0.0
+                    } else if dy < 0.0 {
+                        s.fall_distance += -dy
+                    }
+                    moved = true
+                }
+            }
+        } else if box.intersects(area) {
+            if bounce {
+                let (sx, sy, sz) = s6_dir_step_f64(movement)
+                if sx != 0.0 {
+                    s.vel_x = sx
+                }
+                if sy != 0.0 {
+                    s.vel_y = sy
+                }
+                if sz != 0.0 {
+                    s.vel_z = sz
+                }
+            }
+            if xb_redstone.moving_collided_delta(push, box, delta) is .Some(d) {
+                let (dx, dy, dz, og) = s6_piston_move_target(mut srv, eid, box, d, movement, now)
+                if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+                    s.x += dx
+                    s.y += dy
+                    s.z += dz
+                    s.on_ground = og
+                    if og {
+                        s.fall_distance = 0.0
+                    } else if dy < 0.0 {
+                        s.fall_distance += -dy
+                    }
+                    moved = true
+                }
+            }
+            if !push.extending && push.source {
+                let box_now = s6_player_box(s.x, s.y, s.z)
+                if xb_redstone.moving_fix_within_base(push, box_now, delta) is .Some(back) {
+                    let (dx, dy, dz, og) = s6_piston_move_target(
+                        mut srv,
+                        eid,
+                        box_now,
+                        back,
+                        movement.opposite(),
+                        now,
+                    )
+                    if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+                        s.x += dx
+                        s.y += dy
+                        s.z += dz
+                        s.on_ground = og
+                        if og {
+                            s.fall_distance = 0.0
+                        } else if dy < 0.0 {
+                            s.fall_distance += -dy
+                        }
+                        moved = true
+                    }
+                }
+            }
+        }
+        let nx = s.x
+        let ny = s.y
+        let nz = s.z
+        let yaw = s.yaw
+        let pitch = s.pitch
+        let og_now = s.on_ground
+        srv.sessions.insert(cid, move s)
+        if moved {
+            if srv.entities.slot_by_entity_id(eid) is .Some(slot) {
+                if srv.entities.handle_of_slot(slot) is .Some(h) {
+                    let _ = srv.entities.set_pose(h, nx, ny, nz, yaw, pitch, og_now)
+                }
+                let _ = srv.spatial.update(slot, nx, nz)
+            }
+        }
+    }
+}
+
+priv fn s6_push_entities(
+    mut srv: ServerState,
+    push: xb_redstone.MovingPush,
+    area: xb_math.Aabb,
+    delta: f64,
+    movement: xb_math.Direction,
+    bounce: bool,
+    now: u64,
+    stuck: bool,
+) {
+    let n = srv.entities.rows.len()
+    for idx in 0..n {
+        let alive = false
+        let is_player = false
+        let eid: i32 = 0i32
+        let x0: f64 = 0.0
+        let y0: f64 = 0.0
+        let z0: f64 = 0.0
+        let hw: f64 = 0.0
+        let height: f64 = 0.0
+        let og0 = false
+        {
+            let v = srv.entities.rows.view_of()
+            if idx < n {
+                alive = v.alive[idx]
+                is_player = v.kind[idx] == xb_entity.EntityKind.Player
+                eid = v.entity_id[idx]
+                x0 = v.x[idx]
+                y0 = v.y[idx]
+                z0 = v.z[idx]
+                hw = v.half_w[idx]
+                height = v.height[idx]
+                og0 = v.on_ground[idx]
+            }
+        }
+        if !alive || is_player {
+            continue
+        }
+        let box = xb_math.Aabb.new(x0 - hw, y0, z0 - hw, x0 + hw, y0 + height, z0 + hw)
+        let moved = false
+        let nx = x0
+        let ny = y0
+        let nz = z0
+        let nog = og0
+        let nvx: f64 = 0.0
+        let nvy: f64 = 0.0
+        let nvz: f64 = 0.0
+        let set_vel = false
+        if stuck {
+            let inside = x0 >= area.min_x && x0 <= area.max_x && z0 >= area.min_z && z0 <= area.max_z
+            if og0 && (inside || xb_redstone.moving_supported_by(push, box)) {
+                let (dx, dy, dz, og) = s6_piston_move_target(mut srv, eid, box, delta, movement, now)
+                if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+                    nx = x0 + dx
+                    ny = y0 + dy
+                    nz = z0 + dz
+                    nog = og
+                    moved = true
+                }
+            }
+        } else if box.intersects(area) {
+            if bounce {
+                let (sx, sy, sz) = s6_dir_step_f64(movement)
+                if sx != 0.0 {
+                    nvx = sx
+                    set_vel = true
+                }
+                if sy != 0.0 {
+                    nvy = sy
+                    set_vel = true
+                }
+                if sz != 0.0 {
+                    nvz = sz
+                    set_vel = true
+                }
+            }
+            if xb_redstone.moving_collided_delta(push, box, delta) is .Some(d) {
+                let (dx, dy, dz, og) = s6_piston_move_target(mut srv, eid, box, d, movement, now)
+                if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+                    nx = x0 + dx
+                    ny = y0 + dy
+                    nz = z0 + dz
+                    nog = og
+                    moved = true
+                }
+            }
+            if !push.extending && push.source {
+                let box_now = xb_math.Aabb.new(nx - hw, ny, nz - hw, nx + hw, ny + height, nz + hw)
+                if xb_redstone.moving_fix_within_base(push, box_now, delta) is .Some(back) {
+                    let (dx, dy, dz, og) = s6_piston_move_target(
+                        mut srv,
+                        eid,
+                        box_now,
+                        back,
+                        movement.opposite(),
+                        now,
+                    )
+                    if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+                        nx += dx
+                        ny += dy
+                        nz += dz
+                        nog = og
+                        moved = true
+                    }
+                }
+            }
+        }
+        if moved || set_vel {
+            {
+                let v = srv.entities.rows.view_of_mut()
+                if idx < n {
+                    v.x[idx] = nx
+                    v.y[idx] = ny
+                    v.z[idx] = nz
+                    v.on_ground[idx] = nog
+                    if set_vel {
+                        v.vx[idx] = nvx
+                        v.vy[idx] = nvy
+                        v.vz[idx] = nvz
+                    }
+                }
+            }
+            let _ = srv.spatial.update(idx.to_u32(), nx, nz)
+        }
+    }
+}
+
+priv fn s6_push_mobs(
+    mut srv: ServerState,
+    push: xb_redstone.MovingPush,
+    area: xb_math.Aabb,
+    delta: f64,
+    movement: xb_math.Direction,
+    bounce: bool,
+    now: u64,
+    stuck: bool,
+) {
+    let n = srv.stage8.mobs.hot.len()
+    for row in 0..n {
+        let alive = false
+        let eid: u32 = 0u32
+        let kind_id: u8 = 0u8
+        let x0: f64 = 0.0
+        let y0: f64 = 0.0
+        let z0: f64 = 0.0
+        let og0 = false
+        {
+            let v = srv.stage8.mobs.hot.view_of()
+            if row < n {
+                alive = v.alive[row]
+                eid = v.entity_id[row]
+                kind_id = v.kind_id[row]
+                x0 = v.x[row]
+                y0 = v.y[row]
+                z0 = v.z[row]
+                og0 = v.on_ground[row]
+            }
+        }
+        if !alive || !in_active_dim(srv, eid.cast_signed()) {
+            continue
+        }
+        if (srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8) != 0u8 {
+            continue
+        }
+        let .Some(kind) = xb_mobs.MobKind.from_id(kind_id) else { continue }
+        let spec = xb_mobs.mob_spec(kind)
+        if spec.is_vehicle {
+            continue
+        }
+        let hw = spec.width / 2.0
+        let box = xb_math.Aabb.new(x0 - hw, y0, z0 - hw, x0 + hw, y0 + spec.height, z0 + hw)
+        let moved = false
+        let nx = x0
+        let ny = y0
+        let nz = z0
+        let nog = og0
+        let nvx: f64 = 0.0
+        let nvy: f64 = 0.0
+        let nvz: f64 = 0.0
+        let set_vel = false
+        if stuck {
+            let inside = x0 >= area.min_x && x0 <= area.max_x && z0 >= area.min_z && z0 <= area.max_z
+            if og0 && (inside || xb_redstone.moving_supported_by(push, box)) {
+                let (dx, dy, dz, og) = s6_piston_move_target(mut srv, eid.cast_signed(), box, delta, movement, now)
+                if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+                    nx = x0 + dx
+                    ny = y0 + dy
+                    nz = z0 + dz
+                    nog = og
+                    moved = true
+                }
+            }
+        } else if box.intersects(area) {
+            if bounce {
+                let (sx, sy, sz) = s6_dir_step_f64(movement)
+                if sx != 0.0 {
+                    nvx = sx
+                    set_vel = true
+                }
+                if sy != 0.0 {
+                    nvy = sy
+                    set_vel = true
+                }
+                if sz != 0.0 {
+                    nvz = sz
+                    set_vel = true
+                }
+            }
+            if xb_redstone.moving_collided_delta(push, box, delta) is .Some(d) {
+                let (dx, dy, dz, og) = s6_piston_move_target(mut srv, eid.cast_signed(), box, d, movement, now)
+                if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+                    nx = x0 + dx
+                    ny = y0 + dy
+                    nz = z0 + dz
+                    nog = og
+                    moved = true
+                }
+            }
+            if !push.extending && push.source {
+                let box_now = xb_math.Aabb.new(nx - hw, ny, nz - hw, nx + hw, ny + spec.height, nz + hw)
+                if xb_redstone.moving_fix_within_base(push, box_now, delta) is .Some(back) {
+                    let (dx, dy, dz, og) = s6_piston_move_target(
+                        mut srv,
+                        eid.cast_signed(),
+                        box_now,
+                        back,
+                        movement.opposite(),
+                        now,
+                    )
+                    if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+                        nx += dx
+                        ny += dy
+                        nz += dz
+                        nog = og
+                        moved = true
+                    }
+                }
+            }
+        }
+        if moved || set_vel {
+            {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                if row < n {
+                    v.x[row] = nx
+                    v.y[row] = ny
+                    v.z[row] = nz
+                    v.on_ground[row] = nog
+                    if set_vel {
+                        v.vx[row] = nvx
+                        v.vy[row] = nvy
+                        v.vz[row] = nvz
+                    }
+                }
+            }
+            let _ = srv.stage8.last_sent_pos.remove(eid)
+        }
+    }
+}
+
+/// `PistonMovingBlockEntity.tick` push phase: `moveCollidedEntities` + `moveStuckEntities`.
+priv fn s6_push_moving_piston_entities(
+    mut srv: ServerState,
+    push: xb_redstone.MovingPush,
+) {
+    let delta = (push.new_progress - push.progress).to_f64()
+    if !(delta > 0.0) {
+        return
+    }
+    let movement = xb_redstone.moving_movement_direction(push)
+    let moved_name = s6_block_name_for_state(srv, push.moved)
+    let bounce = moved_name == "minecraft:slime_block"
+    let now = srv.tick
+    if xb_redstone.moving_search_area(push, delta) is .Some(area) {
+        s6_push_players(mut srv, push, area, delta, movement, bounce, now, false)
+        s6_push_entities(mut srv, push, area, delta, movement, bounce, now, false)
+        s6_push_mobs(mut srv, push, area, delta, movement, bounce, now, false)
+    }
+    let is_honey = moved_name == "minecraft:honey_block"
+    if xb_redstone.moving_sticky_area(push, is_honey) is .Some(area) {
+        s6_push_players(mut srv, push, area, delta, movement, bounce, now, true)
+        s6_push_entities(mut srv, push, area, delta, movement, bounce, now, true)
+        s6_push_mobs(mut srv, push, area, delta, movement, bounce, now, true)
+    }
+    if !srv.stage6.piston_deltas.is_empty() {
+        let stale: Vec<i32> = []
+        let kv = srv.stage6.piston_deltas.keys_view()
+        for i in 0..kv.len() {
+            let dg = match srv.stage6.piston_deltas.lookup(kv[i]) {
+                .Some((g, _, _, _)) => g,
+                .None => 0u64,
+            }
+            if dg != now {
+                stale.push(kv[i])
+            }
+        }
+        for i in 0..stale.len() {
+            let _ = srv.stage6.piston_deltas.remove(stale[i])
+        }
+    }
+}
+

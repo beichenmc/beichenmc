@@ -1,0 +1,882 @@
+namespace xb_anvil
+
+priv fn make_test_registry() -> xb_data.BlockRegistry fails { AnvilError } {
+    let json = r#"{"state_fields":["destroy_speed","explosion_resistance","light","light_damp","sky_down","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid"],"blocks":[{"id":0,"name":"minecraft:air","item":null,"default_state":0,"state_min":0,"state_max":0,"property_keys":[],"property_values":[]},{"id":1,"name":"minecraft:bedrock","item":"minecraft:bedrock","default_state":1,"state_min":1,"state_max":1,"property_keys":[],"property_values":[]},{"id":2,"name":"minecraft:stone","item":"minecraft:stone","default_state":2,"state_min":2,"state_max":2,"property_keys":[],"property_values":[]},{"id":3,"name":"minecraft:dirt","item":"minecraft:dirt","default_state":3,"state_min":3,"state_max":3,"property_keys":[],"property_values":[]},{"id":4,"name":"minecraft:grass_block","item":"minecraft:grass_block","default_state":5,"state_min":4,"state_max":5,"property_keys":["snowy"],"property_values":[["true","false"]]},{"id":5,"name":"minecraft:oak_stairs","item":"minecraft:oak_stairs","default_state":6,"state_min":6,"state_max":13,"property_keys":["facing","half"],"property_values":[["north","south","west","east"],["top","bottom"]]},{"id":6,"name":"minecraft:water","item":null,"default_state":14,"state_min":14,"state_max":14,"property_keys":[],"property_values":[]}],"states":[[0,0,0,0,true,false,false,false,false,true,true,false],[-1,3600000,0,15,false,true,true,true,false,false,false,false],[1.5,6,0,15,false,true,true,true,false,false,false,false],[0.5,0.5,0,15,false,true,true,true,false,false,false,false],[0.6,0.6,0,15,false,true,true,true,true,false,false,false],[0.6,0.6,0,15,false,true,true,true,true,false,false,false],[2,3,0,1,true,false,true,true,false,false,false,false],[2,3,0,1,true,false,true,true,false,false,false,false],[2,3,0,1,true,false,true,true,false,false,false,false],[2,3,0,1,true,false,true,true,false,false,false,false],[2,3,0,1,true,false,true,true,false,false,false,false],[2,3,0,1,true,false,true,true,false,false,false,false],[2,3,0,1,true,false,true,true,false,false,false,false],[2,3,0,1,true,false,true,true,false,false,false,false],[100,100,0,1,false,false,false,false,false,false,true,true]]}"#
+    let bytes = std.bytes.of_str(json)
+    xb_data.BlockRegistry.parse(bytes.view_of(), "test/blocks.json") catch {
+        err => {
+            dbg(err)
+            fail .InvalidSchema("failed to parse test registry")
+        }
+    }
+}
+
+priv fn make_sample_nbt(label: str, value: i32) -> xb_nbt.NbtCompound {
+    let c = xb_nbt.NbtCompound.new()
+    c.put_int("DataVersion", MC_26_4_DATA_VERSION)
+    c.put_str("Label", label.clone())
+    c.put_int("Value", value)
+    c
+}
+
+priv fn encode_sample_raw(label: str, value: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    xb_nbt.encode_named("", make_sample_nbt(label, value), mut b) catch {
+        _ => {
+            assert false
+            return Vec.new()
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_repeating_bytes(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        out.push(((i / 4) & 0x1F).to_u8())
+    }
+    out
+}
+
+priv fn make_pseudo_random_bytes(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let state: u32 = 0x12345678u32
+    for _ in 0..len {
+        state = state.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+        out.push(((state >> 24u32) & 0xFFu32).to_u8())
+    }
+    out
+}
+
+priv fn expect_ok_anvil<T>(move res_opt: Option<T>) -> T fails { AnvilError } {
+    let .Some(v) = res_opt else {
+        fail .MissingField("expected Some")
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "region coordinates and slot indexing for positive and negative chunks" {
+    assert region_coord(0) == 0
+    assert region_coord(31) == 0
+    assert region_coord(32) == 1
+    assert region_coord(-1) == -1
+    assert region_coord(-32) == -1
+    assert region_coord(-33) == -2
+
+    let p0 = xb_math.ChunkPos.new(0, 0)
+    assert region_coords(p0) == (0, 0)
+    assert local_slot_coords(p0) == (0, 0)
+    assert local_slot_index(p0) == 0
+    assert region_filename(0, 0) == "r.0.0.mca"
+
+    let pneg = xb_math.ChunkPos.new(-1, -1)
+    assert region_coords(pneg) == (-1, -1)
+    assert local_slot_coords(pneg) == (31, 31)
+    assert local_slot_index(pneg) == 1023
+    assert region_filename(-1, -1) == "r.-1.-1.mca"
+    assert external_chunk_filename(pneg) == "c.-1.-1.mcc"
+
+    let pneg2 = xb_math.ChunkPos.new(-33, 32)
+    assert region_coords(pneg2) == (-2, 1)
+    assert local_slot_coords(pneg2) == (31, 0)
+    assert local_slot_index(pneg2) == 31
+    assert region_filename(-2, 1) == "r.-2.1.mca"
+}
+
+test "xxhash32 standard vectors and LZ4Block round-trip + corruption check" {
+    let empty: Vec<u8> = Vec.new()
+    assert xxhash32(empty.view_of(), 0u32) == 0x02CC5D05u32
+    let a = std.bytes.of_str("a")
+    assert xxhash32(a.view_of(), 0u32) == 0x550D7456u32
+    let abc = std.bytes.of_str("abc")
+    assert xxhash32(abc.view_of(), 0u32) == 0x32D153FFu32
+
+    // Compressible repeating payload (> 64 KiB -> tests multi-block LZ4 stream!).
+    let big = make_repeating_bytes(90000)
+    let encoded = encode_lz4_stream(big.view_of())
+    assert encoded.len() < big.len()
+    // Verify 8-byte "LZ4Block" magic header.
+    assert encoded[0] == 76u8 && encoded[1] == 90u8 && encoded[2] == 52u8 && encoded[3] == 66u8
+    let decoded = decode_lz4_stream(encoded.view_of(), 200000) catch {
+        err => {
+            dbg(err)
+            assert false
+            return
+        }
+    }
+    assert decoded.len() == big.len()
+    for i in 0..big.len() {
+        assert decoded[i] == big[i]
+    }
+
+    // Incompressible random payload falls back cleanly to raw LZ4Block framing.
+    let rnd = make_pseudo_random_bytes(512)
+    let rnd_enc = encode_lz4_stream(rnd.view_of())
+    assert (rnd_enc[8] & 0xF0u8) == 0x10u8
+    let rnd_dec = decode_lz4_stream(rnd_enc.view_of(), 4096) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert rnd_dec.len() == rnd.len()
+    for i in 0..rnd.len() {
+        assert rnd_dec[i] == rnd[i]
+    }
+
+    // Flip one checksum byte -> decode must fail.
+    encoded[17] = encoded[17] ^ 0xFFu8
+    let failed = try {
+        let _ = decode_lz4_stream(encoded.view_of(), 200000)?
+        false
+    } catch {
+        AnvilError.DecompressError(_) => true,
+        other => {
+            dbg(other)
+            false
+        },
+    }
+    assert failed
+}
+
+test "all 4 Anvil codecs (GZip, Zlib, Raw, LZ4) round-trip in MemFs" {
+    provide { std.sys.MemFs() } {
+        let dir = "/world/region"
+        let codecs: [u8; 4] = [CODEC_GZIP, CODEC_ZLIB, CODEC_NONE, CODEC_LZ4]
+        for ci in 0..4 {
+            let codec = codecs[ci]
+            let pos = xb_math.ChunkPos.new(ci.to_i32(), 0)
+            let label = "codec_$codec"
+            let raw = encode_sample_raw(label, ci.to_i32() * 100 + 7)
+            let entry = RegionWriteEntry.new(pos, move raw, 1700000000u32 + ci.to_u32(), codec)
+            let batch: Vec<RegionWriteEntry> = Vec.with_capacity(1)
+            batch.push(move entry)
+            let _ = write_region_batch_default(dir, 0, 0, batch.view_of()) catch {
+                err => {
+                    dbg(err)
+                    assert false
+                    return
+                }
+            }
+        }
+
+        for ci in 0..4 {
+            let codec = codecs[ci]
+            let pos = xb_math.ChunkPos.new(ci.to_i32(), 0)
+            let got_opt = read_region_chunk_raw(dir, pos) catch {
+                err => {
+                    dbg(err)
+                    assert false
+                    return
+                }
+            }
+            let got = expect_ok_anvil(move got_opt)?
+            assert got.codec == codec
+            assert !got.external
+            assert got.timestamp == 1700000000u32 + ci.to_u32()
+            let named = xb_nbt.decode_named(got.raw_nbt.view_of()) catch {
+                _ => {
+                    assert false
+                    return
+                }
+            }
+            assert named.root.get_str("Label") == .Some("codec_$codec")
+            assert named.root.get_int("Value") == .Some(ci.to_i32() * 100 + 7)
+        }
+    }
+}
+
+test "external .mcc chunk overflow and cleanup on shrink under MemFs" {
+    provide { std.sys.MemFs() } {
+        let dir = "/world/region"
+        let pos = xb_math.ChunkPos.new(-1, -1)
+        let opts = RegionOptions {
+            default_codec: CODEC_ZLIB,
+            external_threshold_bytes: 32,
+            zlib_level: DEFAULT_ZLIB_LEVEL,
+        }
+        // Write payload large enough that compressed size > 32 bytes.
+        let big_nbt = xb_nbt.NbtCompound.new()
+        let rnd = make_pseudo_random_bytes(256)
+        let rnd_i8: Vec<i8> = Vec.with_capacity(rnd.len())
+        for i in 0..rnd.len() {
+            rnd_i8.push(rnd[i].to_i8())
+        }
+        big_nbt.put_byte_array("Blob", move rnd_i8)
+        let raw_b = std.bytes.Bytes.new()
+        xb_nbt.encode_named("", big_nbt, mut raw_b) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let batch: Vec<RegionWriteEntry> = Vec.with_capacity(1)
+        batch.push(RegionWriteEntry.new(pos, std.bytes.Bytes.into_vec(move raw_b), 42u32, CODEC_ZLIB))
+        let _ = write_region_batch(dir, -1, -1, batch.view_of(), opts) catch {
+            err => {
+                dbg(err)
+                assert false
+                return
+            }
+        }
+
+        let ext_path = external_chunk_path(dir, pos)
+        assert file_exists(ext_path)?
+
+        let loaded = expect_ok_anvil(read_region_chunk_raw(dir, pos)?)?
+        assert loaded.external
+        assert loaded.codec == CODEC_ZLIB
+        assert loaded.timestamp == 42u32
+
+        // Overwrite with tiny inline chunk using high threshold -> .mcc must be cleaned up.
+        let small_raw = encode_sample_raw("ok", 99)
+        let small_batch: Vec<RegionWriteEntry> = Vec.with_capacity(1)
+        small_batch.push(RegionWriteEntry.new(pos, move small_raw, 43u32, CODEC_ZLIB))
+        let _ = write_region_batch(dir, -1, -1, small_batch.view_of(), RegionOptions.default())?
+        assert !file_exists(ext_path)?
+        let loaded2 = expect_ok_anvil(read_region_chunk_raw(dir, pos)?)?
+        assert !loaded2.external
+        assert loaded2.timestamp == 43u32
+    }
+}
+
+test "ChunkColumn + ChunkLightData + BlockRegistry round-trip (single, 4-bit, 5-bit, out-of-order Y, block_entities)" {
+    let reg = make_test_registry()?
+    let biomes: [str; 3] = ["minecraft:plains", "minecraft:desert", "minecraft:taiga"]
+    let pos = xb_math.ChunkPos.new(3, -5)
+    let chunk = xb_world_core.ChunkColumn.empty(pos, -64, 4, 0u32)
+
+    // Section 0 (Y=-4): SingleValue bedrock (state 1).
+    chunk.sections[0] = xb_world_core.ChunkSection.uniform(1u32, 0u32)
+
+    // Section 1 (Y=-3): Indirect 4-bit with multi-property oak_stairs (facing=east, half=bottom -> id 13), grass snowy=true (4), water (14).
+    let _ = chunk.set_block(0, -48, 0, 2u32)
+    let _ = chunk.set_block(1, -48, 0, 3u32)
+    let _ = chunk.set_block(2, -48, 0, 4u32)
+    let _ = chunk.set_block(3, -47, 5, 13u32)
+    let _ = chunk.set_block(4, -46, 6, 14u32)
+    let _ = chunk.sections[1].set_biome(1, 2, 3, 2u32)
+    let _ = chunk.sections[1].set_biome(0, 0, 0, 1u32)
+
+    // Section 2 (Y=-2): >16 distinct states (forces 5-bit palette packing!).
+    for k in 0u32..20u32 {
+        let sid = if k < 15u32 { k } else { 100u32 + k }
+        let _ = chunk.set_block(k.to_u64() & 15, -32, (k >> 4u32).to_u64(), sid)
+    }
+
+    // Light data including below-world (idx 0) and above-world (idx 5) sections.
+    let light = xb_world_core.ChunkLightData.empty(6)
+    let below_sky = xb_world_core.new_light_layer(0x55u8)
+    let s1_blk = xb_world_core.new_light_layer(0u8)
+    let s1_bm = s1_blk.items.slice_mut(0, xb_world_core.LIGHT_LAYER_BYTES)
+    xb_world_core.light_nibble_set(mut s1_bm, 3, 1, 5, 14u8)
+    let above_sky = xb_world_core.new_light_layer(0xFFu8)
+    light.sky[0] = .Some(move below_sky)
+    light.block[2] = .Some(move s1_blk)
+    light.sky[5] = .Some(move above_sky)
+
+    // Block entity compound.
+    let be = xb_nbt.NbtCompound.new()
+    be.put_str("id", "minecraft:chest")
+    be.put_int("x", 50)
+    be.put_int("y", -47)
+    be.put_int("z", -75)
+    let bes: Vec<xb_nbt.NbtCompound> = Vec.with_capacity(1)
+    bes.push(move be)
+
+    let root = encode_chunk_nbt(
+        chunk,
+        .Some(light),
+        12345i64,
+        98765i64,
+        "minecraft:full",
+        bes.view_of(),
+        .Some(reg),
+        biomes,
+    )
+    root.put_str("CustomMeta", "preserved")
+
+    // Verify DataVersion & SingleValue omits `data`.
+    assert root.get_int("DataVersion") == .Some(MC_26_4_DATA_VERSION)
+    let secs = expect_ok_anvil(root.get_list("sections"))?
+    // The open-sky row above the world holds nothing a reader cannot derive, so it is not stored.
+    assert secs.len() == 5
+    let sec0 = expect_ok_anvil(secs.get_compound(1))?
+    let bs0 = expect_ok_anvil(sec0.get_compound("block_states"))?
+    assert !bs0.contains("data")
+
+    // Verify 5-bit section has `data` array of ceil(4096 / floor(64/5)) = ceil(4096 / 12) = 342 longs.
+    let sec2 = expect_ok_anvil(secs.get_compound(3))?
+    let bs2 = expect_ok_anvil(sec2.get_compound("block_states"))?
+    let data2 = expect_ok_anvil(bs2.get_long_array("data"))?
+    assert data2.len() == 342
+
+    // Reverse section order to verify out-of-order Y decoding!
+    let reversed = xb_nbt.NbtList.with_capacity(secs.len())
+    for i in 0..secs.len() {
+        let rev_idx = secs.len() - 1 - i
+        if secs.get_cloned(rev_idx) is .Some(t) {
+            reversed.push(move t)
+        }
+    }
+    root.put_list("sections", move reversed)
+
+    let rec = decode_chunk_nbt(root, .Some(reg), biomes) catch {
+        err => {
+            dbg(err)
+            assert false
+            return
+        }
+    }
+    assert rec.chunk.pos == pos
+    assert rec.chunk.min_y == -64
+    assert rec.chunk.sections.len() == 4
+    assert rec.inhabited_time == 12345i64
+    assert rec.last_update == 98765i64
+    assert rec.status == "minecraft:full"
+    assert rec.extra_root.get_str("CustomMeta") == .Some("preserved")
+    assert rec.block_entities.len() == 1
+    assert rec.block_entities[0].get_str("id") == .Some("minecraft:chest")
+
+    // Verify block states & multi-property oak_stairs round-trip.
+    assert rec.chunk.get_block(0, -64, 0) == 1u32
+    assert rec.chunk.get_block(0, -48, 0) == 2u32
+    assert rec.chunk.get_block(1, -48, 0) == 3u32
+    assert rec.chunk.get_block(2, -48, 0) == 4u32
+    assert rec.chunk.get_block(3, -47, 5) == 13u32
+    assert rec.chunk.get_block(4, -46, 6) == 14u32
+    assert rec.chunk.sections[1].get_biome(1, 2, 3) == 2u32
+    assert rec.chunk.sections[1].get_biome(0, 0, 0) == 1u32
+    assert rec.chunk.sections[1].fluid_count == 1u16
+
+    // Verify 5-bit section decoded cleanly.
+    for k in 0u32..20u32 {
+        let sid = if k < 15u32 { k } else { 100u32 + k }
+        assert rec.chunk.get_block(k.to_u64() & 15, -32, (k >> 4u32).to_u64()) == sid
+    }
+
+    // Verify light layers including below/above world sections.
+    let decoded_light = expect_ok_anvil(rec.light)?
+    let .Some(got_below) = decoded_light.sky[0] else { assert false; return }
+    assert got_below[0] == 0x55u8
+    let .Some(got_s1_blk) = decoded_light.block[2] else { assert false; return }
+    assert xb_world_core.light_nibble_get(got_s1_blk.view_of(), 3, 1, 5) == 14u8
+    let .Some(got_above) = decoded_light.sky[5] else { assert false; return }
+    assert got_above[2047] == 0xFFu8
+}
+
+test "chunk NBT uses the MC 26.4 status, palette and sky-light forms and still reads the older one" {
+    let reg = make_test_registry()?
+    let biomes: [str; 2] = ["minecraft:plains", "minecraft:desert"]
+    let chunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 4, 0u32)
+    let _ = chunk.set_block(0, -64, 0, 2u32)
+    let _ = chunk.set_block(1, -64, 0, 13u32)
+    let cells: Vec<u32> = Vec.with_capacity(4096)
+    for i in 0..4096 {
+        cells.push(if i == 5 { 1u32 } else { 0u32 })
+    }
+    chunk.sections[0].biomes = xb_world_core.BiomePalette.from_cells(cells.view_of())
+    let light = xb_world_core.ChunkLightData.empty(6)
+    // Section -4 is lit only at (5, 3, 5); everything above is open sky.
+    let bottom = xb_world_core.new_light_layer(0u8)
+    let bm = bottom.items.slice_mut(0, xb_world_core.LIGHT_LAYER_BYTES)
+    xb_world_core.light_nibble_set(mut bm, 5, 3, 5, 9u8)
+    light.sky[1] = .Some(move bottom)
+    for i in 2..6 {
+        light.sky[i] = .Some(xb_world_core.new_light_layer(0xFFu8))
+    }
+
+    let root = encode_chunk_nbt(chunk, .Some(light), 0i64, 0i64, "", [], .Some(reg), biomes)
+    assert root.get_str("status") == .Some("minecraft:full")
+    assert !root.contains("Status")
+    let sections = expect_ok_anvil(root.get_list("sections"))?
+    let first = expect_ok_anvil(sections.get_compound(0))?
+    // Blended biome borders are stored per block, not per 4x4x4 quart.
+    let stored_biomes = expect_ok_anvil(first.get_compound("biomes"))?
+    assert expect_ok_anvil(stored_biomes.get_long_array("data"))?.len() == 64
+    let block_states = expect_ok_anvil(first.get_compound("block_states"))?
+    let palette = expect_ok_anvil(block_states.get_list("palette"))?
+    let states: u64 = 0
+    for i in 0..palette.len() {
+        match expect_ok_anvil(palette.get_cloned(i))? {
+            .String(name) => { assert name == "minecraft:air" || name == "minecraft:stone" },
+            .Compound(c) => {
+                assert c.contains("id") && c.contains("properties") && !c.contains("Name")
+                states += 1
+            },
+            _ => { assert false },
+        }
+    }
+    assert states == 1
+    // Only the block section and the one above it store sky light.
+    let stored_sky: u64 = 0
+    for i in 0..sections.len() {
+        if expect_ok_anvil(sections.get_compound(i))?.contains("SkyLight") {
+            stored_sky += 1
+        }
+    }
+    assert stored_sky == 2
+
+    let bytes = std.bytes.Bytes.new()
+    xb_nbt.encode_named("", root, mut bytes) catch { _ => { assert false; return } }
+    let reread = xb_nbt.decode_named(bytes.view_of()) catch { _ => { assert false; return } }
+    let rec = decode_chunk_nbt(reread.root, .Some(reg), biomes)?
+    assert rec.chunk.get_block(0, -64, 0) == 2u32
+    assert rec.chunk.get_block(1, -64, 0) == 13u32
+    assert rec.chunk.sections[0].biomes.get_cell(5) == 1u32
+    assert rec.chunk.sections[0].biomes.get_cell(4) == 0u32
+    assert rec.chunk.sections[1].biomes.is_quart()
+    let .Some(loaded) = rec.light else { assert false; return }
+    let .Some(top) = loaded.sky[5] else { assert false; return }
+    assert top[0] == 0xFFu8
+    let .Some(low) = loaded.sky[1] else { assert false; return }
+    assert xb_world_core.light_nibble_get(low.view_of(), 5, 3, 5) == 9u8
+
+    // The form written before DataVersion 5006.
+    let old_entry = xb_nbt.NbtCompound.new()
+    old_entry.put_str("Name", "minecraft:stone")
+    assert decode_block_state_entry(.Compound(move old_entry), .Some(reg)) == .Some(2u32)
+}
+
+test "AnvilWorldStore coalesced batch save, sibling preservation, entities/poi, level.dat, and crash .tmp resilience" {
+    provide { std.sys.MemFs() } {
+        let store = AnvilWorldStore.open("/my_world") catch {
+            err => {
+                dbg(err)
+                assert false
+                return
+            }
+        }
+        let biomes: [str; 1] = ["minecraft:plains"]
+
+        // 1. Save level.dat twice -> verify level.dat_old backup.
+        let ld1 = LevelDat.default_flat("AlphaWorld", 111i64)
+        store.save_level_dat(ld1) catch { _ => { assert false; return } }
+        let ld2 = LevelDat.default_flat("BetaWorld", 222i64)
+        ld2.time = 12000i64
+        store.save_level_dat(ld2) catch { _ => { assert false; return } }
+        let loaded_ld = expect_ok_anvil(store.load_level_dat()?)?
+        assert loaded_ld.level_name == "BetaWorld"
+        assert loaded_ld.seed == 222i64
+        assert loaded_ld.time == 12000i64
+        assert loaded_ld.data_version == MC_26_4_1_DATA_VERSION
+        assert file_exists("/my_world/level.dat_old")?
+        let old_gz = read_file_bytes("/my_world/level.dat_old") catch { _ => { assert false; return } }
+        let old_ld = decode_level_dat_gzip(old_gz.view_of()) catch { _ => { assert false; return } }
+        assert old_ld.level_name == "AlphaWorld"
+
+        // 2. Save sibling chunk (5, 5) first, then batch save (0, 0), (1, 0), and (-1, -1).
+        let c_sib = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(5, 5), -64, 2, 0u32)
+        let _ = c_sib.set_block(1, -60, 1, 9u32)
+        let extra = xb_nbt.NbtCompound.new()
+        extra.put_str("CustomMeta", "keep-me")
+        let _ = store.save_chunk(SaveChunkInput {
+            chunk: move c_sib,
+            light: .None,
+            inhabited_time: 10i64,
+            last_update: 20i64,
+            status: "minecraft:full",
+            block_entities: Vec.new(),
+            extra_root: move extra,
+            codec: CODEC_ZLIB,
+            timestamp: 100u32,
+        }, .None, biomes, 100u32) catch { _ => { assert false; return } }
+
+        let batch: Vec<SaveChunkInput> = Vec.with_capacity(3)
+        let c0 = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 2, 0u32)
+        let _ = c0.set_block(2, -62, 2, 10u32)
+        batch.push(SaveChunkInput {
+            chunk: move c0,
+            light: .None,
+            inhabited_time: 1i64,
+            last_update: 2i64,
+            status: "minecraft:full",
+            block_entities: Vec.new(),
+            extra_root: xb_nbt.NbtCompound.new(),
+            codec: CODEC_ZLIB,
+            timestamp: 200u32,
+        })
+        let c1 = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(1, 0), -64, 2, 0u32)
+        let _ = c1.set_block(3, -63, 3, 2u32)
+        batch.push(SaveChunkInput {
+            chunk: move c1,
+            light: .None,
+            inhabited_time: 3i64,
+            last_update: 4i64,
+            status: "minecraft:full",
+            block_entities: Vec.new(),
+            extra_root: xb_nbt.NbtCompound.new(),
+            codec: CODEC_LZ4,
+            timestamp: 201u32,
+        })
+        let cn = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(-1, -1), -64, 2, 0u32)
+        let _ = cn.set_block(4, -64, 4, 1u32)
+        batch.push(SaveChunkInput {
+            chunk: move cn,
+            light: .None,
+            inhabited_time: 5i64,
+            last_update: 6i64,
+            status: "minecraft:full",
+            block_entities: Vec.new(),
+            extra_root: xb_nbt.NbtCompound.new(),
+            codec: CODEC_ZLIB,
+            timestamp: 202u32,
+        })
+        let saved_count = store.save_chunks_batch(batch.view_of(), .None, biomes, 250u32) catch {
+            err => {
+                dbg(err)
+                assert false
+                return
+            }
+        }
+        assert saved_count == 3
+
+        // Verify untouched sibling (5, 5) survived coalesced batch write in r.0.0.mca!
+        let r00_slots = list_present_slots(store.region_dir, 0, 0) catch { _ => { assert false; return } }
+        assert r00_slots.len() == 3
+        let r_neg_slots = list_present_slots(store.region_dir, -1, -1) catch { _ => { assert false; return } }
+        assert r_neg_slots.len() == 1
+
+        // 3. Simulate interrupted crash .tmp files left behind -> loads must ignore them cleanly.
+        let garbage: Vec<u8> = Vec.with_capacity(4)
+        garbage.push(0xDEu8)
+        garbage.push(0xADu8)
+        garbage.push(0xBEu8)
+        garbage.push(0xEFu8)
+        let crash_tmp = std.path.join(store.region_dir, "r.0.0.mca.tmp")
+        std.sys.Fs.write(crash_tmp, garbage) catch { _ => { assert false; return } }
+        let garbage2: Vec<u8> = Vec.with_capacity(2)
+        garbage2.push(0x01u8)
+        garbage2.push(0x02u8)
+        std.sys.Fs.write("/my_world/level.dat.tmp", garbage2) catch { _ => { assert false; return } }
+
+        let got_sib = expect_ok_anvil(store.load_chunk(xb_math.ChunkPos.new(5, 5), .None, biomes)?)?
+        assert got_sib.chunk.get_block(1, -60, 1) == 9u32
+        assert got_sib.extra_root.get_str("CustomMeta") == .Some("keep-me")
+        let got_c0 = expect_ok_anvil(store.load_chunk(xb_math.ChunkPos.new(0, 0), .None, biomes)?)?
+        assert got_c0.chunk.get_block(2, -62, 2) == 10u32
+        let got_c1 = expect_ok_anvil(store.load_chunk(xb_math.ChunkPos.new(1, 0), .None, biomes)?)?
+        assert got_c1.chunk.get_block(3, -63, 3) == 2u32
+        let got_cn = expect_ok_anvil(store.load_chunk(xb_math.ChunkPos.new(-1, -1), .None, biomes)?)?
+        assert got_cn.chunk.get_block(4, -64, 4) == 1u32
+        let got_ld_after_crash = expect_ok_anvil(store.load_level_dat()?)?
+        assert got_ld_after_crash.level_name == "BetaWorld"
+
+        // 4. Entities and POI region round-trips.
+        let ent = xb_nbt.NbtCompound.new()
+        ent.put_int("DataVersion", MC_26_4_DATA_VERSION)
+        ent.put_str("EntityTag", "minecraft:cow")
+        store.save_entity_chunk(xb_math.ChunkPos.new(-1, -1), ent, 300u32) catch { _ => { assert false; return } }
+        let got_ent = expect_ok_anvil(store.load_entity_chunk(xb_math.ChunkPos.new(-1, -1))?)?
+        assert got_ent.get_str("EntityTag") == .Some("minecraft:cow")
+
+        let poi = xb_nbt.NbtCompound.new()
+        poi.put_int("DataVersion", MC_26_4_DATA_VERSION)
+        poi.put_str("PoiType", "minecraft:nether_portal")
+        store.save_poi_chunk(xb_math.ChunkPos.new(0, 0), poi, 301u32) catch { _ => { assert false; return } }
+        let got_poi = expect_ok_anvil(store.load_poi_chunk(xb_math.ChunkPos.new(0, 0))?)?
+        assert got_poi.get_str("PoiType") == .Some("minecraft:nether_portal")
+    }
+}
+
+test "adversarial chunk NBT rejects extreme yPos and missing multi-palette data, and corrupt mca fails loudly" {
+    // 1. Extreme yPos must fail loudly instead of OOM / i32 overflow
+    let bad_root = xb_nbt.NbtCompound.new()
+    bad_root.put_int("xPos", 0)
+    bad_root.put_int("yPos", -1000000)
+    bad_root.put_int("zPos", 0)
+    bad_root.put_list("sections", xb_nbt.NbtList.new())
+    let y_rejected = try {
+        let _ = decode_chunk_nbt(bad_root, .None, [])?
+        false
+    } catch {
+        AnvilError.InvalidSchema(_) => true,
+        other => { dbg(other); false },
+    }
+    assert y_rejected
+
+    // 2. Multi-entry block_states palette missing `data` must fail with InvalidSchema
+    let bad_pal = xb_nbt.NbtCompound.new()
+    bad_pal.put_int("xPos", 0)
+    bad_pal.put_int("yPos", -4)
+    bad_pal.put_int("zPos", 0)
+    let secs = xb_nbt.NbtList.new()
+    let s0 = xb_nbt.NbtCompound.new()
+    s0.put_byte("Y", -4i8)
+    let bs = xb_nbt.NbtCompound.new()
+    let pl = xb_nbt.NbtList.new()
+    let e0 = xb_nbt.NbtCompound.new()
+    e0.put_str("Name", "minecraft:air")
+    let e1 = xb_nbt.NbtCompound.new()
+    e1.put_str("Name", "minecraft:stone")
+    pl.push(.Compound(move e0))
+    pl.push(.Compound(move e1))
+    bs.put_list("palette", move pl)
+    s0.put_compound("block_states", move bs)
+    secs.push(.Compound(move s0))
+    bad_pal.put_list("sections", move secs)
+    let pal_rejected = try {
+        let _ = decode_chunk_nbt(bad_pal, .None, [])?
+        false
+    } catch {
+        AnvilError.InvalidSchema(_) => true,
+        other => { dbg(other); false },
+    }
+    assert pal_rejected
+
+    // 3. Corrupt sibling slot in existing .mca must fail with CorruptChunk on batch rewrite
+    provide { std.sys.MemFs } {
+        let dir = "/corrupt_world/region"
+        ensure_dir_all(dir) catch { _ => { assert false; return } }
+        let bad_mca: Vec<u8> = Vec.with_capacity(HEADER_BYTES)
+        for _ in 0..HEADER_BYTES {
+            bad_mca.push(0u8)
+        }
+        // Slot 0 claims offset=99 sectors=1 past EOF -> corrupt sibling!
+        bad_mca[0] = 0u8
+        bad_mca[1] = 0u8
+        bad_mca[2] = 99u8
+        bad_mca[3] = 1u8
+        std.sys.Fs.write("$dir/r.0.0.mca", bad_mca) catch { _ => { assert false; return } }
+
+        let root = xb_nbt.NbtCompound.new()
+        root.put_int("xPos", 1)
+        let write_rejected = try {
+            write_region_chunk_nbt(dir, xb_math.ChunkPos.new(1, 0), "", root, 1u32, CODEC_ZLIB)?
+            false
+        } catch {
+            AnvilError.CorruptChunk(_) => true,
+            other => { dbg(other); false },
+        }
+        assert write_rejected
+    }
+}
+
+test "world layout resolves vanilla dimensions and legacy flat worlds" {
+    provide { std.sys.MemFs() } {
+        let fresh = WorldLayout.resolve("/wl_fresh") catch { _ => { assert false; return } }
+        assert(!fresh.legacy_flat)
+        assert(fresh.overworld.region_dir == "/wl_fresh/dimensions/minecraft/overworld/region")
+        assert(fresh.nether.region_dir == "/wl_fresh/dimensions/minecraft/the_nether/region")
+        assert(fresh.the_end.region_dir == "/wl_fresh/dimensions/minecraft/the_end/region")
+        assert(fresh.shared_data_dir == "/wl_fresh/data/minecraft")
+        assert(fresh.players_data_dir == "/wl_fresh/players/data")
+
+        std.sys.Fs.make_dir_all("/wl_flat/region") catch { _ => { assert false; return } }
+        let flat = WorldLayout.resolve("/wl_flat") catch { _ => { assert false; return } }
+        assert(flat.legacy_flat)
+        assert(flat.overworld.region_dir == "/wl_flat/region")
+        assert(flat.nether.region_dir == "/wl_flat/region")
+
+        let store_v = AnvilWorldStore.open("/wl_vanilla") catch { _ => { assert false; return } }
+        assert(store_v.region_dir == "/wl_vanilla/dimensions/minecraft/overworld/region")
+        assert(file_exists("/wl_vanilla/dimensions/minecraft/the_nether/region")?)
+        assert(file_exists("/wl_vanilla/dimensions/minecraft/the_end/entities")?)
+        let store_f = AnvilWorldStore.open("/wl_flat") catch { _ => { assert false; return } }
+        assert(store_f.region_dir == "/wl_flat/region")
+    }
+}
+
+test "level.dat preserves foreign keys and writes 26.4.1 spawn/version forms" {
+    provide { std.sys.MemFs() } {
+        ensure_dir_all("/ld_world") catch { _ => { assert false; return } }
+        let root = xb_nbt.NbtCompound.new()
+        let data = xb_nbt.NbtCompound.new()
+        data.put_int("DataVersion", MC_26_4_1_DATA_VERSION)
+        let version = xb_nbt.NbtCompound.new()
+        version.put_int("Id", MC_26_4_1_DATA_VERSION)
+        version.put_str("Name", "26.4.1")
+        version.put_str("Series", "main")
+        version.put_bool("Snapshot", false)
+        data.put_compound("Version", move version)
+        data.put_str("LevelName", "world")
+        data.put_long("Time", 248i64)
+        data.put_int("GameType", 1)
+        data.put_long("LastPlayed", 123i64)
+        data.put_bool("initialized", true)
+        data.put_int("version", 19133)
+        let history = xb_nbt.NbtList.new()
+        history.push(.Int(MC_26_4_1_DATA_VERSION))
+        data.put_list("version_history", move history)
+
+        let spawn = xb_nbt.NbtCompound.new()
+        spawn.put_str("dimension", "minecraft:overworld")
+        let spos: Vec<i32> = Vec.with_capacity(3)
+        spos.push(8i32)
+        spos.push(121i32)
+        spos.push(8i32)
+        spawn.put_int_array("pos", move spos)
+        spawn.put_float("pitch", 0.5f32)
+        spawn.put_float("yaw", 0.25f32)
+        data.put_compound("spawn", move spawn)
+
+        let packs = xb_nbt.NbtCompound.new()
+        let enabled = xb_nbt.NbtList.new()
+        enabled.push(.String("vanilla"))
+        let disabled = xb_nbt.NbtList.new()
+        disabled.push(.String("trade_rebalance"))
+        packs.put_list("Enabled", move enabled)
+        packs.put_list("Disabled", move disabled)
+        data.put_compound("DataPacks", move packs)
+
+        let brands = xb_nbt.NbtList.new()
+        brands.push(.String("vanilla"))
+        data.put_list("ServerBrands", move brands)
+        data.put_bool("WasModded", false)
+        data.put_bool("allowCommands", false)
+
+        let ds = xb_nbt.NbtCompound.new()
+        ds.put_str("difficulty", "normal")
+        ds.put_bool("hardcore", false)
+        ds.put_bool("locked", false)
+        data.put_compound("difficulty_settings", move ds)
+
+        let unknown = xb_nbt.NbtCompound.new()
+        unknown.put_byte("WeirdByte", 7i8)
+        unknown.put_float("WeirdFloat", 1.5f32)
+        let la: Vec<i64> = Vec.with_capacity(2)
+        la.push(1i64)
+        la.push(2i64)
+        unknown.put_long_array("WeirdLongs", move la)
+        data.put_compound("CustomUnknown", move unknown)
+        root.put_compound("Data", move data)
+        write_named_gzip_atomic("/ld_world/level.dat", "", root) catch { _ => { assert false; return } }
+
+        let wgs = xb_nbt.NbtCompound.new()
+        wgs.put_long("seed", 777i64)
+        let dims = xb_nbt.NbtCompound.new()
+        dims.put_str("marker", "keep-dimensions")
+        wgs.put_compound("dimensions", move dims)
+        write_saved_data_file("/ld_world/data/minecraft/world_gen_settings.dat", move wgs, MC_26_4_1_DATA_VERSION) catch { _ => { assert false; return } }
+
+        let clocks = xb_nbt.NbtCompound.new()
+        let ow = xb_nbt.NbtCompound.new()
+        ow.put_long("total_ticks", 1205i64)
+        clocks.put_compound("minecraft:overworld", move ow)
+        let end_clock = xb_nbt.NbtCompound.new()
+        end_clock.put_long("total_ticks", 248i64)
+        clocks.put_compound("minecraft:the_end", move end_clock)
+        write_saved_data_file("/ld_world/data/minecraft/world_clocks.dat", move clocks, MC_26_4_1_DATA_VERSION) catch { _ => { assert false; return } }
+
+        let ld_opt = read_level_dat("/ld_world") catch { _ => { assert false; return } }
+        let .Some(ld) = ld_opt else { assert false; return }
+        assert(ld.level_name == "world")
+        assert(ld.time == 248i64)
+        assert(ld.day_time == 1205i64)
+        assert(ld.spawn_x == 8i32)
+        assert(ld.spawn_y == 121i32)
+        assert(ld.spawn_z == 8i32)
+        assert(ld.spawn_angle == 0.25f32)
+        assert(ld.seed == 777i64)
+
+        ld.time = 500i64
+        ld.spawn_x = 9i32
+        ld.spawn_y = 122i32
+        ld.spawn_z = 10i32
+        ld.spawn_angle = 1.5f32
+        ld.level_name = "changed"
+        write_level_dat("/ld_world", ld) catch { _ => { assert false; return } }
+
+        let bytes = read_file_bytes("/ld_world/level.dat") catch { _ => { assert false; return } }
+        let named = xb_nbt.decode_named_gzip(bytes.view_of()) catch { _ => { assert false; return } }
+        let .Some(d2) = named.root.get_compound("Data") else { assert false; return }
+        assert(d2.get_int("DataVersion") == .Some(MC_26_4_1_DATA_VERSION))
+        assert(d2.get_str("LevelName") == .Some("changed"))
+        assert(d2.get_long("Time") == .Some(500i64))
+        assert(!d2.contains("DayTime"))
+        assert(!d2.contains("SpawnX"))
+        assert(!d2.contains("SpawnY"))
+        assert(!d2.contains("SpawnZ"))
+        assert(!d2.contains("SpawnAngle"))
+        assert(d2.get_int("version") == .Some(19133))
+
+        if d2.get_compound("spawn") is .Some(sp2) {
+            assert(sp2.get_str("dimension") == .Some("minecraft:overworld"))
+            assert(sp2.get_float("pitch") == .Some(0.5f32))
+            assert(sp2.get_float("yaw") == .Some(1.5f32))
+            if sp2.get_int_array("pos") is .Some(p2) {
+                assert(p2.len() == 3u64)
+                assert(p2[0] == 9i32 && p2[1] == 122i32 && p2[2] == 10i32)
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+        if d2.get_compound("Version") is .Some(v2) {
+            assert(v2.get_int("Id") == .Some(MC_26_4_1_DATA_VERSION))
+            assert(v2.get_str("Name") == .Some("26.4.1"))
+        } else {
+            assert(false)
+        }
+        if d2.get_list("version_history") is .Some(vh2) {
+            assert(vh2.len() == 1u64)
+            if vh2.get_cloned(0u64) is .Some(tag) {
+                match tag {
+                    .Int(v) => assert(v == MC_26_4_1_DATA_VERSION),
+                    _ => assert(false),
+                }
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+        if d2.get_compound("DataPacks") is .Some(pk2) {
+            if pk2.get_list("Disabled") is .Some(dl2) {
+                assert(dl2.get_str(0) == .Some("trade_rebalance"))
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+        if d2.get_list("ServerBrands") is .Some(br2) {
+            assert(br2.get_str(0) == .Some("vanilla"))
+        } else {
+            assert(false)
+        }
+        if d2.get_compound("CustomUnknown") is .Some(u2) {
+            assert(u2.get_byte("WeirdByte") == .Some(7i8))
+            assert(u2.get_float("WeirdFloat") == .Some(1.5f32))
+            if u2.get_long_array("WeirdLongs") is .Some(l2) {
+                assert(l2.len() == 2u64 && l2[0] == 1i64 && l2[1] == 2i64)
+            } else {
+                assert(false)
+            }
+        } else {
+            assert(false)
+        }
+
+        let wgs2_opt = read_saved_data("/ld_world", "data/minecraft/world_gen_settings.dat")
+        let .Some(wgs2) = wgs2_opt else { assert false; return }
+        assert(wgs2.get_long("seed") == .Some(777i64))
+        if wgs2.get_compound("dimensions") is .Some(dm2) {
+            assert(dm2.get_str("marker") == .Some("keep-dimensions"))
+        } else {
+            assert(false)
+        }
+
+        let gr = xb_nbt.NbtCompound.new()
+        gr.put_bool("minecraft:pvp", false)
+        let unk = xb_nbt.NbtCompound.new()
+        unk.put_int("FutureRule", 42)
+        gr.put_compound("future_rule_data", move unk)
+        write_saved_data_file("/ld_world/data/minecraft/game_rules.dat", move gr, MC_26_4_1_DATA_VERSION) catch { _ => { assert false; return } }
+        let overlay = xb_nbt.NbtCompound.new()
+        overlay.put_bool("minecraft:pvp", true)
+        write_saved_data_file_merged("/ld_world/data/minecraft/game_rules.dat", overlay, MC_26_4_1_DATA_VERSION) catch { _ => { assert false; return } }
+        let gr2_opt = read_saved_data("/ld_world", "data/minecraft/game_rules.dat")
+        let .Some(gr2) = gr2_opt else { assert false; return }
+        assert(gr2.get_bool("minecraft:pvp") == .Some(true))
+        if gr2.get_compound("future_rule_data") is .Some(uk2) {
+            assert(uk2.get_int("FutureRule") == .Some(42))
+        } else {
+            assert(false)
+        }
+    }
+}

@@ -1,0 +1,179 @@
+/// Exact vanilla MC 26.4 `WorldBorder` sizing, linear interpolation, distance, damage, and clamping.
+/// All hot-path functions are pure and allocation-free.
+namespace xb_rules
+
+pub const WORLD_BORDER_MIN_SIZE: f64 = 1.0
+pub const WORLD_BORDER_MAX_SIZE: f64 = 59999968.0
+pub const WORLD_BORDER_DEFAULT_DAMAGE_PER_BLOCK: f64 = 0.2
+pub const WORLD_BORDER_DEFAULT_SAFE_ZONE: f64 = 5.0
+pub const WORLD_BORDER_DEFAULT_WARNING_BLOCKS: i32 = 5
+pub const WORLD_BORDER_DEFAULT_WARNING_TIME: i32 = 15
+
+/// World border state matching vanilla MC 26.4 semantics.
+@derive(Show)
+pub struct WorldBorder {
+    pub center_x: f64,
+    pub center_z: f64,
+    pub size: f64,
+    pub target_size: f64,
+    pub lerp_start_tick: u64,
+    pub lerp_duration_ticks: u64,
+    pub damage_per_block: f64,
+    pub damage_safe_zone: f64,
+    pub warning_blocks: i32,
+    pub warning_time: i32,
+}
+
+priv fn clamp_border_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if !(v >= lo) {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn abs_f64(v: f64) -> f64 {
+    if v < 0.0 { 0.0 - v } else { v }
+}
+
+priv fn clamp_size(size: f64) -> f64 {
+    clamp_border_f64(size, WORLD_BORDER_MIN_SIZE, WORLD_BORDER_MAX_SIZE)
+}
+
+/// Vanilla default world border centered at `(0, 0)` with size `59_999_968.0`.
+pub fn WorldBorder.default() -> WorldBorder {
+    WorldBorder {
+        center_x: 0.0,
+        center_z: 0.0,
+        size: WORLD_BORDER_MAX_SIZE,
+        target_size: WORLD_BORDER_MAX_SIZE,
+        lerp_start_tick: 0,
+        lerp_duration_ticks: 0,
+        damage_per_block: WORLD_BORDER_DEFAULT_DAMAGE_PER_BLOCK,
+        damage_safe_zone: WORLD_BORDER_DEFAULT_SAFE_ZONE,
+        warning_blocks: WORLD_BORDER_DEFAULT_WARNING_BLOCKS,
+        warning_time: WORLD_BORDER_DEFAULT_WARNING_TIME,
+    }
+}
+
+/// Constructs a stationary world border with the given center and clamped side length.
+pub fn WorldBorder.with_center_and_size(center_x: f64, center_z: f64, size: f64) -> WorldBorder {
+    let clamped = clamp_size(size)
+    WorldBorder {
+        center_x,
+        center_z,
+        size: clamped,
+        target_size: clamped,
+        lerp_start_tick: 0,
+        lerp_duration_ticks: 0,
+        damage_per_block: WORLD_BORDER_DEFAULT_DAMAGE_PER_BLOCK,
+        damage_safe_zone: WORLD_BORDER_DEFAULT_SAFE_ZONE,
+        warning_blocks: WORLD_BORDER_DEFAULT_WARNING_BLOCKS,
+        warning_time: WORLD_BORDER_DEFAULT_WARNING_TIME,
+    }
+}
+
+/// Returns the interpolated side length at `tick`, clamped to `[1.0, 59_999_968.0]`.
+pub fn WorldBorder.current_size(wb: WorldBorder, tick: u64) -> f64 {
+    if wb.lerp_duration_ticks == 0 {
+        return clamp_size(wb.target_size)
+    }
+    if tick <= wb.lerp_start_tick {
+        return clamp_size(wb.size)
+    }
+    let elapsed = tick - wb.lerp_start_tick
+    if elapsed >= wb.lerp_duration_ticks {
+        return clamp_size(wb.target_size)
+    }
+    let t = elapsed.to_f64() / wb.lerp_duration_ticks.to_f64()
+    clamp_size(wb.size + (wb.target_size - wb.size) * t)
+}
+
+/// Immediately sets the border side length (cancelling any active lerp).
+pub fn WorldBorder.set_size(mut wb: WorldBorder, new_size: f64) {
+    let clamped = clamp_size(new_size)
+    wb.size = clamped
+    wb.target_size = clamped
+    wb.lerp_start_tick = 0
+    wb.lerp_duration_ticks = 0
+}
+
+/// Starts a linear shrink/expand transition from the current interpolated size to `target`.
+pub fn WorldBorder.start_lerp(
+    mut wb: WorldBorder,
+    target: f64,
+    duration_ticks: u64,
+    now_tick: u64,
+) {
+    let current = wb.current_size(now_tick)
+    let clamped_target = clamp_size(target)
+    if duration_ticks == 0 {
+        wb.size = clamped_target
+        wb.target_size = clamped_target
+        wb.lerp_start_tick = now_tick
+        wb.lerp_duration_ticks = 0
+        return
+    }
+    wb.size = current
+    wb.target_size = clamped_target
+    wb.lerp_start_tick = now_tick
+    wb.lerp_duration_ticks = duration_ticks
+}
+
+/// Returns true while the border is actively shrinking at `tick`.
+pub fn WorldBorder.is_shrinking(wb: WorldBorder, tick: u64) -> bool {
+    if wb.lerp_duration_ticks == 0 {
+        return false
+    }
+    if tick < wb.lerp_start_tick || (tick - wb.lerp_start_tick) >= wb.lerp_duration_ticks {
+        return false
+    }
+    wb.target_size < wb.size
+}
+
+/// Returns true while the border is actively expanding at `tick`.
+pub fn WorldBorder.is_expanding(wb: WorldBorder, tick: u64) -> bool {
+    if wb.lerp_duration_ticks == 0 {
+        return false
+    }
+    if tick < wb.lerp_start_tick || (tick - wb.lerp_start_tick) >= wb.lerp_duration_ticks {
+        return false
+    }
+    wb.target_size > wb.size
+}
+
+/// Signed distance outside the border square at `tick` (`> 0.0` outside, `<= 0.0` inside/edge).
+pub fn WorldBorder.distance_outside(wb: WorldBorder, tick: u64, x: f64, z: f64) -> f64 {
+    let half = wb.current_size(tick) * 0.5
+    let dx = abs_f64(x - wb.center_x) - half
+    let dz = abs_f64(z - wb.center_z) - half
+    if dx > dz { dx } else { dz }
+}
+
+/// Returns true when `(x, z)` lies inside or on the border edge at `tick`.
+pub fn WorldBorder.is_inside(wb: WorldBorder, tick: u64, x: f64, z: f64) -> bool {
+    wb.distance_outside(tick, x, z) <= 0.0
+}
+
+/// Per-tick world border damage for `(x, z)` at `tick`:
+/// `max(0.0, (dist_outside - damage_safe_zone) * damage_per_block)`.
+pub fn WorldBorder.damage_for_pos(wb: WorldBorder, tick: u64, x: f64, z: f64) -> f32 {
+    let dist = wb.distance_outside(tick, x, z)
+    if dist <= wb.damage_safe_zone || wb.damage_per_block <= 0.0 {
+        return 0.0f32
+    }
+    let dmg = (dist - wb.damage_safe_zone) * wb.damage_per_block
+    if dmg <= 0.0 { 0.0f32 } else { dmg.to_f32() }
+}
+
+/// Clamps `(x, z)` to lie inside the border square at `tick`.
+pub fn WorldBorder.clamp_inside(wb: WorldBorder, tick: u64, x: f64, z: f64) -> (f64, f64) {
+    let half = wb.current_size(tick) * 0.5
+    let min_x = wb.center_x - half
+    let max_x = wb.center_x + half
+    let min_z = wb.center_z - half
+    let max_z = wb.center_z + half
+    (clamp_border_f64(x, min_x, max_x), clamp_border_f64(z, min_z, max_z))
+}

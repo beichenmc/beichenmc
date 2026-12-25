@@ -1,0 +1,479 @@
+/// Unit and VM-fuzz tests for `xb_cmdhide`.
+namespace xb_cmdhide
+
+priv fn new_loaded_ctx() -> xb_api.HotPluginContext {
+    let ctx = xb_api.HotPluginContext.new("xb_cmdhide")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    ctx
+}
+
+test "abi_version matches HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+}
+
+test "group allowlist inheritance and namespaced bypass blocking" {
+    let ctx = new_loaded_ctx()
+
+    // Default group allows expected baseline commands.
+    assert is_command_allowed(ctx, "default", "/help")
+    assert is_command_allowed(ctx, "default", "list")
+    assert is_command_allowed(ctx, "default", "/msg Alice hi")
+    assert is_command_allowed(ctx, "default", "/tell Bob hi")
+    assert is_command_allowed(ctx, "default", "/w Carol hi")
+    assert is_command_allowed(ctx, "default", "/teammsg hey")
+    assert is_command_allowed(ctx, "default", "/chat")
+    assert is_command_allowed(ctx, "default", "/chatcolor red")
+    assert is_command_allowed(ctx, "default", "/sit")
+
+    // Default group blocks staff/admin and namespaced plugin bypass commands.
+    assert !is_command_allowed(ctx, "default", "/vanish")
+    assert !is_command_allowed(ctx, "default", "/tp")
+    assert !is_command_allowed(ctx, "default", "/stop")
+    assert !is_command_allowed(ctx, "default", "/bukkit:plugins")
+    assert !is_command_allowed(ctx, "default", "/bukkit:pl")
+    assert !is_command_allowed(ctx, "default", "/minecraft:me hello")
+    assert !is_command_allowed(ctx, "default", "/plugin:cmd")
+    assert !is_command_allowed(ctx, "default", "/minecraft:help")
+
+    // Staff inherits default + adds vanish, invsee, co, tp, still blocks namespaced bypasses.
+    assert is_command_allowed(ctx, "staff", "/help")
+    assert is_command_allowed(ctx, "staff", "/sit")
+    assert is_command_allowed(ctx, "staff", "/vanish")
+    assert is_command_allowed(ctx, "staff", "/invsee Alice")
+    assert is_command_allowed(ctx, "staff", "/co i")
+    assert is_command_allowed(ctx, "staff", "/tp Bob")
+    assert !is_command_allowed(ctx, "staff", "/stop")
+    assert !is_command_allowed(ctx, "staff", "/bukkit:plugins")
+    assert !is_command_allowed(ctx, "staff", "/minecraft:me")
+
+    // Admin bypasses everything via wildcard.
+    assert is_command_allowed(ctx, "admin", "/stop")
+    assert is_command_allowed(ctx, "admin", "/vanish")
+    assert is_command_allowed(ctx, "admin", "/plugin:cmd")
+
+    // Explicit allow of a namespaced command unblocks only that command.
+    let _ = allow_group_command(mut ctx, "staff", "minecraft:me")
+    assert is_command_allowed(ctx, "staff", "/minecraft:me")
+    assert !is_command_allowed(ctx, "staff", "/minecraft:tell")
+    assert !is_command_allowed(ctx, "default", "/minecraft:me")
+
+    // Explicit deny in child group overrides inherited allow from parent group.
+    let _ = deny_group_command(mut ctx, "staff", "sit")
+    assert !is_command_allowed(ctx, "staff", "/sit")
+    assert is_command_allowed(ctx, "default", "/sit")
+
+    // Cyclic inheritance must terminate deterministically without hanging.
+    let _ = set_group_inherits(mut ctx, "cycle_a", ["cycle_b"])
+    let _ = set_group_inherits(mut ctx, "cycle_b", ["cycle_a"])
+    let _ = allow_group_command(mut ctx, "cycle_b", "ping")
+    assert is_command_allowed(ctx, "cycle_a", "/ping")
+    assert !is_command_allowed(ctx, "cycle_a", "/pong")
+}
+
+test "HOT_EVENT_COMMAND intercepts plugins, blocks disallowed, and allows visible commands" {
+    let ctx = new_loaded_ctx()
+
+    // /pl, /plugins, /bukkit:pl, /bukkit:plugins return custom pl_message.
+    let pl_cmds = ["/pl", "/plugins", "/bukkit:pl", "/bukkit:plugins", "  /BUKKIT:PLUGINS  "]
+    for i in 0..pl_cmds.len() {
+        ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, i + 1u64, 1u64)
+        ctx.actor_id = 1u64
+        ctx.actor_name = "Alice"
+        ctx.text_arg = pl_cmds[i].clone()
+        assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+        assert ctx.handled_command
+        assert ctx.cancel_event
+        assert ctx.reply_text == DEFAULT_PL_MESSAGE
+    }
+
+    // Disallowed non-op command returns vanilla unknown-command error.
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 10u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "/minecraft:me hi"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command
+    assert ctx.reply_text == VANILLA_UNKNOWN_CMD
+
+    // Allowed default command passes through.
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 11u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "/help"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !ctx.cancel_event
+    assert !ctx.handled_command
+
+    // Assign Bob to staff -> /vanish allowed, /stop blocked.
+    let _ = set_player_group(mut ctx, "Bob", "staff")
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 12u64, 2u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = "Bob"
+    ctx.text_arg = "/vanish"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 13u64, 2u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = "Bob"
+    ctx.text_arg = "/stop"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text == VANILLA_UNKNOWN_CMD
+
+    // Non-op cannot access /cmdhide or /plhide.
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 14u64, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "/cmdhide status"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text == VANILLA_UNKNOWN_CMD
+}
+
+test "HOT_EVENT_TAB_COMPLETE filters suggestions by group and ops bypass unless restricted" {
+    let ctx = new_loaded_ctx()
+
+    // Default player sees only allowed root commands; namespaced bypasses stripped.
+    ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, 1u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "/"
+    ctx.suggestions.push("help")
+    ctx.suggestions.push("vanish")
+    ctx.suggestions.push("bukkit:plugins")
+    ctx.suggestions.push("msg")
+    ctx.suggestions.push("minecraft:me")
+    ctx.suggestions.push("sit")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.len() == 3u64
+    assert ctx.suggestions[0] == "help"
+    assert ctx.suggestions[1] == "msg"
+    assert ctx.suggestions[2] == "sit"
+
+    // Argument completion of a hidden command drops all suggestions.
+    ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, 2u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "/vanish "
+    ctx.suggestions.push("Bob")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.is_empty()
+
+    // Argument completion of an allowed command keeps suggestions.
+    ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, 3u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Alice"
+    ctx.text_arg = "/msg "
+    ctx.suggestions.push("Bob")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.len() == 1u64
+    assert ctx.suggestions[0] == "Bob"
+
+    // Unrestricted op bypasses tab filtering.
+    ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, 4u64, 1u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = "Owner"
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/"
+    ctx.suggestions.push("help")
+    ctx.suggestions.push("stop")
+    ctx.suggestions.push("bukkit:plugins")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.len() == 3u64
+
+    // Op explicitly assigned to restricted group `staff` is filtered to `staff`.
+    let _ = set_player_group(mut ctx, "Owner", "staff")
+    ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, 5u64, 1u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = "Owner"
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/"
+    ctx.suggestions.push("help")
+    ctx.suggestions.push("vanish")
+    ctx.suggestions.push("stop")
+    ctx.suggestions.push("plugin:cmd")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.suggestions.len() == 2u64
+    assert ctx.suggestions[0] == "help"
+    assert ctx.suggestions[1] == "vanish"
+}
+
+test "op_protection emits deop and optional kick on join and command" {
+    let ctx = new_loaded_ctx()
+    set_op_protection(mut ctx, true)
+    let _ = add_allowed_operator(mut ctx, "TrustedOp")
+
+    // Allowlisted operator passes on join & command (case-insensitive).
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 1u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "trustedop"
+    ctx.actor_op_level = 4u8
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.is_empty()
+
+    // Non-allowlisted operator on join triggers RunConsoleCommand("deop Intruder").
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 2u64, 2u64)
+    ctx.actor_id = 9u64
+    ctx.actor_name = "Intruder"
+    ctx.actor_op_level = 2u8
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .RunConsoleCommand { command } && command == "deop Intruder"
+
+    // With op_kick enabled, running a command triggers deop + kick and cancels the command.
+    set_op_kick(mut ctx, true)
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 3u64, 2u64)
+    ctx.actor_id = 9u64
+    ctx.actor_name = "Intruder"
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/stop"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert ctx.actions.len() == 2u64
+    assert ctx.actions[0] is .RunConsoleCommand { command } && command == "deop Intruder"
+    assert ctx.actions[1] is .Kick { target, reason } && target == 9u64 && reason == DEFAULT_KICK_MESSAGE
+}
+
+test "cmdhide admin management commands and reload persistence" {
+    let ctx = new_loaded_ctx()
+
+    // Configure via /cmdhide and /plhide as op.
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Admin"
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/cmdhide plmessage Plugins (1): XBeichen"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert get_pl_message(ctx) == "Plugins (1): XBeichen"
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Admin"
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/plhide allow default spawn"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert is_command_allowed(ctx, "default", "/spawn")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 3u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Admin"
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/cmdhide deny default sit"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert !is_command_allowed(ctx, "default", "/sit")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 4u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Admin"
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/cmdhide group set Alice staff"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert resolve_player_group(ctx, "Alice") == "staff"
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 5u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Admin"
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/cmdhide opprotect allow Admin"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert is_allowed_operator(ctx, "Admin")
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 6u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Admin"
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/cmdhide opprotect on"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert is_op_protection_enabled(ctx)
+
+    // Unauthorized op cannot allowlist themselves once op_protection is enabled.
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 6u64, 1u64)
+    ctx.actor_id = 99u64
+    ctx.actor_name = "Rogue"
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/cmdhide opprotect allow Rogue"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert !is_allowed_operator(ctx, "Rogue")
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .RunConsoleCommand { command } && command == "deop Rogue"
+
+    // Live reload preserves all customized policy state.
+    ctx.reload_count = 3u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 7u64, 1u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert get_pl_message(ctx) == "Plugins (1): XBeichen"
+    assert is_command_allowed(ctx, "default", "/spawn")
+    assert !is_command_allowed(ctx, "default", "/sit")
+    assert resolve_player_group(ctx, "Alice") == "staff"
+    assert is_op_protection_enabled(ctx)
+    assert is_allowed_operator(ctx, "Admin")
+
+    // /pl reflects the customized persisted message.
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 8u64, 1u64)
+    ctx.actor_id = 2u64
+    ctx.actor_name = "Bob"
+    ctx.text_arg = "/pl"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text == "Plugins (1): XBeichen"
+
+    // /cmdhide status & reload report cleanly.
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 9u64, 1u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = "Admin"
+    ctx.actor_op_level = 4u8
+    ctx.text_arg = "/cmdhide reload"
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("reloads=3")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_idle_tick(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+test "tick allocates zero bytes" {
+    let ctx = new_loaded_ctx()
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 1u64, 1u64)
+    assert run_idle_tick(mut ctx) == xb_api.HOT_RET_ALLOW
+}
+
+priv fn fuzz_cmd_for(idx: u64) -> str {
+    if idx == 0u64 { "help" }
+    else if idx == 1u64 { "vanish" }
+    else if idx == 2u64 { "bukkit:plugins" }
+    else if idx == 3u64 { "minecraft:me" }
+    else if idx == 4u64 { "pl" }
+    else if idx == 5u64 { "stop" }
+    else if idx == 6u64 { "sit" }
+    else { "plugin:cmd" }
+}
+
+priv fn fuzz_group_for(idx: u64) -> str {
+    if idx == 0u64 { "default" }
+    else if idx == 1u64 { "staff" }
+    else { "admin" }
+}
+
+priv fn run_cmdhide_fuzz_ops(ops: [u8]) -> (u64, u64, u64, bool) {
+    let ctx = new_loaded_ctx()
+    let blocked_count: u64 = 0u64
+    let deop_count: u64 = 0u64
+    let tab_kept_total: u64 = 0u64
+
+    for idx in 0u64..ops.len() {
+        let step = idx + 1u64
+        let b = ops[idx].to_u64()
+        let op = b % 6u64
+        let c_idx = (b / 6u64) % 8u64
+        let g_idx = (b / 48u64) % 3u64
+        let cmd = fuzz_cmd_for(c_idx)
+        let grp = fuzz_group_for(g_idx)
+
+        if op == 0u64 {
+            // Non-op command check
+            let _ = set_player_group(mut ctx, "P", grp)
+            ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, step, 1u64)
+            ctx.actor_id = 1u64
+            ctx.actor_name = "P"
+            ctx.actor_op_level = 0u8
+            ctx.text_arg = "/$cmd"
+            let ret = handle_event(mut ctx)
+            if is_plugins_command(extract_cmd_root(cmd)) {
+                assert ret == xb_api.HOT_RET_CANCEL
+                assert ctx.reply_text == get_pl_message(ctx)
+            } else if is_command_allowed(ctx, grp, cmd) {
+                assert ret == xb_api.HOT_RET_ALLOW
+            } else {
+                assert ret == xb_api.HOT_RET_CANCEL
+                blocked_count += 1u64
+            }
+        } else if op == 1u64 {
+            // Tab-completion filtering invariant: kept entries are all allowed.
+            let _ = set_player_group(mut ctx, "P", grp)
+            ctx.prepare_event(xb_api.HOT_EVENT_TAB_COMPLETE, step, 1u64)
+            ctx.actor_id = 1u64
+            ctx.actor_name = "P"
+            ctx.actor_op_level = 0u8
+            ctx.text_arg = "/"
+            ctx.suggestions.push("help")
+            ctx.suggestions.push("vanish")
+            ctx.suggestions.push("bukkit:plugins")
+            ctx.suggestions.push("minecraft:me")
+            ctx.suggestions.push("stop")
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            for j in 0u64..ctx.suggestions.len() {
+                assert is_command_allowed(ctx, grp, ctx.suggestions[j])
+            }
+            tab_kept_total += ctx.suggestions.len()
+        } else if op == 2u64 {
+            // Toggle op_protection and test unauthorized op on join.
+            set_op_protection(mut ctx, (b & 1u64) == 0u64)
+            ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, step, 1u64)
+            ctx.actor_id = 5u64
+            ctx.actor_name = "Rogue"
+            ctx.actor_op_level = 4u8
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            if is_op_protection_enabled(ctx) {
+                assert ctx.actions.len() >= 1u64
+                assert ctx.actions[0] is .RunConsoleCommand { command } && command == "deop Rogue"
+                deop_count += 1u64
+            } else {
+                assert ctx.actions.is_empty()
+            }
+        } else if op == 3u64 {
+            // Toggle allow/deny for non-wildcard group.
+            if grp != "admin" {
+                if (b & 1u64) == 0u64 {
+                    let _ = allow_group_command(mut ctx, grp, cmd)
+                } else {
+                    let _ = deny_group_command(mut ctx, grp, cmd)
+                }
+            }
+        } else if op == 4u64 {
+            // Live reload preserves op_protection & pl_message.
+            let prev_prot = is_op_protection_enabled(ctx)
+            let prev_pl = get_pl_message(ctx)
+            ctx.reload_count += 1u64
+            ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, step, 1u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            assert is_op_protection_enabled(ctx) == prev_prot
+            assert get_pl_message(ctx) == prev_pl
+        } else {
+            // Tick allocates nothing and does not cancel.
+            ctx.prepare_event(xb_api.HOT_EVENT_TICK, step, 1u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+        }
+    }
+
+    (blocked_count, deop_count, tab_kept_total, is_op_protection_enabled(ctx))
+}
+
+/// Pure-Blood VM-fuzzable determinism and policy invariant test.
+test "fuzz cmdhide policy, tab filtering, op protection, and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(48u64)
+    let r1 = run_cmdhide_fuzz_ops(ops.view_of())
+    let r2 = run_cmdhide_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}
+
+test "bypass actors can still run real /plugins while players see pl_message" {
+    let ctx = xb_api.HotPluginContext.new("xb_cmdhide")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 2u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Non-op is intercepted on /plugins
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 1u64, 2u64)
+    ctx.actor_name = xb_api.own_str("Guest")
+    ctx.actor_op_level = 0u8
+    ctx.text_arg = xb_api.own_str("/plugins")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command
+
+    // Op bypasses /plugins interception
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 2u64, 2u64)
+    ctx.actor_name = xb_api.own_str("Admin")
+    ctx.actor_op_level = 2u8
+    ctx.text_arg = xb_api.own_str("/plugins")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !ctx.handled_command
+}

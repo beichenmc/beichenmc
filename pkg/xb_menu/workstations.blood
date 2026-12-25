@@ -1,0 +1,1793 @@
+/// Shared pure workstation rules (smithing, loom, recipe-book placement,
+/// result-slot clicks, crafting remainders, content hashing, and menu
+/// synchronizer diffing) used by both `xb_probe` and `xb_server`.
+namespace xb_menu
+
+// ---------------------------------------------------------------------------
+// Namespace, stack equality, and state-id helpers
+// ---------------------------------------------------------------------------
+
+pub fn qualify_id(name: str) -> str {
+    if name.is_empty() || name.contains(":") {
+        name.clone()
+    } else {
+        "minecraft:$name"
+    }
+}
+
+pub fn strip_mc_namespace(name: str) -> str {
+    if name.starts_with("minecraft:") {
+        name[10..name.len()].clone()
+    } else {
+        name.clone()
+    }
+}
+
+/// Exact stack equality including empty-vs-empty and all component fields.
+pub fn stacks_match(a: ItemStack, b: ItemStack) -> bool {
+    let ea = is_empty(a)
+    let eb = is_empty(b)
+    if ea && eb {
+        return true
+    }
+    if ea || eb {
+        return false
+    }
+    a.count == b.count && can_stack_with(a, b)
+}
+
+/// Wraps a menu synchronization state ID in `0..=32767`.
+@overflow(wrap)
+pub fn advance_state_id(state_id: i32) -> i32 {
+    (state_id + 1) & 32767
+}
+
+// ---------------------------------------------------------------------------
+// Default item component text parsing (`items.json` components string)
+// ---------------------------------------------------------------------------
+
+priv fn ws_find_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(s.find(needle)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+pub fn item_default_component_start(comps: str, key: str) -> Option<u64> {
+    if comps.is_empty() {
+        return .None
+    }
+    let quoted = "\"$key\":"
+    let start: u64 = if ws_find_opt(comps, quoted) is .Some(i) {
+        i + quoted.len()
+    } else {
+        let bare = "$key:"
+        if ws_find_opt(comps, bare) is .Some(i) {
+            i + bare.len()
+        } else {
+            return .None
+        }
+    }
+    if start > comps.len() {
+        return .None
+    }
+    .Some(start)
+}
+
+pub fn item_default_str_component(comps: str, key: str) -> Option<str> {
+    let .Some(start) = item_default_component_start(comps, key) else { return .None }
+    let k = start
+    while k < comps.len() && (comps.byte(k) == 32u8 || comps.byte(k) == 9u8) {
+        k += 1
+    }
+    if k >= comps.len() || comps.byte(k) != 34u8 {
+        return .None
+    }
+    let vstart = k + 1
+    k = vstart
+    while k < comps.len() && comps.byte(k) != 34u8 {
+        k += 1
+    }
+    if k <= vstart {
+        return .None
+    }
+    .Some(comps[vstart..k].clone())
+}
+
+pub fn item_default_int_component(comps: str, key: str) -> Option<i64> {
+    let .Some(start) = item_default_component_start(comps, key) else { return .None }
+    let k = start
+    while k < comps.len() && (comps.byte(k) == 32u8 || comps.byte(k) == 9u8) {
+        k += 1
+    }
+    let neg = if k < comps.len() && comps.byte(k) == 45u8 { k += 1; true } else { false }
+    let dstart = k
+    let value: i64 = 0i64
+    while k < comps.len() {
+        let b = comps.byte(k)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        value = value * 10i64 + (b - 48u8).to_i64()
+        if value > 2147483647i64 {
+            value = 2147483647i64
+        }
+        k += 1
+    }
+    if k == dstart {
+        return .None
+    }
+    if neg {
+        value = -value
+    }
+    .Some(value)
+}
+
+pub fn item_registry_max_stack(
+    items: Option<view xb_data.ItemRegistry>,
+    item_id: u32,
+    fallback: u8,
+) -> u8 {
+    if items is .Some(reg) {
+        if reg.by_id(item_id) is .Some(rec) {
+            return if rec.max_stack_size == 0u8 { 1u8 } else { rec.max_stack_size }
+        }
+    }
+    if fallback == 0u8 { 64u8 } else { fallback }
+}
+
+pub fn item_registry_max_damage(
+    items: Option<view xb_data.ItemRegistry>,
+    item_id: u32,
+) -> u16 {
+    if items is .Some(reg) {
+        if reg.by_id(item_id) is .Some(rec) {
+            if item_default_int_component(rec.components, "minecraft:max_damage") is .Some(dmg) {
+                if dmg > 0i64 {
+                    return if dmg > 65535i64 { 65535u16 } else { dmg.to_u16() }
+                }
+            }
+            if !rec.name.is_empty() {
+                return default_max_damage(rec.name)
+            }
+        }
+    }
+    0u16
+}
+
+/// Builds a fresh stack from `ItemRegistry` defaults (`max_stack_size` and `max_damage`).
+pub fn item_make_stack(
+    items: Option<view xb_data.ItemRegistry>,
+    item_id: u32,
+    count: u8,
+    fallback_max_stack: u8,
+) -> ItemStack {
+    if item_id == 0u32 || count == 0u8 {
+        return ItemStack.empty()
+    }
+    let max_stack = item_registry_max_stack(items, item_id, fallback_max_stack)
+    let max_dmg = item_registry_max_damage(items, item_id)
+    if max_dmg > 0u16 {
+        let st = ItemStack.new_tool(item_id, max_dmg)
+        st.count = if count > max_stack { max_stack } else { count }
+        return st
+    }
+    ItemStack.new(item_id, count, max_stack)
+}
+
+// ---------------------------------------------------------------------------
+// Allocation-free FNV-1a content hashing (diff-before-send)
+// ---------------------------------------------------------------------------
+
+pub fn hash_u64(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(1099511628211u64)
+}
+
+pub fn hash_str(h0: u64, s: str) -> u64 {
+    let h = (h0 ^ s.len()).wrapping_mul(1099511628211u64)
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(1099511628211u64)
+    }
+    h
+}
+
+pub fn hash_tag(h0: u64, tag: view xb_nbt.NbtTag) -> u64 {
+    let h = h0
+    match tag {
+        .End => (h ^ 0u64).wrapping_mul(1099511628211u64),
+        .Byte(v) => (h ^ (v.to_i32().to_i64() + 256i64).to_u64()).wrapping_mul(1099511628211u64),
+        .Short(v) => (h ^ (v.to_i32().to_i64() + 65536i64).to_u64()).wrapping_mul(1099511628211u64),
+        .Int(v) => (h ^ (v.to_i64() + 4294967296i64).to_u64()).wrapping_mul(1099511628211u64),
+        .Long(v) => (h ^ std.f64.to_bits(v.to_f64())).wrapping_mul(1099511628211u64),
+        .Float(v) => (h ^ std.f64.to_bits(v.to_f64())).wrapping_mul(1099511628211u64),
+        .Double(v) => (h ^ std.f64.to_bits(v)).wrapping_mul(1099511628211u64),
+        .ByteArray(arr) => {
+            h = (h ^ arr.len()).wrapping_mul(1099511628211u64)
+            for i in 0..arr.len() {
+                h = (h ^ (arr[i].to_i32().to_i64() + 256i64).to_u64()).wrapping_mul(1099511628211u64)
+            }
+            h
+        },
+        .IntArray(arr) => {
+            h = (h ^ arr.len()).wrapping_mul(1099511628211u64)
+            for i in 0..arr.len() {
+                h = (h ^ (arr[i].to_i64() + 4294967296i64).to_u64()).wrapping_mul(1099511628211u64)
+            }
+            h
+        },
+        .LongArray(arr) => {
+            h = (h ^ arr.len()).wrapping_mul(1099511628211u64)
+            for i in 0..arr.len() {
+                h = (h ^ std.f64.to_bits(arr[i].to_f64())).wrapping_mul(1099511628211u64)
+            }
+            h
+        },
+        .String(s) => hash_str(h, s),
+        .List(l) => {
+            h = (h ^ l.items.len()).wrapping_mul(1099511628211u64)
+            for i in 0..l.items.len() {
+                if l.items.get_view(i) is .Some(elem) {
+                    h = hash_tag(h, elem)
+                }
+            }
+            h
+        },
+        .Compound(c) => hash_compound(h, c),
+    }
+}
+
+pub fn hash_compound(h0: u64, c: view xb_nbt.NbtCompound) -> u64 {
+    let h = h0
+    let keys = c.keys_view()
+    let acc = 0u64
+    for i in 0..keys.len() {
+        let k = keys[i]
+        h = hash_str(h, k)
+        if c.get_view(k) is .Some(v) {
+            let vh = hash_tag(14695981039346656037u64, v)
+            acc = acc ^ vh
+        }
+    }
+    (h ^ acc ^ keys.len()).wrapping_mul(1099511628211u64)
+}
+
+pub fn hash_stack(h0: u64, st: ItemStack) -> u64 {
+    let h = hash_u64(h0, st.item_id.to_u64())
+    h = hash_u64(h, st.count.to_u64())
+    h = hash_u64(h, st.max_stack.to_u64())
+    h = hash_u64(h, st.damage.to_u64())
+    h = hash_u64(h, st.max_damage.to_u64())
+    h = hash_u64(h, st.potion_id.to_u64())
+    h = hash_u64(h, st.enchants.len())
+    for i in 0..st.enchants.len() {
+        if st.enchants.get_view(i) is .Some(e) {
+            h = hash_str(h, e.name)
+            h = hash_u64(h, e.level.to_u64())
+        }
+    }
+    let hlen = st.components.len()
+    h = hash_u64(h, hlen)
+    if hlen > 0u64 {
+        let ckeys = st.components.keys_view()
+        let acc = 0u64
+        for i in 0..ckeys.len() {
+            let k = ckeys[i]
+            let kh = hash_str(h, k)
+            if st.components.get_view(k) is .Some(v) {
+                acc = acc ^ hash_tag(kh, v)
+            }
+        }
+        h = (h ^ acc).wrapping_mul(1099511628211u64)
+    }
+    h
+}
+
+pub fn hash_menu_content(
+    cid: i32,
+    items: [ItemStack],
+    carried: ItemStack,
+    name_slot: i32,
+    slot_name: str,
+    carried_name: str,
+) -> u64 {
+    let h = 14695981039346656037u64
+    let acc = hash_u64(h, (cid.to_i64() + 2147483648i64).to_u64())
+    acc = hash_u64(acc, items.len())
+    for i in 0..items.len() {
+        acc = hash_stack(acc, items[i])
+    }
+    acc = hash_stack(acc, carried)
+    acc = hash_u64(acc, (name_slot.to_i64() + 2i64).to_u64())
+    acc = hash_str(acc, slot_name)
+    acc = hash_str(acc, carried_name)
+    if acc == 0u64 { 1u64 } else { acc }
+}
+
+/// Zero-copy equivalent of `hash_menu_content` for `top` + player `slots[9..45]`.
+pub fn hash_menu_content_top(
+    cid: i32,
+    top: [ItemStack],
+    inv: PlayerInventory,
+    name_slot: i32,
+    slot_name: str,
+    carried_name: str,
+) -> u64 {
+    let h = 14695981039346656037u64
+    let acc = hash_u64(h, (cid.to_i64() + 2147483648i64).to_u64())
+    acc = hash_u64(acc, top.len() + 36u64)
+    for i in 0..top.len() {
+        acc = hash_stack(acc, top[i])
+    }
+    for i in 0..36u64 {
+        let idx = SLOT_MAIN_START + i
+        if idx < inv.slots.len() {
+            acc = hash_stack(acc, inv.slots[idx])
+        } else {
+            acc = hash_stack(acc, ItemStack.empty())
+        }
+    }
+    acc = hash_stack(acc, inv.cursor)
+    acc = hash_u64(acc, (name_slot.to_i64() + 2i64).to_u64())
+    acc = hash_str(acc, slot_name)
+    acc = hash_str(acc, carried_name)
+    if acc == 0u64 { 1u64 } else { acc }
+}
+
+// ---------------------------------------------------------------------------
+// Shared menu synchronizer state & diff contract (`MenuCore` / `xb_probe`)
+// ---------------------------------------------------------------------------
+
+pub struct MenuSyncState {
+    pub container_id: i32,
+    pub state_id: i32,
+    pub valid: bool,
+    pub slots: Vec<ItemStack>,
+    pub carried: ItemStack,
+    pub data: Map<i32, i32>,
+}
+
+pub fn MenuSyncState.new(container_id: i32) -> MenuSyncState {
+    MenuSyncState {
+        container_id,
+        state_id: 0,
+        valid: false,
+        slots: [],
+        carried: ItemStack.empty(),
+        data: Map.new(),
+    }
+}
+
+pub struct MenuSyncDelta {
+    pub full_init: bool,
+    pub changed_slots: Vec<u64>,
+    pub carried_changed: bool,
+    pub changed_data: Vec<(i32, i32)>,
+    pub state_id: i32,
+}
+
+pub fn menu_sync_clear(mut sync: MenuSyncState) {
+    sync.valid = false
+    sync.slots.clear()
+    clear_stack(mut sync.carried)
+    sync.data.clear()
+}
+
+pub fn menu_sync_init(
+    mut sync: MenuSyncState,
+    container_id: i32,
+    slots: [ItemStack],
+    carried: ItemStack,
+    data: [(i32, i32)],
+) -> MenuSyncDelta {
+    sync.container_id = container_id
+    sync.slots.clear()
+    for i in 0..slots.len() {
+        sync.slots.push(clone_stack(slots[i]))
+    }
+    sync.carried = clone_stack(carried)
+    sync.data.clear()
+    let changed_data: Vec<(i32, i32)> = Vec.with_capacity(data.len())
+    for i in 0..data.len() {
+        let (prop_id, val) = data[i]
+        sync.data.insert(prop_id, val)
+        changed_data.push((prop_id, val))
+    }
+    sync.state_id = advance_state_id(sync.state_id)
+    sync.valid = true
+    let changed_slots: Vec<u64> = []
+    MenuSyncDelta {
+        full_init: true,
+        changed_slots,
+        carried_changed: false,
+        changed_data,
+        state_id: sync.state_id,
+    }
+}
+
+/// Diffs `slots`, `carried`, and `data` against the last acknowledged remote
+/// snapshot (`ContainerSynchronizer` parity with `oracle_menu.menu_broadcast`).
+pub fn menu_sync_diff(
+    mut sync: MenuSyncState,
+    container_id: i32,
+    slots: [ItemStack],
+    carried: ItemStack,
+    data: [(i32, i32)],
+) -> MenuSyncDelta {
+    if !sync.valid || sync.container_id != container_id || sync.slots.len() != slots.len() {
+        return menu_sync_init(mut sync, container_id, slots, carried, data)
+    }
+    let changed_slots: Vec<u64> = []
+    for i in 0..slots.len() {
+        if !stacks_match(sync.slots[i], slots[i]) {
+            sync.slots[i] = clone_stack(slots[i])
+            sync.state_id = advance_state_id(sync.state_id)
+            changed_slots.push(i)
+        }
+    }
+    let carried_changed = false
+    if !stacks_match(sync.carried, carried) {
+        sync.carried = clone_stack(carried)
+        carried_changed = true
+    }
+    let changed_data: Vec<(i32, i32)> = []
+    for i in 0..data.len() {
+        let (prop_id, val) = data[i]
+        let same = match sync.data.lookup(prop_id) {
+            .Some(prev) => prev == val,
+            .None => false,
+        }
+        if !same {
+            sync.data.insert(prop_id, val)
+            changed_data.push((prop_id, val))
+        }
+    }
+    MenuSyncDelta {
+        full_init: false,
+        changed_slots,
+        carried_changed,
+        changed_data,
+        state_id: sync.state_id,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vanilla dye color table (0..15)
+// ---------------------------------------------------------------------------
+
+pub fn dye_id_from_name(name: str) -> i32 {
+    let n = if name.starts_with("minecraft:") { name[10..name.len()] } else { name }
+    match n {
+        "white" => 0,
+        "orange" => 1,
+        "magenta" => 2,
+        "light_blue" => 3,
+        "yellow" => 4,
+        "lime" => 5,
+        "pink" => 6,
+        "gray" => 7,
+        "light_gray" => 8,
+        "cyan" => 9,
+        "purple" => 10,
+        "blue" => 11,
+        "brown" => 12,
+        "green" => 13,
+        "red" => 14,
+        "black" => 15,
+        _ => -1,
+    }
+}
+
+pub fn dye_name_from_id(id: i32) -> str {
+    match id {
+        0 => "white",
+        1 => "orange",
+        2 => "magenta",
+        3 => "light_blue",
+        4 => "yellow",
+        5 => "lime",
+        6 => "pink",
+        7 => "gray",
+        8 => "light_gray",
+        9 => "cyan",
+        10 => "purple",
+        11 => "blue",
+        12 => "brown",
+        13 => "green",
+        14 => "red",
+        15 => "black",
+        _ => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared slot-range move and workstation result-slot click rules
+// ---------------------------------------------------------------------------
+
+/// Moves items from `menu[src]` into `[start..end)` (merge pass then empty pass).
+pub fn menu_vec_move_to_range(
+    mut menu: Vec<ItemStack>,
+    src: u64,
+    start: u64,
+    end: u64,
+) -> bool {
+    if src >= menu.len() || start >= menu.len() || end <= start || is_empty(menu[src]) {
+        return false
+    }
+    let limit = if end > menu.len() { menu.len() } else { end }
+    let src_stack = std.mem.replace(mut menu[src], ItemStack.empty())
+    let changed = false
+    for i in start..limit {
+        if i == src {
+            continue
+        }
+        if !is_empty(menu[i]) && can_stack_with(menu[i], src_stack) {
+            let avail = src_stack.count
+            let moved = merge_stack_into(mut menu[i], mut src_stack, avail)
+            if moved > 0u8 {
+                changed = true
+            }
+            if is_empty(src_stack) {
+                return true
+            }
+        }
+    }
+    for i in start..limit {
+        if i == src {
+            continue
+        }
+        if is_empty(menu[i]) {
+            let avail = src_stack.count
+            let moved = merge_stack_into(mut menu[i], mut src_stack, avail)
+            if moved > 0u8 {
+                changed = true
+            }
+            if is_empty(src_stack) {
+                return true
+            }
+        }
+    }
+    menu[src] = src_stack
+    changed
+}
+
+/// True if at least one item of `stack` fits in hotbar (`36..=44`) or main (`9..=35`).
+pub fn can_insert_backwards(inv: PlayerInventory, stack: ItemStack) -> bool {
+    if is_empty(stack) {
+        return false
+    }
+    for off in 0..9u64 {
+        let i = SLOT_HOTBAR_END - off
+        if i < inv.slots.len() {
+            if is_empty(inv.slots[i]) {
+                return true
+            }
+            if can_stack_with(inv.slots[i], stack) && inv.slots[i].count < max_stack_size(inv.slots[i]) {
+                return true
+            }
+        }
+    }
+    for off in 0..27u64 {
+        let i = SLOT_MAIN_END - off
+        if i < inv.slots.len() {
+            if is_empty(inv.slots[i]) {
+                return true
+            }
+            if can_stack_with(inv.slots[i], stack) && inv.slots[i].count < max_stack_size(inv.slots[i]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether a click mode can accept `preview` out of a result slot
+/// without losing items or consuming inputs on a no-op.
+pub fn can_take_result(
+    inv: PlayerInventory,
+    preview: ItemStack,
+    mode: ClickMode,
+    button: i8,
+) -> bool {
+    if is_empty(preview) {
+        return false
+    }
+    match mode {
+        .Pickup => {
+            if button != 0i8 && button != 1i8 {
+                return false
+            }
+            is_empty(inv.cursor)
+                || (can_stack_with(inv.cursor, preview)
+                    && inv.cursor.count.to_u32() + preview.count.to_u32()
+                        <= max_stack_size(inv.cursor).to_u32())
+        },
+        .QuickMove => {
+            (button == 0i8 || button == 1i8) && can_insert_backwards(inv, preview)
+        },
+        .Throw => {
+            (button == 0i8 || button == 1i8) && is_empty(inv.cursor)
+        },
+        .Swap => {
+            let target_opt: Option<u64> = if button >= 0i8 && button <= 8i8 {
+                .Some(SLOT_HOTBAR_START + button.to_u64())
+            } else if button == 40i8 {
+                .Some(SLOT_OFFHAND)
+            } else {
+                .None
+            }
+            match target_opt {
+                .Some(target) => target < inv.slots.len() && is_empty(inv.slots[target]),
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Places an already-taken result stack into `inv` / `drops` and advances `state_id`
+/// in `0..=32767`.
+pub fn place_taken_result(
+    mut inv: PlayerInventory,
+    move taken: ItemStack,
+    mode: ClickMode,
+    button: i8,
+    mut drops: Vec<GroundDrop>,
+) -> bool {
+    if is_empty(taken) {
+        return false
+    }
+    match mode {
+        .Pickup => {
+            let avail = taken.count
+            let moved = merge_stack_into(mut inv.cursor, mut taken, avail)
+            if moved == 0u8 {
+                return false
+            }
+            let _ = next_state_id(mut inv)
+            true
+        },
+        .QuickMove => {
+            let before_count = taken.count
+            let before_state = inv.state_id
+            let rem = insert_stack_backwards(mut inv, move taken)
+            if rem.count == before_count {
+                return false
+            }
+            if !is_empty(rem) {
+                drops.push(GroundDrop { stack: rem })
+            }
+            if inv.state_id == before_state {
+                let _ = next_state_id(mut inv)
+            } else {
+                inv.state_id = inv.state_id & 32767
+            }
+            true
+        },
+        .Throw => {
+            drops.push(GroundDrop { stack: taken })
+            let _ = next_state_id(mut inv)
+            true
+        },
+        .Swap => {
+            let target_opt: Option<u64> = if button >= 0i8 && button <= 8i8 {
+                .Some(SLOT_HOTBAR_START + button.to_u64())
+            } else if button == 40i8 {
+                .Some(SLOT_OFFHAND)
+            } else {
+                .None
+            }
+            let .Some(target) = target_opt else { return false }
+            if target >= inv.slots.len() || !is_empty(inv.slots[target]) {
+                return false
+            }
+            inv.slots[target] = move taken
+            let _ = next_state_id(mut inv)
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Creative middle-click clone on a non-empty result slot without consuming inputs.
+pub fn try_clone_result(
+    mut inv: PlayerInventory,
+    preview: ItemStack,
+    mode: ClickMode,
+    is_creative: bool,
+) -> bool {
+    if !is_creative || !is_empty(inv.cursor) || is_empty(preview) {
+        return false
+    }
+    let is_clone = match mode {
+        .Clone => true,
+        _ => false,
+    }
+    if !is_clone {
+        return false
+    }
+    let copy = clone_stack(preview)
+    copy.count = max_stack_size(copy)
+    inv.cursor = copy
+    let _ = next_state_id(mut inv)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Smithing table (`SmithingMenu`: transform + trim)
+// ---------------------------------------------------------------------------
+
+pub const SMITHING_RESULT_SLOT: u64 = 3u64
+
+pub fn trim_material_of(
+    addition: ItemStack,
+    items: Option<view xb_data.ItemRegistry>,
+) -> Option<str> {
+    if is_empty(addition) {
+        return .None
+    }
+    if addition.components.get_str("minecraft:provides_trim_material") is .Some(v) {
+        if !v.is_empty() {
+            return .Some(qualify_id(v))
+        }
+    }
+    if items is .Some(reg) {
+        if reg.by_id(addition.item_id) is .Some(rec) {
+            if item_default_str_component(rec.components, "minecraft:provides_trim_material") is .Some(v) {
+                if !v.is_empty() {
+                    return .Some(qualify_id(v))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Validates trim material & pattern against `synced` registries before
+/// applying `minecraft:trim` onto a 1-count clone of `base`.
+pub fn apply_smithing_trim(
+    base: ItemStack,
+    addition: ItemStack,
+    pattern: str,
+    items: Option<view xb_data.ItemRegistry>,
+    synced: xb_synced_reg.SyncedRegistries,
+) -> Option<ItemStack> {
+    if is_empty(base) || is_empty(addition) || pattern.is_empty() {
+        return .None
+    }
+    let .Some(mat_full) = trim_material_of(addition, items) else { return .None }
+    let pat_full = qualify_id(pattern)
+    if synced.entry_index("minecraft:trim_material", mat_full).is_none() {
+        return .None
+    }
+    if synced.entry_index("minecraft:trim_pattern", pat_full).is_none() {
+        return .None
+    }
+    let out = clone_stack(base)
+    out.count = 1u8
+    let trim = xb_nbt.NbtCompound.new()
+    trim.put_str("material", move mat_full)
+    trim.put_str("pattern", move pat_full)
+    out.components.insert("minecraft:trim", .Compound(move trim))
+    .Some(out)
+}
+
+/// Applies `ItemStackTemplate.with_input_patch` semantics: keeps `base`
+/// damage (clamped to `result_template.max_damage`), enchantments, potion and
+/// custom components without wiping explicit result overrides.
+pub fn apply_smithing_transform_patch(
+    base: ItemStack,
+    result_template: ItemStack,
+) -> ItemStack {
+    if is_empty(result_template) {
+        return ItemStack.empty()
+    }
+    let out = clone_stack(result_template)
+    if base.max_damage > 0u16 && out.max_damage > 0u16 {
+        out.damage = if base.damage > out.max_damage { out.max_damage } else { base.damage }
+    }
+    if base.enchants.len() > 0u64 {
+        let extra_ench: Vec<EnchantEntry> = Vec.with_capacity(out.enchants.len())
+        for i in 0..out.enchants.len() {
+            if out.enchants.get_view(i) is .Some(e) {
+                extra_ench.push(EnchantEntry { name: e.name.clone(), level: e.level })
+            }
+        }
+        out.enchants.clear()
+        for i in 0..base.enchants.len() {
+            if base.enchants.get_view(i) is .Some(e) {
+                out.enchants.push(EnchantEntry { name: e.name.clone(), level: e.level })
+            }
+        }
+        for i in 0..extra_ench.len() {
+            if extra_ench.get_view(i) is .Some(e) {
+                set_enchant_named(mut out, e.name, e.level)
+            }
+        }
+    }
+    if out.potion_id == 0u8 && base.potion_id > 0u8 {
+        out.potion_id = base.potion_id
+    }
+    if base.components.len() > 0u64 {
+        let keys = base.components.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if !out.components.contains(k) {
+                if base.components.get_cloned(k) is .Some(v) {
+                    out.components.insert(k.clone(), move v)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn smithing_result_stack(
+    rec: SmithingRecipe,
+    base: ItemStack,
+    addition: ItemStack,
+    items: Option<view xb_data.ItemRegistry>,
+    synced: xb_synced_reg.SyncedRegistries,
+) -> ItemStack {
+    if rec.is_trim {
+        return match apply_smithing_trim(base, addition, rec.pattern, items, synced) {
+            .Some(out) => out,
+            .None => ItemStack.empty(),
+        }
+    }
+    let tmpl = item_make_stack(items, rec.result_item_id, rec.result_count, rec.result_max_stack)
+    apply_smithing_transform_patch(base, tmpl)
+}
+
+pub fn smithing_error_flag(sess: SmithingSession) -> i32 {
+    if !is_empty(sess.template) && !is_empty(sess.base)
+        && !is_empty(sess.addition) && is_empty(sess.result)
+    {
+        1
+    } else {
+        0
+    }
+}
+
+/// Evaluates `SmithingMenu.createResult`, including optional-template or
+/// optional-addition `smithing_transform` recipes. Returns `(recipe_id, error_flag)`.
+pub fn smithing_recompute(
+    mut sess: SmithingSession,
+    book: RecipeBook,
+    items: Option<view xb_data.ItemRegistry>,
+    synced: xb_synced_reg.SyncedRegistries,
+) -> (str, i32) {
+    clear_stack(mut sess.result)
+    let matched_id = ""
+    if !is_empty(sess.base) {
+        if smithing_find(book, sess.template.item_id, sess.base.item_id, sess.addition.item_id) is .Some(idx) {
+            let rec = book.smithing[idx]
+            let out = smithing_result_stack(rec, sess.base, sess.addition, items, synced)
+            if !is_empty(out) {
+                matched_id = rec.id.clone()
+                sess.result = move out
+            }
+        }
+    }
+    (matched_id, smithing_error_flag(sess))
+}
+
+pub fn smithing_slot_accepts(book: RecipeBook, slot: u64, stack: ItemStack) -> bool {
+    if is_empty(stack) {
+        return true
+    }
+    if slot == 0u64 {
+        smithing_accepts_template(book, stack.item_id)
+    } else if slot == 1u64 {
+        smithing_accepts_base(book, stack.item_id)
+    } else if slot == 2u64 {
+        smithing_accepts_addition(book, stack.item_id)
+    } else {
+        false
+    }
+}
+
+/// `SmithingMenu.canMoveIntoInputSlots`: only redirect a shift-click into an
+/// input slot when a matching slot is currently empty.
+pub fn smithing_can_move_into_inputs(
+    book: RecipeBook,
+    sess: SmithingSession,
+    stack: ItemStack,
+) -> bool {
+    if is_empty(stack) {
+        return false
+    }
+    (smithing_accepts_template(book, stack.item_id) && is_empty(sess.template))
+        || (smithing_accepts_base(book, stack.item_id) && is_empty(sess.base))
+        || (smithing_accepts_addition(book, stack.item_id) && is_empty(sess.addition))
+}
+
+/// Executes a click on smithing result slot 3. Returns `(changed, crafted_recipe_ids)`.
+pub fn smithing_click_result(
+    mut inv: PlayerInventory,
+    mut sess: SmithingSession,
+    book: RecipeBook,
+    items: Option<view xb_data.ItemRegistry>,
+    synced: xb_synced_reg.SyncedRegistries,
+    mode: ClickMode,
+    button: i8,
+    is_creative: bool,
+    mut drops: Vec<GroundDrop>,
+) -> (bool, Vec<str>) {
+    let crafted_ids: Vec<str> = []
+    if is_empty(sess.result) {
+        return (false, crafted_ids)
+    }
+    if try_clone_result(mut inv, sess.result, mode, is_creative) {
+        return (true, crafted_ids)
+    }
+    let is_quick = match mode {
+        .QuickMove => true,
+        _ => false,
+    }
+    if is_quick {
+        if button != 0i8 && button != 1i8 {
+            return (false, crafted_ids)
+        }
+        let first_id = sess.result.item_id
+        let mutated = false
+        for _ in 0..64u64 {
+            if is_empty(sess.result) || sess.result.item_id != first_id {
+                break
+            }
+            if !can_insert_backwards(inv, sess.result) {
+                break
+            }
+            let cur_rid = match smithing_find(book, sess.template.item_id, sess.base.item_id, sess.addition.item_id) {
+                .Some(si) => book.smithing[si].id.clone(),
+                .None => "",
+            }
+            if take_smithing_result(mut sess) is .Some(taken) {
+                if place_taken_result(mut inv, move taken, .QuickMove, button, mut drops) {
+                    mutated = true
+                    if !cur_rid.is_empty() {
+                        crafted_ids.push(cur_rid)
+                    }
+                }
+            } else {
+                break
+            }
+            let _ = smithing_recompute(mut sess, book, items, synced)
+        }
+        return (mutated, crafted_ids)
+    }
+    if !can_take_result(inv, sess.result, mode, button) {
+        return (false, crafted_ids)
+    }
+    let cur_rid = match smithing_find(book, sess.template.item_id, sess.base.item_id, sess.addition.item_id) {
+        .Some(si) => book.smithing[si].id.clone(),
+        .None => "",
+    }
+    if take_smithing_result(mut sess) is .Some(taken) {
+        if place_taken_result(mut inv, move taken, mode, button, mut drops) {
+            if !cur_rid.is_empty() {
+                crafted_ids.push(cur_rid)
+            }
+            let _ = smithing_recompute(mut sess, book, items, synced)
+            return (true, crafted_ids)
+        }
+    }
+    (false, crafted_ids)
+}
+
+// ---------------------------------------------------------------------------
+// Loom (`LoomMenu`)
+// ---------------------------------------------------------------------------
+
+pub const LOOM_RESULT_SLOT: u64 = 3u64
+pub const LOOM_MAX_LAYERS: u64 = 6u64
+
+pub fn loom_registry_name(
+    synced: xb_synced_reg.SyncedRegistries,
+    registry_id: str,
+    idx: i32,
+) -> str {
+    if idx < 0 {
+        return ""
+    }
+    let .Some(ri) = synced.find_registry(registry_id) else { return "" }
+    if ri >= synced.registries.len() {
+        return ""
+    }
+    let reg = synced.registries[ri]
+    let idx_u = idx.to_u64()
+    if idx_u < reg.entries.len() {
+        return reg.entries[idx_u].id.clone()
+    }
+    ""
+}
+
+pub fn loom_registry_index(
+    synced: xb_synced_reg.SyncedRegistries,
+    registry_id: str,
+    name: str,
+) -> i32 {
+    match synced.entry_index(registry_id, name) {
+        .Some(i) => i.to_i32(),
+        .None => -1,
+    }
+}
+
+pub fn loom_dye_color(
+    stack: ItemStack,
+    items: Option<view xb_data.ItemRegistry>,
+) -> i32 {
+    if is_empty(stack) {
+        return -1
+    }
+    if stack.components.get_str("minecraft:dye") is .Some(v) {
+        let id = dye_id_from_name(v)
+        if id >= 0 {
+            return id
+        }
+    }
+    if stack.components.get_int("minecraft:dye") is .Some(v) {
+        return v
+    }
+    if items is .Some(reg) {
+        if reg.by_id(stack.item_id) is .Some(rec) {
+            if item_default_str_component(rec.components, "minecraft:dye") is .Some(v) {
+                return dye_id_from_name(v)
+            }
+            if item_default_int_component(rec.components, "minecraft:dye") is .Some(v) {
+                return v.to_i32()
+            }
+        }
+    }
+    -1
+}
+
+priv fn loom_push_unique_i32(mut out: Vec<i32>, v: i32) {
+    if v < 0 {
+        return
+    }
+    for i in 0..out.len() {
+        if out[i] == v {
+            return
+        }
+    }
+    out.push(v)
+}
+
+pub fn loom_selectable_patterns(
+    pattern_item: ItemStack,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+    synced: xb_synced_reg.SyncedRegistries,
+) -> Vec<i32> {
+    let out: Vec<i32> = []
+    if is_empty(pattern_item) {
+        if tags is .Some(treg) {
+            if xb_data.TagRegistry.tag_ids(treg, "minecraft:banner_pattern", "minecraft:no_item_required") is .Some(ids) {
+                for i in 0..ids.len() {
+                    out.push(ids[i].cast_signed())
+                }
+            }
+        }
+        return out
+    }
+    if items is .Some(reg) {
+        if reg.by_id(pattern_item.item_id) is .None {
+            return out
+        }
+    }
+    if pattern_item.components.get_list("minecraft:provides_banner_patterns") is .Some(plist) {
+        for i in 0..plist.len() {
+            if plist.get_str(i) is .Some(entry) {
+                if entry.starts_with("#") {
+                    let tag_name = entry[1..entry.len()].clone()
+                    if tags is .Some(treg) {
+                        if xb_data.TagRegistry.tag_ids(treg, "minecraft:banner_pattern", tag_name) is .Some(ids) {
+                            for j in 0..ids.len() {
+                                loom_push_unique_i32(mut out, ids[j].cast_signed())
+                            }
+                        }
+                    }
+                } else {
+                    loom_push_unique_i32(mut out, loom_registry_index(synced, "minecraft:banner_pattern", entry))
+                }
+            }
+        }
+        return out
+    }
+    let raw = if pattern_item.components.get_str("minecraft:provides_banner_patterns") is .Some(v) {
+        v.clone()
+    } else if items is .Some(reg) {
+        match reg.by_id(pattern_item.item_id) {
+            .Some(rec) => item_default_str_component(rec.components, "minecraft:provides_banner_patterns") ?? "",
+            .None => "",
+        }
+    } else {
+        ""
+    }
+    if raw.is_empty() {
+        return out
+    }
+    if raw.starts_with("#") {
+        let tag_name = raw[1..raw.len()].clone()
+        if tags is .Some(treg) {
+            if xb_data.TagRegistry.tag_ids(treg, "minecraft:banner_pattern", tag_name) is .Some(ids) {
+                for i in 0..ids.len() {
+                    out.push(ids[i].cast_signed())
+                }
+            }
+        }
+        return out
+    }
+    let idx = loom_registry_index(synced, "minecraft:banner_pattern", raw)
+    if idx >= 0 {
+        out.push(idx)
+    }
+    out
+}
+
+pub fn loom_banner_layers(
+    banner: ItemStack,
+    synced: xb_synced_reg.SyncedRegistries,
+) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    if is_empty(banner) {
+        return out
+    }
+    let .Some(list) = banner.components.get_list("minecraft:banner_patterns") else { return out }
+    for i in 0..list.len() {
+        if list.get_compound(i) is .Some(c) {
+            let pat: i32 = if c.get_str("pattern") is .Some(pn) {
+                loom_registry_index(synced, "minecraft:banner_pattern", qualify_id(pn))
+            } else if c.get_int("pattern") is .Some(pi) {
+                pi
+            } else {
+                -1
+            }
+            let col: i32 = if c.get_str("color") is .Some(cn) {
+                dye_id_from_name(cn)
+            } else if c.get_int("color") is .Some(ci) {
+                ci
+            } else {
+                -1
+            }
+            if pat >= 0 && col >= 0 {
+                out.push((pat, col))
+            }
+        }
+    }
+    out
+}
+
+priv fn loom_set_layers(mut stack: ItemStack, layers: [(str, str)]) {
+    let list = xb_nbt.NbtList.with_capacity(layers.len())
+    for i in 0..layers.len() {
+        let c = xb_nbt.NbtCompound.new()
+        c.put_str("pattern", layers[i].0.clone())
+        c.put_str("color", layers[i].1.clone())
+        list.push(.Compound(move c))
+    }
+    if list.len() > 0u64 {
+        stack.components.insert("minecraft:banner_patterns", .List(move list))
+    } else {
+        let _ = stack.components.remove("minecraft:banner_patterns")
+    }
+}
+
+pub fn loom_make_result(
+    banner: ItemStack,
+    dye: ItemStack,
+    pattern_index: i32,
+    items: Option<view xb_data.ItemRegistry>,
+    synced: xb_synced_reg.SyncedRegistries,
+) -> ItemStack {
+    if is_empty(banner) || is_empty(dye) || pattern_index < 0 {
+        return ItemStack.empty()
+    }
+    let pat_name = loom_registry_name(synced, "minecraft:banner_pattern", pattern_index)
+    if pat_name.is_empty() {
+        return ItemStack.empty()
+    }
+    let color = loom_dye_color(dye, items)
+    if color < 0 {
+        return ItemStack.empty()
+    }
+    let color_name = dye_name_from_id(color)
+    if color_name.is_empty() {
+        return ItemStack.empty()
+    }
+    let layers = loom_banner_layers(banner, synced)
+    if layers.len() >= LOOM_MAX_LAYERS {
+        return ItemStack.empty()
+    }
+    let out = clone_stack(banner)
+    out.count = 1u8
+    let new_layers: Vec<(str, str)> = Vec.with_capacity(layers.len() + 1u64)
+    for i in 0..layers.len() {
+        let (p, c) = layers[i]
+        new_layers.push((loom_registry_name(synced, "minecraft:banner_pattern", p), dye_name_from_id(c)))
+    }
+    new_layers.push((pat_name, color_name))
+    loom_set_layers(mut out, new_layers.view_of())
+    out
+}
+
+pub fn loom_recompute(
+    mut sess: LoomSession,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+    synced: xb_synced_reg.SyncedRegistries,
+) {
+    let prev_patterns: Vec<i32> = Vec.with_capacity(sess.patterns.len())
+    for i in 0..sess.patterns.len() {
+        prev_patterns.push(sess.patterns[i])
+    }
+    let prev_selected = sess.selected
+    clear_stack(mut sess.result)
+    if is_empty(sess.banner) || is_empty(sess.dye) {
+        sess.patterns.clear()
+        sess.selected = -1i32
+        return
+    }
+    if loom_banner_layers(sess.banner, synced).len() >= LOOM_MAX_LAYERS {
+        sess.patterns.clear()
+        sess.selected = -1i32
+        return
+    }
+    let new_patterns = loom_selectable_patterns(sess.pattern, items, tags, synced)
+    sess.patterns.clear()
+    for i in 0..new_patterns.len() {
+        sess.patterns.push(new_patterns[i])
+    }
+    let prev_value = if prev_selected >= 0 && prev_selected.to_u64() < prev_patterns.len() {
+        prev_patterns[prev_selected.to_u64()]
+    } else {
+        -1i32
+    }
+    if sess.patterns.len() == 1u64 {
+        sess.selected = 0i32
+    } else if prev_selected >= 0 && prev_selected.to_u64() < sess.patterns.len() {
+        if sess.patterns[prev_selected.to_u64()] == prev_value {
+            sess.selected = prev_selected
+        } else {
+            sess.selected = -1i32
+        }
+    } else {
+        sess.selected = -1i32
+    }
+    if sess.selected < 0i32 && prev_value >= 0 {
+        for i in 0..sess.patterns.len() {
+            if sess.patterns[i] == prev_value {
+                sess.selected = i.to_i32()
+                break
+            }
+        }
+    }
+    if sess.selected < 0i32 {
+        return
+    }
+    let chosen = sess.patterns[sess.selected.to_u64()]
+    sess.result = loom_make_result(sess.banner, sess.dye, chosen, items, synced)
+}
+
+pub fn loom_data_selected(sess: LoomSession) -> i32 {
+    if sess.patterns.is_empty() { 0i32 } else { sess.selected }
+}
+
+/// Applies `LoomMenu.clickMenuButton(button)`. Returns `(valid_button, result_changed)`.
+pub fn loom_select_button(
+    mut sess: LoomSession,
+    button: i32,
+    items: Option<view xb_data.ItemRegistry>,
+    synced: xb_synced_reg.SyncedRegistries,
+) -> (bool, bool) {
+    if button < 0 || button.to_u64() >= sess.patterns.len() {
+        return (false, false)
+    }
+    let prev = clone_stack(sess.result)
+    sess.selected = button
+    let chosen = sess.patterns[button.to_u64()]
+    sess.result = loom_make_result(sess.banner, sess.dye, chosen, items, synced)
+    (true, !stacks_match(prev, sess.result))
+}
+
+pub fn loom_slot_accepts(
+    slot: u64,
+    stack: ItemStack,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+) -> bool {
+    if is_empty(stack) {
+        return true
+    }
+    if slot == 0u64 {
+        if items is .Some(reg) {
+            if reg.by_id(stack.item_id) is .Some(rec) {
+                return rec.name == "minecraft:banner" || rec.name.ends_with("_banner")
+            }
+        }
+        return false
+    }
+    if slot == 1u64 {
+        let tagged = match tags {
+            .Some(treg) => xb_data.TagRegistry.tag_contains(treg, "minecraft:item", "minecraft:loom_dyes", stack.item_id),
+            .None => false,
+        }
+        if !tagged {
+            return false
+        }
+        if stack.components.contains("minecraft:dye") {
+            return true
+        }
+        return match items {
+            .Some(reg) => match reg.by_id(stack.item_id) {
+                .Some(rec) => item_default_component_start(rec.components, "minecraft:dye").is_some(),
+                .None => false,
+            },
+            .None => false,
+        }
+    }
+    if slot == 2u64 {
+        let tagged = match tags {
+            .Some(treg) => xb_data.TagRegistry.tag_contains(treg, "minecraft:item", "minecraft:loom_patterns", stack.item_id),
+            .None => false,
+        }
+        if !tagged {
+            return false
+        }
+        if stack.components.contains("minecraft:provides_banner_patterns") {
+            return true
+        }
+        return match items {
+            .Some(reg) => match reg.by_id(stack.item_id) {
+                .Some(rec) => item_default_component_start(rec.components, "minecraft:provides_banner_patterns").is_some(),
+                .None => false,
+            },
+            .None => false,
+        }
+    }
+    false
+}
+
+/// Executes a click on loom result slot 3 (supports repeated `.QuickMove` without
+/// consuming inputs or dropping when inventory is full).
+pub fn loom_click_result(
+    mut inv: PlayerInventory,
+    mut sess: LoomSession,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+    synced: xb_synced_reg.SyncedRegistries,
+    mode: ClickMode,
+    button: i8,
+    is_creative: bool,
+    mut drops: Vec<GroundDrop>,
+) -> bool {
+    if is_empty(sess.result) {
+        return false
+    }
+    if try_clone_result(mut inv, sess.result, mode, is_creative) {
+        return true
+    }
+    let is_quick = match mode {
+        .QuickMove => true,
+        _ => false,
+    }
+    if is_quick {
+        if button != 0i8 && button != 1i8 {
+            return false
+        }
+        let first_id = sess.result.item_id
+        let mutated = false
+        for _ in 0..64u64 {
+            if is_empty(sess.result) || sess.result.item_id != first_id {
+                break
+            }
+            if !can_insert_backwards(inv, sess.result) {
+                break
+            }
+            if take_loom_result(mut sess) is .Some(taken) {
+                if place_taken_result(mut inv, move taken, .QuickMove, button, mut drops) {
+                    mutated = true
+                }
+            } else {
+                break
+            }
+            loom_recompute(mut sess, items, tags, synced)
+        }
+        return mutated
+    }
+    if !can_take_result(inv, sess.result, mode, button) {
+        return false
+    }
+    if take_loom_result(mut sess) is .Some(taken) {
+        if place_taken_result(mut inv, move taken, mode, button, mut drops) {
+            loom_recompute(mut sess, items, tags, synced)
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Recipe-book crafting placement & crafting remainders
+// ---------------------------------------------------------------------------
+
+pub struct RecipePlacePlan {
+    pub amount: u64,
+    pub chosen: Vec<u32>,
+    pub mapping: Vec<(u64, i32)>,
+}
+
+pub fn recipe_display_clone(d: RecipeDisplayRef) -> RecipeDisplayRef {
+    RecipeDisplayRef {
+        recipe_id: d.recipe_id.clone(),
+        kind: d.kind,
+        cook_kind: d.cook_kind,
+        idx: d.idx,
+        category: d.category.clone(),
+        group_id: d.group_id,
+        show_notification: d.show_notification,
+        sub: d.sub,
+    }
+}
+
+pub fn recipe_book_usable_stack(stack: ItemStack) -> bool {
+    if is_empty(stack) {
+        return false
+    }
+    if stack.damage > 0u16 {
+        return false
+    }
+    if stack.components.get_int("minecraft:damage") is .Some(d) {
+        if d > 0 {
+            return false
+        }
+    }
+    if has_any_enchantments(stack) {
+        return false
+    }
+    if stack.components.contains("minecraft:custom_name") {
+        return false
+    }
+    true
+}
+
+pub fn recipe_book_clear_to_inv(
+    mut inv: PlayerInventory,
+    mut grid: Vec<ItemStack>,
+    mut drops: Vec<GroundDrop>,
+) -> bool {
+    let cleared = false
+    for i in 0..grid.len() {
+        if !is_empty(grid[i]) {
+            cleared = true
+            let st = std.mem.replace(mut grid[i], ItemStack.empty())
+            let rem = give_item(mut inv, move st)
+            if !is_empty(rem) {
+                drops.push(GroundDrop { stack: rem })
+            }
+        }
+    }
+    if cleared {
+        inv.state_id = inv.state_id & 32767
+    }
+    cleared
+}
+
+pub fn recipe_book_clear_inv_slots(
+    mut inv: PlayerInventory,
+    slots: [u64],
+    mut drops: Vec<GroundDrop>,
+) -> bool {
+    let cleared = false
+    for i in 0..slots.len() {
+        let idx = slots[i]
+        if idx >= inv.slots.len() {
+            continue
+        }
+        if !is_empty(inv.slots[idx]) {
+            cleared = true
+            let st = std.mem.replace(mut inv.slots[idx], ItemStack.empty())
+            let rem = give_item(mut inv, move st)
+            if !is_empty(rem) {
+                drops.push(GroundDrop { stack: rem })
+            }
+        }
+    }
+    if cleared {
+        inv.state_id = inv.state_id & 32767
+    }
+    cleared
+}
+
+/// Takes up to `need` compatible usable items of `item_id` from player slots `9..45`
+/// without dropping or losing stacks that carry incompatible components.
+pub fn recipe_book_take_from_inv(
+    mut inv: PlayerInventory,
+    item_id: u32,
+    need: u64,
+) -> ItemStack {
+    let out = ItemStack.empty()
+    let left = need
+    for i in 0..36u64 {
+        if left == 0u64 {
+            break
+        }
+        let slot = SLOT_MAIN_START + i
+        if slot >= inv.slots.len() {
+            break
+        }
+        if recipe_book_usable_stack(inv.slots[slot]) && inv.slots[slot].item_id == item_id {
+            if !is_empty(out) && !can_stack_with(out, inv.slots[slot]) {
+                continue
+            }
+            let take = if inv.slots[slot].count.to_u64() < left { inv.slots[slot].count.to_u64() } else { left }
+            if !is_empty(out) {
+                let cap = max_stack_size(out).to_u64()
+                if out.count.to_u64() >= cap {
+                    break
+                }
+                let room = cap - out.count.to_u64()
+                if take > room {
+                    take = room
+                }
+            }
+            let part = split_stack(mut inv.slots[slot], take.to_u8())
+            if !is_empty(part) {
+                if is_empty(out) {
+                    let got = part.count.to_u64()
+                    out = move part
+                    left -= got
+                } else {
+                    let avail = part.count
+                    let moved = merge_stack_into(mut out, mut part, avail)
+                    if moved > 0u8 {
+                        left -= moved.to_u64()
+                    }
+                    if !is_empty(part) {
+                        let _ = give_item(mut inv, move part)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn recipe_book_amount_for(
+    inv: PlayerInventory,
+    items: Option<view xb_data.ItemRegistry>,
+    ingredients: [IngredientChoice],
+    use_max: bool,
+) -> (u64, Vec<u32>) {
+    if ingredients.is_empty() {
+        let empty_chosen: Vec<u32> = []
+        return (0u64, empty_chosen)
+    }
+    let counts: Map<u32, u64> = Map.new()
+    let rep_slots: Map<u32, u64> = Map.new()
+    let seen_max: Map<u32, u8> = Map.new()
+    for i in 0..36u64 {
+        let slot = SLOT_MAIN_START + i
+        if slot >= inv.slots.len() {
+            break
+        }
+        let st = inv.slots[slot]
+        if recipe_book_usable_stack(st) {
+            let id = st.item_id
+            if rep_slots.lookup(id) is .Some(rep_idx) {
+                if !can_stack_with(inv.slots[rep_idx], st) {
+                    continue
+                }
+                let old = counts.lookup(id) ?? 0u64
+                counts.insert(id, old + st.count.to_u64())
+            } else {
+                rep_slots.insert(id, slot)
+                seen_max.insert(id, max_stack_size(st))
+                counts.insert(id, st.count.to_u64())
+            }
+        }
+    }
+    let used: Map<u32, u64> = Map.new()
+    let chosen: Vec<u32> = Vec.with_capacity(ingredients.len())
+    for i in 0..ingredients.len() {
+        let ch = ingredients[i]
+        let best_id: u32 = 0u32
+        let best_cap: u64 = 0u64
+        for j in 0..ch.item_ids.len() {
+            let id = ch.item_ids[j]
+            let total = counts.lookup(id) ?? 0u64
+            let already = used.lookup(id) ?? 0u64
+            if total > already {
+                let cap = total - already
+                if cap > best_cap {
+                    best_cap = cap
+                    best_id = id
+                }
+            }
+        }
+        if best_id == 0u32 {
+            let empty_chosen: Vec<u32> = []
+            return (0u64, empty_chosen)
+        }
+        used.insert(best_id, (used.lookup(best_id) ?? 0u64) + 1u64)
+        chosen.push(best_id)
+    }
+    let best: u64 = 64u64
+    let ukeys = used.keys_view()
+    for i in 0..ukeys.len() {
+        let id = ukeys[i]
+        let total = counts.lookup(id) ?? 0u64
+        let need = used.lookup(id) ?? 1u64
+        let c = total / need
+        if c < best {
+            best = c
+        }
+    }
+    for i in 0..chosen.len() {
+        let fb = seen_max.lookup(chosen[i]) ?? 64u8
+        let cap = item_registry_max_stack(items, chosen[i], fb).to_u64()
+        if cap < best {
+            best = cap
+        }
+    }
+    let amount = if use_max {
+        best
+    } else if best >= 1u64 {
+        1u64
+    } else {
+        0u64
+    }
+    (amount, chosen)
+}
+
+pub fn recipe_book_build_plan(
+    book: RecipeBook,
+    dref: RecipeDisplayRef,
+    grid_w: u64,
+    mut ingredients: Vec<IngredientChoice>,
+    mut entries: Vec<i32>,
+) -> (u64, u64) {
+    if dref.kind == 1u8 {
+        let r = book.shaped[dref.idx.to_u64()]
+        for i in 0..r.pattern.len() {
+            let c = r.pattern[i]
+            if choice_is_empty(c) {
+                entries.push(-1i32)
+            } else {
+                entries.push(ingredients.len().to_i32())
+                ingredients.push(clone_choice(c))
+            }
+        }
+        return (r.width, r.height)
+    }
+    let r = book.shapeless[dref.idx.to_u64()]
+    for i in 0..r.ingredients.len() {
+        let c = r.ingredients[i]
+        entries.push(ingredients.len().to_i32())
+        ingredients.push(clone_choice(c))
+    }
+    (grid_w, grid_w)
+}
+
+/// Exact integer-centered grid placement (`ServerPlaceRecipe` parity).
+pub fn recipe_book_walk_map(
+    grid_w: u64,
+    grid_h: u64,
+    recipe_w: u64,
+    recipe_h: u64,
+    entries: [i32],
+) -> Vec<(u64, i32)> {
+    let out: Vec<(u64, i32)> = Vec.with_capacity(entries.len())
+    if grid_w == 0u64 || grid_h == 0u64 || recipe_w == 0u64 || recipe_h == 0u64 {
+        return out
+    }
+    let start_x: u64 = if recipe_w * 2u64 < grid_w { (grid_w - recipe_w) / 2u64 } else { 0u64 }
+    let start_y: u64 = if recipe_h * 2u64 < grid_h { (grid_h - recipe_h) / 2u64 } else { 0u64 }
+    let cursor: u64 = 0u64
+    for ry in 0..recipe_h {
+        for rx in 0..recipe_w {
+            if cursor >= entries.len() {
+                return out
+            }
+            let gx = start_x + rx
+            let gy = start_y + ry
+            if gx < grid_w && gy < grid_h {
+                out.push((gy * grid_w + gx, entries[cursor]))
+            }
+            cursor += 1u64
+        }
+    }
+    out
+}
+
+pub fn recipe_book_plan_grid(
+    book: RecipeBook,
+    items: Option<view xb_data.ItemRegistry>,
+    inv: PlayerInventory,
+    dref: RecipeDisplayRef,
+    grid_w: u64,
+    use_max: bool,
+) -> RecipePlacePlan {
+    let ingredients: Vec<IngredientChoice> = []
+    let entries: Vec<i32> = []
+    let (recipe_w, recipe_h) = recipe_book_build_plan(book, dref, grid_w, mut ingredients, mut entries)
+    let (amount, chosen) = recipe_book_amount_for(inv, items, ingredients.view_of(), use_max)
+    let mapping: Vec<(u64, i32)> = if amount > 0u64 {
+        recipe_book_walk_map(grid_w, grid_w, recipe_w, recipe_h, entries.view_of())
+    } else {
+        []
+    }
+    RecipePlacePlan { amount, chosen, mapping }
+}
+
+/// Takes planned ingredients from `inv` into a freshly-sized grid cell array.
+/// Returns `(placed_any, cells)`.
+pub fn recipe_book_place_into_cells(
+    mut inv: PlayerInventory,
+    plan: RecipePlacePlan,
+    cell_count: u64,
+) -> (bool, Vec<ItemStack>) {
+    let cells: Vec<ItemStack> = Vec.with_capacity(cell_count)
+    for _ in 0..cell_count {
+        cells.push(ItemStack.empty())
+    }
+    if plan.amount == 0u64 {
+        return (false, cells)
+    }
+    let placed_any = false
+    for i in 0..plan.mapping.len() {
+        let (gidx, entry) = plan.mapping[i]
+        if entry >= 0i32 {
+            let ing_idx = entry.to_u64()
+            if ing_idx < plan.chosen.len() && gidx < cells.len() {
+                let taken = recipe_book_take_from_inv(mut inv, plan.chosen[ing_idx], plan.amount)
+                if !is_empty(taken) {
+                    placed_any = true
+                    cells[gidx] = move taken
+                }
+            }
+        }
+    }
+    (placed_any, cells)
+}
+
+/// Remaining items after consuming a crafting grid (`oracle_menu.remaining_items`).
+pub fn recipe_grid_remainders(
+    book: RecipeBook,
+    width: u64,
+    height: u64,
+    grid: [ItemStack],
+    is_banner_duplicate: bool,
+) -> Vec<(u64, ItemStack)> {
+    let out: Vec<(u64, ItemStack)> = []
+    if width == 0u64 || height == 0u64 {
+        return out
+    }
+    for y in 0..height {
+        for x in 0..width {
+            let idx = x + y * width
+            if idx >= grid.len() {
+                continue
+            }
+            let s = grid[idx]
+            if is_empty(s) {
+                continue
+            }
+            if lookup_crafting_remainder(book, s.item_id) is .Some(rem) {
+                out.push((idx, rem))
+                continue
+            }
+            if is_banner_duplicate {
+                if s.components.get_list("minecraft:banner_patterns") is .Some(layers) {
+                    if layers.len() > 0u64 {
+                        let keep = clone_stack(s)
+                        keep.count = 1u8
+                        out.push((idx, keep))
+                    }
+                }
+            }
+        }
+    }
+    out
+}

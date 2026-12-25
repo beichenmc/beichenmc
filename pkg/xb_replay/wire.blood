@@ -1,0 +1,490 @@
+/// Pure binary encoding/decoding primitives, record serialization, Minecraft
+/// VarInt codec, chunk compression, and UUID formatting for `xb_replay`.
+namespace xb_replay
+
+// Record event tags
+pub const TAG_PACKET: u8 = 1
+pub const TAG_PLAYER_JOIN: u8 = 2
+pub const TAG_PLAYER_QUIT: u8 = 3
+pub const TAG_PLAYER_POSE: u8 = 4
+pub const TAG_COMBAT: u8 = 5
+pub const TAG_BLOCK_CHANGE: u8 = 6
+pub const TAG_MARKER: u8 = 7
+
+priv fn need(data: [u8], pos: u64, n: u64) fails { ReplayError } {
+    if pos > data.len() || n > data.len() - pos {
+        fail .UnexpectedEof
+    }
+}
+
+priv fn read_u8(data: [u8], mut pos: u64) -> u8 fails { ReplayError } {
+    need(data, pos, 1)?
+    let v = data[pos]
+    pos += 1
+    v
+}
+
+priv fn read_bool(data: [u8], mut pos: u64) -> bool fails { ReplayError } {
+    let b = read_u8(data, mut pos)?
+    b != 0
+}
+
+priv fn read_u16_le(data: [u8], mut pos: u64) -> u16 fails { ReplayError } {
+    need(data, pos, 2)?
+    let v = data[pos].to_u16() | (data[pos + 1].to_u16() << 8)
+    pos += 2
+    v
+}
+
+priv fn read_i16_le(data: [u8], mut pos: u64) -> i16 fails { ReplayError } {
+    let u = read_u16_le(data, mut pos)?
+    if u >= 32768u16 {
+        (u.to_i32() - 65536).to_i16()
+    } else {
+        u.to_i16()
+    }
+}
+
+priv fn read_u32_le(data: [u8], mut pos: u64) -> u32 fails { ReplayError } {
+    need(data, pos, 4)?
+    let v = data[pos].to_u32()
+        | (data[pos + 1].to_u32() << 8)
+        | (data[pos + 2].to_u32() << 16)
+        | (data[pos + 3].to_u32() << 24)
+    pos += 4
+    v
+}
+
+priv fn read_i32_le(data: [u8], mut pos: u64) -> i32 fails { ReplayError } {
+    read_u32_le(data, mut pos)?.cast_signed()
+}
+
+priv fn read_u32_be(data: [u8], mut pos: u64) -> u32 fails { ReplayError } {
+    need(data, pos, 4)?
+    let v = (data[pos].to_u32() << 24)
+        | (data[pos + 1].to_u32() << 16)
+        | (data[pos + 2].to_u32() << 8)
+        | data[pos + 3].to_u32()
+    pos += 4
+    v
+}
+
+priv fn read_i32_be(data: [u8], mut pos: u64) -> i32 fails { ReplayError } {
+    read_u32_be(data, mut pos)?.cast_signed()
+}
+
+priv fn read_u64_le(data: [u8], mut pos: u64) -> u64 fails { ReplayError } {
+    need(data, pos, 8)?
+    let v = data[pos].to_u64()
+        | (data[pos + 1].to_u64() << 8)
+        | (data[pos + 2].to_u64() << 16)
+        | (data[pos + 3].to_u64() << 24)
+        | (data[pos + 4].to_u64() << 32)
+        | (data[pos + 5].to_u64() << 40)
+        | (data[pos + 6].to_u64() << 48)
+        | (data[pos + 7].to_u64() << 56)
+    pos += 8
+    v
+}
+
+priv fn read_f32_le(data: [u8], mut pos: u64) -> f32 fails { ReplayError } {
+    std.f32.from_bits(read_u32_le(data, mut pos)?)
+}
+
+priv fn read_f64_le(data: [u8], mut pos: u64) -> f64 fails { ReplayError } {
+    std.f64.from_bits(read_u64_le(data, mut pos)?)
+}
+
+priv fn read_bytes_slice(data: [u8], mut pos: u64, n: u64) -> [u8] fails { ReplayError } {
+    need(data, pos, n)?
+    let start = pos
+    pos += n
+    data[start..(start + n)]
+}
+
+priv fn clone_slice(xs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(xs.len())
+    let i: u64 = 0
+    while i < xs.len() {
+        out.push(xs[i])
+        i += 1
+    }
+    out
+}
+
+priv fn read_uuid16(data: [u8], mut pos: u64) -> [u8; 16] fails { ReplayError } {
+    let s = read_bytes_slice(data, mut pos, 16)?
+    [
+        s[0], s[1], s[2], s[3],
+        s[4], s[5], s[6], s[7],
+        s[8], s[9], s[10], s[11],
+        s[12], s[13], s[14], s[15],
+    ]
+}
+
+priv fn push_uuid16(mut out: std.bytes.Bytes, u: [u8; 16]) {
+    let i: u64 = 0
+    while i < 16 {
+        out.push_byte(u[i])
+        i += 1
+    }
+}
+
+priv fn push_i16_le(mut out: std.bytes.Bytes, v: i16) {
+    out.push_u16_le((v.to_i32() & 0xFFFF).to_u16())
+}
+
+priv fn push_i32_le(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u32_le(v.cast_unsigned())
+}
+
+priv fn push_i32_be(mut out: std.bytes.Bytes, v: i32) {
+    out.push_u32_be(v.cast_unsigned())
+}
+
+priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn push_f64_le(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u64_le(std.f64.to_bits(v))
+}
+
+priv fn push_str_lp(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn read_str_lp(data: [u8], mut pos: u64, max_len: u64) -> str fails { ReplayError } {
+    let len = read_u32_le(data, mut pos)?.to_u64()
+    if len > max_len {
+        fail .InvalidLength
+    }
+    let slice = read_bytes_slice(data, mut pos, len)?
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => { fail .InvalidUtf8 },
+    }
+}
+
+priv fn match_magic4(data: [u8], mut pos: u64, expected: [u8; 4]) fails { ReplayError } {
+    let b = read_bytes_slice(data, mut pos, 4)?
+    if b[0] != expected[0] || b[1] != expected[1] || b[2] != expected[2] || b[3] != expected[3] {
+        fail .BadMagic
+    }
+}
+
+priv fn push_magic4(mut out: std.bytes.Bytes, m: [u8; 4]) {
+    out.push_byte(m[0])
+    out.push_byte(m[1])
+    out.push_byte(m[2])
+    out.push_byte(m[3])
+}
+
+// ---- Minecraft VarInt (matches xb_proto conventions) ----
+
+/// Returns the encoded byte length of a Minecraft VarInt (`i32`, 1..=5 bytes).
+pub fn mc_varint_size(v: i32) -> u64 {
+    let u = v.cast_unsigned()
+    if (u & 0xFFFF_FF80) == 0 { return 1 }
+    if (u & 0xFFFF_C000) == 0 { return 2 }
+    if (u & 0xFFE0_0000) == 0 { return 3 }
+    if (u & 0xF000_0000) == 0 { return 4 }
+    5
+}
+
+/// Encodes a Minecraft VarInt (`i32`) into `out`.
+pub fn push_mc_varint(mut out: std.bytes.Bytes, v: i32) {
+    loop (u: u32 = v.cast_unsigned()) {
+        let low = (u & 0x7F).to_u8()
+        let rest = u >> 7
+        if rest == 0 {
+            out.push_byte(low)
+            break
+        }
+        out.push_byte(low | 0x80)
+        continue(rest)
+    }
+}
+
+/// Decodes a Minecraft VarInt (`i32`, 1..=5 bytes) from `data` at `pos`.
+pub fn read_mc_varint(data: [u8], mut pos: u64) -> i32 fails { ReplayError } {
+    loop (i: u64 = 0, shift: u32 = 0, acc: u32 = 0) {
+        if i >= 5 {
+            fail .VarIntTooLong
+        }
+        if pos >= data.len() {
+            fail .UnexpectedEof
+        }
+        let b = data[pos]
+        pos += 1
+        if i == 4 && (b & 0xF0) != 0 {
+            fail .VarIntTooLong
+        }
+        let next = acc | ((b & 0x7F).to_u32() << shift)
+        if (b & 0x80) == 0 {
+            break next.cast_signed()
+        }
+        continue(i + 1, shift + 7, next)
+    }
+}
+
+// ---- UUID dashed lowercase formatting ----
+
+priv fn hex_char(n: u8) -> u8 {
+    let d = n & 0x0F
+    if d < 10u8 { 48u8 + d } else { 87u8 + d }
+}
+
+pub fn uuid_to_dashed_str(u: [u8; 16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(36)
+    let i: u64 = 0
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte('-')
+        }
+        let b = u[i]
+        out.push_byte(hex_char(b >> 4))
+        out.push_byte(hex_char(b & 0x0F))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+// ---- ReplayRecord binary codec ----
+
+/// Encodes one `ReplayRecord` into `out` (little-endian).
+pub fn encode_record(rec: ReplayRecord, mut out: std.bytes.Bytes) {
+    out.push_u64_le(rec.tick)
+    out.push_u32_le(rec.timestamp_ms)
+    match rec.event {
+        .Packet { dir, packet_id, payload } => {
+            out.push_byte(TAG_PACKET)
+            let d: u8 = match dir {
+                .S2C => 0,
+                .C2S => 1,
+            }
+            out.push_byte(d)
+            push_i32_le(mut out, packet_id)
+            out.push_u32_le(payload.len().to_u32())
+            out.push_bytes(payload.view_of())
+        }
+        .PlayerJoin { entity_id, uuid, name, x, y, z, yaw, pitch } => {
+            out.push_byte(TAG_PLAYER_JOIN)
+            push_i32_le(mut out, entity_id)
+            push_uuid16(mut out, uuid)
+            push_str_lp(mut out, name)
+            push_f64_le(mut out, x)
+            push_f64_le(mut out, y)
+            push_f64_le(mut out, z)
+            push_f32_le(mut out, yaw)
+            push_f32_le(mut out, pitch)
+        }
+        .PlayerQuit { entity_id, uuid, reason } => {
+            out.push_byte(TAG_PLAYER_QUIT)
+            push_i32_le(mut out, entity_id)
+            push_uuid16(mut out, uuid)
+            push_str_lp(mut out, reason)
+        }
+        .PlayerPose { entity_id, x, y, z, yaw, pitch, flags, health } => {
+            out.push_byte(TAG_PLAYER_POSE)
+            push_i32_le(mut out, entity_id)
+            push_f64_le(mut out, x)
+            push_f64_le(mut out, y)
+            push_f64_le(mut out, z)
+            push_f32_le(mut out, yaw)
+            push_f32_le(mut out, pitch)
+            out.push_u16_le(flags)
+            push_f32_le(mut out, health)
+        }
+        .Combat { attacker_id, victim_id, damage, critical, new_health } => {
+            out.push_byte(TAG_COMBAT)
+            push_i32_le(mut out, attacker_id)
+            push_i32_le(mut out, victim_id)
+            push_f32_le(mut out, damage)
+            out.push_byte(if critical { 1 } else { 0 })
+            push_f32_le(mut out, new_health)
+        }
+        .BlockChange { dim, x, y, z, old_state, new_state } => {
+            out.push_byte(TAG_BLOCK_CHANGE)
+            out.push_byte(dim)
+            push_i32_le(mut out, x)
+            push_i16_le(mut out, y)
+            push_i32_le(mut out, z)
+            out.push_u32_le(old_state)
+            out.push_u32_le(new_state)
+        }
+        .Marker { name, detail } => {
+            out.push_byte(TAG_MARKER)
+            push_str_lp(mut out, name)
+            push_str_lp(mut out, detail)
+        }
+    }
+}
+
+/// Decodes one `ReplayRecord` from `data` at `pos`.
+pub fn decode_record(data: [u8], mut pos: u64) -> ReplayRecord fails { ReplayError } {
+    let tick = read_u64_le(data, mut pos)?
+    let timestamp_ms = read_u32_le(data, mut pos)?
+    let tag = read_u8(data, mut pos)?
+    let ev: ReplayEvent = match tag {
+        TAG_PACKET => {
+            let db = read_u8(data, mut pos)?
+            let dir: PacketDirection = match db {
+                0 => .S2C,
+                1 => .C2S,
+                _ => { fail .InvalidTag(db) },
+            }
+            let packet_id = read_i32_le(data, mut pos)?
+            let plen = read_u32_le(data, mut pos)?.to_u64()
+            if plen > DEFAULT_MAX_PACKET_BYTES {
+                fail .InvalidLength
+            }
+            let pslice = read_bytes_slice(data, mut pos, plen)?
+            .Packet { dir, packet_id, payload: clone_slice(pslice) }
+        }
+        TAG_PLAYER_JOIN => {
+            let entity_id = read_i32_le(data, mut pos)?
+            let uuid = read_uuid16(data, mut pos)?
+            let name = read_str_lp(data, mut pos, DEFAULT_MAX_STRING_BYTES)?
+            let x = read_f64_le(data, mut pos)?
+            let y = read_f64_le(data, mut pos)?
+            let z = read_f64_le(data, mut pos)?
+            let yaw = read_f32_le(data, mut pos)?
+            let pitch = read_f32_le(data, mut pos)?
+            .PlayerJoin { entity_id, uuid, name, x, y, z, yaw, pitch }
+        }
+        TAG_PLAYER_QUIT => {
+            let entity_id = read_i32_le(data, mut pos)?
+            let uuid = read_uuid16(data, mut pos)?
+            let reason = read_str_lp(data, mut pos, DEFAULT_MAX_STRING_BYTES)?
+            .PlayerQuit { entity_id, uuid, reason }
+        }
+        TAG_PLAYER_POSE => {
+            let entity_id = read_i32_le(data, mut pos)?
+            let x = read_f64_le(data, mut pos)?
+            let y = read_f64_le(data, mut pos)?
+            let z = read_f64_le(data, mut pos)?
+            let yaw = read_f32_le(data, mut pos)?
+            let pitch = read_f32_le(data, mut pos)?
+            let flags = read_u16_le(data, mut pos)?
+            let health = read_f32_le(data, mut pos)?
+            .PlayerPose { entity_id, x, y, z, yaw, pitch, flags, health }
+        }
+        TAG_COMBAT => {
+            let attacker_id = read_i32_le(data, mut pos)?
+            let victim_id = read_i32_le(data, mut pos)?
+            let damage = read_f32_le(data, mut pos)?
+            let cb = read_u8(data, mut pos)?
+            if cb > 1u8 {
+                fail .InvalidTag(cb)
+            }
+            let critical = cb == 1u8
+            let new_health = read_f32_le(data, mut pos)?
+            .Combat { attacker_id, victim_id, damage, critical, new_health }
+        }
+        TAG_BLOCK_CHANGE => {
+            let dim = read_u8(data, mut pos)?
+            let x = read_i32_le(data, mut pos)?
+            let y = read_i16_le(data, mut pos)?
+            let z = read_i32_le(data, mut pos)?
+            let old_state = read_u32_le(data, mut pos)?
+            let new_state = read_u32_le(data, mut pos)?
+            .BlockChange { dim, x, y, z, old_state, new_state }
+        }
+        TAG_MARKER => {
+            let name = read_str_lp(data, mut pos, DEFAULT_MAX_STRING_BYTES)?
+            let detail = read_str_lp(data, mut pos, DEFAULT_MAX_STRING_BYTES)?
+            .Marker { name, detail }
+        }
+        _ => { fail .InvalidTag(tag) },
+    }
+    ReplayRecord { tick, timestamp_ms, event: move ev }
+}
+
+// ---- Chunk compression & decompression ----
+
+priv fn compress_chunk_raw(raw: [u8], codec: u8) -> Vec<u8> {
+    if codec == CODEC_ZLIB {
+        std.compress.deflate.deflate_zlib(raw)
+    } else {
+        clone_slice(raw)
+    }
+}
+
+priv fn decompress_chunk_payload(
+    payload: [u8],
+    codec: u8,
+    raw_len: u64,
+    expected_crc: u32,
+    max_inflate: u64,
+) -> Vec<u8> fails { ReplayError } {
+    if raw_len > max_inflate {
+        fail .OutputTooLarge
+    }
+    let raw: Vec<u8> = match codec {
+        CODEC_RAW => {
+            if payload.len() != raw_len {
+                fail .InvalidLength
+            }
+            clone_slice(payload)
+        }
+        CODEC_ZLIB => {
+            let opts = std.compress.deflate.Options {
+                max_out: raw_len,
+                max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+                size_hint: 0,
+            }
+            std.compress.deflate.inflate_zlib(payload, opts) catch {
+                err => {
+                    match err {
+                        .OutputTooLarge => { fail .OutputTooLarge },
+                        _ => { fail .InflateFailed(std.text.show(err)) },
+                    }
+                },
+            }
+        }
+        _ => { fail .UnsupportedCodec(codec) },
+    }
+    if raw.len() != raw_len {
+        fail .InvalidLength
+    }
+    let actual_crc = std.hash.crc32(raw.view_of())
+    if actual_crc != expected_crc {
+        fail .CrcMismatch
+    }
+    raw
+}
+
+priv fn pack_chunk(
+    first_tick: u64,
+    last_tick: u64,
+    record_count: u32,
+    raw: [u8],
+    codec: u8,
+) -> ReplayChunk {
+    let crc = std.hash.crc32(raw)
+    let payload = compress_chunk_raw(raw, codec)
+    ReplayChunk {
+        first_tick,
+        last_tick,
+        record_count,
+        raw_len: raw.len().to_u32(),
+        crc32: crc,
+        codec,
+        payload,
+    }
+}
+
+priv fn clamp_cap_hint(count: u64, min_bytes_per_item: u64, remaining_bytes: u64) -> u64 {
+    let max_possible = if min_bytes_per_item == 0 {
+        remaining_bytes
+    } else {
+        remaining_bytes / min_bytes_per_item
+    }
+    let capped = if count > max_possible { max_possible } else { count }
+    if capped > 4096 { 4096 } else { capped }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}

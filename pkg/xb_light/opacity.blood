@@ -1,0 +1,309 @@
+/// Fast O(1) optical property lookup table indexed by block `state_id`.
+/// Zero host capabilities (`caps: []`).
+namespace xb_light
+
+// Packed u16 layout per block state:
+//   bits 0..=3: emission  (0..=15)
+//   bits 4..=7: damp      (0..=15)
+//   bit  8:     sky_down  (1 = vertical skylight 15 passes straight down)
+//   bit  9:     occludes  (1 = full opaque occluder)
+//   bit 10:     is_air    (1 = air block state)
+//   bit 11:     use_shape (1 = directional face-occlusion shape, e.g. minecraft:snow)
+//   bit 12:     full_cube (1 = full-cube occlusion shape, e.g. 8-layer minecraft:snow)
+priv const OPACITY_SKY_DOWN_BIT: u16 = 0x0100u16
+priv const OPACITY_OCCLUDES_BIT: u16 = 0x0200u16
+priv const OPACITY_AIR_BIT: u16 = 0x0400u16
+priv const OPACITY_USE_SHAPE_BIT: u16 = 0x0800u16
+priv const OPACITY_FULL_CUBE_BIT: u16 = 0x1000u16
+
+/// Default optical properties for air (`emit=0, damp=0, sky_down=true, occludes=false, is_air=true`).
+pub const OPACITY_AIR: u16 = 0x0500u16
+
+/// Default optical properties for unknown non-zero blocks (`emit=0, damp=15, sky_down=false, occludes=true`).
+pub const OPACITY_OPAQUE: u16 = 0x02F0u16
+
+/// Packs per-state optical properties into a single `u16`.
+priv fn pack_opacity(
+    emission: u8,
+    damp: u8,
+    sky_down: bool,
+    occludes: bool,
+    is_air: bool,
+    use_shape: bool,
+    full_cube: bool,
+) -> u16 {
+    let e = (emission & 0x0Fu8).to_u16()
+    let d = ((damp & 0x0Fu8).to_u16()) << 4u16
+    let s: u16 = if sky_down { OPACITY_SKY_DOWN_BIT } else { 0u16 }
+    let o: u16 = if occludes { OPACITY_OCCLUDES_BIT } else { 0u16 }
+    let a: u16 = if is_air { OPACITY_AIR_BIT } else { 0u16 }
+    let u: u16 = if use_shape { OPACITY_USE_SHAPE_BIT } else { 0u16 }
+    let f: u16 = if full_cube { OPACITY_FULL_CUBE_BIT } else { 0u16 }
+    e | d | s | o | a | u | f
+}
+
+/// Returns the opposite cardinal direction index (`0=Down, 1=Up, 2=North, 3=South, 4=West, 5=East`).
+pub fn light_dir_opposite(d: u8) -> u8 {
+    if d == 0u8 {
+        1u8
+    } else if d == 1u8 {
+        0u8
+    } else if d == 2u8 {
+        3u8
+    } else if d == 3u8 {
+        2u8
+    } else if d == 4u8 {
+        5u8
+    } else {
+        4u8
+    }
+}
+
+/// Extracts block-light emission (`0..=15`) from a packed opacity word.
+pub fn opacity_emission(raw: u16) -> u8 {
+    (raw & 0x000Fu16).to_u8()
+}
+
+/// Extracts light dampening / attenuation (`0..=15`) from a packed opacity word.
+pub fn opacity_damp(raw: u16) -> u8 {
+    ((raw >> 4u16) & 0x000Fu16).to_u8()
+}
+
+/// Returns `true` if vertical skylight `15` can pass straight down with zero attenuation.
+pub fn opacity_sky_down(raw: u16) -> bool {
+    (raw & OPACITY_SKY_DOWN_BIT) != 0u16
+}
+
+/// Returns `true` if the block state is marked as occluding.
+pub fn opacity_occludes(raw: u16) -> bool {
+    (raw & OPACITY_OCCLUDES_BIT) != 0u16
+}
+
+/// Returns `true` if the block state is air.
+pub fn opacity_is_air(raw: u16) -> bool {
+    (raw & OPACITY_AIR_BIT) != 0u16
+}
+
+/// Returns `true` if the block state uses directional face-occlusion shapes.
+pub fn opacity_use_shape(raw: u16) -> bool {
+    (raw & OPACITY_USE_SHAPE_BIT) != 0u16
+}
+
+/// Returns `true` if the block state has an empty occlusion shape.
+pub fn opacity_is_empty_shape(raw: u16) -> bool {
+    !opacity_use_shape(raw)
+}
+
+/// Returns `true` if the block state has a full-cube occlusion shape.
+pub fn opacity_is_full_cube(raw: u16) -> bool {
+    (raw & OPACITY_FULL_CUBE_BIT) != 0u16
+}
+
+/// Returns `true` iff skylight `15` passes straight down without attenuation (`sky_down && damp == 0`).
+pub fn opacity_is_direct_sky_pass(raw: u16) -> bool {
+    opacity_sky_down(raw) && opacity_damp(raw) == 0u8
+}
+
+/// Vanilla propagation step attenuation (`max(1, damp)`).
+pub fn light_attenuation(damp: u8) -> u8 {
+    if damp < 1u8 { 1u8 } else { damp }
+}
+
+/// Returns `true` if a lower block always blocks the downward skylight edge regardless of the block above.
+pub fn opacity_edge_always(raw: u16) -> bool {
+    opacity_damp(raw) != 0u8 || opacity_is_full_cube(raw)
+}
+
+/// Returns `true` if a block has a full downward occlusion face.
+pub fn opacity_full_down(raw: u16) -> bool {
+    opacity_use_shape(raw) || opacity_is_full_cube(raw)
+}
+
+/// Returns `true` if the vertical face between `top` and `bottom` occludes direct skylight.
+pub fn opacity_edge_occludes(top: u16, bottom: u16) -> bool {
+    if opacity_edge_always(bottom) {
+        return true
+    }
+    opacity_full_down(top)
+}
+
+/// Face occlusion kind along direction `d`: `0` = empty, `1` = full, `2` = partial.
+pub fn opacity_face_kind(raw: u16, d: u8) -> u8 {
+    if opacity_is_empty_shape(raw) {
+        return 0u8
+    }
+    if opacity_is_full_cube(raw) {
+        return 1u8
+    }
+    if opacity_use_shape(raw) {
+        if d == 0u8 {
+            return 1u8
+        }
+        if d == 1u8 {
+            return 0u8
+        }
+        return 2u8
+    }
+    0u8
+}
+
+/// Returns `true` if propagating from an empty-shape block into `to` along `d` is occluded by `to`'s face.
+pub fn opacity_shape_occludes_from_empty(to: u16, d: u8) -> bool {
+    if opacity_is_empty_shape(to) {
+        return false
+    }
+    if opacity_is_full_cube(to) {
+        return true
+    }
+    opacity_face_kind(to, light_dir_opposite(d)) == 1u8
+}
+
+/// Returns `true` if propagating from `from` into `to` along `d` is occluded by either face shape.
+pub fn opacity_shape_occludes(from: u16, to: u16, d: u8) -> bool {
+    if opacity_is_empty_shape(from) && opacity_is_empty_shape(to) {
+        return false
+    }
+    if opacity_is_full_cube(from) || opacity_is_full_cube(to) {
+        return true
+    }
+    let fa = opacity_face_kind(from, d)
+    let fb = opacity_face_kind(to, light_dir_opposite(d))
+    if fa == 1u8 || fb == 1u8 {
+        return true
+    }
+    if fa == 0u8 || fb == 0u8 {
+        return false
+    }
+    false
+}
+
+/// Returns `true` if optical properties differ between two distinct block states.
+pub fn opacity_has_diff_props(old_raw: u16, new_raw: u16) -> bool {
+    opacity_damp(new_raw) != opacity_damp(old_raw)
+        || opacity_emission(new_raw) != opacity_emission(old_raw)
+        || opacity_use_shape(new_raw)
+        || opacity_use_shape(old_raw)
+}
+
+/// Dense flat optical lookup table indexed directly by `state_id` for zero-alloc hot loops.
+pub struct LightOpacityTable {
+    props: Vec<u16>,
+    unknown_default: u16,
+}
+
+/// Builds a `LightOpacityTable` from a loaded `xb_data.BlockRegistry`.
+pub fn LightOpacityTable.from_registry(blocks: xb_data.BlockRegistry) -> LightOpacityTable {
+    let n = blocks.states.len()
+    let n_blocks = blocks.blocks.len()
+    let props: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n {
+        let st = blocks.states[i]
+        let bid = st.block_id.to_u64()
+        let is_snow = bid < n_blocks && blocks.blocks[bid].name == "minecraft:snow"
+        let full_cube = if is_snow {
+            let min_id = blocks.blocks[bid].min_state_id
+            let sid = i.to_u32()
+            sid >= min_id && (sid - min_id) >= 7u32
+        } else {
+            false
+        }
+        props.push(pack_opacity(
+            st.light_emission,
+            st.light_damp,
+            st.sky_down,
+            st.occludes,
+            st.is_air,
+            is_snow,
+            full_cube,
+        ))
+    }
+    LightOpacityTable {
+        props,
+        unknown_default: OPACITY_OPAQUE,
+    }
+}
+
+/// Clean fallback table when `vanilla-data/` is absent:
+/// `state_id == 0` (air) has `emit=0, damp=0, sky_down=true, occludes=false, is_air=true`;
+/// all non-zero unknown states default to `emit=0, damp=15, sky_down=false, occludes=true`.
+pub fn LightOpacityTable.default_flat() -> LightOpacityTable {
+    let props: Vec<u16> = Vec.with_capacity(1)
+    props.push(OPACITY_AIR)
+    LightOpacityTable {
+        props,
+        unknown_default: OPACITY_OPAQUE,
+    }
+}
+
+pub fn LightOpacityTable.len(tbl: LightOpacityTable) -> u64 {
+    tbl.props.len()
+}
+
+/// Sets all optical properties for `state_id`.
+/// Grows the dense table if needed, filling intermediate slots with `OPACITY_OPAQUE`.
+priv fn set_state_full(
+    mut tbl: LightOpacityTable,
+    state_id: u32,
+    emission: u8,
+    damp: u8,
+    sky_down: bool,
+    occludes: bool,
+    is_air: bool,
+    use_shape: bool,
+    full_cube: bool,
+) {
+    let idx = state_id.to_u64()
+    if idx >= tbl.props.len() {
+        let missing = (idx + 1) - tbl.props.len()
+        tbl.props.reserve(missing)
+        for _ in 0..missing {
+            tbl.props.push(tbl.unknown_default)
+        }
+    }
+    tbl.props[idx] = pack_opacity(emission, damp, sky_down, occludes, is_air, use_shape, full_cube)
+}
+
+/// Sets `emission`, `damp`, and `sky_down` for `state_id` (deriving `occludes` as `!sky_down && damp >= 15`).
+/// Grows the dense table if needed, filling intermediate slots with `OPACITY_OPAQUE`.
+pub fn LightOpacityTable.set_state_props(
+    mut tbl: LightOpacityTable,
+    state_id: u32,
+    emission: u8,
+    damp: u8,
+    sky_down: bool,
+) {
+    let occludes = !sky_down && damp >= 15u8
+    let is_air = state_id == 0u32 && emission == 0u8 && damp == 0u8 && sky_down
+    set_state_full(mut tbl, state_id, emission, damp, sky_down, occludes, is_air, false, false)
+}
+
+/// Single-lookup packed optical word for `state_id`. Zero heap allocations.
+pub fn LightOpacityTable.raw(tbl: LightOpacityTable, state_id: u32) -> u16 {
+    let idx = state_id.to_u64()
+    if idx < tbl.props.len() {
+        tbl.props[idx]
+    } else {
+        tbl.unknown_default
+    }
+}
+
+/// Packed optical word used for unloaded chunks and out-of-table states.
+pub fn LightOpacityTable.unknown_raw(tbl: LightOpacityTable) -> u16 {
+    tbl.unknown_default
+}
+
+pub fn LightOpacityTable.emission(tbl: LightOpacityTable, state_id: u32) -> u8 {
+    opacity_emission(tbl.raw(state_id))
+}
+
+pub fn LightOpacityTable.damp(tbl: LightOpacityTable, state_id: u32) -> u8 {
+    opacity_damp(tbl.raw(state_id))
+}
+
+pub fn LightOpacityTable.sky_down(tbl: LightOpacityTable, state_id: u32) -> bool {
+    opacity_sky_down(tbl.raw(state_id))
+}
+
+pub fn LightOpacityTable.occludes(tbl: LightOpacityTable, state_id: u32) -> bool {
+    opacity_occludes(tbl.raw(state_id))
+}

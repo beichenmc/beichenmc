@@ -1,0 +1,773 @@
+/// Tier-B hot-reloadable cuboid region protection plugin for XBeichen (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// Handles `/rg` and `/region` commands, wand corner selection, spatial chunk-grid
+/// lookups, priority-ordered parent inheritance with cycle detection, build/break/place/
+/// interact/pvp/invincible/fall-damage/entry/exit/greeting/farewell/command flags,
+/// teleportation, and host-persisted storage with zero idle overhead.
+namespace xb_regions
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes ABI version.
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn reply_cancel(mut ctx: xb_api.HotPluginContext, msg: str) -> i32 {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    ctx.reply_text = xb_api.own_str(msg)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn require_op(mut ctx: xb_api.HotPluginContext) -> bool {
+    if ctx.actor_op_level < 2u8 {
+        let _ = reply_cancel(mut ctx, "[Regions] Permission denied (requires op level 2+).")
+        return false
+    }
+    true
+}
+
+priv fn split_command(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("/") {
+        xb_api.own_str(trimmed[1..trimmed.len()]).trim()
+    } else {
+        xb_api.own_str(trimmed)
+    }
+    if body.is_empty() {
+        return ("", "")
+    }
+    let space_opt: Option<u64> = try {
+        .Some(body.find(" ")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    match space_opt {
+        .Some(idx) => {
+            let cmd_raw = xb_api.own_str(body[0..idx])
+            let rest_raw = xb_api.own_str(body[idx..body.len()])
+            (to_ascii_lower(cmd_raw), xb_api.own_str(rest_raw.trim()))
+        }
+        .None => (to_ascii_lower(body), ""),
+    }
+}
+
+priv fn handle_pos_cmd(mut ctx: xb_api.HotPluginContext, tokens: [str], is_pos2: bool) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    let wn = normalize_world(ctx.world_name)
+    let x = floor_to_i32(ctx.pos_x)
+    let y = floor_to_i32(ctx.pos_y)
+    let z = floor_to_i32(ctx.pos_z)
+    if tokens.len() >= 4u64 {
+        let .Some(px) = parse_i32_safe(tokens[1]) else {
+            return reply_cancel(mut ctx, "[Regions] Invalid X coordinate '${tokens[1]}'.")
+        }
+        let .Some(py) = parse_i32_safe(tokens[2]) else {
+            return reply_cancel(mut ctx, "[Regions] Invalid Y coordinate '${tokens[2]}'.")
+        }
+        let .Some(pz) = parse_i32_safe(tokens[3]) else {
+            return reply_cancel(mut ctx, "[Regions] Invalid Z coordinate '${tokens[3]}'.")
+        }
+        x = px
+        y = py
+        z = pz
+    } else if tokens.len() != 1u64 {
+        let label = if is_pos2 { "pos2" } else { "pos1" }
+        return reply_cancel(mut ctx, "[Regions] Usage: /rg $label [x y z]")
+    }
+    if is_pos2 {
+        set_pos2(mut ctx, ctx.actor_id, wn, x, y, z)
+        return reply_cancel(mut ctx, "[Regions] Position 2 set to ($x, $y, $z) in '$wn'.")
+    }
+    set_pos1(mut ctx, ctx.actor_id, wn, x, y, z)
+    reply_cancel(mut ctx, "[Regions] Position 1 set to ($x, $y, $z) in '$wn'.")
+}
+
+priv fn handle_define_cmd(mut ctx: xb_api.HotPluginContext, tokens: [str]) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    if tokens.len() < 2u64 {
+        return reply_cancel(mut ctx, "[Regions] Usage: /rg define <id>")
+    }
+    let wn = normalize_world(ctx.world_name)
+    let id_norm = normalize_region_lookup(tokens[1])
+    if id_norm == GLOBAL_REGION_ID {
+        let err = define_region(mut ctx, wn, GLOBAL_REGION_ID, true, 0, 0, 0, 0, 0, 0)
+        if !err.is_empty() {
+            return reply_cancel(mut ctx, "[Regions] $err")
+        }
+        return reply_cancel(mut ctx, "[Regions] Defined global region '__global__' in world '$wn'.")
+    }
+    let .Some(p1) = get_pos1(ctx, ctx.actor_id) else {
+        return reply_cancel(mut ctx, "[Regions] Set pos1 first with /rg pos1 or the wand.")
+    }
+    let .Some(p2) = get_pos2(ctx, ctx.actor_id) else {
+        return reply_cancel(mut ctx, "[Regions] Set pos2 first with /rg pos2 or the wand.")
+    }
+    if p1.world != wn || p2.world != wn {
+        return reply_cancel(mut ctx, "[Regions] Both selection corners must be in current world '$wn'.")
+    }
+    let err = define_region(mut ctx, wn, tokens[1], false, p1.x, p1.y, p1.z, p2.x, p2.y, p2.z)
+    if !err.is_empty() {
+        return reply_cancel(mut ctx, "[Regions] $err")
+    }
+    let rid = normalize_region_lookup(tokens[1])
+    reply_cancel(mut ctx, "[Regions] Region '$rid' defined in world '$wn'.")
+}
+
+priv fn handle_redefine_cmd(mut ctx: xb_api.HotPluginContext, tokens: [str]) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    if tokens.len() < 2u64 {
+        return reply_cancel(mut ctx, "[Regions] Usage: /rg redefine <id>")
+    }
+    let wn = normalize_world(ctx.world_name)
+    let .Some(p1) = get_pos1(ctx, ctx.actor_id) else {
+        return reply_cancel(mut ctx, "[Regions] Set pos1 first with /rg pos1 or the wand.")
+    }
+    let .Some(p2) = get_pos2(ctx, ctx.actor_id) else {
+        return reply_cancel(mut ctx, "[Regions] Set pos2 first with /rg pos2 or the wand.")
+    }
+    if p1.world != wn || p2.world != wn {
+        return reply_cancel(mut ctx, "[Regions] Both selection corners must be in current world '$wn'.")
+    }
+    let err = redefine_region(mut ctx, wn, tokens[1], p1.x, p1.y, p1.z, p2.x, p2.y, p2.z)
+    if !err.is_empty() {
+        return reply_cancel(mut ctx, "[Regions] $err")
+    }
+    let rid = normalize_region_lookup(tokens[1])
+    reply_cancel(mut ctx, "[Regions] Region '$rid' redefined in world '$wn'.")
+}
+
+priv fn handle_flag_cmd(mut ctx: xb_api.HotPluginContext, tokens: [str]) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    if tokens.len() < 3u64 {
+        return reply_cancel(mut ctx, "[Regions] Usage: /rg flag <id> <flag> [allow|deny|none|value...]")
+    }
+    let wn = normalize_world(ctx.world_name)
+    let rid = normalize_region_lookup(tokens[1])
+    if rid == GLOBAL_REGION_ID {
+        ensure_global_region(mut ctx, wn)
+    } else if !region_exists(ctx, wn, rid) {
+        return reply_cancel(mut ctx, "[Regions] Region '$rid' does not exist in world '$wn'.")
+    }
+    let fk = canonical_flag_name(tokens[2])
+    if fk.is_empty() {
+        return reply_cancel(mut ctx, "[Regions] Unknown flag '${tokens[2]}'.")
+    }
+    let kind = flag_kind(fk)
+    // Clearing when value is omitted or explicitly "none"/"clear"/"unset"/"null".
+    if tokens.len() == 3u64 || (tokens.len() == 4u64 && is_clear_keyword(tokens[3])) {
+        if kind == FLAG_KIND_LIST {
+            let empty: Vec<str> = []
+            set_flag_list(mut ctx, wn, rid, fk, empty.view_of())
+        } else {
+            set_flag_str(mut ctx, wn, rid, fk, "")
+        }
+        return reply_cancel(mut ctx, "[Regions] Cleared flag '$fk' on '$rid'.")
+    }
+    if kind == FLAG_KIND_STATE {
+        let st = parse_state_value(tokens[3])
+        if st.is_empty() {
+            return reply_cancel(mut ctx, "[Regions] Flag '$fk' expects allow, deny, or none.")
+        }
+        set_flag_str(mut ctx, wn, rid, fk, st)
+        return reply_cancel(mut ctx, "[Regions] Set flag '$fk' on '$rid' to '$st'.")
+    }
+    if kind == FLAG_KIND_STRING {
+        let msg_val = join_tokens_from(tokens, 3u64)
+        set_flag_str(mut ctx, wn, rid, fk, msg_val)
+        return reply_cancel(mut ctx, "[Regions] Set flag '$fk' on '$rid' to '$msg_val'.")
+    }
+    if kind == FLAG_KIND_LIST {
+        let joined = join_tokens_from(tokens, 3u64)
+        let items = parse_cmd_list(joined)
+        set_flag_list(mut ctx, wn, rid, fk, items.view_of())
+        let summary = join_str_vec(items.view_of(), ", ")
+        return reply_cancel(mut ctx, "[Regions] Set flag '$fk' on '$rid' to [$summary].")
+    }
+    if kind == FLAG_KIND_LOCATION {
+        let arg3 = to_ascii_lower(tokens[3])
+        if arg3 == "here" {
+            let tp = TeleportPoint {
+                world: xb_api.own_str(wn),
+                x: ctx.pos_x,
+                y: ctx.pos_y,
+                z: ctx.pos_z,
+                yaw: 0.0f32,
+                pitch: 0.0f32,
+            }
+            set_flag_str(mut ctx, wn, rid, fk, encode_teleport_point(tp))
+            return reply_cancel(mut ctx, "[Regions] Set teleport point for '$rid' to current location in '$wn'.")
+        }
+        if tokens.len() < 6u64 {
+            return reply_cancel(mut ctx, "[Regions] Usage: /rg flag <id> teleport <here|none|x y z [yaw pitch]>")
+        }
+        let .Some(tx) = parse_f64_safe(tokens[3]) else {
+            return reply_cancel(mut ctx, "[Regions] Invalid X coordinate '${tokens[3]}'.")
+        }
+        let .Some(ty) = parse_f64_safe(tokens[4]) else {
+            return reply_cancel(mut ctx, "[Regions] Invalid Y coordinate '${tokens[4]}'.")
+        }
+        let .Some(tz) = parse_f64_safe(tokens[5]) else {
+            return reply_cancel(mut ctx, "[Regions] Invalid Z coordinate '${tokens[5]}'.")
+        }
+        let tyaw: f32 = if tokens.len() >= 7u64 {
+            (parse_f64_safe(tokens[6]) ?? 0.0).to_f32()
+        } else {
+            0.0f32
+        }
+        let tpitch: f32 = if tokens.len() >= 8u64 {
+            (parse_f64_safe(tokens[7]) ?? 0.0).to_f32()
+        } else {
+            0.0f32
+        }
+        let tp = TeleportPoint {
+            world: xb_api.own_str(wn),
+            x: tx,
+            y: ty,
+            z: tz,
+            yaw: tyaw,
+            pitch: tpitch,
+        }
+        set_flag_str(mut ctx, wn, rid, fk, encode_teleport_point(tp))
+        return reply_cancel(mut ctx, "[Regions] Set teleport point for '$rid' to ($tx, $ty, $tz) in '$wn'.")
+    }
+    reply_cancel(mut ctx, "[Regions] Unsupported flag '$fk'.")
+}
+
+priv fn handle_tp_cmd(mut ctx: xb_api.HotPluginContext, tokens: [str]) -> i32 {
+    if !require_op(mut ctx) {
+        return xb_api.HOT_RET_CANCEL
+    }
+    if tokens.len() < 2u64 {
+        return reply_cancel(mut ctx, "[Regions] Usage: /rg tp <id>")
+    }
+    let wn = normalize_world(ctx.world_name)
+    let rid = normalize_region_lookup(tokens[1])
+    let .Some(meta) = get_region(ctx, wn, rid) else {
+        return reply_cancel(mut ctx, "[Regions] Region '$rid' not found in world '$wn'.")
+    }
+    let tp_raw = resolve_flag_in_chain(ctx, wn, rid, "teleport")
+    if !tp_raw.is_empty() {
+        if decode_teleport_point(tp_raw) is .Some(tp) {
+            ctx.emit_teleport_world(ctx.actor_id, tp.world, tp.x, tp.y, tp.z, tp.yaw, tp.pitch)
+            return reply_cancel(mut ctx, "[Regions] Teleported to region '$rid'.")
+        }
+    }
+    if meta.is_global {
+        return reply_cancel(mut ctx, "[Regions] Global region '__global__' has no teleport point set.")
+    }
+    let (cx, cy, cz) = meta_center(meta)
+    ctx.emit_teleport_world(ctx.actor_id, meta.world, cx, cy, cz, 0.0f32, 0.0f32)
+    reply_cancel(mut ctx, "[Regions] Teleported to center of region '$rid'.")
+}
+
+priv fn handle_info_cmd(mut ctx: xb_api.HotPluginContext, tokens: [str]) -> i32 {
+    let wn = normalize_world(ctx.world_name)
+    if tokens.len() >= 2u64 {
+        return reply_cancel(mut ctx, format_region_info(ctx, wn, tokens[1]))
+    }
+    let bx = floor_to_i32(ctx.pos_x)
+    let by = floor_to_i32(ctx.pos_y)
+    let bz = floor_to_i32(ctx.pos_z)
+    let active = regions_at(ctx, wn, bx, by, bz)
+    if active.is_empty() {
+        return reply_cancel(mut ctx, "[Regions] No region at ($bx, $by, $bz) in world '$wn'.")
+    }
+    reply_cancel(mut ctx, format_region_info(ctx, wn, active[0]))
+}
+
+priv fn handle_rg_command(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    let tokens = split_tokens(args)
+    if tokens.is_empty() {
+        return reply_cancel(
+            mut ctx,
+            "[Regions] Usage: /rg <wand|pos1|pos2|define|redefine|remove|info|list|flag|priority|setparent|addowner|removeowner|addmember|removemember|tp|reload>",
+        )
+    }
+    let sub = to_ascii_lower(tokens[0])
+
+    if sub == "wand" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        set_wand_enabled(mut ctx, ctx.actor_id, true)
+        ctx.emit_give_item(ctx.actor_id, "minecraft:leather", 1u8)
+        return reply_cancel(
+            mut ctx,
+            "[Regions] Selection wand enabled (minecraft:leather). Left-click for pos1, right-click for pos2.",
+        )
+    }
+    if sub == "pos1" {
+        return handle_pos_cmd(mut ctx, tokens.view_of(), false)
+    }
+    if sub == "pos2" {
+        return handle_pos_cmd(mut ctx, tokens.view_of(), true)
+    }
+    if sub == "define" {
+        return handle_define_cmd(mut ctx, tokens.view_of())
+    }
+    if sub == "redefine" {
+        return handle_redefine_cmd(mut ctx, tokens.view_of())
+    }
+    if sub == "remove" || sub == "delete" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        if tokens.len() < 2u64 {
+            return reply_cancel(mut ctx, "[Regions] Usage: /rg remove <id>")
+        }
+        let wn = normalize_world(ctx.world_name)
+        let err = remove_region(mut ctx, wn, tokens[1])
+        if !err.is_empty() {
+            return reply_cancel(mut ctx, "[Regions] $err")
+        }
+        let rid = normalize_region_lookup(tokens[1])
+        return reply_cancel(mut ctx, "[Regions] Removed region '$rid' from world '$wn'.")
+    }
+    if sub == "info" {
+        return handle_info_cmd(mut ctx, tokens.view_of())
+    }
+    if sub == "list" {
+        let wn = if tokens.len() >= 2u64 {
+            normalize_world(tokens[1])
+        } else {
+            normalize_world(ctx.world_name)
+        }
+        return reply_cancel(mut ctx, format_region_list(ctx, wn))
+    }
+    if sub == "flag" {
+        return handle_flag_cmd(mut ctx, tokens.view_of())
+    }
+    if sub == "priority" || sub == "setpriority" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        if tokens.len() < 3u64 {
+            return reply_cancel(mut ctx, "[Regions] Usage: /rg setpriority <id> <int>")
+        }
+        let .Some(prio) = parse_i32_safe(tokens[2]) else {
+            return reply_cancel(mut ctx, "[Regions] Invalid priority integer '${tokens[2]}'.")
+        }
+        let wn = normalize_world(ctx.world_name)
+        let err = set_region_priority(mut ctx, wn, tokens[1], prio)
+        if !err.is_empty() {
+            return reply_cancel(mut ctx, "[Regions] $err")
+        }
+        let rid = normalize_region_lookup(tokens[1])
+        return reply_cancel(mut ctx, "[Regions] Set priority of '$rid' to $prio.")
+    }
+    if sub == "setparent" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        if tokens.len() < 3u64 {
+            return reply_cancel(mut ctx, "[Regions] Usage: /rg setparent <id> <parent|none>")
+        }
+        let wn = normalize_world(ctx.world_name)
+        let err = set_region_parent(mut ctx, wn, tokens[1], tokens[2])
+        if !err.is_empty() {
+            return reply_cancel(mut ctx, "[Regions] $err")
+        }
+        let rid = normalize_region_lookup(tokens[1])
+        if is_clear_keyword(tokens[2]) {
+            return reply_cancel(mut ctx, "[Regions] Cleared parent of '$rid'.")
+        }
+        let pid = normalize_region_lookup(tokens[2])
+        return reply_cancel(mut ctx, "[Regions] Set parent of '$rid' to '$pid'.")
+    }
+    if sub == "addowner" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        if tokens.len() < 3u64 {
+            return reply_cancel(mut ctx, "[Regions] Usage: /rg addowner <id> <target>")
+        }
+        let wn = normalize_world(ctx.world_name)
+        let err = add_owner(mut ctx, wn, tokens[1], tokens[2])
+        if !err.is_empty() {
+            return reply_cancel(mut ctx, "[Regions] $err")
+        }
+        return reply_cancel(mut ctx, "[Regions] Added owner '${tokens[2]}' to '${normalize_region_lookup(tokens[1])}'.")
+    }
+    if sub == "removeowner" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        if tokens.len() < 3u64 {
+            return reply_cancel(mut ctx, "[Regions] Usage: /rg removeowner <id> <target>")
+        }
+        let wn = normalize_world(ctx.world_name)
+        let err = remove_owner(mut ctx, wn, tokens[1], tokens[2])
+        if !err.is_empty() {
+            return reply_cancel(mut ctx, "[Regions] $err")
+        }
+        return reply_cancel(mut ctx, "[Regions] Removed owner '${tokens[2]}' from '${normalize_region_lookup(tokens[1])}'.")
+    }
+    if sub == "addmember" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        if tokens.len() < 3u64 {
+            return reply_cancel(mut ctx, "[Regions] Usage: /rg addmember <id> <target>")
+        }
+        let wn = normalize_world(ctx.world_name)
+        let err = add_member(mut ctx, wn, tokens[1], tokens[2])
+        if !err.is_empty() {
+            return reply_cancel(mut ctx, "[Regions] $err")
+        }
+        return reply_cancel(mut ctx, "[Regions] Added member '${tokens[2]}' to '${normalize_region_lookup(tokens[1])}'.")
+    }
+    if sub == "removemember" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        if tokens.len() < 3u64 {
+            return reply_cancel(mut ctx, "[Regions] Usage: /rg removemember <id> <target>")
+        }
+        let wn = normalize_world(ctx.world_name)
+        let err = remove_member(mut ctx, wn, tokens[1], tokens[2])
+        if !err.is_empty() {
+            return reply_cancel(mut ctx, "[Regions] $err")
+        }
+        return reply_cancel(mut ctx, "[Regions] Removed member '${tokens[2]}' from '${normalize_region_lookup(tokens[1])}'.")
+    }
+    if sub == "tp" || sub == "teleport" {
+        return handle_tp_cmd(mut ctx, tokens.view_of())
+    }
+    if sub == "reload" {
+        if !require_op(mut ctx) {
+            return xb_api.HOT_RET_CANCEL
+        }
+        let reloads = reload_count_val(ctx) + 1i64
+        ctx.counters.insert(xb_api.own_str(KEY_RELOADS), reloads)
+        let restored = reload_from_persisted(mut ctx)
+        return reply_cancel(
+            mut ctx,
+            "[Regions] Reloaded $restored region(s) (${indexed_chunk_count(ctx)} chunk buckets, reloads=$reloads).",
+        )
+    }
+    reply_cancel(mut ctx, "[Regions] Unknown subcommand '$sub'. Run /rg for usage.")
+}
+
+priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let (cmd, args) = split_command(ctx.text_arg)
+    if cmd.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if cmd == "rg" || cmd == "region" {
+        return handle_rg_command(mut ctx, args)
+    }
+    // Fast path when no region configures command flags or actor is op >= 2.
+    if cmd_flag_count(ctx) == 0i64 || ctx.actor_op_level >= 2u8 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let wn = normalize_world(ctx.world_name)
+    let bx = floor_to_i32(ctx.pos_x)
+    let by = floor_to_i32(ctx.pos_y)
+    let bz = floor_to_i32(ctx.pos_z)
+    let (allowed, reason) = query_command_allowed(ctx, wn, bx, by, bz, cmd, ctx.actor_op_level)
+    if !allowed {
+        ctx.cancel_event = true
+        ctx.cancel_reason = xb_api.own_str(reason)
+        let msg = "[Regions] Command '/$cmd' is not allowed in this region."
+        ctx.reply_text = xb_api.own_str(msg)
+        ctx.emit_message(ctx.actor_id, msg)
+        return xb_api.HOT_RET_CANCEL
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn handle_block_event(
+    mut ctx: xb_api.HotPluginContext,
+    primary_flag: str,
+    secondary_flag: str,
+    label: str,
+) -> i32 {
+    if !ctx.lists.contains(KEY_WORLDS) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let (allowed, reason) = query_action_allowed(
+        ctx,
+        ctx.world_name,
+        ctx.block_x,
+        ctx.block_y,
+        ctx.block_z,
+        primary_flag,
+        secondary_flag,
+        ctx.actor_name,
+        ctx.actor_uuid,
+        ctx.actor_op_level,
+    )
+    if !allowed {
+        ctx.cancel_event = true
+        ctx.cancel_reason = xb_api.own_str(reason)
+        ctx.emit_message(ctx.actor_id, "[Regions] You cannot $label here.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn handle_interact(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if is_wand_enabled(ctx, ctx.actor_id) {
+        let wn = normalize_world(ctx.world_name)
+        let ch_low = to_ascii_lower(ctx.channel.trim())
+        let is_second = if ch_low.starts_with("right") {
+            true
+        } else if ch_low.starts_with("left") {
+            false
+        } else {
+            ctx.click_button == 1 || ctx.int_arg == 1i64
+        }
+        ctx.cancel_event = true
+        ctx.cancel_reason = xb_api.own_str("wand_select")
+        if is_second {
+            set_pos2(mut ctx, ctx.actor_id, wn, ctx.block_x, ctx.block_y, ctx.block_z)
+            let msg = "[Regions] Position 2 set to (${ctx.block_x}, ${ctx.block_y}, ${ctx.block_z}) in '$wn'."
+            ctx.reply_text = xb_api.own_str(msg)
+            ctx.emit_message(ctx.actor_id, msg)
+            return xb_api.HOT_RET_CANCEL
+        }
+        set_pos1(mut ctx, ctx.actor_id, wn, ctx.block_x, ctx.block_y, ctx.block_z)
+        let msg = "[Regions] Position 1 set to (${ctx.block_x}, ${ctx.block_y}, ${ctx.block_z}) in '$wn'."
+        ctx.reply_text = xb_api.own_str(msg)
+        ctx.emit_message(ctx.actor_id, msg)
+        return xb_api.HOT_RET_CANCEL
+    }
+    if !ctx.lists.contains(KEY_WORLDS) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if is_container_block(ctx.text_arg) {
+        return handle_block_event(mut ctx, "chest-access", "interact", "open containers")
+    }
+    handle_block_event(mut ctx, "interact", "use", "interact")
+}
+
+priv fn handle_damage(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if !ctx.lists.contains(KEY_WORLDS) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let wn = normalize_world(ctx.world_name)
+    let bx = floor_to_i32(ctx.pos_x)
+    let by = floor_to_i32(ctx.pos_y)
+    let bz = floor_to_i32(ctx.pos_z)
+    if query_state_flag(ctx, wn, bx, by, bz, "invincible") == "allow" {
+        ctx.cancel_event = true
+        ctx.cancel_reason = xb_api.own_str("region_invincible")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let cause_low = to_ascii_lower(ctx.text_arg.trim())
+    if cause_low == "fall" && query_state_flag(ctx, wn, bx, by, bz, "fall-damage") == "deny" {
+        ctx.cancel_event = true
+        ctx.cancel_reason = xb_api.own_str("region_fall_damage_denied")
+        return xb_api.HOT_RET_CANCEL
+    }
+    let is_pvp = ctx.target_id != 0u64
+        || !ctx.target_name.is_empty()
+        || cause_low == "pvp"
+        || cause_low == "player"
+    if is_pvp && query_state_flag(ctx, wn, bx, by, bz, "pvp") == "deny" {
+        ctx.cancel_event = true
+        ctx.cancel_reason = xb_api.own_str("region_pvp_denied")
+        ctx.emit_message(ctx.actor_id, "[Regions] PvP is disabled in this region.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+priv fn same_id_list(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn handle_move(mut ctx: xb_api.HotPluginContext) -> i32 {
+    // Zero-alloc fast path when no region configures entry/exit/greeting/farewell.
+    if move_flag_count(ctx) == 0i64 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let wn = normalize_world(ctx.world_name)
+    let bx = floor_to_i32(ctx.pos_x)
+    let by = floor_to_i32(ctx.pos_y)
+    let bz = floor_to_i32(ctx.pos_z)
+    let cur_encoded = encode_block_pos(wn, bx, by, bz)
+    let last_key = key_last_pos(ctx.actor_id)
+    let last_raw = ctx.kv.lookup(last_key) ?? ""
+    if last_raw == cur_encoded {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let from_ids: Vec<str> = []
+    if !last_raw.is_empty() {
+        if decode_block_pos(last_raw) is .Some(prev) {
+            if prev.world == wn {
+                from_ids = regions_at(ctx, wn, prev.x, prev.y, prev.z)
+            }
+        }
+    }
+    let to_ids = regions_at(ctx, wn, bx, by, bz)
+    if same_id_list(from_ids.view_of(), to_ids.view_of()) {
+        ctx.kv.insert(xb_api.own_str(last_key), xb_api.own_str(cur_encoded))
+        return xb_api.HOT_RET_ALLOW
+    }
+    // Check exit=deny on regions being left (ops and owners/members bypass).
+    if ctx.actor_op_level < 2u8 {
+        for i in 0u64..from_ids.len() {
+            let rid = from_ids[i]
+            if !to_ids.contains(rid) {
+                if resolve_flag_in_chain(ctx, wn, rid, "exit") == "deny"
+                    && !is_member_in_chain(ctx, wn, rid, ctx.actor_name, ctx.actor_uuid) {
+                    let custom = resolve_flag_in_chain(ctx, wn, rid, "entry-deny-message")
+                    let msg = if !custom.is_empty() {
+                        custom
+                    } else {
+                        "[Regions] You cannot leave region '$rid'."
+                    }
+                    ctx.cancel_event = true
+                    ctx.cancel_reason = xb_api.own_str("region_exit_denied")
+                    ctx.emit_message(ctx.actor_id, msg)
+                    return xb_api.HOT_RET_CANCEL
+                }
+            }
+        }
+        // Check entry=deny on regions being entered (ops and owners/members bypass).
+        for i in 0u64..to_ids.len() {
+            let rid = to_ids[i]
+            if !from_ids.contains(rid) {
+                if resolve_flag_in_chain(ctx, wn, rid, "entry") == "deny"
+                    && !is_member_in_chain(ctx, wn, rid, ctx.actor_name, ctx.actor_uuid) {
+                    let custom = resolve_flag_in_chain(ctx, wn, rid, "entry-deny-message")
+                    let msg = if !custom.is_empty() {
+                        custom
+                    } else {
+                        "[Regions] You cannot enter region '$rid'."
+                    }
+                    ctx.cancel_event = true
+                    ctx.cancel_reason = xb_api.own_str("region_entry_denied")
+                    ctx.emit_message(ctx.actor_id, msg)
+                    return xb_api.HOT_RET_CANCEL
+                }
+            }
+        }
+    }
+    ctx.kv.insert(xb_api.own_str(last_key), xb_api.own_str(cur_encoded))
+    for i in 0u64..from_ids.len() {
+        let rid = from_ids[i]
+        if !to_ids.contains(rid) {
+            let fw = resolve_flag_in_chain(ctx, wn, rid, "farewell")
+            if !fw.is_empty() {
+                ctx.emit_message(ctx.actor_id, fw)
+            }
+        }
+    }
+    for i in 0u64..to_ids.len() {
+        let rid = to_ids[i]
+        if !from_ids.contains(rid) {
+            let gr = resolve_flag_in_chain(ctx, wn, rid, "greeting")
+            if !gr.is_empty() {
+                ctx.emit_message(ctx.actor_id, gr)
+            }
+        }
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+/// Pure, deterministic event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1u64
+
+    if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        if ctx.persisted_data.contains(PERSIST_WORLDS) {
+            let _ = reload_from_persisted(mut ctx)
+        } else {
+            if !ctx.counters.contains(KEY_TOTAL_REGIONS) {
+                ctx.counters.insert(xb_api.own_str(KEY_TOTAL_REGIONS), 0i64)
+            }
+            if !ctx.counters.contains(KEY_MOVE_FLAG_COUNT) {
+                ctx.counters.insert(xb_api.own_str(KEY_MOVE_FLAG_COUNT), 0i64)
+            }
+            if !ctx.counters.contains(KEY_CMD_FLAG_COUNT) {
+                ctx.counters.insert(xb_api.own_str(KEY_CMD_FLAG_COUNT), 0i64)
+            }
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        if !ctx.lists.contains(KEY_WORLDS) && ctx.persisted_data.contains(PERSIST_WORLDS) {
+            let _ = reload_from_persisted(mut ctx)
+        }
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        let _ = ctx.kv.remove(key_last_pos(ctx.actor_id))
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_BLOCK_BREAK {
+        return handle_block_event(mut ctx, "block-break", "", "break blocks")
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_BLOCK_PLACE {
+        return handle_block_event(mut ctx, "block-place", "", "place blocks")
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_INTERACT {
+        return handle_interact(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE {
+        return handle_damage(mut ctx)
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_MOVE {
+        return handle_move(mut ctx)
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

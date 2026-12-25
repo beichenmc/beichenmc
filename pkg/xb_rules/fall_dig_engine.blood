@@ -1,0 +1,589 @@
+/// Pure vanilla 26.4.1 fall damage and block digging speed/drop engines.
+/// Zero host capabilities (`caps: []`).
+namespace xb_rules
+
+// Fall probe
+// ---------------------------------------------------------------------------
+
+priv fn owr_fall_block_state(case: std.json.Cursor, reg: xb_data.BlockRegistry) -> Result<u32, str> {
+    let .Some(name) = owr_opt_str(case, "block") else { return .Err("no block") }
+    let .Some(bid) = reg.block_id_by_name(name) else { return .Err("block $name") }
+    let .Some(b) = reg.blocks.get_view(bid.to_u64()) else { return .Err("block $name") }
+    let props: Map<str, str> = Map.new()
+    if owr_field(case, "props") is .Some(pc) {
+        let cur = pc
+        loop {
+            let f_opt = owr_next_field(mut cur)
+            let .Some(f) = f_opt else { break }
+            let k = owr_key(f)?
+            let .Some(v) = owr_str(f.value) else { return .Err("prop $k is not a string") }
+            let found_key = for i in 0..b.property_keys.len() {
+                if b.property_keys[i] == k {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found_key {
+                return .Err("prop $k=$v on $name")
+            }
+            let found_val = for i in 0..b.property_keys.len() {
+                if b.property_keys[i] == k {
+                    let vals = b.property_values[i]
+                    break (for j in 0..vals.len() {
+                        if vals[j] == v {
+                            break true
+                        }
+                    } else {
+                        false
+                    })
+                }
+            } else {
+                false
+            }
+            if !found_val {
+                return .Err("prop $k=$v on $name")
+            }
+            props.insert(k, v)
+        }
+    }
+    let .Some(sid) = reg.state_from_name_and_props(name, props) else {
+        return .Err("block $name")
+    }
+    .Ok(sid)
+}
+
+priv fn owr_fall_modifier(block_name: str, sid: u32, reg: xb_data.BlockRegistry) -> f32 {
+    if block_name == "minecraft:hay_block" || block_name == "minecraft:honey_block" {
+        0.2f32
+    } else if block_name == "minecraft:slime_block" {
+        0.0f32
+    } else if block_name == "minecraft:powder_snow" {
+        0.0f32
+    } else if block_name == "minecraft:pointed_dripstone" && owr_is_stalagmite_tip(reg, sid) {
+        2.0f32
+    } else {
+        1.0f32
+    }
+}
+
+priv fn owr_is_stalagmite_tip(reg: xb_data.BlockRegistry, sid: u32) -> bool {
+    let v = match owr_state_prop(reg, sid, "vertical_direction") { .Some(s) => s, .None => "" }
+    let t = match owr_state_prop(reg, sid, "thickness") { .Some(s) => s, .None => "" }
+    v == "up" && t == "tip"
+}
+
+priv fn owr_colored_bed(name: str) -> bool {
+    if !name.starts_with("minecraft:") || !name.ends_with("_bed") {
+        return false
+    }
+    let color = name[10..(name.len() - 4u64)]
+    color == "white" || color == "orange" || color == "magenta" || color == "light_blue"
+        || color == "yellow" || color == "lime" || color == "pink" || color == "gray"
+        || color == "light_gray" || color == "cyan" || color == "purple" || color == "blue"
+        || color == "brown" || color == "green" || color == "red" || color == "black"
+}
+
+priv fn owr_calc_fall_damage(fall_distance: f64, damage_modifier: f32, safe_fall_distance: f64, fall_damage_multiplier: f64) -> i32 {
+    let base = fall_distance + 1.0e-6 - safe_fall_distance
+    std.f64.floor(base * damage_modifier.to_f64() * fall_damage_multiplier).to_i32()
+}
+
+priv fn owr_sound_text(sound: str) -> str {
+    if sound == "big" || sound == "small" {
+        sound.clone()
+    } else {
+        "other:$sound"
+    }
+}
+
+priv fn owr_strip_mc(source: str) -> str {
+    if source.starts_with("minecraft:") {
+        source[10..source.len()].clone()
+    } else {
+        source.clone()
+    }
+}
+
+priv fn owr_append_cause(mut out: std.bytes.Bytes, distance: f64, modifier: f32, source: str) {
+    out.push_str("cause d=${owr_hex64(distance)} m=${owr_hex32(modifier)} src=${owr_strip_mc(source)}")
+}
+
+priv fn owr_append_sound(mut out: std.bytes.Bytes, sound: str) {
+    out.push_str("sound ${owr_sound_text(sound)}")
+}
+
+/// Appends the described landing events (space separated, `none` when empty) to `out`.
+priv fn owr_describe_landing(mut out: std.bytes.Bytes, reg: xb_data.BlockRegistry, sid: u32, distance: f64, sneak: bool) {
+    let name = owr_state_name(reg, sid)
+    let count = 0u64
+    let hurt = false
+    if name == "minecraft:powder_snow" {
+        if distance >= 4.0 {
+            if count > 0u64 { out.push_str(" | ") }
+            if distance < 7.0 { owr_append_sound(mut out, "small") } else { owr_append_sound(mut out, "big") }
+            count += 1u64
+        }
+    } else if name == "minecraft:slime_block" {
+        if !sneak {
+            owr_append_cause(mut out, distance, 0.0f32, "minecraft:fall")
+            count += 1u64
+        }
+    } else if name == "minecraft:hay_block" {
+        owr_append_cause(mut out, distance, 0.2f32, "minecraft:fall")
+        count += 1u64
+    } else if name == "minecraft:honey_block" {
+        owr_append_sound(mut out, "minecraft:block.honey_block.slide")
+        count += 1u64
+        if count > 0u64 { out.push_str(" | ") }
+        hurt = owr_calc_fall_damage(distance, 0.2f32, 3.0, 1.0) > 0
+        owr_append_cause(mut out, distance, 0.2f32, "minecraft:fall")
+        count += 1u64
+        if hurt {
+            out.push_str(" | ")
+            owr_append_sound(mut out, "minecraft:block.honey_block.fall")
+            count += 1u64
+        }
+    } else if name == "minecraft:pointed_dripstone" && owr_is_stalagmite_tip(reg, sid) {
+        owr_append_cause(mut out, distance + 2.5, 2.0f32, "minecraft:stalagmite")
+        count += 1u64
+    } else {
+        let reduction = if owr_colored_bed(name) || name == "minecraft:shelf_mushroom" { 0.5f32 } else { 0.0f32 }
+        let factor = (1.0f32 - reduction).to_f64()
+        owr_append_cause(mut out, distance * factor, 1.0f32, "minecraft:fall")
+        count += 1u64
+    }
+    if count == 0u64 {
+        out.push_str("none")
+    }
+}
+
+priv fn owr_fall_vec3(case: std.json.Cursor, key: str) -> Result<(f64, f64, f64), str> {
+    let .Some(arr) = owr_field(case, key) else { return .Err("no vector $key") }
+    let .Some(c0) = owr_idx(arr, 0u64) else { return .Err("bad vector $key") }
+    let .Some(c1) = owr_idx(arr, 1u64) else { return .Err("bad vector $key") }
+    let .Some(c2) = owr_idx(arr, 2u64) else { return .Err("bad vector $key") }
+    let .Some(x) = owr_f64(c0) else { return .Err("bad vector $key") }
+    let .Some(y) = owr_f64(c1) else { return .Err("bad vector $key") }
+    let .Some(z) = owr_f64(c2) else { return .Err("bad vector $key") }
+    .Ok((x, y, z))
+}
+
+priv fn owr_f64_of(case: std.json.Cursor, key: str) -> Result<f64, str> {
+    match owr_opt_f64(case, key) {
+        .Some(v) => .Ok(v),
+        .None => .Err("no number $key"),
+    }
+}
+
+priv fn owr_fall_hurt_damage(case: std.json.Cursor, dmg: i32) -> f32 {
+    let damage = dmg.to_f32()
+    // Fall damage is in #minecraft:bypasses_armor: no armor step.
+    // Resistance
+    if owr_opt_i64(case, "resistance") is .Some(rv) {
+        let amp = rv.to_i32()
+        let absorb = 25 - (amp + 1) * 5
+        let v = damage * absorb.to_f32()
+        damage = v / 25.0f32
+        if damage < 0.0f32 {
+            damage = 0.0f32
+        }
+    }
+    if damage <= 0.0f32 {
+        return 0.0f32
+    }
+    // Protection EPF: feet, legs, chest, head; feather_falling 3*L, protection L
+    let ep = 0.0f32
+    if owr_field(case, "slots") is .Some(slots) {
+        let slot_names: Vec<str> = ["feet", "legs", "chest", "head"]
+        for si in 0..4u64 {
+            if owr_field(slots, slot_names[si]) is .Some(sc) {
+                let cur = sc
+                loop {
+                    let f_opt = owr_next_field(mut cur)
+                    let .Some(f) = f_opt else { break }
+                    let lvl = match owr_i64(f.value) { .Some(v) => v.to_i32(), .None => 0 }
+                    if f.key_eq("minecraft:feather_falling") {
+                        ep += (lvl * 3).to_f32()
+                    } else if f.key_eq("minecraft:protection") {
+                        ep += lvl.to_f32()
+                    }
+                }
+            }
+        }
+    }
+    if ep > 0.0f32 {
+        let ra = if ep < 0.0f32 { 0.0f32 } else if ep > 20.0f32 { 20.0f32 } else { ep }
+        damage = damage * (1.0f32 - ra / 25.0f32)
+    }
+    damage
+}
+
+priv fn owr_fall_case(case: std.json.Cursor, reg: xb_data.BlockRegistry) -> Result<str, str> {
+    let .Some(op) = owr_opt_str(case, "op") else { return .Err("no op") }
+    if op == "hurt" {
+        let fall = owr_f64_of(case, "fall")?
+        let modifier = owr_f64_of(case, "modifier")?.to_f32()
+        let safe = owr_f64_of(case, "safe_fall_distance")?
+        let mult = owr_f64_of(case, "fall_damage_multiplier")?
+        let dmg = owr_calc_fall_damage(fall, modifier, safe, mult)
+        let sound = if dmg > 4 { "big" } else if dmg > 0 { "small" } else { "none" }
+        let hurt = if dmg > 0 { owr_hex32(owr_fall_hurt_damage(case, dmg)) } else { "none" }
+        .Ok("value dmg=$dmg sound=$sound hurt=$hurt")
+    } else if op == "landing" {
+        let sid = owr_fall_block_state(case, reg)?
+        let fall = owr_f64_of(case, "fall")?
+        let sneak = match owr_opt_bool(case, "sneak") { .Some(v) => v, .None => false }
+        let buf = std.bytes.Bytes.with_capacity(96u64)
+        buf.push_str("value ")
+        owr_describe_landing(mut buf, reg, sid, fall, sneak)
+        .Ok(buf.to_str() ?? "")
+    } else if op == "check" {
+        let sid = owr_fall_block_state(case, reg)?
+        let fall = owr_f64_of(case, "fall")?
+        let ya = owr_f64_of(case, "ya")?
+        let in_water = match owr_opt_bool(case, "in_water") { .Some(v) => v, .None => false }
+        let on_ground = match owr_opt_bool(case, "on_ground") { .Some(v) => v, .None => false }
+        let sneak = match owr_opt_bool(case, "sneak") { .Some(v) => v, .None => false }
+        let accumulated = if in_water { 0.0 } else if ya < 0.0 { fall - ya } else { fall }
+        let after = if on_ground { 0.0 } else { accumulated }
+        let buf = std.bytes.Bytes.with_capacity(128u64)
+        buf.push_str("value fall=${owr_hex64(after)} events=")
+        if on_ground && accumulated > 0.0 {
+            owr_describe_landing(mut buf, reg, sid, accumulated, sneak)
+        } else {
+            buf.push_str("none")
+        }
+        .Ok(buf.to_str() ?? "")
+    } else if op == "restitute" {
+        let sid = owr_fall_block_state(case, reg)?
+        let (cx, cy, cz) = owr_fall_vec3(case, "current")?
+        let (mx, my, mz) = owr_fall_vec3(case, "movement")?
+        let x_coll = match owr_opt_bool(case, "x") { .Some(v) => v, .None => false }
+        let z_coll = match owr_opt_bool(case, "z") { .Some(v) => v, .None => false }
+        let vertical = match owr_opt_bool(case, "vertical") { .Some(v) => v, .None => false }
+        let below = match owr_opt_bool(case, "below") { .Some(v) => v, .None => false }
+        let gravity_in = owr_f64_of(case, "gravity")?
+        let slow_falling = match owr_opt_bool(case, "slow_falling") { .Some(v) => v, .None => false }
+        let sneak = match owr_opt_bool(case, "sneak") { .Some(v) => v, .None => false }
+        let bounciness = owr_f64_of(case, "bounciness")?
+        let gravity = if cy <= 0.0 && slow_falling {
+            if gravity_in < 0.01 { gravity_in } else { 0.01 }
+        } else {
+            gravity_in
+        }
+        let air_drag = (1.0f32 - (1.0f32 - 0.98f32) * 1.0f32).to_f64()
+        let block_rest = owr_bounce_restitution(reg, sid)
+        let suppresses = owr_state_name(reg, sid) == "minecraft:honey_block"
+        let restitution = if sneak { 0.0 } else { bounciness }
+        let ax = cx
+        let ay = cy
+        let az = cz
+        if x_coll {
+            ax = -cx * restitution
+        }
+        if z_coll {
+            az = -cz * restitution
+        }
+        if vertical {
+            if below {
+                if !(-cy <= gravity) && !sneak && !suppresses {
+                    let bb = block_rest.to_f64()
+                    if bb > restitution {
+                        restitution = bb
+                    }
+                } else {
+                    restitution = 0.0
+                }
+            }
+            let grav_comp = 0.0
+            let eff_drag = 1.0
+            if restitution > 0.0 {
+                let portion = my / cy
+                grav_comp = portion * gravity
+                eff_drag = 1.0 + portion * (air_drag - 1.0)
+            }
+            ay = (grav_comp - cy) * eff_drag * restitution
+        }
+        .Ok("value x=${owr_hex64(ax)} y=${owr_hex64(ay)} z=${owr_hex64(az)}")
+    } else if op == "bounciness" {
+        let sid = owr_fall_block_state(case, reg)?
+        let living = match owr_opt_bool(case, "living") { .Some(v) => v, .None => true }
+        let b = owr_bounce_restitution(reg, sid)
+        if !living {
+            b = b * 0.8f32
+        }
+        .Ok("value ${owr_hex64(b.to_f64())}")
+    } else {
+        .Err("unsupported op $op")
+    }
+}
+
+pub fn owr_run_fall_jsonl(cases_text: str, reg: xb_data.BlockRegistry) -> str {
+    let out = std.bytes.Bytes.with_capacity(cases_text.len() + 128u64)
+    let lines = cases_text.lines()
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.trim().is_empty() {
+            continue
+        }
+        out.push_str("case $li\n")
+        let line_bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(line_bytes.view_of())
+        if !owr_json_ok(c) {
+            out.push_str("error json ${owr_json_error(c)}\n")
+            continue
+        }
+        match owr_fall_case(c, reg) {
+            .Ok(v) => {
+                out.push_str(v)
+                out.push_byte(10u8)
+            },
+            .Err(e) => {
+                out.push_str("error $e\n")
+            },
+        }
+    }
+    out.to_str() ?? ""
+}
+
+// Dig probe
+// ---------------------------------------------------------------------------
+
+priv fn owr_tag_has(tags: xb_data.TagRegistry, tag: str, block_id: u32) -> bool {
+    tags.tag_contains("minecraft:block", tag, block_id)
+}
+
+priv fn owr_requires_tool_fallback(name: str) -> bool {
+    name == "minecraft:stone" || name == "minecraft:cobblestone" || name == "minecraft:deepslate"
+        || name == "minecraft:obsidian" || name == "minecraft:crying_obsidian"
+        || name == "minecraft:snow_block" || name == "minecraft:cobweb"
+        || name == "minecraft:sandstone" || name == "minecraft:end_stone" || name == "minecraft:netherrack"
+        || name == "minecraft:coal_ore" || name == "minecraft:iron_ore" || name == "minecraft:diamond_ore"
+        || name == "minecraft:ancient_debris" || name == "minecraft:gold_block" || name == "minecraft:iron_block"
+        || name == "minecraft:netherite_block" || name == "minecraft:copper_block"
+}
+
+pub fn owr_parse_requires_tool_text(text: str) -> Map<str, bool> {
+    let m: Map<str, bool> = Map.new()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let n = lines[i].trim()
+        if n.len() > 0u64 {
+            m.insert(n.clone(), true)
+        }
+    }
+    m
+}
+
+priv fn owr_tool_tier(tool: str) -> str {
+    if tool == "minecraft:wooden_pickaxe" || tool == "minecraft:wooden_sword" {
+        "wooden"
+    } else if tool == "minecraft:stone_pickaxe" {
+        "stone"
+    } else if tool == "minecraft:iron_pickaxe" || tool == "minecraft:iron_shovel" || tool == "minecraft:iron_hoe" {
+        "iron"
+    } else if tool == "minecraft:diamond_pickaxe" || tool == "minecraft:diamond_axe" || tool == "minecraft:diamond_sword" {
+        "diamond"
+    } else if tool == "minecraft:netherite_pickaxe" {
+        "netherite"
+    } else if tool == "minecraft:golden_pickaxe" {
+        "gold"
+    } else {
+        ""
+    }
+}
+
+priv fn owr_tier_speed(tier: str) -> f32 {
+    if tier == "wooden" || tier == "wooden" { 2.0f32 }
+    else if tier == "stone" { 4.0f32 }
+    else if tier == "iron" { 6.0f32 }
+    else if tier == "diamond" { 8.0f32 }
+    else if tier == "netherite" { 9.0f32 }
+    else if tier == "gold" { 12.0f32 }
+    else { 1.0f32 }
+}
+
+priv fn owr_tool_mineable_tag(tool: str) -> str {
+    if tool == "minecraft:wooden_pickaxe" || tool == "minecraft:stone_pickaxe" || tool == "minecraft:iron_pickaxe"
+        || tool == "minecraft:diamond_pickaxe" || tool == "minecraft:netherite_pickaxe" || tool == "minecraft:golden_pickaxe" {
+        "minecraft:mineable/pickaxe"
+    } else if tool == "minecraft:iron_shovel" {
+        "minecraft:mineable/shovel"
+    } else if tool == "minecraft:diamond_axe" {
+        "minecraft:mineable/axe"
+    } else if tool == "minecraft:iron_hoe" {
+        "minecraft:mineable/hoe"
+    } else {
+        ""
+    }
+}
+
+priv fn owr_tool_mining_speed(tool_opt: Option<str>, tags: xb_data.TagRegistry, block_id: u32, block_name: str) -> f32 {
+    let tool = match tool_opt { .Some(t) => t, .None => "" }
+    if tool == "minecraft:wooden_sword" || tool == "minecraft:iron_sword" || tool == "minecraft:diamond_sword" {
+        if block_name == "minecraft:cobweb" {
+            return 15.0f32
+        }
+        if owr_tag_has(tags, "minecraft:sword_instantly_mines", block_id) {
+            return 3.4028235e38f32
+        }
+        if owr_tag_has(tags, "minecraft:sword_efficient", block_id) {
+            return 1.5f32
+        }
+        return 1.0f32
+    }
+    if tool == "minecraft:shears" {
+        if block_name == "minecraft:cobweb" {
+            return 15.0f32
+        }
+        if owr_tag_has(tags, "minecraft:shears_extreme_breaking_speed", block_id) {
+            return 15.0f32
+        }
+        if owr_tag_has(tags, "minecraft:shears_major_breaking_speed", block_id) {
+            return 5.0f32
+        }
+        if owr_tag_has(tags, "minecraft:shears_minor_breaking_speed", block_id) {
+            return 2.0f32
+        }
+        return 1.0f32
+    }
+    let tag = owr_tool_mineable_tag(tool)
+    if tag.len() > 0u64 && owr_tag_has(tags, tag, block_id) {
+        let tier = ""
+        if tool == "minecraft:wooden_pickaxe" { tier = "wooden" }
+        else if tool == "minecraft:stone_pickaxe" { tier = "stone" }
+        else if tool == "minecraft:iron_pickaxe" || tool == "minecraft:iron_shovel" || tool == "minecraft:iron_hoe" { tier = "iron" }
+        else if tool == "minecraft:diamond_pickaxe" || tool == "minecraft:diamond_axe" { tier = "diamond" }
+        else if tool == "minecraft:netherite_pickaxe" { tier = "netherite" }
+        else if tool == "minecraft:golden_pickaxe" { tier = "gold" }
+        return owr_tier_speed(tier)
+    }
+    1.0f32
+}
+
+priv fn owr_is_correct_tool(tool_opt: Option<str>, tags: xb_data.TagRegistry, block_id: u32, block_name: str) -> bool {
+    let tool = match tool_opt { .Some(t) => t, .None => "" }
+    if tool == "minecraft:wooden_sword" || tool == "minecraft:iron_sword" || tool == "minecraft:diamond_sword" {
+        return block_name == "minecraft:cobweb"
+    }
+    if tool == "minecraft:shears" {
+        return block_name == "minecraft:cobweb"
+    }
+    let tag = owr_tool_mineable_tag(tool)
+    if tag.len() == 0u64 {
+        return false
+    }
+    let tier = ""
+    if tool == "minecraft:wooden_pickaxe" { tier = "wooden" }
+    else if tool == "minecraft:stone_pickaxe" { tier = "stone" }
+    else if tool == "minecraft:iron_pickaxe" || tool == "minecraft:iron_shovel" || tool == "minecraft:iron_hoe" { tier = "iron" }
+    else if tool == "minecraft:diamond_pickaxe" || tool == "minecraft:diamond_axe" { tier = "diamond" }
+    else if tool == "minecraft:netherite_pickaxe" { tier = "netherite" }
+    else if tool == "minecraft:golden_pickaxe" { tier = "gold" }
+    if tier.len() == 0u64 {
+        return false
+    }
+    let bad_tag = "minecraft:incorrect_for_${tier}_tool"
+    if owr_tag_has(tags, bad_tag, block_id) {
+        return false
+    }
+    owr_tag_has(tags, tag, block_id)
+}
+
+priv fn owr_dig_case(case: std.json.Cursor, reg: xb_data.BlockRegistry, tags: xb_data.TagRegistry, req: Map<str, bool>) -> Result<str, str> {
+    let .Some(block_name) = owr_opt_str(case, "block") else { return .Err("no block") }
+    let .Some(sid) = reg.default_state_id(block_name) else { return .Err("block $block_name") }
+    let hardness = owr_destroy_speed(reg, sid)
+    let .Some(st) = reg.state_by_id(sid) else { return .Err("block $block_name") }
+    let block_id = st.block_id
+    let tool_opt = owr_opt_str(case, "tool")
+    let has_tool = match tool_opt { .Some(_) => true, .None => false }
+    let eff = 0.0f64
+    if has_tool && owr_field(case, "enchants") is .Some(ec) {
+        let cur = ec
+        loop {
+            let f_opt = owr_next_field(mut cur)
+            let .Some(f) = f_opt else { break }
+            let k = owr_key(f)?
+            if k == "minecraft:efficiency" {
+                let lvl = match owr_i64(f.value) { .Some(v) => v.to_i32(), .None => 0 }
+                // levels_squared with added 1.0: level^2 + 1 (f32, then f64 attribute).
+                eff += ((lvl * lvl).to_f32() + 1.0f32).to_f64()
+            }
+        }
+    }
+    let aqua = match owr_opt_bool(case, "aqua") { .Some(v) => v, .None => false }
+    let sub = 0.2f64
+    if aqua {
+        sub = 0.2 * (1.0 + 4.0)
+    }
+    let bbs = 1.0f64
+    let haste = owr_opt_i64(case, "haste")
+    let conduit = owr_opt_i64(case, "conduit")
+    let fatigue = owr_opt_i64(case, "fatigue")
+    let water = match owr_opt_bool(case, "water") { .Some(v) => v, .None => false }
+    let ground = match owr_opt_bool(case, "ground") { .Some(v) => v, .None => true }
+    let req_tool = match req.lookup(block_name) { .Some(_) => true, .None => owr_requires_tool_fallback(block_name) }
+    let correct = !req_tool || owr_is_correct_tool(tool_opt, tags, block_id, block_name)
+    let speed = owr_tool_mining_speed(tool_opt, tags, block_id, block_name)
+    if speed > 1.0f32 {
+        speed += eff.to_f32()
+    }
+    if haste.is_some() || conduit.is_some() {
+        let h = match haste { .Some(v) => v.to_i32(), .None => 0 }
+        let c = match conduit { .Some(v) => v.to_i32(), .None => 0 }
+        let amp = if h > c { h } else { c }
+        speed *= 1.0f32 + (amp + 1).to_f32() * 0.2f32
+    }
+    if fatigue is .Some(fv) {
+        let amp = fv.to_i32()
+        speed *= std.f64.pow(0.3f64, (amp + 1).to_f64()).to_f32()
+    }
+    speed *= bbs.to_f32()
+    if water {
+        speed *= sub.to_f32()
+    }
+    if !ground {
+        speed /= 5.0f32
+    }
+    let progress = 0.0f32
+    if hardness != -1.0f32 {
+        let modifier = if correct { 30.0f32 } else { 100.0f32 }
+        progress = speed / hardness / modifier
+    }
+    .Ok("value hardness=${owr_hex32(hardness)} correct=${owr_b01(correct)} speed=${owr_hex32(speed)} progress=${owr_hex32(progress)} eff=${owr_hex64(eff)} bbs=${owr_hex64(bbs)} sub=${owr_hex64(sub)}")
+}
+
+pub fn owr_run_dig_jsonl(
+    cases_text: str,
+    reg: xb_data.BlockRegistry,
+    tags: xb_data.TagRegistry,
+    req: Map<str, bool>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(cases_text.len() + 128u64)
+    let lines = cases_text.lines()
+    for li in 0..lines.len() {
+        let line = lines[li]
+        if line.trim().is_empty() {
+            continue
+        }
+        out.push_str("case $li\n")
+        let line_bytes = std.bytes.of_str(line)
+        let c = std.json.Cursor.new(line_bytes.view_of())
+        if !owr_json_ok(c) {
+            out.push_str("error json ${owr_json_error(c)}\n")
+            continue
+        }
+        match owr_dig_case(c, reg, tags, req) {
+            .Ok(v) => {
+                out.push_str(v)
+                out.push_byte(10u8)
+            },
+            .Err(e) => {
+                out.push_str("error $e\n")
+            },
+        }
+    }
+    out.to_str() ?? ""
+}

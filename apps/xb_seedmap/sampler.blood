@@ -1,0 +1,883 @@
+/// Multi-threaded deterministic biome/heightmap/slime/structure sampling,
+/// compositing, RGB rendering, and JSON report generation for `xb_seedmap`.
+namespace xb_seedmap
+
+@derive(Show)
+pub enum SeedmapError {
+    InvalidArgs(str)
+    Io(str)
+    Worldgen(str)
+    Encode(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Png
+    Ppm
+    Json
+}
+
+pub fn OutputFormat.as_str(f: OutputFormat) -> str {
+    match f {
+        .Png => "png",
+        .Ppm => "ppm",
+        .Json => "json",
+    }
+}
+
+pub fn OutputFormat.parse(raw: str) -> Option<OutputFormat> {
+    let s = raw.trim()
+    if s == "png" || s == "PNG" {
+        .Some(.Png)
+    } else if s == "ppm" || s == "PPM" {
+        .Some(.Ppm)
+    } else if s == "json" || s == "JSON" {
+        .Some(.Json)
+    } else {
+        .None
+    }
+}
+
+pub fn dimension_name(dim: xb_worldgen.DimensionKind) -> str {
+    match dim {
+        .Overworld => "overworld",
+        .Nether => "nether",
+        .TheEnd => "end",
+    }
+}
+
+pub fn parse_dimension(raw: str) -> Option<xb_worldgen.DimensionKind> {
+    let s = raw.trim()
+    if s == "overworld" || s == "OVERWORLD" || s == "minecraft:overworld" {
+        .Some(.Overworld)
+    } else if s == "nether" || s == "NETHER" || s == "the_nether" || s == "minecraft:the_nether" {
+        .Some(.Nether)
+    } else if s == "end" || s == "END" || s == "the_end" || s == "minecraft:the_end" {
+        .Some(.TheEnd)
+    } else {
+        .None
+    }
+}
+
+pub struct SeedmapConfig {
+    pub seed: i64,
+    pub seed_raw: str,
+    pub vanilla_data_dir: Option<str>,
+    pub radius: i32,
+    pub center_x: i32,
+    pub center_z: i32,
+    pub dim: xb_worldgen.DimensionKind,
+    pub format: OutputFormat,
+    pub include_structures: bool,
+    pub show_slime: bool,
+    pub threads: u64,
+    pub tile_size: i32,
+    pub scale: i32,
+    pub out_dir: str,
+}
+
+pub fn SeedmapConfig.default(seed: i64, out_dir: str) -> SeedmapConfig {
+    SeedmapConfig {
+        seed,
+        seed_raw: "$seed",
+        vanilla_data_dir: .None,
+        radius: 8,
+        center_x: 0,
+        center_z: 0,
+        dim: .Overworld,
+        format: .Png,
+        include_structures: false,
+        show_slime: false,
+        threads: 0u64,
+        tile_size: 8,
+        scale: 4,
+        out_dir: out_dir.clone(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChunkCoord {
+    pub x: i32,
+    pub z: i32,
+}
+
+@derive(Eq, Show)
+pub struct StructureEntry {
+    pub kind: xb_worldgen.StructureKind,
+    pub kind_name: str,
+    pub chunk_x: i32,
+    pub chunk_z: i32,
+    pub block_x: i32,
+    pub block_z: i32,
+    pub biome: str,
+}
+
+@derive(Eq, Show)
+pub struct BiomeCountEntry {
+    pub biome_id: u32,
+    pub name: str,
+    pub count: u64,
+}
+
+@derive(Copy)
+pub struct LoadedWorldgenMeta {
+    pub noise_param_count: u64,
+    pub noise_settings_count: u64,
+    pub sea_level_override: Option<i32>,
+}
+
+/// Validates and loads `noise/` and `noise_settings/` metadata from `--vanilla-data`.
+/// Accepts `<dir>` pointing at `vanilla-data`, `vanilla-data/worldgen`, or `vanilla-data/worldgen/worldgen`.
+pub fn load_vanilla_data_meta(
+    dir: str,
+    dim: xb_worldgen.DimensionKind,
+) -> LoadedWorldgenMeta needs { std.sys.Fs } fails { SeedmapError } {
+    let nested_wg = std.path.join(dir, "worldgen")
+    let nested_wg2 = std.path.join(nested_wg, "noise")
+    let load_root = if (try { std.sys.Fs.exists(nested_wg2)? } catch { std.sys.IoError { .. } => false }) {
+        dir
+    } else if (try { std.sys.Fs.exists(std.path.join(nested_wg, "worldgen"))? } catch { std.sys.IoError { .. } => false }) {
+        nested_wg
+    } else {
+        dir
+    }
+    let params = try {
+        xb_worldgen_noise.WorldgenDataLoader.load_noise_params(load_root)?
+    } catch {
+        err => fail SeedmapError.Worldgen("failed to load noise params from $dir: ${std.text.show(err)}"),
+    }
+    let settings = try {
+        xb_worldgen_noise.WorldgenDataLoader.load_noise_settings(load_root)?
+    } catch {
+        err => fail SeedmapError.Worldgen("failed to load noise settings from $dir: ${std.text.show(err)}"),
+    }
+    if params.is_empty() {
+        fail SeedmapError.Worldgen("no noise parameter files found in $dir")
+    }
+    let target_name = match dim {
+        .Overworld => "overworld",
+        .Nether => "nether",
+        .TheEnd => "end",
+    }
+    let sea_override: Option<i32> = .None
+    for i in 0..settings.len() {
+        if settings[i].name == target_name {
+            sea_override = .Some(settings[i].sea_level)
+            break
+        }
+    }
+    LoadedWorldgenMeta {
+        noise_param_count: params.len(),
+        noise_settings_count: settings.len(),
+        sea_level_override: sea_override,
+    }
+}
+
+/// Result of sampling a single rectangular tile of pixels.
+pub struct TileData {
+    pub tx: u64,
+    pub tz: u64,
+    pub px0: u64,
+    pub pz0: u64,
+    pub pw: u64,
+    pub ph: u64,
+    pub biomes: Vec<u32>,
+    pub heights: Vec<i16>,
+    pub slime: Vec<bool>,
+}
+
+@derive(Copy, Eq, Show)
+priv struct TileSpec {
+    tx: u64,
+    tz: u64,
+    px0: u64,
+    pz0: u64,
+    pw: u64,
+    ph: u64,
+}
+
+/// Complete sampled map grid and derived metadata.
+pub struct SeedmapData {
+    pub seed: i64,
+    pub dim: xb_worldgen.DimensionKind,
+    pub min_cx: i32,
+    pub min_cz: i32,
+    pub max_cx: i32,
+    pub max_cz: i32,
+    pub scale: u32,
+    pub tile_size: u32,
+    pub width: u32,
+    pub height: u32,
+    pub biomes: Vec<u32>,
+    pub heights: Vec<i16>,
+    pub slime_grid: Vec<bool>,
+    pub slime_chunks: Vec<ChunkCoord>,
+    pub biome_counts: Vec<BiomeCountEntry>,
+    pub structures: Vec<StructureEntry>,
+}
+
+/// Fast column surface height estimate using `NoiseRouter` density field directly.
+priv fn estimate_surface_y(
+    dim: xb_worldgen.DimensionKind,
+    router: xb_worldgen_noise.NoiseRouter,
+    ow_plan: Option<xb_worldgen_noise.OverworldDensityPlan>,
+    wx: i32,
+    wz: i32,
+) -> i16 {
+    match dim {
+        .Overworld => {
+            if ow_plan is .Some(plan) {
+                let col: [f64; 49] = [0.0; 49]
+                plan.eval_column(router, wx, wz, -64, 49, mut col, 0)
+                // Walk top-down from cy=48 (Y=320) to cy=0 (Y=-64) for first solid crossing.
+                loop (ci_p1: u64 = 49) {
+                    if ci_p1 == 0 {
+                        break -64i16
+                    }
+                    let ci = ci_p1 - 1
+                    let d_lo = col[ci]
+                    if d_lo > 0.0 {
+                        let y_lo = -64 + ci.to_i32() * 8
+                        if ci < 48 {
+                            let d_hi = col[ci + 1]
+                            let denom = d_lo - d_hi
+                            let frac = if denom > 0.000001 {
+                                xb_math.clamp_f64(d_lo / denom, 0.0, 1.0)
+                            } else {
+                                0.0
+                            }
+                            let y_est = y_lo.to_f64() + frac * 8.0
+                            break xb_math.clamp_f64(y_est, -64.0, 319.0).to_i16()
+                        }
+                        break y_lo.to_i16()
+                    }
+                    continue(ci)
+                }
+            } else {
+                loop (wy: i32 = 240) {
+                    if wy < -64 {
+                        break -64i16
+                    }
+                    if router.eval_final_density(wx, wy, wz) > 0.0 {
+                        break wy.to_i16()
+                    }
+                    continue(wy - 8)
+                }
+            }
+        },
+        .Nether => {
+            // Find the open floor height below the roof (Y=116 down to Y=0).
+            let saw_air = false
+            loop (wy: i32 = 116) {
+                if wy < 0 {
+                    break 31i16
+                }
+                let d = router.eval_final_density(wx, wy, wz)
+                if d <= 0.0 {
+                    saw_air = true
+                } else if saw_air {
+                    break wy.to_i16()
+                }
+                continue(wy - 4)
+            }
+        },
+        .TheEnd => {
+            // End islands live roughly in Y=8..104; void returns -64 sentinel.
+            loop (wy: i32 = 104) {
+                if wy < 8 {
+                    break -64i16
+                }
+                if router.eval_final_density(wx, wy, wz) > 0.0 {
+                    break wy.to_i16()
+                }
+                continue(wy - 4)
+            }
+        },
+    }
+}
+
+priv fn generate_tile(
+    spec: TileSpec,
+    seed: i64,
+    dim: xb_worldgen.DimensionKind,
+    min_cx: i32,
+    min_cz: i32,
+    scale: i32,
+    router: xb_worldgen_noise.NoiseRouter,
+    sampler: xb_worldgen_noise.MultiNoiseSampler,
+    ow_plan: Option<xb_worldgen_noise.OverworldDensityPlan>,
+) -> TileData {
+    let n = spec.pw * spec.ph
+    let biomes: Vec<u32> = Vec.with_capacity(n)
+    let heights: Vec<i16> = Vec.with_capacity(n)
+    let slime: Vec<bool> = Vec.with_capacity(n)
+    let surf_qy: i32 = match dim {
+        .Overworld => 16,
+        .Nether => 8,
+        .TheEnd => 16,
+    }
+    let scale_u = scale.to_u64()
+    let blocks_per_px = 16.0 / scale.to_f64()
+
+    for lz in 0..spec.ph {
+        let pz = spec.pz0 + lz
+        let cz = min_cz + (pz / scale_u).to_i32()
+        let wz_f = (min_cz * 16).to_f64() + (pz.to_f64() + 0.5) * blocks_per_px
+        let wz = xb_math.floor_f64(wz_f)
+        let qz = wz >> 2
+        for lx in 0..spec.pw {
+            let px = spec.px0 + lx
+            let cx = min_cx + (px / scale_u).to_i32()
+            let wx_f = (min_cx * 16).to_f64() + (px.to_f64() + 0.5) * blocks_per_px
+            let wx = xb_math.floor_f64(wx_f)
+            let qx = wx >> 2
+
+            let bname = xb_worldgen_noise.sample_biome(sampler, router, qx, surf_qy, qz)
+            biomes.push(xb_worldgen.biome_id_from_name(bname))
+            heights.push(estimate_surface_y(dim, router, ow_plan, wx, wz))
+            slime.push(if dim is .Overworld { is_slime_chunk(seed, cx, cz) } else { false })
+        }
+    }
+
+    TileData {
+        tx: spec.tx,
+        tz: spec.tz,
+        px0: spec.px0,
+        pz0: spec.pz0,
+        pw: spec.pw,
+        ph: spec.ph,
+        biomes: move biomes,
+        heights: move heights,
+        slime: move slime,
+    }
+}
+
+priv fn sort_structures(mut entries: Vec<StructureEntry>) {
+    entries.sort_by { a, b =>
+        if a.kind_name < b.kind_name {
+            .Less
+        } else if a.kind_name > b.kind_name {
+            .Greater
+        } else if a.chunk_x < b.chunk_x {
+            .Less
+        } else if a.chunk_x > b.chunk_x {
+            .Greater
+        } else if a.chunk_z < b.chunk_z {
+            .Less
+        } else if a.chunk_z > b.chunk_z {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+priv fn collect_structures(
+    seed: i64,
+    dim: xb_worldgen.DimensionKind,
+    min_cx: i32,
+    min_cz: i32,
+    max_cx: i32,
+    max_cz: i32,
+    router: xb_worldgen_noise.NoiseRouter,
+    sampler: xb_worldgen_noise.MultiNoiseSampler,
+) -> Vec<StructureEntry> {
+    let out: Vec<StructureEntry> = []
+    let surf_qy: i32 = match dim {
+        .Overworld => 16,
+        .Nether => 8,
+        .TheEnd => 16,
+    }
+    let all_kinds: [xb_worldgen.StructureKind; 7] = [
+        .Village,
+        .Stronghold,
+        .NetherFortress,
+        .BastionRemnant,
+        .AncientCity,
+        .TrialChamber,
+        .EndCity,
+    ]
+    loop (cz: i32 = min_cz) {
+        if cz > max_cz { break }
+        loop (cx: i32 = min_cx) {
+            if cx > max_cx { break }
+            for ki in 0..7 {
+                let kind = all_kinds[ki]
+                if xb_worldgen.is_structure_at(seed, dim, kind, cx, cz) {
+                    let bname = xb_worldgen_noise.sample_biome(
+                        sampler,
+                        router,
+                        cx * 4 + 2,
+                        surf_qy,
+                        cz * 4 + 2,
+                    )
+                    out.push(StructureEntry {
+                        kind,
+                        kind_name: structure_kind_name(kind),
+                        chunk_x: cx,
+                        chunk_z: cz,
+                        block_x: cx * 16 + 8,
+                        block_z: cz * 16 + 8,
+                        biome: bname,
+                    })
+                }
+            }
+            continue(cx + 1)
+        }
+        continue(cz + 1)
+    }
+    sort_structures(mut out)
+    out
+}
+
+priv fn compute_biome_counts(biomes: [u32]) -> Vec<BiomeCountEntry> {
+    let counts: [u64; 32] = [0u64; 32]
+    for i in 0..biomes.len() {
+        let id = biomes[i].to_u64()
+        if id < 32 {
+            counts[id] += 1u64
+        }
+    }
+    let out: Vec<BiomeCountEntry> = []
+    for id in 0u64..32u64 {
+        if counts[id] > 0u64 {
+            out.push(BiomeCountEntry {
+                biome_id: id.to_u32(),
+                name: xb_worldgen.biome_name_from_id(id.to_u32()),
+                count: counts[id],
+            })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.count > b.count {
+            .Less
+        } else if a.count < b.count {
+            .Greater
+        } else if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+/// Samples the full seedmap grid using deterministic tiled parallelism (`PoolTasks`).
+/// Output arrays are always composited in strict `(tz, tx)` order so `--threads 1`
+/// and `--threads N` produce bit-for-bit identical output.
+pub fn sample_seedmap(cfg: SeedmapConfig) -> SeedmapData needs { std.tasks.Tasks } fails { SeedmapError } {
+    if cfg.radius < 0 {
+        fail SeedmapError.InvalidArgs("radius must be >= 0")
+    }
+    if cfg.radius > 256 {
+        fail SeedmapError.InvalidArgs("radius must be <= 256 chunks")
+    }
+    if cfg.tile_size <= 0 {
+        fail SeedmapError.InvalidArgs("tile-size must be >= 1")
+    }
+    if cfg.scale <= 0 || cfg.scale > 16 {
+        fail SeedmapError.InvalidArgs("scale must be in 1..=16 pixels per chunk")
+    }
+
+    let min_cx = cfg.center_x - cfg.radius
+    let max_cx = cfg.center_x + cfg.radius
+    let min_cz = cfg.center_z - cfg.radius
+    let max_cz = cfg.center_z + cfg.radius
+    let chunks_w = (cfg.radius.to_u64() * 2) + 1
+    let chunks_h = chunks_w
+    let scale_u = cfg.scale.to_u64()
+    let width = chunks_w * scale_u
+    let height = chunks_h * scale_u
+    let tile_px = cfg.tile_size.to_u64() * scale_u
+
+    let tiles_x = (width + tile_px - 1) / tile_px
+    let tiles_z = (height + tile_px - 1) / tile_px
+    let specs: Vec<TileSpec> = Vec.with_capacity(tiles_x * tiles_z)
+    for tz in 0..tiles_z {
+        let pz0 = tz * tile_px
+        let ph = std.num.min(tile_px, height - pz0)
+        for tx in 0..tiles_x {
+            let px0 = tx * tile_px
+            let pw = std.num.min(tile_px, width - px0)
+            specs.push(TileSpec { tx, tz, px0, pz0, pw, ph })
+        }
+    }
+
+    let router = match cfg.dim {
+        .Overworld => xb_worldgen_noise.NoiseRouter.overworld(cfg.seed),
+        .Nether => xb_worldgen_noise.NoiseRouter.nether(cfg.seed),
+        .TheEnd => xb_worldgen_noise.NoiseRouter.the_end(cfg.seed),
+    }
+    let sampler = match cfg.dim {
+        .Overworld => xb_worldgen_noise.MultiNoiseSampler.overworld(),
+        .Nether => xb_worldgen_noise.MultiNoiseSampler.nether(),
+        .TheEnd => xb_worldgen_noise.MultiNoiseSampler.the_end(),
+    }
+    let ow_plan: Option<xb_worldgen_noise.OverworldDensityPlan> = if cfg.dim is .Overworld {
+        router.overworld_density_plan()
+    } else {
+        .None
+    }
+
+    let tiles: Vec<TileData> = if cfg.threads == 1u64 || specs.len() <= 1u64 {
+        let seq: Vec<TileData> = Vec.with_capacity(specs.len())
+        for i in 0..specs.len() {
+            seq.push(generate_tile(
+                specs[i],
+                cfg.seed,
+                cfg.dim,
+                min_cx,
+                min_cz,
+                cfg.scale,
+                router,
+                sampler,
+                ow_plan,
+            ))
+        }
+        move seq
+    } else if cfg.threads == 0u64 {
+        std.tasks.par_map_dynamic(specs.view_of(), 1) { spec =>
+            generate_tile(
+                spec,
+                cfg.seed,
+                cfg.dim,
+                min_cx,
+                min_cz,
+                cfg.scale,
+                router,
+                sampler,
+                ow_plan,
+            )
+        }
+    } else {
+        let specs_view = specs.view_of()
+        std.tasks.for_n_bounded(specs.len(), cfg.threads) { idx =>
+            generate_tile(
+                specs_view[idx],
+                cfg.seed,
+                cfg.dim,
+                min_cx,
+                min_cz,
+                cfg.scale,
+                router,
+                sampler,
+                ow_plan,
+            )
+        }
+    }
+
+    // Composite tiles deterministically in (tz, tx) order.
+    let total_px = width * height
+    let biomes: Vec<u32> = Vec.with_capacity(total_px)
+    let heights: Vec<i16> = Vec.with_capacity(total_px)
+    let slime_grid: Vec<bool> = Vec.with_capacity(total_px)
+    for _ in 0..total_px {
+        biomes.push(0u32)
+        heights.push(0i16)
+        slime_grid.push(false)
+    }
+
+    for ti in 0..tiles.len() {
+        let t = tiles[ti]
+        for lz in 0..t.ph {
+            let dst_row = (t.pz0 + lz) * width + t.px0
+            let src_row = lz * t.pw
+            for lx in 0..t.pw {
+                biomes[dst_row + lx] = t.biomes[src_row + lx]
+                heights[dst_row + lx] = t.heights[src_row + lx]
+                slime_grid[dst_row + lx] = t.slime[src_row + lx]
+            }
+        }
+    }
+
+    // Always compute deterministic slime chunk list (Overworld only).
+    let slime_chunks: Vec<ChunkCoord> = []
+    if cfg.dim is .Overworld {
+        loop (cz: i32 = min_cz) {
+            if cz > max_cz { break }
+            loop (cx: i32 = min_cx) {
+                if cx > max_cx { break }
+                if is_slime_chunk(cfg.seed, cx, cz) {
+                    slime_chunks.push(ChunkCoord { x: cx, z: cz })
+                }
+                continue(cx + 1)
+            }
+            continue(cz + 1)
+        }
+    }
+
+    let biome_counts = compute_biome_counts(biomes.view_of())
+    let structures: Vec<StructureEntry> = if cfg.include_structures {
+        collect_structures(cfg.seed, cfg.dim, min_cx, min_cz, max_cx, max_cz, router, sampler)
+    } else {
+        []
+    }
+
+    SeedmapData {
+        seed: cfg.seed,
+        dim: cfg.dim,
+        min_cx,
+        min_cz,
+        max_cx,
+        max_cz,
+        scale: cfg.scale.to_u32(),
+        tile_size: cfg.tile_size.to_u32(),
+        width: width.to_u32(),
+        height: height.to_u32(),
+        biomes: move biomes,
+        heights: move heights,
+        slime_grid: move slime_grid,
+        slime_chunks: move slime_chunks,
+        biome_counts: move biome_counts,
+        structures: move structures,
+    }
+}
+
+/// Overlay toggles for `render_rgb`.
+@derive(Copy, Eq, Show)
+pub struct RenderOptions {
+    pub show_slime: bool,
+    pub draw_structures: bool,
+}
+
+/// Renders sampled map data into tightly packed RGB8 bytes (`width * height * 3`).
+pub fn render_rgb(data: SeedmapData, opts: RenderOptions) -> Vec<u8> {
+    let w = data.width.to_u64()
+    let h = data.height.to_u64()
+    let scale = data.scale.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(w * h * 3)
+    for _ in 0..(w * h * 3) {
+        out.push(0u8)
+    }
+
+    for py in 0..h {
+        let py_n = if py > 0 { py - 1 } else { py }
+        let py_s = if py + 1 < h { py + 1 } else { py }
+        let ly = py % scale
+        for px in 0..w {
+            let px_w = if px > 0 { px - 1 } else { px }
+            let px_e = if px + 1 < w { px + 1 } else { px }
+            let idx = py * w + px
+            let c = shade_biome_pixel(
+                data.biomes[idx],
+                data.dim,
+                data.heights[idx],
+                data.heights[py * w + px_w],
+                data.heights[py_n * w + px],
+                data.heights[py * w + px_e],
+                data.heights[py_s * w + px],
+            )
+            if opts.show_slime && data.slime_grid[idx] {
+                let lx = px % scale
+                let is_border = scale >= 3 && (lx == 0 || ly == 0 || lx == scale - 1 || ly == scale - 1)
+                c = apply_slime_overlay(c, is_border)
+            }
+            let off = idx * 3
+            out[off] = c.r
+            out[off + 1] = c.g
+            out[off + 2] = c.b
+        }
+    }
+
+    if opts.draw_structures {
+        for i in 0..data.structures.len() {
+            let s = data.structures[i]
+            let px = ((s.chunk_x - data.min_cx).to_i64() * data.scale.to_i64() + (data.scale.to_i64() / 2)).to_i32()
+            let py = ((s.chunk_z - data.min_cz).to_i64() * data.scale.to_i64() + (data.scale.to_i64() / 2)).to_i32()
+            draw_structure_marker(mut out.items.slice_mut(0, out.len()), data.width, data.height, px, py, s.kind)
+        }
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic JSON Serialization
+// ---------------------------------------------------------------------------
+
+priv fn push_json_str(mut b: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut b, s, opts)
+}
+
+/// Serializes structure placements as a JSON array: `[{kind, chunk_x, chunk_z, block_x, block_z, biome}]`.
+pub fn encode_structures_json(structures: [StructureEntry]) -> str {
+    let b = std.bytes.Bytes.with_capacity(structures.len() * 96 + 8)
+    b.push_byte(91u8) // '['
+    for i in 0..structures.len() {
+        if i > 0 {
+            b.push_byte(44u8) // ','
+        }
+        let s = structures[i]
+        b.push_str("{\"kind\":")
+        push_json_str(mut b, s.kind_name)
+        b.push_str(",\"chunk_x\":")
+        b.push_i64(s.chunk_x.to_i64())
+        b.push_str(",\"chunk_z\":")
+        b.push_i64(s.chunk_z.to_i64())
+        b.push_str(",\"block_x\":")
+        b.push_i64(s.block_x.to_i64())
+        b.push_str(",\"block_z\":")
+        b.push_i64(s.block_z.to_i64())
+        b.push_str(",\"biome\":")
+        push_json_str(mut b, s.biome)
+        b.push_byte(125u8) // '}'
+    }
+    b.push_byte(93u8) // ']'
+    b.to_str() ?? "[]"
+}
+
+priv fn push_biome_counts_json(mut b: std.bytes.Bytes, counts: [BiomeCountEntry], total_px: u64) {
+    b.push_byte(91u8)
+    for i in 0..counts.len() {
+        if i > 0 {
+            b.push_byte(44u8)
+        }
+        let e = counts[i]
+        let pct_x100: u64 = if total_px > 0 { (e.count * 10000) / total_px } else { 0 }
+        let whole = pct_x100 / 100
+        let frac = pct_x100 % 100
+        let frac_s = if frac < 10 { "0$frac" } else { "$frac" }
+        b.push_str("{\"biome\":")
+        push_json_str(mut b, e.name)
+        b.push_str(",\"count\":")
+        b.push_u64(e.count)
+        b.push_str(",\"percent\":$whole.$frac_s}")
+    }
+    b.push_byte(93u8)
+}
+
+priv fn push_slime_chunks_json(mut b: std.bytes.Bytes, chunks: [ChunkCoord]) {
+    b.push_byte(91u8)
+    for i in 0..chunks.len() {
+        if i > 0 {
+            b.push_byte(44u8)
+        }
+        b.push_str("{\"chunk_x\":")
+        b.push_i64(chunks[i].x.to_i64())
+        b.push_str(",\"chunk_z\":")
+        b.push_i64(chunks[i].z.to_i64())
+        b.push_byte(125u8)
+    }
+    b.push_byte(93u8)
+}
+
+/// Serializes `manifest.json` metadata summary.
+pub fn encode_manifest_json(
+    data: SeedmapData,
+    cfg: SeedmapConfig,
+    output_file: str,
+    meta: Option<LoadedWorldgenMeta>,
+) -> str {
+    let total_px = data.width.to_u64() * data.height.to_u64()
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_str("{\"schema_version\":1,\"seed\":")
+    b.push_i64(data.seed)
+    b.push_str(",\"seed_input\":")
+    push_json_str(mut b, cfg.seed_raw)
+    b.push_str(",\"dimension\":")
+    push_json_str(mut b, dimension_name(data.dim))
+    b.push_str(",\"format\":")
+    push_json_str(mut b, cfg.format.as_str())
+    b.push_str(",\"output\":")
+    push_json_str(mut b, output_file)
+    b.push_str(",\"min_chunk_x\":")
+    b.push_i64(data.min_cx.to_i64())
+    b.push_str(",\"max_chunk_x\":")
+    b.push_i64(data.max_cx.to_i64())
+    b.push_str(",\"min_chunk_z\":")
+    b.push_i64(data.min_cz.to_i64())
+    b.push_str(",\"max_chunk_z\":")
+    b.push_i64(data.max_cz.to_i64())
+    b.push_str(",\"radius_chunks\":")
+    b.push_i64(cfg.radius.to_i64())
+    b.push_str(",\"scale\":")
+    b.push_u64(data.scale.to_u64())
+    b.push_str(",\"tile_size\":")
+    b.push_u64(data.tile_size.to_u64())
+    b.push_str(",\"width\":")
+    b.push_u64(data.width.to_u64())
+    b.push_str(",\"height\":")
+    b.push_u64(data.height.to_u64())
+    b.push_str(",\"slime_overlay\":")
+    b.push_str(if cfg.show_slime { "true" } else { "false" })
+    b.push_str(",\"slime_chunk_count\":")
+    b.push_u64(data.slime_chunks.len())
+    b.push_str(",\"slime_chunks\":")
+    push_slime_chunks_json(mut b, data.slime_chunks.view_of())
+    b.push_str(",\"structure_count\":")
+    b.push_u64(data.structures.len())
+    b.push_str(",\"structures_file\":")
+    if cfg.include_structures {
+        push_json_str(mut b, "structures.json")
+    } else {
+        b.push_str("null")
+    }
+    b.push_str(",\"vanilla_data_loaded\":")
+    if meta is .Some(m) {
+        b.push_str("true,\"noise_param_count\":")
+        b.push_u64(m.noise_param_count)
+        b.push_str(",\"noise_settings_count\":")
+        b.push_u64(m.noise_settings_count)
+    } else {
+        b.push_str("false")
+    }
+    b.push_str(",\"biome_coverage\":")
+    push_biome_counts_json(mut b, data.biome_counts.view_of(), total_px)
+    b.push_byte(125u8)
+    b.to_str() ?? "{}"
+}
+
+/// Serializes full `seedmap.json` (biome grid, heightmap grid, slime chunks, coverage, structures).
+pub fn encode_seedmap_json(data: SeedmapData) -> str {
+    let w = data.width.to_u64()
+    let h = data.height.to_u64()
+    let total_px = w * h
+    let b = std.bytes.Bytes.with_capacity(total_px * 12 + 512)
+    b.push_str("{\"schema_version\":1,\"seed\":")
+    b.push_i64(data.seed)
+    b.push_str(",\"dimension\":")
+    push_json_str(mut b, dimension_name(data.dim))
+    b.push_str(",\"min_chunk_x\":")
+    b.push_i64(data.min_cx.to_i64())
+    b.push_str(",\"max_chunk_x\":")
+    b.push_i64(data.max_cx.to_i64())
+    b.push_str(",\"min_chunk_z\":")
+    b.push_i64(data.min_cz.to_i64())
+    b.push_str(",\"max_chunk_z\":")
+    b.push_i64(data.max_cz.to_i64())
+    b.push_str(",\"scale\":")
+    b.push_u64(data.scale.to_u64())
+    b.push_str(",\"width\":")
+    b.push_u64(w)
+    b.push_str(",\"height\":")
+    b.push_u64(h)
+
+    b.push_str(",\"biome_coverage\":")
+    push_biome_counts_json(mut b, data.biome_counts.view_of(), total_px)
+
+    b.push_str(",\"biomes\":[")
+    for i in 0..total_px {
+        if i > 0 { b.push_byte(44u8) }
+        b.push_u64(data.biomes[i].to_u64())
+    }
+    b.push_byte(93u8)
+
+    b.push_str(",\"heights\":[")
+    for i in 0..total_px {
+        if i > 0 { b.push_byte(44u8) }
+        b.push_i64(data.heights[i].to_i64())
+    }
+    b.push_byte(93u8)
+
+    b.push_str(",\"slime_chunks\":")
+    push_slime_chunks_json(mut b, data.slime_chunks.view_of())
+
+    b.push_str(",\"structures\":")
+    b.push_str(encode_structures_json(data.structures.view_of()))
+
+    b.push_byte(125u8)
+    b.to_str() ?? "{}"
+}

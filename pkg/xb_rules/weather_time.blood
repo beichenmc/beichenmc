@@ -1,0 +1,241 @@
+/// Daylight cycle, night-skip sleep threshold, and deterministic weather state machine
+/// matching vanilla MC 26.4 rules.
+namespace xb_rules
+
+pub const TICKS_PER_DAY: i64 = 24000
+pub const NIGHT_START_TICK: i64 = 12542
+pub const NIGHT_END_TICK: i64 = 23459
+
+pub const WEATHER_CLEAR_BASE: i32 = 12000
+pub const WEATHER_CLEAR_SPAN: i32 = 168000
+pub const WEATHER_RAIN_BASE: i32 = 12000
+pub const WEATHER_RAIN_SPAN: i32 = 12000
+pub const WEATHER_THUNDER_OFF_BASE: i32 = 12000
+pub const WEATHER_THUNDER_OFF_SPAN: i32 = 168000
+pub const WEATHER_THUNDER_ON_BASE: i32 = 3600
+pub const WEATHER_THUNDER_ON_SPAN: i32 = 12000
+
+const WEATHER_LEVEL_STEP: f32 = 0.01f32
+
+/// Normalizes any `day_time` into `0..24000`.
+pub fn normalize_day_time(day_time: i64) -> i64 {
+    let rem = day_time % TICKS_PER_DAY
+    if rem < 0 { rem + TICKS_PER_DAY } else { rem }
+}
+
+/// World age and wrapped time-of-day (`0..24000`).
+@derive(Copy, Eq, Show)
+pub struct WorldTime {
+    pub world_age: i64,
+    pub day_time: i64,
+}
+
+pub fn WorldTime.new(world_age: i64, day_time: i64) -> WorldTime {
+    WorldTime { world_age, day_time: normalize_day_time(day_time) }
+}
+
+pub fn WorldTime.default() -> WorldTime {
+    WorldTime { world_age: 0, day_time: 0 }
+}
+
+@overflow(wrap)
+priv fn wrapping_add_i64(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn wrapping_sub_i32(a: i32, b: i32) -> i32 {
+    a - b
+}
+
+/// Advances world age by 1 tick, and advances `day_time` mod `24000` when `do_daylight_cycle` is true.
+pub fn WorldTime.tick_time(mut t: WorldTime, do_daylight_cycle: bool) {
+    t.world_age = wrapping_add_i64(t.world_age, 1)
+    if do_daylight_cycle {
+        t.day_time = normalize_day_time(wrapping_add_i64(t.day_time, 1))
+    }
+}
+
+/// Returns true during vanilla night ticks (`12542..=23459` mod `24000`).
+pub fn is_night(day_time: i64) -> bool {
+    let tod = normalize_day_time(day_time)
+    tod >= NIGHT_START_TICK && tod <= NIGHT_END_TICK
+}
+
+/// Advances `day_time` to the next morning (`0`).
+pub fn WorldTime.skip_night_on_sleep(mut t: WorldTime) {
+    t.day_time = 0
+}
+
+/// Exact vanilla `playersSleepingPercentage` check:
+/// - `0` (or negative): 1 sleeper suffices (when at least 1 player is online)
+/// - `> 100`: never skips
+/// - `1..=100`: `sleeping_count * 100 >= online_count * percentage` (overflow-safe)
+pub fn can_sleep_skip(sleeping_count: u64, online_count: u64, percentage: i32) -> bool {
+    if online_count == 0 || sleeping_count == 0 {
+        return false
+    }
+    if percentage <= 0 {
+        return sleeping_count >= 1
+    }
+    if percentage > 100 {
+        return false
+    }
+    if sleeping_count >= online_count {
+        return true
+    }
+    let pct = percentage.to_u64()
+    // Exact ceil(online_count * pct / 100) without u64 multiplication overflow.
+    let q = online_count / 100
+    let r = online_count % 100
+    let needed = q * pct + (r * pct + 99) / 100
+    sleeping_count >= needed
+}
+
+/// High-level weather transition emitted by `WeatherState.tick_weather`.
+@derive(Copy, Eq, Show)
+pub enum WeatherChanged {
+    None,
+    Clear,
+    Rain,
+    Thunder,
+}
+
+/// World weather timers, flags, and smoothed `[0.0, 1.0]` rain/thunder intensities.
+@derive(Copy, Show)
+pub struct WeatherState {
+    pub raining: bool,
+    pub thundering: bool,
+    pub clear_time: i32,
+    pub rain_time: i32,
+    pub thunder_time: i32,
+    pub rain_level: f32,
+    pub thunder_level: f32,
+    /// Last `shows_rain` value sent to clients (for start and stop events).
+    pub sent_raining: bool,
+}
+
+pub fn WeatherState.default() -> WeatherState {
+    WeatherState {
+        raining: false,
+        thundering: false,
+        clear_time: 0,
+        rain_time: 0,
+        thunder_time: 0,
+        rain_level: 0.0f32,
+        thunder_level: 0.0f32,
+        sent_raining: false,
+    }
+}
+
+/// Whether it visibly rains: the level lags behind the `raining` flag while the sky changes.
+pub fn WeatherState.shows_rain(w: WeatherState) -> bool {
+    w.rain_level.to_f64() > 0.2
+}
+
+priv fn step_weather_level(current: f32, active: bool) -> f32 {
+    let next = if active { current + WEATHER_LEVEL_STEP } else { current - WEATHER_LEVEL_STEP }
+    if next < 0.0f32 {
+        0.0f32
+    } else if next > 1.0f32 {
+        1.0f32
+    } else {
+        next
+    }
+}
+
+/// Forces clear weather for `duration` ticks.
+pub fn WeatherState.set_clear(mut w: WeatherState, duration: i32) {
+    w.clear_time = if duration < 0 { 0 } else { duration }
+    w.rain_time = 0
+    w.thunder_time = 0
+    w.raining = false
+    w.thundering = false
+}
+
+/// Forces rain (without thunder) for `duration` ticks.
+pub fn WeatherState.set_rain(mut w: WeatherState, duration: i32) {
+    w.clear_time = 0
+    w.rain_time = if duration < 0 { 0 } else { duration }
+    w.thunder_time = 0
+    w.raining = true
+    w.thundering = false
+}
+
+/// Forces a thunderstorm (rain + thunder) for `duration` ticks.
+pub fn WeatherState.set_thunder(mut w: WeatherState, duration: i32) {
+    let clamped = if duration < 0 { 0 } else { duration }
+    w.clear_time = 0
+    w.rain_time = clamped
+    w.thunder_time = clamped
+    w.raining = true
+    w.thundering = true
+}
+
+/// Vanilla sleep reset: clears rain/thunder when sleeping skips the night.
+pub fn WeatherState.reset_on_sleep(mut w: WeatherState, do_weather_cycle: bool) {
+    if do_weather_cycle && (w.raining || w.thundering) {
+        w.rain_time = 0
+        w.thunder_time = 0
+        w.raining = false
+        w.thundering = false
+    }
+}
+
+/// Advances weather timers (when `do_weather_cycle` is true) and smooths `rain_level` and
+/// `thunder_level` by `±0.01` per tick.
+pub fn WeatherState.tick_weather(
+    mut w: WeatherState,
+    do_weather_cycle: bool,
+    mut rng: xb_rng.LegacyRandom,
+) -> WeatherChanged {
+    let prev_raining = w.raining
+    let prev_thundering = w.thundering
+
+    if do_weather_cycle {
+        let mut_clear = w.clear_time
+        if mut_clear > 0 {
+            w.clear_time = wrapping_sub_i32(mut_clear, 1)
+            w.thunder_time = if w.thundering { 1 } else { 2 }
+            w.rain_time = if w.raining { 1 } else { 2 }
+            w.thundering = false
+            w.raining = false
+        } else {
+            if w.thunder_time > 0 {
+                w.thunder_time = wrapping_sub_i32(w.thunder_time, 1)
+                if w.thunder_time == 0 {
+                    w.thundering = !w.thundering
+                }
+            } else if w.thundering {
+                w.thunder_time = rng.next_int_bounded(WEATHER_THUNDER_ON_SPAN) + WEATHER_THUNDER_ON_BASE
+            } else {
+                w.thunder_time = rng.next_int_bounded(WEATHER_THUNDER_OFF_SPAN) + WEATHER_THUNDER_OFF_BASE
+            }
+
+            if w.rain_time > 0 {
+                w.rain_time = wrapping_sub_i32(w.rain_time, 1)
+                if w.rain_time == 0 {
+                    w.raining = !w.raining
+                }
+            } else if w.raining {
+                w.rain_time = rng.next_int_bounded(WEATHER_RAIN_SPAN) + WEATHER_RAIN_BASE
+            } else {
+                w.rain_time = rng.next_int_bounded(WEATHER_CLEAR_SPAN) + WEATHER_CLEAR_BASE
+            }
+        }
+    }
+
+    w.rain_level = step_weather_level(w.rain_level, w.raining)
+    w.thunder_level = step_weather_level(w.thunder_level, w.thundering && w.raining)
+
+    if w.raining == prev_raining && w.thundering == prev_thundering {
+        return .None
+    }
+    if w.thundering && w.raining {
+        .Thunder
+    } else if w.raining {
+        .Rain
+    } else {
+        .Clear
+    }
+}

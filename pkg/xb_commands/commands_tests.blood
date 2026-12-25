@@ -1,0 +1,846 @@
+/// Comprehensive test and fuzz suite for `xb_commands`.
+namespace xb_commands
+
+fn assert_parse_err(input: str) {
+    let failed = try {
+        let _ = parse_command(input)?
+        false
+    } catch {
+        ParseError { .. } => true,
+    }
+    assert failed
+}
+
+fn assert_sel_err(input: str) {
+    let failed = try {
+        let _ = parse_selector_str(input)?
+        false
+    } catch {
+        ParseError { .. } => true,
+    }
+    assert failed
+}
+
+fn must_parse(input: str) -> ParsedCommand {
+    parse_command(input) catch {
+        e => {
+            dbg("unexpected parse error for '$input': ${e.message} @ ${e.cursor}")
+            assert false
+            ParsedCommand.Seed
+        },
+    }
+}
+
+fn must_parse_sel(input: str) -> EntitySelector {
+    parse_selector_str(input) catch {
+        e => {
+            dbg("unexpected selector error for '$input': ${e.message} @ ${e.cursor}")
+            assert false
+            EntitySelector.empty(SelectorKind.AllEntities, "")
+        },
+    }
+}
+
+fn make_candidate(
+    entity_id: i32,
+    move name: str,
+    move entity_type: str,
+    is_player: bool,
+    x: f64,
+    y: f64,
+    z: f64,
+    move gamemode: str,
+    move team: str,
+    move tags: Vec<str>,
+    move scores: Map<str, i32>,
+) -> SelectorCandidate {
+    SelectorCandidate {
+        entity_id: entity_id,
+        name: move name,
+        entity_type: move entity_type,
+        is_player: is_player,
+        x: x,
+        y: y,
+        z: z,
+        width: 0.6,
+        height: 1.8,
+        gamemode: move gamemode,
+        team: move team,
+        tags: move tags,
+        scores: move scores,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CmdReader unit tests
+// ---------------------------------------------------------------------------
+
+test "reader primitives numbers booleans strings and escapes" {
+    try {
+        let r = CmdReader.new("  -42 3.5 true \"hi \\\"there\\\" \\\\!\" 'ok\\'s' hello_1-2.3+4")
+        assert r.can_read()
+        assert r.peek() == 32u8
+        r.skip_whitespace()
+        assert r.read_int()? == -42
+        r.skip_whitespace()
+        assert r.read_double()? == 3.5
+        r.skip_whitespace()
+        assert r.read_bool()?
+        r.skip_whitespace()
+        assert r.read_quoted_string()? == "hi \"there\" \\!"
+        r.skip_whitespace()
+        assert r.read_string()? == "ok's"
+        r.skip_whitespace()
+        assert r.read_unquoted_string() == "hello_1-2.3+4"
+        assert !r.can_read()
+        assert r.remaining() == 0u64
+
+        // Float & long
+        let rf = CmdReader.new("1.25 -999999999999")
+        assert rf.read_float()? == 1.25f32
+        rf.skip_whitespace()
+        assert rf.read_long()? == -999999999999
+    } catch {
+        e => {
+            dbg("unexpected reader error: ${e.message} @ ${e.cursor}")
+            assert false
+        },
+    }
+
+    // Reject unclosed quote and bad escape
+    let r_bad1 = CmdReader.new("\"unterminated")
+    let bad1 = try { let _ = r_bad1.read_quoted_string()?; false } catch { ParseError { .. } => true }
+    assert bad1
+
+    let r_bad2 = CmdReader.new("\"bad\\q\"")
+    let bad2 = try { let _ = r_bad2.read_quoted_string()?; false } catch { ParseError { .. } => true }
+    assert bad2
+}
+
+test "reader resource locations coords ranges and time suffixes" {
+    try {
+        let r1 = CmdReader.new("stone custom:sub/path_1")
+        assert r1.read_resource_location()? == "minecraft:stone"
+        r1.skip_whitespace()
+        assert r1.read_resource_location()? == "custom:sub/path_1"
+
+        // Coords: absolute, relative, local
+        let rc1 = CmdReader.new("12.5 ~-3.5 ~")
+        let c1 = rc1.read_coord3()?
+        let v1 = c1.resolve(10.0, 64.0, -5.0)
+        assert v1.x == 12.5 && v1.y == 60.5 && v1.z == -5.0
+
+        let rc2 = CmdReader.new("^1.0 ^0 ^3.0")
+        let c2 = rc2.read_coord3()?
+        assert c2.is_local()
+        let v2 = c2.resolve_with_rot(0.0, 64.0, 0.0, 0.0f32, 0.0f32)
+        assert (v2.y - 64.0).abs() < 1.0e-3
+        assert (v2.z - 3.0).abs() < 1.0e-2
+
+        // Int ranges
+        let ri = CmdReader.new("5 ..10 3.. 3..10")
+        let ir1 = ri.read_int_range()?
+        assert ir1.matches(5) && !ir1.matches(4) && !ir1.matches(6)
+        ri.skip_whitespace()
+        let ir2 = ri.read_int_range()?
+        assert ir2.matches(-100) && ir2.matches(10) && !ir2.matches(11)
+        ri.skip_whitespace()
+        let ir3 = ri.read_int_range()?
+        assert !ir3.matches(2) && ir3.matches(3) && ir3.matches(999)
+        ri.skip_whitespace()
+        let ir4 = ri.read_int_range()?
+        assert !ir4.matches(2) && ir4.matches(3) && ir4.matches(10) && !ir4.matches(11)
+
+        // Float ranges
+        let rf = CmdReader.new("..10.5 2.5..5.5")
+        let fr1 = rf.read_float_range()?
+        assert fr1.matches(0.0) && fr1.matches(10.5) && !fr1.matches(10.6)
+        rf.skip_whitespace()
+        let fr2 = rf.read_float_range()?
+        assert fr2.matches(3.0) && !fr2.matches(2.4) && !fr2.matches(5.6)
+
+        // Time suffixes
+        let rt = CmdReader.new("20 15t 2s 1d")
+        assert rt.read_time_ticks()? == 20u32
+        rt.skip_whitespace()
+        assert rt.read_time_ticks()? == 15u32
+        rt.skip_whitespace()
+        assert rt.read_time_ticks()? == 40u32
+        rt.skip_whitespace()
+        assert rt.read_time_ticks()? == 24000u32
+    } catch {
+        e => {
+            dbg("unexpected reader error: ${e.message} @ ${e.cursor}")
+            assert false
+        },
+    }
+
+    // Invalid resource locations
+    let r_bad = CmdReader.new(":empty_ns")
+    assert (try { let _ = r_bad.read_resource_location()?; false } catch { ParseError { .. } => true })
+    let r_bad2 = CmdReader.new("ns:")
+    assert (try { let _ = r_bad2.read_resource_location()?; false } catch { ParseError { .. } => true })
+    let r_bad3 = CmdReader.new("a:b:c")
+    assert (try { let _ = r_bad3.read_resource_location()?; false } catch { ParseError { .. } => true })
+
+    // Mixed local and relative must fail
+    let rc_mix = CmdReader.new("~10 ~-2 ^3")
+    assert (try { let _ = rc_mix.read_coord3()?; false } catch { ParseError { .. } => true })
+
+    let ri_bad = CmdReader.new("..")
+    assert (try { let _ = ri_bad.read_int_range()?; false } catch { ParseError { .. } => true })
+    let ri_inv = CmdReader.new("10..3")
+    assert (try { let _ = ri_inv.read_int_range()?; false } catch { ParseError { .. } => true })
+}
+
+// ---------------------------------------------------------------------------
+// Entity selector parser & resolver tests
+// ---------------------------------------------------------------------------
+
+test "selector parsing and full vanilla resolution" {
+    let s1_scores: Map<str, i32> = Map.new()
+    s1_scores.insert("kills", 5)
+    let s2_scores: Map<str, i32> = Map.new()
+    s2_scores.insert("kills", 0)
+    let s3_scores: Map<str, i32> = Map.new()
+
+    let candidates: Vec<SelectorCandidate> = [
+        make_candidate(1, "Alice", "minecraft:player", true, 3.0, 64.0, 4.0, "survival", "red", ["uhc", "alive"], move s1_scores),
+        make_candidate(2, "Bob", "minecraft:player", true, 20.0, 64.0, 0.0, "spectator", "blue", ["uhc"], move s2_scores),
+        make_candidate(3, "Charlie", "player", true, 1.0, 64.0, 0.0, "survival", "red", ["alive"], move s3_scores),
+        make_candidate(10, "Zomb", "minecraft:zombie", false, 2.0, 64.0, 0.0, "survival", "", ["mob"], Map.new()),
+        make_candidate(11, "Pig", "pig", false, 50.0, 64.0, 0.0, "survival", "", [], Map.new()),
+    ]
+    let cv = candidates.view_of()
+
+    // @p nearest player
+    let sp = must_parse_sel("@p")
+    assert resolve_selector(sp, 1, 0.0, 64.0, 0.0, cv, 1u64) == [3]
+
+    // @s self
+    let ss = must_parse_sel("@s")
+    assert resolve_selector(ss, 2, 0.0, 64.0, 0.0, cv, 1u64) == [2]
+
+    // @a with multiple filters
+    let sa = must_parse_sel("@a[tag=uhc,team=red,gamemode=survival,gamemode=!spectator,scores={kills=1..},distance=..10]")
+    assert resolve_selector(sa, 1, 0.0, 64.0, 0.0, cv, 1u64) == [1]
+
+    // @e with !type, sort=furthest, limit=2
+    let se = must_parse_sel("@e[type=!player,sort=furthest,limit=2]")
+    assert resolve_selector(se, 1, 0.0, 64.0, 0.0, cv, 1u64) == [11, 10]
+
+    // @e with volume box x/y/z + dx/dy/dz
+    let sb = must_parse_sel("@e[x=0,y=63,z=-1,dx=5,dy=2,dz=6,sort=nearest]")
+    assert resolve_selector(sb, 1, 100.0, 0.0, 100.0, cv, 1u64) == [3, 10, 1]
+
+    // Empty tag= matches untagged entities only
+    let st = must_parse_sel("@e[tag=]")
+    assert resolve_selector(st, 1, 0.0, 64.0, 0.0, cv, 1u64) == [11]
+
+    // Empty !team= matches entities on any team
+    let stm = must_parse_sel("@e[team=!]")
+    assert resolve_selector(stm, 1, 0.0, 64.0, 0.0, cv, 1u64) == [1, 2, 3]
+
+    // Player name case-insensitive
+    let sn = must_parse_sel("alice")
+    assert resolve_selector(sn, 3, 0.0, 64.0, 0.0, cv, 1u64) == [1]
+
+    // UUID parsed strictly; matches parallel UUID list and never matches username
+    let su = must_parse_sel("550e8400-e29b-41d4-a716-446655440000")
+    assert su.kind == SelectorKind.EntityUuid
+    let uuids: Vec<str> = [
+        "550e8400-e29b-41d4-a716-446655440000",
+        "660e8400-e29b-41d4-a716-446655440000",
+        "770e8400-e29b-41d4-a716-446655440000",
+        "880e8400-e29b-41d4-a716-446655440000",
+        "990e8400-e29b-41d4-a716-446655440000",
+    ]
+    assert resolve_selector(su, 1, 0.0, 64.0, 0.0, cv, 1u64).is_empty()
+    let su2 = must_parse_sel("550e8400-e29b-41d4-a716-446655440000")
+    assert resolve_selector_with_uuids(su2, 1, 0.0, 64.0, 0.0, cv, uuids.view_of(), 1u64) == [1]
+
+    // @r determinism with same seed
+    let sr = must_parse_sel("@r")
+    let r_a = resolve_selector(sr, 1, 0.0, 64.0, 0.0, cv, 42u64)
+    let r_b = resolve_selector(sr, 1, 0.0, 64.0, 0.0, cv, 42u64)
+    assert r_a.len() == 1u64 && r_a == r_b
+
+    // Invalid selectors rejected
+    assert_sel_err("@x")
+    assert_sel_err("@a[")
+    assert_sel_err("@a[limit=0]")
+    assert_sel_err("@a[distance=-1..5]")
+    assert_sel_err("@a[sort=bogus]")
+    assert_sel_err("@a[unknown=1]")
+    assert_sel_err("@a[type=zombie,type=skeleton]")
+    assert_sel_err("@a[gamemode=hardcore]")
+    assert_sel_err("@a[scores={a=1},scores={b=2}]")
+    assert_sel_err("#global")
+}
+
+// ---------------------------------------------------------------------------
+// All Stage 7 command parser tests
+// ---------------------------------------------------------------------------
+
+test "tick commands and TickController state machine" {
+    assert must_parse("/tick query") is .Tick(.Query)
+    match must_parse("/tick rate 40") {
+        .Tick(.Rate(r)) => assert r == 40.0f32,
+        _ => assert false,
+    }
+    // Out-of-range tick rates rejected (exact bounds 1.0..=10000.0 accepted).
+    assert_parse_err("tick rate 0.1")
+    assert_parse_err("tick rate 99999")
+    match must_parse("tick rate 1") {
+        .Tick(.Rate(r)) => assert r == 1.0f32,
+        _ => assert false,
+    }
+    match must_parse("tick rate 10000") {
+        .Tick(.Rate(r)) => assert r == 10000.0f32,
+        _ => assert false,
+    }
+    assert must_parse("/tick freeze") is .Tick(.Freeze)
+    assert must_parse("/tick unfreeze") is .Tick(.Unfreeze)
+    match must_parse("/tick step") {
+        .Tick(.Step(n)) => assert n == 1u32,
+        _ => assert false,
+    }
+    match must_parse("/tick step 20t") {
+        .Tick(.Step(n)) => assert n == 20u32,
+        _ => assert false,
+    }
+    match must_parse("/tick step 100000") {
+        .Tick(.Step(n)) => assert n == 100000u32,
+        _ => assert false,
+    }
+    assert_parse_err("/tick step 0")
+    assert_parse_err("/tick step 100001")
+    assert must_parse("/tick step stop") is .Tick(.StepStop)
+    match must_parse("/tick sprint 2s") {
+        .Tick(.Sprint(n)) => assert n == 40u32,
+        _ => assert false,
+    }
+    match must_parse("/tick sprint 100000") {
+        .Tick(.Sprint(n)) => assert n == 100000u32,
+        _ => assert false,
+    }
+    assert_parse_err("/tick sprint 0")
+    assert_parse_err("/tick sprint 100001")
+    assert must_parse("/tick sprint stop") is .Tick(.SprintStop)
+
+    // TickController transitions
+    let tc = TickController.new()
+    assert tc.should_step_world_tick()
+    assert tc.ms_per_tick() == 50.0
+    tc.apply(TickCmd.Rate(40.0f32))
+    assert tc.ms_per_tick() == 25.0
+    tc.apply(TickCmd.Freeze)
+    assert !tc.should_step_world_tick()
+    tc.apply(TickCmd.Step(2u32))
+    assert tc.should_step_world_tick()
+    assert tc.should_step_world_tick()
+    assert !tc.should_step_world_tick()
+    tc.apply(TickCmd.Sprint(1u32))
+    assert tc.is_sprinting()
+    assert tc.should_step_world_tick()
+    assert !tc.should_step_world_tick()
+    tc.apply(TickCmd.Unfreeze)
+    assert tc.should_step_world_tick()
+}
+
+test "world manipulation commands setblock fill clone tp give summon" {
+    match must_parse("/setblock ~10 64 ~-2 oak_log[axis=y] destroy") {
+        .SetBlock { block, mode, .. } => {
+            assert block == "minecraft:oak_log[axis=y]"
+            assert mode == SetBlockMode.Destroy
+        },
+        _ => assert false,
+    }
+    match must_parse("/fill 0 64 0 10 70 10 stone replace air") {
+        .Fill { block, mode, filter, .. } => {
+            assert block == "minecraft:stone"
+            assert mode == FillMode.Replace
+            assert filter == .Some("minecraft:air")
+        },
+        _ => assert false,
+    }
+    match must_parse("/fill ~ ~ ~ ~5 ~5 ~5 glass hollow") {
+        .Fill { mode, .. } => assert mode == FillMode.Hollow,
+        _ => assert false,
+    }
+    match must_parse("/clone 0 64 0 2 66 2 10 64 10 masked") {
+        .Clone { masked, .. } => assert masked,
+        _ => assert false,
+    }
+    match must_parse("/tp @a[tag=uhc] 100 72 -50 90 15") {
+        .Tp { dest, .. } => {
+            match dest {
+                .Coords(_, rot) => assert rot == .Some((90.0f32, 15.0f32)),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    match must_parse("/teleport @s @p") {
+        .Tp { dest, .. } => assert dest is .Entity(_),
+        _ => assert false,
+    }
+    match must_parse("/give @p diamond 64") {
+        .Give { item, count, .. } => {
+            assert item == "minecraft:diamond"
+            assert count == 64u32
+        },
+        _ => assert false,
+    }
+    match must_parse("/give Alice apple") {
+        .Give { item, count, .. } => {
+            assert item == "minecraft:apple"
+            assert count == 1u32
+        },
+        _ => assert false,
+    }
+    match must_parse("/summon zombie ~ ~1 ~ {CustomName:\"Boss\",Health:40f}") {
+        .Summon { entity_type, pos, nbt } => {
+            assert entity_type == "minecraft:zombie"
+            assert pos is .Some(_)
+            let .Some(c) = nbt else { assert false; return }
+            assert c.get_str("CustomName") == .Some("Boss")
+            assert c.get_float("Health") == .Some(40.0f32)
+        },
+        _ => assert false,
+    }
+}
+
+test "gamerule worldborder scoreboard team tag bossbar data" {
+    match must_parse("/gamerule keep_inventory true") {
+        .Gamerule { name, value } => {
+            assert name == "keep_inventory"
+            assert value == .Some("true")
+        },
+        _ => assert false,
+    }
+    assert must_parse("/worldborder get") is .WorldBorder(.Get)
+    match must_parse("/worldborder set 500 30") {
+        .WorldBorder(.Set { size, time_sec }) => {
+            assert size == 500.0 && time_sec == 30u64
+        },
+        _ => assert false,
+    }
+    match must_parse("/worldborder add -50 10") {
+        .WorldBorder(.Add { delta, time_sec }) => {
+            assert delta == -50.0 && time_sec == 10u64
+        },
+        _ => assert false,
+    }
+    match must_parse("/worldborder center ~10 ~-10") {
+        .WorldBorder(.Center { x, z }) => {
+            assert x.mode == CoordMode.Relative && z.value == -10.0
+        },
+        _ => assert false,
+    }
+    match must_parse("/worldborder damage amount 0.5") {
+        .WorldBorder(.DamageAmount(v)) => assert v == 0.5,
+        _ => assert false,
+    }
+    match must_parse("/worldborder damage buffer 5") {
+        .WorldBorder(.DamageBuffer(v)) => assert v == 5.0,
+        _ => assert false,
+    }
+    match must_parse("/worldborder warning distance 16") {
+        .WorldBorder(.WarningDistance(v)) => assert v == 16,
+        _ => assert false,
+    }
+    match must_parse("/worldborder warning time 15") {
+        .WorldBorder(.WarningTime(v)) => assert v == 15,
+        _ => assert false,
+    }
+
+    // Scoreboard objectives & players including all 9 operations
+    assert must_parse("/scoreboard objectives list") is .Scoreboard(.ObjectivesList)
+    match must_parse("/scoreboard objectives add kills playerKillCount Kills") {
+        .Scoreboard(.ObjectivesAdd { name, criterion, display }) => {
+            assert name == "kills" && criterion == "playerKillCount" && display == .Some("Kills")
+        },
+        _ => assert false,
+    }
+    match must_parse("/scoreboard objectives remove kills") {
+        .Scoreboard(.ObjectivesRemove(n)) => assert n == "kills",
+        _ => assert false,
+    }
+    match must_parse("/scoreboard objectives setdisplay sidebar kills") {
+        .Scoreboard(.ObjectivesSetDisplay { slot, objective }) => {
+            assert slot == "sidebar" && objective == .Some("kills")
+        },
+        _ => assert false,
+    }
+    assert must_parse("/scoreboard players get @s kills") is .Scoreboard(.PlayersGet { .. })
+    assert must_parse("/scoreboard players set @a kills 3") is .Scoreboard(.PlayersSet { .. })
+    assert must_parse("/scoreboard players add @s kills 1") is .Scoreboard(.PlayersAdd { .. })
+    assert must_parse("/scoreboard players remove @s kills 1") is .Scoreboard(.PlayersRemove { .. })
+    assert must_parse("/scoreboard players reset @s kills") is .Scoreboard(.PlayersReset { .. })
+    let ops = [
+        ("+=", ScoreOp.Add),
+        ("-=", ScoreOp.Sub),
+        ("*=", ScoreOp.Mul),
+        ("/=", ScoreOp.Div),
+        ("%=", ScoreOp.Mod),
+        ("=", ScoreOp.Assign),
+        ("<", ScoreOp.Min),
+        (">", ScoreOp.Max),
+        ("><", ScoreOp.Swap),
+    ]
+    for i in 0..ops.len() {
+        let (tok, expected) = ops[i]
+        match must_parse("/scoreboard players operation @s a $tok @p b") {
+            .Scoreboard(.PlayersOperation { op, .. }) => assert op == expected,
+            _ => assert false,
+        }
+    }
+
+    // Team
+    assert must_parse("/team list") is .Team(.List)
+    match must_parse("/team add red") {
+        .Team(.Add { name, .. }) => assert name == "red",
+        _ => assert false,
+    }
+    match must_parse("/team remove red") {
+        .Team(.Remove(n)) => assert n == "red",
+        _ => assert false,
+    }
+    assert must_parse("/team join red @p") is .Team(.Join { .. })
+    assert must_parse("/team leave @p") is .Team(.Leave(_))
+    match must_parse("/team empty red") {
+        .Team(.Empty(n)) => assert n == "red",
+        _ => assert false,
+    }
+    match must_parse("/team option red friendlyFire false") {
+        .Team(.Option { team, key, value }) => {
+            assert team == "red" && key == "friendlyFire" && value == "false"
+        },
+        _ => assert false,
+    }
+
+    // Tag
+    assert must_parse("/tag @a add uhc") is .Tag(.Add { .. })
+    assert must_parse("/tag @a remove uhc") is .Tag(.Remove { .. })
+    assert must_parse("/tag @s list") is .Tag(.List(_))
+
+    // Bossbar
+    match must_parse("/bossbar add match:timer Match Timer") {
+        .Bossbar(.Add { id, name }) => assert id == "match:timer" && name == "Match Timer",
+        _ => assert false,
+    }
+    match must_parse("/bossbar remove match:timer") {
+        .Bossbar(.Remove(id)) => assert id == "match:timer",
+        _ => assert false,
+    }
+    assert must_parse("/bossbar list") is .Bossbar(.List)
+    assert must_parse("/bossbar get match:timer value") is .Bossbar(.Get { .. })
+    assert must_parse("/bossbar set match:timer color red") is .Bossbar(.Set { .. })
+
+    // Data
+    assert must_parse("/data get entity @s Health") is .Data(.GetEntity { .. })
+    assert must_parse("/data get block ~ ~-1 ~ Items") is .Data(.GetBlock { .. })
+    assert must_parse("/data get storage game:state phase") is .Data(.GetStorage { .. })
+    match must_parse("/data merge storage game:state {phase:2,active:true}") {
+        .Data(.MergeStorage { id, nbt }) => {
+            assert id == "game:state"
+            assert nbt.get_int("phase") == .Some(2)
+            assert nbt.get_bool("active") == .Some(true)
+        },
+        _ => assert false,
+    }
+    assert must_parse("/data remove storage game:state phase") is .Data(.RemoveStorage { .. })
+}
+
+test "execute chains time weather gamemode effect and utility commands" {
+    match must_parse("/execute as @a[tag=uhc,distance=..50] at @s if score @s kills matches 1.. run tp @s ~ ~5 ~") {
+        .Execute(chain) => {
+            assert chain.subcommands.len() == 3u64
+            assert chain.subcommands[0u64] is .As(_)
+            assert chain.subcommands[1u64] is .At(_)
+            assert chain.subcommands[2u64] is .IfScoreMatches { .. }
+            assert chain.run_raw == .Some("tp @s ~ ~5 ~")
+        },
+        _ => assert false,
+    }
+
+    match must_parse("/execute in minecraft:the_nether positioned 10 64 20 unless entity @e[type=pig] if block ~ ~-1 ~ stone run say hi") {
+        .Execute(chain) => {
+            assert chain.subcommands.len() == 4u64
+            assert chain.run_raw == .Some("say hi")
+        },
+        _ => assert false,
+    }
+
+    assert must_parse("/scoreboard players get #global counter") is .Scoreboard(.PlayersGet { .. })
+    assert must_parse("/scoreboard players set #global counter 7") is .Scoreboard(.PlayersSet { .. })
+    assert must_parse("/scoreboard players operation @s a += #global b") is .Scoreboard(.PlayersOperation { .. })
+    assert_parse_err("/scoreboard players get # counter")
+    // Reject invalid tail command and excessive nesting
+    assert_parse_err("/execute as @s run nonexistent_cmd")
+    let deep = "execute as @s run "
+    let nested = std.bytes.Bytes.new()
+    for _ in 0..17 {
+        nested.push_str(deep)
+    }
+    nested.push_str("seed")
+    assert_parse_err(nested.into_str_lossy())
+
+    // Cap single-command /execute subcommand count (<= 64 allowed, 65 rejected)
+    let ok_chain = std.bytes.Bytes.new()
+    ok_chain.push_str("/execute ")
+    for _ in 0..64 {
+        ok_chain.push_str("as @a ")
+    }
+    ok_chain.push_str("run seed")
+    match must_parse(ok_chain.into_str_lossy()) {
+        .Execute(chain) => assert chain.subcommands.len() == 64u64,
+        _ => assert false,
+    }
+    let bad_chain = std.bytes.Bytes.new()
+    bad_chain.push_str("/execute ")
+    for _ in 0..65 {
+        bad_chain.push_str("as @a ")
+    }
+    bad_chain.push_str("run seed")
+    assert_parse_err(bad_chain.into_str_lossy())
+
+    // Fake score holder inside /execute if score
+    assert must_parse("/execute if score #global counter matches 1.. run seed") is .Execute(_)
+    assert must_parse("/execute if score #global a = #other b run seed") is .Execute(_)
+
+    // Time, weather, gamemode, kill, clear, effect, misc
+    match must_parse("/time set day") {
+        .Time(.SetMarker(marker)) => assert marker == "minecraft:day",
+        _ => assert false,
+    }
+    match must_parse("/time set midnight") {
+        .Time(.SetMarker(marker)) => assert marker == "minecraft:midnight",
+        _ => assert false,
+    }
+    match must_parse("/time add 2s") {
+        .Time(.Add(v)) => assert v == 40,
+        _ => assert false,
+    }
+    match must_parse("/time query minecraft:day") {
+        .Time(.Query(q)) => assert q == "minecraft:day",
+        _ => assert false,
+    }
+    match must_parse("/weather clear 10s") {
+        .Weather(.Clear(d)) => assert d == .Some(200u32),
+        _ => assert false,
+    }
+    assert must_parse("/weather rain") is .Weather(.Rain(.None))
+    match must_parse("/weather thunder 1d") {
+        .Weather(.Thunder(d)) => assert d == .Some(24000u32),
+        _ => assert false,
+    }
+    assert must_parse("/gamemode creative @p") is .Gamemode { .. }
+    assert must_parse("/kill @e[type=zombie]") is .Kill(.Some(_))
+    assert must_parse("/clear @s diamond") is .Clear { .. }
+    match must_parse("/effect give @s speed 30 2 true") {
+        .EffectGive { effect, seconds, amplifier, hide_particles, .. } => {
+            assert effect == "minecraft:speed"
+            assert seconds == .Some(30u32)
+            assert !is_effect_infinite(seconds)
+            assert amplifier == 2u8
+            assert hide_particles
+        },
+        _ => assert false,
+    }
+    match must_parse("/effect give @s speed infinite 1") {
+        .EffectGive { effect, seconds, amplifier, .. } => {
+            assert effect == "minecraft:speed"
+            assert seconds == .Some(EFFECT_INFINITE_SECONDS)
+            assert is_effect_infinite(seconds)
+            assert amplifier == 1u8
+        },
+        _ => assert false,
+    }
+    match must_parse("/effect give @s speed") {
+        .EffectGive { seconds, .. } => {
+            assert seconds.is_none()
+            assert !is_effect_infinite(seconds)
+        },
+        _ => assert false,
+    }
+    assert must_parse("/effect clear @s") is .EffectClear { .. }
+    assert must_parse("/seed") is .Seed
+    match must_parse("/say Hello world!") {
+        .Say(msg) => assert msg == "Hello world!",
+        _ => assert false,
+    }
+    assert must_parse("/list") is .List
+    assert must_parse("/stop") is .Stop
+    assert must_parse("/save-all") is .SaveAll
+
+    // Reject invalid syntax across commands
+    assert_parse_err("")
+    assert_parse_err("/")
+    assert_parse_err("/doesnotexist")
+    assert_parse_err("/setblock ~10 ~-2 ^3 stone")
+    assert_parse_err("/seed extra")
+    assert_parse_err("/give @p diamond 0")
+    assert_parse_err("/worldborder set 0")
+    assert_parse_err("/data merge storage x:y not_nbt")
+    assert_parse_err("/summon zombie ~ ~ ~ {unclosed")
+}
+
+test "tab completion and Brigadier command tree descriptor" {
+    let tree = build_command_tree()
+    assert tree.kind == CommandNodeKind.Root
+    assert tree.children.len() >= 25u64
+
+    let s_root = suggest_completions("/ti")
+    assert s_root.contains("tick") && s_root.contains("time")
+
+    let s_tick = suggest_completions("/tick ")
+    assert s_tick.contains("freeze") && s_tick.contains("sprint") && s_tick.contains("step")
+
+    let s_gm = suggest_completions("/gamemode s")
+    assert s_gm.contains("spectator") && s_gm.contains("survival") && !s_gm.contains("creative")
+
+    let s_sel = suggest_completions("/give @")
+    assert s_sel.contains("@a") && s_sel.contains("@e") && s_sel.contains("@p") && s_sel.contains("@r") && s_sel.contains("@s")
+
+    let s_exec = suggest_completions("/execute as @a run ti")
+    assert s_exec.contains("tick") && s_exec.contains("time")
+
+    let s_sb = suggest_completions("/scoreboard players operation @s a ")
+    assert s_sb.contains("+=") && s_sb.contains("><")
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood VM fuzz test: arbitrary untrusted input must NEVER trap
+// ---------------------------------------------------------------------------
+
+test "fuzz parse_command selector and suggest_completions never trap" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let raw_bytes = random.bytes(80u64)
+    let out = std.bytes.Bytes.with_capacity(80u64)
+    let vocab = " /@[]{},:=~^.-+!0123456789abcdefgilmnopqrstuwxyz_\"'\\{}:*><%?\n"
+    for i in 0..raw_bytes.len() {
+        let idx = (raw_bytes[i].to_u64()) % vocab.len()
+        out.push_byte(vocab.byte(idx))
+    }
+    let s = out.into_str_lossy()
+
+    let r1: bool = try {
+        let _ = parse_command(s)?
+        true
+    } catch {
+        ParseError { .. } => false,
+    }
+    let r2: bool = try {
+        let _ = parse_selector_str(s)?
+        true
+    } catch {
+        ParseError { .. } => false,
+    }
+    let sugs = suggest_completions(s)
+    assert (r1 || !r1) && (r2 || !r2) && sugs.len() <= 100u64
+
+    // Also fuzz raw UTF-8 safe decoding path with arbitrary unicode scalar bytes
+    let raw_utf8 = std.bytes.Bytes.new()
+    for i in 0..raw_bytes.len() {
+        let b = raw_bytes[i]
+        if b < 128u8 {
+            raw_utf8.push_byte(b)
+        } else {
+            raw_utf8.push_str("§")
+        }
+    }
+    let us = raw_utf8.into_str_lossy()
+    let r3: bool = try {
+        let _ = parse_command(us)?
+        true
+    } catch {
+        ParseError { .. } => false,
+    }
+    let sugs2 = suggest_completions(us)
+    assert (r3 || !r3) && sugs2.len() <= 100u64
+}
+
+test "NBT paths accept list indexes and compound filters" {
+    let paths: [str; 4] = ["Items[0]", "Offers.Recipes[-1].buy", "Items[{Slot:0b,id:\"minecraft:stone\"}].count", "a[0][1]"]
+    let steps: [u64; 4] = [2, 4, 3, 3]
+    for i in 0..4 {
+        let parsed = parse_nbt_path(paths[i]) catch { _ => { assert false; return } }
+        assert parsed.steps.len() == steps[i]
+    }
+}
+
+test "parse /place structure and /place template" {
+    let p1 = parse_command("place structure minecraft:bastion_remnant") catch { _ => { assert false; return } }
+    match p1 {
+        .Place(.Structure { id, pos }) => {
+            assert id == "minecraft:bastion_remnant"
+            assert pos is .None
+        },
+        _ => assert false,
+    }
+
+    let p2 = parse_command("/place structure fortress ~10 ~ ~-5") catch { _ => { assert false; return } }
+    match p2 {
+        .Place(.Structure { id, pos }) => {
+            assert id == "minecraft:fortress"
+            assert pos is .Some(_)
+        },
+        _ => assert false,
+    }
+
+    let p3 = parse_command("place template igloo/top 10 64 -20 clockwise_90 left_right 0.75 -42") catch { _ => { assert false; return } }
+    match p3 {
+        .Place(.Template { id, pos, rotation, mirror, integrity, seed }) => {
+            assert id == "minecraft:igloo/top"
+            assert pos is .Some(_)
+            assert rotation == "clockwise_90"
+            assert mirror == "left_right"
+            assert integrity == 0.75f32
+            assert seed == .Some(-42i64)
+        },
+        _ => assert false,
+    }
+
+    let bad_rot: bool = try { let _ = parse_command("place template igloo/top 0 64 0 spin")?; false } catch { ParseError { .. } => true }
+    assert bad_rot
+    let bad_mir: bool = try { let _ = parse_command("place template igloo/top 0 64 0 none flip")?; false } catch { ParseError { .. } => true }
+    assert bad_mir
+    let bad_int: bool = try { let _ = parse_command("place template igloo/top 0 64 0 none none 1.5")?; false } catch { ParseError { .. } => true }
+    assert bad_int
+}
+
+test "parse /forceload with negative, relative, range, and remove all" {
+    let f1 = parse_command("forceload add -32 -16 15 31") catch { _ => { assert false; return } }
+    match f1 {
+        .Forceload(.Add { x1, z1, x2, z2 }) => {
+            assert x1 == -32 && z1 == -16 && x2 == 15 && z2 == 31
+        },
+        _ => assert false,
+    }
+
+    let f2 = parse_command("forceload add ~ ~ ~16 ~-16") catch { _ => { assert false; return } }
+    match f2 {
+        .ForceloadRel(.Add { x1, z1, x2, z2 }) => {
+            assert x1.mode == CoordMode.Relative && z1.mode == CoordMode.Relative
+            assert x2.value == 16.0 && z2.value == -16.0
+        },
+        _ => assert false,
+    }
+
+    let f3 = parse_command("forceload query ~-8 ~4") catch { _ => { assert false; return } }
+    match f3 {
+        .ForceloadRel(.QueryPos { x, z }) => {
+            assert x.mode == CoordMode.Relative && x.value == -8.0
+            assert z.mode == CoordMode.Relative && z.value == 4.0
+        },
+        _ => assert false,
+    }
+
+    let f4 = parse_command("forceload remove all") catch { _ => { assert false; return } }
+    assert f4 is .Forceload(.RemoveAll)
+
+    let bad_local: bool = try { let _ = parse_command("forceload add ^ ^")?; false } catch { ParseError { .. } => true }
+    assert bad_local
+}

@@ -1,0 +1,2082 @@
+/// Unit tests for xb_proto: wire primitives, UUIDv3, framing, zero-alloc budget,
+/// RFC 4231 HMAC-SHA256, Velocity Modern Forwarding v1..v4, and MC 26.4 protocol 778 packets.
+namespace xb_proto
+
+priv fn hex_of(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        out.push_hex(bytes[i].to_u64(), 2, .Lower)
+    }
+    out.into_str_lossy()
+}
+
+priv fn repeat_byte(b: u8, n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n {
+        v.push(b)
+    }
+    v
+}
+
+test "uuid_v3_offline_player_vectors" {
+    let notch = Uuid.offline_player("Notch")
+    assert notch.to_dashed_str() == "b50ad385-829d-3141-a216-7e7d7539ba7f"
+
+    let steve = Uuid.offline_player("Steve")
+    assert steve.to_dashed_str() == "5627dd98-e6be-3c21-b8a8-e92344183641"
+
+    let bytes = notch.to_bytes()
+    let rt = Uuid.from_bytes(bytes)?
+    assert rt == notch
+}
+
+test "varint_and_varlong_edges" {
+    let vals: [i32; 9] = [0, 1, 127, 128, 255, 2147483647, -1, -2147483648, 0x0F0F0F0F]
+    for i in 0..9 {
+        let v = vals[i]
+        let w = PacketWriter.new()
+        w.write_varint(v)
+        assert w.len() == varint_size(v)
+        let r = PacketReader.new(w.view_of())
+        let got = r.read_varint()?
+        assert got == v
+        assert r.is_empty()
+    }
+
+    // MC exact encoding of -1: 5 bytes [0xFF, 0xFF, 0xFF, 0xFF, 0x0F]
+    let wneg = PacketWriter.new()
+    wneg.write_varint(-1)
+    let nv = wneg.view_of()
+    assert nv.len() == 5
+    assert nv[0] == 0xFF && nv[1] == 0xFF && nv[2] == 0xFF && nv[3] == 0xFF && nv[4] == 0x0F
+
+    // 6-byte continuation must fail VarIntTooLong
+    let bad: [u8; 6] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]
+    let rb = PacketReader.new(bad)
+    let err: Option<ProtoError> = try {
+        let _ = rb.read_varint()?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert err is .Some(ProtoError.VarIntTooLong)
+
+    // VarLong edges
+    let lvals: [i64; 6] = [0, 1, 127, 128, -1, 9223372036854775807]
+    for i in 0..6 {
+        let v = lvals[i]
+        let w = PacketWriter.new()
+        w.write_varlong(v)
+        assert w.len() == varlong_size(v)
+        let r = PacketReader.new(w.view_of())
+        let got = r.read_varlong()?
+        assert got == v
+        assert r.is_empty()
+    }
+}
+
+test "primitives_positions_utf16_bitset_and_text" {
+    let w = PacketWriter.new()
+    w.write_u8(0xAB)
+    w.write_i8(-42)
+    w.write_bool(true)
+    w.write_i16_be(-12345)
+    w.write_u16_be(54321)
+    w.write_i32_be(-987654)
+    w.write_i64_be(-1234567890123)
+    w.write_f32_be(3.25)
+    w.write_f64_be(-123.456789)
+    let bp = xb_math.BlockPos.new(-100, -64, 250)
+    w.write_position(bp)
+    let sp = xb_math.SectionPos.new(-7, -4, 15)
+    w.write_section_pos(sp)
+    let cp = xb_math.ChunkPos.new(-12, 34)
+    w.write_chunk_pos(cp)
+    w.write_angle_byte(90.0)
+    let bs_in: [u8; 4] = [0x05, 0x80, 0x00, 0x00]
+    w.write_bitset(bs_in)
+
+    let comp = xb_nbt.NbtCompound.new()
+    comp.put_int("k", 77)
+    comp.put_str("name", "beichen")
+    w.write_nbt_network(comp)?
+
+    let r = PacketReader.new(w.view_of())
+    assert r.read_u8()? == 0xAB
+    assert r.read_i8()? == -42
+    assert r.read_bool()?
+    assert r.read_i16_be()? == -12345
+    assert r.read_u16_be()? == 54321
+    assert r.read_i32_be()? == -987654
+    assert r.read_i64_be()? == -1234567890123
+    assert r.read_f32_be()? == 3.25
+    assert r.read_f64_be()? == -123.456789
+    assert r.read_position()? == bp
+    assert r.read_section_pos()? == sp
+    assert r.read_chunk_pos()? == cp
+    assert r.read_u8()? == 64
+    let bs_out = r.read_bitset()?
+    assert bs_out.len() == 2 && bs_out[0] == 0x05 && bs_out[1] == 0x80
+    let nbt_out = r.read_nbt_network()?
+    assert (nbt_out.get_int("k") ?? 0) == 77
+    assert (nbt_out.get_str("name") ?? "") == "beichen"
+    assert r.is_empty()
+
+    // UTF-16 code unit cap: 4-byte emoji counts as 2 UTF-16 code units
+    let ws = PacketWriter.new()
+    ws.write_str("a\u{1F600}")
+    let emoji_bytes = ws.view_of()
+    let rs_ok = PacketReader.new(emoji_bytes)
+    assert rs_ok.read_str(3)? == "a\u{1F600}"
+    let rs_bad = PacketReader.new(emoji_bytes)
+    let len_err: Option<ProtoError> = try {
+        let _ = rs_bad.read_str(2)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert len_err is .Some(ProtoError.StringTooLong)
+
+    // Invalid UTF-8 rejected
+    let bad_utf8: [u8; 3] = [2, 0xFF, 0xFE]
+    let ru = PacketReader.new(bad_utf8)
+    let utf8_err: Option<ProtoError> = try {
+        let _ = ru.read_str(16)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert utf8_err is .Some(ProtoError.InvalidUtf8)
+
+    // TextComponent NBT collapsing + styled + status JSON
+    let plain = TextComponent.plain("hi")
+    assert plain.to_nbt_tag().id() == xb_nbt.TAG_STRING
+
+    let styled = TextComponent.styled("alert", .Some("red"), .Some(true), .Some(false))
+    assert styled.to_nbt_tag().id() == xb_nbt.TAG_COMPOUND
+
+    let json = status_response_json("26.4", PROTOCOL_VERSION, 100, 3, "XBeichen \"test\"")
+    assert json.contains("\"protocol\":778")
+    assert json.contains("\"max\":100")
+    assert json.contains("\"online\":3")
+    assert json.contains("XBeichen \\\"test\\\"")
+}
+
+test "hmac_sha256_rfc4231_vectors" {
+    let key1 = repeat_byte(0x0B, 20)
+    let mac1 = hmac_sha256(key1.view_of(), std.bytes.of_str("Hi There").view_of())
+    assert hex_of(mac1) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+
+    let mac2 = hmac_sha256(
+        std.bytes.of_str("Jefe").view_of(),
+        std.bytes.of_str("what do ya want for nothing?").view_of(),
+    )
+    assert hex_of(mac2) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+    let key3 = repeat_byte(0xAA, 20)
+    let data3 = repeat_byte(0xDD, 50)
+    let mac3 = hmac_sha256(key3.view_of(), data3.view_of())
+    assert hex_of(mac3) == "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+}
+
+priv fn forwarding_err(secret: [u8], payload: [u8]) -> Option<ProtoError> {
+    try {
+        let _ = verify_modern_forwarding(secret, payload)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "velocity_modern_forwarding_v1_v4_and_security" {
+    let secret = std.bytes.of_str("forwarding-secret-key").view_of()
+    let uuid = Uuid.offline_player("Valid_Name")
+    let props: Vec<ProfileProperty> = [
+        ProfileProperty { name: "textures", value: "eyJ0ZXh0dXJlcyI6e319", signature: .Some("sig123") },
+    ]
+
+    // v1 round-trip
+    let p1 = build_modern_forwarding_payload(secret, 1, "198.51.100.7:4000", uuid, "Valid_Name", props.view_of())
+    let prof1 = verify_modern_forwarding(secret, p1.view_of())?
+    assert prof1.uuid == uuid
+    assert prof1.name == "Valid_Name"
+    assert prof1.forwarded_addr == "198.51.100.7:4000"
+    assert prof1.properties.len() == 1
+    assert prof1.properties[0].name == "textures"
+    assert prof1.properties[0].signature == .Some("sig123")
+
+    // v4 round-trip
+    let p4 = build_modern_forwarding_payload(secret, 4, "203.0.113.12", uuid, "Valid_Name", props.view_of())
+    let prof4 = verify_modern_forwarding(secret, p4.view_of())?
+    assert prof4.uuid == uuid && prof4.name == "Valid_Name" && prof4.forwarded_addr == "203.0.113.12"
+
+    // Tampered MAC rejected
+    let bad_mac = p4.clone()
+    bad_mac[0] = bad_mac[0] ^ 0x01
+    assert forwarding_err(secret, bad_mac.view_of()) is .Some(ProtoError.InvalidForwarding)
+
+    // Tampered body rejected
+    let bad_body = p4.clone()
+    let last_idx = bad_body.len() - 1
+    bad_body[last_idx] = bad_body[last_idx] ^ 0xFF
+    assert forwarding_err(secret, bad_body.view_of()) is .Some(ProtoError.InvalidForwarding)
+
+    // Empty secret and short payload rejected
+    assert forwarding_err([], p4.view_of()) is .Some(ProtoError.InvalidForwarding)
+    assert forwarding_err(secret, p4.view_of()[0..10]) is .Some(ProtoError.InvalidForwarding)
+
+    // Invalid username rejected even when validly signed
+    let bad_name_p = build_modern_forwarding_payload(secret, 4, "127.0.0.1", uuid, "bad name!", [])
+    assert forwarding_err(secret, bad_name_p.view_of()) is .Some(ProtoError.InvalidForwarding)
+
+    // Property truncation: 20 properties -> kept first 16
+    let many: Vec<ProfileProperty> = []
+    for i in 0..20 {
+        many.push(ProfileProperty { name: "prop$i", value: "v", signature: .None })
+    }
+    let pmany = build_modern_forwarding_payload(secret, 4, "127.0.0.1", uuid, "Valid_Name", many.view_of())
+    let prof_many = verify_modern_forwarding(secret, pmany.view_of())?
+    assert prof_many.properties.len() == 16
+    assert prof_many.properties[0].name == "prop0"
+    assert prof_many.properties[15].name == "prop15"
+
+    // >64 properties rejected
+    let too_many: Vec<ProfileProperty> = []
+    for i in 0..65 {
+        too_many.push(ProfileProperty { name: "p$i", value: "v", signature: .None })
+    }
+    let p65 = build_modern_forwarding_payload(secret, 4, "127.0.0.1", uuid, "Valid_Name", too_many.view_of())
+    assert forwarding_err(secret, p65.view_of()) is .Some(ProtoError.InvalidForwarding)
+}
+
+test "framing_uncompressed_and_compressed_roundtrips" {
+    let cs = std.compress.deflate.CompressScratch.new()
+    let ins = std.compress.deflate.InflateScratch.new()
+    let raw_out: Vec<u8> = Vec.with_capacity(2048)
+
+    // Uncompressed round-trip + incomplete prefix check
+    let out = std.bytes.Bytes.with_capacity(256)
+    let payload: [u8; 4] = [1, 2, 3, 4]
+    frame_packet(0x42, payload, -1, mut cs, mut out)?
+    let wire = out.view_of()
+    assert wire[0] == 5
+
+    let inc = unframe_packet(wire[0..3], 0, -1, mut ins, mut raw_out)?
+    assert inc.is_none()
+
+    let .Some(f) = unframe_packet(wire, 0, -1, mut ins, mut raw_out)? else {
+        assert false
+        return
+    }
+    assert f.packet_id == 0x42 && !f.in_raw_out && f.bytes_consumed == wire.len()
+    let pv = f.payload_view(wire, raw_out.view_of())
+    assert pv.len() == 4 && pv[0] == 1 && pv[3] == 4
+
+    // Below-threshold + above-threshold compressed round-trip (threshold = 16)
+    out.clear()
+    let small: [u8; 2] = [9, 8]
+    let big = repeat_byte(7, 500)
+    frame_packet(0x10, small, 16, mut cs, mut out)?
+    frame_packet(0x11, big.view_of(), 16, mut cs, mut out)?
+
+    let cwire = out.view_of()
+    let .Some(f1) = unframe_packet(cwire, 0, 16, mut ins, mut raw_out)? else {
+        assert false
+        return
+    }
+    assert f1.packet_id == 0x10 && !f1.in_raw_out
+    let p1v = f1.payload_view(cwire, raw_out.view_of())
+    assert p1v.len() == 2 && p1v[0] == 9 && p1v[1] == 8
+
+    let .Some(f2) = unframe_packet(cwire, f1.bytes_consumed, 16, mut ins, mut raw_out)? else {
+        assert false
+        return
+    }
+    assert f2.packet_id == 0x11 && f2.in_raw_out
+    let p2v = f2.payload_view(cwire, raw_out.view_of())
+    assert p2v.len() == 500 && p2v[0] == 7 && p2v[499] == 7
+    assert f1.bytes_consumed + f2.bytes_consumed == cwire.len()
+
+    // Corrupt zlib rejected
+    let bad_comp = cwire[f1.bytes_consumed..cwire.len()]
+    let corrupt: Vec<u8> = []
+    for i in 0..bad_comp.len() {
+        corrupt.push(bad_comp[i])
+    }
+    let ci = corrupt.len() - 1
+    corrupt[ci] = corrupt[ci] ^ 0xFF
+    let decomp_err: Option<ProtoError> = try {
+        let _ = unframe_packet(corrupt.view_of(), 0, 16, mut ins, mut raw_out)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert decomp_err is .Some(ProtoError.DecompressError)
+
+    // Large 20 KiB payload crossing growth boundaries
+    out.clear()
+    let huge = repeat_byte(0x5A, 20_000)
+    let raw_tmp: Vec<u8> = Vec.with_capacity(20_100)
+    let comp_tmp: Vec<u8> = Vec.with_capacity(4096)
+    frame_packet_with_bufs(0x2F, huge.view_of(), 256, 2, mut cs, mut raw_tmp, mut comp_tmp, mut out)?
+    let hwire = out.view_of()
+    let .Some(fh) = unframe_packet(hwire, 0, 256, mut ins, mut raw_out)? else {
+        assert false
+        return
+    }
+    assert fh.packet_id == 0x2F && fh.in_raw_out && fh.payload_len == 20_000
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bench_frame_unframe_zero_alloc(
+    payload: [u8],
+    mut cs: std.compress.deflate.CompressScratch,
+    mut ins: std.compress.deflate.InflateScratch,
+    mut out: std.bytes.Bytes,
+    mut raw_out: Vec<u8>,
+) -> i32 fails { ProtoError } {
+    out.clear()
+    frame_packet(0x2E, payload, -1, mut cs, mut out)?
+    let opt = unframe_packet(out.view_of(), 0, -1, mut ins, mut raw_out)?
+    let .Some(f) = opt else { fail .UnexpectedEof }
+    f.packet_id
+}
+
+test "uncompressed_frame_unframe_zero_alloc_budget" {
+    let cs = std.compress.deflate.CompressScratch.new()
+    let ins = std.compress.deflate.InflateScratch.new()
+    let out = std.bytes.Bytes.with_capacity(128)
+    let raw_out: Vec<u8> = Vec.with_capacity(64)
+    let payload: [u8; 8] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+    let pid = bench_frame_unframe_zero_alloc(payload, mut cs, mut ins, mut out, mut raw_out)?
+    assert pid == 0x2E
+}
+
+test "handshake_status_login_packet_roundtrips" {
+    let w = PacketWriter.new()
+
+    let intent = Intention {
+        protocol_version: PROTOCOL_VERSION,
+        server_address: "play.example.com?foo=bar",
+        server_port: 25565,
+        next_state: INTENT_LOGIN,
+    }
+    intent.encode(mut w)
+    let r = PacketReader.new(w.view_of())
+    assert Intention.decode(mut r)? == intent && r.is_empty()
+
+    w.clear()
+    StatusRequest {}.encode(mut w)
+    let r2 = PacketReader.new(w.view_of())
+    let _ = StatusRequest.decode(mut r2)
+    assert r2.is_empty()
+
+    w.clear()
+    let sr = StatusResponse { status_json: status_response_json("26.4", 778, 20, 1, "hi") }
+    sr.encode(mut w)
+    let r3 = PacketReader.new(w.view_of())
+    assert StatusResponse.decode(mut r3)? == sr && r3.is_empty()
+
+    w.clear()
+    let pr = PingRequest { time: 1734900000123 }
+    pr.encode(mut w)
+    let r4 = PacketReader.new(w.view_of())
+    assert PingRequest.decode(mut r4)? == pr && r4.is_empty()
+
+    w.clear()
+    let pong = PongResponse { time: 1734900000123 }
+    pong.encode(mut w)
+    let r5 = PacketReader.new(w.view_of())
+    assert PongResponse.decode(mut r5)? == pong && r5.is_empty()
+
+    let uid = Uuid.offline_player("Steve")
+    w.clear()
+    let hello = Hello { name: "Steve", uuid: uid }
+    hello.encode(mut w)
+    let r6 = PacketReader.new(w.view_of())
+    assert Hello.decode(mut r6)? == hello && r6.is_empty()
+
+    w.clear()
+    let cqa = CustomQueryAnswer { msg_id: 7, payload: .Some([1, 2, 3]) }
+    cqa.encode(mut w)
+    let r7 = PacketReader.new(w.view_of())
+    assert CustomQueryAnswer.decode(mut r7)? == cqa && r7.is_empty()
+
+    w.clear()
+    let cqa_none = CustomQueryAnswer { msg_id: 8, payload: .None }
+    cqa_none.encode(mut w)
+    let r8 = PacketReader.new(w.view_of())
+    assert CustomQueryAnswer.decode(mut r8)? == cqa_none && r8.is_empty()
+
+    w.clear()
+    LoginAcknowledged {}.encode(mut w)
+    let r9 = PacketReader.new(w.view_of())
+    let _ = LoginAcknowledged.decode(mut r9)
+    assert r9.is_empty()
+
+    w.clear()
+    let ld = LoginDisconnect { reason_json: TextComponent.colored("banned", "red").to_json() }
+    ld.encode(mut w)
+    let r10 = PacketReader.new(w.view_of())
+    assert LoginDisconnect.decode(mut r10)? == ld && r10.is_empty()
+
+    w.clear()
+    let lf = LoginFinished {
+        uuid: uid,
+        name: "Steve",
+        properties: [ProfileProperty { name: "textures", value: "abc", signature: .Some("sig") }],
+        session_id: Uuid.new(1, 2),
+        options: CONNECTION_OPT_COMPRESSION,
+    }
+    lf.encode(mut w)
+    let r11 = PacketReader.new(w.view_of())
+    assert LoginFinished.decode(mut r11)? == lf && r11.is_empty()
+
+    w.clear()
+    let sc = SetupCompression { threshold: 256 }
+    sc.encode(mut w)
+    let r12 = PacketReader.new(w.view_of())
+    assert SetupCompression.decode(mut r12)? == sc && r12.is_empty()
+
+    w.clear()
+    let cq = CustomQuery { msg_id: 3, channel: VELOCITY_CHANNEL, data: [VELOCITY_REQUESTED_VERSION] }
+    cq.encode(mut w)
+    let r13 = PacketReader.new(w.view_of())
+    assert CustomQuery.decode(mut r13)? == cq && r13.is_empty()
+}
+
+test "config_packet_roundtrips" {
+    let w = PacketWriter.new()
+
+    let cd = ConfigDisconnect { reason: TextComponent.colored("bye", "gold") }
+    cd.encode(mut w)?
+    let r1 = PacketReader.new(w.view_of())
+    assert ConfigDisconnect.decode(mut r1)? == cd && r1.is_empty()
+
+    w.clear()
+    FinishConfiguration {}.encode(mut w)
+    let r2 = PacketReader.new(w.view_of())
+    let _ = FinishConfiguration.decode(mut r2)
+    assert r2.is_empty()
+
+    w.clear()
+    let ka = ConfigKeepAlive { id: 999999 }
+    ka.encode(mut w)
+    let r3 = PacketReader.new(w.view_of())
+    assert ConfigKeepAlive.decode(mut r3)? == ka && r3.is_empty()
+
+    w.clear()
+    let ping = ConfigPing { id: -55 }
+    ping.encode(mut w)
+    let r4 = PacketReader.new(w.view_of())
+    assert ConfigPing.decode(mut r4)? == ping && r4.is_empty()
+
+    w.clear()
+    let pong = ConfigPong { id: -55 }
+    pong.encode(mut w)
+    let r5 = PacketReader.new(w.view_of())
+    assert ConfigPong.decode(mut r5)? == pong && r5.is_empty()
+
+    let nbt_w = PacketWriter.new()
+    let entry_comp = xb_nbt.NbtCompound.new()
+    entry_comp.put_int("height", 384)
+    entry_comp.put_int("min_y", -64)
+    nbt_w.write_nbt_network(entry_comp)?
+    w.clear()
+    let rd = RegistryData {
+        registry_id: "minecraft:dimension_type",
+        entries: [
+            RegistryEntry { entry_id: "minecraft:overworld", data: .Some(nbt_w.into_vec()) },
+            RegistryEntry { entry_id: "minecraft:the_nether", data: .None },
+        ],
+    }
+    rd.encode(mut w)
+    let r6 = PacketReader.new(w.view_of())
+    let rd_rt = RegistryData.decode(mut r6)?
+    assert rd_rt.registry_id == rd.registry_id && rd_rt.entries.len() == 2 && r6.is_empty()
+    assert rd_rt.entries[1].data.is_none()
+    assert rd_rt.entries[0].data.is_some()
+
+    // Verify exact protocol 778 ID for minecraft:update_tags
+    assert CONFIG_CB_UPDATE_TAGS == 14
+    w.clear()
+    let ut = UpdateTags {
+        registries: [
+            RegistryTags {
+                registry: "minecraft:block",
+                tags: [TagEntry { name: "minecraft:logs", ids: [1, 2, 300] }],
+            },
+        ],
+    }
+    ut.encode(mut w)
+    let r7 = PacketReader.new(w.view_of())
+    assert UpdateTags.decode(mut r7)? == ut && r7.is_empty()
+
+    w.clear()
+    let skp = SelectKnownPacks {
+        known_packs: [KnownPack { r#namespace: "minecraft", id: "core", version: "26.4" }],
+    }
+    skp.encode(mut w)
+    let r8 = PacketReader.new(w.view_of())
+    assert SelectKnownPacks.decode_serverbound(mut r8)? == skp && r8.is_empty()
+
+    w.clear()
+    let ci = ClientInformation {
+        language: "en_us",
+        view_distance: 12,
+        chat_visibility: 0,
+        chat_colors: true,
+        model_customisation: 0x7F,
+        main_hand: 1,
+        text_filtering_enabled: false,
+        allows_listing: true,
+        particle_status: 0,
+    }
+    ci.encode(mut w)
+    let r9 = PacketReader.new(w.view_of())
+    assert ClientInformation.decode(mut r9)? == ci && r9.is_empty()
+
+    w.clear()
+    let cr = CookieResponse { key: "minecraft:test", payload: .Some([0xDE, 0xAD]) }
+    cr.encode(mut w)
+    let r10 = PacketReader.new(w.view_of())
+    assert CookieResponse.decode(mut r10)? == cr && r10.is_empty()
+
+    w.clear()
+    let cp = CustomPayload { channel: "minecraft:brand", data: [6, 118, 97, 110, 105, 108, 108, 97] }
+    cp.encode(mut w)
+    let r11 = PacketReader.new(w.view_of())
+    assert CustomPayload.decode(mut r11)? == cp && r11.is_empty()
+}
+
+test "play_clientbound_packet_roundtrips" {
+    let w = PacketWriter.new()
+    let uid = Uuid.offline_player("Steve")
+
+    let ae = AddEntity {
+        id: 42,
+        uuid: uid,
+        entity_type: 15,
+        x: 10.5,
+        y: 64.0,
+        z: -20.25,
+        vx: 0.1,
+        vy: 0.25,
+        vz: -0.05,
+        x_rot: 10,
+        y_rot: 20,
+        y_head_rot: 30,
+        data: 0,
+    }
+    ae.encode(mut w)
+    let r1 = PacketReader.new(w.view_of())
+    let ae_rt = AddEntity.decode(mut r1)?
+    assert r1.is_empty() && ae_rt.id == 42 && ae_rt.uuid == uid && ae_rt.x == 10.5 && std.f64.abs(ae_rt.vy - 0.25) < 0.001
+
+    w.clear()
+    let bu = BlockUpdate { pos: xb_math.BlockPos.new(5, 70, -5), state_id: 1234 }
+    bu.encode(mut w)
+    let r2 = PacketReader.new(w.view_of())
+    assert BlockUpdate.decode(mut r2)? == bu && r2.is_empty()
+
+    w.clear()
+    let cd = ChangeDifficulty { difficulty: 2, locked: true }
+    cd.encode(mut w)
+    let r3 = PacketReader.new(w.view_of())
+    assert ChangeDifficulty.decode(mut r3)? == cd && r3.is_empty()
+
+    w.clear()
+    let cbf = ChunkBatchFinished { batch_size: 16 }
+    cbf.encode(mut w)
+    let r4 = PacketReader.new(w.view_of())
+    assert ChunkBatchFinished.decode(mut r4)? == cbf && r4.is_empty()
+
+    w.clear()
+    ChunkBatchStart {}.encode(mut w)
+    let r5 = PacketReader.new(w.view_of())
+    let _ = ChunkBatchStart.decode(mut r5)
+    assert r5.is_empty()
+
+    w.clear()
+    let pd = PlayDisconnect { reason: TextComponent.plain("kicked") }
+    pd.encode(mut w)?
+    let r6 = PacketReader.new(w.view_of())
+    assert PlayDisconnect.decode(mut r6)? == pd && r6.is_empty()
+
+    w.clear()
+    let eps = EntityPositionSync {
+        id: 7,
+        position: .Linear { x: 1.0, y: 65.0, z: -3.0 },
+        y_rot: 45.0,
+        x_rot: -10.0,
+        y_head_rot: 44.0,
+        on_ground: true,
+    }
+    eps.encode(mut w)
+    let r7 = PacketReader.new(w.view_of())
+    let eps_rt = EntityPositionSync.decode(mut r7)?
+    assert r7.is_empty() && eps_rt.id == 7 && eps_rt.on_ground && eps_rt.y_head_rot == 44.0
+
+    w.clear()
+    let flc = ForgetLevelChunk { pos: xb_math.ChunkPos.new(-3, 9) }
+    flc.encode(mut w)
+    let r8 = PacketReader.new(w.view_of())
+    assert ForgetLevelChunk.decode(mut r8)? == flc && r8.is_empty()
+
+    w.clear()
+    let ge = GameEvent { event: 13, param: 0.0 }
+    ge.encode(mut w)
+    let r9 = PacketReader.new(w.view_of())
+    let ge_rt = GameEvent.decode(mut r9)?
+    assert r9.is_empty() && ge_rt.event == 13 && ge_rt.param == 0.0
+
+    w.clear()
+    let pka = PlayKeepAlive { id: 42424242 }
+    pka.encode(mut w)
+    let r10 = PacketReader.new(w.view_of())
+    assert PlayKeepAlive.decode(mut r10)? == pka && r10.is_empty()
+
+    w.clear()
+    let login = Login {
+        player_id: 1,
+        hardcore: false,
+        levels: ["minecraft:overworld", "minecraft:the_nether"],
+        max_players: 50,
+        chunk_radius: 10,
+        simulation_distance: 8,
+        reduced_debug_info: false,
+        show_death_screen: true,
+        do_limited_crafting: false,
+        common: CommonPlayerSpawnInfo {
+            dimension_type: 0,
+            dimension: "minecraft:overworld",
+            game_type: 0,
+            previous_game_type: .None,
+            is_flat: false,
+            last_death_location: .Some(GlobalPos { dimension: "minecraft:overworld", pos: xb_math.BlockPos.new(1, 64, 2) }),
+            portal_cooldown: 0,
+            sea_level: 63,
+        },
+        online_mode: false,
+        enforces_secure_chat: false,
+    }
+    login.encode(mut w)
+    let r11 = PacketReader.new(w.view_of())
+    assert Login.decode(mut r11)? == login && r11.is_empty()
+
+    w.clear()
+    let mep = MoveEntityPos { entity_id: 10, delta: .Linear { xa: 100, ya: -50, za: 25 }, on_ground: true }
+    mep.encode(mut w)
+    let r12 = PacketReader.new(w.view_of())
+    assert MoveEntityPos.decode(mut r12)? == mep && r12.is_empty()
+
+    w.clear()
+    let mepr = MoveEntityPosRot { entity_id: 10, delta: .Linear { xa: 1, ya: 2, za: 3 }, y_rot: 64, x_rot: 12, on_ground: false }
+    mepr.encode(mut w)
+    let r13 = PacketReader.new(w.view_of())
+    assert MoveEntityPosRot.decode(mut r13)? == mepr && r13.is_empty()
+
+    w.clear()
+    let mer = MoveEntityRot { entity_id: 10, on_ground: true, y_rot: 128, x_rot: 32 }
+    mer.encode(mut w)
+    let r14 = PacketReader.new(w.view_of())
+    assert MoveEntityRot.decode(mut r14)? == mer && r14.is_empty()
+
+    w.clear()
+    let pa = PlayerAbilities { invulnerable: true, flying: false, can_fly: true, instabuild: false, flying_speed: 0.05, walking_speed: 0.1 }
+    pa.encode(mut w)
+    let r15 = PacketReader.new(w.view_of())
+    let pa_rt = PlayerAbilities.decode(mut r15)?
+    assert r15.is_empty() && pa_rt.invulnerable && !pa_rt.flying && pa_rt.can_fly && pa_rt.walking_speed == 0.1
+
+    w.clear()
+    let pir = PlayerInfoRemove { profile_ids: [uid] }
+    pir.encode(mut w)
+    let r16 = PacketReader.new(w.view_of())
+    assert PlayerInfoRemove.decode(mut r16)? == pir && r16.is_empty()
+
+    w.clear()
+    let mask = PI_ADD_PLAYER | PI_UPDATE_GAME_MODE | PI_UPDATE_LISTED | PI_UPDATE_LATENCY | PI_UPDATE_DISPLAY_NAME | PI_UPDATE_HAT
+    let piu = PlayerInfoUpdate {
+        actions_mask: mask,
+        entries: [
+            PlayerInfoEntry {
+                profile_id: uid,
+                name: "Steve",
+                properties: [],
+                game_mode: 1,
+                listed: true,
+                latency: 15,
+                display_name: .Some(TextComponent.colored("Steve", "aqua")),
+                list_order: 0,
+                show_hat: true,
+            },
+        ],
+    }
+    piu.encode(mut w)?
+    let r17 = PacketReader.new(w.view_of())
+    assert PlayerInfoUpdate.decode(mut r17)? == piu && r17.is_empty()
+
+    w.clear()
+    let pp = PlayerPosition {
+        teleport_id: 99,
+        change: PositionMoveRotation { x: 0.5, y: 64.0, z: 0.5, dx: 0.0, dy: 0.0, dz: 0.0, y_rot: 90.0, x_rot: 0.0 },
+        relatives: REL_X | REL_Y_ROT,
+    }
+    pp.encode(mut w)
+    let r18 = PacketReader.new(w.view_of())
+    let pp_rt = PlayerPosition.decode(mut r18)?
+    assert r18.is_empty() && pp_rt.teleport_id == 99 && pp_rt.relatives == (REL_X | REL_Y_ROT) && pp_rt.change.y_rot == 90.0
+
+    w.clear()
+    let re = RemoveEntities { entity_ids: [1, 2, 300] }
+    re.encode(mut w)
+    let r19 = PacketReader.new(w.view_of())
+    assert RemoveEntities.decode(mut r19)? == re && r19.is_empty()
+
+    w.clear()
+    let rh = RotateHead { entity_id: 5, y_head_rot: 200 }
+    rh.encode(mut w)
+    let r20 = PacketReader.new(w.view_of())
+    assert RotateHead.decode(mut r20)? == rh && r20.is_empty()
+
+    w.clear()
+    let sbu = SectionBlocksUpdate {
+        section: xb_math.SectionPos.new(0, 4, -1),
+        changes: [SectionBlockChange { packed_pos: 0x123, state_id: 456 }],
+    }
+    sbu.encode(mut w)
+    let r21 = PacketReader.new(w.view_of())
+    assert SectionBlocksUpdate.decode(mut r21)? == sbu && r21.is_empty()
+
+    w.clear()
+    let sccc = SetChunkCacheCenter { x: -4, z: 12 }
+    sccc.encode(mut w)
+    let r22 = PacketReader.new(w.view_of())
+    assert SetChunkCacheCenter.decode(mut r22)? == sccc && r22.is_empty()
+
+    w.clear()
+    let sdsp = SetDefaultSpawnPosition {
+        respawn: RespawnData {
+            global_pos: GlobalPos { dimension: "minecraft:overworld", pos: xb_math.BlockPos.new(0, 64, 0) },
+            yaw: 180.0,
+            pitch: 0.0,
+        },
+    }
+    sdsp.encode(mut w)
+    let r23 = PacketReader.new(w.view_of())
+    let sdsp_rt = SetDefaultSpawnPosition.decode(mut r23)?
+    assert r23.is_empty() && sdsp_rt.respawn.global_pos == sdsp.respawn.global_pos && sdsp_rt.respawn.yaw == 180.0
+
+    w.clear()
+    let shs = SetHeldSlot { slot: 4 }
+    shs.encode(mut w)
+    let r24 = PacketReader.new(w.view_of())
+    assert SetHeldSlot.decode(mut r24)? == shs && r24.is_empty()
+
+    w.clear()
+    let schat = SystemChat { content: TextComponent.colored("Welcome!", "green"), overlay: false }
+    schat.encode(mut w)?
+    let r25 = PacketReader.new(w.view_of())
+    assert SystemChat.decode(mut r25)? == schat && r25.is_empty()
+
+    w.clear()
+    let te = TeleportEntity {
+        id: 88,
+        change: PositionMoveRotation { x: 1.0, y: 2.0, z: 3.0, dx: 0.0, dy: 0.0, dz: 0.0, y_rot: 0.0, x_rot: 0.0 },
+        relatives: 0,
+        on_ground: true,
+    }
+    te.encode(mut w)
+    let r26 = PacketReader.new(w.view_of())
+    let te_rt = TeleportEntity.decode(mut r26)?
+    assert r26.is_empty() && te_rt.id == 88 && te_rt.on_ground
+}
+
+test "play_serverbound_packet_roundtrips" {
+    let w = PacketWriter.new()
+
+    let at = AcceptTeleportation { id: 12, x: 5.5, y: 64.0, z: -2.5, y_rot: 90.0, x_rot: 15.0 }
+    at.encode(mut w)
+    let r1 = PacketReader.new(w.view_of())
+    let at_rt = AcceptTeleportation.decode(mut r1)?
+    assert r1.is_empty() && at_rt.id == 12 && at_rt.x == 5.5 && at_rt.x_rot == 15.0
+
+    w.clear()
+    let cc = ChatCommand { command: "say hello" }
+    cc.encode(mut w)
+    let r2 = PacketReader.new(w.view_of())
+    assert ChatCommand.decode(mut r2)? == cc && r2.is_empty()
+
+    w.clear()
+    let chat_u = Chat {
+        message: "hello world",
+        timestamp: 1734900000000,
+        salt: 12345,
+        signature: .None,
+        last_seen_offset: 0,
+        last_seen_acknowledged: [1, 2, 3],
+        last_seen_checksum: 0,
+    }
+    chat_u.encode(mut w)
+    let r3 = PacketReader.new(w.view_of())
+    assert Chat.decode(mut r3)? == chat_u && r3.is_empty()
+
+    w.clear()
+    let sig = repeat_byte(0xAA, 256)
+    let chat_s = Chat {
+        message: "signed",
+        timestamp: 1734900000001,
+        salt: -99,
+        signature: .Some(sig),
+        last_seen_offset: 2,
+        last_seen_acknowledged: [0xFF, 0x00, 0x0F],
+        last_seen_checksum: 7,
+    }
+    chat_s.encode(mut w)
+    let r4 = PacketReader.new(w.view_of())
+    assert Chat.decode(mut r4)? == chat_s && r4.is_empty()
+
+    w.clear()
+    let cbr = ChunkBatchReceived { desired_chunks_per_tick: 12.5 }
+    cbr.encode(mut w)
+    let r5 = PacketReader.new(w.view_of())
+    let cbr_rt = ChunkBatchReceived.decode(mut r5)?
+    assert r5.is_empty() && cbr_rt.desired_chunks_per_tick == 12.5
+
+    w.clear()
+    let ka = PlayKeepAliveSb { id: 777 }
+    ka.encode(mut w)
+    let r6 = PacketReader.new(w.view_of())
+    assert PlayKeepAliveSb.decode(mut r6)? == ka && r6.is_empty()
+
+    w.clear()
+    let mp = MovePlayerPos { x: 1.5, y: 64.0, z: -3.5, on_ground: true, horizontal_collision: false }
+    mp.encode(mut w)
+    let r7 = PacketReader.new(w.view_of())
+    let mp_rt = MovePlayerPos.decode(mut r7)?
+    assert r7.is_empty() && mp_rt.x == 1.5 && mp_rt.on_ground && !mp_rt.horizontal_collision
+
+    w.clear()
+    let mpr = MovePlayerPosRot { x: 1.5, y: 64.0, z: -3.5, y_rot: 45.0, x_rot: -20.0, on_ground: false, horizontal_collision: true }
+    mpr.encode(mut w)
+    let r8 = PacketReader.new(w.view_of())
+    let mpr_rt = MovePlayerPosRot.decode(mut r8)?
+    assert r8.is_empty() && mpr_rt.y_rot == 45.0 && !mpr_rt.on_ground && mpr_rt.horizontal_collision
+
+    w.clear()
+    let mr = MovePlayerRot { y_rot: 180.0, x_rot: 30.0, on_ground: true, horizontal_collision: true }
+    mr.encode(mut w)
+    let r9 = PacketReader.new(w.view_of())
+    let mr_rt = MovePlayerRot.decode(mut r9)?
+    assert r9.is_empty() && mr_rt.y_rot == 180.0 && mr_rt.on_ground && mr_rt.horizontal_collision
+
+    w.clear()
+    let ms = MovePlayerStatusOnly { on_ground: false, horizontal_collision: true }
+    ms.encode(mut w)
+    let r10 = PacketReader.new(w.view_of())
+    assert MovePlayerStatusOnly.decode(mut r10)? == ms && r10.is_empty()
+
+    w.clear()
+    PlayerLoaded {}.encode(mut w)
+    let r11 = PacketReader.new(w.view_of())
+    let _ = PlayerLoaded.decode(mut r11)
+    assert r11.is_empty()
+}
+
+test "stage5_packet_id_constants" {
+    assert PLAY_CB_ANIMATE == 3
+    assert PLAY_CB_CONTAINER_CLOSE == 18
+    assert PLAY_CB_CONTAINER_SET_CONTENT == 19
+    assert PLAY_CB_CONTAINER_SET_DATA == 20
+    assert PLAY_CB_CONTAINER_SET_SLOT == 21
+    assert PLAY_CB_COOLDOWN == 23
+    assert PLAY_CB_DAMAGE_EVENT == 26
+    assert PLAY_CB_ENTITY_EVENT == 35
+    assert PLAY_CB_HURT_ANIMATION == 44
+    assert PLAY_CB_OPEN_SCREEN == 61
+    assert PLAY_CB_PLAYER_COMBAT_KILL == 70
+    assert PLAY_CB_REMOVE_MOB_EFFECT == 80
+    assert PLAY_CB_RESPAWN == 85
+    assert PLAY_CB_SET_CURSOR_ITEM == 99
+    assert PLAY_CB_SET_ENTITY_DATA == 102
+    assert PLAY_CB_SET_ENTITY_MOTION == 104
+    assert PLAY_CB_SET_EQUIPMENT == 105
+    assert PLAY_CB_SET_HEALTH == 107
+    assert PLAY_CB_TAKE_ITEM_ENTITY == 128
+    assert PLAY_CB_UPDATE_MOB_EFFECT == 136
+
+    assert PLAY_SB_ATTACK == 1
+    assert PLAY_SB_CLIENT_COMMAND == 12
+    assert PLAY_SB_CONTAINER_CLICK == 18
+    assert PLAY_SB_CONTAINER_CLOSE == 19
+    assert PLAY_SB_INTERACT == 26
+    assert PLAY_SB_PLAYER_ACTION == 41
+    assert PLAY_SB_PLAYER_COMMAND == 42
+    assert PLAY_SB_PLAYER_INPUT == 43
+    assert PLAY_SB_SET_CARRIED_ITEM == 54
+    assert PLAY_SB_USE_ITEM_ON == 66
+    assert PLAY_SB_USE_ITEM == 67
+
+    assert ENTITY_EVENT_DEATH == 3i8
+    assert ENTITY_EVENT_SHIELD_BLOCK == 29i8
+    assert ENTITY_EVENT_SHIELD_BREAK == 30i8
+    assert ENTITY_EVENT_TOTEM == 35i8
+    assert ANIMATE_WAKE_UP == 0u8
+    assert ANIMATE_CRIT == 1u8
+    assert ANIMATE_MAGIC_CRIT == 2u8
+}
+
+test "stage5_play_clientbound_packet_roundtrips" {
+    let w = PacketWriter.new()
+
+    // Animate (3)
+    let anim = Animate { entity_id: 42, action: ANIMATE_CRIT }
+    anim.encode(mut w)
+    let r1 = PacketReader.new(w.view_of())
+    assert Animate.decode(mut r1)? == anim && r1.is_empty()
+
+    // ContainerClose (18)
+    w.clear()
+    let cc = ContainerClose { container_id: 5 }
+    cc.encode(mut w)
+    let r2 = PacketReader.new(w.view_of())
+    assert ContainerClose.decode(mut r2)? == cc && r2.is_empty()
+
+    // WireItemStack exact bytes: empty -> [0], non-empty -> [count, item_id, 0, 0]
+    w.clear()
+    WireItemStack.empty().encode(mut w)
+    assert w.len() == 1 && w.view_of()[0] == 0
+    w.clear()
+    let cobble = WireItemStack.plain(16, 35)
+    cobble.encode(mut w)
+    let cw = w.view_of()
+    assert cw.len() == 4 && cw[0] == 16 && cw[1] == 35 && cw[2] == 0 && cw[3] == 0
+
+    // A truncated component patch fails decoding.
+    let patched_bytes: [u8; 4] = [1, 35, 1, 0]
+    let rp = PacketReader.new(patched_bytes)
+    let patch_err: Option<ProtoError> = try {
+        let _ = WireItemStack.decode(mut rp)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert patch_err is .Some(ProtoError.UnexpectedEof)
+
+    // ContainerSetContent (19)
+    w.clear()
+    let csc = ContainerSetContent {
+        container_id: 0,
+        state_id: 7,
+        items: [WireItemStack.empty(), cobble.clone(), WireItemStack.plain(64, 1)],
+        carried: WireItemStack.plain(3, 300),
+    }
+    csc.encode(mut w)
+    let r3 = PacketReader.new(w.view_of())
+    assert ContainerSetContent.decode(mut r3)? == csc && r3.is_empty()
+
+    // ContainerSetData (20)
+    w.clear()
+    let csd = ContainerSetData { container_id: 3, id: 1, value: 200 }
+    csd.encode(mut w)
+    let r4 = PacketReader.new(w.view_of())
+    assert ContainerSetData.decode(mut r4)? == csd && r4.is_empty()
+
+    // ContainerSetSlot (21)
+    w.clear()
+    let css = ContainerSetSlot { container_id: 0, state_id: 8, slot: 36, stack: cobble.clone() }
+    css.encode(mut w)
+    let r5 = PacketReader.new(w.view_of())
+    assert ContainerSetSlot.decode(mut r5)? == css && r5.is_empty()
+
+    // Cooldown (23)
+    w.clear()
+    let cd = Cooldown { cooldown_group: "minecraft:ender_pearl", duration_ticks: 20 }
+    cd.encode(mut w)
+    let r6 = PacketReader.new(w.view_of())
+    assert Cooldown.decode(mut r6)? == cd && r6.is_empty()
+
+    // DamageEvent (26) with absent cause/direct (-1 -> 0 on wire) and None position
+    w.clear()
+    let de_none = DamageEvent {
+        entity_id: 11,
+        source_type: 5,
+        source_cause_id: -1,
+        source_direct_id: -1,
+        source_position: .None,
+    }
+    de_none.encode(mut w)
+    let dev = w.view_of()
+    assert dev.len() == 5 && dev[0] == 11 && dev[1] == 5 && dev[2] == 0 && dev[3] == 0 && dev[4] == 0
+    let r7 = PacketReader.new(dev)
+    let de_none_rt = DamageEvent.decode(mut r7)?
+    assert r7.is_empty() && de_none_rt.entity_id == 11 && de_none_rt.source_type == 5
+    assert de_none_rt.source_cause_id == -1 && de_none_rt.source_direct_id == -1
+    assert de_none_rt.source_position.is_none()
+
+    // DamageEvent (26) with cause/direct and Some(position)
+    w.clear()
+    let de_pos = DamageEvent {
+        entity_id: 12,
+        source_type: 9,
+        source_cause_id: 4,
+        source_direct_id: 77,
+        source_position: .Some(WireVec3 { x: 1.5, y: 65.0, z: -2.25 }),
+    }
+    de_pos.encode(mut w)
+    let r8 = PacketReader.new(w.view_of())
+    let de_pos_rt = DamageEvent.decode(mut r8)?
+    assert r8.is_empty() && de_pos_rt.source_cause_id == 4 && de_pos_rt.source_direct_id == 77
+    let .Some(pos_rt) = de_pos_rt.source_position else {
+        assert false
+        return
+    }
+    assert pos_rt.x == 1.5 && pos_rt.y == 65.0 && pos_rt.z == -2.25
+
+    // EntityEvent (35): fixed i32_be + i8
+    w.clear()
+    let ee = EntityEvent { entity_id: 300, event_id: ENTITY_EVENT_TOTEM }
+    ee.encode(mut w)
+    assert w.len() == 5
+    let r9 = PacketReader.new(w.view_of())
+    assert EntityEvent.decode(mut r9)? == ee && r9.is_empty()
+
+    // HurtAnimation (44)
+    w.clear()
+    let ha = HurtAnimation { entity_id: 19, yaw: 135.5 }
+    ha.encode(mut w)
+    let r10 = PacketReader.new(w.view_of())
+    let ha_rt = HurtAnimation.decode(mut r10)?
+    assert r10.is_empty() && ha_rt.entity_id == 19 && ha_rt.yaw == 135.5
+
+    // OpenScreen (61)
+    w.clear()
+    let os = OpenScreen {
+        container_id: 2,
+        menu_type: 2,
+        title: TextComponent.colored("Chest", "gold"),
+    }
+    os.encode(mut w)?
+    let r11 = PacketReader.new(w.view_of())
+    assert OpenScreen.decode(mut r11)? == os && r11.is_empty()
+
+    // PlayerCombatKill (70)
+    w.clear()
+    let pck = PlayerCombatKill {
+        player_id: 7,
+        message: TextComponent.styled("Defeated", .Some("red"), .Some(true), .None),
+    }
+    pck.encode(mut w)?
+    let r12 = PacketReader.new(w.view_of())
+    assert PlayerCombatKill.decode(mut r12)? == pck && r12.is_empty()
+
+    // RemoveMobEffect (80)
+    w.clear()
+    let rme = RemoveMobEffect { entity_id: 7, effect_id: 9 }
+    rme.encode(mut w)
+    let r13 = PacketReader.new(w.view_of())
+    assert RemoveMobEffect.decode(mut r13)? == rme && r13.is_empty()
+
+    // Respawn (85)
+    w.clear()
+    let resp = Respawn {
+        common: CommonPlayerSpawnInfo {
+            dimension_type: 0,
+            dimension: "minecraft:overworld",
+            game_type: 0,
+            previous_game_type: .Some(1),
+            is_flat: false,
+            last_death_location: .Some(GlobalPos {
+                dimension: "minecraft:overworld",
+                pos: xb_math.BlockPos.new(10, 64, -20),
+            }),
+            portal_cooldown: 5,
+            sea_level: 63,
+        },
+        data_to_keep: RESPAWN_KEEP_ATTRIBUTE_MODIFIERS | RESPAWN_KEEP_ENTITY_DATA,
+    }
+    resp.encode(mut w)
+    let r14 = PacketReader.new(w.view_of())
+    assert Respawn.decode(mut r14)? == resp && r14.is_empty()
+
+    // SetCursorItem (99)
+    w.clear()
+    let sci = SetCursorItem { contents: cobble.clone() }
+    sci.encode(mut w)
+    let r15 = PacketReader.new(w.view_of())
+    assert SetCursorItem.decode(mut r15)? == sci && r15.is_empty()
+
+    // SetEntityData (102): appends and strips 0xFF terminator
+    w.clear()
+    let sed = SetEntityData { entity_id: 42, raw_entries: [0, 0, 0x20] }
+    sed.encode(mut w)
+    let sed_wire = w.view_of()
+    assert sed_wire[sed_wire.len() - 1] == 0xFF
+    let r16 = PacketReader.new(sed_wire)
+    assert SetEntityData.decode(mut r16)? == sed && r16.is_empty()
+
+    // SetEntityData empty entries -> terminator still written & stripped
+    w.clear()
+    let sed_empty = SetEntityData { entity_id: 1, raw_entries: [] }
+    sed_empty.encode(mut w)
+    let r16e = PacketReader.new(w.view_of())
+    assert SetEntityData.decode(mut r16e)? == sed_empty && r16e.is_empty()
+
+    // SetEntityData missing 0xFF terminator rejected
+    let bad_sed: [u8; 3] = [1, 0, 0]
+    let rb = PacketReader.new(bad_sed)
+    let sed_err: Option<ProtoError> = try {
+        let _ = SetEntityData.decode(mut rb)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert sed_err is .Some(ProtoError.InvalidData(_))
+
+    // SetEntityMotion (104)
+    w.clear()
+    let sem = SetEntityMotion { id: 42, vx: 0.25, vy: 0.42, vz: -0.15 }
+    sem.encode(mut w)
+    let r17 = PacketReader.new(w.view_of())
+    let sem_rt = SetEntityMotion.decode(mut r17)?
+    assert r17.is_empty() && sem_rt.id == 42
+    assert std.f64.abs(sem_rt.vx - 0.25) < 0.001
+    assert std.f64.abs(sem_rt.vy - 0.42) < 0.001
+    assert std.f64.abs(sem_rt.vz + 0.15) < 0.001
+
+    // SetEquipment (105): continuation bit 0x80 on all but last
+    w.clear()
+    let eq = SetEquipment {
+        entity_id: 55,
+        entries: [
+            EquipmentEntry { slot: EQUIP_MAIN_HAND, stack: cobble },
+            EquipmentEntry { slot: EQUIP_HEAD, stack: WireItemStack.plain(1, 800) },
+        ],
+    }
+    eq.encode(mut w)?
+    let eq_wire = w.view_of()
+    assert (eq_wire[1] & 0x80) == 0x80 && (eq_wire[1] & 0x7F) == EQUIP_MAIN_HAND
+    let r18 = PacketReader.new(eq_wire)
+    assert SetEquipment.decode(mut r18)? == eq && r18.is_empty()
+
+    // SetEquipment empty rejected
+    w.clear()
+    let eq_err: Option<ProtoError> = try {
+        SetEquipment { entity_id: 1, entries: [] }.encode(mut w)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert eq_err is .Some(ProtoError.InvalidData(_))
+
+    // SetHealth (107)
+    w.clear()
+    let sh = SetHealth { health: 17.5, food: 18, saturation: 4.25 }
+    sh.encode(mut w)
+    let r19 = PacketReader.new(w.view_of())
+    let sh_rt = SetHealth.decode(mut r19)?
+    assert r19.is_empty() && sh_rt.health == 17.5 && sh_rt.food == 18 && sh_rt.saturation == 4.25
+
+    // TakeItemEntity (128)
+    w.clear()
+    let tie = TakeItemEntity { item_id: 101, player_id: 7, amount: 3 }
+    tie.encode(mut w)
+    let r20 = PacketReader.new(w.view_of())
+    assert TakeItemEntity.decode(mut r20)? == tie && r20.is_empty()
+
+    // UpdateMobEffect (136)
+    w.clear()
+    let flags = MOB_EFFECT_VISIBLE | MOB_EFFECT_SHOW_ICON
+    let ume = UpdateMobEffect {
+        entity_id: 7,
+        effect_id: 21,
+        amplifier: 1,
+        duration_ticks: 2400,
+        flags,
+    }
+    ume.encode(mut w)
+    let r21 = PacketReader.new(w.view_of())
+    assert UpdateMobEffect.decode(mut r21)? == ume && r21.is_empty()
+}
+
+test "stage5_play_serverbound_packet_roundtrips" {
+    let w = PacketWriter.new()
+
+    // Attack (1)
+    let atk = Attack { entity_id: 99 }
+    atk.encode(mut w)
+    let r1 = PacketReader.new(w.view_of())
+    assert Attack.decode(mut r1)? == atk && r1.is_empty()
+
+    // ClientCommand (12)
+    w.clear()
+    let ccmd = ClientCommand { action: CLIENT_CMD_PERFORM_RESPAWN }
+    ccmd.encode(mut w)
+    let r2 = PacketReader.new(w.view_of())
+    assert ClientCommand.decode(mut r2)? == ccmd && r2.is_empty()
+
+    // ContainerClick (18) with HashedStack + HashedPatchMap
+    w.clear()
+    let cclick = ContainerClick {
+        container_id: 2,
+        state_id: 14,
+        slot_num: 3,
+        button_num: 0i8,
+        container_input: CONTAINER_INPUT_PICKUP,
+        changed_slots: [
+            ChangedSlot { slot: 3, stack: .Empty },
+            ChangedSlot {
+                slot: 36,
+                stack: .Item {
+                    item_id: 35,
+                    count: 12,
+                    patch: HashedPatchMap {
+                        added: [HashedComponentEntry { component_id: 4, hash: -123456789 }],
+                        removed: [7, 12],
+                    },
+                },
+            },
+        ],
+        carried_item: .Item {
+            item_id: 35,
+            count: 4,
+            patch: HashedPatchMap.empty(),
+        },
+    }
+    cclick.encode(mut w)
+    let r3 = PacketReader.new(w.view_of())
+    assert ContainerClick.decode(mut r3)? == cclick && r3.is_empty()
+
+    // ContainerCloseSb (19)
+    w.clear()
+    let ccsb = ContainerCloseSb { container_id: 2 }
+    ccsb.encode(mut w)
+    let r4 = PacketReader.new(w.view_of())
+    assert ContainerCloseSb.decode(mut r4)? == ccsb && r4.is_empty()
+
+    // Interact (26)
+    w.clear()
+    let inter = Interact {
+        entity_id: 50,
+        hand: 1,
+        x: 0.2,
+        y: 1.1,
+        z: -0.3,
+        using_secondary_action: true,
+    }
+    inter.encode(mut w)
+    let r5 = PacketReader.new(w.view_of())
+    let inter_rt = Interact.decode(mut r5)?
+    assert r5.is_empty() && inter_rt.entity_id == 50 && inter_rt.hand == 1 && inter_rt.using_secondary_action
+    assert std.f64.abs(inter_rt.x - 0.2) < 0.001
+    assert std.f64.abs(inter_rt.y - 1.1) < 0.001
+    assert std.f64.abs(inter_rt.z + 0.3) < 0.001
+
+    // PlayerAction (41)
+    w.clear()
+    let pa = PlayerAction {
+        action: PLAYER_ACTION_SWAP_ITEM_WITH_OFFHAND,
+        pos: xb_math.BlockPos.new(-5, 64, 12),
+        direction: 3u8,
+        sequence: 17,
+    }
+    pa.encode(mut w)
+    let r6 = PacketReader.new(w.view_of())
+    assert PlayerAction.decode(mut r6)? == pa && r6.is_empty()
+
+    // PlayerCommand (42)
+    w.clear()
+    let pc = PlayerCommand { entity_id: 7, action: PLAYER_CMD_START_SPRINTING, data: 0 }
+    pc.encode(mut w)
+    let r7 = PacketReader.new(w.view_of())
+    assert PlayerCommand.decode(mut r7)? == pc && r7.is_empty()
+
+    // PlayerInput (43)
+    w.clear()
+    let pi = PlayerInput { flags: INPUT_FORWARD | INPUT_JUMP | INPUT_SPRINT }
+    pi.encode(mut w)
+    let r8 = PacketReader.new(w.view_of())
+    assert PlayerInput.decode(mut r8)? == pi && r8.is_empty()
+
+    // SetCarriedItem (54)
+    w.clear()
+    let sci = SetCarriedItem { slot: 8 }
+    sci.encode(mut w)
+    let r9 = PacketReader.new(w.view_of())
+    assert SetCarriedItem.decode(mut r9)? == sci && r9.is_empty()
+
+    // UseItemOn (66)
+    w.clear()
+    let uio = UseItemOn {
+        hand: 0,
+        block_hit: BlockHitResult {
+            pos: xb_math.BlockPos.new(10, 63, -4),
+            direction: 1,
+            cursor_x: 0.5,
+            cursor_y: 1.0,
+            cursor_z: 0.25,
+            inside: false,
+            world_border_hit: true,
+        },
+        sequence: 22,
+    }
+    uio.encode(mut w)
+    let r10 = PacketReader.new(w.view_of())
+    let uio_rt = UseItemOn.decode(mut r10)?
+    assert r10.is_empty() && uio_rt.hand == 0 && uio_rt.sequence == 22
+    assert uio_rt.block_hit.pos == uio.block_hit.pos
+    assert uio_rt.block_hit.direction == 1
+    assert uio_rt.block_hit.cursor_x == 0.5 && uio_rt.block_hit.cursor_y == 1.0 && uio_rt.block_hit.cursor_z == 0.25
+    assert !uio_rt.block_hit.inside && uio_rt.block_hit.world_border_hit
+
+    // UseItem (67)
+    w.clear()
+    let ui = UseItem { hand: 1, sequence: 31, y_rot: -45.25, x_rot: 12.5 }
+    ui.encode(mut w)
+    let r11 = PacketReader.new(w.view_of())
+    let ui_rt = UseItem.decode(mut r11)?
+    assert r11.is_empty() && ui_rt.hand == 1 && ui_rt.sequence == 31
+    assert ui_rt.y_rot == -45.25 && ui_rt.x_rot == 12.5
+}
+
+priv fn recipe_rows_1_2_and_3() -> Vec<Vec<u32>> {
+    let rows: Vec<Vec<u32>> = []
+    let a: Vec<u32> = [1u32, 2u32]
+    rows.push(a)
+    let b: Vec<u32> = [3u32]
+    rows.push(b)
+    rows
+}
+
+priv fn recipe_rows_10_and_11_12() -> Vec<Vec<u32>> {
+    let rows: Vec<Vec<u32>> = []
+    let a: Vec<u32> = [10u32]
+    rows.push(a)
+    let b: Vec<u32> = [11u32, 12u32]
+    rows.push(b)
+    rows
+}
+
+priv fn recipe_rows_1() -> Vec<Vec<u32>> {
+    let rows: Vec<Vec<u32>> = []
+    let a: Vec<u32> = [1u32]
+    rows.push(a)
+    rows
+}
+
+test "protocol_779_play_packet_ids" {
+    assert PLAY_CB_MOVE_MINECART_ALONG_TRACK == 57
+    assert PLAY_CB_MOVE_VEHICLE == 59
+    assert PLAY_CB_PLACE_GHOST_RECIPE == 65
+    assert PLAY_CB_RECIPE_BOOK_ADD == 76
+    assert PLAY_CB_RECIPE_BOOK_REMOVE == 77
+    assert PLAY_CB_RECIPE_BOOK_SETTINGS == 78
+    assert PLAY_CB_SET_PASSENGERS == 110
+    assert PLAY_CB_WAYPOINT == 142
+    assert PLAY_SB_CONTAINER_BUTTON_CLICK == 17
+    assert PLAY_SB_MOVE_VEHICLE == 34
+    assert PLAY_SB_PADDLE_BOAT == 35
+    assert PLAY_SB_RECIPE_BOOK_CHANGE_SETTINGS == 47
+    assert PLAY_SB_RECIPE_BOOK_SEEN_RECIPE == 48
+    assert PLAY_SB_SELECT_TRADE == 52
+    assert PLAY_SB_SET_BEACON == 53
+}
+
+test "vehicle_waypoint_packet_exact_bytes" {
+    let w = PacketWriter.new()
+
+    // SetPassengers: vehicle 12, passengers [3, 300].
+    let sp = SetPassengers { vehicle_id: 12, passenger_ids: [3, 300] }
+    sp.encode(mut w)
+    assert hex_of(w.view_of()) == "0c0203ac02"
+    let r = PacketReader.new(w.view_of())
+    assert SetPassengers.decode(mut r)? == sp && r.is_empty()
+
+    // MoveVehicleCb: (1,2,-1), yRot 90, xRot -45.
+    w.clear()
+    let mvc = MoveVehicleCb { x: 1.0, y: 2.0, z: -1.0, y_rot: 90.0, x_rot: -45.0 }
+    mvc.encode(mut w)
+    assert hex_of(w.view_of()) == "3ff00000000000004000000000000000bff000000000000042b40000c2340000"
+    let r2 = PacketReader.new(w.view_of())
+    assert MoveVehicleCb.decode(mut r2)? == mvc && r2.is_empty()
+
+    // MoveVehicleSb: same fields plus on_ground = true.
+    w.clear()
+    let mvs = MoveVehicleSb { x: 1.0, y: 2.0, z: -1.0, y_rot: 90.0, x_rot: -45.0, on_ground: true }
+    mvs.encode(mut w)
+    assert hex_of(w.view_of()) == "3ff00000000000004000000000000000bff000000000000042b40000c234000001"
+    let r3 = PacketReader.new(w.view_of())
+    assert MoveVehicleSb.decode(mut r3)? == mvs && r3.is_empty()
+
+    // PaddleBoat: left true, right false.
+    w.clear()
+    let pb = PaddleBoat { left: true, right: false }
+    pb.encode(mut w)
+    assert hex_of(w.view_of()) == "0100"
+    let r4 = PacketReader.new(w.view_of())
+    assert PaddleBoat.decode(mut r4)? == pb && r4.is_empty()
+
+    // ContainerButtonClick: container 2, button 5.
+    w.clear()
+    let cbc = ContainerButtonClick { container_id: 2, button_id: 5 }
+    cbc.encode(mut w)
+    assert hex_of(w.view_of()) == "0205"
+    let r5 = PacketReader.new(w.view_of())
+    assert ContainerButtonClick.decode(mut r5)? == cbc && r5.is_empty()
+}
+
+test "waypoint_packet_matches_vanilla_bytes" {
+    let w = PacketWriter.new()
+
+    // TRACK position, UUID 0102..0f10, default style, no color, (100, 64, -3).
+    let track = WaypointPacket {
+        operation: WAYPOINT_OP_TRACK,
+        id_most: 0x0102030405060708,
+        id_least: 0x090a0b0c0d0e0f10,
+        style: "minecraft:default",
+        color: .None,
+        kind: WAYPOINT_KIND_VEC3I,
+        x: 100,
+        y: 64,
+        z: -3,
+        azimuth: 0.0,
+    }
+    track.encode(mut w)
+    assert hex_of(w.view_of()) == "00010102030405060708090a0b0c0d0e0f10116d696e6563726166743a64656661756c7400016440fdffffff0f"
+    let r = PacketReader.new(w.view_of())
+    assert WaypointPacket.decode(mut r)? == track && r.is_empty()
+
+    // UPDATE azimuth with ARGB 0xFF123456 -> RGB bytes 12 34 56.
+    w.clear()
+    let az = WaypointPacket {
+        operation: WAYPOINT_OP_UPDATE,
+        id_most: 0,
+        id_least: 0,
+        style: "minecraft:bowtie",
+        color: .Some(0xFF123456u32),
+        kind: WAYPOINT_KIND_AZIMUTH,
+        x: 0,
+        y: 0,
+        z: 0,
+        azimuth: 90.0,
+    }
+    az.encode(mut w)
+    assert hex_of(w.view_of()) == "020100000000000000000000000000000000106d696e6563726166743a626f77746965011234560342b40000"
+    let r2 = PacketReader.new(w.view_of())
+    // The wire carries RGB only, so the alpha byte does not survive.
+    az.color = .Some(0x123456u32)
+    assert WaypointPacket.decode(mut r2)? == az && r2.is_empty()
+
+    // UNTRACK empty.
+    w.clear()
+    let un = WaypointPacket {
+        operation: WAYPOINT_OP_UNTRACK,
+        id_most: 0,
+        id_least: 1,
+        style: "minecraft:default",
+        color: .None,
+        kind: WAYPOINT_KIND_EMPTY,
+        x: 0,
+        y: 0,
+        z: 0,
+        azimuth: 0.0,
+    }
+    un.encode(mut w)
+    assert hex_of(w.view_of()) == "010100000000000000000000000000000001116d696e6563726166743a64656661756c740000"
+    let r3 = PacketReader.new(w.view_of())
+    assert WaypointPacket.decode(mut r3)? == un && r3.is_empty()
+}
+
+test "recipe_book_packet_exact_bytes" {
+    let w = PacketWriter.new()
+
+    // Shaped 2x1: ingredients [[1,2],[3]], result 5, station 4, category 9, flags 2.
+    let shaped = RecipeBookEntry {
+        display_id: 7,
+        width: 2,
+        height: 1,
+        ingredients: recipe_rows_1_2_and_3(),
+        result_item: 5u32,
+        result_count: 1,
+        station_item: 4u32,
+        category: 9,
+        flags: 2,
+    }
+    shaped.encode(mut w)
+    assert hex_of(w.view_of()) == "07010201020a020401040204030405040400090002"
+    let r = PacketReader.new(w.view_of())
+    assert RecipeBookEntry.decode(mut r)? == shaped && r.is_empty()
+
+    // Shapeless: width 0, result count 3 -> ItemStack slot display.
+    w.clear()
+    let shapeless = RecipeBookEntry {
+        display_id: 1,
+        width: 0,
+        height: 0,
+        ingredients: recipe_rows_10_and_11_12(),
+        result_item: 20u32,
+        result_count: 3,
+        station_item: 0u32,
+        category: 1,
+        flags: 0,
+    }
+    shapeless.encode(mut w)
+    assert hex_of(w.view_of()) == "010002040a0a02040b040c05140300000000010000"
+    let r2 = PacketReader.new(w.view_of())
+    assert RecipeBookEntry.decode(mut r2)? == shapeless && r2.is_empty()
+
+    // RecipeBookAdd wraps one shaped entry, replace = true.
+    w.clear()
+    let add = RecipeBookAdd { entries: [shaped], replace: true }
+    add.encode(mut w)
+    assert hex_of(w.view_of()) == "0107010201020a02040104020403040504040009000201"
+    let r3 = PacketReader.new(w.view_of())
+    assert RecipeBookAdd.decode(mut r3)? == add && r3.is_empty()
+
+    // RecipeBookRemove: [5, 300].
+    w.clear()
+    let rem = RecipeBookRemove { recipes: [5, 300] }
+    rem.encode(mut w)
+    assert hex_of(w.view_of()) == "0205ac02"
+    let r4 = PacketReader.new(w.view_of())
+    assert RecipeBookRemove.decode(mut r4)? == rem && r4.is_empty()
+
+    // RecipeBookSettings: crafting (true,false), furnace (false,true), blast (false,false), smoker (true,true).
+    w.clear()
+    let settings = RecipeBookSettings {
+        crafting: RecipeBookTypeSettings { open: true, filtering: false },
+        furnace: RecipeBookTypeSettings { open: false, filtering: true },
+        blast_furnace: RecipeBookTypeSettings { open: false, filtering: false },
+        smoker: RecipeBookTypeSettings { open: true, filtering: true },
+    }
+    settings.encode(mut w)
+    assert hex_of(w.view_of()) == "0100000100000101"
+    let r5 = PacketReader.new(w.view_of())
+    assert RecipeBookSettings.decode(mut r5)? == settings && r5.is_empty()
+
+    // PlaceGhostRecipe carries only the display; metadata defaults to zero on decode.
+    w.clear()
+    let ghost_entry = RecipeBookEntry {
+        display_id: 0,
+        width: 1,
+        height: 1,
+        ingredients: recipe_rows_1(),
+        result_item: 5u32,
+        result_count: 1,
+        station_item: 4u32,
+        category: 0,
+        flags: 0,
+    }
+    let ghost = PlaceGhostRecipe { container_id: 0, entry: ghost_entry }
+    ghost.encode(mut w)
+    assert hex_of(w.view_of()) == "0001010101040104050404"
+    let r6 = PacketReader.new(w.view_of())
+    let ghost_rt = PlaceGhostRecipe.decode(mut r6)?
+    assert r6.is_empty() && ghost_rt.container_id == 0
+    assert ghost_rt.entry.width == 1 && ghost_rt.entry.height == 1
+    assert ghost_rt.entry.result_item == 5u32 && ghost_rt.entry.station_item == 4u32
+    assert ghost_rt.entry.ingredients.len() == 1 && ghost_rt.entry.ingredients[0].len() == 1
+    assert ghost_rt.entry.ingredients[0][0] == 1u32
+}
+
+test "recipe_book_serverbound_exact_bytes" {
+    let w = PacketWriter.new()
+
+    // RecipeBookChangeSettings: book 1, open, not filtering.
+    let chg = RecipeBookChangeSettings { book_type: 1, is_open: true, is_filtering: false }
+    chg.encode(mut w)
+    assert hex_of(w.view_of()) == "010100"
+    let r = PacketReader.new(w.view_of())
+    assert RecipeBookChangeSettings.decode(mut r)? == chg && r.is_empty()
+
+    // RecipeBookSeenRecipe: display 339.
+    w.clear()
+    let seen = RecipeBookSeenRecipe { recipe: 339 }
+    seen.encode(mut w)
+    assert hex_of(w.view_of()) == "d302"
+    let r2 = PacketReader.new(w.view_of())
+    assert RecipeBookSeenRecipe.decode(mut r2)? == seen && r2.is_empty()
+
+    // SelectTrade: index 7.
+    w.clear()
+    let tr = SelectTrade { item: 7 }
+    tr.encode(mut w)
+    assert hex_of(w.view_of()) == "07"
+    let r3 = PacketReader.new(w.view_of())
+    assert SelectTrade.decode(mut r3)? == tr && r3.is_empty()
+
+    // SetBeacon: primary 5, secondary absent.
+    w.clear()
+    let sb = SetBeacon { primary: .Some(5), secondary: .None }
+    sb.encode(mut w)
+    assert hex_of(w.view_of()) == "010500"
+    let r4 = PacketReader.new(w.view_of())
+    assert SetBeacon.decode(mut r4)? == sb && r4.is_empty()
+
+    // SetBeacon: primary absent, secondary 9.
+    w.clear()
+    let sb2 = SetBeacon { primary: .None, secondary: .Some(9) }
+    sb2.encode(mut w)
+    assert hex_of(w.view_of()) == "000109"
+    let r5 = PacketReader.new(w.view_of())
+    assert SetBeacon.decode(mut r5)? == sb2 && r5.is_empty()
+}
+
+test "recipe_book_add_decodes_vanilla_oracle_body" {
+    // Captured vanilla 26.4.1 recipe_book_add body (packet id stripped):
+    // one crafting_table shaped display, id 339, 2x2 tag ingredients,
+    // result and station item 405, category 3, four crafting requirements,
+    // flags 2, replace true.
+    let body: [u8; 170] = [
+        0x01, 0xd3, 0x02, 0x01, 0x02, 0x02, 0x04, 0x06, 0x00, 0x10, 0x6d, 0x69, 0x6e, 0x65, 0x63, 0x72,
+        0x61, 0x66, 0x74, 0x3a, 0x70, 0x6c, 0x61, 0x6e, 0x6b, 0x73, 0x06, 0x00, 0x10, 0x6d, 0x69, 0x6e,
+        0x65, 0x63, 0x72, 0x61, 0x66, 0x74, 0x3a, 0x70, 0x6c, 0x61, 0x6e, 0x6b, 0x73, 0x06, 0x00, 0x10,
+        0x6d, 0x69, 0x6e, 0x65, 0x63, 0x72, 0x61, 0x66, 0x74, 0x3a, 0x70, 0x6c, 0x61, 0x6e, 0x6b, 0x73,
+        0x06, 0x00, 0x10, 0x6d, 0x69, 0x6e, 0x65, 0x63, 0x72, 0x61, 0x66, 0x74, 0x3a, 0x70, 0x6c, 0x61,
+        0x6e, 0x6b, 0x73, 0x05, 0x95, 0x03, 0x01, 0x00, 0x00, 0x04, 0x95, 0x03, 0x00, 0x03, 0x01, 0x04,
+        0x00, 0x10, 0x6d, 0x69, 0x6e, 0x65, 0x63, 0x72, 0x61, 0x66, 0x74, 0x3a, 0x70, 0x6c, 0x61, 0x6e,
+        0x6b, 0x73, 0x00, 0x10, 0x6d, 0x69, 0x6e, 0x65, 0x63, 0x72, 0x61, 0x66, 0x74, 0x3a, 0x70, 0x6c,
+        0x61, 0x6e, 0x6b, 0x73, 0x00, 0x10, 0x6d, 0x69, 0x6e, 0x65, 0x63, 0x72, 0x61, 0x66, 0x74, 0x3a,
+        0x70, 0x6c, 0x61, 0x6e, 0x6b, 0x73, 0x00, 0x10, 0x6d, 0x69, 0x6e, 0x65, 0x63, 0x72, 0x61, 0x66,
+        0x74, 0x3a, 0x70, 0x6c, 0x61, 0x6e, 0x6b, 0x73, 0x02, 0x01,
+    ]
+    let r = PacketReader.new(body)
+    let add = RecipeBookAdd.decode(mut r)?
+    assert r.is_empty() && add.replace && add.entries.len() == 1
+    let e = add.entries[0]
+    assert e.display_id == 339 && e.width == 2 && e.height == 2
+    assert e.ingredients.len() == 4
+    assert e.result_item == 405u32 && e.result_count == 1 && e.station_item == 405u32
+    assert e.category == 3 && e.flags == 2
+}
+
+priv fn cw_snbt(s: str) -> xb_nbt.NbtTag fails { ProtoError } {
+    let parsed: Option<xb_nbt.NbtTag> = try {
+        .Some(xb_nbt.parse_snbt(s)?)
+    } catch {
+        err => { let _ = err; .None }
+    }
+    let .Some(t) = parsed else { fail .InvalidData("bad snbt fixture") }
+    t
+}
+
+priv fn cw_roundtrip(
+    id: i32,
+    input: xb_nbt.NbtTag,
+    items: Option<view xb_data.ItemRegistry>,
+    blocks: Option<view xb_data.BlockRegistry>,
+    synced: Option<view xb_synced_reg.SyncedRegistries>,
+) -> xb_nbt.NbtTag fails { ProtoError } {
+    let enc_opt = encode_component_value(id, input, items, blocks, synced)
+    let .Some(bytes) = enc_opt else {
+        assert false
+        return .End
+    }
+    let r = PacketReader.new(bytes.view_of())
+    let dec = decode_component_value(id, mut r, items, blocks, synced)?
+    assert r.is_empty()
+    let re_opt = encode_component_value(id, xb_nbt.clone_tag(dec), items, blocks, synced)
+    let .Some(bytes2) = re_opt else {
+        assert false
+        return dec
+    }
+    assert bytes.len() == bytes2.len()
+    for i in 0..bytes.len() {
+        assert bytes[i] == bytes2[i]
+    }
+    dec
+}
+
+test "component_wire_round_trips" {
+    let sr_parsed: Option<xb_synced_reg.SyncedRegistries> = try {
+        .Some(xb_synced_reg.SyncedRegistries.parse("{\"registries\":[{\"name\":\"minecraft:enchantment\",\"entries\":[{\"name\":\"minecraft:sharpness\",\"data\":\"\"},{\"name\":\"minecraft:unbreaking\",\"data\":\"\"}]},{\"name\":\"minecraft:trim_material\",\"entries\":[{\"name\":\"minecraft:gold\",\"data\":\"\"},{\"name\":\"minecraft:iron\",\"data\":\"\"}]},{\"name\":\"minecraft:trim_pattern\",\"entries\":[{\"name\":\"minecraft:coast\",\"data\":\"\"},{\"name\":\"minecraft:eye\",\"data\":\"\"}]}]}")?)
+    } catch {
+        err => { let _ = err; .None }
+    }
+    let .Some(sr) = sr_parsed else {
+        assert false
+        return
+    }
+    let sr_opt: Option<xb_synced_reg.SyncedRegistries> = .Some(sr)
+    let synced: Option<view xb_synced_reg.SyncedRegistries> = match sr_opt {
+        .Some(s) => .Some(s),
+        .None => .None,
+    }
+    let items: Option<view xb_data.ItemRegistry> = .None
+    let blocks: Option<view xb_data.BlockRegistry> = .None
+
+    let cn_in = cw_snbt("{text:\"Hi\",color:\"red\"}")?
+    let cn_out = cw_roundtrip(COMP_CUSTOM_NAME, xb_nbt.clone_tag(cn_in), items, blocks, synced)?
+    assert xb_nbt.eq_tag(cn_out, cn_in)
+
+    let lore_in = cw_snbt("[{text:\"A\"},{text:\"B\",italic:1b}]")?
+    let lore_out = cw_roundtrip(COMP_LORE, xb_nbt.clone_tag(lore_in), items, blocks, synced)?
+    assert xb_nbt.eq_tag(lore_out, lore_in)
+
+    let book_in = cw_snbt("{title:{raw:\"T\"},author:\"A\",pages:[{raw:{text:\"p1\"}}],resolved:1b}")?
+    let book_out = cw_roundtrip(COMP_WRITTEN_BOOK_CONTENT, xb_nbt.clone_tag(book_in), items, blocks, synced)?
+    assert xb_nbt.eq_tag(book_out, book_in)
+
+    let cont_in = cw_snbt("[{slot:0,item:{id:1,count:2}},{slot:2,item:{id:3}}]")?
+    let cont_out = cw_roundtrip(COMP_CONTAINER, xb_nbt.clone_tag(cont_in), items, blocks, synced)?
+    assert xb_nbt.eq_tag(cont_out, cont_in)
+
+    let bundle_in = cw_snbt("[{id:1,count:3},{id:2}]")?
+    let bundle_out = cw_roundtrip(COMP_BUNDLE_CONTENTS, xb_nbt.clone_tag(bundle_in), items, blocks, synced)?
+    assert xb_nbt.eq_tag(bundle_out, bundle_in)
+    let proj_out = cw_roundtrip(COMP_CHARGED_PROJECTILES, xb_nbt.clone_tag(bundle_in), items, blocks, synced)?
+    assert xb_nbt.eq_tag(proj_out, bundle_in)
+
+    let am_in = cw_snbt("[{type:\"minecraft:armor\",id:\"minecraft:x\",amount:2.0d,operation:\"add_value\",slot:\"head\"}]")?
+    let am_out = cw_roundtrip(COMP_ATTRIBUTE_MODIFIERS, xb_nbt.clone_tag(am_in), items, blocks, synced)?
+    assert xb_nbt.eq_tag(am_out, am_in)
+
+    let trim_in = cw_snbt("{material:\"minecraft:gold\",pattern:\"minecraft:coast\"}")?
+    let trim_out = cw_roundtrip(COMP_TRIM, xb_nbt.clone_tag(trim_in), items, blocks, synced)?
+    assert xb_nbt.eq_tag(trim_out, trim_in)
+
+    let dye_out = cw_roundtrip(COMP_DYED_COLOR, .Int(16711680i32), items, blocks, synced)?
+    assert xb_nbt.eq_tag(dye_out, .Int(16711680i32))
+
+    let prof_out = cw_roundtrip(COMP_PROFILE, .String("Steve"), items, blocks, synced)?
+    assert xb_nbt.eq_tag(prof_out, cw_snbt("{name:\"Steve\"}")?)
+
+    let fw_in = cw_snbt("{flight_duration:1b,explosions:[{shape:\"star\",colors:[1,2],fade_colors:[3],has_trail:1b}]}")?
+    let fw_out = cw_roundtrip(COMP_FIREWORKS, xb_nbt.clone_tag(fw_in), items, blocks, synced)?
+    assert xb_nbt.eq_tag(fw_out, fw_in)
+
+    let cmd_in = cw_snbt("{floats:[1.5f],flags:[1b],strings:[\"a\"],colors:[3]}")?
+    let cmd_out = cw_roundtrip(COMP_CUSTOM_MODEL_DATA, xb_nbt.clone_tag(cmd_in), items, blocks, synced)?
+    assert xb_nbt.eq_tag(cmd_out, cmd_in)
+
+    let food_in = cw_snbt("{nutrition:4,saturation:2.4f,can_always_eat:1b}")?
+    let food_out = cw_roundtrip(COMP_FOOD, xb_nbt.clone_tag(food_in), items, blocks, synced)?
+    assert xb_nbt.eq_tag(food_out, food_in)
+
+    let cons_in = cw_snbt("{consume_seconds:2.0f,animation:\"drink\",sound:\"minecraft:entity.generic.drink\",has_consume_particles:0b,on_consume_effects:[{type:\"minecraft:clear_all_effects\"},{type:\"minecraft:apply_effects\",effects:[{id:\"minecraft:speed\",duration:100,show_icon:1b}],probability:0.5f},{type:\"minecraft:teleport_randomly\",diameter:8.0f,directional_particles:0b},{type:\"minecraft:play_sound\",sound:\"minecraft:entity.generic.eat\"}]}")?
+    let cons_out = cw_roundtrip(COMP_CONSUMABLE, xb_nbt.clone_tag(cons_in), items, blocks, synced)?
+    assert xb_nbt.eq_tag(cons_out, cons_in)
+
+    let tool_in = cw_snbt("{rules:[{blocks:\"#minecraft:mineable/pickaxe\",speed:8.0f,correct_for_drops:1b}],default_mining_speed:2.0f,damage_per_block:3,can_destroy_blocks_in_creative:0b}")?
+    let tool_out = cw_roundtrip(COMP_TOOL, xb_nbt.clone_tag(tool_in), items, blocks, synced)?
+    assert xb_nbt.eq_tag(tool_out, tool_in)
+
+    let ench_in = cw_snbt("{\"minecraft:sharpness\":3,\"minecraft:unbreaking\":2}")?
+    let ench_out = cw_roundtrip(COMP_ENCHANTMENTS, xb_nbt.clone_tag(ench_in), items, blocks, synced)?
+    assert xb_nbt.eq_tag(ench_out, ench_in)
+}
+
+test "component_wire_hash_matches_hashed_stack" {
+    let comps = xb_nbt.NbtCompound.new()
+    comps.put_int("minecraft:damage", 5i32)
+    let items: Option<view xb_data.ItemRegistry> = .None
+    let blocks: Option<view xb_data.BlockRegistry> = .None
+    let synced: Option<view xb_synced_reg.SyncedRegistries> = .None
+    let wire = build_wire_stack(1i32, 35i32, comps, items, blocks, synced)
+    assert wire.added.len() == 1u64 && wire.removed.len() == 0u64
+    let h = hash_component_nbt(COMP_DAMAGE, .Int(5i32))
+    let added: Vec<HashedComponentEntry> = [
+        HashedComponentEntry { component_id: COMP_DAMAGE, hash: h },
+    ]
+    let removed: Vec<i32> = []
+    let hs = HashedStack.Item {
+        item_id: 35,
+        count: 1,
+        patch: HashedPatchMap { added, removed },
+    }
+    assert xb_proto.WireItemStack.matches_hashed(wire, hs, items, blocks, synced)
+    let added_bad: Vec<HashedComponentEntry> = [
+        HashedComponentEntry { component_id: COMP_DAMAGE, hash: h ^ 0x55 },
+    ]
+    let removed2: Vec<i32> = []
+    let hs_bad = HashedStack.Item {
+        item_id: 35,
+        count: 1,
+        patch: HashedPatchMap { added: added_bad, removed: removed2 },
+    }
+    assert !xb_proto.WireItemStack.matches_hashed(wire, hs_bad, items, blocks, synced)
+    let added_e: Vec<HashedComponentEntry> = []
+    let removed3: Vec<i32> = [COMP_DAMAGE]
+    let hs_rem = HashedStack.Item {
+        item_id: 35,
+        count: 1,
+        patch: HashedPatchMap { added: added_e, removed: removed3 },
+    }
+    assert !xb_proto.WireItemStack.matches_hashed(wire, hs_rem, items, blocks, synced)
+}
+
+test "play_extra_codecs_roundtrip" {
+    // ChangeGameMode
+    let w = PacketWriter.new()
+    SbChangeGameMode { game_type: 1 }.encode(mut w)
+    let r = PacketReader.new(w.view_of())
+    let cgm = SbChangeGameMode.decode(mut r)?
+    assert cgm.game_type == 1 && r.is_empty()
+    // out-of-range wraps to survival (0)
+    let bad: [u8; 1] = [9]
+    let rb = PacketReader.new(bad)
+    assert SbChangeGameMode.decode(mut rb)?.game_type == 0
+
+    // PickItemFromBlock
+    w.clear()
+    SbPickItemFromBlock { pos: xb_math.BlockPos.new(3, 64, -5), include_data: true }.encode(mut w)
+    let r2 = PacketReader.new(w.view_of())
+    let pib = SbPickItemFromBlock.decode(mut r2)?
+    assert pib.pos.x == 3 && pib.pos.y == 64 && pib.pos.z == -5 && pib.include_data && r2.is_empty()
+
+    // PickItemFromEntity
+    w.clear()
+    SbPickItemFromEntity { id: -42, include_data: false }.encode(mut w)
+    let r3 = PacketReader.new(w.view_of())
+    let pie = SbPickItemFromEntity.decode(mut r3)?
+    assert pie.id == -42 && !pie.include_data && r3.is_empty()
+
+    // Ping / pong
+    w.clear()
+    SbPingRequest { time: 1234567890123i64 }.encode(mut w)
+    let r4 = PacketReader.new(w.view_of())
+    let ping = SbPingRequest.decode(mut r4)?
+    assert ping.time == 1234567890123i64 && r4.is_empty()
+    w.clear()
+    PlayPongResponse { time: 1234567890123i64 }.encode(mut w)
+    let rp = PacketReader.new(w.view_of())
+    assert PlayPongResponse.decode(mut rp)?.time == 1234567890123i64
+    w.clear()
+    SbPong { id: 77 }.encode(mut w)
+    let r5 = PacketReader.new(w.view_of())
+    assert SbPong.decode(mut r5)?.id == 77
+
+    // ResourcePack
+    let u = Uuid.new(0x0123456789abcdefu64, 0xfedcba9876543210u64)
+    w.clear()
+    SbResourcePack { id: u, action: 1 }.encode(mut w)
+    let r6 = PacketReader.new(w.view_of())
+    let rpk = SbResourcePack.decode(mut r6)?
+    assert rpk.id == u && rpk.action == 1 && r6.is_empty()
+
+    // SetCommandBlock
+    w.clear()
+    SbSetCommandBlock {
+        pos: xb_math.BlockPos.new(1, 2, 3),
+        command: "say hi",
+        mode: 1,
+        track_output: true,
+        conditional: false,
+        automatic: true,
+    }.encode(mut w)
+    let r7 = PacketReader.new(w.view_of())
+    let scb = SbSetCommandBlock.decode(mut r7)?
+    assert scb.pos.x == 1 && scb.pos.y == 2 && scb.pos.z == 3
+    assert scb.command == "say hi" && scb.mode == 1 && scb.track_output && !scb.conditional && scb.automatic && r7.is_empty()
+
+    // SpectatorAction
+    w.clear()
+    SbSpectatorAction { spectate_entity_id: .Some(12) }.encode(mut w)
+    let r8 = PacketReader.new(w.view_of())
+    let sa = SbSpectatorAction.decode(mut r8)?
+    assert sa.spectate_entity_id is .Some(12)
+    w.clear()
+    SbSpectatorAction { spectate_entity_id: .None }.encode(mut w)
+    let r9 = PacketReader.new(w.view_of())
+    let sa0 = SbSpectatorAction.decode(mut r9)?
+    assert sa0.spectate_entity_id is .None
+
+    // TeleportToEntity + SetCamera
+    w.clear()
+    SbTeleportToEntity { uuid: u }.encode(mut w)
+    let r10 = PacketReader.new(w.view_of())
+    assert SbTeleportToEntity.decode(mut r10)?.uuid == u
+    w.clear()
+    SetCamera { entity_id: 55 }.encode(mut w)
+    let r11 = PacketReader.new(w.view_of())
+    assert SetCamera.decode(mut r11)?.entity_id == 55
+    assert is_known_serverbound_play_id(0) && is_known_serverbound_play_id(68) && !is_known_serverbound_play_id(69)
+}
+
+test "particle_item_stack_carries_component_patch" {
+    let items: Option<view xb_data.ItemRegistry> = .None
+    let blocks: Option<view xb_data.BlockRegistry> = .None
+    let synced: Option<view xb_synced_reg.SyncedRegistries> = .None
+    let comps = xb_nbt.NbtCompound.new()
+    comps.put_int("minecraft:damage", 3i32)
+    let wire = build_wire_stack(1i32, 35i32, comps, items, blocks, synced)
+    let p = ParticleItemStack {
+        item_id: 35,
+        count: 1,
+        added: wire.added,
+        removed: wire.removed,
+        payload: wire.payload,
+    }
+    let opts = ParticleOptionsWire { particle_type: PARTICLE_ITEM, data: .Item(p) }
+    let w = PacketWriter.new()
+    opts.encode(mut w)
+    let r = PacketReader.new(w.view_of())
+    let out = ParticleOptionsWire.decode(mut r)?
+    assert out.particle_type == PARTICLE_ITEM && r.is_empty()
+    match out.data {
+        .Item(t) => {
+            assert t.item_id == 35 && t.count == 1
+            assert t.added.len() == 1u64 && t.added[0].id == COMP_DAMAGE
+            assert t.removed.len() == 0u64
+        },
+        _ => assert false,
+    }
+}
+
+test "cb_extra_packet_codecs" {
+    let w = PacketWriter.new()
+    ClearTitlesCb { reset_times: true }.encode(mut w)
+    let r1 = PacketReader.new(w.view_of())
+    assert ClearTitlesCb.decode(mut r1)? == ClearTitlesCb { reset_times: true }
+    w.clear()
+    let ttl = SetTitleTextCb { text: cb_text_nbt("{\"text\":\"Hi\"}") }
+    ttl.encode(mut w)
+    let r2 = PacketReader.new(w.view_of())
+    let ttl2 = SetTitleTextCb.decode(mut r2)?
+    assert xb_nbt.eq_tag(ttl2.text, ttl.text)
+    w.clear()
+    let anim = SetTitlesAnimationCb { fade_in: 10, stay: 20, fade_out: 5 }
+    anim.encode(mut w)
+    let r3 = PacketReader.new(w.view_of())
+    assert SetTitlesAnimationCb.decode(mut r3)? == anim
+    w.clear()
+    let tab = TabListCb { header: cb_text_nbt("A"), footer: cb_text_nbt("B") }
+    tab.encode(mut w)
+    let r4 = PacketReader.new(w.view_of())
+    let tab2 = TabListCb.decode(mut r4)?
+    assert xb_nbt.eq_tag(tab2.header, tab.header) && xb_nbt.eq_tag(tab2.footer, tab.footer)
+    w.clear()
+    let rot = PlayerRotationCb { y_rot: 90.0f32, relative_y: true, x_rot: -45.0f32, relative_x: false }
+    rot.encode(mut w)
+    let r5 = PacketReader.new(w.view_of())
+    assert PlayerRotationCb.decode(mut r5)? == rot
+    w.clear()
+    let pp = ProjectilePowerCb { id: 12, power: 0.1f64 }
+    pp.encode(mut w)
+    let r6 = PacketReader.new(w.view_of())
+    assert ProjectilePowerCb.decode(mut r6)? == pp
+    w.clear()
+    let ss = StopSoundCb { source: .Some(2), name: .Some("minecraft:block.note_block.harp") }
+    ss.encode(mut w)
+    let r7 = PacketReader.new(w.view_of())
+    let ss2 = StopSoundCb.decode(mut r7)?
+    assert ss2.source == .Some(2) && ss2.name == .Some("minecraft:block.note_block.harp")
+    w.clear()
+    let ib = InitializeBorderCb {
+        new_center_x: 1.5f64, new_center_z: -2.5f64, old_size: 100.0f64, new_size: 200.0f64,
+        lerp_time: 20i64, new_absolute_max_size: 29999984, warning_blocks: 5, warning_time: 15,
+    }
+    ib.encode(mut w)
+    let r8 = PacketReader.new(w.view_of())
+    assert InitializeBorderCb.decode(mut r8)? == ib
+    w.clear()
+    let tr = TransferCb { host: "play.example.com", port: 25565, properties: [] }
+    tr.encode(mut w)
+    let r9 = PacketReader.new(w.view_of())
+    let tr2 = TransferCb.decode(mut r9)?
+    assert tr2.host == "play.example.com" && tr2.port == 25565 && tr2.properties.len() == 0u64
+    w.clear()
+    let sc = StoreCookieCb { key: "beichen:cookie", payload: [1u8, 2u8, 3u8] }
+    sc.encode(mut w)
+    let r10 = PacketReader.new(w.view_of())
+    let sc2 = StoreCookieCb.decode(mut r10)?
+    assert sc2.key == "beichen:cookie" && sc2.payload.len() == 3u64
+}
+
+test "commands_packet_roundtrip" {
+    assert PLAY_CB_COMMANDS == 17
+    assert command_argument_type_id("minecraft:entity") == 12
+    assert command_argument_type_id("minecraft:resource_location") == 44
+    assert command_argument_type_id("minecraft:resource") == 43
+    assert command_argument_type_id("minecraft:greedy_string") == 20
+    assert command_argument_type_id("minecraft:word") == 62
+    assert command_argument_type_id("minecraft:time") == 58
+    assert command_argument_type_id("minecraft:vec3") == 61
+    assert command_argument_type_id("minecraft:bool") == 4
+    assert command_suggestion_type_id("ask_server") == 0
+    assert command_suggestion_type_id("available_sounds") == 1
+    assert command_suggestion_type_id("summonable_entities") == 2
+    assert command_suggestion_type_id("post_effects") == 3
+    assert command_suggestion_type_id("literal") == 4
+
+    let root = CmdWireNode.new_root()
+    root.children = [1i32, 2i32]
+    let tp = CmdWireNode {
+        kind: CmdNodeKind.Literal,
+        name: "tp",
+        executable: false,
+        restricted: true,
+        redirect: 2i32,
+        parser_id: 0,
+        props: [],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: [],
+    }
+    let ent = CmdWireNode {
+        kind: CmdNodeKind.Argument,
+        name: "targets",
+        executable: true,
+        restricted: false,
+        redirect: -1,
+        parser_id: command_argument_type_id("minecraft:entity"),
+        props: [2u8],
+        suggestion: command_suggestion_type_id("ask_server"),
+        suggestion_literals: [],
+        children: [3i32],
+    }
+    let lit = CmdWireNode {
+        kind: CmdNodeKind.Argument,
+        name: "kind",
+        executable: false,
+        restricted: false,
+        redirect: -1,
+        parser_id: 62,
+        props: [],
+        suggestion: command_suggestion_type_id("literal"),
+        suggestion_literals: ["one", "two"],
+        children: [],
+    }
+    let time_node = CmdWireNode {
+        kind: CmdNodeKind.Argument,
+        name: "time",
+        executable: true,
+        restricted: false,
+        redirect: -1,
+        parser_id: command_argument_type_id("minecraft:time"),
+        props: [1u8, 1u8, 0u8, 0u8, 0u8],
+        suggestion: -1,
+        suggestion_literals: [],
+        children: [],
+    }
+    let entries: Vec<CmdWireNode> = [root, tp, ent, lit, time_node]
+    let tree = CommandsCb { entries: move entries, root_index: 0 }
+    let w = PacketWriter.new()
+    tree.encode(mut w)
+    let r = PacketReader.new(w.view_of())
+    let back = CommandsCb.decode(mut r)?
+    assert back.root_index == 0
+    assert back.entries.len() == 5u64
+    assert back.entries[0].kind == CmdNodeKind.Root
+    assert back.entries[0].children.len() == 2u64
+    assert back.entries[0].children[0] == 1 && back.entries[0].children[1] == 2
+    assert back.entries[1].kind == CmdNodeKind.Literal
+    assert back.entries[1].name == "tp"
+    assert back.entries[1].restricted
+    assert back.entries[1].redirect == 2
+    assert back.entries[1].children.is_empty()
+    assert back.entries[2].kind == CmdNodeKind.Argument
+    assert back.entries[2].name == "targets"
+    assert back.entries[2].executable
+    assert back.entries[2].parser_id == 12
+    assert back.entries[2].props.len() == 1u64 && back.entries[2].props[0] == 2u8
+    assert back.entries[2].suggestion == 0
+    assert back.entries[2].children.len() == 1u64 && back.entries[2].children[0] == 3
+    assert back.entries[3].suggestion == 4
+    assert back.entries[3].suggestion_literals.len() == 2u64
+    assert back.entries[3].suggestion_literals[0] == "one"
+    assert back.entries[3].suggestion_literals[1] == "two"
+    assert back.entries[4].parser_id == 58
+    assert back.entries[4].props.len() == 5u64 && back.entries[4].props[1] == 1u8
+}

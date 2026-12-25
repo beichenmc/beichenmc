@@ -1,0 +1,520 @@
+/// Headless pure-Blood `SimHost` test harness for mods and Tier-B plugins.
+///
+/// Zero C FFI, zero TCP/RCON, zero host OS capabilities — runs deterministically
+/// in milliseconds under both native and VM test engines.
+namespace xb_plugins
+
+pub struct SimModEntry {
+    pub mod_id: str,
+    pub is_mod: bool,
+    pub schema_verified: bool,
+    pub ctx: xb_api.HotPluginContext,
+    pub handler: fn(mut xb_api.HotPluginContext) -> i32,
+    pub fault_ticks: Vec<u64>,
+    pub total_faults: u64,
+    pub quarantined: bool,
+    pub quarantine_reason: str,
+    pub quarantined_at_tick: u64,
+}
+
+pub struct SimHost {
+    pub tick: u64,
+    pub players_online: u64,
+    pub entries: Vec<SimModEntry>,
+    pub mod_runtime: xb_mod.ModRuntime,
+    pub synced_registries: xb_synced_reg.SyncedRegistries,
+    pub persisted_store: Map<str, Map<str, str>>,
+    pub action_log: Vec<xb_api.PluginAction>,
+    pub safety_notices: Vec<str>,
+    pub frozen: bool,
+}
+
+pub fn SimHost.new() -> SimHost {
+    SimHost {
+        tick: 0u64,
+        players_online: 0u64,
+        entries: [],
+        mod_runtime: xb_mod.ModRuntime.new(),
+        synced_registries: xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(),
+        persisted_store: Map.new(),
+        action_log: [],
+        safety_notices: [],
+        frozen: false,
+    }
+}
+
+priv fn sim_push_notice(mut host: SimHost, msg: str) {
+    if host.safety_notices.len() >= MAX_SAFETY_NOTICES {
+        let keep: Vec<str> = Vec.with_capacity(MAX_SAFETY_NOTICES)
+        let start = (host.safety_notices.len() + 1u64) - MAX_SAFETY_NOTICES
+        for i in start..host.safety_notices.len() {
+            keep.push(xb_api.own_str(host.safety_notices[i]))
+        }
+        host.safety_notices = move keep
+    }
+    host.safety_notices.push(xb_api.own_str(msg))
+}
+
+priv fn sim_find_index(host: SimHost, mod_id: str) -> Option<u64> {
+    for i in 0..host.entries.len() {
+        if host.entries[i].mod_id == mod_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn sim_record_fault(mut host: SimHost, idx: u64, ret: i32) {
+    let tick = host.tick
+    host.entries[idx].total_faults += 1u64
+    let pruned: Vec<u64> = []
+    for i in 0..host.entries[idx].fault_ticks.len() {
+        let t = host.entries[idx].fault_ticks[i]
+        if tick <= t + QUARANTINE_WINDOW_TICKS {
+            pruned.push(t)
+        }
+    }
+    pruned.push(tick)
+    host.entries[idx].fault_ticks = move pruned
+    if host.entries[idx].fault_ticks.len() >= QUARANTINE_FAULT_THRESHOLD && !host.entries[idx].quarantined {
+        let name = xb_api.own_str(host.entries[idx].mod_id)
+        let reason = xb_api.own_str("faulted ${host.entries[idx].fault_ticks.len()} times within 60s (last ret=$ret)")
+        host.entries[idx].quarantined = true
+        host.entries[idx].quarantine_reason = xb_api.own_str(reason)
+        host.entries[idx].quarantined_at_tick = tick
+        sim_push_notice(mut host, "[QUARANTINE] Plugin/mod '$name' $reason; isolating slot")
+    }
+}
+
+priv fn sim_apply_action(
+    mut host: SimHost,
+    mod_id: str,
+    action: xb_api.PluginAction,
+) fails { xb_mod.ModError } {
+    match action {
+        .SavePluginData { plugin_name, key, value } => {
+            let bucket: Map<str, str> = match host.persisted_store.remove(plugin_name) {
+                .Some(m) => move m,
+                .None => Map.new(),
+            }
+            bucket.insert(xb_api.own_str(key), xb_api.own_str(value))
+            host.persisted_store.insert(xb_api.own_str(plugin_name), move bucket)
+        },
+        .DeletePluginData { plugin_name, key } => {
+            if host.persisted_store.remove(plugin_name) is .Some(bucket) {
+                let _ = bucket.remove(key)
+                host.persisted_store.insert(xb_api.own_str(plugin_name), move bucket)
+            }
+        },
+        .ModRegisterItem { def } => {
+            let _ = host.mod_runtime.registry.register_item(mod_id, def)?
+        },
+        .ModRegisterRecipe { def } => {
+            let _ = host.mod_runtime.registry.register_recipe(mod_id, def)?
+        },
+        .ModRegisterBlock { def } => {
+            let _ = host.mod_runtime.registry.register_block(mod_id, def)?
+        },
+        .ModRegisterEntity { def } => {
+            let _ = host.mod_runtime.registry.register_entity(mod_id, def)?
+        },
+        .ModRegisterSyncedEntry { def } => {
+            host.mod_runtime.registry.register_synced_entry(mod_id, def)?
+        },
+        .ModRegisterChannel { channel } => {
+            host.mod_runtime.registry.register_channel(channel)?
+        },
+        .PlaceCustomBlock { world, x, y, z, custom_block_id } => {
+            let key = xb_mod.block_pos_key(world, x, y, z)
+            let nid = match host.mod_runtime.registry.get_block(custom_block_id) {
+                .Some(b) => b.numeric_id,
+                .None => 0u32,
+            }
+            host.mod_runtime.placed_blocks.insert(key, xb_mod.PlacedCustomBlock {
+                world: xb_api.own_str(world),
+                x,
+                y,
+                z,
+                block_id: xb_api.own_str(custom_block_id),
+                numeric_id: nid,
+                backing_state_id: 0u32,
+                display_entity_key: "",
+            })
+        },
+        .RemoveCustomBlock { world, x, y, z } => {
+            let key = xb_mod.block_pos_key(world, x, y, z)
+            let _ = host.mod_runtime.placed_blocks.remove(key)
+        },
+        .SpawnCustomEntity { entity_key, custom_entity_id, world, x, y, z, yaw, pitch } => {
+            let (nid, max_hp) = match host.mod_runtime.registry.get_entity(custom_entity_id) {
+                .Some(e) => (e.numeric_id, e.def.max_health),
+                .None => (0u32, 20.0f32),
+            }
+            host.mod_runtime.custom_entities.insert(xb_api.own_str(entity_key), xb_mod.LiveCustomEntity {
+                entity_key: xb_api.own_str(entity_key),
+                entity_id: (host.mod_runtime.custom_entities.len() + 1u64).to_i32(),
+                custom_entity_id: xb_api.own_str(custom_entity_id),
+                numeric_id: nid,
+                world: xb_api.own_str(world),
+                x,
+                y,
+                z,
+                yaw,
+                pitch,
+                health: max_hp,
+                max_health: max_hp,
+            })
+        },
+        _ => (),
+    }
+}
+
+priv fn sim_invoke_entry(
+    mut host: SimHost,
+    idx: u64,
+    mut out_actions: Vec<xb_api.PluginAction>,
+) -> (i32, bool, str, bool, str) fails { xb_mod.ModError } {
+    let handler = host.entries[idx].handler
+    let mod_id = xb_api.own_str(host.entries[idx].mod_id)
+    let ret = handler(mut host.entries[idx].ctx)
+    let drained = std.mem.replace(mut host.entries[idx].ctx.actions, [])
+    for action in move drained {
+        let owned = own_plugin_action(action)
+        sim_apply_action(mut host, mod_id, own_plugin_action(owned))?
+        host.action_log.push(own_plugin_action(owned))
+        out_actions.push(move owned)
+    }
+    let cancelled = ret == xb_api.HOT_RET_CANCEL || host.entries[idx].ctx.cancel_event
+    let reason = xb_api.own_str(host.entries[idx].ctx.cancel_reason)
+    let handled = host.entries[idx].ctx.handled_command
+    let reply = xb_api.own_str(host.entries[idx].ctx.reply_text)
+    clear_transient_fields(mut host.entries[idx].ctx)
+    if ret < 0i32 {
+        sim_record_fault(mut host, idx, ret)
+    }
+    (ret, cancelled, reason, handled, reply)
+}
+
+/// Registers a pure-Blood mod handler, preloads persisted KV, and fires
+/// `HOT_EVENT_LOAD` followed by `HOT_EVENT_MOD_REGISTER`.
+pub fn SimHost.register_mod(
+    mut host: SimHost,
+    mod_id: str,
+    handler: fn(mut xb_api.HotPluginContext) -> i32,
+) -> Result<Vec<xb_api.PluginAction>, str> {
+    if mod_id.is_empty() {
+        return .Err("mod_id cannot be empty")
+    }
+    if sim_find_index(host, mod_id).is_some() {
+        return .Err("mod '$mod_id' is already registered")
+    }
+    let init_ctx = xb_api.HotPluginContext.new(mod_id)
+    init_ctx.abi_version = xb_api.HOT_ABI_VERSION_SCHEMA
+    if host.persisted_store.get_view(mod_id) is .Some(preloaded) {
+        let keys = preloaded.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if preloaded.lookup(k) is .Some(v) {
+                init_ctx.persisted_data.insert(xb_api.own_str(k), xb_api.own_str(v))
+            }
+        }
+    }
+    host.entries.push(SimModEntry {
+        mod_id: xb_api.own_str(mod_id),
+        is_mod: true,
+        schema_verified: true,
+        ctx: move init_ctx,
+        handler,
+        fault_ticks: [],
+        total_faults: 0u64,
+        quarantined: false,
+        quarantine_reason: "",
+        quarantined_at_tick: 0u64,
+    })
+    let idx = host.entries.len() - 1u64
+    let out: Vec<xb_api.PluginAction> = []
+
+    host.entries[idx].ctx.prepare_event(xb_api.HOT_EVENT_LOAD, host.tick, host.players_online)
+    let _ = try {
+        sim_invoke_entry(mut host, idx, mut out)?
+    } catch {
+        err => return .Err("SimHost load failed for '$mod_id': ${std.text.show(err)}"),
+    }
+
+    host.entries[idx].ctx.prepare_event(xb_api.HOT_EVENT_MOD_REGISTER, host.tick, host.players_online)
+    let _ = try {
+        sim_invoke_entry(mut host, idx, mut out)?
+    } catch {
+        err => return .Err("SimHost mod_register failed for '$mod_id': ${std.text.show(err)}"),
+    }
+    .Ok(out)
+}
+
+/// Freezes `mod_runtime.registry`, merges synced entries into `synced_registries`,
+/// builds the deterministic resource pack, and dispatches `HOT_EVENT_MOD_FROZEN`.
+pub fn SimHost.freeze_and_build(
+    mut host: SimHost,
+    pack_description: str,
+) -> Result<(u64, xb_mod.BuiltResourcePack), str> {
+    let fp = host.mod_runtime.registry.freeze()
+    host.mod_runtime.frozen_fingerprint = fp
+    let _merged = try {
+        host.mod_runtime.registry.merge_into_synced(mut host.synced_registries)?
+    } catch {
+        err => return .Err("SimHost synced merge failed: ${std.text.show(err)}"),
+    }
+    let built = try {
+        host.mod_runtime.pack_builder.build(host.mod_runtime.registry, pack_description)?
+    } catch {
+        err => return .Err("SimHost pack build failed: ${std.text.show(err)}"),
+    }
+    host.mod_runtime.built_pack = .Some(xb_mod.BuiltResourcePack {
+        zip_bytes: xb_api.own_bytes(built.zip_bytes.view_of()),
+        sha1_bytes: built.sha1_bytes,
+        sha1_hex: xb_api.own_str(built.sha1_hex),
+        pack_uuid: built.pack_uuid,
+        pack_uuid_str: xb_api.own_str(built.pack_uuid_str),
+        file_count: built.file_count,
+        bedrock_manifest_json: xb_api.own_str(built.bedrock_manifest_json),
+    })
+    host.frozen = true
+
+    let discard: Vec<xb_api.PluginAction> = []
+    for i in 0..host.entries.len() {
+        if host.entries[i].quarantined {
+            continue
+        }
+        host.entries[i].ctx.prepare_event(xb_api.HOT_EVENT_MOD_FROZEN, host.tick, host.players_online)
+        host.entries[i].ctx.int_arg = fp.cast_signed()
+        let _ = try {
+            sim_invoke_entry(mut host, i, mut discard)?
+        } catch {
+            err => return .Err("SimHost mod_frozen failed: ${std.text.show(err)}"),
+        }
+    }
+    .Ok((fp, built))
+}
+
+pub fn SimHost.step_ticks(mut host: SimHost, count: u64) -> Vec<xb_api.PluginAction> {
+    let out: Vec<xb_api.PluginAction> = []
+    for _ in 0..count {
+        host.tick += 1u64
+        for i in 0..host.entries.len() {
+            if host.entries[i].quarantined {
+                continue
+            }
+            host.entries[i].ctx.prepare_event(xb_api.HOT_EVENT_TICK, host.tick, host.players_online)
+            let _ = try {
+                let _r = sim_invoke_entry(mut host, i, mut out)?
+                ()
+            } catch {
+                err => sim_push_notice(mut host, "[SIM_ERROR] tick action failed: ${std.text.show(err)}"),
+            }
+        }
+    }
+    out
+}
+
+pub fn SimHost.dispatch_command(
+    mut host: SimHost,
+    actor: HotActorMeta,
+    command: str,
+) -> (CommandDispatchResult, Vec<xb_api.PluginAction>) {
+    let out: Vec<xb_api.PluginAction> = []
+    let collected_reply = ""
+    for i in 0..host.entries.len() {
+        if host.entries[i].quarantined {
+            continue
+        }
+        let before = out.len()
+        host.entries[i].ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, host.tick, host.players_online)
+        apply_actor_meta(mut host.entries[i].ctx, actor)
+        host.entries[i].ctx.text_arg = xb_api.own_str(command)
+        let res: Option<(i32, bool, str, bool, str)> = try {
+            .Some(sim_invoke_entry(mut host, i, mut out)?)
+        } catch {
+            err => {
+                sim_push_notice(mut host, "[SIM_ERROR] action failed: ${std.text.show(err)}")
+                .None
+            },
+        }
+        let .Some((_ret, cancelled, reason, handled, reply)) = res else {
+            continue
+        }
+        if !reply.is_empty() && collected_reply.is_empty() {
+            collected_reply = reply
+        }
+        if cancelled || handled || out.len() > before {
+            let dec: xb_api.EventDecision = if cancelled {
+                .Cancel { reason: if reason.is_empty() { .None } else { .Some(reason) } }
+            } else {
+                .Allow
+            }
+            return (CommandDispatchResult { handled: true, decision: dec, reply_text: collected_reply }, out)
+        }
+    }
+    (CommandDispatchResult { handled: !collected_reply.is_empty(), decision: .Allow, reply_text: collected_reply }, out)
+}
+
+pub fn SimHost.dispatch_mod_item_event(
+    mut host: SimHost,
+    event_kind: u32,
+    actor: HotActorMeta,
+    custom_item_id: str,
+    target_id: u64,
+    target_name: str,
+) -> (xb_api.EventDecision, Vec<xb_api.PluginAction>) {
+    let out: Vec<xb_api.PluginAction> = []
+    for i in 0..host.entries.len() {
+        if host.entries[i].quarantined {
+            continue
+        }
+        host.entries[i].ctx.prepare_event(event_kind, host.tick, host.players_online)
+        apply_actor_meta(mut host.entries[i].ctx, actor)
+        host.entries[i].ctx.channel = xb_api.own_str(custom_item_id)
+        host.entries[i].ctx.target_id = target_id
+        host.entries[i].ctx.target_name = xb_api.own_str(target_name)
+        let res: Option<(i32, bool, str, bool, str)> = try {
+            .Some(sim_invoke_entry(mut host, i, mut out)?)
+        } catch {
+            err => {
+                sim_push_notice(mut host, "[SIM_ERROR] action failed: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if res is .Some((_ret, true, reason, _handled, _reply)) {
+            return (.Cancel { reason: if reason.is_empty() { .None } else { .Some(reason) } }, out)
+        }
+    }
+    (.Allow, out)
+}
+
+pub fn SimHost.dispatch_mod_block_event(
+    mut host: SimHost,
+    event_kind: u32,
+    actor: HotActorMeta,
+    custom_block_id: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+) -> (xb_api.EventDecision, Vec<xb_api.PluginAction>) {
+    let out: Vec<xb_api.PluginAction> = []
+    for i in 0..host.entries.len() {
+        if host.entries[i].quarantined {
+            continue
+        }
+        host.entries[i].ctx.prepare_event(event_kind, host.tick, host.players_online)
+        apply_actor_meta(mut host.entries[i].ctx, actor)
+        host.entries[i].ctx.channel = xb_api.own_str(custom_block_id)
+        host.entries[i].ctx.block_x = x
+        host.entries[i].ctx.block_y = y
+        host.entries[i].ctx.block_z = z
+        host.entries[i].ctx.block_state_id = state_id
+        host.entries[i].ctx.pos_x = x.to_f64()
+        host.entries[i].ctx.pos_y = y.to_f64()
+        host.entries[i].ctx.pos_z = z.to_f64()
+        let res: Option<(i32, bool, str, bool, str)> = try {
+            .Some(sim_invoke_entry(mut host, i, mut out)?)
+        } catch {
+            err => {
+                sim_push_notice(mut host, "[SIM_ERROR] action failed: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if res is .Some((_ret, true, reason, _handled, _reply)) {
+            return (.Cancel { reason: if reason.is_empty() { .None } else { .Some(reason) } }, out)
+        }
+    }
+    (.Allow, out)
+}
+
+pub fn SimHost.dispatch_mod_entity_event(
+    mut host: SimHost,
+    actor: HotActorMeta,
+    custom_entity_id: str,
+    entity_key: str,
+    entity_id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> (xb_api.EventDecision, Vec<xb_api.PluginAction>) {
+    let out: Vec<xb_api.PluginAction> = []
+    for i in 0..host.entries.len() {
+        if host.entries[i].quarantined {
+            continue
+        }
+        host.entries[i].ctx.prepare_event(xb_api.HOT_EVENT_MOD_ENTITY_INTERACT, host.tick, host.players_online)
+        apply_actor_meta(mut host.entries[i].ctx, actor)
+        host.entries[i].ctx.channel = xb_api.own_str(custom_entity_id)
+        host.entries[i].ctx.text_arg = xb_api.own_str(entity_key)
+        host.entries[i].ctx.entity_id = entity_id
+        host.entries[i].ctx.entity_kind = xb_api.own_str(custom_entity_id)
+        host.entries[i].ctx.pos_x = x
+        host.entries[i].ctx.pos_y = y
+        host.entries[i].ctx.pos_z = z
+        let res: Option<(i32, bool, str, bool, str)> = try {
+            .Some(sim_invoke_entry(mut host, i, mut out)?)
+        } catch {
+            err => {
+                sim_push_notice(mut host, "[SIM_ERROR] action failed: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if res is .Some((_ret, true, reason, _handled, _reply)) {
+            return (.Cancel { reason: if reason.is_empty() { .None } else { .Some(reason) } }, out)
+        }
+    }
+    (.Allow, out)
+}
+
+pub fn SimHost.dispatch_mod_payload(
+    mut host: SimHost,
+    actor: HotActorMeta,
+    channel: str,
+    payload: [u8],
+) -> (xb_api.EventDecision, Vec<xb_api.PluginAction>) {
+    let out: Vec<xb_api.PluginAction> = []
+    for i in 0..host.entries.len() {
+        if host.entries[i].quarantined {
+            continue
+        }
+        host.entries[i].ctx.prepare_event(xb_api.HOT_EVENT_MOD_PAYLOAD, host.tick, host.players_online)
+        apply_actor_meta(mut host.entries[i].ctx, actor)
+        host.entries[i].ctx.channel = xb_api.own_str(channel)
+        host.entries[i].ctx.payload.clear()
+        if !payload.is_empty() {
+            host.entries[i].ctx.payload.push_bytes(payload)
+        }
+        let res: Option<(i32, bool, str, bool, str)> = try {
+            .Some(sim_invoke_entry(mut host, i, mut out)?)
+        } catch {
+            err => {
+                sim_push_notice(mut host, "[SIM_ERROR] action failed: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if res is .Some((_ret, true, reason, _handled, _reply)) {
+            return (.Cancel { reason: if reason.is_empty() { .None } else { .Some(reason) } }, out)
+        }
+    }
+    (.Allow, out)
+}
+
+pub fn SimHost.get_persisted_kv(host: SimHost, mod_id: str, key: str) -> Option<str> {
+    let .Some(bucket) = host.persisted_store.get_view(mod_id) else {
+        return .None
+    }
+    bucket.lookup(key)
+}
+
+pub fn SimHost.is_quarantined(host: SimHost, mod_id: str) -> bool {
+    let .Some(idx) = sim_find_index(host, mod_id) else {
+        return false
+    }
+    host.entries[idx].quarantined
+}
+
+pub fn SimHost.clear_action_log(mut host: SimHost) {
+    host.action_log.clear()
+}

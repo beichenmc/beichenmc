@@ -1,0 +1,2264 @@
+/// Reference-faithful natural mob spawning: per-dimension chunk selection, category
+/// caps and local caps, pack spawning, spawn placements/rules, biome and structure
+/// spawn lists, and per-type obstruction/despawn checks.
+namespace xb_server
+
+/// Minimum distance (squared) from a player and from the world spawn.
+priv const NS_MIN_SPAWN_DISTANCE_SQR: f64 = 576.0
+/// `ChunkMap.playerIsCloseEnoughForSpawning` radius (squared).
+priv const NS_SPAWN_CHUNK_RANGE_SQR: f64 = 16384.0
+/// `NaturalSpawner.MAGIC_NUMBER`.
+priv const NS_MAGIC_NUMBER: i32 = 289
+
+/// Axis-aligned bounding box used for spawn obstruction/collision checks.
+@derive(Copy)
+priv struct NsAabb {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub min_z: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub max_z: f64,
+}
+
+// ---------------------------------------------------------------------------
+// World / block / biome helpers
+// ---------------------------------------------------------------------------
+
+priv fn ns_world_slot(srv: ServerState, dim: u8) -> u8 {
+    if dim == srv.active_dim {
+        return 0u8
+    }
+    if dim == 0u8 {
+        return srv.active_dim
+    }
+    dim
+}
+
+priv fn ns_min_y(dim: u8) -> i32 {
+    if dim == 0u8 { -64i32 } else { 0i32 }
+}
+
+priv fn ns_block(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> u32 {
+    let slot = ns_world_slot(srv, dim)
+    if slot == 0u8 {
+        return srv.world.get_block(pos)
+    }
+    if slot == 1u8 {
+        return srv.stage10.nether_world.get_block(pos)
+    }
+    srv.stage10.end_world.get_block(pos)
+}
+
+priv fn ns_chunk_loaded(srv: ServerState, dim: u8, cp: xb_math.ChunkPos) -> bool {
+    let slot = ns_world_slot(srv, dim)
+    if slot == 0u8 {
+        return srv.world.contains_chunk(cp)
+    }
+    if slot == 1u8 {
+        return srv.stage10.nether_world.contains_chunk(cp)
+    }
+    srv.stage10.end_world.contains_chunk(cp)
+}
+
+priv fn ns_top_y(
+    srv: ServerState,
+    dim: u8,
+    cp: xb_math.ChunkPos,
+    lx: u64,
+    lz: u64,
+) -> Option<i32> {
+    let slot = ns_world_slot(srv, dim)
+    if slot == 0u8 {
+        if srv.world.get_chunk_view(cp) is .Some(col) {
+            return .Some(col.world_surface.first_available(lx, lz))
+        }
+        return .None
+    }
+    if slot == 1u8 {
+        if srv.stage10.nether_world.get_chunk_view(cp) is .Some(col) {
+            return .Some(col.world_surface.first_available(lx, lz))
+        }
+        return .None
+    }
+    if srv.stage10.end_world.get_chunk_view(cp) is .Some(col) {
+        return .Some(col.world_surface.first_available(lx, lz))
+    }
+    .None
+}
+
+priv fn ns_motion_top_y(
+    srv: ServerState,
+    dim: u8,
+    cp: xb_math.ChunkPos,
+    lx: u64,
+    lz: u64,
+) -> Option<i32> {
+    let slot = ns_world_slot(srv, dim)
+    if slot == 0u8 {
+        if srv.world.get_chunk_view(cp) is .Some(col) {
+            return .Some(col.motion_blocking.first_available(lx, lz))
+        }
+        return .None
+    }
+    if slot == 1u8 {
+        if srv.stage10.nether_world.get_chunk_view(cp) is .Some(col) {
+            return .Some(col.motion_blocking.first_available(lx, lz))
+        }
+        return .None
+    }
+    if srv.stage10.end_world.get_chunk_view(cp) is .Some(col) {
+        return .Some(col.motion_blocking.first_available(lx, lz))
+    }
+    .None
+}
+
+priv fn ns_biome_name(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> str {
+    let cp = pos.chunk_pos()
+    let slot = ns_world_slot(srv, dim)
+    let bid: u32 = 0u32
+    if slot == 0u8 {
+        if srv.world.get_chunk_view(cp) is .Some(col) {
+            if col.section_index(pos.y) is .Some(si) {
+                let qx = ((pos.x & 15) >> 2).to_u64()
+                let qy = (((pos.y - col.min_y) & 15) >> 2).to_u64()
+                let qz = ((pos.z & 15) >> 2).to_u64()
+                bid = col.sections[si].get_biome(qx, qy, qz)
+            }
+        }
+    } else if slot == 1u8 {
+        if srv.stage10.nether_world.get_chunk_view(cp) is .Some(col) {
+            if col.section_index(pos.y) is .Some(si) {
+                let qx = ((pos.x & 15) >> 2).to_u64()
+                let qy = (((pos.y - col.min_y) & 15) >> 2).to_u64()
+                let qz = ((pos.z & 15) >> 2).to_u64()
+                bid = col.sections[si].get_biome(qx, qy, qz)
+            }
+        }
+    } else {
+        if srv.stage10.end_world.get_chunk_view(cp) is .Some(col) {
+            if col.section_index(pos.y) is .Some(si) {
+                let qx = ((pos.x & 15) >> 2).to_u64()
+                let qy = (((pos.y - col.min_y) & 15) >> 2).to_u64()
+                let qz = ((pos.z & 15) >> 2).to_u64()
+                bid = col.sections[si].get_biome(qx, qy, qz)
+            }
+        }
+    }
+    let idx = bid.to_u64()
+    if idx < srv.biome_names.len() {
+        return srv.biome_names[idx].clone()
+    }
+    xb_worldgen.biome_name_from_id(bid)
+}
+
+priv fn ns_state_light_emission(srv: ServerState, st: u32) -> u8 {
+    if st == 0u32 {
+        return 0u8
+    }
+    if srv.block_registry is .Some(reg) {
+        if reg.state_by_id(st) is .Some(srec) {
+            return srec.light_emission
+        }
+    }
+    0u8
+}
+
+priv fn ns_state_liquid(srv: ServerState, st: u32) -> bool {
+    if st == 0u32 {
+        return false
+    }
+    srv.stage6.blocks.meta(st).liquid
+}
+
+priv fn ns_is_water_at(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> bool {
+    let st = ns_block(srv, dim, pos)
+    if st == 0u32 {
+        return false
+    }
+    let name = smp_state_block_name(srv, st)
+    if name == "minecraft:water" {
+        return true
+    }
+    if smp_state_prop_is(srv, st, "waterlogged", "true") {
+        return true
+    }
+    false
+}
+
+priv fn ns_is_non_full_shape(name: str) -> bool {
+    if name == "minecraft:hopper" {
+        return true
+    }
+    if name.ends_with("_slab") || name.ends_with("_stairs") || name.ends_with("_trapdoor")
+        || name.ends_with("_fence") || name.ends_with("_fence_gate") || name.ends_with("_wall")
+        || name.ends_with("_pane") || name.ends_with("_bars") || name.ends_with("_door")
+        || name.ends_with("_bed") || name.ends_with("_carpet") || name.ends_with("_sign")
+        || name.ends_with("_button") || name.ends_with("_pressure_plate") || name.ends_with("_banner")
+        || name.ends_with("_candle") || name.ends_with("_rail") || name.ends_with("_sapling")
+        || name.ends_with("_tulip") || name.ends_with("_bush") || name.ends_with("_flower")
+        || name.ends_with("_coral") || name.ends_with("_coral_fan") || name.ends_with("_kelp")
+        || name.ends_with("_seagrass") || name.ends_with("_vine")
+    {
+        return true
+    }
+    if name == "minecraft:rail" || name == "minecraft:powered_rail"
+        || name == "minecraft:detector_rail" || name == "minecraft:activator_rail"
+        || name == "minecraft:torch" || name == "minecraft:wall_torch"
+        || name == "minecraft:redstone_torch" || name == "minecraft:redstone_wall_torch"
+        || name == "minecraft:redstone_wire" || name == "minecraft:repeater"
+        || name == "minecraft:comparator" || name == "minecraft:lever"
+        || name == "minecraft:lily_pad" || name == "minecraft:flower_pot"
+        || name == "minecraft:chest" || name == "minecraft:trapped_chest"
+        || name == "minecraft:ender_chest" || name == "minecraft:barrel"
+        || name == "minecraft:ladder" || name == "minecraft:snow"
+    {
+        return true
+    }
+    false
+}
+
+priv fn ns_is_redstone_conductor(srv: ServerState, st: u32) -> bool {
+    if st == 0u32 {
+        return false
+    }
+    if !s8_state_is_solid(srv, st) {
+        return false
+    }
+    let name = smp_state_block_name(srv, st)
+    if ns_is_non_full_shape(name) {
+        return false
+    }
+    true
+}
+
+priv fn ns_is_signal_source(name: str) -> bool {
+    if name == "minecraft:redstone_wire" || name == "minecraft:repeater"
+        || name == "minecraft:comparator" || name == "minecraft:redstone_torch"
+        || name == "minecraft:redstone_wall_torch" || name == "minecraft:lever"
+        || name == "minecraft:light_weighted_pressure_plate"
+        || name == "minecraft:heavy_weighted_pressure_plate"
+        || name == "minecraft:stone_pressure_plate"
+        || name == "minecraft:polished_blackstone_pressure_plate"
+        || name == "minecraft:daylight_detector" || name == "minecraft:sculk_sensor"
+        || name == "minecraft:calibrated_sculk_sensor" || name == "minecraft:lightning_rod"
+        || name == "minecraft:tripwire_hook" || name == "minecraft:tripwire"
+        || name == "minecraft:target" || name == "minecraft:trapped_chest"
+        || name == "minecraft:detector_rail" || name == "minecraft:redstone_block"
+        || name == "minecraft:observer"
+    {
+        return true
+    }
+    false
+}
+
+priv fn ns_is_dangerous(name: str, st: u32, srv: ServerState) -> bool {
+    if name == "minecraft:fire" || name == "minecraft:soul_fire" || name == "minecraft:lava"
+        || name == "minecraft:magma_block" || name == "minecraft:lava_cauldron"
+        || name == "minecraft:wither_rose" || name == "minecraft:sweet_berry_bush"
+        || name == "minecraft:cactus" || name == "minecraft:powder_snow"
+    {
+        return true
+    }
+    if name.ends_with("campfire") {
+        return smp_state_prop_is(srv, st, "lit", "true")
+    }
+    false
+}
+
+/// `BlockBehaviour.isValidSpawn` (`sturdy UP` + light emission < 14 + overrides).
+priv fn ns_valid_spawn_block(srv: ServerState, kind: xb_mobs.MobKind, st: u32) -> bool {
+    if st == 0u32 {
+        return false
+    }
+    let name = smp_state_block_name(srv, st)
+    if name.ends_with("_trapdoor") || name.ends_with("_stained_glass")
+        || name == "minecraft:bedrock" || name == "minecraft:glass"
+        || name == "minecraft:tinted_glass" || name == "minecraft:moving_piston"
+        || name == "minecraft:barrier" || name == "minecraft:chorus_flower"
+        || name == "minecraft:scaffolding" || name == "minecraft:copper_grate"
+        || name == "minecraft:waxed_copper_grate"
+    {
+        return false
+    }
+    if name == "minecraft:soul_sand" || name == "minecraft:carved_pumpkin"
+        || name == "minecraft:jack_o_lantern" || name == "minecraft:redstone_lamp"
+        || name == "minecraft:mud" || name == "minecraft:hopper"
+    {
+        return true
+    }
+    if name.ends_with("_leaves") {
+        return false
+    }
+    if ns_state_light_emission(srv, st) >= 14u8 {
+        return false
+    }
+    if name.ends_with("_slab") || name.ends_with("_stairs") {
+        return smp_state_prop_is(srv, st, "half", "top")
+    }
+    if ns_is_non_full_shape(name) {
+        return false
+    }
+    s8_state_is_solid(srv, st)
+}
+
+/// `NaturalSpawner.isValidEmptySpawnBlock`.
+priv fn ns_valid_empty_spawn_state(srv: ServerState, kind: xb_mobs.MobKind, st: u32) -> bool {
+    if st == 0u32 {
+        return true
+    }
+    if ns_state_liquid(srv, st) {
+        return false
+    }
+    let name = smp_state_block_name(srv, st)
+    if ns_is_signal_source(name) {
+        return false
+    }
+    if name == "minecraft:rail" || name == "minecraft:powered_rail"
+        || name == "minecraft:detector_rail" || name == "minecraft:activator_rail"
+    {
+        return false
+    }
+    if ns_is_dangerous(name, st, srv) && !xb_mobs.mob_spec(kind).fire_immune {
+        return false
+    }
+    if s8_state_is_solid(srv, st) && !ns_is_non_full_shape(name) {
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Spawn list loading (vanilla biome JSON, fallback tables)
+// ---------------------------------------------------------------------------
+
+priv fn ns_key_str(key: [u8]) -> str {
+    std.text.from_utf8_lossy(key)
+}
+
+priv fn ns_category_from_name(name: str) -> Option<xb_mobs.MobCategory> {
+    if name == "monster" {
+        return .Some(.Monster)
+    }
+    if name == "creature" {
+        return .Some(.Creature)
+    }
+    if name == "ambient" {
+        return .Some(.Ambient)
+    }
+    if name == "axolotls" || name == "underground_water_creature" {
+        return .Some(.UndergroundWater)
+    }
+    if name == "water_creature" {
+        return .Some(.WaterCreature)
+    }
+    if name == "water_ambient" {
+        return .Some(.WaterAmbient)
+    }
+    if name == "misc" {
+        return .Some(.Misc)
+    }
+    .None
+}
+
+priv fn ns_parse_spawn_entry(mut p: std.json.Pull) -> Option<xb_mobs.SpawnerEntry> fails { std.json.Bad } {
+    p.enter_object()?
+    let type_name: str = ""
+    let weight: i32 = 0
+    let min_count: i32 = 1
+    let max_count: i32 = 1
+    loop {
+        let key_opt = p.next_field_key()?
+        let .Some(key) = key_opt else { break }
+        if xb_data.key_eq(key, "type") {
+            type_name = p.read_str()?
+        } else if xb_data.key_eq(key, "weight") {
+            weight = p.read_f64()?.to_i32()
+        } else if xb_data.key_eq(key, "count") {
+            let k = p.peek_kind()?
+            if k is .Number {
+                let n = p.read_f64()?.to_i32()
+                min_count = n
+                max_count = n
+            } else if k is .Object {
+                p.enter_object()?
+                loop {
+                    let ck_opt = p.next_field_key()?
+                    let .Some(ck) = ck_opt else { break }
+                    if xb_data.key_eq(ck, "min_inclusive") {
+                        min_count = p.read_f64()?.to_i32()
+                    } else if xb_data.key_eq(ck, "max_inclusive") {
+                        max_count = p.read_f64()?.to_i32()
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            } else {
+                p.skip_value()?
+            }
+        } else if xb_data.key_eq(key, "minCount") {
+            min_count = p.read_f64()?.to_i32()
+        } else if xb_data.key_eq(key, "maxCount") {
+            max_count = p.read_f64()?.to_i32()
+        } else {
+            p.skip_value()?
+        }
+    }
+    if type_name.is_empty() || weight < 0 {
+        return .None
+    }
+    let .Some(kind) = xb_mobs.mob_kind_from_name(type_name) else {
+        return .None
+    }
+    if min_count < 1 {
+        min_count = 1
+    }
+    if max_count < min_count {
+        max_count = min_count
+    }
+    .Some(xb_mobs.SpawnerEntry {
+        kind,
+        min_count,
+        max_count,
+        weight,
+    })
+}
+
+priv fn ns_parse_spawns_object(
+    mut p: std.json.Pull,
+    mut lists: Vec<Vec<xb_mobs.SpawnerEntry>>,
+) fails { std.json.Bad } {
+    p.enter_object()?
+    loop {
+        let key_opt = p.next_field_key()?
+        let .Some(key) = key_opt else { break }
+        let key_str = ns_key_str(key)
+        let cat_opt = ns_category_from_name(key_str)
+        p.enter_array()?
+        let parsed: Vec<xb_mobs.SpawnerEntry> = []
+        loop {
+            let el = p.next_elem_kind()?
+            if el.is_none() {
+                break
+            }
+            if cat_opt is .Some(_) {
+                if ns_parse_spawn_entry(mut p)? is .Some(e) {
+                    parsed.push(e)
+                }
+            } else {
+                p.skip_value()?
+            }
+        }
+        if cat_opt is .Some(cat) {
+            let idx = cat.index()
+            lists[idx] = move parsed
+        }
+    }
+}
+
+priv fn ns_parse_spawn_costs(
+    mut p: std.json.Pull,
+    mut charges: Vec<xb_mobs.MobSpawnCharge>,
+) fails { std.json.Bad } {
+    p.enter_object()?
+    loop {
+        let key_opt = p.next_field_key()?
+        let .Some(raw_key) = key_opt else { break }
+        let key_str = ns_key_str(raw_key)
+        p.enter_object()?
+        let charge: f64 = 0.0
+        let budget: f64 = 0.0
+        loop {
+            let ck_opt = p.next_field_key()?
+            let .Some(ck) = ck_opt else { break }
+            if xb_data.key_eq(ck, "charge") {
+                charge = p.read_f64()?
+            } else if xb_data.key_eq(ck, "energy_budget") {
+                budget = p.read_f64()?
+            } else {
+                p.skip_value()?
+            }
+        }
+        if xb_mobs.mob_kind_from_name(key_str) is .Some(kind) {
+            charges.push(xb_mobs.MobSpawnCharge { kind, charge, energy_budget: budget })
+        }
+    }
+}
+
+priv fn ns_parse_spawn_argument(
+    mut p: std.json.Pull,
+    mut lists: Vec<Vec<xb_mobs.SpawnerEntry>>,
+    mut charges: Vec<xb_mobs.MobSpawnCharge>,
+) fails { std.json.Bad } {
+    p.enter_object()?
+    loop {
+        let key_opt = p.next_field_key()?
+        let .Some(key) = key_opt else { break }
+        if xb_data.key_eq(key, "spawns_by_category") || xb_data.key_eq(key, "spawners") {
+            ns_parse_spawns_object(mut p, mut lists)?
+        } else if xb_data.key_eq(key, "spawn_costs") {
+            ns_parse_spawn_costs(mut p, mut charges)?
+        } else {
+            p.skip_value()?
+        }
+    }
+}
+
+priv fn ns_parse_biome_json(bytes: [u8]) -> Option<xb_mobs.BiomeSpawns> {
+    let p = std.json.Pull.new(bytes)
+    let lists: Vec<Vec<xb_mobs.SpawnerEntry>> = Vec.with_capacity(7)
+    for _ in 0..7u64 {
+        lists.push(Vec.new())
+    }
+    let charges: Vec<xb_mobs.MobSpawnCharge> = []
+    let ok = try {
+        p.enter_object()?
+        loop {
+            let key_opt = p.next_field_key()?
+            let .Some(key) = key_opt else { break }
+            if xb_data.key_eq(key, "attributes") {
+                p.enter_object()?
+                loop {
+                    let ak_opt = p.next_field_key()?
+                    let .Some(ak) = ak_opt else { break }
+                    if xb_data.key_eq(ak, "minecraft:gameplay/natural_mob_spawns") {
+                        p.enter_object()?
+                        loop {
+                            let nk_opt = p.next_field_key()?
+                            let .Some(nk) = nk_opt else { break }
+                            if xb_data.key_eq(nk, "argument") {
+                                ns_parse_spawn_argument(mut p, mut lists, mut charges)?
+                            } else {
+                                p.skip_value()?
+                            }
+                        }
+                    } else {
+                        p.skip_value()?
+                    }
+                }
+            } else if xb_data.key_eq(key, "spawners") || xb_data.key_eq(key, "spawns_by_category") {
+                ns_parse_spawns_object(mut p, mut lists)?
+            } else if xb_data.key_eq(key, "spawn_costs") {
+                ns_parse_spawn_costs(mut p, mut charges)?
+            } else {
+                p.skip_value()?
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok {
+        return .None
+    }
+    .Some(xb_mobs.BiomeSpawns.from_lists(move lists, move charges))
+}
+
+priv fn ns_load_biome_dir(
+    dir: str,
+    mut data: xb_mobs.NatSpawnData,
+) -> u64 needs { std.sys.Fs } {
+    let loaded: u64 = 0u64
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return 0u64 }
+    for i in 0..entries.len() {
+        let ent = entries[i]
+        if !(ent.kind is .File) {
+            continue
+        }
+        let name = ent.name.clone()
+        if !name.ends_with(".json") || name.len() <= 5u64 {
+            continue
+        }
+        let full = xb_data.join_path(dir, name)
+        let bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => continue }
+        if ns_parse_biome_json(bytes.view_of()) is .Some(b) {
+            let stem_len = name.len() - 5u64
+            let stem = name[0..stem_len].clone()
+            data.insert("minecraft:$stem", move b)
+            loaded += 1u64
+        }
+    }
+    loaded
+}
+
+priv fn ns_ensure_spawn_data(mut srv: ServerState) needs { std.sys.Fs } {
+    if srv.stage8.nat_spawn_loaded {
+        return
+    }
+    srv.stage8.nat_spawn_loaded = true
+    let d = xb_mobs.NatSpawnData.fallback()
+    let loaded: u64 = 0u64
+    if srv.config.vanilla_data_dir is .Some(root) {
+        let candidates: [str; 3] = [
+            xb_data.join_path(root, "worldgen/worldgen/biome"),
+            xb_data.join_path(root, "data/worldgen/biome"),
+            xb_data.join_path(root, "worldgen/biome"),
+        ]
+        for i in 0..3u64 {
+            let has = ns_dir_has_files(candidates[i])
+            if has {
+                loaded = ns_load_biome_dir(candidates[i], mut d)
+                break
+            }
+        }
+    }
+    let _ = loaded
+    srv.stage8.nat_spawn_data = move d
+}
+
+priv fn ns_dir_has_files(dir: str) -> bool needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return false }
+    for i in 0..entries.len() {
+        let ent = entries[i]
+        if (ent.kind is .File) && ent.name.ends_with(".json") {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Structure detection (vanilla grid placement formulas)
+// ---------------------------------------------------------------------------
+
+priv fn ns_floor_div(a: i32, b: i32) -> i32 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn ns_potential_chunk(
+    seed: i64,
+    spacing: i32,
+    separation: i32,
+    salt: i32,
+    gx: i32,
+    gz: i32,
+    tri: bool,
+) -> xb_math.ChunkPos {
+    let w = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    w.set_large_feature_with_salt(seed, gx, gz, salt)
+    let limit = spacing - separation
+    let ox: i32 = 0
+    let oz: i32 = 0
+    if tri {
+        ox = (w.next_int_bounded(limit) + w.next_int_bounded(limit)) / 2
+        oz = (w.next_int_bounded(limit) + w.next_int_bounded(limit)) / 2
+    } else {
+        ox = w.next_int_bounded(limit)
+        oz = w.next_int_bounded(limit)
+    }
+    xb_math.ChunkPos.new(gx * spacing + ox, gz * spacing + oz)
+}
+
+priv fn ns_in_fortress(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    let seed = srv.level_dat.seed
+    let cp = pos.chunk_pos()
+    let cell_x = ns_floor_div(cp.x, 27)
+    let cell_z = ns_floor_div(cp.z, 27)
+    for gx in (cell_x - 1)..=(cell_x + 1) {
+        for gz in (cell_z - 1)..=(cell_z + 1) {
+            let pc = ns_potential_chunk(seed, 27, 4, 30084232, gx, gz, false)
+            if xb_worldgen.is_structure_at(seed, .Nether, .NetherFortress, pc.x, pc.z) {
+                let bx = pc.x * 16
+                let bz = pc.z * 16
+                if pos.x >= bx - 64 && pos.x <= bx + 64
+                    && pos.z >= bz - 64 && pos.z <= bz + 64
+                    && pos.y >= 48 && pos.y <= 80
+                {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn ns_is_swamp_hut_chunk(seed: i64, cp: xb_math.ChunkPos) -> bool {
+    let gx = ns_floor_div(cp.x, 32)
+    let gz = ns_floor_div(cp.z, 32)
+    let pc = ns_potential_chunk(seed, 32, 8, 14357620, gx, gz, false)
+    pc.x == cp.x && pc.z == cp.z
+}
+
+priv fn ns_swamp_hut_height(_srv: ServerState, _cp: xb_math.ChunkPos) -> i32 {
+    // `SwampHutPiece(RandomSource, west, north)`: 7x7x9 at floor 64.
+    64i32
+}
+
+priv fn ns_is_monument_chunk(seed: i64, cp: xb_math.ChunkPos) -> bool {
+    let gx = ns_floor_div(cp.x, 32)
+    let gz = ns_floor_div(cp.z, 32)
+    let pc = ns_potential_chunk(seed, 32, 5, 10387313, gx, gz, true)
+    pc.x == cp.x && pc.z == cp.z
+}
+
+priv fn ns_in_swamp_hut(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    if !srv.stage9.enabled {
+        return false
+    }
+    let cp = pos.chunk_pos()
+    if !ns_is_swamp_hut_chunk(srv.stage9.seed, cp) {
+        return false
+    }
+    let bx = cp.x * 16
+    let bz = cp.z * 16
+    if pos.x < bx || pos.x > bx + 8 || pos.z < bz || pos.z > bz + 8 {
+        return false
+    }
+    let h = ns_swamp_hut_height(srv, cp)
+    pos.y >= h && pos.y <= h + 6
+}
+
+priv fn ns_in_monument(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    if !srv.stage9.enabled {
+        return false
+    }
+    let cp = pos.chunk_pos()
+    let cell_x = ns_floor_div(cp.x, 32)
+    let cell_z = ns_floor_div(cp.z, 32)
+    for gx in (cell_x - 1)..=(cell_x + 1) {
+        for gz in (cell_z - 1)..=(cell_z + 1) {
+            let pc = ns_potential_chunk(srv.stage9.seed, 32, 5, 10387313, gx, gz, true)
+            let west = pc.x * 16 - 29
+            let north = pc.z * 16 - 29
+            if pos.x >= west && pos.x <= west + 57
+                && pos.z >= north && pos.z <= north + 57
+                && pos.y >= 39 && pos.y <= 61
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ns_in_outpost(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    if !srv.stage9.enabled {
+        return false
+    }
+    let cp = pos.chunk_pos()
+    let gx = ns_floor_div(cp.x, 32)
+    let gz = ns_floor_div(cp.z, 32)
+    let pc = ns_potential_chunk(srv.stage9.seed, 32, 8, 165745296, gx, gz, false)
+    let bx = pc.x * 16
+    let bz = pc.z * 16
+    pos.x >= bx - 16 && pos.x <= bx + 48
+        && pos.z >= bz - 16 && pos.z <= bz + 48
+        && pos.y >= 50 && pos.y <= 140
+}
+
+// ---------------------------------------------------------------------------
+// Spawn list selection
+// ---------------------------------------------------------------------------
+
+priv fn ns_biome_spawns(srv: ServerState, name: str) -> Option<view xb_mobs.BiomeSpawns> {
+    if srv.stage8.nat_spawn_data.lookup(name) is .Some(b) {
+        return .Some(b)
+    }
+    srv.stage8.nat_spawn_data.lookup("minecraft:plains")
+}
+
+priv fn ns_biome_charge(srv: ServerState, name: str, kind: xb_mobs.MobKind) -> f64 {
+    let .Some(b) = ns_biome_spawns(srv, name) else {
+        return 0.0
+    }
+    let charges = b.charges.view_of()
+    for ci in 0..charges.len() {
+        let c = charges[ci]
+        if c.kind == kind {
+            return c.charge
+        }
+    }
+    0.0
+}
+
+priv fn ns_pick_fortress(mut rng: xb_rng.LegacyRandom) -> Option<xb_mobs.SpawnerEntry> {
+    let total: i32 = 10 + 5 + 8 + 2
+    let sel = rng.next_int_bounded(total)
+    if sel < 10 {
+        return .Some(xb_mobs.SpawnerEntry { kind: .Blaze, min_count: 2, max_count: 3, weight: 10 })
+    }
+    sel -= 10
+    if sel < 5 {
+        return .Some(xb_mobs.SpawnerEntry { kind: .ZombifiedPiglin, min_count: 4, max_count: 4, weight: 5 })
+    }
+    sel -= 5
+    if sel < 8 {
+        return .Some(xb_mobs.SpawnerEntry { kind: .WitherSkeleton, min_count: 5, max_count: 5, weight: 8 })
+    }
+    .Some(xb_mobs.SpawnerEntry { kind: .Skeleton, min_count: 5, max_count: 5, weight: 2 })
+}
+
+priv fn ns_pick_spawn_entry(
+    srv: ServerState,
+    dim: u8,
+    cat: xb_mobs.MobCategory,
+    pos: xb_math.BlockPos,
+    mut rng: xb_rng.LegacyRandom,
+) -> Option<xb_mobs.SpawnerEntry> {
+    if dim == 1u8 && cat == .Monster && ns_in_fortress(srv, pos) {
+        return ns_pick_fortress(mut rng)
+    }
+    if dim == 0u8 {
+        if ns_in_swamp_hut(srv, pos) {
+            if cat == .Creature {
+                let _ = rng.next_int_bounded(1)
+                return .Some(xb_mobs.SpawnerEntry { kind: .Cat, min_count: 1, max_count: 1, weight: 1 })
+            }
+            if cat == .Monster {
+                let _ = rng.next_int_bounded(1)
+                return .Some(xb_mobs.SpawnerEntry { kind: .Witch, min_count: 1, max_count: 1, weight: 1 })
+            }
+        }
+        if ns_in_monument(srv, pos) {
+            if cat == .Monster {
+                let _ = rng.next_int_bounded(1)
+                return .Some(xb_mobs.SpawnerEntry { kind: .Guardian, min_count: 2, max_count: 4, weight: 1 })
+            }
+            if cat == .UndergroundWater {
+                return .None
+            }
+        }
+        if ns_in_outpost(srv, pos) {
+            if cat == .Monster {
+                let _ = rng.next_int_bounded(1)
+                return .Some(xb_mobs.SpawnerEntry { kind: .Pillager, min_count: 1, max_count: 1, weight: 1 })
+            }
+        }
+    }
+    let name = ns_biome_name(srv, dim, pos)
+    let .Some(b) = ns_biome_spawns(srv, name) else {
+        return .None
+    }
+    let entries = b.entries.view_of()
+    let ci = cat.index()
+    xb_mobs.pick_spawner_entry(entries, b.starts[ci], b.ends[ci], mut rng)
+}
+
+priv fn ns_list_contains(
+    srv: ServerState,
+    dim: u8,
+    cat: xb_mobs.MobCategory,
+    kind: xb_mobs.MobKind,
+    pos: xb_math.BlockPos,
+) -> bool {
+    if dim == 1u8 && cat == .Monster && ns_in_fortress(srv, pos) {
+        return kind == .Blaze || kind == .ZombifiedPiglin || kind == .WitherSkeleton || kind == .Skeleton
+    }
+    if dim == 0u8 {
+        if ns_in_swamp_hut(srv, pos) {
+            if cat == .Creature {
+                return kind == .Cat
+            }
+            if cat == .Monster {
+                return kind == .Witch
+            }
+        }
+        if ns_in_monument(srv, pos) {
+            if cat == .Monster {
+                return kind == .Guardian
+            }
+            if cat == .UndergroundWater {
+                return false
+            }
+        }
+        if ns_in_outpost(srv, pos) {
+            if cat == .Monster {
+                return kind == .Pillager
+            }
+        }
+    }
+    let name = ns_biome_name(srv, dim, pos)
+    let .Some(b) = ns_biome_spawns(srv, name) else {
+        return false
+    }
+    let entries = b.entries.view_of()
+    let ci = cat.index()
+    xb_mobs.spawner_list_has(entries, b.starts[ci], b.ends[ci], kind)
+}
+
+priv fn ns_sample_count(data: xb_mobs.SpawnerEntry, mut rng: xb_rng.LegacyRandom) -> i32 {
+    if data.min_count == data.max_count {
+        return data.min_count
+    }
+    data.min_count + rng.next_int_bounded(data.max_count - data.min_count + 1)
+}
+
+// ---------------------------------------------------------------------------
+// Light / spawn rules / obstruction
+// ---------------------------------------------------------------------------
+
+priv fn ns_sky_light(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> i32 {
+    if dim == srv.active_dim {
+        return srv.light.sky_light_at(pos).to_i32()
+    }
+    // The Nether has no sky light; the End keeps sky light 15 (`has_skylight`).
+    if dim == 1u8 {
+        return 0i32
+    }
+    if dim == 2u8 {
+        if srv.stage10.end_light is .Some(le) {
+            return le.sky_light_at(pos).to_i32()
+        }
+    }
+    0i32
+}
+
+priv fn ns_block_light(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> i32 {
+    if dim == srv.active_dim {
+        return srv.light.block_light_at(pos).to_i32()
+    }
+    if dim == 1u8 {
+        if srv.stage10.nether_light is .Some(le) {
+            return le.block_light_at(pos).to_i32()
+        }
+        return 0i32
+    }
+    if dim == 2u8 {
+        if srv.stage10.end_light is .Some(le) {
+            return le.block_light_at(pos).to_i32()
+        }
+    }
+    0i32
+}
+
+priv fn ns_sky_darken(srv: ServerState) -> i32 {
+    let t = srv.stage7.world_time.day_time
+    let tt = if t < 0i64 { t % 24000i64 + 24000i64 } else { t % 24000i64 }
+    let factor: f32 = 1.0f32
+    if tt >= 133i64 && tt <= 11867i64 {
+        factor = 1.0f32
+    } else if tt > 11867i64 && tt < 13670i64 {
+        let a = (tt - 11867i64).to_f32() / (13670i64 - 11867i64).to_f32()
+        factor = 1.0f32 + a * (0.26666668f32 - 1.0f32)
+    } else if tt >= 13670i64 && tt <= 22330i64 {
+        factor = 0.26666668f32
+    } else {
+        let u = if tt < 133i64 { tt + 24000i64 } else { tt }
+        let a = (u - 22330i64).to_f32() / (24133i64 - 22330i64).to_f32()
+        factor = 0.26666668f32 + a * (1.0f32 - 0.26666668f32)
+    }
+    let level0 = 15.0f32 * factor
+    let level = level0
+    let rain = srv.stage7.weather.rain_level
+    let thunder = srv.stage7.weather.thunder_level * rain
+    let rain_only = rain - thunder
+    let level1 = if rain_only > 0.0f32 {
+        let rv = 0.3125f32 * level + (1.0f32 - 0.3125f32) * 4.0f32
+        level + rain_only * (rv - level)
+    } else {
+        level
+    }
+    let level2 = if thunder > 0.0f32 {
+        let tv = 0.52734375f32 * level1 + (1.0f32 - 0.52734375f32) * 4.0f32
+        level1 + thunder * (tv - level1)
+    } else {
+        level1
+    }
+    (15.0f32 - level2).to_i32()
+}
+
+priv fn ns_raw_brightness(srv: ServerState, dim: u8, pos: xb_math.BlockPos, darkening: i32) -> i32 {
+    let b = ns_block_light(srv, dim, pos)
+    let s = ns_sky_light(srv, dim, pos) - darkening
+    if b > s { b } else { s }
+}
+
+priv fn ns_dark_enough(
+    mut rng: xb_rng.LegacyRandom,
+    srv: ServerState,
+    dim: u8,
+    pos: xb_math.BlockPos,
+) -> bool {
+    let sky = ns_sky_light(srv, dim, pos)
+    let block = ns_block_light(srv, dim, pos)
+    if sky > rng.next_int_bounded(32) {
+        return false
+    }
+    let block_limit: i32 = if dim == 1u8 { 15i32 } else { 0i32 }
+    if block_limit < 15 && block > block_limit {
+        return false
+    }
+    let sample: i32 = 0
+    if dim == 1u8 {
+        sample = 7i32
+    } else if dim == 2u8 {
+        sample = 15i32
+    } else {
+        sample = rng.next_int_bounded(8)
+    }
+    let darkening = if dim == 0u8 { ns_sky_darken(srv) } else { 0i32 }
+    let thundering = dim == 0u8 && srv.stage7.weather.thundering
+    let bright = if thundering {
+        ns_raw_brightness(srv, dim, pos, 10)
+    } else {
+        ns_raw_brightness(srv, dim, pos, darkening)
+    }
+    bright <= sample
+}
+
+priv fn ns_check_mob_below(
+    srv: ServerState,
+    dim: u8,
+    kind: xb_mobs.MobKind,
+    pos: xb_math.BlockPos,
+) -> bool {
+    let below = xb_math.BlockPos.new(pos.x, pos.y - 1, pos.z)
+    ns_valid_spawn_block(srv, kind, ns_block(srv, dim, below))
+}
+
+priv fn ns_below_name(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> str {
+    let below = xb_math.BlockPos.new(pos.x, pos.y - 1, pos.z)
+    let st = ns_block(srv, dim, below)
+    if st == 0u32 {
+        return "minecraft:air"
+    }
+    smp_state_block_name(srv, st)
+}
+
+priv fn ns_surface_slime_chance(srv: ServerState) -> f32 {
+    let idx = ((srv.stage7.world_time.world_age / 24000i64) % 8i64).to_u64()
+    match idx {
+        0u64 => 0.5f32,
+        1u64 => 0.375f32,
+        2u64 => 0.25f32,
+        3u64 => 0.125f32,
+        4u64 => 0.0f32,
+        5u64 => 0.125f32,
+        6u64 => 0.25f32,
+        _ => 0.375f32,
+    }
+}
+
+priv fn ns_slime_chunk(seed: i64, cx: i32, cz: i32) -> bool {
+    let x64 = cx.to_i64()
+    let z64 = cz.to_i64()
+    let a = smp_wrap_i32_local(x64 * x64 * 4987142i64)
+    let b = smp_wrap_i32_local(x64 * 5947611i64)
+    let c = smp_wrap_i32_local(z64 * z64 * 4392871i64)
+    let d = smp_wrap_i32_local(z64 * 389711i64)
+    let s = (seed + a + b + c + d) ^ 987234911i64
+    let r = xb_rng.LegacyRandom.new(s)
+    r.next_int_bounded(10) == 0
+}
+
+priv fn smp_wrap_i32_local(v: i64) -> i64 {
+    let m = v % 4294967296i64
+    let u = if m < 0i64 { m + 4294967296i64 } else { m }
+    if u >= 2147483648i64 { u - 4294967296i64 } else { u }
+}
+
+priv fn ns_slime_rules(
+    mut rng: xb_rng.LegacyRandom,
+    srv: ServerState,
+    dim: u8,
+    kind: xb_mobs.MobKind,
+    pos: xb_math.BlockPos,
+    peaceful: bool,
+) -> bool {
+    if peaceful {
+        return false
+    }
+    let biome = ns_biome_name(srv, dim, pos)
+    if (biome == "minecraft:swamp" || biome == "minecraft:mangrove_swamp")
+        && pos.y > 50 && pos.y < 70
+    {
+        let chance = if dim == 0u8 { ns_surface_slime_chance(srv) } else { 0.0f32 }
+        if rng.next_float() < chance {
+            let dark = if dim == 0u8 { ns_sky_darken(srv) } else { 0i32 }
+            if ns_raw_brightness(srv, dim, pos, dark) <= rng.next_int_bounded(8) {
+                return ns_check_mob_below(srv, dim, kind, pos)
+            }
+        }
+    }
+    let cp = pos.chunk_pos()
+    if rng.next_int_bounded(10) == 0
+        && ns_slime_chunk(srv.stage9.seed, cp.x, cp.z)
+        && pos.y < 40
+    {
+        return ns_check_mob_below(srv, dim, kind, pos)
+    }
+    false
+}
+
+priv fn ns_check_spawn_rules(
+    mut rng: xb_rng.LegacyRandom,
+    srv: ServerState,
+    dim: u8,
+    kind: xb_mobs.MobKind,
+    pos: xb_math.BlockPos,
+    peaceful: bool,
+) -> bool {
+    if !xb_mobs.spawn_kind_allowed_peaceful(kind) && peaceful {
+        return false
+    }
+    let rule = xb_mobs.spawn_rule_of(kind)
+    if rule == xb_mobs.NS_RULE_MOB {
+        return ns_check_mob_below(srv, dim, kind, pos)
+    }
+    if rule == xb_mobs.NS_RULE_MONSTER {
+        return ns_dark_enough(mut rng, srv, dim, pos) && ns_check_mob_below(srv, dim, kind, pos)
+    }
+    if rule == xb_mobs.NS_RULE_ANY_LIGHT_MONSTER {
+        return ns_check_mob_below(srv, dim, kind, pos)
+    }
+    if rule == xb_mobs.NS_RULE_ANIMAL {
+        let below = ns_below_name(srv, dim, pos)
+        return below == "minecraft:grass_block" && ns_raw_brightness(srv, dim, pos, 0) > 8
+    }
+    if rule == xb_mobs.NS_RULE_SLIME {
+        return ns_slime_rules(mut rng, srv, dim, kind, pos, peaceful)
+    }
+    if rule == xb_mobs.NS_RULE_DROWNED {
+        let below = xb_math.BlockPos.new(pos.x, pos.y - 1, pos.z)
+        let below_water = ns_is_water_at(srv, dim, below)
+        if !below_water {
+            return false
+        }
+        let water_at_pos = ns_is_water_at(srv, dim, pos)
+        let can_monster = !peaceful && ns_dark_enough(mut rng, srv, dim, pos) && water_at_pos
+        let biome = ns_biome_name(srv, dim, pos)
+        if biome == "minecraft:river" || biome == "minecraft:frozen_river" {
+            return rng.next_int_bounded(15) == 0 && can_monster
+        }
+        let sea = if dim == 0u8 { 63i32 } else { 32i32 }
+        return rng.next_int_bounded(40) == 0 && pos.y < sea - 5 && can_monster
+    }
+    if rule == xb_mobs.NS_RULE_GHAST {
+        return !peaceful && rng.next_int_bounded(20) == 0 && ns_check_mob_below(srv, dim, kind, pos)
+    }
+    if rule == xb_mobs.NS_RULE_NOT_NETHER_WART {
+        return ns_below_name(srv, dim, pos) != "minecraft:nether_wart_block"
+    }
+    if rule == xb_mobs.NS_RULE_ZOMBIFIED_PIGLIN {
+        return !peaceful && ns_below_name(srv, dim, pos) != "minecraft:nether_wart_block"
+    }
+    if rule == xb_mobs.NS_RULE_BAT {
+        let cp = pos.chunk_pos()
+        let lx = (pos.x & 15).to_u64()
+        let lz = (pos.z & 15).to_u64()
+        let .Some(top) = ns_top_y(srv, dim, cp, lx, lz) else { return false }
+        if pos.y >= top || rng.next_int_bounded(2) != 0 {
+            return false
+        }
+        let dark = if dim == 0u8 { ns_sky_darken(srv) } else { 0i32 }
+        if ns_raw_brightness(srv, dim, pos, dark) > rng.next_int_bounded(4) {
+            return false
+        }
+        return ns_check_mob_below(srv, dim, kind, pos)
+    }
+    if rule == xb_mobs.NS_RULE_SURFACE_MONSTER {
+        if !ns_dark_enough(mut rng, srv, dim, pos) || !ns_check_mob_below(srv, dim, kind, pos) {
+            return false
+        }
+        let cp = pos.chunk_pos()
+        let lx = (pos.x & 15).to_u64()
+        let lz = (pos.z & 15).to_u64()
+        let .Some(top) = ns_motion_top_y(srv, dim, cp, lx, lz) else { return false }
+        return top <= pos.y
+    }
+    if rule == xb_mobs.NS_RULE_MAGMA_CUBE {
+        return !peaceful
+    }
+    if rule == xb_mobs.NS_RULE_SILVERFISH {
+        return ns_check_mob_below(srv, dim, kind, pos)
+    }
+    if rule == xb_mobs.NS_RULE_OCELOT {
+        return rng.next_int_bounded(3) != 0
+    }
+    true
+}
+
+priv fn ns_aabb(kind: xb_mobs.MobKind, x: f64, y: f64, z: f64) -> NsAabb {
+    let spec = xb_mobs.mob_spec(kind)
+    let hw = spec.width / 2.0
+    NsAabb {
+        min_x: x - hw,
+        min_y: y,
+        min_z: z - hw,
+        max_x: x + hw,
+        max_y: y + spec.height,
+        max_z: z + hw,
+    }
+}
+
+priv fn ns_box_has_liquid(srv: ServerState, dim: u8, box: NsAabb) -> bool {
+    let bx0 = box.min_x.floor().to_i32()
+    let bx1 = box.max_x.floor().to_i32()
+    let by0 = box.min_y.floor().to_i32()
+    let by1 = box.max_y.floor().to_i32()
+    let bz0 = box.min_z.floor().to_i32()
+    let bz1 = box.max_z.floor().to_i32()
+    for bx in bx0..=bx1 {
+        let fx = bx.to_f64()
+        if !(fx < box.max_x && fx + 1.0 > box.min_x) {
+            continue
+        }
+        for by in by0..=by1 {
+            let fy = by.to_f64()
+            if !(fy < box.max_y && fy + 1.0 > box.min_y) {
+                continue
+            }
+            for bz in bz0..=bz1 {
+                let fz = bz.to_f64()
+                if !(fz < box.max_z && fz + 1.0 > box.min_z) {
+                    continue
+                }
+                let st = ns_block(srv, dim, xb_math.BlockPos.new(bx, by, bz))
+                if ns_state_liquid(srv, st) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn ns_box_collides(srv: ServerState, dim: u8, box: NsAabb) -> bool {
+    let bx0 = box.min_x.floor().to_i32()
+    let bx1 = box.max_x.floor().to_i32()
+    let by0 = box.min_y.floor().to_i32()
+    let by1 = box.max_y.floor().to_i32()
+    let bz0 = box.min_z.floor().to_i32()
+    let bz1 = box.max_z.floor().to_i32()
+    for bx in bx0..=bx1 {
+        let fx = bx.to_f64()
+        if !(fx < box.max_x && fx + 1.0 > box.min_x) {
+            continue
+        }
+        for by in by0..=by1 {
+            let fy = by.to_f64()
+            if !(fy < box.max_y && fy + 1.0 > box.min_y) {
+                continue
+            }
+            for bz in bz0..=bz1 {
+                let fz = bz.to_f64()
+                if !(fz < box.max_z && fz + 1.0 > box.min_z) {
+                    continue
+                }
+                let st = ns_block(srv, dim, xb_math.BlockPos.new(bx, by, bz))
+                if s8_state_is_solid(srv, st) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn ns_spawn_position_ok(
+    srv: ServerState,
+    dim: u8,
+    kind: xb_mobs.MobKind,
+    pos: xb_math.BlockPos,
+) -> bool {
+    let placement = xb_mobs.spawn_placement_of(kind)
+    if placement == xb_mobs.NS_PLACE_NO_RESTRICTIONS {
+        return true
+    }
+    if placement == xb_mobs.NS_PLACE_IN_LAVA {
+        return smp_state_block_name(srv, ns_block(srv, dim, pos)) == "minecraft:lava"
+    }
+    if placement == xb_mobs.NS_PLACE_IN_WATER {
+        if !ns_is_water_at(srv, dim, pos) {
+            return false
+        }
+        let above = xb_math.BlockPos.new(pos.x, pos.y + 1, pos.z)
+        if ns_is_redstone_conductor(srv, ns_block(srv, dim, above)) {
+            return false
+        }
+        return true
+    }
+    let below = xb_math.BlockPos.new(pos.x, pos.y - 1, pos.z)
+    if !ns_valid_spawn_block(srv, kind, ns_block(srv, dim, below)) {
+        return false
+    }
+    let at = ns_block(srv, dim, pos)
+    if !ns_valid_empty_spawn_state(srv, kind, at) {
+        return false
+    }
+    let above = xb_math.BlockPos.new(pos.x, pos.y + 1, pos.z)
+    if !ns_valid_empty_spawn_state(srv, kind, ns_block(srv, dim, above)) {
+        return false
+    }
+    true
+}
+
+priv fn ns_nearest_player_dist_sq(
+    ps: [xb_mobs.PlayerSnapshot],
+    x: f64,
+    y: f64,
+    z: f64,
+) -> Option<f64> {
+    let found = false
+    let best: f64 = 0.0
+    for i in 0..ps.len() {
+        let p = ps[i]
+        if !p.alive {
+            continue
+        }
+        let dx = p.x - x
+        let dy = p.y - y
+        let dz = p.z - z
+        let d2 = dx * dx + dy * dy + dz * dz
+        if !found || d2 < best {
+            best = d2
+            found = true
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+priv fn ns_right_distance(
+    srv: ServerState,
+    dim: u8,
+    chunk: xb_math.ChunkPos,
+    pos: xb_math.BlockPos,
+    nearest: f64,
+) -> bool {
+    if nearest <= NS_MIN_SPAWN_DISTANCE_SQR {
+        return false
+    }
+    if dim == 0u8 {
+        let sx = srv.spawn_x.floor()
+        let sy = srv.spawn_y.floor()
+        let sz = srv.spawn_z.floor()
+        let dx = sx + 0.5 - (pos.x.to_f64() + 0.5)
+        let dy = sy + 0.5 - pos.y.to_f64()
+        let dz = sz + 0.5 - (pos.z.to_f64() + 0.5)
+        if dx * dx + dy * dy + dz * dz < NS_MIN_SPAWN_DISTANCE_SQR {
+            return false
+        }
+    }
+    let pos_chunk = pos.chunk_pos()
+    if pos_chunk == chunk {
+        return true
+    }
+    ns_chunk_loaded(srv, dim, pos_chunk)
+}
+
+priv fn ns_instance_ok(
+    srv: ServerState,
+    dim: u8,
+    kind: xb_mobs.MobKind,
+    pos: xb_math.BlockPos,
+) -> bool {
+    let rule = xb_mobs.spawn_instance_rule(kind)
+    if rule == xb_mobs.NS_INSTANCE_ALWAYS {
+        return true
+    }
+    let dark = if dim == 0u8 { ns_sky_darken(srv) } else { 0i32 }
+    let bright = ns_raw_brightness(srv, dim, pos, dark).to_f32() / 15.0f32
+    let curved = bright / (4.0f32 - 3.0f32 * bright)
+    // `DimensionType.ambient_light`: the End is 0.25, the other dimensions 0.
+    let ambient: f32 = if dim == 2u8 { 0.25f32 } else { 0.0f32 }
+    let magic = curved + ambient * (1.0f32 - curved) - 0.5f32
+    if rule == xb_mobs.NS_INSTANCE_MONSTER {
+        return magic <= 0.0f32
+    }
+    if rule == xb_mobs.NS_INSTANCE_ANIMAL {
+        return ns_below_name(srv, dim, pos) == "minecraft:grass_block" || magic >= 0.0f32
+    }
+    if rule == xb_mobs.NS_INSTANCE_GUARDIAN {
+        return ns_is_water_at(srv, dim, pos) || magic <= 0.0f32
+    }
+    if rule == xb_mobs.NS_INSTANCE_SILVERFISH || rule == xb_mobs.NS_INSTANCE_GIANT
+        || rule == xb_mobs.NS_INSTANCE_MOOSHROOM || rule == xb_mobs.NS_INSTANCE_TURTLE
+    {
+        let below = xb_math.BlockPos.new(pos.x, pos.y - 1, pos.z)
+        let bname = smp_state_block_name(srv, ns_block(srv, dim, below))
+        if rule == xb_mobs.NS_INSTANCE_SILVERFISH {
+            let hosti = bname == "minecraft:stone" || bname == "minecraft:cobblestone"
+                || bname == "minecraft:mossy_cobblestone" || bname == "minecraft:stone_bricks"
+                || bname == "minecraft:mossy_stone_bricks" || bname == "minecraft:cracked_stone_bricks"
+                || bname == "minecraft:chiseled_stone_bricks" || bname == "minecraft:granite"
+                || bname == "minecraft:diorite" || bname == "minecraft:andesite"
+            return hosti || magic <= 0.0f32
+        }
+        if rule == xb_mobs.NS_INSTANCE_GIANT {
+            return magic >= 0.0f32
+        }
+        if rule == xb_mobs.NS_INSTANCE_MOOSHROOM {
+            return bname == "minecraft:mycelium" || magic >= 0.0f32
+        }
+        return ns_is_water_at(srv, dim, pos) || bname.ends_with("sand") || magic >= 0.0f32
+    }
+    true
+}
+
+priv fn ns_valid_position_for_mob(
+    srv: ServerState,
+    dim: u8,
+    kind: xb_mobs.MobKind,
+    pos: xb_math.BlockPos,
+    nearest: f64,
+) -> bool {
+    let cat = xb_mobs.mob_spec(kind).category
+    let d = xb_mobs.spawn_despawn_distance(cat)
+    if !xb_mobs.spawn_kind_can_spawn_far(kind) && nearest > d * d {
+        return false
+    }
+    if !ns_instance_ok(srv, dim, kind, pos) {
+        return false
+    }
+    let feet_x = pos.x.to_f64() + 0.5
+    let feet_y = pos.y.to_f64()
+    let feet_z = pos.z.to_f64() + 0.5
+    let box = ns_aabb(kind, feet_x, feet_y, feet_z)
+    let mode = xb_mobs.spawn_obstruction_mode(kind)
+    if mode != xb_mobs.NS_OBSTRUCT_COLLISION_ONLY && ns_box_has_liquid(srv, dim, box) {
+        return false
+    }
+    if mode != xb_mobs.NS_OBSTRUCT_LIQUID_ONLY && ns_box_collides(srv, dim, box) {
+        return false
+    }
+    true
+}
+
+priv fn ns_valid_spawn_position(
+    mut rng: xb_rng.LegacyRandom,
+    srv: ServerState,
+    dim: u8,
+    expected_cat: xb_mobs.MobCategory,
+    data: xb_mobs.SpawnerEntry,
+    pos: xb_math.BlockPos,
+    nearest: f64,
+    skip_same_pos_pick: bool,
+    peaceful: bool,
+) -> bool {
+    let kind = data.kind
+    let cat = xb_mobs.mob_spec(kind).category
+    if cat == .Misc {
+        return false
+    }
+    if !xb_mobs.spawn_kind_can_spawn_far(kind) {
+        let d = xb_mobs.spawn_despawn_distance(cat)
+        if nearest > d * d {
+            return false
+        }
+    }
+    if !(skip_same_pos_pick && cat == expected_cat)
+        && !ns_list_contains(srv, dim, cat, kind, pos)
+    {
+        return false
+    }
+    if !ns_spawn_position_ok(srv, dim, kind, pos) {
+        return false
+    }
+    if !ns_check_spawn_rules(mut rng, srv, dim, kind, pos, peaceful) {
+        return false
+    }
+    let box = ns_aabb(kind, pos.x.to_f64() + 0.5, pos.y.to_f64(), pos.z.to_f64() + 0.5)
+    if ns_box_collides(srv, dim, box) {
+        return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Spawn-state census, caps, chunk set
+// ---------------------------------------------------------------------------
+
+priv fn ns_census(mut srv: ServerState, dim: u8, ps: [xb_mobs.PlayerSnapshot]) {
+    for c in 0..7u64 {
+        srv.stage8.nat_counts[c] = 0u32
+    }
+    srv.stage8.nat_player_counts.clear()
+    for _ in 0..ps.len() {
+        srv.stage8.nat_player_counts.push([0u32; 7])
+    }
+    srv.stage8.nat_charges.clear()
+    let n = srv.stage8.mobs.hot.len()
+    for i in 0..n {
+        let alive = false
+        let persistent = false
+        let kind_id = 0u8
+        let eid = 0u32
+        let mx = 0.0f64
+        let my = 0.0f64
+        let mz = 0.0f64
+        {
+            let v = srv.stage8.mobs.hot.view_of()
+            alive = v.alive[i]
+            persistent = v.persistent[i]
+            kind_id = v.kind_id[i]
+            eid = v.entity_id[i]
+            mx = v.x[i]
+            my = v.y[i]
+            mz = v.z[i]
+        }
+        if !alive || persistent {
+            continue
+        }
+        let .Some(kind) = xb_mobs.MobKind.from_id(kind_id) else {
+            continue
+        }
+        let edim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
+        if edim != dim {
+            continue
+        }
+        let cat = xb_mobs.mob_spec(kind).category
+        if cat == .Misc {
+            continue
+        }
+        if dim == 1u8 {
+            let bpos = xb_math.BlockPos.new(mx.floor().to_i32(), my.floor().to_i32(), mz.floor().to_i32())
+            let bname = ns_biome_name(srv, dim, bpos)
+            let charge = ns_biome_charge(srv, bname, kind)
+            if charge != 0.0 {
+                srv.stage8.nat_charges.push((bpos.x, bpos.y, bpos.z, charge))
+            }
+        }
+        let idx = cat.index()
+        srv.stage8.nat_counts[idx] += 1u32
+        let cp = xb_math.ChunkPos.new(mx.floor().to_i32() >> 4, mz.floor().to_i32() >> 4)
+        let ccx = (cp.x * 16 + 8).to_f64()
+        let ccz = (cp.z * 16 + 8).to_f64()
+        for pi in 0..ps.len() {
+            let p = ps[pi]
+            let dx = ccx - p.x
+            let dz = ccz - p.z
+            if dx * dx + dz * dz < NS_SPAWN_CHUNK_RANGE_SQR {
+                let pc = srv.stage8.nat_player_counts[pi]
+                pc[idx] += 1u32
+                srv.stage8.nat_player_counts[pi] = pc
+            }
+        }
+    }
+}
+
+priv fn ns_pack_sortable(cx: i32, cz: i32) -> i64 {
+    let bx = cx.to_i64() << 32i64
+    let bz = (cz.to_i64() + 0x80000000i64) & 0xFFFFFFFFi64
+    bx | bz
+}
+
+priv fn ns_unpack_sortable(k: i64) -> xb_math.ChunkPos {
+    let cx = (k >> 32i64).to_i32()
+    let cz = ((k & 0xFFFFFFFFi64) - 0x80000000i64).to_i32()
+    xb_math.ChunkPos.new(cx, cz)
+}
+
+/// Exact union area of `[hx-8, hx+8] x [hz-8, hz+8]` squares across all players
+/// without inserting `289 * players` entries into `nat_chunk_seen`.
+priv fn ns_spawnable_chunk_count(mut srv: ServerState, ps: [xb_mobs.PlayerSnapshot]) -> i32 {
+    let _ = srv
+    let pn = ps.len()
+    if pn == 0u64 {
+        return 0
+    }
+    if pn == 1u64 {
+        return 289
+    }
+    let unique: Vec<(i32, i32)> = Vec.with_capacity(pn)
+    for pi in 0..pn {
+        let p = ps[pi]
+        let hx = p.x.floor().to_i32() >> 4
+        let hz = p.z.floor().to_i32() >> 4
+        let seen = false
+        for ui in 0..unique.len() {
+            let u = unique[ui]
+            if u.0 == hx && u.1 == hz {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            unique.push((hx, hz))
+        }
+    }
+    let un = unique.len()
+    if un == 1u64 {
+        return 289
+    }
+    let xs: Vec<i32> = Vec.with_capacity(un * 2u64)
+    for ui in 0..un {
+        let hx = unique[ui].0
+        xs.push(hx - 8)
+        xs.push(hx + 9)
+    }
+    xs.sort()
+    let x_cnt = xs.len()
+    let x_uniq = 0u64
+    for xi in 0..x_cnt {
+        let xv = xs[xi]
+        if x_uniq == 0u64 || xs[x_uniq - 1u64] != xv {
+            xs[x_uniq] = xv
+            x_uniq += 1u64
+        }
+    }
+    let total: i64 = 0i64
+    let ys: Vec<i64> = Vec.with_capacity(un)
+    for xi in 0..(x_uniq - 1u64) {
+        let x0 = xs[xi]
+        let x1 = xs[xi + 1u64]
+        let w = (x1 - x0).to_i64()
+        ys.clear()
+        for ui in 0..un {
+            let u = unique[ui]
+            if u.0 - 8 <= x0 && x0 < u.0 + 9 {
+                let y0 = (u.1 - 8).to_i64()
+                let y1 = (u.1 + 9).to_i64()
+                ys.push(((y0 + 0x80000000i64) << 32i64) | ((y1 + 0x80000000i64) & 0xFFFFFFFFi64))
+            }
+        }
+        if ys.is_empty() {
+            continue
+        }
+        ys.sort()
+        let h: i64 = 0i64
+        let cur_s = (ys[0] >> 32i64) - 0x80000000i64
+        let cur_e = (ys[0] & 0xFFFFFFFFi64) - 0x80000000i64
+        for yi in 1..ys.len() {
+            let s = (ys[yi] >> 32i64) - 0x80000000i64
+            let e = (ys[yi] & 0xFFFFFFFFi64) - 0x80000000i64
+            if s <= cur_e {
+                if e > cur_e {
+                    cur_e = e
+                }
+            } else {
+                h += cur_e - cur_s
+                cur_s = s
+                cur_e = e
+            }
+        }
+        h += cur_e - cur_s
+        total += w * h
+    }
+    total.to_i32()
+}
+
+priv fn ns_local_cap_ok(
+    srv: ServerState,
+    ps: [xb_mobs.PlayerSnapshot],
+    cat: xb_mobs.MobCategory,
+    cp: xb_math.ChunkPos,
+) -> bool {
+    let limit = cat.cap().to_i32()
+    if limit <= 0 {
+        return false
+    }
+    let cx = (cp.x * 16 + 8).to_f64()
+    let cz = (cp.z * 16 + 8).to_f64()
+    let idx = cat.index()
+    for pi in 0..ps.len() {
+        let p = ps[pi]
+        let dx = cx - p.x
+        let dz = cz - p.z
+        if dx * dx + dz * dz < NS_SPAWN_CHUNK_RANGE_SQR {
+            if srv.stage8.nat_player_counts[pi][idx] < limit.to_u32() {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ns_collect_eligible_chunks(
+    mut srv: ServerState,
+    dim: u8,
+    ps: [xb_mobs.PlayerSnapshot],
+) {
+    srv.stage8.nat_chunks.clear()
+    // Vanilla active spawn chunks: square of view distance around the player,
+    // minus chunks whose centre is 128 blocks or more away.
+    // Pack sortable `(cx, cz)` keys without HashSet churn; deduplicate and
+    // filter loaded chunks once per unique candidate after sorting.
+    let reach = srv.config.clamped_view_distance().to_i32()
+    let d_lim = if reach < 8i32 { reach } else { 8i32 }
+    let min_d = -d_lim
+    let max_d = d_lim
+    for pi in 0..ps.len() {
+        let p = ps[pi]
+        let hx = p.x.floor().to_i32() >> 4
+        let hz = p.z.floor().to_i32() >> 4
+        for dx in min_d..=max_d {
+            let cx = hx + dx
+            let cxw = (cx * 16 + 8).to_f64()
+            let ddx = cxw - p.x
+            let ddx2 = ddx * ddx
+            if ddx2 >= NS_SPAWN_CHUNK_RANGE_SQR {
+                continue
+            }
+            for dz in min_d..=max_d {
+                let cz = hz + dz
+                let czw = (cz * 16 + 8).to_f64()
+                let ddz = czw - p.z
+                if ddx2 + ddz * ddz >= NS_SPAWN_CHUNK_RANGE_SQR {
+                    continue
+                }
+                srv.stage8.nat_chunks.push(ns_pack_sortable(cx, cz))
+            }
+        }
+    }
+    if srv.stage8.nat_chunks.is_empty() {
+        return
+    }
+    srv.stage8.nat_chunks.sort()
+    let raw_n = srv.stage8.nat_chunks.len()
+    let write_i = 0u64
+    let prev = 0i64
+    let has_prev = false
+    for i in 0..raw_n {
+        let sk = srv.stage8.nat_chunks[i]
+        if has_prev && sk == prev {
+            continue
+        }
+        prev = sk
+        has_prev = true
+        let cp = ns_unpack_sortable(sk)
+        if ns_chunk_loaded(srv, dim, cp) {
+            srv.stage8.nat_chunks[write_i] = cp.pack_long()
+            write_i += 1u64
+        }
+    }
+    srv.stage8.nat_chunks.truncate(write_i)
+}
+
+priv fn ns_sort_and_shuffle_chunks(mut srv: ServerState, mut rng: xb_rng.LegacyRandom) {
+    // `ns_collect_eligible_chunks` leaves `srv.stage8.nat_chunks` sorted ascending by `(cx, cz)`.
+    let n = srv.stage8.nat_chunks.len()
+    loop (i: u64 = n) {
+        if i <= 1u64 {
+            break
+        }
+        let j = rng.next_int_bounded(i.to_i32()).to_u64()
+        let a = srv.stage8.nat_chunks[i - 1u64]
+        let b = srv.stage8.nat_chunks[j]
+        srv.stage8.nat_chunks[i - 1u64] = b
+        srv.stage8.nat_chunks[j] = a
+        continue(i - 1u64)
+    }
+    srv.stage8.nat_rng = rng
+}
+
+// ---------------------------------------------------------------------------
+// Spawn execution
+// ---------------------------------------------------------------------------
+
+priv fn ns_charge_ok(srv: ServerState, dim: u8, kind: xb_mobs.MobKind, pos: xb_math.BlockPos) -> bool {
+    if dim != 1u8 {
+        return true
+    }
+    let bname = ns_biome_name(srv, dim, pos)
+    let .Some(b) = ns_biome_spawns(srv, bname) else {
+        return true
+    }
+    let charges = b.charges.view_of()
+    for ci in 0..charges.len() {
+        let c = charges[ci]
+        if c.kind == kind {
+            if c.charge == 0.0 {
+                return true
+            }
+            let list = srv.stage8.nat_charges.view_of()
+            let sum: f64 = 0.0
+            for j in 0..list.len() {
+                let e = list[j]
+                let dx = (e.0 - pos.x).to_f64()
+                let dy = (e.1 - pos.y).to_f64()
+                let dz = (e.2 - pos.z).to_f64()
+                let d2 = dx * dx + dy * dy + dz * dz
+                if d2 == 0.0 {
+                    sum += 1000000.0
+                } else {
+                    sum += e.3 / d2.sqrt()
+                }
+            }
+            let change = sum * c.charge
+            return change <= c.energy_budget
+        }
+    }
+    true
+}
+
+/// Turns a freshly spawned mob.
+pub fn ns_face_mob(mut srv: ServerState, eid: u32, yaw: f32) {
+    if srv.stage8.mobs.row_of(eid) is .Some(row) {
+        let v = srv.stage8.mobs.hot.view_of_mut()
+        v.yaw[row] = yaw
+    }
+}
+
+priv fn ns_announce_mob(
+    mut srv: ServerState,
+    dim: u8,
+    kind: xb_mobs.MobKind,
+    eid: u32,
+    x: f64,
+    y: f64,
+    z: f64,
+) needs { xb_net.NetTransport } {
+    if dim != 0u8 {
+        srv.stage8.entity_dims.insert(eid.cast_signed(), dim)
+    }
+    srv.stage8.last_sent_pos.insert(eid, (x, y, z))
+    s8_broadcast_mob_add(mut srv, eid, kind, x, y, z, 0.0f32, 0.0f32)
+}
+
+priv fn ns_state_after_spawn(
+    mut srv: ServerState,
+    dim: u8,
+    kind: xb_mobs.MobKind,
+    pos: xb_math.BlockPos,
+    ps: [xb_mobs.PlayerSnapshot],
+) {
+    let cat = xb_mobs.mob_spec(kind).category
+    if cat == .Misc {
+        return
+    }
+    let idx = cat.index()
+    srv.stage8.nat_counts[idx] += 1u32
+    if dim == 1u8 {
+        let bname = ns_biome_name(srv, dim, pos)
+        let charge = ns_biome_charge(srv, bname, kind)
+        if charge != 0.0 {
+            srv.stage8.nat_charges.push((pos.x, pos.y, pos.z, charge))
+        }
+    }
+    let cp = pos.chunk_pos()
+    let ccx = (cp.x * 16 + 8).to_f64()
+    let ccz = (cp.z * 16 + 8).to_f64()
+    for pi in 0..ps.len() {
+        let p = ps[pi]
+        let dx = ccx - p.x
+        let dz = ccz - p.z
+        if dx * dx + dz * dz < NS_SPAWN_CHUNK_RANGE_SQR {
+            let pc = srv.stage8.nat_player_counts[pi]
+            pc[idx] += 1u32
+            srv.stage8.nat_player_counts[pi] = pc
+        }
+    }
+}
+
+priv fn ns_spawn_category_for_position(
+    mut srv: ServerState,
+    mut rng: xb_rng.LegacyRandom,
+    dim: u8,
+    expected_cat: xb_mobs.MobCategory,
+    chunk: xb_math.ChunkPos,
+    start: xb_math.BlockPos,
+    ps: [xb_mobs.PlayerSnapshot],
+    peaceful: bool,
+) needs { xb_net.NetTransport } {
+    let start_state = ns_block(srv, dim, start)
+    if ns_is_redstone_conductor(srv, start_state) {
+        return
+    }
+    let y_start = start.y
+    let cluster_size = 0i32
+    for _group in 0..3u64 {
+        let group = SfGroup.new()
+        let x = start.x
+        let z = start.z
+        let current: Option<xb_mobs.SpawnerEntry> = .None
+        let max: i32 = (rng.next_float() * 4.0f32).ceil().to_i32()
+        let group_size = 0i32
+        let ll: i32 = 0
+        while ll < max {
+            ll += 1i32
+            x += rng.next_int_bounded(6) - rng.next_int_bounded(6)
+            z += rng.next_int_bounded(6) - rng.next_int_bounded(6)
+            let pos = xb_math.BlockPos.new(x, y_start, z)
+            let xx = x.to_f64() + 0.5
+            let zz = z.to_f64() + 0.5
+            let .Some(nearest) = ns_nearest_player_dist_sq(ps, xx, y_start.to_f64(), zz) else {
+                continue
+            }
+            if !ns_right_distance(srv, dim, chunk, pos, nearest) {
+                continue
+            }
+            let picked_here = false
+            if current is .None {
+                let next_opt = ns_pick_spawn_entry(srv, dim, expected_cat, pos, mut rng)
+                let .Some(next) = next_opt else {
+                    break
+                }
+                current = .Some(next)
+                max = ns_sample_count(next, mut rng)
+                picked_here = true
+            }
+            let .Some(data) = current else { break }
+            if !ns_valid_spawn_position(
+                mut rng,
+                srv,
+                dim,
+                expected_cat,
+                data,
+                pos,
+                nearest,
+                picked_here,
+                peaceful,
+            ) {
+                continue
+            }
+            if !ns_charge_ok(srv, dim, data.kind, pos) {
+                continue
+            }
+            let eid = srv.stage8.mobs.spawn_mob(data.kind, xx, y_start.to_f64(), zz)
+            ns_face_mob(mut srv, eid, rng.next_float() * 360.0f32)
+            if !ns_valid_position_for_mob(srv, dim, data.kind, pos, nearest) {
+                let _ = srv.stage8.mobs.despawn_mob(eid)
+                continue
+            }
+            group = s8_finalize_spawn_group(mut srv, eid, data.kind, dim, xx, y_start.to_f64(), zz, .Natural, group)
+            s8_register_species_state(mut srv, eid, data.kind, dim, xx, y_start.to_f64(), zz)
+            ns_announce_mob(mut srv, dim, data.kind, eid, xx, y_start.to_f64(), zz)
+            s8_spawn_jockey_for(mut srv, eid, data.kind, dim, xx, y_start.to_f64(), zz)
+            ns_state_after_spawn(mut srv, dim, data.kind, pos, ps)
+            cluster_size += 1i32
+            group_size += 1i32
+            if cluster_size >= xb_mobs.spawn_max_cluster(data.kind) {
+                return
+            }
+        }
+    }
+}
+
+priv fn ns_spawn_category_for_chunk(
+    mut srv: ServerState,
+    mut rng: xb_rng.LegacyRandom,
+    dim: u8,
+    cat: xb_mobs.MobCategory,
+    cp: xb_math.ChunkPos,
+    ps: [xb_mobs.PlayerSnapshot],
+    peaceful: bool,
+) needs { xb_net.NetTransport } {
+    if !ns_chunk_loaded(srv, dim, cp) {
+        return
+    }
+    let lx = rng.next_int_bounded(16)
+    let lz = rng.next_int_bounded(16)
+    let .Some(top) = ns_top_y(srv, dim, cp, lx.to_u64(), lz.to_u64()) else {
+        return
+    }
+    let min_y = ns_min_y(dim)
+    let span = top - min_y + 1
+    if span <= 0 {
+        return
+    }
+    let y = min_y + rng.next_int_bounded(span)
+    if y < min_y + 1 {
+        return
+    }
+    let bx = cp.x * 16 + lx
+    let bz = cp.z * 16 + lz
+    let start = xb_math.BlockPos.new(bx, y, bz)
+    ns_spawn_category_for_position(mut srv, mut rng, dim, cat, cp, start, ps, peaceful)
+}
+
+priv fn ns_is_aquatic_biome(name: str) -> bool {
+    name.ends_with("ocean") || name.ends_with("river")
+}
+
+priv fn ns_has_structure_mob_near(
+    srv: ServerState,
+    kind: xb_mobs.MobKind,
+    reg_name: str,
+    x0: i32,
+    z0: i32,
+    x1: i32,
+    z1: i32,
+) -> bool {
+    let want_id = kind.to_id()
+    let fx0 = x0.to_f64()
+    let fz0 = z0.to_f64()
+    let fx1 = x1.to_f64()
+    let fz1 = z1.to_f64()
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        let n = srv.stage8.mobs.hot.len()
+        for i in 0..n {
+            if !v.alive[i] || v.kind_id[i] != want_id {
+                continue
+            }
+            let eid = v.entity_id[i]
+            if (srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8) != 0u8 {
+                continue
+            }
+            let mx = v.x[i]
+            let mz = v.z[i]
+            if mx >= fx0 && mx <= fx1 && mz >= fz0 && mz <= fz1 {
+                return true
+            }
+        }
+    }
+    let cx0 = x0 >> 4
+    let cx1 = x1 >> 4
+    let cz0 = z0 >> 4
+    let cz1 = z1 >> 4
+    for cx in cx0..=cx1 {
+        for cz in cz0..=cz1 {
+            let key = xb_math.ChunkPos.new(cx, cz).pack_long()
+            if srv.stage8.suspended_entities[0].get_view(key) is .Some(list) {
+                for j in 0..list.len() {
+                    if (list[j].get_str("id") ?? "") == reg_name {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Spawns one monument elder guardian when its chunk is aquatic (or, if the elder's
+/// own chunk is not yet loaded, when the overlapping generated chunk `trigger` is).
+priv fn ns_spawn_elder_at(
+    mut srv: ServerState,
+    trigger: xb_math.ChunkPos,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) needs { xb_net.NetTransport } {
+    let ecp = xb_math.ChunkPos.new(bx >> 4, bz >> 4)
+    let biome = if ns_chunk_loaded(srv, 0u8, ecp) {
+        ns_biome_name(srv, 0u8, xb_math.BlockPos.new(bx, by, bz))
+    } else {
+        ns_biome_name(srv, 0u8, xb_math.BlockPos.new(trigger.x * 16 + 8, by, trigger.z * 16 + 8))
+    }
+    if !ns_is_aquatic_biome(biome) {
+        return
+    }
+    let x = bx.to_f64() + 0.5
+    let y = by.to_f64()
+    let z = bz.to_f64() + 0.5
+    let eid = srv.stage8.mobs.spawn_mob_persistent(.ElderGuardian, x, y, z)
+    s8_finalize_spawn(mut srv, eid, .ElderGuardian, 0u8, x, y, z, .Structure)
+    srv.stage8.last_sent_pos.insert(eid, (x, y, z))
+    s8_broadcast_mob_add(mut srv, eid, .ElderGuardian, x, y, z, 0.0f32, 0.0f32)
+}
+
+priv fn ns_spawn_monument_elder(
+    mut srv: ServerState,
+    cp: xb_math.ChunkPos,
+    trigger: xb_math.ChunkPos,
+) needs { xb_net.NetTransport } {
+    // `OceanMonumentPieces.spawnElder`: the penthouse elder plus one in each
+    // wing. Building origin is `cp * 16 - 29`, y = 39; the orientation is the
+    // structure random's first horizontal draw. Wing variants (11,2,16) /
+    // (11,5,13) depend on the construction RNG after the room graph: left is
+    // the (11,5,13) variant and right the (11,2,16) variant here.
+    let west = cp.x * 16 - 29
+    let north = cp.z * 16 - 29
+    if ns_has_structure_mob_near(
+        srv,
+        .ElderGuardian,
+        "minecraft:elder_guardian",
+        west - 4i32,
+        north - 4i32,
+        west + 61i32,
+        north + 61i32,
+    ) {
+        return
+    }
+    let seed = srv.stage9.seed
+    let w = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    w.set_large_feature_seed(seed, cp.x, cp.z)
+    let ori = w.next_int_bounded(4)
+    let rel = match ori {
+        0 => (12i32, 45i32, 43i32, 45i32, 42i32, 40i32, 28i32, 53i32, 29i32),
+        1 => (14i32, 45i32, 45i32, 17i32, 42i32, 12i32, 28i32, 53i32, 28i32),
+        2 => (12i32, 45i32, 14i32, 45i32, 42i32, 17i32, 28i32, 53i32, 28i32),
+        _ => (43i32, 45i32, 12i32, 40i32, 42i32, 45i32, 29i32, 53i32, 28i32),
+    }
+    ns_spawn_elder_at(mut srv, trigger, west + rel.0, rel.1, north + rel.2)
+    ns_spawn_elder_at(mut srv, trigger, west + rel.3, rel.4, north + rel.5)
+    ns_spawn_elder_at(mut srv, trigger, west + rel.6, rel.7, north + rel.8)
+}
+
+priv fn ns_spawn_swamp_hut_entities(
+    mut srv: ServerState,
+    cp: xb_math.ChunkPos,
+) needs { xb_net.NetTransport } {
+    let bx = cp.x * 16
+    let bz = cp.z * 16
+    if ns_has_structure_mob_near(
+        srv,
+        .Witch,
+        "minecraft:witch",
+        bx - 4i32,
+        bz - 4i32,
+        bx + 20i32,
+        bz + 20i32,
+    ) {
+        return
+    }
+    let h = ns_swamp_hut_height(srv, cp)
+    let x = (bx + 3).to_f64() + 0.5
+    let y = (h + 2).to_f64()
+    let z = (bz + 3).to_f64() + 0.5
+    let witch_eid = srv.stage8.mobs.spawn_mob_persistent(.Witch, x, y, z)
+    s8_finalize_spawn(mut srv, witch_eid, .Witch, 0u8, x, y, z, .Structure)
+    srv.stage8.last_sent_pos.insert(witch_eid, (x, y, z))
+    s8_broadcast_mob_add(mut srv, witch_eid, .Witch, x, y, z, 0.0f32, 0.0f32)
+    let cat_eid = srv.stage8.mobs.spawn_mob_persistent(.Cat, x, y, z)
+    s8_finalize_spawn(mut srv, cat_eid, .Cat, 0u8, x, y, z, .Structure)
+    srv.stage8.last_sent_pos.insert(cat_eid, (x, y, z))
+    s8_broadcast_mob_add(mut srv, cat_eid, .Cat, x, y, z, 0.0f32, 0.0f32)
+}
+
+priv fn ns_category_at(ci: u64) -> xb_mobs.MobCategory {
+    match ci {
+        0u64 => .Monster,
+        1u64 => .Creature,
+        2u64 => .Ambient,
+        3u64 => .UndergroundWater,
+        4u64 => .WaterCreature,
+        _ => .WaterAmbient,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-dimension and top-level tick
+// ---------------------------------------------------------------------------
+
+/// Places the mobs that belong to structures in chunks generated since the last call. Chunks
+/// loaded from disk already carry theirs.
+priv fn ns_spawn_structure_mobs(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.nat_generated.is_empty() {
+        return
+    }
+    let fresh = std.mem.replace(mut srv.stage8.nat_generated, [])
+    let seen_monuments: Set<i64> = Set.new()
+    for i in 0..fresh.len() {
+        let cp = xb_math.ChunkPos.unpack_long(fresh[i])
+        // Match `ns_in_swamp_hut`: spawn the hut witch + all_black cat for the structure grid
+        // chunk even when simplified worldgen biomes diverge from vanilla climate sampling.
+        if ns_is_swamp_hut_chunk(srv.stage9.seed, cp) {
+            ns_spawn_swamp_hut_entities(mut srv, cp)
+        }
+        // A monument reaches from two chunks before its start chunk to one after it.
+        // Spawn all three elders once when any overlapping chunk generates so clients
+        // with smaller view distances still observe the monument's elders.
+        for sx in (cp.x - 1i32)..(cp.x + 3i32) {
+            for sz in (cp.z - 1i32)..(cp.z + 3i32) {
+                let start = xb_math.ChunkPos.new(sx, sz)
+                let skey = start.pack_long()
+                if !seen_monuments.contains(skey) && ns_is_monument_chunk(srv.stage9.seed, start) {
+                    let _ = seen_monuments.insert(skey)
+                    ns_spawn_monument_elder(mut srv, start, cp)
+                }
+            }
+        }
+    }
+}
+
+priv fn ns_spawn_dim(
+    mut srv: ServerState,
+    dim: u8,
+    ps: [xb_mobs.PlayerSnapshot],
+    difficulty: u8,
+    peaceful: bool,
+) needs { xb_net.NetTransport } {
+    if ps.is_empty() {
+        return
+    }
+    let spawnable = ns_spawnable_chunk_count(mut srv, ps)
+    ns_census(mut srv, dim, ps)
+    ns_collect_eligible_chunks(mut srv, dim, ps)
+
+    let rng = srv.stage8.nat_rng
+    ns_sort_and_shuffle_chunks(mut srv, mut rng)
+    let rng2 = srv.stage8.nat_rng
+
+    let spawn_enemies = srv.stage7.gamerules.spawn_monsters
+    let spawn_persistent = (srv.tick % 400u64) == 0u64
+    let allowed: [bool; 6] = [false; 6]
+    for ci in 0..6u64 {
+        let cat = ns_category_at(ci)
+        let limit = cat.cap().to_i32()
+        if limit <= 0 {
+            continue
+        }
+        if cat == .Creature {
+            if !spawn_persistent {
+                continue
+            }
+        } else {
+            if cat == .Monster && !spawn_enemies {
+                continue
+            }
+        }
+        let cap = (limit * spawnable) / NS_MAGIC_NUMBER
+        if srv.stage8.nat_counts[ci] >= cap.to_u32() {
+            continue
+        }
+        allowed[ci] = true
+    }
+
+    let r = rng2
+    for i in 0..srv.stage8.nat_chunks.len() {
+        let cp = xb_math.ChunkPos.unpack_long(srv.stage8.nat_chunks[i])
+        for ci in 0..6u64 {
+            if !allowed[ci] {
+                continue
+            }
+            let cat = ns_category_at(ci)
+            if !ns_local_cap_ok(srv, ps, cat, cp) {
+                continue
+            }
+            ns_spawn_category_for_chunk(mut srv, mut r, dim, cat, cp, ps, peaceful)
+        }
+    }
+    srv.stage8.nat_rng = r
+}
+
+/// Vanilla natural spawning in the Overworld, Nether and End.
+pub fn s8_natural_spawn_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    special_spawners_tick(mut srv)
+    if !srv.stage8.nat_generated.is_empty() {
+        s8_sync_next_id_in(mut srv)
+        ns_spawn_structure_mobs(mut srv)
+        s8_sync_next_id_out(mut srv)
+    }
+    if !srv.stage7.gamerules.do_mob_spawning {
+        return
+    }
+    if srv.play_conns.is_empty() {
+        return
+    }
+    ns_ensure_spawn_data(mut srv)
+    let peaceful = srv.difficulty == 0u8 || srv.stage8.difficulty == 0u8
+    let difficulty: u8 = if peaceful {
+        0u8
+    } else if srv.stage8.difficulty != 0u8 {
+        srv.stage8.difficulty
+    } else {
+        srv.difficulty
+    }
+    let players = std.mem.replace(mut srv.stage8.players_buf, [])
+    players.clear()
+    let nether_players = std.mem.replace(mut srv.stage8.nether_players_buf, [])
+    nether_players.clear()
+    let end_players = std.mem.replace(mut srv.stage8.end_players_buf, [])
+    end_players.clear()
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        if srv.sessions.get_view(ids[i]) is .Some(s) {
+            if !s.vitals.dead && s.vitals.gamemode != .Spectator {
+                let snap = xb_mobs.PlayerSnapshot.new(s.entity_id.cast_unsigned(), s.x, s.y, s.z)
+                let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, ids[i]))
+                if pdim == 1u8 {
+                    nether_players.push(snap)
+                } else if pdim == 2u8 {
+                    end_players.push(snap)
+                } else {
+                    players.push(snap)
+                }
+            }
+        }
+    }
+    s8_sync_next_id_in(mut srv)
+    ns_spawn_dim(mut srv, 0u8, players.view_of(), difficulty, peaceful)
+    ns_spawn_dim(mut srv, 1u8, nether_players.view_of(), difficulty, peaceful)
+    ns_spawn_dim(mut srv, 2u8, end_players.view_of(), difficulty, peaceful)
+    s8_sync_next_id_out(mut srv)
+    players.clear()
+    srv.stage8.players_buf = move players
+    nether_players.clear()
+    srv.stage8.nether_players_buf = move nether_players
+    end_players.clear()
+    srv.stage8.end_players_buf = move end_players
+}

@@ -1,0 +1,280 @@
+/// Unified sparse per-species state store for passive mobs (zero-alloc when empty).
+/// Pure capability-free module (`caps: []`).
+namespace xb_mobs
+
+/// Events emitted by `PassiveMobStore.tick_all` and passive mob interaction hooks.
+pub enum PassiveMobEvent {
+    CatMorningGift {
+        entity_id: u32,
+        item_name: str,
+    }
+    WolfArmorCracked {
+        entity_id: u32,
+        crack_stage: u8,
+    }
+    WolfArmorBroken {
+        entity_id: u32,
+    }
+    WolfPackAlert {
+        source_id: u32,
+        target_id: u32,
+        alerted_count: u32,
+    }
+    ParrotPerch {
+        entity_id: u32,
+        owner_id: u32,
+        shoulder: u8,
+    }
+    ParrotDismount {
+        entity_id: u32,
+        owner_id: u32,
+    }
+    ParrotMimic {
+        entity_id: u32,
+        sound_name: str,
+    }
+    FoxHarvestBerry {
+        entity_id: u32,
+        count: u8,
+        new_bush_age: u8,
+    }
+    FoxPounce {
+        entity_id: u32,
+        vx: f64,
+        vy: f64,
+        vz: f64,
+    }
+    PandaSneezeSlimeball {
+        entity_id: u32,
+    }
+    SheepRegrowWool {
+        entity_id: u32,
+        color: u8,
+    }
+    RabbitEatCarrot {
+        entity_id: u32,
+        new_age: u8,
+        broke_block: bool,
+    }
+    GoatRamHit {
+        entity_id: u32,
+        target_id: u32,
+        knockback: f64,
+    }
+    GoatDropHorn {
+        entity_id: u32,
+        horn_variant: u8,
+    }
+    CamelDash {
+        entity_id: u32,
+        vx: f64,
+        vy: f64,
+        vz: f64,
+    }
+    TraderDrinkPotion {
+        entity_id: u32,
+        potion: str,
+    }
+    TraderDespawn {
+        entity_id: u32,
+    }
+}
+
+/// Sparse side-tables storing cold passive-species state keyed by `entity_id`.
+pub struct PassiveMobStore {
+    pub equines: Map<u32, EquineGenetics>,
+    pub camels: Map<u32, CamelState>,
+    pub parrots: Map<u32, ParrotState>,
+    pub cats: Map<u32, CatState>,
+    pub wolves: Map<u32, WolfState>,
+    pub foxes: Map<u32, FoxState>,
+    pub pandas: Map<u32, PandaState>,
+    pub sheep: Map<u32, SheepState>,
+    pub rabbits: Map<u32, RabbitState>,
+    pub goats: Map<u32, GoatState>,
+    pub trader_llamas: Map<u32, TraderLlamaState>,
+    pub wandering_traders: Map<u32, WanderingTraderState>,
+}
+
+pub fn PassiveMobStore.new() -> PassiveMobStore {
+    PassiveMobStore {
+        equines: Map.new(),
+        camels: Map.new(),
+        parrots: Map.new(),
+        cats: Map.new(),
+        wolves: Map.new(),
+        foxes: Map.new(),
+        pandas: Map.new(),
+        sheep: Map.new(),
+        rabbits: Map.new(),
+        goats: Map.new(),
+        trader_llamas: Map.new(),
+        wandering_traders: Map.new(),
+    }
+}
+
+/// True when all sparse species tables are empty.
+pub fn PassiveMobStore.is_empty(s: PassiveMobStore) -> bool {
+    s.equines.is_empty()
+        && s.camels.is_empty()
+        && s.parrots.is_empty()
+        && s.cats.is_empty()
+        && s.wolves.is_empty()
+        && s.foxes.is_empty()
+        && s.pandas.is_empty()
+        && s.sheep.is_empty()
+        && s.rabbits.is_empty()
+        && s.goats.is_empty()
+        && s.trader_llamas.is_empty()
+        && s.wandering_traders.is_empty()
+}
+
+/// Total number of entries across all sparse passive-mob tables.
+pub fn PassiveMobStore.total_entries(s: PassiveMobStore) -> u64 {
+    s.equines.len()
+        + s.camels.len()
+        + s.parrots.len()
+        + s.cats.len()
+        + s.wolves.len()
+        + s.foxes.len()
+        + s.pandas.len()
+        + s.sheep.len()
+        + s.rabbits.len()
+        + s.goats.len()
+        + s.trader_llamas.len()
+        + s.wandering_traders.len()
+}
+
+priv fn pe_tick_trader_llamas(
+    mut llamas: Map<u32, TraderLlamaState>,
+    traders: Map<u32, WanderingTraderState>,
+    mut out_events: Vec<PassiveMobEvent>,
+) {
+    llamas.for_each_mut { eid, mut ll =>
+        let trader_alive = ll.leashed_trader_id != 0u32
+            && traders.contains(ll.leashed_trader_id)
+        let despawn = trader_llama_tick(mut ll, trader_alive)
+        if despawn {
+            out_events.push(.TraderDespawn { entity_id: eid })
+        }
+    }
+}
+
+/// Removes `eid` from every sparse species table.
+pub fn PassiveMobStore.remove_mob(mut s: PassiveMobStore, eid: u32) {
+    let _ = s.equines.remove(eid)
+    let _ = s.camels.remove(eid)
+    let _ = s.parrots.remove(eid)
+    let _ = s.cats.remove(eid)
+    let _ = s.wolves.remove(eid)
+    let _ = s.foxes.remove(eid)
+    let _ = s.pandas.remove(eid)
+    let _ = s.sheep.remove(eid)
+    let _ = s.rabbits.remove(eid)
+    let _ = s.goats.remove(eid)
+    let _ = s.trader_llamas.remove(eid)
+    let _ = s.wandering_traders.remove(eid)
+}
+
+/// Advances every occupied sparse passive-mob table by one tick.
+/// Returns immediately with zero heap allocations when all maps are empty.
+pub fn PassiveMobStore.tick_all(
+    mut s: PassiveMobStore,
+    game_time: u64,
+    time_of_day: u64,
+    is_thundering: bool,
+    mut rng: xb_rng.LegacyRandom,
+    mut out_events: Vec<PassiveMobEvent>,
+) {
+    if s.is_empty() {
+        return
+    }
+
+    if !s.camels.is_empty() {
+        let vals = s.camels.values_view_mut()
+        for i in 0..vals.len() {
+            let c = vals[i]
+            let _ = camel_tick(mut c, game_time, true, false)
+            vals[i] = c
+        }
+    }
+
+    if !s.parrots.is_empty() {
+        let vals = s.parrots.values_view_mut()
+        for i in 0..vals.len() {
+            let p = vals[i]
+            let _ = parrot_tick(mut p)
+            vals[i] = p
+        }
+    }
+
+    if !s.wolves.is_empty() {
+        let vals = s.wolves.values_view_mut()
+        for i in 0..vals.len() {
+            let w = vals[i]
+            wolf_tick(mut w)
+            vals[i] = w
+        }
+    }
+
+    if !s.foxes.is_empty() {
+        let vals = s.foxes.values_view_mut()
+        for i in 0..vals.len() {
+            let f = vals[i]
+            let _ = fox_tick(mut f, is_thundering, false, false)
+            vals[i] = f
+        }
+    }
+
+    if !s.pandas.is_empty() {
+        s.pandas.for_each_mut { eid, mut p =>
+            let (slime, _, _) = panda_tick(mut p, is_thundering, false, mut rng)
+            if slime {
+                out_events.push(.PandaSneezeSlimeball { entity_id: eid })
+            }
+        }
+    }
+
+    if !s.sheep.is_empty() {
+        s.sheep.for_each_mut { eid, mut sh =>
+            let regrew = sheep_tick(mut sh)
+            if regrew {
+                out_events.push(.SheepRegrowWool { entity_id: eid, color: sh.color })
+            }
+        }
+    }
+
+    if !s.rabbits.is_empty() {
+        let vals = s.rabbits.values_view_mut()
+        for i in 0..vals.len() {
+            let r = vals[i]
+            rabbit_tick(mut r)
+            vals[i] = r
+        }
+    }
+
+    if !s.goats.is_empty() {
+        let vals = s.goats.values_view_mut()
+        for i in 0..vals.len() {
+            let g = vals[i]
+            let _ = goat_tick(mut g)
+            vals[i] = g
+        }
+    }
+
+    if !s.wandering_traders.is_empty() {
+        s.wandering_traders.for_each_mut { eid, mut tr =>
+            let (potion, despawn) = wandering_trader_tick(mut tr, time_of_day)
+            if potion is .Some(name) {
+                out_events.push(.TraderDrinkPotion { entity_id: eid, potion: name })
+            }
+            if despawn {
+                out_events.push(.TraderDespawn { entity_id: eid })
+            }
+        }
+    }
+
+    if !s.trader_llamas.is_empty() {
+        pe_tick_trader_llamas(mut s.trader_llamas, s.wandering_traders, mut out_events)
+    }
+}
